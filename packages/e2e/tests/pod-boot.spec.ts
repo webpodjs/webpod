@@ -36,7 +36,6 @@ test('full Pod.boot: image root, data disk persistence, agent in the pod root', 
 // it once it answers (older engines whose init still mounts it answer EBUSY, also fine).
 test('Pod.boot with /workspace: the share is mounted in the guest, page writes are visible', async ({ page, browserName }) => {
   test.skip(!enabled, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
-  test.fixme(browserName === 'webkit', 'guest does not run under Playwright WebKit yet');
   test.setTimeout(300_000);
   await page.goto(`/pod-boot/index.html?pod=e2e-ws-${browserName}-${Date.now()}&phase=1&ws=1`);
   const r = await page.evaluate(() => (window as unknown as { __podBoot: Promise<Record<string, any>> }).__podBoot);
