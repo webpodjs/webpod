@@ -18,7 +18,10 @@
     log("fs: creating FS Worker");
     const a = await makeFs();
     log("fs: volumes " + JSON.stringify(a.blocks.map((b) => b.serial)));
-    return noblk ? { ...a, blocks: [], snapshots: a.snapshots, worker: a.worker, openPort: a.openPort } : a;
+    const only = q.get("only"); // e.g. only=webpod-root
+    if (noblk) return { ...a, blocks: [], snapshots: a.snapshots, worker: a.worker, openPort: a.openPort };
+    if (only) return { ...a, blocks: a.blocks.filter((b) => b.serial === only), snapshots: a.snapshots, worker: a.worker, openPort: a.openPort };
+    return a;
   };
   const makeFs = () =>
     fsWorker("/fs-worker/worker.js", {

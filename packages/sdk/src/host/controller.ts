@@ -139,6 +139,7 @@ const CAPACITY: Record<DeviceClass, number> = {
 type EngineMsg =
   | { type: "channels"; memory: SharedArrayBuffer; devices: ChannelInfo[]; skipped?: number[]; ram?: RamBlock[] }
   | { type: "fs-result"; id: number; data?: Uint8Array; error?: string }
+  | { type: "ram"; ram: RamBlock[] }
   | { type: "started" }
   | { type: "exit"; code?: number }
   | { type: "error"; message?: string }
@@ -167,8 +168,11 @@ export class PodHost {
   readonly console: ByteChannel;
   /** QMP monitor, when the engine provides one. */
   readonly qmp: QmpClient | null;
-  /** Guest RAM blocks in `memory` (empty if the engine does not report them). */
+  /** Guest RAM blocks in `memory` (empty until the engine announces them, possibly after channels). */
   readonly ram: RamBlock[];
+  /** Resolves once guest RAM has been announced. */
+  readonly ramReady: Promise<RamBlock[]>;
+  #ramAnnounced!: (ram: RamBlock[]) => void;
   /** Resolves when the engine reports the guest running. */
   readonly started: Promise<void>;
   /** Resolves when the engine stops, for whatever reason. */
@@ -191,7 +195,9 @@ export class PodHost {
     finish: (e: EngineExit) => void,
     ram: RamBlock[],
   ) {
-    this.ram = ram;
+    this.ram = [...ram];
+    this.ramReady = new Promise((r) => (this.#ramAnnounced = r));
+    if (ram.length > 0) this.#ramAnnounced(this.ram);
     this.#t0 = t0;
     this.timeline = timeline;
     this.manifest = manifest;
@@ -397,6 +403,11 @@ export class PodHost {
       }
       else if (msg.type === "log") options.onLog?.(msg.level ?? "info", msg.text ?? "");
       else if (msg.type === "fs-result") host._fsResult(msg);
+      else if (msg.type === "ram") {
+        host.ram.splice(0, host.ram.length, ...msg.ram);
+        host.mark("ram");
+        host.#ramAnnounced(host.ram);
+      }
       else if (msg.type === "exit") host.#finish({ reason: "exit", code: msg.code });
       else if (msg.type === "error") host.#finish({ reason: "error", message: msg.message });
     };

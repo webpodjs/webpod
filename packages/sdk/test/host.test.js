@@ -352,7 +352,8 @@ test("memory snapshot: QMP stop/migrate/cont, resume into a fresh engine, cold-b
     await pod.dispose();
   }
   // Resume: incoming engine, RAM filled before migrate-incoming, agent taken over with Resume.
-  const resumed = await Pod.boot({ engine: engine({ fs: fsFactory, snapshot: "warm", onLog, createWorker: nodeWorker({ devtag: "second" }) }) });
+  // RAM announced after channels (engines announce it at machine init, after the devices).
+  const resumed = await Pod.boot({ engine: engine({ fs: fsFactory, snapshot: "warm", onLog, createWorker: nodeWorker({ devtag: "second", lateRam: true }) }) });
   try {
     assert.equal(resumed.backend.bootedFrom, "snapshot");
     assert.ok(logs.some((l) => l === "mock engine: restored DEVSTATE:first"), JSON.stringify(logs));

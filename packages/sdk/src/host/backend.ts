@@ -183,8 +183,14 @@ async function bootEngine(config: PodConfig, options: EngineOptions, fsAttachmen
   const cmdline = [host.manifest.defaultCmdline, options.cmdline].filter(Boolean).join(" ");
   if (snapshot !== undefined) {
     try {
-      if (!host.qmp || host.ram.length !== 1 || !fsAttachment) throw new WebPodError("UNSUPPORTED", "engine or FS Worker cannot restore memory snapshots");
-      const [ram] = host.ram;
+      if (!host.qmp || !fsAttachment) throw new WebPodError("UNSUPPORTED", "engine or FS Worker cannot restore memory snapshots");
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const blocks = await Promise.race([
+        host.ramReady,
+        new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new WebPodError("UNSUPPORTED", "engine did not announce guest RAM")), 30000))),
+      ]).finally(() => clearTimeout(timer));
+      if (blocks.length !== 1) throw new WebPodError("UNSUPPORTED", `cannot restore ${blocks.length} RAM blocks`);
+      const [ram] = blocks;
       const restored = await fsAttachment.worker.request(
         { type: "restore-memory", name: snapshot, memory: host.memory, ramOffset: ram.offset, ramSize: ram.size, meta: binding(host, config, cmdline), fresh: true },
         (m) => m.type === "memory-restored" && m.name === snapshot,

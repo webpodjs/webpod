@@ -58,7 +58,8 @@ parentPort.on("message", async (msg) => {
     }
     const skip = new Set(workerData?.skipClasses ?? []);
     const skipped = layout.filter((d) => skip.has(d.class)).map((d) => d.slot);
-    post({ type: "channels", memory, skipped, ram: [ram], devices: layout.filter((d) => !skip.has(d.class)).map(({ slot, class: cls, id, toEngine, fromEngine, capacity }) => ({ slot, class: cls, id, toEngine, fromEngine, capacity })) });
+    if (workerData?.lateRam) setTimeout(() => post({ type: "ram", ram: [ram] }), 30);
+    post({ type: "channels", memory, skipped, ram: workerData?.lateRam ? [] : [ram], devices: layout.filter((d) => !skip.has(d.class)).map(({ slot, class: cls, id, toEngine, fromEngine, capacity }) => ({ slot, class: cls, id, toEngine, fromEngine, capacity })) });
     for (const d of layout) {
       if (skip.has(d.class)) continue;
       const rx = new RingConsumer(memory, d.toEngine);
