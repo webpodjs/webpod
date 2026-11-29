@@ -1,4 +1,5 @@
 import { WebPodError, type WebPodErrorCode } from "../errors.js";
+import { iterate } from "../streams.js";
 import type { DirEntry, FileType, FsEvent, FsEventType, FsWatcher, PodFs, Stat } from "../types.js";
 import { type FileTypeId, type FsEventMsg, type FsOp, type FsReply, MAX_FS_CHUNK } from "./protocol.js";
 
@@ -96,7 +97,7 @@ export class AgentFs implements PodFs {
     };
     if (typeof data === "string") return put(encoder.encode(data));
     if (data instanceof Uint8Array) return put(data);
-    for await (const chunk of data as ReadableStream<Uint8Array> & AsyncIterable<Uint8Array>) {
+    for await (const chunk of iterate(data)) {
       if (chunk.length > 0) await put(chunk);
     }
     if (first) await put(new Uint8Array(0));
