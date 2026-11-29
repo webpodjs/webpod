@@ -1,0 +1,1 @@
+{ "abi": 1, "engine": "mock", "arch": "x86_64", "worker": "mock-engine.js", "workerType": "module", "threads": false, "defaultCmdline": "console=hvc0" }
