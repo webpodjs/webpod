@@ -243,6 +243,14 @@ Block path (in-memory disk, same setup): `mke2fs` on 64 MiB, 2 MiB random write,
 
 ## Browser notes
 
+- Lost wake-ups: some kernels drop futex wake-ups (the agent sandboxes' Linux 6.18), and emscripten's mailbox notifications to the main runtime thread can be lost. Both
+  used to hang a pod now and then: every thread asleep, or QEMU's main loop stuck in a proxied
+  `poll()` while the vCPU spins. `emsdk-futex-cap.patch` makes `emscripten_futex_wait` sleep at
+  most 100 ms at a time (the pthread libc is rebuilt with it), and the engine Worker processes the
+  mailbox every 20 ms. Stress test (two engines booting in parallel, agent + disk, Chromium): 3
+  hangs in 88 boots before (with or without the futex cap alone), 0 in 100 after (Chromium 80,
+  Firefox 20).
+
 - Engine threads do not use `Atomics.waitAsync` (`webpod-pre.js`, linked with `--pre-js`):
   emscripten's pthread mailbox prefers it, and in JavaScriptCore its wake-ups between Workers are
   lost or delayed up to a 30 s timeout, which starved QEMU's main loop (boot took minutes in
