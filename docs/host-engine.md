@@ -1,0 +1,102 @@
+# webpod-host: engine Worker interface and host topology
+
+Status: **v1, agreed between and (kite, host)**. Complements docs/abi.md
+(ring layout, payloads). Implemented host side in `packages/sdk/src/host/` (`PodHost`,
+`createEngineBackend`), exercised by a mock engine in `packages/sdk/test/fixtures/mock-engine.mjs`.
+
+## 1. Topology
+
+```
+page (SDK) Pod.boot({ engine }) -> createEngineBackend -> PodHost
+ ├─ engine Worker QEMU-Wasm; owns the rings, in its own wasm memory
+ ├─ net Worker webpod-net + egress + inbound bridge device: net
+ ├─ fs Worker webpod-fs PodVolumes + BlkServer (ada) devices: blk x2
+ └─ main thread agent channel -> createAgentBackend, console channel -> pod.console
+```
+
+QEMU (emscripten C) can only address its own linear memory, so **the engine allocates and formats
+every ring inside its wasm memory** (a `SharedArrayBuffer` in the pthreads build) and reports byte
+offsets. The host and the device Workers attach to the same buffer at those offsets
+(`new RingProducer(memory, offset)` / `new RingConsumer(memory, offset)`). Rust backends do not
+address that memory: their TS pump pops a message and copies it into Rust (one copy per message).
+
+## 2. Engine manifest
+
+Published next to the engine build; URLs relative to the manifest:
+
+```json
+{ "abi": 1, "engine": "qemu-wasm", "arch": "x86_64",
+  "worker": "qemu-worker.js", "workerType": "classic",
+  "threads": true, "maxCpus": 4, "maxMemoryBytes": 3221225472,
+  "defaultCmdline": "console=hvc0 quiet",
+  "assets": { "wasm": "qemu-system-x86_64.wasm", "kernel": "bzImage", "initrd": "initramfs.cpio.zst" } }
+```
+
+The host resolves `assets` to absolute URLs and passes them through untouched.
+
+## 3. Messages
+
+Host -> engine:
+
+```ts
+{ type: "boot",
+  memory: "512M", // MiB granularity
+  cpus: number,
+  kernelCmdline: string, // manifest default + SDK additions
+  devices: DeviceSpec[],
+  assets: Record<string, string> }
+{ type: "stop" } // engine answers "exit"; host terminates after a grace period
+
+type DeviceSpec = {
+  slot: number, // guest enumeration order
+  class: "console" | "agent" | "net" | "blk",
+  id: string, // "console0", "agent0", "blk0", "net0",...
+  capacity: number, // ring data bytes, each direction (abi.md defaults)
+  name?: "org.webpod.agent", // agent: virtserialport name
+  serial?: "webpod-root" | "webpod-data", sizeBytes?: number, readOnly?: boolean, // blk
+  vnet_hdr?: false, mac?: string, // net
+}
+```
+
+Engine -> host:
+
+```ts
+{ type: "channels", memory: SharedArrayBuffer,
+  devices: { slot, class, id, toEngine: number, fromEngine: number, capacity }[] }
+{ type: "started" } // guest running
+{ type: "exit", code: number }
+{ type: "error", message: string }
+{ type: "log", level: string, text: string } // optional (QEMU stderr)
+```
+
+`toEngine`: host produces, engine consumes. `fromEngine`: engine produces, host consumes. The host
+attaches device Workers once `channels` arrives; `exit`/`error` before that is a boot failure.
+
+## 4. Device Workers
+
+The host creates them and hands over the rings; each Worker pumps its own rings.
+
+```ts
+// host -> device Worker
+{ type: "attach", memory: SharedArrayBuffer, toEngine: number, fromEngine: number,...device fields }
+{ type: "inbound", port: MessagePort } // net only: page-initiated connections
+{ type: "stop" }
+// device Worker -> host
+{ type: "ready" } | { type: "log", level, text } | { type: "error", message }
+```
+
+## 5. Pumps and wake-ups
+
+- Engine notifies on the `fromEngine` head word; the host side notifies on the `toEngine` head
+  word; waiting producers are woken on `tail` via the `producer_waiting` flag (abi.md).
+- Every host-side pump that must stay responsive uses `Atomics.waitAsync` raced against a
+  watchdog timer (default 50 ms) and drains the ring in one batch, because WebKit can lose
+  waitAsync wake-ups. A dedicated thread that never needs its event loop may use
+  `Atomics.wait`.
+
+## 6. Modes
+
+- **iso**: as above.
+- **noiso**: no `SharedArrayBuffer` at all, so `PodHost.start` fails with `UNSUPPORTED` for now.
+  Plan: a single-threaded engine build with the host backends co-located in the engine Worker,
+  pumped from a QEMU main-loop hook; to be designed after iso boots.
