@@ -7,7 +7,6 @@ const enabled = !!process.env.WEBPOD_E2E_POD;
 
 test('full Pod.boot: image root, data disk persistence, agent in the pod root', async ({ page, browserName }) => {
   test.skip(!enabled, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
-  test.fixme(browserName === 'webkit', 'guest does not run under Playwright WebKit yet');
   test.setTimeout(300_000);
   const pod = `e2e-${browserName}-${Date.now()}`;
   await page.goto(`/pod-boot/index.html?pod=${pod}&phase=1`);
