@@ -131,8 +131,7 @@ await bootPod({
     corsProxy: { url: "https://edge.example", token },          // the client adds /v1/fetch
     relay: { url: "wss://edge.example/v1/connect", getToken: () => fetch("/api/relay-token").then((r) => r.text()) },
     routes: [
-      { host: "registry.npmjs.org", via: "fetch", stripHeaders: "non-safelisted" }, // npm, no proxy
-      { host: "*.pypi.org", via: "cors-proxy" },                  // HTTP(S) without CORS headers
+      { host: "npm.example.com", via: "cors-proxy" },             // a private registry (Authorization)
       { host: "github.com", protocol: "tls", via: "relay" },      // HTTPS tunnelled end to end (git)
       { host: "8.8.8.8", ports: 53, protocol: "udp", via: "relay" }, // DNS to a chosen server
     ],
@@ -140,11 +139,15 @@ await bootPod({
 });
 ```
 
-`stripHeaders: "non-safelisted"` sends only CORS-safelisted request headers, so the browser needs
-no preflight. registry.npmjs.org answers simple requests with `Access-Control-Allow-Origin: *` but
-refuses preflights, which npm's own headers (`npm-session`, `npm-command`, ...) would trigger; with
-the option public packages install without a proxy. Every other header is dropped, `Authorization`
-included, so private registries still need the CORS proxy.
+npm and pip work without a proxy for public packages: by default the npm and PyPI registries
+(`registry.npmjs.org`, `registry.yarnpkg.com`, `pypi.org`, `files.pythonhosted.org`) go through
+`fetch()` with `stripHeaders: "non-safelisted"`, which sends only CORS-safelisted request headers.
+These registries answer simple requests with `Access-Control-Allow-Origin: *` but refuse the
+preflights that the package managers' own headers (`npm-session`, `Cache-Control`, ...) would
+trigger. Every other header is dropped, `Authorization` included: for private packages or `npm
+publish` route the registry through the CORS proxy (`{ host: "registry.npmjs.org", via:
+"cors-proxy" }`; your routes come first). Other origins that refuse preflights can get the same
+option on a `via: "fetch"` route.
 
 With a relay, raw TCP and UDP use it by default (`ssh`, `psql`, `nc`); DNS stays with the pod (fake
 IPs, so HTTP routes keep working) unless a route sends port 53 elsewhere. `mode: "none"` turns the

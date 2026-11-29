@@ -111,6 +111,16 @@ pub struct Rule {
     pub route: Route,
 }
 
+/// Public package registries that answer simple requests with CORS headers but refuse or limit
+/// preflights, which the package managers' own headers (`npm-session`, `Cache-Control`, ...)
+/// trigger: `fetch()` without those headers needs no CORS proxy.
+pub const SIMPLE_FETCH_HOSTS: &[&str] = &[
+    "registry.npmjs.org",
+    "registry.yarnpkg.com",
+    "pypi.org",
+    "files.pythonhosted.org",
+];
+
 /// First matching rule wins; otherwise the per-protocol default applies.
 #[derive(Clone, Debug)]
 pub struct Router {
@@ -151,6 +161,21 @@ impl Router {
         }
     }
 
+    /// Appends [`SIMPLE_FETCH_HOSTS`] as `Route::SimpleFetch` rules for HTTP and TLS, after the
+    /// rules already there (which keep precedence: a CORS proxy route for private packages).
+    pub fn add_registry_rules(&mut self) {
+        for host in SIMPLE_FETCH_HOSTS {
+            for protocol in [Protocol::Http, Protocol::Tls] {
+                self.rules.push(Rule {
+                    host: HostMatch::Exact((*host).into()),
+                    ports: None,
+                    protocol: Some(protocol),
+                    route: Route::SimpleFetch,
+                });
+            }
+        }
+    }
+
     /// The route of the first matching rule, ignoring the defaults.
     pub fn explicit(&self, target: &Target, protocol: Protocol) -> Option<Route> {
         self.rules
@@ -174,6 +199,35 @@ mod tests {
             host: host.into(),
             port,
         }
+    }
+
+    #[test]
+    fn registry_rules_come_after_the_users() {
+        let mut r = Router::default();
+        r.rules.push(Rule {
+            host: HostMatch::Exact("registry.npmjs.org".into()),
+            ports: None,
+            protocol: None,
+            route: Route::CorsProxy("https://p.example".into()),
+        });
+        r.add_registry_rules();
+        assert_eq!(
+            r.route(&t("registry.npmjs.org", 443), Protocol::Tls),
+            Route::CorsProxy("https://p.example".into())
+        );
+        assert_eq!(
+            r.route(&t("pypi.org", 443), Protocol::Tls),
+            Route::SimpleFetch
+        );
+        assert_eq!(
+            r.route(&t("files.pythonhosted.org", 80), Protocol::Http),
+            Route::SimpleFetch
+        );
+        assert_eq!(r.route(&t("pypi.org", 443), Protocol::Tcp), Route::Deny);
+        assert_eq!(
+            r.route(&t("example.com", 443), Protocol::Tls),
+            Route::BrowserFetch
+        );
     }
 
     #[test]

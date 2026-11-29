@@ -30,7 +30,12 @@ export interface NetworkOptions {
    * expired token), issued by your backend.
    */
   relay?: { url: string; token?: string; getToken?: () => string | Promise<string> };
-  /** First match wins; then HTTP/TLS -> fetch, WebSocket -> websocket, TCP and UDP -> relay or deny (DNS stays local unless a rule routes port 53). */
+  /**
+   * First match wins; then the public npm and PyPI registries -> fetch with `stripHeaders:
+   * "non-safelisted"` (route them through the CORS proxy for private packages), HTTP/TLS -> fetch,
+   * WebSocket -> websocket, TCP and UDP -> relay or deny (DNS stays local unless a rule routes
+   * port 53).
+   */
   routes?: NetworkRoute[];
   /** Link MTU; must match the engine's virtio-net host_mtu. Default 65520 (the QEMU-Wasm engine's). */
   mtu?: number;

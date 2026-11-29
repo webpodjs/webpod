@@ -64,9 +64,14 @@ interception without flags.
 | `lan`, `hostname` | join the page LAN of that name (see below); `lan: { name, allow }` limits what this guest may open connections to |
 | `mtu` | link MTU, default 65520 like the QEMU-Wasm engine's virtio-net `host_mtu` (both must match; large frames are about 3x faster than 1500 under TCG) |
 
-Defaults after the routes: HTTP and intercepted HTTPS through `fetch()`, WebSocket through the
-browser, raw TCP and UDP through the relay if one is configured (otherwise TCP is reset and UDP
-answered with ICMP port unreachable). DHCP and DNS are answered by the gateway itself: queries to
+Defaults after the routes: the public npm and PyPI registries (`registry.npmjs.org`,
+`registry.yarnpkg.com`, `pypi.org`, `files.pythonhosted.org`) through `fetch()` with
+`stripHeaders: "non-safelisted"` (they send CORS headers but refuse the preflights that npm's and
+pip's own headers trigger, so public packages install without a CORS proxy; for private packages
+or `npm publish`, which need `Authorization`, route the registry through the CORS proxy), HTTP
+and intercepted HTTPS through `fetch()`, WebSocket through the browser, raw TCP and UDP through
+the relay if one is configured (otherwise TCP is reset and UDP answered with ICMP port
+unreachable). `mode: "none"` drops all of these. DHCP and DNS are answered by the gateway itself: queries to
 any server on port 53 get fake IPs unless a rule routes them (`{ host: "8.8.8.8", ports: 53,
 protocol: "udp", via: "relay" }`). Relayed UDP is one relay stream per guest 4-tuple, one DATA frame
 per datagram, closed after 60 s idle; the Cloudflare relay refuses UDP. A `tls` route to the relay

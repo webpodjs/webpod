@@ -167,6 +167,10 @@ impl NetPod {
                 });
             }
         }
+        if !none {
+            // npm and PyPI work without a CORS proxy (no Authorization: private packages need one).
+            router.add_registry_rules();
+        }
 
         let mut egress_cfg = WebEgressConfig::default();
         if let (Some(url), Some(t)) = (&cors_url, cors_token) {

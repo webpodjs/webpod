@@ -29,7 +29,7 @@ pub use egress::{
     Egress, EgressError, EgressErrorKind, ExchangeId, HttpRequest, HttpResponseHead, RequestBody,
     StreamId, Target, WebSocketId, WebSocketRequest,
 };
-pub use router::{HostMatch, Protocol, Route, Router, Rule};
+pub use router::{HostMatch, Protocol, Route, Router, Rule, SIMPLE_FETCH_HOSTS};
 pub use stack::{
     FramePort, InboundEvent, InboundId, NetStack, NetStats, QueuePort, RESPONSE_HIGH_WATER,
 };
