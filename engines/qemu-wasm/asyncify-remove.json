@@ -1,0 +1,11 @@
+[
+  "disas_insn*",
+  "gen_*",
+  "i386_tr_*",
+  "translator_*",
+  "tcg_gen_*",
+  "tcg_optimize*",
+  "tcg_out_*",
+  "tcg_reg_alloc*",
+  "liveness_pass_*"
+]

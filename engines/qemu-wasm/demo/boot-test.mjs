@@ -63,6 +63,7 @@ if (process.argv.includes("--agent")) {
     process.exit(1);
   }
 }
+console.log("stats:", JSON.stringify(await page.evaluate(() => window.__stats?.())));
 console.log("interactive OK after", ((Date.now() - t) / 1000).toFixed(1), "s of waiting");
 const run = async (cmd, marker, timeoutS = 120) => {
   await page.evaluate((c) => window.__term._core.coreService.triggerDataEvent(c + "\r", true), cmd);
@@ -80,7 +81,7 @@ if (process.argv.includes("--pod")) {
   console.log("---- terminal ----\n" + scr.split("\n").slice(-12).join("\n"));
   const agentBytes = await page.evaluate(() => window.__webpod.agentBytes);
   console.log("agent bytes:", agentBytes, "root reads:", JSON.stringify(await page.evaluate(() => window.__root?.stats)));
-  if (!ok || !/switching to the pod root/.test(scr) || !/Alpine/.test(scr) || !/hello\.txt/.test(scr) || agentBytes <= 0) {
+  if (!ok || !/ switch-root$/m.test(scr) || !/Alpine/.test(scr) || !/hello\.txt/.test(scr) || agentBytes <= 0) {
     console.log("FAIL: pod root");
     process.exit(1);
   }
@@ -96,6 +97,17 @@ if (process.argv.includes("--net")) {
     process.exit(1);
   }
 }
+if (process.argv.includes("--workspace")) {
+  const ok = await run(
+    "mount | grep 9p; echo from-guest > /workspace/hello.txt && mkdir -p /workspace/d && ln -s ../hello.txt /workspace/d/l && " +
+      "cat /workspace/d/l && ls -la /workspace && dd if=/dev/urandom of=/workspace/big bs=64k count=32 2>/dev/null && " +
+      "md5sum /workspace/big > /tmp/s && md5sum -c /tmp/s && echo ws=$((6*7))", "ws=42", 120);
+  console.log("---- terminal ----\n" + (await screen()).split("\n").slice(-14).join("\n"));
+  if (!ok || !/^from-guest$/m.test(await screen())) {
+    console.log("FAIL: workspace");
+    process.exit(1);
+  }
+}
 if (process.argv.includes("--snapshot")) {
   const ok1 = await run("echo marker-$((1000+234)) > /tmp/marker; echo snap=ready", "snap=ready");
   const snap = await page.evaluate(async () => {
@@ -104,7 +116,14 @@ if (process.argv.includes("--snapshot")) {
     return s.stats;
   });
   console.log("snapshot:", JSON.stringify(snap));
-  const restored = await page.evaluate(() => window.__restore(window.__snap));
+  // Restore into an engine Worker prepared ahead (compiled wasm, guest package fetched).
+  // With --prepare the restore uses an engine Worker prepared ahead (compiled, package fetched).
+  const restored = await page.evaluate(async (usePrepare) => {
+    const t = performance.now();
+    const worker = usePrepare ? await window.__prepare() : null;
+    const prepareMs = Math.round(performance.now() - t);
+    return { prepareMs, ...(await window.__restore(window.__snap, { worker })) };
+  }, process.argv.includes("--prepare"));
   console.log("restore:", JSON.stringify(restored));
   const ok2 = await run("cat /tmp/marker; echo restored=$((40+2))", "restored=42", 60);
   console.log("---- terminal ----\n" + (await screen()).split("\n").slice(-6).join("\n"));

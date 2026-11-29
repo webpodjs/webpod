@@ -27,6 +27,7 @@
 #include <emscripten.h>
 #include <emscripten/threading.h>
 
+#include "qemu/webpod-stats.h"
 #include "webpod-ring.h"
 
 #define TYPE_CHARDEV_WEBPOD "chardev-webpod"
@@ -72,6 +73,7 @@ static int webpod_chr_write(Chardev *chr, const uint8_t *buf, int len)
             }
             done += n;
         } else if (ret == -1) {
+            WEBPOD_STAT_INC(chardev_tx_full);
             uint32_t tail = __atomic_load_n(wp_ring_word(&d->tx, WP_RING_TAIL), __ATOMIC_SEQ_CST);
             if (wp_ring_producer_prepare_wait(&d->tx, n)) {
                 emscripten_futex_wait(wp_ring_word(&d->tx, WP_RING_TAIL), tail, 100);

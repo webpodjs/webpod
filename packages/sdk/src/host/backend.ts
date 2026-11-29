@@ -4,6 +4,7 @@ import type { ByteChannel } from "./channel.js";
 import { type BlockAttachment, type BootEvent, type EngineWorker, type EngineExit, type EngineManifest, type NetAttachment, PodHost } from "./controller.js";
 import type { FsEphemeral, FsWorkerAttachment, NetPortSink, SnapshotInfo } from "./devices.js";
 import type { FsEvent } from "../types.js";
+import { WebPodError } from "../errors.js";
 import { createWorkspaceFs } from "../fs/workspace.js";
 import type { NetworkOptions } from "../net/options.js";
 
@@ -18,8 +19,18 @@ export interface EngineOptions {
   };
   /** Guest networking options, applied to `net` before it attaches (`Pod.boot({ network })`). */
   network?: NetworkOptions;
-  /** The FS Worker: `await fsWorker(url, spec)` (disks and shared workspace). */
-  fs?: FsWorkerAttachment;
+  /**
+   * The FS Worker: `await fsWorker(url, spec)` (disks and shared workspace), or a function making
+   * one — needed for `snapshot` so a failed restore can fall back to a cold boot with a fresh Worker.
+   */
+  fs?: FsWorkerAttachment | (() => Promise<FsWorkerAttachment>);
+  /**
+   * Resume from this memory snapshot (taken with `pod.backend.snapshotMemory(name)`); the FS
+   * Worker must be created with `restore: name` for the matching disks. Falls back to a cold boot
+   * unless `snapshotFallback` is false.
+   */
+  snapshot?: string;
+  snapshotFallback?: boolean;
   /**
    * Page-side access to the shared workspace over the FS Worker's port. Defaults to the SDK's
    * `createWorkspaceFs`; mounted at `fs.workspaceMount`, `onPageChanges` is wired to the guest's
@@ -37,6 +48,9 @@ export interface EngineOptions {
   createWorker?: (url: string, type: "classic" | "module") => EngineWorker;
   loadManifest?: (url: string) => Promise<EngineManifest>;
   onLog?: (level: string, text: string) => void;
+  /** See PodHostOptions.pumps / createPumpWorker. */
+  pumps?: "worker" | "main";
+  createPumpWorker?: () => import("./channel.js").PumpWorker;
   /** Guest console output from the first byte, e.g. to show boot messages (pod.console still gets everything). */
   onConsole?: (bytes: Uint8Array) => void;
   /** Milliseconds until the engine reports its channels. Default 60000. */
@@ -57,6 +71,13 @@ export interface EngineBackend extends AgentBackend {
   readonly storage: FsEphemeral | null;
   /** Disk snapshots (null without an FS Worker). */
   readonly snapshots: PodSnapshots | null;
+  /**
+   * Memory snapshot (guest RAM in place + device state + disks): pauses the guest briefly. Boot
+   * with `engine.snapshot = name` to resume from it (sub-second when the chunks are cached).
+   */
+  snapshotMemory(name: string, meta?: Record<string, unknown>): Promise<SnapshotInfo>;
+  /** How this backend booted. */
+  readonly bootedFrom: "cold" | "snapshot";
 }
 
 /** Disk snapshots of a running Pod: `take` freezes the guest's data file system around it. */
@@ -68,22 +89,70 @@ export interface PodSnapshots {
   import(file: Blob, name?: string): Promise<SnapshotInfo>;
 }
 
+const STATE_FILE = "/tmp/webpod-snapshot.state";
+
+/** What a memory snapshot is bound to: resuming on anything else would corrupt the guest. */
+/** Snapshot metadata is string-valued (FS Worker snapshot index). */
+const stringMeta = (meta: Record<string, unknown>): Record<string, string> =>
+  Object.fromEntries(Object.entries(meta).map(([k, v]) => [k, typeof v === "string" ? v : JSON.stringify(v)]));
+
+function binding(host: PodHost, config: PodConfig, cmdline: string): Record<string, string> {
+  return stringMeta({
+    // Prefer the build's identity (commit + wasm hash) over file names.
+    engine: host.manifest.build ?? host.manifest.assets?.wasm ?? host.manifest.engine,
+    machine: `${host.manifest.arch}/pc`,
+    cpus: config.cpus,
+    ram: host.ram.reduce((n, r) => n + r.size, 0),
+    devices: host.devices.map((d) => `${d.slot}:${d.class}:${d.serial ?? d.name ?? d.id}:${d.sizeBytes ?? ""}`).join(","),
+    kernel: host.manifest.kernel ?? host.manifest.assets?.data ?? "",
+    cmdline,
+  });
+}
+
+async function qmpUntil(host: PodHost, command: string, done: (r: { status?: string }) => boolean, timeoutMs = 30000): Promise<{ status?: string }> {
+  const until = Date.now() + timeoutMs;
+  for (;;) {
+    const r = await host.qmp!.execute<{ status?: string }>(command);
+    if (done(r)) return r;
+    if (r.status === "failed") throw new WebPodError("EIO", `${command}: ${JSON.stringify(r)}`);
+    if (Date.now() > until) throw new WebPodError("EIO", `${command} timed out (${r.status})`);
+    await new Promise((res) => setTimeout(res, 20));
+  }
+}
+
 /** Boots the engine and connects to the guest agent: the backend `Pod.boot({ engine })` uses. */
 export async function createEngineBackend(config: PodConfig, options: EngineOptions): Promise<EngineBackend> {
   // The persistent volume name keys the pod CA too, so its fingerprint survives reboots.
   if (options.network || config.persist) options.net?.configure?.(options.network ?? {}, config.persist);
+  const fs = typeof options.fs === "function" ? await options.fs() : options.fs;
+  if (options.snapshot) {
+    try {
+      return await bootEngine(config, options, fs, options.snapshot);
+    } catch (e) {
+      if (options.snapshotFallback === false || typeof options.fs !== "function") throw e;
+      options.onLog?.("warn", `snapshot ${options.snapshot} not resumed (${(e as Error).message}); cold boot`);
+      return bootEngine(config, options, await options.fs(), undefined);
+    }
+  }
+  return bootEngine(config, options, fs, undefined);
+}
+
+async function bootEngine(config: PodConfig, options: EngineOptions, fsAttachment: FsWorkerAttachment | undefined, snapshot: string | undefined): Promise<EngineBackend> {
   const host = await PodHost.start({
+    incoming: snapshot !== undefined,
     manifestUrl: options.manifestUrl,
     memoryBytes: config.memoryBytes,
     cpus: config.cpus,
     cmdline: options.cmdline,
     net: options.net,
-    blocks: [...(options.fs?.blocks ?? []), ...((typeof options.blocks === "function" ? await options.blocks() : options.blocks) ?? [])],
-    shares: options.fs?.shares,
+    blocks: [...(fsAttachment?.blocks ?? []), ...((typeof options.blocks === "function" ? await options.blocks() : options.blocks) ?? [])],
+    shares: fsAttachment?.shares,
     createWorker: options.createWorker,
     loadManifest: options.loadManifest,
     onLog: options.onLog,
     bootTimeoutMs: options.engineTimeoutMs,
+    pumps: options.pumps,
+    createPumpWorker: options.createPumpWorker,
   });
   // Watch the console from the first byte: boot milestones (first output, "webpod: ..." lines from
   // the initramfs) until the agent says hello, and onConsole for as long as it is set.
@@ -117,12 +186,43 @@ export async function createEngineBackend(config: PodConfig, options: EngineOpti
       if (line.length > 4096) line = line.slice(-4096);
     }
   })().catch(() => {});
+  const cmdline = [host.manifest.defaultCmdline, options.cmdline].filter(Boolean).join(" ");
+  if (snapshot !== undefined) {
+    try {
+      if (!host.qmp || !fsAttachment) throw new WebPodError("UNSUPPORTED", "engine or FS Worker cannot restore memory snapshots");
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const blocks = await Promise.race([
+        host.ramReady,
+        new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new WebPodError("UNSUPPORTED", "engine did not announce guest RAM")), 30000))),
+      ]).finally(() => clearTimeout(timer));
+      if (blocks.length !== 1) throw new WebPodError("UNSUPPORTED", `cannot restore ${blocks.length} RAM blocks`);
+      const [ram] = blocks;
+      const restored = await fsAttachment.worker.request(
+        { type: "restore-memory", name: snapshot, memory: host.memory, ramOffset: ram.offset, ramSize: ram.size, meta: binding(host, config, cmdline), fresh: true },
+        (m) => m.type === "memory-restored" && m.name === snapshot,
+      );
+      host.mark("ram restored");
+      await host.engineFs("write", STATE_FILE, new Uint8Array(restored.deviceState as Uint8Array));
+      host.mark("device state written");
+      await host.qmp.execute("migrate-set-capabilities", { capabilities: [{ capability: "x-ignore-shared", state: true }] });
+      await host.qmp.execute("migrate-incoming", { uri: `file:${STATE_FILE}` });
+      host.mark("migrate-incoming");
+      await qmpUntil(host, "query-status", (r) => {
+        if (r.status === "paused" || r.status === "postmigrate") void host.qmp!.execute("cont").catch(() => {});
+        return r.status === "running";
+      });
+      host.mark("resumed");
+    } catch (e) {
+      await host.stop();
+      throw e;
+    }
+  }
   let agent: AgentBackend | undefined;
   const mounts = { ...options.mounts };
-  const workspace = options.fs?.workspaceMount;
+  const workspace = fsAttachment?.workspaceMount;
   if (workspace) {
     const { port1, port2 } = new MessageChannel();
-    options.fs!.openPort(port2);
+    fsAttachment!.openPort(port2);
     mounts[workspace] = (options.createWorkspaceFs ?? createWorkspaceFs)(port1, {
       onPageChanges: (events) => void agent?.notifyChanges(events).catch(() => {}),
     });
@@ -135,7 +235,11 @@ export async function createEngineBackend(config: PodConfig, options: EngineOpti
       caCertificate,
       mounts,
       helloTimeoutMs: options.bootTimeoutMs ?? 120000,
+      resume: snapshot !== undefined,
     });
+    // A resumed guest has the snapshot's clock and RNG state: reset both (every resumed Pod would
+    // otherwise share the same RNG).
+    if (snapshot !== undefined) await agent.reseed();
   } catch (e) {
     await host.stop();
     throw e;
@@ -144,7 +248,7 @@ export async function createEngineBackend(config: PodConfig, options: EngineOpti
   }
   host.mark("agent hello");
   const ready = agent;
-  const fs = options.fs;
+  const fs = fsAttachment;
   const freezePaths = options.freezePaths ?? ["/data"];
   const snapshots: PodSnapshots | null = fs
     ? {
@@ -178,7 +282,32 @@ export async function createEngineBackend(config: PodConfig, options: EngineOpti
     reseed: (unixMs, entropy) => ready.reseed(unixMs, entropy),
     mount: (source, target, fstype, options) => ready.mount(source, target, fstype, options),
     snapshots,
-    storage: options.fs?.ephemeral ?? null,
+    bootedFrom: snapshot !== undefined ? "snapshot" : "cold",
+    async snapshotMemory(name, meta = {}) {
+      if (!host.qmp || host.ram.length !== 1 || !fs) throw new WebPodError("UNSUPPORTED", "engine or FS Worker cannot take memory snapshots");
+      const [ram] = host.ram;
+      // Fewer non-zero pages: drop the guest's page cache first.
+      await ready.spawn({ command: "sh", args: ["-c", "sync; echo 3 > /proc/sys/vm/drop_caches"] }).exit.catch(() => {});
+      const qmp = host.qmp;
+      await qmp.execute("migrate-set-capabilities", { capabilities: [{ capability: "x-ignore-shared", state: true }] });
+      await qmp.execute("stop");
+      try {
+        await qmp.execute("migrate", { uri: `file:${STATE_FILE}` });
+        await qmpUntil(host, "query-migrate", (r) => r.status === "completed");
+        const deviceState = await host.engineFs("read", STATE_FILE);
+        if (!deviceState) throw new WebPodError("EIO", "engine returned no device state");
+        const reply = await fs.worker.request(
+          { type: "snapshot-memory", name, memory: host.memory, ramOffset: ram.offset, ramSize: ram.size, deviceState, meta: { ...stringMeta(meta), ...binding(host, config, cmdline) } },
+          (m) => m.type === "snapshot-memory",
+          [deviceState.buffer],
+        );
+        return reply.info as SnapshotInfo;
+      } finally {
+        await host.engineFs("unlink", STATE_FILE).catch(() => {});
+        await qmp.execute("cont").catch(() => {});
+      }
+    },
+    storage: fs?.ephemeral ?? null,
     host,
     console: consoleChannel,
     exited: host.exited,

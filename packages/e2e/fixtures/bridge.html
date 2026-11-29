@@ -30,7 +30,16 @@
     const started = performance.now();
     let called = false;
 
+    // Page visibility over the run (Safari throttles hidden and occluded pages).
+    const visibility = [];
+    const vis = (type) => visibility.push({ tMs: Math.round(performance.now() - started), type, state: document.visibilityState });
+    document.addEventListener('visibilitychange', () => vis('visibilitychange'));
+    vis('start');
+
     async function post(value) {
+      if (value && typeof value.then === 'function') value = await value.then((v) => v, (e) => ({ bridgeError: String(e) }));
+      if (value && typeof value === 'object' && !Array.isArray(value)) value = { ...value, bridgeVisibility: visibility, bridgeMs: Math.round(performance.now() - started) };
+      finalPosted = true;
       const id = q.get('report');
       window.__bridgeResult = value;
       if (id) {
@@ -41,6 +50,25 @@
         });
       }
       status.textContent = 'reported';
+    }
+
+    // ?progress=<element id>: every 5 s, POST the tail of that element's text in the frame as a
+    // partial report ({ partial: true, progress, bridgeVisibility }) until the final one replaces it.
+    const progressId = q.get('progress');
+    let finalPosted = false;
+    if (progressId) {
+      const tick = setInterval(async () => {
+        if (finalPosted) return clearInterval(tick);
+        let text = null;
+        try {
+          text = frame.contentWindow?.document?.getElementById(progressId)?.textContent?.slice(-3000) ?? null;
+        } catch {}
+        const id = q.get('report');
+        if (id && !finalPosted) {
+          await fetch('/__report?id=' + encodeURIComponent(id), { method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ partial: true, progress: text, bridgeVisibility: visibility, bridgeMs: Math.round(performance.now() - started) }) }).catch(() => {});
+        }
+      }, 5000);
     }
 
     function poll() {

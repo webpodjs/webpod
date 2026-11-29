@@ -24,7 +24,7 @@ export interface NetworkOptions {
   relay?: { url: string; token?: string; getToken?: () => string | Promise<string> };
   /** First match wins; then HTTP/TLS -> fetch, WebSocket -> websocket, TCP -> relay or deny. */
   routes?: NetworkRoute[];
-  /** Link MTU (must match the engine's virtio-net host_mtu when set). Default 1500. */
+  /** Link MTU; must match the engine's virtio-net host_mtu. Default 65520 (the QEMU-Wasm engine's). */
   mtu?: number;
 }
 

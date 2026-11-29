@@ -17,6 +17,8 @@ pinned to commit `0ef7b4e2`.
 | `src/block/webpod.c` | `webpod` block protocol driver: virtio-blk requests over a ring pair |
 | `src/net/webpod.c` | `webpod` netdev: Ethernet frames over a ring pair |
 | `src/system/webpod-ram.c` | announces shared guest RAM (host reads/fills it in place for snapshots) |
+| `src/hw/9pfs/webpod-9p.c` | `virtio-9p-webpod-pci`: virtio-9p transport, 9P2000.L messages forwarded over a ring pair |
+| `host/qemu-args.js` | QEMU argv for a boot message; shared by the engine Worker and native tools |
 | `host/engine-worker.js` | engine Worker implementing docs/host-engine.md |
 | `guest/` | kernel config, initramfs `/init`, guest Dockerfile |
 | `demo/` | demo page, static server, Playwright boot test |
@@ -28,7 +30,7 @@ Requires Docker with BuildKit, and `cargo` with the `x86_64-unknown-linux-musl` 
 is built without the agent).
 
 ```sh
-engines/qemu-wasm/build.sh            # outputs to engines/qemu-wasm/dist/
+engines/qemu-wasm/build.sh # outputs to engines/qemu-wasm/dist/
 ```
 
 Behind a TLS-intercepting proxy, put the proxy's root CA (one PEM certificate per `*.crt` file) in
@@ -40,7 +42,7 @@ Steps:
 1. `cargo build -p webpod-agent --target x86_64-unknown-linux-musl` (static).
 2. `guest/Dockerfile`: Linux 6.1 `bzImage` (`guest/linux-x86_64.config`: virtio PCI/blk/net/console/rng,
    initramfs, EROFS, ext4, overlayfs, FUSE/virtio-fs, vsock) and `initramfs.cpio.gz` with static
-   busybox, static `mke2fs` (e2fsprogs) and `webpod-agent`. See "Guest boot" below.
+   busybox, static `mke2fs` and `webpod-agent`. See "Guest boot" below.
 3. `Dockerfile`: emscripten builds of zlib, libffi, glib and pixman, then `qemu-system-x86_64` with
    `patches/` and `src/` applied; finally `file_packager.py` packs the BIOS files and the guest into
    `webpod-guest.data` and `engine-manifest.json` lists the assets.
@@ -51,7 +53,7 @@ Outputs (`dist/`):
 |---|---|---|
 | `qemu-system-x86_64.js` / `.wasm` / `.worker.js` | 11.7 MB wasm | ES module factory, pthread worker |
 | `webpod-guest.data` + `webpod-guest-load.js` | 5.5 MB | emscripten preload package mounted at `/pack` |
-| `engine-manifest.json` | | asset names, keys as in the boot message (`js`, `wasm`, `worker`, `data`, `dataLoader`) |
+| `engine-manifest.json` | | asset names, keys as in the boot message (`js`, `wasm`, `worker`, `data`, `dataLoader`, `qemuArgs`); `build` (`commit`, wasm sha256) and `kernel` (`bzImage`, `initramfs` sha256) bind snapshots to this build. String values are asset paths, objects are metadata |
 | `engine-worker.js` | | the engine Worker |
 | `guest/bzImage`, `guest/initramfs.cpio.gz`, `agent/webpod-agent` | | guest artifacts |
 
@@ -81,17 +83,54 @@ from the device, default `org.webpod.agent`) and `blk` (virtio-blk-pci with the 
 `sizeBytes`, `readOnly`; requests in the format of docs/abi.md "Block requests", e.g. served by
 `webpod_fs::BlkServer`) and `net` (virtio-net-pci on a `webpod` netdev, MAC from the device or
 `52:54:00:12:34:xx`, `vnet_hdr` must be false; frames for webpod-net's NetStack) are implemented.
-`qmp` puts a QMP monitor (JSON lines) on a `webpod` chardev. Unknown classes are reported in
+`jitThreshold` in the boot message (demo: `?jit=N`) sets how many TCI executions a TB needs before
+it is compiled to a wasm module (default 1500; `2147483647` = TCI only). The engine announces its
+statistics as `{ type: "stats", offset }` (also `{ type: "jit" }` for older hosts): a struct in
+`memory`, layout in `src/include/qemu/webpod-stats.h` (JIT: TCI/wasm executions, instantiations,
+rejects, instantiate time; main loop iterations; contended BQL acquisitions and wait time;
+ring-full events for chardev, net, block and 9p). The host reads it at any time, even when the
+main loop is starved; `boot.statsIntervalMs` (demo `?statsms=N`) also posts `stats-sample` and a
+log line periodically, and `window.__stats()` in the demo reads it.
+
+`{ type: "prepare", assets }` initialises the runtime ahead of boot (compile, instantiate, load the
+guest package, start the pthread pool, without running QEMU's main) and answers `prepared`; the
+following `boot` only calls main. Hot restores into a prepared Worker skip that work; most of the
+remaining engine start variance is allocating the initial wasm memory. Boot to shell, headless Chromium: threshold 1500: 12.3 s, 2 794 modules,
+0.46 s compiling; 100: 14.4 s, 12 075 modules, 1.85 s; TCI only: 18.1 s.
+
+`qmp` puts a QMP monitor (JSON lines) on a `webpod` chardev. `9p` (`id` = mount tag, `msize`,
+`mountPoint` default `/workspace`) adds `virtio-9p-webpod-pci`; its raw 9P2000.L messages are served
+by the host (`webpod-fs` WorkspaceFs in `packages/fs-worker`), and the guest mounts it from
+`webpod.9p=tag:mountpoint:msize` on the kernel command line with
+`trans=virtio,version=9p2000.L,cache=none,access=client,posixacl`. Block devices take `blockSize`
+(default 4096, the BlkServer block size) as logical/physical block size, and `indirect: true`
+(when the host supports it, e.g. the FS Worker's `volumes`; `indirectMin`, default 64 KiB) to send
+large reads and writes as segment lists pointing into guest RAM (`docs/design/blk-indirect.md`;
+`max_transfer` 1 MiB, inline pieces of 256 KiB otherwise). Measured with the FS Worker: reading
+the 8 MiB root disk raw after drop_caches takes 1.45 s indirect vs 1.93 s inline.
+
+`channels` is sent as soon as the device rings exist, before machine init completes: QEMU
+touches disks while realizing virtio-blk, so block servers must attach on `channels` (the argv
+also pins the CHS geometry so realize does no I/O, and orders block devices last). Guest RAM
+follows in `{ type: "ram" }`.
+
+`host/qemu-args.js` fixes frontend ids (`dev-wp<slot>`) and PCI addresses on `pci.0` so device
+state is portable between this engine and a native QEMU started with
+`buildArgs(boot, { native: { dir } })` (UNIX socket chardevs, file disks, user net,
+memory-backend-file RAM with the same block id `webpod.ram`); `node host/qemu-args.js boot.json
+--native DIR` prints that argv. `engine-manifest.json` lists it as `qemuArgs`. Unknown classes are reported in
 `skipped`. Every pod also gets `virtio-rng-pci`.
 
-Guest RAM is `memory-backend-ram,share=on`: it lives in the wasm memory and `channels.ram` gives
-`[{ id, offset, size }]` so the host can read or fill it in place. Snapshots (route (c) of
+Guest RAM is `memory-backend-ram,share=on`: it lives in the wasm memory and `{ type: "ram" }`
+gives `[{ id, offset, size }]` so the host can read or fill it in place. Snapshots (route (c) of
 `docs/design/snapshot.md`): QMP `migrate-set-capabilities x-ignore-shared`, `stop`,
 `migrate file:/tmp/...` (device and CPU state only; RAM is skipped, patched in
 `migration/ram.c` to accept shared anonymous RAM), then `{ type: "fs", op: "read" }` fetches the
 state file from the engine's emscripten FS and the host copies the non-zero RAM pages. Restore:
 `boot` with `incoming: true` (`-incoming defer`), fill the RAM block, `fs write` the state file,
-`migrate-incoming file:...`.
+`migrate-incoming file:...`. Stop the VM over QMP before `migrate`: block-layer coroutines cannot run
+on the migration thread under emscripten, so the patched completion path only updates the run
+state of a paused VM and skips disk inactivation (the host owns the disks).
 
 A full build from scratch takes a while (glib dominates); the dependency stages are cached by
 BuildKit, so rebuilding QEMU only reruns its own stages.
@@ -99,10 +138,10 @@ BuildKit, so rebuilding QEMU only reruns its own stages.
 ## Demo
 
 ```sh
-(cd packages/abi && npx tsc -p .)
+(cd packages/abi && npx tsc -p.)
 node engines/qemu-wasm/demo/serve.mjs engines/qemu-wasm/demo engines/qemu-wasm/dist \
   --mount /abi=packages/abi/dist
-# open http://localhost:8088/   (?mem=1G&smp=2&agent=1&disk=64M&net=1&root=URL)
+# open http://localhost:8088/ (?mem=1G&smp=2&agent=1&disk=64M&net=1&root=URL)
 ```
 
 The page starts `engine-worker.js`, boots with a console device (and the agent port with
@@ -127,12 +166,16 @@ fresh engine Worker and checks that the guest continues (marker still there, she
 `?net=1` adds a NIC answered by `demo/net-echo.js` (ARP and ICMP echo for 10.0.2.2); `--net`
 configures `eth0` and pings it.
 
+`?fs=1&root=URL` uses the real FS Worker (`packages/fs-worker`, built with its `build.sh` and
+mounted at `/fs-worker/`) for the root image (lazy, HTTP Range), the data disk and the 9p
+`/workspace`; `--workspace` checks the 9p mount, files, a symlink and a 2 MiB round trip.
+
 `?root=URL` serves an EROFS image (for example the base image from `webpod-build`) as the read-only
 `webpod-root` disk; `--pod` then checks the switch to the overlay root, that writes land in
 `/data/upper`, and that the agent runs inside the pod root:
 
 ```sh
-node engines/qemu-wasm/demo/serve.mjs ... --mount /images=path/to/images
+node engines/qemu-wasm/demo/serve.mjs... --mount /images=path/to/images
 node engines/qemu-wasm/demo/boot-test.mjs 'http://localhost:8088/?agent=1&disk=64M&root=/images/base/root.erofs' --pod
 ```
 
@@ -149,9 +192,13 @@ console on hvc0 through the webpod rings:
 | first agent bytes on the host | 9.7 s |
 | shell prompt | 9.7-9.8 s |
 
-Snapshot / restore (initramfs guest, 512 MiB, idle shell): device state 415 KB, non-zero RAM
-45 MB (11 065 of 131 072 pages); snapshot 0.38 s; restore into a new engine Worker 1.13 s (engine
-start to rings 1.02 s, RAM fill 11 ms), guest continues.
+Snapshot / restore (initramfs guest, 512 MiB, idle shell, with a 64 MiB data disk): device state
+461 KB, non-zero RAM 45 MB (11 107 of 131 072 pages); snapshot 0.39 s; restore into a new engine
+Worker 0.86 s (engine start to rings 0.76 s, RAM fill 10 ms), guest continues and the disk works.
+
+Boot stages (`webpod: t=<uptime> <stage>` on the console; pod root from the FS Worker): initramfs
+6.6 s, root-mounted 7.1 s, data-mounted 8.2 s (first boot: mkfs), switch-root 9.2 s, pod-init
+11.1 s, mounts-done 11.9 s.
 
 Pod root (webpod-build base image, Alpine 3.20, 7.8 MiB EROFS; fresh 64 MiB data disk formatted
 on boot): shell after 14.5-14.8 s; 32 root-disk reads, 1.4 MB of the image read in total.
@@ -161,6 +208,20 @@ Block path (in-memory disk, same setup): `mke2fs` on 64 MiB, 2 MiB random write,
 
 The gap between guest uptime and page time is wasm download/compile plus BIOS and kernel
 decompression before the guest clock starts.
+
+## Browser notes
+
+- Engine threads do not use `Atomics.waitAsync` (`webpod-pre.js`, linked with `--pre-js`):
+  emscripten's pthread mailbox prefers it, and in JavaScriptCore its wake-ups between Workers are
+  lost or delayed up to a 30 s timeout, which starved QEMU's main loop (boot took minutes in
+  Safari, never finished in Playwright WebKit). Found by.
+- Guest code translation is built without Asyncify instrumentation (`asyncify-remove.json`), so
+  its large functions stay below JSC's optimisation limit. Execution-side code stays
+  instrumented, and virtio-blk kicks from a vCPU run on the main loop (as with ioeventfd): block
+  coroutines must never switch on a vCPU stack.
+
+Boot to shell with a 64 MiB disk (headless, Linux, 4 cores): Chromium 11.1 s, Firefox 15.5-16.0 s,
+WebKit 15.3-16.6 s.
 
 ## Known issues
 

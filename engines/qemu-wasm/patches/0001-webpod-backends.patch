@@ -26,6 +26,68 @@ index 6d56ad3..bb7fb2f 100644
  chardev_ss.add(when: 'CONFIG_POSIX', if_true: [files(
    'char-fd.c',
    'char-pty.c',
+diff --git a/hw/9pfs/meson.build b/hw/9pfs/meson.build
+index 7463262..38e71ef 100644
+--- a/hw/9pfs/meson.build
++++ b/hw/9pfs/meson.build
+@@ -22,3 +22,6 @@ endif
+ system_ss.add_all(when: 'CONFIG_FSDEV_9P', if_true: fs_ss)
+ 
+ specific_ss.add(when: 'CONFIG_VIRTIO_9P', if_true: files('virtio-9p-device.c'))
++if cc.get_define('__EMSCRIPTEN__') != ''
++  specific_ss.add(when: 'CONFIG_VIRTIO_PCI', if_true: files('webpod-9p.c'))
++endif
+diff --git a/hw/virtio/virtio.c b/hw/virtio/virtio.c
+index 3a160f8..fe70e8b 100644
+--- a/hw/virtio/virtio.c
++++ b/hw/virtio/virtio.c
+@@ -2273,6 +2273,28 @@ static void virtio_queue_notify_vq(VirtQueue *vq)
+     }
+ }
+ 
++#ifdef CONFIG_WEBPOD_CHARDEV
++/*
++ * webpod: without ioeventfd (emscripten), a guest kick runs the queue handler on the vCPU thread.
++ * virtio-blk handlers enter block coroutines; a coroutine (fiber) switch then has to unwind the
++ * vCPU stack, which is built without Asyncify instrumentation (asyncify-remove.json) and traps.
++ * Run those handlers on the main loop instead, as ioeventfd does on other hosts.
++ */
++typedef struct WebpodDeferredKick {
++    VirtIODevice *vdev;
++    int n;
++} WebpodDeferredKick;
++
++static void webpod_deferred_kick(void *opaque)
++{
++    WebpodDeferredKick *k = opaque;
++
++    virtio_queue_notify(k->vdev, k->n);
++    object_unref(OBJECT(k->vdev));
++    g_free(k);
++}
++#endif
++
+ void virtio_queue_notify(VirtIODevice *vdev, int n)
+ {
+     VirtQueue *vq = &vdev->vq[n];
+@@ -2280,6 +2302,17 @@ void virtio_queue_notify(VirtIODevice *vdev, int n)
+     if (unlikely(!vq->vring.desc || vdev->broken)) {
+         return;
+     }
++#ifdef CONFIG_WEBPOD_CHARDEV
++    if (current_cpu && vdev->device_id == VIRTIO_ID_BLOCK && !vq->host_notifier_enabled) {
++        WebpodDeferredKick *k = g_new(WebpodDeferredKick, 1);
++
++        k->vdev = vdev;
++        k->n = n;
++        object_ref(OBJECT(vdev));
++        aio_bh_schedule_oneshot(qemu_get_aio_context(), webpod_deferred_kick, k);
++        return;
++    }
++#endif
+ 
+     trace_virtio_queue_notify(vdev, vq - vdev->vq, vq);
+     if (vq->host_notifier_enabled) {
 diff --git a/meson.build b/meson.build
 index c748cae..57094bb 100644
 --- a/meson.build
@@ -38,6 +100,29 @@ index c748cae..57094bb 100644
  config_host_data.set('CONFIG_X11', x11.found())
  config_host_data.set('CONFIG_DBUS_DISPLAY', dbus_display)
  config_host_data.set('CONFIG_CFI', get_option('cfi'))
+diff --git a/migration/migration.c b/migration/migration.c
+index 3ce04b2..411a805 100644
+--- a/migration/migration.c
++++ b/migration/migration.c
+@@ -2620,6 +2620,18 @@ static int migration_completion_precopy(MigrationState *s,
+     s->vm_old_state = runstate_get();
+     global_state_store();
+ 
++#ifdef CONFIG_WEBPOD_CHARDEV
++    /*
++     * webpod: block-layer coroutines cannot run on the migration thread under emscripten
++     * (fiber coroutines), so the drain + flush of vm_stop_force_state() would hang there. The
++     * host stops the VM over QMP first (drain and flush then run on the main loop), so a paused
++     * VM only needs its run state updated.
++     */
++    if (!runstate_is_running()) {
++        runstate_set(RUN_STATE_FINISH_MIGRATE);
++        ret = 0;
++    } else
++#endif
+     ret = migration_stop_vm(RUN_STATE_FINISH_MIGRATE);
+     trace_migration_completion_vm_stop(ret);
+     if (ret < 0) {
 diff --git a/migration/ram.c b/migration/ram.c
 index 8c7886a..5fe9fe0 100644
 --- a/migration/ram.c
@@ -58,6 +143,24 @@ index 8c7886a..5fe9fe0 100644
  }
  
  #undef RAMBLOCK_FOREACH
+diff --git a/migration/savevm.c b/migration/savevm.c
+index eec5503..c3c1357 100644
+--- a/migration/savevm.c
++++ b/migration/savevm.c
+@@ -1561,6 +1561,13 @@ int qemu_savevm_state_complete_precopy_non_iterable(QEMUFile *f,
+                                     end_ts_each - start_ts_each);
+     }
+ 
++#ifdef CONFIG_WEBPOD_CHARDEV
++    /*
++     * webpod: there is no destination to hand the disks to; the host owns them and snapshots
++     * them itself. Inactivating hangs with the webpod block driver, and is not needed.
++     */
++    inactivate_disks = false;
++#endif
+     if (inactivate_disks) {
+         /* Inactivate before sending QEMU_VM_EOF so that the
+          * bdrv_activate_all() on the other end won't fail. */
 diff --git a/net/clients.h b/net/clients.h
 index be53794..d5dd507 100644
 --- a/net/clients.h
@@ -167,6 +270,41 @@ index 8095b68..faa07bc 100644
  
  ##
  # @RxState:
+diff --git a/system/cpus.c b/system/cpus.c
+index a444a74..f828a69 100644
+--- a/system/cpus.c
++++ b/system/cpus.c
+@@ -23,6 +23,10 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#ifdef CONFIG_WEBPOD_CHARDEV
++#include <emscripten.h>
++#include "qemu/webpod-stats.h"
++#endif
+ #include "monitor/monitor.h"
+ #include "qemu/coroutine-tls.h"
+ #include "qapi/error.h"
+@@ -502,7 +506,19 @@ void qemu_mutex_lock_iothread_impl(const char *file, int line)
+     QemuMutexLockFunc bql_lock = qatomic_read(&qemu_bql_mutex_lock_func);
+ 
+     g_assert(!qemu_mutex_iothread_locked());
++#ifdef CONFIG_WEBPOD_CHARDEV
++    /* webpod: measure only contended acquisitions (Safari smp1 starves the main loop). */
++    if (qemu_mutex_trylock(&qemu_global_mutex) != 0) {
++        double t0 = emscripten_get_now();
++        bql_lock(&qemu_global_mutex, file, line);
++        if (&webpod_stats) {
++            webpod_stats.bql_wait_ms += emscripten_get_now() - t0;
++            webpod_stats.bql_contended++;
++        }
++    }
++#else
+     bql_lock(&qemu_global_mutex, file, line);
++#endif
+     set_iothread_locked(true);
+ }
+ 
 diff --git a/system/meson.build b/system/meson.build
 index 3a64dd8..750c30a 100644
 --- a/system/meson.build
@@ -182,3 +320,66 @@ index 3a64dd8..750c30a 100644
  if have_tpm
    system_ss.add(files('tpm.c'))
  endif
+diff --git a/tcg/wasm32.c b/tcg/wasm32.c
+index d60ce4b..6cabcfe 100644
+--- a/tcg/wasm32.c
++++ b/tcg/wasm32.c
+@@ -81,6 +81,11 @@ EM_JS(int, instantiate_wasm, (), {
+ __thread bool initdone = false;
+ __thread int cur_core_num = -1;
+ __thread int export_vec_off = -1;
++/* webpod: runtime JIT threshold and counters (qemu/webpod-stats.h, system/webpod-ram.c). */
++#include "qemu/webpod-stats.h"
++#undef INSTANTIATE_NUM
++#define INSTANTIATE_NUM (webpod_stats.threshold)
++
+ __thread int counter_vec_off = -1;
+ __thread int all_cores_num = -1;
+ int cur_core_num_max = 0;
+@@ -1329,16 +1334,22 @@ uintptr_t QEMU_DISABLE_CFI tcg_qemu_tb_exec(CPUArchState *env,
+         uint32_t res;
+         int fidx = get_instance_running_local(ctx.tb_ptr);
+         if (fidx > 0) {
++            webpod_stats.wasm_execs++;
+             res = ((wasm_func_ptr)(fidx))(&ctx);
+         } else if (*(int32_t*)tb_counter_ptr < INSTANTIATE_NUM) {
+             *(int32_t*)tb_counter_ptr += 1;
++            webpod_stats.tci_execs++;
+             res = tcg_qemu_tb_exec_tci(env);
+         } else if (!can_add_instance()) {
++            webpod_stats.rejects++;
+             remove_instance_running_local();
+             check_instance_garbage_collected();
+             res = tcg_qemu_tb_exec_tci(env);
+         } else {
++            double t0 = emscripten_get_now();
+             int fidx = instantiate_wasm();
++            webpod_stats.instantiate_ms += emscripten_get_now() - t0;
++            webpod_stats.instantiations++;
+             add_instance_running_local(fidx, ctx.tb_ptr);
+             res = ((wasm_func_ptr)(fidx))(&ctx);
+         }
+diff --git a/util/main-loop.c b/util/main-loop.c
+index 797b640..94e43d3 100644
+--- a/util/main-loop.c
++++ b/util/main-loop.c
+@@ -23,6 +23,9 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#ifdef CONFIG_WEBPOD_CHARDEV
++#include "qemu/webpod-stats.h"
++#endif
+ #include "qapi/error.h"
+ #include "qemu/cutils.h"
+ #include "qemu/timer.h"
+@@ -562,6 +565,9 @@ void main_loop_poll_remove_notifier(Notifier *notify)
+ 
+ void main_loop_wait(int nonblocking)
+ {
++#ifdef CONFIG_WEBPOD_CHARDEV
++    WEBPOD_STAT_INC(main_loop_iters);
++#endif
+     MainLoopPoll mlpoll = {
+         .state = MAIN_LOOP_POLL_FILL,
+         .timeout = UINT32_MAX,

@@ -52,10 +52,10 @@ test("Pod.boot({ engine }) boots the mock engine and talks to the agent", { skip
   const logs = [];
   const pod = await Pod.boot({ memory: "256MiB", engine: engine({ cmdline: "quiet", onLog: (l, t) => logs.push(t) }) });
   try {
-    assert.match(logs[0], /console:console0,agent:agent0 memory=256M cpus=1 cmdline=console=hvc0 quiet/);
+    assert.match(logs.find((l) => l.startsWith("mock engine:")), /console:console0,agent:agent0,qmp:qmp0 memory=256M cpus=1 cmdline=console=hvc0 quiet/);
     const events = pod.backend.timeline.map((e) => e.event);
     // Console lines are recorded only while waiting for the agent: under load they may race it.
-    for (const e of ["manifest", "worker", "channels", "started", "attached", "agent hello"]) {
+    for (const e of ["manifest", "worker", "channels", "attached", "agent hello"]) {
       assert.ok(events.includes(e), `${e} missing from ${JSON.stringify(events)}`);
     }
     assert.ok(pod.backend.timeline.every((e, i, a) => i === 0 || e.at >= a[i - 1].at || e.event.startsWith("console")));
@@ -98,10 +98,10 @@ test("device table, net attachment and lifecycle", { skip }, async () => {
     await host.started;
     assert.deepEqual(
       host.devices.map((d) => [d.slot, d.class, d.id, d.name ?? d.serial ?? d.mac]),
-      [[0, "console", "console0", undefined], [1, "agent", "agent0", "org.webpod.agent"], [2, "blk", "blk0", "webpod-root"], [3, "net", "net0", "52:54:00:12:34:56"]],
+      [[0, "console", "console0", undefined], [1, "agent", "agent0", "org.webpod.agent"], [2, "qmp", "qmp0", undefined], [3, "blk", "blk0", "webpod-root"], [4, "net", "net0", "52:54:00:12:34:56"]],
     );
-    assert.equal(host.devices[2].readOnly, true);
-    assert.equal(host.devices[3].vnet_hdr, false);
+    assert.equal(host.devices[3].readOnly, true);
+    assert.equal(host.devices[4].vnet_hdr, false);
     assert.equal(netRings.memory, host.memory);
     assert.ok(netRings.toEngine % 64 === 0 && netRings.fromEngine % 64 === 0);
     // Net loopback: the host end produces into toEngine and consumes fromEngine.
@@ -281,7 +281,7 @@ test("engine skipping unsupported devices: their Workers are released, boot cont
   const pod = await Pod.boot({ engine: engine({ onLog, fs, net, createWorker: nodeWorker({ skipClasses: ["blk", "net"] }) }) });
   try {
     assert.equal(logs.filter((l) => /engine skipped/.test(l)).length, 3);
-    assert.deepEqual(pod.backend.host.devices.map((d) => d.class), ["console", "agent"]);
+    assert.deepEqual(pod.backend.host.devices.map((d) => d.class), ["console", "agent", "qmp"]);
     assert.equal((await pod.exec("echo", ["ok"])).stdout, "ok\n");
   } finally {
     await pod.dispose();
@@ -292,7 +292,16 @@ test("flat QEMU-Wasm manifest is accepted", { skip }, async () => {
   let workerUrl;
   const host = await PodHost.start({
     manifestUrl: "http://e/dist/engine-manifest.json",
-    loadManifest: async () => ({ js: "qemu-system-x86_64.js", wasm: "q.wasm", worker: "q.worker.js", data: "g.data", dataLoader: "g.js" }),
+    loadManifest: async () => ({
+      js: "qemu-system-x86_64.js",
+      wasm: "q.wasm",
+      worker: "q.worker.js",
+      data: "g.data",
+      dataLoader: "g.js",
+      qemuArgs: "qemu-args.js",
+      build: { commit: "47c4d94", wasm: "sha256:ab" },
+      kernel: { bzImage: "sha256:cd", initramfs: "sha256:ef" },
+    }),
     createWorker: (url, type) => ((workerUrl = [url, type]), nodeWorker()(mockUrl.href, "classic")),
     memoryBytes: 1 << 28,
     cpus: 1,
@@ -300,6 +309,10 @@ test("flat QEMU-Wasm manifest is accepted", { skip }, async () => {
   try {
     assert.deepEqual(workerUrl, ["http://e/dist/engine-worker.js", "module"]);
     assert.equal(host.manifest.assets.wasm, "q.wasm");
+    // Object values describe the build; only strings are files.
+    assert.deepEqual(Object.keys(host.manifest.assets).sort(), ["data", "dataLoader", "js", "qemuArgs", "wasm", "worker"]);
+    assert.deepEqual(host.manifest.build, { commit: "47c4d94", wasm: "sha256:ab" });
+    assert.equal(host.manifest.kernel.initramfs, "sha256:ef");
   } finally {
     await host.stop();
   }
@@ -329,5 +342,86 @@ test("disk snapshots through the FS Worker; per-request errors keep the Worker",
     await plain.backend.thaw();
   } finally {
     await plain.dispose();
+  }
+});
+
+test("memory snapshot: QMP stop/migrate/cont, resume into a fresh engine, cold-boot fallback", { skip }, async () => {
+  const snapDir = `/tmp/webpod-mock-snaps-${process.pid}`;
+  const fsFactory = () => fsWorker("mock-fs-worker.mjs", { podId: "p5" }, { createWorker: deviceWorker("mock-fs-worker.mjs", { snapDir }) });
+  const logs = [];
+  const onLog = (_l, t) => logs.push(t);
+  const pod = await Pod.boot({ engine: engine({ fs: fsFactory, onLog, createWorker: nodeWorker({ devtag: "first" }) }) });
+  let info;
+  try {
+    assert.equal(pod.backend.bootedFrom, "cold");
+    assert.equal(pod.backend.host.ram.length, 1);
+    info = await pod.backend.snapshotMemory("warm", { note: "n" });
+    assert.equal(info.meta.kind, "memory");
+    assert.equal(info.meta.note, "n");
+    assert.equal(info.meta.cpus, "1");
+    // The guest runs again after the snapshot.
+    assert.equal((await pod.exec("echo", ["after"])).stdout, "after\n");
+  } finally {
+    await pod.dispose();
+  }
+  // Resume: incoming engine, RAM filled before migrate-incoming, agent taken over with Resume.
+  // RAM announced after channels (engines announce it at machine init, after the devices).
+  const resumed = await Pod.boot({ engine: engine({ fs: fsFactory, snapshot: "warm", onLog, createWorker: nodeWorker({ devtag: "second", lateRam: true }) }) });
+  try {
+    assert.equal(resumed.backend.bootedFrom, "snapshot");
+    assert.ok(logs.some((l) => l === "mock engine: restored DEVSTATE:first"), JSON.stringify(logs));
+    const events = resumed.backend.timeline.map((e) => e.event);
+    assert.ok(events.includes("ram restored") && events.includes("resumed"), JSON.stringify(events));
+    assert.equal((await resumed.exec("echo", ["resumed"])).stdout, "resumed\n");
+  } finally {
+    await resumed.dispose();
+  }
+  // A snapshot taken on another machine (more vCPUs) is refused, and the Pod cold boots instead.
+  const fallback = await Pod.boot({ cpus: 1, engine: engine({ fs: fsFactory, snapshot: "missing", onLog }) });
+  try {
+    assert.equal(fallback.backend.bootedFrom, "cold");
+    assert.ok(logs.some((l) => /snapshot missing not resumed/.test(l)));
+  } finally {
+    await fallback.dispose();
+  }
+  await assert.rejects(
+    Pod.boot({ engine: engine({ fs: fsFactory, snapshot: "missing", snapshotFallback: false }) }),
+    (e) => e instanceof WebPodError && e.code === "ENOENT",
+  );
+  (await import("node:fs")).rmSync(snapDir, { recursive: true, force: true });
+});
+
+test("ring pumps in a Worker (hidden pages keep guest I/O speed)", { skip }, async () => {
+  let created = 0;
+  const createPumpWorker = () => {
+    created++;
+    const w = new Worker(new URL("./fixtures/pump-worker-node.mjs", import.meta.url));
+    const adapter = { onmessage: null, postMessage: (m, tr) => w.postMessage(m, tr), terminate: () => void w.terminate() };
+    w.on("message", (data) => adapter.onmessage?.({ data }));
+    return adapter;
+  };
+  const pod = await Pod.boot({ engine: engine({ createPumpWorker }) });
+  try {
+    assert.equal(created, 1);
+    assert.deepEqual(await pod.exec("sh", ["-c", "echo pumped; exit 2"]), { code: 2, signal: null, stdout: "pumped\n", stderr: "" });
+    let n = 0;
+    for await (const c of pod.spawn("head", ["-c", "3000000", "/dev/zero"]).stdout) n += c.length;
+    assert.equal(n, 3_000_000);
+    assert.equal((await pod.exec("wc", ["-c"], { stdin: new Uint8Array(1_500_000) })).stdout.trim(), "1500000");
+    const reader = pod.console.readable.getReader();
+    let text = "";
+    while (!text.includes("mock engine booted")) text += new TextDecoder().decode((await reader.read()).value);
+    reader.releaseLock();
+    const w = pod.console.writable.getWriter();
+    await w.write(new TextEncoder().encode("ping"));
+    w.releaseLock();
+    const r2 = pod.console.readable.getReader();
+    let echo = "";
+    while (!echo.includes("ping")) echo += new TextDecoder().decode((await r2.read()).value);
+    r2.releaseLock();
+    // QMP also goes through the pump Worker.
+    assert.deepEqual(await pod.backend.host.qmp.execute("query-status"), { status: "running", running: true });
+  } finally {
+    await pod.dispose();
   }
 });

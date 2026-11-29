@@ -1,10 +1,14 @@
 // Mock FS Worker (docs/host-engine.md §4): serves GET_ID on each attached disk.
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { parentPort, workerData } from "node:worker_threads";
 import { RingConsumer, RingProducer, waitReadable } from "../../dist/host/ring.js";
 
 const post = (m) => parentPort.postMessage(m);
 let stopped = false;
 const snaps = new Map();
+// Memory snapshots outlive the Worker (like OPFS would): kept under a temp dir.
+const SNAP_DIR = workerData?.snapDir ?? "/tmp/webpod-mock-snaps";
+mkdirSync(SNAP_DIR, { recursive: true });
 
 parentPort.on("message", async (msg) => {
   if (msg.type === "init") {
@@ -59,6 +63,22 @@ parentPort.on("message", async (msg) => {
     if (msg.name === "bad") return post({ type: "error", message: "snapshot: snapshots need OPFS, which does not work in this browser context" });
     snaps.set(msg.name, { name: msg.name, created: Date.now(), volumes: { data: "m1" }, meta: { ...msg.meta, image: "img" } });
     post({ type: "snapshot", info: snaps.get(msg.name) });
+  } else if (msg.type === "snapshot-memory") {
+    const ram = new Uint8Array(msg.memory, msg.ramOffset, msg.ramSize).slice();
+    snaps.set(msg.name, { name: msg.name, created: Date.now(), volumes: { ram: "r", devstate: "d" }, meta: { ...msg.meta, kind: "memory" }, ram, deviceState: new Uint8Array(msg.deviceState) });
+    const saved = snaps.get(msg.name);
+    writeFileSync(`${SNAP_DIR}/${msg.name}.json`, JSON.stringify({ meta: saved.meta, deviceState: [...saved.deviceState] }));
+    writeFileSync(`${SNAP_DIR}/${msg.name}.ram`, ram);
+    const { ram: _r, deviceState: _d, ...info } = snaps.get(msg.name);
+    post({ type: "snapshot-memory", info });
+  } else if (msg.type === "restore-memory") {
+    if (!existsSync(`${SNAP_DIR}/${msg.name}.json`)) return post({ type: "error", message: `restore-memory: no snapshot ${msg.name}` });
+    const j = JSON.parse(readFileSync(`${SNAP_DIR}/${msg.name}.json`, "utf8"));
+    const s = { meta: j.meta, deviceState: new Uint8Array(j.deviceState), ram: new Uint8Array(readFileSync(`${SNAP_DIR}/${msg.name}.ram`)) };
+    const mismatches = Object.keys(msg.meta).filter((k) => JSON.stringify(s.meta[k]) !== JSON.stringify(msg.meta[k]));
+    if (mismatches.length) return post({ type: "error", message: `restore-memory: snapshot ${msg.name} does not match this machine: ${mismatches.join("; ")}` });
+    new Uint8Array(msg.memory, msg.ramOffset, msg.ramSize).set(s.ram);
+    post({ type: "memory-restored", name: msg.name, bytes: s.ram.length, deviceState: s.deviceState.slice() });
   } else if (msg.type === "snapshots") {
     post({ type: "snapshots", list: [...snaps.values()] });
   } else if (msg.type === "delete-snapshot") {
