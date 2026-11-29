@@ -24,6 +24,9 @@ pub struct WorkspaceOptions {
     pub root_perm: u32,
     /// Reported by `statfs`.
     pub capacity_bytes: u64,
+    /// Owner of files created through path operations (the page).
+    pub default_uid: u32,
+    pub default_gid: u32,
     pub clock: Box<dyn Fn() -> Timespec>,
 }
 
@@ -35,6 +38,8 @@ impl Default for WorkspaceOptions {
             root_gid: 0,
             root_perm: 0o755,
             capacity_bytes: 16 << 30,
+            default_uid: 0,
+            default_gid: 0,
             clock: Box::new(Timespec::default),
         }
     }
@@ -242,6 +247,10 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
     /// Takes the changes recorded since the last call.
     pub fn take_events(&mut self) -> Vec<Event> {
         std::mem::take(&mut self.events)
+    }
+
+    pub fn default_owner(&self) -> (u32, u32) {
+        (self.opts.default_uid, self.opts.default_gid)
     }
 
     pub fn mount_point(&self) -> &[u8] {
