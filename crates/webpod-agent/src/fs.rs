@@ -7,7 +7,6 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -17,6 +16,7 @@ use webpod_agent_proto::{
     MAX_FS_CHUNK,
 };
 
+use crate::session::Out;
 use crate::sys;
 
 /// Active watches of a session, by host-chosen id.
@@ -78,7 +78,7 @@ fn stat(meta: &Metadata) -> FileStat {
 }
 
 /// Runs one request. Blocking; the session calls it off the reader thread.
-pub fn run(op: FsOp, watches: &Watches, out: &Sender<GuestMsg>) -> Result<FsReply, FsError> {
+pub fn run(op: FsOp, watches: &Watches, out: &Out) -> Result<FsReply, FsError> {
     match op {
         FsOp::Stat { path, follow } => {
             let p = abs(&path)?;
@@ -264,7 +264,7 @@ impl Watcher {
         Ok(())
     }
 
-    fn run(&mut self, watch: u32, stop: &AtomicBool, out: &Sender<GuestMsg>) {
+    fn run(&mut self, watch: u32, stop: &AtomicBool, out: &Out) {
         let mut batch: Vec<FsEvent> = Vec::new();
         let mut since = Instant::now();
         let mut buf = vec![0u8; 64 * 1024];
