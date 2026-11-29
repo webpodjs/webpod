@@ -394,7 +394,8 @@ async function bootEngine(
     // A resumed guest has the snapshot's clock and RNG state: reset both (every resumed Pod would
     // otherwise share the same RNG).
     if (snapshot !== undefined) await agent.reseed();
-    await mountShares(agent, fsAttachment?.shares ?? [], host, options.onLog, snapshot !== undefined);
+    // A boot snapshot is taken before the shares are mounted: nothing to detach after it.
+    await mountShares(agent, fsAttachment?.shares ?? [], host, options.onLog, snapshot !== undefined && snapshot !== BOOT_SNAPSHOT);
   } catch (e) {
     await host.stop();
     throw e;
