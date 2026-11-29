@@ -50,7 +50,6 @@ pub struct BlkServer<D> {
 enum Plan {
     Done(Status, Vec<u8>),
     Submitted {
-        id: u32,
         range: core::ops::Range<usize>,
         kind: Kind,
     },
@@ -173,7 +172,6 @@ impl<D: BlockDevice> BlkServer<D> {
             plans.push((
                 id,
                 Plan::Submitted {
-                    id,
                     range: start..reqs.len(),
                     kind,
                 },
