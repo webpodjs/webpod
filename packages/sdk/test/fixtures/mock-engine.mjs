@@ -107,7 +107,7 @@ parentPort.on("message", async (msg) => {
           while (!(done = rx.tryPop())) await waitReadable(rx, { watchdogMs: 20 });
           const c = new DataView(done.buffer, done.byteOffset);
           const id = new TextDecoder().decode(done.subarray(12, 12 + c.getUint32(8, true))).replace(/\0+$/, "");
-          post({ type: "log", level: "info", text: `blk ${d.serial} size=${d.sizeBytes} ro=${d.readOnly} completion id=${c.getUint32(0, true)} status=${c.getUint8(4)} serial=${id}` });
+          post({ type: "log", level: "info", text: `blk ${d.serial} size=${d.sizeBytes} ro=${d.readOnly} indirect=${d.indirect ?? false} completion id=${c.getUint32(0, true)} status=${c.getUint8(4)} serial=${id}` });
         })();
       }
     }

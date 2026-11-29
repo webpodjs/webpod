@@ -163,8 +163,8 @@ test("FS and Net device Workers attach to the engine's rings", { skip }, async (
   });
   try {
     assert.ok(await waitLog(/fs init pod=p1/));
-    assert.match(await waitLog(/blk webpod-root/), /size=1073741824 ro=true completion id=7 status=0 serial=webpod-root/);
-    assert.match(await waitLog(/blk webpod-data/), /size=2147483648 ro=false completion id=7 status=0 serial=webpod-data/);
+    assert.match(await waitLog(/blk webpod-root/), /size=1073741824 ro=true indirect=true completion id=7 status=0 serial=webpod-root/);
+    assert.match(await waitLog(/blk webpod-data/), /size=2147483648 ro=false indirect=false completion id=7 status=0 serial=webpod-data/);
     assert.match(await waitLog(/net echo/), /net echo 60 bytes mac=52:54:00:12:34:56 extra=wss:\/\/r/);
     // Page -> guest connection port reaches the net Worker.
     const { port1, port2 } = new MessageChannel();

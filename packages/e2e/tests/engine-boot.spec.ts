@@ -8,7 +8,6 @@ test('Pod.boot with the real engine runs commands through the agent', async ({ p
   test.skip(!enabled, 'engine dist not served (set WEBPOD_E2E_ROOTS to engines/qemu-wasm)');
   // Playwright WebKit: the engine reports channels/started but the guest never writes to the
   // console; host pumps themselves pass host-mock.spec in WebKit.
-  test.fixme(browserName === 'webkit', 'guest does not run under Playwright WebKit yet');
   test.setTimeout(240_000);
   await page.goto('/engine-boot/index.html');
   const r = await page.evaluate(() => (window as unknown as { __engineBoot: Promise<Record<string, any>> }).__engineBoot);

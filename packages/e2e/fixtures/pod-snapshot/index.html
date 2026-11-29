@@ -7,6 +7,7 @@
   // resumes from it (RAM filled in place, device state, disks restored, agent taken over, clock
   // and RNG reseeded). ?pod=<id>&phase=take|resume. Result: window.__podSnapshot.
   import { Pod, fsWorker } from "/sdk/index.js";
+  import { podDiag } from "/pod-diag.js";
   const q = new URLSearchParams(location.search);
   const pod = q.get("pod") ?? "e2e-snap";
   const phase = q.get("phase") ?? "take";
@@ -36,9 +37,11 @@
     const t0 = performance.now();
     const ms = () => Math.round(performance.now() - t0);
     const result = { phase, timings: {} };
+    const diag = podDiag(log);
+    const step = diag.step;
     try {
       log("boot: start");
-      const p = await Pod.boot({
+      const p = await diag.step("boot", () => Pod.boot({
         memory: "512MiB",
         engine: {
           manifestUrl: "/engine/engine-manifest.json",
@@ -53,37 +56,39 @@
             result.console = ((result.console ?? "") + s).slice(-2000);
             log("[console] " + JSON.stringify(s));
           },
+          createWorker: diag.createWorker,
         },
-      });
+      }));
       result.timings.ready = ms();
       result.bootedFrom = p.backend.bootedFrom;
       result.timeline = p.backend.timeline;
       if (phase === "take") {
-        await p.fs.writeFile(noblk ? "/tmp/marker.txt" : "/root/marker.txt", "before snapshot");
-        await p.fs.writeFile("/tmp/ram.txt", "tmpfs only");
+        await step("writeFile marker", () => p.fs.writeFile(noblk ? "/tmp/marker.txt" : "/root/marker.txt", "before snapshot"));
+        await step("writeFile ram", () => p.fs.writeFile("/tmp/ram.txt", "tmpfs only"));
         // State that only lives in RAM: a shell variable in a background process.
         p.spawn("sh", ["-c", "X=ram-only; while :; do sleep 1; done"]);
         const t1 = performance.now();
-        const info = await p.backend.snapshotMemory("warm", { test: "e2e" });
+        const info = await step("snapshotMemory", () => p.backend.snapshotMemory("warm", { test: "e2e" }));
         result.timings.snapshot = Math.round(performance.now() - t1);
         result.info = { name: info.name, meta: info.meta };
-        result.afterSnapshot = (await p.exec("cat", [noblk ? "/tmp/marker.txt" : "/root/marker.txt"])).stdout;
+        result.afterSnapshot = (await step("exec cat marker", () => p.exec("cat", [noblk ? "/tmp/marker.txt" : "/root/marker.txt"]))).stdout;
       } else {
-        result.marker = await p.fs.readFile(noblk ? "/tmp/marker.txt" : "/root/marker.txt", "utf8").catch((e) => e.code);
-        result.ram = await p.fs.readFile("/tmp/ram.txt", "utf8").catch((e) => e.code);
-        result.osRelease = (await p.exec("cat", ["/etc/os-release"])).stdout;
-        result.uptime = (await p.exec("cat", ["/proc/uptime"])).stdout;
-        result.date = (await p.exec("date", ["+%s"])).stdout.trim();
+        result.marker = await step("readFile marker", () => p.fs.readFile(noblk ? "/tmp/marker.txt" : "/root/marker.txt", "utf8").catch((e) => e.code));
+        result.ram = await step("readFile ram", () => p.fs.readFile("/tmp/ram.txt", "utf8").catch((e) => e.code));
+        result.osRelease = (await step("exec cat os-release", () => p.exec("cat", ["/etc/os-release"]))).stdout;
+        result.uptime = (await step("exec cat uptime", () => p.exec("cat", ["/proc/uptime"]))).stdout;
+        result.date = (await step("exec date", () => p.exec("date", ["+%s"]))).stdout.trim();
         result.hostNow = Math.round(Date.now() / 1000);
-        result.ps = (await p.exec("ps", ["-o", "args"])).stdout;
+        result.ps = (await step("exec ps", () => p.exec("ps", ["-o", "args"]))).stdout;
       }
-      await p.dispose();
+      await step("dispose", () => p.dispose());
       result.ok = true;
     } catch (e) {
       result.timeline = result.timeline ?? window.__lastTimeline;
       result.ok = false;
       result.error = `${e?.name ?? "Error"}: ${e?.message ?? e}`;
     }
+    diag.stop();
     result.log = out.textContent.slice(-3000);
     return result;
   })();

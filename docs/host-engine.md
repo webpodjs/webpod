@@ -62,8 +62,9 @@ type DeviceSpec = {
   blockSize?: number, // blk: guest logical/physical block size (default 4096); the
                                         // FS Worker rejects requests not aligned to it
   indirect?: boolean, // blk: large IN/OUT may pass data by descriptor into guest
-                                        // RAM (docs/design/blk-indirect.md); set when the FS Worker's
-                                        // volumes reply says so (engine support pending)
+                                        // RAM (docs/design/blk-indirect.md); PodHost sets it when the
+                                        // FS Worker's volumes reply says so
+  indirectMin?: number, // blk: smallest indirect request in bytes (engine default 64 KiB)
   vnet_hdr?: false, mac?: string, // net
   msize?: number, // 9p: virtio-9p, mount tag = id ("webpod-ws"), PDUs passed through
 }
