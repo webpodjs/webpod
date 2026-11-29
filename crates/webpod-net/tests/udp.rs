@@ -126,4 +126,7 @@ fn udp_without_a_relay_route_is_not_relayed() {
     h2.run(50);
     assert!(h.egress.events.is_empty(), "{:?}", h.egress.events);
     assert!(opens(&h2).is_empty(), "{:?}", h2.egress.events);
+    // An address ending in .255 off the link is not a broadcast.
+    h2.udp_send(b, (Ipv4Addr::new(203, 0, 113, 255), 9999), b"x");
+    h2.run_until(|h| !opens(h).is_empty());
 }

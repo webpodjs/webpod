@@ -885,7 +885,9 @@ impl NetStack {
             return true;
         };
         let dst = ip.dst_addr();
-        let broadcast = u32::from(dst) | u32::from(self.config.subnet_mask()) == u32::MAX;
+        let mask = u32::from(self.config.subnet_mask());
+        let on_link = u32::from(dst) & mask == u32::from(self.config.gateway_ip) & mask;
+        let broadcast = on_link && u32::from(dst) | mask == u32::MAX;
         if dst.is_unspecified()
             || dst.is_broadcast()
             || dst.is_multicast()

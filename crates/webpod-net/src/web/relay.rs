@@ -50,7 +50,12 @@ struct RStream {
     fin_recv: bool,
     /// A UDP flow: one DATA frame per datagram, dropped when out of credit.
     udp: bool,
+    /// UDP bytes queued before WELCOME, taken from the initial window when it arrives.
+    early: u64,
 }
+
+/// UDP bytes a flow may queue while its relay connection is still opening.
+const UDP_EARLY: u64 = 64 * 1024;
 
 struct ConnState {
     phase: Phase,
@@ -167,6 +172,7 @@ impl Relays {
                 fin_sent: false,
                 fin_recv: false,
                 udp: proto == Proto::Udp,
+                early: 0,
             },
         );
         let host: String = target.host.chars().take(255).collect();
@@ -192,21 +198,35 @@ impl Relays {
             return 0;
         };
         let mut c = conn.borrow_mut();
-        if c.phase != Phase::Ready {
-            return 0;
-        }
+        let ready = c.phase == Phase::Ready;
         let wire = *wire;
         let Some(s) = c.by_wire.get_mut(&wire) else {
             return data.len();
         };
         if s.udp {
             // One datagram per frame; without credit (or too large) it is dropped, like UDP.
-            if data.len() <= MAX_DATA && s.send_credit >= data.len() as u64 {
-                s.send_credit -= data.len() as u64;
+            // Before WELCOME (the relay connection is still opening) a few are queued, so the
+            // first datagram of a flow is not lost; they count against the initial window.
+            let len = data.len() as u64;
+            let fits = data.len() <= MAX_DATA
+                && if ready {
+                    s.send_credit >= len
+                } else {
+                    s.early + len <= UDP_EARLY
+                };
+            if fits {
+                if ready {
+                    s.send_credit -= len;
+                } else {
+                    s.early += len;
+                }
                 let f = Frame::encode_data(wire, data);
                 send(&mut c, f);
             }
             return data.len();
+        }
+        if !ready {
+            return 0;
         }
         let n = (s.send_credit as usize).min(data.len());
         s.send_credit -= n as u64;
@@ -385,7 +405,8 @@ fn on_frame(conn: &Rc<RefCell<ConnState>>, shared: &Shared, frame: Frame) {
             let window = u64::from(window);
             // Streams opened before WELCOME assumed a zero window.
             for s in c.by_wire.values_mut() {
-                s.send_credit += window;
+                s.send_credit =
+                    (s.send_credit + window).saturating_sub(std::mem::take(&mut s.early));
                 s.granted += window;
             }
             c.window = window;
