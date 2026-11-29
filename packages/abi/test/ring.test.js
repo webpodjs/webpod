@@ -47,8 +47,27 @@ test("full, too large, corrupt peer", () => {
   c.tryPop();
   assert.equal(p.prepareWait(1), false);
   new DataView(sab).setUint32(64, 7, true); // head not a multiple of 4
+  // head is cached: the message already published is still returned; the reload that the now
+  // empty cache forces detects the corruption.
+  assert.equal(c.tryPop().length, 28);
   assert.throws(() => c.tryPop(), (e) => e.kind === "corrupt");
   assert.throws(() => new RingConsumer(new SharedArrayBuffer(512)), (e) => e.kind === "bad-header");
+});
+
+test("producer waitTarget is the tail prepareWait saw: no lost wake-up", () => {
+  // The consumer frees space between prepareWait() and the wait. It clears producer_waiting and
+  // notifies while nobody sleeps yet, and will not notify again; a wait on waitTarget() must
+  // therefore return at once instead of sleeping until its timeout.
+  const sab = createRing(64);
+  const p = new RingProducer(sab);
+  const c = new RingConsumer(sab);
+  assert.ok(p.tryPush(new Uint8Array(28)));
+  assert.ok(p.tryPush(new Uint8Array(28)));
+  assert.equal(p.tryPush(new Uint8Array(28)), false);
+  assert.equal(p.prepareWait(28), true);
+  assert.equal(c.peek().release(), true); // saw producer_waiting = 1: cleared it and notified
+  const [words, index, value] = p.waitTarget();
+  assert.equal(Atomics.wait(words, index, value, 0), "not-equal");
 });
 
 test("cross-thread stress: ordered, lossless, sleeping peers", async () => {

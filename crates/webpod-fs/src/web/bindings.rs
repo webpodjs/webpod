@@ -26,14 +26,10 @@ use crate::snapshot::{
 };
 use crate::workspace::Workspace;
 
-use super::{BlobReader, OpfsBlobStore, OpfsWriter};
+use super::{AnyBlobStore, BlobReader, OpfsWriter};
 
 /// Chunk size of snapshot manifests (data disk and workspace dumps).
 const SNAPSHOT_CHUNK: u32 = 256 * 1024;
-
-fn snapshot_dir(pod: &str) -> String {
-    format!("webpod-snapshots/{pod}")
-}
 
 fn err_js(e: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&e.to_string())
@@ -388,9 +384,7 @@ impl WorkspaceFs {
             inner
                 .run("page", |mut ws, p9| async move {
                     let r = async {
-                        let mut store = OpfsBlobStore::open(&snapshot_dir(&pod))
-                            .await
-                            .map_err(err_js)?;
+                        let mut store = AnyBlobStore::open_snapshots(&pod).await.map_err(err_js)?;
                         let mut sink = ChunkSink::new(&mut store, SNAPSHOT_CHUNK);
                         ws.dump(&mut sink)
                             .await
@@ -423,9 +417,7 @@ impl WorkspaceFs {
             let (content, logs, opts) = ws.into_parts();
             let r = async {
                 let m = Manifest::decode(&manifest).map_err(err_js)?;
-                let mut store = OpfsBlobStore::open(&snapshot_dir(&pod))
-                    .await
-                    .map_err(err_js)?;
+                let mut store = AnyBlobStore::open_snapshots(&pod).await.map_err(err_js)?;
                 let mut src = ChunkSource::new(&mut store, m);
                 Workspace::restore(content, logs, opts, &mut src)
                     .await
@@ -723,7 +715,7 @@ impl BlockVolumes {
         let inner = self.inner.clone();
         future_to_promise(async move {
             let _t = inner.fifo.ticket().await;
-            let mut store = OpfsBlobStore::open(&snapshot_dir(&inner.pod))
+            let mut store = AnyBlobStore::open_snapshots(&inner.pod)
                 .await
                 .map_err(err_js)?;
             let mut srv = inner
@@ -756,7 +748,7 @@ impl BlockVolumes {
         future_to_promise(async move {
             let _t = inner.fifo.ticket().await;
             let m = Manifest::decode(&manifest).map_err(err_js)?;
-            let mut store = OpfsBlobStore::open(&snapshot_dir(&inner.pod))
+            let mut store = AnyBlobStore::open_snapshots(&inner.pod)
                 .await
                 .map_err(err_js)?;
             let mut srv = inner
@@ -831,14 +823,14 @@ fn string_map(o: &JsValue) -> Result<std::collections::BTreeMap<String, String>,
 /// The pod's snapshots (`webpod-snapshots/<pod>` in OPFS): named sets of volume manifests.
 #[wasm_bindgen]
 pub struct SnapshotStore {
-    snaps: Rc<RefCell<Option<Snapshots<OpfsBlobStore>>>>,
+    snaps: Rc<RefCell<Option<Snapshots<AnyBlobStore>>>>,
     fifo: Rc<Fifo>,
 }
 
 #[wasm_bindgen]
 impl SnapshotStore {
     pub async fn open(pod_id: String) -> Result<SnapshotStore, JsValue> {
-        let store = OpfsBlobStore::open(&snapshot_dir(&pod_id))
+        let store = AnyBlobStore::open_snapshots(&pod_id)
             .await
             .map_err(err_js)?;
         Ok(SnapshotStore {
@@ -926,28 +918,42 @@ impl SnapshotStore {
         })
     }
 
-    /// Writes snapshot `name` as one tar file in OPFS (`exports/<name>.tar` in the store) and
-    /// resolves to its `File`, which can be posted to the page and downloaded.
+    /// Writes snapshot `name` as one tar file and resolves to it: a `File` in OPFS
+    /// (`exports/<name>.tar` in the store), or an in-memory `Blob` with the IndexedDB store. Either
+    /// can be posted to the page and downloaded.
     #[wasm_bindgen(js_name = exportFile)]
     pub fn export_file(&self, name: String) -> Promise {
         with_snaps!(self, |s| async {
-            let exports = super::chunk_cache::subdir(s.store().root(), "exports", true)
-                .await
-                .map_err(err_js)?
-                .expect("created");
-            let file_name = format!("{name}.tar");
-            let w = OpfsWriter::create(&exports, &file_name)
-                .await
-                .map_err(err_js)?;
-            let w = export_snapshot(&mut s, &name, w).await.map_err(err_js)?;
-            w.finish().map_err(err_js)?;
-            let fh = super::chunk_cache::file(&exports, &file_name, false)
-                .await
-                .map_err(err_js)?
-                .expect("written");
-            super::js::await_promise(fh.get_file())
-                .await
-                .map_err(err_js)
+            match s.store() {
+                AnyBlobStore::Opfs(o) => {
+                    let exports = super::chunk_cache::subdir(o.root(), "exports", true)
+                        .await
+                        .map_err(err_js)?
+                        .expect("created");
+                    let file_name = format!("{name}.tar");
+                    let w = OpfsWriter::create(&exports, &file_name)
+                        .await
+                        .map_err(err_js)?;
+                    let w = export_snapshot(&mut s, &name, w).await.map_err(err_js)?;
+                    w.finish().map_err(err_js)?;
+                    let fh = super::chunk_cache::file(&exports, &file_name, false)
+                        .await
+                        .map_err(err_js)?
+                        .expect("written");
+                    super::js::await_promise(fh.get_file())
+                        .await
+                        .map_err(err_js)
+                }
+                // Without OPFS the export is built in memory.
+                AnyBlobStore::Idb(_) => {
+                    let bytes = export_snapshot(&mut s, &name, Vec::new())
+                        .await
+                        .map_err(err_js)?;
+                    let parts = Array::new();
+                    parts.push(&Uint8Array::from(bytes.as_slice()));
+                    Ok(web_sys::Blob::new_with_u8_array_sequence(&parts)?.into())
+                }
+            }
         })
     }
 

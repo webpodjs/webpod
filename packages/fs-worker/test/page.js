@@ -169,23 +169,17 @@ async function run() {
   check(wsPersistent ? "second boot reads root from cache" : "second boot refetches root (no OPFS cache)",
     c[0].status === 0 && (stats3.root.fetchedBytes === stats2.root.fetchedBytes) === wsPersistent, [stats2.root, stats3.root]);
 
-  // Snapshots: take one, change both volumes, export / import / delete, then restore on boot.
-  // They need OPFS; without it the worker says so.
-  if (!wsPersistent) {
-    const no = await wk.request({ type: "snapshot", name: "s1" }, (m) => m.type === "snapshot" || m.type === "error");
-    check("snapshots unavailable without OPFS", no.type === "error" && /OPFS/.test(no.message), no);
-    fs2.close();
-    await wk.request({ type: "stop" }, (m) => m.type === "stopped");
-    return { ok: checks.every((x) => x.ok), crossOriginIsolated, workspace: "memory", checks, logs: wk.logs };
-  }
+  // Snapshots (OPFS, or IndexedDB where OPFS does not work): take one, change both volumes,
+  // export / import / delete, then restore on boot.
+  await fs2.writeFile("/workspace/snap.txt", "v1");
   const snap = await wk.request({ type: "snapshot", name: "s1", meta: { note: "e2e" } }, (m) => m.type === "snapshot" || m.type === "error");
-  check("snapshot taken", snap.type === "snapshot" && snap.info.volumes.data && (snap.info.volumes.workspace || !wsPersistent) && snap.info.meta.note === "e2e" && snap.info.meta.image === trace.manifest, snap);
+  check("snapshot taken", snap.type === "snapshot" && snap.info.volumes.data && snap.info.volumes.workspace && snap.info.meta.note === "e2e" && snap.info.meta.image === trace.manifest, snap);
   const block2 = new Uint8Array(4096).fill(0x5a);
   c = (await exchange(r.dev(1), [blk(40, 1, 16, 4096, block2), blk(41, 4, 0, 0)])).map(completion);
-  await fs2.rm("/workspace/src", { recursive: true });
+  await fs2.writeFile("/workspace/snap.txt", "v2");
   await fs2.writeFile("/workspace/after.txt", "after");
   const exp = await wk.request({ type: "export-snapshot", name: "s1" }, (m) => m.type === "exported" || m.type === "error");
-  check("export gives a File", exp.type === "exported" && exp.file instanceof File && exp.file.size > 8192, exp.file?.size);
+  check("export gives a Blob", exp.type === "exported" && exp.file instanceof Blob && exp.file.size > 8192, exp.file?.size ?? exp);
   const imp = await wk.request({ type: "import-snapshot", file: exp.file, name: "s1-copy" }, (m) => m.type === "imported" || m.type === "error");
   check("import verifies and renames", imp.type === "imported" && imp.info.name === "s1-copy" && imp.info.volumes.data === snap.info.volumes.data, imp);
   const list = await wk.request({ type: "snapshots" }, (m) => m.type === "snapshots");
@@ -205,10 +199,8 @@ async function run() {
   const ch3 = new MessageChannel();
   wk.w.postMessage({ type: "fs-port", port: ch3.port2 }, [ch3.port2]);
   const fs3 = createWorkspaceFs(ch3.port1);
-  if (wsPersistent) {
-    check("workspace restored", (await fs3.readFile("/workspace/src/p.txt", "utf8")) === "from page" &&
-      (await fs3.stat("/workspace/after.txt").then(() => false, (e) => e.code === "ENOENT")));
-  }
+  check("workspace restored", (await fs3.readFile("/workspace/snap.txt", "utf8")) === "v1" &&
+    (await fs3.stat("/workspace/after.txt").then(() => false, (e) => e.code === "ENOENT")));
   fs3.close();
   await wk.request({ type: "stop" }, (m) => m.type === "stopped");
   return { ok: checks.every((x) => x.ok), crossOriginIsolated, workspace: wsPersistent ? "opfs" : "memory", checks, logs: wk.logs };

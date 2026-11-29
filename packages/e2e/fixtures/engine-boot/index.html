@@ -1,0 +1,64 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>webpod: real engine boot</title>
+<pre id="out"></pre>
+<script type="module">
+  // milestone: Pod.boot({ engine }) with the real QEMU-Wasm engine (engines/qemu-wasm/dist served
+  // under /dist/ via WEBPOD_E2E_ROOTS=engines/qemu-wasm), then exec through the guest agent.
+  // ?manifest=<url>&mem=512MiB&cpus=1. Result: window.__engineBoot.
+  import { Pod, iterate } from "/sdk/index.js";
+  const q = new URLSearchParams(location.search);
+  const out = document.getElementById("out");
+  const log = (s) => (out.textContent += s + "\n");
+  window.__engineBoot = (async () => {
+    const t0 = performance.now();
+    const ms = () => Math.round(performance.now() - t0);
+    const result = { isolated: crossOriginIsolated, timings: {} };
+    let consoleText = "";
+    try {
+      const pod = await Pod.boot({
+        memory: q.get("mem") ?? "512MiB",
+        cpus: Number(q.get("cpus") ?? 1),
+        engine: {
+          manifestUrl: q.get("manifest") ?? "/dist/engine-manifest.json",
+          onLog: (level, text) => log(`[${level}] ${text}`),
+        },
+      });
+      result.timings.agentHello = ms();
+      result.agent = pod.backend.agent;
+      (async () => {
+        for await (const c of iterate(pod.console.readable)) consoleText += new TextDecoder().decode(c);
+      })().catch(() => {});
+      window.__pod = pod;
+      result.uname = await pod.exec("uname", ["-srm"]);
+      result.timings.firstExec = ms();
+      result.shell = await pod.exec("sh", ["-c", "echo sum=$((40+2)); echo err >&2; exit 3"]);
+      result.env = (await pod.exec("sh", ["-c", "echo $FOO; pwd"], { env: { FOO: "bar" }, cwd: "/tmp" })).stdout;
+      await pod.fs.writeFile("/tmp/hello.txt", "from the page");
+      result.cat = (await pod.exec("cat", ["/tmp/hello.txt"])).stdout;
+      result.readBack = await pod.fs.readFile("/tmp/hello.txt", "utf8");
+      const big = await pod.exec("sh", ["-c", "head -c 1000000 /dev/zero | wc -c"]);
+      result.wc = big.stdout.trim();
+      const t1 = performance.now();
+      let n = 0;
+      const p = pod.spawn("head", ["-c", "4000000", "/dev/zero"]);
+      for await (const c of p.stdout) n += c.length;
+      result.stream = { bytes: n, ms: Math.round(performance.now() - t1), exit: await p.exit };
+      const sleeper = pod.spawn("sleep", ["100"]);
+      await sleeper.pid;
+      await sleeper.kill("SIGTERM");
+      result.kill = await sleeper.exit;
+      result.console = consoleText.slice(-400);
+      await pod.dispose();
+      result.timings.disposed = ms();
+      result.ok = true;
+    } catch (e) {
+      result.ok = false;
+      result.error = `${e?.name ?? "Error"}: ${e?.message ?? e}`;
+      result.log = out.textContent.slice(-2000);
+      result.console = consoleText.slice(-2000);
+    }
+    log(JSON.stringify(result, null, 2));
+    return result;
+  })();
+</script>

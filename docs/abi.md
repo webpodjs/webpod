@@ -140,7 +140,14 @@ writes). The C ring is `engines/qemu-wasm/src/chardev/webpod-ring.h`.
 `virtio-blk-pci,serial=...`. Each request coroutine pushes one request (ids allocated per device,
 up to 256 KiB of data, `max_transfer`), yields, and is woken by the completion bottom half, which
 matches completions by id (out of order is fine). It announces `{ kind: "blk", rx: completions, tx:
-requests }`. Discard and write-zeroes map to DISCARD and WRITE_ZEROES. The engine Worker
+requests }`. Discard and write-zeroes map to DISCARD and WRITE_ZEROES.
+
+`engines/qemu-wasm/src/net/webpod.c` is a netdev (`-netdev webpod,id=N,channel=ID[,ring-size=1M]`,
+QAPI `NetdevWebpodOptions`) behind `virtio-net-pci`: one Ethernet frame per message, no virtio-net
+header (`vnet_hdr: false`). Guest frames are pushed as they are sent; when the ring is full the
+frame stays in QEMU's queue and a 1 ms timer retries. Host frames are delivered with
+`qemu_send_packet_async`; while the NIC cannot take more the bottom half pauses until the sent
+callback. It announces `{ kind: "net", rx: to the guest, tx: from the guest }`. The engine Worker
 (`engines/qemu-wasm/host/engine-worker.js`) maps the announcements to the device table
 (`docs/host-engine.md`).
 

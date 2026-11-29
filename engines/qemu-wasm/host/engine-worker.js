@@ -9,7 +9,8 @@
 // Rings live in QEMU's own wasm memory: each "webpod" chardev (chardev/char-webpod.c) and block
 // device (block/webpod.c) allocates its pair on open and announces it through
 // Module.onWebpodChannel. Classes: console (virtconsole), agent (virtserialport), blk
-// (virtio-blk-pci, serial from the device, request format in docs/abi.md "Block requests"). The host attaches to them
+// (virtio-blk-pci, serial from the device, request format in docs/abi.md "Block requests"), net
+// (virtio-net-pci on a webpod netdev, net/webpod.c; one Ethernet frame per message). The host attaches to them
 // at the given byte offsets. Run this file as a module Worker:
 //   new Worker(new URL("engine-worker.js", import.meta.url), { type: "module" })
 
@@ -33,6 +34,7 @@ self.onmessage = (e) => {
 const DEFAULT_CMDLINE = "console=hvc0 rdinit=/init loglevel=4 mitigations=off";
 const CHARDEV_CLASSES = new Set(["console", "agent"]);
 const BLK_RING = 1 << 20;
+const NET_RING = 1 << 20;
 
 /** Builds the QEMU command line and the chardev id -> device map. */
 export function buildArgs(m) {
@@ -43,7 +45,7 @@ export function buildArgs(m) {
     "-m", String(m.memory ?? "512M"),
     "-smp", String(cpus),
     "-accel", cpus > 1 ? "tcg,tb-size=500,thread=multi" : "tcg,tb-size=500",
-    "-L", "/pack/", "-nic", "none",
+    "-L", "/pack/",
     // Entropy for the guest (QEMU's builtin backend: crypto.getRandomValues under emscripten).
     "-device", "virtio-rng-pci",
     "-kernel", "/pack/bzImage", "-initrd", "/pack/initramfs.cpio.gz",
@@ -68,6 +70,19 @@ export function buildArgs(m) {
         `if=none,id=d${id},format=raw,file.driver=webpod,file.channel=${id},file.size=${size},` +
           `file.ring-size=${cap},readonly=${d.readOnly ? "on" : "off"}${d.readOnly ? "" : ",discard=unmap"}`,
         "-device", `virtio-blk-pci,drive=d${id},serial=${serial}`,
+      );
+      continue;
+    }
+    if (d.class === "net") {
+      if (d.vnet_hdr) throw new Error(`net device ${d.id}: vnet_hdr is not supported in ABI v1`);
+      const id = `wp${d.slot}`;
+      const mac = d.mac ?? `52:54:00:12:34:${(0x56 + d.slot).toString(16).padStart(2, "0").slice(-2)}`;
+      if (!/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(mac)) throw new Error(`bad mac ${mac}`);
+      chardevs.set(id, d);
+      args.push(
+        "-netdev", `webpod,id=n${id},channel=${id},ring-size=${d.capacity ?? NET_RING}`,
+        // romfile= : no PXE option ROM (not packaged, not needed).
+        "-device", `virtio-net-pci,netdev=n${id},mac=${mac},romfile=`,
       );
       continue;
     }
