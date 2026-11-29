@@ -63,10 +63,16 @@
 
     const withTimeout = (p, ms) => Promise.race([p, new Promise((r) => setTimeout(() => r({ timeout: ms }), ms))]);
 
+    // QMP is served by QEMU's main loop: its latency measures main-loop responsiveness.
+    const qmpTimeoutMs = Number(q.get('qmpTimeout') ?? 2000);
+    const qmpLatency = (result.qmpLatencyMs = []);
     async function qmp(w, cmd) {
       if (typeof w.__qmp !== 'function') return null;
+      const started = performance.now();
       try {
-        return await withTimeout(w.__qmp(cmd), 2000);
+        const r = await withTimeout(w.__qmp(cmd), qmpTimeoutMs);
+        qmpLatency.push(r?.timeout ? null : Math.round(performance.now() - started));
+        return r;
       } catch (e) {
         return { error: String(e) };
       }
@@ -76,7 +82,7 @@
       const buf = w.__term?.buffer?.active;
       if (!buf) return null;
       const lines = [];
-      for (let i = Math.max(0, buf.length - 40); i < buf.length; i++) {
+      for (let i = Math.max(0, buf.length - Math.max(40, n)); i < buf.length; i++) {
         const s = buf.getLine(i)?.translateToString(true);
         if (s) lines.push(s);
       }
@@ -136,6 +142,7 @@
         result.done = true;
         result.outcome = st.shellMs != null ? 'shell' : st.error ? 'error' : 'timeout';
         result.final = st;
+        result.consoleFull = consoleTail(frame.contentWindow, 5000);
       }
       await post();
     }, interval);
