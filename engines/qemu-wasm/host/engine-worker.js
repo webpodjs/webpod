@@ -80,13 +80,16 @@ export function buildArgs(m) {
       }
       const serial = String(d.serial ?? d.id);
       if (!/^[A-Za-z0-9._-]{1,20}$/.test(serial)) throw new Error(`bad blk serial ${serial}`);
+      // Guest I/O must be aligned to the host's device blocks (webpod-fs BlkServer rejects others).
+      const bs = Number(d.blockSize ?? 4096);
+      if (![512, 1024, 2048, 4096].includes(bs)) throw new Error(`blk device ${d.id}: bad blockSize ${bs}`);
       const cap = d.capacity ?? BLK_RING;
       chardevs.set(id, d);
       args.push(
         "-drive",
         `if=none,id=d${id},format=raw,file.driver=webpod,file.channel=${id},file.size=${size},` +
           `file.ring-size=${cap},readonly=${d.readOnly ? "on" : "off"}${d.readOnly ? "" : ",discard=unmap"}`,
-        "-device", `virtio-blk-pci,drive=d${id},serial=${serial}`,
+        "-device", `virtio-blk-pci,drive=d${id},serial=${serial},logical_block_size=${bs},physical_block_size=${bs}`,
       );
       continue;
     }

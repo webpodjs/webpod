@@ -37,9 +37,10 @@ RUN wget -q https://mirrors.edge.kernel.org/pub/linux/kernel/people/tytso/e2fspr
     x86_64-linux-gnu-strip misc/mke2fs && install -m 755 misc/mke2fs /rootfs/sbin/mke2fs.e2fs
 COPY init /rootfs/init
 COPY pod-init /rootfs/etc/webpod-pod-init
+COPY udhcpc /rootfs/etc/webpod-udhcpc
 COPY --from=agent / /rootfs/sbin/
 RUN rm -f /rootfs/sbin/mke2fs && mv /rootfs/sbin/mke2fs.e2fs /rootfs/sbin/mke2fs && \
-    chmod 755 /rootfs/init /rootfs/etc/webpod-pod-init && \
+    chmod 755 /rootfs/init /rootfs/etc/webpod-pod-init /rootfs/etc/webpod-udhcpc && \
     mkdir -p /rootfs/proc /rootfs/sys /rootfs/dev /rootfs/tmp /rootfs/run /rootfs/root /rootfs/etc /rootfs/mnt && \
     echo 'root:x:0:0:root:/root:/bin/sh' > /rootfs/etc/passwd && \
     echo 'webpod' > /rootfs/etc/hostname && \
