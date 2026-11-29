@@ -1,0 +1,62 @@
+# @webpod/sdk
+
+High-level JS API for WebPod: `Pod.boot()`, `pod.spawn()`, `pod.fs`, feature detection and the
+cross-origin isolation fallback.
+
+Status: **v0 stub**. The API surface is in place; the default engine backend is not wired in yet,
+so `Pod.boot()` without `backend` rejects with `WebPodError` code `ENGINE_UNAVAILABLE`. Use
+`createMemoryBackend()` from `@webpod/sdk/testing` to exercise the API end to end.
+
+## Build artifacts (contract for E2E)
+
+`npm run build` (from the repo root or `packages/sdk`) emits plain ES modules with no runtime
+dependencies, loadable directly with `<script type="module">`:
+
+| Path | Purpose |
+|---|---|
+| `packages/sdk/dist/index.js` | Main entry (`@webpod/sdk`) |
+| `packages/sdk/dist/testing/index.js` | `createMemoryBackend()` (`@webpod/sdk/testing`) |
+| `packages/sdk/dist/coi-serviceworker.js` | Classic service worker for mode `coi-sw`; serve it from the page's origin |
+
+```html
+<script type="module">
+  import { Pod, detectFeatures, ensureCrossOriginIsolation } from "/sdk/dist/index.js";
+  import { createMemoryBackend } from "/sdk/dist/testing/index.js";
+
+  console.log(await detectFeatures()); // RT-004
+  const pod = await Pod.boot({ backend: createMemoryBackend() });
+  console.log(pod.mode, await pod.exec("echo", ["hi"])); // "iso" | "noiso", { code: 0, stdout: "hi\n",... }
+</script>
+```
+
+## API
+
+```ts
+const pod = await Pod.boot({ image: "webpod/node", memory: "1GiB", cpus: 2, persist: "my-project" });
+pod.mode; // "iso" (cross-origin isolated) or "noiso"
+
+const p = pod.spawn("node", ["index.js"], { cwd: "/workspace", env: { FOO: "1" }, pty: { cols: 80, rows: 24 } });
+p.stdout.pipeTo(terminal.writable); // ReadableStream<Uint8Array>; stderr separate unless pty
+const w = p.stdin.getWriter(); // WritableStream<Uint8Array>, or pass { stdin: stream | bytes | string }
+await p.resize({ cols: 120, rows: 40 });
+await p.kill("SIGINT");
+await p.exit; // { code: number | null, signal: Signal | null }
+
+await pod.exec("ls", ["-l"]); // { code, signal, stdout, stderr } as text
+await pod.fs.writeFile("/workspace/a.txt", "hi");
+await pod.fs.readFile("/workspace/a.txt", "utf8");
+await pod.fs.readdir("/"); await pod.fs.mkdir("/x", { recursive: true }); await pod.fs.stat("/x"); await pod.fs.rm("/x", { recursive: true });
+await pod.dispose(); // further calls fail with DISPOSED
+```
+
+Errors are `WebPodError` with a `code` (`ENOENT`, `EEXIST`, `ENOTDIR`, `EISDIR`, `ENOTEMPTY`, `EINVAL`,
+`ENGINE_UNAVAILABLE`, `UNSUPPORTED`, `DISPOSED`).
+
+Isolation: `isolation: "auto"` (default) picks `iso` when `crossOriginIsolated` and `noiso` otherwise
+(`cpus > 1` requires `iso`); `"require"` fails without isolation. For hosts that cannot send
+COOP/COEP, call `ensureCrossOriginIsolation({ serviceWorkerUrl: "/coi-serviceworker.js" })` before
+booting: it registers the worker, reloads once, and resolves `{ isolated, via | reason }`.
+
+## Tests
+
+`npm test` runs `node --test` against `dist/` (build first).

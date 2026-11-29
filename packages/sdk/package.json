@@ -5,8 +5,15 @@
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
+    "./testing": { "types": "./dist/testing/index.d.ts", "default": "./dist/testing/index.js" },
+    "./coi-serviceworker.js": "./dist/coi-serviceworker.js"
+  },
   "files": ["dist"],
+  "sideEffects": ["./dist/coi-serviceworker.js"],
   "scripts": {
-    "build": "tsc -p ."
+    "build": "tsc -p .",
+    "test": "node --test test/*.test.js"
   }
 }

@@ -1,0 +1,142 @@
+import { WebPodError } from "./errors.js";
+import type {
+  BackendProcess,
+  BootOptions,
+  ExecResult,
+  IsolationMode,
+  PodBackend,
+  PodConfig,
+  PodFs,
+  PodProcess,
+  SpawnOptions,
+} from "./types.js";
+import { parseSize } from "./units.js";
+
+const DEFAULT_IMAGE = "webpod/base";
+const DEFAULT_MEMORY = 512 * 1024 ** 2;
+
+function resolveConfig(options: BootOptions): PodConfig {
+  const isolated = globalThis.crossOriginIsolated === true;
+  if (options.isolation === "require" && !isolated) {
+    throw new WebPodError("UNSUPPORTED", "cross-origin isolation required (serve COOP/COEP or use ensureCrossOriginIsolation)");
+  }
+  const mode: IsolationMode = isolated ? "iso" : "noiso";
+  const cpus = options.cpus ?? 1;
+  if (!Number.isInteger(cpus) || cpus < 1) throw new WebPodError("EINVAL", `invalid cpus: ${cpus}`);
+  if (cpus > 1 && mode === "noiso") throw new WebPodError("UNSUPPORTED", "cpus > 1 requires cross-origin isolation");
+  return {
+    image: options.image ?? DEFAULT_IMAGE,
+    memoryBytes: options.memory === undefined ? DEFAULT_MEMORY : parseSize(options.memory),
+    cpus,
+    persist: options.persist ?? null,
+    mode,
+  };
+}
+
+async function defaultBackend(_config: PodConfig): Promise<PodBackend> {
+  throw new WebPodError("ENGINE_UNAVAILABLE", "the default engine is not available in this build; pass options.backend");
+}
+
+function toStream(data: ReadableStream<Uint8Array> | Uint8Array | string): ReadableStream<Uint8Array> {
+  if (data instanceof ReadableStream) return data;
+  const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;
+  return new ReadableStream({
+    start(controller) {
+      if (bytes.length > 0) controller.enqueue(bytes);
+      controller.close();
+    },
+  });
+}
+
+function rejectingWritable(message: string): WritableStream<Uint8Array> {
+  return new WritableStream({
+    start(controller) {
+      controller.error(new WebPodError("EINVAL", message));
+    },
+  });
+}
+
+async function readAll(stream: ReadableStream<Uint8Array>): Promise<string> {
+  const decoder = new TextDecoder();
+  let out = "";
+  const reader = stream.getReader();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return out + decoder.decode();
+    out += decoder.decode(value, { stream: true });
+  }
+}
+
+export class Pod {
+  readonly config: PodConfig;
+  readonly fs: PodFs;
+  #backend: PodBackend;
+  #disposed = false;
+
+  private constructor(config: PodConfig, backend: PodBackend) {
+    this.config = config;
+    this.#backend = backend;
+    this.fs = this.#guardFs(backend.fs);
+  }
+
+  static async boot(options: BootOptions = {}): Promise<Pod> {
+    const config = resolveConfig(options);
+    const source = options.backend;
+    const backend = source === undefined ? await defaultBackend(config) : typeof source === "function" ? await source(config) : source;
+    return new Pod(config, backend);
+  }
+
+  /** `iso` when running cross-origin isolated (SAB, multiple vCPUs), `noiso` otherwise. */
+  get mode(): IsolationMode {
+    return this.config.mode;
+  }
+
+  get disposed(): boolean {
+    return this.#disposed;
+  }
+
+  spawn(command: string, args: string[] = [], options: SpawnOptions = {}): PodProcess {
+    this.#check();
+    const pty = options.pty === true ? { cols: 80, rows: 24 } : options.pty || undefined;
+    const proc: BackendProcess = this.#backend.spawn({ command, args, cwd: options.cwd, env: options.env, pty });
+    if (options.stdin === undefined) return proc;
+    toStream(options.stdin)
+      .pipeTo(proc.stdin)
+      .catch(() => {});
+    return { ...proc, kill: proc.kill.bind(proc), resize: proc.resize.bind(proc), stdin: rejectingWritable("stdin was supplied by options.stdin") };
+  }
+
+  /** Runs a command to completion and collects its output as text. */
+  async exec(command: string, args: string[] = [], options: SpawnOptions = {}): Promise<ExecResult> {
+    const proc = this.spawn(command, args, { stdin: "", ...options });
+    const [stdout, stderr, status] = await Promise.all([readAll(proc.stdout), readAll(proc.stderr), proc.exit]);
+    return { ...status, stdout, stderr };
+  }
+
+  async dispose(): Promise<void> {
+    if (this.#disposed) return;
+    this.#disposed = true;
+    await this.#backend.dispose();
+  }
+
+  #check(): void {
+    if (this.#disposed) throw new WebPodError("DISPOSED", "pod has been disposed");
+  }
+
+  #guardFs(fs: PodFs): PodFs {
+    const guard =
+      <A extends unknown[], R>(fn: (...args: A) => Promise<R>) =>
+      async (...args: A): Promise<R> => {
+        this.#check();
+        return fn.apply(fs, args);
+      };
+    return {
+      readFile: guard(fs.readFile) as PodFs["readFile"],
+      writeFile: guard(fs.writeFile),
+      readdir: guard(fs.readdir),
+      mkdir: guard(fs.mkdir),
+      rm: guard(fs.rm),
+      stat: guard(fs.stat),
+    };
+  }
+}
