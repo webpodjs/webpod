@@ -2,6 +2,7 @@ import { WebPodError } from "../errors.js";
 import { createFsRouter } from "../fs-router.js";
 import { SIGNAL_NUMBERS } from "../types.js";
 import type { BackendProcess, BackendSpawnRequest, ExitStatus, FsEvent, PodBackend, PodFs, PtySize, Signal } from "../types.js";
+import { hiddenNote, visibleDeadline, visibleTimeout } from "../timers.js";
 import { AgentFs, errnoError } from "./fs.js";
 import {
   DEFAULT_WINDOW,
@@ -41,7 +42,7 @@ export interface AgentBackendOptions {
    * it is scanned for the agent's hello, requested with one Resume.
    */
   resume?: boolean;
-  /** Milliseconds to wait for the agent's hello. Default 30000. */
+  /** Milliseconds to wait for the agent's hello (visible time: a hidden page pauses it). Default 30000. */
   helloTimeoutMs?: number;
 }
 
@@ -366,14 +367,8 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
   // make the agent drop processes the new session already started. (An agent that restarts its
   // session on its own says hello anyway.)
   if (options.resume) void send({ type: "resume" }).catch(() => {});
-  const timeoutMs = options.helloTimeoutMs ?? 30000;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const agent = await Promise.race([
-    hello.promise,
-    new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new WebPodError("ENGINE_UNAVAILABLE", "guest agent did not say hello")), timeoutMs);
-    }),
-  ]).finally(() => clearTimeout(timer));
+  const helloDeadline = visibleDeadline(options.helloTimeoutMs ?? 30000, (note) => new WebPodError("ENGINE_UNAVAILABLE", `guest agent did not say hello${note}`));
+  const agent = await Promise.race([hello.promise, helloDeadline.promise]).finally(helloDeadline.cancel);
   await send({ type: "hello", version: PROTOCOL_VERSION });
 
   const agentFs = new AgentFs({
@@ -423,10 +418,10 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
     const req = nextReq++;
     const pending = new Deferred<void>();
     opRequests.set(req, pending);
-    const timer = setTimeout(() => {
-      if (opRequests.delete(req)) pending.reject(new WebPodError("EIO", `agent did not answer ${build(req).type} (outdated agent?)`));
-    }, timeoutMs);
-    void pending.promise.finally(() => clearTimeout(timer)).catch(() => {});
+    const cancel = visibleTimeout(timeoutMs, (hidden) => {
+      if (opRequests.delete(req)) pending.reject(new WebPodError("EIO", `agent did not answer ${build(req).type} (outdated agent?)${hiddenNote(hidden)}`));
+    });
+    void pending.promise.finally(cancel).catch(() => {});
     send(build(req)).catch((e) => {
       opRequests.delete(req);
       pending.reject(e);

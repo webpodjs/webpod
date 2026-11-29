@@ -1,4 +1,5 @@
 import { WebPodError } from "../errors.js";
+import { hiddenNote, visibleDeadline, visibleTimeout } from "../timers.js";
 import { type ByteChannel, PumpChannels, type PumpWorker, type RingByteChannel, ringByteChannel } from "./channel.js";
 import { QmpClient } from "./qmp.js";
 
@@ -123,7 +124,7 @@ export interface PodHostOptions {
   loadManifest?: (url: string) => Promise<EngineManifest>;
   /** Engine log lines (QEMU stderr, ...). */
   onLog?: (level: string, text: string) => void;
-  /** Milliseconds to wait for the engine's `channels`. Default 60000. */
+  /** Milliseconds to wait for the engine's `channels` (visible time: a hidden page pauses it). Default 60000. */
   bootTimeoutMs?: number;
   /** Start paused, waiting for an incoming migration (memory snapshot restore). */
   incoming?: boolean;
@@ -255,13 +256,13 @@ export class PodHost {
     if (this.#stopped) return Promise.reject(new WebPodError("DISPOSED", "engine stopped"));
     const id = this.#nextFsId++;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const cancel = visibleTimeout(30000, (hidden) => {
         this.#fsWaiters.delete(id);
-        reject(new WebPodError("EIO", `engine fs ${op} ${path}: no answer`));
-      }, 30000);
+        reject(new WebPodError("EIO", `engine fs ${op} ${path}: no answer${hiddenNote(hidden)}`));
+      });
       this.#fsWaiters.set(id, {
-        resolve: (d) => (clearTimeout(timer), resolve(d)),
-        reject: (e) => (clearTimeout(timer), reject(e)),
+        resolve: (d) => (cancel(), resolve(d)),
+        reject: (e) => (cancel(), reject(e)),
       });
       const copy = data?.slice();
       this.#worker.postMessage({ type: "fs", id, op, path, data: copy }, copy ? [copy.buffer] : []);
@@ -373,22 +374,17 @@ export class PodHost {
       assets,
       ...(options.incoming ? { incoming: true } : {}),
     });
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = visibleDeadline(options.bootTimeoutMs ?? 60000, (note) => new WebPodError("ENGINE_UNAVAILABLE", `engine did not report its channels${note}`));
     let ch: Extract<EngineMsg, { type: "channels" }>;
     try {
-      ch = await Promise.race([
-        channels,
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new WebPodError("ENGINE_UNAVAILABLE", "engine did not report its channels")), options.bootTimeoutMs ?? 60000);
-        }),
-      ]);
+      ch = await Promise.race([channels, deadline.promise]);
     } catch (e) {
       worker.terminate();
       finish({ reason: "terminated" });
       await detachAll();
       throw e;
     } finally {
-      clearTimeout(timer);
+      deadline.cancel();
     }
 
     // Devices the engine cannot provide yet are reported in `skipped`: their Workers are released.

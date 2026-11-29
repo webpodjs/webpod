@@ -129,6 +129,20 @@ isolation (`SharedArrayBuffer`). `engine.net` / `engine.blocks` attach device Wo
 lower-level `PodHost` and the ring classes (`RingProducer`, `RingConsumer`, `waitReadable`,...)
 are exported for those Workers.
 
+## Hidden pages
+
+Browsers throttle hidden pages. Chromium and Firefox run a hidden page's main-thread timers at
+about 1 Hz, so the host pumps the console, agent and QMP rings in a Worker (`engine.pumps`,
+default `"worker"`) and the guest keeps its speed. Safari freezes a background tab's JavaScript
+entirely after about 7 s (a covered window is only throttled): the pod, the agent connection and
+pending commands stop until the tab is visible again. That is WebKit platform behaviour; nothing in
+the page can keep running.
+
+Boot and command timeouts (`engine.engineTimeoutMs`, `engine.bootTimeoutMs`, agent, QMP and device
+Worker requests) count visible time only, so a pod booted or used in a background tab does not fail
+for time it never got. A timeout that fires after the page was hidden during the wait says so:
+`guest agent did not say hello (page hidden for 37 s meanwhile, not counted)`.
+
 ## Guest networking (egress)
 
 `engine.net: netWorker("/net-worker/worker.js")` attaches the net Worker (`packages/net-worker`,
