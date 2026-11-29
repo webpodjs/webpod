@@ -2,13 +2,16 @@ import { type AgentBackend, createAgentBackend } from "../agent/backend.js";
 import type { PodBackend, PodConfig, PodFs } from "../types.js";
 import type { ByteChannel } from "./channel.js";
 import { type BlockAttachment, type EngineWorker, type EngineExit, type EngineManifest, type NetAttachment, PodHost } from "./controller.js";
+import type { NetPortSink } from "./devices.js";
 
 export interface EngineOptions {
   /** URL of the engine build's manifest (docs/host-engine.md §2). */
   manifestUrl: string;
   cmdline?: string;
-  net?: NetAttachment;
-  blocks?: BlockAttachment[];
+  /** E.g. `netWorker(url)`; when it can take page connections (`openPort`), `backend.net` exposes it. */
+  net?: NetAttachment & Partial<NetPortSink>;
+  /** E.g. `await fsWorker(url, spec)`, or a function producing them (run before the engine boots). */
+  blocks?: BlockAttachment[] | (() => Promise<BlockAttachment[]>);
   /** Pod CA certificate for TLS interception, installed once the agent is up. */
   caCertificate?: string;
   /** Subtrees served outside the agent, e.g. the OPFS workspace. */
@@ -26,6 +29,8 @@ export interface EngineBackend extends AgentBackend {
   readonly host: PodHost;
   readonly console: ByteChannel;
   readonly exited: Promise<EngineExit>;
+  /** Page -> guest connections (preview, pod.fetch), when the net device supports them. */
+  readonly net: NetPortSink | null;
 }
 
 /** Boots the engine and connects to the guest agent: the backend `Pod.boot({ engine })` uses. */
@@ -36,7 +41,7 @@ export async function createEngineBackend(config: PodConfig, options: EngineOpti
     cpus: config.cpus,
     cmdline: options.cmdline,
     net: options.net,
-    blocks: options.blocks,
+    blocks: typeof options.blocks === "function" ? await options.blocks() : options.blocks,
     createWorker: options.createWorker,
     loadManifest: options.loadManifest,
     onLog: options.onLog,
@@ -68,6 +73,7 @@ export async function createEngineBackend(config: PodConfig, options: EngineOpti
     host,
     console: host.console,
     exited: host.exited,
+    net: options.net?.openPort ? { openPort: (port) => options.net!.openPort!(port) } : null,
     async dispose() {
       await agent.dispose();
       await host.stop();

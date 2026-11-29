@@ -74,16 +74,28 @@ attaches device Workers once `channels` arrives; `exit`/`error` before that is a
 
 ## 4. Device Workers
 
-The host creates them and hands over the rings; each Worker pumps its own rings.
+The host creates them and hands over the rings; each Worker pumps its own rings. SDK helpers:
+`netWorker(url, { mac, init })` and `await fsWorker(url, volumeSpec)` (`packages/sdk/src/host/devices.ts`),
+passed as `Pod.boot({ engine: { net, blocks } })`.
 
 ```ts
 // host -> device Worker
-{ type: "attach", memory: SharedArrayBuffer, toEngine: number, fromEngine: number,...device fields }
-{ type: "inbound", port: MessagePort } // net only: page-initiated connections
+{ type: "init",...spec } // fs only, before the engine boots
+{ type: "attach", memory: SharedArrayBuffer, toEngine: number, fromEngine: number,
+  mac? /* net */, serial? /* blk: one attach per disk */,...init fields }
+{ type: "inbound", port: MessagePort } // net only, transferred: page-initiated connections
 { type: "stop" }
 // device Worker -> host
-{ type: "ready" } | { type: "log", level, text } | { type: "error", message }
+{ type: "volumes", devices: { serial, sizeBytes, readOnly }[] } // fs reply to init
+{ type: "ready", serial? } // attach done
+{ type: "stopped" } // after stop (flushed); the host then terminates it
+{ type: "log", level, text } | { type: "error", message }
 ```
+
+The device Worker consumes `fromEngine` (frames / block requests) and produces into `toEngine`
+(frames / completions). The FS Worker serves both disks (`webpod-root` read-only EROFS,
+`webpod-data` ext4); their sizes come from `volumes`, so it is initialised before `boot`.
+`EngineBackend.net` (`pod.backend.net.openPort(port)`) forwards page connections to the net Worker.
 
 ## 5. Pumps and wake-ups
 

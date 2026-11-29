@@ -92,6 +92,11 @@ export class Pod {
     return this.config.mode;
   }
 
+  /** The backend this Pod runs on (e.g. an EngineBackend with `net`, `host`, `console`). */
+  get backend(): PodBackend {
+    return this.#backend;
+  }
+
   /** Guest console (hvc0) as byte streams; UNSUPPORTED for backends without one. */
   get console(): { readable: ReadableStream<Uint8Array>; writable: WritableStream<Uint8Array> } {
     const c = this.#backend.console;

@@ -5,7 +5,8 @@ import { existsSync } from "node:fs";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
-import { Pod, PodHost, RingConsumer, RingProducer, WebPodError, waitReadable } from "../dist/index.js";
+import { MessageChannel } from "node:worker_threads";
+import { Pod, PodHost, RingConsumer, RingProducer, WebPodError, fsWorker, netWorker, waitReadable } from "../dist/index.js";
 
 const agentBin = process.env.WEBPOD_AGENT_BIN ?? fileURLToPath(new URL("../../../target/debug/webpod-agent", import.meta.url));
 const skip = existsSync(agentBin) ? false : `agent binary not built: ${agentBin}`;
@@ -127,4 +128,47 @@ test("engine refusing init, unsupported config", async () => {
     PodHost.start({ manifestUrl: "http://x/m.json", loadManifest: async () => ({ ...manifest, abi: 2 }), memoryBytes: 1 << 28, cpus: 1 }),
     (e) => e.code === "UNSUPPORTED",
   );
+});
+
+function deviceWorker(file) {
+  return () => {
+    const w = new Worker(new URL(`./fixtures/${file}`, import.meta.url));
+    const adapter = { onmessage: null, onerror: null, postMessage: (m, t) => w.postMessage(m, t), terminate: () => void w.terminate() };
+    w.on("message", (data) => adapter.onmessage?.({ data }));
+    w.on("error", (e) => adapter.onerror?.({ message: e.message }));
+    return adapter;
+  };
+}
+
+test("FS and Net device Workers attach to the engine's rings", { skip }, async () => {
+  const logs = [];
+  const onLog = (_l, text) => logs.push(text);
+  const waitLog = async (re) => {
+    for (let i = 0; i < 200 && !logs.some((l) => re.test(l)); i++) await new Promise((r) => setTimeout(r, 10));
+    return logs.find((l) => re.test(l));
+  };
+  const net = netWorker("mock-net-worker.mjs", { createWorker: deviceWorker("mock-net-worker.mjs"), onLog, init: { relay: "wss://r" } });
+  const pod = await Pod.boot({
+    engine: engine({
+      onLog,
+      net,
+      blocks: () => fsWorker("mock-fs-worker.mjs", { podId: "p1" }, { createWorker: deviceWorker("mock-fs-worker.mjs"), onLog }),
+    }),
+  });
+  try {
+    assert.ok(await waitLog(/fs init pod=p1/));
+    assert.match(await waitLog(/blk webpod-root/), /size=1073741824 ro=true completion id=7 status=0 serial=webpod-root/);
+    assert.match(await waitLog(/blk webpod-data/), /size=2147483648 ro=false completion id=7 status=0 serial=webpod-data/);
+    assert.match(await waitLog(/net echo/), /net echo 60 bytes mac=52:54:00:12:34:56 extra=wss:\/\/r/);
+    // Page -> guest connection port reaches the net Worker.
+    const { port1, port2 } = new MessageChannel();
+    const reply = new Promise((r) => port1.once("message", r));
+    pod.backend.net.openPort(port2);
+    port1.postMessage({ t: "connect", port: 8080 });
+    assert.deepEqual(await reply, { t: "connected", port: 8080 });
+    port1.close();
+    assert.equal((await pod.exec("true")).code, 0);
+  } finally {
+    await pod.dispose();
+  }
 });

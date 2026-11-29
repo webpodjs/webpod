@@ -71,6 +71,8 @@ export interface DeviceRings {
 export interface NetAttachment {
   mac?: string;
   attach(rings: DeviceRings): void | Promise<void>;
+  /** Called once the engine is gone. */
+  detach?(): void | Promise<void>;
 }
 
 export interface BlockAttachment {
@@ -78,6 +80,7 @@ export interface BlockAttachment {
   sizeBytes: number;
   readOnly?: boolean;
   attach(rings: DeviceRings): void | Promise<void>;
+  detach?(): void | Promise<void>;
 }
 
 export interface PodHostOptions {
@@ -187,14 +190,14 @@ export class PodHost {
     };
     add("console");
     add("agent", { name: "org.webpod.agent" });
-    const attach: [DeviceSpec, (r: DeviceRings) => void | Promise<void>][] = [];
+    const attach: [DeviceSpec, NetAttachment | BlockAttachment][] = [];
     for (const b of options.blocks ?? []) {
-      attach.push([add("blk", { serial: b.serial, sizeBytes: b.sizeBytes, readOnly: b.readOnly ?? false }), (r) => b.attach(r)]);
+      attach.push([add("blk", { serial: b.serial, sizeBytes: b.sizeBytes, readOnly: b.readOnly ?? false }), b]);
     }
     if (options.net) {
-      const net = options.net;
-      attach.push([add("net", { vnet_hdr: false, mac: net.mac ?? "52:54:00:12:34:56" }), (r) => net.attach(r)]);
+      attach.push([add("net", { vnet_hdr: false, mac: options.net.mac ?? "52:54:00:12:34:56" }), options.net]);
     }
+    const detachAll = () => Promise.allSettled(attach.map(([, a]) => a.detach?.()));
 
     const base = new URL(options.manifestUrl, globalThis.location?.href);
     const assets = Object.fromEntries(Object.entries(manifest.assets ?? {}).map(([k, v]) => [k, new URL(v, base).href]));
@@ -247,6 +250,7 @@ export class PodHost {
     } catch (e) {
       worker.terminate();
       finish({ reason: "terminated" });
+      await detachAll();
       throw e;
     } finally {
       clearTimeout(timer);
@@ -258,6 +262,7 @@ export class PodHost {
       return { ...spec, ...info };
     });
     const host = new PodHost(manifest, worker, ch.memory, devices, started, exited, finish);
+    void exited.then(detachAll);
     // Later messages (exit after boot) only end the host.
     worker.onmessage = ({ data }) => {
       const msg = data as EngineMsg;
@@ -268,7 +273,7 @@ export class PodHost {
     };
     worker.onerror = (e) => host.#finish({ reason: "error", message: e.message ?? "engine worker error" });
     try {
-      await Promise.all(attach.map(([spec, fn]) => fn(host.rings(spec.slot))));
+      await Promise.all(attach.map(([spec, a]) => a.attach(host.rings(spec.slot))));
     } catch (e) {
       host.terminate();
       throw e;

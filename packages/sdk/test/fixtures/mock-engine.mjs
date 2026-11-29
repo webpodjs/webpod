@@ -63,6 +63,20 @@ parentPort.on("message", async (msg) => {
         pump(rx, (m) => new Promise((r) => (agentProc.stdin.write(m) ? r() : agentProc.stdin.once("drain", r))));
       } else if (d.class === "net") {
         pump(rx, (frame) => push(tx, frame));
+      } else if (d.class === "blk") {
+        // Probe the disk like the guest's virtio-blk driver would: GET_ID (abi.md block requests).
+        (async () => {
+          const req = new Uint8Array(24);
+          const dv = new DataView(req.buffer);
+          dv.setUint32(0, 7, true);
+          dv.setUint8(4, 8);
+          await push(tx, req);
+          let done;
+          while (!(done = rx.tryPop())) await waitReadable(rx, { watchdogMs: 20 });
+          const c = new DataView(done.buffer, done.byteOffset);
+          const id = new TextDecoder().decode(done.subarray(12, 12 + c.getUint32(8, true))).replace(/\0+$/, "");
+          post({ type: "log", level: "info", text: `blk ${d.serial} size=${d.sizeBytes} ro=${d.readOnly} completion id=${c.getUint32(0, true)} status=${c.getUint8(4)} serial=${id}` });
+        })();
       }
     }
     post({ type: "started" });
