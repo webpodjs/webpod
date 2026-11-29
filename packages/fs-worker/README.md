@@ -29,7 +29,9 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
   packedUrl?: false | url, // default <imageUrl>.wpz: the packed image, read instead of the blob if present
   restore?: name, force? } // restore a snapshot before serving (refused if taken on another image)
 { type: "attach", serial: "webpod-root"|"webpod-data" | id: "webpod-ws", memory, toEngine, fromEngine }
-{ type: "fs-port", port: MessagePort } // transferred; page PodFs RPC (src/rpc.js)
+{ type: "fs-port", port: MessagePort } // transferred; page PodFs RPC (src/rpc.js); a request with
+                                         // settle: true is answered once the guest replayed the
+                                         // creates and deletes so far (or after 2 s)
 { type: "stats" } // -> { type: "stats", root: { fetchedBytes, transferredBytes,
                                          // packed, packFallback?, fetchRequests, cacheHits, memoryHits } }
 { type: "trace" } // -> { type: "trace", manifest, chunks }: boot profile

@@ -171,20 +171,43 @@ async function run() {
     p9(118, 4, u32(1), u64(0), u32(5), enc.encode("guest")), p9(120, 5, u32(1))]);
   check("9p session", rep.length === 6 && rep.map((m) => m[4]).join() === "101,105,111,15,119,121", rep.map((m) => m[4]));
 
-  // Page side over the PodFs port.
+  // Page side over the PodFs port. Its changes are replayed by the "agent" (as FsNotify does: a
+  // create is renamed away and back), through the same 9P session: writes that create resolve
+  // only once that is done. 9P exchanges are serialized (one reply queue).
+  let p9q = Promise.resolve();
+  const p9x = (msgs) => (p9q = p9q.then(() => exchange(ws, msgs)));
+  let p9tag = 500;
+  const replayed = [];
+  const replay = async (path) => {
+    const parts = path.replace(/^\/workspace\/?/, "").split("/");
+    const name = parts.pop();
+    const out = await p9x([p9(110, p9tag++, u32(0), u32(900), u16(parts.length), ...parts),
+      p9(74, p9tag++, u32(900), name, u32(900), name + ".~wp"), p9(74, p9tag++, u32(900), name + ".~wp", u32(900), name), p9(120, p9tag++, u32(900))]);
+    replayed.push({ path, at: performance.now(), ok: out.every((m) => m[4] !== 7) });
+  };
   const { port1, port2 } = new MessageChannel();
   wk.w.postMessage({ type: "fs-port", port: port2 }, [port2]);
   const pageChanges = [];
-  const fs = createWorkspaceFs(port1, { onPageChanges: (e) => pageChanges.push(...e) });
+  const fs = createWorkspaceFs(port1, { onPageChanges: (e) => {
+    pageChanges.push(...e);
+    for (const c of e) if (c.type === "create") replay(c.path);
+  } });
   const watched = [];
   await fs.watch("/workspace", (e) => watched.push(...e), { recursive: true });
   check("page reads guest file", (await fs.readFile("/workspace/g.txt", "utf8")) === "guest");
   await fs.mkdir("/workspace/src/deep", { recursive: true });
   await fs.writeFile("/workspace/src/p.txt", "from page");
-  rep = await exchange(ws, [p9(110, 6, u32(0), u32(2), u16(2), "src", "p.txt"), p9(12, 7, u32(2), u32(0)), p9(116, 8, u32(2), u64(0), u32(100))]);
+  const written = performance.now();
+  const pr = replayed.find((x) => x.path === "/workspace/src/p.txt");
+  check("a page create resolves after the guest replayed it", pr?.ok && pr.at <= written && written - pr.at < 1000, { replayed, written });
+  rep = await p9x([p9(110, 6, u32(0), u32(2), u16(2), "src", "p.txt"), p9(12, 7, u32(2), u32(0)), p9(116, 8, u32(2), u64(0), u32(100))]);
   const rd = rep[2];
   check("guest reads page file", dec.decode(rd.subarray(11, 11 + new DataView(rd.buffer, rd.byteOffset).getUint32(7, true))) === "from page");
-  rep = await exchange(ws, [p9(110, 9, u32(0), u32(3), u16(0)), p9(14, 10, u32(3), "later.txt", u32(0o102), u32(0o600), u32(1000)), p9(120, 11, u32(3))]);
+  rep = await p9x([p9(110, 9, u32(0), u32(3), u16(0)), p9(14, 10, u32(3), "later.txt", u32(0o102), u32(0o600), u32(1000)), p9(120, 11, u32(3))]);
+  // Changes to existing files do not wait for a replay.
+  let t0 = performance.now();
+  await fs.chmod("/workspace/src/p.txt", 0o644);
+  const modifyMs = performance.now() - t0;
   await new Promise((res) => setTimeout(res, 150));
   check("onPageChanges gets page changes", pageChanges.some((e) => e.type === "create" && e.path === "/workspace/src/p.txt"), pageChanges);
   check("watch gets guest changes", watched.some((e) => e.type === "create" && e.path === "/workspace/later.txt"), watched);
@@ -194,6 +217,15 @@ async function run() {
   const stats = await wk.request({ type: "stats" }, (m) => m.type === "stats");
   check("lazy root fetched little", stats.root.fetchedBytes > 0 && stats.root.fetchedBytes < image.length, stats.root);
   fs.close();
+  // With nobody replaying (the replaying client is closed), a create waits 2 s at most.
+  const sc = new MessageChannel();
+  wk.w.postMessage({ type: "fs-port", port: sc.port2 }, [sc.port2]);
+  const silent = createWorkspaceFs(sc.port1, { onPageChanges: () => {} });
+  t0 = performance.now();
+  await silent.writeFile("/workspace/src/deep/unreplayed.txt", "x");
+  const unreplayedMs = performance.now() - t0;
+  silent.close();
+  check("only creates and deletes wait, and not forever", modifyMs < 500 && unreplayedMs > 1500 && unreplayedMs < 4000, { modifyMs, unreplayedMs });
 
   // Stop, restart: everything persists.
   await wk.request({ type: "stop" }, (m) => m.type === "stopped");

@@ -77,6 +77,14 @@ OPFS tree would make `mv dir`, `ln` and `chmod` slow or impossible. Proposed ins
   - delete: `open(p, O_CREAT|O_EXCL)` + `unlink(p)` -> `IN_CREATE` + `IN_DELETE`.
   The host suppresses the events these replays generate on its own side. New agent message
   (@kite): `FsNotify { changes: [(kind u8, path str)] }`, host -> guest, no reply.
+  - The create replay hides the file while it is renamed away: a guest process opening it in that
+    moment gets ENOENT (15-20% of `writeFile` + immediate `exec cat` did). So a page change
+    that creates or deletes resolves only after its replay: the SDK's `createWorkspaceFs`, when
+    it has a replay consumer (`onPageChanges`), sends mutating RPCs with `settle`; the FS
+    Worker flushes the events at once, notes each page create/delete by path, and answers once the
+    guest's own event for that path (the rename back, the unlink) has come through its 9P server,
+    or after 2 s (nothing mounted, or no agent replaying). Modifies do not wait. Cost: about 50 ms
+    per created file under TCG (Chromium), shared by concurrent writes.
 
 ## 4. SDK and tabs
 

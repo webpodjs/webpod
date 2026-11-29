@@ -42,10 +42,10 @@ function fakeWorkspace() {
   };
 }
 
-function setup(opts) {
+function setup(opts, settle) {
   const ws = fakeWorkspace();
   const { port1, port2 } = new MessageChannel();
-  const broadcast = serveWorkspace(ws, port2);
+  const broadcast = serveWorkspace(ws, port2, settle);
   const fs = createWorkspaceFs(port1, opts);
   return { ws, fs, broadcast, close: () => { fs.close(); port2.close(); } };
 }
@@ -94,6 +94,33 @@ test("events: page changes go to onPageChanges, watchers filter by path", async 
     assert.deepEqual(flat.map((e) => e.path), ["/workspace/x", "/workspace/srcfoo"]);
   } finally {
     close();
+  }
+});
+
+test("with a replay consumer, changes resolve after the guest replayed them", async () => {
+  let release;
+  let settles = 0;
+  const settle = () => (settles++, new Promise((r) => (release = r)));
+  const { fs, close } = setup({ onPageChanges: () => {} }, settle);
+  try {
+    let done = false;
+    const w = fs.writeFile("/workspace/new.txt", "x").then(() => (done = true));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(done, false, "waits for the replay");
+    assert.equal(settles, 1);
+    release();
+    await w;
+    assert.equal(await fs.readFile("/workspace/new.txt", "utf8"), "x"); // reads do not settle
+    assert.equal(settles, 1);
+  } finally {
+    close();
+  }
+  // Without one (no guest to replay to), nothing waits.
+  const plain = setup({}, () => new Promise(() => {}));
+  try {
+    await plain.fs.writeFile("/workspace/a", "y");
+  } finally {
+    plain.close();
   }
 });
 
