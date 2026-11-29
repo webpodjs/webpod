@@ -108,7 +108,10 @@ done, before which Java may not trust it. `backend.installCa(pem)` does the same
 `pod.fs` then covers the whole guest file system through the agent. `mounts` routes subtrees to
 other `PodFs` implementations (longest prefix wins, paths passed through unchanged), e.g.
 `{ "/workspace": opfsWorkspaceFs }` for the OPFS-backed shared workspace; `createFsRouter(root,
-mounts)` is exported for custom setups. Renames across mounts fail with `EXDEV`.
+mounts)` is exported for custom setups (a `null` mount gives a subtree back to the agent). Renames
+across mounts fail with `EXDEV`. The workspace's local paths (FS Worker `workspace.localPaths`,
+default `["node_modules"]`) stay on the guest's data disk, bind mounted over the share after it is
+mounted, and `pod.fs` reaches them through the agent (`docs/design/workspace-fs.md` §5).
 
 ```ts
 await pod.fs.writeFile("/workspace/big.bin", readableStream); // chunked, any size

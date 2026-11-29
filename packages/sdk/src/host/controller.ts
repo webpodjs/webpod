@@ -117,6 +117,11 @@ export interface ShareAttachment {
   msize: number;
   /** Where the guest mounts it (the host asks the agent once it answers). */
   mountPoint?: string;
+  /**
+   * Subdirectories (relative to `mountPoint`) the guest keeps on its data disk instead, bind
+   * mounted over the share (e.g. node_modules: many small files the page does not need).
+   */
+  localPaths?: string[];
   attach(rings: DeviceRings): void | Promise<void>;
   detach?(): void | Promise<void>;
 }

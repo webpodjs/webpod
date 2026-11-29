@@ -16,9 +16,10 @@ const OPS = new Set(["readFile", "readAt", "write", "readdir", "mkdir", "rm", "s
 
 /**
  * Serves `ws` (a WorkspaceFs) on `port`; `settle` resolves once the guest has replayed the page
- * changes so far. Returns a function that broadcasts change events.
+ * changes so far; `hidden(path)`: left out of directory listings (the workspace's local paths,
+ * which the guest keeps on its data disk). Returns a function that broadcasts change events.
  */
-export function serveWorkspace(ws, port, settle = async () => {}) {
+export function serveWorkspace(ws, port, settle = async () => {}, hidden = () => false) {
   port.onmessage = async ({ data }) => {
     const { id, op, args } = data ?? {};
     if (!OPS.has(op) || !Array.isArray(args)) {
@@ -26,7 +27,11 @@ export function serveWorkspace(ws, port, settle = async () => {}) {
       return;
     }
     try {
-      const value = await ws[op](...args);
+      let value = await ws[op](...args);
+      if (op === "readdir") {
+        const dir = String(args[0]).replace(/\/+$/, "");
+        value = value.filter((e) => !hidden(`${dir}/${e.name}`));
+      }
       if (data.settle) await settle();
       const transfer = value instanceof Uint8Array ? [value.buffer] : [];
       port.postMessage({ id, ok: true, value }, transfer);

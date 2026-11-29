@@ -170,6 +170,10 @@ async function run() {
     p9(110, 2, u32(0), u32(1), u16(0)), p9(14, 3, u32(1), "g.txt", u32(0o102), u32(0o644), u32(1000)),
     p9(118, 4, u32(1), u64(0), u32(5), enc.encode("guest")), p9(120, 5, u32(1))]);
   check("9p session", rep.length === 6 && rep.map((m) => m[4]).join() === "101,105,111,15,119,121", rep.map((m) => m[4]));
+  // A local path (default node_modules): the guest's bind mount point, hidden from the page.
+  check("volumes list the local paths", JSON.stringify(vol.devices[2].localPaths) === '["node_modules"]', vol.devices[2]);
+  rep = await exchange(ws, [p9(72, 40, u32(0), "node_modules", u32(0o755), u32(0))]);
+  check("guest makes the local path's mount point", rep[0][4] === 73, rep.map((m) => m[4]));
 
   // Page side over the PodFs port. Its changes are replayed by the "agent" (as FsNotify does: a
   // create is renamed away and back), through the same 9P session: writes that create resolve
@@ -211,6 +215,8 @@ async function run() {
   await new Promise((res) => setTimeout(res, 150));
   check("onPageChanges gets page changes", pageChanges.some((e) => e.type === "create" && e.path === "/workspace/src/p.txt"), pageChanges);
   check("watch gets guest changes", watched.some((e) => e.type === "create" && e.path === "/workspace/later.txt"), watched);
+  check("local paths are hidden from the page", !(await fs.readdir("/workspace")).some((e) => e.name === "node_modules") &&
+    !watched.some((e) => e.path.startsWith("/workspace/node_modules")), watched);
   const st = await fs.stat("/workspace/later.txt");
   check("guest file mode visible to page", (st.mode & 0o777) === 0o600 && st.type === "file", st);
   check("ENOENT", await fs.readFile("/workspace/none").then(() => false, (e) => e.code === "ENOENT"));

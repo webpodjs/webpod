@@ -17,7 +17,7 @@ parentPort.on("message", async (msg) => {
       { serial: "webpod-root", sizeBytes: 1 << 30, readOnly: true, indirect: true },
       { serial: "webpod-data", sizeBytes: 2 ** 31, readOnly: false },
     ];
-    if (msg.workspace) devices.push({ class: "9p", id: "webpod-ws", msize: 1 << 20 });
+    if (msg.workspace) devices.push({ class: "9p", id: "webpod-ws", msize: 1 << 20, ...(msg.workspace.localPaths ? { localPaths: msg.workspace.localPaths } : {}) });
     post({ type: "volumes", devices, ephemeral: { data: "", workspace: "no-opfs" }, dataFresh: workerData?.dataFresh === true && !msg.restore });
     post({ type: "log", level: "info", text: `fs init pod=${msg.podId}` });
   } else if (msg.type === "attach" && msg.id === "webpod-ws") {
