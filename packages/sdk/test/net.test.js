@@ -8,6 +8,7 @@ import { createMemoryBackend } from "../dist/testing/index.js";
 // A simulated net Worker speaking the InboundBridge port protocol, with a few guest services.
 function mockNet() {
   const seen = [];
+  const acks = [];
   const sink = {
     openPort(port) {
       let req = null;
@@ -64,13 +65,13 @@ function mockNet() {
         } else if (m.t === "close" && tcp) {
           reply({ t: "closed" });
         } else if (m.t === "ack") {
-          seen.push({ ack: m.bytes });
+          acks.push(m.bytes);
         }
       };
       port.start();
     },
   };
-  return { sink, seen };
+  return { sink, seen, acks };
 }
 
 const boot = (net) => Pod.boot({ backend: createMemoryBackend({ net }) });
