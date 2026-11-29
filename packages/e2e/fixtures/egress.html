@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>WebPod egress primitives</title>
+  <style>body { font: 13px/1.4 ui-monospace, Menlo, monospace; margin: 1rem; } pre { white-space: pre-wrap; }</style>
+</head>
+<body>
+  <h1>WebPod egress primitives</h1>
+  <p id="status">running…</p>
+  <pre id="out"></pre>
+  <!--
+    Query: ?context=window|worker|both (default both), ?only=check1,check2,
+    ?echo=<origin>&tls=<origin> (default: this port + 1 / + 2), ?report=<id>.
+    Result: window.__webpodEgress, a Promise of { window?, worker? }.
+  -->
+  <script type="module">
+    import { defaultOrigins, runEgress } from './egress.js';
+
+    const q = new URLSearchParams(location.search);
+    const context = q.get('context') ?? 'both';
+    const options = { origins: defaultOrigins(location), only: q.get('only')?.split(',').filter(Boolean) };
+
+    function inWorker() {
+      return new Promise((resolve) => {
+        const w = new Worker(new URL('./egress-worker.js', import.meta.url), { type: 'module' });
+        w.onmessage = (e) => {
+          w.terminate();
+          resolve(e.data);
+        };
+        w.onerror = (e) => resolve({ context: 'worker', error: { name: 'WorkerError', message: e.message } });
+        w.postMessage(options);
+      });
+    }
+
+    window.__webpodEgress = (async () => {
+      const result = {};
+      if (context !== 'worker') result.window = await runEgress(options);
+      if (context !== 'window') result.worker = await inWorker();
+      document.getElementById('out').textContent = JSON.stringify(result, null, 2);
+      const id = q.get('report');
+      if (id) {
+        await fetch('/__report?id=' + encodeURIComponent(id), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(result),
+        }).catch(() => {});
+      }
+      document.getElementById('status').textContent = 'done';
+      return result;
+    })();
+  </script>
+</body>
+</html>

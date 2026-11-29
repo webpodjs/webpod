@@ -391,6 +391,7 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
         env: Object.entries(req.env ?? {}),
         cwd: req.cwd ?? null,
         pty: req.pty ?? null,
+        user: req.user ?? null,
       }).catch((e) => {
         procs.delete(id);
         proc.fail(e);

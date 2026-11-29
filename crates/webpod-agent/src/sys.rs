@@ -153,3 +153,14 @@ pub fn poll_readable(fd: libc::c_int, timeout_ms: i32) -> io::Result<bool> {
         n => Ok(n > 0),
     }
 }
+
+/// For `pre_exec`: switch to `uid`/`gid` with `groups` as supplementary groups (agent runs as root).
+pub fn drop_privileges(uid: u32, gid: u32, groups: &[u32]) -> io::Result<()> {
+    // SAFETY: async-signal-safe syscalls between fork and exec; `groups` outlives the call.
+    unsafe {
+        check(libc::setgroups(groups.len(), groups.as_ptr()))?;
+        check(libc::setgid(gid))?;
+        check(libc::setuid(uid))?;
+    }
+    Ok(())
+}

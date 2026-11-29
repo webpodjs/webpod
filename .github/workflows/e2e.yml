@@ -36,7 +36,9 @@ jobs:
         if: always()
         with:
           name: probe-${{ matrix.browser }}
-          path: packages/e2e/test-results/probe/
+          path: |
+            packages/e2e/test-results/probe/
+            packages/e2e/test-results/egress/
           if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         if: failure()

@@ -93,6 +93,7 @@ impl Host {
             env: vec![],
             cwd: None,
             pty: None,
+            user: None,
         };
         f(&mut req);
         self.send(HostMsg::Spawn(req));
@@ -778,4 +779,43 @@ fn fs_notify_replays_external_changes_for_inotify() {
     names.sort();
     assert_eq!(names, ["a", "b"]);
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn image_config_sets_env_cwd_and_user() {
+    let dir = scratch("image");
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = format!("{dir}/image.json");
+    std::fs::write(
+        &config,
+        r#"{ "env": ["FOO=from image", "PATH=/usr/bin:/bin"], "workingDir": "/tmp", "user": "nobody", "cmd": ["sh"] }"#,
+    )
+    .unwrap();
+    let mut host = Host::start_with(&[
+        ("WEBPOD_AGENT_IMAGE_CONFIG", &config),
+        ("AGENT_ONLY", "leak"),
+    ]);
+    let script = "echo $FOO; pwd; id -u; echo $USER; echo x$AGENT_ONLY";
+    let r = host.run("sh", &["-c", script], |_| {});
+    assert_eq!(r.status, Some(ExitStatus::Code(0)), "{}", text(&r.stderr));
+    let nobody = std::fs::read_to_string("/etc/passwd")
+        .unwrap()
+        .lines()
+        .find(|l| l.starts_with("nobody:"))
+        .map(|l| l.split(':').nth(2).unwrap().to_string())
+        .unwrap();
+    assert_eq!(
+        text(&r.stdout),
+        format!("from image\n/tmp\n{nobody}\nnobody\nx\n")
+    );
+    // Per-spawn overrides: user, cwd, env.
+    let r = host.run("sh", &["-c", "id -u; pwd; echo $FOO"], |req| {
+        req.user = Some("0:0".into());
+        req.cwd = Some("/".into());
+        req.env = vec![("FOO".into(), "override".into())];
+    });
+    assert_eq!(text(&r.stdout), "0\n/\noverride\n");
+    let r = host.run("true", &[], |req| req.user = Some("no-such-user".into()));
+    assert_eq!(r.failed, Some(22)); // EINVAL
+    std::fs::remove_dir_all(&dir).unwrap();
 }

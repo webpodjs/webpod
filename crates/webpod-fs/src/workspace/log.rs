@@ -265,7 +265,7 @@ fn write_op(w: &mut Vec<u8>, op: &Op) {
     match op {
         Op::Put(n) => {
             let a = &n.attr;
-            w.push(1);
+            w.push(if n.inline.is_some() { 5 } else { 1 });
             w.extend_from_slice(&a.ino.to_le_bytes());
             w.push(a.kind as u8);
             for v in [a.perm, a.uid, a.gid, a.nlink] {
@@ -283,6 +283,9 @@ fn write_op(w: &mut Vec<u8>, op: &Op) {
             for (k, v) in &n.xattrs {
                 put_bytes(w, k);
                 put_bytes(w, v);
+            }
+            if let Some(data) = &n.inline {
+                put_bytes(w, data);
             }
         }
         Op::Del(ino) => {
@@ -336,7 +339,7 @@ impl Reader<'_> {
     }
     fn op(&mut self) -> Option<Op> {
         Some(match self.u8()? {
-            1 => {
+            tag @ (1 | 5) => {
                 let ino = self.u64()?;
                 let kind = Kind::from_u8(self.u8()?)?;
                 let (perm, uid, gid, nlink) = (self.u32()?, self.u32()?, self.u32()?, self.u32()?);
@@ -363,6 +366,7 @@ impl Reader<'_> {
                     let k = self.bytes()?;
                     xattrs.insert(k, self.bytes()?);
                 }
+                let inline = if tag == 5 { Some(self.bytes()?) } else { None };
                 Op::Put(Box::new(Node {
                     attr,
                     xattrs,
@@ -370,6 +374,7 @@ impl Reader<'_> {
                     entries: BTreeMap::new(),
                     parent,
                     name,
+                    inline,
                     pins: 0,
                 }))
             }
@@ -417,13 +422,17 @@ mod tests {
             entries: BTreeMap::new(),
             parent: 0,
             name: vec![],
+            inline: None,
             pins: 0,
         }
     }
 
     fn ops() -> Vec<Op> {
+        let mut inline = node(6);
+        inline.inline = Some(b"tiny".to_vec());
         vec![
             Op::Put(Box::new(node(5))),
+            Op::Put(Box::new(inline)),
             Op::Link {
                 dir: 1,
                 name: b"a".to_vec(),
