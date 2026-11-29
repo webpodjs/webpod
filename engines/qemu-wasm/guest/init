@@ -1,5 +1,6 @@
 #!/bin/sh
-# webpod minimal init: mount the basics and run a shell on the console (virtio-console hvc0).
+# webpod minimal init: mount the basics, expose virtio-serial ports by name, start the agent and
+# run a shell on the console (virtio-console hvc0).
 export PATH=/sbin:/bin:/usr/sbin:/usr/bin HOME=/root TERM=xterm-256color
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
@@ -10,6 +11,19 @@ mount -t tmpfs tmpfs /tmp
 mount -t tmpfs tmpfs /run
 hostname -F /etc/hostname
 ip link set lo up 2>/dev/null
+
+# No udev: create /dev/virtio-ports/<name> like its rules do.
+mkdir -p /dev/virtio-ports
+for port in /sys/class/virtio-ports/*; do
+  [ -r "$port/name" ] || continue
+  name=$(cat "$port/name")
+  [ -n "$name" ] && ln -sf "/dev/${port##*/}" "/dev/virtio-ports/$name"
+done
+
+if [ -x /sbin/webpod-agent ] && [ -e /dev/virtio-ports/org.webpod.agent ]; then
+  (while true; do /sbin/webpod-agent; sleep 1; done) </dev/null >/dev/null 2>&1 &
+fi
+
 up=$(cut -d' ' -f1 /proc/uptime)
 echo "webpod: init ready after ${up}s"
 cd /root

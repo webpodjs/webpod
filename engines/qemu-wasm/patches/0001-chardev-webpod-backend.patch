@@ -1,0 +1,56 @@
+diff --git a/chardev/meson.build b/chardev/meson.build
+index 6d56ad3..bb7fb2f 100644
+--- a/chardev/meson.build
++++ b/chardev/meson.build
+@@ -12,6 +12,9 @@ chardev_ss.add(files(
+   'char-udp.c',
+   'char.c',
+ ))
++if cc.get_define('__EMSCRIPTEN__') != ''
++  chardev_ss.add(files('char-webpod.c'))
++endif
+ chardev_ss.add(when: 'CONFIG_POSIX', if_true: [files(
+   'char-fd.c',
+   'char-pty.c',
+diff --git a/meson.build b/meson.build
+index c748cae..57094bb 100644
+--- a/meson.build
++++ b/meson.build
+@@ -2221,6 +2221,7 @@ config_host_data.set('CONFIG_SPICE_PROTOCOL_MINOR', spice_protocol.version().spl
+ config_host_data.set('CONFIG_SPICE_PROTOCOL_MICRO', spice_protocol.version().split('.')[2])
+ endif
+ config_host_data.set('CONFIG_SPICE', spice.found())
++config_host_data.set('CONFIG_WEBPOD_CHARDEV', cc.get_define('__EMSCRIPTEN__') != '')
+ config_host_data.set('CONFIG_X11', x11.found())
+ config_host_data.set('CONFIG_DBUS_DISPLAY', dbus_display)
+ config_host_data.set('CONFIG_CFI', get_option('cfi'))
+diff --git a/qapi/char.json b/qapi/char.json
+index c1bab7b..7c2bbc6 100644
+--- a/qapi/char.json
++++ b/qapi/char.json
+@@ -466,6 +466,8 @@
+ #
+ # @ringbuf: Since 1.6
+ #
++# @webpod: webpod shared-memory ring pair (emscripten builds only)
++#
+ # @memory: Since 1.5
+ #
+ # Since: 1.4
+@@ -492,6 +494,7 @@
+             { 'name': 'dbus', 'if': 'CONFIG_DBUS_DISPLAY' },
+             'vc',
+             'ringbuf',
++            { 'name': 'webpod', 'if': 'CONFIG_WEBPOD_CHARDEV' },
+             # next one is just for compatibility
+             'memory' ] }
+ 
+@@ -638,6 +641,8 @@
+                       'if': 'CONFIG_DBUS_DISPLAY' },
+             'vc': 'ChardevVCWrapper',
+             'ringbuf': 'ChardevRingbufWrapper',
++            'webpod': { 'type': 'ChardevRingbufWrapper',
++                        'if': 'CONFIG_WEBPOD_CHARDEV' },
+             # next one is just for compatibility
+             'memory': 'ChardevRingbufWrapper' } }
+ 

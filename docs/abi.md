@@ -89,7 +89,7 @@ does not assume a threading model).
 | net | engine -> host, host -> engine | one Ethernet frame, no virtio-net header |
 | console | engine -> host, host -> engine | a chunk of bytes; messages carry no framing meaning |
 | block | engine -> host requests, host -> engine completions | see below (data inline) |
-| vsock | engine -> host, host -> engine | to be specified with |
+| agent | engine -> host, host -> engine | byte stream of the agent protocol (`docs/agent-protocol.md`), arbitrary chunks; framing belongs to the protocol, ring message boundaries carry no meaning. QEMU: `virtserialport name=org.webpod.agent` on a `webpod` chardev; guest path `/dev/virtio-ports/org.webpod.agent` |
 
 ### Block requests (channel mode)
 
@@ -123,6 +123,19 @@ A request's data must fit one message (`capacity / 2 - 4 - 24`); with the defaul
 engine uses `max_transfer = 256 KiB`. The host validates every header (unknown `op` -> UNSUPP;
 misaligned, out-of-range or oversized `len` -> IOERR) and never panics. The codec lives in
 `webpod_abi::blk`.
+
+### QEMU-Wasm implementation
+
+`engines/qemu-wasm/src/chardev/char-webpod.c` adds a `webpod` chardev backend (`-chardev
+webpod,id=ID,size=CAPACITY`) used for console and agent ports. On open it allocates its two rings
+in QEMU's linear memory (the wasm memory, a `SharedArrayBuffer` with pthreads) and announces them
+on the main runtime thread through `Module.onWebpodChannel({ id, rx, tx, capacity })`, where `rx` is
+the host -> engine ring and `tx` the engine -> host ring, both byte offsets. A dedicated thread
+sleeps on the rx head word and schedules a bottom half that feeds the frontend as fast as it
+accepts data; guest writes block while the host drains the tx ring (virtio consoles drop short
+writes). The C ring is `engines/qemu-wasm/src/chardev/webpod-ring.h`. The engine Worker
+(`engines/qemu-wasm/host/engine-worker.js`) maps the announcements to the device table
+(`docs/host-engine.md`).
 
 ## Virtqueue mode
 
