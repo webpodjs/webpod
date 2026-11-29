@@ -34,6 +34,7 @@ strings are `u32 LE length` + bytes (strings UTF-8). Body at most 1 MiB; data ch
 | 0x05 | Signal | id, signal u8 (Linux number) |
 | 0x06 | Resize | id, cols u16, rows u16 |
 | 0x07 | OutputAck | id, stream u8 (1 stdout, 2 stderr), bytes u32 |
+| 0x08 | Fs | req u32, op u8, op fields (below) |
 
 | Tag | Guest -> host | Fields |
 |---|---|---|
@@ -44,6 +45,8 @@ strings are `u32 LE length` + bytes (strings UTF-8). Body at most 1 MiB; data ch
 | 0x85 | StdinAck | id, bytes u32 |
 | 0x86 | Exited | id, kind u8 (0 code, 1 signal), code i32 or signal u8 |
 | 0x87 | Error | message str |
+| 0x88 | FsResult | req u32, kind u8, reply fields (below) |
+| 0x89 | FsEvents | watch u32, [(kind u8, path str)] — kind 1 create, 2 modify, 3 delete, 4 overflow |
 
 `opt` = u8 0/1 then the value; `[T]` = u32 count then elements.
 
@@ -59,6 +62,36 @@ strings are `u32 LE length` + bytes (strings UTF-8). Body at most 1 MiB; data ch
   backpressures the guest process instead of buffering without bound. Symmetrically the host keeps
   at most 256 KiB of Stdin unacknowledged by StdinAck.
 - Exited is sent after all Output of that process.
+
+## File system
+
+Host requests carry a host-chosen `req` id; each gets exactly one FsResult, possibly out of
+order (the agent runs requests concurrently). Paths must be absolute. Errors carry the Linux
+errno. Reads and writes are positional chunks of at most 512 KiB, so files of any size stream
+without per-file state in the guest.
+
+| op | Fields | Reply |
+|---|---|---|
+| 0 Stat | path str, follow bool (false = lstat) | Stat |
+| 1 ReadDir | path | Entries (sorted by name) |
+| 2 Mkdir | path, mode u32, recursive bool | Unit |
+| 3 Remove | path, recursive bool | Unit |
+| 4 Rename | from str, to str | Unit |
+| 5 Chmod | path, mode u32 | Unit |
+| 6 Symlink | target str, path str | Unit |
+| 7 ReadLink | path | Path |
+| 8 Read | path, offset u64, len u32 | Data (empty at EOF) |
+| 9 Write | path, offset u64, data bytes, create bool, truncate bool, mode u32 | Unit |
+| 10 Watch | watch u32, path, recursive bool | Unit, then FsEvents until Unwatch |
+| 11 Unwatch | watch u32 | Unit |
+
+FsResult kinds: 0 error (errno i32, message str), 1 Unit, 2 Stat (type u8: 1 file 2 dir
+3 symlink 4 other, mode u32, size u64, mtime_ms i64), 3 Entries [(name str, type u8)], 4 Path str,
+5 Data bytes.
+
+Watches use inotify (recursive watches follow new directories, not symlinks). Events are batched
+until 30 ms of quiet (at most 200 ms or 512 events per batch); repeats and a modify right after a
+create in the same batch are dropped. `overflow` means events were lost: rescan.
 
 ## Building
 

@@ -5,23 +5,25 @@ import { existsSync } from "node:fs";
 import { Readable, Writable } from "node:stream";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { Pod, WebPodError, createAgentBackend } from "../dist/index.js";
+import { Pod, WebPodError, createAgentBackend, createFsRouter } from "../dist/index.js";
+import { createMemoryBackend } from "../dist/testing/index.js";
 import { FrameDecoder, decodeGuestMsg, encodeHostMsg } from "../dist/agent/protocol.js";
 
 const bin = process.env.WEBPOD_AGENT_BIN ?? fileURLToPath(new URL("../../../target/debug/webpod-agent", import.meta.url));
 const skip = existsSync(bin) ? false : `agent binary not built: ${bin}`;
 
-async function bootAgentPod() {
+async function bootAgentPod(mounts) {
   const child = spawn(bin, ["--stdio"], { stdio: ["pipe", "pipe", "inherit"] });
   const backend = await createAgentBackend({
     transport: { readable: Readable.toWeb(child.stdout), writable: Writable.toWeb(child.stdin) },
+    mounts,
   });
   const pod = await Pod.boot({ backend });
   return { pod, backend, child };
 }
 
-async function withPod(fn) {
-  const { pod, backend, child } = await bootAgentPod();
+async function withPod(fn, mounts) {
+  const { pod, backend, child } = await bootAgentPod(mounts);
   try {
     await fn(pod, backend);
   } finally {
@@ -108,6 +110,87 @@ test("pty: size, resize, interactive stdin (RT-012)", { skip }, () =>
     assert.match(out, /40 120/);
     assert.equal((await p.exit).code, 0);
   }));
+
+const scratch = (tag) => `/tmp/webpod-sdk-test-${tag}-${process.pid}-${Math.random().toString(36).slice(2)}`;
+
+test("fs over the agent: files, dirs, links, streaming", { skip }, () =>
+  withPod(async (pod) => {
+    const root = scratch("fs");
+    await pod.fs.mkdir(`${root}/a/b`, { recursive: true });
+    await pod.fs.writeFile(`${root}/a/hello.txt`, "hello");
+    assert.equal(await pod.fs.readFile(`${root}/a/hello.txt`, "utf8"), "hello");
+    // Shared with processes in the guest.
+    assert.equal((await pod.exec("cat", [`${root}/a/hello.txt`])).stdout, "hello");
+
+    const big = new Uint8Array(1_500_000).map((_, i) => i % 253);
+    const parts = [big.subarray(0, 700_000), big.subarray(700_000)];
+    await pod.fs.writeFile(`${root}/big`, new ReadableStream({ pull: (c) => (parts.length ? c.enqueue(parts.shift()) : c.close()) }), { mode: 0o600 });
+    assert.deepEqual(await pod.fs.readFile(`${root}/big`), big);
+    let streamed = 0;
+    for await (const c of pod.fs.createReadStream(`${root}/big`)) streamed += c.length;
+    assert.equal(streamed, big.length);
+    const st = await pod.fs.stat(`${root}/big`);
+    assert.deepEqual([st.type, st.size, st.mode], ["file", big.length, 0o600]);
+    assert.equal((await pod.exec("wc", ["-c", `${root}/big`])).stdout.split(" ")[0], String(big.length));
+
+    await pod.fs.chmod(`${root}/big`, 0o640);
+    await pod.fs.rename(`${root}/big`, `${root}/a/big`);
+    await pod.fs.symlink("big", `${root}/a/link`);
+    assert.equal(await pod.fs.readlink(`${root}/a/link`), "big");
+    assert.equal((await pod.fs.lstat(`${root}/a/link`)).type, "symlink");
+    assert.equal((await pod.fs.stat(`${root}/a/link`)).mode, 0o640);
+    assert.deepEqual(await pod.fs.readdir(`${root}/a`), [
+      { name: "b", type: "dir" },
+      { name: "big", type: "file" },
+      { name: "hello.txt", type: "file" },
+      { name: "link", type: "symlink" },
+    ]);
+    await pod.fs.writeFile(`${root}/empty`, new Uint8Array(0));
+    assert.equal((await pod.fs.stat(`${root}/empty`)).size, 0);
+
+    await assert.rejects(pod.fs.rm(`${root}/a`), (e) => e.code === "ENOTEMPTY");
+    await assert.rejects(pod.fs.readFile(`${root}/nope`), (e) => e instanceof WebPodError && e.code === "ENOENT");
+    await pod.fs.rm(`${root}/nope`, { force: true });
+    await pod.fs.rm(root, { recursive: true });
+    await assert.rejects(pod.fs.stat(root), (e) => e.code === "ENOENT");
+  }));
+
+test("fs.watch sees guest-side changes (F7)", { skip }, () =>
+  withPod(async (pod) => {
+    const root = scratch("watch");
+    await pod.fs.mkdir(root);
+    const seen = [];
+    let wake;
+    const watcher = await pod.fs.watch(root, (events) => {
+      seen.push(...events);
+      wake?.();
+    });
+    await pod.exec("sh", ["-c", `echo 1 > ${root}/a; mkdir ${root}/sub; sleep 0.1; echo 2 > ${root}/sub/b; rm ${root}/a`]);
+    const want = [
+      { type: "create", path: `${root}/a` },
+      { type: "create", path: `${root}/sub` },
+      { type: "create", path: `${root}/sub/b` },
+      { type: "delete", path: `${root}/a` },
+    ];
+    const has = () => want.every((w) => seen.some((s) => s.type === w.type && s.path === w.path));
+    const deadline = Date.now() + 5000;
+    while (!has() && Date.now() < deadline) await new Promise((r) => (wake = r) && setTimeout(r, 200));
+    assert.ok(has(), JSON.stringify(seen));
+    await watcher.close();
+    await pod.fs.rm(root, { recursive: true });
+  }));
+
+test("fs router sends a subtree to its mount", { skip }, async () => {
+  const mem = createMemoryBackend().fs;
+  await mem.mkdir("/workspace");
+  await withPod(async (pod) => {
+    await pod.fs.writeFile("/workspace/x.txt", "page side");
+    assert.equal(await mem.readFile("/workspace/x.txt", "utf8"), "page side");
+    // Outside the mount the agent serves the guest.
+    assert.equal((await pod.fs.stat("/tmp")).type, "dir");
+    await assert.rejects(pod.fs.rename("/workspace/x.txt", "/tmp/x.txt"), (e) => e.code === "EXDEV");
+  }, { "/workspace": mem });
+});
 
 test("codec rejects malformed frames", () => {
   const d = new FrameDecoder();

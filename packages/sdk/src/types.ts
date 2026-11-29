@@ -68,14 +68,38 @@ export interface DirEntry {
   type: FileType;
 }
 
+export type FsEventType = "create" | "modify" | "delete" | "overflow";
+
+export interface FsEvent {
+  /** `overflow`: events were lost below `path`; rescan it. */
+  type: FsEventType;
+  path: string;
+}
+
+export interface FsWatcher {
+  close(): Promise<void>;
+}
+
+/** Guest file system. Paths are absolute guest paths. */
 export interface PodFs {
   readFile(path: string): Promise<Uint8Array>;
   readFile(path: string, encoding: "utf8"): Promise<string>;
-  writeFile(path: string, data: Uint8Array | string, options?: { mode?: number }): Promise<void>;
+  /** Streams a file in chunks, fetching the next chunk only as it is read. */
+  createReadStream(path: string): ReadableStream<Uint8Array>;
+  /** Creates or truncates. A stream is written chunk by chunk as it arrives. */
+  writeFile(path: string, data: Uint8Array | string | ReadableStream<Uint8Array>, options?: { mode?: number }): Promise<void>;
   readdir(path: string): Promise<DirEntry[]>;
   mkdir(path: string, options?: { recursive?: boolean; mode?: number }): Promise<void>;
   rm(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<void>;
+  /** Follows symlinks. */
   stat(path: string): Promise<Stat>;
+  lstat(path: string): Promise<Stat>;
+  rename(from: string, to: string): Promise<void>;
+  chmod(path: string, mode: number): Promise<void>;
+  symlink(target: string, path: string): Promise<void>;
+  readlink(path: string): Promise<string>;
+  /** Calls `listener` with batches of coalesced changes under `path`. */
+  watch(path: string, listener: (events: FsEvent[]) => void, options?: { recursive?: boolean }): Promise<FsWatcher>;
 }
 
 export interface BackendSpawnRequest {

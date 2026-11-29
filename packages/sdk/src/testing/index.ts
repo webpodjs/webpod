@@ -5,6 +5,8 @@ import type {
   DirEntry,
   ExitStatus,
   FileType,
+  FsEvent,
+  FsWatcher,
   PodBackend,
   PodFs,
   PtySize,
@@ -14,7 +16,12 @@ import type {
 
 type Node =
   | { type: "file"; data: Uint8Array; mode: number; mtime: number }
+  | { type: "symlink"; target: string; mode: number; mtime: number }
   | { type: "dir"; children: Map<string, Node>; mode: number; mtime: number };
+
+function parentPath(path: string): string {
+  return `/${split(path).slice(0, -1).join("/")}`;
+}
 
 function split(path: string): string[] {
   if (!path.startsWith("/")) throw new WebPodError("EINVAL", `path must be absolute: ${path}`);
@@ -33,6 +40,24 @@ function joinPath(cwd: string, path: string): string {
 
 class MemoryFs implements PodFs {
   readonly root: Node = { type: "dir", children: new Map(), mode: 0o755, mtime: Date.now() };
+  #watchers = new Set<{ prefix: string; recursive: boolean; listener: (events: FsEvent[]) => void }>();
+
+  #emit(type: FsEvent["type"], path: string): void {
+    const norm = `/${split(path).join("/")}`;
+    for (const w of this.#watchers) {
+      const inside = norm === w.prefix || norm.startsWith(w.prefix === "/" ? "/" : `${w.prefix}/`);
+      const direct = parentPath(norm) === w.prefix || norm === w.prefix;
+      if (inside && (w.recursive || direct)) queueMicrotask(() => w.listener([{ type, path: norm }]));
+    }
+  }
+
+  /** Follows a final symlink (one level is enough for tests). */
+  #follow(path: string): Node {
+    const node = this.lookup(path);
+    if (node.type !== "symlink") return node;
+    const target = node.target.startsWith("/") ? node.target : `${parentPath(path)}/${node.target}`;
+    return this.lookup(target);
+  }
 
   lookup(path: string): Node {
     let node = this.root;
@@ -57,17 +82,36 @@ class MemoryFs implements PodFs {
   readFile(path: string): Promise<Uint8Array>;
   readFile(path: string, encoding: "utf8"): Promise<string>;
   async readFile(path: string, encoding?: "utf8"): Promise<Uint8Array | string> {
-    const node = this.lookup(path);
+    const node = this.#follow(path);
     if (node.type !== "file") throw new WebPodError("EISDIR", path);
     return encoding === "utf8" ? new TextDecoder().decode(node.data) : node.data.slice();
   }
 
-  async writeFile(path: string, data: Uint8Array | string, options: { mode?: number } = {}): Promise<void> {
+  createReadStream(path: string): ReadableStream<Uint8Array> {
+    return new ReadableStream({
+      start: async (controller) => {
+        try {
+          controller.enqueue(await this.readFile(path));
+          controller.close();
+        } catch (e) {
+          controller.error(e);
+        }
+      },
+    });
+  }
+
+  async writeFile(path: string, data: Uint8Array | string | ReadableStream<Uint8Array>, options: { mode?: number } = {}): Promise<void> {
     const { dir, name } = this.#parent(path);
     const existing = dir.children.get(name);
     if (existing?.type === "dir") throw new WebPodError("EISDIR", path);
-    const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data.slice();
+    const bytes =
+      typeof data === "string"
+        ? new TextEncoder().encode(data)
+        : data instanceof Uint8Array
+          ? data.slice()
+          : new Uint8Array(await new Response(data).arrayBuffer());
     dir.children.set(name, { type: "file", data: bytes, mode: options.mode ?? existing?.mode ?? 0o644, mtime: Date.now() });
+    this.#emit(existing ? "modify" : "create", path);
   }
 
   async readdir(path: string): Promise<DirEntry[]> {
@@ -94,6 +138,7 @@ class MemoryFs implements PodFs {
     const { dir, name } = this.#parent(path);
     if (dir.children.has(name)) throw new WebPodError("EEXIST", path);
     dir.children.set(name, { type: "dir", children: new Map(), mode: options.mode ?? 0o755, mtime: Date.now() });
+    this.#emit("create", path);
   }
 
   async rm(path: string, options: { recursive?: boolean; force?: boolean } = {}): Promise<void> {
@@ -105,11 +150,56 @@ class MemoryFs implements PodFs {
     }
     if (node.type === "dir" && node.children.size > 0 && !options.recursive) throw new WebPodError("ENOTEMPTY", path);
     dir.children.delete(name);
+    this.#emit("delete", path);
+  }
+
+  #stat(node: Node): Stat {
+    const size = node.type === "file" ? node.data.length : node.type === "symlink" ? node.target.length : 0;
+    return { type: node.type, size, mode: node.mode, mtime: node.mtime };
   }
 
   async stat(path: string): Promise<Stat> {
+    return this.#stat(this.#follow(path));
+  }
+
+  async lstat(path: string): Promise<Stat> {
+    return this.#stat(this.lookup(path));
+  }
+
+  async rename(from: string, to: string): Promise<void> {
+    const src = this.#parent(from);
+    const node = src.dir.children.get(src.name);
+    if (!node) throw new WebPodError("ENOENT", from);
+    const dst = this.#parent(to);
+    src.dir.children.delete(src.name);
+    dst.dir.children.set(dst.name, node);
+    this.#emit("delete", from);
+    this.#emit("create", to);
+  }
+
+  async chmod(path: string, mode: number): Promise<void> {
+    this.#follow(path).mode = mode & 0o7777;
+    this.#emit("modify", path);
+  }
+
+  async symlink(target: string, path: string): Promise<void> {
+    const { dir, name } = this.#parent(path);
+    if (dir.children.has(name)) throw new WebPodError("EEXIST", path);
+    dir.children.set(name, { type: "symlink", target, mode: 0o777, mtime: Date.now() });
+    this.#emit("create", path);
+  }
+
+  async readlink(path: string): Promise<string> {
     const node = this.lookup(path);
-    return { type: node.type, size: node.type === "file" ? node.data.length : 0, mode: node.mode, mtime: node.mtime };
+    if (node.type !== "symlink") throw new WebPodError("EINVAL", `not a symlink: ${path}`);
+    return node.target;
+  }
+
+  async watch(path: string, listener: (events: FsEvent[]) => void, options: { recursive?: boolean } = {}): Promise<FsWatcher> {
+    this.lookup(path);
+    const entry = { prefix: `/${split(path).join("/")}`, recursive: options.recursive ?? true, listener };
+    this.#watchers.add(entry);
+    return { close: async () => void this.#watchers.delete(entry) };
   }
 }
 

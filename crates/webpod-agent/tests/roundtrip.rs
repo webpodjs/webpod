@@ -8,8 +8,9 @@ use std::thread;
 use std::time::Duration;
 
 use webpod_agent_proto::{
-    DEFAULT_WINDOW, ExitStatus, GuestMsg, HostMsg, MAX_CHUNK, OutputStream, PROTOCOL_VERSION,
-    PtySize, SpawnRequest, read_message, write_message,
+    DEFAULT_WINDOW, ExitStatus, FileType, FsError, FsEvent, FsEventKind, FsOp, FsReply, GuestMsg,
+    HostMsg, MAX_CHUNK, OutputStream, PROTOCOL_VERSION, PtySize, SpawnRequest, read_message,
+    write_message,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -130,6 +131,36 @@ impl Host {
         self.collect(id, &mut run);
         run
     }
+}
+
+impl Host {
+    fn fs(&mut self, op: FsOp) -> Result<FsReply, FsError> {
+        let req = self.next_id;
+        self.next_id += 1;
+        self.send(HostMsg::Fs { req, op });
+        loop {
+            match self.recv() {
+                GuestMsg::FsResult { req: r, result } if r == req => return result,
+                GuestMsg::FsEvents { .. } => {}
+                m => panic!("unexpected {m:?}"),
+            }
+        }
+    }
+
+    fn ok(&mut self, op: FsOp) -> FsReply {
+        self.fs(op).unwrap()
+    }
+}
+
+fn scratch(tag: &str) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    format!(
+        "/tmp/webpod-agent-test-{tag}-{}-{nanos}",
+        std::process::id()
+    )
 }
 
 impl Drop for Host {
@@ -317,4 +348,197 @@ fn unknown_process_is_an_error_not_a_crash() {
         host.run("true", &[], |_| {}).status,
         Some(ExitStatus::Code(0))
     );
+}
+
+#[test]
+fn fs_operations() {
+    let mut host = Host::start();
+    let root = scratch("fs");
+    let p = |s: &str| format!("{root}/{s}");
+    host.ok(FsOp::Mkdir {
+        path: p("a/b"),
+        mode: 0o755,
+        recursive: true,
+    });
+    let errno = host
+        .fs(FsOp::Mkdir {
+            path: p("a/b"),
+            mode: 0o755,
+            recursive: false,
+        })
+        .unwrap_err()
+        .errno;
+    assert_eq!(errno, 17); // EEXIST
+
+    // Chunked write and read of a file larger than one chunk.
+    let data: Vec<u8> = (0..1_200_000u32).map(|i| (i % 251) as u8).collect();
+    let chunk = webpod_agent_proto::MAX_FS_CHUNK as usize;
+    for (i, part) in data.chunks(chunk).enumerate() {
+        let op = FsOp::Write {
+            path: p("a/f.bin"),
+            offset: (i * chunk) as u64,
+            data: part.to_vec(),
+            create: true,
+            truncate: i == 0,
+            mode: 0o640,
+        };
+        host.ok(op);
+    }
+    let mut back = Vec::new();
+    loop {
+        let op = FsOp::Read {
+            path: p("a/f.bin"),
+            offset: back.len() as u64,
+            len: u32::MAX,
+        };
+        let FsReply::Data(d) = host.ok(op) else {
+            panic!()
+        };
+        if d.is_empty() {
+            break;
+        }
+        back.extend(d);
+    }
+    assert_eq!(back, data);
+    let FsReply::Stat(st) = host.ok(FsOp::Stat {
+        path: p("a/f.bin"),
+        follow: true,
+    }) else {
+        panic!()
+    };
+    assert_eq!(
+        (st.file_type, st.size, st.mode),
+        (FileType::File, data.len() as u64, 0o640)
+    );
+    assert!(st.mtime_ms > 1_600_000_000_000);
+
+    host.ok(FsOp::Chmod {
+        path: p("a/f.bin"),
+        mode: 0o600,
+    });
+    host.ok(FsOp::Rename {
+        from: p("a/f.bin"),
+        to: p("a/g.bin"),
+    });
+    host.ok(FsOp::Symlink {
+        target: "g.bin".into(),
+        path: p("a/link"),
+    });
+    assert_eq!(
+        host.ok(FsOp::ReadLink { path: p("a/link") }),
+        FsReply::Path("g.bin".into())
+    );
+    let FsReply::Stat(l) = host.ok(FsOp::Stat {
+        path: p("a/link"),
+        follow: false,
+    }) else {
+        panic!()
+    };
+    assert_eq!(l.file_type, FileType::Symlink);
+    let FsReply::Stat(f) = host.ok(FsOp::Stat {
+        path: p("a/link"),
+        follow: true,
+    }) else {
+        panic!()
+    };
+    assert_eq!((f.file_type, f.mode), (FileType::File, 0o600));
+
+    let FsReply::Entries(entries) = host.ok(FsOp::ReadDir { path: p("a") }) else {
+        panic!()
+    };
+    let names: Vec<_> = entries
+        .iter()
+        .map(|e| (e.name.as_str(), e.file_type))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("b", FileType::Dir),
+            ("g.bin", FileType::File),
+            ("link", FileType::Symlink)
+        ]
+    );
+
+    let read_dir = host.fs(FsOp::Read {
+        path: p("a"),
+        offset: 0,
+        len: 10,
+    });
+    assert_eq!(read_dir.unwrap_err().errno, 21); // EISDIR
+    let not_empty = host.fs(FsOp::Remove {
+        path: p("a"),
+        recursive: false,
+    });
+    assert_eq!(not_empty.unwrap_err().errno, 39); // ENOTEMPTY
+    host.ok(FsOp::Remove {
+        path: root.clone(),
+        recursive: true,
+    });
+    let gone = host.fs(FsOp::Stat {
+        path: root.clone(),
+        follow: false,
+    });
+    assert_eq!(gone.unwrap_err().errno, 2); // ENOENT
+    let relative = host.fs(FsOp::Stat {
+        path: "tmp".into(),
+        follow: false,
+    });
+    assert_eq!(relative.unwrap_err().errno, 22); // EINVAL
+}
+
+#[test]
+fn fs_watch_reports_coalesced_changes() {
+    let mut host = Host::start();
+    let root = scratch("watch");
+    std::fs::create_dir_all(&root).unwrap();
+    host.ok(FsOp::Watch {
+        watch: 1,
+        path: root.clone(),
+        recursive: true,
+    });
+
+    std::fs::write(format!("{root}/a"), b"1").unwrap();
+    std::fs::create_dir(format!("{root}/sub")).unwrap();
+    // Give the agent a moment to add the new directory's watch.
+    thread::sleep(Duration::from_millis(100));
+    std::fs::write(format!("{root}/sub/b"), b"2").unwrap();
+    std::fs::remove_file(format!("{root}/a")).unwrap();
+
+    let want = [
+        FsEvent {
+            kind: FsEventKind::Create,
+            path: format!("{root}/a"),
+        },
+        FsEvent {
+            kind: FsEventKind::Create,
+            path: format!("{root}/sub"),
+        },
+        FsEvent {
+            kind: FsEventKind::Create,
+            path: format!("{root}/sub/b"),
+        },
+        FsEvent {
+            kind: FsEventKind::Delete,
+            path: format!("{root}/a"),
+        },
+    ];
+    let mut seen: Vec<FsEvent> = Vec::new();
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while !want.iter().all(|w| seen.contains(w)) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "missing events, saw {seen:?}"
+        );
+        match host.recv() {
+            GuestMsg::FsEvents { watch: 1, events } => seen.extend(events),
+            m => panic!("unexpected {m:?}"),
+        }
+    }
+    // Batches are coalesced: never the same event twice in a row.
+    assert!(seen.windows(2).all(|w| w[0] != w[1]), "{seen:?}");
+
+    host.ok(FsOp::Unwatch { watch: 1 });
+    std::fs::write(format!("{root}/c"), b"3").unwrap();
+    assert!(host.rx.recv_timeout(Duration::from_millis(300)).is_err());
+    std::fs::remove_dir_all(&root).unwrap();
 }

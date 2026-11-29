@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Pod, WebPodError, detectFeatures, parseSize } from "../dist/index.js";
+import { Pod, WebPodError, createFsRouter, detectFeatures, parseSize } from "../dist/index.js";
 import { createMemoryBackend } from "../dist/testing/index.js";
 
 const boot = (options = {}) => Pod.boot({ backend: createMemoryBackend(), ...options });
@@ -115,4 +115,46 @@ test("detectFeatures returns booleans outside a browser", async () => {
   for (const [k, v] of Object.entries(f)) assert.equal(typeof v, "boolean", k);
   assert.equal(f.sharedArrayBuffer, true);
   assert.equal(f.wasmThreads, true);
+});
+
+test("memory fs: links, rename, chmod, watch", async () => {
+  const pod = await boot();
+  await pod.fs.mkdir("/w");
+  const events = [];
+  const watcher = await pod.fs.watch("/w", (e) => events.push(...e));
+  await pod.fs.writeFile("/w/a", "1");
+  await pod.fs.writeFile("/w/a", "2");
+  await pod.fs.symlink("a", "/w/l");
+  assert.equal(await pod.fs.readFile("/w/l", "utf8"), "2");
+  assert.equal((await pod.fs.lstat("/w/l")).type, "symlink");
+  assert.equal(await pod.fs.readlink("/w/l"), "a");
+  await pod.fs.chmod("/w/a", 0o600);
+  assert.equal((await pod.fs.stat("/w/a")).mode, 0o600);
+  await pod.fs.rename("/w/a", "/w/b");
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(
+    events.map((e) => `${e.type} ${e.path}`),
+    ["create /w/a", "modify /w/a", "create /w/l", "modify /w/a", "delete /w/a", "create /w/b"],
+  );
+  await watcher.close();
+  let n = 0;
+  for await (const c of pod.fs.createReadStream("/w/b")) n += c.length;
+  assert.equal(n, 1);
+});
+
+test("fs router: longest prefix wins, EXDEV across mounts", async () => {
+  const [root, ws, deep] = [createMemoryBackend().fs, createMemoryBackend().fs, createMemoryBackend().fs];
+  for (const fs of [root, ws, deep]) await fs.mkdir("/workspace/deep", { recursive: true });
+  const fs = createFsRouter(root, { "/workspace/": ws, "/workspace/deep": deep });
+  await fs.writeFile("/etc-file", "r");
+  await fs.writeFile("/workspace/a", "w");
+  await fs.writeFile("/workspace/deep/b", "d");
+  await fs.writeFile("/workspaces", "not a mount");
+  assert.equal(await root.readFile("/etc-file", "utf8"), "r");
+  assert.equal(await root.readFile("/workspaces", "utf8"), "not a mount");
+  assert.equal(await ws.readFile("/workspace/a", "utf8"), "w");
+  assert.equal(await deep.readFile("/workspace/deep/b", "utf8"), "d");
+  await assert.rejects(fs.rename("/workspace/a", "/workspace/deep/a"), (e) => e.code === "EXDEV");
+  await fs.rename("/workspace/a", "/workspace/c");
+  assert.equal(await ws.readFile("/workspace/c", "utf8"), "w");
 });

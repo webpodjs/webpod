@@ -15,6 +15,7 @@ use webpod_agent_proto::{
     SpawnRequest, read_message, write_message,
 };
 
+use crate::fs::{self, Watches};
 use crate::sys;
 
 /// Output credit granted by the host for one stream.
@@ -84,14 +85,16 @@ pub fn run<R: Read, W: Write + Send + 'static>(mut reader: R, writer: W) -> io::
     .ok();
 
     let procs: Procs = Arc::default();
+    let watches = Watches::default();
     let result = loop {
         match read_message::<HostMsg, _>(&mut reader) {
-            Ok(Some(msg)) => handle(msg, &procs, &out),
+            Ok(Some(msg)) => handle(msg, &procs, &watches, &out),
             Ok(None) => break Ok(()),
             Err(e) => break Err(e),
         }
     };
 
+    watches.stop_all();
     for proc in procs.lock().unwrap().values() {
         sys::kill(proc.pid, libc::SIGKILL as u8).ok();
         proc.windows.iter().for_each(Window::close);
@@ -113,7 +116,7 @@ fn write_loop<W: Write>(mut writer: W, rx: Receiver<GuestMsg>) {
     }
 }
 
-fn handle(msg: HostMsg, procs: &Procs, out: &Sender<GuestMsg>) {
+fn handle(msg: HostMsg, procs: &Procs, watches: &Watches, out: &Sender<GuestMsg>) {
     let lookup = |id: u32| {
         let proc = procs.lock().unwrap().get(&id).cloned();
         if proc.is_none() {
@@ -181,6 +184,13 @@ fn handle(msg: HostMsg, procs: &Procs, out: &Sender<GuestMsg>) {
             if let Some(proc) = procs.lock().unwrap().get(&id) {
                 proc.window(stream).release(bytes);
             }
+        }
+        HostMsg::Fs { req, op } => {
+            let (out, watches) = (out.clone(), watches.clone());
+            thread::spawn(move || {
+                let result = fs::run(op, &watches, &out);
+                out.send(GuestMsg::FsResult { req, result }).ok();
+            });
         }
     }
 }
