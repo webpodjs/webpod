@@ -160,7 +160,30 @@ export function createWorkspaceFs(port: MessagePort, options: WorkspaceFsOptions
     },
     readdir: (path) => call<DirEntry[]>("readdir", path),
     mkdir: async (path, opts = {}) => {
-      await call("mkdir", path, opts.recursive ?? false, opts.mode ?? 0o755);
+      const mode = opts.mode ?? 0o755;
+      if (!opts.recursive || !settle) {
+        await call("mkdir", path, opts.recursive ?? false, mode);
+        return;
+      }
+      // One level at a time below the deepest existing one, each replayed in the guest while
+      // still empty: recursive guest watchers (watchdog, notify) then watch every new level.
+      const parts = path.split("/").filter(Boolean);
+      const prefix = (n: number) => `/${parts.slice(0, n).join("/")}`;
+      let have = parts.length;
+      for (; have > 0; have--) {
+        const st = await call<WireStat>("stat", prefix(have), true).catch((e: WebPodError) => {
+          if (e.code === "ENOENT") return null;
+          throw e;
+        });
+        if (st === null) continue;
+        if (st.type !== "dir") throw errnoError(have === parts.length ? 17 : 20, `mkdir ${path}: ${prefix(have)} is not a directory`);
+        break;
+      }
+      for (let i = have + 1; i <= parts.length; i++) {
+        await call("mkdir", prefix(i), false, mode).catch((e: WebPodError) => {
+          if (e.code !== "EEXIST") throw e;
+        });
+      }
     },
     rm: async (path, opts = {}) => {
       await call("rm", path, opts.recursive ?? false, opts.force ?? false);

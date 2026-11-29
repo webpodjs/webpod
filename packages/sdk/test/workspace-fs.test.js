@@ -124,6 +124,28 @@ test("with a replay consumer, changes resolve after the guest replayed them", as
   }
 });
 
+test("with a replay consumer, mkdir -p makes one level at a time (each replayed while empty)", async () => {
+  const { ws, fs, close } = setup({ onPageChanges: () => {} }, async () => {});
+  const made = [];
+  const mkdir = ws.mkdir;
+  ws.mkdir = async (p, recursive) => {
+    made.push([p, recursive]);
+    return mkdir(p);
+  };
+  try {
+    await fs.mkdir("/workspace/a/b/c", { recursive: true });
+    assert.deepEqual(made.filter(([, r]) => r), [], "no recursive RPC");
+    assert.deepEqual(made.map(([p]) => p), ["/workspace/a", "/workspace/a/b", "/workspace/a/b/c"]);
+    await fs.mkdir("/workspace/a/b/c", { recursive: true }); // exists: nothing made
+    assert.equal(made.length, 3);
+    await fs.writeFile("/workspace/f", "x");
+    await assert.rejects(fs.mkdir("/workspace/f", { recursive: true }), (e) => e.code === "EEXIST");
+    await assert.rejects(fs.mkdir("/workspace/f/g", { recursive: true }), (e) => e.code === "ENOTDIR");
+  } finally {
+    close();
+  }
+});
+
 test("an op on a path being replayed waits for the replay first", async () => {
   let release;
   let busy = true;

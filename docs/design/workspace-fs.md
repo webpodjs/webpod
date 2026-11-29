@@ -85,7 +85,8 @@ OPFS tree would make `mv dir`, `ln` and `chmod` slow or impossible. Proposed ins
     has entries is touched in place (`IN_ATTRIB`): renaming or removing it would hide its whole
     tree for a moment. Trade-off: watchers that rescan a directory on any event (chokidar, so vite;
     watchpack) find it and its entries, but those that add watches only on `IN_CREATE`/
-    `IN_MOVED_TO` do not watch its tree;
+    `IN_MOVED_TO` do not watch its tree. So the SDK's `mkdir(p, { recursive: true })` makes one
+    level at a time when there is a replay consumer, each replayed while still empty;
   - delete: `open(p, O_CREAT|O_EXCL)` + `unlink(p)` -> `IN_CREATE` + `IN_DELETE`; only the file
     the replay made is unlinked (one made at `p` meanwhile stays).
   The agent replays the batches in order, on one thread: replays of related paths (a directory and
