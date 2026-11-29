@@ -45,7 +45,9 @@ function flushEvents() {
 }
 
 async function onInit(m) {
-  volumes = await BlockVolumes.open(m.podId, m.imageUrl, m.manifestUrl ?? "", m.dataSize, m.dataBackend ?? "auto", m.onConflict ?? "fail");
+  // The packed image (webpod-build writes <image>.wpz) is read instead of the blob when present.
+  const packedUrl = m.packedUrl === false ? null : (m.packedUrl ?? `${m.imageUrl}.wpz`);
+  volumes = await BlockVolumes.open(m.podId, m.imageUrl, m.manifestUrl ?? "", m.dataSize, m.dataBackend ?? "auto", m.onConflict ?? "fail", packedUrl);
   const devices = [
     { serial: "webpod-root", sizeBytes: volumes.rootSize, readOnly: true },
     { serial: "webpod-data", sizeBytes: volumes.dataSize, readOnly: false },
@@ -211,6 +213,11 @@ self.onmessage = async ({ data: m }) => {
       case "restore-memory": {
         const r = await restoreMemory(m);
         return post({ type: "memory-restored", ...r }, [r.deviceState.buffer]);
+      }
+      case "fetch-boot-snapshot": {
+        needSnapshots();
+        const r = await snapshots.importBoot(m.url.endsWith("/") ? m.url : `${m.url}/`, m.name);
+        return post({ type: "boot-snapshot", ...r });
       }
       case "snapshots":
         return post({ type: "snapshots", list: snapshots ? await snapshots.list() : [] });

@@ -104,11 +104,18 @@ function startEngine({ incoming = false } = {}) {
         worker.postMessage({ type: "fs", id, op, path, data });
       }),
   };
+  let ramReady;
+  engine.ram = new Promise((resolve) => (ramReady = resolve));
   engine.channels = new Promise((resolve) => {
     worker.onerror = (e) => fail(e.message ?? "engine worker error");
     worker.onmessage = ({ data: m }) => {
       if (m.type === "channels") {
+        if (m.ram.length > 0) ramReady(m.ram);
         resolve(m);
+      } else if (m.type === "ram") {
+        // RAM is announced at machine init, which can come after the channels (block devices
+        // need the host before machine init completes).
+        ramReady(m.ram);
       } else if (m.type === "fs-result") {
         const w = fsWaiting.get(m.id);
         fsWaiting.delete(m.id);
@@ -268,6 +275,7 @@ window.__snapshot = async () => {
   const deviceState = await engine.fs("read", STATE_FILE);
   const tState = performance.now() - t;
   const m = window.__channels;
+  m.ram = await engine.ram;
   const pages = [];
   for (const block of m.ram) {
     const ram = new Uint8Array(m.memory, block.offset, block.size);
@@ -294,12 +302,14 @@ window.__restore = async (snap) => {
   window.__engine.worker.terminate();
   const engine = startEngine({ incoming: true });
   const m = await engine.channels;
+  // Attach first: block devices must be served before machine init announces RAM.
+  attach(engine, m);
+  m.ram = await engine.ram;
   const tBoot = performance.now() - t;
   const blocks = new Map(m.ram.map((b) => [b.id, new Uint8Array(m.memory, b.offset, b.size)]));
   for (const p of snap.pages) blocks.get(p.block).set(p.bytes, p.index * PAGE);
   const tFill = performance.now() - t - tBoot;
   await engine.fs("write", STATE_FILE, snap.deviceState);
-  attach(engine, m);
   const qmp = engine.qmp;
   await qmp({ execute: "migrate-set-capabilities", arguments: { capabilities: [{ capability: "x-ignore-shared", state: true }] } });
   await qmp({ execute: "migrate-incoming", arguments: { uri: "file:" + STATE_FILE } });

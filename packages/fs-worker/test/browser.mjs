@@ -4,7 +4,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { open, readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { extname, join, normalize } from "node:path";
@@ -21,8 +21,13 @@ const fixture = mkdtempSync(join(tmpdir(), "fsw-"));
 mkdirSync(fixture, { recursive: true });
 const img = Buffer.alloc(4 << 20);
 for (let i = 0; i < img.length; i++) img[i] = (i * 2654435761) >>> 24;
+// The second half is text, so the packed image (.wpz) has deflated chunks there.
+const text = Buffer.from("webpod fs-worker e2e: packed image chunks deflate well. ");
+for (let i = img.length / 2; i < img.length; i++) img[i] = text[i % text.length];
 writeFileSync(join(fixture, "root.img"), img);
-execFileSync("cargo", ["run", "-q", "-p", "webpod-build", "--", "manifest", join(fixture, "root.img"), "--chunk-size", "65536"], { cwd: repo, stdio: "ignore" });
+const build = (...args) => execFileSync("cargo", ["run", "-q", "-p", "webpod-build", "--", ...args], { cwd: repo, stdio: "ignore" });
+build("manifest", join(fixture, "root.img"), "--chunk-size", "65536");
+build("pack", join(fixture, "root.img"));
 // A boot profile for the image: the manifest id is the SHA-256 of the .wpim file.
 const { readFileSync } = await import("node:fs");
 const manifestId = createHash("sha256").update(readFileSync(join(fixture, "root.img.wpim"))).digest("hex");
@@ -30,6 +35,8 @@ writeFileSync(join(fixture, "root.img.prefetch.json"), JSON.stringify({ manifest
 // Optional: a real guest RAM image (e.g. from bench/snapshot/native_route_c.py) for memory
 // snapshot timings.
 if (process.env.RAM_IMAGE) writeFileSync(join(fixture, "ram.img"), readFileSync(process.env.RAM_IMAGE));
+// Optional: a published boot snapshot directory (webpod-build snapshot <image>/boot).
+if (process.env.BOOT_DIR) execFileSync("cp", ["-r", process.env.BOOT_DIR, join(fixture, "boot")]);
 
 const roots = { "/dist/": join(pkg, "dist"), "/sdk/": join(repo, "packages/sdk/dist"), "/fixture/": fixture, "/test/": here };
 const types = { ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".wasm": "application/wasm" };
@@ -41,13 +48,24 @@ const server = createServer(async (req, res) => {
   const file = join(roots[base], url.slice(base.length));
   if (!file.startsWith(roots[base])) return res.writeHead(403, headers).end();
   try {
-    const body = await readFile(file);
     headers["content-type"] = types[extname(file)] ?? "application/octet-stream";
     const m = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? "");
-    if (m && +m[2] < body.length) {
-      headers["content-range"] = `bytes ${m[1]}-${m[2]}/${body.length}`;
-      return res.writeHead(206, headers).end(body.subarray(+m[1], +m[2] + 1));
+    if (m) {
+      // Read only the requested range: fixtures include 256 MiB sparse RAM/disk images.
+      const fh = await open(file);
+      try {
+        const size = (await fh.stat()).size;
+        if (+m[2] < size) {
+          const body = Buffer.alloc(+m[2] + 1 - +m[1]);
+          await fh.read(body, 0, body.length, +m[1]);
+          headers["content-range"] = `bytes ${m[1]}-${m[2]}/${size}`;
+          return res.writeHead(206, headers).end(body);
+        }
+      } finally {
+        await fh.close();
+      }
     }
+    const body = await readFile(file);
     res.writeHead(200, headers).end(body);
   } catch {
     res.writeHead(404, headers).end();

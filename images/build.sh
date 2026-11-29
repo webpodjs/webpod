@@ -1,6 +1,6 @@
 #!/bin/sh
-# Builds the built-in images into dist/images/<name>/ (root.erofs, root.erofs.wpim, image.json,
-# build.json). Usage: images/build.sh [name...]   (default: all)
+# Builds the built-in images into dist/images/<name>/ (root.erofs, root.erofs.wpim, root.erofs.wpz,
+# image.json, build.json). Usage: images/build.sh [name...]   (default: all)
 # Needs mkfs.erofs (erofs-utils >= 1.7) and network access to Docker Hub (blobs are cached).
 set -eu
 cd "$(dirname "$0")/.."

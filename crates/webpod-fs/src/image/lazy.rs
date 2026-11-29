@@ -128,6 +128,10 @@ impl<F: RangeFetcher, C: ChunkCache> LazyImage<F, C> {
         &mut self.cache
     }
 
+    pub fn fetcher(&self) -> &F {
+        &self.fetcher
+    }
+
     /// Loads chunks `indices` (sorted, deduplicated) into memory and the cache, so later reads
     /// do not wait on the network. Useful with a boot profile.
     pub async fn prefetch(&mut self, indices: &[usize]) -> Result<()> {

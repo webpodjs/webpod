@@ -6,13 +6,19 @@ import type { FsEphemeral, FsWorkerAttachment, NetPortSink, SnapshotInfo } from 
 import type { FsEvent } from "../types.js";
 import { WebPodError } from "../errors.js";
 import { createWorkspaceFs } from "../fs/workspace.js";
+import type { NetworkOptions } from "../net/options.js";
 
 export interface EngineOptions {
   /** URL of the engine build's manifest (docs/host-engine.md §2). */
   manifestUrl: string;
   cmdline?: string;
   /** E.g. `netWorker(url)`; when it can take page connections (`openPort`), `backend.net` exposes it. */
-  net?: NetAttachment & Partial<NetPortSink>;
+  net?: NetAttachment & Partial<NetPortSink> & {
+    configure?(network: NetworkOptions, caKey?: string | null): void;
+    caCertificate?(): Promise<string>;
+  };
+  /** Guest networking options, applied to `net` before it attaches (`Pod.boot({ network })`). */
+  network?: NetworkOptions;
   /**
    * The FS Worker: `await fsWorker(url, spec)` (disks and shared workspace), or a function making
    * one — needed for `snapshot` so a failed restore can fall back to a cold boot with a fresh Worker.
@@ -112,6 +118,8 @@ async function qmpUntil(host: PodHost, command: string, done: (r: { status?: str
 
 /** Boots the engine and connects to the guest agent: the backend `Pod.boot({ engine })` uses. */
 export async function createEngineBackend(config: PodConfig, options: EngineOptions): Promise<EngineBackend> {
+  // The persistent volume name keys the pod CA too, so its fingerprint survives reboots.
+  if (options.network || config.persist) options.net?.configure?.(options.network ?? {}, config.persist);
   const fs = typeof options.fs === "function" ? await options.fs() : options.fs;
   if (options.snapshot) {
     try {
@@ -208,9 +216,11 @@ async function bootEngine(config: PodConfig, options: EngineOptions, fsAttachmen
     });
   }
   try {
+    // TLS interception: the net Worker's CA unless the caller brings one.
+    const caCertificate = options.caCertificate ?? ((await options.net?.caCertificate?.()) || undefined);
     agent = await createAgentBackend({
       transport: host.agent,
-      caCertificate: options.caCertificate,
+      caCertificate,
       mounts,
       helloTimeoutMs: options.bootTimeoutMs ?? 120000,
       resume: snapshot !== undefined,

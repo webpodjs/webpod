@@ -1,0 +1,227 @@
+use std::collections::VecDeque;
+
+use js_sys::{Array, Function, Reflect, Uint8Array};
+use wasm_bindgen::prelude::*;
+use web_sys::MessagePort;
+use webpod_net::tls::{Clock, PodCa, TlsInterceptor};
+use webpod_net::web::{InboundBridge, RelayConfig, TokenSource, WebEgress, WebEgressConfig};
+use webpod_net::{FramePort, HostMatch, NetConfig, NetStack, Protocol, Route, Router, Rule};
+
+#[derive(Default)]
+struct Frames {
+    rx: VecDeque<Vec<u8>>,
+    tx: Vec<Vec<u8>>,
+}
+
+impl FramePort for Frames {
+    fn rx_frame(&mut self) -> Option<Vec<u8>> {
+        self.rx.pop_front()
+    }
+    fn tx_frame(&mut self, frame: &[u8]) {
+        self.tx.push(frame.to_vec());
+    }
+}
+
+fn get(o: &JsValue, k: &str) -> JsValue {
+    Reflect::get(o, &JsValue::from_str(k)).unwrap_or(JsValue::UNDEFINED)
+}
+
+fn get_str(o: &JsValue, k: &str) -> Option<String> {
+    get(o, k).as_string()
+}
+
+fn route(via: &str, cors: &Option<String>) -> Result<Route, JsValue> {
+    Ok(match via {
+        "fetch" => Route::BrowserFetch,
+        "websocket" => Route::BrowserWebSocket,
+        "cors-proxy" => Route::CorsProxy(
+            cors.clone()
+                .ok_or_else(|| JsValue::from_str("a cors-proxy route needs network.corsProxy"))?,
+        ),
+        "relay" => Route::Relay("relay".into()),
+        "deny" => Route::Deny,
+        other => return Err(JsValue::from_str(&format!("unknown route via {other:?}"))),
+    })
+}
+
+fn protocol(p: &str) -> Result<Protocol, JsValue> {
+    Ok(match p {
+        "http" => Protocol::Http,
+        "tls" => Protocol::Tls,
+        "websocket" => Protocol::WebSocket,
+        "tcp" => Protocol::Tcp,
+        "udp" => Protocol::Udp,
+        other => return Err(JsValue::from_str(&format!("unknown protocol {other:?}"))),
+    })
+}
+
+/// One guest NIC's network: gateway stack, egress and inbound bridge.
+#[wasm_bindgen]
+pub struct NetPod {
+    stack: NetStack,
+    egress: WebEgress,
+    bridge: InboundBridge,
+    frames: Frames,
+    ca_bundle: String,
+}
+
+#[wasm_bindgen]
+impl NetPod {
+    /// `network`: `{ mode?: "browser" | "none", mtu?, corsProxy?: { url, token? }, relay?: { url,
+    /// token? }, routes?: [{ host?, ports?: [lo, hi], protocol?, via }] }` (see
+    /// packages/net-worker/README.md). `ca_bundle`: a previously exported CA (PEM, certificate and
+    /// key) or empty to generate one. `get_token`: called for relay tokens when `relay.token` is
+    /// absent (returns a string or a Promise). `unix_secs`: wall clock (wasm has none).
+    #[wasm_bindgen(constructor)]
+    pub fn new(
+        network: JsValue,
+        ca_bundle: String,
+        get_token: Option<Function>,
+        unix_secs: f64,
+    ) -> Result<NetPod, JsValue> {
+        let mut config = NetConfig::default();
+        if let Some(mtu) = get(&network, "mtu").as_f64() {
+            config.mtu = mtu as usize;
+        }
+        let none = get_str(&network, "mode").as_deref() == Some("none");
+
+        let cors = get(&network, "corsProxy");
+        let cors_url = get_str(&cors, "url").or_else(|| cors.as_string());
+        let cors_token = get_str(&cors, "token");
+        let relay = get(&network, "relay");
+        let relay_url = get_str(&relay, "url");
+
+        let mut router = Router::default();
+        if none {
+            router.default_http = Route::Deny;
+            router.default_tls = Route::Deny;
+            router.default_websocket = Route::Deny;
+        }
+        if relay_url.is_some() && !none {
+            router.default_tcp = Route::Relay("relay".into());
+        }
+        let routes = get(&network, "routes");
+        if Array::is_array(&routes) {
+            for r in Array::from(&routes).iter() {
+                let via =
+                    get_str(&r, "via").ok_or_else(|| JsValue::from_str("route without via"))?;
+                let ports = get(&r, "ports");
+                let ports = if Array::is_array(&ports) {
+                    let a = Array::from(&ports);
+                    Some((
+                        a.get(0).as_f64().unwrap_or(1.0) as u16,
+                        a.get(1).as_f64().unwrap_or(65535.0) as u16,
+                    ))
+                } else {
+                    ports.as_f64().map(|p| (p as u16, p as u16))
+                };
+                router.rules.push(Rule {
+                    host: get_str(&r, "host").map_or(HostMatch::Any, |h| HostMatch::parse(&h)),
+                    ports,
+                    protocol: get_str(&r, "protocol").map(|p| protocol(&p)).transpose()?,
+                    route: route(&via, &cors_url)?,
+                });
+            }
+        }
+
+        let mut egress_cfg = WebEgressConfig::default();
+        if let (Some(url), Some(t)) = (&cors_url, cors_token) {
+            egress_cfg.cors_proxy_tokens.push((url.clone(), t));
+        }
+        if let Some(url) = relay_url {
+            let token = match get_str(&relay, "token") {
+                Some(t) => TokenSource::Static(t),
+                None => TokenSource::Callback(
+                    get_token
+                        .ok_or_else(|| JsValue::from_str("relay needs a token or getToken"))?,
+                ),
+            };
+            egress_cfg
+                .relays
+                .push(("relay".into(), RelayConfig { url, token }));
+        }
+
+        let now = unix_secs.max(1.0) as u64;
+        let ca = if ca_bundle.is_empty() {
+            PodCa::generate(now)
+        } else {
+            PodCa::import_pem(&ca_bundle).or_else(|_| PodCa::generate(now))
+        }
+        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let ca_bundle = ca.export_pem();
+        let clock = Clock::default();
+        clock.set_unix_time(now);
+        let tls = TlsInterceptor::new(ca, clock).map_err(|e| JsValue::from_str(&e.to_string()))?;
+
+        let mut stack = NetStack::new(config, router);
+        stack.set_tls_interceptor(Some(tls));
+        Ok(NetPod {
+            stack,
+            egress: WebEgress::new(egress_cfg),
+            bridge: InboundBridge::new(),
+            frames: Frames::default(),
+            ca_bundle,
+        })
+    }
+
+    /// The pod CA certificate (PEM) to install in the guest's trust stores.
+    pub fn ca_certificate(&self) -> String {
+        self.stack
+            .tls_interceptor()
+            .map(|t| t.ca().cert_pem().to_string())
+            .unwrap_or_default()
+    }
+
+    /// Certificate and private key, for the Worker to persist (never handed to the page).
+    pub fn ca_bundle(&self) -> String {
+        self.ca_bundle.clone()
+    }
+
+    /// Called (at most once per batch) when egress completions or page commands arrive.
+    pub fn set_notify(&self, f: Option<Function>) {
+        self.egress.set_notify(f.clone());
+        self.bridge.set_notify(f);
+    }
+
+    pub fn set_unix_time(&mut self, secs: f64) {
+        self.stack.set_unix_time(secs as u64);
+    }
+
+    /// An Ethernet frame from the guest.
+    pub fn push(&mut self, frame: &[u8]) {
+        self.frames.rx.push_back(frame.to_vec());
+    }
+
+    /// Run the stack; returns whether anything happened (frames in or out, completions, page
+    /// commands), in which case the Worker should poll again right away.
+    pub fn poll(&mut self, now_ms: f64) -> bool {
+        let had_rx = !self.frames.rx.is_empty();
+        let applied = self.egress.apply(&mut self.stack);
+        self.stack
+            .poll(now_ms as u64, &mut self.frames, &mut self.egress);
+        self.bridge.process(&mut self.stack);
+        self.egress.refresh(&self.stack);
+        had_rx || applied > 0 || !self.frames.tx.is_empty()
+    }
+
+    /// Frames for the guest produced by the last polls.
+    pub fn take(&mut self) -> Array {
+        let out = Array::new();
+        for f in self.frames.tx.drain(..) {
+            out.push(&Uint8Array::from(&f[..]));
+        }
+        out
+    }
+
+    /// Milliseconds until the stack wants to be polled again (-1: no timer).
+    pub fn delay(&mut self, now_ms: f64) -> f64 {
+        self.stack
+            .poll_delay(now_ms as u64)
+            .map_or(-1.0, |d| d as f64)
+    }
+
+    /// A page connection (preview, pod.fetch, pod.net.connect).
+    pub fn open_inbound(&mut self, port: MessagePort) {
+        self.bridge.open(port);
+    }
+}

@@ -112,6 +112,12 @@ impl<D: BlockDevice> BlockDevice for Tracked<D> {
         self.mark(lba, blocks * bs);
         Ok(())
     }
+    async fn write_zeroes(&mut self, lba: u64, blocks: u64) -> Result<()> {
+        self.dev.write_zeroes(lba, blocks).await?;
+        let bs = u64::from(self.dev.geometry().block_size);
+        self.mark(lba, blocks * bs);
+        Ok(())
+    }
 }
 
 /// Snapshots `dev` into `store`: returns the volume's manifest after storing every chunk it
@@ -174,15 +180,14 @@ pub async fn restore_volume<D: BlockDevice, S: BlobStore>(
             g.block_size
         )));
     }
-    dev.discard(0, g.num_blocks).await?;
+    // Cheap on our backends (truncate, delete, fill); the zero chunks then need no writes.
+    dev.write_zeroes(0, g.num_blocks).await?;
     let bs = u64::from(g.block_size);
     for i in 0..m.chunk_count() {
         let h = *m.hash(i);
         let len = m.chunk_len(i);
         let lba = i as u64 * u64::from(m.chunk_size()) / bs;
         if h == ZERO_HASH {
-            // Discard may leave old data (OPFS cannot punch holes): zero explicitly.
-            dev.write(lba, &vec![0u8; len]).await?;
             continue;
         }
         let data = get_chunk(store, &h, len)

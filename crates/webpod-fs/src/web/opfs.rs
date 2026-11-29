@@ -5,7 +5,7 @@ use web_sys::{
 };
 
 use super::js::{await_promise, js_err, storage};
-use crate::device::{BlockDevice, Geometry};
+use crate::device::{BlockDevice, Geometry, fill_zeroes};
 use crate::error::{Error, Result};
 
 /// A block device stored in one OPFS file, accessed through a `FileSystemSyncAccessHandle`.
@@ -206,5 +206,33 @@ impl BlockDevice for OpfsBlockDevice {
                 .map_err(js_err)?;
         }
         Ok(())
+    }
+
+    /// The file reads as zeros past its end: a range reaching the end truncates the file, any
+    /// other range is overwritten with zeros.
+    async fn write_zeroes(&mut self, lba: u64, blocks: u64) -> Result<()> {
+        if self.geometry.read_only {
+            return Err(Error::ReadOnly);
+        }
+        let bs = u64::from(self.geometry.block_size);
+        let end = lba
+            .checked_add(blocks)
+            .filter(|&e| e <= self.geometry.num_blocks)
+            .ok_or(Error::OutOfRange {
+                lba,
+                blocks,
+                num_blocks: self.geometry.num_blocks,
+            })?;
+        let size = self.file_size()?;
+        if lba * bs >= size {
+            return Ok(());
+        }
+        if end * bs >= size {
+            return self
+                .handle
+                .truncate_with_f64((lba * bs) as f64)
+                .map_err(js_err);
+        }
+        fill_zeroes(self, lba, blocks).await
     }
 }

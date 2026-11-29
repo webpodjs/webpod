@@ -25,15 +25,21 @@ const USAGE: &str = "usage:
       Merge boot traces (FS Worker \"trace\" replies: {manifest, chunks}) recorded against
       this image into its prefetch list (default <image>.prefetch.json): chunks in the
       order they were first needed by any trace.
-  webpod-build snapshot <image dir> --engine DIR [--qemu PATH] [--ram MIB] [--cpus N]
-                        [--data MIB] [--cmdline STR] [--timeout SECS]
-      Boot snapshot (booted, agent ready) of a built image with native QEMU >= 8.2:
+  webpod-build snapshot <image dir> --engine DIR [--qemu PATH] [--node PATH] [--ram MIB]
+                        [--cpus N] [--data MIB] [--cmdline STR] [--timeout SECS]
+      Boot snapshot (booted, agent ready) of a built image for the browser engine in DIR
+      (its dist: engine-manifest.json, engine-worker.js, packaged guest files), made with
+      native QEMU 8.2 on the engine's own command line (buildArgs, run with node):
       writes <image dir>/boot/ (ram.img, data.img, devstate.bin, their manifests,
-      boot.json with the binding header) after resuming it once as a check. DIR holds
-      the engine's bzImage and initramfs.cpio.gz. Default cmdline adds init_on_free=1.
+      boot.json with the binding header) after resuming it once as a check. --cmdline
+      is appended to the engine's kernel command line (default init_on_free=1).
   webpod-build manifest <image> [--chunk-size BYTES] [-o OUT]
       Write the chunk manifest of a block image (default chunk size 262144,
-      default output <image>.wpim) and print download statistics.";
+      default output <image>.wpim) and print download statistics.
+  webpod-build pack <image>
+      Write <image>.wpz, the packed form of an image for transport (its distinct chunks,
+      each deflate-compressed, behind an index), from <image> and <image>.wpim. build and
+      snapshot write it already.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -42,6 +48,7 @@ fn main() -> ExitCode {
         Some("build") => build_cmd(&args[1..]),
         Some("prefetch") => prefetch_cmd(&args[1..]),
         Some("snapshot") => snapshot_cmd(&args[1..]),
+        Some("pack") => pack_cmd(&args[1..]),
         _ => Err(USAGE.to_string()),
     };
     match res {
@@ -117,10 +124,11 @@ fn snapshot_cmd(args: &[String]) -> Result<(), String> {
         image: Default::default(),
         engine: Default::default(),
         qemu: "qemu-system-x86_64".into(),
+        node: "node".into(),
         ram_mib: 512,
         cpus: 1,
         data_mib: 1024,
-        cmdline: "console=hvc0 quiet init_on_free=1".into(),
+        cmdline: "init_on_free=1".into(),
         chunk_size: 256 * 1024,
         timeout: std::time::Duration::from_secs(300),
     };
@@ -133,6 +141,7 @@ fn snapshot_cmd(args: &[String]) -> Result<(), String> {
         match a.as_str() {
             "--engine" => engine = Some(val()?),
             "--qemu" => o.qemu = val()?,
+            "--node" => o.node = val()?,
             "--ram" => o.ram_mib = num(val()?)?,
             "--cpus" => o.cpus = num(val()?)? as u32,
             "--data" => o.data_mib = num(val()?)?,
@@ -148,6 +157,21 @@ fn snapshot_cmd(args: &[String]) -> Result<(), String> {
     println!(
         "{}",
         serde_json::to_string_pretty(&header).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+fn pack_cmd(args: &[String]) -> Result<(), String> {
+    let [image] = args else {
+        return Err(USAGE.into());
+    };
+    let wpim = format!("{image}.wpim");
+    let manifest = Manifest::decode(&std::fs::read(&wpim).map_err(|e| format!("{wpim}: {e}"))?)
+        .map_err(|e| e.to_string())?;
+    let packed = build::write_pack(std::path::Path::new(image), &manifest)?;
+    println!(
+        "{}",
+        serde_json::json!({ "pack": format!("{image}.wpz"), "packedBytes": packed, "uniqueBytes": manifest.unique_bytes() })
     );
     Ok(())
 }
