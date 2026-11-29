@@ -30,7 +30,7 @@ Requires Docker with BuildKit, and `cargo` with the `x86_64-unknown-linux-musl` 
 is built without the agent).
 
 ```sh
-engines/qemu-wasm/build.sh            # outputs to engines/qemu-wasm/dist/
+engines/qemu-wasm/build.sh # outputs to engines/qemu-wasm/dist/
 ```
 
 Behind a TLS-intercepting proxy, put the proxy's root CA (one PEM certificate per `*.crt` file) in
@@ -42,7 +42,7 @@ Steps:
 1. `cargo build -p webpod-agent --target x86_64-unknown-linux-musl` (static).
 2. `guest/Dockerfile`: Linux 6.1 `bzImage` (`guest/linux-x86_64.config`: virtio PCI/blk/net/console/rng,
    initramfs, EROFS, ext4, overlayfs, FUSE/virtio-fs, vsock) and `initramfs.cpio.gz` with static
-   busybox, static `mke2fs` (e2fsprogs) and `webpod-agent`. See "Guest boot" below.
+   busybox, static `mke2fs` and `webpod-agent`. See "Guest boot" below.
 3. `Dockerfile`: emscripten builds of zlib, libffi, glib and pixman, then `qemu-system-x86_64` with
    `patches/` and `src/` applied; finally `file_packager.py` packs the BIOS files and the guest into
    `webpod-guest.data` and `engine-manifest.json` lists the assets.
@@ -138,10 +138,10 @@ BuildKit, so rebuilding QEMU only reruns its own stages.
 ## Demo
 
 ```sh
-(cd packages/abi && npx tsc -p .)
+(cd packages/abi && npx tsc -p.)
 node engines/qemu-wasm/demo/serve.mjs engines/qemu-wasm/demo engines/qemu-wasm/dist \
   --mount /abi=packages/abi/dist
-# open http://localhost:8088/   (?mem=1G&smp=2&agent=1&disk=64M&net=1&root=URL)
+# open http://localhost:8088/ (?mem=1G&smp=2&agent=1&disk=64M&net=1&root=URL)
 ```
 
 The page starts `engine-worker.js`, boots with a console device (and the agent port with
@@ -175,7 +175,7 @@ mounted at `/fs-worker/`) for the root image (lazy, HTTP Range), the data disk a
 `/data/upper`, and that the agent runs inside the pod root:
 
 ```sh
-node engines/qemu-wasm/demo/serve.mjs ... --mount /images=path/to/images
+node engines/qemu-wasm/demo/serve.mjs... --mount /images=path/to/images
 node engines/qemu-wasm/demo/boot-test.mjs 'http://localhost:8088/?agent=1&disk=64M&root=/images/base/root.erofs' --pod
 ```
 
@@ -208,6 +208,20 @@ Block path (in-memory disk, same setup): `mke2fs` on 64 MiB, 2 MiB random write,
 
 The gap between guest uptime and page time is wasm download/compile plus BIOS and kernel
 decompression before the guest clock starts.
+
+## Browser notes
+
+- Engine threads do not use `Atomics.waitAsync` (`webpod-pre.js`, linked with `--pre-js`):
+  emscripten's pthread mailbox prefers it, and in JavaScriptCore its wake-ups between Workers are
+  lost or delayed up to a 30 s timeout, which starved QEMU's main loop (boot took minutes in
+  Safari, never finished in Playwright WebKit). Found by.
+- Guest code translation is built without Asyncify instrumentation (`asyncify-remove.json`), so
+  its large functions stay below JSC's optimisation limit. Execution-side code stays
+  instrumented, and virtio-blk kicks from a vCPU run on the main loop (as with ioeventfd): block
+  coroutines must never switch on a vCPU stack.
+
+Boot to shell with a 64 MiB disk (headless, Linux, 4 cores): Chromium 11.1 s, Firefox 15.5-16.0 s,
+WebKit 15.3-16.6 s.
 
 ## Known issues
 

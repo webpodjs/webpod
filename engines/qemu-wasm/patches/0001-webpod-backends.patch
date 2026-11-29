@@ -37,6 +37,57 @@ index 7463262..38e71ef 100644
 +if cc.get_define('__EMSCRIPTEN__') != ''
 +  specific_ss.add(when: 'CONFIG_VIRTIO_PCI', if_true: files('webpod-9p.c'))
 +endif
+diff --git a/hw/virtio/virtio.c b/hw/virtio/virtio.c
+index 3a160f8..fe70e8b 100644
+--- a/hw/virtio/virtio.c
++++ b/hw/virtio/virtio.c
+@@ -2273,6 +2273,28 @@ static void virtio_queue_notify_vq(VirtQueue *vq)
+     }
+ }
+ 
++#ifdef CONFIG_WEBPOD_CHARDEV
++/*
++ * webpod: without ioeventfd (emscripten), a guest kick runs the queue handler on the vCPU thread.
++ * virtio-blk handlers enter block coroutines; a coroutine (fiber) switch then has to unwind the
++ * vCPU stack, which is built without Asyncify instrumentation (asyncify-remove.json) and traps.
++ * Run those handlers on the main loop instead, as ioeventfd does on other hosts.
++ */
++typedef struct WebpodDeferredKick {
++    VirtIODevice *vdev;
++    int n;
++} WebpodDeferredKick;
++
++static void webpod_deferred_kick(void *opaque)
++{
++    WebpodDeferredKick *k = opaque;
++
++    virtio_queue_notify(k->vdev, k->n);
++    object_unref(OBJECT(k->vdev));
++    g_free(k);
++}
++#endif
++
+ void virtio_queue_notify(VirtIODevice *vdev, int n)
+ {
+     VirtQueue *vq = &vdev->vq[n];
+@@ -2280,6 +2302,17 @@ void virtio_queue_notify(VirtIODevice *vdev, int n)
+     if (unlikely(!vq->vring.desc || vdev->broken)) {
+         return;
+     }
++#ifdef CONFIG_WEBPOD_CHARDEV
++    if (current_cpu && vdev->device_id == VIRTIO_ID_BLOCK && !vq->host_notifier_enabled) {
++        WebpodDeferredKick *k = g_new(WebpodDeferredKick, 1);
++
++        k->vdev = vdev;
++        k->n = n;
++        object_ref(OBJECT(vdev));
++        aio_bh_schedule_oneshot(qemu_get_aio_context(), webpod_deferred_kick, k);
++        return;
++    }
++#endif
+ 
+     trace_virtio_queue_notify(vdev, vq - vdev->vq, vq);
+     if (vq->host_notifier_enabled) {
 diff --git a/meson.build b/meson.build
 index c748cae..57094bb 100644
 --- a/meson.build
