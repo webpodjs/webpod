@@ -3,8 +3,9 @@
 Linux containers in the browser, written in Rust. An open-source, high-compatibility alternative to
 container2wasm and WebContainers.
 
-See [] for the background and architecture,
-and [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow.
+Start with [docs/quickstart.md](docs/quickstart.md) (a pod in a Vite app) and
+[docs/deploy.md](docs/deploy.md). See [] for the
+background and architecture, and [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow.
 
 ## Layout
 
@@ -20,7 +21,8 @@ and [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow.
 | `crates/webpod-cors-proxy` | Reference CORS proxy |
 | `crates/webpod-build` | OCI -> webpod image CLI |
 | `engines/qemu-wasm` | GPL emulation engine, distributed separately |
-| `packages/` | TypeScript packages (`@webpod/sdk`,...) |
+| `packages/` | TypeScript packages: `@webpod/sdk`, `@webpod/vite-plugin`, `@webpod/react`, the FS and net Workers |
+| `examples/` | Example apps (mini IDE, agent sandbox) |
 | `images/` | Built-in image definitions |
 | `bench/` | Benchmarks |
 

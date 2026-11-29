@@ -28,7 +28,7 @@ const USAGE: &str = "usage:
   webpod-build snapshot <image dir> --engine DIR [--qemu PATH] [--node PATH] [--ram MIB]
                         [--cpus N] [--data MIB] [--cmdline STR] [--timeout SECS]
       Boot snapshot (booted, agent ready) of a built image for the browser engine in DIR
-      (its dist: engine-manifest.json, engine-worker.js, packaged guest files), made with
+      (its dist: engine-manifest.json, qemu-args.js, packaged guest files), made with
       native QEMU 8.2 on the engine's own command line (buildArgs, run with node):
       writes <image dir>/boot/ (ram.img, data.img, devstate.bin, their manifests,
       boot.json with the binding header) after resuming it once as a check. --cmdline

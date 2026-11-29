@@ -19,8 +19,10 @@
 
 // noreplace-smp: with one vCPU Linux rewrites every lock prefix of its text at boot, which costs
 // about 1.5 s under TCG (each write invalidates translated code). lpj: skips the delay-loop
-// calibration (udelay accuracy does not matter for emulated devices).
-const DEFAULT_CMDLINE = "console=hvc0 rdinit=/init loglevel=4 mitigations=off noreplace-smp lpj=1000000";
+// calibration (udelay accuracy does not matter for emulated devices). rodata=off: no rewriting of
+// the kernel page tables to write-protect rodata (~0.2 s; the guest kernel is not a security
+// boundary for the pod, the browser sandbox is).
+const DEFAULT_CMDLINE = "console=hvc0 rdinit=/init loglevel=4 mitigations=off noreplace-smp lpj=1000000 rodata=off";
 const CHARDEV_CLASSES = new Set(["console", "agent", "qmp"]);
 const BLK_RING = 1 << 20;
 const NET_RING = 1 << 20;

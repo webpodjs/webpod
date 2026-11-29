@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useState } from "react";
+import { createContext, useContext, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import type { ExposeOptions, Pod } from "@webpod/sdk";
 
@@ -26,25 +26,31 @@ export interface PodProviderProps {
   children?: ReactNode;
 }
 
-/** Boots a pod for its subtree and disposes of it on unmount. */
+/**
+ * Boots a pod for its subtree and disposes of it on unmount. StrictMode's simulated unmount and
+ * remount reuse the same boot (a second pod with the same id could not open its disks).
+ */
 export function PodProvider({ boot, preview, fallback, error, children }: PodProviderProps) {
   const [state, setState] = useState<PodState>({ pod: null, status: "booting", error: null, preview });
+  const booting = useRef<{ promise: Promise<Pod> | null; mounted: number }>({ promise: null, mounted: 0 });
   useEffect(() => {
+    const b = booting.current;
+    b.mounted++;
+    const promise = (b.promise ??= boot());
     let live = true;
-    let pod: Pod | null = null;
-    boot().then(
-      (p) => {
-        pod = p;
-        if (live) setState({ pod: p, status: "ready", error: null, preview });
-        else void p.dispose();
-      },
-      (e: unknown) => {
-        if (live) setState({ pod: null, status: "error", error: e instanceof Error ? e : new Error(String(e)), preview });
-      },
+    promise.then(
+      (p) => live && setState({ pod: p, status: "ready", error: null, preview }),
+      (e: unknown) => live && setState({ pod: null, status: "error", error: e instanceof Error ? e : new Error(String(e)), preview }),
     );
     return () => {
       live = false;
-      void pod?.dispose();
+      b.mounted--;
+      // Dispose only if no remount follows right away.
+      setTimeout(() => {
+        if (b.mounted > 0 || b.promise !== promise) return;
+        b.promise = null;
+        promise.then((p) => p.dispose(), () => {});
+      }, 0);
     };
     // Boots once per mount; a new `boot` function does not reboot.
     // eslint-disable-next-line react-hooks/exhaustive-deps

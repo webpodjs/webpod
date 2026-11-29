@@ -21,7 +21,8 @@ before(async () => {
   } catch {
     return; // no browser here (e.g. the js CI job): the test is skipped
   }
-  await build({ configFile: false, root: join(here, "page"), logLevel: "silent", build: { outDir: out, emptyOutDir: true } });
+  // Development React: StrictMode double-invokes effects only there.
+  await build({ configFile: false, root: join(here, "page"), logLevel: "silent", mode: "development", define: { "process.env.NODE_ENV": JSON.stringify("development") }, build: { outDir: out, emptyOutDir: true, minify: false } });
   server = createServer((req, res) => {
     const file = join(out, new URL(req.url, "http://x").pathname.replace(/\/$/, "/index.html"));
     try {
@@ -49,6 +50,8 @@ test("PodProvider, PodFileTree, useProcess, PodTerminal", async (t) => {
   page.on("pageerror", (e) => errors.push(e.message));
   await page.goto(base);
   await page.waitForSelector("#status:text('ready')");
+  assert.equal(await page.evaluate(() => window.__boots), 1, "one boot under StrictMode");
+  assert.equal(await page.evaluate(() => window.__pod.disposed), false);
   // File tree: lazy, dirs first, follows the file system.
   await page.waitForSelector("[data-path='/w/a.txt']");
   assert.deepEqual(await page.$$eval("[data-path]", (b) => b.map((x) => x.dataset.path)), ["/w/sub", "/w/a.txt"]);
