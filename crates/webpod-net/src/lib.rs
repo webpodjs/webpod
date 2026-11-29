@@ -1,1 +1,25 @@
 //! Browser-side network stack: smoltcp, DNS (fake-IP / DoH), transparent HTTP(S) proxy, egress routing (fetch / WebSocket / CORS proxy / relay).
+//!
+//! [`NetStack`] is the guest's default gateway. It speaks Ethernet with the guest through a
+//! [`FramePort`], answers ARP / DHCP / DNS / ICMP echo, and terminates every TCP connection
+//! (whatever its destination IP). Each connection is sniffed and then either proxied at the
+//! HTTP level or forwarded as a raw stream, as decided by the [`Router`]. All upstream I/O is
+//! delegated to the host through the [`Egress`] trait, so the crate has no I/O of its own and
+//! builds for `wasm32-unknown-unknown`.
+
+pub mod config;
+pub mod dns;
+pub mod egress;
+pub mod headers;
+pub mod http;
+pub mod router;
+pub mod sniff;
+mod stack;
+
+pub use config::NetConfig;
+pub use egress::{
+    Egress, EgressError, EgressErrorKind, ExchangeId, HttpRequest, HttpResponseHead, RequestBody,
+    StreamId, Target,
+};
+pub use router::{HostMatch, Protocol, Route, Router, Rule};
+pub use stack::{FramePort, NetStack, QueuePort, RESPONSE_HIGH_WATER};

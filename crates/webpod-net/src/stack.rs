@@ -1,0 +1,1115 @@
+//! The gateway: a smoltcp interface in "any IP" mode that terminates every guest connection.
+
+use core::net::Ipv4Addr;
+use std::collections::{HashMap, VecDeque};
+
+use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
+use smoltcp::phy::{self, ChecksumCapabilities, Device, DeviceCapabilities, Medium};
+use smoltcp::socket::{tcp, udp};
+use smoltcp::time::{Duration, Instant};
+use smoltcp::wire::{
+    ArpOperation, ArpPacket, DhcpMessageType, DhcpOption, DhcpPacket, DhcpRepr, EthernetAddress,
+    EthernetFrame, EthernetProtocol, HardwareAddress, IpAddress, IpCidr, IpEndpoint,
+    IpListenEndpoint, IpProtocol, Ipv4Packet, TcpPacket,
+};
+
+use crate::config::NetConfig;
+use crate::dns::DnsServer;
+use crate::egress::{
+    Egress, EgressError, EgressErrorKind, ExchangeId, HttpRequest, HttpResponseHead, RequestBody,
+    StreamId, Target,
+};
+use crate::headers::{self, is_hop_by_hop, split_combined};
+use crate::http::{
+    self, BodyDecoder, Framing, ParseError, RequestHead, ResponseFraming, encode_body,
+    encode_response_head, error_response,
+};
+use crate::router::{Protocol, Route, Router};
+use crate::sniff::{Sniffed, sniff};
+
+/// Ethernet frame exchange with the guest NIC (virtio-net or any other transport).
+///
+/// "rx" and "tx" are from the point of view of the stack.
+pub trait FramePort {
+    /// Next frame sent by the guest, if any.
+    fn rx_frame(&mut self) -> Option<Vec<u8>>;
+    /// Deliver a frame to the guest.
+    fn tx_frame(&mut self, frame: &[u8]);
+}
+
+/// A [`FramePort`] backed by two queues; handy for tests and simple glue code.
+#[derive(Debug, Default)]
+pub struct QueuePort {
+    /// Frames from the guest, waiting for the stack.
+    pub to_stack: VecDeque<Vec<u8>>,
+    /// Frames from the stack, waiting for the guest.
+    pub to_guest: VecDeque<Vec<u8>>,
+}
+
+impl FramePort for QueuePort {
+    fn rx_frame(&mut self) -> Option<Vec<u8>> {
+        self.to_stack.pop_front()
+    }
+    fn tx_frame(&mut self, frame: &[u8]) {
+        self.to_guest.push_back(frame.to_vec());
+    }
+}
+
+/// Bytes buffered towards the guest per connection before the egress is asked to pause.
+pub const RESPONSE_HIGH_WATER: usize = 256 * 1024;
+/// Bytes buffered from the guest per connection before we stop reading (TCP backpressure).
+const REQUEST_HIGH_WATER: usize = 256 * 1024;
+const TCP_BUFFER: usize = 64 * 1024;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct QueueDevice {
+    rx: VecDeque<Vec<u8>>,
+    tx: VecDeque<Vec<u8>>,
+    mtu: usize,
+}
+
+impl Device for QueueDevice {
+    type RxToken<'a> = RxToken;
+    type TxToken<'a> = TxToken<'a>;
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut caps = DeviceCapabilities::default();
+        caps.medium = Medium::Ethernet;
+        caps.max_transmission_unit = self.mtu + 14;
+        caps.checksum = ChecksumCapabilities::default();
+        caps
+    }
+
+    fn receive(&mut self, _: Instant) -> Option<(RxToken, TxToken<'_>)> {
+        let buffer = self.rx.pop_front()?;
+        Some((
+            RxToken { buffer },
+            TxToken {
+                queue: &mut self.tx,
+            },
+        ))
+    }
+
+    fn transmit(&mut self, _: Instant) -> Option<TxToken<'_>> {
+        Some(TxToken {
+            queue: &mut self.tx,
+        })
+    }
+}
+
+struct RxToken {
+    buffer: Vec<u8>,
+}
+
+impl phy::RxToken for RxToken {
+    fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
+        f(&self.buffer)
+    }
+}
+
+struct TxToken<'a> {
+    queue: &'a mut VecDeque<Vec<u8>>,
+}
+
+impl phy::TxToken for TxToken<'_> {
+    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+        let mut buf = vec![0; len];
+        let r = f(&mut buf);
+        self.queue.push_back(buf);
+        r
+    }
+}
+
+type Tuple = (IpEndpoint, IpEndpoint);
+
+/// The parts of a [`Flow`] an egress completion may touch.
+struct ExFlow<'a> {
+    out: &'a mut Vec<u8>,
+    abort: &'a mut bool,
+}
+
+struct Flow {
+    /// (guest endpoint, destination endpoint).
+    tuple: Tuple,
+    target: Target,
+    created: Instant,
+    accepted_at: Option<Instant>,
+    kind: FlowKind,
+    inbuf: Vec<u8>,
+    out: Vec<u8>,
+    guest_eof: bool,
+    close_when_flushed: bool,
+    closed: bool,
+    abort: bool,
+}
+
+enum FlowKind {
+    Sniff,
+    Http(HttpConn),
+    Stream(StreamConn),
+    Done,
+}
+
+struct HttpConn {
+    scheme: &'static str,
+    /// Route fixed at connection level (TLS interception); plain HTTP routes per request.
+    route: Option<Route>,
+    exchange: Option<Exchange>,
+    closing: bool,
+}
+
+struct Exchange {
+    id: ExchangeId,
+    method: String,
+    minor: u8,
+    keep_alive: bool,
+    body: BodyDecoder,
+    upload_done: bool,
+    framing: Option<ResponseFraming>,
+    finished: bool,
+}
+
+struct StreamConn {
+    id: StreamId,
+    sent_close: bool,
+}
+
+/// The pod's network gateway.
+pub struct NetStack {
+    config: NetConfig,
+    iface: Interface,
+    device: QueueDevice,
+    sockets: SocketSet<'static>,
+    dns_handle: SocketHandle,
+    dhcp_handle: SocketHandle,
+    /// The DNS server and its fake-IP table.
+    pub dns: DnsServer,
+    /// Egress policy; may be changed at any time.
+    pub router: Router,
+    flows: HashMap<SocketHandle, Flow>,
+    exchanges: HashMap<ExchangeId, SocketHandle>,
+    streams: HashMap<StreamId, SocketHandle>,
+    next_id: u64,
+    now: Instant,
+}
+
+impl NetStack {
+    pub fn new(config: NetConfig, router: Router) -> Self {
+        let mut device = QueueDevice {
+            rx: VecDeque::new(),
+            tx: VecDeque::new(),
+            mtu: config.mtu,
+        };
+        let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(
+            config.gateway_mac,
+        )));
+        cfg.random_seed = config.random_seed;
+        let mut iface = Interface::new(cfg, &mut device, Instant::ZERO);
+        iface.update_ip_addrs(|addrs| {
+            addrs
+                .push(IpCidr::new(
+                    IpAddress::Ipv4(config.gateway_ip),
+                    config.prefix_len,
+                ))
+                .expect("address table full");
+        });
+        iface
+            .routes_mut()
+            .add_default_ipv4_route(config.gateway_ip)
+            .expect("route table full");
+        iface.set_any_ip(true);
+
+        let mut sockets = SocketSet::new(Vec::new());
+        let dns_handle = sockets.add(udp_socket(53));
+        let dhcp_handle = sockets.add(udp_socket(67));
+        Self {
+            dns: DnsServer::new(&config),
+            config,
+            iface,
+            device,
+            sockets,
+            dns_handle,
+            dhcp_handle,
+            router,
+            flows: HashMap::new(),
+            exchanges: HashMap::new(),
+            streams: HashMap::new(),
+            next_id: 1,
+            now: Instant::ZERO,
+        }
+    }
+
+    pub fn config(&self) -> &NetConfig {
+        &self.config
+    }
+
+    /// Number of live guest TCP connections.
+    pub fn connection_count(&self) -> usize {
+        self.flows.len()
+    }
+
+    /// Process frames from the guest, run timers, issue egress commands and send frames to the
+    /// guest. Call whenever frames arrive, after delivering egress completions, and at the
+    /// time given by [`Self::poll_delay`].
+    pub fn poll(&mut self, now_ms: u64, port: &mut impl FramePort, egress: &mut impl Egress) {
+        let now = Instant::from_millis(now_ms as i64);
+        self.now = now;
+        while let Some(frame) = port.rx_frame() {
+            if self.admit_frame(&frame) {
+                self.device.rx.push_back(frame);
+            }
+        }
+        self.iface.poll(now, &mut self.device, &mut self.sockets);
+        self.service_udp();
+        self.service_flows(egress);
+        self.iface.poll(now, &mut self.device, &mut self.sockets);
+        while let Some(frame) = self.device.tx.pop_front() {
+            port.tx_frame(&frame);
+        }
+    }
+
+    /// Milliseconds until [`Self::poll`] should be called again if nothing else happens.
+    pub fn poll_delay(&mut self, now_ms: u64) -> Option<u64> {
+        let now = Instant::from_millis(now_ms as i64);
+        let mut delay = self
+            .iface
+            .poll_delay(now, &self.sockets)
+            .map(|d| d.total_millis());
+        let sniff = Duration::from_millis(self.config.sniff_timeout_ms);
+        for flow in self.flows.values() {
+            if let (FlowKind::Sniff, Some(at)) = (&flow.kind, flow.accepted_at) {
+                let due = (at + sniff)
+                    .total_millis()
+                    .saturating_sub(now.total_millis());
+                let due = due.max(0) as u64;
+                delay = Some(delay.map_or(due, |d| d.min(due)));
+            }
+        }
+        delay
+    }
+
+    // ---- egress completions -------------------------------------------------------------
+
+    /// How many response body bytes the stack wants for `id` right now. Egresses should stop
+    /// reading the upstream body while this is 0 and resume after the next poll.
+    pub fn http_response_capacity(&self, id: ExchangeId) -> usize {
+        self.exchanges
+            .get(&id)
+            .and_then(|h| self.flows.get(h))
+            .map_or(0, |f| RESPONSE_HIGH_WATER.saturating_sub(f.out.len()))
+    }
+
+    /// Status line and headers are available (send them as soon as `fetch()` resolves; do not
+    /// wait for the body).
+    pub fn http_response_head(&mut self, id: ExchangeId, head: HttpResponseHead) {
+        let Some((flow, ex)) = self.exchange_mut(id) else {
+            return;
+        };
+        if ex.framing.is_some() {
+            return;
+        }
+        let mut head = head;
+        head.headers = split_combined(head.headers);
+        let (bytes, framing, keep_alive) =
+            encode_response_head(&head, &ex.method, ex.minor, ex.keep_alive);
+        ex.keep_alive = keep_alive;
+        ex.framing = Some(framing);
+        flow.out.extend_from_slice(&bytes);
+    }
+
+    /// A piece of the response body (any status, including non-2xx).
+    pub fn http_response_data(&mut self, id: ExchangeId, data: &[u8]) {
+        let Some((flow, ex)) = self.exchange_mut(id) else {
+            return;
+        };
+        if let Some(framing) = ex.framing.as_mut() {
+            if !encode_body(framing, data, flow.out) {
+                log::debug!("exchange {id:?}: body longer than Content-Length, truncated");
+            }
+        }
+    }
+
+    /// The response body is complete.
+    pub fn http_response_end(&mut self, id: ExchangeId) {
+        let Some((flow, ex)) = self.exchange_mut(id) else {
+            return;
+        };
+        match ex.framing {
+            None => {
+                flow.out.extend_from_slice(&error_response(
+                    502,
+                    "protocol",
+                    "egress ended without a response",
+                    false,
+                ));
+                ex.keep_alive = false;
+            }
+            Some(ResponseFraming::Chunked) => flow.out.extend_from_slice(b"0\r\n\r\n"),
+            Some(ResponseFraming::Length(rem)) if rem > 0 => {
+                // Upstream was shorter than announced: the guest must see a broken transfer.
+                *flow.abort = true;
+            }
+            Some(ResponseFraming::Close) => ex.keep_alive = false,
+            Some(_) => {}
+        }
+        if !ex.upload_done {
+            ex.keep_alive = false;
+        }
+        ex.finished = true;
+        self.exchanges.remove(&id);
+    }
+
+    /// The exchange failed. Before the head was sent the guest gets a synthesized error
+    /// response (502, or 504 on timeout) with `X-Webpod-Error`; afterwards the connection is
+    /// reset so the guest notices the truncated body.
+    pub fn http_response_error(&mut self, id: ExchangeId, error: EgressError) {
+        let Some((flow, ex)) = self.exchange_mut(id) else {
+            return;
+        };
+        if ex.framing.is_none() {
+            let status = if error.kind == EgressErrorKind::Timeout {
+                504
+            } else {
+                502
+            };
+            flow.out.extend_from_slice(&error_response(
+                status,
+                error.kind.as_str(),
+                &error.message,
+                false,
+            ));
+            ex.keep_alive = false;
+        } else {
+            *flow.abort = true;
+        }
+        ex.finished = true;
+        self.exchanges.remove(&id);
+    }
+
+    /// Data from the upstream end of a raw stream.
+    pub fn stream_data(&mut self, id: StreamId, data: &[u8]) {
+        if let Some(flow) = self.streams.get(&id).and_then(|h| self.flows.get_mut(h)) {
+            flow.out.extend_from_slice(data);
+        }
+    }
+
+    /// Free space (bytes) towards the guest for a stream; pause the upstream at 0.
+    pub fn stream_capacity(&self, id: StreamId) -> usize {
+        self.streams
+            .get(&id)
+            .and_then(|h| self.flows.get(h))
+            .map_or(0, |f| RESPONSE_HIGH_WATER.saturating_sub(f.out.len()))
+    }
+
+    /// The upstream closed its sending side.
+    pub fn stream_closed(&mut self, id: StreamId) {
+        if let Some(flow) = self.streams.get(&id).and_then(|h| self.flows.get_mut(h)) {
+            flow.close_when_flushed = true;
+        }
+    }
+
+    /// The upstream failed; the guest connection is reset.
+    pub fn stream_error(&mut self, id: StreamId, error: EgressError) {
+        log::debug!("stream {id:?}: {}: {}", error.kind.as_str(), error.message);
+        if let Some(flow) = self.streams.get(&id).and_then(|h| self.flows.get_mut(h)) {
+            flow.abort = true;
+        }
+    }
+
+    fn exchange_mut(&mut self, id: ExchangeId) -> Option<(ExFlow<'_>, &mut Exchange)> {
+        let h = self.exchanges.get(&id)?;
+        let Flow {
+            kind, out, abort, ..
+        } = self.flows.get_mut(h)?;
+        let FlowKind::Http(conn) = kind else {
+            return None;
+        };
+        let ex = conn.exchange.as_mut().filter(|e| e.id == id)?;
+        Some((ExFlow { out, abort }, ex))
+    }
+
+    // ---- ingress ------------------------------------------------------------------------
+
+    /// Inspect a guest frame before smoltcp sees it. Returns false to drop it.
+    fn admit_frame(&mut self, frame: &[u8]) -> bool {
+        let Ok(eth) = EthernetFrame::new_checked(frame) else {
+            return false;
+        };
+        match eth.ethertype() {
+            EthernetProtocol::Arp => {
+                let Ok(arp) = ArpPacket::new_checked(eth.payload()) else {
+                    return false;
+                };
+                if arp.operation() == ArpOperation::Request {
+                    let sender = ipv4(arp.source_protocol_addr());
+                    let target = ipv4(arp.target_protocol_addr());
+                    // AnyIP would answer every request; never claim the guest's own address
+                    // (gratuitous ARP, duplicate address probes).
+                    if target == sender || sender.is_unspecified() || target == self.config.guest_ip
+                    {
+                        return false;
+                    }
+                }
+                true
+            }
+            EthernetProtocol::Ipv4 => {
+                let Ok(ip) = Ipv4Packet::new_checked(eth.payload()) else {
+                    return false;
+                };
+                if ip.next_header() != IpProtocol::Tcp {
+                    return true;
+                }
+                if let Ok(tcp) = TcpPacket::new_checked(ip.payload()) {
+                    if tcp.syn() && !tcp.ack() {
+                        let guest = IpEndpoint::new(IpAddress::Ipv4(ip.src_addr()), tcp.src_port());
+                        let dst = IpEndpoint::new(IpAddress::Ipv4(ip.dst_addr()), tcp.dst_port());
+                        self.prepare_listener(guest, dst);
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Make sure a listening socket exists for a new guest connection to `dst`.
+    fn prepare_listener(&mut self, guest: IpEndpoint, dst: IpEndpoint) {
+        if self.flows.values().any(|f| f.tuple == (guest, dst)) {
+            return;
+        }
+        let IpAddress::Ipv4(dst_ip) = dst.addr;
+        let mut socket = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; TCP_BUFFER]),
+            tcp::SocketBuffer::new(vec![0; TCP_BUFFER]),
+        );
+        socket.set_nagle_enabled(false);
+        if socket
+            .listen(IpListenEndpoint {
+                addr: Some(dst.addr),
+                port: dst.port,
+            })
+            .is_err()
+        {
+            return;
+        }
+        let host = self.host_for(dst_ip);
+        let handle = self.sockets.add(socket);
+        self.flows.insert(
+            handle,
+            Flow {
+                tuple: (guest, dst),
+                target: Target {
+                    host,
+                    port: dst.port,
+                },
+                created: self.now,
+                accepted_at: None,
+                kind: FlowKind::Sniff,
+                inbuf: Vec::new(),
+                out: Vec::new(),
+                guest_eof: false,
+                close_when_flushed: false,
+                closed: false,
+                abort: false,
+            },
+        );
+    }
+
+    /// The name the guest used for `ip` (fake-IP reverse lookup), or the IP literal.
+    fn host_for(&self, ip: Ipv4Addr) -> String {
+        if ip == self.config.gateway_ip {
+            return "host.webpod.internal".into();
+        }
+        self.dns
+            .pool
+            .name_of(ip)
+            .map_or_else(|| ip.to_string(), str::to_string)
+    }
+
+    fn service_udp(&mut self) {
+        let socket = self.sockets.get_mut::<udp::Socket>(self.dns_handle);
+        while let Ok((data, meta)) = socket.recv() {
+            let data = data.to_vec();
+            if let Some(resp) = self.dns.handle(&data) {
+                let mut reply = udp::UdpMetadata::from(meta.endpoint);
+                reply.local_address = meta.local_address;
+                if socket.send_slice(&resp, reply).is_err() {
+                    log::debug!("dns: reply dropped (buffer full)");
+                }
+            }
+        }
+        let socket = self.sockets.get_mut::<udp::Socket>(self.dhcp_handle);
+        while let Ok((data, _)) = socket.recv() {
+            let data = data.to_vec();
+            if let Some(resp) = dhcp_reply(&self.config, &data) {
+                let mut to = udp::UdpMetadata::from(IpEndpoint::new(
+                    IpAddress::Ipv4(Ipv4Addr::BROADCAST),
+                    68,
+                ));
+                to.local_address = Some(IpAddress::Ipv4(self.config.gateway_ip));
+                if socket.send_slice(&resp, to).is_err() {
+                    log::debug!("dhcp: reply dropped (buffer full)");
+                }
+            }
+        }
+    }
+
+    fn service_flows(&mut self, egress: &mut impl Egress) {
+        let handles: Vec<SocketHandle> = self.flows.keys().copied().collect();
+        for handle in handles {
+            let socket = self.sockets.get_mut::<tcp::Socket>(handle);
+            let flow = self.flows.get_mut(&handle).expect("flow exists");
+            let mut ctx = Ctx {
+                handle,
+                now: self.now,
+                config: &self.config,
+                router: &self.router,
+                exchanges: &mut self.exchanges,
+                streams: &mut self.streams,
+                next_id: &mut self.next_id,
+                egress,
+            };
+            let remove = service_flow(flow, socket, &mut ctx);
+            if remove {
+                let flow = self.flows.remove(&handle).expect("flow exists");
+                release_flow(&flow, egress, &mut self.exchanges, &mut self.streams);
+                self.sockets.remove(handle);
+            }
+        }
+    }
+}
+
+fn udp_socket(port: u16) -> udp::Socket<'static> {
+    let mut s = udp::Socket::new(
+        udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 32], vec![0; 32 * 1024]),
+        udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 32], vec![0; 32 * 1024]),
+    );
+    s.bind(port).expect("bind udp");
+    s
+}
+
+fn ipv4(bytes: &[u8]) -> Ipv4Addr {
+    let mut o = [0u8; 4];
+    o.copy_from_slice(&bytes[..4]);
+    Ipv4Addr::from(o)
+}
+
+fn dhcp_reply(config: &NetConfig, data: &[u8]) -> Option<Vec<u8>> {
+    let packet = DhcpPacket::new_checked(data).ok()?;
+    let req = DhcpRepr::parse(&packet).ok()?;
+    let message_type = match req.message_type {
+        DhcpMessageType::Discover => DhcpMessageType::Offer,
+        DhcpMessageType::Request => {
+            let wanted = req.requested_ip.unwrap_or(req.client_ip);
+            if req
+                .server_identifier
+                .is_some_and(|s| s != config.gateway_ip)
+            {
+                return None;
+            }
+            if wanted == config.guest_ip {
+                DhcpMessageType::Ack
+            } else {
+                DhcpMessageType::Nak
+            }
+        }
+        DhcpMessageType::Inform => DhcpMessageType::Ack,
+        _ => return None,
+    };
+    let nak = message_type == DhcpMessageType::Nak;
+    let dns = config.gateway_ip.octets();
+    let mtu = (config.mtu as u16).to_be_bytes();
+    let extra = [
+        DhcpOption {
+            kind: 6,
+            data: &dns,
+        },
+        DhcpOption {
+            kind: 26,
+            data: &mtu,
+        },
+    ];
+    let repr = DhcpRepr {
+        message_type,
+        transaction_id: req.transaction_id,
+        secs: 0,
+        client_hardware_address: req.client_hardware_address,
+        client_ip: Ipv4Addr::UNSPECIFIED,
+        your_ip: if nak || req.message_type == DhcpMessageType::Inform {
+            Ipv4Addr::UNSPECIFIED
+        } else {
+            config.guest_ip
+        },
+        server_ip: config.gateway_ip,
+        router: (!nak).then_some(config.gateway_ip),
+        subnet_mask: (!nak).then(|| config.subnet_mask()),
+        relay_agent_ip: Ipv4Addr::UNSPECIFIED,
+        broadcast: req.broadcast,
+        requested_ip: None,
+        client_identifier: None,
+        server_identifier: Some(config.gateway_ip),
+        parameter_request_list: None,
+        dns_servers: None,
+        max_size: None,
+        lease_duration: (!nak).then_some(config.lease_secs),
+        renew_duration: None,
+        rebind_duration: None,
+        additional_options: if nak { &[] } else { &extra },
+    };
+    let mut buf = vec![0; repr.buffer_len()];
+    repr.emit(&mut DhcpPacket::new_unchecked(&mut buf)).ok()?;
+    Some(buf)
+}
+
+struct Ctx<'a, E: Egress> {
+    handle: SocketHandle,
+    now: Instant,
+    config: &'a NetConfig,
+    router: &'a Router,
+    exchanges: &'a mut HashMap<ExchangeId, SocketHandle>,
+    streams: &'a mut HashMap<StreamId, SocketHandle>,
+    next_id: &'a mut u64,
+    egress: &'a mut E,
+}
+
+impl<E: Egress> Ctx<'_, E> {
+    fn id(&mut self) -> u64 {
+        let id = *self.next_id;
+        *self.next_id += 1;
+        id
+    }
+}
+
+/// Drive one connection. Returns true when it is finished and can be removed.
+fn service_flow<E: Egress>(
+    flow: &mut Flow,
+    socket: &mut tcp::Socket,
+    ctx: &mut Ctx<'_, E>,
+) -> bool {
+    match socket.state() {
+        tcp::State::Listen | tcp::State::SynReceived => {
+            return ctx.now - flow.created > HANDSHAKE_TIMEOUT;
+        }
+        tcp::State::Closed | tcp::State::TimeWait => return true,
+        _ => {}
+    }
+    if flow.accepted_at.is_none() {
+        flow.accepted_at = Some(ctx.now);
+        if let Some(remote) = socket.remote_endpoint() {
+            flow.tuple.0 = remote;
+        }
+    }
+
+    // Read from the guest.
+    while socket.can_recv() && flow.inbuf.len() < REQUEST_HIGH_WATER {
+        let _ = socket.recv(|buf| {
+            flow.inbuf.extend_from_slice(buf);
+            (buf.len(), ())
+        });
+    }
+    if !socket.may_recv() {
+        flow.guest_eof = true;
+    }
+
+    if !flow.closed && !flow.abort {
+        advance(flow, ctx);
+    }
+
+    // Write to the guest.
+    if !flow.out.is_empty() && socket.may_send() {
+        if let Ok(n) = socket.send_slice(&flow.out) {
+            flow.out.drain(..n);
+        }
+    }
+    if flow.abort {
+        socket.abort();
+        flow.kind = FlowKind::Done;
+        return true;
+    }
+    if flow.close_when_flushed && flow.out.is_empty() && !flow.closed {
+        socket.close();
+        flow.closed = true;
+    }
+    false
+}
+
+/// Release egress resources of a removed connection.
+fn release_flow(
+    flow: &Flow,
+    egress: &mut impl Egress,
+    exchanges: &mut HashMap<ExchangeId, SocketHandle>,
+    streams: &mut HashMap<StreamId, SocketHandle>,
+) {
+    match &flow.kind {
+        FlowKind::Http(conn) => {
+            if let Some(ex) = &conn.exchange {
+                if exchanges.remove(&ex.id).is_some() {
+                    egress.http_cancel(ex.id);
+                }
+            }
+        }
+        FlowKind::Stream(s) => {
+            if streams.remove(&s.id).is_some() && !s.sent_close {
+                egress.stream_close(s.id);
+            }
+        }
+        FlowKind::Sniff | FlowKind::Done => {}
+    }
+}
+
+fn advance<E: Egress>(flow: &mut Flow, ctx: &mut Ctx<'_, E>) {
+    if let FlowKind::Sniff = flow.kind {
+        let timed_out = flow
+            .accepted_at
+            .is_some_and(|t| ctx.now - t >= Duration::from_millis(ctx.config.sniff_timeout_ms));
+        let sniffed = match sniff(&flow.inbuf) {
+            Some(s) => s,
+            None if flow.guest_eof && flow.inbuf.is_empty() => {
+                flow.close_when_flushed = true;
+                flow.kind = FlowKind::Done;
+                return;
+            }
+            None if timed_out || flow.guest_eof => Sniffed::Other,
+            None => return,
+        };
+        enter(flow, sniffed, ctx);
+    }
+    match &mut flow.kind {
+        FlowKind::Http(_) => advance_http(flow, ctx),
+        FlowKind::Stream(_) => advance_stream(flow, ctx),
+        FlowKind::Sniff | FlowKind::Done => {}
+    }
+}
+
+fn enter<E: Egress>(flow: &mut Flow, sniffed: Sniffed, ctx: &mut Ctx<'_, E>) {
+    match sniffed {
+        Sniffed::Http => {
+            let route = ctx.router.route(&flow.target, Protocol::Http);
+            if matches!(route, Route::Relay(_)) {
+                open_stream(flow, route, ctx);
+            } else {
+                flow.kind = FlowKind::Http(HttpConn {
+                    scheme: "http",
+                    route: None,
+                    exchange: None,
+                    closing: false,
+                });
+            }
+        }
+        Sniffed::Tls(sni) => {
+            if let Some(name) = sni {
+                flow.target.host = name;
+            }
+            let route = ctx.router.route(&flow.target, Protocol::Tls);
+            if route.is_http_level() {
+                // TLS interception lands in a follow-up change; until then HTTPS needs a relay.
+                log::warn!(
+                    "tls to {}:{}: interception not available, connection reset",
+                    flow.target.host,
+                    flow.target.port
+                );
+                flow.abort = true;
+            } else {
+                open_stream(flow, route, ctx);
+            }
+        }
+        Sniffed::Other => {
+            let route = ctx.router.route(&flow.target, Protocol::Tcp);
+            open_stream(flow, route, ctx);
+        }
+    }
+}
+
+fn open_stream<E: Egress>(flow: &mut Flow, route: Route, ctx: &mut Ctx<'_, E>) {
+    if route == Route::Deny || route.is_http_level() {
+        log::debug!("tcp to {}:{} denied", flow.target.host, flow.target.port);
+        flow.abort = true;
+        return;
+    }
+    let id = StreamId(ctx.id());
+    if !ctx.egress.stream_open(id, &route, &flow.target) {
+        flow.abort = true;
+        return;
+    }
+    ctx.streams.insert(id, ctx.handle);
+    flow.kind = FlowKind::Stream(StreamConn {
+        id,
+        sent_close: false,
+    });
+}
+
+fn advance_stream<E: Egress>(flow: &mut Flow, ctx: &mut Ctx<'_, E>) {
+    let FlowKind::Stream(s) = &mut flow.kind else {
+        return;
+    };
+    if !flow.inbuf.is_empty() {
+        ctx.egress.stream_send(s.id, &flow.inbuf);
+        flow.inbuf.clear();
+    }
+    if flow.guest_eof && !s.sent_close {
+        ctx.egress.stream_close(s.id);
+        s.sent_close = true;
+    }
+}
+
+fn advance_http<E: Egress>(flow: &mut Flow, ctx: &mut Ctx<'_, E>) {
+    loop {
+        let FlowKind::Http(conn) = &mut flow.kind else {
+            return;
+        };
+        match &mut conn.exchange {
+            None => {
+                if conn.closing {
+                    return;
+                }
+                if flow.inbuf.is_empty() {
+                    if flow.guest_eof {
+                        conn.closing = true;
+                        flow.close_when_flushed = true;
+                    }
+                    return;
+                }
+                match http::parse_request(&flow.inbuf) {
+                    Ok(None) => {
+                        if flow.guest_eof {
+                            conn.closing = true;
+                            flow.close_when_flushed = true;
+                        }
+                        return;
+                    }
+                    Err(e) => {
+                        let (status, msg) = match e {
+                            ParseError::TooLarge => (431, "request head too large"),
+                            ParseError::Invalid(m) => (400, m),
+                        };
+                        flow.out
+                            .extend_from_slice(&error_response(status, "protocol", msg, false));
+                        flow.inbuf.clear();
+                        conn.closing = true;
+                        flow.close_when_flushed = true;
+                        return;
+                    }
+                    Ok(Some((head, n))) => {
+                        flow.inbuf.drain(..n);
+                        start_exchange(flow, head, ctx);
+                    }
+                }
+            }
+            Some(ex) => {
+                if !ex.upload_done {
+                    let mut chunk = Vec::new();
+                    match ex.body.feed(&flow.inbuf, &mut chunk) {
+                        Ok(n) => {
+                            flow.inbuf.drain(..n);
+                        }
+                        Err(_) => {
+                            flow.abort = true;
+                            return;
+                        }
+                    }
+                    if !chunk.is_empty() {
+                        ctx.egress.http_body(ex.id, &chunk);
+                    }
+                    if ex.body.is_done() {
+                        ex.upload_done = true;
+                        ctx.egress.http_body_end(ex.id);
+                    } else if flow.guest_eof {
+                        // Truncated upload: give up on this exchange.
+                        flow.abort = true;
+                        return;
+                    }
+                }
+                if flow.guest_eof {
+                    ex.keep_alive = false;
+                }
+                if !ex.finished {
+                    return;
+                }
+                let keep_alive = ex.keep_alive;
+                conn.exchange = None;
+                if !keep_alive {
+                    conn.closing = true;
+                    flow.close_when_flushed = true;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn start_exchange<E: Egress>(flow: &mut Flow, head: RequestHead, ctx: &mut Ctx<'_, E>) {
+    let FlowKind::Http(conn) = &mut flow.kind else {
+        return;
+    };
+    let reject = |flow_out: &mut Vec<u8>, status: u16, kind: &str, msg: &str| {
+        flow_out.extend_from_slice(&error_response(status, kind, msg, false));
+    };
+
+    let is_upgrade = headers::has_token(&head.headers, "connection", "upgrade")
+        && headers::get(&head.headers, "upgrade").is_some();
+    if head.method.eq_ignore_ascii_case("CONNECT") || is_upgrade {
+        // WebSocket bridging and explicit proxy tunnels are not implemented yet.
+        let what = if is_upgrade { "upgrade" } else { "CONNECT" };
+        reject(
+            &mut flow.out,
+            501,
+            "unsupported",
+            &format!("{what} is not supported by this egress yet"),
+        );
+        conn.closing = true;
+        flow.close_when_flushed = true;
+        flow.inbuf.clear();
+        return;
+    }
+
+    // Absolute-form targets (explicit proxy use) carry the URL; otherwise use Host.
+    let (url, target) = if head.target.starts_with("http://") || head.target.starts_with("https://")
+    {
+        let t = target_of_url(&head.target).unwrap_or_else(|| flow.target.clone());
+        (head.target.clone(), t)
+    } else {
+        let default_port = if conn.scheme == "https" { 443 } else { 80 };
+        let authority = headers::get(&head.headers, "host")
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if flow.target.port == default_port {
+                    flow.target.host.clone()
+                } else {
+                    format!("{}:{}", flow.target.host, flow.target.port)
+                }
+            });
+        let target = target_of_authority(&authority, default_port);
+        (
+            format!("{}://{}{}", conn.scheme, authority, head.target),
+            target,
+        )
+    };
+
+    let route = conn
+        .route
+        .clone()
+        .unwrap_or_else(|| ctx.router.route(&target, Protocol::Http));
+    let id = ExchangeId(ctx.id());
+    let mut ex = Exchange {
+        id,
+        method: head.method.clone(),
+        minor: head.minor_version,
+        keep_alive: head.keep_alive,
+        body: BodyDecoder::new(head.framing),
+        upload_done: head.framing == Framing::None,
+        framing: None,
+        finished: false,
+    };
+
+    if !route.is_http_level() {
+        // Denied, or a raw relay route that cannot carry a single request.
+        let msg = format!("{}:{} blocked by egress policy", target.host, target.port);
+        flow.out.extend_from_slice(&error_response(
+            502,
+            EgressErrorKind::Denied.as_str(),
+            &msg,
+            false,
+        ));
+        ex.keep_alive = false;
+        ex.finished = true;
+        ex.upload_done = true;
+        // Discard the rest of this connection's input.
+        flow.inbuf.clear();
+        conn.exchange = Some(ex);
+        return;
+    }
+
+    let nominated: Vec<String> = head
+        .headers
+        .iter()
+        .filter(|(n, _)| n.eq_ignore_ascii_case("connection"))
+        .flat_map(|(_, v)| v.split(',').map(|t| t.trim().to_ascii_lowercase()))
+        .collect();
+    let req_headers: Vec<(String, String)> = head
+        .headers
+        .into_iter()
+        .filter(|(n, _)| {
+            !is_hop_by_hop(n)
+                && !n.eq_ignore_ascii_case("host")
+                && !n.eq_ignore_ascii_case("expect")
+                && !n.eq_ignore_ascii_case("content-length")
+                && !nominated.contains(&n.to_ascii_lowercase())
+        })
+        .collect();
+    let body = match head.framing {
+        Framing::None => RequestBody::Empty,
+        Framing::Length(n) => RequestBody::Length(n),
+        Framing::Chunked => RequestBody::Streaming,
+    };
+    if head.expect_continue && body != RequestBody::Empty {
+        flow.out.extend_from_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
+    }
+    ctx.exchanges.insert(id, ctx.handle);
+    ctx.egress.http_start(
+        id,
+        &route,
+        HttpRequest {
+            method: head.method,
+            url,
+            headers: req_headers,
+            body,
+        },
+    );
+    if ex.upload_done {
+        ctx.egress.http_body_end(id);
+    }
+    conn.exchange = Some(ex);
+}
+
+fn target_of_authority(authority: &str, default_port: u16) -> Target {
+    // [v6]:port is not expected (IPv4-only stack) but keep it intact.
+    match authority.rsplit_once(':') {
+        Some((h, p)) if !h.contains(']') || h.ends_with(']') => match p.parse() {
+            Ok(port) => Target {
+                host: h.to_ascii_lowercase(),
+                port,
+            },
+            Err(_) => Target {
+                host: authority.to_ascii_lowercase(),
+                port: default_port,
+            },
+        },
+        _ => Target {
+            host: authority.to_ascii_lowercase(),
+            port: default_port,
+        },
+    }
+}
+
+fn target_of_url(url: &str) -> Option<Target> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let authority = authority.rsplit('@').next()?;
+    Some(target_of_authority(
+        authority,
+        if scheme.eq_ignore_ascii_case("https") {
+            443
+        } else {
+            80
+        },
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn authority_parsing() {
+        assert_eq!(
+            target_of_authority("Example.com:8080", 80),
+            Target {
+                host: "example.com".into(),
+                port: 8080
+            }
+        );
+        assert_eq!(target_of_authority("a.b", 443).port, 443);
+        let t = target_of_url("http://u:p@x.org:81/path?q").unwrap();
+        assert_eq!((t.host.as_str(), t.port), ("x.org", 81));
+    }
+}

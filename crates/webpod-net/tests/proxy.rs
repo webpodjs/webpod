@@ -1,0 +1,513 @@
+mod common;
+
+use std::net::Ipv4Addr;
+
+use common::{Ev, Harness};
+use smoltcp::iface::SocketHandle;
+use smoltcp::socket::{dns, tcp};
+use smoltcp::wire::{DnsQueryType, IpAddress};
+use webpod_net::http::{BodyDecoder, Framing};
+use webpod_net::{
+    EgressError, EgressErrorKind, HostMatch, HttpResponseHead, Protocol, RESPONSE_HIGH_WATER,
+    RequestBody, Route, Router, Rule, Target,
+};
+
+struct Response {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    /// Bytes after this response (next pipelined response).
+    rest: Vec<u8>,
+}
+
+impl Response {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+    fn all(&self, name: &str) -> Vec<&str> {
+        self.headers
+            .iter()
+            .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+            .collect()
+    }
+}
+
+/// Parse one complete response; None if incomplete.
+fn parse_response(buf: &[u8]) -> Option<Response> {
+    let mut hdrs = [httparse::EMPTY_HEADER; 64];
+    let mut r = httparse::Response::new(&mut hdrs);
+    let n = match r.parse(buf).ok()? {
+        httparse::Status::Complete(n) => n,
+        httparse::Status::Partial => return None,
+    };
+    let headers: Vec<(String, String)> = r
+        .headers
+        .iter()
+        .map(|h| {
+            (
+                h.name.to_string(),
+                String::from_utf8_lossy(h.value).to_string(),
+            )
+        })
+        .collect();
+    let status = r.code.unwrap();
+    let get = |k: &str| {
+        headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(k))
+            .map(|(_, v)| v.clone())
+    };
+    let framing = if get("transfer-encoding").is_some_and(|v| v.contains("chunked")) {
+        Framing::Chunked
+    } else if let Some(l) = get("content-length") {
+        Framing::Length(l.parse().unwrap())
+    } else {
+        Framing::None
+    };
+    let framing = if status == 204 || status == 304 {
+        Framing::None
+    } else {
+        framing
+    };
+    let mut d = BodyDecoder::new(framing);
+    let mut body = Vec::new();
+    let used = d.feed(&buf[n..], &mut body).ok()?;
+    if !d.is_done() {
+        return None;
+    }
+    Some(Response {
+        status,
+        headers,
+        body,
+        rest: buf[n + used..].to_vec(),
+    })
+}
+
+fn head(status: u16, headers: &[(&str, &str)]) -> HttpResponseHead {
+    HttpResponseHead {
+        status,
+        headers: headers
+            .iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect(),
+        body_decoded: true,
+        ..Default::default()
+    }
+}
+
+fn read_response(h: &mut Harness, s: SocketHandle) -> Response {
+    let mut buf = Vec::new();
+    for _ in 0..2000 {
+        buf.extend(h.recv_all(s));
+        if let Some(r) = parse_response(&buf) {
+            return r;
+        }
+        h.step();
+    }
+    panic!("no response; got {:?}", String::from_utf8_lossy(&buf));
+}
+
+#[test]
+fn dhcp_lease_and_dns_fake_ip() {
+    let mut h = Harness::new_unconfigured(Router::default());
+    let (cidr, router, dns) = h.dhcp();
+    assert_eq!(cidr.address(), Ipv4Addr::new(192, 168, 127, 2));
+    assert_eq!(cidr.prefix_len(), 24);
+    assert_eq!(router, Some(Ipv4Addr::new(192, 168, 127, 1)));
+    assert_eq!(dns, vec![Ipv4Addr::new(192, 168, 127, 1)]);
+
+    let servers = [IpAddress::Ipv4(Ipv4Addr::new(192, 168, 127, 1))];
+    let dh = h.sockets.add(dns::Socket::new(&servers, vec![]));
+    let q = h
+        .sockets
+        .get_mut::<dns::Socket>(dh)
+        .start_query(h.iface.context(), "registry.npmjs.org", DnsQueryType::A)
+        .unwrap();
+    let mut addrs = None;
+    for _ in 0..500 {
+        h.step();
+        match h.sockets.get_mut::<dns::Socket>(dh).get_query_result(q) {
+            Ok(a) => {
+                addrs = Some(a);
+                break;
+            }
+            Err(dns::GetQueryResultError::Pending) => {}
+            Err(e) => panic!("dns: {e:?}"),
+        }
+    }
+    let addrs = addrs.expect("dns answer");
+    let IpAddress::Ipv4(ip) = addrs[0];
+    assert_eq!(ip.octets()[0..2], [198, 18]);
+    assert_eq!(h.stack.dns.pool.name_of(ip), Some("registry.npmjs.org"));
+}
+
+#[test]
+fn http_get_non_2xx_keeps_body_headers_and_streams() {
+    let mut h = Harness::new(Router::default());
+    let ip = h.stack.dns.resolve("example.com");
+    let s = h.connect(ip, 80);
+    h.send(
+        s,
+        b"GET /missing?x=1 HTTP/1.1\r\nHost: example.com\r\nUser-Agent: curl/8\r\nAccept: */*\r\n\r\n",
+    );
+    h.run_until(|h| !h.egress.starts().is_empty());
+    let (id, req) = h.egress.starts()[0].clone();
+    assert_eq!(req.method, "GET");
+    assert_eq!(req.url, "http://example.com/missing?x=1");
+    assert_eq!(req.body, RequestBody::Empty);
+    assert!(
+        req.headers
+            .iter()
+            .any(|(n, v)| n == "User-Agent" && v == "curl/8")
+    );
+    assert!(
+        !req.headers
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case("host"))
+    );
+    assert!(h.egress.has(&Ev::BodyEnd(id)));
+
+    // Head first: the guest must see the status line before any body arrives.
+    h.stack.http_response_head(
+        id,
+        head(
+            404,
+            &[
+                ("Content-Type", "application/json"),
+                ("Vary", "Accept, Origin"),
+                ("ETag", "\"abc\""),
+            ],
+        ),
+    );
+    h.run(10);
+    let early = h.recv_all(s);
+    let early = String::from_utf8(early).unwrap();
+    assert!(early.starts_with("HTTP/1.1 404 Not Found\r\n"), "{early}");
+    assert!(early.ends_with("\r\n\r\n"));
+
+    h.stack.http_response_data(id, b"{\"error\":");
+    h.run(3);
+    h.stack.http_response_data(id, b"\"not found\"}");
+    h.stack.http_response_end(id);
+    let mut all = early.into_bytes();
+    let resp = loop {
+        all.extend(h.recv_all(s));
+        if let Some(r) = parse_response(&all) {
+            break r;
+        }
+        h.step();
+    };
+    assert_eq!(resp.status, 404);
+    assert_eq!(resp.body, b"{\"error\":\"not found\"}");
+    assert_eq!(resp.header("content-type"), Some("application/json"));
+    assert_eq!(resp.header("etag"), Some("\"abc\""));
+    assert_eq!(resp.all("vary"), vec!["Accept", "Origin"]);
+    assert_eq!(resp.header("connection"), Some("keep-alive"));
+}
+
+#[test]
+fn keep_alive_and_pipelining() {
+    let mut h = Harness::new(Router::default());
+    let ip = h.stack.dns.resolve("api.example.com");
+    let s = h.connect(ip, 8080);
+    h.send(
+        s,
+        b"GET /1 HTTP/1.1\r\nHost: api.example.com:8080\r\n\r\nGET /2 HTTP/1.1\r\nHost: api.example.com:8080\r\n\r\n",
+    );
+    h.run_until(|h| !h.egress.starts().is_empty());
+    h.run(5);
+    // Second request waits for the first response.
+    assert_eq!(h.egress.starts().len(), 1);
+    let (id1, r1) = h.egress.starts()[0].clone();
+    assert_eq!(r1.url, "http://api.example.com:8080/1");
+    h.stack
+        .http_response_head(id1, head(200, &[("Content-Length", "3")]));
+    h.stack.http_response_data(id1, b"one");
+    h.stack.http_response_end(id1);
+    h.run_until(|h| h.egress.starts().len() == 2);
+    let (id2, r2) = h.egress.starts()[1].clone();
+    assert_eq!(r2.url, "http://api.example.com:8080/2");
+    h.stack.http_response_head(id2, head(200, &[]));
+    h.stack.http_response_data(id2, b"two");
+    h.stack.http_response_end(id2);
+
+    let mut buf = Vec::new();
+    let (a, b) = loop {
+        buf.extend(h.recv_all(s));
+        if let Some(a) = parse_response(&buf) {
+            if let Some(b) = parse_response(&a.rest) {
+                break (a, b);
+            }
+        }
+        h.step();
+    };
+    assert_eq!(a.body, b"one");
+    assert_eq!(a.header("content-length"), Some("3"));
+    assert_eq!(b.body, b"two");
+    assert_eq!(b.header("transfer-encoding"), Some("chunked"));
+    assert_eq!(h.stack.connection_count(), 1);
+}
+
+#[test]
+fn chunked_upload_with_expect_continue() {
+    let mut h = Harness::new(Router::default());
+    let ip = h.stack.dns.resolve("upload.example.com");
+    let s = h.connect(ip, 80);
+    h.send(
+        s,
+        b"POST /up HTTP/1.1\r\nHost: upload.example.com\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\nContent-Type: text/plain\r\n\r\n",
+    );
+    h.run_until(|h| !h.egress.starts().is_empty());
+    let (id, req) = h.egress.starts()[0].clone();
+    assert_eq!(req.body, RequestBody::Streaming);
+    assert!(
+        !req.headers
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case("expect")
+                || n.eq_ignore_ascii_case("transfer-encoding"))
+    );
+    let cont = loop {
+        let b = h.recv_all(s);
+        if !b.is_empty() {
+            break b;
+        }
+        h.step();
+    };
+    assert_eq!(cont, b"HTTP/1.1 100 Continue\r\n\r\n");
+    h.send(s, b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n");
+    h.run_until(|h| h.egress.has(&Ev::BodyEnd(id)));
+    assert_eq!(h.egress.body_of(id), b"hello world");
+
+    h.stack
+        .http_response_head(id, head(201, &[("Content-Length", "0")]));
+    h.stack.http_response_end(id);
+    let r = read_response(&mut h, s);
+    assert_eq!(r.status, 201);
+}
+
+#[test]
+fn egress_error_becomes_502_with_diagnostics() {
+    let mut h = Harness::new(Router::default());
+    let ip = h.stack.dns.resolve("nocors.example.com");
+    let s = h.connect(ip, 80);
+    h.send(s, b"GET / HTTP/1.1\r\nHost: nocors.example.com\r\n\r\n");
+    h.run_until(|h| !h.egress.starts().is_empty());
+    let (id, _) = h.egress.starts()[0].clone();
+    h.stack.http_response_error(
+        id,
+        EgressError::new(EgressErrorKind::Cors, "blocked by CORS policy"),
+    );
+    let r = read_response(&mut h, s);
+    assert_eq!(r.status, 502);
+    assert_eq!(r.header("x-webpod-error"), Some("cors"));
+    assert!(String::from_utf8_lossy(&r.body).contains("blocked by CORS policy"));
+    // Error responses close the connection.
+    h.run_until(|h| !h.tcp(s).may_recv());
+}
+
+#[test]
+fn decoded_body_is_rechunked_and_mid_body_error_resets() {
+    let mut h = Harness::new(Router::default());
+    let ip = h.stack.dns.resolve("gz.example.com");
+    let s = h.connect(ip, 80);
+    h.send(s, b"GET / HTTP/1.1\r\nHost: gz.example.com\r\n\r\n");
+    h.run_until(|h| !h.egress.starts().is_empty());
+    let (id, _) = h.egress.starts()[0].clone();
+    h.stack.http_response_head(
+        id,
+        head(
+            200,
+            &[("Content-Encoding", "gzip"), ("Content-Length", "20")],
+        ),
+    );
+    h.stack
+        .http_response_data(id, b"decompressed text that is longer than 20");
+    h.stack.http_response_end(id);
+    let r = read_response(&mut h, s);
+    assert_eq!(r.body, b"decompressed text that is longer than 20");
+    assert_eq!(r.header("content-encoding"), None);
+    assert_eq!(r.header("x-webpod-content-encoding"), Some("gzip"));
+
+    // Second request: error after the head -> connection reset.
+    h.send(s, b"GET /2 HTTP/1.1\r\nHost: gz.example.com\r\n\r\n");
+    h.run_until(|h| h.egress.starts().len() == 2);
+    let (id, _) = h.egress.starts()[1].clone();
+    h.stack
+        .http_response_head(id, head(200, &[("Content-Length", "100")]));
+    h.stack.http_response_data(id, b"partial");
+    h.stack
+        .http_response_error(id, EgressError::new(EgressErrorKind::Network, "reset"));
+    h.run_until(|h| h.tcp(s).state() == tcp::State::Closed);
+}
+
+#[test]
+fn guest_disconnect_cancels_exchange() {
+    let mut h = Harness::new(Router::default());
+    let ip = h.stack.dns.resolve("slow.example.com");
+    let s = h.connect(ip, 80);
+    h.send(s, b"GET /sse HTTP/1.1\r\nHost: slow.example.com\r\n\r\n");
+    h.run_until(|h| !h.egress.starts().is_empty());
+    let (id, _) = h.egress.starts()[0].clone();
+    h.tcp(s).abort();
+    h.run_until(|h| h.egress.has(&Ev::Cancel(id)));
+    assert_eq!(h.stack.connection_count(), 0);
+    // Late completions are ignored.
+    h.stack.http_response_head(id, head(200, &[]));
+    h.stack.http_response_data(id, b"x");
+    h.stack.http_response_end(id);
+    h.run(5);
+}
+
+#[test]
+fn backpressure_capacity() {
+    let mut h = Harness::new(Router::default());
+    let ip = h.stack.dns.resolve("big.example.com");
+    let s = h.connect(ip, 80);
+    h.send(s, b"GET /big HTTP/1.1\r\nHost: big.example.com\r\n\r\n");
+    h.run_until(|h| !h.egress.starts().is_empty());
+    let (id, _) = h.egress.starts()[0].clone();
+    let full = h.stack.http_response_capacity(id);
+    assert_eq!(full, RESPONSE_HIGH_WATER);
+    h.stack.http_response_head(id, head(200, &[]));
+    let chunk = vec![b'x'; 64 * 1024];
+    let mut sent = 0usize;
+    while h.stack.http_response_capacity(id) > 0 {
+        h.stack.http_response_data(id, &chunk);
+        sent += chunk.len();
+    }
+    assert!(h.stack.http_response_capacity(id) == 0);
+    // Draining by the guest frees capacity again.
+    let mut got = 0usize;
+    for _ in 0..2000 {
+        got += h.recv_all(s).len();
+        h.step();
+        if h.stack.http_response_capacity(id) == full {
+            break;
+        }
+    }
+    assert_eq!(h.stack.http_response_capacity(id), full);
+    h.stack.http_response_end(id);
+    for _ in 0..200 {
+        got += h.recv_all(s).len();
+        h.step();
+    }
+    assert!(got > sent, "head + chunk framing + body: {got} > {sent}");
+}
+
+#[test]
+fn raw_tcp_denied_by_default_and_relayed_when_routed() {
+    let mut h = Harness::new(Router::default());
+    let ip = h.stack.dns.resolve("db.example.com");
+    let s = h.connect(ip, 5432);
+    h.send(s, b"\x00\x00\x00\x08\x04\xd2\x16\x2f");
+    h.run_until(|h| h.tcp(s).state() == tcp::State::Closed);
+
+    let mut router = Router::default();
+    router.rules.push(Rule {
+        host: HostMatch::Any,
+        ports: Some((22, 22)),
+        protocol: Some(Protocol::Tcp),
+        route: Route::Relay("edge".into()),
+    });
+    let mut h = Harness::new(router);
+    h.egress.streams_supported = true;
+    let ip = h.stack.dns.resolve("github.com");
+    let s = h.connect(ip, 22);
+    // SSH: the server speaks first, so the sniff timeout decides.
+    h.run_until(|h| h.egress.events.iter().any(|e| matches!(e, Ev::Open(..))));
+    let Some(Ev::Open(sid, route, target)) = h.egress.events.first().cloned() else {
+        panic!()
+    };
+    assert_eq!(route, Route::Relay("edge".into()));
+    assert_eq!(
+        target,
+        Target {
+            host: "github.com".into(),
+            port: 22
+        }
+    );
+    h.stack.stream_data(sid, b"SSH-2.0-Relay\r\n");
+    let mut got = Vec::new();
+    h.run_until(|h| {
+        got.extend(h.recv_all(s));
+        got == b"SSH-2.0-Relay\r\n"
+    });
+    h.send(s, b"SSH-2.0-Guest\r\n");
+    h.run_until(|h| h.egress.has(&Ev::Send(sid, b"SSH-2.0-Guest\r\n".to_vec())));
+    h.tcp(s).close();
+    h.run_until(|h| h.egress.has(&Ev::Close(sid)));
+    h.stack.stream_closed(sid);
+    h.run_until(|h| h.stack.connection_count() == 0);
+}
+
+#[test]
+fn tls_sni_routes_to_relay() {
+    let mut router = Router::default();
+    router.rules.push(Rule {
+        host: HostMatch::parse("*.internal.example"),
+        ports: None,
+        protocol: Some(Protocol::Tls),
+        route: Route::Relay("selfhosted".into()),
+    });
+    let mut h = Harness::new(router);
+    h.egress.streams_supported = true;
+    // Connect by raw IP; the name only comes from SNI.
+    let s = h.connect(Ipv4Addr::new(203, 0, 113, 7), 443);
+    let hello = client_hello("git.internal.example");
+    h.send(s, &hello);
+    h.run_until(|h| h.egress.events.iter().any(|e| matches!(e, Ev::Open(..))));
+    let Some(Ev::Open(sid, _, target)) = h.egress.events.first().cloned() else {
+        panic!()
+    };
+    assert_eq!(target.host, "git.internal.example");
+    assert_eq!(target.port, 443);
+    h.run_until(|h| h.egress.has(&Ev::Send(sid, hello.clone())));
+}
+
+#[test]
+fn denied_http_route_gets_502() {
+    let mut router = Router::default();
+    router.rules.push(Rule {
+        host: HostMatch::parse("169.254.0.0/16"),
+        ports: None,
+        protocol: None,
+        route: Route::Deny,
+    });
+    let mut h = Harness::new(router);
+    let s = h.connect(Ipv4Addr::new(169, 254, 169, 254), 80);
+    h.send(
+        s,
+        b"GET /latest/meta-data HTTP/1.1\r\nHost: 169.254.169.254\r\n\r\n",
+    );
+    let r = read_response(&mut h, s);
+    assert_eq!(r.status, 502);
+    assert_eq!(r.header("x-webpod-error"), Some("denied"));
+    assert!(h.egress.starts().is_empty());
+}
+
+fn client_hello(sni: &str) -> Vec<u8> {
+    let name = sni.as_bytes();
+    let mut ext = vec![0, 0];
+    ext.extend_from_slice(&((name.len() + 5) as u16).to_be_bytes());
+    ext.extend_from_slice(&((name.len() + 3) as u16).to_be_bytes());
+    ext.push(0);
+    ext.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    ext.extend_from_slice(name);
+    let mut body = vec![3, 3];
+    body.extend_from_slice(&[7u8; 32]);
+    body.push(0);
+    body.extend_from_slice(&[0, 2, 0x13, 0x01, 1, 0]);
+    body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+    body.extend_from_slice(&ext);
+    let mut hs = vec![1];
+    hs.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+    hs.extend_from_slice(&body);
+    let mut rec = vec![0x16, 3, 1];
+    rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+    rec.extend_from_slice(&hs);
+    rec
+}
