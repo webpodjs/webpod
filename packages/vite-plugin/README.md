@@ -44,7 +44,32 @@ mkfs has written its end), `workspace`, `network`
 
 Plugin options: `engine` (required), `images`, `path` (default `"webpod"`), `fsWorker` / `netWorker`
 (build directories; default the installed `@webpod/fs-worker` / `@webpod/net-worker`, `netWorker: false`
-for no guest networking), `isolation`, `copy`.
+for no guest networking), `isolation`, `copy`, `devRelay` (below).
+
+## Guest networking
+
+`bootPod({ network })` takes the SDK's `NetworkOptions`: CORS proxy, relay (`token` or
+`getToken()`), routes, `mode: "none"`, page LAN (`lan`, `hostname`); see `docs/deploy.md` and
+`packages/net-worker/README.md`. For raw TCP / UDP during development, `devRelay` signs tokens for a
+local relay so the app needs no backend yet:
+
+```js
+webpod({ engine, images, devRelay: { allow: ["github.com:22"] } })   // url, secretEnv, sub, ttl too
+```
+
+```sh
+export WEBPOD_RELAY_SECRET=$(openssl rand -hex 32)
+cargo run -p webpod-relay -- serve --listen 127.0.0.1:8790 --secret-env WEBPOD_RELAY_SECRET &
+npx vite
+```
+
+```js
+import { bootPod, devRelay } from "virtual:webpod";
+const pod = await bootPod({ network: { relay: devRelay } });   // devRelay: { url, getToken }
+```
+
+`devRelay` exists only under `vite dev` (`<base>webpod/relay-token`, HS256, 10 minutes); in a build
+and in `vite preview` it is `null` and your backend issues the tokens.
 
 The preview service worker's scope is `<base>webpod/`, so it never controls the app's own pages;
 previews live at `<base>webpod/__webpod/<pod>/<port>/`.

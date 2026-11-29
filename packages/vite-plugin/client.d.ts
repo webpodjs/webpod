@@ -16,6 +16,8 @@ declare module "virtual:webpod" {
   export const images: Record<string, { imageUrl: string; manifestUrl: string }>;
   /** Options for `pod.net.expose(port, preview)`. */
   export const preview: { serviceWorker: string; scope: string };
+  /** The plugin's `devRelay` under `vite dev` (null otherwise): `network: { relay: devRelay }`. */
+  export const devRelay: { url: string; getToken: () => Promise<string> } | null;
 
   export interface BootPodOptions {
     /** Image name from the plugin's `images` (default: the first). */
