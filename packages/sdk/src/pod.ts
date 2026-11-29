@@ -145,7 +145,7 @@ export class Pod {
   spawn(command: string, args: string[] = [], options: SpawnOptions = {}): PodProcess {
     this.#check();
     const pty = options.pty === true ? { cols: 80, rows: 24 } : options.pty || undefined;
-    const proc: BackendProcess = this.#backend.spawn({ command, args, cwd: options.cwd, env: options.env, pty });
+    const proc: BackendProcess = this.#backend.spawn({ command, args, cwd: options.cwd, env: options.env, pty, user: options.user });
     if (options.stdin === undefined) return proc;
     toStream(options.stdin)
       .pipeTo(proc.stdin)

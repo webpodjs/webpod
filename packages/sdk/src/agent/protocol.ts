@@ -53,6 +53,7 @@ export type HostMsg =
       env: [string, string][];
       cwd: string | null;
       pty: PtySizeMsg | null;
+      user: string | null;
     }
   | { type: "stdin"; id: number; data: Uint8Array }
   | { type: "closeStdin"; id: number }
@@ -149,6 +150,8 @@ export function encodeHostMsg(msg: HostMsg): Uint8Array {
       else w.u8(1).str(msg.cwd);
       if (msg.pty === null) w.u8(0);
       else w.u8(1).u16(msg.pty.cols).u16(msg.pty.rows);
+      if (msg.user === null) w.u8(0);
+      else w.u8(1).str(msg.user);
       break;
     case "stdin":
       w.u8(0x03).u32(msg.id).bytes(msg.data);
