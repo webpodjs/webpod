@@ -63,6 +63,7 @@ if (process.argv.includes("--agent")) {
     process.exit(1);
   }
 }
+console.log("jit:", JSON.stringify(await page.evaluate(() => window.__jitStats?.())));
 console.log("interactive OK after", ((Date.now() - t) / 1000).toFixed(1), "s of waiting");
 const run = async (cmd, marker, timeoutS = 120) => {
   await page.evaluate((c) => window.__term._core.coreService.triggerDataEvent(c + "\r", true), cmd);
