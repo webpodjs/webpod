@@ -59,18 +59,28 @@ pub enum WsEvent {
 #[derive(Debug, PartialEq, Eq)]
 pub struct WsViolation(pub u16, pub &'static str);
 
-/// Decoder for masked client-to-server frames, with fragment reassembly.
+/// Frame decoder with fragment reassembly. The default decodes masked client-to-server frames;
+/// [`FrameDecoder::server_frames`] decodes unmasked server-to-client frames.
 #[derive(Debug, Default)]
 pub struct FrameDecoder {
     fragments: Option<(u8, Vec<u8>)>,
+    unmasked: bool,
 }
 
 impl FrameDecoder {
+    /// Decoder for frames sent by a server (unmasked), for WebSocket clients.
+    pub fn server_frames() -> Self {
+        Self {
+            fragments: None,
+            unmasked: true,
+        }
+    }
+
     /// Decode every complete frame in `buf`, appending events. Returns the number of bytes
     /// consumed; the rest must be fed again with more data.
     pub fn decode(&mut self, buf: &[u8], events: &mut Vec<WsEvent>) -> Result<usize, WsViolation> {
         let mut pos = 0;
-        while let Some((frame, n)) = parse_frame(&buf[pos..])? {
+        while let Some((frame, n)) = parse_frame(&buf[pos..], !self.unmasked)? {
             pos += n;
             let Frame {
                 fin,
@@ -142,7 +152,7 @@ struct Frame {
     payload: Vec<u8>,
 }
 
-fn parse_frame(buf: &[u8]) -> Result<Option<(Frame, usize)>, WsViolation> {
+fn parse_frame(buf: &[u8], masked: bool) -> Result<Option<(Frame, usize)>, WsViolation> {
     if buf.len() < 2 {
         return Ok(None);
     }
@@ -151,8 +161,15 @@ fn parse_frame(buf: &[u8]) -> Result<Option<(Frame, usize)>, WsViolation> {
         return Err(WsViolation(1002, "reserved bits set"));
     }
     let opcode = buf[0] & 0x0f;
-    if buf[1] & 0x80 == 0 {
-        return Err(WsViolation(1002, "client frame not masked"));
+    if (buf[1] & 0x80 != 0) != masked {
+        return Err(WsViolation(
+            1002,
+            if masked {
+                "client frame not masked"
+            } else {
+                "server frame masked"
+            },
+        ));
     }
     let mut pos = 2;
     let len = match buf[1] & 0x7f {
@@ -181,11 +198,16 @@ fn parse_frame(buf: &[u8]) -> Result<Option<(Frame, usize)>, WsViolation> {
         return Err(WsViolation(1009, "frame too big"));
     }
     let len = len as usize;
-    if buf.len() < pos + 4 + len {
+    let mask_len = if masked { 4 } else { 0 };
+    if buf.len() < pos + mask_len + len {
         return Ok(None);
     }
-    let mask = [buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]];
-    pos += 4;
+    let mask = if masked {
+        [buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]
+    } else {
+        [0; 4]
+    };
+    pos += mask_len;
     let payload: Vec<u8> = buf[pos..pos + len]
         .iter()
         .enumerate()
@@ -315,6 +337,29 @@ mod tests {
         assert_eq!(
             FrameDecoder::default().decode(&f, &mut ev).unwrap_err().0,
             1007
+        );
+    }
+
+    #[test]
+    fn client_side_decoding_of_server_frames() {
+        let mut out = Vec::new();
+        encode_frame(0x1, b"hi", &mut out);
+        encode_close(Some(1000), "x", &mut out);
+        let mut ev = Vec::new();
+        let n = FrameDecoder::server_frames().decode(&out, &mut ev).unwrap();
+        assert_eq!(n, out.len());
+        assert_eq!(
+            ev,
+            vec![
+                WsEvent::Message(WsMessage::Text("hi".into())),
+                WsEvent::Close(Some(1000), "x".into())
+            ]
+        );
+        let masked = encode_client_frame(true, 0x1, b"a", [1, 2, 3, 4]);
+        assert!(
+            FrameDecoder::server_frames()
+                .decode(&masked, &mut ev)
+                .is_err()
         );
     }
 

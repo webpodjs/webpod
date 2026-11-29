@@ -4,8 +4,11 @@ use common::Harness;
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::tcp;
 use webpod_net::http::{BodyDecoder, parse_request};
-use webpod_net::inbound::{GuestEvent, GuestRequest, HttpClient, RequestId};
-use webpod_net::{InboundEvent, Router};
+use webpod_net::inbound::{
+    GuestEvent, GuestRequest, HttpClient, RequestId, WsClient, WsClientEvent, WsRequest,
+};
+use webpod_net::ws::{FrameDecoder, WsEvent, accept_key, encode_close, encode_message};
+use webpod_net::{InboundEvent, Router, WsMessage};
 
 fn listen(h: &mut Harness, port: u16) -> SocketHandle {
     let mut s = tcp::Socket::new(
@@ -319,6 +322,174 @@ fn http_to_closed_port_errors() {
     let evs = run(&mut h, &mut client, &mut server, ended(id));
     assert!(
         matches!(&evs[0], GuestEvent::Error(i, m) if *i == id && m.contains("listening")),
+        "{evs:?}"
+    );
+}
+
+/// Guest WebSocket echo server on one socket; "close-me" makes it close with 4001 "bye".
+struct GuestWs {
+    sock: SocketHandle,
+    buf: Vec<u8>,
+    upgraded: bool,
+    reject: bool,
+    decoder: FrameDecoder,
+    got_close: Option<Option<u16>>,
+    pending: Vec<u8>,
+}
+
+impl GuestWs {
+    fn new(h: &mut Harness, port: u16, reject: bool) -> Self {
+        Self {
+            sock: listen(h, port),
+            buf: Vec::new(),
+            upgraded: false,
+            reject,
+            decoder: FrameDecoder::default(),
+            got_close: None,
+            pending: Vec::new(),
+        }
+    }
+
+    fn service(&mut self, h: &mut Harness) {
+        self.buf.extend(h.recv_all(self.sock));
+        let mut out = Vec::new();
+        if !self.upgraded {
+            let Ok(Some((head, n))) = parse_request(&self.buf) else {
+                return;
+            };
+            self.buf.drain(..n);
+            if self.reject {
+                out.extend_from_slice(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+            } else {
+                let key = head
+                    .headers
+                    .iter()
+                    .find(|(n, _)| n.eq_ignore_ascii_case("sec-websocket-key"))
+                    .unwrap()
+                    .1
+                    .clone();
+                out.extend(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\nSec-WebSocket-Protocol: vite-hmr\r\n\r\n", accept_key(&key)).bytes());
+                self.upgraded = true;
+            }
+        } else {
+            let mut evs = Vec::new();
+            let n = self.decoder.decode(&self.buf, &mut evs).unwrap();
+            self.buf.drain(..n);
+            for ev in evs {
+                match ev {
+                    WsEvent::Message(WsMessage::Text(t)) if t == "close-me" => {
+                        encode_close(Some(4001), "bye", &mut out)
+                    }
+                    WsEvent::Message(m) => encode_message(&m, &mut out),
+                    WsEvent::Close(code, _) => {
+                        self.got_close = Some(code);
+                        encode_close(code, "", &mut out);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.pending.extend(out);
+        if !self.pending.is_empty() {
+            let n = h.tcp(self.sock).send_slice(&self.pending).unwrap_or(0);
+            self.pending.drain(..n);
+        }
+    }
+}
+
+fn ws_run(
+    h: &mut Harness,
+    client: &mut WsClient,
+    server: &mut GuestWs,
+    until: impl Fn(&[WsClientEvent]) -> bool,
+) -> Vec<WsClientEvent> {
+    let mut all = Vec::new();
+    for _ in 0..3000 {
+        h.step();
+        server.service(h);
+        let evs = h.stack.inbound_events();
+        all.extend(client.process(&mut h.stack, &evs));
+        if until(&all) {
+            return all;
+        }
+    }
+    panic!("not reached: {all:?}");
+}
+
+fn ws_req(port: u16) -> WsRequest {
+    WsRequest {
+        port,
+        target: "/?token=abc".into(),
+        protocols: vec!["vite-hmr".into()],
+        headers: vec![("Origin".into(), "http://localhost:5173".into())],
+    }
+}
+
+#[test]
+fn websocket_client_echo_and_server_close() {
+    let mut h = Harness::new(Router::default());
+    let mut server = GuestWs::new(&mut h, 5173, false);
+    let mut client = WsClient::new();
+    let id = client.open(&mut h.stack, ws_req(5173));
+    let evs = ws_run(&mut h, &mut client, &mut server, |e| !e.is_empty());
+    assert_eq!(
+        evs[0],
+        WsClientEvent::Open {
+            id,
+            protocol: Some("vite-hmr".into())
+        }
+    );
+    client.send(
+        &mut h.stack,
+        id,
+        &WsMessage::Text("{\"type\":\"ping\"}".into()),
+    );
+    let big = vec![7u8; 100_000];
+    client.send(&mut h.stack, id, &WsMessage::Binary(big.clone()));
+    let evs = ws_run(&mut h, &mut client, &mut server, |e| e.len() >= 2);
+    assert_eq!(
+        evs[0],
+        WsClientEvent::Message(id, WsMessage::Text("{\"type\":\"ping\"}".into()))
+    );
+    assert_eq!(evs[1], WsClientEvent::Message(id, WsMessage::Binary(big)));
+    client.send(&mut h.stack, id, &WsMessage::Text("close-me".into()));
+    let evs = ws_run(&mut h, &mut client, &mut server, |e| !e.is_empty());
+    assert_eq!(
+        evs[0],
+        WsClientEvent::Closed {
+            id,
+            code: Some(4001),
+            reason: "bye".into()
+        }
+    );
+}
+
+#[test]
+fn websocket_client_close_and_rejection() {
+    let mut h = Harness::new(Router::default());
+    let mut server = GuestWs::new(&mut h, 5174, false);
+    let mut client = WsClient::new();
+    let id = client.open(&mut h.stack, ws_req(5174));
+    ws_run(&mut h, &mut client, &mut server, |e| !e.is_empty());
+    client.close(&mut h.stack, id, Some(1000), "bye");
+    let evs = ws_run(&mut h, &mut client, &mut server, |e| !e.is_empty());
+    assert!(
+        matches!(
+            evs[0],
+            WsClientEvent::Closed {
+                code: Some(1000),
+                ..
+            }
+        ),
+        "{evs:?}"
+    );
+    assert_eq!(server.got_close, Some(Some(1000)));
+
+    let mut server = GuestWs::new(&mut h, 5175, true);
+    let id = client.open(&mut h.stack, ws_req(5175));
+    let evs = ws_run(&mut h, &mut client, &mut server, |e| !e.is_empty());
+    assert!(
+        matches!(&evs[0], WsClientEvent::Error(i, m) if *i == id && m.contains("404")),
         "{evs:?}"
     );
 }

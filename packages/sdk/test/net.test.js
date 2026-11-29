@@ -43,6 +43,11 @@ function mockNet() {
             reply({ t: "head", status: 302, statusText: "Found", headers: [["location", "http://localhost:8000/next?a=1"]] });
             return reply({ t: "end" });
           }
+          if (req.target === "/doc") {
+            reply({ t: "head", status: 200, statusText: "OK", headers: [["content-type", "text/html; charset=utf-8"], ["content-length", "57"]] });
+            data("<!doctype html><html><HEAD lang=x><title>t</title></head><body>b</body>");
+            return reply({ t: "end" });
+          }
           reply({ t: "head", status: 200, statusText: "OK", headers: [["content-type", "text/html"]] });
           data("<h1>hello</h1>");
           setTimeout(() => {
@@ -125,11 +130,14 @@ async function loadWorker({ owners = [] } = {}) {
     skipWaiting: async () => {},
     addEventListener: (type, fn) => (listeners[type] = fn),
   };
-  const ctx = vm.createContext({ self, URL, Response, Headers, Request, ReadableStream, MessageChannel, setTimeout, clearTimeout, TextEncoder, Promise, Map, Set, Uint8Array });
+  const ctx = vm.createContext({ self, URL, Response, Headers, Request, ReadableStream, TransformStream, MessageChannel, setTimeout, clearTimeout, TextEncoder, Promise, Map, Set, Uint8Array });
   vm.runInContext(await readFile(new URL("../dist/preview-serviceworker.js", import.meta.url), "utf8"), ctx);
   const fetchEvent = (url, init = {}, extra = {}) => {
     let result;
-    const ev = { request: new Request(url, init), clientId: "", resultingClientId: "", respondWith: (p) => (result = Promise.resolve(p)), ...extra };
+    let request = new Request(url, init);
+    // node's Request cannot be a navigation; pretend documents are (accept: text/html).
+    if ((init.headers?.accept ?? "").includes("text/html")) request = new Proxy(request, { get: (r, k) => (k === "mode" ? "navigate" : k === "destination" ? "iframe" : typeof r[k] === "function" ? r[k].bind(r) : r[k]) });
+    const ev = { clientId: "", resultingClientId: "", respondWith: (p) => (result = Promise.resolve(p)), ...extra, request };
     listeners.fetch(ev);
     return result;
   };
@@ -155,7 +163,7 @@ test("preview worker serves guest ports with rewrites and COEP (NET-500/502)", a
   const r = await fetchEvent("https://app.test/__webpod/pod1/8000/?q=1", { headers: { accept: "text/html" } }, { resultingClientId: "doc1" });
   assert.equal(r.status, 200);
   assert.equal(r.headers.get("cross-origin-embedder-policy"), "credentialless");
-  assert.equal(await r.text(), "<h1>hello</h1><p>later</p>");
+  assert.match(await r.text(), /^<script src="\/__webpod\/__shim\.js"[^>]*><\/script><h1>hello<\/h1><p>later<\/p>$/);
   const req = seen.at(-1);
   assert.equal(req.target, "/?q=1");
   assert.ok(req.headers.some(([n, v]) => n === "accept-encoding" && v === "identity"));
@@ -192,4 +200,35 @@ test("preview worker: pod not running gives 503, guest errors 502 (NET-507)", as
   const bad = await w.fetchEvent("https://app.test/__webpod/pod2/1/");
   assert.equal(bad.status, 502);
   assert.match(await bad.text(), /listening/);
+});
+
+test("preview worker injects the WebSocket shim into documents and relays shim ports (NET-503)", async () => {
+  const { sink } = mockNet();
+  const opened = [];
+  const owner = {
+    id: "c3",
+    postMessage(msg, ports) {
+      if (msg.type === "webpod-open-port") opened.push({ msg, port: ports[0] });
+      if (msg.type === "webpod-ping") ports[0].postMessage({ owner: msg.podId === "pod3" });
+      if (msg.type === "webpod-open-port" && msg.podId === "pod3" && opened.length === 1) sink.openPort(ports[0]);
+    },
+  };
+  const { listeners, fetchEvent } = await loadWorker({ owners: [owner] });
+  listeners.message({ data: { type: "webpod-register", podId: "pod3" }, source: owner });
+  const doc = await fetchEvent("https://app.test/__webpod/pod3/8000/doc", { headers: { accept: "text/html" } }, { request: Object.assign(new Request("https://app.test/__webpod/pod3/8000/doc"), {}) });
+  const html = await doc.text();
+  assert.equal(doc.headers.get("content-length"), null);
+  assert.match(html, /^<!doctype html><html><HEAD lang=x><script src="\/__webpod\/__shim\.js" data-pod="pod3" data-port="8000" data-base="\/__webpod\/pod3\/8000"><\/script><title>/);
+
+  const shim = await fetchEvent("https://app.test/__webpod/__shim.js");
+  assert.equal(shim.headers.get("content-type"), "text/javascript");
+  assert.match(await shim.text(), /PodWebSocket/);
+
+  // A shim port is handed to the owner page.
+  const ch = new MessageChannel();
+  let waited;
+  listeners.message({ data: { type: "webpod-ws", podId: "pod3" }, source: { id: "iframe" }, ports: [ch.port2], waitUntil: (p) => (waited = p) });
+  await waited;
+  assert.equal(opened.at(-1).msg.podId, "pod3");
+  ch.port1.close();
 });
