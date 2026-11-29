@@ -255,11 +255,13 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
   };
   const blocks: BlockAttachment[] = [];
   const shares: ShareAttachment[] = [];
+  const ws = (init.workspace as { mountPoint?: string } | undefined) ?? undefined;
   for (const v of volumes) {
     if (v.class === "9p") {
       shares.push({
         id: v.id,
         msize: v.msize,
+        mountPoint: ws?.mountPoint ?? "/workspace",
         async attach(rings: DeviceRings) {
           live.add(`9p:${v.id}`);
           await worker.request({ type: "attach", id: v.id, ...rings }, (m) => m.type === "ready" && m.id === v.id);
@@ -282,7 +284,6 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
       });
     }
   }
-  const ws = (init.workspace as { mountPoint?: string } | undefined) ?? undefined;
   return {
     worker,
     blocks,

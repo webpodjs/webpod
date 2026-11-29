@@ -129,6 +129,10 @@ isolation (`SharedArrayBuffer`). `engine.net` / `engine.blocks` attach device Wo
 lower-level `PodHost` and the ring classes (`RingProducer`, `RingConsumer`, `waitReadable`,...)
 are exported for those Workers.
 
+With a shared workspace (`fsWorker(url, { workspace: { mountPoint } })`), the guest mounts it when the
+agent first answers (after a cold boot or a resume), not from its init, so build-time boot
+snapshots are taken before any 9p attach; `Pod.boot` resolves once it is mounted.
+
 The engine Worker starts while the FS Worker opens its volumes (`engine.prepare`, default true):
 engines that support `prepare` compile and instantiate the engine and start its threads meanwhile,
 so the boot itself only runs QEMU's main (about 0.1–0.3 s off a warm resume). To start it earlier,

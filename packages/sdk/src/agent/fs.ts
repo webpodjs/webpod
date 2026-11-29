@@ -8,6 +8,7 @@ const ERRNO: Record<number, WebPodErrorCode> = {
   2: "ENOENT",
   5: "EIO",
   13: "EACCES",
+  16: "EBUSY",
   17: "EEXIST",
   18: "EXDEV",
   20: "ENOTDIR",

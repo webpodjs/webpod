@@ -115,6 +115,8 @@ export interface BlockAttachment {
 export interface ShareAttachment {
   id: string;
   msize: number;
+  /** Where the guest mounts it (the host asks the agent once it answers). */
+  mountPoint?: string;
   attach(rings: DeviceRings): void | Promise<void>;
   detach?(): void | Promise<void>;
 }

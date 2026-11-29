@@ -300,11 +300,15 @@ test("shared workspace: 9p device, page fs port, page changes reach the guest", 
   writeFileSync(`${other}/a`, "x");
   const logs = [];
   const onLog = (_l, text) => logs.push(text);
-  const fs = await fsWorker("mock-fs-worker.mjs", { podId: "p2", workspace: { mountPoint: "/workspace" } }, {
+  // The host agent runs on this machine: the 9p mount it is asked for goes under /tmp and fails
+  // (no virtio channel), which the SDK only warns about.
+  const mountPoint = `/tmp/webpod-host-ws-mnt-${process.pid}`;
+  const fs = await fsWorker("mock-fs-worker.mjs", { podId: "p2", workspace: { mountPoint } }, {
     createWorker: deviceWorker("mock-fs-worker.mjs", { changedPath: `${other}/a` }),
     onLog,
   });
-  assert.equal(fs.workspaceMount, "/workspace");
+  assert.equal(fs.workspaceMount, mountPoint);
+  assert.equal(fs.shares[0].mountPoint, mountPoint);
   assert.deepEqual(fs.ephemeral, { data: "", workspace: "no-opfs" });
   // Minimal stand-in for ada's createWorkspaceFs(port): RPC for stat, events to onPageChanges.
   const createWorkspaceFs = (port, { onPageChanges }) => {
@@ -324,8 +328,10 @@ test("shared workspace: 9p device, page fs port, page changes reach the guest", 
     for (let i = 0; i < 200 && !logs.some((l) => l.startsWith("9p ")); i++) await new Promise((r) => setTimeout(r, 10));
     assert.match(logs.find((l) => l.startsWith("9p ")), /9p webpod-ws msize=1048576 capacity=4194304 reply type=101 9P2000.L/);
     assert.equal(pod.backend.host.devices.find((d) => d.class === "9p").id, "webpod-ws");
-    // /workspace goes to the page-side workspace fs, the rest to the agent.
-    assert.deepEqual(await pod.fs.stat("/workspace/x"), { type: "file", size: 42, mode: 0o644, mtime: 0, path: "/workspace/x" });
+    // The agent was asked to mount the share once it answered.
+    assert.ok(logs.some((l) => l.startsWith(`mount webpod-ws on ${mountPoint}: `)), JSON.stringify(logs));
+    // The workspace mount point goes to the page-side workspace fs, the rest to the agent.
+    assert.deepEqual(await pod.fs.stat(`${mountPoint}/x`), { type: "file", size: 42, mode: 0o644, mtime: 0, path: `${mountPoint}/x` });
     assert.equal((await pod.fs.stat(other)).type, "dir");
     // The FS Worker's page-change event was replayed in the guest (inotify sees IN_ATTRIB).
     for (let i = 0; i < 300 && !seen.some((e) => e.type === "modify"); i++) await new Promise((r) => setTimeout(r, 10));
@@ -335,6 +341,7 @@ test("shared workspace: 9p device, page fs port, page changes reach the guest", 
   } finally {
     await pod.dispose();
     rmSync(other, { recursive: true, force: true });
+    rmSync(mountPoint, { recursive: true, force: true });
   }
 });
 
