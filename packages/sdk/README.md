@@ -129,6 +129,29 @@ isolation (`SharedArrayBuffer`). `engine.net` / `engine.blocks` attach device Wo
 lower-level `PodHost` and the ring classes (`RingProducer`, `RingConsumer`, `waitReadable`,...)
 are exported for those Workers.
 
+## Guest networking (egress)
+
+`engine.net: netWorker("/net-worker/worker.js")` attaches the net Worker (`packages/net-worker`,
+README there): DHCP/DNS gateway, transparent HTTP(S) through `fetch()` with TLS interception,
+WebSocket, and optionally a CORS proxy and an L4 relay. `Pod.boot({ network })` configures it:
+
+```ts
+const pod = await Pod.boot({
+  persist: "my-project", // also keys the pod CA (stable fingerprint)
+  engine: { manifestUrl, net: netWorker("/net-worker/worker.js") },
+  network: {
+    mode: "browser", // or "none": no egress unless a route allows it
+    corsProxy: "https://cors.example/", // or { url, token } (docs/cors-proxy-protocol.md)
+    relay: { url: "wss://relay.example/v1/connect", getToken: => myBackend.relayToken() },
+    routes: [{ host: "*.pypi.org", via: "cors-proxy" }, { host: "10.0.0.0/8", via: "deny" }],
+  },
+});
+```
+
+The pod CA (certificate only) comes from the net Worker and becomes the agent's default
+`caCertificate`, so guest tools trust intercepted HTTPS. `getToken` runs in the page; the Worker
+asks for a token per relay connection (docs/relay-protocol.md, "Issuing tokens").
+
 ## Tests
 
 `npm test` runs `node --test` against `dist/` (build first). `test/host.test.js` boots a mock engine

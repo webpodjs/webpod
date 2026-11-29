@@ -19,7 +19,7 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
-      - run: cargo check -p webpod-abi -p webpod-virtio -p webpod-net -p webpod-fs -p webpod-host -p webpod-relay-proto -p webpod-agent-proto --target wasm32-unknown-unknown
+      - run: cargo check -p webpod-abi -p webpod-virtio -p webpod-net -p webpod-net-wasm -p webpod-fs -p webpod-host -p webpod-relay-proto -p webpod-agent-proto --target wasm32-unknown-unknown
       - run: cargo build -p webpod-agent --release --target x86_64-unknown-linux-musl
 
   js:

@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import { MessageChannel } from "node:worker_threads";
-import { Pod, PodHost, RingConsumer, RingProducer, WebPodError, fsWorker, netWorker, waitReadable } from "../dist/index.js";
+import { Pod, PodHost, RingConsumer, RingProducer, WebPodError, fsWorker, initRing, netWorker, waitReadable } from "../dist/index.js";
 
 const agentBin = process.env.WEBPOD_AGENT_BIN ?? fileURLToPath(new URL("../../../target/debug/webpod-agent", import.meta.url));
 const skip = existsSync(agentBin) ? false : `agent binary not built: ${agentBin}`;
@@ -170,6 +170,55 @@ test("FS and Net device Workers attach to the engine's rings", { skip }, async (
     assert.equal((await pod.exec("true")).code, 0);
   } finally {
     await pod.dispose();
+  }
+});
+
+test("Pod.boot({ network }) configures the net Worker; relay tokens come from the page", { skip }, async () => {
+  const logs = [];
+  const onLog = (_l, text) => logs.push(text);
+  const waitLog = async (re) => {
+    for (let i = 0; i < 200 && !logs.some((l) => re.test(l)); i++) await new Promise((r) => setTimeout(r, 10));
+    return logs.find((l) => re.test(l));
+  };
+  let asked = 0;
+  const network = {
+    corsProxy: "https://cors.test/",
+    relay: { url: "wss://relay.test/v1/connect", getToken: async () => `tok-${++asked}` },
+    routes: [{ host: "*.pypi.org", ports: 443, via: "cors-proxy" }, { host: "10.0.0.0/8", ports: [1, 1024], protocol: "tcp", via: "deny" }],
+  };
+  const net = netWorker("mock-net-worker.mjs", { createWorker: deviceWorker("mock-net-worker.mjs"), onLog });
+  const pod = await Pod.boot({ persist: "net-test", network, engine: engine({ onLog, net }) });
+  try {
+    const config = await waitLog(/^net config /);
+    assert.ok(config, logs.join("\n"));
+    assert.deepEqual(JSON.parse(config.slice("net config ".length, config.lastIndexOf(" caKey="))), {
+      corsProxy: { url: "https://cors.test/" },
+      relay: { url: "wss://relay.test/v1/connect" },
+      routes: [
+        { host: "*.pypi.org", ports: [443, 443], via: "cors-proxy" },
+        { host: "10.0.0.0/8", ports: [1, 1024], protocol: "tcp", via: "deny" },
+      ],
+    });
+    assert.match(config, / caKey=net-test$/);
+    assert.match(await waitLog(/^relay token /), /relay token id=7 token=tok-1 error=undefined/);
+    assert.equal(asked, 1);
+  } finally {
+    await pod.dispose();
+  }
+});
+
+test("netWorker: the CA certificate comes from the attached Worker", async () => {
+  const pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+  const net = netWorker("mock-net-worker.mjs", { createWorker: deviceWorker("mock-net-worker.mjs", { pem }) });
+  try {
+    assert.equal(await net.caCertificate(), "", "no CA before attach");
+    const memory = new SharedArrayBuffer(2 * (256 + 4096));
+    initRing(memory, 0, 4096);
+    initRing(memory, 256 + 4096, 4096);
+    await net.attach({ memory, toEngine: 0, fromEngine: 256 + 4096 });
+    assert.equal(await net.caCertificate(), pem);
+  } finally {
+    await net.detach();
   }
 });
 

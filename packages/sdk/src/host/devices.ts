@@ -1,4 +1,5 @@
 import type { NetPortSink } from "../net/protocol.js";
+import { type NetworkOptions, workerNetworkConfig } from "../net/options.js";
 import { WebPodError } from "../errors.js";
 import type { BlockAttachment, DeviceRings, NetAttachment, ShareAttachment } from "./controller.js";
 
@@ -14,6 +15,8 @@ export interface DeviceWorkerOptions {
   /** Defaults to `new Worker(url, { type: "module" })`. */
   createWorker?: (url: string) => DeviceWorkerLike;
   onLog?: (level: string, text: string) => void;
+  /** Every message from the Worker (after the built-in handling). */
+  onMessage?: (message: { type: string; [k: string]: unknown }) => void;
   /** Milliseconds to wait for each reply. Default 30000. */
   timeoutMs?: number;
 }
@@ -48,6 +51,7 @@ export class DeviceWorker {
           w.resolve(msg);
         }
       }
+      options.onMessage?.(msg);
     };
     this.#worker.onerror = (e) => fail(e.message ?? "worker error");
   }
@@ -103,17 +107,71 @@ export class DeviceWorker {
 
 export type { NetPortSink };
 
-export type NetWorkerAttachment = NetAttachment & NetPortSink & { readonly worker: DeviceWorker };
+export type NetWorkerAttachment = NetAttachment &
+  NetPortSink & {
+    readonly worker: DeviceWorker;
+    /** Sets the guest network options before the engine attaches the NIC (Pod.boot({ network })). */
+    configure(network: NetworkOptions, caKey?: string | null): void;
+    /** The pod CA certificate (PEM) the guest must trust for TLS interception. */
+    caCertificate(): Promise<string>;
+  };
 
-/** Net device served by a Worker (webpod-net); also forwards page-initiated connections. */
-export function netWorker(url: string, options: DeviceWorkerOptions & { mac?: string; init?: Record<string, unknown> } = {}): NetWorkerAttachment {
-  const worker = new DeviceWorker(url, options);
+export interface NetWorkerOptions extends DeviceWorkerOptions {
+  mac?: string;
+  network?: NetworkOptions;
+  /** Name under which the Worker keeps the pod CA in OPFS (stable fingerprint across boots). */
+  caKey?: string;
+  /** Extra attach fields. */
+  init?: Record<string, unknown>;
+}
+
+/** Net device served by the net Worker (packages/net-worker); also takes page connections. */
+export function netWorker(url: string, options: NetWorkerOptions = {}): NetWorkerAttachment {
+  let network = options.network ?? {};
+  let caKey = options.caKey ?? null;
+  let worker: DeviceWorker;
+  const onMessage = (m: { type: string; [k: string]: unknown }) => {
+    options.onMessage?.(m);
+    if (m.type !== "relay-token-request") return;
+    const id = m.id;
+    const reply = (fields: Record<string, unknown>) => worker.post({ type: "relay-token", id, ...fields });
+    const getToken = network.relay?.getToken;
+    if (!getToken) return reply({ error: "no getToken configured" });
+    Promise.resolve()
+      .then(getToken)
+      .then((token) => reply({ token: String(token) }), (e) => reply({ error: String((e as Error)?.message ?? e) }));
+  };
+  worker = new DeviceWorker(url, { ...options, onMessage });
   const mac = options.mac ?? "52:54:00:12:34:56";
+  let attached = false;
   return {
     worker,
     mac,
+    configure(n, key) {
+      network = n;
+      if (key !== undefined) caKey = key;
+    },
     async attach(rings: DeviceRings) {
-      await worker.request({ type: "attach", ...options.init, ...rings, mac }, (m) => m.type === "ready");
+      const init = { ...options.init, network: workerNetworkConfig(network), caKey };
+      await worker.request({ type: "attach", ...init, ...rings, mac }, (m) => m.type === "ready");
+      attached = true;
+    },
+    async caCertificate() {
+      // Only an attached net Worker has a CA; one that cannot answer means no TLS interception.
+      if (!attached) return "";
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const m = await Promise.race([
+          worker.request({ type: "ca" }, (r) => r.type === "ca"),
+          new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error("timeout")), 5000))),
+        ]);
+        return String(m.pem ?? "");
+      } catch {
+        options.onLog?.("warn", "net worker did not provide a CA certificate; TLS interception will not be trusted");
+        return "";
+      } finally {
+        clearTimeout(timer);
+      }
     },
     openPort(port: MessagePort) {
       worker.post({ type: "inbound", port }, [port]);

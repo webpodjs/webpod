@@ -5,13 +5,19 @@ import { type BlockAttachment, type EngineWorker, type EngineExit, type EngineMa
 import type { FsEphemeral, FsWorkerAttachment, NetPortSink } from "./devices.js";
 import type { FsEvent } from "../types.js";
 import { createWorkspaceFs } from "../fs/workspace.js";
+import type { NetworkOptions } from "../net/options.js";
 
 export interface EngineOptions {
   /** URL of the engine build's manifest (docs/host-engine.md §2). */
   manifestUrl: string;
   cmdline?: string;
   /** E.g. `netWorker(url)`; when it can take page connections (`openPort`), `backend.net` exposes it. */
-  net?: NetAttachment & Partial<NetPortSink>;
+  net?: NetAttachment & Partial<NetPortSink> & {
+    configure?(network: NetworkOptions, caKey?: string | null): void;
+    caCertificate?(): Promise<string>;
+  };
+  /** Guest networking options, applied to `net` before it attaches (`Pod.boot({ network })`). */
+  network?: NetworkOptions;
   /** The FS Worker: `await fsWorker(url, spec)` (disks and shared workspace). */
   fs?: FsWorkerAttachment;
   /**
@@ -49,6 +55,8 @@ export interface EngineBackend extends AgentBackend {
 
 /** Boots the engine and connects to the guest agent: the backend `Pod.boot({ engine })` uses. */
 export async function createEngineBackend(config: PodConfig, options: EngineOptions): Promise<EngineBackend> {
+  // The persistent volume name keys the pod CA too, so its fingerprint survives reboots.
+  if (options.network || config.persist) options.net?.configure?.(options.network ?? {}, config.persist);
   const host = await PodHost.start({
     manifestUrl: options.manifestUrl,
     memoryBytes: config.memoryBytes,
@@ -86,9 +94,11 @@ export async function createEngineBackend(config: PodConfig, options: EngineOpti
     });
   }
   try {
+    // TLS interception: the net Worker's CA unless the caller brings one.
+    const caCertificate = options.caCertificate ?? ((await options.net?.caCertificate?.()) || undefined);
     agent = await createAgentBackend({
       transport: host.agent,
-      caCertificate: options.caCertificate,
+      caCertificate,
       mounts,
       helloTimeoutMs: options.bootTimeoutMs ?? 120000,
     });

@@ -1467,6 +1467,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "webpod-net-wasm"
+version = "0.0.0"
+dependencies = [
+ "js-sys",
+ "wasm-bindgen",
+ "web-sys",
+ "webpod-net",
+]
+
+[[package]]
 name = "webpod-relay"
 version = "0.0.0"
 dependencies = [

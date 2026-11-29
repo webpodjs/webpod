@@ -1,0 +1,166 @@
+// webpod net Worker (docs/host-engine.md §4): the guest NIC's gateway. Consumes Ethernet frames
+// from the engine (fromEngine ring), runs webpod-net's NetStack (DHCP, DNS, transparent HTTP(S)
+// proxy with TLS interception, browser fetch / WebSocket egress, CORS proxy, relays) and produces
+// frames for the guest (toEngine ring). Page connections (previews, pod.fetch, pod.net.connect)
+// arrive as "inbound" MessagePorts.
+//
+// host -> worker: attach { memory, toEngine, fromEngine, mac, network?, caKey? }, inbound { port },
+//                 ca, relay-token { id, token | error }, stop
+// worker -> host: ready, ca { pem }, relay-token-request { id }, stopped, log, error
+import init, { NetPod } from "./pkg/webpod_net_wasm.js";
+import { RingConsumer, RingProducer, waitReadable } from "./abi/index.js";
+
+const ready = init();
+const post = (m, transfer = []) => self.postMessage(m, transfer);
+const log = (level, text) => post({ type: "log", level, text });
+let pod = null;
+let stopping = false;
+const pendingInbound = [];
+const tokenWaiters = new Map();
+let nextToken = 0;
+let wake = null;
+
+/** Relay tokens come from the page (getToken() cannot cross to the Worker). */
+function requestToken() {
+  const id = ++nextToken;
+  post({ type: "relay-token-request", id });
+  return new Promise((resolve, reject) => {
+    tokenWaiters.set(id, { resolve, reject });
+    setTimeout(() => {
+      if (tokenWaiters.delete(id)) reject(new Error("no relay token from the page"));
+    }, 30000);
+  });
+}
+
+/** The CA (certificate + key) stays in this Worker: OPFS when a key name is given. */
+async function loadCa(name) {
+  if (!name) return "";
+  try {
+    const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle("webpod-net", { create: true });
+    const file = await (await dir.getFileHandle(`${name}.ca.pem`)).getFile();
+    return await file.text();
+  } catch {
+    return "";
+  }
+}
+
+async function saveCa(name, bundle) {
+  if (!name) return;
+  try {
+    const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle("webpod-net", { create: true });
+    const h = await dir.getFileHandle(`${name}.ca.pem`, { create: true });
+    try {
+      const w = await h.createWritable();
+      await w.write(bundle);
+      await w.close();
+    } catch {
+      // Older Safari has no createWritable; sync access handles work in Workers.
+      const s = await h.createSyncAccessHandle();
+      try {
+        s.truncate(0);
+        s.write(new TextEncoder().encode(bundle), { at: 0 });
+        s.flush();
+      } finally {
+        s.close();
+      }
+    }
+  } catch (e) {
+    log("warn", `CA not persisted (${e?.message ?? e}); a new one is generated next boot`);
+  }
+}
+
+// Without Atomics.waitAsync a guest frame is only noticed when the watchdog fires: keep it short.
+const idleWatchdogMs = typeof Atomics.waitAsync === "function" ? 50 : 4;
+
+const yieldNow = () => new Promise((r) => {
+  const { port1, port2 } = new MessageChannel();
+  port1.onmessage = () => {
+    port1.close();
+    r();
+  };
+  port2.postMessage(null);
+});
+
+/**
+ * Moves frames and runs the stack. While anything moves it polls again immediately (several
+ * rounds per macrotask, yielding through MessageChannel so timers are not clamped); when idle it
+ * sleeps until a frame arrives, an egress completion or page command notifies, or the stack's
+ * next timer is due.
+ */
+async function pump(memory, fromEngine, toEngine) {
+  const rx = new RingConsumer(memory, fromEngine);
+  const tx = new RingProducer(memory, toEngine);
+  let rounds = 0;
+  try {
+    while (!stopping) {
+      const batch = rx.drain(256);
+      for (const f of batch) pod.push(f);
+      const now = performance.now();
+      const active = pod.poll(now);
+      const out = pod.take();
+      for (const f of out) if (!tx.tryPush(f)) await tx.pushAsync(f);
+      if (batch.length || out.length || active) {
+        if (++rounds % 16 === 0) await yieldNow();
+        continue;
+      }
+      rounds = 0;
+      const d = pod.delay(performance.now());
+      const ctl = new AbortController();
+      wake = () => ctl.abort();
+      const timer = d >= 0 ? setTimeout(() => ctl.abort(), Math.max(0, Math.min(d, 1000))) : null;
+      await waitReadable(rx, { signal: ctl.signal, watchdogMs: idleWatchdogMs });
+      if (timer) clearTimeout(timer);
+      wake = null;
+    }
+  } catch (e) {
+    if (!stopping) post({ type: "error", message: `net: ${e?.message ?? e}` });
+  }
+}
+
+async function onAttach(m) {
+  await ready;
+  const network = m.network ?? {};
+  const bundle = await loadCa(m.caKey);
+  pod = new NetPod(network, bundle, requestToken, Date.now() / 1000);
+  if (!bundle) await saveCa(m.caKey, pod.ca_bundle());
+  pod.set_notify(() => wake?.());
+  setInterval(() => pod?.set_unix_time(Date.now() / 1000), 60_000);
+  for (const p of pendingInbound.splice(0)) pod.open_inbound(p);
+  post({ type: "ready" });
+  pump(m.memory, m.fromEngine, m.toEngine);
+}
+
+self.onmessage = async ({ data: m }) => {
+  try {
+    switch (m.type) {
+      case "attach":
+        await onAttach(m);
+        break;
+      case "inbound":
+        if (pod) {
+          pod.open_inbound(m.port);
+          wake?.();
+        } else pendingInbound.push(m.port);
+        break;
+      case "ca":
+        await ready;
+        post({ type: "ca", pem: pod ? pod.ca_certificate() : "" });
+        break;
+      case "relay-token": {
+        const w = tokenWaiters.get(m.id);
+        if (!w) break;
+        tokenWaiters.delete(m.id);
+        if (typeof m.token === "string") w.resolve(m.token);
+        else w.reject(new Error(m.error ?? "no token"));
+        break;
+      }
+      case "stop":
+        stopping = true;
+        wake?.();
+        post({ type: "stopped" });
+        break;
+    }
+  } catch (e) {
+    post({ type: "error", message: String(e?.message ?? e) });
+  }
+};

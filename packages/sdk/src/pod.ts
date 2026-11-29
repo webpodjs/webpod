@@ -121,7 +121,7 @@ export class Pod {
     const source = options.backend;
     let backend: PodBackend;
     if (source !== undefined) backend = typeof source === "function" ? await source(config) : source;
-    else if (options.engine) backend = await createEngineBackend(config, options.engine);
+    else if (options.engine) backend = await createEngineBackend(config, { network: options.network, ...options.engine });
     else throw new WebPodError("ENGINE_UNAVAILABLE", "no engine configured: pass options.engine (manifestUrl) or options.backend");
     return new Pod(config, backend);
   }

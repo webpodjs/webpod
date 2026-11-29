@@ -3,6 +3,7 @@ export { Pod } from "./pod.js";
 export type { PodNet } from "./pod.js";
 export type { PodSocket } from "./net/client.js";
 export type { ExposeOptions } from "./net/preview.js";
+export type { NetworkOptions, NetworkRoute, NetworkVia } from "./net/options.js";
 export type { InboundCommand, InboundReply } from "./net/protocol.js";
 export { WebPodError } from "./errors.js";
 export type { WebPodErrorCode } from "./errors.js";
@@ -32,7 +33,7 @@ export type {
   ShareAttachment,
 } from "./host/controller.js";
 export { DeviceWorker, fsWorker, netWorker } from "./host/devices.js";
-export type { DeviceWorkerLike, DeviceWorkerOptions, FsEphemeral, FsVolume, FsWorkerAttachment, NetPortSink, NetWorkerAttachment } from "./host/devices.js";
+export type { DeviceWorkerLike, DeviceWorkerOptions, FsEphemeral, FsVolume, FsWorkerAttachment, NetPortSink, NetWorkerAttachment, NetWorkerOptions } from "./host/devices.js";
 export { ringByteChannel } from "./host/channel.js";
 export type { ByteChannel, RingRef } from "./host/channel.js";
 export { RingConsumer, RingError, RingProducer, createRing, initRing, waitReadable, waitWritable } from "./host/ring.js";
