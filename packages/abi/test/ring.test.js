@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Worker } from "node:worker_threads";
-import { RingConsumer, RingError, RingProducer, createRing, waitReadable, waitWritable } from "../dist/host/ring.js";
+import { Ring, RingConsumer, RingError, RingProducer, createRing, initRing, waitReadable } from "../dist/index.js";
 
 const bytes = (...v) => new Uint8Array(v);
 
@@ -23,7 +23,7 @@ test("layout matches docs/abi.md byte for byte", () => {
   const c = new RingConsumer(sab);
   assert.deepEqual(c.tryPop(), bytes(1, 2, 3, 4, 5));
   assert.equal(dv.getUint32(128, true), 12);
-  // 12 bytes used; a 28-byte message (record 32) does not fit before the end (52 left? 64-12=52 fits).
+  // A 28-byte message (record 32) fits at 12..44.
   assert.ok(p.tryPush(new Uint8Array(28).fill(7))); // at 12..44
   assert.ok(c.tryPop());
   // head = 44; record of 24 bytes (20 payload) does not fit in the 20 to the end -> PAD at 44.
@@ -65,7 +65,7 @@ test("cross-thread stress: ordered, lossless, sleeping peers", async () => {
        }
        parentPort.postMessage("done");
      });`,
-    { eval: true, workerData: { sab, n, url: new URL("../dist/host/ring.js", import.meta.url).href } },
+    { eval: true, workerData: { sab, n, url: new URL("../dist/index.js", import.meta.url).href } },
   );
   const c = new RingConsumer(sab);
   let i = 0;
@@ -82,4 +82,35 @@ test("cross-thread stress: ordered, lossless, sleeping peers", async () => {
     }
   }
   await worker.terminate();
+});
+
+test("peek/release is zero-copy and idempotent until released", () => {
+  const sab = createRing(256);
+  const p = new RingProducer(sab);
+  const c = new RingConsumer(sab);
+  p.tryPush(bytes(1, 2, 3));
+  p.tryPush(bytes(4));
+  const m = c.peek();
+  assert.deepEqual(m.bytes, bytes(1, 2, 3));
+  assert.equal(m.bytes.buffer, sab); // a view, not a copy
+  assert.deepEqual(c.peek().bytes, bytes(1, 2, 3)); // not released: same message again
+  assert.equal(m.release(), false); // producer was not waiting
+  assert.throws(() => m.release(), (e) => e.kind === "corrupt");
+  assert.deepEqual(c.pop(), bytes(4));
+  // A waiting producer is reported.
+  while (p.tryPush(new Uint8Array(100)));
+  assert.equal(p.prepareWait(100), true);
+  assert.equal(c.peek().release(), true);
+});
+
+test("attach at an offset validates without rewriting", () => {
+  const mem = new SharedArrayBuffer(4096);
+  initRing(mem, 1024, 512);
+  const before = new Uint8Array(mem.slice(1024, 1024 + 256));
+  const ring = Ring.attach(mem, 1024);
+  ring.producer().tryPush(bytes(9, 9));
+  assert.deepEqual(ring.consumer().pop(), bytes(9, 9));
+  assert.deepEqual(new Uint8Array(mem.slice(1024, 1036)), before.subarray(0, 12)); // magic/version/capacity intact
+  assert.throws(() => Ring.attach(mem, 0), (e) => e.kind === "bad-header");
+  assert.throws(() => Ring.attach(mem, 1000), (e) => e.kind === "bad-header"); // misaligned
 });

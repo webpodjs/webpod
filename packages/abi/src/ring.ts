@@ -1,4 +1,5 @@
 // SPSC message ring over a SharedArrayBuffer, byte-compatible with webpod_abi::ring (docs/abi.md).
+// Source of truth for every TS user (engine Worker, host Workers, SDK); the SDK build copies it.
 
 export const RING_MAGIC = 0x47525057; // "WPRG"
 export const RING_VERSION = 1;
@@ -117,6 +118,11 @@ export class RingProducer {
     return skip + record > r.capacity - used ? -1 : skip;
   }
 
+  /** Pushes `msg`, waiting (without blocking the thread) while the ring is full. */
+  async pushAsync(msg: Uint8Array, options: WaitOptions = {}): Promise<void> {
+    while (!this.tryPush(msg)) await waitWritable(this, msg.length, options);
+  }
+
   /** Pushes one message; false when the ring is full. Wakes a sleeping consumer. */
   tryPush(msg: Uint8Array): boolean {
     const skip = this.#fit(msg.length);
@@ -162,8 +168,12 @@ export class RingConsumer {
     return this.#r.head() !== this.#tail;
   }
 
-  /** Pops (copies and releases) the next message, or null when empty. Wakes a waiting producer. */
-  tryPop(): Uint8Array | null {
+  /**
+   * The next message without copying, or null when empty. `bytes` views shared memory and is valid
+   * until `release()`, which consumes it and wakes a waiting producer (returns whether it did).
+   * Not releasing leaves the message in place: the next peek returns it again.
+   */
+  peek(): RingMessage | null {
     const r = this.#r;
     const cap = r.capacity;
     let tail = this.#tail;
@@ -182,11 +192,33 @@ export class RingConsumer {
     const record = 4 + padded(len);
     if (record > avail || r.off(tail) + record > cap) throw new RingError("corrupt", "ring corrupted by peer");
     const start = r.off(tail) + 4;
-    const msg = r.data.slice(start, start + len);
-    this.#tail = (tail + record) >>> 0;
-    Atomics.store(r.words, TAIL, this.#tail | 0);
-    if (Atomics.exchange(r.words, PRODUCER_WAITING, 0) !== 0) Atomics.notify(r.words, TAIL);
-    return msg;
+    const next = (tail + record) >>> 0;
+    const expected = this.#tail;
+    return {
+      bytes: r.data.subarray(start, start + len),
+      release: () => {
+        if (this.#tail !== expected) throw new RingError("corrupt", "message released twice or out of order");
+        this.#tail = next;
+        Atomics.store(r.words, TAIL, next | 0);
+        if (Atomics.exchange(r.words, PRODUCER_WAITING, 0) === 0) return false;
+        Atomics.notify(r.words, TAIL);
+        return true;
+      },
+    };
+  }
+
+  /** Pops (copies and releases) the next message, or null when empty. Wakes a waiting producer. */
+  tryPop(): Uint8Array | null {
+    const m = this.peek();
+    if (!m) return null;
+    const copy = m.bytes.slice();
+    m.release();
+    return copy;
+  }
+
+  /** Alias of `tryPop` (webpod_abi naming). */
+  pop(): Uint8Array | null {
+    return this.tryPop();
   }
 
   /** Pops everything currently in the ring. */
@@ -209,6 +241,11 @@ export class RingConsumer {
   waitTarget(): [Int32Array, number, number] {
     return [this.#r.words, HEAD, this.#tail | 0];
   }
+}
+
+export interface RingMessage {
+  readonly bytes: Uint8Array;
+  release(): boolean;
 }
 
 export interface WaitOptions {
@@ -250,3 +287,18 @@ export async function waitWritable(p: RingProducer, len: number, options: WaitOp
   const [words, index, value] = p.waitTarget();
   await waitWord(words, index, value, options);
 }
+
+/** Names matching webpod_abi (`Ring::init` / `Ring::attach`), for engine-side code. */
+export const Ring = {
+  init: initRing,
+  /** Validates an existing ring at `byteOffset` (never rewrites its header). */
+  attach(buffer: SharedArrayBuffer, byteOffset = 0) {
+    const producer = () => new RingProducer(buffer, byteOffset);
+    const consumer = () => new RingConsumer(buffer, byteOffset);
+    producer(); // validates
+    return { producer, consumer };
+  },
+};
+
+export const waitForMessage = waitReadable;
+export const waitForSpace = waitWritable;

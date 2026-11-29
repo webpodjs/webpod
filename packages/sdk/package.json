@@ -13,6 +13,7 @@
   "files": ["dist"],
   "sideEffects": ["./dist/coi-serviceworker.js"],
   "scripts": {
+    "prebuild": "node scripts/sync-abi.mjs",
     "build": "tsc -p .",
     "test": "node --test test/*.test.js"
   }
