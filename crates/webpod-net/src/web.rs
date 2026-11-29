@@ -1,0 +1,675 @@
+//! Browser egress: [`Egress`] on top of `fetch()` and `WebSocket`. Compiled only for
+//! `wasm32`; works in a window or a worker (it looks up `fetch` on the global object).
+//!
+//! The egress runs requests as local futures and queues their completions. The host loop is:
+//!
+//! ```text
+//! on frames from the guest, on WebEgress notify, on stack.poll_delay() timer:
+//!     egress.apply(&mut stack);              // deliver completions
+//!     stack.poll(now, &mut port, &mut egress);
+//!     egress.refresh(&stack);                // hand out response-body credit (backpressure)
+//! ```
+//!
+//! Behaviour:
+//! - Status line and headers are delivered when `fetch()` resolves; the body is read from the
+//!   `ReadableStream` chunk by chunk, only while the stack has room for it.
+//! - Every status keeps its body; all readable headers are passed on (the stack splits combined
+//!   list values). `credentials: "omit"`, `cache: "no-store"`, `redirect: "follow"`.
+//! - Request bodies are buffered (up to [`WebEgressConfig::max_buffered_upload`]) unless
+//!   [`WebEgressConfig::stream_uploads`] is set and the browser supports `duplex: "half"`
+//!   (Chromium; the origin must speak HTTP/2+).
+//! - On an https page, `http://` and `ws://` targets are upgraded (mixed content would be
+//!   blocked anyway), except localhost.
+//! - Failures are mapped to [`EgressError`] (the stack turns them into 502 + X-Webpod-Error).
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
+use std::rc::Rc;
+use std::task::{Context, Poll, Waker};
+
+use js_sys::{Array, Function, Object, Reflect, Uint8Array};
+use wasm_bindgen::prelude::*;
+use wasm_bindgen::{JsCast, JsValue};
+use wasm_bindgen_futures::{JsFuture, spawn_local};
+use web_sys::{
+    AbortController, BinaryType, CloseEvent, Headers, MessageEvent, ReadableStream,
+    ReadableStreamDefaultController, ReadableStreamDefaultReader, Request, RequestCache,
+    RequestCredentials, RequestInit, RequestMode, RequestRedirect, Response, WebSocket,
+};
+
+use crate::egress::{
+    Egress, EgressError, EgressErrorKind, ExchangeId, HttpRequest, HttpResponseHead, RequestBody,
+    WebSocketId, WebSocketRequest,
+};
+use crate::headers::is_forbidden_request_header;
+use crate::router::Route;
+use crate::stack::NetStack;
+use crate::ws::WsMessage;
+
+#[derive(Clone, Debug)]
+pub struct WebEgressConfig {
+    /// Stream request bodies with `duplex: "half"` when the browser supports it.
+    pub stream_uploads: bool,
+    /// Largest request body buffered when not streaming.
+    pub max_buffered_upload: usize,
+    /// Upgrade `http:`/`ws:` to `https:`/`wss:` on secure pages (except localhost).
+    pub upgrade_insecure: bool,
+}
+
+impl Default for WebEgressConfig {
+    fn default() -> Self {
+        Self {
+            stream_uploads: false,
+            max_buffered_upload: 256 * 1024 * 1024,
+            upgrade_insecure: true,
+        }
+    }
+}
+
+enum Completion {
+    Head(ExchangeId, HttpResponseHead),
+    Data(ExchangeId, Vec<u8>),
+    End(ExchangeId),
+    Error(ExchangeId, EgressError),
+    WsOpened(WebSocketId, String),
+    WsMessage(WebSocketId, WsMessage),
+    WsClosed(WebSocketId, Option<u16>, String),
+    WsError(WebSocketId, EgressError),
+}
+
+#[derive(Default)]
+struct Shared {
+    queue: RefCell<VecDeque<Completion>>,
+    notify: RefCell<Option<Function>>,
+}
+
+impl Shared {
+    fn push(&self, c: Completion) {
+        let was_empty = {
+            let mut q = self.queue.borrow_mut();
+            let e = q.is_empty();
+            q.push_back(c);
+            e
+        };
+        if was_empty {
+            if let Some(f) = self.notify.borrow().as_ref() {
+                let _ = f.call0(&JsValue::NULL);
+            }
+        }
+    }
+}
+
+/// Per-exchange state shared with its fetch future.
+struct ExState {
+    /// Response body bytes the stack can take before the reader pauses.
+    budget: Cell<usize>,
+    waker: RefCell<Option<Waker>>,
+    cancelled: Cell<bool>,
+    abort: Option<AbortController>,
+}
+
+impl ExState {
+    fn wake(&self) {
+        if let Some(w) = self.waker.borrow_mut().take() {
+            w.wake();
+        }
+    }
+}
+
+/// Resolves when the exchange has body credit or is cancelled.
+struct Credit(Rc<ExState>);
+
+impl Future for Credit {
+    type Output = ();
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.0.cancelled.get() || self.0.budget.get() > 0 {
+            Poll::Ready(())
+        } else {
+            *self.0.waker.borrow_mut() = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+}
+
+enum Upload {
+    Buffer(Vec<u8>),
+    Stream(ReadableStreamDefaultController),
+}
+
+struct Exchange {
+    url: String,
+    method: String,
+    headers: Vec<(String, String)>,
+    upload: Upload,
+    state: Rc<ExState>,
+    failed: bool,
+}
+
+struct Socket {
+    ws: WebSocket,
+    _handlers: Vec<Closure<dyn FnMut(JsValue)>>,
+}
+
+/// [`Egress`] for the browser.
+pub struct WebEgress {
+    config: WebEgressConfig,
+    shared: Rc<Shared>,
+    exchanges: HashMap<ExchangeId, Exchange>,
+    sockets: HashMap<WebSocketId, Socket>,
+    streaming_supported: bool,
+    secure_page: bool,
+}
+
+impl WebEgress {
+    pub fn new(config: WebEgressConfig) -> Self {
+        Self {
+            streaming_supported: config.stream_uploads && supports_request_streams(),
+            secure_page: is_secure_page(),
+            config,
+            shared: Rc::new(Shared::default()),
+            exchanges: HashMap::new(),
+            sockets: HashMap::new(),
+        }
+    }
+
+    /// Called (at most once per batch) when completions become available; schedule the host
+    /// loop from it (e.g. `queueMicrotask`).
+    pub fn set_notify(&self, f: Option<Function>) {
+        *self.shared.notify.borrow_mut() = f;
+    }
+
+    /// Whether streaming uploads are in use.
+    pub fn streams_uploads(&self) -> bool {
+        self.streaming_supported
+    }
+
+    /// Deliver queued completions to the stack. Returns how many were applied.
+    pub fn apply(&mut self, stack: &mut NetStack) -> usize {
+        let mut n = 0;
+        loop {
+            let next = self.shared.queue.borrow_mut().pop_front();
+            let Some(c) = next else {
+                break;
+            };
+            n += 1;
+            match c {
+                Completion::Head(id, head) => stack.http_response_head(id, head),
+                Completion::Data(id, data) => stack.http_response_data(id, &data),
+                Completion::End(id) => {
+                    self.exchanges.remove(&id);
+                    stack.http_response_end(id);
+                }
+                Completion::Error(id, e) => {
+                    self.exchanges.remove(&id);
+                    stack.http_response_error(id, e);
+                }
+                Completion::WsOpened(id, p) => stack.ws_opened(id, Some(&p)),
+                Completion::WsMessage(id, m) => stack.ws_message(id, &m),
+                Completion::WsClosed(id, code, reason) => {
+                    self.sockets.remove(&id);
+                    stack.ws_closed(id, code, &reason);
+                }
+                Completion::WsError(id, e) => {
+                    self.sockets.remove(&id);
+                    stack.ws_error(id, e);
+                }
+            }
+        }
+        n
+    }
+
+    /// Refresh response-body credit from the stack's buffers and resume paused readers.
+    pub fn refresh(&mut self, stack: &NetStack) {
+        for (id, ex) in &self.exchanges {
+            let cap = stack.http_response_capacity(*id);
+            ex.state.budget.set(cap);
+            if cap > 0 {
+                ex.state.wake();
+            }
+        }
+    }
+
+    fn upgrade(&self, url: &str, from: &str, to: &str) -> String {
+        if !self.config.upgrade_insecure || !self.secure_page {
+            return url.to_string();
+        }
+        match url.strip_prefix(from) {
+            Some(rest) if !is_local(rest) => format!("{to}{rest}"),
+            _ => url.to_string(),
+        }
+    }
+
+    fn start_fetch(&mut self, id: ExchangeId, body: Option<JsValue>, duplex: bool) {
+        let Some(ex) = self.exchanges.get(&id) else {
+            return;
+        };
+        let init = RequestInit::new();
+        init.set_method(&ex.method);
+        init.set_redirect(RequestRedirect::Follow);
+        init.set_credentials(RequestCredentials::Omit);
+        init.set_cache(RequestCache::NoStore);
+        init.set_mode(RequestMode::Cors);
+        if let Some(a) = &ex.state.abort {
+            init.set_signal(Some(&a.signal()));
+        }
+        let headers = match Headers::new() {
+            Ok(h) => h,
+            Err(e) => return self.fail(id, js_error(&e)),
+        };
+        for (n, v) in &ex.headers {
+            if is_forbidden_request_header(n) {
+                continue;
+            }
+            if headers.append(n, v).is_err() {
+                log::debug!("fetch: dropping header {n}");
+            }
+        }
+        init.set_headers(&headers);
+        if let Some(b) = &body {
+            init.set_body(b);
+        }
+        if duplex {
+            let _ = Reflect::set(&init, &"duplex".into(), &"half".into());
+        }
+        let request = match Request::new_with_str_and_init(&ex.url, &init) {
+            Ok(r) => r,
+            Err(e) => return self.fail(id, js_error(&e)),
+        };
+        let shared = self.shared.clone();
+        let state = ex.state.clone();
+        spawn_local(run_fetch(shared, id, state, request));
+    }
+
+    fn fail(&mut self, id: ExchangeId, e: EgressError) {
+        if let Some(ex) = self.exchanges.get_mut(&id) {
+            if !ex.failed {
+                ex.failed = true;
+                self.shared.push(Completion::Error(id, e));
+            }
+        }
+    }
+}
+
+impl Egress for WebEgress {
+    fn http_start(&mut self, id: ExchangeId, route: &Route, request: HttpRequest) {
+        let url = match route {
+            Route::BrowserFetch => self.upgrade(&request.url, "http://", "https://"),
+            // cors-anywhere style prefix; the webpod CORS proxy protocol (header smuggling)
+            // belongs to webpod-cors-proxy.
+            Route::CorsProxy(base) => format!("{base}{}", request.url),
+            _ => {
+                self.shared.push(Completion::Error(
+                    id,
+                    EgressError::new(
+                        EgressErrorKind::Unsupported,
+                        format!("route {route:?} is not available in the browser egress"),
+                    ),
+                ));
+                return;
+            }
+        };
+        let state = Rc::new(ExState {
+            budget: Cell::new(crate::stack::RESPONSE_HIGH_WATER),
+            waker: RefCell::new(None),
+            cancelled: Cell::new(false),
+            abort: AbortController::new().ok(),
+        });
+        let stream = self.streaming_supported && request.body != RequestBody::Empty;
+        let mut ex = Exchange {
+            url,
+            method: request.method,
+            headers: request.headers,
+            upload: Upload::Buffer(Vec::new()),
+            state,
+            failed: false,
+        };
+        if stream {
+            match readable_stream() {
+                Ok((rs, controller)) => {
+                    ex.upload = Upload::Stream(controller);
+                    self.exchanges.insert(id, ex);
+                    self.start_fetch(id, Some(rs.into()), true);
+                    return;
+                }
+                Err(e) => log::debug!("fetch: cannot create upload stream: {e:?}"),
+            }
+        }
+        self.exchanges.insert(id, ex);
+    }
+
+    fn http_body(&mut self, id: ExchangeId, chunk: &[u8]) {
+        let max = self.config.max_buffered_upload;
+        let Some(ex) = self.exchanges.get_mut(&id) else {
+            return;
+        };
+        if ex.failed {
+            return;
+        }
+        match &mut ex.upload {
+            Upload::Buffer(buf) => {
+                if buf.len() + chunk.len() > max {
+                    buf.clear();
+                    self.fail(
+                        id,
+                        EgressError::new(
+                            EgressErrorKind::Unsupported,
+                            format!(
+                                "request body exceeds the {max}-byte buffering limit (streaming uploads unavailable in this browser)"
+                            ),
+                        ),
+                    );
+                } else {
+                    buf.extend_from_slice(chunk);
+                }
+            }
+            Upload::Stream(c) => {
+                let _ = c.enqueue_with_chunk(&Uint8Array::from(chunk));
+            }
+        }
+    }
+
+    fn http_body_end(&mut self, id: ExchangeId) {
+        let Some(ex) = self.exchanges.get_mut(&id) else {
+            return;
+        };
+        if ex.failed {
+            return;
+        }
+        match &mut ex.upload {
+            Upload::Buffer(buf) => {
+                let body = (!buf.is_empty()).then(|| JsValue::from(Uint8Array::from(&buf[..])));
+                buf.clear();
+                buf.shrink_to_fit();
+                self.start_fetch(id, body, false);
+            }
+            Upload::Stream(c) => {
+                let _ = c.close();
+            }
+        }
+    }
+
+    fn http_cancel(&mut self, id: ExchangeId) {
+        if let Some(ex) = self.exchanges.remove(&id) {
+            ex.state.cancelled.set(true);
+            if let Some(a) = &ex.state.abort {
+                a.abort();
+            }
+            ex.state.wake();
+        }
+    }
+
+    fn ws_open(&mut self, id: WebSocketId, route: &Route, request: WebSocketRequest) -> bool {
+        if *route != Route::BrowserWebSocket {
+            return false;
+        }
+        let url = self.upgrade(&request.url, "ws://", "wss://");
+        let protocols = Array::new();
+        for p in &request.protocols {
+            protocols.push(&JsValue::from_str(p));
+        }
+        let ws = match WebSocket::new_with_str_sequence(&url, &protocols) {
+            Ok(ws) => ws,
+            Err(e) => {
+                self.shared.push(Completion::WsError(id, js_error(&e)));
+                return true;
+            }
+        };
+        ws.set_binary_type(BinaryType::Arraybuffer);
+        let opened = Rc::new(Cell::new(false));
+
+        let (s, o, w) = (self.shared.clone(), opened.clone(), ws.clone());
+        let onopen = Closure::<dyn FnMut(JsValue)>::new(move |_| {
+            o.set(true);
+            s.push(Completion::WsOpened(id, w.protocol()));
+        });
+        let s = self.shared.clone();
+        let onmessage = Closure::<dyn FnMut(JsValue)>::new(move |ev: JsValue| {
+            let Ok(ev) = ev.dyn_into::<MessageEvent>() else {
+                return;
+            };
+            let data = ev.data();
+            let msg = if let Some(t) = data.as_string() {
+                WsMessage::Text(t)
+            } else {
+                WsMessage::Binary(Uint8Array::new(&data).to_vec())
+            };
+            s.push(Completion::WsMessage(id, msg));
+        });
+        let (s, o) = (self.shared.clone(), opened);
+        let onclose = Closure::<dyn FnMut(JsValue)>::new(move |ev: JsValue| {
+            let Ok(ev) = ev.dyn_into::<CloseEvent>() else {
+                return;
+            };
+            if o.get() {
+                let code = match ev.code() {
+                    1005 | 1006 => None,
+                    c => Some(c),
+                };
+                s.push(Completion::WsClosed(id, code, ev.reason()));
+            } else {
+                s.push(Completion::WsError(
+                    id,
+                    EgressError::new(
+                        EgressErrorKind::Network,
+                        format!(
+                            "websocket connection failed (code {}); the browser hides the reason",
+                            ev.code()
+                        ),
+                    ),
+                ));
+            }
+        });
+        ws.set_onopen(Some(onopen.as_ref().unchecked_ref()));
+        ws.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
+        ws.set_onclose(Some(onclose.as_ref().unchecked_ref()));
+        self.sockets.insert(
+            id,
+            Socket {
+                ws,
+                _handlers: vec![onopen, onmessage, onclose],
+            },
+        );
+        true
+    }
+
+    fn ws_send(&mut self, id: WebSocketId, message: &WsMessage) {
+        if let Some(s) = self.sockets.get(&id) {
+            let r = match message {
+                WsMessage::Text(t) => s.ws.send_with_str(t),
+                WsMessage::Binary(b) => s.ws.send_with_u8_array(b),
+            };
+            if r.is_err() {
+                log::debug!("websocket {id:?}: send failed");
+            }
+        }
+    }
+
+    fn ws_close(&mut self, id: WebSocketId, code: Option<u16>, reason: &str) {
+        if let Some(s) = self.sockets.remove(&id) {
+            // Browsers only accept 1000 and 3000-4999.
+            let code = match code {
+                Some(c) if c == 1000 || (3000..=4999).contains(&c) => c,
+                _ => 1000,
+            };
+            let mut r = reason;
+            while r.len() > 123 {
+                let mut cut = 123;
+                while !r.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                r = &r[..cut];
+            }
+            let _ = s.ws.close_with_code_and_reason(code, r);
+            s.ws.set_onopen(None);
+            s.ws.set_onmessage(None);
+            s.ws.set_onclose(None);
+        }
+    }
+}
+
+async fn run_fetch(shared: Rc<Shared>, id: ExchangeId, state: Rc<ExState>, request: Request) {
+    let fetch: Function = match Reflect::get(&js_sys::global(), &"fetch".into()) {
+        Ok(f) if f.is_function() => f.unchecked_into(),
+        _ => {
+            return shared.push(Completion::Error(
+                id,
+                EgressError::new(EgressErrorKind::Unsupported, "fetch() unavailable"),
+            ));
+        }
+    };
+    let promise = match fetch.call1(&js_sys::global(), &request) {
+        Ok(p) => p,
+        Err(e) => return shared.push(Completion::Error(id, js_error(&e))),
+    };
+    let resp: Response = match JsFuture::from(js_sys::Promise::from(promise)).await {
+        Ok(r) => r.unchecked_into(),
+        Err(e) => {
+            if !state.cancelled.get() {
+                shared.push(Completion::Error(id, js_error(&e)));
+            }
+            return;
+        }
+    };
+    if state.cancelled.get() {
+        return;
+    }
+    let mut headers = Vec::new();
+    if let Ok(Some(iter)) = js_sys::try_iter(&resp.headers()) {
+        for entry in iter.flatten() {
+            let pair: Array = entry.unchecked_into();
+            if let (Some(n), Some(v)) = (pair.get(0).as_string(), pair.get(1).as_string()) {
+                headers.push((n, v));
+            }
+        }
+    }
+    let redirected = resp.redirected();
+    shared.push(Completion::Head(
+        id,
+        HttpResponseHead {
+            status: resp.status(),
+            status_text: resp.status_text(),
+            headers,
+            body_decoded: true,
+            redirected,
+            url: redirected.then(|| resp.url()),
+        },
+    ));
+    if let Some(body) = resp.body() {
+        let reader: ReadableStreamDefaultReader = body.get_reader().unchecked_into();
+        loop {
+            Credit(state.clone()).await;
+            if state.cancelled.get() {
+                let _ = reader.cancel();
+                return;
+            }
+            let r = match JsFuture::from(reader.read()).await {
+                Ok(r) => r,
+                Err(e) => {
+                    if !state.cancelled.get() {
+                        shared.push(Completion::Error(id, js_error(&e)));
+                    }
+                    return;
+                }
+            };
+            if Reflect::get(&r, &"done".into())
+                .ok()
+                .and_then(|d| d.as_bool())
+                .unwrap_or(true)
+            {
+                break;
+            }
+            let Ok(value) = Reflect::get(&r, &"value".into()) else {
+                break;
+            };
+            let chunk = Uint8Array::new(&value).to_vec();
+            state
+                .budget
+                .set(state.budget.get().saturating_sub(chunk.len()));
+            if state.cancelled.get() {
+                return;
+            }
+            shared.push(Completion::Data(id, chunk));
+        }
+    }
+    if !state.cancelled.get() {
+        shared.push(Completion::End(id));
+    }
+}
+
+fn readable_stream() -> Result<(ReadableStream, ReadableStreamDefaultController), JsValue> {
+    let slot: Rc<RefCell<Option<ReadableStreamDefaultController>>> = Rc::new(RefCell::new(None));
+    let s = slot.clone();
+    let start = Closure::once_into_js(move |c: JsValue| {
+        *s.borrow_mut() = Some(c.unchecked_into());
+    });
+    let source = Object::new();
+    Reflect::set(&source, &"start".into(), &start)?;
+    let rs = ReadableStream::new_with_underlying_source(&source)?;
+    let controller = slot
+        .borrow_mut()
+        .take()
+        .ok_or_else(|| JsValue::from_str("ReadableStream start() not called"))?;
+    Ok((rs, controller))
+}
+
+/// Feature test for fetch upload streaming (`duplex: "half"`).
+fn supports_request_streams() -> bool {
+    let probe = || -> Result<bool, JsValue> {
+        let accessed = Rc::new(Cell::new(false));
+        let a = accessed.clone();
+        let getter = Closure::<dyn FnMut() -> JsValue>::new(move || {
+            a.set(true);
+            JsValue::from_str("half")
+        });
+        let init = Object::new();
+        Reflect::set(&init, &"method".into(), &"POST".into())?;
+        Reflect::set(&init, &"body".into(), &ReadableStream::new()?.into())?;
+        let desc = Object::new();
+        Reflect::set(&desc, &"get".into(), getter.as_ref())?;
+        Object::define_property(&init, &"duplex".into(), &desc);
+        let req = Request::new_with_str_and_init("https://webpod.invalid/", init.unchecked_ref())?;
+        let has_ct = req.headers().has("Content-Type")?;
+        Ok(accessed.get() && !has_ct)
+    };
+    probe().unwrap_or(false)
+}
+
+fn is_secure_page() -> bool {
+    Reflect::get(&js_sys::global(), &"location".into())
+        .ok()
+        .and_then(|l| Reflect::get(&l, &"protocol".into()).ok())
+        .and_then(|p| p.as_string())
+        .is_some_and(|p| p == "https:")
+}
+
+fn is_local(rest: &str) -> bool {
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.rsplit('@').next().unwrap_or(host);
+    let host = host.split(':').next().unwrap_or(host);
+    host == "localhost" || host == "127.0.0.1" || host.ends_with(".localhost")
+}
+
+fn js_error(e: &JsValue) -> EgressError {
+    let name = Reflect::get(e, &"name".into())
+        .ok()
+        .and_then(|v| v.as_string())
+        .unwrap_or_default();
+    let message = Reflect::get(e, &"message".into())
+        .ok()
+        .and_then(|v| v.as_string())
+        .or_else(|| e.as_string())
+        .unwrap_or_else(|| "unknown error".into());
+    match name.as_str() {
+        "AbortError" => EgressError::new(EgressErrorKind::Aborted, message),
+        "TimeoutError" => EgressError::new(EgressErrorKind::Timeout, message),
+        "TypeError" => EgressError::new(
+            EgressErrorKind::Network,
+            format!(
+                "fetch failed: {message} (CORS refusal, mixed content, DNS or connection failure; the browser does not say which. Configure a CORS proxy or relay for this host if it lacks CORS headers)"
+            ),
+        ),
+        _ => EgressError::new(EgressErrorKind::Other, format!("{name}: {message}")),
+    }
+}
