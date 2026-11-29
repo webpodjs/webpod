@@ -53,6 +53,33 @@ pub trait BlockDevice {
     /// Writes `buf` (a multiple of the block size) starting at block `lba`.
     async fn write(&mut self, lba: u64, buf: &[u8]) -> Result<()>;
 
+    /// Reads consecutive blocks starting at `lba` into several buffers (scatter). The default
+    /// reads into one temporary buffer and copies; backends that can read at an offset into each
+    /// buffer directly should override it.
+    async fn read_vectored(&mut self, lba: u64, bufs: &mut [&mut [u8]]) -> Result<()> {
+        if let [buf] = bufs {
+            return self.read(lba, buf).await;
+        }
+        let mut merged = vec![0u8; bufs.iter().map(|b| b.len()).sum()];
+        self.read(lba, &mut merged).await?;
+        let mut off = 0;
+        for buf in bufs {
+            let n = buf.len();
+            buf.copy_from_slice(&merged[off..off + n]);
+            off += n;
+        }
+        Ok(())
+    }
+
+    /// Writes several buffers to consecutive blocks starting at `lba` (gather). The default
+    /// concatenates them and issues one write.
+    async fn write_vectored(&mut self, lba: u64, bufs: &[&[u8]]) -> Result<()> {
+        if let [buf] = bufs {
+            return self.write(lba, buf).await;
+        }
+        self.write(lba, &bufs.concat()).await
+    }
+
     /// Makes all completed writes durable.
     async fn flush(&mut self) -> Result<()>;
 
@@ -111,32 +138,24 @@ async fn run_segment<D: BlockDevice + ?Sized>(
     let reqs = &mut requests[seg.range()];
     match seg {
         Segment::Read { lba, .. } => {
-            if let [Request::Read { buf, .. }] = reqs {
-                return dev.read(*lba, buf).await;
-            }
-            let mut merged = vec![0u8; reqs.iter().map(Request::len).sum()];
-            dev.read(*lba, &mut merged).await?;
-            let mut off = 0;
-            for r in reqs {
-                if let Request::Read { buf, .. } = r {
-                    let n = buf.len();
-                    buf.copy_from_slice(&merged[off..off + n]);
-                    off += n;
-                }
-            }
-            Ok(())
+            let mut bufs: Vec<&mut [u8]> = reqs
+                .iter_mut()
+                .filter_map(|r| match r {
+                    Request::Read { buf, .. } => Some(buf.as_mut_slice()),
+                    _ => None,
+                })
+                .collect();
+            dev.read_vectored(*lba, &mut bufs).await
         }
         Segment::Write { lba, .. } => {
-            if let [Request::Write { data, .. }] = reqs {
-                return dev.write(*lba, data).await;
-            }
-            let mut merged = Vec::with_capacity(reqs.iter().map(Request::len).sum());
-            for r in reqs.iter() {
-                if let Request::Write { data, .. } = r {
-                    merged.extend_from_slice(data);
-                }
-            }
-            dev.write(*lba, &merged).await
+            let bufs: Vec<&[u8]> = reqs
+                .iter()
+                .filter_map(|r| match r {
+                    Request::Write { data, .. } => Some(data.as_slice()),
+                    _ => None,
+                })
+                .collect();
+            dev.write_vectored(*lba, &bufs).await
         }
         Segment::Flush { .. } => dev.flush().await,
         Segment::Discard { lba, blocks, .. } => dev.discard(*lba, *blocks).await,
