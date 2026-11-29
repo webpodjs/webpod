@@ -12,8 +12,8 @@ import { FrameDecoder, decodeGuestMsg, encodeHostMsg } from "../dist/agent/proto
 const bin = process.env.WEBPOD_AGENT_BIN ?? fileURLToPath(new URL("../../../target/debug/webpod-agent", import.meta.url));
 const skip = existsSync(bin) ? false : `agent binary not built: ${bin}`;
 
-async function bootAgentPod(mounts) {
-  const child = spawn(bin, ["--stdio"], { stdio: ["pipe", "pipe", "inherit"] });
+async function bootAgentPod(mounts, env) {
+  const child = spawn(bin, ["--stdio"], { stdio: ["pipe", "pipe", "inherit"], env: { ...process.env, ...env } });
   const backend = await createAgentBackend({
     transport: { readable: Readable.toWeb(child.stdout), writable: Writable.toWeb(child.stdin) },
     mounts,
@@ -190,6 +190,26 @@ test("fs router sends a subtree to its mount", { skip }, async () => {
     assert.equal((await pod.fs.stat("/tmp")).type, "dir");
     await assert.rejects(pod.fs.rename("/workspace/x.txt", "/tmp/x.txt"), (e) => e.code === "EXDEV");
   }, { "/workspace": mem });
+});
+
+test("installCa via the SDK (sysroot)", { skip }, async () => {
+  const { mkdirSync, writeFileSync, readFileSync, rmSync } = await import("node:fs");
+  const root = scratch("ca");
+  mkdirSync(`${root}/etc/ssl/certs`, { recursive: true });
+  writeFileSync(`${root}/etc/ssl/certs/ca-certificates.crt`, "SYSTEM\n");
+  const pem = "-----BEGIN CERTIFICATE-----\nU0RLVEVTVA==\n-----END CERTIFICATE-----\n";
+  const { pod, backend, child } = await bootAgentPod(undefined, { WEBPOD_AGENT_SYSROOT: root });
+  try {
+    assert.deepEqual(await backend.installCa(pem), { bundle: "/etc/ssl/certs/ca-certificates.crt", warnings: [] });
+    assert.equal(readFileSync(`${root}/etc/ssl/certs/ca-certificates.crt`, "utf8"), `SYSTEM\n${pem}`);
+    assert.equal((await pod.exec("sh", ["-c", "echo $NODE_EXTRA_CA_CERTS"])).stdout, "/etc/webpod/pod-ca.pem\n");
+    const refused = await backend.installCa("-----BEGIN PRIVATE KEY-----\n");
+    assert.equal(refused.bundle, null);
+  } finally {
+    await pod.dispose();
+    child.kill();
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("codec rejects malformed frames", () => {

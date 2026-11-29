@@ -31,13 +31,27 @@ export interface AgentBackendOptions {
    * path goes through the agent.
    */
   mounts?: Record<string, PodFs>;
+  /**
+   * Pod root CA certificate (PEM, never the key) to install before the backend is returned, so
+   * TLS interception is trusted by curl, node, pip, git, java, ... in the guest.
+   */
+  caCertificate?: string;
   /** Milliseconds to wait for the agent's hello. Default 30000. */
   helloTimeoutMs?: number;
+}
+
+export interface CaInstallResult {
+  /** System bundle that now includes the CA; the CA env vars point at it. */
+  bundle: string | null;
+  /** Trust stores that could not be updated. */
+  warnings: string[];
 }
 
 export interface AgentBackend extends PodBackend {
   /** Agent identification from its hello, e.g. `webpod-agent 0.0.0`. */
   readonly agent: string;
+  /** Appends a CA certificate to the guest's trust stores (idempotent). */
+  installCa(pem: string): Promise<CaInstallResult>;
 }
 
 const SIGNAL_NAMES = new Map<number, Signal>(Object.entries(SIGNAL_NUMBERS).map(([k, v]) => [v, k as Signal]));
@@ -202,6 +216,7 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
   const reader = options.transport.readable.getReader();
   const procs = new Map<number, AgentProcess>();
   const fsRequests = new Map<number, Deferred<FsReply>>();
+  const caRequests = new Map<number, Deferred<CaInstallResult>>();
   const watches = new Map<number, (events: FsEventMsg[]) => void>();
   let nextReq = 1;
   let nextWatch = 1;
@@ -226,6 +241,8 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
     procs.clear();
     for (const r of fsRequests.values()) r.reject(error);
     fsRequests.clear();
+    for (const r of caRequests.values()) r.reject(error);
+    caRequests.clear();
     watches.clear();
   };
 
@@ -243,6 +260,11 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
       fsRequests.delete(msg.req);
       if ("ok" in msg) pending?.resolve(msg.ok);
       else pending?.reject(errnoError(msg.errno, msg.message));
+      return;
+    }
+    if (msg.type === "caInstalled") {
+      caRequests.get(msg.req)?.resolve({ bundle: msg.bundle, warnings: msg.warnings });
+      caRequests.delete(msg.req);
       return;
     }
     if (msg.type === "fsEvents") {
@@ -304,8 +326,25 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
     },
   });
 
+  const installCa = (pem: string): Promise<CaInstallResult> => {
+    const req = nextReq++;
+    const pending = new Deferred<CaInstallResult>();
+    caRequests.set(req, pending);
+    send({ type: "installCa", req, pem }).catch((e) => {
+      caRequests.delete(req);
+      pending.reject(e);
+    });
+    return pending.promise;
+  };
+  if (options.caCertificate !== undefined) {
+    const result = await installCa(options.caCertificate);
+    if (result.bundle === null) throw new WebPodError("EINVAL", `CA not installed: ${result.warnings.join("; ")}`);
+    for (const w of result.warnings) console.warn(`webpod-agent: CA: ${w}`);
+  }
+
   return {
     agent,
+    installCa,
     fs: createFsRouter(agentFs, options.mounts),
     spawn(req: BackendSpawnRequest): BackendProcess {
       const id = nextId++;

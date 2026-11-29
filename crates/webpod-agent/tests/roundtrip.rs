@@ -33,8 +33,13 @@ struct Run {
 
 impl Host {
     fn start() -> Self {
+        Self::start_with(&[])
+    }
+
+    fn start_with(env: &[(&str, &str)]) -> Self {
         let mut agent = Command::new(env!("CARGO_BIN_EXE_webpod-agent"))
             .arg("--stdio")
+            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -540,5 +545,124 @@ fn fs_watch_reports_coalesced_changes() {
     host.ok(FsOp::Unwatch { watch: 1 });
     std::fs::write(format!("{root}/c"), b"3").unwrap();
     assert!(host.rx.recv_timeout(Duration::from_millis(300)).is_err());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+const TEST_CA: &str = "-----BEGIN CERTIFICATE-----\nTUlJQnRlc3RjYQ==\n-----END CERTIFICATE-----\n";
+
+#[test]
+fn install_ca_appends_to_trust_stores_and_env() {
+    let root = scratch("ca");
+    let p = |s: &str| format!("{root}{s}");
+    for dir in [
+        "/etc/ssl/certs",
+        "/usr/local/share/ca-certificates",
+        "/usr/lib/python3.11/site-packages/certifi",
+        "/usr/lib/python3.11/site-packages/pip/_vendor/certifi",
+    ] {
+        std::fs::create_dir_all(p(dir)).unwrap();
+    }
+    let system = "-----BEGIN CERTIFICATE-----\nU1lTVEVN\n-----END CERTIFICATE-----";
+    std::fs::write(p("/etc/ssl/certs/ca-certificates.crt"), system).unwrap();
+    std::fs::write(
+        p("/usr/lib/python3.11/site-packages/certifi/cacert.pem"),
+        "CERTIFI\n",
+    )
+    .unwrap();
+    std::fs::write(
+        p("/usr/lib/python3.11/site-packages/pip/_vendor/certifi/cacert.pem"),
+        "PIP\n",
+    )
+    .unwrap();
+
+    let mut host = Host::start_with(&[("WEBPOD_AGENT_SYSROOT", &root)]);
+    for req in [1, 2] {
+        host.send(HostMsg::InstallCa {
+            req,
+            pem: TEST_CA.into(),
+        });
+        match host.recv() {
+            GuestMsg::CaInstalled {
+                req: r,
+                bundle,
+                warnings,
+            } => {
+                assert_eq!(r, req);
+                assert_eq!(
+                    bundle.as_deref(),
+                    Some("/etc/ssl/certs/ca-certificates.crt")
+                );
+                assert!(warnings.is_empty(), "{warnings:?}");
+            }
+            m => panic!("unexpected {m:?}"),
+        }
+    }
+    let read = |s: &str| std::fs::read_to_string(p(s)).unwrap();
+    // Appended exactly once (idempotent), system roots kept.
+    let bundle = read("/etc/ssl/certs/ca-certificates.crt");
+    assert!(bundle.starts_with(system), "{bundle}");
+    assert_eq!(bundle.matches("TUlJQnRlc3RjYQ==").count(), 1);
+    for f in [
+        "/usr/lib/python3.11/site-packages/certifi/cacert.pem",
+        "/usr/lib/python3.11/site-packages/pip/_vendor/certifi/cacert.pem",
+    ] {
+        assert_eq!(read(f).matches("TUlJQnRlc3RjYQ==").count(), 1, "{f}");
+    }
+    assert_eq!(read("/etc/webpod/pod-ca.pem"), TEST_CA);
+    assert_eq!(
+        read("/usr/local/share/ca-certificates/webpod-pod-ca.crt"),
+        TEST_CA
+    );
+    let profile = read("/etc/profile.d/webpod-ca.sh");
+    assert!(profile.contains("export NODE_EXTRA_CA_CERTS=/etc/webpod/pod-ca.pem"));
+    assert!(profile.contains("export REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt"));
+
+    // Spawned processes get the CA environment.
+    let vars = [
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "NODE_EXTRA_CA_CERTS",
+        "PIP_CERT",
+        "CURL_CA_BUNDLE",
+        "GIT_SSL_CAINFO",
+        "DENO_CERT",
+        "AWS_CA_BUNDLE",
+        "CARGO_HTTP_CAINFO",
+    ];
+    let script = vars
+        .iter()
+        .map(|v| format!("echo ${v}"))
+        .collect::<Vec<_>>()
+        .join(";");
+    let r = host.run("sh", &["-c", &script], |_| {});
+    let b = "/etc/ssl/certs/ca-certificates.crt";
+    let want = [
+        b,
+        "/etc/ssl/certs",
+        "/etc/webpod/pod-ca.pem",
+        b,
+        b,
+        b,
+        b,
+        b,
+        b,
+    ]
+    .map(|s| format!("{s}\n"))
+    .concat();
+    assert_eq!(text(&r.stdout), want);
+
+    // Keys are refused.
+    host.send(HostMsg::InstallCa {
+        req: 3,
+        pem: "-----BEGIN PRIVATE KEY-----\n".into(),
+    });
+    match host.recv() {
+        GuestMsg::CaInstalled {
+            bundle: None,
+            warnings,
+            ..
+        } => assert_eq!(warnings.len(), 1),
+        m => panic!("unexpected {m:?}"),
+    }
     std::fs::remove_dir_all(&root).unwrap();
 }

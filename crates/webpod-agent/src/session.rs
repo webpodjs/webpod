@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
@@ -15,6 +16,7 @@ use webpod_agent_proto::{
     SpawnRequest, read_message, write_message,
 };
 
+use crate::ca;
 use crate::fs::{self, Watches};
 use crate::sys;
 
@@ -185,6 +187,19 @@ fn handle(msg: HostMsg, procs: &Procs, watches: &Watches, out: &Sender<GuestMsg>
                 proc.window(stream).release(bytes);
             }
         }
+        HostMsg::InstallCa { req, pem } => {
+            let out = out.clone();
+            thread::spawn(move || {
+                let root = std::env::var_os("WEBPOD_AGENT_SYSROOT").unwrap_or_else(|| "/".into());
+                let report = ca::install(Path::new(&root), &pem);
+                out.send(GuestMsg::CaInstalled {
+                    req,
+                    bundle: report.bundle,
+                    warnings: report.warnings,
+                })
+                .ok();
+            });
+        }
         HostMsg::Fs { req, op } => {
             let (out, watches) = (out.clone(), watches.clone());
             thread::spawn(move || {
@@ -206,6 +221,7 @@ struct Started {
 fn start(req: &SpawnRequest) -> io::Result<Started> {
     let mut cmd = Command::new(&req.command);
     cmd.args(&req.args)
+        .envs(ca::base_env())
         .envs(req.env.iter().map(|(k, v)| (k, v)));
     if let Some(cwd) = &req.cwd {
         cmd.current_dir(cwd);

@@ -18,6 +18,10 @@
 //! positional chunks (at most [`MAX_FS_CHUNK`] bytes), so large files stream without guest-side
 //! state. [`FsOp::Watch`] registers an inotify watch whose coalesced changes arrive as
 //! [`GuestMsg::FsEvents`] until [`FsOp::Unwatch`].
+//!
+//! TLS interception: [`HostMsg::InstallCa`] hands the agent the Pod's root CA certificate (PEM,
+//! never the key). The agent appends it to every trust store it finds and sets the CA environment
+//! variables for processes it spawns, then answers with [`GuestMsg::CaInstalled`].
 
 use std::fmt;
 
@@ -209,6 +213,10 @@ pub enum HostMsg {
         req: u32,
         op: FsOp,
     },
+    InstallCa {
+        req: u32,
+        pem: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,6 +258,13 @@ pub enum GuestMsg {
     FsEvents {
         watch: u32,
         events: Vec<FsEvent>,
+    },
+    /// `bundle` is the system bundle now containing the CA, or None if nothing was installed.
+    /// `warnings` lists trust stores that could not be updated.
+    CaInstalled {
+        req: u32,
+        bundle: Option<String>,
+        warnings: Vec<String>,
     },
 }
 
@@ -434,6 +449,7 @@ mod tag {
     pub const H_RESIZE: u8 = 0x06;
     pub const H_OUTPUT_ACK: u8 = 0x07;
     pub const H_FS: u8 = 0x08;
+    pub const H_INSTALL_CA: u8 = 0x09;
 
     pub const G_HELLO: u8 = 0x81;
     pub const G_SPAWNED: u8 = 0x82;
@@ -444,6 +460,7 @@ mod tag {
     pub const G_ERROR: u8 = 0x87;
     pub const G_FS_RESULT: u8 = 0x88;
     pub const G_FS_EVENTS: u8 = 0x89;
+    pub const G_CA_INSTALLED: u8 = 0x8a;
 }
 
 impl Message for HostMsg {
@@ -496,6 +513,9 @@ impl Message for HostMsg {
                 w.u8(tag::H_FS).u32(*req);
                 encode_fs_op(&mut w, op);
             }
+            HostMsg::InstallCa { req, pem } => {
+                w.u8(tag::H_INSTALL_CA).u32(*req).str(pem);
+            }
         }
     }
 
@@ -542,6 +562,10 @@ impl Message for HostMsg {
             tag::H_FS => HostMsg::Fs {
                 req: r.u32()?,
                 op: decode_fs_op(&mut r)?,
+            },
+            tag::H_INSTALL_CA => HostMsg::InstallCa {
+                req: r.u32()?,
+                pem: r.str()?,
             },
             t => return Err(DecodeError::UnknownTag(t)),
         };
@@ -740,6 +764,21 @@ impl Message for GuestMsg {
                     w.u8(e.kind as u8).str(&e.path);
                 }
             }
+            GuestMsg::CaInstalled {
+                req,
+                bundle,
+                warnings,
+            } => {
+                w.u8(tag::G_CA_INSTALLED).u32(*req);
+                match bundle {
+                    Some(b) => w.u8(1).str(b),
+                    None => w.u8(0),
+                };
+                w.u32(warnings.len() as u32);
+                for warning in warnings {
+                    w.str(warning);
+                }
+            }
         }
     }
 
@@ -800,6 +839,16 @@ impl Message for GuestMsg {
                     })
                     .collect::<Result<_, _>>()?;
                 GuestMsg::FsEvents { watch, events }
+            }
+            tag::G_CA_INSTALLED => {
+                let req = r.u32()?;
+                let bundle = if r.bool()? { Some(r.str()?) } else { None };
+                let warnings = (0..r.len()?).map(|_| r.str()).collect::<Result<_, _>>()?;
+                GuestMsg::CaInstalled {
+                    req,
+                    bundle,
+                    warnings,
+                }
             }
             t => return Err(DecodeError::UnknownTag(t)),
         };
@@ -998,6 +1047,10 @@ mod tests {
                 req: 12,
                 op: FsOp::Unwatch { watch: 1 },
             },
+            HostMsg::InstallCa {
+                req: 13,
+                pem: "-----BEGIN CERTIFICATE-----\n".into(),
+            },
         ]
     }
 
@@ -1083,6 +1136,16 @@ mod tests {
                         path: "/w".into(),
                     },
                 ],
+            },
+            GuestMsg::CaInstalled {
+                req: 7,
+                bundle: Some("/etc/ssl/certs/ca-certificates.crt".into()),
+                warnings: vec!["keytool failed".into()],
+            },
+            GuestMsg::CaInstalled {
+                req: 8,
+                bundle: None,
+                warnings: vec![],
             },
         ]
     }

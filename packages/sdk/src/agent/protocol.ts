@@ -59,7 +59,8 @@ export type HostMsg =
   | { type: "signal"; id: number; signal: number }
   | { type: "resize"; id: number; size: PtySizeMsg }
   | { type: "outputAck"; id: number; stream: OutputStreamId; bytes: number }
-  | { type: "fs"; req: number; op: FsOp };
+  | { type: "fs"; req: number; op: FsOp }
+  | { type: "installCa"; req: number; pem: string };
 
 export type GuestMsg =
   | { type: "hello"; version: number; agent: string }
@@ -71,7 +72,8 @@ export type GuestMsg =
   | { type: "error"; message: string }
   | { type: "fsResult"; req: number; ok: FsReply }
   | { type: "fsResult"; req: number; errno: number; message: string }
-  | { type: "fsEvents"; watch: number; events: FsEventMsg[] };
+  | { type: "fsEvents"; watch: number; events: FsEventMsg[] }
+  | { type: "caInstalled"; req: number; bundle: string | null; warnings: string[] };
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -164,6 +166,9 @@ export function encodeHostMsg(msg: HostMsg): Uint8Array {
     case "fs":
       w.u8(0x08).u32(msg.req);
       encodeFsOp(w, msg.op);
+      break;
+    case "installCa":
+      w.u8(0x09).u32(msg.req).str(msg.pem);
       break;
   }
   return w.frame();
@@ -339,6 +344,12 @@ export function decodeGuestMsg(body: Uint8Array): GuestMsg {
         return { kind: kind as FsEventMsg["kind"], path: r.str() };
       });
       return r.finish({ type: "fsEvents", watch, events });
+    }
+    case 0x8a: {
+      const req = r.u32();
+      const bundle = r.u8() ? r.str() : null;
+      const warnings = Array.from({ length: r.len() }, () => r.str());
+      return r.finish({ type: "caInstalled", req, bundle, warnings });
     }
     default:
       throw new ProtocolError(`unknown message tag 0x${tag.toString(16)}`);
