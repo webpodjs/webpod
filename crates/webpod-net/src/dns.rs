@@ -103,6 +103,15 @@ impl DnsServer {
         }
     }
 
+    /// Adds or replaces a static entry (another pod's guest on the page LAN).
+    pub fn set_host(&mut self, name: &str, ip: Ipv4Addr) {
+        self.hosts.insert(normalize(name), ip);
+    }
+
+    pub fn remove_host(&mut self, name: &str) {
+        self.hosts.remove(&normalize(name));
+    }
+
     /// Resolve the address the guest would get for `name` (allocating a fake IP if needed).
     pub fn resolve(&mut self, name: &str) -> Ipv4Addr {
         let name = normalize(name);

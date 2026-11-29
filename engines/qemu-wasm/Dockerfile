@@ -106,7 +106,11 @@ WORKDIR /build/qemu
 # functions that JSC can fully optimise. Execution-side code (cpu_exec, helpers, softmmu,
 # tcg_qemu_tb_exec) stays instrumented: MMIO from a vCPU can drain block devices and resume
 # coroutines on that thread.
-COPY webpod-pre.js asyncify-remove.json /build/
+COPY webpod-pre.js asyncify-remove.json emsdk-futex-cap.patch /build/
+# - emsdk-futex-cap.patch: emscripten_futex_wait sleeps at most 100 ms at a time (lost futex
+# wake-ups on some kernels must not hang a thread); the pthread libc is rebuilt with it.
+RUN cd /emsdk/upstream/emscripten && patch -p1 < /build/emsdk-futex-cap.patch && \
+    rm -f cache/sysroot/lib/wasm32-emscripten/libc-mt*.a
 ENV WEBPOD_CFLAGS=""
 ENV WEBPOD_LDFLAGS="--pre-js=/build/webpod-pre.js -sASYNCIFY_REMOVE=@/build/asyncify-remove.json"
 ENV QEMU_CFLAGS="-O3 -Wno-error=unused-command-line-argument -matomics -mbulk-memory -DNDEBUG -DG_DISABLE_ASSERT -D_GNU_SOURCE -sASYNCIFY=1 -pthread -sPROXY_TO_PTHREAD=1 -sFORCE_FILESYSTEM -sALLOW_TABLE_GROWTH -sINITIAL_MEMORY=128MB -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=4032MB -sWASM_BIGINT -sMALLOC=mimalloc -sEXPORT_ES6=1 -sASYNCIFY_IMPORTS=ffi_call_js"

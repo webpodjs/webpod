@@ -136,6 +136,37 @@ export interface NetWorkerOptions extends DeviceWorkerOptions {
   init?: Record<string, unknown>;
 }
 
+/** A pod on a page LAN (NET-506). */
+interface LanMember {
+  id: number;
+  hostname: string;
+  index: number;
+  worker: DeviceWorker;
+}
+
+/** Page LANs by name: their members by id. */
+const lans = new Map<string, Map<number, LanMember>>();
+let nextMember = 1;
+
+/**
+ * The LAN link index (0..1023, a /26 in 198.19.0.0/16) for `hostname`: a hash of the name, so it
+ * is the same in every session; the next free one if another member of the LAN already has it.
+ */
+export function lanIndex(hostname: string, taken: Set<number> = new Set()): number {
+  let h = 0x811c9dc5;
+  for (const c of hostname.toLowerCase()) h = Math.imul(h ^ c.codePointAt(0)!, 0x01000193) >>> 0;
+  let i = h % 1024;
+  while (taken.has(i)) i = (i + 1) % 1024;
+  return i;
+}
+
+function lanHostname(n: NetworkOptions, persist: string | null): string {
+  const raw = n.hostname ?? persist?.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 63) ?? "";
+  const name = (raw || `pod-${nextMember}`).toLowerCase();
+  if (!/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(name)) throw new WebPodError("EINVAL", `network.hostname must be a DNS label: ${name}`);
+  return name;
+}
+
 /** Net device served by the net Worker (packages/net-worker); also takes page connections. */
 export function netWorker(url: string, options: NetWorkerOptions = {}): NetWorkerAttachment {
   let network = options.network ?? {};
@@ -162,6 +193,13 @@ export function netWorker(url: string, options: NetWorkerOptions = {}): NetWorke
   start();
   const mac = options.mac ?? "52:54:00:12:34:56";
   let attached = false;
+  let member: { lan: Map<number, LanMember>; me: LanMember } | null = null;
+  const leave = () => {
+    if (!member) return;
+    member.lan.delete(member.me.id);
+    for (const other of member.lan.values()) other.worker.post({ type: "peer-gone", id: member.me.id });
+    member = null;
+  };
   return {
     get worker() {
       return worker;
@@ -173,9 +211,33 @@ export function netWorker(url: string, options: NetWorkerOptions = {}): NetWorke
     },
     async attach(rings: DeviceRings) {
       if (stopped) start();
-      const init = { ...options.init, network: workerNetworkConfig(network), caKey };
+      const config = workerNetworkConfig(network);
+      const lanName = typeof network.lan === "string" ? network.lan : network.lan?.name;
+      let me: LanMember | null = null;
+      let lan: Map<number, LanMember> | undefined;
+      if (lanName) {
+        lan = lans.get(lanName) ?? new Map();
+        lans.set(lanName, lan);
+        const hostname = lanHostname(network, caKey);
+        const members = [...lan.values()];
+        if (members.some((m) => m.hostname === hostname)) throw new WebPodError("EINVAL", `host name ${hostname} is already on LAN ${lanName}`);
+        me = { id: nextMember++, hostname, index: lanIndex(hostname, new Set(members.map((m) => m.index))), worker };
+        const allow = typeof network.lan === "object" ? network.lan.allow : undefined;
+        config.lan = { index: me.index, hostname, ...(allow ? { allow } : {}) };
+      }
+      const init = { ...options.init, network: config, caKey };
       await worker.request({ type: "attach", ...init, ...rings, mac }, (m) => m.type === "ready");
       attached = true;
+      if (me && lan) {
+        // Worker to Worker: frames between the pods never touch this thread.
+        for (const other of lan.values()) {
+          const { port1, port2 } = new MessageChannel();
+          worker.post({ type: "peer", id: other.id, hostname: other.hostname, index: other.index, port: port1 }, [port1]);
+          other.worker.post({ type: "peer", id: me.id, hostname: me.hostname, index: me.index, port: port2 }, [port2]);
+        }
+        lan.set(me.id, me);
+        member = { lan, me };
+      }
     },
     async caCertificate() {
       // Only an attached net Worker has a CA; one that cannot answer means no TLS interception.
@@ -197,6 +259,7 @@ export function netWorker(url: string, options: NetWorkerOptions = {}): NetWorke
     detach() {
       stopped = true;
       attached = false;
+      leave();
       return worker.stop();
     },
   };
