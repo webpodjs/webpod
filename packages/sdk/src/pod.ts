@@ -103,7 +103,15 @@ export class Pod {
     toStream(options.stdin)
       .pipeTo(proc.stdin)
       .catch(() => {});
-    return { ...proc, kill: proc.kill.bind(proc), resize: proc.resize.bind(proc), stdin: rejectingWritable("stdin was supplied by options.stdin") };
+    return {
+      pid: proc.pid,
+      stdin: rejectingWritable("stdin was supplied by options.stdin"),
+      stdout: proc.stdout,
+      stderr: proc.stderr,
+      exit: proc.exit,
+      kill: (signal) => proc.kill(signal),
+      resize: (size) => proc.resize(size),
+    };
   }
 
   /** Runs a command to completion and collects its output as text. */

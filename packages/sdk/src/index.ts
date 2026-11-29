@@ -7,6 +7,8 @@ export type { Features } from "./features.js";
 export { ensureCrossOriginIsolation } from "./coi.js";
 export type { CrossOriginIsolationOptions, CrossOriginIsolationResult } from "./coi.js";
 export { parseSize } from "./units.js";
+export { createAgentBackend } from "./agent/backend.js";
+export type { AgentBackend, AgentBackendOptions, AgentTransport } from "./agent/backend.js";
 export { SIGNAL_NUMBERS } from "./types.js";
 export type * from "./types.js";
 

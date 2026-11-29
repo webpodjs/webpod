@@ -5,6 +5,9 @@ export type WebPodErrorCode =
   | "EISDIR"
   | "ENOTEMPTY"
   | "EINVAL"
+  | "EACCES"
+  | "SPAWN_FAILED"
+  | "PROTOCOL"
   | "ENGINE_UNAVAILABLE"
   | "UNSUPPORTED"
   | "DISPOSED";

@@ -57,6 +57,16 @@ Isolation: `isolation: "auto"` (default) picks `iso` when `crossOriginIsolated` 
 COOP/COEP, call `ensureCrossOriginIsolation({ serviceWorkerUrl: "/coi-serviceworker.js" })` before
 booting: it registers the worker, reloads once, and resolves `{ isolated, via | reason }`.
 
+## Agent backend
+
+`createAgentBackend({ transport: { readable, writable }, fs? })` speaks the guest agent protocol
+(docs/agent-protocol.md) over any byte stream, e.g. the `org.webpod.agent` channel webpod-host
+exposes, and returns a `PodBackend` for `Pod.boot({ backend })`. Output is acknowledged only as the
+page reads it, so a slow consumer backpressures the guest process; stdin writes wait for agent
+credit. Spawn failures reject `exit`/`pid` with `ENOENT`, `EACCES`,... or `SPAWN_FAILED`.
+
 ## Tests
 
-`npm test` runs `node --test` against `dist/` (build first).
+`npm test` runs `node --test` against `dist/` (build first). `test/agent.test.js` drives the real
+agent binary over `--stdio` and is skipped unless `cargo build -p webpod-agent` has run (or
+`WEBPOD_AGENT_BIN` points at a binary).
