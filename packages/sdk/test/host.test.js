@@ -83,6 +83,60 @@ test("Pod.boot({ engine }) boots the mock engine and talks to the agent", { skip
   }
 });
 
+test("Pod.boot prepares the engine while the FS Worker opens, then boots it", { skip }, async () => {
+  const logs = [];
+  let fsOpened = false;
+  const pod = await Pod.boot({
+    memory: "256MiB",
+    engine: engine({
+      onLog: (l, t) => logs.push(t),
+      fs: async () => {
+        await new Promise((r) => setTimeout(r, 50));
+        fsOpened = true;
+        return undefined;
+      },
+    }),
+  });
+  try {
+    assert.ok(fsOpened);
+    assert.ok(logs.includes("mock engine prepared: memory=256M tbSize=256 assets=0"), JSON.stringify(logs));
+    const events = pod.backend.timeline.map((e) => e.event);
+    assert.ok(events.indexOf("prepared") > events.indexOf("worker") && events.indexOf("prepared") < events.indexOf("channels"), JSON.stringify(events));
+    assert.equal((await pod.exec("echo", ["ok"])).stdout, "ok\n");
+  } finally {
+    await pod.dispose();
+  }
+});
+
+test("engine.prepare false; an engine prepared ahead of Pod.boot is used once", { skip }, async () => {
+  const logs = [];
+  let pod = await Pod.boot({ memory: "256MiB", engine: engine({ prepare: false, onLog: (l, t) => logs.push(t) }) });
+  assert.ok(!pod.backend.timeline.some((e) => e.event === "prepared"));
+  assert.ok(!logs.some((l) => l.startsWith("mock engine prepared:")));
+  await pod.dispose();
+
+  const prepared = await PodHost.prepare({ manifestUrl: "http://x/manifest.json", loadManifest: async () => manifest, createWorker: nodeWorker(), memoryBytes: 1 << 28 });
+  await prepared.ready;
+  pod = await Pod.boot({ memory: "256MiB", engine: engine({ prepared, onLog: (l, t) => logs.push(t) }) });
+  try {
+    assert.ok(logs.includes("mock engine prepared: memory=256M tbSize=undefined assets=0"), JSON.stringify(logs));
+    assert.equal((await pod.exec("echo", ["ahead"])).stdout, "ahead\n");
+    await assert.rejects(PodHost.start({ manifestUrl: "http://x/manifest.json", memoryBytes: 1 << 28, cpus: 1, prepared }), (e) => e.code === "EINVAL");
+  } finally {
+    await pod.dispose();
+  }
+});
+
+test("an engine without prepare boots as before", { skip }, async () => {
+  const pod = await Pod.boot({ memory: "256MiB", engine: engine({ createWorker: nodeWorker({ noPrepare: true }) }) });
+  try {
+    assert.ok(!pod.backend.timeline.some((e) => e.event === "prepared"));
+    assert.equal((await pod.exec("echo", ["plain"])).stdout, "plain\n");
+  } finally {
+    await pod.dispose();
+  }
+});
+
 test("device table, net attachment and lifecycle", { skip }, async () => {
   let netRings;
   const host = await PodHost.start({
@@ -347,7 +401,7 @@ test("disk snapshots through the FS Worker; per-request errors keep the Worker",
 
 test("memory snapshot: QMP stop/migrate/cont, resume into a fresh engine, cold-boot fallback", { skip }, async () => {
   const snapDir = `/tmp/webpod-mock-snaps-${process.pid}`;
-  const fsFactory = () => fsWorker("mock-fs-worker.mjs", { podId: "p5" }, { createWorker: deviceWorker("mock-fs-worker.mjs", { snapDir }) });
+  const fsFactory = () => fsWorker("mock-fs-worker.mjs", { podId: "p5" }, { createWorker: deviceWorker("mock-fs-worker.mjs", { snapDir }), onLog });
   const logs = [];
   const onLog = (_l, t) => logs.push(t);
   const pod = await Pod.boot({ engine: engine({ fs: fsFactory, onLog, createWorker: nodeWorker({ devtag: "first" }) }) });
@@ -370,8 +424,11 @@ test("memory snapshot: QMP stop/migrate/cont, resume into a fresh engine, cold-b
   try {
     assert.equal(resumed.backend.bootedFrom, "snapshot");
     assert.ok(logs.some((l) => l === "mock engine: restored DEVSTATE:first"), JSON.stringify(logs));
+    // The FS Worker was asked to read the snapshot's RAM before the engine announced it.
+    assert.ok(logs.includes("fs restore-memory warm prefetched=true"), JSON.stringify(logs));
     const events = resumed.backend.timeline.map((e) => e.event);
     assert.ok(events.includes("ram restored") && events.includes("resumed"), JSON.stringify(events));
+    assert.ok(events.some((e) => /^ram prefetched \(\d+ MB\)$/.test(e)), JSON.stringify(events));
     assert.equal((await resumed.exec("echo", ["resumed"])).stdout, "resumed\n");
   } finally {
     await resumed.dispose();

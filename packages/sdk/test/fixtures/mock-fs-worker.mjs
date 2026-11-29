@@ -5,6 +5,7 @@ import { RingConsumer, RingProducer, waitReadable } from "../../dist/host/ring.j
 
 const post = (m) => parentPort.postMessage(m);
 let stopped = false;
+let prefetched = null;
 const snaps = new Map();
 // Memory snapshots outlive the Worker (like OPFS would): kept under a temp dir.
 const SNAP_DIR = workerData?.snapDir ?? "/tmp/webpod-mock-snaps";
@@ -71,7 +72,12 @@ parentPort.on("message", async (msg) => {
     writeFileSync(`${SNAP_DIR}/${msg.name}.ram`, ram);
     const { ram: _r, deviceState: _d, ...info } = snaps.get(msg.name);
     post({ type: "snapshot-memory", info });
+  } else if (msg.type === "prefetch-memory") {
+    if (!existsSync(`${SNAP_DIR}/${msg.name}.json`)) return post({ type: "error", message: `prefetch-memory: no snapshot ${msg.name}` });
+    prefetched = msg.name;
+    post({ type: "memory-prefetched", name: msg.name, bytes: readFileSync(`${SNAP_DIR}/${msg.name}.ram`).length });
   } else if (msg.type === "restore-memory") {
+    post({ type: "log", level: "info", text: `fs restore-memory ${msg.name} prefetched=${prefetched === msg.name}` });
     if (!existsSync(`${SNAP_DIR}/${msg.name}.json`)) return post({ type: "error", message: `restore-memory: no snapshot ${msg.name}` });
     const j = JSON.parse(readFileSync(`${SNAP_DIR}/${msg.name}.json`, "utf8"));
     const s = { meta: j.meta, deviceState: new Uint8Array(j.deviceState), ram: new Uint8Array(readFileSync(`${SNAP_DIR}/${msg.name}.ram`)) };

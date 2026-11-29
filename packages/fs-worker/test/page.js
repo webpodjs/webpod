@@ -262,7 +262,7 @@ async function run() {
   else for (let i = 0; i < ramSize; i += 4096) if ((i >> 12) % 5 === 0) ram.fill((i >> 12) & 255, i, i + 2048);
   const expected = ram.slice();
   const deviceState = new Uint8Array(300 * 1024).map((_, i) => (i * 31) & 255);
-  const meta = { engine: "e2e-engine", machine: "pc", cpus: "1", ram: String(ramSize), devices: "d1", kernel: "k1", cmdline: "console=hvc0" };
+  const meta = { engine: "e2e-engine", machine: "pc", cpus: "1", ram: String(ramSize), devices: "d1", kernel: "k1", cmdline: "console=hvc0 quiet" }; // spaces: stored as "+"
   let t = performance.now();
   const ms = await wk.request({ type: "snapshot-memory", name: "m1", memory: engineMemory, ramOffset, ramSize, deviceState, meta }, (m) => m.type === "snapshot-memory" || m.type === "error");
   const saveMs = performance.now() - t;
@@ -279,7 +279,20 @@ async function run() {
   let same = mr.type === "memory-restored";
   for (let i = 0; same && i < ramSize; i++) if (ram[i] !== expected[i]) same = false;
   check("RAM and device state restored", same && mr.deviceState.length === deviceState.length && mr.deviceState.every((b, i) => b === deviceState[i]), mr.type === "error" ? mr : { bytes: mr.bytes });
-  timings.memory = { ramMiB: ramSize >> 20, real: !!ramImage, nonZeroMiB: +(mr.bytes / 1048576).toFixed(1), saveMs: Math.round(saveMs), restoreMs: Math.round(restoreMs) };
+  // prefetch-memory reads ahead (while the engine would start); restore-memory then only copies.
+  ram.fill(0);
+  t = performance.now();
+  const pf = await wk.request({ type: "prefetch-memory", name: "m1" }, (m) => m.type === "memory-prefetched" || m.type === "error");
+  const prefetchMs = performance.now() - t;
+  t = performance.now();
+  const mr2 = await wk.request({ type: "restore-memory", name: "m1", memory: engineMemory, ramOffset, ramSize, meta }, (m) => m.type === "memory-restored" || m.type === "error");
+  const copyMs = performance.now() - t;
+  let same2 = mr2.type === "memory-restored" && pf.type === "memory-prefetched" && pf.bytes === mr.bytes;
+  for (let i = 0; same2 && i < ramSize; i++) if (ram[i] !== expected[i]) same2 = false;
+  check("prefetched RAM restores the same", same2 && mr2.deviceState.every((b, i) => b === deviceState[i]), pf.type === "error" ? pf : { prefetchMs, copyMs });
+  const none = await wk.request({ type: "prefetch-memory", name: "nope" }, (m) => m.type === "memory-prefetched" || m.type === "error");
+  check("prefetch of an unknown snapshot fails", none.type === "error" && /prefetch-memory/.test(none.message), none);
+  timings.memory = { ramMiB: ramSize >> 20, real: !!ramImage, nonZeroMiB: +(mr.bytes / 1048576).toFixed(1), saveMs: Math.round(saveMs), restoreMs: Math.round(restoreMs), prefetchMs: Math.round(prefetchMs), copyMs: Math.round(copyMs) };
 
   // A published boot snapshot (webpod-build snapshot output), when the server has one.
   const bootHdr = await fetch("/fixture/boot/boot.json");

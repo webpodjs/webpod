@@ -43,6 +43,10 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
                                          // -> { type: "snapshot-memory", info }: guest stopped; RAM read
                                          //    from the engine memory + device state + data + workspace
 { type: "memory-snapshot-check", name, meta } // -> { ok, mismatches[] } against the binding keys
+{ type: "prefetch-memory", name }       // -> { type: "memory-prefetched", name, bytes }: reads the RAM
+                                         //    (decompressed) and device state ahead, so the next
+                                         //    restore-memory of name only copies; send it while the
+                                         //    engine starts, before it announces its RAM
 { type: "restore-memory", name, memory, ramOffset, ramSize, meta, fresh?, force? }
                                          // -> { type: "memory-restored", bytes, deviceState } (fills RAM;
                                          //    data/workspace come from init.restore = name)

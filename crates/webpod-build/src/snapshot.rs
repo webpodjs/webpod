@@ -93,38 +93,26 @@ impl Engine {
         })
     }
 
-    /// `<engine>@<build>`: the manifest's `build` id, else a hash of the wasm module.
-    fn id(&self) -> Result<String> {
-        let name = self.manifest["engine"].as_str().unwrap_or("qemu-wasm");
-        let build = match self.manifest["build"].as_str() {
-            Some(b) => b.to_string(),
-            None => {
-                let wasm = self.manifest["wasm"]
+    /// sha256 (hex) of the engine file behind `what`: `"wasm"`, or the `-kernel` / `-initrd` of
+    /// `args` (in the engine's `/pack`), for binding values the manifest does not carry.
+    fn hash(&self, what: &str, args: &[String]) -> Result<String> {
+        let path = if what == "wasm" {
+            self.dir.join(
+                self.manifest["wasm"]
                     .as_str()
-                    .unwrap_or("qemu-system-x86_64.wasm");
-                format!("sha256:{}", &sha256_files(&[&self.dir.join(wasm)])?[..16])
-            }
-        };
-        Ok(format!("{name}@{build}"))
-    }
-
-    /// The manifest's `kernel`, else sha256 of the `-kernel` file followed by the `-initrd` file of
-    /// the engine's arguments.
-    fn kernel(&self, args: &[String]) -> Result<String> {
-        if let Some(k) = self.manifest["kernel"].as_str() {
-            return Ok(k.to_string());
-        }
-        let file = |flag: &str| {
+                    .unwrap_or("qemu-system-x86_64.wasm"),
+            )
+        } else {
             let v = args
                 .iter()
-                .position(|a| a == flag)
+                .position(|a| a == what)
                 .and_then(|i| args.get(i + 1))
-                .ok_or_else(|| format!("engine args: no {flag}"))?;
+                .ok_or_else(|| format!("engine args: no {what}"))?;
             v.strip_prefix("/pack/")
                 .map(|f| self.pack.join(f))
-                .ok_or_else(|| format!("engine args: {flag} {v} is not in /pack"))
+                .ok_or_else(|| format!("engine args: {what} {v} is not in /pack"))?
         };
-        sha256_files(&[&file("-kernel")?, &file("-initrd")?])
+        sha256_files(&[&path])
     }
 
     /// The engine's QEMU arguments for `boot` (a host `boot` message).
@@ -188,43 +176,18 @@ fn extract_pack(loader: &Path, data: &Path, out: &Path) -> Result<()> {
 /// 9p workspace: its device (virtio-9p-webpod-pci) exists only in the wasm build, so pods with a
 /// shared folder do not match these snapshots' layout and boot cold.
 fn device_table(root_size: u64, data_size: u64) -> Value {
+    // As PodHost lays it out (packages/sdk/src/host/controller.ts): console, agent, qmp, then the
+    // FS Worker's disks. No 9p yet: virtio-9p-webpod-pci exists only in the wasm engine, so pods
+    // with a /workspace do not match these snapshots and boot cold (temporary).
     json!([
         { "slot": 0, "class": "console", "id": "console0", "capacity": 65536 },
         { "slot": 1, "class": "agent", "id": "agent0", "name": "org.webpod.agent", "capacity": 65536 },
-        { "slot": 2, "class": "blk", "id": "blk0", "serial": "webpod-root", "sizeBytes": root_size,
+        { "slot": 2, "class": "qmp", "id": "qmp0", "capacity": 65536 },
+        { "slot": 3, "class": "blk", "id": "blk0", "serial": "webpod-root", "sizeBytes": root_size,
           "readOnly": true, "blockSize": 4096, "capacity": 1 << 20 },
-        { "slot": 3, "class": "blk", "id": "blk1", "serial": "webpod-data", "sizeBytes": data_size,
+        { "slot": 4, "class": "blk", "id": "blk1", "serial": "webpod-data", "sizeBytes": data_size,
           "readOnly": false, "blockSize": 4096, "capacity": 1 << 20 },
-        { "slot": 4, "class": "qmp", "id": "qmp0", "capacity": 65536 },
     ])
-}
-
-/// The guest-visible device layout the binding's `devices` hashes: one line per device in
-/// table order, without sizes, ring capacities or the QMP monitor (PodHost computes the same).
-fn device_layout(table: &Value) -> String {
-    let empty = Vec::new();
-    let mut lines = Vec::new();
-    for d in table.as_array().unwrap_or(&empty) {
-        let s = |k: &str| d[k].as_str().unwrap_or_default().to_string();
-        match d["class"].as_str().unwrap_or_default() {
-            "console" => lines.push("console".to_string()),
-            "agent" => lines.push(format!("agent name={}", s("name"))),
-            "blk" => lines.push(format!(
-                "blk serial={} ro={} bs={}",
-                s("serial"),
-                u8::from(d["readOnly"].as_bool() == Some(true)),
-                d["blockSize"].as_u64().unwrap_or(4096)
-            )),
-            "9p" => lines.push(format!("9p tag={}", s("id"))),
-            "net" => lines.push(format!(
-                "net mac={} mtu={}",
-                s("mac"),
-                d["mtu"].as_u64().unwrap_or(65520)
-            )),
-            _ => {}
-        }
-    }
-    lines.join("\n")
 }
 
 /// QEMU option values escape commas by doubling them.
@@ -565,12 +528,6 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
         "devices": table,
     });
     let wasm_args = engine.args(&o.node, &boot_msg)?;
-    let cmdline = wasm_args
-        .iter()
-        .position(|a| a == "-append")
-        .and_then(|i| wasm_args.get(i + 1))
-        .cloned()
-        .unwrap_or_default();
     let m = Machine {
         o,
         engine: &engine,
@@ -682,19 +639,14 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
         Manifest::decode(&fs::read(o.image.join("root.erofs.wpim")).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
     let dev_bytes = fs::read(boot.join("devstate.bin")).map_err(|e| e.to_string())?;
-    let layout = device_layout(&table);
+    let layout = crate::binding::layout(&table);
+    let mut binding = crate::binding::binding(&engine.manifest, &boot_msg, &wasm_args, &|what| {
+        engine.hash(what, &wasm_args)
+    })?;
+    binding.insert("image".into(), root_m.id());
     let header = json!({
         "kind": "boot",
-        "binding": {
-            "engine": engine.id()?,
-            "machine": "pc,tcg,qemu64",
-            "cpus": o.cpus.to_string(),
-            "ram": (o.ram_mib << 20).to_string(),
-            "devices": hex(&Sha256::digest(&layout)),
-            "kernel": engine.kernel(&wasm_args)?,
-            "cmdline": cmdline.replace(' ', "+"),
-            "image": root_m.id(),
-        },
+        "binding": binding,
         "boot": boot_msg,
         "layout": layout,
         "native": qemu_version(&o.qemu),
@@ -717,7 +669,7 @@ mod tests {
     use super::*;
 
     fn wasm_args() -> Vec<String> {
-        // engine buildArgs (41bb831, slots as in device_table) for device_table(8138752, 64 MiB).
+        // engine buildArgs (41bb831 layout, slots as in device_table) for device_table(8138752, 64 MiB).
         [
             "-display", "none", "-nodefaults", "-no-user-config",
             "-object", "memory-backend-ram,id=webpod.ram,size=256M,share=on",
@@ -727,11 +679,11 @@ mod tests {
             "-device", "virtio-serial-pci",
             "-chardev", "webpod,id=wp0,size=65536", "-device", "virtconsole,chardev=wp0",
             "-chardev", "webpod,id=wp1,size=65536", "-device", "virtserialport,chardev=wp1,name=org.webpod.agent",
-            "-drive", "if=none,id=dwp2,format=raw,file.driver=webpod,file.channel=wp2,file.size=8138752,file.ring-size=1048576,readonly=on",
-            "-device", "virtio-blk-pci,drive=dwp2,serial=webpod-root",
-            "-drive", "if=none,id=dwp3,format=raw,file.driver=webpod,file.channel=wp3,file.size=67108864,file.ring-size=1048576,readonly=off,discard=unmap",
-            "-device", "virtio-blk-pci,drive=dwp3,serial=webpod-data",
-            "-chardev", "webpod,id=wp4,size=65536", "-mon", "chardev=wp4,mode=control",
+            "-drive", "if=none,id=dwp3,format=raw,file.driver=webpod,file.channel=wp3,file.size=8138752,file.ring-size=1048576,readonly=on",
+            "-device", "virtio-blk-pci,drive=dwp3,serial=webpod-root",
+            "-drive", "if=none,id=dwp4,format=raw,file.driver=webpod,file.channel=wp4,file.size=67108864,file.ring-size=1048576,readonly=off,discard=unmap",
+            "-device", "virtio-blk-pci,drive=dwp4,serial=webpod-data",
+            "-chardev", "webpod,id=wp2,size=65536", "-mon", "chardev=wp2,mode=control",
         ]
         .map(String::from)
         .to_vec()
@@ -780,22 +732,22 @@ mod tests {
             "-device",
             "virtserialport,chardev=wp1,name=org.webpod.agent",
             "-drive",
-            "if=none,id=dwp2,format=raw,readonly=on,file.driver=file,file.filename=/img/root.erofs",
+            "if=none,id=dwp3,format=raw,readonly=on,file.driver=file,file.filename=/img/root.erofs",
             "-device",
-            "virtio-blk-pci,drive=dwp2,serial=webpod-root",
+            "virtio-blk-pci,drive=dwp3,serial=webpod-root",
             "-drive",
-            "if=none,id=dwp3,format=raw,readonly=off,discard=unmap,file.driver=file,file.filename=/b,,oot/data.img",
+            "if=none,id=dwp4,format=raw,readonly=off,discard=unmap,file.driver=file,file.filename=/b,,oot/data.img",
             "-device",
-            "virtio-blk-pci,drive=dwp3,serial=webpod-data",
+            "virtio-blk-pci,drive=dwp4,serial=webpod-data",
             "-chardev",
-            "socket,id=wp4,path=/w/wp4.sock,server=on,wait=off",
+            "socket,id=wp2,path=/w/wp2.sock,server=on,wait=off",
             "-mon",
-            "chardev=wp4,mode=control",
+            "chardev=wp2,mode=control",
         ];
         assert_eq!(args, want);
         assert_eq!(socks["console"], Path::new("/w/wp0.sock"));
         assert_eq!(socks["agent"], Path::new("/w/wp1.sock"));
-        assert_eq!(socks["qmp"], Path::new("/w/wp4.sock"));
+        assert_eq!(socks["qmp"], Path::new("/w/wp2.sock"));
     }
 
     #[test]
@@ -827,13 +779,13 @@ mod tests {
     #[test]
     fn device_layout_ignores_sizes_and_qmp() {
         assert_eq!(
-            device_layout(&device_table(4096, 1 << 30)),
+            crate::binding::layout(&device_table(4096, 1 << 30)),
             "console\nagent name=org.webpod.agent\nblk serial=webpod-root ro=1 bs=4096\n\
              blk serial=webpod-data ro=0 bs=4096"
         );
         assert_eq!(
-            device_layout(&device_table(4096, 1 << 30)),
-            device_layout(&device_table(8192, 1 << 20))
+            crate::binding::layout(&device_table(4096, 1 << 30)),
+            crate::binding::layout(&device_table(8192, 1 << 20))
         );
     }
 

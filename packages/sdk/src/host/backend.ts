@@ -1,7 +1,7 @@
 import { type AgentBackend, createAgentBackend } from "../agent/backend.js";
 import type { PodBackend, PodConfig, PodFs } from "../types.js";
 import type { ByteChannel } from "./channel.js";
-import { type BlockAttachment, type BootEvent, type EngineWorker, type EngineExit, type EngineManifest, type NetAttachment, PodHost } from "./controller.js";
+import { type BlockAttachment, type BootEvent, type EngineWorker, type EngineExit, type EngineManifest, type NetAttachment, PodHost, type PreparedEngine } from "./controller.js";
 import type { FsEphemeral, FsWorkerAttachment, NetPortSink, SnapshotInfo } from "./devices.js";
 import type { FsEvent } from "../types.js";
 import { WebPodError } from "../errors.js";
@@ -67,6 +67,13 @@ export interface EngineOptions {
    * at most 4 GB (`navigator.deviceMemory`).
    */
   tbSize?: number;
+  /**
+   * Start the engine while the FS Worker opens its volumes: engines with `prepare` compile,
+   * instantiate and start their threads meanwhile. Default true.
+   */
+  prepare?: boolean;
+  /** An engine started ahead with `PodHost.prepare` (e.g. on page load), for this boot. */
+  prepared?: PreparedEngine | Promise<PreparedEngine>;
   /** Milliseconds from channels to the agent's hello (guest boot). Default 120000. */
   bootTimeoutMs?: number;
 }
@@ -141,34 +148,75 @@ async function qmpUntil(host: PodHost, command: string, done: (r: { status?: str
 export async function createEngineBackend(config: PodConfig, options: EngineOptions): Promise<EngineBackend> {
   // The persistent volume name keys the pod CA too, so its fingerprint survives reboots.
   if (options.network || config.persist) options.net?.configure?.(options.network ?? {}, config.persist);
-  const fs = typeof options.fs === "function" ? await options.fs() : options.fs;
+  const tbSize = options.tbSize ?? (constrainedDevice() ? 128 : 256);
+  const prepare = (): Promise<PreparedEngine> | undefined => {
+    if (options.prepare === false) return undefined;
+    const p = PodHost.prepare({ manifestUrl: options.manifestUrl, memoryBytes: config.memoryBytes, tbSize, createWorker: options.createWorker, loadManifest: options.loadManifest });
+    p.catch(() => {}); // reported by the boot that awaits it
+    return p;
+  };
+  // The engine starts while the FS Worker opens (or restores) its volumes.
+  const openFs = async (prepared: Promise<PreparedEngine> | undefined) => {
+    try {
+      return typeof options.fs === "function" ? await options.fs() : options.fs;
+    } catch (e) {
+      void prepared?.then((p) => p.terminate(), () => {});
+      throw e;
+    }
+  };
+  const prepared = options.prepared ? Promise.resolve(options.prepared) : prepare();
+  const fs = await openFs(prepared);
   if (options.snapshot) {
     try {
-      return await bootEngine(config, options, fs, options.snapshot);
+      return await bootEngine(config, options, fs, options.snapshot, prepared, tbSize);
     } catch (e) {
       if (options.snapshotFallback === false || typeof options.fs !== "function") throw e;
       options.onLog?.("warn", `snapshot ${options.snapshot} not resumed (${(e as Error).message}); cold boot`);
-      return bootEngine(config, options, await options.fs(), undefined);
+      const again = prepare();
+      return bootEngine(config, options, await openFs(again), undefined, again, tbSize);
     }
   }
-  return bootEngine(config, options, fs, undefined);
+  return bootEngine(config, options, fs, undefined, prepared, tbSize);
 }
 
-async function bootEngine(config: PodConfig, options: EngineOptions, fsAttachment: FsWorkerAttachment | undefined, snapshot: string | undefined): Promise<EngineBackend> {
+async function bootEngine(
+  config: PodConfig,
+  options: EngineOptions,
+  fsAttachment: FsWorkerAttachment | undefined,
+  snapshot: string | undefined,
+  preparing: Promise<PreparedEngine> | undefined,
+  tbSize: number,
+): Promise<EngineBackend> {
+  let extraBlocks: BlockAttachment[];
+  try {
+    extraBlocks = (typeof options.blocks === "function" ? await options.blocks() : options.blocks) ?? [];
+  } catch (e) {
+    void preparing?.then((p) => p.terminate(), () => {});
+    throw e;
+  }
+  // The FS Worker reads (and decompresses) the snapshot's RAM while the engine boots, so
+  // restore-memory only copies it. Its requests run in order: restore-memory needs no wait for this.
+  const prefetch =
+    snapshot !== undefined && fsAttachment
+      ? fsAttachment.worker.request({ type: "prefetch-memory", name: snapshot }, (m) => m.type === "memory-prefetched" && m.name === snapshot)
+      : undefined;
+  prefetch?.catch(() => {}); // an FS Worker without it (or a missing snapshot) fails restore-memory instead
+  const prepared = preparing ? await preparing : undefined;
   const host = await PodHost.start({
+    prepared,
     incoming: snapshot !== undefined,
     manifestUrl: options.manifestUrl,
     memoryBytes: config.memoryBytes,
     cpus: config.cpus,
     cmdline: options.cmdline,
     net: options.net,
-    blocks: [...(fsAttachment?.blocks ?? []), ...((typeof options.blocks === "function" ? await options.blocks() : options.blocks) ?? [])],
+    blocks: [...(fsAttachment?.blocks ?? []), ...extraBlocks],
     shares: fsAttachment?.shares,
     createWorker: options.createWorker,
     loadManifest: options.loadManifest,
     onLog: options.onLog,
     bootTimeoutMs: options.engineTimeoutMs,
-    tbSize: options.tbSize ?? (constrainedDevice() ? 128 : 256),
+    tbSize,
     pumps: options.pumps,
     createPumpWorker: options.createPumpWorker,
   });
@@ -206,6 +254,7 @@ async function bootEngine(config: PodConfig, options: EngineOptions, fsAttachmen
   })().catch(() => {});
   const cmdline = [host.manifest.defaultCmdline, options.cmdline].filter(Boolean).join(" ");
   if (snapshot !== undefined) {
+    void prefetch?.then((m) => host.mark(`ram prefetched (${Math.round(Number(m.bytes ?? 0) / 1e6)} MB)`), () => {});
     try {
       if (!host.qmp || !fsAttachment) throw new WebPodError("UNSUPPORTED", "engine or FS Worker cannot restore memory snapshots");
       const ramDeadline = visibleDeadline(30000, (note) => new WebPodError("UNSUPPORTED", `engine did not announce guest RAM${note}`));
