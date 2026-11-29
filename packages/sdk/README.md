@@ -30,6 +30,13 @@ dependencies, loadable directly with `<script type="module">`:
 </script>
 ```
 
+## Streams on iOS
+
+iOS Safari (18.6, 26.0) cannot `for await` a `ReadableStream`. The SDK adds async iteration to
+the streams it returns (`stdout`, `stderr`, `console.readable`, `fs.createReadStream`,
+`net.connect` sockets), so `for await (const c of p.stdout)` works everywhere. For any other
+stream use `for await (const c of iterate(stream))` (exported by the SDK).
+
 ## API
 
 ```ts

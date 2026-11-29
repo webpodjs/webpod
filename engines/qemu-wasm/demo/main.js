@@ -1,9 +1,11 @@
 // Boots the QEMU-Wasm engine Worker with the webpod guest and attaches its virtio-console to
 // xterm.js through a pair of webpod rings (docs/abi.md, channel mode; docs/host-engine.md).
 // Query parameters: mem=512M, smp=1 (>1 enables MTTCG), agent=1 (add the org.webpod.agent port and
-// count the bytes the guest agent sends; see docs/agent-protocol.md).
+// count the bytes the guest agent sends; see docs/agent-protocol.md), disk=64M (attach an in-memory
+// virtio-blk disk with serial webpod-data, served by blk-mem.js).
 import "https://unpkg.com/xterm@5.3.0/lib/xterm.js";
 import { RingConsumer, RingProducer, waitForMessage } from "./abi/index.js";
+import { MemoryDisk, serveBlock } from "./blk-mem.js";
 
 const params = new URLSearchParams(location.search);
 const status = document.getElementById("status");
@@ -12,6 +14,15 @@ const state = (window.__webpod = {
   t0, channelsMs: null, readyMs: null, shellMs: null, error: null, agentBytes: 0, agentFirstMs: null,
 });
 const withAgent = params.get("agent") === "1";
+const diskSize = parseSize(params.get("disk"));
+const disk = diskSize ? (window.__disk = new MemoryDisk(diskSize)) : null;
+
+function parseSize(v) {
+  if (!v) return 0;
+  const m = /^(\d+)([KMG]?)$/i.exec(v);
+  if (!m) throw new Error("bad size " + v);
+  return Number(m[1]) * { "": 1, K: 1 << 10, M: 1 << 20, G: 1 << 30 }[m[2].toUpperCase()];
+}
 const fail = (msg) => {
   state.error = msg;
   status.textContent = "failed: " + msg;
@@ -49,6 +60,11 @@ engine.onmessage = ({ data: m }) => {
     attachConsole(new RingConsumer(m.memory, con.fromEngine), new RingProducer(m.memory, con.toEngine));
     const agent = m.devices.find((d) => d.class === "agent");
     if (agent) countAgentBytes(new RingConsumer(m.memory, agent.fromEngine));
+    const blk = m.devices.find((d) => d.class === "blk");
+    if (blk && disk) {
+      serveBlock(disk, new RingConsumer(m.memory, blk.fromEngine), new RingProducer(m.memory, blk.toEngine),
+        (e) => fail("disk: " + e));
+    }
   } else if (m.type === "started") {
     status.textContent = "booting…";
   } else if (m.type === "exit") {
@@ -65,6 +81,9 @@ engine.postMessage({
     { slot: 0, class: "console", id: "console", capacity: 64 * 1024 },
     ...(withAgent
       ? [{ slot: 1, class: "agent", id: "agent", name: "org.webpod.agent", capacity: 64 * 1024 }]
+      : []),
+    ...(disk
+      ? [{ slot: 2, class: "blk", id: "data", serial: "webpod-data", sizeBytes: diskSize, readOnly: false }]
       : []),
   ],
   assets,
