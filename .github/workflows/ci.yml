@@ -14,6 +14,8 @@ jobs:
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown, x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2
+      # mkfs.erofs / fsck.erofs / dump.erofs for the webpod-build end-to-end test.
+      - run: sudo apt-get update && sudo apt-get install -y erofs-utils
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace

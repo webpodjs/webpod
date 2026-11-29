@@ -1,0 +1,306 @@
+//! `webpod-build build`: OCI image -> EROFS root disk + chunk manifest + image config.
+
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use webpod_fs::image::{Manifest, hash_chunk};
+
+use crate::flatten::{Extra, ExtraKind, flatten};
+use crate::oci::{self, Image, Platform, Result};
+
+pub enum Source {
+    Layout(PathBuf),
+    DockerArchive(PathBuf),
+    Registry(String),
+}
+
+impl Source {
+    /// `oci:DIR`, `docker-archive:FILE`, an existing directory / file, or a registry reference.
+    pub fn parse(s: &str) -> Self {
+        if let Some(p) = s.strip_prefix("oci:") {
+            return Source::Layout(p.into());
+        }
+        if let Some(p) = s.strip_prefix("docker-archive:") {
+            return Source::DockerArchive(p.into());
+        }
+        let p = Path::new(s);
+        if p.is_dir() {
+            Source::Layout(p.into())
+        } else if p.is_file() {
+            Source::DockerArchive(p.into())
+        } else {
+            Source::Registry(s.into())
+        }
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Source::Layout(p) => format!("oci:{}", p.display()),
+            Source::DockerArchive(p) => format!("docker-archive:{}", p.display()),
+            Source::Registry(r) => r.clone(),
+        }
+    }
+}
+
+pub struct BuildOptions {
+    pub source: Source,
+    pub out: PathBuf,
+    pub platform: Platform,
+    pub creds: Option<(String, String)>,
+    pub chunk_size: u32,
+    /// mkfs.erofs compressor (`lz4`, `lz4hc`, ...); none by default.
+    pub compress: Option<String>,
+    pub mkfs: String,
+    pub keep_tar: bool,
+    pub cache: PathBuf,
+}
+
+/// Unix time of an RFC 3339 timestamp (`2024-01-26T23:44:41.23Z`), seconds, UTC offsets honoured.
+pub fn parse_rfc3339(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    let num = |r: std::ops::Range<usize>| -> Option<i64> { s.get(r)?.parse().ok() };
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ') {
+        return None;
+    }
+    let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let (hh, mm, ss) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    let mut rest = &s[19..];
+    if let Some(r) = rest.strip_prefix('.') {
+        rest = r.trim_start_matches(|c: char| c.is_ascii_digit());
+    }
+    let offset = match rest {
+        "Z" | "z" => 0,
+        o if o.len() == 6 && (o.starts_with('+') || o.starts_with('-')) => {
+            let v = o[1..3].parse::<i64>().ok()? * 3600 + o[4..6].parse::<i64>().ok()? * 60;
+            if o.starts_with('-') { -v } else { v }
+        }
+        _ => return None,
+    };
+    // Days from civil (Howard Hinnant).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hh * 3600 + mm * 60 + ss - offset)
+}
+
+/// `/etc/webpod/image.json` (docs/agent-protocol.md, "Image defaults").
+pub fn image_json(config: &Value) -> Value {
+    let c = &config["config"];
+    let strings = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut o = json!({ "env": strings(&c["Env"]) });
+    for (key, src) in [("workingDir", "WorkingDir"), ("user", "User")] {
+        if let Some(v) = c[src].as_str().filter(|v| !v.is_empty()) {
+            o[key] = json!(v);
+        }
+    }
+    for (key, src) in [("entrypoint", "Entrypoint"), ("cmd", "Cmd")] {
+        if c[src].is_array() {
+            o[key] = json!(strings(&c[src]));
+        }
+    }
+    o
+}
+
+fn uuid_from(digest: &str) -> String {
+    let h = Sha256::digest(digest.as_bytes());
+    let x: String = h[..16].iter().map(|b| format!("{b:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &x[0..8],
+        &x[8..12],
+        &x[12..16],
+        &x[16..20],
+        &x[20..32]
+    )
+}
+
+fn extras(image_json: &[u8]) -> Vec<Extra> {
+    let dir = |p: &str| Extra {
+        path: p.as_bytes().to_vec(),
+        kind: ExtraKind::Dir,
+        mode: 0o755,
+    };
+    vec![
+        dir(".webpod"),
+        dir("etc"),
+        dir("etc/webpod"),
+        Extra {
+            path: b"etc/webpod/image.json".to_vec(),
+            kind: ExtraKind::File(image_json.to_vec()),
+            mode: 0o644,
+        },
+        dir("usr"),
+        dir("usr/local"),
+        dir("usr/local/share"),
+        dir("usr/local/share/ca-certificates"),
+    ]
+}
+
+/// "mkfs.erofs 1.7.1" from the tool's own output.
+fn mkfs_version(output: &[u8]) -> String {
+    String::from_utf8_lossy(output)
+        .lines()
+        .find(|l| l.starts_with("mkfs.erofs"))
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+fn write_manifest(image: &Path, chunk_size: u32) -> Result<Manifest> {
+    let err = |e: io::Error| format!("{}: {e}", image.display());
+    let data = fs::read(image).map_err(err)?;
+    let mut m = Manifest::new(chunk_size, data.len() as u64).map_err(|e| e.to_string())?;
+    for i in 0..m.chunk_count() {
+        let start = i * chunk_size as usize;
+        m.set(i, hash_chunk(&data[start..start + m.chunk_len(i)]));
+    }
+    let out = PathBuf::from(format!("{}.wpim", image.display()));
+    fs::write(&out, m.encode()).map_err(|e| format!("{}: {e}", out.display()))?;
+    Ok(m)
+}
+
+fn err(p: &Path) -> impl FnOnce(io::Error) -> String + '_ {
+    move |e| format!("{}: {e}", p.display())
+}
+
+/// Runs the whole build; returns the `build.json` summary.
+pub fn build(o: &BuildOptions) -> Result<Value> {
+    fs::create_dir_all(&o.out).map_err(err(&o.out))?;
+    let image: Image = match &o.source {
+        Source::Layout(p) => oci::from_layout(p, &o.platform)?,
+        Source::DockerArchive(p) => {
+            oci::from_docker_archive(p, &o.out.join(".docker-archive"), &o.platform)?
+        }
+        Source::Registry(r) => oci::from_registry(r, &o.cache, &o.platform, o.creds.clone())?,
+    };
+    let cfg = image_json(&image.config);
+    let cfg_bytes = serde_json::to_vec_pretty(&cfg).map_err(|e| e.to_string())?;
+    fs::write(o.out.join("image.json"), &cfg_bytes).map_err(err(&o.out))?;
+
+    let tar_path = o.out.join("root.tar");
+    let tar_file = BufWriter::new(File::create(&tar_path).map_err(err(&tar_path))?);
+    let layers = image.layers.clone();
+    let mut open = |i: usize| oci::open_layer(&layers[i]);
+    let (w, stats) = flatten(layers.len(), &mut open, &extras(&cfg_bytes), tar_file)
+        .map_err(|e| format!("flatten: {e}"))?;
+    w.into_inner()
+        .map_err(|e| e.into_error().to_string())?
+        .sync_all()
+        .map_err(err(&tar_path))?;
+    let _ = fs::remove_dir_all(o.out.join(".docker-archive"));
+
+    let epoch = std::env::var("SOURCE_DATE_EPOCH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .or_else(|| image.config["created"].as_str().and_then(parse_rfc3339))
+        .unwrap_or(0)
+        .max(0);
+    let uuid = uuid_from(&image.config_digest);
+    let erofs = o.out.join("root.erofs");
+    let _ = fs::remove_file(&erofs);
+    let mut cmd = Command::new(&o.mkfs);
+    // SOURCE_DATE_EPOCH (not -T): fixes the build time and clamps only newer mtimes, so files
+    // keep their own timestamps and the output stays reproducible.
+    cmd.env("SOURCE_DATE_EPOCH", epoch.to_string())
+        .arg(format!("-U{uuid}"))
+        .arg("--tar=f")
+        .arg("-Enoinline_data");
+    if let Some(z) = &o.compress {
+        cmd.arg(format!("-z{z}"));
+    }
+    cmd.arg(&erofs).arg(&tar_path);
+    let res = cmd
+        .output()
+        .map_err(|e| format!("{}: {e} (install erofs-utils >= 1.7)", o.mkfs))?;
+    if !res.status.success() {
+        return Err(format!(
+            "mkfs.erofs failed: {}",
+            String::from_utf8_lossy(&res.stderr).trim()
+        ));
+    }
+    // Whole 4 KiB blocks, so the disk size is a multiple of any sane block size.
+    let f = fs::OpenOptions::new()
+        .write(true)
+        .open(&erofs)
+        .map_err(err(&erofs))?;
+    let len = f.metadata().map_err(err(&erofs))?.len();
+    f.set_len(len.div_ceil(4096) * 4096).map_err(err(&erofs))?;
+    drop(f);
+    let manifest = write_manifest(&erofs, o.chunk_size)?;
+    if !o.keep_tar {
+        fs::remove_file(&tar_path).map_err(err(&tar_path))?;
+    }
+
+    let summary = json!({
+        "source": o.source.describe(),
+        "configDigest": image.config_digest,
+        "platform": format!("{}/{}", o.platform.os, o.platform.arch),
+        "layers": image.layers.len(),
+        "entries": stats.entries,
+        "whiteouts": stats.whiteouts,
+        "droppedLinks": stats.dropped_links,
+        "epoch": epoch,
+        "uuid": uuid,
+        "rootSize": manifest.image_size(),
+        "chunkSize": manifest.chunk_size(),
+        "uniqueBytes": manifest.unique_bytes(),
+        "compress": o.compress,
+        "mkfs": mkfs_version(&[res.stdout.as_slice(), res.stderr.as_slice()].concat()),
+        "webpodBuild": env!("CARGO_PKG_VERSION"),
+    });
+    let mut f = File::create(o.out.join("build.json")).map_err(err(&o.out))?;
+    f.write_all(&serde_json::to_vec_pretty(&summary).map_err(|e| e.to_string())?)
+        .map_err(err(&o.out))?;
+    Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfc3339() {
+        assert_eq!(parse_rfc3339("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            parse_rfc3339("2024-01-26T23:44:41.234567Z"),
+            Some(1_706_312_681)
+        );
+        assert_eq!(
+            parse_rfc3339("2024-01-27T00:44:41+01:00"),
+            Some(1_706_312_681)
+        );
+        assert_eq!(parse_rfc3339("2000-02-29T12:00:00Z"), Some(951_825_600));
+        assert_eq!(parse_rfc3339("yesterday"), None);
+    }
+
+    #[test]
+    fn image_config_mapping() {
+        let c = json!({"config": {"Env": ["PATH=/usr/bin", "LANG=C"], "WorkingDir": "/app", "User": "", "Cmd": ["node"], "Entrypoint": null}});
+        assert_eq!(
+            image_json(&c),
+            json!({"env": ["PATH=/usr/bin", "LANG=C"], "workingDir": "/app", "cmd": ["node"]})
+        );
+        assert_eq!(image_json(&json!({})), json!({"env": []}));
+    }
+
+    #[test]
+    fn uuid_is_stable() {
+        assert_eq!(uuid_from("sha256:x"), uuid_from("sha256:x"));
+        assert_eq!(uuid_from("sha256:x").len(), 36);
+    }
+}
