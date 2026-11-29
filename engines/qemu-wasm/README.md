@@ -21,7 +21,7 @@ pinned to commit `0ef7b4e2`.
 | `host/qemu-args.js` | QEMU argv for a boot message; shared by the engine Worker and native tools |
 | `host/engine-worker.js` | engine Worker implementing docs/host-engine.md |
 | `tb-regions.js`, `patches/0003-tb-regions.patch`, `test/` | TB regions: several TBs compiled into one wasm function (see "TB regions") |
-| `guest/` | kernel config, initramfs `/init`, guest Dockerfile |
+| `guest/` | kernel config and patches (`guest/patches/`), initramfs `/init`, guest Dockerfile |
 | `demo/` | demo page, static server, Playwright boot test |
 
 ## Build
@@ -43,7 +43,9 @@ Steps:
 1. `cargo build -p webpod-agent --target x86_64-unknown-linux-musl` (static).
 2. `guest/Dockerfile`: Linux 6.6 LTS (tarball pinned by sha256) as an uncompressed, stripped ELF
    `vmlinux` (`guest/linux-x86_64.config`: PVH, MSI, virtio PCI/blk/net/console/rng/9p, initramfs,
-   EROFS, ext4, overlayfs, FUSE/virtio-fs, vsock; notes at the end of the file) and an uncompressed
+   EROFS, ext4, overlayfs, FUSE/virtio-fs, vsock; notes at the end of the file; `guest/patches/*.patch`
+   applied in order: `0001` makes 9p without a cache use an inode again for the same qid, so that
+   inotify works on the shared `/workspace`, docs/design/workspace-fs.md §3) and an uncompressed
    `initramfs.cpio` (2.7 MB) with busybox and `mke2fs`, both static musl builds on
    Alpine, and the stripped `webpod-agent`. Both are
    reproducible (no build time/user/host in the kernel, initramfs mtimes 0 and sorted). See

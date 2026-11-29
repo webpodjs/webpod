@@ -1,0 +1,46 @@
+9p: without a cache, use an inode again for the same qid (webpod)
+
+With cache=none, v9fs_vfs_lookup made a new inode for every lookup, and the
+dentries are deleted once unused: an inotify watch holds the inode it was added
+on, which no later operation used, so it never saw an event (vite, nodemon or
+watchdog on the shared /workspace saw nothing, neither guest nor page changes).
+Look the inode up by qid as the cached modes do, refreshing its attributes from
+the lookup's getattr. Safe with the webpod FS Worker's 9P server: a qid path is
+an inode number it never reuses, and the version is always 0.
+
+--- a/fs/9p/vfs_inode.c
++++ b/fs/9p/vfs_inode.c
+@@ -787,10 +787,14 @@
+ 		inode = NULL;
+ 	else if (IS_ERR(fid))
+ 		inode = ERR_CAST(fid);
+-	else if (v9ses->cache & (CACHE_META|CACHE_LOOSE))
+-		inode = v9fs_get_inode_from_fid(v9ses, fid, dir->i_sb);
+ 	else
+-		inode = v9fs_get_new_inode_from_fid(v9ses, fid, dir->i_sb);
++		/*
++		 * webpod: without a cache too, an inode already in memory for this
++		 * qid is used again, its attributes refreshed (v9fs_qid_iget_dotl).
++		 * inotify watches hold it: with a new inode per lookup they never
++		 * saw an event. The FS Worker's 9P server never reuses a qid path.
++		 */
++		inode = v9fs_get_inode_from_fid(v9ses, fid, dir->i_sb);
+ 	/*
+ 	 * If we had a rename on the server and a parallel lookup
+ 	 * for the new name, then make sure we instantiate with
+--- a/fs/9p/vfs_inode_dotl.c
++++ b/fs/9p/vfs_inode_dotl.c
+@@ -114,8 +114,12 @@
+ 	inode = iget5_locked(sb, i_ino, test, v9fs_set_inode_dotl, st);
+ 	if (!inode)
+ 		return ERR_PTR(-ENOMEM);
+-	if (!(inode->i_state & I_NEW))
++	if (!(inode->i_state & I_NEW)) {
++		/* webpod: used again without a cache: the server's attributes now */
++		if (!(v9ses->cache & (CACHE_META|CACHE_LOOSE)))
++			v9fs_stat2inode_dotl(st, inode, 0);
+ 		return inode;
++	}
+ 	/*
+ 	 * initialize the inode with the stat info
+ 	 * FIXME!! we may need support for stale inodes

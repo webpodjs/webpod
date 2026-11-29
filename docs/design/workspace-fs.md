@@ -67,6 +67,13 @@ OPFS tree would make `mv dir`, `ln` and `chmod` slow or impossible. Proposed ins
 - **guest -> page** (FS-041): the server knows every mutation. It emits `create`, `modify` and
   `delete` events, coalesced per file (a write burst becomes one `modify` at `Tclunk`/`Tfsync` or
   after 50 ms), to the SDK's `pod.fs.watch()`.
+- **guest inotify** on the share: with `cache=none`, Linux 6.6's v9fs made a new inode for every
+  lookup and deletes unused dentries, so an inotify watch sat on an inode no later operation used
+  and never saw an event, not even for the guest's own changes (vite, nodemon, watchdog saw nothing
+  on `/workspace`; only a directory pinned by some process's cwd worked). The guest kernel is
+  patched (`engines/qemu-wasm/guest/patches/0001-9p-reuse-inodes-without-cache.patch`): a lookup
+  uses the inode already in memory for that qid, its attributes refreshed from the lookup's getattr.
+  Safe with this server: a qid path is an inode number it never reuses, and the version is 0.
 - **page -> guest** (FS-040/042): page writes go into the same store (the FS Worker is the only
   writer), so the next guest access sees them (`cache=none`). Watchers need inotify events,
   which a remote change does not produce. The host sends the agent a batch of changed paths and
