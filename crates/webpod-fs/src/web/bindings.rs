@@ -17,7 +17,7 @@ use wasm_bindgen_futures::{JsFuture, future_to_promise};
 
 use super::volume::{AnyChunkCache, DataBackend, DataDevice, OnConflict, PodVolumes, VolumeSpec};
 use super::workspace::{Ephemeral, WebWorkspace, now, open_workspace};
-use super::{HttpRangeFetcher, VolumeLock};
+use super::{ImageFetcher, VolumeLock};
 use crate::blk_server::BlkServer;
 use crate::device::BlockDevice;
 use crate::image::LazyImage;
@@ -478,7 +478,7 @@ impl Fifo {
     }
 }
 
-type RootServer = BlkServer<LazyImage<HttpRangeFetcher, AnyChunkCache>>;
+type RootServer = BlkServer<LazyImage<ImageFetcher, AnyChunkCache>>;
 type DataServer = BlkServer<Tracked<DataDevice>>;
 
 struct BlkInner {
@@ -504,7 +504,8 @@ pub struct BlockVolumes {
 #[wasm_bindgen]
 impl BlockVolumes {
     /// `dataBackend`: `"auto" | "opfs" | "idb" | "memory"`; `onConflict`: `"fail" | "ephemeral"`.
-    /// `manifestUrl` defaults to `imageUrl + ".wpim"` when empty.
+    /// `manifestUrl` defaults to `imageUrl + ".wpim"` when empty. `packedUrl`: the image's
+    /// packed form, read instead of the blob when it is there (null: never).
     pub async fn open(
         pod_id: String,
         image_url: String,
@@ -512,12 +513,14 @@ impl BlockVolumes {
         data_size: f64,
         data_backend: String,
         on_conflict: String,
+        packed_url: Option<String>,
     ) -> Result<BlockVolumes, JsValue> {
         let pod = pod_id.clone();
         let mut spec = VolumeSpec::new(pod_id, image_url, data_size as u64);
         if !manifest_url.is_empty() {
             spec.manifest_url = manifest_url;
         }
+        spec.packed_url = packed_url;
         spec.data_backend = match data_backend.as_str() {
             "opfs" => DataBackend::Opfs,
             "idb" => DataBackend::Idb,
@@ -629,7 +632,9 @@ impl BlockVolumes {
     }
 
     /// Base image download counters (FS-010 / FS-011): resolves to `{fetchedBytes,
-    /// fetchRequests, cacheHits, memoryHits}` (queued behind running requests and prefetches).
+    /// transferredBytes, packed, packFallback?, fetchRequests, cacheHits, memoryHits}` (queued
+    /// behind running requests and prefetches). `fetchedBytes` counts image bytes,
+    /// `transferredBytes` what came over the network (less when reading the packed image).
     #[wasm_bindgen(js_name = rootStats)]
     pub fn root_stats(&self) -> Promise {
         let inner = self.inner.clone();
@@ -638,11 +643,25 @@ impl BlockVolumes {
             let o = Object::new();
             if let Some(srv) = inner.root.borrow_mut().as_mut() {
                 let s = srv.device().stats();
+                let f = srv.device().fetcher();
                 let _ = Reflect::set(
                     &o,
                     &"fetchedBytes".into(),
                     &JsValue::from(s.fetched_bytes as f64),
                 );
+                let _ = Reflect::set(
+                    &o,
+                    &"transferredBytes".into(),
+                    &JsValue::from(f.transferred().unwrap_or(s.fetched_bytes) as f64),
+                );
+                let _ = Reflect::set(
+                    &o,
+                    &"packed".into(),
+                    &JsValue::from(f.transferred().is_some()),
+                );
+                if let Some(why) = f.fallback() {
+                    let _ = Reflect::set(&o, &"packFallback".into(), &JsValue::from_str(why));
+                }
                 let _ = Reflect::set(
                     &o,
                     &"fetchRequests".into(),
@@ -1136,9 +1155,12 @@ impl SnapshotStore {
                         "{url}.wpim does not match boot.json"
                     )));
                 }
-                fetched += import_volume(&mut HttpRangeFetcher::new(url), &m, s.store(), 4 << 20)
+                let packed = json_str(&hdr, &[vol, "packed"]).map(|f| format!("{base_url}{f}"));
+                let mut f = ImageFetcher::new(&url, packed.as_deref(), &m);
+                let raw = import_volume(&mut f, &m, s.store(), 4 << 20)
                     .await
                     .map_err(err_js)?;
+                fetched += f.transferred().unwrap_or(raw);
                 vols.push((vol.to_string(), m));
             }
             let dev_file = json_str(&hdr, &["devstate", "file"])

@@ -17,7 +17,7 @@ mod workspace;
 
 pub use blob_store::{AnyBlobStore, BlobReader, OpfsBlobStore, OpfsWriter};
 pub use chunk_cache::OpfsChunkCache;
-pub use fetch::{HttpRangeFetcher, fetch_bytes};
+pub use fetch::{HttpRangeFetcher, ImageFetcher, fetch_bytes};
 pub use idb::IdbBlockDevice;
 pub use idb_blob_store::IdbBlobStore;
 pub use lock::VolumeLock;

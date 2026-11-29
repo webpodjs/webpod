@@ -26,10 +26,12 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
 { type: "init", podId, imageUrl, manifestUrl?, dataSize, dataBackend?: "auto"|"opfs"|"idb"|"memory",
   onConflict?: "fail"|"ephemeral", workspace?: false | { mountPoint?: "/workspace", uid?, gid?, msize? },
   prefetch?: false | url,   // default <imageUrl>.prefetch.json, fetched in the background if present
+  packedUrl?: false | url,  // default <imageUrl>.wpz: the packed image, read instead of the blob if present
   restore?: name, force? }  // restore a snapshot before serving (refused if taken on another image)
 { type: "attach", serial: "webpod-root"|"webpod-data" | id: "webpod-ws", memory, toEngine, fromEngine }
 { type: "fs-port", port: MessagePort }   // transferred; page PodFs RPC (src/rpc.js)
-{ type: "stats" }                        // -> { type: "stats", root: { fetchedBytes, ... } }
+{ type: "stats" }                        // -> { type: "stats", root: { fetchedBytes, transferredBytes,
+                                         //    packed, packFallback?, fetchRequests, cacheHits, memoryHits } }
 { type: "trace" }                        // -> { type: "trace", manifest, chunks }: boot profile
 { type: "snapshot", name, meta? }        // -> { type: "snapshot", info }: data disk + workspace
 { type: "restore", name, force? }        // -> { type: "restored", info }: only before attach

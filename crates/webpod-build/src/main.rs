@@ -35,7 +35,11 @@ const USAGE: &str = "usage:
       is appended to the engine's kernel command line (default init_on_free=1).
   webpod-build manifest <image> [--chunk-size BYTES] [-o OUT]
       Write the chunk manifest of a block image (default chunk size 262144,
-      default output <image>.wpim) and print download statistics.";
+      default output <image>.wpim) and print download statistics.
+  webpod-build pack <image>
+      Write <image>.wpz, the packed form of an image for transport (its distinct chunks,
+      each deflate-compressed, behind an index), from <image> and <image>.wpim. build and
+      snapshot write it already.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -44,6 +48,7 @@ fn main() -> ExitCode {
         Some("build") => build_cmd(&args[1..]),
         Some("prefetch") => prefetch_cmd(&args[1..]),
         Some("snapshot") => snapshot_cmd(&args[1..]),
+        Some("pack") => pack_cmd(&args[1..]),
         _ => Err(USAGE.to_string()),
     };
     match res {
@@ -152,6 +157,21 @@ fn snapshot_cmd(args: &[String]) -> Result<(), String> {
     println!(
         "{}",
         serde_json::to_string_pretty(&header).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+fn pack_cmd(args: &[String]) -> Result<(), String> {
+    let [image] = args else {
+        return Err(USAGE.into());
+    };
+    let wpim = format!("{image}.wpim");
+    let manifest = Manifest::decode(&std::fs::read(&wpim).map_err(|e| format!("{wpim}: {e}"))?)
+        .map_err(|e| e.to_string())?;
+    let packed = build::write_pack(std::path::Path::new(image), &manifest)?;
+    println!(
+        "{}",
+        serde_json::json!({ "pack": format!("{image}.wpz"), "packedBytes": packed, "uniqueBytes": manifest.unique_bytes() })
     );
     Ok(())
 }

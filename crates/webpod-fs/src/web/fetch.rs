@@ -3,7 +3,7 @@ use wasm_bindgen::{JsCast, JsValue};
 
 use super::js::{await_promise, get, js_err};
 use crate::error::{Error, Result};
-use crate::image::RangeFetcher;
+use crate::image::{Manifest, PackedFetcher, RangeFetcher};
 
 /// Fetches image ranges with HTTP `Range` requests through the global `fetch`.
 ///
@@ -82,6 +82,49 @@ impl RangeFetcher for HttpRangeFetcher {
                     })
             }
             s => Err(Error::Io(format!("{}: HTTP {s}", self.url))),
+        }
+    }
+}
+
+/// Fetches an image's chunks from its packed form (`.wpz`) when one is published, else from the
+/// raw blob. A missing or unusable pack (found on the first read) falls back to the blob.
+pub struct ImageFetcher {
+    packed: Option<PackedFetcher<HttpRangeFetcher>>,
+    raw: HttpRangeFetcher,
+    fallback: Option<String>,
+}
+
+impl ImageFetcher {
+    pub fn new(image_url: &str, packed_url: Option<&str>, manifest: &Manifest) -> Self {
+        Self {
+            packed: packed_url.map(|u| PackedFetcher::new(HttpRangeFetcher::new(u), manifest)),
+            raw: HttpRangeFetcher::new(image_url),
+            fallback: None,
+        }
+    }
+
+    /// Bytes downloaded from the pack (index included), when reading through one.
+    pub fn transferred(&self) -> Option<u64> {
+        self.packed.as_ref().map(PackedFetcher::transferred)
+    }
+
+    /// Why the pack is not used (it was missing or did not match the manifest).
+    pub fn fallback(&self) -> Option<&str> {
+        self.fallback.as_deref()
+    }
+}
+
+impl RangeFetcher for ImageFetcher {
+    async fn fetch(&mut self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        if let Some(p) = &mut self.packed {
+            if let Err(e) = p.load().await {
+                self.fallback = Some(e.to_string());
+                self.packed = None;
+            }
+        }
+        match &mut self.packed {
+            Some(p) => p.fetch(offset, len).await,
+            None => self.raw.fetch(offset, len).await,
         }
     }
 }

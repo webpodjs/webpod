@@ -103,6 +103,8 @@ async function run() {
     await new Promise((res) => setTimeout(res, 50));
   }
   check("prefetch list loaded in the background", st0.fetchedBytes === prefetched, st0);
+  // Through the packed image (root.img.wpz): those two chunks are text and come deflated.
+  check("root read through the packed image", st0.packed === true && st0.transferredBytes > 0 && st0.transferredBytes < st0.fetchedBytes / 4, st0);
 
   // Block devices.
   let c = (await exchange(r.dev(0), [blk(1, 8, 0, 0), blk(2, 0, 8, 4096)])).map(completion);
