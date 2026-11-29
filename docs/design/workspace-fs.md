@@ -112,6 +112,11 @@ OPFS tree would make `mv dir`, `ln` and `chmod` slow or impossible. Proposed ins
     resolve at once: 300 sequential `writeFile`s take 0.8 s instead of 26 s (Chromium); the next
     `exec` then waits for the replays, about 45-65 ms each under TCG (4 9P operations), so ~30 s
     for those 300. Older SDKs send mutating RPCs with `settle: true`, answered after the replays.
+  - Agents with `fs-replay` answer each batch (`FsReplay`, docs/agent-protocol.md) once it is
+    replayed, and skip it while no process in the guest has an inotify mark on that file system:
+    the SDK tells the FS Worker (`{ op: "replayed", args: [seq] }`, the seq its event broadcast
+    reached), which then needs no guest event. Without watchers, the exec after 300 writes waits
+    2.8 s instead of 30 s; with one, every change is replayed as before.
 
 ## 4. SDK and tabs
 
