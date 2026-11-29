@@ -2,8 +2,10 @@
 
 Status: host side implemented (`webpod_abi::blk::decode_request_indirect`, `BlkServer::handle_batch_in`
 with an `EngineMemory`, FS Worker `setEngineMemory` + `indirect: true` in its `volumes` reply, fs-worker
-e2e); engine side and PodHost forwarding (kite) pending. Extends "Block requests (channel
-mode)" of `docs/abi.md` compatibly: nothing changes unless both sides opt in.
+e2e), engine side (`file.indirect` / `file.indirect-min` in `block/webpod.c`) and PodHost forwarding
+(the FS Worker's `indirect` / `indirectMin` go into the blk device spec) implemented. Extends
+"Block requests (channel mode)" of `docs/abi.md` compatibly: nothing changes unless both sides opt
+in.
 
 ## Why
 
