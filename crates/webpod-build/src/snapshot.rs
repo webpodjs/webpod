@@ -63,11 +63,14 @@ struct Engine {
     pack: PathBuf,
 }
 
-/// Prints `buildArgs(boot).args` of the engine module given as argv[1].
+/// Prints `buildArgs(boot).args` of the engine module given as argv[1]. argv is cleared before
+/// the import: qemu-args.js runs its own CLI when argv[1] names it.
 const ARGS_JS: &str = r#"import { pathToFileURL } from "node:url";
 globalThis.self ??= { postMessage() {} };
-const { buildArgs } = await import(pathToFileURL(process.argv[1]).href);
-process.stdout.write(JSON.stringify(buildArgs(JSON.parse(process.argv[2])).args));"#;
+const [, module, boot] = process.argv;
+process.argv.length = 1;
+const { buildArgs } = await import(pathToFileURL(module).href);
+process.stdout.write(JSON.stringify(buildArgs(JSON.parse(boot)).args));"#;
 
 impl Engine {
     fn open(dir: &Path, work: &Path) -> Result<Self> {
@@ -126,11 +129,11 @@ impl Engine {
 
     /// The engine's QEMU arguments for `boot` (a host `boot` message).
     fn args(&self, node: &str, boot: &Value) -> Result<Vec<String>> {
-        let module = ["engine-args.js", "engine-worker.js"]
+        let module = ["qemu-args.js", "engine-args.js", "engine-worker.js"]
             .map(|f| self.dir.join(f))
             .into_iter()
             .find(|p| p.exists())
-            .ok_or("engine: no engine-args.js or engine-worker.js")?;
+            .ok_or("engine: no qemu-args.js, engine-args.js or engine-worker.js")?;
         let out = Command::new(node)
             .args(["--input-type=module", "-e", ARGS_JS])
             .arg(&module)
@@ -181,7 +184,9 @@ fn extract_pack(loader: &Path, data: &Path, out: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The pod's default devices (what PodHost asks for with the FS Worker's volumes) plus QMP.
+/// The pod's default devices (what PodHost asks for with the FS Worker's volumes) plus QMP. No
+/// 9p workspace: its device (virtio-9p-webpod-pci) exists only in the wasm build, so pods with a
+/// shared folder do not match these snapshots' layout and boot cold.
 fn device_table(root_size: u64, data_size: u64) -> Value {
     json!([
         { "slot": 0, "class": "console", "id": "console0", "capacity": 65536 },
@@ -190,8 +195,7 @@ fn device_table(root_size: u64, data_size: u64) -> Value {
           "readOnly": true, "blockSize": 4096, "capacity": 1 << 20 },
         { "slot": 3, "class": "blk", "id": "blk1", "serial": "webpod-data", "sizeBytes": data_size,
           "readOnly": false, "blockSize": 4096, "capacity": 1 << 20 },
-        { "slot": 4, "class": "9p", "id": "webpod-ws", "msize": 65536, "capacity": 4 << 20 },
-        { "slot": 5, "class": "qmp", "id": "qmp0", "capacity": 65536 },
+        { "slot": 4, "class": "qmp", "id": "qmp0", "capacity": 65536 },
     ])
 }
 
@@ -713,7 +717,7 @@ mod tests {
     use super::*;
 
     fn wasm_args() -> Vec<String> {
-        // engine-worker.js buildArgs (41bb831) for device_table(8138752, 64 MiB).
+        // engine buildArgs (41bb831, slots as in device_table) for device_table(8138752, 64 MiB).
         [
             "-display", "none", "-nodefaults", "-no-user-config",
             "-object", "memory-backend-ram,id=webpod.ram,size=256M,share=on",
@@ -727,7 +731,7 @@ mod tests {
             "-device", "virtio-blk-pci,drive=dwp2,serial=webpod-root",
             "-drive", "if=none,id=dwp3,format=raw,file.driver=webpod,file.channel=wp3,file.size=67108864,file.ring-size=1048576,readonly=off,discard=unmap",
             "-device", "virtio-blk-pci,drive=dwp3,serial=webpod-data",
-            "-chardev", "webpod,id=wp5,size=65536", "-mon", "chardev=wp5,mode=control",
+            "-chardev", "webpod,id=wp4,size=65536", "-mon", "chardev=wp4,mode=control",
         ]
         .map(String::from)
         .to_vec()
@@ -784,14 +788,14 @@ mod tests {
             "-device",
             "virtio-blk-pci,drive=dwp3,serial=webpod-data",
             "-chardev",
-            "socket,id=wp5,path=/w/wp5.sock,server=on,wait=off",
+            "socket,id=wp4,path=/w/wp4.sock,server=on,wait=off",
             "-mon",
-            "chardev=wp5,mode=control",
+            "chardev=wp4,mode=control",
         ];
         assert_eq!(args, want);
         assert_eq!(socks["console"], Path::new("/w/wp0.sock"));
         assert_eq!(socks["agent"], Path::new("/w/wp1.sock"));
-        assert_eq!(socks["qmp"], Path::new("/w/wp5.sock"));
+        assert_eq!(socks["qmp"], Path::new("/w/wp4.sock"));
     }
 
     #[test]
@@ -825,7 +829,7 @@ mod tests {
         assert_eq!(
             device_layout(&device_table(4096, 1 << 30)),
             "console\nagent name=org.webpod.agent\nblk serial=webpod-root ro=1 bs=4096\n\
-             blk serial=webpod-data ro=0 bs=4096\n9p tag=webpod-ws"
+             blk serial=webpod-data ro=0 bs=4096"
         );
         assert_eq!(
             device_layout(&device_table(4096, 1 << 30)),
