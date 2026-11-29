@@ -176,6 +176,16 @@ The pod CA (certificate only) comes from the net Worker and becomes the agent's 
 `caCertificate`, so guest tools trust intercepted HTTPS. `getToken` runs in the page; the Worker
 asks for a token per relay connection (docs/relay-protocol.md, "Issuing tokens").
 
+Pods of one page on the same LAN reach each other by name (NET-506):
+
+```ts
+const db = await Pod.boot({ engine: { manifestUrl, net: netWorker(url) }, network: { lan: "dev", hostname: "db" } });
+const app = await Pod.boot({ engine: { manifestUrl, net: netWorker(url) }, network: { lan: { name: "dev", allow: ["db:5432"] }, hostname: "app" } });
+await app.exec("sh", ["-c", "psql -h db..."]); // any protocol; app may only open db:5432
+```
+
+Each member gets a stable /26 in 198.19.0.0/16 from its host name (packages/net-worker README).
+
 ## Snapshots
 
 With an FS Worker (`engine.fs`), `pod.snapshot(name, meta?)` freezes the guest's data file system

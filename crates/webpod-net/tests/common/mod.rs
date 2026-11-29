@@ -170,12 +170,16 @@ pub const GUEST_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 0x02];
 impl Harness {
     /// Guest with no address (use DHCP).
     pub fn new_unconfigured(router: Router) -> Self {
+        Self::unconfigured_with(NetConfig::default(), router)
+    }
+
+    fn unconfigured_with(config: NetConfig, router: Router) -> Self {
         let mut dev = GuestDevice::default();
         let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(GUEST_MAC)));
         cfg.random_seed = 7;
         let iface = Interface::new(cfg, &mut dev, Instant::ZERO);
         Self {
-            stack: NetStack::new(NetConfig::default(), router),
+            stack: NetStack::new(config, router),
             port: QueuePort::default(),
             egress: MockEgress::default(),
             iface,
@@ -188,8 +192,12 @@ impl Harness {
 
     /// Guest statically configured like the DHCP lease.
     pub fn new(router: Router) -> Self {
-        let mut h = Self::new_unconfigured(router);
-        let cfg = NetConfig::default();
+        Self::with_config(NetConfig::default(), router)
+    }
+
+    /// The same with another link configuration (gateway and guest addresses).
+    pub fn with_config(cfg: NetConfig, router: Router) -> Self {
+        let mut h = Self::unconfigured_with(cfg.clone(), router);
         h.iface.update_ip_addrs(|a| {
             a.push(IpCidr::new(IpAddress::Ipv4(cfg.guest_ip), cfg.prefix_len))
                 .unwrap();
@@ -232,6 +240,13 @@ impl Harness {
     }
 
     pub fn connect(&mut self, ip: Ipv4Addr, port: u16) -> SocketHandle {
+        let h = self.connect_start(ip, port);
+        self.run_until(|h2| h2.sockets.get::<tcp::Socket>(h).may_send());
+        h
+    }
+
+    /// Starts a connection without stepping (for tests driving several harnesses).
+    pub fn connect_start(&mut self, ip: Ipv4Addr, port: u16) -> SocketHandle {
         let mut s = tcp::Socket::new(
             tcp::SocketBuffer::new(vec![0; 256 * 1024]),
             tcp::SocketBuffer::new(vec![0; 256 * 1024]),
@@ -243,9 +258,7 @@ impl Harness {
             self.next_port,
         )
         .unwrap();
-        let h = self.sockets.add(s);
-        self.run_until(|h2| h2.sockets.get::<tcp::Socket>(h).may_send());
-        h
+        self.sockets.add(s)
     }
 
     pub fn send(&mut self, h: SocketHandle, data: &[u8]) {
@@ -268,6 +281,15 @@ impl Harness {
             .unwrap();
         }
         out
+    }
+
+    pub fn listen(&mut self, port: u16) -> SocketHandle {
+        let mut s = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; 256 * 1024]),
+            tcp::SocketBuffer::new(vec![0; 256 * 1024]),
+        );
+        s.listen(port).unwrap();
+        self.sockets.add(s)
     }
 
     pub fn udp_bind(&mut self, port: u16) -> SocketHandle {

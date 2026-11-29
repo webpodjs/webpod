@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import { MessageChannel } from "node:worker_threads";
-import { Pod, PodHost, RingConsumer, RingProducer, WebPodError, fsWorker, initRing, netWorker, waitReadable } from "../dist/index.js";
+import { Pod, PodHost, RingConsumer, RingProducer, WebPodError, fsWorker, initRing, lanIndex, netWorker, waitReadable } from "../dist/index.js";
 
 const agentBin = process.env.WEBPOD_AGENT_BIN ?? fileURLToPath(new URL("../../../target/debug/webpod-agent", import.meta.url));
 const skip = existsSync(agentBin) ? false : `agent binary not built: ${agentBin}`;
@@ -278,6 +278,47 @@ test("Pod.boot({ network }) configures the net Worker; relay tokens come from th
   }
 });
 
+test("netWorker: pods on a page LAN get stable links and Worker-to-Worker channels", async () => {
+  const logs = { a: [], b: [] };
+  const rings = () => {
+    const memory = new SharedArrayBuffer(2 * (256 + 4096));
+    initRing(memory, 0, 4096);
+    initRing(memory, 256 + 4096, 4096);
+    return { memory, toEngine: 0, fromEngine: 256 + 4096 };
+  };
+  const wait = async (list, re) => {
+    for (let i = 0; i < 200 && !list.some((l) => re.test(l)); i++) await new Promise((r) => setTimeout(r, 10));
+    return list.find((l) => re.test(l));
+  };
+  const make = (k, network) => netWorker("mock-net-worker.mjs", { createWorker: deviceWorker("mock-net-worker.mjs"), network, onLog: (_l, t) => logs[k].push(t) });
+  const a = make("a", { lan: "dev", hostname: "pod-a" });
+  const b = make("b", { lan: { name: "dev", allow: ["pod-a:8000"] }, hostname: "Pod-B" });
+  const dup = make("a", { lan: "dev", hostname: "pod-a" });
+  try {
+    await a.attach(rings());
+    await b.attach(rings());
+    assert.equal(lanIndex("pod-a"), lanIndex("POD-A"));
+    assert.ok(await wait(logs.a, /^lan \d+ pod-a allow=null$/), logs.a.join("\n"));
+    assert.ok(logs.a.includes("lan " + lanIndex("pod-a") + " pod-a allow=null"));
+    assert.ok(await wait(logs.b, /^lan \d+ pod-b /));
+    assert.ok(logs.b.includes("lan " + lanIndex("pod-b") + ' pod-b allow=["pod-a:8000"]'), logs.b.join("\n"));
+    const pa = await wait(logs.a, /^peer \d+ pod-b /);
+    const pb = await wait(logs.b, /^peer \d+ pod-a /);
+    assert.ok(pa.endsWith(" " + lanIndex("pod-b")) && pb.endsWith(" " + lanIndex("pod-a")), pa + " / " + pb);
+    // Frames go from Worker to Worker.
+    a.worker.post({ type: "send-peer", id: Number(pa.split(" ")[1]), len: 1514 });
+    assert.ok(await wait(logs.b, /^frame from peer 1514$/));
+    await assert.rejects(dup.attach(rings()), (e) => e.code === "EINVAL" && /already on LAN dev/.test(e.message));
+    await b.detach();
+    assert.ok(await wait(logs.a, /^peer-gone \d+$/));
+    assert.ok(logs.a.includes("peer-gone " + pa.split(" ")[1]), logs.a.join("\n"));
+  } finally {
+    await a.detach();
+    await b.detach();
+    await dup.detach();
+  }
+});
+
 test("netWorker: the CA certificate comes from the attached Worker", async () => {
   const pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
   const net = netWorker("mock-net-worker.mjs", { createWorker: deviceWorker("mock-net-worker.mjs", { pem }) });
@@ -357,6 +398,25 @@ test("engine skipping unsupported devices: their Workers are released, boot cont
     assert.equal((await pod.exec("echo", ["ok"])).stdout, "ok\n");
   } finally {
     await pod.dispose();
+  }
+});
+
+test("a net Worker stopped by a failed warm resume is restarted for the cold boot", { skip }, async () => {
+  const snapDir = (await import("node:fs")).mkdtempSync("/tmp/webpod-net-reattach-");
+  let created = 0;
+  const make = deviceWorker("mock-net-worker.mjs");
+  const net = netWorker("mock-net-worker.mjs", { createWorker: (u) => (created++, make(u)) });
+  const fs = () => fsWorker("mock-fs-worker.mjs", { podId: "p7" }, { createWorker: deviceWorker("mock-fs-worker.mjs", { snapDir }) });
+  // No such snapshot: the resume fails after the NIC was attached, then the Pod cold boots.
+  const pod = await Pod.boot({ engine: engine({ fs, net, snapshot: "missing" }) });
+  try {
+    assert.equal(pod.backend.bootedFrom, "cold");
+    assert.equal(created, 2);
+    assert.ok(pod.backend.host.devices.some((d) => d.class === "net"));
+    assert.equal((await pod.exec("echo", ["net ok"])).stdout, "net ok\n");
+  } finally {
+    await pod.dispose();
+    (await import("node:fs")).rmSync(snapDir, { recursive: true, force: true });
   }
 });
 

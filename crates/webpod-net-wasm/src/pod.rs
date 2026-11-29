@@ -1,5 +1,7 @@
 use std::collections::VecDeque;
 
+use std::net::Ipv4Addr;
+
 use js_sys::{Array, Function, Reflect, Uint8Array};
 use wasm_bindgen::prelude::*;
 use web_sys::MessagePort;
@@ -49,6 +51,17 @@ fn route(via: &str, cors: &Option<String>) -> Result<Route, JsValue> {
     })
 }
 
+/// Link of the pod with LAN index `index` (0..1024): 198.19.0.0/16 cut into /26s (the upper half
+/// of the benchmarking range, which no real network uses; fake IPs take the lower half), gateway
+/// .1, guest .2. The SDK derives the index from the pod's host name, so addresses stay put across
+/// reboots and snapshot restores.
+const LAN_PREFIX: u8 = 26;
+
+fn lan_link(index: u32) -> (Ipv4Addr, Ipv4Addr) {
+    let net = u32::from(Ipv4Addr::new(198, 19, 0, 0)) | ((index & 0x3ff) << 6);
+    (Ipv4Addr::from(net | 1), Ipv4Addr::from(net | 2))
+}
+
 fn protocol(p: &str) -> Result<Protocol, JsValue> {
     Ok(match p {
         "http" => Protocol::Http,
@@ -92,6 +105,21 @@ impl NetPod {
             config.mtu = mtu as usize;
         }
         let none = get_str(&network, "mode").as_deref() == Some("none");
+        // Page LAN (NET-506): { index, hostname, allow? } from the SDK.
+        let lan = get(&network, "lan");
+        let lan_allow = get(&lan, "allow");
+        let lan_allow: Option<Vec<String>> = Array::is_array(&lan_allow).then(|| {
+            Array::from(&lan_allow)
+                .iter()
+                .filter_map(|v| v.as_string())
+                .collect()
+        });
+        if let Some(index) = get(&lan, "index").as_f64() {
+            let (gateway, guest) = lan_link(index as u32);
+            config.gateway_ip = gateway;
+            config.guest_ip = guest;
+            config.prefix_len = LAN_PREFIX;
+        }
 
         let cors = get(&network, "corsProxy");
         let cors_url = get_str(&cors, "url").or_else(|| cors.as_string());
@@ -165,6 +193,7 @@ impl NetPod {
 
         let mut stack = NetStack::new(config, router);
         stack.set_tls_interceptor(Some(tls));
+        stack.set_lan_allow(lan_allow.as_deref());
         Ok(NetPod {
             stack,
             egress: WebEgress::new(egress_cfg),
@@ -211,7 +240,7 @@ impl NetPod {
             .poll(now_ms as u64, &mut self.frames, &mut self.egress);
         self.bridge.process(&mut self.stack);
         self.egress.refresh(&self.stack);
-        had_rx || applied > 0 || !self.frames.tx.is_empty()
+        had_rx || applied > 0 || !self.frames.tx.is_empty() || self.stack.has_forwarded()
     }
 
     /// Frames for the guest produced by the last polls.
@@ -233,5 +262,29 @@ impl NetPod {
     /// A page connection (preview, pod.fetch, pod.net.connect).
     pub fn open_inbound(&mut self, port: MessagePort) {
         self.bridge.open(port);
+    }
+
+    /// Another pod on the page LAN: its guest is `hostname` at its LAN index's address.
+    pub fn add_peer(&mut self, id: u32, hostname: String, index: u32) {
+        let (_, guest) = lan_link(index);
+        self.stack.add_peer(id, &hostname, guest, LAN_PREFIX);
+    }
+
+    pub fn remove_peer(&mut self, id: u32) {
+        self.stack.remove_peer(id);
+    }
+
+    /// Guest frames for peers: `[[peerId, Uint8Array], ...]`, to post to their Workers.
+    pub fn take_forwarded(&mut self) -> Array {
+        let out = Array::new();
+        for (id, f) in self.stack.take_forwarded() {
+            out.push(&Array::of2(&id.into(), &Uint8Array::from(&f[..])));
+        }
+        out
+    }
+
+    /// A frame a peer forwarded for this guest.
+    pub fn push_forwarded(&mut self, frame: &[u8]) -> bool {
+        self.stack.deliver_forwarded(frame)
     }
 }

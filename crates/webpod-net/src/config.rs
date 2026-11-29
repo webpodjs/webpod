@@ -52,7 +52,7 @@ impl Default for NetConfig {
             prefix_len: 24,
             guest_ip: Ipv4Addr::new(192, 168, 127, 2),
             fake_ip_net: Ipv4Addr::new(198, 18, 0, 0),
-            fake_ip_prefix_len: 15,
+            fake_ip_prefix_len: 16,
             mtu: 1500,
             lease_secs: 86400,
             dns_ttl: 300,
