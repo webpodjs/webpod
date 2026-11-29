@@ -30,3 +30,18 @@ jobs:
       - run: npm install
       - run: npm run build
       - run: npm test
+
+  sdk-agent:
+    # SDK <-> real webpod-agent round trips (packages/sdk/test/agent.test.js).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: cargo build -p webpod-agent
+      - run: npm install
+      - run: npm run build
+      - run: npm test

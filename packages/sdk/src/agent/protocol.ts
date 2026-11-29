@@ -5,6 +5,37 @@ export const PROTOCOL_VERSION = 1;
 export const MAX_FRAME = 1 << 20;
 export const MAX_CHUNK = 64 * 1024;
 export const DEFAULT_WINDOW = 256 * 1024;
+export const MAX_FS_CHUNK = 512 * 1024;
+
+/** 1 file, 2 dir, 3 symlink, 4 other. */
+export type FileTypeId = 1 | 2 | 3 | 4;
+
+export type FsOp =
+  | { op: "stat"; path: string; follow: boolean }
+  | { op: "readdir"; path: string }
+  | { op: "mkdir"; path: string; mode: number; recursive: boolean }
+  | { op: "remove"; path: string; recursive: boolean }
+  | { op: "rename"; from: string; to: string }
+  | { op: "chmod"; path: string; mode: number }
+  | { op: "symlink"; target: string; path: string }
+  | { op: "readlink"; path: string }
+  | { op: "read"; path: string; offset: number; len: number }
+  | { op: "write"; path: string; offset: number; data: Uint8Array; create: boolean; truncate: boolean; mode: number }
+  | { op: "watch"; watch: number; path: string; recursive: boolean }
+  | { op: "unwatch"; watch: number };
+
+export type FsReply =
+  | { kind: "unit" }
+  | { kind: "stat"; fileType: FileTypeId; mode: number; size: number; mtimeMs: number }
+  | { kind: "entries"; entries: { name: string; fileType: FileTypeId }[] }
+  | { kind: "path"; path: string }
+  | { kind: "data"; data: Uint8Array };
+
+/** 1 create, 2 modify, 3 delete, 4 overflow. */
+export interface FsEventMsg {
+  kind: 1 | 2 | 3 | 4;
+  path: string;
+}
 
 export type OutputStreamId = 1 | 2;
 export interface PtySizeMsg {
@@ -27,7 +58,8 @@ export type HostMsg =
   | { type: "closeStdin"; id: number }
   | { type: "signal"; id: number; signal: number }
   | { type: "resize"; id: number; size: PtySizeMsg }
-  | { type: "outputAck"; id: number; stream: OutputStreamId; bytes: number };
+  | { type: "outputAck"; id: number; stream: OutputStreamId; bytes: number }
+  | { type: "fs"; req: number; op: FsOp };
 
 export type GuestMsg =
   | { type: "hello"; version: number; agent: string }
@@ -36,7 +68,10 @@ export type GuestMsg =
   | { type: "output"; id: number; stream: OutputStreamId; data: Uint8Array }
   | { type: "stdinAck"; id: number; bytes: number }
   | { type: "exited"; id: number; code: number | null; signal: number | null }
-  | { type: "error"; message: string };
+  | { type: "error"; message: string }
+  | { type: "fsResult"; req: number; ok: FsReply }
+  | { type: "fsResult"; req: number; errno: number; message: string }
+  | { type: "fsEvents"; watch: number; events: FsEventMsg[] };
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -72,6 +107,13 @@ class Writer {
     const at = this.#reserve(4);
     this.#view.setUint32(at, v, true);
     return this;
+  }
+  u64(v: number): this {
+    if (!Number.isSafeInteger(v) || v < 0) throw new RangeError(`invalid u64: ${v}`);
+    return this.u32(v % 2 ** 32).u32(Math.floor(v / 2 ** 32));
+  }
+  bool(v: boolean): this {
+    return this.u8(v ? 1 : 0);
   }
   bytes(v: Uint8Array): this {
     this.u32(v.length);
@@ -119,8 +161,53 @@ export function encodeHostMsg(msg: HostMsg): Uint8Array {
     case "outputAck":
       w.u8(0x07).u32(msg.id).u8(msg.stream).u32(msg.bytes);
       break;
+    case "fs":
+      w.u8(0x08).u32(msg.req);
+      encodeFsOp(w, msg.op);
+      break;
   }
   return w.frame();
+}
+
+function encodeFsOp(w: Writer, op: FsOp): void {
+  switch (op.op) {
+    case "stat":
+      w.u8(0).str(op.path).bool(op.follow);
+      break;
+    case "readdir":
+      w.u8(1).str(op.path);
+      break;
+    case "mkdir":
+      w.u8(2).str(op.path).u32(op.mode).bool(op.recursive);
+      break;
+    case "remove":
+      w.u8(3).str(op.path).bool(op.recursive);
+      break;
+    case "rename":
+      w.u8(4).str(op.from).str(op.to);
+      break;
+    case "chmod":
+      w.u8(5).str(op.path).u32(op.mode);
+      break;
+    case "symlink":
+      w.u8(6).str(op.target).str(op.path);
+      break;
+    case "readlink":
+      w.u8(7).str(op.path);
+      break;
+    case "read":
+      w.u8(8).str(op.path).u64(op.offset).u32(op.len);
+      break;
+    case "write":
+      w.u8(9).str(op.path).u64(op.offset).bytes(op.data).bool(op.create).bool(op.truncate).u32(op.mode);
+      break;
+    case "watch":
+      w.u8(10).u32(op.watch).str(op.path).bool(op.recursive);
+      break;
+    case "unwatch":
+      w.u8(11).u32(op.watch);
+      break;
+  }
 }
 
 export class ProtocolError extends Error {
@@ -166,6 +253,24 @@ class Reader {
       throw new ProtocolError("invalid UTF-8 string");
     }
   }
+  u64(): number {
+    const lo = this.u32();
+    const hi = this.u32();
+    return hi * 2 ** 32 + lo;
+  }
+  i64(): number {
+    return Number(this.#view.getBigInt64(this.#take(8), true));
+  }
+  len(): number {
+    const n = this.u32();
+    if (n > (this.body.length - this.#pos) / 4) throw new ProtocolError("truncated message");
+    return n;
+  }
+  fileType(): FileTypeId {
+    const t = this.u8();
+    if (t < 1 || t > 4) throw new ProtocolError("invalid file type");
+    return t as FileTypeId;
+  }
   stream(): OutputStreamId {
     const s = this.u8();
     if (s !== 1 && s !== 2) throw new ProtocolError("invalid output stream");
@@ -200,6 +305,41 @@ export function decodeGuestMsg(body: Uint8Array): GuestMsg {
     }
     case 0x87:
       return r.finish({ type: "error", message: r.str() });
+    case 0x88: {
+      const req = r.u32();
+      const kind = r.u8();
+      switch (kind) {
+        case 0:
+          return r.finish({ type: "fsResult", req, errno: r.i32(), message: r.str() });
+        case 1:
+          return r.finish({ type: "fsResult", req, ok: { kind: "unit" } });
+        case 2:
+          return r.finish({
+            type: "fsResult",
+            req,
+            ok: { kind: "stat", fileType: r.fileType(), mode: r.u32(), size: r.u64(), mtimeMs: r.i64() },
+          });
+        case 3: {
+          const entries = Array.from({ length: r.len() }, () => ({ name: r.str(), fileType: r.fileType() }));
+          return r.finish({ type: "fsResult", req, ok: { kind: "entries", entries } });
+        }
+        case 4:
+          return r.finish({ type: "fsResult", req, ok: { kind: "path", path: r.str() } });
+        case 5:
+          return r.finish({ type: "fsResult", req, ok: { kind: "data", data: r.bytes() } });
+        default:
+          throw new ProtocolError("invalid fs result");
+      }
+    }
+    case 0x89: {
+      const watch = r.u32();
+      const events = Array.from({ length: r.len() }, () => {
+        const kind = r.u8();
+        if (kind < 1 || kind > 4) throw new ProtocolError("invalid fs event kind");
+        return { kind: kind as FsEventMsg["kind"], path: r.str() };
+      });
+      return r.finish({ type: "fsEvents", watch, events });
+    }
     default:
       throw new ProtocolError(`unknown message tag 0x${tag.toString(16)}`);
   }

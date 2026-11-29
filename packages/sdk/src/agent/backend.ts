@@ -1,9 +1,14 @@
-import { WebPodError, type WebPodErrorCode } from "../errors.js";
+import { WebPodError } from "../errors.js";
+import { createFsRouter } from "../fs-router.js";
 import { SIGNAL_NUMBERS } from "../types.js";
 import type { BackendProcess, BackendSpawnRequest, ExitStatus, PodBackend, PodFs, PtySize, Signal } from "../types.js";
+import { AgentFs, errnoError } from "./fs.js";
 import {
   DEFAULT_WINDOW,
   FrameDecoder,
+  type FsEventMsg,
+  type FsOp,
+  type FsReply,
   type GuestMsg,
   type HostMsg,
   MAX_CHUNK,
@@ -21,8 +26,11 @@ export interface AgentTransport {
 
 export interface AgentBackendOptions {
   transport: AgentTransport;
-  /** File system for `pod.fs`; the agent protocol has no file operations. */
-  fs?: PodFs;
+  /**
+   * File systems that serve guest subtrees directly (e.g. `{ "/workspace": opfsFs }`); every other
+   * path goes through the agent.
+   */
+  mounts?: Record<string, PodFs>;
   /** Milliseconds to wait for the agent's hello. Default 30000. */
   helloTimeoutMs?: number;
 }
@@ -33,14 +41,6 @@ export interface AgentBackend extends PodBackend {
 }
 
 const SIGNAL_NAMES = new Map<number, Signal>(Object.entries(SIGNAL_NUMBERS).map(([k, v]) => [v, k as Signal]));
-const ERRNO_CODES: Record<number, WebPodErrorCode> = { 2: "ENOENT", 13: "EACCES", 20: "ENOTDIR", 21: "EISDIR" };
-
-function unsupportedFs(): PodFs {
-  const fail = async (): Promise<never> => {
-    throw new WebPodError("UNSUPPORTED", "no file system attached to this agent backend");
-  };
-  return { readFile: fail, writeFile: fail, readdir: fail, mkdir: fail, rm: fail, stat: fail };
-}
 
 class Deferred<T> {
   readonly promise: Promise<T>;
@@ -157,7 +157,7 @@ class AgentProcess implements BackendProcess {
         this.#pid.resolve(msg.pid);
         break;
       case "spawnFailed": {
-        const err = new WebPodError(ERRNO_CODES[msg.errno] ?? "SPAWN_FAILED", msg.message);
+        const err = errnoError(msg.errno, msg.message, "SPAWN_FAILED");
         this.fail(err);
         break;
       }
@@ -201,6 +201,10 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
   const writer = options.transport.writable.getWriter();
   const reader = options.transport.readable.getReader();
   const procs = new Map<number, AgentProcess>();
+  const fsRequests = new Map<number, Deferred<FsReply>>();
+  const watches = new Map<number, (events: FsEventMsg[]) => void>();
+  let nextReq = 1;
+  let nextWatch = 1;
   const decoder = new FrameDecoder();
   let nextId = 1;
   let closed: unknown;
@@ -220,6 +224,9 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
     hello.reject(error);
     for (const p of procs.values()) p.fail(error);
     procs.clear();
+    for (const r of fsRequests.values()) r.reject(error);
+    fsRequests.clear();
+    watches.clear();
   };
 
   const dispatch = (msg: GuestMsg) => {
@@ -229,6 +236,17 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
         return;
       }
       hello.resolve(msg.agent);
+      return;
+    }
+    if (msg.type === "fsResult") {
+      const pending = fsRequests.get(msg.req);
+      fsRequests.delete(msg.req);
+      if ("ok" in msg) pending?.resolve(msg.ok);
+      else pending?.reject(errnoError(msg.errno, msg.message));
+      return;
+    }
+    if (msg.type === "fsEvents") {
+      watches.get(msg.watch)?.(msg.events);
       return;
     }
     if (msg.type === "error") {
@@ -265,9 +283,30 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
   ]).finally(() => clearTimeout(timer));
   await send({ type: "hello", version: PROTOCOL_VERSION });
 
+  const agentFs = new AgentFs({
+    request(op: FsOp): Promise<FsReply> {
+      const req = nextReq++;
+      const pending = new Deferred<FsReply>();
+      fsRequests.set(req, pending);
+      send({ type: "fs", req, op }).catch((e) => {
+        fsRequests.delete(req);
+        pending.reject(e);
+      });
+      return pending.promise;
+    },
+    addWatch(listener) {
+      const watch = nextWatch++;
+      watches.set(watch, listener);
+      return watch;
+    },
+    removeWatch(watch) {
+      watches.delete(watch);
+    },
+  });
+
   return {
     agent,
-    fs: options.fs ?? unsupportedFs(),
+    fs: createFsRouter(agentFs, options.mounts),
     spawn(req: BackendSpawnRequest): BackendProcess {
       const id = nextId++;
       const proc = new AgentProcess(id, send, req.pty !== undefined);

@@ -132,19 +132,30 @@ export class Pod {
   }
 
   #guardFs(fs: PodFs): PodFs {
+    const check = () => this.#check();
     const guard =
       <A extends unknown[], R>(fn: (...args: A) => Promise<R>) =>
       async (...args: A): Promise<R> => {
-        this.#check();
+        check();
         return fn.apply(fs, args);
       };
     return {
       readFile: guard(fs.readFile) as PodFs["readFile"],
+      createReadStream: (path) => {
+        check();
+        return fs.createReadStream(path);
+      },
       writeFile: guard(fs.writeFile),
       readdir: guard(fs.readdir),
       mkdir: guard(fs.mkdir),
       rm: guard(fs.rm),
       stat: guard(fs.stat),
+      lstat: guard(fs.lstat),
+      rename: guard(fs.rename),
+      chmod: guard(fs.chmod),
+      symlink: guard(fs.symlink),
+      readlink: guard(fs.readlink),
+      watch: guard(fs.watch),
     };
   }
 }
