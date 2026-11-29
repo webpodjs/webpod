@@ -31,6 +31,12 @@ function engineStats(memory, offset) {
   }
   // v3: where the main loop is (0 dispatching, 1 acquiring the glib context, 2 in poll, 3 retaking the BQL).
   if (v.getUint32(12, true) >= 3) s += ` mainLoopPhase=${v.getUint32(104, true)} pollTimeoutMs=${v.getInt32(108, true)}`;
+  // v4: the engine Worker's mailbox watchdog (still ticking: the Worker runs, a notification was
+  // lost; frozen: the Worker itself is blocked), main loop sleeps, 9P in flight, JIT modules.
+  if (v.getUint32(12, true) >= 4) {
+    const w = new DataView(memory, offset, 144);
+    s += ` watchdogTicks=${w.getUint32(124, true)} pollSleeps=${w.getBigUint64(128, true)} p9Inflight=${w.getUint32(136, true)} jitLive=${w.getUint32(116, true)} jitFailures=${w.getUint32(120, true)}`;
+  }
   return s;
 }
 

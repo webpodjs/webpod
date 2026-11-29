@@ -322,7 +322,7 @@ export class PodHost {
   p9Inflight(): number | undefined {
     if (this.#statsOffset === undefined) return undefined;
     const v = new DataView(this.memory, this.#statsOffset, 144);
-    return v.getUint32(12, true) >= 4 ? Number(v.getBigUint64(136, true)) : undefined;
+    return v.getUint32(12, true) >= 4 ? v.getUint32(136, true) : undefined;
   }
 
   /** Records a boot milestone. */
