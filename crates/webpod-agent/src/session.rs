@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
@@ -15,6 +16,8 @@ use webpod_agent_proto::{
     SpawnRequest, read_message, write_message,
 };
 
+use crate::ca;
+use crate::fs::{self, Watches};
 use crate::sys;
 
 /// Output credit granted by the host for one stream.
@@ -84,14 +87,16 @@ pub fn run<R: Read, W: Write + Send + 'static>(mut reader: R, writer: W) -> io::
     .ok();
 
     let procs: Procs = Arc::default();
+    let watches = Watches::default();
     let result = loop {
         match read_message::<HostMsg, _>(&mut reader) {
-            Ok(Some(msg)) => handle(msg, &procs, &out),
+            Ok(Some(msg)) => handle(msg, &procs, &watches, &out),
             Ok(None) => break Ok(()),
             Err(e) => break Err(e),
         }
     };
 
+    watches.stop_all();
     for proc in procs.lock().unwrap().values() {
         sys::kill(proc.pid, libc::SIGKILL as u8).ok();
         proc.windows.iter().for_each(Window::close);
@@ -113,7 +118,7 @@ fn write_loop<W: Write>(mut writer: W, rx: Receiver<GuestMsg>) {
     }
 }
 
-fn handle(msg: HostMsg, procs: &Procs, out: &Sender<GuestMsg>) {
+fn handle(msg: HostMsg, procs: &Procs, watches: &Watches, out: &Sender<GuestMsg>) {
     let lookup = |id: u32| {
         let proc = procs.lock().unwrap().get(&id).cloned();
         if proc.is_none() {
@@ -182,6 +187,29 @@ fn handle(msg: HostMsg, procs: &Procs, out: &Sender<GuestMsg>) {
                 proc.window(stream).release(bytes);
             }
         }
+        HostMsg::FsNotify { changes } => {
+            thread::spawn(move || fs::replay(&changes));
+        }
+        HostMsg::InstallCa { req, pem } => {
+            let out = out.clone();
+            thread::spawn(move || {
+                let root = std::env::var_os("WEBPOD_AGENT_SYSROOT").unwrap_or_else(|| "/".into());
+                let report = ca::install(Path::new(&root), &pem);
+                out.send(GuestMsg::CaInstalled {
+                    req,
+                    bundle: report.bundle,
+                    warnings: report.warnings,
+                })
+                .ok();
+            });
+        }
+        HostMsg::Fs { req, op } => {
+            let (out, watches) = (out.clone(), watches.clone());
+            thread::spawn(move || {
+                let result = fs::run(op, &watches, &out);
+                out.send(GuestMsg::FsResult { req, result }).ok();
+            });
+        }
     }
 }
 
@@ -196,6 +224,7 @@ struct Started {
 fn start(req: &SpawnRequest) -> io::Result<Started> {
     let mut cmd = Command::new(&req.command);
     cmd.args(&req.args)
+        .envs(ca::base_env())
         .envs(req.env.iter().map(|(k, v)| (k, v)));
     if let Some(cwd) = &req.cwd {
         cmd.current_dir(cwd);

@@ -1,0 +1,93 @@
+# webpod storage
+
+Status: implemented in `crates/webpod-fs`. Browser parts live in `webpod_fs::web` and
+run in the FS Worker.
+
+## Disks seen by the guest
+
+Each pod gets two virtio-blk disks:
+
+| Disk | virtio-blk serial | Content | Host backend |
+|---|---|---|---|
+| root | `webpod-root` | base image, **EROFS**, read-only | `LazyImage`: HTTP Range + OPFS chunk cache |
+| data | `webpod-data` | **ext4**, read-write, persistent | `OpfsBlockDevice` (IndexedDB fallback) |
+
+Guest init (initramfs) contract:
+
+1. Find the disks by serial (`/dev/disk/by-id/virtio-webpod-root`, `...-webpod-data`), not by
+   probe order.
+2. `mount -t erofs -o ro <root> /lower`.
+3. If `<data>` has no ext4 superblock (fresh pod: the device reads as zeros), run
+   `mkfs.ext4 -q -E nodiscard,lazy_itable_init=1,lazy_journal_init=1 <data>`. The data disk is
+   sparse on the host; untouched blocks cost nothing.
+4. `mount -t ext4 -o noatime,discard <data> /data`; `mkdir -p /data/upper /data/work`.
+5. `mount -t overlay overlay -o lowerdir=/lower,upperdir=/data/upper,workdir=/data/work /newroot`
+   and switch root. Writes anywhere in the root filesystem now persist (FS-001, FS-002) and do
+   not use guest RAM.
+
+`discard` on the data disk lets the host truncate the OPFS file after deletions at its tail.
+WRITE_ZEROES and DISCARD are supported by `BlkServer`.
+
+## Host side
+
+```text
+engine ring ──blk requests──► BlkServer::handle_batch ──► BlockDevice::submit (merging, barriers)
+                                                           ├─ LazyImage (root)
+                                                           └─ DataDevice (data)
+```
+
+- Channel-mode request format: `docs/abi.md`, "Block requests"; codec `webpod_abi::blk`.
+- `BlockDevice::submit` merges contiguous requests into one backend call. On OPFS this matters:
+  each `FileSystemSyncAccessHandle` call costs ~0.5 ms in Chromium (1024 x 4 KiB writes: 494 ms
+  one by one, 14.5 ms merged).
+- `web::PodVolumes::open(&VolumeSpec)` opens both disks for a pod id.
+
+### OPFS layout (per origin)
+
+| Path | Content |
+|---|---|
+| `webpod-pods/<pod_id>/data.img` | data disk, grown lazily |
+| `webpod-chunks/<hh>/<sha256>` | base image chunks, shared by all images and pods |
+
+Without OPFS sync handles (`web::opfs_sync_supported()` false) the data disk goes to IndexedDB
+database `webpod-pod-<pod_id>` (64 KiB sparse chunks) and base image chunks are not cached
+persistently (in-memory LRU only).
+
+### Multiple tabs (FS-050)
+
+`PodVolumes::open` takes the Web Lock `webpod:pod:<pod_id>` (exclusive, `ifAvailable`). If
+another tab or worker holds it, `OnConflict::Fail` returns an error and `OnConflict::Ephemeral`
+opens the pod with an in-memory data disk (`PodVolumes::ephemeral == true`); the SDK should say
+that changes will not be saved. OPFS sync handles are exclusive anyway, so a second writer can
+never corrupt the volume.
+
+### Persistence and quota (FS-005)
+
+`web::persist()` (window only: call it from the page), `web::persisted()`,
+`web::storage_estimate()` -> `(usage, quota)`.
+
+### Export / import
+
+`copy_device(src, dst, chunk)` copies a volume sparsely (all-zero chunks are skipped), e.g. data
+disk -> in-memory image -> blob download, and back into a fresh pod. File-level export (tar,
+FS-004) needs the guest and belongs to the agent.
+
+## Base images
+
+An image is a block image blob plus a manifest (`<blob>.wpim`, format in
+`crates/webpod-fs/src/image/manifest.rs`): a SHA-256 per fixed-size chunk, zero chunks marked.
+Build the manifest with:
+
+```sh
+cargo run -p webpod-build -- manifest rootfs.erofs --chunk-size 262144
+```
+
+Host both files on any static server or CDN with Range support and CORS. A first boot downloads
+only the chunks the guest reads, in runs of up to 4 MiB; each chunk is verified before use and
+cached by hash, so a second boot downloads nothing (FS-010, FS-011) and images that share chunks
+share cache entries.
+
+## Testing
+
+ has browser self-tests for every backend, the lazy image, and pod volumes, plus a
+throughput benchmark. See its README.

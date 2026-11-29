@@ -1,0 +1,97 @@
+name: E2E
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  playwright:
+    name: playwright (${{ matrix.browser }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, firefox, webkit]
+    defaults:
+      run:
+        working-directory: packages/e2e
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+        working-directory: .
+      - run: npm run build -w @webpod/sdk
+        working-directory: .
+      - run: npx playwright install --with-deps ${{ matrix.browser }}
+      - run: npx playwright test --project=${{ matrix.browser }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: probe-${{ matrix.browser }}
+          path: packages/e2e/test-results/probe/
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: report-${{ matrix.browser }}
+          path: |
+            packages/e2e/playwright-report/
+            packages/e2e/test-results/
+
+  # Real Safari and iOS Simulator on a GitHub macOS runner. Informational until
+  # validated on the team's macOS machine.
+  macos:
+    runs-on: macos-15
+    continue-on-error: true
+    defaults:
+      run:
+        working-directory: packages/e2e
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+        working-directory: .
+      - run: npm run build -w @webpod/sdk
+        working-directory: .
+      - name: Playwright WebKit on macOS
+        run: |
+          npx playwright install webkit
+          WEBPOD_PROBE_SUFFIX=-macos npx playwright test --project=webkit
+      - name: Safari (safaridriver)
+        if: always()
+        run: |
+          sudo safaridriver --enable
+          node scripts/macos/safari-probe.mjs --serve --out test-results/probe/safari.json
+      - name: iOS Simulator
+        if: always()
+        timeout-minutes: 15
+        run: sh scripts/macos/ios-sim-probe.sh -t 300 -o test-results/probe/ios-sim.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: probe-macos
+          path: packages/e2e/test-results/probe/
+          if-no-files-found: ignore
+
+  matrix:
+    needs: [playwright, macos]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: probe-*
+          path: probe
+      - run: node packages/e2e/scripts/summarize.mjs probe

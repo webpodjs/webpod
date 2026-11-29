@@ -59,11 +59,30 @@ booting: it registers the worker, reloads once, and resolves `{ isolated, via | 
 
 ## Agent backend
 
-`createAgentBackend({ transport: { readable, writable }, fs? })` speaks the guest agent protocol
+`createAgentBackend({ transport: { readable, writable }, mounts? })` speaks the guest agent protocol
 (docs/agent-protocol.md) over any byte stream, e.g. the `org.webpod.agent` channel webpod-host
 exposes, and returns a `PodBackend` for `Pod.boot({ backend })`. Output is acknowledged only as the
 page reads it, so a slow consumer backpressures the guest process; stdin writes wait for agent
 credit. Spawn failures reject `exit`/`pid` with `ENOENT`, `EACCES`,... or `SPAWN_FAILED`.
+
+Pass `caCertificate` (the Pod CA PEM from webpod-net, never the key) to have the agent append it to
+every guest trust store and CA env var before the backend resolves; `backend.installCa(pem)` does
+the same later and returns `{ bundle, warnings }`.
+
+`pod.fs` then covers the whole guest file system through the agent. `mounts` routes subtrees to
+other `PodFs` implementations (longest prefix wins, paths passed through unchanged), e.g.
+`{ "/workspace": opfsWorkspaceFs }` for the OPFS-backed shared workspace; `createFsRouter(root,
+mounts)` is exported for custom setups. Renames across mounts fail with `EXDEV`.
+
+```ts
+await pod.fs.writeFile("/workspace/big.bin", readableStream); // chunked, any size
+for await (const chunk of pod.fs.createReadStream("/var/log/x")) { /*... */ }
+await pod.fs.lstat("/l"); await pod.fs.symlink("t", "/l"); await pod.fs.readlink("/l");
+await pod.fs.rename("/a", "/b"); await pod.fs.chmod("/b", 0o755);
+const w = await pod.fs.watch("/workspace", (events) => { // [{ type: "create" | "modify" | "delete" | "overflow", path }]
+});
+await w.close();
+```
 
 ## Tests
 

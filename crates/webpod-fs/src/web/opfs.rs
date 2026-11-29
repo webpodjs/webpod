@@ -96,6 +96,43 @@ impl Drop for OpfsBlockDevice {
     }
 }
 
+/// Checks that OPFS sync access handles actually work by writing and reading back a probe file.
+/// Feature detection alone is not enough: WebKit with a temporary profile (and some private
+/// modes) exposes `createSyncAccessHandle` but fails every call with `UnknownError`.
+pub async fn probe_opfs_sync() -> bool {
+    if !super::js::opfs_sync_supported() {
+        return false;
+    }
+    let attempt = async {
+        let file = file_handle(PROBE_PATH, true).await?;
+        let h: FileSystemSyncAccessHandle = await_promise(file.create_sync_access_handle())
+            .await?
+            .unchecked_into();
+        let res = (|| {
+            let o = FileSystemReadWriteOptions::new();
+            o.set_at(0.0);
+            h.write_with_u8_array_and_options(&[0x5a], &o)?;
+            let mut b = [0u8; 1];
+            h.read_with_u8_array_and_options(&mut b, &o)?;
+            h.truncate_with_f64(0.0)?;
+            Ok(b[0] == 0x5a)
+        })()
+        .map_err(js_err);
+        h.close();
+        res
+    };
+    let ok = matches!(attempt.await, Ok(true));
+    if let Ok(root) = storage() {
+        if let Ok(root) = await_promise(root.get_directory()).await {
+            let root: FileSystemDirectoryHandle = root.unchecked_into();
+            let _ = await_promise(root.remove_entry(PROBE_PATH)).await;
+        }
+    }
+    ok
+}
+
+const PROBE_PATH: &str = "webpod-opfs-probe";
+
 async fn file_handle(path: &str, create: bool) -> Result<FileSystemFileHandle> {
     let mut dir: FileSystemDirectoryHandle = await_promise(storage()?.get_directory())
         .await?

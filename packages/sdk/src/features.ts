@@ -9,8 +9,9 @@ export interface Features {
   /** JS Promise Integration (WebAssembly.Suspending / promising). */
   jspi: boolean;
   serviceWorker: boolean;
+  /** OPFS actually works: a probe file can be created (not just API presence). Cached. */
   opfs: boolean;
-  /** `createSyncAccessHandle`, probed in a dedicated worker when called from a window. */
+  /** OPFS SyncAccessHandle round trip works (probed in a dedicated worker). */
   opfsSyncAccessHandle: boolean;
   webLocks: boolean;
   compressionStreams: boolean;
@@ -29,44 +30,88 @@ function validates(bytes: Uint8Array<ArrayBuffer>): boolean {
   }
 }
 
-function hasSyncAccessHandleHere(): boolean {
-  const handle = (globalThis as { FileSystemFileHandle?: { prototype: object } }).FileSystemFileHandle;
-  return !!handle && "createSyncAccessHandle" in handle.prototype;
+interface OpfsProbe {
+  opfs: boolean;
+  syncAccessHandle: boolean;
+}
+
+// Exercises OPFS for real: some browsers (e.g. WebKit with a temporary profile) expose the API but
+// throw on every operation. Runs as a worker script (SyncAccessHandle only exists in workers) or
+// inline when already in a worker.
+async function opfsProbe(): Promise<OpfsProbe> {
+  const result = { opfs: false, syncAccessHandle: false };
+  let root: FileSystemDirectoryHandle | undefined;
+  const name = `.webpod-probe-${Math.random().toString(36).slice(2)}`;
+  try {
+    root = await navigator.storage.getDirectory();
+    const file = await root.getFileHandle(name, { create: true });
+    result.opfs = true;
+    const create = (file as unknown as { createSyncAccessHandle?: () => Promise<SyncHandle> }).createSyncAccessHandle;
+    if (typeof create === "function") {
+      const handle = await create.call(file);
+      try {
+        handle.write(new Uint8Array([42]), { at: 0 });
+        const back = new Uint8Array(1);
+        handle.read(back, { at: 0 });
+        result.syncAccessHandle = back[0] === 42;
+      } finally {
+        handle.close();
+      }
+    }
+  } catch {
+    // Whatever worked before the failure stays reported.
+  } finally {
+    await root?.removeEntry(name).catch(() => {});
+  }
+  return result;
+}
+
+interface SyncHandle {
+  write(data: Uint8Array, options: { at: number }): number;
+  read(data: Uint8Array, options: { at: number }): number;
+  close(): void;
 }
 
 function isWorkerScope(): boolean {
   return typeof (globalThis as { WorkerGlobalScope?: unknown }).WorkerGlobalScope !== "undefined";
 }
 
-// The method only exists in dedicated workers, so window callers ask one.
-async function probeSyncAccessHandle(timeoutMs: number): Promise<boolean> {
-  if (isWorkerScope()) return hasSyncAccessHandleHere();
-  if (typeof Worker === "undefined" || typeof Blob === "undefined" || typeof URL?.createObjectURL !== "function") return false;
-  const src =
-    'postMessage(typeof FileSystemFileHandle!=="undefined"&&"createSyncAccessHandle" in FileSystemFileHandle.prototype)';
+async function probeOpfsInWorker(timeoutMs: number): Promise<OpfsProbe> {
+  const none = { opfs: false, syncAccessHandle: false };
+  if (typeof Worker === "undefined" || typeof Blob === "undefined" || typeof URL?.createObjectURL !== "function") return none;
+  const src = `(${opfsProbe.toString()})().then((r) => postMessage(r), () => postMessage(null));`;
   let url: string | undefined;
   let worker: Worker | undefined;
   try {
     url = URL.createObjectURL(new Blob([src], { type: "text/javascript" }));
     const w = new Worker(url);
     worker = w;
-    return await new Promise<boolean>((resolve) => {
-      const timer = setTimeout(() => resolve(false), timeoutMs);
+    return await new Promise<OpfsProbe>((resolve) => {
+      const timer = setTimeout(() => resolve(none), timeoutMs);
       w.onmessage = (e) => {
         clearTimeout(timer);
-        resolve(e.data === true);
+        resolve(e.data ?? none);
       };
       w.onerror = () => {
         clearTimeout(timer);
-        resolve(false);
+        resolve(none);
       };
     });
   } catch {
-    return false;
+    return none;
   } finally {
     worker?.terminate();
     if (url) URL.revokeObjectURL(url);
   }
+}
+
+let opfsResult: Promise<OpfsProbe> | undefined;
+
+function probeOpfs(timeoutMs: number): Promise<OpfsProbe> {
+  const nav = (typeof navigator === "undefined" ? undefined : navigator) as (Navigator & { storage?: { getDirectory?: unknown } }) | undefined;
+  if (typeof nav?.storage?.getDirectory !== "function") return Promise.resolve({ opfs: false, syncAccessHandle: false });
+  opfsResult ??= isWorkerScope() ? opfsProbe() : probeOpfsInWorker(timeoutMs);
+  return opfsResult;
 }
 
 /** Reports the browser capabilities WebPod depends on (acceptance case RT-004). */
@@ -76,7 +121,7 @@ export async function detectFeatures(options: { probeTimeoutMs?: number } = {}):
     | (Navigator & { storage?: { getDirectory?: unknown }; locks?: unknown })
     | undefined;
   const wasm = (typeof WebAssembly === "object" ? WebAssembly : {}) as Record<string, unknown>;
-  const opfs = typeof nav?.storage?.getDirectory === "function";
+  const opfs = await probeOpfs(options.probeTimeoutMs ?? 2000);
   return {
     secureContext: g.isSecureContext === true,
     crossOriginIsolated: g.crossOriginIsolated === true,
@@ -86,8 +131,8 @@ export async function detectFeatures(options: { probeTimeoutMs?: number } = {}):
     memory64: validates(WASM_MEMORY64),
     jspi: typeof wasm.Suspending === "function" && typeof wasm.promising === "function",
     serviceWorker: !!nav && "serviceWorker" in nav,
-    opfs,
-    opfsSyncAccessHandle: opfs && (await probeSyncAccessHandle(options.probeTimeoutMs ?? 2000)),
+    opfs: opfs.opfs,
+    opfsSyncAccessHandle: opfs.syncAccessHandle,
     webLocks: !!nav?.locks,
     compressionStreams: typeof DecompressionStream === "function" && typeof CompressionStream === "function",
   };

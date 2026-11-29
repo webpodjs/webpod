@@ -1,0 +1,113 @@
+// Static fixture server with three isolation modes (acceptance.md §0, column M):
+//
+//   /<path>           iso     COOP same-origin + COEP require-corp + CORP same-origin
+//   /noiso/<path>     noiso   no isolation headers
+//   /coi-sw/<path>    coi-sw  no isolation headers; pages register the SDK's
+//                             coi-serviceworker (served at /coi-sw/coi-serviceworker.js)
+//
+// /sdk/* maps to packages/sdk/dist (build the SDK first). Results posted to
+// /__report?id=<id> can be read back from /__report/<id>.
+
+import { readFile, stat } from 'node:fs/promises';
+import { extname, join, normalize, resolve, sep } from 'node:path';
+
+const TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.wasm': 'application/wasm',
+  '.css': 'text/css; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+};
+
+const ISOLATION = {
+  'Cross-Origin-Opener-Policy': 'same-origin',
+  'Cross-Origin-Embedder-Policy': 'require-corp',
+  'Cross-Origin-Resource-Policy': 'same-origin',
+};
+
+const MODES = ['noiso', 'coi-sw'];
+const MAX_REPORT = 1 << 20;
+
+function send(res, status, body, headers = {}) {
+  res.writeHead(status, { 'Cache-Control': 'no-store', ...headers });
+  res.end(body);
+}
+
+async function isFile(p) {
+  return (await stat(p).catch(() => null))?.isFile() ?? false;
+}
+
+async function resolveIn(root, rel) {
+  const file = normalize(join(root, rel));
+  if (file !== root && !file.startsWith(root + sep)) return null;
+  if (await isFile(file)) return file;
+  const index = join(file, 'index.html');
+  return (await isFile(index)) ? index : null;
+}
+
+export function createStaticHandler({ roots, sdkDist }) {
+  const reports = new Map();
+  roots = roots.map((r) => resolve(r));
+  sdkDist = resolve(sdkDist);
+
+  async function find(path) {
+    if (path === '/coi-serviceworker.js') return resolveIn(sdkDist, 'coi-serviceworker.js');
+    if (path === '/sdk' || path.startsWith('/sdk/')) return resolveIn(sdkDist, path.slice('/sdk'.length));
+    for (const root of roots) {
+      const file = await resolveIn(root, path);
+      if (file) return file;
+    }
+    return null;
+  }
+
+  async function report(req, res, url) {
+    if (req.method === 'POST') {
+      const id = url.searchParams.get('id');
+      if (!id) return send(res, 400, 'missing id\n');
+      const chunks = [];
+      let size = 0;
+      for await (const chunk of req) {
+        size += chunk.length;
+        if (size > MAX_REPORT) return send(res, 413, 'too large\n');
+        chunks.push(chunk);
+      }
+      const body = Buffer.concat(chunks).toString('utf8');
+      try {
+        JSON.parse(body);
+      } catch {
+        return send(res, 400, 'body must be JSON\n');
+      }
+      reports.set(id, body);
+      return send(res, 204, '');
+    }
+    const body = reports.get(decodeURIComponent(url.pathname.slice('/__report/'.length)));
+    if (body === undefined) return send(res, 404, 'no report yet\n');
+    return send(res, 200, body, { 'Content-Type': TYPES['.json'] });
+  }
+
+  return async (req, res) => {
+    try {
+      const url = new URL(req.url ?? '/', 'http://localhost');
+      if (url.pathname === '/__report' || url.pathname.startsWith('/__report/')) return await report(req, res, url);
+      if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, 'method not allowed\n');
+
+      let path = decodeURIComponent(url.pathname);
+      let headers = ISOLATION;
+      const mode = MODES.find((m) => path === '/' + m || path.startsWith('/' + m + '/'));
+      if (mode) {
+        path = path.slice(mode.length + 1) || '/';
+        headers = {};
+      }
+      const file = await find(path);
+      if (!file) return send(res, 404, 'not found\n', headers);
+      const type = TYPES[extname(file)] ?? 'application/octet-stream';
+      const body = req.method === 'HEAD' ? '' : await readFile(file);
+      return send(res, 200, body, { 'Content-Type': type, ...headers });
+    } catch (err) {
+      return send(res, 500, String(err?.message ?? err) + '\n');
+    }
+  };
+}

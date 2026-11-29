@@ -1,0 +1,236 @@
+use crate::device::{BlockDevice, Geometry};
+use crate::error::{Error, Result};
+use crate::image::{ChunkCache, Hash, LazyImage, Manifest, NoCache};
+use crate::memory::MemoryBlockDevice;
+
+use super::{
+    HttpRangeFetcher, IdbBlockDevice, OpfsBlockDevice, OpfsChunkCache, VolumeLock, fetch_bytes,
+    probe_opfs_sync,
+};
+
+/// Block size of the writable data volume.
+const DATA_BLOCK: u32 = 4096;
+/// Chunk size of the IndexedDB fallback.
+const IDB_CHUNK: u32 = 64 * 1024;
+/// OPFS directory shared by all images for cached chunks.
+pub const CHUNK_CACHE_DIR: &str = "webpod-chunks";
+
+/// What to do when another tab or worker already has the pod's volumes open (FS-050).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnConflict {
+    /// Fail with an error the SDK reports to the user.
+    Fail,
+    /// Open with an in-memory data volume: the pod runs, but its writes are discarded.
+    Ephemeral,
+}
+
+/// Where the writable data volume lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataBackend {
+    /// OPFS if synchronous access handles are available, else IndexedDB.
+    Auto,
+    Opfs,
+    Idb,
+    /// RAM only; nothing persists.
+    Memory,
+}
+
+/// Storage of one pod: a read-only base image plus a persistent writable volume.
+///
+/// The guest sees two virtio-blk disks (see `docs/storage.md`): `root` (serial
+/// `webpod-root`, EROFS, read-only) and `data` (serial `webpod-data`, ext4, formatted by the
+/// guest on first boot), combined by overlayfs as the root filesystem.
+#[derive(Debug, Clone)]
+pub struct VolumeSpec {
+    /// Pod id: names the data volume and its lock. Pods with the same id share state.
+    pub pod_id: String,
+    /// URL of the base image blob; its manifest is at `manifest_url`.
+    pub image_url: String,
+    pub manifest_url: String,
+    /// Size of the data volume in bytes (rounded down to 4 KiB). Space is used lazily.
+    pub data_size: u64,
+    pub data_backend: DataBackend,
+    pub on_conflict: OnConflict,
+    /// In-memory LRU of base image chunks.
+    pub memory_chunks: usize,
+}
+
+impl VolumeSpec {
+    pub fn new(pod_id: impl Into<String>, image_url: impl Into<String>, data_size: u64) -> Self {
+        let image_url = image_url.into();
+        Self {
+            pod_id: pod_id.into(),
+            manifest_url: format!("{image_url}.wpim"),
+            image_url,
+            data_size,
+            data_backend: DataBackend::Auto,
+            on_conflict: OnConflict::Fail,
+            memory_chunks: 64,
+        }
+    }
+
+    fn lock_name(&self) -> String {
+        format!("webpod:pod:{}", self.pod_id)
+    }
+
+    fn data_path(&self) -> String {
+        format!("webpod-pods/{}/data.img", self.pod_id)
+    }
+}
+
+/// The persistent chunk cache, or none where OPFS sync handles are missing.
+pub enum AnyChunkCache {
+    Opfs(OpfsChunkCache),
+    None(NoCache),
+}
+
+impl ChunkCache for AnyChunkCache {
+    async fn get(&mut self, hash: &Hash) -> Result<Option<Vec<u8>>> {
+        match self {
+            Self::Opfs(c) => c.get(hash).await,
+            Self::None(c) => c.get(hash).await,
+        }
+    }
+    async fn put(&mut self, hash: &Hash, data: &[u8]) -> Result<()> {
+        match self {
+            Self::Opfs(c) => c.put(hash, data).await,
+            Self::None(c) => c.put(hash, data).await,
+        }
+    }
+}
+
+/// A writable volume on whichever backend was chosen.
+pub enum DataDevice {
+    Opfs(OpfsBlockDevice),
+    Idb(IdbBlockDevice),
+    Memory(MemoryBlockDevice),
+}
+
+macro_rules! delegate {
+    ($s:expr, $d:ident => $e:expr) => {
+        match $s {
+            DataDevice::Opfs($d) => $e,
+            DataDevice::Idb($d) => $e,
+            DataDevice::Memory($d) => $e,
+        }
+    };
+}
+
+impl BlockDevice for DataDevice {
+    fn geometry(&self) -> Geometry {
+        delegate!(self, d => d.geometry())
+    }
+    async fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<()> {
+        delegate!(self, d => d.read(lba, buf).await)
+    }
+    async fn write(&mut self, lba: u64, buf: &[u8]) -> Result<()> {
+        delegate!(self, d => d.write(lba, buf).await)
+    }
+    async fn read_vectored(&mut self, lba: u64, bufs: &mut [&mut [u8]]) -> Result<()> {
+        delegate!(self, d => d.read_vectored(lba, bufs).await)
+    }
+    async fn write_vectored(&mut self, lba: u64, bufs: &[&[u8]]) -> Result<()> {
+        delegate!(self, d => d.write_vectored(lba, bufs).await)
+    }
+    async fn flush(&mut self) -> Result<()> {
+        delegate!(self, d => d.flush().await)
+    }
+    async fn discard(&mut self, lba: u64, blocks: u64) -> Result<()> {
+        delegate!(self, d => d.discard(lba, blocks).await)
+    }
+}
+
+/// Opened storage of a pod. Holds the pod lock until dropped (or [`PodVolumes::close`]).
+pub struct PodVolumes {
+    pub root: LazyImage<HttpRangeFetcher, AnyChunkCache>,
+    pub data: DataDevice,
+    /// True when `data` is in memory because of [`OnConflict::Ephemeral`] or
+    /// [`DataBackend::Memory`]: writes will not survive.
+    pub ephemeral: bool,
+    lock: Option<VolumeLock>,
+}
+
+impl PodVolumes {
+    /// Opens a pod's volumes. Must run in the FS Worker (OPFS sync handles).
+    pub async fn open(spec: &VolumeSpec) -> Result<Self> {
+        let manifest = Manifest::decode(&fetch_bytes(&spec.manifest_url).await?)?;
+        let sync = probe_opfs_sync().await;
+        let cache = match sync {
+            true => match OpfsChunkCache::open(CHUNK_CACHE_DIR).await {
+                Ok(c) => AnyChunkCache::Opfs(c),
+                Err(_) => AnyChunkCache::None(NoCache),
+            },
+            false => AnyChunkCache::None(NoCache),
+        };
+        let root = LazyImage::new(
+            manifest,
+            HttpRangeFetcher::new(spec.image_url.clone()),
+            cache,
+            spec.memory_chunks,
+        );
+
+        let blocks = spec.data_size / u64::from(DATA_BLOCK);
+        let memory = || DataDevice::Memory(MemoryBlockDevice::new(DATA_BLOCK, blocks));
+        if spec.data_backend == DataBackend::Memory {
+            return Ok(Self {
+                root,
+                data: memory(),
+                ephemeral: true,
+                lock: None,
+            });
+        }
+        let lock = VolumeLock::try_acquire(&spec.lock_name()).await?;
+        if lock.is_none() {
+            return match spec.on_conflict {
+                OnConflict::Fail => Err(Error::Io(format!(
+                    "pod {:?} is already open in another tab or worker",
+                    spec.pod_id
+                ))),
+                OnConflict::Ephemeral => Ok(Self {
+                    root,
+                    data: memory(),
+                    ephemeral: true,
+                    lock: None,
+                }),
+            };
+        }
+        let use_opfs = match spec.data_backend {
+            DataBackend::Opfs => true,
+            DataBackend::Idb => false,
+            _ => sync,
+        };
+        let idb = || async {
+            let name = format!("webpod-pod-{}", spec.pod_id);
+            IdbBlockDevice::open(&name, DATA_BLOCK, blocks, IDB_CHUNK, false)
+                .await
+                .map(DataDevice::Idb)
+        };
+        let data = if use_opfs {
+            match OpfsBlockDevice::open(&spec.data_path(), DATA_BLOCK, blocks, false).await {
+                Ok(d) => DataDevice::Opfs(d),
+                // Auto: OPFS passed the probe but still failed; fall back rather than fail.
+                Err(_) if spec.data_backend == DataBackend::Auto => idb().await?,
+                Err(e) => return Err(e),
+            }
+        } else {
+            idb().await?
+        };
+        Ok(Self {
+            root,
+            data,
+            ephemeral: false,
+            lock,
+        })
+    }
+
+    /// Flushes the data volume, closes it and releases the pod lock.
+    pub async fn close(mut self) -> Result<()> {
+        self.data.flush().await?;
+        let lock = self.lock.take();
+        drop(self);
+        match lock {
+            Some(l) => l.release().await,
+            None => Ok(()),
+        }
+    }
+}

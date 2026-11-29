@@ -12,6 +12,21 @@
 //! bytes of [`GuestMsg::Output`] not yet returned by [`HostMsg::OutputAck`]. Likewise the host may
 //! have at most [`DEFAULT_WINDOW`] bytes of [`HostMsg::Stdin`] not yet returned by
 //! [`GuestMsg::StdinAck`]. [`GuestMsg::Exited`] is sent only after all output of the process.
+//!
+//! File system: [`HostMsg::Fs`] carries a request id chosen by the host and one [`FsOp`]; the
+//! guest answers each with exactly one [`GuestMsg::FsResult`], in any order. Reads and writes are
+//! positional chunks (at most [`MAX_FS_CHUNK`] bytes), so large files stream without guest-side
+//! state. [`FsOp::Watch`] registers an inotify watch whose coalesced changes arrive as
+//! [`GuestMsg::FsEvents`] until [`FsOp::Unwatch`].
+//!
+//! [`HostMsg::FsNotify`] (no reply) reports changes the host made behind the guest's back (shared
+//! workspace written from the page); the agent replays each through the guest VFS so inotify
+//! watchers notice: modify -> utimensat with unchanged times (IN_ATTRIB), create -> rename away and
+//! back (IN_MOVED_FROM/TO), delete -> create-exclusive + unlink (IN_CREATE + IN_DELETE).
+//!
+//! TLS interception: [`HostMsg::InstallCa`] hands the agent the Pod's root CA certificate (PEM,
+//! never the key). The agent appends it to every trust store it finds and sets the CA environment
+//! variables for processes it spawns, then answers with [`GuestMsg::CaInstalled`].
 
 use std::fmt;
 
@@ -22,6 +37,8 @@ pub const MAX_FRAME: usize = 1 << 20;
 pub const MAX_CHUNK: usize = 64 * 1024;
 /// Initial flow-control window per stream, in bytes.
 pub const DEFAULT_WINDOW: u32 = 256 * 1024;
+/// Largest data chunk of one [`FsOp::Read`] reply or [`FsOp::Write`] request.
+pub const MAX_FS_CHUNK: u32 = 512 * 1024;
 /// vsock port the agent uses by default.
 pub const DEFAULT_VSOCK_PORT: u32 = 1024;
 
@@ -56,6 +73,121 @@ pub enum ExitStatus {
     Signal(u8),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileType {
+    File = 1,
+    Dir = 2,
+    Symlink = 3,
+    Other = 4,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStat {
+    pub file_type: FileType,
+    /// Permission bits (`mode & 0o7777`).
+    pub mode: u32,
+    pub size: u64,
+    /// Modification time, milliseconds since the Unix epoch.
+    pub mtime_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirEntry {
+    pub name: String,
+    pub file_type: FileType,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FsOp {
+    /// `follow: false` is lstat.
+    Stat {
+        path: String,
+        follow: bool,
+    },
+    ReadDir {
+        path: String,
+    },
+    Mkdir {
+        path: String,
+        mode: u32,
+        recursive: bool,
+    },
+    /// File, symlink or empty directory; with `recursive`, any directory.
+    Remove {
+        path: String,
+        recursive: bool,
+    },
+    Rename {
+        from: String,
+        to: String,
+    },
+    Chmod {
+        path: String,
+        mode: u32,
+    },
+    Symlink {
+        target: String,
+        path: String,
+    },
+    ReadLink {
+        path: String,
+    },
+    /// Replies [`FsReply::Data`] with up to `len` bytes; empty at end of file.
+    Read {
+        path: String,
+        offset: u64,
+        len: u32,
+    },
+    /// `create` makes the file with `mode` if missing; `truncate` empties it first.
+    Write {
+        path: String,
+        offset: u64,
+        data: Vec<u8>,
+        create: bool,
+        truncate: bool,
+        mode: u32,
+    },
+    Watch {
+        watch: u32,
+        path: String,
+        recursive: bool,
+    },
+    Unwatch {
+        watch: u32,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FsReply {
+    Unit,
+    Stat(FileStat),
+    Entries(Vec<DirEntry>),
+    Path(String),
+    Data(Vec<u8>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FsError {
+    /// Linux errno.
+    pub errno: i32,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FsEventKind {
+    Create = 1,
+    Modify = 2,
+    Delete = 3,
+    /// Events were lost; rescan `path`.
+    Overflow = 4,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FsEvent {
+    pub kind: FsEventKind,
+    pub path: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostMsg {
     Hello {
@@ -81,6 +213,18 @@ pub enum HostMsg {
         id: u32,
         stream: OutputStream,
         bytes: u32,
+    },
+    Fs {
+        req: u32,
+        op: FsOp,
+    },
+    InstallCa {
+        req: u32,
+        pem: String,
+    },
+    /// Changes made outside the guest; Overflow entries are ignored.
+    FsNotify {
+        changes: Vec<FsEvent>,
     },
 }
 
@@ -115,6 +259,21 @@ pub enum GuestMsg {
     /// A message the agent could not act on (unknown id, bad frame, ...).
     Error {
         message: String,
+    },
+    FsResult {
+        req: u32,
+        result: Result<FsReply, FsError>,
+    },
+    FsEvents {
+        watch: u32,
+        events: Vec<FsEvent>,
+    },
+    /// `bundle` is the system bundle now containing the CA, or None if nothing was installed.
+    /// `warnings` lists trust stores that could not be updated.
+    CaInstalled {
+        req: u32,
+        bundle: Option<String>,
+        warnings: Vec<String>,
     },
 }
 
@@ -184,6 +343,17 @@ impl Writer<'_> {
         self.0.extend_from_slice(&v.to_le_bytes());
         self
     }
+    fn u64(&mut self, v: u64) -> &mut Self {
+        self.0.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+    fn i64(&mut self, v: i64) -> &mut Self {
+        self.0.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+    fn bool(&mut self, v: bool) -> &mut Self {
+        self.u8(v as u8)
+    }
     fn bytes(&mut self, v: &[u8]) -> &mut Self {
         self.u32(v.len() as u32);
         self.0.extend_from_slice(v);
@@ -219,6 +389,28 @@ impl<'a> Reader<'a> {
     }
     fn i32(&mut self) -> Result<i32, DecodeError> {
         Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn u64(&mut self) -> Result<u64, DecodeError> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn i64(&mut self) -> Result<i64, DecodeError> {
+        Ok(i64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn bool(&mut self) -> Result<bool, DecodeError> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(DecodeError::BadValue("bool")),
+        }
+    }
+    fn file_type(&mut self) -> Result<FileType, DecodeError> {
+        Ok(match self.u8()? {
+            1 => FileType::File,
+            2 => FileType::Dir,
+            3 => FileType::Symlink,
+            4 => FileType::Other,
+            _ => return Err(DecodeError::BadValue("file type")),
+        })
     }
     fn bytes(&mut self) -> Result<&'a [u8], DecodeError> {
         let n = self.u32()? as usize;
@@ -265,6 +457,9 @@ mod tag {
     pub const H_SIGNAL: u8 = 0x05;
     pub const H_RESIZE: u8 = 0x06;
     pub const H_OUTPUT_ACK: u8 = 0x07;
+    pub const H_FS: u8 = 0x08;
+    pub const H_INSTALL_CA: u8 = 0x09;
+    pub const H_FS_NOTIFY: u8 = 0x0a;
 
     pub const G_HELLO: u8 = 0x81;
     pub const G_SPAWNED: u8 = 0x82;
@@ -273,6 +468,9 @@ mod tag {
     pub const G_STDIN_ACK: u8 = 0x85;
     pub const G_EXITED: u8 = 0x86;
     pub const G_ERROR: u8 = 0x87;
+    pub const G_FS_RESULT: u8 = 0x88;
+    pub const G_FS_EVENTS: u8 = 0x89;
+    pub const G_CA_INSTALLED: u8 = 0x8a;
 }
 
 impl Message for HostMsg {
@@ -321,6 +519,17 @@ impl Message for HostMsg {
                     .u8(*stream as u8)
                     .u32(*bytes);
             }
+            HostMsg::Fs { req, op } => {
+                w.u8(tag::H_FS).u32(*req);
+                encode_fs_op(&mut w, op);
+            }
+            HostMsg::InstallCa { req, pem } => {
+                w.u8(tag::H_INSTALL_CA).u32(*req).str(pem);
+            }
+            HostMsg::FsNotify { changes } => {
+                w.u8(tag::H_FS_NOTIFY);
+                encode_events(&mut w, changes);
+            }
         }
     }
 
@@ -364,10 +573,198 @@ impl Message for HostMsg {
                 stream: r.stream()?,
                 bytes: r.u32()?,
             },
+            tag::H_FS => HostMsg::Fs {
+                req: r.u32()?,
+                op: decode_fs_op(&mut r)?,
+            },
+            tag::H_INSTALL_CA => HostMsg::InstallCa {
+                req: r.u32()?,
+                pem: r.str()?,
+            },
+            tag::H_FS_NOTIFY => HostMsg::FsNotify {
+                changes: decode_events(&mut r)?,
+            },
             t => return Err(DecodeError::UnknownTag(t)),
         };
         r.finish(msg)
     }
+}
+
+fn encode_events(w: &mut Writer<'_>, events: &[FsEvent]) {
+    w.u32(events.len() as u32);
+    for e in events {
+        w.u8(e.kind as u8).str(&e.path);
+    }
+}
+
+fn decode_events(r: &mut Reader<'_>) -> Result<Vec<FsEvent>, DecodeError> {
+    (0..r.len()?)
+        .map(|_| {
+            let kind = match r.u8()? {
+                1 => FsEventKind::Create,
+                2 => FsEventKind::Modify,
+                3 => FsEventKind::Delete,
+                4 => FsEventKind::Overflow,
+                _ => return Err(DecodeError::BadValue("fs event kind")),
+            };
+            Ok(FsEvent {
+                kind,
+                path: r.str()?,
+            })
+        })
+        .collect()
+}
+
+fn encode_fs_op(w: &mut Writer<'_>, op: &FsOp) {
+    match op {
+        FsOp::Stat { path, follow } => w.u8(0).str(path).bool(*follow),
+        FsOp::ReadDir { path } => w.u8(1).str(path),
+        FsOp::Mkdir {
+            path,
+            mode,
+            recursive,
+        } => w.u8(2).str(path).u32(*mode).bool(*recursive),
+        FsOp::Remove { path, recursive } => w.u8(3).str(path).bool(*recursive),
+        FsOp::Rename { from, to } => w.u8(4).str(from).str(to),
+        FsOp::Chmod { path, mode } => w.u8(5).str(path).u32(*mode),
+        FsOp::Symlink { target, path } => w.u8(6).str(target).str(path),
+        FsOp::ReadLink { path } => w.u8(7).str(path),
+        FsOp::Read { path, offset, len } => w.u8(8).str(path).u64(*offset).u32(*len),
+        FsOp::Write {
+            path,
+            offset,
+            data,
+            create,
+            truncate,
+            mode,
+        } => w
+            .u8(9)
+            .str(path)
+            .u64(*offset)
+            .bytes(data)
+            .bool(*create)
+            .bool(*truncate)
+            .u32(*mode),
+        FsOp::Watch {
+            watch,
+            path,
+            recursive,
+        } => w.u8(10).u32(*watch).str(path).bool(*recursive),
+        FsOp::Unwatch { watch } => w.u8(11).u32(*watch),
+    };
+}
+
+fn decode_fs_op(r: &mut Reader<'_>) -> Result<FsOp, DecodeError> {
+    Ok(match r.u8()? {
+        0 => FsOp::Stat {
+            path: r.str()?,
+            follow: r.bool()?,
+        },
+        1 => FsOp::ReadDir { path: r.str()? },
+        2 => FsOp::Mkdir {
+            path: r.str()?,
+            mode: r.u32()?,
+            recursive: r.bool()?,
+        },
+        3 => FsOp::Remove {
+            path: r.str()?,
+            recursive: r.bool()?,
+        },
+        4 => FsOp::Rename {
+            from: r.str()?,
+            to: r.str()?,
+        },
+        5 => FsOp::Chmod {
+            path: r.str()?,
+            mode: r.u32()?,
+        },
+        6 => FsOp::Symlink {
+            target: r.str()?,
+            path: r.str()?,
+        },
+        7 => FsOp::ReadLink { path: r.str()? },
+        8 => FsOp::Read {
+            path: r.str()?,
+            offset: r.u64()?,
+            len: r.u32()?,
+        },
+        9 => FsOp::Write {
+            path: r.str()?,
+            offset: r.u64()?,
+            data: r.bytes()?.to_vec(),
+            create: r.bool()?,
+            truncate: r.bool()?,
+            mode: r.u32()?,
+        },
+        10 => FsOp::Watch {
+            watch: r.u32()?,
+            path: r.str()?,
+            recursive: r.bool()?,
+        },
+        11 => FsOp::Unwatch { watch: r.u32()? },
+        _ => return Err(DecodeError::BadValue("fs op")),
+    })
+}
+
+fn encode_fs_result(w: &mut Writer<'_>, result: &Result<FsReply, FsError>) {
+    match result {
+        Err(e) => {
+            w.u8(0).i32(e.errno).str(&e.message);
+        }
+        Ok(FsReply::Unit) => {
+            w.u8(1);
+        }
+        Ok(FsReply::Stat(st)) => {
+            w.u8(2)
+                .u8(st.file_type as u8)
+                .u32(st.mode)
+                .u64(st.size)
+                .i64(st.mtime_ms);
+        }
+        Ok(FsReply::Entries(entries)) => {
+            w.u8(3).u32(entries.len() as u32);
+            for e in entries {
+                w.str(&e.name).u8(e.file_type as u8);
+            }
+        }
+        Ok(FsReply::Path(p)) => {
+            w.u8(4).str(p);
+        }
+        Ok(FsReply::Data(d)) => {
+            w.u8(5).bytes(d);
+        }
+    }
+}
+
+fn decode_fs_result(r: &mut Reader<'_>) -> Result<Result<FsReply, FsError>, DecodeError> {
+    Ok(Ok(match r.u8()? {
+        0 => {
+            return Ok(Err(FsError {
+                errno: r.i32()?,
+                message: r.str()?,
+            }));
+        }
+        1 => FsReply::Unit,
+        2 => FsReply::Stat(FileStat {
+            file_type: r.file_type()?,
+            mode: r.u32()?,
+            size: r.u64()?,
+            mtime_ms: r.i64()?,
+        }),
+        3 => FsReply::Entries(
+            (0..r.len()?)
+                .map(|_| {
+                    Ok(DirEntry {
+                        name: r.str()?,
+                        file_type: r.file_type()?,
+                    })
+                })
+                .collect::<Result<_, _>>()?,
+        ),
+        4 => FsReply::Path(r.str()?),
+        5 => FsReply::Data(r.bytes()?.to_vec()),
+        _ => return Err(DecodeError::BadValue("fs result")),
+    }))
 }
 
 impl Message for GuestMsg {
@@ -398,6 +795,29 @@ impl Message for GuestMsg {
             }
             GuestMsg::Error { message } => {
                 w.u8(tag::G_ERROR).str(message);
+            }
+            GuestMsg::FsResult { req, result } => {
+                w.u8(tag::G_FS_RESULT).u32(*req);
+                encode_fs_result(&mut w, result);
+            }
+            GuestMsg::FsEvents { watch, events } => {
+                w.u8(tag::G_FS_EVENTS).u32(*watch);
+                encode_events(&mut w, events);
+            }
+            GuestMsg::CaInstalled {
+                req,
+                bundle,
+                warnings,
+            } => {
+                w.u8(tag::G_CA_INSTALLED).u32(*req);
+                match bundle {
+                    Some(b) => w.u8(1).str(b),
+                    None => w.u8(0),
+                };
+                w.u32(warnings.len() as u32);
+                for warning in warnings {
+                    w.str(warning);
+                }
             }
         }
     }
@@ -437,6 +857,24 @@ impl Message for GuestMsg {
                 GuestMsg::Exited { id, status }
             }
             tag::G_ERROR => GuestMsg::Error { message: r.str()? },
+            tag::G_FS_RESULT => GuestMsg::FsResult {
+                req: r.u32()?,
+                result: decode_fs_result(&mut r)?,
+            },
+            tag::G_FS_EVENTS => GuestMsg::FsEvents {
+                watch: r.u32()?,
+                events: decode_events(&mut r)?,
+            },
+            tag::G_CA_INSTALLED => {
+                let req = r.u32()?;
+                let bundle = if r.bool()? { Some(r.str()?) } else { None };
+                let warnings = (0..r.len()?).map(|_| r.str()).collect::<Result<_, _>>()?;
+                GuestMsg::CaInstalled {
+                    req,
+                    bundle,
+                    warnings,
+                }
+            }
             t => return Err(DecodeError::UnknownTag(t)),
         };
         r.finish(msg)
@@ -552,6 +990,104 @@ mod tests {
                 stream: OutputStream::Stderr,
                 bytes: 4096,
             },
+            HostMsg::Fs {
+                req: 1,
+                op: FsOp::Stat {
+                    path: "/a".into(),
+                    follow: false,
+                },
+            },
+            HostMsg::Fs {
+                req: 2,
+                op: FsOp::ReadDir { path: "/".into() },
+            },
+            HostMsg::Fs {
+                req: 3,
+                op: FsOp::Mkdir {
+                    path: "/a/b".into(),
+                    mode: 0o755,
+                    recursive: true,
+                },
+            },
+            HostMsg::Fs {
+                req: 4,
+                op: FsOp::Remove {
+                    path: "/a".into(),
+                    recursive: true,
+                },
+            },
+            HostMsg::Fs {
+                req: 5,
+                op: FsOp::Rename {
+                    from: "/a".into(),
+                    to: "/b".into(),
+                },
+            },
+            HostMsg::Fs {
+                req: 6,
+                op: FsOp::Chmod {
+                    path: "/a".into(),
+                    mode: 0o4755,
+                },
+            },
+            HostMsg::Fs {
+                req: 7,
+                op: FsOp::Symlink {
+                    target: "../x".into(),
+                    path: "/l".into(),
+                },
+            },
+            HostMsg::Fs {
+                req: 8,
+                op: FsOp::ReadLink { path: "/l".into() },
+            },
+            HostMsg::Fs {
+                req: 9,
+                op: FsOp::Read {
+                    path: "/f".into(),
+                    offset: 1 << 40,
+                    len: MAX_FS_CHUNK,
+                },
+            },
+            HostMsg::Fs {
+                req: 10,
+                op: FsOp::Write {
+                    path: "/f".into(),
+                    offset: 3,
+                    data: vec![1, 2, 3],
+                    create: true,
+                    truncate: false,
+                    mode: 0o600,
+                },
+            },
+            HostMsg::Fs {
+                req: 11,
+                op: FsOp::Watch {
+                    watch: 1,
+                    path: "/w".into(),
+                    recursive: true,
+                },
+            },
+            HostMsg::Fs {
+                req: 12,
+                op: FsOp::Unwatch { watch: 1 },
+            },
+            HostMsg::InstallCa {
+                req: 13,
+                pem: "-----BEGIN CERTIFICATE-----\n".into(),
+            },
+            HostMsg::FsNotify {
+                changes: vec![
+                    FsEvent {
+                        kind: FsEventKind::Modify,
+                        path: "/workspace/a".into(),
+                    },
+                    FsEvent {
+                        kind: FsEventKind::Delete,
+                        path: "/workspace/b".into(),
+                    },
+                ],
+            },
         ]
     }
 
@@ -583,6 +1119,70 @@ mod tests {
             },
             GuestMsg::Error {
                 message: "unknown process 9".into(),
+            },
+            GuestMsg::FsResult {
+                req: 1,
+                result: Ok(FsReply::Unit),
+            },
+            GuestMsg::FsResult {
+                req: 2,
+                result: Ok(FsReply::Stat(FileStat {
+                    file_type: FileType::Symlink,
+                    mode: 0o777,
+                    size: u64::MAX,
+                    mtime_ms: -5,
+                })),
+            },
+            GuestMsg::FsResult {
+                req: 3,
+                result: Ok(FsReply::Entries(vec![
+                    DirEntry {
+                        name: "a".into(),
+                        file_type: FileType::Dir,
+                    },
+                    DirEntry {
+                        name: "b".into(),
+                        file_type: FileType::Other,
+                    },
+                ])),
+            },
+            GuestMsg::FsResult {
+                req: 4,
+                result: Ok(FsReply::Path("../x".into())),
+            },
+            GuestMsg::FsResult {
+                req: 5,
+                result: Ok(FsReply::Data(vec![9; 10])),
+            },
+            GuestMsg::FsResult {
+                req: 6,
+                result: Err(FsError {
+                    errno: 2,
+                    message: "nope".into(),
+                }),
+            },
+            GuestMsg::FsEvents {
+                watch: 1,
+                events: vec![
+                    FsEvent {
+                        kind: FsEventKind::Create,
+                        path: "/w/a".into(),
+                    },
+                    FsEvent {
+                        kind: FsEventKind::Overflow,
+                        path: "/w".into(),
+                    },
+                ],
+            },
+            GuestMsg::CaInstalled {
+                req: 7,
+                bundle: Some("/etc/ssl/certs/ca-certificates.crt".into()),
+                warnings: vec!["keytool failed".into()],
+            },
+            GuestMsg::CaInstalled {
+                req: 8,
+                bundle: None,
+                warnings: vec![],
             },
         ]
     }

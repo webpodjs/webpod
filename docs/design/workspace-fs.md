@@ -1,0 +1,90 @@
+# Shared /workspace: transport and storage design
+
+Goal: the page (SDK `pod.fs`) and the guest see the same `/workspace` tree, persistently,
+with changes on either side visible to the other within 200 ms (FS-040/041/042), full POSIX
+metadata (FS-030/031), acceptable metadata-heavy performance (FS-020/021), and no corruption with
+several tabs (FS-043/050).
+
+## 1. Guest transport: 9P2000.L, raw PDUs forwarded to a Rust server
+
+| Option | Verdict |
+|---|---|
+| **virtio-fs** (FUSE over virtio) | QEMU's `vhost-user-fs-pci` needs a vhost-user backend: a UNIX socket, eventfds and the guest RAM fd shared with another process. None of that exists under emscripten. Also, Linux has no upstream virtio-fs notification queue, so host-side changes still need `cache=none`; DAX needs a host mmap of the backing files, impossible on OPFS. **Not feasible for QEMU-Wasm**; revisit for the Rust JIT engine (virtqueue mode), where the host runs the queues itself. |
+| QEMU `virtio-9p` + its built-in 9p server + a custom `fsdev` driver (C) | The server is QEMU's, our backend would implement QEMU's `FileOperations` (open/pread/readdir with `telldir`/`seekdir`, fds, xattrs) as RPCs over a ring: a wide, C-shaped, synchronous interface run from QEMU worker coroutines. Doable but couples us to QEMU internals and is useless for the JIT engine. |
+| **QEMU `virtio-9p` transport only, PDUs forwarded to a Rust 9P2000.L server** | **Proposed.** A small QEMU patch: an fsdev driver `webpod` that makes `virtio-9p-device` push each request PDU (`size[4] type[1] tag[2]...`) to an ABI ring and complete the virtqueue element when the reply with the same tag comes back on the reverse ring. QEMU's 9p server is not used. The Rust server owns the protocol, so the same code serves the JIT engine later through a generic virtqueue adapter. |
+
+Ring payload: one 9P message per ring message, unchanged. Tags give concurrency and out-of-order
+replies for free; `Tflush` is honoured. Guest mount (initramfs):
+
+```text
+mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576,cache=none,access=client,posixacl webpod-ws /workspace
+```
+
+`msize` 1 MiB needs a 2 MiB ring (max payload = capacity/2 - 4). `cache=none` because the page
+can change files behind the guest's back; reads and `getattr` then always reach the host, which
+answers from memory (section 2), so this is cheap.
+
+## 2. Host storage: inode store on OPFS, not a mirrored OPFS directory tree
+
+OPFS has only files and directories: no modes, owners, symlinks, hardlinks, xattrs, device
+nodes, and directory rename is not portable (`FileSystemHandle.move()` on directories is missing
+or partial in some engines; the fallback is a recursive copy). Mirroring the guest tree into an
+OPFS tree would make `mv dir`, `ln` and `chmod` slow or impossible. Proposed instead
+(`crates/webpod-fs`, module `workspace`):
+
+- **Metadata**: the whole tree in memory (inode table: type, mode, uid, gid, times, size, nlink,
+  xattrs, symlink target; directory entries). Persisted as an append-only operation log plus
+  periodic snapshot in one OPFS file through a sync access handle; replayed on open, a torn
+  tail record is dropped (FS-052). 100k files take about 20 MB of RAM.
+- **Content**: one OPFS file per regular-file inode, `webpod-ws/<pod>/blobs/<inode>`, with an LRU
+  of open sync handles. Rename and hardlink are metadata-only. Phase 2, if measurements
+  show per-file OPFS creation dominating `npm install`: pack files under 64 KiB into a log-structured
+  pack file.
+- **Semantics** come from `mapped-xattr`-style metadata kept by us, so `chmod`, `chown`, `ln -s`,
+  `ln`, `setfattr` work and persist (FS-030), and the page's `pod.fs.chmod` is the same
+  operation (FS-031).
+- **9P server**: `p9` module, 9P2000.L over a `Vfs` trait (Tversion, Tattach, Twalk, Tlopen,
+  Tlcreate, Tread, Twrite, Tclunk, Tgetattr, Tsetattr, Treaddir, Tmkdir, Tunlinkat, Trenameat,
+  Tsymlink, Treadlink, Tlink, Tmknod, Tstatfs, Tfsync, Txattrwalk, Txattrcreate, Tlock,
+  Tgetlock, Tflush). Native tests drive it with encoded PDUs against an in-memory `Vfs`.
+
+## 3. Change notification
+
+- **guest -> page** (FS-041): the server knows every mutation. It emits `create`, `modify` and
+  `delete` events, coalesced per file (a write burst becomes one `modify` at `Tclunk`/`Tfsync` or
+  after 50 ms), to the SDK's `pod.fs.watch()`.
+- **page -> guest** (FS-040/042): page writes go into the same store (the FS Worker is the only
+  writer), so the next guest access sees them (`cache=none`). Watchers need inotify events,
+  which a remote change does not produce. The host sends the agent a batch of changed paths and
+  the agent replays them through the guest VFS, the technique notify-forwarder uses:
+  - modify: `utimensat` with the file's current times -> `IN_ATTRIB` (libuv reports `change`,
+    chokidar/vite/nodemon re-stat and see the new mtime);
+  - create: `rename(p, p.~wp)` + `rename(p.~wp, p)` -> `IN_MOVED_FROM/TO` (seen as add);
+  - delete: `open(p, O_CREAT|O_EXCL)` + `unlink(p)` -> `IN_CREATE` + `IN_DELETE`.
+  The host suppresses the events these replays generate on its own side. New agent message
+  (@kite): `FsNotify { changes: [(kind u8, path str)] }`, host -> guest, no reply.
+
+## 4. SDK and tabs
+
+- The FS Worker exposes `PodFs` for `/workspace` directly from the store (works while the pod is
+  stopped); kite mounts it with `createAgentBackend({ mounts: { "/workspace": fs } })`.
+- One writer per pod: the Web Lock `webpod:ws:<pod>`. Phase 1: other tabs get a read-only or
+  error `PodFs` (FS-050). Phase 2: other tabs proxy `PodFs` calls to the lock holder through a
+  `BroadcastChannel`.
+
+## 5. Recommendation outside the shared volume
+
+`node_modules`, `.git/objects` and build caches do not need to be visible to the page. Let the
+SDK declare `localPaths` that the guest bind-mounts from the ext4 data disk over
+`/workspace/<path>`: native ext4 speed for `npm install`, persistence unchanged.
+
+## 6. Plan and measurements
+
+1. `feat/fs-workspace-store`: inode store + op log, `Vfs` trait, native tests.
+2. `feat/fs-workspace-p9`: 9P2000.L server over `Vfs`, PDU-level tests.
+3. `feat/fs-workspace-web`: OPFS content store, `PodFs` binding in the FS Worker, watch events.
+4. With lark: the QEMU `webpod` fsdev forwarding patch; with kite: `FsNotify` in the agent.
+
+Requested from: (a) 9P round-trip latency through the SAB ring with QEMU-Wasm (small
+`Tgetattr` and 1 MiB `Tread`); (b) OPFS file create + first write + close cost on the three
+engines, which decides whether the small-file pack is needed.
