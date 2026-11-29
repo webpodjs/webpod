@@ -130,6 +130,8 @@ export interface PodHostOptions {
   incoming?: boolean;
   /** TCG translation buffer in MiB (QEMU-Wasm: committed whole, part of the engine's memory). Engine default when unset. */
   tbSize?: number;
+  /** An engine Worker started ahead with `PodHost.prepare` (its manifest replaces manifestUrl's). */
+  prepared?: PreparedEngine;
   /**
    * Where the console/agent/qmp rings are pumped: "worker" (default where Workers exist) keeps the
    * guest's I/O at full speed while the page is hidden (main-thread timers drop to ~1 Hz); "main"
@@ -162,6 +164,7 @@ type EngineMsg =
   | { type: "fs-result"; id: number; data?: Uint8Array; error?: string }
   | { type: "ram"; ram: RamBlock[] }
   | { type: "started" }
+  | { type: "prepared" }
   | { type: "exit"; code?: number }
   | { type: "error"; message?: string }
   | { type: "log"; level?: string; text?: string };
@@ -291,6 +294,25 @@ export class PodHost {
     return { memory: this.memory, toEngine: d.toEngine, fromEngine: d.fromEngine };
   }
 
+  /**
+   * Starts an engine Worker ahead of boot: engines that support `{ type: "prepare" }` compile and
+   * instantiate the engine, load the guest package and start their threads, so
+   * `start({ prepared })` only runs QEMU's main. Others just boot once started. Size it like the
+   * pod (`memoryBytes`, `tbSize`); a larger boot grows the engine's memory.
+   */
+  static async prepare(options: PrepareOptions): Promise<PreparedEngine> {
+    if (typeof SharedArrayBuffer !== "function") {
+      throw new WebPodError("UNSUPPORTED", "the engine needs SharedArrayBuffer (cross-origin isolation); noiso engine not available yet");
+    }
+    const manifest = normalizeManifest(await (options.loadManifest ?? defaultLoadManifest)(options.manifestUrl));
+    const base = new URL(options.manifestUrl, globalThis.location?.href);
+    const assets = resolveAssets(manifest, base);
+    const worker = (options.createWorker ?? defaultCreateWorker)(new URL(manifest.worker, base).href, manifest.workerType ?? "classic");
+    const prepared = new PreparedEngine(manifest, assets, worker);
+    worker.postMessage({ type: "prepare", assets, memory: memoryArg(options.memoryBytes), ...(options.tbSize ? { tbSize: options.tbSize } : {}) });
+    return prepared;
+  }
+
   static async start(options: PodHostOptions): Promise<PodHost> {
     if (typeof SharedArrayBuffer !== "function") {
       throw new WebPodError("UNSUPPORTED", "the engine needs SharedArrayBuffer (cross-origin isolation); noiso engine not available yet");
@@ -301,13 +323,15 @@ export class PodHost {
       timeline.push({ at: Math.round(now() - t0), event });
       options.onLog?.("debug", `boot: ${event}`);
     };
-    const manifest = normalizeManifest(await (options.loadManifest ?? defaultLoadManifest)(options.manifestUrl));
-    mark("manifest");
-    if (manifest.abi !== 1) throw new WebPodError("UNSUPPORTED", `engine ABI ${manifest.abi}, host speaks 1`);
-    const maxCpus = manifest.threads ? (manifest.maxCpus ?? 8) : 1;
-    if (options.cpus > maxCpus) throw new WebPodError("UNSUPPORTED", `engine ${manifest.engine} supports at most ${maxCpus} vCPUs`);
-    if (manifest.maxMemoryBytes !== undefined && options.memoryBytes > manifest.maxMemoryBytes) {
-      throw new WebPodError("UNSUPPORTED", `engine ${manifest.engine} supports at most ${manifest.maxMemoryBytes} bytes of RAM`);
+    const prepared = options.prepared?.take();
+    let manifest: EngineManifest;
+    try {
+      manifest = prepared?.manifest ?? normalizeManifest(await (options.loadManifest ?? defaultLoadManifest)(options.manifestUrl));
+      mark("manifest");
+      checkManifest(manifest, options);
+    } catch (e) {
+      prepared?.worker.terminate();
+      throw e;
     }
 
     const specs: DeviceSpec[] = [];
@@ -334,8 +358,8 @@ export class PodHost {
     const detachAll = () => Promise.allSettled(attach.map(([, a]) => a.detach?.()));
 
     const base = new URL(options.manifestUrl, globalThis.location?.href);
-    const assets = Object.fromEntries(Object.entries(manifest.assets ?? {}).map(([k, v]) => [k, new URL(v, base).href]));
-    const worker = (options.createWorker ?? defaultCreateWorker)(new URL(manifest.worker, base).href, manifest.workerType ?? "classic");
+    const assets = prepared?.assets ?? resolveAssets(manifest, base);
+    const worker = prepared?.worker ?? (options.createWorker ?? defaultCreateWorker)(new URL(manifest.worker, base).href, manifest.workerType ?? "classic");
     mark("worker");
 
     let finish!: (e: EngineExit) => void;
@@ -356,6 +380,8 @@ export class PodHost {
           case "started":
             mark("started");
             return markStarted();
+          case "prepared":
+            return mark("prepared");
           case "log":
             return options.onLog?.(msg.level ?? "info", msg.text ?? "");
           case "exit":
@@ -366,10 +392,15 @@ export class PodHost {
       };
       worker.onerror = (e) => fail({ reason: "error", message: e.message ?? "engine worker error" });
     });
+    // What a prepared engine said before this host took it over (prepared, logs, a failure).
+    for (const e of prepared?.events ?? []) {
+      if ("message" in e) worker.onmessage?.(e.message);
+      else worker.onerror?.(e.error);
+    }
 
     worker.postMessage({
       type: "boot",
-      memory: `${Math.floor(options.memoryBytes / (1 << 20))}M`,
+      memory: memoryArg(options.memoryBytes),
       cpus: options.cpus,
       kernelCmdline: [manifest.defaultCmdline, options.cmdline].filter(Boolean).join(" "),
       devices: specs,
@@ -465,6 +496,82 @@ export class PodHost {
     this.#finish({ reason: "terminated" });
   }
 }
+
+type PreparedEvent = { message: { data: unknown } } | { error: { message?: string } };
+
+export interface PrepareOptions {
+  manifestUrl: string;
+  memoryBytes: number;
+  tbSize?: number;
+  createWorker?: (url: string, type: "classic" | "module") => EngineWorker;
+  loadManifest?: (url: string) => Promise<EngineManifest>;
+}
+
+/**
+ * An engine Worker started by `PodHost.prepare`, waiting for `PodHost.start({ prepared })`. It is
+ * used by one start; `terminate()` releases one that will not be.
+ */
+export class PreparedEngine {
+  readonly manifest: EngineManifest;
+  /** Resolves once the engine reports `prepared`; never for engines without prepare. */
+  readonly ready: Promise<void>;
+  readonly #assets: Record<string, string>;
+  readonly #worker: EngineWorker;
+  readonly #events: PreparedEvent[] = [];
+  #taken = false;
+
+  constructor(manifest: EngineManifest, assets: Record<string, string>, worker: EngineWorker) {
+    this.manifest = manifest;
+    this.#assets = assets;
+    this.#worker = worker;
+    let resolve!: () => void;
+    let reject!: (e: Error) => void;
+    this.ready = new Promise<void>((res, rej) => ((resolve = res), (reject = rej)));
+    this.ready.catch(() => {});
+    worker.onmessage = (e) => {
+      this.#events.push({ message: e });
+      const msg = e.data as EngineMsg;
+      if (msg?.type === "prepared") resolve();
+      else if (msg?.type === "error") reject(new WebPodError("ENGINE_UNAVAILABLE", msg.message ?? "engine error"));
+    };
+    worker.onerror = (e) => {
+      this.#events.push({ error: e });
+      reject(new WebPodError("ENGINE_UNAVAILABLE", e.message ?? "engine worker error"));
+    };
+  }
+
+  /**
+   * @internal The Worker for the one PodHost.start that boots it, and what it posted so far
+   * (recorded until that host installs its own handlers, which then replays them).
+   */
+  take(): { manifest: EngineManifest; assets: Record<string, string>; worker: EngineWorker; events: readonly PreparedEvent[] } {
+    if (this.#taken) throw new WebPodError("EINVAL", "this prepared engine was already used");
+    this.#taken = true;
+    return { manifest: this.manifest, assets: this.#assets, worker: this.#worker, events: this.#events };
+  }
+
+  /** Stops the Worker unless a PodHost took it over. */
+  terminate(): void {
+    if (this.#taken) return;
+    this.#taken = true;
+    this.#worker.terminate();
+  }
+}
+
+function checkManifest(manifest: EngineManifest, options: { cpus: number; memoryBytes: number }): void {
+  if (manifest.abi !== 1) throw new WebPodError("UNSUPPORTED", `engine ABI ${manifest.abi}, host speaks 1`);
+  const maxCpus = manifest.threads ? (manifest.maxCpus ?? 8) : 1;
+  if (options.cpus > maxCpus) throw new WebPodError("UNSUPPORTED", `engine ${manifest.engine} supports at most ${maxCpus} vCPUs`);
+  if (manifest.maxMemoryBytes !== undefined && options.memoryBytes > manifest.maxMemoryBytes) {
+    throw new WebPodError("UNSUPPORTED", `engine ${manifest.engine} supports at most ${manifest.maxMemoryBytes} bytes of RAM`);
+  }
+}
+
+const resolveAssets = (manifest: EngineManifest, base: URL): Record<string, string> =>
+  Object.fromEntries(Object.entries(manifest.assets ?? {}).map(([k, v]) => [k, new URL(v, base).href]));
+
+/** QEMU's -m argument. */
+const memoryArg = (bytes: number) => `${Math.floor(bytes / (1 << 20))}M`;
 
 /**
  * Accepts the host-engine.md manifest, or the flat asset map the QEMU-Wasm build emits

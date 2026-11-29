@@ -129,6 +129,12 @@ isolation (`SharedArrayBuffer`). `engine.net` / `engine.blocks` attach device Wo
 lower-level `PodHost` and the ring classes (`RingProducer`, `RingConsumer`, `waitReadable`,...)
 are exported for those Workers.
 
+The engine Worker starts while the FS Worker opens its volumes (`engine.prepare`, default true):
+engines that support `prepare` compile and instantiate the engine and start its threads meanwhile,
+so the boot itself only runs QEMU's main (about 0.1–0.3 s off a warm resume). To start it earlier,
+e.g. on page load, pass `engine.prepared: PodHost.prepare({ manifestUrl, memoryBytes })`; a prepared
+engine serves one boot.
+
 ## Hidden pages
 
 Browsers throttle hidden pages. Chromium and Firefox run a hidden page's main-thread timers at

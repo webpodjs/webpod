@@ -5,7 +5,8 @@
 <script type="module">
   // Memory snapshot route (c): cold boot, change guest state, snapshotMemory; then a fresh engine
   // resumes from it (RAM filled in place, device state, disks restored, agent taken over, clock
-  // and RNG reseeded). ?pod=<id>&phase=take|resume. Result: window.__podSnapshot.
+  // and RNG reseeded). ?pod=<id>&phase=take|resume (&prepare=0: no engine prepare while the FS
+  // Worker opens). Result: window.__podSnapshot.
   import { Pod, fsWorker } from "/sdk/index.js";
   import { podDiag } from "/pod-diag.js";
   const q = new URLSearchParams(location.search);
@@ -57,6 +58,7 @@
             log("[console] " + JSON.stringify(s));
           },
           createWorker: diag.createWorker,
+          ...(q.get("prepare") === "0" ? { prepare: false } : {}),
         },
       }));
       result.timings.ready = ms();
