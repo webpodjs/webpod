@@ -1,0 +1,86 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>webpod: two pods on a page LAN</title>
+<pre id="out"></pre>
+<script type="module">
+  // NET-506: two pods (engine + FS Worker + net Worker each, staged like pod-boot) on one page
+  // LAN. pod-b serves HTTP on :8000 and a TCP echo on :7000 (busybox nc); pod-a reaches the
+  // first by name (curl or wget http://pod-b:8000/), while its allow list (only pod-b:8000)
+  // refuses the second. ?run=<id>&mem=384MiB. Result: window.__podLan.
+  import { Pod, fsWorker, netWorker } from "/sdk/index.js";
+  const q = new URLSearchParams(location.search);
+  const out = document.getElementById("out");
+  const log = (s) => (out.textContent += s + "\n");
+  const run = q.get("run") ?? String(Date.now());
+
+  async function boot(name, network) {
+    const fs = await fsWorker("/fs-worker/worker.js", {
+      podId: `e2e-lan-${name}-${run}`,
+      imageUrl: "/images/base/root.erofs",
+      manifestUrl: "/images/base/root.erofs.wpim",
+      dataSize: 256 << 20,
+      workspace: false,
+    }, { onLog: (l, t) => log(`[${name} fs ${l}] ${t}`) });
+    const net = netWorker("/net-worker/worker.js", { network, onLog: (l, t) => log(`[${name} net ${l}] ${t}`) });
+    return Pod.boot({
+      memory: q.get("mem") ?? "384MiB",
+      engine: { manifestUrl: "/engine/engine-manifest.json", fs, net, onLog: (l, t) => log(`[${name} engine ${l}] ${t}`) },
+    });
+  }
+
+  const root = async (pod, cmd) => {
+    const r = await pod.exec("sh", ["-c", cmd + " 2>&1"], { user: "0:0" });
+    const res = { code: r.code, out: r.stdout.trim() };
+    log(`[check] ${cmd.slice(0, 60)} -> ${JSON.stringify(res).slice(0, 300)}`);
+    return res;
+  };
+  // The pod init asks for a lease in the background (udhcpc -b); older guests get one here.
+  const lease = (pod) => root(pod, [
+    "lease() { ip -4 addr show eth0 | grep -q 'inet 198.19.'; }",
+    "i=0; if ! lease && pgrep udhcpc >/dev/null; then while ! lease && [ $i -lt 15 ]; do sleep 1; i=$((i+1)); done; fi",
+    "lease || { ip link set eth0 up && timeout 30 udhcpc -i eth0 -n -q -t 5 -T 2; }",
+    "ip -4 addr show eth0 | grep inet",
+  ].join("; "));
+
+  window.__podLan = (async () => {
+    const t0 = performance.now();
+    const result = { timings: {} };
+    let a, b;
+    try {
+      // One after the other: two TCG guests booting at once on a small machine are slow.
+      b = await boot("pod-b", { lan: "e2e", hostname: "pod-b" });
+      a = await boot("pod-a", { lan: { name: "e2e", allow: ["pod-b:8000"] }, hostname: "pod-a" });
+      result.timings.booted = Math.round(performance.now() - t0);
+      result.leaseA = await lease(a);
+      result.leaseB = await lease(b);
+      await b.fs.writeFile("/tmp/http.sh", [
+        "#!/bin/sh",
+        "while IFS= read -r line; do case \"$line\" in \"\"|\"$(printf '\\r')\") break ;; esac; done",
+        "body='served by pod-b'",
+        "printf 'HTTP/1.1 200 OK\\r\\nContent-Type: text/plain\\r\\nContent-Length: %s\\r\\nConnection: close\\r\\n\\r\\n%s' \"${#body}\" \"$body\"",
+        "",
+      ].join("\n"));
+      await root(b, "chmod 755 /tmp/http.sh");
+      b.spawn("nc", ["-lk", "-p", "8000", "-e", "/tmp/http.sh"]);
+      b.spawn("nc", ["-lk", "-p", "7000", "-e", "/bin/cat"]);
+      result.dns = await root(a, "nslookup pod-b");
+      const fetcher = (await root(a, "command -v curl")).code === 0 ? "curl -sS -m 20" : "wget -qO- -T 20";
+      for (let i = 0; i < 10; i++) {
+        result.http = await root(a, `${fetcher} http://pod-b:8000/`);
+        if (result.http.code === 0) break;
+        await new Promise((r) => setTimeout(r, 1000)); // pod-b's server may not listen yet
+      }
+      result.local = await root(b, "echo hi | nc -w 3 127.0.0.1 7000");
+      result.blocked = await root(a, "echo hi | nc -w 3 pod-b 7000");
+      result.timings.checked = Math.round(performance.now() - t0);
+      result.ok = true;
+    } catch (e) {
+      result.ok = false;
+      result.error = `${e?.name ?? "Error"}: ${e?.message ?? e}`;
+    } finally {
+      await Promise.allSettled([a?.dispose(), b?.dispose()]);
+    }
+    result.log = out.textContent.slice(-6000);
+    return result;
+  })();
+</script>

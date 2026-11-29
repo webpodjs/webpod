@@ -27,6 +27,7 @@ use crate::http::{
     self, BodyDecoder, Framing, ParseError, RequestHead, ResponseFraming, encode_body,
     encode_response_head, error_response,
 };
+use crate::lan::{self, Allow, Peer};
 use crate::router::{Protocol, Route, Router};
 use crate::sniff::{Sniffed, sniff};
 use crate::tls::TlsInterceptor;
@@ -266,6 +267,17 @@ pub struct NetStack {
     udp_streams: HashMap<StreamId, UdpKey>,
     /// Datagrams taken from the guest during this poll, for the egress.
     udp_out: Vec<UdpOut>,
+    /// Other pods on the page LAN (NET-506), routed at L3 through the host.
+    peers: Vec<Peer>,
+    /// Guest frames for peers, taken by [`Self::take_forwarded`].
+    forwarded: Vec<(u32, Vec<u8>)>,
+    /// The guest NIC's address, learned from its frames.
+    guest_mac: Option<EthernetAddress>,
+    /// Which peers the guest may open connections to (None: all).
+    lan_allow: Option<Allow>,
+    /// UDP flows peers opened to the guest (peer address, peer port, guest port): replies pass
+    /// the allow list.
+    lan_replies: HashMap<(Ipv4Addr, u16, u16), Instant>,
     next_ephemeral: u16,
     next_id: u64,
     now: Instant,
@@ -320,6 +332,11 @@ impl NetStack {
             udp_flows: HashMap::new(),
             udp_streams: HashMap::new(),
             udp_out: Vec::new(),
+            peers: Vec::new(),
+            forwarded: Vec::new(),
+            guest_mac: None,
+            lan_allow: None,
+            lan_replies: HashMap::new(),
             next_ephemeral: 0,
             next_id: 1,
             now: Instant::ZERO,
@@ -346,6 +363,111 @@ impl NetStack {
         if let Some(tls) = &self.tls {
             tls.clock().set_unix_time(secs);
         }
+    }
+
+    /// Routes another pod's link (`guest_ip`/`prefix_len`) to peer `id` and names its guest
+    /// `name` in DNS (NET-506). The guest's frames to that subnet bypass the gateway and are
+    /// returned by [`Self::take_forwarded`]; the host hands them to the peer, whose stack
+    /// delivers them with [`Self::deliver_forwarded`]. Any protocol works between the guests.
+    pub fn add_peer(&mut self, id: u32, name: &str, guest_ip: Ipv4Addr, prefix_len: u8) {
+        self.remove_peer(id);
+        let mask = u32::from(crate::config::prefix_mask(prefix_len));
+        self.dns.set_host(name, guest_ip);
+        self.peers.push(Peer {
+            id,
+            net: u32::from(guest_ip) & mask,
+            mask,
+            name: name.to_string(),
+        });
+    }
+
+    pub fn remove_peer(&mut self, id: u32) {
+        if let Some(i) = self.peers.iter().position(|p| p.id == id) {
+            let peer = self.peers.remove(i);
+            self.dns.remove_host(&peer.name);
+        }
+    }
+
+    /// Guest frames for peers since the last call: (peer id, Ethernet frame).
+    pub fn take_forwarded(&mut self) -> Vec<(u32, Vec<u8>)> {
+        std::mem::take(&mut self.forwarded)
+    }
+
+    /// Whether guest frames for peers are waiting.
+    pub fn has_forwarded(&self) -> bool {
+        !self.forwarded.is_empty()
+    }
+
+    /// A frame forwarded by a peer for this guest: the gateway routes it (its MAC addresses,
+    /// TTL - 1). Returns false if it was dropped (not for this guest, TTL expired, guest NIC
+    /// not seen yet). Sent with the next [`Self::poll`].
+    pub fn deliver_forwarded(&mut self, frame: &[u8]) -> bool {
+        let Some(guest_mac) = self.guest_mac else {
+            return false;
+        };
+        let mut buf = frame.to_vec();
+        let Ok(mut eth) = EthernetFrame::new_checked(&mut buf[..]) else {
+            return false;
+        };
+        if eth.ethertype() != EthernetProtocol::Ipv4 {
+            return false;
+        }
+        eth.set_src_addr(EthernetAddress(self.config.gateway_mac));
+        eth.set_dst_addr(guest_mac);
+        let Ok(mut ip) = Ipv4Packet::new_checked(eth.payload_mut()) else {
+            return false;
+        };
+        if ip.dst_addr() != self.config.guest_ip || ip.hop_limit() <= 1 {
+            return false;
+        }
+        if ip.next_header() == IpProtocol::Udp && self.lan_allow.is_some() {
+            let src = ip.src_addr();
+            if let Ok(u) = UdpPacket::new_checked(&ip.payload_mut()[..]) {
+                let key = (src, u.src_port(), u.dst_port());
+                if self.lan_replies.len() > 4096 {
+                    let now = self.now;
+                    self.lan_replies.retain(|_, t| now - *t < UDP_IDLE);
+                }
+                self.lan_replies.insert(key, self.now);
+            }
+        }
+        ip.set_hop_limit(ip.hop_limit() - 1);
+        ip.fill_checksum();
+        self.device.tx.push_back(buf);
+        true
+    }
+
+    fn peer_index(&self, dst: Ipv4Addr) -> Option<usize> {
+        let dst = u32::from(dst);
+        self.peers.iter().position(|p| dst & p.mask == p.net)
+    }
+
+    /// Whether the guest may send this packet to peer `i`: new connections (TCP SYN, UDP
+    /// not answering the peer, ICMP echo) need an allow entry; the rest of a connection passes.
+    fn lan_permits(&self, i: usize, ip: &Ipv4Packet<&[u8]>) -> bool {
+        let Some(allow) = &self.lan_allow else {
+            return true;
+        };
+        let name = &self.peers[i].name;
+        match ip.next_header() {
+            IpProtocol::Tcp => TcpPacket::new_checked(ip.payload())
+                .is_ok_and(|t| !(t.syn() && !t.ack()) || allow.permits(name, Some(t.dst_port()))),
+            IpProtocol::Udp => UdpPacket::new_checked(ip.payload()).is_ok_and(|u| {
+                let reply = self
+                    .lan_replies
+                    .get(&(ip.dst_addr(), u.dst_port(), u.src_port()))
+                    .is_some_and(|t| self.now - *t < UDP_IDLE);
+                reply || allow.permits(name, Some(u.dst_port()))
+            }),
+            IpProtocol::Icmp => ip.payload().first() != Some(&8) || allow.permits(name, None),
+            _ => allow.permits(name, None),
+        }
+    }
+
+    /// Limits the peers and ports the guest may open connections to (`["pod-b:8000",
+    /// "db:5432-5433", "*:22", "cache"]`); `None` allows every peer, an empty list none.
+    pub fn set_lan_allow(&mut self, allow: Option<&[String]>) {
+        self.lan_allow = allow.map(Allow::parse);
     }
 
     /// Number of live guest TCP connections.
@@ -833,6 +955,9 @@ impl NetStack {
         let Ok(eth) = EthernetFrame::new_checked(frame) else {
             return false;
         };
+        if eth.src_addr().is_unicast() {
+            self.guest_mac = Some(eth.src_addr());
+        }
         match eth.ethertype() {
             EthernetProtocol::Arp => {
                 let Ok(arp) = ArpPacket::new_checked(eth.payload()) else {
@@ -854,6 +979,28 @@ impl NetStack {
                 let Ok(ip) = Ipv4Packet::new_checked(eth.payload()) else {
                     return false;
                 };
+                if let Some(i) = self.peer_index(ip.dst_addr()) {
+                    if self.lan_permits(i, &ip) {
+                        self.forwarded.push((self.peers[i].id, frame.to_vec()));
+                    } else {
+                        log::debug!(
+                            "lan: {} not allowed by network.lan.allow",
+                            self.peers[i].name
+                        );
+                        if let Ok(syn) = TcpPacket::new_checked(ip.payload()) {
+                            if ip.next_header() == IpProtocol::Tcp && syn.syn() && !syn.ack() {
+                                let rst = lan::refuse(
+                                    EthernetAddress(self.config.gateway_mac),
+                                    eth.src_addr(),
+                                    &ip,
+                                    &syn,
+                                );
+                                self.device.tx.push_back(rst);
+                            }
+                        }
+                    }
+                    return false;
+                }
                 if ip.next_header() == IpProtocol::Udp {
                     return self.admit_udp(eth.src_addr(), &ip);
                 }
