@@ -9,7 +9,8 @@
 // monitor; window.__qmp({ execute, arguments }) returns the response; window.__snapshot() and
 // window.__restore(snapshot) exercise the snapshot route of docs/design/snapshot.md), fs=1 (with
 // root=URL: serve the root disk, a data disk and the shared /workspace (9p) from the real FS Worker,
-// packages/fs-worker, mounted at ./fs-worker/).
+// packages/fs-worker, mounted at ./fs-worker/), jit=N (JIT threshold, 2147483647 = TCI only;
+// window.__jitStats() reads the engine's JIT counters).
 import "https://unpkg.com/xterm@5.3.0/lib/xterm.js";
 import { RingConsumer, RingProducer, waitForMessage } from "./abi/index.js";
 import { MemoryDisk, serveBlock } from "./blk-mem.js";
@@ -146,6 +147,8 @@ function startEngine({ incoming = false } = {}) {
       } else if (m.type === "ram") {
         engine.ramBlocks = m.ram;
         ramReady(m.ram);
+      } else if (m.type === "jit") {
+        engine.jit = m;
       } else if (m.type === "fs-result") {
         const w = fsWaiting.get(m.id);
         fsWaiting.delete(m.id);
@@ -170,6 +173,7 @@ function startEngine({ incoming = false } = {}) {
     devices,
     assets,
     incoming,
+    ...(params.has("jit") ? { jitThreshold: Number(params.get("jit")) } : {}),
   });
   return engine;
 }
@@ -358,4 +362,17 @@ window.__restore = async (snap) => {
     await new Promise((res) => setTimeout(res, 20));
   }
   return { engineMs: Math.round(tBoot), fillMs: Math.round(tFill), totalMs: Math.round(performance.now() - t) };
+};
+
+/** JIT counters of the current engine (tcg/wasm32.c webpod_jit). */
+window.__jitStats = () => {
+  const e = window.__engine;
+  const c = window.__channels;
+  if (!e?.jit || !c) return null;
+  const v = new DataView(c.memory, e.jit.offset, 48);
+  const u64 = (o) => Number(v.getBigUint64(o, true));
+  return {
+    threshold: v.getInt32(8, true), instantiateMs: Math.round(v.getFloat64(0, true)),
+    tciExecs: u64(16), wasmExecs: u64(24), instantiations: u64(32), rejects: u64(40),
+  };
 };

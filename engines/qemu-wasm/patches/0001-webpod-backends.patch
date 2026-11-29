@@ -234,3 +234,86 @@ index 3a64dd8..750c30a 100644
  if have_tpm
    system_ss.add(files('tpm.c'))
  endif
+diff --git a/tcg/wasm32.c b/tcg/wasm32.c
+index d60ce4b..df4c282 100644
+--- a/tcg/wasm32.c
++++ b/tcg/wasm32.c
+@@ -81,6 +81,47 @@ EM_JS(int, instantiate_wasm, (), {
+ __thread bool initdone = false;
+ __thread int cur_core_num = -1;
+ __thread int export_vec_off = -1;
++/*
++ * webpod: runtime JIT threshold and statistics. WEBPOD_JIT_THRESHOLD (environment) sets how many
++ * TCI executions a TB needs before it is compiled to a wasm module (default INSTANTIATE_NUM; a
++ * huge value means TCI only). The stats live in shared memory and are announced to the host
++ * (Module.onWebpodChannel({ kind: "jit", offset })); layout: f64 instantiate_ms, i32 threshold,
++ * u32 version, u64 tci_execs, u64 wasm_execs, u64 instantiations, u64 rejects. Counters are
++ * updated without atomics (approximate under MTTCG).
++ */
++typedef struct WebpodJitStats {
++    double instantiate_ms;
++    int32_t threshold;
++    uint32_t version;
++    uint64_t tci_execs;
++    uint64_t wasm_execs;
++    uint64_t instantiations;
++    uint64_t rejects;
++} WebpodJitStats;
++WebpodJitStats webpod_jit = { .threshold = INSTANTIATE_NUM, .version = 1 };
++static int webpod_jit_ready;
++#undef INSTANTIATE_NUM
++#define INSTANTIATE_NUM (webpod_jit.threshold)
++
++static void webpod_jit_init(void)
++{
++    if (qatomic_xchg(&webpod_jit_ready, 1)) {
++        return;
++    }
++    const char *v = getenv("WEBPOD_JIT_THRESHOLD");
++    if (v && *v) {
++        long n = strtol(v, NULL, 10);
++        webpod_jit.threshold = n < 0 ? 0 : (n > INT32_MAX ? INT32_MAX : (int32_t)n);
++    }
++    MAIN_THREAD_ASYNC_EM_ASM({
++        var info = ({ kind: "jit", id: "jit", offset: $0, threshold: $1 });
++        Module.webpodJit = info;
++        if (Module.onWebpodChannel) {
++            Module.onWebpodChannel(info);
++        }
++    }, &webpod_jit, webpod_jit.threshold);
++}
++
+ __thread int counter_vec_off = -1;
+ __thread int all_cores_num = -1;
+ int cur_core_num_max = 0;
+@@ -249,6 +290,7 @@ EM_JS(void, init_wasm32_js, (int tb_ptr_ptr, int cur_core_num, int to_remove_ins
+ 
+ void init_wasm32()
+ {
++    webpod_jit_init();
+     if (!initdone) {
+         cur_core_num = qatomic_fetch_inc(&cur_core_num_max);
+         all_cores_num = get_core_nums();
+@@ -1329,16 +1371,22 @@ uintptr_t QEMU_DISABLE_CFI tcg_qemu_tb_exec(CPUArchState *env,
+         uint32_t res;
+         int fidx = get_instance_running_local(ctx.tb_ptr);
+         if (fidx > 0) {
++            webpod_jit.wasm_execs++;
+             res = ((wasm_func_ptr)(fidx))(&ctx);
+         } else if (*(int32_t*)tb_counter_ptr < INSTANTIATE_NUM) {
+             *(int32_t*)tb_counter_ptr += 1;
++            webpod_jit.tci_execs++;
+             res = tcg_qemu_tb_exec_tci(env);
+         } else if (!can_add_instance()) {
++            webpod_jit.rejects++;
+             remove_instance_running_local();
+             check_instance_garbage_collected();
+             res = tcg_qemu_tb_exec_tci(env);
+         } else {
++            double t0 = emscripten_get_now();
+             int fidx = instantiate_wasm();
++            webpod_jit.instantiate_ms += emscripten_get_now() - t0;
++            webpod_jit.instantiations++;
+             add_instance_running_local(fidx, ctx.tb_ptr);
+             res = ((wasm_func_ptr)(fidx))(&ctx);
+         }
