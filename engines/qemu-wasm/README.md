@@ -14,6 +14,7 @@ pinned to commit `0ef7b4e2`.
 | `Dockerfile`, `build.sh`, `cross.meson`, `emcc-meson-wrap.sh` | engine build |
 | `patches/`, `src/` | changes to qemu-wasm: `patches/*.patch` are applied, `src/` is copied over the tree |
 | `src/chardev/char-webpod.c`, `src/chardev/webpod-ring.h` | `webpod` chardev backend on a pair of webpod rings (docs/abi.md) |
+| `src/block/webpod.c` | `webpod` block protocol driver: virtio-blk requests over a ring pair |
 | `host/engine-worker.js` | engine Worker implementing docs/host-engine.md |
 | `guest/` | kernel config, initramfs `/init`, guest Dockerfile |
 | `demo/` | demo page, static server, Playwright boot test |
@@ -60,8 +61,10 @@ Outputs (`dist/`):
 memory, cpus, extra kernel command line, the device table and absolute asset URLs; it answers
 `channels` (the wasm memory plus `toEngine`/`fromEngine` ring offsets per device), `started`, and
 `exit`/`error`. Device classes `console` (virtconsole, hvc0) and `agent` (virtserialport, name
-from the device, default `org.webpod.agent`) are implemented; `net` and `blk` slots are reported in
-`skipped` until their QEMU backends land.
+from the device, default `org.webpod.agent`) and `blk` (virtio-blk-pci with the device's `serial`,
+`sizeBytes`, `readOnly`; requests in the format of docs/abi.md "Block requests", e.g. served by
+`webpod_fs::BlkServer`) are implemented; `net` slots are reported in `skipped` until its QEMU
+backend lands.
 
 A full build from scratch takes a while (glib dominates); the dependency stages are cached by
 BuildKit, so rebuilding QEMU only reruns its own stages.
@@ -72,7 +75,7 @@ BuildKit, so rebuilding QEMU only reruns its own stages.
 (cd packages/abi && npx tsc -p .)
 node engines/qemu-wasm/demo/serve.mjs engines/qemu-wasm/demo engines/qemu-wasm/dist \
   --mount /abi=packages/abi/dist
-# open http://localhost:8088/   (?mem=1G&smp=2&agent=1)
+# open http://localhost:8088/   (?mem=1G&smp=2&agent=1&disk=64M)
 ```
 
 The page starts `engine-worker.js`, boots with a console device (and the agent port with
@@ -82,11 +85,13 @@ page loads xterm.js from unpkg.
 
 `demo/boot-test.mjs` (Playwright) boots the page headless, waits for the shell, runs
 `uname -a; echo sum=$((40+2))` and checks the output; with `--agent` it also checks that the
-agent port is linked, the agent runs, and its first bytes reach the host ring:
+agent port is linked, the agent runs, and its first bytes reach the host ring; with `--disk` (and
+`disk=64M`, an in-memory disk served by `demo/blk-mem.js`) it checks the serial, makes an ext
+filesystem, writes 2 MiB of random data, remounts and verifies it:
 
 ```sh
 npm i playwright && npx playwright install chromium
-node engines/qemu-wasm/demo/boot-test.mjs 'http://localhost:8088/?agent=1' --agent
+node engines/qemu-wasm/demo/boot-test.mjs 'http://localhost:8088/?agent=1&disk=64M' --agent --disk
 ```
 
 ## Measurements
@@ -101,6 +106,9 @@ console on hvc0 through the webpod rings:
 | `webpod: init ready` visible in the page | 9.6 s |
 | first agent bytes on the host | 9.7 s |
 | shell prompt | 9.7-9.8 s |
+
+Block path (in-memory disk, same setup): `mke2fs` on 64 MiB, 2 MiB random write, umount, mount,
+`md5sum -c`: 16 s including the shell round trips, 580 read and 37 write requests, 4.3 MB each way.
 
 The gap between guest uptime and page time is wasm download/compile plus BIOS and kernel
 decompression before the guest clock starts.

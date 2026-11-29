@@ -133,7 +133,14 @@ on the main runtime thread through `Module.onWebpodChannel({ id, rx, tx, capacit
 the host -> engine ring and `tx` the engine -> host ring, both byte offsets. A dedicated thread
 sleeps on the rx head word and schedules a bottom half that feeds the frontend as fast as it
 accepts data; guest writes block while the host drains the tx ring (virtio consoles drop short
-writes). The C ring is `engines/qemu-wasm/src/chardev/webpod-ring.h`. The engine Worker
+writes). The C ring is `engines/qemu-wasm/src/chardev/webpod-ring.h`.
+
+`engines/qemu-wasm/src/block/webpod.c` is a block protocol driver
+(`-drive format=raw,file.driver=webpod,file.channel=ID,file.size=BYTES[,file.ring-size=1M]`) behind
+`virtio-blk-pci,serial=...`. Each request coroutine pushes one request (ids allocated per device,
+up to 256 KiB of data, `max_transfer`), yields, and is woken by the completion bottom half, which
+matches completions by id (out of order is fine). It announces `{ kind: "blk", rx: completions, tx:
+requests }`. Discard and write-zeroes map to DISCARD and WRITE_ZEROES. The engine Worker
 (`engines/qemu-wasm/host/engine-worker.js`) maps the announcements to the device table
 (`docs/host-engine.md`).
 

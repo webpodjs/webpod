@@ -1,3 +1,17 @@
+diff --git a/block/meson.build b/block/meson.build
+index 59ff6d3..bc623e1 100644
+--- a/block/meson.build
++++ b/block/meson.build
+@@ -42,6 +42,9 @@ block_ss.add(files(
+ ), zstd, zlib, gnutls)
+ 
+ system_ss.add(when: 'CONFIG_TCG', if_true: files('blkreplay.c'))
++if cc.get_define('__EMSCRIPTEN__') != ''
++  block_ss.add(files('webpod.c'))
++endif
+ system_ss.add(files('block-ram-registrar.c'))
+ 
+ if get_option('qcow1').allowed()
 diff --git a/chardev/meson.build b/chardev/meson.build
 index 6d56ad3..bb7fb2f 100644
 --- a/chardev/meson.build
