@@ -799,8 +799,9 @@ async fn proxy_head(resp: &Response) -> Result<HttpResponseHead, EgressError> {
             .flatten()
             .unwrap_or_default(),
         headers,
-        // The proxy passes the target's bytes undecoded (no Content-Encoding of its own).
-        body_decoded: false,
+        // The proxy passes the target's bytes undecoded (no Content-Encoding of its own), unless
+        // its HTTP client decodes bodies (Cloudflare) and says so.
+        body_decoded: h.get("x-webpod-body-decoded").ok().flatten().as_deref() == Some("1"),
         redirected: final_url.is_some(),
         url: final_url,
     })

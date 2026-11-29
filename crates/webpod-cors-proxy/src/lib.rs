@@ -184,7 +184,7 @@ fn cors(config: &Config, origin: Option<&HeaderValue>, h: &mut HeaderMap) {
     h.insert(
         "access-control-expose-headers",
         HeaderValue::from_static(
-            "X-Webpod-Status, X-Webpod-Status-Text, X-Webpod-Response-Headers, X-Webpod-Final-Url, X-Webpod-Proxy-Error",
+            "X-Webpod-Status, X-Webpod-Status-Text, X-Webpod-Response-Headers, X-Webpod-Final-Url, X-Webpod-Proxy-Error, X-Webpod-Body-Decoded",
         ),
     );
 }
