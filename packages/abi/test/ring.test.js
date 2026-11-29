@@ -51,6 +51,22 @@ test("full, too large, corrupt peer", () => {
   assert.throws(() => new RingConsumer(new SharedArrayBuffer(512)), (e) => e.kind === "bad-header");
 });
 
+test("producer waitTarget is the tail prepareWait saw: no lost wake-up", () => {
+  // The consumer frees space between prepareWait() and the wait. It clears producer_waiting and
+  // notifies while nobody sleeps yet, and will not notify again; a wait on waitTarget() must
+  // therefore return at once instead of sleeping until its timeout.
+  const sab = createRing(64);
+  const p = new RingProducer(sab);
+  const c = new RingConsumer(sab);
+  assert.ok(p.tryPush(new Uint8Array(28)));
+  assert.ok(p.tryPush(new Uint8Array(28)));
+  assert.equal(p.tryPush(new Uint8Array(28)), false);
+  assert.equal(p.prepareWait(28), true);
+  assert.equal(c.peek().release(), true); // saw producer_waiting = 1: cleared it and notified
+  const [words, index, value] = p.waitTarget();
+  assert.equal(Atomics.wait(words, index, value, 0), "not-equal");
+});
+
 test("cross-thread stress: ordered, lossless, sleeping peers", async () => {
   const sab = createRing(1024);
   const n = 20000;

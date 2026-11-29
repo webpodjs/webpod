@@ -94,6 +94,8 @@ class RingView {
 export class RingProducer {
   readonly #r: RingView;
   #head: number;
+  /** The tail read by the last #fit(); waitTarget() must wait on this value, not a fresh one. */
+  #seenTail = 0;
 
   /** Attaches to a formatted ring at `byteOffset` (e.g. inside the engine's wasm memory). */
   constructor(buffer: SharedArrayBuffer, byteOffset = 0) {
@@ -110,6 +112,7 @@ export class RingProducer {
     const r = this.#r;
     if (len > r.maxMessageLen) throw new RingError("too-large", `message of ${len} bytes does not fit the ring`);
     const tail = r.tail();
+    this.#seenTail = tail;
     const used = (this.#head - tail) >>> 0;
     if (used > r.capacity || tail % 4 !== 0) throw new RingError("corrupt", "ring corrupted by peer");
     const record = 4 + padded(len);
@@ -148,9 +151,13 @@ export class RingProducer {
     return true;
   }
 
-  /** The word and value to wait on after a successful prepareWait. */
+  /**
+   * The word and value to wait on after a successful prepareWait: the tail that prepareWait saw
+   * the ring full at. Re-reading tail here would lose the wake-up when the consumer frees space
+   * in between (it clears producer_waiting and notifies before we sleep, then never again).
+   */
   waitTarget(): [Int32Array, number, number] {
-    return [this.#r.words, TAIL, this.#r.tail() | 0];
+    return [this.#r.words, TAIL, this.#seenTail | 0];
   }
 }
 
