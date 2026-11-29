@@ -1,6 +1,6 @@
 // PodFs RPC served on a MessagePort (the page side is createWorkspaceFs in @webpod/sdk).
 //
-// page -> worker: { id, op, args: [...] }
+// page -> worker: { id, op, args: [...], settle? }
 // worker -> page: { id, ok: true, value } | { id, ok: false, error: { code, errno, message } }
 //                 { type: "events", events: [{ origin: "page" | "guest", type, path }] }
 //
@@ -8,11 +8,17 @@
 // write(path, offset, data, create, truncate, mode), readdir(path), mkdir(path, recursive, mode),
 // rm(path, recursive, force), stat(path, follow), rename(from, to), chmod(path, mode),
 // symlink(target, path), readlink(path).
+//
+// settle: true answers only once the guest has replayed the creates and deletes made so far (the
+// agent's FsNotify replay hides a created file for a moment), or after 2 s.
 
 const OPS = new Set(["readFile", "readAt", "write", "readdir", "mkdir", "rm", "stat", "rename", "chmod", "symlink", "readlink"]);
 
-/** Serves `ws` (a WorkspaceFs) on `port`. Returns a function that broadcasts change events. */
-export function serveWorkspace(ws, port) {
+/**
+ * Serves `ws` (a WorkspaceFs) on `port`; `settle` resolves once the guest has replayed the page
+ * changes so far. Returns a function that broadcasts change events.
+ */
+export function serveWorkspace(ws, port, settle = async () => {}) {
   port.onmessage = async ({ data }) => {
     const { id, op, args } = data ?? {};
     if (!OPS.has(op) || !Array.isArray(args)) {
@@ -21,6 +27,7 @@ export function serveWorkspace(ws, port) {
     }
     try {
       const value = await ws[op](...args);
+      if (data.settle) await settle();
       const transfer = value instanceof Uint8Array ? [value.buffer] : [];
       port.postMessage({ id, ok: true, value }, transfer);
     } catch (e) {
