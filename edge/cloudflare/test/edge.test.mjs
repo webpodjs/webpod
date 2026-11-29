@@ -7,6 +7,7 @@ import { after, before, test } from "node:test";
 import { gzipSync } from "node:zlib";
 import { Miniflare } from "miniflare";
 import { Code, T, decode, encode } from "../src/frames.js";
+import { locationHint, regionOf } from "../src/placement.js";
 import { isNonPublic } from "../src/policy.js";
 
 const SECRET = "0123456789abcdef0123456789abcdef";
@@ -57,8 +58,8 @@ after(async () => {
   http?.close();
 });
 
-async function session(tok) {
-  const res = await mf.dispatchFetch("http://edge/v1/connect", { headers: { Upgrade: "websocket", "Sec-WebSocket-Protocol": "webpod-relay.v1" } });
+async function session(tok, query = "") {
+  const res = await mf.dispatchFetch(`http://edge/v1/connect${query}`, { headers: { Upgrade: "websocket", "Sec-WebSocket-Protocol": "webpod-relay.v1" } });
   assert.equal(res.status, 101);
   const ws = res.webSocket;
   ws.accept();
@@ -173,6 +174,34 @@ test("cors proxy: envelope, smuggled headers, cookies, redirects, auth", async (
   assert.equal(r.status, 401);
   r = await mf.dispatchFetch("http://edge/v1/fetch", { method: "OPTIONS", headers: { Origin: "https://app.test" } });
   assert.equal(r.status, 204);
+});
+
+test("relay: placement by ?region=", async () => {
+  const { next } = await session(token({ aud: "webpod-relay" }), "?region=apac");
+  assert.equal((await next()).type, T.WELCOME);
+  const res = await mf.dispatchFetch("http://edge/v1/connect?region=mars", { headers: { Upgrade: "websocket" } });
+  assert.equal(res.status, 400);
+  assert.match(await res.text(), /unknown region mars/);
+});
+
+test("placement: hints from ?region=, RELAY_REGION, request.cf", () => {
+  const u = (q) => new URL(`https://edge/v1/connect${q}`);
+  const cn = { continent: "AS", country: "CN", longitude: "121.4" };
+  assert.equal(locationHint(u(""), cn, {}), null);
+  assert.equal(locationHint(u("?region=auto"), cn, {}), "apac");
+  assert.equal(locationHint(u("?region=WEUR"), cn, {}), "weur");
+  assert.equal(locationHint(u(""), cn, { RELAY_REGION: "apac" }), "apac");
+  assert.equal(locationHint(u("?region=none"), cn, { RELAY_REGION: "apac" }), null);
+  assert.throws(() => locationHint(u("?region=mars"), cn, {}), RangeError);
+  assert.equal(regionOf({ continent: "NA", longitude: "-122.4" }), "wnam");
+  assert.equal(regionOf({ continent: "NA", longitude: "-74.0" }), "enam");
+  assert.equal(regionOf({ continent: "EU", longitude: "2.35" }), "weur");
+  assert.equal(regionOf({ continent: "EU", longitude: "37.6" }), "eeur");
+  assert.equal(regionOf({ continent: "AS", country: "AE", longitude: "55.3" }), "me");
+  assert.equal(regionOf({ continent: "OC" }), "oc");
+  assert.equal(regionOf({ continent: "SA" }), "sam");
+  assert.equal(regionOf({ continent: "AF" }), "afr");
+  assert.equal(regionOf(undefined), null);
 });
 
 test("policy mirrors the Rust ranges", () => {
