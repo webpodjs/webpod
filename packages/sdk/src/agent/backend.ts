@@ -38,7 +38,7 @@ export interface AgentBackendOptions {
   caCertificate?: string;
   /**
    * Take over a running agent (after a memory snapshot restore): the stream may start mid-frame, so
-   * it is scanned for the agent's hello, which is requested with Resume until it arrives.
+   * it is scanned for the agent's hello, requested with one Resume.
    */
   resume?: boolean;
   /** Milliseconds to wait for the agent's hello. Default 30000. */
@@ -362,13 +362,10 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
     }
   })();
 
-  let resumeTimer: ReturnType<typeof setInterval> | undefined;
-  if (options.resume) {
-    const ask = () => void send({ type: "resume" }).catch(() => {});
-    ask();
-    resumeTimer = setInterval(ask, 1000);
-    void hello.promise.finally(() => clearInterval(resumeTimer)).catch(() => {});
-  }
+  // Exactly one Resume: the ring is reliable, and a repeated Resume arriving after the hello would
+  // make the agent drop processes the new session already started. (An agent that restarts its
+  // session on its own says hello anyway.)
+  if (options.resume) void send({ type: "resume" }).catch(() => {});
   const timeoutMs = options.helloTimeoutMs ?? 30000;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const agent = await Promise.race([
@@ -376,10 +373,7 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
     new Promise<never>((_, reject) => {
       timer = setTimeout(() => reject(new WebPodError("ENGINE_UNAVAILABLE", "guest agent did not say hello")), timeoutMs);
     }),
-  ]).finally(() => {
-    clearTimeout(timer);
-    clearInterval(resumeTimer);
-  });
+  ]).finally(() => clearTimeout(timer));
   await send({ type: "hello", version: PROTOCOL_VERSION });
 
   const agentFs = new AgentFs({
