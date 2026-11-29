@@ -22,6 +22,7 @@ pinned to commit `0ef7b4e2`.
 | `host/engine-worker.js` | engine Worker implementing docs/host-engine.md |
 | `tb-regions.js`, `patches/0003-tb-regions.patch`, `test/` | TB regions: several TBs compiled into one wasm function (see "TB regions") |
 | `patches/0004-tci-direct-calls.patch` | TCI (TBs below the JIT threshold) calls helpers through typed function pointers instead of libffi, which emscripten implements in JavaScript |
+| `patches/0005-jmp-cache-pcrel.patch` | invalidating a TB drops only its own entries from the CPUs' jump caches, not the whole caches (x86 TBs are PC-relative) |
 | `guest/` | kernel config, initramfs `/init`, guest Dockerfile |
 | `demo/` | demo page, static server, Playwright boot test |
 
