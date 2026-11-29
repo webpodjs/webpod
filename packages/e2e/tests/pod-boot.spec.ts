@@ -16,6 +16,8 @@ test('full Pod.boot: image root, data disk persistence, agent in the pod root', 
   console.log(browserName, 'boot timeline', JSON.stringify(first.timeline));
   expect(first.error, first.console).toBeUndefined();
   expect(first.devices).toEqual(['console:console0', 'agent:org.webpod.agent', 'qmp:qmp0', 'blk:webpod-root', 'blk:webpod-data']);
+  // The FS Worker's indirect capability reaches the engine's device spec (docs/design/blk-indirect.md).
+  expect(first.blkIndirect).toEqual(['webpod-root:true', 'webpod-data:true']);
   expect(first.osRelease).toContain('Alpine Linux');
   expect(first.df).toMatch(/^overlay\s/m);
   expect(first.wrote).toBe('survives reboot');

@@ -8,6 +8,7 @@
   // ?pod=<id>&mem=512MiB&phase=1|2 (phase 2 boots the same pod again to check persistence).
   // Result: window.__podBoot.
   import { Pod, fsWorker } from "/sdk/index.js";
+  import { podDiag } from "/pod-diag.js";
   const q = new URLSearchParams(location.search);
   const out = document.getElementById("out");
   const log = (s) => (out.textContent += s + "\n");
@@ -15,6 +16,8 @@
     const t0 = performance.now();
     const ms = () => Math.round(performance.now() - t0);
     const result = { isolated: crossOriginIsolated, timings: {} };
+    const diag = podDiag(log, () => JSON.stringify((result.console ?? "").slice(-300)));
+    const step = diag.step;
     try {
       const fs = await fsWorker("/fs-worker/worker.js", {
         podId: q.get("pod") ?? "e2e-pod-boot",
@@ -26,37 +29,40 @@
       result.volumes = fs.blocks.map((b) => [b.serial, b.sizeBytes, b.readOnly]);
       result.storage = fs.ephemeral;
       result.timings.fsReady = ms();
-      const pod = await Pod.boot({
+      const pod = await diag.step("boot", () => Pod.boot({
         memory: q.get("mem") ?? "512MiB",
         engine: {
           manifestUrl: "/engine/engine-manifest.json",
           fs,
           onLog: (l, t) => log(`[engine ${l}] ${t}`),
           onConsole: (b) => (result.console = (result.console ?? "") + new TextDecoder().decode(b)),
+          createWorker: diag.createWorker,
         },
-      });
+      }));
       result.timings.agentHello = ms();
       result.timeline = pod.backend.timeline;
       result.devices = pod.backend.host.devices.map((d) => `${d.class}:${d.serial ?? d.name ?? d.id}`);
-      result.osRelease = (await pod.exec("cat", ["/etc/os-release"])).stdout;
-      result.mounts = (await pod.exec("cat", ["/proc/mounts"])).stdout;
-      result.path = (await pod.exec("sh", ["-c", "echo $PATH; pwd"])).stdout;
+      result.blkIndirect = pod.backend.host.devices.filter((d) => d.class === "blk").map((d) => `${d.serial}:${d.indirect === true}`);
+      result.osRelease = (await step("exec cat os-release", () => pod.exec("cat", ["/etc/os-release"]))).stdout;
+      result.mounts = (await step("exec cat mounts", () => pod.exec("cat", ["/proc/mounts"]))).stdout;
+      result.path = (await step("exec sh", () => pod.exec("sh", ["-c", "echo $PATH; pwd"]))).stdout;
       result.timings.firstExecs = ms();
       if ((q.get("phase") ?? "1") === "1") {
-        await pod.fs.writeFile("/root/persist.txt", "survives reboot");
-        await pod.exec("sync");
-        result.wrote = await pod.fs.readFile("/root/persist.txt", "utf8");
+        await step("writeFile", () => pod.fs.writeFile("/root/persist.txt", "survives reboot"));
+        await step("exec sync", () => pod.exec("sync"));
+        result.wrote = await step("readFile", () => pod.fs.readFile("/root/persist.txt", "utf8"));
       } else {
-        result.persisted = await pod.fs.readFile("/root/persist.txt", "utf8").catch((e) => e.code);
+        result.persisted = await step("readFile", () => pod.fs.readFile("/root/persist.txt", "utf8").catch((e) => e.code));
       }
-      result.df = (await pod.exec("df", ["-k", "/"])).stdout;
-      await pod.dispose();
+      result.df = (await step("exec df", () => pod.exec("df", ["-k", "/"]))).stdout;
+      await step("dispose", () => pod.dispose());
       result.timings.disposed = ms();
       result.ok = true;
     } catch (e) {
       result.ok = false;
       result.error = `${e?.name ?? "Error"}: ${e?.message ?? e}`;
     }
+    diag.stop();
     result.log = out.textContent.slice(-3000);
     result.console = result.console?.slice(-3000);
     log(JSON.stringify(result, null, 2));
