@@ -125,6 +125,7 @@
         s.jit = typeof jit === 'string' ? parseJit(jit) : jit;
         s.console = consoleTail(w);
         if (typeof w.__jitStats === 'function') s.jitStats = w.__jitStats();
+        if (typeof w.__stats === 'function') s.stats = w.__stats();
       } catch (e) {
         s.error = String(e);
       }

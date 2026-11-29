@@ -13,7 +13,7 @@ mkdirSync(SNAP_DIR, { recursive: true });
 parentPort.on("message", async (msg) => {
   if (msg.type === "init") {
     const devices = [
-      { serial: "webpod-root", sizeBytes: 1 << 30, readOnly: true },
+      { serial: "webpod-root", sizeBytes: 1 << 30, readOnly: true, indirect: true },
       { serial: "webpod-data", sizeBytes: 2 ** 31, readOnly: false },
     ];
     if (msg.workspace) devices.push({ class: "9p", id: "webpod-ws", msize: 1 << 20 });

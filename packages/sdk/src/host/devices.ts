@@ -189,7 +189,7 @@ export function netWorker(url: string, options: NetWorkerOptions = {}): NetWorke
 }
 
 export type FsVolume =
-  | { class?: "blk"; serial: string; sizeBytes: number; readOnly: boolean; blockSize?: number }
+  | { class?: "blk"; serial: string; sizeBytes: number; readOnly: boolean; blockSize?: number; indirect?: boolean; indirectMin?: number }
   | { class: "9p"; id: string; msize: number };
 
 /** Why storage is not persistent (from the FS Worker): "" = persistent. */
@@ -272,6 +272,8 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
         sizeBytes: v.sizeBytes,
         readOnly: v.readOnly,
         blockSize: v.blockSize,
+        indirect: v.indirect,
+        indirectMin: v.indirectMin,
         async attach(rings: DeviceRings) {
           live.add(`blk:${v.serial}`);
           await worker.request({ type: "attach", serial: v.serial, ...rings }, (m) => m.type === "ready" && m.serial === v.serial);
