@@ -1,0 +1,137 @@
+# webpod relay protocol v1 (draft)
+
+Status: draft for review. Implemented by `crates/webpod-relay-proto` (codec, no I/O),
+`crates/webpod-relay` (self-hosted, tokio) and the Cloudflare relay (Worker + Durable Object).
+The browser side is a `Relay` route in webpod-net: the gateway terminates the guest's TCP (and,
+later, UDP) and carries the byte streams, not IP packets, over one WebSocket.
+
+Why L4 and not L2 (c2w-net style Ethernet over WebSocket): the relay needs no TCP/IP stack (cheap on
+Cloudflare, where CPU time is billed), the browser already terminates TCP in smoltcp, overhead per
+byte is a few header bytes instead of Ethernet+IP+TCP, and destination policy (SSRF) is enforced on
+names and ports the relay understands.
+
+## 1. Transport
+
+- One WebSocket per pod: `wss://<relay>/v1/connect`, subprotocol `webpod-relay.v1`. Binary
+  messages only; each message carries exactly one frame (§2). Text messages are a protocol error.
+- WebTransport may be added later as an alternative transport with the same frames; WebSocket is
+  mandatory (iOS has no WebTransport).
+- The browser cannot set headers on a WebSocket, so authentication happens in the first frame
+  (`HELLO`), not in the URL (URLs end up in logs).
+- Keepalive: either side sends `PING` every 20 s when idle; a side that hears nothing for 60 s
+  closes the connection. WebSocket ping/pong may be used in addition.
+- When the WebSocket closes, every stream on it is gone (equivalent to `RST`). The client
+  reconnects with backoff and a fresh token; open guest connections are reset (NET-414).
+
+## 2. Frames
+
+All integers are big-endian.
+
+```
++--------+--------+-----------------------------------+------------------+
+| type u8| flags u8| stream u32 | payload... |
++--------+--------+-----------------------------------+------------------+
+```
+
+`flags` is reserved (send 0, ignore on receipt). `stream` is 0 for session frames. Streams are
+opened by the client with odd ids (1, 3, 5,...), never reused within a session; even ids are
+reserved for relay-initiated streams (inbound port forwarding, later).
+
+| type | name | dir | stream | payload |
+|---|---|---|---|---|
+| 0x01 | `HELLO` | C→R | 0 | `version u16`, `token_len u16`, `token` (UTF-8 JWT) |
+| 0x02 | `WELCOME` | R→C | 0 | `version u16`, `window u32` (initial per-stream window, both directions), `max_streams u16`, `features u32` (bit 0: UDP, bit 1: inbound) |
+| 0x03 | `GOAWAY` | R→C | 0 | `code u16`, `reason` UTF-8. No new `OPEN`; existing streams continue. Also sent before closing on auth failure. |
+| 0x08 | `PING` | both | 0 | `nonce u64` |
+| 0x09 | `PONG` | both | 0 | the same `nonce u64` |
+| 0x10 | `OPEN` | C→R | id | `proto u8` (1 = TCP, 2 = UDP), `port u16`, `host_len u8`, `host` (DNS name or IP literal, ASCII) |
+| 0x11 | `OPENED` | R→C | id | `family u8` (4 or 6), address (4 or 16 bytes): the address actually connected, for diagnostics |
+| 0x12 | `RST` | both | id | `code u16`, `reason` UTF-8. Ends the stream in both directions; also the answer to a failed `OPEN`. |
+| 0x20 | `DATA` | both | id | bytes. TCP: part of the stream (≤ 65536 bytes per frame). UDP: exactly one datagram. |
+| 0x21 | `FIN` | both | id | none. TCP half-close: the sender will send no more `DATA`. A stream is done when both sides sent `FIN` (or on `RST`). |
+| 0x22 | `WINDOW` | both | id | `increment u32` |
+
+A client may send `DATA` right after `OPEN` (before `OPENED`) within the initial window; the
+relay buffers it until connected or discards it with `RST`.
+
+Unknown frame types are a protocol error: the receiver sends `GOAWAY` (code 7) and closes.
+
+### Flow control
+
+Credit-based, per stream and per direction. Each side may have at most `window` (from
+`WELCOME`, default 256 KiB) unacknowledged `DATA` payload bytes in flight on a stream; the
+receiver returns credit with `WINDOW` as it consumes data (the browser: when the guest's TCP
+socket accepted it; the relay: when the upstream socket accepted it). A sender with no credit
+stops reading its source, which propagates backpressure end to end. Exceeding the window is a
+protocol error (`RST` code 7).
+
+UDP streams use the same credit for datagrams; when credit is exhausted the sender drops datagrams
+(UDP semantics) instead of buffering.
+
+## 3. Error codes
+
+| code | meaning |
+|---|---|
+| 1 | connection refused |
+| 2 | host or network unreachable |
+| 3 | timed out (connect or idle) |
+| 4 | denied by destination policy (private, loopback, link-local, metadata, blocked port, not in the token's allow list) |
+| 5 | DNS resolution failed |
+| 6 | quota exceeded (streams, rate or byte budget) |
+| 7 | protocol error |
+| 8 | reset by the remote peer |
+| 9 | too many streams |
+| 10 | unsupported (e.g. UDP on Cloudflare) |
+| 11 | authentication failed (missing, invalid or expired token) — `GOAWAY` only |
+| 12 | relay shutting down — `GOAWAY` only |
+
+The browser maps codes 1/2/3/5/8 to TCP resets of the guest connection (after a refused `OPEN`
+the guest sees a reset as if the server had refused), 4/6/9/10 likewise, with a diagnostic log line
+naming the reason.
+
+## 4. Authentication
+
+`HELLO.token` is a JWT (RFC 7519) issued by the application's backend, never embedded in a
+public page as a long-lived secret.
+
+- Algorithms: `HS256` (shared secret) or `EdDSA` (Ed25519 public key configured on the relay).
+- Required claims: `aud` = `"webpod-relay"`, `exp` (the relay rejects tokens valid for more
+  than its configured maximum, default 1 h), `sub` (tenant id, used for quotas and logs).
+- Optional claims: `nbf`; `allow`: list of destination patterns (`"*.github.com:22"`,
+  `"10.0.0.0/8:*"` is still subject to the private-range policy unless the operator enables it);
+  `streams`: max concurrent streams; `bps`: rate limit in bytes per second (both directions);
+  `bytes`: total byte budget for the session; `udp`: `false` to forbid UDP.
+- The relay answers `WELCOME` or `GOAWAY` (code 11) and closes. No frame other than `HELLO`
+  is accepted before `WELCOME`; `HELLO` must arrive within 10 s.
+
+## 5. Destination policy (SSRF)
+
+Applied by every relay implementation, after DNS resolution, to every address it would connect to
+(the relay connects to the address it checked, so DNS rebinding cannot bypass it):
+
+- Always denied unless the operator explicitly allows them: `0.0.0.0/8`, `10.0.0.0/8`,
+  `100.64.0.0/10`, `127.0.0.0/8`, `169.254.0.0/16` (incl. cloud metadata `169.254.169.254`),
+  `172.16.0.0/12`, `192.0.0.0/24`, `192.168.0.0/16`, `198.18.0.0/15`, `224.0.0.0/4`,
+  `240.0.0.0/4`, `255.255.255.255`; IPv6 `::/128`, `::1`, `fc00::/7`, `fe80::/10`, `ff00::/8`,
+  IPv4-mapped/compatible forms of the IPv4 ranges, `64:ff9b::/96` translations of them; the
+  relay's own addresses.
+- Port 25 (SMTP) denied by default; operators can configure port allow/deny lists.
+- The token's `allow` list, if present, further restricts destinations.
+
+## 6. Limits and audit
+
+Per tenant (`sub`) and per session: max concurrent streams, token-bucket rate limit, total byte
+budget, connect timeout (default 10 s), idle timeout per stream (default 5 min TCP, 60 s UDP).
+
+Audit log: one JSON line per stream when it ends: time, tenant, session, stream id, proto, host,
+port, connected address, bytes up/down, duration, result code. Payloads are never logged.
+
+## 7. Implementations
+
+| | self-hosted (`webpod-relay`) | Cloudflare (Worker + Durable Object) |
+|---|---|---|
+| TCP | yes | yes (`cloudflare:sockets` `connect()`; port 25 and Cloudflare IPs blocked by the platform) |
+| UDP | yes | no (`OPEN` proto 2 → `RST` 10) |
+| DNS | system resolver | DoH (`cloudflare-dns.com`) |
+| inbound (later) | port forwarding | no |
+| scaling | one process | sessions sharded across Durable Objects; WebSocket Hibernation when idle |
