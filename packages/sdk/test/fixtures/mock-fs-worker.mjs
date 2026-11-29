@@ -4,6 +4,7 @@ import { RingConsumer, RingProducer, waitReadable } from "../../dist/host/ring.j
 
 const post = (m) => parentPort.postMessage(m);
 let stopped = false;
+const snaps = new Map();
 
 parentPort.on("message", async (msg) => {
   if (msg.type === "init") {
@@ -54,6 +55,22 @@ parentPort.on("message", async (msg) => {
       out.set(new TextEncoder().encode(msg.serial), 12);
       await completions.pushAsync(out);
     }
+  } else if (msg.type === "snapshot") {
+    if (msg.name === "bad") return post({ type: "error", message: "snapshot: snapshots need OPFS, which does not work in this browser context" });
+    snaps.set(msg.name, { name: msg.name, created: Date.now(), volumes: { data: "m1" }, meta: { ...msg.meta, image: "img" } });
+    post({ type: "snapshot", info: snaps.get(msg.name) });
+  } else if (msg.type === "snapshots") {
+    post({ type: "snapshots", list: [...snaps.values()] });
+  } else if (msg.type === "delete-snapshot") {
+    post({ type: "snapshot-deleted", name: msg.name, deleted: snaps.delete(msg.name) });
+  } else if (msg.type === "export-snapshot") {
+    if (!snaps.has(msg.name)) return post({ type: "error", message: `export-snapshot: no snapshot ${msg.name}` });
+    post({ type: "exported", name: msg.name, file: new File([JSON.stringify(snaps.get(msg.name))], `${msg.name}.tar`) });
+  } else if (msg.type === "import-snapshot") {
+    const info = JSON.parse(await msg.file.text());
+    info.name = msg.name ?? info.name;
+    snaps.set(info.name, info);
+    post({ type: "imported", info });
   } else if (msg.type === "stop") {
     stopped = true;
     post({ type: "stopped" });

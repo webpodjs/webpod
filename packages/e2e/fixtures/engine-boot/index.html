@@ -25,6 +25,7 @@
         },
       });
       result.timings.agentHello = ms();
+      result.timeline = pod.backend.timeline;
       result.agent = pod.backend.agent;
       (async () => {
         for await (const c of iterate(pod.console.readable)) consoleText += new TextDecoder().decode(c);
