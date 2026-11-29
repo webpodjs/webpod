@@ -35,6 +35,8 @@ strings are `u32 LE length` + bytes (strings UTF-8). Body at most 1 MiB; data ch
 | 0x06 | Resize | id, cols u16, rows u16 |
 | 0x07 | OutputAck | id, stream u8 (1 stdout, 2 stderr), bytes u32 |
 | 0x08 | Fs | req u32, op u8, op fields (below) |
+| 0x09 | InstallCa | req u32, pem str |
+| 0x0a | FsNotify | [(kind u8, path str)] — no reply |
 
 | Tag | Guest -> host | Fields |
 |---|---|---|
@@ -46,6 +48,7 @@ strings are `u32 LE length` + bytes (strings UTF-8). Body at most 1 MiB; data ch
 | 0x86 | Exited | id, kind u8 (0 code, 1 signal), code i32 or signal u8 |
 | 0x87 | Error | message str |
 | 0x88 | FsResult | req u32, kind u8, reply fields (below) |
+| 0x8a | CaInstalled | req u32, bundle opt str, warnings [str] |
 | 0x89 | FsEvents | watch u32, [(kind u8, path str)] — kind 1 create, 2 modify, 3 delete, 4 overflow |
 
 `opt` = u8 0/1 then the value; `[T]` = u32 count then elements.
@@ -89,9 +92,36 @@ FsResult kinds: 0 error (errno i32, message str), 1 Unit, 2 Stat (type u8: 1 fil
 3 symlink 4 other, mode u32, size u64, mtime_ms i64), 3 Entries [(name str, type u8)], 4 Path str,
 5 Data bytes.
 
+FsNotify reports changes the host made behind the guest (shared workspace written by the page);
+the agent replays each through the guest VFS so inotify watchers (vite, nodemon, chokidar,
+watchdog, inotifywait) fire: modify -> `utimensat` with the current times (IN_ATTRIB, nothing
+changes), create -> rename to `<path>.~wp` and back (IN_MOVED_FROM/TO), delete -> create-exclusive
+then unlink (IN_CREATE + IN_DELETE). The host should suppress the echo of these on its side.
+
 Watches use inotify (recursive watches follow new directories, not symlinks). Events are batched
 until 30 ms of quiet (at most 200 ms or 512 events per batch); repeats and a modify right after a
 create in the same batch are dropped. `overflow` means events were lost: rescan.
+
+## Pod CA (TLS interception)
+
+InstallCa carries the Pod root CA **certificate** (webpod-net `PodCa::cert_pem()`); the agent
+refuses anything containing a private key. It is additive and idempotent:
+
+- writes `/etc/webpod/pod-ca.pem` (the CA alone);
+- adds a persistent anchor (`/usr/local/share/ca-certificates/webpod-pod-ca.crt` +
+  `update-ca-certificates`, or `/etc/pki/ca-trust/source/anchors/` + `update-ca-trust extract`);
+- appends to every system bundle present (Debian/Alpine/Arch, RHEL, openSUSE paths), creating
+  `/etc/ssl/certs/ca-certificates.crt` if there is none;
+- appends to Python certifi bundles (system, `/usr/local`, `/root/.local`, conda, pip's vendored copy);
+- imports into every JDK found (`keytool -importcert -cacerts`, JDK 8 keystore fallback);
+- sets, for every later spawn and in `/etc/profile.d/webpod-ca.sh`: `SSL_CERT_FILE`, `SSL_CERT_DIR`,
+  `REQUESTS_CA_BUNDLE`, `PIP_CERT`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `DENO_CERT`,
+  `AWS_CA_BUNDLE`, `CARGO_HTTP_CAINFO` (the bundle) and `NODE_EXTRA_CA_CERTS` (the CA alone).
+
+CaInstalled names the bundle the variables point at and lists stores that failed. On a Debian guest
+with a JDK the tools take a few seconds (update-ca-certificates, JVM start); images can pre-run it.
+Verified natively with a locally signed server: curl, wget, node fetch, requests, urllib, git and
+Java HttpClient trust it, and `openssl s_client` still verifies a public chain.
 
 ## Building
 

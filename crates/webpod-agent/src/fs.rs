@@ -357,3 +357,59 @@ fn push(batch: &mut Vec<FsEvent>, kind: FsEventKind, path: &Path) {
         });
     }
 }
+
+/// Replays changes made outside the guest so inotify watchers see them (workspace-fs.md §3).
+/// Best effort: a path that no longer matches the change (e.g. modified, then deleted) is skipped.
+pub fn replay(changes: &[FsEvent]) {
+    for change in changes {
+        let path = Path::new(&change.path);
+        if !path.is_absolute() {
+            continue;
+        }
+        let _ = match change.kind {
+            FsEventKind::Modify => touch_in_place(path),
+            FsEventKind::Create => {
+                let mut tmp = path.as_os_str().to_owned();
+                tmp.push(".~wp");
+                fs::rename(path, &tmp).and_then(|()| fs::rename(&tmp, path))
+            }
+            FsEventKind::Delete => OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .and_then(|_| fs::remove_file(path)),
+            FsEventKind::Overflow => Ok(()),
+        };
+    }
+}
+
+/// utimensat with the current times: IN_ATTRIB without changing anything.
+fn touch_in_place(path: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let meta = fs::symlink_metadata(path)?;
+    let times = [
+        libc::timespec {
+            tv_sec: meta.atime(),
+            tv_nsec: meta.atime_nsec(),
+        },
+        libc::timespec {
+            tv_sec: meta.mtime(),
+            tv_nsec: meta.mtime_nsec(),
+        },
+    ];
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: valid NUL-terminated path and two timespecs.
+    let ret = unsafe {
+        libc::utimensat(
+            libc::AT_FDCWD,
+            c.as_ptr(),
+            times.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if ret < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}

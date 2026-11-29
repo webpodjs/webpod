@@ -9,7 +9,7 @@ export type { CrossOriginIsolationOptions, CrossOriginIsolationResult } from "./
 export { parseSize } from "./units.js";
 export { createAgentBackend } from "./agent/backend.js";
 export { createFsRouter } from "./fs-router.js";
-export type { AgentBackend, AgentBackendOptions, AgentTransport } from "./agent/backend.js";
+export type { AgentBackend, AgentBackendOptions, AgentTransport, CaInstallResult } from "./agent/backend.js";
 export { SIGNAL_NUMBERS } from "./types.js";
 export type * from "./types.js";
 

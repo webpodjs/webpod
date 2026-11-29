@@ -28,7 +28,15 @@ const results = [];
 for (const dir of dirs) {
   for (const file of await walk(dir)) {
     const data = JSON.parse(await readFile(file, 'utf8'));
-    results.push({ name: data.browser ?? file, data });
+    if (data.results) {
+      // Multi-page report (safari-probe.mjs with several --path): one column per page.
+      for (const [path, r] of Object.entries(data.results)) {
+        const mode = path.match(/^\/(noiso|coi-sw)\//)?.[1];
+        results.push({ name: (data.browser ?? file) + (mode ? ` (${mode})` : ''), data: r });
+      }
+    } else {
+      results.push({ name: data.browser ?? file, data });
+    }
   }
 }
 results.sort((a, b) => a.name.localeCompare(b.name));

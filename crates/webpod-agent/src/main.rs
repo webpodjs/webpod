@@ -7,6 +7,8 @@
 //! `--stdio` speaks the protocol on stdin/stdout, for native tests.
 
 #[cfg(target_os = "linux")]
+mod ca;
+#[cfg(target_os = "linux")]
 mod fs;
 #[cfg(target_os = "linux")]
 mod session;
