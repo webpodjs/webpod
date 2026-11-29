@@ -4,7 +4,12 @@
  * example with webpod_fs::BlkServer on OPFS.
  *
  *   -drive if=none,id=D,format=raw,file.driver=webpod,file.channel=ID,file.size=BYTES
- *          [,file.ring-size=1048576][,readonly=on]
+ *          [,file.ring-size=1048576][,file.indirect=on[,file.indirect-min=65536]][,readonly=on]
+ *
+ * With file.indirect=on (the host supports it, docs/design/blk-indirect.md), reads and writes of
+ * at least indirect-min bytes whose buffers all lie in shared guest RAM are sent as segment lists
+ * pointing into the wasm memory instead of inline data; the host reads or writes the guest
+ * buffers in place and completes indirect reads with len 0.
  *
  * On open the request ring (engine -> host) and the completion ring (host -> engine) are
  * allocated in QEMU's linear memory and announced through Module.onWebpodChannel({ id, rx, tx,
@@ -15,8 +20,10 @@
 
 #include "qemu/osdep.h"
 #include "block/block-io.h"
+#include "exec/cpu-common.h"
 #include "block/block_int.h"
 #include "qapi/error.h"
+#include "qemu/bswap.h"
 #include "qemu/coroutine.h"
 #include "qemu/error-report.h"
 #include "qemu/main-loop.h"
@@ -32,7 +39,10 @@
 
 #define WP_BLK_REQ_HDR 24
 #define WP_BLK_CPL_HDR 12
-#define WP_BLK_MAX_TRANSFER (256 * 1024)
+#define WP_BLK_MAX_INLINE (256 * 1024)
+#define WP_BLK_MAX_INDIRECT (1024 * 1024)
+#define WP_BLK_MAX_SEGS 1024
+#define WP_BLK_F_INDIRECT 1
 
 enum {
     WP_BLK_IN = 0,
@@ -49,6 +59,7 @@ typedef struct WpBlkReq {
     uint8_t op;
     QEMUIOVector *qiov; /* IN only */
     uint32_t len;       /* IN: expected data bytes */
+    bool indirect;      /* IN: the host writes the guest buffers, completion carries no data */
     int ret;
     bool done;
     Coroutine *co;
@@ -61,6 +72,8 @@ typedef struct BDRVWebpodState {
     void *mem;
     WpRing req, cpl;
     uint8_t *buf; /* request staging buffer */
+    bool indirect;
+    uint64_t indirect_min;
     uint32_t next_id;
     QLIST_HEAD(, WpBlkReq) inflight;
     CoQueue wait_space;
@@ -78,6 +91,8 @@ static QemuOptsList runtime_opts = {
         { .name = "channel", .type = QEMU_OPT_STRING, .help = "channel id announced to the host" },
         { .name = BLOCK_OPT_SIZE, .type = QEMU_OPT_SIZE, .help = "device size in bytes" },
         { .name = "ring-size", .type = QEMU_OPT_SIZE, .help = "ring capacity (power of two)" },
+        { .name = "indirect", .type = QEMU_OPT_BOOL, .help = "segment lists into guest RAM" },
+        { .name = "indirect-min", .type = QEMU_OPT_SIZE, .help = "smallest indirect request" },
         { /* end of list */ }
     },
 };
@@ -144,7 +159,12 @@ static void wp_blk_bh(void *opaque)
         }
         switch (msg[4]) {
         case WP_BLK_S_OK:
-            if (r->op == WP_BLK_IN) {
+            if (r->op == WP_BLK_IN && r->indirect) {
+                if (dlen != 0) {
+                    wp_blk_corrupt(s, "indirect read completion with data");
+                    goto out;
+                }
+            } else if (r->op == WP_BLK_IN) {
                 if (dlen != r->len) {
                     wp_blk_corrupt(s, "short read completion");
                     goto out;
@@ -197,12 +217,64 @@ static void *wp_blk_thread(void *opaque)
     return NULL;
 }
 
+/*
+ * Writes the segment list for `len` bytes of `qiov` after the request header in `m`. Returns the
+ * number of segments, or 0 when a buffer is not in shared guest RAM (then the data goes inline).
+ */
+static uint32_t wp_blk_segments(QEMUIOVector *qiov, uint32_t len, uint8_t *m)
+{
+    uint8_t *seg = m + WP_BLK_REQ_HDR + 8;
+    uint64_t addr = 0;
+    uint32_t nseg = 0, cur = 0, left = len;
+
+    for (int i = 0; i < qiov->niov && left; i++) {
+        uint8_t *p = qiov->iov[i].iov_base;
+        uint32_t l = MIN(qiov->iov[i].iov_len, left);
+        ram_addr_t off;
+        RAMBlock *rb = qemu_ram_block_from_host(p, false, &off);
+
+        if (!l) {
+            continue;
+        }
+        if (!rb || !qemu_ram_is_shared(rb) || off + l > qemu_ram_get_used_length(rb)) {
+            return 0;
+        }
+        if (cur && addr + cur == (uintptr_t)p) {
+            cur += l; /* contiguous with the previous element */
+        } else {
+            if (cur) {
+                if (nseg == WP_BLK_MAX_SEGS) {
+                    return 0;
+                }
+                stq_le_p(seg + 16 * nseg, addr);
+                stl_le_p(seg + 16 * nseg + 8, cur);
+                stl_le_p(seg + 16 * nseg + 12, 0);
+                nseg++;
+            }
+            addr = (uintptr_t)p;
+            cur = l;
+        }
+        left -= l;
+    }
+    if (left || !cur || nseg == WP_BLK_MAX_SEGS) {
+        return 0;
+    }
+    stq_le_p(seg + 16 * nseg, addr);
+    stl_le_p(seg + 16 * nseg + 8, cur);
+    stl_le_p(seg + 16 * nseg + 12, 0);
+    nseg++;
+    stl_le_p(m + WP_BLK_REQ_HDR, nseg);
+    stl_le_p(m + WP_BLK_REQ_HDR + 4, 0);
+    return nseg;
+}
+
 /* Sends one request and waits for its completion. */
-static int coroutine_fn wp_blk_submit(BlockDriverState *bs, uint8_t op, uint64_t offset,
-                                      uint32_t len, QEMUIOVector *qiov)
+static int coroutine_fn wp_blk_submit_one(BlockDriverState *bs, uint8_t op, uint64_t offset,
+                                          uint32_t len, QEMUIOVector *qiov)
 {
     BDRVWebpodState *s = bs->opaque;
-    uint32_t data = op == WP_BLK_OUT ? len : 0;
+    bool rw = op == WP_BLK_IN || op == WP_BLK_OUT;
+    bool try_indirect = rw && s->indirect && len >= s->indirect_min && len <= WP_BLK_MAX_INDIRECT;
     uint64_t sector = offset >> BDRV_SECTOR_BITS;
     uint32_t field = (op == WP_BLK_DISCARD || op == WP_BLK_WRITE_ZEROES) ?
                      len >> BDRV_SECTOR_BITS : len;
@@ -217,18 +289,33 @@ static int coroutine_fn wp_blk_submit(BlockDriverState *bs, uint8_t op, uint64_t
     }
     r.id = s->next_id++;
     for (;;) {
+        uint32_t size, nseg = 0;
+
         if (s->corrupt) {
             return -EIO;
         }
         memset(m, 0, WP_BLK_REQ_HDR);
-        memcpy(m, &r.id, 4);
+        stl_le_p(m, r.id);
         m[4] = op;
-        memcpy(m + 8, &sector, 8);
-        memcpy(m + 16, &field, 4);
-        if (data) {
-            qemu_iovec_to_buf(qiov, 0, m + WP_BLK_REQ_HDR, data);
+        stq_le_p(m + 8, sector);
+        stl_le_p(m + 16, field);
+        if (try_indirect) {
+            nseg = wp_blk_segments(qiov, len, m);
         }
-        ret = wp_ring_push(&s->req, m, WP_BLK_REQ_HDR + data, &notify);
+        if (nseg) {
+            m[5] = WP_BLK_F_INDIRECT;
+            size = WP_BLK_REQ_HDR + 8 + 16 * nseg;
+        } else if (len > WP_BLK_MAX_INLINE && rw) {
+            return -EAGAIN; /* not indirect and too large inline: the caller splits it */
+        } else {
+            uint32_t data = op == WP_BLK_OUT ? len : 0;
+            if (data) {
+                qemu_iovec_to_buf(qiov, 0, m + WP_BLK_REQ_HDR, data);
+            }
+            size = WP_BLK_REQ_HDR + data;
+        }
+        r.indirect = nseg != 0;
+        ret = wp_ring_push(&s->req, m, size, &notify);
         if (ret == 0) {
             break;
         }
@@ -247,6 +334,40 @@ static int coroutine_fn wp_blk_submit(BlockDriverState *bs, uint8_t op, uint64_t
     }
     QLIST_REMOVE(&r, next);
     return r.ret;
+}
+
+/*
+ * Sends a request, splitting reads and writes that cannot go indirect into inline pieces that
+ * fit the ring (max_transfer is 1 MiB with indirect on, 256 KiB inline).
+ */
+static int coroutine_fn wp_blk_submit(BlockDriverState *bs, uint8_t op, uint64_t offset,
+                                      uint32_t len, QEMUIOVector *qiov)
+{
+    BDRVWebpodState *s = bs->opaque;
+
+    if ((op == WP_BLK_IN || op == WP_BLK_OUT) && len > WP_BLK_MAX_INLINE) {
+        if (s->indirect && len >= s->indirect_min) {
+            int ret = wp_blk_submit_one(bs, op, offset, len, qiov);
+            if (ret != -EAGAIN) {
+                return ret;
+            }
+        }
+        for (uint32_t done = 0; done < len;) {
+            uint32_t n = MIN(len - done, WP_BLK_MAX_INLINE);
+            QEMUIOVector piece;
+            int ret;
+
+            qemu_iovec_init_slice(&piece, qiov, done, n);
+            ret = wp_blk_submit_one(bs, op, offset + done, n, &piece);
+            qemu_iovec_destroy(&piece);
+            if (ret < 0) {
+                return ret;
+            }
+            done += n;
+        }
+        return 0;
+    }
+    return wp_blk_submit_one(bs, op, offset, len, qiov);
 }
 
 static int coroutine_fn wp_blk_co_preadv(BlockDriverState *bs, int64_t offset, int64_t bytes,
@@ -286,8 +407,10 @@ static int64_t coroutine_fn wp_blk_co_getlength(BlockDriverState *bs)
 
 static void wp_blk_refresh_limits(BlockDriverState *bs, Error **errp)
 {
+    BDRVWebpodState *s = bs->opaque;
+
     bs->bl.request_alignment = BDRV_SECTOR_SIZE;
-    bs->bl.max_transfer = WP_BLK_MAX_TRANSFER;
+    bs->bl.max_transfer = s->indirect ? WP_BLK_MAX_INDIRECT : WP_BLK_MAX_INLINE;
     bs->bl.max_pdiscard = 1u << 30;
     bs->bl.max_pwrite_zeroes = 1u << 30;
 }
@@ -307,12 +430,14 @@ static int wp_blk_open(BlockDriverState *bs, QDict *options, int flags, Error **
     s->channel = g_strdup(qemu_opt_get(opts, "channel"));
     s->size = qemu_opt_get_size(opts, BLOCK_OPT_SIZE, 0);
     cap = qemu_opt_get_size(opts, "ring-size", 1 << 20);
+    s->indirect = qemu_opt_get_bool(opts, "indirect", false);
+    s->indirect_min = qemu_opt_get_size(opts, "indirect-min", 64 * 1024);
     if (!s->channel || !s->size || s->size % BDRV_SECTOR_SIZE) {
         error_setg(errp, "webpod block: channel and a size multiple of 512 are required");
         ret = -EINVAL;
         goto out;
     }
-    if (cap & (cap - 1) || cap / 2 - 4 < WP_BLK_CPL_HDR + WP_BLK_MAX_TRANSFER ||
+    if (cap & (cap - 1) || cap / 2 - 4 < WP_BLK_CPL_HDR + WP_BLK_MAX_INLINE ||
         cap > (1u << 30)) {
         error_setg(errp, "webpod block: ring-size must be a power of two >= 1 MiB");
         ret = -EINVAL;
@@ -323,7 +448,7 @@ static int wp_blk_open(BlockDriverState *bs, QDict *options, int flags, Error **
     memset(s->mem, 0, 2 * region);
     wp_ring_init(&s->cpl, s->mem, cap);
     wp_ring_init(&s->req, (uint8_t *)s->mem + region, cap);
-    s->buf = g_malloc(WP_BLK_REQ_HDR + WP_BLK_MAX_TRANSFER);
+    s->buf = g_malloc(WP_BLK_REQ_HDR + MAX(WP_BLK_MAX_INLINE, 8 + 16 * WP_BLK_MAX_SEGS));
     QLIST_INIT(&s->inflight);
     qemu_co_queue_init(&s->wait_space);
     s->bh = aio_bh_new(bdrv_get_aio_context(bs), wp_blk_bh, s);

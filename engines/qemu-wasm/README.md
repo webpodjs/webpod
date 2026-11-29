@@ -95,7 +95,11 @@ the demo reads them. Boot to shell, headless Chromium: threshold 1500: 12.3 s, 2
 by the host (`webpod-fs` WorkspaceFs in `packages/fs-worker`), and the guest mounts it from
 `webpod.9p=tag:mountpoint:msize` on the kernel command line with
 `trans=virtio,version=9p2000.L,cache=none,access=client,posixacl`. Block devices take `blockSize`
-(default 4096, the BlkServer block size) as logical/physical block size.
+(default 4096, the BlkServer block size) as logical/physical block size, and `indirect: true`
+(when the host supports it, e.g. the FS Worker's `volumes`; `indirectMin`, default 64 KiB) to send
+large reads and writes as segment lists pointing into guest RAM (`docs/design/blk-indirect.md`;
+`max_transfer` 1 MiB, inline pieces of 256 KiB otherwise). Measured with the FS Worker: reading
+the 8 MiB root disk raw after drop_caches takes 1.45 s indirect vs 1.93 s inline.
 
 `channels` is sent as soon as the device rings exist, before machine init completes: QEMU
 touches disks while realizing virtio-blk, so block servers must attach on `channels` (the argv
