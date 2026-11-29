@@ -19,11 +19,13 @@ mod tests;
 
 pub use device::{DirtyMap, Tracked, restore_volume, snapshot_volume};
 pub use export::{export_snapshot, import_snapshot};
-pub use fetch::import_volume;
+pub use fetch::{import_packed, import_volume};
 pub use index::{SnapshotInfo, Snapshots, valid_name};
 pub use memory::{
     BINDING_KEYS, LoadedRam, RamSink, RamSource, check_binding, restore_ram, snapshot_ram,
 };
+#[cfg(all(target_arch = "wasm32", feature = "bindings"))]
+pub(crate) use store::put_chunk;
 pub use store::{BlobStore, MemoryBlobStore, decode_chunk, encode_chunk};
 pub use stream::{ChunkSink, ChunkSource};
 

@@ -17,15 +17,15 @@ use wasm_bindgen_futures::{JsFuture, future_to_promise};
 
 use super::volume::{AnyChunkCache, DataBackend, DataDevice, OnConflict, PodVolumes, VolumeSpec};
 use super::workspace::{Ephemeral, WebWorkspace, now, open_workspace};
-use super::{ImageFetcher, VolumeLock};
+use super::{HttpRangeFetcher, ImageFetcher, VolumeLock};
 use crate::blk_server::BlkServer;
 use crate::device::BlockDevice;
-use crate::image::LazyImage;
+use crate::image::{LazyImage, PackedFetcher};
 use crate::p9::P9Server;
 use crate::snapshot::{
     ChunkSink, ChunkSource, LoadedRam, Manifest, RamSink, RamSource, SnapshotInfo, Snapshots,
-    Tracked, check_binding, export_snapshot, import_snapshot, import_volume, restore_ram,
-    restore_volume, snapshot_ram, snapshot_volume,
+    Tracked, check_binding, export_snapshot, import_packed, import_snapshot, import_volume,
+    put_chunk, restore_ram, restore_volume, snapshot_ram, snapshot_volume,
 };
 use crate::workspace::Workspace;
 
@@ -928,6 +928,39 @@ pub struct SnapshotStore {
     fifo: Rc<Fifo>,
     /// RAM read ahead by `prefetchRam`, used by the next `restoreRam` of the same manifest.
     prefetched: Rc<RefCell<Option<LoadedRam>>>,
+    /// RAM chunks `importBoot` downloaded but did not store yet (`persistRam`): writing them is
+    /// most of an import's time, which the pod's resume waits for.
+    unpersisted: Unpersisted,
+}
+
+type Unpersisted = Rc<RefCell<Vec<(crate::image::Hash, Rc<[u8]>)>>>;
+
+/// Stores the chunks `importBoot` left in memory, before anything reads RAM chunks from `store`.
+async fn drain<S: crate::snapshot::BlobStore>(
+    pending: &Unpersisted,
+    store: &mut S,
+) -> crate::Result<()> {
+    let chunks = std::mem::take(&mut *pending.borrow_mut());
+    for (h, d) in &chunks {
+        put_chunk(store, h, d).await?;
+    }
+    Ok(())
+}
+
+/// Lets the Worker's other tasks (guest I/O, messages) run.
+async fn next_task() {
+    let p = Promise::new(&mut |resolve, _| {
+        let g = js_sys::global();
+        match Reflect::get(&g, &"setTimeout".into()).map(JsCast::unchecked_into::<Function>) {
+            Ok(f) => {
+                let _ = f.call2(&g, &resolve, &JsValue::from(0));
+            }
+            Err(_) => {
+                let _ = resolve.call0(&JsValue::NULL);
+            }
+        }
+    });
+    let _ = JsFuture::from(p).await;
 }
 
 #[wasm_bindgen]
@@ -940,6 +973,7 @@ impl SnapshotStore {
             snaps: Rc::new(RefCell::new(Some(Snapshots::new(store)))),
             fifo: Rc::new(Fifo::default()),
             prefetched: Rc::new(RefCell::new(None)),
+            unpersisted: Rc::default(),
         })
     }
 }
@@ -1027,7 +1061,9 @@ impl SnapshotStore {
     /// can be posted to the page and downloaded.
     #[wasm_bindgen(js_name = exportFile)]
     pub fn export_file(&self, name: String) -> Promise {
+        let unpersisted = self.unpersisted.clone();
         with_snaps!(self, |s| async {
+            drain(&unpersisted, s.store()).await.map_err(err_js)?;
             match s.store() {
                 AnyBlobStore::Opfs(o) => {
                     let exports = super::chunk_cache::subdir(o.root(), "exports", true)
@@ -1125,8 +1161,16 @@ impl SnapshotStore {
     #[wasm_bindgen(js_name = prefetchRam)]
     pub fn prefetch_ram(&self, manifest: Vec<u8>) -> Promise {
         let prefetched = self.prefetched.clone();
+        let unpersisted = self.unpersisted.clone();
         with_snaps!(self, |s| async {
             let m = Manifest::decode(&manifest).map_err(err_js)?;
+            // Already in memory (importBoot keeps the RAM it downloaded).
+            if let Some(p) = prefetched.borrow().as_ref()
+                && p.manifest().id() == m.id()
+            {
+                return Ok(JsValue::from(p.bytes() as f64));
+            }
+            drain(&unpersisted, s.store()).await.map_err(err_js)?;
             let loaded = LoadedRam::load(&m, s.store()).await.map_err(err_js)?;
             let n = loaded.bytes();
             *prefetched.borrow_mut() = Some(loaded);
@@ -1134,9 +1178,51 @@ impl SnapshotStore {
         })
     }
 
+    /// Stores the RAM chunks `importBoot` kept in memory, a few at a time with the Worker's other
+    /// tasks in between (call it once the pod has resumed). Anything that reads RAM chunks from
+    /// the store stores them first anyway.
+    #[wasm_bindgen(js_name = persistRam)]
+    pub fn persist_ram(&self) -> Promise {
+        let (snaps, fifo, pending) = (
+            self.snaps.clone(),
+            self.fifo.clone(),
+            self.unpersisted.clone(),
+        );
+        future_to_promise(async move {
+            loop {
+                let batch: Vec<_> = {
+                    let mut p = pending.borrow_mut();
+                    let n = p.len().min(4);
+                    p.drain(..n).collect()
+                };
+                if batch.is_empty() {
+                    return Ok(JsValue::UNDEFINED);
+                }
+                {
+                    let _t = fifo.ticket().await;
+                    let mut s = snaps
+                        .borrow_mut()
+                        .take()
+                        .ok_or_else(|| JsValue::from_str("closed"))?;
+                    let mut r = Ok(());
+                    for (h, d) in &batch {
+                        r = put_chunk(s.store(), h, d).await;
+                        if r.is_err() {
+                            break;
+                        }
+                    }
+                    *snaps.borrow_mut() = Some(s);
+                    r.map_err(err_js)?;
+                }
+                next_task().await;
+            }
+        })
+    }
+
     #[wasm_bindgen(js_name = restoreRam)]
     pub fn restore_ram_js(&self, manifest: Vec<u8>, ram: Uint8Array, fresh: bool) -> Promise {
         let prefetched = self.prefetched.clone();
+        let unpersisted = self.unpersisted.clone();
         with_snaps!(self, |s| async {
             let m = Manifest::decode(&manifest).map_err(err_js)?;
             if m.image_size() > u64::from(ram.length()) {
@@ -1149,9 +1235,12 @@ impl SnapshotStore {
                 Some(loaded) if *loaded.manifest() == m => {
                     loaded.fill(&mut JsRam(ram), fresh).map_err(err_js)?
                 }
-                _ => restore_ram(&m, s.store(), &mut JsRam(ram), fresh)
-                    .await
-                    .map_err(err_js)?,
+                _ => {
+                    drain(&unpersisted, s.store()).await.map_err(err_js)?;
+                    restore_ram(&m, s.store(), &mut JsRam(ram), fresh)
+                        .await
+                        .map_err(err_js)?
+                }
             };
             Ok(JsValue::from(n as f64))
         })
@@ -1214,6 +1303,41 @@ fn json_str(v: &JsValue, path: &[&str]) -> Option<String> {
         .or_else(|| cur.as_f64().map(|n| n.to_string()))
 }
 
+/// Imports one published volume (`url`, a `webpod-build` output) into `store`: through its pack
+/// when there is a usable one (the missing chunks in a few coalesced ranges, 4 at a time), else
+/// from the raw blob. `on_chunk` sees the chunks a pack delivered, which are stored too unless
+/// `persist` is false. Returns the bytes downloaded.
+async fn import_published<S: crate::snapshot::BlobStore>(
+    url: &str,
+    packed: Option<&str>,
+    m: &Manifest,
+    store: &mut S,
+    persist: bool,
+    mut on_chunk: impl FnMut(usize, Vec<u8>),
+) -> crate::Result<u64> {
+    if let Some(pu) = packed {
+        let mut pf = PackedFetcher::new(HttpRangeFetcher::new(pu), m);
+        let fetcher = || HttpRangeFetcher::new(pu);
+        match import_packed(
+            &mut pf,
+            fetcher,
+            m,
+            store,
+            4 << 20,
+            4,
+            persist,
+            &mut on_chunk,
+        )
+        .await
+        {
+            Ok(n) => return Ok(pf.transferred() + n),
+            Err(e) if pf.loaded() => return Err(e),
+            Err(_) => {} // no usable pack: the raw blob
+        }
+    }
+    import_volume(&mut HttpRangeFetcher::new(url), m, store, 4 << 20).await
+}
+
 #[wasm_bindgen]
 impl SnapshotStore {
     /// Imports a published boot snapshot (`webpod-build snapshot` output under `base_url`,
@@ -1223,7 +1347,10 @@ impl SnapshotStore {
     /// downloads nothing but `boot.json` and the manifests.
     #[wasm_bindgen(js_name = importBoot)]
     pub fn import_boot(&self, base_url: String, name: String) -> Promise {
+        let prefetched = self.prefetched.clone();
+        let unpersisted = self.unpersisted.clone();
         with_snaps!(self, |s| async {
+            drain(&unpersisted, s.store()).await.map_err(err_js)?;
             let hdr = super::fetch_bytes(&format!("{base_url}boot.json"))
                 .await
                 .map_err(err_js)?;
@@ -1253,11 +1380,25 @@ impl SnapshotStore {
                     )));
                 }
                 let packed = json_str(&hdr, &[vol, "packed"]).map(|f| format!("{base_url}{f}"));
-                let mut f = ImageFetcher::new(&url, packed.as_deref(), &m);
-                let raw = import_volume(&mut f, &m, s.store(), 4 << 20)
+                // The RAM is restored next: what was downloaded (verified) stays in memory for
+                // prefetch-memory, and is stored after the resume (persistRam).
+                let ram = vol == "ram";
+                let mut known = std::collections::HashMap::new();
+                fetched +=
+                    import_published(&url, packed.as_deref(), &m, s.store(), !ram, |i, d| {
+                        if ram {
+                            known.insert(*m.hash(i), Rc::<[u8]>::from(d));
+                        }
+                    })
                     .await
                     .map_err(err_js)?;
-                fetched += f.transferred().unwrap_or(raw);
+                if ram {
+                    let loaded = LoadedRam::assemble(&m, &known, s.store())
+                        .await
+                        .map_err(err_js)?;
+                    *prefetched.borrow_mut() = Some(loaded);
+                    unpersisted.borrow_mut().extend(known);
+                }
                 vols.push((vol.to_string(), m));
             }
             let dev_file = json_str(&hdr, &["devstate", "file"])

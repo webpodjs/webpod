@@ -184,13 +184,18 @@ the host's firmware.
 `<image>/boot/` is published next to the image. On a pod's first boot:
 
 1. FS Worker `fetch-boot-snapshot { url, name }` imports it into the pod's snapshot store
-   (`SnapshotStore.importBoot`, `webpod_fs::snapshot::import_volume`): it fetches `boot.json`
-   and the two manifests, downloads only the distinct non-zero chunks the store lacks over HTTP
-   Range (consecutive chunks coalesced into requests of up to 4 MiB; from the packed files
-   `ram.img.wpz` / `data.img.wpz` when `boot.json` lists them, `docs/storage.md`), verifies
-   each chunk against its manifest hash and the device state against `boot.json`'s sha256, and
-   records the binding as the snapshot's metadata (`kind: "boot"`). A second import downloads
-   only `boot.json`, the manifests and the device state.
+   (`SnapshotStore.importBoot`): it fetches `boot.json` and the two manifests, downloads only
+   the distinct non-zero chunks the store lacks over HTTP Range, verifies each chunk against its
+   manifest hash and the device state against `boot.json`'s sha256, and records the binding as
+   the snapshot's metadata (`kind: "boot"`). From the packed files (`ram.img.wpz` /
+   `data.img.wpz`, `docs/storage.md`; `webpod_fs::snapshot::import_packed`) the missing chunks
+   are read as their pack ranges, which are back to back for a fresh import (zero chunks take no
+   room in a pack): a few requests of up to 4 MiB, 4 at a time. Without a pack, from the raw
+   files (`import_volume`: index-consecutive chunks per request). The RAM's chunks stay in
+   memory for `prefetch-memory` and are stored only after the resume (`persistRam`, a few at a
+   time, from 3 s after `restore-memory`, or before anything reads RAM chunks from the store):
+   writing ~100 MB of chunks to OPFS was most of an import. A second import downloads only
+   `boot.json`, the manifests and the device state.
 2. `memory-snapshot-check` against the engine's actual binding; any mismatch -> cold boot.
 3. FS Worker `restore { name }` (or `init.restore`) before the engine attaches: the data disk
    gets the snapshot's ext4 (the pod's data disk must be at least as large).
@@ -207,7 +212,14 @@ It reads `boot.json` first and takes memory, vCPUs and `kernelCmdline` from its 
 when the caller left them to their defaults (on every boot, so the machine keeps matching); the
 binding check is restore-memory's. A failure anywhere cold boots with a fresh FS Worker.
 
-Measured with the base image's boot snapshot served locally (fs-worker e2e, `BOOT_DIR=...`):
+The node image's warmed boot snapshot (26 MB packed, 89 MB of RAM), fs-worker e2e
+(`BOOT_DIR=...`): import 3.0 / 6.8 s (Chromium / Firefox) before the pack ranges and deferred
+RAM storage, 1.3 / 1.7 s after (WebKit 1.7 s); with 50 ms per request (`LATENCY_MS=50`), 57 -> 21
+requests to the server, 5.4 -> 3.8 s before the deferral. restore-memory without a separate
+prefetch: 1.3 s -> 0.07 s. A new mini-ide pod is ready 3.2-3.5 s after the page loads in
+Chromium (was 6.8-7.5 s) and 4.3-4.4 s in Firefox.
+
+Earlier, the base image's boot snapshot served locally (fs-worker e2e, `BOOT_DIR=...`):
 
 | | Chromium | Firefox | WebKit (IDB) |
 |---|---|---|---|
