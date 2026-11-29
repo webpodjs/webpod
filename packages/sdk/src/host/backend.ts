@@ -148,6 +148,16 @@ async function mountShares(agent: AgentBackend, shares: ShareAttachment[], host:
   }
 }
 
+/** Installs the pod CA in the guest's trust stores; `settled` is its background settle step. */
+async function installPodCa(agent: AgentBackend, pem: string, host: PodHost): Promise<{ settled: Promise<string[]> }> {
+  const result = await agent.installCa(pem);
+  if (result.bundle === null) throw new WebPodError("EINVAL", `CA not installed: ${result.warnings.join("; ")}`);
+  for (const w of result.warnings) console.warn(`webpod-agent: CA: ${w}`);
+  host.mark("ca installed");
+  result.settled.then((ws) => ws.forEach((w) => console.warn(`webpod-agent: CA: ${w}`))).catch(() => {});
+  return { settled: result.settled };
+}
+
 /** Lazily unmounts `mountPoint` in the guest; false when nothing was mounted there. */
 async function detachMount(agent: AgentBackend, mountPoint: string): Promise<boolean> {
   const p = agent.spawn({ command: "umount", args: ["-l", mountPoint], cwd: "/", user: "0:0" });
@@ -384,22 +394,28 @@ async function bootEngine(
       onPageChanges: (events) => void agent?.notifyChanges(events).catch(() => {}),
     });
   }
+  let caSettled: Promise<string[]> | null = null;
   try {
     // TLS interception: the net Worker's CA unless the caller brings one.
     const caCertificate = options.caCertificate ?? ((await options.net?.caCertificate?.()) || undefined);
-    agent = await createAgentBackend({
+    const a = await createAgentBackend({
       transport: host.agent,
-      caCertificate,
       mounts,
       helloTimeoutMs: options.bootTimeoutMs ?? 120000,
       resume: snapshot !== undefined,
     });
-    // A resumed guest has the snapshot's clock and RNG state: reset both (every resumed Pod would
-    // otherwise share the same RNG).
-    if (snapshot !== undefined) await agent.reseed();
-    // A boot snapshot is taken before the shares are mounted: nothing to detach after it; nor after
-    // a memory snapshot whose 9P session came back with it.
-    await mountShares(agent, fsAttachment?.shares ?? [], host, options.onLog, snapshot !== undefined && snapshot !== BOOT_SNAPSHOT && !workspaceSession);
+    agent = a;
+    host.mark("agent connected");
+    // The agent runs each of these in a thread of its own, so they go out together: the pod CA, a
+    // resumed guest's clock and RNG (every resumed Pod would otherwise share the snapshot's RNG),
+    // and the shared folders. A boot snapshot is taken before the shares are mounted, so nothing is
+    // detached after it; nor after a memory snapshot whose 9P session came back with it.
+    const [ca] = await Promise.all([
+      caCertificate !== undefined ? installPodCa(a, caCertificate, host) : null,
+      snapshot !== undefined ? a.reseed() : null,
+      mountShares(a, fsAttachment?.shares ?? [], host, options.onLog, snapshot !== undefined && snapshot !== BOOT_SNAPSHOT && !workspaceSession),
+    ]);
+    caSettled = ca?.settled ?? null;
   } catch (e) {
     await host.stop();
     throw e;
@@ -431,7 +447,7 @@ async function bootEngine(
       return ready.agent;
     },
     get caSettled() {
-      return ready.caSettled;
+      return caSettled;
     },
     fs: ready.fs,
     spawn: (req) => ready.spawn(req),
