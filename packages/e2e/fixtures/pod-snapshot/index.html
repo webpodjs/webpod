@@ -16,6 +16,8 @@
   const log = (s) => (out.textContent += s + "\n");
   // ?noblk=1: the FS Worker only stores the snapshot; the guest stays in its initramfs.
   const noblk = q.get("noblk") === "1";
+  // ?ws=1: with the /workspace share (mounted by the SDK), used across the snapshot.
+  const withWs = q.get("ws") === "1";
   const fs = async () => {
     log("fs: creating FS Worker");
     const a = await makeFs();
@@ -31,7 +33,7 @@
       imageUrl: "/images/base/root.erofs",
       manifestUrl: "/images/base/root.erofs.wpim",
       dataSize: 256 << 20,
-      workspace: false,
+      workspace: withWs ? { mountPoint: "/workspace" } : false,
       ...(phase === "resume" ? { restore: "warm" } : {}),
     }, { onLog: (l, t) => log(`[fs ${l}] ${t}`) });
   window.__podSnapshot = (async () => {
@@ -67,6 +69,10 @@
       if (phase === "take") {
         await step("writeFile marker", () => p.fs.writeFile(noblk ? "/tmp/marker.txt" : "/root/marker.txt", "before snapshot"));
         await step("writeFile ram", () => p.fs.writeFile("/tmp/ram.txt", "tmpfs only"));
+        if (withWs) {
+          await step("workspace write", () => p.fs.writeFile("/workspace/before.txt", "ws before"));
+          result.wsBefore = (await step("exec cat workspace", () => p.exec("cat", ["/workspace/before.txt"]))).stdout;
+        }
         // State that only lives in RAM: a shell variable in a background process.
         p.spawn("sh", ["-c", "X=ram-only; while :; do sleep 1; done"]);
         const t1 = performance.now();
@@ -82,6 +88,12 @@
         result.date = (await step("exec date", () => p.exec("date", ["+%s"]))).stdout.trim();
         result.hostNow = Math.round(Date.now() / 1000);
         result.ps = (await step("exec ps", () => p.exec("ps", ["-o", "args"]))).stdout;
+        if (withWs) {
+          result.wsMounts = (await step("exec mounts", () => p.exec("sh", ["-c", "grep ' /workspace ' /proc/mounts"]))).stdout;
+          const r = await step("exec cat workspace", () => p.exec("sh", ["-c", "cat /workspace/before.txt && echo guest after > /workspace/after.txt"]));
+          result.wsAfter = r.stdout + r.stderr;
+          result.wsPage = await step("workspace read", () => p.fs.readFile("/workspace/after.txt", "utf8").catch((e) => e.code));
+        }
       }
       await step("dispose", () => p.dispose());
       result.ok = true;

@@ -118,9 +118,16 @@ const STATE_FILE = "/tmp/webpod-snapshot.state";
  * that still mounts it) is skipped by the agent or reported busy. Pod.boot resolves after this,
  * so nothing sees the mount point before. A failed mount leaves the guest without it (warned).
  */
-async function mountShares(agent: AgentBackend, shares: ShareAttachment[], host: PodHost, onLog?: (level: string, text: string) => void): Promise<void> {
+async function mountShares(agent: AgentBackend, shares: ShareAttachment[], host: PodHost, onLog: ((level: string, text: string) => void) | undefined, resumed: boolean): Promise<void> {
   for (const s of shares) {
     if (!s.mountPoint) continue;
+    // A guest resumed from a memory snapshot may still have the share mounted, on the snapshot's
+    // 9P session: this FS Worker does not know those fids (until snapshots carry the session,
+    // (B)). Detach that mount and mount it again; handles opened in it are lost.
+    if (resumed && (await detachMount(agent, s.mountPoint))) {
+      host.mark(`${s.mountPoint} remounted`);
+      onLog?.("warn", `workspace remounted, open handles invalidated (${s.mountPoint})`);
+    }
     try {
       await agent.mount(s.id, s.mountPoint, "9p", `trans=virtio,version=9p2000.L,msize=${s.msize},cache=none,access=client,posixacl`);
       host.mark(`mounted ${s.mountPoint}`);
@@ -130,6 +137,14 @@ async function mountShares(agent: AgentBackend, shares: ShareAttachment[], host:
       else onLog?.("warn", `mount ${s.id} on ${s.mountPoint}: ${(e as Error).message}`);
     }
   }
+}
+
+/** Lazily unmounts `mountPoint` in the guest; false when nothing was mounted there. */
+async function detachMount(agent: AgentBackend, mountPoint: string): Promise<boolean> {
+  const p = agent.spawn({ command: "umount", args: ["-l", mountPoint], cwd: "/", user: "0:0" });
+  void p.stdout.cancel().catch(() => {});
+  void p.stderr.cancel().catch(() => {});
+  return (await p.exit.catch(() => ({ code: 1 }))).code === 0;
 }
 
 /** Snapshot metadata is string-valued (FS Worker snapshot index). */
@@ -314,7 +329,7 @@ async function bootEngine(
     // A resumed guest has the snapshot's clock and RNG state: reset both (every resumed Pod would
     // otherwise share the same RNG).
     if (snapshot !== undefined) await agent.reseed();
-    await mountShares(agent, fsAttachment?.shares ?? [], host, options.onLog);
+    await mountShares(agent, fsAttachment?.shares ?? [], host, options.onLog, snapshot !== undefined);
   } catch (e) {
     await host.stop();
     throw e;
