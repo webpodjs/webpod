@@ -15,7 +15,7 @@ const engineFs = new Map();
 let preparedWith = null;
 // Engine statistics (webpod-stats.h v4): only the 9p requests in flight matter here.
 let stats = null;
-const p9Inflight = (n) => stats.setBigUint64(136, BigInt(n), true);
+const p9Inflight = (n) => stats.setUint32(136, n, true);
 let preSaveFails = workerData?.preSaveFail ?? 0;
 let migration = "completed";
 const RAM_SIZE = 1 << 20;
@@ -190,9 +190,9 @@ function serveQmp(rx, tx) {
           break;
         case "migrate":
           if (status !== "paused") await reply({ error: { class: "GenericError", desc: "not stopped" }, id: cmd.id });
-          else if (stats.getBigUint64(136, true) > 0n || preSaveFails > 0) {
+          else if (stats.getUint32(136, true) > 0 || preSaveFails > 0) {
             // Like the 9p device's pre_save: refused, the guest stays paused.
-            post({ type: "log", level: "info", text: `mock engine: pre-save failed (9p in flight ${stats.getBigUint64(136, true)})` });
+            post({ type: "log", level: "info", text: `mock engine: pre-save failed (9p in flight ${stats.getUint32(136, true)})` });
             preSaveFails--;
             migration = "failed";
             await ok();
