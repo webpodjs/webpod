@@ -9,6 +9,7 @@
 //! - [`mem`] and [`virtqueue`]: guest physical memory access and a virtio 1.x split virtqueue,
 //!   for engines that expose guest RAM and queue doorbells and let the host run the device.
 //! - [`msg`]: fixed-size doorbell and interrupt messages that travel over a ring.
+//! - [`blk`]: block request / completion encoding for channel mode.
 //!
 //! The crate is `no_std` and allocation-free so that every engine and Worker can link it.
 
@@ -17,6 +18,7 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod blk;
 pub mod mem;
 pub mod msg;
 pub mod ring;
