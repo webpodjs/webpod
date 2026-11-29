@@ -1,0 +1,11 @@
+[package]
+name = "webpod-agent"
+description = "In-guest agent (static musl binary): process spawn, stdio, signals, PTY and FS notifications over vsock."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,11 @@
+[package]
+name = "webpod-net"
+description = "Browser-side network stack: smoltcp, DNS (fake-IP / DoH), transparent HTTP(S) proxy, egress routing (fetch / WebSocket / CORS proxy / relay)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true

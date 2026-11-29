@@ -1,0 +1,11 @@
+[package]
+name = "webpod-relay-proto"
+description = "L4 multiplexing relay protocol (OPEN / DATA / FIN / RST / WINDOW) shared by browser, edge and self-hosted relays."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true

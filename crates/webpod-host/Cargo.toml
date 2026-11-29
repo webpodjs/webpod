@@ -1,0 +1,11 @@
+[package]
+name = "webpod-host"
+description = "wasm-bindgen entry point and Worker orchestration for the browser host."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true

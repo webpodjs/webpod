@@ -1,0 +1,11 @@
+[package]
+name = "webpod-fs"
+description = "Storage: OPFS / IndexedDB block and file stores, lazy-loaded read-only base images, snapshots."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true

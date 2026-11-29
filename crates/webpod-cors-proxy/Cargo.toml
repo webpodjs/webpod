@@ -1,0 +1,11 @@
+[package]
+name = "webpod-cors-proxy"
+description = "Reference CORS proxy implementing the webpod CORS proxy protocol."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true

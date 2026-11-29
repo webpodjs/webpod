@@ -1,0 +1,11 @@
+[package]
+name = "webpod-build"
+description = "CLI: OCI image -> webpod image (chunked EROFS, kernel, boot snapshot, manifest)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true

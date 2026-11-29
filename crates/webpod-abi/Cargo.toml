@@ -1,0 +1,11 @@
+[package]
+name = "webpod-abi"
+description = "Engine <-> host ABI: guest physical memory, virtqueues, interrupts. Engines (QEMU-Wasm, Rust JIT) implement this; device backends depend only on it."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true

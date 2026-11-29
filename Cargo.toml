@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/mirrorange/webpod"
+rust-version = "1.85"
+
+[workspace.dependencies]
+webpod-abi = { path = "crates/webpod-abi" }
+webpod-virtio = { path = "crates/webpod-virtio" }
+webpod-net = { path = "crates/webpod-net" }
+webpod-fs = { path = "crates/webpod-fs" }
+webpod-relay-proto = { path = "crates/webpod-relay-proto" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
