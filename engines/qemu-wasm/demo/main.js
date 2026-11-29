@@ -82,7 +82,9 @@ xterm.onData((s) => {
 
 const manifest = await (await fetch("./engine-manifest.json")).json();
 const assets = Object.fromEntries(
-  Object.entries(manifest).map(([k, v]) => [k, new URL(v, location.href).href]),
+  Object.entries(manifest)
+    .filter(([, v]) => typeof v === "string")
+    .map(([k, v]) => [k, new URL(v, location.href).href]),
 );
 let fsWorker = null;
 let fsDevices = [];

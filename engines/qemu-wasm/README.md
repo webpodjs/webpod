@@ -53,7 +53,7 @@ Outputs (`dist/`):
 |---|---|---|
 | `qemu-system-x86_64.js` / `.wasm` / `.worker.js` | 11.7 MB wasm | ES module factory, pthread worker |
 | `webpod-guest.data` + `webpod-guest-load.js` | 5.5 MB | emscripten preload package mounted at `/pack` |
-| `engine-manifest.json` | | asset names, keys as in the boot message (`js`, `wasm`, `worker`, `data`, `dataLoader`) |
+| `engine-manifest.json` | | asset names, keys as in the boot message (`js`, `wasm`, `worker`, `data`, `dataLoader`, `qemuArgs`); `build` (`commit`, wasm sha256) and `kernel` (`bzImage`, `initramfs` sha256) bind snapshots to this build. String values are asset paths, objects are metadata |
 | `engine-worker.js` | | the engine Worker |
 | `guest/bzImage`, `guest/initramfs.cpio.gz`, `agent/webpod-agent` | | guest artifacts |
 

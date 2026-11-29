@@ -34,4 +34,17 @@ fi
 docker buildx build $(cache webpod-guest) $ca_ctx --build-context "agent=$out/agent" --output "type=local,dest=$out/guest" "$here/guest"
 # shellcheck disable=SC2086
 docker buildx build $(cache webpod-engine) $ca_ctx --build-context "guest=$out/guest" --output "type=local,dest=$out" "$here"
+# Bind the manifest to this build: snapshots record these and refuse to restore elsewhere.
+commit=$(git -C "$repo" rev-parse HEAD 2>/dev/null || echo unknown)
+dirty=$(git -C "$repo" status --porcelain -- engines crates/webpod-agent crates/webpod-agent-proto 2>/dev/null | head -c1)
+python3 - "$out" "$commit${dirty:+-dirty}" <<'PY'
+import hashlib, json, sys
+out, commit = sys.argv[1], sys.argv[2]
+sha = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()
+path = f"{out}/engine-manifest.json"
+m = json.load(open(path))
+m["build"] = {"commit": commit, "wasm": sha(f"{out}/{m['wasm']}")}
+m["kernel"] = {"bzImage": sha(f"{out}/guest/bzImage"), "initramfs": sha(f"{out}/guest/initramfs.cpio.gz")}
+json.dump(m, open(path, "w"), indent=2)
+PY
 ls -l "$out"
