@@ -16,6 +16,8 @@ declare module "virtual:webpod" {
   export const images: Record<string, { imageUrl: string; manifestUrl: string; boot?: string }>;
   /** Options for `pod.net.expose(port, preview)`. */
   export const preview: { serviceWorker: string; scope: string };
+  /** The plugin's `devRelay` under `vite dev` (null otherwise): `network: { relay: devRelay }`. */
+  export const devRelay: { url: string; getToken: () => Promise<string> } | null;
 
   export interface BootPodOptions {
     /** Image name from the plugin's `images` (default: the first). */
@@ -34,7 +36,7 @@ declare module "virtual:webpod" {
      * booting Linux. Default: the image's `boot`; `false` for none.
      */
     boot?: string | false;
-    /** Shared /workspace (9P; needs engine support). Default false. */
+    /** Shared /workspace (9P, live between the page and the guest). Default true. */
     workspace?: boolean;
     /** Guest networking options; `false` for none. */
     network?: false | NetworkOptions;

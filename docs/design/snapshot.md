@@ -87,7 +87,7 @@ that module, it has no side effects in a page).
 | `ram` | guest RAM in bytes, decimal, from `boot.memory` as `qemu-args.js` reads it (`"512M"`, `"1G"`, or a number of MiB) | |
 | `devices` | sha256 (hex) of the device layout, below | virtio device state refers to the PCI layout |
 | `kernel` | `<kernel.vmlinux>+<kernel.initramfs>` (`manifest.kernel`, sha256 hex of each); a string `kernel` is used as is; tools only, without it: the sha256 of the `-kernel` and `-initrd` files of `args`, joined by `+` | the code in RAM |
-| `cmdline` | the `-append` value of `args` (the engine's default command line, `kernelCmdline`, the 9p mounts), spaces replaced by `+` | |
+| `cmdline` | the `-append` value of `args` (the engine's default command line and `kernelCmdline`), spaces replaced by `+` | |
 | `image` | root image manifest id (added by the FS Worker) | the guest page cache holds root disk blocks |
 
 All values are printable ASCII without spaces, at most 256 bytes. The FS Worker normalizes what it
@@ -132,7 +132,7 @@ the ext4 the initramfs formatted during the snapshot boot.
 makes the snapshot with native QEMU 8.2 on **the engine's own command line**: it runs the engine's
 `buildArgs` (`qemu-args.js`, else `engine-args.js` or `engine-worker.js` with a `self` shim) under
 node for the pod's default device table (section 2, plus a `qmp` device and, unless `--no-net`,
-the NIC; without the `webpod-ws` 9p share, see below), then swaps only the backends:
+the NIC), then swaps only the backends:
 
 | engine argument | native |
 |---|---|
@@ -140,12 +140,12 @@ the NIC; without the `webpod-ws` 9p share, see below), then swaps only the backe
 | `-chardev webpod,id=wpN,...` | `-chardev socket,id=wpN,path=...,server=on,wait=off` (console, agent, QMP) |
 | `-drive...,file.driver=webpod,file.channel=wpN,...` | same options, `file.driver=file,file.filename=` root.erofs or data.img |
 | `-L /pack/`, `-kernel`, `-initrd` | the engine's packaged files (`webpod-guest.data`), extracted (qboot, `vmlinux`, `initramfs.cpio`; `-bios qboot.rom` is resolved in that directory) |
+| `-device virtio-9p-webpod-pci,...` | `-fsdev local` on an empty read-only directory + `-device virtio-9p-pci` with the same id, bus, addr and `mount_tag` (identical vmstate: the wasm device's vmsd is named `virtio-9p`) |
 | `-netdev webpod,id=N,...` | `-netdev hubport,hubid=0,id=N`: a port on an otherwise empty hub. Not the user network, whose `slirp` vmstate section the wasm engine cannot load; the guest has no DHCP lease when the snapshot is taken (udhcpc keeps asking), and gets one from the net Worker within about a second of the resume |
-| `virtio-9p-webpod-pci` | not available natively: build-time snapshots have no 9p share |
 
-The 9p transport device exists only in the wasm build, so build-time snapshots are made without
-the workspace share and their layout has no `9p` line: a pod with a shared folder does not match
-and boots cold (until a native counterpart of `virtio-9p-webpod-pci` exists).
+The guest does not mount the 9p share at boot: the host has the agent mount it after `Hello`
+(cold boot) or `Resume` (snapshot), so the snapshot holds no 9P state (and QEMU's virtio-9p, which
+blocks migration while its export is mounted, can take it).
 
 Everything else (device order, `virtio-rng-pci`, ids, `-append`) is kept, so the PCI layout and
 the RAM block names match the wasm engine, and the firmware and option ROMs (migrated as RAM

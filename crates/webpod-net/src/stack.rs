@@ -1545,9 +1545,10 @@ fn release_flow(
     }
 }
 
-/// Ports of protocols where the server speaks first (FTP, SMTP, POP3, IMAP, MySQL, VNC): there
-/// is nothing to sniff, so they go to their TCP route at once (reset when it is denied).
-const SERVER_FIRST_PORTS: &[u16] = &[21, 25, 110, 143, 587, 3306, 5900];
+/// Ports of protocols where the server speaks first (FTP, SSH, SMTP, POP3, IMAP, MySQL, VNC):
+/// there is nothing to sniff (an SSH client may wait for the server's banner), so they go to
+/// their TCP route at once (reset when it is denied).
+const SERVER_FIRST_PORTS: &[u16] = &[21, 22, 25, 110, 143, 587, 3306, 5900];
 
 /// Ports where the client always speaks first with a TLS ClientHello.
 const TLS_PORTS: &[u16] = &[443, 465, 853, 993, 995, 8443];

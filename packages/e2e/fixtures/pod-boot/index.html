@@ -7,7 +7,8 @@
   // End to end: QEMU-Wasm engine (/engine/), FS Worker (/fs-worker/) serving the lazily loaded
   // EROFS base image (/images/base/) and a persistent data disk, guest agent in the overlay root.
   // ?pod=<id>&mem=512MiB&phase=1|2 (phase 2 boots the same pod again to check persistence),
-  // &tb=<MiB> sets engine.tbSize, &prepare=0 turns off engine.prepare.
+  // &tb=<MiB> sets engine.tbSize, &prepare=0 turns off engine.prepare, &ws=1 adds the /workspace
+  // share (the SDK has the guest mount it once the agent answers).
   // &net=1 adds the net Worker (/net-worker/): the guest configures eth0 by DHCP, resolves through
   // the gateway and reaches the fixture's echo servers as echo.webpod.test (http :4174, https :4175
   // through TLS interception, no -k; the browser must resolve that name to 127.0.0.1, see
@@ -26,13 +27,14 @@
     const result = { isolated: crossOriginIsolated, timings: {} };
     const diag = podDiag(log, () => JSON.stringify((result.console ?? "").slice(-300)));
     const step = diag.step;
+    const withWs = q.get("ws") === "1";
     try {
       const fs = await fsWorker("/fs-worker/worker.js", {
         podId: q.get("pod") ?? "e2e-pod-boot",
         imageUrl: "/images/base/root.erofs",
         manifestUrl: "/images/base/root.erofs.wpim",
         dataSize: 256 << 20,
-        workspace: false,
+        workspace: withWs ? { mountPoint: "/workspace" } : false,
       }, { onLog: (l, t) => log(`[fs ${l}] ${t}`) });
       result.volumes = fs.blocks.map((b) => [b.serial, b.sizeBytes, b.readOnly]);
       result.storage = fs.ephemeral;
@@ -63,6 +65,14 @@
       result.mounts = (await step("exec cat mounts", () => pod.exec("cat", ["/proc/mounts"]))).stdout;
       result.path = (await step("exec sh", () => pod.exec("sh", ["-c", "echo $PATH; pwd"]))).stdout;
       result.timings.firstExecs = ms();
+      if (withWs) {
+        // Written on the page side (FS Worker), read in the guest through its 9p mount.
+        await step("workspace write", () => pod.fs.writeFile("/workspace/from-page.txt", "page side"));
+        result.ws = {
+          mounts: (await step("exec mounts", () => pod.exec("sh", ["-c", "grep ' /workspace ' /proc/mounts"]))).stdout,
+          cat: (await step("exec cat workspace", () => pod.exec("cat", ["/workspace/from-page.txt"]))).stdout,
+        };
+      }
       if (withNet) {
         result.net = await step("net checks", () => netChecks(pod, net));
         result.timings.net = ms();

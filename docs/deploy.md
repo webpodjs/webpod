@@ -71,14 +71,30 @@ as their `.wpim` and `.wpz` (the raw files are sparse and only a fallback). They
 engine build: make them again with each new engine, and pass their URL with the image's
 (`bootPod({ ..., boot: "https://cdn.example/images/node/boot/" })`).
 
-## Guest networking: CORS proxy and relay
+## Guest networking
 
-Guest HTTP(S) goes through the browser's `fetch()`, so it only reaches servers that allow the app's
-origin (CORS). For the rest (package registries, git, arbitrary APIs) deploy the CORS proxy, and for
-raw TCP (databases, SSH) the L4 relay: `edge/cloudflare` is both, on Cloudflare Workers
-(`npx wrangler deploy`); `crates/webpod-cors-proxy` and `crates/webpod-relay` are self-hosted
-versions. Protocols: `docs/cors-proxy-protocol.md`, `docs/relay-protocol.md`. Both take tokens
-issued by your backend, so only your app's users can use them:
+Out of the box the guest's HTTP(S) goes through the browser's `fetch()` (HTTPS is intercepted with
+the pod CA, which the agent installs in the guest's trust stores, so `curl`, npm, pip and git need
+no flags) and WebSocket upgrades through the browser's `WebSocket`. That only reaches servers that
+allow the app's origin (CORS). Everything is configured with `network` (`bootPod({ network })` or
+`Pod.boot({ network })`; reference: `packages/net-worker/README.md`).
+
+### CORS proxy and relay
+
+For servers without CORS (package registries, git hosts, most APIs) deploy the CORS proxy; for raw
+TCP and UDP (databases, SSH, git over SSH, DNS to a chosen server) the L4 relay. Both take tokens
+issued by your backend for a user it has authenticated (`docs/relay-protocol.md`, "Issuing tokens"),
+so only your app's users can use them.
+
+| Deployment | How |
+|---|---|
+| Cloudflare (both) | `cd edge/cloudflare && npx wrangler secret put RELAY_SECRET && npx wrangler secret put CORS_SECRET && npx wrangler deploy`; `ALLOWED_ORIGINS` in `wrangler.toml`. No UDP (Workers have no UDP sockets). |
+| Self-hosted relay | `webpod-relay serve --listen 0.0.0.0:8790 --secret-env WEBPOD_RELAY_SECRET` (`crates/webpod-relay`, `Dockerfile` there) behind a TLS terminator for `wss://`; TCP and UDP |
+| Self-hosted CORS proxy | `webpod-cors-proxy --listen 0.0.0.0:8791 --secret-env WEBPOD_CORS_SECRET --allow-origin https://app.example` (`crates/webpod-cors-proxy`) |
+
+Both refuse private, loopback, link-local and metadata addresses after DNS resolution (SSRF;
+`docs/relay-protocol.md` §5). `--allow-private` lifts that for a development machine only; a
+token's `allow` claim narrows what one user may reach.
 
 ```js
 await bootPod({
@@ -86,10 +102,31 @@ await bootPod({
   network: {
     corsProxy: { url: "https://edge.example/v1/fetch", token },
     relay: { url: "wss://edge.example/v1/connect", getToken: () => fetch("/api/relay-token").then((r) => r.text()) },
-    routes: [{ host: "registry.npmjs.org", via: "cors-proxy" }],
+    routes: [
+      { host: "registry.npmjs.org", via: "cors-proxy" },          // HTTP(S) without CORS
+      { host: "github.com", protocol: "tls", via: "relay" },      // HTTPS tunnelled end to end (git)
+      { host: "8.8.8.8", ports: 53, protocol: "udp", via: "relay" }, // DNS to a chosen server
+    ],
   },
 });
 ```
+
+With a relay, raw TCP and UDP use it by default (`ssh`, `psql`, `nc`); DNS stays with the pod (fake
+IPs, so HTTP routes keep working) unless a route sends port 53 elsewhere. `mode: "none"` turns the
+defaults off: only the routes' hosts are reachable, which suits sandboxes for untrusted code.
+
+For development run the relay on your machine (`cargo run -p webpod-relay -- serve --listen
+127.0.0.1:8790 --secret-env WEBPOD_RELAY_SECRET`); with `@webpod/vite-plugin`'s `devRelay` the dev
+server signs the tokens (`bootPod({ network: { relay: devRelay } })`, `examples/agent-sandbox`),
+else issue them with `webpod-relay token --secret-env WEBPOD_RELAY_SECRET --sub dev`. Never ship a
+token or a secret in a built page.
+
+### Pods talking to each other
+
+Pods of one page with the same `network.lan` reach each other by host name over any protocol
+(`psql -h db`, `curl http://api:8000`), each on a stable address derived from its `hostname`. `lan: { name,
+allow: ["db:5432"] }` limits what a pod may open, e.g. an agent's pod that may only reach one
+service. Nothing leaves the page for this traffic.
 
 ## Storage
 

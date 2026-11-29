@@ -174,14 +174,11 @@ fn extract_pack(loader: &Path, data: &Path, out: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The pod's default devices (what PodHost asks for with the FS Worker's volumes) plus QMP. No
-/// 9p workspace: its device (virtio-9p-webpod-pci) exists only in the wasm build, so pods with a
-/// shared folder do not match these snapshots' layout and boot cold.
+/// The pod's default devices (what PodHost asks for with the FS Worker's volumes) plus QMP.
 fn device_table(root_size: u64, data_size: u64, net: bool) -> Value {
     // As PodHost lays it out (packages/sdk/src/host/controller.ts): console, agent, qmp, the FS
-    // Worker's disks, then the NIC (bootPod attaches the net Worker by default). No 9p yet:
-    // virtio-9p-webpod-pci exists only in the wasm engine, so pods with a /workspace do not match
-    // these snapshots and boot cold (temporary).
+    // Worker's volumes (its disks and the /workspace share, default msize 512 KiB), then the NIC
+    // (bootPod attaches the net Worker by default).
     let mut t = json!([
         { "slot": 0, "class": "console", "id": "console0", "capacity": 65536 },
         { "slot": 1, "class": "agent", "id": "agent0", "name": "org.webpod.agent", "capacity": 65536 },
@@ -190,10 +187,11 @@ fn device_table(root_size: u64, data_size: u64, net: bool) -> Value {
           "readOnly": true, "blockSize": 4096, "capacity": 1 << 20 },
         { "slot": 4, "class": "blk", "id": "blk1", "serial": "webpod-data", "sizeBytes": data_size,
           "readOnly": false, "blockSize": 4096, "capacity": 1 << 20 },
+        { "slot": 5, "class": "9p", "id": "webpod-ws", "msize": 524288, "capacity": 4 << 20 },
     ]);
     if net {
         t.as_array_mut().expect("array").push(json!(
-            { "slot": 5, "class": "net", "id": "net0", "vnet_hdr": false, "mac": "52:54:00:12:34:56", "capacity": 1 << 20 }
+            { "slot": 6, "class": "net", "id": "net0", "vnet_hdr": false, "mac": "52:54:00:12:34:56", "capacity": 1 << 20 }
         ));
     }
     t
@@ -201,14 +199,17 @@ fn device_table(root_size: u64, data_size: u64, net: bool) -> Value {
 
 /// The NIC's native backend: a hub port with nothing else on the hub. Not QEMU's user network,
 /// whose `slirp` vmstate section the browser engine (netdev webpod) cannot load. The guest has
-/// no lease when the snapshot is taken (udhcpc keeps asking); after a resume bootPod has udhcpc
-/// ask again at once, and the net Worker answers.
+/// no lease when the snapshot is taken (udhcpc keeps asking) and gets one from the net Worker
+/// within about a second of the resume.
 const NATIVE_NET: &str = "hubport,hubid=0";
 
 /// QEMU option values escape commas by doubling them.
 fn opt_path(p: &Path) -> String {
     p.display().to_string().replace(',', ",,")
 }
+
+/// Directory (under the run's socket directory) exported to the native 9p device: empty.
+const EMPTY_EXPORT: &str = "ws-empty";
 
 /// Files and sockets of one native run.
 struct Run<'a> {
@@ -298,6 +299,31 @@ fn native_args(
                     .ok_or_else(|| format!("engine args: netdev without id: {v}"))?;
                 format!("{NATIVE_NET},id={id}")
             }
+            // The 9p transport device of the wasm build has the guest-visible layout and the
+            // vmstate of QEMU's virtio-9p-pci (its vmsd is named "virtio-9p" too), so natively it
+            // is that device on an empty, read-only local export: boot snapshots are taken before
+            // the guest mounts the share.
+            "-device" if v.starts_with("virtio-9p-webpod-pci,") => {
+                let mut id = None;
+                let mut opts = vec!["virtio-9p-pci".to_string()];
+                for o in v.split(',').skip(1) {
+                    if o.starts_with("channel=") || o.starts_with("ring-size=") {
+                        continue;
+                    }
+                    if let Some(i) = o.strip_prefix("id=") {
+                        id = Some(i.to_string());
+                    }
+                    opts.push(o.to_string());
+                }
+                let id = id.ok_or_else(|| format!("engine args: 9p device without id: {v}"))?;
+                out.push("-fsdev".into());
+                out.push(format!(
+                    "local,id=fs-{id},path={},security_model=none,readonly=on",
+                    opt_path(&run.sockets.join(EMPTY_EXPORT))
+                ));
+                opts.push(format!("fsdev=fs-{id}"));
+                opts.join(",")
+            }
             "-fsdev" | "-virtfs" if v.starts_with("webpod") => {
                 return Err(format!(
                     "engine args: {flag} {v}: no native backend for this device class yet"
@@ -332,6 +358,7 @@ impl Machine<'_> {
         incoming: bool,
     ) -> Result<(Child, BTreeMap<String, PathBuf>)> {
         let root = self.o.image.join("root.erofs");
+        fs::create_dir_all(self.work.join(EMPTY_EXPORT)).map_err(|e| e.to_string())?;
         let (args, sockets) = native_args(
             &self.wasm_args,
             &self.table,
@@ -843,11 +870,16 @@ mod tests {
         assert_eq!(
             crate::binding::layout(&device_table(4096, 1 << 30, false)),
             "console\nagent name=org.webpod.agent\nblk serial=webpod-root ro=1 bs=4096\n\
-             blk serial=webpod-data ro=0 bs=4096"
+             blk serial=webpod-data ro=0 bs=4096\n9p tag=webpod-ws"
         );
         assert_eq!(
             crate::binding::layout(&device_table(4096, 1 << 30, false)),
             crate::binding::layout(&device_table(8192, 1 << 20, false))
+        );
+        assert!(
+            crate::binding::layout(&device_table(4096, 1 << 30, true))
+                .ends_with("\n9p tag=webpod-ws\nnet mac=52:54:00:12:34:56 mtu=65520"),
+            "the NIC comes after the FS Worker's volumes, as in PodHost"
         );
     }
 
