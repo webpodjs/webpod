@@ -58,7 +58,7 @@ const add = (a, d) => [...i32c(a), ...i32c(a), 0x28, 0x02, 0x00, ...i32c(d), 0x6
 
 // A TB module: prologue, loop { if block_ptr == 0 { count; code } }, as tcg/tcg.c lays it out.
 // With a helper, block 0 ends with a call to helper 0 (which may unwind) and block 1 holds code.
-const tbModule = (id, code, { helper = false } = {}) => {
+const tbModule = (id, code, { helper = false, pre = [] } = {}) => {
   const types = [0x60, 0x01, 0x7f, 0x01, 0x7f, 0x60, 0x01, 0x7f, 0x00];
   const imports = [...name("env"), ...name("buffer"), 0x02, 0x03, 0x00, ...leb(4)];
   if (helper) imports.push(...name("helper"), ...name("0"), 0x00, 0x01);
@@ -66,7 +66,7 @@ const tbModule = (id, code, { helper = false } = {}) => {
     0x02, 0x02, 0x7f, 0x05, 0x7e,
     0x20, 0x00, 0x28, 0x00, 0x10, 0x41, 0x00, 0x47, 0x04, 0x40,
     0x20, 0x00, 0x41, 0x00, 0x36, 0x00, 0x10, 0x42, 0x00, 0x24, 0x10, 0x0b,
-    0x03, 0x40, 0x23, 0x10, 0x50, 0x04, 0x40, ...add(COUNT + 4 * id, 1),
+    0x03, 0x40, 0x23, 0x10, 0x50, 0x04, 0x40, ...add(COUNT + 4 * id, 1), ...pre,
   ];
   if (helper) {
     body.push(
@@ -144,7 +144,7 @@ const loopPair = () => [
   tbModule(1, [...gotoTb(1, 0), ...exitTb(0x1001)]),
 ];
 
-for (const flags of [0, 2]) {
+for (const flags of [0, 2, 6]) {
   test(`a loop over two members runs in one call (flags ${flags})`, () => {
     const env = setup(loopPair());
     env.chain(0, 0, 1);
@@ -222,6 +222,34 @@ test("a helper that unwinds returns to the caller, which resumes the member", ()
   assert.equal(count(env, 0), 1);
   assert.equal(count(env, 1), 1);
 });
+
+// global n = v; *(i32 *)a = (i32)global n
+const setReg = (n, v) => [0x42, ...sleb(v), 0x24, n];
+const storeReg = (a, n) => [...i32c(a), 0x23, n, 0xa7, 0x36, 0x02, 0x00];
+const OUT = 0x380;
+
+for (const flags of [2, 6]) {
+  test(`registers between TBs and across helper calls (flags ${flags})`, () => {
+    // TB 0: R3 = 5, R15 = 9, R5 = 42, helper, store R5, goto_tb 0 -> TB 1: store R3 and R15
+    const mods = [
+      tbModule(0, [...storeReg(OUT + 8, 5), ...gotoTb(0, 0), ...exitTb(0x1000)],
+        { helper: true, pre: [...setReg(3, 5), ...setReg(15, 9), ...setReg(5, 42)] }),
+      tbModule(1, [...storeReg(OUT, 3), ...storeReg(OUT + 4, 15), ...exitTb(0x77)]),
+    ];
+    const env = setup(mods, [5]);
+    env.chain(0, 0, 1);
+    env.register(0);
+    env.register(1);
+    const start = instantiate(env, merge(env.dv, env.tbs, EXPORT_OFF, REGION, flags), { 5: () => {} });
+    enter(env, 0);
+    assert.equal(start(CTX), 0x77);
+    // R2-R13 are kept across helper calls; R0-R13 are dead between TBs (locals: zeroed), R14/R15
+    // stay module globals
+    assert.equal(env.dv.getInt32(OUT + 8, true), 42);
+    assert.equal(env.dv.getInt32(OUT, true), flags & 4 ? 0 : 5);
+    assert.equal(env.dv.getInt32(OUT + 4, true), 9);
+  });
+}
 
 test("members are dropped at the size limit, the first one is always kept", () => {
   const pad = [];

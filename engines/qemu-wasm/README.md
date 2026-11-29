@@ -190,6 +190,13 @@ most 16) into one module with one function:
   is a member still registered for this region (its export slot points to an `instance_info` of
   this region) and returns to `tcg_qemu_tb_exec()` otherwise.
 
+In the thread-coroutine build (no Asyncify: a TB never returns half-way to be resumed), the TCG
+registers R0-R13, module globals in a TB module, also become locals of the region function, which
+the engine keeps in machine registers. TCG syncs its globals to env before every `goto_tb` and
+`exit_tb`, so the registers are dead when a TB starts; each member entry zeroes them so that they
+are not live around the dispatch loop. Helpers cannot reach the function's locals, so R2-R13 keep
+their values across calls as the backend requires. The fiber build keeps them in globals.
+
 TB code generation is unchanged: the merge rewrites the per-TB modules that tcg/wasm32 already
 emits. All members get an `instance_running[]` entry for the region's function and share a
 reference-counted region slot, so the module leaves the function table with its last entry. A region
@@ -218,7 +225,11 @@ iterations from an Alpine EROFS root, 2 runs each):
 
 Thread-coroutine build (the default, develop bc096f2), one run each, `?regions=0` -> 16: `sh` loop
 Chromium 37.6 -> 25.6 s, Firefox 82.5 -> 43.6 s, WebKit 35.2 -> 26.1 s; CoreMark Chromium 670-804 ->
-1119-1149, Firefox 422-441 -> 1068-1095, WebKit 824-880 -> 1119-1282.
+1119-1149, Firefox 422-441 -> 1068-1095, WebKit 824-880 -> 1119-1282. Registers in locals on top
+(regions 16, globals -> locals): CoreMark Chromium 968-1186 -> 1235-1523 (2 runs), Firefox
+1010-1158 -> 1103-1235, WebKit 1071-1266 -> 1271-1442; `sh` loop Chromium 25.6-28.0 -> 25.0-25.4 s,
+Firefox 48.9 -> 43.4 s, WebKit 25.6 -> 22.6 s; boot to the shell 0.1 s slower in Chromium (larger
+functions to compile).
 
 Real devices (earlier prototype without direct branches): the `sh` loop is 35 % faster in
 Safari 27.2 and 34 % in iOS 18.6. Boot to the shell in Chromium builds about 440 regions of 4.9 TBs on

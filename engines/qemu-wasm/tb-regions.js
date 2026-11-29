@@ -18,6 +18,14 @@
 // registers are dead between TBs. A member resumed after an unwind is entered again through the
 // dispatcher with ctx.do_init == 0, like a single-TB module.
 //
+// FLAG_REG_LOCALS (builds without Asyncify, where a TB never returns half-way to be resumed): the
+// TCG registers R0-R13 become locals of the region function, so the engine can keep them in
+// machine registers instead of loading and storing module globals. TCG syncs its globals to env
+// before every goto_tb / exit_tb, so the registers are dead when a TB starts; each member entry
+// zeroes them to tell the engine so (otherwise they are live around the dispatch loop: a TB's later
+// blocks look reachable before its first one writes them). Helpers cannot reach a function's
+// locals, so R2-R13 keep their values across calls as the backend requires.
+//
 // One function per region also keeps Firefox's lazy tiering from leaving many small per-TB
 // functions in the baseline tier, and regions stay below MAX_BYTES so that JavaScriptCore
 // still optimizes them (its optimizing tiers skip functions above about 85 KB).
@@ -34,6 +42,9 @@
 Module.webpodTbRegions = (() => {
   const MAX_BYTES = 60000;
   const FLAG_DIRECT = 2;
+  const FLAG_REG_LOCALS = 4;
+  // TCG R0-R13: globals 0-13 of a TB module (R14 env and R15 the call stack stay globals)
+  const REGS = 14;
   // tcg_wasm_out_goto_tb() after its i32.const <&tb->jmp_target_addr[n]>: load the slot into
   // local 2, if non-zero (chained): self-loop check, ctx.tb_ptr = target, ctx.do_init = 1, then
   // GOTO_TB_TAIL: i32.const 0, return, end.
@@ -184,8 +195,9 @@ Module.webpodTbRegions = (() => {
   // The instructions of a TB function body, to be placed in a block (result i32): returns become
   // branches to that block, call targets are remapped (mapCall returns -1 for a call that cannot
   // be remapped). jmp(slot, depth) returns the code to run at a chained goto_tb before it leaves
-  // the member, or null. Returns null on anything unexpected.
-  const rewrite = (body, mapCall, jmp) => {
+  // the member, or null. regBase >= 0 turns globals 0-13 into locals regBase + n. Returns null on
+  // anything unexpected.
+  const rewrite = (body, mapCall, jmp, regBase) => {
     const b = body;
     const r = reader(b, localsOf(b).end);
     const out = [];
@@ -224,6 +236,17 @@ Module.webpodTbRegions = (() => {
       if (o === 0x0f) {
         out.push(0x0c);
         leb(out, depth);
+        continue;
+      }
+      if ((o === 0x23 || o === 0x24) && regBase >= 0) {
+        const g = r.u();
+        if (g < REGS) {
+          out.push(o === 0x23 ? 0x20 : 0x21);
+          leb(out, regBase + g);
+        } else {
+          out.push(o);
+          leb(out, g);
+        }
         continue;
       }
       if (o === 0x0b) {
@@ -290,6 +313,7 @@ Module.webpodTbRegions = (() => {
   // or null if not even tbs[0] can be used.
   const merge = (dv, tbs, exportOff, regionId, flags) => {
     const direct = (flags & FLAG_DIRECT) !== 0;
+    const regLocals = (flags & FLAG_REG_LOCALS) !== 0;
     const mods = [];
     let key = null;
     for (const tb of tbs) {
@@ -338,7 +362,7 @@ Module.webpodTbRegions = (() => {
     // members that fit
     let bytes = 0;
     for (let k = 0; k < K; k++) {
-      const nb = rewrite(mods[k].body, mapCall(mods[k]), null);
+      const nb = rewrite(mods[k].body, mapCall(mods[k]), null, -1);
       if (!nb || (k > 0 && bytes + nb.length > MAX_BYTES)) {
         K = k;
         break;
@@ -351,6 +375,7 @@ Module.webpodTbRegions = (() => {
     const TBL = RES + 1;
     const TRUST = RES + 2;
     const INFO = RES + 3;
+    const REG = RES + 4;
     let gotoSites = 0;
     let directSites = 0;
     const bodies = [];
@@ -383,10 +408,10 @@ Module.webpodTbRegions = (() => {
         o.push(0x0b);
         return o;
       };
-      bodies.push(rewrite(mods[k].body, mapCall(mods[k]), direct ? jmp : null));
+      bodies.push(rewrite(mods[k].body, mapCall(mods[k]), direct ? jmp : null, regLocals ? REG : -1));
     }
     // The function:
-    //   locals: as a TB, then RES TBL TRUST INFO (i32)
+    //   locals: as a TB, then RES TBL TRUST INFO (i32), then R0-R13 (i64, regLocals)
     //   TBL = ctx.tb_ptr; TRUST = 1 (tcg_qemu_tb_exec found this module for it)
     //   loop $loop
     //     block $next
@@ -396,7 +421,7 @@ Module.webpodTbRegions = (() => {
     //               if (!TRUST && !(registered for this region)) br $exit
     //               br $m(k) }
     //           br $exit
-    //         end $m0: RES = member 0, br $next
+    //         end $m0: [R0-R13 = 0], RES = member 0, br $next
     //         ..
     //         end $m(K-1): RES = member K-1, br $next
     //       end $exit: return RES
@@ -406,12 +431,13 @@ Module.webpodTbRegions = (() => {
     // A member is registered for this region if its export slot points to an instance_info whose
     // tb is the member and whose region is regionId: another module may have replaced it.
     const d = [];
-    leb(d, bl.groups.length + 1);
+    leb(d, bl.groups.length + 1 + (regLocals ? 1 : 0));
     for (const [c, t] of bl.groups) {
       leb(d, c);
       d.push(t);
     }
     d.push(4, 0x7f);
+    if (regLocals) d.push(REGS, 0x7e);
     d.push(0x20, 0, 0x28, 2, TB_PTR_OFF, 0x21);
     leb(d, TBL);
     d.push(0x41, 1, 0x21);
@@ -454,7 +480,14 @@ Module.webpodTbRegions = (() => {
     d.push(0x0c);
     leb(d, K);
     for (let k = 0; k < K; k++) {
-      d.push(0x0b, 0x02, 0x7f);
+      d.push(0x0b);
+      if (regLocals) {
+        for (let g = 0; g < REGS; g++) {
+          d.push(0x42, 0x00, 0x21);
+          leb(d, REG + g);
+        }
+      }
+      d.push(0x02, 0x7f);
       for (const x of bodies[k]) d.push(x);
       d.push(0x21);
       leb(d, RES);

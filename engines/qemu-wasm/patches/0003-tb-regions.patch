@@ -1,5 +1,5 @@
 diff --git a/tcg/wasm32.c b/tcg/wasm32.c
-index b1010f7..b0fdd3a 100644
+index b1010f7..8a67aff 100644
 --- a/tcg/wasm32.c
 +++ b/tcg/wasm32.c
 @@ -29,6 +29,7 @@
@@ -18,7 +18,7 @@ index b1010f7..b0fdd3a 100644
  };
  
  #define MAX_INSTANCE_ALIVE 15000
-@@ -129,9 +131,45 @@ __thread int instance_running_end = 0;
+@@ -129,9 +131,53 @@ __thread int instance_running_end = 0;
  __thread static int to_remove_instance[TO_REMOVE_INSTANCE_SIZE];
  __thread static int to_remove_instance_idx = 0;
  
@@ -31,8 +31,16 @@ index b1010f7..b0fdd3a 100644
 + */
 +#define TB_REGION_LIMIT 64
 +#define TB_REGION_SLOTS 16384
-+/* tb-regions.js flags: 2 = a chained goto_tb to a member branches to it within the function */
++/*
++ * tb-regions.js flags: 2 = a chained goto_tb to a member branches to it within the function;
++ * 4 = TCG registers R0-R13 in function locals, only without Asyncify (a TB never returns half-way
++ * to be resumed, so its registers are dead whenever it is entered)
++ */
++#ifdef WEBPOD_NO_ASYNCIFY
++#define TB_REGION_FLAGS (2 | 4)
++#else
 +#define TB_REGION_FLAGS 2
++#endif
 +__thread static int region_ref[TB_REGION_SLOTS];
 +__thread static int region_free[TB_REGION_SLOTS];
 +__thread static int region_free_n = -1;
@@ -65,7 +73,7 @@ index b1010f7..b0fdd3a 100644
  }
  
  static void inc_instance_local()
-@@ -165,11 +203,22 @@ static void remove_instance_running_local()
+@@ -165,11 +211,22 @@ static void remove_instance_running_local()
      if (instance_pending_gc_local() > 0) {
          return;
      }
@@ -93,7 +101,7 @@ index b1010f7..b0fdd3a 100644
          instance_running_begin = (instance_running_begin + 1)%INSTANCE_RUNNING_LEN;
      }
      if (to_remove_instance_idx > 0) {
-@@ -185,18 +234,22 @@ static void remove_instance_running_local()
+@@ -185,18 +242,22 @@ static void remove_instance_running_local()
      }
  }
  
@@ -120,7 +128,7 @@ index b1010f7..b0fdd3a 100644
  
  }
  
-@@ -216,6 +269,113 @@ static int get_instance_running_local(void *tb_ptr)
+@@ -216,6 +277,113 @@ static int get_instance_running_local(void *tb_ptr)
      return elm->fidx;
  }
  
@@ -234,7 +242,7 @@ index b1010f7..b0fdd3a 100644
  #define MAX_EXEC_NUM 50000
  __thread int exec_cnt = MAX_EXEC_NUM;
  static inline void trysleep()
-@@ -1372,7 +1532,12 @@ uintptr_t QEMU_DISABLE_CFI tcg_qemu_tb_exec(CPUArchState *env,
+@@ -1372,7 +1540,12 @@ uintptr_t QEMU_DISABLE_CFI tcg_qemu_tb_exec(CPUArchState *env,
              res = tcg_qemu_tb_exec_tci(env);
          } else {
              double t0 = emscripten_get_now();
@@ -248,7 +256,7 @@ index b1010f7..b0fdd3a 100644
              webpod_stats.instantiate_ms += emscripten_get_now() - t0;
              if (fidx == 0) {
                  /* webpod: out of executable memory. Keep a quarter fewer modules alive than
-@@ -1389,7 +1554,9 @@ uintptr_t QEMU_DISABLE_CFI tcg_qemu_tb_exec(CPUArchState *env,
+@@ -1389,7 +1562,9 @@ uintptr_t QEMU_DISABLE_CFI tcg_qemu_tb_exec(CPUArchState *env,
                  res = tcg_qemu_tb_exec_tci(env);
              } else {
                  webpod_stats.instantiations++;
