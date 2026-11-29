@@ -23,7 +23,7 @@ type Reply = { type: string; [k: string]: unknown };
 /** A host-side device Worker speaking docs/host-engine.md §4 (attach / ready / stop). */
 export class DeviceWorker {
   readonly #worker: DeviceWorkerLike;
-  readonly #waiters = new Set<{ match: (m: Reply) => boolean; resolve: (m: Reply) => void; reject: (e: unknown) => void }>();
+  readonly #waiters = new Set<{ type: string; match: (m: Reply) => boolean; resolve: (m: Reply) => void; reject: (e: unknown) => void }>();
   readonly #timeoutMs: number;
   #error: WebPodError | undefined;
 
@@ -41,7 +41,16 @@ export class DeviceWorker {
     this.#worker.onmessage = ({ data }) => {
       const msg = data as Reply;
       if (msg.type === "log") options.onLog?.(String(msg.level ?? "info"), String(msg.text ?? ""));
-      else if (msg.type === "error") fail(String(msg.message ?? "error"));
+      else if (msg.type === "error") {
+        // "<request type>: ..." fails that request only; anything else means the Worker is broken.
+        const message = String(msg.message ?? "error");
+        const waiter = [...this.#waiters].find((w) => message.startsWith(`${w.type}:`));
+        if (waiter) {
+          this.#waiters.delete(waiter);
+          waiter.reject(new WebPodError(/no snapshot/.test(message) ? "ENOENT" : /need OPFS/.test(message) ? "UNSUPPORTED" : "EIO", message));
+        } else fail(message);
+        return;
+      }
       for (const w of [...this.#waiters]) {
         if (w.match(msg)) {
           this.#waiters.delete(w);
@@ -65,6 +74,7 @@ export class DeviceWorker {
         reject(new WebPodError("ENGINE_UNAVAILABLE", `device worker ${this.url}: no reply to ${(message as Reply).type}`));
       }, this.#timeoutMs);
       const waiter = {
+        type: String((message as Reply).type),
         match,
         resolve: (m: Reply) => {
           clearTimeout(timer);
@@ -132,8 +142,29 @@ export interface FsEphemeral {
   workspace: "" | "locked" | "no-opfs";
 }
 
+export interface SnapshotInfo {
+  name: string;
+  /** Milliseconds since the epoch. */
+  created: number;
+  /** Manifest ids per volume (data, workspace, ...). */
+  volumes: Record<string, string>;
+  meta: Record<string, unknown>;
+}
+
+/** Disk snapshots kept by the FS Worker (data disk + workspace; content addressed in OPFS/IDB). */
+export interface FsSnapshots {
+  /** Takes a snapshot of the volumes as they are now (callers quiesce the guest first). */
+  take(name: string, meta?: Record<string, unknown>): Promise<SnapshotInfo>;
+  list(): Promise<SnapshotInfo[]>;
+  delete(name: string): Promise<boolean>;
+  /** One file (tar) with the snapshot's manifests and chunks. */
+  export(name: string): Promise<File>;
+  import(file: Blob, name?: string): Promise<SnapshotInfo>;
+}
+
 export interface FsWorkerAttachment {
   readonly worker: DeviceWorker;
+  readonly snapshots: FsSnapshots;
   readonly blocks: BlockAttachment[];
   readonly shares: ShareAttachment[];
   readonly ephemeral: FsEphemeral | null;
@@ -201,5 +232,13 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
     ephemeral: (reply.ephemeral as FsEphemeral | undefined) ?? null,
     workspaceMount: shares.length > 0 ? (ws?.mountPoint ?? "/workspace") : null,
     openPort: (port) => worker.post({ type: "fs-port", port }, [port]),
+    snapshots: {
+      take: async (name, meta = {}) => (await worker.request({ type: "snapshot", name, meta }, (m) => m.type === "snapshot")).info as SnapshotInfo,
+      list: async () => (await worker.request({ type: "snapshots" }, (m) => m.type === "snapshots")).list as SnapshotInfo[],
+      delete: async (name) =>
+        (await worker.request({ type: "delete-snapshot", name }, (m) => m.type === "snapshot-deleted" && m.name === name)).deleted as boolean,
+      export: async (name) => (await worker.request({ type: "export-snapshot", name }, (m) => m.type === "exported" && m.name === name)).file as File,
+      import: async (file, name) => (await worker.request({ type: "import-snapshot", file, name }, (m) => m.type === "imported")).info as SnapshotInfo,
+    },
   };
 }

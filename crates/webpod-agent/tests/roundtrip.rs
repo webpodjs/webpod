@@ -819,3 +819,164 @@ fn image_config_sets_env_cwd_and_user() {
     assert_eq!(r.failed, Some(22)); // EINVAL
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+impl Host {
+    fn result(&mut self, msg: HostMsg, req: u32) -> (i32, String) {
+        self.send(msg);
+        loop {
+            match self.recv() {
+                GuestMsg::Result {
+                    req: r,
+                    errno,
+                    message,
+                } if r == req => return (errno, message),
+                GuestMsg::Spawned { .. }
+                | GuestMsg::Output { .. }
+                | GuestMsg::Exited { .. }
+                | GuestMsg::StdinAck { .. } => {}
+                m => panic!("unexpected {m:?}"),
+            }
+        }
+    }
+}
+
+fn sh(cmd: &str) -> bool {
+    Command::new("sh")
+        .arg("-c")
+        .arg(cmd)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[test]
+fn freeze_thaw_and_auto_thaw() {
+    let mut host = Host::start();
+    // tmpfs cannot be frozen: the error is reported, not hidden.
+    let tmp = scratch("tmpfs");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let (errno, _) = host.result(
+        HostMsg::Freeze {
+            req: 1,
+            paths: vec!["/nonexistent-dir".into()],
+            timeout_ms: 1000,
+        },
+        1,
+    );
+    assert_eq!(errno, 2); // ENOENT
+    assert_eq!(host.result(HostMsg::Thaw { req: 2 }, 2).0, 0); // idempotent
+
+    // A real ext4 on a loop device, when the environment allows it.
+    let img = format!("{tmp}/fs.img");
+    let mnt = format!("{tmp}/mnt");
+    std::fs::create_dir_all(&mnt).unwrap();
+    if !sh(&format!(
+        "truncate -s 32M {img} && mkfs.ext4 -q -F {img} && mount -o loop {img} {mnt}"
+    )) {
+        eprintln!("skipping ext4 freeze: cannot loop-mount here");
+        std::fs::remove_dir_all(&tmp).ok();
+        return;
+    }
+    let (errno, msg) = host.result(
+        HostMsg::Freeze {
+            req: 3,
+            paths: vec![mnt.clone()],
+            timeout_ms: 60_000,
+        },
+        3,
+    );
+    assert_eq!(errno, 0, "{msg}");
+    // A write blocks while frozen and completes after Thaw.
+    let id = host.spawn("sh", &["-c", &format!("echo x > {mnt}/a && sync")], |_| {});
+    let mut run = Run::default();
+    let blocked = std::time::Instant::now();
+    while run.pid.is_none() {
+        host.step(id, &mut run, true);
+    }
+    assert!(
+        host.rx.recv_timeout(Duration::from_millis(400)).is_err(),
+        "write finished while frozen"
+    );
+    assert_eq!(host.result(HostMsg::Thaw { req: 4 }, 4).0, 0);
+    host.collect(id, &mut run);
+    assert_eq!(run.status, Some(ExitStatus::Code(0)));
+    assert!(blocked.elapsed() >= Duration::from_millis(400));
+    // Auto-thaw after the timeout.
+    assert_eq!(
+        host.result(
+            HostMsg::Freeze {
+                req: 5,
+                paths: vec![mnt.clone()],
+                timeout_ms: 300
+            },
+            5
+        )
+        .0,
+        0
+    );
+    let t0 = std::time::Instant::now();
+    let r = host.run("sh", &["-c", &format!("echo y > {mnt}/b && sync")], |_| {});
+    assert_eq!(r.status, Some(ExitStatus::Code(0)));
+    assert!(
+        t0.elapsed() >= Duration::from_millis(200),
+        "{:?}",
+        t0.elapsed()
+    );
+    assert!(sh(&format!("umount {mnt}")));
+    std::fs::remove_dir_all(&tmp).ok();
+}
+
+#[test]
+fn reseed_and_mount() {
+    let mut host = Host::start();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let (errno, msg) = host.result(
+        HostMsg::Reseed {
+            req: 1,
+            unix_ms: now,
+            entropy: vec![0x5a; 64],
+        },
+        1,
+    );
+    assert!(errno == 0 || errno == 1, "{errno} {msg}"); // EPERM without CAP_SYS_TIME
+    let target = scratch("mnt");
+    let (errno, msg) = host.result(
+        HostMsg::Mount {
+            req: 2,
+            source: "webpod-test".into(),
+            target: target.clone(),
+            fstype: "tmpfs".into(),
+            options: "size=1m".into(),
+        },
+        2,
+    );
+    if errno == 1 {
+        eprintln!("skipping mount: {msg}");
+        return;
+    }
+    assert_eq!(errno, 0, "{msg}");
+    let mounts = std::fs::read_to_string("/proc/mounts").unwrap();
+    assert!(
+        mounts
+            .lines()
+            .any(|l| l.starts_with("webpod-test ") && l.contains(&target)),
+        "{mounts}"
+    );
+    let (errno, _) = host.result(
+        HostMsg::Mount {
+            req: 3,
+            source: "x".into(),
+            target: format!("{target}/sub"),
+            fstype: "no-such-fs".into(),
+            options: String::new(),
+        },
+        3,
+    );
+    assert_eq!(errno, 19); // ENODEV
+    assert!(sh(&format!("umount {target}")));
+    std::fs::remove_dir_all(&target).ok();
+}

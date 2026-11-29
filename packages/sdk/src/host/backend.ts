@@ -2,7 +2,7 @@ import { type AgentBackend, createAgentBackend } from "../agent/backend.js";
 import type { PodBackend, PodConfig, PodFs } from "../types.js";
 import type { ByteChannel } from "./channel.js";
 import { type BlockAttachment, type BootEvent, type EngineWorker, type EngineExit, type EngineManifest, type NetAttachment, PodHost } from "./controller.js";
-import type { FsEphemeral, FsWorkerAttachment, NetPortSink } from "./devices.js";
+import type { FsEphemeral, FsWorkerAttachment, NetPortSink, SnapshotInfo } from "./devices.js";
 import type { FsEvent } from "../types.js";
 import { createWorkspaceFs } from "../fs/workspace.js";
 
@@ -20,6 +20,8 @@ export interface EngineOptions {
    * inotify replay.
    */
   createWorkspaceFs?: (port: MessagePort, options: { onPageChanges: (events: FsEvent[]) => void }) => PodFs;
+  /** File systems frozen around a disk snapshot (the ext4 data disk under the overlay). Default ["/data"]. */
+  freezePaths?: string[];
   /** Extra block devices (or a function producing them before the engine boots). */
   blocks?: BlockAttachment[] | (() => Promise<BlockAttachment[]>);
   /** Pod CA certificate for TLS interception, installed once the agent is up. */
@@ -47,6 +49,17 @@ export interface EngineBackend extends AgentBackend {
   readonly net: NetPortSink | null;
   /** Why storage is not persistent, as reported by the FS Worker (null without one). */
   readonly storage: FsEphemeral | null;
+  /** Disk snapshots (null without an FS Worker). */
+  readonly snapshots: PodSnapshots | null;
+}
+
+/** Disk snapshots of a running Pod: `take` freezes the guest's data file system around it. */
+export interface PodSnapshots {
+  take(name: string, meta?: Record<string, unknown>): Promise<SnapshotInfo>;
+  list(): Promise<SnapshotInfo[]>;
+  delete(name: string): Promise<boolean>;
+  export(name: string): Promise<File>;
+  import(file: Blob, name?: string): Promise<SnapshotInfo>;
 }
 
 /** Boots the engine and connects to the guest agent: the backend `Pod.boot({ engine })` uses. */
@@ -121,6 +134,24 @@ export async function createEngineBackend(config: PodConfig, options: EngineOpti
   }
   host.mark("agent hello");
   const ready = agent;
+  const fs = options.fs;
+  const freezePaths = options.freezePaths ?? ["/data"];
+  const snapshots: PodSnapshots | null = fs
+    ? {
+        async take(name, meta) {
+          if (freezePaths.length > 0) await ready.freeze(freezePaths, 10000);
+          try {
+            return await fs.snapshots.take(name, meta);
+          } finally {
+            if (freezePaths.length > 0) await ready.thaw().catch(() => {});
+          }
+        },
+        list: () => fs.snapshots.list(),
+        delete: (name) => fs.snapshots.delete(name),
+        export: (name) => fs.snapshots.export(name),
+        import: (file, name) => fs.snapshots.import(file, name),
+      }
+    : null;
   return {
     get agent() {
       return ready.agent;
@@ -132,6 +163,11 @@ export async function createEngineBackend(config: PodConfig, options: EngineOpti
     spawn: (req) => ready.spawn(req),
     installCa: (pem) => ready.installCa(pem),
     notifyChanges: (changes) => ready.notifyChanges(changes),
+    freeze: (paths, timeoutMs) => ready.freeze(paths, timeoutMs),
+    thaw: () => ready.thaw(),
+    reseed: (unixMs, entropy) => ready.reseed(unixMs, entropy),
+    mount: (source, target, fstype, options) => ready.mount(source, target, fstype, options),
+    snapshots,
     storage: options.fs?.ephemeral ?? null,
     host,
     console: consoleChannel,
