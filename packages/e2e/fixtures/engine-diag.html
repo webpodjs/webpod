@@ -124,6 +124,7 @@
         const jit = await qmp(w, { execute: 'human-monitor-command', arguments: { 'command-line': 'info jit' } });
         s.jit = typeof jit === 'string' ? parseJit(jit) : jit;
         s.console = consoleTail(w);
+        if (typeof w.__jitStats === 'function') s.jitStats = w.__jitStats();
       } catch (e) {
         s.error = String(e);
       }
