@@ -59,11 +59,7 @@ test('RT-004 noiso: SDK reports degraded capabilities', async ({ page }) => {
   expect(sdkMismatches(result)).toEqual([]);
 });
 
-test('RT-004 ephemeral profile (private browsing): SDK report matches', async ({ ephemeralPage, browserName }) => {
-  test.fail(
-    browserName === 'webkit',
-    'WebKit ephemeral stores reject OPFS writes, but detectFeatures() only checks that createSyncAccessHandle exists',
-  );
+test('RT-004 ephemeral profile (private browsing): SDK report matches', async ({ ephemeralPage }) => {
   const result = await runProbe(ephemeralPage, '/probe.html');
   expect(sdkMismatches(result)).toEqual([]);
 });
