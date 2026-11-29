@@ -212,6 +212,11 @@ self.onmessage = async ({ data: m }) => {
         const r = await restoreMemory(m);
         return post({ type: "memory-restored", ...r }, [r.deviceState.buffer]);
       }
+      case "fetch-boot-snapshot": {
+        needSnapshots();
+        const r = await snapshots.importBoot(m.url.endsWith("/") ? m.url : `${m.url}/`, m.name);
+        return post({ type: "boot-snapshot", ...r });
+      }
       case "snapshots":
         return post({ type: "snapshots", list: snapshots ? await snapshots.list() : [] });
       case "delete-snapshot":

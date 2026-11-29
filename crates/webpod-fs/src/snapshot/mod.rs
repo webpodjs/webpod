@@ -9,6 +9,7 @@
 
 mod device;
 mod export;
+mod fetch;
 mod index;
 mod memory;
 mod store;
@@ -18,6 +19,7 @@ mod tests;
 
 pub use device::{DirtyMap, Tracked, restore_volume, snapshot_volume};
 pub use export::{export_snapshot, import_snapshot};
+pub use fetch::import_volume;
 pub use index::{SnapshotInfo, Snapshots, valid_name};
 pub use memory::{BINDING_KEYS, RamSink, RamSource, check_binding, restore_ram, snapshot_ram};
 pub use store::{BlobStore, MemoryBlobStore, decode_chunk, encode_chunk};

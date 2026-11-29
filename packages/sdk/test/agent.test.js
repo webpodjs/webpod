@@ -238,6 +238,21 @@ test("notifyChanges makes guest watchers fire", { skip }, () =>
     await pod.fs.rm(root, { recursive: true });
   }));
 
+test("mount, reseed via the SDK", { skip }, () =>
+  withPod(async (pod, backend) => {
+    const target = scratch("mount");
+    try {
+      await backend.mount("webpod-sdk-test", target, "tmpfs", "size=1m");
+    } catch (e) {
+      if (e.code === "EPERM") return; // unprivileged sandbox
+      throw e;
+    }
+    assert.match((await pod.exec("cat", ["/proc/mounts"])).stdout, new RegExp(`^webpod-sdk-test ${target} tmpfs`, "m"));
+    await pod.exec("umount", [target]);
+    await backend.reseed(Date.now()).catch((e) => assert.equal(e.code, "EPERM"));
+    await assert.rejects(backend.mount("x", `${target}/y`, "no-such-fs"), (e) => e instanceof WebPodError);
+  }));
+
 test("codec rejects malformed frames", () => {
   const d = new FrameDecoder();
   d.push(new Uint8Array([0, 0, 0, 0]));

@@ -109,6 +109,11 @@ impl BlockDevice for MemoryBlockDevice {
         self.data[r].fill(0);
         Ok(())
     }
+
+    /// Discarded blocks read as zeros here.
+    async fn write_zeroes(&mut self, lba: u64, blocks: u64) -> Result<()> {
+        self.discard(lba, blocks).await
+    }
 }
 
 #[cfg(test)]
@@ -157,6 +162,23 @@ mod tests {
         assert_eq!(block_on(dev.write(0, &[1; 512])), Err(Error::ReadOnly));
         assert_eq!(block_on(dev.discard(0, 1)), Err(Error::ReadOnly));
         assert!(block_on(dev.read(0, &mut [0; 512])).is_ok());
+    }
+
+    #[test]
+    fn fill_zeroes_writes_in_pieces() {
+        // 2.4 MiB: the default write_zeroes path writes 1 MiB at a time.
+        let mut dev = MemoryBlockDevice::from_bytes(4096, vec![7; 600 * 4096]).unwrap();
+        block_on(crate::device::fill_zeroes(&mut dev, 3, 590)).unwrap();
+        let b = dev.as_bytes();
+        assert!(b[..3 * 4096].iter().all(|&x| x == 7));
+        assert!(b[3 * 4096..593 * 4096].iter().all(|&x| x == 0));
+        assert!(b[593 * 4096..].iter().all(|&x| x == 7));
+        assert!(matches!(
+            block_on(crate::device::fill_zeroes(&mut dev, 590, 11)),
+            Err(Error::OutOfRange { .. })
+        ));
+        block_on(dev.write_zeroes(0, 600)).unwrap();
+        assert!(dev.as_bytes().iter().all(|&x| x == 0));
     }
 
     #[test]

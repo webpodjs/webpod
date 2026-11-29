@@ -144,6 +144,19 @@ export class Pod {
     return c;
   }
 
+  /** Disk snapshots (data disk + /workspace) for Pods on the engine with an FS Worker. */
+  get snapshots(): import("./host/backend.js").PodSnapshots {
+    const s = (this.#backend as { snapshots?: import("./host/backend.js").PodSnapshots | null }).snapshots;
+    if (!s) throw new WebPodError("UNSUPPORTED", "this backend has no snapshots (needs an engine with an FS Worker)");
+    return s;
+  }
+
+  /** Takes a disk snapshot; restore it by booting with `fsWorker(url, { ...spec, restore: name })`. */
+  snapshot(name: string, meta?: Record<string, unknown>): Promise<import("./host/devices.js").SnapshotInfo> {
+    this.#check();
+    return this.snapshots.take(name, meta);
+  }
+
   get disposed(): boolean {
     return this.#disposed;
   }

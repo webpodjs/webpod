@@ -152,6 +152,14 @@ The pod CA (certificate only) comes from the net Worker and becomes the agent's 
 `caCertificate`, so guest tools trust intercepted HTTPS. `getToken` runs in the page; the Worker
 asks for a token per relay connection (docs/relay-protocol.md, "Issuing tokens").
 
+## Snapshots
+
+With an FS Worker (`engine.fs`), `pod.snapshot(name, meta?)` freezes the guest's data file system
+(`engine.freezePaths`, default `["/data"]`), snapshots the data disk and `/workspace` (content
+addressed, incremental), and thaws. `pod.snapshots.list() / delete(name) / export(name)` (one
+`File`) `/ import(file, name?)`. Restore by booting with
+`fsWorker(url, {...spec, restore: name })`; snapshots taken on another image are refused.
+
 ## Tests
 
 `npm test` runs `node --test` against `dist/` (build first). `test/host.test.js` boots a mock engine

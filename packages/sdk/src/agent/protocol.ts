@@ -62,7 +62,11 @@ export type HostMsg =
   | { type: "outputAck"; id: number; stream: OutputStreamId; bytes: number }
   | { type: "fs"; req: number; op: FsOp }
   | { type: "installCa"; req: number; pem: string }
-  | { type: "fsNotify"; changes: FsEventMsg[] };
+  | { type: "fsNotify"; changes: FsEventMsg[] }
+  | { type: "freeze"; req: number; paths: string[]; timeoutMs: number }
+  | { type: "thaw"; req: number }
+  | { type: "reseed"; req: number; unixMs: number; entropy: Uint8Array }
+  | { type: "mount"; req: number; source: string; target: string; fstype: string; options: string };
 
 export type GuestMsg =
   | { type: "hello"; version: number; agent: string }
@@ -76,7 +80,8 @@ export type GuestMsg =
   | { type: "fsResult"; req: number; errno: number; message: string }
   | { type: "fsEvents"; watch: number; events: FsEventMsg[] }
   | { type: "caInstalled"; req: number; bundle: string | null; warnings: string[] }
-  | { type: "caSettled"; req: number; warnings: string[] };
+  | { type: "caSettled"; req: number; warnings: string[] }
+  | { type: "result"; req: number; errno: number; message: string };
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -178,6 +183,20 @@ export function encodeHostMsg(msg: HostMsg): Uint8Array {
     case "fsNotify":
       w.u8(0x0a).u32(msg.changes.length);
       for (const c of msg.changes) w.u8(c.kind).str(c.path);
+      break;
+    case "freeze":
+      w.u8(0x0b).u32(msg.req).u32(msg.paths.length);
+      for (const p of msg.paths) w.str(p);
+      w.u32(msg.timeoutMs);
+      break;
+    case "thaw":
+      w.u8(0x0c).u32(msg.req);
+      break;
+    case "reseed":
+      w.u8(0x0d).u32(msg.req).u64(msg.unixMs).bytes(msg.entropy);
+      break;
+    case "mount":
+      w.u8(0x0e).u32(msg.req).str(msg.source).str(msg.target).str(msg.fstype).str(msg.options);
       break;
   }
   return w.frame();
@@ -360,6 +379,8 @@ export function decodeGuestMsg(body: Uint8Array): GuestMsg {
       const warnings = Array.from({ length: r.len() }, () => r.str());
       return r.finish({ type: "caInstalled", req, bundle, warnings });
     }
+    case 0x8c:
+      return r.finish({ type: "result", req: r.u32(), errno: r.i32(), message: r.str() });
     case 0x8b: {
       const req = r.u32();
       const warnings = Array.from({ length: r.len() }, () => r.str());

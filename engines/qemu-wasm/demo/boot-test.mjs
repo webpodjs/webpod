@@ -1,18 +1,22 @@
 // Boots the demo in headless Chromium and checks that an interactive shell comes up.
-//   node boot-test.mjs [url] [--timeout-s 300] [--agent]
+//   node boot-test.mjs [url] [--timeout-s 300] [--browser chromium|firefox|webkit] [--agent]
 // With --agent (and ?agent=1 in the url) also checks that the guest agent's port is linked and
 // that the agent sent data on its channel. With --disk (and ?disk=64M) formats, mounts, writes,
 // remounts and reads back the virtio-blk disk. With --pod (and ?root=<erofs>&disk=64M&agent=1)
 // checks that the guest switched to the overlay pod root, that writes land in the data disk's
 // upper dir, and that the agent runs there. With --net (and ?net=1) pings the gateway answered by
-// net-echo.js through the webpod netdev.
-import { chromium } from "playwright";
+// net-echo.js through the webpod netdev. With --snapshot (and ?qmp=1) writes a marker in the
+// guest, snapshots, restores into a fresh engine and checks the guest continues where it was.
+import * as playwright from "playwright";
 
 const url = process.argv[2] ?? "http://localhost:8088/";
 const ti = process.argv.indexOf("--timeout-s");
 const timeoutMs = (ti >= 0 ? Number(process.argv[ti + 1]) : 300) * 1000;
 
-const browser = await chromium.launch();
+const bi = process.argv.indexOf("--browser");
+const browserName = bi >= 0 ? process.argv[bi + 1] : "chromium";
+const browser = await playwright[browserName].launch();
+console.log("browser:", browserName, browser.version());
 const page = await browser.newPage({ ignoreHTTPSErrors: true });
 page.on("console", (m) => console.log("[console]", m.text()));
 page.on("pageerror", (e) => console.log("[pageerror]", e.message));
@@ -23,7 +27,8 @@ const t = Date.now();
 await page.waitForFunction(() => window.__webpod?.shellMs != null || window.__webpod?.error, null, {
   timeout: timeoutMs, polling: 500 });
 const st = await page.evaluate(() => window.__webpod);
-console.log("state:", JSON.stringify(st));
+console.log("state:", JSON.stringify({ ...st, log: undefined }));
+if (st.log?.length) console.log("engine log:\n  " + st.log.slice(-20).join("\n  "));
 if (st.error) process.exit(1);
 // Inject the line as terminal input (keyboard.type mangles some shifted characters in xterm).
 await page.evaluate(() => window.__term._core.coreService.triggerDataEvent("uname -a; echo sum=$((40+2))\r", true));
@@ -88,6 +93,23 @@ if (process.argv.includes("--net")) {
   console.log("net frames:", JSON.stringify(await page.evaluate(() => window.__net)));
   if (!ok) {
     console.log("FAIL: net");
+    process.exit(1);
+  }
+}
+if (process.argv.includes("--snapshot")) {
+  const ok1 = await run("echo marker-$((1000+234)) > /tmp/marker; echo snap=ready", "snap=ready");
+  const snap = await page.evaluate(async () => {
+    const s = await window.__snapshot();
+    window.__snap = s;
+    return s.stats;
+  });
+  console.log("snapshot:", JSON.stringify(snap));
+  const restored = await page.evaluate(() => window.__restore(window.__snap));
+  console.log("restore:", JSON.stringify(restored));
+  const ok2 = await run("cat /tmp/marker; echo restored=$((40+2))", "restored=42", 60);
+  console.log("---- terminal ----\n" + (await screen()).split("\n").slice(-6).join("\n"));
+  if (!ok1 || !ok2 || !/^marker-1234$/m.test(await screen())) {
+    console.log("FAIL: snapshot");
     process.exit(1);
   }
 }

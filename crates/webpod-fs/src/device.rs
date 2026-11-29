@@ -99,6 +99,12 @@ pub trait BlockDevice {
         }
     }
 
+    /// Makes `blocks` blocks starting at `lba` read as zeros. The default writes zeros
+    /// ([`fill_zeroes`]); backends override it when they can drop the data instead.
+    async fn write_zeroes(&mut self, lba: u64, blocks: u64) -> Result<()> {
+        fill_zeroes(self, lba, blocks).await
+    }
+
     /// Executes a batch of requests in order, coalescing adjacent reads and adjacent writes
     /// into single backend calls. Returns one result per request; read buffers are filled in
     /// place. Flushes act as barriers and are never reordered. If a merged operation fails, its
@@ -119,6 +125,36 @@ pub trait BlockDevice {
         }
         results
     }
+}
+
+/// Writes zeros over `blocks` blocks starting at `lba`, at most 1 MiB per call.
+pub(crate) async fn fill_zeroes<D: BlockDevice + ?Sized>(
+    dev: &mut D,
+    lba: u64,
+    blocks: u64,
+) -> Result<()> {
+    let g = dev.geometry();
+    if g.read_only {
+        return Err(Error::ReadOnly);
+    }
+    let end = lba
+        .checked_add(blocks)
+        .filter(|&e| e <= g.num_blocks)
+        .ok_or(Error::OutOfRange {
+            lba,
+            blocks,
+            num_blocks: g.num_blocks,
+        })?;
+    let bs = u64::from(g.block_size);
+    let per = ((1 << 20) / bs).clamp(1, blocks.max(1));
+    let zeros = vec![0u8; (per * bs) as usize];
+    let mut at = lba;
+    while at < end {
+        let n = per.min(end - at);
+        dev.write(at, &zeros[..(n * bs) as usize]).await?;
+        at += n;
+    }
+    Ok(())
 }
 
 async fn run_one<D: BlockDevice + ?Sized>(dev: &mut D, req: &mut Request) -> Result<()> {

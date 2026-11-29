@@ -1,7 +1,7 @@
 use js_sys::Uint8Array;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
-use web_sys::{IdbDatabase, IdbObjectStore, IdbRequest, IdbTransactionMode};
+use web_sys::{IdbDatabase, IdbKeyRange, IdbObjectStore, IdbRequest, IdbTransactionMode};
 
 use super::js::{indexed_db, js_err, request_done, transaction_done};
 use crate::chunk::{ChunkSpan, split};
@@ -209,5 +209,43 @@ impl BlockDevice for IdbBlockDevice {
             store.delete(&JsValue::from_f64(i as f64)).map_err(js_err)?;
         }
         transaction_done(&tx).await
+    }
+
+    /// Deletes the chunks the range covers (missing chunks read as zeros, in one key-range
+    /// delete) and writes zeros over the partly covered ones at its edges.
+    async fn write_zeroes(&mut self, lba: u64, blocks: u64) -> Result<()> {
+        if self.geometry.read_only {
+            return Err(Error::ReadOnly);
+        }
+        let end = lba
+            .checked_add(blocks)
+            .filter(|&e| e <= self.geometry.num_blocks)
+            .ok_or(Error::OutOfRange {
+                lba,
+                blocks,
+                num_blocks: self.geometry.num_blocks,
+            })?;
+        let (start, end) = (self.offset(lba), self.offset(end));
+        let cs = self.chunk_size as u64;
+        let (first, last) = (start.div_ceil(cs), end / cs); // fully covered: first..last
+        if first < last {
+            let keys = IdbKeyRange::bound(
+                &JsValue::from_f64(first as f64),
+                &JsValue::from_f64((last - 1) as f64),
+            )
+            .map_err(js_err)?;
+            let (tx, store) = self.store(IdbTransactionMode::Readwrite)?;
+            store.delete(&keys).map_err(js_err)?;
+            transaction_done(&tx).await?;
+        }
+        let head = start..end.min(first * cs);
+        let tail = (last * cs).max(head.end)..end;
+        for r in [head, tail] {
+            if !r.is_empty() {
+                self.write_bytes(r.start, &vec![0u8; (r.end - r.start) as usize])
+                    .await?;
+            }
+        }
+        Ok(())
     }
 }

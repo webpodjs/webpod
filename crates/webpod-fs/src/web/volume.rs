@@ -138,6 +138,9 @@ impl BlockDevice for DataDevice {
     async fn discard(&mut self, lba: u64, blocks: u64) -> Result<()> {
         delegate!(self, d => d.discard(lba, blocks).await)
     }
+    async fn write_zeroes(&mut self, lba: u64, blocks: u64) -> Result<()> {
+        delegate!(self, d => d.write_zeroes(lba, blocks).await)
+    }
 }
 
 /// Opened storage of a pod. Holds the pod lock until dropped (or [`PodVolumes::close`]).

@@ -64,6 +64,12 @@ export interface AgentBackend extends PodBackend {
    * inotify watchers in the guest fire. Fire and forget.
    */
   notifyChanges(changes: FsEvent[]): Promise<void>;
+  /** sync + FIFREEZE of each mount point; the agent thaws by itself after `timeoutMs`. */
+  freeze(paths: string[], timeoutMs?: number): Promise<void>;
+  thaw(): Promise<void>;
+  /** After restoring a memory snapshot: wall clock and RNG reseed (defaults: now, 64 random bytes). */
+  reseed(unixMs?: number, entropy?: Uint8Array): Promise<void>;
+  mount(source: string, target: string, fstype: string, options?: string): Promise<void>;
 }
 
 const SIGNAL_NAMES = new Map<number, Signal>(Object.entries(SIGNAL_NUMBERS).map(([k, v]) => [v, k as Signal]));
@@ -229,6 +235,7 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
   const procs = new Map<number, AgentProcess>();
   const fsRequests = new Map<number, Deferred<FsReply>>();
   const caRequests = new Map<number, { installed: Deferred<CaInstallResult>; settled: Deferred<string[]> }>();
+  const opRequests = new Map<number, Deferred<void>>();
   const watches = new Map<number, (events: FsEventMsg[]) => void>();
   let nextReq = 1;
   let nextWatch = 1;
@@ -253,6 +260,8 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
     procs.clear();
     for (const r of fsRequests.values()) r.reject(error);
     fsRequests.clear();
+    for (const r of opRequests.values()) r.reject(error);
+    opRequests.clear();
     for (const r of caRequests.values()) {
       r.installed.reject(error);
       r.settled.reject(error);
@@ -284,6 +293,13 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
         pending?.settled.resolve([]);
         caRequests.delete(msg.req);
       }
+      return;
+    }
+    if (msg.type === "result") {
+      const pending = opRequests.get(msg.req);
+      opRequests.delete(msg.req);
+      if (msg.errno === 0) pending?.resolve();
+      else pending?.reject(errnoError(msg.errno, msg.message || `errno ${msg.errno}`));
       return;
     }
     if (msg.type === "caSettled") {
@@ -371,11 +387,26 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
   }
 
   const EVENT_KINDS = { create: 1, modify: 2, delete: 3, overflow: 4 } as const;
+  const op = (build: (req: number) => HostMsg): Promise<void> => {
+    const req = nextReq++;
+    const pending = new Deferred<void>();
+    opRequests.set(req, pending);
+    send(build(req)).catch((e) => {
+      opRequests.delete(req);
+      pending.reject(e);
+    });
+    return pending.promise;
+  };
 
   return {
     agent,
     installCa,
     caSettled,
+    freeze: (paths, timeoutMs = 10000) => op((req) => ({ type: "freeze", req, paths, timeoutMs })),
+    thaw: () => op((req) => ({ type: "thaw", req })),
+    reseed: (unixMs = Date.now(), entropy = crypto.getRandomValues(new Uint8Array(64))) =>
+      op((req) => ({ type: "reseed", req, unixMs, entropy })),
+    mount: (source, target, fstype, options = "") => op((req) => ({ type: "mount", req, source, target, fstype, options })),
     notifyChanges: (changes) =>
       send({ type: "fsNotify", changes: changes.map((c) => ({ kind: EVENT_KINDS[c.type], path: c.path })) }),
     fs: createFsRouter(agentFs, options.mounts),

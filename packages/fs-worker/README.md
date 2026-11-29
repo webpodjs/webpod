@@ -44,6 +44,9 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
 { type: "restore-memory", name, memory, ramOffset, ramSize, meta, fresh?, force? }
                                          // -> { type: "memory-restored", bytes, deviceState } (fills RAM;
                                          //    data/workspace come from init.restore = name)
+{ type: "fetch-boot-snapshot", url, name } // -> { type: "boot-snapshot", info, fetchedBytes }: imports a
+                                         //    published boot snapshot (`webpod-build snapshot` output at url)
+                                         //    as snapshot name; downloads only the chunks the store lacks
 // info = { name, created (ms), volumes: { data, workspace?, ram?, devstate? } (manifest ids),
 //          meta: { image, kind?, engine, machine, cpus, ram, devices, kernel, cmdline, ... } }
 { type: "stop" }

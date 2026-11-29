@@ -54,7 +54,7 @@ parentPort.on("message", async (msg) => {
       const rx = new RingConsumer(memory, d.toEngine);
       const tx = new RingProducer(memory, d.fromEngine);
       if (d.class === "console") {
-        await push(tx, new TextEncoder().encode("mock engine booted\r\n"));
+        await push(tx, new TextEncoder().encode("mock engine booted\r\nwebpod: init ready after 0.01s\r\n"));
         pump(rx, (m) => push(tx, m));
       } else if (d.class === "agent") {
         if (d.name !== "org.webpod.agent") return post({ type: "error", message: "bad agent port name" });

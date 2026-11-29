@@ -16,6 +16,7 @@ pinned to commit `0ef7b4e2`.
 | `src/chardev/char-webpod.c`, `src/chardev/webpod-ring.h` | `webpod` chardev backend on a pair of webpod rings (docs/abi.md) |
 | `src/block/webpod.c` | `webpod` block protocol driver: virtio-blk requests over a ring pair |
 | `src/net/webpod.c` | `webpod` netdev: Ethernet frames over a ring pair |
+| `src/system/webpod-ram.c` | announces shared guest RAM (host reads/fills it in place for snapshots) |
 | `host/engine-worker.js` | engine Worker implementing docs/host-engine.md |
 | `guest/` | kernel config, initramfs `/init`, guest Dockerfile |
 | `demo/` | demo page, static server, Playwright boot test |
@@ -80,7 +81,17 @@ from the device, default `org.webpod.agent`) and `blk` (virtio-blk-pci with the 
 `sizeBytes`, `readOnly`; requests in the format of docs/abi.md "Block requests", e.g. served by
 `webpod_fs::BlkServer`) and `net` (virtio-net-pci on a `webpod` netdev, MAC from the device or
 `52:54:00:12:34:xx`, `vnet_hdr` must be false; frames for webpod-net's NetStack) are implemented.
-Unknown classes are reported in `skipped`. Every pod also gets `virtio-rng-pci`.
+`qmp` puts a QMP monitor (JSON lines) on a `webpod` chardev. Unknown classes are reported in
+`skipped`. Every pod also gets `virtio-rng-pci`.
+
+Guest RAM is `memory-backend-ram,share=on`: it lives in the wasm memory and `channels.ram` gives
+`[{ id, offset, size }]` so the host can read or fill it in place. Snapshots (route (c) of
+`docs/design/snapshot.md`): QMP `migrate-set-capabilities x-ignore-shared`, `stop`,
+`migrate file:/tmp/...` (device and CPU state only; RAM is skipped, patched in
+`migration/ram.c` to accept shared anonymous RAM), then `{ type: "fs", op: "read" }` fetches the
+state file from the engine's emscripten FS and the host copies the non-zero RAM pages. Restore:
+`boot` with `incoming: true` (`-incoming defer`), fill the RAM block, `fs write` the state file,
+`migrate-incoming file:...`.
 
 A full build from scratch takes a while (glib dominates); the dependency stages are cached by
 BuildKit, so rebuilding QEMU only reruns its own stages.
@@ -110,6 +121,9 @@ npm i playwright && npx playwright install chromium
 node engines/qemu-wasm/demo/boot-test.mjs 'http://localhost:8088/?agent=1&disk=64M' --agent --disk
 ```
 
+`?qmp=1` adds the QMP device; `--snapshot` writes a marker in the guest, snapshots, restores into a
+fresh engine Worker and checks that the guest continues (marker still there, shell responsive).
+
 `?net=1` adds a NIC answered by `demo/net-echo.js` (ARP and ICMP echo for 10.0.2.2); `--net`
 configures `eth0` and pings it.
 
@@ -134,6 +148,10 @@ console on hvc0 through the webpod rings:
 | `webpod: init ready` visible in the page | 9.6 s |
 | first agent bytes on the host | 9.7 s |
 | shell prompt | 9.7-9.8 s |
+
+Snapshot / restore (initramfs guest, 512 MiB, idle shell): device state 415 KB, non-zero RAM
+45 MB (11 065 of 131 072 pages); snapshot 0.38 s; restore into a new engine Worker 1.13 s (engine
+start to rings 1.02 s, RAM fill 11 ms), guest continues.
 
 Pod root (webpod-build base image, Alpine 3.20, 7.8 MiB EROFS; fresh 64 MiB data disk formatted
 on boot): shell after 14.5-14.8 s; 32 root-disk reads, 1.4 MB of the image read in total.
