@@ -1,5 +1,5 @@
 // Mock FS Worker (docs/host-engine.md §4): serves GET_ID on each attached disk.
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { parentPort, workerData } from "node:worker_threads";
 import { RingConsumer, RingProducer, waitReadable } from "../../dist/host/ring.js";
 
@@ -18,7 +18,7 @@ parentPort.on("message", async (msg) => {
       { serial: "webpod-data", sizeBytes: 2 ** 31, readOnly: false },
     ];
     if (msg.workspace) devices.push({ class: "9p", id: "webpod-ws", msize: 1 << 20 });
-    post({ type: "volumes", devices, ephemeral: { data: "", workspace: "no-opfs" } });
+    post({ type: "volumes", devices, ephemeral: { data: "", workspace: "no-opfs" }, dataFresh: workerData?.dataFresh === true && !msg.restore });
     post({ type: "log", level: "info", text: `fs init pod=${msg.podId}` });
   } else if (msg.type === "attach" && msg.id === "webpod-ws") {
     // 9P: answer Tversion (type 100) with Rversion (type 101), same tag and msize.
@@ -72,6 +72,17 @@ parentPort.on("message", async (msg) => {
     writeFileSync(`${SNAP_DIR}/${msg.name}.ram`, ram);
     const { ram: _r, deviceState: _d, ...info } = snaps.get(msg.name);
     post({ type: "snapshot-memory", info });
+  } else if (msg.type === "fetch-boot-snapshot") {
+    // A published boot snapshot: the memory snapshot workerData.bootFrom stands in for it.
+    post({ type: "log", level: "info", text: `fs fetch-boot-snapshot ${msg.url} as ${msg.name}` });
+    const from = workerData?.bootFrom;
+    if (!from || !existsSync(`${SNAP_DIR}/${from}.json`)) return post({ type: "error", message: `fetch-boot-snapshot: ${msg.url}boot.json: HTTP 404` });
+    for (const ext of ["json", "ram"]) copyFileSync(`${SNAP_DIR}/${from}.${ext}`, `${SNAP_DIR}/${msg.name}.${ext}`);
+    post({ type: "boot-snapshot", info: { name: msg.name }, fetchedBytes: 1234567 });
+  } else if (msg.type === "restore") {
+    post({ type: "log", level: "info", text: `fs restore ${msg.name}` });
+    if (!existsSync(`${SNAP_DIR}/${msg.name}.json`)) return post({ type: "error", message: `restore: no snapshot ${msg.name}` });
+    post({ type: "restored", info: { name: msg.name } });
   } else if (msg.type === "prefetch-memory") {
     if (!existsSync(`${SNAP_DIR}/${msg.name}.json`)) return post({ type: "error", message: `prefetch-memory: no snapshot ${msg.name}` });
     prefetched = msg.name;

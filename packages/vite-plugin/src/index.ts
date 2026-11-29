@@ -97,6 +97,8 @@ function sdkFile(file: string, appRoot: string): string {
 }
 
 interface Layout {
+  /** Images that have a boot snapshot (`<dir>/boot/boot.json`, `webpod-build snapshot`). */
+  bootSnapshots: string[];
   /** Vite's base, ending in "/": the preview service worker's scope. */
   root: string;
   /** URL prefix, ending in "/". */
@@ -129,7 +131,11 @@ function layout(o: WebpodPluginOptions, config: ResolvedConfig): Layout {
   for (const [, dir] of mounts) {
     if (!existsSync(dir)) config.logger.warn(`[webpod] ${dir} does not exist`);
   }
+  const bootSnapshots = Object.entries(o.images ?? {})
+    .filter(([, dir]) => existsSync(join(resolve(config.root, dir), "boot", "boot.json")))
+    .map(([name]) => name);
   return {
+    bootSnapshots,
     root,
     prefix,
     mounts,
@@ -179,7 +185,14 @@ function middleware(l: Layout, dev = false) {
 /** Source of `virtual:webpod`. */
 function client(l: Layout): string {
   const images = Object.fromEntries(
-    l.images.map((n) => [n, { imageUrl: `${l.prefix}images/${n}/root.erofs`, manifestUrl: `${l.prefix}images/${n}/root.erofs.wpim` }]),
+    l.images.map((n) => [
+      n,
+      {
+        imageUrl: `${l.prefix}images/${n}/root.erofs`,
+        manifestUrl: `${l.prefix}images/${n}/root.erofs.wpim`,
+        ...(l.bootSnapshots.includes(n) ? { boot: `${l.prefix}images/${n}/boot/` } : {}),
+      },
+    ]),
   );
   return `import { Pod, fsWorker, netWorker } from "@webpod/sdk";
 
@@ -219,29 +232,45 @@ export async function registerPreview() {
   return reg;
 }
 
-/** Boots a pod on one of the plugin's images (default: the first). */
+/**
+ * Boots a pod on one of the plugin's images (default: the first). A new pod of an image with a
+ * boot snapshot resumes it instead of booting Linux (and boots cold if it does not match).
+ */
 export async function bootPod(options = {}) {
   if (options.preview !== false) await registerPreview();
   const name = options.image ?? Object.keys(images)[0];
   const image = images[name];
   if (!image) throw new Error("webpod: unknown image " + name + "; add it to the Vite plugin's images");
   const id = options.id ?? "webpod";
-  const log = options.onLog ? { onLog: options.onLog } : {};
-  const fs = await fsWorker(urls.fsWorker, {
-    // OPFS counts a sparse file at its full size, and mkfs.ext4 writes up to the end of the disk;
-    // Chromium refuses writes past about 1 GiB per origin in some profiles.
-    podId: id, ...image, dataSize: options.dataSize ?? 512 << 20, workspace: options.workspace ?? false, ...options.fs,
-  }, log);
-  const net = options.network === false || !urls.netWorker ? undefined : netWorker(urls.netWorker, log);
-  const pod = await Pod.boot({
-    memory: options.memory ?? "1GiB",
+  const log = {
+    onLog: options.onLog ?? ((level, text) => (level === "warn" || level === "error") && console.warn("[webpod]", text)),
+  };
+  const init = {
+    podId: id, imageUrl: image.imageUrl, manifestUrl: image.manifestUrl,
+    // The shared /workspace (9p) by default, as webpod-build's boot snapshots have it.
+    dataSize: options.dataSize ?? 2 ** 31, workspace: options.workspace === false ? false : {}, ...options.fs,
+  };
+  // A new pod of an image with a boot snapshot resumes it instead of booting Linux (the SDK boots
+  // cold if anything does not match: engine, memory, cmdline, devices, image).
+  const bootSnapshot = (options.boot ?? image.boot) || undefined;
+  return Pod.boot({
+    // Left unset with a boot snapshot: the SDK takes it from its boot.json (as the vCPUs and cmdline).
+    memory: options.memory ?? (bootSnapshot ? undefined : "1GiB"),
     cpus: options.cpus,
     persist: id,
     isolation: "require",
     network: options.network || undefined,
-    engine: { manifestUrl: urls.engineManifest, fs, net, ...log, onConsole: options.onConsole },
+    engine: {
+      manifestUrl: urls.engineManifest,
+      // A factory: a snapshot that does not resume falls back to a cold boot on a new FS Worker.
+      fs: () => fsWorker(urls.fsWorker, init, log),
+      net: options.network === false || !urls.netWorker ? undefined : netWorker(urls.netWorker, log),
+      bootSnapshot,
+      cmdline: options.cmdline,
+      ...log,
+      onConsole: options.onConsole,
+    },
   });
-  return pod;
 }
 `;
 }
@@ -277,7 +306,10 @@ export default function webpod(options: WebpodPluginOptions): Plugin {
       const out = join(resolve(config.root, config.build.outDir), l.prefix.slice(config.base.length));
       for (const [m, dir] of l.mounts) {
         if (!images && m.startsWith("images/")) continue;
-        if (existsSync(dir)) cpSync(dir, join(out, m), { recursive: true, dereference: true });
+        // A boot snapshot's raw RAM and data disk are sparse (GiBs once copied) and only a fallback
+        // for their packs.
+        const filter = (src: string) => !(/[\\/]boot[\\/](ram|data)\.img$/.test(src) && existsSync(src + ".wpz"));
+        if (existsSync(dir)) cpSync(dir, join(out, m), { recursive: true, dereference: true, filter });
       }
       cpSync(l.serviceWorker, join(resolve(config.root, config.build.outDir), SW));
     },

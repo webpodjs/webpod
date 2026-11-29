@@ -101,7 +101,7 @@ RUN cd /qemu && for p in /patches/*.patch; do git apply "$p"; done
 WORKDIR /build/qemu
 # webpod additions to the upstream flags (kept apart from QEMU_CFLAGS):
 # - webpod-pre.js: engine threads do not use Atomics.waitAsync (lost wake-ups in JavaScriptCore).
-# - asyncify-remove.json: no Asyncify instrumentation for guest code translation (x86 decoder,
+# - asyncify-remove.json (fiber build only): no Asyncify instrumentation for guest code translation (x86 decoder,
 # TCG code generation), which is never on the stack when a coroutine (fiber) switches: smaller
 # functions that JSC can fully optimise. Execution-side code (cpu_exec, helpers, softmmu,
 # tcg_qemu_tb_exec) stays instrumented: MMIO from a vCPU can drain block devices and resume
@@ -112,12 +112,31 @@ COPY webpod-pre.js asyncify-remove.json emsdk-futex-cap.patch /build/
 RUN cd /emsdk/upstream/emscripten && patch -p1 < /build/emsdk-futex-cap.patch && \
     rm -f cache/sysroot/lib/wasm32-emscripten/libc-mt*.a
 ENV WEBPOD_CFLAGS=""
-ENV WEBPOD_LDFLAGS="--pre-js=/build/webpod-pre.js -sASYNCIFY_REMOVE=@/build/asyncify-remove.json"
-ENV QEMU_CFLAGS="-O3 -Wno-error=unused-command-line-argument -matomics -mbulk-memory -DNDEBUG -DG_DISABLE_ASSERT -D_GNU_SOURCE -sASYNCIFY=1 -pthread -sPROXY_TO_PTHREAD=1 -sFORCE_FILESYSTEM -sALLOW_TABLE_GROWTH -sINITIAL_MEMORY=128MB -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=4032MB -sWASM_BIGINT -sMALLOC=mimalloc -sEXPORT_ES6=1 -sASYNCIFY_IMPORTS=ffi_call_js"
-RUN emconfigure /qemu/configure --static --target-list=x86_64-softmmu --cpu=wasm32 --cross-prefix= \
+ENV WEBPOD_LDFLAGS="--pre-js=/build/webpod-pre.js"
+ENV QEMU_CFLAGS="-O3 -Wno-error=unused-command-line-argument -matomics -mbulk-memory -DNDEBUG -DG_DISABLE_ASSERT -D_GNU_SOURCE -pthread -sPROXY_TO_PTHREAD=1 -sFORCE_FILESYSTEM -sALLOW_TABLE_GROWTH -sINITIAL_MEMORY=128MB -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=4032MB -sWASM_BIGINT -sMALLOC=mimalloc -sEXPORT_ES6=1"
+# - --disable-malloc-trim: the break never moves down, so memory taken from above it is still
+# zero: guest RAM and the TCG buffer come from sbrk without a memset (util/mmap-alloc.c,
+# tcg/region.c).
+# - -Dc_thread_count: Workers created with the runtime (meson turns it into -sPTHREAD_POOL_SIZE,
+# after --extra-ldflags, so a pool size given there is overridden). QEMU's other threads (one
+# per ring device, vCPUs, coroutines, migration) get theirs on demand; each pooled Worker delays
+# the first boot by about 15 ms.
+# Coroutines: threads (default: one pthread per coroutine, src/util/coroutine-fiber.c and
+# patches/0002; no Asyncify at all, wasm exception handling for setjmp/longjmp) or fiber
+# (emscripten fibers on Asyncify, as in ktock/qemu-wasm; fallback).
+ARG ENGINE_COROUTINES=threads
+RUN if [ "$ENGINE_COROUTINES" = threads ]; then \
+      co_cflags="-sSUPPORT_LONGJMP=wasm -DWEBPOD_COROUTINE_THREADS -DWEBPOD_NO_ASYNCIFY"; co_ldflags=""; \
+      export CFLAGS="$(echo "$CFLAGS" | sed 's/-sASYNCIFY=1//')" CXXFLAGS="$(echo "$CXXFLAGS" | sed 's/-sASYNCIFY=1//')"; \
+    else \
+      co_cflags="-sASYNCIFY=1 -sASYNCIFY_IMPORTS=ffi_call_js"; \
+      co_ldflags="-sASYNCIFY_REMOVE=@/build/asyncify-remove.json"; \
+    fi && \
+    emconfigure /qemu/configure --static --target-list=x86_64-softmmu --cpu=wasm32 --cross-prefix= \
       --without-default-features --enable-system --with-coroutine=fiber --enable-virtfs \
-      --extra-cflags="$QEMU_CFLAGS $WEBPOD_CFLAGS" --extra-cxxflags="$QEMU_CFLAGS $WEBPOD_CFLAGS" \
-      --extra-ldflags="-sEXPORTED_RUNTIME_METHODS=getTempRet0,setTempRet0,addFunction,removeFunction,FS,HEAPU8,ENV,callMain $WEBPOD_LDFLAGS"
+      --disable-malloc-trim -Dc_thread_count=4 \
+      --extra-cflags="$QEMU_CFLAGS $co_cflags $WEBPOD_CFLAGS" --extra-cxxflags="$QEMU_CFLAGS $co_cflags $WEBPOD_CFLAGS" \
+      --extra-ldflags="-sEXPORTED_RUNTIME_METHODS=getTempRet0,setTempRet0,addFunction,removeFunction,FS,HEAPU8,ENV,callMain $WEBPOD_LDFLAGS $co_ldflags"
 RUN emmake make -j"$(nproc)" qemu-system-x86_64
 RUN mkdir /out && cp qemu-system-x86_64 /out/qemu-system-x86_64.js && \
     cp qemu-system-x86_64.wasm qemu-system-x86_64.worker.js /out/ && \

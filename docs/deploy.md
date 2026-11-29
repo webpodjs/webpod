@@ -66,7 +66,38 @@ await bootPod({
 
 Files are content-addressed through the manifest: cache them forever and publish a new image under
 a new path. Boot snapshots (`webpod-build snapshot`, `docs/design/snapshot.md`) go next to the image
-in `boot/`, with the same CORS headers.
+in `boot/`, with the same CORS headers: `boot.json`, `devstate.bin`, and `ram.img` / `data.img`
+as their `.wpim` and `.wpz` (the raw files are sparse and only a fallback). They are tied to the
+engine build: make them again with each new engine, and pass their URL with the image's
+(`bootPod({ ..., boot: "https://cdn.example/images/node/boot/" })`).
+
+## Release assets
+
+Each release (GitHub Releases, tag `vX.Y.Z`) carries everything prebuilt, made together so they
+match (`scripts/release/build-assets.sh`, `.github/workflows/release.yml`):
+
+| Asset | What |
+|---|---|
+| `webpod-engine-qemu-wasm-X.Y.Z.tar.zst` | the engine dist (`engine-manifest.json` and the files it names). QEMU-Wasm is GPL-2.0, distributed separately from the Apache-2.0 packages |
+| `webpod-image-<name>-X.Y.Z.tar.zst` | built-in images (`base`, `node`, `python`): `root.erofs`, `.wpim`, `.wpz`, `image.json`, `build.json` and `boot/` (a boot snapshot for this release's engine) |
+| `webpod-<package>-X.Y.Z.tgz` | the npm packages: `@webpod/sdk`, `react`, `vite-plugin`, `fs-worker`, `net-worker`, `abi` |
+| `release.json`, `SHA256SUMS` | the index (engine build id, images, the engine each boot snapshot is bound to) and checksums |
+
+```sh
+v=0.1.0; base=https://github.com/mirrorange/webpod/releases/download/v$v
+for a in webpod-engine-qemu-wasm webpod-image-node; do curl -LO "$base/$a-$v.tar.zst"; done
+curl -LO "$base/SHA256SUMS" && sha256sum --ignore-missing -c SHA256SUMS
+mkdir -p webpod/engine webpod/images/node
+tar --zstd -xf webpod-engine-qemu-wasm-$v.tar.zst -C webpod/engine
+tar --zstd -xf webpod-image-node-$v.tar.zst -C webpod/images/node
+```
+
+Point `@webpod/vite-plugin` at the directories (`webpod({ engine: "webpod/engine", images: { node:
+"webpod/images/node" } })`), or upload them to a CDN as described above: the engine with the
+page's headers (same origin, or CORS plus `Cross-Origin-Resource-Policy: cross-origin`), images
+with CORS and Range. Use the engine and the images of one release: a boot snapshot only resumes on
+the engine build it was made with (`release.json` names it); with another engine the first boot is
+a cold one. `docs/release.md` describes how a release is made.
 
 ## Guest networking
 

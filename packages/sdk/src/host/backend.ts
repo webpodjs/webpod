@@ -5,7 +5,7 @@ import { type BlockAttachment, type BootEvent, type EngineWorker, type EngineExi
 import type { FsEphemeral, FsWorkerAttachment, NetPortSink, SnapshotInfo } from "./devices.js";
 import type { FsEvent } from "../types.js";
 import { WebPodError } from "../errors.js";
-import { snapshotBinding } from "./binding.js";
+import { ramBytes, snapshotBinding } from "./binding.js";
 import { constrainedDevice } from "../features.js";
 import { hiddenNote, visibleDeadline, visibleTimeout } from "../timers.js";
 import { createWorkspaceFs } from "../fs/workspace.js";
@@ -27,6 +27,15 @@ export interface EngineOptions {
    * one — needed for `snapshot` so a failed restore can fall back to a cold boot with a fresh Worker.
    */
   fs?: FsWorkerAttachment | (() => Promise<FsWorkerAttachment>);
+  /**
+   * A published boot snapshot (`<image>/boot/`, made by `webpod-build snapshot`): the pod's first
+   * boot (the FS Worker reports a data disk never written) imports it and resumes from it instead
+   * of booting cold. Memory, vCPUs and the kernel command line left to their defaults come from its
+   * boot.json on every boot of the pod, so the machine matches it; the data disk must be at least
+   * as large as the snapshot's and the devices (workspace share, NIC) the same. Needs `fs` as a
+   * factory; anything that fails boots cold.
+   */
+  bootSnapshot?: string;
   /**
    * Resume from this memory snapshot (taken with `pod.backend.snapshotMemory(name)`); the FS
    * Worker must be created with `restore: name` for the matching disks. Falls back to a cold boot
@@ -118,9 +127,16 @@ const STATE_FILE = "/tmp/webpod-snapshot.state";
  * that still mounts it) is skipped by the agent or reported busy. Pod.boot resolves after this,
  * so nothing sees the mount point before. A failed mount leaves the guest without it (warned).
  */
-async function mountShares(agent: AgentBackend, shares: ShareAttachment[], host: PodHost, onLog?: (level: string, text: string) => void): Promise<void> {
+async function mountShares(agent: AgentBackend, shares: ShareAttachment[], host: PodHost, onLog: ((level: string, text: string) => void) | undefined, resumed: boolean): Promise<void> {
   for (const s of shares) {
     if (!s.mountPoint) continue;
+    // A guest resumed from a memory snapshot without its 9P session (taken before the FS Worker
+    // saved sessions) may still have the share mounted on the snapshot's session, whose fids this
+    // FS Worker does not know: detach that mount and mount it again; handles opened in it are lost.
+    if (resumed && (await detachMount(agent, s.mountPoint))) {
+      host.mark(`${s.mountPoint} remounted`);
+      onLog?.("warn", `workspace remounted, open handles invalidated (${s.mountPoint})`);
+    }
     try {
       await agent.mount(s.id, s.mountPoint, "9p", `trans=virtio,version=9p2000.L,msize=${s.msize},cache=none,access=client,posixacl`);
       host.mark(`mounted ${s.mountPoint}`);
@@ -132,12 +148,36 @@ async function mountShares(agent: AgentBackend, shares: ShareAttachment[], host:
   }
 }
 
+/** Installs the pod CA in the guest's trust stores; `settled` is its background settle step. */
+async function installPodCa(agent: AgentBackend, pem: string, host: PodHost): Promise<{ settled: Promise<string[]> }> {
+  const result = await agent.installCa(pem);
+  if (result.bundle === null) throw new WebPodError("EINVAL", `CA not installed: ${result.warnings.join("; ")}`);
+  for (const w of result.warnings) console.warn(`webpod-agent: CA: ${w}`);
+  host.mark("ca installed");
+  result.settled.then((ws) => ws.forEach((w) => console.warn(`webpod-agent: CA: ${w}`))).catch(() => {});
+  return { settled: result.settled };
+}
+
+/** Lazily unmounts `mountPoint` in the guest; false when nothing was mounted there. */
+async function detachMount(agent: AgentBackend, mountPoint: string): Promise<boolean> {
+  const p = agent.spawn({ command: "umount", args: ["-l", mountPoint], cwd: "/", user: "0:0" });
+  void p.stdout.cancel().catch(() => {});
+  void p.stderr.cancel().catch(() => {});
+  return (await p.exit.catch(() => ({ code: 1 }))).code === 0;
+}
+
 /** Snapshot metadata is string-valued (FS Worker snapshot index). */
 const stringMeta = (meta: Record<string, unknown>): Record<string, string> =>
   Object.fromEntries(Object.entries(meta).map(([k, v]) => [k, typeof v === "string" ? v : JSON.stringify(v)]));
 
 /** What a memory snapshot is bound to (docs/design/snapshot.md §2): resuming on anything else would corrupt the guest. */
 const binding = async (host: PodHost): Promise<Record<string, string>> => snapshotBinding(host.manifest, host.boot, await host.engineArgs());
+
+/** Polls `done` every 10 ms until it holds or `ms` passed. */
+async function until(done: () => boolean, ms: number): Promise<void> {
+  const end = performance.now() + ms;
+  while (!done() && performance.now() < end) await new Promise((res) => setTimeout(res, 10));
+}
 
 async function qmpUntil(host: PodHost, command: string, done: (r: { status?: string }) => boolean, timeoutMs = 30000): Promise<{ status?: string }> {
   let expired: string | undefined;
@@ -155,10 +195,44 @@ async function qmpUntil(host: PodHost, command: string, done: (r: { status?: str
   }
 }
 
+/** Name of a published boot snapshot once imported into the pod's snapshot store. */
+const BOOT_SNAPSHOT = "boot";
+
+/** Options of one boot: EngineOptions plus what a boot snapshot fixes. */
+type BootEngineOptions = EngineOptions & { kernelCmdline?: string };
+
+interface PublishedBoot {
+  memoryBytes?: number;
+  cpus?: number;
+  kernelCmdline?: string;
+}
+
+/** The machine a published boot snapshot was taken on (its boot.json `boot` message). */
+async function loadPublishedBoot(url: string, onLog?: (level: string, text: string) => void): Promise<PublishedBoot | undefined> {
+  try {
+    const res = await fetch(`${url}boot.json`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const boot = ((await res.json()) as { boot?: { memory?: string | number; cpus?: number; kernelCmdline?: string } }).boot ?? {};
+    return { memoryBytes: boot.memory === undefined ? undefined : ramBytes(boot.memory), cpus: boot.cpus, kernelCmdline: boot.kernelCmdline };
+  } catch (e) {
+    onLog?.("warn", `boot snapshot ${url}: ${(e as Error).message}; booting without it`);
+    return undefined;
+  }
+}
+
 /** Boots the engine and connects to the guest agent: the backend `Pod.boot({ engine })` uses. */
-export async function createEngineBackend(config: PodConfig, options: EngineOptions): Promise<EngineBackend> {
+export async function createEngineBackend(config: PodConfig, engineOptions: EngineOptions): Promise<EngineBackend> {
+  let options: BootEngineOptions = engineOptions;
   // The persistent volume name keys the pod CA too, so its fingerprint survives reboots.
   if (options.network || config.persist) options.net?.configure?.(options.network ?? {}, config.persist);
+  const bootUrl = options.bootSnapshot && !options.snapshot ? (options.bootSnapshot.endsWith("/") ? options.bootSnapshot : `${options.bootSnapshot}/`) : undefined;
+  const published = bootUrl ? await loadPublishedBoot(bootUrl, options.onLog) : undefined;
+  if (published) {
+    // Every boot of the pod: the machine stays the snapshot's, which its binding requires.
+    if (config.defaults?.memory && published.memoryBytes) config = { ...config, memoryBytes: published.memoryBytes };
+    if (config.defaults?.cpus && published.cpus) config = { ...config, cpus: published.cpus };
+    if (options.cmdline === undefined && published.kernelCmdline !== undefined) options = { ...options, kernelCmdline: published.kernelCmdline };
+  }
   const tbSize = options.tbSize ?? (constrainedDevice() ? 128 : 256);
   const prepare = (): Promise<PreparedEngine> | undefined => {
     if (options.prepare === false) return undefined;
@@ -177,6 +251,27 @@ export async function createEngineBackend(config: PodConfig, options: EngineOpti
   };
   const prepared = options.prepared ? Promise.resolve(options.prepared) : prepare();
   const fs = await openFs(prepared);
+  if (published && bootUrl && fs?.dataFresh) {
+    if (typeof options.fs !== "function") {
+      options.onLog?.("warn", "boot snapshot needs engine.fs as a factory (to cold boot if it fails); booting cold");
+    } else {
+      try {
+        const imported = await fs.worker.request({ type: "fetch-boot-snapshot", url: bootUrl, name: BOOT_SNAPSHOT }, (m) => m.type === "boot-snapshot");
+        options.onLog?.("info", `boot snapshot ${bootUrl}: ${Math.round(Number(imported.fetchedBytes ?? 0) / 1e5) / 10} MB fetched`);
+        // The data disk becomes the snapshot's (formatted during the snapshot boot), before any attach.
+        await fs.worker.request({ type: "restore", name: BOOT_SNAPSHOT }, (m) => m.type === "restored");
+        // Taken while the guest's DHCP client was still asking (no DHCP server natively): it retries
+        // by itself within a second or so.
+        return await bootEngine(config, options, fs, BOOT_SNAPSHOT, prepared, tbSize);
+      } catch (e) {
+        options.onLog?.("warn", `boot snapshot not resumed (${(e as Error).message}); cold boot`);
+        void prepared?.then((p) => p.terminate(), () => {});
+        await fs.worker.stop().catch(() => {});
+        const again = prepare();
+        return bootEngine(config, options, await openFs(again), undefined, again, tbSize);
+      }
+    }
+  }
   if (options.snapshot) {
     try {
       return await bootEngine(config, options, fs, options.snapshot, prepared, tbSize);
@@ -192,7 +287,7 @@ export async function createEngineBackend(config: PodConfig, options: EngineOpti
 
 async function bootEngine(
   config: PodConfig,
-  options: EngineOptions,
+  options: BootEngineOptions,
   fsAttachment: FsWorkerAttachment | undefined,
   snapshot: string | undefined,
   preparing: Promise<PreparedEngine> | undefined,
@@ -220,6 +315,7 @@ async function bootEngine(
     memoryBytes: config.memoryBytes,
     cpus: config.cpus,
     cmdline: options.cmdline,
+    kernelCmdline: options.kernelCmdline,
     net: options.net,
     blocks: [...(fsAttachment?.blocks ?? []), ...extraBlocks],
     shares: fsAttachment?.shares,
@@ -263,6 +359,8 @@ async function bootEngine(
       if (line.length > 4096) line = line.slice(-4096);
     }
   })().catch(() => {});
+  // The FS Worker restored the guest's 9P session with the snapshot: its mounts stay valid.
+  let workspaceSession = false;
   if (snapshot !== undefined) {
     void prefetch?.then((m) => host.mark(`ram prefetched (${Math.round(Number(m.bytes ?? 0) / 1e6)} MB)`), () => {});
     try {
@@ -276,6 +374,7 @@ async function bootEngine(
         (m) => m.type === "memory-restored" && m.name === snapshot,
       );
       host.mark("ram restored");
+      workspaceSession = restored.workspaceSession === true;
       await host.engineFs("write", STATE_FILE, new Uint8Array(restored.deviceState as Uint8Array));
       host.mark("device state written");
       await host.qmp.execute("migrate-set-capabilities", { capabilities: [{ capability: "x-ignore-shared", state: true }] });
@@ -301,20 +400,34 @@ async function bootEngine(
       onPageChanges: (events) => void agent?.notifyChanges(events).catch(() => {}),
     });
   }
+  let caSettled: Promise<string[]> | null = null;
   try {
     // TLS interception: the net Worker's CA unless the caller brings one.
     const caCertificate = options.caCertificate ?? ((await options.net?.caCertificate?.()) || undefined);
-    agent = await createAgentBackend({
+    const a = await createAgentBackend({
       transport: host.agent,
-      caCertificate,
       mounts,
       helloTimeoutMs: options.bootTimeoutMs ?? 120000,
       resume: snapshot !== undefined,
     });
-    // A resumed guest has the snapshot's clock and RNG state: reset both (every resumed Pod would
-    // otherwise share the same RNG).
-    if (snapshot !== undefined) await agent.reseed();
-    await mountShares(agent, fsAttachment?.shares ?? [], host, options.onLog);
+    agent = a;
+    host.mark("agent connected");
+    // The agent runs each of these in a thread of its own, so they go out together: the pod CA, a
+    // resumed guest's clock and RNG (every resumed Pod would otherwise share the snapshot's RNG),
+    // and the shared folders. A boot snapshot is taken before the shares are mounted, so nothing is
+    // detached after it; nor after a memory snapshot whose 9P session came back with it.
+    const ca = caCertificate !== undefined ? installPodCa(a, caCertificate, host) : null;
+    // An agent with ca-gate holds every spawn until its CA install is done, so the Pod can be
+    // handed out before that: its first curl still trusts the CA. Older agents: wait for it here.
+    const gated = /(^|\s)ca-gate(\s|$)/.test(a.agent);
+    if (ca && gated) ca.catch((e) => options.onLog?.("warn", `pod CA: ${(e as Error).message}`));
+    await Promise.all([
+      gated ? null : ca,
+      snapshot !== undefined ? a.reseed() : null,
+      mountShares(a, fsAttachment?.shares ?? [], host, options.onLog, snapshot !== undefined && snapshot !== BOOT_SNAPSHOT && !workspaceSession),
+    ]);
+    caSettled = ca ? ca.then((r) => r.settled) : null;
+    caSettled?.catch(() => {});
   } catch (e) {
     await host.stop();
     throw e;
@@ -346,7 +459,7 @@ async function bootEngine(
       return ready.agent;
     },
     get caSettled() {
-      return ready.caSettled;
+      return caSettled;
     },
     fs: ready.fs,
     spawn: (req) => ready.spawn(req),
@@ -369,8 +482,21 @@ async function bootEngine(
       await qmp.execute("migrate-set-capabilities", { capabilities: [{ capability: "x-ignore-shared", state: true }] });
       await qmp.execute("stop");
       try {
-        await qmp.execute("migrate", { uri: `file:${STATE_FILE}` });
-        await qmpUntil(host, "query-migrate", (r) => r.status === "completed");
+        // The engine's 9p device saves no request in flight: wait for the ones the guest had out
+        // at the stop, and if the device still refuses (pre-save failed), wait and migrate again,
+        // the guest still stopped.
+        for (let attempt = 1; ; attempt++) {
+          await until(() => (host.p9Inflight() ?? 0) === 0, 2000);
+          await qmp.execute("migrate", { uri: `file:${STATE_FILE}` });
+          try {
+            await qmpUntil(host, "query-migrate", (r) => r.status === "completed");
+            break;
+          } catch (e) {
+            if (attempt >= 5 || !/pre-save failed/.test((e as Error).message)) throw e;
+            options.onLog?.("debug", `snapshot: 9p requests in flight, migrating again (${attempt})`);
+            await new Promise((res) => setTimeout(res, 100));
+          }
+        }
         const deviceState = await host.engineFs("read", STATE_FILE);
         if (!deviceState) throw new WebPodError("EIO", "engine returned no device state");
         const reply = await fs.worker.request(

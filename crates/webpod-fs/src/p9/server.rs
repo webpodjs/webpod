@@ -17,6 +17,7 @@ const V9FS_MAGIC: u32 = 0x0102_1997;
 const XATTR_SIZE_MAX: u64 = 64 * 1024;
 const GETATTR_BASIC: u64 = 0x7ff;
 const NONUNAME: u32 = 0xffff_ffff;
+const SESSION_MAGIC: &[u8; 4] = b"WP9S";
 
 // Tsetattr valid bits.
 const SA_MODE: u32 = 0x1;
@@ -94,6 +95,155 @@ impl P9Server {
     /// Negotiated message size.
     pub fn msize(&self) -> u32 {
         self.msize
+    }
+
+    /// The largest message the transport carries (what `new` was given).
+    pub fn max_msize(&self) -> u32 {
+        self.max_msize
+    }
+
+    /// The session for a memory snapshot: the negotiated msize and every fid (inode, owner, open
+    /// state, the listing `Treaddir` continues from, xattr transfers in progress). The resumed
+    /// guest goes on using its fids against [`P9Server::load_session`] over the workspace
+    /// restored from the same snapshot, with [`P9Server::pinned`] pinned.
+    ///
+    /// Format (little-endian): `"WP9S"`, u32 version 1, u32 msize, u32 fid count, then per fid
+    /// (by fid number) u32 fid, u8 kind and its fields: 0 node (u64 inode, u32 uid, u8 open,
+    /// u8 listed, if listed u32 count and per entry name[s] qid[13] d_type[1]), 1 xattr read
+    /// (u32 length, bytes), 2 xattr write (u64 inode, name[s], u64 size, u32 flags, u32 length,
+    /// bytes); name[s] is a 9P string.
+    pub fn save_session(&self) -> Vec<u8> {
+        let mut e = Enc { buf: Vec::new() };
+        e.raw(SESSION_MAGIC).u32(1).u32(self.msize);
+        let mut fids: Vec<_> = self.fids.iter().collect();
+        fids.sort_unstable_by_key(|(fid, _)| **fid);
+        e.u32(fids.len() as u32);
+        for (fid, f) in fids {
+            e.u32(*fid);
+            match f {
+                Fid::Node {
+                    ino,
+                    uid,
+                    open,
+                    listing,
+                } => {
+                    e.u8(0).u64(*ino).u32(*uid).u8(u8::from(*open));
+                    match listing {
+                        None => {
+                            e.u8(0);
+                        }
+                        Some(l) => {
+                            e.u8(1).u32(l.len() as u32);
+                            for (name, qid, dtype) in l {
+                                e.str(name).raw(qid).u8(*dtype);
+                            }
+                        }
+                    }
+                }
+                Fid::XattrRead { data } => {
+                    e.u8(1).u32(data.len() as u32).raw(data);
+                }
+                Fid::XattrWrite {
+                    ino,
+                    name,
+                    size,
+                    flags,
+                    buf,
+                } => {
+                    e.u8(2)
+                        .u64(*ino)
+                        .str(name)
+                        .u64(*size)
+                        .u32(*flags)
+                        .u32(buf.len() as u32)
+                        .raw(buf);
+                }
+            }
+        }
+        e.buf
+    }
+
+    /// A server continuing a session saved by [`P9Server::save_session`]. Pins nothing: the
+    /// workspace is restored with [`P9Server::pinned`] already pinned.
+    pub fn load_session(bytes: &[u8], max_msize: u32) -> R<Self> {
+        let mut d = Dec::new(bytes);
+        if d.bytes(4) != Some(SESSION_MAGIC.as_slice()) || d.u32() != Some(1) {
+            return Err(Errno::EINVAL);
+        }
+        let msize = need(d.u32())?;
+        if msize > max_msize {
+            return Err(Errno::EINVAL); // the guest would send messages the transport cannot carry
+        }
+        let mut fids = HashMap::new();
+        for _ in 0..need(d.u32())? {
+            let fid = need(d.u32())?;
+            let f = match need(d.u8())? {
+                0 => {
+                    let (ino, uid, open) = (need(d.u64())?, need(d.u32())?, need(d.u8())? != 0);
+                    let listing = match need(d.u8())? {
+                        0 => None,
+                        _ => {
+                            let n = need(d.u32())? as usize;
+                            let mut l = Vec::with_capacity(n.min(4096));
+                            for _ in 0..n {
+                                let name = need(d.str())?.to_vec();
+                                let qid: [u8; 13] = need(d.bytes(13))?.try_into().expect("13");
+                                l.push((name, qid, need(d.u8())?));
+                            }
+                            Some(l)
+                        }
+                    };
+                    Fid::Node {
+                        ino,
+                        uid,
+                        open,
+                        listing,
+                    }
+                }
+                1 => {
+                    let n = need(d.u32())? as usize;
+                    Fid::XattrRead {
+                        data: need(d.bytes(n))?.to_vec(),
+                    }
+                }
+                2 => {
+                    let (ino, name) = (need(d.u64())?, need(d.str())?.to_vec());
+                    let (size, flags, n) = (need(d.u64())?, need(d.u32())?, need(d.u32())?);
+                    Fid::XattrWrite {
+                        ino,
+                        name,
+                        size,
+                        flags,
+                        buf: need(d.bytes(n as usize))?.to_vec(),
+                    }
+                }
+                _ => return Err(Errno::EINVAL),
+            };
+            if fids.insert(fid, f).is_some() {
+                return Err(Errno::EINVAL);
+            }
+        }
+        if !d.rest().is_empty() {
+            return Err(Errno::EINVAL);
+        }
+        Ok(Self {
+            fids,
+            msize,
+            max_msize,
+        })
+    }
+
+    /// Inodes the open fids hold, once per fid (what `Tlopen` / `Tlcreate` pinned).
+    pub fn pinned(&self) -> Vec<Ino> {
+        self.fids
+            .values()
+            .filter_map(|f| match f {
+                Fid::Node {
+                    ino, open: true, ..
+                } => Some(*ino),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Handles one request message and returns its reply, or `None` if the message is too

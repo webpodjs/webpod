@@ -29,9 +29,16 @@ interface WireStat {
 }
 
 export interface WorkspaceFsOptions {
-  /** Called with changes made through this PodFs (or another page client), to replay them in the guest. */
+  /**
+   * Called with changes made through this PodFs (or another page client), to replay them in the
+   * guest. When set, writes that create or delete resolve only once the guest has replayed them
+   * (the replay of a create hides the file for a moment): a process started right after sees them.
+   */
   onPageChanges?: (events: FsEvent[]) => void;
 }
+
+/** Ops that change the workspace: answered after the guest's replay when there is one. */
+const MUTATING = new Set(["write", "mkdir", "rm", "rename", "chmod", "symlink"]);
 
 export type WorkspaceFs = PodFs & { close(): void };
 
@@ -73,13 +80,14 @@ export function createWorkspaceFs(port: MessagePort, options: WorkspaceFsOptions
   };
   port.start?.();
 
+  const settle = options.onPageChanges !== undefined;
   const call = <T>(op: string, ...args: unknown[]): Promise<T> => {
     if (closed) return Promise.reject(new WebPodError("DISPOSED", "workspace fs closed"));
     const id = nextId++;
     return new Promise<T>((resolve, reject) => {
       pending.set(id, { resolve: resolve as (v: unknown) => void, reject });
       const transfer = args.filter((a): a is Uint8Array => a instanceof Uint8Array).map((a) => a.buffer as ArrayBuffer);
-      port.postMessage({ id, op, args }, transfer);
+      port.postMessage({ id, op, args, ...(settle && MUTATING.has(op) ? { settle: true } : {}) }, transfer);
     });
   };
 

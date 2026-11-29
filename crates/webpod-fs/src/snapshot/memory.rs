@@ -2,6 +2,7 @@
 //! the engine's memory in fixed-size chunks and writes it back before `migrate-incoming`.
 
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use super::store::{BlobStore, get_chunk};
 use super::{DirtyMap, snapshot_volume};
@@ -127,7 +128,8 @@ pub async fn restore_ram<W: RamSink, S: BlobStore>(
 /// starts, before it announces its RAM).
 pub struct LoadedRam {
     manifest: Manifest,
-    chunks: Vec<(u64, Vec<u8>)>,
+    /// (offset, data); a chunk repeated in the RAM shares its data.
+    chunks: Vec<(u64, Rc<[u8]>)>,
 }
 
 impl LoadedRam {
@@ -143,6 +145,35 @@ impl LoadedRam {
             let data = get_chunk(store, &h, m.chunk_len(i))
                 .await?
                 .ok_or_else(|| Error::Io(format!("RAM chunk {i} missing")))?;
+            chunks.push((i as u64 * cs, Rc::from(data)));
+        }
+        Ok(Self {
+            manifest: m.clone(),
+            chunks,
+        })
+    }
+
+    /// [`LoadedRam::load`] with the chunks in `known` (by hash, e.g. just downloaded and verified)
+    /// taken from there instead of read back from `store`.
+    pub async fn assemble<S: BlobStore>(
+        m: &Manifest,
+        known: &std::collections::HashMap<crate::image::Hash, Rc<[u8]>>,
+        store: &mut S,
+    ) -> Result<Self> {
+        let cs = u64::from(m.chunk_size());
+        let mut chunks = Vec::new();
+        for i in 0..m.chunk_count() {
+            let h = *m.hash(i);
+            if h == ZERO_HASH {
+                continue;
+            }
+            let data = match known.get(&h) {
+                Some(d) => Rc::clone(d),
+                None => get_chunk(store, &h, m.chunk_len(i))
+                    .await?
+                    .map(Rc::from)
+                    .ok_or_else(|| Error::Io(format!("RAM chunk {i} missing")))?,
+            };
             chunks.push((i as u64 * cs, data));
         }
         Ok(Self {
@@ -231,6 +262,47 @@ mod tests {
         let mut dirty = vec![9u8; 1 << 20];
         loaded.fill(&mut dirty, false).unwrap();
         assert_eq!(dirty, ram);
+    }
+
+    #[test]
+    fn assembled_ram_takes_known_chunks_from_memory() {
+        let mut ram = vec![0u8; 1 << 20];
+        ram[1000..70_000].fill(7);
+        ram[500_000] = 1;
+        let mut store = MemoryBlobStore::default();
+        let m = block_on(snapshot_ram(
+            &mut ram.clone(),
+            1 << 20,
+            &mut store,
+            65536,
+            None,
+        ))
+        .unwrap();
+        // Chunk 0 known, as just downloaded; the others are read from the store.
+        let known = std::collections::HashMap::from([(*m.hash(0), Rc::from(&ram[..65536]))]);
+        let loaded = block_on(LoadedRam::assemble(&m, &known, &mut store)).unwrap();
+        let mut fresh = vec![0u8; 1 << 20];
+        loaded.fill(&mut fresh, true).unwrap();
+        assert_eq!(fresh, ram);
+        // Known chunks need no store: with an empty one, only they can be there.
+        let all: std::collections::HashMap<_, _> = (0..m.chunk_count())
+            .filter(|&i| *m.hash(i) != ZERO_HASH)
+            .map(|i| (*m.hash(i), Rc::from(&ram[i * 65536..(i + 1) * 65536])))
+            .collect();
+        let empty = block_on(LoadedRam::assemble(
+            &m,
+            &all,
+            &mut MemoryBlobStore::default(),
+        ));
+        assert_eq!(empty.unwrap().bytes(), 3 * 65536);
+        assert!(
+            block_on(LoadedRam::assemble(
+                &m,
+                &known,
+                &mut MemoryBlobStore::default()
+            ))
+            .is_err()
+        );
     }
 
     #[test]

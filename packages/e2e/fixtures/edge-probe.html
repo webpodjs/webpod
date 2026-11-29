@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>WebPod edge probe</title></head>
+<body>
+  <!--
+    Browser-side checks of a webpod edge (relay protocol v1, docs/relay-protocol.md, and the CORS
+    proxy) from this browser. Tokens go in the URL FRAGMENT so they are never sent to any server or
+    logged: edge-probe.html?edge=https://<edge>&report=<id>#relay=<jwt>&cors=<jwt>
+    Or ?tokens=<id>: read {relay, cors} from this fixture server's in-memory /__report/<id> (keeps
+    tokens out of URLs and browser history entirely; POST them there from the driver).
+    Result: window.__edge; ?report=<id> POSTs it to /__report (tokens are never included).
+  -->
+  <pre id="out">running…</pre>
+  <script type="module">
+    const q = new URLSearchParams(location.search);
+    const frag = new URLSearchParams(location.hash.slice(1));
+    const edge = q.get('edge');
+    let relayToken = frag.get('relay');
+    let corsToken = frag.get('cors');
+    if (q.get('tokens')) {
+      const t = await (await fetch('/__report/' + encodeURIComponent(q.get('tokens')))).json();
+      relayToken = t.relay;
+      corsToken = t.cors;
+    }
+    const out = document.getElementById('out');
+    const now = () => performance.now();
+    const pct = (a) => { const s = [...a].sort((x, y) => x - y); return s.length ? { p50: +s[Math.floor(s.length / 2)].toFixed(1), p90: +s[Math.floor(s.length * 0.9)].toFixed(1), min: +s[0].toFixed(1), n: s.length } : null; };
+    const enc = new TextEncoder(), dec = new TextDecoder();
+    const T = { HELLO: 1, WELCOME: 2, GOAWAY: 3, PING: 8, PONG: 9, OPEN: 0x10, OPENED: 0x11, RST: 0x12, DATA: 0x20, FIN: 0x21, WINDOW: 0x22 };
+
+    function frame(type, stream, payload = new Uint8Array(0)) {
+      const b = new Uint8Array(6 + payload.length);
+      const v = new DataView(b.buffer);
+      v.setUint8(0, type); v.setUint8(1, 0); v.setUint32(2, stream);
+      b.set(payload, 6);
+      return b;
+    }
+    function parse(buf) {
+      const b = new Uint8Array(buf); const v = new DataView(b.buffer, b.byteOffset, b.byteLength);
+      const f = { type: v.getUint8(0), stream: v.getUint32(2), payload: b.subarray(6) };
+      const p = new DataView(f.payload.buffer, f.payload.byteOffset, f.payload.byteLength);
+      if (f.type === T.WELCOME) Object.assign(f, { version: p.getUint16(0), window: p.getUint32(2), maxStreams: p.getUint16(6), features: p.getUint32(8) });
+      if (f.type === T.GOAWAY || f.type === T.RST) Object.assign(f, { code: p.getUint16(0), reason: dec.decode(f.payload.subarray(2)) });
+      if (f.type === T.OPENED) f.addr = p.getUint8(0) === 4 ? [...f.payload.subarray(1, 5)].join('.') : 'v6';
+      if (f.type === T.PONG) f.nonce = p.getBigUint64(0);
+      return f;
+    }
+    const hello = (token) => { const t = enc.encode(token); const p = new Uint8Array(4 + t.length); const v = new DataView(p.buffer); v.setUint16(0, 1); v.setUint16(2, t.length); p.set(t, 4); return frame(T.HELLO, 0, p); };
+    const open = (id, host, port, proto = 1) => { const h = enc.encode(host); const p = new Uint8Array(4 + h.length); const v = new DataView(p.buffer); v.setUint8(0, proto); v.setUint16(1, port); v.setUint8(3, h.length); p.set(h, 4); return frame(T.OPEN, id, p); };
+    const ping = (nonce) => { const p = new Uint8Array(8); new DataView(p.buffer).setBigUint64(0, BigInt(nonce)); return frame(T.PING, 0, p); };
+
+    function session(token) {
+      return new Promise((resolve, reject) => {
+        const ws = new WebSocket(edge.replace(/^http/, 'ws') + '/v1/connect', ['webpod-relay.v1']);
+        ws.binaryType = 'arraybuffer';
+        const waiters = []; const queue = [];
+        ws.onmessage = (e) => { const f = parse(e.data); const i = waiters.findIndex((w) => w.match(f)); if (i >= 0) waiters.splice(i, 1)[0].resolve(f); else queue.push(f); };
+        const next = (match, ms = 10000) => new Promise((res, rej) => {
+          const i = queue.findIndex(match); if (i >= 0) return res(queue.splice(i, 1)[0]);
+          const w = { match, resolve: res }; waiters.push(w);
+          setTimeout(() => { const k = waiters.indexOf(w); if (k >= 0) { waiters.splice(k, 1); rej(new Error('timeout')); } }, ms);
+        });
+        const closed = new Promise((r) => (ws.onclose = (e) => r({ code: e.code, reason: e.reason })));
+        ws.onerror = () => {};
+        const t0 = now();
+        ws.onopen = () => { ws.send(hello(token)); resolve({ ws, next, closed, openMs: Math.round(now() - t0), protocol: ws.protocol }); };
+        setTimeout(() => reject(new Error('ws open timeout')), 15000);
+      });
+    }
+
+    const result = (window.__edge = { userAgent: navigator.userAgent, edge, checks: {} });
+    const C = result.checks;
+    const step = async (name, fn) => { try { C[name] = await fn(); } catch (e) { C[name] = { error: String(e?.message ?? e) }; } out.textContent = JSON.stringify(result, null, 1); };
+
+    await step('badToken', async () => { const s = await session('not-a-token'); const f = await s.next((f) => f.type === T.GOAWAY || f.type === T.WELCOME); return { type: f.type === T.GOAWAY ? 'GOAWAY' : 'WELCOME', code: f.code, reason: f.reason }; });
+    let S;
+    await step('welcome', async () => { S = await session(relayToken); const f = await S.next((f) => f.type === T.WELCOME || f.type === T.GOAWAY); if (f.type === T.GOAWAY) throw new Error('GOAWAY ' + f.code + ' ' + f.reason); return { wsOpenMs: S.openMs, protocol: S.protocol, version: f.version, window: f.window, maxStreams: f.maxStreams, features: f.features }; });
+    await step('pingRtt', async () => { const s = []; for (let i = 1; i <= 15; i++) { const t = now(); S.ws.send(ping(i)); await S.next((f) => f.type === T.PONG && f.nonce === BigInt(i)); s.push(now() - t); } return pct(s); });
+    let id = 1;
+    await step('tcpEcho', async () => {
+      const sid = id; id += 2; const t0 = now();
+      S.ws.send(open(sid, 'tcpbin.com', 4242));
+      const o = await S.next((f) => f.stream === sid && (f.type === T.OPENED || f.type === T.RST));
+      if (o.type === T.RST) throw new Error('RST ' + o.code + ' ' + o.reason);
+      const openMs = now() - t0; const rtts = []; let ok = true;
+      for (let i = 0; i < 20; i++) {
+        const msg = 'webpod-' + i + '\n'; const t = now(); S.ws.send(frame(T.DATA, sid, enc.encode(msg)));
+        let got = '';
+        while (!got.includes('\n')) { const f = await S.next((f) => f.stream === sid && (f.type === T.DATA || f.type === T.RST)); if (f.type === T.RST) throw new Error('RST ' + f.code); got += dec.decode(f.payload); }
+        rtts.push(now() - t); if (got !== msg) ok = false;
+      }
+      S.ws.send(frame(T.FIN, sid));
+      return { openedAddr: o.addr, openMs: Math.round(openMs), echoOk: ok, rtt: pct(rtts) };
+    });
+    await step('sshBanner', async () => {
+      const sid = id; id += 2; const t0 = now(); S.ws.send(open(sid, 'github.com', 22));
+      const o = await S.next((f) => f.stream === sid && (f.type === T.OPENED || f.type === T.RST)); if (o.type === T.RST) throw new Error('RST ' + o.code + ' ' + o.reason);
+      const d = await S.next((f) => f.stream === sid && f.type === T.DATA); S.ws.send(frame(T.RST, sid, new Uint8Array([0, 8])));
+      return { banner: dec.decode(d.payload).trim().slice(0, 40), firstByteMs: Math.round(now() - t0) };
+    });
+    const expectRst = (host, port, proto = 1) => async () => { const sid = id; id += 2; S.ws.send(open(sid, host, port, proto)); const f = await S.next((f) => f.stream === sid && (f.type === T.OPENED || f.type === T.RST)); return f.type === T.RST ? { rst: f.code, reason: f.reason } : { opened: f.addr }; };
+    await step('metadataDenied', expectRst('169.254.169.254', 80));
+    await step('notInAllowList', expectRst('tcpbin.com', 4243));
+    await step('udpUnsupported', expectRst('tcpbin.com', 4242, 2));
+    S?.ws.close();
+    await step('corsProxy', async () => {
+      const t0 = now();
+      const r = await fetch(edge + '/v1/fetch', { headers: { Authorization: 'Bearer ' + corsToken, 'X-Webpod-Url': 'https://example.com/' } });
+      const body = await r.text();
+      const r404 = await fetch(edge + '/v1/fetch', { headers: { Authorization: 'Bearer ' + corsToken, 'X-Webpod-Url': 'https://example.com/webpod-404' } });
+      const noAuth = await fetch(edge + '/v1/fetch', { headers: { 'X-Webpod-Url': 'https://example.com/' } });
+      const priv = await fetch(edge + '/v1/fetch', { headers: { Authorization: 'Bearer ' + corsToken, 'X-Webpod-Url': 'http://10.0.0.1/' } });
+      return { status: r.status, xStatus: r.headers.get('X-Webpod-Status'), bodyHasTitle: /<title>/i.test(body), ms: Math.round(now() - t0), xStatus404: r404.headers.get('X-Webpod-Status'), body404Len: (await r404.text()).length, noAuth: noAuth.status, privateTarget: priv.status };
+    });
+    out.textContent = JSON.stringify(result, null, 1);
+    result.done = true;
+    const rid = q.get('report');
+    if (rid) await fetch('/__report?id=' + encodeURIComponent(rid), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(result) });
+  </script>
+</body>
+</html>

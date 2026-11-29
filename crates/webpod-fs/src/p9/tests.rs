@@ -1,7 +1,10 @@
 use super::wire::*;
 use super::*;
+use crate::snapshot::{ChunkSink, ChunkSource, MemoryBlobStore};
 use crate::testutil::block_on;
-use crate::workspace::{Errno, MemoryContent, MemoryLogFile, Workspace, WorkspaceOptions};
+use crate::workspace::{
+    Errno, MemoryContent, MemoryLogFile, ROOT_INO, Workspace, WorkspaceOptions,
+};
 
 type Ws = Workspace<MemoryContent, MemoryLogFile>;
 
@@ -136,6 +139,25 @@ impl Client {
 
     fn clunk(&mut self, fid: u32) {
         self.call(TCLUNK, &u32b(fid)).ok(TCLUNK);
+    }
+
+    fn readdir_from(&mut self, fid: u32, mut offset: u64, count: u32) -> Vec<String> {
+        let mut names = Vec::new();
+        loop {
+            let r = self
+                .call(TREADDIR, &body![u32b(fid), u64b(offset), u32b(count)])
+                .ok(TREADDIR);
+            let n = u32::from_le_bytes(r[..4].try_into().unwrap()) as usize;
+            if n == 0 {
+                return names;
+            }
+            let mut d = Dec::new(&r[4..4 + n]);
+            while let Some(_qid) = d.bytes(13) {
+                offset = d.u64().unwrap();
+                d.u8().unwrap();
+                names.push(String::from_utf8(d.str().unwrap().to_vec()).unwrap());
+            }
+        }
     }
 
     fn readdir_all(&mut self, fid: u32, count: u32) -> Vec<String> {
@@ -352,6 +374,133 @@ fn unlinked_open_file_stays_readable() {
     assert_eq!(c.read(1, 0, 100), b"still here");
     c.clunk(1);
     assert!(c.ws.content_mut().objects.is_empty());
+}
+
+/// A memory snapshot: the workspace dump and the 9P session, restored together, and the guest
+/// goes on with the fids it had.
+#[test]
+fn session_survives_a_memory_snapshot() {
+    let mut c = Client::new();
+    let big: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+    c.create(0, 1, b"big", &big); // open, contents outside the metadata
+    let gone: Vec<u8> = vec![7; 9000];
+    c.create(0, 2, b"gone", &gone);
+    c.call(TUNLINKAT, &body![u32b(0), s(b"gone"), u32b(0)])
+        .ok(TUNLINKAT); // unlinked while open
+    for i in 0..20 {
+        c.create(0, 10, format!("f{i:02}").as_bytes(), b"x");
+        c.clunk(10);
+    }
+    c.walk(0, 3, &[]).ok(TWALK);
+    c.call(TLOPEN, &body![u32b(3), u32b(0o200000)]).ok(TLOPEN);
+    let first = c
+        .call(TREADDIR, &body![u32b(3), u64b(0), u32b(120)])
+        .ok(TREADDIR); // part of the listing
+    let mut d = Dec::new(&first[4..]);
+    let mut offset = 0;
+    let mut seen = 0;
+    while let Some(_qid) = d.bytes(13) {
+        offset = d.u64().unwrap();
+        d.u8().unwrap();
+        d.str().unwrap();
+        seen += 1;
+    }
+    c.walk(1, 4, &[]).ok(TWALK);
+    c.call(
+        TXATTRCREATE,
+        &body![u32b(4), s(b"user.color"), u64b(4), u32b(0)],
+    )
+    .ok(TXATTRCREATE);
+    c.call(TWRITE, &body![u32b(4), u64b(0), u32b(2), b"bl"])
+        .ok(TWRITE); // xattr half written
+    c.walk(0, 5, &[b"big"]).ok(TWALK); // walked, not open
+
+    let session = c.srv.save_session();
+    let mut store = MemoryBlobStore::default();
+    let mut sink = ChunkSink::new(&mut store, 65536);
+    block_on(c.ws.dump(&mut sink)).unwrap();
+    let m = block_on(sink.finish()).unwrap();
+
+    // A new FS Worker: an empty workspace, the dump and the session.
+    let srv = P9Server::load_session(&session, 65536).unwrap();
+    let mut pins = srv.pinned();
+    pins.sort_unstable();
+    let ino = |c: &Client, name: &[u8]| c.ws.lookup(ROOT_INO, name).map(|a| a.ino);
+    assert_eq!(pins.len(), 3, "big, gone and the directory are open");
+    let mut src = ChunkSource::new(&mut store, m.clone());
+    let ws = block_on(Workspace::restore(
+        MemoryContent::default(),
+        Default::default(),
+        WorkspaceOptions::default(),
+        &mut src,
+        &pins,
+    ))
+    .unwrap();
+    let mut r = Client { srv, ws, tag: 100 };
+    assert_eq!(r.srv.msize(), 65536);
+    assert_eq!(r.read(1, 0, 20_000), big);
+    assert_eq!(r.read(2, 0, 20_000), gone, "unlinked but open: still there");
+    assert!(ino(&r, b"gone").is_err());
+    let rest = r.readdir_from(3, offset, 8192);
+    assert_eq!(
+        seen + rest.len(),
+        2 + 21,
+        "the listing goes on where it was"
+    );
+    assert_eq!(rest.last().map(String::as_str), Some("f19"));
+    r.call(TWRITE, &body![u32b(4), u64b(2), u32b(2), b"ue"])
+        .ok(TWRITE);
+    r.clunk(4);
+    let big_ino = ino(&r, b"big").unwrap();
+    assert_eq!(r.ws.getxattr(big_ino, b"user.color").unwrap(), b"blue");
+    r.call(TLOPEN, &body![u32b(5), u32b(0)]).ok(TLOPEN);
+    assert_eq!(r.read(5, 9990, 100), &big[9990..]);
+    let objects = r.ws.content_mut().objects.len();
+    r.clunk(2);
+    assert_eq!(
+        r.ws.content_mut().objects.len(),
+        objects - 1,
+        "the last clunk deletes it"
+    );
+
+    // Without the session the unlinked file is collected, as after a crash.
+    let mut src = ChunkSource::new(&mut store, m.clone());
+    let mut plain: Ws = block_on(Workspace::restore(
+        MemoryContent::default(),
+        Default::default(),
+        WorkspaceOptions::default(),
+        &mut src,
+        &[],
+    ))
+    .unwrap();
+    assert_eq!(plain.content_mut().objects.len(), 1, "only big");
+    // A session pinning an inode the dump does not have is refused.
+    let mut src = ChunkSource::new(&mut store, m);
+    let missing: Result<Ws, _> = block_on(Workspace::restore(
+        MemoryContent::default(),
+        Default::default(),
+        WorkspaceOptions::default(),
+        &mut src,
+        &[9999],
+    ));
+    assert!(missing.is_err());
+}
+
+#[test]
+fn bad_sessions_are_refused() {
+    let c = Client::new();
+    let session = c.srv.save_session();
+    assert!(P9Server::load_session(&session, 65536).is_ok());
+    assert!(
+        P9Server::load_session(&session, 8192).is_err(),
+        "msize above the transport's"
+    );
+    assert!(P9Server::load_session(&session[..session.len() - 1], 65536).is_err());
+    let mut longer = session.clone();
+    longer.push(0);
+    assert!(P9Server::load_session(&longer, 65536).is_err());
+    assert!(P9Server::load_session(b"WP9S", 65536).is_err());
+    assert!(P9Server::load_session(b"", 65536).is_err());
 }
 
 #[test]

@@ -1,0 +1,49 @@
+diff --git a/tcg/wasm32.c b/tcg/wasm32.c
+index 6cabcfe..37d4652 100644
+--- a/tcg/wasm32.c
++++ b/tcg/wasm32.c
+@@ -163,6 +163,14 @@ static void remove_instance_running_local()
+     }
+     if (to_remove_instance_idx > 0) {
+         remove_module_js();
++#ifdef WEBPOD_NO_ASYNCIFY
++        /*
++         * webpod: without Asyncify this thread never returns to its event loop, so the
++         * FinalizationRegistry never reports collected instances. Count them as gone once they
++         * are out of the function table: nothing references them any more and the GC frees them.
++         */
++        instance_garbage_collected_local += to_remove;
++#endif
+     }
+ }
+ 
+@@ -202,7 +210,9 @@ static inline void trysleep()
+ {
+     if (--exec_cnt == 0) {
+         if (!can_add_instance()) {
++#ifndef WEBPOD_NO_ASYNCIFY
+             emscripten_sleep(0); // return to the browser main loop
++#endif
+             check_instance_garbage_collected();
+         }
+         exec_cnt = MAX_EXEC_NUM;
+diff --git a/util/qemu-coroutine.c b/util/qemu-coroutine.c
+index 5fd2dba..29f6646 100644
+--- a/util/qemu-coroutine.c
++++ b/util/qemu-coroutine.c
+@@ -27,7 +27,15 @@
+  * they are not immediately reused.
+  */
+ enum {
++#ifdef WEBPOD_COROUTINE_THREADS
++    /*
++     * webpod: each coroutine is a thread (a Worker, several MB): take released coroutines back
++     * right away instead of creating up to 64 more first.
++     */
++    POOL_MIN_BATCH_SIZE = 0,
++#else
+     POOL_MIN_BATCH_SIZE = 64,
++#endif
+     POOL_INITIAL_MAX_SIZE = 64,
+ };
+ 

@@ -16,6 +16,8 @@ export { iterate, withAsyncIterator } from "./streams.js";
 export { createAgentBackend } from "./agent/backend.js";
 export { createFsRouter } from "./fs-router.js";
 export { createWorkspaceFs } from "./fs/workspace.js";
+export { exportTar, importTar } from "./fs/tar.js";
+export type { TarImportResult } from "./fs/tar.js";
 export type { WorkspaceFs, WorkspaceFsOptions } from "./fs/workspace.js";
 export { createEngineBackend } from "./host/backend.js";
 export type { EngineBackend, EngineOptions, PodSnapshots } from "./host/backend.js";

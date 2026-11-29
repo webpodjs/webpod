@@ -119,7 +119,8 @@ the ext4 the initramfs formatted during the snapshot boot.
 
 | Piece | Handling after resume |
 |---|---|
-| 9P `/workspace` | fids live in the FS Worker, not in the snapshot: boot snapshots are taken before `/workspace` is mounted; the agent mounts it after resume (new agent message). User memory snapshots save the P9Server fid table with the workspace dump. |
+| 9P `/workspace` | fids live in the FS Worker, not in the guest RAM: boot snapshots are taken before `/workspace` is mounted, and the host has the agent mount it after the resume. Memory snapshots save the 9P session (`P9Server::save_session`: msize, every fid with its inode, owner, open state, the listing `Treaddir` continues from and xattr transfers in progress) as their `p9` volume, taken with the workspace dump in one step; the dump keeps files unlinked while open. `init.restore` restores the dump with the session's open inodes pinned and the session itself, so the resumed guest's fids, open files and directory listings go on as they were (`memory-restored.workspaceSession: true`; the host does not mount again). Snapshots without a `p9` volume (older ones) get a fresh session: the host mounts `/workspace` again. |
+| 9P requests in flight | none may be saved: a request lives in the FS Worker and the engine's 9p device, not in guest RAM, so one answered after the save would be lost with the old engine and the resumed guest would wait for it forever (`fsfreeze` does not cover 9P). While the VM is stopped the device takes no new request from the virtqueue (those stay in guest memory, saved with the RAM, and are taken when the VM runs again, after a restore too) and completes the ones in flight, counted as `p9_inflight` in the engine stats (v4, offset 136). After `stop` the host waits for 0 (with a timeout) before saving the device state and the 9P session; saving earlier fails (`pre-save failed: virtio-9p`) and leaves the VM paused for a retry. |
 | agent channel | virtio-serial port state is restored; the host side is new: the agent sees a reconnect (it already handles host disconnects) and the host replays `Hello`. |
 | network | host NetStack starts fresh; the guest keeps its address. Use a fixed address/MAC for boot snapshots (or answer the DHCP renew with the same lease). No TCP connections exist at the snapshot point. |
 | clock | guest wall time is stale: the agent sets it from the host on `Hello` (`clock_settime`). |
@@ -131,8 +132,8 @@ the ext4 the initramfs formatted during the snapshot boot.
 `webpod-build snapshot <image> --engine <engine dist>` (`crates/webpod-build/src/snapshot.rs`)
 makes the snapshot with native QEMU 8.2 on **the engine's own command line**: it runs the engine's
 `buildArgs` (`qemu-args.js`, else `engine-args.js` or `engine-worker.js` with a `self` shim) under
-node for the pod's default device table (section 2, plus a `qmp` device), then swaps only the
-backends:
+node for the pod's default device table (section 2, plus a `qmp` device and, unless `--no-net`,
+the NIC), then swaps only the backends:
 
 | engine argument | native |
 |---|---|
@@ -141,7 +142,7 @@ backends:
 | `-drive...,file.driver=webpod,file.channel=wpN,...` | same options, `file.driver=file,file.filename=` root.erofs or data.img |
 | `-L /pack/`, `-kernel`, `-initrd` | the engine's packaged files (`webpod-guest.data`), extracted (qboot, `vmlinux`, `initramfs.cpio`; `-bios qboot.rom` is resolved in that directory) |
 | `-device virtio-9p-webpod-pci,...` | `-fsdev local` on an empty read-only directory + `-device virtio-9p-pci` with the same id, bus, addr and `mount_tag` (identical vmstate: the wasm device's vmsd is named `virtio-9p`) |
-| `-netdev webpod` | refused: build-time snapshots have no NIC |
+| `-netdev webpod,id=N,...` | `-netdev hubport,hubid=0,id=N`: a port on an otherwise empty hub. Not the user network, whose `slirp` vmstate section the wasm engine cannot load; the guest has no DHCP lease when the snapshot is taken (udhcpc keeps asking), and gets one from the net Worker within about a second of the resume |
 
 The guest does not mount the 9p share at boot: the host has the agent mount it after `Hello`
 (cold boot) or `Resume` (snapshot), so the snapshot holds no 9P state (and QEMU's virtio-9p, which
@@ -150,9 +151,15 @@ blocks migration while its export is mounted, can take it).
 Everything else (device order, `virtio-rng-pci`, ids, `-append`) is kept, so the PCI layout and
 the RAM block names match the wasm engine, and the firmware and option ROMs (migrated as RAM
 blocks) are the engine's own files. It then waits for "agent ready" (the agent's `Hello`), runs
-`sync` and `drop_caches` on the console, stops, saves the device/CPU state with
+`sync` and `drop_caches` on the console (or, with `--warmup CMD`, runs CMD and keeps the page
+cache it filled: `images/<name>/warmup`), copies up and reads the CA bundles the agent appends the
+pod CA to right after a resume (in the snapshot: the CA install after a resume takes ~0.3 s instead
+of ~0.5 s), stops, saves the device/CPU state with
 `x-ignore-shared`, copies the RAM file sparsely and checks the snapshot by resuming it once in a
-fresh native QEMU. Output in `<image>/boot/`:
+fresh native QEMU, where it also sends the agent a `Resume` and waits for its new `Hello`, as
+PodHost does. The agent's port stays connected from boot to save (and from start to check): the
+guest must see the host side open, as the browser engine's ring always is. A snapshot taken after
+the host side closed resumes with an agent that never answers. Output in `<image>/boot/`:
 
 | file | content |
 |---|---|
@@ -179,13 +186,18 @@ the host's firmware.
 `<image>/boot/` is published next to the image. On a pod's first boot:
 
 1. FS Worker `fetch-boot-snapshot { url, name }` imports it into the pod's snapshot store
-   (`SnapshotStore.importBoot`, `webpod_fs::snapshot::import_volume`): it fetches `boot.json`
-   and the two manifests, downloads only the distinct non-zero chunks the store lacks over HTTP
-   Range (consecutive chunks coalesced into requests of up to 4 MiB; from the packed files
-   `ram.img.wpz` / `data.img.wpz` when `boot.json` lists them, `docs/storage.md`), verifies
-   each chunk against its manifest hash and the device state against `boot.json`'s sha256, and
-   records the binding as the snapshot's metadata (`kind: "boot"`). A second import downloads
-   only `boot.json`, the manifests and the device state.
+   (`SnapshotStore.importBoot`): it fetches `boot.json` and the two manifests, downloads only
+   the distinct non-zero chunks the store lacks over HTTP Range, verifies each chunk against its
+   manifest hash and the device state against `boot.json`'s sha256, and records the binding as
+   the snapshot's metadata (`kind: "boot"`). From the packed files (`ram.img.wpz` /
+   `data.img.wpz`, `docs/storage.md`; `webpod_fs::snapshot::import_packed`) the missing chunks
+   are read as their pack ranges, which are back to back for a fresh import (zero chunks take no
+   room in a pack): a few requests of up to 4 MiB, 4 at a time. Without a pack, from the raw
+   files (`import_volume`: index-consecutive chunks per request). The RAM's chunks stay in
+   memory for `prefetch-memory` and are stored only after the resume (`persistRam`, a few at a
+   time, from 3 s after `restore-memory`, or before anything reads RAM chunks from the store):
+   writing ~100 MB of chunks to OPFS was most of an import. A second import downloads only
+   `boot.json`, the manifests and the device state.
 2. `memory-snapshot-check` against the engine's actual binding; any mismatch -> cold boot.
 3. FS Worker `restore { name }` (or `init.restore`) before the engine attaches: the data disk
    gets the snapshot's ext4 (the pod's data disk must be at least as large).
@@ -196,7 +208,20 @@ the host's firmware.
 5. The agent reconnects; the host sends `Reseed` (clock + entropy) and `Mount` (`/workspace`).
 6. On any error: cold boot, `pod.bootMode = "cold"` with the reason.
 
-Measured with the base image's boot snapshot served locally (fs-worker e2e, `BOOT_DIR=...`):
+SDK: `Pod.boot({ engine: { bootSnapshot: "<image>/boot/", fs: factory } })` does 1-5 when the FS
+Worker's `volumes` reply says `dataFresh` (the data disk was never written): the pod's first boot.
+It reads `boot.json` first and takes memory, vCPUs and `kernelCmdline` from its `boot` message
+when the caller left them to their defaults (on every boot, so the machine keeps matching); the
+binding check is restore-memory's. A failure anywhere cold boots with a fresh FS Worker.
+
+The node image's warmed boot snapshot (26 MB packed, 89 MB of RAM), fs-worker e2e
+(`BOOT_DIR=...`): import 3.0 / 6.8 s (Chromium / Firefox) before the pack ranges and deferred
+RAM storage, 1.3 / 1.7 s after (WebKit 1.7 s); with 50 ms per request (`LATENCY_MS=50`), 57 -> 21
+requests to the server, 5.4 -> 3.8 s before the deferral. restore-memory without a separate
+prefetch: 1.3 s -> 0.07 s. A new mini-ide pod is ready 3.2-3.5 s after the page loads in
+Chromium (was 6.8-7.5 s) and 4.3-4.4 s in Firefox.
+
+Earlier, the base image's boot snapshot served locally (fs-worker e2e, `BOOT_DIR=...`):
 
 | | Chromium | Firefox | WebKit (IDB) |
 |---|---|---|---|

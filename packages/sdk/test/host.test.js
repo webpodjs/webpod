@@ -482,12 +482,16 @@ test("memory snapshot: QMP stop/migrate/cont, resume into a fresh engine, cold-b
   const fsFactory = () => fsWorker("mock-fs-worker.mjs", { podId: "p5" }, { createWorker: deviceWorker("mock-fs-worker.mjs", { snapDir }), onLog });
   const logs = [];
   const onLog = (_l, t) => logs.push(t);
-  const pod = await Pod.boot({ engine: engine({ fs: fsFactory, onLog, createWorker: nodeWorker({ devtag: "first" }) }) });
+  // 9P requests in flight at the stop, and one refused save: the snapshot waits and tries again.
+  const pod = await Pod.boot({ engine: engine({ fs: fsFactory, onLog, createWorker: nodeWorker({ devtag: "first", p9InflightAtStop: 3, preSaveFail: 1 }) }) });
   let info;
   try {
     assert.equal(pod.backend.bootedFrom, "cold");
     assert.equal(pod.backend.host.ram.length, 1);
+    assert.equal(pod.backend.host.p9Inflight(), 0);
     info = await pod.backend.snapshotMemory("warm", { note: "n" });
+    // Waited for the in-flight requests (no refusal with any out), then one retry.
+    assert.deepEqual(logs.filter((l) => l.startsWith("mock engine: pre-save failed")), ["mock engine: pre-save failed (9p in flight 0)"]);
     assert.equal(info.meta.kind, "memory");
     assert.equal(info.meta.note, "n");
     assert.equal(info.meta.cpus, "1");
@@ -524,6 +528,58 @@ test("memory snapshot: QMP stop/migrate/cont, resume into a fresh engine, cold-b
     (e) => e instanceof WebPodError && e.code === "ENOENT",
   );
   (await import("node:fs")).rmSync(snapDir, { recursive: true, force: true });
+});
+
+test("a published boot snapshot: first boot resumes from it, later boots keep its machine", { skip }, async () => {
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { createServer } = await import("node:http");
+  const snapDir = mkdtempSync("/tmp/webpod-boot-snap-");
+  const logs = [];
+  const onLog = (_l, text) => logs.push(text);
+  const fsFactory = (data) => () => fsWorker("mock-fs-worker.mjs", { podId: "p8" }, { createWorker: deviceWorker("mock-fs-worker.mjs", { snapDir, ...data }), onLog });
+  // The "published" snapshot: a memory snapshot of a 256 MiB pod (a build tool would make it).
+  const source = await Pod.boot({ memory: "256MiB", engine: engine({ fs: fsFactory({}) }) });
+  await source.backend.snapshotMemory("published");
+  const kernelCmdline = source.backend.host.boot.kernelCmdline;
+  await source.dispose();
+  const server = createServer((req, res) => {
+    if (req.url !== "/img/boot/boot.json") return res.writeHead(404).end();
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ kind: "boot", boot: { memory: "256M", cpus: 1, kernelCmdline } }));
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const bootSnapshot = `http://127.0.0.1:${server.address().port}/img/boot`;
+  try {
+    // First boot (fresh data disk), memory left to its default: imported, data disk restored, resumed.
+    let pod = await Pod.boot({ engine: engine({ fs: fsFactory({ dataFresh: true, bootFrom: "published" }), bootSnapshot, onLog }) });
+    assert.equal(pod.backend.bootedFrom, "snapshot");
+    assert.equal(pod.backend.host.boot.memory, "256M");
+    assert.ok(logs.includes(`fs fetch-boot-snapshot ${bootSnapshot}/ as boot`) && logs.includes("fs restore boot"), JSON.stringify(logs));
+    assert.equal((await pod.exec("echo", ["from boot snapshot"])).stdout, "from boot snapshot\n");
+    await pod.dispose();
+    // A later boot (data disk in use): cold, but on the snapshot's machine.
+    logs.length = 0;
+    pod = await Pod.boot({ engine: engine({ fs: fsFactory({ dataFresh: false }), bootSnapshot, onLog }) });
+    assert.equal(pod.backend.bootedFrom, "cold");
+    assert.equal(pod.backend.host.boot.memory, "256M");
+    assert.ok(!logs.some((l) => l.startsWith("fs fetch-boot-snapshot")));
+    await pod.dispose();
+    // The import fails: cold boot with a fresh FS Worker.
+    pod = await Pod.boot({ engine: engine({ fs: fsFactory({ dataFresh: true }), bootSnapshot, onLog }) });
+    assert.equal(pod.backend.bootedFrom, "cold");
+    assert.ok(logs.some((l) => /boot snapshot not resumed .*HTTP 404.*; cold boot/.test(l)), JSON.stringify(logs));
+    await pod.dispose();
+    // An explicit memory size wins (and no longer matches: cold boot, warned).
+    logs.length = 0;
+    pod = await Pod.boot({ memory: "512MiB", engine: engine({ fs: fsFactory({ dataFresh: true, bootFrom: "published" }), bootSnapshot, onLog }) });
+    assert.equal(pod.backend.host.boot.memory, "512M");
+    assert.equal(pod.backend.bootedFrom, "cold");
+    assert.ok(logs.some((l) => /boot snapshot not resumed .*does not match this machine: ram/.test(l)), JSON.stringify(logs));
+    await pod.dispose();
+  } finally {
+    server.close();
+    rmSync(snapDir, { recursive: true, force: true });
+  }
 });
 
 test("ring pumps in a Worker (hidden pages keep guest I/O speed)", { skip }, async () => {

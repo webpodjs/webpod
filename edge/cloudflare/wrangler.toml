@@ -15,5 +15,8 @@ new_sqlite_classes = ["RelaySession"]
 ALLOWED_ORIGINS = "*"
 MAX_TOKEN_LIFETIME = "3600"
 DENIED_PORTS = "25"
+# Durable Object location hint for relay sessions without ?region= (README "Placement"): none,
+# auto or a hint such as apac.
+# RELAY_REGION = "none"
 # Secrets (wrangler secret put ...): RELAY_SECRET or RELAY_ED25519_PUBLIC_KEY,
 # CORS_SECRET or CORS_ED25519_PUBLIC_KEY. Development only: ALLOW_OPEN=1, ALLOW_PRIVATE=1.

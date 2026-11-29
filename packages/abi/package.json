@@ -1,16 +1,37 @@
 {
   "name": "@webpod/abi",
   "version": "0.0.0",
-  "license": "Apache-2.0",
   "description": "TypeScript implementation of the webpod engine <-> host ring ABI (docs/abi.md)",
+  "keywords": [
+    "webpod",
+    "ring-buffer",
+    "sharedarraybuffer",
+    "wasm"
+  ],
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mirrorange/webpod.git",
+    "directory": "packages/abi"
+  },
+  "homepage": "https://github.com/mirrorange/webpod/tree/main/packages/abi#readme",
+  "bugs": "https://github.com/mirrorange/webpod/issues",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {
-    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" }
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
   },
-  "files": ["dist"],
+  "files": [
+    "dist"
+  ],
   "sideEffects": false,
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "tsc -p .",
     "test": "node --test test/*.test.js"

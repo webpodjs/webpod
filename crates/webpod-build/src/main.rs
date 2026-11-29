@@ -27,14 +27,18 @@ const USAGE: &str = "usage:
       this image into its prefetch list (default <image>.prefetch.json): chunks in the
       order they were first needed by any trace.
   webpod-build snapshot <image dir> --engine DIR [--qemu PATH] [--node PATH] [--ram MIB]
-                        [--cpus N] [--data MIB] [--cmdline STR] [--timeout SECS]
+                        [--cpus N] [--data MIB] [--cmdline STR] [--no-net] [--warmup CMD]
+                        [--timeout SECS]
       Boot snapshot (booted, agent ready) of a built image for the browser engine in DIR
       (its dist: engine-manifest.json, qemu-args.js, packaged guest files), made with
       native QEMU 8.2 on the engine's own command line (buildArgs, run with node):
       writes <image dir>/boot/ (ram.img, data.img, devstate.bin, their manifests,
       boot.json with the binding header) after resuming it once as a check. --cmdline
       is appended to the engine's kernel command line (default init_on_free=1). Defaults
-      (--ram 1024, --data 2048) are bootPod's, so its pods match the snapshot's binding.
+      (--ram 1024, --data 2048, a NIC) are bootPod's, so its pods match the snapshot's binding;
+      --no-net for pods without guest networking. --warmup runs CMD on the guest console
+      before the snapshot and keeps the page cache it filled (e.g. 'node -e 0': node's code is
+      then in the snapshot's RAM instead of fetched on its first start after a resume).
   webpod-build manifest <image> [--chunk-size BYTES] [-o OUT]
       Write the chunk manifest of a block image (default chunk size 262144,
       default output <image>.wpim) and print download statistics.
@@ -132,6 +136,8 @@ fn snapshot_cmd(args: &[String]) -> Result<(), String> {
         cpus: 1,
         data_mib: 2048,
         cmdline: "init_on_free=1".into(),
+        net: true,
+        warmup: None,
         chunk_size: 256 * 1024,
         timeout: std::time::Duration::from_secs(300),
     };
@@ -149,6 +155,8 @@ fn snapshot_cmd(args: &[String]) -> Result<(), String> {
             "--cpus" => o.cpus = num(val()?)? as u32,
             "--data" => o.data_mib = num(val()?)?,
             "--cmdline" => o.cmdline = val()?,
+            "--no-net" => o.net = false,
+            "--warmup" => o.warmup = Some(val()?),
             "--timeout" => o.timeout = std::time::Duration::from_secs(num(val()?)?),
             _ if image.is_none() && !a.starts_with('-') => image = Some(a.clone()),
             _ => return Err(USAGE.into()),

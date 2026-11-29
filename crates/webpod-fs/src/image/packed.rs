@@ -188,6 +188,94 @@ impl<F: RangeFetcher> PackedFetcher<F> {
     pub fn transferred(&self) -> u64 {
         self.transferred
     }
+
+    /// The pack ranges holding chunks `wanted` (non-zero, any order), coalesced where they are
+    /// contiguous in the pack and cut at about `max` bytes, for fetching them with fetchers of
+    /// their own (see `snapshot::import_packed`). The distinct non-zero chunks of a sparse image
+    /// are stored back to back: all of them are a few spans. Needs the index loaded.
+    pub fn spans(&self, wanted: &[usize], max: u64) -> Result<Vec<PackSpan>> {
+        let entries = self.entries()?;
+        let mut stored: Vec<(Entry, usize)> = Vec::with_capacity(wanted.len());
+        for &i in wanted {
+            let e = *entries
+                .get(i)
+                .ok_or_else(|| Error::Io(format!("packed image: no chunk {i}")))?;
+            if e.codec != ZERO {
+                stored.push((e, i));
+            }
+        }
+        stored.sort_by_key(|(e, _)| e.offset);
+        stored.dedup_by_key(|(e, _)| e.offset); // repeats read the same bytes
+        let mut spans: Vec<PackSpan> = Vec::new();
+        for (e, i) in stored {
+            match spans.last_mut() {
+                Some(s) if s.offset + s.len == e.offset && s.len + u64::from(e.len) <= max => {
+                    s.len += u64::from(e.len);
+                    s.chunks.push(i);
+                }
+                _ => spans.push(PackSpan {
+                    offset: e.offset,
+                    len: u64::from(e.len),
+                    chunks: vec![i],
+                }),
+            }
+        }
+        Ok(spans)
+    }
+
+    /// Chunk `i` decoded from `data`, the bytes of the pack from `span_offset` (a [`PackSpan`]
+    /// holding it). Not verified against the manifest: the caller hashes it.
+    pub fn decode(&self, i: usize, span_offset: u64, data: &[u8]) -> Result<Vec<u8>> {
+        let e = *self
+            .entries()?
+            .get(i)
+            .ok_or_else(|| Error::Io(format!("packed image: no chunk {i}")))?;
+        let mut out = vec![0u8; self.chunk_lens[i] as usize];
+        if e.codec == ZERO {
+            return Ok(out);
+        }
+        let src = e
+            .offset
+            .checked_sub(span_offset)
+            .and_then(|at| data.get(at as usize..at as usize + e.len as usize))
+            .ok_or_else(|| Error::Io(format!("packed chunk {i} is not in the span")))?;
+        inflate_into(e, src, &mut out, i)?;
+        Ok(out)
+    }
+
+    fn entries(&self) -> Result<&[Entry]> {
+        self.entries
+            .as_deref()
+            .ok_or_else(|| Error::Io("packed image: index not loaded".into()))
+    }
+}
+
+/// A contiguous range of a pack and the chunks stored in it (one index per stored chunk, in pack
+/// order), from [`PackedFetcher::spans`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackSpan {
+    pub offset: u64,
+    pub len: u64,
+    pub chunks: Vec<usize>,
+}
+
+/// Decodes a stored chunk (`src`, as entry `e` says) into `dst`, its uncompressed length.
+fn inflate_into(e: Entry, src: &[u8], dst: &mut [u8], i: usize) -> Result<()> {
+    if e.codec == STORED {
+        dst.copy_from_slice(src);
+        return Ok(());
+    }
+    let n = miniz_oxide::inflate::decompress_slice_iter_to_slice(
+        dst,
+        std::iter::once(src),
+        false,
+        false,
+    )
+    .map_err(|s| Error::Io(format!("packed chunk {i}: inflate {s:?}")))?;
+    if n != dst.len() {
+        return Err(Error::Io(format!("packed chunk {i}: {n} bytes")));
+    }
+    Ok(())
 }
 
 impl<F: RangeFetcher> RangeFetcher for PackedFetcher<F> {
@@ -236,21 +324,7 @@ impl<F: RangeFetcher> RangeFetcher for PackedFetcher<F> {
                 let (&i0, rest) = users.split_first().expect("a member has a user");
                 let pos = (i0 - first) * self.chunk_size as usize;
                 let n0 = self.chunk_lens[i0] as usize;
-                let dst = &mut out[pos..pos + n0];
-                if e.codec == STORED {
-                    dst.copy_from_slice(src);
-                } else {
-                    let n = miniz_oxide::inflate::decompress_slice_iter_to_slice(
-                        dst,
-                        std::iter::once(src),
-                        false,
-                        false,
-                    )
-                    .map_err(|s| Error::Io(format!("packed chunk {i0}: inflate {s:?}")))?;
-                    if n != dst.len() {
-                        return Err(Error::Io(format!("packed chunk {i0}: {n} bytes")));
-                    }
-                }
+                inflate_into(*e, src, &mut out[pos..pos + n0], i0)?;
                 // Repeats of the chunk (same hash, so same length) come later in the read.
                 for &i in rest {
                     let (a, b) = out.split_at_mut((i - first) * self.chunk_size as usize);
