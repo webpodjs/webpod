@@ -35,6 +35,7 @@
 #include <emscripten.h>
 #include <emscripten/threading.h>
 
+#include "qemu/webpod-stats.h"
 #include "../chardev/webpod-ring.h"
 
 #define WP_BLK_REQ_HDR 24
@@ -323,6 +324,7 @@ static int coroutine_fn wp_blk_submit_one(BlockDriverState *bs, uint8_t op, uint
             wp_blk_corrupt(s, "request ring corrupted by host");
             return -EIO;
         }
+        WEBPOD_STAT_INC(blk_ring_full);
         qemu_co_queue_wait(&s->wait_space, NULL);
     }
     QLIST_INSERT_HEAD(&s->inflight, &r, next);

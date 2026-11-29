@@ -103,7 +103,7 @@ ENV QEMU_CFLAGS="-O3 -Wno-error=unused-command-line-argument -matomics -mbulk-me
 RUN emconfigure /qemu/configure --static --target-list=x86_64-softmmu --cpu=wasm32 --cross-prefix= \
       --without-default-features --enable-system --with-coroutine=fiber --enable-virtfs \
       --extra-cflags="$QEMU_CFLAGS" --extra-cxxflags="$QEMU_CFLAGS" \
-      --extra-ldflags="-sEXPORTED_RUNTIME_METHODS=getTempRet0,setTempRet0,addFunction,removeFunction,FS,HEAPU8,ENV"
+      --extra-ldflags="-sEXPORTED_RUNTIME_METHODS=getTempRet0,setTempRet0,addFunction,removeFunction,FS,HEAPU8,ENV,callMain"
 RUN emmake make -j"$(nproc)" qemu-system-x86_64
 RUN mkdir /out && cp qemu-system-x86_64 /out/qemu-system-x86_64.js && \
     cp qemu-system-x86_64.wasm qemu-system-x86_64.worker.js /out/ && \

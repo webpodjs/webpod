@@ -25,6 +25,7 @@
 #include <emscripten.h>
 #include <emscripten/threading.h>
 
+#include "qemu/webpod-stats.h"
 #include "../chardev/webpod-ring.h"
 
 typedef struct WebpodNetState {
@@ -71,6 +72,7 @@ static ssize_t wp_net_receive(NetClientState *nc, const uint8_t *buf, size_t siz
         return size;
     }
     if (ret == -1) {
+        WEBPOD_STAT_INC(net_tx_full);
         timer_mod(s->retry, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 1);
         return 0;
     }

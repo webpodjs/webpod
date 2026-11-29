@@ -1,0 +1,51 @@
+/*
+ * webpod engine statistics, in shared memory so the host can read them at any time without going
+ * through QMP (the main loop may be starved). Announced once as
+ * Module.onWebpodChannel({ kind: "stats", offset }). Layout v2 (little-endian):
+ *
+ * 0 f64 instantiate_ms time spent instantiating TB wasm modules
+ *    8 i32 threshold          TCI executions before a TB is compiled (WEBPOD_JIT_THRESHOLD)
+ *   12 u32 version            2
+ *   16 u64 tci_execs          TB executions in the TCI interpreter
+ *   24 u64 wasm_execs         TB executions as wasm modules
+ *   32 u64 instantiations     TB modules instantiated
+ *   40 u64 rejects            TB module instantiations refused (instance limit)
+ *   48 u64 main_loop_iters    main loop iterations
+ * 56 f64 bql_wait_ms time spent waiting for a contended BQL
+ *   64 u64 bql_contended      BQL acquisitions that had to wait
+ *   72 u64 chardev_tx_full    guest -> host chardev writes that found the ring full
+ *   80 u64 net_tx_full        guest frames that found the ring full
+ *   88 u64 blk_ring_full      block requests that found the ring full
+ *   96 u64 p9_ring_full       9p requests that found the ring full
+ *
+ * Counters are updated without atomics: approximate under MTTCG.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#ifndef QEMU_WEBPOD_STATS_H
+#define QEMU_WEBPOD_STATS_H
+
+typedef struct WebpodStats {
+    double instantiate_ms;
+    int32_t threshold;
+    uint32_t version;
+    uint64_t tci_execs;
+    uint64_t wasm_execs;
+    uint64_t instantiations;
+    uint64_t rejects;
+    uint64_t main_loop_iters;
+    double bql_wait_ms;
+    uint64_t bql_contended;
+    uint64_t chardev_tx_full;
+    uint64_t net_tx_full;
+    uint64_t blk_ring_full;
+    uint64_t p9_ring_full;
+} WebpodStats;
+
+/* Defined in system/webpod-ram.c; weak so code linked into tools without it still builds. */
+extern WebpodStats webpod_stats __attribute__((weak));
+
+#define WEBPOD_STAT_INC(field) \
+    do { if (&webpod_stats) { webpod_stats.field++; } } while (0)
+
+#endif

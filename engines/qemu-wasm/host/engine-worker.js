@@ -2,8 +2,12 @@
 //
 //   host -> engine  { type: "boot", memory, cpus, kernelCmdline?, devices: [...], assets: {...},
 //                     incoming?: true,    (start paused, waiting for migrate-incoming over QMP)
-//                     jitThreshold?: n }  (TCI executions before a TB is compiled to wasm; default
+//                     jitThreshold?: n,   (TCI executions before a TB is compiled to wasm; default
 //                                          1500, 2147483647 = TCI only)
+//                     statsIntervalMs?: n, (post { type: "stats-sample" } and a log line every n ms)
+//                     wasmModule?: WebAssembly.Module }  (compiled engine, e.g. cached by the host)
+//                   { type: "prepare", assets }   (initialise the runtime ahead of boot: compile,
+//                     instantiate, load the guest package, start the pthread pool; -> "prepared")
 //                   { type: "stop" }
 //                   { type: "fs", id, op: "read" | "write" | "unlink", path, data? }
 //                     (emscripten FS of the engine, e.g. migration state files)
@@ -15,9 +19,10 @@
 //                   { type: "ram", ram: [{ id, offset, size }] }   (RAM announced after channels;
 //                     after machine init, before the guest runs)
 //                   { type: "fs-result", id, data?, error? }
-// { type: "jit", offset, threshold } (JIT statistics in `memory`: f64
-//                     instantiate_ms, i32 threshold, u32 version, u64 tci_execs, u64 wasm_execs,
-//                     u64 instantiations, u64 rejects)
+//                   { type: "stats", offset }   (engine statistics in `memory`, layout in
+//                     src/include/qemu/webpod-stats.h; also sent as { type: "jit" } for older hosts)
+//                   { type: "stats-sample", stats: {...} }   (with boot.statsIntervalMs)
+//                   { type: "prepared" }   (after prepare: runtime initialised, QEMU's main not run)
 //                   { type: "started" } | { type: "exit", code } | { type: "error", message }
 //                   { type: "log", level: "info" | "warn", text }   (QEMU stdout/stderr; worker
 //                   consoles are not visible to the page in every browser)
@@ -50,8 +55,75 @@ self.onmessage = (e) => {
     stop();
   } else if (m?.type === "fs") {
     fsOp(m);
+  } else if (m?.type === "prepare" && state === "idle") {
+    prepare(m.assets).then(
+      () => post({ type: "prepared" }),
+      (err) => post({ type: "error", message: `prepare: ${err?.message ?? err}` }),
+    );
   }
 };
+
+let prepared = null;
+let hooks = null; // set by boot: the prepared runtime calls back through these
+
+function moduleFor(assets) {
+  return {
+    mainScriptUrlOrBlob: assets.js,
+    locateFile: (path) => {
+      if (path.endsWith(".wasm")) return assets.wasm;
+      if (path.endsWith(".worker.js")) return assets.worker;
+      if (path.endsWith(".data")) return assets.data;
+      return new URL(path, assets.js).href;
+    },
+    print: (s) => hooks?.print(s),
+    printErr: (s) => hooks?.printErr(s),
+    onExit: (code) => hooks?.onExit(code),
+    onAbort: (what) => hooks?.onAbort(what),
+    onWebpodChannel: (info) => hooks?.onWebpodChannel(info),
+  };
+}
+
+/**
+ * Initialises the engine runtime ahead of boot: compiles and instantiates the wasm, loads the
+ * guest package and starts the pthread pool, without running QEMU's main. boot then only calls
+ * main with the QEMU arguments.
+ */
+function prepare(assets) {
+  prepared ??= (async () => {
+    for (const k of ["js", "wasm", "worker", "data", "dataLoader"]) {
+      if (!assets?.[k]) throw new Error(`missing asset ${k}`);
+    }
+    const mod = moduleFor(assets);
+    mod.noInitialRun = true;
+    const loader = await (await fetch(assets.dataLoader)).text();
+    new Function("Module", loader)(mod);
+    const { default: factory } = await import(assets.js);
+    await factory(mod);
+    if (typeof mod.callMain !== "function") throw new Error("engine build does not export callMain");
+    return mod;
+  })();
+  return prepared;
+}
+
+const STATS_FIELDS = [
+  ["instantiateMs", "f64", 0], ["threshold", "i32", 8], ["version", "u32", 12],
+  ["tciExecs", "u64", 16], ["wasmExecs", "u64", 24], ["instantiations", "u64", 32],
+  ["rejects", "u64", 40], ["mainLoopIters", "u64", 48], ["bqlWaitMs", "f64", 56],
+  ["bqlContended", "u64", 64], ["chardevTxFull", "u64", 72], ["netTxFull", "u64", 80],
+  ["blkRingFull", "u64", 88], ["p9RingFull", "u64", 96],
+];
+
+function readStats(memory, offset) {
+  const v = new DataView(memory, offset, 104);
+  const out = {};
+  for (const [name, type, off] of STATS_FIELDS) {
+    out[name] = type === "f64" ? Math.round(v.getFloat64(off, true) * 10) / 10
+      : type === "i32" ? v.getInt32(off, true)
+      : type === "u32" ? v.getUint32(off, true)
+      : Number(v.getBigUint64(off, true));
+  }
+  return out;
+}
 
 async function boot(m) {
   const { args, chardevs, skipped } = buildArgs(m);
@@ -73,15 +145,7 @@ async function boot(m) {
     post({ type: "channels", memory: module.HEAPU8.buffer, devices, skipped, ram: [...ram] });
   };
 
-  module = {
-    arguments: args,
-    mainScriptUrlOrBlob: assets.js,
-    locateFile: (path) => {
-      if (path.endsWith(".wasm")) return assets.wasm;
-      if (path.endsWith(".worker.js")) return assets.worker;
-      if (path.endsWith(".data")) return assets.data;
-      return new URL(path, assets.js).href;
-    },
+  hooks = {
     print: (s) => {
       console.log("[qemu]", s);
       post({ type: "log", level: "info", text: String(s) });
@@ -99,8 +163,18 @@ async function boot(m) {
       post({ type: "error", message: `qemu aborted: ${what}` });
     },
     onWebpodChannel: (info) => {
-      if (info.kind === "jit") {
+      if (info.kind === "stats") {
+        post({ type: "stats", offset: info.offset, threshold: info.threshold });
         post({ type: "jit", offset: info.offset, threshold: info.threshold });
+        const every = Number(m.statsIntervalMs ?? 0);
+        if (every > 0) {
+          setInterval(() => {
+            if (!module?.HEAPU8) return;
+            const stats = readStats(module.HEAPU8.buffer, info.offset);
+            post({ type: "stats-sample", stats });
+            post({ type: "log", level: "info", text: "webpod-stats " + JSON.stringify(stats) });
+          }, Math.max(100, every));
+        }
         return;
       }
       if (info.kind === "ram") {
@@ -116,13 +190,34 @@ async function boot(m) {
   if (m.jitThreshold !== undefined) {
     const n = Number(m.jitThreshold);
     if (!Number.isInteger(n) || n < 0 || n > 2147483647) throw new Error(`bad jitThreshold ${m.jitThreshold}`);
-    module.preRun = [() => { module.ENV.WEBPOD_JIT_THRESHOLD = String(n); }];
   }
-  // The emscripten file packager output expects a `Module` binding.
-  const loader = await (await fetch(assets.dataLoader)).text();
-  new Function("Module", loader)(module);
-  const { default: factory } = await import(assets.js);
-  await factory(module);
+  if (prepared) {
+    // Runtime already up (prepare): set the environment and run main.
+    module = await prepared;
+    if (m.jitThreshold !== undefined) module.ENV.WEBPOD_JIT_THRESHOLD = String(Number(m.jitThreshold));
+    module.callMain(args);
+  } else {
+    module = moduleFor(assets);
+    module.arguments = args;
+    if (m.wasmModule instanceof WebAssembly.Module) {
+      // A module compiled elsewhere (cloned by the host): skip compilation.
+      const wasmModule = m.wasmModule;
+      module.instantiateWasm = (imports, receive) => {
+        WebAssembly.instantiate(wasmModule, imports).then((instance) => receive(instance, wasmModule),
+          (err) => post({ type: "error", message: `instantiate: ${err?.message ?? err}` }));
+        return {};
+      };
+    }
+    if (m.jitThreshold !== undefined) {
+      const n = Number(m.jitThreshold);
+      module.preRun = [() => { module.ENV.WEBPOD_JIT_THRESHOLD = String(n); }];
+    }
+    // The emscripten file packager output expects a `Module` binding.
+    const loader = await (await fetch(assets.dataLoader)).text();
+    new Function("Module", loader)(module);
+    const { default: factory } = await import(assets.js);
+    await factory(module);
+  }
   maybeSendChannels();
   if (state === "booting") {
     state = "running";

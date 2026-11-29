@@ -30,7 +30,7 @@ Requires Docker with BuildKit, and `cargo` with the `x86_64-unknown-linux-musl` 
 is built without the agent).
 
 ```sh
-engines/qemu-wasm/build.sh # outputs to engines/qemu-wasm/dist/
+engines/qemu-wasm/build.sh            # outputs to engines/qemu-wasm/dist/
 ```
 
 Behind a TLS-intercepting proxy, put the proxy's root CA (one PEM certificate per `*.crt` file) in
@@ -42,7 +42,7 @@ Steps:
 1. `cargo build -p webpod-agent --target x86_64-unknown-linux-musl` (static).
 2. `guest/Dockerfile`: Linux 6.1 `bzImage` (`guest/linux-x86_64.config`: virtio PCI/blk/net/console/rng,
    initramfs, EROFS, ext4, overlayfs, FUSE/virtio-fs, vsock) and `initramfs.cpio.gz` with static
-   busybox, static `mke2fs` and `webpod-agent`. See "Guest boot" below.
+   busybox, static `mke2fs` (e2fsprogs) and `webpod-agent`. See "Guest boot" below.
 3. `Dockerfile`: emscripten builds of zlib, libffi, glib and pixman, then `qemu-system-x86_64` with
    `patches/` and `src/` applied; finally `file_packager.py` packs the BIOS files and the guest into
    `webpod-guest.data` and `engine-manifest.json` lists the assets.
@@ -85,9 +85,17 @@ from the device, default `org.webpod.agent`) and `blk` (virtio-blk-pci with the 
 `52:54:00:12:34:xx`, `vnet_hdr` must be false; frames for webpod-net's NetStack) are implemented.
 `jitThreshold` in the boot message (demo: `?jit=N`) sets how many TCI executions a TB needs before
 it is compiled to a wasm module (default 1500; `2147483647` = TCI only). The engine announces its
-JIT counters as `{ type: "jit", offset }` (in `memory`: f64 instantiate_ms, i32 threshold, u32
-version, u64 tci_execs, u64 wasm_execs, u64 instantiations, u64 rejects); `window.__jitStats()` in
-the demo reads them. Boot to shell, headless Chromium: threshold 1500: 12.3 s, 2 794 modules,
+statistics as `{ type: "stats", offset }` (also `{ type: "jit" }` for older hosts): a struct in
+`memory`, layout in `src/include/qemu/webpod-stats.h` (JIT: TCI/wasm executions, instantiations,
+rejects, instantiate time; main loop iterations; contended BQL acquisitions and wait time;
+ring-full events for chardev, net, block and 9p). The host reads it at any time, even when the
+main loop is starved; `boot.statsIntervalMs` (demo `?statsms=N`) also posts `stats-sample` and a
+log line periodically, and `window.__stats()` in the demo reads it.
+
+`{ type: "prepare", assets }` initialises the runtime ahead of boot (compile, instantiate, load the
+guest package, start the pthread pool, without running QEMU's main) and answers `prepared`; the
+following `boot` only calls main. Hot restores into a prepared Worker skip that work; most of the
+remaining engine start variance is allocating the initial wasm memory. Boot to shell, headless Chromium: threshold 1500: 12.3 s, 2 794 modules,
 0.46 s compiling; 100: 14.4 s, 12 075 modules, 1.85 s; TCI only: 18.1 s.
 
 `qmp` puts a QMP monitor (JSON lines) on a `webpod` chardev. `9p` (`id` = mount tag, `msize`,
@@ -130,10 +138,10 @@ BuildKit, so rebuilding QEMU only reruns its own stages.
 ## Demo
 
 ```sh
-(cd packages/abi && npx tsc -p.)
+(cd packages/abi && npx tsc -p .)
 node engines/qemu-wasm/demo/serve.mjs engines/qemu-wasm/demo engines/qemu-wasm/dist \
   --mount /abi=packages/abi/dist
-# open http://localhost:8088/ (?mem=1G&smp=2&agent=1&disk=64M&net=1&root=URL)
+# open http://localhost:8088/   (?mem=1G&smp=2&agent=1&disk=64M&net=1&root=URL)
 ```
 
 The page starts `engine-worker.js`, boots with a console device (and the agent port with
@@ -167,7 +175,7 @@ mounted at `/fs-worker/`) for the root image (lazy, HTTP Range), the data disk a
 `/data/upper`, and that the agent runs inside the pod root:
 
 ```sh
-node engines/qemu-wasm/demo/serve.mjs... --mount /images=path/to/images
+node engines/qemu-wasm/demo/serve.mjs ... --mount /images=path/to/images
 node engines/qemu-wasm/demo/boot-test.mjs 'http://localhost:8088/?agent=1&disk=64M&root=/images/base/root.erofs' --pod
 ```
 
