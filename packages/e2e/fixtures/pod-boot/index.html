@@ -6,7 +6,8 @@
 <script type="module">
   // End to end: QEMU-Wasm engine (/engine/), FS Worker (/fs-worker/) serving the lazily loaded
   // EROFS base image (/images/base/) and a persistent data disk, guest agent in the overlay root.
-  // ?pod=<id>&mem=512MiB&phase=1|2 (phase 2 boots the same pod again to check persistence).
+  // ?pod=<id>&mem=512MiB&phase=1|2 (phase 2 boots the same pod again to check persistence),
+  // &tb=<MiB> sets engine.tbSize.
   // &net=1 adds the net Worker (/net-worker/): the guest configures eth0 by DHCP, resolves through
   // the gateway and reaches the fixture's echo servers as echo.webpod.test (http :4174, https :4175
   // through TLS interception, no -k; the browser must resolve that name to 127.0.0.1, see
@@ -37,7 +38,7 @@
       result.storage = fs.ephemeral;
       result.timings.fsReady = ms();
       const withNet = q.get("net") === "1";
-      const net = withNet ? netWorker("/net-worker/worker.js", { onLog: (l, t) => log(`[net ${l}] ${t}`) }) : undefined;
+      const net = withNet ? netWorker("/net-worker/worker.js", { onLog: (l, t) => (log(`[net ${l}] ${t}`), (result.netLog ??= []).push(`${l}: ${t}`)) }) : undefined;
       const pod = await diag.step("boot", () => Pod.boot({
         memory: q.get("mem") ?? "512MiB",
         // Keys the pod CA in the net Worker's OPFS, so phase 2 must present the same one.
@@ -50,6 +51,7 @@
           onConsole: (b) => (result.console = (result.console ?? "") + new TextDecoder().decode(b)),
           ...(q.has("console") ? { onConsole: (b) => log(new TextDecoder().decode(b).trimEnd()) } : {}),
           createWorker: diag.createWorker,
+          ...(q.has("tb") ? { tbSize: Number(q.get("tb")) } : {}),
         },
       }));
       result.timings.agentHello = ms();

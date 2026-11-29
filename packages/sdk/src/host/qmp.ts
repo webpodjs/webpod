@@ -1,4 +1,5 @@
 import { WebPodError } from "../errors.js";
+import { visibleDeadline } from "../timers.js";
 import type { ByteChannel } from "./channel.js";
 
 /** QMP (QEMU Machine Protocol) over the engine's qmp channel: one JSON object per line. */
@@ -61,15 +62,12 @@ export class QmpClient {
 
   /** Runs a QMP command (after the capabilities handshake) and resolves with its `return`. */
   async execute<T = unknown>(command: string, args?: Record<string, unknown>, timeoutMs = 30000): Promise<T> {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new WebPodError("EIO", `QMP ${command}: no answer in ${timeoutMs} ms`)), timeoutMs);
-    });
+    const timeout = visibleDeadline(timeoutMs, (note) => new WebPodError("EIO", `QMP ${command}: no answer in ${timeoutMs} ms${note}`));
     try {
-      await Promise.race([this.#ready, timeout]);
-      return (await Promise.race([this.#send(command, args), timeout])) as T;
+      await Promise.race([this.#ready, timeout.promise]);
+      return (await Promise.race([this.#send(command, args), timeout.promise])) as T;
     } finally {
-      clearTimeout(timer);
+      timeout.cancel();
     }
   }
 }

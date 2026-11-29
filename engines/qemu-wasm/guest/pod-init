@@ -5,35 +5,37 @@ bb=/.webpod/bin/busybox
 [ -x $bb ] || bb=/bin/busybox
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TERM=xterm-256color
 
-# Shell builtins where possible: every busybox exec costs ~50 ms under TCG.
-$bb mkdir -p /proc /sys /dev /tmp /run
-[ -r /proc/mounts ] || $bb mount -t proc proc /proc
+# Shell builtins where possible, and busybox applets by name: this busybox is built with
+# FEATURE_SH_STANDALONE + PREFER_APPLETS, so they run in the shell process or a fork instead of
+# an exec (each exec costs ~50 ms under TCG).
+mkdir -p /proc /sys /dev /tmp /run
+[ -r /proc/mounts ] || mount -t proc proc /proc
 mounted=" "
 while read -r _ mp _; do mounted="$mounted$mp "; done </proc/mounts
 mnt() { # mnt <dir> <mount args...>: mounts unless something is mounted there
   case "$mounted" in *" $1 "*) return 0 ;; esac
   d=$1
   shift
-  $bb mount "$@" "$d"
+  mount "$@" "$d"
 }
 mnt /sys -t sysfs sysfs
 mnt /dev -t devtmpfs devtmpfs
-$bb mkdir -p /dev/pts /dev/shm /dev/virtio-ports
+mkdir -p /dev/pts /dev/shm /dev/virtio-ports
 mnt /dev/pts -t devpts devpts
 mnt /tmp -t tmpfs -o mode=1777 tmpfs
 mnt /run -t tmpfs -o mode=755 tmpfs
 stage() { read -r up _ </proc/uptime; echo "webpod: t=$up $*"; }
 stage pod-init
-[ -r /etc/hostname ] && $bb hostname -F /etc/hostname || $bb hostname webpod
-$bb ip link set lo up 2>/dev/null
+[ -r /etc/hostname ] && hostname -F /etc/hostname || hostname webpod
+ip link set lo up 2>/dev/null
 
 # eth0 (virtio-net on the webpod NetStack): DHCP in the background, boot does not wait for it.
 if [ -e /sys/class/net/eth0 ]; then
   script=/.webpod/udhcpc
   [ -x $script ] || script=/etc/webpod-udhcpc
-  $bb ip link set eth0 up
+  ip link set eth0 up
   # -b only backgrounds after the first attempts fail (10 x 1 s): start it in the background.
-  $bb udhcpc -i eth0 -s $script -b -t 10 -T 1 -x hostname:"$($bb hostname)" </dev/null >/dev/null 2>&1 &
+  udhcpc -i eth0 -s $script -b -t 10 -T 1 -x hostname:"$(hostname)" </dev/null >/dev/null 2>&1 &
 fi
 
 # No udev: create /dev/virtio-ports/<name> like its rules do.
@@ -41,7 +43,7 @@ for port in /sys/class/virtio-ports/*; do
   [ -r "$port/name" ] || continue
   name=
   read -r name <"$port/name"
-  [ -n "$name" ] && $bb ln -sf "/dev/${port##*/}" "/dev/virtio-ports/$name"
+  [ -n "$name" ] && ln -sf "/dev/${port##*/}" "/dev/virtio-ports/$name"
 done
 
 # Shared folders: webpod.9p=tag:mountpoint:msize[,...] on the kernel command line (engine-worker.js).
@@ -51,8 +53,8 @@ for arg in $cmdline; do
   specs=${arg#webpod.9p=}
   for spec in $(IFS=,; echo $specs); do
     tag=${spec%%:*}; rest=${spec#*:}; mp=${rest%%:*}; msize=${rest#*:}
-    $bb mkdir -p "$mp"
-    $bb mount -t 9p -o "trans=virtio,version=9p2000.L,msize=$msize,cache=none,access=client,posixacl" "$tag" "$mp" ||
+    mkdir -p "$mp"
+    mount -t 9p -o "trans=virtio,version=9p2000.L,msize=$msize,cache=none,access=client,posixacl" "$tag" "$mp" ||
       echo "webpod: cannot mount 9p $tag on $mp"
   done
 done
@@ -61,7 +63,7 @@ stage mounts-done
 agent=/.webpod/bin/webpod-agent
 [ -x $agent ] || agent=/sbin/webpod-agent
 if [ -x $agent ] && [ -e /dev/virtio-ports/org.webpod.agent ]; then
-  (while true; do $agent; $bb sleep 1; done) </dev/null >/dev/null 2>&1 &
+  (while true; do $agent; sleep 1; done) </dev/null >/dev/null 2>&1 &
 fi
 
 read -r up _ </proc/uptime
@@ -72,7 +74,7 @@ shell=/bin/sh
 (
   cd /root 2>/dev/null || cd /
   while true; do
-    $bb setsid $bb cttyhack $shell -l
+    setsid cttyhack $shell -l
     echo "webpod: shell exited, restarting"
   done
 ) &
@@ -80,5 +82,5 @@ shell=/bin/sh
 # PID 1 duty: reap orphans.
 while true; do
   wait
-  $bb sleep 1
+  sleep 1
 done

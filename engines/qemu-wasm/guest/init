@@ -84,8 +84,15 @@ boot_pod() {
   mount --bind /data /newroot/data
   stage switch-root
   mount --move /dev /newroot/dev
-  umount /sys /proc
-  exec switch_root /newroot /.webpod/init
+  mount --move /sys /newroot/sys 2>/dev/null || umount /sys
+  mount --move /proc /newroot/proc 2>/dev/null || umount /proc
+  # switch_root would first delete the initramfs, ~0.45 s under TCG: free it in the background
+  # instead (lowest priority, it finishes while the pod idles). Only initramfs paths: /lower and
+  # /data are mounted disks.
+  nice -n 19 rm -rf /bin /sbin /usr /etc /init /linuxrc </dev/null >/dev/null 2>&1 &
+  cd /newroot
+  mount --move . /
+  exec chroot . /.webpod/init
 }
 
 # virtio-blk is built in and probes synchronously before /init runs.

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Pod, WebPodError, createFsRouter, detectFeatures, parseSize } from "../dist/index.js";
+import { constrainedDevice } from "../dist/features.js";
 import { createMemoryBackend } from "../dist/testing/index.js";
 
 const boot = (options = {}) => Pod.boot({ backend: createMemoryBackend(), ...options });
@@ -115,6 +116,18 @@ test("detectFeatures returns booleans outside a browser", async () => {
   for (const [k, v] of Object.entries(f)) assert.equal(typeof v, "boolean", k);
   assert.equal(f.sharedArrayBuffer, true);
   assert.equal(f.wasmThreads, true);
+});
+
+test("constrainedDevice: phones, tablets (iPadOS too) and devices with <= 4 GB", () => {
+  const desktop = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.6 Safari/605.1.15";
+  assert.equal(constrainedDevice({ userAgent: desktop, maxTouchPoints: 0 }), false);
+  assert.equal(constrainedDevice({ userAgent: desktop, maxTouchPoints: 5 }), true);
+  assert.equal(constrainedDevice({ userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) Mobile/15E148" }), true);
+  assert.equal(constrainedDevice({ userAgent: "Mozilla/5.0 (Linux; Android 14) Chrome/131.0 Mobile Safari/537.36" }), true);
+  assert.equal(constrainedDevice({ userAgent: "Mozilla/5.0 (X11; Linux x86_64) Chrome/131.0", deviceMemory: 8 }), false);
+  assert.equal(constrainedDevice({ userAgent: "Mozilla/5.0 (X11; Linux x86_64) Chrome/131.0", deviceMemory: 4 }), true);
+  assert.equal(constrainedDevice({ userAgentData: { mobile: true } }), true);
+  assert.equal(constrainedDevice(undefined), false);
 });
 
 test("memory fs: links, rename, chmod, watch", async () => {

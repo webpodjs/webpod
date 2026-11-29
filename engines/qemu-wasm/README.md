@@ -43,7 +43,8 @@ Steps:
 2. `guest/Dockerfile`: Linux 6.6 LTS (tarball pinned by sha256) as an uncompressed, stripped ELF
    `vmlinux` (`guest/linux-x86_64.config`: PVH, MSI, virtio PCI/blk/net/console/rng/9p, initramfs,
    EROFS, ext4, overlayfs, FUSE/virtio-fs, vsock; notes at the end of the file) and an uncompressed
-   `initramfs.cpio` with static busybox, static `mke2fs` and `webpod-agent`. Both are
+   `initramfs.cpio` (2.7 MB) with busybox and `mke2fs`, both static musl builds on
+   Alpine, and the stripped `webpod-agent`. Both are
    reproducible (no build time/user/host in the kernel, initramfs mtimes 0 and sorted). See
    "Guest boot" below.
 3. `Dockerfile`: emscripten builds of zlib, libffi, glib and pixman, then `qemu-system-x86_64` with
@@ -72,7 +73,10 @@ use MSI-X. The initramfs is not compressed either. The default kernel command li
 in its text, about 1.5 s under TCG because each write invalidates translated code; with more vCPUs
 it does not do that anyway) and `lpj=` (no delay-loop calibration). The kernel is built without
 CPU mitigations (no retpoline/return-thunk sites to patch at boot). The init scripts use shell
-builtins where they can: each busybox exec costs about 50 ms under TCG. Each stage prints
+builtins where they can, and busybox is built with `FEATURE_SH_STANDALONE`, `PREFER_APPLETS` and
+`SH_NOFORK`, so applets run in the shell or a fork instead of an exec (each exec costs about 50 ms
+under TCG; busybox has no `mke2fs` applet, so `mke2fs` is e2fsprogs'). No VT (`CONFIG_VT=n`) and
+`rodata=off` on the command line (no page-table rewrite to protect rodata, ~0.2 s). Each stage prints
 `webpod: t=<uptime> <stage>` on the console (the SDK records these lines in the boot timeline).
 
 `guest/init` (initramfs PID 1):
@@ -82,7 +86,10 @@ builtins where they can: each busybox exec costs about 50 ms under TCG. Each sta
    `webpod-data` ext4 on `/data` (formatted with `mke2fs -t ext4` on first boot; a tmpfs when there
    is no data disk), overlay root with `/data/upper` and `/data/work`, `/data` bind-mounted into the
    new root, and a tmpfs `/.webpod` holding `bin/busybox`, `bin/webpod-agent` and `init` (nothing of
-   webpod is written into the image or the upper dir). Then `switch_root` to `/.webpod/init`.
+   webpod is written into the image or the upper dir). `/dev`, `/proc` and `/sys` are moved into the
+   new root, the initramfs is deleted in the background at lowest priority (`switch_root` would
+   delete it first, ~0.45 s under TCG), and `/init` moves the new root onto `/` and `chroot`s to
+   `/.webpod/init`.
 3. Without a root disk it stays in the initramfs and runs the same pod init from there.
 
 `guest/pod-init` (PID 1 of the pod): mounts proc/sys/devtmpfs/devpts and tmpfs `/tmp` `/run`,
@@ -200,20 +207,19 @@ node engines/qemu-wasm/demo/boot-test.mjs 'http://localhost:8088/?agent=1&disk=6
 
 ## Measurements
 
-Cold start, headless Chromium / Firefox 159 (Playwright), 4-core x86_64 sandbox, 512 MiB, 1 vCPU,
-initramfs root, `?agent=1`; page time from the demo script, 3 runs each:
+Cold start, headless Chromium / Firefox 159 and WebKit 27.2 (Playwright), 4-core x86_64 sandbox,
+512 MiB, 1 vCPU, initramfs root, `?agent=1`; page time from the demo script:
 
-| Milestone | Chromium | Firefox |
-|---|---|---|
-| rings announced (`channels`) | 0.3 s | 0.5 s |
-| guest `Run /init` (guest uptime) | 2.9-3.7 s | 4.5-5.0 s |
-| `webpod: init ready` in the page | 6.6-6.9 s | 8.1-9.8 s |
-| shell prompt | 6.8-7.2 s | 8.5-10.3 s |
-
-Playwright WebKit 27.2 (same setup): init ready 9.7-10.1 s.
+| Milestone | Chromium | Firefox | WebKit |
+|---|---|---|---|
+| rings announced (`channels`) | 0.3 s | 0.5 s | 0.8 s |
+| guest `Run /init` (guest uptime) | 2.6 s | | |
+| `webpod: init ready` in the page | 4.8-5.1 s | 6.6-7.2 s | 7.5-7.6 s |
+| shell prompt | 5.0-5.3 s | 6.9-7.4 s | 7.8 s |
 
 Before (bzImage gzip, SeaBIOS, Linux 6.1, gzip initramfs; same machine): init ready 11.7-12.1 s
-in Chromium and 16.3-17.1 s in Firefox. Where the time went, Chromium, guest uptime:
+in Chromium and 16.3-17.1 s in Firefox; WebKit did not boot then (waitAsync, see below). Where the
+time went, Chromium, guest uptime:
 
 | Change | Saved |
 |---|---|
@@ -222,17 +228,18 @@ in Chromium and 16.3-17.1 s in Firefox. Where the time went, Chromium, guest upt
 | qboot instead of SeaBIOS | ~0.5 s |
 | uncompressed initramfs | ~0.5 s |
 | no CPU mitigations, `lpj=`, builtins instead of execs in init/pod-init | ~0.5 s |
+| initramfs 5.2 -> 2.7 MB (musl busybox/mke2fs, stripped agent), busybox standalone shell, no VT, `rodata=off` | ~0.9 s |
 
 Remaining guest time (uptime): ~0.3 s until the delay loop, ~1.2 s of initcalls and the
-initramfs unpack (5 MB, 1.4 s, overlapping with device initcalls), then /init and pod-init
-(~0.8 s). Firmware, ELF load and the first kernel steps before the guest clock starts take about
-2 s of page time (the guest clock is jiffies-based and also lags the page clock under load).
-The wasm memory of a 512 MiB pod was 1268 MiB here (tb-size 500; now 1024 MiB with the default
-256) and does not grow during boot; after boot the TCG buffer holds ~80 MB.
+initramfs unpack (2.7 MB, overlapping with device initcalls), then /init and pod-init (~0.5 s).
+Firmware, ELF load and the first kernel steps before the guest clock starts take about 2 s of
+page time (the guest clock is jiffies-based and also lags the page clock under load). The wasm
+memory of a 512 MiB pod is 1024 MiB with the default `tbSize` (256) and does not grow during
+boot; after boot the TCG buffer holds ~80 MB.
 
 Pod root (base image, Alpine 3.24, 8.4 MiB EROFS, fresh 64 MiB data disk, Chromium): init ready
-10.1 s (was 15.2 s); stages: initramfs 3.9 s, root-mounted 4.2 s, data-mounted 5.4 s (mkfs),
-switch-root 6.2 s, pod-init 7.4 s, mounts-done 7.7 s.
+6.9-7.1 s (15.2 s before); stages: initramfs 3.5 s, root-mounted 3.8 s, data-mounted 4.9 s
+(mkfs), switch-root 5.4 s, pod-init 5.8 s, mounts-done 6.1 s.
 
 Snapshot / restore (initramfs guest, 512 MiB, idle shell, with a 64 MiB data disk): device state
 297 KB, non-zero RAM 39 MB (9 612 of 131 072 pages); snapshot 0.30 s; restore into a new engine
