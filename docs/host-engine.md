@@ -65,7 +65,9 @@ Engine -> host:
 
 ```ts
 { type: "channels", memory: SharedArrayBuffer,
-  devices: { slot, class, id, toEngine: number, fromEngine: number, capacity }[] }
+  devices: { slot, class, id, toEngine: number, fromEngine: number, capacity }[],
+  ram: { id, offset, size }[] } // guest RAM in `memory`; may be empty, see "ram"
+{ type: "ram", ram: { id, offset, size }[] } // RAM announced after channels (machine init)
 { type: "started" } // guest running
 { type: "exit", code: number }
 { type: "error", message: string }
@@ -74,6 +76,9 @@ Engine -> host:
 
 `toEngine`: host produces, engine consumes. `fromEngine`: engine produces, host consumes. The host
 attaches device Workers once `channels` arrives; `exit`/`error` before that is a boot failure.
+`channels` never waits for RAM: block devices issue requests before machine init (which announces
+RAM) completes, so the host must attach first. Wait for RAM (in `channels.ram` or a later `ram`
+message) only before taking or filling a memory snapshot.
 
 ## 4. Device Workers
 

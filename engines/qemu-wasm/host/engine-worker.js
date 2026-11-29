@@ -7,7 +7,9 @@
 //                     (emscripten FS of the engine, e.g. migration state files)
 //   engine -> host  { type: "channels", memory: SharedArrayBuffer, devices: [{ slot, class, id,
 //                     toEngine, fromEngine, capacity }], skipped: [slot...],
-//                     ram: [{ id, offset, size }] }   (guest RAM, in place in `memory`)
+//                     ram: [{ id, offset, size }] }   (guest RAM, in place in `memory`; may be
+//                     empty: devices can need service before machine init announces RAM)
+//                   { type: "ram", ram: [{ id, offset, size }] }   (RAM announced after channels)
 //                   { type: "fs-result", id, data?, error? }
 //                   { type: "started" } | { type: "exit", code } | { type: "error", message }
 //                   { type: "log", level: "info" | "warn", text }   (QEMU stdout/stderr; worker
@@ -138,8 +140,10 @@ async function boot(m) {
   const announced = new Map();
   const ram = [];
   let channelsSent = false;
+  // Channels must not wait for RAM: block devices issue requests before machine init is done (when
+  // RAM is announced), and the host only serves them once it has the channels.
   const maybeSendChannels = () => {
-    if (channelsSent || announced.size < chardevs.size || ram.length === 0 || !module?.HEAPU8) return;
+    if (channelsSent || announced.size < chardevs.size || !module?.HEAPU8) return;
     channelsSent = true;
     const devices = [...chardevs].map(([id, d]) => {
       const info = announced.get(id);
@@ -177,7 +181,8 @@ async function boot(m) {
     onWebpodChannel: (info) => {
       if (info.kind === "ram") {
         ram.push({ id: info.id, offset: info.offset, size: info.size });
-        maybeSendChannels();
+        if (channelsSent) post({ type: "ram", ram });
+        else maybeSendChannels();
       } else if (chardevs.has(info.id)) {
         announced.set(info.id, info);
         maybeSendChannels();
