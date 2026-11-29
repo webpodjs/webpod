@@ -101,7 +101,11 @@ OPFS tree would make `mv dir`, `ln` and `chmod` slow or impossible. Proposed ins
     reported to `pod.fs.watch()`.
   - A replay hides the file for a moment. Page operations on a path being replayed (the path,
     under it or above it) wait for that replay first, so a page write never lands in the gap, and
-    each level of a `mkdir -p` waits for its parent's replay. A guest process the SDK starts
+    each level of a `mkdir -p` waits for its parent's replay. Reads wait only for a replay of the
+    path itself (a replay hides no tree), and a listing of its directory shows the page's view
+    meanwhile: a created entry under its own name rather than `<name>.~wp`, a deleted one not
+    back. So a file tree refreshed after a burst of page creates shows them at once, while the
+    guest is still replaying them. A guest process the SDK starts
     waits for the replays of the page changes made before it: `beforeSpawn` in the agent
     backend runs the workspace's `settle()` (the `settle` RPC: the ops sent before it, then
     their replays), and the spawn and its stdin are sent after it. Page changes themselves

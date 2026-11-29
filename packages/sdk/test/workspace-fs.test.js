@@ -42,10 +42,10 @@ function fakeWorkspace() {
   };
 }
 
-function setup(opts, settle, clear) {
+function setup(opts, settle, clear, hooks) {
   const ws = fakeWorkspace();
   const { port1, port2 } = new MessageChannel();
-  const broadcast = serveWorkspace(ws, port2, settle, clear);
+  const broadcast = serveWorkspace(ws, port2, { settle, clear, ...hooks });
   const fs = createWorkspaceFs(port1, opts);
   return { ws, fs, broadcast, close: () => { fs.close(); port2.close(); } };
 }
@@ -105,13 +105,16 @@ test("with a replay consumer, changes resolve at once and settle() waits for the
   try {
     await fs.writeFile("/workspace/new.txt", "x");
     assert.equal(settles, 0, "a write does not wait");
-    let done = false;
-    const s = fs.settle().then(() => (done = true));
+    let done = 0;
+    const s = fs.settle().then(() => done++);
+    // Nothing changed since (a second spawn right after the first): waits for the same one.
+    const s2 = fs.settle().then(() => done++);
     await new Promise((r) => setTimeout(r, 20));
-    assert.equal(done, false, "waits for the replay");
+    assert.equal(done, 0, "waits for the replay");
     assert.equal(settles, 1);
     release();
-    await s;
+    await Promise.all([s, s2]);
+    assert.equal(done, 2);
     assert.equal(await fs.readFile("/workspace/new.txt", "utf8"), "x");
     await fs.settle(); // nothing changed since: no round trip
     assert.equal(settles, 1);
@@ -190,6 +193,23 @@ test("an op on a path being replayed waits for the replay first", async () => {
     await fs.rename("/workspace/free", "/workspace/moved");
     await fs.symlink("target", "/workspace/link");
     assert.deepEqual(asked.slice(-2), [["/workspace/free", "/workspace/moved"], ["/workspace/link"]]);
+  } finally {
+    close();
+  }
+});
+
+test("reads wait only on their own path; a listing shows the page's view of entries being replayed", async () => {
+  const asked = [];
+  const clear = (paths, read) => void asked.push([paths, read]);
+  const pending = (path) => ({ "/workspace/new": "create", "/workspace/both": "create", "/workspace/gone": "delete" })[path];
+  const { ws, fs, close } = setup({}, undefined, clear, { pending, hidden: (p) => p === "/workspace/node_modules" });
+  try {
+    for (const name of ["new.~wp", "both", "both.~wp", "gone", "other.~wp", "node_modules", "plain"]) await ws.write(`/workspace/${name}`, 0, new Uint8Array(1), true, false, 0o644);
+    asked.length = 0;
+    assert.deepEqual((await fs.readdir("/workspace")).map((e) => e.name).sort(), ["both", "new", "other.~wp", "plain"]);
+    await fs.stat("/workspace/plain");
+    await fs.chmod("/workspace/plain", 0o600);
+    assert.deepEqual(asked, [[["/workspace"], true], [["/workspace/plain"], true], [["/workspace/plain"], false]]);
   } finally {
     close();
   }

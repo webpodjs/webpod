@@ -88,6 +88,8 @@ export function createWorkspaceFs(port: MessagePort, options: WorkspaceFsOptions
   const replayed = options.onPageChanges !== undefined;
   /** A change was made since the last `settle()`. */
   let unsettled = false;
+  /** The last settle RPC: a `settle()` with nothing changed since waits for it too. */
+  let settling: Promise<void> = Promise.resolve();
   /** Changes in progress: `settle()` waits for them first. */
   const changes = new Set<Promise<unknown>>();
   const change = <T>(p: Promise<T>): Promise<T> => {
@@ -222,10 +224,15 @@ export function createWorkspaceFs(port: MessagePort, options: WorkspaceFsOptions
     async settle() {
       if (!replayed) return;
       while (changes.size > 0) await Promise.allSettled([...changes]);
-      if (!unsettled || closed) return;
-      unsettled = false;
-      // An FS Worker without the op (older) has nothing to wait for here.
-      await call("settle").catch(() => {});
+      if (unsettled && !closed) {
+        unsettled = false;
+        // An FS Worker without the op (older) has nothing to wait for here.
+        settling = call("settle").then(
+          () => {},
+          () => {},
+        );
+      }
+      await settling;
     },
     close() {
       closed = true;

@@ -5,8 +5,10 @@
 // server: a created file renamed away and linked back, then its temporary name removed (create, and
 // delete of <path>.~wp), a created directory made again or touched (create or modify), a deleted
 // path created and unlinked again (delete). The agent replays in order, so the guest completing one
-// replay means every earlier one is done too (or was skipped: its path had changed since). While pending, a file is away for a moment: page operations on the path, under it or above
-// it wait (`clear`), and a page write that asks to settle is answered after its replay (`settle`).
+// replay means every earlier one is done too (or was skipped: its path had changed since). While
+// pending, a file is away for a moment: page operations on the path, under it or above it wait
+// (`clear`; reads only on the path itself, and a directory listing shows the page's view instead:
+// `pendingType`), and settle (before a guest process starts) waits for the replays (`settle`).
 // The guest's own replay events are not reported to watchers.
 
 /** Pending replays are given up after this long without progress (no agent replaying them). */
@@ -23,9 +25,9 @@ export function related(a, b) {
 }
 
 export class Replays {
-  /** path -> { seq, at, need: alternatives, each the guest events that together complete it, seen } */
+  /** path -> { type, seq, at, need: alternatives, each the guest events that together complete it, seen } */
   #pending = new Map();
-  /** { paths, resolve } (clear) or { upTo, resolve } (settle) */
+  /** { paths, read, resolve } (clear) or { upTo, resolve } (settle) */
   #waiters = [];
   #seq = 0;
   #progress = -Infinity;
@@ -50,7 +52,7 @@ export class Replays {
       if (e.origin === "page") {
         if (replayed && e.type !== "modify") {
           const need = e.type === "delete" ? [["delete"]] : e.dir ? [["create"], ["modify"]] : [["create", "tmp-delete"]];
-          this.#pending.set(e.path, { seq: ++this.#seq, at: now, need, seen: new Set() });
+          this.#pending.set(e.path, { type: e.type, seq: ++this.#seq, at: now, need, seen: new Set() });
         }
         out.push(e);
         continue;
@@ -78,10 +80,22 @@ export class Replays {
     this.#update(this.now());
   }
 
-  /** Resolves once no pending replay is on, under or above one of `paths`; undefined if none is. */
-  clear(paths) {
-    if (!this.#blocks(paths)) return undefined;
-    return new Promise((resolve) => this.#waiters.push({ paths, resolve }));
+  /**
+   * Resolves once no pending replay is on, under or above one of `paths`; undefined if none is.
+   * `read`: only one on the paths themselves counts (a replay moves only its own entry away and
+   * hides no tree: an empty directory is made again, one with entries touched).
+   */
+  clear(paths, read = false) {
+    if (!this.#blocks(paths, read)) return undefined;
+    return new Promise((resolve) => this.#waiters.push({ paths, read, resolve }));
+  }
+
+  /**
+   * "create" or "delete" while the replay of that page change to `path` is pending (its entry may
+   * be under `<path>.~wp`, or back for a moment), else undefined.
+   */
+  pendingType(path) {
+    return this.#pending.get(path)?.type;
   }
 
   /** Resolves once the replays pending now are done (or given up). */
@@ -95,8 +109,8 @@ export class Replays {
     return this.#pending.size > 0 || this.#waiters.length > 0;
   }
 
-  #blocks(paths) {
-    for (const p of this.#pending.keys()) if (paths.some((q) => related(p, q))) return true;
+  #blocks(paths, read) {
+    for (const p of this.#pending.keys()) if (paths.some((q) => (read ? p === q : related(p, q)))) return true;
     return false;
   }
 
@@ -110,7 +124,7 @@ export class Replays {
     const waiting = this.#waiters;
     this.#waiters = [];
     for (const w of waiting) {
-      if (w.paths ? !this.#blocks(w.paths) : first > w.upTo) w.resolve();
+      if (w.paths ? !this.#blocks(w.paths, w.read) : first > w.upTo) w.resolve();
       else this.#waiters.push(w);
     }
   }

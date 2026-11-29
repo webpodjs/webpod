@@ -76,10 +76,10 @@ function settle() {
   return replays.settle();
 }
 
-/** Resolves once nothing on `paths` is being replayed; undefined when nothing is. */
-function clearOf(paths) {
+/** Resolves once nothing on `paths` is being replayed (`read`: replays.js); undefined when nothing is. */
+function clearOf(paths, read) {
   flushEvents();
-  return replays.clear(paths);
+  return replays.clear(paths, read);
 }
 
 async function onInit(m) {
@@ -281,7 +281,7 @@ self.onmessage = async ({ data: m }) => {
         return onAttach(m);
       case "fs-port":
         if (!workspace) throw new Error("fs-port: workspace disabled in init");
-        broadcasts.push(serveWorkspace(workspace, m.port, settle, clearOf, isHidden));
+        broadcasts.push(serveWorkspace(workspace, m.port, { settle, clear: clearOf, pending: (p) => replays.pendingType(p), hidden: isHidden }));
         return;
       case "stats":
         return post({ type: "stats", root: await volumes?.rootStats() });

@@ -87,6 +87,23 @@ test("clear: ops on, under or above a replayed path wait for it", async () => {
   assert.deepEqual(order, ["file", "dir"], "in the order they asked");
 });
 
+test("reads wait only for a replay of the path itself; pendingType", async () => {
+  const { r } = clock();
+  r.record([page("create", "/w/d/f"), page("delete", "/w/g")], true);
+  assert.equal(r.clear(["/w/d"], true), undefined, "a listing of the parent goes on");
+  assert.equal(r.pendingType("/w/d/f"), "create");
+  assert.equal(r.pendingType("/w/g"), "delete");
+  assert.equal(r.pendingType("/w/d"), undefined);
+  let read = false;
+  r.clear(["/w/d/f"], true).then(() => (read = true));
+  assert.notEqual(r.clear(["/w/d"]), undefined, "a change to the parent still waits");
+  r.record([guest("create", "/w/d/f"), guest("delete", "/w/d/f.~wp")], true);
+  await tick();
+  assert.equal(read, true);
+  assert.equal(r.pendingType("/w/d/f"), undefined);
+  assert.equal(r.pendingType("/w/g"), "delete", "a later replay is still pending");
+});
+
 test("settle waits for the replays pending when it was asked, not for later ones", async () => {
   const { r } = clock();
   r.record([page("create", "/w/a")], true);
