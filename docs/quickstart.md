@@ -3,9 +3,24 @@
 A Linux pod in a Vite app: boot it, run commands, show a terminal and a web server running in it.
 Everything runs in the browser tab; the server only serves static files.
 
-## 1. Build the pieces (once)
+## 1. Get the pieces (once)
 
-webpod is not on npm yet: build it from this repository.
+From a release (`docs/deploy.md`, "Release assets"): the engine, the node image and the npm
+packages, all prebuilt for each other.
+
+```sh
+v=0.1.0; base=https://github.com/mirrorange/webpod/releases/download/v$v
+mkdir -p webpod/engine webpod/images/node && cd webpod
+curl -L "$base/webpod-engine-qemu-wasm-$v.tar.zst" | tar --zstd -x -C engine
+curl -L "$base/webpod-image-node-$v.tar.zst" | tar --zstd -x -C images/node
+for p in sdk vite-plugin react fs-worker net-worker; do curl -LO "$base/webpod-$p-$v.tgz"; done
+```
+
+Then, in step 2, install the tarballs (`npm install /path/to/webpod/webpod-*-$v.tgz @xterm/xterm`) and
+use `engine: "/path/to/webpod/engine"`, `images: { node: "/path/to/webpod/images/node" }`. The
+image's boot snapshot makes the first boot warm (a few seconds instead of about 20).
+
+Or build everything from this repository:
 
 ```sh
 git clone https://github.com/mirrorange/webpod && cd webpod

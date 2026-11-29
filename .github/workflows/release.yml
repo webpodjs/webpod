@@ -1,0 +1,93 @@
+name: Release
+# A tag vX.Y.Z builds every asset (scripts/release/build-assets.sh), runs the quick start against
+# them (scripts/release/smoke.sh) and makes a GitHub release. npm publishing is a dry run unless
+# asked for: workflow_dispatch with publish, or the repository variable NPM_PUBLISH=true on tags;
+# it needs the NPM_TOKEN secret.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to build (X.Y.Z or X.Y.Z-rc.N); assets are kept as a workflow artifact"
+        required: true
+      publish:
+        description: "Publish the npm packages (needs the NPM_TOKEN secret)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    # ubuntu-24.04: QEMU 8.2 for the boot snapshots (webpod-build snapshot).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: v
+        name: Version
+        run: |
+          if [ "${{ github.event_name }}" = push ]; then tag="${GITHUB_REF_NAME}"; else tag="v${{ inputs.version }}"; fi
+          version="${tag#v}"
+          echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' || { echo "bad version $version"; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          case "$version" in *-*) echo "prerelease=true" >> "$GITHUB_OUTPUT" ;; *) echo "prerelease=false" >> "$GITHUB_OUTPUT" ;; esac
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown, x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - name: wasm-bindgen-cli (the version in Cargo.lock)
+        run: cargo install wasm-bindgen-cli --locked --version "$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - name: Build tools
+        run: sudo apt-get update && sudo apt-get install -y erofs-utils qemu-system-x86 zstd clang
+      - uses: docker/setup-buildx-action@v3
+      # Exposes ACTIONS_RUNTIME_TOKEN / ACTIONS_CACHE_URL to buildx for the gha cache.
+      - uses: crazy-max/ghaction-github-runtime@v3
+      - name: Build the assets
+        env:
+          BUILDX_CACHE: gha
+        run: scripts/release/build-assets.sh "${{ steps.v.outputs.version }}" dist/release
+      - name: Quick start against the assets
+        run: |
+          npx playwright install --with-deps chromium
+          scripts/release/smoke.sh dist/release
+      - name: Release notes
+        run: node scripts/release/changelog.mjs "${{ steps.v.outputs.tag }}" > dist/release/NOTES.md
+      - name: npm publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          PUBLISH: ${{ inputs.publish == true || (github.event_name == 'push' && vars.NPM_PUBLISH == 'true') }}
+          TAG: ${{ steps.v.outputs.prerelease == 'true' && 'next' || 'latest' }}
+        run: |
+          flags="--access public --tag $TAG"
+          if [ "$PUBLISH" = true ]; then
+            [ -n "$NODE_AUTH_TOKEN" ] || { echo "publishing needs the NPM_TOKEN secret"; exit 1; }
+          else
+            flags="$flags --dry-run"
+          fi
+          # Dependency order (scripts/release/packages.mjs): abi, sdk, the Workers, react, vite-plugin.
+          for p in abi sdk fs-worker net-worker react vite-plugin; do
+            npm publish dist/release/npm/webpod-$p-${{ steps.v.outputs.version }}.tgz $flags
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: webpod-release-${{ steps.v.outputs.version }}
+          path: dist/release/
+      - name: GitHub release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ steps.v.outputs.tag }}" \
+            dist/release/*.tar.zst dist/release/npm/*.tgz dist/release/release.json dist/release/SHA256SUMS \
+            --title "webpod ${{ steps.v.outputs.tag }}" --notes-file dist/release/NOTES.md \
+            $([ "${{ steps.v.outputs.prerelease }}" = true ] && echo --prerelease)

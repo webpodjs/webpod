@@ -1,0 +1,29 @@
+# Making a release
+
+All packages share one version (lockstep): the tag `vX.Y.Z` releases `@webpod/*@X.Y.Z`, the engine,
+the built-in images and their boot snapshots, all built in one run so that the boot snapshots are
+bound to the engine of the same release (`docs/design/snapshot.md` §2).
+
+1. Merge `develop` into `main`, then tag: `git tag v0.1.0 && git push origin v0.1.0` (`-rc.N` for a
+   pre-release: npm dist-tag `next`, GitHub pre-release).
+2. `.github/workflows/release.yml` runs on the tag:
+   - `scripts/release/build-assets.sh <version> dist/release`: engine (Docker), FS/net Worker wasm,
+     `scripts/release/version.mjs` (versions and the packages' references to each other), `npm
+     pack` of every package, the images with `ENGINE=` (boot snapshots with native QEMU 8.2),
+     `release.json` (fails if a boot snapshot is bound to another engine), `SHA256SUMS`;
+   - `scripts/release/smoke.sh dist/release`: `docs/quickstart.md` in a fresh Vite + React app
+     installing the tarballs, built and previewed; headless Chromium boots the node pod from its
+     boot snapshot, runs node and sees the preview;
+   - `scripts/release/changelog.mjs <tag>`: the release notes (`feat`, `fix`, `perf` commit
+     subjects since the previous tag);
+   - npm: `npm publish --dry-run` unless the repository variable `NPM_PUBLISH` is `true` (then it
+     publishes with the `NPM_TOKEN` secret);
+   - a GitHub release with the assets and the notes.
+3. `workflow_dispatch` (version, publish) builds and tests the same without a tag or a GitHub
+   release; the assets are a workflow artifact.
+
+Locally: `scripts/release/build-assets.sh 0.1.0-rc.0 /tmp/assets && scripts/release/smoke.sh
+/tmp/assets` (needs what the workflow installs: Docker, Rust with the wasm32 and musl targets,
+wasm-bindgen-cli, clang, node 22, erofs-utils, qemu-system-x86 8.2, zstd, Playwright's Chromium).
+`STEPS` and `ENGINE_DIST` rerun single steps. `version.mjs` rewrites the packages' `package.json`:
+do not commit that (the repository stays at `0.0.0`).

@@ -1,8 +1,21 @@
 {
   "name": "@webpod/vite-plugin",
   "version": "0.0.0",
-  "license": "Apache-2.0",
   "description": "Vite plugin for webpod: cross-origin isolation headers, engine / Worker / image hosting, and a ready-made bootPod()",
+  "keywords": [
+    "webpod",
+    "vite",
+    "vite-plugin",
+    "cross-origin-isolation"
+  ],
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mirrorange/webpod.git",
+    "directory": "packages/vite-plugin"
+  },
+  "homepage": "https://github.com/mirrorange/webpod/tree/main/packages/vite-plugin#readme",
+  "bugs": "https://github.com/mirrorange/webpod/issues",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -19,6 +32,12 @@
     "dist",
     "client.d.ts"
   ],
+  "engines": {
+    "node": ">=18"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "tsc -p .",
     "test": "node --test test/*.test.js"
