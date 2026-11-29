@@ -1,0 +1,27 @@
+#!/bin/sh
+# busybox udhcpc script for eth0 on the webpod NetStack (webpod-net: gateway and DNS 192.168.127.1,
+# guest 192.168.127.2/24, MTU in option 26). Variables from udhcpc: interface ip mask router dns mtu.
+bb=/.webpod/bin/busybox
+[ -x $bb ] || bb=/bin/busybox
+case "$1" in
+  deconfig)
+    $bb ip addr flush dev "$interface"
+    $bb ip link set "$interface" up
+    ;;
+  bound|renew)
+    [ -n "$mtu" ] && $bb ip link set "$interface" mtu "$mtu"
+    $bb ip addr flush dev "$interface"
+    $bb ip addr add "$ip/${mask:-24}" dev "$interface"
+    if [ -n "$router" ]; then
+      $bb ip route del default 2>/dev/null
+      for r in $router; do $bb ip route add default via "$r" dev "$interface" && break; done
+    fi
+    if [ -n "$dns" ]; then
+      : > /etc/resolv.conf.webpod
+      for d in $dns; do echo "nameserver $d" >> /etc/resolv.conf.webpod; done
+      $bb mv /etc/resolv.conf.webpod /etc/resolv.conf 2>/dev/null || $bb cp /etc/resolv.conf.webpod /etc/resolv.conf
+    fi
+    [ "$1" = bound ] && echo "webpod: $interface $ip/${mask:-24} via ${router:-none} mtu ${mtu:-default}" > /dev/console
+    ;;
+esac
+exit 0
