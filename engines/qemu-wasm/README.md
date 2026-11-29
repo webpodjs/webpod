@@ -216,6 +216,10 @@ iterations from an Alpine EROFS root, 2 runs each):
 | CoreMark (median it/s) | 702 -> 967 (+38 %) | 403 -> 928 (+130 %) | 510 -> 1120 (+120 %) |
 | shell prompt | 4.9-5.2 -> 4.8-5.0 s | 6.2-6.3 -> 5.5-6.2 s | 7.2-7.3 -> 6.8-7.2 s |
 
+Thread-coroutine build (the default, develop bc096f2), one run each, `?regions=0` -> 16: `sh` loop
+Chromium 37.6 -> 25.6 s, Firefox 82.5 -> 43.6 s, WebKit 35.2 -> 26.1 s; CoreMark Chromium 670-804 ->
+1119-1149, Firefox 422-441 -> 1068-1095, WebKit 824-880 -> 1119-1282.
+
 Real devices (earlier prototype without direct branches): the `sh` loop is 35 % faster in
 Safari 27.2 and 34 % in iOS 18.6. Boot to the shell in Chromium builds about 440 regions of 4.9 TBs on
 average (72 % of their `goto_tb` sites branch directly), instantiates 581 modules instead of 1 434 and
