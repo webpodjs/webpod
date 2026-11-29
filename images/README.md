@@ -2,7 +2,7 @@
 
 | Name | Source | Contents |
 |---|---|---|
-| `base` | `alpine:3.20` | busybox, apk, musl |
+| `base` | `alpine:3.24` | busybox, apk, musl (the Alpine of `node` and `python`) |
 | `node` | `node:22-alpine` | Node.js 22 LTS, npm, npx, yarn 1, `pnpm`/`pnpx` via corepack (downloaded on first use) |
 | `python` | `python:3.12-alpine` | Python 3.12, pip, venv |
 
@@ -24,7 +24,9 @@ opaque directories, hard links), adds the webpod conventions and makes the EROFS
 | `/usr/local/share/ca-certificates/` | anchor directory for the pod CA (agent) |
 
 Output per image: `root.erofs` (whole 4 KiB blocks), `root.erofs.wpim` (chunk manifest for lazy
-loading, see `docs/storage.md`), `image.json`, `build.json` (digest, sizes, tool versions).
+loading, see `docs/storage.md`), `root.erofs.wpz` (the same chunks deflate-compressed for
+transport, about a third of the size), `image.json`, `build.json` (digest, sizes, tool versions).
 Builds are reproducible: `SOURCE_DATE_EPOCH` defaults to the image's `created` time and the
-filesystem UUID derives from the config digest. Host `root.erofs` and `root.erofs.wpim` together
-on any static server with Range support and CORS.
+filesystem UUID derives from the config digest. Host `root.erofs`, `root.erofs.wpim` and
+`root.erofs.wpz` together on any static server with Range support and CORS (the FS Worker reads
+the `.wpz` when it is there).

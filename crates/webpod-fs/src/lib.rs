@@ -18,7 +18,7 @@ pub mod snapshot;
 pub mod workspace;
 
 pub use batch::{Request, Segment, plan, plan_with_block_size};
-pub use blk_server::{BlkServer, Completion};
+pub use blk_server::{BlkServer, Completion, EngineMemory};
 pub use chunk::{ChunkSpan, split as split_chunks};
 pub use copy::{CopyStats, copy_device};
 pub use device::{BlockDevice, Geometry};

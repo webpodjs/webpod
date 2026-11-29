@@ -80,7 +80,7 @@ if (process.argv.includes("--pod")) {
   console.log("---- terminal ----\n" + scr.split("\n").slice(-12).join("\n"));
   const agentBytes = await page.evaluate(() => window.__webpod.agentBytes);
   console.log("agent bytes:", agentBytes, "root reads:", JSON.stringify(await page.evaluate(() => window.__root?.stats)));
-  if (!ok || !/switching to the pod root/.test(scr) || !/Alpine/.test(scr) || !/hello\.txt/.test(scr) || agentBytes <= 0) {
+  if (!ok || !/ switch-root$/m.test(scr) || !/Alpine/.test(scr) || !/hello\.txt/.test(scr) || agentBytes <= 0) {
     console.log("FAIL: pod root");
     process.exit(1);
   }
@@ -93,6 +93,17 @@ if (process.argv.includes("--net")) {
   console.log("net frames:", JSON.stringify(await page.evaluate(() => window.__net)));
   if (!ok) {
     console.log("FAIL: net");
+    process.exit(1);
+  }
+}
+if (process.argv.includes("--workspace")) {
+  const ok = await run(
+    "mount | grep 9p; echo from-guest > /workspace/hello.txt && mkdir -p /workspace/d && ln -s ../hello.txt /workspace/d/l && " +
+      "cat /workspace/d/l && ls -la /workspace && dd if=/dev/urandom of=/workspace/big bs=64k count=32 2>/dev/null && " +
+      "md5sum /workspace/big > /tmp/s && md5sum -c /tmp/s && echo ws=$((6*7))", "ws=42", 120);
+  console.log("---- terminal ----\n" + (await screen()).split("\n").slice(-14).join("\n"));
+  if (!ok || !/^from-guest$/m.test(await screen())) {
+    console.log("FAIL: workspace");
     process.exit(1);
   }
 }

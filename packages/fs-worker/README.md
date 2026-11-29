@@ -26,10 +26,12 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
 { type: "init", podId, imageUrl, manifestUrl?, dataSize, dataBackend?: "auto"|"opfs"|"idb"|"memory",
   onConflict?: "fail"|"ephemeral", workspace?: false | { mountPoint?: "/workspace", uid?, gid?, msize? },
   prefetch?: false | url,   // default <imageUrl>.prefetch.json, fetched in the background if present
+  packedUrl?: false | url,  // default <imageUrl>.wpz: the packed image, read instead of the blob if present
   restore?: name, force? }  // restore a snapshot before serving (refused if taken on another image)
 { type: "attach", serial: "webpod-root"|"webpod-data" | id: "webpod-ws", memory, toEngine, fromEngine }
 { type: "fs-port", port: MessagePort }   // transferred; page PodFs RPC (src/rpc.js)
-{ type: "stats" }                        // -> { type: "stats", root: { fetchedBytes, ... } }
+{ type: "stats" }                        // -> { type: "stats", root: { fetchedBytes, transferredBytes,
+                                         //    packed, packFallback?, fetchRequests, cacheHits, memoryHits } }
 { type: "trace" }                        // -> { type: "trace", manifest, chunks }: boot profile
 { type: "snapshot", name, meta? }        // -> { type: "snapshot", info }: data disk + workspace
 { type: "restore", name, force? }        // -> { type: "restored", info }: only before attach
@@ -51,12 +53,14 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
 //          meta: { image, kind?, engine, machine, cpus, ram, devices, kernel, cmdline, ... } }
 { type: "stop" }
 // worker -> host
-{ type: "volumes", devices: [{ serial, sizeBytes, readOnly }, ..., { class: "9p", id, msize }],
+{ type: "volumes", devices: [{ serial, sizeBytes, readOnly, indirect }, ..., { class: "9p", id, msize }],
   ephemeral: { data: ""|"locked"|"memory", workspace: ""|"locked"|"no-opfs" } }
 { type: "ready", serial } | { type: "ready", id } | { type: "stopped" } | { type: "log", level, text } | { type: "error", message }
 ```
 
 Block rings carry `webpod_abi::blk` messages (`docs/abi.md`), the 9p rings raw 9P2000.L messages.
+`indirect: true`: the worker also serves indirect block requests, whose data it reads from and
+writes to the engine memory given in `attach` (`docs/design/blk-indirect.md`).
 The workspace is synced every second and on `stop`; change events are pushed to every page port
 every 30 ms (`origin: "page"` events are what the SDK replays in the guest with `FsNotify`).
 

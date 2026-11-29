@@ -45,10 +45,14 @@ function flushEvents() {
 }
 
 async function onInit(m) {
-  volumes = await BlockVolumes.open(m.podId, m.imageUrl, m.manifestUrl ?? "", m.dataSize, m.dataBackend ?? "auto", m.onConflict ?? "fail");
+  // The packed image (webpod-build writes <image>.wpz) is read instead of the blob when present.
+  const packedUrl = m.packedUrl === false ? null : (m.packedUrl ?? `${m.imageUrl}.wpz`);
+  volumes = await BlockVolumes.open(m.podId, m.imageUrl, m.manifestUrl ?? "", m.dataSize, m.dataBackend ?? "auto", m.onConflict ?? "fail", packedUrl);
+  // indirect: large reads and writes may pass their data by descriptor into the engine memory
+  // (docs/design/blk-indirect.md); the host enables it in the engine's device spec.
   const devices = [
-    { serial: "webpod-root", sizeBytes: volumes.rootSize, readOnly: true },
-    { serial: "webpod-data", sizeBytes: volumes.dataSize, readOnly: false },
+    { serial: "webpod-root", sizeBytes: volumes.rootSize, readOnly: true, indirect: true },
+    { serial: "webpod-data", sizeBytes: volumes.dataSize, readOnly: false, indirect: true },
   ];
   let wsEphemeral = "";
   if (m.workspace !== false) {
@@ -167,6 +171,7 @@ function onAttach(m) {
   } else if (id === "webpod-root" || id === "webpod-data") {
     const tx = new RingProducer(m.memory, m.toEngine);
     volumes.setMaxRead(id, tx.maxMessageLen - COMPLETION_HEADER);
+    volumes.setEngineMemory(m.memory);
     pumps.push(pump(id, m.memory, m.fromEngine, m.toEngine, async (batch) => volumes.handle(id, batch)));
   } else {
     throw new Error(`attach: unknown device ${id}`);

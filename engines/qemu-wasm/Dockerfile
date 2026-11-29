@@ -1,12 +1,12 @@
 # syntax = docker/dockerfile:1.5
 #
 # Builds qemu-system-x86_64 for the browser (emscripten, TCG Wasm JIT, MTTCG) from ktock/qemu-wasm,
-# and packs it with the guest kernel/initramfs. Use./build.sh, which wires the build contexts.
+# and packs it with the guest kernel/initramfs. Use ./build.sh, which wires the build contexts.
 #
 # Build contexts:
-# guest directory with bzImage and initramfs.cpio.gz (from guest/Dockerfile)
-# extra-ca optional directory with *.crt files to trust during the build (TLS-intercepting
-# proxies); empty by default
+#   guest     directory with bzImage and initramfs.cpio.gz (from guest/Dockerfile)
+#   extra-ca  optional directory with *.crt files to trust during the build (TLS-intercepting
+#             proxies); empty by default
 #
 # The dependency stages are derived from ktock/qemu-wasm's Dockerfile (GPL-2.0).
 
@@ -47,14 +47,14 @@ FROM build-base AS zlib
 ARG ZLIB_VERSION
 RUN mkdir /zlib && curl -fLs https://zlib.net/fossils/zlib-$ZLIB_VERSION.tar.gz | tar xzC /zlib --strip-components=1
 WORKDIR /zlib
-RUN emconfigure./configure --prefix=$TARGET --static && make -j"$(nproc)" install
+RUN emconfigure ./configure --prefix=$TARGET --static && make -j"$(nproc)" install
 
 FROM build-base AS libffi
 ARG FFI_VERSION
 RUN git clone https://github.com/libffi/libffi /libffi && cd /libffi && git checkout $FFI_VERSION
 WORKDIR /libffi
 RUN autoreconf -fiv
-RUN emconfigure./configure --host=$CHOST --prefix=$TARGET --enable-static --disable-shared \
+RUN emconfigure ./configure --host=$CHOST --prefix=$TARGET --enable-static --disable-shared \
       --disable-dependency-tracking --disable-builddir --disable-multi-os-directory \
       --disable-raw-api --disable-structs --disable-docs
 RUN emmake make -j"$(nproc)" install SUBDIRS='include'
@@ -84,7 +84,7 @@ FROM build-base AS pixman
 ARG PIXMAN_VERSION
 RUN git clone https://gitlab.freedesktop.org/pixman/pixman /pixman && cd /pixman && git checkout pixman-$PIXMAN_VERSION
 WORKDIR /pixman
-RUN NOCONFIGURE=y./autogen.sh && emconfigure./configure --prefix=$TARGET && emmake make -j"$(nproc)" install
+RUN NOCONFIGURE=y ./autogen.sh && emconfigure ./configure --prefix=$TARGET && emmake make -j"$(nproc)" install
 RUN rm -f $TARGET/lib/libpixman-1.so*
 
 FROM build-base AS qemu
@@ -113,12 +113,10 @@ RUN mkdir /out && cp qemu-system-x86_64 /out/qemu-system-x86_64.js && \
 
 FROM qemu AS pack
 COPY --from=guest vmlinux initramfs.cpio /pack/
-# "kernel": snapshot binding (docs/design/snapshot.md), sha256 of the kernel followed by the initramfs.
 RUN cd / && /emsdk/upstream/emscripten/tools/file_packager.py /out/webpod-guest.data --preload /pack --js-output=/out/webpod-guest-load.js && \
-    kernel=$(cat /pack/vmlinux /pack/initramfs.cpio | sha256sum | cut -d' ' -f1) && \
-    printf '{\n "js": "qemu-system-x86_64.js",\n "wasm": "qemu-system-x86_64.wasm",\n "worker": "qemu-system-x86_64.worker.js",\n "data": "webpod-guest.data",\n "dataLoader": "webpod-guest-load.js",\n "kernel": "%s"\n}\n' "$kernel" > /out/engine-manifest.json && \
+    printf '{\n  "js": "qemu-system-x86_64.js",\n  "wasm": "qemu-system-x86_64.wasm",\n  "worker": "qemu-system-x86_64.worker.js",\n  "data": "webpod-guest.data",\n  "dataLoader": "webpod-guest-load.js",\n  "qemuArgs": "qemu-args.js"\n}\n' > /out/engine-manifest.json && \
     ls -l /out
 
 FROM scratch
 COPY --from=pack /out/ /
-COPY host/engine-worker.js /
+COPY host/engine-worker.js host/qemu-args.js /

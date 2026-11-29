@@ -78,7 +78,7 @@ Rust). Dropping it leaves it in the ring and the next pop returns it again; the 
 space is the one that reports whether the producer must be notified, so no wake-up is lost.
 
 In Rust: `Ring::init` / `Ring::attach`, `Producer::try_push` / `try_reserve` + `Grant::commit`
-(zero-copy), `Consumer::try_pop` (`Result<Option<Message>>`) + `Message::release`, and `prepare_wait` on both halves. The
+(zero-copy), `Consumer::try_pop` (`Result<Option<Message>>`) + `Message::release`, and `prepare_wait` on both halves, which returns `Some(v)`: the word value to sleep on (read after setting the waiting flag), or `None` when the caller should retry instead of sleeping. The
 functions return whether a notify is needed; the caller performs it (the crate is `no_std` and
 does not assume a threading model).
 
@@ -120,7 +120,8 @@ Completion (host -> engine): 12-byte header, then data.
 | 12 | data | |
 
 A request's data must fit one message (`capacity / 2 - 4 - 24`); with the default 1 MiB ring the
-engine uses `max_transfer = 256 KiB`. The host validates every header (unknown `op` -> UNSUPP;
+engine uses `max_transfer = 256 KiB`. Extension (opt-in; host side implemented, engine pending): data by
+descriptor into guest RAM for large IN/OUT, `docs/design/blk-indirect.md`. The host validates every header (unknown `op` -> UNSUPP;
 misaligned, out-of-range or oversized `len` -> IOERR) and never panics. The codec lives in
 `webpod_abi::blk`.
 

@@ -672,6 +672,8 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
 
     let ram_m = crate::build::write_manifest(&ram, o.chunk_size)?;
     let data_m = crate::build::write_manifest(&data, o.chunk_size)?;
+    let ram_z = crate::build::write_pack(&ram, &ram_m)?;
+    let data_z = crate::build::write_pack(&data, &data_m)?;
     let root_m =
         Manifest::decode(&fs::read(o.image.join("root.erofs.wpim")).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
@@ -692,8 +694,8 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
         "boot": boot_msg,
         "layout": layout,
         "native": qemu_version(&o.qemu),
-        "ram": { "file": "ram.img", "manifest": ram_m.id(), "size": ram_m.image_size(), "nonZeroBytes": nonzero, "uniqueBytes": ram_m.unique_bytes() },
-        "data": { "file": "data.img", "manifest": data_m.id(), "size": data_m.image_size(), "uniqueBytes": data_m.unique_bytes() },
+        "ram": { "file": "ram.img", "manifest": ram_m.id(), "size": ram_m.image_size(), "nonZeroBytes": nonzero, "uniqueBytes": ram_m.unique_bytes(), "packed": "ram.img.wpz", "packedBytes": ram_z },
+        "data": { "file": "data.img", "manifest": data_m.id(), "size": data_m.image_size(), "uniqueBytes": data_m.unique_bytes(), "packed": "data.img.wpz", "packedBytes": data_z },
         "devstate": { "file": "devstate.bin", "sha256": hex(&Sha256::digest(&dev_bytes)), "size": dev_bytes.len() },
         "timing": { "agentReadyMs": timing["agentReadyMs"], "bootMs": timing["bootMs"], "nativeResumeCheckMs": resume_ms },
     });

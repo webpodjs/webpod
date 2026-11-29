@@ -161,10 +161,11 @@ the host's firmware.
 1. FS Worker `fetch-boot-snapshot { url, name }` imports it into the pod's snapshot store
    (`SnapshotStore.importBoot`, `webpod_fs::snapshot::import_volume`): it fetches `boot.json`
    and the two manifests, downloads only the distinct non-zero chunks the store lacks over HTTP
-   Range (consecutive chunks coalesced into requests of up to 4 MiB), verifies each chunk against
-   its manifest hash and the device state against `boot.json`'s sha256, and records the binding
-   as the snapshot's metadata (`kind: "boot"`). A second import downloads only `boot.json`, the
-   manifests and the device state.
+   Range (consecutive chunks coalesced into requests of up to 4 MiB; from the packed files
+   `ram.img.wpz` / `data.img.wpz` when `boot.json` lists them, `docs/storage.md`), verifies
+   each chunk against its manifest hash and the device state against `boot.json`'s sha256, and
+   records the binding as the snapshot's metadata (`kind: "boot"`). A second import downloads
+   only `boot.json`, the manifests and the device state.
 2. `memory-snapshot-check` against the engine's actual binding; any mismatch -> cold boot.
 3. FS Worker `restore { name }` (or `init.restore`) before the engine attaches: the data disk
    gets the snapshot's ext4 (the pod's data disk must be at least as large).
@@ -179,7 +180,7 @@ Measured with the base image's boot snapshot served locally (fs-worker e2e, `BOO
 
 | | Chromium | Firefox | WebKit (IDB) |
 |---|---|---|---|
-| import, 31.7 MiB downloaded | 1.1 s | 2.6 s | 1.1 s |
+| import, packed: 6.6 MiB downloaded (31.7 MiB raw) | 0.99 s | 2.4 s | 0.83 s |
 | data disk restore (worker start + 256 MiB disk) | 0.60 s | 0.45 s | 0.14 s |
 | RAM fill (256 MiB, 25.6 MB non-zero) | 0.46 s | 0.54 s | 0.43 s |
 
