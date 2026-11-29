@@ -2,12 +2,17 @@
 // page becomes cross-origin isolated. Served standalone as dist/coi-serviceworker.js.
 (() => {
   const sw = self as unknown as ServiceWorkerGlobalScope;
-  const coep = new URL(sw.location.href).searchParams.get("coep") === "credentialless" ? "credentialless" : "require-corp";
+  const params = new URL(sw.location.href).searchParams;
+  const coep = params.get("coep") === "credentialless" ? "credentialless" : "require-corp";
+  // `?preview`: also serve pod previews (one service worker per scope). Loaded first so its fetch
+  // listener sees preview requests before this one.
+  if (params.has("preview")) importScripts(new URL("./preview-serviceworker.js", sw.location.href).href);
 
   sw.addEventListener("install", () => void sw.skipWaiting());
   sw.addEventListener("activate", (event) => event.waitUntil(sw.clients.claim()));
 
   sw.addEventListener("fetch", (event) => {
+    if ((event as FetchEvent & { webpodHandled?: boolean }).webpodHandled) return;
     const request = event.request;
     if (request.cache === "only-if-cached" && request.mode !== "same-origin") return;
     const forwarded = coep === "credentialless" && request.mode === "no-cors" ? new Request(request, { credentials: "omit" }) : request;

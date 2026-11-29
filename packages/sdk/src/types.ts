@@ -121,6 +121,8 @@ export interface BackendProcess extends Omit<PodProcess, "stdin"> {
  */
 export interface PodBackend {
   readonly fs: PodFs;
+  /** Inbound networking (previews, pod.fetch, pod.net.connect): hands MessagePorts to the net Worker. */
+  readonly net?: import("./net/protocol.js").NetPortSink;
   spawn(request: BackendSpawnRequest): BackendProcess;
   dispose(): Promise<void>;
 }

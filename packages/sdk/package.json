@@ -8,10 +8,11 @@
   "exports": {
     ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
     "./testing": { "types": "./dist/testing/index.d.ts", "default": "./dist/testing/index.js" },
-    "./coi-serviceworker.js": "./dist/coi-serviceworker.js"
+    "./coi-serviceworker.js": "./dist/coi-serviceworker.js",
+    "./preview-serviceworker.js": "./dist/preview-serviceworker.js"
   },
   "files": ["dist"],
-  "sideEffects": ["./dist/coi-serviceworker.js"],
+  "sideEffects": ["./dist/coi-serviceworker.js", "./dist/preview-serviceworker.js"],
   "scripts": {
     "build": "tsc -p .",
     "test": "node --test test/*.test.js"

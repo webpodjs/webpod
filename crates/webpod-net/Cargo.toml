@@ -34,6 +34,7 @@ web-sys = { version = "0.3", features = [
     "Event",
     "Headers",
     "MessageEvent",
+    "MessagePort",
     "ReadableStream",
     "ReadableStreamDefaultController",
     "ReadableStreamDefaultReader",

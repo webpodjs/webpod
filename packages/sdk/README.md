@@ -16,7 +16,8 @@ dependencies, loadable directly with `<script type="module">`:
 |---|---|
 | `packages/sdk/dist/index.js` | Main entry (`@webpod/sdk`) |
 | `packages/sdk/dist/testing/index.js` | `createMemoryBackend()` (`@webpod/sdk/testing`) |
-| `packages/sdk/dist/coi-serviceworker.js` | Classic service worker for mode `coi-sw`; serve it from the page's origin |
+| `packages/sdk/dist/coi-serviceworker.js` | Classic service worker for mode `coi-sw`; serve it from the page's origin (`?preview` also loads the preview worker) |
+| `packages/sdk/dist/preview-serviceworker.js` | Classic service worker serving `pod.net.expose()` previews; serve it next to the page (or load it from `coi-serviceworker.js?preview`) |
 
 ```html
 <script type="module">
@@ -56,6 +57,27 @@ Isolation: `isolation: "auto"` (default) picks `iso` when `crossOriginIsolated` 
 (`cpus > 1` requires `iso`); `"require"` fails without isolation. For hosts that cannot send
 COOP/COEP, call `ensureCrossOriginIsolation({ serviceWorkerUrl: "/coi-serviceworker.js" })` before
 booting: it registers the worker, reloads once, and resolves `{ isolated, via | reason }`.
+
+## Inbound networking (previews, `pod.fetch`, `pod.net.connect`)
+
+Needs a backend with `net` (a `NetPortSink` that hands MessagePorts to the net Worker, where
+webpod-net's `InboundBridge` serves them).
+
+```ts
+const url = await pod.net.expose(5173); // https://app.example/__webpod/<pod.id>/5173/
+iframe.src = url; // served by the preview service worker
+const r = await pod.fetch("http://localhost:8000/api", { method: "POST", body: "{}" });
+const sock = await pod.net.connect(6379); // { readable, writable, abort() }; ECONNREFUSED if closed
+```
+
+Preview worker behaviour: absolute-path subresources and links of a preview document are routed to
+the same pod/port (by client id, then Referer); `Location` headers pointing at the guest are
+rewritten; requests ask the guest for identity encoding (synthetic responses are not decoded);
+`Set-Cookie` cannot be set on synthetic responses and is dropped; responses carry
+`Cross-Origin-Embedder-Policy` (`?coep=require-corp|credentialless|none`) so they load inside
+isolated pages. When the page that owns the pod is gone, previews answer 503 `Pod not running`.
+Only one service worker can control a scope: with `coi-sw`, register
+`coi-serviceworker.js?preview` instead of two workers.
 
 ## Agent backend
 
