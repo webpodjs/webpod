@@ -8,6 +8,11 @@ import { RingConsumer, RingProducer, initRing, waitReadable, waitWritable } from
 const post = (m) => parentPort.postMessage(m);
 let agentProc;
 let stopped = false;
+let memory;
+let ram;
+let status = "running";
+const engineFs = new Map();
+const RAM_SIZE = 1 << 20;
 
 async function pump(consumer, onMessage) {
   while (!stopped) {
@@ -41,14 +46,19 @@ parentPort.on("message", async (msg) => {
       off += 256 + d.capacity;
       return { ...d, toEngine, fromEngine };
     });
-    const memory = new SharedArrayBuffer(off);
+    // "Guest RAM" after the rings; a fresh boot writes a recognisable pattern into it.
+    ram = { id: "pc.ram", offset: off, size: RAM_SIZE };
+    off += RAM_SIZE;
+    memory = new SharedArrayBuffer(off);
+    if (!msg.incoming) new Uint8Array(memory, ram.offset, 4096).fill(0x5a);
+    status = msg.incoming ? "inmigrate" : "running";
     for (const d of layout) {
       initRing(memory, d.toEngine, d.capacity);
       initRing(memory, d.fromEngine, d.capacity);
     }
     const skip = new Set(workerData?.skipClasses ?? []);
     const skipped = layout.filter((d) => skip.has(d.class)).map((d) => d.slot);
-    post({ type: "channels", memory, skipped, devices: layout.filter((d) => !skip.has(d.class)).map(({ slot, class: cls, id, toEngine, fromEngine, capacity }) => ({ slot, class: cls, id, toEngine, fromEngine, capacity })) });
+    post({ type: "channels", memory, skipped, ram: [ram], devices: layout.filter((d) => !skip.has(d.class)).map(({ slot, class: cls, id, toEngine, fromEngine, capacity }) => ({ slot, class: cls, id, toEngine, fromEngine, capacity })) });
     for (const d of layout) {
       if (skip.has(d.class)) continue;
       const rx = new RingConsumer(memory, d.toEngine);
@@ -56,6 +66,8 @@ parentPort.on("message", async (msg) => {
       if (d.class === "console") {
         await push(tx, new TextEncoder().encode("mock engine booted\r\nwebpod: init ready after 0.01s\r\n"));
         pump(rx, (m) => push(tx, m));
+      } else if (d.class === "qmp") {
+        serveQmp(rx, tx);
       } else if (d.class === "agent") {
         if (d.name !== "org.webpod.agent") return post({ type: "error", message: "bad agent port name" });
         agentProc = spawn(workerData.agentBin, ["--stdio"], { stdio: ["pipe", "pipe", "inherit"] });
@@ -99,9 +111,85 @@ parentPort.on("message", async (msg) => {
       }
     }
     post({ type: "started" });
+  } else if (msg.type === "fs") {
+    try {
+      if (msg.op === "read") {
+        const data = engineFs.get(msg.path);
+        if (!data) throw new Error(`ENOENT ${msg.path}`);
+        post({ type: "fs-result", id: msg.id, data: data.slice() });
+      } else if (msg.op === "write") {
+        engineFs.set(msg.path, new Uint8Array(msg.data));
+        post({ type: "fs-result", id: msg.id });
+      } else {
+        engineFs.delete(msg.path);
+        post({ type: "fs-result", id: msg.id });
+      }
+    } catch (e) {
+      post({ type: "fs-result", id: msg.id, error: e.message });
+    }
   } else if (msg.type === "stop") {
     stopped = true;
     agentProc?.kill();
     post({ type: "exit", code: 0 });
   }
 });
+
+// Minimal QMP: greeting, capabilities, stop/cont, x-ignore-shared migrate to/from the engine FS.
+function serveQmp(rx, tx) {
+  const enc = new TextEncoder();
+  const reply = (o) => push(tx, enc.encode(JSON.stringify(o) + "\r\n"));
+  reply({ QMP: { version: { qemu: { major: 8, minor: 2 } }, capabilities: [] } });
+  let buf = "";
+  pump(rx, async (m) => {
+    buf += new TextDecoder().decode(m);
+    let nl;
+    while ((nl = buf.indexOf("\n")) >= 0) {
+      const cmd = JSON.parse(buf.slice(0, nl));
+      buf = buf.slice(nl + 1);
+      const ok = (ret = {}) => reply({ return: ret, id: cmd.id });
+      const path = String(cmd.arguments?.uri ?? "").replace(/^file:/, "");
+      switch (cmd.execute) {
+        case "qmp_capabilities":
+        case "migrate-set-capabilities":
+          await ok();
+          break;
+        case "stop":
+          status = "paused";
+          await ok();
+          break;
+        case "cont":
+          status = "running";
+          await ok();
+          break;
+        case "query-status":
+          await ok({ status, running: status === "running" });
+          break;
+        case "migrate":
+          if (status !== "paused") await reply({ error: { class: "GenericError", desc: "not stopped" }, id: cmd.id });
+          else {
+            engineFs.set(path, enc.encode("DEVSTATE:" + workerData?.devtag));
+            status = "postmigrate";
+            await ok();
+          }
+          break;
+        case "query-migrate":
+          await ok({ status: "completed" });
+          break;
+        case "migrate-incoming": {
+          const state = new TextDecoder().decode(engineFs.get(path) ?? new Uint8Array());
+          const filled = new Uint8Array(memory, ram.offset, 4096).every((b) => b === 0x5a);
+          if (!state.startsWith("DEVSTATE:") || !filled) {
+            await reply({ error: { class: "GenericError", desc: `bad incoming state=${state} ramFilled=${filled}` }, id: cmd.id });
+          } else {
+            status = "paused";
+            post({ type: "log", level: "info", text: `mock engine: restored ${state}` });
+            await ok();
+          }
+          break;
+        }
+        default:
+          await reply({ error: { class: "CommandNotFound", desc: cmd.execute }, id: cmd.id });
+      }
+    }
+  });
+}

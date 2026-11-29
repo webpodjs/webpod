@@ -36,6 +36,11 @@ export interface AgentBackendOptions {
    * TLS interception is trusted by curl, node, pip, git, java, ... in the guest.
    */
   caCertificate?: string;
+  /**
+   * Take over a running agent (after a memory snapshot restore): the stream may start mid-frame, so
+   * it is scanned for the agent's hello, which is requested with Resume until it arrives.
+   */
+  resume?: boolean;
   /** Milliseconds to wait for the agent's hello. Default 30000. */
   helloTimeoutMs?: number;
 }
@@ -321,12 +326,34 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
     if (msg.type === "exited" || msg.type === "spawnFailed") procs.delete(msg.id);
   };
 
+  // Resume: skip whatever precedes the agent's hello frame ([len][0x81][version u16][len]"webpod-agent").
+  let syncing = options.resume === true;
+  let pendingBytes = new Uint8Array(0);
+  const HELLO_NAME = new TextEncoder().encode("webpod-agent");
+  const findHello = (buf: Uint8Array): number => {
+    outer: for (let p = 11; p + HELLO_NAME.length <= buf.length; p++) {
+      for (let i = 0; i < HELLO_NAME.length; i++) if (buf[p + i] !== HELLO_NAME[i]) continue outer;
+      if (buf[p - 7] === 0x81) return p - 11;
+    }
+    return -1;
+  };
   void (async () => {
     try {
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
-        decoder.push(value);
+        if (syncing) {
+          const merged = new Uint8Array(pendingBytes.length + value.length);
+          merged.set(pendingBytes);
+          merged.set(value, pendingBytes.length);
+          const start = findHello(merged);
+          if (start < 0) {
+            pendingBytes = merged.slice(-64 * 1024);
+            continue;
+          }
+          syncing = false;
+          decoder.push(merged.subarray(start));
+        } else decoder.push(value);
         for (let body = decoder.next(); body; body = decoder.next()) dispatch(decodeGuestMsg(body));
       }
       shutdown(new WebPodError("DISPOSED", "agent connection closed"));
@@ -335,6 +362,13 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
     }
   })();
 
+  let resumeTimer: ReturnType<typeof setInterval> | undefined;
+  if (options.resume) {
+    const ask = () => void send({ type: "resume" }).catch(() => {});
+    ask();
+    resumeTimer = setInterval(ask, 1000);
+    void hello.promise.finally(() => clearInterval(resumeTimer)).catch(() => {});
+  }
   const timeoutMs = options.helloTimeoutMs ?? 30000;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const agent = await Promise.race([
@@ -342,7 +376,10 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
     new Promise<never>((_, reject) => {
       timer = setTimeout(() => reject(new WebPodError("ENGINE_UNAVAILABLE", "guest agent did not say hello")), timeoutMs);
     }),
-  ]).finally(() => clearTimeout(timer));
+  ]).finally(() => {
+    clearTimeout(timer);
+    clearInterval(resumeTimer);
+  });
   await send({ type: "hello", version: PROTOCOL_VERSION });
 
   const agentFs = new AgentFs({
@@ -387,10 +424,15 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
   }
 
   const EVENT_KINDS = { create: 1, modify: 2, delete: 3, overflow: 4 } as const;
-  const op = (build: (req: number) => HostMsg): Promise<void> => {
+  // Freeze/Thaw/Reseed/Mount answer quickly; an agent that does not know the message never does.
+  const op = (build: (req: number) => HostMsg, timeoutMs = 30000): Promise<void> => {
     const req = nextReq++;
     const pending = new Deferred<void>();
     opRequests.set(req, pending);
+    const timer = setTimeout(() => {
+      if (opRequests.delete(req)) pending.reject(new WebPodError("EIO", `agent did not answer ${build(req).type} (outdated agent?)`));
+    }, timeoutMs);
+    void pending.promise.finally(() => clearTimeout(timer)).catch(() => {});
     send(build(req)).catch((e) => {
       opRequests.delete(req);
       pending.reject(e);

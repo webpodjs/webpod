@@ -1,0 +1,10 @@
+import { chromium } from "playwright";
+const ctx = await chromium.launchPersistentContext("/tmp/pw-pb", { headless: true });
+const page = ctx.pages()[0] ?? (await ctx.newPage());
+const lines = [];
+page.on("console", (m) => lines.push(m.type() + " " + m.text()));
+await page.goto("http://localhost:4173/pod-boot/index.html?pod=pb" + Date.now());
+const r = await page.evaluate(() => window.__podBoot);
+console.log(JSON.stringify({ ok: r.ok, error: r.error, timings: r.timings, log: r.log, console: r.console }).slice(0, 3000));
+console.log(lines.slice(0, 30).join("\n").slice(0, 3000));
+await ctx.close();

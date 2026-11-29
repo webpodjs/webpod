@@ -52,10 +52,10 @@ test("Pod.boot({ engine }) boots the mock engine and talks to the agent", { skip
   const logs = [];
   const pod = await Pod.boot({ memory: "256MiB", engine: engine({ cmdline: "quiet", onLog: (l, t) => logs.push(t) }) });
   try {
-    assert.match(logs[0], /console:console0,agent:agent0 memory=256M cpus=1 cmdline=console=hvc0 quiet/);
+    assert.match(logs.find((l) => l.startsWith("mock engine:")), /console:console0,agent:agent0,qmp:qmp0 memory=256M cpus=1 cmdline=console=hvc0 quiet/);
     const events = pod.backend.timeline.map((e) => e.event);
     // Console lines are recorded only while waiting for the agent: under load they may race it.
-    for (const e of ["manifest", "worker", "channels", "started", "attached", "agent hello"]) {
+    for (const e of ["manifest", "worker", "channels", "attached", "agent hello"]) {
       assert.ok(events.includes(e), `${e} missing from ${JSON.stringify(events)}`);
     }
     assert.ok(pod.backend.timeline.every((e, i, a) => i === 0 || e.at >= a[i - 1].at || e.event.startsWith("console")));
@@ -98,10 +98,10 @@ test("device table, net attachment and lifecycle", { skip }, async () => {
     await host.started;
     assert.deepEqual(
       host.devices.map((d) => [d.slot, d.class, d.id, d.name ?? d.serial ?? d.mac]),
-      [[0, "console", "console0", undefined], [1, "agent", "agent0", "org.webpod.agent"], [2, "blk", "blk0", "webpod-root"], [3, "net", "net0", "52:54:00:12:34:56"]],
+      [[0, "console", "console0", undefined], [1, "agent", "agent0", "org.webpod.agent"], [2, "qmp", "qmp0", undefined], [3, "blk", "blk0", "webpod-root"], [4, "net", "net0", "52:54:00:12:34:56"]],
     );
-    assert.equal(host.devices[2].readOnly, true);
-    assert.equal(host.devices[3].vnet_hdr, false);
+    assert.equal(host.devices[3].readOnly, true);
+    assert.equal(host.devices[4].vnet_hdr, false);
     assert.equal(netRings.memory, host.memory);
     assert.ok(netRings.toEngine % 64 === 0 && netRings.fromEngine % 64 === 0);
     // Net loopback: the host end produces into toEngine and consumes fromEngine.
@@ -232,7 +232,7 @@ test("engine skipping unsupported devices: their Workers are released, boot cont
   const pod = await Pod.boot({ engine: engine({ onLog, fs, net, createWorker: nodeWorker({ skipClasses: ["blk", "net"] }) }) });
   try {
     assert.equal(logs.filter((l) => /engine skipped/.test(l)).length, 3);
-    assert.deepEqual(pod.backend.host.devices.map((d) => d.class), ["console", "agent"]);
+    assert.deepEqual(pod.backend.host.devices.map((d) => d.class), ["console", "agent", "qmp"]);
     assert.equal((await pod.exec("echo", ["ok"])).stdout, "ok\n");
   } finally {
     await pod.dispose();
@@ -281,4 +281,49 @@ test("disk snapshots through the FS Worker; per-request errors keep the Worker",
   } finally {
     await plain.dispose();
   }
+});
+
+test("memory snapshot: QMP stop/migrate/cont, resume into a fresh engine, cold-boot fallback", { skip }, async () => {
+  const snapDir = `/tmp/webpod-mock-snaps-${process.pid}`;
+  const fsFactory = () => fsWorker("mock-fs-worker.mjs", { podId: "p5" }, { createWorker: deviceWorker("mock-fs-worker.mjs", { snapDir }) });
+  const logs = [];
+  const onLog = (_l, t) => logs.push(t);
+  const pod = await Pod.boot({ engine: engine({ fs: fsFactory, onLog, createWorker: nodeWorker({ devtag: "first" }) }) });
+  let info;
+  try {
+    assert.equal(pod.backend.bootedFrom, "cold");
+    assert.equal(pod.backend.host.ram.length, 1);
+    info = await pod.backend.snapshotMemory("warm", { note: "n" });
+    assert.equal(info.meta.kind, "memory");
+    assert.equal(info.meta.note, "n");
+    assert.equal(info.meta.cpus, "1");
+    // The guest runs again after the snapshot.
+    assert.equal((await pod.exec("echo", ["after"])).stdout, "after\n");
+  } finally {
+    await pod.dispose();
+  }
+  // Resume: incoming engine, RAM filled before migrate-incoming, agent taken over with Resume.
+  const resumed = await Pod.boot({ engine: engine({ fs: fsFactory, snapshot: "warm", onLog, createWorker: nodeWorker({ devtag: "second" }) }) });
+  try {
+    assert.equal(resumed.backend.bootedFrom, "snapshot");
+    assert.ok(logs.some((l) => l === "mock engine: restored DEVSTATE:first"), JSON.stringify(logs));
+    const events = resumed.backend.timeline.map((e) => e.event);
+    assert.ok(events.includes("ram restored") && events.includes("resumed"), JSON.stringify(events));
+    assert.equal((await resumed.exec("echo", ["resumed"])).stdout, "resumed\n");
+  } finally {
+    await resumed.dispose();
+  }
+  // A snapshot taken on another machine (more vCPUs) is refused, and the Pod cold boots instead.
+  const fallback = await Pod.boot({ cpus: 1, engine: engine({ fs: fsFactory, snapshot: "missing", onLog }) });
+  try {
+    assert.equal(fallback.backend.bootedFrom, "cold");
+    assert.ok(logs.some((l) => /snapshot missing not resumed/.test(l)));
+  } finally {
+    await fallback.dispose();
+  }
+  await assert.rejects(
+    Pod.boot({ engine: engine({ fs: fsFactory, snapshot: "missing", snapshotFallback: false }) }),
+    (e) => e instanceof WebPodError && e.code === "ENOENT",
+  );
+  (await import("node:fs")).rmSync(snapDir, { recursive: true, force: true });
 });

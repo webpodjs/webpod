@@ -1,0 +1,10 @@
+import { chromium } from "playwright";
+const b = await chromium.launch();
+const page = await b.newPage();
+const lines = [];
+page.on("console", (m) => lines.push(m.type() + " " + m.text()));
+await page.goto("http://localhost:4173/engine-boot/index.html?manifest=" + encodeURIComponent(process.argv[2]));
+const r = await Promise.race([page.evaluate(() => window.__engineBoot), new Promise((res) => setTimeout(() => res({ timeout: true }), 120000))]);
+console.log(JSON.stringify({ ok: r.ok, error: r.error, timings: r.timings, timeline: r.timeline }).slice(0, 2000));
+console.log(lines.slice(0, 30).join("\n").slice(0, 3000));
+await b.close();
