@@ -1189,6 +1189,7 @@ dependencies = [
  "crc32fast",
  "js-sys",
  "sha2",
+ "tar",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",

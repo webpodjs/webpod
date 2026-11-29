@@ -14,6 +14,7 @@ mod error;
 pub mod image;
 mod memory;
 pub mod p9;
+pub mod snapshot;
 pub mod workspace;
 
 pub use batch::{Request, Segment, plan, plan_with_block_size};
