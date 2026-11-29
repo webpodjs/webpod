@@ -3,6 +3,7 @@
 
 #[cfg(feature = "bindings")]
 pub mod bindings;
+mod blob_store;
 mod chunk_cache;
 mod fetch;
 mod idb;
@@ -13,6 +14,7 @@ mod storage;
 mod volume;
 mod workspace;
 
+pub use blob_store::{BlobReader, OpfsBlobStore, OpfsWriter};
 pub use chunk_cache::OpfsChunkCache;
 pub use fetch::{HttpRangeFetcher, fetch_bytes};
 pub use idb::IdbBlockDevice;

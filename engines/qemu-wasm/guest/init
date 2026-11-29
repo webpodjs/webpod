@@ -1,33 +1,63 @@
 #!/bin/sh
-# webpod minimal init: mount the basics, expose virtio-serial ports by name, start the agent and
-# run a shell on the console (virtio-console hvc0).
+# webpod initramfs /init.
+#
+# With a root disk (virtio-blk serial webpod-root, EROFS) it builds the pod root as in
+# docs/storage.md and switches to it:
+#   lower  = webpod-root (EROFS, read-only)
+#   /data  = webpod-data (ext4; formatted on first boot), else a tmpfs (nothing persists)
+#   root   = overlay(lower, /data/upper, /data/work)
+#   /.webpod = tmpfs with bin/webpod-agent, bin/busybox and init (PID 1 in the new root)
+# Without a root disk it stays in the initramfs (development and engine tests).
 export PATH=/sbin:/bin:/usr/sbin:/usr/bin HOME=/root TERM=xterm-256color
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
-mkdir -p /dev/pts /dev/shm
-mount -t devpts devpts /dev/pts
-mount -t tmpfs tmpfs /tmp
-mount -t tmpfs tmpfs /run
-hostname -F /etc/hostname
-ip link set lo up 2>/dev/null
 
-# No udev: create /dev/virtio-ports/<name> like its rules do.
-mkdir -p /dev/virtio-ports
-for port in /sys/class/virtio-ports/*; do
-  [ -r "$port/name" ] || continue
-  name=$(cat "$port/name")
-  [ -n "$name" ] && ln -sf "/dev/${port##*/}" "/dev/virtio-ports/$name"
-done
+log() { echo "webpod: $*"; }
 
-if [ -x /sbin/webpod-agent ] && [ -e /dev/virtio-ports/org.webpod.agent ]; then
-  (while true; do /sbin/webpod-agent; sleep 1; done) </dev/null >/dev/null 2>&1 &
+# Finds a virtio-blk disk by serial (there is no udev, so no /dev/disk/by-id).
+disk_by_serial() {
+  for b in /sys/block/vd*; do
+    [ -r "$b/serial" ] || continue
+    [ "$(cat "$b/serial")" = "$1" ] && { echo "/dev/${b##*/}"; return 0; }
+  done
+  return 1
+}
+
+boot_pod() {
+  root_dev=$(disk_by_serial webpod-root) || return 1
+  mkdir -p /lower /data /newroot
+  mount -t erofs -o ro "$root_dev" /lower || { log "cannot mount $root_dev (EROFS)"; return 1; }
+  if data_dev=$(disk_by_serial webpod-data); then
+    if ! mount -t ext4 -o noatime,discard "$data_dev" /data 2>/dev/null; then
+      log "formatting $data_dev"
+      mke2fs -q -t ext4 -E nodiscard,lazy_itable_init=1,lazy_journal_init=1 "$data_dev" &&
+        mount -t ext4 -o noatime,discard "$data_dev" /data || { log "cannot use $data_dev"; return 1; }
+    fi
+  else
+    log "no webpod-data disk: changes will not persist"
+    mount -t tmpfs -o mode=755 tmpfs /data
+  fi
+  mkdir -p /data/upper /data/work
+  mount -t overlay overlay -o lowerdir=/lower,upperdir=/data/upper,workdir=/data/work /newroot ||
+    { log "overlay mount failed"; return 1; }
+  [ -d /newroot/.webpod ] || mkdir /newroot/.webpod
+  mount -t tmpfs -o mode=755 tmpfs /newroot/.webpod
+  mkdir -p /newroot/.webpod/bin /newroot/data
+  cp /bin/busybox /newroot/.webpod/bin/busybox
+  [ -x /sbin/webpod-agent ] && cp /sbin/webpod-agent /newroot/.webpod/bin/webpod-agent
+  cp /etc/webpod-pod-init /newroot/.webpod/init
+  chmod 755 /newroot/.webpod/init
+  mount --bind /data /newroot/data
+  mount --move /dev /newroot/dev
+  umount /sys /proc
+  log "switching to the pod root"
+  exec switch_root /newroot /.webpod/init
+}
+
+# virtio-blk is built in and probes synchronously before /init runs.
+if disk_by_serial webpod-root >/dev/null; then
+  boot_pod
+  log "pod root failed, staying in the initramfs"
 fi
-
-up=$(cut -d' ' -f1 /proc/uptime)
-echo "webpod: init ready after ${up}s"
-cd /root
-while true; do
-  setsid cttyhack /bin/sh -l
-  echo "webpod: shell exited, restarting"
-done
+exec /bin/sh /etc/webpod-pod-init

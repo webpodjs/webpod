@@ -17,6 +17,7 @@ bindings = []
 [dependencies]
 crc32fast = { version = "1", default-features = false }
 sha2 = { version = "0.10", default-features = false }
+tar = { version = "0.4", default-features = false }
 webpod-abi.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
@@ -25,7 +26,10 @@ wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3", features = [
     "DomException",
+    "Blob",
     "DomStringList",
+    "File",
+    "FileReaderSync",
     "FileSystemDirectoryHandle",
     "FileSystemFileHandle",
     "FileSystemGetDirectoryOptions",

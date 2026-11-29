@@ -72,9 +72,9 @@ function p9(type, tag, ...fields) {
 }
 const u16 = (v) => [2, v], u32 = (v) => [4, v], u64 = (v) => [8, v];
 
-async function boot(image) {
+async function boot(image, extra = {}) {
   const wk = startWorker();
-  const init = { type: "init", podId: "e2e", imageUrl: "/fixture/root.img", dataSize: 64 << 20, workspace: { uid: 1000, gid: 1000, msize: 65536 } };
+  const init = { type: "init", podId: "e2e", imageUrl: "/fixture/root.img", dataSize: 64 << 20, workspace: { uid: 1000, gid: 1000, msize: 65536 }, ...extra };
   const vol = await wk.request(init, (m) => m.type === "volumes" || m.type === "error");
   const r = rings();
   for (const [n, d] of [[0, { serial: "webpod-root" }], [1, { serial: "webpod-data" }], [2, { id: "webpod-ws" }]]) {
@@ -168,7 +168,48 @@ async function run() {
   // The persistent chunk cache needs OPFS; without it the second boot refetches.
   check(wsPersistent ? "second boot reads root from cache" : "second boot refetches root (no OPFS cache)",
     c[0].status === 0 && (stats3.root.fetchedBytes === stats2.root.fetchedBytes) === wsPersistent, [stats2.root, stats3.root]);
+
+  // Snapshots: take one, change both volumes, export / import / delete, then restore on boot.
+  // They need OPFS; without it the worker says so.
+  if (!wsPersistent) {
+    const no = await wk.request({ type: "snapshot", name: "s1" }, (m) => m.type === "snapshot" || m.type === "error");
+    check("snapshots unavailable without OPFS", no.type === "error" && /OPFS/.test(no.message), no);
+    fs2.close();
+    await wk.request({ type: "stop" }, (m) => m.type === "stopped");
+    return { ok: checks.every((x) => x.ok), crossOriginIsolated, workspace: "memory", checks, logs: wk.logs };
+  }
+  const snap = await wk.request({ type: "snapshot", name: "s1", meta: { note: "e2e" } }, (m) => m.type === "snapshot" || m.type === "error");
+  check("snapshot taken", snap.type === "snapshot" && snap.info.volumes.data && (snap.info.volumes.workspace || !wsPersistent) && snap.info.meta.note === "e2e" && snap.info.meta.image === trace.manifest, snap);
+  const block2 = new Uint8Array(4096).fill(0x5a);
+  c = (await exchange(r.dev(1), [blk(40, 1, 16, 4096, block2), blk(41, 4, 0, 0)])).map(completion);
+  await fs2.rm("/workspace/src", { recursive: true });
+  await fs2.writeFile("/workspace/after.txt", "after");
+  const exp = await wk.request({ type: "export-snapshot", name: "s1" }, (m) => m.type === "exported" || m.type === "error");
+  check("export gives a File", exp.type === "exported" && exp.file instanceof File && exp.file.size > 8192, exp.file?.size);
+  const imp = await wk.request({ type: "import-snapshot", file: exp.file, name: "s1-copy" }, (m) => m.type === "imported" || m.type === "error");
+  check("import verifies and renames", imp.type === "imported" && imp.info.name === "s1-copy" && imp.info.volumes.data === snap.info.volumes.data, imp);
+  const list = await wk.request({ type: "snapshots" }, (m) => m.type === "snapshots");
+  check("list", list.list.map((s) => s.name).sort().join() === "s1,s1-copy", list.list);
+  const del = await wk.request({ type: "delete-snapshot", name: "s1-copy" }, (m) => m.type === "snapshot-deleted");
+  check("delete", del.deleted === true);
+  const early = await wk.request({ type: "restore", name: "s1" }, (m) => m.type === "restored" || m.type === "error");
+  check("restore refused while attached", early.type === "error" && /stopped/.test(early.message), early);
   fs2.close();
+  await wk.request({ type: "stop" }, (m) => m.type === "stopped");
+  wk.w.terminate();
+
+  ({ wk, vol, r } = await boot(image, { restore: "s1" }));
+  check("boot with restore", vol.type === "volumes", vol);
+  c = (await exchange(r.dev(1), [blk(42, 0, 16, 4096)])).map(completion);
+  check("data disk restored", c[0].status === 0 && c[0].data.every((b, i) => b === block[i]));
+  const ch3 = new MessageChannel();
+  wk.w.postMessage({ type: "fs-port", port: ch3.port2 }, [ch3.port2]);
+  const fs3 = createWorkspaceFs(ch3.port1);
+  if (wsPersistent) {
+    check("workspace restored", (await fs3.readFile("/workspace/src/p.txt", "utf8")) === "from page" &&
+      (await fs3.stat("/workspace/after.txt").then(() => false, (e) => e.code === "ENOENT")));
+  }
+  fs3.close();
   await wk.request({ type: "stop" }, (m) => m.type === "stopped");
   return { ok: checks.every((x) => x.ok), crossOriginIsolated, workspace: wsPersistent ? "opfs" : "memory", checks, logs: wk.logs };
 }

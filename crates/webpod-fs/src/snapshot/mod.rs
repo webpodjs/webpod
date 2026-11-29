@@ -1,0 +1,24 @@
+//! Pod snapshots: point-in-time copies of block volumes (the data disk), stored as chunk
+//! manifests over a content-addressed blob store, with export / import as a single tar file.
+//!
+//! A volume snapshot is a [`Manifest`] (the same format as base images): one SHA-256 per
+//! fixed-size chunk, zero chunks omitted. Chunks live once in the store (`chunks/<hash>`), so
+//! successive snapshots of a disk only add what changed, and with a [`DirtyMap`] from a
+//! [`Tracked`] device unchanged chunks are not even reread. Snapshots are crash-consistent: the
+//! caller stops serving the guest's block requests while one is taken.
+
+mod device;
+mod export;
+mod index;
+mod store;
+mod stream;
+#[cfg(test)]
+mod tests;
+
+pub use device::{DirtyMap, Tracked, restore_volume, snapshot_volume};
+pub use export::{export_snapshot, import_snapshot};
+pub use index::{SnapshotInfo, Snapshots, valid_name};
+pub use store::{BlobStore, MemoryBlobStore};
+pub use stream::{ChunkSink, ChunkSource};
+
+pub use crate::image::Manifest;

@@ -13,8 +13,10 @@
     Report bridge for pages that expose a result global but do not post it
     (e.g. bench/net). Loads ?src=<same-origin path> in an iframe, waits for
     window[?expr] (default __report) to be set, or calls window[?call]() once it
-    exists, then POSTs the value to /__report?id=<?report>. Serve the target via
-    WEBPOD_E2E_ROOTS so it is same-origin with this page.
+    exists, then POSTs the value to /__report?id=<?report>. With ?until=<name> it
+    waits for window[name] === true first (e.g. until=__done for pages that set
+    their result object early). Serve the target via WEBPOD_E2E_ROOTS so it is
+    same-origin with this page.
       /noiso/bridge.html?src=/noiso/index.html%3Fauto&report=<id>
   -->
   <script type="module">
@@ -23,6 +25,7 @@
     const status = document.getElementById('status');
     const expr = q.get('expr') ?? '__report';
     const call = q.get('call');
+    const until = q.get('until');
     const timeoutMs = Number(q.get('timeout') ?? 300) * 1000;
     const started = performance.now();
     let called = false;
@@ -49,7 +52,7 @@
           Promise.resolve(w[call]()).then(post, (e) => post({ bridgeError: String(e) }));
           return;
         }
-        if (!call && w?.[expr] !== undefined) return post(w[expr]);
+        if (!call && w?.[expr] !== undefined && (!until || w[until] === true)) return post(w[expr]);
       } catch (e) {
         return post({ bridgeError: String(e) });
       }

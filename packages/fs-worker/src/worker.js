@@ -4,7 +4,7 @@
 //
 // host -> worker: init, attach (blk by serial, 9p by id), fs-port, stop
 // worker -> host: volumes, ready, stopped, log, error
-import init, { BlockVolumes, WorkspaceFs } from "./pkg/webpod_fs_wasm.js";
+import init, { BlockVolumes, SnapshotStore, WorkspaceFs } from "./pkg/webpod_fs_wasm.js";
 import { RingConsumer, RingProducer, waitReadable } from "./abi/index.js";
 import { serveWorkspace } from "./rpc.js";
 
@@ -12,6 +12,8 @@ const COMPLETION_HEADER = 12;
 const ready = init();
 let volumes = null;
 let workspace = null;
+let snapshots = null;
+let attached = 0;
 let stopping = false;
 const pumps = [];
 const broadcasts = [];
@@ -58,9 +60,46 @@ async function onInit(m) {
     setInterval(flushEvents, 30);
     setInterval(() => workspace?.sync().catch((e) => log("warn", `workspace sync: ${e?.message ?? e}`)), 1000);
   }
+  // Snapshots live in OPFS; without it (e.g. WebKit temporary profiles) they are unavailable.
+  snapshots = await SnapshotStore.open(m.podId).catch((e) => {
+    log("warn", `snapshots unavailable: ${e?.message ?? e}`);
+    return null;
+  });
+  if (m.restore) await restoreSnapshot(m.restore, m.force === true);
   const dataEphemeral = !volumes.ephemeral ? "" : m.dataBackend === "memory" ? "memory" : "locked";
   post({ type: "volumes", devices, ephemeral: { data: dataEphemeral, workspace: wsEphemeral } });
   if (m.prefetch !== false) prefetch(typeof m.prefetch === "string" ? m.prefetch : `${m.imageUrl}.prefetch.json`);
+}
+
+/**
+ * Snapshot of the data disk and the workspace (crash-consistent per volume: each pauses its
+ * request queue while it is copied). Records the root image so a restore can refuse a snapshot
+ * taken on another image (the data disk holds the overlay's upper layer).
+ */
+function needSnapshots() {
+  if (!snapshots) throw new Error("snapshots need OPFS, which does not work in this browser context");
+}
+
+async function takeSnapshot(name, meta = {}) {
+  needSnapshots();
+  const vols = { data: await volumes.snapshotData() };
+  if (workspace) vols.workspace = await workspace.snapshot();
+  return snapshots.save(name, Date.now(), { ...meta, image: volumes.rootManifestId }, vols);
+}
+
+async function restoreSnapshot(name, force) {
+  needSnapshots();
+  if (attached > 0) throw new Error("restore needs the pod stopped (before the engine attaches)");
+  const info = (await snapshots.list()).find((s) => s.name === name);
+  if (!info) throw new Error(`no snapshot ${name}`);
+  if (!force && info.meta.image && info.meta.image !== volumes.rootManifestId) {
+    throw new Error(`snapshot ${name} was taken on another image`);
+  }
+  const data = await snapshots.manifest(name, "data");
+  if (data) await volumes.restoreData(data);
+  const ws = await snapshots.manifest(name, "workspace");
+  if (ws && workspace) await workspace.restore(ws);
+  return info;
 }
 
 /** Warms the root image from its boot profile (webpod-build prefetch), in the background. */
@@ -100,6 +139,7 @@ function onAttach(m) {
   } else {
     throw new Error(`attach: unknown device ${id}`);
   }
+  attached++;
   post({ type: "ready", ...(m.serial ? { serial: m.serial } : { id }) });
 }
 
@@ -126,6 +166,21 @@ self.onmessage = async ({ data: m }) => {
         return;
       case "stats":
         return post({ type: "stats", root: await volumes?.rootStats() });
+      case "snapshot":
+        return post({ type: "snapshot", info: await takeSnapshot(m.name, m.meta) });
+      case "restore":
+        return post({ type: "restored", info: await restoreSnapshot(m.name, m.force === true) });
+      case "snapshots":
+        return post({ type: "snapshots", list: snapshots ? await snapshots.list() : [] });
+      case "delete-snapshot":
+        needSnapshots();
+        return post({ type: "snapshot-deleted", name: m.name, deleted: await snapshots.delete(m.name) });
+      case "export-snapshot":
+        needSnapshots();
+        return post({ type: "exported", name: m.name, file: await snapshots.exportFile(m.name) });
+      case "import-snapshot":
+        needSnapshots();
+        return post({ type: "imported", info: await snapshots.importBlob(m.file, m.name ?? undefined) });
       case "trace":
         return post({ type: "trace", ...(await volumes?.rootTrace()) });
       case "stop":

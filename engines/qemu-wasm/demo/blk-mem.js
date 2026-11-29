@@ -7,10 +7,18 @@ const CHUNK = 64 * 1024;
 const OK = 0, IOERR = 1, UNSUPP = 2;
 
 export class MemoryDisk {
-  constructor(sizeBytes) {
+  constructor(sizeBytes, { readOnly = false } = {}) {
     this.size = sizeBytes;
+    this.readOnly = readOnly;
     this.chunks = new Map();
     this.stats = { reads: 0, writes: 0, flushes: 0, discards: 0, zeroes: 0, bytesRead: 0, bytesWritten: 0 };
+  }
+
+  /** A read-only disk with the content of `bytes` (length must be a multiple of 512). */
+  static fromBytes(bytes, options) {
+    const disk = new MemoryDisk(bytes.length, options);
+    disk.write(0, bytes);
+    return disk;
   }
 
   read(off, len) {
@@ -71,6 +79,7 @@ export class MemoryDisk {
         this.stats.bytesRead += len;
         return done(OK, this.read(off, len));
       case 1: // OUT
+        if (this.readOnly) return done(IOERR);
         if (len % 512 || !range(len) || msg.length !== 24 + len) return done(IOERR);
         this.stats.writes++;
         this.stats.bytesWritten += len;
@@ -81,7 +90,7 @@ export class MemoryDisk {
         return done(OK);
       case 11: // DISCARD
       case 13: // WRITE_ZEROES
-        if (!range(len * 512)) return done(IOERR);
+        if (this.readOnly || !range(len * 512)) return done(IOERR);
         this.stats[op === 11 ? "discards" : "zeroes"]++;
         this.zero(off, len * 512);
         return done(OK);

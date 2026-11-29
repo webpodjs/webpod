@@ -2,7 +2,9 @@
 //   node boot-test.mjs [url] [--timeout-s 300] [--agent]
 // With --agent (and ?agent=1 in the url) also checks that the guest agent's port is linked and
 // that the agent sent data on its channel. With --disk (and ?disk=64M) formats, mounts, writes,
-// remounts and reads back the virtio-blk disk.
+// remounts and reads back the virtio-blk disk. With --pod (and ?root=<erofs>&disk=64M&agent=1)
+// checks that the guest switched to the overlay pod root, that writes land in the data disk's
+// upper dir, and that the agent runs there.
 import { chromium } from "playwright";
 
 const url = process.argv[2] ?? "http://localhost:8088/";
@@ -56,15 +58,28 @@ if (process.argv.includes("--agent")) {
   }
 }
 console.log("interactive OK after", ((Date.now() - t) / 1000).toFixed(1), "s of waiting");
+const run = async (cmd, marker, timeoutS = 120) => {
+  await page.evaluate((c) => window.__term._core.coreService.triggerDataEvent(c + "\r", true), cmd);
+  for (let i = 0; i < timeoutS * 2; i++) {
+    await page.waitForTimeout(500);
+    if (new RegExp("^" + marker + "$", "m").test(await screen())) return true;
+  }
+  return false;
+};
+if (process.argv.includes("--pod")) {
+  const ok = await run(
+    "cat /etc/os-release | head -2; mount | grep -E ' / | /data '; echo pod > /hello.txt && sync && " +
+      "ls /data/upper/ && pidof webpod-agent >/dev/null && echo pod=$((7*6))", "pod=42");
+  const scr = await screen();
+  console.log("---- terminal ----\n" + scr.split("\n").slice(-12).join("\n"));
+  const agentBytes = await page.evaluate(() => window.__webpod.agentBytes);
+  console.log("agent bytes:", agentBytes, "root reads:", JSON.stringify(await page.evaluate(() => window.__root?.stats)));
+  if (!ok || !/switching to the pod root/.test(scr) || !/Alpine/.test(scr) || !/hello\.txt/.test(scr) || agentBytes <= 0) {
+    console.log("FAIL: pod root");
+    process.exit(1);
+  }
+}
 if (process.argv.includes("--disk")) {
-  const run = async (cmd, marker, timeoutS = 120) => {
-    await page.evaluate((c) => window.__term._core.coreService.triggerDataEvent(c + "\r", true), cmd);
-    for (let i = 0; i < timeoutS * 2; i++) {
-      await page.waitForTimeout(500);
-      if (new RegExp("^" + marker + "$", "m").test(await screen())) return true;
-    }
-    return false;
-  };
   const t1 = Date.now();
   const ok1 = await run(
     "cat /sys/block/vda/serial; echo; mkdir -p /mnt; mke2fs /dev/vda >/dev/null && mount -t ext4 /dev/vda /mnt && " +

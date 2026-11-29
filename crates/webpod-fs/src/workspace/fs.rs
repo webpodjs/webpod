@@ -866,6 +866,22 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         Ok(())
     }
 
+    pub(crate) fn snapshot_ops(&self) -> Vec<Op> {
+        snapshot(&self.nodes)
+    }
+
+    /// Regular files whose contents live in the content store: `(inode, size)`, by inode.
+    pub(crate) fn external_files(&self) -> Vec<(Ino, u64)> {
+        let mut v: Vec<(Ino, u64)> = self
+            .nodes
+            .values()
+            .filter(|n| n.attr.kind == Kind::File && n.inline.is_none() && n.attr.nlink > 0)
+            .map(|n| (n.attr.ino, n.attr.size))
+            .collect();
+        v.sort_unstable();
+        v
+    }
+
     /// Rewrites the metadata log as a single snapshot (also done by [`Workspace::sync`] once
     /// the log has grown past 4 MiB and its snapshot size).
     pub async fn compact(&mut self) -> R<()> {
@@ -1000,6 +1016,11 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             return Err(Errno::ENOENT);
         }
         Ok(rest)
+    }
+
+    /// Takes the workspace apart (to restore a dump over its stores).
+    pub fn into_parts(self) -> (C, [L; 2], WorkspaceOptions) {
+        (self.content, self.log.into_files(), self.opts)
     }
 
     pub fn content_mut(&mut self) -> &mut C {

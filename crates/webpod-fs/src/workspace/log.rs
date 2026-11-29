@@ -181,6 +181,10 @@ impl<L: LogFile> LogPair<L> {
         self.files[old].flush().await
     }
 
+    pub fn into_files(self) -> [L; 2] {
+        self.files
+    }
+
     pub fn files_mut(&mut self) -> &mut [L; 2] {
         &mut self.files
     }
@@ -222,7 +226,7 @@ fn u32_at(b: &[u8], i: usize) -> Option<u32> {
     Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?))
 }
 
-fn read_record(data: &[u8], pos: usize) -> Option<(Vec<Op>, usize)> {
+pub(crate) fn read_record(data: &[u8], pos: usize) -> Option<(Vec<Op>, usize)> {
     let len = u32_at(data, pos)? as usize;
     let crc = u32_at(data, pos + 4)?;
     let payload = data.get(pos + 8..(pos + 8).checked_add(len)?)?;
@@ -238,7 +242,7 @@ fn read_record(data: &[u8], pos: usize) -> Option<(Vec<Op>, usize)> {
     (r.i == payload.len()).then_some((ops, pos + 8 + len))
 }
 
-fn record(ops: &[Op]) -> Vec<u8> {
+pub(crate) fn record(ops: &[Op]) -> Vec<u8> {
     let mut w = Vec::new();
     w.extend_from_slice(&(ops.len() as u32).to_le_bytes());
     for op in ops {

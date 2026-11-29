@@ -25,11 +25,19 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
 // host -> worker
 { type: "init", podId, imageUrl, manifestUrl?, dataSize, dataBackend?: "auto"|"opfs"|"idb"|"memory",
   onConflict?: "fail"|"ephemeral", workspace?: false | { mountPoint?: "/workspace", uid?, gid?, msize? },
-  prefetch?: false | url }  // default <imageUrl>.prefetch.json, fetched in the background if present
+  prefetch?: false | url,   // default <imageUrl>.prefetch.json, fetched in the background if present
+  restore?: name, force? }  // restore a snapshot before serving (refused if taken on another image)
 { type: "attach", serial: "webpod-root"|"webpod-data" | id: "webpod-ws", memory, toEngine, fromEngine }
 { type: "fs-port", port: MessagePort }   // transferred; page PodFs RPC (src/rpc.js)
 { type: "stats" }                        // -> { type: "stats", root: { fetchedBytes, ... } }
 { type: "trace" }                        // -> { type: "trace", manifest, chunks }: boot profile
+{ type: "snapshot", name, meta? }        // -> { type: "snapshot", info }: data disk + workspace
+{ type: "restore", name, force? }        // -> { type: "restored", info }: only before attach
+{ type: "snapshots" }                    // -> { type: "snapshots", list: info[] }
+{ type: "delete-snapshot", name }        // -> { type: "snapshot-deleted", name, deleted }
+{ type: "export-snapshot", name }        // -> { type: "exported", name, file: File } (one tar)
+{ type: "import-snapshot", file, name? } // -> { type: "imported", info }
+// info = { name, created (ms), volumes: { data, workspace? } (manifest ids), meta: { image, ... } }
 { type: "stop" }
 // worker -> host
 { type: "volumes", devices: [{ serial, sizeBytes, readOnly }, ..., { class: "9p", id, msize }],

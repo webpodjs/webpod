@@ -20,12 +20,31 @@ use crate::blk_server::BlkServer;
 use crate::device::BlockDevice;
 use crate::image::LazyImage;
 use crate::p9::P9Server;
+use crate::snapshot::{
+    ChunkSink, ChunkSource, Manifest, SnapshotInfo, Snapshots, Tracked, export_snapshot,
+    import_snapshot, restore_volume, snapshot_volume,
+};
+use crate::workspace::Workspace;
+
+use super::{BlobReader, OpfsBlobStore, OpfsWriter};
+
+/// Chunk size of snapshot manifests (data disk and workspace dumps).
+const SNAPSHOT_CHUNK: u32 = 256 * 1024;
+
+fn snapshot_dir(pod: &str) -> String {
+    format!("webpod-snapshots/{pod}")
+}
+
+fn err_js(e: impl std::fmt::Display) -> JsValue {
+    JsValue::from_str(&e.to_string())
+}
 use crate::workspace::{Attr, Errno, EventKind, Kind, WorkspaceOptions, WriteOptions};
 
 type Ws = WebWorkspace;
 type R<T> = Result<T, Errno>;
 
 struct Inner {
+    pod: String,
     ws: RefCell<Option<Ws>>,
     p9: RefCell<P9Server>,
     lock: RefCell<Option<VolumeLock>>,
@@ -156,6 +175,7 @@ impl WorkspaceFs {
             .await
             .map_err(|e| js_error(e, &pod_id))?;
         let inner = Inner {
+            pod: pod_id.clone(),
             ws: RefCell::new(Some(ws)),
             p9: RefCell::new(P9Server::new(msize)),
             lock: RefCell::new(lock),
@@ -359,6 +379,72 @@ impl WorkspaceFs {
         })
     }
 
+    /// Dumps the whole workspace into the pod's snapshot store; resolves to the manifest bytes
+    /// of the dump. Page and guest requests wait meanwhile.
+    pub fn snapshot(&self) -> Promise {
+        let inner = self.inner.clone();
+        let pod = inner.pod.clone();
+        future_to_promise(async move {
+            inner
+                .run("page", |mut ws, p9| async move {
+                    let r = async {
+                        let mut store = OpfsBlobStore::open(&snapshot_dir(&pod))
+                            .await
+                            .map_err(err_js)?;
+                        let mut sink = ChunkSink::new(&mut store, SNAPSHOT_CHUNK);
+                        ws.dump(&mut sink)
+                            .await
+                            .map_err(|e| js_error(e, "snapshot"))?;
+                        let m = sink.finish().await.map_err(err_js)?;
+                        Ok::<_, JsValue>(Uint8Array::from(m.encode().as_slice()).into())
+                    }
+                    .await;
+                    (ws, p9, r)
+                })
+                .await
+        })
+    }
+
+    /// Replaces the workspace by a dump (manifest bytes from `SnapshotStore`). Drops the 9P
+    /// session: only before the engine attaches.
+    pub fn restore(&self, manifest: Vec<u8>) -> Promise {
+        let inner = self.inner.clone();
+        let pod = inner.pod.clone();
+        future_to_promise(async move {
+            let _t = inner.fifo.ticket().await;
+            let mut ws = inner
+                .ws
+                .borrow_mut()
+                .take()
+                .ok_or_else(|| JsValue::from_str("workspace closed"))?;
+            let mut p9 = std::mem::replace(&mut *inner.p9.borrow_mut(), P9Server::new(0));
+            p9.reset(&mut ws).await;
+            let msize = p9.msize();
+            let (content, logs, opts) = ws.into_parts();
+            let r = async {
+                let m = Manifest::decode(&manifest).map_err(err_js)?;
+                let mut store = OpfsBlobStore::open(&snapshot_dir(&pod))
+                    .await
+                    .map_err(err_js)?;
+                let mut src = ChunkSource::new(&mut store, m);
+                Workspace::restore(content, logs, opts, &mut src)
+                    .await
+                    .map_err(|e| js_error(e, "restore"))
+            }
+            .await;
+            *inner.p9.borrow_mut() = P9Server::new(msize);
+            match r {
+                Ok(mut ws) => {
+                    ws.take_events();
+                    *inner.ws.borrow_mut() = Some(ws);
+                    Ok(JsValue::UNDEFINED)
+                }
+                // The stores were consumed: the workspace stays closed; reopen it.
+                Err(e) => Err(e),
+            }
+        })
+    }
+
     /// Syncs, closes OPFS handles and releases the workspace lock.
     pub fn close(&self) -> Promise {
         let inner = self.inner.clone();
@@ -398,11 +484,14 @@ impl Fifo {
 }
 
 type RootServer = BlkServer<LazyImage<HttpRangeFetcher, AnyChunkCache>>;
-type DataServer = BlkServer<DataDevice>;
+type DataServer = BlkServer<Tracked<DataDevice>>;
 
 struct BlkInner {
+    pod: String,
     root: RefCell<Option<RootServer>>,
     data: RefCell<Option<DataServer>>,
+    /// The snapshot the data disk last matched, for incremental snapshots.
+    data_base: RefCell<Option<Manifest>>,
     lock: RefCell<Option<VolumeLock>>,
     fifo: Fifo,
 }
@@ -429,6 +518,7 @@ impl BlockVolumes {
         data_backend: String,
         on_conflict: String,
     ) -> Result<BlockVolumes, JsValue> {
+        let pod = pod_id.clone();
         let mut spec = VolumeSpec::new(pod_id, image_url, data_size as u64);
         if !manifest_url.is_empty() {
             spec.manifest_url = manifest_url;
@@ -452,8 +542,14 @@ impl BlockVolumes {
         let root_size = root.geometry().size_bytes() as f64;
         let data_size = data.geometry().size_bytes() as f64;
         let inner = BlkInner {
+            pod,
             root: RefCell::new(Some(BlkServer::new(root, "webpod-root", 0))),
-            data: RefCell::new(Some(BlkServer::new(data, "webpod-data", 0))),
+            data: RefCell::new(Some(BlkServer::new(
+                Tracked::new(data, SNAPSHOT_CHUNK),
+                "webpod-data",
+                0,
+            ))),
+            data_base: RefCell::new(None),
             lock: RefCell::new(lock),
             fifo: Fifo::default(),
         };
@@ -619,6 +715,64 @@ impl BlockVolumes {
         })
     }
 
+    /// Snapshots the data disk into the pod's snapshot store (`webpod-snapshots/<pod>`); resolves
+    /// to the volume manifest bytes. Block requests wait meanwhile (crash-consistent). Only the
+    /// chunks written since the previous snapshot or restore are reread.
+    #[wasm_bindgen(js_name = snapshotData)]
+    pub fn snapshot_data(&self) -> Promise {
+        let inner = self.inner.clone();
+        future_to_promise(async move {
+            let _t = inner.fifo.ticket().await;
+            let mut store = OpfsBlobStore::open(&snapshot_dir(&inner.pod))
+                .await
+                .map_err(err_js)?;
+            let mut srv = inner
+                .data
+                .borrow_mut()
+                .take()
+                .ok_or_else(|| JsValue::from_str("closed"))?;
+            let dirty = srv.device().take_dirty();
+            let base = inner.data_base.borrow_mut().take();
+            let r = snapshot_volume(
+                srv.device(),
+                &mut store,
+                SNAPSHOT_CHUNK,
+                base.as_ref().map(|b| (b, &dirty)),
+            )
+            .await;
+            *inner.data.borrow_mut() = Some(srv);
+            let m = r.map_err(err_js)?;
+            let bytes = m.encode();
+            *inner.data_base.borrow_mut() = Some(m);
+            Ok(Uint8Array::from(bytes.as_slice()).into())
+        })
+    }
+
+    /// Replaces the data disk's contents by a snapshot (manifest bytes from `SnapshotStore`).
+    /// Only before the engine attaches: the guest must not see the disk change under it.
+    #[wasm_bindgen(js_name = restoreData)]
+    pub fn restore_data(&self, manifest: Vec<u8>) -> Promise {
+        let inner = self.inner.clone();
+        future_to_promise(async move {
+            let _t = inner.fifo.ticket().await;
+            let m = Manifest::decode(&manifest).map_err(err_js)?;
+            let mut store = OpfsBlobStore::open(&snapshot_dir(&inner.pod))
+                .await
+                .map_err(err_js)?;
+            let mut srv = inner
+                .data
+                .borrow_mut()
+                .take()
+                .ok_or_else(|| JsValue::from_str("closed"))?;
+            let r = restore_volume(&m, &mut store, srv.device()).await;
+            srv.device().take_dirty();
+            *inner.data.borrow_mut() = Some(srv);
+            r.map_err(err_js)?;
+            *inner.data_base.borrow_mut() = Some(m);
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
     /// Flushes the data disk, closes both and releases the pod lock.
     pub fn close(&self) -> Promise {
         let inner = self.inner.clone();
@@ -627,7 +781,7 @@ impl BlockVolumes {
             inner.root.borrow_mut().take();
             let data = inner.data.borrow_mut().take();
             if let Some(srv) = data {
-                let mut dev = srv.into_device();
+                let mut dev = srv.into_device().into_inner();
                 dev.flush()
                     .await
                     .map_err(|e| JsValue::from_str(&e.to_string()))?;
@@ -639,6 +793,173 @@ impl BlockVolumes {
                     .map_err(|e| JsValue::from_str(&e.to_string()))?;
             }
             Ok(JsValue::UNDEFINED)
+        })
+    }
+}
+
+fn info_js(i: &SnapshotInfo) -> JsValue {
+    let o = Object::new();
+    let _ = Reflect::set(&o, &"name".into(), &i.name.as_str().into());
+    let _ = Reflect::set(&o, &"created".into(), &JsValue::from(i.created_ms as f64));
+    let vols = Object::new();
+    for (k, v) in &i.volumes {
+        let _ = Reflect::set(&vols, &k.as_str().into(), &v.as_str().into());
+    }
+    let _ = Reflect::set(&o, &"volumes".into(), &vols);
+    let meta = Object::new();
+    for (k, v) in &i.meta {
+        let _ = Reflect::set(&meta, &k.as_str().into(), &v.as_str().into());
+    }
+    let _ = Reflect::set(&o, &"meta".into(), &meta);
+    o.into()
+}
+
+fn string_map(o: &JsValue) -> Result<std::collections::BTreeMap<String, String>, JsValue> {
+    let mut m = std::collections::BTreeMap::new();
+    if o.is_object() {
+        for k in js_sys::Object::keys(o.unchecked_ref::<js_sys::Object>()).iter() {
+            let key = k.as_string().unwrap_or_default();
+            let v = Reflect::get(o, &k)?
+                .as_string()
+                .ok_or_else(|| JsValue::from_str("metadata values must be strings"))?;
+            m.insert(key, v);
+        }
+    }
+    Ok(m)
+}
+
+/// The pod's snapshots (`webpod-snapshots/<pod>` in OPFS): named sets of volume manifests.
+#[wasm_bindgen]
+pub struct SnapshotStore {
+    snaps: Rc<RefCell<Option<Snapshots<OpfsBlobStore>>>>,
+    fifo: Rc<Fifo>,
+}
+
+#[wasm_bindgen]
+impl SnapshotStore {
+    pub async fn open(pod_id: String) -> Result<SnapshotStore, JsValue> {
+        let store = OpfsBlobStore::open(&snapshot_dir(&pod_id))
+            .await
+            .map_err(err_js)?;
+        Ok(SnapshotStore {
+            snaps: Rc::new(RefCell::new(Some(Snapshots::new(store)))),
+            fifo: Rc::new(Fifo::default()),
+        })
+    }
+}
+
+macro_rules! with_snaps {
+    ($self:ident, |$s:ident| $body:expr) => {{
+        let snaps = $self.snaps.clone();
+        let fifo = $self.fifo.clone();
+        future_to_promise(async move {
+            let _t = fifo.ticket().await;
+            let mut $s = snaps
+                .borrow_mut()
+                .take()
+                .ok_or_else(|| JsValue::from_str("closed"))?;
+            let r: Result<JsValue, JsValue> = $body.await;
+            *snaps.borrow_mut() = Some($s);
+            r
+        })
+    }};
+}
+
+#[wasm_bindgen]
+impl SnapshotStore {
+    /// `[{name, created, volumes: {name: manifestId}, meta}]`.
+    pub fn list(&self) -> Promise {
+        with_snaps!(self, |s| async {
+            let all = s.list().await.map_err(err_js)?;
+            let out = Array::new();
+            for i in &all {
+                out.push(&info_js(i));
+            }
+            Ok(out.into())
+        })
+    }
+
+    /// Records snapshot `name` from volume manifests (`{data: Uint8Array, workspace: ...}`,
+    /// as returned by `snapshotData()` / `WorkspaceFs.snapshot()`) and string metadata.
+    pub fn save(&self, name: String, created_ms: f64, meta: JsValue, volumes: JsValue) -> Promise {
+        with_snaps!(self, |s| async {
+            let mut named = Vec::new();
+            for k in js_sys::Object::keys(volumes.unchecked_ref::<js_sys::Object>()).iter() {
+                let key = k.as_string().unwrap_or_default();
+                let bytes = Uint8Array::new(&Reflect::get(&volumes, &k)?).to_vec();
+                named.push((key, Manifest::decode(&bytes).map_err(err_js)?));
+            }
+            let info = SnapshotInfo {
+                name,
+                created_ms: created_ms as u64,
+                volumes: Default::default(),
+                meta: string_map(&meta)?,
+            };
+            let refs: Vec<(&str, &Manifest)> = named.iter().map(|(k, m)| (k.as_str(), m)).collect();
+            let info = s.save(info, &refs).await.map_err(err_js)?;
+            Ok(info_js(&info))
+        })
+    }
+
+    /// The manifest bytes of volume `volume` of snapshot `name`, for `restoreData` / `restore`.
+    pub fn manifest(&self, name: String, volume: String) -> Promise {
+        with_snaps!(self, |s| async {
+            let info = s
+                .get(&name)
+                .await
+                .map_err(err_js)?
+                .ok_or_else(|| JsValue::from_str(&format!("no snapshot {name:?}")))?;
+            match info.volumes.get(&volume) {
+                Some(id) => Ok(Uint8Array::from(
+                    s.manifest(id).await.map_err(err_js)?.encode().as_slice(),
+                )
+                .into()),
+                None => Ok(JsValue::NULL),
+            }
+        })
+    }
+
+    /// Resolves to whether a snapshot was deleted (unreferenced chunks are freed).
+    pub fn delete(&self, name: String) -> Promise {
+        with_snaps!(self, |s| async {
+            Ok(JsValue::from_bool(s.delete(&name).await.map_err(err_js)?))
+        })
+    }
+
+    /// Writes snapshot `name` as one tar file in OPFS (`exports/<name>.tar` in the store) and
+    /// resolves to its `File`, which can be posted to the page and downloaded.
+    #[wasm_bindgen(js_name = exportFile)]
+    pub fn export_file(&self, name: String) -> Promise {
+        with_snaps!(self, |s| async {
+            let exports = super::chunk_cache::subdir(s.store().root(), "exports", true)
+                .await
+                .map_err(err_js)?
+                .expect("created");
+            let file_name = format!("{name}.tar");
+            let w = OpfsWriter::create(&exports, &file_name)
+                .await
+                .map_err(err_js)?;
+            let w = export_snapshot(&mut s, &name, w).await.map_err(err_js)?;
+            w.finish().map_err(err_js)?;
+            let fh = super::chunk_cache::file(&exports, &file_name, false)
+                .await
+                .map_err(err_js)?
+                .expect("written");
+            super::js::await_promise(fh.get_file())
+                .await
+                .map_err(err_js)
+        })
+    }
+
+    /// Imports an exported snapshot from a `File`/`Blob` (worker only), optionally renamed.
+    #[wasm_bindgen(js_name = importBlob)]
+    pub fn import_blob(&self, blob: web_sys::Blob, rename: Option<String>) -> Promise {
+        with_snaps!(self, |s| async {
+            let r = BlobReader::new(blob).map_err(err_js)?;
+            let info = import_snapshot(&mut s, r, rename.as_deref())
+                .await
+                .map_err(err_js)?;
+            Ok(info_js(&info))
         })
     }
 }

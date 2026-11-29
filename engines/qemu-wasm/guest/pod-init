@@ -1,0 +1,50 @@
+#!/.webpod/bin/busybox sh
+# PID 1 of a pod (also used inside the initramfs when there is no root disk): mounts the basics,
+# links virtio-serial ports by name, keeps webpod-agent running and runs a shell on the console.
+bb=/.webpod/bin/busybox
+[ -x $bb ] || bb=/bin/busybox
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TERM=xterm-256color
+
+$bb mkdir -p /proc /sys /dev /tmp /run
+$bb mountpoint -q /proc || $bb mount -t proc proc /proc
+$bb mountpoint -q /sys || $bb mount -t sysfs sysfs /sys
+$bb mountpoint -q /dev || $bb mount -t devtmpfs devtmpfs /dev
+$bb mkdir -p /dev/pts /dev/shm
+$bb mountpoint -q /dev/pts || $bb mount -t devpts devpts /dev/pts
+$bb mountpoint -q /tmp || $bb mount -t tmpfs -o mode=1777 tmpfs /tmp
+$bb mountpoint -q /run || $bb mount -t tmpfs -o mode=755 tmpfs /run
+[ -r /etc/hostname ] && $bb hostname -F /etc/hostname || $bb hostname webpod
+$bb ip link set lo up 2>/dev/null
+
+# No udev: create /dev/virtio-ports/<name> like its rules do.
+$bb mkdir -p /dev/virtio-ports
+for port in /sys/class/virtio-ports/*; do
+  [ -r "$port/name" ] || continue
+  name=$($bb cat "$port/name")
+  [ -n "$name" ] && $bb ln -sf "/dev/${port##*/}" "/dev/virtio-ports/$name"
+done
+
+agent=/.webpod/bin/webpod-agent
+[ -x $agent ] || agent=/sbin/webpod-agent
+if [ -x $agent ] && [ -e /dev/virtio-ports/org.webpod.agent ]; then
+  (while true; do $agent; $bb sleep 1; done) </dev/null >/dev/null 2>&1 &
+fi
+
+up=$($bb cut -d' ' -f1 /proc/uptime)
+echo "webpod: init ready after ${up}s"
+
+shell=/bin/sh
+[ -x $shell ] || shell="$bb sh"
+(
+  cd /root 2>/dev/null || cd /
+  while true; do
+    $bb setsid $bb cttyhack $shell -l
+    echo "webpod: shell exited, restarting"
+  done
+) &
+
+# PID 1 duty: reap orphans.
+while true; do
+  wait
+  $bb sleep 1
+done

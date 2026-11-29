@@ -36,11 +36,9 @@ containers.
 Steps:
 
 1. `cargo build -p webpod-agent --target x86_64-unknown-linux-musl` (static).
-2. `guest/Dockerfile`: Linux 6.1 `bzImage` (`guest/linux-x86_64.config`: virtio PCI/blk/net/console,
-   initramfs, EROFS, ext4, overlayfs, FUSE/virtio-fs, vsock) and a static busybox
-   `initramfs.cpio.gz`. Its `/init` (`guest/init`) mounts the basics, creates
-   `/dev/virtio-ports/<name>` links (there is no udev), starts `/sbin/webpod-agent` when the
-   `org.webpod.agent` port exists, and runs a shell on the console (hvc0).
+2. `guest/Dockerfile`: Linux 6.1 `bzImage` (`guest/linux-x86_64.config`: virtio PCI/blk/net/console/rng,
+   initramfs, EROFS, ext4, overlayfs, FUSE/virtio-fs, vsock) and `initramfs.cpio.gz` with static
+   busybox, static `mke2fs` (e2fsprogs) and `webpod-agent`. See "Guest boot" below.
 3. `Dockerfile`: emscripten builds of zlib, libffi, glib and pixman, then `qemu-system-x86_64` with
    `patches/` and `src/` applied; finally `file_packager.py` packs the BIOS files and the guest into
    `webpod-guest.data` and `engine-manifest.json` lists the assets.
@@ -54,6 +52,22 @@ Outputs (`dist/`):
 | `engine-manifest.json` | | asset names, keys as in the boot message (`js`, `wasm`, `worker`, `data`, `dataLoader`) |
 | `engine-worker.js` | | the engine Worker |
 | `guest/bzImage`, `guest/initramfs.cpio.gz`, `agent/webpod-agent` | | guest artifacts |
+
+## Guest boot
+
+`guest/init` (initramfs PID 1):
+
+1. Finds disks by virtio-blk serial (`/sys/block/vd*/serial`; no udev).
+2. With `webpod-root` (EROFS) it builds the pod root as in `docs/storage.md`: EROFS lower,
+   `webpod-data` ext4 on `/data` (formatted with `mke2fs -t ext4` on first boot; a tmpfs when there
+   is no data disk), overlay root with `/data/upper` and `/data/work`, `/data` bind-mounted into the
+   new root, and a tmpfs `/.webpod` holding `bin/busybox`, `bin/webpod-agent` and `init` (nothing of
+   webpod is written into the image or the upper dir). Then `switch_root` to `/.webpod/init`.
+3. Without a root disk it stays in the initramfs and runs the same pod init from there.
+
+`guest/pod-init` (PID 1 of the pod): mounts proc/sys/devtmpfs/devpts and tmpfs `/tmp` `/run`,
+creates `/dev/virtio-ports/<name>` links, keeps `webpod-agent` running (restarted when it exits),
+runs a shell on the console (the image's `/bin/sh`, else busybox) and reaps orphans.
 
 ## Engine Worker
 
@@ -94,6 +108,15 @@ npm i playwright && npx playwright install chromium
 node engines/qemu-wasm/demo/boot-test.mjs 'http://localhost:8088/?agent=1&disk=64M' --agent --disk
 ```
 
+`?root=URL` serves an EROFS image (for example the base image from `webpod-build`) as the read-only
+`webpod-root` disk; `--pod` then checks the switch to the overlay root, that writes land in
+`/data/upper`, and that the agent runs inside the pod root:
+
+```sh
+node engines/qemu-wasm/demo/serve.mjs ... --mount /images=path/to/images
+node engines/qemu-wasm/demo/boot-test.mjs 'http://localhost:8088/?agent=1&disk=64M&root=/images/base/root.erofs' --pod
+```
+
 ## Measurements
 
 Cold start (page load to shell prompt), headless Chromium 159, 4-core x86_64 sandbox, 512 MiB, 1 vCPU,
@@ -106,6 +129,9 @@ console on hvc0 through the webpod rings:
 | `webpod: init ready` visible in the page | 9.6 s |
 | first agent bytes on the host | 9.7 s |
 | shell prompt | 9.7-9.8 s |
+
+Pod root (webpod-build base image, Alpine 3.20, 7.8 MiB EROFS; fresh 64 MiB data disk formatted
+on boot): shell after 14.5-14.8 s; 32 root-disk reads, 1.4 MB of the image read in total.
 
 Block path (in-memory disk, same setup): `mke2fs` on 64 MiB, 2 MiB random write, umount, mount,
 `md5sum -c`: 16 s including the shell round trips, 580 read and 37 write requests, 4.3 MB each way.
