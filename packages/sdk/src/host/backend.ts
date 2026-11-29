@@ -95,12 +95,13 @@ const stringMeta = (meta: Record<string, unknown>): Record<string, string> =>
 
 function binding(host: PodHost, config: PodConfig, cmdline: string): Record<string, string> {
   return stringMeta({
-    engine: host.manifest.assets?.wasm ?? host.manifest.engine,
+    // Prefer the build's identity (commit + wasm hash) over file names.
+    engine: host.manifest.build ?? host.manifest.assets?.wasm ?? host.manifest.engine,
     machine: `${host.manifest.arch}/pc`,
     cpus: config.cpus,
     ram: host.ram.reduce((n, r) => n + r.size, 0),
     devices: host.devices.map((d) => `${d.slot}:${d.class}:${d.serial ?? d.name ?? d.id}:${d.sizeBytes ?? ""}`).join(","),
-    kernel: host.manifest.assets?.data ?? "",
+    kernel: host.manifest.kernel ?? host.manifest.assets?.data ?? "",
     cmdline,
   });
 }

@@ -292,7 +292,16 @@ test("flat QEMU-Wasm manifest is accepted", { skip }, async () => {
   let workerUrl;
   const host = await PodHost.start({
     manifestUrl: "http://e/dist/engine-manifest.json",
-    loadManifest: async () => ({ js: "qemu-system-x86_64.js", wasm: "q.wasm", worker: "q.worker.js", data: "g.data", dataLoader: "g.js" }),
+    loadManifest: async () => ({
+      js: "qemu-system-x86_64.js",
+      wasm: "q.wasm",
+      worker: "q.worker.js",
+      data: "g.data",
+      dataLoader: "g.js",
+      qemuArgs: "qemu-args.js",
+      build: { commit: "47c4d94", wasm: "sha256:ab" },
+      kernel: { bzImage: "sha256:cd", initramfs: "sha256:ef" },
+    }),
     createWorker: (url, type) => ((workerUrl = [url, type]), nodeWorker()(mockUrl.href, "classic")),
     memoryBytes: 1 << 28,
     cpus: 1,
@@ -300,6 +309,10 @@ test("flat QEMU-Wasm manifest is accepted", { skip }, async () => {
   try {
     assert.deepEqual(workerUrl, ["http://e/dist/engine-worker.js", "module"]);
     assert.equal(host.manifest.assets.wasm, "q.wasm");
+    // Object values describe the build; only strings are files.
+    assert.deepEqual(Object.keys(host.manifest.assets).sort(), ["data", "dataLoader", "js", "qemuArgs", "wasm", "worker"]);
+    assert.deepEqual(host.manifest.build, { commit: "47c4d94", wasm: "sha256:ab" });
+    assert.equal(host.manifest.kernel.initramfs, "sha256:ef");
   } finally {
     await host.stop();
   }

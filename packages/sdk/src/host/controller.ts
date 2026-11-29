@@ -16,6 +16,10 @@ export interface EngineManifest {
   defaultCmdline?: string;
   /** Engine files (wasm, data, kernel, initrd, ...), relative to the manifest; passed to the engine as absolute URLs. */
   assets?: Record<string, string>;
+  /** Build identity (QEMU-Wasm: commit, wasm sha256); part of memory snapshot bindings. */
+  build?: Record<string, unknown>;
+  /** Guest kernel identity (QEMU-Wasm: bzImage / initramfs sha256); part of snapshot bindings. */
+  kernel?: Record<string, unknown>;
 }
 
 export type DeviceClass = "console" | "agent" | "net" | "blk" | "9p" | "qmp";
@@ -446,11 +450,24 @@ export class PodHost {
  * Accepts the host-engine.md manifest, or the flat asset map the QEMU-Wasm build emits
  * (`{ js, wasm, worker, data, dataLoader }`, engine Worker `engine-worker.js` next to it).
  */
-function normalizeManifest(m: EngineManifest | Record<string, string>): EngineManifest {
+function normalizeManifest(m: EngineManifest | Record<string, unknown>): EngineManifest {
   if (typeof (m as EngineManifest).abi === "number") return m as EngineManifest;
-  const flat = m as Record<string, string>;
+  const flat = m as Record<string, unknown>;
   if (typeof flat.js === "string" && typeof flat.wasm === "string") {
-    return { abi: 1, engine: "qemu-wasm", arch: "x86_64", worker: "engine-worker.js", workerType: "module", threads: true, assets: flat };
+    // Only string values are files; objects (build, kernel) describe the build.
+    const assets = Object.fromEntries(Object.entries(flat).filter((e): e is [string, string] => typeof e[1] === "string"));
+    const object = (v: unknown) => (v && typeof v === "object" ? (v as Record<string, unknown>) : undefined);
+    return {
+      abi: 1,
+      engine: "qemu-wasm",
+      arch: "x86_64",
+      worker: "engine-worker.js",
+      workerType: "module",
+      threads: true,
+      assets,
+      build: object(flat.build),
+      kernel: object(flat.kernel),
+    };
   }
   throw new WebPodError("ENGINE_UNAVAILABLE", "unrecognised engine manifest");
 }
