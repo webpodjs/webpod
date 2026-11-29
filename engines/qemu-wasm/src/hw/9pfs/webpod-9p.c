@@ -10,6 +10,13 @@
  * announced through Module.onWebpodChannel({ id, rx, tx, capacity, kind: "9p" }); rx carries
  * replies, tx requests.
  *
+ * Snapshots: requests in flight live in the host's FS Worker and in this device, neither of which
+ * a snapshot can carry. While the VM is stopped the device takes no new request from the
+ * virtqueue (they wait there, in guest memory, and are taken on resume) but completes those in
+ * flight; their count is p9_inflight in the engine stats. A host saves once it is 0 after stop;
+ * saving with requests in flight fails (pre_save) rather than leave the guest waiting for replies
+ * that never come after a restore.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
@@ -26,6 +33,7 @@
 #include "qemu/memalign.h"
 #include "qemu/module.h"
 #include "qemu/thread.h"
+#include "sysemu/runstate.h"
 #include "qom/object.h"
 #include "standard-headers/linux/virtio_9p.h"
 #include "standard-headers/linux/virtio_ids.h"
@@ -54,11 +62,30 @@ typedef struct Webpod9p {
     QEMUBH *bh;
     QemuThread thread;
     uint32_t scheduled;
+    uint32_t inflight;          /* popped from the virtqueue, not pushed back yet */
+    VMChangeStateEntry *vm_state;
+    bool running;
     bool corrupt;
     bool stop;
 } Webpod9p;
 
 DECLARE_INSTANCE_CHECKER(Webpod9p, WEBPOD_9P, TYPE_WEBPOD_9P)
+
+static void wp9p_inflight(Webpod9p *s, int delta)
+{
+    s->inflight += delta;
+    if (&webpod_stats) {
+        qatomic_add(&webpod_stats.p9_inflight, delta);
+    }
+}
+
+/* Completes a popped element with a reply of len bytes. */
+static void wp9p_push(Webpod9p *s, VirtQueueElement *elem, unsigned len)
+{
+    virtqueue_push(s->vq, elem, len);
+    g_free(elem);
+    wp9p_inflight(s, -1);
+}
 
 static void wp9p_corrupt(Webpod9p *s, const char *what)
 {
@@ -78,8 +105,7 @@ static bool wp9p_send(Webpod9p *s, VirtQueueElement *elem)
 
     if (len < WP9P_HDR || len > wp_ring_max_message(&s->req)) {
         /* A request the host can never see: complete it empty so the guest does not hang. */
-        virtqueue_push(s->vq, elem, 0);
-        g_free(elem);
+        wp9p_push(s, elem, 0);
         return true;
     }
     iov_to_buf(elem->out_sg, elem->out_num, 0, s->buf, len);
@@ -91,14 +117,12 @@ static bool wp9p_send(Webpod9p *s, VirtQueueElement *elem)
     }
     if (ret < 0) {
         wp9p_corrupt(s, "request ring corrupted by host");
-        virtqueue_push(s->vq, elem, 0);
-        g_free(elem);
+        wp9p_push(s, elem, 0);
         return true;
     }
     if (s->pending[tag]) {
         /* tag reuse while outstanding is a guest bug; drop the older element */
-        virtqueue_push(s->vq, s->pending[tag], 0);
-        g_free(s->pending[tag]);
+        wp9p_push(s, s->pending[tag], 0);
     }
     s->pending[tag] = elem;
     if (notify) {
@@ -117,7 +141,9 @@ static void wp9p_kick(Webpod9p *s)
         }
         g_queue_pop_head(&s->backlog);
     }
-    while (!s->corrupt && (elem = virtqueue_pop(s->vq, sizeof(VirtQueueElement)))) {
+    /* Stopped: requests stay in the virtqueue until the VM runs again (snapshots, see above). */
+    while (s->running && !s->corrupt && (elem = virtqueue_pop(s->vq, sizeof(VirtQueueElement)))) {
+        wp9p_inflight(s, 1);
         if (!wp9p_send(s, elem)) {
             g_queue_push_tail(&s->backlog, elem);
             return;
@@ -162,9 +188,8 @@ static void wp9p_bh(void *opaque)
             break;
         }
         iov_from_buf(elem->in_sg, elem->in_num, 0, msg, len);
-        virtqueue_push(s->vq, elem, len);
-        g_free(elem);
         s->pending[tag] = NULL;
+        wp9p_push(s, elem, len);
         completed = true;
         if (wp_ring_release(&s->rsp, len)) {
             emscripten_futex_wake(wp_ring_word(&s->rsp, WP_RING_TAIL), INT_MAX);
@@ -232,6 +257,19 @@ static void wp9p_drop_requests(Webpod9p *s)
     while ((elem = g_queue_pop_head(&s->backlog))) {
         g_free(elem);
     }
+    wp9p_inflight(s, -(int)s->inflight);
+}
+
+static void wp9p_vm_state(void *opaque, bool running, RunState state)
+{
+    Webpod9p *s = opaque;
+    VirtIODevice *vdev = VIRTIO_DEVICE(s);
+
+    s->running = running;
+    /* Requests that waited in the virtqueue while stopped (or since before a snapshot). */
+    if (running && (vdev->status & VIRTIO_CONFIG_S_DRIVER_OK)) {
+        wp9p_kick(s);
+    }
 }
 
 static void wp9p_reset(VirtIODevice *vdev)
@@ -265,6 +303,8 @@ static void wp9p_realize(DeviceState *dev, Error **errp)
     s->pending = g_new0(VirtQueueElement *, 65536);
     g_queue_init(&s->backlog);
     s->bh = qemu_bh_new(wp9p_bh, s);
+    s->running = runstate_is_running();
+    s->vm_state = qemu_add_vm_change_state_handler(wp9p_vm_state, s);
     qemu_thread_create(&s->thread, "webpod-9p", wp9p_thread, s, QEMU_THREAD_JOINABLE);
 
     MAIN_THREAD_ASYNC_EM_ASM({
@@ -285,6 +325,7 @@ static void wp9p_unrealize(DeviceState *dev)
     emscripten_futex_wake(wp_ring_word(&s->rsp, WP_RING_HEAD), INT_MAX);
     emscripten_futex_wake(&s->scheduled, INT_MAX);
     qemu_thread_join(&s->thread);
+    qemu_del_vm_change_state_handler(s->vm_state);
     qemu_bh_delete(s->bh);
     wp9p_drop_requests(s);
     g_free(s->pending);
@@ -294,15 +335,29 @@ static void wp9p_unrealize(DeviceState *dev)
     virtio_cleanup(vdev);
 }
 
+/* Requests in flight cannot be saved (see the top of this file): refuse rather than lose them. */
+static int wp9p_pre_save(void *opaque)
+{
+    Webpod9p *s = opaque;
+
+    if (s->inflight) {
+        error_report("webpod 9p %s: %u requests in flight; stop the VM and save once p9_inflight "
+                     "is 0", s->channel, s->inflight);
+        return -EBUSY;
+    }
+    return 0;
+}
+
 /*
- * Snapshots are taken with no request in flight (the guest is quiesced first). The name and the
- * fields are those of QEMU's virtio-9p: build-time snapshots are made natively with virtio-9p-pci
- * (same PCI ids, queue, features and config) in this device's place (webpod-build snapshot).
+ * Snapshots are taken with no request in flight (pre_save). The name and the fields are those of
+ * QEMU's virtio-9p: build-time snapshots are made natively with virtio-9p-pci (same PCI ids,
+ * queue, features and config) in this device's place (webpod-build snapshot).
  */
 static const VMStateDescription vmstate_wp9p = {
     .name = "virtio-9p",
     .minimum_version_id = 1,
     .version_id = 1,
+    .pre_save = wp9p_pre_save,
     .fields = (VMStateField[]) {
         VMSTATE_VIRTIO_DEVICE,
         VMSTATE_END_OF_LIST()

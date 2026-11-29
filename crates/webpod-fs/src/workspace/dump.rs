@@ -43,12 +43,14 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         Ok(())
     }
 
-    /// Rebuilds a workspace from a dump, replacing whatever `content` and `logs` held.
+    /// Rebuilds a workspace from a dump, replacing whatever `content` and `logs` held. `pins`:
+    /// the inodes a resumed 9P session holds open (`P9Server::pinned`), kept even if unlinked.
     pub async fn restore<S: BlobStore>(
         mut content: C,
         logs: [L; 2],
         opts: WorkspaceOptions,
         src: &mut ChunkSource<'_, S>,
+        pins: &[Ino],
     ) -> R<Self> {
         let mut head = [0u8; 8];
         src.read_exact(&mut head).await?;
@@ -83,7 +85,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         }
         let (mut log, _) = LogPair::open(logs).await?;
         log.compact(&ops).await?;
-        Workspace::open(content, log.into_files(), opts).await
+        Workspace::open_pinned(content, log.into_files(), opts, pins).await
     }
 }
 
@@ -135,6 +137,7 @@ mod tests {
             logs,
             WorkspaceOptions::default(),
             &mut src,
+            &[],
         ))
         .unwrap();
         assert!(r.stat_path(b"/workspace/junk", false).is_err());
@@ -178,7 +181,8 @@ mod tests {
                 MemoryContent::default(),
                 logs,
                 WorkspaceOptions::default(),
-                &mut src
+                &mut src,
+                &[]
             ))
             .is_err()
         );

@@ -103,22 +103,28 @@ runs a shell on the console (the image's `/bin/sh`, else busybox) and reaps orph
 memory, cpus, extra kernel command line, the device table and absolute asset URLs; it answers
 `channels` (the wasm memory plus `toEngine`/`fromEngine` ring offsets per device), `started`, and
 `exit`/`error`. The wasm memory is created per boot with guest RAM + the TCG buffer (`boot.tbSize`
-MiB, default 256; QEMU zero-fills it, so it is committed whole) + 256 MiB (`initialMemory` in
-`qemu-args.js`; 1 GiB for a 512 MiB pod instead of a fixed 2300 MiB), so booting does not grow it and RAM offsets stay valid in the `channels` buffer;
+MiB, default 256) + 256 MiB (`initialMemory` in
+`qemu-args.js`; 1 GiB for a 512 MiB pod instead of a fixed 2300 MiB), so booting does not grow it and RAM offsets stay valid in the `channels` buffer.
+Guest RAM and the TCG buffer are taken from above the sbrk break (`util/mmap-alloc.c`,
+`tcg/region.c`): that memory was never used and wasm memory is zero-filled, so they are not
+memset (emscripten's anonymous mmap did, ~0.45 ms/MiB at every boot and resume) and only
+the pages the guest touches get committed;
 `{ type: "ram" }` also carries the current `memory` buffer. Device classes `console` (virtconsole, hvc0) and `agent` (virtserialport, name
 from the device, default `org.webpod.agent`) and `blk` (virtio-blk-pci with the device's `serial`,
 `sizeBytes`, `readOnly`; requests in the format of docs/abi.md "Block requests", e.g. served by
 `webpod_fs::BlkServer`) and `net` (virtio-net-pci on a `webpod` netdev, MAC from the device or
 `52:54:00:12:34:xx`, `vnet_hdr` must be false; frames for webpod-net's NetStack) are implemented.
 `jitThreshold` in the boot message (demo: `?jit=N`) sets how many TCI executions a TB needs before
-it is compiled to a wasm module (default 1500; `2147483647` = TCI only). `tbRegions` (demo:
-`?regions=N`) is the number of TBs compiled together into one region at most (default 16, `0` =
-one module per TB; see "TB regions"). The engine announces its
-statistics as `{ type: "stats", offset }` (also `{ type: "jit" }` for older hosts): a struct in
-`memory`, layout in `src/include/qemu/webpod-stats.h` (JIT: TCI/wasm executions, instantiations,
-rejects, instantiate time; main loop iterations; contended BQL acquisitions and wait time;
-ring-full events for chardev, net, block and 9p). The host reads it at any time, even when the
-main loop is starved; `boot.statsIntervalMs` (demo `?statsms=N`) also posts `stats-sample` and a
+it is compiled to a wasm module (default 1500; `2147483647` = TCI only); `jitMaxModules` how many
+TB modules are kept alive at most (default 15000, Firefox 5000, see Browser notes); `tbRegions`
+(demo: `?regions=N`) how many TBs are compiled together into one region at most (default 16, `0` =
+one module per TB; see "TB regions"). The engine
+announces its statistics as `{ type: "stats", offset }` (also `{ type: "jit" }` for older hosts): a
+struct in `memory`, layout v5 in `src/include/qemu/webpod-stats.h` (JIT: TCI/wasm executions,
+instantiations, rejects, failures, live modules and their limit, instantiate time, TB regions; main loop
+iterations, phase, last poll timeout and sleeps; contended BQL acquisitions and wait time;
+ring-full events for chardev, net, block and 9p; 9p requests in flight; mailbox watchdog runs).
+The host reads it at any time, even when the main loop is starved; `boot.statsIntervalMs` (demo `?statsms=N`) also posts `stats-sample` and a
 log line periodically, and `window.__stats()` in the demo reads it.
 
 `{ type: "prepare", assets }` initialises the runtime ahead of boot (compile, instantiate, load the
@@ -132,7 +138,10 @@ remaining engine start variance is allocating the initial wasm memory. Boot to s
 by the host (`webpod-fs` WorkspaceFs in `packages/fs-worker`). The guest does not mount it at boot:
 the host has the agent mount it after Hello or Resume (`trans=virtio,version=9p2000.L,msize=<msize>,`
 `cache=none,access=client,posixacl`), so that boot snapshots hold no 9P state. Its vmstate is that of
-QEMU's `virtio-9p` (same name), which `webpod-build snapshot` uses natively in its place. Block devices take `blockSize`
+QEMU's `virtio-9p` (same name), which `webpod-build snapshot` uses natively in its place. Requests in
+flight cannot be saved: while the VM is stopped the device takes no new request from the
+virtqueue but completes those in flight, counted in the stats as `p9_inflight`; after `stop` a host
+waits for 0 before saving (saving earlier fails with "requests in flight"). Block devices take `blockSize`
 (default 4096, the BlkServer block size) as logical/physical block size, and `indirect: true`
 (when the host supports it, e.g. the FS Worker's `volumes`; `indirectMin`, default 64 KiB) to send
 large reads and writes as segment lists pointing into guest RAM (`docs/design/blk-indirect.md`;
@@ -176,14 +185,16 @@ most 16) into one module with one function:
 - member bodies are inlined into a dispatch loop; their returns become branches out of the member;
 - a chained `goto_tb` whose target is a member branches to it directly (forward: into the member;
   backward: to the loop, then a chain of compares); about 70 % of the `goto_tb` sites in regions;
-- other exits (`exit_tb`, `goto_ptr`, `goto_tb` out of the region, a helper that unwinds for a
-  coroutine switch) go back to the dispatch loop, which continues if the next TB is a member still
-  registered for this region (its export slot points to an `instance_info` of this region) and
-  returns to `tcg_qemu_tb_exec()` otherwise.
+- other exits (`exit_tb`, `goto_ptr`, `goto_tb` out of the region, and in the fiber build a helper
+  that unwinds for a coroutine switch) go back to the dispatch loop, which continues if the next TB
+  is a member still registered for this region (its export slot points to an `instance_info` of
+  this region) and returns to `tcg_qemu_tb_exec()` otherwise.
 
 TB code generation is unchanged: the merge rewrites the per-TB modules that tcg/wasm32 already
 emits. All members get an `instance_running[]` entry for the region's function and share a
-reference-counted region slot, so the module leaves the function table with its last entry. Direct
+reference-counted region slot, so the module leaves the function table with its last entry. A region
+is one module for `jitMaxModules` and `jitLiveModules`; entries are bounded by the table of
+running instances. Direct
 branches need no extra checks: an invalidated TB is unchained (`tb_reset_jump` zeroes the jump
 slot, so the `goto_tb` leaves the region), and a region cannot run across a `tb_flush` (it is only
 entered from `tcg_qemu_tb_exec()`, which finds new TBs' export slots empty).
@@ -194,9 +205,9 @@ already have a module of their own. 60 KB per function, below JavaScriptCore's ~
 optimizing tiers; members that do not fit are left out. One function per region also avoids
 Firefox's lazy tiering, which keeps many small per-TB functions in the baseline tier.
 
-Measured on the same build with `?regions=0` and the default 16 (Playwright, 4-core x86_64 sandbox,
-512 MiB, 1 vCPU; busybox in the initramfs guest, CoreMark 3000 iterations from an Alpine EROFS root,
-2 runs each):
+Measured on the same build with `?regions=0` and the default 16 (fiber build of develop 5bcdb92;
+Playwright, 4-core x86_64 sandbox, 512 MiB, 1 vCPU; busybox in the initramfs guest, CoreMark 3000
+iterations from an Alpine EROFS root, 2 runs each):
 
 | | Chromium | Firefox | WebKit |
 |---|---|---|---|
@@ -213,7 +224,7 @@ size, Chromium, one run: 4 TBs: loop 29.4 s, CoreMark 860-1003; 8: 27.4 s, 984-1
 893-1145; 32: 25.6 s, 1071-1205.
 
 Settings: `TB_REGIONS=N engines/qemu-wasm/build.sh` sets the default (16; 0 builds without regions),
-`boot.tbRegions` / `WEBPOD_TB_REGIONS` overrides it per boot. Statistics (webpod-stats.h v4):
+`boot.tbRegions` / `WEBPOD_TB_REGIONS` overrides it per boot. Statistics (webpod-stats.h v5):
 `regionMax`, `regions`, `regionTbs`, `regionGotoTb`, `regionDirect`, `regionFails`. Unit tests
 on synthetic TB modules: `node --test 'engines/qemu-wasm/test/*.test.mjs'`.
 
@@ -268,10 +279,15 @@ Cold start, headless Chromium / Firefox 159 and WebKit 27.2 (Playwright), 4-core
 
 | Milestone | Chromium | Firefox | WebKit |
 |---|---|---|---|
-| rings announced (`channels`) | 0.3 s | 0.5 s | 0.8 s |
-| guest `Run /init` (guest uptime) | 2.6 s | | |
-| `webpod: init ready` in the page | 4.8-5.1 s | 6.6-7.2 s | 7.5-7.6 s |
-| shell prompt | 5.0-5.3 s | 6.9-7.4 s | 7.8 s |
+| rings announced (`channels`) | 0.25 s | 0.4 s | 0.8 s |
+| `webpod: init ready` in the page | 3.6-3.9 s | 4.7 s | 4.7 s |
+| shell prompt | 3.7-4.0 s | 4.9 s | 4.9 s |
+
+Thread coroutines, idle main loop and fresh memory. Against develop 4425c1a
+(thread coroutines alone), same machine: init ready Chromium 4.2-4.4 s, Firefox 4.8-5.3 s, WebKit
+5.3 s; `channels` to `ram` (machine init, RAM and TCG buffer allocation) 0.4-0.65 s, now 0.05-0.12 s;
+an idle pod used 104 % of a core, now 10 % (main loop 19.5k to 200 iterations a second); QD1 4 KiB
+reads and writes over 9p and virtio-blk unchanged (2.1-2.3 ms per request).
 
 Before (bzImage gzip, SeaBIOS, Linux 6.1, gzip initramfs; same machine): init ready 11.7-12.1 s
 in Chromium and 16.3-17.1 s in Firefox; WebKit did not boot then (waitAsync, see below). Where the
@@ -314,14 +330,39 @@ Block path (in-memory disk, same setup): `mke2fs` on 64 MiB, 2 MiB random write,
   hangs in 88 boots before (with or without the futex cap alone), 0 in 100 after (Chromium 80,
   Firefox 20).
 
+- Idle main loop: emscripten's `poll()` is proxied to the engine Worker and ignores its timeout,
+  so QEMU's main loop spun on it, ~19k proxied calls a second and a core busy with an idle guest
+  (taken from the vCPU on small machines). `qemu_poll_ns` now checks readiness without waiting
+  and otherwise sleeps on a futex that `event_notifier_set` wakes (bottom halves from the ring
+  threads and vCPUs, `aio_notify`, timer changes), at most 10 ms at a time. Woken by a notifier it
+  returns at once (bottom halves and timers need no fd readiness), and the notifier wakes it
+  before its own proxied pipe write, so request latency stays that of the spinning loop.
+- Firefox keeps at most about 16k wasm modules per content process (1 GiB of executable memory,
+  64 KiB at least per module), shared by every Worker of the page; past it any compilation fails,
+  including the instantiation in a new pthread Worker ("out of memory"). The JIT keeps at
+  most `jitMaxModules` TB modules alive (Firefox default 5000 per engine, evicting the oldest), and
+  when an instantiation fails anyway it lowers the limit and runs the TB in TCI. The thread pool
+  holds 4 Workers (`-Dc_thread_count`; meson overrides a `-sPTHREAD_POOL_SIZE` in the ldflags), the
+  others are created on demand.
 - Engine threads do not use `Atomics.waitAsync` (`webpod-pre.js`, linked with `--pre-js`):
   emscripten's pthread mailbox prefers it, and in JavaScriptCore its wake-ups between Workers are
   lost or delayed up to a 30 s timeout, which starved QEMU's main loop (boot took minutes in
   Safari, never finished in Playwright WebKit). Found by.
-- Guest code translation is built without Asyncify instrumentation (`asyncify-remove.json`), so
-  its large functions stay below JSC's optimisation limit. Execution-side code stays
-  instrumented, and virtio-blk kicks from a vCPU run on the main loop (as with ioeventfd): block
-  coroutines must never switch on a vCPU stack.
+- No Asyncify: QEMU coroutines are threads (`ENGINE_COROUTINES=threads`,
+  `src/util/coroutine-fiber.c`). A coroutine's pthread runs with the identity of the thread that
+  entered it (its `__tls_base` and emscripten thread pointer: BQL flag, AioContext, RCU, coroutine
+  pool, errno, mutex owners), so coroutine code sees the same thread state as with fibers; a switch
+  is a futex handoff. Released coroutines are reused at once (`patches/0002`: coroutine pool batch
+  0), so a pod has a few coroutine threads, not one per request. `setjmp`/`longjmp` use wasm
+  exception handling (`-sSUPPORT_LONGJMP=wasm`); vCPU threads never return to their event loop, so
+  TB instances count as collected once out of the function table (`patches/0002`, `tcg/wasm32.c`).
+  The wasm module is 6.6 MB instead of 11.7 MB. Measurements:
+  (Safari/iOS: boot -7 to -31 %, fork+exec -17 to -40 %, 9p small files up to 2x faster).
+- `ENGINE_COROUTINES=fiber` builds the previous variant: emscripten fibers on Asyncify, with guest
+  code translation left uninstrumented (`asyncify-remove.json`) so its large functions stay below
+  JSC's optimisation limit; execution-side code stays instrumented, and virtio-blk kicks from
+  a vCPU run on the main loop (as with ioeventfd): block coroutines must never switch on a vCPU
+  stack.
 
 Boot to shell with a 64 MiB disk (headless, Linux, 4 cores; measured before the guest
 changes): Chromium 11.1 s, Firefox 15.5-16.0 s, WebKit 15.3-16.6 s.

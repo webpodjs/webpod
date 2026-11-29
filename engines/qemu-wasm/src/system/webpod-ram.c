@@ -42,31 +42,39 @@ static void webpod_announce_ram(Notifier *notifier, void *data)
 
 static Notifier webpod_ram_notifier = { .notify = webpod_announce_ram };
 
+/*
+ * 1500: INSTANTIATE_NUM of tcg/wasm32.h, overridable with WEBPOD_JIT_THRESHOLD.
+ * 15000: MAX_INSTANCE_ALIVE of tcg/wasm32.c, lowered with WEBPOD_JIT_MAX_MODULES (Firefox keeps
+ * at most about 16k wasm modules per process: 1 GiB of executable memory, 64 KiB per module).
+ */
 /* TBs per region (tb-regions.js), overridable with WEBPOD_TB_REGIONS; 0 builds without regions */
 #ifndef WEBPOD_TB_REGIONS_DEFAULT
 #define WEBPOD_TB_REGIONS_DEFAULT 16
 #endif
 
-/* 1500: INSTANTIATE_NUM of tcg/wasm32.h, overridable with WEBPOD_JIT_THRESHOLD. */
 WebpodStats webpod_stats = {
-    .threshold = 1500, .version = 4, .region_max = WEBPOD_TB_REGIONS_DEFAULT,
+    .threshold = 1500, .version = 5, .jit_max_modules = 15000,
+    .region_max = WEBPOD_TB_REGIONS_DEFAULT,
 };
-
-static int32_t webpod_env_int(const char *name, int32_t dflt)
-{
-    const char *v = getenv(name);
-
-    if (v && *v) {
-        long n = strtol(v, NULL, 10);
-        return n < 0 ? 0 : (n > INT32_MAX ? INT32_MAX : (int32_t)n);
-    }
-    return dflt;
-}
 
 static void webpod_ram_init(void)
 {
-    webpod_stats.threshold = webpod_env_int("WEBPOD_JIT_THRESHOLD", webpod_stats.threshold);
-    webpod_stats.region_max = webpod_env_int("WEBPOD_TB_REGIONS", webpod_stats.region_max);
+    const char *v = getenv("WEBPOD_JIT_THRESHOLD");
+
+    if (v && *v) {
+        long n = strtol(v, NULL, 10);
+        webpod_stats.threshold = n < 0 ? 0 : (n > INT32_MAX ? INT32_MAX : (int32_t)n);
+    }
+    v = getenv("WEBPOD_JIT_MAX_MODULES");
+    if (v && *v) {
+        long n = strtol(v, NULL, 10);
+        webpod_stats.jit_max_modules = n < 64 ? 64 : (n > 15000 ? 15000 : (int32_t)n);
+    }
+    v = getenv("WEBPOD_TB_REGIONS");
+    if (v && *v) {
+        long n = strtol(v, NULL, 10);
+        webpod_stats.region_max = n < 0 ? 0 : (n > 64 ? 64 : (int32_t)n);
+    }
     MAIN_THREAD_ASYNC_EM_ASM({
         var info = ({ kind: "stats", id: "stats", offset: $0, threshold: $1 });
         Module.webpodStats = info;

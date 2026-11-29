@@ -1,6 +1,6 @@
 import { defineConfig, devices } from '@playwright/test';
 
-import { BASE } from './tests/env';
+import { BASE, ports } from './tests/env';
 
 export default defineConfig({
   testDir: './tests',
@@ -16,11 +16,15 @@ export default defineConfig({
   },
   // echo.webpod.test is the fixture echo servers' name for guests (pod-boot with net=1): the guest
   // resolves every name to a fake IP and the net Worker fetches it, so the browser must resolve it
-  // to loopback ("localhost" names stay the guest's own loopback).
+  // to loopback ("localhost" names stay the guest's own loopback). WebKit has no resolver override
+  // and goes through the fixture's resolver proxy instead (lib/proxy.mjs; local origins bypass it).
   projects: [
     { name: 'chromium', use: { ...devices['Desktop Chrome'], launchOptions: { args: ['--host-resolver-rules=MAP echo.webpod.test 127.0.0.1'] } } },
     { name: 'firefox', use: { ...devices['Desktop Firefox'], launchOptions: { firefoxUserPrefs: { 'network.dns.localDomains': 'echo.webpod.test' } } } },
-    { name: 'webkit', use: { ...devices['Desktop Safari'] } },
+    {
+      name: 'webkit',
+      use: { ...devices['Desktop Safari'], proxy: { server: `http://127.0.0.1:${ports.proxy}`, bypass: 'localhost,127.0.0.1' } },
+    },
   ],
   webServer: {
     command: 'node server.mjs',

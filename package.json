@@ -1,7 +1,16 @@
 {
   "name": "webpod-monorepo",
   "private": true,
-  "workspaces": ["packages/*", "examples/*"],
+  "workspaces": [
+    "packages/abi",
+    "packages/sdk",
+    "packages/fs-worker",
+    "packages/net-worker",
+    "packages/react",
+    "packages/vite-plugin",
+    "packages/e2e",
+    "examples/*"
+  ],
   "scripts": {
     "build": "npm run build --workspaces --if-present",
     "test": "npm run test --workspaces --if-present"

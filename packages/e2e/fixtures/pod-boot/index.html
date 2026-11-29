@@ -28,21 +28,27 @@
     const diag = podDiag(log, () => JSON.stringify((result.console ?? "").slice(-300)));
     const step = diag.step;
     const withWs = q.get("ws") === "1";
+    // &boot=1: the image's published boot snapshot (/images/base/boot/) for the pod's first boot;
+    // the FS Worker then comes from a factory and memory from the snapshot unless &mem= is given.
+    const withBoot = q.get("boot") === "1";
     try {
-      const fs = await fsWorker("/fs-worker/worker.js", {
+      const makeFs = () => fsWorker("/fs-worker/worker.js", {
         podId: q.get("pod") ?? "e2e-pod-boot",
         imageUrl: "/images/base/root.erofs",
         manifestUrl: "/images/base/root.erofs.wpim",
         dataSize: 256 << 20,
         workspace: withWs ? { mountPoint: "/workspace" } : false,
       }, { onLog: (l, t) => log(`[fs ${l}] ${t}`) });
-      result.volumes = fs.blocks.map((b) => [b.serial, b.sizeBytes, b.readOnly]);
-      result.storage = fs.ephemeral;
+      const fs = withBoot ? makeFs : await makeFs();
+      if (!withBoot) {
+        result.volumes = fs.blocks.map((b) => [b.serial, b.sizeBytes, b.readOnly]);
+        result.storage = fs.ephemeral;
+      }
       result.timings.fsReady = ms();
       const withNet = q.get("net") === "1";
       const net = withNet ? netWorker("/net-worker/worker.js", { onLog: (l, t) => (log(`[net ${l}] ${t}`), (result.netLog ??= []).push(`${l}: ${t}`)) }) : undefined;
       const pod = await diag.step("boot", () => Pod.boot({
-        memory: q.get("mem") ?? "512MiB",
+        memory: q.get("mem") ?? (withBoot ? undefined : "512MiB"),
         // Keys the pod CA in the net Worker's OPFS, so phase 2 must present the same one.
         persist: withNet ? (q.get("pod") ?? "e2e-pod-boot") : undefined,
         engine: {
@@ -55,9 +61,12 @@
           createWorker: diag.createWorker,
           ...(q.has("tb") ? { tbSize: Number(q.get("tb")) } : {}),
           ...(q.get("prepare") === "0" ? { prepare: false } : {}),
+          ...(withBoot ? { bootSnapshot: "/images/base/boot/" } : {}),
         },
       }));
       result.timings.agentHello = ms();
+      result.bootedFrom = pod.backend.bootedFrom;
+      result.memory = pod.backend.host.boot.memory;
       result.timeline = pod.backend.timeline;
       result.devices = pod.backend.host.devices.map((d) => `${d.class}:${d.serial ?? d.name ?? d.id}`);
       result.blkIndirect = pod.backend.host.devices.filter((d) => d.class === "blk").map((d) => `${d.serial}:${d.indirect === true}`);

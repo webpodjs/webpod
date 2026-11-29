@@ -1,5 +1,5 @@
 diff --git a/tcg/wasm32.c b/tcg/wasm32.c
-index 6cabcfe..4e0bd14 100644
+index b1010f7..b0fdd3a 100644
 --- a/tcg/wasm32.c
 +++ b/tcg/wasm32.c
 @@ -29,6 +29,7 @@
@@ -10,7 +10,7 @@ index 6cabcfe..4e0bd14 100644
  
  __thread uintptr_t tci_tb_ptr;
  
-@@ -107,6 +108,7 @@ __thread uint32_t instance_garbage_collected_local = 0;
+@@ -117,6 +118,7 @@ __thread uint32_t instance_garbage_collected_local = 0;
  struct instance_info {
      uint8_t *tb;
      int fidx;
@@ -18,7 +18,7 @@ index 6cabcfe..4e0bd14 100644
  };
  
  #define MAX_INSTANCE_ALIVE 15000
-@@ -119,9 +121,44 @@ __thread int instance_running_end = 0;
+@@ -129,9 +131,45 @@ __thread int instance_running_end = 0;
  __thread static int to_remove_instance[TO_REMOVE_INSTANCE_SIZE];
  __thread static int to_remove_instance_idx = 0;
  
@@ -27,6 +27,7 @@ index 6cabcfe..4e0bd14 100644
 + * chained jumps are compiled with it into one module, whose single function runs them without
 + * returning here. All members get an instance_running[] entry pointing to that module; the
 + * entries share a region slot that counts them, so the module is removed with its last entry.
++ * A region is one module for jit_max_modules / jit_live_modules.
 + */
 +#define TB_REGION_LIMIT 64
 +#define TB_REGION_SLOTS 16384
@@ -58,13 +59,13 @@ index 6cabcfe..4e0bd14 100644
 +
  static bool can_add_instance()
  {
--    return qatomic_read(&instance_alive_global) < MAX_INSTANCE_ALIVE;
-+    return qatomic_read(&instance_alive_global) < MAX_INSTANCE_ALIVE &&
+-    return qatomic_read(&instance_alive_global) < webpod_stats.jit_max_modules;
++    return qatomic_read(&instance_alive_global) < webpod_stats.jit_max_modules &&
 +           entries_local + TB_REGION_LIMIT < INSTANCE_RUNNING_LEN;
  }
  
  static void inc_instance_local()
-@@ -154,11 +191,22 @@ static void remove_instance_running_local()
+@@ -165,11 +203,22 @@ static void remove_instance_running_local()
      if (instance_pending_gc_local() > 0) {
          return;
      }
@@ -92,7 +93,7 @@ index 6cabcfe..4e0bd14 100644
          instance_running_begin = (instance_running_begin + 1)%INSTANCE_RUNNING_LEN;
      }
      if (to_remove_instance_idx > 0) {
-@@ -166,17 +214,21 @@ static void remove_instance_running_local()
+@@ -185,18 +234,22 @@ static void remove_instance_running_local()
      }
  }
  
@@ -109,15 +110,17 @@ index 6cabcfe..4e0bd14 100644
      instance_running_end  = (instance_running_end+1)%INSTANCE_RUNNING_LEN;
 -    inc_instance_local();
 -    qatomic_inc(&instance_alive_global);
+-    webpod_stats.jit_live_modules = qatomic_read(&instance_alive_global);
 +    entries_local++;
 +    if (new_instance) {
 +        inc_instance_local();
 +        qatomic_inc(&instance_alive_global);
++        webpod_stats.jit_live_modules = qatomic_read(&instance_alive_global);
 +    }
  
  }
  
-@@ -196,6 +248,74 @@ static int get_instance_running_local(void *tb_ptr)
+@@ -216,6 +269,113 @@ static int get_instance_running_local(void *tb_ptr)
      return elm->fidx;
  }
  
@@ -155,8 +158,8 @@ index 6cabcfe..4e0bd14 100644
 + * table index, or 0. Members that did not fit are set to 0; counts[0..1] receive the number of
 + * goto_tb sites and of those that branch directly to a member.
 + */
-+EM_JS(int, instantiate_region, (int members_ptr, int n, int export_off, int region_id, int flags,
-+                                int counts_ptr), {
++EM_JS(int, instantiate_region_js, (int members_ptr, int n, int export_off, int region_id, int flags,
++                                   int counts_ptr), {
 +    try {
 +        const dv = new DataView(HEAP8.buffer);
 +        const tbs = [];
@@ -178,61 +181,81 @@ index 6cabcfe..4e0bd14 100644
 +        }
 +        const inst = new WebAssembly.Instance(new WebAssembly.Module(r.bytes),
 +                                              { env: { buffer: wasmMemory }, helper: helper });
++        const fidx = addFunction(inst.exports.start, 'ii');
 +        Module.__wasm32_tb.inst_gc_registry.register(inst, "instance");
-+        return addFunction(inst.exports.start, 'ii');
++        return fidx;
 +    } catch (e) {
 +        if (!Module.webpodTbRegions.error) {
 +            Module.webpodTbRegions.error = String(e);
-+            console.warn("webpod: TB region failed, using single-TB modules: " + e);
++            err("webpod: TB region failed, using single-TB modules: " + e);
 +        }
 +        return 0;
 +    }
 +});
 +
++/*
++ * webpod: a region module for the hot TB at tb_ptr and the TBs it chains to, with an entry for
++ * each member; 0 if there is none (no successors, regions off, or it could not be built).
++ */
++static int instantiate_region(void *tb_ptr)
++{
++    uint32_t members[TB_REGION_LIMIT];
++    int max = MIN(webpod_stats.region_max, TB_REGION_LIMIT);
++    int n = max > 1 ? collect_region(tb_ptr, members, max) : 1;
++    int region;
++    if (n < 2 || !(region = region_alloc())) {
++        return 0;
++    }
++    int32_t counts[2] = { 0, 0 };
++    int fidx = instantiate_region_js((int)members, n, export_vec_off, region, TB_REGION_FLAGS,
++                                     (int)counts);
++    if (fidx <= 0) {
++        region_release(region);
++        webpod_stats.region_fails++;
++        return 0;
++    }
++    int added = 0;
++    for (int i = 0; i < n; i++) {
++        /* not merged, or already running its own module */
++        if (i > 0 && (members[i] == 0 || get_instance_running_local((void *)members[i]) > 0)) {
++            continue;
++        }
++        add_instance_running_local(fidx, (void *)members[i], region, added == 0);
++        added++;
++    }
++    region_ref[region - 1] = added;
++    webpod_stats.regions++;
++    webpod_stats.region_tbs += added;
++    webpod_stats.region_goto_tb += counts[0];
++    webpod_stats.region_direct += counts[1];
++    return fidx;
++}
++
  #define MAX_EXEC_NUM 50000
  __thread int exec_cnt = MAX_EXEC_NUM;
  static inline void trysleep()
-@@ -1347,10 +1467,41 @@ uintptr_t QEMU_DISABLE_CFI tcg_qemu_tb_exec(CPUArchState *env,
+@@ -1372,7 +1532,12 @@ uintptr_t QEMU_DISABLE_CFI tcg_qemu_tb_exec(CPUArchState *env,
              res = tcg_qemu_tb_exec_tci(env);
          } else {
              double t0 = emscripten_get_now();
 -            int fidx = instantiate_wasm();
-+            uint32_t members[TB_REGION_LIMIT];
-+            int max = MIN(webpod_stats.region_max, TB_REGION_LIMIT);
-+            int n = max > 1 ? collect_region(ctx.tb_ptr, members, max) : 1;
-+            int fidx = 0, region = 0;
-+            if (n > 1 && (region = region_alloc())) {
-+                int32_t counts[2] = { 0, 0 };
-+                fidx = instantiate_region((int)members, n, export_vec_off, region,
-+                                          TB_REGION_FLAGS, (int)counts);
-+                if (fidx > 0) {
-+                    int added = 0;
-+                    for (int i = 0; i < n; i++) {
-+                        /* not merged, or already running its own module */
-+                        if (i > 0 && (members[i] == 0 ||
-+                                      get_instance_running_local((void *)members[i]) > 0)) {
-+                            continue;
-+                        }
-+                        add_instance_running_local(fidx, (void *)members[i], region, added == 0);
-+                        added++;
-+                    }
-+                    region_ref[region - 1] = added;
-+                    webpod_stats.regions++;
-+                    webpod_stats.region_tbs += added;
-+                    webpod_stats.region_goto_tb += counts[0];
-+                    webpod_stats.region_direct += counts[1];
-+                } else {
-+                    region_release(region);
-+                    webpod_stats.region_fails++;
-+                }
-+            }
-+            if (fidx <= 0) {
++            /* webpod: a region if the TB chains to others (registers its members), else one TB */
++            int fidx = instantiate_region(ctx.tb_ptr);
++            bool region = fidx > 0;
++            if (!region) {
 +                fidx = instantiate_wasm();
-+                add_instance_running_local(fidx, ctx.tb_ptr, 0, true);
 +            }
              webpod_stats.instantiate_ms += emscripten_get_now() - t0;
-             webpod_stats.instantiations++;
--            add_instance_running_local(fidx, ctx.tb_ptr);
-             res = ((wasm_func_ptr)(fidx))(&ctx);
+             if (fidx == 0) {
+                 /* webpod: out of executable memory. Keep a quarter fewer modules alive than
+@@ -1389,7 +1554,9 @@ uintptr_t QEMU_DISABLE_CFI tcg_qemu_tb_exec(CPUArchState *env,
+                 res = tcg_qemu_tb_exec_tci(env);
+             } else {
+                 webpod_stats.instantiations++;
+-                add_instance_running_local(fidx, ctx.tb_ptr);
++                if (!region) {
++                    add_instance_running_local(fidx, ctx.tb_ptr, 0, true);
++                }
+                 res = ((wasm_func_ptr)(fidx))(&ctx);
+             }
          }
-         if ((uint32_t)ctx.tb_ptr == 0) {

@@ -24,13 +24,15 @@ export function ringStates({ memory, devices }) {
  * main loop does.
  */
 function engineStats(memory, offset) {
-  const v = new DataView(memory, offset, 112);
+  const v = new DataView(memory, offset, 184);
   let s = `tci=${v.getBigUint64(16, true)} wasm=${v.getBigUint64(24, true)} inst=${v.getBigUint64(32, true)}`;
   if (v.getUint32(12, true) >= 2) {
     s += ` mainLoop=${v.getBigUint64(48, true)} bqlWaitMs=${Math.round(v.getFloat64(56, true))} bqlContended=${v.getBigUint64(64, true)}`;
   }
   // v3: where the main loop is (0 dispatching, 1 acquiring the glib context, 2 in poll, 3 retaking the BQL).
   if (v.getUint32(12, true) >= 3) s += ` mainLoopPhase=${v.getUint32(104, true)} pollTimeoutMs=${v.getInt32(108, true)}`;
+  // v5: TB regions (several TBs per wasm module, engines/qemu-wasm/tb-regions.js).
+  if (v.getUint32(12, true) >= 5) s += ` regions=${v.getBigUint64(152, true)} regionTbs=${v.getBigUint64(160, true)}`;
   return s;
 }
 

@@ -40,6 +40,9 @@ pub struct SnapshotOptions {
     pub cmdline: String,
     /// Include the NIC, as a pod with guest networking has (bootPod's default).
     pub net: bool,
+    /// Run on the console before the snapshot (e.g. `node -e 0`), whose page cache it keeps:
+    /// what it read is in the snapshot's RAM instead of fetched on first use after a resume.
+    pub warmup: Option<String>,
     pub chunk_size: u32,
     pub timeout: Duration,
 }
@@ -202,6 +205,11 @@ fn device_table(root_size: u64, data_size: u64, net: bool) -> Value {
 /// no lease when the snapshot is taken (udhcpc keeps asking) and gets one from the net Worker
 /// within about a second of the resume.
 const NATIVE_NET: &str = "hubport,hubid=0";
+
+/// The CA bundles the agent appends the pod CA to (`ca::BUNDLES`): copied up (`touch -c`) and read.
+const CA_WARMUP: &str = "for f in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt \
+    /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem /etc/ssl/ca-bundle.pem /etc/ssl/cert.pem; \
+    do [ -f \"$f\" ] && touch -c \"$f\" && cat \"$f\" >/dev/null; done; sync";
 
 /// QEMU option values escape commas by doubling them.
 fn opt_path(p: &Path) -> String {
@@ -628,10 +636,20 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
         let agent = agent.as_mut().map_err(|e| e.clone())?;
         let ready = agent.hello(o.timeout)?;
         let mut con = Console::connect(&socks["console"])?;
-        con.run(
-            "sync; echo 3 > /proc/sys/vm/drop_caches",
-            Duration::from_secs(30),
-        )?;
+        let warm = Instant::now();
+        match &o.warmup {
+            // Its page cache stays: it is what the warmup is for.
+            Some(w) => con.run(&format!("({w}) >/dev/null 2>&1; sync"), o.timeout)?,
+            None => con.run(
+                "sync; echo 3 > /proc/sys/vm/drop_caches",
+                Duration::from_secs(30),
+            )?,
+        };
+        let warmup_ms = warm.elapsed().as_millis() as u64;
+        // What the host does right after a resume: install the pod CA (the agent appends it to these
+        // bundles, crates/webpod-agent/src/ca.rs). Copied up into the data disk and read once, they
+        // are in the snapshot instead of fetched from the root image and copied up then.
+        con.run(CA_WARMUP, Duration::from_secs(30))?;
         let mut qmp = Qmp::connect(&socks["qmp"])?;
         qmp.cmd("stop", json!({}))?;
         qmp.cmd(
@@ -655,7 +673,7 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
         }
         let _ = qmp.cmd("quit", json!({}));
         Ok(
-            json!({ "agentReadyMs": ready.as_millis() as u64, "bootMs": t0.elapsed().as_millis() as u64 }),
+            json!({ "agentReadyMs": ready.as_millis() as u64, "bootMs": t0.elapsed().as_millis() as u64, "warmupMs": warmup_ms }),
         )
     })();
     if result.is_err() {
@@ -734,7 +752,8 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
         "ram": { "file": "ram.img", "manifest": ram_m.id(), "size": ram_m.image_size(), "nonZeroBytes": nonzero, "uniqueBytes": ram_m.unique_bytes(), "packed": "ram.img.wpz", "packedBytes": ram_z },
         "data": { "file": "data.img", "manifest": data_m.id(), "size": data_m.image_size(), "uniqueBytes": data_m.unique_bytes(), "packed": "data.img.wpz", "packedBytes": data_z },
         "devstate": { "file": "devstate.bin", "sha256": hex(&Sha256::digest(&dev_bytes)), "size": dev_bytes.len() },
-        "timing": { "agentReadyMs": timing["agentReadyMs"], "bootMs": timing["bootMs"], "nativeResumeCheckMs": resume_ms },
+        "warmup": o.warmup,
+        "timing": { "agentReadyMs": timing["agentReadyMs"], "bootMs": timing["bootMs"], "warmupMs": timing["warmupMs"], "nativeResumeCheckMs": resume_ms },
     });
     fs::write(
         boot.join("boot.json"),

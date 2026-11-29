@@ -10,9 +10,9 @@
 // window.__restore(snapshot) exercise the snapshot route of docs/design/snapshot.md), fs=1 (with
 // root=URL: serve the root disk, a data disk and the shared /workspace (9p) from the real FS Worker,
 // packages/fs-worker, mounted at ./fs-worker/), jit=N (JIT threshold, 2147483647 = TCI only;
-// window.__stats() reads the engine counters), statsms=N (engine posts a stats sample every N ms),
-// tb=N (TCG buffer in MiB, boot.tbSize), regions=N (TBs per region at most, boot.tbRegions; 0 = one
-// module per TB).
+// window.__stats() reads the engine counters), jitmax=N (TB modules kept alive at most,
+// boot.jitMaxModules), statsms=N (engine posts a stats sample every N ms), tb=N (TCG buffer in
+// MiB, boot.tbSize), regions=N (TBs per region at most, boot.tbRegions; 0 = one module per TB).
 import "https://unpkg.com/xterm@5.3.0/lib/xterm.js";
 import { RingConsumer, RingProducer, waitForMessage } from "./abi/index.js";
 import { MemoryDisk, serveBlock } from "./blk-mem.js";
@@ -190,6 +190,7 @@ function startEngine({ incoming = false, worker = null } = {}) {
     incoming,
     ...(params.has("jit") ? { jitThreshold: Number(params.get("jit")) } : {}),
     ...(params.has("regions") ? { tbRegions: Number(params.get("regions")) } : {}),
+    ...(params.has("jitmax") ? { jitMaxModules: Number(params.get("jitmax")) } : {}),
     ...(params.has("statsms") ? { statsIntervalMs: Number(params.get("statsms")) } : {}),
     ...(params.has("tb") ? { tbSize: Number(params.get("tb")) } : {}),
   });
@@ -331,6 +332,10 @@ window.__snapshot = async () => {
   const t = performance.now();
   await qmp({ execute: "migrate-set-capabilities", arguments: { capabilities: [{ capability: "x-ignore-shared", state: true }] } });
   await qmp({ execute: "stop" });
+  // 9p requests still in flight cannot be saved (hw/9pfs/webpod-9p.c): let them complete.
+  for (let i = 0; i < 200 && (window.__stats()?.p9Inflight ?? 0) > 0; i++) {
+    await new Promise((res) => setTimeout(res, 5));
+  }
   await qmp({ execute: "migrate", arguments: { uri: "file:" + STATE_FILE } });
   await waitMigration(qmp);
   const deviceState = await engine.fs("read", STATE_FILE);
@@ -382,12 +387,12 @@ window.__restore = async (snap, { worker = null } = {}) => {
   return { engineMs: Math.round(tBoot), fillMs: Math.round(tFill), totalMs: Math.round(performance.now() - t) };
 };
 
-/** Engine statistics of the current engine (src/include/qemu/webpod-stats.h, layout v4). */
+/** Engine statistics of the current engine (src/include/qemu/webpod-stats.h, layout v5). */
 window.__stats = () => {
   const e = window.__engine;
   const c = window.__channels;
   if (!e?.stats || !c) return null;
-  const v = new DataView(c.memory, e.stats.offset, 152);
+  const v = new DataView(c.memory, e.stats.offset, 184);
   const u64 = (o) => Number(v.getBigUint64(o, true));
   return {
     threshold: v.getInt32(8, true), version: v.getUint32(12, true),
@@ -396,8 +401,11 @@ window.__stats = () => {
     bqlWaitMs: Math.round(v.getFloat64(56, true)), bqlContended: u64(64), chardevTxFull: u64(72),
     netTxFull: u64(80), blkRingFull: u64(88), p9RingFull: u64(96),
     mainLoopPhase: v.getUint32(104, true), pollTimeoutMs: v.getInt32(108, true),
-    regionMax: v.getInt32(112, true), regionFails: v.getUint32(116, true), regions: u64(120),
-    regionTbs: u64(128), regionGotoTb: u64(136), regionDirect: u64(144),
+    jitMaxModules: v.getInt32(112, true), jitLiveModules: v.getUint32(116, true),
+    jitFailures: v.getUint32(120, true), watchdogTicks: v.getUint32(124, true), pollSleeps: u64(128),
+    p9Inflight: v.getUint32(136, true), regionMax: v.getInt32(144, true),
+    regionFails: v.getUint32(148, true), regions: u64(152), regionTbs: u64(160),
+    regionGotoTb: u64(168), regionDirect: u64(176),
   };
 };
 window.__jitStats = window.__stats;

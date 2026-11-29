@@ -9,9 +9,10 @@
 //   - member bodies are inlined into a br_table switch inside a loop, their returns become
 //     branches out of the member;
 //   - a chained goto_tb whose target is a member branches to that member directly;
-//   - other exits (exit_tb, goto_ptr, goto_tb out of the region, a helper that unwinds for a
-//     coroutine switch) go back to the dispatcher, which continues with the next TB if it is a
-//     member still registered for this region and returns to tcg_qemu_tb_exec() otherwise.
+//   - other exits (exit_tb, goto_ptr, goto_tb out of the region, and in the fiber build a helper
+//     that unwinds for a coroutine switch) go back to the dispatcher, which continues with the
+//     next TB if it is a member still registered for this region and returns to
+//     tcg_qemu_tb_exec() otherwise.
 //
 // Members share the module's globals (TCG registers, block_ptr): only one TB runs at a time and
 // registers are dead between TBs. A member resumed after an unwind is entered again through the

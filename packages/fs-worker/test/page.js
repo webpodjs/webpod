@@ -171,20 +171,43 @@ async function run() {
     p9(118, 4, u32(1), u64(0), u32(5), enc.encode("guest")), p9(120, 5, u32(1))]);
   check("9p session", rep.length === 6 && rep.map((m) => m[4]).join() === "101,105,111,15,119,121", rep.map((m) => m[4]));
 
-  // Page side over the PodFs port.
+  // Page side over the PodFs port. Its changes are replayed by the "agent" (as FsNotify does: a
+  // create is renamed away and back), through the same 9P session: writes that create resolve
+  // only once that is done. 9P exchanges are serialized (one reply queue).
+  let p9q = Promise.resolve();
+  const p9x = (msgs) => (p9q = p9q.then(() => exchange(ws, msgs)));
+  let p9tag = 500;
+  const replayed = [];
+  const replay = async (path) => {
+    const parts = path.replace(/^\/workspace\/?/, "").split("/");
+    const name = parts.pop();
+    const out = await p9x([p9(110, p9tag++, u32(0), u32(900), u16(parts.length), ...parts),
+      p9(74, p9tag++, u32(900), name, u32(900), name + ".~wp"), p9(74, p9tag++, u32(900), name + ".~wp", u32(900), name), p9(120, p9tag++, u32(900))]);
+    replayed.push({ path, at: performance.now(), ok: out.every((m) => m[4] !== 7) });
+  };
   const { port1, port2 } = new MessageChannel();
   wk.w.postMessage({ type: "fs-port", port: port2 }, [port2]);
   const pageChanges = [];
-  const fs = createWorkspaceFs(port1, { onPageChanges: (e) => pageChanges.push(...e) });
+  const fs = createWorkspaceFs(port1, { onPageChanges: (e) => {
+    pageChanges.push(...e);
+    for (const c of e) if (c.type === "create") replay(c.path);
+  } });
   const watched = [];
   await fs.watch("/workspace", (e) => watched.push(...e), { recursive: true });
   check("page reads guest file", (await fs.readFile("/workspace/g.txt", "utf8")) === "guest");
   await fs.mkdir("/workspace/src/deep", { recursive: true });
   await fs.writeFile("/workspace/src/p.txt", "from page");
-  rep = await exchange(ws, [p9(110, 6, u32(0), u32(2), u16(2), "src", "p.txt"), p9(12, 7, u32(2), u32(0)), p9(116, 8, u32(2), u64(0), u32(100))]);
+  const written = performance.now();
+  const pr = replayed.find((x) => x.path === "/workspace/src/p.txt");
+  check("a page create resolves after the guest replayed it", pr?.ok && pr.at <= written && written - pr.at < 1000, { replayed, written });
+  rep = await p9x([p9(110, 6, u32(0), u32(2), u16(2), "src", "p.txt"), p9(12, 7, u32(2), u32(0)), p9(116, 8, u32(2), u64(0), u32(100))]);
   const rd = rep[2];
   check("guest reads page file", dec.decode(rd.subarray(11, 11 + new DataView(rd.buffer, rd.byteOffset).getUint32(7, true))) === "from page");
-  rep = await exchange(ws, [p9(110, 9, u32(0), u32(3), u16(0)), p9(14, 10, u32(3), "later.txt", u32(0o102), u32(0o600), u32(1000)), p9(120, 11, u32(3))]);
+  rep = await p9x([p9(110, 9, u32(0), u32(3), u16(0)), p9(14, 10, u32(3), "later.txt", u32(0o102), u32(0o600), u32(1000)), p9(120, 11, u32(3))]);
+  // Changes to existing files do not wait for a replay.
+  let t0 = performance.now();
+  await fs.chmod("/workspace/src/p.txt", 0o644);
+  const modifyMs = performance.now() - t0;
   await new Promise((res) => setTimeout(res, 150));
   check("onPageChanges gets page changes", pageChanges.some((e) => e.type === "create" && e.path === "/workspace/src/p.txt"), pageChanges);
   check("watch gets guest changes", watched.some((e) => e.type === "create" && e.path === "/workspace/later.txt"), watched);
@@ -194,6 +217,15 @@ async function run() {
   const stats = await wk.request({ type: "stats" }, (m) => m.type === "stats");
   check("lazy root fetched little", stats.root.fetchedBytes > 0 && stats.root.fetchedBytes < image.length, stats.root);
   fs.close();
+  // With nobody replaying (the replaying client is closed), a create waits 2 s at most.
+  const sc = new MessageChannel();
+  wk.w.postMessage({ type: "fs-port", port: sc.port2 }, [sc.port2]);
+  const silent = createWorkspaceFs(sc.port1, { onPageChanges: () => {} });
+  t0 = performance.now();
+  await silent.writeFile("/workspace/src/deep/unreplayed.txt", "x");
+  const unreplayedMs = performance.now() - t0;
+  silent.close();
+  check("only creates and deletes wait, and not forever", modifyMs < 500 && unreplayedMs > 1500 && unreplayedMs < 4000, { modifyMs, unreplayedMs });
 
   // Stop, restart: everything persists.
   await wk.request({ type: "stop" }, (m) => m.type === "stopped");
@@ -265,6 +297,15 @@ async function run() {
   const expected = ram.slice();
   const deviceState = new Uint8Array(300 * 1024).map((_, i) => (i * 31) & 255);
   const meta = { engine: "e2e-engine", machine: "pc", cpus: "1", ram: String(ramSize), devices: "d1", kernel: "k1", cmdline: "console=hvc0 quiet" }; // spaces: stored as "+"
+  // The guest's 9P session at the snapshot: a file open for writing, another open and unlinked.
+  rep = await exchange(r.dev(2), [
+    p9(100, 0xffff, u32(65536), "9P2000.L"), p9(104, 1, u32(0), u32(0xffffffff), "u", "", u32(1000)),
+    p9(110, 2, u32(0), u32(1), u16(0)), p9(14, 3, u32(1), "live.txt", u32(0o102), u32(0o644), u32(1000)),
+    p9(118, 4, u32(1), u64(0), u32(4), enc.encode("live")),
+    p9(110, 5, u32(0), u32(2), u16(0)), p9(14, 6, u32(2), "orphan.txt", u32(0o102), u32(0o644), u32(1000)),
+    p9(118, 7, u32(2), u64(0), u32(6), enc.encode("orphan")), p9(76, 8, u32(0), "orphan.txt", u32(0)),
+  ]);
+  check("9P session before the memory snapshot", rep.length === 9 && rep.every((m) => m[4] !== 7), rep.map((m) => m[4]));
   let t = performance.now();
   const ms = await wk.request({ type: "snapshot-memory", name: "m1", memory: engineMemory, ramOffset, ramSize, deviceState, meta }, (m) => m.type === "snapshot-memory" || m.type === "error");
   const saveMs = performance.now() - t;
@@ -294,6 +335,17 @@ async function run() {
   check("prefetched RAM restores the same", same2 && mr2.deviceState.every((b, i) => b === deviceState[i]), pf.type === "error" ? pf : { prefetchMs, copyMs });
   const none = await wk.request({ type: "prefetch-memory", name: "nope" }, (m) => m.type === "memory-prefetched" || m.type === "error");
   check("prefetch of an unknown snapshot fails", none.type === "error" && /prefetch-memory/.test(none.message), none);
+  check("no 9P session to continue without init.restore", mr.workspaceSession === false && ms.info.volumes.p9, mr.workspaceSession);
+  // A new FS Worker resumes the snapshot (disks and workspace at init, then RAM): the guest's fids
+  // read on, the unlinked file's included.
+  await wk.request({ type: "stop" }, (m) => m.type === "stopped");
+  wk.w.terminate();
+  ({ wk, vol, r } = await boot(image, { restore: "m1" }));
+  const mr3 = await wk.request({ type: "restore-memory", name: "m1", memory: engineMemory, ramOffset, ramSize, meta }, (m) => m.type === "memory-restored" || m.type === "error");
+  rep = await exchange(r.dev(2), [p9(116, 20, u32(1), u64(0), u32(100)), p9(116, 21, u32(2), u64(0), u32(100))]);
+  const rread = (m) => (m[4] === 117 ? dec.decode(m.subarray(11, 11 + new DataView(m.buffer, m.byteOffset).getUint32(7, true))) : `Rlerror ${m[4]}`);
+  check("9P session restored with the memory snapshot", mr3.workspaceSession === true && rep.length === 2 && rread(rep[0]) === "live" && rread(rep[1]) === "orphan",
+    [mr3.type === "error" ? mr3 : mr3.workspaceSession, ...rep.map(rread)]);
   timings.memory = { ramMiB: ramSize >> 20, real: !!ramImage, nonZeroMiB: +(mr.bytes / 1048576).toFixed(1), saveMs: Math.round(saveMs), restoreMs: Math.round(restoreMs), prefetchMs: Math.round(prefetchMs), copyMs: Math.round(copyMs) };
 
   // A published boot snapshot (webpod-build snapshot output), when the server has one.

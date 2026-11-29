@@ -1,11 +1,11 @@
 /*
  * webpod engine statistics, in shared memory so the host can read them at any time without going
  * through QMP (the main loop may be starved). Announced once as
- * Module.onWebpodChannel({ kind: "stats", offset }). Layout v4 (little-endian):
+ * Module.onWebpodChannel({ kind: "stats", offset }). Layout v5 (little-endian):
  *
  * 0 f64 instantiate_ms time spent instantiating TB wasm modules
  *    8 i32 threshold          TCI executions before a TB is compiled (WEBPOD_JIT_THRESHOLD)
- *   12 u32 version            4
+ *   12 u32 version            5
  *   16 u64 tci_execs          TB executions in the TCI interpreter
  *   24 u64 wasm_execs         calls into TB wasm modules (one call runs every TB of a region
  *                             until it leaves the region)
@@ -21,13 +21,24 @@
  *  104 u32 main_loop_phase    0 dispatching, 1 acquiring the glib context, 2 in poll,
  *                             3 re-acquiring the BQL (where a starved main loop sits)
  *  108 i32 poll_timeout_ms    timeout of the last main loop poll (-1 = none)
- *  112 i32 region_max         TBs per region at most (WEBPOD_TB_REGIONS, tb-regions.js; 0 or 1:
+ *  112 i32 jit_max_modules    TB modules kept alive at most (WEBPOD_JIT_MAX_MODULES; lowered
+ *                             when an instantiation fails for lack of executable memory)
+ *  116 u32 jit_live_modules   TB modules alive (instantiated and not yet garbage collected)
+ *  120 u32 jit_failures       TB module instantiations that failed (executable memory)
+ *  124 u32 watchdog_ticks     mailbox watchdog runs, written by the engine Worker (host/engine-worker.js):
+ *                             frozen while the main loop is stuck means that Worker is blocked
+ *  128 u64 poll_sleeps        main loop polls that found nothing ready and slept
+ *  136 u32 p9_inflight        9p requests in flight (hw/9pfs/webpod-9p.c): save a snapshot once
+ *                             it is 0 after stop
+ *  140 u32 (reserved)
+ *  144 i32 region_max         TBs per region at most (WEBPOD_TB_REGIONS, tb-regions.js; 0 or 1:
  *                             no regions)
- *  116 u32 region_fails       regions that could not be built (single-TB module instead)
- *  120 u64 regions            region modules instantiated
- *  128 u64 region_tbs         TBs registered as region members
- *  136 u64 region_goto_tb     goto_tb sites in region members
- *  144 u64 region_direct      of those, sites that branch to their target within the region
+ *  148 u32 region_fails       regions that could not be built (single-TB module instead)
+ *  152 u64 regions            region modules instantiated (one module each, as jit_max_modules
+ *                             and jit_live_modules count them)
+ *  160 u64 region_tbs         TBs registered as region members
+ *  168 u64 region_goto_tb     goto_tb sites in region members
+ *  176 u64 region_direct      of those, sites that branch to their target within the region
  *
  * Counters are updated without atomics: approximate under MTTCG.
  *
@@ -53,6 +64,13 @@ typedef struct WebpodStats {
     uint64_t p9_ring_full;
     uint32_t main_loop_phase;
     int32_t poll_timeout_ms;
+    int32_t jit_max_modules;
+    uint32_t jit_live_modules;
+    uint32_t jit_failures;
+    uint32_t watchdog_ticks;
+    uint64_t poll_sleeps;
+    uint32_t p9_inflight;
+    uint32_t reserved;
     int32_t region_max;
     uint32_t region_fails;
     uint64_t regions;
@@ -66,5 +84,11 @@ extern WebpodStats webpod_stats __attribute__((weak));
 
 #define WEBPOD_STAT_INC(field) \
     do { if (&webpod_stats) { webpod_stats.field++; } } while (0)
+
+/*
+ * Main loop wake-up word (util/qemu-timer.c): qemu_poll_ns() sleeps on it when nothing is ready,
+ * event_notifier_set() increments it and wakes the sleeper.
+ */
+extern int webpod_main_wake;
 
 #endif
