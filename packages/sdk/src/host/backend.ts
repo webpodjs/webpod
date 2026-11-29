@@ -5,6 +5,7 @@ import { type BlockAttachment, type BootEvent, type EngineWorker, type EngineExi
 import type { FsEphemeral, FsWorkerAttachment, NetPortSink, SnapshotInfo } from "./devices.js";
 import type { FsEvent } from "../types.js";
 import { WebPodError } from "../errors.js";
+import { snapshotBinding } from "./binding.js";
 import { constrainedDevice } from "../features.js";
 import { hiddenNote, visibleDeadline, visibleTimeout } from "../timers.js";
 import { createWorkspaceFs } from "../fs/workspace.js";
@@ -110,23 +111,12 @@ export interface PodSnapshots {
 
 const STATE_FILE = "/tmp/webpod-snapshot.state";
 
-/** What a memory snapshot is bound to: resuming on anything else would corrupt the guest. */
 /** Snapshot metadata is string-valued (FS Worker snapshot index). */
 const stringMeta = (meta: Record<string, unknown>): Record<string, string> =>
   Object.fromEntries(Object.entries(meta).map(([k, v]) => [k, typeof v === "string" ? v : JSON.stringify(v)]));
 
-function binding(host: PodHost, config: PodConfig, cmdline: string): Record<string, string> {
-  return stringMeta({
-    // Prefer the build's identity (commit + wasm hash) over file names.
-    engine: host.manifest.build ?? host.manifest.assets?.wasm ?? host.manifest.engine,
-    machine: `${host.manifest.arch}/pc`,
-    cpus: config.cpus,
-    ram: host.ram.reduce((n, r) => n + r.size, 0),
-    devices: host.devices.map((d) => `${d.slot}:${d.class}:${d.serial ?? d.name ?? d.id}:${d.sizeBytes ?? ""}`).join(","),
-    kernel: host.manifest.kernel ?? host.manifest.assets?.data ?? "",
-    cmdline,
-  });
-}
+/** What a memory snapshot is bound to (docs/design/snapshot.md §2): resuming on anything else would corrupt the guest. */
+const binding = async (host: PodHost): Promise<Record<string, string>> => snapshotBinding(host.manifest, host.boot, await host.engineArgs());
 
 async function qmpUntil(host: PodHost, command: string, done: (r: { status?: string }) => boolean, timeoutMs = 30000): Promise<{ status?: string }> {
   let expired: string | undefined;
@@ -252,7 +242,6 @@ async function bootEngine(
       if (line.length > 4096) line = line.slice(-4096);
     }
   })().catch(() => {});
-  const cmdline = [host.manifest.defaultCmdline, options.cmdline].filter(Boolean).join(" ");
   if (snapshot !== undefined) {
     void prefetch?.then((m) => host.mark(`ram prefetched (${Math.round(Number(m.bytes ?? 0) / 1e6)} MB)`), () => {});
     try {
@@ -262,7 +251,7 @@ async function bootEngine(
       if (blocks.length !== 1) throw new WebPodError("UNSUPPORTED", `cannot restore ${blocks.length} RAM blocks`);
       const [ram] = blocks;
       const restored = await fsAttachment.worker.request(
-        { type: "restore-memory", name: snapshot, memory: host.memory, ramOffset: ram.offset, ramSize: ram.size, meta: binding(host, config, cmdline), fresh: true },
+        { type: "restore-memory", name: snapshot, memory: host.memory, ramOffset: ram.offset, ramSize: ram.size, meta: await binding(host), fresh: true },
         (m) => m.type === "memory-restored" && m.name === snapshot,
       );
       host.mark("ram restored");
@@ -350,6 +339,8 @@ async function bootEngine(
     async snapshotMemory(name, meta = {}) {
       if (!host.qmp || host.ram.length !== 1 || !fs) throw new WebPodError("UNSUPPORTED", "engine or FS Worker cannot take memory snapshots");
       const [ram] = host.ram;
+      // Before the guest is paused: an engine that cannot bind snapshots fails here.
+      const bound = { ...stringMeta(meta), ...(await binding(host)) };
       // Fewer non-zero pages: drop the guest's page cache first.
       await ready.spawn({ command: "sh", args: ["-c", "sync; echo 3 > /proc/sys/vm/drop_caches"] }).exit.catch(() => {});
       const qmp = host.qmp;
@@ -361,7 +352,7 @@ async function bootEngine(
         const deviceState = await host.engineFs("read", STATE_FILE);
         if (!deviceState) throw new WebPodError("EIO", "engine returned no device state");
         const reply = await fs.worker.request(
-          { type: "snapshot-memory", name, memory: host.memory, ramOffset: ram.offset, ramSize: ram.size, deviceState, meta: { ...stringMeta(meta), ...binding(host, config, cmdline) } },
+          { type: "snapshot-memory", name, memory: host.memory, ramOffset: ram.offset, ramSize: ram.size, deviceState, meta: bound },
           (m) => m.type === "snapshot-memory",
           [deviceState.buffer],
         );

@@ -11,7 +11,18 @@ import { Pod, PodHost, RingConsumer, RingProducer, WebPodError, fsWorker, initRi
 const agentBin = process.env.WEBPOD_AGENT_BIN ?? fileURLToPath(new URL("../../../target/debug/webpod-agent", import.meta.url));
 const skip = existsSync(agentBin) ? false : `agent binary not built: ${agentBin}`;
 const mockUrl = new URL("./fixtures/mock-engine.mjs", import.meta.url);
-const manifest = { abi: 1, engine: "mock", arch: "x86_64", worker: "mock-engine.mjs", threads: true, maxCpus: 4, defaultCmdline: "console=hvc0" };
+const manifest = {
+  abi: 1,
+  engine: "mock",
+  arch: "x86_64",
+  worker: "mock-engine.mjs",
+  threads: true,
+  maxCpus: 4,
+  defaultCmdline: "console=hvc0",
+  assets: { qemuArgs: "mock-qemu-args.mjs" },
+  build: { commit: "mock", wasm: "0".repeat(64) },
+  kernel: { vmlinux: "1".repeat(64), initramfs: "2".repeat(64) },
+};
 
 function nodeWorker(data = {}) {
   return (url, type) => {
@@ -99,7 +110,7 @@ test("Pod.boot prepares the engine while the FS Worker opens, then boots it", { 
   });
   try {
     assert.ok(fsOpened);
-    assert.ok(logs.includes("mock engine prepared: memory=256M tbSize=256 assets=0"), JSON.stringify(logs));
+    assert.ok(logs.includes("mock engine prepared: memory=256M tbSize=256 assets=1"), JSON.stringify(logs));
     const events = pod.backend.timeline.map((e) => e.event);
     assert.ok(events.indexOf("prepared") > events.indexOf("worker") && events.indexOf("prepared") < events.indexOf("channels"), JSON.stringify(events));
     assert.equal((await pod.exec("echo", ["ok"])).stdout, "ok\n");
@@ -119,7 +130,7 @@ test("engine.prepare false; an engine prepared ahead of Pod.boot is used once", 
   await prepared.ready;
   pod = await Pod.boot({ memory: "256MiB", engine: engine({ prepared, onLog: (l, t) => logs.push(t) }) });
   try {
-    assert.ok(logs.includes("mock engine prepared: memory=256M tbSize=undefined assets=0"), JSON.stringify(logs));
+    assert.ok(logs.includes("mock engine prepared: memory=256M tbSize=undefined assets=1"), JSON.stringify(logs));
     assert.equal((await pod.exec("echo", ["ahead"])).stdout, "ahead\n");
     await assert.rejects(PodHost.start({ manifestUrl: "http://x/manifest.json", memoryBytes: 1 << 28, cpus: 1, prepared }), (e) => e.code === "EINVAL");
   } finally {
