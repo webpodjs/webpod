@@ -15,6 +15,8 @@ let workspace = null;
 let snapshots = null;
 /** The snapshot whose 9P session the workspace continues (restored at init), if any. */
 let restoredSession = null;
+/** restore-memory succeeded in this Worker. */
+let ramResumed = false;
 let attached = 0;
 let stopping = false;
 const pumps = [];
@@ -259,7 +261,10 @@ function onAttach(m) {
 async function onStop() {
   stopping = true;
   await Promise.allSettled(pumps);
-  await snapshots?.persistRam().catch(() => {});
+  // An imported boot snapshot's RAM: stored if the pod resumed from it, else dropped (a cold boot
+  // follows; the next import downloads what the store lacks).
+  if (ramResumed) await snapshots?.persistRam().catch(() => {});
+  else snapshots?.discardUnpersisted();
   flushEvents();
   await workspace?.close();
   await volumes?.close();
@@ -296,6 +301,7 @@ self.onmessage = async ({ data: m }) => {
         const r = await restoreMemory(m);
         post({ type: "memory-restored", ...r }, [r.deviceState.buffer]);
         // A boot snapshot's RAM is stored once the pod is up (import kept it in memory).
+        ramResumed = true;
         setTimeout(() => snapshots?.persistRam().catch((e) => log("warn", `persist RAM: ${e?.message ?? e}`)), 3000);
         return;
       }

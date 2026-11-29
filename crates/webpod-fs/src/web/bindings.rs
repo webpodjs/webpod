@@ -1051,9 +1051,19 @@ impl SnapshotStore {
 
     /// Resolves to whether a snapshot was deleted (unreferenced chunks are freed).
     pub fn delete(&self, name: String) -> Promise {
+        let unpersisted = self.unpersisted.clone();
         with_snaps!(self, |s| async {
+            // Stored first, so the delete frees them too (else they would stay unreferenced).
+            drain(&unpersisted, s.store()).await.map_err(err_js)?;
             Ok(JsValue::from_bool(s.delete(&name).await.map_err(err_js)?))
         })
+    }
+
+    /// Forgets the RAM chunks `importBoot` kept unstored (its pod did not resume from them: a
+    /// later import downloads what the store lacks).
+    #[wasm_bindgen(js_name = discardUnpersisted)]
+    pub fn discard_unpersisted(&self) {
+        self.unpersisted.borrow_mut().clear();
     }
 
     /// Writes snapshot `name` as one tar file and resolves to it: a `File` in OPFS
@@ -1190,16 +1200,18 @@ impl SnapshotStore {
         );
         future_to_promise(async move {
             loop {
-                let batch: Vec<_> = {
-                    let mut p = pending.borrow_mut();
-                    let n = p.len().min(4);
-                    p.drain(..n).collect()
-                };
-                if batch.is_empty() {
-                    return Ok(JsValue::UNDEFINED);
-                }
                 {
+                    // Taken and written under one ticket: another persistRam (or a drain) that
+                    // finds nothing pending then knows it is all stored.
                     let _t = fifo.ticket().await;
+                    let batch: Vec<_> = {
+                        let mut p = pending.borrow_mut();
+                        let n = p.len().min(4);
+                        p.drain(..n).collect()
+                    };
+                    if batch.is_empty() {
+                        return Ok(JsValue::UNDEFINED);
+                    }
                     let mut s = snaps
                         .borrow_mut()
                         .take()

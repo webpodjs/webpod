@@ -51,8 +51,8 @@ async fn join_all<F: Future>(futs: Vec<F>) -> Vec<F::Output> {
 /// room in the pack), up to `max_fetch` bytes each and `parallel` at a time, each through a
 /// fetcher of its own from `fetcher`. The pack's index is loaded only if a chunk is missing.
 /// `on_chunk` gets every chunk downloaded (first index, verified data), which is stored too
-/// unless `persist` is false (the caller stores it later). Returns the pack bytes downloaded,
-/// index excluded (`pack.transferred()`).
+/// unless `persist` is false (the caller stores it later). Returns the bytes of the ranges
+/// downloaded; the index's, when this loaded it, are counted in `pack.transferred()` instead.
 #[allow(clippy::too_many_arguments)]
 pub async fn import_packed<F: RangeFetcher, S: BlobStore>(
     pack: &mut PackedFetcher<F>,

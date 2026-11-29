@@ -115,7 +115,13 @@ impl BlobStore for OpfsBlobStore {
         let Some(d) = self.dir(&parts, false).await? else {
             return Ok(false);
         };
-        Ok(file(&d, name, false).await?.is_some())
+        let Some(fh) = file(&d, name, false).await? else {
+            return Ok(false);
+        };
+        // An empty file is a write cut short (the page closed between creating it and writing):
+        // not there, so an import downloads it again. Blobs are never empty.
+        let f = await_promise(fh.get_file()).await?;
+        Ok(get(&f, "size")?.as_f64().unwrap_or(0.0) > 0.0)
     }
 
     async fn delete(&mut self, key: &str) -> Result<()> {
