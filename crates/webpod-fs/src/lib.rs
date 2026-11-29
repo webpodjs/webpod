@@ -6,14 +6,21 @@
 //! which coalesces adjacent requests into larger backend operations.
 
 mod batch;
+mod blk_server;
+mod chunk;
 mod device;
 mod error;
 mod memory;
 
 pub use batch::{Request, Segment, plan, plan_with_block_size};
+pub use blk_server::{BlkServer, Completion};
+pub use chunk::{ChunkSpan, split as split_chunks};
 pub use device::{BlockDevice, Geometry};
 pub use error::{Error, Result};
 pub use memory::MemoryBlockDevice;
+
+#[cfg(target_arch = "wasm32")]
+pub mod web;
 
 #[cfg(test)]
 pub(crate) mod testutil;

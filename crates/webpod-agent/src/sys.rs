@@ -1,0 +1,118 @@
+//! Thin libc wrappers: vsock sockets, PTYs, signals.
+
+use std::fs::File;
+use std::io;
+use std::os::fd::{FromRawFd, OwnedFd};
+
+fn check(ret: libc::c_int) -> io::Result<libc::c_int> {
+    if ret < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(ret)
+    }
+}
+
+fn vsock_addr(cid: u32, port: u32) -> libc::sockaddr_vm {
+    // SAFETY: sockaddr_vm is plain old data; all-zero is a valid value.
+    let mut addr: libc::sockaddr_vm = unsafe { std::mem::zeroed() };
+    addr.svm_family = libc::AF_VSOCK as libc::sa_family_t;
+    addr.svm_cid = cid;
+    addr.svm_port = port;
+    addr
+}
+
+fn vsock_socket() -> io::Result<OwnedFd> {
+    // SAFETY: plain syscall; the returned fd is owned by the OwnedFd.
+    let fd =
+        check(unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) })?;
+    // SAFETY: fd was just returned by socket() and is not owned elsewhere.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+const VSOCK_ADDR_LEN: libc::socklen_t = std::mem::size_of::<libc::sockaddr_vm>() as libc::socklen_t;
+
+/// Connects to `cid:port` (the host is CID 2).
+pub fn vsock_connect(cid: u32, port: u32) -> io::Result<File> {
+    use std::os::fd::AsRawFd;
+    let sock = vsock_socket()?;
+    let addr = vsock_addr(cid, port);
+    // SAFETY: addr is a valid sockaddr_vm of the given length.
+    check(unsafe { libc::connect(sock.as_raw_fd(), (&raw const addr).cast(), VSOCK_ADDR_LEN) })?;
+    Ok(File::from(sock))
+}
+
+/// Listens on `port` for any CID and accepts one connection.
+pub fn vsock_accept(port: u32) -> io::Result<File> {
+    use std::os::fd::AsRawFd;
+    let sock = vsock_socket()?;
+    let addr = vsock_addr(libc::VMADDR_CID_ANY, port);
+    // SAFETY: addr is a valid sockaddr_vm of the given length.
+    check(unsafe { libc::bind(sock.as_raw_fd(), (&raw const addr).cast(), VSOCK_ADDR_LEN) })?;
+    // SAFETY: plain syscall on a socket we own.
+    check(unsafe { libc::listen(sock.as_raw_fd(), 1) })?;
+    // SAFETY: null address arguments are allowed by accept4.
+    let fd = check(unsafe {
+        libc::accept4(
+            sock.as_raw_fd(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            libc::SOCK_CLOEXEC,
+        )
+    })?;
+    // SAFETY: fd was just returned by accept4 and is not owned elsewhere.
+    Ok(File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
+}
+
+fn winsize(cols: u16, rows: u16) -> libc::winsize {
+    libc::winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    }
+}
+
+/// Opens a PTY pair sized `cols` x `rows`; returns (master, slave).
+pub fn openpty(cols: u16, rows: u16) -> io::Result<(OwnedFd, OwnedFd)> {
+    let (mut master, mut slave) = (-1, -1);
+    let ws = winsize(cols, rows);
+    // SAFETY: out-pointers are valid; name and termios may be null.
+    check(unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            &ws,
+        )
+    })?;
+    // SAFETY: openpty returned two fresh fds that nothing else owns.
+    let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+    for fd in [&master, &slave] {
+        use std::os::fd::AsRawFd;
+        // SAFETY: plain fcntl on an fd we own.
+        check(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) })?;
+    }
+    Ok((master, slave))
+}
+
+pub fn set_winsize(fd: libc::c_int, cols: u16, rows: u16) -> io::Result<()> {
+    let ws = winsize(cols, rows);
+    // SAFETY: TIOCSWINSZ reads a winsize from the pointer.
+    check(unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &ws) }).map(drop)
+}
+
+/// For `pre_exec` in a PTY child: new session with stdin (the slave) as controlling terminal.
+pub fn become_session_leader() -> io::Result<()> {
+    // SAFETY: async-signal-safe syscalls, called between fork and exec.
+    unsafe {
+        check(libc::setsid())?;
+        check(libc::ioctl(0, libc::TIOCSCTTY, 0))?;
+    }
+    Ok(())
+}
+
+pub fn kill(pid: u32, signal: u8) -> io::Result<()> {
+    // SAFETY: plain syscall.
+    check(unsafe { libc::kill(pid as libc::pid_t, libc::c_int::from(signal)) }).map(drop)
+}

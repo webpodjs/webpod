@@ -1,0 +1,173 @@
+use wasm_bindgen::JsCast;
+use web_sys::{
+    FileSystemDirectoryHandle, FileSystemFileHandle, FileSystemGetDirectoryOptions,
+    FileSystemGetFileOptions, FileSystemReadWriteOptions, FileSystemSyncAccessHandle,
+};
+
+use super::js::{await_promise, js_err, storage};
+use crate::device::{BlockDevice, Geometry};
+use crate::error::{Error, Result};
+
+/// A block device stored in one OPFS file, accessed through a `FileSystemSyncAccessHandle`.
+///
+/// Must live in a dedicated worker (the FS Worker), which then owns the handle exclusively.
+/// The file grows lazily: reads past its end return zeros, writes extend it.
+pub struct OpfsBlockDevice {
+    handle: FileSystemSyncAccessHandle,
+    geometry: Geometry,
+}
+
+impl OpfsBlockDevice {
+    /// Opens (creating if needed) the OPFS file at `path` (`/`-separated, relative to the
+    /// origin's OPFS root) as a device of `num_blocks` blocks of `block_size` bytes.
+    pub async fn open(
+        path: &str,
+        block_size: u32,
+        num_blocks: u64,
+        read_only: bool,
+    ) -> Result<Self> {
+        assert!(
+            block_size >= 512 && block_size.is_power_of_two(),
+            "bad block size {block_size}"
+        );
+        let file = file_handle(path, !read_only).await?;
+        let handle: FileSystemSyncAccessHandle = await_promise(file.create_sync_access_handle())
+            .await?
+            .unchecked_into();
+        Ok(Self {
+            handle,
+            geometry: Geometry {
+                block_size,
+                num_blocks,
+                read_only,
+            },
+        })
+    }
+
+    /// Current size of the backing file, in bytes (may be less than the device size).
+    pub fn file_size(&self) -> Result<u64> {
+        Ok(self.handle.get_size().map_err(js_err)? as u64)
+    }
+
+    fn offset(&self, lba: u64) -> f64 {
+        (lba * u64::from(self.geometry.block_size)) as f64
+    }
+
+    fn read_at(&self, mut at: f64, mut buf: &mut [u8]) -> Result<()> {
+        let opts = FileSystemReadWriteOptions::new();
+        while !buf.is_empty() {
+            opts.set_at(at);
+            let n = self
+                .handle
+                .read_with_u8_array_and_options(buf, &opts)
+                .map_err(js_err)? as usize;
+            if n == 0 {
+                buf.fill(0); // past end of file
+                break;
+            }
+            buf = &mut buf[n..];
+            at += n as f64;
+        }
+        Ok(())
+    }
+
+    fn write_at(&self, mut at: f64, mut buf: &[u8]) -> Result<()> {
+        let opts = FileSystemReadWriteOptions::new();
+        while !buf.is_empty() {
+            opts.set_at(at);
+            let n = self
+                .handle
+                .write_with_u8_array_and_options(buf, &opts)
+                .map_err(js_err)? as usize;
+            if n == 0 {
+                return Err(Error::Io("OPFS write made no progress (quota?)".into()));
+            }
+            buf = &buf[n..];
+            at += n as f64;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for OpfsBlockDevice {
+    fn drop(&mut self) {
+        let _ = self.handle.flush();
+        self.handle.close();
+    }
+}
+
+async fn file_handle(path: &str, create: bool) -> Result<FileSystemFileHandle> {
+    let mut dir: FileSystemDirectoryHandle = await_promise(storage()?.get_directory())
+        .await?
+        .unchecked_into();
+    let mut parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    let name = parts
+        .pop()
+        .ok_or_else(|| Error::Io(format!("bad OPFS path {path:?}")))?;
+    for part in parts {
+        let o = FileSystemGetDirectoryOptions::new();
+        o.set_create(create);
+        dir = await_promise(dir.get_directory_handle_with_options(part, &o))
+            .await?
+            .unchecked_into();
+    }
+    let o = FileSystemGetFileOptions::new();
+    o.set_create(create);
+    Ok(await_promise(dir.get_file_handle_with_options(name, &o))
+        .await?
+        .unchecked_into())
+}
+
+impl BlockDevice for OpfsBlockDevice {
+    fn geometry(&self) -> Geometry {
+        self.geometry
+    }
+
+    async fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<()> {
+        self.geometry.check(lba, buf.len())?;
+        self.read_at(self.offset(lba), buf)
+    }
+
+    async fn write(&mut self, lba: u64, buf: &[u8]) -> Result<()> {
+        if self.geometry.read_only {
+            return Err(Error::ReadOnly);
+        }
+        self.geometry.check(lba, buf.len())?;
+        self.write_at(self.offset(lba), buf)
+    }
+
+    // read_vectored / write_vectored deliberately use the default copy-and-merge: each
+    // SyncAccessHandle call costs ~0.5 ms in Chromium, so one large call plus a memcpy beats one
+    // call per buffer by >10x (bench/opfs: 1024 x 4 KiB, 510 ms per-buffer vs 44 ms merged).
+
+    async fn flush(&mut self) -> Result<()> {
+        self.handle.flush().map_err(js_err)
+    }
+
+    /// OPFS cannot punch holes: a discard reaching the end of the file truncates it, any
+    /// other discard is a no-op (contents become unspecified, which the contract allows).
+    async fn discard(&mut self, lba: u64, blocks: u64) -> Result<()> {
+        if self.geometry.read_only {
+            return Err(Error::ReadOnly);
+        }
+        let bs = u64::from(self.geometry.block_size);
+        self.geometry.check(lba, 0)?;
+        let end = lba
+            .checked_add(blocks)
+            .filter(|&e| e <= self.geometry.num_blocks);
+        let Some(end) = end else {
+            return Err(Error::OutOfRange {
+                lba,
+                blocks,
+                num_blocks: self.geometry.num_blocks,
+            });
+        };
+        let size = self.file_size()?;
+        if end * bs >= size && lba * bs < size {
+            self.handle
+                .truncate_with_f64((lba * bs) as f64)
+                .map_err(js_err)?;
+        }
+        Ok(())
+    }
+}

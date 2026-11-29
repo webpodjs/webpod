@@ -1,0 +1,11 @@
+[package]
+name = "webpod-agent-proto"
+description = "Host <-> guest agent wire protocol: process spawn, stdio streams with flow control, signals, PTY size."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
