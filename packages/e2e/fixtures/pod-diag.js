@@ -24,18 +24,19 @@ export function ringStates({ memory, devices }) {
  * main loop does.
  */
 function engineStats(memory, offset) {
-  const v = new DataView(memory, offset, 112);
+  const v = new DataView(memory, offset, 144);
   let s = `tci=${v.getBigUint64(16, true)} wasm=${v.getBigUint64(24, true)} inst=${v.getBigUint64(32, true)}`;
   if (v.getUint32(12, true) >= 2) {
     s += ` mainLoop=${v.getBigUint64(48, true)} bqlWaitMs=${Math.round(v.getFloat64(56, true))} bqlContended=${v.getBigUint64(64, true)}`;
   }
   // v3: where the main loop is (0 dispatching, 1 acquiring the glib context, 2 in poll, 3 retaking the BQL).
   if (v.getUint32(12, true) >= 3) s += ` mainLoopPhase=${v.getUint32(104, true)} pollTimeoutMs=${v.getInt32(108, true)}`;
-  // v4: the engine Worker's mailbox watchdog (still ticking: the Worker runs, a notification was
-  // lost; frozen: the Worker itself is blocked), main loop sleeps, 9P in flight, JIT modules.
+  // v4: JIT module cap, the engine Worker's mailbox watchdog (still ticking: the Worker runs, a
+  // notification was lost; frozen: the Worker itself is blocked), main loop sleeps, 9P in flight.
   if (v.getUint32(12, true) >= 4) {
     const w = new DataView(memory, offset, 144);
-    s += ` watchdogTicks=${w.getUint32(124, true)} pollSleeps=${w.getBigUint64(128, true)} p9Inflight=${w.getUint32(136, true)} jitLive=${w.getUint32(116, true)} jitFailures=${w.getUint32(120, true)}`;
+    s += ` jitLive=${w.getUint32(116, true)}/${w.getInt32(112, true)} jitFailures=${w.getUint32(120, true)}`;
+    s += ` watchdogTicks=${w.getUint32(124, true)} pollSleeps=${w.getBigUint64(128, true)} p9Inflight=${w.getUint32(136, true)}`;
   }
   return s;
 }
