@@ -12,6 +12,7 @@ pub mod dns;
 pub mod egress;
 pub mod headers;
 pub mod http;
+pub mod inbound;
 pub mod router;
 pub mod sniff;
 mod stack;
@@ -26,5 +27,5 @@ pub use egress::{
     StreamId, Target, WebSocketId, WebSocketRequest,
 };
 pub use router::{HostMatch, Protocol, Route, Router, Rule};
-pub use stack::{FramePort, NetStack, QueuePort, RESPONSE_HIGH_WATER};
+pub use stack::{FramePort, InboundEvent, InboundId, NetStack, QueuePort, RESPONSE_HIGH_WATER};
 pub use ws::WsMessage;
