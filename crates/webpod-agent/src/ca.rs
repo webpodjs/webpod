@@ -32,7 +32,14 @@ pub fn base_env() -> Vec<(String, String)> {
 pub struct Report {
     pub bundle: Option<String>,
     pub warnings: Vec<String>,
+    /// The CA needs the slow tools (update-ca-certificates, update-ca-trust, keytool); run
+    /// [`settle`] next.
+    pub needs_settle: bool,
 }
+
+/// Marks that [`settle`] completed for the CA it contains, so later boots skip it.
+const SETTLED_FILE: &str = "/etc/webpod/ca-settled.pem";
+static SETTLE_LOCK: Mutex<()> = Mutex::new(());
 
 fn at(root: &Path, path: &str) -> PathBuf {
     root.join(path.trim_start_matches('/'))
@@ -42,6 +49,26 @@ fn normalize(pem: &str) -> String {
     let mut pem = pem.trim().replace("\r\n", "\n");
     pem.push('\n');
     pem
+}
+
+/// Removes `pem` (a CA installed earlier) from `file`.
+fn remove(file: &Path, pem: &str) -> io::Result<()> {
+    let existing = fs::read_to_string(file)?;
+    let pem = pem.trim();
+    if existing.contains(pem) {
+        fs::write(
+            file,
+            existing.replace(&format!("{pem}\n"), "").replace(pem, ""),
+        )?;
+    }
+    Ok(())
+}
+
+/// FNV-1a, to give each CA its own anchor file name.
+fn fingerprint(pem: &str) -> u64 {
+    pem.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+    })
 }
 
 /// Appends `pem` to `file` unless already present. Returns whether it wrote.
@@ -83,8 +110,9 @@ fn run(cmd: &mut Command) -> Result<(), String> {
     }
 }
 
-/// Installs `pem` under `root` (`/` in a real guest). Trust-store tools (update-ca-certificates,
-/// update-ca-trust, keytool) only run when `root` is `/`.
+/// Fast path, plain file operations only: writes the CA file and trust anchors, appends to every
+/// bundle and certifi store, and sets the CA environment. Trusted by curl, node, Python, git, ...
+/// as soon as it returns. Paths are under `root` (`/` in a real guest).
 pub fn install(root: &Path, pem: &str) -> Report {
     let mut warnings = Vec::new();
     if !pem.contains("-----BEGIN CERTIFICATE-----") || pem.contains("PRIVATE KEY") {
@@ -92,45 +120,54 @@ pub fn install(root: &Path, pem: &str) -> Report {
         return Report {
             bundle: None,
             warnings,
+            needs_settle: false,
         };
     }
     let pem = normalize(pem);
-    let live = root == Path::new("/");
     let mut warn = |what: &str, e: &dyn std::fmt::Display| warnings.push(format!("{what}: {e}"));
 
+    // A different CA installed before (persistent volume, new Pod) is taken out again.
+    let previous = fs::read_to_string(at(root, POD_CA_FILE))
+        .ok()
+        .filter(|p| *p != pem && p.contains("BEGIN CERTIFICATE"));
     if let Err(e) = write_new(&at(root, POD_CA_FILE), &pem) {
         warn(POD_CA_FILE, &e);
     }
-
-    // Persistent anchors, so the CA survives a later update-ca-certificates run.
-    let debian_dir = at(root, "/usr/local/share/ca-certificates");
-    if debian_dir.is_dir() || (live && which("update-ca-certificates").is_some()) {
-        let anchor = debian_dir.join(format!("{ANCHOR_NAME}.crt"));
-        match write_new(&anchor, &pem) {
-            Ok(()) if live => {
-                if let Err(e) = run(&mut Command::new("update-ca-certificates")) {
-                    warn("update-ca-certificates", &e);
-                }
+    // Persistent anchors, so the CA survives later update-ca-certificates / update-ca-trust runs.
+    // The name carries the fingerprint so the tools see a changed CA as removed + added.
+    let id = format!("{ANCHOR_NAME}-{:016x}", fingerprint(&pem));
+    for (dir, ext) in [
+        ("/usr/local/share/ca-certificates", "crt"),
+        ("/etc/pki/ca-trust/source/anchors", "pem"),
+    ] {
+        let dir = at(root, dir);
+        if !dir.is_dir() {
+            continue;
+        }
+        let name = format!("{id}.{ext}");
+        for old in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let old_name = old.file_name().to_string_lossy().into_owned();
+            if old_name.starts_with(ANCHOR_NAME) && old_name != name {
+                fs::remove_file(old.path()).ok();
             }
-            Ok(()) => {}
-            Err(e) => warn(&anchor.to_string_lossy(), &e),
+        }
+        let anchor = dir.join(name);
+        if let Err(e) = write_new(&anchor, &pem) {
+            warn(&anchor.to_string_lossy(), &e);
         }
     }
-    let rhel_dir = at(root, "/etc/pki/ca-trust/source/anchors");
-    if rhel_dir.is_dir() {
-        let anchor = rhel_dir.join(format!("{ANCHOR_NAME}.pem"));
-        match write_new(&anchor, &pem) {
-            Ok(()) if live => {
-                if let Err(e) = run(Command::new("update-ca-trust").arg("extract")) {
-                    warn("update-ca-trust", &e);
-                }
+    if let Some(previous) = &previous {
+        let stores = BUNDLES
+            .iter()
+            .map(|b| at(root, b))
+            .chain(certifi_bundles(root));
+        for file in stores.filter(|f| f.is_file()) {
+            if let Err(e) = remove(&file, previous) {
+                warn(&file.to_string_lossy(), &e);
             }
-            Ok(()) => {}
-            Err(e) => warn(&anchor.to_string_lossy(), &e),
         }
     }
 
-    // Append to every bundle present (the tools above may be missing or have failed).
     let mut bundle = None;
     for path in BUNDLES {
         let file = at(root, path);
@@ -162,14 +199,6 @@ pub fn install(root: &Path, pem: &str) -> Report {
         }
     }
 
-    if live {
-        for keytool in keytools() {
-            if let Err(e) = import_java(&keytool) {
-                warn(&keytool.to_string_lossy(), &e);
-            }
-        }
-    }
-
     let env = ca_env(bundle);
     let profile: String =
         std::iter::once("# Written by webpod-agent: trust the Pod CA.\n".to_string())
@@ -182,10 +211,56 @@ pub fn install(root: &Path, pem: &str) -> Report {
     base.retain(|(k, _)| !env.iter().any(|(e, _)| e == k));
     base.extend(env);
 
+    let live = root == Path::new("/");
+    let settled = fs::read_to_string(at(root, SETTLED_FILE)).is_ok_and(|s| s == pem);
     Report {
         bundle: Some(bundle.to_string()),
         warnings,
+        needs_settle: live && !settled,
     }
+}
+
+/// Slow path, seconds under emulation: regenerates system stores with the distribution tools and
+/// imports into each JDK. Run after [`install`] in the background; returns warnings. Records
+/// success so the next boot with the same CA skips it.
+pub fn settle(pem: &str) -> Vec<String> {
+    let _guard = SETTLE_LOCK.lock().unwrap();
+    let pem = normalize(pem);
+    let mut warnings = Vec::new();
+    if Path::new("/usr/local/share/ca-certificates").is_dir()
+        && which("update-ca-certificates").is_some()
+    {
+        if let Err(e) = run(&mut Command::new("update-ca-certificates")) {
+            warnings.push(format!("update-ca-certificates: {e}"));
+        }
+    }
+    if Path::new("/etc/pki/ca-trust/source/anchors").is_dir() && which("update-ca-trust").is_some()
+    {
+        if let Err(e) = run(Command::new("update-ca-trust").arg("extract")) {
+            warnings.push(format!("update-ca-trust: {e}"));
+        }
+    }
+    // The tools rebuild bundles from anchors; make sure nothing dropped the CA.
+    for path in BUNDLES {
+        let file = Path::new(path);
+        if file.is_file()
+            && let Err(e) = append(file, &pem)
+        {
+            warnings.push(format!("{path}: {e}"));
+        }
+    }
+    let id = format!("{ANCHOR_NAME}-{:016x}", fingerprint(&pem));
+    for keytool in keytools() {
+        if let Err(e) = import_java(&keytool, &id) {
+            warnings.push(format!("{}: {e}", keytool.to_string_lossy()));
+        }
+    }
+    if warnings.is_empty()
+        && let Err(e) = write_new(Path::new(SETTLED_FILE), &pem)
+    {
+        warnings.push(format!("{SETTLED_FILE}: {e}"));
+    }
+    warnings
 }
 
 fn ca_env(bundle: &str) -> Vec<(String, String)> {
@@ -273,8 +348,43 @@ fn keytools() -> Vec<PathBuf> {
         .collect()
 }
 
-fn import_java(keytool: &Path) -> Result<(), String> {
+/// Drops JDK aliases of earlier Pod CAs (Debian's jks hook adds `debian:<anchor>.pem` entries and
+/// does not always remove them when the anchor goes away).
+fn remove_stale_java(keytool: &Path, current: &str) {
+    let Ok(out) = Command::new(keytool)
+        .args(["-list", "-cacerts", "-storepass", "changeit"])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return;
+    };
+    let listing = String::from_utf8_lossy(&out.stdout);
+    for alias in listing.lines().filter_map(|l| l.split(',').next()) {
+        if alias.contains(ANCHOR_NAME) && alias != ANCHOR_NAME && !alias.contains(current) {
+            run(Command::new(keytool).args([
+                "-delete",
+                "-cacerts",
+                "-storepass",
+                "changeit",
+                "-alias",
+                alias,
+            ]))
+            .ok();
+        }
+    }
+}
+
+fn import_java(keytool: &Path, current: &str) -> Result<(), String> {
+    remove_stale_java(keytool, current);
+    // Replace, not keep: the alias may hold an older Pod CA.
+    let delete = |store: &[&str]| {
+        let mut cmd = Command::new(keytool);
+        cmd.args(["-delete", "-storepass", "changeit", "-alias", ANCHOR_NAME])
+            .args(store);
+        run(&mut cmd).ok();
+    };
     let import = |store: &[&str]| {
+        delete(store);
         let mut cmd = Command::new(keytool);
         cmd.args([
             "-importcert",

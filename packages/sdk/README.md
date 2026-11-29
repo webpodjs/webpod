@@ -66,8 +66,10 @@ page reads it, so a slow consumer backpressures the guest process; stdin writes 
 credit. Spawn failures reject `exit`/`pid` with `ENOENT`, `EACCES`,... or `SPAWN_FAILED`.
 
 Pass `caCertificate` (the Pod CA PEM from webpod-net, never the key) to have the agent append it to
-every guest trust store and CA env var before the backend resolves; `backend.installCa(pem)` does
-the same later and returns `{ bundle, warnings }`.
+every guest trust store and CA env var before the backend resolves (fast path, milliseconds);
+`backend.caSettled` resolves once the background tools (update-ca-certificates, JDK keytool) are
+done, before which Java may not trust it. `backend.installCa(pem)` does the same later and returns
+`{ bundle, warnings, settled }`.
 
 `pod.fs` then covers the whole guest file system through the agent. `mounts` routes subtrees to
 other `PodFs` implementations (longest prefix wins, paths passed through unchanged), e.g.

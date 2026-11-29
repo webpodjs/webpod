@@ -74,7 +74,8 @@ export type GuestMsg =
   | { type: "fsResult"; req: number; ok: FsReply }
   | { type: "fsResult"; req: number; errno: number; message: string }
   | { type: "fsEvents"; watch: number; events: FsEventMsg[] }
-  | { type: "caInstalled"; req: number; bundle: string | null; warnings: string[] };
+  | { type: "caInstalled"; req: number; bundle: string | null; warnings: string[] }
+  | { type: "caSettled"; req: number; warnings: string[] };
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -355,6 +356,11 @@ export function decodeGuestMsg(body: Uint8Array): GuestMsg {
       const bundle = r.u8() ? r.str() : null;
       const warnings = Array.from({ length: r.len() }, () => r.str());
       return r.finish({ type: "caInstalled", req, bundle, warnings });
+    }
+    case 0x8b: {
+      const req = r.u32();
+      const warnings = Array.from({ length: r.len() }, () => r.str());
+      return r.finish({ type: "caSettled", req, warnings });
     }
     default:
       throw new ProtocolError(`unknown message tag 0x${tag.toString(16)}`);

@@ -26,7 +26,9 @@
 //!
 //! TLS interception: [`HostMsg::InstallCa`] hands the agent the Pod's root CA certificate (PEM,
 //! never the key). The agent appends it to every trust store it finds and sets the CA environment
-//! variables for processes it spawns, then answers with [`GuestMsg::CaInstalled`].
+//! variables for processes it spawns, then answers with [`GuestMsg::CaInstalled`] (plain file
+//! operations, fast). Distribution tools and JDK imports follow in the background and end with
+//! [`GuestMsg::CaSettled`] for the same request.
 
 use std::fmt;
 
@@ -275,6 +277,12 @@ pub enum GuestMsg {
         bundle: Option<String>,
         warnings: Vec<String>,
     },
+    /// Background trust-store work for an installed CA finished (sent after every successful
+    /// CaInstalled, immediately when there was nothing to do).
+    CaSettled {
+        req: u32,
+        warnings: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -471,6 +479,7 @@ mod tag {
     pub const G_FS_RESULT: u8 = 0x88;
     pub const G_FS_EVENTS: u8 = 0x89;
     pub const G_CA_INSTALLED: u8 = 0x8a;
+    pub const G_CA_SETTLED: u8 = 0x8b;
 }
 
 impl Message for HostMsg {
@@ -819,6 +828,12 @@ impl Message for GuestMsg {
                     w.str(warning);
                 }
             }
+            GuestMsg::CaSettled { req, warnings } => {
+                w.u8(tag::G_CA_SETTLED).u32(*req).u32(warnings.len() as u32);
+                for warning in warnings {
+                    w.str(warning);
+                }
+            }
         }
     }
 
@@ -875,6 +890,10 @@ impl Message for GuestMsg {
                     warnings,
                 }
             }
+            tag::G_CA_SETTLED => GuestMsg::CaSettled {
+                req: r.u32()?,
+                warnings: (0..r.len()?).map(|_| r.str()).collect::<Result<_, _>>()?,
+            },
             t => return Err(DecodeError::UnknownTag(t)),
         };
         r.finish(msg)
@@ -1183,6 +1202,10 @@ mod tests {
                 req: 8,
                 bundle: None,
                 warnings: vec![],
+            },
+            GuestMsg::CaSettled {
+                req: 7,
+                warnings: vec!["keytool: no".into()],
             },
         ]
     }
