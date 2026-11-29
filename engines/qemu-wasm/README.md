@@ -21,6 +21,7 @@ pinned to commit `0ef7b4e2`.
 | `host/qemu-args.js` | QEMU argv for a boot message; shared by the engine Worker and native tools |
 | `host/engine-worker.js` | engine Worker implementing docs/host-engine.md |
 | `tb-regions.js`, `patches/0003-tb-regions.patch`, `test/` | TB regions: several TBs compiled into one wasm function (see "TB regions") |
+| `patches/0004-tci-direct-calls.patch` | TCI (TBs below the JIT threshold) calls helpers through typed function pointers instead of libffi, which emscripten implements in JavaScript |
 | `guest/` | kernel config, initramfs `/init`, guest Dockerfile |
 | `demo/` | demo page, static server, Playwright boot test |
 
