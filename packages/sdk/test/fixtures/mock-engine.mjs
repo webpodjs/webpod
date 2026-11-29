@@ -46,8 +46,11 @@ parentPort.on("message", async (msg) => {
       initRing(memory, d.toEngine, d.capacity);
       initRing(memory, d.fromEngine, d.capacity);
     }
-    post({ type: "channels", memory, devices: layout.map(({ slot, class: cls, id, toEngine, fromEngine, capacity }) => ({ slot, class: cls, id, toEngine, fromEngine, capacity })) });
+    const skip = new Set(workerData?.skipClasses ?? []);
+    const skipped = layout.filter((d) => skip.has(d.class)).map((d) => d.slot);
+    post({ type: "channels", memory, skipped, devices: layout.filter((d) => !skip.has(d.class)).map(({ slot, class: cls, id, toEngine, fromEngine, capacity }) => ({ slot, class: cls, id, toEngine, fromEngine, capacity })) });
     for (const d of layout) {
+      if (skip.has(d.class)) continue;
       const rx = new RingConsumer(memory, d.toEngine);
       const tx = new RingProducer(memory, d.fromEngine);
       if (d.class === "console") {

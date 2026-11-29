@@ -217,3 +217,35 @@ test("shared workspace: 9p device, page fs port, page changes reach the guest", 
     rmSync(other, { recursive: true, force: true });
   }
 });
+
+test("engine skipping unsupported devices: their Workers are released, boot continues", { skip }, async () => {
+  const logs = [];
+  const onLog = (_l, text) => logs.push(text);
+  const fs = await fsWorker("mock-fs-worker.mjs", { podId: "p3" }, { createWorker: deviceWorker("mock-fs-worker.mjs"), onLog });
+  const net = netWorker("mock-net-worker.mjs", { createWorker: deviceWorker("mock-net-worker.mjs"), onLog });
+  const pod = await Pod.boot({ engine: engine({ onLog, fs, net, createWorker: nodeWorker({ skipClasses: ["blk", "net"] }) }) });
+  try {
+    assert.equal(logs.filter((l) => /engine skipped/.test(l)).length, 3);
+    assert.deepEqual(pod.backend.host.devices.map((d) => d.class), ["console", "agent"]);
+    assert.equal((await pod.exec("echo", ["ok"])).stdout, "ok\n");
+  } finally {
+    await pod.dispose();
+  }
+});
+
+test("flat QEMU-Wasm manifest is accepted", { skip }, async () => {
+  let workerUrl;
+  const host = await PodHost.start({
+    manifestUrl: "http://e/dist/engine-manifest.json",
+    loadManifest: async () => ({ js: "qemu-system-x86_64.js", wasm: "q.wasm", worker: "q.worker.js", data: "g.data", dataLoader: "g.js" }),
+    createWorker: (url, type) => ((workerUrl = [url, type]), nodeWorker()(mockUrl.href, "classic")),
+    memoryBytes: 1 << 28,
+    cpus: 1,
+  });
+  try {
+    assert.deepEqual(workerUrl, ["http://e/dist/engine-worker.js", "module"]);
+    assert.equal(host.manifest.assets.wasm, "q.wasm");
+  } finally {
+    await host.stop();
+  }
+});
