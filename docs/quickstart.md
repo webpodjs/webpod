@@ -87,9 +87,8 @@ const url = await pod.net.expose(3000, preview); // for an iframe
 - `packages/sdk/README.md`: the full API (`spawn` with a PTY, `fs`, `net`, snapshots, networking).
 - `docs/deploy.md`: headers, hosting images on a CDN, CORS proxy and relay.
 
-## Known gaps (temporary)
+## Known gaps
 
-- The engine must give its virtio-blk disks the device table's block size; engines built
-  before that need `logical_block_size` added in `engine-worker.js`.
-- The guest does not run DHCP yet: `bootPod` configures `eth0` itself.
+- Use an engine build from `016c799` on: earlier ones lack the virtio-blk block
+  size the FS Worker needs and DHCP in the guest.
 - Safari / WebKit run the guest much slower than Chromium and Firefox.
