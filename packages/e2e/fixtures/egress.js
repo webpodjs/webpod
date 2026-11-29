@@ -257,13 +257,17 @@ export const CHECKS = {
     }
   },
 
-  // NET-060: 20 concurrent slow requests, HTTP/1.1 vs HTTP/2.
+  // NET-060/061: 20 concurrent slow requests, HTTP/1.1 vs HTTP/2, with the
+  // protocol the browser negotiated (Resource Timing nextHopProtocol).
   async concurrency({ echo, tls }) {
     const run = async (origin) => {
       const t0 = now();
+      const tag = Math.random().toString(36).slice(2);
       try {
-        await Promise.all(Array.from({ length: 20 }, (_, i) => fetch(`${origin}/stream?chunks=1&interval=1000&i=${i}`).then((r) => r.arrayBuffer())));
-        return { totalMs: round(now() - t0) };
+        await Promise.all(Array.from({ length: 20 }, (_, i) => fetch(`${origin}/stream?chunks=1&interval=1000&i=${i}&t=${tag}`).then((r) => r.arrayBuffer())));
+        const totalMs = round(now() - t0);
+        const entry = performance.getEntriesByType('resource').find((e) => e.name.includes(`t=${tag}`));
+        return { totalMs, protocol: entry?.nextHopProtocol || null };
       } catch (e) {
         return errorInfo(e);
       }
