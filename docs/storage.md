@@ -90,7 +90,8 @@ share cache entries.
 ### Snapshots
 
 `webpod_fs::snapshot`. A pod snapshot is a named set of volume manifests in the pod's
-snapshot store, OPFS `webpod-snapshots/<pod>/` (`index`, `manifests/<id>`, `chunks/<sha256>`):
+snapshot store, OPFS `webpod-snapshots/<pod>/` (`index`, `manifests/<id>`, `chunks/<sha256>`), or
+IndexedDB database `webpod-snapshots-<pod>` (same keys) where OPFS does not work:
 
 - **data**: the data disk, cut into 256 KiB chunks (the WPIM manifest format of base images).
   The FS Worker wraps the disk in `Tracked`, so a snapshot rereads only the chunks written since
@@ -104,7 +105,8 @@ Restore discards and rewrites the volumes and is only allowed before the engine 
 (`init.restore` or the `restore` message). Snapshots record the root image's manifest id and a
 restore refuses one taken on another image unless forced, because the data disk holds the
 overlay's upper layer. Deleting a snapshot frees chunks no other snapshot uses. Export writes one
-tar (`webpod-snapshot` record, manifests, distinct chunks) and returns a `File`; import verifies
+tar (`webpod-snapshot` record, manifests, distinct chunks) and returns a `File` (OPFS) or an
+in-memory `Blob` (IndexedDB); import verifies
 every manifest id and chunk hash before indexing. Messages: `packages/fs-worker/README.md`.
 
 ### Boot prefetch

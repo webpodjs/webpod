@@ -158,6 +158,54 @@ impl BlobStore for OpfsBlobStore {
     }
 }
 
+/// The pod snapshot store: OPFS, or IndexedDB where OPFS sync handles do not work.
+pub enum AnyBlobStore {
+    Opfs(OpfsBlobStore),
+    Idb(super::IdbBlobStore),
+}
+
+impl AnyBlobStore {
+    /// `webpod-snapshots/<pod>` in OPFS, else IndexedDB database `webpod-snapshots-<pod>`.
+    pub async fn open_snapshots(pod: &str) -> Result<Self> {
+        if super::probe_opfs_sync().await {
+            Ok(Self::Opfs(
+                OpfsBlobStore::open(&format!("webpod-snapshots/{pod}")).await?,
+            ))
+        } else {
+            Ok(Self::Idb(
+                super::IdbBlobStore::open(&format!("webpod-snapshots-{pod}")).await?,
+            ))
+        }
+    }
+}
+
+macro_rules! any {
+    ($s:expr, $x:ident => $e:expr) => {
+        match $s {
+            AnyBlobStore::Opfs($x) => $e,
+            AnyBlobStore::Idb($x) => $e,
+        }
+    };
+}
+
+impl BlobStore for AnyBlobStore {
+    async fn get(&mut self, key: &str) -> Result<Option<Vec<u8>>> {
+        any!(self, s => s.get(key).await)
+    }
+    async fn put(&mut self, key: &str, data: &[u8]) -> Result<()> {
+        any!(self, s => s.put(key, data).await)
+    }
+    async fn contains(&mut self, key: &str) -> Result<bool> {
+        any!(self, s => s.contains(key).await)
+    }
+    async fn delete(&mut self, key: &str) -> Result<()> {
+        any!(self, s => s.delete(key).await)
+    }
+    async fn list(&mut self, prefix: &str) -> Result<Vec<String>> {
+        any!(self, s => s.list(prefix).await)
+    }
+}
+
 /// `std::io::Write` into an OPFS file through a sync access handle (exports).
 pub struct OpfsWriter {
     h: FileSystemSyncAccessHandle,

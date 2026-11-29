@@ -91,6 +91,19 @@ quiesces (guest idle, `sync`), saves, and checks the snapshot by resuming it onc
 3. Is the wasm-built guest RAM a single `SharedArrayBuffer` region we could fill directly
    (zero-copy restore) instead of going through the migration stream?
 4. Can the native build of the same QEMU produce snapshots the wasm build loads?
+5. **QEMU version**: the pinned ktock/qemu-wasm is QEMU 8.2; `mapped-ram` arrived in 9.0. Options:
+   - (a) Backport the `mapped-ram` series (migration/ram.c, file channel, savevm; about 30
+     patches, a few thousand lines with conflicts in ram.c) into the engine fork. Most faithful,
+     but a maintenance burden until the fork moves to >= 9.0.
+   - (b) **Proposed first**: keep 8.2's plain file migration and post-process on the host. Save
+     with the VM stopped (stop-and-copy: every page appears once), parse the stream (header,
+     config section, the RAM section's page records `addr|flags` with ZERO / PAGE / CONTINUE,
+     then device sections), store RAM pages at fixed offsets per RAM block (sparse, zero pages
+     dropped) and the device sections as one blob. On restore the host synthesises a valid
+     incoming stream while QEMU reads: header, RAM block list, one PAGE record per non-zero page
+     (destination RAM starts zeroed, so zero pages need not be sent), the device sections
+     verbatim, EOF. No QEMU change; about 500 lines on the host, tied to 8.2's stream format
+     (covered by the build id binding and a round-trip test).
 
 ## 7. Measurements to take first
 

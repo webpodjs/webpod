@@ -35,7 +35,7 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
 { type: "restore", name, force? }        // -> { type: "restored", info }: only before attach
 { type: "snapshots" }                    // -> { type: "snapshots", list: info[] }
 { type: "delete-snapshot", name }        // -> { type: "snapshot-deleted", name, deleted }
-{ type: "export-snapshot", name }        // -> { type: "exported", name, file: File } (one tar)
+{ type: "export-snapshot", name }        // -> { type: "exported", name, file: Blob } (one tar; a File with OPFS)
 { type: "import-snapshot", file, name? } // -> { type: "imported", info }
 // info = { name, created (ms), volumes: { data, workspace? } (manifest ids), meta: { image, ... } }
 { type: "stop" }
