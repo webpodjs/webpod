@@ -294,9 +294,13 @@ static void wp9p_unrealize(DeviceState *dev)
     virtio_cleanup(vdev);
 }
 
-/* Snapshots are taken with no request in flight (the guest is quiesced first). */
+/*
+ * Snapshots are taken with no request in flight (the guest is quiesced first). The name and the
+ * fields are those of QEMU's virtio-9p: build-time snapshots are made natively with virtio-9p-pci
+ * (same PCI ids, queue, features and config) in this device's place (webpod-build snapshot).
+ */
 static const VMStateDescription vmstate_wp9p = {
-    .name = "virtio-9p-webpod",
+    .name = "virtio-9p",
     .minimum_version_id = 1,
     .version_id = 1,
     .fields = (VMStateField[]) {

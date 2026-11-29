@@ -126,9 +126,10 @@ remaining engine start variance is allocating the initial wasm memory. Boot to s
 
 `qmp` puts a QMP monitor (JSON lines) on a `webpod` chardev. `9p` (`id` = mount tag, `msize`,
 `mountPoint` default `/workspace`) adds `virtio-9p-webpod-pci`; its raw 9P2000.L messages are served
-by the host (`webpod-fs` WorkspaceFs in `packages/fs-worker`), and the guest mounts it from
-`webpod.9p=tag:mountpoint:msize` on the kernel command line with
-`trans=virtio,version=9p2000.L,cache=none,access=client,posixacl`. Block devices take `blockSize`
+by the host (`webpod-fs` WorkspaceFs in `packages/fs-worker`). The guest does not mount it at boot:
+the host has the agent mount it after Hello or Resume (`trans=virtio,version=9p2000.L,msize=<msize>,`
+`cache=none,access=client,posixacl`), so that boot snapshots hold no 9P state. Its vmstate is that of
+QEMU's `virtio-9p` (same name), which `webpod-build snapshot` uses natively in its place. Block devices take `blockSize`
 (default 4096, the BlkServer block size) as logical/physical block size, and `indirect: true`
 (when the host supports it, e.g. the FS Worker's `volumes`; `indirectMin`, default 64 KiB) to send
 large reads and writes as segment lists pointing into guest RAM (`docs/design/blk-indirect.md`;
