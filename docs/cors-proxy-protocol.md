@@ -55,7 +55,11 @@ X-Webpod-Final-Url: <url after redirects, only with follow>
 ```
 
 - `X-Webpod-Response-Headers`: every response header line from the target, in order, separate
-  lines kept (several `Set-Cookie`), including `Content-Encoding` and `Content-Length`.
+  lines kept (several `Set-Cookie`), including `Content-Encoding` and `Content-Length`. Its
+  encoded size is limited to **32 KiB** (the smallest common limit along the way: Cloudflare and
+  many reverse proxies reject larger response headers). A target whose headers exceed it gets
+  `502` with `X-Webpod-Proxy-Error: response-headers-too-large` instead of a partial header list.
+  The same 32 KiB limit applies to `X-Webpod-Request-Headers` (`431`, `request-headers-too-large`).
 - The proxy does **not** set `Content-Encoding` on its own response, so the browser does not
   decode: the guest receives the target's bytes and headers exactly, like through a normal HTTP
   proxy (webpod-net passes such responses with `body_decoded = false`).
@@ -70,11 +74,13 @@ When the exchange could not be completed the proxy answers a non-200 status with
 | status | `X-Webpod-Proxy-Error` | meaning |
 |---|---|---|
 | 400 | `bad-request` | missing/invalid `X-Webpod-Url` or `X-Webpod-Request-Headers` |
+| 431 | `request-headers-too-large` | `X-Webpod-Request-Headers` over 32 KiB |
 | 401 | `unauthorized` | token missing, invalid or expired |
 | 403 | `denied` | destination policy (private ranges, blocked ports, not allowed) |
 | 413 | `too-large` | request body over the configured limit |
 | 429 | `rate-limited` | quota exceeded |
 | 502 | `upstream` | DNS failure, connection refused or reset, TLS failure |
+| 502 | `response-headers-too-large` | the target's response headers exceed 32 KiB once encoded |
 | 504 | `timeout` | upstream timed out |
 
 webpod-net turns these into the same 502/504 + `X-Webpod-Error` responses as direct fetch failures,
@@ -92,8 +98,8 @@ with the proxy's message.
 
 ## 4. Security
 
-Same rules as the relay (docs/relay-protocol.md §4–6): optional bearer token (JWT, `aud` =
-`"webpod-cors-proxy"`), destination policy applied after DNS resolution to the address actually
+Same rules as the relay (docs/relay-protocol.md §4–6, including token issuance by the
+application backend): optional bearer token (JWT, `aud` = `"webpod-cors-proxy"`), destination policy applied after DNS resolution to the address actually
 connected (private, loopback, link-local and metadata ranges denied), redirects followed only to
 allowed destinations, request body size limit, per-tenant rate limits, audit log without payloads.
 An open proxy without a token is only acceptable on localhost for development.
