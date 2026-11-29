@@ -210,6 +210,8 @@ initramfs root, `?agent=1`; page time from the demo script, 3 runs each:
 | `webpod: init ready` in the page | 6.6-6.9 s | 8.1-9.8 s |
 | shell prompt | 6.8-7.2 s | 8.5-10.3 s |
 
+Playwright WebKit 27.2 (same setup): init ready 9.7-10.1 s.
+
 Before (bzImage gzip, SeaBIOS, Linux 6.1, gzip initramfs; same machine): init ready 11.7-12.1 s
 in Chromium and 16.3-17.1 s in Firefox. Where the time went, Chromium, guest uptime:
 
