@@ -229,10 +229,9 @@ export async function createEngineBackend(config: PodConfig, engineOptions: Engi
         options.onLog?.("info", `boot snapshot ${bootUrl}: ${Math.round(Number(imported.fetchedBytes ?? 0) / 1e5) / 10} MB fetched`);
         // The data disk becomes the snapshot's (formatted during the snapshot boot), before any attach.
         await fs.worker.request({ type: "restore", name: BOOT_SNAPSHOT }, (m) => m.type === "restored");
-        const backend = await bootEngine(config, options, fs, BOOT_SNAPSHOT, prepared, tbSize);
-        // Taken while its DHCP client was still asking (no NIC backend natively): ask again now.
-        if (options.net) void backend.spawn({ command: "sh", args: ["-c", "kill -USR1 $(pidof udhcpc) 2>/dev/null"] }).exit.catch(() => {});
-        return backend;
+        // Taken while the guest's DHCP client was still asking (no DHCP server natively): it retries
+        // by itself within a second or so.
+        return await bootEngine(config, options, fs, BOOT_SNAPSHOT, prepared, tbSize);
       } catch (e) {
         options.onLog?.("warn", `boot snapshot not resumed (${(e as Error).message}); cold boot`);
         void prepared?.then((p) => p.terminate(), () => {});
