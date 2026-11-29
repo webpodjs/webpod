@@ -54,6 +54,7 @@ function resolveConfig(options: BootOptions): PodConfig {
     cpus,
     persist: options.persist ?? null,
     mode,
+    defaults: { memory: options.memory === undefined, cpus: options.cpus === undefined },
   };
 }
 

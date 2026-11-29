@@ -128,7 +128,18 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
     /// Opens a workspace from its log files and content store, replaying the log, dropping a
     /// torn tail, and garbage-collecting orphans (inodes unlinked while open, content objects
     /// without an inode) left by a crash.
-    pub async fn open(mut content: C, logs: [L; 2], opts: WorkspaceOptions) -> R<Self> {
+    pub async fn open(content: C, logs: [L; 2], opts: WorkspaceOptions) -> R<Self> {
+        Self::open_pinned(content, logs, opts, &[]).await
+    }
+
+    /// [`Workspace::open`] with `pins` pinned (once per entry) before the orphans are collected:
+    /// the inodes a resumed 9P session holds open, unlinked ones included.
+    pub(crate) async fn open_pinned(
+        mut content: C,
+        logs: [L; 2],
+        opts: WorkspaceOptions,
+        pins: &[Ino],
+    ) -> R<Self> {
         let (mut log, txns) = LogPair::open(logs).await?;
         let mut nodes = HashMap::new();
         if txns.is_empty() {
@@ -157,10 +168,13 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
                 return Err(Errno::EIO);
             }
         }
-        // Orphans: inodes unlinked while open when the crash happened.
+        for ino in pins {
+            nodes.get_mut(ino).ok_or(Errno::EIO)?.pins += 1;
+        }
+        // Orphans: inodes unlinked while open when the crash happened (or the dump was taken).
         let orphans: Vec<Ino> = nodes
             .values()
-            .filter(|n| n.attr.nlink == 0)
+            .filter(|n| n.attr.nlink == 0 && n.pins == 0)
             .map(|n| n.attr.ino)
             .collect();
         if !orphans.is_empty() {
@@ -870,12 +884,15 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         snapshot(&self.nodes)
     }
 
-    /// Regular files whose contents live in the content store: `(inode, size)`, by inode.
+    /// Regular files whose contents live in the content store: `(inode, size)`, by inode. With
+    /// the ones unlinked but still open, which a restored 9P session may go on reading.
     pub(crate) fn external_files(&self) -> Vec<(Ino, u64)> {
         let mut v: Vec<(Ino, u64)> = self
             .nodes
             .values()
-            .filter(|n| n.attr.kind == Kind::File && n.inline.is_none() && n.attr.nlink > 0)
+            .filter(|n| {
+                n.attr.kind == Kind::File && n.inline.is_none() && (n.attr.nlink > 0 || n.pins > 0)
+            })
             .map(|n| (n.attr.ino, n.attr.size))
             .collect();
         v.sort_unstable();

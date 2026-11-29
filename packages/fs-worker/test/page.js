@@ -265,6 +265,15 @@ async function run() {
   const expected = ram.slice();
   const deviceState = new Uint8Array(300 * 1024).map((_, i) => (i * 31) & 255);
   const meta = { engine: "e2e-engine", machine: "pc", cpus: "1", ram: String(ramSize), devices: "d1", kernel: "k1", cmdline: "console=hvc0 quiet" }; // spaces: stored as "+"
+  // The guest's 9P session at the snapshot: a file open for writing, another open and unlinked.
+  rep = await exchange(r.dev(2), [
+    p9(100, 0xffff, u32(65536), "9P2000.L"), p9(104, 1, u32(0), u32(0xffffffff), "u", "", u32(1000)),
+    p9(110, 2, u32(0), u32(1), u16(0)), p9(14, 3, u32(1), "live.txt", u32(0o102), u32(0o644), u32(1000)),
+    p9(118, 4, u32(1), u64(0), u32(4), enc.encode("live")),
+    p9(110, 5, u32(0), u32(2), u16(0)), p9(14, 6, u32(2), "orphan.txt", u32(0o102), u32(0o644), u32(1000)),
+    p9(118, 7, u32(2), u64(0), u32(6), enc.encode("orphan")), p9(76, 8, u32(0), "orphan.txt", u32(0)),
+  ]);
+  check("9P session before the memory snapshot", rep.length === 9 && rep.every((m) => m[4] !== 7), rep.map((m) => m[4]));
   let t = performance.now();
   const ms = await wk.request({ type: "snapshot-memory", name: "m1", memory: engineMemory, ramOffset, ramSize, deviceState, meta }, (m) => m.type === "snapshot-memory" || m.type === "error");
   const saveMs = performance.now() - t;
@@ -294,6 +303,17 @@ async function run() {
   check("prefetched RAM restores the same", same2 && mr2.deviceState.every((b, i) => b === deviceState[i]), pf.type === "error" ? pf : { prefetchMs, copyMs });
   const none = await wk.request({ type: "prefetch-memory", name: "nope" }, (m) => m.type === "memory-prefetched" || m.type === "error");
   check("prefetch of an unknown snapshot fails", none.type === "error" && /prefetch-memory/.test(none.message), none);
+  check("no 9P session to continue without init.restore", mr.workspaceSession === false && ms.info.volumes.p9, mr.workspaceSession);
+  // A new FS Worker resumes the snapshot (disks and workspace at init, then RAM): the guest's fids
+  // read on, the unlinked file's included.
+  await wk.request({ type: "stop" }, (m) => m.type === "stopped");
+  wk.w.terminate();
+  ({ wk, vol, r } = await boot(image, { restore: "m1" }));
+  const mr3 = await wk.request({ type: "restore-memory", name: "m1", memory: engineMemory, ramOffset, ramSize, meta }, (m) => m.type === "memory-restored" || m.type === "error");
+  rep = await exchange(r.dev(2), [p9(116, 20, u32(1), u64(0), u32(100)), p9(116, 21, u32(2), u64(0), u32(100))]);
+  const rread = (m) => (m[4] === 117 ? dec.decode(m.subarray(11, 11 + new DataView(m.buffer, m.byteOffset).getUint32(7, true))) : `Rlerror ${m[4]}`);
+  check("9P session restored with the memory snapshot", mr3.workspaceSession === true && rep.length === 2 && rread(rep[0]) === "live" && rread(rep[1]) === "orphan",
+    [mr3.type === "error" ? mr3 : mr3.workspaceSession, ...rep.map(rread)]);
   timings.memory = { ramMiB: ramSize >> 20, real: !!ramImage, nonZeroMiB: +(mr.bytes / 1048576).toFixed(1), saveMs: Math.round(saveMs), restoreMs: Math.round(restoreMs), prefetchMs: Math.round(prefetchMs), copyMs: Math.round(copyMs) };
 
   // A published boot snapshot (webpod-build snapshot output), when the server has one.

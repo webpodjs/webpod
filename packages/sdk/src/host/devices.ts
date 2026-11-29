@@ -303,6 +303,8 @@ export interface FsWorkerAttachment {
   readonly ephemeral: FsEphemeral | null;
   /** Mount point of the shared workspace (9p share), if any. */
   readonly workspaceMount: string | null;
+  /** The data disk was never written (and no restore was asked for): this pod's first boot. */
+  readonly dataFresh: boolean;
   /** Hands the FS Worker a port for page-side file access (ada's workspace RPC). */
   openPort(port: MessagePort): void;
 }
@@ -366,6 +368,7 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
     blocks,
     shares,
     ephemeral: (reply.ephemeral as FsEphemeral | undefined) ?? null,
+    dataFresh: reply.dataFresh === true,
     workspaceMount: shares.length > 0 ? (ws?.mountPoint ?? "/workspace") : null,
     openPort: (port) => worker.post({ type: "fs-port", port }, [port]),
     snapshots: {

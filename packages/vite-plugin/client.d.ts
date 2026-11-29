@@ -24,12 +24,12 @@ declare module "virtual:webpod" {
     image?: string;
     /** Pod id: names its persistent data disk (OPFS). Default "webpod". */
     id?: string;
-    /** Guest RAM, default "1GiB". */
+    /** Guest RAM; default: the boot snapshot's (`webpod-build snapshot --ram`, 1 GiB), else "1GiB". */
     memory?: string | number;
     cpus?: number;
     /** Data disk size in bytes, default 2 GiB (quota is used for what the guest writes). */
     dataSize?: number;
-    /** Extra kernel arguments; default "init_on_free=1", as boot snapshots are made. */
+    /** Extra kernel arguments; default: the boot snapshot's (`init_on_free=1`), else none. */
     cmdline?: string;
     /**
      * A new pod resumes this boot snapshot (a `webpod-build snapshot` directory URL) instead of
