@@ -25,7 +25,7 @@ export function related(a, b) {
 export class Replays {
   /** path -> { seq, at, need: alternatives, each the guest events that together complete it, seen } */
   #pending = new Map();
-  /** { ready: () => boolean, resolve } */
+  /** { paths, resolve } (clear) or { upTo, resolve } (settle) */
   #waiters = [];
   #seq = 0;
   #progress = -Infinity;
@@ -80,15 +80,14 @@ export class Replays {
 
   /** Resolves once no pending replay is on, under or above one of `paths`; undefined if none is. */
   clear(paths) {
-    const ready = () => ![...this.#pending.keys()].some((p) => paths.some((q) => related(p, q)));
-    return ready() ? undefined : this.#wait(ready);
+    if (!this.#blocks(paths)) return undefined;
+    return new Promise((resolve) => this.#waiters.push({ paths, resolve }));
   }
 
   /** Resolves once the replays pending now are done (or given up). */
   settle() {
-    const upTo = this.#seq;
-    const ready = () => ![...this.#pending.values()].some((p) => p.seq <= upTo);
-    return ready() ? Promise.resolve() : this.#wait(ready);
+    if (this.#pending.size === 0) return Promise.resolve();
+    return new Promise((resolve) => this.#waiters.push({ upTo: this.#seq, resolve }));
   }
 
   /** Pending replays or waiters: `tick()` has work to do. */
@@ -96,18 +95,22 @@ export class Replays {
     return this.#pending.size > 0 || this.#waiters.length > 0;
   }
 
-  #wait(ready) {
-    return new Promise((resolve) => this.#waiters.push({ ready, resolve }));
+  #blocks(paths) {
+    for (const p of this.#pending.keys()) if (paths.some((q) => related(p, q))) return true;
+    return false;
   }
 
   #update(now) {
+    let first = Infinity;
     for (const [path, p] of this.#pending) {
       if (now - Math.max(p.at, this.#progress) > REPLAY_TIMEOUT_MS) this.#pending.delete(path);
+      else first = Math.min(first, p.seq);
     }
+    if (this.#waiters.length === 0) return;
     const waiting = this.#waiters;
     this.#waiters = [];
     for (const w of waiting) {
-      if (w.ready()) w.resolve();
+      if (w.paths ? !this.#blocks(w.paths) : first > w.upTo) w.resolve();
       else this.#waiters.push(w);
     }
   }
