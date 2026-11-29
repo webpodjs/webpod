@@ -8,6 +8,8 @@
 // Env: PORT (4173), ECHO_PORT (4174), TLS_PORT (4175), HOST (localhost),
 //      WEBPOD_E2E_ROOTS (extra static roots, path-delimiter separated),
 //      WEBPOD_E2E_CERT_DIR (where the test CA is cached; default .certs/).
+// HOST=localhost listens on both 127.0.0.1 and ::1: browsers and tools differ in
+// which one they try first (macOS resolves ::1 first).
 
 import { createServer } from 'node:http';
 import { createSecureServer } from 'node:http2';
@@ -28,17 +30,29 @@ const ports = {
 const certs = loadTestCertificates(process.env.WEBPOD_E2E_CERT_DIR ?? here('./.certs'));
 const echo = createEchoHandler({ caPem: certs.ca });
 
-const staticServer = createServer(
-  createStaticHandler({
-    roots: [here('./fixtures'), ...(process.env.WEBPOD_E2E_ROOTS ?? '').split(delimiter).filter(Boolean)],
-    sdkDist: here('../sdk/dist'),
-  }),
-);
-const echoServer = createServer(echo);
-const tlsServer = createSecureServer({ cert: certs.cert, key: certs.key, allowHTTP1: true }, echo);
-attachWebSocket(echoServer);
-attachWebSocket(tlsServer);
+const staticHandler = createStaticHandler({
+  roots: [here('./fixtures'), ...(process.env.WEBPOD_E2E_ROOTS ?? '').split(delimiter).filter(Boolean)],
+  sdkDist: here('../sdk/dist'),
+});
 
-const listen = (server, port) => new Promise((resolve, reject) => server.once('error', reject).listen(port, host, resolve));
-await Promise.all([listen(staticServer, ports.static), listen(echoServer, ports.echo), listen(tlsServer, ports.tls)]);
+const addresses = host === 'localhost' ? ['127.0.0.1', '::1'] : [host];
+const listen = (server, port, address) =>
+  new Promise((resolve, reject) => server.once('error', reject).listen(port, address, resolve));
+
+async function serve(create, port, ws) {
+  for (const [i, address] of addresses.entries()) {
+    const server = create();
+    if (ws) attachWebSocket(server);
+    try {
+      await listen(server, port, address);
+    } catch (err) {
+      // No IPv6 loopback (some containers): the IPv4 one is enough.
+      if (i === 0 || !['EADDRNOTAVAIL', 'EAFNOSUPPORT'].includes(err.code)) throw err;
+    }
+  }
+}
+
+await serve(() => createServer(staticHandler), ports.static, false);
+await serve(() => createServer(echo), ports.echo, true);
+await serve(() => createSecureServer({ cert: certs.cert, key: certs.key, allowHTTP1: true }, echo), ports.tls, true);
 console.log(`webpod e2e: static http://${host}:${ports.static}/  echo http://${host}:${ports.echo}/  tls https://${host}:${ports.tls}/`);
