@@ -147,13 +147,6 @@ export const images = ${JSON.stringify(images)};
 /** Options for pod.net.expose(): the preview service worker served by the plugin, scoped to the app. */
 export const preview = { serviceWorker: urls.serviceWorker, scope: ${JSON.stringify(l.root)} };
 
-// The guest init does not configure eth0 yet (DHCP): give it the net Worker's defaults.
-async function configureNetwork(pod) {
-  await pod.exec("sh", ["-c",
-    "ip -4 addr show dev eth0 2>/dev/null | grep -q inet || { ip link set eth0 up && ip addr add 192.168.127.2/24 dev eth0 && ip route add default via 192.168.127.1; }; " +
-    "grep -q nameserver /etc/resolv.conf 2>/dev/null || echo nameserver 192.168.127.1 > /etc/resolv.conf"]);
-}
-
 /**
  * Registers the preview service worker and waits until it is active. bootPod does it first: a
  * worker activating while the pod's Workers run can stay "activating" in Firefox (clients.claim).
@@ -195,7 +188,6 @@ export async function bootPod(options = {}) {
     network: options.network || undefined,
     engine: { manifestUrl: urls.engineManifest, fs, net, ...log, onConsole: options.onConsole },
   });
-  if (net) await configureNetwork(pod);
   return pod;
 }
 `;

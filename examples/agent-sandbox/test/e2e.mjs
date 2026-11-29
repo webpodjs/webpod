@@ -1,4 +1,5 @@
-// End to end on a real pod: runs code, checks files, the timeout and the network allowlist.
+// End to end on a real pod: runs code, checks files, the timeout and the network allowlist
+// (OFFLINE=1 skips the allowed host, which needs internet access).
 //   node test/e2e.mjs <url of the running app> [chromium|firefox|webkit]
 import * as pw from "playwright";
 
@@ -25,13 +26,17 @@ try {
     const loop = await s.run({ code: "while (true) {}", timeoutMs: 3000 });
     window.__step = "files";
     const files = await s.run({ code: "console.log(require('fs').readFileSync('data.txt', 'utf8'))".replace("require('fs')", "(await import('node:fs'))"), files: { "data.txt": "given" } });
+    window.__step = "allowed";
+    const allowed = await s.run({ code: "const r = await fetch('https://api.github.com/zen'); console.log('status', r.status);", timeoutMs: 90000 });
     window.__step = "net";
     const net = await s.run({ code: "try { await fetch('https://example.org/'); console.log('open'); } catch (e) { console.log('blocked'); }", timeoutMs: 60000 });
-    return { basic, file, loop, files, net };
+    return { basic, file, loop, files, allowed, net };
   });
-  step(`runs: ${JSON.stringify({ basic: [r.basic.exitCode, r.basic.stdout, r.basic.stderr, r.basic.durationMs], file: r.file, loop: [r.loop.timedOut, r.loop.signal], files: r.files.stdout, net: r.net.stdout })}`);
+  step(`runs: ${JSON.stringify({ basic: [r.basic.exitCode, r.basic.stdout, r.basic.stderr, r.basic.durationMs], file: r.file, loop: [r.loop.timedOut, r.loop.signal], files: r.files.stdout, allowed: r.allowed.stdout || r.allowed.stderr, net: r.net.stdout })}`);
   ok = r.basic.exitCode === 3 && r.basic.stdout === "hi\n" && r.basic.stderr === "err\n" && r.file === "42" &&
-    r.loop.timedOut && r.loop.signal === "SIGKILL" && r.files.stdout === "given\n" && r.net.stdout === "blocked\n";
+    r.loop.timedOut && r.loop.signal === "SIGKILL" && r.files.stdout === "given\n" && r.net.stdout === "blocked\n" &&
+    // The allowlisted host answers through the browser (any HTTP status; needs internet access).
+    (process.env.OFFLINE === "1" || /^status \d{3}\n$/.test(r.allowed.stdout));
 } catch (e) {
   console.log("FAIL", e.message.split("\n")[0]);
   console.log("step:", await page.evaluate(() => window.__step).catch(() => "?"));
