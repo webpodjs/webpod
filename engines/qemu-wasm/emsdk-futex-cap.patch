@@ -1,0 +1,23 @@
+--- a/system/lib/pthread/emscripten_futex_wait.c
++++ b/system/lib/pthread/emscripten_futex_wait.c
+@@ -152,7 +152,20 @@
+     _emscripten_process_dlopen_queue();
+   }
+ #endif
++  // webpod: never sleep longer than 100 ms at a time. Some kernels lose futex wake-ups under the
++  // "set flag, then wake if a waiter is flagged" protocol (Linux 6.18 with FUTEX_PRIVATE_HASH,
++  // reproduced in all browsers); an unbounded wait would then hang the thread forever.
++  // An expired cap is reported as a wake-up: futex callers re-check their condition (and their
++  // own deadline) and wait again.
++  int webpod_capped = 0;
++  if (max_wait_ns < 0 || max_wait_ns > 100 * 1000 * 1000) {
++    max_wait_ns = 100 * 1000 * 1000;
++    webpod_capped = 1;
++  }
+   ret = __builtin_wasm_memory_atomic_wait32((int*)addr, val, max_wait_ns);
++  if (webpod_capped && ret == 2) {
++    ret = 0;
++  }
+ #ifdef EMSCRIPTEN_DYNAMIC_LINKING
+   if (!is_runtime_thread) {
+     __pthread_self()->sleeping = 0;

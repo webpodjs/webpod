@@ -157,7 +157,7 @@ Applied by every relay implementation, after DNS resolution, to every address it
 
 ### Host names from the gateway
 
-The guest resolves names through webpod's DNS, which hands out fake IPs (`198.18.0.0/15`). The
+The guest resolves names through webpod's DNS, which hands out fake IPs (`198.18.0.0/16`). The
 gateway maps a fake IP back to the name the guest asked for, and `OPEN.host` carries that
 **name**; the relay resolves it and applies this policy to the result. Consequences:
 

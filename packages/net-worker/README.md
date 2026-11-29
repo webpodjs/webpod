@@ -5,7 +5,7 @@ guest's Ethernet frames from the engine's `fromEngine` ring, runs webpod-net's `
 produces frames into `toEngine`.
 
 - **Gateway** 192.168.127.1/24: DHCP (the guest gets 192.168.127.2, router and DNS = gateway, MTU
-  option 26), DNS answering fake IPs (198.18.0.0/15, stable per name for the pod's lifetime; AAAA
+  option 26), DNS answering fake IPs (198.18.0.0/16, stable per name for the pod's lifetime; AAAA
   gets an empty answer).
 - **Egress** (no proxy variables needed): HTTP/1.1 is proxied transparently through `fetch()`,
   HTTPS too after TLS interception with the pod CA, WebSocket upgrades through the browser's
@@ -61,6 +61,7 @@ interception without flags.
 | `corsProxy` | URL or `{ url, token? }` of a webpod CORS proxy, for `via: "cors-proxy"` routes |
 | `relay` | `{ url, token?, getToken? }`: an L4 relay; raw TCP goes through it by default. `getToken()` runs in the page and is called for each relay connection (also after the relay rejects an expired token) |
 | `routes` | `[{ host?, ports?, protocol?, via }]`, first match wins. `host`: `example.com`, `*.example.com`, `10.0.0.0/8` or `*`; `ports`: one port or `[lo, hi]`; `protocol`: `http`, `tls`, `websocket`, `tcp`, `udp`; `via`: `fetch`, `websocket`, `cors-proxy`, `relay`, `deny` |
+| `lan`, `hostname` | join the page LAN of that name (see below); `lan: { name, allow }` limits what this guest may open connections to |
 | `mtu` | link MTU, default 65520 like the QEMU-Wasm engine's virtio-net `host_mtu` (both must match; large frames are about 3x faster than 1500 under TCG) |
 
 Defaults after the routes: HTTP and intercepted HTTPS through `fetch()`, WebSocket through the
@@ -81,6 +82,8 @@ Host -> Worker:
 { type: "inbound", port: MessagePort } // transferred; docs: packages/sdk/src/net/protocol.ts
 { type: "ca" }
 { type: "relay-token", id: number, token?: string, error?: string }
+{ type: "peer", id: number, hostname: string, index: number, port: MessagePort } // transferred
+{ type: "peer-gone", id: number }
 { type: "stop" }
 ```
 
@@ -96,6 +99,26 @@ Worker -> host:
 
 `netWorker()` in the SDK implements the host side, including the token round trip (a function
 cannot be sent to a Worker).
+
+## Page LAN (NET-506)
+
+Pods of one page with the same `network.lan` name form a LAN: `curl http://pod-b:8000` from one
+guest reaches another, over any protocol (TCP, UDP, ICMP), with real source addresses.
+
+- **Addresses**: each member's link is a /26 in 198.19.0.0/16 (the upper half of the benchmarking
+  range, unused by real networks; fake IPs come from 198.18.0.0/16), picked by a hash of its
+  `hostname` (`lanIndex()` in the SDK; the next free one on a collision), so it is the same after a
+  reboot or a snapshot restore. The guest gets it by DHCP (gateway.1, guest.2). Pods without
+  `lan` keep 192.168.127.0/24.
+- **Names**: every member's DNS answers the other members' host names with their real addresses.
+- **Forwarding**: the gateway routes frames for another member's link at L3 (MAC rewrite,
+  TTL - 1) instead of terminating them, and hands them to that member's net Worker over a
+  `MessageChannel`: the SDK connects every pair of members' Workers when they attach (`peer`) and
+  disconnects them on dispose (`peer-gone`). Frames never pass through the page's main thread.
+- **Allow list**: `lan: { name, allow: ["pod-b:8000", "db:5432-5433", "*:22", "cache"] }` limits the
+  connections this guest may open (TCP SYNs get a RST, other packets are dropped); `[]` allows
+  none. Replies within connections other members opened always pass, so isolating an untrusted
+  pod only needs its own list.
 
 ## The pod CA
 

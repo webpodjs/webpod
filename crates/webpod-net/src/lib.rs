@@ -14,6 +14,7 @@ pub mod egress;
 pub mod headers;
 pub mod http;
 pub mod inbound;
+mod lan;
 pub mod router;
 pub mod sniff;
 mod stack;

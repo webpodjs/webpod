@@ -5,7 +5,8 @@
 // arrive as "inbound" MessagePorts.
 //
 // host -> worker: attach { memory, toEngine, fromEngine, mac, network?, caKey?, logLevel? }, inbound { port },
-//                 ca, relay-token { id, token | error }, stop
+//                 ca, relay-token { id, token | error }, peer { id, hostname, index, port }, peer-gone { id },
+//                 stop
 // worker -> host: ready, ca { pem }, relay-token-request { id }, stopped, log, error
 import init, { NetPod, set_logger } from "./pkg/webpod_net_wasm.js";
 import { RingConsumer, RingProducer, waitReadable } from "./abi/index.js";
@@ -16,6 +17,9 @@ const log = (level, text) => post({ type: "log", level, text });
 let pod = null;
 let stopping = false;
 const pendingInbound = [];
+const pendingPeers = [];
+/** Other pods on the page LAN: peer id -> MessagePort to its net Worker (frames, both ways). */
+const peers = new Map();
 const tokenWaiters = new Map();
 let nextToken = 0;
 let wake = null;
@@ -111,6 +115,7 @@ async function pump(memory, fromEngine, toEngine) {
       const active = pod.poll(now);
       const out = pod.take();
       for (const f of out) if (!tx.tryPush(f)) await tx.pushAsync(f);
+      for (const [id, f] of pod.take_forwarded()) peers.get(id)?.postMessage(f, [f.buffer]);
       if (batch.length || out.length || active) {
         if (++rounds % 16 === 0) await yieldNow();
         continue;
@@ -139,8 +144,19 @@ async function onAttach(m) {
   pod.set_notify(() => wake?.());
   setInterval(() => pod?.set_unix_time(Date.now() / 1000), 60_000);
   for (const p of pendingInbound.splice(0)) pod.open_inbound(p);
+  for (const p of pendingPeers.splice(0)) addPeer(p);
   post({ type: "ready" });
   pump(m.memory, m.fromEngine, m.toEngine);
+}
+
+function addPeer(m) {
+  peers.get(m.id)?.close();
+  peers.set(m.id, m.port);
+  m.port.onmessage = ({ data }) => {
+    pod?.push_forwarded(data);
+    wake?.();
+  };
+  pod.add_peer(m.id, m.hostname, m.index);
 }
 
 self.onmessage = async ({ data: m }) => {
@@ -154,6 +170,15 @@ self.onmessage = async ({ data: m }) => {
           pod.open_inbound(m.port);
           wake?.();
         } else pendingInbound.push(m.port);
+        break;
+      case "peer":
+        if (pod) addPeer(m);
+        else pendingPeers.push(m);
+        break;
+      case "peer-gone":
+        peers.get(m.id)?.close();
+        peers.delete(m.id);
+        pod?.remove_peer(m.id);
         break;
       case "ca":
         await ready;

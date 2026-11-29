@@ -34,7 +34,7 @@ export type {
   PrepareOptions,
   ShareAttachment,
 } from "./host/controller.js";
-export { DeviceWorker, fsWorker, netWorker } from "./host/devices.js";
+export { DeviceWorker, fsWorker, lanIndex, netWorker } from "./host/devices.js";
 export type { DeviceWorkerLike, DeviceWorkerOptions, FsEphemeral, FsVolume, FsSnapshots, FsWorkerAttachment, NetPortSink, NetWorkerAttachment, NetWorkerOptions, SnapshotInfo } from "./host/devices.js";
 export { ringByteChannel } from "./host/channel.js";
 export type { ByteChannel, RingRef } from "./host/channel.js";
