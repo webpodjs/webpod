@@ -20,6 +20,7 @@ pinned to commit `0ef7b4e2`.
 | `src/hw/9pfs/webpod-9p.c` | `virtio-9p-webpod-pci`: virtio-9p transport, 9P2000.L messages forwarded over a ring pair |
 | `host/qemu-args.js` | QEMU argv for a boot message; shared by the engine Worker and native tools |
 | `host/engine-worker.js` | engine Worker implementing docs/host-engine.md |
+| `tb-regions.js`, `patches/0003-tb-regions.patch`, `test/` | TB regions: several TBs compiled into one wasm function (see "TB regions") |
 | `guest/` | kernel config, initramfs `/init`, guest Dockerfile |
 | `demo/` | demo page, static server, Playwright boot test |
 
@@ -110,7 +111,9 @@ from the device, default `org.webpod.agent`) and `blk` (virtio-blk-pci with the 
 `webpod_fs::BlkServer`) and `net` (virtio-net-pci on a `webpod` netdev, MAC from the device or
 `52:54:00:12:34:xx`, `vnet_hdr` must be false; frames for webpod-net's NetStack) are implemented.
 `jitThreshold` in the boot message (demo: `?jit=N`) sets how many TCI executions a TB needs before
-it is compiled to a wasm module (default 1500; `2147483647` = TCI only). The engine announces its
+it is compiled to a wasm module (default 1500; `2147483647` = TCI only). `tbRegions` (demo:
+`?regions=N`) is the number of TBs compiled together into one region at most (default 16, `0` =
+one module per TB; see "TB regions"). The engine announces its
 statistics as `{ type: "stats", offset }` (also `{ type: "jit" }` for older hosts): a struct in
 `memory`, layout in `src/include/qemu/webpod-stats.h` (JIT: TCI/wasm executions, instantiations,
 rejects, instantiate time; main loop iterations; contended BQL acquisitions and wait time;
@@ -161,6 +164,39 @@ state of a paused VM and skips disk inactivation (the host owns the disks).
 
 A full build from scratch takes a while (glib dominates); the dependency stages are cached by
 BuildKit, so rebuilding QEMU only reruns its own stages.
+
+## TB regions
+
+qemu-wasm compiles each hot TB to its own wasm module, and every TB-to-TB transition returns to
+`tcg_qemu_tb_exec()`, which looks the next TB's module up and calls it through the function table.
+With regions (`patches/0003-tb-regions.patch`, `tb-regions.js`), a TB that becomes hot is compiled
+together with the TBs reachable from it through chained jumps (`tb->jmp_dest`, breadth first, at
+most 16) into one module with one function:
+
+- member bodies are inlined into a dispatch loop; their returns become branches out of the member;
+- a chained `goto_tb` whose target is a member branches to it directly (forward: into the member;
+  backward: to the loop, then a chain of compares); about 70 % of the `goto_tb` sites in regions;
+- other exits (`exit_tb`, `goto_ptr`, `goto_tb` out of the region, a helper that unwinds for a
+  coroutine switch) go back to the dispatch loop, which continues if the next TB is a member still
+  registered for this region (its export slot points to an `instance_info` of this region) and
+  returns to `tcg_qemu_tb_exec()` otherwise.
+
+TB code generation is unchanged: the merge rewrites the per-TB modules that tcg/wasm32 already
+emits. All members get an `instance_running[]` entry for the region's function and share a
+reference-counted region slot, so the module leaves the function table with its last entry. Direct
+branches need no extra checks: an invalidated TB is unchained (`tb_reset_jump` zeroes the jump
+slot, so the `goto_tb` leaves the region), and a region cannot run across a `tb_flush` (it is only
+entered from `tcg_qemu_tb_exec()`, which finds new TBs' export slots empty).
+
+Limits: 16 TBs (boot regions average about 5 TBs, a few reach the limit; merging costs about as much
+as compiling the members separately), and 60 KB per function, below JavaScriptCore's ~85 KB limit for
+its optimizing tiers; members that do not fit are left out. One function per region also
+avoids Firefox's lazy tiering, which keeps many small per-TB functions in the baseline tier.
+
+Settings: `TB_REGIONS=N engines/qemu-wasm/build.sh` sets the default (16; 0 builds without regions),
+`boot.tbRegions` / `WEBPOD_TB_REGIONS` overrides it per boot. Statistics (webpod-stats.h v4):
+`regionMax`, `regions`, `regionTbs`, `regionGotoTb`, `regionDirect`, `regionFails`. Unit tests
+on synthetic TB modules: `node --test 'engines/qemu-wasm/test/*.test.mjs'`.
 
 ## Demo
 

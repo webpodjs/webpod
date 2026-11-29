@@ -11,7 +11,8 @@
 // root=URL: serve the root disk, a data disk and the shared /workspace (9p) from the real FS Worker,
 // packages/fs-worker, mounted at ./fs-worker/), jit=N (JIT threshold, 2147483647 = TCI only;
 // window.__stats() reads the engine counters), statsms=N (engine posts a stats sample every N ms),
-// tb=N (TCG buffer in MiB, boot.tbSize).
+// tb=N (TCG buffer in MiB, boot.tbSize), regions=N (TBs per region at most, boot.tbRegions; 0 = one
+// module per TB).
 import "https://unpkg.com/xterm@5.3.0/lib/xterm.js";
 import { RingConsumer, RingProducer, waitForMessage } from "./abi/index.js";
 import { MemoryDisk, serveBlock } from "./blk-mem.js";
@@ -188,6 +189,7 @@ function startEngine({ incoming = false, worker = null } = {}) {
     assets,
     incoming,
     ...(params.has("jit") ? { jitThreshold: Number(params.get("jit")) } : {}),
+    ...(params.has("regions") ? { tbRegions: Number(params.get("regions")) } : {}),
     ...(params.has("statsms") ? { statsIntervalMs: Number(params.get("statsms")) } : {}),
     ...(params.has("tb") ? { tbSize: Number(params.get("tb")) } : {}),
   });
@@ -380,12 +382,12 @@ window.__restore = async (snap, { worker = null } = {}) => {
   return { engineMs: Math.round(tBoot), fillMs: Math.round(tFill), totalMs: Math.round(performance.now() - t) };
 };
 
-/** Engine statistics of the current engine (src/include/qemu/webpod-stats.h, layout v3). */
+/** Engine statistics of the current engine (src/include/qemu/webpod-stats.h, layout v4). */
 window.__stats = () => {
   const e = window.__engine;
   const c = window.__channels;
   if (!e?.stats || !c) return null;
-  const v = new DataView(c.memory, e.stats.offset, 112);
+  const v = new DataView(c.memory, e.stats.offset, 152);
   const u64 = (o) => Number(v.getBigUint64(o, true));
   return {
     threshold: v.getInt32(8, true), version: v.getUint32(12, true),
@@ -394,6 +396,8 @@ window.__stats = () => {
     bqlWaitMs: Math.round(v.getFloat64(56, true)), bqlContended: u64(64), chardevTxFull: u64(72),
     netTxFull: u64(80), blkRingFull: u64(88), p9RingFull: u64(96),
     mainLoopPhase: v.getUint32(104, true), pollTimeoutMs: v.getInt32(108, true),
+    regionMax: v.getInt32(112, true), regionFails: v.getUint32(116, true), regions: u64(120),
+    regionTbs: u64(128), regionGotoTb: u64(136), regionDirect: u64(144),
   };
 };
 window.__jitStats = window.__stats;

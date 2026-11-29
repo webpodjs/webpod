@@ -1,14 +1,15 @@
 /*
  * webpod engine statistics, in shared memory so the host can read them at any time without going
  * through QMP (the main loop may be starved). Announced once as
- * Module.onWebpodChannel({ kind: "stats", offset }). Layout v3 (little-endian):
+ * Module.onWebpodChannel({ kind: "stats", offset }). Layout v4 (little-endian):
  *
  * 0 f64 instantiate_ms time spent instantiating TB wasm modules
  *    8 i32 threshold          TCI executions before a TB is compiled (WEBPOD_JIT_THRESHOLD)
- *   12 u32 version            3
+ *   12 u32 version            4
  *   16 u64 tci_execs          TB executions in the TCI interpreter
- *   24 u64 wasm_execs         TB executions as wasm modules
- *   32 u64 instantiations     TB modules instantiated
+ *   24 u64 wasm_execs         calls into TB wasm modules (one call runs every TB of a region
+ *                             until it leaves the region)
+ *   32 u64 instantiations     TB modules instantiated (single TBs and regions)
  *   40 u64 rejects            TB module instantiations refused (instance limit)
  *   48 u64 main_loop_iters    main loop iterations
  * 56 f64 bql_wait_ms time spent waiting for a contended BQL
@@ -20,6 +21,13 @@
  *  104 u32 main_loop_phase    0 dispatching, 1 acquiring the glib context, 2 in poll,
  *                             3 re-acquiring the BQL (where a starved main loop sits)
  *  108 i32 poll_timeout_ms    timeout of the last main loop poll (-1 = none)
+ *  112 i32 region_max         TBs per region at most (WEBPOD_TB_REGIONS, tb-regions.js; 0 or 1:
+ *                             no regions)
+ *  116 u32 region_fails       regions that could not be built (single-TB module instead)
+ *  120 u64 regions            region modules instantiated
+ *  128 u64 region_tbs         TBs registered as region members
+ *  136 u64 region_goto_tb     goto_tb sites in region members
+ *  144 u64 region_direct      of those, sites that branch to their target within the region
  *
  * Counters are updated without atomics: approximate under MTTCG.
  *
@@ -45,6 +53,12 @@ typedef struct WebpodStats {
     uint64_t p9_ring_full;
     uint32_t main_loop_phase;
     int32_t poll_timeout_ms;
+    int32_t region_max;
+    uint32_t region_fails;
+    uint64_t regions;
+    uint64_t region_tbs;
+    uint64_t region_goto_tb;
+    uint64_t region_direct;
 } WebpodStats;
 
 /* Defined in system/webpod-ram.c; weak so code linked into tools without it still builds. */

@@ -4,6 +4,8 @@
 //                     incoming?: true,    (start paused, waiting for migrate-incoming over QMP)
 //                     jitThreshold?: n,   (TCI executions before a TB is compiled to wasm; default
 //                                          1500, 2147483647 = TCI only)
+//                     tbRegions?: n,      (TBs compiled together into one region module at most,
+//                                          tb-regions.js; default 16, 0 = one module per TB)
 //                     statsIntervalMs?: n, (post { type: "stats-sample" } and a log line every n ms)
 //                     wasmModule?: WebAssembly.Module,  (compiled engine, e.g. cached by the host)
 //                     tbSize?: n }        (TCG buffer, MiB, default 256; memory = RAM + tbSize + 256 MiB)
@@ -119,11 +121,13 @@ const STATS_FIELDS = [
   ["rejects", "u64", 40], ["mainLoopIters", "u64", 48], ["bqlWaitMs", "f64", 56],
   ["bqlContended", "u64", 64], ["chardevTxFull", "u64", 72], ["netTxFull", "u64", 80],
   ["blkRingFull", "u64", 88], ["p9RingFull", "u64", 96], ["mainLoopPhase", "u32", 104],
-  ["pollTimeoutMs", "i32", 108],
+  ["pollTimeoutMs", "i32", 108], ["regionMax", "i32", 112], ["regionFails", "u32", 116],
+  ["regions", "u64", 120], ["regionTbs", "u64", 128], ["regionGotoTb", "u64", 136],
+  ["regionDirect", "u64", 144],
 ];
 
 function readStats(memory, offset) {
-  const v = new DataView(memory, offset, 112);
+  const v = new DataView(memory, offset, 152);
   const out = {};
   for (const [name, type, off] of STATS_FIELDS) {
     out[name] = type === "f64" ? Math.round(v.getFloat64(off, true) * 10) / 10
@@ -196,9 +200,13 @@ async function boot(m) {
     },
   };
 
-  if (m.jitThreshold !== undefined) {
-    const n = Number(m.jitThreshold);
-    if (!Number.isInteger(n) || n < 0 || n > 2147483647) throw new Error(`bad jitThreshold ${m.jitThreshold}`);
+  // engine settings read by QEMU at start (src/system/webpod-ram.c)
+  const env = {};
+  for (const [key, name] of [["jitThreshold", "WEBPOD_JIT_THRESHOLD"], ["tbRegions", "WEBPOD_TB_REGIONS"]]) {
+    if (m[key] === undefined) continue;
+    const n = Number(m[key]);
+    if (!Number.isInteger(n) || n < 0 || n > 2147483647) throw new Error(`bad ${key} ${m[key]}`);
+    env[name] = String(n);
   }
   if (prepared) {
     // Runtime already up (prepare): set the environment and run main.
@@ -206,7 +214,7 @@ async function boot(m) {
     // Grow to this pod's size before main, so that RAM offsets fit the `channels` buffer.
     const need = initialMemory(m) - module.wasmMemory.buffer.byteLength;
     if (need > 0) module.wasmMemory.grow(need / 65536);
-    if (m.jitThreshold !== undefined) module.ENV.WEBPOD_JIT_THRESHOLD = String(Number(m.jitThreshold));
+    Object.assign(module.ENV, env);
     module.callMain(args);
   } else {
     module = moduleFor(assets);
@@ -222,10 +230,7 @@ async function boot(m) {
         return {};
       };
     }
-    if (m.jitThreshold !== undefined) {
-      const n = Number(m.jitThreshold);
-      module.preRun = [() => { module.ENV.WEBPOD_JIT_THRESHOLD = String(n); }];
-    }
+    if (Object.keys(env).length) module.preRun = [() => { Object.assign(module.ENV, env); }];
     // The emscripten file packager output expects a `Module` binding.
     const loader = await (await fetch(assets.dataLoader)).text();
     new Function("Module", loader)(module);
