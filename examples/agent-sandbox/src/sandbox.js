@@ -4,7 +4,9 @@
 //   const r = await sandbox.run({ code: "console.log(1 + 1)" });   // { stdout: "2\n", exitCode: 0, ... }
 //
 // The guest has no network except the allowed hosts (net Worker routes: mode "none" plus one
-// "fetch" route per host); each run gets its own directory; runs are killed after timeoutMs.
+// "fetch" route per host) and, with a relay, the allowed raw TCP endpoints (`tcp:
+// ["github.com:22"]`, one "relay" route each); each run gets its own directory; runs are killed
+// after timeoutMs.
 import { bootPod } from "virtual:webpod";
 
 const ROOT = "/sandbox";
@@ -21,12 +23,25 @@ async function collect(stream, limit) {
   return { text: text.slice(0, limit), truncated };
 }
 
-export async function createSandbox({ id = "agent-sandbox", allow = [], memory = "1GiB", onConsole } = {}) {
+/**
+ * `allow`: hosts the code may reach over HTTP(S) (through the browser's fetch()). `tcp`:
+ * `"host:port"` endpoints it may reach over raw TCP (databases, SSH, git), through `relay` (`{ url,
+ * token }` or `{ url, getToken }`, docs/deploy.md). Nothing else is reachable.
+ */
+export async function createSandbox({ id = "agent-sandbox", allow = [], tcp = [], relay, memory = "1GiB", onConsole } = {}) {
+  if (tcp.length && !relay) throw new Error("tcp endpoints need a relay: createSandbox({ tcp, relay: { url, getToken } })");
+  const routes = allow.map((host) => ({ host, via: "fetch" }));
+  for (const endpoint of tcp) {
+    const i = endpoint.lastIndexOf(":");
+    const port = Number(endpoint.slice(i + 1));
+    if (i <= 0 || !Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`bad tcp endpoint ${endpoint} (host:port)`);
+    routes.push({ host: endpoint.slice(0, i), ports: port, protocol: "tcp", via: "relay" });
+  }
   const pod = await bootPod({
     image: "node",
     id,
     memory,
-    network: { mode: "none", routes: allow.map((host) => ({ host, via: "fetch" })) },
+    network: { mode: "none", ...(relay ? { relay } : {}), routes },
     onConsole,
   });
   await pod.fs.mkdir(ROOT, { recursive: true });

@@ -105,6 +105,7 @@ async function run() {
   const wsPersistent = vol.ephemeral.workspace === "";
   check("volumes", vol.type === "volumes" && vol.devices.length === 3 && vol.devices[0].sizeBytes === image.length &&
     vol.devices[2].class === "9p" && vol.ephemeral.data === "" && ["", "no-opfs"].includes(vol.ephemeral.workspace), vol);
+  check("a new pod's data disk is fresh", vol.dataFresh === true, vol);
 
   // The prefetch list (chunks 60, 61 of 64 KiB) is fetched in the background after init.
   const prefetched = 2 * 65536;
@@ -200,6 +201,7 @@ async function run() {
   ({ wk, vol, r } = await boot(image));
   c = (await exchange(r.dev(1), [blk(7, 0, 16, 4096)])).map(completion);
   check("data disk persists", c[0].status === 0 && c[0].data.every((b, i) => b === block[i]));
+  check("a written data disk is not fresh", vol.dataFresh === false, vol);
   const ch = new MessageChannel();
   wk.w.postMessage({ type: "fs-port", port: ch.port2 }, [ch.port2]);
   const fs2 = createWorkspaceFs(ch.port1);
@@ -238,7 +240,7 @@ async function run() {
   wk.w.terminate();
 
   ({ wk, vol, r } = await boot(image, { restore: "s1" }));
-  check("boot with restore", vol.type === "volumes", vol);
+  check("boot with restore", vol.type === "volumes" && vol.dataFresh === false, vol);
   c = (await exchange(r.dev(1), [blk(42, 0, 16, 4096), blk(45, 0, 8192, 4096)])).map(completion);
   check("data disk restored", c[0].status === 0 && c[0].data.every((b, i) => b === block[i]));
   check("blocks written after the snapshot read as zeros", c[1].status === 0 && c[1].data.every((b) => b === 0));

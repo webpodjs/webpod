@@ -71,7 +71,10 @@ async function onInit(m) {
   });
   if (m.restore) await restoreSnapshot(m.restore, m.force === true);
   const dataEphemeral = !volumes.ephemeral ? "" : m.dataBackend === "memory" ? "memory" : "locked";
-  post({ type: "volumes", devices, ephemeral: { data: dataEphemeral, workspace: wsEphemeral } });
+  // dataFresh: nothing was ever written to the data disk (a new pod, not restored), so a boot
+  // snapshot's data disk can replace it.
+  const dataFresh = volumes.dataFresh && !m.restore;
+  post({ type: "volumes", devices, ephemeral: { data: dataEphemeral, workspace: wsEphemeral }, dataFresh });
   if (m.prefetch !== false) prefetch(typeof m.prefetch === "string" ? m.prefetch : `${m.imageUrl}.prefetch.json`);
 }
 

@@ -131,8 +131,8 @@ the ext4 the initramfs formatted during the snapshot boot.
 `webpod-build snapshot <image> --engine <engine dist>` (`crates/webpod-build/src/snapshot.rs`)
 makes the snapshot with native QEMU 8.2 on **the engine's own command line**: it runs the engine's
 `buildArgs` (`qemu-args.js`, else `engine-args.js` or `engine-worker.js` with a `self` shim) under
-node for the pod's default device table (section 2, plus a `qmp` device), then swaps only the
-backends:
+node for the pod's default device table (section 2, plus a `qmp` device and, unless `--no-net`,
+the NIC), then swaps only the backends:
 
 | engine argument | native |
 |---|---|
@@ -141,7 +141,7 @@ backends:
 | `-drive...,file.driver=webpod,file.channel=wpN,...` | same options, `file.driver=file,file.filename=` root.erofs or data.img |
 | `-L /pack/`, `-kernel`, `-initrd` | the engine's packaged files (`webpod-guest.data`), extracted (qboot, `vmlinux`, `initramfs.cpio`; `-bios qboot.rom` is resolved in that directory) |
 | `-device virtio-9p-webpod-pci,...` | `-fsdev local` on an empty read-only directory + `-device virtio-9p-pci` with the same id, bus, addr and `mount_tag` (identical vmstate: the wasm device's vmsd is named `virtio-9p`) |
-| `-netdev webpod` | refused: build-time snapshots have no NIC |
+| `-netdev webpod,id=N,...` | `-netdev hubport,hubid=0,id=N`: a port on an otherwise empty hub. Not the user network, whose `slirp` vmstate section the wasm engine cannot load; the guest has no DHCP lease when the snapshot is taken (udhcpc keeps asking), and gets one from the net Worker within about a second of the resume |
 
 The guest does not mount the 9p share at boot: the host has the agent mount it after `Hello`
 (cold boot) or `Resume` (snapshot), so the snapshot holds no 9P state (and QEMU's virtio-9p, which
@@ -152,7 +152,10 @@ the RAM block names match the wasm engine, and the firmware and option ROMs (mig
 blocks) are the engine's own files. It then waits for "agent ready" (the agent's `Hello`), runs
 `sync` and `drop_caches` on the console, stops, saves the device/CPU state with
 `x-ignore-shared`, copies the RAM file sparsely and checks the snapshot by resuming it once in a
-fresh native QEMU. Output in `<image>/boot/`:
+fresh native QEMU, where it also sends the agent a `Resume` and waits for its new `Hello`, as
+PodHost does. The agent's port stays connected from boot to save (and from start to check): the
+guest must see the host side open, as the browser engine's ring always is. A snapshot taken after
+the host side closed resumes with an agent that never answers. Output in `<image>/boot/`:
 
 | file | content |
 |---|---|

@@ -38,6 +38,8 @@ pub struct SnapshotOptions {
     pub data_mib: u64,
     /// Kernel arguments appended to the engine's default command line (`kernelCmdline`).
     pub cmdline: String,
+    /// Include the NIC, as a pod with guest networking has (bootPod's default).
+    pub net: bool,
     pub chunk_size: u32,
     pub timeout: Duration,
 }
@@ -173,10 +175,11 @@ fn extract_pack(loader: &Path, data: &Path, out: &Path) -> Result<()> {
 }
 
 /// The pod's default devices (what PodHost asks for with the FS Worker's volumes) plus QMP.
-fn device_table(root_size: u64, data_size: u64) -> Value {
-    // As PodHost lays it out (packages/sdk/src/host/controller.ts): console, agent, qmp, then the
-    // FS Worker's volumes: its disks and the /workspace share (default msize 512 KiB).
-    json!([
+fn device_table(root_size: u64, data_size: u64, net: bool) -> Value {
+    // As PodHost lays it out (packages/sdk/src/host/controller.ts): console, agent, qmp, the FS
+    // Worker's volumes (its disks and the /workspace share, default msize 512 KiB), then the NIC
+    // (bootPod attaches the net Worker by default).
+    let mut t = json!([
         { "slot": 0, "class": "console", "id": "console0", "capacity": 65536 },
         { "slot": 1, "class": "agent", "id": "agent0", "name": "org.webpod.agent", "capacity": 65536 },
         { "slot": 2, "class": "qmp", "id": "qmp0", "capacity": 65536 },
@@ -185,8 +188,20 @@ fn device_table(root_size: u64, data_size: u64) -> Value {
         { "slot": 4, "class": "blk", "id": "blk1", "serial": "webpod-data", "sizeBytes": data_size,
           "readOnly": false, "blockSize": 4096, "capacity": 1 << 20 },
         { "slot": 5, "class": "9p", "id": "webpod-ws", "msize": 524288, "capacity": 4 << 20 },
-    ])
+    ]);
+    if net {
+        t.as_array_mut().expect("array").push(json!(
+            { "slot": 6, "class": "net", "id": "net0", "vnet_hdr": false, "mac": "52:54:00:12:34:56", "capacity": 1 << 20 }
+        ));
+    }
+    t
 }
+
+/// The NIC's native backend: a hub port with nothing else on the hub. Not QEMU's user network,
+/// whose `slirp` vmstate section the browser engine (netdev webpod) cannot load. The guest has
+/// no lease when the snapshot is taken (udhcpc keeps asking) and gets one from the net Worker
+/// within about a second of the resume.
+const NATIVE_NET: &str = "hubport,hubid=0";
 
 /// QEMU option values escape commas by doubling them.
 fn opt_path(p: &Path) -> String {
@@ -277,6 +292,13 @@ fn native_args(
                 opts.push(format!("file.filename={}", opt_path(file)));
                 opts.join(",")
             }
+            "-netdev" if v.starts_with("webpod,") => {
+                let id = v
+                    .split(',')
+                    .find_map(|o| o.strip_prefix("id="))
+                    .ok_or_else(|| format!("engine args: netdev without id: {v}"))?;
+                format!("{NATIVE_NET},id={id}")
+            }
             // The 9p transport device of the wasm build has the guest-visible layout and the
             // vmstate of QEMU's virtio-9p-pci (its vmsd is named "virtio-9p" too), so natively it
             // is that device on an empty, read-only local export: boot snapshots are taken before
@@ -302,7 +324,7 @@ fn native_args(
                 opts.push(format!("fsdev=fs-{id}"));
                 opts.join(",")
             }
-            "-netdev" | "-fsdev" | "-virtfs" if v.starts_with("webpod") => {
+            "-fsdev" | "-virtfs" if v.starts_with("webpod") => {
                 return Err(format!(
                     "engine args: {flag} {v}: no native backend for this device class yet"
                 ));
@@ -480,22 +502,47 @@ impl Console {
     }
 }
 
-/// Waits for the agent's `Hello` frame (`u32 len`, tag 0x81) on its port.
-fn wait_agent(path: &Path, timeout: Duration) -> Result<Duration> {
-    let t = Instant::now();
-    let mut s = UnixStream::connect(path).map_err(|e| format!("agent: {e}"))?;
-    s.set_read_timeout(Some(timeout))
-        .map_err(|e| e.to_string())?;
-    let mut head = [0u8; 5];
-    s.read_exact(&mut head)
-        .map_err(|e| format!("agent: no Hello within {timeout:?}: {e}"))?;
-    if head[4] != 0x81 {
-        return Err(format!(
-            "agent: unexpected first message tag {:#x}",
-            head[4]
-        ));
+/// The agent's port. Stays connected until QEMU exits: the guest must see the host side open
+/// when the snapshot is taken, as the browser engine's ring is (else the resumed agent finds its
+/// host gone, and nothing tells it the browser is there).
+struct Agent(UnixStream);
+
+impl Agent {
+    fn connect(path: &Path) -> Result<Self> {
+        Ok(Self(
+            UnixStream::connect(path).map_err(|e| format!("agent: {e}"))?,
+        ))
     }
-    Ok(t.elapsed())
+
+    /// Waits for a `Hello` frame (`u32 len`, tag 0x81), skipping other frames.
+    fn hello(&mut self, timeout: Duration) -> Result<Duration> {
+        let t = Instant::now();
+        self.0
+            .set_read_timeout(Some(timeout))
+            .map_err(|e| e.to_string())?;
+        loop {
+            let mut head = [0u8; 5];
+            self.0
+                .read_exact(&mut head)
+                .map_err(|e| format!("agent: no Hello within {timeout:?}: {e}"))?;
+            let len = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
+            let mut body = vec![0u8; len.saturating_sub(1)];
+            self.0
+                .read_exact(&mut body)
+                .map_err(|e| format!("agent: {e}"))?;
+            if head[4] == 0x81 {
+                return Ok(t.elapsed());
+            }
+        }
+    }
+
+    /// What PodHost sends after a resume: `Resume` (tag 0x0f); the agent answers with a Hello.
+    fn resume(&mut self, timeout: Duration) -> Result<Duration> {
+        self.0
+            .write_all(&[1, 0, 0, 0, 0x0f])
+            .map_err(|e| format!("agent: {e}"))?;
+        self.hello(timeout)
+    }
 }
 
 /// Copies the non-zero 4 KiB pages of `src` into a sparse file `dst` of the same size.
@@ -547,7 +594,7 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
     let root_size = fs::metadata(&root)
         .map_err(|e| format!("{}: {e}", root.display()))?
         .len();
-    let table = device_table(root_size, o.data_mib << 20);
+    let table = device_table(root_size, o.data_mib << 20, o.net);
     let boot_msg = json!({
         "memory": format!("{}M", o.ram_mib),
         "cpus": o.cpus,
@@ -576,8 +623,10 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
 
     let t0 = Instant::now();
     let (mut qa, socks) = m.start(&ram_a, &data, false)?;
+    let mut agent = Agent::connect(&socks["agent"]);
     let result = (|| -> Result<Value> {
-        let ready = wait_agent(&socks["agent"], o.timeout)?;
+        let agent = agent.as_mut().map_err(|e| e.clone())?;
+        let ready = agent.hello(o.timeout)?;
         let mut con = Console::connect(&socks["console"])?;
         con.run(
             "sync; echo 3 > /proc/sys/vm/drop_caches",
@@ -626,6 +675,8 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
     let (mut qb, socks) = m.start(&ram_b, &data_check, true)?;
     let check = (|| -> Result<u64> {
         let mut qmp = Qmp::connect(&socks["qmp"])?;
+        // Connected before the guest runs, as PodHost's ring is.
+        let mut agent = Agent::connect(&socks["agent"])?;
         qmp.cmd(
             "migrate-set-capabilities",
             json!({ "capabilities": [{ "capability": "x-ignore-shared", "state": true }] }),
@@ -647,10 +698,13 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
             "cat /etc/webpod/image.json >/dev/null && mount | grep -c ' on / type overlay'",
             Duration::from_secs(30),
         )?;
-        let _ = qmp.cmd("quit", json!({}));
         if !out.contains("\n1") {
             return Err("resumed guest does not see its overlay root".into());
         }
+        agent
+            .resume(Duration::from_secs(30))
+            .map_err(|e| format!("resumed guest: {e}"))?;
+        let _ = qmp.cmd("quit", json!({}));
         Ok(t1.elapsed().as_millis() as u64)
     })();
     let _ = qb.kill();
@@ -718,7 +772,7 @@ mod tests {
 
     #[test]
     fn engine_args_get_native_backends_in_the_same_order() {
-        let table = device_table(8138752, 64 << 20);
+        let table = device_table(8138752, 64 << 20, false);
         let run = Run {
             ram: Path::new("/shm/ram"),
             root: Path::new("/img/root.erofs"),
@@ -779,7 +833,7 @@ mod tests {
 
     #[test]
     fn unsupported_engine_backends_are_refused() {
-        let table = device_table(4096, 4096);
+        let table = device_table(4096, 4096, false);
         let run = Run {
             ram: Path::new("r"),
             root: Path::new("a"),
@@ -796,23 +850,36 @@ mod tests {
         );
         let mut a = wasm_args();
         a.extend(["-netdev".into(), "webpod,id=nwp6,channel=wp6".into()]);
+        let (native, _) = native_args(&a, &table, &run).unwrap();
+        assert_eq!(
+            native[native.len() - 1],
+            format!("{NATIVE_NET},id=nwp6"),
+            "no vmstate of its own"
+        );
+        let mut a = wasm_args();
+        a.extend(["-fsdev".into(), "webpod,id=f".into()]);
         assert!(
             native_args(&a, &table, &run)
                 .unwrap_err()
-                .contains("-netdev")
+                .contains("-fsdev")
         );
     }
 
     #[test]
     fn device_layout_ignores_sizes_and_qmp() {
         assert_eq!(
-            crate::binding::layout(&device_table(4096, 1 << 30)),
+            crate::binding::layout(&device_table(4096, 1 << 30, false)),
             "console\nagent name=org.webpod.agent\nblk serial=webpod-root ro=1 bs=4096\n\
              blk serial=webpod-data ro=0 bs=4096\n9p tag=webpod-ws"
         );
         assert_eq!(
-            crate::binding::layout(&device_table(4096, 1 << 30)),
-            crate::binding::layout(&device_table(8192, 1 << 20))
+            crate::binding::layout(&device_table(4096, 1 << 30, false)),
+            crate::binding::layout(&device_table(8192, 1 << 20, false))
+        );
+        assert!(
+            crate::binding::layout(&device_table(4096, 1 << 30, true))
+                .ends_with("\n9p tag=webpod-ws\nnet mac=52:54:00:12:34:56 mtu=65520"),
+            "the NIC comes after the FS Worker's volumes, as in PodHost"
         );
     }
 
