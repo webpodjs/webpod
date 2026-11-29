@@ -13,7 +13,7 @@ use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, Ipv4Cid
 use webpod_net::http::{BodyDecoder, Framing};
 use webpod_net::{
     Egress, ExchangeId, HttpRequest, HttpResponseHead, NetConfig, NetStack, QueuePort, Route,
-    Router, StreamId, Target,
+    Router, StreamId, Target, WebSocketId, WebSocketRequest, WsMessage,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,12 +25,16 @@ pub enum Ev {
     Open(StreamId, Route, Target),
     Send(StreamId, Vec<u8>),
     Close(StreamId),
+    WsOpen(WebSocketId, Route, WebSocketRequest),
+    WsSend(WebSocketId, WsMessage),
+    WsClose(WebSocketId, Option<u16>, String),
 }
 
 #[derive(Default)]
 pub struct MockEgress {
     pub events: Vec<Ev>,
     pub streams_supported: bool,
+    pub ws_supported: bool,
 }
 
 impl Egress for MockEgress {
@@ -56,6 +60,16 @@ impl Egress for MockEgress {
     }
     fn stream_close(&mut self, id: StreamId) {
         self.events.push(Ev::Close(id));
+    }
+    fn ws_open(&mut self, id: WebSocketId, route: &Route, request: WebSocketRequest) -> bool {
+        self.events.push(Ev::WsOpen(id, route.clone(), request));
+        self.ws_supported
+    }
+    fn ws_send(&mut self, id: WebSocketId, message: &WsMessage) {
+        self.events.push(Ev::WsSend(id, message.clone()));
+    }
+    fn ws_close(&mut self, id: WebSocketId, code: Option<u16>, reason: &str) {
+        self.events.push(Ev::WsClose(id, code, reason.to_string()));
     }
 }
 
