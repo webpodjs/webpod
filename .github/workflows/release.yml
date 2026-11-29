@@ -68,15 +68,15 @@ jobs:
           PUBLISH: ${{ inputs.publish == true || (github.event_name == 'push' && vars.NPM_PUBLISH == 'true') }}
           TAG: ${{ steps.v.outputs.prerelease == 'true' && 'next' || 'latest' }}
         run: |
-          flags="--access public --tag $TAG"
+          set -- --access public --tag "$TAG"
           if [ "$PUBLISH" = true ]; then
             [ -n "$NODE_AUTH_TOKEN" ] || { echo "publishing needs the NPM_TOKEN secret"; exit 1; }
           else
-            flags="$flags --dry-run"
+            set -- "$@" --dry-run
           fi
           # Dependency order (scripts/release/packages.mjs): abi, sdk, the Workers, react, vite-plugin.
           for p in abi sdk fs-worker net-worker react vite-plugin; do
-            npm publish dist/release/npm/webpod-$p-${{ steps.v.outputs.version }}.tgz $flags
+            npm publish "dist/release/npm/webpod-$p-${{ steps.v.outputs.version }}.tgz" "$@"
           done
       - uses: actions/upload-artifact@v4
         with:
@@ -87,7 +87,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          pre=""
+          [ "${{ steps.v.outputs.prerelease }}" = true ] && pre=--prerelease
           gh release create "${{ steps.v.outputs.tag }}" \
             dist/release/*.tar.zst dist/release/npm/*.tgz dist/release/release.json dist/release/SHA256SUMS \
-            --title "webpod ${{ steps.v.outputs.tag }}" --notes-file dist/release/NOTES.md \
-            $([ "${{ steps.v.outputs.prerelease }}" = true ] && echo --prerelease)
+            --title "webpod ${{ steps.v.outputs.tag }}" --notes-file dist/release/NOTES.md ${pre:+"$pre"}
