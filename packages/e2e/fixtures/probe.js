@@ -97,6 +97,21 @@ function fromWorker(timeoutMs = 10000) {
   });
 }
 
+// Same semantics as the SDK: OPFS counts only if a file can actually be created
+// (WebKit temporary profiles expose the API but reject every operation).
+async function opfsUsable() {
+  if (typeof navigator.storage?.getDirectory !== 'function') return false;
+  const name = `.probe-${Math.random().toString(36).slice(2)}`;
+  try {
+    const root = await navigator.storage.getDirectory();
+    await root.getFileHandle(name, { create: true });
+    await root.removeEntry(name).catch(() => {});
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function probe() {
   const r = {
     userAgent: navigator.userAgent,
@@ -111,7 +126,7 @@ async function probe() {
     wasmExceptions: wasm([...HEADER, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 10, 8, 1, 6, 0, 6, 64, 25, 11, 11]),
     wasmTailCall: wasm([...HEADER, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 10, 6, 1, 4, 0, 18, 0, 11]),
     jspi: typeof WebAssembly.Suspending === 'function' && typeof WebAssembly.promising === 'function',
-    opfs: typeof navigator.storage?.getDirectory === 'function',
+    opfs: await opfsUsable(),
     storagePersist: typeof navigator.storage?.persist === 'function',
     serviceWorker: 'serviceWorker' in navigator,
     responseBodyStream: typeof Response === 'function' && 'body' in Response.prototype,
