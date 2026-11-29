@@ -54,7 +54,15 @@ reserved for relay-initiated streams (inbound port forwarding, later).
 A client may send `DATA` right after `OPEN` (before `OPENED`) within the initial window; the
 relay buffers it until connected or discards it with `RST`.
 
-Unknown frame types are a protocol error: the receiver sends `GOAWAY` (code 7) and closes.
+### Versions and features
+
+`HELLO.version` is the highest version the client speaks; the relay answers `WELCOME` with the
+version it will use (≤ the client's) or `GOAWAY` 7 if it supports none of them. Optional
+capabilities are announced in `WELCOME.features` (bit 0 UDP, bit 1 inbound; other bits reserved
+and ignored by clients that do not know them). A peer only sends frame types of the negotiated
+version, plus types belonging to features the other side announced, so a conforming peer never
+receives an unknown type. Unknown frame types are therefore a protocol error: the receiver sends
+`GOAWAY` (code 7) and closes.
 
 ### Flow control
 
@@ -104,6 +112,35 @@ public page as a long-lived secret.
 - The relay answers `WELCOME` or `GOAWAY` (code 11) and closes. No frame other than `HELLO`
   is accepted before `WELCOME`; `HELLO` must arrive within 10 s.
 
+### Issuing tokens
+
+Neither the relay nor the CORS proxy issues tokens: the application's backend does, for a user it
+has authenticated, and hands the token to the page. Recommended: `exp` at most 15 minutes ahead
+(the relay's `max_token_lifetime` caps it, default 1 h), `sub` = the end user or workspace you
+want quotas and audit lines for (not one shared value for everyone), `allow` as narrow as the use
+case permits. Example (Node.js, HS256 with the relay's shared secret):
+
+```js
+import { createHmac } from "node:crypto";
+const b64url = (b) => Buffer.from(b).toString("base64url");
+export function relayToken(userId, secret, { ttl = 600, allow } = {}) {
+  const now = Math.floor(Date.now() / 1000);
+  const header = b64url(JSON.stringify({ alg: "HS256", typ: "JWT" }));
+  const payload = b64url(JSON.stringify({ sub: userId, aud: "webpod-relay", iat: now, exp: now + ttl,...(allow && { allow }) }));
+  const sig = createHmac("sha256", secret).update(`${header}.${payload}`).digest("base64url");
+  return `${header}.${payload}.${sig}`;
+}
+// GET /api/relay-token -> { token: relayToken(session.userId, process.env.WEBPOD_RELAY_SECRET) }
+```
+
+For EdDSA the backend signs with an Ed25519 private key and the relay only holds the public key
+(`--ed25519-public-key`), which is preferable when the relay runs outside your trust boundary.
+`webpod-relay token` issues HS256 tokens for development.
+
+The SDK takes either a fixed `token` or a `getToken()` callback. With a callback it fetches a new
+token before the current one expires (it reads `exp`), and again after `GOAWAY` 11 (relay) or
+401 (CORS proxy), then reconnects.
+
 ## 5. Destination policy (SSRF)
 
 Applied by every relay implementation, after DNS resolution, to every address it would connect to
@@ -117,6 +154,18 @@ Applied by every relay implementation, after DNS resolution, to every address it
   relay's own addresses.
 - Port 25 (SMTP) denied by default; operators can configure port allow/deny lists.
 - The token's `allow` list, if present, further restricts destinations.
+
+### Host names from the gateway
+
+The guest resolves names through webpod's DNS, which hands out fake IPs (`198.18.0.0/15`). The
+gateway maps a fake IP back to the name the guest asked for, and `OPEN.host` carries that
+**name**; the relay resolves it and applies this policy to the result. Consequences:
+
+- A connection to a fake IP the gateway has no name for (stale, or a guest that invented one) is
+  reset locally and never reaches the relay.
+- A connection to an IP literal (the guest skipped DNS, or used another resolver) sends the
+  literal as `OPEN.host`; the same policy applies to it, so private literals are refused.
+- TLS connections routed to a relay keep the SNI name as host when there is one.
 
 ## 6. Limits and audit
 
