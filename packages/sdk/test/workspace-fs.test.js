@@ -97,20 +97,23 @@ test("events: page changes go to onPageChanges, watchers filter by path", async 
   }
 });
 
-test("with a replay consumer, changes resolve after the guest replayed them", async () => {
+test("with a replay consumer, changes resolve at once and settle() waits for their replay", async () => {
   let release;
   let settles = 0;
   const settle = () => (settles++, new Promise((r) => (release = r)));
   const { fs, close } = setup({ onPageChanges: () => {} }, settle);
   try {
+    await fs.writeFile("/workspace/new.txt", "x");
+    assert.equal(settles, 0, "a write does not wait");
     let done = false;
-    const w = fs.writeFile("/workspace/new.txt", "x").then(() => (done = true));
+    const s = fs.settle().then(() => (done = true));
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(done, false, "waits for the replay");
     assert.equal(settles, 1);
     release();
-    await w;
-    assert.equal(await fs.readFile("/workspace/new.txt", "utf8"), "x"); // reads do not settle
+    await s;
+    assert.equal(await fs.readFile("/workspace/new.txt", "utf8"), "x");
+    await fs.settle(); // nothing changed since: no round trip
     assert.equal(settles, 1);
   } finally {
     close();
@@ -119,8 +122,28 @@ test("with a replay consumer, changes resolve after the guest replayed them", as
   const plain = setup({}, () => new Promise(() => {}));
   try {
     await plain.fs.writeFile("/workspace/a", "y");
+    await plain.fs.settle();
   } finally {
     plain.close();
+  }
+});
+
+test("settle waits for the ops sent before it (one held by a replay) before settling", async () => {
+  let release;
+  const order = [];
+  const clear = (paths) => (release === undefined && paths.includes("/workspace/held") ? new Promise((r) => (release = r)) : undefined);
+  const settle = async () => order.push("settled");
+  const { fs, close } = setup({ onPageChanges: () => {} }, settle, clear);
+  try {
+    const w = fs.writeFile("/workspace/held", "x").then(() => order.push("written"));
+    const s = fs.settle().then(() => order.push("settle resolved"));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(order, []);
+    release();
+    await Promise.all([w, s]);
+    assert.deepEqual(order, ["written", "settled", "settle resolved"]);
+  } finally {
+    close();
   }
 });
 

@@ -100,11 +100,14 @@ OPFS tree would make `mv dir`, `ln` and `chmod` slow or impossible. Proposed ins
     agent replaying). The guest's replay events, and every name ending in `.~wp`, are not
     reported to `pod.fs.watch()`.
   - A replay hides the file for a moment. Page operations on a path being replayed (the path,
-    under it or above it) wait for that replay first, so a page write never lands in the gap.
-    And a page change that creates or deletes resolves only after its replay, so a guest process
-    started right after it does not miss the file: the SDK's `createWorkspaceFs`, when it has a
-    replay consumer (`onPageChanges`), sends mutating RPCs with `settle`. Modifies do not wait.
-    Cost: about 60-100 ms per created file under TCG, shared by concurrent writes.
+    under it or above it) wait for that replay first, so a page write never lands in the gap, and
+    each level of a `mkdir -p` waits for its parent's replay. A guest process the SDK starts
+    waits for the replays of the page changes made before it: `beforeSpawn` in the agent
+    backend runs the workspace's `settle()` (the `settle` RPC: the ops sent before it, then
+    their replays), and the spawn and its stdin are sent after it. Page changes themselves
+    resolve at once: 300 sequential `writeFile`s take 0.8 s instead of 26 s (Chromium); the next
+    `exec` then waits for the replays, about 45-65 ms each under TCG (4 9P operations), so ~30 s
+    for those 300. Older SDKs send mutating RPCs with `settle: true`, answered after the replays.
 
 ## 4. SDK and tabs
 

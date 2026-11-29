@@ -1,6 +1,6 @@
 // PodFs RPC served on a MessagePort (the page side is createWorkspaceFs in @webpod/sdk).
 //
-// page -> worker: { id, op, args: [...], settle? }
+// page -> worker: { id, op, args: [...], settle? } | { id, op: "settle" }
 // worker -> page: { id, ok: true, value } | { id, ok: false, error: { code, errno, message } }
 //                 { type: "events", events: [{ origin: "page" | "guest", type, path }] }
 //
@@ -9,9 +9,11 @@
 // rm(path, recursive, force), stat(path, follow), rename(from, to), chmod(path, mode),
 // symlink(target, path), readlink(path).
 //
-// settle: true answers only once the guest has replayed the creates and deletes made so far (the
-// agent's FsNotify replay hides a created file for a moment), or gave up (replays.js). An op on a
-// path that is being replayed (the path, under it or above it) first waits for that replay.
+// The agent's FsNotify replay of a page create hides the file for a moment. An op on a path that is
+// being replayed (the path, under it or above it) first waits for that replay. The "settle" op is
+// answered once the ops sent before it are done and the guest has replayed the creates and deletes
+// made so far, or gave up (replays.js): the SDK sends it before starting a guest process. An op
+// with settle: true (older SDKs) is answered that way too.
 
 const OPS = new Set(["readFile", "readAt", "write", "readdir", "mkdir", "rm", "stat", "rename", "chmod", "symlink", "readlink"]);
 
@@ -24,8 +26,15 @@ const paths = (op, args) => (op === "rename" ? [args[0], args[1]] : op === "syml
  * replayed. Returns a function that broadcasts change events.
  */
 export function serveWorkspace(ws, port, settle = async () => {}, clear = () => undefined) {
-  port.onmessage = async ({ data }) => {
+  const running = new Set();
+  const serve = async (data) => {
     const { id, op, args } = data ?? {};
+    if (op === "settle") {
+      await Promise.allSettled([...running]);
+      await settle();
+      port.postMessage({ id, ok: true, value: null });
+      return;
+    }
     if (!OPS.has(op) || !Array.isArray(args)) {
       port.postMessage({ id, ok: false, error: { code: "EINVAL", errno: 22, message: `unknown op ${op}` } });
       return;
@@ -41,6 +50,12 @@ export function serveWorkspace(ws, port, settle = async () => {}, clear = () => 
     } catch (e) {
       port.postMessage({ id, ok: false, error: { code: e?.code ?? "EIO", errno: e?.errno ?? 5, message: String(e?.message ?? e) } });
     }
+  };
+  port.onmessage = ({ data }) => {
+    const run = serve(data);
+    if (data?.op === "settle") return;
+    running.add(run);
+    void run.finally(() => running.delete(run));
   };
   port.start?.();
   return (events) => port.postMessage({ type: "events", events });

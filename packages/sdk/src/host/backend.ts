@@ -8,7 +8,7 @@ import { WebPodError } from "../errors.js";
 import { ramBytes, snapshotBinding } from "./binding.js";
 import { constrainedDevice } from "../features.js";
 import { hiddenNote, visibleDeadline, visibleTimeout } from "../timers.js";
-import { createWorkspaceFs } from "../fs/workspace.js";
+import { type WorkspaceFs, createWorkspaceFs } from "../fs/workspace.js";
 import type { NetworkOptions } from "../net/options.js";
 
 export interface EngineOptions {
@@ -393,12 +393,14 @@ async function bootEngine(
   let agent: AgentBackend | undefined;
   const mounts = { ...options.mounts };
   const workspace = fsAttachment?.workspaceMount;
+  let workspaceFs: Partial<WorkspaceFs> | undefined;
   if (workspace) {
     const { port1, port2 } = new MessageChannel();
     fsAttachment!.openPort(port2);
-    mounts[workspace] = (options.createWorkspaceFs ?? createWorkspaceFs)(port1, {
+    workspaceFs = (options.createWorkspaceFs ?? createWorkspaceFs)(port1, {
       onPageChanges: (events) => void agent?.notifyChanges(events).catch(() => {}),
     });
+    mounts[workspace] = workspaceFs as PodFs;
   }
   let caSettled: Promise<string[]> | null = null;
   try {
@@ -409,6 +411,8 @@ async function bootEngine(
       mounts,
       helloTimeoutMs: options.bootTimeoutMs ?? 120000,
       resume: snapshot !== undefined,
+      // A guest process starts once the page's changes to the workspace are replayed in the guest.
+      beforeSpawn: () => workspaceFs?.settle?.(),
     });
     agent = a;
     host.mark("agent connected");

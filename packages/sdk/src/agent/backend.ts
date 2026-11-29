@@ -44,6 +44,12 @@ export interface AgentBackendOptions {
   resume?: boolean;
   /** Milliseconds to wait for the agent's hello (visible time: a hidden page pauses it). Default 30000. */
   helloTimeoutMs?: number;
+  /**
+   * Called before each spawn; when it returns a promise, the spawn (and what the process is sent
+   * meanwhile, such as stdin) waits for it, failed or not. The engine backend passes the shared
+   * workspace's `settle`: page changes are replayed in the guest first.
+   */
+  beforeSpawn?: () => Promise<unknown> | undefined;
 }
 
 export interface CaInstallResult {
@@ -443,9 +449,15 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
     fs: createFsRouter(agentFs, options.mounts),
     spawn(req: BackendSpawnRequest): BackendProcess {
       const id = nextId++;
-      const proc = new AgentProcess(id, send, req.pty !== undefined);
+      const gate = options.beforeSpawn?.()?.then(
+        () => {},
+        () => {},
+      );
+      // Behind the gate, the spawn goes first: its callback is the first one queued on it.
+      const later = (msg: HostMsg) => (gate ? gate.then(() => send(msg)) : send(msg));
+      const proc = new AgentProcess(id, later, req.pty !== undefined);
       procs.set(id, proc);
-      send({
+      later({
         type: "spawn",
         id,
         command: req.command,
