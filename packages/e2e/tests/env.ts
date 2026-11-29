@@ -5,6 +5,7 @@ export const ports = {
   static: Number(process.env.PORT ?? 4173),
   echo: Number(process.env.ECHO_PORT ?? 4174),
   tls: Number(process.env.TLS_PORT ?? 4175),
+  proxy: Number(process.env.PROXY_PORT ?? 4176),
 };
 
 export const BASE = `http://${host}:${ports.static}`;
