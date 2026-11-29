@@ -27,6 +27,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       gcc-x86-64-linux-gnu linux-libc-dev-amd64-cross make gcc libc6-dev bzip2 wget ca-certificates cpio gzip
 COPY --from=extra-ca / /usr/local/share/ca-certificates/extra/
 RUN update-ca-certificates
+# Reproducible: busybox's banner carries the build time otherwise.
+ENV SOURCE_DATE_EPOCH=0
 WORKDIR /work
 RUN wget -q https://busybox.net/downloads/busybox-${BUSYBOX_VERSION}.tar.bz2 && \
     echo "${BUSYBOX_SHA256}  busybox-${BUSYBOX_VERSION}.tar.bz2" | sha256sum -c - && tar xjf busybox-${BUSYBOX_VERSION}.tar.bz2
