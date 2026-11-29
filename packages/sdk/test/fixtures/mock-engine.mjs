@@ -63,6 +63,22 @@ parentPort.on("message", async (msg) => {
         pump(rx, (m) => new Promise((r) => (agentProc.stdin.write(m) ? r() : agentProc.stdin.once("drain", r))));
       } else if (d.class === "net") {
         pump(rx, (frame) => push(tx, frame));
+      } else if (d.class === "9p") {
+        (async () => {
+          const version = new TextEncoder().encode("9P2000.L");
+          const pdu = new Uint8Array(4 + 1 + 2 + 4 + 2 + version.length);
+          const dv = new DataView(pdu.buffer);
+          dv.setUint32(0, pdu.length, true);
+          dv.setUint8(4, 100);
+          dv.setUint16(5, 0xffff, true);
+          dv.setUint32(7, d.msize, true);
+          dv.setUint16(11, version.length, true);
+          pdu.set(version, 13);
+          await push(tx, pdu);
+          let r;
+          while (!(r = rx.tryPop())) await waitReadable(rx, { watchdogMs: 20 });
+          post({ type: "log", level: "info", text: `9p ${d.id} msize=${d.msize} capacity=${d.capacity} reply type=${r[4]} ${new TextDecoder().decode(r.subarray(13))}` });
+        })();
       } else if (d.class === "blk") {
         // Probe the disk like the guest's virtio-blk driver would: GET_ID (abi.md block requests).
         (async () => {

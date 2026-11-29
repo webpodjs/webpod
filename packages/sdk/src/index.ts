@@ -22,9 +22,10 @@ export type {
   EngineWorker,
   NetAttachment,
   PodHostOptions,
+  ShareAttachment,
 } from "./host/controller.js";
 export { DeviceWorker, fsWorker, netWorker } from "./host/devices.js";
-export type { DeviceWorkerLike, DeviceWorkerOptions, FsVolumeDevice, NetPortSink, NetWorkerAttachment } from "./host/devices.js";
+export type { DeviceWorkerLike, DeviceWorkerOptions, FsEphemeral, FsVolume, FsWorkerAttachment, NetPortSink, NetWorkerAttachment } from "./host/devices.js";
 export { ringByteChannel } from "./host/channel.js";
 export type { ByteChannel, RingRef } from "./host/channel.js";
 export { RingConsumer, RingError, RingProducer, createRing, initRing, waitReadable, waitWritable } from "./host/ring.js";

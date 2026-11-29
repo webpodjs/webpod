@@ -17,7 +17,7 @@ export interface EngineManifest {
   assets?: Record<string, string>;
 }
 
-export type DeviceClass = "console" | "agent" | "net" | "blk";
+export type DeviceClass = "console" | "agent" | "net" | "blk" | "9p";
 
 /** A device as requested in `boot`. */
 export interface DeviceSpec {
@@ -32,6 +32,8 @@ export interface DeviceSpec {
   readOnly?: boolean;
   vnet_hdr?: false;
   mac?: string;
+  /** 9p: largest 9P message; the mount tag is `id`. */
+  msize?: number;
 }
 
 /** A device's rings as reported by the engine in `channels`: byte offsets into its memory. */
@@ -83,6 +85,14 @@ export interface BlockAttachment {
   detach?(): void | Promise<void>;
 }
 
+/** A 9P share (virtio-9p, PDUs passed through the ring); mount tag = `id`. */
+export interface ShareAttachment {
+  id: string;
+  msize: number;
+  attach(rings: DeviceRings): void | Promise<void>;
+  detach?(): void | Promise<void>;
+}
+
 export interface PodHostOptions {
   manifestUrl: string;
   memoryBytes: number;
@@ -91,6 +101,7 @@ export interface PodHostOptions {
   cmdline?: string;
   net?: NetAttachment;
   blocks?: BlockAttachment[];
+  shares?: ShareAttachment[];
   /** Defaults to `new Worker(url, { type })`. */
   createWorker?: (url: string, type: "classic" | "module") => EngineWorker;
   /** Defaults to `fetch`. */
@@ -106,6 +117,8 @@ const CAPACITY: Record<DeviceClass, number> = {
   blk: 1 << 20,
   console: 64 << 10,
   agent: 64 << 10,
+  // A 1 MiB msize needs messages up to 1 MiB: capacity / 2 - 4 must hold them.
+  "9p": 4 << 20,
 };
 
 type EngineMsg =
@@ -190,9 +203,13 @@ export class PodHost {
     };
     add("console");
     add("agent", { name: "org.webpod.agent" });
-    const attach: [DeviceSpec, NetAttachment | BlockAttachment][] = [];
+    const attach: [DeviceSpec, NetAttachment | BlockAttachment | ShareAttachment][] = [];
     for (const b of options.blocks ?? []) {
       attach.push([add("blk", { serial: b.serial, sizeBytes: b.sizeBytes, readOnly: b.readOnly ?? false }), b]);
+    }
+    for (const s of options.shares ?? []) {
+      const capacity = Math.max(CAPACITY["9p"], 2 ** Math.ceil(Math.log2(2 * (s.msize + 4))));
+      attach.push([add("9p", { id: s.id, msize: s.msize, capacity }), s]);
     }
     if (options.net) {
       attach.push([add("net", { vnet_hdr: false, mac: options.net.mac ?? "52:54:00:12:34:56" }), options.net]);

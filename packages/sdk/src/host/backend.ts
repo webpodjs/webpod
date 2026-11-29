@@ -2,7 +2,8 @@ import { type AgentBackend, createAgentBackend } from "../agent/backend.js";
 import type { PodBackend, PodConfig, PodFs } from "../types.js";
 import type { ByteChannel } from "./channel.js";
 import { type BlockAttachment, type EngineWorker, type EngineExit, type EngineManifest, type NetAttachment, PodHost } from "./controller.js";
-import type { NetPortSink } from "./devices.js";
+import type { FsEphemeral, FsWorkerAttachment, NetPortSink } from "./devices.js";
+import type { FsEvent } from "../types.js";
 
 export interface EngineOptions {
   /** URL of the engine build's manifest (docs/host-engine.md §2). */
@@ -10,7 +11,14 @@ export interface EngineOptions {
   cmdline?: string;
   /** E.g. `netWorker(url)`; when it can take page connections (`openPort`), `backend.net` exposes it. */
   net?: NetAttachment & Partial<NetPortSink>;
-  /** E.g. `await fsWorker(url, spec)`, or a function producing them (run before the engine boots). */
+  /** The FS Worker: `await fsWorker(url, spec)` (disks and shared workspace). */
+  fs?: FsWorkerAttachment;
+  /**
+   * Page-side access to the shared workspace over the FS Worker's port (ada's workspace RPC).
+   * Mounted at `fs.workspaceMount`; `onPageChanges` is wired to the guest's inotify replay.
+   */
+  createWorkspaceFs?: (port: MessagePort, options: { onPageChanges: (events: FsEvent[]) => void }) => PodFs;
+  /** Extra block devices (or a function producing them before the engine boots). */
   blocks?: BlockAttachment[] | (() => Promise<BlockAttachment[]>);
   /** Pod CA certificate for TLS interception, installed once the agent is up. */
   caCertificate?: string;
@@ -31,6 +39,8 @@ export interface EngineBackend extends AgentBackend {
   readonly exited: Promise<EngineExit>;
   /** Page -> guest connections (preview, pod.fetch), when the net device supports them. */
   readonly net: NetPortSink | null;
+  /** Why storage is not persistent, as reported by the FS Worker (null without one). */
+  readonly storage: FsEphemeral | null;
 }
 
 /** Boots the engine and connects to the guest agent: the backend `Pod.boot({ engine })` uses. */
@@ -41,41 +51,53 @@ export async function createEngineBackend(config: PodConfig, options: EngineOpti
     cpus: config.cpus,
     cmdline: options.cmdline,
     net: options.net,
-    blocks: typeof options.blocks === "function" ? await options.blocks() : options.blocks,
+    blocks: [...(options.fs?.blocks ?? []), ...((typeof options.blocks === "function" ? await options.blocks() : options.blocks) ?? [])],
+    shares: options.fs?.shares,
     createWorker: options.createWorker,
     loadManifest: options.loadManifest,
     onLog: options.onLog,
     bootTimeoutMs: options.engineTimeoutMs,
   });
-  let agent: AgentBackend;
+  let agent: AgentBackend | undefined;
+  const mounts = { ...options.mounts };
+  const workspace = options.fs?.workspaceMount;
+  if (workspace && options.createWorkspaceFs) {
+    const { port1, port2 } = new MessageChannel();
+    options.fs!.openPort(port2);
+    mounts[workspace] = options.createWorkspaceFs(port1, {
+      onPageChanges: (events) => void agent?.notifyChanges(events).catch(() => {}),
+    });
+  }
   try {
     agent = await createAgentBackend({
       transport: host.agent,
       caCertificate: options.caCertificate,
-      mounts: options.mounts,
+      mounts,
       helloTimeoutMs: options.bootTimeoutMs ?? 120000,
     });
   } catch (e) {
     await host.stop();
     throw e;
   }
+  const ready = agent;
   return {
     get agent() {
-      return agent.agent;
+      return ready.agent;
     },
     get caSettled() {
-      return agent.caSettled;
+      return ready.caSettled;
     },
-    fs: agent.fs,
-    spawn: (req) => agent.spawn(req),
-    installCa: (pem) => agent.installCa(pem),
-    notifyChanges: (changes) => agent.notifyChanges(changes),
+    fs: ready.fs,
+    spawn: (req) => ready.spawn(req),
+    installCa: (pem) => ready.installCa(pem),
+    notifyChanges: (changes) => ready.notifyChanges(changes),
+    storage: options.fs?.ephemeral ?? null,
     host,
     console: host.console,
     exited: host.exited,
     net: options.net?.openPort ? { openPort: (port) => options.net!.openPort!(port) } : null,
     async dispose() {
-      await agent.dispose();
+      await ready.dispose();
       await host.stop();
     },
   } satisfies EngineBackend & PodBackend;

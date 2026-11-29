@@ -49,12 +49,13 @@ Host -> engine:
 
 type DeviceSpec = {
   slot: number, // guest enumeration order
-  class: "console" | "agent" | "net" | "blk",
+  class: "console" | "agent" | "net" | "blk" | "9p",
   id: string, // "console0", "agent0", "blk0", "net0",...
   capacity: number, // ring data bytes, each direction (abi.md defaults)
   name?: "org.webpod.agent", // agent: virtserialport name
   serial?: "webpod-root" | "webpod-data", sizeBytes?: number, readOnly?: boolean, // blk
   vnet_hdr?: false, mac?: string, // net
+  msize?: number, // 9p: virtio-9p, mount tag = id ("webpod-ws"), PDUs passed through
 }
 ```
 
@@ -76,7 +77,7 @@ attaches device Workers once `channels` arrives; `exit`/`error` before that is a
 
 The host creates them and hands over the rings; each Worker pumps its own rings. SDK helpers:
 `netWorker(url, { mac, init })` and `await fsWorker(url, volumeSpec)` (`packages/sdk/src/host/devices.ts`),
-passed as `Pod.boot({ engine: { net, blocks } })`.
+passed as `Pod.boot({ engine: { net, fs, createWorkspaceFs } })`.
 
 ```ts
 // host -> device Worker
@@ -84,10 +85,13 @@ passed as `Pod.boot({ engine: { net, blocks } })`.
 { type: "attach", memory: SharedArrayBuffer, toEngine: number, fromEngine: number,
   mac? /* net */, serial? /* blk: one attach per disk */,...init fields }
 { type: "inbound", port: MessagePort } // net only, transferred: page-initiated connections
+{ type: "fs-port", port: MessagePort } // fs only, transferred: page-side workspace RPC
 { type: "stop" }
 // device Worker -> host
-{ type: "volumes", devices: { serial, sizeBytes, readOnly }[] } // fs reply to init
-{ type: "ready", serial? } // attach done
+{ type: "volumes", // fs reply to init
+  devices: ({ serial, sizeBytes, readOnly } | { class: "9p", id, msize })[],
+  ephemeral?: { data: "" | "locked" | "memory", workspace: "" | "locked" | "no-opfs" } }
+{ type: "ready", serial?, id? } // attach done (blk by serial, 9p by id)
 { type: "stopped" } // after stop (flushed); the host then terminates it
 { type: "log", level, text } | { type: "error", message }
 ```
@@ -96,6 +100,9 @@ The device Worker consumes `fromEngine` (frames / block requests) and produces i
 (frames / completions). The FS Worker serves both disks (`webpod-root` read-only EROFS,
 `webpod-data` ext4); their sizes come from `volumes`, so it is initialised before `boot`.
 `EngineBackend.net` (`pod.backend.net.openPort(port)`) forwards page connections to the net Worker.
+With a 9p share the backend opens an `fs-port`, mounts `createWorkspaceFs(port)` at the workspace
+mount point in `pod.fs`, and forwards its page-change events to the agent's FsNotify replay.
+`EngineBackend.storage` carries `ephemeral`.
 
 ## 5. Pumps and wake-ups
 

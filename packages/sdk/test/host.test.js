@@ -130,9 +130,9 @@ test("engine refusing init, unsupported config", async () => {
   );
 });
 
-function deviceWorker(file) {
+function deviceWorker(file, workerData) {
   return () => {
-    const w = new Worker(new URL(`./fixtures/${file}`, import.meta.url));
+    const w = new Worker(new URL(`./fixtures/${file}`, import.meta.url), { workerData });
     const adapter = { onmessage: null, onerror: null, postMessage: (m, t) => w.postMessage(m, t), terminate: () => void w.terminate() };
     w.on("message", (data) => adapter.onmessage?.({ data }));
     w.on("error", (e) => adapter.onerror?.({ message: e.message }));
@@ -152,7 +152,7 @@ test("FS and Net device Workers attach to the engine's rings", { skip }, async (
     engine: engine({
       onLog,
       net,
-      blocks: () => fsWorker("mock-fs-worker.mjs", { podId: "p1" }, { createWorker: deviceWorker("mock-fs-worker.mjs"), onLog }),
+      fs: await fsWorker("mock-fs-worker.mjs", { podId: "p1" }, { createWorker: deviceWorker("mock-fs-worker.mjs"), onLog }),
     }),
   });
   try {
@@ -170,5 +170,50 @@ test("FS and Net device Workers attach to the engine's rings", { skip }, async (
     assert.equal((await pod.exec("true")).code, 0);
   } finally {
     await pod.dispose();
+  }
+});
+
+test("shared workspace: 9p device, page fs port, page changes reach the guest", { skip }, async () => {
+  const { mkdirSync, writeFileSync, rmSync } = await import("node:fs");
+  const other = `/tmp/webpod-host-ws-${process.pid}`;
+  mkdirSync(other, { recursive: true });
+  writeFileSync(`${other}/a`, "x");
+  const logs = [];
+  const onLog = (_l, text) => logs.push(text);
+  const fs = await fsWorker("mock-fs-worker.mjs", { podId: "p2", workspace: { mountPoint: "/workspace" } }, {
+    createWorker: deviceWorker("mock-fs-worker.mjs", { changedPath: `${other}/a` }),
+    onLog,
+  });
+  assert.equal(fs.workspaceMount, "/workspace");
+  assert.deepEqual(fs.ephemeral, { data: "", workspace: "no-opfs" });
+  // Minimal stand-in for ada's createWorkspaceFs(port): RPC for stat, events to onPageChanges.
+  const createWorkspaceFs = (port, { onPageChanges }) => {
+    let next = 1;
+    const pending = new Map();
+    port.on("message", (m) => {
+      if (m.type === "events") onPageChanges(m.events.map(({ type, path }) => ({ type, path })));
+      else pending.get(m.id)?.(m.result);
+    });
+    const rpc = (op, args) => new Promise((r) => (pending.set(next, r), port.postMessage({ id: next++, op, args })));
+    return { stat: (p) => rpc("stat", [p]), close: () => port.close() };
+  };
+  const pod = await Pod.boot({ engine: engine({ onLog, fs, createWorkspaceFs }) });
+  try {
+    const seen = [];
+    const watcher = await pod.fs.watch(other, (e) => seen.push(...e)); // through the agent
+    for (let i = 0; i < 200 && !logs.some((l) => l.startsWith("9p ")); i++) await new Promise((r) => setTimeout(r, 10));
+    assert.match(logs.find((l) => l.startsWith("9p ")), /9p webpod-ws msize=1048576 capacity=4194304 reply type=101 9P2000.L/);
+    assert.equal(pod.backend.host.devices.find((d) => d.class === "9p").id, "webpod-ws");
+    // /workspace goes to the page-side workspace fs, the rest to the agent.
+    assert.deepEqual(await pod.fs.stat("/workspace/x"), { type: "file", size: 42, mode: 0o644, mtime: 0, path: "/workspace/x" });
+    assert.equal((await pod.fs.stat(other)).type, "dir");
+    // The FS Worker's page-change event was replayed in the guest (inotify sees IN_ATTRIB).
+    for (let i = 0; i < 300 && !seen.some((e) => e.type === "modify"); i++) await new Promise((r) => setTimeout(r, 10));
+    assert.ok(seen.some((e) => e.type === "modify" && e.path === `${other}/a`), JSON.stringify(seen));
+    await watcher.close();
+    assert.equal(pod.backend.storage.workspace, "no-opfs");
+  } finally {
+    await pod.dispose();
+    rmSync(other, { recursive: true, force: true });
   }
 });

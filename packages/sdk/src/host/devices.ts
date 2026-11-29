@@ -1,5 +1,5 @@
 import { WebPodError } from "../errors.js";
-import type { BlockAttachment, DeviceRings, NetAttachment } from "./controller.js";
+import type { BlockAttachment, DeviceRings, NetAttachment, ShareAttachment } from "./controller.js";
 
 /** `Worker` subset used for device Workers (node worker_threads in tests). */
 export interface DeviceWorkerLike {
@@ -116,36 +116,77 @@ export function netWorker(url: string, options: DeviceWorkerOptions & { mac?: st
   };
 }
 
-export interface FsVolumeDevice {
-  serial: string;
-  sizeBytes: number;
-  readOnly: boolean;
+export type FsVolume =
+  | { class?: "blk"; serial: string; sizeBytes: number; readOnly: boolean }
+  | { class: "9p"; id: string; msize: number };
+
+/** Why storage is not persistent (from the FS Worker): "" = persistent. */
+export interface FsEphemeral {
+  data: "" | "locked" | "memory";
+  workspace: "" | "locked" | "no-opfs";
+}
+
+export interface FsWorkerAttachment {
+  readonly worker: DeviceWorker;
+  readonly blocks: BlockAttachment[];
+  readonly shares: ShareAttachment[];
+  readonly ephemeral: FsEphemeral | null;
+  /** Mount point of the shared workspace (9p share), if any. */
+  readonly workspaceMount: string | null;
+  /** Hands the FS Worker a port for page-side file access (ada's workspace RPC). */
+  openPort(port: MessagePort): void;
 }
 
 /**
- * Block devices served by one FS Worker (webpod-fs PodVolumes + BlkServer). `init` is sent first;
- * the Worker answers with the volumes it serves, which become the engine's blk devices.
+ * The FS Worker (webpod-fs: disks + shared workspace). `init` is sent first; the Worker answers
+ * with the volumes it serves, which become the engine's blk / 9p devices.
  */
-export async function fsWorker(url: string, init: Record<string, unknown>, options: DeviceWorkerOptions = {}): Promise<BlockAttachment[]> {
+export async function fsWorker(url: string, init: Record<string, unknown>, options: DeviceWorkerOptions = {}): Promise<FsWorkerAttachment> {
   const worker = new DeviceWorker(url, options);
-  let volumes: FsVolumeDevice[];
+  let reply: Awaited<ReturnType<DeviceWorker["request"]>>;
   try {
-    const reply = await worker.request({ type: "init", ...init }, (m) => m.type === "volumes");
-    volumes = reply.devices as FsVolumeDevice[];
+    reply = await worker.request({ type: "init", ...init }, (m) => m.type === "volumes");
   } catch (e) {
     await worker.stop(0);
     throw e;
   }
+  const volumes = reply.devices as FsVolume[];
   let attached = 0;
-  return volumes.map((v) => ({
-    serial: v.serial,
-    sizeBytes: v.sizeBytes,
-    readOnly: v.readOnly,
-    async attach(rings: DeviceRings) {
-      await worker.request({ type: "attach", serial: v.serial, ...rings }, (m) => m.type === "ready" && m.serial === v.serial);
-      attached++;
-    },
-    // One Worker serves all volumes: stop it with the last one.
-    detach: () => (--attached <= 0 ? worker.stop() : Promise.resolve()),
-  }));
+  // One Worker serves every volume: stop it with the last one.
+  const detach = () => (--attached <= 0 ? worker.stop() : Promise.resolve());
+  const blocks: BlockAttachment[] = [];
+  const shares: ShareAttachment[] = [];
+  for (const v of volumes) {
+    if (v.class === "9p") {
+      shares.push({
+        id: v.id,
+        msize: v.msize,
+        async attach(rings: DeviceRings) {
+          await worker.request({ type: "attach", id: v.id, ...rings }, (m) => m.type === "ready" && m.id === v.id);
+          attached++;
+        },
+        detach,
+      });
+    } else {
+      blocks.push({
+        serial: v.serial,
+        sizeBytes: v.sizeBytes,
+        readOnly: v.readOnly,
+        async attach(rings: DeviceRings) {
+          await worker.request({ type: "attach", serial: v.serial, ...rings }, (m) => m.type === "ready" && m.serial === v.serial);
+          attached++;
+        },
+        detach,
+      });
+    }
+  }
+  const ws = (init.workspace as { mountPoint?: string } | undefined) ?? undefined;
+  return {
+    worker,
+    blocks,
+    shares,
+    ephemeral: (reply.ephemeral as FsEphemeral | undefined) ?? null,
+    workspaceMount: shares.length > 0 ? (ws?.mountPoint ?? "/workspace") : null,
+    openPort: (port) => worker.post({ type: "fs-port", port }, [port]),
+  };
 }
