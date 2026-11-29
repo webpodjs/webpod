@@ -9,6 +9,8 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::rc::Rc;
 
+use sha2::Digest;
+
 use js_sys::{Array, Function, Object, Promise, Reflect, Uint8Array};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{JsFuture, future_to_promise};
@@ -22,8 +24,8 @@ use crate::image::LazyImage;
 use crate::p9::P9Server;
 use crate::snapshot::{
     ChunkSink, ChunkSource, Manifest, RamSink, RamSource, SnapshotInfo, Snapshots, Tracked,
-    check_binding, export_snapshot, import_snapshot, restore_ram, restore_volume, snapshot_ram,
-    snapshot_volume,
+    check_binding, export_snapshot, import_snapshot, import_volume, restore_ram, restore_volume,
+    snapshot_ram, snapshot_volume,
 };
 use crate::workspace::Workspace;
 
@@ -1077,6 +1079,100 @@ impl SnapshotStore {
                 out.push(&m.into());
             }
             Ok(out.into())
+        })
+    }
+}
+
+fn json_str(v: &JsValue, path: &[&str]) -> Option<String> {
+    let mut cur = v.clone();
+    for k in path {
+        cur = Reflect::get(&cur, &(*k).into()).ok()?;
+    }
+    cur.as_string()
+        .or_else(|| cur.as_f64().map(|n| n.to_string()))
+}
+
+#[wasm_bindgen]
+impl SnapshotStore {
+    /// Imports a published boot snapshot (`webpod-build snapshot` output under `base_url`,
+    /// ending in `/`) as snapshot `name`: downloads the RAM and data disk chunks this store lacks
+    /// over range requests and the device state, verifies everything, and records the binding
+    /// metadata. Resolves to `{ info, fetchedBytes }`; a second import of the same snapshot
+    /// downloads nothing but `boot.json` and the manifests.
+    #[wasm_bindgen(js_name = importBoot)]
+    pub fn import_boot(&self, base_url: String, name: String) -> Promise {
+        with_snaps!(self, |s| async {
+            let hdr = super::fetch_bytes(&format!("{base_url}boot.json"))
+                .await
+                .map_err(err_js)?;
+            let hdr = js_sys::JSON::parse(&String::from_utf8_lossy(&hdr))?;
+            let mut meta = std::collections::BTreeMap::new();
+            for k in crate::snapshot::BINDING_KEYS {
+                if let Some(v) = json_str(&hdr, &["binding", k]) {
+                    // Metadata values are printable ASCII without spaces.
+                    let v: String = v
+                        .chars()
+                        .map(|c| if c.is_ascii_graphic() { c } else { '+' })
+                        .take(256)
+                        .collect();
+                    meta.insert(k.to_string(), v);
+                }
+            }
+            meta.insert("kind".into(), "boot".into());
+            let mut fetched = 0u64;
+            let mut vols = Vec::new();
+            for vol in ["ram", "data"] {
+                let file = json_str(&hdr, &[vol, "file"])
+                    .ok_or_else(|| JsValue::from_str(&format!("boot.json: no {vol}")))?;
+                let url = format!("{base_url}{file}");
+                let m = Manifest::decode(
+                    &super::fetch_bytes(&format!("{url}.wpim"))
+                        .await
+                        .map_err(err_js)?,
+                )
+                .map_err(err_js)?;
+                if json_str(&hdr, &[vol, "manifest"]).as_deref() != Some(m.id().as_str()) {
+                    return Err(JsValue::from_str(&format!(
+                        "{url}.wpim does not match boot.json"
+                    )));
+                }
+                fetched += import_volume(&mut HttpRangeFetcher::new(url), &m, s.store(), 4 << 20)
+                    .await
+                    .map_err(err_js)?;
+                vols.push((vol.to_string(), m));
+            }
+            let dev_file = json_str(&hdr, &["devstate", "file"])
+                .ok_or_else(|| JsValue::from_str("boot.json: no devstate"))?;
+            let dev = super::fetch_bytes(&format!("{base_url}{dev_file}"))
+                .await
+                .map_err(err_js)?;
+            let want = json_str(&hdr, &["devstate", "sha256"]).unwrap_or_default();
+            let got: String = sha2::Sha256::digest(&dev)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            if got != want {
+                return Err(JsValue::from_str("devstate.bin does not match boot.json"));
+            }
+            fetched += dev.len() as u64;
+            let mut sink = ChunkSink::new(s.store(), SNAPSHOT_CHUNK);
+            sink.write(&(dev.len() as u64).to_le_bytes())
+                .await
+                .map_err(err_js)?;
+            sink.write(&dev).await.map_err(err_js)?;
+            vols.push(("devstate".to_string(), sink.finish().await.map_err(err_js)?));
+            let info = SnapshotInfo {
+                name,
+                created_ms: js_sys::Date::now() as u64,
+                volumes: Default::default(),
+                meta,
+            };
+            let refs: Vec<(&str, &Manifest)> = vols.iter().map(|(k, m)| (k.as_str(), m)).collect();
+            let info = s.save(info, &refs).await.map_err(err_js)?;
+            let o = Object::new();
+            let _ = Reflect::set(&o, &"info".into(), &info_js(&info));
+            let _ = Reflect::set(&o, &"fetchedBytes".into(), &JsValue::from(fetched as f64));
+            Ok(o.into())
         })
     }
 }

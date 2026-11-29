@@ -308,18 +308,19 @@ fn sparse_copy(src: &Path, dst: &Path) -> Result<u64> {
     Ok(nonzero)
 }
 
+/// `qemu-8.2.2` from "QEMU emulator version 8.2.2 (...)" (binding values have no spaces).
 fn qemu_version(qemu: &str) -> String {
-    Command::new(qemu)
+    let out = Command::new(qemu)
         .arg("--version")
         .output()
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .to_string()
-        })
-        .unwrap_or_default()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let v = out
+        .split_whitespace()
+        .skip_while(|w| *w != "version")
+        .nth(1)
+        .unwrap_or("unknown");
+    format!("qemu-{v}")
 }
 
 /// Boots, waits for the agent, quiesces, saves, self-checks; writes `<image>/boot/`.

@@ -177,7 +177,7 @@ async function run() {
   const snap = await wk.request({ type: "snapshot", name: "s1", meta: { note: "e2e" } }, (m) => m.type === "snapshot" || m.type === "error");
   check("snapshot taken", snap.type === "snapshot" && snap.info.volumes.data && snap.info.volumes.workspace && snap.info.meta.note === "e2e" && snap.info.meta.image === trace.manifest, snap);
   const block2 = new Uint8Array(4096).fill(0x5a);
-  c = (await exchange(r.dev(1), [blk(40, 1, 16, 4096, block2), blk(41, 4, 0, 0)])).map(completion);
+  c = (await exchange(r.dev(1), [blk(40, 1, 16, 4096, block2), blk(44, 1, 8192, 4096, block2), blk(41, 4, 0, 0)])).map(completion);
   await fs2.writeFile("/workspace/snap.txt", "v2");
   await fs2.writeFile("/workspace/after.txt", "after");
   const exp = await wk.request({ type: "export-snapshot", name: "s1" }, (m) => m.type === "exported" || m.type === "error");
@@ -196,8 +196,9 @@ async function run() {
 
   ({ wk, vol, r } = await boot(image, { restore: "s1" }));
   check("boot with restore", vol.type === "volumes", vol);
-  c = (await exchange(r.dev(1), [blk(42, 0, 16, 4096)])).map(completion);
+  c = (await exchange(r.dev(1), [blk(42, 0, 16, 4096), blk(45, 0, 8192, 4096)])).map(completion);
   check("data disk restored", c[0].status === 0 && c[0].data.every((b, i) => b === block[i]));
+  check("blocks written after the snapshot read as zeros", c[1].status === 0 && c[1].data.every((b) => b === 0));
   const ch3 = new MessageChannel();
   wk.w.postMessage({ type: "fs-port", port: ch3.port2 }, [ch3.port2]);
   const fs3 = createWorkspaceFs(ch3.port1);
@@ -236,6 +237,43 @@ async function run() {
   for (let i = 0; same && i < ramSize; i++) if (ram[i] !== expected[i]) same = false;
   check("RAM and device state restored", same && mr.deviceState.length === deviceState.length && mr.deviceState.every((b, i) => b === deviceState[i]), mr.type === "error" ? mr : { bytes: mr.bytes });
   timings.memory = { ramMiB: ramSize >> 20, real: !!ramImage, nonZeroMiB: +(mr.bytes / 1048576).toFixed(1), saveMs: Math.round(saveMs), restoreMs: Math.round(restoreMs) };
+
+  // A published boot snapshot (webpod-build snapshot output), when the server has one.
+  const bootHdr = await fetch("/fixture/boot/boot.json");
+  if (bootHdr.ok) {
+    const hdr = await bootHdr.json();
+    t = performance.now();
+    const imp = await wk.request({ type: "fetch-boot-snapshot", url: "/fixture/boot/", name: "boot1" }, (m) => m.type === "boot-snapshot" || m.type === "error");
+    const importMs = performance.now() - t;
+    check("boot snapshot imported", imp.type === "boot-snapshot" && imp.info.meta.kind === "boot" && imp.fetchedBytes > 0, imp.type === "error" ? imp : { fetched: imp.fetchedBytes });
+    const again = await wk.request({ type: "fetch-boot-snapshot", url: "/fixture/boot/", name: "boot1" }, (m) => m.type === "boot-snapshot" || m.type === "error");
+    check("re-import only refetches the device state", again.type === "boot-snapshot" && again.fetchedBytes === hdr.devstate.size, again.fetchedBytes);
+    const bmeta = { ...hdr.binding };
+    delete bmeta.image; // the worker adds the root image it serves
+    const bcheck = await wk.request({ type: "memory-snapshot-check", name: "boot1", meta: bmeta }, (m) => m.type === "memory-snapshot-check");
+    // The fixture root image differs from the snapshot's, so only "image" may mismatch.
+    check("boot snapshot binding: only the image differs here", bcheck.mismatches.length === 1 && bcheck.mismatches[0].startsWith("image"), bcheck);
+    const bootMem = new SharedArrayBuffer(ramOffset + hdr.ram.size);
+    const bootRam = new Uint8Array(bootMem, ramOffset, hdr.ram.size);
+    t = performance.now();
+    const br = await wk.request({ type: "restore-memory", name: "boot1", memory: bootMem, ramOffset, ramSize: hdr.ram.size, meta: bmeta, force: true }, (m) => m.type === "memory-restored" || m.type === "error");
+    const bootRestoreMs = performance.now() - t;
+    const published = new Uint8Array(await (await fetch("/fixture/boot/ram.img")).arrayBuffer());
+    let eq = br.type === "memory-restored" && br.deviceState.length === hdr.devstate.size;
+    for (let i = 0; eq && i < published.length; i++) if (bootRam[i] !== published[i]) eq = false;
+    check("boot snapshot RAM restored", eq, br.type === "error" ? br : { bytes: br.bytes });
+    timings.boot = { importMs: Math.round(importMs), fetchedMiB: +(imp.fetchedBytes / 1048576).toFixed(1), restoreMs: Math.round(bootRestoreMs) };
+    // The resume path's other half: the pod booting with init.restore = the boot snapshot gets its
+    // data disk (ext4 formatted during the snapshot boot), at the snapshot's size.
+    await wk.request({ type: "stop" }, (m) => m.type === "stopped");
+    wk.w.terminate();
+    t = performance.now();
+    ({ wk, vol, r } = await boot(image, { dataSize: hdr.data.size, restore: "boot1", force: true }));
+    timings.boot.dataRestoreMs = Math.round(performance.now() - t);
+    const head = new Uint8Array(await (await fetch("/fixture/boot/data.img", { headers: { range: "bytes=0-4095" } })).arrayBuffer());
+    c = (await exchange(r.dev(1), [blk(50, 0, 0, 4096)])).map(completion);
+    check("boot snapshot data disk restored", vol.type === "volumes" && c[0].status === 0 && head[1080] === 0x53 && head[1081] === 0xef && c[0].data.every((b, i) => b === head[i]), vol);
+  }
   await wk.request({ type: "stop" }, (m) => m.type === "stopped");
   return { ok: checks.every((x) => x.ok), crossOriginIsolated, workspace: wsPersistent ? "opfs" : "memory", timings, checks, logs: wk.logs };
 }
