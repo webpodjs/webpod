@@ -30,8 +30,8 @@ Content-Type: <the request's content type, if any>
   duplicates allowed. It carries **all** end-to-end request headers, including those the browser
   will not let the page set. Hop-by-hop headers (`Connection`, `Keep-Alive`, `TE`,
   `Transfer-Encoding`, `Upgrade`, `Proxy-*`) and `Host` are ignored by the proxy (`Host` comes
-  from the URL). Values are percent-decoded? No: JSON strings, so any byte sequence a header may
-  hold is representable; the header itself is ASCII (non-ASCII is \u-escaped).
+  from the URL). Names and values are JSON strings; the header itself stays ASCII (non-ASCII
+  characters are \u-escaped).
 - `X-Webpod-Redirect` (optional): `manual` (default: the proxy returns 3xx responses as they are)
   or `follow`.
 - Headers on the request to the proxy other than these and `Authorization` / `Content-Type` are
