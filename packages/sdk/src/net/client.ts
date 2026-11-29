@@ -1,0 +1,212 @@
+import { WebPodError } from "../errors.js";
+import type { HeaderList, InboundCommand, InboundReply, NetPortSink } from "./protocol.js";
+import { SKIP_REQUEST_HEADERS, SKIP_RESPONSE_HEADERS, TCP_INITIAL_CREDIT } from "./protocol.js";
+
+function send(port: MessagePort, cmd: InboundCommand, transfer: Transferable[] = []): void {
+  port.postMessage(cmd, transfer);
+}
+
+function toBytes(chunk: ArrayBuffer | Uint8Array): Uint8Array {
+  return chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
+}
+
+const NULL_BODY = new Set([101, 103, 204, 205, 304]);
+
+/** Parses `http://localhost:PORT/path` (or 127.0.0.1) into port and origin-form target. */
+export function guestTarget(url: string): { port: number; target: string } {
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    throw new WebPodError("EINVAL", `invalid URL: ${url}`);
+  }
+  if (u.protocol !== "http:" || !["localhost", "127.0.0.1", "[::1]"].includes(u.hostname)) {
+    throw new WebPodError("EINVAL", `pod.fetch only reaches guest services at http://localhost:PORT, got ${url}`);
+  }
+  return { port: u.port ? Number(u.port) : 80, target: u.pathname + u.search };
+}
+
+/** Sends one HTTP request to a guest port through the net Worker. */
+export async function fetchOverPort(sink: NetPortSink, input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  const request = new Request(input, init);
+  const { port, target } = guestTarget(request.url);
+  const headers: HeaderList = [];
+  request.headers.forEach((value, name) => {
+    if (!SKIP_REQUEST_HEADERS.has(name)) headers.push([name, value]);
+  });
+  const hasBody = request.method !== "GET" && request.method !== "HEAD";
+  const body = hasBody ? new Uint8Array(await request.arrayBuffer()) : new Uint8Array(0);
+  const channel = new MessageChannel();
+  const local = channel.port1;
+  send(local, { t: "http", port, method: request.method, target, headers, bodyLength: body.byteLength });
+  if (body.byteLength > 0) send(local, { t: "body", chunk: body.buffer as ArrayBuffer }, [body.buffer as ArrayBuffer]);
+  send(local, { t: "end" });
+  sink.openPort(channel.port2);
+  return responseFromPort(local, request.method, request.signal);
+}
+
+/** Builds a streaming Response from replies on `port`. */
+export function responseFromPort(port: MessagePort, method: string, signal?: AbortSignal, mapHeaders?: (headers: Headers) => void): Promise<Response> {
+  return new Promise((resolve, reject) => {
+    let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
+    let settled = false;
+    const finish = () => {
+      port.onmessage = null;
+      port.close();
+    };
+    signal?.addEventListener("abort", () => {
+      send(port, { t: "cancel" });
+      finish();
+      if (!settled) reject(new WebPodError("ABORTED", "request aborted"));
+      else controller?.error(new WebPodError("ABORTED", "request aborted"));
+    });
+    port.onmessage = (event: MessageEvent<InboundReply>) => {
+      const m = event.data;
+      switch (m.t) {
+        case "head": {
+          const headers = new Headers();
+          for (const [name, value] of m.headers) {
+            if (SKIP_RESPONSE_HEADERS.has(name.toLowerCase())) continue;
+            try {
+              headers.append(name, value);
+            } catch {
+              // invalid header value from the guest: drop it
+            }
+          }
+          mapHeaders?.(headers);
+          const nullBody = method === "HEAD" || NULL_BODY.has(m.status);
+          const body = nullBody
+            ? null
+            : new ReadableStream<Uint8Array>({
+                start(c) {
+                  controller = c;
+                },
+                cancel() {
+                  send(port, { t: "cancel" });
+                  finish();
+                },
+              });
+          settled = true;
+          resolve(new Response(body, { status: m.status, statusText: m.statusText, headers }));
+          break;
+        }
+        case "data":
+          controller?.enqueue(toBytes(m.chunk));
+          break;
+        case "end":
+          controller?.close();
+          finish();
+          break;
+        case "error":
+          finish();
+          if (!settled) reject(new WebPodError("ECONNREFUSED", m.message));
+          else controller?.error(new WebPodError("ECONNRESET", m.message));
+          break;
+      }
+    };
+    port.start();
+  });
+}
+
+/** A TCP connection to a guest port. */
+export interface PodSocket {
+  readonly readable: ReadableStream<Uint8Array>;
+  readonly writable: WritableStream<Uint8Array>;
+  /** Resets the connection. */
+  abort(): void;
+}
+
+/** Opens a TCP connection to a guest port through the net Worker. */
+export function connectOverPort(sink: NetPortSink, guestPort: number): Promise<PodSocket> {
+  if (!Number.isInteger(guestPort) || guestPort < 1 || guestPort > 65535) {
+    return Promise.reject(new WebPodError("EINVAL", `invalid port: ${guestPort}`));
+  }
+  const channel = new MessageChannel();
+  const port = channel.port1;
+  return new Promise((resolve, reject) => {
+    let readCtl: ReadableStreamDefaultController<Uint8Array> | undefined;
+    let unacked = 0;
+    let connected = false;
+    let done = false;
+    const end = () => {
+      done = true;
+      port.onmessage = null;
+      port.close();
+    };
+    const readable = new ReadableStream<Uint8Array>(
+      {
+        start(c) {
+          readCtl = c;
+        },
+        pull() {
+          if (unacked > 0 && !done) {
+            send(port, { t: "ack", bytes: unacked });
+            unacked = 0;
+          }
+        },
+        cancel() {
+          if (!done) send(port, { t: "abort" });
+          end();
+        },
+      },
+      { highWaterMark: TCP_INITIAL_CREDIT, size: (chunk) => chunk.byteLength },
+    );
+    const writable = new WritableStream<Uint8Array>({
+      write(chunk) {
+        if (done) throw new WebPodError("ECONNRESET", "connection closed");
+        const copy = chunk.slice();
+        send(port, { t: "data", chunk: copy.buffer as ArrayBuffer }, [copy.buffer as ArrayBuffer]);
+      },
+      close() {
+        if (!done) send(port, { t: "close" });
+      },
+      abort() {
+        if (!done) send(port, { t: "abort" });
+        end();
+      },
+    });
+    port.onmessage = (event: MessageEvent<InboundReply>) => {
+      const m = event.data;
+      switch (m.t) {
+        case "connected":
+          connected = true;
+          resolve({
+            readable,
+            writable,
+            abort: () => {
+              if (!done) send(port, { t: "abort" });
+              end();
+              readCtl?.error(new WebPodError("ECONNRESET", "aborted"));
+            },
+          });
+          break;
+        case "data": {
+          const bytes = toBytes(m.chunk);
+          readCtl?.enqueue(bytes);
+          unacked += bytes.byteLength;
+          if ((readCtl?.desiredSize ?? 0) > 0) {
+            send(port, { t: "ack", bytes: unacked });
+            unacked = 0;
+          }
+          break;
+        }
+        case "closed":
+          readCtl?.close();
+          break;
+        case "reset":
+          end();
+          if (!connected) reject(new WebPodError("ECONNREFUSED", `nothing is listening on guest port ${guestPort}`));
+          else readCtl?.error(new WebPodError("ECONNRESET", "connection reset by the guest"));
+          break;
+        case "error":
+          end();
+          if (!connected) reject(new WebPodError("EINVAL", m.message));
+          else readCtl?.error(new WebPodError("ECONNRESET", m.message));
+          break;
+      }
+    };
+    port.start();
+    send(port, { t: "connect", port: guestPort });
+    sink.openPort(channel.port2);
+  });
+}

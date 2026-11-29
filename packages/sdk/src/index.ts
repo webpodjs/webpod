@@ -1,5 +1,9 @@
 // @webpod/sdk: high-level JS API (Pod.boot / spawn / fs / net).
 export { Pod } from "./pod.js";
+export type { PodNet } from "./pod.js";
+export type { PodSocket } from "./net/client.js";
+export type { ExposeOptions } from "./net/preview.js";
+export type { InboundCommand, InboundReply } from "./net/protocol.js";
 export { WebPodError } from "./errors.js";
 export type { WebPodErrorCode } from "./errors.js";
 export { detectFeatures } from "./features.js";

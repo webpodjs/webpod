@@ -11,6 +11,28 @@ import type {
   SpawnOptions,
 } from "./types.js";
 import { parseSize } from "./units.js";
+import { connectOverPort, fetchOverPort } from "./net/client.js";
+import type { PodSocket } from "./net/client.js";
+import { exposePort, unexposePod } from "./net/preview.js";
+import type { ExposeOptions } from "./net/preview.js";
+import type { NetPortSink } from "./net/protocol.js";
+
+/** Inbound networking: reach services running in the guest. */
+export interface PodNet {
+  /**
+   * Serve guest port `port` to the page: returns a same-origin URL (`.../__webpod/<podId>/<port>/`)
+   * for iframes or links, served by the preview service worker.
+   */
+  expose(port: number, options?: ExposeOptions): Promise<string>;
+  /** Raw TCP connection to a guest port. Rejects with ECONNREFUSED if nothing listens. */
+  connect(port: number): Promise<PodSocket>;
+}
+
+function randomId(): string {
+  const c = globalThis.crypto as Crypto | undefined;
+  if (c?.randomUUID) return c.randomUUID().replace(/-/g, "").slice(0, 16);
+  return Math.random().toString(16).slice(2, 18);
+}
 import { createEngineBackend } from "./host/backend.js";
 
 const DEFAULT_IMAGE = "webpod/base";
@@ -68,6 +90,9 @@ async function readAll(stream: ReadableStream<Uint8Array>): Promise<string> {
 export class Pod {
   readonly config: PodConfig;
   readonly fs: PodFs;
+  readonly net: PodNet;
+  /** Identifies this pod in preview URLs. */
+  readonly id = randomId();
   #backend: PodBackend;
   #disposed = false;
 
@@ -75,6 +100,15 @@ export class Pod {
     this.config = config;
     this.#backend = backend;
     this.fs = this.#guardFs(backend.fs);
+    this.net = {
+      expose: async (port, options) => exposePort(this.id, this.#netSink(), port, options),
+      connect: async (port) => connectOverPort(this.#netSink(), port),
+    };
+  }
+
+  /** `fetch()` against a guest service: `pod.fetch("http://localhost:8000/api")`. */
+  async fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+    return fetchOverPort(this.#netSink(), input, init);
   }
 
   static async boot(options: BootOptions = {}): Promise<Pod> {
@@ -137,7 +171,15 @@ export class Pod {
   async dispose(): Promise<void> {
     if (this.#disposed) return;
     this.#disposed = true;
+    unexposePod(this.id);
     await this.#backend.dispose();
+  }
+
+  #netSink(): NetPortSink {
+    this.#check();
+    const net = this.#backend.net;
+    if (!net) throw new WebPodError("UNSUPPORTED", "this backend has no inbound networking");
+    return net;
   }
 
   #check(): void {
