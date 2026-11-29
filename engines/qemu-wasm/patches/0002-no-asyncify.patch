@@ -27,3 +27,23 @@ index 6cabcfe..37d4652 100644
              check_instance_garbage_collected();
          }
          exec_cnt = MAX_EXEC_NUM;
+diff --git a/util/qemu-coroutine.c b/util/qemu-coroutine.c
+index 5fd2dba..29f6646 100644
+--- a/util/qemu-coroutine.c
++++ b/util/qemu-coroutine.c
+@@ -27,7 +27,15 @@
+  * they are not immediately reused.
+  */
+ enum {
++#ifdef WEBPOD_COROUTINE_THREADS
++    /*
++     * webpod: each coroutine is a thread (a Worker, several MB): take released coroutines back
++     * right away instead of creating up to 64 more first.
++     */
++    POOL_MIN_BATCH_SIZE = 0,
++#else
+     POOL_MIN_BATCH_SIZE = 64,
++#endif
+     POOL_INITIAL_MAX_SIZE = 64,
+ };
+ 
