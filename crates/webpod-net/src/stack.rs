@@ -372,10 +372,9 @@ impl NetStack {
             .iface
             .poll_delay(now, &self.sockets)
             .map(|d| d.total_millis());
-        let sniff = Duration::from_millis(self.config.sniff_timeout_ms);
         for flow in self.flows.values() {
             if let (FlowKind::Sniff, Some(at)) = (&flow.kind, flow.accepted_at) {
-                let due = (at + sniff)
+                let due = (at + sniff_limit(flow, &self.config, &self.router))
                     .total_millis()
                     .saturating_sub(now.total_millis());
                 let due = due.max(0) as u64;
@@ -1250,11 +1249,34 @@ fn release_flow(
     }
 }
 
+/// Ports of protocols where the server speaks first (FTP, SMTP, POP3, IMAP, MySQL, VNC): there
+/// is nothing to sniff, so they go to their TCP route at once.
+const SERVER_FIRST_PORTS: &[u16] = &[21, 25, 110, 143, 587, 3306, 5900];
+
+/// How long a new connection may stay silent before it is classified as raw TCP. Client-first
+/// protocols under emulation can take seconds to send their first bytes (a TLS ClientHello
+/// waits for key generation), so when raw TCP to the target is denied anyway there is no reason
+/// to give up early.
+fn sniff_limit(flow: &Flow, config: &NetConfig, router: &Router) -> Duration {
+    let tcp = if flow.unknown_fake_ip {
+        Route::Deny
+    } else {
+        router.route(&flow.target, Protocol::Tcp)
+    };
+    let ms = if tcp == Route::Deny || tcp.is_http_level() {
+        config.sniff_timeout_denied_ms
+    } else if SERVER_FIRST_PORTS.contains(&flow.target.port) {
+        0
+    } else {
+        config.sniff_timeout_ms
+    };
+    Duration::from_millis(ms)
+}
+
 fn advance<E: Egress>(flow: &mut Flow, ctx: &mut Ctx<'_, E>) {
     if let FlowKind::Sniff = flow.kind {
-        let timed_out = flow
-            .accepted_at
-            .is_some_and(|t| ctx.now - t >= Duration::from_millis(ctx.config.sniff_timeout_ms));
+        let limit = sniff_limit(flow, ctx.config, ctx.router);
+        let timed_out = flow.accepted_at.is_some_and(|t| ctx.now - t >= limit);
         let sniffed = match sniff(&flow.inbuf) {
             Some(s) => s,
             None if flow.guest_eof && flow.inbuf.is_empty() => {

@@ -5,9 +5,11 @@
 //                     jitThreshold?: n,   (TCI executions before a TB is compiled to wasm; default
 //                                          1500, 2147483647 = TCI only)
 //                     statsIntervalMs?: n, (post { type: "stats-sample" } and a log line every n ms)
-//                     wasmModule?: WebAssembly.Module }  (compiled engine, e.g. cached by the host)
-//                   { type: "prepare", assets }   (initialise the runtime ahead of boot: compile,
-//                     instantiate, load the guest package, start the pthread pool; -> "prepared")
+//                     wasmModule?: WebAssembly.Module,  (compiled engine, e.g. cached by the host)
+//                     tbSize?: n }        (TCG buffer, MiB, default 256; memory = RAM + tbSize + 256 MiB)
+//                   { type: "prepare", assets, memory?, tbSize? }   (initialise the runtime ahead of
+//                     boot: compile, instantiate, load the guest package, start the pthread pool;
+//                     -> "prepared"; memory/tbSize size the wasm memory, boot grows it if needed)
 //                   { type: "stop" }
 //                   { type: "fs", id, op: "read" | "write" | "unlink", path, data? }
 //                     (emscripten FS of the engine, e.g. migration state files)
@@ -16,8 +18,9 @@
 //                     ram: [{ id, offset, size }] }   (guest RAM, in place in `memory`; may be
 //                     empty). Sent as soon as the device rings exist, before machine init
 //                     completes: block servers must attach now.
-//                   { type: "ram", ram: [{ id, offset, size }] }   (RAM announced after channels;
-//                     after machine init, before the guest runs)
+//                   { type: "ram", memory, ram: [{ id, offset, size }] }   (RAM announced after
+//                     channels; after machine init, before the guest runs; `memory` is the
+//                     current buffer, should the wasm memory have grown since `channels`)
 //                   { type: "fs-result", id, data?, error? }
 //                   { type: "stats", offset }   (engine statistics in `memory`, layout in
 //                     src/include/qemu/webpod-stats.h; also sent as { type: "jit" } for older hosts)
@@ -37,7 +40,7 @@
 // at the given byte offsets. Run this file as a module Worker:
 //   new Worker(new URL("engine-worker.js", import.meta.url), { type: "module" })
 
-import { buildArgs } from "./qemu-args.js";
+import { buildArgs, initialMemory } from "./qemu-args.js";
 
 const post = (m) => self.postMessage(m);
 let module = null;
@@ -56,7 +59,7 @@ self.onmessage = (e) => {
   } else if (m?.type === "fs") {
     fsOp(m);
   } else if (m?.type === "prepare" && state === "idle") {
-    prepare(m.assets).then(
+    prepare(m.assets, m).then(
       () => post({ type: "prepared" }),
       (err) => post({ type: "error", message: `prepare: ${err?.message ?? err}` }),
     );
@@ -83,18 +86,23 @@ function moduleFor(assets) {
   };
 }
 
+/** The current wasm memory buffer (a new SharedArrayBuffer object after growth). */
+const memoryBuffer = () => module.wasmMemory?.buffer ?? module.HEAPU8.buffer;
+
 /**
  * Initialises the engine runtime ahead of boot: compiles and instantiates the wasm, loads the
  * guest package and starts the pthread pool, without running QEMU's main. boot then only calls
  * main with the QEMU arguments.
  */
-function prepare(assets) {
+function prepare(assets, sizing) {
   prepared ??= (async () => {
     for (const k of ["js", "wasm", "worker", "data", "dataLoader"]) {
       if (!assets?.[k]) throw new Error(`missing asset ${k}`);
     }
     const mod = moduleFor(assets);
     mod.noInitialRun = true;
+    // prepare may carry the pod's memory / tbSize; boot grows the memory if it needs more.
+    mod.INITIAL_MEMORY = initialMemory(sizing ?? {});
     const loader = await (await fetch(assets.dataLoader)).text();
     new Function("Module", loader)(mod);
     const { default: factory } = await import(assets.js);
@@ -142,7 +150,7 @@ async function boot(m) {
       return { slot: d.slot, class: d.class, id: d.id, toEngine: info.rx, fromEngine: info.tx,
         capacity: info.capacity };
     });
-    post({ type: "channels", memory: module.HEAPU8.buffer, devices, skipped, ram: [...ram] });
+    post({ type: "channels", memory: memoryBuffer(), devices, skipped, ram: [...ram] });
   };
 
   hooks = {
@@ -179,7 +187,7 @@ async function boot(m) {
       }
       if (info.kind === "ram") {
         ram.push({ id: info.id, offset: info.offset, size: info.size });
-        if (channelsSent) post({ type: "ram", ram: [...ram] });
+        if (channelsSent) post({ type: "ram", memory: memoryBuffer(), ram: [...ram] });
       } else if (chardevs.has(info.id)) {
         announced.set(info.id, info);
         maybeSendChannels();
@@ -194,11 +202,16 @@ async function boot(m) {
   if (prepared) {
     // Runtime already up (prepare): set the environment and run main.
     module = await prepared;
+    // Grow to this pod's size before main, so that RAM offsets fit the `channels` buffer.
+    const need = initialMemory(m) - module.wasmMemory.buffer.byteLength;
+    if (need > 0) module.wasmMemory.grow(need / 65536);
     if (m.jitThreshold !== undefined) module.ENV.WEBPOD_JIT_THRESHOLD = String(Number(m.jitThreshold));
     module.callMain(args);
   } else {
     module = moduleFor(assets);
     module.arguments = args;
+    // Sized by guest RAM and tbSize (qemu-args.js), so booting does not grow the memory.
+    module.INITIAL_MEMORY = initialMemory(m);
     if (m.wasmModule instanceof WebAssembly.Module) {
       // A module compiled elsewhere (cloned by the host): skip compilation.
       const wasmModule = m.wasmModule;

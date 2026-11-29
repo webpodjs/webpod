@@ -36,8 +36,23 @@ function container(): Container {
 async function registration(c: Container, options: ExposeOptions): Promise<ServiceWorkerRegistration> {
   const existing = await c.getRegistration(options.scope);
   const reg = existing ?? (await c.register(options.serviceWorker ?? "./preview-serviceworker.js", options.scope ? { scope: options.scope } : undefined));
-  const ready = await c.ready;
-  return reg.active ? reg : ready;
+  // Not `c.ready`: it only resolves for a registration whose scope contains this document, and
+  // the preview scope need not (e.g. a worker served from /sdk/ for a page elsewhere).
+  if (!reg.active) await activated(reg);
+  return reg;
+}
+
+function activated(reg: ServiceWorkerRegistration): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const sw = reg.installing ?? reg.waiting;
+    if (!sw) return reg.active ? resolve() : reject(new WebPodError("UNSUPPORTED", "preview service worker did not install"));
+    const check = () => {
+      if (sw.state === "activated") resolve();
+      else if (sw.state === "redundant") reject(new WebPodError("UNSUPPORTED", "preview service worker failed to install"));
+    };
+    sw.addEventListener("statechange", check);
+    check();
+  });
 }
 
 /** Registers `podId` with the preview worker and returns the preview base URL for `port`. */

@@ -344,6 +344,39 @@ fn raw_tcp_denied_by_default_and_relayed_when_routed() {
 }
 
 #[test]
+fn slow_first_bytes_are_still_sniffed_when_raw_tcp_is_denied() {
+    // An emulated guest can take seconds between connect and its first bytes (a TLS client
+    // generating its key share): with raw TCP denied the stack keeps waiting instead of
+    // resetting, and only gives up after sniff_timeout_denied_ms.
+    let mut h = Harness::new(Router::default());
+    let ip = h.stack.dns.resolve("slow.example.com");
+    let s = h.connect(ip, 80);
+    h.run(600); // 3 s of silence
+    assert!(h.tcp(s).may_send(), "still open after 3 s");
+    h.send(s, b"GET / HTTP/1.1\r\nHost: slow.example.com\r\n\r\n");
+    h.run_until(|h| !h.egress.starts().is_empty());
+
+    let silent = h.connect(ip, 80);
+    h.run(2100); // 10.5 s
+    assert_eq!(h.tcp(silent).state(), tcp::State::Closed);
+}
+
+#[test]
+fn server_first_ports_go_to_their_relay_without_waiting() {
+    let router = Router {
+        default_tcp: Route::Relay("edge".into()),
+        ..Router::default()
+    };
+    let mut h = Harness::new(router);
+    h.egress.streams_supported = true;
+    let ip = h.stack.dns.resolve("mail.example.com");
+    let _s = h.connect(ip, 25);
+    let t0 = h.now;
+    h.run_until(|h| h.egress.events.iter().any(|e| matches!(e, Ev::Open(..))));
+    assert!(h.now - t0 < 100, "opened after {} ms", h.now - t0);
+}
+
+#[test]
 fn tls_sni_routes_to_relay() {
     let mut router = Router::default();
     router.rules.push(Rule {

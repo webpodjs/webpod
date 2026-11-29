@@ -17,11 +17,47 @@
 // is a user-mode netdev, RAM is memory-backend-file DIR/ram.img (same block id webpod.ram), and
 // 9p is refused: its device type exists only in the wasm build.
 
-const DEFAULT_CMDLINE = "console=hvc0 rdinit=/init loglevel=4 mitigations=off";
+// noreplace-smp: with one vCPU Linux rewrites every lock prefix of its text at boot, which costs
+// about 1.5 s under TCG (each write invalidates translated code). lpj: skips the delay-loop
+// calibration (udelay accuracy does not matter for emulated devices).
+const DEFAULT_CMDLINE = "console=hvc0 rdinit=/init loglevel=4 mitigations=off noreplace-smp lpj=1000000";
 const CHARDEV_CLASSES = new Set(["console", "agent", "qmp"]);
 const BLK_RING = 1 << 20;
 const NET_RING = 1 << 20;
 export const RAM_BLOCK_ID = "webpod.ram";
+const MiB = 1 << 20;
+// Default TCG translation buffer (-accel tb-size, MiB; boot.tbSize overrides it). QEMU allocates
+// and zero-fills it whole from the wasm memory, so it counts fully towards the pod's footprint;
+// a boot uses about 80 MB of it.
+export const TB_SIZE = 256;
+// Wasm memory besides guest RAM and the TCG buffer: QEMU's heap and thread stacks, rings, and the
+// kernel and initramfs QEMU reads before copying them into guest RAM.
+const ENGINE_OVERHEAD = 256 * MiB;
+const WASM_PAGE = 64 << 10;
+
+/** TCG buffer size in MiB of a boot message (tbSize, default TB_SIZE). */
+export function tbSize(m) {
+  const n = m.tbSize ?? TB_SIZE;
+  if (!Number.isInteger(n) || n < 32 || n > 2048) throw new Error(`bad tbSize ${m.tbSize}`);
+  return n;
+}
+
+/** Guest RAM in bytes from a QEMU size: "512M", "1G", or a number of MiB. */
+export function ramBytes(memory = "512M") {
+  const m = /^(\d+)([MG]?)$/i.exec(String(memory));
+  if (!m) throw new Error(`bad memory size ${memory}`);
+  return Number(m[1]) * (m[2].toUpperCase() === "G" ? 1024 : 1) * MiB;
+}
+
+/**
+ * Initial wasm memory of the engine for a boot message: guest RAM + TCG buffer + overhead, so that
+ * booting does not grow the memory (the build starts at 128 MiB and may grow to 4032 MiB). A pod
+ * reserves what it needs instead of a fixed 2.3 GB (iOS refuses a second such engine).
+ */
+export function initialMemory(m) {
+  const bytes = ramBytes(m.memory) + tbSize(m) * MiB + ENGINE_OVERHEAD;
+  return Math.ceil(bytes / WASM_PAGE) * WASM_PAGE;
+}
 
 const hex = (n) => "0x" + n.toString(16).padStart(2, "0");
 
@@ -42,12 +78,15 @@ export function buildArgs(m, { native = null } = {}) {
     "-machine", `pc,memory-backend=${RAM_BLOCK_ID}`,
     "-m", memory,
     "-smp", String(cpus),
-    "-accel", cpus > 1 ? "tcg,tb-size=500,thread=multi" : "tcg,tb-size=500",
-    "-L", native?.bios ?? "/pack/",
+    "-accel", cpus > 1 ? `tcg,tb-size=${tbSize(m)},thread=multi` : `tcg,tb-size=${tbSize(m)}`,
+    // qboot: minimal firmware, about 0.5 s faster than SeaBIOS under TCG. The kernel is an
+    // uncompressed ELF vmlinux entered through PVH (no decompression, no real-mode setup) and the
+    // initramfs an uncompressed cpio (guest/Dockerfile).
+    "-L", native?.bios ?? "/pack/", "-bios", "qboot.rom",
     // Entropy for the guest (QEMU's builtin backend: crypto.getRandomValues under emscripten).
     "-device", `virtio-rng-pci,id=dev-rng,bus=pci.0,addr=${hex(3)}`,
-    "-kernel", native?.kernel ?? (native ? `${dir}/bzImage` : "/pack/bzImage"),
-    "-initrd", native?.initrd ?? (native ? `${dir}/initramfs.cpio.gz` : "/pack/initramfs.cpio.gz"),
+    "-kernel", native?.kernel ?? (native ? `${dir}/vmlinux` : "/pack/vmlinux"),
+    "-initrd", native?.initrd ?? (native ? `${dir}/initramfs.cpio` : "/pack/initramfs.cpio"),
     "-append", [DEFAULT_CMDLINE, m.kernelCmdline].filter(Boolean).join(" "),
   ];
   if (m.incoming) args.push("-incoming", "defer");

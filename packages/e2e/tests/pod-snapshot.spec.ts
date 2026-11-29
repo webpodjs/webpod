@@ -6,7 +6,6 @@ const enabled = !!process.env.WEBPOD_E2E_POD;
 
 test('memory snapshot, then a fresh engine resumes from it', async ({ page, browserName }) => {
   test.skip(!enabled, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
-  test.fixme(browserName === 'webkit', 'guest does not run under Playwright WebKit yet');
   test.setTimeout(300_000);
   const pod = `snap-${browserName}-${Date.now()}`;
   const run = async (phase: string) => {

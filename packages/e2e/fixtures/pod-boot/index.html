@@ -2,12 +2,20 @@
 <meta charset="utf-8" />
 <title>webpod: full Pod.boot (engine + FS Worker + image)</title>
 <pre id="out"></pre>
+<iframe id="preview" style="width: 600px; height: 120px"></iframe>
 <script type="module">
   // End to end: QEMU-Wasm engine (/engine/), FS Worker (/fs-worker/) serving the lazily loaded
   // EROFS base image (/images/base/) and a persistent data disk, guest agent in the overlay root.
   // ?pod=<id>&mem=512MiB&phase=1|2 (phase 2 boots the same pod again to check persistence).
+  // &net=1 adds the net Worker (/net-worker/): the guest configures eth0 by DHCP, resolves through
+  // the gateway and reaches the fixture's echo servers as echo.webpod.test (http :4174, https :4175
+  // through TLS interception, no -k; the browser must resolve that name to 127.0.0.1, see
+  // playwright.config.ts), and serves a page that the host reads with pod.fetch and a preview
+  // (pod.net.expose). Override the targets with &echo=<url>&tls=<url>, the preview worker with
+  // &sw=<url> (e.g. one whose scope also covers the pod's Workers).
   // Result: window.__podBoot.
-  import { Pod, fsWorker } from "/sdk/index.js";
+  import { Pod, fsWorker, netWorker } from "/sdk/index.js";
+  import { podDiag } from "/pod-diag.js";
   const q = new URLSearchParams(location.search);
   const out = document.getElementById("out");
   const log = (s) => (out.textContent += s + "\n");
@@ -15,6 +23,8 @@
     const t0 = performance.now();
     const ms = () => Math.round(performance.now() - t0);
     const result = { isolated: crossOriginIsolated, timings: {} };
+    const diag = podDiag(log, () => JSON.stringify((result.console ?? "").slice(-300)));
+    const step = diag.step;
     try {
       const fs = await fsWorker("/fs-worker/worker.js", {
         podId: q.get("pod") ?? "e2e-pod-boot",
@@ -26,40 +36,123 @@
       result.volumes = fs.blocks.map((b) => [b.serial, b.sizeBytes, b.readOnly]);
       result.storage = fs.ephemeral;
       result.timings.fsReady = ms();
-      const pod = await Pod.boot({
+      const withNet = q.get("net") === "1";
+      const net = withNet ? netWorker("/net-worker/worker.js", { onLog: (l, t) => log(`[net ${l}] ${t}`) }) : undefined;
+      const pod = await diag.step("boot", () => Pod.boot({
         memory: q.get("mem") ?? "512MiB",
+        // Keys the pod CA in the net Worker's OPFS, so phase 2 must present the same one.
+        persist: withNet ? (q.get("pod") ?? "e2e-pod-boot") : undefined,
         engine: {
           manifestUrl: "/engine/engine-manifest.json",
           fs,
+          net,
           onLog: (l, t) => log(`[engine ${l}] ${t}`),
           onConsole: (b) => (result.console = (result.console ?? "") + new TextDecoder().decode(b)),
+          ...(q.has("console") ? { onConsole: (b) => log(new TextDecoder().decode(b).trimEnd()) } : {}),
+          createWorker: diag.createWorker,
         },
-      });
+      }));
       result.timings.agentHello = ms();
       result.timeline = pod.backend.timeline;
       result.devices = pod.backend.host.devices.map((d) => `${d.class}:${d.serial ?? d.name ?? d.id}`);
-      result.osRelease = (await pod.exec("cat", ["/etc/os-release"])).stdout;
-      result.mounts = (await pod.exec("cat", ["/proc/mounts"])).stdout;
-      result.path = (await pod.exec("sh", ["-c", "echo $PATH; pwd"])).stdout;
+      result.blkIndirect = pod.backend.host.devices.filter((d) => d.class === "blk").map((d) => `${d.serial}:${d.indirect === true}`);
+      result.osRelease = (await step("exec cat os-release", () => pod.exec("cat", ["/etc/os-release"]))).stdout;
+      result.mounts = (await step("exec cat mounts", () => pod.exec("cat", ["/proc/mounts"]))).stdout;
+      result.path = (await step("exec sh", () => pod.exec("sh", ["-c", "echo $PATH; pwd"]))).stdout;
       result.timings.firstExecs = ms();
-      if ((q.get("phase") ?? "1") === "1") {
-        await pod.fs.writeFile("/root/persist.txt", "survives reboot");
-        await pod.exec("sync");
-        result.wrote = await pod.fs.readFile("/root/persist.txt", "utf8");
-      } else {
-        result.persisted = await pod.fs.readFile("/root/persist.txt", "utf8").catch((e) => e.code);
+      if (withNet) {
+        result.net = await step("net checks", () => netChecks(pod, net));
+        result.timings.net = ms();
       }
-      result.df = (await pod.exec("df", ["-k", "/"])).stdout;
-      await pod.dispose();
+      if ((q.get("phase") ?? "1") === "1") {
+        await step("writeFile", () => pod.fs.writeFile("/root/persist.txt", "survives reboot"));
+        await step("exec sync", () => pod.exec("sync"));
+        result.wrote = await step("readFile", () => pod.fs.readFile("/root/persist.txt", "utf8"));
+      } else {
+        result.persisted = await step("readFile", () => pod.fs.readFile("/root/persist.txt", "utf8").catch((e) => e.code));
+      }
+      result.df = (await step("exec df", () => pod.exec("df", ["-k", "/"]))).stdout;
+      await step("dispose", () => pod.dispose());
       result.timings.disposed = ms();
       result.ok = true;
     } catch (e) {
       result.ok = false;
       result.error = `${e?.name ?? "Error"}: ${e?.message ?? e}`;
     }
-    result.log = out.textContent.slice(-3000);
+    diag.stop();
+    result.log = out.textContent.slice(-6000);
     result.console = result.console?.slice(-3000);
     log(JSON.stringify(result, null, 2));
     return result;
   })();
+
+  async function netChecks(pod, net) {
+    const n = {};
+    const root = async (cmd) => {
+      const t = performance.now();
+      const r = await pod.exec("sh", ["-c", cmd + " 2>&1"], { user: "0:0" });
+      const res = { code: r.code, out: r.stdout.trim(), ms: Math.round(performance.now() - t) };
+      log(`[net check] ${cmd.slice(0, 60)} -> ${JSON.stringify(res).slice(0, 400)}`);
+      return res;
+    };
+    const pem = await net.caCertificate();
+    const der = Uint8Array.from(atob(pem.replace(/-----[^-]+-----|\s/g, "")), (c) => c.charCodeAt(0));
+    n.caFingerprint = [...new Uint8Array(await crypto.subtle.digest("SHA-256", der))].map((b) => b.toString(16).padStart(2, "0")).join("");
+    // The pod init asks for a lease in the background (udhcpc -b): wait for it; guests without
+    // that get one through the agent.
+    n.dhcp = await root([
+      "lease() { ip -4 addr show eth0 | grep -q 'inet 192.168.127.'; }",
+      "i=0; if ! lease && pgrep udhcpc >/dev/null; then while ! lease && [ $i -lt 15 ]; do sleep 1; i=$((i+1)); done; fi",
+      "lease || { ip link set eth0 up && timeout 30 udhcpc -i eth0 -n -q -t 5 -T 2; }",
+      "ip -4 addr show eth0; ip route; cat /etc/resolv.conf",
+    ].join("; "));
+    const echo = q.get("echo") ?? `http://echo.webpod.test:${Number(location.port) + 1}`;
+    const tls = q.get("tls") ?? `https://echo.webpod.test:${Number(location.port) + 2}`;
+    n.dns = await root(`nslookup ${new URL(echo).hostname}`);
+    n.hasCurl = (await root("command -v curl")).code === 0;
+    n.http = await root(n.hasCurl ? `curl -sS -m 30 ${echo}/headers` : `wget -qO- -T 30 ${echo}/headers`);
+    // No -k: the agent installed the net Worker's pod CA in the guest's trust stores.
+    n.curlHttps = n.hasCurl ? await root(`curl -sS -m 30 ${tls}/headers`) : null;
+    n.wgetHttps = await root(`wget -qO- -T 30 ${tls}/headers`);
+    n.caKeyInGuest = await root("grep -rl 'PRIVATE KEY' /etc/ssl /usr/local/share/ca-certificates 2>/dev/null | wc -l");
+    // A guest HTTP service for page connections: busybox nc as a persistent server, one shell
+    // handler per connection (read the request head, answer with a page).
+    await pod.fs.writeFile("/tmp/http.sh", [
+      "#!/bin/sh",
+      "while IFS= read -r line; do case \"$line\" in \"\"|\"$(printf '\\r')\") break ;; esac; done",
+      "body='<h1 id=\"t\">served by the guest</h1>'",
+      "printf 'HTTP/1.1 200 OK\\r\\nContent-Type: text/html\\r\\nContent-Length: %s\\r\\nConnection: close\\r\\n\\r\\n%s' \"${#body}\" \"$body\"",
+      "",
+    ].join("\n"));
+    await root("chmod 755 /tmp/http.sh");
+    pod.spawn("nc", ["-lk", "-p", "8000", "-e", "/tmp/http.sh"]);
+    const within = (p, ms, what) => Promise.race([p, new Promise((_, reject) => setTimeout(() => reject(new Error(`${what}: timeout`)), ms))]);
+    for (let i = 0; i < 50 && !n.fetch; i++) {
+      try {
+        const r = await within(pod.fetch("http://localhost:8000/"), 15000, "pod.fetch");
+        n.fetch = { status: r.status, body: await within(r.text(), 15000, "body") };
+        delete n.fetchError;
+      } catch (e) {
+        n.fetchError = e.code ?? String(e?.message ?? e);
+        log(`[net check] pod.fetch: ${n.fetchError}`);
+        if (/timeout/.test(n.fetchError)) break;
+        await new Promise((r) => setTimeout(r, 200));
+      }
+    }
+    log(`[net check] pod.fetch -> ${JSON.stringify(n.fetch)}`);
+    try {
+      const url = await within(pod.net.expose(8000, { serviceWorker: q.get("sw") ?? "/sdk/preview-serviceworker.js" }), 30000, "expose");
+      const frame = document.getElementById("preview");
+      await new Promise((resolve, reject) => {
+        frame.onload = resolve;
+        setTimeout(() => reject(new Error("preview did not load")), 30000);
+        frame.src = url;
+      });
+      const doc = frame.contentDocument;
+      n.preview = { url, title: doc?.getElementById("t")?.textContent ?? null, ...(doc?.getElementById("t") ? {} : { body: doc?.documentElement?.outerHTML?.slice(0, 500) ?? null }) };
+    } catch (e) {
+      n.preview = { error: String(e?.message ?? e) };
+    }
+    return n;
+  }
 </script>

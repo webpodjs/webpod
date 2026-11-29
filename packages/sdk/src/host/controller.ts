@@ -18,7 +18,7 @@ export interface EngineManifest {
   assets?: Record<string, string>;
   /** Build identity (QEMU-Wasm: commit, wasm sha256); part of memory snapshot bindings. */
   build?: Record<string, unknown>;
-  /** Guest kernel identity (QEMU-Wasm: bzImage / initramfs sha256); part of snapshot bindings. */
+  /** Guest kernel identity (QEMU-Wasm: vmlinux / initramfs sha256); part of snapshot bindings. */
   kernel?: Record<string, unknown>;
 }
 
@@ -37,6 +37,9 @@ export interface DeviceSpec {
   readOnly?: boolean;
   /** blk: logical (and physical) block size the guest must use; I/O is aligned to it. */
   blockSize?: number;
+  /** blk: large requests may carry guest-RAM segment lists instead of inline data (both sides opt in). */
+  indirect?: boolean;
+  indirectMin?: number;
   vnet_hdr?: false;
   mac?: string;
   /** 9p: largest 9P message; the mount tag is `id`. */
@@ -90,6 +93,9 @@ export interface BlockAttachment {
   readOnly?: boolean;
   /** Default 4096: the FS Worker's BlkServer only accepts block-aligned requests. */
   blockSize?: number;
+  /** The server accepts indirect requests (docs/design/blk-indirect.md). */
+  indirect?: boolean;
+  indirectMin?: number;
   attach(rings: DeviceRings): void | Promise<void>;
   detach?(): void | Promise<void>;
 }
@@ -312,7 +318,8 @@ export class PodHost {
     add("qmp");
     const attach: [DeviceSpec, NetAttachment | BlockAttachment | ShareAttachment][] = [];
     for (const b of options.blocks ?? []) {
-      attach.push([add("blk", { serial: b.serial, sizeBytes: b.sizeBytes, readOnly: b.readOnly ?? false, blockSize: b.blockSize ?? 4096 }), b]);
+      const indirect = b.indirect ? { indirect: true as const, ...(b.indirectMin !== undefined ? { indirectMin: b.indirectMin } : {}) } : {};
+      attach.push([add("blk", { serial: b.serial, sizeBytes: b.sizeBytes, readOnly: b.readOnly ?? false, blockSize: b.blockSize ?? 4096, ...indirect }), b]);
     }
     for (const s of options.shares ?? []) {
       const capacity = Math.max(CAPACITY["9p"], 2 ** Math.ceil(Math.log2(2 * (s.msize + 4))));

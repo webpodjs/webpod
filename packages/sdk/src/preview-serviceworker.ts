@@ -116,7 +116,11 @@
   const previewClients = new Map<string, string>();
 
   sw.addEventListener("install", () => void sw.skipWaiting());
-  sw.addEventListener("activate", (event) => event.waitUntil(sw.clients.claim()));
+  // Claim in the background, not in waitUntil: Firefox does not finish claim() while a Worker
+  // client in scope is blocked in Atomics.wait (the engine's threads), which would leave the
+  // worker activating and every preview request hanging. New preview iframes are controlled
+  // through their navigation anyway.
+  sw.addEventListener("activate", () => void sw.clients.claim().catch(() => {}));
 
   sw.addEventListener("message", (event) => {
     const d = event.data as { type?: string; podId?: string } | null;
@@ -220,7 +224,10 @@
   function page(status: number, title: string, detail: string): Response {
     const esc = (s: string) => s.replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
     const html = `<!doctype html><meta charset="utf-8"><title>${esc(title)}</title><body style="font:15px system-ui;margin:2em"><h1>${esc(title)}</h1><p>${esc(detail)}</p>`;
-    return new Response(html, { status, headers: { "content-type": "text/html; charset=utf-8", "x-webpod-error": status === 503 ? "pod-not-running" : "guest" } });
+    const headers: Record<string, string> = { "content-type": "text/html; charset=utf-8", "x-webpod-error": status === 503 ? "pod-not-running" : "guest", "cross-origin-resource-policy": "same-origin" };
+    // Like guest responses: without it an isolated page blocks the error page instead of showing it.
+    if (coep !== "none") headers["cross-origin-embedder-policy"] = coep;
+    return new Response(html, { status, headers });
   }
 
   function rewriteLocation(value: string, base: string, port: string): string {

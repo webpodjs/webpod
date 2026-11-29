@@ -109,7 +109,7 @@ WORKDIR /build/qemu
 COPY webpod-pre.js asyncify-remove.json /build/
 ENV WEBPOD_CFLAGS=""
 ENV WEBPOD_LDFLAGS="--pre-js=/build/webpod-pre.js -sASYNCIFY_REMOVE=@/build/asyncify-remove.json"
-ENV QEMU_CFLAGS="-O3 -Wno-error=unused-command-line-argument -matomics -mbulk-memory -DNDEBUG -DG_DISABLE_ASSERT -D_GNU_SOURCE -sASYNCIFY=1 -pthread -sPROXY_TO_PTHREAD=1 -sFORCE_FILESYSTEM -sALLOW_TABLE_GROWTH -sTOTAL_MEMORY=2300MB -sWASM_BIGINT -sMALLOC=mimalloc -sEXPORT_ES6=1 -sASYNCIFY_IMPORTS=ffi_call_js"
+ENV QEMU_CFLAGS="-O3 -Wno-error=unused-command-line-argument -matomics -mbulk-memory -DNDEBUG -DG_DISABLE_ASSERT -D_GNU_SOURCE -sASYNCIFY=1 -pthread -sPROXY_TO_PTHREAD=1 -sFORCE_FILESYSTEM -sALLOW_TABLE_GROWTH -sINITIAL_MEMORY=128MB -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=4032MB -sWASM_BIGINT -sMALLOC=mimalloc -sEXPORT_ES6=1 -sASYNCIFY_IMPORTS=ffi_call_js"
 RUN emconfigure /qemu/configure --static --target-list=x86_64-softmmu --cpu=wasm32 --cross-prefix= \
       --without-default-features --enable-system --with-coroutine=fiber --enable-virtfs \
       --extra-cflags="$QEMU_CFLAGS $WEBPOD_CFLAGS" --extra-cxxflags="$QEMU_CFLAGS $WEBPOD_CFLAGS" \
@@ -118,10 +118,11 @@ RUN emmake make -j"$(nproc)" qemu-system-x86_64
 RUN mkdir /out && cp qemu-system-x86_64 /out/qemu-system-x86_64.js && \
     cp qemu-system-x86_64.wasm qemu-system-x86_64.worker.js /out/ && \
     sed -i 's/qemu-system-x86_64\.worker\.js/qemu-system-x86_64.worker.js/' /out/qemu-system-x86_64.js && \
-    mkdir /pack && cp /qemu/pc-bios/bios-256k.bin /qemu/pc-bios/kvmvapic.bin /qemu/pc-bios/linuxboot_dma.bin /pack/
+    mkdir /pack && cp /qemu/pc-bios/bios-256k.bin /qemu/pc-bios/kvmvapic.bin /qemu/pc-bios/linuxboot_dma.bin /qemu/pc-bios/pvh.bin \
+      /qemu/pc-bios/qboot.rom /pack/
 
 FROM qemu AS pack
-COPY --from=guest bzImage initramfs.cpio.gz /pack/
+COPY --from=guest vmlinux initramfs.cpio /pack/
 RUN cd / && /emsdk/upstream/emscripten/tools/file_packager.py /out/webpod-guest.data --preload /pack --js-output=/out/webpod-guest-load.js && \
     printf '{\n "js": "qemu-system-x86_64.js",\n "wasm": "qemu-system-x86_64.wasm",\n "worker": "qemu-system-x86_64.worker.js",\n "data": "webpod-guest.data",\n "dataLoader": "webpod-guest-load.js",\n "qemuArgs": "qemu-args.js"\n}\n' > /out/engine-manifest.json && \
     ls -l /out
