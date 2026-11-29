@@ -132,8 +132,19 @@ type EngineMsg =
   | { type: "error"; message?: string }
   | { type: "log"; level?: string; text?: string };
 
+/** A boot milestone: milliseconds since `PodHost.start` was called. */
+export interface BootEvent {
+  at: number;
+  event: string;
+}
+
+const now = () => (typeof performance === "object" ? performance.now() : Date.now());
+
 /** Starts an engine Worker and attaches the host ends of its device rings (docs/host-engine.md). */
 export class PodHost {
+  /** Boot milestones (manifest, worker, channels, started, attached; the backend adds console and agent events). */
+  readonly timeline: BootEvent[];
+  readonly #t0: number;
   readonly manifest: EngineManifest;
   readonly devices: (DeviceSpec & ChannelInfo)[];
   readonly memory: SharedArrayBuffer;
@@ -150,6 +161,8 @@ export class PodHost {
   #stopped = false;
 
   private constructor(
+    t0: number,
+    timeline: BootEvent[],
     manifest: EngineManifest,
     worker: EngineWorker,
     memory: SharedArrayBuffer,
@@ -158,6 +171,8 @@ export class PodHost {
     exited: Promise<EngineExit>,
     finish: (e: EngineExit) => void,
   ) {
+    this.#t0 = t0;
+    this.timeline = timeline;
     this.manifest = manifest;
     this.#worker = worker;
     this.memory = memory;
@@ -181,6 +196,11 @@ export class PodHost {
     });
   }
 
+  /** Records a boot milestone. */
+  mark(event: string): void {
+    this.timeline.push({ at: Math.round(now() - this.#t0), event });
+  }
+
   rings(slot: number): DeviceRings {
     const d = this.devices.find((x) => x.slot === slot);
     if (!d) throw new WebPodError("EINVAL", `no device in slot ${slot}`);
@@ -191,7 +211,11 @@ export class PodHost {
     if (typeof SharedArrayBuffer !== "function") {
       throw new WebPodError("UNSUPPORTED", "the engine needs SharedArrayBuffer (cross-origin isolation); noiso engine not available yet");
     }
+    const t0 = now();
+    const timeline: BootEvent[] = [];
+    const mark = (event: string) => timeline.push({ at: Math.round(now() - t0), event });
     const manifest = normalizeManifest(await (options.loadManifest ?? defaultLoadManifest)(options.manifestUrl));
+    mark("manifest");
     if (manifest.abi !== 1) throw new WebPodError("UNSUPPORTED", `engine ABI ${manifest.abi}, host speaks 1`);
     const maxCpus = manifest.threads ? (manifest.maxCpus ?? 8) : 1;
     if (options.cpus > maxCpus) throw new WebPodError("UNSUPPORTED", `engine ${manifest.engine} supports at most ${maxCpus} vCPUs`);
@@ -223,6 +247,7 @@ export class PodHost {
     const base = new URL(options.manifestUrl, globalThis.location?.href);
     const assets = Object.fromEntries(Object.entries(manifest.assets ?? {}).map(([k, v]) => [k, new URL(v, base).href]));
     const worker = (options.createWorker ?? defaultCreateWorker)(new URL(manifest.worker, base).href, manifest.workerType ?? "classic");
+    mark("worker");
 
     let finish!: (e: EngineExit) => void;
     const exited = new Promise<EngineExit>((r) => (finish = r));
@@ -237,8 +262,10 @@ export class PodHost {
         const msg = data as EngineMsg;
         switch (msg.type) {
           case "channels":
+            mark("channels");
             return resolve(msg);
           case "started":
+            mark("started");
             return markStarted();
           case "log":
             return options.onLog?.(msg.level ?? "info", msg.text ?? "");
@@ -300,12 +327,15 @@ export class PodHost {
       throw e;
     }
     const attached = attach.filter(([spec]) => !skipped.has(spec.slot));
-    const host = new PodHost(manifest, worker, ch.memory, devices, started, exited, finish);
+    const host = new PodHost(t0, timeline, manifest, worker, ch.memory, devices, started, exited, finish);
     void exited.then(detachAll);
     // Later messages (exit after boot) only end the host.
     worker.onmessage = ({ data }) => {
       const msg = data as EngineMsg;
-      if (msg.type === "started") markStarted();
+      if (msg.type === "started") {
+        host.mark("started");
+        markStarted();
+      }
       else if (msg.type === "log") options.onLog?.(msg.level ?? "info", msg.text ?? "");
       else if (msg.type === "exit") host.#finish({ reason: "exit", code: msg.code });
       else if (msg.type === "error") host.#finish({ reason: "error", message: msg.message });
@@ -314,6 +344,7 @@ export class PodHost {
     try {
       await Promise.all(attached.map(([spec, a]) => a.attach(host.rings(spec.slot))));
       for (const [spec, a] of attach) if (skipped.has(spec.slot)) await a.detach?.();
+      host.mark("attached");
     } catch (e) {
       host.terminate();
       throw e;

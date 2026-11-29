@@ -21,6 +21,7 @@ export type { EngineBackend, EngineOptions } from "./host/backend.js";
 export { PodHost } from "./host/controller.js";
 export type {
   BlockAttachment,
+  BootEvent,
   ChannelInfo,
   DeviceSpec,
   DeviceRings,

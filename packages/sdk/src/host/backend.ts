@@ -1,7 +1,7 @@
 import { type AgentBackend, createAgentBackend } from "../agent/backend.js";
 import type { PodBackend, PodConfig, PodFs } from "../types.js";
 import type { ByteChannel } from "./channel.js";
-import { type BlockAttachment, type EngineWorker, type EngineExit, type EngineManifest, type NetAttachment, PodHost } from "./controller.js";
+import { type BlockAttachment, type BootEvent, type EngineWorker, type EngineExit, type EngineManifest, type NetAttachment, PodHost } from "./controller.js";
 import type { FsEphemeral, FsWorkerAttachment, NetPortSink } from "./devices.js";
 import type { FsEvent } from "../types.js";
 import { createWorkspaceFs } from "../fs/workspace.js";
@@ -41,6 +41,8 @@ export interface EngineBackend extends AgentBackend {
   readonly host: PodHost;
   readonly console: ByteChannel;
   readonly exited: Promise<EngineExit>;
+  /** Boot milestones, ms since boot started (also on `host.timeline`). */
+  readonly timeline: BootEvent[];
   /** Page -> guest connections (preview, pod.fetch), when the net device supports them. */
   readonly net: NetPortSink | null;
   /** Why storage is not persistent, as reported by the FS Worker (null without one). */
@@ -62,19 +64,38 @@ export async function createEngineBackend(config: PodConfig, options: EngineOpti
     onLog: options.onLog,
     bootTimeoutMs: options.engineTimeoutMs,
   });
-  let consoleChannel = host.console;
-  if (options.onConsole) {
-    const [mine, theirs] = host.console.readable.tee();
-    consoleChannel = { readable: theirs, writable: host.console.writable };
-    const reader = mine.getReader();
-    void (async () => {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) return;
-        options.onConsole!(value);
+  // Watch the console from the first byte: boot milestones (first output, "webpod: ..." lines from
+  // the initramfs) until the agent says hello, and onConsole for as long as it is set.
+  const [mine, theirs] = host.console.readable.tee();
+  const consoleChannel = { readable: theirs, writable: host.console.writable };
+  const consoleReader = mine.getReader();
+  let watchingBoot = true;
+  void (async () => {
+    const decoder = new TextDecoder();
+    let line = "";
+    let first = true;
+    for (;;) {
+      const { done, value } = await consoleReader.read();
+      if (done) return;
+      options.onConsole?.(value);
+      if (!watchingBoot) {
+        if (!options.onConsole) return void consoleReader.cancel().catch(() => {});
+        continue;
       }
-    })().catch(() => {});
-  }
+      if (first) {
+        host.mark("console: first output");
+        first = false;
+      }
+      line += decoder.decode(value, { stream: true });
+      let nl: number;
+      while ((nl = line.indexOf("\n")) >= 0) {
+        const text = line.slice(0, nl).replace(/\r$/, "").trim();
+        line = line.slice(nl + 1);
+        if (/^(webpod:|\[\s*\d+\.\d+\])/.test(text)) host.mark(`console: ${text.slice(0, 120)}`);
+      }
+      if (line.length > 4096) line = line.slice(-4096);
+    }
+  })().catch(() => {});
   let agent: AgentBackend | undefined;
   const mounts = { ...options.mounts };
   const workspace = options.fs?.workspaceMount;
@@ -95,7 +116,10 @@ export async function createEngineBackend(config: PodConfig, options: EngineOpti
   } catch (e) {
     await host.stop();
     throw e;
+  } finally {
+    watchingBoot = false;
   }
+  host.mark("agent hello");
   const ready = agent;
   return {
     get agent() {
@@ -112,6 +136,7 @@ export async function createEngineBackend(config: PodConfig, options: EngineOpti
     host,
     console: consoleChannel,
     exited: host.exited,
+    timeline: host.timeline,
     net: options.net?.openPort ? { openPort: (port) => options.net!.openPort!(port) } : null,
     async dispose() {
       await ready.dispose();

@@ -36,6 +36,7 @@
         },
       });
       result.timings.agentHello = ms();
+      result.timeline = pod.backend.timeline;
       result.devices = pod.backend.host.devices.map((d) => `${d.class}:${d.serial ?? d.name ?? d.id}`);
       result.osRelease = (await pod.exec("cat", ["/etc/os-release"])).stdout;
       result.mounts = (await pod.exec("cat", ["/proc/mounts"])).stdout;

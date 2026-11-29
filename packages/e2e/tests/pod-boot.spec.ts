@@ -13,6 +13,7 @@ test('full Pod.boot: image root, data disk persistence, agent in the pod root', 
   await page.goto(`/pod-boot/index.html?pod=${pod}&phase=1`);
   const first = await page.evaluate(() => (window as unknown as { __podBoot: Promise<Record<string, any>> }).__podBoot);
   console.log(browserName, 'phase 1', JSON.stringify(first.timings));
+  console.log(browserName, 'boot timeline', JSON.stringify(first.timeline));
   expect(first.error, first.console).toBeUndefined();
   expect(first.devices).toEqual(['console:console0', 'agent:org.webpod.agent', 'blk:webpod-root', 'blk:webpod-data']);
   expect(first.osRelease).toContain('Alpine Linux');
