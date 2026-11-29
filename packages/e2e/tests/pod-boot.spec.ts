@@ -5,6 +5,11 @@ import { test, expect } from './fixtures';
 // WEBPOD_E2E_ROOTS=<staged dir> (needs engines/qemu-wasm and packages/fs-worker builds).
 const enabled = !!process.env.WEBPOD_E2E_POD;
 
+// One pod at a time: two TCG guests booting in parallel on a small machine (CI runners, the agent
+// sandboxes) slow each other enough that a guest's TLS ClientHello can miss the net stack's sniff
+// timeout (seen in WebKit: wget https reset when both tests ran in parallel, passes serially).
+test.describe.configure({ mode: 'serial' });
+
 test('full Pod.boot: image root, data disk persistence, agent in the pod root', async ({ page, browserName }) => {
   test.skip(!enabled, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
   test.setTimeout(300_000);
@@ -33,7 +38,6 @@ test('full Pod.boot: image root, data disk persistence, agent in the pod root', 
 // The CA is keyed by the pod name, so the second boot must present the same one.
 test('Pod.boot with the net Worker: DHCP, DNS, HTTP(S) egress, pod.fetch, preview, stable CA', async ({ page, browserName }) => {
   test.skip(!enabled, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
-  test.fixme(browserName === 'webkit', 'guest does not run under Playwright WebKit yet');
   test.setTimeout(300_000);
   const pod = `e2e-net-${browserName}-${Date.now()}`;
   const boot = async (phase: number) => {
