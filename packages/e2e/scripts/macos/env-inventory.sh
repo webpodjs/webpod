@@ -1,12 +1,17 @@
 #!/bin/sh
 # Prints a Markdown inventory of the macOS test machine (for).
 # Usage: sh scripts/macos/env-inventory.sh [webpod-checkout-dir] > inventory.md
+# Run it from a login shell that has node on PATH (on the team Mac: zsh -lic, for fnm).
 
 set -u
 REPO=${1:-/Users/orange/Projects/webpod}
 
-plist() { /usr/libexec/PlistBuddy -c "Print :$2" "$1/Contents/Info.plist" 2>/dev/null || echo 'not installed'; }
-ver() { command -v "$1" >/dev/null 2>&1 && "$@" 2>&1 | head -n 1 || echo 'not installed'; }
+plist() {
+  if [ -f "$1/Contents/Info.plist" ]; then /usr/libexec/PlistBuddy -c "Print :$2" "$1/Contents/Info.plist"; else echo 'not installed'; fi
+}
+# Run tools from / so a workspace package.json does not change their output.
+ver() { (cd / && command -v "$1" >/dev/null 2>&1 && "$@" 2>&1 | head -n 1) || echo 'not installed'; }
+E2E=$(cd "$(dirname "$0")/../.." && pwd)
 
 echo "# macOS test machine inventory"
 echo
@@ -27,7 +32,7 @@ echo "| npm | $(ver npm --version) |"
 echo "| pnpm | $(ver pnpm --version) |"
 echo "| git | $(ver git --version) |"
 echo "| openssl | $(ver openssl version) |"
-echo "| Playwright (repo) | $(cd "$REPO" 2>/dev/null && npx --no-install playwright --version 2>/dev/null || echo 'not installed') |"
+echo "| Playwright (packages/e2e) | $(cd "$E2E" && npx --no-install playwright --version 2>/dev/null || echo 'not installed') |"
 echo
 echo "## iOS Simulator runtimes"
 echo
