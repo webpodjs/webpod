@@ -1,18 +1,49 @@
 {
   "name": "@webpod/sdk",
   "version": "0.0.0",
+  "description": "Run Linux pods in the browser: boot a QEMU-Wasm guest, run processes, files, networking and snapshots",
+  "keywords": [
+    "webpod",
+    "linux",
+    "vm",
+    "wasm",
+    "qemu",
+    "sandbox",
+    "browser"
+  ],
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mirrorange/webpod.git",
+    "directory": "packages/sdk"
+  },
+  "homepage": "https://github.com/mirrorange/webpod/tree/main/packages/sdk#readme",
+  "bugs": "https://github.com/mirrorange/webpod/issues",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {
-    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
-    "./testing": { "types": "./dist/testing/index.d.ts", "default": "./dist/testing/index.js" },
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./testing": {
+      "types": "./dist/testing/index.d.ts",
+      "default": "./dist/testing/index.js"
+    },
     "./coi-serviceworker.js": "./dist/coi-serviceworker.js",
     "./preview-serviceworker.js": "./dist/preview-serviceworker.js"
   },
-  "files": ["dist"],
-  "sideEffects": ["./dist/coi-serviceworker.js", "./dist/preview-serviceworker.js"],
+  "files": [
+    "dist"
+  ],
+  "sideEffects": [
+    "./dist/coi-serviceworker.js",
+    "./dist/preview-serviceworker.js"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "prebuild": "node scripts/sync-abi.mjs",
     "build": "tsc -p .",

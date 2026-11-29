@@ -1,10 +1,33 @@
 {
   "name": "@webpod/net-worker",
   "version": "0.0.0",
-  "license": "Apache-2.0",
   "description": "Net Worker for webpod: the guest's gateway (webpod-net NetStack), browser egress and page connections",
+  "keywords": [
+    "webpod",
+    "network",
+    "tcp-ip",
+    "worker"
+  ],
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mirrorange/webpod.git",
+    "directory": "packages/net-worker"
+  },
+  "homepage": "https://github.com/mirrorange/webpod/tree/main/packages/net-worker#readme",
+  "bugs": "https://github.com/mirrorange/webpod/issues",
   "type": "module",
-  "files": ["dist"],
+  "exports": {
+    "./worker.js": "./dist/worker.js",
+    "./dist/*": "./dist/*",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build:wasm": "sh build.sh"
   }
