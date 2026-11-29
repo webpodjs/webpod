@@ -410,12 +410,18 @@ async function bootEngine(
     // resumed guest's clock and RNG (every resumed Pod would otherwise share the snapshot's RNG),
     // and the shared folders. A boot snapshot is taken before the shares are mounted, so nothing is
     // detached after it; nor after a memory snapshot whose 9P session came back with it.
-    const [ca] = await Promise.all([
-      caCertificate !== undefined ? installPodCa(a, caCertificate, host) : null,
+    const ca = caCertificate !== undefined ? installPodCa(a, caCertificate, host) : null;
+    // An agent with ca-gate holds every spawn until its CA install is done, so the Pod can be
+    // handed out before that: its first curl still trusts the CA. Older agents: wait for it here.
+    const gated = /(^|\s)ca-gate(\s|$)/.test(a.agent);
+    if (ca && gated) ca.catch((e) => options.onLog?.("warn", `pod CA: ${(e as Error).message}`));
+    await Promise.all([
+      gated ? null : ca,
       snapshot !== undefined ? a.reseed() : null,
       mountShares(a, fsAttachment?.shares ?? [], host, options.onLog, snapshot !== undefined && snapshot !== BOOT_SNAPSHOT && !workspaceSession),
     ]);
-    caSettled = ca?.settled ?? null;
+    caSettled = ca ? ca.then((r) => r.settled) : null;
+    caSettled?.catch(() => {});
   } catch (e) {
     await host.stop();
     throw e;

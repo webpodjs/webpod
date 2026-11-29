@@ -4,6 +4,9 @@
 //                     incoming?: true,    (start paused, waiting for migrate-incoming over QMP)
 //                     jitThreshold?: n,   (TCI executions before a TB is compiled to wasm; default
 //                                          1500, 2147483647 = TCI only)
+//                     jitMaxModules?: n,  (TB modules kept alive at most, 64..15000; default 15000,
+//                                          Firefox 5000: its ~16k modules per process are shared
+//                                          by every Worker of the page)
 //                     statsIntervalMs?: n, (post { type: "stats-sample" } and a log line every n ms)
 //                     wasmModule?: WebAssembly.Module,  (compiled engine, e.g. cached by the host)
 //                     tbSize?: n }        (TCG buffer, MiB, default 256; memory = RAM + tbSize + 256 MiB)
@@ -119,11 +122,22 @@ const STATS_FIELDS = [
   ["rejects", "u64", 40], ["mainLoopIters", "u64", 48], ["bqlWaitMs", "f64", 56],
   ["bqlContended", "u64", 64], ["chardevTxFull", "u64", 72], ["netTxFull", "u64", 80],
   ["blkRingFull", "u64", 88], ["p9RingFull", "u64", 96], ["mainLoopPhase", "u32", 104],
-  ["pollTimeoutMs", "i32", 108],
+  ["pollTimeoutMs", "i32", 108], ["jitMaxModules", "i32", 112], ["jitLiveModules", "u32", 116],
+  ["jitFailures", "u32", 120], ["watchdogTicks", "u32", 124], ["pollSleeps", "u64", 128],
+  ["p9Inflight", "u32", 136],
 ];
+const STATS_SIZE = 144;
+const STATS_WATCHDOG_TICKS = 124;
+
+/**
+ * Firefox keeps about 16k wasm modules per content process (1 GiB of executable memory, at least
+ * 64 KiB per module), shared by every Worker of the page; past it any compilation fails, a new
+ * pthread Worker included. Other engines have no such limit.
+ */
+const defaultJitMaxModules = () => (/\bFirefox\//.test(self.navigator?.userAgent ?? "") ? 5000 : undefined);
 
 function readStats(memory, offset) {
-  const v = new DataView(memory, offset, 112);
+  const v = new DataView(memory, offset, STATS_SIZE);
   const out = {};
   for (const [name, type, off] of STATS_FIELDS) {
     out[name] = type === "f64" ? Math.round(v.getFloat64(off, true) * 10) / 10
@@ -200,13 +214,22 @@ async function boot(m) {
     const n = Number(m.jitThreshold);
     if (!Number.isInteger(n) || n < 0 || n > 2147483647) throw new Error(`bad jitThreshold ${m.jitThreshold}`);
   }
+  const jitMaxModules = m.jitMaxModules ?? defaultJitMaxModules();
+  if (jitMaxModules !== undefined) {
+    const n = Number(jitMaxModules);
+    if (!Number.isInteger(n) || n < 64 || n > 15000) throw new Error(`bad jitMaxModules ${m.jitMaxModules}`);
+  }
+  const setEnv = (env) => {
+    if (m.jitThreshold !== undefined) env.WEBPOD_JIT_THRESHOLD = String(Number(m.jitThreshold));
+    if (jitMaxModules !== undefined) env.WEBPOD_JIT_MAX_MODULES = String(Number(jitMaxModules));
+  };
   if (prepared) {
     // Runtime already up (prepare): set the environment and run main.
     module = await prepared;
     // Grow to this pod's size before main, so that RAM offsets fit the `channels` buffer.
     const need = initialMemory(m) - module.wasmMemory.buffer.byteLength;
     if (need > 0) module.wasmMemory.grow(need / 65536);
-    if (m.jitThreshold !== undefined) module.ENV.WEBPOD_JIT_THRESHOLD = String(Number(m.jitThreshold));
+    setEnv(module.ENV);
     module.callMain(args);
   } else {
     module = moduleFor(assets);
@@ -222,10 +245,7 @@ async function boot(m) {
         return {};
       };
     }
-    if (m.jitThreshold !== undefined) {
-      const n = Number(m.jitThreshold);
-      module.preRun = [() => { module.ENV.WEBPOD_JIT_THRESHOLD = String(n); }];
-    }
+    module.preRun = [() => setEnv(module.ENV)];
     // The emscripten file packager output expects a `Module` binding.
     const loader = await (await fetch(assets.dataLoader)).text();
     new Function("Module", loader)(module);
@@ -236,9 +256,15 @@ async function boot(m) {
   // poll() from the main loop, are announced with a postMessage notification (webpod-pre.js
   // removes the waitAsync path). A lost notification left the call waiting forever: the main loop
   // stuck in poll, timers stopped, the guest spinning. Processing the mailbox every 20 ms
-  // bounds that to one tick; with nothing queued the call is cheap.
+  // bounds that to one tick; with nothing queued the call is cheap. Each run is counted in the
+  // stats (watchdog_ticks): if the count stops while the main loop is stuck, this Worker itself is
+  // blocked.
   if (typeof module.checkMailbox === "function") {
     setInterval(() => {
+      const offset = module.webpodStats?.offset;
+      if (offset && module.HEAPU8) {
+        Atomics.add(new Uint32Array(module.HEAPU8.buffer, offset + STATS_WATCHDOG_TICKS, 1), 0, 1);
+      }
       try {
         module.checkMailbox();
       } catch (err) {
