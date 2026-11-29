@@ -102,12 +102,23 @@ from the device, default `org.webpod.agent`) and `blk` (virtio-blk-pci with the 
 `sizeBytes`, `readOnly`; requests in the format of docs/abi.md "Block requests", e.g. served by
 `webpod_fs::BlkServer`) and `net` (virtio-net-pci on a `webpod` netdev, MAC from the device or
 `52:54:00:12:34:xx`, `vnet_hdr` must be false; frames for webpod-net's NetStack) are implemented.
+`jitThreshold` in the boot message (demo: `?jit=N`) sets how many TCI executions a TB needs before
+it is compiled to a wasm module (default 1500; `2147483647` = TCI only). The engine announces its
+JIT counters as `{ type: "jit", offset }` (in `memory`: f64 instantiate_ms, i32 threshold, u32
+version, u64 tci_execs, u64 wasm_execs, u64 instantiations, u64 rejects); `window.__jitStats()` in
+the demo reads them. Boot to shell, headless Chromium: threshold 1500: 12.3 s, 2 794 modules,
+0.46 s compiling; 100: 14.4 s, 12 075 modules, 1.85 s; TCI only: 18.1 s.
+
 `qmp` puts a QMP monitor (JSON lines) on a `webpod` chardev. `9p` (`id` = mount tag, `msize`,
 `mountPoint` default `/workspace`) adds `virtio-9p-webpod-pci`; its raw 9P2000.L messages are served
 by the host (`webpod-fs` WorkspaceFs in `packages/fs-worker`), and the guest mounts it from
 `webpod.9p=tag:mountpoint:msize` on the kernel command line with
 `trans=virtio,version=9p2000.L,cache=none,access=client,posixacl`. Block devices take `blockSize`
-(default 4096, the BlkServer block size) as logical/physical block size.
+(default 4096, the BlkServer block size) as logical/physical block size, and `indirect: true`
+(when the host supports it, e.g. the FS Worker's `volumes`; `indirectMin`, default 64 KiB) to send
+large reads and writes as segment lists pointing into guest RAM (`docs/design/blk-indirect.md`;
+`max_transfer` 1 MiB, inline pieces of 256 KiB otherwise). Measured with the FS Worker: reading
+the 8 MiB root disk raw after drop_caches takes 1.45 s indirect vs 1.93 s inline.
 
 `channels` is sent as soon as the device rings exist, before machine init completes: QEMU
 touches disks while realizing virtio-blk, so block servers must attach on `channels` (the argv

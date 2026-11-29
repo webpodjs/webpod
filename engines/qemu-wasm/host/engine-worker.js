@@ -1,7 +1,9 @@
 // webpod engine Worker for QEMU-Wasm. Implements the host <-> engine protocol (docs/host-engine.md):
 //
 //   host -> engine  { type: "boot", memory, cpus, kernelCmdline?, devices: [...], assets: {...},
-//                     incoming?: true }   (start paused, waiting for migrate-incoming over QMP)
+//                     incoming?: true,    (start paused, waiting for migrate-incoming over QMP)
+//                     jitThreshold?: n }  (TCI executions before a TB is compiled to wasm; default
+//                                          1500, 2147483647 = TCI only)
 //                   { type: "stop" }
 //                   { type: "fs", id, op: "read" | "write" | "unlink", path, data? }
 //                     (emscripten FS of the engine, e.g. migration state files)
@@ -14,6 +16,9 @@
 //                     channels; after machine init, before the guest runs; `memory` is the
 //                     current buffer, should the wasm memory have grown since `channels`)
 //                   { type: "fs-result", id, data?, error? }
+// { type: "jit", offset, threshold } (JIT statistics in `memory`: f64
+//                     instantiate_ms, i32 threshold, u32 version, u64 tci_execs, u64 wasm_execs,
+//                     u64 instantiations, u64 rejects)
 //                   { type: "started" } | { type: "exit", code } | { type: "error", message }
 //                   { type: "log", level: "info" | "warn", text }   (QEMU stdout/stderr; worker
 //                   consoles are not visible to the page in every browser)
@@ -97,6 +102,10 @@ async function boot(m) {
       post({ type: "error", message: `qemu aborted: ${what}` });
     },
     onWebpodChannel: (info) => {
+      if (info.kind === "jit") {
+        post({ type: "jit", offset: info.offset, threshold: info.threshold });
+        return;
+      }
       if (info.kind === "ram") {
         ram.push({ id: info.id, offset: info.offset, size: info.size });
         if (channelsSent) post({ type: "ram", memory: module.HEAPU8.buffer, ram: [...ram] });
@@ -107,6 +116,11 @@ async function boot(m) {
     },
   };
 
+  if (m.jitThreshold !== undefined) {
+    const n = Number(m.jitThreshold);
+    if (!Number.isInteger(n) || n < 0 || n > 2147483647) throw new Error(`bad jitThreshold ${m.jitThreshold}`);
+    module.preRun = [() => { module.ENV.WEBPOD_JIT_THRESHOLD = String(n); }];
+  }
   // The emscripten file packager output expects a `Module` binding.
   const loader = await (await fetch(assets.dataLoader)).text();
   new Function("Module", loader)(module);

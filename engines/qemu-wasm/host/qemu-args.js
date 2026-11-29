@@ -111,7 +111,9 @@ export function buildArgs(m, { native = null } = {}) {
       }
       const file = native
         ? `file.driver=file,file.filename=${native.disks?.[serial] ?? `${dir}/${serial}.img`}`
-        : `file.driver=webpod,file.channel=${id},file.size=${size},file.ring-size=${d.capacity ?? BLK_RING}`;
+        : `file.driver=webpod,file.channel=${id},file.size=${size},file.ring-size=${d.capacity ?? BLK_RING}` +
+          // Segment lists into guest RAM instead of inline data (docs/design/blk-indirect.md).
+          (d.indirect ? `,file.indirect=on${d.indirectMin ? `,file.indirect-min=${Number(d.indirectMin)}` : ""}` : "");
       chardevs.set(id, d);
       args.push(
         "-drive",

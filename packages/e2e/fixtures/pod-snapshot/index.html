@@ -58,6 +58,7 @@
       result.timeline = p.backend.timeline;
       if (phase === "take") {
         await p.fs.writeFile(noblk ? "/tmp/marker.txt" : "/root/marker.txt", "before snapshot");
+        await p.fs.writeFile("/tmp/ram.txt", "tmpfs only");
         // State that only lives in RAM: a shell variable in a background process.
         p.spawn("sh", ["-c", "X=ram-only; while :; do sleep 1; done"]);
         const t1 = performance.now();
@@ -67,6 +68,8 @@
         result.afterSnapshot = (await p.exec("cat", [noblk ? "/tmp/marker.txt" : "/root/marker.txt"])).stdout;
       } else {
         result.marker = await p.fs.readFile(noblk ? "/tmp/marker.txt" : "/root/marker.txt", "utf8").catch((e) => e.code);
+        result.ram = await p.fs.readFile("/tmp/ram.txt", "utf8").catch((e) => e.code);
+        result.osRelease = (await p.exec("cat", ["/etc/os-release"])).stdout;
         result.uptime = (await p.exec("cat", ["/proc/uptime"])).stdout;
         result.date = (await p.exec("date", ["+%s"])).stdout.trim();
         result.hostNow = Math.round(Date.now() / 1000);

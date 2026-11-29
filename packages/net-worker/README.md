@@ -61,7 +61,7 @@ interception without flags.
 | `corsProxy` | URL or `{ url, token? }` of a webpod CORS proxy, for `via: "cors-proxy"` routes |
 | `relay` | `{ url, token?, getToken? }`: an L4 relay; raw TCP goes through it by default. `getToken()` runs in the page and is called for each relay connection (also after the relay rejects an expired token) |
 | `routes` | `[{ host?, ports?, protocol?, via }]`, first match wins. `host`: `example.com`, `*.example.com`, `10.0.0.0/8` or `*`; `ports`: one port or `[lo, hi]`; `protocol`: `http`, `tls`, `websocket`, `tcp`, `udp`; `via`: `fetch`, `websocket`, `cors-proxy`, `relay`, `deny` |
-| `mtu` | link MTU, default 1500 (must match the engine's virtio-net `host_mtu` when set) |
+| `mtu` | link MTU, default 65520 like the QEMU-Wasm engine's virtio-net `host_mtu` (both must match; large frames are about 3x faster than 1500 under TCG) |
 
 Defaults after the routes: HTTP and intercepted HTTPS through `fetch()`, WebSocket through the
 browser, raw TCP through the relay if one is configured (otherwise reset), UDP denied (DHCP and DNS

@@ -1,5 +1,5 @@
 import { WebPodError } from "../errors.js";
-import { type ByteChannel, type RingByteChannel, ringByteChannel } from "./channel.js";
+import { type ByteChannel, PumpChannels, type PumpWorker, type RingByteChannel, ringByteChannel } from "./channel.js";
 import { QmpClient } from "./qmp.js";
 
 /** Published next to an engine build (docs/host-engine.md). */
@@ -121,6 +121,14 @@ export interface PodHostOptions {
   bootTimeoutMs?: number;
   /** Start paused, waiting for an incoming migration (memory snapshot restore). */
   incoming?: boolean;
+  /**
+   * Where the console/agent/qmp rings are pumped: "worker" (default where Workers exist) keeps the
+   * guest's I/O at full speed while the page is hidden (main-thread timers drop to ~1 Hz); "main"
+   * pumps on the calling thread.
+   */
+  pumps?: "worker" | "main";
+  /** Defaults to `new Worker(new URL("./pump-worker.js", import.meta.url), { type: "module" })`. */
+  createPumpWorker?: () => PumpWorker;
 }
 
 /** Guest RAM inside the engine's memory (in place; x-ignore-shared snapshots). */
@@ -198,6 +206,7 @@ export class PodHost {
     exited: Promise<EngineExit>,
     finish: (e: EngineExit) => void,
     ram: RamBlock[],
+    pumps: PumpChannels | null,
   ) {
     this.ram = [...ram];
     this.ramReady = new Promise((r) => (this.#ramAnnounced = r));
@@ -212,7 +221,9 @@ export class PodHost {
     this.exited = exited;
     const channel = (cls: DeviceClass) => {
       const d = devices.find((x) => x.class === cls)!;
-      return ringByteChannel({ buffer: memory, byteOffset: d.toEngine }, { buffer: memory, byteOffset: d.fromEngine });
+      return pumps
+        ? pumps.open(`${d.slot}`, memory, d.toEngine, d.fromEngine)
+        : ringByteChannel({ buffer: memory, byteOffset: d.toEngine }, { buffer: memory, byteOffset: d.fromEngine });
     };
     const channels: RingByteChannel[] = [channel("agent"), channel("console")];
     [this.agent, this.console] = channels;
@@ -229,6 +240,7 @@ export class PodHost {
     void exited.then(() => {
       this.#stopped = true;
       for (const c of channels) c.close();
+      pumps?.terminate();
     });
   }
 
@@ -395,7 +407,9 @@ export class PodHost {
       throw e;
     }
     const attached = attach.filter(([spec]) => !skipped.has(spec.slot));
-    const host = new PodHost(t0, timeline, manifest, worker, ch.memory, devices, started, exited, finish, ch.ram ?? []);
+    const usePumpWorker = (options.pumps ?? (typeof Worker === "function" || options.createPumpWorker ? "worker" : "main")) === "worker";
+    const pumps = usePumpWorker ? new PumpChannels((options.createPumpWorker ?? defaultPumpWorker)()) : null;
+    const host = new PodHost(t0, timeline, manifest, worker, ch.memory, devices, started, exited, finish, ch.ram ?? [], pumps);
     host.#onLog = options.onLog;
     void exited.then(detachAll);
     // Later messages (exit after boot) only end the host.
@@ -476,6 +490,10 @@ async function defaultLoadManifest(url: string): Promise<EngineManifest> {
   const res = await fetch(url);
   if (!res.ok) throw new WebPodError("ENGINE_UNAVAILABLE", `engine manifest ${url}: HTTP ${res.status}`);
   return (await res.json()) as EngineManifest;
+}
+
+function defaultPumpWorker(): PumpWorker {
+  return new Worker(new URL("./pump-worker.js", import.meta.url), { type: "module" }) as unknown as PumpWorker;
 }
 
 function defaultCreateWorker(url: string, type: "classic" | "module"): EngineWorker {
