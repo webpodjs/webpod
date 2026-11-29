@@ -106,7 +106,9 @@ impl NetPod {
             router.default_websocket = Route::Deny;
         }
         if relay_url.is_some() && !none {
+            // Raw TCP and UDP go to the relay (DNS stays with the gateway unless a rule says so).
             router.default_tcp = Route::Relay("relay".into());
+            router.default_udp = Route::Relay("relay".into());
         }
         let routes = get(&network, "routes");
         if Array::is_array(&routes) {

@@ -131,14 +131,8 @@ impl Default for Router {
 
 impl Router {
     pub fn route(&self, target: &Target, protocol: Protocol) -> Route {
-        for rule in &self.rules {
-            let port_ok = rule
-                .ports
-                .is_none_or(|(lo, hi)| (lo..=hi).contains(&target.port));
-            let proto_ok = rule.protocol.is_none_or(|p| p == protocol);
-            if port_ok && proto_ok && rule.host.matches(&target.host) {
-                return rule.route.clone();
-            }
+        if let Some(route) = self.explicit(target, protocol) {
+            return route;
         }
         match protocol {
             Protocol::Http => self.default_http.clone(),
@@ -147,6 +141,19 @@ impl Router {
             Protocol::Tcp => self.default_tcp.clone(),
             Protocol::Udp => self.default_udp.clone(),
         }
+    }
+
+    /// The route of the first matching rule, ignoring the defaults.
+    pub fn explicit(&self, target: &Target, protocol: Protocol) -> Option<Route> {
+        self.rules
+            .iter()
+            .find(|rule| {
+                rule.ports
+                    .is_none_or(|(lo, hi)| (lo..=hi).contains(&target.port))
+                    && rule.protocol.is_none_or(|p| p == protocol)
+                    && rule.host.matches(&target.host)
+            })
+            .map(|rule| rule.route.clone())
     }
 }
 

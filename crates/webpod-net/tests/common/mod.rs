@@ -7,9 +7,9 @@ use std::net::Ipv4Addr;
 
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
-use smoltcp::socket::{dhcpv4, tcp};
+use smoltcp::socket::{dhcpv4, tcp, udp};
 use smoltcp::time::Instant;
-use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, Ipv4Cidr};
+use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Cidr};
 use webpod_net::http::{BodyDecoder, Framing};
 use webpod_net::{
     Egress, ExchangeId, HttpRequest, HttpResponseHead, NetConfig, NetStack, QueuePort, Route,
@@ -23,6 +23,7 @@ pub enum Ev {
     BodyEnd(ExchangeId),
     Cancel(ExchangeId),
     Open(StreamId, Route, Target),
+    DatagramOpen(StreamId, Route, Target),
     Send(StreamId, Vec<u8>),
     Close(StreamId),
     WsOpen(WebSocketId, Route, WebSocketRequest),
@@ -35,6 +36,7 @@ pub struct MockEgress {
     pub events: Vec<Ev>,
     pub streams_supported: bool,
     pub ws_supported: bool,
+    pub datagrams_supported: bool,
     /// Bytes stream_send accepts before refusing (None: unlimited).
     pub stream_credit: Option<usize>,
 }
@@ -69,6 +71,11 @@ impl Egress for MockEgress {
     }
     fn stream_close(&mut self, id: StreamId) {
         self.events.push(Ev::Close(id));
+    }
+    fn datagram_open(&mut self, id: StreamId, route: &Route, target: &Target) -> bool {
+        self.events
+            .push(Ev::DatagramOpen(id, route.clone(), target.clone()));
+        self.datagrams_supported
     }
     fn ws_open(&mut self, id: WebSocketId, route: &Route, request: WebSocketRequest) -> bool {
         self.events.push(Ev::WsOpen(id, route.clone(), request));
@@ -261,6 +268,31 @@ impl Harness {
             .unwrap();
         }
         out
+    }
+
+    pub fn udp_bind(&mut self, port: u16) -> SocketHandle {
+        let mut s = udp::Socket::new(
+            udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 16], vec![0; 64 * 1024]),
+            udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 16], vec![0; 64 * 1024]),
+        );
+        s.bind(port).unwrap();
+        self.sockets.add(s)
+    }
+
+    pub fn udp_send(&mut self, h: SocketHandle, to: (Ipv4Addr, u16), data: &[u8]) {
+        let ep = IpEndpoint::new(IpAddress::Ipv4(to.0), to.1);
+        self.sockets
+            .get_mut::<udp::Socket>(h)
+            .send_slice(data, ep)
+            .unwrap();
+    }
+
+    pub fn udp_recv(&mut self, h: SocketHandle) -> Option<(Vec<u8>, IpEndpoint)> {
+        self.sockets
+            .get_mut::<udp::Socket>(h)
+            .recv()
+            .ok()
+            .map(|(d, meta)| (d.to_vec(), meta.endpoint))
     }
 
     pub fn tcp(&mut self, h: SocketHandle) -> &mut tcp::Socket<'static> {

@@ -22,7 +22,7 @@ export interface NetworkOptions {
    * expired token), issued by your backend.
    */
   relay?: { url: string; token?: string; getToken?: () => string | Promise<string> };
-  /** First match wins; then HTTP/TLS -> fetch, WebSocket -> websocket, TCP -> relay or deny. */
+  /** First match wins; then HTTP/TLS -> fetch, WebSocket -> websocket, TCP and UDP -> relay or deny (DNS stays local unless a rule routes port 53). */
   routes?: NetworkRoute[];
   /** Link MTU; must match the engine's virtio-net host_mtu. Default 65520 (the QEMU-Wasm engine's). */
   mtu?: number;
