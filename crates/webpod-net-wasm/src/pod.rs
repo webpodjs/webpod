@@ -7,6 +7,11 @@ use webpod_net::tls::{Clock, PodCa, TlsInterceptor};
 use webpod_net::web::{InboundBridge, RelayConfig, TokenSource, WebEgress, WebEgressConfig};
 use webpod_net::{FramePort, HostMatch, NetConfig, NetStack, Protocol, Route, Router, Rule};
 
+/// Link MTU unless `network.mtu` says otherwise: the QEMU-Wasm engine's virtio-net `host_mtu`
+/// default. Every frame costs guest CPU under TCG, so 64 KiB frames download about 3x faster than
+/// 1500-byte ones (bench/net/guest-curl.mjs).
+const DEFAULT_MTU: usize = 65520;
+
 #[derive(Default)]
 struct Frames {
     rx: VecDeque<Vec<u8>>,
@@ -79,7 +84,10 @@ impl NetPod {
         get_token: Option<Function>,
         unix_secs: f64,
     ) -> Result<NetPod, JsValue> {
-        let mut config = NetConfig::default();
+        let mut config = NetConfig {
+            mtu: DEFAULT_MTU,
+            ..NetConfig::default()
+        };
         if let Some(mtu) = get(&network, "mtu").as_f64() {
             config.mtu = mtu as usize;
         }
