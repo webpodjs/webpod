@@ -38,7 +38,7 @@
       result.storage = fs.ephemeral;
       result.timings.fsReady = ms();
       const withNet = q.get("net") === "1";
-      const net = withNet ? netWorker("/net-worker/worker.js", { onLog: (l, t) => log(`[net ${l}] ${t}`) }) : undefined;
+      const net = withNet ? netWorker("/net-worker/worker.js", { onLog: (l, t) => (log(`[net ${l}] ${t}`), (result.netLog ??= []).push(`${l}: ${t}`)) }) : undefined;
       const pod = await diag.step("boot", () => Pod.boot({
         memory: q.get("mem") ?? "512MiB",
         // Keys the pod CA in the net Worker's OPFS, so phase 2 must present the same one.
