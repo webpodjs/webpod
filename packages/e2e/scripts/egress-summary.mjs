@@ -61,6 +61,7 @@ const ROWS = [
   ['NET-101 DNS failure message', (c) => c.dns_error?.message],
   ['NET-060 20 × 1 s requests, HTTP/1.1', (c) => ms(c.concurrency?.http1?.totalMs) ],
   ['NET-060 20 × 1 s requests, HTTP/2', (c) => c.concurrency && (c.concurrency.http2.totalMs ? ms(c.concurrency.http2.totalMs) : 'n/a (test CA untrusted)')],
+  ['NET-061 negotiated protocol (tls-origin)', (c) => c.concurrency && (c.concurrency.http2.protocol ?? '—')],
   ['NET-070 small request, median', (c) => ms(c.latency?.medianMs)],
   ['NET-080 64 MiB streamed download', (c) => c.download && `${c.download.MBps} MB/s`],
   ['NET-040 16 MiB buffered upload', (c) => c.upload && yes(c.upload.shaMatches)],
