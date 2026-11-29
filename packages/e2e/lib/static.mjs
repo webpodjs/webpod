@@ -4,6 +4,7 @@
 //   /noiso/<path>     noiso   no isolation headers
 //   /coi-sw/<path>    coi-sw  no isolation headers; pages register the SDK's
 //                             coi-serviceworker (served at /coi-sw/coi-serviceworker.js)
+//   /coep-credentialless/<path>  COOP same-origin + COEP credentialless
 //
 // /sdk/* maps to packages/sdk/dist (build the SDK first). Results posted to
 // /__report?id=<id> can be read back from /__report/<id>.
@@ -28,7 +29,7 @@ const ISOLATION = {
   'Cross-Origin-Resource-Policy': 'same-origin',
 };
 
-const MODES = ['noiso', 'coi-sw'];
+const MODES = { noiso: {}, 'coi-sw': {}, 'coep-credentialless': { ...ISOLATION, 'Cross-Origin-Embedder-Policy': 'credentialless' } };
 const MAX_REPORT = 1 << 20;
 
 function send(res, status, body, headers = {}) {
@@ -96,10 +97,10 @@ export function createStaticHandler({ roots, sdkDist }) {
 
       let path = decodeURIComponent(url.pathname);
       let headers = ISOLATION;
-      const mode = MODES.find((m) => path === '/' + m || path.startsWith('/' + m + '/'));
+      const mode = Object.keys(MODES).find((m) => path === '/' + m || path.startsWith('/' + m + '/'));
       if (mode) {
         path = path.slice(mode.length + 1) || '/';
-        headers = {};
+        headers = MODES[mode];
       }
       const file = await find(path);
       if (!file) return send(res, 404, 'not found\n', headers);

@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Atomics.waitAsync on the main thread, with and without a watchdog</title>
+</head>
+<body>
+  <p>Main thread ↔ worker ping-pong on one Int32. The worker blocks in <code>Atomics.wait</code>; the main
+  thread waits with <code>Atomics.waitAsync(…, 100)</code>, either alone or raced against a
+  <code>setTimeout</code> watchdog that re-checks the value. Complements bench/browser-primitives
+  <code>repro-waitasync.html</code> (worker ↔ worker). Result: <code>window.__repro</code>.</p>
+  <pre id="out">running…</pre>
+  <script type="module">
+    const q = new URLSearchParams(location.search);
+    const iters = Number(q.get('iters') ?? 20000);
+    const watchdogMs = Number(q.get('watchdog') ?? 20);
+    const limitMs = Number(q.get('limit') ?? 20000);
+
+    const workerSrc = `
+      self.onmessage = (e) => {
+        const { sab, iters } = e.data;
+        const a = new Int32Array(sab);
+        for (let i = 1; i < iters; i += 2) {
+          for (let v = Atomics.load(a, 0); v !== i; v = Atomics.load(a, 0)) Atomics.wait(a, 0, v, 1000);
+          Atomics.store(a, 0, i + 1);
+          Atomics.notify(a, 0);
+        }
+        self.postMessage('done');
+      };`;
+    const workerUrl = URL.createObjectURL(new Blob([workerSrc], { type: 'text/javascript' }));
+    const sleep = (ms) => new Promise((r) => setTimeout(() => r('watchdog'), ms));
+
+    async function run(watchdog) {
+      const sab = new SharedArrayBuffer(4);
+      const a = new Int32Array(sab);
+      const w = new Worker(workerUrl);
+      w.postMessage({ sab, iters });
+      let timeouts = 0;
+      let watchdogFires = 0;
+      let stop = false;
+      const t0 = performance.now();
+      const pingPong = (async () => {
+        for (let i = 0; i < iters && !stop; i += 2) {
+          for (let v = Atomics.load(a, 0); v !== i && !stop; v = Atomics.load(a, 0)) {
+            const r = Atomics.waitAsync(a, 0, v, 100);
+            if (!r.async) continue;
+            const res = watchdog ? await Promise.race([r.value, sleep(watchdogMs)]) : await r.value;
+            if (res === 'timed-out') timeouts++;
+            if (res === 'watchdog') watchdogFires++;
+          }
+          Atomics.store(a, 0, i + 1);
+          Atomics.notify(a, 0);
+        }
+        return 'ok';
+      })();
+      const result = await Promise.race([pingPong, new Promise((r) => setTimeout(() => r('hung'), limitMs))]);
+      stop = true;
+      w.terminate();
+      return { mode: watchdog ? `main-waitAsync+watchdog(${watchdogMs}ms)` : 'main-waitAsync', result, reachedTurn: Atomics.load(a, 0), ms: Math.round(performance.now() - t0), timeouts, watchdogFires };
+    }
+
+    const runs = [await run(false), await run(true)];
+    window.__repro = { iters, userAgent: navigator.userAgent, runs };
+    document.getElementById('out').textContent = JSON.stringify(window.__repro, null, 2);
+  </script>
+</body>
+</html>
