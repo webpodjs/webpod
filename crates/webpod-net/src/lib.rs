@@ -16,11 +16,13 @@ pub mod router;
 pub mod sniff;
 mod stack;
 pub mod tls;
+pub mod ws;
 
 pub use config::NetConfig;
 pub use egress::{
     Egress, EgressError, EgressErrorKind, ExchangeId, HttpRequest, HttpResponseHead, RequestBody,
-    StreamId, Target,
+    StreamId, Target, WebSocketId, WebSocketRequest,
 };
 pub use router::{HostMatch, Protocol, Route, Router, Rule};
 pub use stack::{FramePort, NetStack, QueuePort, RESPONSE_HIGH_WATER};
+pub use ws::WsMessage;

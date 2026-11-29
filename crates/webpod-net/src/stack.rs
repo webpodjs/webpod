@@ -20,7 +20,7 @@ use crate::config::NetConfig;
 use crate::dns::DnsServer;
 use crate::egress::{
     Egress, EgressError, EgressErrorKind, ExchangeId, HttpRequest, HttpResponseHead, RequestBody,
-    StreamId, Target,
+    StreamId, Target, WebSocketId, WebSocketRequest,
 };
 use crate::headers::{self, is_hop_by_hop, split_combined};
 use crate::http::{
@@ -30,6 +30,7 @@ use crate::http::{
 use crate::router::{Protocol, Route, Router};
 use crate::sniff::{Sniffed, sniff};
 use crate::tls::TlsInterceptor;
+use crate::ws::{self, FrameDecoder, WsEvent, WsMessage};
 
 /// Ethernet frame exchange with the guest NIC (virtio-net or any other transport).
 ///
@@ -132,6 +133,11 @@ struct ExFlow<'a> {
     abort: &'a mut bool,
 }
 
+struct WsFlow<'a> {
+    out: &'a mut Vec<u8>,
+    close_when_flushed: &'a mut bool,
+}
+
 impl Flow {
     fn pending_out(&self) -> usize {
         self.out.len() + self.raw_out.len()
@@ -163,7 +169,21 @@ enum FlowKind {
     Sniff,
     Http(HttpConn),
     Stream(StreamConn),
+    WebSocket(WsConn),
     Done,
+}
+
+struct WsConn {
+    id: WebSocketId,
+    key: String,
+    opened: bool,
+    decoder: FrameDecoder,
+    /// The guest sent a close frame.
+    guest_closed: bool,
+    /// We sent a close frame to the guest.
+    close_sent: bool,
+    /// The egress has been told to close, or reported closure itself.
+    upstream_done: bool,
 }
 
 struct HttpConn {
@@ -206,6 +226,7 @@ pub struct NetStack {
     flows: HashMap<SocketHandle, Flow>,
     exchanges: HashMap<ExchangeId, SocketHandle>,
     streams: HashMap<StreamId, SocketHandle>,
+    websockets: HashMap<WebSocketId, SocketHandle>,
     next_id: u64,
     now: Instant,
 }
@@ -252,6 +273,7 @@ impl NetStack {
             flows: HashMap::new(),
             exchanges: HashMap::new(),
             streams: HashMap::new(),
+            websockets: HashMap::new(),
             next_id: 1,
             now: Instant::ZERO,
         }
@@ -452,6 +474,113 @@ impl NetStack {
         }
     }
 
+    /// The upstream WebSocket is open; the guest gets `101 Switching Protocols`.
+    pub fn ws_opened(&mut self, id: WebSocketId, protocol: Option<&str>) {
+        let Some((flow, w)) = self.ws_mut(id) else {
+            return;
+        };
+        if w.opened {
+            return;
+        }
+        w.opened = true;
+        let mut head = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n",
+            ws::accept_key(&w.key)
+        );
+        if let Some(p) = protocol.filter(|p| !p.is_empty()) {
+            head.push_str(&format!("Sec-WebSocket-Protocol: {p}\r\n"));
+        }
+        head.push_str("\r\n");
+        flow.out.extend_from_slice(head.as_bytes());
+    }
+
+    /// A message from the upstream WebSocket.
+    pub fn ws_message(&mut self, id: WebSocketId, message: &WsMessage) {
+        if let Some((flow, w)) = self.ws_mut(id) {
+            if w.opened && !w.close_sent {
+                ws::encode_message(message, flow.out);
+            }
+        }
+    }
+
+    /// The upstream closed (`code`/`reason` from its close frame, if any).
+    pub fn ws_closed(&mut self, id: WebSocketId, code: Option<u16>, reason: &str) {
+        let Some((flow, w)) = self.ws_mut(id) else {
+            return;
+        };
+        w.upstream_done = true;
+        if !w.opened {
+            flow.out.extend_from_slice(&error_response(
+                502,
+                EgressErrorKind::Network.as_str(),
+                "websocket closed before opening",
+                false,
+            ));
+            *flow.close_when_flushed = true;
+            return;
+        }
+        if !w.close_sent {
+            ws::encode_close(code, reason, flow.out);
+            w.close_sent = true;
+        }
+        if w.guest_closed {
+            *flow.close_when_flushed = true;
+        }
+        self.websockets.remove(&id);
+    }
+
+    /// The upstream WebSocket failed. Before opening the guest gets a 502 with
+    /// `X-Webpod-Error`; afterwards a 1011 close frame.
+    pub fn ws_error(&mut self, id: WebSocketId, error: EgressError) {
+        let Some((flow, w)) = self.ws_mut(id) else {
+            return;
+        };
+        w.upstream_done = true;
+        if w.opened {
+            if !w.close_sent {
+                ws::encode_close(Some(1011), &error.message, flow.out);
+                w.close_sent = true;
+            }
+        } else {
+            flow.out.extend_from_slice(&error_response(
+                502,
+                error.kind.as_str(),
+                &error.message,
+                false,
+            ));
+        }
+        *flow.close_when_flushed = true;
+        self.websockets.remove(&id);
+    }
+
+    /// Free space towards the guest for a WebSocket; pause the upstream at 0.
+    pub fn ws_capacity(&self, id: WebSocketId) -> usize {
+        self.websockets
+            .get(&id)
+            .and_then(|h| self.flows.get(h))
+            .map_or(0, |f| RESPONSE_HIGH_WATER.saturating_sub(f.pending_out()))
+    }
+
+    fn ws_mut(&mut self, id: WebSocketId) -> Option<(WsFlow<'_>, &mut WsConn)> {
+        let h = self.websockets.get(&id)?;
+        let Flow {
+            kind,
+            out,
+            close_when_flushed,
+            ..
+        } = self.flows.get_mut(h)?;
+        let FlowKind::WebSocket(w) = kind else {
+            return None;
+        };
+        (w.id == id).then_some((
+            WsFlow {
+                out,
+                close_when_flushed,
+            },
+            w,
+        ))
+    }
+
     fn exchange_mut(&mut self, id: ExchangeId) -> Option<(ExFlow<'_>, &mut Exchange)> {
         let h = self.exchanges.get(&id)?;
         let Flow {
@@ -607,13 +736,20 @@ impl NetStack {
                 tls: self.tls.as_ref(),
                 exchanges: &mut self.exchanges,
                 streams: &mut self.streams,
+                websockets: &mut self.websockets,
                 next_id: &mut self.next_id,
                 egress,
             };
             let remove = service_flow(flow, socket, &mut ctx);
             if remove {
                 let flow = self.flows.remove(&handle).expect("flow exists");
-                release_flow(&flow, egress, &mut self.exchanges, &mut self.streams);
+                release_flow(
+                    &flow,
+                    egress,
+                    &mut self.exchanges,
+                    &mut self.streams,
+                    &mut self.websockets,
+                );
                 self.sockets.remove(handle);
             }
         }
@@ -710,6 +846,7 @@ struct Ctx<'a, E: Egress> {
     tls: Option<&'a TlsInterceptor>,
     exchanges: &'a mut HashMap<ExchangeId, SocketHandle>,
     streams: &'a mut HashMap<StreamId, SocketHandle>,
+    websockets: &'a mut HashMap<WebSocketId, SocketHandle>,
     next_id: &'a mut u64,
     egress: &'a mut E,
 }
@@ -871,6 +1008,7 @@ fn release_flow(
     egress: &mut impl Egress,
     exchanges: &mut HashMap<ExchangeId, SocketHandle>,
     streams: &mut HashMap<StreamId, SocketHandle>,
+    websockets: &mut HashMap<WebSocketId, SocketHandle>,
 ) {
     match &flow.kind {
         FlowKind::Http(conn) => {
@@ -883,6 +1021,11 @@ fn release_flow(
         FlowKind::Stream(s) => {
             if streams.remove(&s.id).is_some() && !s.sent_close {
                 egress.stream_close(s.id);
+            }
+        }
+        FlowKind::WebSocket(w) => {
+            if websockets.remove(&w.id).is_some() && !w.upstream_done {
+                egress.ws_close(w.id, None, "");
             }
         }
         FlowKind::Sniff | FlowKind::Done => {}
@@ -909,6 +1052,7 @@ fn advance<E: Egress>(flow: &mut Flow, ctx: &mut Ctx<'_, E>) {
     match &mut flow.kind {
         FlowKind::Http(_) => advance_http(flow, ctx),
         FlowKind::Stream(_) => advance_stream(flow, ctx),
+        FlowKind::WebSocket(_) => advance_ws(flow, ctx),
         FlowKind::Sniff | FlowKind::Done => {}
     }
 }
@@ -1004,6 +1148,136 @@ fn advance_stream<E: Egress>(flow: &mut Flow, ctx: &mut Ctx<'_, E>) {
     }
 }
 
+fn advance_ws<E: Egress>(flow: &mut Flow, ctx: &mut Ctx<'_, E>) {
+    let FlowKind::WebSocket(w) = &mut flow.kind else {
+        return;
+    };
+    if w.opened && !w.guest_closed {
+        let mut events = Vec::new();
+        let result = w.decoder.decode(&flow.inbuf, &mut events);
+        for ev in events {
+            match ev {
+                WsEvent::Message(m) => {
+                    if !w.upstream_done {
+                        ctx.egress.ws_send(w.id, &m);
+                    }
+                }
+                WsEvent::Ping(p) => ws::encode_frame(0xA, &p, &mut flow.out),
+                WsEvent::Pong => {}
+                WsEvent::Close(code, reason) => {
+                    w.guest_closed = true;
+                    if w.close_sent {
+                        // Reply to our close: done.
+                        flow.close_when_flushed = true;
+                    } else if !w.upstream_done {
+                        ctx.egress.ws_close(w.id, code, &reason);
+                        w.upstream_done = true;
+                        // Answer right away; the upstream close completes on its own.
+                        ws::encode_close(code, "", &mut flow.out);
+                        w.close_sent = true;
+                        flow.close_when_flushed = true;
+                    } else {
+                        flow.close_when_flushed = true;
+                    }
+                }
+            }
+        }
+        match result {
+            Ok(n) => {
+                flow.inbuf.drain(..n);
+            }
+            Err(v) => {
+                log::debug!("websocket {:?}: guest protocol error: {}", w.id, v.1);
+                if !w.close_sent {
+                    ws::encode_close(Some(v.0), v.1, &mut flow.out);
+                    w.close_sent = true;
+                }
+                if !w.upstream_done {
+                    ctx.egress.ws_close(w.id, Some(1000), v.1);
+                    w.upstream_done = true;
+                }
+                flow.inbuf.clear();
+                flow.close_when_flushed = true;
+            }
+        }
+    }
+    if flow.guest_eof {
+        if !w.upstream_done {
+            ctx.egress.ws_close(w.id, None, "");
+            w.upstream_done = true;
+        }
+        flow.close_when_flushed = true;
+    }
+}
+
+fn start_websocket<E: Egress>(flow: &mut Flow, head: RequestHead, ctx: &mut Ctx<'_, E>) {
+    let FlowKind::Http(conn) = &mut flow.kind else {
+        return;
+    };
+    let scheme = if conn.scheme == "https" { "wss" } else { "ws" };
+    let default_port = if conn.scheme == "https" { 443 } else { 80 };
+    let fail = |flow: &mut Flow, status: u16, kind: &str, msg: &str| {
+        flow.out
+            .extend_from_slice(&error_response(status, kind, msg, false));
+        flow.inbuf.clear();
+        flow.close_when_flushed = true;
+        flow.kind = FlowKind::Done;
+    };
+    let Some(key) = headers::get(&head.headers, "sec-websocket-key").map(str::to_string) else {
+        return fail(flow, 400, "protocol", "missing Sec-WebSocket-Key");
+    };
+    let authority = headers::get(&head.headers, "host")
+        .map(str::to_string)
+        .unwrap_or_else(|| flow.target.host.clone());
+    let target = target_of_authority(&authority, default_port);
+    let url = format!("{scheme}://{authority}{}", head.target);
+    let route = ctx.router.route(&target, Protocol::WebSocket);
+    if route == Route::Deny {
+        let msg = format!("{}:{} blocked by egress policy", target.host, target.port);
+        return fail(flow, 502, EgressErrorKind::Denied.as_str(), &msg);
+    }
+    let protocols: Vec<String> = head
+        .headers
+        .iter()
+        .filter(|(n, _)| n.eq_ignore_ascii_case("sec-websocket-protocol"))
+        .flat_map(|(_, v)| v.split(','))
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect();
+    let req_headers: Vec<(String, String)> = head
+        .headers
+        .into_iter()
+        .filter(|(n, _)| {
+            let n = n.to_ascii_lowercase();
+            !is_hop_by_hop(&n) && n != "host" && !n.starts_with("sec-websocket-")
+        })
+        .collect();
+    let id = WebSocketId(ctx.id());
+    let request = WebSocketRequest {
+        url,
+        protocols,
+        headers: req_headers,
+    };
+    if !ctx.egress.ws_open(id, &route, request) {
+        return fail(
+            flow,
+            501,
+            EgressErrorKind::Unsupported.as_str(),
+            "websocket egress not available",
+        );
+    }
+    ctx.websockets.insert(id, ctx.handle);
+    flow.kind = FlowKind::WebSocket(WsConn {
+        id,
+        key,
+        opened: false,
+        decoder: FrameDecoder::default(),
+        guest_closed: false,
+        close_sent: false,
+        upstream_done: false,
+    });
+}
+
 fn advance_http<E: Egress>(flow: &mut Flow, ctx: &mut Ctx<'_, E>) {
     loop {
         let FlowKind::Http(conn) = &mut flow.kind else {
@@ -1097,16 +1371,20 @@ fn start_exchange<E: Egress>(flow: &mut Flow, head: RequestHead, ctx: &mut Ctx<'
         flow_out.extend_from_slice(&error_response(status, kind, msg, false));
     };
 
-    let is_upgrade = headers::has_token(&head.headers, "connection", "upgrade")
-        && headers::get(&head.headers, "upgrade").is_some();
-    if head.method.eq_ignore_ascii_case("CONNECT") || is_upgrade {
-        // WebSocket bridging and explicit proxy tunnels are not implemented yet.
-        let what = if is_upgrade { "upgrade" } else { "CONNECT" };
+    let is_websocket = head.method.eq_ignore_ascii_case("GET")
+        && headers::has_token(&head.headers, "connection", "upgrade")
+        && headers::has_token(&head.headers, "upgrade", "websocket");
+    if is_websocket {
+        return start_websocket(flow, head, ctx);
+    }
+    // Other upgrades (h2c) are optional for a server: the request proceeds as plain HTTP/1.1
+    // because Upgrade is hop-by-hop and is not forwarded.
+    if head.method.eq_ignore_ascii_case("CONNECT") {
         reject(
             &mut flow.out,
             501,
             "unsupported",
-            &format!("{what} is not supported by this egress yet"),
+            "CONNECT is not supported (the proxy is transparent)",
         );
         conn.closing = true;
         flow.close_when_flushed = true;
