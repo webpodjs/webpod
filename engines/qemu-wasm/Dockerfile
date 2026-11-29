@@ -1,0 +1,117 @@
+# syntax = docker/dockerfile:1.5
+#
+# Builds qemu-system-x86_64 for the browser (emscripten, TCG Wasm JIT, MTTCG) from ktock/qemu-wasm,
+# and packs it with the guest kernel/initramfs. Use ./build.sh, which wires the build contexts.
+#
+# Build contexts:
+#   guest     directory with bzImage and initramfs.cpio.gz (from guest/Dockerfile)
+#   extra-ca  optional directory with *.crt files to trust during the build (TLS-intercepting
+#             proxies); empty by default
+#
+# The dependency stages are derived from ktock/qemu-wasm's Dockerfile (GPL-2.0).
+
+ARG EMSDK_VERSION=3.1.50
+ARG ZLIB_VERSION=1.3.1
+ARG GLIB_MINOR_VERSION=2.75
+ARG GLIB_VERSION=${GLIB_MINOR_VERSION}.0
+ARG PIXMAN_VERSION=0.42.2
+ARG FFI_VERSION=adbcf2b247696dde2667ab552cb93e0c79455c84
+ARG QEMU_WASM_REPO=https://github.com/ktock/qemu-wasm
+ARG QEMU_WASM_COMMIT=0ef7b4e2814b231705d8371dd7997f5b72e70baf
+
+FROM scratch AS extra-ca
+FROM scratch AS guest
+
+FROM emscripten/emsdk:${EMSDK_VERSION} AS build-base
+COPY --from=extra-ca / /usr/local/share/ca-certificates/extra/
+RUN update-ca-certificates
+ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
+    REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt \
+    PIP_CERT=/etc/ssl/certs/ca-certificates.crt \
+    NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt \
+    GIT_SSL_CAINFO=/etc/ssl/certs/ca-certificates.crt
+ENV TARGET=/build/target
+ENV CFLAGS="-O2 -matomics -mbulk-memory -DNDEBUG -sWASM_BIGINT -DWASM_BIGINT -pthread -sMALLOC=mimalloc -sASYNCIFY=1"
+ENV CXXFLAGS="$CFLAGS"
+ENV LDFLAGS="-L$TARGET/lib -O2"
+ENV CPATH="$TARGET/include"
+ENV PKG_CONFIG_PATH="$TARGET/lib/pkgconfig"
+ENV EM_PKG_CONFIG_PATH="$PKG_CONFIG_PATH"
+ENV CHOST="wasm32-unknown-linux"
+RUN apt-get update && apt-get install -y autoconf build-essential libglib2.0-dev libtool pkgconf ninja-build python3-pip
+RUN pip3 install meson==1.5.0
+RUN mkdir -p $TARGET
+WORKDIR /build
+
+FROM build-base AS zlib
+ARG ZLIB_VERSION
+RUN mkdir /zlib && curl -fLs https://zlib.net/fossils/zlib-$ZLIB_VERSION.tar.gz | tar xzC /zlib --strip-components=1
+WORKDIR /zlib
+RUN emconfigure ./configure --prefix=$TARGET --static && make -j"$(nproc)" install
+
+FROM build-base AS libffi
+ARG FFI_VERSION
+RUN git clone https://github.com/libffi/libffi /libffi && cd /libffi && git checkout $FFI_VERSION
+WORKDIR /libffi
+RUN autoreconf -fiv
+RUN emconfigure ./configure --host=$CHOST --prefix=$TARGET --enable-static --disable-shared \
+      --disable-dependency-tracking --disable-builddir --disable-multi-os-directory \
+      --disable-raw-api --disable-structs --disable-docs
+RUN emmake make -j"$(nproc)" install SUBDIRS='include'
+
+FROM build-base AS glib
+ARG GLIB_VERSION
+ARG GLIB_MINOR_VERSION
+WORKDIR /stub
+RUN printf '%s\n' '#include <netdb.h>' \
+      'int res_query(const char *name, int class, int type, unsigned char *dest, int len)' \
+      '{ h_errno = HOST_NOT_FOUND; return -1; }' > res_query.c && \
+    emcc ${CFLAGS} -c res_query.c -fPIC -o libresolv.o && mkdir -p $TARGET/lib && ar rcs $TARGET/lib/libresolv.a libresolv.o
+RUN mkdir /glib && curl -fLs https://download.gnome.org/sources/glib/${GLIB_MINOR_VERSION}/glib-$GLIB_VERSION.tar.xz | tar xJC /glib --strip-components=1
+COPY --link --from=zlib /build/ /build/
+COPY --link --from=libffi /build/ /build/
+WORKDIR /glib
+ENV CFLAGS="-Wno-error=incompatible-function-pointer-types -Wincompatible-function-pointer-types -O2 -matomics -mbulk-memory -DNDEBUG -pthread -sWASM_BIGINT -sMALLOC=mimalloc -sASYNCIFY=1"
+ENV CXXFLAGS="$CFLAGS"
+COPY emcc-meson-wrap.sh cross.meson /
+RUN meson setup _build --prefix=$TARGET --cross-file=/cross.meson --default-library=static --buildtype=release \
+      --force-fallback-for=pcre2,gvdb -Dselinux=disabled -Dxattr=false -Dlibmount=disabled -Dnls=disabled \
+      -Dtests=false -Dglib_assert=false -Dglib_checks=false
+RUN sed -i -E '/#define HAVE_(CLOSE_RANGE|EPOLL_CREATE|KQUEUE|POSIX_SPAWN|FALLOCATE) 1/d' _build/config.h
+RUN meson install -C _build
+
+FROM build-base AS pixman
+ARG PIXMAN_VERSION
+RUN git clone https://gitlab.freedesktop.org/pixman/pixman /pixman && cd /pixman && git checkout pixman-$PIXMAN_VERSION
+WORKDIR /pixman
+RUN NOCONFIGURE=y ./autogen.sh && emconfigure ./configure --prefix=$TARGET && emmake make -j"$(nproc)" install
+RUN rm -f $TARGET/lib/libpixman-1.so*
+
+FROM build-base AS qemu
+ARG QEMU_WASM_REPO
+ARG QEMU_WASM_COMMIT
+COPY --link --from=zlib /build/ /build/
+COPY --link --from=glib /build/ /build/
+COPY --link --from=pixman /build/ /build/
+RUN git init /qemu && cd /qemu && git remote add origin $QEMU_WASM_REPO && \
+    git fetch --depth 1 origin $QEMU_WASM_COMMIT && git checkout FETCH_HEAD
+RUN npm i --prefix /build xterm-pty@v0.10.1
+WORKDIR /build/qemu
+ENV QEMU_CFLAGS="-O3 -Wno-error=unused-command-line-argument -matomics -mbulk-memory -DNDEBUG -DG_DISABLE_ASSERT -D_GNU_SOURCE -sASYNCIFY=1 -pthread -sPROXY_TO_PTHREAD=1 -sFORCE_FILESYSTEM -sALLOW_TABLE_GROWTH -sTOTAL_MEMORY=2300MB -sWASM_BIGINT -sMALLOC=mimalloc --js-library=/build/node_modules/xterm-pty/emscripten-pty.js -sEXPORT_ES6=1 -sASYNCIFY_IMPORTS=ffi_call_js"
+RUN emconfigure /qemu/configure --static --target-list=x86_64-softmmu --cpu=wasm32 --cross-prefix= \
+      --without-default-features --enable-system --with-coroutine=fiber --enable-virtfs \
+      --extra-cflags="$QEMU_CFLAGS" --extra-cxxflags="$QEMU_CFLAGS" \
+      --extra-ldflags="-sEXPORTED_RUNTIME_METHODS=getTempRet0,setTempRet0,addFunction,removeFunction,TTY,FS"
+RUN emmake make -j"$(nproc)" qemu-system-x86_64
+RUN mkdir /out && cp qemu-system-x86_64 /out/qemu-system-x86_64.js && \
+    cp qemu-system-x86_64.wasm qemu-system-x86_64.worker.js /out/ && \
+    sed -i 's/qemu-system-x86_64\.worker\.js/qemu-system-x86_64.worker.js/' /out/qemu-system-x86_64.js && \
+    mkdir /pack && cp /qemu/pc-bios/bios-256k.bin /qemu/pc-bios/kvmvapic.bin /qemu/pc-bios/linuxboot_dma.bin /pack/
+
+FROM qemu AS pack
+COPY --from=guest bzImage initramfs.cpio.gz /pack/
+RUN cd / && /emsdk/upstream/emscripten/tools/file_packager.py /out/webpod-guest.data --preload /pack --js-output=/out/webpod-guest-load.js && \
+    ls -l /out
+
+FROM scratch
+COPY --from=pack /out/ /

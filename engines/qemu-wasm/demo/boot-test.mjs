@@ -1,0 +1,40 @@
+// Boots the demo in headless Chromium and checks that an interactive shell comes up.
+//   node boot-test.mjs [url] [--timeout-s 300]
+import { chromium } from "playwright";
+
+const url = process.argv[2] ?? "http://localhost:8088/";
+const ti = process.argv.indexOf("--timeout-s");
+const timeoutMs = (ti >= 0 ? Number(process.argv[ti + 1]) : 300) * 1000;
+
+const browser = await chromium.launch();
+const page = await browser.newPage({ ignoreHTTPSErrors: true });
+page.on("console", (m) => console.log("[console]", m.text()));
+page.on("pageerror", (e) => console.log("[pageerror]", e.message));
+await page.goto(url);
+const isolated = await page.evaluate(() => crossOriginIsolated);
+console.log("crossOriginIsolated:", isolated);
+const t = Date.now();
+await page.waitForFunction(() => window.__webpod?.shellMs != null || window.__webpod?.error, null, {
+  timeout: timeoutMs, polling: 500 });
+const st = await page.evaluate(() => window.__webpod);
+console.log("state:", JSON.stringify(st));
+if (st.error) process.exit(1);
+// Inject the line as terminal input (keyboard.type mangles some shifted characters in xterm).
+await page.evaluate(() => window.__term._core.coreService.triggerDataEvent("uname -a; echo sum=$((40+2))\r", true));
+const screen = () => page.evaluate(() => {
+  const b = window.__term.buffer.active; let s = "";
+  for (let i = 0; i < b.length; i++) s += b.getLine(i).translateToString(true) + "\n";
+  return s.trim();
+});
+let ok = false;
+for (let i = 0; i < 120 && !ok; i++) {
+  await page.waitForTimeout(500);
+  ok = /^sum=42$/m.test(await screen());
+}
+console.log("---- terminal ----\n" + (await screen()).split("\n").slice(-25).join("\n"));
+if (!ok) {
+  console.log("FAIL: no command output");
+  process.exit(1);
+}
+console.log("interactive OK after", ((Date.now() - t) / 1000).toFixed(1), "s of waiting");
+await browser.close();

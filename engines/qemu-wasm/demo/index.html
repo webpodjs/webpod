@@ -1,0 +1,19 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>webpod: QEMU-Wasm x86_64 demo</title>
+    <link rel="stylesheet" href="https://unpkg.com/xterm@5.3.0/css/xterm.css" />
+    <style>
+      body { margin: 0; background: #111; color: #ccc; font: 13px monospace; }
+      #status { padding: 4px 8px; }
+      #terminal { height: calc(100vh - 28px); }
+    </style>
+  </head>
+  <body>
+    <div id="status">loading…</div>
+    <div id="terminal"></div>
+    <script src="./webpod-guest-load.js"></script>
+    <script type="module" src="./main.js"></script>
+  </body>
+</html>

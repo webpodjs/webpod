@@ -1,0 +1,19 @@
+#!/bin/sh
+# webpod minimal init: mount the basics and run a shell on the console (virtio-console hvc0).
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin HOME=/root TERM=xterm-256color
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts /dev/shm
+mount -t devpts devpts /dev/pts
+mount -t tmpfs tmpfs /tmp
+mount -t tmpfs tmpfs /run
+hostname -F /etc/hostname
+ip link set lo up 2>/dev/null
+up=$(cut -d' ' -f1 /proc/uptime)
+echo "webpod: init ready after ${up}s"
+cd /root
+while true; do
+  setsid cttyhack /bin/sh -l
+  echo "webpod: shell exited, restarting"
+done
