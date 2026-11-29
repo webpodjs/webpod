@@ -15,7 +15,10 @@
 //!   `ReadableStream` chunk by chunk, only while the stack has room for it.
 //! - Every status keeps its body; all readable headers are passed on (the stack splits combined
 //!   list values). `credentials: "omit"`, `cache: "no-store"`, `redirect: "follow"`,
-//!   `referrerPolicy: "no-referrer"` (the host page URL is not leaked to targets).
+//!   `referrerPolicy: "no-referrer"` (the host page URL is not leaked to targets). The guest's
+//!   `User-Agent` is not passed on: the browser's goes instead (Chromium would drop it anyway;
+//!   in Firefox and Safari it would cost every cross-origin request a preflight). The CORS proxy
+//!   route keeps it.
 //! - Request bodies are buffered (up to [`WebEgressConfig::max_buffered_upload`]) unless
 //!   [`WebEgressConfig::stream_uploads`] is set, the feature test passes and the target is
 //!   `https:` (streaming needs HTTP/2; only Chromium supports it, Playwright WebKit misreports
@@ -466,7 +469,9 @@ impl WebEgress {
         // The Fetch standard allows 1024 bytes of safelisted header values in a simple request.
         let mut safelisted = 0;
         for (n, v) in &ex.headers {
-            if is_forbidden_request_header(n) {
+            // The browser sends its own User-Agent: Chromium ignores one set by the page, Firefox
+            // and Safari send it but only after a preflight, which many origins refuse.
+            if is_forbidden_request_header(n) || n.eq_ignore_ascii_case("user-agent") {
                 continue;
             }
             if ex.simple {

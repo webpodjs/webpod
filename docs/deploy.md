@@ -104,8 +104,11 @@ a cold one. `docs/release.md` describes how a release is made.
 Out of the box the guest's HTTP(S) goes through the browser's `fetch()` (HTTPS is intercepted with
 the pod CA, which the agent installs in the guest's trust stores, so `curl`, npm, pip and git need
 no flags) and WebSocket upgrades through the browser's `WebSocket`. That only reaches servers that
-allow the app's origin (CORS). Everything is configured with `network` (`bootPod({ network })` or
-`Pod.boot({ network })`; reference: `packages/net-worker/README.md`).
+allow the app's origin (CORS). Requests carry the browser's `User-Agent`, not the guest tool's
+(`curl`, `pip`, ...): Chromium never sends a page-set one, and in Firefox and Safari it would make
+every request need a preflight; the CORS proxy route passes the guest's on. Everything is
+configured with `network` (`bootPod({ network })` or `Pod.boot({ network })`; reference:
+`packages/net-worker/README.md`).
 
 ### CORS proxy and relay
 
