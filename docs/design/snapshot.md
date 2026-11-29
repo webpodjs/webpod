@@ -200,6 +200,12 @@ the host's firmware.
 5. The agent reconnects; the host sends `Reseed` (clock + entropy) and `Mount` (`/workspace`).
 6. On any error: cold boot, `pod.bootMode = "cold"` with the reason.
 
+SDK: `Pod.boot({ engine: { bootSnapshot: "<image>/boot/", fs: factory } })` does 1-5 when the FS
+Worker's `volumes` reply says `dataFresh` (the data disk was never written): the pod's first boot.
+It reads `boot.json` first and takes memory, vCPUs and `kernelCmdline` from its `boot` message
+when the caller left them to their defaults (on every boot, so the machine keeps matching); the
+binding check is restore-memory's. A failure anywhere cold boots with a fresh FS Worker.
+
 Measured with the base image's boot snapshot served locally (fs-worker e2e, `BOOT_DIR=...`):
 
 | | Chromium | Firefox | WebKit (IDB) |

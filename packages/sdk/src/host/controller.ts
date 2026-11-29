@@ -127,6 +127,8 @@ export interface PodHostOptions {
   cpus: number;
   /** Appended to the manifest's default command line. */
   cmdline?: string;
+  /** The whole kernel command line instead (a boot snapshot's), replacing default + cmdline. */
+  kernelCmdline?: string;
   net?: NetAttachment;
   blocks?: BlockAttachment[];
   shares?: ShareAttachment[];
@@ -429,7 +431,7 @@ export class PodHost {
     const boot: BootMessage = {
       memory: memoryArg(options.memoryBytes),
       cpus: options.cpus,
-      kernelCmdline: [manifest.defaultCmdline, options.cmdline].filter(Boolean).join(" "),
+      kernelCmdline: options.kernelCmdline ?? [manifest.defaultCmdline, options.cmdline].filter(Boolean).join(" "),
       devices: specs,
       ...(options.incoming ? { incoming: true as const } : {}),
       ...(options.tbSize ? { tbSize: options.tbSize } : {}),

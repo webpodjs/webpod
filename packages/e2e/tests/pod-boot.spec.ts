@@ -47,6 +47,34 @@ test('Pod.boot with /workspace: the share is mounted in the guest, page writes a
   expect(r.timeline.some((e: { event: string }) => e.event.startsWith('mounted /workspace'))).toBe(true);
 });
 
+// First visit from the image's published boot snapshot (engine.bootSnapshot): needs <image>/boot/,
+// e.g. webpod-build snapshot <staged images/base> --engine <engine dist> --data 256 (the fixture's
+// data disk; its NIC and /workspace share are the default device table's). The first boot of the
+// pod resumes from it on the snapshot's machine (1 GiB from boot.json); the second boots cold on it.
+test('Pod.boot with a published boot snapshot: warm first boot, cold later boots', async ({ page, browserName, request }) => {
+  test.skip(!enabled, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
+  test.skip(!(await request.get('/images/base/boot/boot.json')).ok(), 'no boot snapshot staged under images/base/boot/');
+  test.fixme(browserName === 'webkit', 'guest does not run under Playwright WebKit yet');
+  test.setTimeout(300_000);
+  const pod = `e2e-boot-${browserName}-${Date.now()}`;
+  const boot = async (phase: number) => {
+    await page.goto(`/pod-boot/index.html?pod=${pod}&phase=${phase}&boot=1&ws=1&net=1`);
+    const r = await page.evaluate(() => (window as unknown as { __podBoot: Promise<Record<string, any>> }).__podBoot);
+    console.log(browserName, `boot snapshot phase ${phase}`, r.bootedFrom, JSON.stringify(r.timings));
+    expect(r.error, r.log).toBeUndefined();
+    expect(r.memory).toBe('1024M');
+    expect(r.ws.mounts).toMatch(/^webpod-ws \/workspace 9p /m);
+    expect(r.ws.cat).toBe('page side');
+    return r;
+  };
+  const first = await boot(1);
+  expect(first.bootedFrom).toBe('snapshot');
+  expect(first.wrote).toBe('survives reboot');
+  const second = await boot(2);
+  expect(second.bootedFrom).toBe('cold');
+  expect(second.persisted).toBe('survives reboot');
+});
+
 // The same with the net Worker (/net-worker/, staged by scripts/stage-pod.sh): DHCP and DNS from the
 // gateway, HTTP and HTTPS (TLS interception, the pod CA in the guest's trust stores, no -k) through
 // the browser's fetch() to the fixture echo servers, pod.fetch and a preview of a guest service.
