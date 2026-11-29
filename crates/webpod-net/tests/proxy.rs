@@ -2,114 +2,13 @@ mod common;
 
 use std::net::Ipv4Addr;
 
-use common::{Ev, Harness};
-use smoltcp::iface::SocketHandle;
+use common::{Ev, Harness, head, parse_response, read_response};
 use smoltcp::socket::{dns, tcp};
 use smoltcp::wire::{DnsQueryType, IpAddress};
-use webpod_net::http::{BodyDecoder, Framing};
 use webpod_net::{
-    EgressError, EgressErrorKind, HostMatch, HttpResponseHead, Protocol, RESPONSE_HIGH_WATER,
-    RequestBody, Route, Router, Rule, Target,
+    EgressError, EgressErrorKind, HostMatch, Protocol, RESPONSE_HIGH_WATER, RequestBody, Route,
+    Router, Rule, Target,
 };
-
-struct Response {
-    status: u16,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
-    /// Bytes after this response (next pipelined response).
-    rest: Vec<u8>,
-}
-
-impl Response {
-    fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
-    }
-    fn all(&self, name: &str) -> Vec<&str> {
-        self.headers
-            .iter()
-            .filter(|(n, _)| n.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
-            .collect()
-    }
-}
-
-/// Parse one complete response; None if incomplete.
-fn parse_response(buf: &[u8]) -> Option<Response> {
-    let mut hdrs = [httparse::EMPTY_HEADER; 64];
-    let mut r = httparse::Response::new(&mut hdrs);
-    let n = match r.parse(buf).ok()? {
-        httparse::Status::Complete(n) => n,
-        httparse::Status::Partial => return None,
-    };
-    let headers: Vec<(String, String)> = r
-        .headers
-        .iter()
-        .map(|h| {
-            (
-                h.name.to_string(),
-                String::from_utf8_lossy(h.value).to_string(),
-            )
-        })
-        .collect();
-    let status = r.code.unwrap();
-    let get = |k: &str| {
-        headers
-            .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(k))
-            .map(|(_, v)| v.clone())
-    };
-    let framing = if get("transfer-encoding").is_some_and(|v| v.contains("chunked")) {
-        Framing::Chunked
-    } else if let Some(l) = get("content-length") {
-        Framing::Length(l.parse().unwrap())
-    } else {
-        Framing::None
-    };
-    let framing = if status == 204 || status == 304 {
-        Framing::None
-    } else {
-        framing
-    };
-    let mut d = BodyDecoder::new(framing);
-    let mut body = Vec::new();
-    let used = d.feed(&buf[n..], &mut body).ok()?;
-    if !d.is_done() {
-        return None;
-    }
-    Some(Response {
-        status,
-        headers,
-        body,
-        rest: buf[n + used..].to_vec(),
-    })
-}
-
-fn head(status: u16, headers: &[(&str, &str)]) -> HttpResponseHead {
-    HttpResponseHead {
-        status,
-        headers: headers
-            .iter()
-            .map(|(a, b)| (a.to_string(), b.to_string()))
-            .collect(),
-        body_decoded: true,
-        ..Default::default()
-    }
-}
-
-fn read_response(h: &mut Harness, s: SocketHandle) -> Response {
-    let mut buf = Vec::new();
-    for _ in 0..2000 {
-        buf.extend(h.recv_all(s));
-        if let Some(r) = parse_response(&buf) {
-            return r;
-        }
-        h.step();
-    }
-    panic!("no response; got {:?}", String::from_utf8_lossy(&buf));
-}
 
 #[test]
 fn dhcp_lease_and_dns_fake_ip() {

@@ -15,6 +15,7 @@ pub mod http;
 pub mod router;
 pub mod sniff;
 mod stack;
+pub mod tls;
 
 pub use config::NetConfig;
 pub use egress::{
