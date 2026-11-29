@@ -23,6 +23,11 @@ pub enum Protocol {
 pub enum Route {
     /// Browser `fetch()`.
     BrowserFetch,
+    /// Browser `fetch()` with only CORS-safelisted request headers, so that GET, HEAD and simple
+    /// POST requests need no preflight (for origins that send CORS headers but refuse
+    /// preflights, like registry.npmjs.org). Custom headers (`npm-session`, `Authorization`, ...)
+    /// are dropped.
+    SimpleFetch,
     /// Browser `WebSocket`.
     BrowserWebSocket,
     /// HTTP through a webpod CORS proxy at this base URL.
@@ -38,7 +43,10 @@ impl Route {
     pub fn is_http_level(&self) -> bool {
         matches!(
             self,
-            Route::BrowserFetch | Route::BrowserWebSocket | Route::CorsProxy(_)
+            Route::BrowserFetch
+                | Route::SimpleFetch
+                | Route::BrowserWebSocket
+                | Route::CorsProxy(_)
         )
     }
 }

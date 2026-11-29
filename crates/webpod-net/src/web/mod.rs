@@ -64,7 +64,7 @@ use crate::egress::{
     Egress, EgressError, EgressErrorKind, ExchangeId, HttpRequest, HttpResponseHead, RequestBody,
     StreamId, Target, WebSocketId, WebSocketRequest,
 };
-use crate::headers::is_forbidden_request_header;
+use crate::headers::{is_cors_safelisted, is_forbidden_request_header};
 use crate::router::Route;
 use crate::stack::NetStack;
 use crate::ws::WsMessage;
@@ -193,6 +193,8 @@ struct Exchange {
     crowded: Option<usize>,
     /// Sent through a webpod CORS proxy: the response is an envelope.
     proxied: bool,
+    /// Only CORS-safelisted request headers (`Route::SimpleFetch`).
+    simple: bool,
 }
 
 /// Connections a browser opens per HTTP/1.1 origin.
@@ -461,9 +463,18 @@ impl WebEgress {
             Ok(h) => h,
             Err(e) => return self.fail(id, js_error(&e)),
         };
+        // The Fetch standard allows 1024 bytes of safelisted header values in a simple request.
+        let mut safelisted = 0;
         for (n, v) in &ex.headers {
             if is_forbidden_request_header(n) {
                 continue;
+            }
+            if ex.simple {
+                if !is_cors_safelisted(n, v) || safelisted + v.len() > 1024 {
+                    log::debug!("fetch: dropping {n} (no preflight on this route)");
+                    continue;
+                }
+                safelisted += v.len();
             }
             if headers.append(n, v).is_err() {
                 log::debug!("fetch: dropping header {n}");
@@ -500,7 +511,9 @@ impl Egress for WebEgress {
         let mut proxied = false;
         let mut headers = request.headers;
         let url = match route {
-            Route::BrowserFetch => self.upgrade(&request.url, "http://", "https://"),
+            Route::BrowserFetch | Route::SimpleFetch => {
+                self.upgrade(&request.url, "http://", "https://")
+            }
             Route::CorsProxy(base) if self.config.prefix_proxies.contains(base) => {
                 format!("{base}{}", request.url)
             }
@@ -576,6 +589,7 @@ impl Egress for WebEgress {
             origin: None,
             crowded: None,
             proxied,
+            simple: *route == Route::SimpleFetch,
         };
         if let Some(o) = http_origin(&ex.url) {
             let n = self.open_per_origin.entry(o.clone()).or_insert(0);

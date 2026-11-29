@@ -60,7 +60,7 @@ interception without flags.
 | `mode` | `"browser"` (default) or `"none"`: HTTP, HTTPS and WebSocket are denied unless a route allows them; no relay default |
 | `corsProxy` | URL or `{ url, token? }` of a webpod CORS proxy, for `via: "cors-proxy"` routes |
 | `relay` | `{ url, token?, getToken? }`: an L4 relay; raw TCP goes through it by default. `getToken()` runs in the page and is called for each relay connection (also after the relay rejects an expired token) |
-| `routes` | `[{ host?, ports?, protocol?, via }]`, first match wins. `host`: `example.com`, `*.example.com`, `10.0.0.0/8` or `*`; `ports`: one port or `[lo, hi]`; `protocol`: `http`, `tls`, `websocket`, `tcp`, `udp`; `via`: `fetch`, `websocket`, `cors-proxy`, `relay`, `deny` |
+| `routes` | `[{ host?, ports?, protocol?, via, stripHeaders? }]`, first match wins. `host`: `example.com`, `*.example.com`, `10.0.0.0/8` or `*`; `ports`: one port or `[lo, hi]`; `protocol`: `http`, `tls`, `websocket`, `tcp`, `udp`; `via`: `fetch`, `websocket`, `cors-proxy`, `relay`, `deny`. `stripHeaders: "non-safelisted"` (with `via: "fetch"`): only CORS-safelisted request headers, so no preflight (registry.npmjs.org refuses preflights); all others, `Authorization` too, are dropped |
 | `lan`, `hostname` | join the page LAN of that name (see below); `lan: { name, allow }` limits what this guest may open connections to |
 | `mtu` | link MTU, default 65520 like the QEMU-Wasm engine's virtio-net `host_mtu` (both must match; large frames are about 3x faster than 1500 under TCG) |
 

@@ -255,7 +255,11 @@ test("Pod.boot({ network }) configures the net Worker; relay tokens come from th
   const network = {
     corsProxy: "https://cors.test/",
     relay: { url: "wss://relay.test/v1/connect", getToken: async () => `tok-${++asked}` },
-    routes: [{ host: "*.pypi.org", ports: 443, via: "cors-proxy" }, { host: "10.0.0.0/8", ports: [1, 1024], protocol: "tcp", via: "deny" }],
+    routes: [
+      { host: "*.pypi.org", ports: 443, via: "cors-proxy" },
+      { host: "10.0.0.0/8", ports: [1, 1024], protocol: "tcp", via: "deny" },
+      { host: "registry.npmjs.org", via: "fetch", stripHeaders: "non-safelisted" },
+    ],
   };
   const net = netWorker("mock-net-worker.mjs", { createWorker: deviceWorker("mock-net-worker.mjs"), onLog });
   const pod = await Pod.boot({ persist: "net-test", network, engine: engine({ onLog, net }) });
@@ -268,6 +272,7 @@ test("Pod.boot({ network }) configures the net Worker; relay tokens come from th
       routes: [
         { host: "*.pypi.org", ports: [443, 443], via: "cors-proxy" },
         { host: "10.0.0.0/8", ports: [1, 1024], protocol: "tcp", via: "deny" },
+        { host: "registry.npmjs.org", via: "fetch", stripHeaders: "non-safelisted" },
       ],
     });
     assert.match(config, / caKey=net-test$/);

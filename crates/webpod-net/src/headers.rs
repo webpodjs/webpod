@@ -48,6 +48,44 @@ pub fn is_forbidden_request_header(name: &str) -> bool {
         )
 }
 
+/// CORS-safelisted request header (Fetch standard): one the browser sends without a preflight.
+pub fn is_cors_safelisted(name: &str, value: &str) -> bool {
+    if value.len() > 128 {
+        return false;
+    }
+    let unsafe_byte =
+        |b: u8| (b < 0x20 && b != b'\t') || b == 0x7f || b"\"():<>?@[\\]{}".contains(&b);
+    match name.to_ascii_lowercase().as_str() {
+        "accept" => !value.bytes().any(unsafe_byte),
+        "accept-language" | "content-language" => value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b" *,-.;=".contains(&b)),
+        "content-type" => {
+            let essence = value
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            !value.bytes().any(unsafe_byte)
+                && matches!(
+                    essence.as_str(),
+                    "application/x-www-form-urlencoded" | "multipart/form-data" | "text/plain"
+                )
+        }
+        // A single "bytes=N-" or "bytes=N-M" range.
+        "range" => value.strip_prefix("bytes=").is_some_and(|r| {
+            r.split_once('-').is_some_and(|(a, b)| {
+                !a.is_empty()
+                    && a.bytes().all(|c| c.is_ascii_digit())
+                    && b.bytes().all(|c| c.is_ascii_digit())
+                    && (b.is_empty() || a.parse::<u64>().ok() <= b.parse::<u64>().ok())
+            })
+        }),
+        _ => false,
+    }
+}
+
 /// Headers whose value is a comma-separated list (RFC 9110 §5.6.1), so that a value combined by
 /// `Headers` ("a, b") can be split back into separate field lines without changing semantics.
 fn is_list_header(name: &str) -> bool {
@@ -175,6 +213,25 @@ mod tests {
 
     #[test]
     fn forbidden_and_hop_by_hop() {
+        assert!(is_cors_safelisted(
+            "Accept",
+            "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8, */*"
+        ));
+        assert!(!is_cors_safelisted("Accept", "text/html\"x"));
+        assert!(is_cors_safelisted("Accept-Language", "en-US,en;q=0.9"));
+        assert!(!is_cors_safelisted("Accept-Language", "en_US"));
+        assert!(is_cors_safelisted(
+            "Content-Type",
+            "text/plain; charset=utf-8"
+        ));
+        assert!(!is_cors_safelisted("Content-Type", "application/json"));
+        assert!(is_cors_safelisted("Range", "bytes=0-"));
+        assert!(is_cors_safelisted("Range", "bytes=10-20"));
+        assert!(!is_cors_safelisted("Range", "bytes=20-10"));
+        assert!(!is_cors_safelisted("Range", "bytes=0-1,5-6"));
+        assert!(!is_cors_safelisted("npm-session", "abc"));
+        assert!(!is_cors_safelisted("Authorization", "Bearer x"));
+        assert!(!is_cors_safelisted("Accept", &"a".repeat(129)));
         assert!(is_forbidden_request_header("Cookie"));
         assert!(is_forbidden_request_header("Sec-Fetch-Mode"));
         assert!(!is_forbidden_request_header("Authorization"));

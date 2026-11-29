@@ -37,17 +37,23 @@ fn get_str(o: &JsValue, k: &str) -> Option<String> {
     get(o, k).as_string()
 }
 
-fn route(via: &str, cors: &Option<String>) -> Result<Route, JsValue> {
-    Ok(match via {
-        "fetch" => Route::BrowserFetch,
-        "websocket" => Route::BrowserWebSocket,
-        "cors-proxy" => Route::CorsProxy(
+fn route(via: &str, strip: Option<&str>, cors: &Option<String>) -> Result<Route, JsValue> {
+    Ok(match (via, strip) {
+        ("fetch", Some("non-safelisted")) => Route::SimpleFetch,
+        (_, Some(s)) => {
+            return Err(JsValue::from_str(&format!(
+                "route stripHeaders {s:?}: only \"non-safelisted\", with via \"fetch\""
+            )));
+        }
+        ("fetch", None) => Route::BrowserFetch,
+        ("websocket", None) => Route::BrowserWebSocket,
+        ("cors-proxy", None) => Route::CorsProxy(
             cors.clone()
                 .ok_or_else(|| JsValue::from_str("a cors-proxy route needs network.corsProxy"))?,
         ),
-        "relay" => Route::Relay("relay".into()),
-        "deny" => Route::Deny,
-        other => return Err(JsValue::from_str(&format!("unknown route via {other:?}"))),
+        ("relay", None) => Route::Relay("relay".into()),
+        ("deny", None) => Route::Deny,
+        (other, None) => return Err(JsValue::from_str(&format!("unknown route via {other:?}"))),
     })
 }
 
@@ -86,7 +92,7 @@ pub struct NetPod {
 #[wasm_bindgen]
 impl NetPod {
     /// `network`: `{ mode?: "browser" | "none", mtu?, corsProxy?: { url, token? }, relay?: { url,
-    /// token? }, routes?: [{ host?, ports?: [lo, hi], protocol?, via }] }` (see
+    /// token? }, routes?: [{ host?, ports?: [lo, hi], protocol?, via, stripHeaders? }] }` (see
     /// packages/net-worker/README.md). `ca_bundle`: a previously exported CA (PEM, certificate and
     /// key) or empty to generate one. `get_token`: called for relay tokens when `relay.token` is
     /// absent (returns a string or a Promise). `unix_secs`: wall clock (wasm has none).
@@ -157,7 +163,7 @@ impl NetPod {
                     host: get_str(&r, "host").map_or(HostMatch::Any, |h| HostMatch::parse(&h)),
                     ports,
                     protocol: get_str(&r, "protocol").map(|p| protocol(&p)).transpose()?,
-                    route: route(&via, &cors_url)?,
+                    route: route(&via, get_str(&r, "stripHeaders").as_deref(), &cors_url)?,
                 });
             }
         }

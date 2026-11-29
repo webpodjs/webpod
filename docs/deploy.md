@@ -128,16 +128,23 @@ token's `allow` claim narrows what one user may reach.
 await bootPod({
   image: "node",
   network: {
-    corsProxy: { url: "https://edge.example/v1/fetch", token },
+    corsProxy: { url: "https://edge.example", token },          // the client adds /v1/fetch
     relay: { url: "wss://edge.example/v1/connect", getToken: () => fetch("/api/relay-token").then((r) => r.text()) },
     routes: [
-      { host: "registry.npmjs.org", via: "cors-proxy" },          // HTTP(S) without CORS
+      { host: "registry.npmjs.org", via: "fetch", stripHeaders: "non-safelisted" }, // npm, no proxy
+      { host: "*.pypi.org", via: "cors-proxy" },                  // HTTP(S) without CORS headers
       { host: "github.com", protocol: "tls", via: "relay" },      // HTTPS tunnelled end to end (git)
       { host: "8.8.8.8", ports: 53, protocol: "udp", via: "relay" }, // DNS to a chosen server
     ],
   },
 });
 ```
+
+`stripHeaders: "non-safelisted"` sends only CORS-safelisted request headers, so the browser needs
+no preflight. registry.npmjs.org answers simple requests with `Access-Control-Allow-Origin: *` but
+refuses preflights, which npm's own headers (`npm-session`, `npm-command`, ...) would trigger; with
+the option public packages install without a proxy. Every other header is dropped, `Authorization`
+included, so private registries still need the CORS proxy.
 
 With a relay, raw TCP and UDP use it by default (`ssh`, `psql`, `nc`); DNS stays with the pod (fake
 IPs, so HTTP routes keep working) unless a route sends port 53 elsewhere. `mode: "none"` turns the

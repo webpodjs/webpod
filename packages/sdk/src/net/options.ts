@@ -8,6 +8,14 @@ export interface NetworkRoute {
   ports?: number | [number, number];
   protocol?: "http" | "tls" | "websocket" | "tcp" | "udp";
   via: NetworkVia;
+  /**
+   * With `via: "fetch"`: `"non-safelisted"` sends only CORS-safelisted request headers (Accept,
+   * Accept-Language, Content-Language, simple Content-Type and Range values), so GET, HEAD and
+   * simple POST requests need no preflight. For origins that send CORS headers but refuse
+   * preflights, like registry.npmjs.org (npm's `npm-session` and similar headers would trigger
+   * one). Every other header is dropped, `Authorization` too: not for private registries.
+   */
+  stripHeaders?: "non-safelisted";
 }
 
 /** Guest networking (the net Worker's configuration). */
