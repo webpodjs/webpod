@@ -10,6 +10,7 @@ mod blk_server;
 mod chunk;
 mod device;
 mod error;
+pub mod image;
 mod memory;
 
 pub use batch::{Request, Segment, plan, plan_with_block_size};

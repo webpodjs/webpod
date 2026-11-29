@@ -1,11 +1,15 @@
 //! Browser backends. Compiled only for `wasm32`; they need a dedicated worker
 //! (OPFS `createSyncAccessHandle` is worker-only) or any context with IndexedDB.
 
+mod chunk_cache;
+mod fetch;
 mod idb;
 mod js;
 mod lock;
 mod opfs;
 
+pub use chunk_cache::OpfsChunkCache;
+pub use fetch::{HttpRangeFetcher, fetch_bytes};
 pub use idb::IdbBlockDevice;
 pub use lock::VolumeLock;
 pub use opfs::OpfsBlockDevice;
