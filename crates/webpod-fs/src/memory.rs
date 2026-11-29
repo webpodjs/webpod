@@ -1,0 +1,260 @@
+use crate::device::{BlockDevice, Geometry};
+use crate::error::{Error, Result};
+
+/// A RAM-backed block device. Used for tests, scratch disks and as a reference backend.
+#[derive(Debug, Clone)]
+pub struct MemoryBlockDevice {
+    block_size: u32,
+    data: Vec<u8>,
+    read_only: bool,
+}
+
+impl MemoryBlockDevice {
+    /// A zero-filled device of `num_blocks` blocks of `block_size` bytes.
+    ///
+    /// Panics if `block_size` is not a power of two of at least 512.
+    pub fn new(block_size: u32, num_blocks: u64) -> Self {
+        assert!(
+            block_size >= 512 && block_size.is_power_of_two(),
+            "bad block size {block_size}"
+        );
+        let len = usize::try_from(num_blocks * u64::from(block_size)).expect("device too large");
+        Self {
+            block_size,
+            data: vec![0; len],
+            read_only: false,
+        }
+    }
+
+    /// A device holding `data`, which must be a whole number of blocks.
+    pub fn from_bytes(block_size: u32, data: Vec<u8>) -> Result<Self> {
+        assert!(
+            block_size >= 512 && block_size.is_power_of_two(),
+            "bad block size {block_size}"
+        );
+        if data.len() % block_size as usize != 0 {
+            return Err(Error::Misaligned {
+                len: data.len(),
+                block_size,
+            });
+        }
+        Ok(Self {
+            block_size,
+            data,
+            read_only: false,
+        })
+    }
+
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.read_only = read_only;
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.data
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.data
+    }
+
+    fn byte_range(&self, lba: u64, len: usize) -> Result<core::ops::Range<usize>> {
+        self.geometry().check(lba, len)?;
+        let start = (lba * u64::from(self.block_size)) as usize;
+        Ok(start..start + len)
+    }
+}
+
+impl BlockDevice for MemoryBlockDevice {
+    fn geometry(&self) -> Geometry {
+        Geometry {
+            block_size: self.block_size,
+            num_blocks: (self.data.len() / self.block_size as usize) as u64,
+            read_only: self.read_only,
+        }
+    }
+
+    async fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<()> {
+        let r = self.byte_range(lba, buf.len())?;
+        buf.copy_from_slice(&self.data[r]);
+        Ok(())
+    }
+
+    async fn write(&mut self, lba: u64, buf: &[u8]) -> Result<()> {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
+        let r = self.byte_range(lba, buf.len())?;
+        self.data[r].copy_from_slice(buf);
+        Ok(())
+    }
+
+    async fn flush(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    async fn discard(&mut self, lba: u64, blocks: u64) -> Result<()> {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
+        let bs = self.block_size as usize;
+        let len = usize::try_from(blocks).ok().and_then(|b| b.checked_mul(bs));
+        let Some(len) = len else {
+            return Err(Error::OutOfRange {
+                lba,
+                blocks,
+                num_blocks: self.geometry().num_blocks,
+            });
+        };
+        let r = self.byte_range(lba, len)?;
+        self.data[r].fill(0);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Request;
+    use crate::testutil::block_on;
+
+    #[test]
+    fn read_write_roundtrip() {
+        let mut dev = MemoryBlockDevice::new(512, 8);
+        let data: Vec<u8> = (0..1024).map(|i| i as u8).collect();
+        block_on(dev.write(3, &data)).unwrap();
+        let mut buf = vec![0; 1024];
+        block_on(dev.read(3, &mut buf)).unwrap();
+        assert_eq!(buf, data);
+        assert_eq!(&dev.as_bytes()[3 * 512..5 * 512], &data[..]);
+    }
+
+    #[test]
+    fn bounds_and_alignment() {
+        let mut dev = MemoryBlockDevice::new(512, 4);
+        let mut buf = vec![0; 512];
+        assert!(matches!(
+            block_on(dev.read(4, &mut buf)),
+            Err(Error::OutOfRange { .. })
+        ));
+        assert!(matches!(
+            block_on(dev.read(u64::MAX, &mut buf)),
+            Err(Error::OutOfRange { .. })
+        ));
+        assert!(matches!(
+            block_on(dev.write(0, &[0; 100])),
+            Err(Error::Misaligned { .. })
+        ));
+        assert!(matches!(
+            block_on(dev.discard(3, 2)),
+            Err(Error::OutOfRange { .. })
+        ));
+    }
+
+    #[test]
+    fn read_only_rejects_writes() {
+        let mut dev = MemoryBlockDevice::new(512, 4);
+        dev.set_read_only(true);
+        assert_eq!(block_on(dev.write(0, &[1; 512])), Err(Error::ReadOnly));
+        assert_eq!(block_on(dev.discard(0, 1)), Err(Error::ReadOnly));
+        assert!(block_on(dev.read(0, &mut [0; 512])).is_ok());
+    }
+
+    #[test]
+    fn discard_zeroes() {
+        let mut dev = MemoryBlockDevice::from_bytes(512, vec![7; 2048]).unwrap();
+        block_on(dev.discard(1, 2)).unwrap();
+        assert!(dev.as_bytes()[512..1536].iter().all(|&b| b == 0));
+        assert!(dev.as_bytes()[..512].iter().all(|&b| b == 7));
+    }
+
+    #[test]
+    fn submit_merges_and_splits_results() {
+        let mut dev = MemoryBlockDevice::new(512, 16);
+        let mut reqs = vec![
+            Request::Write {
+                lba: 0,
+                data: vec![1; 512],
+            },
+            Request::Write {
+                lba: 1,
+                data: vec![2; 1024],
+            },
+            Request::Flush,
+            Request::Read {
+                lba: 0,
+                buf: vec![0; 512],
+            },
+            Request::Read {
+                lba: 1,
+                buf: vec![0; 512],
+            },
+            Request::Read {
+                lba: 2,
+                buf: vec![0; 512],
+            },
+            Request::Read {
+                lba: 15,
+                buf: vec![0; 1024],
+            },
+            Request::Discard { lba: 2, blocks: 1 },
+            Request::Read {
+                lba: 2,
+                buf: vec![9; 512],
+            },
+        ];
+        let res = block_on(dev.submit(&mut reqs));
+        assert!(res[..6].iter().all(Result::is_ok));
+        assert!(matches!(res[6], Err(Error::OutOfRange { .. })));
+        assert!(res[7..].iter().all(Result::is_ok));
+        let bufs: Vec<_> = reqs
+            .iter()
+            .filter_map(|r| match r {
+                Request::Read { buf, .. } => Some(buf.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bufs[0], vec![1; 512]);
+        assert_eq!(bufs[1], vec![2; 512]);
+        assert_eq!(bufs[2], vec![2; 512]);
+        assert_eq!(bufs[4], vec![0; 512]);
+    }
+
+    #[test]
+    fn failed_merged_segment_isolates_bad_member() {
+        let mut dev = MemoryBlockDevice::new(512, 2);
+        let mut reqs = vec![
+            Request::Write {
+                lba: 1,
+                data: vec![1; 512],
+            },
+            Request::Write {
+                lba: 2,
+                data: vec![1; 512],
+            },
+            Request::Read {
+                lba: 0,
+                buf: vec![9; 512],
+            },
+            Request::Read {
+                lba: 1,
+                buf: vec![9; 512],
+            },
+            Request::Read {
+                lba: 2,
+                buf: vec![9; 512],
+            },
+        ];
+        let res = block_on(dev.submit(&mut reqs));
+        assert!(res[0].is_ok());
+        assert!(matches!(res[1], Err(Error::OutOfRange { .. })));
+        assert!(res[2].is_ok() && res[3].is_ok());
+        assert!(matches!(res[4], Err(Error::OutOfRange { .. })));
+        assert_eq!(
+            reqs[3],
+            Request::Read {
+                lba: 1,
+                buf: vec![1; 512]
+            }
+        );
+    }
+}

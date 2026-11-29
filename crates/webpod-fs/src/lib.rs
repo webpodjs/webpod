@@ -1,1 +1,19 @@
 //! Storage: OPFS / IndexedDB block and file stores, lazy-loaded read-only base images, snapshots.
+//!
+//! The central abstraction is [`BlockDevice`]: an async, block-addressed device that knows
+//! nothing about virtio. Backends (memory, OPFS, IndexedDB, lazy HTTP images, overlays)
+//! implement it; the virtio-blk glue in `webpod-virtio` drives it through [`BlockDevice::submit`],
+//! which coalesces adjacent requests into larger backend operations.
+
+mod batch;
+mod device;
+mod error;
+mod memory;
+
+pub use batch::{Request, Segment, plan, plan_with_block_size};
+pub use device::{BlockDevice, Geometry};
+pub use error::{Error, Result};
+pub use memory::MemoryBlockDevice;
+
+#[cfg(test)]
+pub(crate) mod testutil;
