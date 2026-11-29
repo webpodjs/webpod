@@ -1,0 +1,20 @@
+export type WebPodErrorCode =
+  | "ENOENT"
+  | "EEXIST"
+  | "ENOTDIR"
+  | "EISDIR"
+  | "ENOTEMPTY"
+  | "EINVAL"
+  | "ENGINE_UNAVAILABLE"
+  | "UNSUPPORTED"
+  | "DISPOSED";
+
+export class WebPodError extends Error {
+  readonly code: WebPodErrorCode;
+
+  constructor(code: WebPodErrorCode, message: string) {
+    super(`${code}: ${message}`);
+    this.name = "WebPodError";
+    this.code = code;
+  }
+}

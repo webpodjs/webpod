@@ -1,2 +1,13 @@
 // @webpod/sdk: high-level JS API (Pod.boot / spawn / fs / net).
-export {};
+export { Pod } from "./pod.js";
+export { WebPodError } from "./errors.js";
+export type { WebPodErrorCode } from "./errors.js";
+export { detectFeatures } from "./features.js";
+export type { Features } from "./features.js";
+export { ensureCrossOriginIsolation } from "./coi.js";
+export type { CrossOriginIsolationOptions, CrossOriginIsolationResult } from "./coi.js";
+export { parseSize } from "./units.js";
+export { SIGNAL_NUMBERS } from "./types.js";
+export type * from "./types.js";
+
+export const VERSION = "0.0.0";

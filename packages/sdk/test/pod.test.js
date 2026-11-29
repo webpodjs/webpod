@@ -1,0 +1,118 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { Pod, WebPodError, detectFeatures, parseSize } from "../dist/index.js";
+import { createMemoryBackend } from "../dist/testing/index.js";
+
+const boot = (options = {}) => Pod.boot({ backend: createMemoryBackend(), ...options });
+
+async function text(stream) {
+  return new Response(stream).text();
+}
+
+test("boot without a backend reports ENGINE_UNAVAILABLE", async () => {
+  await assert.rejects(Pod.boot(), (e) => e instanceof WebPodError && e.code === "ENGINE_UNAVAILABLE");
+});
+
+test("boot resolves config and mode", async () => {
+  const pod = await boot({ memory: "1GiB", image: "webpod/node" });
+  assert.deepEqual(pod.config, { image: "webpod/node", memoryBytes: 1024 ** 3, cpus: 1, persist: null, mode: "noiso" });
+  assert.equal(pod.mode, "noiso");
+  await assert.rejects(boot({ cpus: 2 }), (e) => e.code === "UNSUPPORTED");
+  await assert.rejects(boot({ isolation: "require" }), (e) => e.code === "UNSUPPORTED");
+});
+
+test("backend factory receives the config", async () => {
+  let seen;
+  await Pod.boot({ memory: "256MiB", backend: (config) => ((seen = config), createMemoryBackend()) });
+  assert.equal(seen.memoryBytes, 256 * 1024 ** 2);
+});
+
+test("parseSize", () => {
+  assert.equal(parseSize("256MiB"), 268435456);
+  assert.equal(parseSize("1g"), 1073741824);
+  assert.equal(parseSize(4096), 4096);
+  assert.throws(() => parseSize("lots"), WebPodError);
+});
+
+test("spawn: exit code, stdout/stderr separation, env, cwd (RT-013)", async () => {
+  const pod = await boot();
+  await pod.fs.mkdir("/workspace");
+  assert.deepEqual(await pod.exec("echo", ["hi", "there"]), { code: 0, signal: null, stdout: "hi there\n", stderr: "" });
+  assert.equal((await pod.exec("exit", ["3"])).code, 3);
+  const missing = await pod.exec("nope");
+  assert.equal(missing.code, 127);
+  assert.equal(missing.stdout, "");
+  assert.match(missing.stderr, /not found/);
+  assert.match((await pod.exec("env", [], { env: { FOO: "bar" } })).stdout, /^FOO=bar$/m);
+  assert.equal((await pod.exec("pwd", [], { cwd: "/workspace" })).stdout, "/workspace\n");
+});
+
+test("spawn: kill delivers a signal", async () => {
+  const pod = await boot();
+  const p = pod.spawn("sleep", ["100"]);
+  await p.kill("SIGINT");
+  assert.deepEqual(await p.exit, { code: null, signal: "SIGINT" });
+});
+
+test("spawn: piped stdin is not closed early (RT-011)", async () => {
+  const pod = await boot();
+  const size = 10 * 1024 * 1024;
+  const chunk = new Uint8Array(64 * 1024);
+  let sent = 0;
+  const stdin = new ReadableStream({
+    pull(c) {
+      if (sent >= size) return c.close();
+      c.enqueue(chunk);
+      sent += chunk.length;
+    },
+  });
+  const r = await pod.exec("wc", ["-c"], { stdin });
+  assert.equal(r.stdout, "10485760\n");
+});
+
+test("spawn: interactive stdin and pty", async () => {
+  const pod = await boot();
+  const p = pod.spawn("cat", [], { pty: { cols: 100, rows: 30 } });
+  const out = text(p.stdout);
+  const w = p.stdin.getWriter();
+  await w.write(new TextEncoder().encode("abc"));
+  await w.close();
+  await p.resize({ cols: 120, rows: 40 });
+  assert.equal((await p.exit).code, 0);
+  assert.equal(await out, "abc");
+  assert.equal(await text(p.stderr), "");
+});
+
+test("fs round trip", async () => {
+  const pod = await boot();
+  await pod.fs.mkdir("/a/b", { recursive: true });
+  await pod.fs.writeFile("/a/b/f.txt", "hello");
+  assert.equal(await pod.fs.readFile("/a/b/f.txt", "utf8"), "hello");
+  assert.deepEqual(await pod.fs.readFile("/a/b/f.txt"), new TextEncoder().encode("hello"));
+  assert.equal((await pod.fs.stat("/a/b/f.txt")).size, 5);
+  assert.deepEqual(await pod.fs.readdir("/a"), [{ name: "b", type: "dir" }]);
+  assert.equal((await pod.exec("cat", ["b/f.txt"], { cwd: "/a" })).stdout, "hello");
+  await assert.rejects(pod.fs.rm("/a"), (e) => e.code === "ENOTEMPTY");
+  await pod.fs.rm("/a", { recursive: true });
+  await assert.rejects(pod.fs.stat("/a"), (e) => e.code === "ENOENT");
+  await pod.fs.rm("/a", { force: true });
+});
+
+test("dispose releases the backend and blocks further use (RT-022)", async () => {
+  const backend = createMemoryBackend();
+  const pod = await Pod.boot({ backend });
+  const p = pod.spawn("sleep", ["100"]);
+  await pod.dispose();
+  assert.equal(backend.disposed, true);
+  assert.equal((await p.exit).signal, "SIGKILL");
+  assert.throws(() => pod.spawn("true"), (e) => e.code === "DISPOSED");
+  await assert.rejects(pod.fs.stat("/"), (e) => e.code === "DISPOSED");
+  await boot();
+});
+
+test("detectFeatures returns booleans outside a browser", async () => {
+  const f = await detectFeatures();
+  for (const [k, v] of Object.entries(f)) assert.equal(typeof v, "boolean", k);
+  assert.equal(f.sharedArrayBuffer, true);
+  assert.equal(f.wasmThreads, true);
+});
