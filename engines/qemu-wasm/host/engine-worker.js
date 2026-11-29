@@ -7,6 +7,8 @@
 //                     jitMaxModules?: n,  (TB modules kept alive at most, 64..15000; default 15000,
 //                                          Firefox 5000: its ~16k modules per process are shared
 //                                          by every Worker of the page)
+//                     tbRegions?: n,      (TBs compiled together into one region module at most,
+//                                          tb-regions.js; default 16, 0 = one module per TB)
 //                     statsIntervalMs?: n, (post { type: "stats-sample" } and a log line every n ms)
 //                     wasmModule?: WebAssembly.Module,  (compiled engine, e.g. cached by the host)
 //                     tbSize?: n }        (TCG buffer, MiB, default 256; memory = RAM + tbSize + 256 MiB)
@@ -124,9 +126,11 @@ const STATS_FIELDS = [
   ["blkRingFull", "u64", 88], ["p9RingFull", "u64", 96], ["mainLoopPhase", "u32", 104],
   ["pollTimeoutMs", "i32", 108], ["jitMaxModules", "i32", 112], ["jitLiveModules", "u32", 116],
   ["jitFailures", "u32", 120], ["watchdogTicks", "u32", 124], ["pollSleeps", "u64", 128],
-  ["p9Inflight", "u32", 136],
+  ["p9Inflight", "u32", 136], ["regionMax", "i32", 144], ["regionFails", "u32", 148],
+  ["regions", "u64", 152], ["regionTbs", "u64", 160], ["regionGotoTb", "u64", 168],
+  ["regionDirect", "u64", 176],
 ];
-const STATS_SIZE = 144;
+const STATS_SIZE = 184;
 const STATS_WATCHDOG_TICKS = 124;
 
 /**
@@ -219,9 +223,14 @@ async function boot(m) {
     const n = Number(jitMaxModules);
     if (!Number.isInteger(n) || n < 64 || n > 15000) throw new Error(`bad jitMaxModules ${m.jitMaxModules}`);
   }
+  if (m.tbRegions !== undefined) {
+    const n = Number(m.tbRegions);
+    if (!Number.isInteger(n) || n < 0 || n > 64) throw new Error(`bad tbRegions ${m.tbRegions}`);
+  }
   const setEnv = (env) => {
     if (m.jitThreshold !== undefined) env.WEBPOD_JIT_THRESHOLD = String(Number(m.jitThreshold));
     if (jitMaxModules !== undefined) env.WEBPOD_JIT_MAX_MODULES = String(Number(jitMaxModules));
+    if (m.tbRegions !== undefined) env.WEBPOD_TB_REGIONS = String(Number(m.tbRegions));
   };
   if (prepared) {
     // Runtime already up (prepare): set the environment and run main.

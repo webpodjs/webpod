@@ -12,7 +12,8 @@
 // packages/fs-worker, mounted at ./fs-worker/), jit=N (JIT threshold, 2147483647 = TCI only;
 // window.__stats() reads the engine counters), jitmax=N (TB modules kept alive at most,
 // boot.jitMaxModules), statsms=N (engine posts a stats sample every N ms), tb=N (TCG buffer in
-// MiB, boot.tbSize), cmdline=S (appended to the kernel command line, boot.kernelCmdline).
+// MiB, boot.tbSize), cmdline=S (appended to the kernel command line, boot.kernelCmdline),
+// regions=N (TBs per region at most, boot.tbRegions; 0 = one module per TB).
 import "https://unpkg.com/xterm@5.3.0/lib/xterm.js";
 import { RingConsumer, RingProducer, waitForMessage } from "./abi/index.js";
 import { MemoryDisk, serveBlock } from "./blk-mem.js";
@@ -189,6 +190,7 @@ function startEngine({ incoming = false, worker = null } = {}) {
     assets,
     incoming,
     ...(params.has("jit") ? { jitThreshold: Number(params.get("jit")) } : {}),
+    ...(params.has("regions") ? { tbRegions: Number(params.get("regions")) } : {}),
     ...(params.has("jitmax") ? { jitMaxModules: Number(params.get("jitmax")) } : {}),
     ...(params.has("cmdline") ? { kernelCmdline: params.get("cmdline") } : {}),
     ...(params.has("statsms") ? { statsIntervalMs: Number(params.get("statsms")) } : {}),
@@ -387,12 +389,12 @@ window.__restore = async (snap, { worker = null } = {}) => {
   return { engineMs: Math.round(tBoot), fillMs: Math.round(tFill), totalMs: Math.round(performance.now() - t) };
 };
 
-/** Engine statistics of the current engine (src/include/qemu/webpod-stats.h, layout v4). */
+/** Engine statistics of the current engine (src/include/qemu/webpod-stats.h, layout v5). */
 window.__stats = () => {
   const e = window.__engine;
   const c = window.__channels;
   if (!e?.stats || !c) return null;
-  const v = new DataView(c.memory, e.stats.offset, 144);
+  const v = new DataView(c.memory, e.stats.offset, 184);
   const u64 = (o) => Number(v.getBigUint64(o, true));
   return {
     threshold: v.getInt32(8, true), version: v.getUint32(12, true),
@@ -403,7 +405,9 @@ window.__stats = () => {
     mainLoopPhase: v.getUint32(104, true), pollTimeoutMs: v.getInt32(108, true),
     jitMaxModules: v.getInt32(112, true), jitLiveModules: v.getUint32(116, true),
     jitFailures: v.getUint32(120, true), watchdogTicks: v.getUint32(124, true), pollSleeps: u64(128),
-    p9Inflight: v.getUint32(136, true),
+    p9Inflight: v.getUint32(136, true), regionMax: v.getInt32(144, true),
+    regionFails: v.getUint32(148, true), regions: u64(152), regionTbs: u64(160),
+    regionGotoTb: u64(168), regionDirect: u64(176),
   };
 };
 window.__jitStats = window.__stats;
