@@ -72,6 +72,9 @@
         if (withWs) {
           await step("workspace write", () => p.fs.writeFile("/workspace/before.txt", "ws before"));
           result.wsBefore = (await step("exec cat workspace", () => p.exec("cat", ["/workspace/before.txt"]))).stdout;
+          // A process holding the file open across the snapshot (its fid must survive the resume).
+          // Detached from the agent: a Resume ends the processes the previous session started.
+          await step("exec holder", () => p.exec("sh", ["-c", "(exec 3</workspace/before.txt; exec sleep 1000) >/dev/null 2>&1 & echo $! > /tmp/holder.pid"]));
         }
         // State that only lives in RAM: a shell variable in a background process.
         p.spawn("sh", ["-c", "X=ram-only; while :; do sleep 1; done"]);
@@ -90,6 +93,9 @@
         result.ps = (await step("exec ps", () => p.exec("ps", ["-o", "args"]))).stdout;
         if (withWs) {
           result.wsMounts = (await step("exec mounts", () => p.exec("sh", ["-c", "grep ' /workspace ' /proc/mounts"]))).stdout;
+          const held = await step("exec read held fd", () => p.exec("sh", ["-c", "cat /proc/$(cat /tmp/holder.pid)/fd/3"]));
+          result.wsHeld = held.stdout + held.stderr;
+          result.wsRemounted = (result.timeline ?? []).some((e) => e.event.endsWith("remounted"));
           const r = await step("exec cat workspace", () => p.exec("sh", ["-c", "cat /workspace/before.txt && echo guest after > /workspace/after.txt"]));
           result.wsAfter = r.stdout + r.stderr;
           result.wsPage = await step("workspace read", () => p.fs.readFile("/workspace/after.txt", "utf8").catch((e) => e.code));
