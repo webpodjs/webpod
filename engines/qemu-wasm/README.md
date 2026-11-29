@@ -209,11 +209,19 @@ their values across calls as the backend requires. The fiber build keeps them in
 TB code generation is unchanged: the merge rewrites the per-TB modules that tcg/wasm32 already
 emits. All members get an `instance_running[]` entry for the region's function and share a
 reference-counted region slot, so the module leaves the function table with its last entry. A region
-is one module for `jitMaxModules` and `jitLiveModules`; entries are bounded by the table of
-running instances. Direct
+is one module for `jitMaxModules` and `jitLiveModules`; the table of running instances has four
+entries per module allowed, and a region only takes TBs that are already warm (run at least 1/16
+of the JIT threshold). Direct
 branches need no extra checks: an invalidated TB is unchained (`tb_reset_jump` zeroes the jump
 slot, so the `goto_tb` leaves the region), and a region cannot run across a `tb_flush` (it is only
 entered from `tcg_qemu_tb_exec()`, which finds new TBs' export slots empty).
+
+Code that keeps changing (V8's JIT in the guest, e.g. `npm install`) makes the JIT evict modules
+(the oldest half of the table when it is full) and recompile the TBs that are still hot. Regions
+used to make that much worse: `npm install --offline express` took 681 s with regions against 188 s
+without (Chromium, threads build), 716k module instantiations against 116k, because every region
+took entries for cold successors and the table filled 29 times as often. With the larger table and
+warm members only it takes 146 s (18k instantiations), CoreMark unchanged.
 
 Limits: 16 TBs by default (64 at most): regions average about 5 TBs, and larger limits gain little
 (see the sizes below) while each region costs compile time and repeats the code of members that
