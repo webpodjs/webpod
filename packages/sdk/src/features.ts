@@ -114,6 +114,27 @@ function probeOpfs(timeoutMs: number): Promise<OpfsProbe> {
   return opfsResult;
 }
 
+interface DeviceHints {
+  userAgent?: string;
+  maxTouchPoints?: number;
+  /** GB, rounded down (Chromium only). */
+  deviceMemory?: number;
+  userAgentData?: { mobile?: boolean };
+}
+
+/**
+ * Phones, tablets, and devices reporting at most 4 GB of memory: engines get smaller buffers there
+ * (iOS refuses large wasm memories, and every engine commits its memory up front).
+ */
+export function constrainedDevice(nav: DeviceHints | undefined = globalThis.navigator as DeviceHints | undefined): boolean {
+  if (!nav) return false;
+  if (typeof nav.deviceMemory === "number" && nav.deviceMemory <= 4) return true;
+  if (nav.userAgentData?.mobile === true) return true;
+  const ua = nav.userAgent ?? "";
+  // iPadOS reports a desktop Mac user agent; touch support tells them apart.
+  return /iPhone|iPad|iPod|Android|Mobile/.test(ua) || (/Macintosh/.test(ua) && (nav.maxTouchPoints ?? 0) > 1);
+}
+
 /** Reports the browser capabilities WebPod depends on (acceptance case RT-004). */
 export async function detectFeatures(options: { probeTimeoutMs?: number } = {}): Promise<Features> {
   const g = globalThis as typeof globalThis & { crossOriginIsolated?: boolean; isSecureContext?: boolean };

@@ -5,6 +5,7 @@ import { type BlockAttachment, type BootEvent, type EngineWorker, type EngineExi
 import type { FsEphemeral, FsWorkerAttachment, NetPortSink, SnapshotInfo } from "./devices.js";
 import type { FsEvent } from "../types.js";
 import { WebPodError } from "../errors.js";
+import { constrainedDevice } from "../features.js";
 import { createWorkspaceFs } from "../fs/workspace.js";
 import type { NetworkOptions } from "../net/options.js";
 
@@ -55,6 +56,12 @@ export interface EngineOptions {
   onConsole?: (bytes: Uint8Array) => void;
   /** Milliseconds until the engine reports its channels. Default 60000. */
   engineTimeoutMs?: number;
+  /**
+   * TCG translation buffer in MiB. QEMU-Wasm commits it whole (engine memory = RAM + tbSize +
+   * 256 MiB); a boot uses about 80 MB of it. Default 256, 128 on phones, tablets and devices with
+   * at most 4 GB (`navigator.deviceMemory`).
+   */
+  tbSize?: number;
   /** Milliseconds from channels to the agent's hello (guest boot). Default 120000. */
   bootTimeoutMs?: number;
 }
@@ -151,6 +158,7 @@ async function bootEngine(config: PodConfig, options: EngineOptions, fsAttachmen
     loadManifest: options.loadManifest,
     onLog: options.onLog,
     bootTimeoutMs: options.engineTimeoutMs,
+    tbSize: options.tbSize ?? (constrainedDevice() ? 128 : 256),
     pumps: options.pumps,
     createPumpWorker: options.createPumpWorker,
   });
