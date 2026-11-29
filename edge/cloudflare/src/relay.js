@@ -37,7 +37,13 @@ export class RelaySession {
     // Hibernation API: an idle session (no open streams) can be evicted; its auth state lives
     // in the socket attachment.
     this.ctx.acceptWebSocket(server);
-    server.serializeAttachment({ session: crypto.randomUUID().slice(0, 16), claims: null, opened: Date.now() });
+    let placement = null;
+    try {
+      placement = JSON.parse(request.headers.get("X-Webpod-Placement") ?? "null");
+    } catch {
+      // not from our Worker
+    }
+    server.serializeAttachment({ session: crypto.randomUUID().slice(0, 16), claims: null, opened: Date.now(), placement });
     await this.ctx.storage.setAlarm(Date.now() + HELLO_TIMEOUT_MS);
     const headers = offered.includes(SUBPROTOCOL) ? { "Sec-WebSocket-Protocol": SUBPROTOCOL } : {};
     return new Response(null, { status: 101, webSocket: client, headers });
@@ -87,6 +93,7 @@ export class RelaySession {
       ws.serializeAttachment(att);
       const maxStreams = Math.min(this.cfg.maxStreams, att.claims.streams ?? Infinity);
       this.send(ws, { type: T.WELCOME, version: VERSION, window: this.cfg.window, maxStreams, features: 0 });
+      this.audit(att, { proto: "session", result: "welcome", ...(att.placement ?? {}) });
       return;
     }
     const claims = att.claims;
