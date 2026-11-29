@@ -10,6 +10,11 @@
 //! |            | `{t:"body", chunk}`, `{t:"end"}`, `{t:"cancel"}`                           | `{t:"data", chunk}`, `{t:"close"}`, `{t:"abort"}`, `{t:"ack", bytes}` |
 //! | net → page | `{t:"head", status, statusText, headers}`, `{t:"data", chunk}`, `{t:"end"}`, `{t:"error", message}` | `{t:"connected"}`, `{t:"data", chunk}`, `{t:"closed"}`, `{t:"reset"}` |
 //!
+//! WebSocket (preview WebSocket shim): page → net `{t:"ws", port, target, protocols, headers}`,
+//! `{t:"send", text}` or `{t:"send", chunk}`, `{t:"close", code?, reason?}`; net → page
+//! `{t:"open", protocol}`, `{t:"message", text}` or `{t:"message", chunk}`,
+//! `{t:"closed", code, reason}`, `{t:"error", message}`.
+//!
 //! `bodyLength: 0` means no body (send `end` anyway or not at all); `null` means a chunked
 //! upload. For TCP the page grants receive credit with `ack` (initially
 //! [`TCP_INITIAL_CREDIT`] bytes); unread data stays in the guest's TCP window.
@@ -23,8 +28,11 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{MessageEvent, MessagePort};
 
-use crate::inbound::{GuestEvent, GuestRequest, HttpClient, RequestId};
+use crate::inbound::{
+    GuestEvent, GuestRequest, HttpClient, RequestId, WsClient, WsClientEvent, WsConnId, WsRequest,
+};
 use crate::stack::{InboundEvent, InboundId, NetStack};
+use crate::ws::WsMessage;
 
 /// Receive credit a TCP port starts with.
 pub const TCP_INITIAL_CREDIT: usize = 256 * 1024;
@@ -36,8 +44,10 @@ enum Cmd {
     Cancel,
     Connect(u16),
     Data(Vec<u8>),
-    Close,
+    Close(Option<u16>, String),
     Abort,
+    Ws(WsRequest),
+    Send(WsMessage),
     Ack(usize),
     Invalid(String),
 }
@@ -45,6 +55,7 @@ enum Cmd {
 enum Kind {
     Idle,
     Http(RequestId),
+    Ws(WsConnId),
     Tcp {
         conn: InboundId,
         credit: usize,
@@ -72,7 +83,9 @@ pub struct InboundBridge {
     entries: HashMap<u64, Entry>,
     http: HashMap<RequestId, u64>,
     tcp: HashMap<InboundId, u64>,
+    sockets: HashMap<WsConnId, u64>,
     client: HttpClient,
+    ws: WsClient,
     next: u64,
 }
 
@@ -89,7 +102,9 @@ impl InboundBridge {
             entries: HashMap::new(),
             http: HashMap::new(),
             tcp: HashMap::new(),
+            sockets: HashMap::new(),
             client: HttpClient::new(),
+            ws: WsClient::new(),
             next: 0,
         }
     }
@@ -153,6 +168,9 @@ impl InboundBridge {
         for ev in self.client.process(stack, &events) {
             self.http_event(ev);
         }
+        for ev in self.ws.process(stack, &events) {
+            self.ws_event(ev);
+        }
         for ev in events {
             self.tcp_event(stack, ev);
         }
@@ -171,6 +189,19 @@ impl InboundBridge {
                 }
                 entry.kind = Kind::Http(id);
                 self.http.insert(id, key);
+            }
+            (Kind::Idle, Cmd::Ws(req)) => {
+                let id = self.ws.open(stack, req);
+                entry.kind = Kind::Ws(id);
+                self.sockets.insert(id, key);
+            }
+            (Kind::Ws(id), Cmd::Send(m)) => self.ws.send(stack, *id, &m),
+            (Kind::Ws(id), Cmd::Close(code, reason)) => self.ws.close(stack, *id, code, &reason),
+            (Kind::Ws(id), Cmd::Abort | Cmd::Cancel) => {
+                let id = *id;
+                self.ws.abort(stack, id);
+                self.sockets.remove(&id);
+                self.drop_entry(key);
             }
             (Kind::Idle, Cmd::Connect(port)) => {
                 let conn = stack.inbound_connect(port);
@@ -198,7 +229,7 @@ impl InboundBridge {
                 Kind::Tcp {
                     close_after_flush, ..
                 },
-                Cmd::Close,
+                Cmd::Close(..),
             ) => {
                 *close_after_flush = true;
                 flush_tcp(stack, &mut entry.kind);
@@ -273,6 +304,66 @@ impl InboundBridge {
         }
         if done {
             self.http.remove(&id);
+            self.drop_entry(key);
+        }
+    }
+
+    fn ws_event(&mut self, ev: WsClientEvent) {
+        let (id, done) = match &ev {
+            WsClientEvent::Open { id, .. } | WsClientEvent::Message(id, _) => (*id, false),
+            WsClientEvent::Closed { id, .. } | WsClientEvent::Error(id, _) => (*id, true),
+        };
+        let Some(&key) = self.sockets.get(&id) else {
+            return;
+        };
+        let Some(entry) = self.entries.get(&key) else {
+            return;
+        };
+        match ev {
+            WsClientEvent::Open { protocol, .. } => post(
+                &entry.port,
+                &msg(
+                    "open",
+                    &[(
+                        "protocol",
+                        JsValue::from_str(protocol.as_deref().unwrap_or("")),
+                    )],
+                ),
+                None,
+            ),
+            WsClientEvent::Message(_, WsMessage::Text(t)) => post(
+                &entry.port,
+                &msg("message", &[("text", JsValue::from_str(&t))]),
+                None,
+            ),
+            WsClientEvent::Message(_, WsMessage::Binary(b)) => {
+                let chunk = Uint8Array::from(&b[..]);
+                let buffer = chunk.buffer();
+                post(
+                    &entry.port,
+                    &msg("message", &[("chunk", chunk.into())]),
+                    Some(buffer.into()),
+                );
+            }
+            WsClientEvent::Closed { code, reason, .. } => post(
+                &entry.port,
+                &msg(
+                    "closed",
+                    &[
+                        ("code", code.map_or(JsValue::from(1005), JsValue::from)),
+                        ("reason", JsValue::from_str(&reason)),
+                    ],
+                ),
+                None,
+            ),
+            WsClientEvent::Error(_, m) => post(
+                &entry.port,
+                &msg("error", &[("message", JsValue::from_str(&m))]),
+                None,
+            ),
+        }
+        if done {
+            self.sockets.remove(&id);
             self.drop_entry(key);
         }
     }
@@ -450,7 +541,48 @@ fn parse(data: &JsValue) -> Cmd {
             None => Cmd::Invalid("connect: missing port".into()),
         },
         "data" => Cmd::Data(bytes(&field(data, "chunk"))),
-        "close" => Cmd::Close,
+        "close" => Cmd::Close(
+            field(data, "code").as_f64().map(|c| c as u16),
+            field(data, "reason").as_string().unwrap_or_default(),
+        ),
+        "ws" => {
+            let Some(port) = port() else {
+                return Cmd::Invalid("ws: missing port".into());
+            };
+            let strings = |k: &str| -> Vec<String> {
+                let v = field(data, k);
+                if Array::is_array(&v) {
+                    Array::from(&v)
+                        .iter()
+                        .filter_map(|x| x.as_string())
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            };
+            let mut headers = Vec::new();
+            let h = field(data, "headers");
+            if Array::is_array(&h) {
+                for pair in Array::from(&h).iter() {
+                    let pair = Array::from(&pair);
+                    if let (Some(n), Some(v)) = (pair.get(0).as_string(), pair.get(1).as_string()) {
+                        headers.push((n, v));
+                    }
+                }
+            }
+            Cmd::Ws(WsRequest {
+                port,
+                target: field(data, "target")
+                    .as_string()
+                    .unwrap_or_else(|| "/".into()),
+                protocols: strings("protocols"),
+                headers,
+            })
+        }
+        "send" => match field(data, "text").as_string() {
+            Some(t) => Cmd::Send(WsMessage::Text(t)),
+            None => Cmd::Send(WsMessage::Binary(bytes(&field(data, "chunk")))),
+        },
         "abort" => Cmd::Abort,
         "ack" => Cmd::Ack(field(data, "bytes").as_f64().unwrap_or(0.0) as usize),
         other => Cmd::Invalid(format!("unknown message type {other:?}")),

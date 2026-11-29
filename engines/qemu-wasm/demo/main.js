@@ -1,33 +1,30 @@
-// Boots the QEMU-Wasm engine with the webpod guest and attaches its virtio-console to xterm.js.
-// Phase-1 demo: the console uses QEMU's stdio chardev through xterm-pty; the webpod ring chardev
-// (docs/abi.md, channel mode) replaces it in the next step.
-// Query parameters: mem=512M, smp=1 (>1 enables MTTCG), console=serial|virtio.
+// Boots the QEMU-Wasm engine Worker with the webpod guest and attaches its virtio-console to
+// xterm.js through a pair of webpod rings (docs/abi.md, channel mode; docs/host-engine.md).
+// Query parameters: mem=512M, smp=1 (>1 enables MTTCG), agent=1 (add the org.webpod.agent port and
+// count the bytes the guest agent sends; see docs/agent-protocol.md).
 import "https://unpkg.com/xterm@5.3.0/lib/xterm.js";
-import "https://unpkg.com/xterm-pty@0.10.1/index.js";
-import initQemu from "./qemu-system-x86_64.js";
+import { RingConsumer, RingProducer, waitForMessage } from "./abi/index.js";
 
 const params = new URLSearchParams(location.search);
-const memory = params.get("mem") ?? "512M";
-const smp = Number(params.get("smp") ?? "1");
-// "serial" (ttyS0) or "virtio" (virtconsole hvc0). Guest input through QEMU's stdio chardev does
-// not reach virtconsole under emscripten yet; the webpod ring chardev replaces both.
-const consoleKind = params.get("console") ?? "serial";
-
 const status = document.getElementById("status");
 const t0 = performance.now();
-const state = (window.__webpod = { t0, readyMs: null, shellMs: null, error: null });
+const state = (window.__webpod = {
+  t0, channelsMs: null, readyMs: null, shellMs: null, error: null, agentBytes: 0, agentFirstMs: null,
+});
+const withAgent = params.get("agent") === "1";
+const fail = (msg) => {
+  state.error = msg;
+  status.textContent = "failed: " + msg;
+};
 
-const xterm = new Terminal({ convertEol: false, scrollback: 5000 });
+const xterm = new Terminal({ scrollback: 5000 });
 xterm.open(document.getElementById("terminal"));
 window.__term = xterm;
-const { master, slave } = openpty();
-xterm.loadAddon(master);
 
-let tail = "";
 xterm.onWriteParsed(() => {
   if (state.shellMs !== null) return;
   const buf = xterm.buffer.active;
-  tail = "";
+  let tail = "";
   for (let i = Math.max(0, buf.length - 40); i < buf.length; i++) {
     tail += buf.getLine(i)?.translateToString(true) + "\n";
   }
@@ -39,35 +36,78 @@ xterm.onWriteParsed(() => {
   }
 });
 
-const accel = smp > 1 ? "tcg,tb-size=500,thread=multi" : "tcg,tb-size=500";
-const Module = window.Module ?? {};
-Module.pty = slave;
-Module.onExit = (code) => { state.error = "qemu exited with " + code; status.textContent = state.error; };
-Module.onAbort = (what) => { state.error = "qemu aborted: " + what; status.textContent = state.error; };
-Module.mainScriptUrlOrBlob = new URL("./qemu-system-x86_64.js", location.href).href;
-const consoleArgs = consoleKind === "serial"
-  ? ["-serial", "chardev:con0"]
-  : ["-serial", "none", "-device", "virtio-serial-pci", "-device", "virtconsole,chardev=con0"];
-Module.arguments = [
-  "-display", "none", "-vga", "none", "-monitor", "none", "-parallel", "none",
-  "-m", memory, "-accel", accel, "-smp", String(smp),
-  "-L", "/pack/", "-nic", "none",
-  "-chardev", "stdio,id=con0", ...consoleArgs,
-  "-kernel", "/pack/bzImage", "-initrd", "/pack/initramfs.cpio.gz",
-  "-append", `console=${consoleKind === "serial" ? "ttyS0" : "hvc0"} rdinit=/init loglevel=4 mitigations=off`,
-];
+const manifest = await (await fetch("./engine-manifest.json")).json();
+const assets = Object.fromEntries(
+  Object.entries(manifest).map(([k, v]) => [k, new URL(v, location.href).href]),
+);
+const engine = new Worker(new URL("./engine-worker.js", location.href), { type: "module" });
+engine.onerror = (e) => fail(e.message ?? "engine worker error");
+engine.onmessage = ({ data: m }) => {
+  if (m.type === "channels") {
+    state.channelsMs = performance.now() - t0;
+    const con = m.devices.find((d) => d.class === "console");
+    attachConsole(new RingConsumer(m.memory, con.fromEngine), new RingProducer(m.memory, con.toEngine));
+    const agent = m.devices.find((d) => d.class === "agent");
+    if (agent) countAgentBytes(new RingConsumer(m.memory, agent.fromEngine));
+  } else if (m.type === "started") {
+    status.textContent = "booting…";
+  } else if (m.type === "exit") {
+    fail("engine exited with " + m.code);
+  } else if (m.type === "error") {
+    fail(m.message);
+  }
+};
+engine.postMessage({
+  type: "boot",
+  memory: params.get("mem") ?? "512M",
+  cpus: Number(params.get("smp") ?? "1"),
+  devices: [
+    { slot: 0, class: "console", id: "console", capacity: 64 * 1024 },
+    ...(withAgent
+      ? [{ slot: 1, class: "agent", id: "agent", name: "org.webpod.agent", capacity: 64 * 1024 }]
+      : []),
+  ],
+  assets,
+});
+status.textContent = "loading engine…";
 
-status.textContent = "booting…";
-try {
-  await initQemu(Module);
-  state.started = true;
-  const tty = Module.TTY;
-  const oldPoll = tty.stream_ops.poll;
-  tty.stream_ops.poll = function (stream, timeout) {
-    if (!slave.readable) return (slave.readable ? 1 : 0) | (slave.writable ? 4 : 0);
-    return oldPoll.call(stream, timeout);
-  };
-} catch (e) {
-  state.error = String(e);
-  status.textContent = "failed: " + e;
+function attachConsole(fromEngine, toEngine) {
+  const decoder = new TextDecoder();
+  (async () => {
+    for (;;) {
+      const m = fromEngine.peek();
+      if (!m) {
+        await waitForMessage(fromEngine);
+        continue;
+      }
+      // TextDecoder rejects views of shared memory: copy out first.
+      xterm.write(decoder.decode(m.bytes.slice(), { stream: true }));
+      m.release();
+    }
+  })().catch((e) => fail("console: " + e));
+  const encoder = new TextEncoder();
+  let pending = Promise.resolve();
+  xterm.onData((s) => {
+    const bytes = encoder.encode(s);
+    pending = pending.then(async () => {
+      for (let i = 0; i < bytes.length; i += toEngine.maxMessageLen) {
+        await toEngine.pushAsync(bytes.subarray(i, i + toEngine.maxMessageLen));
+      }
+    });
+  });
+}
+
+function countAgentBytes(fromEngine) {
+  (async () => {
+    for (;;) {
+      const m = fromEngine.peek();
+      if (!m) {
+        await waitForMessage(fromEngine);
+        continue;
+      }
+      if (state.agentFirstMs === null) state.agentFirstMs = performance.now() - t0;
+      state.agentBytes += m.bytes.length;
+      m.release();
+    }
+  })().catch((e) => fail("agent: " + e));
 }

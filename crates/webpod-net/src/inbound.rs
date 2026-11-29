@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use crate::headers::{self, is_hop_by_hop};
 use crate::http::{BodyDecoder, Framing};
 use crate::stack::{InboundEvent, InboundId, NetStack};
+use crate::ws::{self, FrameDecoder, WsEvent, WsMessage};
 
 /// Identifies one request made with [`HttpClient`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -331,4 +332,341 @@ fn parse(id: RequestId, r: &mut Req, out: &mut Vec<GuestEvent>) -> Result<(), St
             Phase::Done => return Ok(()),
         }
     }
+}
+
+// ---- WebSocket client (preview WebSocket shim, HMR) ----------------------------------------
+
+/// Identifies one WebSocket opened with [`WsClient`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct WsConnId(pub u64);
+
+/// A WebSocket to a guest port.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WsRequest {
+    pub port: u16,
+    /// Origin-form target (`/path?query`).
+    pub target: String,
+    pub protocols: Vec<String>,
+    /// Extra handshake headers (Origin, Cookie, ...). Host defaults to `localhost:PORT`.
+    pub headers: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WsClientEvent {
+    Open {
+        id: WsConnId,
+        protocol: Option<String>,
+    },
+    Message(WsConnId, WsMessage),
+    /// Closed by either side; `code` is None when the connection ended without a close frame.
+    Closed {
+        id: WsConnId,
+        code: Option<u16>,
+        reason: String,
+    },
+    Error(WsConnId, String),
+}
+
+enum WsPhase {
+    Handshake,
+    Open,
+    Done,
+}
+
+struct WsConn {
+    conn: InboundId,
+    key: String,
+    phase: WsPhase,
+    inbuf: Vec<u8>,
+    pending_out: Vec<u8>,
+    decoder: FrameDecoder,
+    close_sent: bool,
+}
+
+/// WebSocket client for guest services.
+#[derive(Default)]
+pub struct WsClient {
+    conns: HashMap<WsConnId, WsConn>,
+    by_conn: HashMap<InboundId, WsConnId>,
+    next: u64,
+    rng: u64,
+}
+
+impl WsClient {
+    pub fn new() -> Self {
+        let mut seed = [0u8; 8];
+        let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut seed);
+        Self {
+            rng: u64::from_le_bytes(seed) | 1,
+            ..Self::default()
+        }
+    }
+
+    fn random(&mut self) -> u64 {
+        // xorshift64*: masks only need to be unpredictable to the guest, not secret.
+        self.rng ^= self.rng >> 12;
+        self.rng ^= self.rng << 25;
+        self.rng ^= self.rng >> 27;
+        self.rng.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    fn mask(&mut self) -> [u8; 4] {
+        (self.random() as u32).to_le_bytes()
+    }
+
+    pub fn open(&mut self, stack: &mut NetStack, req: WsRequest) -> WsConnId {
+        self.next += 1;
+        let id = WsConnId(self.next);
+        let conn = stack.inbound_connect(req.port);
+        let mut key_bytes = [0u8; 16];
+        key_bytes[..8].copy_from_slice(&self.random().to_le_bytes());
+        key_bytes[8..].copy_from_slice(&self.random().to_le_bytes());
+        let key = ws::base64_encode(&key_bytes);
+        let mut head = format!(
+            "GET {} HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n",
+            req.target
+        );
+        if headers::get(&req.headers, "host").is_none() {
+            head.push_str(&format!("Host: localhost:{}\r\n", req.port));
+        }
+        if !req.protocols.is_empty() {
+            head.push_str(&format!(
+                "Sec-WebSocket-Protocol: {}\r\n",
+                req.protocols.join(", ")
+            ));
+        }
+        for (n, v) in &req.headers {
+            let lower = n.to_ascii_lowercase();
+            if is_hop_by_hop(&lower) || lower.starts_with("sec-websocket-") {
+                continue;
+            }
+            let v: String = v.chars().filter(|c| *c != '\r' && *c != '\n').collect();
+            head.push_str(&format!("{n}: {v}\r\n"));
+        }
+        head.push_str("\r\n");
+        self.by_conn.insert(conn, id);
+        self.conns.insert(
+            id,
+            WsConn {
+                conn,
+                key,
+                phase: WsPhase::Handshake,
+                inbuf: Vec::new(),
+                pending_out: head.into_bytes(),
+                decoder: FrameDecoder::server_frames(),
+                close_sent: false,
+            },
+        );
+        id
+    }
+
+    pub fn send(&mut self, stack: &mut NetStack, id: WsConnId, message: &WsMessage) {
+        let mask = self.mask();
+        let Some(c) = self.conns.get_mut(&id) else {
+            return;
+        };
+        if c.close_sent || matches!(c.phase, WsPhase::Done) {
+            return;
+        }
+        let (op, data) = match message {
+            WsMessage::Text(t) => (0x1, t.as_bytes()),
+            WsMessage::Binary(b) => (0x2, b.as_slice()),
+        };
+        c.pending_out
+            .extend(ws::encode_client_frame(true, op, data, mask));
+        ws_flush(stack, c);
+    }
+
+    /// Start the closing handshake.
+    pub fn close(&mut self, stack: &mut NetStack, id: WsConnId, code: Option<u16>, reason: &str) {
+        let mask = self.mask();
+        let Some(c) = self.conns.get_mut(&id) else {
+            return;
+        };
+        if c.close_sent {
+            return;
+        }
+        c.close_sent = true;
+        if matches!(c.phase, WsPhase::Handshake) {
+            self.abort(stack, id);
+            return;
+        }
+        let mut payload = Vec::new();
+        if let Some(code) = code {
+            payload.extend_from_slice(&code.to_be_bytes());
+            payload.extend_from_slice(&reason.as_bytes()[..reason.len().min(123)]);
+        }
+        c.pending_out
+            .extend(ws::encode_client_frame(true, 0x8, &payload, mask));
+        ws_flush(stack, c);
+    }
+
+    pub fn abort(&mut self, stack: &mut NetStack, id: WsConnId) {
+        if let Some(c) = self.conns.remove(&id) {
+            self.by_conn.remove(&c.conn);
+            stack.inbound_abort(c.conn);
+        }
+    }
+
+    pub fn owns(&self, conn: InboundId) -> bool {
+        self.by_conn.contains_key(&conn)
+    }
+
+    pub fn process(&mut self, stack: &mut NetStack, events: &[InboundEvent]) -> Vec<WsClientEvent> {
+        let mut out = Vec::new();
+        for ev in events {
+            let conn = match *ev {
+                InboundEvent::Connected(c)
+                | InboundEvent::Readable(c)
+                | InboundEvent::Writable(c)
+                | InboundEvent::Closed(c)
+                | InboundEvent::Reset(c) => c,
+            };
+            let Some(&id) = self.by_conn.get(&conn) else {
+                continue;
+            };
+            let pong_mask = self.mask();
+            let Some(c) = self.conns.get_mut(&id) else {
+                continue;
+            };
+            match ev {
+                InboundEvent::Connected(_) | InboundEvent::Writable(_) => ws_flush(stack, c),
+                InboundEvent::Readable(_) => {
+                    loop {
+                        let data = stack.inbound_read(conn, READ_CHUNK);
+                        if data.is_empty() {
+                            break;
+                        }
+                        c.inbuf.extend_from_slice(&data);
+                    }
+                    if let Err(e) = ws_parse(id, c, pong_mask, &mut out) {
+                        out.push(WsClientEvent::Error(id, e));
+                        c.phase = WsPhase::Done;
+                        stack.inbound_abort(conn);
+                    }
+                    ws_flush(stack, c);
+                }
+                InboundEvent::Closed(_) => {
+                    if !matches!(c.phase, WsPhase::Done) {
+                        if matches!(c.phase, WsPhase::Handshake) {
+                            out.push(WsClientEvent::Error(
+                                id,
+                                "guest closed the connection during the WebSocket handshake".into(),
+                            ));
+                        } else {
+                            out.push(WsClientEvent::Closed {
+                                id,
+                                code: None,
+                                reason: String::new(),
+                            });
+                        }
+                    }
+                    c.phase = WsPhase::Done;
+                }
+                InboundEvent::Reset(_) => {
+                    if !matches!(c.phase, WsPhase::Done) {
+                        out.push(WsClientEvent::Error(
+                            id,
+                            if matches!(c.phase, WsPhase::Handshake) {
+                                "connection refused or reset (is the guest listening on this port?)"
+                                    .into()
+                            } else {
+                                "connection reset by the guest".into()
+                            },
+                        ));
+                    }
+                    c.phase = WsPhase::Done;
+                }
+            }
+            if matches!(c.phase, WsPhase::Done) {
+                if !matches!(ev, InboundEvent::Reset(_)) {
+                    ws_flush(stack, c);
+                    stack.inbound_close(conn);
+                }
+                self.conns.remove(&id);
+                self.by_conn.remove(&conn);
+            }
+        }
+        out
+    }
+}
+
+fn ws_flush(stack: &mut NetStack, c: &mut WsConn) {
+    if !c.pending_out.is_empty() {
+        let n = stack.inbound_write(c.conn, &c.pending_out);
+        c.pending_out.drain(..n);
+    }
+}
+
+fn ws_parse(
+    id: WsConnId,
+    c: &mut WsConn,
+    pong_mask: [u8; 4],
+    out: &mut Vec<WsClientEvent>,
+) -> Result<(), String> {
+    if matches!(c.phase, WsPhase::Handshake) {
+        let mut hdrs = [httparse::EMPTY_HEADER; 64];
+        let mut resp = httparse::Response::new(&mut hdrs);
+        let n = match resp.parse(&c.inbuf) {
+            Ok(httparse::Status::Complete(n)) => n,
+            Ok(httparse::Status::Partial) => return Ok(()),
+            Err(e) => return Err(format!("malformed handshake response: {e}")),
+        };
+        let status = resp.code.unwrap_or(0);
+        let headers: Vec<(String, String)> = resp
+            .headers
+            .iter()
+            .map(|h| {
+                (
+                    h.name.to_string(),
+                    String::from_utf8_lossy(h.value).trim().to_string(),
+                )
+            })
+            .collect();
+        if status != 101 {
+            return Err(format!(
+                "WebSocket handshake rejected by the guest: HTTP {status}"
+            ));
+        }
+        if headers::get(&headers, "sec-websocket-accept") != Some(ws::accept_key(&c.key).as_str()) {
+            return Err("WebSocket handshake: bad Sec-WebSocket-Accept".into());
+        }
+        let protocol = headers::get(&headers, "sec-websocket-protocol").map(str::to_string);
+        c.inbuf.drain(..n);
+        c.phase = WsPhase::Open;
+        out.push(WsClientEvent::Open { id, protocol });
+    }
+    if !matches!(c.phase, WsPhase::Open) {
+        return Ok(());
+    }
+    let mut events = Vec::new();
+    let n = c
+        .decoder
+        .decode(&c.inbuf, &mut events)
+        .map_err(|v| format!("WebSocket protocol error from the guest: {}", v.1))?;
+    c.inbuf.drain(..n);
+    for ev in events {
+        match ev {
+            WsEvent::Message(m) => out.push(WsClientEvent::Message(id, m)),
+            WsEvent::Ping(p) => c
+                .pending_out
+                .extend(ws::encode_client_frame(true, 0xA, &p, pong_mask)),
+            WsEvent::Pong => {}
+            WsEvent::Close(code, reason) => {
+                if !c.close_sent {
+                    let mut payload = Vec::new();
+                    if let Some(code) = code {
+                        payload.extend_from_slice(&code.to_be_bytes());
+                    }
+                    c.pending_out
+                        .extend(ws::encode_client_frame(true, 0x8, &payload, pong_mask));
+                    c.close_sent = true;
+                }
+                out.push(WsClientEvent::Closed { id, code, reason });
+                c.phase = WsPhase::Done;
+                break;
+            }
+        }
+    }
+    Ok(())
 }

@@ -8,6 +8,8 @@
 //   the same pod/port by client id or Referer; navigations are redirected back under the prefix.
 // - Location headers pointing at the guest (`/x`, `http://localhost:PORT/x`) are rewritten.
 // - If no page owns the pod (closed or reloaded), a 503 page explains it instead of hanging.
+// - HTML documents get a small shim (<prefix>__shim.js) that routes WebSockets aimed at the
+//   preview origin or localhost (HMR) to the guest through the owning page's net Worker.
 (() => {
   const sw = self as unknown as ServiceWorkerGlobalScope & { __webpodPreview?: boolean };
   if (sw.__webpodPreview) return;
@@ -28,6 +30,84 @@
   const NULL_BODY = new Set([101, 103, 204, 205, 304]);
   const HEAD_TIMEOUT_MS = 120_000;
 
+  // Runs in preview documents: WebSockets to the preview origin or localhost go to the guest.
+  const SHIM = `(() => {
+  const script = document.currentScript;
+  if (!script || window.__webpodShim) return;
+  window.__webpodShim = true;
+  const pod = script.dataset.pod, previewPort = Number(script.dataset.port), base = script.dataset.base;
+  const prefix = base.slice(0, base.length - (pod.length + String(previewPort).length + 1));
+  const Native = window.WebSocket;
+  const local = (h) => h === "localhost" || h === "127.0.0.1" || h === "[::1]";
+  function route(u) {
+    if (u.host === location.host) {
+      const m = /^([^/]+)\\/(\\d+)(\\/.*)?$/.exec(u.pathname.startsWith(prefix) ? u.pathname.slice(prefix.length) : "");
+      if (m && m[1] === pod) return { port: Number(m[2]), target: (m[3] || "/") + u.search };
+      return { port: previewPort, target: u.pathname + u.search };
+    }
+    if (local(u.hostname)) return { port: Number(u.port) || 80, target: u.pathname + u.search };
+    return null;
+  }
+  class PodWebSocket extends EventTarget {
+    constructor(url, protocols, r) {
+      super();
+      this.url = url; this.readyState = 0; this.protocol = ""; this.extensions = "";
+      this.binaryType = "blob"; this.bufferedAmount = 0;
+      this.onopen = this.onmessage = this.onclose = this.onerror = null;
+      const ch = new MessageChannel();
+      this._port = ch.port1;
+      ch.port1.onmessage = (e) => this._on(e.data);
+      const list = protocols === undefined ? [] : [].concat(protocols);
+      ch.port1.postMessage({ t: "ws", port: r.port, target: r.target, protocols: list, headers: [["origin", "http://localhost:" + r.port]] });
+      const sw = navigator.serviceWorker && navigator.serviceWorker.controller;
+      if (sw) sw.postMessage({ type: "webpod-ws", podId: pod }, [ch.port2]);
+      else setTimeout(() => this._on({ t: "error", message: "no service worker controls this preview" }));
+    }
+    _emit(type, init) {
+      const ev = type === "message" ? new MessageEvent("message", init) : type === "close" ? new CloseEvent("close", init) : new Event(type);
+      const h = this["on" + type];
+      if (typeof h === "function") h.call(this, ev);
+      this.dispatchEvent(ev);
+    }
+    _on(m) {
+      if (m.t === "open") { this.readyState = 1; this.protocol = m.protocol || ""; this._emit("open"); }
+      else if (m.t === "message") {
+        let data = m.text;
+        if (data === undefined) data = this.binaryType === "arraybuffer" ? m.chunk : new Blob([m.chunk]);
+        this._emit("message", { data, origin: location.origin });
+      } else if (m.t === "closed" || m.t === "error") {
+        const wasOpen = this.readyState === 1 || this.readyState === 2;
+        this.readyState = 3;
+        this._port.close();
+        if (m.t === "error") this._emit("error");
+        this._emit("close", { code: m.t === "error" ? 1006 : m.code || 1005, reason: m.reason || "", wasClean: m.t !== "error" && wasOpen });
+      }
+    }
+    send(data) {
+      if (this.readyState === 0) throw new DOMException("WebSocket is still connecting", "InvalidStateError");
+      if (this.readyState !== 1) return;
+      if (typeof data === "string") return this._port.postMessage({ t: "send", text: data });
+      if (data instanceof Blob) { data.arrayBuffer().then((b) => this._port.postMessage({ t: "send", chunk: b }, [b])); return; }
+      const bytes = data instanceof ArrayBuffer ? new Uint8Array(data.slice(0)) : new Uint8Array(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength));
+      this._port.postMessage({ t: "send", chunk: bytes.buffer }, [bytes.buffer]);
+    }
+    close(code, reason) {
+      if (this.readyState >= 2) return;
+      this.readyState = 2;
+      this._port.postMessage({ t: "close", code, reason });
+    }
+  }
+  for (const [k, v] of Object.entries({ CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 })) { PodWebSocket[k] = v; PodWebSocket.prototype[k] = v; }
+  function WebSocket(url, protocols) {
+    const u = new URL(String(url).replace(/^http/, "ws"), location.href);
+    const r = (u.protocol === "ws:" || u.protocol === "wss:") && route(u);
+    return r ? new PodWebSocket(u.href, protocols, r) : new Native(url, protocols);
+  }
+  WebSocket.prototype = Native.prototype;
+  Object.assign(WebSocket, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 });
+  window.WebSocket = WebSocket;
+})();`;
+
   /** podId -> id of the window client that owns the pod. */
   const owners = new Map<string, string>();
   /** client id of a preview document -> its base path (<prefix><podId>/<port>). */
@@ -42,6 +122,17 @@
     if (!d || typeof d.podId !== "string" || !source) return;
     if (d.type === "webpod-register") owners.set(d.podId, source.id);
     if (d.type === "webpod-unregister" && owners.get(d.podId) === source.id) owners.delete(d.podId);
+    if (d.type === "webpod-ws" && event.ports[0]) {
+      // A preview document's WebSocket (shim): hand its port to the page that owns the pod.
+      const port = event.ports[0];
+      const podId = d.podId;
+      event.waitUntil(
+        findOwner(podId).then((owner) => {
+          if (owner) owner.postMessage({ type: "webpod-open-port", podId }, [port]);
+          else port.postMessage({ t: "error", message: `pod ${podId} is not running` });
+        }),
+      );
+    }
   });
 
   function baseOf(pathname: string): string | null {
@@ -65,6 +156,11 @@
     const request = event.request;
     const url = new URL(request.url);
     if (url.origin !== sw.location.origin) return;
+    if (url.pathname === prefix() + "__shim.js") {
+      (event as FetchEvent & { webpodHandled?: boolean }).webpodHandled = true;
+      event.respondWith(new Response(SHIM, { headers: { "content-type": "text/javascript", "cross-origin-resource-policy": "same-origin" } }));
+      return;
+    }
     let base = baseOf(url.pathname);
     let target: string;
     if (base) {
@@ -136,6 +232,47 @@
     }
   }
 
+  /** Inserts the WebSocket shim after <head> (or the doctype) of an HTML document. */
+  function injectShim(podId: string, port: string, base: string): TransformStream<Uint8Array, Uint8Array> {
+    const attr = (v: string) => v.replace(/[&"<]/g, (c) => `&#${c.charCodeAt(0)};`);
+    const tag = new TextEncoder().encode(
+      `<script src="${attr(prefix())}__shim.js" data-pod="${attr(podId)}" data-port="${attr(port)}" data-base="${attr(base)}"></script>`,
+    );
+    let head: Uint8Array | null = new Uint8Array(0);
+    const LIMIT = 8192;
+    const flush = (ctl: TransformStreamDefaultController<Uint8Array>, final: boolean) => {
+      if (!head) return;
+      // ASCII view is enough to find tags; offsets are byte offsets.
+      let text = "";
+      for (let i = 0; i < head.length; i++) text += String.fromCharCode(head[i]);
+      const h = /<head(\s[^>]*)?>/i.exec(text);
+      let at = -1;
+      if (h) at = h.index + h[0].length;
+      else if (final || head.length >= LIMIT) {
+        const d = /<!doctype[^>]*>/i.exec(text);
+        at = d ? d.index + d[0].length : 0;
+      }
+      if (at < 0) return;
+      ctl.enqueue(head.slice(0, at));
+      ctl.enqueue(tag);
+      ctl.enqueue(head.slice(at));
+      head = null;
+    };
+    return new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, ctl) {
+        if (!head) return ctl.enqueue(chunk);
+        const merged = new Uint8Array(head.length + chunk.length);
+        merged.set(head);
+        merged.set(chunk, head.length);
+        head = merged;
+        flush(ctl, false);
+      },
+      flush(ctl) {
+        flush(ctl, true);
+      },
+    });
+  }
+
   async function serve(request: Request, base: string, target: string): Promise<Response> {
     const [podId, port] = base.slice(prefix().length).split("/");
     const owner = await findOwner(podId);
@@ -190,7 +327,7 @@
           if (coep !== "none") h.set("cross-origin-embedder-policy", coep);
           if (!h.has("cross-origin-resource-policy")) h.set("cross-origin-resource-policy", "same-origin");
           const nullBody = request.method === "HEAD" || NULL_BODY.has(m.status);
-          const stream = nullBody
+          let stream: ReadableStream<Uint8Array> | null = nullBody
             ? null
             : new ReadableStream<Uint8Array>({
                 start(c) {
@@ -201,6 +338,11 @@
                   finish();
                 },
               });
+          const isDocument = request.mode === "navigate" || request.destination === "document" || request.destination === "iframe";
+          if (stream && isDocument && /^text\/html/i.test(h.get("content-type") ?? "")) {
+            stream = stream.pipeThrough(injectShim(podId, port, base));
+            h.delete("content-length");
+          }
           resolve(new Response(stream, { status: m.status, statusText: m.statusText, headers: h }));
         } else if (m.t === "data") {
           controller?.enqueue(m.chunk instanceof Uint8Array ? m.chunk : new Uint8Array(m.chunk));

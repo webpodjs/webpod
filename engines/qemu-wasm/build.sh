@@ -3,18 +3,29 @@
 #
 #   engines/qemu-wasm/build.sh [OUT_DIR]      (default: engines/qemu-wasm/dist)
 #
-# Requires Docker with BuildKit. Set EXTRA_CA_DIR to a directory of *.crt files to trust inside the
-# build containers (needed behind TLS-intercepting proxies).
+# Requires Docker with BuildKit, and cargo with the x86_64-unknown-linux-musl target for the guest
+# agent (rustup target add x86_64-unknown-linux-musl); without it the guest is built without the
+# agent. Set EXTRA_CA_DIR to a directory of *.crt files to trust inside the build containers
+# (needed behind TLS-intercepting proxies).
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/../.." && pwd)
 out=${1:-$here/dist}
-mkdir -p "$out/guest"
+mkdir -p "$out/guest" "$out/agent"
 ca_ctx=""
 if [ -n "${EXTRA_CA_DIR:-}" ]; then
   ca_ctx="--build-context extra-ca=$EXTRA_CA_DIR"
 fi
+musl=x86_64-unknown-linux-musl
+if command -v cargo >/dev/null 2>&1 && rustup target list --installed 2>/dev/null | grep -qx $musl; then
+  (cd "$repo" && cargo build -p webpod-agent --release --target $musl)
+  cp "$repo/target/$musl/release/webpod-agent" "$out/agent/webpod-agent"
+else
+  echo "build.sh: no cargo/$musl target, building the guest without webpod-agent" >&2
+  rm -f "$out/agent/webpod-agent"
+fi
 # shellcheck disable=SC2086
-docker buildx build $ca_ctx --output "type=local,dest=$out/guest" "$here/guest"
+docker buildx build $ca_ctx --build-context "agent=$out/agent" --output "type=local,dest=$out/guest" "$here/guest"
 # shellcheck disable=SC2086
 docker buildx build $ca_ctx --build-context "guest=$out/guest" --output "type=local,dest=$out" "$here"
 ls -l "$out"

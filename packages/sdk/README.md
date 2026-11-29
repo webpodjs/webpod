@@ -77,7 +77,12 @@ rewritten; requests ask the guest for identity encoding (synthetic responses are
 `Cross-Origin-Embedder-Policy` (`?coep=require-corp|credentialless|none`) so they load inside
 isolated pages. When the page that owns the pod is gone, previews answer 503 `Pod not running`.
 Only one service worker can control a scope: with `coi-sw`, register
-`coi-serviceworker.js?preview` instead of two workers.
+`coi-serviceworker.js?preview` instead of two workers, e.g.
+`navigator.serviceWorker.register("/coi-serviceworker.js?preview&coep=require-corp")`.
+
+WebSockets: HTML documents served through the preview get a small shim (`__webpod/__shim.js`)
+that sends WebSockets aimed at the preview origin (absolute paths such as Vite's HMR endpoint) or
+`localhost:PORT` to the guest; other URLs use the browser's WebSocket.
 
 ## Agent backend
 
