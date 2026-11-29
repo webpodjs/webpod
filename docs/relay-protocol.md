@@ -183,4 +183,5 @@ port, connected address, bytes up/down, duration, result code. Payloads are neve
 | UDP | yes | no (`OPEN` proto 2 → `RST` 10) |
 | DNS | system resolver | DoH (`cloudflare-dns.com`) |
 | inbound (later) | port forwarding | no |
-| scaling | one process | sessions sharded across Durable Objects; WebSocket Hibernation when idle |
+| scaling | one process | one Durable Object per session (`newUniqueId`), so sessions spread over the network; WebSocket Hibernation API (auth state in the socket attachment) lets idle sessions without open streams be evicted |
+| code | `crates/webpod-relay` | `edge/cloudflare` (JavaScript, tested in workerd via Miniflare) |

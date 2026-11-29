@@ -1,0 +1,19 @@
+name = "webpod-edge"
+main = "src/index.js"
+compatibility_date = "2026-08-01"
+
+[[durable_objects.bindings]]
+name = "RELAY"
+class_name = "RelaySession"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RelaySession"]
+
+[vars]
+# Comma-separated page origins allowed to use the CORS proxy ("*" for any).
+ALLOWED_ORIGINS = "*"
+MAX_TOKEN_LIFETIME = "3600"
+DENIED_PORTS = "25"
+# Secrets (wrangler secret put ...): RELAY_SECRET or RELAY_ED25519_PUBLIC_KEY,
+# CORS_SECRET or CORS_ED25519_PUBLIC_KEY. Development only: ALLOW_OPEN=1, ALLOW_PRIVATE=1.

@@ -45,7 +45,7 @@ the browser never follows or hides a redirect and every status is readable:
 ```
 HTTP/1.1 200 OK
 Access-Control-Allow-Origin: <origin or *>
-Access-Control-Expose-Headers: X-Webpod-Status, X-Webpod-Status-Text, X-Webpod-Response-Headers, X-Webpod-Final-Url
+Access-Control-Expose-Headers: X-Webpod-Status, X-Webpod-Status-Text, X-Webpod-Response-Headers, X-Webpod-Final-Url, X-Webpod-Proxy-Error, X-Webpod-Body-Decoded
 X-Webpod-Status: 302
 X-Webpod-Status-Text: Found
 X-Webpod-Response-Headers: [["location","/next"],["set-cookie","a=1; Path=/"],["set-cookie","b=2"],["content-encoding","gzip"],["content-length","443"]]
@@ -63,6 +63,10 @@ X-Webpod-Final-Url: <url after redirects, only with follow>
 - The proxy does **not** set `Content-Encoding` on its own response, so the browser does not
   decode: the guest receives the target's bytes and headers exactly, like through a normal HTTP
   proxy (webpod-net passes such responses with `body_decoded = false`).
+- `X-Webpod-Body-Decoded: 1`: a proxy whose HTTP client always decodes bodies (the Cloudflare
+  Worker: the Workers runtime decodes gzip/br/deflate) says so; the header list still carries the
+  target's `Content-Encoding` / `Content-Length`, and the client must drop them and re-frame the
+  body (webpod-net: `body_decoded = true`). Exposed like the other `X-Webpod-*` headers.
 - The proxy requests the target with the guest's `Accept-Encoding` (from the JSON headers).
 - Bodies are streamed in both directions; the proxy does not buffer whole bodies.
 

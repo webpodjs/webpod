@@ -47,3 +47,17 @@ jobs:
       - run: npm install
       - run: npm run build
       - run: npm test
+
+  edge-cloudflare:
+    # Cloudflare relay + CORS proxy Worker in workerd (Miniflare), edge/cloudflare.
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: edge/cloudflare
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --no-audit --no-fund
+      - run: npm test
