@@ -1,0 +1,88 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>webpod: memory snapshot and warm resume</title>
+<pre id="out"></pre>
+<script type="module">
+  // Memory snapshot route (c): cold boot, change guest state, snapshotMemory; then a fresh engine
+  // resumes from it (RAM filled in place, device state, disks restored, agent taken over, clock
+  // and RNG reseeded). ?pod=<id>&phase=take|resume. Result: window.__podSnapshot.
+  import { Pod, fsWorker } from "/sdk/index.js";
+  const q = new URLSearchParams(location.search);
+  const pod = q.get("pod") ?? "e2e-snap";
+  const phase = q.get("phase") ?? "take";
+  const out = document.getElementById("out");
+  const log = (s) => (out.textContent += s + "\n");
+  // ?noblk=1: the FS Worker only stores the snapshot; the guest stays in its initramfs.
+  const noblk = q.get("noblk") === "1";
+  const fs = async () => {
+    log("fs: creating FS Worker");
+    const a = await makeFs();
+    log("fs: volumes " + JSON.stringify(a.blocks.map((b) => b.serial)));
+    const only = q.get("only"); // e.g. only=webpod-root
+    if (noblk) return { ...a, blocks: [], snapshots: a.snapshots, worker: a.worker, openPort: a.openPort };
+    if (only) return { ...a, blocks: a.blocks.filter((b) => b.serial === only), snapshots: a.snapshots, worker: a.worker, openPort: a.openPort };
+    return a;
+  };
+  const makeFs = () =>
+    fsWorker("/fs-worker/worker.js", {
+      podId: pod,
+      imageUrl: "/images/base/root.erofs",
+      manifestUrl: "/images/base/root.erofs.wpim",
+      dataSize: 256 << 20,
+      workspace: false,
+      ...(phase === "resume" ? { restore: "warm" } : {}),
+    }, { onLog: (l, t) => log(`[fs ${l}] ${t}`) });
+  window.__podSnapshot = (async () => {
+    const t0 = performance.now();
+    const ms = () => Math.round(performance.now() - t0);
+    const result = { phase, timings: {} };
+    try {
+      log("boot: start");
+      const p = await Pod.boot({
+        memory: "512MiB",
+        engine: {
+          manifestUrl: "/engine/engine-manifest.json",
+          fs,
+          snapshot: phase === "resume" ? "warm" : undefined,
+          snapshotFallback: false,
+          onLog: (l, t) => log(`[engine ${l}] ${t}`),
+          onConsole: (b) => {
+            const s = new TextDecoder().decode(b);
+            result.console = ((result.console ?? "") + s).slice(-2000);
+            log("[console] " + JSON.stringify(s));
+          },
+        },
+      });
+      result.timings.ready = ms();
+      result.bootedFrom = p.backend.bootedFrom;
+      result.timeline = p.backend.timeline;
+      if (phase === "take") {
+        await p.fs.writeFile(noblk ? "/tmp/marker.txt" : "/root/marker.txt", "before snapshot");
+        await p.fs.writeFile("/tmp/ram.txt", "tmpfs only");
+        // State that only lives in RAM: a shell variable in a background process.
+        p.spawn("sh", ["-c", "X=ram-only; while :; do sleep 1; done"]);
+        const t1 = performance.now();
+        const info = await p.backend.snapshotMemory("warm", { test: "e2e" });
+        result.timings.snapshot = Math.round(performance.now() - t1);
+        result.info = { name: info.name, meta: info.meta };
+        result.afterSnapshot = (await p.exec("cat", [noblk ? "/tmp/marker.txt" : "/root/marker.txt"])).stdout;
+      } else {
+        result.marker = await p.fs.readFile(noblk ? "/tmp/marker.txt" : "/root/marker.txt", "utf8").catch((e) => e.code);
+        result.ram = await p.fs.readFile("/tmp/ram.txt", "utf8").catch((e) => e.code);
+        result.osRelease = (await p.exec("cat", ["/etc/os-release"])).stdout;
+        result.uptime = (await p.exec("cat", ["/proc/uptime"])).stdout;
+        result.date = (await p.exec("date", ["+%s"])).stdout.trim();
+        result.hostNow = Math.round(Date.now() / 1000);
+        result.ps = (await p.exec("ps", ["-o", "args"])).stdout;
+      }
+      await p.dispose();
+      result.ok = true;
+    } catch (e) {
+      result.timeline = result.timeline ?? window.__lastTimeline;
+      result.ok = false;
+      result.error = `${e?.name ?? "Error"}: ${e?.message ?? e}`;
+    }
+    result.log = out.textContent.slice(-3000);
+    return result;
+  })();
+</script>

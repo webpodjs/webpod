@@ -87,6 +87,29 @@ only the chunks the guest reads, in runs of up to 4 MiB; each chunk is verified 
 cached by hash, so a second boot downloads nothing (FS-010, FS-011) and images that share chunks
 share cache entries.
 
+### Packed images (transport compression)
+
+`webpod-build build` (and `snapshot`, `pack`) also writes `<blob>.wpz`: the blob's distinct
+non-zero chunks, each raw-deflate compressed on its own (stored as is when that saves less than
+1/8), behind an index (format in `crates/webpod-fs/src/image/packed.rs`: per chunk its offset,
+stored length and codec; repeated chunks share one copy). The manifest, the image id and the chunk
+cache are those of the uncompressed image: the FS Worker reads `<blob>.wpz` when it is published
+(`init.packedUrl`, default `<imageUrl>.wpz`; `false` to never), fetching the index with the
+first read and runs of consecutive stored chunks in one range request, inflates the chunks
+(`miniz_oxide`) and `LazyImage` verifies their hashes as before. Without a pack, or with one
+that does not match the manifest, it reads the blob (`stats`: `packed`, `packFallback`,
+`transferredBytes` next to `fetchedBytes`). EROFS itself stays uncompressed: decompression in
+the guest costs CPU on every boot (+2.2-3.0 s for a cold `node -e 1`), the
+transport compression costs it once in the FS Worker, natively fast, before the chunk is cached.
+
+| image | blob (unique chunks) | `.wpz` (deflate level 6) |
+|---|---|---|
+| base | 8.1 MB | 3.5 MB (43%) |
+| python | 54.1 MB | 17.7 MB (33%) |
+| node | 174.7 MB | 60.5 MB (35%), packed in 7.8 s |
+| boot snapshot RAM (base, 256 MiB) | 27.5 MB | 6.3 MB (23%) |
+| boot snapshot data disk | 3.9 MB | 33 KB |
+
 ### Snapshots
 
 `webpod_fs::snapshot`. A pod snapshot is a named set of volume manifests in the pod's

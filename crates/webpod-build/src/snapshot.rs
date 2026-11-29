@@ -1,11 +1,16 @@
 //! `webpod-build snapshot`: a boot snapshot ("booted, agent ready") of an image, made with
-//! native QEMU (docs/design/snapshot.md, route (c) and section 4).
+//! native QEMU for the browser engine (docs/design/snapshot.md, route (c) and section 4).
 //!
-//! RAM sits on a shared file backend (`memory-backend-file,share=on`) and the migration runs
+//! The QEMU command line is the engine's own (`buildArgs` of its `engine-worker.js`, run with
+//! node, for the pod's default device table) with only the backends swapped for native ones:
+//! ring chardevs become unix sockets, ring block devices files, the shared RAM backend a shared
+//! file. Firmware, kernel and initramfs come from the engine's packaged files. The migration runs
 //! with `x-ignore-shared`, so the migration file only holds device and CPU state and the RAM
-//! image is the backing file itself, exactly what the browser engine exposes as a region of its
-//! memory. The result is self-checked by resuming it in a fresh QEMU.
+//! image is the backing file itself, exactly what the engine exposes as a region of its memory.
+//! The result is self-checked by resuming it in a fresh QEMU; the same files resume in the wasm
+//! engine.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::net::UnixStream;
@@ -23,12 +28,15 @@ pub struct SnapshotOptions {
     /// Output of `webpod-build build` (root.erofs + root.erofs.wpim); the snapshot goes to
     /// `<image>/boot/`.
     pub image: PathBuf,
-    /// Engine guest files: `bzImage`, `initramfs.cpio.gz` (from the engine build).
+    /// The engine build (its dist directory: engine-manifest.json, engine-worker.js and the
+    /// packaged guest files).
     pub engine: PathBuf,
     pub qemu: String,
+    pub node: String,
     pub ram_mib: u64,
     pub cpus: u32,
     pub data_mib: u64,
+    /// Kernel arguments appended to the engine's default command line (`kernelCmdline`).
     pub cmdline: String,
     pub chunk_size: u32,
     pub timeout: Duration,
@@ -47,97 +55,307 @@ fn sha256_files(paths: &[&Path]) -> Result<String> {
     Ok(hex(&h.finalize()))
 }
 
+/// The engine build a snapshot is made for.
+struct Engine {
+    dir: PathBuf,
+    manifest: Value,
+    /// The engine's `/pack` files (firmware, option ROMs, kernel, initramfs), extracted.
+    pack: PathBuf,
+}
+
+/// Prints `buildArgs(boot).args` of the engine module given as argv[1].
+const ARGS_JS: &str = r#"import { pathToFileURL } from "node:url";
+globalThis.self ??= { postMessage() {} };
+const { buildArgs } = await import(pathToFileURL(process.argv[1]).href);
+process.stdout.write(JSON.stringify(buildArgs(JSON.parse(process.argv[2])).args));"#;
+
+impl Engine {
+    fn open(dir: &Path, work: &Path) -> Result<Self> {
+        let path = dir.join("engine-manifest.json");
+        let manifest: Value = serde_json::from_slice(
+            &fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?,
+        )
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+        let file = |k: &str, def: &str| dir.join(manifest[k].as_str().unwrap_or(def));
+        let pack = work.join("pack");
+        extract_pack(
+            &file("dataLoader", "webpod-guest-load.js"),
+            &file("data", "webpod-guest.data"),
+            &pack,
+        )?;
+        Ok(Engine {
+            dir: dir.to_path_buf(),
+            manifest,
+            pack,
+        })
+    }
+
+    /// `<engine>@<build>`: the manifest's `build` id, else a hash of the wasm module.
+    fn id(&self) -> Result<String> {
+        let name = self.manifest["engine"].as_str().unwrap_or("qemu-wasm");
+        let build = match self.manifest["build"].as_str() {
+            Some(b) => b.to_string(),
+            None => {
+                let wasm = self.manifest["wasm"]
+                    .as_str()
+                    .unwrap_or("qemu-system-x86_64.wasm");
+                format!("sha256:{}", &sha256_files(&[&self.dir.join(wasm)])?[..16])
+            }
+        };
+        Ok(format!("{name}@{build}"))
+    }
+
+    /// sha256 of bzImage followed by initramfs.cpio.gz (the manifest's `kernel` when given).
+    fn kernel(&self) -> Result<String> {
+        match self.manifest["kernel"].as_str() {
+            Some(k) => Ok(k.to_string()),
+            None => sha256_files(&[
+                &self.pack.join("bzImage"),
+                &self.pack.join("initramfs.cpio.gz"),
+            ]),
+        }
+    }
+
+    /// The engine's QEMU arguments for `boot` (a host `boot` message).
+    fn args(&self, node: &str, boot: &Value) -> Result<Vec<String>> {
+        let module = ["engine-args.js", "engine-worker.js"]
+            .map(|f| self.dir.join(f))
+            .into_iter()
+            .find(|p| p.exists())
+            .ok_or("engine: no engine-args.js or engine-worker.js")?;
+        let out = Command::new(node)
+            .args(["--input-type=module", "-e", ARGS_JS])
+            .arg(&module)
+            .arg(boot.to_string())
+            .output()
+            .map_err(|e| format!("{node}: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "engine buildArgs: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        serde_json::from_slice(&out.stdout).map_err(|e| format!("engine buildArgs: {e}"))
+    }
+}
+
+/// Extracts the `/pack/` files of an emscripten file-packager bundle (`data` + its loader's
+/// `"files": [{ filename, start, end }]` table) into `out`.
+fn extract_pack(loader: &Path, data: &Path, out: &Path) -> Result<()> {
+    let js = fs::read_to_string(loader).map_err(|e| format!("{}: {e}", loader.display()))?;
+    let table = js
+        .find("\"files\"")
+        .and_then(|i| {
+            let start = i + js[i..].find('[')?;
+            Some(&js[start..=start + js[start..].find(']')?])
+        })
+        .ok_or_else(|| format!("{}: no file table", loader.display()))?;
+    let files: Vec<Value> = serde_json::from_str(table).map_err(|e| e.to_string())?;
+    let blob = fs::read(data).map_err(|e| format!("{}: {e}", data.display()))?;
+    fs::create_dir_all(out).map_err(|e| e.to_string())?;
+    for f in files {
+        let name = f["filename"].as_str().unwrap_or_default();
+        let (Some(rel), Some(start), Some(end)) = (
+            name.strip_prefix("/pack/"),
+            f["start"].as_u64(),
+            f["end"].as_u64(),
+        ) else {
+            continue;
+        };
+        if rel.is_empty() || rel.contains('/') || rel.starts_with('.') {
+            return Err(format!("engine pack: bad file name {name}"));
+        }
+        let bytes = blob
+            .get(start as usize..end as usize)
+            .ok_or_else(|| format!("engine pack: {name} out of range"))?;
+        fs::write(out.join(rel), bytes).map_err(|e| e.to_string())?;
+    }
+    for f in ["bzImage", "initramfs.cpio.gz"] {
+        if !out.join(f).exists() {
+            return Err(format!("engine pack: no {f}"));
+        }
+    }
+    Ok(())
+}
+
+/// The pod's default devices (what PodHost asks for with the FS Worker's volumes) plus QMP.
+fn device_table(root_size: u64, data_size: u64) -> Value {
+    json!([
+        { "slot": 0, "class": "console", "id": "console0", "capacity": 65536 },
+        { "slot": 1, "class": "agent", "id": "agent0", "name": "org.webpod.agent", "capacity": 65536 },
+        { "slot": 2, "class": "blk", "id": "blk0", "serial": "webpod-root", "sizeBytes": root_size,
+          "readOnly": true, "blockSize": 4096, "capacity": 1 << 20 },
+        { "slot": 3, "class": "blk", "id": "blk1", "serial": "webpod-data", "sizeBytes": data_size,
+          "readOnly": false, "blockSize": 4096, "capacity": 1 << 20 },
+        { "slot": 4, "class": "9p", "id": "webpod-ws", "msize": 65536, "capacity": 4 << 20 },
+        { "slot": 5, "class": "qmp", "id": "qmp0", "capacity": 65536 },
+    ])
+}
+
+/// The guest-visible device layout the binding's `devices` hashes: one line per device in
+/// table order, without sizes, ring capacities or the QMP monitor (PodHost computes the same).
+fn device_layout(table: &Value) -> String {
+    let empty = Vec::new();
+    let mut lines = Vec::new();
+    for d in table.as_array().unwrap_or(&empty) {
+        let s = |k: &str| d[k].as_str().unwrap_or_default().to_string();
+        match d["class"].as_str().unwrap_or_default() {
+            "console" => lines.push("console".to_string()),
+            "agent" => lines.push(format!("agent name={}", s("name"))),
+            "blk" => lines.push(format!(
+                "blk serial={} ro={} bs={}",
+                s("serial"),
+                u8::from(d["readOnly"].as_bool() == Some(true)),
+                d["blockSize"].as_u64().unwrap_or(4096)
+            )),
+            "9p" => lines.push(format!("9p tag={}", s("id"))),
+            "net" => lines.push(format!(
+                "net mac={} mtu={}",
+                s("mac"),
+                d["mtu"].as_u64().unwrap_or(65520)
+            )),
+            _ => {}
+        }
+    }
+    lines.join("\n")
+}
+
+/// QEMU option values escape commas by doubling them.
+fn opt_path(p: &Path) -> String {
+    p.display().to_string().replace(',', ",,")
+}
+
+/// Files and sockets of one native run.
+struct Run<'a> {
+    ram: &'a Path,
+    root: &'a Path,
+    data: &'a Path,
+    pack: &'a Path,
+    sockets: &'a Path,
+}
+
+/// The engine's arguments with native backends; also returns the socket of each chardev device
+/// class (console, agent, qmp).
+fn native_args(
+    wasm: &[String],
+    table: &Value,
+    run: &Run,
+) -> Result<(Vec<String>, BTreeMap<String, PathBuf>)> {
+    let empty = Vec::new();
+    let devices = table.as_array().unwrap_or(&empty);
+    let by_channel = |id: &str| {
+        devices
+            .iter()
+            .find(|d| d["slot"].as_u64().map(|s| format!("wp{s}")).as_deref() == Some(id))
+    };
+    let mut out = Vec::new();
+    let mut sockets = BTreeMap::new();
+    let mut it = wasm.iter();
+    while let Some(flag) = it.next() {
+        if matches!(flag.as_str(), "-nodefaults" | "-no-user-config" | "-S") {
+            out.push(flag.clone());
+            continue;
+        }
+        let v = it
+            .next()
+            .ok_or_else(|| format!("engine args: {flag} without a value"))?;
+        let native = match flag.as_str() {
+            "-object" if v.starts_with("memory-backend-ram,") => {
+                if !v.split(',').any(|o| o == "share=on") {
+                    return Err("engine RAM backend is not shared (share=on)".into());
+                }
+                format!(
+                    "memory-backend-file,{},mem-path={}",
+                    &v["memory-backend-ram,".len()..],
+                    opt_path(run.ram)
+                )
+            }
+            "-L" => format!("{}/", run.pack.display()),
+            "-kernel" | "-initrd" => match v.strip_prefix("/pack/") {
+                Some(f) => run.pack.join(f).display().to_string(),
+                None => return Err(format!("engine args: {flag} {v} is not in /pack")),
+            },
+            "-chardev" if v.starts_with("webpod,") => {
+                let id = v
+                    .split(',')
+                    .find_map(|o| o.strip_prefix("id="))
+                    .ok_or_else(|| format!("engine args: chardev without id: {v}"))?;
+                let class = by_channel(id)
+                    .and_then(|d| d["class"].as_str())
+                    .ok_or_else(|| format!("engine args: chardev {id} is no device"))?;
+                let sock = run.sockets.join(format!("{id}.sock"));
+                sockets.insert(class.to_string(), sock.clone());
+                format!("socket,id={id},path={},server=on,wait=off", opt_path(&sock))
+            }
+            "-drive" if v.contains("file.driver=webpod") => {
+                let channel = v
+                    .split(',')
+                    .find_map(|o| o.strip_prefix("file.channel="))
+                    .ok_or_else(|| format!("engine args: drive without channel: {v}"))?;
+                let file = match by_channel(channel).and_then(|d| d["serial"].as_str()) {
+                    Some("webpod-root") => run.root,
+                    Some("webpod-data") => run.data,
+                    s => return Err(format!("engine args: drive {channel}: serial {s:?}")),
+                };
+                let mut opts: Vec<String> = v
+                    .split(',')
+                    .filter(|o| !o.starts_with("file."))
+                    .map(str::to_string)
+                    .collect();
+                opts.push("file.driver=file".into());
+                opts.push(format!("file.filename={}", opt_path(file)));
+                opts.join(",")
+            }
+            "-netdev" | "-fsdev" | "-virtfs" if v.starts_with("webpod") => {
+                return Err(format!(
+                    "engine args: {flag} {v}: no native backend for this device class yet"
+                ));
+            }
+            _ => v.clone(),
+        };
+        out.push(flag.clone());
+        out.push(native);
+    }
+    for class in ["console", "agent", "qmp"] {
+        if !sockets.contains_key(class) {
+            return Err(format!("engine args: no {class} chardev"));
+        }
+    }
+    Ok((out, sockets))
+}
+
 struct Machine<'a> {
     o: &'a SnapshotOptions,
+    engine: &'a Engine,
+    table: Value,
+    wasm_args: Vec<String>,
     work: PathBuf,
 }
 
 impl Machine<'_> {
-    /// Device arguments; their text is part of the binding (`devices`).
-    fn devices(&self, data: &Path) -> Vec<String> {
+    fn start(
+        &self,
+        ram_file: &Path,
+        data: &Path,
+        incoming: bool,
+    ) -> Result<(Child, BTreeMap<String, PathBuf>)> {
         let root = self.o.image.join("root.erofs");
-        vec![
-            "-drive".into(),
-            format!(
-                "file={},if=none,id=root,format=raw,readonly=on",
-                root.display()
-            ),
-            "-device".into(),
-            "virtio-blk-pci,drive=root,serial=webpod-root".into(),
-            "-drive".into(),
-            format!("file={},if=none,id=data,format=raw", data.display()),
-            "-device".into(),
-            "virtio-blk-pci,drive=data,serial=webpod-data".into(),
-            "-device".into(),
-            "virtio-serial-pci".into(),
-            "-chardev".into(),
-            format!(
-                "socket,id=con,path={},server=on,wait=off",
-                self.sock("con").display()
-            ),
-            "-device".into(),
-            "virtconsole,chardev=con".into(),
-            "-chardev".into(),
-            format!(
-                "socket,id=agent,path={},server=on,wait=off",
-                self.sock("agent").display()
-            ),
-            "-device".into(),
-            "virtserialport,chardev=agent,name=org.webpod.agent".into(),
-        ]
-    }
-
-    /// The device layout without host paths, for the binding hash.
-    fn device_layout() -> &'static str {
-        "virtio-blk-pci serial=webpod-root ro; virtio-blk-pci serial=webpod-data; virtio-serial-pci: \
-         virtconsole, virtserialport name=org.webpod.agent"
-    }
-
-    fn sock(&self, name: &str) -> PathBuf {
-        self.work.join(format!("{name}.sock"))
-    }
-
-    fn start(&self, ram_file: &Path, data: &Path, incoming: bool) -> Result<Child> {
-        for s in ["con", "agent", "qmp"] {
-            let _ = fs::remove_file(self.sock(s));
+        let (args, sockets) = native_args(
+            &self.wasm_args,
+            &self.table,
+            &Run {
+                ram: ram_file,
+                root: &root,
+                data,
+                pack: &self.engine.pack,
+                sockets: &self.work,
+            },
+        )?;
+        for s in sockets.values() {
+            let _ = fs::remove_file(s);
         }
-        let o = self.o;
-        let mut cmd = Command::new(&o.qemu);
-        cmd.args([
-            "-M",
-            "pc",
-            "-accel",
-            "tcg",
-            "-cpu",
-            "qemu64",
-            "-nodefaults",
-            "-display",
-            "none",
-        ])
-        .args([
-            "-smp",
-            &o.cpus.to_string(),
-            "-m",
-            &format!("{}M", o.ram_mib),
-        ])
-        .arg("-object")
-        .arg(format!(
-            "memory-backend-file,id=ram0,size={}M,mem-path={},share=on",
-            o.ram_mib,
-            ram_file.display()
-        ))
-        .args(["-machine", "memory-backend=ram0"])
-        .arg("-kernel")
-        .arg(o.engine.join("bzImage"))
-        .arg("-initrd")
-        .arg(o.engine.join("initramfs.cpio.gz"))
-        .args(["-append", &o.cmdline])
-        .args(self.devices(data))
-        .arg("-qmp")
-        .arg(format!(
-            "unix:{},server=on,wait=off",
-            self.sock("qmp").display()
-        ));
+        let mut cmd = Command::new(&self.o.qemu);
+        cmd.args(&args);
         if incoming {
             cmd.args(["-incoming", "defer"]);
         }
@@ -152,18 +370,15 @@ impl Machine<'_> {
                 .map_err(|e| e.to_string())?,
             )
             .spawn()
-            .map_err(|e| format!("{}: {e}", o.qemu))?;
+            .map_err(|e| format!("{}: {e}", self.o.qemu))?;
         let t = Instant::now();
-        while !["con", "agent", "qmp"]
-            .iter()
-            .all(|s| self.sock(s).exists())
-        {
+        while !sockets.values().all(|s| s.exists()) {
             if t.elapsed() > Duration::from_secs(10) {
                 return Err("QEMU did not create its sockets".into());
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        Ok(child)
+        Ok((child, sockets))
     }
 }
 
@@ -330,8 +545,30 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
     let work = std::env::temp_dir().join(format!("webpod-snapshot-{}", std::process::id()));
     let _ = fs::remove_dir_all(&work);
     fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+    let engine = Engine::open(&o.engine, &work)?;
+    let root = o.image.join("root.erofs");
+    let root_size = fs::metadata(&root)
+        .map_err(|e| format!("{}: {e}", root.display()))?
+        .len();
+    let table = device_table(root_size, o.data_mib << 20);
+    let boot_msg = json!({
+        "memory": format!("{}M", o.ram_mib),
+        "cpus": o.cpus,
+        "kernelCmdline": o.cmdline,
+        "devices": table,
+    });
+    let wasm_args = engine.args(&o.node, &boot_msg)?;
+    let cmdline = wasm_args
+        .iter()
+        .position(|a| a == "-append")
+        .and_then(|i| wasm_args.get(i + 1))
+        .cloned()
+        .unwrap_or_default();
     let m = Machine {
         o,
+        engine: &engine,
+        table: table.clone(),
+        wasm_args: wasm_args.clone(),
         work: work.clone(),
     };
     let shm = if Path::new("/dev/shm").is_dir() {
@@ -347,15 +584,15 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
         .map_err(|e| format!("{}: {e}", data.display()))?;
 
     let t0 = Instant::now();
-    let mut qa = m.start(&ram_a, &data, false)?;
+    let (mut qa, socks) = m.start(&ram_a, &data, false)?;
     let result = (|| -> Result<Value> {
-        let ready = wait_agent(&m.sock("agent"), o.timeout)?;
-        let mut con = Console::connect(&m.sock("con"))?;
+        let ready = wait_agent(&socks["agent"], o.timeout)?;
+        let mut con = Console::connect(&socks["console"])?;
         con.run(
             "sync; echo 3 > /proc/sys/vm/drop_caches",
             Duration::from_secs(30),
         )?;
-        let mut qmp = Qmp::connect(&m.sock("qmp"))?;
+        let mut qmp = Qmp::connect(&socks["qmp"])?;
         qmp.cmd("stop", json!({}))?;
         qmp.cmd(
             "migrate-set-capabilities",
@@ -381,6 +618,9 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
             json!({ "agentReadyMs": ready.as_millis() as u64, "bootMs": t0.elapsed().as_millis() as u64 }),
         )
     })();
+    if result.is_err() {
+        let _ = qa.kill();
+    }
     let _ = qa.wait();
     let timing = result?;
     let ram = boot.join("ram.img");
@@ -392,9 +632,9 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
     sparse_copy(&ram, &ram_b)?;
     let data_check = work.join("data-check.img");
     sparse_copy(&data, &data_check)?;
-    let mut qb = m.start(&ram_b, &data_check, true)?;
+    let (mut qb, socks) = m.start(&ram_b, &data_check, true)?;
     let check = (|| -> Result<u64> {
-        let mut qmp = Qmp::connect(&m.sock("qmp"))?;
+        let mut qmp = Qmp::connect(&socks["qmp"])?;
         qmp.cmd(
             "migrate-set-capabilities",
             json!({ "capabilities": [{ "capability": "x-ignore-shared", "state": true }] }),
@@ -411,7 +651,7 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
             Duration::from_secs(30),
         )?;
         qmp.cmd("cont", json!({}))?;
-        let mut con = Console::connect(&m.sock("con"))?;
+        let mut con = Console::connect(&socks["console"])?;
         let out = con.run(
             "cat /etc/webpod/image.json >/dev/null && mount | grep -c ' on / type overlay'",
             Duration::from_secs(30),
@@ -429,24 +669,30 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
 
     let ram_m = crate::build::write_manifest(&ram, o.chunk_size)?;
     let data_m = crate::build::write_manifest(&data, o.chunk_size)?;
+    let ram_z = crate::build::write_pack(&ram, &ram_m)?;
+    let data_z = crate::build::write_pack(&data, &data_m)?;
     let root_m =
         Manifest::decode(&fs::read(o.image.join("root.erofs.wpim")).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
     let dev_bytes = fs::read(boot.join("devstate.bin")).map_err(|e| e.to_string())?;
+    let layout = device_layout(&table);
     let header = json!({
         "kind": "boot",
         "binding": {
-            "engine": format!("native:{}", qemu_version(&o.qemu)),
+            "engine": engine.id()?,
             "machine": "pc,tcg,qemu64",
             "cpus": o.cpus.to_string(),
             "ram": (o.ram_mib << 20).to_string(),
-            "devices": hex(&Sha256::digest(Machine::device_layout())),
-            "kernel": sha256_files(&[&o.engine.join("bzImage"), &o.engine.join("initramfs.cpio.gz")])?,
-            "cmdline": o.cmdline.replace(' ', "+"),
+            "devices": hex(&Sha256::digest(&layout)),
+            "kernel": engine.kernel()?,
+            "cmdline": cmdline.replace(' ', "+"),
             "image": root_m.id(),
         },
-        "ram": { "file": "ram.img", "manifest": ram_m.id(), "size": ram_m.image_size(), "nonZeroBytes": nonzero, "uniqueBytes": ram_m.unique_bytes() },
-        "data": { "file": "data.img", "manifest": data_m.id(), "size": data_m.image_size(), "uniqueBytes": data_m.unique_bytes() },
+        "boot": boot_msg,
+        "layout": layout,
+        "native": qemu_version(&o.qemu),
+        "ram": { "file": "ram.img", "manifest": ram_m.id(), "size": ram_m.image_size(), "nonZeroBytes": nonzero, "uniqueBytes": ram_m.unique_bytes(), "packed": "ram.img.wpz", "packedBytes": ram_z },
+        "data": { "file": "data.img", "manifest": data_m.id(), "size": data_m.image_size(), "uniqueBytes": data_m.unique_bytes(), "packed": "data.img.wpz", "packedBytes": data_z },
         "devstate": { "file": "devstate.bin", "sha256": hex(&Sha256::digest(&dev_bytes)), "size": dev_bytes.len() },
         "timing": { "agentReadyMs": timing["agentReadyMs"], "bootMs": timing["bootMs"], "nativeResumeCheckMs": resume_ms },
     });
@@ -457,4 +703,156 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
     .map_err(|e| e.to_string())?;
     let _ = fs::remove_dir_all(&work);
     Ok(header)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wasm_args() -> Vec<String> {
+        // engine-worker.js buildArgs (41bb831) for device_table(8138752, 64 MiB).
+        [
+            "-display", "none", "-nodefaults", "-no-user-config",
+            "-object", "memory-backend-ram,id=webpod.ram,size=256M,share=on",
+            "-machine", "pc,memory-backend=webpod.ram", "-m", "256M", "-L", "/pack/",
+            "-device", "virtio-rng-pci", "-kernel", "/pack/bzImage", "-initrd", "/pack/initramfs.cpio.gz",
+            "-append", "console=hvc0 rdinit=/init init_on_free=1",
+            "-device", "virtio-serial-pci",
+            "-chardev", "webpod,id=wp0,size=65536", "-device", "virtconsole,chardev=wp0",
+            "-chardev", "webpod,id=wp1,size=65536", "-device", "virtserialport,chardev=wp1,name=org.webpod.agent",
+            "-drive", "if=none,id=dwp2,format=raw,file.driver=webpod,file.channel=wp2,file.size=8138752,file.ring-size=1048576,readonly=on",
+            "-device", "virtio-blk-pci,drive=dwp2,serial=webpod-root",
+            "-drive", "if=none,id=dwp3,format=raw,file.driver=webpod,file.channel=wp3,file.size=67108864,file.ring-size=1048576,readonly=off,discard=unmap",
+            "-device", "virtio-blk-pci,drive=dwp3,serial=webpod-data",
+            "-chardev", "webpod,id=wp5,size=65536", "-mon", "chardev=wp5,mode=control",
+        ]
+        .map(String::from)
+        .to_vec()
+    }
+
+    #[test]
+    fn engine_args_get_native_backends_in_the_same_order() {
+        let table = device_table(8138752, 64 << 20);
+        let run = Run {
+            ram: Path::new("/shm/ram"),
+            root: Path::new("/img/root.erofs"),
+            data: Path::new("/b,oot/data.img"),
+            pack: Path::new("/w/pack"),
+            sockets: Path::new("/w"),
+        };
+        let (args, socks) = native_args(&wasm_args(), &table, &run).unwrap();
+        let want = [
+            "-display",
+            "none",
+            "-nodefaults",
+            "-no-user-config",
+            "-object",
+            "memory-backend-file,id=webpod.ram,size=256M,share=on,mem-path=/shm/ram",
+            "-machine",
+            "pc,memory-backend=webpod.ram",
+            "-m",
+            "256M",
+            "-L",
+            "/w/pack/",
+            "-device",
+            "virtio-rng-pci",
+            "-kernel",
+            "/w/pack/bzImage",
+            "-initrd",
+            "/w/pack/initramfs.cpio.gz",
+            "-append",
+            "console=hvc0 rdinit=/init init_on_free=1",
+            "-device",
+            "virtio-serial-pci",
+            "-chardev",
+            "socket,id=wp0,path=/w/wp0.sock,server=on,wait=off",
+            "-device",
+            "virtconsole,chardev=wp0",
+            "-chardev",
+            "socket,id=wp1,path=/w/wp1.sock,server=on,wait=off",
+            "-device",
+            "virtserialport,chardev=wp1,name=org.webpod.agent",
+            "-drive",
+            "if=none,id=dwp2,format=raw,readonly=on,file.driver=file,file.filename=/img/root.erofs",
+            "-device",
+            "virtio-blk-pci,drive=dwp2,serial=webpod-root",
+            "-drive",
+            "if=none,id=dwp3,format=raw,readonly=off,discard=unmap,file.driver=file,file.filename=/b,,oot/data.img",
+            "-device",
+            "virtio-blk-pci,drive=dwp3,serial=webpod-data",
+            "-chardev",
+            "socket,id=wp5,path=/w/wp5.sock,server=on,wait=off",
+            "-mon",
+            "chardev=wp5,mode=control",
+        ];
+        assert_eq!(args, want);
+        assert_eq!(socks["console"], Path::new("/w/wp0.sock"));
+        assert_eq!(socks["agent"], Path::new("/w/wp1.sock"));
+        assert_eq!(socks["qmp"], Path::new("/w/wp5.sock"));
+    }
+
+    #[test]
+    fn unsupported_engine_backends_are_refused() {
+        let table = device_table(4096, 4096);
+        let run = Run {
+            ram: Path::new("r"),
+            root: Path::new("a"),
+            data: Path::new("b"),
+            pack: Path::new("p"),
+            sockets: Path::new("s"),
+        };
+        let mut a = wasm_args();
+        a[5] = "memory-backend-ram,id=webpod.ram,size=256M".into();
+        assert!(
+            native_args(&a, &table, &run)
+                .unwrap_err()
+                .contains("share=on")
+        );
+        let mut a = wasm_args();
+        a.extend(["-netdev".into(), "webpod,id=nwp6,channel=wp6".into()]);
+        assert!(
+            native_args(&a, &table, &run)
+                .unwrap_err()
+                .contains("-netdev")
+        );
+    }
+
+    #[test]
+    fn device_layout_ignores_sizes_and_qmp() {
+        assert_eq!(
+            device_layout(&device_table(4096, 1 << 30)),
+            "console\nagent name=org.webpod.agent\nblk serial=webpod-root ro=1 bs=4096\n\
+             blk serial=webpod-data ro=0 bs=4096\n9p tag=webpod-ws"
+        );
+        assert_eq!(
+            device_layout(&device_table(4096, 1 << 30)),
+            device_layout(&device_table(8192, 1 << 20))
+        );
+    }
+
+    #[test]
+    fn pack_files_are_extracted() {
+        let dir = std::env::temp_dir().join(format!("webpod-pack-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("d.data"), b"BIOSKERNELINITRD").unwrap();
+        fs::write(
+            dir.join("l.js"),
+            r#"loadPackage({"files": [{"filename": "/pack/bios-256k.bin", "start": 0, "end": 4}, {"filename": "/pack/bzImage", "start": 4, "end": 10}, {"filename": "/pack/initramfs.cpio.gz", "start": 10, "end": 16}], "remote_package_size": 16});"#,
+        )
+        .unwrap();
+        extract_pack(&dir.join("l.js"), &dir.join("d.data"), &dir.join("pack")).unwrap();
+        assert_eq!(fs::read(dir.join("pack/bios-256k.bin")).unwrap(), b"BIOS");
+        assert_eq!(fs::read(dir.join("pack/bzImage")).unwrap(), b"KERNEL");
+        assert_eq!(
+            fs::read(dir.join("pack/initramfs.cpio.gz")).unwrap(),
+            b"INITRD"
+        );
+        fs::write(
+            dir.join("bad.js"),
+            r#"{"files": [{"filename": "/pack/../x", "start": 0, "end": 1}]}"#,
+        )
+        .unwrap();
+        assert!(extract_pack(&dir.join("bad.js"), &dir.join("d.data"), &dir.join("p2")).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

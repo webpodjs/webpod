@@ -1,14 +1,28 @@
 // webpod engine Worker for QEMU-Wasm. Implements the host <-> engine protocol (docs/host-engine.md):
 //
 //   host -> engine  { type: "boot", memory, cpus, kernelCmdline?, devices: [...], assets: {...},
-//                     incoming?: true }   (start paused, waiting for migrate-incoming over QMP)
+//                     incoming?: true,    (start paused, waiting for migrate-incoming over QMP)
+//                     jitThreshold?: n,   (TCI executions before a TB is compiled to wasm; default
+//                                          1500, 2147483647 = TCI only)
+//                     statsIntervalMs?: n, (post { type: "stats-sample" } and a log line every n ms)
+//                     wasmModule?: WebAssembly.Module }  (compiled engine, e.g. cached by the host)
+//                   { type: "prepare", assets }   (initialise the runtime ahead of boot: compile,
+//                     instantiate, load the guest package, start the pthread pool; -> "prepared")
 //                   { type: "stop" }
 //                   { type: "fs", id, op: "read" | "write" | "unlink", path, data? }
 //                     (emscripten FS of the engine, e.g. migration state files)
 //   engine -> host  { type: "channels", memory: SharedArrayBuffer, devices: [{ slot, class, id,
 //                     toEngine, fromEngine, capacity }], skipped: [slot...],
-//                     ram: [{ id, offset, size }] }   (guest RAM, in place in `memory`)
+//                     ram: [{ id, offset, size }] }   (guest RAM, in place in `memory`; may be
+//                     empty). Sent as soon as the device rings exist, before machine init
+//                     completes: block servers must attach now.
+//                   { type: "ram", ram: [{ id, offset, size }] }   (RAM announced after channels;
+//                     after machine init, before the guest runs)
 //                   { type: "fs-result", id, data?, error? }
+//                   { type: "stats", offset }   (engine statistics in `memory`, layout in
+//                     src/include/qemu/webpod-stats.h; also sent as { type: "jit" } for older hosts)
+//                   { type: "stats-sample", stats: {...} }   (with boot.statsIntervalMs)
+//                   { type: "prepared" }   (after prepare: runtime initialised, QEMU's main not run)
 //                   { type: "started" } | { type: "exit", code } | { type: "error", message }
 //                   { type: "log", level: "info" | "warn", text }   (QEMU stdout/stderr; worker
 //                   consoles are not visible to the page in every browser)
@@ -18,9 +32,12 @@
 // Module.onWebpodChannel. Classes: console (virtconsole), agent (virtserialport), blk
 // (virtio-blk-pci, serial from the device, request format in docs/abi.md "Block requests"), net
 // (virtio-net-pci on a webpod netdev, net/webpod.c; one Ethernet frame per message), qmp (QEMU
-// Machine Protocol, JSON lines, on a webpod chardev). The host attaches to them
+// Machine Protocol, JSON lines, on a webpod chardev), 9p (virtio-9p with raw 9P2000.L messages on
+// the rings, hw/9pfs/webpod-9p.c; mounted by the guest at mountPoint, default /workspace). The host attaches to them
 // at the given byte offsets. Run this file as a module Worker:
 //   new Worker(new URL("engine-worker.js", import.meta.url), { type: "module" })
+
+import { buildArgs } from "./qemu-args.js";
 
 const post = (m) => self.postMessage(m);
 let module = null;
@@ -38,95 +55,74 @@ self.onmessage = (e) => {
     stop();
   } else if (m?.type === "fs") {
     fsOp(m);
+  } else if (m?.type === "prepare" && state === "idle") {
+    prepare(m.assets).then(
+      () => post({ type: "prepared" }),
+      (err) => post({ type: "error", message: `prepare: ${err?.message ?? err}` }),
+    );
   }
 };
 
-const DEFAULT_CMDLINE = "console=hvc0 rdinit=/init loglevel=4 mitigations=off";
-const CHARDEV_CLASSES = new Set(["console", "agent", "qmp"]);
-const BLK_RING = 1 << 20;
-const NET_RING = 1 << 20;
+let prepared = null;
+let hooks = null; // set by boot: the prepared runtime calls back through these
 
-/** Builds the QEMU command line and the chardev id -> device map. */
-export function buildArgs(m) {
-  const cpus = m.cpus ?? 1;
-  const args = [
-    "-display", "none", "-vga", "none", "-serial", "none", "-monitor", "none", "-parallel", "none",
-    "-nodefaults", "-no-user-config",
-    // Guest RAM is a shared anonymous block the host can read and fill in place; with the
-    // x-ignore-shared migration capability snapshots carry device state only (system/webpod-ram.c).
-    "-object", `memory-backend-ram,id=webpod.ram,size=${m.memory ?? "512M"},share=on`,
-    "-machine", "pc,memory-backend=webpod.ram",
-    "-m", String(m.memory ?? "512M"),
-    "-smp", String(cpus),
-    "-accel", cpus > 1 ? "tcg,tb-size=500,thread=multi" : "tcg,tb-size=500",
-    "-L", "/pack/",
-    // Entropy for the guest (QEMU's builtin backend: crypto.getRandomValues under emscripten).
-    "-device", "virtio-rng-pci",
-    "-kernel", "/pack/bzImage", "-initrd", "/pack/initramfs.cpio.gz",
-    "-append", [DEFAULT_CMDLINE, m.kernelCmdline].filter(Boolean).join(" "),
-  ];
-  if (m.incoming) args.push("-incoming", "defer");
-  const chardevs = new Map();
-  const skipped = [];
-  let serialBus = false;
-  for (const d of m.devices ?? []) {
-    if (d.class === "blk") {
-      const id = `wp${d.slot}`;
-      const size = Number(d.sizeBytes);
-      if (!Number.isSafeInteger(size) || size <= 0 || size % 512 !== 0) {
-        throw new Error(`blk device ${d.id}: sizeBytes must be a positive multiple of 512`);
-      }
-      const serial = String(d.serial ?? d.id);
-      if (!/^[A-Za-z0-9._-]{1,20}$/.test(serial)) throw new Error(`bad blk serial ${serial}`);
-      const cap = d.capacity ?? BLK_RING;
-      chardevs.set(id, d);
-      args.push(
-        "-drive",
-        `if=none,id=d${id},format=raw,file.driver=webpod,file.channel=${id},file.size=${size},` +
-          `file.ring-size=${cap},readonly=${d.readOnly ? "on" : "off"}${d.readOnly ? "" : ",discard=unmap"}`,
-        "-device", `virtio-blk-pci,drive=d${id},serial=${serial}`,
-      );
-      continue;
+function moduleFor(assets) {
+  return {
+    mainScriptUrlOrBlob: assets.js,
+    locateFile: (path) => {
+      if (path.endsWith(".wasm")) return assets.wasm;
+      if (path.endsWith(".worker.js")) return assets.worker;
+      if (path.endsWith(".data")) return assets.data;
+      return new URL(path, assets.js).href;
+    },
+    print: (s) => hooks?.print(s),
+    printErr: (s) => hooks?.printErr(s),
+    onExit: (code) => hooks?.onExit(code),
+    onAbort: (what) => hooks?.onAbort(what),
+    onWebpodChannel: (info) => hooks?.onWebpodChannel(info),
+  };
+}
+
+/**
+ * Initialises the engine runtime ahead of boot: compiles and instantiates the wasm, loads the
+ * guest package and starts the pthread pool, without running QEMU's main. boot then only calls
+ * main with the QEMU arguments.
+ */
+function prepare(assets) {
+  prepared ??= (async () => {
+    for (const k of ["js", "wasm", "worker", "data", "dataLoader"]) {
+      if (!assets?.[k]) throw new Error(`missing asset ${k}`);
     }
-    if (d.class === "net") {
-      if (d.vnet_hdr) throw new Error(`net device ${d.id}: vnet_hdr is not supported in ABI v1`);
-      const id = `wp${d.slot}`;
-      const mtu = d.mtu ?? 65520;
-      if (!Number.isInteger(mtu) || mtu < 576 || mtu > 65520) throw new Error(`bad mtu ${mtu}`);
-      const mac = d.mac ?? `52:54:00:12:34:${(0x56 + d.slot).toString(16).padStart(2, "0").slice(-2)}`;
-      if (!/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(mac)) throw new Error(`bad mac ${mac}`);
-      chardevs.set(id, d);
-      args.push(
-        "-netdev", `webpod,id=n${id},channel=${id},ring-size=${d.capacity ?? NET_RING}`,
-        // romfile= : no PXE option ROM (not packaged, not needed).
-        // host_mtu: the guest uses large frames (fewer frames per byte through TCG and the rings).
-        "-device", `virtio-net-pci,netdev=n${id},mac=${mac},host_mtu=${mtu},romfile=`,
-      );
-      continue;
-    }
-    if (!CHARDEV_CLASSES.has(d.class)) {
-      skipped.push(d.slot);
-      continue;
-    }
-    if (!serialBus && d.class !== "qmp") {
-      args.push("-device", "virtio-serial-pci");
-      serialBus = true;
-    }
-    const id = `wp${d.slot}`;
-    chardevs.set(id, d);
-    args.push("-chardev", `webpod,id=${id},size=${d.capacity ?? 65536}`);
-    if (d.class === "console") {
-      args.push("-device", `virtconsole,chardev=${id}`);
-    } else if (d.class === "qmp") {
-      // QEMU Machine Protocol on the ring pair: lifecycle (stop/cont/quit), status, snapshots.
-      args.push("-mon", `chardev=${id},mode=control`);
-    } else {
-      const name = d.name ?? "org.webpod.agent";
-      if (!/^[A-Za-z0-9._-]+$/.test(name)) throw new Error(`bad port name ${name}`);
-      args.push("-device", `virtserialport,chardev=${id},name=${name}`);
-    }
+    const mod = moduleFor(assets);
+    mod.noInitialRun = true;
+    const loader = await (await fetch(assets.dataLoader)).text();
+    new Function("Module", loader)(mod);
+    const { default: factory } = await import(assets.js);
+    await factory(mod);
+    if (typeof mod.callMain !== "function") throw new Error("engine build does not export callMain");
+    return mod;
+  })();
+  return prepared;
+}
+
+const STATS_FIELDS = [
+  ["instantiateMs", "f64", 0], ["threshold", "i32", 8], ["version", "u32", 12],
+  ["tciExecs", "u64", 16], ["wasmExecs", "u64", 24], ["instantiations", "u64", 32],
+  ["rejects", "u64", 40], ["mainLoopIters", "u64", 48], ["bqlWaitMs", "f64", 56],
+  ["bqlContended", "u64", 64], ["chardevTxFull", "u64", 72], ["netTxFull", "u64", 80],
+  ["blkRingFull", "u64", 88], ["p9RingFull", "u64", 96],
+];
+
+function readStats(memory, offset) {
+  const v = new DataView(memory, offset, 104);
+  const out = {};
+  for (const [name, type, off] of STATS_FIELDS) {
+    out[name] = type === "f64" ? Math.round(v.getFloat64(off, true) * 10) / 10
+      : type === "i32" ? v.getInt32(off, true)
+      : type === "u32" ? v.getUint32(off, true)
+      : Number(v.getBigUint64(off, true));
   }
-  return { args, chardevs, skipped };
+  return out;
 }
 
 async function boot(m) {
@@ -139,25 +135,17 @@ async function boot(m) {
   const ram = [];
   let channelsSent = false;
   const maybeSendChannels = () => {
-    if (channelsSent || announced.size < chardevs.size || ram.length === 0 || !module?.HEAPU8) return;
+    if (channelsSent || announced.size < chardevs.size || !module?.HEAPU8) return;
     channelsSent = true;
     const devices = [...chardevs].map(([id, d]) => {
       const info = announced.get(id);
       return { slot: d.slot, class: d.class, id: d.id, toEngine: info.rx, fromEngine: info.tx,
         capacity: info.capacity };
     });
-    post({ type: "channels", memory: module.HEAPU8.buffer, devices, skipped, ram });
+    post({ type: "channels", memory: module.HEAPU8.buffer, devices, skipped, ram: [...ram] });
   };
 
-  module = {
-    arguments: args,
-    mainScriptUrlOrBlob: assets.js,
-    locateFile: (path) => {
-      if (path.endsWith(".wasm")) return assets.wasm;
-      if (path.endsWith(".worker.js")) return assets.worker;
-      if (path.endsWith(".data")) return assets.data;
-      return new URL(path, assets.js).href;
-    },
+  hooks = {
     print: (s) => {
       console.log("[qemu]", s);
       post({ type: "log", level: "info", text: String(s) });
@@ -175,9 +163,23 @@ async function boot(m) {
       post({ type: "error", message: `qemu aborted: ${what}` });
     },
     onWebpodChannel: (info) => {
+      if (info.kind === "stats") {
+        post({ type: "stats", offset: info.offset, threshold: info.threshold });
+        post({ type: "jit", offset: info.offset, threshold: info.threshold });
+        const every = Number(m.statsIntervalMs ?? 0);
+        if (every > 0) {
+          setInterval(() => {
+            if (!module?.HEAPU8) return;
+            const stats = readStats(module.HEAPU8.buffer, info.offset);
+            post({ type: "stats-sample", stats });
+            post({ type: "log", level: "info", text: "webpod-stats " + JSON.stringify(stats) });
+          }, Math.max(100, every));
+        }
+        return;
+      }
       if (info.kind === "ram") {
         ram.push({ id: info.id, offset: info.offset, size: info.size });
-        maybeSendChannels();
+        if (channelsSent) post({ type: "ram", ram: [...ram] });
       } else if (chardevs.has(info.id)) {
         announced.set(info.id, info);
         maybeSendChannels();
@@ -185,11 +187,37 @@ async function boot(m) {
     },
   };
 
-  // The emscripten file packager output expects a `Module` binding.
-  const loader = await (await fetch(assets.dataLoader)).text();
-  new Function("Module", loader)(module);
-  const { default: factory } = await import(assets.js);
-  await factory(module);
+  if (m.jitThreshold !== undefined) {
+    const n = Number(m.jitThreshold);
+    if (!Number.isInteger(n) || n < 0 || n > 2147483647) throw new Error(`bad jitThreshold ${m.jitThreshold}`);
+  }
+  if (prepared) {
+    // Runtime already up (prepare): set the environment and run main.
+    module = await prepared;
+    if (m.jitThreshold !== undefined) module.ENV.WEBPOD_JIT_THRESHOLD = String(Number(m.jitThreshold));
+    module.callMain(args);
+  } else {
+    module = moduleFor(assets);
+    module.arguments = args;
+    if (m.wasmModule instanceof WebAssembly.Module) {
+      // A module compiled elsewhere (cloned by the host): skip compilation.
+      const wasmModule = m.wasmModule;
+      module.instantiateWasm = (imports, receive) => {
+        WebAssembly.instantiate(wasmModule, imports).then((instance) => receive(instance, wasmModule),
+          (err) => post({ type: "error", message: `instantiate: ${err?.message ?? err}` }));
+        return {};
+      };
+    }
+    if (m.jitThreshold !== undefined) {
+      const n = Number(m.jitThreshold);
+      module.preRun = [() => { module.ENV.WEBPOD_JIT_THRESHOLD = String(n); }];
+    }
+    // The emscripten file packager output expects a `Module` binding.
+    const loader = await (await fetch(assets.dataLoader)).text();
+    new Function("Module", loader)(module);
+    const { default: factory } = await import(assets.js);
+    await factory(module);
+  }
   maybeSendChannels();
   if (state === "booting") {
     state = "running";

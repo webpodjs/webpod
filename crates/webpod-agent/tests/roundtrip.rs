@@ -980,3 +980,32 @@ fn reseed_and_mount() {
     assert!(sh(&format!("umount {target}")));
     std::fs::remove_dir_all(&target).ok();
 }
+
+#[test]
+fn resume_starts_a_new_session() {
+    let mut host = Host::start();
+    let old = host.spawn("sleep", &["100"], |_| {});
+    let mut run = Run::default();
+    while run.pid.is_none() {
+        host.step(old, &mut run, true);
+    }
+    let pid = run.pid.unwrap();
+    // A new host after a snapshot restore: the agent answers with a fresh Hello.
+    host.send(HostMsg::Resume);
+    match host.recv() {
+        GuestMsg::Hello { version, .. } => assert_eq!(version, PROTOCOL_VERSION),
+        m => panic!("expected hello, got {m:?}"),
+    }
+    // The old session's process is gone and never reported; ids start over without collisions.
+    thread::sleep(Duration::from_millis(200));
+    assert!(
+        !std::path::Path::new(&format!("/proc/{pid}/stat")).exists()
+            || std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .unwrap()
+                .contains(" Z ")
+    );
+    host.next_id = old;
+    let r = host.run("echo", &["fresh"], |_| {});
+    assert_eq!(text(&r.stdout), "fresh\n");
+    assert!(host.rx.recv_timeout(Duration::from_millis(200)).is_err());
+}

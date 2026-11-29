@@ -4,7 +4,7 @@ use crate::image::{ChunkCache, Hash, LazyImage, Manifest, NoCache};
 use crate::memory::MemoryBlockDevice;
 
 use super::{
-    HttpRangeFetcher, IdbBlockDevice, OpfsBlockDevice, OpfsChunkCache, VolumeLock, fetch_bytes,
+    IdbBlockDevice, ImageFetcher, OpfsBlockDevice, OpfsChunkCache, VolumeLock, fetch_bytes,
     probe_opfs_sync,
 };
 
@@ -47,6 +47,8 @@ pub struct VolumeSpec {
     /// URL of the base image blob; its manifest is at `manifest_url`.
     pub image_url: String,
     pub manifest_url: String,
+    /// The image's packed form (`.wpz`), read instead of the blob when it is there.
+    pub packed_url: Option<String>,
     /// Size of the data volume in bytes (rounded down to 4 KiB). Space is used lazily.
     pub data_size: u64,
     pub data_backend: DataBackend,
@@ -61,6 +63,7 @@ impl VolumeSpec {
         Self {
             pod_id: pod_id.into(),
             manifest_url: format!("{image_url}.wpim"),
+            packed_url: Some(format!("{image_url}.wpz")),
             image_url,
             data_size,
             data_backend: DataBackend::Auto,
@@ -145,7 +148,7 @@ impl BlockDevice for DataDevice {
 
 /// Opened storage of a pod. Holds the pod lock until dropped (or [`PodVolumes::close`]).
 pub struct PodVolumes {
-    pub root: LazyImage<HttpRangeFetcher, AnyChunkCache>,
+    pub root: LazyImage<ImageFetcher, AnyChunkCache>,
     pub data: DataDevice,
     /// True when `data` is in memory because of [`OnConflict::Ephemeral`] or
     /// [`DataBackend::Memory`]: writes will not survive.
@@ -165,12 +168,8 @@ impl PodVolumes {
             },
             false => AnyChunkCache::None(NoCache),
         };
-        let root = LazyImage::new(
-            manifest,
-            HttpRangeFetcher::new(spec.image_url.clone()),
-            cache,
-            spec.memory_chunks,
-        );
+        let fetcher = ImageFetcher::new(&spec.image_url, spec.packed_url.as_deref(), &manifest);
+        let root = LazyImage::new(manifest, fetcher, cache, spec.memory_chunks);
 
         let blocks = spec.data_size / u64::from(DATA_BLOCK);
         let memory = || DataDevice::Memory(MemoryBlockDevice::new(DATA_BLOCK, blocks));
@@ -231,7 +230,7 @@ impl PodVolumes {
     pub fn into_parts(
         mut self,
     ) -> (
-        LazyImage<HttpRangeFetcher, AnyChunkCache>,
+        LazyImage<ImageFetcher, AnyChunkCache>,
         DataDevice,
         Option<VolumeLock>,
     ) {

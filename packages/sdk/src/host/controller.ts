@@ -1,5 +1,6 @@
 import { WebPodError } from "../errors.js";
-import { type ByteChannel, type RingByteChannel, ringByteChannel } from "./channel.js";
+import { type ByteChannel, PumpChannels, type PumpWorker, type RingByteChannel, ringByteChannel } from "./channel.js";
+import { QmpClient } from "./qmp.js";
 
 /** Published next to an engine build (docs/host-engine.md). */
 export interface EngineManifest {
@@ -15,9 +16,13 @@ export interface EngineManifest {
   defaultCmdline?: string;
   /** Engine files (wasm, data, kernel, initrd, ...), relative to the manifest; passed to the engine as absolute URLs. */
   assets?: Record<string, string>;
+  /** Build identity (QEMU-Wasm: commit, wasm sha256); part of memory snapshot bindings. */
+  build?: Record<string, unknown>;
+  /** Guest kernel identity (QEMU-Wasm: bzImage / initramfs sha256); part of snapshot bindings. */
+  kernel?: Record<string, unknown>;
 }
 
-export type DeviceClass = "console" | "agent" | "net" | "blk" | "9p";
+export type DeviceClass = "console" | "agent" | "net" | "blk" | "9p" | "qmp";
 
 /** A device as requested in `boot`. */
 export interface DeviceSpec {
@@ -56,7 +61,7 @@ export interface EngineExit {
 
 /** The subset of `Worker` the host uses (lets tests run the engine in node worker_threads). */
 export interface EngineWorker {
-  postMessage(message: unknown): void;
+  postMessage(message: unknown, transfer?: Transferable[]): void;
   terminate(): void;
   onmessage: ((event: { data: unknown }) => void) | null;
   onerror: ((event: { message?: string }) => void) | null;
@@ -114,6 +119,23 @@ export interface PodHostOptions {
   onLog?: (level: string, text: string) => void;
   /** Milliseconds to wait for the engine's `channels`. Default 60000. */
   bootTimeoutMs?: number;
+  /** Start paused, waiting for an incoming migration (memory snapshot restore). */
+  incoming?: boolean;
+  /**
+   * Where the console/agent/qmp rings are pumped: "worker" (default where Workers exist) keeps the
+   * guest's I/O at full speed while the page is hidden (main-thread timers drop to ~1 Hz); "main"
+   * pumps on the calling thread.
+   */
+  pumps?: "worker" | "main";
+  /** Defaults to `new Worker(new URL("./pump-worker.js", import.meta.url), { type: "module" })`. */
+  createPumpWorker?: () => PumpWorker;
+}
+
+/** Guest RAM inside the engine's memory (in place; x-ignore-shared snapshots). */
+export interface RamBlock {
+  id: string;
+  offset: number;
+  size: number;
 }
 
 const CAPACITY: Record<DeviceClass, number> = {
@@ -121,12 +143,15 @@ const CAPACITY: Record<DeviceClass, number> = {
   blk: 1 << 20,
   console: 64 << 10,
   agent: 64 << 10,
+  qmp: 64 << 10,
   // A 1 MiB msize needs messages up to 1 MiB: capacity / 2 - 4 must hold them.
   "9p": 4 << 20,
 };
 
 type EngineMsg =
-  | { type: "channels"; memory: SharedArrayBuffer; devices: ChannelInfo[]; skipped?: number[] }
+  | { type: "channels"; memory: SharedArrayBuffer; devices: ChannelInfo[]; skipped?: number[]; ram?: RamBlock[] }
+  | { type: "fs-result"; id: number; data?: Uint8Array; error?: string }
+  | { type: "ram"; ram: RamBlock[] }
   | { type: "started" }
   | { type: "exit"; code?: number }
   | { type: "error"; message?: string }
@@ -145,6 +170,7 @@ export class PodHost {
   /** Boot milestones (manifest, worker, channels, started, attached; the backend adds console and agent events). */
   readonly timeline: BootEvent[];
   readonly #t0: number;
+  #onLog: ((level: string, text: string) => void) | undefined;
   readonly manifest: EngineManifest;
   readonly devices: (DeviceSpec & ChannelInfo)[];
   readonly memory: SharedArrayBuffer;
@@ -152,12 +178,21 @@ export class PodHost {
   readonly agent: ByteChannel;
   /** Guest console byte stream. */
   readonly console: ByteChannel;
+  /** QMP monitor, when the engine provides one. */
+  readonly qmp: QmpClient | null;
+  /** Guest RAM blocks in `memory` (empty until the engine announces them, possibly after channels). */
+  readonly ram: RamBlock[];
+  /** Resolves once guest RAM has been announced. */
+  readonly ramReady: Promise<RamBlock[]>;
+  #ramAnnounced!: (ram: RamBlock[]) => void;
   /** Resolves when the engine reports the guest running. */
   readonly started: Promise<void>;
   /** Resolves when the engine stops, for whatever reason. */
   readonly exited: Promise<EngineExit>;
   readonly #worker: EngineWorker;
   readonly #finish: (e: EngineExit) => void;
+  readonly #fsWaiters = new Map<number, { resolve: (d: Uint8Array | undefined) => void; reject: (e: unknown) => void }>();
+  #nextFsId = 1;
   #stopped = false;
 
   private constructor(
@@ -170,7 +205,12 @@ export class PodHost {
     started: Promise<void>,
     exited: Promise<EngineExit>,
     finish: (e: EngineExit) => void,
+    ram: RamBlock[],
+    pumps: PumpChannels | null,
   ) {
+    this.ram = [...ram];
+    this.ramReady = new Promise((r) => (this.#ramAnnounced = r));
+    if (ram.length > 0) this.#ramAnnounced(this.ram);
     this.#t0 = t0;
     this.timeline = timeline;
     this.manifest = manifest;
@@ -181,10 +221,17 @@ export class PodHost {
     this.exited = exited;
     const channel = (cls: DeviceClass) => {
       const d = devices.find((x) => x.class === cls)!;
-      return ringByteChannel({ buffer: memory, byteOffset: d.toEngine }, { buffer: memory, byteOffset: d.fromEngine });
+      return pumps
+        ? pumps.open(`${d.slot}`, memory, d.toEngine, d.fromEngine)
+        : ringByteChannel({ buffer: memory, byteOffset: d.toEngine }, { buffer: memory, byteOffset: d.fromEngine });
     };
     const channels: RingByteChannel[] = [channel("agent"), channel("console")];
     [this.agent, this.console] = channels;
+    if (devices.some((d) => d.class === "qmp")) {
+      const q = channel("qmp");
+      channels.push(q);
+      this.qmp = new QmpClient(q);
+    } else this.qmp = null;
     this.#finish = (e) => {
       if (this.#stopped) return;
       this.#stopped = true;
@@ -193,12 +240,40 @@ export class PodHost {
     void exited.then(() => {
       this.#stopped = true;
       for (const c of channels) c.close();
+      pumps?.terminate();
     });
+  }
+
+  /** Reads, writes or removes a file in the engine's own (emscripten) file system: snapshot device state. */
+  engineFs(op: "read" | "write" | "unlink", path: string, data?: Uint8Array): Promise<Uint8Array | undefined> {
+    if (this.#stopped) return Promise.reject(new WebPodError("DISPOSED", "engine stopped"));
+    const id = this.#nextFsId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.#fsWaiters.delete(id);
+        reject(new WebPodError("EIO", `engine fs ${op} ${path}: no answer`));
+      }, 30000);
+      this.#fsWaiters.set(id, {
+        resolve: (d) => (clearTimeout(timer), resolve(d)),
+        reject: (e) => (clearTimeout(timer), reject(e)),
+      });
+      const copy = data?.slice();
+      this.#worker.postMessage({ type: "fs", id, op, path, data: copy }, copy ? [copy.buffer] : []);
+    });
+  }
+
+  /** @internal */
+  _fsResult(msg: { id: number; data?: Uint8Array; error?: string }): void {
+    const w = this.#fsWaiters.get(msg.id);
+    this.#fsWaiters.delete(msg.id);
+    if (msg.error) w?.reject(new WebPodError("EIO", `engine fs: ${msg.error}`));
+    else w?.resolve(msg.data ? new Uint8Array(msg.data) : undefined);
   }
 
   /** Records a boot milestone. */
   mark(event: string): void {
     this.timeline.push({ at: Math.round(now() - this.#t0), event });
+    this.#onLog?.("debug", `boot: ${event}`);
   }
 
   rings(slot: number): DeviceRings {
@@ -213,7 +288,10 @@ export class PodHost {
     }
     const t0 = now();
     const timeline: BootEvent[] = [];
-    const mark = (event: string) => timeline.push({ at: Math.round(now() - t0), event });
+    const mark = (event: string) => {
+      timeline.push({ at: Math.round(now() - t0), event });
+      options.onLog?.("debug", `boot: ${event}`);
+    };
     const manifest = normalizeManifest(await (options.loadManifest ?? defaultLoadManifest)(options.manifestUrl));
     mark("manifest");
     if (manifest.abi !== 1) throw new WebPodError("UNSUPPORTED", `engine ABI ${manifest.abi}, host speaks 1`);
@@ -231,6 +309,7 @@ export class PodHost {
     };
     add("console");
     add("agent", { name: "org.webpod.agent" });
+    add("qmp");
     const attach: [DeviceSpec, NetAttachment | BlockAttachment | ShareAttachment][] = [];
     for (const b of options.blocks ?? []) {
       attach.push([add("blk", { serial: b.serial, sizeBytes: b.sizeBytes, readOnly: b.readOnly ?? false, blockSize: b.blockSize ?? 4096 }), b]);
@@ -285,6 +364,7 @@ export class PodHost {
       kernelCmdline: [manifest.defaultCmdline, options.cmdline].filter(Boolean).join(" "),
       devices: specs,
       assets,
+      ...(options.incoming ? { incoming: true } : {}),
     });
     let timer: ReturnType<typeof setTimeout> | undefined;
     let ch: Extract<EngineMsg, { type: "channels" }>;
@@ -327,7 +407,10 @@ export class PodHost {
       throw e;
     }
     const attached = attach.filter(([spec]) => !skipped.has(spec.slot));
-    const host = new PodHost(t0, timeline, manifest, worker, ch.memory, devices, started, exited, finish);
+    const usePumpWorker = (options.pumps ?? (typeof Worker === "function" || options.createPumpWorker ? "worker" : "main")) === "worker";
+    const pumps = usePumpWorker ? new PumpChannels((options.createPumpWorker ?? defaultPumpWorker)()) : null;
+    const host = new PodHost(t0, timeline, manifest, worker, ch.memory, devices, started, exited, finish, ch.ram ?? [], pumps);
+    host.#onLog = options.onLog;
     void exited.then(detachAll);
     // Later messages (exit after boot) only end the host.
     worker.onmessage = ({ data }) => {
@@ -337,6 +420,12 @@ export class PodHost {
         markStarted();
       }
       else if (msg.type === "log") options.onLog?.(msg.level ?? "info", msg.text ?? "");
+      else if (msg.type === "fs-result") host._fsResult(msg);
+      else if (msg.type === "ram") {
+        host.ram.splice(0, host.ram.length, ...msg.ram);
+        host.mark("ram");
+        host.#ramAnnounced(host.ram);
+      }
       else if (msg.type === "exit") host.#finish({ reason: "exit", code: msg.code });
       else if (msg.type === "error") host.#finish({ reason: "error", message: msg.message });
     };
@@ -375,11 +464,24 @@ export class PodHost {
  * Accepts the host-engine.md manifest, or the flat asset map the QEMU-Wasm build emits
  * (`{ js, wasm, worker, data, dataLoader }`, engine Worker `engine-worker.js` next to it).
  */
-function normalizeManifest(m: EngineManifest | Record<string, string>): EngineManifest {
+function normalizeManifest(m: EngineManifest | Record<string, unknown>): EngineManifest {
   if (typeof (m as EngineManifest).abi === "number") return m as EngineManifest;
-  const flat = m as Record<string, string>;
+  const flat = m as Record<string, unknown>;
   if (typeof flat.js === "string" && typeof flat.wasm === "string") {
-    return { abi: 1, engine: "qemu-wasm", arch: "x86_64", worker: "engine-worker.js", workerType: "module", threads: true, assets: flat };
+    // Only string values are files; objects (build, kernel) describe the build.
+    const assets = Object.fromEntries(Object.entries(flat).filter((e): e is [string, string] => typeof e[1] === "string"));
+    const object = (v: unknown) => (v && typeof v === "object" ? (v as Record<string, unknown>) : undefined);
+    return {
+      abi: 1,
+      engine: "qemu-wasm",
+      arch: "x86_64",
+      worker: "engine-worker.js",
+      workerType: "module",
+      threads: true,
+      assets,
+      build: object(flat.build),
+      kernel: object(flat.kernel),
+    };
   }
   throw new WebPodError("ENGINE_UNAVAILABLE", "unrecognised engine manifest");
 }
@@ -388,6 +490,10 @@ async function defaultLoadManifest(url: string): Promise<EngineManifest> {
   const res = await fetch(url);
   if (!res.ok) throw new WebPodError("ENGINE_UNAVAILABLE", `engine manifest ${url}: HTTP ${res.status}`);
   return (await res.json()) as EngineManifest;
+}
+
+function defaultPumpWorker(): PumpWorker {
+  return new Worker(new URL("./pump-worker.js", import.meta.url), { type: "module" }) as unknown as PumpWorker;
 }
 
 function defaultCreateWorker(url: string, type: "classic" | "module"): EngineWorker {

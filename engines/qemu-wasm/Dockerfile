@@ -103,7 +103,7 @@ ENV QEMU_CFLAGS="-O3 -Wno-error=unused-command-line-argument -matomics -mbulk-me
 RUN emconfigure /qemu/configure --static --target-list=x86_64-softmmu --cpu=wasm32 --cross-prefix= \
       --without-default-features --enable-system --with-coroutine=fiber --enable-virtfs \
       --extra-cflags="$QEMU_CFLAGS" --extra-cxxflags="$QEMU_CFLAGS" \
-      --extra-ldflags="-sEXPORTED_RUNTIME_METHODS=getTempRet0,setTempRet0,addFunction,removeFunction,FS,HEAPU8"
+      --extra-ldflags="-sEXPORTED_RUNTIME_METHODS=getTempRet0,setTempRet0,addFunction,removeFunction,FS,HEAPU8,ENV,callMain"
 RUN emmake make -j"$(nproc)" qemu-system-x86_64
 RUN mkdir /out && cp qemu-system-x86_64 /out/qemu-system-x86_64.js && \
     cp qemu-system-x86_64.wasm qemu-system-x86_64.worker.js /out/ && \
@@ -113,9 +113,9 @@ RUN mkdir /out && cp qemu-system-x86_64 /out/qemu-system-x86_64.js && \
 FROM qemu AS pack
 COPY --from=guest bzImage initramfs.cpio.gz /pack/
 RUN cd / && /emsdk/upstream/emscripten/tools/file_packager.py /out/webpod-guest.data --preload /pack --js-output=/out/webpod-guest-load.js && \
-    printf '{\n  "js": "qemu-system-x86_64.js",\n  "wasm": "qemu-system-x86_64.wasm",\n  "worker": "qemu-system-x86_64.worker.js",\n  "data": "webpod-guest.data",\n  "dataLoader": "webpod-guest-load.js"\n}\n' > /out/engine-manifest.json && \
+    printf '{\n  "js": "qemu-system-x86_64.js",\n  "wasm": "qemu-system-x86_64.wasm",\n  "worker": "qemu-system-x86_64.worker.js",\n  "data": "webpod-guest.data",\n  "dataLoader": "webpod-guest-load.js",\n  "qemuArgs": "qemu-args.js"\n}\n' > /out/engine-manifest.json && \
     ls -l /out
 
 FROM scratch
 COPY --from=pack /out/ /
-COPY host/engine-worker.js /
+COPY host/engine-worker.js host/qemu-args.js /

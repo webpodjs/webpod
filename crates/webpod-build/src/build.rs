@@ -228,6 +228,18 @@ pub(crate) fn write_manifest(image: &Path, chunk_size: u32) -> Result<Manifest> 
     Ok(m)
 }
 
+/// Deflate level of packed images (`.wpz`).
+const PACK_LEVEL: u8 = 6;
+
+/// Writes `<image>.wpz`, the packed (transport-compressed) form of `image`; returns its size.
+pub(crate) fn write_pack(image: &Path, manifest: &Manifest) -> Result<u64> {
+    let mut f = io::BufReader::new(File::open(image).map_err(err(image))?);
+    let pack = webpod_fs::image::pack(&mut f, manifest, PACK_LEVEL).map_err(|e| e.to_string())?;
+    let out = PathBuf::from(format!("{}.wpz", image.display()));
+    fs::write(&out, &pack).map_err(err(&out))?;
+    Ok(pack.len() as u64)
+}
+
 fn err(p: &Path) -> impl FnOnce(io::Error) -> String + '_ {
     move |e| format!("{}: {e}", p.display())
 }
@@ -308,6 +320,7 @@ pub fn build(o: &BuildOptions) -> Result<Value> {
     f.set_len(len.div_ceil(4096) * 4096).map_err(err(&erofs))?;
     drop(f);
     let manifest = write_manifest(&erofs, o.chunk_size)?;
+    let packed = write_pack(&erofs, &manifest)?;
     if !o.keep_tar {
         fs::remove_file(&tar_path).map_err(err(&tar_path))?;
     }
@@ -326,6 +339,7 @@ pub fn build(o: &BuildOptions) -> Result<Value> {
         "rootSize": manifest.image_size(),
         "chunkSize": manifest.chunk_size(),
         "uniqueBytes": manifest.unique_bytes(),
+        "packedBytes": packed,
         "compress": o.compress,
         "mkfs": mkfs_version(&[res.stdout.as_slice(), res.stderr.as_slice()].concat()),
         "webpodBuild": env!("CARGO_PKG_VERSION"),

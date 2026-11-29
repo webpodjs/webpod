@@ -11,7 +11,6 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-webpod-relay-proto.workspace = true
 smoltcp = { version = "0.14", default-features = false, features = ["std", "log", "medium-ethernet", "proto-ipv4", "proto-dhcpv4", "socket-tcp", "socket-udp", "auto-icmp-echo-reply"] }
 httparse = "1.10"
 log = "0.4"
@@ -24,6 +23,8 @@ ring = { version = "0.17", default-features = false }
 smoltcp = { version = "0.14", default-features = false, features = ["std", "log", "medium-ethernet", "proto-ipv4", "proto-dhcpv4", "socket-tcp", "socket-udp", "socket-dhcpv4", "socket-dns", "proto-dns", "auto-icmp-echo-reply"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+# The relay client (web::relay) only exists in the browser build.
+webpod-relay-proto.workspace = true
 js-sys = "0.3"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"

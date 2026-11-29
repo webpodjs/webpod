@@ -21,8 +21,13 @@ const fixture = mkdtempSync(join(tmpdir(), "fsw-"));
 mkdirSync(fixture, { recursive: true });
 const img = Buffer.alloc(4 << 20);
 for (let i = 0; i < img.length; i++) img[i] = (i * 2654435761) >>> 24;
+// The second half is text, so the packed image (.wpz) has deflated chunks there.
+const text = Buffer.from("webpod fs-worker e2e: packed image chunks deflate well. ");
+for (let i = img.length / 2; i < img.length; i++) img[i] = text[i % text.length];
 writeFileSync(join(fixture, "root.img"), img);
-execFileSync("cargo", ["run", "-q", "-p", "webpod-build", "--", "manifest", join(fixture, "root.img"), "--chunk-size", "65536"], { cwd: repo, stdio: "ignore" });
+const build = (...args) => execFileSync("cargo", ["run", "-q", "-p", "webpod-build", "--", ...args], { cwd: repo, stdio: "ignore" });
+build("manifest", join(fixture, "root.img"), "--chunk-size", "65536");
+build("pack", join(fixture, "root.img"));
 // A boot profile for the image: the manifest id is the SHA-256 of the .wpim file.
 const { readFileSync } = await import("node:fs");
 const manifestId = createHash("sha256").update(readFileSync(join(fixture, "root.img.wpim"))).digest("hex");

@@ -7,7 +7,10 @@
 // the read-only root disk webpod-root; the guest then boots into the pod root, docs/storage.md),
 // net=1 (a virtio-net device answered by net-echo.js: ARP and ping for 10.0.2.2), qmp=1 (QMP
 // monitor; window.__qmp({ execute, arguments }) returns the response; window.__snapshot() and
-// window.__restore(snapshot) exercise the snapshot route of docs/design/snapshot.md).
+// window.__restore(snapshot) exercise the snapshot route of docs/design/snapshot.md), fs=1 (with
+// root=URL: serve the root disk, a data disk and the shared /workspace (9p) from the real FS Worker,
+// packages/fs-worker, mounted at ./fs-worker/), jit=N (JIT threshold, 2147483647 = TCI only;
+// window.__stats() reads the engine counters), statsms=N (engine posts a stats sample every N ms).
 import "https://unpkg.com/xterm@5.3.0/lib/xterm.js";
 import { RingConsumer, RingProducer, waitForMessage } from "./abi/index.js";
 import { MemoryDisk, serveBlock } from "./blk-mem.js";
@@ -31,7 +34,8 @@ const netStats = (window.__net = { rx: 0, tx: 0 });
 const diskSize = parseSize(params.get("disk"));
 const disk = diskSize ? (window.__disk = new MemoryDisk(diskSize)) : null;
 const rootUrl = params.get("root");
-const root = rootUrl
+const useFsWorker = params.get("fs") === "1";
+const root = rootUrl && !useFsWorker
   ? (window.__root = MemoryDisk.fromBytes(new Uint8Array(await (await fetch(rootUrl)).arrayBuffer()),
       { readOnly: true }))
   : null;
@@ -79,20 +83,57 @@ xterm.onData((s) => {
 
 const manifest = await (await fetch("./engine-manifest.json")).json();
 const assets = Object.fromEntries(
-  Object.entries(manifest).map(([k, v]) => [k, new URL(v, location.href).href]),
+  Object.entries(manifest)
+    .filter(([, v]) => typeof v === "string")
+    .map(([k, v]) => [k, new URL(v, location.href).href]),
 );
+let fsWorker = null;
+let fsDevices = [];
+if (useFsWorker) {
+  fsWorker = window.__fsWorker = new Worker(new URL("./fs-worker/worker.js", location.href), { type: "module" });
+  const volumes = await new Promise((resolve, reject) => {
+    fsWorker.onmessage = ({ data: m }) => {
+      if (m.type === "volumes") resolve(m);
+      else if (m.type === "error") reject(new Error(m.message));
+      else if (m.type === "log") console.log("[fs]", m.text);
+    };
+    fsWorker.postMessage({
+      type: "init", podId: "demo-" + Math.random().toString(36).slice(2), dataBackend: "memory",
+      imageUrl: new URL(rootUrl, location.href).href, dataSize: diskSize || 64 << 20, workspace: {}, prefetch: false,
+    });
+  });
+  window.__volumes = volumes;
+  fsDevices = volumes.devices.map((d, i) =>
+    d.class === "9p"
+      ? { slot: 10 + i, class: "9p", id: d.id, msize: d.msize }
+      : { slot: 10 + i, class: "blk", id: d.serial, serial: d.serial, sizeBytes: d.sizeBytes, readOnly: d.readOnly,
+          // segment lists into guest RAM when the FS Worker supports them (?indirect=0 disables)
+          indirect: !!d.indirect && params.get("indirect") !== "0" });
+}
+
 const devices = [
+  ...fsDevices,
   { slot: 0, class: "console", id: "console", capacity: 64 * 1024 },
   ...(withAgent ? [{ slot: 1, class: "agent", id: "agent", name: "org.webpod.agent", capacity: 64 * 1024 }] : []),
   ...(withQmp ? [{ slot: 5, class: "qmp", id: "qmp", capacity: 64 * 1024 }] : []),
   ...(withNet ? [{ slot: 4, class: "net", id: "net0", vnet_hdr: false }] : []),
   ...(root ? [{ slot: 3, class: "blk", id: "root", serial: "webpod-root", sizeBytes: root.size, readOnly: true }] : []),
-  ...(disk ? [{ slot: 2, class: "blk", id: "data", serial: "webpod-data", sizeBytes: diskSize, readOnly: false }] : []),
+  ...(disk ? [{ slot: 2, class: "blk", id: "data", serial: "webpod-data", sizeBytes: diskSize, readOnly: params.get("diskro") === "1" }] : []),
 ];
 
-/** Starts an engine Worker; resolves with its channels once the rings are announced. */
-function startEngine({ incoming = false } = {}) {
+/** A new engine Worker that fetched and compiled the engine ahead of boot (kite #624). */
+window.__prepare = async () => {
   const worker = new Worker(new URL("./engine-worker.js", location.href), { type: "module" });
+  await new Promise((resolve, reject) => {
+    worker.onmessage = ({ data: m }) => (m.type === "prepared" ? resolve() : m.type === "error" && reject(new Error(m.message)));
+    worker.postMessage({ type: "prepare", assets });
+  });
+  return worker;
+};
+
+/** Starts an engine Worker; resolves with its channels once the rings are announced. */
+function startEngine({ incoming = false, worker = null } = {}) {
+  worker ??= new Worker(new URL("./engine-worker.js", location.href), { type: "module" });
   const fsWaiting = new Map();
   let fsId = 0;
   const engine = {
@@ -104,11 +145,22 @@ function startEngine({ incoming = false } = {}) {
         worker.postMessage({ type: "fs", id, op, path, data });
       }),
   };
+  let ramReady;
+  engine.ram = new Promise((r) => (ramReady = r));
   engine.channels = new Promise((resolve) => {
     worker.onerror = (e) => fail(e.message ?? "engine worker error");
     worker.onmessage = ({ data: m }) => {
       if (m.type === "channels") {
+        if (m.ram?.length) {
+          engine.ramBlocks = m.ram;
+          ramReady(m.ram);
+        }
         resolve(m);
+      } else if (m.type === "ram") {
+        engine.ramBlocks = m.ram;
+        ramReady(m.ram);
+      } else if (m.type === "stats" || m.type === "jit") {
+        engine.stats = m;
       } else if (m.type === "fs-result") {
         const w = fsWaiting.get(m.id);
         fsWaiting.delete(m.id);
@@ -120,7 +172,7 @@ function startEngine({ incoming = false } = {}) {
       } else if (m.type === "started") {
         status.textContent = "booting…";
       } else if (m.type === "exit") {
-        if (window.__engine === engine) fail("engine exited with " + m.code);
+        if (!window.__engine || window.__engine === engine) fail("engine exited with " + m.code);
       } else if (m.type === "error") {
         fail(m.message);
       }
@@ -133,6 +185,8 @@ function startEngine({ incoming = false } = {}) {
     devices,
     assets,
     incoming,
+    ...(params.has("jit") ? { jitThreshold: Number(params.get("jit")) } : {}),
+    ...(params.has("statsms") ? { statsIntervalMs: Number(params.get("statsms")) } : {}),
   });
   return engine;
 }
@@ -152,6 +206,15 @@ function attach(engine, m) {
   if (net) {
     serveEcho(new RingConsumer(m.memory, net.fromEngine), new RingProducer(m.memory, net.toEngine), netStats,
       (e) => fail("net: " + e));
+  }
+  if (fsWorker) {
+    for (const d of m.devices.filter((d) => d.class === "blk" || d.class === "9p")) {
+      fsWorker.postMessage({
+        type: "attach", ...(d.class === "9p" ? { id: d.id } : { serial: d.id }),
+        memory: m.memory, toEngine: d.toEngine, fromEngine: d.fromEngine,
+      });
+    }
+    return;
   }
   for (const blk of m.devices.filter((d) => d.class === "blk")) {
     const backing = blk.id === "root" ? root : disk;
@@ -268,8 +331,9 @@ window.__snapshot = async () => {
   const deviceState = await engine.fs("read", STATE_FILE);
   const tState = performance.now() - t;
   const m = window.__channels;
+  const ramBlocks = await engine.ram;
   const pages = [];
-  for (const block of m.ram) {
+  for (const block of ramBlocks) {
     const ram = new Uint8Array(m.memory, block.offset, block.size);
     const words = new Uint32Array(m.memory, block.offset, block.size / 4);
     for (let p = 0; p < block.size / PAGE; p++) {
@@ -284,18 +348,19 @@ window.__snapshot = async () => {
   return {
     deviceState, pages,
     stats: { deviceStateBytes: deviceState.length, ramPages: pages.length, ramBytes: pages.length * PAGE,
-      totalRamBytes: m.ram.reduce((a, b) => a + b.size, 0), stateMs: Math.round(tState), totalMs: Math.round(performance.now() - t) },
+      totalRamBytes: ramBlocks.reduce((a, b) => a + b.size, 0), stateMs: Math.round(tState), totalMs: Math.round(performance.now() - t) },
   };
 };
 
 /** Replaces the current engine by one restored from `snap`. Resolves with timings. */
-window.__restore = async (snap) => {
+window.__restore = async (snap, { worker = null } = {}) => {
   const t = performance.now();
   window.__engine.worker.terminate();
-  const engine = startEngine({ incoming: true });
+  const engine = startEngine({ incoming: true, worker });
   const m = await engine.channels;
+  const ramBlocks = await engine.ram;
   const tBoot = performance.now() - t;
-  const blocks = new Map(m.ram.map((b) => [b.id, new Uint8Array(m.memory, b.offset, b.size)]));
+  const blocks = new Map(ramBlocks.map((b) => [b.id, new Uint8Array(m.memory, b.offset, b.size)]));
   for (const p of snap.pages) blocks.get(p.block).set(p.bytes, p.index * PAGE);
   const tFill = performance.now() - t - tBoot;
   await engine.fs("write", STATE_FILE, snap.deviceState);
@@ -311,3 +376,20 @@ window.__restore = async (snap) => {
   }
   return { engineMs: Math.round(tBoot), fillMs: Math.round(tFill), totalMs: Math.round(performance.now() - t) };
 };
+
+/** Engine statistics of the current engine (src/include/qemu/webpod-stats.h, layout v2). */
+window.__stats = () => {
+  const e = window.__engine;
+  const c = window.__channels;
+  if (!e?.stats || !c) return null;
+  const v = new DataView(c.memory, e.stats.offset, 104);
+  const u64 = (o) => Number(v.getBigUint64(o, true));
+  return {
+    threshold: v.getInt32(8, true), version: v.getUint32(12, true),
+    instantiateMs: Math.round(v.getFloat64(0, true)), tciExecs: u64(16), wasmExecs: u64(24),
+    instantiations: u64(32), rejects: u64(40), mainLoopIters: u64(48),
+    bqlWaitMs: Math.round(v.getFloat64(56, true)), bqlContended: u64(64), chardevTxFull: u64(72),
+    netTxFull: u64(80), blkRingFull: u64(88), p9RingFull: u64(96),
+  };
+};
+window.__jitStats = window.__stats;

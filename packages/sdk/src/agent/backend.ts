@@ -36,6 +36,11 @@ export interface AgentBackendOptions {
    * TLS interception is trusted by curl, node, pip, git, java, ... in the guest.
    */
   caCertificate?: string;
+  /**
+   * Take over a running agent (after a memory snapshot restore): the stream may start mid-frame, so
+   * it is scanned for the agent's hello, requested with one Resume.
+   */
+  resume?: boolean;
   /** Milliseconds to wait for the agent's hello. Default 30000. */
   helloTimeoutMs?: number;
 }
@@ -321,12 +326,34 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
     if (msg.type === "exited" || msg.type === "spawnFailed") procs.delete(msg.id);
   };
 
+  // Resume: skip whatever precedes the agent's hello frame ([len][0x81][version u16][len]"webpod-agent").
+  let syncing = options.resume === true;
+  let pendingBytes = new Uint8Array(0);
+  const HELLO_NAME = new TextEncoder().encode("webpod-agent");
+  const findHello = (buf: Uint8Array): number => {
+    outer: for (let p = 11; p + HELLO_NAME.length <= buf.length; p++) {
+      for (let i = 0; i < HELLO_NAME.length; i++) if (buf[p + i] !== HELLO_NAME[i]) continue outer;
+      if (buf[p - 7] === 0x81) return p - 11;
+    }
+    return -1;
+  };
   void (async () => {
     try {
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
-        decoder.push(value);
+        if (syncing) {
+          const merged = new Uint8Array(pendingBytes.length + value.length);
+          merged.set(pendingBytes);
+          merged.set(value, pendingBytes.length);
+          const start = findHello(merged);
+          if (start < 0) {
+            pendingBytes = merged.slice(-64 * 1024);
+            continue;
+          }
+          syncing = false;
+          decoder.push(merged.subarray(start));
+        } else decoder.push(value);
         for (let body = decoder.next(); body; body = decoder.next()) dispatch(decodeGuestMsg(body));
       }
       shutdown(new WebPodError("DISPOSED", "agent connection closed"));
@@ -335,6 +362,10 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
     }
   })();
 
+  // Exactly one Resume: the ring is reliable, and a repeated Resume arriving after the hello would
+  // make the agent drop processes the new session already started. (An agent that restarts its
+  // session on its own says hello anyway.)
+  if (options.resume) void send({ type: "resume" }).catch(() => {});
   const timeoutMs = options.helloTimeoutMs ?? 30000;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const agent = await Promise.race([
@@ -387,10 +418,15 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
   }
 
   const EVENT_KINDS = { create: 1, modify: 2, delete: 3, overflow: 4 } as const;
-  const op = (build: (req: number) => HostMsg): Promise<void> => {
+  // Freeze/Thaw/Reseed/Mount answer quickly; an agent that does not know the message never does.
+  const op = (build: (req: number) => HostMsg, timeoutMs = 30000): Promise<void> => {
     const req = nextReq++;
     const pending = new Deferred<void>();
     opRequests.set(req, pending);
+    const timer = setTimeout(() => {
+      if (opRequests.delete(req)) pending.reject(new WebPodError("EIO", `agent did not answer ${build(req).type} (outdated agent?)`));
+    }, timeoutMs);
+    void pending.promise.finally(() => clearTimeout(timer)).catch(() => {});
     send(build(req)).catch((e) => {
       opRequests.delete(req);
       pending.reject(e);

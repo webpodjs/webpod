@@ -44,18 +44,23 @@ Host -> engine:
   cpus: number,
   kernelCmdline: string, // manifest default + SDK additions
   devices: DeviceSpec[],
-  assets: Record<string, string> }
+  assets: Record<string, string>,
+  incoming?: true } // start paused (-incoming defer): memory snapshot restore
 { type: "stop" } // engine answers "exit"; host terminates after a grace period
+{ type: "fs", id, op: "read" | "write" | "unlink", path, data? } // engine's emscripten FS (state files)
 
 type DeviceSpec = {
   slot: number, // guest enumeration order
-  class: "console" | "agent" | "net" | "blk" | "9p",
+  class: "console" | "agent" | "net" | "blk" | "9p" | "qmp", // qmp: QMP monitor (-mon mode=control)
   id: string, // "console0", "agent0", "blk0", "net0",...
   capacity: number, // ring data bytes, each direction (abi.md defaults)
   name?: "org.webpod.agent", // agent: virtserialport name
   serial?: "webpod-root" | "webpod-data", sizeBytes?: number, readOnly?: boolean, // blk
   blockSize?: number, // blk: guest logical/physical block size (default 4096); the
                                         // FS Worker rejects requests not aligned to it
+  indirect?: boolean, // blk: large IN/OUT may pass data by descriptor into guest
+                                        // RAM (docs/design/blk-indirect.md); set when the FS Worker's
+                                        // volumes reply says so (engine support pending)
   vnet_hdr?: false, mac?: string, // net
   msize?: number, // 9p: virtio-9p, mount tag = id ("webpod-ws"), PDUs passed through
 }
@@ -65,35 +70,65 @@ Engine -> host:
 
 ```ts
 { type: "channels", memory: SharedArrayBuffer,
-  devices: { slot, class, id, toEngine: number, fromEngine: number, capacity }[] }
+  devices: { slot, class, id, toEngine: number, fromEngine: number, capacity }[],
+  skipped?: number[], // slots the engine cannot provide (their device Workers are released)
+  ram: { id, offset, size }[] } // guest RAM in `memory`; may be empty, see "ram"
+{ type: "ram", ram: { id, offset, size }[] } // RAM announced after channels (machine init)
 { type: "started" } // guest running
 { type: "exit", code: number }
 { type: "error", message: string }
-{ type: "log", level: string, text: string } // optional (QEMU stderr)
+{ type: "log", level: string, text: string } // optional (QEMU stdout/stderr)
+{ type: "fs-result", id, data?, error? } // answer to "fs"
 ```
 
 `toEngine`: host produces, engine consumes. `fromEngine`: engine produces, host consumes. The host
 attaches device Workers once `channels` arrives; `exit`/`error` before that is a boot failure.
+`channels` never waits for RAM: block devices issue requests before machine init (which announces
+RAM) completes, so the host must attach first. Wait for RAM (in `channels.ram` or a later `ram`
+message) only before taking or filling a memory snapshot.
+
+## 3b. Memory snapshots (route (c), docs/design/snapshot.md)
+
+Guest RAM is a shared block in the engine's memory and migration runs with `x-ignore-shared`, so
+the QEMU migration stream carries device/CPU state only. `EngineBackend.snapshotMemory(name)`:
+drop the guest's page cache (agent) → QMP `migrate-set-capabilities` x-ignore-shared, `stop`,
+`migrate file:/tmp/webpod-snapshot.state`, poll `query-migrate` → engine `fs` read of the state file
+→ FS Worker `snapshot-memory` (RAM straight from `memory` + device state + disks + binding) → `cont`.
+
+`Pod.boot({ engine: { snapshot: name, fs: => fsWorker(url, {...spec, restore: name }) } })`:
+`boot { incoming: true }` → `channels`, `ram` → FS Worker `restore-memory` (fills RAM in place,
+checks the binding: engine, machine, cpus, ram, devices, kernel, cmdline, image) → engine `fs` write
+of the device state → QMP `migrate-incoming`, `cont` until `running` → agent `Resume` (the guest's
+agent drops the old session and says hello again; the host skips bytes up to that hello) →
+`Reseed` (clock, RNG). Any failure stops that engine and cold boots with a fresh FS Worker from
+the factory (unless `snapshotFallback: false`). The boot timeline gets `ram`, `ram restored`,
+`device state written`, `migrate-incoming`, `resumed`.
 
 ## 4. Device Workers
 
 The host creates them and hands over the rings; each Worker pumps its own rings. SDK helpers:
-`netWorker(url, { mac, init })` and `await fsWorker(url, volumeSpec)` (`packages/sdk/src/host/devices.ts`),
-passed as `Pod.boot({ engine: { net, fs, createWorkspaceFs } })`.
+`netWorker(url, { mac, network, caKey, init })` and `await fsWorker(url, volumeSpec)`
+(`packages/sdk/src/host/devices.ts`), passed as `Pod.boot({ engine: { net, fs, createWorkspaceFs } })`.
+The net Worker is `packages/net-worker` (README there: network options, CA, relay tokens).
 
 ```ts
 // host -> device Worker
 { type: "init",...spec } // fs only, before the engine boots
 { type: "attach", memory: SharedArrayBuffer, toEngine: number, fromEngine: number,
-  mac? /* net */, serial? /* blk: one attach per disk */,...init fields }
+  mac? /* net */, serial? /* blk: one attach per disk */,...init fields,
+  network? /* net: structured-clone part of NetworkOptions */, caKey? /* net: OPFS name of the pod CA */ }
 { type: "inbound", port: MessagePort } // net only, transferred: page-initiated connections
+{ type: "ca" } // net only: asks for the pod CA certificate
+{ type: "relay-token", id, token?, error? } // net only: answer to relay-token-request
 { type: "fs-port", port: MessagePort } // fs only, transferred: page-side workspace RPC
 { type: "stop" }
 // device Worker -> host
 { type: "volumes", // fs reply to init
-  devices: ({ serial, sizeBytes, readOnly } | { class: "9p", id, msize })[],
+  devices: ({ serial, sizeBytes, readOnly, indirect } | { class: "9p", id, msize })[],
   ephemeral?: { data: "" | "locked" | "memory", workspace: "" | "locked" | "no-opfs" } }
 { type: "ready", serial?, id? } // attach done (blk by serial, 9p by id)
+{ type: "ca", pem: string } // net: the CA certificate (PEM, never the key; "" if none)
+{ type: "relay-token-request", id } // net: the relay needs a token (network.relay.getToken)
 { type: "stopped" } // after stop (flushed); the host then terminates it
 { type: "log", level, text } | { type: "error", message }
 ```
@@ -102,6 +137,9 @@ The device Worker consumes `fromEngine` (frames / block requests) and produces i
 (frames / completions). The FS Worker serves both disks (`webpod-root` read-only EROFS,
 `webpod-data` ext4); their sizes come from `volumes`, so it is initialised before `boot`.
 `EngineBackend.net` (`pod.backend.net.openPort(port)`) forwards page connections to the net Worker.
+`Pod.boot({ network })` reaches the net Worker through `net.configure(network, persist)` before it
+attaches (the persistent volume name keys the CA), and the agent's `caCertificate` defaults to the
+net Worker's `ca` answer, so the guest trusts TLS interception without extra wiring.
 With a 9p share the backend opens an `fs-port`, mounts `createWorkspaceFs(port)` at the workspace
 mount point in `pod.fs`, and forwards its page-change events to the agent's FsNotify replay.
 `EngineBackend.storage` carries `ephemeral`.

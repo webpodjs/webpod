@@ -14,6 +14,9 @@ mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
 
 log() { echo "webpod: $*"; }
+# Boot profiling: webpod: t=<uptime> <stage>
+stage() { echo "webpod: t=$(cut -d' ' -f1 /proc/uptime) $*"; }
+stage initramfs
 
 # Finds a virtio-blk disk by serial (there is no udev, so no /dev/disk/by-id).
 disk_by_serial() {
@@ -24,20 +27,46 @@ disk_by_serial() {
   return 1
 }
 
+# True when the first 64 KiB of $1 are all zero: a disk nobody has written to. Only such a disk is
+# formatted; anything else that does not mount is left alone (never overwrite user data).
+blank_disk() {
+  [ "$(dd if="$1" bs=4096 count=16 2>/dev/null | tr -d '\000' | head -c 1 | wc -c)" = 0 ]
+}
+
+# ext4 superblock magic 0xEF53 (little endian) at byte 1080.
+has_ext4_magic() {
+  [ "$(dd if="$1" bs=1 skip=1080 count=2 2>/dev/null | od -An -tx1 | tr -d ' \n')" = "53ef" ]
+}
+
+mount_data() {
+  mount -t ext4 -o noatime,discard "$1" /data 2>/dev/null && return 0
+  if blank_disk "$1"; then
+    log "formatting $1"
+    mke2fs -F -q -t ext4 -E nodiscard,lazy_itable_init=1,lazy_journal_init=1 "$1" &&
+      mount -t ext4 -o noatime,discard "$1" /data && return 0
+    log "ERROR: cannot format $1"
+    return 1
+  fi
+  if has_ext4_magic "$1"; then
+    log "ERROR: $1 has an ext4 file system that does not mount (needs fsck?); not touching it"
+  else
+    log "ERROR: $1 is not empty and not ext4; not formatting it (it may hold data)"
+  fi
+  return 1
+}
+
 boot_pod() {
   root_dev=$(disk_by_serial webpod-root) || return 1
   mkdir -p /lower /data /newroot
   mount -t erofs -o ro "$root_dev" /lower || { log "cannot mount $root_dev (EROFS)"; return 1; }
+  stage root-mounted
   if data_dev=$(disk_by_serial webpod-data); then
-    if ! mount -t ext4 -o noatime,discard "$data_dev" /data 2>/dev/null; then
-      log "formatting $data_dev"
-      mke2fs -q -t ext4 -E nodiscard,lazy_itable_init=1,lazy_journal_init=1 "$data_dev" &&
-        mount -t ext4 -o noatime,discard "$data_dev" /data || { log "cannot use $data_dev"; return 1; }
-    fi
+    mount_data "$data_dev" || { umount /lower; return 1; }
   else
     log "no webpod-data disk: changes will not persist"
     mount -t tmpfs -o mode=755 tmpfs /data
   fi
+  stage data-mounted
   mkdir -p /data/upper /data/work
   mount -t overlay overlay -o lowerdir=/lower,upperdir=/data/upper,workdir=/data/work /newroot ||
     { log "overlay mount failed"; return 1; }
@@ -47,11 +76,12 @@ boot_pod() {
   cp /bin/busybox /newroot/.webpod/bin/busybox
   [ -x /sbin/webpod-agent ] && cp /sbin/webpod-agent /newroot/.webpod/bin/webpod-agent
   cp /etc/webpod-pod-init /newroot/.webpod/init
-  chmod 755 /newroot/.webpod/init
+  cp /etc/webpod-udhcpc /newroot/.webpod/udhcpc
+  chmod 755 /newroot/.webpod/init /newroot/.webpod/udhcpc
   mount --bind /data /newroot/data
+  stage switch-root
   mount --move /dev /newroot/dev
   umount /sys /proc
-  log "switching to the pod root"
   exec switch_root /newroot /.webpod/init
 }
 

@@ -150,6 +150,8 @@ export interface BootOptions {
   isolation?: "auto" | "require";
   /** Boot a real guest with this engine build (webpod-host). */
   engine?: import("./host/backend.js").EngineOptions;
+  /** Guest networking (egress routes, CORS proxy, relay); needs `engine.net` (netWorker). */
+  network?: import("./net/options.js").NetworkOptions;
   /** Custom backend; skips the engine. */
   backend?: PodBackend | ((config: PodConfig) => PodBackend | Promise<PodBackend>);
 }

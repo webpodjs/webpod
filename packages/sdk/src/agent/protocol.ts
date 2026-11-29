@@ -65,6 +65,7 @@ export type HostMsg =
   | { type: "fsNotify"; changes: FsEventMsg[] }
   | { type: "freeze"; req: number; paths: string[]; timeoutMs: number }
   | { type: "thaw"; req: number }
+  | { type: "resume" }
   | { type: "reseed"; req: number; unixMs: number; entropy: Uint8Array }
   | { type: "mount"; req: number; source: string; target: string; fstype: string; options: string };
 
@@ -191,6 +192,9 @@ export function encodeHostMsg(msg: HostMsg): Uint8Array {
       break;
     case "thaw":
       w.u8(0x0c).u32(msg.req);
+      break;
+    case "resume":
+      w.u8(0x0f);
       break;
     case "reseed":
       w.u8(0x0d).u32(msg.req).u64(msg.unixMs).bytes(msg.entropy);

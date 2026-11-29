@@ -251,6 +251,9 @@ pub enum HostMsg {
         unix_ms: u64,
         entropy: Vec<u8>,
     },
+    /// A new host took over the channel (memory snapshot restored into a fresh engine): the agent
+    /// drops the old session's processes and watches and answers with a new GuestMsg::Hello.
+    Resume,
     /// mount(2); creates `target` if missing.
     Mount {
         req: u32,
@@ -509,6 +512,7 @@ mod tag {
     pub const H_THAW: u8 = 0x0c;
     pub const H_RESEED: u8 = 0x0d;
     pub const H_MOUNT: u8 = 0x0e;
+    pub const H_RESUME: u8 = 0x0f;
 
     pub const G_HELLO: u8 = 0x81;
     pub const G_SPAWNED: u8 = 0x82;
@@ -599,6 +603,9 @@ impl Message for HostMsg {
             HostMsg::Thaw { req } => {
                 w.u8(tag::H_THAW).u32(*req);
             }
+            HostMsg::Resume => {
+                w.u8(tag::H_RESUME);
+            }
             HostMsg::Reseed {
                 req,
                 unix_ms,
@@ -682,6 +689,7 @@ impl Message for HostMsg {
                 timeout_ms: r.u32()?,
             },
             tag::H_THAW => HostMsg::Thaw { req: r.u32()? },
+            tag::H_RESUME => HostMsg::Resume,
             tag::H_RESEED => HostMsg::Reseed {
                 req: r.u32()?,
                 unix_ms: r.u64()?,
@@ -1216,6 +1224,7 @@ mod tests {
                 timeout_ms: 10_000,
             },
             HostMsg::Thaw { req: 21 },
+            HostMsg::Resume,
             HostMsg::Reseed {
                 req: 22,
                 unix_ms: 1_800_000_000_000,

@@ -14,6 +14,17 @@ pub const COMPLETION_HEADER_SIZE: usize = 12;
 pub const SECTOR_SIZE: u32 = 512;
 /// Length of the `GET_ID` answer (virtio-blk serial number).
 pub const ID_LEN: usize = 20;
+/// Request flag: the data is in the engine's memory, given by a segment list after the header
+/// (`docs/design/blk-indirect.md`). IN and OUT only.
+pub const FLAG_INDIRECT: u8 = 1;
+/// Most segments in an indirect request.
+pub const MAX_SEGMENTS: u32 = 1024;
+/// Largest indirect request the host accepts, in bytes.
+pub const MAX_INDIRECT_LEN: u32 = 4 << 20;
+/// Segment list header (`u32 nseg`, `u32` reserved) after the request header.
+pub const SEGMENT_LIST_HEADER: usize = 8;
+/// One segment: `u64 addr`, `u32 len`, `u32` reserved.
+pub const SEGMENT_SIZE: usize = 16;
 
 /// Request type, using virtio-blk numbers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +109,50 @@ impl RequestHeader {
     }
 }
 
+/// A piece of an indirect request's data: `len` bytes at byte offset `addr` of the engine memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Segment {
+    /// Byte offset in the engine memory.
+    pub addr: u64,
+    /// Bytes, > 0.
+    pub len: u32,
+}
+
+impl Segment {
+    /// Encodes the segment (engine side, tests).
+    pub fn encode(&self) -> [u8; SEGMENT_SIZE] {
+        let mut b = [0; SEGMENT_SIZE];
+        b[0..8].copy_from_slice(&self.addr.to_le_bytes());
+        b[8..12].copy_from_slice(&self.len.to_le_bytes());
+        b
+    }
+}
+
+/// The validated segment list of an indirect request (borrows from the ring message). Every
+/// segment lies inside the engine memory and their lengths add up to the request's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Segments<'a>(&'a [u8]);
+
+impl<'a> Segments<'a> {
+    /// The segments, in data order.
+    pub fn iter(&self) -> impl Iterator<Item = Segment> + 'a {
+        self.0.chunks_exact(SEGMENT_SIZE).map(|s| Segment {
+            addr: u64::from_le_bytes(s[0..8].try_into().unwrap_or_default()),
+            len: u32::from_le_bytes(s[8..12].try_into().unwrap_or_default()),
+        })
+    }
+
+    /// Number of segments.
+    pub fn len(&self) -> usize {
+        self.0.len() / SEGMENT_SIZE
+    }
+
+    /// Always false for a validated list (at least one segment).
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 /// A validated request. `Write::data` borrows from the ring message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request<'a> {
@@ -133,6 +188,24 @@ pub enum Request<'a> {
         /// Sector count.
         sectors: u32,
     },
+    /// Read `len` bytes at `sector` into the engine memory at `segments` (indirect IN).
+    ReadIndirect {
+        /// First sector.
+        sector: u64,
+        /// Bytes to read.
+        len: u32,
+        /// Where the data goes.
+        segments: Segments<'a>,
+    },
+    /// Write `len` bytes at `sector` from the engine memory at `segments` (indirect OUT).
+    WriteIndirect {
+        /// First sector.
+        sector: u64,
+        /// Bytes to write.
+        len: u32,
+        /// Where the data is.
+        segments: Segments<'a>,
+    },
 }
 
 impl Request<'_> {
@@ -140,7 +213,9 @@ impl Request<'_> {
     pub fn sectors(&self) -> Option<(u64, u64)> {
         let s = u64::from(SECTOR_SIZE);
         match *self {
-            Request::Read { sector, len } => Some((sector, u64::from(len) / s)),
+            Request::Read { sector, len }
+            | Request::ReadIndirect { sector, len, .. }
+            | Request::WriteIndirect { sector, len, .. } => Some((sector, u64::from(len) / s)),
             Request::Write { sector, data } => Some((sector, data.len() as u64 / s)),
             Request::Discard { sector, sectors } | Request::WriteZeroes { sector, sectors } => {
                 Some((sector, u64::from(sectors)))
@@ -149,7 +224,8 @@ impl Request<'_> {
         }
     }
 
-    /// Payload bytes the completion will carry on success.
+    /// Payload bytes the completion will carry on success (none for indirect reads: the data is
+    /// written to the segments).
     pub fn completion_len(&self) -> usize {
         match *self {
             Request::Read { len, .. } => len as usize,
@@ -173,8 +249,20 @@ pub struct Reject {
 ///
 /// `max_read_len` bounds IN requests by what the completion ring can carry
 /// (`capacity / 2 - 4 - COMPLETION_HEADER_SIZE`). Device bounds (sector range against the disk
-/// size) are checked by the backend, not here.
+/// size) are checked by the backend, not here. Indirect requests are refused (UNSUPP); see
+/// [`decode_request_indirect`].
 pub fn decode_request(msg: &[u8], max_read_len: u32) -> Result<(u32, Request<'_>), Reject> {
+    decode_request_indirect(msg, max_read_len, 0)
+}
+
+/// [`decode_request`] that also accepts indirect requests (`FLAG_INDIRECT`) whose segments lie
+/// inside an engine memory of `memory_len` bytes (0: indirect requests are UNSUPP), up to
+/// [`MAX_INDIRECT_LEN`] bytes and [`MAX_SEGMENTS`] segments.
+pub fn decode_request_indirect(
+    msg: &[u8],
+    max_read_len: u32,
+    memory_len: u64,
+) -> Result<(u32, Request<'_>), Reject> {
     let id = msg
         .get(0..4)
         .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
@@ -198,6 +286,12 @@ pub fn decode_request(msg: &[u8], max_read_len: u32) -> Result<(u32, Request<'_>
             status: Status::Unsupp,
         });
     };
+    if flags == FLAG_INDIRECT && memory_len > 0 {
+        if reserved != 0 || !matches!(op, Op::In | Op::Out) {
+            return Err(ioerr);
+        }
+        return decode_indirect(id, op, sector, len, data, memory_len).ok_or(ioerr);
+    }
     if flags != 0 {
         return Err(Reject {
             id: Some(id),
@@ -235,6 +329,58 @@ pub fn decode_request(msg: &[u8], max_read_len: u32) -> Result<(u32, Request<'_>
         },
     };
     Ok((id, req))
+}
+
+/// The segment list after an indirect header; `None` if anything is off.
+fn decode_indirect<'a>(
+    id: u32,
+    op: Op,
+    sector: u64,
+    len: u32,
+    list: &'a [u8],
+    memory_len: u64,
+) -> Option<(u32, Request<'a>)> {
+    if len == 0 || len % SECTOR_SIZE != 0 || len > MAX_INDIRECT_LEN {
+        return None;
+    }
+    sector.checked_add(u64::from(len / SECTOR_SIZE))?;
+    let nseg = u32::from_le_bytes(list.get(0..4)?.try_into().ok()?);
+    let reserved = u32::from_le_bytes(list.get(4..8)?.try_into().ok()?);
+    if nseg == 0 || nseg > MAX_SEGMENTS || reserved != 0 {
+        return None;
+    }
+    let segs = &list[SEGMENT_LIST_HEADER..];
+    if segs.len() != nseg as usize * SEGMENT_SIZE {
+        return None;
+    }
+    let mut total = 0u64;
+    for s in segs.chunks_exact(SEGMENT_SIZE) {
+        let addr = u64::from_le_bytes(s[0..8].try_into().ok()?);
+        let n = u32::from_le_bytes(s[8..12].try_into().ok()?);
+        if n == 0 || s[12..16] != [0; 4] || addr.checked_add(u64::from(n))? > memory_len {
+            return None;
+        }
+        total += u64::from(n);
+    }
+    if total != u64::from(len) {
+        return None;
+    }
+    let segments = Segments(segs);
+    Some((
+        id,
+        match op {
+            Op::In => Request::ReadIndirect {
+                sector,
+                len,
+                segments,
+            },
+            _ => Request::WriteIndirect {
+                sector,
+                len,
+                segments,
+            },
+        },
+    ))
 }
 
 /// Writes a completion header into the first [`COMPLETION_HEADER_SIZE`] bytes of `out`
@@ -470,6 +616,136 @@ mod tests {
             let n = (x as usize >> 8) % buf.len();
             let _ = decode_request(&buf[..n], MAX);
             let _ = decode_completion(&buf[..n]);
+            // Indirect: valid-looking flag and a one-segment list header.
+            if x % 3 == 0 {
+                buf[5] = FLAG_INDIRECT;
+                buf[24..28].copy_from_slice(&1u32.to_le_bytes());
+                buf[28..32].fill(0);
+            }
+            if let Ok((_, Request::ReadIndirect { segments, len, .. }))
+            | Ok((_, Request::WriteIndirect { segments, len, .. })) =
+                decode_request_indirect(&buf[..n], MAX, 1 << 20)
+            {
+                assert_eq!(
+                    segments.iter().map(|s| u64::from(s.len)).sum::<u64>(),
+                    u64::from(len)
+                );
+                assert!(
+                    segments
+                        .iter()
+                        .all(|s| s.addr + u64::from(s.len) <= 1 << 20)
+                );
+            }
         }
+    }
+
+    fn indirect(id: u32, op: Op, sector: u64, len: u32, segs: &[Segment]) -> Vec<u8> {
+        let mut h = hdr(id, op, sector, len);
+        h.flags = FLAG_INDIRECT;
+        let mut m = h.encode().to_vec();
+        m.extend_from_slice(&(segs.len() as u32).to_le_bytes());
+        m.extend_from_slice(&[0; 4]);
+        for s in segs {
+            m.extend_from_slice(&s.encode());
+        }
+        m
+    }
+
+    const fn seg(addr: u64, len: u32) -> Segment {
+        Segment { addr, len }
+    }
+
+    #[test]
+    fn decodes_indirect_requests() {
+        let segs = [seg(4096, 1000), seg(100_000, 24), seg(0, 1 << 20)];
+        let m = indirect(9, Op::In, 16, (1 << 20) + 1024, &segs);
+        let Ok((
+            9,
+            Request::ReadIndirect {
+                sector: 16,
+                len,
+                segments,
+            },
+        )) = decode_request_indirect(&m, MAX, 2 << 20)
+        else {
+            panic!(
+                "not decoded: {:?}",
+                decode_request_indirect(&m, MAX, 2 << 20)
+            );
+        };
+        assert_eq!(
+            len,
+            (1 << 20) + 1024,
+            "not bounded by the ring's max_read_len"
+        );
+        assert_eq!(segments.iter().collect::<Vec<_>>(), segs);
+        assert_eq!(segments.len(), 3);
+        let r = Request::ReadIndirect {
+            sector: 16,
+            len,
+            segments,
+        };
+        assert_eq!((r.sectors(), r.completion_len()), (Some((16, 2050)), 0));
+        let m = indirect(10, Op::Out, 0, 512, &[seg(7, 512)]);
+        assert!(matches!(
+            decode_request_indirect(&m, MAX, 519),
+            Ok((10, Request::WriteIndirect { len: 512, .. }))
+        ));
+    }
+
+    #[test]
+    fn rejects_bad_indirect_requests() {
+        let ok = [seg(0, 4096)];
+        let io = |m: &[u8], mem: u64| {
+            assert_eq!(
+                decode_request_indirect(m, MAX, mem).unwrap_err().status,
+                Status::IoErr,
+                "{m:?}"
+            );
+        };
+        // Without engine memory the flag is unsupported, as before.
+        let m = indirect(1, Op::In, 0, 4096, &ok);
+        assert_eq!(decode_request(&m, MAX).unwrap_err().status, Status::Unsupp);
+        assert_eq!(
+            decode_request_indirect(&m, MAX, 0).unwrap_err().status,
+            Status::Unsupp
+        );
+        io(&m, 4095); // past the end of memory
+        io(
+            &indirect(1, Op::In, 0, 4096, &[seg(u64::MAX - 10, 4096)]),
+            u64::MAX,
+        );
+        io(&indirect(1, Op::In, 0, 4096, &[seg(0, 4000)]), 1 << 20); // sum
+        io(
+            &indirect(1, Op::In, 0, 4096, &[seg(0, 4096), seg(0, 0)]),
+            1 << 20,
+        ); // empty segment
+        io(&indirect(1, Op::In, 0, 0, &[]), 1 << 20);
+        io(&indirect(1, Op::In, 0, 1000, &[seg(0, 1000)]), 1 << 20); // not sectors
+        io(&indirect(1, Op::In, u64::MAX, 4096, &ok), 1 << 20);
+        let big = MAX_INDIRECT_LEN + 512;
+        io(&indirect(1, Op::In, 0, big, &[seg(0, big)]), 8 << 20);
+        io(&indirect(1, Op::Flush, 0, 4096, &ok), 1 << 20);
+        let many: Vec<Segment> = (0..=MAX_SEGMENTS)
+            .map(|i| seg(u64::from(i) * 512, 512))
+            .collect();
+        io(
+            &indirect(1, Op::Out, 0, 512 * (MAX_SEGMENTS + 1), &many),
+            1 << 30,
+        );
+        let mut m = indirect(1, Op::In, 0, 4096, &ok);
+        m.push(0); // trailing byte
+        io(&m, 1 << 20);
+        let mut m = indirect(1, Op::In, 0, 4096, &ok);
+        m[44] = 1; // segment reserved field
+        io(&m, 1 << 20);
+        let mut m = indirect(1, Op::In, 0, 4096, &ok);
+        m[5] = FLAG_INDIRECT | 2; // unknown flag
+        assert_eq!(
+            decode_request_indirect(&m, MAX, 1 << 20)
+                .unwrap_err()
+                .status,
+            Status::Unsupp
+        );
     }
 }

@@ -1,0 +1,116 @@
+# @webpod/net-worker
+
+The guest NIC's gateway, as a dedicated module Worker (docs/host-engine.md §4): it consumes the
+guest's Ethernet frames from the engine's `fromEngine` ring, runs webpod-net's `NetStack` and
+produces frames into `toEngine`.
+
+- **Gateway** 192.168.127.1/24: DHCP (the guest gets 192.168.127.2, router and DNS = gateway, MTU
+  option 26), DNS answering fake IPs (198.18.0.0/15, stable per name for the pod's lifetime; AAAA
+  gets an empty answer).
+- **Egress** (no proxy variables needed): HTTP/1.1 is proxied transparently through `fetch()`,
+  HTTPS too after TLS interception with the pod CA, WebSocket upgrades through the browser's
+  `WebSocket`; optionally a CORS proxy (docs/cors-proxy-protocol.md) and an L4 relay for raw TCP
+  (docs/relay-protocol.md).
+- **Inbound**: page connections (`pod.fetch`, `pod.net.connect`, `pod.net.expose` previews)
+  arrive as `inbound` MessagePorts and become TCP connections to the guest.
+
+`crates/webpod-net-wasm` is the wasm module (`NetPod`); `src/worker.js` moves frames and runs it.
+
+## Build
+
+```sh
+sh build.sh # dist/: worker.js, pkg/ (wasm-bindgen), abi/ (ring)
+PROFILE=dev sh build.sh
+```
+
+Needs the `wasm32-unknown-unknown` target, clang with the wasm32 target (ring) and
+wasm-bindgen-cli matching Cargo.lock. Serve `dist/` next to the page. The rings live in the
+engine's `SharedArrayBuffer`, so the page must be cross-origin isolated, and the Worker script must
+be served with `Cross-Origin-Embedder-Policy: require-corp` too (or through the SDK's
+`coi-serviceworker.js`).
+
+## Use
+
+```js
+import { Pod, netWorker } from "@webpod/sdk";
+
+const pod = await Pod.boot({
+  persist: "my-pod", // also keys the pod CA in OPFS
+  engine: { manifestUrl, net: netWorker("/net-worker/worker.js"), fs },
+  network: {
+    corsProxy: { url: "https://cors.example/", token },
+    relay: { url: "wss://relay.example/v1/connect", getToken: => fetch("/api/relay-token").then((r) => r.text()) },
+    routes: [
+      { host: "*.pypi.org", via: "cors-proxy" },
+      { host: "db.internal", ports: 5432, via: "relay" },
+      { host: "10.0.0.0/8", via: "deny" },
+    ],
+  },
+});
+```
+
+The SDK passes `network` to the Worker before the engine attaches the NIC, and installs the pod CA
+in the guest (the agent's `caCertificate`), so `curl https://...`, pip, npm and git trust TLS
+interception without flags.
+
+### Network options (`NetworkOptions`)
+
+| Field | Meaning |
+|---|---|
+| `mode` | `"browser"` (default) or `"none"`: HTTP, HTTPS and WebSocket are denied unless a route allows them; no relay default |
+| `corsProxy` | URL or `{ url, token? }` of a webpod CORS proxy, for `via: "cors-proxy"` routes |
+| `relay` | `{ url, token?, getToken? }`: an L4 relay; raw TCP goes through it by default. `getToken()` runs in the page and is called for each relay connection (also after the relay rejects an expired token) |
+| `routes` | `[{ host?, ports?, protocol?, via }]`, first match wins. `host`: `example.com`, `*.example.com`, `10.0.0.0/8` or `*`; `ports`: one port or `[lo, hi]`; `protocol`: `http`, `tls`, `websocket`, `tcp`, `udp`; `via`: `fetch`, `websocket`, `cors-proxy`, `relay`, `deny` |
+| `mtu` | link MTU, default 65520 like the QEMU-Wasm engine's virtio-net `host_mtu` (both must match; large frames are about 3x faster than 1500 under TCG) |
+
+Defaults after the routes: HTTP and intercepted HTTPS through `fetch()`, WebSocket through the
+browser, raw TCP through the relay if one is configured (otherwise reset), UDP denied (DHCP and DNS
+are answered by the gateway itself). A `tls` route to the relay tunnels HTTPS end to end instead of
+intercepting it.
+
+## Messages
+
+Host -> Worker:
+
+```ts
+{ type: "attach", memory: SharedArrayBuffer, toEngine: number, fromEngine: number, mac?: string,
+  network?: object /* workerNetworkConfig(NetworkOptions): no functions */, caKey?: string | null }
+{ type: "inbound", port: MessagePort } // transferred; docs: packages/sdk/src/net/protocol.ts
+{ type: "ca" }
+{ type: "relay-token", id: number, token?: string, error?: string }
+{ type: "stop" }
+```
+
+Worker -> host:
+
+```ts
+{ type: "ready" } // after attach
+{ type: "ca", pem: string } // the CA certificate only ("" before attach)
+{ type: "relay-token-request", id: number } // answered by the SDK with network.relay.getToken()
+{ type: "stopped" }
+{ type: "log", level: string, text: string } | { type: "error", message: string }
+```
+
+`netWorker()` in the SDK implements the host side, including the token round trip (a function
+cannot be sent to a Worker).
+
+## The pod CA
+
+Generated on first attach (P-256, valid 10 years) and kept **inside the Worker**: with a `caKey` it
+is saved as `webpod-net/<caKey>.ca.pem` in the Worker's OPFS and reloaded next boot, so the
+fingerprint, and every trust store the guest already wrote, survive reboots (NET-227). The page
+only ever receives the certificate (`ca` message, NET-228). Without OPFS (e.g. WebKit with a
+temporary profile) a new CA is generated each boot and a warning is logged.
+
+## Scheduling
+
+While frames or egress data move, the Worker polls again immediately, yielding through
+`MessageChannel` every 16 rounds (timers are clamped to 4 ms). When idle it sleeps until a guest
+frame arrives (`Atomics.waitAsync` on the ring, 50 ms watchdog; 4 ms without `waitAsync`), an
+egress completion or page command notifies it, or the stack's next TCP timer is due.
+
+## Tests
+
+ attaches this Worker with the SDK's `netWorker()` to a simulated
+guest over real rings: DHCP, DNS, every egress case, CA persistence, pod.fetch / pod.net.connect /
+previews, and the relay token flow. `node <browser> networker`.

@@ -26,7 +26,9 @@
 //!
 //! Sleeping is left to the caller (`Atomics.waitAsync` / `Atomics.notify` in JS, or a futex):
 //! a consumer that finds the ring empty calls [`Consumer::prepare_wait`], and if that returns
-//! true it waits on the `head` word ([`HEAD_OFFSET`]). [`Grant::commit`] and
+//! `Some(v)` it waits on the `head` word ([`HEAD_OFFSET`]) while it still holds `v` (a producer
+//! likewise on the `tail` word). `v` is the value read after the waiting flag was set, so a wake-up
+//! between the check and the sleep is never lost. [`Grant::commit`] and
 //! [`Message::release`] return true when the peer has to be woken, so notifications are only
 //! sent to sleeping peers.
 
@@ -268,10 +270,19 @@ impl Producer {
         if len > self.max_message_len() {
             return Err(RingError::TooLarge(len));
         }
-        let len = len as u32;
+        let tail = self.s.tail().load(Ordering::Acquire);
+        let skip = self.fit(len as u32, tail)?;
+        Ok(Grant {
+            p: self,
+            skip,
+            len: len as u32,
+        })
+    }
+
+    /// The padding skip before a `len`-byte record given the consumer's `tail`.
+    fn fit(&self, len: u32, tail: u32) -> Result<u32, RingError> {
         let cap = self.s.capacity;
         let head = self.head;
-        let tail = self.s.tail().load(Ordering::Acquire);
         let used = head.wrapping_sub(tail);
         if used > cap || tail % 4 != 0 {
             return Err(RingError::Corrupt);
@@ -283,7 +294,7 @@ impl Producer {
         if skip + record > free {
             return Err(RingError::Full);
         }
-        Ok(Grant { p: self, skip, len })
+        Ok(skip)
     }
 
     /// Copies `msg` into the ring. Returns whether the consumer must be notified.
@@ -293,16 +304,19 @@ impl Producer {
         Ok(grant.commit())
     }
 
-    /// Call when [`Producer::try_push`] returned [`RingError::Full`], before sleeping on the
-    /// `tail` word. Returns false if space was freed meanwhile (or the ring is corrupt) and the
-    /// push should be retried instead of sleeping.
-    pub fn prepare_wait(&mut self, len: usize) -> bool {
+    /// Call when [`Producer::try_push`] returned [`RingError::Full`]. Returns `Some(v)`: sleep on
+    /// the `tail` word ([`TAIL_OFFSET`]) while it still holds `v`; or `None` if space was freed
+    /// meanwhile (or the ring is corrupt, or `len` can never fit) and the push should be retried.
+    pub fn prepare_wait(&mut self, len: usize) -> Option<u32> {
         self.s.producer_waiting().store(1, Ordering::SeqCst);
-        if !matches!(self.try_reserve(len), Err(RingError::Full)) {
+        let tail = self.s.tail().load(Ordering::SeqCst);
+        let fits = len > self.max_message_len()
+            || !matches!(self.fit(len as u32, tail), Err(RingError::Full));
+        if fits {
             self.s.producer_waiting().store(0, Ordering::Relaxed);
-            return false;
+            return None;
         }
-        true
+        Some(tail)
     }
 }
 
@@ -391,15 +405,17 @@ impl Consumer {
         self.s.head().load(Ordering::Acquire) != self.tail
     }
 
-    /// Call when [`Consumer::try_pop`] returned `Ok(None)`, before sleeping on the `head` word.
-    /// Returns false if a message arrived meanwhile and the caller should pop instead of sleeping.
-    pub fn prepare_wait(&mut self) -> bool {
+    /// Call when [`Consumer::try_pop`] returned `Ok(None)`. Returns `Some(v)`: sleep on the `head`
+    /// word ([`HEAD_OFFSET`]) while it still holds `v`; or `None` if a message arrived meanwhile and
+    /// the caller should pop instead.
+    pub fn prepare_wait(&mut self) -> Option<u32> {
         self.s.consumer_waiting().store(1, Ordering::SeqCst);
-        if self.has_messages() {
+        let head = self.s.head().load(Ordering::SeqCst);
+        if head != self.tail {
             self.s.consumer_waiting().store(0, Ordering::Relaxed);
-            return false;
+            return None;
         }
-        true
+        Some(head)
     }
 }
 
@@ -548,14 +564,29 @@ mod tests {
         let (mut p, mut c) = ring(&mut buf, 64).split();
         assert!(!p.try_push(b"a").unwrap());
         assert!(!c.try_pop().unwrap().unwrap().release());
-        assert!(c.prepare_wait());
+        assert_eq!(c.prepare_wait(), Some(8)); // head after "a" (4-byte length + padded byte)
         assert!(p.try_push(b"b").unwrap());
         assert!(!p.try_push(b"c").unwrap());
-        assert!(!c.prepare_wait()); // messages pending
+        assert_eq!(c.prepare_wait(), None); // messages pending
         while p.try_push(&[0; 20]).is_ok() {}
-        assert!(p.prepare_wait(20));
+        assert!(p.prepare_wait(20).is_some());
         assert!(c.try_pop().unwrap().unwrap().release());
         assert!(!c.try_pop().unwrap().unwrap().release());
+    }
+
+    #[test]
+    fn wait_values_are_the_words_to_sleep_on() {
+        let mut buf = region(64);
+        let (mut p, mut c) = ring(&mut buf, 64).split();
+        assert_eq!(c.prepare_wait(), Some(0));
+        while p.try_push(&[1; 20]).is_ok() {}
+        let tail = p.prepare_wait(20).unwrap();
+        assert_eq!(tail, word(&mut buf, TAIL_OFFSET).load(Ordering::SeqCst));
+        assert!(c.try_pop().unwrap().unwrap().release());
+        // the tail moved: a futex wait on the old value returns at once
+        assert_ne!(word(&mut buf, TAIL_OFFSET).load(Ordering::SeqCst), tail);
+        assert_eq!(p.prepare_wait(20), None);
+        assert_eq!(p.prepare_wait(29), None); // can never fit: do not sleep
     }
 
     #[test]
@@ -563,7 +594,7 @@ mod tests {
         let mut buf = region(64);
         let (mut p, mut c) = ring(&mut buf, 64).split();
         while p.try_push(&[7; 20]).is_ok() {}
-        assert!(p.prepare_wait(20));
+        assert!(p.prepare_wait(20).is_some());
         drop(c.try_pop().unwrap().unwrap());
         assert_eq!(p.try_push(&[7; 20]).unwrap_err(), RingError::Full);
         // the release that actually frees space reports the wake-up
@@ -593,7 +624,7 @@ mod tests {
         // consumer claims to have read more than was written
         word(&mut buf, TAIL_OFFSET).store(8, Ordering::SeqCst);
         assert_eq!(p.try_push(b"x").unwrap_err(), RingError::Corrupt);
-        assert!(!p.prepare_wait(1));
+        assert_eq!(p.prepare_wait(1), None);
         word(&mut buf, TAIL_OFFSET).store(0, Ordering::SeqCst);
         // producer claims more than the capacity, or a misaligned head
         word(&mut buf, HEAD_OFFSET).store(68, Ordering::SeqCst);
