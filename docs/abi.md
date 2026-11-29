@@ -1,6 +1,6 @@
 # webpod engine <-> host ABI (draft v1)
 
-Status: **draft for review**. Implemented in `crates/webpod-abi`.
+Status: **v1**. Implemented in `crates/webpod-abi`.
 
 ## Goals
 
@@ -66,8 +66,19 @@ Worker that must stay responsive, `Atomics.wait` in a dedicated thread). A produ
 ring full does the same with `producer_waiting` and `tail`. The flag-then-recheck order (all
 SeqCst) makes a lost wake-up impossible; peers that are busy polling never pay for `notify`.
 
+**Untrusted peer.** Both sides validate everything the peer writes: `head - tail` must be a
+multiple of 4 and at most `capacity`; a PAD must not skip past `head`; `len` must be at most
+`capacity / 2 - 4`, and the record must end before both `head` and the end of the data area.
+Any violation is `RingError::Corrupt` (the ring is then dead; the host tears the device down),
+never a panic or an out-of-bounds access. Each side keeps its own index in a local variable and
+only ever writes it to shared memory, so a peer cannot move it.
+
+**Consuming.** A popped message is consumed only by an explicit release (`Message::release` in
+Rust). Dropping it leaves it in the ring and the next pop returns it again; the release that frees
+space is the one that reports whether the producer must be notified, so no wake-up is lost.
+
 In Rust: `Ring::init` / `Ring::attach`, `Producer::try_push` / `try_reserve` + `Grant::commit`
-(zero-copy), `Consumer::try_pop` + `Message::release`, and `prepare_wait` on both halves. The
+(zero-copy), `Consumer::try_pop` (`Result<Option<Message>>`) + `Message::release`, and `prepare_wait` on both halves. The
 functions return whether a notify is needed; the caller performs it (the crate is `no_std` and
 does not assume a threading model).
 
@@ -77,8 +88,41 @@ does not assume a threading model).
 |---|---|---|
 | net | engine -> host, host -> engine | one Ethernet frame, no virtio-net header |
 | console | engine -> host, host -> engine | a chunk of bytes; messages carry no framing meaning |
-| block | engine -> host requests, host -> engine completions | to be specified with (request id, op, sector, length; data in a separate shared buffer) |
+| block | engine -> host requests, host -> engine completions | see below (data inline) |
 | vsock | engine -> host, host -> engine | to be specified with |
+
+### Block requests (channel mode)
+
+Data travels inline in ring messages (MVP decision; to measure against a separate shared
+data buffer). Little-endian.
+
+Request (engine -> host): 24-byte header, then data for OUT only.
+
+| Offset | Field | Meaning |
+|---|---|---|
+| 0 | u32 `id` | chosen by the engine, echoed in the completion; completions may be out of order |
+| 4 | u8 `op` | virtio-blk type: 0 IN (read), 1 OUT (write), 4 FLUSH, 8 GET_ID, 11 DISCARD, 13 WRITE_ZEROES |
+| 5 | u8 `flags` | reserved, 0 (later: FUA, DISCARD unmap) |
+| 6 | u16 | reserved, 0 |
+| 8 | u64 `sector` | always 512-byte sectors, as in virtio-blk, independent of `blk_size` |
+| 16 | u32 `len` | IN/OUT: data bytes (multiple of 512); DISCARD/WRITE_ZEROES: sectors; FLUSH/GET_ID: 0 |
+| 20 | u32 | reserved, 0 |
+| 24 | data | OUT only, `len` bytes |
+
+Completion (host -> engine): 12-byte header, then data.
+
+| Offset | Field | Meaning |
+|---|---|---|
+| 0 | u32 `id` | request id |
+| 4 | u8 `status` | virtio-blk: 0 OK, 1 IOERR, 2 UNSUPP |
+| 5 | 3 bytes | reserved, 0 |
+| 8 | u32 `len` | data bytes that follow: request `len` for a successful IN, 20 for GET_ID, else 0 |
+| 12 | data | |
+
+A request's data must fit one message (`capacity / 2 - 4 - 24`); with the default 1 MiB ring the
+engine uses `max_transfer = 256 KiB`. The host validates every header (unknown `op` -> UNSUPP;
+misaligned, out-of-range or oversized `len` -> IOERR) and never panics. The codec lives in
+`webpod_abi::blk`.
 
 ## Virtqueue mode
 
@@ -98,13 +142,20 @@ does not assume a threading model).
 
 At boot the host creates one `SharedArrayBuffer` per ring (or one buffer with several 64-byte
 aligned regions), formats it, and sends the engine Worker a device table over `postMessage`:
-`[{ slot, class: "net" | "console" |..., mode: "channel" | "virtqueue", rx, tx }]`. The exact
+`[{ slot, class: "net" | "console" |..., mode: "channel" | "virtqueue", rx, tx, vnet_hdr: false }]`.
+`vnet_hdr` is reserved for net devices: v1 frames carry no virtio-net header and the field must be
+false; setting it later enables checksum/TSO offload metadata in front of each frame. The exact
 message shape belongs to `webpod-host` and will be fixed with the first end-to-end boot.
 
-## Open questions for review
+## Defaults
 
-1. Block devices in channel mode: data in a second shared buffer (zero copy, needs an allocator)
-   or inline in ring messages (simpler, one copy)? Proposal: inline for MVP, measured by.
-2. Should net frames keep the 12-byte virtio-net header (checksum/GSO offload metadata)? Dropping
-   it is simpler; keeping it enables TSO with smoltcp later.
-3. Ring capacity defaults: proposal 1 MiB for net and block, 64 KiB for console and doorbells.
+| Ring | Capacity |
+|---|---|
+| net (each direction), block (each direction) | 1 MiB |
+| console (each direction), doorbells/interrupts | 64 KiB |
+
+## Decisions (review of v1 draft)
+
+1. Block data inline in ring messages for MVP; measures against a separate buffer.
+2. Net frames carry no virtio-net header in v1; `vnet_hdr` is reserved in the device table.
+3. Capacity defaults as above.

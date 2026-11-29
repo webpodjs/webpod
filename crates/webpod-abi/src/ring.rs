@@ -19,10 +19,16 @@
 //! [`PAD`] and continues at offset 0. The producer publishes records by storing `head` with
 //! release ordering; the consumer frees them by storing `tail` with release ordering.
 //!
+//! The peer is not trusted. Each half keeps its own index locally and never reads it back from
+//! shared memory, and everything the peer writes (its index, record lengths) is validated: a
+//! misbehaving peer makes the ring report [`RingError::Corrupt`], never undefined behaviour or a
+//! panic.
+//!
 //! Sleeping is left to the caller (`Atomics.waitAsync` / `Atomics.notify` in JS, or a futex):
 //! a consumer that finds the ring empty calls [`Consumer::prepare_wait`], and if that returns
-//! true it waits on the `head` word ([`HEAD_OFFSET`]). [`Producer::commit`] returns true when
-//! the consumer has to be woken, so notifications are only sent to sleeping peers.
+//! true it waits on the `head` word ([`HEAD_OFFSET`]). [`Grant::commit`] and
+//! [`Message::release`] return true when the peer has to be woken, so notifications are only
+//! sent to sleeping peers.
 
 use core::fmt;
 use core::ptr::NonNull;
@@ -51,7 +57,7 @@ pub const MAX_CAPACITY: u32 = 1 << 30;
 
 const LEN_SIZE: u32 = 4;
 
-/// Errors from creating, attaching to or pushing into a ring.
+/// Errors from creating, attaching to, pushing into or popping from a ring.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RingError {
     /// The region pointer is not 64-byte aligned.
@@ -68,6 +74,8 @@ pub enum RingError {
     TooLarge(usize),
     /// Not enough free space right now; retry after the consumer catches up.
     Full,
+    /// The peer wrote an impossible index or record length. The ring cannot be used any more.
+    Corrupt,
 }
 
 impl fmt::Display for RingError {
@@ -80,6 +88,7 @@ impl fmt::Display for RingError {
             Self::BadVersion(v) => write!(f, "unsupported ring version {v}"),
             Self::TooLarge(n) => write!(f, "message of {n} bytes does not fit the ring"),
             Self::Full => f.write_str("ring is full"),
+            Self::Corrupt => f.write_str("ring corrupted by peer"),
         }
     }
 }
@@ -131,7 +140,7 @@ impl Ring {
         if len < HEADER_SIZE {
             return Err(RingError::RegionTooSmall);
         }
-        if ptr as usize % 64 != 0 {
+        if ptr.is_null() || ptr as usize % 64 != 0 {
             return Err(RingError::Misaligned);
         }
         // SAFETY: the header is in bounds and aligned, checked above.
@@ -171,13 +180,16 @@ impl Ring {
         (self.capacity / 2 - LEN_SIZE) as usize
     }
 
-    /// Splits the ring into its two halves.
+    /// Splits the ring into its two halves. Each half starts from the index currently stored in
+    /// the region, so a party may attach to an active ring.
     pub fn split(self) -> (Producer, Consumer) {
-        let shared = Shared {
+        let s = Shared {
             base: self.base,
             capacity: self.capacity,
         };
-        (Producer { s: shared }, Consumer { s: shared })
+        let head = s.head().load(Ordering::Acquire);
+        let tail = s.tail().load(Ordering::Acquire);
+        (Producer { s, head }, Consumer { s, tail })
     }
 
     /// The producer half only, for a party that only writes.
@@ -209,12 +221,9 @@ impl Shared {
     }
 
     fn data(&self, pos: u32) -> *mut u8 {
+        let off = HEADER_SIZE + (pos & (self.capacity - 1)) as usize;
         // SAFETY: the offset is masked into the data area.
-        unsafe {
-            self.base
-                .as_ptr()
-                .add(HEADER_SIZE + (pos & (self.capacity - 1)) as usize)
-        }
+        unsafe { self.base.as_ptr().add(off) }
     }
 
     fn head(&self) -> &AtomicU32 {
@@ -242,6 +251,7 @@ const fn padded(len: u32) -> u32 {
 #[derive(Debug)]
 pub struct Producer {
     s: Shared,
+    head: u32,
 }
 
 // SAFETY: see `Ring`.
@@ -260,21 +270,20 @@ impl Producer {
         }
         let len = len as u32;
         let cap = self.s.capacity;
-        let head = self.s.head().load(Ordering::Relaxed);
+        let head = self.head;
         let tail = self.s.tail().load(Ordering::Acquire);
-        let free = cap - head.wrapping_sub(tail);
+        let used = head.wrapping_sub(tail);
+        if used > cap || tail % 4 != 0 {
+            return Err(RingError::Corrupt);
+        }
+        let free = cap - used;
         let record = LEN_SIZE + padded(len);
         let to_end = cap - (head & (cap - 1));
         let skip = if to_end < record { to_end } else { 0 };
         if skip + record > free {
             return Err(RingError::Full);
         }
-        Ok(Grant {
-            p: self,
-            head,
-            skip,
-            len,
-        })
+        Ok(Grant { p: self, skip, len })
     }
 
     /// Copies `msg` into the ring. Returns whether the consumer must be notified.
@@ -285,11 +294,11 @@ impl Producer {
     }
 
     /// Call when [`Producer::try_push`] returned [`RingError::Full`], before sleeping on the
-    /// `tail` word. Returns false if space was freed meanwhile and the push should be retried
-    /// instead of sleeping.
+    /// `tail` word. Returns false if space was freed meanwhile (or the ring is corrupt) and the
+    /// push should be retried instead of sleeping.
     pub fn prepare_wait(&mut self, len: usize) -> bool {
         self.s.producer_waiting().store(1, Ordering::SeqCst);
-        if self.try_reserve(len).is_ok() {
+        if !matches!(self.try_reserve(len), Err(RingError::Full)) {
             self.s.producer_waiting().store(0, Ordering::Relaxed);
             return false;
         }
@@ -297,11 +306,12 @@ impl Producer {
     }
 }
 
-/// Space reserved in the ring for one message.
+/// Space reserved in the ring for one message. Dropping it without [`Grant::commit`] publishes
+/// nothing.
 #[derive(Debug)]
+#[must_use = "nothing is sent until the grant is committed"]
 pub struct Grant<'a> {
     p: &'a mut Producer,
-    head: u32,
     skip: u32,
     len: u32,
 }
@@ -309,7 +319,7 @@ pub struct Grant<'a> {
 impl Grant<'_> {
     /// The message bytes, contiguous in shared memory.
     pub fn buf(&mut self) -> &mut [u8] {
-        let start = self.head.wrapping_add(self.skip).wrapping_add(LEN_SIZE);
+        let start = self.p.head.wrapping_add(self.skip).wrapping_add(LEN_SIZE);
         // SAFETY: the reserved bytes are owned by the producer until `head` is published, and do
         // not wrap.
         unsafe { core::slice::from_raw_parts_mut(self.p.s.data(start), self.len as usize) }
@@ -319,12 +329,12 @@ impl Grant<'_> {
     pub fn commit(self) -> bool {
         let s = self.p.s;
         if self.skip > 0 {
-            write_len(s.data(self.head), PAD);
+            write_len(s.data(self.p.head), PAD);
         }
-        let start = self.head.wrapping_add(self.skip);
+        let start = self.p.head.wrapping_add(self.skip);
         write_len(s.data(start), self.len);
-        let new_head = start.wrapping_add(LEN_SIZE + padded(self.len));
-        s.head().store(new_head, Ordering::SeqCst);
+        self.p.head = start.wrapping_add(LEN_SIZE + padded(self.len));
+        s.head().store(self.p.head, Ordering::SeqCst);
         s.consumer_waiting().swap(0, Ordering::SeqCst) != 0
     }
 }
@@ -333,35 +343,55 @@ impl Grant<'_> {
 #[derive(Debug)]
 pub struct Consumer {
     s: Shared,
+    tail: u32,
 }
 
 // SAFETY: see `Ring`.
 unsafe impl Send for Consumer {}
 
 impl Consumer {
-    /// Returns the oldest message, or `None` if the ring is empty. The message is freed when the
-    /// returned [`Message`] is released or dropped.
-    pub fn try_pop(&mut self) -> Option<Message<'_>> {
+    /// Returns the oldest message, `Ok(None)` if the ring is empty, or [`RingError::Corrupt`] if
+    /// the producer wrote an invalid index or record.
+    ///
+    /// The message is only consumed by [`Message::release`]; dropping it leaves it in the ring
+    /// and the next call returns it again.
+    pub fn try_pop(&mut self) -> Result<Option<Message<'_>>, RingError> {
         let cap = self.s.capacity;
-        let mut tail = self.s.tail().load(Ordering::Relaxed);
+        let mut tail = self.tail;
         let head = self.s.head().load(Ordering::Acquire);
-        if head == tail {
-            return None;
+        let mut avail = head.wrapping_sub(tail);
+        if avail == 0 {
+            return Ok(None);
+        }
+        if avail > cap || avail % 4 != 0 {
+            return Err(RingError::Corrupt);
         }
         let mut len = read_len(self.s.data(tail));
         if len == PAD {
-            tail = tail.wrapping_add(cap - (tail & (cap - 1)));
+            let skip = cap - (tail & (cap - 1));
+            if skip >= avail {
+                return Err(RingError::Corrupt);
+            }
+            tail = tail.wrapping_add(skip);
+            avail -= skip;
             len = read_len(self.s.data(tail));
         }
-        Some(Message { c: self, tail, len })
+        if len > cap / 2 - LEN_SIZE {
+            return Err(RingError::Corrupt);
+        }
+        let record = LEN_SIZE + padded(len);
+        if record > avail || (tail & (cap - 1)) + record > cap {
+            return Err(RingError::Corrupt);
+        }
+        Ok(Some(Message { c: self, tail, len }))
     }
 
-    /// True if at least one message is waiting.
+    /// True if the producer has published data that was not consumed yet.
     pub fn has_messages(&self) -> bool {
-        self.s.head().load(Ordering::Acquire) != self.s.tail().load(Ordering::Relaxed)
+        self.s.head().load(Ordering::Acquire) != self.tail
     }
 
-    /// Call when [`Consumer::try_pop`] returned `None`, before sleeping on the `head` word.
+    /// Call when [`Consumer::try_pop`] returned `Ok(None)`, before sleeping on the `head` word.
     /// Returns false if a message arrived meanwhile and the caller should pop instead of sleeping.
     pub fn prepare_wait(&mut self) -> bool {
         self.s.consumer_waiting().store(1, Ordering::SeqCst);
@@ -373,8 +403,9 @@ impl Consumer {
     }
 }
 
-/// A message read from the ring.
+/// A message read from the ring. Call [`Message::release`] to consume it.
 #[derive(Debug)]
+#[must_use = "a message stays in the ring until it is released"]
 pub struct Message<'a> {
     c: &'a mut Consumer,
     tail: u32,
@@ -382,27 +413,20 @@ pub struct Message<'a> {
 }
 
 impl Message<'_> {
-    /// The message bytes, borrowed from shared memory.
+    /// The message bytes, borrowed from shared memory. The length is validated; the content is
+    /// whatever the peer wrote and must be treated as untrusted input.
     pub fn bytes(&self) -> &[u8] {
         let start = self.tail.wrapping_add(LEN_SIZE);
-        // SAFETY: the bytes were published by the producer and stay ours until `tail` moves.
+        // SAFETY: `try_pop` checked that the record lies inside the data area and was published.
         unsafe { core::slice::from_raw_parts(self.c.s.data(start), self.len as usize) }
     }
 
-    /// Frees the message. Returns whether the producer must be notified.
+    /// Consumes the message. Returns whether the producer must be notified.
     pub fn release(self) -> bool {
         let s = self.c.s;
-        let new_tail = self.tail.wrapping_add(LEN_SIZE + padded(self.len));
-        core::mem::forget(self);
-        s.tail().store(new_tail, Ordering::SeqCst);
+        self.c.tail = self.tail.wrapping_add(LEN_SIZE + padded(self.len));
+        s.tail().store(self.c.tail, Ordering::SeqCst);
         s.producer_waiting().swap(0, Ordering::SeqCst) != 0
-    }
-}
-
-impl Drop for Message<'_> {
-    fn drop(&mut self) {
-        let new_tail = self.tail.wrapping_add(LEN_SIZE + padded(self.len));
-        self.c.s.tail().store(new_tail, Ordering::SeqCst);
     }
 }
 
@@ -412,7 +436,7 @@ fn write_len(p: *mut u8, len: u32) {
 }
 
 fn read_len(p: *mut u8) -> u32 {
-    // SAFETY: record headers are 4-aligned and were published by the producer.
+    // SAFETY: record headers are 4-aligned and inside the data area.
     u32::from_le(unsafe { (p as *const u32).read() })
 }
 
@@ -432,6 +456,17 @@ mod tests {
     fn ring(buf: &mut [Line], capacity: u32) -> Ring {
         let len = buf.len() * 64;
         unsafe { Ring::init(buf.as_mut_ptr().cast(), len, capacity) }.unwrap()
+    }
+
+    fn word(buf: &mut [Line], off: usize) -> &AtomicU32 {
+        unsafe { &*(buf.as_mut_ptr().cast::<u8>().add(off) as *const AtomicU32) }
+    }
+
+    fn pop(c: &mut Consumer) -> Option<Vec<u8>> {
+        let m = c.try_pop().unwrap()?;
+        let v = m.bytes().to_vec();
+        m.release();
+        Some(v)
     }
 
     #[test]
@@ -472,10 +507,8 @@ mod tests {
                 .map(|i| i as u8 ^ round)
                 .collect();
             p.try_push(&msg).unwrap();
-            let m = c.try_pop().unwrap();
-            assert_eq!(m.bytes(), &msg[..]);
-            m.release();
-            assert!(c.try_pop().is_none());
+            assert_eq!(pop(&mut c).unwrap(), msg);
+            assert!(c.try_pop().unwrap().is_none());
         }
     }
 
@@ -490,9 +523,9 @@ mod tests {
         assert_eq!(n, 5); // 5 records of 12 bytes in 64
         assert_eq!(p.try_push(&[0; 8]).unwrap_err(), RingError::Full);
         for i in 0..n {
-            assert_eq!(c.try_pop().unwrap().bytes(), &[i; 8]);
+            assert_eq!(pop(&mut c).unwrap(), [i; 8]);
         }
-        assert!(c.try_pop().is_none());
+        assert!(c.try_pop().unwrap().is_none());
     }
 
     #[test]
@@ -502,10 +535,11 @@ mod tests {
         let mut g = p.try_reserve(5).unwrap();
         g.buf().copy_from_slice(b"hello");
         g.commit();
+        drop(p.try_reserve(7).unwrap()); // an uncommitted grant publishes nothing
         p.try_push(&[]).unwrap();
-        assert_eq!(c.try_pop().unwrap().bytes(), b"hello");
-        assert_eq!(c.try_pop().unwrap().bytes(), b"");
-        assert!(c.try_pop().is_none());
+        assert_eq!(pop(&mut c).unwrap(), b"hello");
+        assert_eq!(pop(&mut c).unwrap(), b"");
+        assert!(c.try_pop().unwrap().is_none());
     }
 
     #[test]
@@ -513,16 +547,80 @@ mod tests {
         let mut buf = region(64);
         let (mut p, mut c) = ring(&mut buf, 64).split();
         assert!(!p.try_push(b"a").unwrap());
-        c.try_pop().unwrap().release();
+        assert!(!c.try_pop().unwrap().unwrap().release());
         assert!(c.prepare_wait());
         assert!(p.try_push(b"b").unwrap());
         assert!(!p.try_push(b"c").unwrap());
         assert!(!c.prepare_wait()); // messages pending
         while p.try_push(&[0; 20]).is_ok() {}
         assert!(p.prepare_wait(20));
-        let m = c.try_pop().unwrap();
-        assert!(m.release());
-        assert!(!c.try_pop().unwrap().release());
+        assert!(c.try_pop().unwrap().unwrap().release());
+        assert!(!c.try_pop().unwrap().unwrap().release());
+    }
+
+    #[test]
+    fn dropped_message_is_not_consumed() {
+        let mut buf = region(64);
+        let (mut p, mut c) = ring(&mut buf, 64).split();
+        while p.try_push(&[7; 20]).is_ok() {}
+        assert!(p.prepare_wait(20));
+        drop(c.try_pop().unwrap().unwrap());
+        assert_eq!(p.try_push(&[7; 20]).unwrap_err(), RingError::Full);
+        // the release that actually frees space reports the wake-up
+        assert!(c.try_pop().unwrap().unwrap().release());
+        p.try_push(&[8; 20]).unwrap();
+    }
+
+    #[test]
+    fn attach_resumes_indices() {
+        let mut buf = region(64);
+        let (mut p, mut c) = ring(&mut buf, 64).split();
+        p.try_push(b"one").unwrap();
+        p.try_push(b"two").unwrap();
+        assert_eq!(pop(&mut c).unwrap(), b"one");
+        let len = buf.len() * 64;
+        let r = unsafe { Ring::attach(buf.as_mut_ptr().cast(), len) }.unwrap();
+        let (mut p2, mut c2) = r.split();
+        p2.try_push(b"three").unwrap();
+        assert_eq!(pop(&mut c2).unwrap(), b"two");
+        assert_eq!(pop(&mut c2).unwrap(), b"three");
+    }
+
+    #[test]
+    fn corrupt_peer_indices() {
+        let mut buf = region(64);
+        let (mut p, mut c) = ring(&mut buf, 64).split();
+        // consumer claims to have read more than was written
+        word(&mut buf, TAIL_OFFSET).store(8, Ordering::SeqCst);
+        assert_eq!(p.try_push(b"x").unwrap_err(), RingError::Corrupt);
+        assert!(!p.prepare_wait(1));
+        word(&mut buf, TAIL_OFFSET).store(0, Ordering::SeqCst);
+        // producer claims more than the capacity, or a misaligned head
+        word(&mut buf, HEAD_OFFSET).store(68, Ordering::SeqCst);
+        assert_eq!(c.try_pop().unwrap_err(), RingError::Corrupt);
+        word(&mut buf, HEAD_OFFSET).store(6, Ordering::SeqCst);
+        assert_eq!(c.try_pop().unwrap_err(), RingError::Corrupt);
+    }
+
+    #[test]
+    fn corrupt_record_lengths() {
+        for (len, head) in [(29u32, 36u32), (8, 8), (PAD, 64)] {
+            let mut buf = region(64);
+            let (_p, mut c) = ring(&mut buf, 64).split();
+            word(&mut buf, HEADER_SIZE).store(len, Ordering::SeqCst);
+            word(&mut buf, HEAD_OFFSET).store(head, Ordering::SeqCst);
+            assert_eq!(c.try_pop().unwrap_err(), RingError::Corrupt, "len {len:#x}");
+        }
+        // a record placed so that it would run past the end of the data area
+        let mut buf = region(64);
+        let (mut p, mut c) = ring(&mut buf, 64).split();
+        for _ in 0..3 {
+            p.try_push(&[0; 12]).unwrap(); // 16 bytes each
+            pop(&mut c).unwrap();
+        }
+        word(&mut buf, HEADER_SIZE + 48).store(20, Ordering::SeqCst);
+        word(&mut buf, HEAD_OFFSET).store(48 + 24 + 16, Ordering::SeqCst);
+        assert_eq!(c.try_pop().unwrap_err(), RingError::Corrupt);
     }
 
     #[test]
@@ -547,7 +645,7 @@ mod tests {
             s.spawn(move || {
                 let mut next = 0u32;
                 while next < N {
-                    let Some(m) = c.try_pop() else {
+                    let Some(m) = c.try_pop().unwrap() else {
                         std::hint::spin_loop();
                         continue;
                     };
@@ -557,6 +655,7 @@ mod tests {
                     for (j, &x) in b[4..].iter().enumerate() {
                         assert_eq!(x, (next as usize + j) as u8);
                     }
+                    m.release();
                     next += 1;
                 }
             });
