@@ -489,6 +489,25 @@ struct BlkInner {
     data_base: RefCell<Option<Manifest>>,
     lock: RefCell<Option<VolumeLock>>,
     fifo: Fifo,
+    /// The engine's memory, for indirect requests (data by descriptor into guest RAM).
+    engine_memory: RefCell<Option<Uint8Array>>,
+}
+
+/// The engine memory as seen from the FS Worker: a view of its `SharedArrayBuffer`.
+struct JsEngineMemory(Uint8Array);
+
+impl crate::EngineMemory for JsEngineMemory {
+    fn size(&self) -> u64 {
+        u64::from(self.0.length())
+    }
+    fn read(&self, addr: u64, buf: &mut [u8]) {
+        let a = addr as u32;
+        self.0.subarray(a, a + buf.len() as u32).copy_to(buf);
+    }
+    fn write(&mut self, addr: u64, data: &[u8]) {
+        let a = addr as u32;
+        self.0.subarray(a, a + data.len() as u32).copy_from(data);
+    }
 }
 
 /// The pod's two block devices for the FS Worker: `webpod-root` (lazy read-only base image)
@@ -550,6 +569,7 @@ impl BlockVolumes {
             data_base: RefCell::new(None),
             lock: RefCell::new(lock),
             fifo: Fifo::default(),
+            engine_memory: RefCell::new(None),
         };
         Ok(BlockVolumes {
             inner: Rc::new(inner),
@@ -594,6 +614,14 @@ impl BlockVolumes {
         };
     }
 
+    /// The engine's memory (the `SharedArrayBuffer` its rings and guest RAM live in): enables
+    /// indirect requests, whose data the FS Worker reads from and writes to it in place
+    /// (`docs/design/blk-indirect.md`).
+    #[wasm_bindgen(js_name = setEngineMemory)]
+    pub fn set_engine_memory(&self, memory: JsValue) {
+        *self.inner.engine_memory.borrow_mut() = Some(Uint8Array::new(&memory));
+    }
+
     /// Handles a batch of block request messages for disk `serial`; resolves to the encoded
     /// completion messages, in request order.
     pub fn handle(&self, serial: String, msgs: Array) -> Promise {
@@ -602,13 +630,15 @@ impl BlockVolumes {
             let _t = inner.fifo.ticket().await;
             let msgs: Vec<Vec<u8>> = msgs.iter().map(|m| Uint8Array::new(&m).to_vec()).collect();
             let refs: Vec<&[u8]> = msgs.iter().map(Vec::as_slice).collect();
+            let mut mem = inner.engine_memory.borrow().clone().map(JsEngineMemory);
+            let mem = mem.as_mut().map(|m| m as &mut dyn crate::EngineMemory);
             let completions = if serial == "webpod-root" {
                 let mut srv = inner
                     .root
                     .borrow_mut()
                     .take()
                     .ok_or_else(|| JsValue::from_str("closed"))?;
-                let c = srv.handle_batch(&refs).await;
+                let c = srv.handle_batch_in(&refs, mem).await;
                 *inner.root.borrow_mut() = Some(srv);
                 c
             } else {
@@ -617,7 +647,7 @@ impl BlockVolumes {
                     .borrow_mut()
                     .take()
                     .ok_or_else(|| JsValue::from_str("closed"))?;
-                let c = srv.handle_batch(&refs).await;
+                let c = srv.handle_batch_in(&refs, mem).await;
                 *inner.data.borrow_mut() = Some(srv);
                 c
             };

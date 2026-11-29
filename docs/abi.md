@@ -120,8 +120,8 @@ Completion (host -> engine): 12-byte header, then data.
 | 12 | data | |
 
 A request's data must fit one message (`capacity / 2 - 4 - 24`); with the default 1 MiB ring the
-engine uses `max_transfer = 256 KiB`. Proposed extension (not implemented): data by descriptor into guest RAM
-for large IN/OUT, `docs/design/blk-indirect.md`. The host validates every header (unknown `op` -> UNSUPP;
+engine uses `max_transfer = 256 KiB`. Extension (opt-in; host side implemented, engine pending): data by
+descriptor into guest RAM for large IN/OUT, `docs/design/blk-indirect.md`. The host validates every header (unknown `op` -> UNSUPP;
 misaligned, out-of-range or oversized `len` -> IOERR) and never panics. The codec lives in
 `webpod_abi::blk`.
 

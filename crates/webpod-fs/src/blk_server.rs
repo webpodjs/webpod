@@ -1,8 +1,8 @@
 //! Serves channel-mode block requests (`webpod_abi::blk`) from a [`BlockDevice`].
 
 use webpod_abi::blk::{
-    COMPLETION_HEADER_SIZE, ID_LEN, Request as BlkRequest, SECTOR_SIZE, Status, decode_request,
-    write_completion_header,
+    COMPLETION_HEADER_SIZE, ID_LEN, Request as BlkRequest, SECTOR_SIZE, Segment, Status,
+    decode_request_indirect, write_completion_header,
 };
 
 use crate::batch::Request;
@@ -35,6 +35,30 @@ impl Completion {
     }
 }
 
+/// The engine memory indirect requests point into (guest RAM in the engine's
+/// `SharedArrayBuffer`, `docs/design/blk-indirect.md`). Segments are validated against
+/// [`EngineMemory::size`] before any access.
+pub trait EngineMemory {
+    /// Bytes addressable by segments.
+    fn size(&self) -> u64;
+    /// Copies `buf.len()` bytes at `addr` into `buf`.
+    fn read(&self, addr: u64, buf: &mut [u8]);
+    /// Copies `data` to `addr`.
+    fn write(&mut self, addr: u64, data: &[u8]);
+}
+
+impl EngineMemory for Vec<u8> {
+    fn size(&self) -> u64 {
+        self.len() as u64
+    }
+    fn read(&self, addr: u64, buf: &mut [u8]) {
+        buf.copy_from_slice(&self[addr as usize..addr as usize + buf.len()]);
+    }
+    fn write(&mut self, addr: u64, data: &[u8]) {
+        self[addr as usize..addr as usize + data.len()].copy_from_slice(data);
+    }
+}
+
 /// Translates batches of block request messages into [`BlockDevice::submit`] calls.
 ///
 /// Requests of one batch are submitted together, so contiguous reads and writes are merged and
@@ -57,6 +81,8 @@ enum Plan {
 
 enum Kind {
     Read,
+    /// An indirect read: the data goes to these segments of the engine memory.
+    ReadInto(Vec<Segment>),
     Other,
 }
 
@@ -95,8 +121,18 @@ impl<D: BlockDevice> BlkServer<D> {
         self.corrupt
     }
 
-    /// Handles one batch of request messages.
+    /// Handles one batch of request messages (indirect requests are UNSUPP).
     pub async fn handle_batch(&mut self, msgs: &[&[u8]]) -> Vec<Completion> {
+        self.handle_batch_in(msgs, None).await
+    }
+
+    /// Handles one batch of request messages; indirect requests read and write `mem`.
+    pub async fn handle_batch_in(
+        &mut self,
+        msgs: &[&[u8]],
+        mut mem: Option<&mut dyn EngineMemory>,
+    ) -> Vec<Completion> {
+        let mem_size = mem.as_ref().map_or(0, |m| m.size());
         let geometry = self.dev.geometry();
         let bs = u64::from(geometry.block_size);
         let per_block = bs / u64::from(SECTOR_SIZE);
@@ -104,7 +140,7 @@ impl<D: BlockDevice> BlkServer<D> {
         let mut plans: Vec<(u32, Plan)> = Vec::with_capacity(msgs.len());
 
         for msg in msgs {
-            let (id, req) = match decode_request(msg, self.max_read_len) {
+            let (id, req) = match decode_request_indirect(msg, self.max_read_len, mem_size) {
                 Ok(r) => r,
                 Err(rej) => {
                     match rej.id {
@@ -141,6 +177,28 @@ impl<D: BlockDevice> BlkServer<D> {
                         lba,
                         data: data.to_vec(),
                     });
+                    Kind::Other
+                }
+                BlkRequest::ReadIndirect { len, segments, .. } => {
+                    reqs.push(Request::Read {
+                        lba,
+                        buf: vec![0; len as usize],
+                    });
+                    Kind::ReadInto(segments.iter().collect())
+                }
+                BlkRequest::WriteIndirect { len, segments, .. } => {
+                    // Decoded only with memory, against its size.
+                    let Some(m) = mem.as_deref_mut() else {
+                        plans.push((id, Plan::Done(Status::IoErr, Vec::new())));
+                        continue;
+                    };
+                    let mut data = vec![0; len as usize];
+                    let mut pos = 0;
+                    for s in segments.iter() {
+                        m.read(s.addr, &mut data[pos..pos + s.len as usize]);
+                        pos += s.len as usize;
+                    }
+                    reqs.push(Request::Write { lba, data });
                     Kind::Other
                 }
                 BlkRequest::Flush => {
@@ -201,6 +259,16 @@ impl<D: BlockDevice> BlkServer<D> {
                         None => {
                             let data = match (kind, reqs[range.start].take()) {
                                 (Kind::Read, Some(Request::Read { buf, .. })) => buf,
+                                (Kind::ReadInto(segs), Some(Request::Read { buf, .. })) => {
+                                    if let Some(m) = mem.as_deref_mut() {
+                                        let mut pos = 0;
+                                        for s in segs {
+                                            m.write(s.addr, &buf[pos..pos + s.len as usize]);
+                                            pos += s.len as usize;
+                                        }
+                                    }
+                                    Vec::new()
+                                }
                                 _ => Vec::new(),
                             };
                             Completion {
@@ -245,6 +313,66 @@ mod tests {
     fn run<D: BlockDevice>(srv: &mut BlkServer<D>, msgs: &[Vec<u8>]) -> Vec<Completion> {
         let refs: Vec<&[u8]> = msgs.iter().map(Vec::as_slice).collect();
         block_on(srv.handle_batch(&refs))
+    }
+
+    fn indirect(id: u32, op: Op, sector: u64, segs: &[Segment]) -> Vec<u8> {
+        let len = segs.iter().map(|s| s.len).sum();
+        let mut m = RequestHeader {
+            id,
+            op: op as u8,
+            flags: webpod_abi::blk::FLAG_INDIRECT,
+            sector,
+            len,
+        }
+        .encode()
+        .to_vec();
+        m.extend_from_slice(&(segs.len() as u32).to_le_bytes());
+        m.extend_from_slice(&[0; 4]);
+        for s in segs {
+            m.extend_from_slice(&s.encode());
+        }
+        m
+    }
+
+    #[test]
+    fn indirect_requests_move_data_through_engine_memory() {
+        let mut srv = BlkServer::new(MemoryBlockDevice::new(4096, 256), "d", 4096);
+        let mut ram = vec![0u8; 1 << 20];
+        for (i, b) in ram[..12288].iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        let seg = |addr, len| Segment { addr, len };
+        // Write 12 KiB from three uneven pieces, then read it back elsewhere, split differently.
+        let w = indirect(
+            1,
+            Op::Out,
+            8,
+            &[seg(0, 1000), seg(1000, 7192), seg(8192, 4096)],
+        );
+        let r = indirect(2, Op::In, 8, &[seg(500_000, 5000), seg(600_000, 7288)]);
+        let refs = [w.as_slice(), r.as_slice()];
+        let c = block_on(srv.handle_batch_in(&refs, Some(&mut ram)));
+        assert_eq!(
+            c.iter()
+                .map(|c| (c.id, c.status, c.data.len()))
+                .collect::<Vec<_>>(),
+            [(1, Status::Ok, 0), (2, Status::Ok, 0)],
+            "indirect reads complete without inline data"
+        );
+        let mut back = ram[500_000..505_000].to_vec();
+        back.extend_from_slice(&ram[600_000..607_288]);
+        assert_eq!(back, &ram[..12288]);
+        // Larger than the ring could carry inline (max_read_len 4096), still fine.
+        assert_eq!(srv.device().as_bytes()[4096..16384], ram[..12288]);
+        // Bad segments fail alone; without engine memory the flag is unsupported.
+        let bad = indirect(3, Op::In, 8, &[seg((1 << 20) - 512, 1024)]);
+        let refs = [bad.as_slice(), r.as_slice()];
+        let c = block_on(srv.handle_batch_in(&refs, Some(&mut ram)));
+        assert_eq!((c[0].status, c[1].status), (Status::IoErr, Status::Ok));
+        assert_eq!(
+            run(&mut srv, std::slice::from_ref(&r))[0].status,
+            Status::Unsupp
+        );
     }
 
     #[test]
