@@ -51,19 +51,6 @@ fn normalize(pem: &str) -> String {
     pem
 }
 
-/// Removes `pem` (a CA installed earlier) from `file`.
-fn remove(file: &Path, pem: &str) -> io::Result<()> {
-    let existing = fs::read_to_string(file)?;
-    let pem = pem.trim();
-    if existing.contains(pem) {
-        fs::write(
-            file,
-            existing.replace(&format!("{pem}\n"), "").replace(pem, ""),
-        )?;
-    }
-    Ok(())
-}
-
 /// FNV-1a, to give each CA its own anchor file name.
 fn fingerprint(pem: &str) -> u64 {
     pem.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
@@ -73,20 +60,39 @@ fn fingerprint(pem: &str) -> u64 {
 
 /// Appends `pem` to `file` unless already present. Returns whether it wrote.
 fn append(file: &Path, pem: &str) -> io::Result<bool> {
+    update(file, None, pem)
+}
+
+/// Takes `previous` (a CA installed before) out of `file` and appends `pem` unless present: one
+/// read and at most one write, which matters for large bundles on a lazily loaded root (the first
+/// write copies the file up into the overlay). Returns whether it wrote.
+fn update(file: &Path, previous: Option<&str>, pem: &str) -> io::Result<bool> {
     let existing = fs::read_to_string(file)?;
-    if existing.contains(pem.trim()) {
+    let mut out = match previous.map(str::trim) {
+        Some(p) if existing.contains(p) => existing.replace(&format!("{p}\n"), "").replace(p, ""),
+        _ => existing.clone(),
+    };
+    if !out.contains(pem.trim()) {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(pem);
+    }
+    if out == existing {
         return Ok(false);
     }
-    let sep = if existing.is_empty() || existing.ends_with('\n') {
-        ""
-    } else {
-        "\n"
-    };
-    let mut out = existing;
-    out.push_str(sep);
-    out.push_str(pem);
     fs::write(file, out)?;
     Ok(true)
+}
+
+/// Existing files among `paths`, each once: a symlink (e.g. Alpine's /etc/ssl/cert.pem) and the
+/// file it names are the same store.
+fn unique_files(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    paths
+        .into_iter()
+        .filter(|f| f.is_file() && seen.insert(fs::canonicalize(f).unwrap_or_else(|_| f.clone())))
+        .collect()
 }
 
 fn write_new(file: &Path, contents: &str) -> io::Result<()> {
@@ -156,25 +162,15 @@ pub fn install(root: &Path, pem: &str) -> Report {
             warn(&anchor.to_string_lossy(), &e);
         }
     }
-    if let Some(previous) = &previous {
-        let stores = BUNDLES
-            .iter()
-            .map(|b| at(root, b))
-            .chain(certifi_bundles(root));
-        for file in stores.filter(|f| f.is_file()) {
-            if let Err(e) = remove(&file, previous) {
-                warn(&file.to_string_lossy(), &e);
-            }
-        }
-    }
-
+    // One read and at most one write per store: the previous CA out, this one in.
     let mut bundle = None;
+    let stores = unique_files(BUNDLES.iter().map(|b| at(root, b)));
     for path in BUNDLES {
         let file = at(root, path);
-        if !file.is_file() {
+        if !stores.contains(&file) {
             continue;
         }
-        match append(&file, &pem) {
+        match update(&file, previous.as_deref(), &pem) {
             Ok(_) => {
                 bundle.get_or_insert(*path);
             }
@@ -193,8 +189,8 @@ pub fn install(root: &Path, pem: &str) -> Report {
         }
     };
 
-    for file in certifi_bundles(root) {
-        if let Err(e) = append(&file, &pem) {
+    for file in unique_files(certifi_bundles(root)) {
+        if let Err(e) = update(&file, previous.as_deref(), &pem) {
             warn(&file.to_string_lossy(), &e);
         }
     }

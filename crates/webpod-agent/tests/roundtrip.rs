@@ -565,6 +565,8 @@ fn install_ca_appends_to_trust_stores_and_env() {
     }
     let system = "-----BEGIN CERTIFICATE-----\nU1lTVEVN\n-----END CERTIFICATE-----";
     std::fs::write(p("/etc/ssl/certs/ca-certificates.crt"), system).unwrap();
+    // Alpine: the LibreSSL bundle path is a symlink to the same store.
+    std::os::unix::fs::symlink("certs/ca-certificates.crt", p("/etc/ssl/cert.pem")).unwrap();
     std::fs::write(
         p("/usr/lib/python3.11/site-packages/certifi/cacert.pem"),
         "CERTIFI\n",
