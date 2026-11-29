@@ -380,12 +380,12 @@ window.__restore = async (snap, { worker = null } = {}) => {
   return { engineMs: Math.round(tBoot), fillMs: Math.round(tFill), totalMs: Math.round(performance.now() - t) };
 };
 
-/** Engine statistics of the current engine (src/include/qemu/webpod-stats.h, layout v2). */
+/** Engine statistics of the current engine (src/include/qemu/webpod-stats.h, layout v3). */
 window.__stats = () => {
   const e = window.__engine;
   const c = window.__channels;
   if (!e?.stats || !c) return null;
-  const v = new DataView(c.memory, e.stats.offset, 104);
+  const v = new DataView(c.memory, e.stats.offset, 112);
   const u64 = (o) => Number(v.getBigUint64(o, true));
   return {
     threshold: v.getInt32(8, true), version: v.getUint32(12, true),
@@ -393,6 +393,7 @@ window.__stats = () => {
     instantiations: u64(32), rejects: u64(40), mainLoopIters: u64(48),
     bqlWaitMs: Math.round(v.getFloat64(56, true)), bqlContended: u64(64), chardevTxFull: u64(72),
     netTxFull: u64(80), blkRingFull: u64(88), p9RingFull: u64(96),
+    mainLoopPhase: v.getUint32(104, true), pollTimeoutMs: v.getInt32(108, true),
   };
 };
 window.__jitStats = window.__stats;

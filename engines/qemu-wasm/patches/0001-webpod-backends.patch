@@ -360,7 +360,7 @@ index d60ce4b..6cabcfe 100644
              res = ((wasm_func_ptr)(fidx))(&ctx);
          }
 diff --git a/util/main-loop.c b/util/main-loop.c
-index 797b640..94e43d3 100644
+index 797b640..c9c481a 100644
 --- a/util/main-loop.c
 +++ b/util/main-loop.c
 @@ -23,6 +23,9 @@
@@ -373,7 +373,39 @@ index 797b640..94e43d3 100644
  #include "qapi/error.h"
  #include "qemu/cutils.h"
  #include "qemu/timer.h"
-@@ -562,6 +565,9 @@ void main_loop_poll_remove_notifier(Notifier *notify)
+@@ -298,6 +301,12 @@ static int os_host_main_loop_wait(int64_t timeout)
+     GMainContext *context = g_main_context_default();
+     int ret;
+ 
++#ifdef CONFIG_WEBPOD_CHARDEV
++#define WEBPOD_PHASE(n) do { if (&webpod_stats) { webpod_stats.main_loop_phase = (n); } } while (0)
++#else
++#define WEBPOD_PHASE(n) do { } while (0)
++#endif
++    WEBPOD_PHASE(1); /* acquiring the glib context */
+     g_main_context_acquire(context);
+ 
+     glib_pollfds_fill(&timeout);
+@@ -305,10 +314,18 @@ static int os_host_main_loop_wait(int64_t timeout)
+     qemu_mutex_unlock_iothread();
+     replay_mutex_unlock();
+ 
++#ifdef CONFIG_WEBPOD_CHARDEV
++    if (&webpod_stats) {
++        webpod_stats.poll_timeout_ms = timeout < 0 ? -1 : (int32_t)MIN(timeout / 1000000, INT32_MAX);
++    }
++#endif
++    WEBPOD_PHASE(2); /* in poll */
+     ret = qemu_poll_ns((GPollFD *)gpollfds->data, gpollfds->len, timeout);
+ 
++    WEBPOD_PHASE(3); /* re-acquiring the BQL */
+     replay_mutex_lock();
+     qemu_mutex_lock_iothread();
++    WEBPOD_PHASE(0); /* dispatching */
+ 
+     glib_pollfds_poll();
+ 
+@@ -562,6 +579,9 @@ void main_loop_poll_remove_notifier(Notifier *notify)
  
  void main_loop_wait(int nonblocking)
  {

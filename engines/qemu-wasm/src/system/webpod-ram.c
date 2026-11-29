@@ -43,7 +43,7 @@ static void webpod_announce_ram(Notifier *notifier, void *data)
 static Notifier webpod_ram_notifier = { .notify = webpod_announce_ram };
 
 /* 1500: INSTANTIATE_NUM of tcg/wasm32.h, overridable with WEBPOD_JIT_THRESHOLD. */
-WebpodStats webpod_stats = { .threshold = 1500, .version = 2 };
+WebpodStats webpod_stats = { .threshold = 1500, .version = 3 };
 
 static void webpod_ram_init(void)
 {
