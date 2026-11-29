@@ -3,10 +3,11 @@
 | Name | Source | Contents |
 |---|---|---|
 | `base` | `alpine:3.20` | busybox, apk, musl |
-| `node` | `node:22-alpine` | Node.js 22 LTS, npm, npx, corepack (pnpm / yarn) |
+| `node` | `node:22-alpine` | Node.js 22 LTS, npm, npx, yarn 1, `pnpm`/`pnpx` via corepack (downloaded on first use) |
 | `python` | `python:3.12-alpine` | Python 3.12, pip, venv |
 
-Each `<name>/source` pins an OCI image by digest. Build with:
+Each `<name>/source` pins an OCI image by digest; an optional `<name>/add/` tree is layered on
+top (root-owned), e.g. the `pnpm`/`pnpx` corepack shims in `node`. Build with:
 
 ```sh
 images/build.sh # all, into dist/images/<name>/

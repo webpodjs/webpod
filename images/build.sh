@@ -12,7 +12,10 @@ for name in $names; do
   ref=$(grep -v '^#' "images/$name/source" | head -n 1)
   echo "== $name ($ref)"
   log="$out/$name.log"
-  target/release/webpod-build build "$ref" -o "$out/$name" > "$log" 2>&1 || { cat "$log"; exit 1; }
+  add=""
+  [ -d "images/$name/add" ] && add="--add images/$name/add"
+  # shellcheck disable=SC2086
+  target/release/webpod-build build "$ref" -o "$out/$name" $add > "$log" 2>&1 || { cat "$log"; exit 1; }
   rm -f "$log"
   python3 - "$out/$name/build.json" <<'EOF' 2>/dev/null || cat "$out/$name/build.json"
 import json, sys

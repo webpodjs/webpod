@@ -57,6 +57,60 @@ pub struct BuildOptions {
     pub mkfs: String,
     pub keep_tar: bool,
     pub cache: PathBuf,
+    /// Host directories added on top of the image, in order (owned by root, mtime = epoch).
+    pub add: Vec<PathBuf>,
+}
+
+/// A tar layer from a host directory: sorted walk, root ownership, `mtime` for everything.
+pub fn dir_layer(dir: &Path, mtime: u64) -> Result<Vec<u8>> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut b = tar::Builder::new(Vec::new());
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel) = stack.pop() {
+        let abs = dir.join(&rel);
+        let mut names: Vec<_> = fs::read_dir(&abs)
+            .map_err(err(&abs))?
+            .map(|e| e.map(|e| e.file_name()))
+            .collect::<io::Result<_>>()
+            .map_err(err(&abs))?;
+        names.sort();
+        let mut subdirs = Vec::new();
+        for name in names {
+            let r = rel.join(&name);
+            let p = dir.join(&r);
+            let m = fs::symlink_metadata(&p).map_err(err(&p))?;
+            let mut h = tar::Header::new_gnu();
+            h.set_uid(0);
+            h.set_gid(0);
+            h.set_mtime(mtime);
+            h.set_mode(m.permissions().mode() & 0o7777);
+            let ft = m.file_type();
+            if ft.is_symlink() {
+                h.set_entry_type(tar::EntryType::Symlink);
+                h.set_size(0);
+                let target = fs::read_link(&p).map_err(err(&p))?;
+                b.append_link(&mut h, &r, &target).map_err(err(&p))?;
+            } else if ft.is_dir() {
+                h.set_entry_type(tar::EntryType::Directory);
+                h.set_size(0);
+                b.append_data(&mut h, &r, io::empty()).map_err(err(&p))?;
+                subdirs.push(r);
+            } else if ft.is_file() {
+                h.set_entry_type(tar::EntryType::Regular);
+                h.set_size(m.len());
+                b.append_data(&mut h, &r, File::open(&p).map_err(err(&p))?)
+                    .map_err(err(&p))?;
+            } else {
+                return Err(format!(
+                    "{}: only files, directories and symlinks can be added",
+                    p.display()
+                ));
+            }
+        }
+        // Depth-first in name order: push in reverse so the first name is visited first.
+        stack.extend(subdirs.into_iter().rev());
+    }
+    b.into_inner().map_err(|e| e.to_string())
 }
 
 /// Unix time of an RFC 3339 timestamp (`2024-01-26T23:44:41.23Z`), seconds, UTC offsets honoured.
@@ -192,11 +246,29 @@ pub fn build(o: &BuildOptions) -> Result<Value> {
     let cfg_bytes = serde_json::to_vec_pretty(&cfg).map_err(|e| e.to_string())?;
     fs::write(o.out.join("image.json"), &cfg_bytes).map_err(err(&o.out))?;
 
+    let epoch = std::env::var("SOURCE_DATE_EPOCH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .or_else(|| image.config["created"].as_str().and_then(parse_rfc3339))
+        .unwrap_or(0)
+        .max(0);
+    let added = o
+        .add
+        .iter()
+        .map(|d| dir_layer(d, epoch as u64))
+        .collect::<Result<Vec<_>>>()?;
+
     let tar_path = o.out.join("root.tar");
     let tar_file = BufWriter::new(File::create(&tar_path).map_err(err(&tar_path))?);
     let layers = image.layers.clone();
-    let mut open = |i: usize| oci::open_layer(&layers[i]);
-    let (w, stats) = flatten(layers.len(), &mut open, &extras(&cfg_bytes), tar_file)
+    let mut open = |i: usize| -> io::Result<Box<dyn io::Read>> {
+        match layers.get(i) {
+            Some(p) => oci::open_layer(p),
+            None => Ok(Box::new(io::Cursor::new(added[i - layers.len()].clone()))),
+        }
+    };
+    let total = layers.len() + added.len();
+    let (w, stats) = flatten(total, &mut open, &extras(&cfg_bytes), tar_file)
         .map_err(|e| format!("flatten: {e}"))?;
     w.into_inner()
         .map_err(|e| e.into_error().to_string())?
@@ -204,12 +276,6 @@ pub fn build(o: &BuildOptions) -> Result<Value> {
         .map_err(err(&tar_path))?;
     let _ = fs::remove_dir_all(o.out.join(".docker-archive"));
 
-    let epoch = std::env::var("SOURCE_DATE_EPOCH")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .or_else(|| image.config["created"].as_str().and_then(parse_rfc3339))
-        .unwrap_or(0)
-        .max(0);
     let uuid = uuid_from(&image.config_digest);
     let erofs = o.out.join("root.erofs");
     let _ = fs::remove_file(&erofs);
@@ -251,6 +317,7 @@ pub fn build(o: &BuildOptions) -> Result<Value> {
         "configDigest": image.config_digest,
         "platform": format!("{}/{}", o.platform.os, o.platform.arch),
         "layers": image.layers.len(),
+        "added": o.add.iter().map(|d| d.display().to_string()).collect::<Vec<_>>(),
         "entries": stats.entries,
         "whiteouts": stats.whiteouts,
         "droppedLinks": stats.dropped_links,
@@ -296,6 +363,45 @@ mod tests {
             json!({"env": ["PATH=/usr/bin", "LANG=C"], "workingDir": "/app", "cmd": ["node"]})
         );
         assert_eq!(image_json(&json!({})), json!({"env": []}));
+    }
+
+    #[test]
+    fn dir_layers_are_sorted_and_owned_by_root() {
+        let d = std::env::temp_dir().join(format!("webpod-dir-layer-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("usr/local/bin")).unwrap();
+        fs::write(d.join("usr/local/bin/b"), "b").unwrap();
+        fs::write(d.join("a"), "a").unwrap();
+        std::os::unix::fs::symlink("../lib/x.js", d.join("usr/local/bin/pnpm")).unwrap();
+        let layer = dir_layer(&d, 42).unwrap();
+        let mut ar = tar::Archive::new(io::Cursor::new(layer.clone()));
+        let got: Vec<(String, u64, u64)> = ar
+            .entries()
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                (
+                    e.path().unwrap().display().to_string(),
+                    e.header().uid().unwrap(),
+                    e.header().mtime().unwrap(),
+                )
+            })
+            .collect();
+        let names: Vec<&str> = got.iter().map(|g| g.0.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "a",
+                "usr",
+                "usr/local",
+                "usr/local/bin",
+                "usr/local/bin/b",
+                "usr/local/bin/pnpm"
+            ]
+        );
+        assert!(got.iter().all(|g| g.1 == 0 && g.2 == 42));
+        assert_eq!(dir_layer(&d, 42).unwrap(), layer, "deterministic");
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

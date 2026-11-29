@@ -12,11 +12,13 @@ use webpod_fs::image::{Manifest, hash_chunk};
 
 const USAGE: &str = "usage:
   webpod-build build <source> -o OUT_DIR [--platform os/arch] [--creds user:pass]
-                     [--chunk-size BYTES] [--compress lz4|lz4hc|...] [--mkfs PATH] [--keep-tar]
+                     [--chunk-size BYTES] [--compress lz4|lz4hc|...] [--add DIR]...
+                     [--mkfs PATH] [--keep-tar]
       Build a webpod image from an OCI image. <source> is a registry reference
       (alpine:3.20, ghcr.io/org/img@sha256:...), oci:DIR (OCI image layout) or
       docker-archive:FILE (docker save). Writes OUT_DIR/root.erofs, root.erofs.wpim,
-      image.json and build.json. Needs mkfs.erofs (erofs-utils >= 1.7). Registry
+      image.json and build.json. --add puts a host directory on top of the image
+      (root-owned). Needs mkfs.erofs (erofs-utils >= 1.7). Registry
       blobs are cached in $WEBPOD_BUILD_CACHE (default ~/.cache/webpod-build).
   webpod-build manifest <image> [--chunk-size BYTES] [-o OUT]
       Write the chunk manifest of a block image (default chunk size 262144,
@@ -47,6 +49,7 @@ fn build_cmd(args: &[String]) -> Result<(), String> {
     let mut compress = None;
     let mut mkfs = "mkfs.erofs".to_string();
     let mut keep_tar = false;
+    let mut add = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = || it.next().cloned().ok_or_else(|| USAGE.to_string());
@@ -65,6 +68,7 @@ fn build_cmd(args: &[String]) -> Result<(), String> {
             "--compress" => compress = Some(val()?),
             "--mkfs" => mkfs = val()?,
             "--keep-tar" => keep_tar = true,
+            "--add" => add.push(std::path::PathBuf::from(val()?)),
             _ if source.is_none() && !a.starts_with('-') => source = Some(a.clone()),
             _ => return Err(USAGE.into()),
         }
@@ -85,6 +89,7 @@ fn build_cmd(args: &[String]) -> Result<(), String> {
         mkfs,
         keep_tar,
         cache,
+        add,
     };
     let summary = build::build(&opts)?;
     println!(
