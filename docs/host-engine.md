@@ -54,6 +54,8 @@ type DeviceSpec = {
   capacity: number, // ring data bytes, each direction (abi.md defaults)
   name?: "org.webpod.agent", // agent: virtserialport name
   serial?: "webpod-root" | "webpod-data", sizeBytes?: number, readOnly?: boolean, // blk
+  blockSize?: number, // blk: guest logical/physical block size (default 4096); the
+                                        // FS Worker rejects requests not aligned to it
   vnet_hdr?: false, mac?: string, // net
   msize?: number, // 9p: virtio-9p, mount tag = id ("webpod-ws"), PDUs passed through
 }

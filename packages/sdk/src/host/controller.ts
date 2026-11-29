@@ -30,6 +30,8 @@ export interface DeviceSpec {
   serial?: string;
   sizeBytes?: number;
   readOnly?: boolean;
+  /** blk: logical (and physical) block size the guest must use; I/O is aligned to it. */
+  blockSize?: number;
   vnet_hdr?: false;
   mac?: string;
   /** 9p: largest 9P message; the mount tag is `id`. */
@@ -81,6 +83,8 @@ export interface BlockAttachment {
   serial: string;
   sizeBytes: number;
   readOnly?: boolean;
+  /** Default 4096: the FS Worker's BlkServer only accepts block-aligned requests. */
+  blockSize?: number;
   attach(rings: DeviceRings): void | Promise<void>;
   detach?(): void | Promise<void>;
 }
@@ -205,7 +209,7 @@ export class PodHost {
     add("agent", { name: "org.webpod.agent" });
     const attach: [DeviceSpec, NetAttachment | BlockAttachment | ShareAttachment][] = [];
     for (const b of options.blocks ?? []) {
-      attach.push([add("blk", { serial: b.serial, sizeBytes: b.sizeBytes, readOnly: b.readOnly ?? false }), b]);
+      attach.push([add("blk", { serial: b.serial, sizeBytes: b.sizeBytes, readOnly: b.readOnly ?? false, blockSize: b.blockSize ?? 4096 }), b]);
     }
     for (const s of options.shares ?? []) {
       const capacity = Math.max(CAPACITY["9p"], 2 ** Math.ceil(Math.log2(2 * (s.msize + 4))));

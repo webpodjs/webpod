@@ -105,8 +105,18 @@ export function createStaticHandler({ roots, sdkDist }) {
       const file = await find(path);
       if (!file) return send(res, 404, 'not found\n', headers);
       const type = TYPES[extname(file)] ?? 'application/octet-stream';
+      // Byte ranges: lazily loaded images (webpod-fs HttpRangeFetcher) read root.erofs in chunks.
+      const range = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range ?? '');
+      if (range) {
+        const size = (await stat(file)).size;
+        const start = Number(range[1]);
+        const end = Math.min(range[2] ? Number(range[2]) : size - 1, size - 1);
+        if (start >= size || end < start) return send(res, 416, '', { 'Content-Range': `bytes */${size}`, ...headers });
+        const body = req.method === 'HEAD' ? '' : (await readFile(file)).subarray(start, end + 1);
+        return send(res, 206, body, { 'Content-Type': type, 'Accept-Ranges': 'bytes', 'Content-Range': `bytes ${start}-${end}/${size}`, ...headers });
+      }
       const body = req.method === 'HEAD' ? '' : await readFile(file);
-      return send(res, 200, body, { 'Content-Type': type, ...headers });
+      return send(res, 200, body, { 'Content-Type': type, 'Accept-Ranges': 'bytes', ...headers });
     } catch (err) {
       return send(res, 500, String(err?.message ?? err) + '\n');
     }
