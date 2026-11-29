@@ -14,7 +14,8 @@ several tabs (FS-043/050).
 | **QEMU `virtio-9p` transport only, PDUs forwarded to a Rust 9P2000.L server** | **Proposed.** A small QEMU patch: an fsdev driver `webpod` that makes `virtio-9p-device` push each request PDU (`size[4] type[1] tag[2]...`) to an ABI ring and complete the virtqueue element when the reply with the same tag comes back on the reverse ring. QEMU's 9p server is not used. The Rust server owns the protocol, so the same code serves the JIT engine later through a generic virtqueue adapter. |
 
 Ring payload: one 9P message per ring message, unchanged. Tags give concurrency and out-of-order
-replies for free; `Tflush` is honoured. Guest mount (initramfs):
+replies for free; `Tflush` is honoured. Guest mount (by the agent's `Mount`, which the host sends
+after `Hello` or `Resume`; not at boot, so that boot snapshots hold no 9P state):
 
 ```text
 mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576,cache=none,access=client,posixacl webpod-ws /workspace

@@ -93,7 +93,6 @@ export function buildArgs(m, { native = null } = {}) {
   ];
   if (m.incoming) args.push("-incoming", "defer");
   const chardevs = new Map();
-  const mounts = [];
   const skipped = [];
   const chardev = (id, d, size) =>
     native
@@ -136,21 +135,19 @@ export function buildArgs(m, { native = null } = {}) {
           `cyls=${Math.max(1, Math.min(65535, Math.floor(size / 512 / 1008)))},heads=16,secs=63`,
       );
     } else if (d.class === "9p") {
-      // 9P2000.L forwarded unchanged to the host (hw/9pfs/webpod-9p.c); the guest init mounts
-      // every tag listed in webpod.9p= on the kernel command line.
+      // 9P2000.L forwarded unchanged to the host (hw/9pfs/webpod-9p.c). The guest does not mount
+      // it at boot (boot snapshots must not hold 9P state): the host has the agent mount it after
+      // Hello or Resume.
       if (native) throw new Error("9p devices exist only in the wasm engine");
       const tag = String(d.id);
       const msize = d.msize ?? 1 << 20;
-      const mountPoint = d.mountPoint ?? "/workspace";
       if (!/^[A-Za-z0-9._-]{1,64}$/.test(tag)) throw new Error(`bad 9p mount tag ${tag}`);
-      if (!/^\/[A-Za-z0-9._/-]*$/.test(mountPoint)) throw new Error(`bad mount point ${mountPoint}`);
       if (!Number.isInteger(msize) || msize < 8192 || msize > 1 << 24) throw new Error(`bad msize ${msize}`);
       let cap = d.capacity ?? 2 << 20;
       while (cap / 2 - 4 < msize + 64) cap *= 2;
       chardevs.set(id, d);
       args.push("-device",
         `virtio-9p-webpod-pci,${dev},bus=pci.0,addr=${hex(addr++)},mount_tag=${tag},channel=${id},ring-size=${cap}`);
-      mounts.push(`${tag}:${mountPoint}:${msize}`);
     } else if (d.class === "net") {
       if (d.vnet_hdr) throw new Error(`net device ${d.id}: vnet_hdr is not supported in ABI v1`);
       const mtu = d.mtu ?? 65520;
@@ -183,10 +180,6 @@ export function buildArgs(m, { native = null } = {}) {
     }
   }
   if (addr > 31) throw new Error("too many PCI devices");
-  if (mounts.length) {
-    const i = args.indexOf("-append") + 1;
-    args[i] += " webpod.9p=" + mounts.join(",");
-  }
   return { args, chardevs, skipped };
 }
 
