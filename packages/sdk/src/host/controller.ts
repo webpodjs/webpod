@@ -1,0 +1,306 @@
+import { WebPodError } from "../errors.js";
+import { type ByteChannel, type RingByteChannel, ringByteChannel } from "./channel.js";
+
+/** Published next to an engine build (docs/host-engine.md). */
+export interface EngineManifest {
+  abi: number;
+  engine: string;
+  arch: string;
+  /** Worker entry, relative to the manifest. */
+  worker: string;
+  workerType?: "classic" | "module";
+  threads?: boolean;
+  maxCpus?: number;
+  maxMemoryBytes?: number;
+  defaultCmdline?: string;
+  /** Engine files (wasm, data, kernel, initrd, ...), relative to the manifest; passed to the engine as absolute URLs. */
+  assets?: Record<string, string>;
+}
+
+export type DeviceClass = "console" | "agent" | "net" | "blk";
+
+/** A device as requested in `boot`. */
+export interface DeviceSpec {
+  slot: number;
+  class: DeviceClass;
+  id: string;
+  /** Ring data capacity, each direction. */
+  capacity: number;
+  name?: string;
+  serial?: string;
+  sizeBytes?: number;
+  readOnly?: boolean;
+  vnet_hdr?: false;
+  mac?: string;
+}
+
+/** A device's rings as reported by the engine in `channels`: byte offsets into its memory. */
+export interface ChannelInfo {
+  slot: number;
+  class: DeviceClass;
+  id: string;
+  toEngine: number;
+  fromEngine: number;
+  capacity: number;
+}
+
+export interface EngineExit {
+  reason: "exit" | "error" | "terminated";
+  code?: number;
+  message?: string;
+}
+
+/** The subset of `Worker` the host uses (lets tests run the engine in node worker_threads). */
+export interface EngineWorker {
+  postMessage(message: unknown): void;
+  terminate(): void;
+  onmessage: ((event: { data: unknown }) => void) | null;
+  onerror: ((event: { message?: string }) => void) | null;
+}
+
+/**
+ * Host side of one device: `memory` is the engine's shared wasm memory; the host produces into the
+ * ring at `toEngine` and consumes the one at `fromEngine`. Can be posted to another Worker.
+ */
+export interface DeviceRings {
+  memory: SharedArrayBuffer;
+  toEngine: number;
+  fromEngine: number;
+}
+
+export interface NetAttachment {
+  mac?: string;
+  attach(rings: DeviceRings): void | Promise<void>;
+}
+
+export interface BlockAttachment {
+  serial: string;
+  sizeBytes: number;
+  readOnly?: boolean;
+  attach(rings: DeviceRings): void | Promise<void>;
+}
+
+export interface PodHostOptions {
+  manifestUrl: string;
+  memoryBytes: number;
+  cpus: number;
+  /** Appended to the manifest's default command line. */
+  cmdline?: string;
+  net?: NetAttachment;
+  blocks?: BlockAttachment[];
+  /** Defaults to `new Worker(url, { type })`. */
+  createWorker?: (url: string, type: "classic" | "module") => EngineWorker;
+  /** Defaults to `fetch`. */
+  loadManifest?: (url: string) => Promise<EngineManifest>;
+  /** Engine log lines (QEMU stderr, ...). */
+  onLog?: (level: string, text: string) => void;
+  /** Milliseconds to wait for the engine's `channels`. Default 60000. */
+  bootTimeoutMs?: number;
+}
+
+const CAPACITY: Record<DeviceClass, number> = {
+  net: 1 << 20,
+  blk: 1 << 20,
+  console: 64 << 10,
+  agent: 64 << 10,
+};
+
+type EngineMsg =
+  | { type: "channels"; memory: SharedArrayBuffer; devices: ChannelInfo[] }
+  | { type: "started" }
+  | { type: "exit"; code?: number }
+  | { type: "error"; message?: string }
+  | { type: "log"; level?: string; text?: string };
+
+/** Starts an engine Worker and attaches the host ends of its device rings (docs/host-engine.md). */
+export class PodHost {
+  readonly manifest: EngineManifest;
+  readonly devices: (DeviceSpec & ChannelInfo)[];
+  readonly memory: SharedArrayBuffer;
+  /** Guest agent byte stream (org.webpod.agent). */
+  readonly agent: ByteChannel;
+  /** Guest console byte stream. */
+  readonly console: ByteChannel;
+  /** Resolves when the engine reports the guest running. */
+  readonly started: Promise<void>;
+  /** Resolves when the engine stops, for whatever reason. */
+  readonly exited: Promise<EngineExit>;
+  readonly #worker: EngineWorker;
+  readonly #finish: (e: EngineExit) => void;
+  #stopped = false;
+
+  private constructor(
+    manifest: EngineManifest,
+    worker: EngineWorker,
+    memory: SharedArrayBuffer,
+    devices: (DeviceSpec & ChannelInfo)[],
+    started: Promise<void>,
+    exited: Promise<EngineExit>,
+    finish: (e: EngineExit) => void,
+  ) {
+    this.manifest = manifest;
+    this.#worker = worker;
+    this.memory = memory;
+    this.devices = devices;
+    this.started = started;
+    this.exited = exited;
+    const channel = (cls: DeviceClass) => {
+      const d = devices.find((x) => x.class === cls)!;
+      return ringByteChannel({ buffer: memory, byteOffset: d.toEngine }, { buffer: memory, byteOffset: d.fromEngine });
+    };
+    const channels: RingByteChannel[] = [channel("agent"), channel("console")];
+    [this.agent, this.console] = channels;
+    this.#finish = (e) => {
+      if (this.#stopped) return;
+      this.#stopped = true;
+      finish(e);
+    };
+    void exited.then(() => {
+      this.#stopped = true;
+      for (const c of channels) c.close();
+    });
+  }
+
+  rings(slot: number): DeviceRings {
+    const d = this.devices.find((x) => x.slot === slot);
+    if (!d) throw new WebPodError("EINVAL", `no device in slot ${slot}`);
+    return { memory: this.memory, toEngine: d.toEngine, fromEngine: d.fromEngine };
+  }
+
+  static async start(options: PodHostOptions): Promise<PodHost> {
+    if (typeof SharedArrayBuffer !== "function") {
+      throw new WebPodError("UNSUPPORTED", "the engine needs SharedArrayBuffer (cross-origin isolation); noiso engine not available yet");
+    }
+    const manifest = await (options.loadManifest ?? defaultLoadManifest)(options.manifestUrl);
+    if (manifest.abi !== 1) throw new WebPodError("UNSUPPORTED", `engine ABI ${manifest.abi}, host speaks 1`);
+    const maxCpus = manifest.threads ? (manifest.maxCpus ?? 8) : 1;
+    if (options.cpus > maxCpus) throw new WebPodError("UNSUPPORTED", `engine ${manifest.engine} supports at most ${maxCpus} vCPUs`);
+    if (manifest.maxMemoryBytes !== undefined && options.memoryBytes > manifest.maxMemoryBytes) {
+      throw new WebPodError("UNSUPPORTED", `engine ${manifest.engine} supports at most ${manifest.maxMemoryBytes} bytes of RAM`);
+    }
+
+    const specs: DeviceSpec[] = [];
+    const add = (cls: DeviceClass, extra: Partial<DeviceSpec> = {}) => {
+      const spec = { slot: specs.length, class: cls, id: `${cls}${specs.filter((s) => s.class === cls).length}`, capacity: CAPACITY[cls], ...extra };
+      specs.push(spec);
+      return spec;
+    };
+    add("console");
+    add("agent", { name: "org.webpod.agent" });
+    const attach: [DeviceSpec, (r: DeviceRings) => void | Promise<void>][] = [];
+    for (const b of options.blocks ?? []) {
+      attach.push([add("blk", { serial: b.serial, sizeBytes: b.sizeBytes, readOnly: b.readOnly ?? false }), (r) => b.attach(r)]);
+    }
+    if (options.net) {
+      const net = options.net;
+      attach.push([add("net", { vnet_hdr: false, mac: net.mac ?? "52:54:00:12:34:56" }), (r) => net.attach(r)]);
+    }
+
+    const base = new URL(options.manifestUrl, globalThis.location?.href);
+    const assets = Object.fromEntries(Object.entries(manifest.assets ?? {}).map(([k, v]) => [k, new URL(v, base).href]));
+    const worker = (options.createWorker ?? defaultCreateWorker)(new URL(manifest.worker, base).href, manifest.workerType ?? "classic");
+
+    let finish!: (e: EngineExit) => void;
+    const exited = new Promise<EngineExit>((r) => (finish = r));
+    let markStarted!: () => void;
+    const started = new Promise<void>((r) => (markStarted = r));
+    const channels = new Promise<Extract<EngineMsg, { type: "channels" }>>((resolve, reject) => {
+      const fail = (exit: EngineExit) => {
+        reject(new WebPodError("ENGINE_UNAVAILABLE", `engine stopped during boot: ${exit.message ?? `exit code ${exit.code}`}`));
+        finish(exit);
+      };
+      worker.onmessage = ({ data }) => {
+        const msg = data as EngineMsg;
+        switch (msg.type) {
+          case "channels":
+            return resolve(msg);
+          case "started":
+            return markStarted();
+          case "log":
+            return options.onLog?.(msg.level ?? "info", msg.text ?? "");
+          case "exit":
+            return fail({ reason: "exit", code: msg.code });
+          case "error":
+            return fail({ reason: "error", message: msg.message ?? "engine error" });
+        }
+      };
+      worker.onerror = (e) => fail({ reason: "error", message: e.message ?? "engine worker error" });
+    });
+
+    worker.postMessage({
+      type: "boot",
+      memory: `${Math.floor(options.memoryBytes / (1 << 20))}M`,
+      cpus: options.cpus,
+      kernelCmdline: [manifest.defaultCmdline, options.cmdline].filter(Boolean).join(" "),
+      devices: specs,
+      assets,
+    });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let ch: Extract<EngineMsg, { type: "channels" }>;
+    try {
+      ch = await Promise.race([
+        channels,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new WebPodError("ENGINE_UNAVAILABLE", "engine did not report its channels")), options.bootTimeoutMs ?? 60000);
+        }),
+      ]);
+    } catch (e) {
+      worker.terminate();
+      finish({ reason: "terminated" });
+      throw e;
+    } finally {
+      clearTimeout(timer);
+    }
+
+    const devices = specs.map((spec) => {
+      const info = ch.devices.find((d) => d.slot === spec.slot && d.class === spec.class);
+      if (!info) throw new WebPodError("ENGINE_UNAVAILABLE", `engine did not provide ${spec.class} slot ${spec.slot}`);
+      return { ...spec, ...info };
+    });
+    const host = new PodHost(manifest, worker, ch.memory, devices, started, exited, finish);
+    // Later messages (exit after boot) only end the host.
+    worker.onmessage = ({ data }) => {
+      const msg = data as EngineMsg;
+      if (msg.type === "started") markStarted();
+      else if (msg.type === "log") options.onLog?.(msg.level ?? "info", msg.text ?? "");
+      else if (msg.type === "exit") host.#finish({ reason: "exit", code: msg.code });
+      else if (msg.type === "error") host.#finish({ reason: "error", message: msg.message });
+    };
+    worker.onerror = (e) => host.#finish({ reason: "error", message: e.message ?? "engine worker error" });
+    try {
+      await Promise.all(attach.map(([spec, fn]) => fn(host.rings(spec.slot))));
+    } catch (e) {
+      host.terminate();
+      throw e;
+    }
+    return host;
+  }
+
+  /** Asks the engine to stop; terminates the Worker if it has not exited after `timeoutMs`. */
+  async stop(timeoutMs = 2000): Promise<EngineExit> {
+    if (!this.#stopped) {
+      this.#worker.postMessage({ type: "stop" });
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([this.exited, new Promise<void>((r) => (timer = setTimeout(r, timeoutMs)))]);
+      clearTimeout(timer);
+    }
+    this.terminate();
+    return this.exited;
+  }
+
+  /** Hard stop: the engine Worker (and its pthread Workers) is terminated. */
+  terminate(): void {
+    this.#worker.terminate();
+    this.#finish({ reason: "terminated" });
+  }
+}
+
+async function defaultLoadManifest(url: string): Promise<EngineManifest> {
+  const res = await fetch(url);
+  if (!res.ok) throw new WebPodError("ENGINE_UNAVAILABLE", `engine manifest ${url}: HTTP ${res.status}`);
+  return (await res.json()) as EngineManifest;
+}
+
+function defaultCreateWorker(url: string, type: "classic" | "module"): EngineWorker {
+  return new Worker(url, { type }) as unknown as EngineWorker;
+}

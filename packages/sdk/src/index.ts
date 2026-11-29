@@ -9,6 +9,23 @@ export type { CrossOriginIsolationOptions, CrossOriginIsolationResult } from "./
 export { parseSize } from "./units.js";
 export { createAgentBackend } from "./agent/backend.js";
 export { createFsRouter } from "./fs-router.js";
+export { createEngineBackend } from "./host/backend.js";
+export type { EngineBackend, EngineOptions } from "./host/backend.js";
+export { PodHost } from "./host/controller.js";
+export type {
+  BlockAttachment,
+  ChannelInfo,
+  DeviceSpec,
+  DeviceRings,
+  EngineExit,
+  EngineManifest,
+  EngineWorker,
+  NetAttachment,
+  PodHostOptions,
+} from "./host/controller.js";
+export { ringByteChannel } from "./host/channel.js";
+export type { ByteChannel, RingRef } from "./host/channel.js";
+export { RingConsumer, RingError, RingProducer, createRing, initRing, waitReadable, waitWritable } from "./host/ring.js";
 export type { AgentBackend, AgentBackendOptions, AgentTransport, CaInstallResult } from "./agent/backend.js";
 export { SIGNAL_NUMBERS } from "./types.js";
 export type * from "./types.js";

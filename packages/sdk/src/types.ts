@@ -121,6 +121,8 @@ export interface BackendProcess extends Omit<PodProcess, "stdin"> {
  */
 export interface PodBackend {
   readonly fs: PodFs;
+  /** Guest console byte stream, when the backend has one. */
+  readonly console?: { readable: ReadableStream<Uint8Array>; writable: WritableStream<Uint8Array> };
   spawn(request: BackendSpawnRequest): BackendProcess;
   dispose(): Promise<void>;
 }
@@ -141,7 +143,9 @@ export interface BootOptions {
    * `"require"` fails without isolation.
    */
   isolation?: "auto" | "require";
-  /** Custom backend; skips the default engine. */
+  /** Boot a real guest with this engine build (webpod-host). */
+  engine?: import("./host/backend.js").EngineOptions;
+  /** Custom backend; skips the engine. */
   backend?: PodBackend | ((config: PodConfig) => PodBackend | Promise<PodBackend>);
 }
 

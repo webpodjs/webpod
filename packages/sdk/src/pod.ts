@@ -11,6 +11,7 @@ import type {
   SpawnOptions,
 } from "./types.js";
 import { parseSize } from "./units.js";
+import { createEngineBackend } from "./host/backend.js";
 
 const DEFAULT_IMAGE = "webpod/base";
 const DEFAULT_MEMORY = 512 * 1024 ** 2;
@@ -33,9 +34,6 @@ function resolveConfig(options: BootOptions): PodConfig {
   };
 }
 
-async function defaultBackend(_config: PodConfig): Promise<PodBackend> {
-  throw new WebPodError("ENGINE_UNAVAILABLE", "the default engine is not available in this build; pass options.backend");
-}
 
 function toStream(data: ReadableStream<Uint8Array> | Uint8Array | string): ReadableStream<Uint8Array> {
   if (data instanceof ReadableStream) return data;
@@ -82,13 +80,23 @@ export class Pod {
   static async boot(options: BootOptions = {}): Promise<Pod> {
     const config = resolveConfig(options);
     const source = options.backend;
-    const backend = source === undefined ? await defaultBackend(config) : typeof source === "function" ? await source(config) : source;
+    let backend: PodBackend;
+    if (source !== undefined) backend = typeof source === "function" ? await source(config) : source;
+    else if (options.engine) backend = await createEngineBackend(config, options.engine);
+    else throw new WebPodError("ENGINE_UNAVAILABLE", "no engine configured: pass options.engine (manifestUrl) or options.backend");
     return new Pod(config, backend);
   }
 
   /** `iso` when running cross-origin isolated (SAB, multiple vCPUs), `noiso` otherwise. */
   get mode(): IsolationMode {
     return this.config.mode;
+  }
+
+  /** Guest console (hvc0) as byte streams; UNSUPPORTED for backends without one. */
+  get console(): { readable: ReadableStream<Uint8Array>; writable: WritableStream<Uint8Array> } {
+    const c = this.#backend.console;
+    if (!c) throw new WebPodError("UNSUPPORTED", "this backend has no console");
+    return c;
   }
 
   get disposed(): boolean {
