@@ -31,8 +31,10 @@
 //! - Failures are mapped to [`EgressError`] (the stack turns them into 502 + X-Webpod-Error).
 
 mod inbound;
+mod relay;
 
 pub use inbound::InboundBridge;
+pub use relay::{RelayConfig, TokenSource};
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -54,7 +56,7 @@ use web_sys::{
 
 use crate::egress::{
     Egress, EgressError, EgressErrorKind, ExchangeId, HttpRequest, HttpResponseHead, RequestBody,
-    WebSocketId, WebSocketRequest,
+    StreamId, Target, WebSocketId, WebSocketRequest,
 };
 use crate::headers::is_forbidden_request_header;
 use crate::router::Route;
@@ -69,6 +71,8 @@ pub struct WebEgressConfig {
     pub max_buffered_upload: usize,
     /// Upgrade `http:`/`ws:` to `https:`/`wss:` on secure pages (except localhost).
     pub upgrade_insecure: bool,
+    /// Relays by name, for `Route::Relay(name)`.
+    pub relays: Vec<(String, RelayConfig)>,
 }
 
 impl Default for WebEgressConfig {
@@ -77,11 +81,12 @@ impl Default for WebEgressConfig {
             stream_uploads: false,
             max_buffered_upload: 256 * 1024 * 1024,
             upgrade_insecure: true,
+            relays: Vec::new(),
         }
     }
 }
 
-enum Completion {
+pub(crate) enum Completion {
     Head(ExchangeId, HttpResponseHead),
     Data(ExchangeId, Vec<u8>),
     End(ExchangeId),
@@ -90,16 +95,21 @@ enum Completion {
     WsMessage(WebSocketId, WsMessage),
     WsClosed(WebSocketId, Option<u16>, String),
     WsError(WebSocketId, EgressError),
+    StreamData(StreamId, Vec<u8>),
+    StreamClosed(StreamId),
+    StreamError(StreamId, EgressError),
+    /// Nothing to deliver, but the stack should poll (relay credit came back).
+    Wake,
 }
 
 #[derive(Default)]
-struct Shared {
+pub(crate) struct Shared {
     queue: RefCell<VecDeque<Completion>>,
     notify: RefCell<Option<Function>>,
 }
 
 impl Shared {
-    fn push(&self, c: Completion) {
+    pub(crate) fn push(&self, c: Completion) {
         let was_empty = {
             let mut q = self.queue.borrow_mut();
             let e = q.is_empty();
@@ -203,15 +213,18 @@ pub struct WebEgress {
     secure_page: bool,
     /// Open fetches per `http:` origin.
     open_per_origin: HashMap<String, usize>,
+    relays: relay::Relays,
 }
 
 impl WebEgress {
     pub fn new(config: WebEgressConfig) -> Self {
+        let shared = Rc::new(Shared::default());
         Self {
             streaming_supported: config.stream_uploads && supports_request_streams(),
             secure_page: is_secure_page(),
+            relays: relay::Relays::new(shared.clone(), config.relays.clone()),
             config,
-            shared: Rc::new(Shared::default()),
+            shared,
             exchanges: HashMap::new(),
             sockets: HashMap::new(),
             open_per_origin: HashMap::new(),
@@ -292,6 +305,16 @@ impl WebEgress {
                     self.sockets.remove(&id);
                     stack.ws_error(id, e);
                 }
+                Completion::StreamData(id, d) => stack.stream_data(id, &d),
+                Completion::StreamClosed(id) => {
+                    self.relays.closed(id);
+                    stack.stream_closed(id);
+                }
+                Completion::StreamError(id, e) => {
+                    self.relays.forget(id);
+                    stack.stream_error(id, e);
+                }
+                Completion::Wake => {}
             }
         }
         n
@@ -299,6 +322,7 @@ impl WebEgress {
 
     /// Refresh response-body credit from the stack's buffers and resume paused readers.
     pub fn refresh(&mut self, stack: &NetStack) {
+        self.relays.refresh(stack);
         for (id, ex) in &self.exchanges {
             let cap = stack.http_response_capacity(*id);
             ex.state.budget.set(cap);
@@ -613,6 +637,21 @@ impl Egress for WebEgress {
             },
         );
         true
+    }
+
+    fn stream_open(&mut self, id: StreamId, route: &Route, target: &Target) -> bool {
+        match route {
+            Route::Relay(name) => self.relays.open(id, name, target),
+            _ => false,
+        }
+    }
+
+    fn stream_send(&mut self, id: StreamId, data: &[u8]) -> usize {
+        self.relays.send_data(id, data)
+    }
+
+    fn stream_close(&mut self, id: StreamId) {
+        self.relays.fin(id);
     }
 
     fn ws_send(&mut self, id: WebSocketId, message: &WsMessage) {

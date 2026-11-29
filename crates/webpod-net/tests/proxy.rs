@@ -410,3 +410,78 @@ fn client_hello(sni: &str) -> Vec<u8> {
     rec.extend_from_slice(&hs);
     rec
 }
+
+#[test]
+fn relay_stream_backpressure_and_unknown_fake_ip() {
+    let mut router = Router::default();
+    router.rules.push(Rule {
+        host: HostMatch::Any,
+        ports: Some((6379, 6379)),
+        protocol: Some(Protocol::Tcp),
+        route: Route::Relay("edge".into()),
+    });
+    let mut h = Harness::new(router);
+    h.egress.streams_supported = true;
+    h.egress.stream_credit = Some(1000);
+    let ip = h.stack.dns.resolve("redis.example.com");
+    let s = h.connect(ip, 6379);
+    h.send(s, &[b'x'; 5000]);
+    h.run_until(|h| h.egress.events.iter().any(|e| matches!(e, Ev::Send(..))));
+    h.run(20);
+    let sent: usize = h
+        .egress
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Ev::Send(_, d) => Some(d.len()),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(sent, 1000, "egress accepted only its credit");
+    // Credit comes back: the rest flows, then the guest's FIN.
+    h.egress.stream_credit = None;
+    h.tcp(s).close();
+    h.run_until(|h| h.egress.events.iter().any(|e| matches!(e, Ev::Close(_))));
+    let sent: usize = h
+        .egress
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Ev::Send(_, d) => Some(d.len()),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(sent, 5000);
+
+    // A fake IP nobody resolved: reset locally, never opened on the relay.
+    let before = h.egress.events.len();
+    let s = h.connect(Ipv4Addr::new(198, 18, 200, 1), 6379);
+    h.send(s, b"PING\r\n");
+    h.run_until(|h| h.tcp(s).state() == tcp::State::Closed);
+    assert!(
+        !h.egress.events[before..]
+            .iter()
+            .any(|e| matches!(e, Ev::Open(..)))
+    );
+}
+
+#[test]
+fn stream_error_resets_silent_guest_connection() {
+    let mut router = Router::default();
+    router.rules.push(Rule {
+        host: HostMatch::Any,
+        ports: None,
+        protocol: Some(Protocol::Tcp),
+        route: Route::Relay("edge".into()),
+    });
+    let mut h = Harness::new(router);
+    h.egress.streams_supported = true;
+    let s = h.connect(Ipv4Addr::new(10, 0, 0, 1), 80);
+    h.run_until(|h| h.egress.events.iter().any(|e| matches!(e, Ev::Open(..))));
+    let Some(Ev::Open(sid, ..)) = h.egress.events.first().cloned() else {
+        panic!()
+    };
+    h.stack
+        .stream_error(sid, EgressError::new(EgressErrorKind::Denied, "policy"));
+    h.run_until(|h| h.tcp(s).state() == tcp::State::Closed);
+}

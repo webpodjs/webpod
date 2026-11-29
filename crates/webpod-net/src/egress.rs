@@ -153,8 +153,12 @@ pub trait Egress {
         let _ = (id, route, target);
         false
     }
-    fn stream_send(&mut self, id: StreamId, data: &[u8]) {
-        let _ = (id, data);
+    /// Bytes from the guest. Returns how many were accepted; the stack offers the rest again
+    /// on a later poll (keeping it in the guest's TCP window), so an egress without send credit
+    /// applies backpressure by returning less. Call `NetStack::poll` when credit comes back.
+    fn stream_send(&mut self, id: StreamId, data: &[u8]) -> usize {
+        let _ = id;
+        data.len()
     }
     /// The guest closed its sending side.
     fn stream_close(&mut self, id: StreamId) {
