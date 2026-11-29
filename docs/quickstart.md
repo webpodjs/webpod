@@ -1,0 +1,95 @@
+# Quick start
+
+A Linux pod in a Vite app: boot it, run commands, show a terminal and a web server running in it.
+Everything runs in the browser tab; the server only serves static files.
+
+## 1. Build the pieces (once)
+
+webpod is not on npm yet: build it from this repository.
+
+```sh
+git clone https://github.com/mirrorange/webpod && cd webpod
+npm install && npm run build # SDK, Vite plugin, React components
+sh packages/fs-worker/build.sh # FS Worker (Rust -> wasm; needs wasm-bindgen-cli)
+sh packages/net-worker/build.sh # net Worker (also needs clang for wasm32)
+images/build.sh node # dist/images/node (needs mkfs.erofs >= 1.7)
+```
+
+The engine (QEMU-Wasm, GPL, distributed separately) comes as a dist directory with
+`engine-manifest.json`: build `engines/qemu-wasm` or unpack a release
+(`tar --zstd -xf webpod-engine-qemu-wasm-<commit>.tar.zst`).
+
+## 2. An app
+
+```sh
+npm create vite@latest my-pod -- --template react && cd my-pod
+npm install /path/to/webpod/packages/{sdk,vite-plugin,react,fs-worker,net-worker} @xterm/xterm
+```
+
+```js
+// vite.config.js
+import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
+import webpod from "@webpod/vite-plugin";
+
+export default defineConfig({
+  plugins: [
+    react(),
+    webpod({ engine: "/path/to/engine-dist", images: { node: "/path/to/webpod/dist/images/node" } }),
+  ],
+});
+```
+
+```jsx
+// src/App.jsx
+import "@xterm/xterm/css/xterm.css";
+import { bootPod, preview } from "virtual:webpod";
+import { PodPreview, PodProvider, PodTerminal } from "@webpod/react";
+
+const server = "require('http').createServer((q, s) => s.end('hello from the pod')).listen(3000)";
+
+export default function App() {
+  return (
+    <PodProvider
+      boot={async => {
+        const pod = await bootPod({ image: "node", id: "quickstart" });
+        pod.spawn("node", ["-e", server]);
+        return pod;
+      }}
+      preview={preview}
+      fallback={<p>Booting…</p>}
+    >
+      <div style={{ height: 300 }}><PodTerminal /></div>
+      <div style={{ height: 200 }}><PodPreview port={3000} /></div>
+    </PodProvider>
+);
+}
+```
+
+`npx vite`, open the page: the pod boots (about 20 s the first time, the image downloads lazily
+and is cached), the terminal is a shell in the pod and the frame shows the server's page.
+
+Without React, `bootPod()` gives you the SDK's `Pod`:
+
+```js
+import { bootPod, preview } from "virtual:webpod";
+
+const pod = await bootPod({ image: "node" });
+console.log((await pod.exec("node", ["-e", "console.log(6 * 7)"])).stdout); // "42\n"
+await pod.fs.writeFile("/root/hello.txt", "hi");
+const url = await pod.net.expose(3000, preview); // for an iframe
+```
+
+## 3. Next
+
+- `examples/mini-ide`: file tree, editor, terminal and live preview (`node test/e2e.mjs`).
+- `examples/agent-sandbox`: an execution sandbox for AI agents (timeouts, network allowlist).
+- `packages/sdk/README.md`: the full API (`spawn` with a PTY, `fs`, `net`, snapshots, networking).
+- `docs/deploy.md`: headers, hosting images on a CDN, CORS proxy and relay.
+
+## Known gaps (temporary)
+
+- The engine must give its virtio-blk disks the device table's block size; engines built
+  before that need `logical_block_size` added in `engine-worker.js`.
+- The guest does not run DHCP yet: `bootPod` configures `eth0` itself.
+- Safari / WebKit run the guest much slower than Chromium and Firefox.
