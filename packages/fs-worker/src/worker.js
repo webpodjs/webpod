@@ -133,9 +133,23 @@ async function restoreMemory(m) {
   const mismatches = await memoryMismatches(m.name, m.meta ?? {});
   if (mismatches.length && !m.force) throw new Error(`snapshot ${m.name} does not match this machine: ${mismatches.join("; ")}`);
   const ram = new Uint8Array(m.memory, m.ramOffset, m.ramSize);
+  // A prefetch-memory of the same snapshot made this a copy (restoreRam uses what it loaded).
   const bytes = await snapshots.restoreRam(await snapshots.manifest(m.name, "ram"), ram, m.fresh !== false);
-  const deviceState = await snapshots.readBytes(await snapshots.manifest(m.name, "devstate"));
+  const ahead = prefetchedState?.name === m.name ? prefetchedState.deviceState : null;
+  prefetchedState = null;
+  const deviceState = ahead ?? (await snapshots.readBytes(await snapshots.manifest(m.name, "devstate")));
   return { name: m.name, bytes, deviceState };
+}
+
+/** Reads a memory snapshot's RAM and device state ahead of restore-memory (while the engine starts). */
+let prefetchedState = null;
+async function prefetchMemory(name) {
+  needSnapshots();
+  const ram = await snapshots.manifest(name, "ram");
+  if (!ram) throw new Error(`no memory snapshot ${name}`);
+  const bytes = await snapshots.prefetchRam(ram);
+  prefetchedState = { name, deviceState: await snapshots.readBytes(await snapshots.manifest(name, "devstate")) };
+  return { name, bytes };
 }
 
 /** Warms the root image from its boot profile (webpod-build prefetch), in the background. */
@@ -213,6 +227,8 @@ self.onmessage = async ({ data: m }) => {
         const mismatches = await memoryMismatches(m.name, m.meta ?? {});
         return post({ type: "memory-snapshot-check", name: m.name, ok: mismatches.length === 0, mismatches });
       }
+      case "prefetch-memory":
+        return post({ type: "memory-prefetched", ...(await prefetchMemory(m.name)) });
       case "restore-memory": {
         const r = await restoreMemory(m);
         return post({ type: "memory-restored", ...r }, [r.deviceState.buffer]);
