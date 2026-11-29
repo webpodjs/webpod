@@ -13,6 +13,8 @@ $bb mkdir -p /dev/pts /dev/shm
 $bb mountpoint -q /dev/pts || $bb mount -t devpts devpts /dev/pts
 $bb mountpoint -q /tmp || $bb mount -t tmpfs -o mode=1777 tmpfs /tmp
 $bb mountpoint -q /run || $bb mount -t tmpfs -o mode=755 tmpfs /run
+stage() { echo "webpod: t=$($bb cut -d' ' -f1 /proc/uptime) $*"; }
+stage pod-init
 [ -r /etc/hostname ] && $bb hostname -F /etc/hostname || $bb hostname webpod
 $bb ip link set lo up 2>/dev/null
 
@@ -32,6 +34,18 @@ for port in /sys/class/virtio-ports/*; do
   [ -n "$name" ] && $bb ln -sf "/dev/${port##*/}" "/dev/virtio-ports/$name"
 done
 
+# Shared folders: webpod.9p=tag:mountpoint:msize[,...] on the kernel command line (engine-worker.js).
+for arg in $($bb cat /proc/cmdline); do
+  case "$arg" in webpod.9p=*) ;; *) continue ;; esac
+  for spec in $(echo "${arg#webpod.9p=}" | $bb tr ',' ' '); do
+    tag=${spec%%:*}; rest=${spec#*:}; mp=${rest%%:*}; msize=${rest#*:}
+    $bb mkdir -p "$mp"
+    $bb mount -t 9p -o "trans=virtio,version=9p2000.L,msize=$msize,cache=none,access=client,posixacl" "$tag" "$mp" ||
+      echo "webpod: cannot mount 9p $tag on $mp"
+  done
+done
+
+stage mounts-done
 agent=/.webpod/bin/webpod-agent
 [ -x $agent ] || agent=/sbin/webpod-agent
 if [ -x $agent ] && [ -e /dev/virtio-ports/org.webpod.agent ]; then

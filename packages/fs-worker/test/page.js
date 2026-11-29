@@ -27,10 +27,12 @@ function startWorker() {
 
 const CAP = 256 * 1024;
 const slot = (i) => i * (256 + CAP);
+// Six rings, then 4 MiB of "guest RAM" for indirect block requests.
+const GUEST = 4 << 20;
 function rings() {
-  const memory = new SharedArrayBuffer(slot(6));
+  const memory = new SharedArrayBuffer(slot(6) + GUEST);
   for (let i = 0; i < 6; i++) initRing(memory, slot(i), CAP);
-  return { memory, dev: (n) => ({ memory, fromEngine: slot(2 * n), toEngine: slot(2 * n + 1) }) };
+  return { memory, guest: slot(6), dev: (n) => ({ memory, fromEngine: slot(2 * n), toEngine: slot(2 * n + 1) }) };
 }
 
 async function exchange(r, msgs) {
@@ -52,6 +54,16 @@ function blk(id, op, sector, len, data) {
   const v = new DataView(m.buffer);
   v.setUint32(0, id, true); v.setUint8(4, op); v.setBigUint64(8, BigInt(sector), true); v.setUint32(16, len, true);
   if (data) m.set(data, 24);
+  return m;
+}
+// An indirect request: data in the engine memory at segments [[addr, len], ...].
+function blkIndirect(id, op, sector, segs) {
+  const m = new Uint8Array(32 + 16 * segs.length);
+  const v = new DataView(m.buffer);
+  v.setUint32(0, id, true); v.setUint8(4, op); v.setUint8(5, 1); v.setBigUint64(8, BigInt(sector), true);
+  v.setUint32(16, segs.reduce((a, [, n]) => a + n, 0), true);
+  v.setUint32(24, segs.length, true);
+  segs.forEach(([addr, n], i) => { v.setBigUint64(32 + 16 * i, BigInt(addr), true); v.setUint32(40 + 16 * i, n, true); });
   return m;
 }
 const completion = (m) => { const v = new DataView(m.buffer, m.byteOffset); return { id: v.getUint32(0, true), status: m[4], data: m.subarray(12) }; };
@@ -112,6 +124,26 @@ async function run() {
   check("root read matches image", c[1].status === 0 && c[1].data.every((b, i) => b === image[4096 + i]));
   c = (await exchange(r.dev(0), [blk(3, 1, 0, 512, new Uint8Array(512))])).map(completion);
   check("root is read-only", c[0].status === 1);
+
+  // Indirect requests (docs/design/blk-indirect.md): 1 MiB written from three uneven pieces of
+  // "guest RAM", read back into two others, larger than the ring could carry inline.
+  check("volumes offer indirect requests", vol.devices[0].indirect === true && vol.devices[1].indirect === true, vol.devices);
+  const g = r.guest;
+  const gram = new Uint8Array(r.memory, g, GUEST);
+  for (let i = 0; i < 1 << 20; i++) gram[i] = (i * 7 + 3) & 0xff;
+  c = (await exchange(r.dev(1), [blkIndirect(30, 1, 2048, [[g, 300000], [g + 300000, 400000], [g + 700000, 348576]])])).map(completion);
+  check("indirect write", c[0].status === 0 && c[0].data.length === 0, c[0]);
+  c = (await exchange(r.dev(1), [blkIndirect(31, 0, 2048, [[g + (1 << 20), 600000], [g + (2 << 20), 448576]])])).map(completion);
+  const back = new Uint8Array(1 << 20);
+  back.set(gram.subarray(1 << 20, (1 << 20) + 600000), 0);
+  back.set(gram.subarray(2 << 20, (2 << 20) + 448576), 600000);
+  check("indirect read into guest RAM", c[0].status === 0 && c[0].data.length === 0 && back.every((b, i) => b === gram[i]), c[0]);
+  // Chunk 0 only (already read above), so the boot trace checked below does not change.
+  c = (await exchange(r.dev(0), [blkIndirect(32, 0, 0, [[g + (3 << 20), 40960], [g + (3 << 20) + 50000, 24576]])])).map(completion);
+  check("indirect read of the root image", c[0].status === 0 && gram.subarray(3 << 20, (3 << 20) + 40960).every((b, i) => b === image[i]) &&
+    gram.subarray((3 << 20) + 50000, (3 << 20) + 50000 + 24576).every((b, i) => b === image[40960 + i]));
+  c = (await exchange(r.dev(1), [blkIndirect(33, 0, 0, [[r.memory.byteLength - 512, 1024]])])).map(completion);
+  check("indirect segment past the engine memory is refused", c[0].status === 1, c[0]);
   const before = (await wk.request({ type: "stats" }, (m) => m.type === "stats")).root.fetchedBytes;
   c = (await exchange(r.dev(0), [blk(30, 0, 60 * 128, 4096)])).map(completion);
   const after = (await wk.request({ type: "stats" }, (m) => m.type === "stats")).root.fetchedBytes;

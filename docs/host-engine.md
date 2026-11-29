@@ -56,6 +56,9 @@ type DeviceSpec = {
   serial?: "webpod-root" | "webpod-data", sizeBytes?: number, readOnly?: boolean, // blk
   blockSize?: number, // blk: guest logical/physical block size (default 4096); the
                                         // FS Worker rejects requests not aligned to it
+  indirect?: boolean, // blk: large IN/OUT may pass data by descriptor into guest
+                                        // RAM (docs/design/blk-indirect.md); set when the FS Worker's
+                                        // volumes reply says so (engine support pending)
   vnet_hdr?: false, mac?: string, // net
   msize?: number, // 9p: virtio-9p, mount tag = id ("webpod-ws"), PDUs passed through
 }
@@ -100,7 +103,7 @@ The net Worker is `packages/net-worker` (README there: network options, CA, rela
 { type: "stop" }
 // device Worker -> host
 { type: "volumes", // fs reply to init
-  devices: ({ serial, sizeBytes, readOnly } | { class: "9p", id, msize })[],
+  devices: ({ serial, sizeBytes, readOnly, indirect } | { class: "9p", id, msize })[],
   ephemeral?: { data: "" | "locked" | "memory", workspace: "" | "locked" | "no-opfs" } }
 { type: "ready", serial?, id? } // attach done (blk by serial, 9p by id)
 { type: "ca", pem: string } // net: the CA certificate (PEM, never the key; "" if none)

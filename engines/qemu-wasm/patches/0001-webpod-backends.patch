@@ -26,6 +26,17 @@ index 6d56ad3..bb7fb2f 100644
  chardev_ss.add(when: 'CONFIG_POSIX', if_true: [files(
    'char-fd.c',
    'char-pty.c',
+diff --git a/hw/9pfs/meson.build b/hw/9pfs/meson.build
+index 7463262..38e71ef 100644
+--- a/hw/9pfs/meson.build
++++ b/hw/9pfs/meson.build
+@@ -22,3 +22,6 @@ endif
+ system_ss.add_all(when: 'CONFIG_FSDEV_9P', if_true: fs_ss)
+ 
+ specific_ss.add(when: 'CONFIG_VIRTIO_9P', if_true: files('virtio-9p-device.c'))
++if cc.get_define('__EMSCRIPTEN__') != ''
++  specific_ss.add(when: 'CONFIG_VIRTIO_PCI', if_true: files('webpod-9p.c'))
++endif
 diff --git a/meson.build b/meson.build
 index c748cae..57094bb 100644
 --- a/meson.build
@@ -38,6 +49,29 @@ index c748cae..57094bb 100644
  config_host_data.set('CONFIG_X11', x11.found())
  config_host_data.set('CONFIG_DBUS_DISPLAY', dbus_display)
  config_host_data.set('CONFIG_CFI', get_option('cfi'))
+diff --git a/migration/migration.c b/migration/migration.c
+index 3ce04b2..411a805 100644
+--- a/migration/migration.c
++++ b/migration/migration.c
+@@ -2620,6 +2620,18 @@ static int migration_completion_precopy(MigrationState *s,
+     s->vm_old_state = runstate_get();
+     global_state_store();
+ 
++#ifdef CONFIG_WEBPOD_CHARDEV
++    /*
++     * webpod: block-layer coroutines cannot run on the migration thread under emscripten
++     * (fiber coroutines), so the drain + flush of vm_stop_force_state() would hang there. The
++     * host stops the VM over QMP first (drain and flush then run on the main loop), so a paused
++     * VM only needs its run state updated.
++     */
++    if (!runstate_is_running()) {
++        runstate_set(RUN_STATE_FINISH_MIGRATE);
++        ret = 0;
++    } else
++#endif
+     ret = migration_stop_vm(RUN_STATE_FINISH_MIGRATE);
+     trace_migration_completion_vm_stop(ret);
+     if (ret < 0) {
 diff --git a/migration/ram.c b/migration/ram.c
 index 8c7886a..5fe9fe0 100644
 --- a/migration/ram.c
@@ -58,6 +92,24 @@ index 8c7886a..5fe9fe0 100644
  }
  
  #undef RAMBLOCK_FOREACH
+diff --git a/migration/savevm.c b/migration/savevm.c
+index eec5503..c3c1357 100644
+--- a/migration/savevm.c
++++ b/migration/savevm.c
+@@ -1561,6 +1561,13 @@ int qemu_savevm_state_complete_precopy_non_iterable(QEMUFile *f,
+                                     end_ts_each - start_ts_each);
+     }
+ 
++#ifdef CONFIG_WEBPOD_CHARDEV
++    /*
++     * webpod: there is no destination to hand the disks to; the host owns them and snapshots
++     * them itself. Inactivating hangs with the webpod block driver, and is not needed.
++     */
++    inactivate_disks = false;
++#endif
+     if (inactivate_disks) {
+         /* Inactivate before sending QEMU_VM_EOF so that the
+          * bdrv_activate_all() on the other end won't fail. */
 diff --git a/net/clients.h b/net/clients.h
 index be53794..d5dd507 100644
 --- a/net/clients.h

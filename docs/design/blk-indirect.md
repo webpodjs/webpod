@@ -1,7 +1,9 @@
 # Indirect block requests: data by descriptor
 
-Status: proposal for review with lark (engine side). Extends "Block requests (channel mode)" of
-`docs/abi.md` compatibly: nothing changes unless both sides opt in.
+Status: host side implemented (`webpod_abi::blk::decode_request_indirect`, `BlkServer::handle_batch_in`
+with an `EngineMemory`, FS Worker `setEngineMemory` + `indirect: true` in its `volumes` reply, fs-worker
+e2e); engine side and PodHost forwarding (kite) pending. Extends "Block requests (channel
+mode)" of `docs/abi.md` compatibly: nothing changes unless both sides opt in.
 
 ## Why
 
@@ -90,10 +92,12 @@ data. The host writes only where the engine pointed, and the engine points only 
 
 ## Work
 
-1. Host (ada): `webpod_abi::blk` codec for the segment list (with fuzzed decode), FS Worker
-   gather/scatter with SAB views (`BlockVolumes.handle` takes the engine memory), `indirect` in the
-   `volumes` reply, e2e on the fs-worker test page (the page plays the engine with a "guest RAM"
-   region), unit tests for every validation rule.
+1. Host (ada, done): `webpod_abi::blk` codec for the segment list (fuzzed decode, a test per
+   validation rule), `BlkServer::handle_batch_in` gathering OUT data and scattering IN data through
+   an `EngineMemory`, FS Worker `setEngineMemory` (from `attach`) and `indirect: true` in the
+   `volumes` reply, e2e on the fs-worker test page (1 MiB written from three uneven pieces of
+   "guest RAM" and read back into two others, a root image read, a segment past the memory
+   refused) in Chromium, Firefox and WebKit.
 2. Engine: `file.indirect` / `file.indirect-min`, RAM-range check and list building in
    `wp_blk_submit`, `len == 0` completions, `max_transfer` 1 MiB; `buildArgs` passes the option.
 3. PodHost (kite): forward the FS Worker's `indirect` into the device spec.
