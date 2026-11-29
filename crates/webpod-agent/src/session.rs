@@ -63,6 +63,8 @@ impl Window {
 }
 
 struct Proc {
+    /// False once a Resume ended the session that started it: nothing more is reported for it.
+    live: std::sync::atomic::AtomicBool,
     pid: u32,
     stdin: Mutex<Option<Sender<Vec<u8>>>>,
     windows: [Window; 2],
@@ -81,12 +83,7 @@ type Procs = Arc<Mutex<HashMap<u32, Arc<Proc>>>>;
 pub fn run<R: Read, W: Write + Send + 'static>(mut reader: R, writer: W) -> io::Result<()> {
     let (out, rx) = mpsc::channel::<GuestMsg>();
     let writer_thread = thread::spawn(move || write_loop(writer, rx));
-    let agent = format!("webpod-agent {}", env!("CARGO_PKG_VERSION"));
-    out.send(GuestMsg::Hello {
-        version: PROTOCOL_VERSION,
-        agent,
-    })
-    .ok();
+    out.send(hello()).ok();
 
     let procs: Procs = Arc::default();
     let watches = Watches::default();
@@ -120,6 +117,23 @@ fn write_loop<W: Write>(mut writer: W, rx: Receiver<GuestMsg>) {
     }
 }
 
+fn hello() -> GuestMsg {
+    GuestMsg::Hello {
+        version: PROTOCOL_VERSION,
+        agent: format!("webpod-agent {}", env!("CARGO_PKG_VERSION")),
+    }
+}
+
+/// Ends everything the previous host started: its processes are killed, its watches stopped.
+fn reset(procs: &Procs, watches: &Watches) {
+    watches.stop_all();
+    for proc in procs.lock().unwrap().drain().map(|(_, p)| p) {
+        proc.live.store(false, std::sync::atomic::Ordering::SeqCst);
+        sys::kill(proc.pid, libc::SIGKILL as u8).ok();
+        proc.windows.iter().for_each(Window::close);
+    }
+}
+
 fn handle(msg: HostMsg, procs: &Procs, watches: &Watches, out: &Sender<GuestMsg>) {
     let lookup = |id: u32| {
         let proc = procs.lock().unwrap().get(&id).cloned();
@@ -138,6 +152,10 @@ fn handle(msg: HostMsg, procs: &Procs, watches: &Watches, out: &Sender<GuestMsg>
             out.send(GuestMsg::Error { message }).ok();
         }
         HostMsg::Hello { .. } => {}
+        HostMsg::Resume => {
+            reset(procs, watches);
+            out.send(hello()).ok();
+        }
         HostMsg::Spawn(req) => spawn(req, procs, out),
         HostMsg::Stdin { id, data } => {
             if let Some(proc) = lookup(id) {
@@ -389,6 +407,7 @@ fn spawn(req: SpawnRequest, procs: &Procs, out: &Sender<GuestMsg>) {
     let pid = child.id();
     let (stdin_tx, stdin_rx) = mpsc::channel();
     let proc = Arc::new(Proc {
+        live: std::sync::atomic::AtomicBool::new(true),
         pid,
         stdin: Mutex::new(Some(stdin_tx)),
         windows: [Window::new(), Window::new()],
@@ -418,6 +437,9 @@ fn spawn(req: SpawnRequest, procs: &Procs, out: &Sender<GuestMsg>) {
         let status = child.wait();
         for r in readers {
             r.join().ok();
+        }
+        if !proc.live.load(std::sync::atomic::Ordering::SeqCst) {
+            return; // ended by a Resume; its id may already belong to the new host
         }
         procs.lock().unwrap().remove(&id);
         let status = match status {
@@ -478,6 +500,9 @@ fn output_loop(id: u32, stream: OutputStream, mut src: File, proc: &Proc, out: &
             Ok(0) | Err(_) => return,
             Ok(n) => {
                 window.release(credit - n as u32);
+                if !proc.live.load(std::sync::atomic::Ordering::SeqCst) {
+                    continue;
+                }
                 out.send(GuestMsg::Output {
                     id,
                     stream,
