@@ -188,10 +188,29 @@ branches need no extra checks: an invalidated TB is unchained (`tb_reset_jump` z
 slot, so the `goto_tb` leaves the region), and a region cannot run across a `tb_flush` (it is only
 entered from `tcg_qemu_tb_exec()`, which finds new TBs' export slots empty).
 
-Limits: 16 TBs (boot regions average about 5 TBs, a few reach the limit; merging costs about as much
-as compiling the members separately), and 60 KB per function, below JavaScriptCore's ~85 KB limit for
-its optimizing tiers; members that do not fit are left out. One function per region also
-avoids Firefox's lazy tiering, which keeps many small per-TB functions in the baseline tier.
+Limits: 16 TBs by default (64 at most): regions average about 5 TBs, and larger limits gain little
+(see the sizes below) while each region costs compile time and repeats the code of members that
+already have a module of their own. 60 KB per function, below JavaScriptCore's ~85 KB limit for its
+optimizing tiers; members that do not fit are left out. One function per region also avoids
+Firefox's lazy tiering, which keeps many small per-TB functions in the baseline tier.
+
+Measured on the same build with `?regions=0` and the default 16 (Playwright, 4-core x86_64 sandbox,
+512 MiB, 1 vCPU; busybox in the initramfs guest, CoreMark 3000 iterations from an Alpine EROFS root,
+2 runs each):
+
+| | Chromium | Firefox | WebKit |
+|---|---|---|---|
+| `sh` loop, 100 000 iterations | 39.0-41.6 -> 27.0-27.8 s | 79.1-84.1 -> 41.9-46.2 s | 41.2-41.6 -> 30.2-36.0 s |
+| `gzip` 32 MiB of zeros | 5.5-6.1 -> 4.3-4.5 s | 7.3-7.5 -> 4.7 s | 6.5-6.9 -> 4.3 s |
+| CoreMark (median it/s) | 702 -> 967 (+38 %) | 403 -> 928 (+130 %) | 510 -> 1120 (+120 %) |
+| shell prompt | 4.9-5.2 -> 4.8-5.0 s | 6.2-6.3 -> 5.5-6.2 s | 7.2-7.3 -> 6.8-7.2 s |
+
+Real devices (earlier prototype without direct branches): the `sh` loop is 35 % faster in
+Safari 27.2 and 34 % in iOS 18.6. Boot to the shell in Chromium builds about 440 regions of 4.9 TBs on
+average (72 % of their `goto_tb` sites branch directly), instantiates 581 modules instead of 1 434 and
+calls into wasm 2.4 M times instead of 9.8 M; merging adds about 0.2 s of instantiation time. Region
+size, Chromium, one run: 4 TBs: loop 29.4 s, CoreMark 860-1003; 8: 27.4 s, 984-1119; 16: 27.0-27.8 s,
+893-1145; 32: 25.6 s, 1071-1205.
 
 Settings: `TB_REGIONS=N engines/qemu-wasm/build.sh` sets the default (16; 0 builds without regions),
 `boot.tbRegions` / `WEBPOD_TB_REGIONS` overrides it per boot. Statistics (webpod-stats.h v4):
