@@ -122,7 +122,7 @@ const CAPACITY: Record<DeviceClass, number> = {
 };
 
 type EngineMsg =
-  | { type: "channels"; memory: SharedArrayBuffer; devices: ChannelInfo[] }
+  | { type: "channels"; memory: SharedArrayBuffer; devices: ChannelInfo[]; skipped?: number[] }
   | { type: "started" }
   | { type: "exit"; code?: number }
   | { type: "error"; message?: string }
@@ -187,7 +187,7 @@ export class PodHost {
     if (typeof SharedArrayBuffer !== "function") {
       throw new WebPodError("UNSUPPORTED", "the engine needs SharedArrayBuffer (cross-origin isolation); noiso engine not available yet");
     }
-    const manifest = await (options.loadManifest ?? defaultLoadManifest)(options.manifestUrl);
+    const manifest = normalizeManifest(await (options.loadManifest ?? defaultLoadManifest)(options.manifestUrl));
     if (manifest.abi !== 1) throw new WebPodError("UNSUPPORTED", `engine ABI ${manifest.abi}, host speaks 1`);
     const maxCpus = manifest.threads ? (manifest.maxCpus ?? 8) : 1;
     if (options.cpus > maxCpus) throw new WebPodError("UNSUPPORTED", `engine ${manifest.engine} supports at most ${maxCpus} vCPUs`);
@@ -273,11 +273,29 @@ export class PodHost {
       clearTimeout(timer);
     }
 
-    const devices = specs.map((spec) => {
-      const info = ch.devices.find((d) => d.slot === spec.slot && d.class === spec.class);
-      if (!info) throw new WebPodError("ENGINE_UNAVAILABLE", `engine did not provide ${spec.class} slot ${spec.slot}`);
-      return { ...spec, ...info };
-    });
+    // Devices the engine cannot provide yet are reported in `skipped`: their Workers are released.
+    const skipped = new Set(ch.skipped ?? []);
+    for (const spec of specs) {
+      if (skipped.has(spec.slot)) options.onLog?.("warn", `engine skipped ${spec.class} device ${spec.id} (slot ${spec.slot})`);
+    }
+    const devices: (DeviceSpec & ChannelInfo)[] = [];
+    try {
+      for (const spec of specs) {
+        if (skipped.has(spec.slot)) continue;
+        const info = ch.devices.find((d) => d.slot === spec.slot && d.class === spec.class);
+        if (!info) throw new WebPodError("ENGINE_UNAVAILABLE", `engine did not provide ${spec.class} slot ${spec.slot}`);
+        devices.push({ ...spec, ...info });
+      }
+      if (!devices.some((d) => d.class === "agent") || !devices.some((d) => d.class === "console")) {
+        throw new WebPodError("ENGINE_UNAVAILABLE", "engine provided no console or agent channel");
+      }
+    } catch (e) {
+      worker.terminate();
+      finish({ reason: "terminated" });
+      await detachAll();
+      throw e;
+    }
+    const attached = attach.filter(([spec]) => !skipped.has(spec.slot));
     const host = new PodHost(manifest, worker, ch.memory, devices, started, exited, finish);
     void exited.then(detachAll);
     // Later messages (exit after boot) only end the host.
@@ -290,7 +308,8 @@ export class PodHost {
     };
     worker.onerror = (e) => host.#finish({ reason: "error", message: e.message ?? "engine worker error" });
     try {
-      await Promise.all(attach.map(([spec, a]) => a.attach(host.rings(spec.slot))));
+      await Promise.all(attached.map(([spec, a]) => a.attach(host.rings(spec.slot))));
+      for (const [spec, a] of attach) if (skipped.has(spec.slot)) await a.detach?.();
     } catch (e) {
       host.terminate();
       throw e;
@@ -315,6 +334,19 @@ export class PodHost {
     this.#worker.terminate();
     this.#finish({ reason: "terminated" });
   }
+}
+
+/**
+ * Accepts the host-engine.md manifest, or the flat asset map the QEMU-Wasm build emits
+ * (`{ js, wasm, worker, data, dataLoader }`, engine Worker `engine-worker.js` next to it).
+ */
+function normalizeManifest(m: EngineManifest | Record<string, string>): EngineManifest {
+  if (typeof (m as EngineManifest).abi === "number") return m as EngineManifest;
+  const flat = m as Record<string, string>;
+  if (typeof flat.js === "string" && typeof flat.wasm === "string") {
+    return { abi: 1, engine: "qemu-wasm", arch: "x86_64", worker: "engine-worker.js", workerType: "module", threads: true, assets: flat };
+  }
+  throw new WebPodError("ENGINE_UNAVAILABLE", "unrecognised engine manifest");
 }
 
 async function defaultLoadManifest(url: string): Promise<EngineManifest> {

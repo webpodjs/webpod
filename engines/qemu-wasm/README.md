@@ -15,6 +15,7 @@ pinned to commit `0ef7b4e2`.
 | `patches/`, `src/` | changes to qemu-wasm: `patches/*.patch` are applied, `src/` is copied over the tree |
 | `src/chardev/char-webpod.c`, `src/chardev/webpod-ring.h` | `webpod` chardev backend on a pair of webpod rings (docs/abi.md) |
 | `src/block/webpod.c` | `webpod` block protocol driver: virtio-blk requests over a ring pair |
+| `src/net/webpod.c` | `webpod` netdev: Ethernet frames over a ring pair |
 | `host/engine-worker.js` | engine Worker implementing docs/host-engine.md |
 | `guest/` | kernel config, initramfs `/init`, guest Dockerfile |
 | `demo/` | demo page, static server, Playwright boot test |
@@ -77,8 +78,9 @@ memory, cpus, extra kernel command line, the device table and absolute asset URL
 `exit`/`error`. Device classes `console` (virtconsole, hvc0) and `agent` (virtserialport, name
 from the device, default `org.webpod.agent`) and `blk` (virtio-blk-pci with the device's `serial`,
 `sizeBytes`, `readOnly`; requests in the format of docs/abi.md "Block requests", e.g. served by
-`webpod_fs::BlkServer`) are implemented; `net` slots are reported in `skipped` until its QEMU
-backend lands.
+`webpod_fs::BlkServer`) and `net` (virtio-net-pci on a `webpod` netdev, MAC from the device or
+`52:54:00:12:34:xx`, `vnet_hdr` must be false; frames for webpod-net's NetStack) are implemented.
+Unknown classes are reported in `skipped`. Every pod also gets `virtio-rng-pci`.
 
 A full build from scratch takes a while (glib dominates); the dependency stages are cached by
 BuildKit, so rebuilding QEMU only reruns its own stages.
@@ -89,7 +91,7 @@ BuildKit, so rebuilding QEMU only reruns its own stages.
 (cd packages/abi && npx tsc -p .)
 node engines/qemu-wasm/demo/serve.mjs engines/qemu-wasm/demo engines/qemu-wasm/dist \
   --mount /abi=packages/abi/dist
-# open http://localhost:8088/   (?mem=1G&smp=2&agent=1&disk=64M)
+# open http://localhost:8088/   (?mem=1G&smp=2&agent=1&disk=64M&net=1&root=URL)
 ```
 
 The page starts `engine-worker.js`, boots with a console device (and the agent port with
@@ -107,6 +109,9 @@ filesystem, writes 2 MiB of random data, remounts and verifies it:
 npm i playwright && npx playwright install chromium
 node engines/qemu-wasm/demo/boot-test.mjs 'http://localhost:8088/?agent=1&disk=64M' --agent --disk
 ```
+
+`?net=1` adds a NIC answered by `demo/net-echo.js` (ARP and ICMP echo for 10.0.2.2); `--net`
+configures `eth0` and pings it.
 
 `?root=URL` serves an EROFS image (for example the base image from `webpod-build`) as the read-only
 `webpod-root` disk; `--pod` then checks the switch to the overlay root, that writes land in

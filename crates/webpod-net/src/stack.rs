@@ -175,6 +175,8 @@ struct Flow {
     /// (guest endpoint, destination endpoint).
     tuple: Tuple,
     target: Target,
+    /// Destination is in the fake-IP range but has no name mapping.
+    unknown_fake_ip: bool,
     created: Instant,
     accepted_at: Option<Instant>,
     kind: FlowKind,
@@ -539,10 +541,13 @@ impl NetStack {
         }
         let sockets = &mut self.sockets;
         self.orphans.retain(|h| {
-            let done = matches!(
-                sockets.get::<tcp::Socket>(*h).state(),
-                tcp::State::Closed | tcp::State::TimeWait
-            );
+            let s = sockets.get::<tcp::Socket>(*h);
+            // An aborted socket stays Closed with its endpoint until the RST went out.
+            let done = match s.state() {
+                tcp::State::Closed => s.remote_endpoint().is_none(),
+                tcp::State::TimeWait => true,
+                _ => false,
+            };
             if done {
                 sockets.remove(*h);
             }
@@ -862,6 +867,8 @@ impl NetStack {
             return;
         }
         let host = self.host_for(dst_ip);
+        let unknown_fake_ip =
+            self.dns.pool.contains(dst_ip) && self.dns.pool.name_of(dst_ip).is_none();
         let handle = self.sockets.add(socket);
         self.flows.insert(
             handle,
@@ -871,6 +878,7 @@ impl NetStack {
                     host,
                     port: dst.port,
                 },
+                unknown_fake_ip,
                 created: self.now,
                 accepted_at: None,
                 kind: FlowKind::Sniff,
@@ -947,6 +955,7 @@ impl NetStack {
             let remove = service_flow(flow, socket, &mut ctx);
             if remove {
                 let flow = self.flows.remove(&handle).expect("flow exists");
+                let aborted = flow.abort;
                 release_flow(
                     &flow,
                     egress,
@@ -954,7 +963,12 @@ impl NetStack {
                     &mut self.streams,
                     &mut self.websockets,
                 );
-                self.sockets.remove(handle);
+                if aborted {
+                    // Keep the socket until its RST has been sent.
+                    self.orphans.push(handle);
+                } else {
+                    self.sockets.remove(handle);
+                }
             }
         }
     }
@@ -1280,6 +1294,7 @@ fn enter<E: Egress>(flow: &mut Flow, sniffed: Sniffed, ctx: &mut Ctx<'_, E>) {
             let has_sni = sni.is_some();
             if let Some(name) = sni {
                 flow.target.host = name;
+                flow.unknown_fake_ip = false;
             }
             let route = ctx.router.route(&flow.target, Protocol::Tls);
             if !route.is_http_level() {
@@ -1326,6 +1341,16 @@ fn open_stream<E: Egress>(flow: &mut Flow, route: Route, ctx: &mut Ctx<'_, E>) {
         flow.abort = true;
         return;
     }
+    if flow.unknown_fake_ip {
+        // A fake IP we never handed out (or forgot): there is no name to give the relay.
+        log::warn!(
+            "tcp to {}:{}: unknown fake IP, connection reset",
+            flow.target.host,
+            flow.target.port
+        );
+        flow.abort = true;
+        return;
+    }
     let id = StreamId(ctx.id());
     if !ctx.egress.stream_open(id, &route, &flow.target) {
         flow.abort = true;
@@ -1343,10 +1368,13 @@ fn advance_stream<E: Egress>(flow: &mut Flow, ctx: &mut Ctx<'_, E>) {
         return;
     };
     if !flow.inbuf.is_empty() {
-        ctx.egress.stream_send(s.id, &flow.inbuf);
-        flow.inbuf.clear();
+        let n = ctx
+            .egress
+            .stream_send(s.id, &flow.inbuf)
+            .min(flow.inbuf.len());
+        flow.inbuf.drain(..n);
     }
-    if flow.guest_eof && !s.sent_close {
+    if flow.guest_eof && flow.inbuf.is_empty() && !s.sent_close {
         ctx.egress.stream_close(s.id);
         s.sent_close = true;
     }

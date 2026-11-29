@@ -38,6 +38,45 @@ index c748cae..57094bb 100644
  config_host_data.set('CONFIG_X11', x11.found())
  config_host_data.set('CONFIG_DBUS_DISPLAY', dbus_display)
  config_host_data.set('CONFIG_CFI', get_option('cfi'))
+diff --git a/net/clients.h b/net/clients.h
+index be53794..d5dd507 100644
+--- a/net/clients.h
++++ b/net/clients.h
+@@ -85,4 +85,9 @@ int net_init_vmnet_bridged(const Netdev *netdev, const char *name,
+                           NetClientState *peer, Error **errp);
+ #endif /* CONFIG_VMNET */
+ 
++#ifdef CONFIG_WEBPOD_CHARDEV
++int net_init_webpod(const Netdev *netdev, const char *name,
++                    NetClientState *peer, Error **errp);
++#endif
++
+ #endif /* QEMU_NET_CLIENTS_H */
+diff --git a/net/meson.build b/net/meson.build
+index ce99bd4..882845d 100644
+--- a/net/meson.build
++++ b/net/meson.build
+@@ -1,3 +1,6 @@
++if cc.get_define('__EMSCRIPTEN__') != ''
++  system_ss.add(files('webpod.c'))
++endif
+ system_ss.add(files(
+   'announce.c',
+   'checksum.c',
+diff --git a/net/net.c b/net/net.c
+index 0520bc1..888630e 100644
+--- a/net/net.c
++++ b/net/net.c
+@@ -1122,6 +1122,9 @@ static int (* const net_client_init_fun[NET_CLIENT_DRIVER__MAX])(
+ #ifdef CONFIG_L2TPV3
+         [NET_CLIENT_DRIVER_L2TPV3]    = net_init_l2tpv3,
+ #endif
++#ifdef CONFIG_WEBPOD_CHARDEV
++        [NET_CLIENT_DRIVER_WEBPOD]    = net_init_webpod,
++#endif
+ #ifdef CONFIG_VMNET
+         [NET_CLIENT_DRIVER_VMNET_HOST] = net_init_vmnet_host,
+         [NET_CLIENT_DRIVER_VMNET_SHARED] = net_init_vmnet_shared,
 diff --git a/qapi/char.json b/qapi/char.json
 index c1bab7b..7c2bbc6 100644
 --- a/qapi/char.json
@@ -68,3 +107,43 @@ index c1bab7b..7c2bbc6 100644
              # next one is just for compatibility
              'memory': 'ChardevRingbufWrapper' } }
  
+diff --git a/qapi/net.json b/qapi/net.json
+index 8095b68..faa07bc 100644
+--- a/qapi/net.json
++++ b/qapi/net.json
+@@ -707,7 +707,23 @@
+             { 'name': 'af-xdp', 'if': 'CONFIG_AF_XDP' },
+             { 'name': 'vmnet-host', 'if': 'CONFIG_VMNET' },
+             { 'name': 'vmnet-shared', 'if': 'CONFIG_VMNET' },
+-            { 'name': 'vmnet-bridged', 'if': 'CONFIG_VMNET' }] }
++            { 'name': 'vmnet-bridged', 'if': 'CONFIG_VMNET' },
++            { 'name': 'webpod', 'if': 'CONFIG_WEBPOD_CHARDEV' }] }
++
++##
++# @NetdevWebpodOptions:
++#
++# Ethernet frames over a pair of webpod shared-memory rings (emscripten builds only).
++#
++# @channel: channel id announced to the host
++#
++# @ring-size: capacity of each ring in bytes (power of two, default 1 MiB)
++#
++# Since: 8.2
++##
++{ 'struct': 'NetdevWebpodOptions',
++  'data': { 'channel': 'str', '*ring-size': 'size' },
++  'if': 'CONFIG_WEBPOD_CHARDEV' }
+ 
+ ##
+ # @Netdev:
+@@ -744,7 +760,9 @@
+     'vmnet-shared': { 'type': 'NetdevVmnetSharedOptions',
+                       'if': 'CONFIG_VMNET' },
+     'vmnet-bridged': { 'type': 'NetdevVmnetBridgedOptions',
+-                       'if': 'CONFIG_VMNET' } } }
++                       'if': 'CONFIG_VMNET' },
++    'webpod': { 'type': 'NetdevWebpodOptions',
++                'if': 'CONFIG_WEBPOD_CHARDEV' } } }
+ 
+ ##
+ # @RxState:

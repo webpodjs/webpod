@@ -4,7 +4,8 @@
 // that the agent sent data on its channel. With --disk (and ?disk=64M) formats, mounts, writes,
 // remounts and reads back the virtio-blk disk. With --pod (and ?root=<erofs>&disk=64M&agent=1)
 // checks that the guest switched to the overlay pod root, that writes land in the data disk's
-// upper dir, and that the agent runs there.
+// upper dir, and that the agent runs there. With --net (and ?net=1) pings the gateway answered by
+// net-echo.js through the webpod netdev.
 import { chromium } from "playwright";
 
 const url = process.argv[2] ?? "http://localhost:8088/";
@@ -76,6 +77,17 @@ if (process.argv.includes("--pod")) {
   console.log("agent bytes:", agentBytes, "root reads:", JSON.stringify(await page.evaluate(() => window.__root?.stats)));
   if (!ok || !/switching to the pod root/.test(scr) || !/Alpine/.test(scr) || !/hello\.txt/.test(scr) || agentBytes <= 0) {
     console.log("FAIL: pod root");
+    process.exit(1);
+  }
+}
+if (process.argv.includes("--net")) {
+  const ok = await run(
+    "ip link set eth0 up && ip addr add 10.0.2.15/24 dev eth0 && ping -c 3 -W 5 10.0.2.2 && echo net=$((6*7))",
+    "net=42", 60);
+  console.log("---- terminal ----\n" + (await screen()).split("\n").slice(-8).join("\n"));
+  console.log("net frames:", JSON.stringify(await page.evaluate(() => window.__net)));
+  if (!ok) {
+    console.log("FAIL: net");
     process.exit(1);
   }
 }

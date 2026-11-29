@@ -80,8 +80,15 @@ export class DeviceWorker {
     });
   }
 
-  /** Asks the Worker to stop (it may flush), then terminates it. */
-  async stop(graceMs = 2000): Promise<void> {
+  #stopping: Promise<void> | undefined;
+
+  /** Asks the Worker to stop (it may flush), then terminates it. Idempotent. */
+  stop(graceMs = 2000): Promise<void> {
+    this.#stopping ??= this.#stop(graceMs);
+    return this.#stopping;
+  }
+
+  async #stop(graceMs: number): Promise<void> {
     if (!this.#error) {
       let timer: ReturnType<typeof setTimeout> | undefined;
       await Promise.race([
@@ -150,9 +157,15 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
     throw e;
   }
   const volumes = reply.devices as FsVolume[];
-  let attached = 0;
-  // One Worker serves every volume: stop it with the last one.
-  const detach = () => (--attached <= 0 ? worker.stop() : Promise.resolve());
+  // One Worker serves every volume: stop it once no attached volume remains (detach is per volume,
+  // idempotent; volumes the engine skipped detach without ever attaching).
+  const live = new Set<string>();
+  let stopping: Promise<void> | undefined;
+  const detachVolume = (key: string) => () => {
+    live.delete(key);
+    if (live.size === 0) stopping ??= worker.stop();
+    return stopping ?? Promise.resolve();
+  };
   const blocks: BlockAttachment[] = [];
   const shares: ShareAttachment[] = [];
   for (const v of volumes) {
@@ -161,10 +174,10 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
         id: v.id,
         msize: v.msize,
         async attach(rings: DeviceRings) {
+          live.add(`9p:${v.id}`);
           await worker.request({ type: "attach", id: v.id, ...rings }, (m) => m.type === "ready" && m.id === v.id);
-          attached++;
         },
-        detach,
+        detach: detachVolume(`9p:${v.id}`),
       });
     } else {
       blocks.push({
@@ -172,10 +185,10 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
         sizeBytes: v.sizeBytes,
         readOnly: v.readOnly,
         async attach(rings: DeviceRings) {
+          live.add(`blk:${v.serial}`);
           await worker.request({ type: "attach", serial: v.serial, ...rings }, (m) => m.type === "ready" && m.serial === v.serial);
-          attached++;
         },
-        detach,
+        detach: detachVolume(`blk:${v.serial}`),
       });
     }
   }

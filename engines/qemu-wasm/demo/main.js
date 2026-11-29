@@ -3,10 +3,12 @@
 // Query parameters: mem=512M, smp=1 (>1 enables MTTCG), agent=1 (add the org.webpod.agent port and
 // count the bytes the guest agent sends; see docs/agent-protocol.md), disk=64M (attach an in-memory
 // virtio-blk disk with serial webpod-data, served by blk-mem.js), root=URL (an EROFS image used as
-// the read-only root disk webpod-root; the guest then boots into the pod root, docs/storage.md).
+// the read-only root disk webpod-root; the guest then boots into the pod root, docs/storage.md),
+// net=1 (a virtio-net device answered by net-echo.js: ARP and ping for 10.0.2.2).
 import "https://unpkg.com/xterm@5.3.0/lib/xterm.js";
 import { RingConsumer, RingProducer, waitForMessage } from "./abi/index.js";
 import { MemoryDisk, serveBlock } from "./blk-mem.js";
+import { serveEcho } from "./net-echo.js";
 
 const params = new URLSearchParams(location.search);
 const status = document.getElementById("status");
@@ -15,6 +17,8 @@ const state = (window.__webpod = {
   t0, channelsMs: null, readyMs: null, shellMs: null, error: null, agentBytes: 0, agentFirstMs: null,
 });
 const withAgent = params.get("agent") === "1";
+const withNet = params.get("net") === "1";
+const netStats = (window.__net = { rx: 0, tx: 0 });
 const diskSize = parseSize(params.get("disk"));
 const disk = diskSize ? (window.__disk = new MemoryDisk(diskSize)) : null;
 const rootUrl = params.get("root");
@@ -66,6 +70,11 @@ engine.onmessage = ({ data: m }) => {
     attachConsole(new RingConsumer(m.memory, con.fromEngine), new RingProducer(m.memory, con.toEngine));
     const agent = m.devices.find((d) => d.class === "agent");
     if (agent) countAgentBytes(new RingConsumer(m.memory, agent.fromEngine));
+    const net = m.devices.find((d) => d.class === "net");
+    if (net) {
+      serveEcho(new RingConsumer(m.memory, net.fromEngine), new RingProducer(m.memory, net.toEngine), netStats,
+        (e) => fail("net: " + e));
+    }
     for (const blk of m.devices.filter((d) => d.class === "blk")) {
       const backing = blk.id === "root" ? root : disk;
       serveBlock(backing, new RingConsumer(m.memory, blk.fromEngine), new RingProducer(m.memory, blk.toEngine),
@@ -88,6 +97,7 @@ engine.postMessage({
     ...(withAgent
       ? [{ slot: 1, class: "agent", id: "agent", name: "org.webpod.agent", capacity: 64 * 1024 }]
       : []),
+    ...(withNet ? [{ slot: 4, class: "net", id: "net0", vnet_hdr: false }] : []),
     ...(root
       ? [{ slot: 3, class: "blk", id: "root", serial: "webpod-root", sizeBytes: root.size, readOnly: true }]
       : []),

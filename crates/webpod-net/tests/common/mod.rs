@@ -35,6 +35,8 @@ pub struct MockEgress {
     pub events: Vec<Ev>,
     pub streams_supported: bool,
     pub ws_supported: bool,
+    /// Bytes stream_send accepts before refusing (None: unlimited).
+    pub stream_credit: Option<usize>,
 }
 
 impl Egress for MockEgress {
@@ -55,8 +57,15 @@ impl Egress for MockEgress {
             .push(Ev::Open(id, route.clone(), target.clone()));
         self.streams_supported
     }
-    fn stream_send(&mut self, id: StreamId, data: &[u8]) {
-        self.events.push(Ev::Send(id, data.to_vec()));
+    fn stream_send(&mut self, id: StreamId, data: &[u8]) -> usize {
+        let n = data.len().min(self.stream_credit.unwrap_or(usize::MAX));
+        if n > 0 {
+            self.events.push(Ev::Send(id, data[..n].to_vec()));
+        }
+        if let Some(c) = &mut self.stream_credit {
+            *c -= n;
+        }
+        n
     }
     fn stream_close(&mut self, id: StreamId) {
         self.events.push(Ev::Close(id));

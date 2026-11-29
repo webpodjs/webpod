@@ -28,9 +28,19 @@ fn hex(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
+/// Shortest HS256 secret accepted (RFC 7518 §3.2: at least the hash size).
+const MIN_SECRET: usize = 32;
+
 fn secret(name: &str) -> Vec<u8> {
     match std::env::var(name) {
-        Ok(v) if !v.is_empty() => v.into_bytes(),
+        Ok(v) if v.len() >= MIN_SECRET => v.into_bytes(),
+        Ok(v) if !v.is_empty() => {
+            eprintln!(
+                "webpod-relay: {name} is {} bytes; HS256 secrets must be at least {MIN_SECRET} bytes (e.g. openssl rand -hex 32)",
+                v.len()
+            );
+            std::process::exit(2)
+        }
         _ => {
             eprintln!("webpod-relay: environment variable {name} is not set");
             std::process::exit(2)
