@@ -75,6 +75,14 @@ impl IdbBlockDevice {
         Ok((tx, store))
     }
 
+    /// Whether no chunk was ever stored (the device reads as zeros).
+    pub async fn is_blank(&self) -> Result<bool> {
+        let (tx, store) = self.store(IdbTransactionMode::Readonly)?;
+        let req = store.count().map_err(js_err)?;
+        transaction_done(&tx).await?;
+        Ok(req.result().map_err(js_err)?.as_f64() == Some(0.0))
+    }
+
     /// Fetches chunks by index in one read-only transaction. `None` means absent (zeros).
     async fn get_chunks(&self, indices: &[u64]) -> Result<Vec<Option<Uint8Array>>> {
         if indices.is_empty() {

@@ -12,8 +12,8 @@ declare module "virtual:webpod" {
     /** The preview service worker (pod.net.expose), scope `base`. */
     serviceWorker: string;
   };
-  /** Images configured in the plugin, by name. */
-  export const images: Record<string, { imageUrl: string; manifestUrl: string }>;
+  /** Images configured in the plugin, by name (`boot`: their boot snapshot, when built). */
+  export const images: Record<string, { imageUrl: string; manifestUrl: string; boot?: string }>;
   /** Options for `pod.net.expose(port, preview)`. */
   export const preview: { serviceWorker: string; scope: string };
 
@@ -25,8 +25,15 @@ declare module "virtual:webpod" {
     /** Guest RAM, default "1GiB". */
     memory?: string | number;
     cpus?: number;
-    /** Data disk size in bytes, default 512 MiB (OPFS quota counts it in full once formatted). */
+    /** Data disk size in bytes, default 2 GiB (quota is used for what the guest writes). */
     dataSize?: number;
+    /** Extra kernel arguments; default "init_on_free=1", as boot snapshots are made. */
+    cmdline?: string;
+    /**
+     * A new pod resumes this boot snapshot (a `webpod-build snapshot` directory URL) instead of
+     * booting Linux. Default: the image's `boot`; `false` for none.
+     */
+    boot?: string | false;
     /** Shared /workspace (9P; needs engine support). Default false. */
     workspace?: boolean;
     /** Guest networking options; `false` for none. */
@@ -35,6 +42,7 @@ declare module "virtual:webpod" {
     fs?: Record<string, unknown>;
     /** Register the preview service worker before booting (default true). */
     preview?: boolean;
+    /** Engine and Worker logs. Default: warnings and errors go to the browser console. */
     onLog?: (level: string, text: string) => void;
     onConsole?: (bytes: Uint8Array) => void;
   }

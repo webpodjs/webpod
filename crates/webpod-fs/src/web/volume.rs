@@ -147,6 +147,18 @@ macro_rules! delegate {
     };
 }
 
+impl DataDevice {
+    /// Whether nothing was ever written: a new pod, whose disk the guest has not formatted yet.
+    pub async fn is_blank(&self) -> Result<bool> {
+        Ok(match self {
+            DataDevice::OpfsChunked(d) => d.chunks_present() == 0,
+            DataDevice::Opfs(d) => d.file_size()? == 0,
+            DataDevice::Idb(d) => d.is_blank().await?,
+            DataDevice::Memory(_) => true,
+        })
+    }
+}
+
 impl BlockDevice for DataDevice {
     fn geometry(&self) -> Geometry {
         delegate!(self, d => d.geometry())

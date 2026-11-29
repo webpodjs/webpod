@@ -1,7 +1,7 @@
 // The plugin against a real Vite dev server and build (node --test, after npm run build).
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { build, createServer } from "vite";
@@ -21,14 +21,17 @@ function fixture() {
     fsw: { "worker.js": "// fs" },
     netw: { "worker.js": "// net" },
     "img/base": { "root.erofs": image, "root.erofs.wpim": "WPIM" },
+    "img/node": { "root.erofs": image, "root.erofs.wpim": "WPIM", "boot/boot.json": '{"kind":"boot"}', "boot/ram.img": "R", "boot/ram.img.wpz": "Z", "boot/devstate.bin": "D" },
   })) {
-    mkdirSync(join(dir, d), { recursive: true });
-    for (const [f, c] of Object.entries(files)) writeFileSync(join(dir, d, f), c);
+    for (const [f, c] of Object.entries(files)) {
+      mkdirSync(dirname(join(dir, d, f)), { recursive: true });
+      writeFileSync(join(dir, d, f), c);
+    }
   }
 }
 
 const plugin = (extra = {}) =>
-  webpod({ engine: join(dir, "engine"), fsWorker: join(dir, "fsw"), netWorker: join(dir, "netw"), images: { base: join(dir, "img/base") }, ...extra });
+  webpod({ engine: join(dir, "engine"), fsWorker: join(dir, "fsw"), netWorker: join(dir, "netw"), images: { base: join(dir, "img/base"), node: join(dir, "img/node") }, ...extra });
 
 describe("dev server", () => {
   let server;
@@ -99,6 +102,11 @@ describe("dev server", () => {
     assert.match(js, /net-worker\/worker\.js/);
     assert.match(js, /"\/webpod-sw\.js\?coep=require-corp"/);
     assert.match(js, /scope: "\/"/);
+    // Boot snapshots (webpod-build snapshot) are found next to the image.
+    const images = JSON.parse(js.match(/export const images = (\{.*\});/)[1]);
+    assert.equal(images.node.boot, "/webpod/images/node/boot/");
+    assert.equal(images.base.boot, undefined);
+    assert.deepEqual(await (await fetch(url + "webpod/images/node/boot/boot.json")).json(), { kind: "boot" });
   });
 });
 
@@ -113,6 +121,10 @@ describe("build", () => {
       assert.ok(existsSync(join(outDir, "webpod", f)), f);
     }
     assert.ok(existsSync(join(outDir, "webpod-sw.js")));
+    // Boot snapshots without the raw (sparse) RAM when it is packed.
+    assert.ok(existsSync(join(outDir, "webpod/images/node/boot/ram.img.wpz")));
+    assert.ok(existsSync(join(outDir, "webpod/images/node/boot/devstate.bin")));
+    assert.ok(!existsSync(join(outDir, "webpod/images/node/boot/ram.img")));
     const js = readFileSync(join(outDir, "index.html"), "utf8");
     assert.match(js, /\/app\/assets\//);
   });

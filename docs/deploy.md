@@ -66,7 +66,10 @@ await bootPod({
 
 Files are content-addressed through the manifest: cache them forever and publish a new image under
 a new path. Boot snapshots (`webpod-build snapshot`, `docs/design/snapshot.md`) go next to the image
-in `boot/`, with the same CORS headers.
+in `boot/`, with the same CORS headers: `boot.json`, `devstate.bin`, and `ram.img` / `data.img`
+as their `.wpim` and `.wpz` (the raw files are sparse and only a fallback). They are tied to the
+engine build: make them again with each new engine, and pass their URL with the image's
+(`bootPod({ ..., boot: "https://cdn.example/images/node/boot/" })`).
 
 ## Guest networking: CORS proxy and relay
 

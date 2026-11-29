@@ -37,10 +37,20 @@ const url = await pod.net.expose(3000, preview);          // iframe.src = url
 | `virtual:webpod` | `urls`, `images`, `preview` (options for `pod.net.expose`) and `bootPod(options)`: FS Worker on the image, net Worker, `Pod.boot` with the engine, all through `@webpod/sdk`'s public API. |
 
 `bootPod` options: `image` (name, default the first), `id` (persistent pod id, default `"webpod"`),
-`memory` (default `"1GiB"`), `cpus`, `dataSize` (default 512 MiB; OPFS quota counts the whole disk once
-mkfs has written its end), `workspace`, `network`
+`memory` (default `"1GiB"`), `cpus`, `dataSize` (default 2 GiB; quota follows what the guest writes),
+`cmdline` (default `"init_on_free=1"`), `boot` (boot snapshot URL, default the image's; `false`
+for none), `workspace`, `network`
 (`NetworkOptions`, or `false`), `fs` (extra FS Worker init fields, e.g. `restore`), `onLog`,
 `onConsole`.
+
+**Boot snapshots**: an image directory with `boot/boot.json` (`webpod-build snapshot <image>
+--engine <engine dist>`, made with bootPod's defaults: 1 GiB, 2 GiB data disk, guest networking,
+no workspace) is served with it, and a *new* pod (its data disk never written) of that image
+resumes the snapshot instead of booting Linux: the FS Worker imports it (only the chunks it lacks,
+packed), restores its data disk, and the SDK resumes the engine from it (node image: pod ready in
+about 5 s instead of 15–20). If it does not match the engine or the pod's configuration (memory,
+cmdline, devices, image), the pod boots cold. Builds copy `boot/` without the raw `ram.img` /
+`data.img` (sparse, only a fallback for their `.wpz`).
 
 Plugin options: `engine` (required), `images`, `path` (default `"webpod"`), `fsWorker` / `netWorker`
 (build directories; default the installed `@webpod/fs-worker` / `@webpod/net-worker`, `netWorker: false`

@@ -518,6 +518,7 @@ pub struct BlockVolumes {
     root_size: f64,
     data_size: f64,
     ephemeral: bool,
+    data_fresh: bool,
 }
 
 #[wasm_bindgen]
@@ -555,6 +556,7 @@ impl BlockVolumes {
             .await
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
         let ephemeral = v.ephemeral;
+        let data_fresh = v.data.is_blank().await.unwrap_or(false);
         let (root, data, lock) = v.into_parts();
         let root_size = root.geometry().size_bytes() as f64;
         let data_size = data.geometry().size_bytes() as f64;
@@ -576,6 +578,7 @@ impl BlockVolumes {
             root_size,
             data_size,
             ephemeral,
+            data_fresh,
         })
     }
 
@@ -593,6 +596,13 @@ impl BlockVolumes {
     #[wasm_bindgen(getter)]
     pub fn ephemeral(&self) -> bool {
         self.ephemeral
+    }
+
+    /// True when nothing was ever written to the data disk when it was opened: a new pod (a
+    /// boot snapshot's data disk can be restored onto it without losing anything).
+    #[wasm_bindgen(getter, js_name = dataFresh)]
+    pub fn data_fresh(&self) -> bool {
+        self.data_fresh
     }
 
     /// Sets the largest read one completion can carry for `serial` (ring payload limit - 12).
