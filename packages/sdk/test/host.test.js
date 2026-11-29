@@ -353,6 +353,25 @@ test("engine skipping unsupported devices: their Workers are released, boot cont
   }
 });
 
+test("a net Worker stopped by a failed warm resume is restarted for the cold boot", { skip }, async () => {
+  const snapDir = (await import("node:fs")).mkdtempSync("/tmp/webpod-net-reattach-");
+  let created = 0;
+  const make = deviceWorker("mock-net-worker.mjs");
+  const net = netWorker("mock-net-worker.mjs", { createWorker: (u) => (created++, make(u)) });
+  const fs = () => fsWorker("mock-fs-worker.mjs", { podId: "p7" }, { createWorker: deviceWorker("mock-fs-worker.mjs", { snapDir }) });
+  // No such snapshot: the resume fails after the NIC was attached, then the Pod cold boots.
+  const pod = await Pod.boot({ engine: engine({ fs, net, snapshot: "missing" }) });
+  try {
+    assert.equal(pod.backend.bootedFrom, "cold");
+    assert.equal(created, 2);
+    assert.ok(pod.backend.host.devices.some((d) => d.class === "net"));
+    assert.equal((await pod.exec("echo", ["net ok"])).stdout, "net ok\n");
+  } finally {
+    await pod.dispose();
+    (await import("node:fs")).rmSync(snapDir, { recursive: true, force: true });
+  }
+});
+
 test("flat QEMU-Wasm manifest is accepted", { skip }, async () => {
   let workerUrl;
   const host = await PodHost.start({

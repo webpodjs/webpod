@@ -152,17 +152,27 @@ export function netWorker(url: string, options: NetWorkerOptions = {}): NetWorke
       .then(getToken)
       .then((token) => reply({ token: String(token) }), (e) => reply({ error: String((e as Error)?.message ?? e) }));
   };
-  worker = new DeviceWorker(url, { ...options, onMessage });
+  // A boot that ends detaches (stops) the Worker; the next attach (the cold boot after a warm
+  // resume that failed, or a new Pod with the same attachment) starts a fresh one.
+  let stopped = false;
+  const start = () => {
+    worker = new DeviceWorker(url, { ...options, onMessage });
+    stopped = false;
+  };
+  start();
   const mac = options.mac ?? "52:54:00:12:34:56";
   let attached = false;
   return {
-    worker,
+    get worker() {
+      return worker;
+    },
     mac,
     configure(n, key) {
       network = n;
       if (key !== undefined) caKey = key;
     },
     async attach(rings: DeviceRings) {
+      if (stopped) start();
       const init = { ...options.init, network: workerNetworkConfig(network), caKey };
       await worker.request({ type: "attach", ...init, ...rings, mac }, (m) => m.type === "ready");
       attached = true;
@@ -184,7 +194,11 @@ export function netWorker(url: string, options: NetWorkerOptions = {}): NetWorke
     openPort(port: MessagePort) {
       worker.post({ type: "inbound", port }, [port]);
     },
-    detach: () => worker.stop(),
+    detach() {
+      stopped = true;
+      attached = false;
+      return worker.stop();
+    },
   };
 }
 
