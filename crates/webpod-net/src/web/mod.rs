@@ -73,6 +73,11 @@ pub struct WebEgressConfig {
     pub upgrade_insecure: bool,
     /// Relays by name, for `Route::Relay(name)`.
     pub relays: Vec<(String, RelayConfig)>,
+    /// `Route::CorsProxy` bases that are cors-anywhere style prefixes (`<base><url>`) rather than
+    /// webpod CORS proxies (docs/cors-proxy-protocol.md).
+    pub prefix_proxies: Vec<String>,
+    /// Bearer tokens for webpod CORS proxies, by base URL.
+    pub cors_proxy_tokens: Vec<(String, String)>,
 }
 
 impl Default for WebEgressConfig {
@@ -82,6 +87,8 @@ impl Default for WebEgressConfig {
             max_buffered_upload: 256 * 1024 * 1024,
             upgrade_insecure: true,
             relays: Vec::new(),
+            prefix_proxies: Vec::new(),
+            cors_proxy_tokens: Vec::new(),
         }
     }
 }
@@ -178,6 +185,8 @@ struct Exchange {
     origin: Option<String>,
     /// Requests already open to the same origin when this one started (if over the limit).
     crowded: Option<usize>,
+    /// Sent through a webpod CORS proxy: the response is an envelope.
+    proxied: bool,
 }
 
 /// Connections a browser opens per HTTP/1.1 origin.
@@ -413,7 +422,7 @@ impl WebEgress {
         };
         let shared = self.shared.clone();
         let state = ex.state.clone();
-        spawn_local(run_fetch(shared, id, state, request));
+        spawn_local(run_fetch(shared, id, state, request, ex.proxied));
     }
 
     fn fail(&mut self, id: ExchangeId, e: EgressError) {
@@ -428,11 +437,50 @@ impl WebEgress {
 
 impl Egress for WebEgress {
     fn http_start(&mut self, id: ExchangeId, route: &Route, request: HttpRequest) {
+        let mut proxied = false;
+        let mut headers = request.headers;
         let url = match route {
             Route::BrowserFetch => self.upgrade(&request.url, "http://", "https://"),
-            // cors-anywhere style prefix; the webpod CORS proxy protocol (header smuggling)
-            // belongs to webpod-cors-proxy.
-            Route::CorsProxy(base) => format!("{base}{}", request.url),
+            Route::CorsProxy(base) if self.config.prefix_proxies.contains(base) => {
+                format!("{base}{}", request.url)
+            }
+            Route::CorsProxy(base) => {
+                // webpod CORS proxy: every header (forbidden ones included) travels as JSON.
+                proxied = true;
+                let list = Array::new();
+                for (n, v) in &headers {
+                    let pair = Array::new();
+                    pair.push(&JsValue::from_str(n));
+                    pair.push(&JsValue::from_str(v));
+                    list.push(&pair);
+                }
+                let json = js_sys::JSON::stringify(&list)
+                    .ok()
+                    .and_then(|s| s.as_string())
+                    .unwrap_or_else(|| "[]".into());
+                let content_type = headers
+                    .iter()
+                    .find(|(n, _)| n.eq_ignore_ascii_case("content-type"))
+                    .map(|(_, v)| v.clone());
+                let mut h = vec![
+                    ("X-Webpod-Url".to_string(), request.url.clone()),
+                    ("X-Webpod-Request-Headers".to_string(), json),
+                    ("X-Webpod-Redirect".to_string(), "manual".to_string()),
+                ];
+                if let Some(ct) = content_type {
+                    h.push(("Content-Type".into(), ct));
+                }
+                if let Some((_, t)) = self
+                    .config
+                    .cors_proxy_tokens
+                    .iter()
+                    .find(|(b, _)| b == base)
+                {
+                    h.push(("Authorization".into(), format!("Bearer {t}")));
+                }
+                headers = h;
+                format!("{}/v1/fetch", base.trim_end_matches('/'))
+            }
             _ => {
                 self.shared.push(Completion::Error(
                     id,
@@ -450,7 +498,7 @@ impl Egress for WebEgress {
         let mut ex = Exchange {
             url,
             method: request.method,
-            headers: request.headers,
+            headers,
             upload: Upload::Buffer(Vec::new()),
             state: new_state(),
             failed: false,
@@ -461,6 +509,7 @@ impl Egress for WebEgress {
             retry_on_end: false,
             origin: None,
             crowded: None,
+            proxied,
         };
         if let Some(o) = http_origin(&ex.url) {
             let n = self.open_per_origin.entry(o.clone()).or_insert(0);
@@ -689,7 +738,81 @@ impl Egress for WebEgress {
     }
 }
 
-async fn run_fetch(shared: Rc<Shared>, id: ExchangeId, state: Rc<ExState>, request: Request) {
+/// Unwrap a webpod CORS proxy envelope: `Ok(head)`, or the proxy's own error.
+async fn proxy_head(resp: &Response) -> Result<HttpResponseHead, EgressError> {
+    let h = resp.headers();
+    let status = h.get("x-webpod-status").ok().flatten();
+    let Some(status) = status.and_then(|s| s.parse::<u16>().ok()) else {
+        let kind = h
+            .get("x-webpod-proxy-error")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let body = match resp.text() {
+            Ok(p) => JsFuture::from(p)
+                .await
+                .ok()
+                .and_then(|t| t.as_string())
+                .unwrap_or_default(),
+            Err(_) => String::new(),
+        };
+        let message = js_sys::JSON::parse(&body)
+            .ok()
+            .and_then(|v| Reflect::get(&v, &"message".into()).ok())
+            .and_then(|m| m.as_string())
+            .unwrap_or(body);
+        let k = match kind.as_str() {
+            "denied" | "unauthorized" | "rate-limited" => EgressErrorKind::Denied,
+            "timeout" => EgressErrorKind::Timeout,
+            "" => EgressErrorKind::Other,
+            _ => EgressErrorKind::Network,
+        };
+        let kind = if kind.is_empty() {
+            format!("HTTP {}", resp.status())
+        } else {
+            kind
+        };
+        return Err(EgressError::new(
+            k,
+            format!("cors proxy: {kind}: {message}"),
+        ));
+    };
+    let mut headers = Vec::new();
+    if let Some(json) = h.get("x-webpod-response-headers").ok().flatten() {
+        if let Ok(list) = js_sys::JSON::parse(&json) {
+            if Array::is_array(&list) {
+                for pair in Array::from(&list).iter() {
+                    let pair = Array::from(&pair);
+                    if let (Some(n), Some(v)) = (pair.get(0).as_string(), pair.get(1).as_string()) {
+                        headers.push((n, v));
+                    }
+                }
+            }
+        }
+    }
+    let final_url = h.get("x-webpod-final-url").ok().flatten();
+    Ok(HttpResponseHead {
+        status,
+        status_text: h
+            .get("x-webpod-status-text")
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
+        headers,
+        // The proxy passes the target's bytes undecoded (no Content-Encoding of its own).
+        body_decoded: false,
+        redirected: final_url.is_some(),
+        url: final_url,
+    })
+}
+
+async fn run_fetch(
+    shared: Rc<Shared>,
+    id: ExchangeId,
+    state: Rc<ExState>,
+    request: Request,
+    proxied: bool,
+) {
     let fetch: Function = match Reflect::get(&js_sys::global(), &"fetch".into()) {
         Ok(f) if f.is_function() => f.unchecked_into(),
         _ => {
@@ -715,6 +838,13 @@ async fn run_fetch(shared: Rc<Shared>, id: ExchangeId, state: Rc<ExState>, reque
     if state.cancelled.get() {
         return;
     }
+    if proxied {
+        match proxy_head(&resp).await {
+            Ok(head) => shared.push(Completion::Head(id, head)),
+            Err(e) => return shared.push(Completion::Error(id, e)),
+        }
+        return read_body(&shared, id, &state, &resp).await;
+    }
     let mut headers = Vec::new();
     if let Ok(Some(iter)) = js_sys::try_iter(&resp.headers()) {
         for entry in iter.flatten() {
@@ -736,6 +866,10 @@ async fn run_fetch(shared: Rc<Shared>, id: ExchangeId, state: Rc<ExState>, reque
             url: redirected.then(|| resp.url()),
         },
     ));
+    read_body(&shared, id, &state, &resp).await;
+}
+
+async fn read_body(shared: &Shared, id: ExchangeId, state: &Rc<ExState>, resp: &Response) {
     if let Some(body) = resp.body() {
         let reader: ReadableStreamDefaultReader = body.get_reader().unchecked_into();
         loop {

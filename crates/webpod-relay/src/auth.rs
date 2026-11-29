@@ -126,10 +126,22 @@ pub(crate) fn b64url_encode(data: &[u8]) -> String {
     out
 }
 
-/// Verify `token` at time `now` (seconds since the epoch). `max_lifetime` bounds `exp - now`.
+/// Verify a relay token (audience [`AUDIENCE`]) at time `now` (seconds since the epoch).
+/// `max_lifetime` bounds `exp - now`.
 pub fn verify(
     token: &str,
     verifier: &Verifier,
+    now: u64,
+    max_lifetime: u64,
+) -> Result<Claims, AuthError> {
+    verify_for(token, verifier, AUDIENCE, now, max_lifetime)
+}
+
+/// Like [`verify`] for another audience (the CORS proxy uses `"webpod-cors-proxy"`).
+pub fn verify_for(
+    token: &str,
+    verifier: &Verifier,
+    audience: &str,
     now: u64,
     max_lifetime: u64,
 ) -> Result<Claims, AuthError> {
@@ -156,7 +168,7 @@ pub fn verify(
     }
     let claims: Claims = serde_json::from_slice(&b64url_decode(p).ok_or(AuthError::Malformed)?)
         .map_err(|_| AuthError::Malformed)?;
-    if claims.aud != AUDIENCE {
+    if claims.aud != audience {
         return Err(AuthError::WrongAudience);
     }
     if claims.exp <= now {
