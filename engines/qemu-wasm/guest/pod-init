@@ -4,23 +4,35 @@
 bb=/.webpod/bin/busybox
 [ -x $bb ] || bb=/bin/busybox
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TERM=xterm-256color
+# Boot stage marks (guest uptime): "webpod: t=<seconds> <stage>"; the host timeline records them.
+mark() { read -r up _ </proc/uptime; echo "webpod: t=$up $*"; }
 
+# Shell builtins where possible: every busybox exec costs ~50 ms under TCG.
 $bb mkdir -p /proc /sys /dev /tmp /run
-$bb mountpoint -q /proc || $bb mount -t proc proc /proc
-$bb mountpoint -q /sys || $bb mount -t sysfs sysfs /sys
-$bb mountpoint -q /dev || $bb mount -t devtmpfs devtmpfs /dev
-$bb mkdir -p /dev/pts /dev/shm
-$bb mountpoint -q /dev/pts || $bb mount -t devpts devpts /dev/pts
-$bb mountpoint -q /tmp || $bb mount -t tmpfs -o mode=1777 tmpfs /tmp
-$bb mountpoint -q /run || $bb mount -t tmpfs -o mode=755 tmpfs /run
+[ -r /proc/mounts ] || $bb mount -t proc proc /proc
+mounted=" "
+while read -r _ mp _; do mounted="$mounted$mp "; done </proc/mounts
+mnt() { # mnt <dir> <mount args...>: mounts unless something is mounted there
+  case "$mounted" in *" $1 "*) return 0 ;; esac
+  d=$1
+  shift
+  $bb mount "$@" "$d"
+}
+mnt /sys -t sysfs sysfs
+mnt /dev -t devtmpfs devtmpfs
+$bb mkdir -p /dev/pts /dev/shm /dev/virtio-ports
+mnt /dev/pts -t devpts devpts
+mnt /tmp -t tmpfs -o mode=1777 tmpfs
+mnt /run -t tmpfs -o mode=755 tmpfs
 [ -r /etc/hostname ] && $bb hostname -F /etc/hostname || $bb hostname webpod
 $bb ip link set lo up 2>/dev/null
+mark pod init
 
 # No udev: create /dev/virtio-ports/<name> like its rules do.
-$bb mkdir -p /dev/virtio-ports
 for port in /sys/class/virtio-ports/*; do
   [ -r "$port/name" ] || continue
-  name=$($bb cat "$port/name")
+  name=
+  read -r name <"$port/name"
   [ -n "$name" ] && $bb ln -sf "/dev/${port##*/}" "/dev/virtio-ports/$name"
 done
 
@@ -30,8 +42,7 @@ if [ -x $agent ] && [ -e /dev/virtio-ports/org.webpod.agent ]; then
   (while true; do $agent; $bb sleep 1; done) </dev/null >/dev/null 2>&1 &
 fi
 
-up=$($bb cut -d' ' -f1 /proc/uptime)
-echo "webpod: init ready after ${up}s"
+mark init ready
 
 shell=/bin/sh
 [ -x $shell ] || shell="$bb sh"

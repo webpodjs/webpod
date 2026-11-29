@@ -55,7 +55,7 @@ xterm.onWriteParsed(() => {
     tail += buf.getLine(i)?.translateToString(true) + "\n";
   }
   const now = performance.now() - t0;
-  if (state.readyMs === null && tail.includes("webpod: init ready")) state.readyMs = now;
+  if (state.readyMs === null && /webpod: (t=\S+ )?init ready/.test(tail)) state.readyMs = now;
   if (state.readyMs !== null && /[#$] $/m.test(tail)) {
     state.shellMs = now;
     status.textContent = `shell after ${(now / 1000).toFixed(1)} s (init ready ${(state.readyMs / 1000).toFixed(1)} s)`;
@@ -137,6 +137,7 @@ function startEngine({ incoming = false } = {}) {
     type: "boot",
     memory: params.get("mem") ?? "512M",
     cpus: Number(params.get("smp") ?? "1"),
+    kernelCmdline: params.get("append") ?? undefined,
     devices,
     assets,
     incoming,

@@ -105,15 +105,23 @@ impl Engine {
         Ok(format!("{name}@{build}"))
     }
 
-    /// sha256 of bzImage followed by initramfs.cpio.gz (the manifest's `kernel` when given).
-    fn kernel(&self) -> Result<String> {
-        match self.manifest["kernel"].as_str() {
-            Some(k) => Ok(k.to_string()),
-            None => sha256_files(&[
-                &self.pack.join("bzImage"),
-                &self.pack.join("initramfs.cpio.gz"),
-            ]),
+    /// The manifest's `kernel`, else sha256 of the `-kernel` file followed by the `-initrd` file of
+    /// the engine's arguments.
+    fn kernel(&self, args: &[String]) -> Result<String> {
+        if let Some(k) = self.manifest["kernel"].as_str() {
+            return Ok(k.to_string());
         }
+        let file = |flag: &str| {
+            let v = args
+                .iter()
+                .position(|a| a == flag)
+                .and_then(|i| args.get(i + 1))
+                .ok_or_else(|| format!("engine args: no {flag}"))?;
+            v.strip_prefix("/pack/")
+                .map(|f| self.pack.join(f))
+                .ok_or_else(|| format!("engine args: {flag} {v} is not in /pack"))
+        };
+        sha256_files(&[&file("-kernel")?, &file("-initrd")?])
     }
 
     /// The engine's QEMU arguments for `boot` (a host `boot` message).
@@ -169,11 +177,6 @@ fn extract_pack(loader: &Path, data: &Path, out: &Path) -> Result<()> {
             .get(start as usize..end as usize)
             .ok_or_else(|| format!("engine pack: {name} out of range"))?;
         fs::write(out.join(rel), bytes).map_err(|e| e.to_string())?;
-    }
-    for f in ["bzImage", "initramfs.cpio.gz"] {
-        if !out.join(f).exists() {
-            return Err(format!("engine pack: no {f}"));
-        }
     }
     Ok(())
 }
@@ -682,7 +685,7 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
             "cpus": o.cpus.to_string(),
             "ram": (o.ram_mib << 20).to_string(),
             "devices": hex(&Sha256::digest(&layout)),
-            "kernel": engine.kernel()?,
+            "kernel": engine.kernel(&wasm_args)?,
             "cmdline": cmdline.replace(' ', "+"),
             "image": root_m.id(),
         },

@@ -9,7 +9,8 @@
 //                     toEngine, fromEngine, capacity }], skipped: [slot...],
 //                     ram: [{ id, offset, size }] }   (guest RAM, in place in `memory`; may be
 //                     empty: devices can need service before machine init announces RAM)
-//                   { type: "ram", ram: [{ id, offset, size }] }   (RAM announced after channels)
+//                   { type: "ram", memory, ram: [{ id, offset, size }] }   (RAM announced after
+//                     channels; `memory` is the current buffer, in case the wasm memory grew)
 //                   { type: "fs-result", id, data?, error? }
 //                   { type: "started" } | { type: "exit", code } | { type: "error", message }
 //                   { type: "log", level: "info" | "warn", text }   (QEMU stdout/stderr; worker
@@ -43,10 +44,37 @@ self.onmessage = (e) => {
   }
 };
 
-const DEFAULT_CMDLINE = "console=hvc0 rdinit=/init loglevel=4 mitigations=off";
+// noreplace-smp: with one vCPU Linux rewrites every lock prefix in its text at boot, which costs
+// about 1.5 s under TCG (each write invalidates translated code). lpj: skips the delay-loop
+// calibration (udelay accuracy does not matter for emulated devices).
+const DEFAULT_CMDLINE = "console=hvc0 rdinit=/init loglevel=4 mitigations=off noreplace-smp lpj=1000000";
 const CHARDEV_CLASSES = new Set(["console", "agent", "qmp"]);
 const BLK_RING = 1 << 20;
 const NET_RING = 1 << 20;
+const MiB = 1 << 20;
+// TCG translation buffer (-accel tb-size, MiB); QEMU allocates it whole from the wasm memory.
+const TB_SIZE = 500;
+// Wasm memory besides guest RAM and the TCG buffer: QEMU's heap and stacks, rings, the kernel and
+// initramfs QEMU reads before copying them into guest RAM.
+const ENGINE_OVERHEAD = 256 * MiB;
+const WASM_PAGE = 64 << 10;
+
+/** Guest RAM size in bytes from a QEMU size ("512M", "1G", or a number of MiB). */
+export function ramBytes(memory = "512M") {
+  const m = /^(\d+)([MG]?)$/i.exec(String(memory));
+  if (!m) throw new Error(`bad memory size ${memory}`);
+  return Number(m[1]) * (m[2].toUpperCase() === "G" ? 1024 : 1) * MiB;
+}
+
+/**
+ * Initial wasm memory for a boot message: guest RAM + TCG buffer + overhead, so that booting does
+ * not grow the memory (the build allows growth up to 4032 MiB). The build's own initial size is
+ * small, so a pod only reserves what its RAM needs (iOS refuses a second 2.3 GB engine).
+ */
+export function initialMemory(m) {
+  const bytes = ramBytes(m.memory) + TB_SIZE * MiB + ENGINE_OVERHEAD;
+  return Math.ceil(bytes / WASM_PAGE) * WASM_PAGE;
+}
 
 /** Builds the QEMU command line and the chardev id -> device map. */
 export function buildArgs(m) {
@@ -60,11 +88,14 @@ export function buildArgs(m) {
     "-machine", "pc,memory-backend=webpod.ram",
     "-m", String(m.memory ?? "512M"),
     "-smp", String(cpus),
-    "-accel", cpus > 1 ? "tcg,tb-size=500,thread=multi" : "tcg,tb-size=500",
-    "-L", "/pack/",
+    "-accel", cpus > 1 ? `tcg,tb-size=${TB_SIZE},thread=multi` : `tcg,tb-size=${TB_SIZE}`,
+    // qboot: minimal firmware, about 0.5 s faster than SeaBIOS under TCG. The kernel is an
+    // uncompressed ELF vmlinux entered through PVH (no decompression, no real-mode setup) and the
+    // initramfs is an uncompressed cpio (guest/Dockerfile).
+    "-L", "/pack/", "-bios", "qboot.rom",
     // Entropy for the guest (QEMU's builtin backend: crypto.getRandomValues under emscripten).
     "-device", "virtio-rng-pci",
-    "-kernel", "/pack/bzImage", "-initrd", "/pack/initramfs.cpio.gz",
+    "-kernel", "/pack/vmlinux", "-initrd", "/pack/initramfs.cpio",
     "-append", [DEFAULT_CMDLINE, m.kernelCmdline].filter(Boolean).join(" "),
   ];
   if (m.incoming) args.push("-incoming", "defer");
@@ -155,6 +186,7 @@ async function boot(m) {
 
   module = {
     arguments: args,
+    INITIAL_MEMORY: initialMemory(m),
     mainScriptUrlOrBlob: assets.js,
     locateFile: (path) => {
       if (path.endsWith(".wasm")) return assets.wasm;
@@ -181,7 +213,7 @@ async function boot(m) {
     onWebpodChannel: (info) => {
       if (info.kind === "ram") {
         ram.push({ id: info.id, offset: info.offset, size: info.size });
-        if (channelsSent) post({ type: "ram", ram });
+        if (channelsSent) post({ type: "ram", memory: module.HEAPU8.buffer, ram });
         else maybeSendChannels();
       } else if (chardevs.has(info.id)) {
         announced.set(info.id, info);

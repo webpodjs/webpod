@@ -1,5 +1,7 @@
-# Guest image for the QEMU-Wasm engine: Linux kernel (bzImage) and a busybox initramfs.
-# Output: bzImage, initramfs.cpio.gz. Use ../build.sh, which wires the build contexts:
+# Guest image for the QEMU-Wasm engine: Linux kernel (uncompressed ELF vmlinux, booted through
+# PVH) and a busybox initramfs (uncompressed cpio). Output: vmlinux, initramfs.cpio.
+# Both are left uncompressed because the guest inflates far slower under TCG than the browser
+# downloads (serve them with HTTP compression). Use ../build.sh, which wires the build contexts:
 #
 #   agent     optional directory containing a static webpod-agent binary (installed as
 #             /sbin/webpod-agent and started by /init)
@@ -9,7 +11,8 @@
 
 ARG BUSYBOX_VERSION=1.36.1
 ARG E2FSPROGS_VERSION=1.47.1
-ARG LINUX_VERSION=v6.1
+ARG LINUX_REPO=https://github.com/gregkh/linux
+ARG LINUX_VERSION=v6.6.163
 
 FROM scratch AS extra-ca
 FROM scratch AS agent
@@ -43,22 +46,23 @@ RUN rm -f /rootfs/sbin/mke2fs && mv /rootfs/sbin/mke2fs.e2fs /rootfs/sbin/mke2fs
     mkdir -p /rootfs/proc /rootfs/sys /rootfs/dev /rootfs/tmp /rootfs/run /rootfs/root /rootfs/etc /rootfs/mnt && \
     echo 'root:x:0:0:root:/root:/bin/sh' > /rootfs/etc/passwd && \
     echo 'webpod' > /rootfs/etc/hostname && \
-    mkdir /out && cd /rootfs && find . | cpio -o -H newc --owner=0:0 | gzip -9 > /out/initramfs.cpio.gz
+    mkdir /out && cd /rootfs && find . | cpio -o -H newc --owner=0:0 > /out/initramfs.cpio
 
 FROM ubuntu:22.04 AS kernel
+ARG LINUX_REPO
 ARG LINUX_VERSION
 RUN apt-get update && apt-get install -y --no-install-recommends \
       gcc-x86-64-linux-gnu git make gperf flex bison bc libelf-dev ca-certificates gcc libc6-dev
 COPY --from=extra-ca / /usr/local/share/ca-certificates/extra/
 RUN update-ca-certificates
 WORKDIR /work
-RUN git clone -b ${LINUX_VERSION} --depth 1 https://github.com/torvalds/linux
+RUN git clone -b ${LINUX_VERSION} --depth 1 ${LINUX_REPO} linux
 WORKDIR /work/linux
 COPY linux-x86_64.config .config
 RUN make ARCH=x86 CROSS_COMPILE=x86_64-linux-gnu- olddefconfig && \
-    make ARCH=x86 CROSS_COMPILE=x86_64-linux-gnu- -j"$(nproc)" bzImage && \
-    mkdir /out && cp arch/x86/boot/bzImage /out/bzImage
+    make ARCH=x86 CROSS_COMPILE=x86_64-linux-gnu- -j"$(nproc)" vmlinux && \
+    mkdir /out && x86_64-linux-gnu-strip -o /out/vmlinux vmlinux
 
 FROM scratch
-COPY --from=kernel /out/bzImage /
-COPY --from=busybox /out/initramfs.cpio.gz /
+COPY --from=kernel /out/vmlinux /
+COPY --from=busybox /out/initramfs.cpio /

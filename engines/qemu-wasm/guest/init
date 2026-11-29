@@ -14,12 +14,17 @@ mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
 
 log() { echo "webpod: $*"; }
+# Boot stage marks (guest uptime): "webpod: t=<seconds> <stage>"; the host timeline records them.
+mark() { read -r up _ </proc/uptime; echo "webpod: t=$up $*"; }
+mark init
 
 # Finds a virtio-blk disk by serial (there is no udev, so no /dev/disk/by-id).
 disk_by_serial() {
   for b in /sys/block/vd*; do
     [ -r "$b/serial" ] || continue
-    [ "$(cat "$b/serial")" = "$1" ] && { echo "/dev/${b##*/}"; return 0; }
+    s=
+    read -r s <"$b/serial"
+    [ "$s" = "$1" ] && { echo "/dev/${b##*/}"; return 0; }
   done
   return 1
 }
@@ -28,12 +33,14 @@ boot_pod() {
   root_dev=$(disk_by_serial webpod-root) || return 1
   mkdir -p /lower /data /newroot
   mount -t erofs -o ro "$root_dev" /lower || { log "cannot mount $root_dev (EROFS)"; return 1; }
+  mark root mounted
   if data_dev=$(disk_by_serial webpod-data); then
     if ! mount -t ext4 -o noatime,discard "$data_dev" /data 2>/dev/null; then
       log "formatting $data_dev"
       mke2fs -q -t ext4 -E nodiscard,lazy_itable_init=1,lazy_journal_init=1 "$data_dev" &&
         mount -t ext4 -o noatime,discard "$data_dev" /data || { log "cannot use $data_dev"; return 1; }
     fi
+    mark data mounted
   else
     log "no webpod-data disk: changes will not persist"
     mount -t tmpfs -o mode=755 tmpfs /data
@@ -50,6 +57,7 @@ boot_pod() {
   chmod 755 /newroot/.webpod/init
   mount --bind /data /newroot/data
   mount --move /dev /newroot/dev
+  mark pod root ready
   umount /sys /proc
   log "switching to the pod root"
   exec switch_root /newroot /.webpod/init
