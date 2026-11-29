@@ -8,6 +8,7 @@
 # Derived from ktock/qemu-wasm examples/x86_64/image (GPL-2.0).
 
 ARG BUSYBOX_VERSION=1.36.1
+ARG E2FSPROGS_VERSION=1.47.1
 ARG LINUX_VERSION=v6.1
 
 FROM scratch AS extra-ca
@@ -26,10 +27,20 @@ RUN make CROSS_COMPILE=x86_64-linux-gnu- defconfig && \
     sed -i 's/^CONFIG_TC=y/# CONFIG_TC is not set/' .config && \
     make CROSS_COMPILE=x86_64-linux-gnu- LDFLAGS=--static -j"$(nproc)" && \
     make CROSS_COMPILE=x86_64-linux-gnu- LDFLAGS=--static CONFIG_PREFIX=/rootfs install
+ARG E2FSPROGS_VERSION
+RUN wget -q https://mirrors.edge.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v${E2FSPROGS_VERSION}/e2fsprogs-${E2FSPROGS_VERSION}.tar.gz && \
+    tar xzf e2fsprogs-${E2FSPROGS_VERSION}.tar.gz && cd e2fsprogs-${E2FSPROGS_VERSION} && \
+    ./configure --host=x86_64-linux-gnu CC=x86_64-linux-gnu-gcc LDFLAGS=-static --disable-nls \
+      --disable-fuse2fs --disable-defrag --disable-imager --disable-resizer --disable-uuidd \
+      --disable-debugfs --disable-e2initrd-helper --without-libarchive >/dev/null && \
+    make -j"$(nproc)" libs >/dev/null && make -C misc mke2fs >/dev/null && \
+    x86_64-linux-gnu-strip misc/mke2fs && install -m 755 misc/mke2fs /rootfs/sbin/mke2fs.e2fs
 COPY init /rootfs/init
+COPY pod-init /rootfs/etc/webpod-pod-init
 COPY --from=agent / /rootfs/sbin/
-RUN chmod 755 /rootfs/init && \
-    mkdir -p /rootfs/proc /rootfs/sys /rootfs/dev /rootfs/tmp /rootfs/run /rootfs/root /rootfs/etc && \
+RUN rm -f /rootfs/sbin/mke2fs && mv /rootfs/sbin/mke2fs.e2fs /rootfs/sbin/mke2fs && \
+    chmod 755 /rootfs/init /rootfs/etc/webpod-pod-init && \
+    mkdir -p /rootfs/proc /rootfs/sys /rootfs/dev /rootfs/tmp /rootfs/run /rootfs/root /rootfs/etc /rootfs/mnt && \
     echo 'root:x:0:0:root:/root:/bin/sh' > /rootfs/etc/passwd && \
     echo 'webpod' > /rootfs/etc/hostname && \
     mkdir /out && cd /rootfs && find . | cpio -o -H newc --owner=0:0 | gzip -9 > /out/initramfs.cpio.gz
