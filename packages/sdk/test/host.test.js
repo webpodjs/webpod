@@ -401,7 +401,7 @@ test("disk snapshots through the FS Worker; per-request errors keep the Worker",
 
 test("memory snapshot: QMP stop/migrate/cont, resume into a fresh engine, cold-boot fallback", { skip }, async () => {
   const snapDir = `/tmp/webpod-mock-snaps-${process.pid}`;
-  const fsFactory = () => fsWorker("mock-fs-worker.mjs", { podId: "p5" }, { createWorker: deviceWorker("mock-fs-worker.mjs", { snapDir }) });
+  const fsFactory = () => fsWorker("mock-fs-worker.mjs", { podId: "p5" }, { createWorker: deviceWorker("mock-fs-worker.mjs", { snapDir }), onLog });
   const logs = [];
   const onLog = (_l, t) => logs.push(t);
   const pod = await Pod.boot({ engine: engine({ fs: fsFactory, onLog, createWorker: nodeWorker({ devtag: "first" }) }) });
@@ -424,8 +424,11 @@ test("memory snapshot: QMP stop/migrate/cont, resume into a fresh engine, cold-b
   try {
     assert.equal(resumed.backend.bootedFrom, "snapshot");
     assert.ok(logs.some((l) => l === "mock engine: restored DEVSTATE:first"), JSON.stringify(logs));
+    // The FS Worker was asked to read the snapshot's RAM before the engine announced it.
+    assert.ok(logs.includes("fs restore-memory warm prefetched=true"), JSON.stringify(logs));
     const events = resumed.backend.timeline.map((e) => e.event);
     assert.ok(events.includes("ram restored") && events.includes("resumed"), JSON.stringify(events));
+    assert.ok(events.some((e) => /^ram prefetched \(\d+ MB\)$/.test(e)), JSON.stringify(events));
     assert.equal((await resumed.exec("echo", ["resumed"])).stdout, "resumed\n");
   } finally {
     await resumed.dispose();

@@ -194,6 +194,13 @@ async function bootEngine(
     void preparing?.then((p) => p.terminate(), () => {});
     throw e;
   }
+  // The FS Worker reads (and decompresses) the snapshot's RAM while the engine boots, so
+  // restore-memory only copies it. Its requests run in order: restore-memory needs no wait for this.
+  const prefetch =
+    snapshot !== undefined && fsAttachment
+      ? fsAttachment.worker.request({ type: "prefetch-memory", name: snapshot }, (m) => m.type === "memory-prefetched" && m.name === snapshot)
+      : undefined;
+  prefetch?.catch(() => {}); // an FS Worker without it (or a missing snapshot) fails restore-memory instead
   const prepared = preparing ? await preparing : undefined;
   const host = await PodHost.start({
     prepared,
@@ -247,6 +254,7 @@ async function bootEngine(
   })().catch(() => {});
   const cmdline = [host.manifest.defaultCmdline, options.cmdline].filter(Boolean).join(" ");
   if (snapshot !== undefined) {
+    void prefetch?.then((m) => host.mark(`ram prefetched (${Math.round(Number(m.bytes ?? 0) / 1e6)} MB)`), () => {});
     try {
       if (!host.qmp || !fsAttachment) throw new WebPodError("UNSUPPORTED", "engine or FS Worker cannot restore memory snapshots");
       const ramDeadline = visibleDeadline(30000, (note) => new WebPodError("UNSUPPORTED", `engine did not announce guest RAM${note}`));
