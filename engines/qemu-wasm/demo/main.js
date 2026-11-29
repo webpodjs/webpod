@@ -106,7 +106,9 @@ if (useFsWorker) {
   fsDevices = volumes.devices.map((d, i) =>
     d.class === "9p"
       ? { slot: 10 + i, class: "9p", id: d.id, msize: d.msize }
-      : { slot: 10 + i, class: "blk", id: d.serial, serial: d.serial, sizeBytes: d.sizeBytes, readOnly: d.readOnly });
+      : { slot: 10 + i, class: "blk", id: d.serial, serial: d.serial, sizeBytes: d.sizeBytes, readOnly: d.readOnly,
+          // segment lists into guest RAM when the FS Worker supports them (?indirect=0 disables)
+          indirect: !!d.indirect && params.get("indirect") !== "0" });
 }
 
 const devices = [
