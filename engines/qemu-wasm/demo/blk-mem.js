@@ -11,7 +11,7 @@ export class MemoryDisk {
     this.size = sizeBytes;
     this.readOnly = readOnly;
     this.chunks = new Map();
-    this.stats = { reads: 0, writes: 0, flushes: 0, discards: 0, zeroes: 0, bytesRead: 0, bytesWritten: 0 };
+    this.stats = { reads: 0, writes: 0, flushes: 0, discards: 0, zeroes: 0, bytesRead: 0, bytesWritten: 0, maxQueued: 0 };
   }
 
   /** A read-only disk with the content of `bytes` (length must be a multiple of 512). */
@@ -104,14 +104,18 @@ export class MemoryDisk {
 export async function serveBlock(disk, fromEngine, toEngine, onError) {
   try {
     for (;;) {
-      const m = fromEngine.peek();
-      if (!m) {
+      // Take everything queued (the engine keeps several requests in flight), then reply.
+      const batch = [];
+      for (let m = fromEngine.peek(); m; m = fromEngine.peek()) {
+        batch.push(m.bytes.slice());
+        m.release();
+      }
+      if (batch.length === 0) {
         await waitForMessage(fromEngine);
         continue;
       }
-      const reply = disk.handle(m.bytes.slice());
-      m.release();
-      await toEngine.pushAsync(reply);
+      disk.stats.maxQueued = Math.max(disk.stats.maxQueued, batch.length);
+      for (const msg of batch) await toEngine.pushAsync(disk.handle(msg));
     }
   } catch (e) {
     onError?.(e);
