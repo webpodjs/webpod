@@ -21,8 +21,15 @@
 // about 1.5 s under TCG (each write invalidates translated code). lpj: skips the delay-loop
 // calibration (udelay accuracy does not matter for emulated devices). rodata=off: no rewriting of
 // the kernel page tables to write-protect rodata (~0.2 s; the guest kernel is not a security
-// boundary for the pod, the browser sandbox is).
-const DEFAULT_CMDLINE = "console=hvc0 rdinit=/init loglevel=4 mitigations=off noreplace-smp lpj=1000000 rodata=off";
+// boundary for the pod, the browser sandbox is). tsc_early_khz, tsc=reliable: the TSC is the
+// clocksource. Linux cannot calibrate it under TCG (the PIT loops are too slow, no HPET or PM timer
+// without ACPI), which left it on jiffies: a guest clock that lags under load and a periodic tick
+// (no NO_HZ_IDLE without a high-resolution clocksource). The engine's TSC counts nanoseconds
+// (QEMU's cpu_get_host_ticks() is get_clock() on wasm32); a native QEMU's TCG TSC runs at the host
+// rate instead, so guest time runs fast while webpod-build boots a snapshot natively, and is right
+// again once it resumes here.
+const DEFAULT_CMDLINE = "console=hvc0 rdinit=/init loglevel=4 mitigations=off noreplace-smp lpj=1000000 rodata=off " +
+  "tsc_early_khz=1000000 tsc=reliable";
 const CHARDEV_CLASSES = new Set(["console", "agent", "qmp"]);
 const BLK_RING = 1 << 20;
 const NET_RING = 1 << 20;

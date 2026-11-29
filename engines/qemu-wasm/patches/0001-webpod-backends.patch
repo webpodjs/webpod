@@ -340,7 +340,7 @@ index 6626e6a..9afee70 100644
      if (buf == MAP_FAILED) {
          error_setg_errno(errp, errno,
 diff --git a/tcg/wasm32.c b/tcg/wasm32.c
-index d60ce4b..cc6797e 100644
+index d60ce4b..6eb2852 100644
 --- a/tcg/wasm32.c
 +++ b/tcg/wasm32.c
 @@ -63,24 +63,39 @@ EM_JS(int, instantiate_wasm, (), {
@@ -431,7 +431,7 @@ index d60ce4b..cc6797e 100644
          initdone = true;
      }
  }
-@@ -1329,18 +1349,39 @@ uintptr_t QEMU_DISABLE_CFI tcg_qemu_tb_exec(CPUArchState *env,
+@@ -1329,18 +1349,41 @@ uintptr_t QEMU_DISABLE_CFI tcg_qemu_tb_exec(CPUArchState *env,
          uint32_t res;
          int fidx = get_instance_running_local(ctx.tb_ptr);
          if (fidx > 0) {
@@ -454,9 +454,11 @@ index d60ce4b..cc6797e 100644
 +            webpod_stats.instantiate_ms += emscripten_get_now() - t0;
 +            if (fidx == 0) {
 +                /* webpod: out of executable memory. Keep a quarter fewer modules alive than
-+                 * now, evict the oldest, run this TB in TCI and compile it again later. */
++                 * now, evict the oldest, run this TB in TCI and compile it again later. Not
++                 * below 1024: under the boot working set evicted TBs come back at once and the
++                 * JIT thrashes, while so few modules do not hold the memory that is missing. */
 +                int alive = qatomic_read(&instance_alive_global);
-+                int cap = MAX(alive - alive / 4, 64);
++                int cap = MAX(alive - alive / 4, 1024);
 +                webpod_stats.jit_failures++;
 +                if (cap < webpod_stats.jit_max_modules) {
 +                    webpod_stats.jit_max_modules = cap;
@@ -594,7 +596,7 @@ index 8c8708c..5f59f57 100644
      return (void *)QEMU_ALIGN_UP((uintptr_t)ptr, align);
  #else
 diff --git a/util/qemu-timer.c b/util/qemu-timer.c
-index 6a0de33..daff27f 100644
+index 6a0de33..6ddc6a1 100644
 --- a/util/qemu-timer.c
 +++ b/util/qemu-timer.c
 @@ -28,6 +28,11 @@
@@ -621,9 +623,9 @@ index 6a0de33..daff27f 100644
 + * waiting; if nothing is ready, sleep on webpod_main_wake until an event notifier is set (bottom
 + * halves, aio_notify, timer changes from other threads all end in event_notifier_set) or the
 + * timeout expires. Woken by a notifier, return at once: bottom halves and timers are dispatched
-+ * without fd readiness, and the next poll sees the notifier's fd. A sleep lasts at most 10 ms, so
++ * without fd readiness, and the next poll sees the notifier's fd. A sleep lasts at most 50 ms, so
 + * a readiness change that does not go through an event notifier (a glib wake-up from another
-+ * thread) is still seen soon.
++ * thread) is still seen.
 + */
 +int webpod_main_wake;
 +
@@ -636,7 +638,7 @@ index 6a0de33..daff27f 100644
 +    if (ret != 0 || timeout == 0) {
 +        return ret;
 +    }
-+    ms = timeout < 0 ? 10.0 : MIN((double)timeout / SCALE_MS, 10.0);
++    ms = timeout < 0 ? 50.0 : MIN((double)timeout / SCALE_MS, 50.0);
 +    WEBPOD_STAT_INC(poll_sleeps);
 +    emscripten_futex_wait(&webpod_main_wake, seq, ms);
 +    if (qatomic_read(&webpod_main_wake) != seq) {

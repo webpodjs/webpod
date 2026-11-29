@@ -12,7 +12,7 @@
 // packages/fs-worker, mounted at ./fs-worker/), jit=N (JIT threshold, 2147483647 = TCI only;
 // window.__stats() reads the engine counters), jitmax=N (TB modules kept alive at most,
 // boot.jitMaxModules), statsms=N (engine posts a stats sample every N ms), tb=N (TCG buffer in
-// MiB, boot.tbSize).
+// MiB, boot.tbSize), cmdline=S (appended to the kernel command line, boot.kernelCmdline).
 import "https://unpkg.com/xterm@5.3.0/lib/xterm.js";
 import { RingConsumer, RingProducer, waitForMessage } from "./abi/index.js";
 import { MemoryDisk, serveBlock } from "./blk-mem.js";
@@ -190,6 +190,7 @@ function startEngine({ incoming = false, worker = null } = {}) {
     incoming,
     ...(params.has("jit") ? { jitThreshold: Number(params.get("jit")) } : {}),
     ...(params.has("jitmax") ? { jitMaxModules: Number(params.get("jitmax")) } : {}),
+    ...(params.has("cmdline") ? { kernelCmdline: params.get("cmdline") } : {}),
     ...(params.has("statsms") ? { statsIntervalMs: Number(params.get("statsms")) } : {}),
     ...(params.has("tb") ? { tbSize: Number(params.get("tb")) } : {}),
   });

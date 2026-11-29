@@ -79,6 +79,15 @@ under TCG; busybox has no `mke2fs` applet, so `mke2fs` is e2fsprogs'). No VT (`C
 `rodata=off` on the command line (no page-table rewrite to protect rodata, ~0.2 s). Each stage prints
 `webpod: t=<uptime> <stage>` on the console (the SDK records these lines in the boot timeline).
 
+The guest clock is the TSC (`tsc_early_khz=1000000 tsc=reliable` on the command line): Linux cannot
+calibrate it under TCG (the PIT loops are too slow; without ACPI there is no HPET or PM timer), and
+on the jiffies clocksource it left before, the guest clock lagged under load and the tick stayed
+periodic. The engine's TSC counts nanoseconds (`cpu_get_host_ticks()` is `get_clock()` on wasm32);
+under a native QEMU's TCG it runs at the host rate, so guest time runs fast while `webpod-build
+snapshot` boots natively and is right again once the snapshot resumes here (QEMU carries the tick
+count across). With a TSC clocksource the kernel's `NO_HZ_IDLE` works: an idle guest takes ~7 timer
+interrupts a second instead of 100.
+
 `guest/init` (initramfs PID 1):
 
 1. Finds disks by virtio-blk serial (`/sys/block/vd*/serial`; no udev).
@@ -229,8 +238,11 @@ Cold start, headless Chromium / Firefox 159 and WebKit 27.2 (Playwright), 4-core
 Thread coroutines, idle main loop and fresh memory. Against develop 4425c1a
 (thread coroutines alone), same machine: init ready Chromium 4.2-4.4 s, Firefox 4.8-5.3 s, WebKit
 5.3 s; `channels` to `ram` (machine init, RAM and TCG buffer allocation) 0.4-0.65 s, now 0.05-0.12 s;
-an idle pod used 104 % of a core, now 10 % (main loop 19.5k to 200 iterations a second); QD1 4 KiB
-reads and writes over 9p and virtio-blk unchanged (2.1-2.3 ms per request).
+an idle pod used 104 % of a core, 10 % with the idle main loop (main loop 19.5k to 200 iterations
+a second) and 4 % with the TSC clocksource, `NO_HZ_IDLE` and 50 ms main loop sleeps (3 % with the VM
+stopped, mostly the page); QD1 4 KiB reads and writes over 9p and virtio-blk unchanged (2.1-2.3 ms
+per request). Guest time over 30 s with a busy guest: 30.32 s for 30.33 s of page time (jiffies:
+30.07 s for 30.34 s).
 
 Before (bzImage gzip, SeaBIOS, Linux 6.1, gzip initramfs; same machine): init ready 11.7-12.1 s
 in Chromium and 16.3-17.1 s in Firefox; WebKit did not boot then (waitAsync, see below). Where the
@@ -248,7 +260,7 @@ time went, Chromium, guest uptime:
 Remaining guest time (uptime): ~0.3 s until the delay loop, ~1.2 s of initcalls and the
 initramfs unpack (2.7 MB, overlapping with device initcalls), then /init and pod-init (~0.5 s).
 Firmware, ELF load and the first kernel steps before the guest clock starts take about 2 s of
-page time (the guest clock is jiffies-based and also lags the page clock under load). The wasm
+page time. The wasm
 memory of a 512 MiB pod is 1024 MiB with the default `tbSize` (256) and does not grow during
 boot; after boot the TCG buffer holds ~80 MB.
 
@@ -277,7 +289,7 @@ Block path (in-memory disk, same setup): `mke2fs` on 64 MiB, 2 MiB random write,
   so QEMU's main loop spun on it, ~19k proxied calls a second and a core busy with an idle guest
   (taken from the vCPU on small machines). `qemu_poll_ns` now checks readiness without waiting
   and otherwise sleeps on a futex that `event_notifier_set` wakes (bottom halves from the ring
-  threads and vCPUs, `aio_notify`, timer changes), at most 10 ms at a time. Woken by a notifier it
+  threads and vCPUs, `aio_notify`, timer changes), at most 50 ms at a time. Woken by a notifier it
   returns at once (bottom halves and timers need no fd readiness), and the notifier wakes it
   before its own proxied pipe write, so request latency stays that of the spinning loop.
 - Firefox keeps at most about 16k wasm modules per content process (1 GiB of executable memory,
