@@ -5,7 +5,7 @@ use crate::memory::MemoryBlockDevice;
 
 use super::{
     HttpRangeFetcher, IdbBlockDevice, OpfsBlockDevice, OpfsChunkCache, VolumeLock, fetch_bytes,
-    opfs_sync_supported,
+    probe_opfs_sync,
 };
 
 /// Block size of the writable data volume.
@@ -154,11 +154,13 @@ impl PodVolumes {
     /// Opens a pod's volumes. Must run in the FS Worker (OPFS sync handles).
     pub async fn open(spec: &VolumeSpec) -> Result<Self> {
         let manifest = Manifest::decode(&fetch_bytes(&spec.manifest_url).await?)?;
-        let sync = opfs_sync_supported();
-        let cache = if sync {
-            AnyChunkCache::Opfs(OpfsChunkCache::open(CHUNK_CACHE_DIR).await?)
-        } else {
-            AnyChunkCache::None(NoCache)
+        let sync = probe_opfs_sync().await;
+        let cache = match sync {
+            true => match OpfsChunkCache::open(CHUNK_CACHE_DIR).await {
+                Ok(c) => AnyChunkCache::Opfs(c),
+                Err(_) => AnyChunkCache::None(NoCache),
+            },
+            false => AnyChunkCache::None(NoCache),
         };
         let root = LazyImage::new(
             manifest,
@@ -197,15 +199,21 @@ impl PodVolumes {
             DataBackend::Idb => false,
             _ => sync,
         };
-        let data = if use_opfs {
-            DataDevice::Opfs(
-                OpfsBlockDevice::open(&spec.data_path(), DATA_BLOCK, blocks, false).await?,
-            )
-        } else {
+        let idb = || async {
             let name = format!("webpod-pod-{}", spec.pod_id);
-            DataDevice::Idb(
-                IdbBlockDevice::open(&name, DATA_BLOCK, blocks, IDB_CHUNK, false).await?,
-            )
+            IdbBlockDevice::open(&name, DATA_BLOCK, blocks, IDB_CHUNK, false)
+                .await
+                .map(DataDevice::Idb)
+        };
+        let data = if use_opfs {
+            match OpfsBlockDevice::open(&spec.data_path(), DATA_BLOCK, blocks, false).await {
+                Ok(d) => DataDevice::Opfs(d),
+                // Auto: OPFS passed the probe but still failed; fall back rather than fail.
+                Err(_) if spec.data_backend == DataBackend::Auto => idb().await?,
+                Err(e) => return Err(e),
+            }
+        } else {
+            idb().await?
         };
         Ok(Self {
             root,
