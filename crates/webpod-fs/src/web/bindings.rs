@@ -381,6 +381,18 @@ impl WorkspaceFs {
     /// Dumps the whole workspace into the pod's snapshot store; resolves to the manifest bytes
     /// of the dump. Page and guest requests wait meanwhile.
     pub fn snapshot(&self) -> Promise {
+        self.dump(false)
+    }
+
+    /// [`WorkspaceFs::snapshot`] and the 9P session at the same moment, for a memory snapshot
+    /// (guest stopped): resolves to `{ workspace, p9 }`, the dump's manifest bytes and the
+    /// session (`P9Server::save_session`), which `restore` takes back.
+    #[wasm_bindgen(js_name = snapshotWithSession)]
+    pub fn snapshot_with_session(&self) -> Promise {
+        self.dump(true)
+    }
+
+    fn dump(&self, with_session: bool) -> Promise {
         let inner = self.inner.clone();
         let pod = inner.pod.clone();
         future_to_promise(async move {
@@ -393,7 +405,14 @@ impl WorkspaceFs {
                             .await
                             .map_err(|e| js_error(e, "snapshot"))?;
                         let m = sink.finish().await.map_err(err_js)?;
-                        Ok::<_, JsValue>(Uint8Array::from(m.encode().as_slice()).into())
+                        let manifest: JsValue = Uint8Array::from(m.encode().as_slice()).into();
+                        if !with_session {
+                            return Ok::<_, JsValue>(manifest);
+                        }
+                        let o = Object::new();
+                        let _ = Reflect::set(&o, &"workspace".into(), &manifest);
+                        let _ = Reflect::set(&o, &"p9".into(), &bytes(p9.save_session()));
+                        Ok(o.into())
                     }
                     .await;
                     (ws, p9, r)
@@ -402,13 +421,21 @@ impl WorkspaceFs {
         })
     }
 
-    /// Replaces the workspace by a dump (manifest bytes from `SnapshotStore`). Drops the 9P
-    /// session: only before the engine attaches.
-    pub fn restore(&self, manifest: Vec<u8>) -> Promise {
+    /// Replaces the workspace by a dump (manifest bytes from `SnapshotStore`). Only before the
+    /// engine attaches. Without `session` the 9P session is dropped (the guest mounts again);
+    /// with the one saved by `snapshotWithSession` the resumed guest's fids go on working, open
+    /// files unlinked before the snapshot included.
+    pub fn restore(&self, manifest: Vec<u8>, session: Option<Vec<u8>>) -> Promise {
         let inner = self.inner.clone();
         let pod = inner.pod.clone();
         future_to_promise(async move {
             let _t = inner.fifo.ticket().await;
+            let max_msize = inner.p9.borrow().max_msize();
+            let resumed = session
+                .as_deref()
+                .map(|b| P9Server::load_session(b, max_msize))
+                .transpose()
+                .map_err(|e| js_error(e, "restore: 9P session"))?;
             let mut ws = inner
                 .ws
                 .borrow_mut()
@@ -416,18 +443,21 @@ impl WorkspaceFs {
                 .ok_or_else(|| JsValue::from_str("workspace closed"))?;
             let mut p9 = std::mem::replace(&mut *inner.p9.borrow_mut(), P9Server::new(0));
             p9.reset(&mut ws).await;
-            let msize = p9.msize();
+            let pins = resumed.as_ref().map(P9Server::pinned).unwrap_or_default();
             let (content, logs, opts) = ws.into_parts();
             let r = async {
                 let m = Manifest::decode(&manifest).map_err(err_js)?;
                 let mut store = AnyBlobStore::open_snapshots(&pod).await.map_err(err_js)?;
                 let mut src = ChunkSource::new(&mut store, m);
-                Workspace::restore(content, logs, opts, &mut src)
+                Workspace::restore(content, logs, opts, &mut src, &pins)
                     .await
                     .map_err(|e| js_error(e, "restore"))
             }
             .await;
-            *inner.p9.borrow_mut() = P9Server::new(msize);
+            *inner.p9.borrow_mut() = match (&r, resumed) {
+                (Ok(_), Some(s)) => s,
+                _ => P9Server::new(max_msize),
+            };
             match r {
                 Ok(mut ws) => {
                     ws.take_events();
@@ -519,6 +549,7 @@ pub struct BlockVolumes {
     data_size: f64,
     ephemeral: bool,
     data_fresh: bool,
+    root_id: String,
 }
 
 #[wasm_bindgen]
@@ -558,6 +589,7 @@ impl BlockVolumes {
         let ephemeral = v.ephemeral;
         let data_fresh = v.data.is_blank().await.unwrap_or(false);
         let (root, data, lock) = v.into_parts();
+        let root_id = root.manifest().id();
         let root_size = root.geometry().size_bytes() as f64;
         let data_size = data.geometry().size_bytes() as f64;
         let inner = BlkInner {
@@ -579,6 +611,7 @@ impl BlockVolumes {
             data_size,
             ephemeral,
             data_fresh,
+            root_id,
         })
     }
 
@@ -739,15 +772,11 @@ impl BlockVolumes {
         })
     }
 
-    /// Manifest id of the root image (to match a prefetch list).
+    /// Manifest id of the root image (to match a prefetch list, and in snapshot bindings). Kept
+    /// from `open`: the root's server is lent out while it serves a request (a prefetch too).
     #[wasm_bindgen(getter, js_name = rootManifestId)]
     pub fn root_manifest_id(&self) -> String {
-        self.inner
-            .root
-            .borrow_mut()
-            .as_mut()
-            .map(|s| s.device().manifest().id())
-            .unwrap_or_default()
+        self.root_id.clone()
     }
 
     /// Downloads root image chunks ahead of use (into memory and the chunk cache). Call with

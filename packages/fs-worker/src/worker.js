@@ -13,6 +13,8 @@ const ready = init();
 let volumes = null;
 let workspace = null;
 let snapshots = null;
+/** The snapshot whose 9P session the workspace continues (restored at init), if any. */
+let restoredSession = null;
 let attached = 0;
 let stopping = false;
 const pumps = [];
@@ -105,7 +107,13 @@ async function restoreSnapshot(name, force) {
   const data = await snapshots.manifest(name, "data");
   if (data) await volumes.restoreData(data);
   const ws = await snapshots.manifest(name, "workspace");
-  if (ws && workspace) await workspace.restore(ws);
+  restoredSession = null;
+  if (ws && workspace) {
+    // A memory snapshot's 9P session: the resumed guest's fids go on working (else it mounts again).
+    const p9 = await snapshots.manifest(name, "p9");
+    await workspace.restore(ws, p9 ? await snapshots.readBytes(p9) : undefined);
+    if (p9) restoredSession = name;
+  }
   return info;
 }
 
@@ -122,7 +130,12 @@ async function takeMemorySnapshot(m) {
     devstate: await snapshots.snapshotBytes(m.deviceState),
     data: await volumes.snapshotData(),
   };
-  if (workspace) vols.workspace = await workspace.snapshot();
+  if (workspace) {
+    // With the 9P session (fids, open files, readdir positions), which the guest RAM refers to.
+    const ws = await workspace.snapshotWithSession();
+    vols.workspace = ws.workspace;
+    vols.p9 = await snapshots.snapshotBytes(ws.p9);
+  }
   return snapshots.save(m.name, Date.now(), { ...m.meta, image: volumes.rootManifestId, kind: "memory" }, vols);
 }
 
@@ -141,7 +154,9 @@ async function restoreMemory(m) {
   const ahead = prefetchedState?.name === m.name ? prefetchedState.deviceState : null;
   prefetchedState = null;
   const deviceState = ahead ?? (await snapshots.readBytes(await snapshots.manifest(m.name, "devstate")));
-  return { name: m.name, bytes, deviceState };
+  // workspaceSession: the guest's 9P session was restored with the disks (init restore), so its
+  // /workspace mount goes on as it was; else the host mounts it again.
+  return { name: m.name, bytes, deviceState, workspaceSession: restoredSession === m.name };
 }
 
 /** Reads a memory snapshot's RAM and device state ahead of restore-memory (while the engine starts). */
