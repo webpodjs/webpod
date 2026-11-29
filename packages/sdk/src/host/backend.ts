@@ -29,6 +29,8 @@ export interface EngineOptions {
   createWorker?: (url: string, type: "classic" | "module") => EngineWorker;
   loadManifest?: (url: string) => Promise<EngineManifest>;
   onLog?: (level: string, text: string) => void;
+  /** Guest console output from the first byte, e.g. to show boot messages (pod.console still gets everything). */
+  onConsole?: (bytes: Uint8Array) => void;
   /** Milliseconds until the engine reports its channels. Default 60000. */
   engineTimeoutMs?: number;
   /** Milliseconds from channels to the agent's hello (guest boot). Default 120000. */
@@ -60,6 +62,19 @@ export async function createEngineBackend(config: PodConfig, options: EngineOpti
     onLog: options.onLog,
     bootTimeoutMs: options.engineTimeoutMs,
   });
+  let consoleChannel = host.console;
+  if (options.onConsole) {
+    const [mine, theirs] = host.console.readable.tee();
+    consoleChannel = { readable: theirs, writable: host.console.writable };
+    const reader = mine.getReader();
+    void (async () => {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) return;
+        options.onConsole!(value);
+      }
+    })().catch(() => {});
+  }
   let agent: AgentBackend | undefined;
   const mounts = { ...options.mounts };
   const workspace = options.fs?.workspaceMount;
@@ -95,7 +110,7 @@ export async function createEngineBackend(config: PodConfig, options: EngineOpti
     notifyChanges: (changes) => ready.notifyChanges(changes),
     storage: options.fs?.ephemeral ?? null,
     host,
-    console: host.console,
+    console: consoleChannel,
     exited: host.exited,
     net: options.net?.openPort ? { openPort: (port) => options.net!.openPort!(port) } : null,
     async dispose() {
