@@ -42,8 +42,12 @@ static void webpod_announce_ram(Notifier *notifier, void *data)
 
 static Notifier webpod_ram_notifier = { .notify = webpod_announce_ram };
 
-/* 1500: INSTANTIATE_NUM of tcg/wasm32.h, overridable with WEBPOD_JIT_THRESHOLD. */
-WebpodStats webpod_stats = { .threshold = 1500, .version = 3 };
+/*
+ * 1500: INSTANTIATE_NUM of tcg/wasm32.h, overridable with WEBPOD_JIT_THRESHOLD.
+ * 15000: MAX_INSTANCE_ALIVE of tcg/wasm32.c, lowered with WEBPOD_JIT_MAX_MODULES (Firefox keeps
+ * at most about 16k wasm modules per process: 1 GiB of executable memory, 64 KiB per module).
+ */
+WebpodStats webpod_stats = { .threshold = 1500, .version = 4, .jit_max_modules = 15000 };
 
 static void webpod_ram_init(void)
 {
@@ -52,6 +56,11 @@ static void webpod_ram_init(void)
     if (v && *v) {
         long n = strtol(v, NULL, 10);
         webpod_stats.threshold = n < 0 ? 0 : (n > INT32_MAX ? INT32_MAX : (int32_t)n);
+    }
+    v = getenv("WEBPOD_JIT_MAX_MODULES");
+    if (v && *v) {
+        long n = strtol(v, NULL, 10);
+        webpod_stats.jit_max_modules = n < 64 ? 64 : (n > 15000 ? 15000 : (int32_t)n);
     }
     MAIN_THREAD_ASYNC_EM_ASM({
         var info = ({ kind: "stats", id: "stats", offset: $0, threshold: $1 });

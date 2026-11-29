@@ -1011,3 +1011,38 @@ fn resume_starts_a_new_session() {
     assert_eq!(text(&r.stdout), "fresh\n");
     assert!(host.rx.recv_timeout(Duration::from_millis(200)).is_err());
 }
+
+#[test]
+fn spawn_waits_for_a_ca_install_in_progress() {
+    // ca-gate: a spawn right behind InstallCa starts once the CA is in place (here a large bundle
+    // makes the install slow enough to lose the race otherwise).
+    let root = std::env::temp_dir().join(format!("webpod-agent-ca-gate-{}", std::process::id()));
+    let p = |s: &str| root.join(s.trim_start_matches('/'));
+    std::fs::create_dir_all(p("/etc/ssl/certs")).unwrap();
+    let system =
+        "-----BEGIN CERTIFICATE-----\nU1lTVEVN\n-----END CERTIFICATE-----\n".repeat(400_000);
+    std::fs::write(p("/etc/ssl/certs/ca-certificates.crt"), system).unwrap();
+    let mut host = Host::start_with(&[("WEBPOD_AGENT_SYSROOT", root.to_str().unwrap())]);
+    host.send(HostMsg::InstallCa {
+        req: 1,
+        pem: TEST_CA.into(),
+    });
+    // DENO_CERT: one of the CA variables the agent sets, unlikely in the test's own environment.
+    let id = host.spawn("sh", &["-c", "echo $DENO_CERT"], |_| {});
+    let mut run = Run::default();
+    while run.status.is_none() && run.failed.is_none() {
+        match host.recv() {
+            GuestMsg::CaInstalled { .. } | GuestMsg::CaSettled { .. } => {}
+            GuestMsg::Spawned { id: i, pid } if i == id => run.pid = Some(pid),
+            GuestMsg::Output {
+                id: i,
+                stream: OutputStream::Stdout,
+                data,
+            } if i == id => run.stdout.extend(data),
+            GuestMsg::Exited { id: i, status } if i == id => run.status = Some(status),
+            m => panic!("unexpected message {m:?}"),
+        }
+    }
+    assert_eq!(text(&run.stdout), "/etc/ssl/certs/ca-certificates.crt\n");
+    std::fs::remove_dir_all(&root).ok();
+}

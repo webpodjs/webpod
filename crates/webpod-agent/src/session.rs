@@ -143,11 +143,46 @@ fn write_loop<W: Write>(mut writer: W, rx: Receiver<Outgoing>) {
     }
 }
 
+/// Words after the version in Hello's agent string name optional behaviour (docs/agent-protocol.md).
+const FEATURES: &str = "ca-gate";
+
 fn hello() -> GuestMsg {
     GuestMsg::Hello {
         version: PROTOCOL_VERSION,
-        agent: format!("webpod-agent {}", env!("CARGO_PKG_VERSION")),
+        agent: format!("webpod-agent {} {FEATURES}", env!("CARGO_PKG_VERSION")),
     }
+}
+
+/// CA installs whose fast path is still running: a spawn waits for them (`ca-gate`), so a host
+/// may hand out a Pod before the CA is in place and its first curl still trusts it.
+static CA_PENDING: (Mutex<u32>, Condvar) = (Mutex::new(0), Condvar::new());
+
+/// One CA install in progress, until dropped (also when the install panics).
+struct CaPending;
+
+impl CaPending {
+    fn start() -> Self {
+        *CA_PENDING.0.lock().unwrap() += 1;
+        CaPending
+    }
+}
+
+impl Drop for CaPending {
+    fn drop(&mut self) {
+        let (n, cond) = &CA_PENDING;
+        let mut n = n.lock().unwrap();
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            cond.notify_all();
+        }
+    }
+}
+
+/// Blocks until no CA install is running (at most `limit`: a stuck install must not hang spawns).
+fn wait_ca_installed(limit: std::time::Duration) {
+    let (n, cond) = &CA_PENDING;
+    let n = n.lock().unwrap();
+    let _ = cond.wait_timeout_while(n, limit, |n| *n > 0).unwrap();
 }
 
 /// Ends everything the previous host started: its processes are killed, its watches stopped.
@@ -182,7 +217,11 @@ fn handle(msg: HostMsg, procs: &Procs, watches: &Watches, out: &Out) {
             reset(procs, watches);
             out.send(hello()).ok();
         }
-        HostMsg::Spawn(req) => spawn(req, procs, out),
+        HostMsg::Spawn(req) => {
+            // Messages after it (stdin, ...) wait too: they refer to the process.
+            wait_ca_installed(std::time::Duration::from_secs(30));
+            spawn(req, procs, out)
+        }
         HostMsg::Stdin { id, data } => {
             if let Some(proc) = lookup(id) {
                 let sent = proc
@@ -264,9 +303,11 @@ fn handle(msg: HostMsg, procs: &Procs, watches: &Watches, out: &Out) {
         }
         HostMsg::InstallCa { req, pem } => {
             let out = out.clone();
+            let pending = CaPending::start();
             thread::spawn(move || {
                 let root = std::env::var_os("WEBPOD_AGENT_SYSROOT").unwrap_or_else(|| "/".into());
                 let report = ca::install(Path::new(&root), &pem);
+                drop(pending);
                 let installed = report.bundle.is_some();
                 out.send(GuestMsg::CaInstalled {
                     req,

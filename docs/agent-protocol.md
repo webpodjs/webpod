@@ -62,6 +62,10 @@ strings are `u32 LE length` + bytes (strings UTF-8). Body at most 1 MiB; data ch
 ## Semantics
 
 - The guest sends Hello on connect, the host answers with Hello. Version mismatch -> Error.
+  Hello's `agent` string is the agent's name and version, then words naming optional behaviour:
+  `ca-gate` — a Spawn received while an InstallCa is still in its fast path waits for it (and
+  so do the messages after it), so a host may hand the Pod out before CaInstalled and the first
+  process still trusts the CA.
 - Process ids are chosen by the host and unique within a connection.
 - With `pty`, the process gets a new session with the PTY as controlling terminal; stdout carries
   the terminal output, stderr is empty, Ctrl-C is just byte 0x03 on stdin, and CloseStdin sends
