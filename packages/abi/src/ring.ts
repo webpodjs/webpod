@@ -94,23 +94,34 @@ class RingView {
 export class RingProducer {
   readonly #r: RingView;
   #head: number;
-  /** The tail read by the last #fit(); waitTarget() must wait on this value, not a fresh one. */
+  /** The tail read by the last reload in #fit(); waitTarget() must wait on this value, not a fresh one. */
   #seenTail = 0;
 
   /** Attaches to a formatted ring at `byteOffset` (e.g. inside the engine's wasm memory). */
   constructor(buffer: SharedArrayBuffer, byteOffset = 0) {
     this.#r = new RingView(buffer, byteOffset);
     this.#head = this.#r.head();
+    this.#seenTail = this.#r.tail();
   }
 
   get maxMessageLen(): number {
     return this.#r.maxMessageLen;
   }
 
-  /** Room for a `len`-byte message: the skip to the start (0 if none), or -1 when full. */
-  #fit(len: number): number {
+  /**
+   * Room for a `len`-byte message: the skip to the start (0 if none), or -1 when full. Uses the
+   * cached tail while it shows enough room (tail only grows, so the cache can only under-report
+   * free space) and reloads it otherwise, or always when `fresh` (prepareWait).
+   */
+  #fit(len: number, fresh = false): number {
     const r = this.#r;
     if (len > r.maxMessageLen) throw new RingError("too-large", `message of ${len} bytes does not fit the ring`);
+    if (!fresh) {
+      const record = 4 + padded(len);
+      const toEnd = r.capacity - r.off(this.#head);
+      const skip = toEnd < record ? toEnd : 0;
+      if (skip + record <= r.capacity - ((this.#head - this.#seenTail) >>> 0)) return skip;
+    }
     const tail = r.tail();
     this.#seenTail = tail;
     const used = (this.#head - tail) >>> 0;
@@ -137,14 +148,17 @@ export class RingProducer {
     r.view.setUint32(r.off(start), msg.length, true);
     this.#head = (start + 4 + padded(msg.length)) >>> 0;
     Atomics.store(r.words, HEAD, this.#head | 0);
-    if (Atomics.exchange(r.words, CONSUMER_WAITING, 0) !== 0) Atomics.notify(r.words, HEAD);
+    // Plain load first: the exchange (a write to the flag line both sides use) only when set.
+    if (Atomics.load(r.words, CONSUMER_WAITING) !== 0 && Atomics.exchange(r.words, CONSUMER_WAITING, 0) !== 0) {
+      Atomics.notify(r.words, HEAD);
+    }
     return true;
   }
 
   /** Announces that the producer will sleep until `len` bytes fit; false if they already do. */
   prepareWait(len: number): boolean {
     Atomics.store(this.#r.words, PRODUCER_WAITING, 1);
-    if (this.#fit(len) >= 0) {
+    if (this.#fit(len, true) >= 0) {
       Atomics.store(this.#r.words, PRODUCER_WAITING, 0);
       return false;
     }
@@ -165,10 +179,13 @@ export class RingProducer {
 export class RingConsumer {
   readonly #r: RingView;
   #tail: number;
+  /** Last head read from shared memory; reloaded only when it shows the ring empty. */
+  #seenHead: number;
 
   constructor(buffer: SharedArrayBuffer, byteOffset = 0) {
     this.#r = new RingView(buffer, byteOffset);
     this.#tail = this.#r.tail();
+    this.#seenHead = this.#tail;
   }
 
   hasMessages(): boolean {
@@ -179,13 +196,21 @@ export class RingConsumer {
    * The next message without copying, or null when empty. `bytes` views shared memory and is valid
    * until `release()`, which consumes it and wakes a waiting producer (returns whether it did).
    * Not releasing leaves the message in place: the next peek returns it again.
+   *
+   * head is cached and reloaded (and validated) only when the cached value shows the ring empty,
+   * so a producer that corrupts head is detected at that reload rather than on the very next peek.
+   * Records are validated either way, so a corrupt peer can never cause an out-of-bounds access.
    */
   peek(): RingMessage | null {
     const r = this.#r;
     const cap = r.capacity;
     let tail = this.#tail;
-    let avail = (r.head() - tail) >>> 0;
-    if (avail === 0) return null;
+    let avail = (this.#seenHead - tail) >>> 0;
+    if (avail === 0) {
+      this.#seenHead = r.head();
+      avail = (this.#seenHead - tail) >>> 0;
+      if (avail === 0) return null;
+    }
     if (avail > cap || avail % 4 !== 0) throw new RingError("corrupt", "ring corrupted by peer");
     let len = r.view.getUint32(r.off(tail), true);
     if (len === PAD) {
@@ -207,7 +232,10 @@ export class RingConsumer {
         if (this.#tail !== expected) throw new RingError("corrupt", "message released twice or out of order");
         this.#tail = next;
         Atomics.store(r.words, TAIL, next | 0);
-        if (Atomics.exchange(r.words, PRODUCER_WAITING, 0) === 0) return false;
+        // Plain load first: the exchange (a write to the flag line both sides use) only when set.
+        if (Atomics.load(r.words, PRODUCER_WAITING) === 0 || Atomics.exchange(r.words, PRODUCER_WAITING, 0) === 0) {
+          return false;
+        }
         Atomics.notify(r.words, TAIL);
         return true;
       },

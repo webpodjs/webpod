@@ -47,6 +47,9 @@ test("full, too large, corrupt peer", () => {
   c.tryPop();
   assert.equal(p.prepareWait(1), false);
   new DataView(sab).setUint32(64, 7, true); // head not a multiple of 4
+  // head is cached: the message already published is still returned; the reload that the now
+  // empty cache forces detects the corruption.
+  assert.equal(c.tryPop().length, 28);
   assert.throws(() => c.tryPop(), (e) => e.kind === "corrupt");
   assert.throws(() => new RingConsumer(new SharedArrayBuffer(512)), (e) => e.kind === "bad-header");
 });
