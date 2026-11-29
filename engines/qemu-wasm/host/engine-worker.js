@@ -8,8 +8,10 @@
 //   engine -> host  { type: "channels", memory: SharedArrayBuffer, devices: [{ slot, class, id,
 //                     toEngine, fromEngine, capacity }], skipped: [slot...],
 //                     ram: [{ id, offset, size }] }   (guest RAM, in place in `memory`; may be
-//                     empty: devices can need service before machine init announces RAM)
-//                   { type: "ram", ram: [{ id, offset, size }] }   (RAM announced after channels)
+//                     empty). Sent as soon as the device rings exist, before machine init
+//                     completes: block servers must attach now.
+//                   { type: "ram", ram: [{ id, offset, size }] }   (RAM announced after channels;
+//                     after machine init, before the guest runs)
 //                   { type: "fs-result", id, data?, error? }
 //                   { type: "started" } | { type: "exit", code } | { type: "error", message }
 //                   { type: "log", level: "info" | "warn", text }   (QEMU stdout/stderr; worker
@@ -20,9 +22,12 @@
 // Module.onWebpodChannel. Classes: console (virtconsole), agent (virtserialport), blk
 // (virtio-blk-pci, serial from the device, request format in docs/abi.md "Block requests"), net
 // (virtio-net-pci on a webpod netdev, net/webpod.c; one Ethernet frame per message), qmp (QEMU
-// Machine Protocol, JSON lines, on a webpod chardev). The host attaches to them
+// Machine Protocol, JSON lines, on a webpod chardev), 9p (virtio-9p with raw 9P2000.L messages on
+// the rings, hw/9pfs/webpod-9p.c; mounted by the guest at mountPoint, default /workspace). The host attaches to them
 // at the given byte offsets. Run this file as a module Worker:
 //   new Worker(new URL("engine-worker.js", import.meta.url), { type: "module" })
+
+import { buildArgs } from "./qemu-args.js";
 
 const post = (m) => self.postMessage(m);
 let module = null;
@@ -43,94 +48,6 @@ self.onmessage = (e) => {
   }
 };
 
-const DEFAULT_CMDLINE = "console=hvc0 rdinit=/init loglevel=4 mitigations=off";
-const CHARDEV_CLASSES = new Set(["console", "agent", "qmp"]);
-const BLK_RING = 1 << 20;
-const NET_RING = 1 << 20;
-
-/** Builds the QEMU command line and the chardev id -> device map. */
-export function buildArgs(m) {
-  const cpus = m.cpus ?? 1;
-  const args = [
-    "-display", "none", "-vga", "none", "-serial", "none", "-monitor", "none", "-parallel", "none",
-    "-nodefaults", "-no-user-config",
-    // Guest RAM is a shared anonymous block the host can read and fill in place; with the
-    // x-ignore-shared migration capability snapshots carry device state only (system/webpod-ram.c).
-    "-object", `memory-backend-ram,id=webpod.ram,size=${m.memory ?? "512M"},share=on`,
-    "-machine", "pc,memory-backend=webpod.ram",
-    "-m", String(m.memory ?? "512M"),
-    "-smp", String(cpus),
-    "-accel", cpus > 1 ? "tcg,tb-size=500,thread=multi" : "tcg,tb-size=500",
-    "-L", "/pack/",
-    // Entropy for the guest (QEMU's builtin backend: crypto.getRandomValues under emscripten).
-    "-device", "virtio-rng-pci",
-    "-kernel", "/pack/bzImage", "-initrd", "/pack/initramfs.cpio.gz",
-    "-append", [DEFAULT_CMDLINE, m.kernelCmdline].filter(Boolean).join(" "),
-  ];
-  if (m.incoming) args.push("-incoming", "defer");
-  const chardevs = new Map();
-  const skipped = [];
-  let serialBus = false;
-  for (const d of m.devices ?? []) {
-    if (d.class === "blk") {
-      const id = `wp${d.slot}`;
-      const size = Number(d.sizeBytes);
-      if (!Number.isSafeInteger(size) || size <= 0 || size % 512 !== 0) {
-        throw new Error(`blk device ${d.id}: sizeBytes must be a positive multiple of 512`);
-      }
-      const serial = String(d.serial ?? d.id);
-      if (!/^[A-Za-z0-9._-]{1,20}$/.test(serial)) throw new Error(`bad blk serial ${serial}`);
-      const cap = d.capacity ?? BLK_RING;
-      chardevs.set(id, d);
-      args.push(
-        "-drive",
-        `if=none,id=d${id},format=raw,file.driver=webpod,file.channel=${id},file.size=${size},` +
-          `file.ring-size=${cap},readonly=${d.readOnly ? "on" : "off"}${d.readOnly ? "" : ",discard=unmap"}`,
-        "-device", `virtio-blk-pci,drive=d${id},serial=${serial}`,
-      );
-      continue;
-    }
-    if (d.class === "net") {
-      if (d.vnet_hdr) throw new Error(`net device ${d.id}: vnet_hdr is not supported in ABI v1`);
-      const id = `wp${d.slot}`;
-      const mtu = d.mtu ?? 65520;
-      if (!Number.isInteger(mtu) || mtu < 576 || mtu > 65520) throw new Error(`bad mtu ${mtu}`);
-      const mac = d.mac ?? `52:54:00:12:34:${(0x56 + d.slot).toString(16).padStart(2, "0").slice(-2)}`;
-      if (!/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(mac)) throw new Error(`bad mac ${mac}`);
-      chardevs.set(id, d);
-      args.push(
-        "-netdev", `webpod,id=n${id},channel=${id},ring-size=${d.capacity ?? NET_RING}`,
-        // romfile= : no PXE option ROM (not packaged, not needed).
-        // host_mtu: the guest uses large frames (fewer frames per byte through TCG and the rings).
-        "-device", `virtio-net-pci,netdev=n${id},mac=${mac},host_mtu=${mtu},romfile=`,
-      );
-      continue;
-    }
-    if (!CHARDEV_CLASSES.has(d.class)) {
-      skipped.push(d.slot);
-      continue;
-    }
-    if (!serialBus && d.class !== "qmp") {
-      args.push("-device", "virtio-serial-pci");
-      serialBus = true;
-    }
-    const id = `wp${d.slot}`;
-    chardevs.set(id, d);
-    args.push("-chardev", `webpod,id=${id},size=${d.capacity ?? 65536}`);
-    if (d.class === "console") {
-      args.push("-device", `virtconsole,chardev=${id}`);
-    } else if (d.class === "qmp") {
-      // QEMU Machine Protocol on the ring pair: lifecycle (stop/cont/quit), status, snapshots.
-      args.push("-mon", `chardev=${id},mode=control`);
-    } else {
-      const name = d.name ?? "org.webpod.agent";
-      if (!/^[A-Za-z0-9._-]+$/.test(name)) throw new Error(`bad port name ${name}`);
-      args.push("-device", `virtserialport,chardev=${id},name=${name}`);
-    }
-  }
-  return { args, chardevs, skipped };
-}
-
 async function boot(m) {
   const { args, chardevs, skipped } = buildArgs(m);
   const assets = m.assets ?? {};
@@ -140,8 +57,6 @@ async function boot(m) {
   const announced = new Map();
   const ram = [];
   let channelsSent = false;
-  // Channels must not wait for RAM: block devices issue requests before machine init is done (when
-  // RAM is announced), and the host only serves them once it has the channels.
   const maybeSendChannels = () => {
     if (channelsSent || announced.size < chardevs.size || !module?.HEAPU8) return;
     channelsSent = true;
@@ -150,7 +65,7 @@ async function boot(m) {
       return { slot: d.slot, class: d.class, id: d.id, toEngine: info.rx, fromEngine: info.tx,
         capacity: info.capacity };
     });
-    post({ type: "channels", memory: module.HEAPU8.buffer, devices, skipped, ram });
+    post({ type: "channels", memory: module.HEAPU8.buffer, devices, skipped, ram: [...ram] });
   };
 
   module = {
@@ -181,8 +96,7 @@ async function boot(m) {
     onWebpodChannel: (info) => {
       if (info.kind === "ram") {
         ram.push({ id: info.id, offset: info.offset, size: info.size });
-        if (channelsSent) post({ type: "ram", ram });
-        else maybeSendChannels();
+        if (channelsSent) post({ type: "ram", ram: [...ram] });
       } else if (chardevs.has(info.id)) {
         announced.set(info.id, info);
         maybeSendChannels();

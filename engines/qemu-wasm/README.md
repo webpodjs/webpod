@@ -17,6 +17,8 @@ pinned to commit `0ef7b4e2`.
 | `src/block/webpod.c` | `webpod` block protocol driver: virtio-blk requests over a ring pair |
 | `src/net/webpod.c` | `webpod` netdev: Ethernet frames over a ring pair |
 | `src/system/webpod-ram.c` | announces shared guest RAM (host reads/fills it in place for snapshots) |
+| `src/hw/9pfs/webpod-9p.c` | `virtio-9p-webpod-pci`: virtio-9p transport, 9P2000.L messages forwarded over a ring pair |
+| `host/qemu-args.js` | QEMU argv for a boot message; shared by the engine Worker and native tools |
 | `host/engine-worker.js` | engine Worker implementing docs/host-engine.md |
 | `guest/` | kernel config, initramfs `/init`, guest Dockerfile |
 | `demo/` | demo page, static server, Playwright boot test |
@@ -81,17 +83,35 @@ from the device, default `org.webpod.agent`) and `blk` (virtio-blk-pci with the 
 `sizeBytes`, `readOnly`; requests in the format of docs/abi.md "Block requests", e.g. served by
 `webpod_fs::BlkServer`) and `net` (virtio-net-pci on a `webpod` netdev, MAC from the device or
 `52:54:00:12:34:xx`, `vnet_hdr` must be false; frames for webpod-net's NetStack) are implemented.
-`qmp` puts a QMP monitor (JSON lines) on a `webpod` chardev. Unknown classes are reported in
+`qmp` puts a QMP monitor (JSON lines) on a `webpod` chardev. `9p` (`id` = mount tag, `msize`,
+`mountPoint` default `/workspace`) adds `virtio-9p-webpod-pci`; its raw 9P2000.L messages are served
+by the host (`webpod-fs` WorkspaceFs in `packages/fs-worker`), and the guest mounts it from
+`webpod.9p=tag:mountpoint:msize` on the kernel command line with
+`trans=virtio,version=9p2000.L,cache=none,access=client,posixacl`. Block devices take `blockSize`
+(default 4096, the BlkServer block size) as logical/physical block size.
+
+`channels` is sent as soon as the device rings exist, before machine init completes: QEMU
+touches disks while realizing virtio-blk, so block servers must attach on `channels` (the argv
+also pins the CHS geometry so realize does no I/O, and orders block devices last). Guest RAM
+follows in `{ type: "ram" }`.
+
+`host/qemu-args.js` fixes frontend ids (`dev-wp<slot>`) and PCI addresses on `pci.0` so device
+state is portable between this engine and a native QEMU started with
+`buildArgs(boot, { native: { dir } })` (UNIX socket chardevs, file disks, user net,
+memory-backend-file RAM with the same block id `webpod.ram`); `node host/qemu-args.js boot.json
+--native DIR` prints that argv. `engine-manifest.json` lists it as `qemuArgs`. Unknown classes are reported in
 `skipped`. Every pod also gets `virtio-rng-pci`.
 
-Guest RAM is `memory-backend-ram,share=on`: it lives in the wasm memory and `channels.ram` gives
-`[{ id, offset, size }]` so the host can read or fill it in place. Snapshots (route (c) of
+Guest RAM is `memory-backend-ram,share=on`: it lives in the wasm memory and `{ type: "ram" }`
+gives `[{ id, offset, size }]` so the host can read or fill it in place. Snapshots (route (c) of
 `docs/design/snapshot.md`): QMP `migrate-set-capabilities x-ignore-shared`, `stop`,
 `migrate file:/tmp/...` (device and CPU state only; RAM is skipped, patched in
 `migration/ram.c` to accept shared anonymous RAM), then `{ type: "fs", op: "read" }` fetches the
 state file from the engine's emscripten FS and the host copies the non-zero RAM pages. Restore:
 `boot` with `incoming: true` (`-incoming defer`), fill the RAM block, `fs write` the state file,
-`migrate-incoming file:...`.
+`migrate-incoming file:...`. Stop the VM over QMP before `migrate`: block-layer coroutines cannot run
+on the migration thread under emscripten, so the patched completion path only updates the run
+state of a paused VM and skips disk inactivation (the host owns the disks).
 
 A full build from scratch takes a while (glib dominates); the dependency stages are cached by
 BuildKit, so rebuilding QEMU only reruns its own stages.
@@ -127,6 +147,10 @@ fresh engine Worker and checks that the guest continues (marker still there, she
 `?net=1` adds a NIC answered by `demo/net-echo.js` (ARP and ICMP echo for 10.0.2.2); `--net`
 configures `eth0` and pings it.
 
+`?fs=1&root=URL` uses the real FS Worker (`packages/fs-worker`, built with its `build.sh` and
+mounted at `/fs-worker/`) for the root image (lazy, HTTP Range), the data disk and the 9p
+`/workspace`; `--workspace` checks the 9p mount, files, a symlink and a 2 MiB round trip.
+
 `?root=URL` serves an EROFS image (for example the base image from `webpod-build`) as the read-only
 `webpod-root` disk; `--pod` then checks the switch to the overlay root, that writes land in
 `/data/upper`, and that the agent runs inside the pod root:
@@ -149,9 +173,13 @@ console on hvc0 through the webpod rings:
 | first agent bytes on the host | 9.7 s |
 | shell prompt | 9.7-9.8 s |
 
-Snapshot / restore (initramfs guest, 512 MiB, idle shell): device state 415 KB, non-zero RAM
-45 MB (11 065 of 131 072 pages); snapshot 0.38 s; restore into a new engine Worker 1.13 s (engine
-start to rings 1.02 s, RAM fill 11 ms), guest continues.
+Snapshot / restore (initramfs guest, 512 MiB, idle shell, with a 64 MiB data disk): device state
+461 KB, non-zero RAM 45 MB (11 107 of 131 072 pages); snapshot 0.39 s; restore into a new engine
+Worker 0.86 s (engine start to rings 0.76 s, RAM fill 10 ms), guest continues and the disk works.
+
+Boot stages (`webpod: t=<uptime> <stage>` on the console; pod root from the FS Worker): initramfs
+6.6 s, root-mounted 7.1 s, data-mounted 8.2 s (first boot: mkfs), switch-root 9.2 s, pod-init
+11.1 s, mounts-done 11.9 s.
 
 Pod root (webpod-build base image, Alpine 3.20, 7.8 MiB EROFS; fresh 64 MiB data disk formatted
 on boot): shell after 14.5-14.8 s; 32 root-disk reads, 1.4 MB of the image read in total.
