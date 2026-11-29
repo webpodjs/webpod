@@ -40,6 +40,9 @@ pub struct SnapshotOptions {
     pub cmdline: String,
     /// Include the NIC, as a pod with guest networking has (bootPod's default).
     pub net: bool,
+    /// Run on the console before the snapshot (e.g. `node -e 0`), whose page cache it keeps:
+    /// what it read is in the snapshot's RAM instead of fetched on first use after a resume.
+    pub warmup: Option<String>,
     pub chunk_size: u32,
     pub timeout: Duration,
 }
@@ -628,10 +631,16 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
         let agent = agent.as_mut().map_err(|e| e.clone())?;
         let ready = agent.hello(o.timeout)?;
         let mut con = Console::connect(&socks["console"])?;
-        con.run(
-            "sync; echo 3 > /proc/sys/vm/drop_caches",
-            Duration::from_secs(30),
-        )?;
+        let warm = Instant::now();
+        match &o.warmup {
+            // Its page cache stays: it is what the warmup is for.
+            Some(w) => con.run(&format!("({w}) >/dev/null 2>&1; sync"), o.timeout)?,
+            None => con.run(
+                "sync; echo 3 > /proc/sys/vm/drop_caches",
+                Duration::from_secs(30),
+            )?,
+        };
+        let warmup_ms = warm.elapsed().as_millis() as u64;
         let mut qmp = Qmp::connect(&socks["qmp"])?;
         qmp.cmd("stop", json!({}))?;
         qmp.cmd(
@@ -655,7 +664,7 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
         }
         let _ = qmp.cmd("quit", json!({}));
         Ok(
-            json!({ "agentReadyMs": ready.as_millis() as u64, "bootMs": t0.elapsed().as_millis() as u64 }),
+            json!({ "agentReadyMs": ready.as_millis() as u64, "bootMs": t0.elapsed().as_millis() as u64, "warmupMs": warmup_ms }),
         )
     })();
     if result.is_err() {
@@ -734,7 +743,8 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
         "ram": { "file": "ram.img", "manifest": ram_m.id(), "size": ram_m.image_size(), "nonZeroBytes": nonzero, "uniqueBytes": ram_m.unique_bytes(), "packed": "ram.img.wpz", "packedBytes": ram_z },
         "data": { "file": "data.img", "manifest": data_m.id(), "size": data_m.image_size(), "uniqueBytes": data_m.unique_bytes(), "packed": "data.img.wpz", "packedBytes": data_z },
         "devstate": { "file": "devstate.bin", "sha256": hex(&Sha256::digest(&dev_bytes)), "size": dev_bytes.len() },
-        "timing": { "agentReadyMs": timing["agentReadyMs"], "bootMs": timing["bootMs"], "nativeResumeCheckMs": resume_ms },
+        "warmup": o.warmup,
+        "timing": { "agentReadyMs": timing["agentReadyMs"], "bootMs": timing["bootMs"], "warmupMs": timing["warmupMs"], "nativeResumeCheckMs": resume_ms },
     });
     fs::write(
         boot.join("boot.json"),

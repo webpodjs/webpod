@@ -1,0 +1,3 @@
+# Run before the boot snapshot (images/build.sh with ENGINE): node's first start reads ~50 MB
+# through the root disk (about 5 s after a resume); kept in the snapshot's page cache instead.
+node -e 0

@@ -3,7 +3,8 @@
 # image.json, build.json). Usage: images/build.sh [name...]   (default: all)
 # Needs mkfs.erofs (erofs-utils >= 1.7) and network access to Docker Hub (blobs are cached).
 # ENGINE=<engine dist>: also a boot snapshot of each, in <name>/boot/ (webpod-build snapshot; needs
-# qemu-system-x86_64 8.2 and node). It is tied to that engine build: make it again with each.
+# qemu-system-x86_64 8.2 and node), after images/<name>/warmup when there is one. It is tied to that
+# engine build: make it again with each.
 set -eu
 cd "$(dirname "$0")/.."
 out=${OUT:-dist/images}
@@ -20,7 +21,10 @@ for name in $names; do
   target/release/webpod-build build "$ref" -o "$out/$name" $add > "$log" 2>&1 || { cat "$log"; exit 1; }
   rm -f "$log"
   if [ -n "${ENGINE:-}" ]; then
-    target/release/webpod-build snapshot "$out/$name" --engine "$ENGINE" > "$log" 2>&1 || { cat "$log"; exit 1; }
+    # images/<name>/warmup: a command run before the snapshot, whose page cache it keeps.
+    set -- snapshot "$out/$name" --engine "$ENGINE"
+    [ -f "images/$name/warmup" ] && set -- "$@" --warmup "$(grep -v '^#' "images/$name/warmup" | head -n 1)"
+    target/release/webpod-build "$@" > "$log" 2>&1 || { cat "$log"; exit 1; }
     rm -f "$log"
   fi
   python3 - "$out/$name/build.json" <<'EOF' 2>/dev/null || cat "$out/$name/build.json"
