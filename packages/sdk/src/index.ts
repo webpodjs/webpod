@@ -9,6 +9,8 @@ export type { CrossOriginIsolationOptions, CrossOriginIsolationResult } from "./
 export { parseSize } from "./units.js";
 export { createAgentBackend } from "./agent/backend.js";
 export { createFsRouter } from "./fs-router.js";
+export { createWorkspaceFs } from "./fs/workspace.js";
+export type { WorkspaceFs, WorkspaceFsOptions } from "./fs/workspace.js";
 export { createEngineBackend } from "./host/backend.js";
 export type { EngineBackend, EngineOptions } from "./host/backend.js";
 export { PodHost } from "./host/controller.js";

@@ -13,8 +13,12 @@ use js_sys::{Array, Function, Object, Promise, Reflect, Uint8Array};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{JsFuture, future_to_promise};
 
-use super::VolumeLock;
+use super::volume::{AnyChunkCache, DataBackend, DataDevice, OnConflict, PodVolumes, VolumeSpec};
 use super::workspace::{Ephemeral, WebWorkspace, now, open_workspace};
+use super::{HttpRangeFetcher, VolumeLock};
+use crate::blk_server::BlkServer;
+use crate::device::BlockDevice;
+use crate::image::LazyImage;
 use crate::p9::P9Server;
 use crate::workspace::{Attr, Errno, EventKind, Kind, WorkspaceOptions, WriteOptions};
 
@@ -25,8 +29,7 @@ struct Inner {
     ws: RefCell<Option<Ws>>,
     p9: RefCell<P9Server>,
     lock: RefCell<Option<VolumeLock>>,
-    /// Promise settled when the previous call finishes (FIFO ticket lock).
-    tail: RefCell<Option<Promise>>,
+    fifo: Fifo,
     events: RefCell<Vec<(&'static str, EventKind, Vec<u8>)>>,
 }
 
@@ -74,23 +77,13 @@ fn stat_js(a: &Attr) -> JsValue {
 }
 
 impl Inner {
-    async fn ticket(&self) -> Ticket {
-        let mut release = None;
-        let mine = Promise::new(&mut |res, _| release = Some(res));
-        let prev = self.tail.replace(Some(mine));
-        if let Some(prev) = prev {
-            let _ = JsFuture::from(prev).await;
-        }
-        Ticket(release.expect("executor runs synchronously"))
-    }
-
     /// Runs `f` with exclusive access to the workspace, recording its events as `origin`.
     async fn run<T, F, Fut>(&self, origin: &'static str, f: F) -> Result<T, JsValue>
     where
         F: FnOnce(Ws, P9Server) -> Fut,
         Fut: Future<Output = (Ws, P9Server, Result<T, JsValue>)>,
     {
-        let _t = self.ticket().await;
+        let _t = self.fifo.ticket().await;
         let ws = self
             .ws
             .borrow_mut()
@@ -166,7 +159,7 @@ impl WorkspaceFs {
             ws: RefCell::new(Some(ws)),
             p9: RefCell::new(P9Server::new(msize)),
             lock: RefCell::new(lock),
-            tail: RefCell::new(None),
+            fifo: Fifo::default(),
             events: RefCell::new(Vec::new()),
         };
         Ok(WorkspaceFs {
@@ -370,10 +363,219 @@ impl WorkspaceFs {
     pub fn close(&self) -> Promise {
         let inner = self.inner.clone();
         future_to_promise(async move {
-            let _t = inner.ticket().await;
+            let _t = inner.fifo.ticket().await;
             let ws = inner.ws.borrow_mut().take();
             if let Some(mut ws) = ws {
                 ws.sync().await.map_err(|e| js_error(e, "close"))?;
+            }
+            let lock = inner.lock.borrow_mut().take();
+            if let Some(l) = lock {
+                l.release()
+                    .await
+                    .map_err(|e| JsValue::from_str(&e.to_string()))?;
+            }
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+}
+
+/// Serializes async calls in arrival order.
+#[derive(Default)]
+struct Fifo {
+    tail: RefCell<Option<Promise>>,
+}
+
+impl Fifo {
+    async fn ticket(&self) -> Ticket {
+        let mut release = None;
+        let mine = Promise::new(&mut |res, _| release = Some(res));
+        let prev = self.tail.replace(Some(mine));
+        if let Some(prev) = prev {
+            let _ = JsFuture::from(prev).await;
+        }
+        Ticket(release.expect("executor runs synchronously"))
+    }
+}
+
+type RootServer = BlkServer<LazyImage<HttpRangeFetcher, AnyChunkCache>>;
+type DataServer = BlkServer<DataDevice>;
+
+struct BlkInner {
+    root: RefCell<Option<RootServer>>,
+    data: RefCell<Option<DataServer>>,
+    lock: RefCell<Option<VolumeLock>>,
+    fifo: Fifo,
+}
+
+/// The pod's two block devices for the FS Worker: `webpod-root` (lazy read-only base image)
+/// and `webpod-data` (persistent writable disk), served from channel-mode block messages.
+#[wasm_bindgen]
+pub struct BlockVolumes {
+    inner: Rc<BlkInner>,
+    root_size: f64,
+    data_size: f64,
+    ephemeral: bool,
+}
+
+#[wasm_bindgen]
+impl BlockVolumes {
+    /// `dataBackend`: `"auto" | "opfs" | "idb" | "memory"`; `onConflict`: `"fail" | "ephemeral"`.
+    /// `manifestUrl` defaults to `imageUrl + ".wpim"` when empty.
+    pub async fn open(
+        pod_id: String,
+        image_url: String,
+        manifest_url: String,
+        data_size: f64,
+        data_backend: String,
+        on_conflict: String,
+    ) -> Result<BlockVolumes, JsValue> {
+        let mut spec = VolumeSpec::new(pod_id, image_url, data_size as u64);
+        if !manifest_url.is_empty() {
+            spec.manifest_url = manifest_url;
+        }
+        spec.data_backend = match data_backend.as_str() {
+            "opfs" => DataBackend::Opfs,
+            "idb" => DataBackend::Idb,
+            "memory" => DataBackend::Memory,
+            _ => DataBackend::Auto,
+        };
+        spec.on_conflict = if on_conflict == "ephemeral" {
+            OnConflict::Ephemeral
+        } else {
+            OnConflict::Fail
+        };
+        let v = PodVolumes::open(&spec)
+            .await
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let ephemeral = v.ephemeral;
+        let (root, data, lock) = v.into_parts();
+        let root_size = root.geometry().size_bytes() as f64;
+        let data_size = data.geometry().size_bytes() as f64;
+        let inner = BlkInner {
+            root: RefCell::new(Some(BlkServer::new(root, "webpod-root", 0))),
+            data: RefCell::new(Some(BlkServer::new(data, "webpod-data", 0))),
+            lock: RefCell::new(lock),
+            fifo: Fifo::default(),
+        };
+        Ok(BlockVolumes {
+            inner: Rc::new(inner),
+            root_size,
+            data_size,
+            ephemeral,
+        })
+    }
+
+    #[wasm_bindgen(getter, js_name = rootSize)]
+    pub fn root_size(&self) -> f64 {
+        self.root_size
+    }
+
+    #[wasm_bindgen(getter, js_name = dataSize)]
+    pub fn data_size(&self) -> f64 {
+        self.data_size
+    }
+
+    /// True when the data disk is in memory (another tab holds the pod, or memory backend).
+    #[wasm_bindgen(getter)]
+    pub fn ephemeral(&self) -> bool {
+        self.ephemeral
+    }
+
+    /// Sets the largest read one completion can carry for `serial` (ring payload limit - 12).
+    #[wasm_bindgen(js_name = setMaxRead)]
+    pub fn set_max_read(&self, serial: String, max_read_len: u32) {
+        match serial.as_str() {
+            "webpod-root" => self
+                .inner
+                .root
+                .borrow_mut()
+                .as_mut()
+                .map(|s| s.set_max_read_len(max_read_len)),
+            _ => self
+                .inner
+                .data
+                .borrow_mut()
+                .as_mut()
+                .map(|s| s.set_max_read_len(max_read_len)),
+        };
+    }
+
+    /// Handles a batch of block request messages for disk `serial`; resolves to the encoded
+    /// completion messages, in request order.
+    pub fn handle(&self, serial: String, msgs: Array) -> Promise {
+        let inner = self.inner.clone();
+        future_to_promise(async move {
+            let _t = inner.fifo.ticket().await;
+            let msgs: Vec<Vec<u8>> = msgs.iter().map(|m| Uint8Array::new(&m).to_vec()).collect();
+            let refs: Vec<&[u8]> = msgs.iter().map(Vec::as_slice).collect();
+            let completions = if serial == "webpod-root" {
+                let mut srv = inner
+                    .root
+                    .borrow_mut()
+                    .take()
+                    .ok_or_else(|| JsValue::from_str("closed"))?;
+                let c = srv.handle_batch(&refs).await;
+                *inner.root.borrow_mut() = Some(srv);
+                c
+            } else {
+                let mut srv = inner
+                    .data
+                    .borrow_mut()
+                    .take()
+                    .ok_or_else(|| JsValue::from_str("closed"))?;
+                let c = srv.handle_batch(&refs).await;
+                *inner.data.borrow_mut() = Some(srv);
+                c
+            };
+            let out = Array::new();
+            for c in completions {
+                let mut buf = vec![0u8; c.encoded_len()];
+                c.encode_into(&mut buf);
+                out.push(&Uint8Array::from(buf.as_slice()));
+            }
+            Ok(out.into())
+        })
+    }
+
+    /// Base image download counters (FS-010 / FS-011): `{fetchedBytes, fetchRequests,
+    /// cacheHits, memoryHits}`.
+    #[wasm_bindgen(js_name = rootStats)]
+    pub fn root_stats(&self) -> JsValue {
+        let o = Object::new();
+        if let Some(srv) = self.inner.root.borrow_mut().as_mut() {
+            let s = srv.device().stats();
+            let _ = Reflect::set(
+                &o,
+                &"fetchedBytes".into(),
+                &JsValue::from(s.fetched_bytes as f64),
+            );
+            let _ = Reflect::set(
+                &o,
+                &"fetchRequests".into(),
+                &JsValue::from(s.fetch_requests as f64),
+            );
+            let _ = Reflect::set(&o, &"cacheHits".into(), &JsValue::from(s.cache_hits as f64));
+            let _ = Reflect::set(
+                &o,
+                &"memoryHits".into(),
+                &JsValue::from(s.memory_hits as f64),
+            );
+        }
+        o.into()
+    }
+
+    /// Flushes the data disk, closes both and releases the pod lock.
+    pub fn close(&self) -> Promise {
+        let inner = self.inner.clone();
+        future_to_promise(async move {
+            let _t = inner.fifo.ticket().await;
+            inner.root.borrow_mut().take();
+            let data = inner.data.borrow_mut().take();
+            if let Some(srv) = data {
+                let mut dev = srv.into_device();
+                dev.flush()
+                    .await
+                    .map_err(|e| JsValue::from_str(&e.to_string()))?;
             }
             let lock = inner.lock.borrow_mut().take();
             if let Some(l) = lock {
