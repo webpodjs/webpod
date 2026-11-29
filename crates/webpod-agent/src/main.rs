@@ -1,3 +1,89 @@
-//! In-guest agent (static musl binary): process spawn, stdio, signals, PTY and FS notifications over vsock.
+//! In-guest agent (static musl binary): process spawn, stdio, signals and PTY over a host channel.
+//!
+//! Transports, in the order `auto` tries them:
+//! - virtio-console port `/dev/virtio-ports/org.webpod.agent` (QEMU-Wasm channel mode)
+//! - vsock connect to the host (CID 2) on port 1024
+//!
+//! `--stdio` speaks the protocol on stdin/stdout, for native tests.
 
-fn main() {}
+#[cfg(target_os = "linux")]
+mod session;
+#[cfg(target_os = "linux")]
+mod sys;
+
+const USAGE: &str = "usage: webpod-agent [--stdio | --device PATH | --vsock-connect CID:PORT | --vsock-listen PORT]";
+
+#[cfg(target_os = "linux")]
+fn main() {
+    use std::fs::OpenOptions;
+    use std::io;
+    use std::path::Path;
+    use std::time::Duration;
+    use webpod_agent_proto::DEFAULT_VSOCK_PORT;
+
+    const DEFAULT_DEVICE: &str = "/dev/virtio-ports/org.webpod.agent";
+
+    enum Transport {
+        Stdio,
+        Device(String),
+        VsockConnect(u32, u32),
+        VsockListen(u32),
+        Auto,
+    }
+
+    fn parse(args: &[String]) -> Option<Transport> {
+        let num = |s: &str| s.parse::<u32>().ok();
+        Some(match args {
+            [] => Transport::Auto,
+            [a] if a == "--stdio" => Transport::Stdio,
+            [a, path] if a == "--device" => Transport::Device(path.clone()),
+            [a, addr] if a == "--vsock-connect" => {
+                let (cid, port) = addr.split_once(':')?;
+                Transport::VsockConnect(num(cid)?, num(port)?)
+            }
+            [a, port] if a == "--vsock-listen" => Transport::VsockListen(num(port)?),
+            _ => return None,
+        })
+    }
+
+    fn connect(t: &Transport) -> io::Result<std::fs::File> {
+        match t {
+            Transport::Device(path) => OpenOptions::new().read(true).write(true).open(path),
+            Transport::VsockConnect(cid, port) => sys::vsock_connect(*cid, *port),
+            Transport::VsockListen(port) => sys::vsock_accept(*port),
+            Transport::Auto if Path::new(DEFAULT_DEVICE).exists() => {
+                connect(&Transport::Device(DEFAULT_DEVICE.into()))
+            }
+            Transport::Auto => sys::vsock_connect(2, DEFAULT_VSOCK_PORT),
+            Transport::Stdio => unreachable!(),
+        }
+    }
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(transport) = parse(&args) else {
+        eprintln!("{USAGE}");
+        std::process::exit(2);
+    };
+    if let Transport::Stdio = transport {
+        let stdin = io::stdin().lock();
+        if let Err(e) = session::run(stdin, io::stdout()) {
+            eprintln!("webpod-agent: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    // Long-lived service: reconnect whenever the host goes away.
+    loop {
+        match connect(&transport).and_then(|conn| session::run(conn.try_clone()?, conn)) {
+            Ok(()) => eprintln!("webpod-agent: host disconnected"),
+            Err(e) => eprintln!("webpod-agent: {e}"),
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn main() {
+    eprintln!("webpod-agent runs inside the Linux guest only\n{USAGE}");
+    std::process::exit(1);
+}

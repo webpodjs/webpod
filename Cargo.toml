@@ -15,6 +15,7 @@ webpod-virtio = { path = "crates/webpod-virtio" }
 webpod-net = { path = "crates/webpod-net" }
 webpod-fs = { path = "crates/webpod-fs" }
 webpod-relay-proto = { path = "crates/webpod-relay-proto" }
+webpod-agent-proto = { path = "crates/webpod-agent-proto" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
