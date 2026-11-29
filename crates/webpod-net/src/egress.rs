@@ -14,6 +14,7 @@
 //! [`crate::NetStack::http_response_capacity`].
 
 use crate::router::Route;
+use crate::ws::WsMessage;
 
 /// Identifies one proxied HTTP request/response exchange.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -23,6 +24,22 @@ pub struct ExchangeId(pub u64);
 /// intercepted).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct StreamId(pub u64);
+
+/// Identifies one bridged WebSocket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct WebSocketId(pub u64);
+
+/// A WebSocket the guest wants to open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WebSocketRequest {
+    /// `ws://...` or `wss://...`.
+    pub url: String,
+    /// Offered subprotocols (`Sec-WebSocket-Protocol`), in order.
+    pub protocols: Vec<String>,
+    /// Other end-to-end request headers (Origin, Cookie, Authorization, ...). A browser
+    /// `WebSocket` cannot send them; relay egresses can.
+    pub headers: Vec<(String, String)>,
+}
 
 /// How the request body will be delivered through [`Egress::http_body`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,5 +159,22 @@ pub trait Egress {
     /// The guest closed its sending side.
     fn stream_close(&mut self, id: StreamId) {
         let _ = id;
+    }
+
+    /// Open a WebSocket. Return false if unsupported (the guest gets 501). Completion:
+    /// [`crate::NetStack::ws_opened`] or [`crate::NetStack::ws_error`].
+    fn ws_open(&mut self, id: WebSocketId, route: &Route, request: WebSocketRequest) -> bool {
+        let _ = (id, route, request);
+        false
+    }
+    fn ws_send(&mut self, id: WebSocketId, message: &WsMessage) {
+        let _ = (id, message);
+    }
+    /// The guest closed the WebSocket (or its connection). `code` is the guest's close code,
+    /// if any; browsers only accept 1000 and 3000-4999 in `WebSocket.close()`, so map others
+    /// to 1000. No further completions are needed except an optional
+    /// [`crate::NetStack::ws_closed`] carrying the upstream close code.
+    fn ws_close(&mut self, id: WebSocketId, code: Option<u16>, reason: &str) {
+        let _ = (id, code, reason);
     }
 }
