@@ -1,5 +1,6 @@
 /*
- * webpod: announce shared guest RAM blocks to the host (docs/design/snapshot.md, route (c)).
+ * webpod: announce shared guest RAM blocks to the host (docs/design/snapshot.md, route (c)), and
+ * own the engine statistics (qemu/webpod-stats.h).
  *
  * Guest RAM backed by memory-backend-ram,share=on lives in QEMU's wasm linear memory, a
  * SharedArrayBuffer. At machine-init-done every shared RAM block is announced on the main runtime
@@ -15,6 +16,7 @@
 #include "qemu/module.h"
 #include "qemu/notify.h"
 #include "qemu/rcu.h"
+#include "qemu/webpod-stats.h"
 #include "sysemu/sysemu.h"
 
 #include <emscripten.h>
@@ -40,8 +42,24 @@ static void webpod_announce_ram(Notifier *notifier, void *data)
 
 static Notifier webpod_ram_notifier = { .notify = webpod_announce_ram };
 
+/* 1500: INSTANTIATE_NUM of tcg/wasm32.h, overridable with WEBPOD_JIT_THRESHOLD. */
+WebpodStats webpod_stats = { .threshold = 1500, .version = 2 };
+
 static void webpod_ram_init(void)
 {
+    const char *v = getenv("WEBPOD_JIT_THRESHOLD");
+
+    if (v && *v) {
+        long n = strtol(v, NULL, 10);
+        webpod_stats.threshold = n < 0 ? 0 : (n > INT32_MAX ? INT32_MAX : (int32_t)n);
+    }
+    MAIN_THREAD_ASYNC_EM_ASM({
+        var info = ({ kind: "stats", id: "stats", offset: $0, threshold: $1 });
+        Module.webpodStats = info;
+        if (Module.onWebpodChannel) {
+            Module.onWebpodChannel(info);
+        }
+    }, &webpod_stats, webpod_stats.threshold);
     qemu_add_machine_init_done_notifier(&webpod_ram_notifier);
 }
 

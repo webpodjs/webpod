@@ -78,7 +78,7 @@ PodHost computes its side with the same rules:
 | `cpus` | vCPU count, decimal | |
 | `ram` | guest RAM in bytes, decimal | |
 | `devices` | sha256 (hex) of the device layout, below | virtio device state refers to the PCI layout |
-| `kernel` | `manifest.kernel`: sha256 (hex) of `bzImage` followed by `initramfs.cpio.gz` | the code in RAM |
+| `kernel` | `manifest.kernel`: sha256 (hex) of the kernel (`vmlinux`) followed by the initramfs (`initramfs.cpio`), written by the engine build; without it, of the engine's `-kernel` and `-initrd` files | the code in RAM |
 | `cmdline` | the full `-append` value (engine default + `kernelCmdline`), spaces replaced by `+` | |
 | `image` | root image manifest id | the guest page cache holds root disk blocks |
 

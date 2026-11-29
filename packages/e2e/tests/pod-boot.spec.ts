@@ -27,3 +27,40 @@ test('full Pod.boot: image root, data disk persistence, agent in the pod root', 
   expect(second.error, second.console).toBeUndefined();
   expect(second.persisted).toBe('survives reboot');
 });
+
+// The same with the net Worker (/net-worker/, staged by scripts/stage-pod.sh): DHCP and DNS from the
+// gateway, HTTP and HTTPS (TLS interception, the pod CA in the guest's trust stores, no -k) through
+// the browser's fetch() to the fixture echo servers, pod.fetch and a preview of a guest service.
+// The CA is keyed by the pod name, so the second boot must present the same one.
+test('Pod.boot with the net Worker: DHCP, DNS, HTTP(S) egress, pod.fetch, preview, stable CA', async ({ page, browserName }) => {
+  test.skip(!enabled, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
+  test.fixme(browserName === 'webkit', 'guest does not run under Playwright WebKit yet');
+  test.setTimeout(300_000);
+  const pod = `e2e-net-${browserName}-${Date.now()}`;
+  const boot = async (phase: number) => {
+    await page.goto(`/pod-boot/index.html?pod=${pod}&phase=${phase}&net=1`);
+    const r = await page.evaluate(() => (window as unknown as { __podBoot: Promise<Record<string, any>> }).__podBoot);
+    console.log(browserName, `net phase ${phase}`, JSON.stringify(r.timings));
+    expect(r.error, r.log).toBeUndefined();
+    expect(r.devices).toContain('net:net0');
+    const n = r.net;
+    expect(n.dhcp.out).toMatch(/inet 192\.168\.127\.2\/24/);
+    expect(n.dhcp.out).toMatch(/default via 192\.168\.127\.1/);
+    expect(n.dns.out).toMatch(/Address:\s+198\.1[89]\.\d+\.\d+/); // NET-210 fake IP
+    expect(n.http.code, n.http.out).toBe(0); // NET-200 transparent HTTP
+    expect(n.http.out).toContain('"host":"echo.webpod.test:');
+    if (n.hasCurl) {
+      expect(n.curlHttps.code, n.curlHttps.out).toBe(0); // NET-220
+      expect(n.curlHttps.out).toContain('echo.webpod.test:');
+    }
+    expect(n.wgetHttps.code, n.wgetHttps.out).toBe(0); // NET-223
+    expect(n.caKeyInGuest.out).toBe('0'); // NET-228
+    expect(n.fetch).toEqual({ status: 200, body: '<h1 id="t">served by the guest</h1>' }); // NET-501
+    expect(n.preview.title, JSON.stringify(n.preview)).toBe('served by the guest'); // NET-500
+    return n;
+  };
+  const first = await boot(1);
+  const second = await boot(2);
+  expect(second.caFingerprint).toBe(first.caFingerprint); // NET-227
+});
+

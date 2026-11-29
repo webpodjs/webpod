@@ -5,7 +5,11 @@
 //! [`NetPod::push`] / [`NetPod::take`] and calls [`NetPod::poll`].
 
 #[cfg(target_arch = "wasm32")]
+mod logger;
+#[cfg(target_arch = "wasm32")]
 mod pod;
 
+#[cfg(target_arch = "wasm32")]
+pub use logger::set_logger;
 #[cfg(target_arch = "wasm32")]
 pub use pod::NetPod;

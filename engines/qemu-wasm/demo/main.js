@@ -10,7 +10,8 @@
 // window.__restore(snapshot) exercise the snapshot route of docs/design/snapshot.md), fs=1 (with
 // root=URL: serve the root disk, a data disk and the shared /workspace (9p) from the real FS Worker,
 // packages/fs-worker, mounted at ./fs-worker/), jit=N (JIT threshold, 2147483647 = TCI only;
-// window.__jitStats() reads the engine's JIT counters).
+// window.__stats() reads the engine counters), statsms=N (engine posts a stats sample every N ms),
+// tb=N (TCG buffer in MiB, boot.tbSize).
 import "https://unpkg.com/xterm@5.3.0/lib/xterm.js";
 import { RingConsumer, RingProducer, waitForMessage } from "./abi/index.js";
 import { MemoryDisk, serveBlock } from "./blk-mem.js";
@@ -121,9 +122,20 @@ const devices = [
   ...(disk ? [{ slot: 2, class: "blk", id: "data", serial: "webpod-data", sizeBytes: diskSize, readOnly: params.get("diskro") === "1" }] : []),
 ];
 
-/** Starts an engine Worker; resolves with its channels once the rings are announced. */
-function startEngine({ incoming = false } = {}) {
+/** A new engine Worker that fetched and compiled the engine ahead of boot (kite #624). */
+window.__prepare = async () => {
   const worker = new Worker(new URL("./engine-worker.js", location.href), { type: "module" });
+  await new Promise((resolve, reject) => {
+    worker.onmessage = ({ data: m }) => (m.type === "prepared" ? resolve() : m.type === "error" && reject(new Error(m.message)));
+    worker.postMessage({ type: "prepare", assets, memory: params.get("mem") ?? "512M",
+      ...(params.has("tb") ? { tbSize: Number(params.get("tb")) } : {}) });
+  });
+  return worker;
+};
+
+/** Starts an engine Worker; resolves with its channels once the rings are announced. */
+function startEngine({ incoming = false, worker = null } = {}) {
+  worker ??= new Worker(new URL("./engine-worker.js", location.href), { type: "module" });
   const fsWaiting = new Map();
   let fsId = 0;
   const engine = {
@@ -149,8 +161,8 @@ function startEngine({ incoming = false } = {}) {
       } else if (m.type === "ram") {
         engine.ramBlocks = m.ram;
         ramReady(m.ram);
-      } else if (m.type === "jit") {
-        engine.jit = m;
+      } else if (m.type === "stats" || m.type === "jit") {
+        engine.stats = m;
       } else if (m.type === "fs-result") {
         const w = fsWaiting.get(m.id);
         fsWaiting.delete(m.id);
@@ -176,6 +188,8 @@ function startEngine({ incoming = false } = {}) {
     assets,
     incoming,
     ...(params.has("jit") ? { jitThreshold: Number(params.get("jit")) } : {}),
+    ...(params.has("statsms") ? { statsIntervalMs: Number(params.get("statsms")) } : {}),
+    ...(params.has("tb") ? { tbSize: Number(params.get("tb")) } : {}),
   });
   return engine;
 }
@@ -342,10 +356,10 @@ window.__snapshot = async () => {
 };
 
 /** Replaces the current engine by one restored from `snap`. Resolves with timings. */
-window.__restore = async (snap) => {
+window.__restore = async (snap, { worker = null } = {}) => {
   const t = performance.now();
   window.__engine.worker.terminate();
-  const engine = startEngine({ incoming: true });
+  const engine = startEngine({ incoming: true, worker });
   const m = await engine.channels;
   const ramBlocks = await engine.ram;
   const tBoot = performance.now() - t;
@@ -366,15 +380,19 @@ window.__restore = async (snap) => {
   return { engineMs: Math.round(tBoot), fillMs: Math.round(tFill), totalMs: Math.round(performance.now() - t) };
 };
 
-/** JIT counters of the current engine (tcg/wasm32.c webpod_jit). */
-window.__jitStats = () => {
+/** Engine statistics of the current engine (src/include/qemu/webpod-stats.h, layout v2). */
+window.__stats = () => {
   const e = window.__engine;
   const c = window.__channels;
-  if (!e?.jit || !c) return null;
-  const v = new DataView(c.memory, e.jit.offset, 48);
+  if (!e?.stats || !c) return null;
+  const v = new DataView(c.memory, e.stats.offset, 104);
   const u64 = (o) => Number(v.getBigUint64(o, true));
   return {
-    threshold: v.getInt32(8, true), instantiateMs: Math.round(v.getFloat64(0, true)),
-    tciExecs: u64(16), wasmExecs: u64(24), instantiations: u64(32), rejects: u64(40),
+    threshold: v.getInt32(8, true), version: v.getUint32(12, true),
+    instantiateMs: Math.round(v.getFloat64(0, true)), tciExecs: u64(16), wasmExecs: u64(24),
+    instantiations: u64(32), rejects: u64(40), mainLoopIters: u64(48),
+    bqlWaitMs: Math.round(v.getFloat64(56, true)), bqlContended: u64(64), chardevTxFull: u64(72),
+    netTxFull: u64(80), blkRingFull: u64(88), p9RingFull: u64(96),
   };
 };
+window.__jitStats = window.__stats;

@@ -18,7 +18,7 @@ export interface EngineManifest {
   assets?: Record<string, string>;
   /** Build identity (QEMU-Wasm: commit, wasm sha256); part of memory snapshot bindings. */
   build?: Record<string, unknown>;
-  /** Guest kernel identity (QEMU-Wasm: bzImage / initramfs sha256); part of snapshot bindings. */
+  /** Guest kernel identity (QEMU-Wasm: vmlinux / initramfs sha256); part of snapshot bindings. */
   kernel?: Record<string, unknown>;
 }
 

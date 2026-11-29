@@ -44,7 +44,7 @@ sha = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()
 path = f"{out}/engine-manifest.json"
 m = json.load(open(path))
 m["build"] = {"commit": commit, "wasm": sha(f"{out}/{m['wasm']}")}
-m["kernel"] = {"bzImage": sha(f"{out}/guest/bzImage"), "initramfs": sha(f"{out}/guest/initramfs.cpio.gz")}
+m["kernel"] = {"vmlinux": sha(f"{out}/guest/vmlinux"), "initramfs": sha(f"{out}/guest/initramfs.cpio")}
 json.dump(m, open(path, "w"), indent=2)
 PY
 ls -l "$out"

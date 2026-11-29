@@ -14,15 +14,18 @@ mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
 
 log() { echo "webpod: $*"; }
-# Boot profiling: webpod: t=<uptime> <stage>
-stage() { echo "webpod: t=$(cut -d' ' -f1 /proc/uptime) $*"; }
+# Boot profiling: webpod: t=<uptime> <stage>; the host timeline records these lines. Shell
+# builtins only: every exec costs ~50 ms under TCG.
+stage() { read -r up _ </proc/uptime; echo "webpod: t=$up $*"; }
 stage initramfs
 
 # Finds a virtio-blk disk by serial (there is no udev, so no /dev/disk/by-id).
 disk_by_serial() {
   for b in /sys/block/vd*; do
     [ -r "$b/serial" ] || continue
-    [ "$(cat "$b/serial")" = "$1" ] && { echo "/dev/${b##*/}"; return 0; }
+    s=
+    read -r s <"$b/serial"
+    [ "$s" = "$1" ] && { echo "/dev/${b##*/}"; return 0; }
   done
   return 1
 }

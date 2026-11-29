@@ -63,7 +63,7 @@ if (process.argv.includes("--agent")) {
     process.exit(1);
   }
 }
-console.log("jit:", JSON.stringify(await page.evaluate(() => window.__jitStats?.())));
+console.log("stats:", JSON.stringify(await page.evaluate(() => window.__stats?.())));
 console.log("interactive OK after", ((Date.now() - t) / 1000).toFixed(1), "s of waiting");
 const run = async (cmd, marker, timeoutS = 120) => {
   await page.evaluate((c) => window.__term._core.coreService.triggerDataEvent(c + "\r", true), cmd);
@@ -116,7 +116,14 @@ if (process.argv.includes("--snapshot")) {
     return s.stats;
   });
   console.log("snapshot:", JSON.stringify(snap));
-  const restored = await page.evaluate(() => window.__restore(window.__snap));
+  // Restore into an engine Worker prepared ahead (compiled wasm, guest package fetched).
+  // With --prepare the restore uses an engine Worker prepared ahead (compiled, package fetched).
+  const restored = await page.evaluate(async (usePrepare) => {
+    const t = performance.now();
+    const worker = usePrepare ? await window.__prepare() : null;
+    const prepareMs = Math.round(performance.now() - t);
+    return { prepareMs, ...(await window.__restore(window.__snap, { worker })) };
+  }, process.argv.includes("--prepare"));
   console.log("restore:", JSON.stringify(restored));
   const ok2 = await run("cat /tmp/marker; echo restored=$((40+2))", "restored=42", 60);
   console.log("---- terminal ----\n" + (await screen()).split("\n").slice(-6).join("\n"));

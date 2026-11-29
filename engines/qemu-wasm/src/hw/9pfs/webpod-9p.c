@@ -33,6 +33,7 @@
 #include <emscripten.h>
 #include <emscripten/threading.h>
 
+#include "qemu/webpod-stats.h"
 #include "../../chardev/webpod-ring.h"
 
 #define TYPE_WEBPOD_9P "virtio-9p-webpod-device"
@@ -85,6 +86,7 @@ static bool wp9p_send(Webpod9p *s, VirtQueueElement *elem)
     tag = lduw_le_p(s->buf + 5);
     ret = wp_ring_push(&s->req, s->buf, len, &notify);
     if (ret == -1) {
+        WEBPOD_STAT_INC(p9_ring_full);
         return false;
     }
     if (ret < 0) {

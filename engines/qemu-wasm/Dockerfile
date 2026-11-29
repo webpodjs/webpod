@@ -1,12 +1,12 @@
 # syntax = docker/dockerfile:1.5
 #
 # Builds qemu-system-x86_64 for the browser (emscripten, TCG Wasm JIT, MTTCG) from ktock/qemu-wasm,
-# and packs it with the guest kernel/initramfs. Use ./build.sh, which wires the build contexts.
+# and packs it with the guest kernel/initramfs. Use./build.sh, which wires the build contexts.
 #
 # Build contexts:
-#   guest     directory with bzImage and initramfs.cpio.gz (from guest/Dockerfile)
-#   extra-ca  optional directory with *.crt files to trust during the build (TLS-intercepting
-#             proxies); empty by default
+# guest directory with bzImage and initramfs.cpio.gz (from guest/Dockerfile)
+# extra-ca optional directory with *.crt files to trust during the build (TLS-intercepting
+# proxies); empty by default
 #
 # The dependency stages are derived from ktock/qemu-wasm's Dockerfile (GPL-2.0).
 
@@ -47,14 +47,14 @@ FROM build-base AS zlib
 ARG ZLIB_VERSION
 RUN mkdir /zlib && curl -fLs https://zlib.net/fossils/zlib-$ZLIB_VERSION.tar.gz | tar xzC /zlib --strip-components=1
 WORKDIR /zlib
-RUN emconfigure ./configure --prefix=$TARGET --static && make -j"$(nproc)" install
+RUN emconfigure./configure --prefix=$TARGET --static && make -j"$(nproc)" install
 
 FROM build-base AS libffi
 ARG FFI_VERSION
 RUN git clone https://github.com/libffi/libffi /libffi && cd /libffi && git checkout $FFI_VERSION
 WORKDIR /libffi
 RUN autoreconf -fiv
-RUN emconfigure ./configure --host=$CHOST --prefix=$TARGET --enable-static --disable-shared \
+RUN emconfigure./configure --host=$CHOST --prefix=$TARGET --enable-static --disable-shared \
       --disable-dependency-tracking --disable-builddir --disable-multi-os-directory \
       --disable-raw-api --disable-structs --disable-docs
 RUN emmake make -j"$(nproc)" install SUBDIRS='include'
@@ -84,7 +84,7 @@ FROM build-base AS pixman
 ARG PIXMAN_VERSION
 RUN git clone https://gitlab.freedesktop.org/pixman/pixman /pixman && cd /pixman && git checkout pixman-$PIXMAN_VERSION
 WORKDIR /pixman
-RUN NOCONFIGURE=y ./autogen.sh && emconfigure ./configure --prefix=$TARGET && emmake make -j"$(nproc)" install
+RUN NOCONFIGURE=y./autogen.sh && emconfigure./configure --prefix=$TARGET && emmake make -j"$(nproc)" install
 RUN rm -f $TARGET/lib/libpixman-1.so*
 
 FROM build-base AS qemu
@@ -99,21 +99,32 @@ COPY patches/ /patches/
 COPY src/ /qemu/
 RUN cd /qemu && for p in /patches/*.patch; do git apply "$p"; done
 WORKDIR /build/qemu
-ENV QEMU_CFLAGS="-O3 -Wno-error=unused-command-line-argument -matomics -mbulk-memory -DNDEBUG -DG_DISABLE_ASSERT -D_GNU_SOURCE -sASYNCIFY=1 -pthread -sPROXY_TO_PTHREAD=1 -sFORCE_FILESYSTEM -sALLOW_TABLE_GROWTH -sTOTAL_MEMORY=2300MB -sWASM_BIGINT -sMALLOC=mimalloc -sEXPORT_ES6=1 -sASYNCIFY_IMPORTS=ffi_call_js"
+# webpod additions to the upstream flags (kept apart from QEMU_CFLAGS):
+# - webpod-pre.js: engine threads do not use Atomics.waitAsync (lost wake-ups in JavaScriptCore).
+# - asyncify-remove.json: no Asyncify instrumentation for guest code translation (x86 decoder,
+# TCG code generation), which is never on the stack when a coroutine (fiber) switches: smaller
+# functions that JSC can fully optimise. Execution-side code (cpu_exec, helpers, softmmu,
+# tcg_qemu_tb_exec) stays instrumented: MMIO from a vCPU can drain block devices and resume
+# coroutines on that thread.
+COPY webpod-pre.js asyncify-remove.json /build/
+ENV WEBPOD_CFLAGS=""
+ENV WEBPOD_LDFLAGS="--pre-js=/build/webpod-pre.js -sASYNCIFY_REMOVE=@/build/asyncify-remove.json"
+ENV QEMU_CFLAGS="-O3 -Wno-error=unused-command-line-argument -matomics -mbulk-memory -DNDEBUG -DG_DISABLE_ASSERT -D_GNU_SOURCE -sASYNCIFY=1 -pthread -sPROXY_TO_PTHREAD=1 -sFORCE_FILESYSTEM -sALLOW_TABLE_GROWTH -sINITIAL_MEMORY=128MB -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=4032MB -sWASM_BIGINT -sMALLOC=mimalloc -sEXPORT_ES6=1 -sASYNCIFY_IMPORTS=ffi_call_js"
 RUN emconfigure /qemu/configure --static --target-list=x86_64-softmmu --cpu=wasm32 --cross-prefix= \
       --without-default-features --enable-system --with-coroutine=fiber --enable-virtfs \
-      --extra-cflags="$QEMU_CFLAGS" --extra-cxxflags="$QEMU_CFLAGS" \
-      --extra-ldflags="-sEXPORTED_RUNTIME_METHODS=getTempRet0,setTempRet0,addFunction,removeFunction,FS,HEAPU8,ENV"
+      --extra-cflags="$QEMU_CFLAGS $WEBPOD_CFLAGS" --extra-cxxflags="$QEMU_CFLAGS $WEBPOD_CFLAGS" \
+      --extra-ldflags="-sEXPORTED_RUNTIME_METHODS=getTempRet0,setTempRet0,addFunction,removeFunction,FS,HEAPU8,ENV,callMain $WEBPOD_LDFLAGS"
 RUN emmake make -j"$(nproc)" qemu-system-x86_64
 RUN mkdir /out && cp qemu-system-x86_64 /out/qemu-system-x86_64.js && \
     cp qemu-system-x86_64.wasm qemu-system-x86_64.worker.js /out/ && \
     sed -i 's/qemu-system-x86_64\.worker\.js/qemu-system-x86_64.worker.js/' /out/qemu-system-x86_64.js && \
-    mkdir /pack && cp /qemu/pc-bios/bios-256k.bin /qemu/pc-bios/kvmvapic.bin /qemu/pc-bios/linuxboot_dma.bin /pack/
+    mkdir /pack && cp /qemu/pc-bios/bios-256k.bin /qemu/pc-bios/kvmvapic.bin /qemu/pc-bios/linuxboot_dma.bin /qemu/pc-bios/pvh.bin \
+      /qemu/pc-bios/qboot.rom /pack/
 
 FROM qemu AS pack
-COPY --from=guest bzImage initramfs.cpio.gz /pack/
+COPY --from=guest vmlinux initramfs.cpio /pack/
 RUN cd / && /emsdk/upstream/emscripten/tools/file_packager.py /out/webpod-guest.data --preload /pack --js-output=/out/webpod-guest-load.js && \
-    printf '{\n  "js": "qemu-system-x86_64.js",\n  "wasm": "qemu-system-x86_64.wasm",\n  "worker": "qemu-system-x86_64.worker.js",\n  "data": "webpod-guest.data",\n  "dataLoader": "webpod-guest-load.js",\n  "qemuArgs": "qemu-args.js"\n}\n' > /out/engine-manifest.json && \
+    printf '{\n "js": "qemu-system-x86_64.js",\n "wasm": "qemu-system-x86_64.wasm",\n "worker": "qemu-system-x86_64.worker.js",\n "data": "webpod-guest.data",\n "dataLoader": "webpod-guest-load.js",\n "qemuArgs": "qemu-args.js"\n}\n' > /out/engine-manifest.json && \
     ls -l /out
 
 FROM scratch

@@ -220,7 +220,10 @@
   function page(status: number, title: string, detail: string): Response {
     const esc = (s: string) => s.replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
     const html = `<!doctype html><meta charset="utf-8"><title>${esc(title)}</title><body style="font:15px system-ui;margin:2em"><h1>${esc(title)}</h1><p>${esc(detail)}</p>`;
-    return new Response(html, { status, headers: { "content-type": "text/html; charset=utf-8", "x-webpod-error": status === 503 ? "pod-not-running" : "guest" } });
+    const headers: Record<string, string> = { "content-type": "text/html; charset=utf-8", "x-webpod-error": status === 503 ? "pod-not-running" : "guest", "cross-origin-resource-policy": "same-origin" };
+    // Like guest responses: without it an isolated page blocks the error page instead of showing it.
+    if (coep !== "none") headers["cross-origin-embedder-policy"] = coep;
+    return new Response(html, { status, headers });
   }
 
   function rewriteLocation(value: string, base: string, port: string): string {
