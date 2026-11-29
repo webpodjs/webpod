@@ -5,6 +5,7 @@ import { type BlockAttachment, type BootEvent, type EngineWorker, type EngineExi
 import type { FsEphemeral, FsWorkerAttachment, NetPortSink, SnapshotInfo } from "./devices.js";
 import type { FsEvent } from "../types.js";
 import { WebPodError } from "../errors.js";
+import { hiddenNote, visibleDeadline, visibleTimeout } from "../timers.js";
 import { createWorkspaceFs } from "../fs/workspace.js";
 import type { NetworkOptions } from "../net/options.js";
 
@@ -53,7 +54,11 @@ export interface EngineOptions {
   createPumpWorker?: () => import("./channel.js").PumpWorker;
   /** Guest console output from the first byte, e.g. to show boot messages (pod.console still gets everything). */
   onConsole?: (bytes: Uint8Array) => void;
-  /** Milliseconds until the engine reports its channels. Default 60000. */
+  /**
+   * Milliseconds until the engine reports its channels. Default 60000. This and the other boot and
+   * command timeouts count visible time only: a hidden page pauses them (browsers throttle hidden
+   * pages, Safari freezes them), and their errors say when the page was hidden meanwhile.
+   */
   engineTimeoutMs?: number;
   /** Milliseconds from channels to the agent's hello (guest boot). Default 120000. */
   bootTimeoutMs?: number;
@@ -110,13 +115,18 @@ function binding(host: PodHost, config: PodConfig, cmdline: string): Record<stri
 }
 
 async function qmpUntil(host: PodHost, command: string, done: (r: { status?: string }) => boolean, timeoutMs = 30000): Promise<{ status?: string }> {
-  const until = Date.now() + timeoutMs;
-  for (;;) {
-    const r = await host.qmp!.execute<{ status?: string }>(command);
-    if (done(r)) return r;
-    if (r.status === "failed") throw new WebPodError("EIO", `${command}: ${JSON.stringify(r)}`);
-    if (Date.now() > until) throw new WebPodError("EIO", `${command} timed out (${r.status})`);
-    await new Promise((res) => setTimeout(res, 20));
+  let expired: string | undefined;
+  const cancel = visibleTimeout(timeoutMs, (hidden) => (expired = hiddenNote(hidden)));
+  try {
+    for (;;) {
+      const r = await host.qmp!.execute<{ status?: string }>(command);
+      if (done(r)) return r;
+      if (r.status === "failed") throw new WebPodError("EIO", `${command}: ${JSON.stringify(r)}`);
+      if (expired !== undefined) throw new WebPodError("EIO", `${command} timed out (${r.status})${expired}`);
+      await new Promise((res) => setTimeout(res, 20));
+    }
+  } finally {
+    cancel();
   }
 }
 
@@ -190,11 +200,8 @@ async function bootEngine(config: PodConfig, options: EngineOptions, fsAttachmen
   if (snapshot !== undefined) {
     try {
       if (!host.qmp || !fsAttachment) throw new WebPodError("UNSUPPORTED", "engine or FS Worker cannot restore memory snapshots");
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const blocks = await Promise.race([
-        host.ramReady,
-        new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new WebPodError("UNSUPPORTED", "engine did not announce guest RAM")), 30000))),
-      ]).finally(() => clearTimeout(timer));
+      const ramDeadline = visibleDeadline(30000, (note) => new WebPodError("UNSUPPORTED", `engine did not announce guest RAM${note}`));
+      const blocks = await Promise.race([host.ramReady, ramDeadline.promise]).finally(ramDeadline.cancel);
       if (blocks.length !== 1) throw new WebPodError("UNSUPPORTED", `cannot restore ${blocks.length} RAM blocks`);
       const [ram] = blocks;
       const restored = await fsAttachment.worker.request(
