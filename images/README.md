@@ -19,6 +19,10 @@ With `ENGINE`, each image also gets a boot snapshot for that engine build (`webp
 `docs/design/snapshot.md` section 4; needs `qemu-system-x86_64` 8.2 and node): a new pod of the
 image resumes it instead of booting Linux (`@webpod/vite-plugin` serves it with the image). It
 matches only that engine build and bootPod's default machine: make it again with each engine.
+`<name>/warmup` (node: `node -e 0`) is run in the guest before the snapshot, and the page cache it
+fills is kept: node's first start after a resume then takes 6 s instead of 11 (Chromium, it reads
+about 50 MB through the root disk otherwise), for 17 MB more snapshot RAM to download (26 MB
+packed instead of 9) and about 2.5 s more until the pod is ready.
 
 `webpod-build build` (`crates/webpod-build`) pulls the image, merges its layers (whiteouts,
 opaque directories, hard links), adds the webpod conventions and makes the EROFS root disk:

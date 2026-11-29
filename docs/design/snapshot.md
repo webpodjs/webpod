@@ -151,7 +151,8 @@ blocks migration while its export is mounted, can take it).
 Everything else (device order, `virtio-rng-pci`, ids, `-append`) is kept, so the PCI layout and
 the RAM block names match the wasm engine, and the firmware and option ROMs (migrated as RAM
 blocks) are the engine's own files. It then waits for "agent ready" (the agent's `Hello`), runs
-`sync` and `drop_caches` on the console, stops, saves the device/CPU state with
+`sync` and `drop_caches` on the console (or, with `--warmup CMD`, runs CMD and keeps the page
+cache it filled: `images/<name>/warmup`), stops, saves the device/CPU state with
 `x-ignore-shared`, copies the RAM file sparsely and checks the snapshot by resuming it once in a
 fresh native QEMU, where it also sends the agent a `Resume` and waits for its new `Hello`, as
 PodHost does. The agent's port stays connected from boot to save (and from start to check): the
