@@ -128,6 +128,8 @@ export interface PodHostOptions {
   bootTimeoutMs?: number;
   /** Start paused, waiting for an incoming migration (memory snapshot restore). */
   incoming?: boolean;
+  /** TCG translation buffer in MiB (QEMU-Wasm: committed whole, part of the engine's memory). Engine default when unset. */
+  tbSize?: number;
   /**
    * Where the console/agent/qmp rings are pumped: "worker" (default where Workers exist) keeps the
    * guest's I/O at full speed while the page is hidden (main-thread timers drop to ~1 Hz); "main"
@@ -373,6 +375,7 @@ export class PodHost {
       devices: specs,
       assets,
       ...(options.incoming ? { incoming: true } : {}),
+      ...(options.tbSize ? { tbSize: options.tbSize } : {}),
     });
     const deadline = visibleDeadline(options.bootTimeoutMs ?? 60000, (note) => new WebPodError("ENGINE_UNAVAILABLE", `engine did not report its channels${note}`));
     let ch: Extract<EngineMsg, { type: "channels" }>;

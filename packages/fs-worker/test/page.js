@@ -125,6 +125,15 @@ async function run() {
   c = (await exchange(r.dev(0), [blk(3, 1, 0, 512, new Uint8Array(512))])).map(completion);
   check("root is read-only", c[0].status === 1);
 
+  // The data disk takes quota for what is written, not its size (OPFS: one file per 4 MiB chunk;
+  // a sparse single file would count all 64 MiB once its end is written, as mkfs does).
+  const usage0 = (await navigator.storage.estimate()).usage;
+  c = (await exchange(r.dev(1), [blk(60, 1, (64 << 20) / 512 - 8, 4096, new Uint8Array(4096).fill(0xee)), blk(61, 4, 0, 0)])).map(completion);
+  const grown = (await navigator.storage.estimate()).usage - usage0;
+  check("writing the last block of the data disk costs little quota", c[0].status === 0 && grown < 16 << 20, { grown });
+  c = (await exchange(r.dev(1), [blk(62, 0, (64 << 20) / 512 - 8, 4096)])).map(completion);
+  check("last block reads back", c[0].status === 0 && c[0].data.every((b) => b === 0xee));
+
   // Indirect requests (docs/design/blk-indirect.md): 1 MiB written from three uneven pieces of
   // "guest RAM", read back into two others, larger than the ring could carry inline.
   check("volumes offer indirect requests", vol.devices[0].indirect === true && vol.devices[1].indirect === true, vol.devices);

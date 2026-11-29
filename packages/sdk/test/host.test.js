@@ -52,7 +52,7 @@ test("Pod.boot({ engine }) boots the mock engine and talks to the agent", { skip
   const logs = [];
   const pod = await Pod.boot({ memory: "256MiB", engine: engine({ cmdline: "quiet", onLog: (l, t) => logs.push(t) }) });
   try {
-    assert.match(logs.find((l) => l.startsWith("mock engine:")), /console:console0,agent:agent0,qmp:qmp0 memory=256M cpus=1 cmdline=console=hvc0 quiet/);
+    assert.match(logs.find((l) => l.startsWith("mock engine:")), /console:console0,agent:agent0,qmp:qmp0 memory=256M cpus=1 tbSize=256 cmdline=console=hvc0 quiet/);
     const events = pod.backend.timeline.map((e) => e.event);
     // Console lines are recorded only while waiting for the agent: under load they may race it.
     for (const e of ["manifest", "worker", "channels", "attached", "agent hello"]) {

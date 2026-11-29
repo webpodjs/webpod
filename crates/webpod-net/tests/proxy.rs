@@ -347,18 +347,54 @@ fn raw_tcp_denied_by_default_and_relayed_when_routed() {
 fn slow_first_bytes_are_still_sniffed_when_raw_tcp_is_denied() {
     // An emulated guest can take seconds between connect and its first bytes (a TLS client
     // generating its key share): with raw TCP denied the stack keeps waiting instead of
-    // resetting, and only gives up after sniff_timeout_denied_ms.
+    // resetting, and only gives up after sniff_wait_ms.
     let mut h = Harness::new(Router::default());
     let ip = h.stack.dns.resolve("slow.example.com");
     let s = h.connect(ip, 80);
-    h.run(600); // 3 s of silence
-    assert!(h.tcp(s).may_send(), "still open after 3 s");
+    h.run(2000); // 10 s of silence
+    assert!(h.tcp(s).may_send(), "still open after 10 s");
     h.send(s, b"GET / HTTP/1.1\r\nHost: slow.example.com\r\n\r\n");
     h.run_until(|h| !h.egress.starts().is_empty());
 
     let silent = h.connect(ip, 80);
-    h.run(2100); // 10.5 s
+    h.run(12_100); // 60.5 s
     assert_eq!(h.tcp(silent).state(), tcp::State::Closed);
+}
+
+#[test]
+fn tls_ports_wait_for_the_client_even_with_a_relay() {
+    // A relay could carry the connection raw, but on TLS ports the client speaks first: wait
+    // for the ClientHello rather than tunnel a slow client past interception.
+    let router = Router {
+        default_tcp: Route::Relay("edge".into()),
+        ..Router::default()
+    };
+    let mut h = Harness::new(router);
+    h.egress.streams_supported = true;
+    let ip = h.stack.dns.resolve("api.example.com");
+    let s = h.connect(ip, 443);
+    h.run(1000); // 5 s
+    assert!(h.egress.events.is_empty(), "{:?}", h.egress.events);
+    assert!(h.tcp(s).may_send());
+    // Elsewhere a silent connection goes to the relay after sniff_timeout_ms.
+    let other = h.connect(ip, 7000);
+    h.run(500); // 2.5 s
+    assert!(
+        h.egress
+            .events
+            .iter()
+            .any(|e| matches!(e, Ev::Open(_, _, t) if t.port == 7000))
+    );
+    assert!(h.tcp(other).may_send());
+}
+
+#[test]
+fn server_first_ports_without_a_route_are_reset_at_once() {
+    let mut h = Harness::new(Router::default());
+    let ip = h.stack.dns.resolve("mail.example.com");
+    let s = h.connect(ip, 25);
+    h.run(40); // 200 ms
+    assert_eq!(h.tcp(s).state(), tcp::State::Closed);
 }
 
 #[test]

@@ -11,6 +11,7 @@ mod idb_blob_store;
 mod js;
 mod lock;
 mod opfs;
+mod opfs_chunked;
 mod storage;
 mod volume;
 mod workspace;
@@ -22,6 +23,7 @@ pub use idb::IdbBlockDevice;
 pub use idb_blob_store::IdbBlobStore;
 pub use lock::VolumeLock;
 pub use opfs::{OpfsBlockDevice, probe_opfs_sync};
+pub use opfs_chunked::{DATA_CHUNK, OpfsChunkedDevice};
 pub use storage::{persist, persisted, storage_estimate};
 pub use volume::{
     AnyChunkCache, CHUNK_CACHE_DIR, DataBackend, DataDevice, OnConflict, PodVolumes, VolumeSpec,

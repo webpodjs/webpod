@@ -1250,23 +1250,29 @@ fn release_flow(
 }
 
 /// Ports of protocols where the server speaks first (FTP, SMTP, POP3, IMAP, MySQL, VNC): there
-/// is nothing to sniff, so they go to their TCP route at once.
+/// is nothing to sniff, so they go to their TCP route at once (reset when it is denied).
 const SERVER_FIRST_PORTS: &[u16] = &[21, 25, 110, 143, 587, 3306, 5900];
 
-/// How long a new connection may stay silent before it is classified as raw TCP. Client-first
-/// protocols under emulation can take seconds to send their first bytes (a TLS ClientHello
-/// waits for key generation), so when raw TCP to the target is denied anyway there is no reason
-/// to give up early.
+/// Ports where the client always speaks first with a TLS ClientHello.
+const TLS_PORTS: &[u16] = &[443, 465, 853, 993, 995, 8443];
+
+/// How long a new connection may stay silent before it is classified as raw TCP. Emulated
+/// clients can take seconds to send their first bytes (a TLS ClientHello waits for key
+/// generation, more so on slow phones or with several pods running), so wherever the client is
+/// known to speak first, or raw TCP to the target is denied anyway, the stack waits for the first
+/// byte (up to `sniff_wait_ms`) instead of resetting. Only connections that a relay could carry
+/// as raw TCP give up after `sniff_timeout_ms` (server-first protocols on unlisted ports).
 fn sniff_limit(flow: &Flow, config: &NetConfig, router: &Router) -> Duration {
+    let port = flow.target.port;
     let tcp = if flow.unknown_fake_ip {
         Route::Deny
     } else {
         router.route(&flow.target, Protocol::Tcp)
     };
-    let ms = if tcp == Route::Deny || tcp.is_http_level() {
-        config.sniff_timeout_denied_ms
-    } else if SERVER_FIRST_PORTS.contains(&flow.target.port) {
+    let ms = if SERVER_FIRST_PORTS.contains(&port) {
         0
+    } else if TLS_PORTS.contains(&port) || tcp == Route::Deny || tcp.is_http_level() {
+        config.sniff_wait_ms
     } else {
         config.sniff_timeout_ms
     };
