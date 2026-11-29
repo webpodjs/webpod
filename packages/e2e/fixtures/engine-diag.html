@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>WebPod engine boot diagnostics</title>
+  <style>body { margin: 0; font: 12px ui-monospace, Menlo, monospace; } iframe { width: 100vw; height: 70vh; border: 0; } pre { max-height: 28vh; overflow: auto; margin: 0; }</style>
+</head>
+<body>
+  <!--
+    Boots the QEMU-Wasm demo (engines/qemu-wasm/demo) in a same-origin iframe and samples it
+    every ?interval ms (default 5000) until the shell is up or ?limit s (default 240) pass:
+    demo state (window.__webpod), status text, QMP query-status and "info jit", new {type:log}
+    lines and the console tail. The cumulative result is POSTed to /__report?id=<?report> after
+    every sample, so a hung or killed page still leaves data (needed on iOS).
+      /engine-diag.html?q=agent%3D1%26disk%3D64M%26qmp%3D1%26smp%3D1&report=<id>
+    Serve the demo, engine dist and abi/ via WEBPOD_E2E_ROOTS. Result: window.__engineDiag.
+  -->
+  <pre id="out">starting…</pre>
+  <iframe id="frame"></iframe>
+  <script type="module">
+    const q = new URLSearchParams(location.search);
+    const demo = q.get('demo') ?? '/index.html';
+    const query = q.get('q') ?? 'agent=1&disk=64M&qmp=1&smp=1';
+    const interval = Number(q.get('interval') ?? 5000);
+    const limitMs = Number(q.get('limit') ?? 240) * 1000;
+    const reportId = q.get('report');
+    const frame = document.getElementById('frame');
+    const out = document.getElementById('out');
+    const t0 = performance.now();
+    const result = (window.__engineDiag = { userAgent: navigator.userAgent, query, samples: [], visibility: [], done: false });
+    // Safari throttles hidden and fully occluded windows; record it, because it confounds boot times.
+    const visEvent = (type) => result.visibility.push({ tMs: Math.round(performance.now() - t0), type, state: document.visibilityState, focus: document.hasFocus() });
+    document.addEventListener('visibilitychange', () => visEvent('visibilitychange'));
+    addEventListener('focus', () => visEvent('focus'));
+    addEventListener('blur', () => visEvent('blur'));
+    visEvent('start');
+    let lastTick = performance.now();
+
+    // Heartbeats: a 100 ms main-thread timer and a 100 ms timer in a dedicated Worker. Gaps over
+    // 1 s are recorded with their start time, which separates "main thread blocked" from "the whole
+    // process starved of CPU".
+    const hb = (result.heartbeat = { mainMaxGapMs: 0, mainGaps: [], workerMaxGapMs: 0, workerGaps: [], workerLastMs: null });
+    let hbLast = performance.now();
+    (function beat() {
+      const n = performance.now();
+      const gap = n - hbLast;
+      if (gap > hb.mainMaxGapMs) hb.mainMaxGapMs = Math.round(gap);
+      if (gap > 1000 && hb.mainGaps.length < 100) hb.mainGaps.push({ atMs: Math.round(hbLast - t0), gapMs: Math.round(gap) });
+      hbLast = n;
+      setTimeout(beat, 100);
+    })();
+    const hbWorker = new Worker(URL.createObjectURL(new Blob([`
+      let last = performance.now(), max = 0; const gaps = [];
+      setInterval(() => { const n = performance.now(), g = n - last; if (g > max) max = g; if (g > 1000 && gaps.length < 100) gaps.push({ at: last, gap: g }); last = n; postMessage({ max, gaps, now: n }); }, 100);`], { type: 'text/javascript' })));
+    hbWorker.onmessage = (e) => {
+      const d = e.data;
+      hb.workerMaxGapMs = Math.round(d.max);
+      hb.workerGaps = d.gaps.map((g) => ({ atMs: Math.round(g.at - (performance.timeOrigin ? 0 : 0) - t0), gapMs: Math.round(g.gap) }));
+      hb.workerLastMs = Math.round(d.now - t0);
+    };
+    let logSeen = 0;
+
+    const withTimeout = (p, ms) => Promise.race([p, new Promise((r) => setTimeout(() => r({ timeout: ms }), ms))]);
+
+    async function qmp(w, cmd) {
+      if (typeof w.__qmp !== 'function') return null;
+      try {
+        return await withTimeout(w.__qmp(cmd), 2000);
+      } catch (e) {
+        return { error: String(e) };
+      }
+    }
+
+    function consoleTail(w, n = 6) {
+      const buf = w.__term?.buffer?.active;
+      if (!buf) return null;
+      const lines = [];
+      for (let i = Math.max(0, buf.length - 40); i < buf.length; i++) {
+        const s = buf.getLine(i)?.translateToString(true);
+        if (s) lines.push(s);
+      }
+      return lines.slice(-n);
+    }
+
+    function parseJit(text) {
+      if (typeof text !== 'string') return null;
+      const num = (re) => {
+        const m = text.match(re);
+        return m ? Number(m[1].replace(/,/g, '')) : null;
+      };
+      return { tbCount: num(/TB count\s+(\d+)/i), genCodeBytes: num(/gen code size\s+(\d+)/i), flushes: num(/TB flush count\s+(\d+)/i), raw: text.slice(0, 1200) };
+    }
+
+    async function post() {
+      if (!reportId) return;
+      await fetch('/__report?id=' + encodeURIComponent(reportId), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(result) }).catch(() => {});
+    }
+
+    async function sample() {
+      const w = frame.contentWindow;
+      const nowMs = performance.now();
+      const s = { tMs: Math.round(nowMs - t0), tickGapMs: Math.round(nowMs - lastTick), visibility: document.visibilityState, focus: document.hasFocus() };
+      lastTick = nowMs;
+      try {
+        const st = w.__webpod;
+        if (st) {
+          const { log, ...rest } = st;
+          s.state = rest;
+          const logs = Array.isArray(log) ? log : [];
+          s.newLogs = logs.slice(logSeen, logSeen + 50);
+          logSeen = logs.length;
+          s.logCount = logs.length;
+        }
+        s.status = w.document?.getElementById('status')?.textContent ?? null;
+        const status = await qmp(w, { execute: 'query-status' });
+        s.qmpStatus = status?.status ?? status;
+        const jit = await qmp(w, { execute: 'human-monitor-command', arguments: { 'command-line': 'info jit' } });
+        s.jit = typeof jit === 'string' ? parseJit(jit) : jit;
+        s.console = consoleTail(w);
+      } catch (e) {
+        s.error = String(e);
+      }
+      result.samples.push(s);
+      out.textContent = JSON.stringify(result.samples.slice(-3).map(({ newLogs, ...x }) => x), null, 1);
+      return s;
+    }
+
+    frame.src = demo + '?' + query;
+    const timer = setInterval(async () => {
+      const s = await sample();
+      const st = s.state ?? {};
+      const finished = st.shellMs != null || st.error || performance.now() - t0 > limitMs;
+      if (finished) {
+        clearInterval(timer);
+        result.done = true;
+        result.outcome = st.shellMs != null ? 'shell' : st.error ? 'error' : 'timeout';
+        result.final = st;
+      }
+      await post();
+    }, interval);
+  </script>
+</body>
+</html>
