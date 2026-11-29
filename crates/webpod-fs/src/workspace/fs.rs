@@ -12,6 +12,11 @@ const NAME_MAX: usize = 255;
 const PATH_MAX: usize = 4095;
 const XATTR_VALUE_MAX: usize = 64 * 1024;
 const SYMLOOP_MAX: usize = 40;
+/// Files up to this size keep their contents inline in the metadata log, saving an OPFS file
+/// per small file (creating and opening one costs 3-11 ms in browsers).
+const INLINE_MAX: u64 = 4096;
+/// Total inline bytes kept in memory; beyond it, files go to the content store.
+const INLINE_BUDGET: u64 = 64 << 20;
 
 /// Options for [`Workspace::open`].
 pub struct WorkspaceOptions {
@@ -105,6 +110,7 @@ pub struct Workspace<C, L> {
     dirty: BTreeSet<Ino>,
     events: Vec<Event>,
     opts: WorkspaceOptions,
+    pub(crate) inline_bytes: u64,
 }
 
 fn valid_name(name: &[u8]) -> R<()> {
@@ -164,12 +170,21 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             log.append(&orphans.iter().map(|&i| Op::Del(i)).collect::<Vec<_>>())
                 .await?;
         }
-        // Content objects without a file inode (deleted before the crash, Del logged first).
+        // Content objects without a file inode (deleted before the crash, Del logged first) or
+        // belonging to an inline file (spilled but not yet logged when the crash happened).
         for ino in content.list().await? {
-            if !nodes.get(&ino).is_some_and(|n| n.attr.kind == Kind::File) {
+            if !nodes
+                .get(&ino)
+                .is_some_and(|n| n.attr.kind == Kind::File && n.inline.is_none())
+            {
                 content.remove(ino).await?;
             }
         }
+        let inline_bytes = nodes
+            .values()
+            .filter_map(|n| n.inline.as_ref())
+            .map(|d| d.len() as u64)
+            .sum();
         log.flush().await?;
         let next_ino = nodes.keys().max().copied().unwrap_or(ROOT_INO) + 1;
         Ok(Self {
@@ -180,6 +195,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             dirty: BTreeSet::new(),
             events: Vec::new(),
             opts,
+            inline_bytes,
         })
     }
 
@@ -304,10 +320,14 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         let n = self.node_mut(ino)?;
         n.pins = n.pins.saturating_sub(1);
         if n.pins == 0 && n.attr.nlink == 0 {
+            let inline = n.inline.as_ref().map(|d| d.len() as u64);
             self.nodes.remove(&ino);
             self.dirty.remove(&ino);
             self.log.append(&[Op::Del(ino)]).await?;
-            self.content.remove(ino).await?;
+            match inline {
+                Some(len) => self.inline_bytes -= len,
+                None => self.content.remove(ino).await?,
+            }
         }
         Ok(())
     }
@@ -401,6 +421,9 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         n.name = name.to_vec();
         n.target = target.to_vec();
         n.attr.size = target.len() as u64;
+        if kind == Kind::File && self.inline_bytes < INLINE_BUDGET {
+            n.inline = Some(Vec::new());
+        }
         self.nodes.insert(ino, n);
         let d = self.node_mut(dir)?;
         d.entries.insert(name.to_vec(), ino);
@@ -477,7 +500,8 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         }
         if n.attr.nlink == 0 {
             if n.pins == 0 || n.attr.kind == Kind::Dir {
-                let file = n.attr.kind == Kind::File;
+                let file = n.attr.kind == Kind::File && n.inline.is_none();
+                self.inline_bytes -= n.inline.as_ref().map_or(0, |d| d.len() as u64);
                 self.nodes.remove(&ino);
                 self.dirty.remove(&ino);
                 return (vec![Op::Del(ino)], file);
@@ -650,11 +674,20 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
                 Kind::Dir => return Err(Errno::EISDIR),
                 _ => return Err(Errno::EINVAL),
             }
-            // Shrink, or clear any stale tail before growing (zeros must read back).
-            self.content.truncate(ino, size.min(old_size)).await?;
+            let inline = self.nodes[&ino].inline.is_some();
+            if inline
+                && (size > INLINE_MAX
+                    || self.inline_bytes + size.saturating_sub(old_size) > INLINE_BUDGET)
+            {
+                self.spill(ino).await?;
+            }
+            if self.nodes[&ino].inline.is_none() {
+                // Shrink, or clear any stale tail before growing (zeros must read back).
+                self.content.truncate(ino, size.min(old_size)).await?;
+            }
         }
         let now = self.now();
-        let n = self.node_mut(ino)?;
+        let n = self.nodes.get_mut(&ino).ok_or(Errno::ENOENT)?;
         let a = &mut n.attr;
         if let Some(p) = set.perm {
             a.perm = p & 0o7777;
@@ -670,7 +703,13 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
                 a.mtime = now;
             }
             a.size = size;
+            if let Some(d) = n.inline.as_mut() {
+                let old = d.len() as u64;
+                d.resize(size as usize, 0);
+                self.inline_bytes = self.inline_bytes + size - old;
+            }
         }
+        let a = &mut n.attr;
         let pick = |t: TimeSet| match t {
             TimeSet::Now => now,
             TimeSet::At(t) => t,
@@ -720,6 +759,10 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             return Ok(0);
         }
         let n = ((a.size - offset) as usize).min(buf.len());
+        if let Some(d) = &self.nodes[&ino].inline {
+            buf[..n].copy_from_slice(&d[offset as usize..offset as usize + n]);
+            return Ok(n);
+        }
         let got = self.content.read(ino, offset, &mut buf[..n]).await?.min(n);
         buf[got..n].fill(0);
         Ok(n)
@@ -734,6 +777,27 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             _ => return Err(Errno::EINVAL),
         }
         let end = offset.checked_add(data.len() as u64).ok_or(Errno::EFBIG)?;
+        if self.nodes[&ino].inline.is_some() {
+            let growth = end.saturating_sub(a.size);
+            if end <= INLINE_MAX && self.inline_bytes + growth <= INLINE_BUDGET {
+                let now = self.now();
+                let n = self.node_mut(ino)?;
+                let d = n.inline.as_mut().expect("inline");
+                if (d.len() as u64) < end {
+                    d.resize(end as usize, 0);
+                }
+                d[offset as usize..end as usize].copy_from_slice(data);
+                n.attr.size = d.len() as u64;
+                n.attr.mtime = now;
+                n.attr.ctime = now;
+                self.inline_bytes += growth;
+                self.dirty.insert(ino);
+                let path = self.primary_path(ino);
+                self.event(EventKind::Modify, path);
+                return Ok(data.len());
+            }
+            self.spill(ino).await?;
+        }
         if offset > a.size {
             // The gap must read as zeros even if the object holds stale bytes there.
             self.content.truncate(ino, a.size).await?;
@@ -750,11 +814,26 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         Ok(data.len())
     }
 
+    /// Moves an inline file's contents to the content store. The node is logged as
+    /// non-inline at the next sync; a crash before that keeps the inline version and the
+    /// object is collected on open.
+    async fn spill(&mut self, ino: Ino) -> R<()> {
+        let data = self.node_mut(ino)?.inline.take().unwrap_or_default();
+        self.inline_bytes -= data.len() as u64;
+        if !data.is_empty() {
+            self.content.write(ino, 0, &data).await?;
+        }
+        self.dirty.insert(ino);
+        Ok(())
+    }
+
     /// Makes `ino`'s data and attributes durable.
     pub async fn fsync(&mut self, ino: Ino) -> R<()> {
         self.node(ino)?;
         if self.dirty.remove(&ino) {
-            self.content.flush(ino).await?;
+            if self.nodes[&ino].inline.is_none() {
+                self.content.flush(ino).await?;
+            }
             let op = self.put(ino);
             self.log.append(&[op]).await?;
         }
@@ -766,7 +845,9 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
     pub async fn sync(&mut self) -> R<()> {
         let dirty: Vec<Ino> = std::mem::take(&mut self.dirty).into_iter().collect();
         for &ino in &dirty {
-            self.content.flush(ino).await?;
+            if self.nodes.get(&ino).is_some_and(|n| n.inline.is_none()) {
+                self.content.flush(ino).await?;
+            }
         }
         let ops: Vec<Op> = dirty
             .iter()
@@ -988,6 +1069,7 @@ fn new_node(ino: Ino, kind: Kind, perm: u32, uid: u32, gid: u32, now: Timespec) 
         entries: BTreeMap::new(),
         parent: 0,
         name: Vec::new(),
+        inline: None,
         pins: 0,
     }
 }

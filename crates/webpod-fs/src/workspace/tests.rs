@@ -464,3 +464,122 @@ fn statfs_and_special_files() {
     assert_eq!(s.files, 3);
     assert!(s.blocks_free <= s.blocks);
 }
+
+#[test]
+fn small_files_stay_inline_and_persist() {
+    let mut ws = fresh();
+    let f = mkfile(&mut ws, ROOT_INO, "small", b"tiny contents");
+    let g = mkfile(&mut ws, ROOT_INO, "empty", b"");
+    block_on(ws.sync()).unwrap();
+    assert!(
+        ws.content_mut().objects.is_empty(),
+        "no content objects for small files"
+    );
+    let mut ws = reopen(ws, true);
+    assert_eq!(read_all(&mut ws, f), b"tiny contents");
+    assert_eq!(read_all(&mut ws, g), b"");
+    // Partial reads and sparse writes inside the inline limit.
+    block_on(ws.write(g, 10, b"x")).unwrap();
+    assert_eq!(read_all(&mut ws, g), b"\0\0\0\0\0\0\0\0\0\0x");
+    let mut buf = [0u8; 4];
+    assert_eq!(block_on(ws.read(f, 5, &mut buf)), Ok(4));
+    assert_eq!(&buf, b"cont");
+    assert!(ws.content_mut().objects.is_empty());
+}
+
+#[test]
+fn growing_past_the_limit_spills_to_the_content_store() {
+    let mut ws = fresh();
+    let f = mkfile(&mut ws, ROOT_INO, "grow", &[1u8; 4000]);
+    block_on(ws.write(f, 4000, &[2u8; 200])).unwrap(); // 4200 bytes: spills
+    assert_eq!(ws.content_mut().objects.get(&f).map(Vec::len), Some(4200));
+    let data = read_all(&mut ws, f);
+    assert!(data[..4000].iter().all(|&b| b == 1) && data[4000..].iter().all(|&b| b == 2));
+    block_on(ws.sync()).unwrap();
+    let mut ws = reopen(ws, true);
+    assert_eq!(read_all(&mut ws, f), data);
+    // Truncating a spilled file does not bring it back inline (it stays in the store).
+    block_on(ws.setattr(
+        f,
+        SetAttr {
+            size: Some(10),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    assert_eq!(read_all(&mut ws, f), [1u8; 10]);
+}
+
+#[test]
+fn crash_between_spill_and_sync_keeps_the_inline_version() {
+    let mut ws = fresh();
+    let f = mkfile(&mut ws, ROOT_INO, "f", b"small");
+    block_on(ws.fsync(f)).unwrap();
+    block_on(ws.write(f, 0, &[7u8; 8192])).unwrap(); // spilled, not synced
+    assert!(ws.content_mut().objects.contains_key(&f));
+    let mut ws = reopen(ws, true);
+    assert_eq!(read_all(&mut ws, f), b"small");
+    assert!(
+        ws.content_mut().objects.is_empty(),
+        "the stray object was collected"
+    );
+}
+
+#[test]
+fn setattr_resizes_inline_files_and_spills_when_too_large() {
+    let mut ws = fresh();
+    let f = mkfile(&mut ws, ROOT_INO, "f", b"hello world");
+    block_on(ws.setattr(
+        f,
+        SetAttr {
+            size: Some(5),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    assert_eq!(read_all(&mut ws, f), b"hello");
+    block_on(ws.setattr(
+        f,
+        SetAttr {
+            size: Some(8),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    assert_eq!(read_all(&mut ws, f), b"hello\0\0\0");
+    assert!(ws.content_mut().objects.is_empty());
+    block_on(ws.setattr(
+        f,
+        SetAttr {
+            size: Some(1 << 20),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    let data = read_all(&mut ws, f);
+    assert_eq!((data.len(), &data[..8]), (1 << 20, &b"hello\0\0\0"[..]));
+    assert!(data[8..].iter().all(|&b| b == 0));
+    let mut ws = reopen(ws, false);
+    assert_eq!(read_all(&mut ws, f).len(), 1 << 20);
+}
+
+#[test]
+fn deleting_inline_files_frees_the_budget() {
+    let mut ws = fresh();
+    for i in 0..100 {
+        mkfile(&mut ws, ROOT_INO, &format!("f{i}"), &[1u8; 4096]);
+    }
+    assert_eq!(ws.inline_bytes, 100 * 4096);
+    for i in 0..50 {
+        block_on(ws.unlink(ROOT_INO, format!("f{i}").as_bytes(), false)).unwrap();
+    }
+    let f = ws.resolve(b"/workspace/f60", true).unwrap();
+    ws.pin(f).unwrap();
+    block_on(ws.unlink(ROOT_INO, b"f60", false)).unwrap();
+    assert_eq!(read_all(&mut ws, f), [1u8; 4096]); // open, unlinked, still inline
+    block_on(ws.unpin(f)).unwrap();
+    assert_eq!(ws.inline_bytes, 49 * 4096);
+    block_on(ws.sync()).unwrap(); // inline contents are logged on sync
+    let ws = reopen(ws, true);
+    assert_eq!(ws.inline_bytes, 49 * 4096);
+}

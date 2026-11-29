@@ -46,8 +46,10 @@ OPFS tree would make `mv dir`, `ln` and `chmod` slow or impossible. Proposed ins
   may be lost, as on ext4 without `fsync`). Deletion logs `Del` before removing content;
   content objects without an inode and inodes left unlinked-but-open are garbage-collected on
   open.
-- **Content**: one OPFS file per regular-file inode, `webpod-ws/<pod>/blobs/<inode>`, with an LRU
-  of open sync handles. Rename and hardlink are metadata-only. Phase 2, if measurements
+- **Content**: files up to 4 KiB keep their bytes inline in the inode (logged with it, 64 MiB
+  budget); larger ones get one OPFS file per inode, `webpod-ws/<pod>/blobs/<inode>`, with an LRU
+  of open sync handles. Inline cut 500 x 1 KiB create+write / read from 3.0 / 0.9 ms to
+  1.1 / 0.013 ms each on Chromium and from 11.0 / 5.7 ms to 0.96 / 0.12 ms on Firefox. Rename and hardlink are metadata-only. Phase 2, if measurements
   show per-file OPFS creation dominating `npm install`: pack files under 64 KiB into a log-structured
   pack file.
 - **Semantics** come from `mapped-xattr`-style metadata kept by us, so `chmod`, `chown`, `ln -s`,
