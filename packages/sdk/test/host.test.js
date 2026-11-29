@@ -54,7 +54,8 @@ test("Pod.boot({ engine }) boots the mock engine and talks to the agent", { skip
   try {
     assert.match(logs[0], /console:console0,agent:agent0 memory=256M cpus=1 cmdline=console=hvc0 quiet/);
     const events = pod.backend.timeline.map((e) => e.event);
-    for (const e of ["manifest", "worker", "channels", "started", "attached", "console: first output", "console: webpod: init ready after 0.01s", "agent hello"]) {
+    // Console lines are recorded only while waiting for the agent: under load they may race it.
+    for (const e of ["manifest", "worker", "channels", "started", "attached", "agent hello"]) {
       assert.ok(events.includes(e), `${e} missing from ${JSON.stringify(events)}`);
     }
     assert.ok(pod.backend.timeline.every((e, i, a) => i === 0 || e.at >= a[i - 1].at || e.event.startsWith("console")));

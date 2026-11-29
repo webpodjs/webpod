@@ -1,16 +1,24 @@
 // webpod engine Worker for QEMU-Wasm. Implements the host <-> engine protocol (docs/host-engine.md):
 //
-//   host -> engine  { type: "boot", memory, cpus, kernelCmdline?, devices: [...], assets: {...} }
+//   host -> engine  { type: "boot", memory, cpus, kernelCmdline?, devices: [...], assets: {...},
+//                     incoming?: true }   (start paused, waiting for migrate-incoming over QMP)
 //                   { type: "stop" }
+//                   { type: "fs", id, op: "read" | "write" | "unlink", path, data? }
+//                     (emscripten FS of the engine, e.g. migration state files)
 //   engine -> host  { type: "channels", memory: SharedArrayBuffer, devices: [{ slot, class, id,
-//                     toEngine, fromEngine, capacity }], skipped: [slot...] }
+//                     toEngine, fromEngine, capacity }], skipped: [slot...],
+//                     ram: [{ id, offset, size }] }   (guest RAM, in place in `memory`)
+//                   { type: "fs-result", id, data?, error? }
 //                   { type: "started" } | { type: "exit", code } | { type: "error", message }
+//                   { type: "log", level: "info" | "warn", text }   (QEMU stdout/stderr; worker
+//                   consoles are not visible to the page in every browser)
 //
 // Rings live in QEMU's own wasm memory: each "webpod" chardev (chardev/char-webpod.c) and block
 // device (block/webpod.c) allocates its pair on open and announces it through
 // Module.onWebpodChannel. Classes: console (virtconsole), agent (virtserialport), blk
 // (virtio-blk-pci, serial from the device, request format in docs/abi.md "Block requests"), net
-// (virtio-net-pci on a webpod netdev, net/webpod.c; one Ethernet frame per message). The host attaches to them
+// (virtio-net-pci on a webpod netdev, net/webpod.c; one Ethernet frame per message), qmp (QEMU
+// Machine Protocol, JSON lines, on a webpod chardev). The host attaches to them
 // at the given byte offsets. Run this file as a module Worker:
 //   new Worker(new URL("engine-worker.js", import.meta.url), { type: "module" })
 
@@ -28,11 +36,13 @@ self.onmessage = (e) => {
     });
   } else if (m?.type === "stop") {
     stop();
+  } else if (m?.type === "fs") {
+    fsOp(m);
   }
 };
 
 const DEFAULT_CMDLINE = "console=hvc0 rdinit=/init loglevel=4 mitigations=off";
-const CHARDEV_CLASSES = new Set(["console", "agent"]);
+const CHARDEV_CLASSES = new Set(["console", "agent", "qmp"]);
 const BLK_RING = 1 << 20;
 const NET_RING = 1 << 20;
 
@@ -42,6 +52,10 @@ export function buildArgs(m) {
   const args = [
     "-display", "none", "-vga", "none", "-serial", "none", "-monitor", "none", "-parallel", "none",
     "-nodefaults", "-no-user-config",
+    // Guest RAM is a shared anonymous block the host can read and fill in place; with the
+    // x-ignore-shared migration capability snapshots carry device state only (system/webpod-ram.c).
+    "-object", `memory-backend-ram,id=webpod.ram,size=${m.memory ?? "512M"},share=on`,
+    "-machine", "pc,memory-backend=webpod.ram",
     "-m", String(m.memory ?? "512M"),
     "-smp", String(cpus),
     "-accel", cpus > 1 ? "tcg,tb-size=500,thread=multi" : "tcg,tb-size=500",
@@ -51,6 +65,7 @@ export function buildArgs(m) {
     "-kernel", "/pack/bzImage", "-initrd", "/pack/initramfs.cpio.gz",
     "-append", [DEFAULT_CMDLINE, m.kernelCmdline].filter(Boolean).join(" "),
   ];
+  if (m.incoming) args.push("-incoming", "defer");
   const chardevs = new Map();
   const skipped = [];
   let serialBus = false;
@@ -76,13 +91,16 @@ export function buildArgs(m) {
     if (d.class === "net") {
       if (d.vnet_hdr) throw new Error(`net device ${d.id}: vnet_hdr is not supported in ABI v1`);
       const id = `wp${d.slot}`;
+      const mtu = d.mtu ?? 65520;
+      if (!Number.isInteger(mtu) || mtu < 576 || mtu > 65520) throw new Error(`bad mtu ${mtu}`);
       const mac = d.mac ?? `52:54:00:12:34:${(0x56 + d.slot).toString(16).padStart(2, "0").slice(-2)}`;
       if (!/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(mac)) throw new Error(`bad mac ${mac}`);
       chardevs.set(id, d);
       args.push(
         "-netdev", `webpod,id=n${id},channel=${id},ring-size=${d.capacity ?? NET_RING}`,
         // romfile= : no PXE option ROM (not packaged, not needed).
-        "-device", `virtio-net-pci,netdev=n${id},mac=${mac},romfile=`,
+        // host_mtu: the guest uses large frames (fewer frames per byte through TCG and the rings).
+        "-device", `virtio-net-pci,netdev=n${id},mac=${mac},host_mtu=${mtu},romfile=`,
       );
       continue;
     }
@@ -90,7 +108,7 @@ export function buildArgs(m) {
       skipped.push(d.slot);
       continue;
     }
-    if (!serialBus) {
+    if (!serialBus && d.class !== "qmp") {
       args.push("-device", "virtio-serial-pci");
       serialBus = true;
     }
@@ -99,6 +117,9 @@ export function buildArgs(m) {
     args.push("-chardev", `webpod,id=${id},size=${d.capacity ?? 65536}`);
     if (d.class === "console") {
       args.push("-device", `virtconsole,chardev=${id}`);
+    } else if (d.class === "qmp") {
+      // QEMU Machine Protocol on the ring pair: lifecycle (stop/cont/quit), status, snapshots.
+      args.push("-mon", `chardev=${id},mode=control`);
     } else {
       const name = d.name ?? "org.webpod.agent";
       if (!/^[A-Za-z0-9._-]+$/.test(name)) throw new Error(`bad port name ${name}`);
@@ -115,16 +136,17 @@ async function boot(m) {
     if (!assets[k]) throw new Error(`missing asset ${k}`);
   }
   const announced = new Map();
+  const ram = [];
   let channelsSent = false;
   const maybeSendChannels = () => {
-    if (channelsSent || announced.size < chardevs.size || !module?.HEAPU8) return;
+    if (channelsSent || announced.size < chardevs.size || ram.length === 0 || !module?.HEAPU8) return;
     channelsSent = true;
     const devices = [...chardevs].map(([id, d]) => {
       const info = announced.get(id);
       return { slot: d.slot, class: d.class, id: d.id, toEngine: info.rx, fromEngine: info.tx,
         capacity: info.capacity };
     });
-    post({ type: "channels", memory: module.HEAPU8.buffer, devices, skipped });
+    post({ type: "channels", memory: module.HEAPU8.buffer, devices, skipped, ram });
   };
 
   module = {
@@ -136,8 +158,14 @@ async function boot(m) {
       if (path.endsWith(".data")) return assets.data;
       return new URL(path, assets.js).href;
     },
-    print: (s) => console.log("[qemu]", s),
-    printErr: (s) => console.warn("[qemu]", s),
+    print: (s) => {
+      console.log("[qemu]", s);
+      post({ type: "log", level: "info", text: String(s) });
+    },
+    printErr: (s) => {
+      console.warn("[qemu]", s);
+      post({ type: "log", level: "warn", text: String(s) });
+    },
     onExit: (code) => {
       state = "exited";
       post({ type: "exit", code });
@@ -147,7 +175,10 @@ async function boot(m) {
       post({ type: "error", message: `qemu aborted: ${what}` });
     },
     onWebpodChannel: (info) => {
-      if (chardevs.has(info.id)) {
+      if (info.kind === "ram") {
+        ram.push({ id: info.id, offset: info.offset, size: info.size });
+        maybeSendChannels();
+      } else if (chardevs.has(info.id)) {
         announced.set(info.id, info);
         maybeSendChannels();
       }
@@ -163,6 +194,28 @@ async function boot(m) {
   if (state === "booting") {
     state = "running";
     post({ type: "started" });
+  }
+}
+
+function fsOp(m) {
+  try {
+    const fs = module?.FS;
+    if (!fs) throw new Error("engine not started");
+    if (!/^\/[A-Za-z0-9._/-]+$/.test(m.path) || m.path.includes("..")) throw new Error("bad path");
+    if (m.op === "read") {
+      const data = fs.readFile(m.path);
+      post({ type: "fs-result", id: m.id, data }, [data.buffer]);
+    } else if (m.op === "write") {
+      fs.writeFile(m.path, new Uint8Array(m.data));
+      post({ type: "fs-result", id: m.id });
+    } else if (m.op === "unlink") {
+      fs.unlink(m.path);
+      post({ type: "fs-result", id: m.id });
+    } else {
+      throw new Error(`bad fs op ${m.op}`);
+    }
+  } catch (err) {
+    post({ type: "fs-result", id: m.id, error: String(err?.message ?? err) });
   }
 }
 
