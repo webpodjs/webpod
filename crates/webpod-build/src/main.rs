@@ -25,12 +25,14 @@ const USAGE: &str = "usage:
       Merge boot traces (FS Worker \"trace\" replies: {manifest, chunks}) recorded against
       this image into its prefetch list (default <image>.prefetch.json): chunks in the
       order they were first needed by any trace.
-  webpod-build snapshot <image dir> --engine DIR [--qemu PATH] [--ram MIB] [--cpus N]
-                        [--data MIB] [--cmdline STR] [--timeout SECS]
-      Boot snapshot (booted, agent ready) of a built image with native QEMU >= 8.2:
+  webpod-build snapshot <image dir> --engine DIR [--qemu PATH] [--node PATH] [--ram MIB]
+                        [--cpus N] [--data MIB] [--cmdline STR] [--timeout SECS]
+      Boot snapshot (booted, agent ready) of a built image for the browser engine in DIR
+      (its dist: engine-manifest.json, engine-worker.js, packaged guest files), made with
+      native QEMU 8.2 on the engine's own command line (buildArgs, run with node):
       writes <image dir>/boot/ (ram.img, data.img, devstate.bin, their manifests,
-      boot.json with the binding header) after resuming it once as a check. DIR holds
-      the engine's bzImage and initramfs.cpio.gz. Default cmdline adds init_on_free=1.
+      boot.json with the binding header) after resuming it once as a check. --cmdline
+      is appended to the engine's kernel command line (default init_on_free=1).
   webpod-build manifest <image> [--chunk-size BYTES] [-o OUT]
       Write the chunk manifest of a block image (default chunk size 262144,
       default output <image>.wpim) and print download statistics.";
@@ -117,10 +119,11 @@ fn snapshot_cmd(args: &[String]) -> Result<(), String> {
         image: Default::default(),
         engine: Default::default(),
         qemu: "qemu-system-x86_64".into(),
+        node: "node".into(),
         ram_mib: 512,
         cpus: 1,
         data_mib: 1024,
-        cmdline: "console=hvc0 quiet init_on_free=1".into(),
+        cmdline: "init_on_free=1".into(),
         chunk_size: 256 * 1024,
         timeout: std::time::Duration::from_secs(300),
     };
@@ -133,6 +136,7 @@ fn snapshot_cmd(args: &[String]) -> Result<(), String> {
         match a.as_str() {
             "--engine" => engine = Some(val()?),
             "--qemu" => o.qemu = val()?,
+            "--node" => o.node = val()?,
             "--ram" => o.ram_mib = num(val()?)?,
             "--cpus" => o.cpus = num(val()?)? as u32,
             "--data" => o.data_mib = num(val()?)?,
