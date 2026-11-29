@@ -362,6 +362,8 @@ class MemoryProcess implements BackendProcess {
 
 export interface MemoryBackendOptions {
   env?: Record<string, string>;
+  /** Inbound networking sink (for example a simulated net Worker in tests). */
+  net?: import("../net/protocol.js").NetPortSink;
 }
 
 export interface MemoryBackend extends PodBackend {
@@ -379,6 +381,7 @@ export function createMemoryBackend(options: MemoryBackendOptions = {}): MemoryB
   let disposed = false;
   return {
     fs,
+    net: options.net,
     get disposed() {
       return disposed;
     },

@@ -1,0 +1,195 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { test } from "node:test";
+import vm from "node:vm";
+import { Pod, WebPodError } from "../dist/index.js";
+import { createMemoryBackend } from "../dist/testing/index.js";
+
+// A simulated net Worker speaking the InboundBridge port protocol, with a few guest services.
+function mockNet() {
+  const seen = [];
+  const sink = {
+    openPort(port) {
+      let req = null;
+      let body = [];
+      let tcp = null;
+      const reply = (m, t) => {
+        port.postMessage(m, t ?? []);
+        if (["end", "error", "reset", "closed"].includes(m.t)) setTimeout(() => port.close(), 50);
+      };
+      const data = (s) => {
+        const b = new TextEncoder().encode(s);
+        reply({ t: "data", chunk: b.buffer }, [b.buffer]);
+      };
+      port.onmessage = ({ data: m }) => {
+        if (m.t === "http") {
+          req = m;
+          body = [];
+        } else if (m.t === "body") body.push(new Uint8Array(m.chunk));
+        else if (m.t === "end" && req) {
+          seen.push({ ...req, body: Buffer.concat(body).toString() });
+          if (req.port === 1) return reply({ t: "error", message: "connection refused or reset (is the guest listening on this port?)" });
+          if (req.target === "/missing") {
+            reply({ t: "head", status: 404, statusText: "Not Found", headers: [["content-type", "text/plain"]] });
+            data("nope");
+            return reply({ t: "end" });
+          }
+          if (req.target.startsWith("/echo")) {
+            reply({ t: "head", status: 201, statusText: "Created", headers: [["content-type", "application/json"], ["x-a", "1"], ["set-cookie", "s=1"], ["connection", "close"]] });
+            data(JSON.stringify({ method: req.method, target: req.target, body: Buffer.concat(body).toString() }));
+            return reply({ t: "end" });
+          }
+          if (req.target === "/redirect") {
+            reply({ t: "head", status: 302, statusText: "Found", headers: [["location", "http://localhost:8000/next?a=1"]] });
+            return reply({ t: "end" });
+          }
+          reply({ t: "head", status: 200, statusText: "OK", headers: [["content-type", "text/html"]] });
+          data("<h1>hello</h1>");
+          setTimeout(() => {
+            data("<p>later</p>");
+            reply({ t: "end" });
+          }, 20);
+        } else if (m.t === "connect") {
+          if (m.port === 9) return reply({ t: "reset" });
+          tcp = m.port;
+          reply({ t: "connected" });
+        } else if (m.t === "data" && tcp) {
+          const s = new TextDecoder().decode(m.chunk);
+          data(s.toUpperCase());
+        } else if (m.t === "close" && tcp) {
+          reply({ t: "closed" });
+        } else if (m.t === "ack") {
+          seen.push({ ack: m.bytes });
+        }
+      };
+      port.start();
+    },
+  };
+  return { sink, seen };
+}
+
+const boot = (net) => Pod.boot({ backend: createMemoryBackend({ net }) });
+
+test("pod.fetch reaches guest services: methods, bodies, statuses, streaming (NET-501)", async () => {
+  const { sink, seen } = mockNet();
+  const pod = await boot(sink);
+  const r = await pod.fetch("http://localhost:8000/echo?x=1", { method: "POST", body: JSON.stringify({ a: 1 }), headers: { "content-type": "application/json" } });
+  assert.equal(r.status, 201);
+  assert.equal(r.headers.get("x-a"), "1");
+  assert.equal(r.headers.get("set-cookie"), null);
+  assert.deepEqual(await r.json(), { method: "POST", target: "/echo?x=1", body: '{"a":1}' });
+  assert.equal(seen[0].port, 8000);
+  assert.equal(seen[0].bodyLength, 7);
+  assert.ok(seen[0].headers.some(([n, v]) => n === "content-type" && v === "application/json"));
+
+  const missing = await pod.fetch("http://127.0.0.1:8000/missing");
+  assert.equal(missing.status, 404);
+  assert.equal(await missing.text(), "nope");
+
+  const streamed = await pod.fetch("http://localhost:8000/");
+  assert.equal(streamed.status, 200);
+  assert.equal(await streamed.text(), "<h1>hello</h1><p>later</p>");
+
+  await assert.rejects(pod.fetch("http://localhost:1/"), (e) => e instanceof WebPodError && e.code === "ECONNREFUSED");
+  await assert.rejects(pod.fetch("https://example.com/"), (e) => e.code === "EINVAL");
+});
+
+test("pod.net.connect: duplex stream, refused port (NET-504)", async () => {
+  const { sink } = mockNet();
+  const pod = await boot(sink);
+  const sock = await pod.net.connect(7);
+  const w = sock.writable.getWriter();
+  await w.write(new TextEncoder().encode("ping"));
+  const r = sock.readable.getReader();
+  const { value } = await r.read();
+  assert.equal(new TextDecoder().decode(value), "PING");
+  await w.close();
+  assert.equal((await r.read()).done, true);
+  await assert.rejects(pod.net.connect(9), (e) => e.code === "ECONNREFUSED");
+});
+
+test("no net backend: UNSUPPORTED", async () => {
+  const pod = await Pod.boot({ backend: createMemoryBackend() });
+  await assert.rejects(pod.fetch("http://localhost:1/"), (e) => e.code === "UNSUPPORTED");
+});
+
+// ---- preview service worker, run in a fake ServiceWorkerGlobalScope ----
+
+async function loadWorker({ owners = [] } = {}) {
+  const listeners = {};
+  const clients = new Map(owners.map((c) => [c.id, c]));
+  const self = {
+    location: { href: "https://app.test/preview-serviceworker.js?coep=credentialless", origin: "https://app.test" },
+    registration: { scope: "https://app.test/" },
+    clients: { get: async (id) => clients.get(id), matchAll: async () => [...clients.values()], claim: async () => {} },
+    skipWaiting: async () => {},
+    addEventListener: (type, fn) => (listeners[type] = fn),
+  };
+  const ctx = vm.createContext({ self, URL, Response, Headers, Request, ReadableStream, MessageChannel, setTimeout, clearTimeout, TextEncoder, Promise, Map, Set, Uint8Array });
+  vm.runInContext(await readFile(new URL("../dist/preview-serviceworker.js", import.meta.url), "utf8"), ctx);
+  const fetchEvent = (url, init = {}, extra = {}) => {
+    let result;
+    const ev = { request: new Request(url, init), clientId: "", resultingClientId: "", respondWith: (p) => (result = Promise.resolve(p)), ...extra };
+    listeners.fetch(ev);
+    return result;
+  };
+  return { listeners, fetchEvent, self };
+}
+
+function ownerClient(id, sink, podId) {
+  return {
+    id,
+    postMessage(msg, ports) {
+      if (msg.type === "webpod-open-port" && msg.podId === podId) sink.openPort(ports[0]);
+      if (msg.type === "webpod-ping") ports[0].postMessage({ owner: msg.podId === podId });
+    },
+  };
+}
+
+test("preview worker serves guest ports with rewrites and COEP (NET-500/502)", async () => {
+  const { sink, seen } = mockNet();
+  const owner = ownerClient("c1", sink, "pod1");
+  const { listeners, fetchEvent } = await loadWorker({ owners: [owner] });
+  listeners.message({ data: { type: "webpod-register", podId: "pod1" }, source: owner });
+
+  const r = await fetchEvent("https://app.test/__webpod/pod1/8000/?q=1", { headers: { accept: "text/html" } }, { resultingClientId: "doc1" });
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get("cross-origin-embedder-policy"), "credentialless");
+  assert.equal(await r.text(), "<h1>hello</h1><p>later</p>");
+  const req = seen.at(-1);
+  assert.equal(req.target, "/?q=1");
+  assert.ok(req.headers.some(([n, v]) => n === "accept-encoding" && v === "identity"));
+
+  // Absolute-path subresource from the preview document: routed by client id.
+  const sub = await fetchEvent("https://app.test/echo/app.js", {}, { clientId: "doc1" });
+  assert.equal(sub.status, 201);
+  assert.equal(seen.at(-1).target, "/echo/app.js");
+  // ... or by Referer when the worker forgot the client.
+  const byRef = await fetchEvent("https://app.test/echo/x.css", { referrer: "https://app.test/__webpod/pod1/8000/page" }, { clientId: "unknown" });
+  assert.equal(byRef.status, 201);
+
+  // Location pointing at the guest is rewritten under the prefix.
+  const red = await fetchEvent("https://app.test/__webpod/pod1/8000/redirect");
+  assert.equal(red.status, 302);
+  assert.equal(red.headers.get("location"), "/__webpod/pod1/8000/next?a=1");
+
+  // Unrelated requests are left to the network.
+  assert.equal(fetchEvent("https://app.test/index.html"), undefined);
+  assert.equal(fetchEvent("https://cdn.test/lib.js"), undefined);
+});
+
+test("preview worker: pod not running gives 503, guest errors 502 (NET-507)", async () => {
+  const { fetchEvent } = await loadWorker();
+  const r = await fetchEvent("https://app.test/__webpod/gone/8000/");
+  assert.equal(r.status, 503);
+  assert.equal(r.headers.get("x-webpod-error"), "pod-not-running");
+  assert.match(await r.text(), /not running/i);
+
+  const { sink } = mockNet();
+  const owner = ownerClient("c2", sink, "pod2");
+  const w = await loadWorker({ owners: [owner] });
+  // Not registered: found by ping after a worker restart.
+  const bad = await w.fetchEvent("https://app.test/__webpod/pod2/1/");
+  assert.equal(bad.status, 502);
+  assert.match(await bad.text(), /listening/);
+});

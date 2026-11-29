@@ -1,3 +1,4 @@
+import type { NetPortSink } from "../net/protocol.js";
 import { WebPodError } from "../errors.js";
 import type { BlockAttachment, DeviceRings, NetAttachment, ShareAttachment } from "./controller.js";
 
@@ -93,9 +94,7 @@ export class DeviceWorker {
   }
 }
 
-export interface NetPortSink {
-  openPort(port: MessagePort): void;
-}
+export type { NetPortSink };
 
 export type NetWorkerAttachment = NetAttachment & NetPortSink & { readonly worker: DeviceWorker };
 

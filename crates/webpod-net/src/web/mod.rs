@@ -22,6 +22,10 @@
 //!   blocked anyway), except localhost.
 //! - Failures are mapped to [`EgressError`] (the stack turns them into 502 + X-Webpod-Error).
 
+mod inbound;
+
+pub use inbound::InboundBridge;
+
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
