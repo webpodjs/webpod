@@ -10,7 +10,8 @@
 // window.__restore(snapshot) exercise the snapshot route of docs/design/snapshot.md), fs=1 (with
 // root=URL: serve the root disk, a data disk and the shared /workspace (9p) from the real FS Worker,
 // packages/fs-worker, mounted at ./fs-worker/), jit=N (JIT threshold, 2147483647 = TCI only;
-// window.__stats() reads the engine counters), statsms=N (engine posts a stats sample every N ms).
+// window.__stats() reads the engine counters), statsms=N (engine posts a stats sample every N ms),
+// tb=N (TCG buffer in MiB, boot.tbSize).
 import "https://unpkg.com/xterm@5.3.0/lib/xterm.js";
 import { RingConsumer, RingProducer, waitForMessage } from "./abi/index.js";
 import { MemoryDisk, serveBlock } from "./blk-mem.js";
@@ -126,7 +127,8 @@ window.__prepare = async () => {
   const worker = new Worker(new URL("./engine-worker.js", location.href), { type: "module" });
   await new Promise((resolve, reject) => {
     worker.onmessage = ({ data: m }) => (m.type === "prepared" ? resolve() : m.type === "error" && reject(new Error(m.message)));
-    worker.postMessage({ type: "prepare", assets });
+    worker.postMessage({ type: "prepare", assets, memory: params.get("mem") ?? "512M",
+      ...(params.has("tb") ? { tbSize: Number(params.get("tb")) } : {}) });
   });
   return worker;
 };
@@ -187,6 +189,7 @@ function startEngine({ incoming = false, worker = null } = {}) {
     incoming,
     ...(params.has("jit") ? { jitThreshold: Number(params.get("jit")) } : {}),
     ...(params.has("statsms") ? { statsIntervalMs: Number(params.get("statsms")) } : {}),
+    ...(params.has("tb") ? { tbSize: Number(params.get("tb")) } : {}),
   });
   return engine;
 }
