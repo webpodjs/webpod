@@ -1,5 +1,6 @@
 //! CLI: OCI image -> webpod image (chunked EROFS, kernel, boot snapshot, manifest).
 
+mod binding;
 mod build;
 mod flatten;
 mod oci;
@@ -32,7 +33,8 @@ const USAGE: &str = "usage:
       native QEMU 8.2 on the engine's own command line (buildArgs, run with node):
       writes <image dir>/boot/ (ram.img, data.img, devstate.bin, their manifests,
       boot.json with the binding header) after resuming it once as a check. --cmdline
-      is appended to the engine's kernel command line (default init_on_free=1).
+      is appended to the engine's kernel command line (default init_on_free=1). Defaults
+      (--ram 1024, --data 2048) are bootPod's, so its pods match the snapshot's binding.
   webpod-build manifest <image> [--chunk-size BYTES] [-o OUT]
       Write the chunk manifest of a block image (default chunk size 262144,
       default output <image>.wpim) and print download statistics.
@@ -125,9 +127,10 @@ fn snapshot_cmd(args: &[String]) -> Result<(), String> {
         engine: Default::default(),
         qemu: "qemu-system-x86_64".into(),
         node: "node".into(),
-        ram_mib: 512,
+        // bootPod's defaults (@webpod/vite-plugin): a pod booted with them matches the snapshot.
+        ram_mib: 1024,
         cpus: 1,
-        data_mib: 1024,
+        data_mib: 2048,
         cmdline: "init_on_free=1".into(),
         chunk_size: 256 * 1024,
         timeout: std::time::Duration::from_secs(300),
