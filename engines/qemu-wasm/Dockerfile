@@ -108,12 +108,23 @@ WORKDIR /build/qemu
 # coroutines on that thread.
 COPY webpod-pre.js asyncify-remove.json /build/
 ENV WEBPOD_CFLAGS=""
-ENV WEBPOD_LDFLAGS="--pre-js=/build/webpod-pre.js -sASYNCIFY_REMOVE=@/build/asyncify-remove.json"
-ENV QEMU_CFLAGS="-O3 -Wno-error=unused-command-line-argument -matomics -mbulk-memory -DNDEBUG -DG_DISABLE_ASSERT -D_GNU_SOURCE -sASYNCIFY=1 -pthread -sPROXY_TO_PTHREAD=1 -sFORCE_FILESYSTEM -sALLOW_TABLE_GROWTH -sINITIAL_MEMORY=128MB -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=4032MB -sWASM_BIGINT -sMALLOC=mimalloc -sEXPORT_ES6=1 -sASYNCIFY_IMPORTS=ffi_call_js"
-RUN emconfigure /qemu/configure --static --target-list=x86_64-softmmu --cpu=wasm32 --cross-prefix= \
+ENV WEBPOD_LDFLAGS="--pre-js=/build/webpod-pre.js"
+ENV QEMU_CFLAGS="-O3 -Wno-error=unused-command-line-argument -matomics -mbulk-memory -DNDEBUG -DG_DISABLE_ASSERT -D_GNU_SOURCE -pthread -sPROXY_TO_PTHREAD=1 -sFORCE_FILESYSTEM -sALLOW_TABLE_GROWTH -sINITIAL_MEMORY=128MB -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=4032MB -sWASM_BIGINT -sMALLOC=mimalloc -sEXPORT_ES6=1"
+# Coroutines: fiber (emscripten fibers on Asyncify, default) or threads ( prototype: one pthread
+# per coroutine, src/util/coroutine-fiber.c; no Asyncify at all, wasm exception handling for
+# setjmp/longjmp).
+ARG ENGINE_COROUTINES=fiber
+RUN if [ "$ENGINE_COROUTINES" = threads ]; then \
+      co_cflags="-sSUPPORT_LONGJMP=wasm -DWEBPOD_COROUTINE_THREADS -DWEBPOD_NO_ASYNCIFY"; co_ldflags=""; \
+      export CFLAGS="$(echo "$CFLAGS" | sed 's/-sASYNCIFY=1//')" CXXFLAGS="$(echo "$CXXFLAGS" | sed 's/-sASYNCIFY=1//')"; \
+    else \
+      co_cflags="-sASYNCIFY=1 -sASYNCIFY_IMPORTS=ffi_call_js"; \
+      co_ldflags="-sASYNCIFY_REMOVE=@/build/asyncify-remove.json"; \
+    fi && \
+    emconfigure /qemu/configure --static --target-list=x86_64-softmmu --cpu=wasm32 --cross-prefix= \
       --without-default-features --enable-system --with-coroutine=fiber --enable-virtfs \
-      --extra-cflags="$QEMU_CFLAGS $WEBPOD_CFLAGS" --extra-cxxflags="$QEMU_CFLAGS $WEBPOD_CFLAGS" \
-      --extra-ldflags="-sEXPORTED_RUNTIME_METHODS=getTempRet0,setTempRet0,addFunction,removeFunction,FS,HEAPU8,ENV,callMain $WEBPOD_LDFLAGS"
+      --extra-cflags="$QEMU_CFLAGS $co_cflags $WEBPOD_CFLAGS" --extra-cxxflags="$QEMU_CFLAGS $co_cflags $WEBPOD_CFLAGS" \
+      --extra-ldflags="-sEXPORTED_RUNTIME_METHODS=getTempRet0,setTempRet0,addFunction,removeFunction,FS,HEAPU8,ENV,callMain $WEBPOD_LDFLAGS $co_ldflags"
 RUN emmake make -j"$(nproc)" qemu-system-x86_64
 RUN mkdir /out && cp qemu-system-x86_64 /out/qemu-system-x86_64.js && \
     cp qemu-system-x86_64.wasm qemu-system-x86_64.worker.js /out/ && \
