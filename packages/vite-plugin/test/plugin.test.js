@@ -1,0 +1,136 @@
+// The plugin against a real Vite dev server and build (node --test, after npm run build).
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { after, before, describe, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { build, createServer } from "vite";
+import webpod, { parseRange } from "../dist/index.js";
+
+// Inside the repo, so the app resolves @webpod/sdk from the workspace.
+const dir = fileURLToPath(new URL(`./.fixture-${process.pid}/`, import.meta.url));
+const image = Buffer.alloc(65536);
+for (let i = 0; i < image.length; i++) image[i] = (i * 31) & 0xff;
+
+function fixture() {
+  mkdirSync(join(dir, "app"), { recursive: true });
+  writeFileSync(join(dir, "app/index.html"), '<!doctype html><script type="module" src="/main.js"></script>');
+  writeFileSync(join(dir, "app/main.js"), 'import { bootPod, urls } from "virtual:webpod";\nwindow.boot = bootPod;\nconsole.log(urls);\n');
+  for (const [d, files] of Object.entries({
+    engine: { "engine-manifest.json": '{"js":"q.js"}', "q.wasm": "\0asm" },
+    fsw: { "worker.js": "// fs" },
+    netw: { "worker.js": "// net" },
+    "img/base": { "root.erofs": image, "root.erofs.wpim": "WPIM" },
+  })) {
+    mkdirSync(join(dir, d), { recursive: true });
+    for (const [f, c] of Object.entries(files)) writeFileSync(join(dir, d, f), c);
+  }
+}
+
+const plugin = (extra = {}) =>
+  webpod({ engine: join(dir, "engine"), fsWorker: join(dir, "fsw"), netWorker: join(dir, "netw"), images: { base: join(dir, "img/base") }, ...extra });
+
+describe("dev server", () => {
+  let server;
+  let url;
+  before(async () => {
+    fixture();
+    server = await createServer({ configFile: false, root: join(dir, "app"), logLevel: "silent", plugins: [plugin()], server: { host: "127.0.0.1", port: 0 } });
+    await server.listen();
+    url = server.resolvedUrls.local[0];
+  });
+  after(async () => {
+    await server?.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("pages are cross-origin isolated", async () => {
+    const r = await fetch(url);
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get("cross-origin-opener-policy"), "same-origin");
+    assert.equal(r.headers.get("cross-origin-embedder-policy"), "require-corp");
+  });
+
+  test("assets: types and isolation headers", async () => {
+    const m = await fetch(url + "webpod/engine/engine-manifest.json");
+    assert.equal(m.status, 200);
+    assert.equal(m.headers.get("content-type"), "application/json");
+    assert.equal(m.headers.get("cross-origin-embedder-policy"), "require-corp");
+    assert.equal(m.headers.get("cross-origin-resource-policy"), "same-origin");
+    assert.deepEqual(await m.json(), { js: "q.js" });
+    assert.equal((await fetch(url + "webpod/engine/q.wasm")).headers.get("content-type"), "application/wasm");
+    assert.equal(await (await fetch(url + "webpod/fs-worker/worker.js")).text(), "// fs");
+    assert.equal(await (await fetch(url + "webpod/net-worker/worker.js")).text(), "// net");
+    const sw = await fetch(url + "webpod-sw.js");
+    assert.equal(sw.headers.get("content-type"), "text/javascript");
+    assert.match(await sw.text(), /webpod/);
+  });
+
+  test("images: Range requests", async () => {
+    const f = url + "webpod/images/base/root.erofs";
+    let r = await fetch(f, { headers: { range: "bytes=100-199" } });
+    assert.equal(r.status, 206);
+    assert.equal(r.headers.get("content-range"), "bytes 100-199/65536");
+    assert.deepEqual(Buffer.from(await r.arrayBuffer()), image.subarray(100, 200));
+    r = await fetch(f, { headers: { range: "bytes=-16" } });
+    assert.deepEqual(Buffer.from(await r.arrayBuffer()), image.subarray(65520));
+    r = await fetch(f, { headers: { range: "bytes=70000-" } });
+    assert.equal(r.status, 416);
+    r = await fetch(f, { method: "HEAD" });
+    assert.equal(r.headers.get("content-length"), "65536");
+    assert.equal(r.headers.get("accept-ranges"), "bytes");
+    r = await fetch(f);
+    assert.deepEqual(Buffer.from(await r.arrayBuffer()), image);
+  });
+
+  test("nothing outside the mounts", async () => {
+    assert.equal((await fetch(url + "webpod/engine/%2e%2e%2f%2e%2e%2fapp%2fmain.js")).status, 404);
+    assert.equal((await fetch(url + "webpod/images/other/root.erofs")).status, 404);
+    assert.equal((await fetch(url + "webpod/engine/missing.js")).status, 404);
+  });
+
+  test("virtual:webpod", async () => {
+    const r = await fetch(url + "@id/__x00__virtual:webpod");
+    assert.equal(r.status, 200);
+    const js = await r.text();
+    assert.match(js, /export async function bootPod/);
+    assert.match(js, /"\/webpod\/"/);
+    assert.match(js, /images\/base\/root\.erofs\.wpim/);
+    assert.match(js, /net-worker\/worker\.js/);
+    assert.match(js, /"\/webpod-sw\.js\?coep=require-corp"/);
+    assert.match(js, /scope: "\/"/);
+  });
+});
+
+describe("build", () => {
+  before(fixture);
+  after(() => rmSync(dir, { recursive: true, force: true }));
+
+  test("copies the assets under the base", async () => {
+    const outDir = join(dir, "out");
+    await build({ configFile: false, root: join(dir, "app"), base: "/app/", logLevel: "silent", plugins: [plugin()], build: { outDir, emptyOutDir: true } });
+    for (const f of ["engine/engine-manifest.json", "engine/q.wasm", "fs-worker/worker.js", "net-worker/worker.js", "images/base/root.erofs", "images/base/root.erofs.wpim"]) {
+      assert.ok(existsSync(join(outDir, "webpod", f)), f);
+    }
+    assert.ok(existsSync(join(outDir, "webpod-sw.js")));
+    const js = readFileSync(join(outDir, "index.html"), "utf8");
+    assert.match(js, /\/app\/assets\//);
+  });
+
+  test("images can stay out of the build", async () => {
+    const outDir = join(dir, "out2");
+    await build({ configFile: false, root: join(dir, "app"), logLevel: "silent", plugins: [plugin({ copy: { images: false }, netWorker: false })], build: { outDir, emptyOutDir: true } });
+    assert.ok(existsSync(join(outDir, "webpod/engine/engine-manifest.json")));
+    assert.ok(!existsSync(join(outDir, "webpod/images")));
+    assert.ok(!existsSync(join(outDir, "webpod/net-worker")));
+  });
+});
+
+test("parseRange", () => {
+  assert.deepEqual(parseRange("bytes=0-9", 100), [0, 9]);
+  assert.deepEqual(parseRange("bytes=90-", 100), [90, 99]);
+  assert.deepEqual(parseRange("bytes=95-200", 100), [95, 99]);
+  assert.deepEqual(parseRange("bytes=-10", 100), [90, 99]);
+  assert.equal(parseRange(undefined, 100), null);
+  for (const bad of ["bytes=100-", "bytes=5-2", "bytes=-0", "bytes=-", "bytes=0-1,4-5", "items=0-1"]) assert.equal(parseRange(bad, 100), "bad", bad);
+});
