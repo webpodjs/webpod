@@ -4,10 +4,10 @@
 // frames for the guest (toEngine ring). Page connections (previews, pod.fetch, pod.net.connect)
 // arrive as "inbound" MessagePorts.
 //
-// host -> worker: attach { memory, toEngine, fromEngine, mac, network?, caKey? }, inbound { port },
+// host -> worker: attach { memory, toEngine, fromEngine, mac, network?, caKey?, logLevel? }, inbound { port },
 //                 ca, relay-token { id, token | error }, stop
 // worker -> host: ready, ca { pem }, relay-token-request { id }, stopped, log, error
-import init, { NetPod } from "./pkg/webpod_net_wasm.js";
+import init, { NetPod, set_logger } from "./pkg/webpod_net_wasm.js";
 import { RingConsumer, RingProducer, waitReadable } from "./abi/index.js";
 
 const ready = init();
@@ -119,6 +119,7 @@ async function pump(memory, fromEngine, toEngine) {
 
 async function onAttach(m) {
   await ready;
+  set_logger((level, text) => log(level, text), m.logLevel ?? null);
   const network = m.network ?? {};
   const bundle = await loadCa(m.caKey);
   pod = new NetPod(network, bundle, requestToken, Date.now() / 1000);

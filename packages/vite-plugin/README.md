@@ -1,0 +1,61 @@
+# @webpod/vite-plugin
+
+Runs webpod pods in a Vite app: cross-origin isolation, the engine and Worker builds, pod images
+and the preview service worker, and a ready-made `bootPod()`.
+
+```js
+// vite.config.js
+import { defineConfig } from "vite";
+import webpod from "@webpod/vite-plugin";
+
+export default defineConfig({
+  plugins: [
+    webpod({
+      engine: "../webpod/engines/qemu-wasm/dist",           // engine build (engine-manifest.json, ...)
+      images: { node: "../webpod/dist/images/node" },     // webpod-build output, by name
+    }),
+  ],
+});
+```
+
+```js
+// main.js
+import { bootPod, preview } from "virtual:webpod";       // types: /// <reference types="@webpod/vite-plugin/client" />
+
+const pod = await bootPod({ image: "node", id: "my-project" });
+console.log(await pod.exec("node", ["-e", "console.log(process.version)"]));
+const url = await pod.net.expose(3000, preview);          // iframe.src = url
+```
+
+## What it does
+
+| | |
+|---|---|
+| Isolation | `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` on the dev and preview servers (`isolation: false` to opt out). `require-corp` because Safari has no `credentialless`. |
+| Assets | Served under `<base>webpod/`: `engine/`, `fs-worker/`, `net-worker/`, `images/<name>/`, `sw.js` (the SDK's preview service worker), with Range requests (images load lazily, chunk by chunk), correct MIME types (`application/wasm`) and `Cross-Origin-Resource-Policy`. |
+| Build | `vite build` copies them into `<outDir>/webpod/` (`copy: { images: false }` to host the images elsewhere, `copy: false` for none). |
+| `virtual:webpod` | `urls`, `images`, `preview` (options for `pod.net.expose`) and `bootPod(options)`: FS Worker on the image, net Worker, `Pod.boot` with the engine, all through `@webpod/sdk`'s public API. |
+
+`bootPod` options: `image` (name, default the first), `id` (persistent pod id, default `"webpod"`),
+`memory` (default `"1GiB"`), `cpus`, `dataSize` (default 512 MiB; OPFS quota counts the whole disk once
+mkfs has written its end), `workspace`, `network`
+(`NetworkOptions`, or `false`), `fs` (extra FS Worker init fields, e.g. `restore`), `onLog`,
+`onConsole`.
+
+Plugin options: `engine` (required), `images`, `path` (default `"webpod"`), `fsWorker` / `netWorker`
+(build directories; default the installed `@webpod/fs-worker` / `@webpod/net-worker`, `netWorker: false`
+for no guest networking), `isolation`, `copy`.
+
+The preview service worker's scope is `<base>webpod/`, so it never controls the app's own pages;
+previews live at `<base>webpod/__webpod/<pod>/<port>/`.
+
+## Production hosting
+
+The built app needs the same two headers on its pages, and the assets need Range support (any
+static host or CDN has it). See `docs/deploy.md`.
+
+## Test
+
+```sh
+npm run build && npm test     # node --test: a real Vite dev server and build
+```

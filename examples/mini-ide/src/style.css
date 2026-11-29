@@ -1,0 +1,14 @@
+html, body, #root { height: 100%; margin: 0; }
+body { font: 14px system-ui, sans-serif; background: #1e1e1e; color: #ddd; }
+.ide { display: grid; grid-template-columns: 220px 1fr 1fr; height: 100%; }
+aside { border-right: 1px solid #333; padding: 6px; overflow: auto; }
+main { display: grid; grid-template-rows: 1fr 260px; min-width: 0; }
+.editor { display: flex; flex-direction: column; min-height: 0; }
+.editor textarea { flex: 1; background: #1e1e1e; color: #ddd; border: 0; padding: 8px; font: 13px ui-monospace, monospace; resize: none; outline: none; }
+.bar { padding: 4px 8px; background: #252526; border-bottom: 1px solid #333; font-size: 12px; white-space: nowrap; overflow: hidden; }
+.bar button { margin-left: 8px; }
+.bar .log { color: #888; }
+.terminal { border-top: 1px solid #333; background: #000; padding: 4px; min-height: 0; }
+.preview { display: flex; flex-direction: column; border-left: 1px solid #333; background: #fff; }
+.preview iframe { flex: 1; }
+.empty { padding: 1em; color: #888; }
