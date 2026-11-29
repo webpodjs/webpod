@@ -26,6 +26,8 @@ export interface SpawnOptions {
   env?: Record<string, string>;
   /** Allocate a PTY. stderr is merged into stdout when set. */
   pty?: boolean | PtySize;
+  /** `uid[:gid]` or `name[:group]`; defaults to the image's user. */
+  user?: string;
   /** Data piped to the process; stdin is closed when it ends. Without it, `process.stdin` is writable. */
   stdin?: ReadableStream<Uint8Array> | Uint8Array | string;
 }
@@ -108,6 +110,7 @@ export interface BackendSpawnRequest {
   cwd?: string;
   env?: Record<string, string>;
   pty?: PtySize;
+  user?: string;
 }
 
 /** Process handle returned by a backend; stdin is always writable. */

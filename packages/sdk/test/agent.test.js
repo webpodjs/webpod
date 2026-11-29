@@ -48,6 +48,12 @@ test("env, cwd and pid (RT-013)", { skip }, () =>
     await p.exit;
   }));
 
+test("spawn as another user", { skip }, () =>
+  withPod(async (pod) => {
+    assert.equal((await pod.exec("id", ["-u"], { user: "nobody" })).stdout.trim() !== "0", true);
+    await assert.rejects(pod.spawn("true", [], { user: "no-such-user" }).exit, (e) => e.code === "EINVAL");
+  }));
+
 test("spawn failure rejects with ENOENT", { skip }, () =>
   withPod(async (pod) => {
     const p = pod.spawn("/nonexistent/bin");

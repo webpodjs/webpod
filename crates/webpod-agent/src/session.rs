@@ -18,6 +18,7 @@ use webpod_agent_proto::{
 
 use crate::ca;
 use crate::fs::{self, Watches};
+use crate::image;
 use crate::sys;
 
 /// Output credit granted by the host for one stream.
@@ -232,11 +233,43 @@ struct Started {
 
 fn start(req: &SpawnRequest) -> io::Result<Started> {
     let mut cmd = Command::new(&req.command);
-    cmd.args(&req.args)
-        .envs(ca::base_env())
+    cmd.args(&req.args);
+    let image = image::config().as_ref();
+    if let Some(image) = image {
+        cmd.env_clear().envs(image::base_env(image));
+    }
+    let user = req
+        .user
+        .as_deref()
+        .or(image.and_then(|i| i.user.as_deref()));
+    if let Some(spec) = user {
+        let root = std::env::var_os("WEBPOD_AGENT_SYSROOT").unwrap_or_else(|| "/".into());
+        let id = image::resolve_user(Path::new(&root), spec)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        if let Some(home) = &id.home {
+            cmd.env("HOME", home);
+        }
+        if let Some(name) = &id.name {
+            cmd.env("USER", name).env("LOGNAME", name);
+        }
+        let (uid, gid, groups) = (id.uid, id.gid, id.groups);
+        // SAFETY: the hook only makes async-signal-safe syscalls.
+        unsafe { cmd.pre_exec(move || sys::drop_privileges(uid, gid, &groups)) };
+    }
+    cmd.envs(ca::base_env())
         .envs(req.env.iter().map(|(k, v)| (k, v)));
-    if let Some(cwd) = &req.cwd {
-        cmd.current_dir(cwd);
+    match req
+        .cwd
+        .as_deref()
+        .or(image.and_then(|i| i.working_dir.as_deref()))
+    {
+        Some(cwd) => {
+            cmd.current_dir(cwd);
+        }
+        None if image.is_some() => {
+            cmd.current_dir("/");
+        }
+        None => {}
     }
     match req.pty {
         Some(size) => {
@@ -292,7 +325,7 @@ fn spawn(req: SpawnRequest, procs: &Procs, out: &Sender<GuestMsg>) {
     let started = match start(&req) {
         Ok(s) => s,
         Err(e) => {
-            let errno = e.raw_os_error().unwrap_or(0);
+            let errno = e.raw_os_error().unwrap_or(libc::EINVAL);
             out.send(GuestMsg::SpawnFailed {
                 id,
                 errno,

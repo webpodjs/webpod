@@ -60,6 +60,8 @@ pub struct SpawnRequest {
     pub cwd: Option<String>,
     /// Run on a new PTY; stdout then carries the terminal output and stderr stays empty.
     pub pty: Option<PtySize>,
+    /// `uid[:gid]` or `name[:group]`; defaults to the image's User (/etc/webpod/image.json).
+    pub user: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -509,6 +511,10 @@ impl Message for HostMsg {
                     Some(size) => w.u8(1).pty(size),
                     None => w.u8(0),
                 };
+                match &req.user {
+                    Some(user) => w.u8(1).str(user),
+                    None => w.u8(0),
+                };
             }
             HostMsg::Stdin { id, data } => {
                 w.u8(tag::H_STDIN).u32(*id).bytes(data);
@@ -555,6 +561,7 @@ impl Message for HostMsg {
                     .collect::<Result<_, _>>()?;
                 let cwd = if r.u8()? != 0 { Some(r.str()?) } else { None };
                 let pty = if r.u8()? != 0 { Some(r.pty()?) } else { None };
+                let user = if r.u8()? != 0 { Some(r.str()?) } else { None };
                 HostMsg::Spawn(SpawnRequest {
                     id,
                     command,
@@ -562,6 +569,7 @@ impl Message for HostMsg {
                     env,
                     cwd,
                     pty,
+                    user,
                 })
             }
             tag::H_STDIN => HostMsg::Stdin {
@@ -982,6 +990,7 @@ mod tests {
                 env: vec![("A".into(), "1".into()), ("B".into(), String::new())],
                 cwd: Some("/workspace".into()),
                 pty: Some(PtySize { cols: 80, rows: 24 }),
+                user: Some("node".into()),
             }),
             HostMsg::Spawn(SpawnRequest {
                 id: 8,
@@ -990,6 +999,7 @@ mod tests {
                 env: vec![],
                 cwd: None,
                 pty: None,
+                user: None,
             }),
             HostMsg::Stdin {
                 id: 7,

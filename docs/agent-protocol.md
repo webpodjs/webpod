@@ -28,7 +28,7 @@ strings are `u32 LE length` + bytes (strings UTF-8). Body at most 1 MiB; data ch
 | Tag | Host -> guest | Fields |
 |---|---|---|
 | 0x01 | Hello | version u16 |
-| 0x02 | Spawn | id u32, command str, args [str], env [(str, str)], cwd opt str, pty opt (cols u16, rows u16) |
+| 0x02 | Spawn | id u32, command str, args [str], env [(str, str)], cwd opt str, pty opt (cols u16, rows u16), user opt str |
 | 0x03 | Stdin | id, data bytes |
 | 0x04 | CloseStdin | id |
 | 0x05 | Signal | id, signal u8 (Linux number) |
@@ -66,6 +66,17 @@ strings are `u32 LE length` + bytes (strings UTF-8). Body at most 1 MiB; data ch
   backpressures the guest process instead of buffering without bound. Symmetrically the host keeps
   at most 256 KiB of Stdin unacknowledged by StdinAck.
 - Exited is sent after all Output of that process.
+
+## Image defaults
+
+`/etc/webpod/image.json` (written by webpod-build from the OCI config) sets what every spawn
+starts from: `{ "env": ["K=V",...], "workingDir": "/app", "user": "1000:1000" | "node",... }`.
+With the file present the agent clears its own environment and applies, in order: the image env
+(plus a default `PATH` if it has none), the CA variables, the request's env. The cwd defaults to
+`workingDir` (else `/`). The user (request `user`, else the image's) is resolved like a container
+runtime does — `uid[:gid]` or `name[:group]` against the guest's `/etc/passwd` and `/etc/group`,
+supplementary groups from `/etc/group`, `HOME`/`USER`/`LOGNAME` from the passwd entry — and
+applied with setgroups/setgid/setuid before exec. An unknown user fails the spawn with EINVAL.
 
 ## File system
 
