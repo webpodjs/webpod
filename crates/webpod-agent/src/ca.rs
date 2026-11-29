@@ -14,6 +14,7 @@ const PROFILE_FILE: &str = "/etc/profile.d/webpod-ca.sh";
 const ANCHOR_NAME: &str = "webpod-pod-ca";
 
 /// System bundles, most common first. The first existing one is the bundle the env vars name.
+/// (`webpod-build snapshot` warms the same list before a boot snapshot: CA_WARMUP.)
 const BUNDLES: &[&str] = &[
     "/etc/ssl/certs/ca-certificates.crt", // Debian, Ubuntu, Alpine, Arch
     "/etc/pki/tls/certs/ca-bundle.crt",   // RHEL, Fedora, CentOS

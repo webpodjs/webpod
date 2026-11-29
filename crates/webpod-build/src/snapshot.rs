@@ -206,6 +206,11 @@ fn device_table(root_size: u64, data_size: u64, net: bool) -> Value {
 /// within about a second of the resume.
 const NATIVE_NET: &str = "hubport,hubid=0";
 
+/// The CA bundles the agent appends the pod CA to (`ca::BUNDLES`): copied up (`touch -c`) and read.
+const CA_WARMUP: &str = "for f in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt \
+    /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem /etc/ssl/ca-bundle.pem /etc/ssl/cert.pem; \
+    do [ -f \"$f\" ] && touch -c \"$f\" && cat \"$f\" >/dev/null; done; sync";
+
 /// QEMU option values escape commas by doubling them.
 fn opt_path(p: &Path) -> String {
     p.display().to_string().replace(',', ",,")
@@ -641,6 +646,10 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
             )?,
         };
         let warmup_ms = warm.elapsed().as_millis() as u64;
+        // What the host does right after a resume: install the pod CA (the agent appends it to these
+        // bundles, crates/webpod-agent/src/ca.rs). Copied up into the data disk and read once, they
+        // are in the snapshot instead of fetched from the root image and copied up then.
+        con.run(CA_WARMUP, Duration::from_secs(30))?;
         let mut qmp = Qmp::connect(&socks["qmp"])?;
         qmp.cmd("stop", json!({}))?;
         qmp.cmd(
