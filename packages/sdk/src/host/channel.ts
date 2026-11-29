@@ -66,3 +66,103 @@ export function ringByteChannel(toPeer: RingRef, fromPeer: RingRef, options: Wai
     },
   };
 }
+
+/** The subset of `Worker` the pump needs (node worker_threads in tests). */
+export interface PumpWorker {
+  postMessage(message: unknown, transfer?: Transferable[]): void;
+  terminate(): void;
+  onmessage: ((event: { data: any }) => void) | null;
+}
+
+/**
+ * Byte channels whose rings are pumped by a dedicated Worker (dist/host/pump-worker.js), so the
+ * guest keeps its I/O speed while the page is hidden; the page only exchanges messages with it.
+ */
+export class PumpChannels {
+  readonly #worker: PumpWorker;
+  readonly #handlers = new Map<string, (m: { type: string; chunks?: ArrayBuffer[]; seq?: number; message?: string }) => void>();
+
+  constructor(worker: PumpWorker) {
+    this.#worker = worker;
+    worker.onmessage = ({ data }) => this.#handlers.get(data.id)?.(data);
+  }
+
+  open(id: string, memory: SharedArrayBuffer, toEngine: number, fromEngine: number): RingByteChannel {
+    const worker = this.#worker;
+    worker.postMessage({ type: "open", id, memory, toEngine, fromEngine });
+    let closed = false;
+    let error: Error | undefined;
+    let onData: ((chunks: ArrayBuffer[] | null) => void) | undefined;
+    const written = new Map<number, () => void>();
+    let seq = 0;
+    const end = () => {
+      closed = true;
+      onData?.(null);
+      for (const w of written.values()) w();
+      written.clear();
+    };
+    this.#handlers.set(id, (m) => {
+      if (m.type === "data") onData?.(m.chunks ?? []);
+      else if (m.type === "written") {
+        written.get(m.seq!)?.();
+        written.delete(m.seq!);
+      } else if (m.type === "error") {
+        error = new Error(m.message);
+        end();
+      }
+    });
+    const readable = new ReadableStream<Uint8Array>(
+      {
+        pull: (controller) =>
+          new Promise<void>((resolve) => {
+            if (closed) {
+              if (error) controller.error(error);
+              else controller.close();
+              return resolve();
+            }
+            onData = (chunks) => {
+              onData = undefined;
+              if (chunks === null) {
+                if (error) controller.error(error);
+                else controller.close();
+              } else for (const c of chunks) controller.enqueue(new Uint8Array(c));
+              resolve();
+            };
+            worker.postMessage({ type: "demand", id });
+          }),
+        cancel: () => {
+          worker.postMessage({ type: "close", id });
+          end();
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const writable = new WritableStream<Uint8Array>({
+      write: (chunk) =>
+        new Promise<void>((resolve) => {
+          if (closed) return resolve();
+          const s = seq++;
+          written.set(s, resolve);
+          const data = chunk.slice().buffer as ArrayBuffer;
+          worker.postMessage({ type: "write", id, seq: s, data }, [data]);
+        }),
+      close: () => undefined,
+      abort: () => {
+        worker.postMessage({ type: "close", id });
+        end();
+      },
+    });
+    return {
+      readable,
+      writable,
+      close: () => {
+        worker.postMessage({ type: "close", id });
+        end();
+      },
+    };
+  }
+
+  terminate(): void {
+    this.#worker.terminate();
+  }
+}

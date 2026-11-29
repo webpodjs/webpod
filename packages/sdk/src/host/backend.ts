@@ -48,6 +48,9 @@ export interface EngineOptions {
   createWorker?: (url: string, type: "classic" | "module") => EngineWorker;
   loadManifest?: (url: string) => Promise<EngineManifest>;
   onLog?: (level: string, text: string) => void;
+  /** See PodHostOptions.pumps / createPumpWorker. */
+  pumps?: "worker" | "main";
+  createPumpWorker?: () => import("./channel.js").PumpWorker;
   /** Guest console output from the first byte, e.g. to show boot messages (pod.console still gets everything). */
   onConsole?: (bytes: Uint8Array) => void;
   /** Milliseconds until the engine reports its channels. Default 60000. */
@@ -148,6 +151,8 @@ async function bootEngine(config: PodConfig, options: EngineOptions, fsAttachmen
     loadManifest: options.loadManifest,
     onLog: options.onLog,
     bootTimeoutMs: options.engineTimeoutMs,
+    pumps: options.pumps,
+    createPumpWorker: options.createPumpWorker,
   });
   // Watch the console from the first byte: boot milestones (first output, "webpod: ..." lines from
   // the initramfs) until the agent says hello, and onConsole for as long as it is set.
