@@ -30,7 +30,7 @@ Requires Docker with BuildKit, and `cargo` with the `x86_64-unknown-linux-musl` 
 is built without the agent).
 
 ```sh
-engines/qemu-wasm/build.sh            # outputs to engines/qemu-wasm/dist/
+engines/qemu-wasm/build.sh # outputs to engines/qemu-wasm/dist/
 ```
 
 Behind a TLS-intercepting proxy, put the proxy's root CA (one PEM certificate per `*.crt` file) in
@@ -40,24 +40,40 @@ containers.
 Steps:
 
 1. `cargo build -p webpod-agent --target x86_64-unknown-linux-musl` (static).
-2. `guest/Dockerfile`: Linux 6.1 `bzImage` (`guest/linux-x86_64.config`: virtio PCI/blk/net/console/rng,
-   initramfs, EROFS, ext4, overlayfs, FUSE/virtio-fs, vsock) and `initramfs.cpio.gz` with static
-   busybox, static `mke2fs` (e2fsprogs) and `webpod-agent`. See "Guest boot" below.
+2. `guest/Dockerfile`: Linux 6.6 LTS (tarball pinned by sha256) as an uncompressed, stripped ELF
+   `vmlinux` (`guest/linux-x86_64.config`: PVH, MSI, virtio PCI/blk/net/console/rng/9p, initramfs,
+   EROFS, ext4, overlayfs, FUSE/virtio-fs, vsock; notes at the end of the file) and an uncompressed
+   `initramfs.cpio` with static busybox, static `mke2fs` and `webpod-agent`. Both are
+   reproducible (no build time/user/host in the kernel, initramfs mtimes 0 and sorted). See
+   "Guest boot" below.
 3. `Dockerfile`: emscripten builds of zlib, libffi, glib and pixman, then `qemu-system-x86_64` with
-   `patches/` and `src/` applied; finally `file_packager.py` packs the BIOS files and the guest into
-   `webpod-guest.data` and `engine-manifest.json` lists the assets.
+   `patches/` and `src/` applied; finally `file_packager.py` packs the firmware (qboot, plus SeaBIOS
+   and option ROMs) and the guest into `webpod-guest.data` and `engine-manifest.json` lists the
+   assets. The wasm memory starts at 128 MiB and may grow to 4032 MiB; the engine Worker sizes it
+   per pod (see "Engine Worker").
 
 Outputs (`dist/`):
 
 | File | Size | |
 |---|---|---|
 | `qemu-system-x86_64.js` / `.wasm` / `.worker.js` | 11.7 MB wasm | ES module factory, pthread worker |
-| `webpod-guest.data` + `webpod-guest-load.js` | 5.5 MB | emscripten preload package mounted at `/pack` |
-| `engine-manifest.json` | | asset names, keys as in the boot message (`js`, `wasm`, `worker`, `data`, `dataLoader`, `qemuArgs`); `build` (`commit`, wasm sha256) and `kernel` (`bzImage`, `initramfs` sha256) bind snapshots to this build. String values are asset paths, objects are metadata |
+| `webpod-guest.data` + `webpod-guest-load.js` | 24 MB (6.7 MB gzip) | emscripten preload package mounted at `/pack`; serve it with HTTP compression |
+| `engine-manifest.json` | | asset names, keys as in the boot message (`js`, `wasm`, `worker`, `data`, `dataLoader`, `qemuArgs`); `build` (`commit`, wasm sha256) and `kernel` (`vmlinux`, `initramfs` sha256) bind snapshots to this build. String values are asset paths, objects are metadata |
 | `engine-worker.js` | | the engine Worker |
-| `guest/bzImage`, `guest/initramfs.cpio.gz`, `agent/webpod-agent` | | guest artifacts |
+| `guest/vmlinux`, `guest/initramfs.cpio`, `agent/webpod-agent` | | guest artifacts |
 
 ## Guest boot
+
+QEMU starts qboot (a minimal firmware) instead of SeaBIOS and enters the uncompressed `vmlinux`
+through PVH: no in-guest decompression and no real-mode setup, which under TCG cost about 3 s
+(the guest inflates at ~7 MB/s). qboot's MP table has no PCI interrupt routing, so virtio devices
+use MSI-X. The initramfs is not compressed either. The default kernel command line
+(`qemu-args.js`) adds `noreplace-smp` (with one vCPU Linux otherwise rewrites every `lock` prefix
+in its text, about 1.5 s under TCG because each write invalidates translated code; with more vCPUs
+it does not do that anyway) and `lpj=` (no delay-loop calibration). The kernel is built without
+CPU mitigations (no retpoline/return-thunk sites to patch at boot). The init scripts use shell
+builtins where they can: each busybox exec costs about 50 ms under TCG. Each stage prints
+`webpod: t=<uptime> <stage>` on the console (the SDK records these lines in the boot timeline).
 
 `guest/init` (initramfs PID 1):
 
@@ -78,7 +94,10 @@ runs a shell on the console (the image's `/bin/sh`, else busybox) and reaps orph
 `engine-worker.js` is a module Worker speaking the protocol in `docs/host-engine.md`: `boot` with
 memory, cpus, extra kernel command line, the device table and absolute asset URLs; it answers
 `channels` (the wasm memory plus `toEngine`/`fromEngine` ring offsets per device), `started`, and
-`exit`/`error`. Device classes `console` (virtconsole, hvc0) and `agent` (virtserialport, name
+`exit`/`error`. The wasm memory is created per boot with guest RAM + the TCG buffer (`tb-size`
+500 MiB) + 256 MiB (`initialMemory` in `qemu-args.js`; 1268 MiB for a 512 MiB pod instead of a
+fixed 2300 MiB), so booting does not grow it and RAM offsets stay valid in the `channels` buffer;
+`{ type: "ram" }` also carries the current `memory` buffer. Device classes `console` (virtconsole, hvc0) and `agent` (virtserialport, name
 from the device, default `org.webpod.agent`) and `blk` (virtio-blk-pci with the device's `serial`,
 `sizeBytes`, `readOnly`; requests in the format of docs/abi.md "Block requests", e.g. served by
 `webpod_fs::BlkServer`) and `net` (virtio-net-pci on a `webpod` netdev, MAC from the device or
@@ -119,10 +138,10 @@ BuildKit, so rebuilding QEMU only reruns its own stages.
 ## Demo
 
 ```sh
-(cd packages/abi && npx tsc -p .)
+(cd packages/abi && npx tsc -p.)
 node engines/qemu-wasm/demo/serve.mjs engines/qemu-wasm/demo engines/qemu-wasm/dist \
   --mount /abi=packages/abi/dist
-# open http://localhost:8088/   (?mem=1G&smp=2&agent=1&disk=64M&net=1&root=URL)
+# open http://localhost:8088/ (?mem=1G&smp=2&agent=1&disk=64M&net=1&root=URL)
 ```
 
 The page starts `engine-worker.js`, boots with a console device (and the agent port with
@@ -156,39 +175,50 @@ mounted at `/fs-worker/`) for the root image (lazy, HTTP Range), the data disk a
 `/data/upper`, and that the agent runs inside the pod root:
 
 ```sh
-node engines/qemu-wasm/demo/serve.mjs ... --mount /images=path/to/images
+node engines/qemu-wasm/demo/serve.mjs... --mount /images=path/to/images
 node engines/qemu-wasm/demo/boot-test.mjs 'http://localhost:8088/?agent=1&disk=64M&root=/images/base/root.erofs' --pod
 ```
 
 ## Measurements
 
-Cold start (page load to shell prompt), headless Chromium 159, 4-core x86_64 sandbox, 512 MiB, 1 vCPU,
-console on hvc0 through the webpod rings:
+Cold start, headless Chromium / Firefox 159 (Playwright), 4-core x86_64 sandbox, 512 MiB, 1 vCPU,
+initramfs root, `?agent=1`; page time from the demo script, 3 runs each:
 
-| Milestone | Time |
+| Milestone | Chromium | Firefox |
+|---|---|---|
+| rings announced (`channels`) | 0.3 s | 0.5 s |
+| guest `Run /init` (guest uptime) | 2.9-3.7 s | 4.5-5.0 s |
+| `webpod: init ready` in the page | 6.6-6.9 s | 8.1-9.8 s |
+| shell prompt | 6.8-7.2 s | 8.5-10.3 s |
+
+Before (bzImage gzip, SeaBIOS, Linux 6.1, gzip initramfs; same machine): init ready 11.7-12.1 s
+in Chromium and 16.3-17.1 s in Firefox. Where the time went, Chromium, guest uptime:
+
+| Change | Saved |
 |---|---|
-| rings announced (`channels`) | 0.3 s |
-| guest `/init` reached (guest uptime) | 6.4 s |
-| `webpod: init ready` visible in the page | 9.6 s |
-| first agent bytes on the host | 9.7 s |
-| shell prompt | 9.7-9.8 s |
+| PVH: uncompressed `vmlinux` loaded by QEMU (no in-guest inflate of 20 MB, no real mode) | ~2.5 s |
+| `noreplace-smp` (no rewrite of every `lock` prefix on a 1-vCPU boot) | ~1.5 s |
+| qboot instead of SeaBIOS | ~0.5 s |
+| uncompressed initramfs | ~0.5 s |
+| no CPU mitigations, `lpj=`, builtins instead of execs in init/pod-init | ~0.5 s |
+
+Remaining guest time (uptime): ~0.3 s until the delay loop, ~1.2 s of initcalls and the
+initramfs unpack (5 MB, 1.4 s, overlapping with device initcalls), then /init and pod-init
+(~0.8 s). Firmware, ELF load and the first kernel steps before the guest clock starts take about
+2 s of page time (the guest clock is jiffies-based and also lags the page clock under load).
+The wasm memory of a 512 MiB pod is 1268 MiB and does not grow during boot; after boot the TCG
+buffer holds ~80 MB of its 500 MiB.
+
+Pod root (base image, Alpine 3.24, 8.4 MiB EROFS, fresh 64 MiB data disk, Chromium): init ready
+10.1 s (was 15.2 s); stages: initramfs 3.9 s, root-mounted 4.2 s, data-mounted 5.4 s (mkfs),
+switch-root 6.2 s, pod-init 7.4 s, mounts-done 7.7 s.
 
 Snapshot / restore (initramfs guest, 512 MiB, idle shell, with a 64 MiB data disk): device state
-461 KB, non-zero RAM 45 MB (11 107 of 131 072 pages); snapshot 0.39 s; restore into a new engine
-Worker 0.86 s (engine start to rings 0.76 s, RAM fill 10 ms), guest continues and the disk works.
-
-Boot stages (`webpod: t=<uptime> <stage>` on the console; pod root from the FS Worker): initramfs
-6.6 s, root-mounted 7.1 s, data-mounted 8.2 s (first boot: mkfs), switch-root 9.2 s, pod-init
-11.1 s, mounts-done 11.9 s.
-
-Pod root (webpod-build base image, Alpine 3.20, 7.8 MiB EROFS; fresh 64 MiB data disk formatted
-on boot): shell after 14.5-14.8 s; 32 root-disk reads, 1.4 MB of the image read in total.
+297 KB, non-zero RAM 39 MB (9 612 of 131 072 pages); snapshot 0.30 s; restore into a new engine
+Worker 1.12 s (engine start to rings 1.02 s, RAM fill 10 ms), guest continues and the disk works.
 
 Block path (in-memory disk, same setup): `mke2fs` on 64 MiB, 2 MiB random write, umount, mount,
 `md5sum -c`: 16 s including the shell round trips, 580 read and 37 write requests, 4.3 MB each way.
-
-The gap between guest uptime and page time is wasm download/compile plus BIOS and kernel
-decompression before the guest clock starts.
 
 ## Known issues
 

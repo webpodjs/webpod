@@ -73,7 +73,9 @@ Engine -> host:
   devices: { slot, class, id, toEngine: number, fromEngine: number, capacity }[],
   skipped?: number[], // slots the engine cannot provide (their device Workers are released)
   ram: { id, offset, size }[] } // guest RAM in `memory`; may be empty, see "ram"
-{ type: "ram", ram: { id, offset, size }[] } // RAM announced after channels (machine init)
+{ type: "ram", memory: SharedArrayBuffer, ram: { id, offset, size }[] }
+                                        // RAM announced after channels (machine init); memory is
+                                        // the current buffer (differs only if the memory grew)
 { type: "started" } // guest running
 { type: "exit", code: number }
 { type: "error", message: string }

@@ -32,7 +32,8 @@ if [ -e /sys/class/net/eth0 ]; then
   script=/.webpod/udhcpc
   [ -x $script ] || script=/etc/webpod-udhcpc
   $bb ip link set eth0 up
-  $bb udhcpc -i eth0 -s $script -b -t 10 -T 1 -x hostname:"$($bb hostname)" </dev/null >/dev/null 2>&1
+  # udhcpc -b only goes to the background after its first round of tries (10 s without a server).
+  $bb udhcpc -i eth0 -s $script -b -t 10 -T 1 -x hostname:"$($bb hostname)" </dev/null >/dev/null 2>&1 &
 fi
 
 # No udev: create /dev/virtio-ports/<name> like its rules do.
