@@ -1,0 +1,146 @@
+//! Egress interface: how proxied traffic leaves the pod.
+//!
+//! The stack never performs I/O itself. While polling it issues commands through [`Egress`];
+//! the host (for example the browser glue calling `fetch()`) completes them asynchronously by
+//! calling back into [`crate::NetStack`]:
+//!
+//! | command (stack -> host)        | completion (host -> stack)                                   |
+//! |--------------------------------|--------------------------------------------------------------|
+//! | [`Egress::http_start`]        | [`crate::NetStack::http_response_head`], `_data`, `_end`, `_error` |
+//! | [`Egress::http_body`] / `_end` | (request body upload)                                       |
+//! | [`Egress::stream_open`]       | [`crate::NetStack::stream_data`], `stream_closed`, `stream_error` |
+//!
+//! Response bodies are pushed in chunks as they arrive (streaming), with backpressure through
+//! [`crate::NetStack::http_response_capacity`].
+
+use crate::router::Route;
+
+/// Identifies one proxied HTTP request/response exchange.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ExchangeId(pub u64);
+
+/// Identifies one raw byte stream (non-HTTP TCP, or TLS that is tunnelled rather than
+/// intercepted).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct StreamId(pub u64);
+
+/// How the request body will be delivered through [`Egress::http_body`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestBody {
+    /// No body; `http_body_end` follows immediately.
+    Empty,
+    /// Exactly this many bytes.
+    Length(u64),
+    /// Unknown length (chunked upload). Egresses that cannot stream uploads must buffer.
+    Streaming,
+}
+
+/// A request to send upstream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpRequest {
+    pub method: String,
+    /// Absolute URL (`http://host[:port]/path?query` or `https://...`).
+    pub url: String,
+    /// End-to-end headers in wire order; hop-by-hop headers and Host are removed. Headers a
+    /// browser may not set are kept; see [`crate::headers::is_forbidden_request_header`].
+    pub headers: Vec<(String, String)>,
+    pub body: RequestBody,
+}
+
+/// Response head delivered by the egress.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HttpResponseHead {
+    pub status: u16,
+    /// Reason phrase; derived from the status when empty.
+    pub status_text: String,
+    /// All readable response headers. Values combined by the browser (`a, b`) are split back
+    /// into separate lines for list-valued headers.
+    pub headers: Vec<(String, String)>,
+    /// The body bytes that will be delivered are already content-decoded (browser `fetch`
+    /// always decodes gzip/br/deflate). If so, Content-Encoding/Content-Length are rewritten.
+    pub body_decoded: bool,
+    /// The egress followed redirects; `url` is the final URL.
+    pub redirected: bool,
+    pub url: Option<String>,
+}
+
+/// Why an egress could not complete a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EgressErrorKind {
+    /// DNS failure, connection refused or reset, TLS failure upstream.
+    Network,
+    /// The browser refused the request because of CORS (the usual cause of `TypeError: Failed
+    /// to fetch`). Hint: configure a CORS proxy or relay for this host.
+    Cors,
+    Timeout,
+    /// Blocked by routing policy.
+    Denied,
+    /// The egress does not support this kind of request.
+    Unsupported,
+    /// Cancelled by the host.
+    Aborted,
+    Other,
+}
+
+impl EgressErrorKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EgressErrorKind::Network => "network",
+            EgressErrorKind::Cors => "cors",
+            EgressErrorKind::Timeout => "timeout",
+            EgressErrorKind::Denied => "denied",
+            EgressErrorKind::Unsupported => "unsupported",
+            EgressErrorKind::Aborted => "aborted",
+            EgressErrorKind::Other => "other",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EgressError {
+    pub kind: EgressErrorKind,
+    pub message: String,
+}
+
+impl EgressError {
+    pub fn new(kind: EgressErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+}
+
+/// Destination of a connection as seen by the router.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Target {
+    /// Domain name (from DNS fake-IP, SNI or Host header) or the IP literal.
+    pub host: String,
+    pub port: u16,
+}
+
+/// Commands issued by the stack to the host. All methods must return quickly; completion is
+/// reported back asynchronously through the [`crate::NetStack`] methods.
+pub trait Egress {
+    /// Start an HTTP exchange. The request body follows through [`Self::http_body`] and
+    /// [`Self::http_body_end`].
+    fn http_start(&mut self, id: ExchangeId, route: &Route, request: HttpRequest);
+    fn http_body(&mut self, id: ExchangeId, chunk: &[u8]);
+    fn http_body_end(&mut self, id: ExchangeId);
+    /// The guest went away; stop the request and drop any further completions for `id`.
+    fn http_cancel(&mut self, id: ExchangeId);
+
+    /// Open a raw byte stream to `target` (relays). Return false if unsupported; the guest
+    /// connection is then reset.
+    fn stream_open(&mut self, id: StreamId, route: &Route, target: &Target) -> bool {
+        let _ = (id, route, target);
+        false
+    }
+    fn stream_send(&mut self, id: StreamId, data: &[u8]) {
+        let _ = (id, data);
+    }
+    /// The guest closed its sending side.
+    fn stream_close(&mut self, id: StreamId) {
+        let _ = id;
+    }
+}
