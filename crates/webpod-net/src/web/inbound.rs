@@ -16,8 +16,10 @@
 //! `{t:"closed", code, reason}`, `{t:"error", message}`.
 //!
 //! `bodyLength: 0` means no body (send `end` anyway or not at all); `null` means a chunked
-//! upload. For TCP the page grants receive credit with `ack` (initially
-//! [`TCP_INITIAL_CREDIT`] bytes); unread data stays in the guest's TCP window.
+//! upload. For HTTP and TCP the page grants receive credit with `{t:"ack", bytes}` as it
+//! consumes data (initially [`HTTP_INITIAL_CREDIT`] / [`TCP_INITIAL_CREDIT`] bytes); unread
+//! data stays in the guest's TCP window, so a slow page throttles the guest instead of growing
+//! buffers.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -36,6 +38,8 @@ use crate::ws::WsMessage;
 
 /// Receive credit a TCP port starts with.
 pub const TCP_INITIAL_CREDIT: usize = 256 * 1024;
+/// Response credit an HTTP port starts with (raw bytes read from the guest, head included).
+pub const HTTP_INITIAL_CREDIT: usize = 256 * 1024;
 
 enum Cmd {
     Http(GuestRequest),
@@ -184,6 +188,7 @@ impl InboundBridge {
             (Kind::Idle, Cmd::Http(req)) => {
                 let no_body = req.body_length == Some(0);
                 let id = self.client.start(stack, req);
+                self.client.limit(id, HTTP_INITIAL_CREDIT);
                 if no_body {
                     self.client.body_end(stack, id);
                 }
@@ -215,6 +220,12 @@ impl InboundBridge {
             }
             (Kind::Http(id), Cmd::Body(chunk)) => self.client.body(stack, *id, &chunk),
             (Kind::Http(id), Cmd::End) => self.client.body_end(stack, *id),
+            (Kind::Http(id), Cmd::Ack(bytes)) => {
+                let id = *id;
+                for ev in self.client.grant(stack, id, bytes) {
+                    self.http_event(ev);
+                }
+            }
             (Kind::Http(id), Cmd::Cancel) => {
                 let id = *id;
                 self.client.cancel(stack, id);

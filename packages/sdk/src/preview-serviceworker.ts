@@ -29,6 +29,8 @@
   const SKIP_RESP = new Set(["connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade", "set-cookie", "set-cookie2", "content-encoding"]);
   const NULL_BODY = new Set([101, 103, 204, 205, 304]);
   const HEAD_TIMEOUT_MS = 120_000;
+  /** Response credit granted by the net Worker before the first ack (HTTP_INITIAL_CREDIT). */
+  const CREDIT = 256 * 1024;
 
   // Runs in preview documents: WebSockets to the preview origin or localhost go to the guest.
   const SHIM = `(() => {
@@ -297,6 +299,15 @@
     return new Promise<Response>((resolve) => {
       let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
       let settled = false;
+      let open = true;
+      let unacked = 0;
+      // Credit-based backpressure (InboundBridge): acknowledge bytes as the page consumes them.
+      const ack = () => {
+        if (unacked > 0 && open) {
+          local.postMessage({ t: "ack", bytes: unacked });
+          unacked = 0;
+        }
+      };
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
@@ -305,6 +316,7 @@
         resolve(page(504, "Guest did not answer", `No response from port ${port} within ${HEAD_TIMEOUT_MS / 1000} s.`));
       }, HEAD_TIMEOUT_MS);
       const finish = () => {
+        open = false;
         local.onmessage = null;
         local.close();
       };
@@ -329,15 +341,21 @@
           const nullBody = request.method === "HEAD" || NULL_BODY.has(m.status);
           let stream: ReadableStream<Uint8Array> | null = nullBody
             ? null
-            : new ReadableStream<Uint8Array>({
-                start(c) {
-                  controller = c;
+            : new ReadableStream<Uint8Array>(
+                {
+                  start(c) {
+                    controller = c;
+                  },
+                  pull() {
+                    ack();
+                  },
+                  cancel() {
+                    local.postMessage({ t: "cancel" });
+                    finish();
+                  },
                 },
-                cancel() {
-                  local.postMessage({ t: "cancel" });
-                  finish();
-                },
-              });
+                { highWaterMark: CREDIT, size: (chunk) => chunk.byteLength },
+              );
           const isDocument = request.mode === "navigate" || request.destination === "document" || request.destination === "iframe";
           if (stream && isDocument && /^text\/html/i.test(h.get("content-type") ?? "")) {
             stream = stream.pipeThrough(injectShim(podId, port, base));
@@ -345,7 +363,10 @@
           }
           resolve(new Response(stream, { status: m.status, statusText: m.statusText, headers: h }));
         } else if (m.t === "data") {
-          controller?.enqueue(m.chunk instanceof Uint8Array ? m.chunk : new Uint8Array(m.chunk));
+          const bytes = m.chunk instanceof Uint8Array ? m.chunk : new Uint8Array(m.chunk);
+          controller?.enqueue(bytes);
+          unacked += bytes.byteLength;
+          if ((controller?.desiredSize ?? 0) > 0) ack();
         } else if (m.t === "end") {
           controller?.close();
           finish();

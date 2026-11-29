@@ -493,3 +493,57 @@ fn websocket_client_close_and_rejection() {
         "{evs:?}"
     );
 }
+
+#[test]
+fn http_credit_backpressure() {
+    let mut h = Harness::new(Router::default());
+    let body = vec![b'q'; 300_000];
+    let mut resp =
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+    resp.extend_from_slice(&body);
+    // The guest server writes as the socket allows.
+    let mut server = GuestServer::new(&mut h, 8100, vec![], false);
+    let mut client = HttpClient::new();
+    let id = client.start(&mut h.stack, get(8100, "/big"));
+    client.limit(id, 4096);
+    let mut events = Vec::new();
+    let mut pending = resp;
+    let mut granted = 4096usize;
+    let mut stalled_seen = false;
+    for _ in 0..5000 {
+        h.step();
+        server.service(&mut h);
+        if server.seen.is_some() && !pending.is_empty() {
+            let n = h.tcp(server.sock).send_slice(&pending).unwrap_or(0);
+            pending.drain(..n);
+            if pending.is_empty() {
+                h.tcp(server.sock).close();
+            }
+        }
+        let evs = h.stack.inbound_events();
+        events.extend(client.process(&mut h.stack, &evs));
+        let got: usize = body_of(&events, id).len();
+        // Never more than granted (plus the head) has been read.
+        assert!(got <= granted, "{got} > {granted}");
+        if !pending.is_empty()
+            && h.tcp(server.sock).send_queue() > 0
+            && got + 200_000 < granted + 300_000
+        {
+            stalled_seen |= h.tcp(server.sock).send_capacity() == h.tcp(server.sock).send_queue();
+        }
+        if events.contains(&GuestEvent::End(id)) {
+            break;
+        }
+        // A slow consumer: 16 KiB more every 20 steps.
+        if h.now % 100 == 0 {
+            granted += 16 * 1024;
+            events.extend(client.grant(&mut h.stack, id, 16 * 1024));
+        }
+    }
+    assert!(events.contains(&GuestEvent::End(id)), "{:?}", events.len());
+    assert_eq!(body_of(&events, id).len(), 300_000);
+    assert!(
+        stalled_seen,
+        "the guest's send buffer should fill while credit is exhausted"
+    );
+}
