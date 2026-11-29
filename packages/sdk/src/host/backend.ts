@@ -1,7 +1,7 @@
 import { type AgentBackend, createAgentBackend } from "../agent/backend.js";
 import type { PodBackend, PodConfig, PodFs } from "../types.js";
 import type { ByteChannel } from "./channel.js";
-import { type BlockAttachment, type BootEvent, type EngineWorker, type EngineExit, type EngineManifest, type NetAttachment, PodHost, type PreparedEngine } from "./controller.js";
+import { type BlockAttachment, type BootEvent, type EngineWorker, type EngineExit, type EngineManifest, type NetAttachment, PodHost, type PreparedEngine, type ShareAttachment } from "./controller.js";
 import type { FsEphemeral, FsWorkerAttachment, NetPortSink, SnapshotInfo } from "./devices.js";
 import type { FsEvent } from "../types.js";
 import { WebPodError } from "../errors.js";
@@ -110,6 +110,27 @@ export interface PodSnapshots {
 }
 
 const STATE_FILE = "/tmp/webpod-snapshot.state";
+
+/**
+ * Shared folders are mounted once the agent answers, after a cold boot and after a resume, not by
+ * the guest's init: build-time boot snapshots are taken before any 9p attach (upstream virtio-9p
+ * blocks migration once attached). A share mounted already (a resumed guest, or an older init
+ * that still mounts it) is skipped by the agent or reported busy. Pod.boot resolves after this,
+ * so nothing sees the mount point before. A failed mount leaves the guest without it (warned).
+ */
+async function mountShares(agent: AgentBackend, shares: ShareAttachment[], host: PodHost, onLog?: (level: string, text: string) => void): Promise<void> {
+  for (const s of shares) {
+    if (!s.mountPoint) continue;
+    try {
+      await agent.mount(s.id, s.mountPoint, "9p", `trans=virtio,version=9p2000.L,msize=${s.msize},cache=none,access=client,posixacl`);
+      host.mark(`mounted ${s.mountPoint}`);
+    } catch (e) {
+      // The virtio channel of a mounted tag is busy: an older agent that did not check.
+      if ((e as WebPodError).code === "EBUSY") host.mark(`mounted ${s.mountPoint} (already)`);
+      else onLog?.("warn", `mount ${s.id} on ${s.mountPoint}: ${(e as Error).message}`);
+    }
+  }
+}
 
 /** Snapshot metadata is string-valued (FS Worker snapshot index). */
 const stringMeta = (meta: Record<string, unknown>): Record<string, string> =>
@@ -293,6 +314,7 @@ async function bootEngine(
     // A resumed guest has the snapshot's clock and RNG state: reset both (every resumed Pod would
     // otherwise share the same RNG).
     if (snapshot !== undefined) await agent.reseed();
+    await mountShares(agent, fsAttachment?.shares ?? [], host, options.onLog);
   } catch (e) {
     await host.stop();
     throw e;

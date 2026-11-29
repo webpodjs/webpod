@@ -8,6 +8,7 @@ export type WebPodErrorCode =
   | "EACCES"
   | "EPERM"
   | "EXDEV"
+  | "EBUSY"
   | "EIO"
   | "ECONNREFUSED"
   | "ECONNRESET"

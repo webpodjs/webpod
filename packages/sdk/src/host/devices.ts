@@ -183,7 +183,14 @@ export function netWorker(url: string, options: NetWorkerOptions = {}): NetWorke
       .then(getToken)
       .then((token) => reply({ token: String(token) }), (e) => reply({ error: String((e as Error)?.message ?? e) }));
   };
-  worker = new DeviceWorker(url, { ...options, onMessage });
+  // A boot that ends detaches (stops) the Worker; the next attach (the cold boot after a warm
+  // resume that failed, or a new Pod with the same attachment) starts a fresh one.
+  let stopped = false;
+  const start = () => {
+    worker = new DeviceWorker(url, { ...options, onMessage });
+    stopped = false;
+  };
+  start();
   const mac = options.mac ?? "52:54:00:12:34:56";
   let attached = false;
   let member: { lan: Map<number, LanMember>; me: LanMember } | null = null;
@@ -194,13 +201,16 @@ export function netWorker(url: string, options: NetWorkerOptions = {}): NetWorke
     member = null;
   };
   return {
-    worker,
+    get worker() {
+      return worker;
+    },
     mac,
     configure(n, key) {
       network = n;
       if (key !== undefined) caKey = key;
     },
     async attach(rings: DeviceRings) {
+      if (stopped) start();
       const config = workerNetworkConfig(network);
       const lanName = typeof network.lan === "string" ? network.lan : network.lan?.name;
       let me: LanMember | null = null;
@@ -246,7 +256,9 @@ export function netWorker(url: string, options: NetWorkerOptions = {}): NetWorke
     openPort(port: MessagePort) {
       worker.post({ type: "inbound", port }, [port]);
     },
-    detach: () => {
+    detach() {
+      stopped = true;
+      attached = false;
       leave();
       return worker.stop();
     },
@@ -320,11 +332,13 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
   };
   const blocks: BlockAttachment[] = [];
   const shares: ShareAttachment[] = [];
+  const ws = (init.workspace as { mountPoint?: string } | undefined) ?? undefined;
   for (const v of volumes) {
     if (v.class === "9p") {
       shares.push({
         id: v.id,
         msize: v.msize,
+        mountPoint: ws?.mountPoint ?? "/workspace",
         async attach(rings: DeviceRings) {
           live.add(`9p:${v.id}`);
           await worker.request({ type: "attach", id: v.id, ...rings }, (m) => m.type === "ready" && m.id === v.id);
@@ -347,7 +361,6 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
       });
     }
   }
-  const ws = (init.workspace as { mountPoint?: string } | undefined) ?? undefined;
   return {
     worker,
     blocks,
