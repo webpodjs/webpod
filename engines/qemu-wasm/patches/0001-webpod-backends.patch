@@ -320,11 +320,71 @@ index 3a64dd8..750c30a 100644
  if have_tpm
    system_ss.add(files('tpm.c'))
  endif
+diff --git a/tcg/region.c b/tcg/region.c
+index 6626e6a..9afee70 100644
+--- a/tcg/region.c
++++ b/tcg/region.c
+@@ -556,6 +556,14 @@ static int alloc_code_gen_buffer_anon(size_t size, int prot,
+ {
+     void *buf;
+ 
++#if defined(EMSCRIPTEN) && defined(CONFIG_WEBPOD_CHARDEV)
++    /* webpod: fresh zero memory above the break, see qemu_ram_mmap(). */
++    buf = size <= (1u << 30) ? sbrk(size) : MAP_FAILED;
++    if (buf == (void *)-1) {
++        buf = MAP_FAILED;
++    }
++    if (buf == MAP_FAILED)
++#endif
+     buf = mmap(NULL, size, prot, flags, -1, 0);
+     if (buf == MAP_FAILED) {
+         error_setg_errno(errp, errno,
 diff --git a/tcg/wasm32.c b/tcg/wasm32.c
-index d60ce4b..6cabcfe 100644
+index d60ce4b..cc6797e 100644
 --- a/tcg/wasm32.c
 +++ b/tcg/wasm32.c
-@@ -81,6 +81,11 @@ EM_JS(int, instantiate_wasm, (), {
+@@ -63,24 +63,39 @@ EM_JS(int, instantiate_wasm, (), {
+         for (var i = 0; i < import_vec_size / 4; i++) {
+             helper[i] = wasmTable.get(memory_v.getInt32(import_vec_begin + i * 4, true));
+         }
+-        const mod = new WebAssembly.Module(wasmBytes);
+-        const inst = new WebAssembly.Instance(mod, {
+-                "env": {
+-                    "buffer": wasmMemory,
+-                        },
+-                    "helper": helper,
+-                        });
+-
+-        Module.__wasm32_tb.inst_gc_registry.register(inst, "instance");
+-
+-        const fidx = addFunction(inst.exports.start, 'ii');
+-
+-        return fidx;
++        // webpod: 0 when the module cannot be compiled or instantiated, typically because the
++        // process is out of executable memory (Firefox: about 1 GiB per process, at least
++        // 64 KiB per module, shared by every Worker of the page). The caller keeps running
++        // the TB in TCI and keeps fewer modules alive.
++        try {
++            const mod = new WebAssembly.Module(wasmBytes);
++            const inst = new WebAssembly.Instance(mod, {
++                    "env": {
++                        "buffer": wasmMemory,
++                            },
++                        "helper": helper,
++                            });
++
++            const fidx = addFunction(inst.exports.start, 'ii');
++            Module.__wasm32_tb.inst_gc_registry.register(inst, "instance");
++            return fidx;
++        } catch (e) {
++            if (!Module.__wasm32_tb.failed) {
++                Module.__wasm32_tb.failed = true;
++                err("webpod: TB module instantiation failed, keeping fewer modules: " + e);
++            }
++            return 0;
++        }
+ });
+ 
  __thread bool initdone = false;
  __thread int cur_core_num = -1;
  __thread int export_vec_off = -1;
@@ -336,7 +396,42 @@ index d60ce4b..6cabcfe 100644
  __thread int counter_vec_off = -1;
  __thread int all_cores_num = -1;
  int cur_core_num_max = 0;
-@@ -1329,16 +1334,22 @@ uintptr_t QEMU_DISABLE_CFI tcg_qemu_tb_exec(CPUArchState *env,
+@@ -116,7 +131,7 @@ __thread static int to_remove_instance_idx = 0;
+ 
+ static bool can_add_instance()
+ {
+-    return qatomic_read(&instance_alive_global) < MAX_INSTANCE_ALIVE;
++    return qatomic_read(&instance_alive_global) < webpod_stats.jit_max_modules;
+ }
+ 
+ static void inc_instance_local()
+@@ -141,6 +156,7 @@ static void check_instance_garbage_collected()
+         qatomic_sub(&instance_alive_global, instance_garbage_collected_local);
+         instance_alive_local -= instance_garbage_collected_local;
+         instance_garbage_collected_local = 0;
++        webpod_stats.jit_live_modules = qatomic_read(&instance_alive_global);
+     }
+ }
+ 
+@@ -172,6 +188,7 @@ static void add_instance_running_local(int fidx, void *tb_ptr)
+     instance_running_end  = (instance_running_end+1)%INSTANCE_RUNNING_LEN;
+     inc_instance_local();
+     qatomic_inc(&instance_alive_global);
++    webpod_stats.jit_live_modules = qatomic_read(&instance_alive_global);
+ 
+ }
+ 
+@@ -258,6 +275,9 @@ void init_wasm32()
+         ctx.stack128 = (uint64_t*)malloc(TCG_STATIC_CALL_ARGS_SIZE + TCG_STATIC_FRAME_SIZE);
+         ctx.tci_tb_ptr = (uint32_t*)&tci_tb_ptr;
+         init_wasm32_js((int)&ctx.tb_ptr, cur_core_num, (int)to_remove_instance, (int)&to_remove_instance_idx, (int)&instance_garbage_collected_local);
++        if (webpod_stats.jit_max_modules <= 0 || webpod_stats.jit_max_modules > MAX_INSTANCE_ALIVE) {
++            webpod_stats.jit_max_modules = MAX_INSTANCE_ALIVE;
++        }
+         initdone = true;
+     }
+ }
+@@ -1329,18 +1349,39 @@ uintptr_t QEMU_DISABLE_CFI tcg_qemu_tb_exec(CPUArchState *env,
          uint32_t res;
          int fidx = get_instance_running_local(ctx.tb_ptr);
          if (fidx > 0) {
@@ -354,11 +449,68 @@ index d60ce4b..6cabcfe 100644
          } else {
 +            double t0 = emscripten_get_now();
              int fidx = instantiate_wasm();
+-            add_instance_running_local(fidx, ctx.tb_ptr);
+-            res = ((wasm_func_ptr)(fidx))(&ctx);
 +            webpod_stats.instantiate_ms += emscripten_get_now() - t0;
-+            webpod_stats.instantiations++;
-             add_instance_running_local(fidx, ctx.tb_ptr);
-             res = ((wasm_func_ptr)(fidx))(&ctx);
++            if (fidx == 0) {
++                /* webpod: out of executable memory. Keep a quarter fewer modules alive than
++                 * now, evict the oldest, run this TB in TCI and compile it again later. */
++                int alive = qatomic_read(&instance_alive_global);
++                int cap = MAX(alive - alive / 4, 64);
++                webpod_stats.jit_failures++;
++                if (cap < webpod_stats.jit_max_modules) {
++                    webpod_stats.jit_max_modules = cap;
++                }
++                *(int32_t*)tb_counter_ptr = 0;
++                remove_instance_running_local();
++                check_instance_garbage_collected();
++                res = tcg_qemu_tb_exec_tci(env);
++            } else {
++                webpod_stats.instantiations++;
++                add_instance_running_local(fidx, ctx.tb_ptr);
++                res = ((wasm_func_ptr)(fidx))(&ctx);
++            }
          }
+         if ((uint32_t)ctx.tb_ptr == 0) {
+             return res;
+diff --git a/util/event_notifier-posix.c b/util/event_notifier-posix.c
+index 76420c5..404e77e 100644
+--- a/util/event_notifier-posix.c
++++ b/util/event_notifier-posix.c
+@@ -14,6 +14,10 @@
+ #include "qemu/cutils.h"
+ #include "qemu/event_notifier.h"
+ #include "qemu/main-loop.h"
++#ifdef CONFIG_WEBPOD_CHARDEV
++#include <emscripten/threading.h>
++#include "qemu/webpod-stats.h"
++#endif
+ 
+ #ifdef CONFIG_EVENTFD
+ #include <sys/eventfd.h>
+@@ -110,9 +114,22 @@ int event_notifier_set(EventNotifier *e)
+         return -1;
+     }
+ 
++#ifdef CONFIG_WEBPOD_CHARDEV
++    /*
++     * webpod: wake a main loop sleeping in qemu_poll_ns() (util/qemu-timer.c) before the write,
++     * a call proxied to the main runtime thread: what is signalled is dispatched without the fd.
++     * Again after it, for a poll that checked the fd in between.
++     */
++    qatomic_inc(&webpod_main_wake);
++    emscripten_futex_wake(&webpod_main_wake, INT_MAX);
++#endif
+     do {
+         ret = write(e->wfd, &value, sizeof(value));
+     } while (ret < 0 && errno == EINTR);
++#ifdef CONFIG_WEBPOD_CHARDEV
++    qatomic_inc(&webpod_main_wake);
++    emscripten_futex_wake(&webpod_main_wake, INT_MAX);
++#endif
+ 
+     /* EAGAIN is fine, a read must be pending.  */
+     if (ret < 0 && errno != EAGAIN) {
 diff --git a/util/main-loop.c b/util/main-loop.c
 index 797b640..c9c481a 100644
 --- a/util/main-loop.c
@@ -415,3 +567,94 @@ index 797b640..c9c481a 100644
      MainLoopPoll mlpoll = {
          .state = MAIN_LOOP_POLL_FILL,
          .timeout = UINT32_MAX,
+diff --git a/util/mmap-alloc.c b/util/mmap-alloc.c
+index 8c8708c..5f59f57 100644
+--- a/util/mmap-alloc.c
++++ b/util/mmap-alloc.c
+@@ -252,6 +252,21 @@ void *qemu_ram_mmap(int fd,
+ {
+ #if defined(EMSCRIPTEN)
+     void *ptr;
++#ifdef CONFIG_WEBPOD_CHARDEV
++    /*
++     * webpod: anonymous RAM comes straight from above the break. That memory was never used: wasm
++     * memory starts and grows zero-filled, and the break never goes down (built with
++     * --disable-malloc-trim), so emscripten's anonymous mmap would only memset zeros again
++     * (~0.45 ms/MiB: guest RAM and the TCG buffer at every boot and resume).
++     */
++    if (fd == -1 && size + align <= (1u << 30)) {
++        ptr = sbrk(size + align);
++        if (ptr == (void *)-1) {
++            return MAP_FAILED;
++        }
++        return (void *)QEMU_ALIGN_UP((uintptr_t)ptr, align);
++    }
++#endif
+     ptr = mmap_activate(0, size + align, fd, qemu_map_flags, map_offset);
+     return (void *)QEMU_ALIGN_UP((uintptr_t)ptr, align);
+ #else
+diff --git a/util/qemu-timer.c b/util/qemu-timer.c
+index 6a0de33..daff27f 100644
+--- a/util/qemu-timer.c
++++ b/util/qemu-timer.c
+@@ -28,6 +28,11 @@
+ #include "qemu/lockable.h"
+ #include "sysemu/cpu-timers.h"
+ #include "sysemu/replay.h"
++#ifdef CONFIG_WEBPOD_CHARDEV
++#include <poll.h>
++#include <emscripten/threading.h>
++#include "qemu/webpod-stats.h"
++#endif
+ #include "sysemu/cpus.h"
+ 
+ #ifdef CONFIG_POSIX
+@@ -329,12 +334,47 @@ int qemu_timeout_ns_to_ms(int64_t ns)
+ }
+ 
+ 
++#ifdef CONFIG_WEBPOD_CHARDEV
++/*
++ * webpod: emscripten's poll() is a call proxied to the main runtime thread that only checks
++ * readiness and ignores the timeout, so the main loop spun on it: one proxied round trip per
++ * iteration, about 18k a second, a core busy while the guest idles. Check readiness without
++ * waiting; if nothing is ready, sleep on webpod_main_wake until an event notifier is set (bottom
++ * halves, aio_notify, timer changes from other threads all end in event_notifier_set) or the
++ * timeout expires. Woken by a notifier, return at once: bottom halves and timers are dispatched
++ * without fd readiness, and the next poll sees the notifier's fd. A sleep lasts at most 10 ms, so
++ * a readiness change that does not go through an event notifier (a glib wake-up from another
++ * thread) is still seen soon.
++ */
++int webpod_main_wake;
++
++static int webpod_poll(GPollFD *fds, guint nfds, int64_t timeout)
++{
++    unsigned seq = qatomic_read(&webpod_main_wake);
++    int ret = poll((struct pollfd *)fds, nfds, 0);
++    double ms;
++
++    if (ret != 0 || timeout == 0) {
++        return ret;
++    }
++    ms = timeout < 0 ? 10.0 : MIN((double)timeout / SCALE_MS, 10.0);
++    WEBPOD_STAT_INC(poll_sleeps);
++    emscripten_futex_wait(&webpod_main_wake, seq, ms);
++    if (qatomic_read(&webpod_main_wake) != seq) {
++        return 0;
++    }
++    return poll((struct pollfd *)fds, nfds, 0);
++}
++#endif
++
+ /* qemu implementation of g_poll which uses a nanosecond timeout but is
+  * otherwise identical to g_poll
+  */
+ int qemu_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
+ {
+-#ifdef CONFIG_PPOLL
++#if defined(CONFIG_WEBPOD_CHARDEV)
++    return webpod_poll(fds, nfds, timeout);
++#elif defined(CONFIG_PPOLL)
+     if (timeout < 0) {
+         return ppoll((struct pollfd *)fds, nfds, NULL, NULL);
+     } else {

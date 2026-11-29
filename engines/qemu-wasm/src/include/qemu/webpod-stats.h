@@ -1,11 +1,11 @@
 /*
  * webpod engine statistics, in shared memory so the host can read them at any time without going
  * through QMP (the main loop may be starved). Announced once as
- * Module.onWebpodChannel({ kind: "stats", offset }). Layout v3 (little-endian):
+ * Module.onWebpodChannel({ kind: "stats", offset }). Layout v4 (little-endian):
  *
  * 0 f64 instantiate_ms time spent instantiating TB wasm modules
  *    8 i32 threshold          TCI executions before a TB is compiled (WEBPOD_JIT_THRESHOLD)
- *   12 u32 version            3
+ *   12 u32 version            4
  *   16 u64 tci_execs          TB executions in the TCI interpreter
  *   24 u64 wasm_execs         TB executions as wasm modules
  *   32 u64 instantiations     TB modules instantiated
@@ -20,6 +20,16 @@
  *  104 u32 main_loop_phase    0 dispatching, 1 acquiring the glib context, 2 in poll,
  *                             3 re-acquiring the BQL (where a starved main loop sits)
  *  108 i32 poll_timeout_ms    timeout of the last main loop poll (-1 = none)
+ *  112 i32 jit_max_modules    TB modules kept alive at most (WEBPOD_JIT_MAX_MODULES; lowered
+ *                             when an instantiation fails for lack of executable memory)
+ *  116 u32 jit_live_modules   TB modules alive (instantiated and not yet garbage collected)
+ *  120 u32 jit_failures       TB module instantiations that failed (executable memory)
+ *  124 u32 watchdog_ticks     mailbox watchdog runs, written by the engine Worker (host/engine-worker.js):
+ *                             frozen while the main loop is stuck means that Worker is blocked
+ *  128 u64 poll_sleeps        main loop polls that found nothing ready and slept
+ *  136 u32 p9_inflight        9p requests in flight (hw/9pfs/webpod-9p.c): save a snapshot once
+ *                             it is 0 after stop
+ *  140 u32 (reserved)
  *
  * Counters are updated without atomics: approximate under MTTCG.
  *
@@ -45,6 +55,13 @@ typedef struct WebpodStats {
     uint64_t p9_ring_full;
     uint32_t main_loop_phase;
     int32_t poll_timeout_ms;
+    int32_t jit_max_modules;
+    uint32_t jit_live_modules;
+    uint32_t jit_failures;
+    uint32_t watchdog_ticks;
+    uint64_t poll_sleeps;
+    uint32_t p9_inflight;
+    uint32_t reserved;
 } WebpodStats;
 
 /* Defined in system/webpod-ram.c; weak so code linked into tools without it still builds. */
@@ -52,5 +69,11 @@ extern WebpodStats webpod_stats __attribute__((weak));
 
 #define WEBPOD_STAT_INC(field) \
     do { if (&webpod_stats) { webpod_stats.field++; } } while (0)
+
+/*
+ * Main loop wake-up word (util/qemu-timer.c): qemu_poll_ns() sleeps on it when nothing is ready,
+ * event_notifier_set() increments it and wakes the sleeper.
+ */
+extern int webpod_main_wake;
 
 #endif
