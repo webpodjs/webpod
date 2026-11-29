@@ -11,6 +11,8 @@ export default defineConfig({
   use: {
     baseURL: BASE,
     trace: 'retain-on-failure',
+    // The tls-origin fixture uses a generated test CA.
+    ignoreHTTPSErrors: true,
   },
   projects: [
     { name: 'chromium', use: { ...devices['Desktop Chrome'] } },

@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>WebPod report bridge</title>
+  <style>body { margin: 0; font: 13px ui-monospace, Menlo, monospace; } iframe { width: 100vw; height: 90vh; border: 0; }</style>
+</head>
+<body>
+  <p id="status">waiting…</p>
+  <iframe id="frame"></iframe>
+  <!--
+    Report bridge for pages that expose a result global but do not post it
+    (e.g. bench/net). Loads ?src=<same-origin path> in an iframe, waits for
+    window[?expr] (default __report) to be set, or calls window[?call]() once it
+    exists, then POSTs the value to /__report?id=<?report>. Serve the target via
+    WEBPOD_E2E_ROOTS so it is same-origin with this page.
+      /noiso/bridge.html?src=/noiso/index.html%3Fauto&report=<id>
+  -->
+  <script type="module">
+    const q = new URLSearchParams(location.search);
+    const frame = document.getElementById('frame');
+    const status = document.getElementById('status');
+    const expr = q.get('expr') ?? '__report';
+    const call = q.get('call');
+    const timeoutMs = Number(q.get('timeout') ?? 300) * 1000;
+    const started = performance.now();
+    let called = false;
+
+    async function post(value) {
+      const id = q.get('report');
+      window.__bridgeResult = value;
+      if (id) {
+        await fetch('/__report?id=' + encodeURIComponent(id), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(value),
+        });
+      }
+      status.textContent = 'reported';
+    }
+
+    function poll() {
+      if (performance.now() - started > timeoutMs) return post({ bridgeError: 'timeout waiting for ' + (call ?? expr) });
+      const w = frame.contentWindow;
+      try {
+        if (call && !called && typeof w?.[call] === 'function') {
+          called = true;
+          Promise.resolve(w[call]()).then(post, (e) => post({ bridgeError: String(e) }));
+          return;
+        }
+        if (!call && w?.[expr] !== undefined) return post(w[expr]);
+      } catch (e) {
+        return post({ bridgeError: String(e) });
+      }
+      setTimeout(poll, 200);
+    }
+
+    frame.src = q.get('src');
+    frame.onload = poll;
+  </script>
+</body>
+</html>

@@ -13,6 +13,7 @@
 //   /ws                           WebSocket echo (subprotocol echo.v1; see handleUpgrade)
 //   /ca.pem                       the test CA certificate (for guest trust stores)
 //   /nocors/*                     same endpoints without CORS headers
+//   /noexpose/*                   CORS allowed, but no Access-Control-Expose-Headers
 
 import { createCipheriv, createHash } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
@@ -27,6 +28,8 @@ const CORS = {
   'Timing-Allow-Origin': '*',
   'Cross-Origin-Resource-Policy': 'cross-origin',
 };
+
+const NO_EXPOSE = Object.fromEntries(Object.entries(CORS).filter(([k]) => k !== 'Access-Control-Expose-Headers'));
 
 const MAX_BYTES = 2 ** 31;
 const KEY = Buffer.alloc(16, 0x5a);
@@ -83,9 +86,10 @@ export function createEchoHandler({ caPem }) {
   return async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://localhost');
     let path = url.pathname;
-    const cors = !(path === '/nocors' || path.startsWith('/nocors/'));
-    if (!cors) path = path.slice('/nocors'.length) || '/';
-    const base = { 'Cache-Control': 'no-store', ...(cors ? CORS : {}) };
+    const prefix = ['/nocors', '/noexpose'].find((p) => path === p || path.startsWith(p + '/')) ?? '';
+    path = path.slice(prefix.length) || '/';
+    const headers = prefix === '/noexpose' ? NO_EXPOSE : prefix === '/nocors' ? {} : CORS;
+    const base = { 'Cache-Control': 'no-store', ...headers };
     const json = (status, obj, extra = {}) => {
       const body = JSON.stringify(obj);
       res.writeHead(status, { ...base, 'Content-Type': 'application/json', ...extra });
@@ -190,7 +194,7 @@ export function createEchoHandler({ caPem }) {
       if ((m = path.match(/^\/redirect\/(30[1278])$/))) {
         const to = url.searchParams.get('to') ?? '/headers';
         if (!to.startsWith('/') || to.startsWith('//')) return json(400, { error: 'to must be a local path' });
-        res.writeHead(Number(m[1]), { ...base, Location: (cors ? '' : '/nocors') + to });
+        res.writeHead(Number(m[1]), { ...base, Location: prefix + to });
         return res.end();
       }
       if (path === '/upload' && (req.method === 'POST' || req.method === 'PUT')) {
