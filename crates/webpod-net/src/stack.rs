@@ -64,7 +64,6 @@ impl FramePort for QueuePort {
 pub const RESPONSE_HIGH_WATER: usize = 256 * 1024;
 /// Bytes buffered from the guest per connection before we stop reading (TCP backpressure).
 const REQUEST_HIGH_WATER: usize = 256 * 1024;
-const TCP_BUFFER: usize = 64 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct QueueDevice {
@@ -392,8 +391,8 @@ impl NetStack {
         let id = InboundId(self.next_id);
         self.next_id += 1;
         let mut socket = tcp::Socket::new(
-            tcp::SocketBuffer::new(vec![0; TCP_BUFFER]),
-            tcp::SocketBuffer::new(vec![0; TCP_BUFFER]),
+            tcp::SocketBuffer::new(vec![0; self.config.tcp_rx_buffer]),
+            tcp::SocketBuffer::new(vec![0; self.config.tcp_tx_buffer]),
         );
         socket.set_nagle_enabled(false);
         let local_port = 49152 + (self.next_ephemeral % 16384);
@@ -849,8 +848,8 @@ impl NetStack {
         }
         let IpAddress::Ipv4(dst_ip) = dst.addr;
         let mut socket = tcp::Socket::new(
-            tcp::SocketBuffer::new(vec![0; TCP_BUFFER]),
-            tcp::SocketBuffer::new(vec![0; TCP_BUFFER]),
+            tcp::SocketBuffer::new(vec![0; self.config.tcp_rx_buffer]),
+            tcp::SocketBuffer::new(vec![0; self.config.tcp_tx_buffer]),
         );
         socket.set_nagle_enabled(false);
         if socket
