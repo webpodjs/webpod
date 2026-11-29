@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>webpod agent sandbox</title>
+    <style>
+      body { font: 14px system-ui, sans-serif; margin: 1.5em; max-width: 60em; }
+      textarea { width: 100%; height: 14em; font: 13px ui-monospace, monospace; }
+      pre { background: #f4f4f4; padding: 0.8em; white-space: pre-wrap; min-height: 3em; }
+      .row { display: flex; gap: 0.6em; align-items: center; margin: 0.6em 0; }
+      #status { color: #666; }
+    </style>
+  </head>
+  <body>
+    <h1>Agent code sandbox</h1>
+    <p id="status">Booting the pod…</p>
+    <div class="row">
+      <label>Allowed hosts <input id="allow" size="40" value="api.github.com" /></label>
+      <label>Timeout (s) <input id="timeout" type="number" value="20" min="1" style="width: 4em" /></label>
+    </div>
+    <textarea id="code" spellcheck="false">import { writeFileSync, readdirSync } from "node:fs";
+
+console.log("node", process.version, "on", process.platform);
+writeFileSync("result.json", JSON.stringify({ sum: 6 * 7 }));
+console.log("files:", readdirSync("."));
+try {
+  const r = await fetch("https://api.github.com/zen");
+  console.log("allowed host:", r.status, await r.text());
+} catch (e) {
+  console.log("allowed host failed:", e.cause?.code ?? e.message);
+}
+try {
+  await fetch("https://example.org/");
+  console.log("example.org reachable?!");
+} catch (e) {
+  console.log("example.org blocked:", e.cause?.code ?? e.message);
+}</textarea>
+    <div class="row"><button id="run" disabled>Run</button> <span id="meta"></span></div>
+    <h3>stdout</h3>
+    <pre id="stdout"></pre>
+    <h3>stderr</h3>
+    <pre id="stderr"></pre>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

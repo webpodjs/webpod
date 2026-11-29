@@ -116,16 +116,21 @@ the ext4 the initramfs formatted during the snapshot boot.
 
 `webpod-build snapshot <image> --engine <engine dist>` (`crates/webpod-build/src/snapshot.rs`)
 makes the snapshot with native QEMU 8.2 on **the engine's own command line**: it runs the engine's
-`buildArgs` (`engine-args.js`, else `engine-worker.js` with a `self` shim) under node for the
-pod's default device table (section 2, plus a `qmp` device), then swaps only the backends:
+`buildArgs` (`qemu-args.js`, else `engine-args.js` or `engine-worker.js` with a `self` shim) under
+node for the pod's default device table (section 2, plus a `qmp` device; without the `webpod-ws`
+9p share, see below), then swaps only the backends:
 
 | engine argument | native |
 |---|---|
 | `-object memory-backend-ram,id=webpod.ram,...,share=on` | `memory-backend-file`, same id and options, `mem-path=` a file in `/dev/shm` |
 | `-chardev webpod,id=wpN,...` | `-chardev socket,id=wpN,path=...,server=on,wait=off` (console, agent, QMP) |
 | `-drive...,file.driver=webpod,file.channel=wpN,...` | same options, `file.driver=file,file.filename=` root.erofs or data.img |
-| `-L /pack/`, `-kernel`, `-initrd` | the engine's packaged files (`webpod-guest.data`), extracted |
-| `-netdev webpod`, 9p | refused for now (not in the default table) |
+| `-L /pack/`, `-kernel`, `-initrd` | the engine's packaged files (`webpod-guest.data`), extracted (qboot, `vmlinux`, `initramfs.cpio`; `-bios qboot.rom` is resolved in that directory) |
+| `-netdev webpod`, `virtio-9p-webpod-pci` | refused or not available natively: build-time snapshots have no NIC and no 9p share |
+
+The 9p transport device exists only in the wasm build, so build-time snapshots are made without
+the workspace share and their layout has no `9p` line: a pod with a shared folder does not match
+and boots cold (until a native counterpart of `virtio-9p-webpod-pci` exists).
 
 Everything else (device order, `virtio-rng-pci`, ids, `-append`) is kept, so the PCI layout and
 the RAM block names match the wasm engine, and the firmware and option ROMs (migrated as RAM

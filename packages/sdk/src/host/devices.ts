@@ -1,6 +1,7 @@
 import type { NetPortSink } from "../net/protocol.js";
 import { type NetworkOptions, workerNetworkConfig } from "../net/options.js";
 import { WebPodError } from "../errors.js";
+import { hiddenNote, visibleDeadline, visibleTimeout } from "../timers.js";
 import type { BlockAttachment, DeviceRings, NetAttachment, ShareAttachment } from "./controller.js";
 
 /** `Worker` subset used for device Workers (node worker_threads in tests). */
@@ -73,19 +74,19 @@ export class DeviceWorker {
   request(message: unknown, match: (m: Reply) => boolean, transfer: Transferable[] = []): Promise<Reply> {
     if (this.#error) return Promise.reject(this.#error);
     return new Promise<Reply>((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const cancel = visibleTimeout(this.#timeoutMs, (hidden) => {
         this.#waiters.delete(waiter);
-        reject(new WebPodError("ENGINE_UNAVAILABLE", `device worker ${this.url}: no reply to ${(message as Reply).type}`));
-      }, this.#timeoutMs);
+        reject(new WebPodError("ENGINE_UNAVAILABLE", `device worker ${this.url}: no reply to ${(message as Reply).type}${hiddenNote(hidden)}`));
+      });
       const waiter = {
         type: String((message as Reply).type),
         match,
         resolve: (m: Reply) => {
-          clearTimeout(timer);
+          cancel();
           resolve(m);
         },
         reject: (e: unknown) => {
-          clearTimeout(timer);
+          cancel();
           reject(e);
         },
       };
@@ -169,18 +170,15 @@ export function netWorker(url: string, options: NetWorkerOptions = {}): NetWorke
     async caCertificate() {
       // Only an attached net Worker has a CA; one that cannot answer means no TLS interception.
       if (!attached) return "";
-      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeout = visibleDeadline(5000, () => new Error("timeout"));
       try {
-        const m = await Promise.race([
-          worker.request({ type: "ca" }, (r) => r.type === "ca"),
-          new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error("timeout")), 5000))),
-        ]);
+        const m = await Promise.race([worker.request({ type: "ca" }, (r) => r.type === "ca"), timeout.promise]);
         return String(m.pem ?? "");
       } catch {
         options.onLog?.("warn", "net worker did not provide a CA certificate; TLS interception will not be trusted");
         return "";
       } finally {
-        clearTimeout(timer);
+        timeout.cancel();
       }
     },
     openPort(port: MessagePort) {

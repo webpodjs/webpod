@@ -1,12 +1,14 @@
 // Renders the components on the SDK's in-memory backend; the test reads the DOM.
-import { createElement as h, useState } from "react";
+import { StrictMode, createElement as h, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "@xterm/xterm/css/xterm.css";
 import { Pod } from "@webpod/sdk";
 import { createMemoryBackend } from "@webpod/sdk/testing";
 import { PodFileTree, PodProvider, PodTerminal, useProcess, usePod } from "../../dist/index.js";
 
+window.__boots = 0;
 async function boot() {
+  window.__boots++;
   const pod = await Pod.boot({ backend: createMemoryBackend() });
   await pod.fs.mkdir("/w/sub", { recursive: true });
   await pod.fs.writeFile("/w/a.txt", "a");
@@ -38,4 +40,5 @@ function App() {
   );
 }
 
-createRoot(document.getElementById("root")).render(h(PodProvider, { boot, fallback: h("p", { id: "status" }, "booting") }, h(App)));
+// StrictMode mounts, unmounts and remounts: still one pod.
+createRoot(document.getElementById("root")).render(h(StrictMode, null, h(PodProvider, { boot, fallback: h("p", { id: "status" }, "booting") }, h(App))));
