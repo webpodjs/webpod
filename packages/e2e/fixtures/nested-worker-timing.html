@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Nested Worker timing</title></head>
+<body>
+  <!--
+    Wait / wake / timer precision in a dedicated Worker (depth 1) and in a Worker spawned by a
+    Worker (depth 2, like emscripten pthreads under the engine Worker). Per depth:
+    Atomics.wait(timeout) oversleep, notify -> wake latency (ping-pong RTT with a sibling at the
+    same depth), setTimeout(0/1/10) delay, and MessageChannel round trip.
+    Result: window.__nested; ?report=<id> POSTs it to /__report.
+  -->
+  <pre id="out">running…</pre>
+  <script type="module">
+    const src = `
+      const now = () => performance.now();
+      const pct = (a) => { a.sort((x, y) => x - y); return { p50: +a[Math.floor(a.length * 0.5)].toFixed(3), p90: +a[Math.floor(a.length * 0.9)].toFixed(3), max: +a[a.length - 1].toFixed(3) }; };
+      async function measure(sab) {
+        const a = new Int32Array(sab);
+        const out = {};
+        for (const ms of [1, 10, 50]) {
+          const s = [];
+          for (let i = 0; i < (ms === 50 ? 10 : 40); i++) { const t = now(); Atomics.wait(a, 3, 0, ms); s.push(now() - t - ms); }
+          out['waitOversleep' + ms + 'ms'] = pct(s);
+        }
+        for (const ms of [0, 1, 10]) {
+          const s = [];
+          for (let i = 0; i < 20; i++) { const t = now(); await new Promise((r) => setTimeout(r, ms)); s.push(now() - t); }
+          out['setTimeout' + ms] = pct(s);
+        }
+        const mc = new MessageChannel(); const s = [];
+        for (let i = 0; i < 200; i++) { const t = now(); await new Promise((r) => { mc.port2.onmessage = r; mc.port1.postMessage(0); }); s.push(now() - t); }
+        out.messageChannelRtt = pct(s);
+        return out;
+      }
+      // ping-pong between two siblings on word 0 (turn counter)
+      function pingPong(sab, me, iters) {
+        const a = new Int32Array(sab); const t = now();
+        for (let i = me; i < iters; i += 2) {
+          for (let v = Atomics.load(a, 0); v !== i; v = Atomics.load(a, 0)) Atomics.wait(a, 0, v, 1000);
+          Atomics.store(a, 0, i + 1); Atomics.notify(a, 0);
+        }
+        return (now() - t) / (iters / 2) * 1000;
+      }
+      self.onmessage = async (e) => {
+        const { op, sab, me, iters, depth, src } = e.data;
+        if (op === 'spawn') {
+          // depth-1 worker: spawn two depth-2 children and relay their results
+          const url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+          const kids = [new Worker(url), new Worker(url)];
+          const ask = (w, m) => new Promise((r) => { w.onmessage = (ev) => r(ev.data); w.postMessage(m); });
+          const timing = await ask(kids[0], { op: 'measure', sab: new SharedArrayBuffer(16) });
+          const pp = new SharedArrayBuffer(16);
+          const rtt = await Promise.all(kids.map((w, i) => ask(w, { op: 'pp', sab: pp, me: i, iters })));
+          kids.forEach((k) => k.terminate());
+          self.postMessage({ timing, pingPongRttUs: +rtt[0].toFixed(1) });
+        } else if (op === 'measure') {
+          self.postMessage(await measure(sab));
+        } else if (op === 'pp') {
+          self.postMessage(pingPong(sab, me, iters));
+        }
+      };`;
+    const url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+    const ask = (w, m) => new Promise((r) => { w.onmessage = (ev) => r(ev.data); w.postMessage(m); });
+    const iters = 2000;
+    const d1 = [new Worker(url), new Worker(url)];
+    const timing1 = await ask(d1[0], { op: 'measure', sab: new SharedArrayBuffer(16) });
+    const pp = new SharedArrayBuffer(16);
+    const rtt1 = await Promise.all(d1.map((w, i) => ask(w, { op: 'pp', sab: pp, me: i, iters })));
+    const depth2 = await ask(d1[0], { op: 'spawn', iters, src });
+    d1.forEach((w) => w.terminate());
+    const result = (window.__nested = { userAgent: navigator.userAgent, depth1: { timing: timing1, pingPongRttUs: +rtt1[0].toFixed(1) }, depth2 });
+    document.getElementById('out').textContent = JSON.stringify(result, null, 2);
+    const id = new URLSearchParams(location.search).get('report');
+    if (id) await fetch('/__report?id=' + encodeURIComponent(id), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(result) });
+  </script>
+</body>
+</html>

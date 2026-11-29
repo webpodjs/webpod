@@ -239,6 +239,20 @@ Worker 1.12 s (engine start to rings 1.02 s, RAM fill 10 ms), guest continues an
 Block path (in-memory disk, same setup): `mke2fs` on 64 MiB, 2 MiB random write, umount, mount,
 `md5sum -c`: 16 s including the shell round trips, 580 read and 37 write requests, 4.3 MB each way.
 
+## Browser notes
+
+- Engine threads do not use `Atomics.waitAsync` (`webpod-pre.js`, linked with `--pre-js`):
+  emscripten's pthread mailbox prefers it, and in JavaScriptCore its wake-ups between Workers are
+  lost or delayed up to a 30 s timeout, which starved QEMU's main loop (boot took minutes in
+  Safari, never finished in Playwright WebKit). Found by.
+- Guest code translation is built without Asyncify instrumentation (`asyncify-remove.json`), so
+  its large functions stay below JSC's optimisation limit. Execution-side code stays
+  instrumented, and virtio-blk kicks from a vCPU run on the main loop (as with ioeventfd): block
+  coroutines must never switch on a vCPU stack.
+
+Boot to shell with a 64 MiB disk (headless, Linux, 4 cores; measured before the guest
+changes): Chromium 11.1 s, Firefox 15.5-16.0 s, WebKit 15.3-16.6 s.
+
 ## Known issues
 
 - QEMU's own stdio chardev does not resume reading for virtconsole under emscripten (output works,

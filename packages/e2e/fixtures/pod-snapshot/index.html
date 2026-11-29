@@ -45,6 +45,8 @@
           fs,
           snapshot: phase === "resume" ? "warm" : undefined,
           snapshotFallback: false,
+          // Slow engines (Safari cold boot takes minutes): ?bootTimeout=<ms> raises the hello timeout.
+          ...(q.has("bootTimeout") ? { bootTimeoutMs: Number(q.get("bootTimeout")) } : {}),
           onLog: (l, t) => log(`[engine ${l}] ${t}`),
           onConsole: (b) => {
             const s = new TextDecoder().decode(b);
