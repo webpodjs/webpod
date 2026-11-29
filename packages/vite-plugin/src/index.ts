@@ -245,51 +245,32 @@ export async function bootPod(options = {}) {
   const log = {
     onLog: options.onLog ?? ((level, text) => (level === "warn" || level === "error") && console.warn("[webpod]", text)),
   };
-  let volumes = null;
   const init = {
     podId: id, imageUrl: image.imageUrl, manifestUrl: image.manifestUrl,
     // The shared /workspace (9p) by default, as webpod-build's boot snapshots have it.
     dataSize: options.dataSize ?? 2 ** 31, workspace: options.workspace === false ? false : {}, ...options.fs,
   };
-  const openFs = () => fsWorker(urls.fsWorker, init, { ...log, onMessage: (m) => m.type === "volumes" && (volumes = m) });
-  const boot = (fs, snapshot) =>
-    Pod.boot({
-      memory: options.memory ?? "1GiB",
-      cpus: options.cpus,
-      persist: id,
-      isolation: "require",
-      network: options.network || undefined,
-      engine: {
-        manifestUrl: urls.engineManifest,
-        fs,
-        // A net Worker serves one engine: every boot gets its own.
-        net: options.network === false || !urls.netWorker ? undefined : netWorker(urls.netWorker, log),
-        snapshot,
-        snapshotFallback: false,
-        // Boot snapshots are made with it (webpod-build snapshot's default): the binding matches.
-        cmdline: options.cmdline ?? "init_on_free=1",
-        ...log,
-        onConsole: options.onConsole,
-      },
-    });
-  let fs = await openFs();
-  // A new pod of an image with a boot snapshot: its data disk, then its memory. Anything that
-  // does not match (engine, memory, cmdline, devices, image) boots cold instead.
-  const bootUrl = options.boot ?? image.boot;
-  if (bootUrl && volumes?.dataFresh === true) {
-    try {
-      await fs.worker.request({ type: "fetch-boot-snapshot", url: bootUrl, name: "boot" }, (m) => m.type === "boot-snapshot");
-      await fs.worker.request({ type: "restore", name: "boot" }, (m) => m.type === "restored");
-      // Taken with no DHCP server: udhcpc is still asking, and the net Worker answers (as on a
-      // cold boot, the lease comes shortly after the agent is ready).
-      return await boot(fs, "boot");
-    } catch (e) {
-      log.onLog("warn", "boot snapshot not resumed (" + (e?.message ?? e) + "); cold boot");
-      await fs.worker.stop();
-      fs = await openFs();
-    }
-  }
-  return boot(fs, undefined);
+  // A new pod of an image with a boot snapshot resumes it instead of booting Linux (the SDK boots
+  // cold if anything does not match: engine, memory, cmdline, devices, image).
+  const bootSnapshot = (options.boot ?? image.boot) || undefined;
+  return Pod.boot({
+    // Left unset with a boot snapshot: the SDK takes it from its boot.json (as the vCPUs and cmdline).
+    memory: options.memory ?? (bootSnapshot ? undefined : "1GiB"),
+    cpus: options.cpus,
+    persist: id,
+    isolation: "require",
+    network: options.network || undefined,
+    engine: {
+      manifestUrl: urls.engineManifest,
+      // A factory: a snapshot that does not resume falls back to a cold boot on a new FS Worker.
+      fs: () => fsWorker(urls.fsWorker, init, log),
+      net: options.network === false || !urls.netWorker ? undefined : netWorker(urls.netWorker, log),
+      bootSnapshot,
+      cmdline: options.cmdline,
+      ...log,
+      onConsole: options.onConsole,
+    },
+  });
 }
 `;
 }
