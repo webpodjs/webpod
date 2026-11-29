@@ -3,7 +3,11 @@
 //! ```text
 //! webpod-cors-proxy [--listen 127.0.0.1:8791] [--secret-env NAME | --ed25519-public-key HEX | --no-auth]
 //!                   [--allow-origin ORIGIN,...] [--allow-private] [--max-body BYTES]
+//!                   [--extra-ca PEM_FILE]
 //! ```
+//!
+//! `--extra-ca` adds trust anchors for upstream TLS, e.g. the CA of a TLS-intercepting egress
+//! gateway, which the web PKI roots do not include.
 //!
 //! Without a token verifier the proxy is open: only acceptable on localhost for development.
 
@@ -12,7 +16,7 @@ use webpod_relay::Verifier;
 
 fn usage() -> ! {
     eprintln!(
-        "usage: webpod-cors-proxy [--listen ADDR] (--secret-env NAME | --ed25519-public-key HEX | --no-auth) [--allow-origin O,..] [--allow-private] [--max-body BYTES]"
+        "usage: webpod-cors-proxy [--listen ADDR] (--secret-env NAME | --ed25519-public-key HEX | --no-auth) [--allow-origin O,..] [--allow-private] [--max-body BYTES] [--extra-ca PEM_FILE]"
     );
     std::process::exit(2)
 }
@@ -79,6 +83,18 @@ async fn main() {
     }
     if let Some(n) = opts.get("--max-body").and_then(|n| n.parse().ok()) {
         config.max_body = n;
+    }
+    if let Some(path) = opts.get("--extra-ca") {
+        let loaded = std::fs::read(path)
+            .map_err(|e| e.to_string())
+            .and_then(|pem| webpod_cors_proxy::load_certificates(&pem));
+        match loaded {
+            Ok(certs) => config.extra_roots = certs,
+            Err(e) => {
+                eprintln!("webpod-cors-proxy: --extra-ca {path}: {e}");
+                std::process::exit(2);
+            }
+        }
     }
     match webpod_cors_proxy::bind(addr, config).await {
         Ok((local, task)) => {
