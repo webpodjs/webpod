@@ -111,8 +111,13 @@ COPY webpod-pre.js asyncify-remove.json emsdk-futex-cap.patch /build/
 # wake-ups on some kernels must not hang a thread); the pthread libc is rebuilt with it.
 RUN cd /emsdk/upstream/emscripten && patch -p1 < /build/emsdk-futex-cap.patch && \
     rm -f cache/sysroot/lib/wasm32-emscripten/libc-mt*.a
-ENV WEBPOD_CFLAGS=""
-ENV WEBPOD_LDFLAGS="--pre-js=/build/webpod-pre.js"
+# - tb-regions.js: TB regions, a hot TB compiled together with the TBs it chains to into one wasm
+# function (patches/0003-tb-regions.patch). TB_REGIONS is the default number of TBs per region
+# (0 = one module per TB); WEBPOD_TB_REGIONS / boot.tbRegions override it at run time.
+COPY tb-regions.js /build/
+ARG TB_REGIONS=16
+ENV WEBPOD_CFLAGS="-DWEBPOD_TB_REGIONS_DEFAULT=$TB_REGIONS"
+ENV WEBPOD_LDFLAGS="--pre-js=/build/webpod-pre.js --pre-js=/build/tb-regions.js"
 ENV QEMU_CFLAGS="-O3 -Wno-error=unused-command-line-argument -matomics -mbulk-memory -DNDEBUG -DG_DISABLE_ASSERT -D_GNU_SOURCE -pthread -sPROXY_TO_PTHREAD=1 -sFORCE_FILESYSTEM -sALLOW_TABLE_GROWTH -sINITIAL_MEMORY=128MB -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=4032MB -sWASM_BIGINT -sMALLOC=mimalloc -sEXPORT_ES6=1"
 # - --disable-malloc-trim: the break never moves down, so memory taken from above it is still
 # zero: guest RAM and the TCG buffer come from sbrk without a memset (util/mmap-alloc.c,

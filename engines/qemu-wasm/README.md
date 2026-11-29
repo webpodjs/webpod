@@ -20,6 +20,7 @@ pinned to commit `0ef7b4e2`.
 | `src/hw/9pfs/webpod-9p.c` | `virtio-9p-webpod-pci`: virtio-9p transport, 9P2000.L messages forwarded over a ring pair |
 | `host/qemu-args.js` | QEMU argv for a boot message; shared by the engine Worker and native tools |
 | `host/engine-worker.js` | engine Worker implementing docs/host-engine.md |
+| `tb-regions.js`, `patches/0003-tb-regions.patch`, `test/` | TB regions: several TBs compiled into one wasm function (see "TB regions") |
 | `guest/` | kernel config, initramfs `/init`, guest Dockerfile |
 | `demo/` | demo page, static server, Playwright boot test |
 
@@ -124,10 +125,12 @@ from the device, default `org.webpod.agent`) and `blk` (virtio-blk-pci with the 
 `52:54:00:12:34:xx`, `vnet_hdr` must be false; frames for webpod-net's NetStack) are implemented.
 `jitThreshold` in the boot message (demo: `?jit=N`) sets how many TCI executions a TB needs before
 it is compiled to a wasm module (default 1500; `2147483647` = TCI only); `jitMaxModules` how many
-TB modules are kept alive at most (default 15000, Firefox 5000, see Browser notes). The engine
+TB modules are kept alive at most (default 15000, Firefox 5000, see Browser notes); `tbRegions`
+(demo: `?regions=N`) how many TBs are compiled together into one region at most (default 16, `0` =
+one module per TB; see "TB regions"). The engine
 announces its statistics as `{ type: "stats", offset }` (also `{ type: "jit" }` for older hosts): a
-struct in `memory`, layout v4 in `src/include/qemu/webpod-stats.h` (JIT: TCI/wasm executions,
-instantiations, rejects, failures, live modules and their limit, instantiate time; main loop
+struct in `memory`, layout v5 in `src/include/qemu/webpod-stats.h` (JIT: TCI/wasm executions,
+instantiations, rejects, failures, live modules and their limit, instantiate time, TB regions; main loop
 iterations, phase, last poll timeout and sleeps; contended BQL acquisitions and wait time;
 ring-full events for chardev, net, block and 9p; 9p requests in flight; mailbox watchdog runs).
 The host reads it at any time, even when the main loop is starved; `boot.statsIntervalMs` (demo `?statsms=N`) also posts `stats-sample` and a
@@ -179,6 +182,75 @@ state of a paused VM and skips disk inactivation (the host owns the disks).
 
 A full build from scratch takes a while (glib dominates); the dependency stages are cached by
 BuildKit, so rebuilding QEMU only reruns its own stages.
+
+## TB regions
+
+qemu-wasm compiles each hot TB to its own wasm module, and every TB-to-TB transition returns to
+`tcg_qemu_tb_exec()`, which looks the next TB's module up and calls it through the function table.
+With regions (`patches/0003-tb-regions.patch`, `tb-regions.js`), a TB that becomes hot is compiled
+together with the TBs reachable from it through chained jumps (`tb->jmp_dest`, breadth first, at
+most 16) into one module with one function:
+
+- member bodies are inlined into a dispatch loop; their returns become branches out of the member;
+- a chained `goto_tb` whose target is a member branches to it directly (forward: into the member;
+  backward: to the loop, then a chain of compares); about 70 % of the `goto_tb` sites in regions;
+- other exits (`exit_tb`, `goto_ptr`, `goto_tb` out of the region, and in the fiber build a helper
+  that unwinds for a coroutine switch) go back to the dispatch loop, which continues if the next TB
+  is a member still registered for this region (its export slot points to an `instance_info` of
+  this region) and returns to `tcg_qemu_tb_exec()` otherwise.
+
+In the thread-coroutine build (no Asyncify: a TB never returns half-way to be resumed), the TCG
+registers R0-R13, module globals in a TB module, also become locals of the region function, which
+the engine keeps in machine registers. TCG syncs its globals to env before every `goto_tb` and
+`exit_tb`, so the registers are dead when a TB starts; each member entry zeroes them so that they
+are not live around the dispatch loop. Helpers cannot reach the function's locals, so R2-R13 keep
+their values across calls as the backend requires. The fiber build keeps them in globals.
+
+TB code generation is unchanged: the merge rewrites the per-TB modules that tcg/wasm32 already
+emits. All members get an `instance_running[]` entry for the region's function and share a
+reference-counted region slot, so the module leaves the function table with its last entry. A region
+is one module for `jitMaxModules` and `jitLiveModules`; entries are bounded by the table of
+running instances. Direct
+branches need no extra checks: an invalidated TB is unchained (`tb_reset_jump` zeroes the jump
+slot, so the `goto_tb` leaves the region), and a region cannot run across a `tb_flush` (it is only
+entered from `tcg_qemu_tb_exec()`, which finds new TBs' export slots empty).
+
+Limits: 16 TBs by default (64 at most): regions average about 5 TBs, and larger limits gain little
+(see the sizes below) while each region costs compile time and repeats the code of members that
+already have a module of their own. 60 KB per function, below JavaScriptCore's ~85 KB limit for its
+optimizing tiers; members that do not fit are left out. One function per region also avoids
+Firefox's lazy tiering, which keeps many small per-TB functions in the baseline tier.
+
+Measured on the same build with `?regions=0` and the default 16 (fiber build of develop 5bcdb92;
+Playwright, 4-core x86_64 sandbox, 512 MiB, 1 vCPU; busybox in the initramfs guest, CoreMark 3000
+iterations from an Alpine EROFS root, 2 runs each):
+
+| | Chromium | Firefox | WebKit |
+|---|---|---|---|
+| `sh` loop, 100 000 iterations | 39.0-41.6 -> 27.0-27.8 s | 79.1-84.1 -> 41.9-46.2 s | 41.2-41.6 -> 30.2-36.0 s |
+| `gzip` 32 MiB of zeros | 5.5-6.1 -> 4.3-4.5 s | 7.3-7.5 -> 4.7 s | 6.5-6.9 -> 4.3 s |
+| CoreMark (median it/s) | 702 -> 967 (+38 %) | 403 -> 928 (+130 %) | 510 -> 1120 (+120 %) |
+| shell prompt | 4.9-5.2 -> 4.8-5.0 s | 6.2-6.3 -> 5.5-6.2 s | 7.2-7.3 -> 6.8-7.2 s |
+
+Thread-coroutine build (the default, develop bc096f2), one run each, `?regions=0` -> 16: `sh` loop
+Chromium 37.6 -> 25.6 s, Firefox 82.5 -> 43.6 s, WebKit 35.2 -> 26.1 s; CoreMark Chromium 670-804 ->
+1119-1149, Firefox 422-441 -> 1068-1095, WebKit 824-880 -> 1119-1282. Registers in locals on top
+(regions 16, globals -> locals): CoreMark Chromium 968-1186 -> 1235-1523 (2 runs), Firefox
+1010-1158 -> 1103-1235, WebKit 1071-1266 -> 1271-1442; `sh` loop Chromium 25.6-28.0 -> 25.0-25.4 s,
+Firefox 48.9 -> 43.4 s, WebKit 25.6 -> 22.6 s; boot to the shell 0.1 s slower in Chromium (larger
+functions to compile).
+
+Real devices (earlier prototype without direct branches): the `sh` loop is 35 % faster in
+Safari 27.2 and 34 % in iOS 18.6. Boot to the shell in Chromium builds about 440 regions of 4.9 TBs on
+average (72 % of their `goto_tb` sites branch directly), instantiates 581 modules instead of 1 434 and
+calls into wasm 2.4 M times instead of 9.8 M; merging adds about 0.2 s of instantiation time. Region
+size, Chromium, one run: 4 TBs: loop 29.4 s, CoreMark 860-1003; 8: 27.4 s, 984-1119; 16: 27.0-27.8 s,
+893-1145; 32: 25.6 s, 1071-1205.
+
+Settings: `TB_REGIONS=N engines/qemu-wasm/build.sh` sets the default (16; 0 builds without regions),
+`boot.tbRegions` / `WEBPOD_TB_REGIONS` overrides it per boot. Statistics (webpod-stats.h v5):
+`regionMax`, `regions`, `regionTbs`, `regionGotoTb`, `regionDirect`, `regionFails`. Unit tests
+on synthetic TB modules: `node --test 'engines/qemu-wasm/test/*.test.mjs'`.
 
 ## Demo
 
