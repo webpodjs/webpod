@@ -12,8 +12,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use webpod_agent_proto::{
-    DEFAULT_WINDOW, ExitStatus, GuestMsg, HostMsg, MAX_CHUNK, OutputStream, PROTOCOL_VERSION,
-    SpawnRequest, read_message, write_message,
+    DEFAULT_WINDOW, ExitStatus, GuestMsg, HostMsg, MAX_CHUNK, OUTPUT_FRAME_HEADER, OutputStream,
+    PROTOCOL_VERSION, SpawnRequest, finish_output_frame, read_message, write_message,
 };
 
 use crate::ca;
@@ -79,9 +79,34 @@ impl Proc {
 
 type Procs = Arc<Mutex<HashMap<u32, Arc<Proc>>>>;
 
+/// What the writer thread sends: messages, and Output frames the output loops built in place.
+enum Outgoing {
+    Msg(GuestMsg),
+    Frame(Vec<u8>),
+}
+
+/// The host has gone: nothing more can be sent.
+#[derive(Debug)]
+pub struct Closed;
+
+/// The writer thread's queue.
+#[derive(Clone)]
+pub struct Out(Sender<Outgoing>);
+
+impl Out {
+    pub fn send(&self, msg: GuestMsg) -> Result<(), Closed> {
+        self.0.send(Outgoing::Msg(msg)).map_err(|_| Closed)
+    }
+
+    fn frame(&self, frame: Vec<u8>) {
+        self.0.send(Outgoing::Frame(frame)).ok();
+    }
+}
+
 /// Runs a session until the host disconnects, then kills the processes it started.
 pub fn run<R: Read, W: Write + Send + 'static>(mut reader: R, writer: W) -> io::Result<()> {
-    let (out, rx) = mpsc::channel::<GuestMsg>();
+    let (tx, rx) = mpsc::channel::<Outgoing>();
+    let out = Out(tx);
     let writer_thread = thread::spawn(move || write_loop(writer, rx));
     out.send(hello()).ok();
 
@@ -106,12 +131,13 @@ pub fn run<R: Read, W: Write + Send + 'static>(mut reader: R, writer: W) -> io::
     result
 }
 
-fn write_loop<W: Write>(mut writer: W, rx: Receiver<GuestMsg>) {
-    for msg in rx {
-        if write_message(&mut writer, &msg)
-            .and_then(|()| writer.flush())
-            .is_err()
-        {
+fn write_loop<W: Write>(mut writer: W, rx: Receiver<Outgoing>) {
+    for item in rx {
+        let written = match &item {
+            Outgoing::Msg(msg) => write_message(&mut writer, msg),
+            Outgoing::Frame(frame) => writer.write_all(frame),
+        };
+        if written.and_then(|()| writer.flush()).is_err() {
             return;
         }
     }
@@ -134,7 +160,7 @@ fn reset(procs: &Procs, watches: &Watches) {
     }
 }
 
-fn handle(msg: HostMsg, procs: &Procs, watches: &Watches, out: &Sender<GuestMsg>) {
+fn handle(msg: HostMsg, procs: &Procs, watches: &Watches, out: &Out) {
     let lookup = |id: u32| {
         let proc = procs.lock().unwrap().get(&id).cloned();
         if proc.is_none() {
@@ -269,7 +295,7 @@ fn handle(msg: HostMsg, procs: &Procs, watches: &Watches, out: &Sender<GuestMsg>
 }
 
 /// Runs `op` off the reader thread and answers with GuestMsg::Result.
-fn reply(out: &Sender<GuestMsg>, req: u32, op: impl FnOnce() -> io::Result<()> + Send + 'static) {
+fn reply(out: &Out, req: u32, op: impl FnOnce() -> io::Result<()> + Send + 'static) {
     let out = out.clone();
     thread::spawn(move || {
         let (errno, message) = match op() {
@@ -372,7 +398,7 @@ fn start(req: &SpawnRequest) -> io::Result<Started> {
     }
 }
 
-fn spawn(req: SpawnRequest, procs: &Procs, out: &Sender<GuestMsg>) {
+fn spawn(req: SpawnRequest, procs: &Procs, out: &Out) {
     let id = req.id;
     if procs.lock().unwrap().contains_key(&id) {
         let message = format!("process id {id} is in use");
@@ -454,13 +480,7 @@ fn spawn(req: SpawnRequest, procs: &Procs, out: &Sender<GuestMsg>) {
     });
 }
 
-fn stdin_loop(
-    id: u32,
-    mut stdin: File,
-    rx: Receiver<Vec<u8>>,
-    is_pty: bool,
-    out: &Sender<GuestMsg>,
-) {
+fn stdin_loop(id: u32, mut stdin: File, rx: Receiver<Vec<u8>>, is_pty: bool, out: &Out) {
     for data in &rx {
         if stdin.write_all(&data).is_err() {
             break;
@@ -485,31 +505,45 @@ fn stdin_loop(
     }
 }
 
-fn output_loop(id: u32, stream: OutputStream, mut src: File, proc: &Proc, out: &Sender<GuestMsg>) {
+fn read_retrying(src: &mut File, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match src.read(buf) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            r => return r,
+        }
+    }
+}
+
+/// Bulk output (a read at least this large) also takes what else is already in the pipe.
+const COALESCE_MIN: usize = 4096;
+
+fn output_loop(id: u32, stream: OutputStream, mut src: File, proc: &Proc, out: &Out) {
     let window = proc.window(stream);
-    let mut buf = vec![0u8; MAX_CHUNK];
     while let Some(credit) = window.take(MAX_CHUNK as u32) {
-        let read = loop {
-            match src.read(&mut buf[..credit as usize]) {
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                r => break r,
-            }
-        };
-        match read {
+        let credit = credit as usize;
+        // The Output frame is built around the read: no copy between the pipe and the transport.
+        let mut frame = vec![0u8; OUTPUT_FRAME_HEADER + credit];
+        let mut n = match read_retrying(&mut src, &mut frame[OUTPUT_FRAME_HEADER..]) {
             // EOF, or EIO from a PTY master once the last slave fd is closed.
             Ok(0) | Err(_) => return,
-            Ok(n) => {
-                window.release(credit - n as u32);
-                if !proc.live.load(std::sync::atomic::Ordering::SeqCst) {
-                    continue;
-                }
-                out.send(GuestMsg::Output {
-                    id,
-                    stream,
-                    data: buf[..n].to_vec(),
-                })
-                .ok();
+            Ok(n) => n,
+        };
+        // Fewer, larger frames for bulk output, without waiting for more (poll timeout 0).
+        while n >= COALESCE_MIN
+            && n < credit
+            && sys::poll_readable(src.as_raw_fd(), 0).unwrap_or(false)
+        {
+            match read_retrying(&mut src, &mut frame[OUTPUT_FRAME_HEADER + n..]) {
+                Ok(0) | Err(_) => break,
+                Ok(m) => n += m,
             }
         }
+        window.release((credit - n) as u32);
+        if !proc.live.load(std::sync::atomic::Ordering::SeqCst) {
+            continue;
+        }
+        frame.truncate(OUTPUT_FRAME_HEADER + n);
+        finish_output_frame(&mut frame, id, stream);
+        out.frame(frame);
     }
 }

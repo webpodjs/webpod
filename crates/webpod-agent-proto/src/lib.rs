@@ -1079,6 +1079,25 @@ pub fn read_message<M: Message, R: std::io::Read>(reader: &mut R) -> std::io::Re
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
+/// Bytes of an Output frame before its data: length prefix, tag, id, stream, data length.
+pub const OUTPUT_FRAME_HEADER: usize = 4 + 1 + 4 + 1 + 4;
+
+/// Completes an Output frame whose data was written in place after [`OUTPUT_FRAME_HEADER`] bytes:
+/// the result equals `GuestMsg::Output { id, stream, data }.to_frame()` without copying the data.
+pub fn finish_output_frame(frame: &mut [u8], id: u32, stream: OutputStream) {
+    assert!(
+        frame.len() >= OUTPUT_FRAME_HEADER,
+        "frame shorter than its header"
+    );
+    let body = (frame.len() - 4) as u32;
+    let data = (frame.len() - OUTPUT_FRAME_HEADER) as u32;
+    frame[0..4].copy_from_slice(&body.to_le_bytes());
+    frame[4] = tag::G_OUTPUT;
+    frame[5..9].copy_from_slice(&id.to_le_bytes());
+    frame[9] = stream as u8;
+    frame[10..14].copy_from_slice(&data.to_le_bytes());
+}
+
 /// Writes one framed message to a blocking writer.
 pub fn write_message<M: Message, W: std::io::Write>(
     writer: &mut W,
@@ -1417,6 +1436,21 @@ mod tests {
             dec.next_message::<HostMsg>(),
             Err(DecodeError::BadLength(MAX_FRAME + 1))
         );
+    }
+
+    #[test]
+    fn output_frames_built_in_place() {
+        for data in [&b""[..], b"x", &[7u8; 5000][..]] {
+            let mut frame = vec![0u8; OUTPUT_FRAME_HEADER];
+            frame.extend_from_slice(data);
+            finish_output_frame(&mut frame, 0xdead_beef, OutputStream::Stderr);
+            let msg = GuestMsg::Output {
+                id: 0xdead_beef,
+                stream: OutputStream::Stderr,
+                data: data.to_vec(),
+            };
+            assert_eq!(frame, msg.to_frame());
+        }
     }
 
     #[test]
