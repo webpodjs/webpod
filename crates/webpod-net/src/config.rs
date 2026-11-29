@@ -33,6 +33,10 @@ pub struct NetConfig {
     pub sniff_timeout_ms: u64,
     /// Seed for the TCP stack (initial sequence numbers, ephemeral ports).
     pub random_seed: u64,
+    /// Receive buffer per gateway TCP connection (bounds the guest's upload window).
+    pub tcp_rx_buffer: usize,
+    /// Send buffer per gateway TCP connection (bounds bytes in flight towards the guest).
+    pub tcp_tx_buffer: usize,
 }
 
 impl Default for NetConfig {
@@ -53,6 +57,8 @@ impl Default for NetConfig {
             )],
             sniff_timeout_ms: 300,
             random_seed: 0x5765_6250_6f64,
+            tcp_rx_buffer: 256 * 1024,
+            tcp_tx_buffer: 256 * 1024,
         }
     }
 }

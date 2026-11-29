@@ -14,12 +14,20 @@
 //! - Status line and headers are delivered when `fetch()` resolves; the body is read from the
 //!   `ReadableStream` chunk by chunk, only while the stack has room for it.
 //! - Every status keeps its body; all readable headers are passed on (the stack splits combined
-//!   list values). `credentials: "omit"`, `cache: "no-store"`, `redirect: "follow"`.
+//!   list values). `credentials: "omit"`, `cache: "no-store"`, `redirect: "follow"`,
+//!   `referrerPolicy: "no-referrer"` (the host page URL is not leaked to targets).
 //! - Request bodies are buffered (up to [`WebEgressConfig::max_buffered_upload`]) unless
-//!   [`WebEgressConfig::stream_uploads`] is set and the browser supports `duplex: "half"`
-//!   (Chromium; the origin must speak HTTP/2+).
+//!   [`WebEgressConfig::stream_uploads`] is set, the feature test passes and the target is
+//!   `https:` (streaming needs HTTP/2; only Chromium supports it, Playwright WebKit misreports
+//!   it, Firefox would silently send `"[object ReadableStream]"`). A buffered copy is kept so a
+//!   failed streaming attempt is retried once, buffered, before any response arrived.
+//! - Firefox resolves `fetch()` only when the first body byte arrives, so the guest sees the
+//! status line no earlier than that.
 //! - On an https page, `http://` and `ws://` targets are upgraded (mixed content would be
 //!   blocked anyway), except localhost.
+//! - Browsers allow six HTTP/1.1 connections per origin: a request that starts while six others
+//!   to the same `http:` origin are still open gets `X-Webpod-Warning` (and a log line), so a
+//!   stall behind long polls or SSE streams is visible from the guest.
 //! - Failures are mapped to [`EgressError`] (the stack turns them into 502 + X-Webpod-Error).
 
 mod inbound;
@@ -39,8 +47,9 @@ use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{
     AbortController, BinaryType, CloseEvent, Headers, MessageEvent, ReadableStream,
-    ReadableStreamDefaultController, ReadableStreamDefaultReader, Request, RequestCache,
-    RequestCredentials, RequestInit, RequestMode, RequestRedirect, Response, WebSocket,
+    ReadableStreamDefaultController, ReadableStreamDefaultReader, ReferrerPolicy, Request,
+    RequestCache, RequestCredentials, RequestInit, RequestMode, RequestRedirect, Response,
+    WebSocket,
 };
 
 use crate::egress::{
@@ -149,6 +158,34 @@ struct Exchange {
     upload: Upload,
     state: Rc<ExState>,
     failed: bool,
+    /// Buffered copy of a streamed body, for the fallback retry (None once over the limit).
+    copy: Option<Vec<u8>>,
+    upload_ended: bool,
+    head_seen: bool,
+    retried: bool,
+    retry_on_end: bool,
+    /// `http:` origin, for the per-origin connection count.
+    origin: Option<String>,
+    /// Requests already open to the same origin when this one started (if over the limit).
+    crowded: Option<usize>,
+}
+
+/// Connections a browser opens per HTTP/1.1 origin.
+const HTTP1_CONNECTIONS_PER_ORIGIN: usize = 6;
+
+fn http_origin(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("http://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    Some(authority.to_ascii_lowercase())
+}
+
+fn new_state() -> Rc<ExState> {
+    Rc::new(ExState {
+        budget: Cell::new(crate::stack::RESPONSE_HIGH_WATER),
+        waker: RefCell::new(None),
+        cancelled: Cell::new(false),
+        abort: AbortController::new().ok(),
+    })
 }
 
 struct Socket {
@@ -164,6 +201,8 @@ pub struct WebEgress {
     sockets: HashMap<WebSocketId, Socket>,
     streaming_supported: bool,
     secure_page: bool,
+    /// Open fetches per `http:` origin.
+    open_per_origin: HashMap<String, usize>,
 }
 
 impl WebEgress {
@@ -175,6 +214,19 @@ impl WebEgress {
             shared: Rc::new(Shared::default()),
             exchanges: HashMap::new(),
             sockets: HashMap::new(),
+            open_per_origin: HashMap::new(),
+        }
+    }
+
+    fn release_origin(&mut self, id: ExchangeId) {
+        let origin = self.exchanges.get(&id).and_then(|e| e.origin.clone());
+        if let Some(o) = origin {
+            if let Some(n) = self.open_per_origin.get_mut(&o) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    self.open_per_origin.remove(&o);
+                }
+            }
         }
     }
 
@@ -199,13 +251,34 @@ impl WebEgress {
             };
             n += 1;
             match c {
-                Completion::Head(id, head) => stack.http_response_head(id, head),
+                Completion::Head(id, mut head) => {
+                    if let Some(ex) = self.exchanges.get_mut(&id) {
+                        ex.head_seen = true;
+                        if let (Some(n), Some(o)) = (ex.crowded, &ex.origin) {
+                            head.headers.push((
+                                "X-Webpod-Warning".into(),
+                                format!(
+                                    "browser-connection-limit: {n} other requests to {o} were open; browsers allow {HTTP1_CONNECTIONS_PER_ORIGIN} HTTP/1.1 connections per origin, so this one may have waited"
+                                ),
+                            ));
+                        }
+                    }
+                    stack.http_response_head(id, head)
+                }
+                Completion::Error(id, e) if self.retry_buffered(id, &e) => {
+                    log::info!(
+                        "fetch: streaming upload failed ({}); retrying buffered",
+                        e.message
+                    );
+                }
                 Completion::Data(id, data) => stack.http_response_data(id, &data),
                 Completion::End(id) => {
+                    self.release_origin(id);
                     self.exchanges.remove(&id);
                     stack.http_response_end(id);
                 }
                 Completion::Error(id, e) => {
+                    self.release_origin(id);
                     self.exchanges.remove(&id);
                     stack.http_response_error(id, e);
                 }
@@ -235,6 +308,37 @@ impl WebEgress {
         }
     }
 
+    /// After a failed streaming upload, retry once with the buffered copy. Returns true if the
+    /// error is absorbed by the retry.
+    fn retry_buffered(&mut self, id: ExchangeId, e: &EgressError) -> bool {
+        let Some(ex) = self.exchanges.get_mut(&id) else {
+            return false;
+        };
+        let streamed = matches!(ex.upload, Upload::Stream(_));
+        if !streamed
+            || ex.head_seen
+            || ex.retried
+            || ex.copy.is_none()
+            || !matches!(e.kind, EgressErrorKind::Network | EgressErrorKind::Other)
+        {
+            return false;
+        }
+        // The feature test lied (or the origin is HTTP/1.1): stop streaming from now on.
+        self.streaming_supported = false;
+        ex.retried = true;
+        ex.failed = false;
+        ex.state = new_state();
+        if ex.upload_ended {
+            let body = ex.copy.take().unwrap_or_default();
+            ex.upload = Upload::Buffer(Vec::new());
+            let body = (!body.is_empty()).then(|| JsValue::from(Uint8Array::from(&body[..])));
+            self.start_fetch(id, body, false);
+        } else {
+            ex.retry_on_end = true;
+        }
+        true
+    }
+
     fn upgrade(&self, url: &str, from: &str, to: &str) -> String {
         if !self.config.upgrade_insecure || !self.secure_page {
             return url.to_string();
@@ -255,6 +359,8 @@ impl WebEgress {
         init.set_credentials(RequestCredentials::Omit);
         init.set_cache(RequestCache::NoStore);
         init.set_mode(RequestMode::Cors);
+        init.set_referrer_policy(ReferrerPolicy::NoReferrer);
+        init.set_referrer("");
         if let Some(a) = &ex.state.abort {
             init.set_signal(Some(&a.signal()));
         }
@@ -314,21 +420,35 @@ impl Egress for WebEgress {
                 return;
             }
         };
-        let state = Rc::new(ExState {
-            budget: Cell::new(crate::stack::RESPONSE_HIGH_WATER),
-            waker: RefCell::new(None),
-            cancelled: Cell::new(false),
-            abort: AbortController::new().ok(),
-        });
-        let stream = self.streaming_supported && request.body != RequestBody::Empty;
+        let stream = self.streaming_supported
+            && request.body != RequestBody::Empty
+            && url.starts_with("https://");
         let mut ex = Exchange {
             url,
             method: request.method,
             headers: request.headers,
             upload: Upload::Buffer(Vec::new()),
-            state,
+            state: new_state(),
             failed: false,
+            copy: stream.then(Vec::new),
+            upload_ended: false,
+            head_seen: false,
+            retried: false,
+            retry_on_end: false,
+            origin: None,
+            crowded: None,
         };
+        if let Some(o) = http_origin(&ex.url) {
+            let n = self.open_per_origin.entry(o.clone()).or_insert(0);
+            if *n >= HTTP1_CONNECTIONS_PER_ORIGIN {
+                log::warn!(
+                    "fetch: {n} requests to http://{o} already open; the browser limits HTTP/1.1 to {HTTP1_CONNECTIONS_PER_ORIGIN} connections per origin, so this request waits"
+                );
+                ex.crowded = Some(*n);
+            }
+            *n += 1;
+            ex.origin = Some(o);
+        }
         if stream {
             match readable_stream() {
                 Ok((rs, controller)) => {
@@ -370,6 +490,13 @@ impl Egress for WebEgress {
             }
             Upload::Stream(c) => {
                 let _ = c.enqueue_with_chunk(&Uint8Array::from(chunk));
+                if let Some(copy) = &mut ex.copy {
+                    if copy.len() + chunk.len() > max {
+                        ex.copy = None;
+                    } else {
+                        copy.extend_from_slice(chunk);
+                    }
+                }
             }
         }
     }
@@ -390,11 +517,21 @@ impl Egress for WebEgress {
             }
             Upload::Stream(c) => {
                 let _ = c.close();
+                ex.upload_ended = true;
+                if ex.retry_on_end {
+                    ex.retry_on_end = false;
+                    let body = ex.copy.take().unwrap_or_default();
+                    ex.upload = Upload::Buffer(Vec::new());
+                    let body =
+                        (!body.is_empty()).then(|| JsValue::from(Uint8Array::from(&body[..])));
+                    self.start_fetch(id, body, false);
+                }
             }
         }
     }
 
     fn http_cancel(&mut self, id: ExchangeId) {
+        self.release_origin(id);
         if let Some(ex) = self.exchanges.remove(&id) {
             ex.state.cancelled.set(true);
             if let Some(a) = &ex.state.abort {
