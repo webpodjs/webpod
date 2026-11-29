@@ -26,12 +26,21 @@ const BLK_RING = 1 << 20;
 const NET_RING = 1 << 20;
 export const RAM_BLOCK_ID = "webpod.ram";
 const MiB = 1 << 20;
-// TCG translation buffer (-accel tb-size, MiB); QEMU allocates it whole from the wasm memory.
-export const TB_SIZE = 500;
+// Default TCG translation buffer (-accel tb-size, MiB; boot.tbSize overrides it). QEMU allocates
+// and zero-fills it whole from the wasm memory, so it counts fully towards the pod's footprint;
+// a boot uses about 80 MB of it.
+export const TB_SIZE = 256;
 // Wasm memory besides guest RAM and the TCG buffer: QEMU's heap and thread stacks, rings, and the
 // kernel and initramfs QEMU reads before copying them into guest RAM.
 const ENGINE_OVERHEAD = 256 * MiB;
 const WASM_PAGE = 64 << 10;
+
+/** TCG buffer size in MiB of a boot message (tbSize, default TB_SIZE). */
+export function tbSize(m) {
+  const n = m.tbSize ?? TB_SIZE;
+  if (!Number.isInteger(n) || n < 32 || n > 2048) throw new Error(`bad tbSize ${m.tbSize}`);
+  return n;
+}
 
 /** Guest RAM in bytes from a QEMU size: "512M", "1G", or a number of MiB. */
 export function ramBytes(memory = "512M") {
@@ -43,10 +52,10 @@ export function ramBytes(memory = "512M") {
 /**
  * Initial wasm memory of the engine for a boot message: guest RAM + TCG buffer + overhead, so that
  * booting does not grow the memory (the build starts at 128 MiB and may grow to 4032 MiB). A pod
- * reserves what its RAM needs instead of a fixed 2.3 GB (iOS refuses a second such engine).
+ * reserves what it needs instead of a fixed 2.3 GB (iOS refuses a second such engine).
  */
 export function initialMemory(m) {
-  const bytes = ramBytes(m.memory) + TB_SIZE * MiB + ENGINE_OVERHEAD;
+  const bytes = ramBytes(m.memory) + tbSize(m) * MiB + ENGINE_OVERHEAD;
   return Math.ceil(bytes / WASM_PAGE) * WASM_PAGE;
 }
 
@@ -69,7 +78,7 @@ export function buildArgs(m, { native = null } = {}) {
     "-machine", `pc,memory-backend=${RAM_BLOCK_ID}`,
     "-m", memory,
     "-smp", String(cpus),
-    "-accel", cpus > 1 ? `tcg,tb-size=${TB_SIZE},thread=multi` : `tcg,tb-size=${TB_SIZE}`,
+    "-accel", cpus > 1 ? `tcg,tb-size=${tbSize(m)},thread=multi` : `tcg,tb-size=${tbSize(m)}`,
     // qboot: minimal firmware, about 0.5 s faster than SeaBIOS under TCG. The kernel is an
     // uncompressed ELF vmlinux entered through PVH (no decompression, no real-mode setup) and the
     // initramfs an uncompressed cpio (guest/Dockerfile).

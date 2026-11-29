@@ -94,9 +94,9 @@ runs a shell on the console (the image's `/bin/sh`, else busybox) and reaps orph
 `engine-worker.js` is a module Worker speaking the protocol in `docs/host-engine.md`: `boot` with
 memory, cpus, extra kernel command line, the device table and absolute asset URLs; it answers
 `channels` (the wasm memory plus `toEngine`/`fromEngine` ring offsets per device), `started`, and
-`exit`/`error`. The wasm memory is created per boot with guest RAM + the TCG buffer (`tb-size`
-500 MiB) + 256 MiB (`initialMemory` in `qemu-args.js`; 1268 MiB for a 512 MiB pod instead of a
-fixed 2300 MiB), so booting does not grow it and RAM offsets stay valid in the `channels` buffer;
+`exit`/`error`. The wasm memory is created per boot with guest RAM + the TCG buffer (`boot.tbSize`
+MiB, default 256; QEMU zero-fills it, so it is committed whole) + 256 MiB (`initialMemory` in
+`qemu-args.js`; 1 GiB for a 512 MiB pod instead of a fixed 2300 MiB), so booting does not grow it and RAM offsets stay valid in the `channels` buffer;
 `{ type: "ram" }` also carries the current `memory` buffer. Device classes `console` (virtconsole, hvc0) and `agent` (virtserialport, name
 from the device, default `org.webpod.agent`) and `blk` (virtio-blk-pci with the device's `serial`,
 `sizeBytes`, `readOnly`; requests in the format of docs/abi.md "Block requests", e.g. served by
@@ -225,8 +225,8 @@ Remaining guest time (uptime): ~0.3 s until the delay loop, ~1.2 s of initcalls 
 initramfs unpack (5 MB, 1.4 s, overlapping with device initcalls), then /init and pod-init
 (~0.8 s). Firmware, ELF load and the first kernel steps before the guest clock starts take about
 2 s of page time (the guest clock is jiffies-based and also lags the page clock under load).
-The wasm memory of a 512 MiB pod is 1268 MiB and does not grow during boot; after boot the TCG
-buffer holds ~80 MB of its 500 MiB.
+The wasm memory of a 512 MiB pod was 1268 MiB here (tb-size 500; now 1024 MiB with the default
+256) and does not grow during boot; after boot the TCG buffer holds ~80 MB.
 
 Pod root (base image, Alpine 3.24, 8.4 MiB EROFS, fresh 64 MiB data disk, Chromium): init ready
 10.1 s (was 15.2 s); stages: initramfs 3.9 s, root-mounted 4.2 s, data-mounted 5.4 s (mkfs),

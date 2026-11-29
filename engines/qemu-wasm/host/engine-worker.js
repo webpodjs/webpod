@@ -5,10 +5,11 @@
 //                     jitThreshold?: n,   (TCI executions before a TB is compiled to wasm; default
 //                                          1500, 2147483647 = TCI only)
 //                     statsIntervalMs?: n, (post { type: "stats-sample" } and a log line every n ms)
-//                     wasmModule?: WebAssembly.Module }  (compiled engine, e.g. cached by the host)
-//                   { type: "prepare", assets, memory? }   (initialise the runtime ahead of boot:
-//                     compile, instantiate, load the guest package, start the pthread pool;
-//                     -> "prepared"; memory sizes the wasm memory, boot grows it if needed)
+//                     wasmModule?: WebAssembly.Module,  (compiled engine, e.g. cached by the host)
+//                     tbSize?: n }        (TCG buffer, MiB, default 256; memory = RAM + tbSize + 256 MiB)
+//                   { type: "prepare", assets, memory?, tbSize? }   (initialise the runtime ahead of
+//                     boot: compile, instantiate, load the guest package, start the pthread pool;
+//                     -> "prepared"; memory/tbSize size the wasm memory, boot grows it if needed)
 //                   { type: "stop" }
 //                   { type: "fs", id, op: "read" | "write" | "unlink", path, data? }
 //                     (emscripten FS of the engine, e.g. migration state files)
@@ -100,7 +101,7 @@ function prepare(assets, sizing) {
     }
     const mod = moduleFor(assets);
     mod.noInitialRun = true;
-    // prepare may carry the pod's memory; boot grows the memory if it needs more.
+    // prepare may carry the pod's memory / tbSize; boot grows the memory if it needs more.
     mod.INITIAL_MEMORY = initialMemory(sizing ?? {});
     const loader = await (await fetch(assets.dataLoader)).text();
     new Function("Module", loader)(mod);
@@ -209,7 +210,7 @@ async function boot(m) {
   } else {
     module = moduleFor(assets);
     module.arguments = args;
-    // Sized by guest RAM (qemu-args.js), so booting does not grow the memory.
+    // Sized by guest RAM and tbSize (qemu-args.js), so booting does not grow the memory.
     module.INITIAL_MEMORY = initialMemory(m);
     if (m.wasmModule instanceof WebAssembly.Module) {
       // A module compiled elsewhere (cloned by the host): skip compilation.

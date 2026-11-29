@@ -45,7 +45,10 @@ Host -> engine:
   kernelCmdline: string, // manifest default + SDK additions
   devices: DeviceSpec[],
   assets: Record<string, string>,
-  incoming?: true } // start paused (-incoming defer): memory snapshot restore
+  incoming?: true, // start paused (-incoming defer): memory snapshot restore
+  tbSize?: number } // QEMU-Wasm: TCG buffer in MiB (default 256; 32..2048). It
+                                        // is committed whole: the engine's memory is RAM + tbSize
+                                        // + 256 MiB. SDK: 256, 128 on mobile / deviceMemory <= 4
 { type: "stop" } // engine answers "exit"; host terminates after a grace period
 { type: "fs", id, op: "read" | "write" | "unlink", path, data? } // engine's emscripten FS (state files)
 
