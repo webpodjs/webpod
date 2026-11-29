@@ -1,6 +1,6 @@
 import { WebPodError } from "../errors.js";
 import type { HeaderList, InboundCommand, InboundReply, NetPortSink } from "./protocol.js";
-import { SKIP_REQUEST_HEADERS, SKIP_RESPONSE_HEADERS, TCP_INITIAL_CREDIT } from "./protocol.js";
+import { HTTP_INITIAL_CREDIT, SKIP_REQUEST_HEADERS, SKIP_RESPONSE_HEADERS, TCP_INITIAL_CREDIT } from "./protocol.js";
 
 function send(port: MessagePort, cmd: InboundCommand, transfer: Transferable[] = []): void {
   port.postMessage(cmd, transfer);
@@ -50,9 +50,19 @@ export function responseFromPort(port: MessagePort, method: string, signal?: Abo
   return new Promise((resolve, reject) => {
     let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
     let settled = false;
+    let done = false;
+    let unacked = 0;
     const finish = () => {
+      done = true;
       port.onmessage = null;
       port.close();
+    };
+    // Credit-based backpressure: acknowledge bytes once the consumer has room for more.
+    const ack = () => {
+      if (unacked > 0 && !done) {
+        send(port, { t: "ack", bytes: unacked });
+        unacked = 0;
+      }
     };
     signal?.addEventListener("abort", () => {
       send(port, { t: "cancel" });
@@ -77,22 +87,32 @@ export function responseFromPort(port: MessagePort, method: string, signal?: Abo
           const nullBody = method === "HEAD" || NULL_BODY.has(m.status);
           const body = nullBody
             ? null
-            : new ReadableStream<Uint8Array>({
-                start(c) {
-                  controller = c;
+            : new ReadableStream<Uint8Array>(
+                {
+                  start(c) {
+                    controller = c;
+                  },
+                  pull() {
+                    ack();
+                  },
+                  cancel() {
+                    send(port, { t: "cancel" });
+                    finish();
+                  },
                 },
-                cancel() {
-                  send(port, { t: "cancel" });
-                  finish();
-                },
-              });
+                { highWaterMark: HTTP_INITIAL_CREDIT, size: (chunk) => chunk.byteLength },
+              );
           settled = true;
           resolve(new Response(body, { status: m.status, statusText: m.statusText, headers }));
           break;
         }
-        case "data":
-          controller?.enqueue(toBytes(m.chunk));
+        case "data": {
+          const bytes = toBytes(m.chunk);
+          controller?.enqueue(bytes);
+          unacked += bytes.byteLength;
+          if ((controller?.desiredSize ?? 0) > 0) ack();
           break;
+        }
         case "end":
           controller?.close();
           finish();

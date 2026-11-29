@@ -69,6 +69,10 @@ struct Req {
     upload_done: bool,
     inbuf: Vec<u8>,
     phase: Phase,
+    /// Response bytes (as read from TCP) the consumer still accepts; `None` = unlimited.
+    credit: Option<usize>,
+    /// The guest's EOF arrived while reading was paused for credit.
+    eof_pending: bool,
 }
 
 /// HTTP/1.1 client for guest services.
@@ -120,9 +124,66 @@ impl HttpClient {
                 upload_done: req.body_length == Some(0),
                 inbuf: Vec::new(),
                 phase: Phase::Head,
+                credit: None,
+                eof_pending: false,
             },
         );
         id
+    }
+
+    /// Switch `id` to credit mode: at most `initial` response bytes are read from the guest
+    /// until [`Self::grant`] adds more. Unread bytes stay in the TCP window (backpressure).
+    pub fn limit(&mut self, id: RequestId, initial: usize) {
+        if let Some(r) = self.reqs.get_mut(&id) {
+            r.credit = Some(initial);
+        }
+    }
+
+    /// Allow `bytes` more response bytes and read what is waiting.
+    pub fn grant(&mut self, stack: &mut NetStack, id: RequestId, bytes: usize) -> Vec<GuestEvent> {
+        let mut out = Vec::new();
+        let Some(r) = self.reqs.get_mut(&id) else {
+            return out;
+        };
+        if let Some(c) = &mut r.credit {
+            *c = c.saturating_add(bytes);
+        }
+        self.read_and_parse(stack, id, &mut out);
+        out
+    }
+
+    fn read_and_parse(&mut self, stack: &mut NetStack, id: RequestId, out: &mut Vec<GuestEvent>) {
+        let Some(r) = self.reqs.get_mut(&id) else {
+            return;
+        };
+        let conn = r.conn;
+        loop {
+            let max = r.credit.map_or(READ_CHUNK, |c| c.min(READ_CHUNK));
+            if max == 0 {
+                break;
+            }
+            let data = stack.inbound_read(conn, max);
+            if data.is_empty() {
+                break;
+            }
+            if let Some(c) = &mut r.credit {
+                *c -= data.len();
+            }
+            r.inbuf.extend_from_slice(&data);
+        }
+        if let Err(e) = parse(id, r, out) {
+            out.push(GuestEvent::Error(id, e));
+            r.phase = Phase::Done;
+            stack.inbound_abort(conn);
+        } else if r.eof_pending && r.credit != Some(0) {
+            r.eof_pending = false;
+            finish_eof(id, r, out);
+        }
+        if matches!(r.phase, Phase::Done) {
+            stack.inbound_close(conn);
+            self.reqs.remove(&id);
+            self.by_conn.remove(&conn);
+        }
     }
 
     /// Request body bytes.
@@ -192,29 +253,16 @@ impl HttpClient {
             match kind {
                 0 | 2 => flush(stack, r),
                 1 => {
-                    loop {
-                        let data = stack.inbound_read(conn, READ_CHUNK);
-                        if data.is_empty() {
-                            break;
-                        }
-                        r.inbuf.extend_from_slice(&data);
-                    }
-                    if let Err(e) = parse(id, r, &mut out) {
-                        out.push(GuestEvent::Error(id, e));
-                        r.phase = Phase::Done;
-                        stack.inbound_abort(conn);
-                    }
+                    self.read_and_parse(stack, id, &mut out);
+                    continue;
                 }
                 3 => {
-                    match &r.phase {
-                        Phase::UntilClose => out.push(GuestEvent::End(id)),
-                        Phase::Done => {}
-                        _ => out.push(GuestEvent::Error(
-                            id,
-                            "guest closed the connection before the response was complete".into(),
-                        )),
+                    if r.credit == Some(0) {
+                        // Unread data may still be in the window; finish after the next grant.
+                        r.eof_pending = true;
+                        continue;
                     }
-                    r.phase = Phase::Done;
+                    finish_eof(id, r, &mut out);
                     stack.inbound_close(conn);
                 }
                 _ => {
@@ -239,6 +287,19 @@ impl HttpClient {
         }
         out
     }
+}
+
+/// The guest closed its side: complete a close-delimited body, otherwise report truncation.
+fn finish_eof(id: RequestId, r: &mut Req, out: &mut Vec<GuestEvent>) {
+    match &r.phase {
+        Phase::UntilClose => out.push(GuestEvent::End(id)),
+        Phase::Done => {}
+        _ => out.push(GuestEvent::Error(
+            id,
+            "guest closed the connection before the response was complete".into(),
+        )),
+    }
+    r.phase = Phase::Done;
 }
 
 fn flush(stack: &mut NetStack, r: &mut Req) {

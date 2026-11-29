@@ -32,6 +32,8 @@ export type InboundReply =
 
 /** Receive credit the net Worker grants a TCP connection before the first ack. */
 export const TCP_INITIAL_CREDIT = 256 * 1024;
+/** Response credit the net Worker grants an HTTP request before the first ack. */
+export const HTTP_INITIAL_CREDIT = 256 * 1024;
 
 /** Path segment under the Service Worker scope that carries previews. */
 export const PREVIEW_SEGMENT = "__webpod";
