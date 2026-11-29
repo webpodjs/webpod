@@ -78,12 +78,14 @@ Host -> Worker:
 
 ```ts
 { type: "attach", memory: SharedArrayBuffer, toEngine: number, fromEngine: number, mac?: string,
-  network?: object /* workerNetworkConfig(NetworkOptions): no functions */, caKey?: string | null }
+  network?: object /* workerNetworkConfig(NetworkOptions): no functions */, caKey?: string | null,
+  logLevel?: "error" | "warn" | "info" | "debug" | "trace" /* default warn */ }
 { type: "inbound", port: MessagePort } // transferred; docs: packages/sdk/src/net/protocol.ts
 { type: "ca" }
 { type: "relay-token", id: number, token?: string, error?: string }
 { type: "peer", id: number, hostname: string, index: number, port: MessagePort } // transferred
 { type: "peer-gone", id: number }
+{ type: "stats" }
 { type: "stop" }
 ```
 
@@ -93,12 +95,36 @@ Worker -> host:
 { type: "ready" } // after attach
 { type: "ca", pem: string } // the CA certificate only ("" before attach)
 { type: "relay-token-request", id: number } // answered by the SDK with network.relay.getToken()
+{ type: "peer-added", id: number } // the route to that peer is in place
+{ type: "stats", stats: Stats | null } // null before attach
 { type: "stopped" }
 { type: "log", level: string, text: string } | { type: "error", message: string }
 ```
 
 `netWorker()` in the SDK implements the host side, including the token round trip (a function
-cannot be sent to a Worker).
+cannot be sent to a Worker). Without an `onLog` it prints warnings and errors with
+`console.warn`: a failed `fetch()` is logged with the request's method and origin (the guest only
+gets a 502 whose status line and body carry the reason, and browsers do not say why a fetch
+failed).
+
+### Stats
+
+`stats` (`netWorker().stats()` in the SDK) returns the Worker's gauges, for soak tests, leak
+hunting and diagnostics panels. Connection gauges drop back to 0 when traffic stops:
+
+| Field | Meaning |
+|---|---|
+| `tcpFlows` | guest TCP connections the gateway terminates (all kinds) |
+| `httpExchanges`, `websockets`, `streams`, `udpFlows` | HTTP exchanges in flight, proxied WebSockets, raw relay streams, guest UDP flows through relays |
+| `inbound`, `pageConnections` | page connections to the guest (`pod.fetch`, previews, `pod.net.connect`) in the stack, and their MessagePorts |
+| `sockets`, `orphans` | smoltcp sockets (listeners and the DNS / DHCP sockets included), aborted ones waiting for their RST |
+| `buffered` | bytes held in connection buffers (both directions) |
+| `queuedFrames` | frames queued in the gateway and the Worker (from and to the guest, for peers) |
+| `fetches`, `egressWebsockets`, `queuedCompletions` | `fetch()` calls in flight, browser WebSockets, egress results not yet applied |
+| `relayConnections`, `relayStreams` | WebSockets to relays, streams on them |
+| `fakeIps`, `peers`, `peerPorts`, `pendingInbound` | names holding a fake IP, LAN peers in the stack and their ports, inbound ports waiting for attach |
+| `wasmMemory` | bytes of wasm memory (it never shrinks) |
+| `at` | when the Worker handled the request (`performance.timeOrigin + performance.now()`) |
 
 ## Page LAN (NET-506)
 

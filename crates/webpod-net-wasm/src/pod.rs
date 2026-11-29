@@ -259,6 +259,42 @@ impl NetPod {
             .map_or(-1.0, |d| d as f64)
     }
 
+    /// Gauges for leak and load checks: the stack's, the egress's, page connections, queued
+    /// frames and the wasm memory size (bytes).
+    pub fn stats(&self) -> JsValue {
+        let s = self.stack.stats();
+        let e = self.egress.stats();
+        let o = js_sys::Object::new();
+        let set = |k: &str, v: usize| {
+            let _ = Reflect::set(&o, &k.into(), &JsValue::from_f64(v as f64));
+        };
+        set("tcpFlows", s.tcp_flows);
+        set("httpExchanges", s.http_exchanges);
+        set("streams", s.streams);
+        set("websockets", s.websockets);
+        set("udpFlows", s.udp_flows);
+        set("inbound", s.inbound);
+        set("sockets", s.sockets);
+        set("orphans", s.orphans);
+        set("buffered", s.buffered);
+        set("fakeIps", s.fake_ips);
+        set("peers", s.peers);
+        set(
+            "queuedFrames",
+            s.queued_frames + self.frames.rx.len() + self.frames.tx.len(),
+        );
+        set("fetches", e.fetches);
+        set("egressWebsockets", e.websockets);
+        set("relayConnections", e.relay_connections);
+        set("relayStreams", e.relay_streams);
+        set("queuedCompletions", e.queued_completions);
+        set("pageConnections", self.bridge.connections());
+        let memory: js_sys::WebAssembly::Memory = wasm_bindgen::memory().unchecked_into();
+        let bytes = js_sys::ArrayBuffer::from(memory.buffer()).byte_length();
+        set("wasmMemory", bytes as usize);
+        o.into()
+    }
+
     /// A page connection (preview, pod.fetch, pod.net.connect).
     pub fn open_inbound(&mut self, port: MessagePort) {
         self.bridge.open(port);

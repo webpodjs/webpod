@@ -6,8 +6,9 @@
 //
 // host -> worker: attach { memory, toEngine, fromEngine, mac, network?, caKey?, logLevel? }, inbound { port },
 //                 ca, relay-token { id, token | error }, peer { id, hostname, index, port }, peer-gone { id },
-//                 stop
-// worker -> host: ready, ca { pem }, relay-token-request { id }, stopped, log, error
+//                 stats, stop
+// worker -> host: ready, ca { pem }, relay-token-request { id }, peer-added { id }, stats { stats },
+//                 stopped, log, error
 import init, { NetPod, set_logger } from "./pkg/webpod_net_wasm.js";
 import { RingConsumer, RingProducer, waitReadable } from "./abi/index.js";
 
@@ -157,6 +158,7 @@ function addPeer(m) {
     wake?.();
   };
   pod.add_peer(m.id, m.hostname, m.index);
+  post({ type: "peer-added", id: m.id });
 }
 
 self.onmessage = async ({ data: m }) => {
@@ -179,6 +181,10 @@ self.onmessage = async ({ data: m }) => {
         peers.get(m.id)?.close();
         peers.delete(m.id);
         pod?.remove_peer(m.id);
+        break;
+      case "stats":
+        // at: when this Worker handled the request (wall clock), to tell queueing here from the page's.
+        post({ type: "stats", stats: pod ? { ...pod.stats(), peerPorts: peers.size, pendingInbound: pendingInbound.length, at: performance.timeOrigin + performance.now() } : null });
         break;
       case "ca":
         await ready;

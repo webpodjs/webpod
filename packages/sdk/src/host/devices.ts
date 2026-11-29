@@ -125,9 +125,19 @@ export type NetWorkerAttachment = NetAttachment &
     configure(network: NetworkOptions, caKey?: string | null): void;
     /** The pod CA certificate (PEM) the guest must trust for TLS interception. */
     caCertificate(): Promise<string>;
+    /**
+     * Gauges of the net Worker (connections, flows, buffered bytes, queued frames, wasm memory;
+     * packages/net-worker/README.md), or null before it is attached. For soak tests and leaks.
+     */
+    stats(): Promise<Record<string, number> | null>;
   };
 
 export interface NetWorkerOptions extends DeviceWorkerOptions {
+  /**
+   * The Worker's log records (warn and up unless `init.logLevel` says otherwise). Without it,
+   * warnings and errors go to `console.warn`.
+   */
+  onLog?: (level: string, text: string) => void;
   mac?: string;
   network?: NetworkOptions;
   /** Name under which the Worker keeps the pod CA in OPFS (stable fingerprint across boots). */
@@ -186,8 +196,15 @@ export function netWorker(url: string, options: NetWorkerOptions = {}): NetWorke
   // A boot that ends detaches (stops) the Worker; the next attach (the cold boot after a warm
   // resume that failed, or a new Pod with the same attachment) starts a fresh one.
   let stopped = false;
+  // The guest only sees a 502 when a fetch fails, and the browser does not say why: without a
+  // handler the Worker's warnings (failed fetches, TLS, relays) still reach the console.
+  const onLog =
+    options.onLog ??
+    ((level: string, text: string) => {
+      if (level === "warn" || level === "error") console.warn(`webpod net: ${text}`);
+    });
   const start = () => {
-    worker = new DeviceWorker(url, { ...options, onMessage });
+    worker = new DeviceWorker(url, { ...options, onLog, onMessage });
     stopped = false;
   };
   start();
@@ -229,13 +246,18 @@ export function netWorker(url: string, options: NetWorkerOptions = {}): NetWorke
       await worker.request({ type: "attach", ...init, ...rings, mac }, (m) => m.type === "ready");
       attached = true;
       if (me && lan) {
-        // Worker to Worker: frames between the pods never touch this thread.
+        // Worker to Worker: frames between the pods never touch this thread. Both ends hold the
+        // route before the guest can send anything (Pod.boot resolves after this).
+        const joined = me;
+        const acks: Promise<unknown>[] = [];
         for (const other of lan.values()) {
           const { port1, port2 } = new MessageChannel();
-          worker.post({ type: "peer", id: other.id, hostname: other.hostname, index: other.index, port: port1 }, [port1]);
-          other.worker.post({ type: "peer", id: me.id, hostname: me.hostname, index: me.index, port: port2 }, [port2]);
+          const added = (id: number) => (m: { type: string; [k: string]: unknown }) => m.type === "peer-added" && m.id === id;
+          acks.push(worker.request({ type: "peer", id: other.id, hostname: other.hostname, index: other.index, port: port1 }, added(other.id), [port1]));
+          acks.push(other.worker.request({ type: "peer", id: joined.id, hostname: joined.hostname, index: joined.index, port: port2 }, added(joined.id), [port2]));
         }
         lan.set(me.id, me);
+        await Promise.all(acks);
         member = { lan, me };
       }
     },
@@ -247,11 +269,16 @@ export function netWorker(url: string, options: NetWorkerOptions = {}): NetWorke
         const m = await Promise.race([worker.request({ type: "ca" }, (r) => r.type === "ca"), timeout.promise]);
         return String(m.pem ?? "");
       } catch {
-        options.onLog?.("warn", "net worker did not provide a CA certificate; TLS interception will not be trusted");
+        onLog("warn", "net worker did not provide a CA certificate; TLS interception will not be trusted");
         return "";
       } finally {
         timeout.cancel();
       }
+    },
+    async stats() {
+      if (!attached) return null;
+      const m = await worker.request({ type: "stats" }, (r) => r.type === "stats");
+      return (m.stats as Record<string, number> | null) ?? null;
     },
     openPort(port: MessagePort) {
       worker.post({ type: "inbound", port }, [port]);

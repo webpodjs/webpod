@@ -100,6 +100,11 @@ impl Default for InboundBridge {
 }
 
 impl InboundBridge {
+    /// Open page connections (ports with a live exchange, stream or WebSocket).
+    pub fn connections(&self) -> usize {
+        self.entries.len()
+    }
+
     pub fn new() -> Self {
         Self {
             queue: Rc::new(Queue::default()),

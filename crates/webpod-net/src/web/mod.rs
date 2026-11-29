@@ -20,15 +20,20 @@
 //!   [`WebEgressConfig::stream_uploads`] is set, the feature test passes and the target is
 //!   `https:` (streaming needs HTTP/2; only Chromium supports it, Playwright WebKit misreports
 //!   it, Firefox would silently send `"[object ReadableStream]"`). A buffered copy is kept so a
-//!   failed streaming attempt is retried once, buffered, before any response arrived.
+//!   failed streaming attempt is retried once, buffered, before any response arrived. Buffered
+//!   bodies from 64 KiB up go to `fetch()` as a `Blob`: Chromium hands an
+//!   ArrayBuffer body to its network service on the calling thread (the net Worker stalled about
+//!   1 s per 32 MiB), a Blob off it.
 //! - Firefox resolves `fetch()` only when the first body byte arrives, so the guest sees the
 //! status line no earlier than that.
 //! - On an https page, `http://` and `ws://` targets are upgraded (mixed content would be
 //!   blocked anyway), except localhost.
 //! - Browsers allow six HTTP/1.1 connections per origin: a request that starts while six others
-//!   to the same `http:` origin are still open gets `X-Webpod-Warning` (and a log line), so a
-//!   stall behind long polls or SSE streams is visible from the guest.
-//! - Failures are mapped to [`EgressError`] (the stack turns them into 502 + X-Webpod-Error).
+//!   to the same `http:` origin are still open gets `X-Webpod-Warning` (the first of a burst also
+//!   a log line), so a stall behind long polls or SSE streams is visible from the guest.
+//! - Failures are mapped to [`EgressError`] (the stack turns them into 502 + X-Webpod-Error) and
+//!   logged at warn level with the request's origin (browsers do not say why a fetch failed, so
+//!   the console line is often the only hint).
 
 mod inbound;
 mod relay;
@@ -48,7 +53,7 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{
-    AbortController, BinaryType, CloseEvent, Headers, MessageEvent, ReadableStream,
+    AbortController, BinaryType, Blob, CloseEvent, Headers, MessageEvent, ReadableStream,
     ReadableStreamDefaultController, ReadableStreamDefaultReader, ReferrerPolicy, Request,
     RequestCache, RequestCredentials, RequestInit, RequestMode, RequestRedirect, Response,
     WebSocket,
@@ -193,6 +198,36 @@ struct Exchange {
 /// Connections a browser opens per HTTP/1.1 origin.
 const HTTP1_CONNECTIONS_PER_ORIGIN: usize = 6;
 
+/// Buffered request bodies from this size up are passed to `fetch()` as a `Blob`.
+const BLOB_UPLOAD_MIN: usize = 64 * 1024;
+
+/// A buffered request body for `fetch()` (None when empty).
+fn upload_body(body: &[u8]) -> Option<JsValue> {
+    if body.is_empty() {
+        return None;
+    }
+    if body.len() >= BLOB_UPLOAD_MIN {
+        // SAFETY: only the Blob constructor reads the view, and it copies it; nothing allocates
+        // in wasm memory while the view exists.
+        let view: JsValue = unsafe { Uint8Array::view(body) }.into();
+        if let Ok(b) = Blob::new_with_u8_array_sequence(&Array::of1(&view)) {
+            return Some(b.into());
+        }
+    }
+    Some(Uint8Array::from(body).into())
+}
+
+/// `scheme://authority` of a URL (logs leave out paths and queries, which may carry secrets).
+fn url_origin(url: &str) -> &str {
+    let Some(i) = url.find("://") else {
+        return url;
+    };
+    let end = url[i + 3..]
+        .find(['/', '?', '#'])
+        .map_or(url.len(), |j| i + 3 + j);
+    &url[..end]
+}
+
 fn http_origin(url: &str) -> Option<String> {
     let rest = url.strip_prefix("http://")?;
     let authority = rest.split(['/', '?', '#']).next()?;
@@ -226,7 +261,30 @@ pub struct WebEgress {
     relays: relay::Relays,
 }
 
+/// Gauges of a [`WebEgress`] (soak tests, diagnostics).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct EgressStats {
+    /// fetch() calls in flight.
+    pub fetches: usize,
+    pub websockets: usize,
+    pub relay_connections: usize,
+    pub relay_streams: usize,
+    /// Completions not yet applied to the stack.
+    pub queued_completions: usize,
+}
+
 impl WebEgress {
+    pub fn stats(&self) -> EgressStats {
+        let (relay_connections, relay_streams) = self.relays.counts();
+        EgressStats {
+            fetches: self.exchanges.len(),
+            websockets: self.sockets.len(),
+            relay_connections,
+            relay_streams,
+            queued_completions: self.shared.queue.borrow().len(),
+        }
+    }
+
     pub fn new(config: WebEgressConfig) -> Self {
         let shared = Rc::new(Shared::default());
         Self {
@@ -302,7 +360,9 @@ impl WebEgress {
                 }
                 Completion::Error(id, e) => {
                     self.release_origin(id);
-                    self.exchanges.remove(&id);
+                    if let Some(ex) = self.exchanges.remove(&id) {
+                        log::warn!("{} {}: {}", ex.method, url_origin(&ex.url), e.message);
+                    }
                     stack.http_response_error(id, e);
                 }
                 Completion::WsOpened(id, p) => stack.ws_opened(id, Some(&p)),
@@ -365,8 +425,7 @@ impl WebEgress {
         if ex.upload_ended {
             let body = ex.copy.take().unwrap_or_default();
             ex.upload = Upload::Buffer(Vec::new());
-            let body = (!body.is_empty()).then(|| JsValue::from(Uint8Array::from(&body[..])));
-            self.start_fetch(id, body, false);
+            self.start_fetch(id, upload_body(&body), false);
         } else {
             ex.retry_on_end = true;
         }
@@ -496,11 +555,17 @@ impl Egress for WebEgress {
         let stream = self.streaming_supported
             && request.body != RequestBody::Empty
             && url.starts_with("https://");
+        // A known length is reserved once: growing the buffer by doubling would hold up to twice
+        // the body in wasm memory, which never shrinks.
+        let reserve = match request.body {
+            RequestBody::Length(n) if !stream => (n as usize).min(self.config.max_buffered_upload),
+            _ => 0,
+        };
         let mut ex = Exchange {
             url,
             method: request.method,
             headers,
-            upload: Upload::Buffer(Vec::new()),
+            upload: Upload::Buffer(Vec::with_capacity(reserve)),
             state: new_state(),
             failed: false,
             copy: stream.then(Vec::new),
@@ -515,9 +580,12 @@ impl Egress for WebEgress {
         if let Some(o) = http_origin(&ex.url) {
             let n = self.open_per_origin.entry(o.clone()).or_insert(0);
             if *n >= HTTP1_CONNECTIONS_PER_ORIGIN {
-                log::warn!(
-                    "fetch: {n} requests to http://{o} already open; the browser limits HTTP/1.1 to {HTTP1_CONNECTIONS_PER_ORIGIN} connections per origin, so this request waits"
-                );
+                // One warning per burst (every request still carries X-Webpod-Warning).
+                if *n == HTTP1_CONNECTIONS_PER_ORIGIN {
+                    log::warn!(
+                        "fetch: {n} requests to http://{o} already open; the browser limits HTTP/1.1 to {HTTP1_CONNECTIONS_PER_ORIGIN} connections per origin, so further ones wait"
+                    );
+                }
                 ex.crowded = Some(*n);
             }
             *n += 1;
@@ -584,7 +652,7 @@ impl Egress for WebEgress {
         }
         match &mut ex.upload {
             Upload::Buffer(buf) => {
-                let body = (!buf.is_empty()).then(|| JsValue::from(Uint8Array::from(&buf[..])));
+                let body = upload_body(buf);
                 buf.clear();
                 buf.shrink_to_fit();
                 self.start_fetch(id, body, false);
@@ -596,9 +664,7 @@ impl Egress for WebEgress {
                     ex.retry_on_end = false;
                     let body = ex.copy.take().unwrap_or_default();
                     ex.upload = Upload::Buffer(Vec::new());
-                    let body =
-                        (!body.is_empty()).then(|| JsValue::from(Uint8Array::from(&body[..])));
-                    self.start_fetch(id, body, false);
+                    self.start_fetch(id, upload_body(&body), false);
                 }
             }
         }
@@ -878,6 +944,10 @@ async fn run_fetch(
     read_body(&shared, id, &state, &resp).await;
 }
 
+/// Response body pieces copied into wasm memory at a time (see read_body).
+const MIN_PIECE: usize = 16 * 1024;
+const MAX_PIECE: usize = 256 * 1024;
+
 async fn read_body(shared: &Shared, id: ExchangeId, state: &Rc<ExState>, resp: &Response) {
     if let Some(body) = resp.body() {
         let reader: ReadableStreamDefaultReader = body.get_reader().unchecked_into();
@@ -906,14 +976,26 @@ async fn read_body(shared: &Shared, id: ExchangeId, state: &Rc<ExState>, resp: &
             let Ok(value) = Reflect::get(&r, &"value".into()) else {
                 break;
             };
-            let chunk = Uint8Array::new(&value).to_vec();
-            state
-                .budget
-                .set(state.budget.get().saturating_sub(chunk.len()));
-            if state.cancelled.get() {
-                return;
+            // Browsers choose the chunk size (WebKit hands over many MiB at once from a fast
+            // server): copy it into wasm memory piece by piece, as the stack makes room, so
+            // memory stays bounded by the credit rather than by the largest chunk.
+            let value = Uint8Array::new(&value);
+            let len = value.length() as usize;
+            let mut off = 0;
+            while off < len {
+                if off > 0 {
+                    Credit(state.clone()).await;
+                }
+                if state.cancelled.get() {
+                    let _ = reader.cancel();
+                    return;
+                }
+                let n = (len - off).min(state.budget.get().clamp(MIN_PIECE, MAX_PIECE));
+                let piece = value.subarray(off as u32, (off + n) as u32).to_vec();
+                off += n;
+                state.budget.set(state.budget.get().saturating_sub(n));
+                shared.push(Completion::Data(id, piece));
             }
-            shared.push(Completion::Data(id, chunk));
         }
     }
     if !state.cancelled.get() {

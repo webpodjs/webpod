@@ -334,7 +334,14 @@ pub fn encode_body(framing: &mut ResponseFraming, data: &[u8], out: &mut Vec<u8>
 /// A complete, self-contained error response.
 pub fn error_response(status: u16, error_kind: &str, message: &str, keep_alive: bool) -> Vec<u8> {
     let body = format!("webpod: {error_kind}: {message}\n");
-    let mut out = format!("HTTP/1.1 {} {}\r\n", status, reason_phrase(status)).into_bytes();
+    // Clients like wget print only the status line: it carries the gist (the body has it all).
+    let mut out = format!(
+        "HTTP/1.1 {} {} (webpod {error_kind}: {})\r\n",
+        status,
+        reason_phrase(status),
+        status_gist(message)
+    )
+    .into_bytes();
     push_header(&mut out, "Content-Type", "text/plain; charset=utf-8");
     push_header(&mut out, "Content-Length", &body.len().to_string());
     push_header(&mut out, "X-Webpod-Error", error_kind);
@@ -345,6 +352,26 @@ pub fn error_response(status: u16, error_kind: &str, message: &str, keep_alive: 
     );
     out.extend_from_slice(b"\r\n");
     out.extend_from_slice(body.as_bytes());
+    out
+}
+
+/// The start of an error message (before any parenthesized explanation), fit for a reason phrase.
+fn status_gist(message: &str) -> String {
+    let gist = message.split(" (").next().unwrap_or(message);
+    let mut out: String = gist
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() || c == ' ' {
+                c
+            } else {
+                ' '
+            }
+        })
+        .take(120)
+        .collect();
+    if gist.chars().count() > 120 {
+        out.push_str("...");
+    }
     out
 }
 
@@ -401,6 +428,37 @@ mod tests {
             redirected: false,
             url: None,
         }
+    }
+
+    #[test]
+    fn error_status_line_carries_the_gist() {
+        let r = error_response(
+            502,
+            "network",
+            "fetch failed: Load failed (CORS refusal, mixed content, DNS or connection failure)",
+            false,
+        );
+        let s = String::from_utf8(r).unwrap();
+        assert!(
+            s.starts_with(
+                "HTTP/1.1 502 Bad Gateway (webpod network: fetch failed: Load failed)\r\n"
+            ),
+            "{s}"
+        );
+        assert!(s.ends_with("webpod: network: fetch failed: Load failed (CORS refusal, mixed content, DNS or connection failure)\n"));
+        // No line breaks or control characters in the status line, and a bounded length.
+        let r = error_response(504, "timeout", &format!("a\r\nb{}", "x".repeat(300)), false);
+        let line = String::from_utf8(r)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .to_string();
+        assert!(
+            line.starts_with("HTTP/1.1 504 Gateway Timeout (webpod timeout: a  bxxx"),
+            "{line}"
+        );
+        assert!(line.ends_with("...)") && line.len() < 200, "{line}");
     }
 
     #[test]

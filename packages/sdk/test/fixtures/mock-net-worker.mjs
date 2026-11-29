@@ -31,6 +31,7 @@ parentPort.on("message", async (msg) => {
     peers.set(msg.id, msg.port);
     msg.port.on("message", (f) => post({ type: "log", level: "info", text: `frame from peer ${f.length}` }));
     post({ type: "log", level: "info", text: `peer ${msg.id} ${msg.hostname} ${msg.index}` });
+    post({ type: "peer-added", id: msg.id });
   } else if (msg.type === "peer-gone") {
     peers.get(msg.id)?.close();
     post({ type: "log", level: "info", text: `peer-gone ${msg.id}` });

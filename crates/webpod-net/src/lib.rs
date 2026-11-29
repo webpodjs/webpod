@@ -30,5 +30,7 @@ pub use egress::{
     StreamId, Target, WebSocketId, WebSocketRequest,
 };
 pub use router::{HostMatch, Protocol, Route, Router, Rule};
-pub use stack::{FramePort, InboundEvent, InboundId, NetStack, QueuePort, RESPONSE_HIGH_WATER};
+pub use stack::{
+    FramePort, InboundEvent, InboundId, NetStack, NetStats, QueuePort, RESPONSE_HIGH_WATER,
+};
 pub use ws::WsMessage;

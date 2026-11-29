@@ -44,6 +44,32 @@ pub trait FramePort {
     fn tx_frame(&mut self, frame: &[u8]);
 }
 
+/// Gauges of a [`NetStack`], for leak and load checks (soak tests, diagnostics).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct NetStats {
+    /// Guest TCP connections the gateway terminates (all kinds).
+    pub tcp_flows: usize,
+    pub http_exchanges: usize,
+    /// Raw streams (relays).
+    pub streams: usize,
+    pub websockets: usize,
+    /// Guest UDP flows through relays.
+    pub udp_flows: usize,
+    /// Page connections to the guest.
+    pub inbound: usize,
+    /// smoltcp sockets, listeners and the DNS / DHCP sockets included.
+    pub sockets: usize,
+    /// Aborted sockets waiting for their RST.
+    pub orphans: usize,
+    /// Bytes held in connection buffers (both directions).
+    pub buffered: usize,
+    /// Names holding a fake IP.
+    pub fake_ips: usize,
+    pub peers: usize,
+    /// Frames queued in the gateway (from and to the guest, for peers).
+    pub queued_frames: usize,
+}
+
 /// A [`FramePort`] backed by two queues; handy for tests and simple glue code.
 #[derive(Debug, Default)]
 pub struct QueuePort {
@@ -468,6 +494,27 @@ impl NetStack {
     /// "db:5432-5433", "*:22", "cache"]`); `None` allows every peer, an empty list none.
     pub fn set_lan_allow(&mut self, allow: Option<&[String]>) {
         self.lan_allow = allow.map(Allow::parse);
+    }
+
+    pub fn stats(&self) -> NetStats {
+        NetStats {
+            tcp_flows: self.flows.len(),
+            http_exchanges: self.exchanges.len(),
+            streams: self.streams.len(),
+            websockets: self.websockets.len(),
+            udp_flows: self.udp_flows.len(),
+            inbound: self.inbound.len(),
+            sockets: self.sockets.iter().count(),
+            orphans: self.orphans.len(),
+            buffered: self
+                .flows
+                .values()
+                .map(|f| f.inbuf.len() + f.out.len() + f.raw_in.len() + f.raw_out.len())
+                .sum(),
+            fake_ips: self.dns.pool.len(),
+            peers: self.peers.len(),
+            queued_frames: self.device.rx.len() + self.device.tx.len() + self.forwarded.len(),
+        }
     }
 
     /// Number of live guest TCP connections.

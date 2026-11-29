@@ -111,6 +111,11 @@ impl Relays {
         }
     }
 
+    /// (connections to relays, streams on them).
+    pub(super) fn counts(&self) -> (usize, usize) {
+        (self.conns.len(), self.streams.len())
+    }
+
     pub(super) fn open(
         &mut self,
         id: StreamId,

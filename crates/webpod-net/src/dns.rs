@@ -39,6 +39,15 @@ impl FakeIpPool {
         }
     }
 
+    /// Names that currently have a fake IP.
+    pub fn len(&self) -> usize {
+        self.by_name.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_name.is_empty()
+    }
+
     /// Whether `ip` belongs to the fake IP network.
     pub fn contains(&self, ip: Ipv4Addr) -> bool {
         u32::from(ip).wrapping_sub(self.base) < self.size
