@@ -13,7 +13,7 @@ use smoltcp::time::{Duration, Instant};
 use smoltcp::wire::{
     ArpOperation, ArpPacket, DhcpMessageType, DhcpOption, DhcpPacket, DhcpRepr, EthernetAddress,
     EthernetFrame, EthernetProtocol, HardwareAddress, IpAddress, IpCidr, IpEndpoint,
-    IpListenEndpoint, IpProtocol, Ipv4Packet, TcpPacket,
+    IpListenEndpoint, IpProtocol, Ipv4Packet, TcpPacket, UdpPacket,
 };
 
 use crate::config::NetConfig;
@@ -30,6 +30,7 @@ use crate::http::{
 use crate::router::{Protocol, Route, Router};
 use crate::sniff::{Sniffed, sniff};
 use crate::tls::TlsInterceptor;
+use crate::udp::{self as udpflow, UDP_IDLE, UDP_WINDOW, UdpFlow, UdpKey, UdpOut};
 use crate::ws::{self, FrameDecoder, WsEvent, WsMessage};
 
 /// Ethernet frame exchange with the guest NIC (virtio-net or any other transport).
@@ -260,6 +261,11 @@ pub struct NetStack {
     inbound_events: Vec<InboundEvent>,
     /// Aborted inbound sockets waiting for their RST to be sent.
     orphans: Vec<SocketHandle>,
+    /// Guest UDP flows relayed through the egress, and their stream ids.
+    udp_flows: HashMap<UdpKey, UdpFlow>,
+    udp_streams: HashMap<StreamId, UdpKey>,
+    /// Datagrams taken from the guest during this poll, for the egress.
+    udp_out: Vec<UdpOut>,
     next_ephemeral: u16,
     next_id: u64,
     now: Instant,
@@ -311,6 +317,9 @@ impl NetStack {
             inbound: HashMap::new(),
             inbound_events: Vec::new(),
             orphans: Vec::new(),
+            udp_flows: HashMap::new(),
+            udp_streams: HashMap::new(),
+            udp_out: Vec::new(),
             next_ephemeral: 0,
             next_id: 1,
             now: Instant::ZERO,
@@ -355,6 +364,7 @@ impl NetStack {
                 self.device.rx.push_back(frame);
             }
         }
+        self.relay_datagrams(egress);
         self.iface.poll(now, &mut self.device, &mut self.sockets);
         self.service_udp();
         self.service_flows(egress);
@@ -654,6 +664,10 @@ impl NetStack {
 
     /// Data from the upstream end of a raw stream.
     pub fn stream_data(&mut self, id: StreamId, data: &[u8]) {
+        if let Some(key) = self.udp_streams.get(&id).copied() {
+            self.deliver_datagram(key, data);
+            return;
+        }
         if let Some(flow) = self.streams.get(&id).and_then(|h| self.flows.get_mut(h)) {
             flow.out.extend_from_slice(data);
         }
@@ -661,6 +675,9 @@ impl NetStack {
 
     /// Free space (bytes) towards the guest for a stream; pause the upstream at 0.
     pub fn stream_capacity(&self, id: StreamId) -> usize {
+        if self.udp_streams.contains_key(&id) {
+            return UDP_WINDOW;
+        }
         self.streams
             .get(&id)
             .and_then(|h| self.flows.get(h))
@@ -669,6 +686,10 @@ impl NetStack {
 
     /// The upstream closed its sending side.
     pub fn stream_closed(&mut self, id: StreamId) {
+        if let Some(key) = self.udp_streams.remove(&id) {
+            self.udp_flows.remove(&key);
+            return;
+        }
         if let Some(flow) = self.streams.get(&id).and_then(|h| self.flows.get_mut(h)) {
             flow.close_when_flushed = true;
         }
@@ -677,6 +698,10 @@ impl NetStack {
     /// The upstream failed; the guest connection is reset.
     pub fn stream_error(&mut self, id: StreamId, error: EgressError) {
         log::debug!("stream {id:?}: {}: {}", error.kind.as_str(), error.message);
+        if let Some(key) = self.udp_streams.remove(&id) {
+            self.udp_flows.remove(&key);
+            return;
+        }
         if let Some(flow) = self.streams.get(&id).and_then(|h| self.flows.get_mut(h)) {
             flow.abort = true;
         }
@@ -829,6 +854,9 @@ impl NetStack {
                 let Ok(ip) = Ipv4Packet::new_checked(eth.payload()) else {
                     return false;
                 };
+                if ip.next_header() == IpProtocol::Udp {
+                    return self.admit_udp(eth.src_addr(), &ip);
+                }
                 if ip.next_header() != IpProtocol::Tcp {
                     return true;
                 }
@@ -843,6 +871,125 @@ impl NetStack {
             }
             _ => false,
         }
+    }
+
+    /// Guest UDP. DHCP, DNS and datagrams without a relay route go to the gateway's own sockets
+    /// (DNS answers, DHCP, ICMP port unreachable); datagrams routed to a relay are taken here.
+    /// DNS (port 53) is only relayed by an explicit rule, never by the UDP default: names must
+    /// keep resolving to fake IPs for the HTTP routes to work.
+    fn admit_udp(&mut self, mac: EthernetAddress, ip: &Ipv4Packet<&[u8]>) -> bool {
+        if ip.more_frags() || ip.frag_offset() != 0 {
+            return true;
+        }
+        let Ok(datagram) = UdpPacket::new_checked(ip.payload()) else {
+            return true;
+        };
+        let dst = ip.dst_addr();
+        let broadcast = u32::from(dst) | u32::from(self.config.subnet_mask()) == u32::MAX;
+        if dst.is_unspecified()
+            || dst.is_broadcast()
+            || dst.is_multicast()
+            || broadcast
+            || dst == self.config.gateway_ip
+        {
+            return true;
+        }
+        let target = Target {
+            host: self.host_for(dst),
+            port: datagram.dst_port(),
+        };
+        let route = if target.port == 53 {
+            self.router.explicit(&target, Protocol::Udp)
+        } else {
+            Some(self.router.route(&target, Protocol::Udp))
+        };
+        let Some(route @ Route::Relay(_)) = route else {
+            return true;
+        };
+        if self.dns.pool.contains(dst) && self.dns.pool.name_of(dst).is_none() {
+            // A fake IP we never handed out: no name to give the relay.
+            return false;
+        }
+        self.udp_out.push(UdpOut {
+            key: (ip.src_addr(), datagram.src_port(), dst, datagram.dst_port()),
+            mac,
+            route,
+            target,
+            payload: datagram.payload().to_vec(),
+        });
+        false
+    }
+
+    /// Hands the datagrams taken this poll to the egress, opening flows as needed, and ends
+    /// idle flows.
+    fn relay_datagrams(&mut self, egress: &mut impl Egress) {
+        for d in std::mem::take(&mut self.udp_out) {
+            let id = match self.udp_flows.get_mut(&d.key) {
+                Some(flow) => {
+                    flow.last = self.now;
+                    flow.guest_mac = d.mac;
+                    flow.id
+                }
+                None => {
+                    let id = StreamId(self.next_id);
+                    self.next_id += 1;
+                    if !egress.datagram_open(id, &d.route, &d.target) {
+                        log::debug!("udp to {}:{}: no relay", d.target.host, d.target.port);
+                        continue;
+                    }
+                    self.udp_flows.insert(
+                        d.key,
+                        UdpFlow {
+                            id,
+                            guest_mac: d.mac,
+                            last: self.now,
+                        },
+                    );
+                    self.udp_streams.insert(id, d.key);
+                    id
+                }
+            };
+            egress.stream_send(id, &d.payload);
+        }
+        let now = self.now;
+        let idle: Vec<UdpKey> = self
+            .udp_flows
+            .iter()
+            .filter(|(_, f)| now - f.last >= UDP_IDLE)
+            .map(|(k, _)| *k)
+            .collect();
+        for key in idle {
+            if let Some(flow) = self.udp_flows.remove(&key) {
+                self.udp_streams.remove(&flow.id);
+                egress.stream_close(flow.id);
+            }
+        }
+    }
+
+    /// A datagram from the egress for the guest end of a flow.
+    fn deliver_datagram(&mut self, key: UdpKey, data: &[u8]) {
+        let Some(flow) = self.udp_flows.get_mut(&key) else {
+            return;
+        };
+        flow.last = self.now;
+        if data.len() + 28 > self.config.mtu {
+            log::debug!(
+                "udp: {}-byte datagram exceeds the link MTU, dropped",
+                data.len()
+            );
+            return;
+        }
+        let (guest, guest_port, dst, dst_port) = key;
+        let frame = udpflow::datagram_frame(
+            EthernetAddress(self.config.gateway_mac),
+            flow.guest_mac,
+            dst,
+            dst_port,
+            guest,
+            guest_port,
+            data,
+        );
+        self.device.tx.push_back(frame);
     }
 
     /// Make sure a listening socket exists for a new guest connection to `dst`.

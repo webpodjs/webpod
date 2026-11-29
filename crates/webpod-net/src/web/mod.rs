@@ -53,6 +53,7 @@ use web_sys::{
     RequestCache, RequestCredentials, RequestInit, RequestMode, RequestRedirect, Response,
     WebSocket,
 };
+use webpod_relay_proto::Proto;
 
 use crate::egress::{
     Egress, EgressError, EgressErrorKind, ExchangeId, HttpRequest, HttpResponseHead, RequestBody,
@@ -690,7 +691,14 @@ impl Egress for WebEgress {
 
     fn stream_open(&mut self, id: StreamId, route: &Route, target: &Target) -> bool {
         match route {
-            Route::Relay(name) => self.relays.open(id, name, target),
+            Route::Relay(name) => self.relays.open(id, name, target, Proto::Tcp),
+            _ => false,
+        }
+    }
+
+    fn datagram_open(&mut self, id: StreamId, route: &Route, target: &Target) -> bool {
+        match route {
+            Route::Relay(name) => self.relays.open(id, name, target, Proto::Udp),
             _ => false,
         }
     }

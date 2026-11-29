@@ -64,9 +64,12 @@ interception without flags.
 | `mtu` | link MTU, default 65520 like the QEMU-Wasm engine's virtio-net `host_mtu` (both must match; large frames are about 3x faster than 1500 under TCG) |
 
 Defaults after the routes: HTTP and intercepted HTTPS through `fetch()`, WebSocket through the
-browser, raw TCP through the relay if one is configured (otherwise reset), UDP denied (DHCP and DNS
-are answered by the gateway itself). A `tls` route to the relay tunnels HTTPS end to end instead of
-intercepting it.
+browser, raw TCP and UDP through the relay if one is configured (otherwise TCP is reset and UDP
+answered with ICMP port unreachable). DHCP and DNS are answered by the gateway itself: queries to
+any server on port 53 get fake IPs unless a rule routes them (`{ host: "8.8.8.8", ports: 53,
+protocol: "udp", via: "relay" }`). Relayed UDP is one relay stream per guest 4-tuple, one DATA frame
+per datagram, closed after 60 s idle; the Cloudflare relay refuses UDP. A `tls` route to the relay
+tunnels HTTPS end to end instead of intercepting it.
 
 ## Messages
 

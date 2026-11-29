@@ -3,7 +3,8 @@
 //! [`NetStack`] is the guest's default gateway. It speaks Ethernet with the guest through a
 //! [`FramePort`], answers ARP / DHCP / DNS / ICMP echo, and terminates every TCP connection
 //! (whatever its destination IP). Each connection is sniffed and then either proxied at the
-//! HTTP level or forwarded as a raw stream, as decided by the [`Router`]. All upstream I/O is
+//! HTTP level or forwarded as a raw stream, as decided by the [`Router`]; guest UDP with a relay
+//! route is forwarded datagram by datagram. All upstream I/O is
 //! delegated to the host through the [`Egress`] trait, so the crate has no I/O of its own and
 //! builds for `wasm32-unknown-unknown`.
 
@@ -17,6 +18,7 @@ pub mod router;
 pub mod sniff;
 mod stack;
 pub mod tls;
+mod udp;
 #[cfg(target_arch = "wasm32")]
 pub mod web;
 pub mod ws;

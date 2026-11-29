@@ -48,6 +48,8 @@ struct RStream {
     received: u64,
     fin_sent: bool,
     fin_recv: bool,
+    /// A UDP flow: one DATA frame per datagram, dropped when out of credit.
+    udp: bool,
 }
 
 struct ConnState {
@@ -104,7 +106,13 @@ impl Relays {
         }
     }
 
-    pub(super) fn open(&mut self, id: StreamId, relay: &str, target: &Target) -> bool {
+    pub(super) fn open(
+        &mut self,
+        id: StreamId,
+        relay: &str,
+        target: &Target,
+        proto: Proto,
+    ) -> bool {
         let Some(config) = self.configs.get(relay).cloned() else {
             log::warn!("relay {relay:?} is not configured");
             return false;
@@ -158,6 +166,7 @@ impl Relays {
                 received: 0,
                 fin_sent: false,
                 fin_recv: false,
+                udp: proto == Proto::Udp,
             },
         );
         let host: String = target.host.chars().take(255).collect();
@@ -165,7 +174,7 @@ impl Relays {
             &mut c,
             Frame::Open {
                 stream: wire,
-                proto: Proto::Tcp,
+                proto,
                 port: target.port,
                 host,
             }
@@ -190,6 +199,15 @@ impl Relays {
         let Some(s) = c.by_wire.get_mut(&wire) else {
             return data.len();
         };
+        if s.udp {
+            // One datagram per frame; without credit (or too large) it is dropped, like UDP.
+            if data.len() <= MAX_DATA && s.send_credit >= data.len() as u64 {
+                s.send_credit -= data.len() as u64;
+                let f = Frame::encode_data(wire, data);
+                send(&mut c, f);
+            }
+            return data.len();
+        }
         let n = (s.send_credit as usize).min(data.len());
         s.send_credit -= n as u64;
         for chunk in data[..n].chunks(MAX_DATA) {
