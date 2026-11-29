@@ -3,7 +3,7 @@ export { Pod } from "./pod.js";
 export type { PodNet } from "./pod.js";
 export type { PodSocket } from "./net/client.js";
 export type { ExposeOptions } from "./net/preview.js";
-export type { NetPortSink, InboundCommand, InboundReply } from "./net/protocol.js";
+export type { InboundCommand, InboundReply } from "./net/protocol.js";
 export { WebPodError } from "./errors.js";
 export type { WebPodErrorCode } from "./errors.js";
 export { detectFeatures } from "./features.js";
@@ -13,6 +13,26 @@ export type { CrossOriginIsolationOptions, CrossOriginIsolationResult } from "./
 export { parseSize } from "./units.js";
 export { createAgentBackend } from "./agent/backend.js";
 export { createFsRouter } from "./fs-router.js";
+export { createEngineBackend } from "./host/backend.js";
+export type { EngineBackend, EngineOptions } from "./host/backend.js";
+export { PodHost } from "./host/controller.js";
+export type {
+  BlockAttachment,
+  ChannelInfo,
+  DeviceSpec,
+  DeviceRings,
+  EngineExit,
+  EngineManifest,
+  EngineWorker,
+  NetAttachment,
+  PodHostOptions,
+  ShareAttachment,
+} from "./host/controller.js";
+export { DeviceWorker, fsWorker, netWorker } from "./host/devices.js";
+export type { DeviceWorkerLike, DeviceWorkerOptions, FsEphemeral, FsVolume, FsWorkerAttachment, NetPortSink, NetWorkerAttachment } from "./host/devices.js";
+export { ringByteChannel } from "./host/channel.js";
+export type { ByteChannel, RingRef } from "./host/channel.js";
+export { RingConsumer, RingError, RingProducer, createRing, initRing, waitReadable, waitWritable } from "./host/ring.js";
 export type { AgentBackend, AgentBackendOptions, AgentTransport, CaInstallResult } from "./agent/backend.js";
 export { SIGNAL_NUMBERS } from "./types.js";
 export type * from "./types.js";

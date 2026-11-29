@@ -3,3 +3,5 @@ node_modules/
 dist/
 *.tsbuildinfo
 .DS_Store
+# copied from packages/abi by packages/sdk/scripts/sync-abi.mjs
+packages/sdk/src/host/ring.ts

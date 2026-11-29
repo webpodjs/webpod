@@ -12,6 +12,7 @@ mod errno;
 mod fs;
 pub mod log;
 mod node;
+mod path;
 #[cfg(test)]
 mod tests;
 
@@ -21,3 +22,4 @@ pub use errno::Errno;
 pub use fs::{DirEntry, Event, EventKind, StatFs, Workspace, WorkspaceOptions, XattrFlags};
 pub use log::{LogFile, MemoryLogFile};
 pub use node::{Ino, ROOT_INO};
+pub use path::WriteOptions;

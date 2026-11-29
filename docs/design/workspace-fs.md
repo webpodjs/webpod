@@ -56,7 +56,8 @@ OPFS tree would make `mv dir`, `ln` and `chmod` slow or impossible. Proposed ins
 - **9P server**: `p9` module, 9P2000.L over a `Vfs` trait (Tversion, Tattach, Twalk, Tlopen,
   Tlcreate, Tread, Twrite, Tclunk, Tgetattr, Tsetattr, Treaddir, Tmkdir, Tunlinkat, Trenameat,
   Tsymlink, Treadlink, Tlink, Tmknod, Tstatfs, Tfsync, Txattrwalk, Txattrcreate, Tlock,
-  Tgetlock, Tflush). Native tests drive it with encoded PDUs against an in-memory `Vfs`.
+  Tgetlock, Tflush). Native tests drive it with encoded PDUs; `crates/webpod-fs/tests/p9-go`
+  runs an independent client (`github.com/hugelgupf/p9`) against the `p9_serve` example.
 
 ## 3. Change notification
 

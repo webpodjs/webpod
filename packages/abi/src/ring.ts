@@ -1,0 +1,304 @@
+// SPSC message ring over a SharedArrayBuffer, byte-compatible with webpod_abi::ring (docs/abi.md).
+// Source of truth for every TS user (engine Worker, host Workers, SDK); the SDK build copies it.
+
+export const RING_MAGIC = 0x47525057; // "WPRG"
+export const RING_VERSION = 1;
+export const RING_HEADER_SIZE = 256;
+const HEAD = 64 / 4;
+const TAIL = 128 / 4;
+const CONSUMER_WAITING = 192 / 4;
+const PRODUCER_WAITING = 196 / 4;
+const PAD = 0xffffffff;
+const MIN_CAPACITY = 64;
+const MAX_CAPACITY = 1 << 30;
+
+export class RingError extends Error {
+  constructor(
+    readonly kind: "corrupt" | "too-large" | "bad-header",
+    message: string,
+  ) {
+    super(message);
+    this.name = "RingError";
+  }
+}
+
+const padded = (len: number) => (len + 3) & ~3;
+
+/** Formats a ring with `capacity` data bytes (power of two, 64 B .. 1 GiB) at `byteOffset`. */
+export function initRing(buffer: SharedArrayBuffer, byteOffset: number, capacity: number): void {
+  if (capacity < MIN_CAPACITY || capacity > MAX_CAPACITY || (capacity & (capacity - 1)) !== 0) {
+    throw new RingError("bad-header", `bad ring capacity ${capacity}`);
+  }
+  if (byteOffset % 64 !== 0 || byteOffset + RING_HEADER_SIZE + capacity > buffer.byteLength) {
+    throw new RingError("bad-header", "ring region is misaligned or too small");
+  }
+  const words = new Int32Array(buffer, byteOffset, RING_HEADER_SIZE / 4);
+  for (let i = 0; i < words.length; i++) Atomics.store(words, i, 0);
+  Atomics.store(words, 2, capacity);
+  Atomics.store(words, 1, RING_VERSION);
+  Atomics.store(words, 0, RING_MAGIC | 0);
+}
+
+/** Allocates a SharedArrayBuffer holding one formatted ring (tests, host-owned rings). */
+export function createRing(capacity: number): SharedArrayBuffer {
+  const sab = new SharedArrayBuffer(RING_HEADER_SIZE + capacity);
+  initRing(sab, 0, capacity);
+  return sab;
+}
+
+class RingView {
+  readonly words: Int32Array;
+  readonly data: Uint8Array;
+  readonly view: DataView;
+  readonly capacity: number;
+
+  constructor(
+    readonly buffer: SharedArrayBuffer,
+    byteOffset: number,
+  ) {
+    if (byteOffset % 64 !== 0) throw new RingError("bad-header", "ring region is not 64-byte aligned");
+    if (buffer.byteLength < byteOffset + RING_HEADER_SIZE) throw new RingError("bad-header", "ring region is too small");
+    this.words = new Int32Array(buffer, byteOffset, RING_HEADER_SIZE / 4);
+    const magic = Atomics.load(this.words, 0) >>> 0;
+    if (magic !== RING_MAGIC) throw new RingError("bad-header", `bad ring magic 0x${magic.toString(16)}`);
+    const version = Atomics.load(this.words, 1);
+    if (version !== RING_VERSION) throw new RingError("bad-header", `unsupported ring version ${version}`);
+    const capacity = Atomics.load(this.words, 2) >>> 0;
+    if (capacity < MIN_CAPACITY || capacity > MAX_CAPACITY || (capacity & (capacity - 1)) !== 0) {
+      throw new RingError("bad-header", `bad ring capacity ${capacity}`);
+    }
+    if (buffer.byteLength < byteOffset + RING_HEADER_SIZE + capacity) throw new RingError("bad-header", "ring region is too small");
+    this.capacity = capacity;
+    this.data = new Uint8Array(buffer, byteOffset + RING_HEADER_SIZE, capacity);
+    this.view = new DataView(buffer, byteOffset + RING_HEADER_SIZE, capacity);
+  }
+
+  get maxMessageLen(): number {
+    return this.capacity / 2 - 4;
+  }
+
+  head(): number {
+    return Atomics.load(this.words, HEAD) >>> 0;
+  }
+
+  tail(): number {
+    return Atomics.load(this.words, TAIL) >>> 0;
+  }
+
+  off(pos: number): number {
+    return pos & (this.capacity - 1);
+  }
+}
+
+/** Producer half. Only one producer may exist per ring. */
+export class RingProducer {
+  readonly #r: RingView;
+  #head: number;
+
+  /** Attaches to a formatted ring at `byteOffset` (e.g. inside the engine's wasm memory). */
+  constructor(buffer: SharedArrayBuffer, byteOffset = 0) {
+    this.#r = new RingView(buffer, byteOffset);
+    this.#head = this.#r.head();
+  }
+
+  get maxMessageLen(): number {
+    return this.#r.maxMessageLen;
+  }
+
+  /** Room for a `len`-byte message: the skip to the start (0 if none), or -1 when full. */
+  #fit(len: number): number {
+    const r = this.#r;
+    if (len > r.maxMessageLen) throw new RingError("too-large", `message of ${len} bytes does not fit the ring`);
+    const tail = r.tail();
+    const used = (this.#head - tail) >>> 0;
+    if (used > r.capacity || tail % 4 !== 0) throw new RingError("corrupt", "ring corrupted by peer");
+    const record = 4 + padded(len);
+    const toEnd = r.capacity - r.off(this.#head);
+    const skip = toEnd < record ? toEnd : 0;
+    return skip + record > r.capacity - used ? -1 : skip;
+  }
+
+  /** Pushes `msg`, waiting (without blocking the thread) while the ring is full. */
+  async pushAsync(msg: Uint8Array, options: WaitOptions = {}): Promise<void> {
+    while (!this.tryPush(msg)) await waitWritable(this, msg.length, options);
+  }
+
+  /** Pushes one message; false when the ring is full. Wakes a sleeping consumer. */
+  tryPush(msg: Uint8Array): boolean {
+    const skip = this.#fit(msg.length);
+    if (skip < 0) return false;
+    const r = this.#r;
+    if (skip > 0) r.view.setUint32(r.off(this.#head), PAD, true);
+    const start = (this.#head + skip) >>> 0;
+    r.data.set(msg, r.off(start) + 4);
+    r.view.setUint32(r.off(start), msg.length, true);
+    this.#head = (start + 4 + padded(msg.length)) >>> 0;
+    Atomics.store(r.words, HEAD, this.#head | 0);
+    if (Atomics.exchange(r.words, CONSUMER_WAITING, 0) !== 0) Atomics.notify(r.words, HEAD);
+    return true;
+  }
+
+  /** Announces that the producer will sleep until `len` bytes fit; false if they already do. */
+  prepareWait(len: number): boolean {
+    Atomics.store(this.#r.words, PRODUCER_WAITING, 1);
+    if (this.#fit(len) >= 0) {
+      Atomics.store(this.#r.words, PRODUCER_WAITING, 0);
+      return false;
+    }
+    return true;
+  }
+
+  /** The word and value to wait on after a successful prepareWait. */
+  waitTarget(): [Int32Array, number, number] {
+    return [this.#r.words, TAIL, this.#r.tail() | 0];
+  }
+}
+
+/** Consumer half. Only one consumer may exist per ring. */
+export class RingConsumer {
+  readonly #r: RingView;
+  #tail: number;
+
+  constructor(buffer: SharedArrayBuffer, byteOffset = 0) {
+    this.#r = new RingView(buffer, byteOffset);
+    this.#tail = this.#r.tail();
+  }
+
+  hasMessages(): boolean {
+    return this.#r.head() !== this.#tail;
+  }
+
+  /**
+   * The next message without copying, or null when empty. `bytes` views shared memory and is valid
+   * until `release()`, which consumes it and wakes a waiting producer (returns whether it did).
+   * Not releasing leaves the message in place: the next peek returns it again.
+   */
+  peek(): RingMessage | null {
+    const r = this.#r;
+    const cap = r.capacity;
+    let tail = this.#tail;
+    let avail = (r.head() - tail) >>> 0;
+    if (avail === 0) return null;
+    if (avail > cap || avail % 4 !== 0) throw new RingError("corrupt", "ring corrupted by peer");
+    let len = r.view.getUint32(r.off(tail), true);
+    if (len === PAD) {
+      const skip = cap - r.off(tail);
+      if (skip >= avail) throw new RingError("corrupt", "ring corrupted by peer");
+      tail = (tail + skip) >>> 0;
+      avail -= skip;
+      len = r.view.getUint32(r.off(tail), true);
+    }
+    if (len > cap / 2 - 4) throw new RingError("corrupt", "ring corrupted by peer");
+    const record = 4 + padded(len);
+    if (record > avail || r.off(tail) + record > cap) throw new RingError("corrupt", "ring corrupted by peer");
+    const start = r.off(tail) + 4;
+    const next = (tail + record) >>> 0;
+    const expected = this.#tail;
+    return {
+      bytes: r.data.subarray(start, start + len),
+      release: () => {
+        if (this.#tail !== expected) throw new RingError("corrupt", "message released twice or out of order");
+        this.#tail = next;
+        Atomics.store(r.words, TAIL, next | 0);
+        if (Atomics.exchange(r.words, PRODUCER_WAITING, 0) === 0) return false;
+        Atomics.notify(r.words, TAIL);
+        return true;
+      },
+    };
+  }
+
+  /** Pops (copies and releases) the next message, or null when empty. Wakes a waiting producer. */
+  tryPop(): Uint8Array | null {
+    const m = this.peek();
+    if (!m) return null;
+    const copy = m.bytes.slice();
+    m.release();
+    return copy;
+  }
+
+  /** Alias of `tryPop` (webpod_abi naming). */
+  pop(): Uint8Array | null {
+    return this.tryPop();
+  }
+
+  /** Pops everything currently in the ring. */
+  drain(max = Infinity): Uint8Array[] {
+    const out: Uint8Array[] = [];
+    for (let m = out.length < max ? this.tryPop() : null; m; m = out.length < max ? this.tryPop() : null) out.push(m);
+    return out;
+  }
+
+  /** Announces that the consumer will sleep; false if messages arrived meanwhile. */
+  prepareWait(): boolean {
+    Atomics.store(this.#r.words, CONSUMER_WAITING, 1);
+    if (this.hasMessages()) {
+      Atomics.store(this.#r.words, CONSUMER_WAITING, 0);
+      return false;
+    }
+    return true;
+  }
+
+  waitTarget(): [Int32Array, number, number] {
+    return [this.#r.words, HEAD, this.#tail | 0];
+  }
+}
+
+export interface RingMessage {
+  readonly bytes: Uint8Array;
+  release(): boolean;
+}
+
+export interface WaitOptions {
+  /** Upper bound on one sleep: WebKit can lose waitAsync wake-ups. Default 50 ms. */
+  watchdogMs?: number;
+  signal?: AbortSignal;
+}
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+/** Sleeps until the word changes from `value`, a notify, or the watchdog fires. Never blocks the thread. */
+async function waitWord(words: Int32Array, index: number, value: number, options: WaitOptions): Promise<void> {
+  const ms = options.watchdogMs ?? 50;
+  const waitAsync = (Atomics as { waitAsync?: (a: Int32Array, i: number, v: number, t?: number) => { async: boolean; value: Promise<string> | string } }).waitAsync;
+  const abort = options.signal
+    ? new Promise<void>((r) => options.signal!.addEventListener("abort", () => r(), { once: true }))
+    : undefined;
+  const timers: Promise<void>[] = [sleep(ms)];
+  if (abort) timers.push(abort);
+  if (typeof waitAsync === "function") {
+    const res = waitAsync(words, index, value, ms);
+    if (!res.async) return;
+    await Promise.race([res.value as Promise<string>, ...timers]);
+    return;
+  }
+  await Promise.race(timers);
+}
+
+/** Waits until the consumer has a message (or the watchdog fires; callers just re-check). */
+export async function waitReadable(c: RingConsumer, options: WaitOptions = {}): Promise<void> {
+  if (!c.prepareWait()) return;
+  const [words, index, value] = c.waitTarget();
+  await waitWord(words, index, value, options);
+}
+
+/** Waits until `len` bytes may fit (or the watchdog fires). */
+export async function waitWritable(p: RingProducer, len: number, options: WaitOptions = {}): Promise<void> {
+  if (!p.prepareWait(len)) return;
+  const [words, index, value] = p.waitTarget();
+  await waitWord(words, index, value, options);
+}
+
+/** Names matching webpod_abi (`Ring::init` / `Ring::attach`), for engine-side code. */
+export const Ring = {
+  init: initRing,
+  /** Validates an existing ring at `byteOffset` (never rewrites its header). */
+  attach(buffer: SharedArrayBuffer, byteOffset = 0) {
+    const producer = () => new RingProducer(buffer, byteOffset);
+    const consumer = () => new RingConsumer(buffer, byteOffset);
+    producer(); // validates
+    return { producer, consumer };
+  },
+};
+
+export const waitForMessage = waitReadable;
+export const waitForSpace = waitWritable;

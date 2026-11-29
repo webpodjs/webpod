@@ -1,6 +1,8 @@
 //! Browser backends. Compiled only for `wasm32`; they need a dedicated worker
 //! (OPFS `createSyncAccessHandle` is worker-only) or any context with IndexedDB.
 
+#[cfg(feature = "bindings")]
+mod bindings;
 mod chunk_cache;
 mod fetch;
 mod idb;
@@ -9,6 +11,7 @@ mod lock;
 mod opfs;
 mod storage;
 mod volume;
+mod workspace;
 
 pub use chunk_cache::OpfsChunkCache;
 pub use fetch::{HttpRangeFetcher, fetch_bytes};
@@ -18,6 +21,9 @@ pub use opfs::{OpfsBlockDevice, probe_opfs_sync};
 pub use storage::{persist, persisted, storage_estimate};
 pub use volume::{
     AnyChunkCache, CHUNK_CACHE_DIR, DataBackend, DataDevice, OnConflict, PodVolumes, VolumeSpec,
+};
+pub use workspace::{
+    AnyContent, AnyLogFile, Ephemeral, OpfsContent, OpfsLogFile, WebWorkspace, now, open_workspace,
 };
 
 /// Whether OPFS synchronous access handles are exposed in this context. This is feature

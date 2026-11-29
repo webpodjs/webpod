@@ -108,8 +108,18 @@ const w = await pod.fs.watch("/workspace", (events) => { // [{ type: "create" | 
 await w.close();
 ```
 
+## Engine (webpod-host)
+
+`Pod.boot({ engine: { manifestUrl } })` starts the engine Worker named by the manifest, attaches the
+console and agent rings it allocates in its own memory (docs/host-engine.md), and connects to the
+guest agent; `pod.console` exposes the guest console as byte streams. Requires cross-origin
+isolation (`SharedArrayBuffer`). `engine.net` / `engine.blocks` attach device Workers; the
+lower-level `PodHost` and the ring classes (`RingProducer`, `RingConsumer`, `waitReadable`,...)
+are exported for those Workers.
+
 ## Tests
 
-`npm test` runs `node --test` against `dist/` (build first). `test/agent.test.js` drives the real
+`npm test` runs `node --test` against `dist/` (build first). `test/host.test.js` boots a mock engine
+Worker (node worker_threads) whose agent port is bridged to the real agent. `test/agent.test.js` drives the real
 agent binary over `--stdio` and is skipped unless `cargo build -p webpod-agent` has run (or
 `WEBPOD_AGENT_BIN` points at a binary).

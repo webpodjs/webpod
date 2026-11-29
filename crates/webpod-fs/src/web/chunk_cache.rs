@@ -35,7 +35,7 @@ impl OpfsChunkCache {
 }
 
 /// Returns `None` if the entry does not exist and `create` is false.
-async fn subdir(
+pub(crate) async fn subdir(
     dir: &FileSystemDirectoryHandle,
     name: &str,
     create: bool,
@@ -49,7 +49,7 @@ async fn subdir(
     }
 }
 
-async fn file(
+pub(crate) async fn file(
     dir: &FileSystemDirectoryHandle,
     name: &str,
     create: bool,
