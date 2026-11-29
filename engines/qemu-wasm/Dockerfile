@@ -114,6 +114,13 @@ RUN cd /emsdk/upstream/emscripten && patch -p1 < /build/emsdk-futex-cap.patch &&
 ENV WEBPOD_CFLAGS=""
 ENV WEBPOD_LDFLAGS="--pre-js=/build/webpod-pre.js"
 ENV QEMU_CFLAGS="-O3 -Wno-error=unused-command-line-argument -matomics -mbulk-memory -DNDEBUG -DG_DISABLE_ASSERT -D_GNU_SOURCE -pthread -sPROXY_TO_PTHREAD=1 -sFORCE_FILESYSTEM -sALLOW_TABLE_GROWTH -sINITIAL_MEMORY=128MB -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=4032MB -sWASM_BIGINT -sMALLOC=mimalloc -sEXPORT_ES6=1"
+# - --disable-malloc-trim: the break never moves down, so memory taken from above it is still
+# zero: guest RAM and the TCG buffer come from sbrk without a memset (util/mmap-alloc.c,
+# tcg/region.c).
+# - -Dc_thread_count: Workers created with the runtime (meson turns it into -sPTHREAD_POOL_SIZE,
+# after --extra-ldflags, so a pool size given there is overridden). QEMU's other threads (one
+# per ring device, vCPUs, coroutines, migration) get theirs on demand; each pooled Worker delays
+# the first boot by about 15 ms.
 # Coroutines: threads (default: one pthread per coroutine, src/util/coroutine-fiber.c and
 # patches/0002; no Asyncify at all, wasm exception handling for setjmp/longjmp) or fiber
 # (emscripten fibers on Asyncify, as in ktock/qemu-wasm; fallback).
@@ -127,6 +134,7 @@ RUN if [ "$ENGINE_COROUTINES" = threads ]; then \
     fi && \
     emconfigure /qemu/configure --static --target-list=x86_64-softmmu --cpu=wasm32 --cross-prefix= \
       --without-default-features --enable-system --with-coroutine=fiber --enable-virtfs \
+      --disable-malloc-trim -Dc_thread_count=4 \
       --extra-cflags="$QEMU_CFLAGS $co_cflags $WEBPOD_CFLAGS" --extra-cxxflags="$QEMU_CFLAGS $co_cflags $WEBPOD_CFLAGS" \
       --extra-ldflags="-sEXPORTED_RUNTIME_METHODS=getTempRet0,setTempRet0,addFunction,removeFunction,FS,HEAPU8,ENV,callMain $WEBPOD_LDFLAGS $co_ldflags"
 RUN emmake make -j"$(nproc)" qemu-system-x86_64
