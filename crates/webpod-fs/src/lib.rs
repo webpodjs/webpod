@@ -13,6 +13,7 @@ mod device;
 mod error;
 pub mod image;
 mod memory;
+pub mod workspace;
 
 pub use batch::{Request, Segment, plan, plan_with_block_size};
 pub use blk_server::{BlkServer, Completion};

@@ -36,6 +36,16 @@ OPFS tree would make `mv dir`, `ln` and `chmod` slow or impossible. Proposed ins
   xattrs, symlink target; directory entries). Persisted as an append-only operation log plus
   periodic snapshot in one OPFS file through a sync access handle; replayed on open, a torn
   tail record is dropped (FS-052). 100k files take about 20 MB of RAM.
+- **Recovery semantics** (implemented, `workspace::log`): the log is two files A/B with a
+  generation number; compaction writes the snapshot as generation g+1 into the inactive file,
+  flushes it, and only then switches and truncates the old one, so a crash leaves one intact
+  generation. Each structural operation (create, link, unlink, rename, setattr, xattr) is one
+  CRC-protected transaction, applied entirely or not at all; a torn tail is cut on open. File
+  writes update size/mtime in memory only; `fsync`/`sync` flush the content first, then log the
+  attributes, so after a crash a file's logged size never exceeds its content (unsynced data
+  may be lost, as on ext4 without `fsync`). Deletion logs `Del` before removing content;
+  content objects without an inode and inodes left unlinked-but-open are garbage-collected on
+  open.
 - **Content**: one OPFS file per regular-file inode, `webpod-ws/<pod>/blobs/<inode>`, with an LRU
   of open sync handles. Rename and hardlink are metadata-only. Phase 2, if measurements
   show per-file OPFS creation dominating `npm install`: pack files under 64 KiB into a log-structured
