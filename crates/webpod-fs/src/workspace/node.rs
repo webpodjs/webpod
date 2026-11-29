@@ -19,6 +19,9 @@ pub(crate) struct Node {
     /// Directories: parent directory and own name (root: itself and empty).
     pub parent: Ino,
     pub name: Vec<u8>,
+    /// Regular files: contents kept inline in the metadata (small files), `None` when they
+    /// live in the content store. Invariant: `inline.len() == attr.size`.
+    pub inline: Option<Vec<u8>>,
     /// Open references (fids, SDK streams). Not persisted.
     pub pins: u32,
 }
