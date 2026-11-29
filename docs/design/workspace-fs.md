@@ -117,11 +117,28 @@ OPFS tree would make `mv dir`, `ln` and `chmod` slow or impossible. Proposed ins
   error `PodFs` (FS-050). Phase 2: other tabs proxy `PodFs` calls to the lock holder through a
   `BroadcastChannel`.
 
-## 5. Recommendation outside the shared volume
+## 5. Local paths: kept on the data disk
 
-`node_modules`, `.git/objects` and build caches do not need to be visible to the page. Let the
-SDK declare `localPaths` that the guest bind-mounts from the ext4 data disk over
-`/workspace/<path>`: native ext4 speed for `npm install`, persistence unchanged.
+`node_modules`, `.venv`, `target/` and other build output do not need to be visible to the page.
+`workspace.localPaths` (FS Worker init; default `["node_modules"]`, `[]` for none) lists such
+directories, relative to the mount point:
+
+- The FS Worker reports them with the 9p volume (`localPaths`), leaves them out of the page's
+  directory listings and drops their events (the mount point the guest creates included).
+- After mounting the share, the SDK has the agent bind mount `/data/.webpod/local<mount
+  point>/<path>` (created owned like the mount point) over `<mount point>/<path>`, in one busybox
+  `sh` run as root, skipping paths already mounted (a resumed guest keeps its mounts; after a
+  remount they are bound again). The guest reads and writes them at ext4 speed; they persist on
+  the data disk and are part of its snapshots.
+- `pod.fs` routes `<mount point>/<path>` to the agent (a `null` mount in the fs router), so the
+  page can still read and write them, through the guest.
+- Only those exact paths: `/workspace/app/node_modules` is not covered by `"node_modules"` (list
+  `"app/node_modules"`).
+
+Offline `npm install express` (65 packages, 566 files; node image, Chromium): 300 s with
+`node_modules` local vs 325 s on the share (npm's own JavaScript dominates under TCG), then
+`require("express")` 40 vs 66 s and `rm -rf node_modules/*` 5.5 vs 16 s: the more files and
+lookups, the larger the difference.
 
 ## 6. Plan and measurements
 

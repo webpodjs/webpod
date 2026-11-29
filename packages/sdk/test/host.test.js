@@ -349,12 +349,14 @@ test("shared workspace: 9p device, page fs port, page changes reach the guest", 
   // The host agent runs on this machine: the 9p mount it is asked for goes under /tmp and fails
   // (no virtio channel), which the SDK only warns about.
   const mountPoint = `/tmp/webpod-host-ws-mnt-${process.pid}`;
-  const fs = await fsWorker("mock-fs-worker.mjs", { podId: "p2", workspace: { mountPoint } }, {
+  mkdirSync(`${mountPoint}/node_modules`, { recursive: true });
+  const fs = await fsWorker("mock-fs-worker.mjs", { podId: "p2", workspace: { mountPoint, localPaths: ["node_modules"] } }, {
     createWorker: deviceWorker("mock-fs-worker.mjs", { changedPath: `${other}/a` }),
     onLog,
   });
   assert.equal(fs.workspaceMount, mountPoint);
   assert.equal(fs.shares[0].mountPoint, mountPoint);
+  assert.deepEqual(fs.shares[0].localPaths, ["node_modules"]);
   assert.deepEqual(fs.ephemeral, { data: "", workspace: "no-opfs" });
   // Minimal stand-in for ada's createWorkspaceFs(port): RPC for stat, events to onPageChanges.
   const createWorkspaceFs = (port, { onPageChanges }) => {
@@ -379,6 +381,8 @@ test("shared workspace: 9p device, page fs port, page changes reach the guest", 
     // The workspace mount point goes to the page-side workspace fs, the rest to the agent.
     assert.deepEqual(await pod.fs.stat(`${mountPoint}/x`), { type: "file", size: 42, mode: 0o644, mtime: 0, path: `${mountPoint}/x` });
     assert.equal((await pod.fs.stat(other)).type, "dir");
+    // Local paths go to the agent (the guest keeps them on its data disk).
+    assert.equal((await pod.fs.stat(`${mountPoint}/node_modules`)).type, "dir");
     // The FS Worker's page-change event was replayed in the guest (inotify sees IN_ATTRIB).
     for (let i = 0; i < 300 && !seen.some((e) => e.type === "modify"); i++) await new Promise((r) => setTimeout(r, 10));
     assert.ok(seen.some((e) => e.type === "modify" && e.path === `${other}/a`), JSON.stringify(seen));

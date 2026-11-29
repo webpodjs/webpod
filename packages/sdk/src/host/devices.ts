@@ -294,7 +294,7 @@ export function netWorker(url: string, options: NetWorkerOptions = {}): NetWorke
 
 export type FsVolume =
   | { class?: "blk"; serial: string; sizeBytes: number; readOnly: boolean; blockSize?: number; indirect?: boolean; indirectMin?: number }
-  | { class: "9p"; id: string; msize: number };
+  | { class: "9p"; id: string; msize: number; localPaths?: string[] };
 
 /** Why storage is not persistent (from the FS Worker): "" = persistent. */
 export interface FsEphemeral {
@@ -368,6 +368,7 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
         id: v.id,
         msize: v.msize,
         mountPoint: ws?.mountPoint ?? "/workspace",
+        localPaths: v.localPaths ?? [],
         async attach(rings: DeviceRings) {
           live.add(`9p:${v.id}`);
           await worker.request({ type: "attach", id: v.id, ...rings }, (m) => m.type === "ready" && m.id === v.id);

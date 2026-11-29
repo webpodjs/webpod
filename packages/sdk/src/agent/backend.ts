@@ -29,9 +29,9 @@ export interface AgentBackendOptions {
   transport: AgentTransport;
   /**
    * File systems that serve guest subtrees directly (e.g. `{ "/workspace": opfsFs }`); every other
-   * path goes through the agent.
+   * path goes through the agent, as do subtrees mounted as `null` inside them.
    */
-  mounts?: Record<string, PodFs>;
+  mounts?: Record<string, PodFs | null>;
   /**
    * Pod root CA certificate (PEM, never the key) to install before the backend is returned, so
    * TLS interception is trusted by curl, node, pip, git, java, ... in the guest.

@@ -54,9 +54,19 @@ const replays = new Replays();
 /** The guest speaks 9P (it mounted /workspace): page changes will be replayed. */
 let guestMounted = false;
 
+/** Absolute paths of the workspace's local paths (not shown to the page). */
+let hidden = new Set();
+const isHidden = (path) => [...hidden].some((h) => path === h || path.startsWith(`${h}/`));
+
+/** A path relative to the workspace without "." / ".." components, or null. */
+function relativePath(p) {
+  const parts = String(p).split("/").filter((x) => x && x !== ".");
+  return parts.length && !parts.includes("..") ? parts.join("/") : null;
+}
+
 function flushEvents() {
   if (!workspace) return;
-  const events = replays.record(workspace.takeEvents(), guestMounted);
+  const events = replays.record(workspace.takeEvents().filter((e) => !isHidden(e.path)), guestMounted);
   if (events.length) for (const b of broadcasts) b(events);
 }
 
@@ -86,9 +96,13 @@ async function onInit(m) {
   if (m.workspace !== false) {
     const w = m.workspace ?? {};
     const msize = w.msize ?? 512 * 1024;
-    workspace = await WorkspaceFs.open(m.podId, w.mountPoint ?? "/workspace", w.uid ?? 0, w.gid ?? 0, msize);
+    const mountPoint = (w.mountPoint ?? "/workspace").replace(/\/+$/, "") || "/";
+    workspace = await WorkspaceFs.open(m.podId, mountPoint, w.uid ?? 0, w.gid ?? 0, msize);
     wsEphemeral = workspace.ephemeral;
-    devices.push({ class: "9p", id: "webpod-ws", msize });
+    // Kept on the guest's data disk (bind mounts the host makes): hidden from the page here.
+    const localPaths = (w.localPaths ?? ["node_modules"]).map(relativePath).filter((p) => p !== null);
+    hidden = new Set(localPaths.map((p) => `${mountPoint === "/" ? "" : mountPoint}/${p}`));
+    devices.push({ class: "9p", id: "webpod-ws", msize, localPaths });
     // Also gives up replays without progress, waking what waits for them.
     setInterval(flushEvents, 30);
     setInterval(() => workspace?.sync().catch((e) => log("warn", `workspace sync: ${e?.message ?? e}`)), 1000);
@@ -267,7 +281,7 @@ self.onmessage = async ({ data: m }) => {
         return onAttach(m);
       case "fs-port":
         if (!workspace) throw new Error("fs-port: workspace disabled in init");
-        broadcasts.push(serveWorkspace(workspace, m.port, settle, clearOf));
+        broadcasts.push(serveWorkspace(workspace, m.port, settle, clearOf, isHidden));
         return;
       case "stats":
         return post({ type: "stats", root: await volumes?.rootStats() });
