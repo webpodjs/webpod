@@ -482,12 +482,16 @@ test("memory snapshot: QMP stop/migrate/cont, resume into a fresh engine, cold-b
   const fsFactory = () => fsWorker("mock-fs-worker.mjs", { podId: "p5" }, { createWorker: deviceWorker("mock-fs-worker.mjs", { snapDir }), onLog });
   const logs = [];
   const onLog = (_l, t) => logs.push(t);
-  const pod = await Pod.boot({ engine: engine({ fs: fsFactory, onLog, createWorker: nodeWorker({ devtag: "first" }) }) });
+  // 9P requests in flight at the stop, and one refused save: the snapshot waits and tries again.
+  const pod = await Pod.boot({ engine: engine({ fs: fsFactory, onLog, createWorker: nodeWorker({ devtag: "first", p9InflightAtStop: 3, preSaveFail: 1 }) }) });
   let info;
   try {
     assert.equal(pod.backend.bootedFrom, "cold");
     assert.equal(pod.backend.host.ram.length, 1);
+    assert.equal(pod.backend.host.p9Inflight(), 0);
     info = await pod.backend.snapshotMemory("warm", { note: "n" });
+    // Waited for the in-flight requests (no refusal with any out), then one retry.
+    assert.deepEqual(logs.filter((l) => l.startsWith("mock engine: pre-save failed")), ["mock engine: pre-save failed (9p in flight 0)"]);
     assert.equal(info.meta.kind, "memory");
     assert.equal(info.meta.note, "n");
     assert.equal(info.meta.cpus, "1");

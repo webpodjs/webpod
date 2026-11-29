@@ -13,6 +13,11 @@ let ram;
 let status = "running";
 const engineFs = new Map();
 let preparedWith = null;
+// Engine statistics (webpod-stats.h v4): only the 9p requests in flight matter here.
+let stats = null;
+const p9Inflight = (n) => stats.setBigUint64(136, BigInt(n), true);
+let preSaveFails = workerData?.preSaveFail ?? 0;
+let migration = "completed";
 const RAM_SIZE = 1 << 20;
 
 async function pump(consumer, onMessage) {
@@ -57,7 +62,12 @@ parentPort.on("message", async (msg) => {
     // "Guest RAM" after the rings; a fresh boot writes a recognisable pattern into it.
     ram = { id: "pc.ram", offset: off, size: RAM_SIZE };
     off += RAM_SIZE;
+    const statsOffset = off;
+    off += 144;
     memory = new SharedArrayBuffer(off);
+    stats = new DataView(memory, statsOffset, 144);
+    stats.setUint32(12, 4, true);
+    post({ type: "stats", offset: statsOffset });
     if (!msg.incoming) new Uint8Array(memory, ram.offset, 4096).fill(0x5a);
     status = msg.incoming ? "inmigrate" : "running";
     for (const d of layout) {
@@ -164,6 +174,11 @@ function serveQmp(rx, tx) {
           break;
         case "stop":
           status = "paused";
+          // workerData.p9InflightAtStop: 9P requests still out when the guest stops, done 60 ms later.
+          if (workerData?.p9InflightAtStop) {
+            p9Inflight(workerData.p9InflightAtStop);
+            setTimeout(() => p9Inflight(0), 60);
+          }
           await ok();
           break;
         case "cont":
@@ -175,14 +190,21 @@ function serveQmp(rx, tx) {
           break;
         case "migrate":
           if (status !== "paused") await reply({ error: { class: "GenericError", desc: "not stopped" }, id: cmd.id });
-          else {
+          else if (stats.getBigUint64(136, true) > 0n || preSaveFails > 0) {
+            // Like the 9p device's pre_save: refused, the guest stays paused.
+            post({ type: "log", level: "info", text: `mock engine: pre-save failed (9p in flight ${stats.getBigUint64(136, true)})` });
+            preSaveFails--;
+            migration = "failed";
+            await ok();
+          } else {
             engineFs.set(path, enc.encode("DEVSTATE:" + workerData?.devtag));
             status = "postmigrate";
+            migration = "completed";
             await ok();
           }
           break;
         case "query-migrate":
-          await ok({ status: "completed" });
+          await ok(migration === "failed" ? { status: "failed", "error-desc": "pre-save failed: virtio-9p" } : { status: "completed" });
           break;
         case "migrate-incoming": {
           const state = new TextDecoder().decode(engineFs.get(path) ?? new Uint8Array());

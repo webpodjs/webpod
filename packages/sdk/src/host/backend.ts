@@ -173,6 +173,12 @@ const stringMeta = (meta: Record<string, unknown>): Record<string, string> =>
 /** What a memory snapshot is bound to (docs/design/snapshot.md §2): resuming on anything else would corrupt the guest. */
 const binding = async (host: PodHost): Promise<Record<string, string>> => snapshotBinding(host.manifest, host.boot, await host.engineArgs());
 
+/** Polls `done` every 10 ms until it holds or `ms` passed. */
+async function until(done: () => boolean, ms: number): Promise<void> {
+  const end = performance.now() + ms;
+  while (!done() && performance.now() < end) await new Promise((res) => setTimeout(res, 10));
+}
+
 async function qmpUntil(host: PodHost, command: string, done: (r: { status?: string }) => boolean, timeoutMs = 30000): Promise<{ status?: string }> {
   let expired: string | undefined;
   const cancel = visibleTimeout(timeoutMs, (hidden) => (expired = hiddenNote(hidden)));
@@ -470,8 +476,21 @@ async function bootEngine(
       await qmp.execute("migrate-set-capabilities", { capabilities: [{ capability: "x-ignore-shared", state: true }] });
       await qmp.execute("stop");
       try {
-        await qmp.execute("migrate", { uri: `file:${STATE_FILE}` });
-        await qmpUntil(host, "query-migrate", (r) => r.status === "completed");
+        // The engine's 9p device saves no request in flight: wait for the ones the guest had out
+        // at the stop, and if the device still refuses (pre-save failed), wait and migrate again,
+        // the guest still stopped.
+        for (let attempt = 1; ; attempt++) {
+          await until(() => (host.p9Inflight() ?? 0) === 0, 2000);
+          await qmp.execute("migrate", { uri: `file:${STATE_FILE}` });
+          try {
+            await qmpUntil(host, "query-migrate", (r) => r.status === "completed");
+            break;
+          } catch (e) {
+            if (attempt >= 5 || !/pre-save failed/.test((e as Error).message)) throw e;
+            options.onLog?.("debug", `snapshot: 9p requests in flight, migrating again (${attempt})`);
+            await new Promise((res) => setTimeout(res, 100));
+          }
+        }
         const deviceState = await host.engineFs("read", STATE_FILE);
         if (!deviceState) throw new WebPodError("EIO", "engine returned no device state");
         const reply = await fs.worker.request(

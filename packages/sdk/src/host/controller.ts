@@ -179,6 +179,7 @@ type EngineMsg =
   | { type: "ram"; ram: RamBlock[] }
   | { type: "started" }
   | { type: "prepared" }
+  | { type: "stats"; offset: number }
   | { type: "exit"; code?: number }
   | { type: "error"; message?: string }
   | { type: "log"; level?: string; text?: string };
@@ -200,6 +201,8 @@ export class PodHost {
   readonly manifest: EngineManifest;
   #boot!: BootMessage;
   #assets: Record<string, string> = {};
+  /** Where the engine's statistics are in `memory` (QEMU-Wasm: src/include/qemu/webpod-stats.h). */
+  #statsOffset: number | undefined;
   readonly devices: (DeviceSpec & ChannelInfo)[];
   readonly memory: SharedArrayBuffer;
   /** Guest agent byte stream (org.webpod.agent). */
@@ -312,6 +315,16 @@ export class PodHost {
     return mod.buildArgs(this.#boot).args;
   }
 
+  /**
+   * 9P requests the engine's 9p device has taken from the guest and not answered yet (stats v4),
+   * undefined when the engine does not say. A memory snapshot waits for none.
+   */
+  p9Inflight(): number | undefined {
+    if (this.#statsOffset === undefined) return undefined;
+    const v = new DataView(this.memory, this.#statsOffset, 144);
+    return v.getUint32(12, true) >= 4 ? Number(v.getBigUint64(136, true)) : undefined;
+  }
+
   /** Records a boot milestone. */
   mark(event: string): void {
     this.timeline.push({ at: Math.round(now() - this.#t0), event });
@@ -392,6 +405,7 @@ export class PodHost {
     const worker = prepared?.worker ?? (options.createWorker ?? defaultCreateWorker)(new URL(manifest.worker, base).href, manifest.workerType ?? "classic");
     mark("worker");
 
+    let statsOffset: number | undefined;
     let finish!: (e: EngineExit) => void;
     const exited = new Promise<EngineExit>((r) => (finish = r));
     let markStarted!: () => void;
@@ -412,6 +426,9 @@ export class PodHost {
             return markStarted();
           case "prepared":
             return mark("prepared");
+          case "stats":
+            statsOffset = msg.offset;
+            return;
           case "log":
             return options.onLog?.(msg.level ?? "info", msg.text ?? "");
           case "exit":
@@ -477,6 +494,7 @@ export class PodHost {
     const pumps = usePumpWorker ? new PumpChannels((options.createPumpWorker ?? defaultPumpWorker)()) : null;
     const host = new PodHost(t0, timeline, manifest, worker, ch.memory, devices, started, exited, finish, ch.ram ?? [], pumps);
     host.#onLog = options.onLog;
+    host.#statsOffset = statsOffset;
     host.#boot = boot;
     host.#assets = assets;
     void exited.then(detachAll);
@@ -488,6 +506,7 @@ export class PodHost {
         markStarted();
       }
       else if (msg.type === "log") options.onLog?.(msg.level ?? "info", msg.text ?? "");
+      else if (msg.type === "stats") host.#statsOffset = msg.offset;
       else if (msg.type === "fs-result") host._fsResult(msg);
       else if (msg.type === "ram") {
         host.ram.splice(0, host.ram.length, ...msg.ram);
