@@ -1,3 +1,4 @@
+import { withAsyncIterator } from "./streams.js";
 import { WebPodError } from "./errors.js";
 import type {
   BackendProcess,
@@ -102,7 +103,11 @@ export class Pod {
     this.fs = this.#guardFs(backend.fs);
     this.net = {
       expose: async (port, options) => exposePort(this.id, this.#netSink(), port, options),
-      connect: async (port) => connectOverPort(this.#netSink(), port),
+      connect: async (port) => {
+        const socket = await connectOverPort(this.#netSink(), port);
+        withAsyncIterator(socket.readable);
+        return socket;
+      },
     };
   }
 
@@ -135,6 +140,7 @@ export class Pod {
   get console(): { readable: ReadableStream<Uint8Array>; writable: WritableStream<Uint8Array> } {
     const c = this.#backend.console;
     if (!c) throw new WebPodError("UNSUPPORTED", "this backend has no console");
+    withAsyncIterator(c.readable);
     return c;
   }
 
@@ -146,6 +152,9 @@ export class Pod {
     this.#check();
     const pty = options.pty === true ? { cols: 80, rows: 24 } : options.pty || undefined;
     const proc: BackendProcess = this.#backend.spawn({ command, args, cwd: options.cwd, env: options.env, pty, user: options.user });
+    // `for await (const c of p.stdout)` must work on iOS too.
+    withAsyncIterator(proc.stdout);
+    withAsyncIterator(proc.stderr);
     if (options.stdin === undefined) return proc;
     toStream(options.stdin)
       .pipeTo(proc.stdin)
@@ -198,7 +207,7 @@ export class Pod {
       readFile: guard(fs.readFile) as PodFs["readFile"],
       createReadStream: (path) => {
         check();
-        return fs.createReadStream(path);
+        return withAsyncIterator(fs.createReadStream(path));
       },
       writeFile: guard(fs.writeFile),
       readdir: guard(fs.readdir),

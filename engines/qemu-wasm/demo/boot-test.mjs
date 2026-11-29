@@ -1,7 +1,8 @@
 // Boots the demo in headless Chromium and checks that an interactive shell comes up.
 //   node boot-test.mjs [url] [--timeout-s 300] [--agent]
 // With --agent (and ?agent=1 in the url) also checks that the guest agent's port is linked and
-// that the agent sent data on its channel.
+// that the agent sent data on its channel. With --disk (and ?disk=64M) formats, mounts, writes,
+// remounts and reads back the virtio-blk disk.
 import { chromium } from "playwright";
 
 const url = process.argv[2] ?? "http://localhost:8088/";
@@ -55,4 +56,28 @@ if (process.argv.includes("--agent")) {
   }
 }
 console.log("interactive OK after", ((Date.now() - t) / 1000).toFixed(1), "s of waiting");
+if (process.argv.includes("--disk")) {
+  const run = async (cmd, marker, timeoutS = 120) => {
+    await page.evaluate((c) => window.__term._core.coreService.triggerDataEvent(c + "\r", true), cmd);
+    for (let i = 0; i < timeoutS * 2; i++) {
+      await page.waitForTimeout(500);
+      if (new RegExp("^" + marker + "$", "m").test(await screen())) return true;
+    }
+    return false;
+  };
+  const t1 = Date.now();
+  const ok1 = await run(
+    "cat /sys/block/vda/serial; echo; mkdir -p /mnt; mke2fs /dev/vda >/dev/null && mount -t ext4 /dev/vda /mnt && " +
+      "dd if=/dev/urandom of=/mnt/blob bs=1k count=2048 2>/dev/null && md5sum /mnt/blob > /tmp/sum && " +
+      "echo persisted > /mnt/f && sync && umount /mnt && echo step=$((1))", "step=1");
+  const ok2 = ok1 && await run(
+    "mount -t ext4 /dev/vda /mnt && cat /mnt/f && md5sum -c /tmp/sum && df -h /mnt | tail -1 && echo step=$((2))", "step=2");
+  const st3 = await page.evaluate(() => window.__disk?.stats);
+  console.log("---- terminal ----\n" + (await screen()).split("\n").slice(-10).join("\n"));
+  console.log("disk stats:", JSON.stringify(st3), "in", ((Date.now() - t1) / 1000).toFixed(1), "s");
+  if (!ok2 || !/^persisted$/m.test(await screen()) || !/\/mnt\/blob: OK/.test(await screen())) {
+    console.log("FAIL: disk");
+    process.exit(1);
+  }
+}
 await browser.close();

@@ -15,6 +15,7 @@ test('host control plane boots a mock engine and runs commands', async ({ page }
   expect(r.catBytes).toBe(1_000_000);
   expect(r.stat.type).toBe('dir');
   expect(r.missing).toBe('ENOENT');
+  expect(r.forAwait).toBe(1000);
   expect(r.console).toBe('mock engine booted');
   expect(r.reboot).toBe('again\n');
 });

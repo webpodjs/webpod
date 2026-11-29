@@ -5,7 +5,7 @@
 <script type="module">
   //: Pod.boot({ engine }) in a real browser against a mock engine Worker (rings in a
   // SharedArrayBuffer, waitAsync + watchdog pumps on the main thread). Result: window.__hostMock.
-  import { Pod } from "/sdk/index.js";
+  import { Pod, iterate } from "/sdk/index.js";
   const out = document.getElementById("out");
   const log = (s) => (out.textContent += s + "\n");
   window.__hostMock = (async () => {
@@ -18,17 +18,21 @@
       result.echo = await pod.exec("echo", ["hello", "browser"]);
       let n = 0;
       const p = pod.spawn("yes-bytes", ["4000000"]);
-      for await (const c of p.stdout) n += c.length;
+      for await (const c of iterate(p.stdout)) n += c.length;
       result.bigOutput = { bytes: n, exit: await p.exit };
       const big = new Uint8Array(1_000_000).fill(7);
       const cat = pod.spawn("cat");
       const w = cat.stdin.getWriter();
-      const got = (async () => { let m = 0; for await (const c of cat.stdout) m += c.length; return m; })();
+      const got = (async () => { let m = 0; for await (const c of iterate(cat.stdout)) m += c.length; return m; })();
       await w.write(big);
       await w.close();
       result.catBytes = await got;
       result.stat = await pod.fs.stat("/");
       result.missing = await pod.exec("nope").catch((e) => e.code);
+      // Native-style iteration also works where the platform lacks it (SDK patches its own streams).
+      let k = 0;
+      for await (const c of pod.spawn("yes-bytes", ["1000"]).stdout) k += c.length;
+      result.forAwait = k;
       const reader = pod.console.readable.getReader();
       let text = "";
       while (!text.includes("booted")) text += new TextDecoder().decode((await reader.read()).value);

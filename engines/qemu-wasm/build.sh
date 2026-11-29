@@ -6,12 +6,18 @@
 # Requires Docker with BuildKit, and cargo with the x86_64-unknown-linux-musl target for the guest
 # agent (rustup target add x86_64-unknown-linux-musl); without it the guest is built without the
 # agent. Set EXTRA_CA_DIR to a directory of *.crt files to trust inside the build containers
-# (needed behind TLS-intercepting proxies).
+# (needed behind TLS-intercepting proxies). BUILDX_CACHE=gha caches both builds in the GitHub
+# Actions cache (one scope each).
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 out=${1:-$here/dist}
 mkdir -p "$out/guest" "$out/agent"
+cache() {
+  if [ "${BUILDX_CACHE:-}" = gha ]; then
+    echo "--cache-from type=gha,scope=$1 --cache-to type=gha,scope=$1,mode=max"
+  fi
+}
 ca_ctx=""
 if [ -n "${EXTRA_CA_DIR:-}" ]; then
   ca_ctx="--build-context extra-ca=$EXTRA_CA_DIR"
@@ -25,7 +31,7 @@ else
   rm -f "$out/agent/webpod-agent"
 fi
 # shellcheck disable=SC2086
-docker buildx build $ca_ctx --build-context "agent=$out/agent" --output "type=local,dest=$out/guest" "$here/guest"
+docker buildx build $(cache webpod-guest) $ca_ctx --build-context "agent=$out/agent" --output "type=local,dest=$out/guest" "$here/guest"
 # shellcheck disable=SC2086
-docker buildx build $ca_ctx --build-context "guest=$out/guest" --output "type=local,dest=$out" "$here"
+docker buildx build $(cache webpod-engine) $ca_ctx --build-context "guest=$out/guest" --output "type=local,dest=$out" "$here"
 ls -l "$out"

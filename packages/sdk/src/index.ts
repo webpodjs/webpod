@@ -11,6 +11,7 @@ export type { Features } from "./features.js";
 export { ensureCrossOriginIsolation } from "./coi.js";
 export type { CrossOriginIsolationOptions, CrossOriginIsolationResult } from "./coi.js";
 export { parseSize } from "./units.js";
+export { iterate, withAsyncIterator } from "./streams.js";
 export { createAgentBackend } from "./agent/backend.js";
 export { createFsRouter } from "./fs-router.js";
 export { createWorkspaceFs } from "./fs/workspace.js";
