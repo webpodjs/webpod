@@ -755,6 +755,7 @@ name = "webpod-net"
 version = "0.0.0"
 dependencies = [
  "httparse",
+ "js-sys",
  "log",
  "rcgen",
  "ring",
@@ -762,6 +763,9 @@ dependencies = [
  "rustls-pki-types",
  "smoltcp",
  "time",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]

@@ -16,6 +16,8 @@ pub mod router;
 pub mod sniff;
 mod stack;
 pub mod tls;
+#[cfg(target_arch = "wasm32")]
+pub mod web;
 pub mod ws;
 
 pub use config::NetConfig;
