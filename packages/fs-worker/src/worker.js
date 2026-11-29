@@ -102,6 +102,38 @@ async function restoreSnapshot(name, force) {
   return info;
 }
 
+/**
+ * Memory snapshot (docs/design/snapshot.md, route (c)), with the guest stopped: guest RAM read
+ * straight from the engine's memory, the engine's device state, the data disk and the
+ * workspace, plus the binding metadata the resume will be checked against.
+ */
+async function takeMemorySnapshot(m) {
+  needSnapshots();
+  const ram = new Uint8Array(m.memory, m.ramOffset, m.ramSize);
+  const vols = {
+    ram: await snapshots.snapshotRam(ram),
+    devstate: await snapshots.snapshotBytes(m.deviceState),
+    data: await volumes.snapshotData(),
+  };
+  if (workspace) vols.workspace = await workspace.snapshot();
+  return snapshots.save(m.name, Date.now(), { ...m.meta, image: volumes.rootManifestId, kind: "memory" }, vols);
+}
+
+async function memoryMismatches(name, meta) {
+  needSnapshots();
+  return snapshots.checkBinding(name, { ...meta, image: volumes.rootManifestId });
+}
+
+/** Fills the (fresh) guest RAM from a memory snapshot and returns the device state. */
+async function restoreMemory(m) {
+  const mismatches = await memoryMismatches(m.name, m.meta ?? {});
+  if (mismatches.length && !m.force) throw new Error(`snapshot ${m.name} does not match this machine: ${mismatches.join("; ")}`);
+  const ram = new Uint8Array(m.memory, m.ramOffset, m.ramSize);
+  const bytes = await snapshots.restoreRam(await snapshots.manifest(m.name, "ram"), ram, m.fresh !== false);
+  const deviceState = await snapshots.readBytes(await snapshots.manifest(m.name, "devstate"));
+  return { name: m.name, bytes, deviceState };
+}
+
 /** Warms the root image from its boot profile (webpod-build prefetch), in the background. */
 async function prefetch(url) {
   let list;
@@ -170,6 +202,16 @@ self.onmessage = async ({ data: m }) => {
         return post({ type: "snapshot", info: await takeSnapshot(m.name, m.meta) });
       case "restore":
         return post({ type: "restored", info: await restoreSnapshot(m.name, m.force === true) });
+      case "snapshot-memory":
+        return post({ type: "snapshot-memory", info: await takeMemorySnapshot(m) });
+      case "memory-snapshot-check": {
+        const mismatches = await memoryMismatches(m.name, m.meta ?? {});
+        return post({ type: "memory-snapshot-check", name: m.name, ok: mismatches.length === 0, mismatches });
+      }
+      case "restore-memory": {
+        const r = await restoreMemory(m);
+        return post({ type: "memory-restored", ...r }, [r.deviceState.buffer]);
+      }
       case "snapshots":
         return post({ type: "snapshots", list: snapshots ? await snapshots.list() : [] });
       case "delete-snapshot":

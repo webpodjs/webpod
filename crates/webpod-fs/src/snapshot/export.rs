@@ -4,7 +4,7 @@
 //! |---|---|
 //! | `webpod-snapshot` | the [`SnapshotInfo`] record (text, first entry) |
 //! | `manifests/<id>` | each volume manifest (`.wpim` format) |
-//! | `chunks/<sha256>` | each distinct non-zero chunk |
+//! | `chunks/<sha256>` | each distinct non-zero chunk, as stored (tag byte: 0 raw, 1 lz4) |
 //!
 //! Import verifies every manifest id and chunk hash before recording the snapshot.
 
@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use std::io::{Read, Write};
 
 use super::index::{SnapshotInfo, Snapshots};
-use super::store::{BlobStore, chunk_key, hex, manifest_key};
+use super::store::{BlobStore, chunk_key, decode_chunk, hex, manifest_key};
 use crate::error::{Error, Result};
 use crate::image::{Manifest, ZERO_HASH, hash_chunk};
 
@@ -89,7 +89,8 @@ pub async fn import_snapshot<S: BlobStore, R: Read>(
             }
             manifests.push(m);
         } else if let Some(h) = path.strip_prefix("chunks/") {
-            if hex(&hash_chunk(&data)) != h {
+            // Stored encoded (as exported); verify what it decodes to.
+            if hex(&hash_chunk(&decode_chunk(&data)?)) != h {
                 return Err(Error::Io(format!("chunk {h} is corrupt")));
             }
             snaps.store().put(&path, &data).await?;

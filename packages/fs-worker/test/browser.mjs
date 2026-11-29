@@ -27,6 +27,9 @@ execFileSync("cargo", ["run", "-q", "-p", "webpod-build", "--", "manifest", join
 const { readFileSync } = await import("node:fs");
 const manifestId = createHash("sha256").update(readFileSync(join(fixture, "root.img.wpim"))).digest("hex");
 writeFileSync(join(fixture, "root.img.prefetch.json"), JSON.stringify({ manifest: manifestId, chunks: [60, 61] }));
+// Optional: a real guest RAM image (e.g. from bench/snapshot/native_route_c.py) for memory
+// snapshot timings.
+if (process.env.RAM_IMAGE) writeFileSync(join(fixture, "ram.img"), readFileSync(process.env.RAM_IMAGE));
 
 const roots = { "/dist/": join(pkg, "dist"), "/sdk/": join(repo, "packages/sdk/dist"), "/fixture/": fixture, "/test/": here };
 const types = { ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".wasm": "application/wasm" };
@@ -61,6 +64,7 @@ try {
   const result = await page.evaluate(() => window.result);
   for (const c of result.checks) console.log(`${c.ok ? "ok  " : "FAIL"} ${c.name}${c.ok || c.detail === undefined ? "" : " " + JSON.stringify(c.detail)}`);
   if (result.error) console.log("ERROR", result.error);
+  if (result.timings && Object.keys(result.timings).length) console.log("timings", JSON.stringify(result.timings));
   console.log(result.ok ? "all passed" : "FAILED");
   process.exitCode = result.ok ? 0 : 1;
 } finally {

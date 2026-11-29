@@ -58,10 +58,12 @@ for (const context of CONTEXTS) {
       expect(c.dns_error).toMatchObject({ failed: true, name: 'TypeError', message: c.nocors_error.message });
     });
 
-    test('concurrency and latency: 6 connections per HTTP/1.1 origin (NET-060/070)', async ({ page }, testInfo) => {
+    test('concurrency and latency: 6 connections per HTTP/1.1 origin, h2 negotiated (NET-060/061/070)', async ({ page }, testInfo) => {
       const c = await runEgress(page, testInfo, context, ['concurrency', 'latency']);
       expect(c.concurrency.http1.totalMs).toBeGreaterThan(3500);
       expect(c.concurrency.http2.totalMs).toBeLessThan(2500);
+      expect(c.concurrency.http2.protocol).toBe('h2');
+      expect(c.concurrency.http1.protocol).toBe('http/1.1');
       expect(c.latency.medianMs).toBeLessThan(20);
     });
 

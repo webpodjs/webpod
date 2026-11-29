@@ -83,6 +83,8 @@ async function boot(image, extra = {}) {
   return { wk, vol, r };
 }
 
+const timings = {};
+
 async function run() {
   const image = new Uint8Array(await (await fetch("/fixture/root.img")).arrayBuffer());
   let { wk, vol, r } = await boot(image);
@@ -202,8 +204,40 @@ async function run() {
   check("workspace restored", (await fs3.readFile("/workspace/snap.txt", "utf8")) === "v1" &&
     (await fs3.stat("/workspace/after.txt").then(() => false, (e) => e.code === "ENOENT")));
   fs3.close();
+
+  // Memory snapshot (route (c)): guest RAM lives in the engine's SharedArrayBuffer. Use the real
+  // RAM image of a booted guest when the server has one, else a synthetic one.
+  const ramOffset = 1 << 20;
+  let ramImage = null;
+  const real = await fetch("/fixture/ram.img");
+  if (real.ok) ramImage = new Uint8Array(await real.arrayBuffer());
+  const ramSize = ramImage ? ramImage.length : 8 << 20;
+  const engineMemory = new SharedArrayBuffer(ramOffset + ramSize);
+  const ram = new Uint8Array(engineMemory, ramOffset, ramSize);
+  if (ramImage) ram.set(ramImage);
+  else for (let i = 0; i < ramSize; i += 4096) if ((i >> 12) % 5 === 0) ram.fill((i >> 12) & 255, i, i + 2048);
+  const expected = ram.slice();
+  const deviceState = new Uint8Array(300 * 1024).map((_, i) => (i * 31) & 255);
+  const meta = { engine: "e2e-engine", machine: "pc", cpus: "1", ram: String(ramSize), devices: "d1", kernel: "k1", cmdline: "console=hvc0" };
+  let t = performance.now();
+  const ms = await wk.request({ type: "snapshot-memory", name: "m1", memory: engineMemory, ramOffset, ramSize, deviceState, meta }, (m) => m.type === "snapshot-memory" || m.type === "error");
+  const saveMs = performance.now() - t;
+  check("memory snapshot taken", ms.type === "snapshot-memory" && ms.info.volumes.ram && ms.info.volumes.devstate && ms.info.volumes.data && ms.info.meta.kind === "memory", ms);
+  const ok = await wk.request({ type: "memory-snapshot-check", name: "m1", meta }, (m) => m.type === "memory-snapshot-check");
+  const bad = await wk.request({ type: "memory-snapshot-check", name: "m1", meta: { ...meta, engine: "other" } }, (m) => m.type === "memory-snapshot-check");
+  check("binding check", ok.ok && !bad.ok && bad.mismatches.length === 1 && bad.mismatches[0].startsWith("engine"), [ok, bad]);
+  const refused = await wk.request({ type: "restore-memory", name: "m1", memory: engineMemory, ramOffset, ramSize, meta: { ...meta, ram: "1" } }, (m) => m.type === "memory-restored" || m.type === "error");
+  check("restore refused on another machine", refused.type === "error" && /does not match/.test(refused.message), refused);
+  ram.fill(0);
+  t = performance.now();
+  const mr = await wk.request({ type: "restore-memory", name: "m1", memory: engineMemory, ramOffset, ramSize, meta }, (m) => m.type === "memory-restored" || m.type === "error");
+  const restoreMs = performance.now() - t;
+  let same = mr.type === "memory-restored";
+  for (let i = 0; same && i < ramSize; i++) if (ram[i] !== expected[i]) same = false;
+  check("RAM and device state restored", same && mr.deviceState.length === deviceState.length && mr.deviceState.every((b, i) => b === deviceState[i]), mr.type === "error" ? mr : { bytes: mr.bytes });
+  timings.memory = { ramMiB: ramSize >> 20, real: !!ramImage, nonZeroMiB: +(mr.bytes / 1048576).toFixed(1), saveMs: Math.round(saveMs), restoreMs: Math.round(restoreMs) };
   await wk.request({ type: "stop" }, (m) => m.type === "stopped");
-  return { ok: checks.every((x) => x.ok), crossOriginIsolated, workspace: wsPersistent ? "opfs" : "memory", checks, logs: wk.logs };
+  return { ok: checks.every((x) => x.ok), crossOriginIsolated, workspace: wsPersistent ? "opfs" : "memory", timings, checks, logs: wk.logs };
 }
 
 window.result = run().catch((e) => ({ ok: false, error: String(e?.stack ?? e), checks }));

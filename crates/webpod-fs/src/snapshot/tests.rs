@@ -107,8 +107,9 @@ fn export_import_verifies_and_renames() {
 
     // A flipped byte in a chunk is caught and nothing is indexed.
     let mut bad = tar.clone();
-    let pos = bad.windows(4).position(|w| w == [1, 1, 1, 1]).unwrap();
-    bad[pos] = 7;
+    // Flip a byte inside the first chunk entry's data (the entry header is 512 bytes).
+    let name = bad.windows(7).position(|w| w == b"chunks/").unwrap();
+    bad[name + 512 + 12] ^= 0xff; // inside the lz4 payload, past the tag and size prefix
     let mut third = Snapshots::new(MemoryBlobStore::default());
     assert!(block_on(import_snapshot(&mut third, &bad[..], None)).is_err());
     assert!(block_on(third.list()).unwrap().is_empty());

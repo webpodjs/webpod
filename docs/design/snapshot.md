@@ -10,7 +10,41 @@ Status: draft for review with lark (engine) and kite (agent/SDK). Disk snapshots
 Target: < 1 s from `boot()` to a usable agent on a warm cache, a few seconds on a cold one. The
 same mechanism gives `pod.snapshot({ memory: true })` for user snapshots of a running pod.
 
-## 1. Capture: QEMU migration to a file, `mapped-ram` layout
+## 1. Chosen route (c): shared guest RAM read and written by the host
+
+Decided with lark and delta. Guest RAM is one contiguous region of the engine's
+wasm memory (the `pc.ram` RAMBlock in the SharedArrayBuffer). With
+`-object memory-backend-ram,share=on` and the `x-ignore-shared` migration capability the
+migration stream skips RAM (a ~3 line engine patch relaxes 8.2's named-file check under
+emscripten), so:
+
+- **Save**: QMP `stop` -> the host reads RAM straight from the SAB in fixed-size chunks, skips
+  zero chunks, stores the rest in the content-addressed store (manifest as for disks) -> QMP
+  `migrate file:/tmp/dev.state` (device + CPU state only) -> the host reads that file from MEMFS
+  -> `cont`.
+- **Restore**: engine started with `-incoming defer` -> the host writes every non-zero chunk into
+  the RAM region of the SAB (no stream) -> device state into MEMFS -> QMP
+  `migrate-incoming file:...` -> run. Chunks may arrive while others download, but all must be
+  in place before `migrate-incoming` (no userfault).
+- Engine side: a `qmp` device class (ring chardev + `-mon mode=control`), `{ramOffset,
+  ramSize}` published with the channels, the ignore-shared patch. Host side (ada): RAM capture
+  and fill, header binding checks. Agent/SDK (kite): section 3, `Pod.boot({ snapshot })`.
+- Validated with native QEMU 8.2: boot with the
+  `webpod-root` EROFS image and an ext4 data disk, `drop_caches`, save, resume in a fresh QEMU
+  in 0.47 s with guest and disk state intact. Device + CPU state is 461 KB (127 KB zstd). Non-zero
+  RAM is 40 MB of 256 MB, 24 MB with `init_on_free=1` (6.4 MB zstd -3), so boot snapshots use
+  `init_on_free=1` and `drop_caches` before saving.
+
+- Host side implemented (`webpod_fs::snapshot::{snapshot_ram, restore_ram, check_binding}`,
+  FS Worker `snapshot-memory` / `memory-snapshot-check` / `restore-memory`): chunks are stored
+  lz4-compressed (2.6x on guest RAM; `ruzstd` was as large and 6-8x slower). With the real
+  256 MiB RAM image of the native run (29.8 MB non-zero in 256 KiB chunks), filling RAM from the
+  local snapshot store takes 325 ms (Chromium, OPFS), 483 ms (Firefox, OPFS), 413 ms (WebKit,
+  IndexedDB); saving 0.8 / 1.9 / 0.75 s.
+
+Routes (a) and (b) below are kept as the record of the alternatives.
+
+## 1b. Alternative: QEMU migration to a file, `mapped-ram` layout
 
 - Use QEMU's file migration (`migrate file:/snap`, `-incoming file:/snap`, QEMU >= 8.2) with the
   `mapped-ram` capability (QEMU >= 9.0): every RAM page lives at a fixed offset of the file
