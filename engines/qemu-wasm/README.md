@@ -263,10 +263,21 @@ Block path (in-memory disk, same setup): `mke2fs` on 64 MiB, 2 MiB random write,
   emscripten's pthread mailbox prefers it, and in JavaScriptCore its wake-ups between Workers are
   lost or delayed up to a 30 s timeout, which starved QEMU's main loop (boot took minutes in
   Safari, never finished in Playwright WebKit). Found by.
-- Guest code translation is built without Asyncify instrumentation (`asyncify-remove.json`), so
-  its large functions stay below JSC's optimisation limit. Execution-side code stays
-  instrumented, and virtio-blk kicks from a vCPU run on the main loop (as with ioeventfd): block
-  coroutines must never switch on a vCPU stack.
+- No Asyncify: QEMU coroutines are threads (`ENGINE_COROUTINES=threads`,
+  `src/util/coroutine-fiber.c`). A coroutine's pthread runs with the identity of the thread that
+  entered it (its `__tls_base` and emscripten thread pointer: BQL flag, AioContext, RCU, coroutine
+  pool, errno, mutex owners), so coroutine code sees the same thread state as with fibers; a switch
+  is a futex handoff. Released coroutines are reused at once (`patches/0002`: coroutine pool batch
+  0), so a pod has a few coroutine threads, not one per request. `setjmp`/`longjmp` use wasm
+  exception handling (`-sSUPPORT_LONGJMP=wasm`); vCPU threads never return to their event loop, so
+  TB instances count as collected once out of the function table (`patches/0002`, `tcg/wasm32.c`).
+  The wasm module is 6.6 MB instead of 11.7 MB. Measurements:
+  (Safari/iOS: boot -7 to -31 %, fork+exec -17 to -40 %, 9p small files up to 2x faster).
+- `ENGINE_COROUTINES=fiber` builds the previous variant: emscripten fibers on Asyncify, with guest
+  code translation left uninstrumented (`asyncify-remove.json`) so its large functions stay below
+  JSC's optimisation limit; execution-side code stays instrumented, and virtio-blk kicks from
+  a vCPU run on the main loop (as with ioeventfd): block coroutines must never switch on a vCPU
+  stack.
 
 Boot to shell with a 64 MiB disk (headless, Linux, 4 cores; measured before the guest
 changes): Chromium 11.1 s, Firefox 15.5-16.0 s, WebKit 15.3-16.6 s.

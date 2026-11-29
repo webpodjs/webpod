@@ -101,7 +101,7 @@ RUN cd /qemu && for p in /patches/*.patch; do git apply "$p"; done
 WORKDIR /build/qemu
 # webpod additions to the upstream flags (kept apart from QEMU_CFLAGS):
 # - webpod-pre.js: engine threads do not use Atomics.waitAsync (lost wake-ups in JavaScriptCore).
-# - asyncify-remove.json: no Asyncify instrumentation for guest code translation (x86 decoder,
+# - asyncify-remove.json (fiber build only): no Asyncify instrumentation for guest code translation (x86 decoder,
 # TCG code generation), which is never on the stack when a coroutine (fiber) switches: smaller
 # functions that JSC can fully optimise. Execution-side code (cpu_exec, helpers, softmmu,
 # tcg_qemu_tb_exec) stays instrumented: MMIO from a vCPU can drain block devices and resume
@@ -114,10 +114,10 @@ RUN cd /emsdk/upstream/emscripten && patch -p1 < /build/emsdk-futex-cap.patch &&
 ENV WEBPOD_CFLAGS=""
 ENV WEBPOD_LDFLAGS="--pre-js=/build/webpod-pre.js"
 ENV QEMU_CFLAGS="-O3 -Wno-error=unused-command-line-argument -matomics -mbulk-memory -DNDEBUG -DG_DISABLE_ASSERT -D_GNU_SOURCE -pthread -sPROXY_TO_PTHREAD=1 -sFORCE_FILESYSTEM -sALLOW_TABLE_GROWTH -sINITIAL_MEMORY=128MB -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=4032MB -sWASM_BIGINT -sMALLOC=mimalloc -sEXPORT_ES6=1"
-# Coroutines: fiber (emscripten fibers on Asyncify, default) or threads ( prototype: one pthread
-# per coroutine, src/util/coroutine-fiber.c; no Asyncify at all, wasm exception handling for
-# setjmp/longjmp).
-ARG ENGINE_COROUTINES=fiber
+# Coroutines: threads (default: one pthread per coroutine, src/util/coroutine-fiber.c and
+# patches/0002; no Asyncify at all, wasm exception handling for setjmp/longjmp) or fiber
+# (emscripten fibers on Asyncify, as in ktock/qemu-wasm; fallback).
+ARG ENGINE_COROUTINES=threads
 RUN if [ "$ENGINE_COROUTINES" = threads ]; then \
       co_cflags="-sSUPPORT_LONGJMP=wasm -DWEBPOD_COROUTINE_THREADS -DWEBPOD_NO_ASYNCIFY"; co_ldflags=""; \
       export CFLAGS="$(echo "$CFLAGS" | sed 's/-sASYNCIFY=1//')" CXXFLAGS="$(echo "$CXXFLAGS" | sed 's/-sASYNCIFY=1//')"; \
