@@ -162,4 +162,6 @@ export interface PodConfig {
   cpus: number;
   persist: string | null;
   mode: IsolationMode;
+  /** Values the caller left to their defaults (an engine boot snapshot may supply them). */
+  defaults?: { memory?: boolean; cpus?: boolean };
 }

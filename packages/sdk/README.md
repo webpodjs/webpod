@@ -194,6 +194,14 @@ addressed, incremental), and thaws. `pod.snapshots.list() / delete(name) / expor
 `File`) `/ import(file, name?)`. Restore by booting with
 `fsWorker(url, {...spec, restore: name })`; snapshots taken on another image are refused.
 
+A published boot snapshot (`<image>/boot/`, `webpod-build snapshot`) makes even a pod's first boot
+warm: `engine: { bootSnapshot: "/images/base/boot/", fs: => fsWorker(url, spec) }`. When the FS
+Worker reports a data disk never written, the SDK imports the snapshot (only the chunks it lacks),
+restores the data disk from it and resumes; any failure boots cold with a fresh FS Worker. Memory,
+vCPUs and the kernel command line left to their defaults come from its `boot.json` on every boot of
+the pod; the data disk must be at least as large as the snapshot's, and the devices the same (NIC:
+`engine.net`; workspace share: needs a snapshot with it).
+
 ## Tests
 
 `npm test` runs `node --test` against `dist/` (build first). `test/host.test.js` boots a mock engine
