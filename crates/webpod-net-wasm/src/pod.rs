@@ -103,7 +103,8 @@ impl NetPod {
         let routes = get(&network, "routes");
         if Array::is_array(&routes) {
             for r in Array::from(&routes).iter() {
-                let via = get_str(&r, "via").ok_or_else(|| JsValue::from_str("route without via"))?;
+                let via =
+                    get_str(&r, "via").ok_or_else(|| JsValue::from_str("route without via"))?;
                 let ports = get(&r, "ports");
                 let ports = if Array::is_array(&ports) {
                     let a = Array::from(&ports);
@@ -131,10 +132,13 @@ impl NetPod {
             let token = match get_str(&relay, "token") {
                 Some(t) => TokenSource::Static(t),
                 None => TokenSource::Callback(
-                    get_token.ok_or_else(|| JsValue::from_str("relay needs a token or getToken"))?,
+                    get_token
+                        .ok_or_else(|| JsValue::from_str("relay needs a token or getToken"))?,
                 ),
             };
-            egress_cfg.relays.push(("relay".into(), RelayConfig { url, token }));
+            egress_cfg
+                .relays
+                .push(("relay".into(), RelayConfig { url, token }));
         }
 
         let now = unix_secs.max(1.0) as u64;
