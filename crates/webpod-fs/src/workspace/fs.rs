@@ -1,0 +1,995 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+
+use super::attr::{Attr, Kind, SetAttr, TimeSet, Timespec};
+use super::content::ContentStore;
+use super::errno::Errno;
+use super::log::{LogFile, LogPair, Op};
+use super::node::{Ino, Node, ROOT_INO};
+
+type R<T> = Result<T, Errno>;
+
+const NAME_MAX: usize = 255;
+const PATH_MAX: usize = 4095;
+const XATTR_VALUE_MAX: usize = 64 * 1024;
+const SYMLOOP_MAX: usize = 40;
+
+/// Options for [`Workspace::open`].
+pub struct WorkspaceOptions {
+    /// Absolute guest path the volume is mounted at; event paths and [`Workspace::resolve`]
+    /// use it, and absolute symlinks are followed only inside it.
+    pub mount_point: Vec<u8>,
+    /// Owner and permissions of a freshly created root directory.
+    pub root_uid: u32,
+    pub root_gid: u32,
+    pub root_perm: u32,
+    /// Reported by `statfs`.
+    pub capacity_bytes: u64,
+    pub clock: Box<dyn Fn() -> Timespec>,
+}
+
+impl Default for WorkspaceOptions {
+    fn default() -> Self {
+        Self {
+            mount_point: b"/workspace".to_vec(),
+            root_uid: 0,
+            root_gid: 0,
+            root_perm: 0o755,
+            capacity_bytes: 16 << 30,
+            clock: Box::new(Timespec::default),
+        }
+    }
+}
+
+/// A directory entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirEntry {
+    pub name: Vec<u8>,
+    pub ino: Ino,
+    pub kind: Kind,
+}
+
+/// Change kinds reported to watchers (`pod.fs.watch`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventKind {
+    Create,
+    Modify,
+    Delete,
+}
+
+/// A change, with the full guest path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Event {
+    pub kind: EventKind,
+    pub path: Vec<u8>,
+}
+
+/// `statfs` numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatFs {
+    pub block_size: u32,
+    pub blocks: u64,
+    pub blocks_free: u64,
+    pub files: u64,
+    pub files_free: u64,
+    pub name_max: u32,
+}
+
+/// `setxattr` flags.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct XattrFlags {
+    /// `XATTR_CREATE`: fail if it exists.
+    pub create: bool,
+    /// `XATTR_REPLACE`: fail if it does not exist.
+    pub replace: bool,
+}
+
+/// The shared workspace volume. Single writer: one instance per pod, in the FS Worker.
+///
+/// Permission checks are left to the client (the guest kernel mounts with `access=client`;
+/// the SDK acts as the owner), so operations here only enforce file system invariants.
+///
+/// Durability: structural changes (create, link, rename, unlink, setattr) are appended to the
+/// metadata log as one transaction each. File writes only update the in-memory size and mtime;
+/// [`Workspace::fsync`] and [`Workspace::sync`] flush the contents first and then log the
+/// new attributes, so after a crash a file is never longer in metadata than its contents.
+pub struct Workspace<C, L> {
+    nodes: HashMap<Ino, Node>,
+    next_ino: Ino,
+    content: C,
+    log: LogPair<L>,
+    dirty: BTreeSet<Ino>,
+    events: Vec<Event>,
+    opts: WorkspaceOptions,
+}
+
+fn valid_name(name: &[u8]) -> R<()> {
+    if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') || name.contains(&0)
+    {
+        return Err(Errno::EINVAL);
+    }
+    if name.len() > NAME_MAX {
+        return Err(Errno::ENAMETOOLONG);
+    }
+    Ok(())
+}
+
+impl<C: ContentStore, L: LogFile> Workspace<C, L> {
+    /// Opens a workspace from its log files and content store, replaying the log, dropping a
+    /// torn tail, and garbage-collecting orphans (inodes unlinked while open, content objects
+    /// without an inode) left by a crash.
+    pub async fn open(mut content: C, logs: [L; 2], opts: WorkspaceOptions) -> R<Self> {
+        let (mut log, txns) = LogPair::open(logs).await?;
+        let mut nodes = HashMap::new();
+        if txns.is_empty() {
+            let now = (opts.clock)();
+            let mut root = new_node(
+                ROOT_INO,
+                Kind::Dir,
+                opts.root_perm,
+                opts.root_uid,
+                opts.root_gid,
+                now,
+            );
+            root.parent = ROOT_INO;
+            nodes.insert(ROOT_INO, root);
+            log.compact(&snapshot(&nodes)).await?;
+        } else {
+            for txn in txns {
+                for op in txn {
+                    apply(&mut nodes, op);
+                }
+            }
+            if !nodes
+                .get(&ROOT_INO)
+                .is_some_and(|n| n.attr.kind == Kind::Dir)
+            {
+                return Err(Errno::EIO);
+            }
+        }
+        // Orphans: inodes unlinked while open when the crash happened.
+        let orphans: Vec<Ino> = nodes
+            .values()
+            .filter(|n| n.attr.nlink == 0)
+            .map(|n| n.attr.ino)
+            .collect();
+        if !orphans.is_empty() {
+            for i in &orphans {
+                nodes.remove(i);
+            }
+            log.append(&orphans.iter().map(|&i| Op::Del(i)).collect::<Vec<_>>())
+                .await?;
+        }
+        // Content objects without a file inode (deleted before the crash, Del logged first).
+        for ino in content.list().await? {
+            if !nodes.get(&ino).is_some_and(|n| n.attr.kind == Kind::File) {
+                content.remove(ino).await?;
+            }
+        }
+        log.flush().await?;
+        let next_ino = nodes.keys().max().copied().unwrap_or(ROOT_INO) + 1;
+        Ok(Self {
+            nodes,
+            next_ino,
+            content,
+            log,
+            dirty: BTreeSet::new(),
+            events: Vec::new(),
+            opts,
+        })
+    }
+
+    fn now(&self) -> Timespec {
+        (self.opts.clock)()
+    }
+
+    fn node(&self, ino: Ino) -> R<&Node> {
+        self.nodes
+            .get(&ino)
+            .filter(|n| n.attr.nlink > 0 || n.pins > 0)
+            .ok_or(Errno::ENOENT)
+    }
+
+    fn node_mut(&mut self, ino: Ino) -> R<&mut Node> {
+        self.nodes.get_mut(&ino).ok_or(Errno::ENOENT)
+    }
+
+    fn dir(&self, ino: Ino) -> R<&Node> {
+        let n = self.node(ino)?;
+        if n.attr.kind != Kind::Dir {
+            return Err(Errno::ENOTDIR);
+        }
+        Ok(n)
+    }
+
+    fn put(&self, ino: Ino) -> Op {
+        Op::Put(Box::new(self.nodes[&ino].clone()))
+    }
+
+    /// Guest path of a directory.
+    fn dir_path(&self, mut ino: Ino) -> Vec<u8> {
+        let mut parts = Vec::new();
+        while ino != ROOT_INO {
+            let Some(n) = self.nodes.get(&ino) else { break };
+            parts.push(n.name.clone());
+            ino = n.parent;
+        }
+        let mut p = self.opts.mount_point.clone();
+        for part in parts.iter().rev() {
+            p.push(b'/');
+            p.extend_from_slice(part);
+        }
+        p
+    }
+
+    fn entry_path(&self, dir: Ino, name: &[u8]) -> Vec<u8> {
+        let mut p = self.dir_path(dir);
+        p.push(b'/');
+        p.extend_from_slice(name);
+        p
+    }
+
+    fn event(&mut self, kind: EventKind, path: Vec<u8>) {
+        if self
+            .events
+            .last()
+            .is_some_and(|e| e.kind == kind && e.path == path)
+        {
+            return;
+        }
+        self.events.push(Event { kind, path });
+    }
+
+    /// Takes the changes recorded since the last call.
+    pub fn take_events(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.events)
+    }
+
+    pub fn mount_point(&self) -> &[u8] {
+        &self.opts.mount_point
+    }
+
+    pub fn getattr(&self, ino: Ino) -> R<Attr> {
+        Ok(self.node(ino)?.attr)
+    }
+
+    pub fn lookup(&self, dir: Ino, name: &[u8]) -> R<Attr> {
+        let d = self.dir(dir)?;
+        let ino = match name {
+            b"." => dir,
+            b".." => d.parent,
+            _ => *d.entries.get(name).ok_or(Errno::ENOENT)?,
+        };
+        self.getattr(ino)
+    }
+
+    /// Entries of a directory in name order, without `.` and `..`.
+    pub fn readdir(&self, dir: Ino) -> R<Vec<DirEntry>> {
+        let d = self.dir(dir)?;
+        Ok(d.entries
+            .iter()
+            .map(|(name, &ino)| DirEntry {
+                name: name.clone(),
+                ino,
+                kind: self.nodes[&ino].attr.kind,
+            })
+            .collect())
+    }
+
+    pub fn readlink(&self, ino: Ino) -> R<Vec<u8>> {
+        let n = self.node(ino)?;
+        if n.attr.kind != Kind::Symlink {
+            return Err(Errno::EINVAL);
+        }
+        Ok(n.target.clone())
+    }
+
+    /// Keeps an inode alive while it is open, even if unlinked.
+    pub fn pin(&mut self, ino: Ino) -> R<()> {
+        self.node(ino)?;
+        self.node_mut(ino)?.pins += 1;
+        Ok(())
+    }
+
+    /// Releases a [`Workspace::pin`]; an unlinked inode is deleted with its last pin.
+    pub async fn unpin(&mut self, ino: Ino) -> R<()> {
+        let n = self.node_mut(ino)?;
+        n.pins = n.pins.saturating_sub(1);
+        if n.pins == 0 && n.attr.nlink == 0 {
+            self.nodes.remove(&ino);
+            self.dirty.remove(&ino);
+            self.log.append(&[Op::Del(ino)]).await?;
+            self.content.remove(ino).await?;
+        }
+        Ok(())
+    }
+
+    /// Creates a non-directory, non-symlink inode (regular file, fifo, socket, device).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create(
+        &mut self,
+        dir: Ino,
+        name: &[u8],
+        kind: Kind,
+        perm: u32,
+        uid: u32,
+        gid: u32,
+        rdev: u64,
+    ) -> R<Attr> {
+        if matches!(kind, Kind::Dir | Kind::Symlink) {
+            return Err(Errno::EINVAL);
+        }
+        let ino = self.add_entry(dir, name, kind, perm, uid, gid).await?;
+        if rdev != 0 {
+            self.node_mut(ino)?.attr.rdev = rdev;
+            let op = self.put(ino);
+            self.log.append(&[op]).await?;
+        }
+        self.getattr(ino)
+    }
+
+    pub async fn mkdir(&mut self, dir: Ino, name: &[u8], perm: u32, uid: u32, gid: u32) -> R<Attr> {
+        let ino = self.add_entry(dir, name, Kind::Dir, perm, uid, gid).await?;
+        self.getattr(ino)
+    }
+
+    pub async fn symlink(
+        &mut self,
+        dir: Ino,
+        name: &[u8],
+        target: &[u8],
+        uid: u32,
+        gid: u32,
+    ) -> R<Attr> {
+        if target.is_empty() || target.contains(&0) {
+            return Err(Errno::EINVAL);
+        }
+        if target.len() > PATH_MAX {
+            return Err(Errno::ENAMETOOLONG);
+        }
+        let ino = self
+            .add_entry_with(dir, name, Kind::Symlink, 0o777, uid, gid, target)
+            .await?;
+        self.getattr(ino)
+    }
+
+    async fn add_entry(
+        &mut self,
+        dir: Ino,
+        name: &[u8],
+        kind: Kind,
+        perm: u32,
+        uid: u32,
+        gid: u32,
+    ) -> R<Ino> {
+        self.add_entry_with(dir, name, kind, perm, uid, gid, &[])
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn add_entry_with(
+        &mut self,
+        dir: Ino,
+        name: &[u8],
+        kind: Kind,
+        perm: u32,
+        uid: u32,
+        gid: u32,
+        target: &[u8],
+    ) -> R<Ino> {
+        valid_name(name)?;
+        let d = self.dir(dir)?;
+        if d.attr.nlink == 0 {
+            return Err(Errno::ENOENT); // removed directory still open
+        }
+        if d.entries.contains_key(name) {
+            return Err(Errno::EEXIST);
+        }
+        let now = self.now();
+        let ino = self.next_ino;
+        self.next_ino += 1;
+        let mut n = new_node(ino, kind, perm, uid, gid, now);
+        n.parent = dir;
+        n.name = name.to_vec();
+        n.target = target.to_vec();
+        n.attr.size = target.len() as u64;
+        self.nodes.insert(ino, n);
+        let d = self.node_mut(dir)?;
+        d.entries.insert(name.to_vec(), ino);
+        d.attr.mtime = now;
+        d.attr.ctime = now;
+        if kind == Kind::Dir {
+            d.attr.nlink += 1;
+        }
+        let ops = [
+            self.put(ino),
+            Op::Link {
+                dir,
+                name: name.to_vec(),
+                ino,
+            },
+            self.put(dir),
+        ];
+        self.log.append(&ops).await?;
+        let path = self.entry_path(dir, name);
+        self.event(EventKind::Create, path);
+        Ok(ino)
+    }
+
+    /// Adds a hard link `dir/name` to `ino` (not a directory).
+    pub async fn link(&mut self, ino: Ino, dir: Ino, name: &[u8]) -> R<Attr> {
+        valid_name(name)?;
+        if self.node(ino)?.attr.kind == Kind::Dir {
+            return Err(Errno::EPERM);
+        }
+        let d = self.dir(dir)?;
+        if d.entries.contains_key(name) {
+            return Err(Errno::EEXIST);
+        }
+        if self.node(ino)?.attr.nlink == u32::MAX {
+            return Err(Errno::EMLINK);
+        }
+        let now = self.now();
+        let d = self.node_mut(dir)?;
+        d.entries.insert(name.to_vec(), ino);
+        d.attr.mtime = now;
+        d.attr.ctime = now;
+        let n = self.node_mut(ino)?;
+        n.attr.nlink += 1;
+        n.attr.ctime = now;
+        if n.attr.nlink == 1 {
+            // Relinking an open, unlinked file.
+            n.parent = dir;
+            n.name = name.to_vec();
+        }
+        let ops = [
+            Op::Link {
+                dir,
+                name: name.to_vec(),
+                ino,
+            },
+            self.put(dir),
+            self.put(ino),
+        ];
+        self.log.append(&ops).await?;
+        let path = self.entry_path(dir, name);
+        self.event(EventKind::Create, path);
+        self.getattr(ino)
+    }
+
+    /// Drops one link to `ino`, which was just removed from `dir/name`. Returns the log ops and
+    /// whether its content must be removed after logging.
+    fn drop_link(&mut self, ino: Ino, dir: Ino, name: &[u8], now: Timespec) -> (Vec<Op>, bool) {
+        let n = self.nodes.get_mut(&ino).expect("linked inode exists");
+        n.attr.ctime = now;
+        if n.attr.kind == Kind::Dir {
+            n.attr.nlink = 0;
+        } else {
+            n.attr.nlink -= 1;
+        }
+        if n.attr.nlink == 0 {
+            if n.pins == 0 || n.attr.kind == Kind::Dir {
+                let file = n.attr.kind == Kind::File;
+                self.nodes.remove(&ino);
+                self.dirty.remove(&ino);
+                return (vec![Op::Del(ino)], file);
+            }
+            return (vec![self.put(ino)], false);
+        }
+        if n.parent == dir && n.name == name {
+            // The primary link went away: find another one for event paths.
+            let other = self.nodes.values().find_map(|d| {
+                d.entries
+                    .iter()
+                    .find(|&(_, &i)| i == ino)
+                    .map(|(nm, _)| (d.attr.ino, nm.clone()))
+            });
+            if let Some((p, nm)) = other {
+                let n = self.nodes.get_mut(&ino).expect("exists");
+                (n.parent, n.name) = (p, nm);
+            }
+        }
+        (vec![self.put(ino)], false)
+    }
+
+    /// `unlinkat`: removes `dir/name`; with `rmdir` it must be an empty directory, without it
+    /// it must not be a directory.
+    pub async fn unlink(&mut self, dir: Ino, name: &[u8], rmdir: bool) -> R<()> {
+        valid_name(name)?;
+        let ino = *self.dir(dir)?.entries.get(name).ok_or(Errno::ENOENT)?;
+        let target = self.node(ino)?;
+        match (target.attr.kind == Kind::Dir, rmdir) {
+            (true, false) => return Err(Errno::EISDIR),
+            (false, true) => return Err(Errno::ENOTDIR),
+            (true, true) if !target.entries.is_empty() => return Err(Errno::ENOTEMPTY),
+            _ => {}
+        }
+        let path = self.entry_path(dir, name);
+        let now = self.now();
+        let d = self.node_mut(dir)?;
+        d.entries.remove(name);
+        d.attr.mtime = now;
+        d.attr.ctime = now;
+        if rmdir {
+            d.attr.nlink -= 1;
+        }
+        let mut ops = vec![
+            Op::Unlink {
+                dir,
+                name: name.to_vec(),
+            },
+            self.put(dir),
+        ];
+        let (more, remove) = self.drop_link(ino, dir, name, now);
+        ops.extend(more);
+        self.log.append(&ops).await?;
+        if remove {
+            self.content.remove(ino).await?;
+        }
+        self.event(EventKind::Delete, path);
+        Ok(())
+    }
+
+    fn is_ancestor(&self, ancestor: Ino, mut ino: Ino) -> bool {
+        loop {
+            if ino == ancestor {
+                return true;
+            }
+            if ino == ROOT_INO {
+                return false;
+            }
+            match self.nodes.get(&ino) {
+                Some(n) => ino = n.parent,
+                None => return false,
+            }
+        }
+    }
+
+    /// `renameat` with POSIX semantics (atomic replace of an existing target).
+    pub async fn rename(&mut self, odir: Ino, oname: &[u8], ndir: Ino, nname: &[u8]) -> R<()> {
+        valid_name(oname)?;
+        valid_name(nname)?;
+        let src = *self.dir(odir)?.entries.get(oname).ok_or(Errno::ENOENT)?;
+        let nd = self.dir(ndir)?;
+        if nd.attr.nlink == 0 {
+            return Err(Errno::ENOENT);
+        }
+        let dst = nd.entries.get(nname).copied();
+        if odir == ndir && oname == nname || dst == Some(src) {
+            return Ok(());
+        }
+        let src_dir = self.nodes[&src].attr.kind == Kind::Dir;
+        if src_dir && self.is_ancestor(src, ndir) {
+            return Err(Errno::EINVAL);
+        }
+        if let Some(dst) = dst {
+            let d = &self.nodes[&dst];
+            match (src_dir, d.attr.kind == Kind::Dir) {
+                (true, false) => return Err(Errno::ENOTDIR),
+                (false, true) => return Err(Errno::EISDIR),
+                (true, true) if !d.entries.is_empty() => return Err(Errno::ENOTEMPTY),
+                _ => {}
+            }
+        }
+        let (opath, npath) = (self.entry_path(odir, oname), self.entry_path(ndir, nname));
+        let now = self.now();
+        let mut ops = Vec::new();
+        let mut remove_content = None;
+        if let Some(dst) = dst {
+            let d = self.node_mut(ndir)?;
+            d.entries.remove(nname);
+            if src_dir {
+                d.attr.nlink -= 1;
+            }
+            ops.push(Op::Unlink {
+                dir: ndir,
+                name: nname.to_vec(),
+            });
+            let (more, remove) = self.drop_link(dst, ndir, nname, now);
+            ops.extend(more);
+            if remove {
+                remove_content = Some(dst);
+            }
+        }
+        let o = self.node_mut(odir)?;
+        o.entries.remove(oname);
+        o.attr.mtime = now;
+        o.attr.ctime = now;
+        if src_dir {
+            o.attr.nlink -= 1;
+        }
+        let n = self.node_mut(ndir)?;
+        n.entries.insert(nname.to_vec(), src);
+        n.attr.mtime = now;
+        n.attr.ctime = now;
+        if src_dir {
+            n.attr.nlink += 1;
+        }
+        let s = self.node_mut(src)?;
+        s.attr.ctime = now;
+        if s.parent == odir && s.name == oname || src_dir {
+            (s.parent, s.name) = (ndir, nname.to_vec());
+        }
+        ops.push(Op::Unlink {
+            dir: odir,
+            name: oname.to_vec(),
+        });
+        ops.push(Op::Link {
+            dir: ndir,
+            name: nname.to_vec(),
+            ino: src,
+        });
+        ops.push(self.put(odir));
+        if ndir != odir {
+            ops.push(self.put(ndir));
+        }
+        ops.push(self.put(src));
+        self.log.append(&ops).await?;
+        if let Some(ino) = remove_content {
+            self.content.remove(ino).await?;
+        }
+        self.event(EventKind::Delete, opath);
+        self.event(EventKind::Create, npath);
+        Ok(())
+    }
+
+    pub async fn setattr(&mut self, ino: Ino, set: SetAttr) -> R<Attr> {
+        let n = self.node(ino)?;
+        let (kind, old_size) = (n.attr.kind, n.attr.size);
+        if let Some(size) = set.size {
+            match kind {
+                Kind::File => {}
+                Kind::Dir => return Err(Errno::EISDIR),
+                _ => return Err(Errno::EINVAL),
+            }
+            // Shrink, or clear any stale tail before growing (zeros must read back).
+            self.content.truncate(ino, size.min(old_size)).await?;
+        }
+        let now = self.now();
+        let n = self.node_mut(ino)?;
+        let a = &mut n.attr;
+        if let Some(p) = set.perm {
+            a.perm = p & 0o7777;
+        }
+        if let Some(u) = set.uid {
+            a.uid = u;
+        }
+        if let Some(g) = set.gid {
+            a.gid = g;
+        }
+        if let Some(size) = set.size {
+            if size != a.size {
+                a.mtime = now;
+            }
+            a.size = size;
+        }
+        let pick = |t: TimeSet| match t {
+            TimeSet::Now => now,
+            TimeSet::At(t) => t,
+        };
+        if let Some(t) = set.atime {
+            a.atime = pick(t);
+        }
+        if let Some(t) = set.mtime {
+            a.mtime = pick(t);
+        }
+        a.ctime = now;
+        let attr = *a;
+        self.dirty.remove(&ino);
+        let op = self.put(ino);
+        self.log.append(&[op]).await?;
+        if set.size.is_some() || set.mtime.is_some() {
+            let path = self.primary_path(ino);
+            self.event(EventKind::Modify, path);
+        }
+        Ok(attr)
+    }
+
+    fn primary_path(&self, ino: Ino) -> Vec<u8> {
+        if ino == ROOT_INO {
+            return self.opts.mount_point.clone();
+        }
+        let n = &self.nodes[&ino];
+        self.entry_path(n.parent, &n.name)
+    }
+
+    /// Reads up to `buf.len()` bytes at `offset`; returns the count (0 at end of file).
+    pub async fn read(&mut self, ino: Ino, offset: u64, buf: &mut [u8]) -> R<usize> {
+        let a = self.node(ino)?.attr;
+        match a.kind {
+            Kind::File => {}
+            Kind::Dir => return Err(Errno::EISDIR),
+            _ => return Err(Errno::EINVAL),
+        }
+        if offset >= a.size {
+            return Ok(0);
+        }
+        let n = ((a.size - offset) as usize).min(buf.len());
+        let got = self.content.read(ino, offset, &mut buf[..n]).await?.min(n);
+        buf[got..n].fill(0);
+        Ok(n)
+    }
+
+    /// Writes `data` at `offset`, extending the file as needed.
+    pub async fn write(&mut self, ino: Ino, offset: u64, data: &[u8]) -> R<usize> {
+        let a = self.node(ino)?.attr;
+        match a.kind {
+            Kind::File => {}
+            Kind::Dir => return Err(Errno::EISDIR),
+            _ => return Err(Errno::EINVAL),
+        }
+        let end = offset.checked_add(data.len() as u64).ok_or(Errno::EFBIG)?;
+        if offset > a.size {
+            // The gap must read as zeros even if the object holds stale bytes there.
+            self.content.truncate(ino, a.size).await?;
+        }
+        self.content.write(ino, offset, data).await?;
+        let now = self.now();
+        let n = self.node_mut(ino)?;
+        n.attr.size = n.attr.size.max(end);
+        n.attr.mtime = now;
+        n.attr.ctime = now;
+        self.dirty.insert(ino);
+        let path = self.primary_path(ino);
+        self.event(EventKind::Modify, path);
+        Ok(data.len())
+    }
+
+    /// Makes `ino`'s data and attributes durable.
+    pub async fn fsync(&mut self, ino: Ino) -> R<()> {
+        self.node(ino)?;
+        if self.dirty.remove(&ino) {
+            self.content.flush(ino).await?;
+            let op = self.put(ino);
+            self.log.append(&[op]).await?;
+        }
+        self.log.flush().await?;
+        Ok(())
+    }
+
+    /// Makes everything durable, compacting the log when it has grown.
+    pub async fn sync(&mut self) -> R<()> {
+        let dirty: Vec<Ino> = std::mem::take(&mut self.dirty).into_iter().collect();
+        for &ino in &dirty {
+            self.content.flush(ino).await?;
+        }
+        let ops: Vec<Op> = dirty
+            .iter()
+            .filter(|i| self.nodes.contains_key(i))
+            .map(|&i| self.put(i))
+            .collect();
+        if !ops.is_empty() {
+            self.log.append(&ops).await?;
+        }
+        if self.log.wants_compaction() {
+            let snap = snapshot(&self.nodes);
+            self.log.compact(&snap).await?;
+        } else {
+            self.log.flush().await?;
+        }
+        Ok(())
+    }
+
+    /// Rewrites the metadata log as a single snapshot (also done by [`Workspace::sync`] once
+    /// the log has grown past 4 MiB and its snapshot size).
+    pub async fn compact(&mut self) -> R<()> {
+        self.sync().await?;
+        let snap = snapshot(&self.nodes);
+        self.log.compact(&snap).await?;
+        Ok(())
+    }
+
+    pub fn getxattr(&self, ino: Ino, name: &[u8]) -> R<Vec<u8>> {
+        self.node(ino)?
+            .xattrs
+            .get(name)
+            .cloned()
+            .ok_or(Errno::ENODATA)
+    }
+
+    pub fn listxattr(&self, ino: Ino) -> R<Vec<Vec<u8>>> {
+        Ok(self.node(ino)?.xattrs.keys().cloned().collect())
+    }
+
+    pub async fn setxattr(
+        &mut self,
+        ino: Ino,
+        name: &[u8],
+        value: &[u8],
+        flags: XattrFlags,
+    ) -> R<()> {
+        if name.is_empty() || name.len() > NAME_MAX {
+            return Err(Errno::ERANGE);
+        }
+        if value.len() > XATTR_VALUE_MAX {
+            return Err(Errno::ENOSPC);
+        }
+        let exists = self.node(ino)?.xattrs.contains_key(name);
+        if flags.create && exists {
+            return Err(Errno::EEXIST);
+        }
+        if flags.replace && !exists {
+            return Err(Errno::ENODATA);
+        }
+        let now = self.now();
+        let n = self.node_mut(ino)?;
+        n.xattrs.insert(name.to_vec(), value.to_vec());
+        n.attr.ctime = now;
+        let op = self.put(ino);
+        self.log.append(&[op]).await?;
+        Ok(())
+    }
+
+    pub async fn removexattr(&mut self, ino: Ino, name: &[u8]) -> R<()> {
+        let now = self.now();
+        let n = self.nodes.get_mut(&ino).ok_or(Errno::ENOENT)?;
+        n.xattrs.remove(name).ok_or(Errno::ENODATA)?;
+        n.attr.ctime = now;
+        let op = self.put(ino);
+        self.log.append(&[op]).await?;
+        Ok(())
+    }
+
+    pub fn statfs(&self) -> StatFs {
+        let used: u64 = self
+            .nodes
+            .values()
+            .map(|n| n.attr.size.div_ceil(4096))
+            .sum();
+        let blocks = self.opts.capacity_bytes / 4096;
+        StatFs {
+            block_size: 4096,
+            blocks,
+            blocks_free: blocks.saturating_sub(used),
+            files: self.nodes.len() as u64,
+            files_free: u64::from(u32::MAX).saturating_sub(self.nodes.len() as u64),
+            name_max: NAME_MAX as u32,
+        }
+    }
+
+    /// Resolves an absolute guest path (under the mount point) to an inode. Symlinks are
+    /// followed (the last component only if `follow`); absolute targets must stay inside the
+    /// mount point.
+    pub fn resolve(&self, path: &[u8], follow: bool) -> R<Ino> {
+        let rel = self.strip_mount(path)?;
+        let mut queue: VecDeque<Vec<u8>> = split(rel);
+        let mut cur = ROOT_INO;
+        let mut links = 0;
+        while let Some(c) = queue.pop_front() {
+            let d = self.dir(cur)?;
+            let next = match c.as_slice() {
+                b"." => continue,
+                b".." => d.parent,
+                name => *d.entries.get(name).ok_or(Errno::ENOENT)?,
+            };
+            let n = &self.nodes[&next];
+            if n.attr.kind == Kind::Symlink && (follow || !queue.is_empty()) {
+                links += 1;
+                if links > SYMLOOP_MAX {
+                    return Err(Errno::ELOOP);
+                }
+                let mut parts = if n.target.starts_with(b"/") {
+                    cur = ROOT_INO;
+                    split(self.strip_mount(&n.target)?)
+                } else {
+                    split(&n.target)
+                };
+                parts.extend(queue);
+                queue = parts;
+                continue;
+            }
+            cur = next;
+        }
+        self.node(cur)?;
+        Ok(cur)
+    }
+
+    /// Splits an absolute guest path into its parent directory inode and last component.
+    pub fn resolve_parent<'p>(&self, path: &'p [u8]) -> R<(Ino, &'p [u8])> {
+        let trimmed = path.strip_suffix(b"/").unwrap_or(path);
+        let cut = trimmed
+            .iter()
+            .rposition(|&b| b == b'/')
+            .ok_or(Errno::ENOENT)?;
+        let (parent, name) = (&trimmed[..cut.max(1)], &trimmed[cut + 1..]);
+        valid_name(name)?;
+        Ok((self.resolve(parent, true)?, name))
+    }
+
+    fn strip_mount<'p>(&self, path: &'p [u8]) -> R<&'p [u8]> {
+        let rest = path
+            .strip_prefix(self.opts.mount_point.as_slice())
+            .ok_or(Errno::ENOENT)?;
+        if !rest.is_empty() && rest[0] != b'/' {
+            return Err(Errno::ENOENT);
+        }
+        Ok(rest)
+    }
+
+    pub fn content_mut(&mut self) -> &mut C {
+        &mut self.content
+    }
+
+    /// Log files, e.g. to simulate a crash in tests.
+    pub fn log_files_mut(&mut self) -> &mut [L; 2] {
+        self.log.files_mut()
+    }
+}
+
+fn split(path: &[u8]) -> VecDeque<Vec<u8>> {
+    path.split(|&b| b == b'/')
+        .filter(|c| !c.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect()
+}
+
+fn apply(nodes: &mut HashMap<Ino, Node>, op: Op) {
+    match op {
+        Op::Put(n) => {
+            let n = *n;
+            match nodes.get_mut(&n.attr.ino) {
+                Some(old) => {
+                    let entries = std::mem::take(&mut old.entries);
+                    *old = Node { entries, ..n };
+                }
+                None => {
+                    nodes.insert(n.attr.ino, n);
+                }
+            }
+        }
+        Op::Del(ino) => {
+            nodes.remove(&ino);
+        }
+        Op::Link { dir, name, ino } => {
+            if let Some(d) = nodes.get_mut(&dir) {
+                d.entries.insert(name, ino);
+            }
+        }
+        Op::Unlink { dir, name } => {
+            if let Some(d) = nodes.get_mut(&dir) {
+                d.entries.remove(&name);
+            }
+        }
+    }
+}
+
+fn new_node(ino: Ino, kind: Kind, perm: u32, uid: u32, gid: u32, now: Timespec) -> Node {
+    Node {
+        attr: Attr {
+            ino,
+            kind,
+            perm: perm & 0o7777,
+            uid,
+            gid,
+            nlink: if kind == Kind::Dir { 2 } else { 1 },
+            size: 0,
+            rdev: 0,
+            atime: now,
+            mtime: now,
+            ctime: now,
+        },
+        xattrs: BTreeMap::new(),
+        target: Vec::new(),
+        entries: BTreeMap::new(),
+        parent: 0,
+        name: Vec::new(),
+        pins: 0,
+    }
+}
+
+/// Ops recreating every node and entry.
+fn snapshot(nodes: &HashMap<Ino, Node>) -> Vec<Op> {
+    let mut ops: Vec<Op> = nodes
+        .values()
+        .map(|n| Op::Put(Box::new(n.clone())))
+        .collect();
+    for n in nodes.values() {
+        for (name, &ino) in &n.entries {
+            ops.push(Op::Link {
+                dir: n.attr.ino,
+                name: name.clone(),
+                ino,
+            });
+        }
+    }
+    ops
+}
