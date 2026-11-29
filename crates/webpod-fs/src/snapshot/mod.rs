@@ -11,6 +11,7 @@ mod device;
 mod export;
 mod index;
 mod store;
+mod stream;
 #[cfg(test)]
 mod tests;
 
@@ -18,5 +19,6 @@ pub use device::{DirtyMap, Tracked, restore_volume, snapshot_volume};
 pub use export::{export_snapshot, import_snapshot};
 pub use index::{SnapshotInfo, Snapshots, valid_name};
 pub use store::{BlobStore, MemoryBlobStore};
+pub use stream::{ChunkSink, ChunkSource};
 
 pub use crate::image::Manifest;

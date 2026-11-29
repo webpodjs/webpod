@@ -8,6 +8,7 @@
 
 mod attr;
 mod content;
+mod dump;
 mod errno;
 mod fs;
 pub mod log;

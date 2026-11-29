@@ -87,6 +87,26 @@ only the chunks the guest reads, in runs of up to 4 MiB; each chunk is verified 
 cached by hash, so a second boot downloads nothing (FS-010, FS-011) and images that share chunks
 share cache entries.
 
+### Snapshots
+
+`webpod_fs::snapshot`. A pod snapshot is a named set of volume manifests in the pod's
+snapshot store, OPFS `webpod-snapshots/<pod>/` (`index`, `manifests/<id>`, `chunks/<sha256>`):
+
+- **data**: the data disk, cut into 256 KiB chunks (the WPIM manifest format of base images).
+  The FS Worker wraps the disk in `Tracked`, so a snapshot rereads only the chunks written since
+  the previous snapshot or restore; chunks already stored are shared between snapshots.
+- **workspace**: a dump of the `/workspace` inode store (metadata record + file contents),
+  chunked the same way.
+
+Each volume is crash-consistent: its request queue is paused while it is copied (ext4's journal
+recovers the data disk like after a power cut; the agent can additionally freeze `/data`).
+Restore discards and rewrites the volumes and is only allowed before the engine attaches
+(`init.restore` or the `restore` message). Snapshots record the root image's manifest id and a
+restore refuses one taken on another image unless forced, because the data disk holds the
+overlay's upper layer. Deleting a snapshot frees chunks no other snapshot uses. Export writes one
+tar (`webpod-snapshot` record, manifests, distinct chunks) and returns a `File`; import verifies
+every manifest id and chunk hash before indexing. Messages: `packages/fs-worker/README.md`.
+
 ### Boot prefetch
 
 A cold boot reads its chunks one guest request at a time. A *boot profile* lets the FS Worker

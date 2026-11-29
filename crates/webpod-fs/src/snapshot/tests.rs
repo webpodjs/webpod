@@ -80,7 +80,7 @@ fn delete_collects_unreferenced_chunks() {
     block_on(restore_volume(&m2, snaps.store(), &mut fresh)).unwrap();
     assert!(block_on(snaps.delete("b")).unwrap());
     assert!(
-        snaps.store().blobs.keys().all(|k| k == "index"),
+        snaps.store().blobs.keys().all(|k| k.starts_with("index")),
         "{:?}",
         snaps.store().blobs.keys()
     );
@@ -123,6 +123,20 @@ fn names_and_records() {
     assert!(SnapshotInfo::decode_all("volume data x\n").is_err());
     let mut snaps = Snapshots::new(MemoryBlobStore::default());
     assert!(block_on(snaps.save(info("bad name"), &[])).is_err());
+}
+
+#[test]
+fn torn_index_falls_back_to_the_other_copy() {
+    let mut snaps = Snapshots::new(MemoryBlobStore::default());
+    let mut dev = disk();
+    let m = block_on(snapshot_volume(&mut dev, snaps.store(), CS, None)).unwrap();
+    block_on(snaps.save(info("one"), &[("data", &m)])).unwrap();
+    let full = snaps.store().blobs["index"].clone();
+    snaps
+        .store()
+        .blobs
+        .insert("index".into(), full[..full.len() / 2].to_vec());
+    assert_eq!(block_on(snaps.list()).unwrap().len(), 1);
 }
 
 #[test]

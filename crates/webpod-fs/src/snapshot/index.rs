@@ -5,6 +5,15 @@ use crate::error::{Error, Result};
 use crate::image::{Manifest, ZERO_HASH};
 
 const INDEX_KEY: &str = "index";
+const INDEX_NEXT: &str = "index.next";
+
+fn parse_index(text: &str) -> Option<Vec<SnapshotInfo>> {
+    let body = text.strip_suffix('\n')?;
+    let (records, last) = body.rsplit_once('\n').unwrap_or(("", body));
+    let n: usize = last.strip_prefix("end ")?.parse().ok()?;
+    let all = SnapshotInfo::decode_all(records).ok()?;
+    (all.len() == n).then_some(all)
+}
 
 /// Snapshot, volume and metadata key names: 1-64 of `[A-Za-z0-9._-]`, not starting with `.`.
 pub fn valid_name(s: &str) -> bool {
@@ -93,15 +102,23 @@ impl<S: BlobStore> Snapshots<S> {
         &mut self.store
     }
 
+    /// The index is written twice (`index.next`, then `index`), so a torn write leaves one
+    /// intact copy; a copy ends with an `end <count>` line.
     pub async fn list(&mut self) -> Result<Vec<SnapshotInfo>> {
-        match self.store.get(INDEX_KEY).await? {
-            Some(b) => SnapshotInfo::decode_all(&String::from_utf8_lossy(&b)),
-            None => Ok(Vec::new()),
+        for key in [INDEX_KEY, INDEX_NEXT] {
+            if let Some(b) = self.store.get(key).await? {
+                if let Some(all) = parse_index(&String::from_utf8_lossy(&b)) {
+                    return Ok(all);
+                }
+            }
         }
+        Ok(Vec::new())
     }
 
     async fn write_index(&mut self, all: &[SnapshotInfo]) -> Result<()> {
-        let text: String = all.iter().map(SnapshotInfo::encode).collect();
+        let mut text: String = all.iter().map(SnapshotInfo::encode).collect();
+        text.push_str(&format!("end {}\n", all.len()));
+        self.store.put(INDEX_NEXT, text.as_bytes()).await?;
         self.store.put(INDEX_KEY, text.as_bytes()).await
     }
 
