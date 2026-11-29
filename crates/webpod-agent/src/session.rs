@@ -1,0 +1,375 @@
+//! One host connection: dispatches host messages and streams process I/O back.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+
+use webpod_agent_proto::{
+    DEFAULT_WINDOW, ExitStatus, GuestMsg, HostMsg, MAX_CHUNK, OutputStream, PROTOCOL_VERSION,
+    SpawnRequest, read_message, write_message,
+};
+
+use crate::sys;
+
+/// Output credit granted by the host for one stream.
+struct Window {
+    state: Mutex<(u32, bool)>,
+    cond: Condvar,
+}
+
+impl Window {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new((DEFAULT_WINDOW, false)),
+            cond: Condvar::new(),
+        }
+    }
+
+    /// Waits for credit and takes up to `max` bytes of it; `None` once closed.
+    fn take(&self, max: u32) -> Option<u32> {
+        let mut st = self.state.lock().unwrap();
+        while st.0 == 0 && !st.1 {
+            st = self.cond.wait(st).unwrap();
+        }
+        if st.1 {
+            return None;
+        }
+        let n = st.0.min(max);
+        st.0 -= n;
+        Some(n)
+    }
+
+    fn release(&self, n: u32) {
+        let mut st = self.state.lock().unwrap();
+        st.0 = st.0.saturating_add(n);
+        self.cond.notify_all();
+    }
+
+    fn close(&self) {
+        self.state.lock().unwrap().1 = true;
+        self.cond.notify_all();
+    }
+}
+
+struct Proc {
+    pid: u32,
+    stdin: Mutex<Option<Sender<Vec<u8>>>>,
+    windows: [Window; 2],
+    pty_master: Option<OwnedFd>,
+}
+
+impl Proc {
+    fn window(&self, stream: OutputStream) -> &Window {
+        &self.windows[stream as usize - 1]
+    }
+}
+
+type Procs = Arc<Mutex<HashMap<u32, Arc<Proc>>>>;
+
+/// Runs a session until the host disconnects, then kills the processes it started.
+pub fn run<R: Read, W: Write + Send + 'static>(mut reader: R, writer: W) -> io::Result<()> {
+    let (out, rx) = mpsc::channel::<GuestMsg>();
+    let writer_thread = thread::spawn(move || write_loop(writer, rx));
+    let agent = format!("webpod-agent {}", env!("CARGO_PKG_VERSION"));
+    out.send(GuestMsg::Hello {
+        version: PROTOCOL_VERSION,
+        agent,
+    })
+    .ok();
+
+    let procs: Procs = Arc::default();
+    let result = loop {
+        match read_message::<HostMsg, _>(&mut reader) {
+            Ok(Some(msg)) => handle(msg, &procs, &out),
+            Ok(None) => break Ok(()),
+            Err(e) => break Err(e),
+        }
+    };
+
+    for proc in procs.lock().unwrap().values() {
+        sys::kill(proc.pid, libc::SIGKILL as u8).ok();
+        proc.windows.iter().for_each(Window::close);
+    }
+    // Not joining the writer: a grandchild holding a pipe open could keep it alive indefinitely,
+    // and the host is gone anyway.
+    drop(writer_thread);
+    result
+}
+
+fn write_loop<W: Write>(mut writer: W, rx: Receiver<GuestMsg>) {
+    for msg in rx {
+        if write_message(&mut writer, &msg)
+            .and_then(|()| writer.flush())
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+fn handle(msg: HostMsg, procs: &Procs, out: &Sender<GuestMsg>) {
+    let lookup = |id: u32| {
+        let proc = procs.lock().unwrap().get(&id).cloned();
+        if proc.is_none() {
+            out.send(GuestMsg::Error {
+                message: format!("unknown process {id}"),
+            })
+            .ok();
+        }
+        proc
+    };
+    match msg {
+        HostMsg::Hello { version } if version != PROTOCOL_VERSION => {
+            let message =
+                format!("protocol version {version} unsupported, agent speaks {PROTOCOL_VERSION}");
+            out.send(GuestMsg::Error { message }).ok();
+        }
+        HostMsg::Hello { .. } => {}
+        HostMsg::Spawn(req) => spawn(req, procs, out),
+        HostMsg::Stdin { id, data } => {
+            if let Some(proc) = lookup(id) {
+                let sent = proc
+                    .stdin
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|tx| tx.send(data).is_ok());
+                if !sent {
+                    out.send(GuestMsg::Error {
+                        message: format!("stdin of process {id} is closed"),
+                    })
+                    .ok();
+                }
+            }
+        }
+        HostMsg::CloseStdin { id } => {
+            if let Some(proc) = lookup(id) {
+                proc.stdin.lock().unwrap().take();
+            }
+        }
+        HostMsg::Signal { id, signal } => {
+            if let Some(proc) = lookup(id)
+                && let Err(e) = sys::kill(proc.pid, signal)
+            {
+                out.send(GuestMsg::Error {
+                    message: format!("kill {id}: {e}"),
+                })
+                .ok();
+            }
+        }
+        HostMsg::Resize { id, size } => {
+            if let Some(proc) = lookup(id) {
+                let res = match &proc.pty_master {
+                    Some(fd) => sys::set_winsize(fd.as_raw_fd(), size.cols, size.rows),
+                    None => Err(io::Error::other("no pty")),
+                };
+                if let Err(e) = res {
+                    out.send(GuestMsg::Error {
+                        message: format!("resize {id}: {e}"),
+                    })
+                    .ok();
+                }
+            }
+        }
+        HostMsg::OutputAck { id, stream, bytes } => {
+            if let Some(proc) = procs.lock().unwrap().get(&id) {
+                proc.window(stream).release(bytes);
+            }
+        }
+    }
+}
+
+struct Started {
+    child: Child,
+    stdin: File,
+    stdout: File,
+    stderr: Option<File>,
+    pty_master: Option<OwnedFd>,
+}
+
+fn start(req: &SpawnRequest) -> io::Result<Started> {
+    let mut cmd = Command::new(&req.command);
+    cmd.args(&req.args)
+        .envs(req.env.iter().map(|(k, v)| (k, v)));
+    if let Some(cwd) = &req.cwd {
+        cmd.current_dir(cwd);
+    }
+    match req.pty {
+        Some(size) => {
+            let (master, slave) = sys::openpty(size.cols, size.rows)?;
+            cmd.stdin(slave.try_clone()?)
+                .stdout(slave.try_clone()?)
+                .stderr(slave);
+            // SAFETY: the hook only makes async-signal-safe syscalls.
+            unsafe { cmd.pre_exec(sys::become_session_leader) };
+            let child = cmd.spawn()?;
+            drop(cmd);
+            let stdin = File::from(master.try_clone()?);
+            let stdout = File::from(master.try_clone()?);
+            Ok(Started {
+                child,
+                stdin,
+                stdout,
+                stderr: None,
+                pty_master: Some(master),
+            })
+        }
+        None => {
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = cmd.spawn()?;
+            let stdin = File::from(OwnedFd::from(child.stdin.take().unwrap()));
+            let stdout = File::from(OwnedFd::from(child.stdout.take().unwrap()));
+            let stderr = File::from(OwnedFd::from(child.stderr.take().unwrap()));
+            Ok(Started {
+                child,
+                stdin,
+                stdout,
+                stderr: Some(stderr),
+                pty_master: None,
+            })
+        }
+    }
+}
+
+fn spawn(req: SpawnRequest, procs: &Procs, out: &Sender<GuestMsg>) {
+    let id = req.id;
+    if procs.lock().unwrap().contains_key(&id) {
+        let message = format!("process id {id} is in use");
+        out.send(GuestMsg::SpawnFailed {
+            id,
+            errno: libc::EEXIST,
+            message,
+        })
+        .ok();
+        return;
+    }
+    let started = match start(&req) {
+        Ok(s) => s,
+        Err(e) => {
+            let errno = e.raw_os_error().unwrap_or(0);
+            out.send(GuestMsg::SpawnFailed {
+                id,
+                errno,
+                message: e.to_string(),
+            })
+            .ok();
+            return;
+        }
+    };
+    let Started {
+        mut child,
+        stdin,
+        stdout,
+        stderr,
+        pty_master,
+    } = started;
+    let pid = child.id();
+    let (stdin_tx, stdin_rx) = mpsc::channel();
+    let proc = Arc::new(Proc {
+        pid,
+        stdin: Mutex::new(Some(stdin_tx)),
+        windows: [Window::new(), Window::new()],
+        pty_master,
+    });
+    procs.lock().unwrap().insert(id, proc.clone());
+    out.send(GuestMsg::Spawned { id, pid }).ok();
+
+    let is_pty = proc.pty_master.is_some();
+    thread::spawn({
+        let out = out.clone();
+        move || stdin_loop(id, stdin, stdin_rx, is_pty, &out)
+    });
+    let mut readers = vec![thread::spawn({
+        let (out, proc) = (out.clone(), proc.clone());
+        move || output_loop(id, OutputStream::Stdout, stdout, &proc, &out)
+    })];
+    if let Some(stderr) = stderr {
+        readers.push(thread::spawn({
+            let (out, proc) = (out.clone(), proc.clone());
+            move || output_loop(id, OutputStream::Stderr, stderr, &proc, &out)
+        }));
+    }
+    let procs = procs.clone();
+    let out = out.clone();
+    thread::spawn(move || {
+        let status = child.wait();
+        for r in readers {
+            r.join().ok();
+        }
+        procs.lock().unwrap().remove(&id);
+        let status = match status {
+            Ok(s) => match (s.code(), s.signal()) {
+                (Some(code), _) => ExitStatus::Code(code),
+                (None, Some(sig)) => ExitStatus::Signal(sig as u8),
+                (None, None) => ExitStatus::Code(-1),
+            },
+            Err(_) => ExitStatus::Code(-1),
+        };
+        out.send(GuestMsg::Exited { id, status }).ok();
+    });
+}
+
+fn stdin_loop(
+    id: u32,
+    mut stdin: File,
+    rx: Receiver<Vec<u8>>,
+    is_pty: bool,
+    out: &Sender<GuestMsg>,
+) {
+    for data in &rx {
+        if stdin.write_all(&data).is_err() {
+            break;
+        }
+        out.send(GuestMsg::StdinAck {
+            id,
+            bytes: data.len() as u32,
+        })
+        .ok();
+    }
+    // Keep acking after the child stopped reading so the host's window does not stall.
+    for data in rx.try_iter() {
+        out.send(GuestMsg::StdinAck {
+            id,
+            bytes: data.len() as u32,
+        })
+        .ok();
+    }
+    if is_pty {
+        // A PTY cannot be half-closed; EOT ends input for canonical-mode readers.
+        stdin.write_all(&[4]).ok();
+    }
+}
+
+fn output_loop(id: u32, stream: OutputStream, mut src: File, proc: &Proc, out: &Sender<GuestMsg>) {
+    let window = proc.window(stream);
+    let mut buf = vec![0u8; MAX_CHUNK];
+    while let Some(credit) = window.take(MAX_CHUNK as u32) {
+        let read = loop {
+            match src.read(&mut buf[..credit as usize]) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                r => break r,
+            }
+        };
+        match read {
+            // EOF, or EIO from a PTY master once the last slave fd is closed.
+            Ok(0) | Err(_) => return,
+            Ok(n) => {
+                window.release(credit - n as u32);
+                out.send(GuestMsg::Output {
+                    id,
+                    stream,
+                    data: buf[..n].to_vec(),
+                })
+                .ok();
+            }
+        }
+    }
+}

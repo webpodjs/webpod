@@ -1,0 +1,659 @@
+//! Wire protocol between the host (webpod-host) and the in-guest agent.
+//!
+//! Transport: any reliable byte stream (virtio-vsock, or a virtio-console port as an early
+//! fallback). Each frame is `u32 LE length` followed by `length` bytes: a one-byte tag and the
+//! message body. Integers are little-endian; strings and byte strings are `u32 LE length` + bytes.
+//!
+//! Session: the guest connects (or accepts) and sends [`GuestMsg::Hello`]; the host answers with
+//! [`HostMsg::Hello`]. The host then sends [`HostMsg::Spawn`] with an id it chooses, unique per
+//! session; every later message about that process carries the id.
+//!
+//! Flow control: per process and output stream, the guest may have at most [`DEFAULT_WINDOW`]
+//! bytes of [`GuestMsg::Output`] not yet returned by [`HostMsg::OutputAck`]. Likewise the host may
+//! have at most [`DEFAULT_WINDOW`] bytes of [`HostMsg::Stdin`] not yet returned by
+//! [`GuestMsg::StdinAck`]. [`GuestMsg::Exited`] is sent only after all output of the process.
+
+use std::fmt;
+
+pub const PROTOCOL_VERSION: u16 = 1;
+/// Largest frame body (tag + message) either side accepts.
+pub const MAX_FRAME: usize = 1 << 20;
+/// Largest data chunk carried by one Stdin or Output message.
+pub const MAX_CHUNK: usize = 64 * 1024;
+/// Initial flow-control window per stream, in bytes.
+pub const DEFAULT_WINDOW: u32 = 256 * 1024;
+/// vsock port the agent uses by default.
+pub const DEFAULT_VSOCK_PORT: u32 = 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PtySize {
+    pub cols: u16,
+    pub rows: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpawnRequest {
+    pub id: u32,
+    pub command: String,
+    pub args: Vec<String>,
+    /// Added to (and overriding) the agent's base environment.
+    pub env: Vec<(String, String)>,
+    pub cwd: Option<String>,
+    /// Run on a new PTY; stdout then carries the terminal output and stderr stays empty.
+    pub pty: Option<PtySize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputStream {
+    Stdout = 1,
+    Stderr = 2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitStatus {
+    Code(i32),
+    /// Terminated by this signal number.
+    Signal(u8),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostMsg {
+    Hello {
+        version: u16,
+    },
+    Spawn(SpawnRequest),
+    Stdin {
+        id: u32,
+        data: Vec<u8>,
+    },
+    CloseStdin {
+        id: u32,
+    },
+    Signal {
+        id: u32,
+        signal: u8,
+    },
+    Resize {
+        id: u32,
+        size: PtySize,
+    },
+    OutputAck {
+        id: u32,
+        stream: OutputStream,
+        bytes: u32,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuestMsg {
+    Hello {
+        version: u16,
+        agent: String,
+    },
+    Spawned {
+        id: u32,
+        pid: u32,
+    },
+    SpawnFailed {
+        id: u32,
+        errno: i32,
+        message: String,
+    },
+    Output {
+        id: u32,
+        stream: OutputStream,
+        data: Vec<u8>,
+    },
+    StdinAck {
+        id: u32,
+        bytes: u32,
+    },
+    Exited {
+        id: u32,
+        status: ExitStatus,
+    },
+    /// A message the agent could not act on (unknown id, bad frame, ...).
+    Error {
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecodeError {
+    /// Frame length is zero or above [`MAX_FRAME`].
+    BadLength(usize),
+    UnknownTag(u8),
+    Truncated,
+    TrailingBytes,
+    BadUtf8,
+    BadValue(&'static str),
+}
+
+impl fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DecodeError::BadLength(n) => write!(f, "bad frame length {n}"),
+            DecodeError::UnknownTag(t) => write!(f, "unknown message tag {t:#04x}"),
+            DecodeError::Truncated => f.write_str("truncated message"),
+            DecodeError::TrailingBytes => f.write_str("trailing bytes after message"),
+            DecodeError::BadUtf8 => f.write_str("invalid UTF-8 string"),
+            DecodeError::BadValue(what) => write!(f, "invalid {what}"),
+        }
+    }
+}
+
+impl std::error::Error for DecodeError {}
+
+/// A message that can be framed.
+pub trait Message: Sized {
+    fn encode_body(&self, out: &mut Vec<u8>);
+    fn decode_body(body: &[u8]) -> Result<Self, DecodeError>;
+
+    /// Appends a complete frame (length prefix included) to `out`.
+    fn encode(&self, out: &mut Vec<u8>) {
+        let start = out.len();
+        out.extend_from_slice(&[0; 4]);
+        self.encode_body(out);
+        let len = (out.len() - start - 4) as u32;
+        out[start..start + 4].copy_from_slice(&len.to_le_bytes());
+    }
+
+    fn to_frame(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.encode(&mut out);
+        out
+    }
+}
+
+struct Writer<'a>(&'a mut Vec<u8>);
+
+impl Writer<'_> {
+    fn u8(&mut self, v: u8) -> &mut Self {
+        self.0.push(v);
+        self
+    }
+    fn u16(&mut self, v: u16) -> &mut Self {
+        self.0.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+    fn u32(&mut self, v: u32) -> &mut Self {
+        self.0.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+    fn i32(&mut self, v: i32) -> &mut Self {
+        self.0.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+    fn bytes(&mut self, v: &[u8]) -> &mut Self {
+        self.u32(v.len() as u32);
+        self.0.extend_from_slice(v);
+        self
+    }
+    fn str(&mut self, v: &str) -> &mut Self {
+        self.bytes(v.as_bytes())
+    }
+    fn pty(&mut self, v: PtySize) -> &mut Self {
+        self.u16(v.cols).u16(v.rows)
+    }
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
+        if self.0.len() < n {
+            return Err(DecodeError::Truncated);
+        }
+        let (head, tail) = self.0.split_at(n);
+        self.0 = tail;
+        Ok(head)
+    }
+    fn u8(&mut self) -> Result<u8, DecodeError> {
+        Ok(self.take(1)?[0])
+    }
+    fn u16(&mut self) -> Result<u16, DecodeError> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+    }
+    fn u32(&mut self) -> Result<u32, DecodeError> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn i32(&mut self) -> Result<i32, DecodeError> {
+        Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn bytes(&mut self) -> Result<&'a [u8], DecodeError> {
+        let n = self.u32()? as usize;
+        self.take(n)
+    }
+    fn str(&mut self) -> Result<String, DecodeError> {
+        String::from_utf8(self.bytes()?.to_vec()).map_err(|_| DecodeError::BadUtf8)
+    }
+    fn len(&mut self) -> Result<usize, DecodeError> {
+        let n = self.u32()? as usize;
+        // Each element takes at least 4 bytes, so a larger count cannot be valid.
+        if n > self.0.len() / 4 {
+            return Err(DecodeError::Truncated);
+        }
+        Ok(n)
+    }
+    fn pty(&mut self) -> Result<PtySize, DecodeError> {
+        Ok(PtySize {
+            cols: self.u16()?,
+            rows: self.u16()?,
+        })
+    }
+    fn stream(&mut self) -> Result<OutputStream, DecodeError> {
+        match self.u8()? {
+            1 => Ok(OutputStream::Stdout),
+            2 => Ok(OutputStream::Stderr),
+            _ => Err(DecodeError::BadValue("output stream")),
+        }
+    }
+    fn finish<T>(self, v: T) -> Result<T, DecodeError> {
+        if self.0.is_empty() {
+            Ok(v)
+        } else {
+            Err(DecodeError::TrailingBytes)
+        }
+    }
+}
+
+mod tag {
+    pub const H_HELLO: u8 = 0x01;
+    pub const H_SPAWN: u8 = 0x02;
+    pub const H_STDIN: u8 = 0x03;
+    pub const H_CLOSE_STDIN: u8 = 0x04;
+    pub const H_SIGNAL: u8 = 0x05;
+    pub const H_RESIZE: u8 = 0x06;
+    pub const H_OUTPUT_ACK: u8 = 0x07;
+
+    pub const G_HELLO: u8 = 0x81;
+    pub const G_SPAWNED: u8 = 0x82;
+    pub const G_SPAWN_FAILED: u8 = 0x83;
+    pub const G_OUTPUT: u8 = 0x84;
+    pub const G_STDIN_ACK: u8 = 0x85;
+    pub const G_EXITED: u8 = 0x86;
+    pub const G_ERROR: u8 = 0x87;
+}
+
+impl Message for HostMsg {
+    fn encode_body(&self, out: &mut Vec<u8>) {
+        let mut w = Writer(out);
+        match self {
+            HostMsg::Hello { version } => {
+                w.u8(tag::H_HELLO).u16(*version);
+            }
+            HostMsg::Spawn(req) => {
+                w.u8(tag::H_SPAWN)
+                    .u32(req.id)
+                    .str(&req.command)
+                    .u32(req.args.len() as u32);
+                for arg in &req.args {
+                    w.str(arg);
+                }
+                w.u32(req.env.len() as u32);
+                for (k, v) in &req.env {
+                    w.str(k).str(v);
+                }
+                match &req.cwd {
+                    Some(cwd) => w.u8(1).str(cwd),
+                    None => w.u8(0),
+                };
+                match req.pty {
+                    Some(size) => w.u8(1).pty(size),
+                    None => w.u8(0),
+                };
+            }
+            HostMsg::Stdin { id, data } => {
+                w.u8(tag::H_STDIN).u32(*id).bytes(data);
+            }
+            HostMsg::CloseStdin { id } => {
+                w.u8(tag::H_CLOSE_STDIN).u32(*id);
+            }
+            HostMsg::Signal { id, signal } => {
+                w.u8(tag::H_SIGNAL).u32(*id).u8(*signal);
+            }
+            HostMsg::Resize { id, size } => {
+                w.u8(tag::H_RESIZE).u32(*id).pty(*size);
+            }
+            HostMsg::OutputAck { id, stream, bytes } => {
+                w.u8(tag::H_OUTPUT_ACK)
+                    .u32(*id)
+                    .u8(*stream as u8)
+                    .u32(*bytes);
+            }
+        }
+    }
+
+    fn decode_body(body: &[u8]) -> Result<Self, DecodeError> {
+        let mut r = Reader(body);
+        let msg = match r.u8()? {
+            tag::H_HELLO => HostMsg::Hello { version: r.u16()? },
+            tag::H_SPAWN => {
+                let id = r.u32()?;
+                let command = r.str()?;
+                let args = (0..r.len()?).map(|_| r.str()).collect::<Result<_, _>>()?;
+                let env = (0..r.len()?)
+                    .map(|_| Ok((r.str()?, r.str()?)))
+                    .collect::<Result<_, _>>()?;
+                let cwd = if r.u8()? != 0 { Some(r.str()?) } else { None };
+                let pty = if r.u8()? != 0 { Some(r.pty()?) } else { None };
+                HostMsg::Spawn(SpawnRequest {
+                    id,
+                    command,
+                    args,
+                    env,
+                    cwd,
+                    pty,
+                })
+            }
+            tag::H_STDIN => HostMsg::Stdin {
+                id: r.u32()?,
+                data: r.bytes()?.to_vec(),
+            },
+            tag::H_CLOSE_STDIN => HostMsg::CloseStdin { id: r.u32()? },
+            tag::H_SIGNAL => HostMsg::Signal {
+                id: r.u32()?,
+                signal: r.u8()?,
+            },
+            tag::H_RESIZE => HostMsg::Resize {
+                id: r.u32()?,
+                size: r.pty()?,
+            },
+            tag::H_OUTPUT_ACK => HostMsg::OutputAck {
+                id: r.u32()?,
+                stream: r.stream()?,
+                bytes: r.u32()?,
+            },
+            t => return Err(DecodeError::UnknownTag(t)),
+        };
+        r.finish(msg)
+    }
+}
+
+impl Message for GuestMsg {
+    fn encode_body(&self, out: &mut Vec<u8>) {
+        let mut w = Writer(out);
+        match self {
+            GuestMsg::Hello { version, agent } => {
+                w.u8(tag::G_HELLO).u16(*version).str(agent);
+            }
+            GuestMsg::Spawned { id, pid } => {
+                w.u8(tag::G_SPAWNED).u32(*id).u32(*pid);
+            }
+            GuestMsg::SpawnFailed { id, errno, message } => {
+                w.u8(tag::G_SPAWN_FAILED).u32(*id).i32(*errno).str(message);
+            }
+            GuestMsg::Output { id, stream, data } => {
+                w.u8(tag::G_OUTPUT).u32(*id).u8(*stream as u8).bytes(data);
+            }
+            GuestMsg::StdinAck { id, bytes } => {
+                w.u8(tag::G_STDIN_ACK).u32(*id).u32(*bytes);
+            }
+            GuestMsg::Exited { id, status } => {
+                w.u8(tag::G_EXITED).u32(*id);
+                match status {
+                    ExitStatus::Code(code) => w.u8(0).i32(*code),
+                    ExitStatus::Signal(sig) => w.u8(1).u8(*sig),
+                };
+            }
+            GuestMsg::Error { message } => {
+                w.u8(tag::G_ERROR).str(message);
+            }
+        }
+    }
+
+    fn decode_body(body: &[u8]) -> Result<Self, DecodeError> {
+        let mut r = Reader(body);
+        let msg = match r.u8()? {
+            tag::G_HELLO => GuestMsg::Hello {
+                version: r.u16()?,
+                agent: r.str()?,
+            },
+            tag::G_SPAWNED => GuestMsg::Spawned {
+                id: r.u32()?,
+                pid: r.u32()?,
+            },
+            tag::G_SPAWN_FAILED => GuestMsg::SpawnFailed {
+                id: r.u32()?,
+                errno: r.i32()?,
+                message: r.str()?,
+            },
+            tag::G_OUTPUT => GuestMsg::Output {
+                id: r.u32()?,
+                stream: r.stream()?,
+                data: r.bytes()?.to_vec(),
+            },
+            tag::G_STDIN_ACK => GuestMsg::StdinAck {
+                id: r.u32()?,
+                bytes: r.u32()?,
+            },
+            tag::G_EXITED => {
+                let id = r.u32()?;
+                let status = match r.u8()? {
+                    0 => ExitStatus::Code(r.i32()?),
+                    1 => ExitStatus::Signal(r.u8()?),
+                    _ => return Err(DecodeError::BadValue("exit status")),
+                };
+                GuestMsg::Exited { id, status }
+            }
+            tag::G_ERROR => GuestMsg::Error { message: r.str()? },
+            t => return Err(DecodeError::UnknownTag(t)),
+        };
+        r.finish(msg)
+    }
+}
+
+/// Incremental frame splitter for non-blocking transports (e.g. bytes arriving from a virtqueue).
+#[derive(Debug, Default)]
+pub struct FrameDecoder {
+    buf: Vec<u8>,
+}
+
+impl FrameDecoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    /// Returns the next complete message, if any. An error means the stream is unusable.
+    pub fn next_message<M: Message>(&mut self) -> Result<Option<M>, DecodeError> {
+        let Some(head) = self.buf.get(..4) else {
+            return Ok(None);
+        };
+        let len = u32::from_le_bytes(head.try_into().unwrap()) as usize;
+        if len == 0 || len > MAX_FRAME {
+            return Err(DecodeError::BadLength(len));
+        }
+        if self.buf.len() < 4 + len {
+            return Ok(None);
+        }
+        let msg = M::decode_body(&self.buf[4..4 + len]);
+        self.buf.drain(..4 + len);
+        msg.map(Some)
+    }
+}
+
+/// Reads one message from a blocking reader. Returns `Ok(None)` on clean EOF between frames.
+pub fn read_message<M: Message, R: std::io::Read>(reader: &mut R) -> std::io::Result<Option<M>> {
+    let mut head = [0u8; 4];
+    let mut got = 0;
+    while got < 4 {
+        match reader.read(&mut head[got..])? {
+            0 if got == 0 => return Ok(None),
+            0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            n => got += n,
+        }
+    }
+    let len = u32::from_le_bytes(head) as usize;
+    if len == 0 || len > MAX_FRAME {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            DecodeError::BadLength(len),
+        ));
+    }
+    let mut body = vec![0; len];
+    reader.read_exact(&mut body)?;
+    M::decode_body(&body)
+        .map(Some)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// Writes one framed message to a blocking writer.
+pub fn write_message<M: Message, W: std::io::Write>(
+    writer: &mut W,
+    msg: &M,
+) -> std::io::Result<()> {
+    writer.write_all(&msg.to_frame())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn host_samples() -> Vec<HostMsg> {
+        vec![
+            HostMsg::Hello {
+                version: PROTOCOL_VERSION,
+            },
+            HostMsg::Spawn(SpawnRequest {
+                id: 7,
+                command: "sh".into(),
+                args: vec!["-c".into(), "echo ✓".into()],
+                env: vec![("A".into(), "1".into()), ("B".into(), String::new())],
+                cwd: Some("/workspace".into()),
+                pty: Some(PtySize { cols: 80, rows: 24 }),
+            }),
+            HostMsg::Spawn(SpawnRequest {
+                id: 8,
+                command: "true".into(),
+                args: vec![],
+                env: vec![],
+                cwd: None,
+                pty: None,
+            }),
+            HostMsg::Stdin {
+                id: 7,
+                data: vec![0, 1, 2, 255],
+            },
+            HostMsg::CloseStdin { id: 7 },
+            HostMsg::Signal { id: 7, signal: 2 },
+            HostMsg::Resize {
+                id: 7,
+                size: PtySize {
+                    cols: 120,
+                    rows: 40,
+                },
+            },
+            HostMsg::OutputAck {
+                id: 7,
+                stream: OutputStream::Stderr,
+                bytes: 4096,
+            },
+        ]
+    }
+
+    fn guest_samples() -> Vec<GuestMsg> {
+        vec![
+            GuestMsg::Hello {
+                version: PROTOCOL_VERSION,
+                agent: "webpod-agent 0.0.0".into(),
+            },
+            GuestMsg::Spawned { id: 7, pid: 42 },
+            GuestMsg::SpawnFailed {
+                id: 8,
+                errno: 2,
+                message: "No such file".into(),
+            },
+            GuestMsg::Output {
+                id: 7,
+                stream: OutputStream::Stdout,
+                data: b"hi\n".to_vec(),
+            },
+            GuestMsg::StdinAck { id: 7, bytes: 4 },
+            GuestMsg::Exited {
+                id: 7,
+                status: ExitStatus::Code(-1),
+            },
+            GuestMsg::Exited {
+                id: 7,
+                status: ExitStatus::Signal(9),
+            },
+            GuestMsg::Error {
+                message: "unknown process 9".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn round_trips_through_streaming_decoder() {
+        let mut bytes = Vec::new();
+        for m in host_samples() {
+            m.encode(&mut bytes);
+        }
+        let mut dec = FrameDecoder::new();
+        let mut out = Vec::new();
+        // Feed one byte at a time to exercise partial frames.
+        for b in bytes {
+            dec.push(&[b]);
+            while let Some(m) = dec.next_message::<HostMsg>().unwrap() {
+                out.push(m);
+            }
+        }
+        assert_eq!(out, host_samples());
+    }
+
+    #[test]
+    fn round_trips_through_blocking_io() {
+        let mut bytes = Vec::new();
+        for m in guest_samples() {
+            write_message(&mut bytes, &m).unwrap();
+        }
+        let mut cursor = std::io::Cursor::new(bytes);
+        let mut out = Vec::new();
+        while let Some(m) = read_message::<GuestMsg, _>(&mut cursor).unwrap() {
+            out.push(m);
+        }
+        assert_eq!(out, guest_samples());
+    }
+
+    #[test]
+    fn rejects_malformed_frames() {
+        assert_eq!(
+            HostMsg::decode_body(&[0x7f]),
+            Err(DecodeError::UnknownTag(0x7f))
+        );
+        assert_eq!(
+            HostMsg::decode_body(&[tag::H_CLOSE_STDIN, 1, 0]),
+            Err(DecodeError::Truncated)
+        );
+        assert_eq!(
+            HostMsg::decode_body(&[tag::H_CLOSE_STDIN, 1, 0, 0, 0, 9]),
+            Err(DecodeError::TrailingBytes)
+        );
+        assert_eq!(
+            HostMsg::decode_body(&[tag::H_OUTPUT_ACK, 0, 0, 0, 0, 3, 0, 0, 0, 0]),
+            Err(DecodeError::BadValue("output stream"))
+        );
+        // Huge element count must not allocate.
+        let mut spawn = vec![tag::H_SPAWN, 0, 0, 0, 0, 0, 0, 0, 0];
+        spawn.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(HostMsg::decode_body(&spawn), Err(DecodeError::Truncated));
+        let mut dec = FrameDecoder::new();
+        dec.push(&((MAX_FRAME + 1) as u32).to_le_bytes());
+        assert_eq!(
+            dec.next_message::<HostMsg>(),
+            Err(DecodeError::BadLength(MAX_FRAME + 1))
+        );
+    }
+
+    #[test]
+    fn clean_and_unclean_eof() {
+        let mut empty = std::io::Cursor::new(Vec::new());
+        assert!(read_message::<HostMsg, _>(&mut empty).unwrap().is_none());
+        let mut partial = std::io::Cursor::new(vec![5, 0]);
+        assert!(read_message::<HostMsg, _>(&mut partial).is_err());
+    }
+}
