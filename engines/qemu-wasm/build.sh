@@ -8,7 +8,8 @@
 # agent. Set EXTRA_CA_DIR to a directory of *.crt files to trust inside the build containers
 # (needed behind TLS-intercepting proxies). BUILDX_CACHE=gha caches both builds in the GitHub
 # Actions cache (one scope each). ENGINE_COROUTINES=fiber builds the Asyncify fiber coroutines
-# instead of the default thread coroutines (no Asyncify).
+# instead of the default thread coroutines (no Asyncify). TB_REGIONS=N sets the default number
+# of TBs per region (tb-regions.js, default 16; 0 = one wasm module per TB).
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
@@ -35,7 +36,7 @@ fi
 docker buildx build $(cache webpod-guest) $ca_ctx --build-context "agent=$out/agent" --output "type=local,dest=$out/guest" "$here/guest"
 # shellcheck disable=SC2086
 docker buildx build $(cache webpod-engine) $ca_ctx --build-arg "ENGINE_COROUTINES=${ENGINE_COROUTINES:-threads}" \
-  --build-context "guest=$out/guest" --output "type=local,dest=$out" "$here"
+  ${TB_REGIONS:+--build-arg TB_REGIONS=$TB_REGIONS} --build-context "guest=$out/guest" --output "type=local,dest=$out" "$here"
 # Bind the manifest to this build: snapshots record these and refuse to restore elsewhere.
 commit=$(git -C "$repo" rev-parse HEAD 2>/dev/null || echo unknown)
 dirty=$(git -C "$repo" status --porcelain -- engines crates/webpod-agent crates/webpod-agent-proto 2>/dev/null | head -c1)

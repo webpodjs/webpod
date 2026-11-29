@@ -24,7 +24,7 @@ export function ringStates({ memory, devices }) {
  * main loop does.
  */
 function engineStats(memory, offset) {
-  const v = new DataView(memory, offset, 144);
+  const v = new DataView(memory, offset, 184);
   let s = `tci=${v.getBigUint64(16, true)} wasm=${v.getBigUint64(24, true)} inst=${v.getBigUint64(32, true)}`;
   if (v.getUint32(12, true) >= 2) {
     s += ` mainLoop=${v.getBigUint64(48, true)} bqlWaitMs=${Math.round(v.getFloat64(56, true))} bqlContended=${v.getBigUint64(64, true)}`;
@@ -38,6 +38,8 @@ function engineStats(memory, offset) {
     s += ` jitLive=${w.getUint32(116, true)}/${w.getInt32(112, true)} jitFailures=${w.getUint32(120, true)}`;
     s += ` watchdogTicks=${w.getUint32(124, true)} pollSleeps=${w.getBigUint64(128, true)} p9Inflight=${w.getUint32(136, true)}`;
   }
+  // v5: TB regions (several TBs per wasm module, engines/qemu-wasm/tb-regions.js).
+  if (v.getUint32(12, true) >= 5) s += ` regions=${v.getBigUint64(152, true)} regionTbs=${v.getBigUint64(160, true)}`;
   return s;
 }
 
