@@ -35,6 +35,13 @@ emscripten), so:
   RAM is 40 MB of 256 MB, 24 MB with `init_on_free=1` (6.4 MB zstd -3), so boot snapshots use
   `init_on_free=1` and `drop_caches` before saving.
 
+- Host side implemented (`webpod_fs::snapshot::{snapshot_ram, restore_ram, check_binding}`,
+  FS Worker `snapshot-memory` / `memory-snapshot-check` / `restore-memory`): chunks are stored
+  lz4-compressed (2.6x on guest RAM; `ruzstd` was as large and 6-8x slower). With the real
+  256 MiB RAM image of the native run (29.8 MB non-zero in 256 KiB chunks), filling RAM from the
+  local snapshot store takes 325 ms (Chromium, OPFS), 483 ms (Firefox, OPFS), 413 ms (WebKit,
+  IndexedDB); saving 0.8 / 1.9 / 0.75 s.
+
 Routes (a) and (b) below are kept as the record of the alternatives.
 
 ## 1b. Alternative: QEMU migration to a file, `mapped-ram` layout

@@ -1,4 +1,4 @@
-use super::store::{BlobStore, chunk_key};
+use super::store::{BlobStore, get_chunk, put_chunk};
 use crate::error::{Error, Result};
 use crate::image::{Hash, Manifest, ZERO_HASH, hash_chunk};
 
@@ -25,8 +25,8 @@ impl<'a, S: BlobStore> ChunkSink<'a, S> {
 
     async fn emit(&mut self) -> Result<()> {
         let h = hash_chunk(&self.buf);
-        if h != ZERO_HASH && !self.store.contains(&chunk_key(&h)).await? {
-            self.store.put(&chunk_key(&h), &self.buf).await?;
+        if h != ZERO_HASH {
+            put_chunk(self.store, &h, &self.buf).await?;
         }
         self.hashes.push(h);
         self.buf.clear();
@@ -90,15 +90,9 @@ impl<'a, S: BlobStore> ChunkSource<'a, S> {
         let data = if h == ZERO_HASH {
             vec![0; len]
         } else {
-            let d = self
-                .store
-                .get(&chunk_key(&h))
+            get_chunk(self.store, &h, len)
                 .await?
-                .ok_or_else(|| Error::Io(format!("stream chunk {i} missing")))?;
-            if d.len() != len || hash_chunk(&d) != h {
-                return Err(Error::Io(format!("stream chunk {i} is corrupt")));
-            }
-            d
+                .ok_or_else(|| Error::Io(format!("stream chunk {i} missing")))?
         };
         self.chunk = Some((i, data));
         Ok(())

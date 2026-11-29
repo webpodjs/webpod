@@ -37,7 +37,15 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
 { type: "delete-snapshot", name }        // -> { type: "snapshot-deleted", name, deleted }
 { type: "export-snapshot", name }        // -> { type: "exported", name, file: Blob } (one tar; a File with OPFS)
 { type: "import-snapshot", file, name? } // -> { type: "imported", info }
-// info = { name, created (ms), volumes: { data, workspace? } (manifest ids), meta: { image, ... } }
+{ type: "snapshot-memory", name, memory, ramOffset, ramSize, deviceState, meta }
+                                         // -> { type: "snapshot-memory", info }: guest stopped; RAM read
+                                         //    from the engine memory + device state + data + workspace
+{ type: "memory-snapshot-check", name, meta } // -> { ok, mismatches[] } against the binding keys
+{ type: "restore-memory", name, memory, ramOffset, ramSize, meta, fresh?, force? }
+                                         // -> { type: "memory-restored", bytes, deviceState } (fills RAM;
+                                         //    data/workspace come from init.restore = name)
+// info = { name, created (ms), volumes: { data, workspace?, ram?, devstate? } (manifest ids),
+//          meta: { image, kind?, engine, machine, cpus, ram, devices, kernel, cmdline, ... } }
 { type: "stop" }
 // worker -> host
 { type: "volumes", devices: [{ serial, sizeBytes, readOnly }, ..., { class: "9p", id, msize }],

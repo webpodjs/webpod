@@ -1,4 +1,4 @@
-use super::store::{BlobStore, chunk_key};
+use super::store::{BlobStore, get_chunk, put_chunk};
 use crate::device::{BlockDevice, Geometry};
 use crate::error::{Error, Result};
 use crate::image::{Manifest, ZERO_HASH, hash_chunk};
@@ -149,8 +149,8 @@ pub async fn snapshot_volume<D: BlockDevice, S: BlobStore>(
         let lba = i as u64 * u64::from(chunk_size) / bs;
         dev.read(lba, &mut buf[..len]).await?;
         let h = hash_chunk(&buf[..len]);
-        if h != ZERO_HASH && !store.contains(&chunk_key(&h)).await? {
-            store.put(&chunk_key(&h), &buf[..len]).await?;
+        if h != ZERO_HASH {
+            put_chunk(store, &h, &buf[..len]).await?;
         }
         m.set(i, h);
     }
@@ -185,13 +185,9 @@ pub async fn restore_volume<D: BlockDevice, S: BlobStore>(
             dev.write(lba, &vec![0u8; len]).await?;
             continue;
         }
-        let data = store
-            .get(&chunk_key(&h))
+        let data = get_chunk(store, &h, len)
             .await?
             .ok_or_else(|| Error::Io(format!("snapshot chunk {i} missing")))?;
-        if data.len() != len || hash_chunk(&data) != h {
-            return Err(Error::Io(format!("snapshot chunk {i} is corrupt")));
-        }
         dev.write(lba, &data).await?;
     }
     dev.flush().await

@@ -21,8 +21,9 @@ use crate::device::BlockDevice;
 use crate::image::LazyImage;
 use crate::p9::P9Server;
 use crate::snapshot::{
-    ChunkSink, ChunkSource, Manifest, SnapshotInfo, Snapshots, Tracked, export_snapshot,
-    import_snapshot, restore_volume, snapshot_volume,
+    ChunkSink, ChunkSource, Manifest, RamSink, RamSource, SnapshotInfo, Snapshots, Tracked,
+    check_binding, export_snapshot, import_snapshot, restore_ram, restore_volume, snapshot_ram,
+    snapshot_volume,
 };
 use crate::workspace::Workspace;
 
@@ -966,6 +967,116 @@ impl SnapshotStore {
                 .await
                 .map_err(err_js)?;
             Ok(info_js(&info))
+        })
+    }
+}
+
+/// Guest RAM as a JS view (`new Uint8Array(engineMemory, ramOffset, ramSize)`, shared memory).
+struct JsRam(Uint8Array);
+
+impl RamSource for JsRam {
+    fn read(&mut self, offset: u64, buf: &mut [u8]) -> crate::Result<()> {
+        let end = offset + buf.len() as u64;
+        if end > u64::from(self.0.length()) {
+            return Err(crate::Error::Io("RAM read out of range".into()));
+        }
+        self.0.subarray(offset as u32, end as u32).copy_to(buf);
+        Ok(())
+    }
+}
+
+impl RamSink for JsRam {
+    fn write(&mut self, offset: u64, data: &[u8]) -> crate::Result<()> {
+        let end = offset + data.len() as u64;
+        if end > u64::from(self.0.length()) {
+            return Err(crate::Error::Io("RAM write out of range".into()));
+        }
+        self.0.subarray(offset as u32, end as u32).copy_from(data);
+        Ok(())
+    }
+    fn zero(&mut self, offset: u64, len: u64) -> crate::Result<()> {
+        self.0.fill(0, offset as u32, (offset + len) as u32);
+        Ok(())
+    }
+}
+
+#[wasm_bindgen]
+impl SnapshotStore {
+    /// Stores guest RAM (`ram`: a view of the engine's memory) and resolves to its manifest.
+    /// Call with the guest stopped.
+    #[wasm_bindgen(js_name = snapshotRam)]
+    pub fn snapshot_ram_js(&self, ram: Uint8Array) -> Promise {
+        with_snaps!(self, |s| async {
+            let size = u64::from(ram.length()) / 4096 * 4096;
+            let m = snapshot_ram(&mut JsRam(ram), size, s.store(), SNAPSHOT_CHUNK, None)
+                .await
+                .map_err(err_js)?;
+            Ok(Uint8Array::from(m.encode().as_slice()).into())
+        })
+    }
+
+    /// Writes a RAM snapshot (manifest bytes) into `ram`; `fresh`: the RAM is all zeros (a
+    /// just-started engine), zero chunks are skipped. Resolves to the bytes written.
+    #[wasm_bindgen(js_name = restoreRam)]
+    pub fn restore_ram_js(&self, manifest: Vec<u8>, ram: Uint8Array, fresh: bool) -> Promise {
+        with_snaps!(self, |s| async {
+            let m = Manifest::decode(&manifest).map_err(err_js)?;
+            if m.image_size() > u64::from(ram.length()) {
+                return Err(JsValue::from_str(
+                    "snapshot RAM is larger than the guest RAM",
+                ));
+            }
+            let n = restore_ram(&m, s.store(), &mut JsRam(ram), fresh)
+                .await
+                .map_err(err_js)?;
+            Ok(JsValue::from(n as f64))
+        })
+    }
+
+    /// Stores an opaque byte string (the engine's device state) as a volume; resolves to its
+    /// manifest.
+    #[wasm_bindgen(js_name = snapshotBytes)]
+    pub fn snapshot_bytes(&self, data: Vec<u8>) -> Promise {
+        with_snaps!(self, |s| async {
+            let mut sink = ChunkSink::new(s.store(), SNAPSHOT_CHUNK);
+            sink.write(&(data.len() as u64).to_le_bytes())
+                .await
+                .map_err(err_js)?;
+            sink.write(&data).await.map_err(err_js)?;
+            let m = sink.finish().await.map_err(err_js)?;
+            Ok(Uint8Array::from(m.encode().as_slice()).into())
+        })
+    }
+
+    /// Reads back bytes stored with `snapshotBytes`.
+    #[wasm_bindgen(js_name = readBytes)]
+    pub fn read_bytes(&self, manifest: Vec<u8>) -> Promise {
+        with_snaps!(self, |s| async {
+            let m = Manifest::decode(&manifest).map_err(err_js)?;
+            let mut src = ChunkSource::new(s.store(), m);
+            let len = src.read_u64().await.map_err(err_js)? as usize;
+            let mut data = vec![0u8; len];
+            src.read_exact(&mut data).await.map_err(err_js)?;
+            Ok(Uint8Array::from(data.as_slice()).into())
+        })
+    }
+
+    /// Mismatching binding keys between snapshot `name` and the machine described by
+    /// `current` (`{engine, machine, cpus, ram, devices, kernel, cmdline, image}`); empty means
+    /// the snapshot can resume on it.
+    #[wasm_bindgen(js_name = checkBinding)]
+    pub fn check_binding_js(&self, name: String, current: JsValue) -> Promise {
+        with_snaps!(self, |s| async {
+            let info = s
+                .get(&name)
+                .await
+                .map_err(err_js)?
+                .ok_or_else(|| JsValue::from_str(&format!("no snapshot {name:?}")))?;
+            let out = Array::new();
+            for m in check_binding(&info.meta, &string_map(&current)?) {
+                out.push(&m.into());
+            }
+            Ok(out.into())
         })
     }
 }

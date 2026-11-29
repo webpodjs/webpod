@@ -1,0 +1,209 @@
+//! Guest RAM snapshots (route (c) of docs/design/snapshot.md): the host reads guest RAM from
+//! the engine's memory in fixed-size chunks and writes it back before `migrate-incoming`.
+
+use std::collections::BTreeMap;
+
+use super::store::{BlobStore, get_chunk};
+use super::{DirtyMap, snapshot_volume};
+use crate::device::{BlockDevice, Geometry};
+use crate::error::{Error, Result};
+use crate::image::{Manifest, ZERO_HASH};
+
+/// Read access to guest RAM (a view of the engine's SharedArrayBuffer in the browser).
+pub trait RamSource {
+    fn read(&mut self, offset: u64, buf: &mut [u8]) -> Result<()>;
+}
+
+/// Write access to guest RAM.
+pub trait RamSink {
+    fn write(&mut self, offset: u64, data: &[u8]) -> Result<()>;
+    fn zero(&mut self, offset: u64, len: u64) -> Result<()>;
+}
+
+impl RamSource for Vec<u8> {
+    fn read(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        let o = offset as usize;
+        buf.copy_from_slice(
+            self.get(o..o + buf.len())
+                .ok_or_else(|| Error::Io("RAM read out of range".into()))?,
+        );
+        Ok(())
+    }
+}
+
+impl RamSink for Vec<u8> {
+    fn write(&mut self, offset: u64, data: &[u8]) -> Result<()> {
+        let o = offset as usize;
+        self.get_mut(o..o + data.len())
+            .ok_or_else(|| Error::Io("RAM write out of range".into()))?
+            .copy_from_slice(data);
+        Ok(())
+    }
+    fn zero(&mut self, offset: u64, len: u64) -> Result<()> {
+        let o = offset as usize;
+        self.get_mut(o..o + len as usize)
+            .ok_or_else(|| Error::Io("RAM write out of range".into()))?
+            .fill(0);
+        Ok(())
+    }
+}
+
+/// Read-only block device over a RAM source (4 KiB blocks), so RAM reuses volume snapshots.
+struct RamDevice<'a, R> {
+    ram: &'a mut R,
+    size: u64,
+}
+
+impl<R: RamSource> BlockDevice for RamDevice<'_, R> {
+    fn geometry(&self) -> Geometry {
+        Geometry {
+            block_size: 4096,
+            num_blocks: self.size / 4096,
+            read_only: true,
+        }
+    }
+    async fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<()> {
+        self.geometry().check(lba, buf.len())?;
+        self.ram.read(lba * 4096, buf)
+    }
+    async fn write(&mut self, _: u64, _: &[u8]) -> Result<()> {
+        Err(Error::ReadOnly)
+    }
+    async fn flush(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Snapshots `size` bytes of guest RAM (a multiple of 4 KiB) into `store`. Zero chunks cost
+/// nothing; with `base` (a previous RAM snapshot and the chunks changed since) clean chunks are
+/// not reread.
+pub async fn snapshot_ram<R: RamSource, S: BlobStore>(
+    ram: &mut R,
+    size: u64,
+    store: &mut S,
+    chunk_size: u32,
+    base: Option<(&Manifest, &DirtyMap)>,
+) -> Result<Manifest> {
+    if size % 4096 != 0 {
+        return Err(Error::Misaligned {
+            len: size as usize,
+            block_size: 4096,
+        });
+    }
+    snapshot_volume(&mut RamDevice { ram, size }, store, chunk_size, base).await
+}
+
+/// Writes a RAM snapshot back. `fresh`: the RAM is known to be all zeros (a just-started
+/// engine), so zero chunks are skipped. Returns the bytes written.
+pub async fn restore_ram<W: RamSink, S: BlobStore>(
+    m: &Manifest,
+    store: &mut S,
+    ram: &mut W,
+    fresh: bool,
+) -> Result<u64> {
+    let cs = u64::from(m.chunk_size());
+    let mut written = 0;
+    for i in 0..m.chunk_count() {
+        let h = *m.hash(i);
+        let len = m.chunk_len(i);
+        let off = i as u64 * cs;
+        if h == ZERO_HASH {
+            if !fresh {
+                ram.zero(off, len as u64)?;
+            }
+            continue;
+        }
+        let data = get_chunk(store, &h, len)
+            .await?
+            .ok_or_else(|| Error::Io(format!("RAM chunk {i} missing")))?;
+        ram.write(off, &data)?;
+        written += len as u64;
+    }
+    Ok(written)
+}
+
+/// The metadata keys a memory snapshot is bound to (docs/design/snapshot.md, section 2).
+pub const BINDING_KEYS: &[&str] = &[
+    "engine", "machine", "cpus", "ram", "devices", "kernel", "cmdline", "image",
+];
+
+/// Compares a snapshot's binding metadata with the machine about to resume it. Returns the
+/// mismatching keys (`key: snapshot != current`); empty means compatible. A key the snapshot
+/// lacks is a mismatch: an incomplete header never resumes.
+pub fn check_binding(
+    snapshot: &BTreeMap<String, String>,
+    current: &BTreeMap<String, String>,
+) -> Vec<String> {
+    BINDING_KEYS
+        .iter()
+        .filter_map(|k| {
+            let (a, b) = (snapshot.get(*k), current.get(*k));
+            (a.is_none() || a != b).then(|| {
+                format!(
+                    "{k}: {} != {}",
+                    a.map_or("(missing)", String::as_str),
+                    b.map_or("(missing)", String::as_str)
+                )
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::store::MemoryBlobStore;
+    use super::*;
+    use crate::testutil::block_on;
+
+    #[test]
+    fn ram_roundtrip_skips_zero_and_compresses() {
+        let size = 4 << 20;
+        let mut ram = vec![0u8; size];
+        // Some text-like (compressible) pages and some random ones.
+        for (i, b) in ram[..256 * 1024].iter_mut().enumerate() {
+            *b = b"kernel data structures "[i % 23];
+        }
+        let mut x: u32 = 7;
+        for b in ram[1 << 20..(1 << 20) + 65536].iter_mut() {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *b = x as u8;
+        }
+        let mut store = MemoryBlobStore::default();
+        let m = block_on(snapshot_ram(&mut ram, size as u64, &mut store, 65536, None)).unwrap();
+        let chunks: Vec<_> = store
+            .blobs
+            .iter()
+            .filter(|(k, _)| k.starts_with("chunks/"))
+            .collect();
+        assert_eq!(
+            chunks.len(),
+            5,
+            "4 distinct text chunks dedup to 1, plus 1 random... "
+        );
+        let stored: usize = chunks.iter().map(|(_, v)| v.len()).sum();
+        assert!(stored < 65536 * 2, "text compressed, random kept: {stored}");
+        let mut fresh = vec![0u8; size];
+        let n = block_on(restore_ram(&m, &mut store, &mut fresh, true)).unwrap();
+        assert_eq!(fresh, ram);
+        assert_eq!(n, 5 * 65536);
+        let mut dirty = vec![9u8; size];
+        block_on(restore_ram(&m, &mut store, &mut dirty, false)).unwrap();
+        assert_eq!(dirty, ram);
+    }
+
+    #[test]
+    fn binding_mismatches_are_reported() {
+        let mut a: BTreeMap<String, String> = BINDING_KEYS
+            .iter()
+            .map(|k| (k.to_string(), "x".to_string()))
+            .collect();
+        let b = a.clone();
+        assert!(check_binding(&a, &b).is_empty());
+        a.insert("ram".into(), "512M".into());
+        a.remove("kernel");
+        let m = check_binding(&a, &b);
+        assert_eq!(m, ["ram: 512M != x", "kernel: (missing) != x"]);
+    }
+}
