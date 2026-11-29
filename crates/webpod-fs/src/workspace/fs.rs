@@ -684,6 +684,13 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         Ok(attr)
     }
 
+    /// One `(directory, name)` link of `ino` (the most recent), for path-less operations
+    /// such as 9P `Tremove`. `None` for the root and unlinked inodes.
+    pub fn primary_link(&self, ino: Ino) -> Option<(Ino, Vec<u8>)> {
+        let n = self.nodes.get(&ino)?;
+        (ino != ROOT_INO && n.attr.nlink > 0).then(|| (n.parent, n.name.clone()))
+    }
+
     fn primary_path(&self, ino: Ino) -> Vec<u8> {
         if ino == ROOT_INO {
             return self.opts.mount_point.clone();
