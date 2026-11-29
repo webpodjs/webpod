@@ -38,6 +38,26 @@ index c748cae..57094bb 100644
  config_host_data.set('CONFIG_X11', x11.found())
  config_host_data.set('CONFIG_DBUS_DISPLAY', dbus_display)
  config_host_data.set('CONFIG_CFI', get_option('cfi'))
+diff --git a/migration/ram.c b/migration/ram.c
+index 8c7886a..5fe9fe0 100644
+--- a/migration/ram.c
++++ b/migration/ram.c
+@@ -200,9 +200,15 @@ static bool postcopy_preempt_active(void)
+ 
+ bool migrate_ram_is_ignored(RAMBlock *block)
+ {
++#ifdef CONFIG_WEBPOD_CHARDEV
++    /* webpod: the host reads and writes shared anonymous RAM in place (system/webpod-ram.c). */
++    return !qemu_ram_is_migratable(block) ||
++           (migrate_ignore_shared() && qemu_ram_is_shared(block));
++#else
+     return !qemu_ram_is_migratable(block) ||
+            (migrate_ignore_shared() && qemu_ram_is_shared(block)
+                                     && qemu_ram_is_named_file(block));
++#endif
+ }
+ 
+ #undef RAMBLOCK_FOREACH
 diff --git a/net/clients.h b/net/clients.h
 index be53794..d5dd507 100644
 --- a/net/clients.h
@@ -147,3 +167,18 @@ index 8095b68..faa07bc 100644
  
  ##
  # @RxState:
+diff --git a/system/meson.build b/system/meson.build
+index 3a64dd8..750c30a 100644
+--- a/system/meson.build
++++ b/system/meson.build
+@@ -27,6 +27,10 @@ system_ss.add(files(
+   'vl.c',
+ ), sdl, libpmem, libdaxctl)
+ 
++if cc.get_define('__EMSCRIPTEN__') != ''
++  system_ss.add(files('webpod-ram.c'))
++endif
++
+ if have_tpm
+   system_ss.add(files('tpm.c'))
+ endif
