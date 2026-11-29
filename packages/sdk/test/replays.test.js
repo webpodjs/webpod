@@ -135,3 +135,20 @@ test("replays without progress are given up; progress keeps a backlog pending", 
   assert.equal(cleared, true, "no progress for the timeout");
   assert.equal(r.size, 0);
 });
+
+test("replayed(seq): the agent confirmed the batches up to seq, no guest event needed", async () => {
+  const { r } = clock();
+  r.record([page("create", "/w/a"), page("create", "/w/b")], true);
+  const upTo = r.seq;
+  r.record([page("create", "/w/c")], true);
+  let settled = false;
+  r.settle().then(() => (settled = true));
+  r.replayed(upTo);
+  assert.equal(r.size, 1, "c is in a later batch");
+  await tick();
+  assert.equal(settled, false);
+  r.replayed(r.seq);
+  await tick();
+  assert.equal(settled, true);
+  assert.equal(r.size, 0);
+});

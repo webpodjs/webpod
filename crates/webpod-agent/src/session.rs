@@ -144,7 +144,7 @@ fn write_loop<W: Write>(mut writer: W, rx: Receiver<Outgoing>) {
 }
 
 /// Words after the version in Hello's agent string name optional behaviour (docs/agent-protocol.md).
-const FEATURES: &str = "ca-gate";
+const FEATURES: &str = "ca-gate fs-replay";
 
 fn hello() -> GuestMsg {
     GuestMsg::Hello {
@@ -298,7 +298,8 @@ fn handle(msg: HostMsg, procs: &Procs, watches: &Watches, out: &Out) {
         } => reply(out, req, move || {
             ops::mount(&source, &target, &fstype, &options)
         }),
-        HostMsg::FsNotify { changes } => fs::replay_later(changes),
+        HostMsg::FsNotify { changes } => fs::replay_later(changes, None),
+        HostMsg::FsReplay { req, changes } => fs::replay_later(changes, Some((out.clone(), req))),
         HostMsg::InstallCa { req, pem } => {
             let out = out.clone();
             let pending = CaPending::start();

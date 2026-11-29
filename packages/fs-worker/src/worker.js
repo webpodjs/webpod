@@ -67,7 +67,7 @@ function relativePath(p) {
 function flushEvents() {
   if (!workspace) return;
   const events = replays.record(workspace.takeEvents().filter((e) => !isHidden(e.path)), guestMounted);
-  if (events.length) for (const b of broadcasts) b(events);
+  if (events.length) for (const b of broadcasts) b(events, replays.seq);
 }
 
 /** Resolves once the replays of the page changes made so far are done (or given up). */
@@ -281,7 +281,7 @@ self.onmessage = async ({ data: m }) => {
         return onAttach(m);
       case "fs-port":
         if (!workspace) throw new Error("fs-port: workspace disabled in init");
-        broadcasts.push(serveWorkspace(workspace, m.port, { settle, clear: clearOf, pending: (p) => replays.pendingType(p), hidden: isHidden }));
+        broadcasts.push(serveWorkspace(workspace, m.port, { settle, clear: clearOf, pending: (p) => replays.pendingType(p), hidden: isHidden, replayed: (seq) => replays.replayed(seq) }));
         return;
       case "stats":
         return post({ type: "stats", root: await volumes?.rootStats() });

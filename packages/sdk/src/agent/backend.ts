@@ -73,9 +73,11 @@ export interface AgentBackend extends PodBackend {
   readonly caSettled: Promise<string[]> | null;
   /**
    * Tells the guest about changes made outside it (e.g. the page writing the shared workspace) so
-   * inotify watchers in the guest fire. Fire and forget.
+   * inotify watchers in the guest fire. Resolves to true once the agent has replayed them (agents
+   * with `fs-replay`; nothing to replay while nothing in the guest watches), to false once sent
+   * to an older agent.
    */
-  notifyChanges(changes: FsEvent[]): Promise<void>;
+  notifyChanges(changes: FsEvent[]): Promise<boolean>;
   /** sync + FIFREEZE of each mount point; the agent thaws by itself after `timeoutMs`. */
   freeze(paths: string[], timeoutMs?: number): Promise<void>;
   thaw(): Promise<void>;
@@ -419,6 +421,7 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
   }
 
   const EVENT_KINDS = { create: 1, modify: 2, delete: 3, overflow: 4 } as const;
+  const replayAcks = /(^|\s)fs-replay(\s|$)/.test(agent);
   // Freeze/Thaw/Reseed/Mount answer quickly; an agent that does not know the message never does.
   const op = (build: (req: number) => HostMsg, timeoutMs = 30000): Promise<void> => {
     const req = nextReq++;
@@ -444,8 +447,12 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
     reseed: (unixMs = Date.now(), entropy = crypto.getRandomValues(new Uint8Array(64))) =>
       op((req) => ({ type: "reseed", req, unixMs, entropy })),
     mount: (source, target, fstype, options = "") => op((req) => ({ type: "mount", req, source, target, fstype, options })),
-    notifyChanges: (changes) =>
-      send({ type: "fsNotify", changes: changes.map((c) => ({ kind: EVENT_KINDS[c.type], path: c.path })) }),
+    notifyChanges: (changes) => {
+      const msgs = changes.map((c) => ({ kind: EVENT_KINDS[c.type], path: c.path }));
+      if (!replayAcks) return send({ type: "fsNotify", changes: msgs }).then(() => false);
+      // Answered once its batch is replayed: behind a backlog of earlier ones, so no 30 s limit.
+      return op((req) => ({ type: "fsReplay", req, changes: msgs }), 600000).then(() => true);
+    },
     fs: createFsRouter(agentFs, options.mounts),
     spawn(req: BackendSpawnRequest): BackendProcess {
       const id = nextId++;

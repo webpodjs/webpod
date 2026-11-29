@@ -1,8 +1,8 @@
 // PodFs RPC served on a MessagePort (the page side is createWorkspaceFs in @webpod/sdk).
 //
-// page -> worker: { id, op, args: [...], settle? } | { id, op: "settle" }
+// page -> worker: { id, op, args: [...], settle? } | { id, op: "settle" } | { op: "replayed", args: [seq] }
 // worker -> page: { id, ok: true, value } | { id, ok: false, error: { code, errno, message } }
-//                 { type: "events", events: [{ origin: "page" | "guest", type, path }] }
+//                 { type: "events", events: [{ origin: "page" | "guest", type, path, dir? }], seq }
 //
 // ops map 1:1 onto WorkspaceFs methods: readFile(path), readAt(path, offset, len),
 // write(path, offset, data, create, truncate, mode), readdir(path), mkdir(path, recursive, mode),
@@ -30,12 +30,18 @@ const paths = (op, args) => (op === "rename" ? [args[0], args[1]] : op === "syml
  * the page changes so far; `clear(paths, read)` (when it returns a promise) once nothing on those
  * paths is being replayed; `pending(path)`: "create" or "delete" while that replay is pending;
  * `hidden(path)`: left out of directory listings (the workspace's local paths, which the guest
- * keeps on its data disk). Returns a function that broadcasts change events.
+ * keeps on its data disk); `replayed(seq)`: the page says the guest has replayed the events
+ * broadcast up to `seq` (`{ op: "replayed", args: [seq] }`, no answer). Returns a function that
+ * broadcasts change events (and the seq they reach).
  */
-export function serveWorkspace(ws, port, { settle = async () => {}, clear = () => undefined, pending = () => undefined, hidden = () => false } = {}) {
+export function serveWorkspace(ws, port, { settle = async () => {}, clear = () => undefined, pending = () => undefined, hidden = () => false, replayed = () => {} } = {}) {
   const running = new Set();
   const serve = async (data) => {
     const { id, op, args } = data ?? {};
+    if (op === "replayed") {
+      if (Number.isInteger(args?.[0])) replayed(args[0]);
+      return;
+    }
     if (op === "settle") {
       await Promise.allSettled([...running]);
       await settle();
@@ -66,7 +72,7 @@ export function serveWorkspace(ws, port, { settle = async () => {}, clear = () =
     void run.finally(() => running.delete(run));
   };
   port.start?.();
-  return (events) => port.postMessage({ type: "events", events });
+  return (events, seq) => port.postMessage({ type: "events", events, seq });
 }
 
 /** `entries` of `dir` as the page sees them: without local paths, and replays in progress. */

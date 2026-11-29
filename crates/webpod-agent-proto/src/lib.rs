@@ -235,6 +235,13 @@ pub enum HostMsg {
     FsNotify {
         changes: Vec<FsEvent>,
     },
+    /// FsNotify answered with Result once replayed, in order with the other FsReplay and FsNotify
+    /// batches; skipped (still answered) while nothing in the guest watches that file system with
+    /// inotify. Agents with the `fs-replay` feature.
+    FsReplay {
+        req: u32,
+        changes: Vec<FsEvent>,
+    },
     /// sync, then FIFREEZE each mount point; thawed automatically after `timeout_ms`.
     Freeze {
         req: u32,
@@ -317,7 +324,7 @@ pub enum GuestMsg {
         req: u32,
         warnings: Vec<String>,
     },
-    /// Outcome of Freeze / Thaw / Reseed / Mount: errno 0 = success.
+    /// Outcome of Freeze / Thaw / Reseed / Mount / FsReplay: errno 0 = success.
     Result {
         req: u32,
         errno: i32,
@@ -513,6 +520,7 @@ mod tag {
     pub const H_RESEED: u8 = 0x0d;
     pub const H_MOUNT: u8 = 0x0e;
     pub const H_RESUME: u8 = 0x0f;
+    pub const H_FS_REPLAY: u8 = 0x10;
 
     pub const G_HELLO: u8 = 0x81;
     pub const G_SPAWNED: u8 = 0x82;
@@ -587,6 +595,10 @@ impl Message for HostMsg {
             }
             HostMsg::FsNotify { changes } => {
                 w.u8(tag::H_FS_NOTIFY);
+                encode_events(&mut w, changes);
+            }
+            HostMsg::FsReplay { req, changes } => {
+                w.u8(tag::H_FS_REPLAY).u32(*req);
                 encode_events(&mut w, changes);
             }
             HostMsg::Freeze {
@@ -681,6 +693,10 @@ impl Message for HostMsg {
                 pem: r.str()?,
             },
             tag::H_FS_NOTIFY => HostMsg::FsNotify {
+                changes: decode_events(&mut r)?,
+            },
+            tag::H_FS_REPLAY => HostMsg::FsReplay {
+                req: r.u32()?,
                 changes: decode_events(&mut r)?,
             },
             tag::H_FREEZE => HostMsg::Freeze {
@@ -1267,6 +1283,13 @@ mod tests {
                         path: "/workspace/b".into(),
                     },
                 ],
+            },
+            HostMsg::FsReplay {
+                req: 24,
+                changes: vec![FsEvent {
+                    kind: FsEventKind::Create,
+                    path: "/workspace/c".into(),
+                }],
             },
         ]
     }

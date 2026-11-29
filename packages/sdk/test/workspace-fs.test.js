@@ -97,6 +97,23 @@ test("events: page changes go to onPageChanges, watchers filter by path", async 
   }
 });
 
+test("a replay the consumer confirms is reported back with the batch's seq", async () => {
+  const told = [];
+  let confirm = true;
+  const { broadcast, close } = setup({ onPageChanges: () => Promise.resolve(confirm) }, undefined, undefined, { replayed: (seq) => told.push(seq) });
+  try {
+    broadcast([{ origin: "page", type: "create", path: "/workspace/a" }], 7);
+    broadcast([{ origin: "guest", type: "create", path: "/workspace/g" }], 8); // nothing to replay
+    await new Promise((r) => setTimeout(r, 20));
+    confirm = false; // an older agent: sent, not confirmed
+    broadcast([{ origin: "page", type: "create", path: "/workspace/b" }], 9);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(told, [7]);
+  } finally {
+    close();
+  }
+});
+
 test("with a replay consumer, changes resolve at once and settle() waits for their replay", async () => {
   let release;
   let settles = 0;

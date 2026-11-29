@@ -40,6 +40,22 @@ export class Replays {
     return this.#pending.size;
   }
 
+  /** The last page change taken (the `seq` of the events broadcast so far). */
+  get seq() {
+    return this.#seq;
+  }
+
+  /**
+   * The guest has replayed the page changes up to `seq` (the agent answered their FsReplay; it
+   * skips them while nothing watches): no guest event needed.
+   */
+  replayed(seq) {
+    const now = this.now();
+    for (const [path, p] of this.#pending) if (p.seq <= seq) this.#pending.delete(path);
+    this.#progress = now;
+    this.#update(now);
+  }
+
   /**
    * Takes workspace events (`takeEvents()`): page creates and deletes become pending when
    * `replayed` (the guest has the share mounted), the guest's events complete them. Returns the

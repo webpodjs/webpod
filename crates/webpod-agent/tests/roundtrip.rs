@@ -786,6 +786,30 @@ fn fs_notify_replays_external_changes_for_inotify() {
     let later = format!("{newdir}/later");
     std::fs::write(&later, b"").unwrap();
     wait_for(&[change(FsEventKind::Create, &later)], &mut host);
+    // FsReplay: the same, answered once done (replayed: the watch above is a mark on this device).
+    let replayed = format!("{root}/replayed");
+    std::fs::write(&replayed, b"r").unwrap();
+    host.send(HostMsg::FsReplay {
+        req: 77,
+        changes: vec![change(FsEventKind::Create, &replayed)],
+    });
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    let mut answered = false;
+    while !(answered && seen.contains(&change(FsEventKind::Create, &replayed))) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no FsReplay answer or event, saw {seen:?}"
+        );
+        match host.recv() {
+            GuestMsg::FsEvents { events, .. } => seen.extend(events),
+            GuestMsg::Result { req: 77, errno, .. } => {
+                assert_eq!(errno, 0);
+                answered = true;
+            }
+            m => panic!("unexpected {m:?}"),
+        }
+    }
+    std::fs::remove_file(&replayed).unwrap();
     // Replays leave content and timestamps alone and no temp files behind.
     let after = std::fs::metadata(&a).unwrap();
     assert_eq!(

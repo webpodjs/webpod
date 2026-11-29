@@ -1,6 +1,6 @@
 //! File system operations and inotify watches on behalf of the host.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions};
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -358,20 +358,122 @@ fn push(batch: &mut Vec<FsEvent>, kind: FsEventKind, path: &Path) {
     }
 }
 
+/// A replay to acknowledge (FsReplay): answered with GuestMsg::Result once done.
+pub type Ack = (Out, u32);
+
 /// Queues changes for [`replay`] on one thread, in order: replays of related paths (a directory
-/// and a file in it, a create and a later delete of one path) must neither overlap nor swap.
-pub fn replay_later(changes: Vec<FsEvent>) {
-    static QUEUE: OnceLock<Mutex<mpsc::Sender<Vec<FsEvent>>>> = OnceLock::new();
+/// and a file in it, a create and a later delete of one path) must neither overlap nor swap. With
+/// `ack` (FsReplay), the batch is skipped while nothing watches its file system with inotify (a
+/// watcher that starts later reads the tree as it is), and answered either way.
+pub fn replay_later(changes: Vec<FsEvent>, ack: Option<Ack>) {
+    type Batch = (Vec<FsEvent>, Option<Ack>);
+    static QUEUE: OnceLock<Mutex<mpsc::Sender<Batch>>> = OnceLock::new();
     let queue = QUEUE.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<Vec<FsEvent>>();
+        let (tx, rx) = mpsc::channel::<Batch>();
         thread::spawn(move || {
-            for changes in rx {
-                replay(&changes);
+            let mut marks = InotifyMarks::default();
+            for (changes, ack) in rx {
+                if ack.is_none() || marks.watched(&changes) {
+                    replay(&changes);
+                }
+                if let Some((out, req)) = ack {
+                    out.send(GuestMsg::Result {
+                        req,
+                        errno: 0,
+                        message: String::new(),
+                    })
+                    .ok();
+                }
             }
         });
         Mutex::new(tx)
     });
-    let _ = queue.lock().map(|tx| tx.send(changes));
+    let _ = queue.lock().map(|tx| tx.send((changes, ack)));
+}
+
+/// The file systems with inotify marks in the guest (any process), read from `/proc/*/fdinfo` at
+/// most every 200 ms.
+#[derive(Default)]
+struct InotifyMarks {
+    devices: HashSet<u64>,
+    read: Option<Instant>,
+    /// The device of the last batch's directory (a stat on 9P costs ~10 ms under TCG).
+    dir: Option<(PathBuf, u64, Instant)>,
+}
+
+impl InotifyMarks {
+    /// Something watches the file system of `changes` (or it cannot tell).
+    fn watched(&mut self, changes: &[FsEvent]) -> bool {
+        let Some(dir) = changes.first().and_then(|c| Path::new(&c.path).parent()) else {
+            return true;
+        };
+        let dev = match &self.dir {
+            Some((d, dev, at)) if d == dir && at.elapsed() < Duration::from_secs(2) => *dev,
+            _ => {
+                let Some(dev) = device_of(dir) else {
+                    return true;
+                };
+                self.dir = Some((dir.to_path_buf(), dev, Instant::now()));
+                dev
+            }
+        };
+        if self
+            .read
+            .is_none_or(|t| t.elapsed() > Duration::from_millis(200))
+        {
+            match inotify_devices() {
+                Ok(d) => self.devices = d,
+                Err(_) => return true,
+            }
+            self.read = Some(Instant::now());
+        }
+        self.devices.contains(&dev)
+    }
+}
+
+/// The kernel device number (as `/proc/*/fdinfo` shows it) of the file system holding `path`, or
+/// of its nearest existing ancestor.
+fn device_of(path: &Path) -> Option<u64> {
+    let dev = path
+        .ancestors()
+        .find_map(|p| fs::symlink_metadata(p).ok())?
+        .dev();
+    Some((u64::from(libc::major(dev)) << 20) | u64::from(libc::minor(dev)))
+}
+
+/// Devices with an inotify mark: `sdev:` of every `inotify` line of every inotify fd.
+fn inotify_devices() -> io::Result<HashSet<u64>> {
+    let mut devices = HashSet::new();
+    for proc in fs::read_dir("/proc")?.flatten() {
+        if !proc
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
+        {
+            continue;
+        }
+        let Ok(fds) = fs::read_dir(proc.path().join("fd")) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            if fs::read_link(fd.path()).ok().as_deref() != Some(Path::new("anon_inode:inotify")) {
+                continue;
+            }
+            let Ok(info) = fs::read_to_string(proc.path().join("fdinfo").join(fd.file_name()))
+            else {
+                continue;
+            };
+            for line in info.lines().filter(|l| l.starts_with("inotify ")) {
+                let sdev = line
+                    .split_whitespace()
+                    .find_map(|f| f.strip_prefix("sdev:"));
+                if let Some(d) = sdev.and_then(|v| u64::from_str_radix(v, 16).ok()) {
+                    devices.insert(d);
+                }
+            }
+        }
+    }
+    Ok(devices)
 }
 
 /// Replays changes made outside the guest so inotify watchers see them (workspace-fs.md §3).
@@ -633,6 +735,26 @@ mod tests {
         assert_eq!(fs::read(&p).unwrap(), b"new");
         // Exists already: nothing to replay.
         assert!(replay_delete(&p, || panic!("not created")).is_err());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn inotify_marks_are_found_by_device() {
+        let d = scratch("marks");
+        let dev = device_of(&d.join("not/yet/there")).expect("an ancestor exists");
+        assert_eq!(device_of(&d), Some(dev));
+        let fd = sys::inotify_init().unwrap();
+        sys::inotify_add_watch(fd.as_raw_fd(), &d, WATCH_MASK).unwrap();
+        assert!(inotify_devices().unwrap().contains(&dev), "our own mark");
+        let mut marks = InotifyMarks::default();
+        let change = FsEvent {
+            kind: FsEventKind::Create,
+            path: d.join("f").to_string_lossy().into_owned(),
+        };
+        assert!(marks.watched(&[change]));
+        // Nothing to tell a device from: replayed.
+        assert!(marks.watched(&[]));
+        drop(fd);
         fs::remove_dir_all(&d).unwrap();
     }
 

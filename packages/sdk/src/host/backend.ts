@@ -425,7 +425,7 @@ async function bootEngine(
     const { port1, port2 } = new MessageChannel();
     fsAttachment!.openPort(port2);
     workspaceFs = (options.createWorkspaceFs ?? createWorkspaceFs)(port1, {
-      onPageChanges: (events) => void agent?.notifyChanges(events).catch(() => {}),
+      onPageChanges: (events) => agent?.notifyChanges(events).catch(() => false),
     });
     mounts[workspace] = workspaceFs as PodFs;
   }

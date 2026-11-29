@@ -63,6 +63,7 @@ export type HostMsg =
   | { type: "fs"; req: number; op: FsOp }
   | { type: "installCa"; req: number; pem: string }
   | { type: "fsNotify"; changes: FsEventMsg[] }
+  | { type: "fsReplay"; req: number; changes: FsEventMsg[] }
   | { type: "freeze"; req: number; paths: string[]; timeoutMs: number }
   | { type: "thaw"; req: number }
   | { type: "resume" }
@@ -183,6 +184,10 @@ export function encodeHostMsg(msg: HostMsg): Uint8Array {
       break;
     case "fsNotify":
       w.u8(0x0a).u32(msg.changes.length);
+      for (const c of msg.changes) w.u8(c.kind).str(c.path);
+      break;
+    case "fsReplay":
+      w.u8(0x10).u32(msg.req).u32(msg.changes.length);
       for (const c of msg.changes) w.u8(c.kind).str(c.path);
       break;
     case "freeze":

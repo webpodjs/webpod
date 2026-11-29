@@ -258,7 +258,8 @@ test("notifyChanges makes guest watchers fire", { skip }, () =>
     await pod.fs.writeFile(`${root}/a`, "x");
     const seen = [];
     const watcher = await pod.fs.watch(root, (events) => seen.push(...events));
-    await backend.notifyChanges([{ type: "modify", path: `${root}/a` }, { type: "delete", path: `${root}/gone` }]);
+    // fs-replay: answered once replayed (the watcher above is an inotify mark there).
+    assert.equal(await backend.notifyChanges([{ type: "modify", path: `${root}/a` }, { type: "delete", path: `${root}/gone` }]), true);
     const deadline = Date.now() + 5000;
     const has = (type, path) => seen.some((e) => e.type === type && e.path === path);
     while (!(has("modify", `${root}/a`) && has("delete", `${root}/gone`)) && Date.now() < deadline) {

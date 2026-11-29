@@ -34,8 +34,10 @@ export interface WorkspaceFsOptions {
    * guest. The replay of a create hides the file for a moment: the FS Worker holds page ops on a
    * path being replayed, and `settle()` (which the SDK runs before starting a guest process)
    * resolves once the changes made so far are replayed, so a process started right after sees them.
+   * A promise resolving to true says the guest has replayed these events (and every earlier
+   * batch): the FS Worker then needs no guest event to know it.
    */
-  onPageChanges?: (events: FsEvent[]) => void;
+  onPageChanges?: (events: FsEvent[]) => void | Promise<boolean | undefined> | undefined;
 }
 
 /** Ops that change the workspace: `settle()` waits for their replay. */
@@ -69,7 +71,13 @@ export function createWorkspaceFs(port: MessagePort, options: WorkspaceFsOptions
     if (data?.type === "events") {
       const events = data.events as WireEvent[];
       const page = events.filter((e) => e.origin === "page").map(({ type, path }) => ({ type, path }));
-      if (page.length) options.onPageChanges?.(page);
+      const seq = data.seq as number | undefined;
+      const done = page.length ? options.onPageChanges?.(page) : undefined;
+      if (done && seq !== undefined) {
+        void done.then((replayed) => {
+          if (replayed && !closed) port.postMessage({ op: "replayed", args: [seq] });
+        });
+      }
       for (const w of watchers) {
         const mine = events.filter((e) => under(e.path, w.path, w.recursive)).map(({ type, path }) => ({ type, path }));
         if (mine.length) w.listener(mine);
