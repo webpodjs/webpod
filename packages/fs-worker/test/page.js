@@ -262,7 +262,7 @@ async function run() {
   else for (let i = 0; i < ramSize; i += 4096) if ((i >> 12) % 5 === 0) ram.fill((i >> 12) & 255, i, i + 2048);
   const expected = ram.slice();
   const deviceState = new Uint8Array(300 * 1024).map((_, i) => (i * 31) & 255);
-  const meta = { engine: "e2e-engine", machine: "pc", cpus: "1", ram: String(ramSize), devices: "d1", kernel: "k1", cmdline: "console=hvc0" };
+  const meta = { engine: "e2e-engine", machine: "pc", cpus: "1", ram: String(ramSize), devices: "d1", kernel: "k1", cmdline: "console=hvc0 quiet" }; // spaces: stored as "+"
   let t = performance.now();
   const ms = await wk.request({ type: "snapshot-memory", name: "m1", memory: engineMemory, ramOffset, ramSize, deviceState, meta }, (m) => m.type === "snapshot-memory" || m.type === "error");
   const saveMs = performance.now() - t;

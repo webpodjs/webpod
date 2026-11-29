@@ -68,26 +68,39 @@ Routes (a) and (b) below are kept as the record of the alternatives.
 
 A memory snapshot is only valid on exactly the same virtual machine. Its metadata records, and
 `memory-snapshot-check` / `restore-memory` compare against what the host is about to boot, these
-binding keys (`webpod_fs::snapshot::BINDING_KEYS`; values are printable ASCII without spaces).
-PodHost computes its side with the same rules:
+binding keys (`webpod_fs::snapshot::BINDING_KEYS`). **This section is the specification**: PodHost
+(`binding()` in `packages/sdk/src/host/backend.ts`) and `webpod-build snapshot`
+(`crates/webpod-build/src/binding.rs`) both implement it and are tested against the shared vectors
+in `docs/design/snapshot-binding-vectors.json` (inputs: engine manifest, the host's boot message,
+the engine's QEMU arguments for it; outputs: the layout and every value below).
+
+Inputs: `manifest` is `engine-manifest.json`, `boot` the boot message the host sends the engine
+(`docs/host-engine.md`: `memory`, `cpus`, `kernelCmdline`, `devices`), `args` the QEMU arguments
+the engine builds for it (`buildArgs(boot)` of the engine's `qemu-args.js`; the host can import
+that module, it has no side effects in a page).
 
 | key | value | why |
 |---|---|---|
-| `engine` | `<manifest.engine>@<manifest.build>` of `engine-manifest.json` (`qemu-wasm` when the manifest has no `engine`; until it has `build`: `sha256:` + the first 16 hex digits of the wasm module's sha256) | vmstate formats and the command line (`buildArgs`) change between builds |
-| `machine` | `pc,tcg,qemu64` | machine type, accelerator, CPU model |
-| `cpus` | vCPU count, decimal | |
-| `ram` | guest RAM in bytes, decimal | |
+| `engine` | `<manifest.engine or "qemu-wasm">@<build.commit>+<build.wasm>` (`manifest.build` = `{ commit, wasm }`, wasm = sha256 of the module); a string `build` is used as is; tools only, without `build`: `sha256:` + the first 16 hex digits of the wasm module's sha256 | vmstate formats and `qemu-args.js` change between builds |
+| `machine` | the `-machine` value of `args` (today `pc,memory-backend=webpod.ram`) | machine type, RAM backend |
+| `cpus` | `boot.cpus` (default 1), decimal | |
+| `ram` | guest RAM in bytes, decimal, from `boot.memory` as `qemu-args.js` reads it (`"512M"`, `"1G"`, or a number of MiB) | |
 | `devices` | sha256 (hex) of the device layout, below | virtio device state refers to the PCI layout |
-| `kernel` | `manifest.kernel`: sha256 (hex) of the kernel (`vmlinux`) followed by the initramfs (`initramfs.cpio`), written by the engine build; without it, of the engine's `-kernel` and `-initrd` files | the code in RAM |
-| `cmdline` | the full `-append` value (engine default + `kernelCmdline`), spaces replaced by `+` | |
-| `image` | root image manifest id | the guest page cache holds root disk blocks |
+| `kernel` | `<kernel.vmlinux>+<kernel.initramfs>` (`manifest.kernel`, sha256 hex of each); a string `kernel` is used as is; tools only, without it: the sha256 of the `-kernel` and `-initrd` files of `args`, joined by `+` | the code in RAM |
+| `cmdline` | the `-append` value of `args` (the engine's default command line, `kernelCmdline`, the 9p mounts), spaces replaced by `+` | |
+| `image` | root image manifest id (added by the FS Worker) | the guest page cache holds root disk blocks |
 
-The device layout is one line per device of the host's device table, in table order, joined by
-`\n` (no trailing newline): `console`; `agent name=<name>`;
+All values are printable ASCII without spaces, at most 256 bytes. The FS Worker normalizes what it
+is given the same way (any other character becomes `+`), both when it saves a snapshot and when it
+compares, so a caller passing a raw command line still matches.
+
+The device layout is one line per device of the host's device table (`boot.devices`), in table
+order, joined by `\n` (no trailing newline): `console`; `agent name=<name>`;
 `blk serial=<serial> ro=<0|1> bs=<blockSize, default 4096>`; `9p tag=<id>`;
-`net mac=<mac> mtu=<mtu, default 65520>`. QMP devices, sizes and ring capacities are left out
-(the root image is bound by `image`; the data disk only has to be at least as large as the
-snapshot's). The pod default (`console`, `agent`, `webpod-root`, `webpod-data`, `webpod-ws`):
+`net mac=<mac> mtu=<mtu, default 65520>`. QMP devices, slots, ids, sizes and ring capacities are
+left out (the root image is bound by `image`; the data disk only has to be at least as large as the
+snapshot's). PodHost's default table (console, agent, qmp, `webpod-root`, `webpod-data`, then the
+workspace share and the NIC when present) gives:
 
 ```
 console
@@ -95,6 +108,7 @@ agent name=org.webpod.agent
 blk serial=webpod-root ro=1 bs=4096
 blk serial=webpod-data ro=0 bs=4096
 9p tag=webpod-ws
+net mac=52:54:00:12:34:56 mtu=65520
 ```
 
 Any mismatch, or any failure while loading, falls back to a cold boot (and the SDK reports why).

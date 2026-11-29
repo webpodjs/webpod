@@ -858,6 +858,16 @@ fn info_js(i: &SnapshotInfo) -> JsValue {
     o.into()
 }
 
+/// A metadata value as the snapshot index stores it: printable ASCII, no spaces (each other
+/// character becomes `+`), at most 256 bytes. Applied to what is saved and to what it is
+/// compared with, so callers may pass e.g. a kernel command line as it is.
+fn meta_value(v: &str) -> String {
+    v.chars()
+        .map(|c| if c.is_ascii_graphic() { c } else { '+' })
+        .take(256)
+        .collect()
+}
+
 fn string_map(o: &JsValue) -> Result<std::collections::BTreeMap<String, String>, JsValue> {
     let mut m = std::collections::BTreeMap::new();
     if o.is_object() {
@@ -866,7 +876,7 @@ fn string_map(o: &JsValue) -> Result<std::collections::BTreeMap<String, String>,
             let v = Reflect::get(o, &k)?
                 .as_string()
                 .ok_or_else(|| JsValue::from_str("metadata values must be strings"))?;
-            m.insert(key, v);
+            m.insert(key, meta_value(&v));
         }
     }
     Ok(m)
@@ -1182,13 +1192,7 @@ impl SnapshotStore {
             let mut meta = std::collections::BTreeMap::new();
             for k in crate::snapshot::BINDING_KEYS {
                 if let Some(v) = json_str(&hdr, &["binding", k]) {
-                    // Metadata values are printable ASCII without spaces.
-                    let v: String = v
-                        .chars()
-                        .map(|c| if c.is_ascii_graphic() { c } else { '+' })
-                        .take(256)
-                        .collect();
-                    meta.insert(k.to_string(), v);
+                    meta.insert(k.to_string(), meta_value(&v));
                 }
             }
             meta.insert("kind".into(), "boot".into());
