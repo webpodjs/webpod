@@ -1,13 +1,22 @@
 #!/usr/bin/env node
-// Runs the feature probe in real Safari through safaridriver (W3C WebDriver).
+// Runs the feature probe in real Safari.
 //
-//   node scripts/macos/safari-probe.mjs [--stp] [--base URL] [--path /probe.html]... [--out FILE]
+//   node scripts/macos/safari-probe.mjs [--open] [--stp] [--serve] [--base URL]
+//        [--path /probe.html]... [--out FILE] [--timeout SECONDS]
 //
-// Prerequisites (once, by a human): `sudo safaridriver --enable` and
-// Safari > Settings > Advanced > "Show features for web developers", then
-// Develop > "Allow Remote Automation". The fixture server must be running
-// (npm run serve), unless --serve is given. Hold the "safari" mac lock while
-// this runs (scripts/macos/mac-lock.sh run safari <you> <purpose> -- ...).
+// Default: through safaridriver (W3C WebDriver). Prerequisites (once, by a
+// human in the GUI session): `sudo safaridriver --enable`, Safari > Settings >
+// Advanced > "Show features for web developers", Develop > "Allow Remote
+// Automation".
+//
+// --open: no WebDriver. Opens each page with `open -a Safari <url>?report=<id>`
+// and polls the fixture server's /__report/<id>. Works over SSH without
+// Remote Automation, runs in the user's normal (persistent) profile, and leaves
+// the tabs open.
+//
+// The fixture server must be running (npm run serve) unless --serve is given.
+// Hold the "safari" mac lock while this runs
+// (scripts/macos/mac-lock.sh run safari <you> <purpose> -- ...).
 
 import { spawn } from 'node:child_process';
 import { mkdir, writeFile } from 'node:fs/promises';
@@ -23,11 +32,14 @@ const flag = (name) => args.includes(name);
 const paths = args.flatMap((a, i) => (a === '--path' ? [args[i + 1]] : []));
 
 const stp = flag('--stp');
+const useOpen = flag('--open');
+const timeoutMs = Number(opt('--timeout', 60)) * 1000;
 const base = opt('--base', `http://localhost:${process.env.PORT ?? 4173}`);
 const out = opt('--out');
 const port = Number(opt('--port', 4444));
 const driverPath = stp ? '/Applications/Safari Technology Preview.app/Contents/MacOS/safaridriver' : '/usr/bin/safaridriver';
 const browserName = stp ? 'Safari Technology Preview' : 'safari';
+const appName = stp ? 'Safari Technology Preview' : 'Safari';
 const label = opt('--label', stp ? 'safari-tp' : 'safari');
 if (paths.length === 0) paths.push('/probe.html');
 
@@ -48,8 +60,8 @@ async function wd(method, path, body) {
   return json.value;
 }
 
-async function waitFor(fn, what, timeoutMs = 15000) {
-  const deadline = Date.now() + timeoutMs;
+async function waitFor(fn, what, ms = 15000) {
+  const deadline = Date.now() + ms;
   for (;;) {
     try {
       if (await fn()) return;
@@ -67,27 +79,51 @@ if (flag('--serve')) {
 }
 await waitFor(async () => (await fetch(base + '/probe.html')).ok, `fixture server at ${base}`);
 
-const driver = spawn(driverPath, ['-p', String(port)], { stdio: ['ignore', 'inherit', 'inherit'] });
-children.push(driver);
-await waitFor(async () => (await wd('GET', '/status')).ready, 'safaridriver');
-
-const session = await wd('POST', '/session', { capabilities: { alwaysMatch: { browserName } } });
-const id = session.sessionId;
-const results = {};
-try {
-  await wd('POST', `/session/${id}/timeouts`, { script: 30000, pageLoad: 30000 });
+async function viaOpen() {
+  const results = {};
   for (const path of paths) {
-    await wd('POST', `/session/${id}/url`, { url: base + path });
-    results[path] = await wd('POST', `/session/${id}/execute/async`, {
-      script: `const done = arguments[arguments.length - 1];
-        const wait = () => window.__webpodProbe ? window.__webpodProbe.then(done, (e) => done({ error: String(e) })) : setTimeout(wait, 50);
-        wait();`,
-      args: [],
-    });
+    const id = `safari-${Date.now()}-${process.pid}`;
+    const url = new URL(base + path);
+    url.searchParams.set('report', id);
+    await new Promise((resolve, reject) =>
+      spawn('open', ['-a', appName, url.href], { stdio: 'inherit' }).on('exit', (c) => (c === 0 ? resolve() : reject(new Error(`open exited ${c}`)))),
+    );
+    let report;
+    await waitFor(async () => {
+      const res = await fetch(`${base}/__report/${encodeURIComponent(id)}`);
+      if (res.ok) report = await res.json();
+      return res.ok;
+    }, `report ${id} from ${appName}`, timeoutMs);
+    results[path] = report;
   }
-} finally {
-  await wd('DELETE', `/session/${id}`).catch(() => {});
+  return results;
 }
+
+async function viaWebDriver() {
+  const driver = spawn(driverPath, ['-p', String(port)], { stdio: ['ignore', 'inherit', 'inherit'] });
+  children.push(driver);
+  await waitFor(async () => (await wd('GET', '/status')).ready, 'safaridriver');
+  const session = await wd('POST', '/session', { capabilities: { alwaysMatch: { browserName } } });
+  const id = session.sessionId;
+  const results = {};
+  try {
+    await wd('POST', `/session/${id}/timeouts`, { script: timeoutMs, pageLoad: timeoutMs });
+    for (const path of paths) {
+      await wd('POST', `/session/${id}/url`, { url: base + path });
+      results[path] = await wd('POST', `/session/${id}/execute/async`, {
+        script: `const done = arguments[arguments.length - 1];
+          const wait = () => window.__webpodProbe ? window.__webpodProbe.then(done, (e) => done({ error: String(e) })) : setTimeout(wait, 50);
+          wait();`,
+        args: [],
+      });
+    }
+  } finally {
+    await wd('DELETE', `/session/${id}`).catch(() => {});
+  }
+  return results;
+}
+
+const results = useOpen ? await viaOpen() : await viaWebDriver();
 
 const report = paths.length === 1 ? { browser: label, ...results[paths[0]] } : { browser: label, results };
 const text = JSON.stringify(report, null, 2);
