@@ -1,0 +1,114 @@
+// Page changes the guest replays for its inotify watchers (the agent's FsNotify,
+// docs/design/workspace-fs.md §3), tracked by path from the workspace's events.
+//
+// A page create or delete is pending until the guest's own events for the path come through the 9P
+// server: a created file renamed away and linked back, then its temporary name removed (create, and
+// delete of <path>.~wp), a created directory made again or touched (create or modify), a deleted
+// path created and unlinked again (delete). The agent replays in order, so the guest completing one
+// replay means every earlier one is done too (or was skipped: its path had changed since). While pending, a file is away for a moment: page operations on the path, under it or above
+// it wait (`clear`), and a page write that asks to settle is answered after its replay (`settle`).
+// The guest's own replay events are not reported to watchers.
+
+/** Pending replays are given up after this long without progress (no agent replaying them). */
+export const REPLAY_TIMEOUT_MS = 2000;
+
+/** The agent's temporary names (`<path>.~wp`): never reported. */
+const TMP = ".~wp";
+
+/** `a` and `b` are the same path, or one is under the other. */
+export function related(a, b) {
+  if (a === b) return true;
+  const [short, long] = a.length < b.length ? [a, b] : [b, a];
+  return long.startsWith(short.endsWith("/") ? short : `${short}/`);
+}
+
+export class Replays {
+  /** path -> { seq, at, need: alternatives, each the guest events that together complete it, seen } */
+  #pending = new Map();
+  /** { ready: () => boolean, resolve } */
+  #waiters = [];
+  #seq = 0;
+  #progress = -Infinity;
+
+  constructor(now = () => performance.now()) {
+    this.now = now;
+  }
+
+  get size() {
+    return this.#pending.size;
+  }
+
+  /**
+   * Takes workspace events (`takeEvents()`): page creates and deletes become pending when
+   * `replayed` (the guest has the share mounted), the guest's events complete them. Returns the
+   * events to report to watchers, without the guest's replay events.
+   */
+  record(events, replayed) {
+    const now = this.now();
+    const out = [];
+    for (const e of events) {
+      if (e.origin === "page") {
+        if (replayed && e.type !== "modify") {
+          const need = e.type === "delete" ? [["delete"]] : e.dir ? [["create"], ["modify"]] : [["create", "tmp-delete"]];
+          this.#pending.set(e.path, { seq: ++this.#seq, at: now, need, seen: new Set() });
+        }
+        out.push(e);
+        continue;
+      }
+      const tmp = e.path.endsWith(TMP);
+      const path = tmp ? e.path.slice(0, -TMP.length) : e.path;
+      const r = this.#pending.get(path);
+      if (!r) {
+        if (!tmp) out.push(e);
+        continue;
+      }
+      // Part of the replay; its last event completes it, and every replay queued before it.
+      r.seen.add(tmp ? `tmp-${e.type}` : e.type);
+      if (r.need.some((keys) => keys.every((k) => r.seen.has(k)))) {
+        for (const [q, p] of this.#pending) if (p.seq <= r.seq) this.#pending.delete(q);
+        this.#progress = now;
+      }
+    }
+    this.#update(now);
+    return out;
+  }
+
+  /** Expires replays without progress and wakes the waiters that can go on. */
+  tick() {
+    this.#update(this.now());
+  }
+
+  /** Resolves once no pending replay is on, under or above one of `paths`; undefined if none is. */
+  clear(paths) {
+    const ready = () => ![...this.#pending.keys()].some((p) => paths.some((q) => related(p, q)));
+    return ready() ? undefined : this.#wait(ready);
+  }
+
+  /** Resolves once the replays pending now are done (or given up). */
+  settle() {
+    const upTo = this.#seq;
+    const ready = () => ![...this.#pending.values()].some((p) => p.seq <= upTo);
+    return ready() ? Promise.resolve() : this.#wait(ready);
+  }
+
+  /** Pending replays or waiters: `tick()` has work to do. */
+  get busy() {
+    return this.#pending.size > 0 || this.#waiters.length > 0;
+  }
+
+  #wait(ready) {
+    return new Promise((resolve) => this.#waiters.push({ ready, resolve }));
+  }
+
+  #update(now) {
+    for (const [path, p] of this.#pending) {
+      if (now - Math.max(p.at, this.#progress) > REPLAY_TIMEOUT_MS) this.#pending.delete(path);
+    }
+    const waiting = this.#waiters;
+    this.#waiters = [];
+    for (const w of waiting) {
+      if (w.ready()) w.resolve();
+      else this.#waiters.push(w);
+    }
+  }
+}

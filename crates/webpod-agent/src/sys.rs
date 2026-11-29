@@ -133,6 +133,33 @@ pub fn inotify_add_watch(fd: libc::c_int, path: &std::path::Path, mask: u32) -> 
     check(unsafe { libc::inotify_add_watch(fd, c.as_ptr(), mask) })
 }
 
+/// `renameat2(from, to, RENAME_NOREPLACE)`, by syscall number (musl has no wrapper): `EEXIST` when
+/// `to` exists; `EINVAL` where the file system cannot (9P).
+pub fn rename_noreplace(from: &std::path::Path, to: &std::path::Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = |p: &std::path::Path| {
+        std::ffi::CString::new(p.as_os_str().as_bytes())
+            .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
+    };
+    let (from, to) = (c(from)?, c(to)?);
+    // SAFETY: both are valid NUL-terminated paths; renameat2 takes no other pointers.
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if ret < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 /// Waits up to `timeout_ms` for `fd` to become readable.
 pub fn poll_readable(fd: libc::c_int, timeout_ms: i32) -> io::Result<bool> {
     let mut p = libc::pollfd {

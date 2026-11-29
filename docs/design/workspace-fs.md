@@ -73,18 +73,37 @@ OPFS tree would make `mv dir`, `ln` and `chmod` slow or impossible. Proposed ins
   the agent replays them through the guest VFS, the technique notify-forwarder uses:
   - modify: `utimensat` with the file's current times -> `IN_ATTRIB` (libuv reports `change`,
     chokidar/vite/nodemon re-stat and see the new mtime);
-  - create: `rename(p, p.~wp)` + `rename(p.~wp, p)` -> `IN_MOVED_FROM/TO` (seen as add);
-  - delete: `open(p, O_CREAT|O_EXCL)` + `unlink(p)` -> `IN_CREATE` + `IN_DELETE`.
-  The host suppresses the events these replays generate on its own side. New agent message
-  (@kite): `FsNotify { changes: [(kind u8, path str)] }`, host -> guest, no reply.
-  - The create replay hides the file while it is renamed away: a guest process opening it in that
-    moment gets ENOENT (15-20% of `writeFile` + immediate `exec cat` did). So a page change
-    that creates or deletes resolves only after its replay: the SDK's `createWorkspaceFs`, when
-    it has a replay consumer (`onPageChanges`), sends mutating RPCs with `settle`; the FS
-    Worker flushes the events at once, notes each page create/delete by path, and answers once the
-    guest's own event for that path (the rename back, the unlink) has come through its 9P server,
-    or after 2 s (nothing mounted, or no agent replaying). Modifies do not wait. Cost: about 50 ms
-    per created file under TCG (Chromium), shared by concurrent writes.
+  - create of a file (or symlink,...): `rename(p, p.~wp)`, `link(p.~wp, p)`, `unlink(p.~wp)` ->
+    `IN_MOVED_FROM`, then `IN_CREATE` (seen as add). Linking back never replaces: if `p` was
+    written again meanwhile (by the page or a guest process), that newer version stays and the
+    renamed-away one is dropped. 9P has no `RENAME_NOREPLACE` (v9fs refuses rename flags with
+    `EINVAL`), but `link` fails with `EEXIST` in the FS Worker; without hard links the agent
+    falls back to `renameat2(RENAME_NOREPLACE)`, then to `rename`;
+  - create of a directory: an empty one (the usual case: files come after its replay) is removed
+    and made again with its mode and owner -> `IN_DELETE`, `IN_CREATE | IN_ISDIR`, on which
+    recursive watchers (watchdog, notify, `inotifywait -r`) add a watch for it. One that already
+    has entries is touched in place (`IN_ATTRIB`): renaming or removing it would hide its whole
+    tree for a moment. Trade-off: watchers that rescan a directory on any event (chokidar, so vite;
+    watchpack) find it and its entries, but those that add watches only on `IN_CREATE`/
+    `IN_MOVED_TO` do not watch its tree;
+  - delete: `open(p, O_CREAT|O_EXCL)` + `unlink(p)` -> `IN_CREATE` + `IN_DELETE`; only the file
+    the replay made is unlinked (one made at `p` meanwhile stays).
+  The agent replays the batches in order, on one thread: replays of related paths (a directory and
+  a file in it, a create and a later delete) neither overlap nor swap. Agent message (@kite):
+  `FsNotify { changes: [(kind u8, path str)] }`, host -> guest, no reply.
+  - The FS Worker tracks each page create and delete until the guest's own events for that path
+    (`packages/fs-worker/src/replays.js`): for a file, `create p` and the removal of `p.~wp`;
+    for a directory, `create` or `modify`; for a delete, `delete`. As the agent replays in
+    order, one replay done means the ones before it are done too (or were skipped: their path had
+    changed). Pending replays are given up after 2 s without progress (nothing mounted, or no
+    agent replaying). The guest's replay events, and every name ending in `.~wp`, are not
+    reported to `pod.fs.watch()`.
+  - A replay hides the file for a moment. Page operations on a path being replayed (the path,
+    under it or above it) wait for that replay first, so a page write never lands in the gap.
+    And a page change that creates or deletes resolves only after its replay, so a guest process
+    started right after it does not miss the file: the SDK's `createWorkspaceFs`, when it has a
+    replay consumer (`onPageChanges`), sends mutating RPCs with `settle`. Modifies do not wait.
+    Cost: about 60-100 ms per created file under TCG, shared by concurrent writes.
 
 ## 4. SDK and tabs
 

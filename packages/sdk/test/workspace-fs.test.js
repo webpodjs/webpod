@@ -42,10 +42,10 @@ function fakeWorkspace() {
   };
 }
 
-function setup(opts, settle) {
+function setup(opts, settle, clear) {
   const ws = fakeWorkspace();
   const { port1, port2 } = new MessageChannel();
-  const broadcast = serveWorkspace(ws, port2, settle);
+  const broadcast = serveWorkspace(ws, port2, settle, clear);
   const fs = createWorkspaceFs(port1, opts);
   return { ws, fs, broadcast, close: () => { fs.close(); port2.close(); } };
 }
@@ -121,6 +121,32 @@ test("with a replay consumer, changes resolve after the guest replayed them", as
     await plain.fs.writeFile("/workspace/a", "y");
   } finally {
     plain.close();
+  }
+});
+
+test("an op on a path being replayed waits for the replay first", async () => {
+  let release;
+  let busy = true;
+  const asked = [];
+  const clear = (paths) => {
+    asked.push(paths);
+    return busy && paths.includes("/workspace/busy") ? new Promise((r) => (release = r)) : undefined;
+  };
+  const { fs, close } = setup({}, undefined, clear);
+  try {
+    let done = false;
+    const w = fs.writeFile("/workspace/busy", "x").then(() => (done = true));
+    await fs.writeFile("/workspace/free", "y"); // not held up
+    assert.equal(done, false);
+    busy = false;
+    release();
+    await w;
+    assert.equal(await fs.readFile("/workspace/busy", "utf8"), "x");
+    await fs.rename("/workspace/free", "/workspace/moved");
+    await fs.symlink("target", "/workspace/link");
+    assert.deepEqual(asked.slice(-2), [["/workspace/free", "/workspace/moved"], ["/workspace/link"]]);
+  } finally {
+    close();
   }
 });
 

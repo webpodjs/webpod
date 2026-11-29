@@ -31,7 +31,8 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
 { type: "attach", serial: "webpod-root"|"webpod-data" | id: "webpod-ws", memory, toEngine, fromEngine }
 { type: "fs-port", port: MessagePort } // transferred; page PodFs RPC (src/rpc.js); a request with
                                          // settle: true is answered once the guest replayed the
-                                         // creates and deletes so far (or after 2 s)
+                                         // creates and deletes so far; one on a path being
+                                         // replayed waits for that replay first (src/replays.js)
 { type: "stats" } // -> { type: "stats", root: { fetchedBytes, transferredBytes,
                                          // packed, packFallback?, fetchRequests, cacheHits, memoryHits } }
 { type: "trace" } // -> { type: "trace", manifest, chunks }: boot profile
@@ -76,7 +77,8 @@ new pod (a boot snapshot's disk can replace it). `indirect: true`: the worker al
 indirect block requests, whose data it reads from and
 writes to the engine memory given in `attach` (`docs/design/blk-indirect.md`).
 The workspace is synced every second and on `stop`; change events are pushed to every page port
-every 30 ms (`origin: "page"` events are what the SDK replays in the guest with `FsNotify`).
+every 30 ms (`origin: "page"` events are what the SDK replays in the guest with `FsNotify`; the
+guest's replay events and `*.~wp` names are left out; `dir: true` marks a directory).
 
 ## Test
 

@@ -1,0 +1,120 @@
+// The FS Worker's replay tracking (packages/fs-worker/src/replays.js): which page changes the
+// guest is still replaying, what waits for them, and which guest events watchers see.
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { REPLAY_TIMEOUT_MS, Replays, related } from "../../fs-worker/src/replays.js";
+
+const page = (type, path, dir) => ({ origin: "page", type, path, ...(dir ? { dir: true } : {}) });
+const guest = (type, path, dir) => ({ origin: "guest", type, path, ...(dir ? { dir: true } : {}) });
+const tick = () => new Promise((r) => setTimeout(r, 0));
+
+function clock() {
+  let t = 0;
+  const r = new Replays(() => t);
+  return { r, advance: (ms) => (t += ms) };
+}
+
+test("related paths: the same, under or above, by segment", () => {
+  assert.ok(related("/workspace/a", "/workspace/a"));
+  assert.ok(related("/workspace/a", "/workspace/a/b/c"));
+  assert.ok(related("/workspace/a/b", "/workspace"));
+  assert.ok(!related("/workspace/a", "/workspace/ab"));
+  assert.ok(!related("/workspace/a/x", "/workspace/a/y"));
+});
+
+test("a created file is pending until the guest links it back; its replay events are not reported", () => {
+  const { r } = clock();
+  assert.deepEqual(r.record([page("create", "/w/f"), page("modify", "/w/f")], true), [page("create", "/w/f"), page("modify", "/w/f")]);
+  assert.equal(r.size, 1, "modifies are not replayed away");
+  // rename(f, f.~wp), link(f.~wp, f): not done until the temporary name is gone too.
+  assert.deepEqual(r.record([guest("delete", "/w/f"), guest("create", "/w/f.~wp"), guest("create", "/w/f")], true), []);
+  assert.equal(r.size, 1);
+  // unlink(f.~wp)
+  assert.deepEqual(r.record([guest("delete", "/w/f.~wp")], true), []);
+  assert.equal(r.size, 0);
+  // An older agent renames it back: done at its last event as well.
+  r.record([page("create", "/w/g")], true);
+  r.record([guest("delete", "/w/g"), guest("create", "/w/g.~wp"), guest("delete", "/w/g.~wp")], true);
+  assert.equal(r.size, 1);
+  r.record([guest("create", "/w/g")], true);
+  assert.equal(r.size, 0);
+  // Later guest changes are reported again.
+  assert.deepEqual(r.record([guest("modify", "/w/f")], true), [guest("modify", "/w/f")]);
+});
+
+test("directories complete on create (made again) or modify (touched); deletes on delete", () => {
+  const { r } = clock();
+  r.record([page("create", "/w/empty", true), page("create", "/w/full", true), page("delete", "/w/gone")], true);
+  // rmdir + mkdir
+  assert.deepEqual(r.record([guest("delete", "/w/empty", true), guest("create", "/w/empty", true)], true), []);
+  assert.equal(r.size, 2);
+  // utimensat
+  assert.deepEqual(r.record([guest("modify", "/w/full", true)], true), []);
+  assert.equal(r.size, 1);
+  // create + unlink
+  assert.deepEqual(r.record([guest("create", "/w/gone"), guest("delete", "/w/gone")], true), []);
+  assert.equal(r.size, 0);
+});
+
+test("the agent replays in order: one done means the ones before it are done (or were skipped)", () => {
+  const { r } = clock();
+  // Created, then removed with its directory before the agent got to it: that replay is skipped.
+  r.record([page("create", "/w/d/f"), page("delete", "/w/d/f"), page("delete", "/w/d", true), page("create", "/w/x")], true);
+  assert.equal(r.size, 3);
+  r.record([guest("create", "/w/x"), guest("delete", "/w/x.~wp")], true);
+  assert.equal(r.size, 0);
+});
+
+test("nothing is pending while the guest has not mounted the share", () => {
+  const { r } = clock();
+  r.record([page("create", "/w/f")], false);
+  assert.equal(r.size, 0);
+  assert.equal(r.clear(["/w/f"]), undefined);
+});
+
+test("clear: ops on, under or above a replayed path wait for it", async () => {
+  const { r } = clock();
+  r.record([page("create", "/w/d/f")], true);
+  assert.equal(r.clear(["/w/other"]), undefined, "unrelated paths go on at once");
+  let order = [];
+  r.clear(["/w/d/f"]).then(() => order.push("file"));
+  r.clear(["/w/d"]).then(() => order.push("dir"));
+  await tick();
+  assert.deepEqual(order, []);
+  r.record([guest("delete", "/w/d/f"), guest("create", "/w/d/f.~wp"), guest("create", "/w/d/f"), guest("delete", "/w/d/f.~wp")], true);
+  await tick();
+  assert.deepEqual(order, ["file", "dir"], "in the order they asked");
+});
+
+test("settle waits for the replays pending when it was asked, not for later ones", async () => {
+  const { r } = clock();
+  r.record([page("create", "/w/a")], true);
+  let settled = false;
+  r.settle().then(() => (settled = true));
+  r.record([page("create", "/w/b")], true);
+  await tick();
+  assert.equal(settled, false);
+  r.record([guest("create", "/w/a"), guest("delete", "/w/a.~wp")], true);
+  await tick();
+  assert.equal(settled, true);
+  assert.equal(r.size, 1);
+});
+
+test("replays without progress are given up; progress keeps a backlog pending", async () => {
+  const { r, advance } = clock();
+  r.record([page("create", "/w/a"), page("create", "/w/b"), page("create", "/w/c")], true);
+  let cleared = false;
+  r.clear(["/w/c"]).then(() => (cleared = true));
+  advance(REPLAY_TIMEOUT_MS - 1);
+  r.record([guest("create", "/w/a"), guest("delete", "/w/a.~wp")], true); // the agent is working through them
+  advance(REPLAY_TIMEOUT_MS - 1);
+  r.tick();
+  await tick();
+  assert.equal(cleared, false, "still in progress");
+  advance(2);
+  r.tick();
+  await tick();
+  assert.equal(cleared, true, "no progress for the timeout");
+  assert.equal(r.size, 0);
+});

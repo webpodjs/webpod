@@ -6,6 +6,7 @@
 // worker -> host: volumes, ready, stopped, log, error
 import init, { BlockVolumes, SnapshotStore, WorkspaceFs } from "./pkg/webpod_fs_wasm.js";
 import { RingConsumer, RingProducer, waitReadable } from "./abi/index.js";
+import { Replays } from "./replays.js";
 import { serveWorkspace } from "./rpc.js";
 
 const COMPLETION_HEADER = 12;
@@ -44,45 +45,31 @@ async function pump(name, memory, fromEngine, toEngine, handle) {
 
 /**
  * Page creates and deletes the guest replays for its inotify watchers (the SDK sends them to the
- * agent: rename away and back, create + unlink), by path, until the guest's own event for the
- * path shows the replay done. A page write that asks to settle is answered after that: the replay
- * of a create hides the file for a moment, so a guest process started right after the write could
- * miss it.
+ * agent), tracked by path until the guest's own event for the path shows the replay done
+ * (replays.js). A page write that asks to settle is answered after that: the replay of a create
+ * hides the file for a moment, so a guest process started right after the write could miss it.
+ * Page ops on a path being replayed wait for it.
  */
-const REPLAY_TIMEOUT_MS = 2000;
-const replays = new Map(); // path -> { type, at }
-const settlers = []; // { paths, resolve, at }
+const replays = new Replays();
 /** The guest speaks 9P (it mounted /workspace): page changes will be replayed. */
 let guestMounted = false;
 
 function flushEvents() {
   if (!workspace) return;
-  const events = workspace.takeEvents();
-  const now = performance.now();
-  for (const e of events) {
-    if (e.type === "modify") continue;
-    if (e.origin === "page") {
-      if (guestMounted) replays.set(e.path, { type: e.type, at: now });
-    } else if (replays.get(e.path)?.type === e.type) {
-      replays.delete(e.path);
-    }
-  }
+  const events = replays.record(workspace.takeEvents(), guestMounted);
   if (events.length) for (const b of broadcasts) b(events);
-  for (const [path, r] of replays) if (now - r.at > REPLAY_TIMEOUT_MS) replays.delete(path);
-  for (let i = settlers.length - 1; i >= 0; i--) {
-    const w = settlers[i];
-    if (now - w.at > REPLAY_TIMEOUT_MS || ![...w.paths].some((path) => replays.has(path))) {
-      settlers.splice(i, 1);
-      w.resolve();
-    }
-  }
 }
 
-/** Resolves once the replays of the page changes made so far are done (or have timed out). */
+/** Resolves once the replays of the page changes made so far are done (or given up). */
 function settle() {
   flushEvents();
-  if (replays.size === 0) return Promise.resolve();
-  return new Promise((resolve) => settlers.push({ paths: new Set(replays.keys()), resolve, at: performance.now() }));
+  return replays.settle();
+}
+
+/** Resolves once nothing on `paths` is being replayed; undefined when nothing is. */
+function clearOf(paths) {
+  flushEvents();
+  return replays.clear(paths);
 }
 
 async function onInit(m) {
@@ -102,9 +89,8 @@ async function onInit(m) {
     workspace = await WorkspaceFs.open(m.podId, w.mountPoint ?? "/workspace", w.uid ?? 0, w.gid ?? 0, msize);
     wsEphemeral = workspace.ephemeral;
     devices.push({ class: "9p", id: "webpod-ws", msize });
+    // Also gives up replays without progress, waking what waits for them.
     setInterval(flushEvents, 30);
-    // Settlers waiting past the last event still time out.
-    setInterval(() => settlers.length && flushEvents(), 250);
     setInterval(() => workspace?.sync().catch((e) => log("warn", `workspace sync: ${e?.message ?? e}`)), 1000);
   }
   // Snapshots live in OPFS; without it (e.g. WebKit temporary profiles) they are unavailable.
@@ -243,7 +229,7 @@ function onAttach(m) {
     pumps.push(pump(id, m.memory, m.fromEngine, m.toEngine, async (batch) => {
       guestMounted = true;
       const replies = await Promise.all(batch.map((msg) => workspace.p9(msg)));
-      if (settlers.length) flushEvents(); // a replay may just have finished
+      if (replays.busy) flushEvents(); // a replay may just have finished
       return replies;
     }));
   } else if (id === "webpod-root" || id === "webpod-data") {
@@ -281,7 +267,7 @@ self.onmessage = async ({ data: m }) => {
         return onAttach(m);
       case "fs-port":
         if (!workspace) throw new Error("fs-port: workspace disabled in init");
-        broadcasts.push(serveWorkspace(workspace, m.port, settle));
+        broadcasts.push(serveWorkspace(workspace, m.port, settle, clearOf));
         return;
       case "stats":
         return post({ type: "stats", root: await volumes?.rootStats() });

@@ -71,6 +71,8 @@ pub enum EventKind {
 pub struct Event {
     pub kind: EventKind,
     pub path: Vec<u8>,
+    /// The entry is a directory (the guest replays a page-created directory differently).
+    pub dir: bool,
 }
 
 /// `statfs` numbers.
@@ -263,7 +265,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         p
     }
 
-    fn event(&mut self, kind: EventKind, path: Vec<u8>) {
+    fn event(&mut self, kind: EventKind, path: Vec<u8>, dir: bool) {
         if self
             .events
             .last()
@@ -271,7 +273,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         {
             return;
         }
-        self.events.push(Event { kind, path });
+        self.events.push(Event { kind, path, dir });
     }
 
     /// Takes the changes recorded since the last call.
@@ -457,7 +459,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         ];
         self.log.append(&ops).await?;
         let path = self.entry_path(dir, name);
-        self.event(EventKind::Create, path);
+        self.event(EventKind::Create, path, kind == Kind::Dir);
         Ok(ino)
     }
 
@@ -498,7 +500,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         ];
         self.log.append(&ops).await?;
         let path = self.entry_path(dir, name);
-        self.event(EventKind::Create, path);
+        self.event(EventKind::Create, path, false);
         self.getattr(ino)
     }
 
@@ -572,7 +574,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         if remove {
             self.content.remove(ino).await?;
         }
-        self.event(EventKind::Delete, path);
+        self.event(EventKind::Delete, path, rmdir);
         Ok(())
     }
 
@@ -674,8 +676,8 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         if let Some(ino) = remove_content {
             self.content.remove(ino).await?;
         }
-        self.event(EventKind::Delete, opath);
-        self.event(EventKind::Create, npath);
+        self.event(EventKind::Delete, opath, src_dir);
+        self.event(EventKind::Create, npath, src_dir);
         Ok(())
     }
 
@@ -741,7 +743,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         self.log.append(&[op]).await?;
         if set.size.is_some() || set.mtime.is_some() {
             let path = self.primary_path(ino);
-            self.event(EventKind::Modify, path);
+            self.event(EventKind::Modify, path, attr.kind == Kind::Dir);
         }
         Ok(attr)
     }
@@ -807,7 +809,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
                 self.inline_bytes += growth;
                 self.dirty.insert(ino);
                 let path = self.primary_path(ino);
-                self.event(EventKind::Modify, path);
+                self.event(EventKind::Modify, path, false);
                 return Ok(data.len());
             }
             self.spill(ino).await?;
@@ -824,7 +826,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         n.attr.ctime = now;
         self.dirty.insert(ino);
         let path = self.primary_path(ino);
-        self.event(EventKind::Modify, path);
+        self.event(EventKind::Modify, path, false);
         Ok(data.len())
     }
 

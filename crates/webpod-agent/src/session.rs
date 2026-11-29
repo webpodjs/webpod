@@ -298,9 +298,7 @@ fn handle(msg: HostMsg, procs: &Procs, watches: &Watches, out: &Out) {
         } => reply(out, req, move || {
             ops::mount(&source, &target, &fstype, &options)
         }),
-        HostMsg::FsNotify { changes } => {
-            thread::spawn(move || fs::replay(&changes));
-        }
+        HostMsg::FsNotify { changes } => fs::replay_later(changes),
         HostMsg::InstallCa { req, pem } => {
             let out = out.clone();
             let pending = CaPending::start();
