@@ -7,12 +7,18 @@ mod idb;
 mod js;
 mod lock;
 mod opfs;
+mod storage;
+mod volume;
 
 pub use chunk_cache::OpfsChunkCache;
 pub use fetch::{HttpRangeFetcher, fetch_bytes};
 pub use idb::IdbBlockDevice;
 pub use lock::VolumeLock;
 pub use opfs::OpfsBlockDevice;
+pub use storage::{persist, persisted, storage_estimate};
+pub use volume::{
+    AnyChunkCache, CHUNK_CACHE_DIR, DataBackend, DataDevice, OnConflict, PodVolumes, VolumeSpec,
+};
 
 /// Whether OPFS synchronous access handles are available in this context.
 pub fn opfs_sync_supported() -> bool {
