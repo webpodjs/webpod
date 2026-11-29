@@ -215,7 +215,7 @@ fn mkfs_version(output: &[u8]) -> String {
         .to_string()
 }
 
-fn write_manifest(image: &Path, chunk_size: u32) -> Result<Manifest> {
+pub(crate) fn write_manifest(image: &Path, chunk_size: u32) -> Result<Manifest> {
     let err = |e: io::Error| format!("{}: {e}", image.display());
     let data = fs::read(image).map_err(err)?;
     let mut m = Manifest::new(chunk_size, data.len() as u64).map_err(|e| e.to_string())?;

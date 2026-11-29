@@ -3,6 +3,7 @@
 mod build;
 mod flatten;
 mod oci;
+mod snapshot;
 
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -24,6 +25,12 @@ const USAGE: &str = "usage:
       Merge boot traces (FS Worker \"trace\" replies: {manifest, chunks}) recorded against
       this image into its prefetch list (default <image>.prefetch.json): chunks in the
       order they were first needed by any trace.
+  webpod-build snapshot <image dir> --engine DIR [--qemu PATH] [--ram MIB] [--cpus N]
+                        [--data MIB] [--cmdline STR] [--timeout SECS]
+      Boot snapshot (booted, agent ready) of a built image with native QEMU >= 8.2:
+      writes <image dir>/boot/ (ram.img, data.img, devstate.bin, their manifests,
+      boot.json with the binding header) after resuming it once as a check. DIR holds
+      the engine's bzImage and initramfs.cpio.gz. Default cmdline adds init_on_free=1.
   webpod-build manifest <image> [--chunk-size BYTES] [-o OUT]
       Write the chunk manifest of a block image (default chunk size 262144,
       default output <image>.wpim) and print download statistics.";
@@ -34,6 +41,7 @@ fn main() -> ExitCode {
         Some("manifest") => manifest(&args[1..]),
         Some("build") => build_cmd(&args[1..]),
         Some("prefetch") => prefetch_cmd(&args[1..]),
+        Some("snapshot") => snapshot_cmd(&args[1..]),
         _ => Err(USAGE.to_string()),
     };
     match res {
@@ -100,6 +108,46 @@ fn build_cmd(args: &[String]) -> Result<(), String> {
     println!(
         "{}",
         serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+fn snapshot_cmd(args: &[String]) -> Result<(), String> {
+    let mut o = snapshot::SnapshotOptions {
+        image: Default::default(),
+        engine: Default::default(),
+        qemu: "qemu-system-x86_64".into(),
+        ram_mib: 512,
+        cpus: 1,
+        data_mib: 1024,
+        cmdline: "console=hvc0 quiet init_on_free=1".into(),
+        chunk_size: 256 * 1024,
+        timeout: std::time::Duration::from_secs(300),
+    };
+    let mut image = None;
+    let mut engine = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut val = || it.next().cloned().ok_or_else(|| USAGE.to_string());
+        let num = |v: String| v.parse::<u64>().map_err(|_| format!("bad number {v}"));
+        match a.as_str() {
+            "--engine" => engine = Some(val()?),
+            "--qemu" => o.qemu = val()?,
+            "--ram" => o.ram_mib = num(val()?)?,
+            "--cpus" => o.cpus = num(val()?)? as u32,
+            "--data" => o.data_mib = num(val()?)?,
+            "--cmdline" => o.cmdline = val()?,
+            "--timeout" => o.timeout = std::time::Duration::from_secs(num(val()?)?),
+            _ if image.is_none() && !a.starts_with('-') => image = Some(a.clone()),
+            _ => return Err(USAGE.into()),
+        }
+    }
+    o.image = image.ok_or(USAGE)?.into();
+    o.engine = engine.ok_or(USAGE)?.into();
+    let header = snapshot::snapshot(&o)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&header).map_err(|e| e.to_string())?
     );
     Ok(())
 }
