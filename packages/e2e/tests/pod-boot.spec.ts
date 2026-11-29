@@ -46,7 +46,8 @@ test('Pod.boot with the net Worker: DHCP, DNS, HTTP(S) egress, pod.fetch, previe
     const sw = phase === 2 ? '&sw=/preview-serviceworker.js' : '';
     await page.goto(`/pod-boot/index.html?pod=${pod}&phase=${phase}&net=1${sw}`);
     const r = await page.evaluate(() => (window as unknown as { __podBoot: Promise<Record<string, any>> }).__podBoot);
-    console.log(browserName, `net phase ${phase}`, JSON.stringify(r.timings));
+    console.log(browserName, `net phase ${phase}`, JSON.stringify(r.timings), `CA ${r.net?.caFingerprint?.slice(0, 16)}`);
+    if (r.netLog) console.log(browserName, 'net Worker log:', r.netLog.join(' | '));
     expect(r.error, r.log).toBeUndefined();
     expect(r.devices).toContain('net:net0');
     const n = r.net;

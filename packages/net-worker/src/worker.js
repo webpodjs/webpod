@@ -46,15 +46,22 @@ async function loadCa(name) {
 
 async function saveCa(name, bundle) {
   if (!name) return;
+  let error = null;
   try {
     const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle("webpod-net", { create: true });
     const h = await dir.getFileHandle(`${name}.ca.pem`, { create: true });
     try {
       const w = await h.createWritable();
-      await w.write(bundle);
-      await w.close();
-    } catch {
+      try {
+        await w.write(bundle);
+        await w.close();
+      } catch (e) {
+        await w.abort().catch(() => {});
+        throw e;
+      }
+    } catch (e) {
       // Older Safari has no createWritable; sync access handles work in Workers.
+      error = e;
       const s = await h.createSyncAccessHandle();
       try {
         s.truncate(0);
@@ -63,9 +70,14 @@ async function saveCa(name, bundle) {
       } finally {
         s.close();
       }
+      error = null;
     }
   } catch (e) {
-    log("warn", `CA not persisted (${e?.message ?? e}); a new one is generated next boot`);
+    error = e;
+  }
+  // WebKit can report a failure after the data was written: only what reads back counts.
+  if (error && (await loadCa(name)) !== bundle) {
+    log("warn", `CA not persisted (${error?.message ?? error}); a new one is generated next boot`);
   }
 }
 
