@@ -116,7 +116,11 @@
   const previewClients = new Map<string, string>();
 
   sw.addEventListener("install", () => void sw.skipWaiting());
-  sw.addEventListener("activate", (event) => event.waitUntil(sw.clients.claim()));
+  // Claim in the background, not in waitUntil: Firefox does not finish claim() while a Worker
+  // client in scope is blocked in Atomics.wait (the engine's threads), which would leave the
+  // worker activating and every preview request hanging. New preview iframes are controlled
+  // through their navigation anyway.
+  sw.addEventListener("activate", () => void sw.clients.claim().catch(() => {}));
 
   sw.addEventListener("message", (event) => {
     const d = event.data as { type?: string; podId?: string } | null;

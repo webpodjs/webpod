@@ -5,9 +5,13 @@ import { test, expect } from './fixtures';
 // WEBPOD_E2E_ROOTS=<staged dir> (needs engines/qemu-wasm and packages/fs-worker builds).
 const enabled = !!process.env.WEBPOD_E2E_POD;
 
+// One pod at a time: two TCG guests booting in parallel on a small machine (CI runners, the agent
+// sandboxes) slow each other enough that a guest's TLS ClientHello can miss the net stack's sniff
+// timeout (seen in WebKit: wget https reset when both tests ran in parallel, passes serially).
+test.describe.configure({ mode: 'serial' });
+
 test('full Pod.boot: image root, data disk persistence, agent in the pod root', async ({ page, browserName }) => {
   test.skip(!enabled, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
-  test.fixme(browserName === 'webkit', 'guest does not run under Playwright WebKit yet');
   test.setTimeout(300_000);
   const pod = `e2e-${browserName}-${Date.now()}`;
   await page.goto(`/pod-boot/index.html?pod=${pod}&phase=1`);
@@ -16,6 +20,8 @@ test('full Pod.boot: image root, data disk persistence, agent in the pod root', 
   console.log(browserName, 'boot timeline', JSON.stringify(first.timeline));
   expect(first.error, first.console).toBeUndefined();
   expect(first.devices).toEqual(['console:console0', 'agent:org.webpod.agent', 'qmp:qmp0', 'blk:webpod-root', 'blk:webpod-data']);
+  // The FS Worker's indirect capability reaches the engine's device spec (docs/design/blk-indirect.md).
+  expect(first.blkIndirect).toEqual(['webpod-root:true', 'webpod-data:true']);
   expect(first.osRelease).toContain('Alpine Linux');
   expect(first.df).toMatch(/^overlay\s/m);
   expect(first.wrote).toBe('survives reboot');
@@ -32,11 +38,13 @@ test('full Pod.boot: image root, data disk persistence, agent in the pod root', 
 // The CA is keyed by the pod name, so the second boot must present the same one.
 test('Pod.boot with the net Worker: DHCP, DNS, HTTP(S) egress, pod.fetch, preview, stable CA', async ({ page, browserName }) => {
   test.skip(!enabled, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
-  test.fixme(browserName === 'webkit', 'guest does not run under Playwright WebKit yet');
   test.setTimeout(300_000);
   const pod = `e2e-net-${browserName}-${Date.now()}`;
+  // Phase 2 registers the preview worker at the root scope, which also covers the pod's
+  // Workers (Firefox never finished activating it while they were blocked in Atomics.wait).
   const boot = async (phase: number) => {
-    await page.goto(`/pod-boot/index.html?pod=${pod}&phase=${phase}&net=1`);
+    const sw = phase === 2 ? '&sw=/preview-serviceworker.js' : '';
+    await page.goto(`/pod-boot/index.html?pod=${pod}&phase=${phase}&net=1${sw}`);
     const r = await page.evaluate(() => (window as unknown as { __podBoot: Promise<Record<string, any>> }).__podBoot);
     console.log(browserName, `net phase ${phase}`, JSON.stringify(r.timings));
     expect(r.error, r.log).toBeUndefined();

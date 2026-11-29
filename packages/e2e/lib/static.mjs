@@ -6,7 +6,8 @@
 //                             coi-serviceworker (served at /coi-sw/coi-serviceworker.js)
 //   /coep-credentialless/<path>  COOP same-origin + COEP credentialless
 //
-// /sdk/* maps to packages/sdk/dist (build the SDK first). Results posted to
+// /sdk/* maps to packages/sdk/dist (build the SDK first), as do /coi-serviceworker.js and
+// /preview-serviceworker.js (root scope). Results posted to
 // /__report?id=<id> can be read back from /__report/<id>.
 
 import { readFile, stat } from 'node:fs/promises';
@@ -56,6 +57,8 @@ export function createStaticHandler({ roots, sdkDist }) {
 
   async function find(path) {
     if (path === '/coi-serviceworker.js') return resolveIn(sdkDist, 'coi-serviceworker.js');
+    // Root scope: also covers the pod's Worker scripts (pod-boot &sw=/preview-serviceworker.js).
+    if (path === '/preview-serviceworker.js') return resolveIn(sdkDist, 'preview-serviceworker.js');
     if (path === '/sdk' || path.startsWith('/sdk/')) return resolveIn(sdkDist, path.slice('/sdk'.length));
     for (const root of roots) {
       const file = await resolveIn(root, path);
