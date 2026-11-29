@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>WebPod coi-sw probe</title>
+</head>
+<body>
+  <h1>WebPod coi-sw probe</h1>
+  <p id="coi">registering coi-serviceworker…</p>
+  <p id="status"></p>
+  <table id="table"></table>
+  <!-- Serve under /coi-sw/: the server sends no isolation headers there and the
+       SDK service worker (./coi-serviceworker.js, scope /coi-sw/) adds them. -->
+  <script type="module">
+    import { ensureCrossOriginIsolation } from './sdk/index.js';
+    const coi = await ensureCrossOriginIsolation({ serviceWorkerUrl: './coi-serviceworker.js' });
+    window.__coi = coi;
+    document.getElementById('coi').textContent = JSON.stringify(coi);
+    await import('./probe.js');
+  </script>
+</body>
+</html>
