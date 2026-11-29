@@ -44,6 +44,8 @@ export function buildArgs(m) {
     "-smp", String(cpus),
     "-accel", cpus > 1 ? "tcg,tb-size=500,thread=multi" : "tcg,tb-size=500",
     "-L", "/pack/", "-nic", "none",
+    // Entropy for the guest (QEMU's builtin backend: crypto.getRandomValues under emscripten).
+    "-device", "virtio-rng-pci",
     "-kernel", "/pack/bzImage", "-initrd", "/pack/initramfs.cpio.gz",
     "-append", [DEFAULT_CMDLINE, m.kernelCmdline].filter(Boolean).join(" "),
   ];
