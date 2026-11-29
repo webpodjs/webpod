@@ -2,6 +2,9 @@
 
 use core::net::Ipv4Addr;
 use std::collections::{HashMap, VecDeque};
+use std::io::{Read, Write};
+
+use rustls::ServerConnection;
 
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{self, ChecksumCapabilities, Device, DeviceCapabilities, Medium};
@@ -26,6 +29,7 @@ use crate::http::{
 };
 use crate::router::{Protocol, Route, Router};
 use crate::sniff::{Sniffed, sniff};
+use crate::tls::TlsInterceptor;
 
 /// Ethernet frame exchange with the guest NIC (virtio-net or any other transport).
 ///
@@ -128,6 +132,12 @@ struct ExFlow<'a> {
     abort: &'a mut bool,
 }
 
+impl Flow {
+    fn pending_out(&self) -> usize {
+        self.out.len() + self.raw_out.len()
+    }
+}
+
 struct Flow {
     /// (guest endpoint, destination endpoint).
     tuple: Tuple,
@@ -135,8 +145,14 @@ struct Flow {
     created: Instant,
     accepted_at: Option<Instant>,
     kind: FlowKind,
+    /// Plaintext from the guest (decrypted when `tls` is set).
     inbuf: Vec<u8>,
+    /// Plaintext towards the guest (encrypted into `raw_out` when `tls` is set).
     out: Vec<u8>,
+    tls: Option<Box<ServerConnection>>,
+    raw_in: Vec<u8>,
+    raw_out: Vec<u8>,
+    close_notify_sent: bool,
     guest_eof: bool,
     close_when_flushed: bool,
     closed: bool,
@@ -186,6 +202,7 @@ pub struct NetStack {
     pub dns: DnsServer,
     /// Egress policy; may be changed at any time.
     pub router: Router,
+    tls: Option<TlsInterceptor>,
     flows: HashMap<SocketHandle, Flow>,
     exchanges: HashMap<ExchangeId, SocketHandle>,
     streams: HashMap<StreamId, SocketHandle>,
@@ -231,6 +248,7 @@ impl NetStack {
             dns_handle,
             dhcp_handle,
             router,
+            tls: None,
             flows: HashMap::new(),
             exchanges: HashMap::new(),
             streams: HashMap::new(),
@@ -241,6 +259,24 @@ impl NetStack {
 
     pub fn config(&self) -> &NetConfig {
         &self.config
+    }
+
+    /// Enable HTTPS interception. Without it, TLS connections whose route is HTTP-level are
+    /// reset (only relay routes can carry TLS).
+    pub fn set_tls_interceptor(&mut self, tls: Option<TlsInterceptor>) {
+        self.tls = tls;
+    }
+
+    pub fn tls_interceptor(&self) -> Option<&TlsInterceptor> {
+        self.tls.as_ref()
+    }
+
+    /// Set the wall clock (seconds since the Unix epoch) used for certificate validity and
+    /// TLS. Required on `wasm32-unknown-unknown`, which has no system clock.
+    pub fn set_unix_time(&mut self, secs: u64) {
+        if let Some(tls) = &self.tls {
+            tls.clock().set_unix_time(secs);
+        }
     }
 
     /// Number of live guest TCP connections.
@@ -296,7 +332,7 @@ impl NetStack {
         self.exchanges
             .get(&id)
             .and_then(|h| self.flows.get(h))
-            .map_or(0, |f| RESPONSE_HIGH_WATER.saturating_sub(f.out.len()))
+            .map_or(0, |f| RESPONSE_HIGH_WATER.saturating_sub(f.pending_out()))
     }
 
     /// Status line and headers are available (send them as soon as `fetch()` resolves; do not
@@ -398,7 +434,7 @@ impl NetStack {
         self.streams
             .get(&id)
             .and_then(|h| self.flows.get(h))
-            .map_or(0, |f| RESPONSE_HIGH_WATER.saturating_sub(f.out.len()))
+            .map_or(0, |f| RESPONSE_HIGH_WATER.saturating_sub(f.pending_out()))
     }
 
     /// The upstream closed its sending side.
@@ -507,6 +543,10 @@ impl NetStack {
                 kind: FlowKind::Sniff,
                 inbuf: Vec::new(),
                 out: Vec::new(),
+                tls: None,
+                raw_in: Vec::new(),
+                raw_out: Vec::new(),
+                close_notify_sent: false,
                 guest_eof: false,
                 close_when_flushed: false,
                 closed: false,
@@ -564,6 +604,7 @@ impl NetStack {
                 now: self.now,
                 config: &self.config,
                 router: &self.router,
+                tls: self.tls.as_ref(),
                 exchanges: &mut self.exchanges,
                 streams: &mut self.streams,
                 next_id: &mut self.next_id,
@@ -666,6 +707,7 @@ struct Ctx<'a, E: Egress> {
     now: Instant,
     config: &'a NetConfig,
     router: &'a Router,
+    tls: Option<&'a TlsInterceptor>,
     exchanges: &'a mut HashMap<ExchangeId, SocketHandle>,
     streams: &'a mut HashMap<StreamId, SocketHandle>,
     next_id: &'a mut u64,
@@ -701,24 +743,48 @@ fn service_flow<E: Egress>(
     }
 
     // Read from the guest.
-    while socket.can_recv() && flow.inbuf.len() < REQUEST_HIGH_WATER {
+    while socket.can_recv() && flow.inbuf.len() + flow.raw_in.len() < REQUEST_HIGH_WATER {
+        let dst = if flow.tls.is_some() {
+            &mut flow.raw_in
+        } else {
+            &mut flow.inbuf
+        };
         let _ = socket.recv(|buf| {
-            flow.inbuf.extend_from_slice(buf);
+            dst.extend_from_slice(buf);
             (buf.len(), ())
         });
     }
-    if !socket.may_recv() {
+    let raw_eof = !socket.may_recv();
+    if flow.tls.is_some() {
+        tls_decrypt(flow);
+    }
+    if raw_eof {
         flow.guest_eof = true;
     }
 
     if !flow.closed && !flow.abort {
         advance(flow, ctx);
+        // The connection may have switched to TLS interception: decrypt what was sniffed.
+        if flow.tls.is_some() && !flow.raw_in.is_empty() {
+            tls_decrypt(flow);
+            if !flow.abort {
+                advance(flow, ctx);
+            }
+        }
+    }
+    if flow.tls.is_some() {
+        tls_encrypt(flow);
     }
 
     // Write to the guest.
-    if !flow.out.is_empty() && socket.may_send() {
-        if let Ok(n) = socket.send_slice(&flow.out) {
-            flow.out.drain(..n);
+    let pending = if flow.tls.is_some() {
+        &mut flow.raw_out
+    } else {
+        &mut flow.out
+    };
+    if !pending.is_empty() && socket.may_send() {
+        if let Ok(n) = socket.send_slice(pending) {
+            pending.drain(..n);
         }
     }
     if flow.abort {
@@ -726,11 +792,77 @@ fn service_flow<E: Egress>(
         flow.kind = FlowKind::Done;
         return true;
     }
-    if flow.close_when_flushed && flow.out.is_empty() && !flow.closed {
+    if flow.close_when_flushed && flow.pending_out() == 0 && !flow.closed {
         socket.close();
         flow.closed = true;
     }
     false
+}
+
+/// Feed TLS records from the guest to rustls and collect the plaintext.
+fn tls_decrypt(flow: &mut Flow) {
+    let Some(tls) = flow.tls.as_mut() else {
+        return;
+    };
+    let mut input = &flow.raw_in[..];
+    let mut failed = false;
+    while !input.is_empty() {
+        match tls.read_tls(&mut input) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        if let Err(e) = tls.process_new_packets() {
+            log::warn!(
+                "tls {}:{}: {e} (does the guest trust the pod CA?)",
+                flow.target.host,
+                flow.target.port
+            );
+            failed = true;
+            break;
+        }
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            match tls.reader().read(&mut buf) {
+                Ok(0) => {
+                    // close_notify from the guest.
+                    flow.guest_eof = true;
+                    break;
+                }
+                Ok(n) => flow.inbuf.extend_from_slice(&buf[..n]),
+                Err(_) => break,
+            }
+        }
+    }
+    let used = flow.raw_in.len() - input.len();
+    flow.raw_in.drain(..used);
+    if failed {
+        // Send the alert rustls queued, then close.
+        flow.raw_in.clear();
+        flow.inbuf.clear();
+        flow.out.clear();
+        flow.kind = FlowKind::Done;
+        flow.close_when_flushed = true;
+        flow.close_notify_sent = true;
+    }
+}
+
+/// Encrypt pending plaintext (and close_notify) into `raw_out`.
+fn tls_encrypt(flow: &mut Flow) {
+    let Some(tls) = flow.tls.as_mut() else {
+        return;
+    };
+    if !flow.out.is_empty() && tls.writer().write_all(&flow.out).is_ok() {
+        flow.out.clear();
+    }
+    if flow.close_when_flushed && flow.out.is_empty() && !flow.close_notify_sent {
+        tls.send_close_notify();
+        flow.close_notify_sent = true;
+    }
+    while tls.wants_write() {
+        if tls.write_tls(&mut flow.raw_out).is_err() {
+            break;
+        }
+    }
 }
 
 /// Release egress resources of a removed connection.
@@ -797,20 +929,40 @@ fn enter<E: Egress>(flow: &mut Flow, sniffed: Sniffed, ctx: &mut Ctx<'_, E>) {
             }
         }
         Sniffed::Tls(sni) => {
+            let has_sni = sni.is_some();
             if let Some(name) = sni {
                 flow.target.host = name;
             }
             let route = ctx.router.route(&flow.target, Protocol::Tls);
-            if route.is_http_level() {
-                // TLS interception lands in a follow-up change; until then HTTPS needs a relay.
+            if !route.is_http_level() {
+                open_stream(flow, route, ctx);
+                return;
+            }
+            let Some(tls) = ctx.tls else {
                 log::warn!(
-                    "tls to {}:{}: interception not available, connection reset",
+                    "tls to {}:{}: interception disabled, connection reset",
                     flow.target.host,
                     flow.target.port
                 );
                 flow.abort = true;
-            } else {
-                open_stream(flow, route, ctx);
+                return;
+            };
+            match tls.accept(has_sni, &flow.target.host) {
+                Ok(conn) => {
+                    flow.tls = Some(Box::new(conn));
+                    // Everything read so far is the ClientHello: hand it to rustls.
+                    flow.raw_in = std::mem::take(&mut flow.inbuf);
+                    flow.kind = FlowKind::Http(HttpConn {
+                        scheme: "https",
+                        route: Some(route),
+                        exchange: None,
+                        closing: false,
+                    });
+                }
+                Err(e) => {
+                    log::warn!("tls: {e}");
+                    flow.abort = true;
+                }
             }
         }
         Sniffed::Other => {
