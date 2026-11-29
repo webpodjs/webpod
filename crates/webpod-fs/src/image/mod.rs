@@ -15,4 +15,4 @@ pub use lazy::{ChunkCache, LazyImage, LazyStats, MemoryChunkCache, NoCache, Rang
 pub use manifest::{Hash, Manifest, ZERO_HASH, hash_chunk};
 #[cfg(not(target_arch = "wasm32"))]
 pub use packed::pack;
-pub use packed::{PackedFetcher, pack_index_len};
+pub use packed::{PackSpan, PackedFetcher, pack_index_len};

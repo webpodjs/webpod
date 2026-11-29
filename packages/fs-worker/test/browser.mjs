@@ -40,8 +40,15 @@ if (process.env.BOOT_DIR) execFileSync("cp", ["-r", process.env.BOOT_DIR, join(f
 
 const roots = { "/dist/": join(pkg, "dist"), "/sdk/": join(repo, "packages/sdk/dist"), "/fixture/": fixture, "/test/": here };
 const types = { ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".wasm": "application/wasm" };
+// LATENCY_MS: added to every request for the boot snapshot (a CDN's round trip).
+const latency = Number(process.env.LATENCY_MS ?? 0);
+let bootRequests = 0;
 const server = createServer(async (req, res) => {
   const url = normalize(new URL(req.url, "http://x").pathname);
+  if (url.startsWith("/fixture/boot/")) {
+    bootRequests++;
+    if (latency) await new Promise((r) => setTimeout(r, latency));
+  }
   const base = Object.keys(roots).find((p) => url.startsWith(p));
   const headers = { "cross-origin-opener-policy": "same-origin", "cross-origin-embedder-policy": "require-corp", "accept-ranges": "bytes" };
   if (!base) return res.writeHead(404, headers).end();
@@ -83,6 +90,7 @@ try {
   for (const c of result.checks) console.log(`${c.ok ? "ok  " : "FAIL"} ${c.name}${c.ok || c.detail === undefined ? "" : " " + JSON.stringify(c.detail)}`);
   if (result.error) console.log("ERROR", result.error);
   if (result.timings && Object.keys(result.timings).length) console.log("timings", JSON.stringify(result.timings));
+  if (bootRequests) console.log(`boot snapshot requests: ${bootRequests}${latency ? ` (${latency} ms each)` : ""}`);
   console.log(result.ok ? "all passed" : "FAILED");
   process.exitCode = result.ok ? 0 : 1;
 } finally {

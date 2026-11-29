@@ -259,6 +259,7 @@ function onAttach(m) {
 async function onStop() {
   stopping = true;
   await Promise.allSettled(pumps);
+  await snapshots?.persistRam().catch(() => {});
   flushEvents();
   await workspace?.close();
   await volumes?.close();
@@ -293,7 +294,10 @@ self.onmessage = async ({ data: m }) => {
         return post({ type: "memory-prefetched", ...(await prefetchMemory(m.name)) });
       case "restore-memory": {
         const r = await restoreMemory(m);
-        return post({ type: "memory-restored", ...r }, [r.deviceState.buffer]);
+        post({ type: "memory-restored", ...r }, [r.deviceState.buffer]);
+        // A boot snapshot's RAM is stored once the pod is up (import kept it in memory).
+        setTimeout(() => snapshots?.persistRam().catch((e) => log("warn", `persist RAM: ${e?.message ?? e}`)), 3000);
+        return;
       }
       case "fetch-boot-snapshot": {
         needSnapshots();
