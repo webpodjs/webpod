@@ -120,6 +120,16 @@ const w = await pod.fs.watch("/workspace", (events) => { // [{ type: "create" | 
 await w.close();
 ```
 
+Tar archives of any `PodFs` tree (POSIX ustar with pax headers: modes, mtimes, symlinks, long and
+UTF-8 names; tar's GNU and POSIX formats read back), e.g. a project download or a copy into
+another pod:
+
+```ts
+import { exportTar, importTar } from "@webpod/sdk";
+const tar = await new Response(exportTar(pod.fs, "/workspace")).blob(); // files read as it streams
+await importTar(other.fs, tar, "/workspace"); // -> { files, dirs, symlinks, skipped }; skips ".."
+```
+
 ## Engine (webpod-host)
 
 `Pod.boot({ engine: { manifestUrl } })` starts the engine Worker named by the manifest, attaches the
