@@ -666,3 +666,70 @@ fn install_ca_appends_to_trust_stores_and_env() {
     }
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn fs_notify_replays_external_changes_for_inotify() {
+    use std::os::unix::fs::MetadataExt;
+    let mut host = Host::start();
+    let root = scratch("notify");
+    std::fs::create_dir_all(&root).unwrap();
+    let (a, b, gone) = (
+        format!("{root}/a"),
+        format!("{root}/b"),
+        format!("{root}/gone"),
+    );
+    std::fs::write(&a, b"page edit").unwrap();
+    std::fs::write(&b, b"new from page").unwrap();
+    let before = std::fs::metadata(&a).unwrap();
+    // The agent's own inotify watch stands in for a guest watcher (vite, nodemon, ...).
+    host.ok(FsOp::Watch {
+        watch: 1,
+        path: root.clone(),
+        recursive: true,
+    });
+
+    let change = |kind, path: &str| FsEvent {
+        kind,
+        path: path.to_string(),
+    };
+    host.send(HostMsg::FsNotify {
+        changes: vec![
+            change(FsEventKind::Modify, &a),
+            change(FsEventKind::Create, &b),
+            change(FsEventKind::Delete, &gone),
+            change(FsEventKind::Overflow, &root),
+        ],
+    });
+    let want = [
+        change(FsEventKind::Modify, &a),
+        change(FsEventKind::Create, &b),
+        change(FsEventKind::Create, &gone),
+        change(FsEventKind::Delete, &gone),
+    ];
+    let mut seen: Vec<FsEvent> = Vec::new();
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while !want.iter().all(|w| seen.contains(w)) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "missing events, saw {seen:?}"
+        );
+        match host.recv() {
+            GuestMsg::FsEvents { events, .. } => seen.extend(events),
+            m => panic!("unexpected {m:?}"),
+        }
+    }
+    // Replays leave content and timestamps alone and no temp files behind.
+    let after = std::fs::metadata(&a).unwrap();
+    assert_eq!(
+        (after.mtime(), after.mtime_nsec()),
+        (before.mtime(), before.mtime_nsec())
+    );
+    assert_eq!(std::fs::read(&b).unwrap(), b"new from page");
+    let mut names: Vec<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["a", "b"]);
+    std::fs::remove_dir_all(&root).unwrap();
+}

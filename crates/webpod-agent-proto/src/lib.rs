@@ -19,6 +19,11 @@
 //! state. [`FsOp::Watch`] registers an inotify watch whose coalesced changes arrive as
 //! [`GuestMsg::FsEvents`] until [`FsOp::Unwatch`].
 //!
+//! [`HostMsg::FsNotify`] (no reply) reports changes the host made behind the guest's back (shared
+//! workspace written from the page); the agent replays each through the guest VFS so inotify
+//! watchers notice: modify -> utimensat with unchanged times (IN_ATTRIB), create -> rename away and
+//! back (IN_MOVED_FROM/TO), delete -> create-exclusive + unlink (IN_CREATE + IN_DELETE).
+//!
 //! TLS interception: [`HostMsg::InstallCa`] hands the agent the Pod's root CA certificate (PEM,
 //! never the key). The agent appends it to every trust store it finds and sets the CA environment
 //! variables for processes it spawns, then answers with [`GuestMsg::CaInstalled`].
@@ -216,6 +221,10 @@ pub enum HostMsg {
     InstallCa {
         req: u32,
         pem: String,
+    },
+    /// Changes made outside the guest; Overflow entries are ignored.
+    FsNotify {
+        changes: Vec<FsEvent>,
     },
 }
 
@@ -450,6 +459,7 @@ mod tag {
     pub const H_OUTPUT_ACK: u8 = 0x07;
     pub const H_FS: u8 = 0x08;
     pub const H_INSTALL_CA: u8 = 0x09;
+    pub const H_FS_NOTIFY: u8 = 0x0a;
 
     pub const G_HELLO: u8 = 0x81;
     pub const G_SPAWNED: u8 = 0x82;
@@ -516,6 +526,10 @@ impl Message for HostMsg {
             HostMsg::InstallCa { req, pem } => {
                 w.u8(tag::H_INSTALL_CA).u32(*req).str(pem);
             }
+            HostMsg::FsNotify { changes } => {
+                w.u8(tag::H_FS_NOTIFY);
+                encode_events(&mut w, changes);
+            }
         }
     }
 
@@ -567,10 +581,38 @@ impl Message for HostMsg {
                 req: r.u32()?,
                 pem: r.str()?,
             },
+            tag::H_FS_NOTIFY => HostMsg::FsNotify {
+                changes: decode_events(&mut r)?,
+            },
             t => return Err(DecodeError::UnknownTag(t)),
         };
         r.finish(msg)
     }
+}
+
+fn encode_events(w: &mut Writer<'_>, events: &[FsEvent]) {
+    w.u32(events.len() as u32);
+    for e in events {
+        w.u8(e.kind as u8).str(&e.path);
+    }
+}
+
+fn decode_events(r: &mut Reader<'_>) -> Result<Vec<FsEvent>, DecodeError> {
+    (0..r.len()?)
+        .map(|_| {
+            let kind = match r.u8()? {
+                1 => FsEventKind::Create,
+                2 => FsEventKind::Modify,
+                3 => FsEventKind::Delete,
+                4 => FsEventKind::Overflow,
+                _ => return Err(DecodeError::BadValue("fs event kind")),
+            };
+            Ok(FsEvent {
+                kind,
+                path: r.str()?,
+            })
+        })
+        .collect()
 }
 
 fn encode_fs_op(w: &mut Writer<'_>, op: &FsOp) {
@@ -759,10 +801,8 @@ impl Message for GuestMsg {
                 encode_fs_result(&mut w, result);
             }
             GuestMsg::FsEvents { watch, events } => {
-                w.u8(tag::G_FS_EVENTS).u32(*watch).u32(events.len() as u32);
-                for e in events {
-                    w.u8(e.kind as u8).str(&e.path);
-                }
+                w.u8(tag::G_FS_EVENTS).u32(*watch);
+                encode_events(&mut w, events);
             }
             GuestMsg::CaInstalled {
                 req,
@@ -821,25 +861,10 @@ impl Message for GuestMsg {
                 req: r.u32()?,
                 result: decode_fs_result(&mut r)?,
             },
-            tag::G_FS_EVENTS => {
-                let watch = r.u32()?;
-                let events = (0..r.len()?)
-                    .map(|_| {
-                        let kind = match r.u8()? {
-                            1 => FsEventKind::Create,
-                            2 => FsEventKind::Modify,
-                            3 => FsEventKind::Delete,
-                            4 => FsEventKind::Overflow,
-                            _ => return Err(DecodeError::BadValue("fs event kind")),
-                        };
-                        Ok(FsEvent {
-                            kind,
-                            path: r.str()?,
-                        })
-                    })
-                    .collect::<Result<_, _>>()?;
-                GuestMsg::FsEvents { watch, events }
-            }
+            tag::G_FS_EVENTS => GuestMsg::FsEvents {
+                watch: r.u32()?,
+                events: decode_events(&mut r)?,
+            },
             tag::G_CA_INSTALLED => {
                 let req = r.u32()?;
                 let bundle = if r.bool()? { Some(r.str()?) } else { None };
@@ -1050,6 +1075,18 @@ mod tests {
             HostMsg::InstallCa {
                 req: 13,
                 pem: "-----BEGIN CERTIFICATE-----\n".into(),
+            },
+            HostMsg::FsNotify {
+                changes: vec![
+                    FsEvent {
+                        kind: FsEventKind::Modify,
+                        path: "/workspace/a".into(),
+                    },
+                    FsEvent {
+                        kind: FsEventKind::Delete,
+                        path: "/workspace/b".into(),
+                    },
+                ],
             },
         ]
     }

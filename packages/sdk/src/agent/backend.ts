@@ -1,7 +1,7 @@
 import { WebPodError } from "../errors.js";
 import { createFsRouter } from "../fs-router.js";
 import { SIGNAL_NUMBERS } from "../types.js";
-import type { BackendProcess, BackendSpawnRequest, ExitStatus, PodBackend, PodFs, PtySize, Signal } from "../types.js";
+import type { BackendProcess, BackendSpawnRequest, ExitStatus, FsEvent, PodBackend, PodFs, PtySize, Signal } from "../types.js";
 import { AgentFs, errnoError } from "./fs.js";
 import {
   DEFAULT_WINDOW,
@@ -52,6 +52,11 @@ export interface AgentBackend extends PodBackend {
   readonly agent: string;
   /** Appends a CA certificate to the guest's trust stores (idempotent). */
   installCa(pem: string): Promise<CaInstallResult>;
+  /**
+   * Tells the guest about changes made outside it (e.g. the page writing the shared workspace) so
+   * inotify watchers in the guest fire. Fire and forget.
+   */
+  notifyChanges(changes: FsEvent[]): Promise<void>;
 }
 
 const SIGNAL_NAMES = new Map<number, Signal>(Object.entries(SIGNAL_NUMBERS).map(([k, v]) => [v, k as Signal]));
@@ -342,9 +347,13 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
     for (const w of result.warnings) console.warn(`webpod-agent: CA: ${w}`);
   }
 
+  const EVENT_KINDS = { create: 1, modify: 2, delete: 3, overflow: 4 } as const;
+
   return {
     agent,
     installCa,
+    notifyChanges: (changes) =>
+      send({ type: "fsNotify", changes: changes.map((c) => ({ kind: EVENT_KINDS[c.type], path: c.path })) }),
     fs: createFsRouter(agentFs, options.mounts),
     spawn(req: BackendSpawnRequest): BackendProcess {
       const id = nextId++;

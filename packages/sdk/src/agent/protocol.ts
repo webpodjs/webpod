@@ -60,7 +60,8 @@ export type HostMsg =
   | { type: "resize"; id: number; size: PtySizeMsg }
   | { type: "outputAck"; id: number; stream: OutputStreamId; bytes: number }
   | { type: "fs"; req: number; op: FsOp }
-  | { type: "installCa"; req: number; pem: string };
+  | { type: "installCa"; req: number; pem: string }
+  | { type: "fsNotify"; changes: FsEventMsg[] };
 
 export type GuestMsg =
   | { type: "hello"; version: number; agent: string }
@@ -169,6 +170,10 @@ export function encodeHostMsg(msg: HostMsg): Uint8Array {
       break;
     case "installCa":
       w.u8(0x09).u32(msg.req).str(msg.pem);
+      break;
+    case "fsNotify":
+      w.u8(0x0a).u32(msg.changes.length);
+      for (const c of msg.changes) w.u8(c.kind).str(c.path);
       break;
   }
   return w.frame();

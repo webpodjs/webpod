@@ -187,6 +187,9 @@ fn handle(msg: HostMsg, procs: &Procs, watches: &Watches, out: &Sender<GuestMsg>
                 proc.window(stream).release(bytes);
             }
         }
+        HostMsg::FsNotify { changes } => {
+            thread::spawn(move || fs::replay(&changes));
+        }
         HostMsg::InstallCa { req, pem } => {
             let out = out.clone();
             thread::spawn(move || {

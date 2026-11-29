@@ -212,6 +212,24 @@ test("installCa via the SDK (sysroot)", { skip }, async () => {
   }
 });
 
+test("notifyChanges makes guest watchers fire", { skip }, () =>
+  withPod(async (pod, backend) => {
+    const root = scratch("notify");
+    await pod.fs.mkdir(root);
+    await pod.fs.writeFile(`${root}/a`, "x");
+    const seen = [];
+    const watcher = await pod.fs.watch(root, (events) => seen.push(...events));
+    await backend.notifyChanges([{ type: "modify", path: `${root}/a` }, { type: "delete", path: `${root}/gone` }]);
+    const deadline = Date.now() + 5000;
+    const has = (type, path) => seen.some((e) => e.type === type && e.path === path);
+    while (!(has("modify", `${root}/a`) && has("delete", `${root}/gone`)) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.ok(has("modify", `${root}/a`) && has("delete", `${root}/gone`), JSON.stringify(seen));
+    await watcher.close();
+    await pod.fs.rm(root, { recursive: true });
+  }));
+
 test("codec rejects malformed frames", () => {
   const d = new FrameDecoder();
   d.push(new Uint8Array([0, 0, 0, 0]));

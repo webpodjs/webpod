@@ -36,6 +36,7 @@ strings are `u32 LE length` + bytes (strings UTF-8). Body at most 1 MiB; data ch
 | 0x07 | OutputAck | id, stream u8 (1 stdout, 2 stderr), bytes u32 |
 | 0x08 | Fs | req u32, op u8, op fields (below) |
 | 0x09 | InstallCa | req u32, pem str |
+| 0x0a | FsNotify | [(kind u8, path str)] — no reply |
 
 | Tag | Guest -> host | Fields |
 |---|---|---|
@@ -90,6 +91,12 @@ without per-file state in the guest.
 FsResult kinds: 0 error (errno i32, message str), 1 Unit, 2 Stat (type u8: 1 file 2 dir
 3 symlink 4 other, mode u32, size u64, mtime_ms i64), 3 Entries [(name str, type u8)], 4 Path str,
 5 Data bytes.
+
+FsNotify reports changes the host made behind the guest (shared workspace written by the page);
+the agent replays each through the guest VFS so inotify watchers (vite, nodemon, chokidar,
+watchdog, inotifywait) fire: modify -> `utimensat` with the current times (IN_ATTRIB, nothing
+changes), create -> rename to `<path>.~wp` and back (IN_MOVED_FROM/TO), delete -> create-exclusive
+then unlink (IN_CREATE + IN_DELETE). The host should suppress the echo of these on its side.
 
 Watches use inotify (recursive watches follow new directories, not symlinks). Events are batched
 until 30 ms of quiet (at most 200 ms or 512 events per batch); repeats and a modify right after a
