@@ -15,7 +15,8 @@
     <h1>Agent code sandbox</h1>
     <p id="status">Booting the pod…</p>
     <div class="row">
-      <label>Allowed hosts <input id="allow" size="40" value="api.github.com" /></label>
+      <label>Allowed hosts <input id="allow" size="30" value="api.github.com" /></label>
+      <label title="raw TCP through the dev relay (devRelay in vite.config.js; see the README)">TCP <input id="tcp" size="18" placeholder="github.com:22" /></label>
       <label>Timeout (s) <input id="timeout" type="number" value="20" min="1" style="width: 4em" /></label>
     </div>
     <textarea id="code" spellcheck="false">import { writeFileSync, readdirSync } from "node:fs";

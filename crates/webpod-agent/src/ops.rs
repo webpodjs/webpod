@@ -110,7 +110,14 @@ pub fn reseed(unix_ms: u64, entropy: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Mounts `source` on `target`, unless it is mounted there with that type already (a guest init
+/// that still mounts it, or a resumed guest that kept it).
 pub fn mount(source: &str, target: &str, fstype: &str, options: &str) -> io::Result<()> {
+    if std::fs::read_to_string("/proc/self/mounts")
+        .is_ok_and(|m| mounted_in(&m, source, target, fstype))
+    {
+        return Ok(());
+    }
     std::fs::create_dir_all(target)?;
     let c = |s: &str| CString::new(s).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL));
     let (src, tgt, fs, opts) = (
@@ -133,4 +140,47 @@ pub fn mount(source: &str, target: &str, fstype: &str, options: &str) -> io::Res
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Whether `mounts` (the text of /proc/mounts) lists `source` on `target` as `fstype`.
+fn mounted_in(mounts: &str, source: &str, target: &str, fstype: &str) -> bool {
+    // Fields escape space, tab, newline and backslash as octal (\040, \011, \012, \134).
+    let unescape = |f: &str| {
+        f.replace("\\040", " ")
+            .replace("\\011", "\t")
+            .replace("\\012", "\n")
+            .replace("\\134", "\\")
+    };
+    let trim = |p: &str| match p.trim_end_matches('/') {
+        "" => "/".to_string(),
+        t => t.to_string(),
+    };
+    mounts.lines().any(|line| {
+        let mut f = line.split(' ');
+        match (f.next(), f.next(), f.next()) {
+            (Some(s), Some(t), Some(ty)) => {
+                unescape(s) == source && trim(&unescape(t)) == trim(target) && ty == fstype
+            }
+            _ => false,
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mounted_in;
+
+    #[test]
+    fn mounts_are_recognised() {
+        let mounts = "overlay / overlay rw,relatime 0 0\n\
+                      webpod-ws /workspace 9p rw,trans=virtio 0 0\n\
+                      /dev/vdb /my\\040data ext4 rw 0 0\n";
+        assert!(mounted_in(mounts, "webpod-ws", "/workspace", "9p"));
+        assert!(mounted_in(mounts, "webpod-ws", "/workspace/", "9p"));
+        assert!(!mounted_in(mounts, "webpod-ws", "/workspace", "ext4"));
+        assert!(!mounted_in(mounts, "other", "/workspace", "9p"));
+        assert!(!mounted_in(mounts, "webpod-ws", "/work", "9p"));
+        assert!(mounted_in(mounts, "/dev/vdb", "/my data", "ext4"));
+        assert!(mounted_in(mounts, "overlay", "/", "overlay"));
+    }
 }

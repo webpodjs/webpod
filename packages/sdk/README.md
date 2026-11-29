@@ -129,6 +129,30 @@ isolation (`SharedArrayBuffer`). `engine.net` / `engine.blocks` attach device Wo
 lower-level `PodHost` and the ring classes (`RingProducer`, `RingConsumer`, `waitReadable`,...)
 are exported for those Workers.
 
+With a shared workspace (`fsWorker(url, { workspace: { mountPoint } })`), the guest mounts it when the
+agent first answers (after a cold boot or a resume), not from its init, so build-time boot
+snapshots are taken before any 9p attach; `Pod.boot` resolves once it is mounted.
+
+The engine Worker starts while the FS Worker opens its volumes (`engine.prepare`, default true):
+engines that support `prepare` compile and instantiate the engine and start its threads meanwhile,
+so the boot itself only runs QEMU's main (about 0.1–0.3 s off a warm resume). To start it earlier,
+e.g. on page load, pass `engine.prepared: PodHost.prepare({ manifestUrl, memoryBytes })`; a prepared
+engine serves one boot.
+
+## Hidden pages
+
+Browsers throttle hidden pages. Chromium and Firefox run a hidden page's main-thread timers at
+about 1 Hz, so the host pumps the console, agent and QMP rings in a Worker (`engine.pumps`,
+default `"worker"`) and the guest keeps its speed. Safari freezes a background tab's JavaScript
+entirely after about 7 s (a covered window is only throttled): the pod, the agent connection and
+pending commands stop until the tab is visible again. That is WebKit platform behaviour; nothing in
+the page can keep running.
+
+Boot and command timeouts (`engine.engineTimeoutMs`, `engine.bootTimeoutMs`, agent, QMP and device
+Worker requests) count visible time only, so a pod booted or used in a background tab does not fail
+for time it never got. A timeout that fires after the page was hidden during the wait says so:
+`guest agent did not say hello (page hidden for 37 s meanwhile, not counted)`.
+
 ## Guest networking (egress)
 
 `engine.net: netWorker("/net-worker/worker.js")` attaches the net Worker (`packages/net-worker`,
@@ -151,6 +175,16 @@ const pod = await Pod.boot({
 The pod CA (certificate only) comes from the net Worker and becomes the agent's default
 `caCertificate`, so guest tools trust intercepted HTTPS. `getToken` runs in the page; the Worker
 asks for a token per relay connection (docs/relay-protocol.md, "Issuing tokens").
+
+Pods of one page on the same LAN reach each other by name (NET-506):
+
+```ts
+const db = await Pod.boot({ engine: { manifestUrl, net: netWorker(url) }, network: { lan: "dev", hostname: "db" } });
+const app = await Pod.boot({ engine: { manifestUrl, net: netWorker(url) }, network: { lan: { name: "dev", allow: ["db:5432"] }, hostname: "app" } });
+await app.exec("sh", ["-c", "psql -h db..."]); // any protocol; app may only open db:5432
+```
+
+Each member gets a stable /26 in 198.19.0.0/16 from its host name (packages/net-worker README).
 
 ## Snapshots
 

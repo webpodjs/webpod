@@ -1,10 +1,13 @@
 import { type AgentBackend, createAgentBackend } from "../agent/backend.js";
 import type { PodBackend, PodConfig, PodFs } from "../types.js";
 import type { ByteChannel } from "./channel.js";
-import { type BlockAttachment, type BootEvent, type EngineWorker, type EngineExit, type EngineManifest, type NetAttachment, PodHost } from "./controller.js";
+import { type BlockAttachment, type BootEvent, type EngineWorker, type EngineExit, type EngineManifest, type NetAttachment, PodHost, type PreparedEngine, type ShareAttachment } from "./controller.js";
 import type { FsEphemeral, FsWorkerAttachment, NetPortSink, SnapshotInfo } from "./devices.js";
 import type { FsEvent } from "../types.js";
 import { WebPodError } from "../errors.js";
+import { snapshotBinding } from "./binding.js";
+import { constrainedDevice } from "../features.js";
+import { hiddenNote, visibleDeadline, visibleTimeout } from "../timers.js";
 import { createWorkspaceFs } from "../fs/workspace.js";
 import type { NetworkOptions } from "../net/options.js";
 
@@ -53,8 +56,25 @@ export interface EngineOptions {
   createPumpWorker?: () => import("./channel.js").PumpWorker;
   /** Guest console output from the first byte, e.g. to show boot messages (pod.console still gets everything). */
   onConsole?: (bytes: Uint8Array) => void;
-  /** Milliseconds until the engine reports its channels. Default 60000. */
+  /**
+   * Milliseconds until the engine reports its channels. Default 60000. This and the other boot and
+   * command timeouts count visible time only: a hidden page pauses them (browsers throttle hidden
+   * pages, Safari freezes them), and their errors say when the page was hidden meanwhile.
+   */
   engineTimeoutMs?: number;
+  /**
+   * TCG translation buffer in MiB. QEMU-Wasm commits it whole (engine memory = RAM + tbSize +
+   * 256 MiB); a boot uses about 80 MB of it. Default 256, 128 on phones, tablets and devices with
+   * at most 4 GB (`navigator.deviceMemory`).
+   */
+  tbSize?: number;
+  /**
+   * Start the engine while the FS Worker opens its volumes: engines with `prepare` compile,
+   * instantiate and start their threads meanwhile. Default true.
+   */
+  prepare?: boolean;
+  /** An engine started ahead with `PodHost.prepare` (e.g. on page load), for this boot. */
+  prepared?: PreparedEngine | Promise<PreparedEngine>;
   /** Milliseconds from channels to the agent's hello (guest boot). Default 120000. */
   bootTimeoutMs?: number;
 }
@@ -91,32 +111,47 @@ export interface PodSnapshots {
 
 const STATE_FILE = "/tmp/webpod-snapshot.state";
 
-/** What a memory snapshot is bound to: resuming on anything else would corrupt the guest. */
+/**
+ * Shared folders are mounted once the agent answers, after a cold boot and after a resume, not by
+ * the guest's init: build-time boot snapshots are taken before any 9p attach (upstream virtio-9p
+ * blocks migration once attached). A share mounted already (a resumed guest, or an older init
+ * that still mounts it) is skipped by the agent or reported busy. Pod.boot resolves after this,
+ * so nothing sees the mount point before. A failed mount leaves the guest without it (warned).
+ */
+async function mountShares(agent: AgentBackend, shares: ShareAttachment[], host: PodHost, onLog?: (level: string, text: string) => void): Promise<void> {
+  for (const s of shares) {
+    if (!s.mountPoint) continue;
+    try {
+      await agent.mount(s.id, s.mountPoint, "9p", `trans=virtio,version=9p2000.L,msize=${s.msize},cache=none,access=client,posixacl`);
+      host.mark(`mounted ${s.mountPoint}`);
+    } catch (e) {
+      // The virtio channel of a mounted tag is busy: an older agent that did not check.
+      if ((e as WebPodError).code === "EBUSY") host.mark(`mounted ${s.mountPoint} (already)`);
+      else onLog?.("warn", `mount ${s.id} on ${s.mountPoint}: ${(e as Error).message}`);
+    }
+  }
+}
+
 /** Snapshot metadata is string-valued (FS Worker snapshot index). */
 const stringMeta = (meta: Record<string, unknown>): Record<string, string> =>
   Object.fromEntries(Object.entries(meta).map(([k, v]) => [k, typeof v === "string" ? v : JSON.stringify(v)]));
 
-function binding(host: PodHost, config: PodConfig, cmdline: string): Record<string, string> {
-  return stringMeta({
-    // Prefer the build's identity (commit + wasm hash) over file names.
-    engine: host.manifest.build ?? host.manifest.assets?.wasm ?? host.manifest.engine,
-    machine: `${host.manifest.arch}/pc`,
-    cpus: config.cpus,
-    ram: host.ram.reduce((n, r) => n + r.size, 0),
-    devices: host.devices.map((d) => `${d.slot}:${d.class}:${d.serial ?? d.name ?? d.id}:${d.sizeBytes ?? ""}`).join(","),
-    kernel: host.manifest.kernel ?? host.manifest.assets?.data ?? "",
-    cmdline,
-  });
-}
+/** What a memory snapshot is bound to (docs/design/snapshot.md §2): resuming on anything else would corrupt the guest. */
+const binding = async (host: PodHost): Promise<Record<string, string>> => snapshotBinding(host.manifest, host.boot, await host.engineArgs());
 
 async function qmpUntil(host: PodHost, command: string, done: (r: { status?: string }) => boolean, timeoutMs = 30000): Promise<{ status?: string }> {
-  const until = Date.now() + timeoutMs;
-  for (;;) {
-    const r = await host.qmp!.execute<{ status?: string }>(command);
-    if (done(r)) return r;
-    if (r.status === "failed") throw new WebPodError("EIO", `${command}: ${JSON.stringify(r)}`);
-    if (Date.now() > until) throw new WebPodError("EIO", `${command} timed out (${r.status})`);
-    await new Promise((res) => setTimeout(res, 20));
+  let expired: string | undefined;
+  const cancel = visibleTimeout(timeoutMs, (hidden) => (expired = hiddenNote(hidden)));
+  try {
+    for (;;) {
+      const r = await host.qmp!.execute<{ status?: string }>(command);
+      if (done(r)) return r;
+      if (r.status === "failed") throw new WebPodError("EIO", `${command}: ${JSON.stringify(r)}`);
+      if (expired !== undefined) throw new WebPodError("EIO", `${command} timed out (${r.status})${expired}`);
+      await new Promise((res) => setTimeout(res, 20));
+    }
+  } finally {
+    cancel();
   }
 }
 
@@ -124,33 +159,75 @@ async function qmpUntil(host: PodHost, command: string, done: (r: { status?: str
 export async function createEngineBackend(config: PodConfig, options: EngineOptions): Promise<EngineBackend> {
   // The persistent volume name keys the pod CA too, so its fingerprint survives reboots.
   if (options.network || config.persist) options.net?.configure?.(options.network ?? {}, config.persist);
-  const fs = typeof options.fs === "function" ? await options.fs() : options.fs;
+  const tbSize = options.tbSize ?? (constrainedDevice() ? 128 : 256);
+  const prepare = (): Promise<PreparedEngine> | undefined => {
+    if (options.prepare === false) return undefined;
+    const p = PodHost.prepare({ manifestUrl: options.manifestUrl, memoryBytes: config.memoryBytes, tbSize, createWorker: options.createWorker, loadManifest: options.loadManifest });
+    p.catch(() => {}); // reported by the boot that awaits it
+    return p;
+  };
+  // The engine starts while the FS Worker opens (or restores) its volumes.
+  const openFs = async (prepared: Promise<PreparedEngine> | undefined) => {
+    try {
+      return typeof options.fs === "function" ? await options.fs() : options.fs;
+    } catch (e) {
+      void prepared?.then((p) => p.terminate(), () => {});
+      throw e;
+    }
+  };
+  const prepared = options.prepared ? Promise.resolve(options.prepared) : prepare();
+  const fs = await openFs(prepared);
   if (options.snapshot) {
     try {
-      return await bootEngine(config, options, fs, options.snapshot);
+      return await bootEngine(config, options, fs, options.snapshot, prepared, tbSize);
     } catch (e) {
       if (options.snapshotFallback === false || typeof options.fs !== "function") throw e;
       options.onLog?.("warn", `snapshot ${options.snapshot} not resumed (${(e as Error).message}); cold boot`);
-      return bootEngine(config, options, await options.fs(), undefined);
+      const again = prepare();
+      return bootEngine(config, options, await openFs(again), undefined, again, tbSize);
     }
   }
-  return bootEngine(config, options, fs, undefined);
+  return bootEngine(config, options, fs, undefined, prepared, tbSize);
 }
 
-async function bootEngine(config: PodConfig, options: EngineOptions, fsAttachment: FsWorkerAttachment | undefined, snapshot: string | undefined): Promise<EngineBackend> {
+async function bootEngine(
+  config: PodConfig,
+  options: EngineOptions,
+  fsAttachment: FsWorkerAttachment | undefined,
+  snapshot: string | undefined,
+  preparing: Promise<PreparedEngine> | undefined,
+  tbSize: number,
+): Promise<EngineBackend> {
+  let extraBlocks: BlockAttachment[];
+  try {
+    extraBlocks = (typeof options.blocks === "function" ? await options.blocks() : options.blocks) ?? [];
+  } catch (e) {
+    void preparing?.then((p) => p.terminate(), () => {});
+    throw e;
+  }
+  // The FS Worker reads (and decompresses) the snapshot's RAM while the engine boots, so
+  // restore-memory only copies it. Its requests run in order: restore-memory needs no wait for this.
+  const prefetch =
+    snapshot !== undefined && fsAttachment
+      ? fsAttachment.worker.request({ type: "prefetch-memory", name: snapshot }, (m) => m.type === "memory-prefetched" && m.name === snapshot)
+      : undefined;
+  prefetch?.catch(() => {}); // an FS Worker without it (or a missing snapshot) fails restore-memory instead
+  const prepared = preparing ? await preparing : undefined;
   const host = await PodHost.start({
+    prepared,
     incoming: snapshot !== undefined,
     manifestUrl: options.manifestUrl,
     memoryBytes: config.memoryBytes,
     cpus: config.cpus,
     cmdline: options.cmdline,
     net: options.net,
-    blocks: [...(fsAttachment?.blocks ?? []), ...((typeof options.blocks === "function" ? await options.blocks() : options.blocks) ?? [])],
+    blocks: [...(fsAttachment?.blocks ?? []), ...extraBlocks],
     shares: fsAttachment?.shares,
     createWorker: options.createWorker,
     loadManifest: options.loadManifest,
     onLog: options.onLog,
     bootTimeoutMs: options.engineTimeoutMs,
+    tbSize,
     pumps: options.pumps,
     createPumpWorker: options.createPumpWorker,
   });
@@ -186,19 +263,16 @@ async function bootEngine(config: PodConfig, options: EngineOptions, fsAttachmen
       if (line.length > 4096) line = line.slice(-4096);
     }
   })().catch(() => {});
-  const cmdline = [host.manifest.defaultCmdline, options.cmdline].filter(Boolean).join(" ");
   if (snapshot !== undefined) {
+    void prefetch?.then((m) => host.mark(`ram prefetched (${Math.round(Number(m.bytes ?? 0) / 1e6)} MB)`), () => {});
     try {
       if (!host.qmp || !fsAttachment) throw new WebPodError("UNSUPPORTED", "engine or FS Worker cannot restore memory snapshots");
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const blocks = await Promise.race([
-        host.ramReady,
-        new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new WebPodError("UNSUPPORTED", "engine did not announce guest RAM")), 30000))),
-      ]).finally(() => clearTimeout(timer));
+      const ramDeadline = visibleDeadline(30000, (note) => new WebPodError("UNSUPPORTED", `engine did not announce guest RAM${note}`));
+      const blocks = await Promise.race([host.ramReady, ramDeadline.promise]).finally(ramDeadline.cancel);
       if (blocks.length !== 1) throw new WebPodError("UNSUPPORTED", `cannot restore ${blocks.length} RAM blocks`);
       const [ram] = blocks;
       const restored = await fsAttachment.worker.request(
-        { type: "restore-memory", name: snapshot, memory: host.memory, ramOffset: ram.offset, ramSize: ram.size, meta: binding(host, config, cmdline), fresh: true },
+        { type: "restore-memory", name: snapshot, memory: host.memory, ramOffset: ram.offset, ramSize: ram.size, meta: await binding(host), fresh: true },
         (m) => m.type === "memory-restored" && m.name === snapshot,
       );
       host.mark("ram restored");
@@ -240,6 +314,7 @@ async function bootEngine(config: PodConfig, options: EngineOptions, fsAttachmen
     // A resumed guest has the snapshot's clock and RNG state: reset both (every resumed Pod would
     // otherwise share the same RNG).
     if (snapshot !== undefined) await agent.reseed();
+    await mountShares(agent, fsAttachment?.shares ?? [], host, options.onLog);
   } catch (e) {
     await host.stop();
     throw e;
@@ -286,6 +361,8 @@ async function bootEngine(config: PodConfig, options: EngineOptions, fsAttachmen
     async snapshotMemory(name, meta = {}) {
       if (!host.qmp || host.ram.length !== 1 || !fs) throw new WebPodError("UNSUPPORTED", "engine or FS Worker cannot take memory snapshots");
       const [ram] = host.ram;
+      // Before the guest is paused: an engine that cannot bind snapshots fails here.
+      const bound = { ...stringMeta(meta), ...(await binding(host)) };
       // Fewer non-zero pages: drop the guest's page cache first.
       await ready.spawn({ command: "sh", args: ["-c", "sync; echo 3 > /proc/sys/vm/drop_caches"] }).exit.catch(() => {});
       const qmp = host.qmp;
@@ -297,7 +374,7 @@ async function bootEngine(config: PodConfig, options: EngineOptions, fsAttachmen
         const deviceState = await host.engineFs("read", STATE_FILE);
         if (!deviceState) throw new WebPodError("EIO", "engine returned no device state");
         const reply = await fs.worker.request(
-          { type: "snapshot-memory", name, memory: host.memory, ramOffset: ram.offset, ramSize: ram.size, deviceState, meta: { ...stringMeta(meta), ...binding(host, config, cmdline) } },
+          { type: "snapshot-memory", name, memory: host.memory, ramOffset: ram.offset, ramSize: ram.size, deviceState, meta: bound },
           (m) => m.type === "snapshot-memory",
           [deviceState.buffer],
         );

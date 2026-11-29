@@ -22,10 +22,23 @@ export interface NetworkOptions {
    * expired token), issued by your backend.
    */
   relay?: { url: string; token?: string; getToken?: () => string | Promise<string> };
-  /** First match wins; then HTTP/TLS -> fetch, WebSocket -> websocket, TCP -> relay or deny. */
+  /** First match wins; then HTTP/TLS -> fetch, WebSocket -> websocket, TCP and UDP -> relay or deny (DNS stays local unless a rule routes port 53). */
   routes?: NetworkRoute[];
   /** Link MTU; must match the engine's virtio-net host_mtu. Default 65520 (the QEMU-Wasm engine's). */
   mtu?: number;
+  /**
+   * Join a LAN with the other pods of this page that use the same name (NET-506): their guests
+   * reach each other by host name over any protocol (`curl http://pod-b:8000`). `allow` limits
+   * the peers and ports this guest may open connections to (`["pod-b:8000", "db:5432-5433",
+   * "*:22", "cache"]`; `[]`: none); replies always pass. Default: every peer.
+   */
+  lan?: string | { name: string; allow?: string[] };
+  /**
+   * This pod's name on the LAN (a DNS label). It also picks the pod's link (one /26 per name in
+   * 198.19.0.0/16), so addresses survive reboots and snapshot restores. Default: the persistent
+   * volume name, else `pod-<n>`.
+   */
+  hostname?: string;
 }
 
 /** The structured-clone-safe part of the options, for the net Worker. */

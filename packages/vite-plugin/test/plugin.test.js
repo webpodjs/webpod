@@ -1,7 +1,8 @@
 // The plugin against a real Vite dev server and build (node --test, after npm run build).
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { createHmac } from "node:crypto";
+import { dirname, join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { build, createServer } from "vite";
@@ -15,20 +16,23 @@ for (let i = 0; i < image.length; i++) image[i] = (i * 31) & 0xff;
 function fixture() {
   mkdirSync(join(dir, "app"), { recursive: true });
   writeFileSync(join(dir, "app/index.html"), '<!doctype html><script type="module" src="/main.js"></script>');
-  writeFileSync(join(dir, "app/main.js"), 'import { bootPod, urls } from "virtual:webpod";\nwindow.boot = bootPod;\nconsole.log(urls);\n');
+  writeFileSync(join(dir, "app/main.js"), 'import { bootPod, devRelay, urls } from "virtual:webpod";\nwindow.boot = bootPod;\nconsole.log(urls, devRelay);\n');
   for (const [d, files] of Object.entries({
     engine: { "engine-manifest.json": '{"js":"q.js"}', "q.wasm": "\0asm" },
     fsw: { "worker.js": "// fs" },
     netw: { "worker.js": "// net" },
     "img/base": { "root.erofs": image, "root.erofs.wpim": "WPIM" },
+    "img/node": { "root.erofs": image, "root.erofs.wpim": "WPIM", "boot/boot.json": '{"kind":"boot"}', "boot/ram.img": "R", "boot/ram.img.wpz": "Z", "boot/devstate.bin": "D" },
   })) {
-    mkdirSync(join(dir, d), { recursive: true });
-    for (const [f, c] of Object.entries(files)) writeFileSync(join(dir, d, f), c);
+    for (const [f, c] of Object.entries(files)) {
+      mkdirSync(dirname(join(dir, d, f)), { recursive: true });
+      writeFileSync(join(dir, d, f), c);
+    }
   }
 }
 
 const plugin = (extra = {}) =>
-  webpod({ engine: join(dir, "engine"), fsWorker: join(dir, "fsw"), netWorker: join(dir, "netw"), images: { base: join(dir, "img/base") }, ...extra });
+  webpod({ engine: join(dir, "engine"), fsWorker: join(dir, "fsw"), netWorker: join(dir, "netw"), images: { base: join(dir, "img/base"), node: join(dir, "img/node") }, ...extra });
 
 describe("dev server", () => {
   let server;
@@ -99,6 +103,52 @@ describe("dev server", () => {
     assert.match(js, /net-worker\/worker\.js/);
     assert.match(js, /"\/webpod-sw\.js\?coep=require-corp"/);
     assert.match(js, /scope: "\/"/);
+    // Boot snapshots (webpod-build snapshot) are found next to the image.
+    const images = JSON.parse(js.match(/export const images = (\{.*\});/)[1]);
+    assert.equal(images.node.boot, "/webpod/images/node/boot/");
+    assert.equal(images.base.boot, undefined);
+    assert.deepEqual(await (await fetch(url + "webpod/images/node/boot/boot.json")).json(), { kind: "boot" });
+  });
+});
+
+describe("dev relay", () => {
+  let server;
+  let url;
+  const secret = "dev-relay-secret-0123456789abcdef0123456789";
+  before(async () => {
+    fixture();
+    delete process.env.WEBPOD_TEST_RELAY_SECRET;
+    const devRelay = { url: "ws://relay.test/v1/connect", secretEnv: "WEBPOD_TEST_RELAY_SECRET", allow: ["github.com:22"] };
+    server = await createServer({ configFile: false, root: join(dir, "app"), logLevel: "silent", plugins: [plugin({ devRelay })], server: { host: "127.0.0.1", port: 0 } });
+    await server.listen();
+    url = server.resolvedUrls.local[0];
+  });
+  after(async () => {
+    await server?.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("tokens for a local relay, signed with the secret from the environment", async () => {
+    let r = await fetch(url + "webpod/relay-token");
+    assert.equal(r.status, 500);
+    assert.match(await r.text(), /set WEBPOD_TEST_RELAY_SECRET/);
+    process.env.WEBPOD_TEST_RELAY_SECRET = secret;
+    r = await fetch(url + "webpod/relay-token");
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get("cache-control"), "no-store");
+    const [h, p, sig] = (await r.text()).split(".");
+    assert.equal(sig, createHmac("sha256", secret).update(`${h}.${p}`).digest("base64url"));
+    const claims = JSON.parse(Buffer.from(p, "base64url").toString());
+    assert.equal(claims.aud, "webpod-relay");
+    assert.equal(claims.sub, "dev");
+    assert.deepEqual(claims.allow, ["github.com:22"]);
+    assert.equal(claims.exp - claims.iat, 600);
+  });
+
+  test("virtual:webpod exports devRelay", async () => {
+    const js = await (await fetch(url + "@id/__x00__virtual:webpod")).text();
+    assert.match(js, /export const devRelay = \{ url: "ws:\/\/relay\.test\/v1\/connect", getToken/);
+    assert.match(js, /relay-token/);
   });
 });
 
@@ -108,13 +158,21 @@ describe("build", () => {
 
   test("copies the assets under the base", async () => {
     const outDir = join(dir, "out");
-    await build({ configFile: false, root: join(dir, "app"), base: "/app/", logLevel: "silent", plugins: [plugin()], build: { outDir, emptyOutDir: true } });
+    await build({ configFile: false, root: join(dir, "app"), base: "/app/", logLevel: "silent", plugins: [plugin({ devRelay: {} })], build: { outDir, emptyOutDir: true } });
     for (const f of ["engine/engine-manifest.json", "engine/q.wasm", "fs-worker/worker.js", "net-worker/worker.js", "images/base/root.erofs", "images/base/root.erofs.wpim"]) {
       assert.ok(existsSync(join(outDir, "webpod", f)), f);
     }
     assert.ok(existsSync(join(outDir, "webpod-sw.js")));
+    // Boot snapshots without the raw (sparse) RAM when it is packed.
+    assert.ok(existsSync(join(outDir, "webpod/images/node/boot/ram.img.wpz")));
+    assert.ok(existsSync(join(outDir, "webpod/images/node/boot/devstate.bin")));
+    assert.ok(!existsSync(join(outDir, "webpod/images/node/boot/ram.img")));
     const js = readFileSync(join(outDir, "index.html"), "utf8");
     assert.match(js, /\/app\/assets\//);
+    // No dev relay in a build (main.js logs devRelay, so its URL would be in the bundle).
+    const assets = join(outDir, "assets");
+    const bundle = readdirSync(assets).map((f) => readFileSync(join(assets, f), "utf8")).join("");
+    assert.equal(bundle.includes("127.0.0.1:8790"), false, "dev relay URL in the build");
   });
 
   test("images can stay out of the build", async () => {

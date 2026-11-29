@@ -6,12 +6,23 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import { MessageChannel } from "node:worker_threads";
-import { Pod, PodHost, RingConsumer, RingProducer, WebPodError, fsWorker, initRing, netWorker, waitReadable } from "../dist/index.js";
+import { Pod, PodHost, RingConsumer, RingProducer, WebPodError, fsWorker, initRing, lanIndex, netWorker, waitReadable } from "../dist/index.js";
 
 const agentBin = process.env.WEBPOD_AGENT_BIN ?? fileURLToPath(new URL("../../../target/debug/webpod-agent", import.meta.url));
 const skip = existsSync(agentBin) ? false : `agent binary not built: ${agentBin}`;
 const mockUrl = new URL("./fixtures/mock-engine.mjs", import.meta.url);
-const manifest = { abi: 1, engine: "mock", arch: "x86_64", worker: "mock-engine.mjs", threads: true, maxCpus: 4, defaultCmdline: "console=hvc0" };
+const manifest = {
+  abi: 1,
+  engine: "mock",
+  arch: "x86_64",
+  worker: "mock-engine.mjs",
+  threads: true,
+  maxCpus: 4,
+  defaultCmdline: "console=hvc0",
+  assets: { qemuArgs: "mock-qemu-args.mjs" },
+  build: { commit: "mock", wasm: "0".repeat(64) },
+  kernel: { vmlinux: "1".repeat(64), initramfs: "2".repeat(64) },
+};
 
 function nodeWorker(data = {}) {
   return (url, type) => {
@@ -52,7 +63,7 @@ test("Pod.boot({ engine }) boots the mock engine and talks to the agent", { skip
   const logs = [];
   const pod = await Pod.boot({ memory: "256MiB", engine: engine({ cmdline: "quiet", onLog: (l, t) => logs.push(t) }) });
   try {
-    assert.match(logs.find((l) => l.startsWith("mock engine:")), /console:console0,agent:agent0,qmp:qmp0 memory=256M cpus=1 cmdline=console=hvc0 quiet/);
+    assert.match(logs.find((l) => l.startsWith("mock engine:")), /console:console0,agent:agent0,qmp:qmp0 memory=256M cpus=1 tbSize=256 cmdline=console=hvc0 quiet/);
     const events = pod.backend.timeline.map((e) => e.event);
     // Console lines are recorded only while waiting for the agent: under load they may race it.
     for (const e of ["manifest", "worker", "channels", "attached", "agent hello"]) {
@@ -78,6 +89,60 @@ test("Pod.boot({ engine }) boots the mock engine and talks to the agent", { skip
     await readUntil(reader, "echo me");
     reader.releaseLock();
     w.releaseLock();
+  } finally {
+    await pod.dispose();
+  }
+});
+
+test("Pod.boot prepares the engine while the FS Worker opens, then boots it", { skip }, async () => {
+  const logs = [];
+  let fsOpened = false;
+  const pod = await Pod.boot({
+    memory: "256MiB",
+    engine: engine({
+      onLog: (l, t) => logs.push(t),
+      fs: async () => {
+        await new Promise((r) => setTimeout(r, 50));
+        fsOpened = true;
+        return undefined;
+      },
+    }),
+  });
+  try {
+    assert.ok(fsOpened);
+    assert.ok(logs.includes("mock engine prepared: memory=256M tbSize=256 assets=1"), JSON.stringify(logs));
+    const events = pod.backend.timeline.map((e) => e.event);
+    assert.ok(events.indexOf("prepared") > events.indexOf("worker") && events.indexOf("prepared") < events.indexOf("channels"), JSON.stringify(events));
+    assert.equal((await pod.exec("echo", ["ok"])).stdout, "ok\n");
+  } finally {
+    await pod.dispose();
+  }
+});
+
+test("engine.prepare false; an engine prepared ahead of Pod.boot is used once", { skip }, async () => {
+  const logs = [];
+  let pod = await Pod.boot({ memory: "256MiB", engine: engine({ prepare: false, onLog: (l, t) => logs.push(t) }) });
+  assert.ok(!pod.backend.timeline.some((e) => e.event === "prepared"));
+  assert.ok(!logs.some((l) => l.startsWith("mock engine prepared:")));
+  await pod.dispose();
+
+  const prepared = await PodHost.prepare({ manifestUrl: "http://x/manifest.json", loadManifest: async () => manifest, createWorker: nodeWorker(), memoryBytes: 1 << 28 });
+  await prepared.ready;
+  pod = await Pod.boot({ memory: "256MiB", engine: engine({ prepared, onLog: (l, t) => logs.push(t) }) });
+  try {
+    assert.ok(logs.includes("mock engine prepared: memory=256M tbSize=undefined assets=1"), JSON.stringify(logs));
+    assert.equal((await pod.exec("echo", ["ahead"])).stdout, "ahead\n");
+    await assert.rejects(PodHost.start({ manifestUrl: "http://x/manifest.json", memoryBytes: 1 << 28, cpus: 1, prepared }), (e) => e.code === "EINVAL");
+  } finally {
+    await pod.dispose();
+  }
+});
+
+test("an engine without prepare boots as before", { skip }, async () => {
+  const pod = await Pod.boot({ memory: "256MiB", engine: engine({ createWorker: nodeWorker({ noPrepare: true }) }) });
+  try {
+    assert.ok(!pod.backend.timeline.some((e) => e.event === "prepared"));
+    assert.equal((await pod.exec("echo", ["plain"])).stdout, "plain\n");
   } finally {
     await pod.dispose();
   }
@@ -213,6 +278,47 @@ test("Pod.boot({ network }) configures the net Worker; relay tokens come from th
   }
 });
 
+test("netWorker: pods on a page LAN get stable links and Worker-to-Worker channels", async () => {
+  const logs = { a: [], b: [] };
+  const rings = () => {
+    const memory = new SharedArrayBuffer(2 * (256 + 4096));
+    initRing(memory, 0, 4096);
+    initRing(memory, 256 + 4096, 4096);
+    return { memory, toEngine: 0, fromEngine: 256 + 4096 };
+  };
+  const wait = async (list, re) => {
+    for (let i = 0; i < 200 && !list.some((l) => re.test(l)); i++) await new Promise((r) => setTimeout(r, 10));
+    return list.find((l) => re.test(l));
+  };
+  const make = (k, network) => netWorker("mock-net-worker.mjs", { createWorker: deviceWorker("mock-net-worker.mjs"), network, onLog: (_l, t) => logs[k].push(t) });
+  const a = make("a", { lan: "dev", hostname: "pod-a" });
+  const b = make("b", { lan: { name: "dev", allow: ["pod-a:8000"] }, hostname: "Pod-B" });
+  const dup = make("a", { lan: "dev", hostname: "pod-a" });
+  try {
+    await a.attach(rings());
+    await b.attach(rings());
+    assert.equal(lanIndex("pod-a"), lanIndex("POD-A"));
+    assert.ok(await wait(logs.a, /^lan \d+ pod-a allow=null$/), logs.a.join("\n"));
+    assert.ok(logs.a.includes("lan " + lanIndex("pod-a") + " pod-a allow=null"));
+    assert.ok(await wait(logs.b, /^lan \d+ pod-b /));
+    assert.ok(logs.b.includes("lan " + lanIndex("pod-b") + ' pod-b allow=["pod-a:8000"]'), logs.b.join("\n"));
+    const pa = await wait(logs.a, /^peer \d+ pod-b /);
+    const pb = await wait(logs.b, /^peer \d+ pod-a /);
+    assert.ok(pa.endsWith(" " + lanIndex("pod-b")) && pb.endsWith(" " + lanIndex("pod-a")), pa + " / " + pb);
+    // Frames go from Worker to Worker.
+    a.worker.post({ type: "send-peer", id: Number(pa.split(" ")[1]), len: 1514 });
+    assert.ok(await wait(logs.b, /^frame from peer 1514$/));
+    await assert.rejects(dup.attach(rings()), (e) => e.code === "EINVAL" && /already on LAN dev/.test(e.message));
+    await b.detach();
+    assert.ok(await wait(logs.a, /^peer-gone \d+$/));
+    assert.ok(logs.a.includes("peer-gone " + pa.split(" ")[1]), logs.a.join("\n"));
+  } finally {
+    await a.detach();
+    await b.detach();
+    await dup.detach();
+  }
+});
+
 test("netWorker: the CA certificate comes from the attached Worker", async () => {
   const pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
   const net = netWorker("mock-net-worker.mjs", { createWorker: deviceWorker("mock-net-worker.mjs", { pem }) });
@@ -235,11 +341,15 @@ test("shared workspace: 9p device, page fs port, page changes reach the guest", 
   writeFileSync(`${other}/a`, "x");
   const logs = [];
   const onLog = (_l, text) => logs.push(text);
-  const fs = await fsWorker("mock-fs-worker.mjs", { podId: "p2", workspace: { mountPoint: "/workspace" } }, {
+  // The host agent runs on this machine: the 9p mount it is asked for goes under /tmp and fails
+  // (no virtio channel), which the SDK only warns about.
+  const mountPoint = `/tmp/webpod-host-ws-mnt-${process.pid}`;
+  const fs = await fsWorker("mock-fs-worker.mjs", { podId: "p2", workspace: { mountPoint } }, {
     createWorker: deviceWorker("mock-fs-worker.mjs", { changedPath: `${other}/a` }),
     onLog,
   });
-  assert.equal(fs.workspaceMount, "/workspace");
+  assert.equal(fs.workspaceMount, mountPoint);
+  assert.equal(fs.shares[0].mountPoint, mountPoint);
   assert.deepEqual(fs.ephemeral, { data: "", workspace: "no-opfs" });
   // Minimal stand-in for ada's createWorkspaceFs(port): RPC for stat, events to onPageChanges.
   const createWorkspaceFs = (port, { onPageChanges }) => {
@@ -259,8 +369,10 @@ test("shared workspace: 9p device, page fs port, page changes reach the guest", 
     for (let i = 0; i < 200 && !logs.some((l) => l.startsWith("9p ")); i++) await new Promise((r) => setTimeout(r, 10));
     assert.match(logs.find((l) => l.startsWith("9p ")), /9p webpod-ws msize=1048576 capacity=4194304 reply type=101 9P2000.L/);
     assert.equal(pod.backend.host.devices.find((d) => d.class === "9p").id, "webpod-ws");
-    // /workspace goes to the page-side workspace fs, the rest to the agent.
-    assert.deepEqual(await pod.fs.stat("/workspace/x"), { type: "file", size: 42, mode: 0o644, mtime: 0, path: "/workspace/x" });
+    // The agent was asked to mount the share once it answered.
+    assert.ok(logs.some((l) => l.startsWith(`mount webpod-ws on ${mountPoint}: `)), JSON.stringify(logs));
+    // The workspace mount point goes to the page-side workspace fs, the rest to the agent.
+    assert.deepEqual(await pod.fs.stat(`${mountPoint}/x`), { type: "file", size: 42, mode: 0o644, mtime: 0, path: `${mountPoint}/x` });
     assert.equal((await pod.fs.stat(other)).type, "dir");
     // The FS Worker's page-change event was replayed in the guest (inotify sees IN_ATTRIB).
     for (let i = 0; i < 300 && !seen.some((e) => e.type === "modify"); i++) await new Promise((r) => setTimeout(r, 10));
@@ -270,6 +382,7 @@ test("shared workspace: 9p device, page fs port, page changes reach the guest", 
   } finally {
     await pod.dispose();
     rmSync(other, { recursive: true, force: true });
+    rmSync(mountPoint, { recursive: true, force: true });
   }
 });
 
@@ -285,6 +398,25 @@ test("engine skipping unsupported devices: their Workers are released, boot cont
     assert.equal((await pod.exec("echo", ["ok"])).stdout, "ok\n");
   } finally {
     await pod.dispose();
+  }
+});
+
+test("a net Worker stopped by a failed warm resume is restarted for the cold boot", { skip }, async () => {
+  const snapDir = (await import("node:fs")).mkdtempSync("/tmp/webpod-net-reattach-");
+  let created = 0;
+  const make = deviceWorker("mock-net-worker.mjs");
+  const net = netWorker("mock-net-worker.mjs", { createWorker: (u) => (created++, make(u)) });
+  const fs = () => fsWorker("mock-fs-worker.mjs", { podId: "p7" }, { createWorker: deviceWorker("mock-fs-worker.mjs", { snapDir }) });
+  // No such snapshot: the resume fails after the NIC was attached, then the Pod cold boots.
+  const pod = await Pod.boot({ engine: engine({ fs, net, snapshot: "missing" }) });
+  try {
+    assert.equal(pod.backend.bootedFrom, "cold");
+    assert.equal(created, 2);
+    assert.ok(pod.backend.host.devices.some((d) => d.class === "net"));
+    assert.equal((await pod.exec("echo", ["net ok"])).stdout, "net ok\n");
+  } finally {
+    await pod.dispose();
+    (await import("node:fs")).rmSync(snapDir, { recursive: true, force: true });
   }
 });
 
@@ -347,7 +479,7 @@ test("disk snapshots through the FS Worker; per-request errors keep the Worker",
 
 test("memory snapshot: QMP stop/migrate/cont, resume into a fresh engine, cold-boot fallback", { skip }, async () => {
   const snapDir = `/tmp/webpod-mock-snaps-${process.pid}`;
-  const fsFactory = () => fsWorker("mock-fs-worker.mjs", { podId: "p5" }, { createWorker: deviceWorker("mock-fs-worker.mjs", { snapDir }) });
+  const fsFactory = () => fsWorker("mock-fs-worker.mjs", { podId: "p5" }, { createWorker: deviceWorker("mock-fs-worker.mjs", { snapDir }), onLog });
   const logs = [];
   const onLog = (_l, t) => logs.push(t);
   const pod = await Pod.boot({ engine: engine({ fs: fsFactory, onLog, createWorker: nodeWorker({ devtag: "first" }) }) });
@@ -370,8 +502,11 @@ test("memory snapshot: QMP stop/migrate/cont, resume into a fresh engine, cold-b
   try {
     assert.equal(resumed.backend.bootedFrom, "snapshot");
     assert.ok(logs.some((l) => l === "mock engine: restored DEVSTATE:first"), JSON.stringify(logs));
+    // The FS Worker was asked to read the snapshot's RAM before the engine announced it.
+    assert.ok(logs.includes("fs restore-memory warm prefetched=true"), JSON.stringify(logs));
     const events = resumed.backend.timeline.map((e) => e.event);
     assert.ok(events.includes("ram restored") && events.includes("resumed"), JSON.stringify(events));
+    assert.ok(events.some((e) => /^ram prefetched \(\d+ MB\)$/.test(e)), JSON.stringify(events));
     assert.equal((await resumed.exec("echo", ["resumed"])).stdout, "resumed\n");
   } finally {
     await resumed.dispose();

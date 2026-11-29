@@ -37,14 +37,49 @@ const url = await pod.net.expose(3000, preview);          // iframe.src = url
 | `virtual:webpod` | `urls`, `images`, `preview` (options for `pod.net.expose`) and `bootPod(options)`: FS Worker on the image, net Worker, `Pod.boot` with the engine, all through `@webpod/sdk`'s public API. |
 
 `bootPod` options: `image` (name, default the first), `id` (persistent pod id, default `"webpod"`),
-`memory` (default `"1GiB"`), `cpus`, `dataSize` (default 512 MiB; OPFS quota counts the whole disk once
-mkfs has written its end), `workspace`, `network`
+`memory` (default `"1GiB"`), `cpus`, `dataSize` (default 2 GiB; quota follows what the guest writes),
+`cmdline` (default `"init_on_free=1"`), `boot` (boot snapshot URL, default the image's; `false`
+for none), `workspace` (the shared `/workspace`, default true; `false` for none), `network`
 (`NetworkOptions`, or `false`), `fs` (extra FS Worker init fields, e.g. `restore`), `onLog`,
 `onConsole`.
 
+**Boot snapshots**: an image directory with `boot/boot.json` (`webpod-build snapshot <image>
+--engine <engine dist>`, made with bootPod's defaults: 1 GiB, 2 GiB data disk, `/workspace`,
+guest networking) is served with it, and a *new* pod (its data disk never written) of that image
+resumes the snapshot instead of booting Linux: the FS Worker imports it (only the chunks it lacks,
+packed), restores its data disk, and the SDK resumes the engine from it (node image: pod ready in
+about 5 s instead of 15–20). If it does not match the engine or the pod's configuration (memory,
+cmdline, devices, image), the pod boots cold. Builds copy `boot/` without the raw `ram.img` /
+`data.img` (sparse, only a fallback for their `.wpz`).
+
 Plugin options: `engine` (required), `images`, `path` (default `"webpod"`), `fsWorker` / `netWorker`
 (build directories; default the installed `@webpod/fs-worker` / `@webpod/net-worker`, `netWorker: false`
-for no guest networking), `isolation`, `copy`.
+for no guest networking), `isolation`, `copy`, `devRelay` (below).
+
+## Guest networking
+
+`bootPod({ network })` takes the SDK's `NetworkOptions`: CORS proxy, relay (`token` or
+`getToken()`), routes, `mode: "none"`, page LAN (`lan`, `hostname`); see `docs/deploy.md` and
+`packages/net-worker/README.md`. For raw TCP / UDP during development, `devRelay` signs tokens for a
+local relay so the app needs no backend yet:
+
+```js
+webpod({ engine, images, devRelay: { allow: ["github.com:22"] } })   // url, secretEnv, sub, ttl too
+```
+
+```sh
+export WEBPOD_RELAY_SECRET=$(openssl rand -hex 32)
+cargo run -p webpod-relay -- serve --listen 127.0.0.1:8790 --secret-env WEBPOD_RELAY_SECRET &
+npx vite
+```
+
+```js
+import { bootPod, devRelay } from "virtual:webpod";
+const pod = await bootPod({ network: { relay: devRelay } });   // devRelay: { url, getToken }
+```
+
+`devRelay` exists only under `vite dev` (`<base>webpod/relay-token`, HS256, 10 minutes); in a build
+and in `vite preview` it is `null` and your backend issues the tokens.
 
 The preview service worker's scope is `<base>webpod/`, so it never controls the app's own pages;
 previews live at `<base>webpod/__webpod/<pod>/<port>/`.

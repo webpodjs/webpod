@@ -32,6 +32,21 @@ test('full Pod.boot: image root, data disk persistence, agent in the pod root', 
   expect(second.persisted).toBe('survives reboot');
 });
 
+// /workspace: the guest's init does not mount the 9p share any more; the SDK has the agent mount
+// it once it answers (older engines whose init still mounts it answer EBUSY, also fine).
+test('Pod.boot with /workspace: the share is mounted in the guest, page writes are visible', async ({ page, browserName }) => {
+  test.skip(!enabled, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
+  test.fixme(browserName === 'webkit', 'guest does not run under Playwright WebKit yet');
+  test.setTimeout(300_000);
+  await page.goto(`/pod-boot/index.html?pod=e2e-ws-${browserName}-${Date.now()}&phase=1&ws=1`);
+  const r = await page.evaluate(() => (window as unknown as { __podBoot: Promise<Record<string, any>> }).__podBoot);
+  expect(r.error, r.log).toBeUndefined();
+  expect(r.devices).toContain('9p:webpod-ws');
+  expect(r.ws.mounts).toMatch(/^webpod-ws \/workspace 9p /m);
+  expect(r.ws.cat).toBe('page side');
+  expect(r.timeline.some((e: { event: string }) => e.event.startsWith('mounted /workspace'))).toBe(true);
+});
+
 // The same with the net Worker (/net-worker/, staged by scripts/stage-pod.sh): DHCP and DNS from the
 // gateway, HTTP and HTTPS (TLS interception, the pod CA in the guest's trust stores, no -k) through
 // the browser's fetch() to the fixture echo servers, pod.fetch and a preview of a guest service.
@@ -46,7 +61,8 @@ test('Pod.boot with the net Worker: DHCP, DNS, HTTP(S) egress, pod.fetch, previe
     const sw = phase === 2 ? '&sw=/preview-serviceworker.js' : '';
     await page.goto(`/pod-boot/index.html?pod=${pod}&phase=${phase}&net=1${sw}`);
     const r = await page.evaluate(() => (window as unknown as { __podBoot: Promise<Record<string, any>> }).__podBoot);
-    console.log(browserName, `net phase ${phase}`, JSON.stringify(r.timings));
+    console.log(browserName, `net phase ${phase}`, JSON.stringify(r.timings), `CA ${r.net?.caFingerprint?.slice(0, 16)}`);
+    if (r.netLog) console.log(browserName, 'net Worker log:', r.netLog.join(' | '));
     expect(r.error, r.log).toBeUndefined();
     expect(r.devices).toContain('net:net0');
     const n = r.net;

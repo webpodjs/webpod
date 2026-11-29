@@ -12,6 +12,7 @@ let memory;
 let ram;
 let status = "running";
 const engineFs = new Map();
+let preparedWith = null;
 const RAM_SIZE = 1 << 20;
 
 async function pump(consumer, onMessage) {
@@ -33,10 +34,17 @@ async function push(producer, bytes) {
 }
 
 parentPort.on("message", async (msg) => {
+  if (msg.type === "prepare") {
+    // Like the QEMU-Wasm engine: "prepared" once the runtime is up, before any boot output.
+    if (workerData?.noPrepare) return;
+    preparedWith = msg;
+    return post({ type: "prepared" });
+  }
   if (msg.type === "boot") {
     if (workerData?.failBoot) return post({ type: "error", message: "mock boot refused" });
     const { devices } = msg;
-    post({ type: "log", level: "info", text: `mock engine: ${devices.map((d) => `${d.class}:${d.id}`).join(",")} memory=${msg.memory} cpus=${msg.cpus} cmdline=${msg.kernelCmdline}` });
+    if (preparedWith) post({ type: "log", level: "info", text: `mock engine prepared: memory=${preparedWith.memory} tbSize=${preparedWith.tbSize} assets=${Object.keys(preparedWith.assets ?? {}).length}` });
+    post({ type: "log", level: "info", text: `mock engine: ${devices.map((d) => `${d.class}:${d.id}`).join(",")} memory=${msg.memory} cpus=${msg.cpus} tbSize=${msg.tbSize} cmdline=${msg.kernelCmdline}` });
     // Rings live in the engine's own memory, 64-byte aligned, behind some "guest RAM".
     let off = 4096;
     const layout = devices.map((d) => {

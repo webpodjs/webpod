@@ -3,10 +3,28 @@ use crate::error::{Error, Result};
 use crate::image::{ChunkCache, Hash, LazyImage, Manifest, NoCache};
 use crate::memory::MemoryBlockDevice;
 
+use super::chunk_cache::{file, subdir};
+use super::js::{await_promise, storage};
 use super::{
-    IdbBlockDevice, ImageFetcher, OpfsBlockDevice, OpfsChunkCache, VolumeLock, fetch_bytes,
-    probe_opfs_sync,
+    DATA_CHUNK, IdbBlockDevice, ImageFetcher, OpfsBlockDevice, OpfsChunkCache, OpfsChunkedDevice,
+    VolumeLock, fetch_bytes, probe_opfs_sync,
 };
+
+/// Whether the pod has a data disk in the single-file layout (kept as it is).
+async fn legacy_data_file(spec: &VolumeSpec) -> bool {
+    let probe = async {
+        let root: web_sys::FileSystemDirectoryHandle =
+            wasm_bindgen::JsCast::unchecked_into(await_promise(storage()?.get_directory()).await?);
+        let Some(pods) = subdir(&root, "webpod-pods", false).await? else {
+            return Ok(false);
+        };
+        let Some(pod) = subdir(&pods, &spec.pod_id, false).await? else {
+            return Ok(false);
+        };
+        Ok::<bool, Error>(file(&pod, "data.img", false).await?.is_some())
+    };
+    probe.await.unwrap_or(false)
+}
 
 /// Block size of the writable data volume.
 const DATA_BLOCK: u32 = 4096;
@@ -76,6 +94,12 @@ impl VolumeSpec {
         format!("webpod:pod:{}", self.pod_id)
     }
 
+    /// The chunked data disk's directory.
+    fn data_dir(&self) -> String {
+        format!("webpod-pods/{}/data", self.pod_id)
+    }
+
+    /// The single-file data disk of pods created before chunked disks.
     fn data_path(&self) -> String {
         format!("webpod-pods/{}/data.img", self.pod_id)
     }
@@ -104,6 +128,9 @@ impl ChunkCache for AnyChunkCache {
 
 /// A writable volume on whichever backend was chosen.
 pub enum DataDevice {
+    /// OPFS, one file per 4 MiB chunk written (quota follows the data written).
+    OpfsChunked(OpfsChunkedDevice),
+    /// OPFS, one sparse file: pods created before chunked disks.
     Opfs(OpfsBlockDevice),
     Idb(IdbBlockDevice),
     Memory(MemoryBlockDevice),
@@ -112,11 +139,24 @@ pub enum DataDevice {
 macro_rules! delegate {
     ($s:expr, $d:ident => $e:expr) => {
         match $s {
+            DataDevice::OpfsChunked($d) => $e,
             DataDevice::Opfs($d) => $e,
             DataDevice::Idb($d) => $e,
             DataDevice::Memory($d) => $e,
         }
     };
+}
+
+impl DataDevice {
+    /// Whether nothing was ever written: a new pod, whose disk the guest has not formatted yet.
+    pub async fn is_blank(&self) -> Result<bool> {
+        Ok(match self {
+            DataDevice::OpfsChunked(d) => d.chunks_present() == 0,
+            DataDevice::Opfs(d) => d.file_size()? == 0,
+            DataDevice::Idb(d) => d.is_blank().await?,
+            DataDevice::Memory(_) => true,
+        })
+    }
 }
 
 impl BlockDevice for DataDevice {
@@ -208,8 +248,17 @@ impl PodVolumes {
                 .map(DataDevice::Idb)
         };
         let data = if use_opfs {
-            match OpfsBlockDevice::open(&spec.data_path(), DATA_BLOCK, blocks, false).await {
-                Ok(d) => DataDevice::Opfs(d),
+            let opened = if legacy_data_file(spec).await {
+                OpfsBlockDevice::open(&spec.data_path(), DATA_BLOCK, blocks, false)
+                    .await
+                    .map(DataDevice::Opfs)
+            } else {
+                OpfsChunkedDevice::open(&spec.data_dir(), DATA_BLOCK, blocks, DATA_CHUNK)
+                    .await
+                    .map(DataDevice::OpfsChunked)
+            };
+            match opened {
+                Ok(d) => d,
                 // Auto: OPFS passed the probe but still failed; fall back rather than fail.
                 Err(_) if spec.data_backend == DataBackend::Auto => idb().await?,
                 Err(e) => return Err(e),

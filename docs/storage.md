@@ -46,8 +46,18 @@ engine ring ──blk requests──► BlkServer::handle_batch ──► BlockD
 
 | Path | Content |
 |---|---|
-| `webpod-pods/<pod_id>/data.img` | data disk, grown lazily |
+| `webpod-pods/<pod_id>/data/<i>` | data disk: chunk `i` (4 MiB), created when first written |
+| `webpod-pods/<pod_id>/data.img` | data disk of pods created before chunked disks (one sparse file; kept as is) |
 | `webpod-chunks/<hh>/<sha256>` | base image chunks, shared by all images and pods |
+
+Browsers count an OPFS file at its full length against the quota, whatever was written into it,
+and mkfs.ext4 writes up to the end of the disk: a disk in one sparse file costs its whole size as
+soon as it is formatted (Chromium even refuses writes past about 1 GiB in some profiles). So the data
+disk is one file per 4 MiB chunk (`web::OpfsChunkedDevice`): chunks never written do not exist and
+read as zeros, a discard or write-zeroes covering a chunk deletes its file, one reaching a chunk
+file's end truncates it, and the quota used follows what the guest wrote (a freshly formatted
+2 GiB ext4 disk: about 20 MiB for the whole origin). Up to 64 sync access handles stay open, least
+recently used closed first.
 
 Without OPFS sync handles (`web::opfs_sync_supported()` false) the data disk goes to IndexedDB
 database `webpod-pod-<pod_id>` (64 KiB sparse chunks) and base image chunks are not cached

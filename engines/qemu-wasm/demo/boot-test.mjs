@@ -99,7 +99,9 @@ if (process.argv.includes("--net")) {
 }
 if (process.argv.includes("--workspace")) {
   const ok = await run(
-    "mount | grep 9p; echo from-guest > /workspace/hello.txt && mkdir -p /workspace/d && ln -s ../hello.txt /workspace/d/l && " +
+    // The guest no longer mounts 9p at boot (the SDK has the agent do it): mount it here.
+    "mkdir -p /workspace && mount -t 9p -o trans=virtio,version=9p2000.L,msize=524288,cache=none,access=client,posixacl " +
+      "webpod-ws /workspace; mount | grep 9p; echo from-guest > /workspace/hello.txt && mkdir -p /workspace/d && ln -s ../hello.txt /workspace/d/l && " +
       "cat /workspace/d/l && ls -la /workspace && dd if=/dev/urandom of=/workspace/big bs=64k count=32 2>/dev/null && " +
       "md5sum /workspace/big > /tmp/s && md5sum -c /tmp/s && echo ws=$((6*7))", "ws=42", 120);
   console.log("---- terminal ----\n" + (await screen()).split("\n").slice(-14).join("\n"));

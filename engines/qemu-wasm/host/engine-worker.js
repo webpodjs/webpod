@@ -118,11 +118,12 @@ const STATS_FIELDS = [
   ["tciExecs", "u64", 16], ["wasmExecs", "u64", 24], ["instantiations", "u64", 32],
   ["rejects", "u64", 40], ["mainLoopIters", "u64", 48], ["bqlWaitMs", "f64", 56],
   ["bqlContended", "u64", 64], ["chardevTxFull", "u64", 72], ["netTxFull", "u64", 80],
-  ["blkRingFull", "u64", 88], ["p9RingFull", "u64", 96],
+  ["blkRingFull", "u64", 88], ["p9RingFull", "u64", 96], ["mainLoopPhase", "u32", 104],
+  ["pollTimeoutMs", "i32", 108],
 ];
 
 function readStats(memory, offset) {
-  const v = new DataView(memory, offset, 104);
+  const v = new DataView(memory, offset, 112);
   const out = {};
   for (const [name, type, off] of STATS_FIELDS) {
     out[name] = type === "f64" ? Math.round(v.getFloat64(off, true) * 10) / 10
@@ -230,6 +231,20 @@ async function boot(m) {
     new Function("Module", loader)(module);
     const { default: factory } = await import(assets.js);
     await factory(module);
+  }
+  // Mailbox watchdog. Proxied calls from QEMU's threads to this (main runtime) thread, such as
+  // poll() from the main loop, are announced with a postMessage notification (webpod-pre.js
+  // removes the waitAsync path). A lost notification left the call waiting forever: the main loop
+  // stuck in poll, timers stopped, the guest spinning. Processing the mailbox every 20 ms
+  // bounds that to one tick; with nothing queued the call is cheap.
+  if (typeof module.checkMailbox === "function") {
+    setInterval(() => {
+      try {
+        module.checkMailbox();
+      } catch (err) {
+        post({ type: "log", level: "warn", text: `checkMailbox: ${err?.message ?? err}` });
+      }
+    }, 20);
   }
   maybeSendChannels();
   if (state === "booting") {

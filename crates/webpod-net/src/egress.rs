@@ -165,6 +165,16 @@ pub trait Egress {
         let _ = id;
     }
 
+    /// Open a datagram flow (guest UDP) to `target` through a relay route. Datagrams use the
+    /// stream methods: one [`Self::stream_send`] per datagram (the egress may drop it, as UDP
+    /// does; the return value is ignored), [`Self::stream_close`] when the flow goes idle, and
+    /// one [`crate::NetStack::stream_data`] per datagram back. Return false if unsupported; the
+    /// datagram is dropped.
+    fn datagram_open(&mut self, id: StreamId, route: &Route, target: &Target) -> bool {
+        let _ = (id, route, target);
+        false
+    }
+
     /// Open a WebSocket. Return false if unsupported (the guest gets 501). Completion:
     /// [`crate::NetStack::ws_opened`] or [`crate::NetStack::ws_error`].
     fn ws_open(&mut self, id: WebSocketId, route: &Route, request: WebSocketRequest) -> bool {

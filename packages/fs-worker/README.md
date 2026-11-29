@@ -43,6 +43,10 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
                                          // -> { type: "snapshot-memory", info }: guest stopped; RAM read
                                          //    from the engine memory + device state + data + workspace
 { type: "memory-snapshot-check", name, meta } // -> { ok, mismatches[] } against the binding keys
+{ type: "prefetch-memory", name }       // -> { type: "memory-prefetched", name, bytes }: reads the RAM
+                                         //    (decompressed) and device state ahead, so the next
+                                         //    restore-memory of name only copies; send it while the
+                                         //    engine starts, before it announces its RAM
 { type: "restore-memory", name, memory, ramOffset, ramSize, meta, fresh?, force? }
                                          // -> { type: "memory-restored", bytes, deviceState } (fills RAM;
                                          //    data/workspace come from init.restore = name)
@@ -54,12 +58,14 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
 { type: "stop" }
 // worker -> host
 { type: "volumes", devices: [{ serial, sizeBytes, readOnly, indirect }, ..., { class: "9p", id, msize }],
-  ephemeral: { data: ""|"locked"|"memory", workspace: ""|"locked"|"no-opfs" } }
+  ephemeral: { data: ""|"locked"|"memory", workspace: ""|"locked"|"no-opfs" }, dataFresh }
 { type: "ready", serial } | { type: "ready", id } | { type: "stopped" } | { type: "log", level, text } | { type: "error", message }
 ```
 
 Block rings carry `webpod_abi::blk` messages (`docs/abi.md`), the 9p rings raw 9P2000.L messages.
-`indirect: true`: the worker also serves indirect block requests, whose data it reads from and
+`dataFresh`: nothing was ever written to the data disk and `init` restored no snapshot, i.e. a
+new pod (a boot snapshot's disk can replace it). `indirect: true`: the worker also serves
+indirect block requests, whose data it reads from and
 writes to the engine memory given in `attach` (`docs/design/blk-indirect.md`).
 The workspace is synced every second and on `stop`; change events are pushed to every page port
 every 30 ms (`origin: "page"` events are what the SDK replays in the guest with `FsNotify`).

@@ -126,9 +126,10 @@ remaining engine start variance is allocating the initial wasm memory. Boot to s
 
 `qmp` puts a QMP monitor (JSON lines) on a `webpod` chardev. `9p` (`id` = mount tag, `msize`,
 `mountPoint` default `/workspace`) adds `virtio-9p-webpod-pci`; its raw 9P2000.L messages are served
-by the host (`webpod-fs` WorkspaceFs in `packages/fs-worker`), and the guest mounts it from
-`webpod.9p=tag:mountpoint:msize` on the kernel command line with
-`trans=virtio,version=9p2000.L,cache=none,access=client,posixacl`. Block devices take `blockSize`
+by the host (`webpod-fs` WorkspaceFs in `packages/fs-worker`). The guest does not mount it at boot:
+the host has the agent mount it after Hello or Resume (`trans=virtio,version=9p2000.L,msize=<msize>,`
+`cache=none,access=client,posixacl`), so that boot snapshots hold no 9P state. Its vmstate is that of
+QEMU's `virtio-9p` (same name), which `webpod-build snapshot` uses natively in its place. Block devices take `blockSize`
 (default 4096, the BlkServer block size) as logical/physical block size, and `indirect: true`
 (when the host supports it, e.g. the FS Worker's `volumes`; `indirectMin`, default 64 KiB) to send
 large reads and writes as segment lists pointing into guest RAM (`docs/design/blk-indirect.md`;
@@ -249,6 +250,14 @@ Block path (in-memory disk, same setup): `mke2fs` on 64 MiB, 2 MiB random write,
 `md5sum -c`: 16 s including the shell round trips, 580 read and 37 write requests, 4.3 MB each way.
 
 ## Browser notes
+
+- Lost wake-ups: some kernels drop futex wake-ups (the agent sandboxes' Linux 6.18), and emscripten's mailbox notifications to the main runtime thread can be lost. Both
+  used to hang a pod now and then: every thread asleep, or QEMU's main loop stuck in a proxied
+  `poll()` while the vCPU spins. `emsdk-futex-cap.patch` makes `emscripten_futex_wait` sleep at
+  most 100 ms at a time (the pthread libc is rebuilt with it), and the engine Worker processes the
+  mailbox every 20 ms. Stress test (two engines booting in parallel, agent + disk, Chromium): 3
+  hangs in 88 boots before (with or without the futex cap alone), 0 in 100 after (Chromium 80,
+  Firefox 20).
 
 - Engine threads do not use `Atomics.waitAsync` (`webpod-pre.js`, linked with `--pre-js`):
   emscripten's pthread mailbox prefers it, and in JavaScriptCore its wake-ups between Workers are

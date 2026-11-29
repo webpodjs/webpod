@@ -19,7 +19,7 @@ export { createWorkspaceFs } from "./fs/workspace.js";
 export type { WorkspaceFs, WorkspaceFsOptions } from "./fs/workspace.js";
 export { createEngineBackend } from "./host/backend.js";
 export type { EngineBackend, EngineOptions, PodSnapshots } from "./host/backend.js";
-export { PodHost } from "./host/controller.js";
+export { PodHost, PreparedEngine } from "./host/controller.js";
 export type {
   BlockAttachment,
   BootEvent,
@@ -31,9 +31,10 @@ export type {
   EngineWorker,
   NetAttachment,
   PodHostOptions,
+  PrepareOptions,
   ShareAttachment,
 } from "./host/controller.js";
-export { DeviceWorker, fsWorker, netWorker } from "./host/devices.js";
+export { DeviceWorker, fsWorker, lanIndex, netWorker } from "./host/devices.js";
 export type { DeviceWorkerLike, DeviceWorkerOptions, FsEphemeral, FsVolume, FsSnapshots, FsWorkerAttachment, NetPortSink, NetWorkerAttachment, NetWorkerOptions, SnapshotInfo } from "./host/devices.js";
 export { ringByteChannel } from "./host/channel.js";
 export type { ByteChannel, RingRef } from "./host/channel.js";

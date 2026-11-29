@@ -4,9 +4,11 @@ import { parentPort, workerData } from "node:worker_threads";
 import { RingConsumer, RingProducer, waitReadable } from "../../dist/host/ring.js";
 
 const post = (m) => parentPort.postMessage(m);
+const peers = new Map();
 
 parentPort.on("message", async (msg) => {
   if (msg.type === "attach") {
+    if (msg.network?.lan) post({ type: "log", level: "info", text: `lan ${msg.network.lan.index} ${msg.network.lan.hostname} allow=${JSON.stringify(msg.network.lan.allow ?? null)}` });
     if (msg.network) post({ type: "log", level: "info", text: `net config ${JSON.stringify(msg.network)} caKey=${msg.caKey}` });
     if (msg.network?.relay && !msg.network.relay.token) post({ type: "relay-token-request", id: 7 });
     const rx = new RingConsumer(msg.memory, msg.fromEngine);
@@ -25,6 +27,15 @@ parentPort.on("message", async (msg) => {
     msg.port.on("message", (m) => {
       if (m.t === "connect") msg.port.postMessage({ t: "connected", port: m.port });
     });
+  } else if (msg.type === "peer") {
+    peers.set(msg.id, msg.port);
+    msg.port.on("message", (f) => post({ type: "log", level: "info", text: `frame from peer ${f.length}` }));
+    post({ type: "log", level: "info", text: `peer ${msg.id} ${msg.hostname} ${msg.index}` });
+  } else if (msg.type === "peer-gone") {
+    peers.get(msg.id)?.close();
+    post({ type: "log", level: "info", text: `peer-gone ${msg.id}` });
+  } else if (msg.type === "send-peer") {
+    peers.get(msg.id)?.postMessage(new Uint8Array(msg.len));
   } else if (msg.type === "stop") {
     post({ type: "stopped" });
   }

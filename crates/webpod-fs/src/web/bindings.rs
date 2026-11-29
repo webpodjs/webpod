@@ -23,9 +23,9 @@ use crate::device::BlockDevice;
 use crate::image::LazyImage;
 use crate::p9::P9Server;
 use crate::snapshot::{
-    ChunkSink, ChunkSource, Manifest, RamSink, RamSource, SnapshotInfo, Snapshots, Tracked,
-    check_binding, export_snapshot, import_snapshot, import_volume, restore_ram, restore_volume,
-    snapshot_ram, snapshot_volume,
+    ChunkSink, ChunkSource, LoadedRam, Manifest, RamSink, RamSource, SnapshotInfo, Snapshots,
+    Tracked, check_binding, export_snapshot, import_snapshot, import_volume, restore_ram,
+    restore_volume, snapshot_ram, snapshot_volume,
 };
 use crate::workspace::Workspace;
 
@@ -518,6 +518,7 @@ pub struct BlockVolumes {
     root_size: f64,
     data_size: f64,
     ephemeral: bool,
+    data_fresh: bool,
 }
 
 #[wasm_bindgen]
@@ -555,6 +556,7 @@ impl BlockVolumes {
             .await
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
         let ephemeral = v.ephemeral;
+        let data_fresh = v.data.is_blank().await.unwrap_or(false);
         let (root, data, lock) = v.into_parts();
         let root_size = root.geometry().size_bytes() as f64;
         let data_size = data.geometry().size_bytes() as f64;
@@ -576,6 +578,7 @@ impl BlockVolumes {
             root_size,
             data_size,
             ephemeral,
+            data_fresh,
         })
     }
 
@@ -593,6 +596,13 @@ impl BlockVolumes {
     #[wasm_bindgen(getter)]
     pub fn ephemeral(&self) -> bool {
         self.ephemeral
+    }
+
+    /// True when nothing was ever written to the data disk when it was opened: a new pod (a
+    /// boot snapshot's data disk can be restored onto it without losing anything).
+    #[wasm_bindgen(getter, js_name = dataFresh)]
+    pub fn data_fresh(&self) -> bool {
+        self.data_fresh
     }
 
     /// Sets the largest read one completion can carry for `serial` (ring payload limit - 12).
@@ -858,6 +868,16 @@ fn info_js(i: &SnapshotInfo) -> JsValue {
     o.into()
 }
 
+/// A metadata value as the snapshot index stores it: printable ASCII, no spaces (each other
+/// character becomes `+`), at most 256 bytes. Applied to what is saved and to what it is
+/// compared with, so callers may pass e.g. a kernel command line as it is.
+fn meta_value(v: &str) -> String {
+    v.chars()
+        .map(|c| if c.is_ascii_graphic() { c } else { '+' })
+        .take(256)
+        .collect()
+}
+
 fn string_map(o: &JsValue) -> Result<std::collections::BTreeMap<String, String>, JsValue> {
     let mut m = std::collections::BTreeMap::new();
     if o.is_object() {
@@ -866,7 +886,7 @@ fn string_map(o: &JsValue) -> Result<std::collections::BTreeMap<String, String>,
             let v = Reflect::get(o, &k)?
                 .as_string()
                 .ok_or_else(|| JsValue::from_str("metadata values must be strings"))?;
-            m.insert(key, v);
+            m.insert(key, meta_value(&v));
         }
     }
     Ok(m)
@@ -877,6 +897,8 @@ fn string_map(o: &JsValue) -> Result<std::collections::BTreeMap<String, String>,
 pub struct SnapshotStore {
     snaps: Rc<RefCell<Option<Snapshots<AnyBlobStore>>>>,
     fifo: Rc<Fifo>,
+    /// RAM read ahead by `prefetchRam`, used by the next `restoreRam` of the same manifest.
+    prefetched: Rc<RefCell<Option<LoadedRam>>>,
 }
 
 #[wasm_bindgen]
@@ -888,6 +910,7 @@ impl SnapshotStore {
         Ok(SnapshotStore {
             snaps: Rc::new(RefCell::new(Some(Snapshots::new(store)))),
             fifo: Rc::new(Fifo::default()),
+            prefetched: Rc::new(RefCell::new(None)),
         })
     }
 }
@@ -1068,8 +1091,23 @@ impl SnapshotStore {
 
     /// Writes a RAM snapshot (manifest bytes) into `ram`; `fresh`: the RAM is all zeros (a
     /// just-started engine), zero chunks are skipped. Resolves to the bytes written.
+    /// Reads a RAM volume's chunks ahead (decompressed, in this Worker's memory) so that the
+    /// next `restoreRam` of the same manifest only copies; resolves to the non-zero bytes held.
+    #[wasm_bindgen(js_name = prefetchRam)]
+    pub fn prefetch_ram(&self, manifest: Vec<u8>) -> Promise {
+        let prefetched = self.prefetched.clone();
+        with_snaps!(self, |s| async {
+            let m = Manifest::decode(&manifest).map_err(err_js)?;
+            let loaded = LoadedRam::load(&m, s.store()).await.map_err(err_js)?;
+            let n = loaded.bytes();
+            *prefetched.borrow_mut() = Some(loaded);
+            Ok(JsValue::from(n as f64))
+        })
+    }
+
     #[wasm_bindgen(js_name = restoreRam)]
     pub fn restore_ram_js(&self, manifest: Vec<u8>, ram: Uint8Array, fresh: bool) -> Promise {
+        let prefetched = self.prefetched.clone();
         with_snaps!(self, |s| async {
             let m = Manifest::decode(&manifest).map_err(err_js)?;
             if m.image_size() > u64::from(ram.length()) {
@@ -1077,9 +1115,15 @@ impl SnapshotStore {
                     "snapshot RAM is larger than the guest RAM",
                 ));
             }
-            let n = restore_ram(&m, s.store(), &mut JsRam(ram), fresh)
-                .await
-                .map_err(err_js)?;
+            let ahead = prefetched.borrow_mut().take();
+            let n = match ahead {
+                Some(loaded) if *loaded.manifest() == m => {
+                    loaded.fill(&mut JsRam(ram), fresh).map_err(err_js)?
+                }
+                _ => restore_ram(&m, s.store(), &mut JsRam(ram), fresh)
+                    .await
+                    .map_err(err_js)?,
+            };
             Ok(JsValue::from(n as f64))
         })
     }
@@ -1158,13 +1202,7 @@ impl SnapshotStore {
             let mut meta = std::collections::BTreeMap::new();
             for k in crate::snapshot::BINDING_KEYS {
                 if let Some(v) = json_str(&hdr, &["binding", k]) {
-                    // Metadata values are printable ASCII without spaces.
-                    let v: String = v
-                        .chars()
-                        .map(|c| if c.is_ascii_graphic() { c } else { '+' })
-                        .take(256)
-                        .collect();
-                    meta.insert(k.to_string(), v);
+                    meta.insert(k.to_string(), meta_value(&v));
                 }
             }
             meta.insert("kind".into(), "boot".into());

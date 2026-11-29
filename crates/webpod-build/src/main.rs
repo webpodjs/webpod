@@ -1,5 +1,6 @@
 //! CLI: OCI image -> webpod image (chunked EROFS, kernel, boot snapshot, manifest).
 
+mod binding;
 mod build;
 mod flatten;
 mod oci;
@@ -26,13 +27,15 @@ const USAGE: &str = "usage:
       this image into its prefetch list (default <image>.prefetch.json): chunks in the
       order they were first needed by any trace.
   webpod-build snapshot <image dir> --engine DIR [--qemu PATH] [--node PATH] [--ram MIB]
-                        [--cpus N] [--data MIB] [--cmdline STR] [--timeout SECS]
+                        [--cpus N] [--data MIB] [--cmdline STR] [--no-net] [--timeout SECS]
       Boot snapshot (booted, agent ready) of a built image for the browser engine in DIR
-      (its dist: engine-manifest.json, engine-worker.js, packaged guest files), made with
+      (its dist: engine-manifest.json, qemu-args.js, packaged guest files), made with
       native QEMU 8.2 on the engine's own command line (buildArgs, run with node):
       writes <image dir>/boot/ (ram.img, data.img, devstate.bin, their manifests,
       boot.json with the binding header) after resuming it once as a check. --cmdline
-      is appended to the engine's kernel command line (default init_on_free=1).
+      is appended to the engine's kernel command line (default init_on_free=1). Defaults
+      (--ram 1024, --data 2048, a NIC) are bootPod's, so its pods match the snapshot's binding;
+      --no-net for pods without guest networking.
   webpod-build manifest <image> [--chunk-size BYTES] [-o OUT]
       Write the chunk manifest of a block image (default chunk size 262144,
       default output <image>.wpim) and print download statistics.
@@ -125,10 +128,12 @@ fn snapshot_cmd(args: &[String]) -> Result<(), String> {
         engine: Default::default(),
         qemu: "qemu-system-x86_64".into(),
         node: "node".into(),
-        ram_mib: 512,
+        // bootPod's defaults (@webpod/vite-plugin): a pod booted with them matches the snapshot.
+        ram_mib: 1024,
         cpus: 1,
-        data_mib: 1024,
+        data_mib: 2048,
         cmdline: "init_on_free=1".into(),
+        net: true,
         chunk_size: 256 * 1024,
         timeout: std::time::Duration::from_secs(300),
     };
@@ -146,6 +151,7 @@ fn snapshot_cmd(args: &[String]) -> Result<(), String> {
             "--cpus" => o.cpus = num(val()?)? as u32,
             "--data" => o.data_mib = num(val()?)?,
             "--cmdline" => o.cmdline = val()?,
+            "--no-net" => o.net = false,
             "--timeout" => o.timeout = std::time::Duration::from_secs(num(val()?)?),
             _ if image.is_none() && !a.starts_with('-') => image = Some(a.clone()),
             _ => return Err(USAGE.into()),

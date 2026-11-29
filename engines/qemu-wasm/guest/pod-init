@@ -46,18 +46,8 @@ for port in /sys/class/virtio-ports/*; do
   [ -n "$name" ] && ln -sf "/dev/${port##*/}" "/dev/virtio-ports/$name"
 done
 
-# Shared folders: webpod.9p=tag:mountpoint:msize[,...] on the kernel command line (engine-worker.js).
-read -r cmdline </proc/cmdline
-for arg in $cmdline; do
-  case "$arg" in webpod.9p=*) ;; *) continue ;; esac
-  specs=${arg#webpod.9p=}
-  for spec in $(IFS=,; echo $specs); do
-    tag=${spec%%:*}; rest=${spec#*:}; mp=${rest%%:*}; msize=${rest#*:}
-    mkdir -p "$mp"
-    mount -t 9p -o "trans=virtio,version=9p2000.L,msize=$msize,cache=none,access=client,posixacl" "$tag" "$mp" ||
-      echo "webpod: cannot mount 9p $tag on $mp"
-  done
-done
+# Shared folders (9p) are not mounted here: the host has the agent mount them after Hello or
+# Resume, so that boot snapshots hold no 9P state (docs/design/snapshot.md).
 
 stage mounts-done
 agent=/.webpod/bin/webpod-agent

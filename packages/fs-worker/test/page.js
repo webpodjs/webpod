@@ -105,6 +105,7 @@ async function run() {
   const wsPersistent = vol.ephemeral.workspace === "";
   check("volumes", vol.type === "volumes" && vol.devices.length === 3 && vol.devices[0].sizeBytes === image.length &&
     vol.devices[2].class === "9p" && vol.ephemeral.data === "" && ["", "no-opfs"].includes(vol.ephemeral.workspace), vol);
+  check("a new pod's data disk is fresh", vol.dataFresh === true, vol);
 
   // The prefetch list (chunks 60, 61 of 64 KiB) is fetched in the background after init.
   const prefetched = 2 * 65536;
@@ -124,6 +125,15 @@ async function run() {
   check("root read matches image", c[1].status === 0 && c[1].data.every((b, i) => b === image[4096 + i]));
   c = (await exchange(r.dev(0), [blk(3, 1, 0, 512, new Uint8Array(512))])).map(completion);
   check("root is read-only", c[0].status === 1);
+
+  // The data disk takes quota for what is written, not its size (OPFS: one file per 4 MiB chunk;
+  // a sparse single file would count all 64 MiB once its end is written, as mkfs does).
+  const usage0 = (await navigator.storage.estimate()).usage;
+  c = (await exchange(r.dev(1), [blk(60, 1, (64 << 20) / 512 - 8, 4096, new Uint8Array(4096).fill(0xee)), blk(61, 4, 0, 0)])).map(completion);
+  const grown = (await navigator.storage.estimate()).usage - usage0;
+  check("writing the last block of the data disk costs little quota", c[0].status === 0 && grown < 16 << 20, { grown });
+  c = (await exchange(r.dev(1), [blk(62, 0, (64 << 20) / 512 - 8, 4096)])).map(completion);
+  check("last block reads back", c[0].status === 0 && c[0].data.every((b) => b === 0xee));
 
   // Indirect requests (docs/design/blk-indirect.md): 1 MiB written from three uneven pieces of
   // "guest RAM", read back into two others, larger than the ring could carry inline.
@@ -191,6 +201,7 @@ async function run() {
   ({ wk, vol, r } = await boot(image));
   c = (await exchange(r.dev(1), [blk(7, 0, 16, 4096)])).map(completion);
   check("data disk persists", c[0].status === 0 && c[0].data.every((b, i) => b === block[i]));
+  check("a written data disk is not fresh", vol.dataFresh === false, vol);
   const ch = new MessageChannel();
   wk.w.postMessage({ type: "fs-port", port: ch.port2 }, [ch.port2]);
   const fs2 = createWorkspaceFs(ch.port1);
@@ -229,7 +240,7 @@ async function run() {
   wk.w.terminate();
 
   ({ wk, vol, r } = await boot(image, { restore: "s1" }));
-  check("boot with restore", vol.type === "volumes", vol);
+  check("boot with restore", vol.type === "volumes" && vol.dataFresh === false, vol);
   c = (await exchange(r.dev(1), [blk(42, 0, 16, 4096), blk(45, 0, 8192, 4096)])).map(completion);
   check("data disk restored", c[0].status === 0 && c[0].data.every((b, i) => b === block[i]));
   check("blocks written after the snapshot read as zeros", c[1].status === 0 && c[1].data.every((b) => b === 0));
@@ -253,7 +264,7 @@ async function run() {
   else for (let i = 0; i < ramSize; i += 4096) if ((i >> 12) % 5 === 0) ram.fill((i >> 12) & 255, i, i + 2048);
   const expected = ram.slice();
   const deviceState = new Uint8Array(300 * 1024).map((_, i) => (i * 31) & 255);
-  const meta = { engine: "e2e-engine", machine: "pc", cpus: "1", ram: String(ramSize), devices: "d1", kernel: "k1", cmdline: "console=hvc0" };
+  const meta = { engine: "e2e-engine", machine: "pc", cpus: "1", ram: String(ramSize), devices: "d1", kernel: "k1", cmdline: "console=hvc0 quiet" }; // spaces: stored as "+"
   let t = performance.now();
   const ms = await wk.request({ type: "snapshot-memory", name: "m1", memory: engineMemory, ramOffset, ramSize, deviceState, meta }, (m) => m.type === "snapshot-memory" || m.type === "error");
   const saveMs = performance.now() - t;
@@ -270,7 +281,20 @@ async function run() {
   let same = mr.type === "memory-restored";
   for (let i = 0; same && i < ramSize; i++) if (ram[i] !== expected[i]) same = false;
   check("RAM and device state restored", same && mr.deviceState.length === deviceState.length && mr.deviceState.every((b, i) => b === deviceState[i]), mr.type === "error" ? mr : { bytes: mr.bytes });
-  timings.memory = { ramMiB: ramSize >> 20, real: !!ramImage, nonZeroMiB: +(mr.bytes / 1048576).toFixed(1), saveMs: Math.round(saveMs), restoreMs: Math.round(restoreMs) };
+  // prefetch-memory reads ahead (while the engine would start); restore-memory then only copies.
+  ram.fill(0);
+  t = performance.now();
+  const pf = await wk.request({ type: "prefetch-memory", name: "m1" }, (m) => m.type === "memory-prefetched" || m.type === "error");
+  const prefetchMs = performance.now() - t;
+  t = performance.now();
+  const mr2 = await wk.request({ type: "restore-memory", name: "m1", memory: engineMemory, ramOffset, ramSize, meta }, (m) => m.type === "memory-restored" || m.type === "error");
+  const copyMs = performance.now() - t;
+  let same2 = mr2.type === "memory-restored" && pf.type === "memory-prefetched" && pf.bytes === mr.bytes;
+  for (let i = 0; same2 && i < ramSize; i++) if (ram[i] !== expected[i]) same2 = false;
+  check("prefetched RAM restores the same", same2 && mr2.deviceState.every((b, i) => b === deviceState[i]), pf.type === "error" ? pf : { prefetchMs, copyMs });
+  const none = await wk.request({ type: "prefetch-memory", name: "nope" }, (m) => m.type === "memory-prefetched" || m.type === "error");
+  check("prefetch of an unknown snapshot fails", none.type === "error" && /prefetch-memory/.test(none.message), none);
+  timings.memory = { ramMiB: ramSize >> 20, real: !!ramImage, nonZeroMiB: +(mr.bytes / 1048576).toFixed(1), saveMs: Math.round(saveMs), restoreMs: Math.round(restoreMs), prefetchMs: Math.round(prefetchMs), copyMs: Math.round(copyMs) };
 
   // A published boot snapshot (webpod-build snapshot output), when the server has one.
   const bootHdr = await fetch("/fixture/boot/boot.json");

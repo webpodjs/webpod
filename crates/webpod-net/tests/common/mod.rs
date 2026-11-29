@@ -7,9 +7,9 @@ use std::net::Ipv4Addr;
 
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
-use smoltcp::socket::{dhcpv4, tcp};
+use smoltcp::socket::{dhcpv4, tcp, udp};
 use smoltcp::time::Instant;
-use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, Ipv4Cidr};
+use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Cidr};
 use webpod_net::http::{BodyDecoder, Framing};
 use webpod_net::{
     Egress, ExchangeId, HttpRequest, HttpResponseHead, NetConfig, NetStack, QueuePort, Route,
@@ -23,6 +23,7 @@ pub enum Ev {
     BodyEnd(ExchangeId),
     Cancel(ExchangeId),
     Open(StreamId, Route, Target),
+    DatagramOpen(StreamId, Route, Target),
     Send(StreamId, Vec<u8>),
     Close(StreamId),
     WsOpen(WebSocketId, Route, WebSocketRequest),
@@ -35,6 +36,7 @@ pub struct MockEgress {
     pub events: Vec<Ev>,
     pub streams_supported: bool,
     pub ws_supported: bool,
+    pub datagrams_supported: bool,
     /// Bytes stream_send accepts before refusing (None: unlimited).
     pub stream_credit: Option<usize>,
 }
@@ -69,6 +71,11 @@ impl Egress for MockEgress {
     }
     fn stream_close(&mut self, id: StreamId) {
         self.events.push(Ev::Close(id));
+    }
+    fn datagram_open(&mut self, id: StreamId, route: &Route, target: &Target) -> bool {
+        self.events
+            .push(Ev::DatagramOpen(id, route.clone(), target.clone()));
+        self.datagrams_supported
     }
     fn ws_open(&mut self, id: WebSocketId, route: &Route, request: WebSocketRequest) -> bool {
         self.events.push(Ev::WsOpen(id, route.clone(), request));
@@ -163,12 +170,16 @@ pub const GUEST_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 0x02];
 impl Harness {
     /// Guest with no address (use DHCP).
     pub fn new_unconfigured(router: Router) -> Self {
+        Self::unconfigured_with(NetConfig::default(), router)
+    }
+
+    fn unconfigured_with(config: NetConfig, router: Router) -> Self {
         let mut dev = GuestDevice::default();
         let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(GUEST_MAC)));
         cfg.random_seed = 7;
         let iface = Interface::new(cfg, &mut dev, Instant::ZERO);
         Self {
-            stack: NetStack::new(NetConfig::default(), router),
+            stack: NetStack::new(config, router),
             port: QueuePort::default(),
             egress: MockEgress::default(),
             iface,
@@ -181,8 +192,12 @@ impl Harness {
 
     /// Guest statically configured like the DHCP lease.
     pub fn new(router: Router) -> Self {
-        let mut h = Self::new_unconfigured(router);
-        let cfg = NetConfig::default();
+        Self::with_config(NetConfig::default(), router)
+    }
+
+    /// The same with another link configuration (gateway and guest addresses).
+    pub fn with_config(cfg: NetConfig, router: Router) -> Self {
+        let mut h = Self::unconfigured_with(cfg.clone(), router);
         h.iface.update_ip_addrs(|a| {
             a.push(IpCidr::new(IpAddress::Ipv4(cfg.guest_ip), cfg.prefix_len))
                 .unwrap();
@@ -225,6 +240,13 @@ impl Harness {
     }
 
     pub fn connect(&mut self, ip: Ipv4Addr, port: u16) -> SocketHandle {
+        let h = self.connect_start(ip, port);
+        self.run_until(|h2| h2.sockets.get::<tcp::Socket>(h).may_send());
+        h
+    }
+
+    /// Starts a connection without stepping (for tests driving several harnesses).
+    pub fn connect_start(&mut self, ip: Ipv4Addr, port: u16) -> SocketHandle {
         let mut s = tcp::Socket::new(
             tcp::SocketBuffer::new(vec![0; 256 * 1024]),
             tcp::SocketBuffer::new(vec![0; 256 * 1024]),
@@ -236,9 +258,7 @@ impl Harness {
             self.next_port,
         )
         .unwrap();
-        let h = self.sockets.add(s);
-        self.run_until(|h2| h2.sockets.get::<tcp::Socket>(h).may_send());
-        h
+        self.sockets.add(s)
     }
 
     pub fn send(&mut self, h: SocketHandle, data: &[u8]) {
@@ -261,6 +281,40 @@ impl Harness {
             .unwrap();
         }
         out
+    }
+
+    pub fn listen(&mut self, port: u16) -> SocketHandle {
+        let mut s = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; 256 * 1024]),
+            tcp::SocketBuffer::new(vec![0; 256 * 1024]),
+        );
+        s.listen(port).unwrap();
+        self.sockets.add(s)
+    }
+
+    pub fn udp_bind(&mut self, port: u16) -> SocketHandle {
+        let mut s = udp::Socket::new(
+            udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 16], vec![0; 64 * 1024]),
+            udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 16], vec![0; 64 * 1024]),
+        );
+        s.bind(port).unwrap();
+        self.sockets.add(s)
+    }
+
+    pub fn udp_send(&mut self, h: SocketHandle, to: (Ipv4Addr, u16), data: &[u8]) {
+        let ep = IpEndpoint::new(IpAddress::Ipv4(to.0), to.1);
+        self.sockets
+            .get_mut::<udp::Socket>(h)
+            .send_slice(data, ep)
+            .unwrap();
+    }
+
+    pub fn udp_recv(&mut self, h: SocketHandle) -> Option<(Vec<u8>, IpEndpoint)> {
+        self.sockets
+            .get_mut::<udp::Socket>(h)
+            .recv()
+            .ok()
+            .map(|(d, meta)| (d.to_vec(), meta.endpoint))
     }
 
     pub fn tcp(&mut self, h: SocketHandle) -> &mut tcp::Socket<'static> {

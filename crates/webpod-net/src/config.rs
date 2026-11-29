@@ -28,13 +28,14 @@ pub struct NetConfig {
     pub dns_ttl: u32,
     /// Static host entries resolved by the DNS server (name, address).
     pub hosts: Vec<(String, Ipv4Addr)>,
-    /// How long a new TCP connection may stay silent before it is treated as a raw stream
-    /// (server-speaks-first protocols), in milliseconds, when raw TCP to the target has a route
-    /// (a relay). Well-known server-first ports (SMTP, IMAP, MySQL, ...) do not wait at all.
+    /// How long a new TCP connection may stay silent before it is treated as a raw stream, in
+    /// milliseconds, when a relay could carry it as raw TCP (server-speaks-first protocols on
+    /// ports not known to be server-first; those go to their route at once).
     pub sniff_timeout_ms: u64,
-    /// The same when raw TCP to the target is denied: the connection is reset after this long
-    /// without data. Longer, since emulated clients can be slow to send their first bytes.
-    pub sniff_timeout_denied_ms: u64,
+    /// How long to wait for the first bytes when the client is known to speak first (TLS ports)
+    /// or raw TCP to the target is denied: emulated clients can be slow to send them, and giving
+    /// up would only reset the connection. Silent connections are reset after this.
+    pub sniff_wait_ms: u64,
     /// Seed for the TCP stack (initial sequence numbers, ephemeral ports).
     pub random_seed: u64,
     /// Receive buffer per gateway TCP connection (bounds the guest's upload window).
@@ -51,7 +52,7 @@ impl Default for NetConfig {
             prefix_len: 24,
             guest_ip: Ipv4Addr::new(192, 168, 127, 2),
             fake_ip_net: Ipv4Addr::new(198, 18, 0, 0),
-            fake_ip_prefix_len: 15,
+            fake_ip_prefix_len: 16,
             mtu: 1500,
             lease_secs: 86400,
             dns_ttl: 300,
@@ -60,7 +61,7 @@ impl Default for NetConfig {
                 Ipv4Addr::new(192, 168, 127, 1),
             )],
             sniff_timeout_ms: 2000,
-            sniff_timeout_denied_ms: 10_000,
+            sniff_wait_ms: 60_000,
             random_seed: 0x5765_6250_6f64,
             tcp_rx_buffer: 256 * 1024,
             tcp_tx_buffer: 256 * 1024,

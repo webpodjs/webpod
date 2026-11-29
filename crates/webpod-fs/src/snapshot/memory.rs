@@ -122,6 +122,60 @@ pub async fn restore_ram<W: RamSink, S: BlobStore>(
     Ok(written)
 }
 
+/// A snapshot's RAM read ahead of the restore (decompressed, non-zero chunks only), so that
+/// filling the guest RAM is only copies (`prefetch-memory`: the host loads it while the engine
+/// starts, before it announces its RAM).
+pub struct LoadedRam {
+    manifest: Manifest,
+    chunks: Vec<(u64, Vec<u8>)>,
+}
+
+impl LoadedRam {
+    /// Reads every non-zero chunk of `m` from `store`.
+    pub async fn load<S: BlobStore>(m: &Manifest, store: &mut S) -> Result<Self> {
+        let cs = u64::from(m.chunk_size());
+        let mut chunks = Vec::new();
+        for i in 0..m.chunk_count() {
+            let h = *m.hash(i);
+            if h == ZERO_HASH {
+                continue;
+            }
+            let data = get_chunk(store, &h, m.chunk_len(i))
+                .await?
+                .ok_or_else(|| Error::Io(format!("RAM chunk {i} missing")))?;
+            chunks.push((i as u64 * cs, data));
+        }
+        Ok(Self {
+            manifest: m.clone(),
+            chunks,
+        })
+    }
+
+    pub fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+
+    /// Non-zero bytes held.
+    pub fn bytes(&self) -> u64 {
+        self.chunks.iter().map(|(_, d)| d.len() as u64).sum()
+    }
+
+    /// Fills `ram` as [`restore_ram`] would; returns the non-zero bytes written.
+    pub fn fill<W: RamSink>(&self, ram: &mut W, fresh: bool) -> Result<u64> {
+        if !fresh {
+            let m = &self.manifest;
+            let cs = u64::from(m.chunk_size());
+            for i in (0..m.chunk_count()).filter(|&i| *m.hash(i) == ZERO_HASH) {
+                ram.zero(i as u64 * cs, m.chunk_len(i) as u64)?;
+            }
+        }
+        for (off, data) in &self.chunks {
+            ram.write(*off, data)?;
+        }
+        Ok(self.bytes())
+    }
+}
+
 /// The metadata keys a memory snapshot is bound to (docs/design/snapshot.md, section 2).
 pub const BINDING_KEYS: &[&str] = &[
     "engine", "machine", "cpus", "ram", "devices", "kernel", "cmdline", "image",
@@ -154,6 +208,30 @@ mod tests {
     use super::super::store::MemoryBlobStore;
     use super::*;
     use crate::testutil::block_on;
+
+    #[test]
+    fn loaded_ram_fills_like_restore() {
+        let mut ram = vec![0u8; 1 << 20];
+        ram[1000..70_000].fill(7);
+        ram[500_000] = 1;
+        let mut store = MemoryBlobStore::default();
+        let m = block_on(snapshot_ram(
+            &mut ram.clone(),
+            1 << 20,
+            &mut store,
+            65536,
+            None,
+        ))
+        .unwrap();
+        let loaded = block_on(LoadedRam::load(&m, &mut store)).unwrap();
+        assert_eq!(loaded.bytes(), 3 * 65536);
+        let mut fresh = vec![0u8; 1 << 20];
+        assert_eq!(loaded.fill(&mut fresh, true).unwrap(), 3 * 65536);
+        assert_eq!(fresh, ram);
+        let mut dirty = vec![9u8; 1 << 20];
+        loaded.fill(&mut dirty, false).unwrap();
+        assert_eq!(dirty, ram);
+    }
 
     #[test]
     fn ram_roundtrip_skips_zero_and_compresses() {

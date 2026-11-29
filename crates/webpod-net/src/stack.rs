@@ -13,7 +13,7 @@ use smoltcp::time::{Duration, Instant};
 use smoltcp::wire::{
     ArpOperation, ArpPacket, DhcpMessageType, DhcpOption, DhcpPacket, DhcpRepr, EthernetAddress,
     EthernetFrame, EthernetProtocol, HardwareAddress, IpAddress, IpCidr, IpEndpoint,
-    IpListenEndpoint, IpProtocol, Ipv4Packet, TcpPacket,
+    IpListenEndpoint, IpProtocol, Ipv4Packet, TcpPacket, UdpPacket,
 };
 
 use crate::config::NetConfig;
@@ -27,9 +27,11 @@ use crate::http::{
     self, BodyDecoder, Framing, ParseError, RequestHead, ResponseFraming, encode_body,
     encode_response_head, error_response,
 };
+use crate::lan::{self, Allow, Peer};
 use crate::router::{Protocol, Route, Router};
 use crate::sniff::{Sniffed, sniff};
 use crate::tls::TlsInterceptor;
+use crate::udp::{self as udpflow, UDP_IDLE, UDP_WINDOW, UdpFlow, UdpKey, UdpOut};
 use crate::ws::{self, FrameDecoder, WsEvent, WsMessage};
 
 /// Ethernet frame exchange with the guest NIC (virtio-net or any other transport).
@@ -260,6 +262,22 @@ pub struct NetStack {
     inbound_events: Vec<InboundEvent>,
     /// Aborted inbound sockets waiting for their RST to be sent.
     orphans: Vec<SocketHandle>,
+    /// Guest UDP flows relayed through the egress, and their stream ids.
+    udp_flows: HashMap<UdpKey, UdpFlow>,
+    udp_streams: HashMap<StreamId, UdpKey>,
+    /// Datagrams taken from the guest during this poll, for the egress.
+    udp_out: Vec<UdpOut>,
+    /// Other pods on the page LAN (NET-506), routed at L3 through the host.
+    peers: Vec<Peer>,
+    /// Guest frames for peers, taken by [`Self::take_forwarded`].
+    forwarded: Vec<(u32, Vec<u8>)>,
+    /// The guest NIC's address, learned from its frames.
+    guest_mac: Option<EthernetAddress>,
+    /// Which peers the guest may open connections to (None: all).
+    lan_allow: Option<Allow>,
+    /// UDP flows peers opened to the guest (peer address, peer port, guest port): replies pass
+    /// the allow list.
+    lan_replies: HashMap<(Ipv4Addr, u16, u16), Instant>,
     next_ephemeral: u16,
     next_id: u64,
     now: Instant,
@@ -311,6 +329,14 @@ impl NetStack {
             inbound: HashMap::new(),
             inbound_events: Vec::new(),
             orphans: Vec::new(),
+            udp_flows: HashMap::new(),
+            udp_streams: HashMap::new(),
+            udp_out: Vec::new(),
+            peers: Vec::new(),
+            forwarded: Vec::new(),
+            guest_mac: None,
+            lan_allow: None,
+            lan_replies: HashMap::new(),
             next_ephemeral: 0,
             next_id: 1,
             now: Instant::ZERO,
@@ -339,6 +365,111 @@ impl NetStack {
         }
     }
 
+    /// Routes another pod's link (`guest_ip`/`prefix_len`) to peer `id` and names its guest
+    /// `name` in DNS (NET-506). The guest's frames to that subnet bypass the gateway and are
+    /// returned by [`Self::take_forwarded`]; the host hands them to the peer, whose stack
+    /// delivers them with [`Self::deliver_forwarded`]. Any protocol works between the guests.
+    pub fn add_peer(&mut self, id: u32, name: &str, guest_ip: Ipv4Addr, prefix_len: u8) {
+        self.remove_peer(id);
+        let mask = u32::from(crate::config::prefix_mask(prefix_len));
+        self.dns.set_host(name, guest_ip);
+        self.peers.push(Peer {
+            id,
+            net: u32::from(guest_ip) & mask,
+            mask,
+            name: name.to_string(),
+        });
+    }
+
+    pub fn remove_peer(&mut self, id: u32) {
+        if let Some(i) = self.peers.iter().position(|p| p.id == id) {
+            let peer = self.peers.remove(i);
+            self.dns.remove_host(&peer.name);
+        }
+    }
+
+    /// Guest frames for peers since the last call: (peer id, Ethernet frame).
+    pub fn take_forwarded(&mut self) -> Vec<(u32, Vec<u8>)> {
+        std::mem::take(&mut self.forwarded)
+    }
+
+    /// Whether guest frames for peers are waiting.
+    pub fn has_forwarded(&self) -> bool {
+        !self.forwarded.is_empty()
+    }
+
+    /// A frame forwarded by a peer for this guest: the gateway routes it (its MAC addresses,
+    /// TTL - 1). Returns false if it was dropped (not for this guest, TTL expired, guest NIC
+    /// not seen yet). Sent with the next [`Self::poll`].
+    pub fn deliver_forwarded(&mut self, frame: &[u8]) -> bool {
+        let Some(guest_mac) = self.guest_mac else {
+            return false;
+        };
+        let mut buf = frame.to_vec();
+        let Ok(mut eth) = EthernetFrame::new_checked(&mut buf[..]) else {
+            return false;
+        };
+        if eth.ethertype() != EthernetProtocol::Ipv4 {
+            return false;
+        }
+        eth.set_src_addr(EthernetAddress(self.config.gateway_mac));
+        eth.set_dst_addr(guest_mac);
+        let Ok(mut ip) = Ipv4Packet::new_checked(eth.payload_mut()) else {
+            return false;
+        };
+        if ip.dst_addr() != self.config.guest_ip || ip.hop_limit() <= 1 {
+            return false;
+        }
+        if ip.next_header() == IpProtocol::Udp && self.lan_allow.is_some() {
+            let src = ip.src_addr();
+            if let Ok(u) = UdpPacket::new_checked(&ip.payload_mut()[..]) {
+                let key = (src, u.src_port(), u.dst_port());
+                if self.lan_replies.len() > 4096 {
+                    let now = self.now;
+                    self.lan_replies.retain(|_, t| now - *t < UDP_IDLE);
+                }
+                self.lan_replies.insert(key, self.now);
+            }
+        }
+        ip.set_hop_limit(ip.hop_limit() - 1);
+        ip.fill_checksum();
+        self.device.tx.push_back(buf);
+        true
+    }
+
+    fn peer_index(&self, dst: Ipv4Addr) -> Option<usize> {
+        let dst = u32::from(dst);
+        self.peers.iter().position(|p| dst & p.mask == p.net)
+    }
+
+    /// Whether the guest may send this packet to peer `i`: new connections (TCP SYN, UDP
+    /// not answering the peer, ICMP echo) need an allow entry; the rest of a connection passes.
+    fn lan_permits(&self, i: usize, ip: &Ipv4Packet<&[u8]>) -> bool {
+        let Some(allow) = &self.lan_allow else {
+            return true;
+        };
+        let name = &self.peers[i].name;
+        match ip.next_header() {
+            IpProtocol::Tcp => TcpPacket::new_checked(ip.payload())
+                .is_ok_and(|t| !(t.syn() && !t.ack()) || allow.permits(name, Some(t.dst_port()))),
+            IpProtocol::Udp => UdpPacket::new_checked(ip.payload()).is_ok_and(|u| {
+                let reply = self
+                    .lan_replies
+                    .get(&(ip.dst_addr(), u.dst_port(), u.src_port()))
+                    .is_some_and(|t| self.now - *t < UDP_IDLE);
+                reply || allow.permits(name, Some(u.dst_port()))
+            }),
+            IpProtocol::Icmp => ip.payload().first() != Some(&8) || allow.permits(name, None),
+            _ => allow.permits(name, None),
+        }
+    }
+
+    /// Limits the peers and ports the guest may open connections to (`["pod-b:8000",
+    /// "db:5432-5433", "*:22", "cache"]`); `None` allows every peer, an empty list none.
+    pub fn set_lan_allow(&mut self, allow: Option<&[String]>) {
+        self.lan_allow = allow.map(Allow::parse);
+    }
+
     /// Number of live guest TCP connections.
     pub fn connection_count(&self) -> usize {
         self.flows.len()
@@ -355,6 +486,7 @@ impl NetStack {
                 self.device.rx.push_back(frame);
             }
         }
+        self.relay_datagrams(egress);
         self.iface.poll(now, &mut self.device, &mut self.sockets);
         self.service_udp();
         self.service_flows(egress);
@@ -654,6 +786,10 @@ impl NetStack {
 
     /// Data from the upstream end of a raw stream.
     pub fn stream_data(&mut self, id: StreamId, data: &[u8]) {
+        if let Some(key) = self.udp_streams.get(&id).copied() {
+            self.deliver_datagram(key, data);
+            return;
+        }
         if let Some(flow) = self.streams.get(&id).and_then(|h| self.flows.get_mut(h)) {
             flow.out.extend_from_slice(data);
         }
@@ -661,6 +797,9 @@ impl NetStack {
 
     /// Free space (bytes) towards the guest for a stream; pause the upstream at 0.
     pub fn stream_capacity(&self, id: StreamId) -> usize {
+        if self.udp_streams.contains_key(&id) {
+            return UDP_WINDOW;
+        }
         self.streams
             .get(&id)
             .and_then(|h| self.flows.get(h))
@@ -669,6 +808,10 @@ impl NetStack {
 
     /// The upstream closed its sending side.
     pub fn stream_closed(&mut self, id: StreamId) {
+        if let Some(key) = self.udp_streams.remove(&id) {
+            self.udp_flows.remove(&key);
+            return;
+        }
         if let Some(flow) = self.streams.get(&id).and_then(|h| self.flows.get_mut(h)) {
             flow.close_when_flushed = true;
         }
@@ -677,6 +820,10 @@ impl NetStack {
     /// The upstream failed; the guest connection is reset.
     pub fn stream_error(&mut self, id: StreamId, error: EgressError) {
         log::debug!("stream {id:?}: {}: {}", error.kind.as_str(), error.message);
+        if let Some(key) = self.udp_streams.remove(&id) {
+            self.udp_flows.remove(&key);
+            return;
+        }
         if let Some(flow) = self.streams.get(&id).and_then(|h| self.flows.get_mut(h)) {
             flow.abort = true;
         }
@@ -808,6 +955,9 @@ impl NetStack {
         let Ok(eth) = EthernetFrame::new_checked(frame) else {
             return false;
         };
+        if eth.src_addr().is_unicast() {
+            self.guest_mac = Some(eth.src_addr());
+        }
         match eth.ethertype() {
             EthernetProtocol::Arp => {
                 let Ok(arp) = ArpPacket::new_checked(eth.payload()) else {
@@ -829,6 +979,31 @@ impl NetStack {
                 let Ok(ip) = Ipv4Packet::new_checked(eth.payload()) else {
                     return false;
                 };
+                if let Some(i) = self.peer_index(ip.dst_addr()) {
+                    if self.lan_permits(i, &ip) {
+                        self.forwarded.push((self.peers[i].id, frame.to_vec()));
+                    } else {
+                        log::debug!(
+                            "lan: {} not allowed by network.lan.allow",
+                            self.peers[i].name
+                        );
+                        if let Ok(syn) = TcpPacket::new_checked(ip.payload()) {
+                            if ip.next_header() == IpProtocol::Tcp && syn.syn() && !syn.ack() {
+                                let rst = lan::refuse(
+                                    EthernetAddress(self.config.gateway_mac),
+                                    eth.src_addr(),
+                                    &ip,
+                                    &syn,
+                                );
+                                self.device.tx.push_back(rst);
+                            }
+                        }
+                    }
+                    return false;
+                }
+                if ip.next_header() == IpProtocol::Udp {
+                    return self.admit_udp(eth.src_addr(), &ip);
+                }
                 if ip.next_header() != IpProtocol::Tcp {
                     return true;
                 }
@@ -843,6 +1018,127 @@ impl NetStack {
             }
             _ => false,
         }
+    }
+
+    /// Guest UDP. DHCP, DNS and datagrams without a relay route go to the gateway's own sockets
+    /// (DNS answers, DHCP, ICMP port unreachable); datagrams routed to a relay are taken here.
+    /// DNS (port 53) is only relayed by an explicit rule, never by the UDP default: names must
+    /// keep resolving to fake IPs for the HTTP routes to work.
+    fn admit_udp(&mut self, mac: EthernetAddress, ip: &Ipv4Packet<&[u8]>) -> bool {
+        if ip.more_frags() || ip.frag_offset() != 0 {
+            return true;
+        }
+        let Ok(datagram) = UdpPacket::new_checked(ip.payload()) else {
+            return true;
+        };
+        let dst = ip.dst_addr();
+        let mask = u32::from(self.config.subnet_mask());
+        let on_link = u32::from(dst) & mask == u32::from(self.config.gateway_ip) & mask;
+        let broadcast = on_link && u32::from(dst) | mask == u32::MAX;
+        if dst.is_unspecified()
+            || dst.is_broadcast()
+            || dst.is_multicast()
+            || broadcast
+            || dst == self.config.gateway_ip
+        {
+            return true;
+        }
+        let target = Target {
+            host: self.host_for(dst),
+            port: datagram.dst_port(),
+        };
+        let route = if target.port == 53 {
+            self.router.explicit(&target, Protocol::Udp)
+        } else {
+            Some(self.router.route(&target, Protocol::Udp))
+        };
+        let Some(route @ Route::Relay(_)) = route else {
+            return true;
+        };
+        if self.dns.pool.contains(dst) && self.dns.pool.name_of(dst).is_none() {
+            // A fake IP we never handed out: no name to give the relay.
+            return false;
+        }
+        self.udp_out.push(UdpOut {
+            key: (ip.src_addr(), datagram.src_port(), dst, datagram.dst_port()),
+            mac,
+            route,
+            target,
+            payload: datagram.payload().to_vec(),
+        });
+        false
+    }
+
+    /// Hands the datagrams taken this poll to the egress, opening flows as needed, and ends
+    /// idle flows.
+    fn relay_datagrams(&mut self, egress: &mut impl Egress) {
+        for d in std::mem::take(&mut self.udp_out) {
+            let id = match self.udp_flows.get_mut(&d.key) {
+                Some(flow) => {
+                    flow.last = self.now;
+                    flow.guest_mac = d.mac;
+                    flow.id
+                }
+                None => {
+                    let id = StreamId(self.next_id);
+                    self.next_id += 1;
+                    if !egress.datagram_open(id, &d.route, &d.target) {
+                        log::debug!("udp to {}:{}: no relay", d.target.host, d.target.port);
+                        continue;
+                    }
+                    self.udp_flows.insert(
+                        d.key,
+                        UdpFlow {
+                            id,
+                            guest_mac: d.mac,
+                            last: self.now,
+                        },
+                    );
+                    self.udp_streams.insert(id, d.key);
+                    id
+                }
+            };
+            egress.stream_send(id, &d.payload);
+        }
+        let now = self.now;
+        let idle: Vec<UdpKey> = self
+            .udp_flows
+            .iter()
+            .filter(|(_, f)| now - f.last >= UDP_IDLE)
+            .map(|(k, _)| *k)
+            .collect();
+        for key in idle {
+            if let Some(flow) = self.udp_flows.remove(&key) {
+                self.udp_streams.remove(&flow.id);
+                egress.stream_close(flow.id);
+            }
+        }
+    }
+
+    /// A datagram from the egress for the guest end of a flow.
+    fn deliver_datagram(&mut self, key: UdpKey, data: &[u8]) {
+        let Some(flow) = self.udp_flows.get_mut(&key) else {
+            return;
+        };
+        flow.last = self.now;
+        if data.len() + 28 > self.config.mtu {
+            log::debug!(
+                "udp: {}-byte datagram exceeds the link MTU, dropped",
+                data.len()
+            );
+            return;
+        }
+        let (guest, guest_port, dst, dst_port) = key;
+        let frame = udpflow::datagram_frame(
+            EthernetAddress(self.config.gateway_mac),
+            flow.guest_mac,
+            dst,
+            dst_port,
+            guest,
+            guest_port,
+            data,
+        );
+        self.device.tx.push_back(frame);
     }
 
     /// Make sure a listening socket exists for a new guest connection to `dst`.
@@ -1249,24 +1545,31 @@ fn release_flow(
     }
 }
 
-/// Ports of protocols where the server speaks first (FTP, SMTP, POP3, IMAP, MySQL, VNC): there
-/// is nothing to sniff, so they go to their TCP route at once.
-const SERVER_FIRST_PORTS: &[u16] = &[21, 25, 110, 143, 587, 3306, 5900];
+/// Ports of protocols where the server speaks first (FTP, SSH, SMTP, POP3, IMAP, MySQL, VNC):
+/// there is nothing to sniff (an SSH client may wait for the server's banner), so they go to
+/// their TCP route at once (reset when it is denied).
+const SERVER_FIRST_PORTS: &[u16] = &[21, 22, 25, 110, 143, 587, 3306, 5900];
 
-/// How long a new connection may stay silent before it is classified as raw TCP. Client-first
-/// protocols under emulation can take seconds to send their first bytes (a TLS ClientHello
-/// waits for key generation), so when raw TCP to the target is denied anyway there is no reason
-/// to give up early.
+/// Ports where the client always speaks first with a TLS ClientHello.
+const TLS_PORTS: &[u16] = &[443, 465, 853, 993, 995, 8443];
+
+/// How long a new connection may stay silent before it is classified as raw TCP. Emulated
+/// clients can take seconds to send their first bytes (a TLS ClientHello waits for key
+/// generation, more so on slow phones or with several pods running), so wherever the client is
+/// known to speak first, or raw TCP to the target is denied anyway, the stack waits for the first
+/// byte (up to `sniff_wait_ms`) instead of resetting. Only connections that a relay could carry
+/// as raw TCP give up after `sniff_timeout_ms` (server-first protocols on unlisted ports).
 fn sniff_limit(flow: &Flow, config: &NetConfig, router: &Router) -> Duration {
+    let port = flow.target.port;
     let tcp = if flow.unknown_fake_ip {
         Route::Deny
     } else {
         router.route(&flow.target, Protocol::Tcp)
     };
-    let ms = if tcp == Route::Deny || tcp.is_http_level() {
-        config.sniff_timeout_denied_ms
-    } else if SERVER_FIRST_PORTS.contains(&flow.target.port) {
+    let ms = if SERVER_FIRST_PORTS.contains(&port) {
         0
+    } else if TLS_PORTS.contains(&port) || tcp == Route::Deny || tcp.is_http_level() {
+        config.sniff_wait_ms
     } else {
         config.sniff_timeout_ms
     };

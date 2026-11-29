@@ -68,26 +68,39 @@ Routes (a) and (b) below are kept as the record of the alternatives.
 
 A memory snapshot is only valid on exactly the same virtual machine. Its metadata records, and
 `memory-snapshot-check` / `restore-memory` compare against what the host is about to boot, these
-binding keys (`webpod_fs::snapshot::BINDING_KEYS`; values are printable ASCII without spaces).
-PodHost computes its side with the same rules:
+binding keys (`webpod_fs::snapshot::BINDING_KEYS`). **This section is the specification**: PodHost
+(`snapshotBinding()` in `packages/sdk/src/host/binding.ts`) and `webpod-build snapshot`
+(`crates/webpod-build/src/binding.rs`) both implement it and are tested against the shared vectors
+in `docs/design/snapshot-binding-vectors.json` (inputs: engine manifest, the host's boot message,
+the engine's QEMU arguments for it; outputs: the layout and every value below).
+
+Inputs: `manifest` is `engine-manifest.json`, `boot` the boot message the host sends the engine
+(`docs/host-engine.md`: `memory`, `cpus`, `kernelCmdline`, `devices`), `args` the QEMU arguments
+the engine builds for it (`buildArgs(boot)` of the engine's `qemu-args.js`; the host can import
+that module, it has no side effects in a page).
 
 | key | value | why |
 |---|---|---|
-| `engine` | `<manifest.engine>@<manifest.build>` of `engine-manifest.json` (`qemu-wasm` when the manifest has no `engine`; until it has `build`: `sha256:` + the first 16 hex digits of the wasm module's sha256) | vmstate formats and the command line (`buildArgs`) change between builds |
-| `machine` | `pc,tcg,qemu64` | machine type, accelerator, CPU model |
-| `cpus` | vCPU count, decimal | |
-| `ram` | guest RAM in bytes, decimal | |
+| `engine` | `<manifest.engine or "qemu-wasm">@<build.commit>+<build.wasm>` (`manifest.build` = `{ commit, wasm }`, wasm = sha256 of the module); a string `build` is used as is; tools only, without `build`: `sha256:` + the first 16 hex digits of the wasm module's sha256 | vmstate formats and `qemu-args.js` change between builds |
+| `machine` | the `-machine` value of `args` (today `pc,memory-backend=webpod.ram`) | machine type, RAM backend |
+| `cpus` | `boot.cpus` (default 1), decimal | |
+| `ram` | guest RAM in bytes, decimal, from `boot.memory` as `qemu-args.js` reads it (`"512M"`, `"1G"`, or a number of MiB) | |
 | `devices` | sha256 (hex) of the device layout, below | virtio device state refers to the PCI layout |
-| `kernel` | `manifest.kernel`: sha256 (hex) of the kernel (`vmlinux`) followed by the initramfs (`initramfs.cpio`), written by the engine build; without it, of the engine's `-kernel` and `-initrd` files | the code in RAM |
-| `cmdline` | the full `-append` value (engine default + `kernelCmdline`), spaces replaced by `+` | |
-| `image` | root image manifest id | the guest page cache holds root disk blocks |
+| `kernel` | `<kernel.vmlinux>+<kernel.initramfs>` (`manifest.kernel`, sha256 hex of each); a string `kernel` is used as is; tools only, without it: the sha256 of the `-kernel` and `-initrd` files of `args`, joined by `+` | the code in RAM |
+| `cmdline` | the `-append` value of `args` (the engine's default command line and `kernelCmdline`), spaces replaced by `+` | |
+| `image` | root image manifest id (added by the FS Worker) | the guest page cache holds root disk blocks |
 
-The device layout is one line per device of the host's device table, in table order, joined by
-`\n` (no trailing newline): `console`; `agent name=<name>`;
+All values are printable ASCII without spaces, at most 256 bytes. The FS Worker normalizes what it
+is given the same way (any other character becomes `+`), both when it saves a snapshot and when it
+compares, so a caller passing a raw command line still matches.
+
+The device layout is one line per device of the host's device table (`boot.devices`), in table
+order, joined by `\n` (no trailing newline): `console`; `agent name=<name>`;
 `blk serial=<serial> ro=<0|1> bs=<blockSize, default 4096>`; `9p tag=<id>`;
-`net mac=<mac> mtu=<mtu, default 65520>`. QMP devices, sizes and ring capacities are left out
-(the root image is bound by `image`; the data disk only has to be at least as large as the
-snapshot's). The pod default (`console`, `agent`, `webpod-root`, `webpod-data`, `webpod-ws`):
+`net mac=<mac> mtu=<mtu, default 65520>`. QMP devices, slots, ids, sizes and ring capacities are
+left out (the root image is bound by `image`; the data disk only has to be at least as large as the
+snapshot's). PodHost's default table (console, agent, qmp, `webpod-root`, `webpod-data`, then the
+workspace share and the NIC when present) gives:
 
 ```
 console
@@ -95,6 +108,7 @@ agent name=org.webpod.agent
 blk serial=webpod-root ro=1 bs=4096
 blk serial=webpod-data ro=0 bs=4096
 9p tag=webpod-ws
+net mac=52:54:00:12:34:56 mtu=65520
 ```
 
 Any mismatch, or any failure while loading, falls back to a cold boot (and the SDK reports why).
@@ -116,23 +130,32 @@ the ext4 the initramfs formatted during the snapshot boot.
 
 `webpod-build snapshot <image> --engine <engine dist>` (`crates/webpod-build/src/snapshot.rs`)
 makes the snapshot with native QEMU 8.2 on **the engine's own command line**: it runs the engine's
-`buildArgs` (`engine-args.js`, else `engine-worker.js` with a `self` shim) under node for the
-pod's default device table (section 2, plus a `qmp` device), then swaps only the backends:
+`buildArgs` (`qemu-args.js`, else `engine-args.js` or `engine-worker.js` with a `self` shim) under
+node for the pod's default device table (section 2, plus a `qmp` device and, unless `--no-net`,
+the NIC), then swaps only the backends:
 
 | engine argument | native |
 |---|---|
 | `-object memory-backend-ram,id=webpod.ram,...,share=on` | `memory-backend-file`, same id and options, `mem-path=` a file in `/dev/shm` |
 | `-chardev webpod,id=wpN,...` | `-chardev socket,id=wpN,path=...,server=on,wait=off` (console, agent, QMP) |
 | `-drive...,file.driver=webpod,file.channel=wpN,...` | same options, `file.driver=file,file.filename=` root.erofs or data.img |
-| `-L /pack/`, `-kernel`, `-initrd` | the engine's packaged files (`webpod-guest.data`), extracted |
-| `-netdev webpod`, 9p | refused for now (not in the default table) |
+| `-L /pack/`, `-kernel`, `-initrd` | the engine's packaged files (`webpod-guest.data`), extracted (qboot, `vmlinux`, `initramfs.cpio`; `-bios qboot.rom` is resolved in that directory) |
+| `-device virtio-9p-webpod-pci,...` | `-fsdev local` on an empty read-only directory + `-device virtio-9p-pci` with the same id, bus, addr and `mount_tag` (identical vmstate: the wasm device's vmsd is named `virtio-9p`) |
+| `-netdev webpod,id=N,...` | `-netdev hubport,hubid=0,id=N`: a port on an otherwise empty hub. Not the user network, whose `slirp` vmstate section the wasm engine cannot load; the guest has no DHCP lease when the snapshot is taken (udhcpc keeps asking), and gets one from the net Worker within about a second of the resume |
+
+The guest does not mount the 9p share at boot: the host has the agent mount it after `Hello`
+(cold boot) or `Resume` (snapshot), so the snapshot holds no 9P state (and QEMU's virtio-9p, which
+blocks migration while its export is mounted, can take it).
 
 Everything else (device order, `virtio-rng-pci`, ids, `-append`) is kept, so the PCI layout and
 the RAM block names match the wasm engine, and the firmware and option ROMs (migrated as RAM
 blocks) are the engine's own files. It then waits for "agent ready" (the agent's `Hello`), runs
 `sync` and `drop_caches` on the console, stops, saves the device/CPU state with
 `x-ignore-shared`, copies the RAM file sparsely and checks the snapshot by resuming it once in a
-fresh native QEMU. Output in `<image>/boot/`:
+fresh native QEMU, where it also sends the agent a `Resume` and waits for its new `Hello`, as
+PodHost does. The agent's port stays connected from boot to save (and from start to check): the
+guest must see the host side open, as the browser engine's ring always is. A snapshot taken after
+the host side closed resumes with an agent that never answers. Output in `<image>/boot/`:
 
 | file | content |
 |---|---|
