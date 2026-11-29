@@ -40,8 +40,11 @@ test('Pod.boot with the net Worker: DHCP, DNS, HTTP(S) egress, pod.fetch, previe
   test.skip(!enabled, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
   test.setTimeout(300_000);
   const pod = `e2e-net-${browserName}-${Date.now()}`;
+  // Phase 2 registers the preview worker at the root scope, which also covers the pod's
+  // Workers (Firefox never finished activating it while they were blocked in Atomics.wait).
   const boot = async (phase: number) => {
-    await page.goto(`/pod-boot/index.html?pod=${pod}&phase=${phase}&net=1`);
+    const sw = phase === 2 ? '&sw=/preview-serviceworker.js' : '';
+    await page.goto(`/pod-boot/index.html?pod=${pod}&phase=${phase}&net=1${sw}`);
     const r = await page.evaluate(() => (window as unknown as { __podBoot: Promise<Record<string, any>> }).__podBoot);
     console.log(browserName, `net phase ${phase}`, JSON.stringify(r.timings));
     expect(r.error, r.log).toBeUndefined();

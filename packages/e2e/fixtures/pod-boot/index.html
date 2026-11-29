@@ -11,7 +11,8 @@
   // the gateway and reaches the fixture's echo servers as echo.webpod.test (http :4174, https :4175
   // through TLS interception, no -k; the browser must resolve that name to 127.0.0.1, see
   // playwright.config.ts), and serves a page that the host reads with pod.fetch and a preview
-  // (pod.net.expose). Override the targets with &echo=<url>&tls=<url>.
+  // (pod.net.expose). Override the targets with &echo=<url>&tls=<url>, the preview worker with
+  // &sw=<url> (e.g. one whose scope also covers the pod's Workers).
   // Result: window.__podBoot.
   import { Pod, fsWorker, netWorker } from "/sdk/index.js";
   import { podDiag } from "/pod-diag.js";
@@ -140,7 +141,7 @@
     }
     log(`[net check] pod.fetch -> ${JSON.stringify(n.fetch)}`);
     try {
-      const url = await pod.net.expose(8000, { serviceWorker: "/sdk/preview-serviceworker.js" });
+      const url = await within(pod.net.expose(8000, { serviceWorker: q.get("sw") ?? "/sdk/preview-serviceworker.js" }), 30000, "expose");
       const frame = document.getElementById("preview");
       await new Promise((resolve, reject) => {
         frame.onload = resolve;
