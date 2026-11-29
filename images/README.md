@@ -12,7 +12,13 @@ top (root-owned), e.g. the `pnpm`/`pnpx` corepack shims in `node`. Build with:
 ```sh
 images/build.sh # all, into dist/images/<name>/
 images/build.sh base # one
+ENGINE=engines/qemu-wasm/dist images/build.sh # with boot snapshots (<name>/boot/)
 ```
+
+With `ENGINE`, each image also gets a boot snapshot for that engine build (`webpod-build snapshot`,
+`docs/design/snapshot.md` section 4; needs `qemu-system-x86_64` 8.2 and node): a new pod of the
+image resumes it instead of booting Linux (`@webpod/vite-plugin` serves it with the image). It
+matches only that engine build and bootPod's default machine: make it again with each engine.
 
 `webpod-build build` (`crates/webpod-build`) pulls the image, merges its layers (whiteouts,
 opaque directories, hard links), adds the webpod conventions and makes the EROFS root disk:
