@@ -129,6 +129,14 @@ isolation (`SharedArrayBuffer`). `engine.net` / `engine.blocks` attach device Wo
 lower-level `PodHost` and the ring classes (`RingProducer`, `RingConsumer`, `waitReadable`,...)
 are exported for those Workers.
 
+## Snapshots
+
+With an FS Worker (`engine.fs`), `pod.snapshot(name, meta?)` freezes the guest's data file system
+(`engine.freezePaths`, default `["/data"]`), snapshots the data disk and `/workspace` (content
+addressed, incremental), and thaws. `pod.snapshots.list() / delete(name) / export(name)` (one
+`File`) `/ import(file, name?)`. Restore by booting with
+`fsWorker(url, {...spec, restore: name })`; snapshots taken on another image are refused.
+
 ## Tests
 
 `npm test` runs `node --test` against `dist/` (build first). `test/host.test.js` boots a mock engine

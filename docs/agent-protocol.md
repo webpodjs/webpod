@@ -37,6 +37,10 @@ strings are `u32 LE length` + bytes (strings UTF-8). Body at most 1 MiB; data ch
 | 0x08 | Fs | req u32, op u8, op fields (below) |
 | 0x09 | InstallCa | req u32, pem str |
 | 0x0a | FsNotify | [(kind u8, path str)] — no reply |
+| 0x0b | Freeze | req u32, paths [str], timeout_ms u32 |
+| 0x0c | Thaw | req u32 |
+| 0x0d | Reseed | req u32, unix_ms u64, entropy bytes |
+| 0x0e | Mount | req u32, source str, target str, fstype str, options str |
 
 | Tag | Guest -> host | Fields |
 |---|---|---|
@@ -50,6 +54,7 @@ strings are `u32 LE length` + bytes (strings UTF-8). Body at most 1 MiB; data ch
 | 0x88 | FsResult | req u32, kind u8, reply fields (below) |
 | 0x8a | CaInstalled | req u32, bundle opt str, warnings [str] |
 | 0x8b | CaSettled | req u32, warnings [str] |
+| 0x8c | Result | req u32, errno i32 (0 = ok), message str — answers Freeze / Thaw / Reseed / Mount |
 | 0x89 | FsEvents | watch u32, [(kind u8, path str)] — kind 1 create, 2 modify, 3 delete, 4 overflow |
 
 `opt` = u8 0/1 then the value; `[T]` = u32 count then elements.
@@ -144,6 +149,21 @@ takes 1–2.5 s on Debian with a JDK; images that bake the agent should not need
 Verified natively against a locally signed server, including a CA rotation on the same rootfs:
 curl, wget, node fetch, requests, urllib, git and Java HttpClient trust the current CA only, and
 `openssl s_client` still verifies a public chain.
+
+## Snapshots and maintenance
+
+- **Freeze** `sync()`s, then `FIFREEZE`s each path's file system (the ext4 data disk under the
+  overlay: `/data`), so a disk snapshot taken by the FS Worker is consistent; guest writes block
+  meanwhile. Already-frozen file systems count as success; on any other error the ones frozen by
+  this request are thawed again. The agent thaws by itself after `timeout_ms` (a lost host must
+  not leave the guest frozen). **Thaw** (`FITHAW`) is idempotent. The SDK's `pod.snapshot()` is
+  Freeze → FS Worker snapshot → Thaw (in `finally`).
+- **Reseed** after restoring a memory snapshot: sets `CLOCK_REALTIME` and feeds `entropy` to the
+  kernel RNG (`RNDADDENTROPY`, credited; written to `/dev/urandom` without credit if that is
+  refused). Mandatory, otherwise every Pod restored from the same snapshot shares its RNG state.
+- **Mount** is `mount(2)` (target created if missing), e.g. the 9p workspace after a restore:
+  `Mount { source: "webpod-ws", target: "/workspace", fstype: "9p",
+  options: "trans=virtio,version=9p2000.L,msize=1048576,cache=none" }`.
 
 ## Building
 

@@ -249,3 +249,30 @@ test("flat QEMU-Wasm manifest is accepted", { skip }, async () => {
     await host.stop();
   }
 });
+
+test("disk snapshots through the FS Worker; per-request errors keep the Worker", { skip }, async () => {
+  const fs = await fsWorker("mock-fs-worker.mjs", { podId: "p4" }, { createWorker: deviceWorker("mock-fs-worker.mjs") });
+  const pod = await Pod.boot({ engine: engine({ fs, freezePaths: [] }) });
+  try {
+    const info = await pod.snapshot("s1", { note: "x" });
+    assert.deepEqual([info.name, info.meta], ["s1", { note: "x", image: "img" }]);
+    await assert.rejects(pod.snapshot("bad"), (e) => e instanceof WebPodError && e.code === "UNSUPPORTED");
+    assert.deepEqual((await pod.snapshots.list()).map((s) => s.name), ["s1"]);
+    const file = await pod.snapshots.export("s1");
+    await assert.rejects(pod.snapshots.export("nope"), (e) => e.code === "ENOENT");
+    assert.equal((await pod.snapshots.import(file, "s2")).name, "s2");
+    assert.equal(await pod.snapshots.delete("s1"), true);
+    assert.deepEqual((await pod.snapshots.list()).map((s) => s.name), ["s2"]);
+  } finally {
+    await pod.dispose();
+  }
+  const plain = await Pod.boot({ engine: engine() });
+  try {
+    assert.throws(() => plain.snapshots, (e) => e.code === "UNSUPPORTED");
+    // Freeze errors surface as errno codes (no /data in this sandbox).
+    await assert.rejects(plain.backend.freeze(["/nonexistent-webpod"]), (e) => e.code === "ENOENT");
+    await plain.backend.thaw();
+  } finally {
+    await plain.dispose();
+  }
+});

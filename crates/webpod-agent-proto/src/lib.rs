@@ -24,6 +24,11 @@
 //! watchers notice: modify -> utimensat with unchanged times (IN_ATTRIB), create -> rename away and
 //! back (IN_MOVED_FROM/TO), delete -> create-exclusive + unlink (IN_CREATE + IN_DELETE).
 //!
+//! Snapshots: [`HostMsg::Freeze`] / [`HostMsg::Thaw`] quiesce file systems around a disk snapshot
+//! (auto-thaw after a timeout); after restoring a memory snapshot [`HostMsg::Reseed`] resets the
+//! clock and reseeds the kernel RNG, and [`HostMsg::Mount`] (re)mounts e.g. the 9p workspace. Each
+//! is answered by [`GuestMsg::Result`] with the same request id.
+//!
 //! TLS interception: [`HostMsg::InstallCa`] hands the agent the Pod's root CA certificate (PEM,
 //! never the key). The agent appends it to every trust store it finds and sets the CA environment
 //! variables for processes it spawns, then answers with [`GuestMsg::CaInstalled`] (plain file
@@ -230,6 +235,30 @@ pub enum HostMsg {
     FsNotify {
         changes: Vec<FsEvent>,
     },
+    /// sync, then FIFREEZE each mount point; thawed automatically after `timeout_ms`.
+    Freeze {
+        req: u32,
+        paths: Vec<String>,
+        timeout_ms: u32,
+    },
+    /// Thaws everything frozen by Freeze (idempotent).
+    Thaw {
+        req: u32,
+    },
+    /// Sets the wall clock and mixes `entropy` into the kernel RNG (credited when allowed).
+    Reseed {
+        req: u32,
+        unix_ms: u64,
+        entropy: Vec<u8>,
+    },
+    /// mount(2); creates `target` if missing.
+    Mount {
+        req: u32,
+        source: String,
+        target: String,
+        fstype: String,
+        options: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -284,6 +313,12 @@ pub enum GuestMsg {
     CaSettled {
         req: u32,
         warnings: Vec<String>,
+    },
+    /// Outcome of Freeze / Thaw / Reseed / Mount: errno 0 = success.
+    Result {
+        req: u32,
+        errno: i32,
+        message: String,
     },
 }
 
@@ -470,6 +505,10 @@ mod tag {
     pub const H_FS: u8 = 0x08;
     pub const H_INSTALL_CA: u8 = 0x09;
     pub const H_FS_NOTIFY: u8 = 0x0a;
+    pub const H_FREEZE: u8 = 0x0b;
+    pub const H_THAW: u8 = 0x0c;
+    pub const H_RESEED: u8 = 0x0d;
+    pub const H_MOUNT: u8 = 0x0e;
 
     pub const G_HELLO: u8 = 0x81;
     pub const G_SPAWNED: u8 = 0x82;
@@ -482,6 +521,7 @@ mod tag {
     pub const G_FS_EVENTS: u8 = 0x89;
     pub const G_CA_INSTALLED: u8 = 0x8a;
     pub const G_CA_SETTLED: u8 = 0x8b;
+    pub const G_RESULT: u8 = 0x8c;
 }
 
 impl Message for HostMsg {
@@ -545,6 +585,41 @@ impl Message for HostMsg {
                 w.u8(tag::H_FS_NOTIFY);
                 encode_events(&mut w, changes);
             }
+            HostMsg::Freeze {
+                req,
+                paths,
+                timeout_ms,
+            } => {
+                w.u8(tag::H_FREEZE).u32(*req).u32(paths.len() as u32);
+                for p in paths {
+                    w.str(p);
+                }
+                w.u32(*timeout_ms);
+            }
+            HostMsg::Thaw { req } => {
+                w.u8(tag::H_THAW).u32(*req);
+            }
+            HostMsg::Reseed {
+                req,
+                unix_ms,
+                entropy,
+            } => {
+                w.u8(tag::H_RESEED).u32(*req).u64(*unix_ms).bytes(entropy);
+            }
+            HostMsg::Mount {
+                req,
+                source,
+                target,
+                fstype,
+                options,
+            } => {
+                w.u8(tag::H_MOUNT)
+                    .u32(*req)
+                    .str(source)
+                    .str(target)
+                    .str(fstype)
+                    .str(options);
+            }
         }
     }
 
@@ -600,6 +675,24 @@ impl Message for HostMsg {
             },
             tag::H_FS_NOTIFY => HostMsg::FsNotify {
                 changes: decode_events(&mut r)?,
+            },
+            tag::H_FREEZE => HostMsg::Freeze {
+                req: r.u32()?,
+                paths: (0..r.len()?).map(|_| r.str()).collect::<Result<_, _>>()?,
+                timeout_ms: r.u32()?,
+            },
+            tag::H_THAW => HostMsg::Thaw { req: r.u32()? },
+            tag::H_RESEED => HostMsg::Reseed {
+                req: r.u32()?,
+                unix_ms: r.u64()?,
+                entropy: r.bytes()?.to_vec(),
+            },
+            tag::H_MOUNT => HostMsg::Mount {
+                req: r.u32()?,
+                source: r.str()?,
+                target: r.str()?,
+                fstype: r.str()?,
+                options: r.str()?,
             },
             t => return Err(DecodeError::UnknownTag(t)),
         };
@@ -836,6 +929,13 @@ impl Message for GuestMsg {
                     w.str(warning);
                 }
             }
+            GuestMsg::Result {
+                req,
+                errno,
+                message,
+            } => {
+                w.u8(tag::G_RESULT).u32(*req).i32(*errno).str(message);
+            }
             GuestMsg::CaSettled { req, warnings } => {
                 w.u8(tag::G_CA_SETTLED).u32(*req).u32(warnings.len() as u32);
                 for warning in warnings {
@@ -898,6 +998,11 @@ impl Message for GuestMsg {
                     warnings,
                 }
             }
+            tag::G_RESULT => GuestMsg::Result {
+                req: r.u32()?,
+                errno: r.i32()?,
+                message: r.str()?,
+            },
             tag::G_CA_SETTLED => GuestMsg::CaSettled {
                 req: r.u32()?,
                 warnings: (0..r.len()?).map(|_| r.str()).collect::<Result<_, _>>()?,
@@ -1105,6 +1210,24 @@ mod tests {
                 req: 13,
                 pem: "-----BEGIN CERTIFICATE-----\n".into(),
             },
+            HostMsg::Freeze {
+                req: 20,
+                paths: vec!["/data".into(), "/".into()],
+                timeout_ms: 10_000,
+            },
+            HostMsg::Thaw { req: 21 },
+            HostMsg::Reseed {
+                req: 22,
+                unix_ms: 1_800_000_000_000,
+                entropy: vec![7; 32],
+            },
+            HostMsg::Mount {
+                req: 23,
+                source: "webpod-ws".into(),
+                target: "/workspace".into(),
+                fstype: "9p".into(),
+                options: "trans=virtio,version=9p2000.L".into(),
+            },
             HostMsg::FsNotify {
                 changes: vec![
                     FsEvent {
@@ -1216,6 +1339,11 @@ mod tests {
             GuestMsg::CaSettled {
                 req: 7,
                 warnings: vec!["keytool: no".into()],
+            },
+            GuestMsg::Result {
+                req: 20,
+                errno: 95,
+                message: "not supported".into(),
             },
         ]
     }

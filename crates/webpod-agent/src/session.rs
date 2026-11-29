@@ -19,6 +19,7 @@ use webpod_agent_proto::{
 use crate::ca;
 use crate::fs::{self, Watches};
 use crate::image;
+use crate::ops;
 use crate::sys;
 
 /// Output credit granted by the host for one stream.
@@ -188,6 +189,32 @@ fn handle(msg: HostMsg, procs: &Procs, watches: &Watches, out: &Sender<GuestMsg>
                 proc.window(stream).release(bytes);
             }
         }
+        HostMsg::Freeze {
+            req,
+            paths,
+            timeout_ms,
+        } => {
+            let timeout = std::time::Duration::from_millis(u64::from(timeout_ms));
+            reply(out, req, move || ops::freeze(&paths, timeout));
+        }
+        HostMsg::Thaw { req } => reply(out, req, || {
+            ops::thaw();
+            Ok(())
+        }),
+        HostMsg::Reseed {
+            req,
+            unix_ms,
+            entropy,
+        } => reply(out, req, move || ops::reseed(unix_ms, &entropy)),
+        HostMsg::Mount {
+            req,
+            source,
+            target,
+            fstype,
+            options,
+        } => reply(out, req, move || {
+            ops::mount(&source, &target, &fstype, &options)
+        }),
         HostMsg::FsNotify { changes } => {
             thread::spawn(move || fs::replay(&changes));
         }
@@ -221,6 +248,23 @@ fn handle(msg: HostMsg, procs: &Procs, watches: &Watches, out: &Sender<GuestMsg>
             });
         }
     }
+}
+
+/// Runs `op` off the reader thread and answers with GuestMsg::Result.
+fn reply(out: &Sender<GuestMsg>, req: u32, op: impl FnOnce() -> io::Result<()> + Send + 'static) {
+    let out = out.clone();
+    thread::spawn(move || {
+        let (errno, message) = match op() {
+            Ok(()) => (0, String::new()),
+            Err(e) => (e.raw_os_error().unwrap_or(libc::EIO), e.to_string()),
+        };
+        out.send(GuestMsg::Result {
+            req,
+            errno,
+            message,
+        })
+        .ok();
+    });
 }
 
 struct Started {
