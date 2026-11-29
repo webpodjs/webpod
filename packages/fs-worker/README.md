@@ -1,0 +1,50 @@
+# @webpod/fs-worker
+
+The pod's FS Worker (`docs/host-engine.md` §4, `docs/storage.md`, `docs/design/workspace-fs.md`).
+One dedicated module Worker serves:
+
+| Device | Engine class | Backend |
+|---|---|---|
+| `webpod-root` | blk, read-only | lazy base image over HTTP Range + OPFS chunk cache |
+| `webpod-data` | blk | persistent disk: OPFS, IndexedDB fallback |
+| `webpod-ws` | 9p | shared `/workspace` (inode store on OPFS, memory fallback) |
+
+and the page side of `/workspace` over a MessagePort (`createWorkspaceFs` in `@webpod/sdk`).
+
+## Build
+
+```sh
+./build.sh          # dist/worker.js, dist/rpc.js, dist/pkg (wasm), dist/abi (copy of @webpod/abi)
+```
+
+Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
+
+## Messages
+
+```ts
+// host -> worker
+{ type: "init", podId, imageUrl, manifestUrl?, dataSize, dataBackend?: "auto"|"opfs"|"idb"|"memory",
+  onConflict?: "fail"|"ephemeral", workspace?: false | { mountPoint?: "/workspace", uid?, gid?, msize? } }
+{ type: "attach", serial: "webpod-root"|"webpod-data" | id: "webpod-ws", memory, toEngine, fromEngine }
+{ type: "fs-port", port: MessagePort }   // transferred; page PodFs RPC (src/rpc.js)
+{ type: "stats" }                        // -> { type: "stats", root: { fetchedBytes, ... } }
+{ type: "stop" }
+// worker -> host
+{ type: "volumes", devices: [{ serial, sizeBytes, readOnly }, ..., { class: "9p", id, msize }],
+  ephemeral: { data: ""|"locked"|"memory", workspace: ""|"locked"|"no-opfs" } }
+{ type: "ready", serial } | { type: "ready", id } | { type: "stopped" } | { type: "log", level, text } | { type: "error", message }
+```
+
+Block rings carry `webpod_abi::blk` messages (`docs/abi.md`), the 9p rings raw 9P2000.L messages.
+The workspace is synced every second and on `stop`; change events are pushed to every page port
+every 30 ms (`origin: "page"` events are what the SDK replays in the guest with `FsNotify`).
+
+## Test
+
+```sh
+npm run build -w @webpod/sdk && ./build.sh
+node test/browser.mjs chromium   # also firefox, webkit (needs playwright)
+```
+
+The test page plays the engine: it formats rings in a SharedArrayBuffer, drives both disks and the
+9P share, uses the PodFs port, then restarts the Worker and checks persistence.

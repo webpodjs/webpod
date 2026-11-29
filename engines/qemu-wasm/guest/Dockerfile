@@ -1,7 +1,9 @@
-# Guest image for the QEMU-Wasm engine: Linux kernel (bzImage) with an embedded-less busybox
-# initramfs. Output: bzImage, initramfs.cpio.gz.
+# Guest image for the QEMU-Wasm engine: Linux kernel (bzImage) and a busybox initramfs.
+# Output: bzImage, initramfs.cpio.gz. Use ../build.sh, which wires the build contexts:
 #
-#   docker build --output=type=local,dest=out engines/qemu-wasm/guest
+#   agent     optional directory containing a static webpod-agent binary (installed as
+#             /sbin/webpod-agent and started by /init)
+#   extra-ca  optional directory with *.crt files to trust during the build
 #
 # Derived from ktock/qemu-wasm examples/x86_64/image (GPL-2.0).
 
@@ -9,6 +11,7 @@ ARG BUSYBOX_VERSION=1.36.1
 ARG LINUX_VERSION=v6.1
 
 FROM scratch AS extra-ca
+FROM scratch AS agent
 
 FROM ubuntu:22.04 AS busybox
 ARG BUSYBOX_VERSION
@@ -24,6 +27,7 @@ RUN make CROSS_COMPILE=x86_64-linux-gnu- defconfig && \
     make CROSS_COMPILE=x86_64-linux-gnu- LDFLAGS=--static -j"$(nproc)" && \
     make CROSS_COMPILE=x86_64-linux-gnu- LDFLAGS=--static CONFIG_PREFIX=/rootfs install
 COPY init /rootfs/init
+COPY --from=agent / /rootfs/sbin/
 RUN chmod 755 /rootfs/init && \
     mkdir -p /rootfs/proc /rootfs/sys /rootfs/dev /rootfs/tmp /rootfs/run /rootfs/root /rootfs/etc && \
     echo 'root:x:0:0:root:/root:/bin/sh' > /rootfs/etc/passwd && \

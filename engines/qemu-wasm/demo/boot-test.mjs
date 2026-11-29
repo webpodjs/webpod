@@ -1,5 +1,7 @@
 // Boots the demo in headless Chromium and checks that an interactive shell comes up.
-//   node boot-test.mjs [url] [--timeout-s 300]
+//   node boot-test.mjs [url] [--timeout-s 300] [--agent]
+// With --agent (and ?agent=1 in the url) also checks that the guest agent's port is linked and
+// that the agent sent data on its channel.
 import { chromium } from "playwright";
 
 const url = process.argv[2] ?? "http://localhost:8088/";
@@ -35,6 +37,22 @@ console.log("---- terminal ----\n" + (await screen()).split("\n").slice(-25).joi
 if (!ok) {
   console.log("FAIL: no command output");
   process.exit(1);
+}
+if (process.argv.includes("--agent")) {
+  await page.evaluate(() =>
+    window.__term._core.coreService.triggerDataEvent("ls -l /dev/virtio-ports/; pidof webpod-agent && echo agent=up\r", true));
+  let up = false;
+  for (let i = 0; i < 60 && !up; i++) {
+    await page.waitForTimeout(500);
+    up = /^agent=up$/m.test(await screen()) && (await page.evaluate(() => window.__webpod.agentBytes)) > 0;
+  }
+  const st2 = await page.evaluate(() => window.__webpod);
+  console.log("---- terminal ----\n" + (await screen()).split("\n").slice(-6).join("\n"));
+  console.log("agent bytes:", st2.agentBytes, "first at", st2.agentFirstMs?.toFixed(0), "ms");
+  if (!up) {
+    console.log("FAIL: agent channel");
+    process.exit(1);
+  }
 }
 console.log("interactive OK after", ((Date.now() - t) / 1000).toFixed(1), "s of waiting");
 await browser.close();

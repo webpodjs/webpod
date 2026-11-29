@@ -1,0 +1,161 @@
+// The page plays the engine: it formats rings in a SharedArrayBuffer, attaches the FS Worker's
+// three devices, drives them with block requests and 9P messages, and uses the PodFs port.
+import { RingConsumer, RingProducer, initRing, waitReadable } from "/dist/abi/index.js";
+import { createWorkspaceFs } from "/sdk/index.js";
+
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+const checks = [];
+const check = (name, ok, detail) => checks.push(detail === undefined ? { name, ok: !!ok } : { name, ok: !!ok, detail });
+
+function startWorker() {
+  const w = new Worker("/dist/worker.js", { type: "module" });
+  const waiters = [];
+  const logs = [];
+  w.onmessage = ({ data }) => {
+    if (data.type === "log") logs.push(data);
+    if (data.type === "error") logs.push(data);
+    for (const x of [...waiters]) if (x.match(data)) { waiters.splice(waiters.indexOf(x), 1); x.resolve(data); }
+  };
+  const request = (msg, match, transfer = []) => new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error(`no reply to ${msg.type}: ${JSON.stringify(logs)}`)), 20000);
+    waiters.push({ match, resolve: (m) => { clearTimeout(t); resolve(m); } });
+    w.postMessage(msg, transfer);
+  });
+  return { w, request, logs };
+}
+
+const CAP = 256 * 1024;
+const slot = (i) => i * (256 + CAP);
+function rings() {
+  const memory = new SharedArrayBuffer(slot(6));
+  for (let i = 0; i < 6; i++) initRing(memory, slot(i), CAP);
+  return { memory, dev: (n) => ({ memory, fromEngine: slot(2 * n), toEngine: slot(2 * n + 1) }) };
+}
+
+async function exchange(r, msgs) {
+  const tx = new RingProducer(r.memory, r.fromEngine);
+  const rx = new RingConsumer(r.memory, r.toEngine);
+  for (const m of msgs) await tx.pushAsync(m);
+  const out = [];
+  const deadline = performance.now() + 10000;
+  while (out.length < msgs.length && performance.now() < deadline) {
+    const m = rx.tryPop();
+    if (m) out.push(m);
+    else await waitReadable(rx);
+  }
+  return out;
+}
+
+function blk(id, op, sector, len, data) {
+  const m = new Uint8Array(24 + (data?.length ?? 0));
+  const v = new DataView(m.buffer);
+  v.setUint32(0, id, true); v.setUint8(4, op); v.setBigUint64(8, BigInt(sector), true); v.setUint32(16, len, true);
+  if (data) m.set(data, 24);
+  return m;
+}
+const completion = (m) => { const v = new DataView(m.buffer, m.byteOffset); return { id: v.getUint32(0, true), status: m[4], data: m.subarray(12) }; };
+
+function p9(type, tag, ...fields) {
+  const parts = fields.map((f) => {
+    if (typeof f === "string") { const b = enc.encode(f); const o = new Uint8Array(2 + b.length); new DataView(o.buffer).setUint16(0, b.length, true); o.set(b, 2); return o; }
+    if (f instanceof Uint8Array) return f;
+    const [k, val] = f; const o = new Uint8Array(k); const v = new DataView(o.buffer);
+    if (k === 2) v.setUint16(0, val, true); else if (k === 4) v.setUint32(0, val, true); else v.setBigUint64(0, BigInt(val), true);
+    return o;
+  });
+  const len = 7 + parts.reduce((n, p) => n + p.length, 0);
+  const out = new Uint8Array(len); const v = new DataView(out.buffer);
+  v.setUint32(0, len, true); out[4] = type; v.setUint16(5, tag, true);
+  let off = 7; for (const p of parts) { out.set(p, off); off += p.length; }
+  return out;
+}
+const u16 = (v) => [2, v], u32 = (v) => [4, v], u64 = (v) => [8, v];
+
+async function boot(image) {
+  const wk = startWorker();
+  const init = { type: "init", podId: "e2e", imageUrl: "/fixture/root.img", dataSize: 64 << 20, workspace: { uid: 1000, gid: 1000, msize: 65536 } };
+  const vol = await wk.request(init, (m) => m.type === "volumes" || m.type === "error");
+  const r = rings();
+  for (const [n, d] of [[0, { serial: "webpod-root" }], [1, { serial: "webpod-data" }], [2, { id: "webpod-ws" }]]) {
+    await wk.request({ type: "attach", ...d, ...r.dev(n) }, (m) => m.type === "ready" || m.type === "error");
+  }
+  return { wk, vol, r };
+}
+
+async function run() {
+  const image = new Uint8Array(await (await fetch("/fixture/root.img")).arrayBuffer());
+  let { wk, vol, r } = await boot(image);
+  // Without working OPFS (WebKit temporary profiles) the data disk uses IndexedDB (still
+  // persistent) and the workspace runs in memory.
+  const wsPersistent = vol.ephemeral.workspace === "";
+  check("volumes", vol.type === "volumes" && vol.devices.length === 3 && vol.devices[0].sizeBytes === image.length &&
+    vol.devices[2].class === "9p" && vol.ephemeral.data === "" && ["", "no-opfs"].includes(vol.ephemeral.workspace), vol);
+
+  // Block devices.
+  let c = (await exchange(r.dev(0), [blk(1, 8, 0, 0), blk(2, 0, 8, 4096)])).map(completion);
+  check("root GET_ID", c[0].status === 0 && dec.decode(c[0].data).startsWith("webpod-root"));
+  check("root read matches image", c[1].status === 0 && c[1].data.every((b, i) => b === image[4096 + i]));
+  c = (await exchange(r.dev(0), [blk(3, 1, 0, 512, new Uint8Array(512))])).map(completion);
+  check("root is read-only", c[0].status === 1);
+  const block = new Uint8Array(4096).map((_, i) => (i * 7) & 255);
+  c = (await exchange(r.dev(1), [blk(4, 1, 16, 4096, block), blk(5, 4, 0, 0), blk(6, 0, 16, 4096)])).map(completion);
+  check("data write/flush/read", c.every((x) => x.status === 0) && c[2].data.every((b, i) => b === block[i]));
+
+  // Guest side of the workspace over 9P.
+  const ws = r.dev(2);
+  let rep = await exchange(ws, [p9(100, 0xffff, u32(65536), "9P2000.L"), p9(104, 1, u32(0), u32(0xffffffff), "u", "", u32(1000)),
+    p9(110, 2, u32(0), u32(1), u16(0)), p9(14, 3, u32(1), "g.txt", u32(0o102), u32(0o644), u32(1000)),
+    p9(118, 4, u32(1), u64(0), u32(5), enc.encode("guest")), p9(120, 5, u32(1))]);
+  check("9p session", rep.length === 6 && rep.map((m) => m[4]).join() === "101,105,111,15,119,121", rep.map((m) => m[4]));
+
+  // Page side over the PodFs port.
+  const { port1, port2 } = new MessageChannel();
+  wk.w.postMessage({ type: "fs-port", port: port2 }, [port2]);
+  const pageChanges = [];
+  const fs = createWorkspaceFs(port1, { onPageChanges: (e) => pageChanges.push(...e) });
+  const watched = [];
+  await fs.watch("/workspace", (e) => watched.push(...e), { recursive: true });
+  check("page reads guest file", (await fs.readFile("/workspace/g.txt", "utf8")) === "guest");
+  await fs.mkdir("/workspace/src/deep", { recursive: true });
+  await fs.writeFile("/workspace/src/p.txt", "from page");
+  rep = await exchange(ws, [p9(110, 6, u32(0), u32(2), u16(2), "src", "p.txt"), p9(12, 7, u32(2), u32(0)), p9(116, 8, u32(2), u64(0), u32(100))]);
+  const rd = rep[2];
+  check("guest reads page file", dec.decode(rd.subarray(11, 11 + new DataView(rd.buffer, rd.byteOffset).getUint32(7, true))) === "from page");
+  rep = await exchange(ws, [p9(110, 9, u32(0), u32(3), u16(0)), p9(14, 10, u32(3), "later.txt", u32(0o102), u32(0o600), u32(1000)), p9(120, 11, u32(3))]);
+  await new Promise((res) => setTimeout(res, 150));
+  check("onPageChanges gets page changes", pageChanges.some((e) => e.type === "create" && e.path === "/workspace/src/p.txt"), pageChanges);
+  check("watch gets guest changes", watched.some((e) => e.type === "create" && e.path === "/workspace/later.txt"), watched);
+  const st = await fs.stat("/workspace/later.txt");
+  check("guest file mode visible to page", (st.mode & 0o777) === 0o600 && st.type === "file", st);
+  check("ENOENT", await fs.readFile("/workspace/none").then(() => false, (e) => e.code === "ENOENT"));
+  const stats = await wk.request({ type: "stats" }, (m) => m.type === "stats");
+  check("lazy root fetched little", stats.root.fetchedBytes > 0 && stats.root.fetchedBytes < image.length, stats.root);
+  fs.close();
+
+  // Stop, restart: everything persists.
+  await wk.request({ type: "stop" }, (m) => m.type === "stopped");
+  wk.w.terminate();
+  ({ wk, vol, r } = await boot(image));
+  c = (await exchange(r.dev(1), [blk(7, 0, 16, 4096)])).map(completion);
+  check("data disk persists", c[0].status === 0 && c[0].data.every((b, i) => b === block[i]));
+  const ch = new MessageChannel();
+  wk.w.postMessage({ type: "fs-port", port: ch.port2 }, [ch.port2]);
+  const fs2 = createWorkspaceFs(ch.port1);
+  if (wsPersistent) {
+    check("workspace persists", (await fs2.readFile("/workspace/src/p.txt", "utf8")) === "from page" &&
+      (await fs2.readdir("/workspace")).map((e) => e.name).sort().join() === "g.txt,later.txt,src");
+  }
+  const stats2 = await wk.request({ type: "stats" }, (m) => m.type === "stats");
+  c = (await exchange(r.dev(0), [blk(8, 0, 8, 4096)])).map(completion);
+  const stats3 = await wk.request({ type: "stats" }, (m) => m.type === "stats");
+  // The persistent chunk cache needs OPFS; without it the second boot refetches.
+  check(wsPersistent ? "second boot reads root from cache" : "second boot refetches root (no OPFS cache)",
+    c[0].status === 0 && (stats3.root.fetchedBytes === stats2.root.fetchedBytes) === wsPersistent, [stats2.root, stats3.root]);
+  fs2.close();
+  await wk.request({ type: "stop" }, (m) => m.type === "stopped");
+  return { ok: checks.every((x) => x.ok), crossOriginIsolated, workspace: wsPersistent ? "opfs" : "memory", checks, logs: wk.logs };
+}
+
+window.result = run().catch((e) => ({ ok: false, error: String(e?.stack ?? e), checks }));
+window.result.then((r) => (document.getElementById("out").textContent = JSON.stringify(r, null, 2)));

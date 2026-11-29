@@ -223,6 +223,21 @@ impl PodVolumes {
         })
     }
 
+    /// Splits into the two disks and the pod lock (released by dropping it or
+    /// [`VolumeLock::release`]).
+    pub fn into_parts(
+        mut self,
+    ) -> (
+        LazyImage<HttpRangeFetcher, AnyChunkCache>,
+        DataDevice,
+        Option<VolumeLock>,
+    ) {
+        let lock = self.lock.take();
+        // Fields are moved out; PodVolumes has no Drop, so this is a plain destructure.
+        let PodVolumes { root, data, .. } = self;
+        (root, data, lock)
+    }
+
     /// Flushes the data volume, closes it and releases the pod lock.
     pub async fn close(mut self) -> Result<()> {
         self.data.flush().await?;

@@ -1,0 +1,12 @@
+{
+  "name": "@webpod/fs-worker",
+  "version": "0.0.0",
+  "license": "Apache-2.0",
+  "description": "FS Worker for webpod: block volumes (webpod-root/webpod-data) and the shared /workspace (9P + PodFs RPC)",
+  "type": "module",
+  "files": ["dist"],
+  "scripts": {
+    "build:wasm": "sh build.sh",
+    "test:browser": "node test/browser.mjs"
+  }
+}

@@ -1,0 +1,52 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>webpod host + mock engine</title>
+<pre id="out"></pre>
+<script type="module">
+  //: Pod.boot({ engine }) in a real browser against a mock engine Worker (rings in a
+  // SharedArrayBuffer, waitAsync + watchdog pumps on the main thread). Result: window.__hostMock.
+  import { Pod } from "/sdk/index.js";
+  const out = document.getElementById("out");
+  const log = (s) => (out.textContent += s + "\n");
+  window.__hostMock = (async () => {
+    const t0 = performance.now();
+    const result = { isolated: crossOriginIsolated, steps: {} };
+    try {
+      const pod = await Pod.boot({ memory: "256MiB", engine: { manifestUrl: "/host-mock/manifest.json", onLog: (l, t) => log(t) } });
+      result.steps.boot = Math.round(performance.now() - t0);
+      result.agent = pod.backend.agent;
+      result.echo = await pod.exec("echo", ["hello", "browser"]);
+      let n = 0;
+      const p = pod.spawn("yes-bytes", ["4000000"]);
+      for await (const c of p.stdout) n += c.length;
+      result.bigOutput = { bytes: n, exit: await p.exit };
+      const big = new Uint8Array(1_000_000).fill(7);
+      const cat = pod.spawn("cat");
+      const w = cat.stdin.getWriter();
+      const got = (async () => { let m = 0; for await (const c of cat.stdout) m += c.length; return m; })();
+      await w.write(big);
+      await w.close();
+      result.catBytes = await got;
+      result.stat = await pod.fs.stat("/");
+      result.missing = await pod.exec("nope").catch((e) => e.code);
+      const reader = pod.console.readable.getReader();
+      let text = "";
+      while (!text.includes("booted")) text += new TextDecoder().decode((await reader.read()).value);
+      result.console = text.trim();
+      reader.releaseLock();
+      const t1 = performance.now();
+      await pod.dispose();
+      result.steps.dispose = Math.round(performance.now() - t1);
+      // RT-022: can boot again right away.
+      const again = await Pod.boot({ engine: { manifestUrl: "/host-mock/manifest.json" } });
+      result.reboot = (await again.exec("echo", ["again"])).stdout;
+      await again.dispose();
+      result.ok = true;
+    } catch (e) {
+      result.ok = false;
+      result.error = String(e?.stack ?? e);
+    }
+    log(JSON.stringify(result, null, 2));
+    return result;
+  })();
+</script>

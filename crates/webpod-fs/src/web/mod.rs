@@ -2,7 +2,7 @@
 //! (OPFS `createSyncAccessHandle` is worker-only) or any context with IndexedDB.
 
 #[cfg(feature = "bindings")]
-mod bindings;
+pub mod bindings;
 mod chunk_cache;
 mod fetch;
 mod idb;

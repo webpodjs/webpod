@@ -95,13 +95,15 @@ COPY --link --from=glib /build/ /build/
 COPY --link --from=pixman /build/ /build/
 RUN git init /qemu && cd /qemu && git remote add origin $QEMU_WASM_REPO && \
     git fetch --depth 1 origin $QEMU_WASM_COMMIT && git checkout FETCH_HEAD
-RUN npm i --prefix /build xterm-pty@v0.10.1
+COPY patches/ /patches/
+COPY src/ /qemu/
+RUN cd /qemu && for p in /patches/*.patch; do git apply "$p"; done
 WORKDIR /build/qemu
-ENV QEMU_CFLAGS="-O3 -Wno-error=unused-command-line-argument -matomics -mbulk-memory -DNDEBUG -DG_DISABLE_ASSERT -D_GNU_SOURCE -sASYNCIFY=1 -pthread -sPROXY_TO_PTHREAD=1 -sFORCE_FILESYSTEM -sALLOW_TABLE_GROWTH -sTOTAL_MEMORY=2300MB -sWASM_BIGINT -sMALLOC=mimalloc --js-library=/build/node_modules/xterm-pty/emscripten-pty.js -sEXPORT_ES6=1 -sASYNCIFY_IMPORTS=ffi_call_js"
+ENV QEMU_CFLAGS="-O3 -Wno-error=unused-command-line-argument -matomics -mbulk-memory -DNDEBUG -DG_DISABLE_ASSERT -D_GNU_SOURCE -sASYNCIFY=1 -pthread -sPROXY_TO_PTHREAD=1 -sFORCE_FILESYSTEM -sALLOW_TABLE_GROWTH -sTOTAL_MEMORY=2300MB -sWASM_BIGINT -sMALLOC=mimalloc -sEXPORT_ES6=1 -sASYNCIFY_IMPORTS=ffi_call_js"
 RUN emconfigure /qemu/configure --static --target-list=x86_64-softmmu --cpu=wasm32 --cross-prefix= \
       --without-default-features --enable-system --with-coroutine=fiber --enable-virtfs \
       --extra-cflags="$QEMU_CFLAGS" --extra-cxxflags="$QEMU_CFLAGS" \
-      --extra-ldflags="-sEXPORTED_RUNTIME_METHODS=getTempRet0,setTempRet0,addFunction,removeFunction,TTY,FS"
+      --extra-ldflags="-sEXPORTED_RUNTIME_METHODS=getTempRet0,setTempRet0,addFunction,removeFunction,FS,HEAPU8"
 RUN emmake make -j"$(nproc)" qemu-system-x86_64
 RUN mkdir /out && cp qemu-system-x86_64 /out/qemu-system-x86_64.js && \
     cp qemu-system-x86_64.wasm qemu-system-x86_64.worker.js /out/ && \
@@ -111,7 +113,9 @@ RUN mkdir /out && cp qemu-system-x86_64 /out/qemu-system-x86_64.js && \
 FROM qemu AS pack
 COPY --from=guest bzImage initramfs.cpio.gz /pack/
 RUN cd / && /emsdk/upstream/emscripten/tools/file_packager.py /out/webpod-guest.data --preload /pack --js-output=/out/webpod-guest-load.js && \
+    printf '{\n  "js": "qemu-system-x86_64.js",\n  "wasm": "qemu-system-x86_64.wasm",\n  "worker": "qemu-system-x86_64.worker.js",\n  "data": "webpod-guest.data",\n  "dataLoader": "webpod-guest-load.js"\n}\n' > /out/engine-manifest.json && \
     ls -l /out
 
 FROM scratch
 COPY --from=pack /out/ /
+COPY host/engine-worker.js /

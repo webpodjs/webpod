@@ -1,0 +1,104 @@
+// createWorkspaceFs against the real RPC server (packages/fs-worker/src/rpc.js) over a
+// MessageChannel, with a small in-memory stand-in for the wasm WorkspaceFs.
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { createWorkspaceFs } from "../dist/index.js";
+import { serveWorkspace } from "../../fs-worker/src/rpc.js";
+
+function fakeWorkspace() {
+  const files = new Map([["/workspace", { type: "dir" }]]);
+  const err = (code, errno, path) => Object.assign(new Error(`${code}: ${path}`), { code, errno });
+  const need = (p) => {
+    const f = files.get(p);
+    if (!f) throw err("ENOENT", 2, p);
+    return f;
+  };
+  const events = [];
+  return {
+    events,
+    async readFile(p) { return need(p).data.slice(); },
+    async readAt(p, off, len) { return need(p).data.slice(off, off + len); },
+    async write(p, off, data, create, truncate) {
+      let f = files.get(p);
+      if (!f) { if (!create) throw err("ENOENT", 2, p); f = { type: "file", data: new Uint8Array(0) }; files.set(p, f); events.push({ origin: "page", type: "create", path: p }); }
+      if (truncate) f.data = new Uint8Array(0);
+      const end = off + data.length;
+      if (f.data.length < end) { const n = new Uint8Array(end); n.set(f.data); f.data = n; }
+      f.data.set(data, off);
+      events.push({ origin: "page", type: "modify", path: p });
+    },
+    async readdir(p) {
+      need(p);
+      return [...files.keys()].filter((k) => k.startsWith(p + "/") && !k.slice(p.length + 1).includes("/")).map((k) => ({ name: k.slice(p.length + 1), type: files.get(k).type }));
+    },
+    async mkdir(p) { if (files.has(p)) throw err("EEXIST", 17, p); files.set(p, { type: "dir" }); },
+    async rm(p) { need(p); files.delete(p); },
+    async stat(p) { const f = need(p); return { type: f.type, size: f.data?.length ?? 0, mode: 0o100644, mtime: 1 }; },
+    async rename(a, b) { files.set(b, need(a)); files.delete(a); },
+    async chmod(p) { need(p); },
+    async symlink() {},
+    async readlink() { return "t"; },
+  };
+}
+
+function setup(opts) {
+  const ws = fakeWorkspace();
+  const { port1, port2 } = new MessageChannel();
+  const broadcast = serveWorkspace(ws, port2);
+  const fs = createWorkspaceFs(port1, opts);
+  return { ws, fs, broadcast, close: () => { fs.close(); port2.close(); } };
+}
+
+test("read, write (chunked and streamed), readdir, stat, errors", async () => {
+  const { fs, close } = setup();
+  try {
+    await fs.writeFile("/workspace/a.txt", "hello");
+    assert.equal(await fs.readFile("/workspace/a.txt", "utf8"), "hello");
+    const big = new Uint8Array(2.5 * 1024 * 1024).map((_, i) => i % 251);
+    await fs.writeFile("/workspace/big", big);
+    const back = await fs.readFile("/workspace/big");
+    assert.ok(back.length === big.length && back.every((b, i) => b === big[i]), `big file differs (${back.length} bytes)`);
+    const chunks = [];
+    for await (const c of fs.createReadStream("/workspace/big")) chunks.push(c);
+    assert.equal(chunks.reduce((n, c) => n + c.length, 0), big.length);
+    const stream = new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode("ab")); c.enqueue(new TextEncoder().encode("cd")); c.close(); } });
+    await fs.writeFile("/workspace/s", stream);
+    assert.equal(await fs.readFile("/workspace/s", "utf8"), "abcd");
+    await fs.writeFile("/workspace/empty", new Uint8Array(0));
+    assert.equal((await fs.stat("/workspace/empty")).size, 0);
+    assert.deepEqual((await fs.readdir("/workspace")).map((e) => e.name).sort(), ["a.txt", "big", "empty", "s"]);
+    await assert.rejects(fs.readFile("/workspace/nope"), (e) => e.code === "ENOENT");
+    await assert.rejects(fs.mkdir("/workspace/a.txt"), (e) => e.code === "EEXIST");
+  } finally {
+    close();
+  }
+});
+
+test("events: page changes go to onPageChanges, watchers filter by path", async () => {
+  const page = [];
+  const { fs, broadcast, close } = setup({ onPageChanges: (e) => page.push(...e) });
+  try {
+    const seen = [];
+    const flat = [];
+    await fs.watch("/workspace/src", (e) => seen.push(...e), { recursive: true });
+    await fs.watch("/workspace", (e) => flat.push(...e));
+    broadcast([
+      { origin: "guest", type: "create", path: "/workspace/src/a/b.js" },
+      { origin: "page", type: "modify", path: "/workspace/x" },
+      { origin: "guest", type: "delete", path: "/workspace/srcfoo" },
+    ]);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(page, [{ type: "modify", path: "/workspace/x" }]);
+    assert.deepEqual(seen, [{ type: "create", path: "/workspace/src/a/b.js" }]);
+    assert.deepEqual(flat.map((e) => e.path), ["/workspace/x", "/workspace/srcfoo"]);
+  } finally {
+    close();
+  }
+});
+
+test("close rejects pending and later calls", async () => {
+  const { fs, close } = setup();
+  close();
+  await assert.rejects(fs.stat("/workspace"), (e) => e.code === "DISPOSED");
+});

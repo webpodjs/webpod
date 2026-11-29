@@ -1,0 +1,18 @@
+[package]
+name = "webpod-fs-wasm"
+description = "FS Worker wasm module: webpod-fs block volumes and shared workspace for the browser (wasm-bindgen)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+webpod-fs = { workspace = true, features = ["bindings"] }

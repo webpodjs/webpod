@@ -75,6 +75,12 @@ impl<D: BlockDevice> BlkServer<D> {
         }
     }
 
+    /// Bounds reads by what one completion message can carry (ring payload limit minus the
+    /// completion header); known once the engine's rings are attached.
+    pub fn set_max_read_len(&mut self, max_read_len: u32) {
+        self.max_read_len = max_read_len;
+    }
+
     pub fn device(&mut self) -> &mut D {
         &mut self.dev
     }

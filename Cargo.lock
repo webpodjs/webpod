@@ -832,6 +832,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "webpod-fs-wasm"
+version = "0.0.0"
+dependencies = [
+ "webpod-fs",
+]
+
+[[package]]
 name = "webpod-host"
 version = "0.0.0"
 

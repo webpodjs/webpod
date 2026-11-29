@@ -4,6 +4,7 @@ import type { ByteChannel } from "./channel.js";
 import { type BlockAttachment, type EngineWorker, type EngineExit, type EngineManifest, type NetAttachment, PodHost } from "./controller.js";
 import type { FsEphemeral, FsWorkerAttachment, NetPortSink } from "./devices.js";
 import type { FsEvent } from "../types.js";
+import { createWorkspaceFs } from "../fs/workspace.js";
 
 export interface EngineOptions {
   /** URL of the engine build's manifest (docs/host-engine.md §2). */
@@ -14,8 +15,9 @@ export interface EngineOptions {
   /** The FS Worker: `await fsWorker(url, spec)` (disks and shared workspace). */
   fs?: FsWorkerAttachment;
   /**
-   * Page-side access to the shared workspace over the FS Worker's port (ada's workspace RPC).
-   * Mounted at `fs.workspaceMount`; `onPageChanges` is wired to the guest's inotify replay.
+   * Page-side access to the shared workspace over the FS Worker's port. Defaults to the SDK's
+   * `createWorkspaceFs`; mounted at `fs.workspaceMount`, `onPageChanges` is wired to the guest's
+   * inotify replay.
    */
   createWorkspaceFs?: (port: MessagePort, options: { onPageChanges: (events: FsEvent[]) => void }) => PodFs;
   /** Extra block devices (or a function producing them before the engine boots). */
@@ -61,10 +63,10 @@ export async function createEngineBackend(config: PodConfig, options: EngineOpti
   let agent: AgentBackend | undefined;
   const mounts = { ...options.mounts };
   const workspace = options.fs?.workspaceMount;
-  if (workspace && options.createWorkspaceFs) {
+  if (workspace) {
     const { port1, port2 } = new MessageChannel();
     options.fs!.openPort(port2);
-    mounts[workspace] = options.createWorkspaceFs(port1, {
+    mounts[workspace] = (options.createWorkspaceFs ?? createWorkspaceFs)(port1, {
       onPageChanges: (events) => void agent?.notifyChanges(events).catch(() => {}),
     });
   }
