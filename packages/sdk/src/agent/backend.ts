@@ -45,6 +45,11 @@ export interface CaInstallResult {
   bundle: string | null;
   /** Trust stores that could not be updated. */
   warnings: string[];
+  /**
+   * Resolves with warnings once the background work (update-ca-certificates, update-ca-trust,
+   * JDK keytool) is done. Until then Java may not trust the CA; curl, node, Python, git already do.
+   */
+  settled: Promise<string[]>;
 }
 
 export interface AgentBackend extends PodBackend {
@@ -52,6 +57,8 @@ export interface AgentBackend extends PodBackend {
   readonly agent: string;
   /** Appends a CA certificate to the guest's trust stores (idempotent). */
   installCa(pem: string): Promise<CaInstallResult>;
+  /** `settled` of the `caCertificate` install, or null when none was given. */
+  readonly caSettled: Promise<string[]> | null;
   /**
    * Tells the guest about changes made outside it (e.g. the page writing the shared workspace) so
    * inotify watchers in the guest fire. Fire and forget.
@@ -221,7 +228,7 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
   const reader = options.transport.readable.getReader();
   const procs = new Map<number, AgentProcess>();
   const fsRequests = new Map<number, Deferred<FsReply>>();
-  const caRequests = new Map<number, Deferred<CaInstallResult>>();
+  const caRequests = new Map<number, { installed: Deferred<CaInstallResult>; settled: Deferred<string[]> }>();
   const watches = new Map<number, (events: FsEventMsg[]) => void>();
   let nextReq = 1;
   let nextWatch = 1;
@@ -246,7 +253,10 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
     procs.clear();
     for (const r of fsRequests.values()) r.reject(error);
     fsRequests.clear();
-    for (const r of caRequests.values()) r.reject(error);
+    for (const r of caRequests.values()) {
+      r.installed.reject(error);
+      r.settled.reject(error);
+    }
     caRequests.clear();
     watches.clear();
   };
@@ -268,7 +278,16 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
       return;
     }
     if (msg.type === "caInstalled") {
-      caRequests.get(msg.req)?.resolve({ bundle: msg.bundle, warnings: msg.warnings });
+      const pending = caRequests.get(msg.req);
+      pending?.installed.resolve({ bundle: msg.bundle, warnings: msg.warnings, settled: pending.settled.promise });
+      if (msg.bundle === null) {
+        pending?.settled.resolve([]);
+        caRequests.delete(msg.req);
+      }
+      return;
+    }
+    if (msg.type === "caSettled") {
+      caRequests.get(msg.req)?.settled.resolve(msg.warnings);
       caRequests.delete(msg.req);
       return;
     }
@@ -333,18 +352,22 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
 
   const installCa = (pem: string): Promise<CaInstallResult> => {
     const req = nextReq++;
-    const pending = new Deferred<CaInstallResult>();
+    const pending = { installed: new Deferred<CaInstallResult>(), settled: new Deferred<string[]>() };
     caRequests.set(req, pending);
     send({ type: "installCa", req, pem }).catch((e) => {
       caRequests.delete(req);
-      pending.reject(e);
+      pending.installed.reject(e);
+      pending.settled.reject(e);
     });
-    return pending.promise;
+    return pending.installed.promise;
   };
+  let caSettled: Promise<string[]> | null = null;
   if (options.caCertificate !== undefined) {
     const result = await installCa(options.caCertificate);
     if (result.bundle === null) throw new WebPodError("EINVAL", `CA not installed: ${result.warnings.join("; ")}`);
     for (const w of result.warnings) console.warn(`webpod-agent: CA: ${w}`);
+    caSettled = result.settled;
+    caSettled.then((ws) => ws.forEach((w) => console.warn(`webpod-agent: CA: ${w}`))).catch(() => {});
   }
 
   const EVENT_KINDS = { create: 1, modify: 2, delete: 3, overflow: 4 } as const;
@@ -352,6 +375,7 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
   return {
     agent,
     installCa,
+    caSettled,
     notifyChanges: (changes) =>
       send({ type: "fsNotify", changes: changes.map((c) => ({ kind: EVENT_KINDS[c.type], path: c.path })) }),
     fs: createFsRouter(agentFs, options.mounts),

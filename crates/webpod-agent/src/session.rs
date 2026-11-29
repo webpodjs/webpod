@@ -195,12 +195,21 @@ fn handle(msg: HostMsg, procs: &Procs, watches: &Watches, out: &Sender<GuestMsg>
             thread::spawn(move || {
                 let root = std::env::var_os("WEBPOD_AGENT_SYSROOT").unwrap_or_else(|| "/".into());
                 let report = ca::install(Path::new(&root), &pem);
+                let installed = report.bundle.is_some();
                 out.send(GuestMsg::CaInstalled {
                     req,
                     bundle: report.bundle,
                     warnings: report.warnings,
                 })
                 .ok();
+                if installed {
+                    let warnings = if report.needs_settle {
+                        ca::settle(&pem)
+                    } else {
+                        Vec::new()
+                    };
+                    out.send(GuestMsg::CaSettled { req, warnings }).ok();
+                }
             });
         }
         HostMsg::Fs { req, op } => {

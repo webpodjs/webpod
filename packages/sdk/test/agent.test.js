@@ -200,7 +200,9 @@ test("installCa via the SDK (sysroot)", { skip }, async () => {
   const pem = "-----BEGIN CERTIFICATE-----\nU0RLVEVTVA==\n-----END CERTIFICATE-----\n";
   const { pod, backend, child } = await bootAgentPod(undefined, { WEBPOD_AGENT_SYSROOT: root });
   try {
-    assert.deepEqual(await backend.installCa(pem), { bundle: "/etc/ssl/certs/ca-certificates.crt", warnings: [] });
+    const installed = await backend.installCa(pem);
+    assert.deepEqual([installed.bundle, installed.warnings], ["/etc/ssl/certs/ca-certificates.crt", []]);
+    assert.deepEqual(await installed.settled, []);
     assert.equal(readFileSync(`${root}/etc/ssl/certs/ca-certificates.crt`, "utf8"), `SYSTEM\n${pem}`);
     assert.equal((await pod.exec("sh", ["-c", "echo $NODE_EXTRA_CA_CERTS"])).stdout, "/etc/webpod/pod-ca.pem\n");
     const refused = await backend.installCa("-----BEGIN PRIVATE KEY-----\n");

@@ -596,6 +596,11 @@ fn install_ca_appends_to_trust_stores_and_env() {
             }
             m => panic!("unexpected {m:?}"),
         }
+        // Not a live root: nothing slow to do, settled right away.
+        match host.recv() {
+            GuestMsg::CaSettled { req: r, warnings } => assert_eq!((r, warnings.len()), (req, 0)),
+            m => panic!("unexpected {m:?}"),
+        }
     }
     let read = |s: &str| std::fs::read_to_string(p(s)).unwrap();
     // Appended exactly once (idempotent), system roots kept.
@@ -609,8 +614,20 @@ fn install_ca_appends_to_trust_stores_and_env() {
         assert_eq!(read(f).matches("TUlJQnRlc3RjYQ==").count(), 1, "{f}");
     }
     assert_eq!(read("/etc/webpod/pod-ca.pem"), TEST_CA);
+    let anchors = || -> Vec<String> {
+        std::fs::read_dir(p("/usr/local/share/ca-certificates"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect()
+    };
+    let first_anchor = anchors();
+    assert_eq!(first_anchor.len(), 1);
+    assert!(first_anchor[0].starts_with("webpod-pod-ca-") && first_anchor[0].ends_with(".crt"));
     assert_eq!(
-        read("/usr/local/share/ca-certificates/webpod-pod-ca.crt"),
+        read(&format!(
+            "/usr/local/share/ca-certificates/{}",
+            first_anchor[0]
+        )),
         TEST_CA
     );
     let profile = read("/etc/profile.d/webpod-ca.sh");
@@ -650,6 +667,35 @@ fn install_ca_appends_to_trust_stores_and_env() {
     .map(|s| format!("{s}\n"))
     .concat();
     assert_eq!(text(&r.stdout), want);
+
+    // A new CA replaces the old one everywhere; system roots stay.
+    let rotated = "-----BEGIN CERTIFICATE-----\nUk9UQVRFRA==\n-----END CERTIFICATE-----\n";
+    host.send(HostMsg::InstallCa {
+        req: 9,
+        pem: rotated.into(),
+    });
+    assert!(matches!(
+        host.recv(),
+        GuestMsg::CaInstalled {
+            bundle: Some(_),
+            ..
+        }
+    ));
+    assert!(matches!(host.recv(), GuestMsg::CaSettled { .. }));
+    for f in [
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/usr/lib/python3.11/site-packages/certifi/cacert.pem",
+    ] {
+        let s = read(f);
+        assert!(
+            !s.contains("TUlJQnRlc3RjYQ==") && s.contains("Uk9UQVRFRA=="),
+            "{f}: {s}"
+        );
+    }
+    assert!(read("/etc/ssl/certs/ca-certificates.crt").starts_with(system));
+    let second_anchor = anchors();
+    assert_eq!(second_anchor.len(), 1);
+    assert_ne!(second_anchor, first_anchor);
 
     // Keys are refused.
     host.send(HostMsg::InstallCa {

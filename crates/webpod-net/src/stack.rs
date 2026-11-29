@@ -127,6 +127,34 @@ impl phy::TxToken for TxToken<'_> {
 
 type Tuple = (IpEndpoint, IpEndpoint);
 
+/// Identifies a host-initiated connection to a guest port (inbound networking).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct InboundId(pub u64);
+
+/// Progress of inbound connections, drained with [`NetStack::inbound_events`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InboundEvent {
+    /// The guest accepted the connection.
+    Connected(InboundId),
+    /// Data is waiting; read it with [`NetStack::inbound_read`]. Edge-triggered: raised again
+    /// only after the buffer was drained.
+    Readable(InboundId),
+    /// Room is available again after a short [`NetStack::inbound_write`].
+    Writable(InboundId),
+    /// The guest closed its sending side and every byte has been read.
+    Closed(InboundId),
+    /// Refused (nothing listening), reset, or timed out. The id is gone.
+    Reset(InboundId),
+}
+
+struct Inbound {
+    handle: SocketHandle,
+    connected: bool,
+    readable_notified: bool,
+    eof_notified: bool,
+    want_write: bool,
+}
+
 /// The parts of a [`Flow`] an egress completion may touch.
 struct ExFlow<'a> {
     out: &'a mut Vec<u8>,
@@ -227,6 +255,11 @@ pub struct NetStack {
     exchanges: HashMap<ExchangeId, SocketHandle>,
     streams: HashMap<StreamId, SocketHandle>,
     websockets: HashMap<WebSocketId, SocketHandle>,
+    inbound: HashMap<InboundId, Inbound>,
+    inbound_events: Vec<InboundEvent>,
+    /// Aborted inbound sockets waiting for their RST to be sent.
+    orphans: Vec<SocketHandle>,
+    next_ephemeral: u16,
     next_id: u64,
     now: Instant,
 }
@@ -274,6 +307,10 @@ impl NetStack {
             exchanges: HashMap::new(),
             streams: HashMap::new(),
             websockets: HashMap::new(),
+            inbound: HashMap::new(),
+            inbound_events: Vec::new(),
+            orphans: Vec::new(),
+            next_ephemeral: 0,
             next_id: 1,
             now: Instant::ZERO,
         }
@@ -321,6 +358,7 @@ impl NetStack {
         self.service_udp();
         self.service_flows(egress);
         self.iface.poll(now, &mut self.device, &mut self.sockets);
+        self.service_inbound();
         while let Some(frame) = self.device.tx.pop_front() {
             port.tx_frame(&frame);
         }
@@ -344,6 +382,173 @@ impl NetStack {
             }
         }
         delay
+    }
+
+    // ---- inbound: host -> guest connections --------------------------------------------
+
+    /// Open a TCP connection from the gateway to `port` on the guest. Progress is reported by
+    /// [`Self::inbound_events`] after the next polls.
+    pub fn inbound_connect(&mut self, port: u16) -> InboundId {
+        let id = InboundId(self.next_id);
+        self.next_id += 1;
+        let mut socket = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; TCP_BUFFER]),
+            tcp::SocketBuffer::new(vec![0; TCP_BUFFER]),
+        );
+        socket.set_nagle_enabled(false);
+        let local_port = 49152 + (self.next_ephemeral % 16384);
+        self.next_ephemeral = self.next_ephemeral.wrapping_add(1);
+        let remote = IpEndpoint::new(IpAddress::Ipv4(self.config.guest_ip), port);
+        let local = IpListenEndpoint {
+            addr: Some(IpAddress::Ipv4(self.config.gateway_ip)),
+            port: local_port,
+        };
+        if socket.connect(self.iface.context(), remote, local).is_err() {
+            self.inbound_events.push(InboundEvent::Reset(id));
+            return id;
+        }
+        let handle = self.sockets.add(socket);
+        self.inbound.insert(
+            id,
+            Inbound {
+                handle,
+                connected: false,
+                readable_notified: false,
+                eof_notified: false,
+                want_write: false,
+            },
+        );
+        id
+    }
+
+    /// Take the inbound events raised since the last call.
+    pub fn inbound_events(&mut self) -> Vec<InboundEvent> {
+        std::mem::take(&mut self.inbound_events)
+    }
+
+    /// Read up to `max` bytes the guest sent. Unread data stays in the TCP receive window, so a
+    /// slow reader throttles the guest.
+    pub fn inbound_read(&mut self, id: InboundId, max: usize) -> Vec<u8> {
+        let Some(c) = self.inbound.get_mut(&id) else {
+            return Vec::new();
+        };
+        let socket = self.sockets.get_mut::<tcp::Socket>(c.handle);
+        let mut out = Vec::new();
+        while out.len() < max && socket.can_recv() {
+            let want = max - out.len();
+            let _ = socket.recv(|buf| {
+                let n = buf.len().min(want);
+                out.extend_from_slice(&buf[..n]);
+                (n, ())
+            });
+        }
+        if !socket.can_recv() {
+            c.readable_notified = false;
+        }
+        out
+    }
+
+    /// Queue bytes for the guest; returns how many were accepted (the rest must be retried
+    /// after [`InboundEvent::Writable`]).
+    pub fn inbound_write(&mut self, id: InboundId, data: &[u8]) -> usize {
+        let Some(c) = self.inbound.get_mut(&id) else {
+            return 0;
+        };
+        let socket = self.sockets.get_mut::<tcp::Socket>(c.handle);
+        let n = if socket.may_send() {
+            socket.send_slice(data).unwrap_or(0)
+        } else {
+            0
+        };
+        if n < data.len() {
+            c.want_write = true;
+        }
+        n
+    }
+
+    /// Free space in the send buffer of an inbound connection.
+    pub fn inbound_send_capacity(&self, id: InboundId) -> usize {
+        self.inbound.get(&id).map_or(0, |c| {
+            let s = self.sockets.get::<tcp::Socket>(c.handle);
+            if s.may_send() {
+                s.send_capacity() - s.send_queue()
+            } else {
+                0
+            }
+        })
+    }
+
+    /// Close the sending side (FIN). Reading continues until [`InboundEvent::Closed`].
+    pub fn inbound_close(&mut self, id: InboundId) {
+        if let Some(c) = self.inbound.get(&id) {
+            self.sockets.get_mut::<tcp::Socket>(c.handle).close();
+        }
+    }
+
+    /// Reset and forget the connection.
+    pub fn inbound_abort(&mut self, id: InboundId) {
+        if let Some(c) = self.inbound.remove(&id) {
+            self.sockets.get_mut::<tcp::Socket>(c.handle).abort();
+            // Let the RST go out on the next poll; the socket is removed when it is closed.
+            self.orphans.push(c.handle);
+        }
+    }
+
+    fn service_inbound(&mut self) {
+        let mut gone = Vec::new();
+        for (id, c) in self.inbound.iter_mut() {
+            let socket = self.sockets.get_mut::<tcp::Socket>(c.handle);
+            let state = socket.state();
+            if !c.connected && socket.may_send() {
+                c.connected = true;
+                self.inbound_events.push(InboundEvent::Connected(*id));
+            }
+            if socket.can_recv() && !c.readable_notified {
+                c.readable_notified = true;
+                self.inbound_events.push(InboundEvent::Readable(*id));
+            }
+            if c.want_write && socket.can_send() {
+                c.want_write = false;
+                self.inbound_events.push(InboundEvent::Writable(*id));
+            }
+            let fin_seen = matches!(
+                state,
+                tcp::State::CloseWait
+                    | tcp::State::LastAck
+                    | tcp::State::Closing
+                    | tcp::State::TimeWait
+            );
+            if fin_seen && !socket.can_recv() && !c.eof_notified {
+                c.eof_notified = true;
+                self.inbound_events.push(InboundEvent::Closed(*id));
+            }
+            match state {
+                tcp::State::Closed => {
+                    if !c.eof_notified {
+                        self.inbound_events.push(InboundEvent::Reset(*id));
+                    }
+                    gone.push(*id);
+                }
+                tcp::State::TimeWait => gone.push(*id),
+                _ => {}
+            }
+        }
+        for id in gone {
+            if let Some(c) = self.inbound.remove(&id) {
+                self.sockets.remove(c.handle);
+            }
+        }
+        let sockets = &mut self.sockets;
+        self.orphans.retain(|h| {
+            let done = matches!(
+                sockets.get::<tcp::Socket>(*h).state(),
+                tcp::State::Closed | tcp::State::TimeWait
+            );
+            if done {
+                sockets.remove(*h);
+            }
+            !done
+        });
     }
 
     // ---- egress completions -------------------------------------------------------------

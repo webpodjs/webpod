@@ -49,6 +49,7 @@ strings are `u32 LE length` + bytes (strings UTF-8). Body at most 1 MiB; data ch
 | 0x87 | Error | message str |
 | 0x88 | FsResult | req u32, kind u8, reply fields (below) |
 | 0x8a | CaInstalled | req u32, bundle opt str, warnings [str] |
+| 0x8b | CaSettled | req u32, warnings [str] |
 | 0x89 | FsEvents | watch u32, [(kind u8, path str)] — kind 1 create, 2 modify, 3 delete, 4 overflow |
 
 `opt` = u8 0/1 then the value; `[T]` = u32 count then elements.
@@ -105,23 +106,33 @@ create in the same batch are dropped. `overflow` means events were lost: rescan.
 ## Pod CA (TLS interception)
 
 InstallCa carries the Pod root CA **certificate** (webpod-net `PodCa::cert_pem()`); the agent
-refuses anything containing a private key. It is additive and idempotent:
+refuses anything containing a private key. Installation is additive (system roots are never
+replaced), idempotent, and split in two so boot is not held up by the distribution tools:
 
-- writes `/etc/webpod/pod-ca.pem` (the CA alone);
-- adds a persistent anchor (`/usr/local/share/ca-certificates/webpod-pod-ca.crt` +
-  `update-ca-certificates`, or `/etc/pki/ca-trust/source/anchors/` + `update-ca-trust extract`);
-- appends to every system bundle present (Debian/Alpine/Arch, RHEL, openSUSE paths), creating
-  `/etc/ssl/certs/ca-certificates.crt` if there is none;
-- appends to Python certifi bundles (system, `/usr/local`, `/root/.local`, conda, pip's vendored copy);
-- imports into every JDK found (`keytool -importcert -cacerts`, JDK 8 keystore fallback);
+**Fast path → CaInstalled** (plain file operations, ~15 ms natively):
+- writes `/etc/webpod/pod-ca.pem` (the CA alone) and a persistent anchor named after the CA's
+  fingerprint (`/usr/local/share/ca-certificates/webpod-pod-ca-<fp>.crt`,
+  `/etc/pki/ca-trust/source/anchors/webpod-pod-ca-<fp>.pem`), removing anchors of earlier CAs;
+- removes a previously installed, different Pod CA from all stores, then appends the CA to every
+  system bundle present (Debian/Alpine/Arch, RHEL, openSUSE paths; creates
+  `/etc/ssl/certs/ca-certificates.crt` if there is none) and to Python certifi bundles (system,
+  `/usr/local`, `/root/.local`, conda, pip's vendored copy);
 - sets, for every later spawn and in `/etc/profile.d/webpod-ca.sh`: `SSL_CERT_FILE`, `SSL_CERT_DIR`,
   `REQUESTS_CA_BUNDLE`, `PIP_CERT`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `DENO_CERT`,
   `AWS_CA_BUNDLE`, `CARGO_HTTP_CAINFO` (the bundle) and `NODE_EXTRA_CA_CERTS` (the CA alone).
 
-CaInstalled names the bundle the variables point at and lists stores that failed. On a Debian guest
-with a JDK the tools take a few seconds (update-ca-certificates, JVM start); images can pre-run it.
-Verified natively with a locally signed server: curl, wget, node fetch, requests, urllib, git and
-Java HttpClient trust it, and `openssl s_client` still verifies a public chain.
+curl, wget, node, requests/pip, git and OpenSSL-based tools trust the CA from this point.
+
+**Slow path → CaSettled** (background): `update-ca-certificates` / `update-ca-trust extract`,
+re-append to bundles they rebuilt, and per JDK replace the `webpod-pod-ca` alias
+(`keytool -importcert -cacerts`, JDK 8 keystore fallback) and drop stale `debian:webpod-pod-ca-*`
+entries. On success `/etc/webpod/ca-settled.pem` records the CA, so the next boot with the same
+CA sends CaSettled immediately. Java may not trust the CA before CaSettled. Natively the slow path
+takes 1–2.5 s on Debian with a JDK; images that bake the agent should not need any other step.
+
+Verified natively against a locally signed server, including a CA rotation on the same rootfs:
+curl, wget, node fetch, requests, urllib, git and Java HttpClient trust the current CA only, and
+`openssl s_client` still verifies a public chain.
 
 ## Building
 
