@@ -537,31 +537,86 @@ impl BlockVolumes {
         })
     }
 
-    /// Base image download counters (FS-010 / FS-011): `{fetchedBytes, fetchRequests,
-    /// cacheHits, memoryHits}`.
+    /// Base image download counters (FS-010 / FS-011): resolves to `{fetchedBytes,
+    /// fetchRequests, cacheHits, memoryHits}` (queued behind running requests and prefetches).
     #[wasm_bindgen(js_name = rootStats)]
-    pub fn root_stats(&self) -> JsValue {
-        let o = Object::new();
-        if let Some(srv) = self.inner.root.borrow_mut().as_mut() {
-            let s = srv.device().stats();
-            let _ = Reflect::set(
-                &o,
-                &"fetchedBytes".into(),
-                &JsValue::from(s.fetched_bytes as f64),
-            );
-            let _ = Reflect::set(
-                &o,
-                &"fetchRequests".into(),
-                &JsValue::from(s.fetch_requests as f64),
-            );
-            let _ = Reflect::set(&o, &"cacheHits".into(), &JsValue::from(s.cache_hits as f64));
-            let _ = Reflect::set(
-                &o,
-                &"memoryHits".into(),
-                &JsValue::from(s.memory_hits as f64),
-            );
-        }
-        o.into()
+    pub fn root_stats(&self) -> Promise {
+        let inner = self.inner.clone();
+        future_to_promise(async move {
+            let _t = inner.fifo.ticket().await;
+            let o = Object::new();
+            if let Some(srv) = inner.root.borrow_mut().as_mut() {
+                let s = srv.device().stats();
+                let _ = Reflect::set(
+                    &o,
+                    &"fetchedBytes".into(),
+                    &JsValue::from(s.fetched_bytes as f64),
+                );
+                let _ = Reflect::set(
+                    &o,
+                    &"fetchRequests".into(),
+                    &JsValue::from(s.fetch_requests as f64),
+                );
+                let _ = Reflect::set(&o, &"cacheHits".into(), &JsValue::from(s.cache_hits as f64));
+                let _ = Reflect::set(
+                    &o,
+                    &"memoryHits".into(),
+                    &JsValue::from(s.memory_hits as f64),
+                );
+            }
+            Ok(o.into())
+        })
+    }
+
+    /// The boot profile so far: resolves to `{ manifest, chunks }`, the root image's manifest
+    /// id and the chunk indices in first-touch order (see `webpod-build prefetch`).
+    #[wasm_bindgen(js_name = rootTrace)]
+    pub fn root_trace(&self) -> Promise {
+        let inner = self.inner.clone();
+        future_to_promise(async move {
+            let _t = inner.fifo.ticket().await;
+            let o = Object::new();
+            if let Some(srv) = inner.root.borrow_mut().as_mut() {
+                let dev = srv.device();
+                let chunks = Array::new();
+                for &c in dev.trace() {
+                    chunks.push(&JsValue::from(c));
+                }
+                let _ = Reflect::set(&o, &"manifest".into(), &dev.manifest().id().into());
+                let _ = Reflect::set(&o, &"chunks".into(), &chunks);
+            }
+            Ok(o.into())
+        })
+    }
+
+    /// Manifest id of the root image (to match a prefetch list).
+    #[wasm_bindgen(getter, js_name = rootManifestId)]
+    pub fn root_manifest_id(&self) -> String {
+        self.inner
+            .root
+            .borrow_mut()
+            .as_mut()
+            .map(|s| s.device().manifest().id())
+            .unwrap_or_default()
+    }
+
+    /// Downloads root image chunks ahead of use (into memory and the chunk cache). Call with
+    /// small batches so guest reads are not held up behind a long prefetch.
+    pub fn prefetch(&self, chunks: Vec<u32>) -> Promise {
+        let inner = self.inner.clone();
+        future_to_promise(async move {
+            let _t = inner.fifo.ticket().await;
+            let mut srv = inner
+                .root
+                .borrow_mut()
+                .take()
+                .ok_or_else(|| JsValue::from_str("closed"))?;
+            let idx: Vec<usize> = chunks.iter().map(|&c| c as usize).collect();
+            let r = srv.device().prefetch(&idx).await;
+            *inner.root.borrow_mut() = Some(srv);
+            r.map(|_| JsValue::UNDEFINED)
+                .map_err(|e| JsValue::from_str(&e.to_string()))
+        })
     }
 
     /// Flushes the data disk, closes both and releases the pod lock.

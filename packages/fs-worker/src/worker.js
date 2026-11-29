@@ -60,6 +60,32 @@ async function onInit(m) {
   }
   const dataEphemeral = !volumes.ephemeral ? "" : m.dataBackend === "memory" ? "memory" : "locked";
   post({ type: "volumes", devices, ephemeral: { data: dataEphemeral, workspace: wsEphemeral } });
+  if (m.prefetch !== false) prefetch(typeof m.prefetch === "string" ? m.prefetch : `${m.imageUrl}.prefetch.json`);
+}
+
+/** Warms the root image from its boot profile (webpod-build prefetch), in the background. */
+async function prefetch(url) {
+  let list;
+  try {
+    const r = await fetch(url);
+    if (!r.ok) return;
+    list = await r.json();
+  } catch {
+    return;
+  }
+  if (list?.manifest !== volumes.rootManifestId || !Array.isArray(list.chunks)) {
+    log("warn", `prefetch list ${url} does not match the image; ignored`);
+    return;
+  }
+  // Small batches: guest reads queue behind each one.
+  for (let i = 0; i < list.chunks.length && !stopping; i += 8) {
+    try {
+      await volumes.prefetch(Uint32Array.from(list.chunks.slice(i, i + 8)));
+    } catch (e) {
+      log("warn", `prefetch: ${e?.message ?? e}`);
+      return;
+    }
+  }
 }
 
 function onAttach(m) {
@@ -99,7 +125,9 @@ self.onmessage = async ({ data: m }) => {
         broadcasts.push(serveWorkspace(workspace, m.port));
         return;
       case "stats":
-        return post({ type: "stats", root: volumes?.rootStats() });
+        return post({ type: "stats", root: await volumes?.rootStats() });
+      case "trace":
+        return post({ type: "trace", ...(await volumes?.rootTrace()) });
       case "stop":
         return await onStop();
       default:

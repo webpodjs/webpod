@@ -87,6 +87,20 @@ only the chunks the guest reads, in runs of up to 4 MiB; each chunk is verified 
 cached by hash, so a second boot downloads nothing (FS-010, FS-011) and images that share chunks
 share cache entries.
 
+### Boot prefetch
+
+A cold boot reads its chunks one guest request at a time. A *boot profile* lets the FS Worker
+download them ahead of the guest instead:
+
+1. Boot once and ask the FS Worker for its trace (`{ type: "trace" }` -> `{ manifest, chunks }`):
+   the root image's manifest id and the chunk indices guest reads first touched, in order.
+2. `webpod-build prefetch root.erofs trace1.json [trace2.json...]` merges traces (order of first
+   use across all of them) into `root.erofs.prefetch.json`, checking they were recorded against
+   this exact image.
+3. Publish it next to the image. On `init` the FS Worker fetches `<imageUrl>.prefetch.json`
+   (or `init.prefetch`; `false` disables) and, if the manifest id matches, prefetches the chunks
+   in the background in batches of 8, so guest reads are never queued behind a long download.
+
 ## Testing
 
  has browser self-tests for every backend, the lazy image, and pod volumes, plus a

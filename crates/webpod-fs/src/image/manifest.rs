@@ -108,6 +108,15 @@ impl Manifest {
             .sum()
     }
 
+    /// Identifies this exact chunk table (and so the image): hex SHA-256 of [`Manifest::encode`].
+    /// Prefetch lists name the manifest they were recorded against.
+    pub fn id(&self) -> String {
+        Sha256::digest(self.encode())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut b = Vec::with_capacity(HEADER + 32 * self.hashes.len());
         b.extend_from_slice(MAGIC);

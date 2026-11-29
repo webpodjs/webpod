@@ -20,6 +20,10 @@ const USAGE: &str = "usage:
       image.json and build.json. --add puts a host directory on top of the image
       (root-owned). Needs mkfs.erofs (erofs-utils >= 1.7). Registry
       blobs are cached in $WEBPOD_BUILD_CACHE (default ~/.cache/webpod-build).
+  webpod-build prefetch <image.erofs> <trace.json>... [-o OUT]
+      Merge boot traces (FS Worker \"trace\" replies: {manifest, chunks}) recorded against
+      this image into its prefetch list (default <image>.prefetch.json): chunks in the
+      order they were first needed by any trace.
   webpod-build manifest <image> [--chunk-size BYTES] [-o OUT]
       Write the chunk manifest of a block image (default chunk size 262144,
       default output <image>.wpim) and print download statistics.";
@@ -29,6 +33,7 @@ fn main() -> ExitCode {
     let res = match args.first().map(String::as_str) {
         Some("manifest") => manifest(&args[1..]),
         Some("build") => build_cmd(&args[1..]),
+        Some("prefetch") => prefetch_cmd(&args[1..]),
         _ => Err(USAGE.to_string()),
     };
     match res {
@@ -95,6 +100,67 @@ fn build_cmd(args: &[String]) -> Result<(), String> {
     println!(
         "{}",
         serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+fn prefetch_cmd(args: &[String]) -> Result<(), String> {
+    let mut image = None;
+    let mut traces = Vec::new();
+    let mut out = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-o" => out = Some(it.next().ok_or(USAGE)?.clone()),
+            _ if image.is_none() => image = Some(a.clone()),
+            _ => traces.push(a.clone()),
+        }
+    }
+    let image = image.ok_or(USAGE)?;
+    if traces.is_empty() {
+        return Err(USAGE.into());
+    }
+    let wpim = format!("{image}.wpim");
+    let manifest = Manifest::decode(&std::fs::read(&wpim).map_err(|e| format!("{wpim}: {e}"))?)
+        .map_err(|e| e.to_string())?;
+    let id = manifest.id();
+    let mut seen = std::collections::HashSet::new();
+    let mut chunks = Vec::new();
+    for t in &traces {
+        let v: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(t).map_err(|e| format!("{t}: {e}"))?)
+                .map_err(|e| format!("{t}: {e}"))?;
+        if v["manifest"].as_str() != Some(id.as_str()) {
+            return Err(format!(
+                "{t}: recorded against another image (manifest {}, this one {id})",
+                v["manifest"]
+            ));
+        }
+        for c in v["chunks"]
+            .as_array()
+            .ok_or_else(|| format!("{t}: no chunks"))?
+        {
+            let c = c
+                .as_u64()
+                .filter(|&c| (c as usize) < manifest.chunk_count())
+                .ok_or_else(|| format!("{t}: bad chunk {c}"))?;
+            if seen.insert(c) {
+                chunks.push(c);
+            }
+        }
+    }
+    let out = out.unwrap_or_else(|| format!("{image}.prefetch.json"));
+    let bytes: u64 = chunks
+        .iter()
+        .map(|&c| manifest.chunk_len(c as usize) as u64)
+        .sum();
+    let doc = serde_json::json!({ "manifest": id, "chunks": chunks });
+    std::fs::write(&out, doc.to_string()).map_err(|e| format!("{out}: {e}"))?;
+    println!(
+        "{out}: {} chunks, {bytes} bytes of {} from {} trace(s)",
+        chunks.len(),
+        manifest.image_size(),
+        traces.len()
     );
     Ok(())
 }

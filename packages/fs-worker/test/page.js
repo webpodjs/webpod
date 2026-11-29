@@ -92,12 +92,28 @@ async function run() {
   check("volumes", vol.type === "volumes" && vol.devices.length === 3 && vol.devices[0].sizeBytes === image.length &&
     vol.devices[2].class === "9p" && vol.ephemeral.data === "" && ["", "no-opfs"].includes(vol.ephemeral.workspace), vol);
 
+  // The prefetch list (chunks 60, 61 of 64 KiB) is fetched in the background after init.
+  const prefetched = 2 * 65536;
+  let st0;
+  for (let i = 0; i < 50; i++) {
+    st0 = (await wk.request({ type: "stats" }, (m) => m.type === "stats")).root;
+    if (st0.fetchedBytes >= prefetched) break;
+    await new Promise((res) => setTimeout(res, 50));
+  }
+  check("prefetch list loaded in the background", st0.fetchedBytes === prefetched, st0);
+
   // Block devices.
   let c = (await exchange(r.dev(0), [blk(1, 8, 0, 0), blk(2, 0, 8, 4096)])).map(completion);
   check("root GET_ID", c[0].status === 0 && dec.decode(c[0].data).startsWith("webpod-root"));
   check("root read matches image", c[1].status === 0 && c[1].data.every((b, i) => b === image[4096 + i]));
   c = (await exchange(r.dev(0), [blk(3, 1, 0, 512, new Uint8Array(512))])).map(completion);
   check("root is read-only", c[0].status === 1);
+  const before = (await wk.request({ type: "stats" }, (m) => m.type === "stats")).root.fetchedBytes;
+  c = (await exchange(r.dev(0), [blk(30, 0, 60 * 128, 4096)])).map(completion);
+  const after = (await wk.request({ type: "stats" }, (m) => m.type === "stats")).root.fetchedBytes;
+  check("prefetched chunk read without a fetch", c[0].status === 0 && after === before && c[0].data.every((b, i) => b === image[60 * 65536 + i]), [before, after]);
+  const trace = await wk.request({ type: "trace" }, (m) => m.type === "trace");
+  check("boot trace has the chunks reads touched, in order", JSON.stringify(trace.chunks) === "[0,60]" && trace.manifest.length === 64, trace);
   const block = new Uint8Array(4096).map((_, i) => (i * 7) & 255);
   c = (await exchange(r.dev(1), [blk(4, 1, 16, 4096, block), blk(5, 4, 0, 0), blk(6, 0, 16, 4096)])).map(completion);
   check("data write/flush/read", c.every((x) => x.status === 0) && c[2].data.every((b, i) => b === block[i]));

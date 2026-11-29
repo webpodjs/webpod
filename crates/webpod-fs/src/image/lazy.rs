@@ -73,6 +73,9 @@ pub struct LazyImage<F, C> {
     lru: Lru,
     max_fetch: usize,
     stats: LazyStats,
+    /// Chunks in the order reads first touched them (not prefetches): a boot profile.
+    trace: Vec<u32>,
+    touched: Vec<u64>,
 }
 
 impl<F: RangeFetcher, C: ChunkCache> LazyImage<F, C> {
@@ -86,6 +89,25 @@ impl<F: RangeFetcher, C: ChunkCache> LazyImage<F, C> {
             lru: Lru::new(memory_chunks),
             max_fetch,
             stats: LazyStats::default(),
+            trace: Vec::new(),
+            touched: Vec::new(),
+        }
+    }
+
+    /// Chunk indices in the order guest reads first needed them (prefetches excluded). Saved
+    /// after a boot, it becomes the image's prefetch list (`webpod-build prefetch`).
+    pub fn trace(&self) -> &[u32] {
+        &self.trace
+    }
+
+    fn record(&mut self, i: usize) {
+        if self.touched.is_empty() {
+            self.touched = vec![0; self.manifest.chunk_count().div_ceil(64)];
+        }
+        let (w, b) = (i / 64, 1u64 << (i % 64));
+        if self.touched[w] & b == 0 {
+            self.touched[w] |= b;
+            self.trace.push(i as u32);
         }
     }
 
@@ -109,7 +131,14 @@ impl<F: RangeFetcher, C: ChunkCache> LazyImage<F, C> {
     /// Loads chunks `indices` (sorted, deduplicated) into memory and the cache, so later reads
     /// do not wait on the network. Useful with a boot profile.
     pub async fn prefetch(&mut self, indices: &[usize]) -> Result<()> {
-        self.load(indices).await.map(|_| ())
+        let mut v: Vec<usize> = indices
+            .iter()
+            .copied()
+            .filter(|&i| i < self.manifest.chunk_count())
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        self.load(&v).await.map(|_| ())
     }
 
     /// Returns the data of every chunk in `indices` (sorted ascending).
@@ -191,6 +220,9 @@ impl<F: RangeFetcher, C: ChunkCache> BlockDevice for LazyImage<F, C> {
         let cs = self.manifest.chunk_size() as usize;
         let spans: Vec<_> = split(lba * 512, buf.len(), cs).collect();
         let indices: Vec<usize> = spans.iter().map(|s| s.index as usize).collect();
+        for &i in &indices {
+            self.record(i);
+        }
         let chunks = self.load(&indices).await?;
         for s in spans {
             let c = &chunks[&(s.index as usize)];
@@ -392,6 +424,36 @@ mod tests {
         assert_eq!(block_on(dev.write(0, &[0; 512])), Err(Error::ReadOnly));
         assert!(block_on(dev.read(16, &mut [0; 512])).is_err());
         assert_eq!(dev.geometry().num_blocks, 16);
+    }
+
+    #[test]
+    fn trace_records_first_touch_order_and_prefetch_fills_the_cache() {
+        let img = image(8);
+        let mut dev = lazy(&img, 0);
+        let mut buf = vec![0; 512];
+        for lba in [40u64, 0, 41, 8, 0] {
+            block_on(dev.read(lba, &mut buf)).unwrap(); // chunks 5, 0, 5, 1, 0
+        }
+        assert_eq!(dev.trace(), [5, 0, 1]);
+        // A fresh device prefetching that trace needs no fetch for those reads.
+        let cache = std::mem::take(dev.cache());
+        let m = Manifest::build(&img, 4096).unwrap();
+        let mut dev2 = LazyImage::new(
+            m.clone(),
+            VecFetcher {
+                blob: img.clone(),
+                calls: vec![],
+            },
+            MemoryChunkCache::default(),
+            0,
+        );
+        block_on(dev2.prefetch(&[5, 0, 1, 99])).unwrap(); // out of range ignored
+        assert_eq!(dev2.stats().fetch_requests, 2); // runs [0, 1] and [5]
+        assert!(dev2.trace().is_empty(), "prefetch is not traced");
+        let fetched = dev2.stats().fetched_bytes;
+        block_on(dev2.read(40, &mut buf)).unwrap();
+        assert_eq!(dev2.stats().fetched_bytes, fetched);
+        drop(cache);
     }
 
     #[test]

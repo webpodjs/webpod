@@ -2,6 +2,7 @@
 //   node test/browser.mjs [chromium|firefox|webkit]
 // Needs: ./build.sh, the SDK built (npm run build -w @webpod/sdk), playwright installed.
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -22,6 +23,10 @@ const img = Buffer.alloc(4 << 20);
 for (let i = 0; i < img.length; i++) img[i] = (i * 2654435761) >>> 24;
 writeFileSync(join(fixture, "root.img"), img);
 execFileSync("cargo", ["run", "-q", "-p", "webpod-build", "--", "manifest", join(fixture, "root.img"), "--chunk-size", "65536"], { cwd: repo, stdio: "ignore" });
+// A boot profile for the image: the manifest id is the SHA-256 of the .wpim file.
+const { readFileSync } = await import("node:fs");
+const manifestId = createHash("sha256").update(readFileSync(join(fixture, "root.img.wpim"))).digest("hex");
+writeFileSync(join(fixture, "root.img.prefetch.json"), JSON.stringify({ manifest: manifestId, chunks: [60, 61] }));
 
 const roots = { "/dist/": join(pkg, "dist"), "/sdk/": join(repo, "packages/sdk/dist"), "/fixture/": fixture, "/test/": here };
 const types = { ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".wasm": "application/wasm" };
