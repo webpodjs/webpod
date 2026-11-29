@@ -1,0 +1,29 @@
+{
+  "name": "@webpod/e2e",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Browser E2E harness for WebPod: fixture servers, feature probe, Playwright and macOS (Safari / iOS Simulator) drivers",
+  "type": "module",
+  "license": "Apache-2.0",
+  "scripts": {
+    "serve": "node server.mjs",
+    "e2e": "playwright test",
+    "e2e:chromium": "playwright test --project=chromium",
+    "e2e:firefox": "playwright test --project=firefox",
+    "e2e:webkit": "playwright test --project=webkit",
+    "summary": "node scripts/summarize.mjs test-results/probe",
+    "mac:inventory": "sh scripts/macos/env-inventory.sh",
+    "mac:safari": "node scripts/macos/safari-probe.mjs",
+    "mac:ios-sim": "sh scripts/macos/ios-sim-probe.sh",
+    "mac:lock": "sh scripts/macos/mac-lock.sh"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.1"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "ws": "^8.23.1"
+  }
+}
