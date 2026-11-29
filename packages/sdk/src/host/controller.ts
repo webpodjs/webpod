@@ -17,10 +17,20 @@ export interface EngineManifest {
   defaultCmdline?: string;
   /** Engine files (wasm, data, kernel, initrd, ...), relative to the manifest; passed to the engine as absolute URLs. */
   assets?: Record<string, string>;
-  /** Build identity (QEMU-Wasm: commit, wasm sha256); part of memory snapshot bindings. */
-  build?: Record<string, unknown>;
-  /** Guest kernel identity (QEMU-Wasm: vmlinux / initramfs sha256); part of snapshot bindings. */
-  kernel?: Record<string, unknown>;
+  /** Build identity (QEMU-Wasm: { commit, wasm sha256 }, or an id string); part of memory snapshot bindings. */
+  build?: Record<string, unknown> | string;
+  /** Guest kernel identity (QEMU-Wasm: { vmlinux, initramfs } sha256, or a string); part of snapshot bindings. */
+  kernel?: Record<string, unknown> | string;
+}
+
+/** The boot message PodHost sent the engine (docs/host-engine.md), without its assets. */
+export interface BootMessage {
+  memory: string;
+  cpus: number;
+  kernelCmdline: string;
+  devices: DeviceSpec[];
+  incoming?: true;
+  tbSize?: number;
 }
 
 export type DeviceClass = "console" | "agent" | "net" | "blk" | "9p" | "qmp";
@@ -184,6 +194,8 @@ export class PodHost {
   readonly #t0: number;
   #onLog: ((level: string, text: string) => void) | undefined;
   readonly manifest: EngineManifest;
+  #boot!: BootMessage;
+  #assets: Record<string, string> = {};
   readonly devices: (DeviceSpec & ChannelInfo)[];
   readonly memory: SharedArrayBuffer;
   /** Guest agent byte stream (org.webpod.agent). */
@@ -280,6 +292,20 @@ export class PodHost {
     this.#fsWaiters.delete(msg.id);
     if (msg.error) w?.reject(new WebPodError("EIO", `engine fs: ${msg.error}`));
     else w?.resolve(msg.data ? new Uint8Array(msg.data) : undefined);
+  }
+
+  /** The boot message sent to the engine (without assets): memory snapshot bindings are computed from it. */
+  get boot(): BootMessage {
+    return this.#boot;
+  }
+
+  /** The engine's QEMU arguments for this boot, from its `qemuArgs` module (`buildArgs(boot).args`). */
+  async engineArgs(): Promise<string[]> {
+    const url = this.#assets.qemuArgs;
+    if (!url) throw new WebPodError("UNSUPPORTED", "engine manifest has no qemuArgs: memory snapshots are bound to the engine's arguments");
+    const mod = (await import(/* @vite-ignore */ url)) as { buildArgs?: (boot: BootMessage) => { args: string[] } };
+    if (typeof mod.buildArgs !== "function") throw new WebPodError("UNSUPPORTED", `${url} does not export buildArgs`);
+    return mod.buildArgs(this.#boot).args;
   }
 
   /** Records a boot milestone. */
@@ -398,16 +424,15 @@ export class PodHost {
       else worker.onerror?.(e.error);
     }
 
-    worker.postMessage({
-      type: "boot",
+    const boot: BootMessage = {
       memory: memoryArg(options.memoryBytes),
       cpus: options.cpus,
       kernelCmdline: [manifest.defaultCmdline, options.cmdline].filter(Boolean).join(" "),
       devices: specs,
-      assets,
-      ...(options.incoming ? { incoming: true } : {}),
+      ...(options.incoming ? { incoming: true as const } : {}),
       ...(options.tbSize ? { tbSize: options.tbSize } : {}),
-    });
+    };
+    worker.postMessage({ type: "boot", ...boot, assets });
     const deadline = visibleDeadline(options.bootTimeoutMs ?? 60000, (note) => new WebPodError("ENGINE_UNAVAILABLE", `engine did not report its channels${note}`));
     let ch: Extract<EngineMsg, { type: "channels" }>;
     try {
@@ -448,6 +473,8 @@ export class PodHost {
     const pumps = usePumpWorker ? new PumpChannels((options.createPumpWorker ?? defaultPumpWorker)()) : null;
     const host = new PodHost(t0, timeline, manifest, worker, ch.memory, devices, started, exited, finish, ch.ram ?? [], pumps);
     host.#onLog = options.onLog;
+    host.#boot = boot;
+    host.#assets = assets;
     void exited.then(detachAll);
     // Later messages (exit after boot) only end the host.
     worker.onmessage = ({ data }) => {
@@ -592,8 +619,8 @@ function normalizeManifest(m: EngineManifest | Record<string, unknown>): EngineM
       workerType: "module",
       threads: true,
       assets,
-      build: object(flat.build),
-      kernel: object(flat.kernel),
+      build: typeof flat.build === "string" ? flat.build : object(flat.build),
+      kernel: typeof flat.kernel === "string" ? flat.kernel : object(flat.kernel),
     };
   }
   throw new WebPodError("ENGINE_UNAVAILABLE", "unrecognised engine manifest");

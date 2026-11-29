@@ -69,7 +69,7 @@ Routes (a) and (b) below are kept as the record of the alternatives.
 A memory snapshot is only valid on exactly the same virtual machine. Its metadata records, and
 `memory-snapshot-check` / `restore-memory` compare against what the host is about to boot, these
 binding keys (`webpod_fs::snapshot::BINDING_KEYS`). **This section is the specification**: PodHost
-(`binding()` in `packages/sdk/src/host/backend.ts`) and `webpod-build snapshot`
+(`snapshotBinding()` in `packages/sdk/src/host/binding.ts`) and `webpod-build snapshot`
 (`crates/webpod-build/src/binding.rs`) both implement it and are tested against the shared vectors
 in `docs/design/snapshot-binding-vectors.json` (inputs: engine manifest, the host's boot message,
 the engine's QEMU arguments for it; outputs: the layout and every value below).
