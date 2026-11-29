@@ -390,3 +390,38 @@ test("memory snapshot: QMP stop/migrate/cont, resume into a fresh engine, cold-b
   );
   (await import("node:fs")).rmSync(snapDir, { recursive: true, force: true });
 });
+
+test("ring pumps in a Worker (hidden pages keep guest I/O speed)", { skip }, async () => {
+  let created = 0;
+  const createPumpWorker = () => {
+    created++;
+    const w = new Worker(new URL("./fixtures/pump-worker-node.mjs", import.meta.url));
+    const adapter = { onmessage: null, postMessage: (m, tr) => w.postMessage(m, tr), terminate: () => void w.terminate() };
+    w.on("message", (data) => adapter.onmessage?.({ data }));
+    return adapter;
+  };
+  const pod = await Pod.boot({ engine: engine({ createPumpWorker }) });
+  try {
+    assert.equal(created, 1);
+    assert.deepEqual(await pod.exec("sh", ["-c", "echo pumped; exit 2"]), { code: 2, signal: null, stdout: "pumped\n", stderr: "" });
+    let n = 0;
+    for await (const c of pod.spawn("head", ["-c", "3000000", "/dev/zero"]).stdout) n += c.length;
+    assert.equal(n, 3_000_000);
+    assert.equal((await pod.exec("wc", ["-c"], { stdin: new Uint8Array(1_500_000) })).stdout.trim(), "1500000");
+    const reader = pod.console.readable.getReader();
+    let text = "";
+    while (!text.includes("mock engine booted")) text += new TextDecoder().decode((await reader.read()).value);
+    reader.releaseLock();
+    const w = pod.console.writable.getWriter();
+    await w.write(new TextEncoder().encode("ping"));
+    w.releaseLock();
+    const r2 = pod.console.readable.getReader();
+    let echo = "";
+    while (!echo.includes("ping")) echo += new TextDecoder().decode((await r2.read()).value);
+    r2.releaseLock();
+    // QMP also goes through the pump Worker.
+    assert.deepEqual(await pod.backend.host.qmp.execute("query-status"), { status: "running", running: true });
+  } finally {
+    await pod.dispose();
+  }
+});

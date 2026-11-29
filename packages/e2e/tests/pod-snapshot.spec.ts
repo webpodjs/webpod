@@ -1,8 +1,7 @@
 import { test, expect } from './fixtures';
 
 // Memory snapshot (route (c)) and warm resume on the real engine + FS Worker (stage with
-// scripts/stage-pod.sh, WEBPOD_E2E_POD=1). Runs without disks (noblk=1) until migration works with
-// webpod block devices attached.
+// scripts/stage-pod.sh, WEBPOD_E2E_POD=1): Alpine root (lazy EROFS) + data disk + agent.
 const enabled = !!process.env.WEBPOD_E2E_POD;
 
 test('memory snapshot, then a fresh engine resumes from it', async ({ page, browserName }) => {
@@ -11,7 +10,7 @@ test('memory snapshot, then a fresh engine resumes from it', async ({ page, brow
   test.setTimeout(300_000);
   const pod = `snap-${browserName}-${Date.now()}`;
   const run = async (phase: string) => {
-    await page.goto(`/pod-snapshot/index.html?pod=${pod}&phase=${phase}&noblk=1`);
+    await page.goto(`/pod-snapshot/index.html?pod=${pod}&phase=${phase}`);
     return page.evaluate(() => (window as unknown as { __podSnapshot: Promise<Record<string, any>> }).__podSnapshot);
   };
   const take = await run('take');
@@ -22,8 +21,11 @@ test('memory snapshot, then a fresh engine resumes from it', async ({ page, brow
   const resume = await run('resume');
   expect(resume.error, resume.log).toBeUndefined();
   expect(resume.bootedFrom).toBe('snapshot');
-  // RAM-only state (a file on the guest's tmpfs) came back, and the clock was reset.
+  // The data disk and RAM-only state (a file on the guest's tmpfs) came back, the root is the
+  // image's, and the clock was reset.
   expect(resume.marker).toBe('before snapshot');
+  expect(resume.ram).toBe('tmpfs only');
+  expect(resume.osRelease).toContain('Alpine Linux');
   expect(Math.abs(Number(resume.date) - resume.hostNow)).toBeLessThan(5);
   console.log(browserName, 'resume ready ms', resume.timings.ready, JSON.stringify(resume.timeline));
 });
