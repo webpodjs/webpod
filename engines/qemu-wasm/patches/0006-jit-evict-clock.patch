@@ -1,0 +1,91 @@
+diff --git a/tcg/wasm32.c b/tcg/wasm32.c
+index acb4a9b8d0..54bb78ba69 100644
+--- a/tcg/wasm32.c
++++ b/tcg/wasm32.c
+@@ -119,6 +119,7 @@ struct instance_info {
+     uint8_t *tb;
+     int fidx;
+     int region; /* webpod: 0, or region slot + 1 (offset 8, read by region code) */
++    int ref;    /* webpod: entered since the last eviction sweep (second chance) */
+ };
+ 
+ #define MAX_INSTANCE_ALIVE 15000
+@@ -207,16 +208,43 @@ static void check_instance_garbage_collected()
+     }
+ }
+ 
++/*
++ * webpod: evict about an eighth of this thread's entries and modules, oldest first (CLOCK): an
++ * entry entered since the last sweep gets a second chance and moves to the end of the table, if
++ * its TB still points to it. qemu-wasm evicted the oldest half, hot or not, and every hot TB came
++ * back and was compiled again at once; with code that keeps changing (V8 in the guest) the JIT
++ * then spent its time recompiling (gate-v010: instantiations doubling each round).
++ */
+ static void remove_instance_running_local()
+ {
+     if (instance_pending_gc_local() > 0) {
+         return;
+     }
+-    int entries = entries_local / 2;
++    int want_entries = MAX(entries_local / 8, TB_REGION_LIMIT);
++    int want_modules = MAX(instance_running_local / 8, 1);
++    int scan = 2 * entries_local; /* every entry seen twice at most: refs are cleared once */
++    int freed = 0;
+     int to_remove = 0; /* modules removed from the function table */
+-    for (int i = 0; i < entries; i++) {
++    while (entries_local > 0 && scan-- > 0 && (freed < want_entries || to_remove < want_modules)) {
+         struct instance_info *e = &instance_running[instance_running_begin];
++        uint32_t *slot = e->tb ? (uint32_t *)((uint32_t)e->tb + export_vec_off) : NULL;
++        if (e->ref && *slot == (uint32_t)e) {
++            /* there is a free entry at the end: entries_local < INSTANCE_RUNNING_LEN */
++            struct instance_info *n = &instance_running[instance_running_end];
++            *n = *e;
++            n->ref = 0;
++            *slot = (uint32_t)n;
++            e->tb = NULL;
++            e->region = 0;
++            e->ref = 0;
++            instance_running_end = (instance_running_end + 1) % INSTANCE_RUNNING_LEN;
++            instance_running_begin = (instance_running_begin + 1) % INSTANCE_RUNNING_LEN;
++            webpod_stats.jit_second_chances++;
++            continue;
++        }
+         e->tb = NULL;
++        e->ref = 0;
++        freed++;
+         if (e->region == 0 || --region_ref[e->region - 1] == 0) {
+             /* last entry of this module */
+             to_remove_instance[to_remove_instance_idx++] = e->fidx;
+@@ -230,6 +258,7 @@ static void remove_instance_running_local()
+         entries_local--;
+         instance_running_begin = (instance_running_begin + 1)%INSTANCE_RUNNING_LEN;
+     }
++    webpod_stats.jit_evicted += to_remove;
+     if (to_remove_instance_idx > 0) {
+         remove_module_js();
+ #ifdef WEBPOD_NO_ASYNCIFY
+@@ -248,6 +277,7 @@ static void add_instance_running_local(int fidx, void *tb_ptr, int region, bool
+     instance_running[instance_running_end].tb = tb_ptr;
+     instance_running[instance_running_end].fidx = fidx;
+     instance_running[instance_running_end].region = region;
++    instance_running[instance_running_end].ref = 0;
+ 
+     int tb_export_ptr = (uint32_t)tb_ptr + export_vec_off;
+     *(uint32_t*)tb_export_ptr = (uint32_t)(&(instance_running[instance_running_end]));
+@@ -272,9 +302,15 @@ static int get_instance_running_local(void *tb_ptr)
+     if (elm->tb != tb_ptr) {
+         *(uint32_t*)tb_export_ptr = 0;
+         int tb_counter_ptr = (uint32_t)tb_ptr + counter_vec_off;
+-        *(uint32_t*)tb_counter_ptr = INSTANTIATE_NUM; // will be instanciated immediately
++        /*
++         * webpod: evicted. Warm up again in TCI for half the threshold before compiling it again
++         * (qemu-wasm compiled it again at once): TBs that are no longer hot stay out of the JIT.
++         */
++        *(uint32_t*)tb_counter_ptr = INSTANTIATE_NUM / 2;
++        webpod_stats.jit_rewarms++;
+         return 0;
+     }
++    elm->ref = 1;
+     return elm->fidx;
+ }
+ 
