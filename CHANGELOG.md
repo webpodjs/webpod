@@ -34,6 +34,20 @@ every commit.
   (inotify) without racing its own writes, a spawn waits for the replays of earlier page writes,
   `node_modules` stays on the guest's data disk (`localPaths`), and `writeFile` no longer fails
   with ENOENT while a replay runs.
+- **Connections the guest resets no longer leak in the net Worker**: a reset relay stream (and an
+  exchange or WebSocket finished early) is released with its connection; the stack's `streams`
+  gauge stayed above zero after Firefox soaks.
+- **HTTPS clients in the guest start faster**: OpenSSL-based clients (busybox wget, `openssl`,
+  Python's `ssl`) load the Pod CA alone and look up public roots in `/etc/webpod/certs`, by hash,
+  instead of parsing the whole bundle at each start (wget https 2.4 s → 0.95 s under emulation).
+  Tools that only take a bundle file (`CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`,...) keep the full
+  one (`docs/deploy.md`, "Guest networking").
+
+### Security
+
+- **Relay**: WebSocket messages and frames are capped at 128 KiB before a client authenticates
+  (tungstenite's 64 MiB default let any connection make the relay buffer that much), the handshake
+  must finish within `hello_timeout`, and a stream's tenant slot is released only once.
 
 ### Added
 
