@@ -293,11 +293,30 @@ type WaitAsync = (a: Int32Array, i: number, v: number, t?: number) => { async: b
 
 /** An Atomics.waitAsync still pending on a word, and the sleeps it ends when it settles. */
 interface Waiter {
+  words: Int32Array;
+  index: number;
   sleepers: Set<() => void>;
+  settled: Promise<void>;
 }
 
 /** At most one outstanding waiter per word (see waitWord). */
 const waiters = new WeakMap<Int32Array, Map<number, Waiter>>();
+/** This thread's waiters that have not settled yet, given up ones included. */
+const pending = new Set<Waiter>();
+
+/**
+ * Settles this thread's outstanding ring waits (a notify on each word) and resolves once they have
+ * settled, or after `timeoutMs`. A Worker calls it before it is terminated: the waits have no
+ * timeout, and iOS 26 hung `Worker.terminate()` on the page while one was pending.
+ */
+export async function settleWaits(timeoutMs = 200): Promise<void> {
+  if (pending.size === 0) return;
+  const all = [...pending];
+  for (const w of all) Atomics.notify(w.words, w.index);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([Promise.all(all.map((w) => w.settled)), new Promise<void>((r) => (timer = setTimeout(r, timeoutMs)))]);
+  clearTimeout(timer);
+}
 
 /**
  * Sleeps until the word changes from `value`, a notify, the signal aborts, or the watchdog fires.
@@ -315,7 +334,12 @@ const waiters = new WeakMap<Int32Array, Map<number, Waiter>>();
 async function waitWord(words: Int32Array, index: number, value: number, options: WaitOptions): Promise<void> {
   const ms = options.watchdogMs ?? 50;
   const signal = options.signal;
-  if (signal?.aborted) return;
+  if (signal?.aborted) {
+    // As before: an aborted signal still sleeps to the watchdog, a macrotask. Callers that loop on
+    // other conditions (channel.ts) would otherwise spin in microtasks and freeze the page.
+    await new Promise((r) => setTimeout(r, ms));
+    return;
+  }
   const waitAsync = (Atomics as { waitAsync?: WaitAsync }).waitAsync;
   let waiter: Waiter | undefined;
   if (typeof waitAsync === "function") {
@@ -325,14 +349,16 @@ async function waitWord(words: Int32Array, index: number, value: number, options
     if (!waiter) {
       const res = waitAsync(words, index, value);
       if (!res.async) return;
-      const w: Waiter = { sleepers: new Set() };
       const map = byIndex;
+      const w: Waiter = { words, index, sleepers: new Set(), settled: Promise.resolve() };
       // One reaction per waiter: it may outlive many sleeps, and a reaction per sleep would pile
       // up on it while the ring is quiet.
-      void (res.value as Promise<string>).then(() => {
+      w.settled = (res.value as Promise<string>).then(() => {
+        pending.delete(w);
         if (map.get(index) === w) map.delete(index);
         for (const wake of w.sleepers) wake();
       });
+      pending.add(w);
       byIndex.set(index, w);
       waiter = w;
     } else if (Atomics.load(words, index) !== value) return;

@@ -10,7 +10,7 @@
 // worker -> host: ready, ca { pem }, relay-token-request { id }, peer-added { id }, stats { stats },
 //                 stopped, log, error
 import init, { NetPod, set_logger } from "./pkg/webpod_net_wasm.js";
-import { RingConsumer, RingProducer, waitReadable } from "./abi/index.js";
+import { RingConsumer, RingProducer, settleWaits, waitReadable } from "./abi/index.js";
 
 const ready = init();
 const post = (m, transfer = []) => self.postMessage(m, transfer);
@@ -202,6 +202,8 @@ self.onmessage = async ({ data: m }) => {
       case "stop":
         stopping = true;
         wake?.();
+        // The ring waits have no timeout: settle them before the host terminates this Worker.
+        await settleWaits();
         post({ type: "stopped" });
         break;
     }

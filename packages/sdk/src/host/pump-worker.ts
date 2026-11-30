@@ -2,12 +2,12 @@
 // hidden page has its timers throttled to ~1 Hz, which would slow the guest down with it.
 // Protocol (main <-> this module Worker):
 //   main -> { type: "open", id, memory, toEngine, fromEngine } | { type: "demand", id }
-//           | { type: "write", id, seq, data: ArrayBuffer } | { type: "close", id }
+//           | { type: "write", id, seq, data: ArrayBuffer } | { type: "close", id } | { type: "stop" }
 //   worker -> { type: "data", id, chunks: ArrayBuffer[] } (answers one demand)
-//           | { type: "written", id, seq } | { type: "error", id, message }
+//           | { type: "written", id, seq } | { type: "error", id, message } | { type: "stopped" }
 // Reads are demand-driven, so a page that stops reading leaves the ring full and the guest
 // backpressured, never an unbounded queue here.
-import { RingConsumer, RingProducer, waitReadable, waitWritable } from "./ring.js";
+import { RingConsumer, RingProducer, settleWaits, waitReadable, waitWritable } from "./ring.js";
 
 interface Channel {
   rx: RingConsumer;
@@ -95,6 +95,12 @@ scope.onmessage = ({ data: m }) => {
     case "close":
       if (ch) ch.closed = true;
       channels.delete(m.id);
+      break;
+    case "stop":
+      // Before terminate(): the ring waits have no timeout, settle them first.
+      for (const c of channels.values()) c.closed = true;
+      channels.clear();
+      void settleWaits().then(() => scope.postMessage({ type: "stopped" }));
       break;
   }
 };

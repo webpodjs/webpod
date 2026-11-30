@@ -5,7 +5,7 @@
 // host -> worker: init, attach (blk by serial, 9p by id), fs-port, stop
 // worker -> host: volumes, ready, stopped, log, error
 import init, { BlockVolumes, SnapshotStore, WorkspaceFs } from "./pkg/webpod_fs_wasm.js";
-import { RingConsumer, RingProducer, waitReadable } from "./abi/index.js";
+import { RingConsumer, RingProducer, settleWaits, waitReadable } from "./abi/index.js";
 import { serveWorkspace } from "./rpc.js";
 
 const COMPLETION_HEADER = 12;
@@ -260,6 +260,9 @@ function onAttach(m) {
 
 async function onStop() {
   stopping = true;
+  // The ring waits have no timeout: wake the pumps now, and settle every wait before the host
+  // terminates this Worker.
+  await settleWaits();
   await Promise.allSettled(pumps);
   // An imported boot snapshot's RAM: stored if the pod resumed from it, else dropped (a cold boot
   // follows; the next import downloads what the store lacks).
@@ -268,6 +271,7 @@ async function onStop() {
   flushEvents();
   await workspace?.close();
   await volumes?.close();
+  await settleWaits();
   post({ type: "stopped" });
 }
 

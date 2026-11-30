@@ -28,7 +28,7 @@ export function ringByteChannel(toPeer: RingRef, fromPeer: RingRef, options: Wai
   const readable = new ReadableStream<Uint8Array>({
     async pull(controller) {
       for (;;) {
-        if (closed) return controller.close();
+        if (closed || options.signal?.aborted) return controller.close();
         const batch = consumer.drain();
         if (batch.length > 0) {
           for (const m of batch) controller.enqueue(m);
@@ -46,7 +46,7 @@ export function ringByteChannel(toPeer: RingRef, fromPeer: RingRef, options: Wai
       for (let off = 0; off < chunk.length; off += max) {
         const part = chunk.subarray(off, off + max);
         while (!producer.tryPush(part)) {
-          if (closed) return;
+          if (closed || options.signal?.aborted) return;
           await waitWritable(producer, part.length, options);
         }
       }
@@ -84,7 +84,10 @@ export class PumpChannels {
 
   constructor(worker: PumpWorker) {
     this.#worker = worker;
-    worker.onmessage = ({ data }) => this.#handlers.get(data.id)?.(data);
+    worker.onmessage = ({ data }) => {
+      if (data.type === "stopped") this.#stopped?.();
+      else this.#handlers.get(data.id)?.(data);
+    };
   }
 
   open(id: string, memory: SharedArrayBuffer, toEngine: number, fromEngine: number): RingByteChannel {
@@ -162,7 +165,20 @@ export class PumpChannels {
     };
   }
 
+  #stopped: (() => void) | undefined;
+
+  /**
+   * Stops the pump Worker: it settles its ring waits first (they have no timeout, and iOS 26 hung
+   * `Worker.terminate()` while one was pending), then it is terminated, after at most 500 ms.
+   */
   terminate(): void {
-    this.#worker.terminate();
+    if (this.#stopped) return;
+    const timer = setTimeout(() => this.#stopped?.(), 500);
+    this.#stopped = () => {
+      clearTimeout(timer);
+      this.#stopped = () => {};
+      this.#worker.terminate();
+    };
+    this.#worker.postMessage({ type: "stop" });
   }
 }
