@@ -144,7 +144,7 @@ fn write_loop<W: Write>(mut writer: W, rx: Receiver<Outgoing>) {
 }
 
 /// Words after the version in Hello's agent string name optional behaviour (docs/agent-protocol.md).
-const FEATURES: &str = "ca-gate fs-replay fs-sync";
+const FEATURES: &str = "ca-gate fs-replay fs-sync mount-bind";
 
 fn hello() -> GuestMsg {
     GuestMsg::Hello {

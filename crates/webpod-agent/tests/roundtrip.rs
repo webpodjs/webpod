@@ -1129,6 +1129,54 @@ fn reseed_and_mount() {
     std::fs::remove_dir_all(&target).ok();
 }
 
+/// `mount-bind`: a local path of a shared folder, kept on another file system (the SDK's
+/// localPaths): both directories made, the new source owned like the target's parent, then idempotent.
+#[test]
+fn bind_mount_makes_its_directories_once() {
+    let mut host = Host::start();
+    let root = scratch("bind");
+    let (share, local) = (
+        format!("{root}/share"),
+        format!("{root}/data/local/share/node_modules"),
+    );
+    std::fs::create_dir_all(&share).unwrap();
+    let target = format!("{share}/node_modules");
+    let bind = |host: &mut Host, req| {
+        host.result(
+            HostMsg::Mount {
+                req,
+                source: local.clone(),
+                target: target.clone(),
+                fstype: "bind".into(),
+                options: String::new(),
+            },
+            req,
+        )
+    };
+    let (errno, msg) = bind(&mut host, 1);
+    if errno == 1 {
+        eprintln!("skipping bind mount: {msg}");
+        std::fs::remove_dir_all(&root).ok();
+        return;
+    }
+    assert_eq!(errno, 0, "{msg}");
+    std::fs::write(format!("{target}/pkg.json"), "{}").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(format!("{local}/pkg.json")).unwrap(),
+        "{}"
+    );
+    // Mounted already: nothing to do (a resumed guest).
+    assert_eq!(bind(&mut host, 2).0, 0);
+    let mounts = std::fs::read_to_string("/proc/mounts").unwrap();
+    assert_eq!(
+        mounts.lines().filter(|l| l.contains(&target)).count(),
+        1,
+        "{mounts}"
+    );
+    assert!(sh(&format!("umount {target}")));
+    std::fs::remove_dir_all(&root).ok();
+}
+
 #[test]
 fn resume_starts_a_new_session() {
     let mut host = Host::start();
