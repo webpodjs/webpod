@@ -45,19 +45,20 @@ every commit.
 
 ### Security
 
-- **Previews on an origin of their own**: `pod.net.expose(port, { relay })` and the vite plugin's
-  `previewOrigin` run previews on a separate origin, served by the SDK's relay page and that
-  origin's preview service worker, so the guest's pages cannot reach the app's DOM, pods, tokens or
-  storage (v0.1.0's known issue "Previews run on the app's origin"). `{id}` in the relay URL gives
-  each preview (pod and port) an origin of its own; `<PodPreview>` sandboxes such frames.
-  `docs/deploy.md`, "Previews and isolation", covers hosting it (`deploy/sandbox-webpod-top`);
-  `examples/mini-ide` uses it under `vite dev`.
 - **Relay**: WebSocket messages and frames are capped at 128 KiB before a client authenticates
   (tungstenite's 64 MiB default let any connection make the relay buffer that much), the handshake
   must finish within `hello_timeout`, and a stream's tenant slot is released only once.
 
 ### Added
 
+- **Previews on an origin of their own (optional)**: `pod.net.expose(port, { relay })` and the
+  vite plugin's `previewOrigin` run previews on a separate origin, served by the SDK's relay page
+  and that origin's preview service worker, so the guest's pages cannot reach the app's DOM, pods,
+  tokens or storage (v0.1.0's known issue "Previews run on the app's origin"). `{id}` in the
+  relay URL gives each preview (pod and port) an origin of its own; `<PodPreview>` sandboxes such
+  frames. Without `relay` / `previewOrigin` previews work as in 0.1.0. `docs/deploy.md`,
+  "Previews and isolation", covers hosting a preview origin (`deploy/sandbox-webpod-top`);
+  `examples/mini-ide` uses one under `vite dev`.
 - **A pod's other tabs share its `/workspace`**: the tab holding it serves it to the others over a
   `BroadcastChannel` (each its own 9P session, live changes both ways) and the next tab takes it
   over when the holder closes (`docs/design/workspace-fs.md` §4; `workspace.shareTabs: false` to
