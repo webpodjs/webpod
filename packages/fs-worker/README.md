@@ -25,7 +25,9 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
 // host -> worker
 { type: "init", podId, imageUrl, manifestUrl?, dataSize, dataBackend?: "auto"|"opfs"|"idb"|"memory",
   onConflict?: "fail"|"ephemeral", workspace?: false | { mountPoint?: "/workspace", uid?, gid?, msize?,
-  localPaths?: ["node_modules"] }, // kept on the guest's data disk: hidden from the page (bind mounts)
+  localPaths?: ["node_modules"], // kept on the guest's data disk: hidden from the page (bind mounts)
+  shareTabs?: true }, // another tab holds the workspace: served by it (src/tabs.js), else
+                                    // in memory here (false; ephemeral.workspace "locked")
   prefetch?: false | url, // default <imageUrl>.prefetch.json, fetched in the background if present
   packedUrl?: false | url, // default <imageUrl>.wpz: the packed image, read instead of the blob if present
   restore?: name, force? } // restore a snapshot before serving (refused if taken on another image)
@@ -71,7 +73,7 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
 { type: "stop" }
 // worker -> host
 { type: "volumes", devices: [{ serial, sizeBytes, readOnly, indirect },..., { class: "9p", id, msize, localPaths }],
-  ephemeral: { data: ""|"locked"|"memory", workspace: ""|"locked"|"no-opfs" }, dataFresh }
+  ephemeral: { data: ""|"locked"|"memory", workspace: ""|"locked"|"no-opfs"|"shared" }, dataFresh }
 { type: "ready", serial } | { type: "ready", id } | { type: "stopped" } | { type: "log", level, text } | { type: "error", message }
 ```
 

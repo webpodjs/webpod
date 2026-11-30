@@ -8,11 +8,24 @@ import init, { BlockVolumes, SnapshotStore, WorkspaceFs } from "./pkg/webpod_fs_
 import { RingConsumer, RingProducer, waitReadable } from "./abi/index.js";
 import { Replays } from "./replays.js";
 import { serveWorkspace } from "./rpc.js";
+import { HELLO_TIMEOUT_MS, WorkspaceClient, WorkspaceHost, tabLock } from "./tabs.js";
 
 const COMPLETION_HEADER = 12;
 const ready = init();
 let volumes = null;
+/** WorkspaceFs, or a WorkspaceClient while another tab of the pod holds the workspace. */
 let workspace = null;
+/** Serves this tab's workspace to the pod's other tabs (tabs.js), while it holds it. */
+let host = null;
+/** This FS Worker among the pod's tabs. */
+const tabId = crypto.randomUUID();
+/** The current workspace, whichever serves it (the PodFs port keeps this one). */
+const current = new Proxy({}, {
+  get: (_, k) => {
+    const v = workspace?.[k];
+    return typeof v === "function" ? v.bind(workspace) : v;
+  },
+});
 let snapshots = null;
 /** The snapshot whose 9P session the workspace continues (restored at init), if any. */
 let restoredSession = null;
@@ -66,8 +79,62 @@ function relativePath(p) {
 
 function flushEvents() {
   if (!workspace) return;
-  const events = replays.record(workspace.takeEvents().filter((e) => !isHidden(e.path)), guestMounted);
+  const raw = workspace.takeEvents().filter((e) => !isHidden(e.path));
+  host?.broadcast(raw);
+  // Other tabs' changes (page:<tab>, guest:<tab>) are, to this guest, made behind it like the page's.
+  const local = raw.map((e) => (e.origin === "page" || e.origin === "guest" ? e : { ...e, origin: "page" }));
+  const events = replays.record(local, guestMounted);
   if (events.length) for (const b of broadcasts) b(events, replays.seq);
+}
+
+/** Serves this tab's workspace to the pod's other tabs on `channel`. */
+function startHost(podId, channel) {
+  host = new WorkspaceHost(workspace, channel, { id: tabId, pod: podId, flush: flushEvents, log });
+}
+
+/**
+ * Another tab holds the workspace (its lock): served by it (tabs.js), and queued for the lock to
+ * take the workspace over when that tab goes. Resolves to the WorkspaceClient, or null when no
+ * holder answers (one that does not share: the workspace stays this tab's own, in memory).
+ */
+async function joinTabs(podId, args) {
+  const channel = new BroadcastChannel(`webpod:ws:${podId}`);
+  // Held while this tab lives: the holder learns when it is gone.
+  navigator.locks.request(tabLock(podId, tabId), () => new Promise(() => {})).catch(() => {});
+  const client = new WorkspaceClient(channel, { id: tabId, log });
+  const takeover = WorkspaceFs.takeOver(...args, () => client.session);
+  let timer;
+  const first = await Promise.race([
+    client.found.then(() => "client"),
+    takeover.then(() => "holder", () => "failed"),
+    new Promise((resolve) => (timer = setTimeout(() => resolve("none"), HELLO_TIMEOUT_MS))),
+  ]);
+  clearTimeout(timer);
+  if (first === "holder") {
+    // The holder went meanwhile: this tab holds it now.
+    client.detach();
+    workspace = await takeover;
+    startHost(podId, channel);
+    return workspace;
+  }
+  if (first !== "client") {
+    client.detach();
+    channel.close();
+    takeover.then((ws) => ws.close(), () => {});
+    return null;
+  }
+  takeover.then(
+    (ws) => {
+      if (workspace !== client) return void ws.close();
+      flushEvents();
+      client.detach("the workspace's holder changed");
+      workspace = ws;
+      startHost(podId, channel);
+      log("info", "workspace: taken over from the tab that held it");
+    },
+    (e) => log("warn", `workspace takeover: ${e?.message ?? e}`),
+  );
+  return client;
 }
 
 /** Resolves once the replays of the page changes made so far are done (or given up). */
@@ -97,7 +164,18 @@ async function onInit(m) {
     const w = m.workspace ?? {};
     const msize = w.msize ?? 512 * 1024;
     const mountPoint = (w.mountPoint ?? "/workspace").replace(/\/+$/, "") || "/";
-    workspace = await WorkspaceFs.open(m.podId, mountPoint, w.uid ?? 0, w.gid ?? 0, msize);
+    const args = [m.podId, mountPoint, w.uid ?? 0, w.gid ?? 0, msize];
+    workspace = await WorkspaceFs.open(...args);
+    if (workspace.ephemeral === "") startHost(m.podId, new BroadcastChannel(`webpod:ws:${m.podId}`));
+    else if (workspace.ephemeral === "locked" && w.shareTabs !== false) {
+      // Another tab of the pod holds it: shared with that one rather than in memory here.
+      const own = workspace;
+      const shared = await joinTabs(m.podId, args);
+      if (shared) {
+        await own.close();
+        workspace = shared;
+      }
+    }
     wsEphemeral = workspace.ephemeral;
     // Kept on the guest's data disk (bind mounts the host makes): hidden from the page here.
     const localPaths = (w.localPaths ?? ["node_modules"]).map(relativePath).filter((p) => p !== null);
@@ -266,6 +344,7 @@ async function onStop() {
   if (ramResumed) await snapshots?.persistRam().catch(() => {});
   else snapshots?.discardUnpersisted();
   flushEvents();
+  host?.close();
   await workspace?.close();
   await volumes?.close();
   post({ type: "stopped" });
@@ -281,7 +360,7 @@ self.onmessage = async ({ data: m }) => {
         return onAttach(m);
       case "fs-port":
         if (!workspace) throw new Error("fs-port: workspace disabled in init");
-        broadcasts.push(serveWorkspace(workspace, m.port, { settle, clear: clearOf, pending: (p) => replays.pendingType(p), hidden: isHidden, replayed: (seq) => replays.replayed(seq) }));
+        broadcasts.push(serveWorkspace(current, m.port, { settle, clear: clearOf, pending: (p) => replays.pendingType(p), hidden: isHidden, replayed: (seq) => replays.replayed(seq) }));
         return;
       case "stats":
         return post({ type: "stats", root: await volumes?.rootStats() });

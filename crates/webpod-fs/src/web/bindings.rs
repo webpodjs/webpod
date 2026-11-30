@@ -4,8 +4,12 @@
 //! methods implement the SDK's `PodFs`. Calls are serialized in arrival order. Every change is
 //! recorded with its origin (`"page"` or `"guest"`) and drained with `takeEvents()`: page
 //! changes must be forwarded to the agent (`FsNotify`), all of them to `pod.fs.watch()`.
+//! Other tabs of the pod are served through `forClient(id)`: a view with its own 9P session,
+//! whose changes are recorded as `"page:<id>"` and `"guest:<id>"` (docs/design/workspace-fs.md
+//! §4).
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::future::Future;
 use std::rc::Rc;
 
@@ -16,7 +20,7 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{JsFuture, future_to_promise};
 
 use super::volume::{AnyChunkCache, DataBackend, DataDevice, OnConflict, PodVolumes, VolumeSpec};
-use super::workspace::{Ephemeral, WebWorkspace, now, open_workspace};
+use super::workspace::{Ephemeral, WebWorkspace, lock_name, now, open_taken_over, open_workspace};
 use super::{HttpRangeFetcher, ImageFetcher, VolumeLock};
 use crate::blk_server::BlkServer;
 use crate::device::BlockDevice;
@@ -30,6 +34,11 @@ use crate::snapshot::{
 use crate::workspace::Workspace;
 
 use super::{AnyBlobStore, BlobReader, OpfsWriter};
+
+/// Opening the workspace after taking its lock over: attempts after the first, and the wait
+/// between them.
+const TAKEOVER_TRIES: u32 = 20;
+const TAKEOVER_RETRY_MS: u32 = 250;
 
 /// Chunk size of snapshot manifests (data disk and workspace dumps).
 const SNAPSHOT_CHUNK: u32 = 256 * 1024;
@@ -45,10 +54,13 @@ type R<T> = Result<T, Errno>;
 struct Inner {
     pod: String,
     ws: RefCell<Option<Ws>>,
-    p9: RefCell<P9Server>,
+    /// The 9P sessions by client: `""` this tab's guest, else another tab's (`forClient`).
+    p9: RefCell<HashMap<String, P9Server>>,
+    /// The largest 9P message (what new sessions are made with).
+    msize: u32,
     lock: RefCell<Option<VolumeLock>>,
     fifo: Fifo,
-    events: RefCell<Vec<(&'static str, crate::workspace::Event)>>,
+    events: RefCell<Vec<(String, crate::workspace::Event)>>,
 }
 
 /// Releases the ticket when dropped, also on error paths.
@@ -95,8 +107,21 @@ fn stat_js(a: &Attr) -> JsValue {
 }
 
 impl Inner {
-    /// Runs `f` with exclusive access to the workspace, recording its events as `origin`.
-    async fn run<T, F, Fut>(&self, origin: &'static str, f: F) -> Result<T, JsValue>
+    fn new(pod: String, ws: Ws, p9: P9Server, msize: u32, lock: Option<VolumeLock>) -> Self {
+        Inner {
+            pod,
+            ws: RefCell::new(Some(ws)),
+            p9: RefCell::new(HashMap::from([(String::new(), p9)])),
+            msize,
+            lock: RefCell::new(lock),
+            fifo: Fifo::default(),
+            events: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// Runs `f` with exclusive access to the workspace and the 9P session of `client`,
+    /// recording its events as `origin`.
+    async fn run<T, F, Fut>(&self, origin: String, client: &str, f: F) -> Result<T, JsValue>
     where
         F: FnOnce(Ws, P9Server) -> Fut,
         Fut: Future<Output = (Ws, P9Server, Result<T, JsValue>)>,
@@ -107,11 +132,15 @@ impl Inner {
             .borrow_mut()
             .take()
             .ok_or_else(|| JsValue::from_str("workspace closed"))?;
-        let p9 = std::mem::replace(&mut *self.p9.borrow_mut(), P9Server::new(0));
+        let p9 = self
+            .p9
+            .borrow_mut()
+            .remove(client)
+            .unwrap_or_else(|| P9Server::new(self.msize));
         let (mut ws, p9, res) = f(ws, p9).await;
         let mut ev = self.events.borrow_mut();
-        ev.extend(ws.take_events().into_iter().map(|e| (origin, e)));
-        *self.p9.borrow_mut() = p9;
+        ev.extend(ws.take_events().into_iter().map(|e| (origin.clone(), e)));
+        self.p9.borrow_mut().insert(client.to_string(), p9);
         *self.ws.borrow_mut() = Some(ws);
         res
     }
@@ -122,14 +151,41 @@ impl Inner {
 pub struct WorkspaceFs {
     inner: Rc<Inner>,
     ephemeral: Ephemeral,
+    /// Another tab served through this view (`forClient`), or None for this one.
+    client: Option<String>,
+}
+
+impl WorkspaceFs {
+    /// The origin of page changes made through this view.
+    fn page(&self) -> String {
+        match &self.client {
+            Some(c) => format!("page:{c}"),
+            None => "page".into(),
+        }
+    }
+
+    /// The origin of guest changes made through this view's 9P session.
+    fn guest(&self) -> String {
+        match &self.client {
+            Some(c) => format!("guest:{c}"),
+            None => "guest".into(),
+        }
+    }
+
+    /// The key of this view's 9P session.
+    fn session(&self) -> String {
+        self.client.clone().unwrap_or_default()
+    }
 }
 
 macro_rules! op {
     ($self:ident, $origin:expr, |$ws:ident| $body:expr) => {{
         let inner = $self.inner.clone();
+        let origin = $origin;
+        let session = $self.session();
         future_to_promise(async move {
             inner
-                .run($origin, |$ws, p9| async move {
+                .run(origin, &session, |$ws, p9| async move {
                     #[allow(unused_mut)]
                     let mut $ws = $ws;
                     let r = $body.await;
@@ -169,17 +225,114 @@ impl WorkspaceFs {
         let (ws, lock, ephemeral) = open_workspace(&pod_id, opts)
             .await
             .map_err(|e| js_error(e, &pod_id))?;
-        let inner = Inner {
-            pod: pod_id.clone(),
-            ws: RefCell::new(Some(ws)),
-            p9: RefCell::new(P9Server::new(msize)),
-            lock: RefCell::new(lock),
-            fifo: Fifo::default(),
-            events: RefCell::new(Vec::new()),
-        };
+        let inner = Inner::new(pod_id, ws, P9Server::new(msize), msize, lock);
         Ok(WorkspaceFs {
             inner: Rc::new(inner),
             ephemeral,
+            client: None,
+        })
+    }
+
+    /// For a tab that another serves the workspace to: waits until that one releases the
+    /// workspace lock (closes or ends), then opens it from OPFS and goes on with the 9P session
+    /// `session()` returns then (a `Uint8Array`, the last one of this tab's guest the other sent,
+    /// `p9Session`; or nothing), dropping the fids of what the other had not synced. Resolves to
+    /// the opened workspace.
+    #[wasm_bindgen(js_name = takeOver)]
+    pub async fn take_over(
+        pod_id: String,
+        mount_point: String,
+        uid: u32,
+        gid: u32,
+        msize: u32,
+        session: Function,
+    ) -> Result<WorkspaceFs, JsValue> {
+        let lock = VolumeLock::acquire(&lock_name(&pod_id))
+            .await
+            .map_err(err_js)?;
+        let session = session
+            .call0(&JsValue::NULL)
+            .ok()
+            .filter(|v| v.is_instance_of::<Uint8Array>())
+            .map(|v| Uint8Array::from(v).to_vec());
+        let opts = || WorkspaceOptions {
+            mount_point: mount_point.clone().into_bytes(),
+            default_uid: uid,
+            default_gid: gid,
+            clock: Box::new(now),
+            ..Default::default()
+        };
+        let mut p9 = match session.as_deref().map(|b| P9Server::load_session(b, msize)) {
+            Some(Ok(s)) => s,
+            _ => P9Server::new(msize),
+        };
+        // The previous holder's OPFS handles may outlive its lock for a moment (WebKit closes
+        // those of a terminated Worker a little later): try again for a while.
+        let pins = p9.pinned();
+        let mut tries = 0;
+        let ws = loop {
+            match open_taken_over(&pod_id, opts(), &pins).await {
+                Ok(ws) => break ws,
+                Err(_) if tries < TAKEOVER_TRIES => {
+                    tries += 1;
+                    sleep_ms(TAKEOVER_RETRY_MS).await;
+                }
+                Err(e) => return Err(js_error(e, &pod_id)),
+            }
+        };
+        p9.retain_existing(&ws);
+        let inner = Inner::new(pod_id, ws, p9, msize, Some(lock));
+        Ok(WorkspaceFs {
+            inner: Rc::new(inner),
+            ephemeral: Ephemeral::No,
+            client: None,
+        })
+    }
+
+    /// The view serving another tab `client` (its page and its guest's 9P session); its changes
+    /// are recorded as `"page:<client>"` and `"guest:<client>"`.
+    #[wasm_bindgen(js_name = forClient)]
+    pub fn for_client(&self, client: String) -> WorkspaceFs {
+        WorkspaceFs {
+            inner: self.inner.clone(),
+            ephemeral: self.ephemeral,
+            client: Some(client),
+        }
+    }
+
+    /// The 9P session of this view (`P9Server::save_session`), for the tab it serves to go on
+    /// with if it takes the workspace over; `undefined` before its guest speaks 9P.
+    #[wasm_bindgen(js_name = p9Session)]
+    pub fn p9_session(&self) -> Promise {
+        let inner = self.inner.clone();
+        let session = self.session();
+        future_to_promise(async move {
+            let _t = inner.fifo.ticket().await;
+            Ok(inner
+                .p9
+                .borrow()
+                .get(&session)
+                .map_or(JsValue::UNDEFINED, |p| bytes(p.save_session())))
+        })
+    }
+
+    /// Goes on with `session` (another tab's, from `p9Session` of the workspace's previous
+    /// holder) as this view's 9P session: the fids of what this workspace has go on working,
+    /// open ones pinned again. Resolves to the number of fids dropped.
+    #[wasm_bindgen(js_name = p9Adopt)]
+    pub fn p9_adopt(&self, session: Vec<u8>) -> Promise {
+        let inner = self.inner.clone();
+        let client = self.session();
+        future_to_promise(async move {
+            let mut p9 = P9Server::load_session(&session, inner.msize)
+                .map_err(|e| js_error(e, "p9Adopt: session"))?;
+            inner
+                .run(String::new(), &client, |mut ws, mut old| async move {
+                    old.reset(&mut ws).await;
+                    let dropped = p9.adopt(&mut ws);
+                    (ws, p9, Ok(JsValue::from(dropped as u32)))
+                })
+                .await
         })
     }
 
@@ -198,9 +351,10 @@ impl WorkspaceFs {
     /// too short to answer.
     pub fn p9(&self, msg: Vec<u8>) -> Promise {
         let inner = self.inner.clone();
+        let (origin, session) = (self.guest(), self.session());
         future_to_promise(async move {
             inner
-                .run("guest", |mut ws, mut p9| async move {
+                .run(origin, &session, |mut ws, mut p9| async move {
                     let r = p9.handle(&mut ws, &msg).await;
                     (ws, p9, Ok(r.map_or(JsValue::UNDEFINED, bytes)))
                 })
@@ -208,21 +362,29 @@ impl WorkspaceFs {
         })
     }
 
-    /// Ends the 9P session (guest reboot or disconnect): drops all fids.
+    /// Ends the 9P session (guest reboot or disconnect): drops all fids. For another tab's view,
+    /// also forgets the session (the tab is gone).
     #[wasm_bindgen(js_name = p9Reset)]
     pub fn p9_reset(&self) -> Promise {
         let inner = self.inner.clone();
+        let (origin, session) = (self.guest(), self.session());
+        let forget = self.client.is_some();
         future_to_promise(async move {
             inner
-                .run("guest", |mut ws, mut p9| async move {
+                .run(origin, &session, |mut ws, mut p9| async move {
                     p9.reset(&mut ws).await;
                     (ws, p9, Ok(JsValue::UNDEFINED))
                 })
-                .await
+                .await?;
+            if forget {
+                inner.p9.borrow_mut().remove(&session);
+            }
+            Ok(JsValue::UNDEFINED)
         })
     }
 
-    /// Changes since the last call: `[{origin, type, path, dir?}]`, origin `"page"` or `"guest"`;
+    /// Changes since the last call (through every view): `[{origin, type, path, dir?}]`, origin
+    /// `"page"` or `"guest"` (this tab), `"page:<id>"` or `"guest:<id>"` (another, `forClient`);
     /// `dir: true` when the entry is a directory.
     #[wasm_bindgen(js_name = takeEvents)]
     pub fn take_events(&self) -> Array {
@@ -247,7 +409,7 @@ impl WorkspaceFs {
 
     #[wasm_bindgen(js_name = readFile)]
     pub fn read_file(&self, path: String) -> Promise {
-        op!(self, "page", |ws| async {
+        op!(self, self.page(), |ws| async {
             ws.read_path(path.as_bytes())
                 .await
                 .map(bytes)
@@ -257,7 +419,7 @@ impl WorkspaceFs {
 
     #[wasm_bindgen(js_name = readAt)]
     pub fn read_at(&self, path: String, offset: f64, len: u32) -> Promise {
-        op!(self, "page", |ws| async {
+        op!(self, self.page(), |ws| async {
             ws.read_path_at(path.as_bytes(), offset as u64, len as usize)
                 .await
                 .map(bytes)
@@ -276,7 +438,7 @@ impl WorkspaceFs {
         truncate: bool,
         mode: u32,
     ) -> Promise {
-        op!(self, "page", |ws| async {
+        op!(self, self.page(), |ws| async {
             let o = WriteOptions {
                 create,
                 truncate,
@@ -291,7 +453,7 @@ impl WorkspaceFs {
 
     /// `[{name, type}]`.
     pub fn readdir(&self, path: String) -> Promise {
-        op!(self, "page", |ws| async {
+        op!(self, self.page(), |ws| async {
             let r: R<JsValue> = ws.readdir_path(path.as_bytes()).map(|entries| {
                 let out = Array::new();
                 for (name, kind) in entries {
@@ -307,7 +469,7 @@ impl WorkspaceFs {
     }
 
     pub fn mkdir(&self, path: String, recursive: bool, mode: u32) -> Promise {
-        op!(self, "page", |ws| async {
+        op!(self, self.page(), |ws| async {
             ws.mkdir_path(path.as_bytes(), recursive, mode)
                 .await
                 .map(|_| JsValue::UNDEFINED)
@@ -316,7 +478,7 @@ impl WorkspaceFs {
     }
 
     pub fn rm(&self, path: String, recursive: bool, force: bool) -> Promise {
-        op!(self, "page", |ws| async {
+        op!(self, self.page(), |ws| async {
             ws.rm_path(path.as_bytes(), recursive, force)
                 .await
                 .map(|_| JsValue::UNDEFINED)
@@ -326,7 +488,7 @@ impl WorkspaceFs {
 
     /// `{type, size, mode, uid, gid, mtime (ms), ino}`; `follow` = stat, else lstat.
     pub fn stat(&self, path: String, follow: bool) -> Promise {
-        op!(self, "page", |ws| async {
+        op!(self, self.page(), |ws| async {
             ws.stat_path(path.as_bytes(), follow)
                 .map(|a| stat_js(&a))
                 .map_err(|e| js_error(e, &path))
@@ -334,7 +496,7 @@ impl WorkspaceFs {
     }
 
     pub fn rename(&self, from: String, to: String) -> Promise {
-        op!(self, "page", |ws| async {
+        op!(self, self.page(), |ws| async {
             ws.rename_path(from.as_bytes(), to.as_bytes())
                 .await
                 .map(|_| JsValue::UNDEFINED)
@@ -343,7 +505,7 @@ impl WorkspaceFs {
     }
 
     pub fn chmod(&self, path: String, mode: u32) -> Promise {
-        op!(self, "page", |ws| async {
+        op!(self, self.page(), |ws| async {
             ws.chmod_path(path.as_bytes(), mode)
                 .await
                 .map(|_| JsValue::UNDEFINED)
@@ -352,7 +514,7 @@ impl WorkspaceFs {
     }
 
     pub fn symlink(&self, target: String, path: String) -> Promise {
-        op!(self, "page", |ws| async {
+        op!(self, self.page(), |ws| async {
             ws.symlink_path(target.as_bytes(), path.as_bytes())
                 .await
                 .map(|_| JsValue::UNDEFINED)
@@ -361,7 +523,7 @@ impl WorkspaceFs {
     }
 
     pub fn readlink(&self, path: String) -> Promise {
-        op!(self, "page", |ws| async {
+        op!(self, self.page(), |ws| async {
             ws.readlink_path(path.as_bytes())
                 .map(text)
                 .map_err(|e| js_error(e, &path))
@@ -370,7 +532,7 @@ impl WorkspaceFs {
 
     /// Flushes contents and metadata (call periodically and before closing).
     pub fn sync(&self) -> Promise {
-        op!(self, "page", |ws| async {
+        op!(self, self.page(), |ws| async {
             ws.sync()
                 .await
                 .map(|_| JsValue::UNDEFINED)
@@ -397,7 +559,7 @@ impl WorkspaceFs {
         let pod = inner.pod.clone();
         future_to_promise(async move {
             inner
-                .run("page", |mut ws, p9| async move {
+                .run("page".into(), "", |mut ws, p9| async move {
                     let r = async {
                         let mut store = AnyBlobStore::open_snapshots(&pod).await.map_err(err_js)?;
                         let mut sink = ChunkSink::new(&mut store, SNAPSHOT_CHUNK);
@@ -430,7 +592,7 @@ impl WorkspaceFs {
         let pod = inner.pod.clone();
         future_to_promise(async move {
             let _t = inner.fifo.ticket().await;
-            let max_msize = inner.p9.borrow().max_msize();
+            let max_msize = inner.msize;
             let resumed = session
                 .as_deref()
                 .map(|b| P9Server::load_session(b, max_msize))
@@ -441,8 +603,10 @@ impl WorkspaceFs {
                 .borrow_mut()
                 .take()
                 .ok_or_else(|| JsValue::from_str("workspace closed"))?;
-            let mut p9 = std::mem::replace(&mut *inner.p9.borrow_mut(), P9Server::new(0));
-            p9.reset(&mut ws).await;
+            let sessions: Vec<P9Server> = inner.p9.borrow_mut().drain().map(|(_, p)| p).collect();
+            for mut p9 in sessions {
+                p9.reset(&mut ws).await;
+            }
             let pins = resumed.as_ref().map(P9Server::pinned).unwrap_or_default();
             let (content, logs, opts) = ws.into_parts();
             let r = async {
@@ -454,10 +618,11 @@ impl WorkspaceFs {
                     .map_err(|e| js_error(e, "restore"))
             }
             .await;
-            *inner.p9.borrow_mut() = match (&r, resumed) {
+            let p9 = match (&r, resumed) {
                 (Ok(_), Some(s)) => s,
                 _ => P9Server::new(max_msize),
             };
+            inner.p9.borrow_mut().insert(String::new(), p9);
             match r {
                 Ok(mut ws) => {
                     ws.take_events();
@@ -965,11 +1130,16 @@ async fn drain<S: crate::snapshot::BlobStore>(
 
 /// Lets the Worker's other tasks (guest I/O, messages) run.
 async fn next_task() {
+    sleep_ms(0).await;
+}
+
+/// Resolves after `ms` milliseconds (`setTimeout`; at once without it).
+async fn sleep_ms(ms: u32) {
     let p = Promise::new(&mut |resolve, _| {
         let g = js_sys::global();
         match Reflect::get(&g, &"setTimeout".into()).map(JsCast::unchecked_into::<Function>) {
             Ok(f) => {
-                let _ = f.call2(&g, &resolve, &JsValue::from(0));
+                let _ = f.call2(&g, &resolve, &JsValue::from(ms));
             }
             Err(_) => {
                 let _ = resolve.call0(&JsValue::NULL);

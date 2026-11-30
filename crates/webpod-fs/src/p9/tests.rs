@@ -604,3 +604,98 @@ fn unspecified_ids_inherit_from_parent_and_locks_are_granted() {
         .ok(TGETLOCK);
     assert_eq!(r[0], 2); // F_UNLCK
 }
+
+/// Another tab's guest: a second session on the same workspace, with its own fids.
+fn second_session(c: &mut Client) -> P9Server {
+    let mut b = P9Server::new(65536);
+    std::mem::swap(&mut c.srv, &mut b);
+    c.call(TVERSION, &body![u32b(1 << 20), s(b"9P2000.L")])
+        .ok(TVERSION);
+    c.call(
+        TATTACH,
+        &body![u32b(0), u32b(NOFID), s(b"root"), s(b""), u32b(1000)],
+    )
+    .ok(TATTACH);
+    std::mem::swap(&mut c.srv, &mut b);
+    b
+}
+
+/// Runs `f` with `other` as the client's session.
+fn as_session<T>(c: &mut Client, other: &mut P9Server, f: impl FnOnce(&mut Client) -> T) -> T {
+    std::mem::swap(&mut c.srv, other);
+    let r = f(c);
+    std::mem::swap(&mut c.srv, other);
+    r
+}
+
+#[test]
+fn sessions_share_a_workspace_with_their_own_fids() {
+    let mut c = Client::new();
+    let mut b = second_session(&mut c);
+    c.create(0, 1, b"a", b"from a"); // open in session A
+    // Session B reads it, then unlinks it: A still reads it through its open fid.
+    as_session(&mut c, &mut b, |c| {
+        c.walk(0, 1, &[b"a"]).ok(TWALK); // fid 1 is B's own
+        c.call(TLOPEN, &body![u32b(1), u32b(0)]).ok(TLOPEN);
+        assert_eq!(c.read(1, 0, 100), b"from a");
+        c.clunk(1);
+        c.call(TUNLINKAT, &body![u32b(0), s(b"a"), u32b(0)])
+            .ok(TUNLINKAT);
+    });
+    assert_eq!(c.read(1, 0, 100), b"from a");
+    // A new Tversion on B (its guest remounts) leaves A's fids alone.
+    as_session(&mut c, &mut b, |c| {
+        c.call(TVERSION, &body![u32b(1 << 20), s(b"9P2000.L")])
+            .ok(TVERSION);
+        assert_eq!(c.walk(0, 2, &[]).err(), 9, "B's fids are gone"); // EBADF
+    });
+    assert_eq!(c.read(1, 0, 100), b"from a");
+    c.clunk(1);
+    assert!(
+        c.ws.content_mut().objects.is_empty(),
+        "deleted with A's last pin"
+    );
+}
+
+/// A tab takes over the workspace from another that had not synced all of it: the fids of
+/// what this copy has go on working, the others are dropped.
+#[test]
+fn adopted_session_keeps_the_fids_of_what_exists() {
+    let mut c = Client::new();
+    c.create(0, 1, b"kept", b"synced"); // open
+    c.walk(0, 2, &[]).ok(TWALK); // the root, walked
+    // What the new holder reads back: the workspace as it was synced then.
+    let mut store = MemoryBlobStore::default();
+    let mut sink = ChunkSink::new(&mut store, 65536);
+    block_on(c.ws.dump(&mut sink)).unwrap();
+    let m = block_on(sink.finish()).unwrap();
+    c.create(0, 3, b"late", b"not synced"); // open, not in that copy
+    let session = c.srv.save_session();
+
+    let mut src = ChunkSource::new(&mut store, m);
+    let mut srv = P9Server::load_session(&session, 65536).unwrap();
+    let pins = srv.pinned();
+    let ws = block_on(Workspace::restore(
+        MemoryContent::default(),
+        Default::default(),
+        WorkspaceOptions::default(),
+        &mut src,
+        &[],
+    ))
+    .unwrap();
+    let mut r = Client {
+        srv: P9Server::new(65536),
+        ws,
+        tag: 100,
+    };
+    assert_eq!(pins.len(), 2);
+    assert_eq!(srv.adopt(&mut r.ws), 1, "the fid of late");
+    r.srv = srv;
+    assert_eq!(r.read(1, 0, 100), b"synced");
+    let late = r.call(TREAD, &body![u32b(3), u64b(0), u32b(100)]);
+    assert_eq!(late.err(), 9, "late's fid is gone (EBADF)");
+    // kept is pinned again: unlinked, it stays readable until its fid is clunked.
+    r.call(TUNLINKAT, &body![u32b(0), s(b"kept"), u32b(0)])
+        .ok(TUNLINKAT);
+    assert_eq!(r.read(1, 0, 100), b"synced");
+}
