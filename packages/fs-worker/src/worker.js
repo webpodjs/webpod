@@ -38,17 +38,22 @@ const broadcasts = [];
 const post = (m, transfer = []) => self.postMessage(m, transfer);
 const log = (level, text) => post({ type: "log", level, text });
 
+/** The page's constrainedDevice() (init.constrained): a Worker cannot tell an iPad (no maxTouchPoints). */
+let constrainedHint;
+
 /**
  * New files' bytes held in memory while their OPFS objects are created (64 MiB by default): less
  * on phones, tablets and devices with at most 4 GB (the SDK's constrainedDevice), where it adds to
- * the inline budget in a tight WebContent memory.
+ * the inline budget in a tight WebContent memory. In WebKit, fewer objects are created in parallel:
+ * Safari refuses createSyncAccessHandle ("I/O error") under npm's load with 16.
  */
 function limitBuffered(ws) {
   const nav = self.navigator ?? {};
   const ua = nav.userAgent ?? "";
-  const constrained = (typeof nav.deviceMemory === "number" && nav.deviceMemory <= 4) || nav.userAgentData?.mobile === true ||
-    /iPhone|iPad|iPod|Android|Mobile/.test(ua) || (/Macintosh/.test(ua) && (nav.maxTouchPoints ?? 0) > 1);
+  const constrained = constrainedHint ?? ((typeof nav.deviceMemory === "number" && nav.deviceMemory <= 4) || nav.userAgentData?.mobile === true ||
+    /iPhone|iPad|iPod|Android|Mobile/.test(ua));
   if (constrained) ws?.setBufferedMax?.(32 << 20);
+  if (/AppleWebKit/.test(ua) && !/Chrome\/|Chromium\//.test(ua)) ws?.setCreatingMax?.(4);
 }
 
 /** Moves batches from the engine's request ring through `handle` into its reply ring. */
@@ -164,6 +169,7 @@ function clearOf(paths, read) {
 }
 
 async function onInit(m) {
+  if (typeof m.constrained === "boolean") constrainedHint = m.constrained;
   // The packed image (webpod-build writes <image>.wpz) is read instead of the blob when present.
   const packedUrl = m.packedUrl === false ? null : (m.packedUrl ?? `${m.imageUrl}.wpz`);
   volumes = await BlockVolumes.open(m.podId, m.imageUrl, m.manifestUrl ?? "", m.dataSize, m.dataBackend ?? "auto", m.onConflict ?? "fail", packedUrl);

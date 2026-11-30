@@ -80,13 +80,19 @@ pub struct OpfsContent {
     bg: Rc<RefCell<Background>>,
 }
 
-/// Objects created in the background in parallel at most.
-const CREATING_MAX: usize = 16;
+/// Objects created in the background in parallel at most (the FS Worker lowers it in WebKit,
+/// [`OpfsContent::set_creating_max`]).
+pub const CREATING_MAX: usize = 16;
 /// Bytes held for objects not created yet; beyond it, writes wait for creations. The FS Worker
 /// lowers it on constrained devices ([`OpfsContent::set_buffered_max`]).
 pub const BUFFERED_MAX: usize = 64 << 20;
 /// Evicted handles closed per task.
 const CLOSE_BATCH: usize = 8;
+/// Evicted handles left for the closer at most; older ones are closed at once. Safari fails
+/// `createSyncAccessHandle` with "I/O error" when npm left a few hundred waiting.
+const CLOSING_MAX: usize = 16;
+/// Waits before the retries of a failed `getFileHandle` / `createSyncAccessHandle` (ms).
+const OPEN_RETRIES: [u32; 3] = [20, 100, 500];
 
 /// A content object being created: its bytes so far (from offset 0), held until its handle is
 /// open.
@@ -107,6 +113,7 @@ struct Background {
     buffered: usize,
     buffered_max: usize,
     buffered_peak: usize,
+    creating_max: usize,
     /// Handles in the store's LRU (kept here for the creations' bound on open handles).
     open_len: usize,
     /// Handles of objects created in the background, not yet taken into the LRU.
@@ -132,6 +139,8 @@ pub struct Failures {
     /// `getFileHandle` / `createSyncAccessHandle` failures and the last one's error.
     pub open: u32,
     pub open_last: String,
+    /// Opens that failed, then succeeded when retried.
+    pub open_retried: u32,
 }
 
 /// The DOMException name of an OPFS error (`js_err` formats it as "<name>: <message>").
@@ -149,6 +158,7 @@ impl Default for Background {
             buffered: 0,
             buffered_max: BUFFERED_MAX,
             buffered_peak: 0,
+            creating_max: CREATING_MAX,
             open_len: 0,
             created: Vec::new(),
             closing: VecDeque::new(),
@@ -205,13 +215,46 @@ async fn remove_entry(dir: &FileSystemDirectoryHandle, ino: Ino) -> Result<()> {
     }
 }
 
+/// [`open_sync`], retried after [`OPEN_RETRIES`] when it fails: WebKit refuses
+/// `createSyncAccessHandle` now and then under load ("I/O error") and grants it a moment
+/// later. Failures are counted in `bg`'s stats.
+async fn open_retrying(
+    dir: &FileSystemDirectoryHandle,
+    name: &str,
+    create: bool,
+    bg: &Rc<RefCell<Background>>,
+) -> Result<Option<FileSystemSyncAccessHandle>> {
+    let mut waits = OPEN_RETRIES.iter();
+    loop {
+        match open_sync(dir, name, create).await {
+            Ok(h) => {
+                if waits.len() < OPEN_RETRIES.len() {
+                    bg.borrow_mut().failures.open_retried += 1;
+                }
+                return Ok(h);
+            }
+            Err(e) => {
+                {
+                    let f = &mut bg.borrow_mut().failures;
+                    f.open += 1;
+                    f.open_last = error_name(&e);
+                }
+                match waits.next() {
+                    Some(&ms) => sleep_ms(ms).await,
+                    None => return Err(e),
+                }
+            }
+        }
+    }
+}
+
 impl Background {
     /// Starts queued creations up to [`CREATING_MAX`].
     fn pump(this: &Rc<RefCell<Self>>, dir: &FileSystemDirectoryHandle) {
         loop {
             let ino = {
                 let mut b = this.borrow_mut();
-                if b.running >= CREATING_MAX {
+                if b.running >= b.creating_max {
                     return;
                 }
                 let Some(ino) = b.queue.pop_front() else {
@@ -225,7 +268,7 @@ impl Background {
             };
             let (bg, dir2) = (this.clone(), dir.clone());
             spawn_local(async move {
-                let res = open_sync(&dir2, &ino.to_string(), true).await;
+                let res = open_retrying(&dir2, &ino.to_string(), true, &bg).await;
                 let mut b = bg.borrow_mut();
                 b.running -= 1;
                 let Some(mut c) = b.creating.remove(&ino) else {
@@ -279,8 +322,6 @@ impl Background {
                         b.created.push((ino, h));
                     }
                     Err(e) => {
-                        b.failures.open += 1;
-                        b.failures.open_last = error_name(&e);
                         c.error = Some(e.to_string());
                         c.started = false;
                         b.creating.insert(ino, c);
@@ -294,6 +335,7 @@ impl Background {
                     b.closing.push_back(old);
                     evict = true;
                 }
+                b.trim_closing();
                 drop(b);
                 if evict {
                     Self::schedule_close(&bg);
@@ -303,6 +345,15 @@ impl Background {
                 }
                 Self::pump(&bg, &dir2);
             });
+        }
+    }
+
+    /// Closes the oldest evicted handles at once beyond [`CLOSING_MAX`].
+    fn trim_closing(&mut self) {
+        while self.closing.len() > CLOSING_MAX {
+            let (_, h) = self.closing.pop_front().expect("non-empty");
+            let _ = h.flush();
+            h.close();
         }
     }
 
@@ -365,6 +416,11 @@ impl OpfsContent {
         self.bg.borrow_mut().buffered_max = bytes;
     }
 
+    /// Objects created in the background in parallel ([`CREATING_MAX`] by default, at least 1).
+    pub fn set_creating_max(&mut self, n: usize) {
+        self.bg.borrow_mut().creating_max = n.max(1);
+    }
+
     pub fn stats(&self) -> ContentStats {
         let b = self.bg.borrow();
         ContentStats {
@@ -393,6 +449,7 @@ impl OpfsContent {
                 b.closing.push_back(old);
                 evicted = true;
             }
+            b.trim_closing();
             b.open_len = self.open.len();
         }
         if evicted {
@@ -422,15 +479,9 @@ impl OpfsContent {
         };
         let h = match taken {
             Some(h) => h,
-            None => match open_sync(&self.dir, &ino.to_string(), create).await {
-                Ok(Some(h)) => h,
-                Ok(None) => return Ok(None),
-                Err(e) => {
-                    let f = &mut self.bg.borrow_mut().failures;
-                    f.open += 1;
-                    f.open_last = error_name(&e);
-                    return Err(e);
-                }
+            None => match open_retrying(&self.dir, &ino.to_string(), create, &self.bg).await? {
+                Some(h) => h,
+                None => return Ok(None),
             },
         };
         self.push_open(ino, h);
@@ -797,6 +848,13 @@ impl AnyContent {
     pub fn set_buffered_max(&mut self, bytes: usize) {
         if let AnyContent::Opfs(c) = self {
             c.set_buffered_max(bytes);
+        }
+    }
+
+    /// See [`OpfsContent::set_creating_max`].
+    pub fn set_creating_max(&mut self, n: usize) {
+        if let AnyContent::Opfs(c) = self {
+            c.set_creating_max(n);
         }
     }
 

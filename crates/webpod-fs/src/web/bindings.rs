@@ -373,9 +373,18 @@ impl WorkspaceFs {
         }
     }
 
+    /// OPFS objects created in the background in parallel (default 16; the FS Worker uses fewer
+    /// in WebKit).
+    #[wasm_bindgen(js_name = setCreatingMax)]
+    pub fn set_creating_max(&self, n: f64) {
+        if let Some(ws) = self.inner.ws.borrow_mut().as_mut() {
+            ws.content_mut().set_creating_max(n as usize);
+        }
+    }
+
     /// The content store's background work: `{buffered, bufferedPeak, bufferedMax, creating,
     /// created, closing, failures: {remove, removeLast, removeLastHandles, removeRetried, open,
-    /// openLast}}` (failed OPFS calls: the last one's DOMException name; for a removal, the handles
+    /// openLast, openRetried}}` (failed OPFS calls: the last one's DOMException name; for a removal, the handles
     /// this store had on the file before closing them), or `undefined` while a request holds the
     /// workspace.
     #[wasm_bindgen(js_name = contentStats)]
@@ -409,6 +418,7 @@ impl WorkspaceFs {
             ("removeRetried", JsValue::from(fl.remove_retried)),
             ("open", JsValue::from(fl.open)),
             ("openLast", JsValue::from_str(&fl.open_last)),
+            ("openRetried", JsValue::from(fl.open_retried)),
         ] {
             let _ = Reflect::set(&f, &k.into(), &v);
         }
