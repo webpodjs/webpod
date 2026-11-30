@@ -40,12 +40,19 @@ export function PodTerminal({ command = "sh", args = [], cwd, env, options, onEx
     const enc = new TextEncoder();
     const input = term.onData((d) => void stdin.write(enc.encode(d)).catch(() => {}));
     const resize = term.onResize(({ cols, rows }) => void proc.resize({ cols, rows }).catch(() => {}));
+    // Fitted in the next frame: resizing the terminal inside the observer's callback changes the
+    // layout it observes (WebKit then reports "ResizeObserver loop completed with undelivered
+    // notifications" as a page error).
+    let frame = 0;
     const observer = new ResizeObserver(() => {
-      try {
-        fit.fit();
-      } catch {
-        // detached
-      }
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        try {
+          fit.fit();
+        } catch {
+          // detached
+        }
+      });
     });
     observer.observe(host.current);
     let done = false;
@@ -72,6 +79,7 @@ export function PodTerminal({ command = "sh", args = [], cwd, env, options, onEx
     );
     return () => {
       observer.disconnect();
+      cancelAnimationFrame(frame);
       input.dispose();
       resize.dispose();
       if (!done) void proc.kill("SIGHUP").catch(() => {});
