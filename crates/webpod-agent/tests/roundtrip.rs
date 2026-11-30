@@ -37,9 +37,24 @@ impl Host {
     }
 
     fn start_with(env: &[(&str, &str)]) -> Self {
-        let mut agent = Command::new(env!("CARGO_BIN_EXE_webpod-agent"))
-            .arg("--stdio")
-            .envs(env.iter().copied())
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_webpod-agent"));
+        cmd.arg("--stdio").envs(env.iter().copied());
+        Self::start_cmd(cmd)
+    }
+
+    /// The agent as pod-init starts it: in a `&` subshell, so with SIGINT and SIGQUIT ignored.
+    fn start_ignoring_int() -> Self {
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "trap '' INT QUIT; exec \"$0\" --stdio",
+            env!("CARGO_BIN_EXE_webpod-agent"),
+        ]);
+        Self::start_cmd(cmd)
+    }
+
+    fn start_cmd(mut cmd: Command) -> Self {
+        let mut agent = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -224,6 +239,15 @@ fn signal_terminates() {
     host.send(HostMsg::Signal { id, signal: 15 });
     host.collect(id, &mut run);
     assert_eq!(run.status, Some(ExitStatus::Signal(15)));
+}
+
+#[test]
+fn children_get_default_signal_dispositions() {
+    let mut host = Host::start_ignoring_int();
+    let r = host.run("sh", &["-c", "grep SigIgn /proc/self/status"], |_| {});
+    assert_eq!(text(&r.stdout), "SigIgn:\t0000000000000000\n");
+    let r = host.run("sh", &["-c", "kill -s INT $$"], |_| {});
+    assert_eq!(r.status, Some(ExitStatus::Signal(2)));
 }
 
 #[test]

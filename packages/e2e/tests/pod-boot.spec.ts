@@ -29,6 +29,11 @@ test('full Pod.boot: image root, data disk persistence, agent in the pod root', 
   expect(first.osRelease).toContain('Alpine Linux');
   expect(first.df).toMatch(/^overlay\s/m);
   expect(first.wrote).toBe('survives reboot');
+  // What the agent starts takes SIGINT and SIGQUIT (^C in a terminal, kill("SIGINT")).
+  console.log(browserName, 'signals', JSON.stringify(first.signals));
+  expect(first.signals.sigIgn).toBe('SigIgn:\t0000000000000000');
+  expect(first.signals.ctrlC.exit).toEqual({ code: null, signal: 'SIGINT' });
+  expect(first.signals.killInt.exit).toEqual({ code: null, signal: 'SIGINT' });
   await page.goto(`/pod-boot/index.html?pod=${pod}&phase=2`);
   const second = await page.evaluate(() => (window as unknown as { __podBoot: Promise<Record<string, any>> }).__podBoot);
   console.log(browserName, 'phase 2', JSON.stringify(second.timings));

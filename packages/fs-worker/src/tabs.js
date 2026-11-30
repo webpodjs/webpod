@@ -230,6 +230,7 @@ export class WorkspaceClient {
   }
 
   p9 = (msg) => this.#call("p9", [msg]);
+  p9Fast = this.p9;
   p9Reset = () => this.#call("p9Reset", []);
   readFile = (path) => this.#call("readFile", [path]);
   readAt = (path, offset, len) => this.#call("readAt", [path, offset, len]);

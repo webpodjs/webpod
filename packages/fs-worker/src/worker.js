@@ -38,6 +38,24 @@ const broadcasts = [];
 const post = (m, transfer = []) => self.postMessage(m, transfer);
 const log = (level, text) => post({ type: "log", level, text });
 
+/** The page's constrainedDevice() (init.constrained): a Worker cannot tell an iPad (no maxTouchPoints). */
+let constrainedHint;
+
+/**
+ * New files' bytes held in memory while their OPFS objects are created (64 MiB by default): less
+ * on phones, tablets and devices with at most 4 GB (the SDK's constrainedDevice), where it adds to
+ * the inline budget in a tight WebContent memory. In WebKit, fewer objects are created in parallel:
+ * Safari refuses createSyncAccessHandle ("I/O error") under npm's load with 16.
+ */
+function limitBuffered(ws) {
+  const nav = self.navigator ?? {};
+  const ua = nav.userAgent ?? "";
+  const constrained = constrainedHint ?? ((typeof nav.deviceMemory === "number" && nav.deviceMemory <= 4) || nav.userAgentData?.mobile === true ||
+    /iPhone|iPad|iPod|Android|Mobile/.test(ua));
+  if (constrained) ws?.setBufferedMax?.(32 << 20);
+  if (/AppleWebKit/.test(ua) && !/Chrome\/|Chromium\//.test(ua)) ws?.setCreatingMax?.(4);
+}
+
 /** Moves batches from the engine's request ring through `handle` into its reply ring. */
 async function pump(name, memory, fromEngine, toEngine, handle) {
   const rx = new RingConsumer(memory, fromEngine);
@@ -114,6 +132,7 @@ async function joinTabs(podId, args) {
     // The holder went meanwhile: this tab holds it now.
     client.detach();
     workspace = await takeover;
+    limitBuffered(workspace);
     startHost(podId, channel);
     return workspace;
   }
@@ -150,6 +169,7 @@ function clearOf(paths, read) {
 }
 
 async function onInit(m) {
+  if (typeof m.constrained === "boolean") constrainedHint = m.constrained;
   // The packed image (webpod-build writes <image>.wpz) is read instead of the blob when present.
   const packedUrl = m.packedUrl === false ? null : (m.packedUrl ?? `${m.imageUrl}.wpz`);
   volumes = await BlockVolumes.open(m.podId, m.imageUrl, m.manifestUrl ?? "", m.dataSize, m.dataBackend ?? "auto", m.onConflict ?? "fail", packedUrl);
@@ -166,6 +186,7 @@ async function onInit(m) {
     const mountPoint = (w.mountPoint ?? "/workspace").replace(/\/+$/, "") || "/";
     const args = [m.podId, mountPoint, w.uid ?? 0, w.gid ?? 0, msize];
     workspace = await WorkspaceFs.open(...args);
+    limitBuffered(workspace);
     if (workspace.ephemeral === "") startHost(m.podId, new BroadcastChannel(`webpod:ws:${m.podId}`));
     else if (workspace.ephemeral === "locked" && w.shareTabs !== false) {
       // Another tab of the pod holds it: shared with that one rather than in memory here.
@@ -320,7 +341,8 @@ function onAttach(m) {
     if (!workspace) throw new Error("attach webpod-ws: workspace disabled in init");
     pumps.push(pump(id, m.memory, m.fromEngine, m.toEngine, async (batch) => {
       guestMounted = true;
-      const replies = await Promise.all(batch.map((msg) => workspace.p9(msg)));
+      // p9Fast answers most requests synchronously; the others (OPFS calls that wait) as promises.
+      const replies = await Promise.all(batch.map((msg) => workspace.p9Fast(msg)));
       if (replays.busy) flushEvents(); // a replay may just have finished
       return replies;
     }));
@@ -367,7 +389,7 @@ self.onmessage = async ({ data: m }) => {
         broadcasts.push(serveWorkspace(current, m.port, { settle, clear: clearOf, pending: (p) => replays.pendingType(p), hidden: isHidden, replayed: (seq) => replays.replayed(seq) }));
         return;
       case "stats":
-        return post({ type: "stats", root: await volumes?.rootStats() });
+        return post({ type: "stats", root: await volumes?.rootStats(), workspace: workspace?.contentStats?.() });
       case "snapshot":
         return post({ type: "snapshot", info: await takeSnapshot(m.name, m.meta) });
       case "restore":

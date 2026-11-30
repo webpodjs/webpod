@@ -9,6 +9,11 @@ use crate::error::Result;
 /// `offset` (fewer than requested past its end; the caller zero-fills up to the file size).
 #[allow(async_fn_in_trait)]
 pub trait ContentStore {
+    /// `ino` has no object yet and is about to get one (its first write follows): a store may
+    /// create it ahead of that write, or in the background.
+    async fn create(&mut self, _ino: Ino) -> Result<()> {
+        Ok(())
+    }
     async fn read(&mut self, ino: Ino, offset: u64, buf: &mut [u8]) -> Result<usize>;
     async fn write(&mut self, ino: Ino, offset: u64, data: &[u8]) -> Result<()>;
     async fn truncate(&mut self, ino: Ino, size: u64) -> Result<()>;

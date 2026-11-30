@@ -181,6 +181,19 @@ pub fn poll_readable(fd: libc::c_int, timeout_ms: i32) -> io::Result<bool> {
     }
 }
 
+/// For `pre_exec`: SIGINT and SIGQUIT back to their default action. pod-init starts the agent in a `&`
+/// subshell, where a non-interactive sh ignores both, and exec keeps ignored signals ignored: without
+/// this every process the agent spawns would ignore SIGINT (Ctrl-C, `kill -INT`, a host's kill("SIGINT")).
+pub fn default_signals() -> io::Result<()> {
+    for sig in [libc::SIGINT, libc::SIGQUIT] {
+        // SAFETY: signal(2) is async-signal-safe.
+        if unsafe { libc::signal(sig, libc::SIG_DFL) } == libc::SIG_ERR {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 /// For `pre_exec`: switch to `uid`/`gid` with `groups` as supplementary groups (agent runs as root).
 pub fn drop_privileges(uid: u32, gid: u32, groups: &[u32]) -> io::Result<()> {
     // SAFETY: async-signal-safe syscalls between fork and exec; `groups` outlives the call.

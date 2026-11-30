@@ -8,10 +8,11 @@
 //! whose changes are recorded as `"page:<id>"` and `"guest:<id>"` (docs/design/workspace-fs.md
 //! §4).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::Future;
 use std::rc::Rc;
+use std::task::{Context, Poll, Waker};
 
 use sha2::Digest;
 
@@ -64,10 +65,11 @@ struct Inner {
 }
 
 /// Releases the ticket when dropped, also on error paths.
-struct Ticket(Function);
+struct Ticket(Function, Rc<Cell<usize>>);
 
 impl Drop for Ticket {
     fn drop(&mut self) {
+        self.1.set(self.1.get() - 1);
         let _ = self.0.call0(&JsValue::NULL);
     }
 }
@@ -360,6 +362,93 @@ impl WorkspaceFs {
                 })
                 .await
         })
+    }
+
+    /// Bytes of new files held in memory while their OPFS objects are created, before writes wait
+    /// (default 64 MiB; the FS Worker uses less on constrained devices).
+    #[wasm_bindgen(js_name = setBufferedMax)]
+    pub fn set_buffered_max(&self, bytes: f64) {
+        if let Some(ws) = self.inner.ws.borrow_mut().as_mut() {
+            ws.content_mut().set_buffered_max(bytes as usize);
+        }
+    }
+
+    /// OPFS objects created in the background in parallel (default 16; the FS Worker uses fewer
+    /// in WebKit).
+    #[wasm_bindgen(js_name = setCreatingMax)]
+    pub fn set_creating_max(&self, n: f64) {
+        if let Some(ws) = self.inner.ws.borrow_mut().as_mut() {
+            ws.content_mut().set_creating_max(n as usize);
+        }
+    }
+
+    /// The content store's background work: `{buffered, bufferedPeak, bufferedMax, creating,
+    /// created, closing, failures: {remove, removeLast, removeLastHandles, removeRetried, open,
+    /// openLast, openRetried}}` (failed OPFS calls: the last one's DOMException name; for a removal, the handles
+    /// this store had on the file before closing them), or `undefined` while a request holds the
+    /// workspace.
+    #[wasm_bindgen(js_name = contentStats)]
+    pub fn content_stats(&self) -> JsValue {
+        let Some(s) = self
+            .inner
+            .ws
+            .borrow()
+            .as_ref()
+            .map(|ws| ws.content().stats())
+        else {
+            return JsValue::UNDEFINED;
+        };
+        let o = Object::new();
+        for (k, v) in [
+            ("buffered", s.buffered),
+            ("bufferedPeak", s.buffered_peak),
+            ("bufferedMax", s.buffered_max),
+            ("creating", s.creating),
+            ("created", s.created),
+            ("closing", s.closing),
+        ] {
+            let _ = Reflect::set(&o, &k.into(), &JsValue::from(v as f64));
+        }
+        let f = Object::new();
+        let fl = &s.failures;
+        for (k, v) in [
+            ("remove", JsValue::from(fl.remove)),
+            ("removeLast", JsValue::from_str(&fl.remove_last)),
+            ("removeLastHandles", JsValue::from(fl.remove_last_handles)),
+            ("removeRetried", JsValue::from(fl.remove_retried)),
+            ("open", JsValue::from(fl.open)),
+            ("openLast", JsValue::from_str(&fl.open_last)),
+            ("openRetried", JsValue::from(fl.open_retried)),
+        ] {
+            let _ = Reflect::set(&f, &k.into(), &v);
+        }
+        let _ = Reflect::set(&o, &"failures".into(), &f);
+        o.into()
+    }
+
+    /// [`WorkspaceFs::p9`] without a promise when it can: the reply itself if the request
+    /// completed synchronously (the workspace was idle and the request needed no OPFS call that
+    /// waits, which is most of them), else a promise of it. Requests stay in arrival order with
+    /// those of `p9` and the path methods.
+    #[wasm_bindgen(js_name = p9Fast)]
+    pub fn p9_fast(&self, msg: Vec<u8>) -> JsValue {
+        let inner = self.inner.clone();
+        let (origin, session) = (self.guest(), self.session());
+        let mut fut = Box::pin(async move {
+            inner
+                .run(origin, &session, |mut ws, mut p9| async move {
+                    let r = p9.handle(&mut ws, &msg).await;
+                    (ws, p9, Ok(r.map_or(JsValue::UNDEFINED, bytes)))
+                })
+                .await
+        });
+        let mut cx = Context::from_waker(Waker::noop());
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(Ok(v)) => v,
+            Poll::Ready(Err(e)) => Promise::reject(&e).into(),
+            // Polled again by the promise's executor, whose waker replaces the no-op one.
+            Poll::Pending => future_to_promise(fut).into(),
+        }
     }
 
     /// Ends the 9P session (guest reboot or disconnect): drops all fids. For another tab's view,
@@ -659,6 +748,10 @@ impl WorkspaceFs {
 #[derive(Default)]
 struct Fifo {
     tail: RefCell<Option<Promise>>,
+    /// Tickets taken and not released: with none, the previous one is released already and a
+    /// new ticket is granted at once (no microtask), which lets [`WorkspaceFs::p9_fast`] answer
+    /// synchronously.
+    held: Rc<Cell<usize>>,
 }
 
 impl Fifo {
@@ -666,10 +759,18 @@ impl Fifo {
         let mut release = None;
         let mine = Promise::new(&mut |res, _| release = Some(res));
         let prev = self.tail.replace(Some(mine));
-        if let Some(prev) = prev {
-            let _ = JsFuture::from(prev).await;
+        let held = self.held.get();
+        self.held.set(held + 1);
+        let t = Ticket(
+            release.expect("executor runs synchronously"),
+            self.held.clone(),
+        );
+        if held > 0 {
+            if let Some(prev) = prev {
+                let _ = JsFuture::from(prev).await;
+            }
         }
-        Ticket(release.expect("executor runs synchronously"))
+        t
     }
 }
 

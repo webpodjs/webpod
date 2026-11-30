@@ -6,6 +6,31 @@ every commit.
 
 ## Unreleased
 
+### Changed
+
+- **`/workspace` is faster for the guest**: the FS Worker creates new
+  files' OPFS objects in the background (their bytes held in memory meanwhile, up to 64 MiB, 32
+  MiB on phones and tablets), keeps files up to 16 KiB inline in its metadata (was 4 KiB) and
+  answers most 9P requests without a promise: 3.7 µs a message instead of 37. `npm install` of
+  154 packages on `/workspace`: 6.40 → 4.78 s with an empty cache, 5.45 → 3.59 s with a
+  warm one (Chromium); Safari 27.2 warm 1.7–2.8 → 1.3 s. Durability is unchanged: `fsync`,
+  `pod.fs.sync()` and durable writes wait for the objects.
+
+### Fixed
+
+- **Safari: removing a file on `/workspace` no longer fails with EIO**: WebKit sometimes
+  refuses to remove a file whose sync access handle was just closed; the removal is now retried
+  in the background (an object still left is collected on the next open), and opens it refuses
+  under load are retried too.
+
+## v0.1.2 (2026-11-30)
+
+A fix release: tools that need Wasm SIMD in the guest run (vite 8, vitest 5, today's
+create-vite template), Ctrl-C stops commands in a terminal again, Safari and iOS no longer keep
+memory for every `pod.fetch()`, and a first boot with `/workspace` is about 0.4 s faster. The guest
+CPU model changed (x86-64-v2), so memory snapshots taken with v0.1.1 do not resume; the engine is
+the build the release gate tested (wasm `b973e60f…`) and the images' boot snapshots are made for it.
+
 ### Fixed
 
 - **Wasm SIMD in the guest: vite 8, vitest 5 and other tools that need it run.** The guest CPU
@@ -15,6 +40,12 @@ every commit.
   10 % on node workloads); the first `node` after a boot may take about 0.3-0.5 s longer (0.8 s
   after a cold boot). Memory snapshots record the model (binding key `cpu`): boot snapshots have to
   be made again with this engine.
+- **Ctrl-C and `kill("SIGINT")` stop commands again** (since v0.1.0; poppy): every process
+  the agent started ignored SIGINT and SIGQUIT, inherited from the background subshell the
+  guest's init starts the agent in, so ^C in a terminal did not stop `sleep`, `tail -f`, shell
+  loops or python scripts (node resets them itself: npm and vite stopped). The agent now gives
+  every process it starts the default action. Needs the engine of this release (its initramfs
+  has the agent).
 - **A first boot with `/workspace` is about 0.4 s faster again**: the agent
   binds a shared folder's local paths itself (Mount with fstype `bind`, agents with
   `mount-bind`) instead of a busybox script whose commands are slow in a guest whose JIT is still
@@ -29,6 +60,20 @@ every commit.
   content process flat after the first minute (was +13 to 25 MB a minute); iOS 26 Simulator,
   14 min (about 50,000 requests): 285 to 324 MB (was +23 to 35 MB a minute); Linux WebKit: 2 of
   1272 (was all of them).
+
+### Known issues
+
+- **The engine's JIT options from the SDK have no effect** (since v0.1.0; lotus): `Pod.boot()`
+  prepares the engine ahead, and the engine reads `jitThreshold`, `jitMaxModules` and `tbRegions`
+  when its runtime starts, before the boot message sets them. Engines therefore run with their
+  built-in values (a TB is compiled after 1500 runs, up to 15000 modules, 16 TBs per region), not
+  the 4000 (and 5000 modules in Firefox) that v0.1.0's notes and the engine's README give; every
+  published measurement was taken that way. A later release applies them.
+- **Safari and iOS: long builds in the guest take a lot of memory** (as in v0.1.1; otter): WebKit's
+  content process grows much faster with the engine's compiled code than other browsers'. Linux
+  WebKit, `npm ci` in a 1 GiB node pod: 3.4 to 7.6 GB in 4.5 min, then the process ended (Chromium:
+  1.6 to 3.4 GB, done in 392 s). On a real iPhone such a build may be ended by the system. WebKit
+  gets no lower limit on compiled modules than the engine's 15000; one is being measured with.
 
 ## v0.1.1 (2026-11-30)
 

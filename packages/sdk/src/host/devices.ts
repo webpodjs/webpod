@@ -1,6 +1,7 @@
 import type { NetPortSink } from "../net/protocol.js";
 import { type NetworkOptions, workerNetworkConfig } from "../net/options.js";
 import { WebPodError } from "../errors.js";
+import { constrainedDevice } from "../features.js";
 import { hiddenNote, visibleDeadline, visibleTimeout } from "../timers.js";
 import type { BlockAttachment, DeviceRings, NetAttachment, ShareAttachment } from "./controller.js";
 
@@ -349,7 +350,8 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
   const worker = new DeviceWorker(url, options);
   let reply: Awaited<ReturnType<DeviceWorker["request"]>>;
   try {
-    reply = await worker.request({ type: "init", ...init }, (m) => m.type === "volumes");
+    // constrained: the page's view (a Worker cannot tell an iPad from a Mac), for its memory budgets.
+    reply = await worker.request({ type: "init", constrained: constrainedDevice(), ...init }, (m) => m.type === "volumes");
   } catch (e) {
     await worker.stop(0);
     throw e;

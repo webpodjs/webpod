@@ -35,7 +35,7 @@ fi
 # shellcheck disable=SC2086
 docker buildx build $(cache webpod-guest) $ca_ctx --build-context "agent=$out/agent" --output "type=local,dest=$out/guest" "$here/guest"
 # shellcheck disable=SC2086
-docker buildx build $(cache webpod-engine) $ca_ctx --build-arg "ENGINE_COROUTINES=${ENGINE_COROUTINES:-threads}" \
+docker buildx build $(cache webpod-engine) $ca_ctx ${EXTRA_LDFLAGS:+--build-arg "EXTRA_LDFLAGS=$EXTRA_LDFLAGS"} --build-arg "ENGINE_COROUTINES=${ENGINE_COROUTINES:-threads}" \
   ${TB_REGIONS:+--build-arg TB_REGIONS=$TB_REGIONS} --build-context "guest=$out/guest" --output "type=local,dest=$out" "$here"
 # Bind the manifest to this build: snapshots record these and refuse to restore elsewhere.
 commit=$(git -C "$repo" rev-parse HEAD 2>/dev/null || echo unknown)
