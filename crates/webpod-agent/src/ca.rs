@@ -8,8 +8,17 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
+use crate::certhash;
+
 /// Where the Pod CA alone is written (NODE_EXTRA_CA_CERTS wants only the extra certs).
 pub const POD_CA_FILE: &str = "/etc/webpod/pod-ca.pem";
+/// The system bundle split into OpenSSL hash-named files (`<subject hash>.<n>`), Pod CA
+/// included: with `SSL_CERT_FILE` naming only the Pod CA and `SSL_CERT_DIR` this directory,
+/// OpenSSL clients (wget's ssl_client, Python's ssl, ...) load one certificate at start-up and look
+/// up others on demand, instead of parsing the whole bundle each time (about 1.7 s under TCG).
+const HASH_DIR: &str = "/etc/webpod/certs";
+/// In [`HASH_DIR`]: the fingerprint of the bundle it was made from.
+const HASH_SOURCE: &str = ".source";
 const PROFILE_FILE: &str = "/etc/profile.d/webpod-ca.sh";
 const ANCHOR_NAME: &str = "webpod-pod-ca";
 
@@ -36,6 +45,8 @@ pub struct Report {
     /// The CA needs the slow tools (update-ca-certificates, update-ca-trust, keytool); run
     /// [`settle`] next.
     pub needs_settle: bool,
+    /// The bundle changed since [`HASH_DIR`] was made: run [`index`] (after [`settle`]).
+    pub needs_index: bool,
 }
 
 /// Marks that [`settle`] completed for the CA it contains, so later boots skip it.
@@ -128,6 +139,7 @@ pub fn install(root: &Path, pem: &str) -> Report {
             bundle: None,
             warnings,
             needs_settle: false,
+            needs_index: false,
         };
     }
     let pem = normalize(pem);
@@ -196,17 +208,11 @@ pub fn install(root: &Path, pem: &str) -> Report {
         }
     }
 
-    let env = ca_env(bundle);
-    let profile: String =
-        std::iter::once("# Written by webpod-agent: trust the Pod CA.\n".to_string())
-            .chain(env.iter().map(|(k, v)| format!("export {k}={v}\n")))
-            .collect();
-    if let Err(e) = write_new(&at(root, PROFILE_FILE), &profile) {
+    // A directory made from this very bundle (an earlier boot with the same CA) is used at once.
+    let indexed = index_is_current(root, bundle);
+    if let Err(e) = set_env(root, ca_env(bundle, indexed)) {
         warn(PROFILE_FILE, &e);
     }
-    let mut base = BASE_ENV.lock().unwrap();
-    base.retain(|(k, _)| !env.iter().any(|(e, _)| e == k));
-    base.extend(env);
 
     let live = root == Path::new("/");
     let settled = fs::read_to_string(at(root, SETTLED_FILE)).is_ok_and(|s| s == pem);
@@ -214,7 +220,86 @@ pub fn install(root: &Path, pem: &str) -> Report {
         bundle: Some(bundle.to_string()),
         warnings,
         needs_settle: live && !settled,
+        needs_index: !indexed,
     }
+}
+
+/// Writes the profile and the environment of spawned processes.
+fn set_env(root: &Path, env: Vec<(String, String)>) -> io::Result<()> {
+    let profile: String =
+        std::iter::once("# Written by webpod-agent: trust the Pod CA.\n".to_string())
+            .chain(env.iter().map(|(k, v)| format!("export {k}={v}\n")))
+            .collect();
+    let written = write_new(&at(root, PROFILE_FILE), &profile);
+    let mut base = BASE_ENV.lock().unwrap();
+    base.retain(|(k, _)| !env.iter().any(|(e, _)| e == k));
+    base.extend(env);
+    written
+}
+
+fn bundle_fingerprint(root: &Path, bundle: &str) -> Option<String> {
+    fs::read_to_string(at(root, bundle))
+        .ok()
+        .map(|b| format!("{:016x} {}\n", fingerprint(&b), b.len()))
+}
+
+fn index_is_current(root: &Path, bundle: &str) -> bool {
+    let source = fs::read_to_string(at(root, HASH_DIR).join(HASH_SOURCE)).ok();
+    source.is_some() && source == bundle_fingerprint(root, bundle)
+}
+
+/// Splits `bundle` into [`HASH_DIR`] and, once it holds the Pod CA, points `SSL_CERT_FILE` at
+/// the Pod CA alone and `SSL_CERT_DIR` at the directory. Run after [`install`] (and after
+/// [`settle`], which may rewrite the bundle), in the background; returns warnings.
+pub fn index(root: &Path, bundle: &str, pem: &str) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let Ok(text) = fs::read_to_string(at(root, bundle)) else {
+        return vec![format!("{bundle}: unreadable, not indexed")];
+    };
+    let pem = normalize(pem);
+    let pod_der = certhash::pem_certificates(&pem).into_iter().next();
+    let pod_hash = pod_der.and_then(|(_, der)| certhash::subject_hash(&der));
+    if pod_hash.is_none() {
+        // Not a certificate we can name (test fixtures): keep the full bundle.
+        return warnings;
+    }
+    let dir = at(root, HASH_DIR);
+    let fresh = dir.with_extension("new");
+    let _ = fs::remove_dir_all(&fresh);
+    let write = || -> io::Result<usize> {
+        fs::create_dir_all(&fresh)?;
+        let mut taken = std::collections::HashMap::<u32, u32>::new();
+        let mut n = 0;
+        for (block, der) in certhash::pem_certificates(&text) {
+            let Some(h) = certhash::subject_hash(&der) else {
+                continue;
+            };
+            let i = taken.entry(h).or_insert(0);
+            fs::write(fresh.join(format!("{h:08x}.{i}")), block)?;
+            *i += 1;
+            n += 1;
+        }
+        fs::write(
+            fresh.join(HASH_SOURCE),
+            bundle_fingerprint(root, bundle).unwrap_or_default(),
+        )?;
+        let _ = fs::remove_dir_all(&dir);
+        fs::rename(&fresh, &dir)?;
+        Ok(n)
+    };
+    match write() {
+        Ok(_) if text.contains(pem.trim()) => {
+            if let Err(e) = set_env(root, ca_env(bundle, true)) {
+                warnings.push(format!("{PROFILE_FILE}: {e}"));
+            }
+        }
+        Ok(_) => warnings.push(format!("{bundle}: the Pod CA is missing, not indexed")),
+        Err(e) => {
+            let _ = fs::remove_dir_all(&fresh);
+            warnings.push(format!("{HASH_DIR}: {e}"));
+        }
+    }
+    warnings
 }
 
 /// Slow path, seconds under emulation: regenerates system stores with the distribution tools and
@@ -260,25 +345,35 @@ pub fn settle(pem: &str) -> Vec<String> {
     warnings
 }
 
-fn ca_env(bundle: &str) -> Vec<(String, String)> {
-    let dir = Path::new(bundle)
-        .parent()
-        .map_or("/etc/ssl/certs".into(), |d| {
-            d.to_string_lossy().into_owned()
-        });
-    let mut env: Vec<(String, String)> = [
-        "SSL_CERT_FILE",
-        "REQUESTS_CA_BUNDLE",
-        "PIP_CERT",
-        "CURL_CA_BUNDLE",
-        "GIT_SSL_CAINFO",
-        "DENO_CERT",
-        "AWS_CA_BUNDLE",
-        "CARGO_HTTP_CAINFO",
-    ]
-    .iter()
-    .map(|k| (k.to_string(), bundle.to_string()))
-    .collect();
+/// With `indexed`, OpenSSL's own variables name the Pod CA alone and [`HASH_DIR`]; tools that
+/// only take a bundle file keep the full one.
+fn ca_env(bundle: &str, indexed: bool) -> Vec<(String, String)> {
+    let dir = if indexed {
+        HASH_DIR.to_string()
+    } else {
+        Path::new(bundle)
+            .parent()
+            .map_or("/etc/ssl/certs".into(), |d| {
+                d.to_string_lossy().into_owned()
+            })
+    };
+    let mut env: Vec<(String, String)> = vec![(
+        "SSL_CERT_FILE".to_string(),
+        if indexed { POD_CA_FILE } else { bundle }.to_string(),
+    )];
+    env.extend(
+        [
+            "REQUESTS_CA_BUNDLE",
+            "PIP_CERT",
+            "CURL_CA_BUNDLE",
+            "GIT_SSL_CAINFO",
+            "DENO_CERT",
+            "AWS_CA_BUNDLE",
+            "CARGO_HTTP_CAINFO",
+        ]
+        .iter()
+        .map(|k| (k.to_string(), bundle.to_string())),
+    );
     env.push(("SSL_CERT_DIR".into(), dir));
     env.push(("NODE_EXTRA_CA_CERTS".into(), POD_CA_FILE.into()));
     env

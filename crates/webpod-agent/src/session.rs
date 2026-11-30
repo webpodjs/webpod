@@ -308,19 +308,21 @@ fn handle(msg: HostMsg, procs: &Procs, watches: &Watches, out: &Out) {
                 let root = std::env::var_os("WEBPOD_AGENT_SYSROOT").unwrap_or_else(|| "/".into());
                 let report = ca::install(Path::new(&root), &pem);
                 drop(pending);
-                let installed = report.bundle.is_some();
                 out.send(GuestMsg::CaInstalled {
                     req,
-                    bundle: report.bundle,
+                    bundle: report.bundle.clone(),
                     warnings: report.warnings,
                 })
                 .ok();
-                if installed {
-                    let warnings = if report.needs_settle {
+                if let Some(bundle) = report.bundle.as_deref() {
+                    let mut warnings = if report.needs_settle {
                         ca::settle(&pem)
                     } else {
                         Vec::new()
                     };
+                    if report.needs_settle || report.needs_index {
+                        warnings.extend(ca::index(Path::new(&root), bundle, &pem));
+                    }
                     out.send(GuestMsg::CaSettled { req, warnings }).ok();
                 }
             });
