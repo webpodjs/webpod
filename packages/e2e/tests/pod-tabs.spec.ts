@@ -63,9 +63,6 @@ test('a pod in two tabs: one /workspace for both pages and both guests, taken ov
   // Its cwd and open file (fids from before the takeover) still work.
   expect(await sh(b, 'p=$(pgrep -x sleep); readlink /proc/$p/cwd; cat /proc/$p/fd/3; ls /proc/$p/cwd')).toBe('/workspace/d\nfrom guest b\nb.txt');
   expect(await read(b, '/workspace/c.txt')).toBe('after\n');
-  // The holder syncs the workspace every second; dispose() does not wait for the FS Worker to
-  // stop (and flush) before it resolves, and the tab closes right after.
-  await b.waitForTimeout(1500);
   await b.evaluate(() => (window as any).__pod.dispose());
   await b.close();
 

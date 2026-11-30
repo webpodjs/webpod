@@ -32,6 +32,9 @@ function fakeWorkspace() {
     async p9Reset() {
       calls.push([client, "p9Reset"]);
     },
+    async sync() {
+      calls.push([client, "sync"]);
+    },
     async p9Session() {
       return new Uint8Array([7, client.length]);
     },
@@ -78,7 +81,8 @@ test("a tab's calls are served by the holder in its own view, errors keep their 
   assert.equal(new TextDecoder().decode(await c.readFile("/workspace/a")), "/workspace/a for b");
   await assert.rejects(c.readFile("/workspace/missing"), (e) => e.code === "ENOENT" && e.errno === 2);
   assert.deepEqual(await c.p9(new Uint8Array([1, 2, 3])), new Uint8Array([1, 2, 3]));
-  assert.deepEqual(h.calls.map((x) => x.slice(0, 2)), [["b", "readFile"], ["b", "readFile"], ["b", "p9"]]);
+  await c.sync(); // a durable write or a flush: the holder syncs
+  assert.deepEqual(h.calls.map((x) => x.slice(0, 2)), [["b", "readFile"], ["b", "readFile"], ["b", "p9"], ["b", "sync"]]);
   assert.equal(c.ephemeral, "shared");
   await assert.rejects(c.snapshot(), (e) => e.code === "EBUSY");
   // The holder waits on the tab's lock to know when it is gone.

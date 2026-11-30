@@ -155,7 +155,11 @@ A second tab of a pod gets an in-memory data disk (the pod lock, docs/storage.md
   - calls in flight to the old holder fail with `EIO`, whether or not they ran (not retried:
     a create could run twice).
 - The tab that is not the holder cannot snapshot or restore the workspace (`EBUSY`): memory
-  snapshots of its pod fail.
+  snapshots of its pod fail. Its durable writes and its flush when the page goes away have the
+  holder sync.
+- Cost: a `BroadcastChannel` delivers every call and answer (each 9P message of a tab's guest) to
+  every FS Worker of the pod, which drop those not addressed to them: fine for a few tabs, but it
+  grows with their number under heavy I/O (`npm install` in a second tab).
 - Security: every same-origin document can join the channel and act as a tab, as it can open the
   OPFS workspace or take its lock directly. The workspace is only as isolated as the origin: serve
   untrusted content (previews of the pod's services, user code pages) from another origin than the

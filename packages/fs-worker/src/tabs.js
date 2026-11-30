@@ -20,8 +20,8 @@ export const HELLO_TIMEOUT_MS = 3000;
 /** A tab's 9P session is sent to it at most this often (the fids it may lose on a takeover). */
 export const SESSION_PUSH_MS = 300;
 
-/** The ops a tab may call on the holder: the PodFs ones and its guest's 9P. */
-const OPS = new Set(["readFile", "readAt", "write", "readdir", "mkdir", "rm", "stat", "rename", "chmod", "symlink", "readlink", "p9", "p9Reset"]);
+/** The ops a tab may call on the holder: the PodFs ones (sync too) and its guest's 9P. */
+const OPS = new Set(["readFile", "readAt", "write", "readdir", "mkdir", "rm", "stat", "rename", "chmod", "symlink", "readlink", "sync", "p9", "p9Reset"]);
 
 const errorOf = (e) => ({ code: e?.code ?? "EIO", errno: e?.errno ?? 5, message: String(e?.message ?? e) });
 
@@ -242,8 +242,8 @@ export class WorkspaceClient {
   chmod = (path, mode) => this.#call("chmod", [path, mode]);
   symlink = (target, path) => this.#call("symlink", [target, path]);
   readlink = (path) => this.#call("readlink", [path]);
-  /** The holder syncs. */
-  sync = async () => {};
+  /** The holder syncs the workspace (a durable write, a flush when the page goes away). */
+  sync = () => this.#call("sync", []);
   #held = () => Promise.reject(toError({ code: "EBUSY", errno: 16, message: "the workspace is held by another tab of this pod" }));
   snapshot = () => this.#held();
   snapshotWithSession = () => this.#held();
