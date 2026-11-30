@@ -19,14 +19,14 @@ separately and prebuilt images. Release candidate: `develop` 0428c79 with the en
   (Python 3.12, pip). EROFS root disks loaded lazily by HTTP Range, verified chunk by chunk, cached
   in OPFS; `webpod-build` turns any OCI image into one (`images/README.md`).
 - **Boot snapshots**: each image ships one for the release's engine, so a pod's first boot resumes
-  it instead of booting Linux (node: 3.4 to 3.7 s to a ready pod in headless Chromium in the release
-  smoke test, about 1 s on iOS Simulators).
+  it instead of booting Linux (`node`: a ready pod in 3.4 to 3.7 s in headless Chromium in the
+  release smoke test; `base`: about 1 s to the agent on iOS Simulators).
 - **Storage**: the data disk and caches in the origin's OPFS (IndexedDB where OPFS does not work),
   stored in chunks so the quota follows what the guest wrote; a shared `/workspace` (9P) the page
   reads and writes directly.
 - **Networking**: guest HTTP(S) through the browser's `fetch()` with TLS interception by a per-pod
   CA the guest trusts, WebSockets, npm and PyPI without a proxy; a CORS proxy and an L4 relay
-  (TCP, UDP) for everything else, self-hosted or on Cloudflare (`edge/cloudflare`); routes and
+  for everything else, self-hosted (TCP and UDP) or on Cloudflare (`edge/cloudflare`, TCP only); routes and
   allow lists; a page LAN between pods; previews of guest servers in an iframe (`pod.net.expose`,
   HMR WebSockets included), `pod.fetch`, `pod.net.connect`.
 - **Dev kit**: `@webpod/vite-plugin` (isolation headers, assets, `bootPod()`, a dev relay token
