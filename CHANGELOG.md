@@ -15,6 +15,12 @@ every commit.
   10 % on node workloads); the first `node` after a boot may take about 0.3-0.5 s longer (0.8 s
   after a cold boot). Memory snapshots record the model (binding key `cpu`): boot snapshots have to
   be made again with this engine.
+- **Ctrl-C and `kill("SIGINT")` stop commands again** (since v0.1.0; poppy): every process
+  the agent started ignored SIGINT and SIGQUIT, inherited from the background subshell the
+  guest's init starts the agent in, so ^C in a terminal did not stop `sleep`, `tail -f`, shell
+  loops or python scripts (node resets them itself: npm and vite stopped). The agent now gives
+  every process it starts the default action. Needs the engine of this release (its initramfs
+  has the agent).
 - **A first boot with `/workspace` is about 0.4 s faster again**: the agent
   binds a shared folder's local paths itself (Mount with fstype `bind`, agents with
   `mount-bind`) instead of a busybox script whose commands are slow in a guest whose JIT is still
