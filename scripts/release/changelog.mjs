@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// Release notes from the commit subjects since the previous release tag (conventional commits:
-// feat, fix, perf; merges and the rest left out). Usage: changelog.mjs <tag> [<previous tag>]
+// Release notes: the tag's section of CHANGELOG.md ("## vX.Y.Z ..."), written for users, when it has
+// one; otherwise the commit subjects since the previous release tag (conventional commits: feat,
+// fix, perf; merges and the rest left out). Usage: changelog.mjs <tag> [<previous tag>]
 import { execFileSync } from "node:child_process";
 
 const git = (...args) => execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
@@ -23,6 +24,20 @@ if (!previous) {
     previous = ""; // first release: everything
   }
 }
+// CHANGELOG.md as of the tag, from "## <tag>" (alone or followed by a space) to the next "## ".
+const section = (() => {
+  let text;
+  try {
+    text = git("show", `${head}:CHANGELOG.md`);
+  } catch {
+    return null;
+  }
+  const lines = text.split("\n");
+  const start = lines.findIndex((l) => l === `## ${tag}` || l.startsWith(`## ${tag} `));
+  if (start < 0) return null;
+  const end = lines.findIndex((l, i) => i > start && l.startsWith("## "));
+  return lines.slice(start + 1, end < 0 ? undefined : end).join("\n").trim();
+})();
 const range = previous ? `${previous}..${head}` : head;
 const sections = { feat: "Features", fix: "Fixes", perf: "Performance" };
 const groups = Object.fromEntries(Object.keys(sections).map((k) => [k, []]));
@@ -31,17 +46,21 @@ for (const line of git("log", "--no-merges", "--format=%s", range).split("\n").f
   if (m) groups[m[1]].push(m[3] ? `**${m[3]}**: ${m[4]}` : m[4]);
 }
 const out = [`# webpod ${tag}`, ""];
-if (previous) out.push(`Changes since ${previous}.`, "");
-for (const [k, title] of Object.entries(sections)) {
-  if (!groups[k].length) continue;
-  out.push(`## ${title}`, "", ...groups[k].map((s) => `- ${s}`), "");
+if (section) {
+  out.push(section, "");
+} else {
+  if (previous) out.push(`Changes since ${previous}.`, "");
+  for (const [k, title] of Object.entries(sections)) {
+    if (!groups[k].length) continue;
+    out.push(`## ${title}`, "", ...groups[k].map((s) => `- ${s}`), "");
+  }
 }
 out.push(
   "## Assets",
   "",
   "- `webpod-engine-qemu-wasm-*.tar.zst`: the engine (QEMU-Wasm, GPL-2.0), unpack and serve it (`engine-manifest.json`).",
   "- `webpod-image-<name>-*.tar.zst`: built-in images (base, node, python) with boot snapshots for this engine.",
-  "- `npm/*.tgz`: the npm packages (`npm install ./webpod-sdk-*.tgz ...`), `SHA256SUMS`: checksums.",
+  "- `webpod-<package>-*.tgz`: the npm packages (`npm install ./webpod-sdk-*.tgz ...`), `SHA256SUMS`: checksums.",
   "",
   "See docs/deploy.md, \"Release assets\".",
 );

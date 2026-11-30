@@ -14,7 +14,7 @@ zstd -q -dc "$assets"/webpod-engine-qemu-wasm-*.tar.zst | tar -x -C "$app/engine
 zstd -q -dc "$assets"/webpod-image-node-*.tar.zst | tar -x -C "$app/images/node"
 cp "$here/smoke/index.html" "$here/smoke/vite.config.js" "$app/"
 cp "$here/smoke/main.jsx" "$here/smoke/App.jsx" "$app/src/"
-tgz() { ls "$assets"/npm/webpod-"$1"-*.tgz; }
+tgz() { ls "$assets"/webpod-"$1"-*.tgz; }
 cat > "$app/package.json" <<EOF
 {
   "name": "webpod-smoke",
