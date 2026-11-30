@@ -123,8 +123,43 @@ OPFS tree would make `mv dir`, `ln` and `chmod` slow or impossible. Proposed ins
 - The FS Worker exposes `PodFs` for `/workspace` directly from the store (works while the pod is
   stopped); kite mounts it with `createAgentBackend({ mounts: { "/workspace": fs } })`.
 - One writer per pod: the Web Lock `webpod:ws:<pod>`. Phase 1: other tabs get a read-only or
-  error `PodFs` (FS-050). Phase 2: other tabs proxy `PodFs` calls to the lock holder through a
-  `BroadcastChannel`.
+  error `PodFs` (FS-050). Phase 2 (below): the lock holder serves the workspace to the pod's other
+  tabs.
+
+### Other tabs of the pod
+
+A second tab of a pod gets an in-memory data disk (the pod lock, docs/storage.md), but the same
+`/workspace`, live, for its page and its guest (`packages/fs-worker/src/tabs.js`):
+
+- The FS Worker holding the workspace lock (the holder) serves it on the `BroadcastChannel`
+  `webpod:ws:<pod>`. An FS Worker that finds the lock held says hello there and, once the holder
+  answers, forwards its guest's 9P messages and its page's `PodFs` calls to it
+  (`ephemeral.workspace` `"shared"`). No answer within 3 s (a holder that does not share): the
+  workspace is in memory there, `"locked"`, as in phase 1. `workspace.shareTabs: false` turns
+  sharing off.
+- The holder serves each tab with its own 9P session on the one workspace (`forClient`): fids
+  are per session, pins add up. Every change is broadcast with its origin, `page:<tab>` or
+  `guest:<tab>`; each tab treats those of its own guest as `guest` and all others as `page`
+  (changes behind its guest: replayed in it, §3). A call is answered after its events, so a
+  tab's replay tracking knows of its own changes when they resolve.
+- Each tab holds a lock of its own while it lives (`webpod:ws:<pod>:tab:<id>`); the holder waits
+  on it and ends the tab's 9P session when the tab goes, without a goodbye too (crash).
+- Takeover: the other tabs queue for the workspace lock. When the holder goes (closed or
+  crashed), the next one opens the workspace from OPFS, goes on with its guest's 9P session and
+  serves the rest, which re-attach their own sessions to it. The holder sends each tab its 9P
+  session (fids, open files) at most every 300 ms after its 9P calls. So on a takeover:
+  - fids made in the last ~300 ms before it are unknown: the guest gets `EBADF` on them;
+  - files the old holder had not synced (it syncs every second) are lost, as when a single tab
+    crashes, and so are the fids on them (`EBADF`); files unlinked while open in another tab
+    may be gone;
+  - calls in flight to the old holder fail with `EIO`, whether or not they ran (not retried:
+    a create could run twice).
+- The tab that is not the holder cannot snapshot or restore the workspace (`EBUSY`): memory
+  snapshots of its pod fail.
+- Security: every same-origin document can join the channel and act as a tab, as it can open the
+  OPFS workspace or take its lock directly. The workspace is only as isolated as the origin: serve
+  untrusted content (previews of the pod's services, user code pages) from another origin than the
+  page that boots the pod.
 
 ## 5. Local paths: kept on the data disk
 

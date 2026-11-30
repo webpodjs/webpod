@@ -296,10 +296,13 @@ export type FsVolume =
   | { class?: "blk"; serial: string; sizeBytes: number; readOnly: boolean; blockSize?: number; indirect?: boolean; indirectMin?: number }
   | { class: "9p"; id: string; msize: number; localPaths?: string[] };
 
-/** Why storage is not persistent (from the FS Worker): "" = persistent. */
+/**
+ * Why storage is not persistent (from the FS Worker): "" = persistent. Workspace "shared": persistent,
+ * but held by another tab of the pod, which serves it to this one (docs/design/workspace-fs.md §4).
+ */
 export interface FsEphemeral {
   data: "" | "locked" | "memory";
-  workspace: "" | "locked" | "no-opfs";
+  workspace: "" | "locked" | "no-opfs" | "shared";
 }
 
 export interface SnapshotInfo {

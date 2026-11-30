@@ -246,6 +246,30 @@ impl P9Server {
             .collect()
     }
 
+    /// Drops the fids whose inode `ws` does not have (any more): a session saved against another
+    /// copy of the workspace (another tab's, which had not synced it). Pins are not touched.
+    /// Returns how many were dropped.
+    pub fn retain_existing<C: ContentStore, L: LogFile>(&mut self, ws: &Workspace<C, L>) -> usize {
+        let before = self.fids.len();
+        self.fids.retain(|_, f| match f {
+            Fid::Node { ino, .. } | Fid::XattrWrite { ino, .. } => ws.getattr(*ino).is_ok(),
+            Fid::XattrRead { .. } => true,
+        });
+        before - self.fids.len()
+    }
+
+    /// Takes over a session loaded with [`P9Server::load_session`] on a workspace that is
+    /// already open: drops the fids of inodes it does not have ([`P9Server::retain_existing`])
+    /// and pins the open ones, as `Tlopen` did. Returns how many fids were dropped.
+    pub fn adopt<C: ContentStore, L: LogFile>(&mut self, ws: &mut Workspace<C, L>) -> usize {
+        let dropped = self.retain_existing(ws);
+        for ino in self.pinned() {
+            // Exists: retain_existing kept it.
+            let _ = ws.pin(ino);
+        }
+        dropped
+    }
+
     /// Handles one request message and returns its reply, or `None` if the message is too
     /// short to carry a tag (nothing can be answered).
     pub async fn handle<C: ContentStore, L: LogFile>(
