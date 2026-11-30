@@ -4,6 +4,16 @@ All packages, the engine and the built-in images share one version (`docs/releas
 release's notes on GitHub are its section here (`scripts/release/changelog.mjs`); `git log` has
 every commit.
 
+## Unreleased
+
+### Fixed
+
+- **A first boot with `/workspace` is about 0.4 s faster again**: the agent
+  binds a shared folder's local paths itself (Mount with fstype `bind`, agents with
+  `mount-bind`) instead of a busybox script whose commands are slow in a guest whose JIT is still
+  cold (Chromium, cold boot: 430–490 ms → 65–85 ms for `node_modules`). Needs the engine of this
+  release (its initramfs has the agent); older agents keep the script.
+
 ## v0.1.1 (2026-11-30)
 
 A fix release: long `npm install`s finish (the engine no longer recompiles code over and over),
