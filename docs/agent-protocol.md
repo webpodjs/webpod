@@ -125,7 +125,8 @@ delete -> create-exclusive then unlink (IN_CREATE + IN_DELETE). Batches are repl
 at a time (docs/design/workspace-fs.md §3). The host should suppress the echo of these on its
 side. FsReplay is the same, answered with Result once its batch is done; a batch is skipped
 (answered at once) while no process in the guest has an inotify mark on that file system
-(`/proc/*/fdinfo`): a watcher that starts later reads the tree as it then is.
+(`/proc/*/fdinfo`, read again after 50 ms when there was none, 200 ms when there was one): a
+watcher that starts later reads the tree as it then is.
 
 Watches use inotify (recursive watches follow new directories, not symlinks). Events are batched
 until 30 ms of quiet (at most 200 ms or 512 events per batch); repeats and a modify right after a

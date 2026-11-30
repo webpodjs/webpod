@@ -391,8 +391,9 @@ pub fn replay_later(changes: Vec<FsEvent>, ack: Option<Ack>) {
     let _ = queue.lock().map(|tx| tx.send((changes, ack)));
 }
 
-/// The file systems with inotify marks in the guest (any process), read from `/proc/*/fdinfo` at
-/// most every 200 ms.
+/// The file systems with inotify marks in the guest (any process), read from `/proc/*/fdinfo`:
+/// again after [`MARKS_WATCHED_TTL`] when the device had a mark, after [`MARKS_UNWATCHED_TTL`]
+/// when it had none (a watcher starting meanwhile misses at most that much).
 #[derive(Default)]
 struct InotifyMarks {
     devices: HashSet<u64>,
@@ -400,6 +401,11 @@ struct InotifyMarks {
     /// The device of the last batch's directory (a stat on 9P costs ~10 ms under TCG).
     dir: Option<(PathBuf, u64, Instant)>,
 }
+
+/// How long a read of the inotify marks answers for a device that had one.
+const MARKS_WATCHED_TTL: Duration = Duration::from_millis(200);
+/// How long it answers for a device that had none: short, as a batch it answers for is skipped.
+const MARKS_UNWATCHED_TTL: Duration = Duration::from_millis(50);
 
 impl InotifyMarks {
     /// Something watches the file system of `changes` (or it cannot tell).
@@ -417,10 +423,12 @@ impl InotifyMarks {
                 dev
             }
         };
-        if self
-            .read
-            .is_none_or(|t| t.elapsed() > Duration::from_millis(200))
-        {
+        let ttl = if self.devices.contains(&dev) {
+            MARKS_WATCHED_TTL
+        } else {
+            MARKS_UNWATCHED_TTL
+        };
+        if self.read.is_none_or(|t| t.elapsed() > ttl) {
             match inotify_devices() {
                 Ok(d) => self.devices = d,
                 Err(_) => return true,
@@ -754,6 +762,24 @@ mod tests {
         assert!(marks.watched(&[change]));
         // Nothing to tell a device from: replayed.
         assert!(marks.watched(&[]));
+        drop(fd);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_watcher_added_after_a_read_counts_soon() {
+        let d = scratch("marks-later");
+        let change = FsEvent {
+            kind: FsEventKind::Create,
+            path: d.join("f").to_string_lossy().into_owned(),
+        };
+        let mut marks = InotifyMarks::default();
+        // Unwatched unless something on this machine watches the same file system.
+        let _ = marks.watched(std::slice::from_ref(&change));
+        let fd = sys::inotify_init().unwrap();
+        sys::inotify_add_watch(fd.as_raw_fd(), &d, WATCH_MASK).unwrap();
+        thread::sleep(MARKS_UNWATCHED_TTL + Duration::from_millis(10));
+        assert!(marks.watched(&[change]), "a new mark is read again soon");
         drop(fd);
         fs::remove_dir_all(&d).unwrap();
     }
