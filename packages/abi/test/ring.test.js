@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Worker } from "node:worker_threads";
-import { Ring, RingConsumer, RingError, RingProducer, createRing, initRing, waitReadable } from "../dist/index.js";
+import { Ring, RingConsumer, RingError, RingProducer, createRing, initRing, settleWaits, waitReadable } from "../dist/index.js";
 
 const bytes = (...v) => new Uint8Array(v);
 
@@ -101,6 +101,41 @@ test("cross-thread stress: ordered, lossless, sleeping peers", async () => {
     }
   }
   await worker.terminate();
+});
+
+test("idle waits share one waitAsync per word, and settleWaits ends it", async () => {
+  const sab = createRing(256);
+  const p = new RingProducer(sab);
+  const c = new RingConsumer(sab);
+  const created = [];
+  const real = Atomics.waitAsync;
+  Atomics.waitAsync = (...a) => {
+    created.push(a[3]);
+    return real(...a);
+  };
+  try {
+    // Watchdog-ended sleeps on a quiet ring: one waitAsync, without a timeout, reused.
+    for (let i = 0; i < 5; i++) await waitReadable(c, { watchdogMs: 5 });
+    assert.deepEqual(created, [undefined]);
+    // A message wakes the sleep through that waiter, well before the watchdog.
+    const t = performance.now();
+    const woke = waitReadable(c, { watchdogMs: 5000 });
+    setTimeout(() => p.tryPush(bytes(1)), 10);
+    await woke;
+    assert.ok(performance.now() - t < 1000);
+    assert.deepEqual(c.tryPop(), bytes(1));
+    // The next quiet sleep makes a new one; settleWaits() settles it (before terminate()).
+    await waitReadable(c, { watchdogMs: 5 });
+    assert.equal(created.length, 2);
+    const s = performance.now();
+    await settleWaits(5000);
+    assert.ok(performance.now() - s < 1000);
+    await waitReadable(c, { watchdogMs: 5 });
+    assert.equal(created.length, 3);
+    await settleWaits();
+  } finally {
+    Atomics.waitAsync = real;
+  }
 });
 
 test("peek/release is zero-copy and idempotent until released", () => {

@@ -8,6 +8,13 @@ every commit.
 
 ### Fixed
 
+- **iOS 26: pod networking no longer slows down in long sessions** (the v0.1.0 known issue
+  "guest egress through `fetch()` gets slower"). Every idle wait of the net Worker, and of the FS
+  Worker and the SDK's ring pumps, made a new `Atomics.waitAsync` with a 50 ms timeout; iOS 26's
+  WebKit got slower with each one (a connection-churn soak went from 0.5 s to 4.8 s per round in
+  15 min; a minimal page-to-Worker ping,, from 0.25 ms to 4 ms in 5 min).
+  Rings now keep one waitAsync per word, without a timeout, and reuse it until a notify ends it; a
+  timer still bounds each wait, and Workers settle their waits before they are terminated.
 - **Long-running pods no longer recompile code over and over**. TB regions
   only take TBs that already ran often and the table of compiled code holds four entries per module,
   so code that keeps changing (V8 in the guest) no longer fills it; when it is full the engine evicts
