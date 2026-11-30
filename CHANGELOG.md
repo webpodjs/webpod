@@ -1,8 +1,8 @@
 # Changelog
 
-All packages, the engine and the built-in images share one version (`docs/release.md`). The GitHub
-release notes list every `feat` / `fix` / `perf` commit (`scripts/release/changelog.mjs`); this
-file summarizes what matters to users.
+All packages, the engine and the built-in images share one version (`docs/release.md`). A
+release's notes on GitHub are its section here (`scripts/release/changelog.mjs`); `git log` has
+every commit.
 
 ## v0.1.0 (unreleased)
 
@@ -63,6 +63,10 @@ the Safari real-device run --> pending. Details:.
   and OPFS (which holds each pod's interception CA key). Do not preview untrusted code on an origin
   that holds anything sensitive; until previews get an origin of their own, deploy apps that preview
   untrusted code on a dedicated origin (`docs/deploy.md`, "Previews and isolation").
+- **Guest egress is not filtered by destination.** The guest's HTTP and WebSocket traffic goes
+  through the page's `fetch()` and `WebSocket`, so it can reach the app's own origin (readable,
+  without cookies), `localhost` and the user's local network, with the app's `Origin`. For untrusted
+  code use `mode: "none"` with explicit routes (`docs/deploy.md`, "Guest networking").
 - **Long-running pods recompile code.** When the JIT cache is full, the engine evicts half of it
   and evicted code is compiled again when it next runs, so long varied workloads slow down over
   time. v0.1.0's engine compiles less eagerly (`jitThreshold` 4000 instead of 1500): busybox
@@ -76,6 +80,12 @@ the Safari real-device run --> pending. Details:.
   flat, and iOS 18.6 is flat. Not yet understood.
 - **Not yet verified on real devices**: DNS with fake IPs and HTTPS interception (the pod CA) were
   tested in desktop browsers only; iOS was tested in the Simulator.
+- **Guest programs start slowly** under emulation (Chromium, Linux, 4 vCPUs): `node -e` takes
+  about 8 to 9 s, and the first `fetch()` in a node process about 20 s more (later ones on the
+  same connection 1 to 2 s); plan timeouts for that.
+- **Writes reach the data disk when the guest flushes them**, every few seconds (ext4). A file
+  written with `pod.fs.writeFile` (or in the guest) just before the page reloads or closes can be
+  lost; run `sync` in the pod (`pod.exec("sync", [])`) after writes that must survive.
 - **Safari and WebKit run the guest much slower** than Chromium and Firefox, and Safari freezes a
   background tab's JavaScript after about 7 s: the pod pauses until the tab is visible again.
 - **Boot snapshots are bound to one engine build** and to bootPod's default configuration (1 GiB,

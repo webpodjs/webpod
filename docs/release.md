@@ -14,8 +14,8 @@ bound to the engine of the same release (`docs/design/snapshot.md` §2).
    - `scripts/release/smoke.sh dist/release`: `docs/quickstart.md` in a fresh Vite + React app
      installing the tarballs, built and previewed; headless Chromium boots the node pod from its
      boot snapshot, runs node and sees the preview;
-   - `scripts/release/changelog.mjs <tag>`: the release notes (`feat`, `fix`, `perf` commit
-     subjects since the previous tag);
+   - `scripts/release/changelog.mjs <tag>`: the release notes, the tag's section of `CHANGELOG.md`
+     (`## vX.Y.Z`), or without one the `feat`, `fix`, `perf` commit subjects since the previous tag;
    - npm: `npm publish --dry-run` unless the repository variable `NPM_PUBLISH` is `true` (then it
      publishes with the `NPM_TOKEN` secret);
    - a GitHub release with the assets and the notes.
