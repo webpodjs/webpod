@@ -1,0 +1,8 @@
+#!/bin/sh
+# webpod: node with V8's tiers set for an emulated CPU:
+# no Maglev or Sparkplug, TurboFan 10x later, so that the guest's JIT translates far less code
+# (npm install about 0.8x, vite HMR 6.8 -> 1.6 s). It shadows /usr/local/bin/node because
+# /usr/local/sbin comes first in the image's PATH; the binary itself stays where it is, so
+# process.execPath and fork() (which passes process.execArgv on) use it with the same flags.
+# WEBPOD_NODE_FLAGS replaces the flags; set and empty, node runs without any.
+exec /usr/local/bin/node ${WEBPOD_NODE_FLAGS---no-maglev --no-sparkplug --invocation-count-for-turbofan=30000 --invocation-count-for-osr=8000} "$@"
