@@ -39,6 +39,8 @@ function fakeWorkspace() {
     async chmod(p) { need(p); },
     async symlink() {},
     async readlink() { return "t"; },
+    syncs: 0,
+    async sync() { this.syncs++; },
   };
 }
 
@@ -236,4 +238,13 @@ test("close rejects pending and later calls", async () => {
   const { fs, close } = setup();
   close();
   await assert.rejects(fs.stat("/workspace"), (e) => e.code === "DISPOSED");
+});
+
+test("writeFile is durable by default (the workspace syncs), not with durable: false", async () => {
+  const { ws, fs, close } = setup();
+  await fs.writeFile("/workspace/d1", "x");
+  assert.equal(ws.syncs, 1);
+  await fs.writeFile("/workspace/d2", "x", { durable: false });
+  assert.equal(ws.syncs, 1);
+  close();
 });

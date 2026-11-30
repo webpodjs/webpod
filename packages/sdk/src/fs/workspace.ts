@@ -136,6 +136,20 @@ export function createWorkspaceFs(port: MessagePort, options: WorkspaceFsOptions
     if (first) await call("write", path, 0, new Uint8Array(0), true, true, mode);
   }
 
+  /** The workspace's contents and metadata to storage (an FS Worker without the op: as it syncs). */
+  const sync = () =>
+    call("sync").then(
+      () => {},
+      (e: WebPodError) => {
+        if (e.code !== "EINVAL") throw e;
+      },
+    );
+
+  async function write(path: string, chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>, opts: { mode?: number; durable?: boolean }) {
+    await writeChunks(path, chunks, opts.mode ?? 0o644);
+    if (opts.durable ?? true) await sync();
+  }
+
   async function* streamChunks(stream: ReadableStream<Uint8Array>): AsyncIterable<Uint8Array> {
     const reader = stream.getReader();
     try {
@@ -210,10 +224,9 @@ export function createWorkspaceFs(port: MessagePort, options: WorkspaceFsOptions
       });
     },
     writeFile(path, data, opts = {}) {
-      const mode = opts.mode ?? 0o644;
-      if (typeof data === "string") return change(writeChunks(path, [new TextEncoder().encode(data)], mode));
-      if (data instanceof Uint8Array) return change(writeChunks(path, [data], mode));
-      return change(writeChunks(path, streamChunks(data), mode));
+      if (typeof data === "string") return change(write(path, [new TextEncoder().encode(data)], opts));
+      if (data instanceof Uint8Array) return change(write(path, [data], opts));
+      return change(write(path, streamChunks(data), opts));
     },
     readdir: (path) => call<DirEntry[]>("readdir", path),
     mkdir: (path, opts = {}) => change(mkdir(path, opts)),
@@ -224,6 +237,7 @@ export function createWorkspaceFs(port: MessagePort, options: WorkspaceFsOptions
     chmod: (path, mode) => change(call("chmod", path, mode).then(() => {})),
     symlink: (target, path) => change(call("symlink", target, path).then(() => {})),
     readlink: (path) => call<string>("readlink", path),
+    sync,
     async watch(path, listener, opts = {}): Promise<FsWatcher> {
       const w = { path: path.length > 1 ? path.replace(/\/+$/, "") : path, recursive: opts.recursive ?? false, listener };
       watchers.add(w);

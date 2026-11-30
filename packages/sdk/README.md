@@ -117,6 +117,12 @@ across mounts fail with `EXDEV`. The workspace's local paths (FS Worker `workspa
 default `["node_modules"]`) stay on the guest's data disk, bind mounted over the share after it is
 mounted, and `pod.fs` reaches them through the agent (`docs/design/workspace-fs.md` §5).
 
+`writeFile` resolves once the file is on storage (`durable`, default true): the guest fsyncs it and
+its directory, the workspace syncs, so a reload right after keeps it; `{ durable: false }` leaves
+it to the guest's writeback (a few seconds) for bursts of small writes. The pod also flushes the
+guest and the FS Worker when the page is hidden or goes away (`pagehide`), and `pod.dispose()`
+resolves once the FS Worker has flushed.
+
 ```ts
 await pod.fs.writeFile("/workspace/big.bin", readableStream); // chunked, any size
 for await (const chunk of pod.fs.createReadStream("/var/log/x")) { /*... */ }

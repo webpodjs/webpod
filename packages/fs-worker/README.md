@@ -66,6 +66,8 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
                                          // 3 s after restore-memory, or on stop)
 // info = { name, created (ms), volumes: { data, workspace?, p9?, ram?, devstate? } (manifest ids),
 // meta: { image, kind?, engine, machine, cpus, ram, devices, kernel, cmdline,... } }
+{ type: "flush" } // -> { type: "flushed" }: workspace and data disk to storage
+                                         // (the SDK sends it on pagehide / hidden)
 { type: "stop" }
 // worker -> host
 { type: "volumes", devices: [{ serial, sizeBytes, readOnly, indirect },..., { class: "9p", id, msize, localPaths }],

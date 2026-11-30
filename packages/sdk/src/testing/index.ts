@@ -100,7 +100,9 @@ class MemoryFs implements PodFs {
     });
   }
 
-  async writeFile(path: string, data: Uint8Array | string | ReadableStream<Uint8Array>, options: { mode?: number } = {}): Promise<void> {
+  async sync(): Promise<void> {}
+
+  async writeFile(path: string, data: Uint8Array | string | ReadableStream<Uint8Array>, options: { mode?: number; durable?: boolean } = {}): Promise<void> {
     const { dir, name } = this.#parent(path);
     const existing = dir.children.get(name);
     if (existing?.type === "dir") throw new WebPodError("EISDIR", path);

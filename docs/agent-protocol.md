@@ -67,7 +67,8 @@ strings are `u32 LE length` + bytes (strings UTF-8). Body at most 1 MiB; data ch
   Hello's `agent` string is the agent's name and version, then words naming optional behaviour:
   `ca-gate` — a Spawn received while an InstallCa is still in its fast path waits for it (and
   so do the messages after it), so a host may hand the Pod out before CaInstalled and the first
-  process still trusts the CA. `fs-replay` — FsReplay is understood.
+  process still trusts the CA. `fs-replay` — FsReplay is understood. `fs-sync` — the Fs op Sync is
+  understood.
 - Process ids are chosen by the host and unique within a connection.
 - With `pty`, the process gets a new session with the PTY as controlling terminal; stdout carries
   the terminal output, stderr is empty, Ctrl-C is just byte 0x03 on stdin, and CloseStdin sends
@@ -110,6 +111,7 @@ without per-file state in the guest.
 | 9 Write | path, offset u64, data bytes, create bool, truncate bool, mode u32 | Unit |
 | 10 Watch | watch u32, path, recursive bool | Unit, then FsEvents until Unwatch |
 | 11 Unwatch | watch u32 | Unit |
+| 12 Sync | path (empty: every file system) | Unit — `fsync` of the file and its directory, or `sync` (`fs-sync`) |
 
 FsResult kinds: 0 error (errno i32, message str), 1 Unit, 2 Stat (type u8: 1 file 2 dir
 3 symlink 4 other, mode u32, size u64, mtime_ms i64), 3 Entries [(name str, type u8)], 4 Path str,

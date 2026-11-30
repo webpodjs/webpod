@@ -234,6 +234,7 @@ export class Pod {
       symlink: guard(fs.symlink),
       readlink: guard(fs.readlink),
       watch: guard(fs.watch),
+      ...(fs.sync ? { sync: guard(fs.sync) } : {}),
     };
   }
 }
