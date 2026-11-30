@@ -34,7 +34,7 @@ for (const a of assets.filter((a) => a.startsWith("webpod-image-"))) {
   images[name] = { asset: a, source: image.source, rootSize: image.rootSize, bootSnapshot: boot ? { memory: boot.boot.memory, engine: boot.binding.engine, image: boot.binding.image } : null };
   if (boot && boot.binding.engine !== engineId) problems.push(`${name}: boot snapshot bound to ${boot.binding.engine}, engine is ${engineId}`);
 }
-const npm = assets.filter((a) => a.startsWith("webpod-") && a.endsWith(".tgz")).sort();
+const npm = assets.filter((a) => a.startsWith("webpodjs-") && a.endsWith(".tgz")).sort();
 const index = { version, engine: { asset: engineAsset, id: engineId, kernel: manifest.kernel ?? null }, images, npm };
 writeFileSync(join(dir, "release.json"), JSON.stringify(index, null, 2) + "\n");
 console.log(JSON.stringify(index, null, 2));

@@ -1,17 +1,31 @@
 // webpod FS Worker (docs/host-engine.md §4): serves the pod's block disks and the shared
-// /workspace. Created by the host (fsWorker() in @webpod/sdk); must be a dedicated module Worker
+// /workspace. Created by the host (fsWorker() in @webpodjs/sdk); must be a dedicated module Worker
 // (OPFS sync access handles).
 //
 // host -> worker: init, attach (blk by serial, 9p by id), fs-port, stop
 // worker -> host: volumes, ready, stopped, log, error
 import init, { BlockVolumes, SnapshotStore, WorkspaceFs } from "./pkg/webpod_fs_wasm.js";
 import { RingConsumer, RingProducer, settleWaits, waitReadable } from "./abi/index.js";
+import { Replays } from "./replays.js";
 import { serveWorkspace } from "./rpc.js";
+import { HELLO_TIMEOUT_MS, WorkspaceClient, WorkspaceHost, tabLock } from "./tabs.js";
 
 const COMPLETION_HEADER = 12;
 const ready = init();
 let volumes = null;
+/** WorkspaceFs, or a WorkspaceClient while another tab of the pod holds the workspace. */
 let workspace = null;
+/** Serves this tab's workspace to the pod's other tabs (tabs.js), while it holds it. */
+let host = null;
+/** This FS Worker among the pod's tabs. */
+const tabId = crypto.randomUUID();
+/** The current workspace, whichever serves it (the PodFs port keeps this one). */
+const current = new Proxy({}, {
+  get: (_, k) => {
+    const v = workspace?.[k];
+    return typeof v === "function" ? v.bind(workspace) : v;
+  },
+});
 let snapshots = null;
 /** The snapshot whose 9P session the workspace continues (restored at init), if any. */
 let restoredSession = null;
@@ -44,45 +58,95 @@ async function pump(name, memory, fromEngine, toEngine, handle) {
 
 /**
  * Page creates and deletes the guest replays for its inotify watchers (the SDK sends them to the
- * agent: rename away and back, create + unlink), by path, until the guest's own event for the
- * path shows the replay done. A page write that asks to settle is answered after that: the replay
- * of a create hides the file for a moment, so a guest process started right after the write could
- * miss it.
+ * agent), tracked by path until the guest's own event for the path shows the replay done
+ * (replays.js). A page write that asks to settle is answered after that: the replay of a create
+ * hides the file for a moment, so a guest process started right after the write could miss it.
+ * Page ops on a path being replayed wait for it.
  */
-const REPLAY_TIMEOUT_MS = 2000;
-const replays = new Map(); // path -> { type, at }
-const settlers = []; // { paths, resolve, at }
+const replays = new Replays();
 /** The guest speaks 9P (it mounted /workspace): page changes will be replayed. */
 let guestMounted = false;
 
-function flushEvents() {
-  if (!workspace) return;
-  const events = workspace.takeEvents();
-  const now = performance.now();
-  for (const e of events) {
-    if (e.type === "modify") continue;
-    if (e.origin === "page") {
-      if (guestMounted) replays.set(e.path, { type: e.type, at: now });
-    } else if (replays.get(e.path)?.type === e.type) {
-      replays.delete(e.path);
-    }
-  }
-  if (events.length) for (const b of broadcasts) b(events);
-  for (const [path, r] of replays) if (now - r.at > REPLAY_TIMEOUT_MS) replays.delete(path);
-  for (let i = settlers.length - 1; i >= 0; i--) {
-    const w = settlers[i];
-    if (now - w.at > REPLAY_TIMEOUT_MS || ![...w.paths].some((path) => replays.has(path))) {
-      settlers.splice(i, 1);
-      w.resolve();
-    }
-  }
+/** Absolute paths of the workspace's local paths (not shown to the page). */
+let hidden = new Set();
+const isHidden = (path) => [...hidden].some((h) => path === h || path.startsWith(`${h}/`));
+
+/** A path relative to the workspace without "." / ".." components, or null. */
+function relativePath(p) {
+  const parts = String(p).split("/").filter((x) => x && x !== ".");
+  return parts.length && !parts.includes("..") ? parts.join("/") : null;
 }
 
-/** Resolves once the replays of the page changes made so far are done (or have timed out). */
+function flushEvents() {
+  if (!workspace) return;
+  const raw = workspace.takeEvents().filter((e) => !isHidden(e.path));
+  host?.broadcast(raw);
+  // Other tabs' changes (page:<tab>, guest:<tab>) are, to this guest, made behind it like the page's.
+  const local = raw.map((e) => (e.origin === "page" || e.origin === "guest" ? e : { ...e, origin: "page" }));
+  const events = replays.record(local, guestMounted);
+  if (events.length) for (const b of broadcasts) b(events, replays.seq);
+}
+
+/** Serves this tab's workspace to the pod's other tabs on `channel`. */
+function startHost(podId, channel) {
+  host = new WorkspaceHost(workspace, channel, { id: tabId, pod: podId, flush: flushEvents, log });
+}
+
+/**
+ * Another tab holds the workspace (its lock): served by it (tabs.js), and queued for the lock to
+ * take the workspace over when that tab goes. Resolves to the WorkspaceClient, or null when no
+ * holder answers (one that does not share: the workspace stays this tab's own, in memory).
+ */
+async function joinTabs(podId, args) {
+  const channel = new BroadcastChannel(`webpod:ws:${podId}`);
+  // Held while this tab lives: the holder learns when it is gone.
+  navigator.locks.request(tabLock(podId, tabId), () => new Promise(() => {})).catch(() => {});
+  const client = new WorkspaceClient(channel, { id: tabId, log });
+  const takeover = WorkspaceFs.takeOver(...args, () => client.session);
+  let timer;
+  const first = await Promise.race([
+    client.found.then(() => "client"),
+    takeover.then(() => "holder", () => "failed"),
+    new Promise((resolve) => (timer = setTimeout(() => resolve("none"), HELLO_TIMEOUT_MS))),
+  ]);
+  clearTimeout(timer);
+  if (first === "holder") {
+    // The holder went meanwhile: this tab holds it now.
+    client.detach();
+    workspace = await takeover;
+    startHost(podId, channel);
+    return workspace;
+  }
+  if (first !== "client") {
+    client.detach();
+    channel.close();
+    takeover.then((ws) => ws.close(), () => {});
+    return null;
+  }
+  takeover.then(
+    (ws) => {
+      if (workspace !== client) return void ws.close();
+      flushEvents();
+      client.detach("the workspace's holder changed");
+      workspace = ws;
+      startHost(podId, channel);
+      log("info", "workspace: taken over from the tab that held it");
+    },
+    (e) => log("warn", `workspace takeover: ${e?.message ?? e}`),
+  );
+  return client;
+}
+
+/** Resolves once the replays of the page changes made so far are done (or given up). */
 function settle() {
   flushEvents();
-  if (replays.size === 0) return Promise.resolve();
-  return new Promise((resolve) => settlers.push({ paths: new Set(replays.keys()), resolve, at: performance.now() }));
+  return replays.settle();
+}
+
+/** Resolves once nothing on `paths` is being replayed (`read`: replays.js); undefined when nothing is. */
+function clearOf(paths, read) {
+  flushEvents();
+  return replays.clear(paths, read);
 }
 
 async function onInit(m) {
@@ -99,12 +163,26 @@ async function onInit(m) {
   if (m.workspace !== false) {
     const w = m.workspace ?? {};
     const msize = w.msize ?? 512 * 1024;
-    workspace = await WorkspaceFs.open(m.podId, w.mountPoint ?? "/workspace", w.uid ?? 0, w.gid ?? 0, msize);
+    const mountPoint = (w.mountPoint ?? "/workspace").replace(/\/+$/, "") || "/";
+    const args = [m.podId, mountPoint, w.uid ?? 0, w.gid ?? 0, msize];
+    workspace = await WorkspaceFs.open(...args);
+    if (workspace.ephemeral === "") startHost(m.podId, new BroadcastChannel(`webpod:ws:${m.podId}`));
+    else if (workspace.ephemeral === "locked" && w.shareTabs !== false) {
+      // Another tab of the pod holds it: shared with that one rather than in memory here.
+      const own = workspace;
+      const shared = await joinTabs(m.podId, args);
+      if (shared) {
+        await own.close();
+        workspace = shared;
+      }
+    }
     wsEphemeral = workspace.ephemeral;
-    devices.push({ class: "9p", id: "webpod-ws", msize });
+    // Kept on the guest's data disk (bind mounts the host makes): hidden from the page here.
+    const localPaths = (w.localPaths ?? ["node_modules"]).map(relativePath).filter((p) => p !== null);
+    hidden = new Set(localPaths.map((p) => `${mountPoint === "/" ? "" : mountPoint}/${p}`));
+    devices.push({ class: "9p", id: "webpod-ws", msize, localPaths });
+    // Also gives up replays without progress, waking what waits for them.
     setInterval(flushEvents, 30);
-    // Settlers waiting past the last event still time out.
-    setInterval(() => settlers.length && flushEvents(), 250);
     setInterval(() => workspace?.sync().catch((e) => log("warn", `workspace sync: ${e?.message ?? e}`)), 1000);
   }
   // Snapshots live in OPFS; without it (e.g. WebKit temporary profiles) they are unavailable.
@@ -243,7 +321,7 @@ function onAttach(m) {
     pumps.push(pump(id, m.memory, m.fromEngine, m.toEngine, async (batch) => {
       guestMounted = true;
       const replies = await Promise.all(batch.map((msg) => workspace.p9(msg)));
-      if (settlers.length) flushEvents(); // a replay may just have finished
+      if (replays.busy) flushEvents(); // a replay may just have finished
       return replies;
     }));
   } else if (id === "webpod-root" || id === "webpod-data") {
@@ -269,6 +347,7 @@ async function onStop() {
   if (ramResumed) await snapshots?.persistRam().catch(() => {});
   else snapshots?.discardUnpersisted();
   flushEvents();
+  host?.close();
   await workspace?.close();
   await volumes?.close();
   await settleWaits();
@@ -285,7 +364,7 @@ self.onmessage = async ({ data: m }) => {
         return onAttach(m);
       case "fs-port":
         if (!workspace) throw new Error("fs-port: workspace disabled in init");
-        broadcasts.push(serveWorkspace(workspace, m.port, settle));
+        broadcasts.push(serveWorkspace(current, m.port, { settle, clear: clearOf, pending: (p) => replays.pendingType(p), hidden: isHidden, replayed: (seq) => replays.replayed(seq) }));
         return;
       case "stats":
         return post({ type: "stats", root: await volumes?.rootStats() });
@@ -327,6 +406,10 @@ self.onmessage = async ({ data: m }) => {
         return post({ type: "imported", info: await snapshots.importBlob(m.file, m.name ?? undefined) });
       case "trace":
         return post({ type: "trace", ...(await volumes?.rootTrace()) });
+      case "flush":
+        // The page is going away (pagehide, hidden): the workspace and the data disk to storage.
+        await Promise.all([workspace?.sync(), volumes?.flush()]);
+        return post({ type: "flushed" });
       case "stop":
         return await onStop();
       default:

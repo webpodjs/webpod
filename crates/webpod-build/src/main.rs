@@ -131,7 +131,7 @@ fn snapshot_cmd(args: &[String]) -> Result<(), String> {
         engine: Default::default(),
         qemu: "qemu-system-x86_64".into(),
         node: "node".into(),
-        // bootPod's defaults (@webpod/vite-plugin): a pod booted with them matches the snapshot.
+        // bootPod's defaults (@webpodjs/vite-plugin): a pod booted with them matches the snapshot.
         ram_mib: 1024,
         cpus: 1,
         data_mib: 2048,

@@ -221,7 +221,8 @@ function safe(path: string): string | null {
 /**
  * Extracts a tar (ustar, pax or GNU long names) into `root` in `fs`: directories, files with
  * their mode, symlinks; hard links become copies. Existing files are overwritten. Entries that
- * would land outside `root` (`..`) and other file types are skipped.
+ * would land outside `root` (`..`) and other file types are skipped. Files are written with
+ * `durable: false`, then `fs.sync()` once: all on storage when it resolves.
  */
 export async function importTar(fs: PodFs, tar: Blob | ReadableStream<Uint8Array> | Uint8Array, root: string): Promise<TarImportResult> {
   const stream = tar instanceof Uint8Array ? new Blob([tar as BlobPart]).stream() : tar instanceof Blob ? tar.stream() : tar;
@@ -294,7 +295,7 @@ export async function importTar(fs: PodFs, tar: Blob | ReadableStream<Uint8Array
             controller.enqueue(part.slice());
           },
         });
-        await fs.writeFile(join(root, rel), data, { mode: mode || 0o644 });
+        await fs.writeFile(join(root, rel), data, { mode: mode || 0o644, durable: false });
         if (left > 0) throw new WebPodError("EINVAL", "tar: truncated");
         await fs.chmod(join(root, rel), mode || 0o644);
         await r.read(padding(size).length);
@@ -314,12 +315,14 @@ export async function importTar(fs: PodFs, tar: Blob | ReadableStream<Uint8Array
         }
         await ensureDir(parentOf(rel));
         const st = await fs.stat(join(root, target));
-        await fs.writeFile(join(root, rel), await fs.readFile(join(root, target)), { mode: st.mode & 0o7777 });
+        await fs.writeFile(join(root, rel), await fs.readFile(join(root, target)), { mode: st.mode & 0o7777, durable: false });
         result.files++;
       } else {
         await skip();
       }
     }
+    // Written without a sync each: one for them all.
+    await fs.sync?.();
   } finally {
     r.cancel();
   }

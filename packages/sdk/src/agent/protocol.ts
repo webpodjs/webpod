@@ -22,7 +22,9 @@ export type FsOp =
   | { op: "read"; path: string; offset: number; len: number }
   | { op: "write"; path: string; offset: number; data: Uint8Array; create: boolean; truncate: boolean; mode: number }
   | { op: "watch"; watch: number; path: string; recursive: boolean }
-  | { op: "unwatch"; watch: number };
+  | { op: "unwatch"; watch: number }
+  /** fsync of the file and its directory; "" syncs every file system (agents with fs-sync). */
+  | { op: "sync"; path: string };
 
 export type FsReply =
   | { kind: "unit" }
@@ -63,6 +65,7 @@ export type HostMsg =
   | { type: "fs"; req: number; op: FsOp }
   | { type: "installCa"; req: number; pem: string }
   | { type: "fsNotify"; changes: FsEventMsg[] }
+  | { type: "fsReplay"; req: number; changes: FsEventMsg[] }
   | { type: "freeze"; req: number; paths: string[]; timeoutMs: number }
   | { type: "thaw"; req: number }
   | { type: "resume" }
@@ -185,6 +188,10 @@ export function encodeHostMsg(msg: HostMsg): Uint8Array {
       w.u8(0x0a).u32(msg.changes.length);
       for (const c of msg.changes) w.u8(c.kind).str(c.path);
       break;
+    case "fsReplay":
+      w.u8(0x10).u32(msg.req).u32(msg.changes.length);
+      for (const c of msg.changes) w.u8(c.kind).str(c.path);
+      break;
     case "freeze":
       w.u8(0x0b).u32(msg.req).u32(msg.paths.length);
       for (const p of msg.paths) w.str(p);
@@ -243,6 +250,9 @@ function encodeFsOp(w: Writer, op: FsOp): void {
       break;
     case "unwatch":
       w.u8(11).u32(op.watch);
+      break;
+    case "sync":
+      w.u8(12).str(op.path);
       break;
   }
 }

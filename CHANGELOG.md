@@ -6,25 +6,59 @@ every commit.
 
 ## Unreleased
 
-### Fixes
+### Fixed
 
 - **iOS 26: pod networking no longer slows down in long sessions** (the v0.1.0 known issue
   "guest egress through `fetch()` gets slower"). Every idle wait of the net Worker, and of the FS
   Worker and the SDK's ring pumps, made a new `Atomics.waitAsync` with a 50 ms timeout; iOS 26's
   WebKit got slower with each one (a connection-churn soak went from 0.5 s to 4.8 s per round in
-  15 min; a minimal page-to-Worker ping,, from 0.25 ms to 4 ms in 5 min). Rings now keep one waitAsync per word, without a timeout, and
-  reuse it until a notify ends it; a timer still bounds each wait.
+  15 min; a minimal page-to-Worker ping,, from 0.25 ms to 4 ms in 5 min).
+  Rings now keep one waitAsync per word, without a timeout, and reuse it until a notify ends it; a
+  timer still bounds each wait, and Workers settle their waits before they are terminated.
+- **Long-running pods no longer recompile code over and over**. TB regions
+  only take TBs that already ran often and the table of compiled code holds four entries per module,
+  so code that keeps changing (V8 in the guest) no longer fills it; when it is full the engine evicts
+  an eighth at a time and keeps what ran since the last sweep, and evicted code warms up in the
+  interpreter again before it is compiled. Helpers called from the interpreter skip libffi, and
+  invalidating a block no longer flushes the jump caches. `npm install --offline express`
+  (Chromium) takes about 150-170 s instead of 209 s; busybox and node workloads stay flat for
+  12 min. `jitThreshold` stays 4000 (1500 is slower on every workload measured).
+- **Watchers in the guest see changes on `/workspace`** (inotify: vite, nodemon, watchdog). The
+  guest kernel's 9p client made a new inode for every lookup without a cache, so a watch never saw
+  an event. The kernel changes: boot snapshots have to be made again.
+- **A JavaScript error in the engine Worker no longer hangs the pod.** A syscall that QEMU proxies to
+  the engine Worker (pipes of its event loop) and that threw left the calling thread waiting
+  forever, and the guest stopped answering. It now fails with `EIO` and the engine log has the
+  error and its stack; the engine Worker also logs uncaught errors and a main loop that stops for
+  3 s.
+- **Page writes are on storage when `writeFile` resolves** (v0.1.0 known issue "unflushed
+  writes"): the guest fsyncs the file and its directory (agents with `fs-sync`), `/workspace`
+  syncs, `{ durable: false }` opts out; `pod.fs.sync()` is a barrier after such writes
+  (`importTar` writes so and syncs once: 1000 files in 34 s instead of 65). The page flushes the
+  guest and the FS Worker on `pagehide` and when hidden, and `pod.dispose()` returns once the FS
+  Worker has flushed.
+- **Page changes to `/workspace` reach the guest reliably**: they are replayed in the guest
+  (inotify) without racing its own writes, a spawn waits for the replays of earlier page writes,
+  `node_modules` stays on the guest's data disk (`localPaths`), and `writeFile` no longer fails
+  with ENOENT while a replay runs.
 
-## v0.1.0 (unreleased)
+### Added
+
+- **A pod's other tabs share its `/workspace`**: the tab holding it serves it to the others over a
+  `BroadcastChannel` (each its own 9P session, live changes both ways) and the next tab takes it
+  over when the holder closes (`docs/design/workspace-fs.md` §4; `workspace.shareTabs: false` to
+  keep phase 1's in-memory copy).
+
+## v0.1.0 (2026-11-30)
 
 The first release: Linux pods in a browser tab, from the npm packages, a GPL engine distributed
-separately and prebuilt images. Release candidate: `develop` 0428c79 with the engine whose
-`engine-worker.js` defaults `jitThreshold` to 4000.
+separately and prebuilt images. The engine is the build the release gate tested (wasm `7855faea…`),
+with `engine-worker.js` defaulting `jitThreshold` to 4000.
 
 ### What is in it
 
 - **Pods in the page**: an x86-64 Linux guest on QEMU-Wasm (TCG with a wasm JIT), booted by
-  `Pod.boot()` (`@webpod/sdk`): `spawn` with or without a PTY, `exec`, `pod.fs` over the guest
+  `Pod.boot()` (`@webpodjs/sdk`): `spawn` with or without a PTY, `exec`, `pod.fs` over the guest
   agent, `exportTar` / `importTar`, snapshots (`pod.snapshot()`, export and import, restore).
 - **Images**: `base` (Alpine 3.24), `node` (Node.js 22, npm, yarn, pnpm via corepack), `python`
   (Python 3.12, pip). EROFS root disks loaded lazily by HTTP Range, verified chunk by chunk, cached
@@ -40,14 +74,15 @@ separately and prebuilt images. Release candidate: `develop` 0428c79 with the en
   for everything else, self-hosted (TCP and UDP) or on Cloudflare (`edge/cloudflare`, TCP only); routes and
   allow lists; a page LAN between pods; previews of guest servers in an iframe (`pod.net.expose`,
   HMR WebSockets included), `pod.fetch`, `pod.net.connect`.
-- **Dev kit**: `@webpod/vite-plugin` (isolation headers, assets, `bootPod()`, a dev relay token
-  signer) and `@webpod/react` (`PodProvider`, `PodTerminal`, `PodPreview`, `PodFileTree`,
+- **Dev kit**: `@webpodjs/vite-plugin` (isolation headers, assets, `bootPod()`, a dev relay token
+  signer) and `@webpodjs/react` (`PodProvider`, `PodTerminal`, `PodPreview`, `PodFileTree`,
   `useProcess`); examples `examples/mini-ide` and `examples/agent-sandbox`.
 
 ### Packages and assets
 
-npm: `@webpod/sdk`, `@webpod/react`, `@webpod/vite-plugin`, `@webpod/fs-worker`,
-`@webpod/net-worker`, `@webpod/abi` (Apache-2.0). Release assets: `webpod-engine-qemu-wasm-0.1.0.tar.zst`
+npm: `@webpodjs/sdk`, `@webpodjs/react`, `@webpodjs/vite-plugin`, `@webpodjs/fs-worker`,
+`@webpodjs/net-worker`, `@webpodjs/abi` (Apache-2.0; the `@webpod` scope on npm belongs to another
+project). Release assets: `webpod-engine-qemu-wasm-0.1.0.tar.zst`
 (GPL-2.0), `webpod-image-{base,node,python}-0.1.0.tar.zst`, the npm tarballs, `release.json`,
 `SHA256SUMS` (`docs/deploy.md`, "Release assets").
 

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { ExitStatus, SpawnOptions } from "@webpod/sdk";
+import type { ExitStatus, SpawnOptions } from "@webpodjs/sdk";
 import { usePod } from "./context.js";
 
 export interface ProcessState {
@@ -9,7 +9,7 @@ export interface ProcessState {
   exit: ExitStatus | null;
   error: Error | null;
   /** Sends a signal (default SIGTERM). */
-  kill: (signal?: Parameters<import("@webpod/sdk").PodProcess["kill"]>[0]) => void;
+  kill: (signal?: Parameters<import("@webpodjs/sdk").PodProcess["kill"]>[0]) => void;
 }
 
 /**

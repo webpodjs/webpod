@@ -164,6 +164,11 @@ pub enum FsOp {
     Unwatch {
         watch: u32,
     },
+    /// `fsync` of `path` and of its directory (it is then on disk, under its name); an empty
+    /// `path` syncs every file system (`sync`). Agents with the `fs-sync` feature.
+    Sync {
+        path: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -233,6 +238,13 @@ pub enum HostMsg {
     },
     /// Changes made outside the guest; Overflow entries are ignored.
     FsNotify {
+        changes: Vec<FsEvent>,
+    },
+    /// FsNotify answered with Result once replayed, in order with the other FsReplay and FsNotify
+    /// batches; skipped (still answered) while nothing in the guest watches that file system with
+    /// inotify. Agents with the `fs-replay` feature.
+    FsReplay {
+        req: u32,
         changes: Vec<FsEvent>,
     },
     /// sync, then FIFREEZE each mount point; thawed automatically after `timeout_ms`.
@@ -317,7 +329,7 @@ pub enum GuestMsg {
         req: u32,
         warnings: Vec<String>,
     },
-    /// Outcome of Freeze / Thaw / Reseed / Mount: errno 0 = success.
+    /// Outcome of Freeze / Thaw / Reseed / Mount / FsReplay: errno 0 = success.
     Result {
         req: u32,
         errno: i32,
@@ -513,6 +525,7 @@ mod tag {
     pub const H_RESEED: u8 = 0x0d;
     pub const H_MOUNT: u8 = 0x0e;
     pub const H_RESUME: u8 = 0x0f;
+    pub const H_FS_REPLAY: u8 = 0x10;
 
     pub const G_HELLO: u8 = 0x81;
     pub const G_SPAWNED: u8 = 0x82;
@@ -587,6 +600,10 @@ impl Message for HostMsg {
             }
             HostMsg::FsNotify { changes } => {
                 w.u8(tag::H_FS_NOTIFY);
+                encode_events(&mut w, changes);
+            }
+            HostMsg::FsReplay { req, changes } => {
+                w.u8(tag::H_FS_REPLAY).u32(*req);
                 encode_events(&mut w, changes);
             }
             HostMsg::Freeze {
@@ -683,6 +700,10 @@ impl Message for HostMsg {
             tag::H_FS_NOTIFY => HostMsg::FsNotify {
                 changes: decode_events(&mut r)?,
             },
+            tag::H_FS_REPLAY => HostMsg::FsReplay {
+                req: r.u32()?,
+                changes: decode_events(&mut r)?,
+            },
             tag::H_FREEZE => HostMsg::Freeze {
                 req: r.u32()?,
                 paths: (0..r.len()?).map(|_| r.str()).collect::<Result<_, _>>()?,
@@ -769,6 +790,7 @@ fn encode_fs_op(w: &mut Writer<'_>, op: &FsOp) {
             recursive,
         } => w.u8(10).u32(*watch).str(path).bool(*recursive),
         FsOp::Unwatch { watch } => w.u8(11).u32(*watch),
+        FsOp::Sync { path } => w.u8(12).str(path),
     };
 }
 
@@ -820,6 +842,7 @@ fn decode_fs_op(r: &mut Reader<'_>) -> Result<FsOp, DecodeError> {
             recursive: r.bool()?,
         },
         11 => FsOp::Unwatch { watch: r.u32()? },
+        12 => FsOp::Sync { path: r.str()? },
         _ => return Err(DecodeError::BadValue("fs op")),
     })
 }
@@ -1233,6 +1256,10 @@ mod tests {
                 req: 12,
                 op: FsOp::Unwatch { watch: 1 },
             },
+            HostMsg::Fs {
+                req: 13,
+                op: FsOp::Sync { path: "/f".into() },
+            },
             HostMsg::InstallCa {
                 req: 13,
                 pem: "-----BEGIN CERTIFICATE-----\n".into(),
@@ -1267,6 +1294,13 @@ mod tests {
                         path: "/workspace/b".into(),
                     },
                 ],
+            },
+            HostMsg::FsReplay {
+                req: 24,
+                changes: vec![FsEvent {
+                    kind: FsEventKind::Create,
+                    path: "/workspace/c".into(),
+                }],
             },
         ]
     }

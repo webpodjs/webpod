@@ -117,6 +117,11 @@ export interface ShareAttachment {
   msize: number;
   /** Where the guest mounts it (the host asks the agent once it answers). */
   mountPoint?: string;
+  /**
+   * Subdirectories (relative to `mountPoint`) the guest keeps on its data disk instead, bind
+   * mounted over the share (e.g. node_modules: many small files the page does not need).
+   */
+  localPaths?: string[];
   attach(rings: DeviceRings): void | Promise<void>;
   detach?(): void | Promise<void>;
 }
@@ -192,6 +197,9 @@ export interface BootEvent {
 
 const now = () => (typeof performance === "object" ? performance.now() : Date.now());
 
+/** PodHost.stop() waits at most this long for the devices to detach after the engine stopped. */
+const DETACH_TIMEOUT_MS = 5000;
+
 /** Starts an engine Worker and attaches the host ends of its device rings (docs/host-engine.md). */
 export class PodHost {
   /** Boot milestones (manifest, worker, channels, started, attached; the backend adds console and agent events). */
@@ -203,6 +211,8 @@ export class PodHost {
   #assets: Record<string, string> = {};
   /** Where the engine's statistics are in `memory` (QEMU-Wasm: src/include/qemu/webpod-stats.h). */
   #statsOffset: number | undefined;
+  /** The devices detached once the engine exited (the FS Worker stopped: flushed). */
+  #detached: Promise<void> = Promise.resolve();
   readonly devices: (DeviceSpec & ChannelInfo)[];
   readonly memory: SharedArrayBuffer;
   /** Guest agent byte stream (org.webpod.agent). */
@@ -497,7 +507,7 @@ export class PodHost {
     host.#statsOffset = statsOffset;
     host.#boot = boot;
     host.#assets = assets;
-    void exited.then(detachAll);
+    host.#detached = exited.then(detachAll).then(() => {});
     // Later messages (exit after boot) only end the host.
     worker.onmessage = ({ data }) => {
       const msg = data as EngineMsg;
@@ -528,7 +538,12 @@ export class PodHost {
     return host;
   }
 
-  /** Asks the engine to stop; terminates the Worker if it has not exited after `timeoutMs`. */
+  /**
+   * Asks the engine to stop; terminates the Worker if it has not exited after `timeoutMs`. Resolves
+   * once the devices are detached too: the FS Worker has flushed the disks and the workspace (or
+   * its grace period ran out: DeviceWorker.stop, 2 s), so the page may close right after; at most
+   * DETACH_TIMEOUT_MS for all of them.
+   */
   async stop(timeoutMs = 2000): Promise<EngineExit> {
     if (!this.#stopped) {
       this.#worker.postMessage({ type: "stop" });
@@ -537,6 +552,10 @@ export class PodHost {
       clearTimeout(timer);
     }
     this.terminate();
+    // Bounded: device Workers stop within their own grace (2 s), custom devices may not.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([this.#detached, new Promise<void>((r) => (timer = setTimeout(r, DETACH_TIMEOUT_MS)))]);
+    clearTimeout(timer);
     return this.exited;
   }
 

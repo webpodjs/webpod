@@ -170,4 +170,17 @@ test("fs router: longest prefix wins, EXDEV across mounts", async () => {
   await assert.rejects(fs.rename("/workspace/a", "/workspace/deep/a"), (e) => e.code === "EXDEV");
   await fs.rename("/workspace/a", "/workspace/c");
   assert.equal(await ws.readFile("/workspace/c", "utf8"), "w");
+  // A null mount gives a subtree back to the root (a guest directory inside the workspace).
+  const local = createFsRouter(root, { "/workspace": ws, "/workspace/node_modules": null });
+  await local.mkdir("/workspace/node_modules/x", { recursive: true });
+  await local.writeFile("/workspace/node_modules/x/i.js", "1");
+  assert.equal(await root.readFile("/workspace/node_modules/x/i.js", "utf8"), "1");
+  await assert.rejects(ws.stat("/workspace/node_modules"), (e) => e.code === "ENOENT");
+  await local.writeFile("/workspace/node_modulesX", "w");
+  assert.equal(await ws.readFile("/workspace/node_modulesX", "utf8"), "w");
+  // sync reaches every file system once (the root through a null mount too).
+  const synced = [];
+  const counting = (fs, name) => Object.create(fs, { sync: { value: async () => void synced.push(name) } });
+  await createFsRouter(counting(root, "root"), { "/workspace": counting(ws, "ws"), "/workspace/deep": counting(deep, "deep"), "/workspace/nm": null }).sync();
+  assert.deepEqual(synced.sort(), ["deep", "root", "ws"]);
 });

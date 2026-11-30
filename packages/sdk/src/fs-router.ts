@@ -8,12 +8,13 @@ function normalize(prefix: string): string {
 
 /**
  * Routes each path to the file system mounted at its longest matching prefix, falling back to
- * `root` (e.g. the agent, which sees the whole guest). Paths are passed through unchanged.
- * Renames across mounts fail with EXDEV; a watch only sees changes inside its own mount.
+ * `root` (e.g. the agent, which sees the whole guest). A `null` mount gives its subtree back to
+ * `root` (a guest directory inside another mount). Paths are passed through unchanged. Renames
+ * across mounts fail with EXDEV; a watch only sees changes inside its own mount.
  */
-export function createFsRouter(root: PodFs, mounts: Record<string, PodFs> = {}): PodFs {
+export function createFsRouter(root: PodFs, mounts: Record<string, PodFs | null> = {}): PodFs {
   const table = Object.entries(mounts)
-    .map(([prefix, fs]) => [normalize(prefix), fs] as const)
+    .map(([prefix, fs]) => [normalize(prefix), fs ?? root] as const)
     .sort((a, b) => b[0].length - a[0].length);
   if (table.length === 0) return root;
   const route = (path: string): PodFs => {
@@ -41,5 +42,8 @@ export function createFsRouter(root: PodFs, mounts: Record<string, PodFs> = {}):
     symlink: (target, path) => route(path).symlink(target, path),
     readlink: (path) => route(path).readlink(path),
     watch: (path, listener, options) => route(path).watch(path, listener, options),
+    sync: async () => {
+      await Promise.all([...new Set([root, ...table.map(([, fs]) => fs)])].map((fs) => fs.sync?.()));
+    },
   };
 }

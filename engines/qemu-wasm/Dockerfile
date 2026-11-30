@@ -106,10 +106,13 @@ WORKDIR /build/qemu
 # functions that JSC can fully optimise. Execution-side code (cpu_exec, helpers, softmmu,
 # tcg_qemu_tb_exec) stays instrumented: MMIO from a vCPU can drain block devices and resume
 # coroutines on that thread.
-COPY webpod-pre.js asyncify-remove.json emsdk-futex-cap.patch /build/
+COPY webpod-pre.js asyncify-remove.json emsdk-futex-cap.patch emsdk-proxy-throw.patch /build/
 # - emsdk-futex-cap.patch: emscripten_futex_wait sleeps at most 100 ms at a time (lost futex
 # wake-ups on some kernels must not hang a thread); the pthread libc is rebuilt with it.
+# - emsdk-proxy-throw.patch: a JS exception in a call proxied to the engine Worker (a syscall)
+# fails that call with EIO and is logged, instead of leaving the calling thread waiting forever.
 RUN cd /emsdk/upstream/emscripten && patch -p1 < /build/emsdk-futex-cap.patch && \
+    patch -p1 < /build/emsdk-proxy-throw.patch && \
     rm -f cache/sysroot/lib/wasm32-emscripten/libc-mt*.a
 # - tb-regions.js: TB regions, a hot TB compiled together with the TBs it chains to into one wasm
 # function (patches/0003-tb-regions.patch). TB_REGIONS is the default number of TBs per region

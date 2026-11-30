@@ -15,7 +15,7 @@ Cross-Origin-Embedder-Policy: require-corp
 Use `require-corp`, not `credentialless`: Safari has no `credentialless`. Every subresource then
 needs to be same-origin, or CORS, or carry `Cross-Origin-Resource-Policy: cross-origin`; Workers
 and their scripts inherit the policy, so serve them with the same two headers. `vite dev` and
-`vite preview` already send them with `@webpod/vite-plugin`.
+`vite preview` already send them with `@webpodjs/vite-plugin`.
 
 | Host | How |
 |---|---|
@@ -80,7 +80,7 @@ match (`scripts/release/build-assets.sh`, `.github/workflows/release.yml`):
 |---|---|
 | `webpod-engine-qemu-wasm-X.Y.Z.tar.zst` | the engine dist (`engine-manifest.json` and the files it names). QEMU-Wasm is GPL-2.0, distributed separately from the Apache-2.0 packages |
 | `webpod-image-<name>-X.Y.Z.tar.zst` | built-in images (`base`, `node`, `python`): `root.erofs`, `.wpim`, `.wpz`, `image.json`, `build.json` and `boot/` (a boot snapshot for this release's engine) |
-| `webpod-<package>-X.Y.Z.tgz` | the npm packages: `@webpod/sdk`, `react`, `vite-plugin`, `fs-worker`, `net-worker`, `abi` |
+| `webpodjs-<package>-X.Y.Z.tgz` | the npm packages: `@webpodjs/sdk`, `react`, `vite-plugin`, `fs-worker`, `net-worker`, `abi` |
 | `release.json`, `SHA256SUMS` | the index (engine build id, images, the engine each boot snapshot is bound to) and checksums |
 
 ```sh
@@ -92,7 +92,7 @@ tar --zstd -xf webpod-engine-qemu-wasm-$v.tar.zst -C webpod/engine
 tar --zstd -xf webpod-image-node-$v.tar.zst -C webpod/images/node
 ```
 
-Point `@webpod/vite-plugin` at the directories (`webpod({ engine: "webpod/engine", images: { node:
+Point `@webpodjs/vite-plugin` at the directories (`webpod({ engine: "webpod/engine", images: { node:
 "webpod/images/node" } })`), or upload them to a CDN as described above: the engine with the
 page's headers (same origin, or CORS plus `Cross-Origin-Resource-Policy: cross-origin`), images
 with CORS and Range. Use the engine and the images of one release: a boot snapshot only resumes on
@@ -164,7 +164,7 @@ IPs, so HTTP routes keep working) unless a route sends port 53 elsewhere. `mode:
 defaults off: only the routes' hosts are reachable, which suits sandboxes for untrusted code.
 
 For development run the relay on your machine (`cargo run -p webpod-relay -- serve --listen
-127.0.0.1:8790 --secret-env WEBPOD_RELAY_SECRET`); with `@webpod/vite-plugin`'s `devRelay` the dev
+127.0.0.1:8790 --secret-env WEBPOD_RELAY_SECRET`); with `@webpodjs/vite-plugin`'s `devRelay` the dev
 server signs the tokens (`bootPod({ network: { relay: devRelay } })`, `examples/agent-sandbox`),
 else issue them with `webpod-relay token --secret-env WEBPOD_RELAY_SECRET --sub dev`. Never ship a
 token or a secret in a built page.

@@ -136,7 +136,7 @@ The net Worker is `packages/net-worker` (README there: network options, CA, rela
 // device Worker -> host
 { type: "volumes", // fs reply to init
   devices: ({ serial, sizeBytes, readOnly, indirect } | { class: "9p", id, msize })[],
-  ephemeral?: { data: "" | "locked" | "memory", workspace: "" | "locked" | "no-opfs" } }
+  ephemeral?: { data: "" | "locked" | "memory", workspace: "" | "locked" | "no-opfs" | "shared" } }
 { type: "ready", serial?, id? } // attach done (blk by serial, 9p by id)
 { type: "ca", pem: string } // net: the CA certificate (PEM, never the key; "" if none)
 { type: "relay-token-request", id } // net: the relay needs a token (network.relay.getToken)

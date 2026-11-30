@@ -71,6 +71,8 @@ pub enum EventKind {
 pub struct Event {
     pub kind: EventKind,
     pub path: Vec<u8>,
+    /// The entry is a directory (the guest replays a page-created directory differently).
+    pub dir: bool,
 }
 
 /// `statfs` numbers.
@@ -135,10 +137,33 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
     /// [`Workspace::open`] with `pins` pinned (once per entry) before the orphans are collected:
     /// the inodes a resumed 9P session holds open, unlinked ones included.
     pub(crate) async fn open_pinned(
+        content: C,
+        logs: [L; 2],
+        opts: WorkspaceOptions,
+        pins: &[Ino],
+    ) -> R<Self> {
+        Self::open_pins(content, logs, opts, pins, true).await
+    }
+
+    /// [`Workspace::open`] for a tab taking it over from another (docs/design/workspace-fs.md
+    /// §4): `pins` (its 9P session's) as in [`Workspace::open_pinned`], but those of inodes the
+    /// log does not have are skipped: the other tab had not synced them, and the session drops
+    /// their fids ([`crate::p9::P9Server::retain_existing`]).
+    pub async fn open_taking_over(
+        content: C,
+        logs: [L; 2],
+        opts: WorkspaceOptions,
+        pins: &[Ino],
+    ) -> R<Self> {
+        Self::open_pins(content, logs, opts, pins, false).await
+    }
+
+    async fn open_pins(
         mut content: C,
         logs: [L; 2],
         opts: WorkspaceOptions,
         pins: &[Ino],
+        strict: bool,
     ) -> R<Self> {
         let (mut log, txns) = LogPair::open(logs).await?;
         let mut nodes = HashMap::new();
@@ -169,7 +194,11 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             }
         }
         for ino in pins {
-            nodes.get_mut(ino).ok_or(Errno::EIO)?.pins += 1;
+            match nodes.get_mut(ino) {
+                Some(n) => n.pins += 1,
+                None if strict => return Err(Errno::EIO),
+                None => {}
+            }
         }
         // Orphans: inodes unlinked while open when the crash happened (or the dump was taken).
         let orphans: Vec<Ino> = nodes
@@ -263,7 +292,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         p
     }
 
-    fn event(&mut self, kind: EventKind, path: Vec<u8>) {
+    fn event(&mut self, kind: EventKind, path: Vec<u8>, dir: bool) {
         if self
             .events
             .last()
@@ -271,7 +300,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         {
             return;
         }
-        self.events.push(Event { kind, path });
+        self.events.push(Event { kind, path, dir });
     }
 
     /// Takes the changes recorded since the last call.
@@ -457,7 +486,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         ];
         self.log.append(&ops).await?;
         let path = self.entry_path(dir, name);
-        self.event(EventKind::Create, path);
+        self.event(EventKind::Create, path, kind == Kind::Dir);
         Ok(ino)
     }
 
@@ -498,7 +527,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         ];
         self.log.append(&ops).await?;
         let path = self.entry_path(dir, name);
-        self.event(EventKind::Create, path);
+        self.event(EventKind::Create, path, false);
         self.getattr(ino)
     }
 
@@ -572,7 +601,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         if remove {
             self.content.remove(ino).await?;
         }
-        self.event(EventKind::Delete, path);
+        self.event(EventKind::Delete, path, rmdir);
         Ok(())
     }
 
@@ -674,8 +703,8 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         if let Some(ino) = remove_content {
             self.content.remove(ino).await?;
         }
-        self.event(EventKind::Delete, opath);
-        self.event(EventKind::Create, npath);
+        self.event(EventKind::Delete, opath, src_dir);
+        self.event(EventKind::Create, npath, src_dir);
         Ok(())
     }
 
@@ -741,7 +770,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         self.log.append(&[op]).await?;
         if set.size.is_some() || set.mtime.is_some() {
             let path = self.primary_path(ino);
-            self.event(EventKind::Modify, path);
+            self.event(EventKind::Modify, path, attr.kind == Kind::Dir);
         }
         Ok(attr)
     }
@@ -807,7 +836,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
                 self.inline_bytes += growth;
                 self.dirty.insert(ino);
                 let path = self.primary_path(ino);
-                self.event(EventKind::Modify, path);
+                self.event(EventKind::Modify, path, false);
                 return Ok(data.len());
             }
             self.spill(ino).await?;
@@ -824,7 +853,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         n.attr.ctime = now;
         self.dirty.insert(ino);
         let path = self.primary_path(ino);
-        self.event(EventKind::Modify, path);
+        self.event(EventKind::Modify, path, false);
         Ok(data.len())
     }
 

@@ -69,7 +69,8 @@ persistently (in-memory LRU only).
 another tab or worker holds it, `OnConflict::Fail` returns an error and `OnConflict::Ephemeral`
 opens the pod with an in-memory data disk (`PodVolumes::ephemeral == true`); the SDK should say
 that changes will not be saved. OPFS sync handles are exclusive anyway, so a second writer can
-never corrupt the volume.
+never corrupt the volume. The shared `/workspace` is different: the tab holding it serves it to
+the pod's other tabs (docs/design/workspace-fs.md §4).
 
 ### Persistence and quota (FS-005)
 
