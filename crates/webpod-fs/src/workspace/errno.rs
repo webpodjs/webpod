@@ -69,7 +69,27 @@ impl From<crate::Error> for Errno {
         match e {
             crate::Error::OutOfRange { .. } => Errno::EFBIG,
             crate::Error::ReadOnly => Errno::EPERM,
+            crate::Error::NoSpace(_) => Errno::ENOSPC,
             _ => Errno::EIO,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Errno;
+    use crate::Error;
+
+    #[test]
+    fn backend_errors_map_to_errno() {
+        assert_eq!(
+            Errno::from(Error::NoSpace("QuotaExceededError: x".into())),
+            Errno::ENOSPC
+        );
+        assert_eq!(
+            Errno::from(Error::Io("NotReadableError: x".into())),
+            Errno::EIO
+        );
+        assert_eq!(Errno::from(Error::ReadOnly), Errno::EPERM);
     }
 }

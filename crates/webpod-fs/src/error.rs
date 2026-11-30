@@ -15,6 +15,9 @@ pub enum Error {
     ReadOnly,
     /// The backend failed (OPFS, IndexedDB, network...).
     Io(String),
+    /// The backend is out of storage: the origin's quota (`QuotaExceededError`) or a write that
+    /// made no progress. The workspace reports it as ENOSPC.
+    NoSpace(String),
 }
 
 pub type Result<T> = core::result::Result<T, Error>;
@@ -39,6 +42,7 @@ impl fmt::Display for Error {
             }
             Error::ReadOnly => f.write_str("device is read-only"),
             Error::Io(msg) => write!(f, "I/O error: {msg}"),
+            Error::NoSpace(msg) => write!(f, "no space left: {msg}"),
         }
     }
 }
