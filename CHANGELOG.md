@@ -60,9 +60,9 @@ npm: `@webpod/sdk`, `@webpod/react`, `@webpod/vite-plugin`, `@webpod/fs-worker`,
 ### Tested on
 
 Linux, Playwright headless: Chromium 159, Firefox 159, WebKit 27.2 (end-to-end suite: 122 passed,
-4 skipped). iOS 18.6 and 26.0 in the Simulator: cold boot, warm resume, first visit from a boot
-snapshot, guest networking, two pods on a page LAN. Safari 27.2 on macOS: <!-- TODO(gate): result of
-the Safari real-device run --> pending. Details:.
+4 skipped). Safari 27.2 on macOS and iOS 18.6 / 26.0 in the Simulator: cold boot (1.7 to 2.4 s to a
+shell), warm resume from a memory snapshot (0.5 to 0.7 s), first visit from a boot snapshot (0.9 to
+1.2 s to the agent), guest networking, two pods on a page LAN. Details:.
 
 ### Known issues
 
