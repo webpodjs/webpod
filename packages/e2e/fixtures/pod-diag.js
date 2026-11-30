@@ -23,7 +23,7 @@ export function ringStates({ memory, devices }) {
  * tci/wasm executions show whether the vCPU runs, v2 main loop iterations and BQL waits whether the
  * main loop does.
  */
-function engineStats(memory, offset) {
+export function engineStats(memory, offset) {
   const v = new DataView(memory, offset, 184);
   let s = `tci=${v.getBigUint64(16, true)} wasm=${v.getBigUint64(24, true)} inst=${v.getBigUint64(32, true)}`;
   if (v.getUint32(12, true) >= 2) {
