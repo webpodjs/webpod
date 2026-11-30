@@ -48,6 +48,37 @@ test("env, cwd and pid (RT-013)", { skip }, () =>
     await p.exit;
   }));
 
+test("beforeSpawn holds a spawn and what it is sent meanwhile", { skip }, async () => {
+  const child = spawn(bin, ["--stdio"], { stdio: ["pipe", "pipe", "inherit"] });
+  let open;
+  let calls = 0;
+  const backend = await createAgentBackend({
+    transport: { readable: Readable.toWeb(child.stdout), writable: Writable.toWeb(child.stdin) },
+    beforeSpawn: () => (calls++ === 0 ? new Promise((r) => (open = r)) : Promise.reject(new Error("ignored"))),
+  });
+  const pod = await Pod.boot({ backend });
+  try {
+    const p = pod.spawn("cat");
+    let started = false;
+    void p.pid.then(() => (started = true));
+    const w = p.stdin.getWriter();
+    const wrote = w.write(new TextEncoder().encode("held")).then(() => w.close());
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(started, false, "not spawned before the gate opens");
+    open();
+    await wrote;
+    const chunks = [];
+    for await (const c of p.stdout) chunks.push(...c);
+    assert.equal(new TextDecoder().decode(new Uint8Array(chunks)), "held");
+    assert.equal((await p.exit).code, 0);
+    // A failed gate does not stop the spawn.
+    assert.equal((await pod.exec("echo", ["ok"])).stdout, "ok\n");
+  } finally {
+    await pod.dispose();
+    child.kill();
+  }
+});
+
 test("spawn as another user", { skip }, () =>
   withPod(async (pod) => {
     assert.equal((await pod.exec("id", ["-u"], { user: "nobody" })).stdout.trim() !== "0", true);
@@ -227,7 +258,8 @@ test("notifyChanges makes guest watchers fire", { skip }, () =>
     await pod.fs.writeFile(`${root}/a`, "x");
     const seen = [];
     const watcher = await pod.fs.watch(root, (events) => seen.push(...events));
-    await backend.notifyChanges([{ type: "modify", path: `${root}/a` }, { type: "delete", path: `${root}/gone` }]);
+    // fs-replay: answered once replayed (the watcher above is an inotify mark there).
+    assert.equal(await backend.notifyChanges([{ type: "modify", path: `${root}/a` }, { type: "delete", path: `${root}/gone` }]), true);
     const deadline = Date.now() + 5000;
     const has = (type, path) => seen.some((e) => e.type === type && e.path === path);
     while (!(has("modify", `${root}/a`) && has("delete", `${root}/gone`)) && Date.now() < deadline) {

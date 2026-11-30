@@ -1,6 +1,6 @@
 # Making a release
 
-All packages share one version (lockstep): the tag `vX.Y.Z` releases `@webpod/*@X.Y.Z`, the engine,
+All packages share one version (lockstep): the tag `vX.Y.Z` releases `@webpodjs/*@X.Y.Z`, the engine,
 the built-in images and their boot snapshots, all built in one run so that the boot snapshots are
 bound to the engine of the same release (`docs/design/snapshot.md` §2).
 

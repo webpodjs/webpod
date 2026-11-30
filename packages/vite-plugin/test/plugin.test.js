@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { build, createServer } from "vite";
 import webpod, { parseRange } from "../dist/index.js";
 
-// Inside the repo, so the app resolves @webpod/sdk from the workspace.
+// Inside the repo, so the app resolves @webpodjs/sdk from the workspace.
 const dir = fileURLToPath(new URL(`./.fixture-${process.pid}/`, import.meta.url));
 const image = Buffer.alloc(65536);
 for (let i = 0; i < image.length; i++) image[i] = (i * 31) & 0xff;

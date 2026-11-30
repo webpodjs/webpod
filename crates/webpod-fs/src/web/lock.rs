@@ -17,6 +17,18 @@ impl VolumeLock {
     /// Tries to take the exclusive lock `name` without waiting. Returns `None` if another
     /// context holds it; the caller should then open the volume read-only or report it.
     pub async fn try_acquire(name: &str) -> Result<Option<VolumeLock>> {
+        Self::request(name, true).await
+    }
+
+    /// Takes the exclusive lock `name`, waiting until the context holding it releases it (or
+    /// ends): a tab taking over the workspace from another.
+    pub async fn acquire(name: &str) -> Result<VolumeLock> {
+        Self::request(name, false)
+            .await?
+            .ok_or_else(|| Error::Io(format!("lock {name} not granted")))
+    }
+
+    async fn request(name: &str, if_available: bool) -> Result<Option<VolumeLock>> {
         let locks = locks()?;
         let mut release = None;
         let hold = Promise::new(&mut |resolve, _| release = Some(resolve));
@@ -31,7 +43,9 @@ impl VolumeLock {
         });
         let opts = Object::new();
         Reflect::set(&opts, &"mode".into(), &"exclusive".into()).map_err(js_err)?;
-        Reflect::set(&opts, &"ifAvailable".into(), &JsValue::TRUE).map_err(js_err)?;
+        if if_available {
+            Reflect::set(&opts, &"ifAvailable".into(), &JsValue::TRUE).map_err(js_err)?;
+        }
         let request: Function = get(&locks, "request")?
             .dyn_into()
             .map_err(|_| Error::Io("navigator.locks.request is not a function".into()))?;

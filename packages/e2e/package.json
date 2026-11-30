@@ -1,5 +1,5 @@
 {
-  "name": "@webpod/e2e",
+  "name": "@webpodjs/e2e",
   "version": "0.0.0",
   "private": true,
   "description": "Browser E2E harness for WebPod: fixture servers, feature probe, Playwright and macOS (Safari / iOS Simulator) drivers",

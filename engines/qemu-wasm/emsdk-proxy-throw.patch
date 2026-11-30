@@ -1,0 +1,26 @@
+--- a/src/library_pthread.js
++++ b/src/library_pthread.js
+@@ -1049,7 +1049,22 @@
+     assert(func.length == numCallArgs, 'Call args mismatch in _emscripten_receive_on_main_thread_js');
+ #endif
+     PThread.currentProxiedOperationCallerThread = callingThread;
+-    var rtn = func.apply(null, proxiedJSCallArgs);
++    // webpod: a JS exception in a call proxied to this thread (a syscall such as the main loop's
++    // poll()) left the calling thread waiting for a result forever: the exception unwound the task
++    // queue, the call never completed, and nothing but an uncaught error in this Worker showed it
++    // (main loop stuck in poll, vCPU halted). Report it and fail the call with EIO.
++    var rtn;
++    try {
++      rtn = func.apply(null, proxiedJSCallArgs);
++    } catch (e) {
++      if (e === 'unwind' || e instanceof ExitStatus) {
++        throw e;
++      }
++      PThread.currentProxiedOperationCallerThread = 0;
++      err(`webpod: proxied call ${func.name || index} threw, failing it with EIO: ${e && e.stack ? e.stack : e}`);
++      Module['webpodProxyErrors'] = (Module['webpodProxyErrors'] || 0) + 1;
++      return -{{{ cDefs.EIO }}};
++    }
+     PThread.currentProxiedOperationCallerThread = 0;
+ #if MEMORY64
+     // In memory64 mode some proxied functions return bigint/pointer but

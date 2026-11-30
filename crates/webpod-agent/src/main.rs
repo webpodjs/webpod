@@ -9,6 +9,8 @@
 #[cfg(target_os = "linux")]
 mod ca;
 #[cfg(target_os = "linux")]
+mod certhash;
+#[cfg(target_os = "linux")]
 mod fs;
 #[cfg(target_os = "linux")]
 mod image;

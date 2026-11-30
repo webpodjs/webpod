@@ -2,8 +2,8 @@
 import { StrictMode, createElement as h, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "@xterm/xterm/css/xterm.css";
-import { Pod } from "@webpod/sdk";
-import { createMemoryBackend } from "@webpod/sdk/testing";
+import { Pod } from "@webpodjs/sdk";
+import { createMemoryBackend } from "@webpodjs/sdk/testing";
 import { PodFileTree, PodProvider, PodTerminal, useProcess, usePod } from "../../dist/index.js";
 
 window.__boots = 0;

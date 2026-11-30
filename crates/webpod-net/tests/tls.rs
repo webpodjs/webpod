@@ -181,6 +181,11 @@ fn untrusted_client_fails_handshake_without_egress() {
         h.step();
     }
     assert!(h.egress.starts().is_empty());
+    // The flow finished early (TLS failure): once it goes, nothing of it stays behind.
+    h.tcp(s).close();
+    h.run_until(|h| h.stack.stats().tcp_flows == 0);
+    let st = h.stack.stats();
+    assert_eq!((st.websockets, st.http_exchanges, st.streams), (0, 0, 0));
 }
 
 #[test]

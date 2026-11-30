@@ -553,4 +553,7 @@ fn stream_error_resets_silent_guest_connection() {
     h.stack
         .stream_error(sid, EgressError::new(EgressErrorKind::Denied, "policy"));
     h.run_until(|h| h.tcp(s).state() == tcp::State::Closed);
+    // The reset flow takes its stream with it (an aborted flow kept it: soak SOAK-LEAK in Firefox).
+    h.run_until(|h| h.stack.stats().tcp_flows == 0);
+    assert_eq!(h.stack.stats().streams, 0);
 }

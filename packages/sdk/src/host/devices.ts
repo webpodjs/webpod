@@ -294,12 +294,15 @@ export function netWorker(url: string, options: NetWorkerOptions = {}): NetWorke
 
 export type FsVolume =
   | { class?: "blk"; serial: string; sizeBytes: number; readOnly: boolean; blockSize?: number; indirect?: boolean; indirectMin?: number }
-  | { class: "9p"; id: string; msize: number };
+  | { class: "9p"; id: string; msize: number; localPaths?: string[] };
 
-/** Why storage is not persistent (from the FS Worker): "" = persistent. */
+/**
+ * Why storage is not persistent (from the FS Worker): "" = persistent. Workspace "shared": persistent,
+ * but held by another tab of the pod, which serves it to this one (docs/design/workspace-fs.md §4).
+ */
 export interface FsEphemeral {
   data: "" | "locked" | "memory";
-  workspace: "" | "locked" | "no-opfs";
+  workspace: "" | "locked" | "no-opfs" | "shared";
 }
 
 export interface SnapshotInfo {
@@ -334,6 +337,8 @@ export interface FsWorkerAttachment {
   readonly dataFresh: boolean;
   /** Hands the FS Worker a port for page-side file access (ada's workspace RPC). */
   openPort(port: MessagePort): void;
+  /** The workspace and the data disk to storage; sent at once (pagehide cannot wait). */
+  flush(): void;
 }
 
 /**
@@ -368,6 +373,7 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
         id: v.id,
         msize: v.msize,
         mountPoint: ws?.mountPoint ?? "/workspace",
+        localPaths: v.localPaths ?? [],
         async attach(rings: DeviceRings) {
           live.add(`9p:${v.id}`);
           await worker.request({ type: "attach", id: v.id, ...rings }, (m) => m.type === "ready" && m.id === v.id);
@@ -398,6 +404,7 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
     dataFresh: reply.dataFresh === true,
     workspaceMount: shares.length > 0 ? (ws?.mountPoint ?? "/workspace") : null,
     openPort: (port) => worker.post({ type: "fs-port", port }, [port]),
+    flush: () => worker.post({ type: "flush" }),
     snapshots: {
       take: async (name, meta = {}) => (await worker.request({ type: "snapshot", name, meta }, (m) => m.type === "snapshot")).info as SnapshotInfo,
       list: async () => (await worker.request({ type: "snapshots" }, (m) => m.type === "snapshots")).list as SnapshotInfo[],

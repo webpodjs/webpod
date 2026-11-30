@@ -1,4 +1,4 @@
-// @webpod/react: React components for webpod pods.
+// @webpodjs/react: React components for webpod pods.
 export { PodProvider, usePod } from "./context.js";
 export type { PodProviderProps, PodState, PodStatus } from "./context.js";
 export { PodTerminal } from "./terminal.js";

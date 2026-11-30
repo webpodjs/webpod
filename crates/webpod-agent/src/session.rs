@@ -144,7 +144,7 @@ fn write_loop<W: Write>(mut writer: W, rx: Receiver<Outgoing>) {
 }
 
 /// Words after the version in Hello's agent string name optional behaviour (docs/agent-protocol.md).
-const FEATURES: &str = "ca-gate";
+const FEATURES: &str = "ca-gate fs-replay fs-sync";
 
 fn hello() -> GuestMsg {
     GuestMsg::Hello {
@@ -298,9 +298,8 @@ fn handle(msg: HostMsg, procs: &Procs, watches: &Watches, out: &Out) {
         } => reply(out, req, move || {
             ops::mount(&source, &target, &fstype, &options)
         }),
-        HostMsg::FsNotify { changes } => {
-            thread::spawn(move || fs::replay(&changes));
-        }
+        HostMsg::FsNotify { changes } => fs::replay_later(changes, None),
+        HostMsg::FsReplay { req, changes } => fs::replay_later(changes, Some((out.clone(), req))),
         HostMsg::InstallCa { req, pem } => {
             let out = out.clone();
             let pending = CaPending::start();
@@ -308,19 +307,21 @@ fn handle(msg: HostMsg, procs: &Procs, watches: &Watches, out: &Out) {
                 let root = std::env::var_os("WEBPOD_AGENT_SYSROOT").unwrap_or_else(|| "/".into());
                 let report = ca::install(Path::new(&root), &pem);
                 drop(pending);
-                let installed = report.bundle.is_some();
                 out.send(GuestMsg::CaInstalled {
                     req,
-                    bundle: report.bundle,
+                    bundle: report.bundle.clone(),
                     warnings: report.warnings,
                 })
                 .ok();
-                if installed {
-                    let warnings = if report.needs_settle {
+                if let Some(bundle) = report.bundle.as_deref() {
+                    let mut warnings = if report.needs_settle {
                         ca::settle(&pem)
                     } else {
                         Vec::new()
                     };
+                    if report.needs_settle || report.needs_index {
+                        warnings.extend(ca::index(Path::new(&root), bundle, &pem));
+                    }
                     out.send(GuestMsg::CaSettled { req, warnings }).ok();
                 }
             });

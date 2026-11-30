@@ -3,14 +3,15 @@
 <title>webpod: full Pod.boot (engine + FS Worker + image)</title>
 <pre id="out"></pre>
 <iframe id="preview" style="width: 600px; height: 120px"></iframe>
-<!-- Sandboxed as @webpod/react's PodPreview does previews on an origin of their own (PREVIEW_SANDBOX). -->
+<!-- Sandboxed as @webpodjs/react's PodPreview does previews on an origin of their own (PREVIEW_SANDBOX). -->
 <iframe id="preview-relay" style="width: 600px; height: 120px" sandbox="allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads"></iframe>
 <script type="module">
   // End to end: QEMU-Wasm engine (/engine/), FS Worker (/fs-worker/) serving the lazily loaded
   // EROFS base image (/images/base/) and a persistent data disk, guest agent in the overlay root.
   // ?pod=<id>&mem=512MiB&phase=1|2 (phase 2 boots the same pod again to check persistence),
   // &tb=<MiB> sets engine.tbSize, &prepare=0 turns off engine.prepare, &ws=1 adds the /workspace
-  // share (the SDK has the guest mount it once the agent answers).
+  // share (the SDK has the guest mount it once the agent answers); &replay=1 with it runs the
+  // workspace replay checks (replayChecks below).
   // &net=1 adds the net Worker (/net-worker/): the guest configures eth0 by DHCP, resolves through
   // the gateway and reaches the fixture's echo servers as echo.webpod.test (http :4174, https :4175
   // through TLS interception, no -k; the browser must resolve that name to 127.0.0.1, see
@@ -84,6 +85,7 @@
           mounts: (await step("exec mounts", () => pod.exec("sh", ["-c", "grep ' /workspace ' /proc/mounts"]))).stdout,
           cat: (await step("exec cat workspace", () => pod.exec("cat", ["/workspace/from-page.txt"]))).stdout,
         };
+        if (q.get("replay") === "1") result.replay = await step("workspace replay checks", () => replayChecks(pod));
       }
       if (withNet) {
         result.net = await step("net checks", () => netChecks(pod, net));
@@ -112,6 +114,70 @@
     log(JSON.stringify(result, null, 2));
     return result;
   })();
+
+  // Page changes to /workspace and their replay in the guest (docs/design/workspace-fs.md §3, §5).
+  async function replayChecks(pod) {
+    const r = {};
+    const sh = async (cmd) => (await pod.exec("sh", ["-c", cmd + " 2>&1"], { user: "0:0" })).stdout.trim();
+    const t = () => performance.now();
+    // Local paths: node_modules is a bind mount of the data disk, hidden from the page's listings,
+    // still reachable through pod.fs (by the agent).
+    r.localMount = await sh("grep ' /workspace/node_modules ' /proc/mounts | cut -d' ' -f3");
+    r.rootListing = (await pod.fs.readdir("/workspace")).map((e) => e.name).sort();
+    await pod.fs.writeFile("/workspace/node_modules/x.js", "nm");
+    r.localCat = await sh("cat /workspace/node_modules/x.js");
+    // Sequential page writes into a new nested directory, nothing watching.
+    let t0 = t();
+    await pod.fs.mkdir("/workspace/many/a/b", { recursive: true });
+    const data = new Uint8Array(1024).fill(120);
+    for (let i = 0; i < 300; i++) await pod.fs.writeFile(`/workspace/many/a/b/f${i}.txt`, data);
+    r.unwatched = { writesMs: Math.round(t() - t0) };
+    t0 = t();
+    r.unwatched.count = await sh("ls /workspace/many/a/b | grep -c '^f'");
+    r.unwatched.tmp = await sh("ls -a /workspace/many/a/b | grep -c 'wp$'");
+    r.unwatched.execMs = Math.round(t() - t0);
+    t0 = t(); await sh("ls /workspace/many/a/b | grep -c '^f'"); r.unwatched.lsAgainMs = Math.round(t() - t0);
+    t0 = t(); await pod.fs.writeFile("/workspace/many/one", "x"); await sh("true"); r.unwatched.oneMs = Math.round(t() - t0);
+    t0 = t(); await pod.fs.writeFile("/workspace/many/one", "y"); await sh("true"); r.unwatched.modMs = Math.round(t() - t0);
+    // A guest watcher (busybox inotifyd): every page create is replayed and seen.
+    r.inotifyd = await sh("command -v inotifyd || echo none");
+    if (r.inotifyd !== "none") {
+      await pod.fs.mkdir("/workspace/w");
+      await sh("true"); // settle: the directory is replayed before the watcher starts
+      // Its handler appends "<event> <name>" to /tmp/seen (inotifyd's stdout is block buffered).
+      await pod.fs.writeFile("/tmp/seen.sh", "#!/bin/sh\necho \"$1 $3\" >> /tmp/seen\n", { mode: 0o755 });
+      const watcher = pod.spawn("inotifyd", ["/tmp/seen.sh", "/workspace/w:nymd"]);
+      await new Promise((ok) => setTimeout(ok, 1500)); // the agent rereads inotify marks every 200 ms
+      // Does inotify on the share see the guest's own changes? (Not before the guest kernel's 9p
+      // inode reuse fix, fix/guest-9p-inotify: then no replay can reach a watcher either.)
+      r.guestInotify = (await sh("touch /workspace/w/probe; sleep 0.5; grep -c '^n probe$' /tmp/seen")) === "1";
+      const events = [];
+      const pageWatch = await pod.fs.watch("/workspace/w", (e) => events.push(...e.filter((x) => /\/g\d+(\.~wp)?$/.test(x.path))), { recursive: true });
+      t0 = t();
+      for (let i = 0; i < 20; i++) await pod.fs.writeFile(`/workspace/w/g${i}`, `v${i}`);
+      // Rewritten while its replay may be in progress: the last version stays.
+      for (let i = 0; i < 5; i++) await pod.fs.writeFile("/workspace/w/g0", `again${i}`);
+      r.watched = { writesMs: Math.round(t() - t0) };
+      t0 = t();
+      r.watched.count = await sh("ls /workspace/w | grep -c '^g'");
+      r.watched.execMs = Math.round(t() - t0);
+      r.watched.g0 = await sh("cat /workspace/w/g0");
+      await new Promise((ok) => setTimeout(ok, 1000));
+      await pageWatch.close();
+      await watcher.kill();
+      const lines = (await sh("cat /tmp/seen")).split("\n").filter(Boolean);
+      // Each created name, seen by the guest watcher (created or moved in).
+      r.watched.guestSaw = new Set(lines.filter((l) => /^[ny] /.test(l)).map((l) => l.split(" ")[1]).filter((n) => /^g\d+$/.test(n))).size;
+      // pod.fs.watch: the page's own changes once each, none of the guest's replay echoes.
+      r.watched.pageEvents = {
+        creates: events.filter((e) => e.type === "create").length,
+        deletes: events.filter((e) => e.type === "delete").length,
+        tmp: events.filter((e) => e.path.endsWith(".~wp")).length,
+      };
+    }
+    log(`[replay] ${JSON.stringify(r)}`);
+    return r;
+  }
 
   async function netChecks(pod, net) {
     const n = {};

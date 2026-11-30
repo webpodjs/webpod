@@ -124,3 +124,23 @@ test("the system tar reads ours, and we read its (GNU and POSIX formats)", { ski
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("import writes without a sync each, then syncs once", async () => {
+  const a = createMemoryBackend().fs;
+  await tree(a, "/ws");
+  const tar = await collect(exportTar(a, "/ws"));
+  const b = createMemoryBackend().fs;
+  const durable = [];
+  let syncs = 0;
+  const counted = new Proxy(b, {
+    get(fs, k) {
+      if (k === "writeFile") return (p, d, o = {}) => (durable.push(o.durable), fs.writeFile(p, d, o));
+      if (k === "sync") return async () => void syncs++;
+      return typeof fs[k] === "function" ? fs[k].bind(fs) : fs[k];
+    },
+  });
+  await b.mkdir("/x");
+  await importTar(counted, tar, "/x");
+  assert.deepEqual([...new Set(durable)], [false]);
+  assert.equal(syncs, 1);
+});

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { bootPod, preview } from "virtual:webpod";
-import { PodFileTree, PodPreview, PodProvider, PodTerminal, usePod, useProcess } from "@webpod/react";
+import { PodFileTree, PodPreview, PodProvider, PodTerminal, usePod, useProcess } from "@webpodjs/react";
 import { ROOT, files } from "./template.js";
 
 // Boots the node image and writes the template project on first use (the data disk persists it).

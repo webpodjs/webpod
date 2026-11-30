@@ -317,9 +317,21 @@ pub async fn open_workspace(
     if !probe_opfs_sync().await {
         return Ok((memory(opts).await?, None, Ephemeral::NoOpfs));
     }
-    let Some(lock) = VolumeLock::try_acquire(&format!("webpod:ws:{pod_id}")).await? else {
+    let Some(lock) = VolumeLock::try_acquire(&lock_name(pod_id)).await? else {
         return Ok((memory(opts).await?, None, Ephemeral::Locked));
     };
+    let (content, logs) = opfs_stores(pod_id).await?;
+    let ws = Workspace::open(content, logs, opts).await?;
+    Ok((ws, Some(lock), Ephemeral::No))
+}
+
+/// The Web Lock of a pod's workspace: one tab (FS Worker) at a time opens it.
+pub fn lock_name(pod_id: &str) -> String {
+    format!("webpod:ws:{pod_id}")
+}
+
+/// The OPFS stores of `pod_id`'s workspace (`webpod-ws/<pod_id>/{meta.a,meta.b,blobs/}`).
+async fn opfs_stores(pod_id: &str) -> Result<(AnyContent, [AnyLogFile; 2])> {
     let root: FileSystemDirectoryHandle = await_promise(storage()?.get_directory())
         .await?
         .unchecked_into();
@@ -330,6 +342,17 @@ pub async fn open_workspace(
         AnyLogFile::Opfs(OpfsLogFile::open(&dir, "meta.a").await?),
         AnyLogFile::Opfs(OpfsLogFile::open(&dir, "meta.b").await?),
     ];
-    let ws = Workspace::open(AnyContent::Opfs(OpfsContent::new(blobs)), logs, opts).await?;
-    Ok((ws, Some(lock), Ephemeral::No))
+    Ok((AnyContent::Opfs(OpfsContent::new(blobs)), logs))
+}
+
+/// Opens the workspace of `pod_id` from OPFS for a tab that has just taken its lock
+/// ([`lock_name`]) over from another, with `pins` (its 9P session's) pinned, skipping those it
+/// does not have (docs/design/workspace-fs.md §4).
+pub async fn open_taken_over(
+    pod_id: &str,
+    opts: WorkspaceOptions,
+    pins: &[Ino],
+) -> std::result::Result<WebWorkspace, Errno> {
+    let (content, logs) = opfs_stores(pod_id).await?;
+    Workspace::open_taking_over(content, logs, opts, pins).await
 }

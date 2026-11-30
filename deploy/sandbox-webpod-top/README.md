@@ -10,7 +10,7 @@ The Worker (`src/worker.js`) only serves, for names of one 32-hex-digit label un
 
 | Path | |
 |---|---|
-| `/v<version>/preview-relay.html`, `preview-relay.js`, `preview-serviceworker.js` | `@webpod/sdk`'s `dist` of that version |
+| `/v<version>/preview-relay.html`, `preview-relay.js`, `preview-serviceworker.js` | `@webpodjs/sdk`'s `dist` of that version |
 | `/v<version>/webpod-preview.json` | `{ "hosts": ["*"] }`: any app may use it |
 
 with `Cross-Origin-Embedder-Policy: require-corp` and `Cross-Origin-Resource-Policy: cross-origin`

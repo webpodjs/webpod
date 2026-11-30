@@ -26,6 +26,6 @@ on another site; `{id}` for an origin per preview) and `WEBPOD_PREVIEW_HOSTS` (t
 without them it previews on the IDE's own origin, so host it on an origin of its own
 (`docs/deploy.md`, "Previews and isolation").
 
-What it uses: `@webpod/vite-plugin` (isolation headers, assets, `bootPod`, `previewOrigin`), `@webpod/react`
+What it uses: `@webpodjs/vite-plugin` (isolation headers, assets, `bootPod`, `previewOrigin`), `@webpodjs/react`
 (`PodProvider`, `PodFileTree`, `PodTerminal`, `PodPreview`, `useProcess`), `pod.fs` for the
 editor. The project lives on the pod's persistent data disk: it survives reloads.

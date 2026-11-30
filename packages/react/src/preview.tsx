@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
-import type { ExposeOptions, Pod } from "@webpod/sdk";
+import type { ExposeOptions, Pod } from "@webpodjs/sdk";
 import { usePod } from "./context.js";
 
 export interface WaitForPortOptions {

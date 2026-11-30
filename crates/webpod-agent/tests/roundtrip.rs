@@ -549,6 +549,35 @@ fn fs_watch_reports_coalesced_changes() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+#[test]
+fn fs_sync_flushes_a_file_or_everything() {
+    let root = scratch("fs-sync");
+    std::fs::create_dir_all(&root).unwrap();
+    let mut host = Host::start();
+    let f = format!("{root}/f");
+    host.ok(FsOp::Write {
+        path: f.clone(),
+        offset: 0,
+        data: b"durable".to_vec(),
+        create: true,
+        truncate: true,
+        mode: 0o644,
+    });
+    host.ok(FsOp::Sync { path: f.clone() });
+    host.ok(FsOp::Sync {
+        path: String::new(),
+    });
+    let e = host.fs(FsOp::Sync {
+        path: format!("{root}/missing"),
+    });
+    assert!(
+        matches!(e, Err(FsError { errno, .. }) if errno == libc::ENOENT),
+        "{e:?}"
+    );
+    assert_eq!(std::fs::read(&f).unwrap(), b"durable");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 const TEST_CA: &str = "-----BEGIN CERTIFICATE-----\nTUlJQnRlc3RjYQ==\n-----END CERTIFICATE-----\n";
 
 #[test]
@@ -716,6 +745,80 @@ fn install_ca_appends_to_trust_stores_and_env() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+///: OpenSSL clients load the Pod CA alone and look up public roots in a hash directory.
+#[test]
+fn install_ca_indexes_the_bundle_for_openssl_clients() {
+    let root = scratch("ca-index");
+    let p = |s: &str| format!("{root}{s}");
+    std::fs::create_dir_all(p("/etc/ssl/certs")).unwrap();
+    let isrg = include_str!("../src/testdata/isrg-root-x1.pem");
+    let certum = include_str!("../src/testdata/certum-trusted-network-ca.pem");
+    let pod = include_str!("../src/testdata/pod-ca.pem");
+    let system = format!("{isrg}{certum}");
+    std::fs::write(p("/etc/ssl/certs/ca-certificates.crt"), &system).unwrap();
+
+    let mut host = Host::start_with(&[("WEBPOD_AGENT_SYSROOT", &root)]);
+    let install = |host: &mut Host, req| {
+        host.send(HostMsg::InstallCa {
+            req,
+            pem: pod.into(),
+        });
+        assert!(matches!(
+            host.recv(),
+            GuestMsg::CaInstalled {
+                bundle: Some(_),
+                ..
+            }
+        ));
+        match host.recv() {
+            GuestMsg::CaSettled { warnings, .. } => assert!(warnings.is_empty(), "{warnings:?}"),
+            m => panic!("unexpected {m:?}"),
+        }
+    };
+    install(&mut host, 1);
+    let read = |s: &str| std::fs::read_to_string(p(s)).unwrap();
+    // `openssl x509 -subject_hash` names, the Pod CA among them.
+    for (name, pem) in [
+        ("4042bcee.0", isrg),
+        ("48bec511.0", certum),
+        ("fed0a49a.0", pod),
+    ] {
+        assert_eq!(
+            read(&format!("/etc/webpod/certs/{name}")).trim(),
+            pem.trim(),
+            "{name}"
+        );
+    }
+    let env = |host: &mut Host| {
+        let r = host.run(
+            "sh",
+            &["-c", "echo $SSL_CERT_FILE $SSL_CERT_DIR $CURL_CA_BUNDLE"],
+            |_| {},
+        );
+        text(&r.stdout).trim().to_string()
+    };
+    let fast = "/etc/webpod/pod-ca.pem /etc/webpod/certs /etc/ssl/certs/ca-certificates.crt";
+    assert_eq!(env(&mut host), fast);
+    assert!(
+        read("/etc/profile.d/webpod-ca.sh").contains("export SSL_CERT_FILE=/etc/webpod/pod-ca.pem")
+    );
+
+    // A later boot (new agent) with the same CA uses the directory at once.
+    drop(host);
+    let mut host = Host::start_with(&[("WEBPOD_AGENT_SYSROOT", &root)]);
+    install(&mut host, 2);
+    assert_eq!(env(&mut host), fast);
+
+    // The bundle changed meanwhile (a package update): back to the full bundle until re-indexed.
+    std::fs::write(p("/etc/ssl/certs/ca-certificates.crt"), isrg).unwrap();
+    drop(host);
+    let mut host = Host::start_with(&[("WEBPOD_AGENT_SYSROOT", &root)]);
+    install(&mut host, 3);
+    assert_eq!(env(&mut host), fast);
+    assert!(std::fs::metadata(p("/etc/webpod/certs/48bec511.0")).is_err());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 #[test]
 fn fs_notify_replays_external_changes_for_inotify() {
     use std::os::unix::fs::MetadataExt;
@@ -727,8 +830,12 @@ fn fs_notify_replays_external_changes_for_inotify() {
         format!("{root}/b"),
         format!("{root}/gone"),
     );
+    let (newdir, full) = (format!("{root}/newdir"), format!("{root}/full"));
     std::fs::write(&a, b"page edit").unwrap();
     std::fs::write(&b, b"new from page").unwrap();
+    std::fs::create_dir(&newdir).unwrap();
+    std::fs::create_dir(&full).unwrap();
+    std::fs::write(format!("{full}/x"), b"x").unwrap();
     let before = std::fs::metadata(&a).unwrap();
     // The agent's own inotify watch stands in for a guest watcher (vite, nodemon, ...).
     host.ok(FsOp::Watch {
@@ -747,26 +854,65 @@ fn fs_notify_replays_external_changes_for_inotify() {
             change(FsEventKind::Create, &b),
             change(FsEventKind::Delete, &gone),
             change(FsEventKind::Overflow, &root),
+            change(FsEventKind::Create, &newdir),
+            change(FsEventKind::Create, &full),
         ],
     });
-    let want = [
-        change(FsEventKind::Modify, &a),
-        change(FsEventKind::Create, &b),
-        change(FsEventKind::Create, &gone),
-        change(FsEventKind::Delete, &gone),
-    ];
     let mut seen: Vec<FsEvent> = Vec::new();
+    let mut wait_for = |want: &[FsEvent], host: &mut Host| {
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        while !want.iter().all(|w| seen.contains(w)) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "missing events, saw {seen:?}"
+            );
+            match host.recv() {
+                GuestMsg::FsEvents { events, .. } => seen.extend(events),
+                m => panic!("unexpected {m:?}"),
+            }
+        }
+    };
+    wait_for(
+        &[
+            change(FsEventKind::Modify, &a),
+            change(FsEventKind::Create, &b),
+            change(FsEventKind::Create, &gone),
+            change(FsEventKind::Delete, &gone),
+            // An empty directory is made again (a recursive watcher adds a watch for it); one with
+            // entries is touched in place.
+            change(FsEventKind::Create, &newdir),
+            change(FsEventKind::Modify, &full),
+        ],
+        &mut host,
+    );
+    // The watcher watches the remade directory.
+    let later = format!("{newdir}/later");
+    std::fs::write(&later, b"").unwrap();
+    wait_for(&[change(FsEventKind::Create, &later)], &mut host);
+    // FsReplay: the same, answered once done (replayed: the watch above is a mark on this device).
+    let replayed = format!("{root}/replayed");
+    std::fs::write(&replayed, b"r").unwrap();
+    host.send(HostMsg::FsReplay {
+        req: 77,
+        changes: vec![change(FsEventKind::Create, &replayed)],
+    });
     let deadline = std::time::Instant::now() + TIMEOUT;
-    while !want.iter().all(|w| seen.contains(w)) {
+    let mut answered = false;
+    while !(answered && seen.contains(&change(FsEventKind::Create, &replayed))) {
         assert!(
             std::time::Instant::now() < deadline,
-            "missing events, saw {seen:?}"
+            "no FsReplay answer or event, saw {seen:?}"
         );
         match host.recv() {
             GuestMsg::FsEvents { events, .. } => seen.extend(events),
+            GuestMsg::Result { req: 77, errno, .. } => {
+                assert_eq!(errno, 0);
+                answered = true;
+            }
             m => panic!("unexpected {m:?}"),
         }
     }
+    std::fs::remove_file(&replayed).unwrap();
     // Replays leave content and timestamps alone and no temp files behind.
     let after = std::fs::metadata(&a).unwrap();
     assert_eq!(
@@ -779,7 +925,7 @@ fn fs_notify_replays_external_changes_for_inotify() {
         .map(|e| e.unwrap().file_name())
         .collect();
     names.sort();
-    assert_eq!(names, ["a", "b"]);
+    assert_eq!(names, ["a", "b", "full", "newdir"]);
     std::fs::remove_dir_all(&root).unwrap();
 }
 

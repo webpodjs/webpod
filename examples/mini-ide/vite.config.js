@@ -1,6 +1,6 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
-import webpod from "@webpod/vite-plugin";
+import webpod from "@webpodjs/vite-plugin";
 
 // WEBPOD_ENGINE: the engine build (engine-manifest.json, ...); WEBPOD_IMAGES: webpod-build output
 // with a node image (images/build.sh node).

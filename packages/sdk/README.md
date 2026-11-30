@@ -1,12 +1,12 @@
-# @webpod/sdk
+# @webpodjs/sdk
 
 High-level JS API for WebPod: `Pod.boot()`, `pod.spawn()`, `pod.fs`, feature detection and the
 cross-origin isolation fallback.
 
 `Pod.boot({ engine: { manifestUrl, fs, net } })` boots a real pod on the QEMU-Wasm engine ("Engine"
-below); in a Vite app, `bootPod()` from `@webpod/vite-plugin` wires the engine, the FS and net Workers
+below); in a Vite app, `bootPod()` from `@webpodjs/vite-plugin` wires the engine, the FS and net Workers
 and the image for you (`docs/quickstart.md`). Without `engine` or `backend`, `Pod.boot()` rejects
-with `WebPodError` code `ENGINE_UNAVAILABLE`. `createMemoryBackend()` from `@webpod/sdk/testing`
+with `WebPodError` code `ENGINE_UNAVAILABLE`. `createMemoryBackend()` from `@webpodjs/sdk/testing`
 runs the API without an engine, for tests.
 
 ## Build artifacts (contract for E2E)
@@ -16,8 +16,8 @@ dependencies, loadable directly with `<script type="module">`:
 
 | Path | Purpose |
 |---|---|
-| `packages/sdk/dist/index.js` | Main entry (`@webpod/sdk`) |
-| `packages/sdk/dist/testing/index.js` | `createMemoryBackend()` (`@webpod/sdk/testing`) |
+| `packages/sdk/dist/index.js` | Main entry (`@webpodjs/sdk`) |
+| `packages/sdk/dist/testing/index.js` | `createMemoryBackend()` (`@webpodjs/sdk/testing`) |
 | `packages/sdk/dist/coi-serviceworker.js` | Classic service worker for mode `coi-sw`; serve it from the page's origin (`?preview` also loads the preview worker) |
 | `packages/sdk/dist/preview-serviceworker.js` | Classic service worker serving `pod.net.expose()` previews; serve it next to the page (or load it from `coi-serviceworker.js?preview`) |
 
@@ -118,7 +118,16 @@ done, before which Java may not trust it. `backend.installCa(pem)` does the same
 `pod.fs` then covers the whole guest file system through the agent. `mounts` routes subtrees to
 other `PodFs` implementations (longest prefix wins, paths passed through unchanged), e.g.
 `{ "/workspace": opfsWorkspaceFs }` for the OPFS-backed shared workspace; `createFsRouter(root,
-mounts)` is exported for custom setups. Renames across mounts fail with `EXDEV`.
+mounts)` is exported for custom setups (a `null` mount gives a subtree back to the agent). Renames
+across mounts fail with `EXDEV`. The workspace's local paths (FS Worker `workspace.localPaths`,
+default `["node_modules"]`) stay on the guest's data disk, bind mounted over the share after it is
+mounted, and `pod.fs` reaches them through the agent (`docs/design/workspace-fs.md` §5).
+
+`writeFile` resolves once the file is on storage (`durable`, default true): the guest fsyncs it and
+its directory, the workspace syncs, so a reload right after keeps it; `{ durable: false }` leaves
+it to the guest's writeback (a few seconds) for bursts of small writes. The pod also flushes the
+guest and the FS Worker when the page is hidden or goes away (`pagehide`), and `pod.dispose()`
+resolves once the FS Worker has flushed.
 
 ```ts
 await pod.fs.writeFile("/workspace/big.bin", readableStream); // chunked, any size
@@ -135,7 +144,7 @@ UTF-8 names; tar's GNU and POSIX formats read back), e.g. a project download or 
 another pod:
 
 ```ts
-import { exportTar, importTar } from "@webpod/sdk";
+import { exportTar, importTar } from "@webpodjs/sdk";
 const tar = await new Response(exportTar(pod.fs, "/workspace")).blob(); // files read as it streams
 await importTar(other.fs, tar, "/workspace"); // -> { files, dirs, symlinks, skipped }; skips ".."
 ```

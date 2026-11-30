@@ -31,16 +31,23 @@ interface WireStat {
 export interface WorkspaceFsOptions {
   /**
    * Called with changes made through this PodFs (or another page client), to replay them in the
-   * guest. When set, writes that create or delete resolve only once the guest has replayed them
-   * (the replay of a create hides the file for a moment): a process started right after sees them.
+   * guest. The replay of a create hides the file for a moment: the FS Worker holds page ops on a
+   * path being replayed, and `settle()` (which the SDK runs before starting a guest process)
+   * resolves once the changes made so far are replayed, so a process started right after sees them.
+   * A promise resolving to true says the guest has replayed these events (and every earlier
+   * batch): the FS Worker then needs no guest event to know it.
    */
-  onPageChanges?: (events: FsEvent[]) => void;
+  onPageChanges?: (events: FsEvent[]) => void | Promise<boolean | undefined> | undefined;
 }
 
-/** Ops that change the workspace: answered after the guest's replay when there is one. */
+/** Ops that change the workspace: `settle()` waits for their replay. */
 const MUTATING = new Set(["write", "mkdir", "rm", "rename", "chmod", "symlink"]);
 
-export type WorkspaceFs = PodFs & { close(): void };
+export type WorkspaceFs = PodFs & {
+  close(): void;
+  /** Resolves once the guest has replayed the page changes made so far (at once without any). */
+  settle(): Promise<void>;
+};
 
 function under(path: string, root: string, recursive: boolean): boolean {
   if (path === root) return true;
@@ -64,7 +71,13 @@ export function createWorkspaceFs(port: MessagePort, options: WorkspaceFsOptions
     if (data?.type === "events") {
       const events = data.events as WireEvent[];
       const page = events.filter((e) => e.origin === "page").map(({ type, path }) => ({ type, path }));
-      if (page.length) options.onPageChanges?.(page);
+      const seq = data.seq as number | undefined;
+      const done = page.length ? options.onPageChanges?.(page) : undefined;
+      if (done && seq !== undefined) {
+        void done.then((replayed) => {
+          if (replayed && !closed) port.postMessage({ op: "replayed", args: [seq] });
+        });
+      }
       for (const w of watchers) {
         const mine = events.filter((e) => under(e.path, w.path, w.recursive)).map(({ type, path }) => ({ type, path }));
         if (mine.length) w.listener(mine);
@@ -80,14 +93,30 @@ export function createWorkspaceFs(port: MessagePort, options: WorkspaceFsOptions
   };
   port.start?.();
 
-  const settle = options.onPageChanges !== undefined;
+  const replayed = options.onPageChanges !== undefined;
+  /** A change was made since the last `settle()`. */
+  let unsettled = false;
+  /** The last settle RPC: a `settle()` with nothing changed since waits for it too. */
+  let settling: Promise<void> = Promise.resolve();
+  /** Changes in progress: `settle()` waits for them first. */
+  const changes = new Set<Promise<unknown>>();
+  const change = <T>(p: Promise<T>): Promise<T> => {
+    unsettled = true;
+    changes.add(p);
+    void p.then(
+      () => changes.delete(p),
+      () => changes.delete(p),
+    );
+    return p;
+  };
   const call = <T>(op: string, ...args: unknown[]): Promise<T> => {
     if (closed) return Promise.reject(new WebPodError("DISPOSED", "workspace fs closed"));
+    if (MUTATING.has(op)) unsettled = true;
     const id = nextId++;
     return new Promise<T>((resolve, reject) => {
       pending.set(id, { resolve: resolve as (v: unknown) => void, reject });
       const transfer = args.filter((a): a is Uint8Array => a instanceof Uint8Array).map((a) => a.buffer as ArrayBuffer);
-      port.postMessage({ id, op, args, ...(settle && MUTATING.has(op) ? { settle: true } : {}) }, transfer);
+      port.postMessage({ id, op, args }, transfer);
     });
   };
 
@@ -107,6 +136,20 @@ export function createWorkspaceFs(port: MessagePort, options: WorkspaceFsOptions
     if (first) await call("write", path, 0, new Uint8Array(0), true, true, mode);
   }
 
+  /** The workspace's contents and metadata to storage (an FS Worker without the op: as it syncs). */
+  const sync = () =>
+    call("sync").then(
+      () => {},
+      (e: WebPodError) => {
+        if (e.code !== "EINVAL") throw e;
+      },
+    );
+
+  async function write(path: string, chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>, opts: { mode?: number; durable?: boolean }) {
+    await writeChunks(path, chunks, opts.mode ?? 0o644);
+    if (opts.durable ?? true) await sync();
+  }
+
   async function* streamChunks(stream: ReadableStream<Uint8Array>): AsyncIterable<Uint8Array> {
     const reader = stream.getReader();
     try {
@@ -117,6 +160,34 @@ export function createWorkspaceFs(port: MessagePort, options: WorkspaceFsOptions
       }
     } finally {
       reader.releaseLock();
+    }
+  }
+
+  async function mkdir(path: string, opts: { recursive?: boolean; mode?: number }): Promise<void> {
+    const mode = opts.mode ?? 0o755;
+    if (!opts.recursive || !replayed) {
+      await call("mkdir", path, opts.recursive ?? false, mode);
+      return;
+    }
+    // One level at a time below the deepest existing one: the FS Worker holds each mkdir until
+    // its parent is replayed, so every level is replayed while still empty and recursive guest
+    // watchers (watchdog, notify) watch it.
+    const parts = path.split("/").filter(Boolean);
+    const prefix = (n: number) => `/${parts.slice(0, n).join("/")}`;
+    let have = parts.length;
+    for (; have > 0; have--) {
+      const st = await call<WireStat>("stat", prefix(have), true).catch((e: WebPodError) => {
+        if (e.code === "ENOENT") return null;
+        throw e;
+      });
+      if (st === null) continue;
+      if (st.type !== "dir") throw errnoError(have === parts.length ? 17 : 20, `mkdir ${path}: ${prefix(have)} is not a directory`);
+      break;
+    }
+    for (let i = have + 1; i <= parts.length; i++) {
+      await call("mkdir", prefix(i), false, mode).catch((e: WebPodError) => {
+        if (e.code !== "EEXIST") throw e;
+      });
     }
   }
 
@@ -152,35 +223,38 @@ export function createWorkspaceFs(port: MessagePort, options: WorkspaceFsOptions
         },
       });
     },
-    async writeFile(path, data, opts = {}) {
-      const mode = opts.mode ?? 0o644;
-      if (typeof data === "string") return writeChunks(path, [new TextEncoder().encode(data)], mode);
-      if (data instanceof Uint8Array) return writeChunks(path, [data], mode);
-      return writeChunks(path, streamChunks(data), mode);
+    writeFile(path, data, opts = {}) {
+      if (typeof data === "string") return change(write(path, [new TextEncoder().encode(data)], opts));
+      if (data instanceof Uint8Array) return change(write(path, [data], opts));
+      return change(write(path, streamChunks(data), opts));
     },
     readdir: (path) => call<DirEntry[]>("readdir", path),
-    mkdir: async (path, opts = {}) => {
-      await call("mkdir", path, opts.recursive ?? false, opts.mode ?? 0o755);
-    },
-    rm: async (path, opts = {}) => {
-      await call("rm", path, opts.recursive ?? false, opts.force ?? false);
-    },
+    mkdir: (path, opts = {}) => change(mkdir(path, opts)),
+    rm: (path, opts = {}) => change(call("rm", path, opts.recursive ?? false, opts.force ?? false).then(() => {})),
     stat: async (path) => toStat(await call<WireStat>("stat", path, true)),
     lstat: async (path) => toStat(await call<WireStat>("stat", path, false)),
-    rename: async (from, to) => {
-      await call("rename", from, to);
-    },
-    chmod: async (path, mode) => {
-      await call("chmod", path, mode);
-    },
-    symlink: async (target, path) => {
-      await call("symlink", target, path);
-    },
+    rename: (from, to) => change(call("rename", from, to).then(() => {})),
+    chmod: (path, mode) => change(call("chmod", path, mode).then(() => {})),
+    symlink: (target, path) => change(call("symlink", target, path).then(() => {})),
     readlink: (path) => call<string>("readlink", path),
+    sync,
     async watch(path, listener, opts = {}): Promise<FsWatcher> {
       const w = { path: path.length > 1 ? path.replace(/\/+$/, "") : path, recursive: opts.recursive ?? false, listener };
       watchers.add(w);
       return { close: async () => void watchers.delete(w) };
+    },
+    async settle() {
+      if (!replayed) return;
+      while (changes.size > 0) await Promise.allSettled([...changes]);
+      if (unsettled && !closed) {
+        unsettled = false;
+        // An FS Worker without the op (older) has nothing to wait for here.
+        settling = call("settle").then(
+          () => {},
+          () => {},
+        );
+      }
+      await settling;
     },
     close() {
       closed = true;
