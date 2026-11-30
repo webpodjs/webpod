@@ -23,6 +23,9 @@ test("snapshot bindings refuse what they cannot bind", async () => {
   await assert.rejects(snapshotBinding({ build: "b", kernel }, boot, ["-machine", "pc"]), (e) => /no -append/.test(e.message));
   await assert.rejects(snapshotBinding({ build: "b", kernel }, { memory: "12x" }, args), (e) => e.code === "EINVAL");
   assert.equal((await snapshotBinding({ build: "b", kernel }, boot, args)).cmdline, "a+b");
+  // cpu only for engines that pass -cpu (older ones have no such key)
+  assert.equal("cpu" in (await snapshotBinding({ build: "b", kernel }, boot, args)), false);
+  assert.equal((await snapshotBinding({ build: "b", kernel }, boot, [...args, "-cpu", "qemu64,+popcnt"])).cpu, "qemu64,+popcnt");
   assert.equal(ramBytes("1G"), 2 ** 30);
   assert.equal(ramBytes(256), 2 ** 28);
   assert.equal(ramBytes("12x"), undefined);

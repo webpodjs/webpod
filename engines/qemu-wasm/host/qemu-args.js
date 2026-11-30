@@ -30,6 +30,8 @@
 // again once it resumes here.
 const DEFAULT_CMDLINE = "console=hvc0 rdinit=/init loglevel=4 mitigations=off noreplace-smp lpj=1000000 rodata=off " +
   "tsc_early_khz=1000000 tsc=reliable";
+/** QEMU CPU model (see buildArgs). */
+export const CPU_MODEL = "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt";
 const CHARDEV_CLASSES = new Set(["console", "agent", "qmp"]);
 const BLK_RING = 1 << 20;
 const NET_RING = 1 << 20;
@@ -85,6 +87,10 @@ export function buildArgs(m, { native = null } = {}) {
     "-nodefaults", "-no-user-config",
     "-object", ram,
     "-machine", `pc,memory-backend=${RAM_BLOCK_ID}`,
+    // x86-64-v2 (SSSE3, SSE4.1, SSE4.2, POPCNT on top of qemu64): V8 needs SSE4.1 for Wasm SIMD,
+    // which guest tools (es-module-lexer in vite and vitest) require. No AVX: TCG emulates it in
+    // helpers, and software that finds it takes the wider paths.
+    "-cpu", CPU_MODEL,
     "-m", memory,
     "-smp", String(cpus),
     "-accel", cpus > 1 ? `tcg,tb-size=${tbSize(m)},thread=multi` : `tcg,tb-size=${tbSize(m)}`,

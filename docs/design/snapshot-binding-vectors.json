@@ -226,6 +226,87 @@
         "kernel": "5cf50d7c7a29f924ecc088e5330e4f91f082e9c4313382f539a3bf8109d361c8",
         "cmdline": "console=hvc0+rdinit=/init+loglevel=4+mitigations=off"
       }
+    },
+    {
+      "name": "engine with a CPU model (-cpu): bound as cpu",
+      "manifest": {
+        "js": "qemu-system-x86_64.js",
+        "wasm": "qemu-system-x86_64.wasm",
+        "qemuArgs": "qemu-args.js",
+        "build": {
+          "commit": "dea0c9405de8e8648fe69035d324a6357f22622b",
+          "wasm": "54287e366cccb8939752933adb9e69c257e9c8458a6f5da8379bfc7b8148e2c0"
+        },
+        "kernel": {
+          "vmlinux": "d13c7175413e7b5d16127a51e7c4a84d7d278297eb3aecdc991ab4b937529d64",
+          "initramfs": "08a4c1aede273d29b259d40ee978c117ff1d1ac0588e0a0a1b33ba73be7490f5"
+        }
+      },
+      "boot": {
+        "memory": "512M",
+        "cpus": 1,
+        "kernelCmdline": "",
+        "devices": [
+          {
+            "slot": 0,
+            "class": "console",
+            "id": "console0",
+            "capacity": 65536
+          },
+          {
+            "slot": 1,
+            "class": "agent",
+            "id": "agent0",
+            "name": "org.webpod.agent",
+            "capacity": 65536
+          },
+          {
+            "slot": 2,
+            "class": "qmp",
+            "id": "qmp0",
+            "capacity": 65536
+          },
+          {
+            "slot": 3,
+            "class": "blk",
+            "id": "blk0",
+            "serial": "webpod-root",
+            "sizeBytes": 8757248,
+            "readOnly": true,
+            "blockSize": 4096,
+            "capacity": 1048576
+          },
+          {
+            "slot": 4,
+            "class": "blk",
+            "id": "blk1",
+            "serial": "webpod-data",
+            "sizeBytes": 2147483648,
+            "readOnly": false,
+            "blockSize": 4096,
+            "capacity": 1048576
+          }
+        ]
+      },
+      "args": [
+        "-machine",
+        "pc,memory-backend=webpod.ram",
+        "-cpu",
+        "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt",
+        "-append",
+        "console=hvc0 rdinit=/init loglevel=4 mitigations=off noreplace-smp lpj=1000000"
+      ],
+      "layout": "console\nagent name=org.webpod.agent\nblk serial=webpod-root ro=1 bs=4096\nblk serial=webpod-data ro=0 bs=4096",
+      "binding": {
+        "engine": "qemu-wasm@dea0c9405de8e8648fe69035d324a6357f22622b+54287e366cccb8939752933adb9e69c257e9c8458a6f5da8379bfc7b8148e2c0",
+        "machine": "pc,memory-backend=webpod.ram",
+        "cpus": "1",
+        "ram": "536870912",
+        "devices": "9f0eef50fe61f5a791e7c56239a02eb467d29a595642a49094e7aa265f3f81e7",
+        "kernel": "d13c7175413e7b5d16127a51e7c4a84d7d278297eb3aecdc991ab4b937529d64+08a4c1aede273d29b259d40ee978c117ff1d1ac0588e0a0a1b33ba73be7490f5",
+        "cmdline": "console=hvc0+rdinit=/init+loglevel=4+mitigations=off+noreplace-smp+lpj=1000000",
+        "cpu": "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt"
+      }
     }
   ]
 }

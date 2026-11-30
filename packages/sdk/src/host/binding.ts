@@ -73,6 +73,9 @@ export async function snapshotBinding(manifest: BindingManifest, boot: BindingBo
     kernel: id(manifest.kernel, "vmlinux", "initramfs", "kernel"),
     cmdline: arg(args, "-append").replaceAll(" ", "+"),
   };
+  // The CPU model, for engines that pass one (older ones have no -cpu and no such key).
+  const cpu = args.indexOf("-cpu");
+  if (cpu >= 0 && cpu + 1 < args.length) values.cpu = args[cpu + 1];
   for (const [k, v] of Object.entries(values)) {
     if (v.length === 0 || v.length > 256 || !/^[\x21-\x7e]+$/.test(v)) {
       throw new WebPodError("UNSUPPORTED", `snapshot binding ${k}: ${JSON.stringify(v)} is not 1-256 printable characters`);
