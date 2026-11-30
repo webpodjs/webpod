@@ -104,6 +104,11 @@ are made for it.
   (`localPaths`) binds it with a few busybox commands before `Pod.boot()` resolves, each slow on
   a guest whose JIT is still cold. Pods without `/workspace` are not affected. 0.1.2 moves this
   into the agent (one round trip, no commands).
+- **Safari and iOS: memory grows with `pod.fetch()` calls** (as in 0.1.0): WebKit keeps about
+  10 KB per `pod.fetch()` until the pod is disposed (iOS 26 Simulator: +35 MB a minute at about 55
+  requests a second, released after `dispose()`; Safari's content process reached 2.8 GB in a
+  60 min soak). Guest egress (bulk transfers, many short connections) does not grow. Under
+  investigation.
 
 ## v0.1.0 (2026-11-30)
 
