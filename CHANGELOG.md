@@ -71,6 +71,14 @@ every commit.
   over when the holder closes (`docs/design/workspace-fs.md` §4; `workspace.shareTabs: false` to
   keep phase 1's in-memory copy).
 
+### Known issues
+
+- **A first boot from a boot snapshot with `/workspace` takes about 0.5 s longer** (iOS 18.6:
+  1.1 → 2.0 s to the agent; iOS 26: 1.2 → 1.7 s): keeping `node_modules` on the data disk
+  (`localPaths`) binds it with a few busybox commands before `Pod.boot()` resolves, each slow on
+  a guest whose JIT is still cold. Pods without `/workspace` are not affected. 0.1.2 moves this
+  into the agent (one round trip, no commands).
+
 ## v0.1.0 (2026-11-30)
 
 The first release: Linux pods in a browser tab, from the npm packages, a GPL engine distributed
