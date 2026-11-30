@@ -1,0 +1,14 @@
+{
+  "name": "@webpod/deploy-sandbox-webpod-top",
+  "version": "0.0.0",
+  "private": true,
+  "description": "*.sandbox.webpod.top: preview origins for webpod apps, one per preview (Cloudflare Worker + R2)",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "test": "node --test test/*.test.js"
+  },
+  "devDependencies": {
+    "wrangler": "^4.169.1"
+  }
+}

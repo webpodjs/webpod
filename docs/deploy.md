@@ -215,9 +215,15 @@ for Netlify and Cloudflare Pages); the app then uses `relay: "<url>preview-relay
   browsers partition the frames' service workers by the embedding site, so a domain shared by many
   apps can admit any of them (`{ "hosts": ["*"] }`, `frame-ancestors *`). With the domain on the
   Public Suffix List, the previews' cookies stay apart too.
-- **Without `{id}`, one preview origin serves all of the app's pods**, so previews of different
-  pods are same-origin with each other: one pod's page can script another's preview or answer for
-  it in the shared service worker.
+- **Without `{id}`, one preview origin serves all of the app's pods**: a page any pod serves can
+  reach every port of every pod previewed on that origin (through the relay frame, which is
+  same-origin with it), script their previews and answer for them in the shared service worker.
+- A guest's page is same-origin with its own relay frame either way: it can unregister that
+  origin's service worker, which breaks its own preview only.
+- `<PodPreview>` sandboxes previews on a preview origin (`PREVIEW_SANDBOX` of `@webpod/react`:
+  scripts, same origin, forms, modals, popups, downloads, but no top-level navigation), so a
+  guest's page cannot navigate the app's page away; the SDK's relay frame gets
+  `allow-scripts allow-same-origin` only. Frames of your own can use the same `sandbox`.
 - **Frames only**: browsers partition the service workers of embedded cross-site frames by the
   top-level site, so preview URLs work in the app's frames, not opened in a tab of their own.
 - **Development**: `vite dev` and `vite preview` with `previewOrigin: true` serve it on the next

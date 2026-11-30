@@ -131,6 +131,8 @@ function attachRelay(url: string): Promise<Relay> {
     const frame = doc.createElement("iframe");
     frame.hidden = true;
     frame.setAttribute("aria-hidden", "true");
+    // What the relay needs (its origin's storage for the service worker), not navigating this page.
+    frame.setAttribute("sandbox", "allow-scripts allow-same-origin");
     frame.title = "webpod preview relay";
     const pods = new Map<string, NetPortSink>();
     const timer = setTimeout(() => fail(new WebPodError("UNSUPPORTED", `preview relay ${target.href} did not load`)), 20000);

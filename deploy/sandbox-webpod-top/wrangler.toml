@@ -1,0 +1,15 @@
+# *.sandbox.webpod.top: preview origins for webpod apps (README.md). The files come from the R2
+# bucket, per SDK version (deploy.sh).
+name = "sandbox-webpod-top"
+main = "src/worker.js"
+compatibility_date = "2026-08-01"
+# Every preview has a name of its own: a wildcard route (with a proxied wildcard DNS record and a
+# certificate for *.sandbox.webpod.top, README.md).
+routes = [{ pattern = "*.sandbox.webpod.top/*", zone_name = "webpod.top" }]
+
+[vars]
+DOMAIN = "sandbox.webpod.top"
+
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "webpod-sandbox"

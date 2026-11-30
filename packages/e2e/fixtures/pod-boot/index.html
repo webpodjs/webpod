@@ -3,7 +3,8 @@
 <title>webpod: full Pod.boot (engine + FS Worker + image)</title>
 <pre id="out"></pre>
 <iframe id="preview" style="width: 600px; height: 120px"></iframe>
-<iframe id="preview-relay" style="width: 600px; height: 120px"></iframe>
+<!-- Sandboxed as @webpod/react's PodPreview does previews on an origin of their own (PREVIEW_SANDBOX). -->
+<iframe id="preview-relay" style="width: 600px; height: 120px" sandbox="allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads"></iframe>
 <script type="module">
   // End to end: QEMU-Wasm engine (/engine/), FS Worker (/fs-worker/) serving the lazily loaded
   // EROFS base image (/images/base/) and a persistent data disk, guest agent in the overlay root.

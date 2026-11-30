@@ -49,6 +49,13 @@ export interface PodPreviewProps {
   style?: CSSProperties;
 }
 
+/**
+ * `sandbox` of a preview on an origin of its own (`relay`): everything a web app needs, but not
+ * navigating the app's page away (phishing). Not on the app's origin, where a script allowed
+ * there could lift it.
+ */
+export const PREVIEW_SANDBOX = "allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads";
+
 /** An iframe on a web server running in the pod (`pod.net.expose` + the preview service worker). */
 export function PodPreview({ port, path = "", waitForPort: wait = true, timeout, options, fallback, reloadKey, onReady, title, className, style }: PodPreviewProps) {
   const { pod, preview } = usePod();
@@ -74,5 +81,15 @@ export function PodPreview({ port, path = "", waitForPort: wait = true, timeout,
   }, [pod, port, path, wait]);
   if (error) return <div className={className} style={style}>Preview of port {port} failed: {error.message}</div>;
   if (!url) return <>{fallback ?? <div className={className} style={style}>Waiting for port {port}…</div>}</>;
-  return <iframe key={String(reloadKey ?? "")} src={url} title={title ?? `port ${port}`} className={className} style={{ border: 0, width: "100%", height: "100%", ...style }} />;
+  const own = new URL(url, location.href).origin !== location.origin;
+  return (
+    <iframe
+      key={String(reloadKey ?? "")}
+      src={url}
+      title={title ?? `port ${port}`}
+      sandbox={own ? PREVIEW_SANDBOX : undefined}
+      className={className}
+      style={{ border: 0, width: "100%", height: "100%", ...style }}
+    />
+  );
 }
