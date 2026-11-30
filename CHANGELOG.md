@@ -4,6 +4,19 @@ All packages, the engine and the built-in images share one version (`docs/releas
 release's notes on GitHub are its section here (`scripts/release/changelog.mjs`); `git log` has
 every commit.
 
+## Unreleased
+
+### Fixed
+
+- **Long-running pods no longer recompile code over and over**. TB regions
+  only take TBs that already ran often and the table of compiled code holds four entries per module,
+  so code that keeps changing (V8 in the guest) no longer fills it; when it is full the engine evicts
+  an eighth at a time and keeps what ran since the last sweep, and evicted code warms up in the
+  interpreter again before it is compiled. Helpers called from the interpreter skip libffi, and
+  invalidating a block no longer flushes the jump caches. `npm install --offline express`
+  (Chromium) takes about 150-170 s instead of 209 s; busybox and node workloads stay flat for
+  12 min. `jitThreshold` stays 4000 (1500 is slower on every workload measured).
+
 ## v0.1.0 (2026-11-30)
 
 The first release: Linux pods in a browser tab, from the npm packages, a GPL engine distributed
