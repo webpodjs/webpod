@@ -41,6 +41,8 @@ strings are `u32 LE length` + bytes (strings UTF-8). Body at most 1 MiB; data ch
 | 0x0c | Thaw | req u32 |
 | 0x0d | Reseed | req u32, unix_ms u64, entropy bytes |
 | 0x0e | Mount | req u32, source str, target str, fstype str, options str |
+| 0x0f | Resume | — |
+| 0x10 | FsReplay | req u32, [(kind u8, path str)] — FsNotify answered with Result (`fs-replay`) |
 
 | Tag | Guest -> host | Fields |
 |---|---|---|
@@ -54,7 +56,7 @@ strings are `u32 LE length` + bytes (strings UTF-8). Body at most 1 MiB; data ch
 | 0x88 | FsResult | req u32, kind u8, reply fields (below) |
 | 0x8a | CaInstalled | req u32, bundle opt str, warnings [str] |
 | 0x8b | CaSettled | req u32, warnings [str] |
-| 0x8c | Result | req u32, errno i32 (0 = ok), message str — answers Freeze / Thaw / Reseed / Mount |
+| 0x8c | Result | req u32, errno i32 (0 = ok), message str — answers Freeze / Thaw / Reseed / Mount / FsReplay |
 | 0x89 | FsEvents | watch u32, [(kind u8, path str)] — kind 1 create, 2 modify, 3 delete, 4 overflow |
 
 `opt` = u8 0/1 then the value; `[T]` = u32 count then elements.
@@ -65,7 +67,7 @@ strings are `u32 LE length` + bytes (strings UTF-8). Body at most 1 MiB; data ch
   Hello's `agent` string is the agent's name and version, then words naming optional behaviour:
   `ca-gate` — a Spawn received while an InstallCa is still in its fast path waits for it (and
   so do the messages after it), so a host may hand the Pod out before CaInstalled and the first
-  process still trusts the CA.
+  process still trusts the CA. `fs-replay` — FsReplay is understood.
 - Process ids are chosen by the host and unique within a connection.
 - With `pty`, the process gets a new session with the PTY as controlling terminal; stdout carries
   the terminal output, stderr is empty, Ctrl-C is just byte 0x03 on stdin, and CloseStdin sends
@@ -116,8 +118,14 @@ FsResult kinds: 0 error (errno i32, message str), 1 Unit, 2 Stat (type u8: 1 fil
 FsNotify reports changes the host made behind the guest (shared workspace written by the page);
 the agent replays each through the guest VFS so inotify watchers (vite, nodemon, chokidar,
 watchdog, inotifywait) fire: modify -> `utimensat` with the current times (IN_ATTRIB, nothing
-changes), create -> rename to `<path>.~wp` and back (IN_MOVED_FROM/TO), delete -> create-exclusive
-then unlink (IN_CREATE + IN_DELETE). The host should suppress the echo of these on its side.
+changes); create of a file -> rename to `<path>.~wp`, link back, unlink `<path>.~wp`
+(IN_MOVED_FROM, IN_CREATE; a version written meanwhile stays); create of an empty directory ->
+rmdir + mkdir with its mode and owner (IN_CREATE|IN_ISDIR), of one with entries -> `utimensat`;
+delete -> create-exclusive then unlink (IN_CREATE + IN_DELETE). Batches are replayed in order, one
+at a time (docs/design/workspace-fs.md §3). The host should suppress the echo of these on its
+side. FsReplay is the same, answered with Result once its batch is done; a batch is skipped
+(answered at once) while no process in the guest has an inotify mark on that file system
+(`/proc/*/fdinfo`): a watcher that starts later reads the tree as it then is.
 
 Watches use inotify (recursive watches follow new directories, not symlinks). Events are batched
 until 30 ms of quiet (at most 200 ms or 512 events per batch); repeats and a modify right after a

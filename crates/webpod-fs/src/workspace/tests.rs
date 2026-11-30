@@ -234,14 +234,16 @@ fn rename_semantics() {
         ev[0],
         Event {
             kind: EventKind::Delete,
-            path: b"/workspace/a/x".to_vec()
+            path: b"/workspace/a/x".to_vec(),
+            dir: false
         }
     );
     assert_eq!(
         ev[1],
         Event {
             kind: EventKind::Create,
-            path: b"/workspace/b/y".to_vec()
+            path: b"/workspace/b/y".to_vec(),
+            dir: false
         }
     );
 
@@ -433,22 +435,34 @@ fn events_cover_each_change() {
     block_on(ws.write(f, 1, b"b")).unwrap(); // coalesced with the previous modify
     block_on(ws.mkdir(ROOT_INO, b"d", 0o755, 0, 0)).unwrap();
     block_on(ws.rename(ROOT_INO, b"f", ROOT_INO, b"d2")).unwrap();
+    let e = block_on(ws.mkdir(ROOT_INO, b"e", 0o755, 0, 0)).unwrap().ino;
+    let touch = SetAttr {
+        mtime: Some(TimeSet::Now),
+        ..SetAttr::default()
+    };
+    block_on(ws.setattr(e, touch)).unwrap();
+    block_on(ws.rename(ROOT_INO, b"e", ROOT_INO, b"e2")).unwrap();
     block_on(ws.unlink(ROOT_INO, b"d", true)).unwrap();
-    let got: Vec<(EventKind, String)> = ws
+    let got: Vec<(EventKind, String, bool)> = ws
         .take_events()
         .into_iter()
-        .map(|e| (e.kind, String::from_utf8(e.path).unwrap()))
+        .map(|e| (e.kind, String::from_utf8(e.path).unwrap(), e.dir))
         .collect();
     use EventKind::*;
+    // `dir`: the entry is a directory (the agent replays a page-created one by touching it).
     let want = [
-        (Create, "/workspace/f"),
-        (Modify, "/workspace/f"),
-        (Create, "/workspace/d"),
-        (Delete, "/workspace/f"),
-        (Create, "/workspace/d2"),
-        (Delete, "/workspace/d"),
+        (Create, "/workspace/f", false),
+        (Modify, "/workspace/f", false),
+        (Create, "/workspace/d", true),
+        (Delete, "/workspace/f", false),
+        (Create, "/workspace/d2", false),
+        (Create, "/workspace/e", true),
+        (Modify, "/workspace/e", true),
+        (Delete, "/workspace/e", true),
+        (Create, "/workspace/e2", true),
+        (Delete, "/workspace/d", true),
     ];
-    assert_eq!(got, want.map(|(k, p)| (k, p.to_string())));
+    assert_eq!(got, want.map(|(k, p, d)| (k, p.to_string(), d)));
 }
 
 #[test]

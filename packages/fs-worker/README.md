@@ -24,14 +24,17 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
 ```ts
 // host -> worker
 { type: "init", podId, imageUrl, manifestUrl?, dataSize, dataBackend?: "auto"|"opfs"|"idb"|"memory",
-  onConflict?: "fail"|"ephemeral", workspace?: false | { mountPoint?: "/workspace", uid?, gid?, msize? },
+  onConflict?: "fail"|"ephemeral", workspace?: false | { mountPoint?: "/workspace", uid?, gid?, msize?,
+  localPaths?: ["node_modules"] }, // kept on the guest's data disk: hidden from the page (bind mounts)
   prefetch?: false | url, // default <imageUrl>.prefetch.json, fetched in the background if present
   packedUrl?: false | url, // default <imageUrl>.wpz: the packed image, read instead of the blob if present
   restore?: name, force? } // restore a snapshot before serving (refused if taken on another image)
 { type: "attach", serial: "webpod-root"|"webpod-data" | id: "webpod-ws", memory, toEngine, fromEngine }
-{ type: "fs-port", port: MessagePort } // transferred; page PodFs RPC (src/rpc.js); a request with
-                                         // settle: true is answered once the guest replayed the
-                                         // creates and deletes so far (or after 2 s)
+{ type: "fs-port", port: MessagePort } // transferred; page PodFs RPC (src/rpc.js); an op on a
+                                         // path being replayed waits for that replay first
+                                         // (src/replays.js); the "settle" op is answered once
+                                         // the ops before it are done and the guest replayed
+                                         // the creates and deletes so far
 { type: "stats" } // -> { type: "stats", root: { fetchedBytes, transferredBytes,
                                          // packed, packFallback?, fetchRequests, cacheHits, memoryHits } }
 { type: "trace" } // -> { type: "trace", manifest, chunks }: boot profile
@@ -65,7 +68,7 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
 // meta: { image, kind?, engine, machine, cpus, ram, devices, kernel, cmdline,... } }
 { type: "stop" }
 // worker -> host
-{ type: "volumes", devices: [{ serial, sizeBytes, readOnly, indirect },..., { class: "9p", id, msize }],
+{ type: "volumes", devices: [{ serial, sizeBytes, readOnly, indirect },..., { class: "9p", id, msize, localPaths }],
   ephemeral: { data: ""|"locked"|"memory", workspace: ""|"locked"|"no-opfs" }, dataFresh }
 { type: "ready", serial } | { type: "ready", id } | { type: "stopped" } | { type: "log", level, text } | { type: "error", message }
 ```
@@ -76,7 +79,8 @@ new pod (a boot snapshot's disk can replace it). `indirect: true`: the worker al
 indirect block requests, whose data it reads from and
 writes to the engine memory given in `attach` (`docs/design/blk-indirect.md`).
 The workspace is synced every second and on `stop`; change events are pushed to every page port
-every 30 ms (`origin: "page"` events are what the SDK replays in the guest with `FsNotify`).
+every 30 ms (`origin: "page"` events are what the SDK replays in the guest with `FsNotify`; the
+guest's replay events and `*.~wp` names are left out; `dir: true` marks a directory).
 
 ## Test
 

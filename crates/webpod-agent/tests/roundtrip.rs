@@ -727,8 +727,12 @@ fn fs_notify_replays_external_changes_for_inotify() {
         format!("{root}/b"),
         format!("{root}/gone"),
     );
+    let (newdir, full) = (format!("{root}/newdir"), format!("{root}/full"));
     std::fs::write(&a, b"page edit").unwrap();
     std::fs::write(&b, b"new from page").unwrap();
+    std::fs::create_dir(&newdir).unwrap();
+    std::fs::create_dir(&full).unwrap();
+    std::fs::write(format!("{full}/x"), b"x").unwrap();
     let before = std::fs::metadata(&a).unwrap();
     // The agent's own inotify watch stands in for a guest watcher (vite, nodemon, ...).
     host.ok(FsOp::Watch {
@@ -747,26 +751,65 @@ fn fs_notify_replays_external_changes_for_inotify() {
             change(FsEventKind::Create, &b),
             change(FsEventKind::Delete, &gone),
             change(FsEventKind::Overflow, &root),
+            change(FsEventKind::Create, &newdir),
+            change(FsEventKind::Create, &full),
         ],
     });
-    let want = [
-        change(FsEventKind::Modify, &a),
-        change(FsEventKind::Create, &b),
-        change(FsEventKind::Create, &gone),
-        change(FsEventKind::Delete, &gone),
-    ];
     let mut seen: Vec<FsEvent> = Vec::new();
+    let mut wait_for = |want: &[FsEvent], host: &mut Host| {
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        while !want.iter().all(|w| seen.contains(w)) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "missing events, saw {seen:?}"
+            );
+            match host.recv() {
+                GuestMsg::FsEvents { events, .. } => seen.extend(events),
+                m => panic!("unexpected {m:?}"),
+            }
+        }
+    };
+    wait_for(
+        &[
+            change(FsEventKind::Modify, &a),
+            change(FsEventKind::Create, &b),
+            change(FsEventKind::Create, &gone),
+            change(FsEventKind::Delete, &gone),
+            // An empty directory is made again (a recursive watcher adds a watch for it); one with
+            // entries is touched in place.
+            change(FsEventKind::Create, &newdir),
+            change(FsEventKind::Modify, &full),
+        ],
+        &mut host,
+    );
+    // The watcher watches the remade directory.
+    let later = format!("{newdir}/later");
+    std::fs::write(&later, b"").unwrap();
+    wait_for(&[change(FsEventKind::Create, &later)], &mut host);
+    // FsReplay: the same, answered once done (replayed: the watch above is a mark on this device).
+    let replayed = format!("{root}/replayed");
+    std::fs::write(&replayed, b"r").unwrap();
+    host.send(HostMsg::FsReplay {
+        req: 77,
+        changes: vec![change(FsEventKind::Create, &replayed)],
+    });
     let deadline = std::time::Instant::now() + TIMEOUT;
-    while !want.iter().all(|w| seen.contains(w)) {
+    let mut answered = false;
+    while !(answered && seen.contains(&change(FsEventKind::Create, &replayed))) {
         assert!(
             std::time::Instant::now() < deadline,
-            "missing events, saw {seen:?}"
+            "no FsReplay answer or event, saw {seen:?}"
         );
         match host.recv() {
             GuestMsg::FsEvents { events, .. } => seen.extend(events),
+            GuestMsg::Result { req: 77, errno, .. } => {
+                assert_eq!(errno, 0);
+                answered = true;
+            }
             m => panic!("unexpected {m:?}"),
         }
     }
+    std::fs::remove_file(&replayed).unwrap();
     // Replays leave content and timestamps alone and no temp files behind.
     let after = std::fs::metadata(&a).unwrap();
     assert_eq!(
@@ -779,7 +822,7 @@ fn fs_notify_replays_external_changes_for_inotify() {
         .map(|e| e.unwrap().file_name())
         .collect();
     names.sort();
-    assert_eq!(names, ["a", "b"]);
+    assert_eq!(names, ["a", "b", "full", "newdir"]);
     std::fs::remove_dir_all(&root).unwrap();
 }
 

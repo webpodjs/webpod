@@ -8,7 +8,7 @@ import { WebPodError } from "../errors.js";
 import { ramBytes, snapshotBinding } from "./binding.js";
 import { constrainedDevice } from "../features.js";
 import { hiddenNote, visibleDeadline, visibleTimeout } from "../timers.js";
-import { createWorkspaceFs } from "../fs/workspace.js";
+import { type WorkspaceFs, createWorkspaceFs } from "../fs/workspace.js";
 import type { NetworkOptions } from "../net/options.js";
 
 export interface EngineOptions {
@@ -55,8 +55,8 @@ export interface EngineOptions {
   blocks?: BlockAttachment[] | (() => Promise<BlockAttachment[]>);
   /** Pod CA certificate for TLS interception, installed once the agent is up. */
   caCertificate?: string;
-  /** Subtrees served outside the agent, e.g. the OPFS workspace. */
-  mounts?: Record<string, PodFs>;
+  /** Subtrees served outside the agent, e.g. the OPFS workspace (`null`: by the agent after all). */
+  mounts?: Record<string, PodFs | null>;
   createWorker?: (url: string, type: "classic" | "module") => EngineWorker;
   loadManifest?: (url: string) => Promise<EngineManifest>;
   onLog?: (level: string, text: string) => void;
@@ -143,9 +143,36 @@ async function mountShares(agent: AgentBackend, shares: ShareAttachment[], host:
     } catch (e) {
       // The virtio channel of a mounted tag is busy: an older agent that did not check.
       if ((e as WebPodError).code === "EBUSY") host.mark(`mounted ${s.mountPoint} (already)`);
-      else onLog?.("warn", `mount ${s.id} on ${s.mountPoint}: ${(e as Error).message}`);
+      else {
+        onLog?.("warn", `mount ${s.id} on ${s.mountPoint}: ${(e as Error).message}`);
+        continue;
+      }
+    }
+    if (s.localPaths?.length) {
+      const r = await bindLocalPaths(agent, s.mountPoint, s.localPaths);
+      if (r) onLog?.("warn", `local paths of ${s.mountPoint}: ${r}`);
+      else host.mark(`local paths of ${s.mountPoint}`);
     }
   }
+}
+
+/**
+ * Keeps `paths` (relative to the share's mount point) on the guest's data disk: each is a
+ * directory under /data/.webpod/local<mountPoint>/, owned like the mount point, bind mounted over
+ * <mountPoint>/<path> (unless already: a resumed guest keeps its mounts). The FS Worker hides the
+ * mount points from the page. Run as root with the initramfs' busybox. Returns stderr on failure.
+ */
+async function bindLocalPaths(agent: AgentBackend, mountPoint: string, paths: string[]): Promise<string> {
+  const bb = "/.webpod/bin/busybox";
+  const script =
+    `b=${bb}; mp=$1; shift; owner=$($b stat -c %u:%g "$mp"); for p; do d="$mp/$p"; s="/data/.webpod/local$mp/$p"; ` +
+    '$b mountpoint -q "$d" && continue; [ -d "$s" ] || { $b mkdir -p "$s" && $b chown "$owner" "$s"; } || exit 1; ' +
+    '$b mkdir -p "$d" && $b mount --bind "$s" "$d" || exit 1; done';
+  const p = agent.spawn({ command: bb, args: ["sh", "-c", script, "sh", mountPoint, ...paths], cwd: "/", user: "0:0" });
+  void p.stdout.cancel().catch(() => {});
+  const err = new Response(p.stderr).text();
+  const { code } = await p.exit.catch(() => ({ code: 1 }));
+  return code === 0 ? "" : (await err.catch(() => "")).trim() || `exit ${code}`;
 }
 
 /** Installs the pod CA in the guest's trust stores; `settled` is its background settle step. */
@@ -393,12 +420,18 @@ async function bootEngine(
   let agent: AgentBackend | undefined;
   const mounts = { ...options.mounts };
   const workspace = fsAttachment?.workspaceMount;
+  let workspaceFs: Partial<WorkspaceFs> | undefined;
   if (workspace) {
     const { port1, port2 } = new MessageChannel();
     fsAttachment!.openPort(port2);
-    mounts[workspace] = (options.createWorkspaceFs ?? createWorkspaceFs)(port1, {
-      onPageChanges: (events) => void agent?.notifyChanges(events).catch(() => {}),
+    workspaceFs = (options.createWorkspaceFs ?? createWorkspaceFs)(port1, {
+      onPageChanges: (events) => agent?.notifyChanges(events).catch(() => false),
     });
+    mounts[workspace] = workspaceFs as PodFs;
+  }
+  // Local paths live on the guest's data disk (bind mounts over the share): the agent serves them.
+  for (const s of fsAttachment?.shares ?? []) {
+    for (const p of s.mountPoint ? (s.localPaths ?? []) : []) mounts[`${s.mountPoint}/${p}`] = null;
   }
   let caSettled: Promise<string[]> | null = null;
   try {
@@ -409,6 +442,8 @@ async function bootEngine(
       mounts,
       helloTimeoutMs: options.bootTimeoutMs ?? 120000,
       resume: snapshot !== undefined,
+      // A guest process starts once the page's changes to the workspace are replayed in the guest.
+      beforeSpawn: () => workspaceFs?.settle?.(),
     });
     agent = a;
     host.mark("agent connected");

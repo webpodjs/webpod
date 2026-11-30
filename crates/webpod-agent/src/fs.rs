@@ -1,13 +1,13 @@
 //! File system operations and inotify watches on behalf of the host.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions};
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -358,6 +358,124 @@ fn push(batch: &mut Vec<FsEvent>, kind: FsEventKind, path: &Path) {
     }
 }
 
+/// A replay to acknowledge (FsReplay): answered with GuestMsg::Result once done.
+pub type Ack = (Out, u32);
+
+/// Queues changes for [`replay`] on one thread, in order: replays of related paths (a directory
+/// and a file in it, a create and a later delete of one path) must neither overlap nor swap. With
+/// `ack` (FsReplay), the batch is skipped while nothing watches its file system with inotify (a
+/// watcher that starts later reads the tree as it is), and answered either way.
+pub fn replay_later(changes: Vec<FsEvent>, ack: Option<Ack>) {
+    type Batch = (Vec<FsEvent>, Option<Ack>);
+    static QUEUE: OnceLock<Mutex<mpsc::Sender<Batch>>> = OnceLock::new();
+    let queue = QUEUE.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Batch>();
+        thread::spawn(move || {
+            let mut marks = InotifyMarks::default();
+            for (changes, ack) in rx {
+                if ack.is_none() || marks.watched(&changes) {
+                    replay(&changes);
+                }
+                if let Some((out, req)) = ack {
+                    out.send(GuestMsg::Result {
+                        req,
+                        errno: 0,
+                        message: String::new(),
+                    })
+                    .ok();
+                }
+            }
+        });
+        Mutex::new(tx)
+    });
+    let _ = queue.lock().map(|tx| tx.send((changes, ack)));
+}
+
+/// The file systems with inotify marks in the guest (any process), read from `/proc/*/fdinfo` at
+/// most every 200 ms.
+#[derive(Default)]
+struct InotifyMarks {
+    devices: HashSet<u64>,
+    read: Option<Instant>,
+    /// The device of the last batch's directory (a stat on 9P costs ~10 ms under TCG).
+    dir: Option<(PathBuf, u64, Instant)>,
+}
+
+impl InotifyMarks {
+    /// Something watches the file system of `changes` (or it cannot tell).
+    fn watched(&mut self, changes: &[FsEvent]) -> bool {
+        let Some(dir) = changes.first().and_then(|c| Path::new(&c.path).parent()) else {
+            return true;
+        };
+        let dev = match &self.dir {
+            Some((d, dev, at)) if d == dir && at.elapsed() < Duration::from_secs(2) => *dev,
+            _ => {
+                let Some(dev) = device_of(dir) else {
+                    return true;
+                };
+                self.dir = Some((dir.to_path_buf(), dev, Instant::now()));
+                dev
+            }
+        };
+        if self
+            .read
+            .is_none_or(|t| t.elapsed() > Duration::from_millis(200))
+        {
+            match inotify_devices() {
+                Ok(d) => self.devices = d,
+                Err(_) => return true,
+            }
+            self.read = Some(Instant::now());
+        }
+        self.devices.contains(&dev)
+    }
+}
+
+/// The kernel device number (as `/proc/*/fdinfo` shows it) of the file system holding `path`, or
+/// of its nearest existing ancestor.
+fn device_of(path: &Path) -> Option<u64> {
+    let dev = path
+        .ancestors()
+        .find_map(|p| fs::symlink_metadata(p).ok())?
+        .dev();
+    Some((u64::from(libc::major(dev)) << 20) | u64::from(libc::minor(dev)))
+}
+
+/// Devices with an inotify mark: `sdev:` of every `inotify` line of every inotify fd.
+fn inotify_devices() -> io::Result<HashSet<u64>> {
+    let mut devices = HashSet::new();
+    for proc in fs::read_dir("/proc")?.flatten() {
+        if !proc
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
+        {
+            continue;
+        }
+        let Ok(fds) = fs::read_dir(proc.path().join("fd")) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            if fs::read_link(fd.path()).ok().as_deref() != Some(Path::new("anon_inode:inotify")) {
+                continue;
+            }
+            let Ok(info) = fs::read_to_string(proc.path().join("fdinfo").join(fd.file_name()))
+            else {
+                continue;
+            };
+            for line in info.lines().filter(|l| l.starts_with("inotify ")) {
+                let sdev = line
+                    .split_whitespace()
+                    .find_map(|f| f.strip_prefix("sdev:"));
+                if let Some(d) = sdev.and_then(|v| u64::from_str_radix(v, 16).ok()) {
+                    devices.insert(d);
+                }
+            }
+        }
+    }
+    Ok(devices)
+}
+
 /// Replays changes made outside the guest so inotify watchers see them (workspace-fs.md §3).
 /// Best effort: a path that no longer matches the change (e.g. modified, then deleted) is skipped.
 pub fn replay(changes: &[FsEvent]) {
@@ -368,25 +486,87 @@ pub fn replay(changes: &[FsEvent]) {
         }
         let _ = match change.kind {
             FsEventKind::Modify => touch_in_place(path),
-            FsEventKind::Create => {
-                let mut tmp = path.as_os_str().to_owned();
-                tmp.push(".~wp");
-                fs::rename(path, &tmp).and_then(|()| fs::rename(&tmp, path))
-            }
-            FsEventKind::Delete => OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
-                .and_then(|_| fs::remove_file(path)),
+            FsEventKind::Create => replay_create(path, || {}),
+            FsEventKind::Delete => replay_delete(path, || {}),
             FsEventKind::Overflow => Ok(()),
         };
     }
 }
 
+/// A create. A file (or symlink, ...) is renamed away and linked back (`IN_MOVED_FROM`,
+/// `IN_CREATE`), which never replaces: if `path` was created again in between (a newer version,
+/// written by the page or by a guest process), that one stays and the renamed-away one is dropped.
+/// 9P has no `RENAME_NOREPLACE` (v9fs refuses rename flags), but `link` fails with `EEXIST` on
+/// the server. A directory: see [`replay_create_dir`]. `between` runs while the entry is away
+/// (tests).
+fn replay_create(path: &Path, between: impl FnOnce()) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.is_dir() {
+        return replay_create_dir(path, &meta, between);
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".~wp");
+    let tmp = PathBuf::from(tmp);
+    fs::rename(path, &tmp)?;
+    between();
+    match fs::hard_link(&tmp, path) {
+        Ok(()) => fs::remove_file(&tmp),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => fs::remove_file(&tmp),
+        // No hard links on this file system: rename back, without replacing where it can.
+        Err(_) => match sys::rename_noreplace(&tmp, path) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => fs::remove_file(&tmp),
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) => {
+                fs::rename(&tmp, path)
+            }
+            r => r,
+        },
+    }
+}
+
+/// A delete: the path is created and unlinked again (`IN_CREATE`, `IN_DELETE`), as long as it is
+/// still the file made here (one made at the path meanwhile stays). `between` runs while it
+/// exists (tests).
+fn replay_delete(path: &Path, between: impl FnOnce()) -> io::Result<()> {
+    // Held open until the check, so that its inode number cannot be reused by another file.
+    let file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    let mine = file.metadata()?;
+    between();
+    let now = fs::symlink_metadata(path)?;
+    if (now.dev(), now.ino()) == (mine.dev(), mine.ino()) {
+        fs::remove_file(path)?;
+    }
+    drop(file);
+    Ok(())
+}
+
+/// A created directory. An empty one (the usual case: the page made it, the files come after its
+/// replay) is removed and made again with its mode, owner and times (`IN_DELETE`, then
+/// `IN_CREATE | IN_ISDIR`, on which recursive watchers add a watch for it). One with entries is
+/// touched in place (`IN_ATTRIB`; watchers that rescan a directory on any event find it):
+/// renaming or removing it would hide its tree for a moment. If it is made again meanwhile, that
+/// one stays.
+fn replay_create_dir(path: &Path, meta: &Metadata, between: impl FnOnce()) -> io::Result<()> {
+    if fs::read_dir(path)?.next().is_some() || fs::remove_dir(path).is_err() {
+        return touch_in_place(path);
+    }
+    between();
+    match DirBuilder::new().mode(0o700).create(path) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+        r => r?,
+    }
+    std::os::unix::fs::chown(path, Some(meta.uid()), Some(meta.gid()))?;
+    fs::set_permissions(path, Permissions::from_mode(meta.mode() & 0o7777))?;
+    set_times(path, meta)
+}
+
 /// utimensat with the current times: IN_ATTRIB without changing anything.
 fn touch_in_place(path: &Path) -> io::Result<()> {
+    set_times(path, &fs::symlink_metadata(path)?)
+}
+
+/// Sets the access and modification times of `path` (not following a symlink) to `meta`'s.
+fn set_times(path: &Path, meta: &Metadata) -> io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
-    let meta = fs::symlink_metadata(path)?;
     let times = [
         libc::timespec {
             tv_sec: meta.atime(),
@@ -411,5 +591,184 @@ fn touch_in_place(path: &Path) -> io::Result<()> {
         Err(io::Error::last_os_error())
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("webpod-replay-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn create_replay_links_the_file_back() {
+        let d = scratch("create");
+        let p = d.join("f");
+        fs::write(&p, b"page").unwrap();
+        let ino = fs::metadata(&p).unwrap().ino();
+        replay_create(&p, || {}).unwrap();
+        assert_eq!(fs::read(&p).unwrap(), b"page");
+        assert_eq!(fs::metadata(&p).unwrap().ino(), ino);
+        assert_eq!(fs::metadata(&p).unwrap().nlink(), 1);
+        assert_eq!(names(&d), ["f"]);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn create_replay_keeps_a_version_written_meanwhile() {
+        let d = scratch("newer");
+        let p = d.join("f");
+        fs::write(&p, b"old").unwrap();
+        // Written again while the replay has it renamed away: the newer one stays.
+        replay_create(&p, || fs::write(&p, b"newer").unwrap()).unwrap();
+        assert_eq!(fs::read(&p).unwrap(), b"newer");
+        assert_eq!(names(&d), ["f"]);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The (mask, name) events queued on a non-blocking inotify fd.
+    fn inotify_events(fd: &OwnedFd) -> Vec<(u32, String)> {
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut out = Vec::new();
+        let n = File::from(fd.try_clone().unwrap())
+            .read(&mut buf)
+            .unwrap_or(0);
+        let mut at = 0;
+        const HEADER: usize = std::mem::size_of::<libc::inotify_event>();
+        while at + HEADER <= n {
+            let field = |o: usize| u32::from_ne_bytes(buf[at + o..at + o + 4].try_into().unwrap());
+            let (mask, len) = (field(4), field(12) as usize);
+            let name = &buf[at + HEADER..at + HEADER + len];
+            let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(len)];
+            out.push((mask, String::from_utf8_lossy(name).into_owned()));
+            at += HEADER + len;
+        }
+        out
+    }
+
+    #[test]
+    fn create_replay_makes_an_empty_directory_again() {
+        let d = scratch("emptydir");
+        let sub = d.join("sub");
+        fs::create_dir(&sub).unwrap();
+        fs::set_permissions(&sub, Permissions::from_mode(0o750)).unwrap();
+        let before = fs::metadata(&sub).unwrap();
+        let fd = sys::inotify_init().unwrap();
+        sys::inotify_add_watch(fd.as_raw_fd(), &d, WATCH_MASK).unwrap();
+        replay_create(&sub, || {}).unwrap();
+        let after = fs::metadata(&sub).unwrap();
+        assert!(after.is_dir());
+        assert_eq!(after.mode() & 0o7777, 0o750);
+        assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
+        assert_eq!(
+            (after.mtime(), after.mtime_nsec()),
+            (before.mtime(), before.mtime_nsec())
+        );
+        // A recursive watcher of the parent sees a directory created, and adds a watch for it.
+        let created = libc::IN_CREATE | libc::IN_ISDIR;
+        assert!(
+            inotify_events(&fd)
+                .iter()
+                .any(|(m, n)| m & created == created && n == "sub"),
+            "no IN_CREATE|IN_ISDIR for sub"
+        );
+        // Made again meanwhile (by the page or a guest process): that one stays.
+        replay_create(&sub, || fs::create_dir(&sub).unwrap()).unwrap();
+        assert!(fs::metadata(&sub).unwrap().is_dir());
+        assert_eq!(names(&d), ["sub"]);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn create_replay_touches_a_directory_with_entries_in_place() {
+        let d = scratch("fulldir");
+        let sub = d.join("sub");
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("x"), b"x").unwrap();
+        let before = fs::metadata(&sub).unwrap();
+        let fd = sys::inotify_init().unwrap();
+        sys::inotify_add_watch(fd.as_raw_fd(), &d, WATCH_MASK).unwrap();
+        // Nothing under it disappears, even for a moment.
+        replay_create(&sub, || panic!("a directory with entries stays")).unwrap();
+        let after = fs::metadata(&sub).unwrap();
+        assert_eq!(after.ino(), before.ino());
+        assert_eq!(
+            (after.mtime(), after.mtime_nsec()),
+            (before.mtime(), before.mtime_nsec())
+        );
+        assert_eq!(names(&sub), ["x"]);
+        let attrib = libc::IN_ATTRIB | libc::IN_ISDIR;
+        assert_eq!(
+            inotify_events(&fd),
+            [(attrib, "sub".to_string())],
+            "only IN_ATTRIB on sub"
+        );
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn delete_replay_leaves_a_file_made_meanwhile() {
+        let d = scratch("delete");
+        let p = d.join("gone");
+        replay_delete(&p, || {}).unwrap();
+        assert!(names(&d).is_empty());
+        // Recreated while the replay's own file was there: it is not unlinked.
+        replay_delete(&p, || {
+            fs::remove_file(&p).unwrap();
+            fs::write(&p, b"new").unwrap();
+        })
+        .unwrap();
+        assert_eq!(fs::read(&p).unwrap(), b"new");
+        // Exists already: nothing to replay.
+        assert!(replay_delete(&p, || panic!("not created")).is_err());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn inotify_marks_are_found_by_device() {
+        let d = scratch("marks");
+        let dev = device_of(&d.join("not/yet/there")).expect("an ancestor exists");
+        assert_eq!(device_of(&d), Some(dev));
+        let fd = sys::inotify_init().unwrap();
+        sys::inotify_add_watch(fd.as_raw_fd(), &d, WATCH_MASK).unwrap();
+        assert!(inotify_devices().unwrap().contains(&dev), "our own mark");
+        let mut marks = InotifyMarks::default();
+        let change = FsEvent {
+            kind: FsEventKind::Create,
+            path: d.join("f").to_string_lossy().into_owned(),
+        };
+        assert!(marks.watched(&[change]));
+        // Nothing to tell a device from: replayed.
+        assert!(marks.watched(&[]));
+        drop(fd);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn rename_noreplace_refuses_an_existing_target() {
+        let d = scratch("noreplace");
+        let (a, b) = (d.join("a"), d.join("b"));
+        fs::write(&a, b"a").unwrap();
+        fs::write(&b, b"b").unwrap();
+        let e = sys::rename_noreplace(&a, &b).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        fs::remove_file(&b).unwrap();
+        sys::rename_noreplace(&a, &b).unwrap();
+        assert_eq!(fs::read(&b).unwrap(), b"a");
+        fs::remove_dir_all(&d).unwrap();
     }
 }

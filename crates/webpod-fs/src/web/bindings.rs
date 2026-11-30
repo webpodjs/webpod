@@ -48,7 +48,7 @@ struct Inner {
     p9: RefCell<P9Server>,
     lock: RefCell<Option<VolumeLock>>,
     fifo: Fifo,
-    events: RefCell<Vec<(&'static str, EventKind, Vec<u8>)>>,
+    events: RefCell<Vec<(&'static str, crate::workspace::Event)>>,
 }
 
 /// Releases the ticket when dropped, also on error paths.
@@ -110,11 +110,7 @@ impl Inner {
         let p9 = std::mem::replace(&mut *self.p9.borrow_mut(), P9Server::new(0));
         let (mut ws, p9, res) = f(ws, p9).await;
         let mut ev = self.events.borrow_mut();
-        ev.extend(
-            ws.take_events()
-                .into_iter()
-                .map(|e| (origin, e.kind, e.path)),
-        );
+        ev.extend(ws.take_events().into_iter().map(|e| (origin, e)));
         *self.p9.borrow_mut() = p9;
         *self.ws.borrow_mut() = Some(ws);
         res
@@ -226,20 +222,24 @@ impl WorkspaceFs {
         })
     }
 
-    /// Changes since the last call: `[{origin, type, path}]`, origin `"page"` or `"guest"`.
+    /// Changes since the last call: `[{origin, type, path, dir?}]`, origin `"page"` or `"guest"`;
+    /// `dir: true` when the entry is a directory.
     #[wasm_bindgen(js_name = takeEvents)]
     pub fn take_events(&self) -> Array {
         let out = Array::new();
-        for (origin, kind, path) in self.inner.events.borrow_mut().drain(..) {
+        for (origin, e) in self.inner.events.borrow_mut().drain(..) {
             let o = Object::new();
             let _ = Reflect::set(&o, &"origin".into(), &origin.into());
-            let t = match kind {
+            let t = match e.kind {
                 EventKind::Create => "create",
                 EventKind::Modify => "modify",
                 EventKind::Delete => "delete",
             };
             let _ = Reflect::set(&o, &"type".into(), &t.into());
-            let _ = Reflect::set(&o, &"path".into(), &text(path));
+            let _ = Reflect::set(&o, &"path".into(), &text(e.path));
+            if e.dir {
+                let _ = Reflect::set(&o, &"dir".into(), &JsValue::TRUE);
+            }
             out.push(&o);
         }
         out

@@ -80,18 +80,50 @@ OPFS tree would make `mv dir`, `ln` and `chmod` slow or impossible. Proposed ins
   the agent replays them through the guest VFS, the technique notify-forwarder uses:
   - modify: `utimensat` with the file's current times -> `IN_ATTRIB` (libuv reports `change`,
     chokidar/vite/nodemon re-stat and see the new mtime);
-  - create: `rename(p, p.~wp)` + `rename(p.~wp, p)` -> `IN_MOVED_FROM/TO` (seen as add);
-  - delete: `open(p, O_CREAT|O_EXCL)` + `unlink(p)` -> `IN_CREATE` + `IN_DELETE`.
-  The host suppresses the events these replays generate on its own side. New agent message
-  (@kite): `FsNotify { changes: [(kind u8, path str)] }`, host -> guest, no reply.
-  - The create replay hides the file while it is renamed away: a guest process opening it in that
-    moment gets ENOENT (15-20% of `writeFile` + immediate `exec cat` did). So a page change
-    that creates or deletes resolves only after its replay: the SDK's `createWorkspaceFs`, when
-    it has a replay consumer (`onPageChanges`), sends mutating RPCs with `settle`; the FS
-    Worker flushes the events at once, notes each page create/delete by path, and answers once the
-    guest's own event for that path (the rename back, the unlink) has come through its 9P server,
-    or after 2 s (nothing mounted, or no agent replaying). Modifies do not wait. Cost: about 50 ms
-    per created file under TCG (Chromium), shared by concurrent writes.
+  - create of a file (or symlink,...): `rename(p, p.~wp)`, `link(p.~wp, p)`, `unlink(p.~wp)` ->
+    `IN_MOVED_FROM`, then `IN_CREATE` (seen as add). Linking back never replaces: if `p` was
+    written again meanwhile (by the page or a guest process), that newer version stays and the
+    renamed-away one is dropped. 9P has no `RENAME_NOREPLACE` (v9fs refuses rename flags with
+    `EINVAL`), but `link` fails with `EEXIST` in the FS Worker; without hard links the agent
+    falls back to `renameat2(RENAME_NOREPLACE)`, then to `rename`;
+  - create of a directory: an empty one (the usual case: files come after its replay) is removed
+    and made again with its mode and owner -> `IN_DELETE`, `IN_CREATE | IN_ISDIR`, on which
+    recursive watchers (watchdog, notify, `inotifywait -r`) add a watch for it. One that already
+    has entries is touched in place (`IN_ATTRIB`): renaming or removing it would hide its whole
+    tree for a moment. Trade-off: watchers that rescan a directory on any event (chokidar, so vite;
+    watchpack) find it and its entries, but those that add watches only on `IN_CREATE`/
+    `IN_MOVED_TO` do not watch its tree. So the SDK's `mkdir(p, { recursive: true })` makes one
+    level at a time when there is a replay consumer, each replayed while still empty;
+  - delete: `open(p, O_CREAT|O_EXCL)` + `unlink(p)` -> `IN_CREATE` + `IN_DELETE`; only the file
+    the replay made is unlinked (one made at `p` meanwhile stays).
+  The agent replays the batches in order, on one thread: replays of related paths (a directory and
+  a file in it, a create and a later delete) neither overlap nor swap. Agent message (@kite):
+  `FsNotify { changes: [(kind u8, path str)] }`, host -> guest, no reply.
+  - The FS Worker tracks each page create and delete until the guest's own events for that path
+    (`packages/fs-worker/src/replays.js`): for a file, `create p` and the removal of `p.~wp`;
+    for a directory, `create` or `modify`; for a delete, `delete`. As the agent replays in
+    order, one replay done means the ones before it are done too (or were skipped: their path had
+    changed). Pending replays are given up after 2 s without progress (nothing mounted, or no
+    agent replaying). The guest's replay events, and every name ending in `.~wp`, are not
+    reported to `pod.fs.watch()`.
+  - A replay hides the file for a moment. Page operations on a path being replayed (the path,
+    under it or above it) wait for that replay first, so a page write never lands in the gap, and
+    each level of a `mkdir -p` waits for its parent's replay. Reads wait only for a replay of the
+    path itself (a replay hides no tree), and a listing of its directory shows the page's view
+    meanwhile: a created entry under its own name rather than `<name>.~wp`, a deleted one not
+    back. So a file tree refreshed after a burst of page creates shows them at once, while the
+    guest is still replaying them. A guest process the SDK starts
+    waits for the replays of the page changes made before it: `beforeSpawn` in the agent
+    backend runs the workspace's `settle()` (the `settle` RPC: the ops sent before it, then
+    their replays), and the spawn and its stdin are sent after it. Page changes themselves
+    resolve at once: 300 sequential `writeFile`s take 0.8 s instead of 26 s (Chromium); the next
+    `exec` then waits for the replays, about 45-65 ms each under TCG (4 9P operations), so ~30 s
+    for those 300. Older SDKs send mutating RPCs with `settle: true`, answered after the replays.
+  - Agents with `fs-replay` answer each batch (`FsReplay`, docs/agent-protocol.md) once it is
+    replayed, and skip it while no process in the guest has an inotify mark on that file system:
+    the SDK tells the FS Worker (`{ op: "replayed", args: [seq] }`, the seq its event broadcast
+    reached), which then needs no guest event. Without watchers, the exec after 300 writes waits
+    2.8 s instead of 30 s; with one, every change is replayed as before.
 
 ## 4. SDK and tabs
 
@@ -101,11 +133,28 @@ OPFS tree would make `mv dir`, `ln` and `chmod` slow or impossible. Proposed ins
   error `PodFs` (FS-050). Phase 2: other tabs proxy `PodFs` calls to the lock holder through a
   `BroadcastChannel`.
 
-## 5. Recommendation outside the shared volume
+## 5. Local paths: kept on the data disk
 
-`node_modules`, `.git/objects` and build caches do not need to be visible to the page. Let the
-SDK declare `localPaths` that the guest bind-mounts from the ext4 data disk over
-`/workspace/<path>`: native ext4 speed for `npm install`, persistence unchanged.
+`node_modules`, `.venv`, `target/` and other build output do not need to be visible to the page.
+`workspace.localPaths` (FS Worker init; default `["node_modules"]`, `[]` for none) lists such
+directories, relative to the mount point:
+
+- The FS Worker reports them with the 9p volume (`localPaths`), leaves them out of the page's
+  directory listings and drops their events (the mount point the guest creates included).
+- After mounting the share, the SDK has the agent bind mount `/data/.webpod/local<mount
+  point>/<path>` (created owned like the mount point) over `<mount point>/<path>`, in one busybox
+  `sh` run as root, skipping paths already mounted (a resumed guest keeps its mounts; after a
+  remount they are bound again). The guest reads and writes them at ext4 speed; they persist on
+  the data disk and are part of its snapshots.
+- `pod.fs` routes `<mount point>/<path>` to the agent (a `null` mount in the fs router), so the
+  page can still read and write them, through the guest.
+- Only those exact paths: `/workspace/app/node_modules` is not covered by `"node_modules"` (list
+  `"app/node_modules"`).
+
+Offline `npm install express` (65 packages, 566 files; node image, Chromium): 300 s with
+`node_modules` local vs 325 s on the share (npm's own JavaScript dominates under TCG), then
+`require("express")` 40 vs 66 s and `rm -rf node_modules/*` 5.5 vs 16 s: the more files and
+lookups, the larger the difference.
 
 ## 6. Plan and measurements
 
