@@ -12,3 +12,12 @@ main { display: grid; grid-template-rows: 1fr 260px; min-width: 0; }
 .preview { display: flex; flex-direction: column; border-left: 1px solid #333; background: #fff; }
 .preview iframe { flex: 1; }
 .empty { padding: 1em; color: #888; }
+
+/* Phones: one column (files, the editor and the terminal, then the preview) in a page that scrolls. */
+@media (max-width: 760px) {
+  html, body, #root { height: auto; }
+  .ide { grid-template-columns: 1fr; height: auto; }
+  aside { border-right: 0; border-bottom: 1px solid #333; max-height: 18vh; }
+  main { grid-template-rows: 42vh 32vh; }
+  .preview { border-left: 0; border-top: 1px solid #333; height: 75vh; }
+}
