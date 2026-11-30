@@ -1,7 +1,10 @@
 use js_sys::{Function, Promise, Reflect};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
-use web_sys::{IdbFactory, IdbRequest, IdbTransaction, StorageManager};
+use web_sys::{
+    FileSystemFileHandle, FileSystemSyncAccessHandle, IdbFactory, IdbRequest, IdbTransaction,
+    StorageManager,
+};
 
 use crate::error::Error;
 
@@ -23,6 +26,42 @@ pub(crate) fn js_err(v: JsValue) -> Error {
         return named(e.name(), e.message());
     }
     Error::Io(v.as_string().unwrap_or_else(|| format!("{v:?}")))
+}
+
+/// Resolves after `ms` (a macrotask even for 0, so that queued requests go first).
+pub(crate) async fn sleep_ms(ms: u32) {
+    let p = Promise::new(&mut |res, _| {
+        if let Some(f) = Reflect::get(&js_sys::global(), &"setTimeout".into())
+            .ok()
+            .and_then(|f| f.dyn_into::<Function>().ok())
+        {
+            let _ = f.call2(&JsValue::NULL, &res, &JsValue::from(ms));
+        } else {
+            let _ = res.call0(&JsValue::NULL);
+        }
+    });
+    let _ = JsFuture::from(p).await;
+}
+
+/// Waits before the retries of a refused `createSyncAccessHandle` (ms).
+const SYNC_HANDLE_RETRIES: [u32; 4] = [20, 100, 500, 1000];
+
+/// `fh.createSyncAccessHandle()`, retried after 20, 100, 500 and 1000 ms when it fails: Safari
+/// refuses it now and then on a fresh origin or under load ("I/O error") and grants
+/// it a moment later. A full origin (ENOSPC) is not retried.
+pub(crate) async fn sync_access_handle(
+    fh: &FileSystemFileHandle,
+) -> Result<FileSystemSyncAccessHandle, Error> {
+    let mut waits = SYNC_HANDLE_RETRIES.iter();
+    loop {
+        match await_promise(fh.create_sync_access_handle()).await {
+            Ok(h) => return Ok(h.unchecked_into()),
+            Err(e) => match waits.next() {
+                Some(&ms) if !matches!(e, Error::NoSpace(_)) => sleep_ms(ms).await,
+                _ => return Err(e),
+            },
+        }
+    }
 }
 
 pub(crate) fn get(target: &JsValue, key: &str) -> Result<JsValue, Error> {

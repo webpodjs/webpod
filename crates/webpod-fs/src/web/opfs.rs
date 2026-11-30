@@ -4,7 +4,7 @@ use web_sys::{
     FileSystemGetFileOptions, FileSystemReadWriteOptions, FileSystemSyncAccessHandle,
 };
 
-use super::js::{await_promise, js_err, storage};
+use super::js::{await_promise, js_err, storage, sync_access_handle};
 use crate::device::{BlockDevice, Geometry, fill_zeroes};
 use crate::error::{Error, Result};
 
@@ -31,9 +31,7 @@ impl OpfsBlockDevice {
             "bad block size {block_size}"
         );
         let file = file_handle(path, !read_only).await?;
-        let handle: FileSystemSyncAccessHandle = await_promise(file.create_sync_access_handle())
-            .await?
-            .unchecked_into();
+        let handle = sync_access_handle(&file).await?;
         Ok(Self {
             handle,
             geometry: Geometry {

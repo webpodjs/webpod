@@ -8,7 +8,7 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{FileSystemDirectoryHandle, FileSystemReadWriteOptions, FileSystemSyncAccessHandle};
 
 use super::chunk_cache::{file, subdir};
-use super::js::{await_promise, js_err, storage};
+use super::js::{await_promise, js_err, sleep_ms, storage};
 use super::{VolumeLock, probe_opfs_sync};
 use crate::error::{Error, Result};
 use crate::workspace::{
@@ -203,21 +203,6 @@ fn signal() -> (Promise, Function) {
     let mut resolve = None;
     let p = Promise::new(&mut |res, _| resolve = Some(res));
     (p, resolve.expect("executor runs synchronously"))
-}
-
-/// Resolves after `ms` (a macrotask even for 0, so that queued requests go first).
-async fn sleep_ms(ms: u32) {
-    let p = Promise::new(&mut |res, _| {
-        if let Some(f) = Reflect::get(&js_sys::global(), &"setTimeout".into())
-            .ok()
-            .and_then(|f| f.dyn_into::<Function>().ok())
-        {
-            let _ = f.call2(&JsValue::NULL, &res, &JsValue::from(ms));
-        } else {
-            let _ = res.call0(&JsValue::NULL);
-        }
-    });
-    let _ = JsFuture::from(p).await;
 }
 
 /// Removes `ino`'s object; one that does not exist counts as removed.

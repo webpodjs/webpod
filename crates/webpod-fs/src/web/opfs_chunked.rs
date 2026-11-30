@@ -5,7 +5,7 @@ use wasm_bindgen::JsCast;
 use web_sys::{FileSystemDirectoryHandle, FileSystemReadWriteOptions, FileSystemSyncAccessHandle};
 
 use super::chunk_cache::{file, subdir};
-use super::js::{await_promise, js_err, storage};
+use super::js::{await_promise, js_err, storage, sync_access_handle};
 use crate::device::{BlockDevice, Geometry, fill_zeroes};
 use crate::error::{Error, Result};
 
@@ -115,9 +115,11 @@ impl OpfsChunkedDevice {
         let fh = file(&self.dir, &i.to_string(), true)
             .await?
             .expect("created");
-        let h: FileSystemSyncAccessHandle = await_promise(fh.create_sync_access_handle())
-            .await?
-            .unchecked_into();
+        let h = sync_access_handle(&fh).await?;
+        if !self.present[i as usize] {
+            // A new chunk starts empty, even over a file whose removal failed (see remove).
+            h.truncate_with_f64(0.0).map_err(js_err)?;
+        }
         self.present[i as usize] = true;
         self.open.insert(i, (h.clone(), self.clock));
         Ok(Some(h))
@@ -134,7 +136,18 @@ impl OpfsChunkedDevice {
         match await_promise(self.dir.remove_entry(&i.to_string())).await {
             Ok(_) => Ok(()),
             Err(Error::Io(m)) if m.starts_with("NotFoundError") => Ok(()),
-            Err(e) => Err(e),
+            Err(_) => {
+                // WebKit refuses to remove a file right after its handle closed: empty it
+                // instead, which reads as zeros now and after a reopen alike (its quota stays
+                // until the chunk is written again).
+                if let Some(fh) = file(&self.dir, &i.to_string(), false).await? {
+                    let h = sync_access_handle(&fh).await?;
+                    let res = h.truncate_with_f64(0.0).and_then(|_| h.flush());
+                    h.close();
+                    res.map_err(js_err)?;
+                }
+                Ok(())
+            }
         }
     }
 
