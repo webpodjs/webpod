@@ -88,6 +88,7 @@ that module, it has no side effects in a page).
 | `devices` | sha256 (hex) of the device layout, below | virtio device state refers to the PCI layout |
 | `kernel` | `<kernel.vmlinux>+<kernel.initramfs>` (`manifest.kernel`, sha256 hex of each); a string `kernel` is used as is; tools only, without it: the sha256 of the `-kernel` and `-initrd` files of `args`, joined by `+` | the code in RAM |
 | `cmdline` | the `-append` value of `args` (the engine's default command line and `kernelCmdline`), spaces replaced by `+` | |
+| `cpu` | the `-cpu` value of `args` (today `qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt`); only when `args` has `-cpu`: engines before 0.1.2 have neither, and a key both sides lack matches | the CPUID the guest kernel and programs chose their code paths by |
 | `image` | root image manifest id (added by the FS Worker) | the guest page cache holds root disk blocks |
 
 All values are printable ASCII without spaces, at most 256 bytes. The FS Worker normalizes what it

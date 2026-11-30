@@ -117,7 +117,9 @@ pub fn binding(
         ("cmdline", arg(args, "-append")?.replace(' ', "+")),
     ];
     let mut out = BTreeMap::new();
-    for (k, v) in values {
+    // The CPU model, for engines that pass one (older ones have no -cpu and no such key).
+    let cpu = arg(args, "-cpu").ok().map(|c| ("cpu", c.to_string()));
+    for (k, v) in values.into_iter().chain(cpu) {
         if v.len() > 256 || !v.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(format!(
                 "binding {k}: {v:?} is not 1-256 printable characters"

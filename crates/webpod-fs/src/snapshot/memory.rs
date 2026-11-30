@@ -209,12 +209,17 @@ impl LoadedRam {
 
 /// The metadata keys a memory snapshot is bound to (docs/design/snapshot.md, section 2).
 pub const BINDING_KEYS: &[&str] = &[
-    "engine", "machine", "cpus", "ram", "devices", "kernel", "cmdline", "image",
+    "engine", "machine", "cpus", "ram", "devices", "kernel", "cmdline", "image", "cpu",
 ];
+
+/// Binding keys that older engines do not have (`cpu`: their QEMU arguments have no `-cpu`):
+/// absent from both the snapshot and the machine, they match.
+const OPTIONAL_BINDING_KEYS: &[&str] = &["cpu"];
 
 /// Compares a snapshot's binding metadata with the machine about to resume it. Returns the
 /// mismatching keys (`key: snapshot != current`); empty means compatible. A key the snapshot
-/// lacks is a mismatch: an incomplete header never resumes.
+/// lacks is a mismatch (an incomplete header never resumes), but for an optional key that the
+/// machine lacks too.
 pub fn check_binding(
     snapshot: &BTreeMap<String, String>,
     current: &BTreeMap<String, String>,
@@ -223,7 +228,8 @@ pub fn check_binding(
         .iter()
         .filter_map(|k| {
             let (a, b) = (snapshot.get(*k), current.get(*k));
-            (a.is_none() || a != b).then(|| {
+            let both_absent = a.is_none() && b.is_none() && OPTIONAL_BINDING_KEYS.contains(k);
+            ((a.is_none() && !both_absent) || a != b).then(|| {
                 format!(
                     "{k}: {} != {}",
                     a.map_or("(missing)", String::as_str),
@@ -355,5 +361,22 @@ mod tests {
         a.remove("kernel");
         let m = check_binding(&a, &b);
         assert_eq!(m, ["ram: 512M != x", "kernel: (missing) != x"]);
+    }
+
+    #[test]
+    fn cpu_binds_when_either_side_has_it() {
+        let mut a: BTreeMap<String, String> = BINDING_KEYS
+            .iter()
+            .filter(|k| **k != "cpu")
+            .map(|k| (k.to_string(), "x".to_string()))
+            .collect();
+        let mut b = a.clone();
+        assert!(check_binding(&a, &b).is_empty(), "older engine on both sides");
+        b.insert("cpu".into(), "qemu64,+popcnt".into());
+        assert_eq!(check_binding(&a, &b), ["cpu: (missing) != qemu64,+popcnt"]);
+        a.insert("cpu".into(), "qemu64".into());
+        assert_eq!(check_binding(&a, &b), ["cpu: qemu64 != qemu64,+popcnt"]);
+        b.remove("cpu");
+        assert_eq!(check_binding(&a, &b), ["cpu: qemu64 != (missing)"]);
     }
 }

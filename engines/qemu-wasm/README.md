@@ -24,6 +24,7 @@ pinned to commit `0ef7b4e2`.
 | `patches/0004-tci-direct-calls.patch` | TCI (TBs below the JIT threshold) calls helpers through typed function pointers instead of libffi, which emscripten implements in JavaScript |
 | `patches/0005-jmp-cache-pcrel.patch` | invalidating a TB drops only its own entries from the CPUs' jump caches, not the whole caches (x86 TBs are PC-relative) |
 | `patches/0006-jit-evict-clock.patch` | JIT eviction: an eighth at a time with a second chance for entries that ran (CLOCK); evicted TBs warm up in TCI again (see "TB regions") |
+| `patches/0007-ctpop.patch` | `ctpop` (x86 POPCNT): the backend took the wrong operands, and the 32-bit wasm left an i32 in an i64 register (see "Guest boot") |
 | `guest/` | kernel config and patches (`guest/patches/`), initramfs `/init`, guest Dockerfile |
 | `demo/` | demo page, static server, Playwright boot test |
 
@@ -93,6 +94,16 @@ under a native QEMU's TCG it runs at the host rate, so guest time runs fast whil
 snapshot` boots natively and is right again once the snapshot resumes here (QEMU carries the tick
 count across). With a TSC clocksource the kernel's `NO_HZ_IDLE` works: an idle guest takes ~7 timer
 interrupts a second instead of 100.
+
+The CPU model is `qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt` (x86-64-v2; `CPU_MODEL` in
+`qemu-args.js`, so `webpod-build snapshot` boots the same one natively and snapshot bindings record
+it as `cpu`). Plain `qemu64` has none of the four: V8 then has no Wasm SIMD, which guest tools
+need (`es-module-lexer` in vite 8 and vitest 5). No AVX: TCG emulates it in helpers. With the new
+model V8's own code is faster too (Chromium, same engine: a node workload 79-100 s -> 72-86 s,
+`npm install --offline express` 204/157 s -> 175/154 s, a `node -e` loop -25 %). POPCNT
+needed `patches/0007-ctpop.patch`: the wasm32 backend emitted `ctpop` with the wrong operands (a
+guest whose kernel patches its `hweight` to POPCNT hung at boot, in TCI as in wasm), and its 32-bit
+form left an i32 where the module expects an i64 (the module failed validation).
 
 `guest/init` (initramfs PID 1):
 
