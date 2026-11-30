@@ -237,6 +237,7 @@ export function createWorkspaceFs(port: MessagePort, options: WorkspaceFsOptions
     chmod: (path, mode) => change(call("chmod", path, mode).then(() => {})),
     symlink: (target, path) => change(call("symlink", target, path).then(() => {})),
     readlink: (path) => call<string>("readlink", path),
+    sync,
     async watch(path, listener, opts = {}): Promise<FsWatcher> {
       const w = { path: path.length > 1 ? path.replace(/\/+$/, "") : path, recursive: opts.recursive ?? false, listener };
       watchers.add(w);

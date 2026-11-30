@@ -107,6 +107,11 @@ export interface PodFs {
   readlink(path: string): Promise<string>;
   /** Calls `listener` with batches of coalesced changes under `path`. */
   watch(path: string, listener: (events: FsEvent[]) => void, options?: { recursive?: boolean }): Promise<FsWatcher>;
+  /**
+   * Everything written so far on storage: a barrier after writes with `durable: false`
+   * (`importTar` writes so, then syncs once). Optional: a PodFs without it writes durably.
+   */
+  sync?(): Promise<void>;
 }
 
 export interface BackendSpawnRequest {

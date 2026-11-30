@@ -197,6 +197,9 @@ export interface BootEvent {
 
 const now = () => (typeof performance === "object" ? performance.now() : Date.now());
 
+/** PodHost.stop() waits at most this long for the devices to detach after the engine stopped. */
+const DETACH_TIMEOUT_MS = 5000;
+
 /** Starts an engine Worker and attaches the host ends of its device rings (docs/host-engine.md). */
 export class PodHost {
   /** Boot milestones (manifest, worker, channels, started, attached; the backend adds console and agent events). */
@@ -538,7 +541,8 @@ export class PodHost {
   /**
    * Asks the engine to stop; terminates the Worker if it has not exited after `timeoutMs`. Resolves
    * once the devices are detached too: the FS Worker has flushed the disks and the workspace (or
-   * its grace period ran out), so the page may close right after.
+   * its grace period ran out: DeviceWorker.stop, 2 s), so the page may close right after; at most
+   * DETACH_TIMEOUT_MS for all of them.
    */
   async stop(timeoutMs = 2000): Promise<EngineExit> {
     if (!this.#stopped) {
@@ -548,7 +552,10 @@ export class PodHost {
       clearTimeout(timer);
     }
     this.terminate();
-    await this.#detached;
+    // Bounded: device Workers stop within their own grace (2 s), custom devices may not.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([this.#detached, new Promise<void>((r) => (timer = setTimeout(r, DETACH_TIMEOUT_MS)))]);
+    clearTimeout(timer);
     return this.exited;
   }
 

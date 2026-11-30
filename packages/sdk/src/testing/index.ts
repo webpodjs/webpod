@@ -100,6 +100,8 @@ class MemoryFs implements PodFs {
     });
   }
 
+  async sync(): Promise<void> {}
+
   async writeFile(path: string, data: Uint8Array | string | ReadableStream<Uint8Array>, options: { mode?: number; durable?: boolean } = {}): Promise<void> {
     const { dir, name } = this.#parent(path);
     const existing = dir.children.get(name);
