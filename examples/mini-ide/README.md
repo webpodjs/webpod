@@ -19,9 +19,11 @@ up in about 5 s instead of 15 to 20; without one it boots Linux.
 `vite build` writes a static site; `WEBPOD_COPY_IMAGES=1` also copies the image into it
 (see `docs/deploy.md` for hosting).
 
-The preview runs on an origin of its own (the plugin's `previewOrigin`: `http://localhost:5174` next
-to the IDE on `:5173`), so the project's pages cannot reach the IDE's storage or pods. A deployed
-build hosts `dist-preview/` on another site and sets `previewOrigin: { url, hosts }`
+Under `vite dev` the preview runs on an origin of its own (the plugin's `previewOrigin`:
+`http://localhost:5174` next to the IDE on `:5173`), so the project's pages cannot reach the IDE's
+storage or pods. A build does the same with `WEBPOD_PREVIEW_URL` (where `dist-preview/` is hosted,
+on another site; `{id}` for an origin per preview) and `WEBPOD_PREVIEW_HOSTS` (the IDE's origins);
+without them it previews on the IDE's own origin, so host it on an origin of its own
 (`docs/deploy.md`, "Previews and isolation").
 
 What it uses: `@webpod/vite-plugin` (isolation headers, assets, `bootPod`, `previewOrigin`), `@webpod/react`

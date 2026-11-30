@@ -5,7 +5,7 @@ import webpod from "@webpod/vite-plugin";
 // WEBPOD_ENGINE: the engine build (engine-manifest.json, ...); WEBPOD_IMAGES: webpod-build output
 // with a node image (images/build.sh node).
 const repo = new URL("../../", import.meta.url).pathname;
-export default defineConfig({
+export default defineConfig(({ command }) => ({
   plugins: [
     react(),
     webpod({
@@ -15,9 +15,15 @@ export default defineConfig({
       path: process.env.WEBPOD_PATH,
       // Images are large: host them next to the app rather than in every build.
       copy: { images: process.env.WEBPOD_COPY_IMAGES === "1" },
-      // The preview runs the project's own code: on an origin of its own (the next port), apart
-      // from the IDE's storage and pods. A deployed build sets url and hosts (docs/deploy.md).
-      previewOrigin: true,
+      // The preview runs the project's own code: on an origin of its own, apart from the IDE's
+      // storage and pods (docs/deploy.md, "Previews and isolation"). vite dev and vite preview: the
+      // next port. A build: WEBPOD_PREVIEW_URL, where dist-preview/ is hosted ({id}: an origin per
+      // preview), and WEBPOD_PREVIEW_HOSTS, the IDE's origins (comma-separated); without them it
+      // previews on the IDE's own origin.
+      previewOrigin:
+        command === "build" && !process.env.WEBPOD_PREVIEW_URL
+          ? false
+          : { url: process.env.WEBPOD_PREVIEW_URL, hosts: process.env.WEBPOD_PREVIEW_HOSTS?.split(",") },
     }),
   ],
-});
+}));
