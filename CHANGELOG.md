@@ -16,6 +16,9 @@ every commit.
   invalidating a block no longer flushes the jump caches. `npm install --offline express`
   (Chromium) takes about 150-170 s instead of 209 s; busybox and node workloads stay flat for
   12 min. `jitThreshold` stays 4000 (1500 is slower on every workload measured).
+- **Watchers in the guest see changes on `/workspace`** (inotify: vite, nodemon, watchdog). The
+  guest kernel's 9p client made a new inode for every lookup without a cache, so a watch never saw
+  an event. The kernel changes: boot snapshots have to be made again.
 
 ## v0.1.0 (2026-11-30)
 
