@@ -186,6 +186,11 @@ fn websocket_errors() {
     let r = read_response(&mut h, s);
     assert_eq!(r.status, 502);
     assert_eq!(r.header("x-webpod-error"), Some("network"));
+    // The flow finished early (an error answer): once it goes, nothing of it stays behind.
+    h.tcp(s).close();
+    h.run_until(|h| h.stack.stats().tcp_flows == 0);
+    let st = h.stack.stats();
+    assert_eq!((st.websockets, st.http_exchanges, st.streams), (0, 0, 0));
 
     // Denied by policy.
     let mut router = Router::default();

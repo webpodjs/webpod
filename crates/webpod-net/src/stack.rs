@@ -197,6 +197,14 @@ impl Flow {
     fn pending_out(&self) -> usize {
         self.out.len() + self.raw_out.len()
     }
+
+    /// Nothing more to do but flush and close (or reset): `Done`, keeping what to release.
+    fn finish(&mut self) {
+        let kind = std::mem::replace(&mut self.kind, FlowKind::Done);
+        if !matches!(kind, FlowKind::Sniff | FlowKind::Done) {
+            self.retired = Some(kind);
+        }
+    }
 }
 
 struct Flow {
@@ -220,6 +228,9 @@ struct Flow {
     close_when_flushed: bool,
     closed: bool,
     abort: bool,
+    /// What the flow was before `finish` made it `Done` (an error answer, a TLS failure, an
+    /// abort): its exchange, stream or WebSocket is released with the flow all the same.
+    retired: Option<FlowKind>,
 }
 
 enum FlowKind {
@@ -1234,6 +1245,7 @@ impl NetStack {
                 close_when_flushed: false,
                 closed: false,
                 abort: false,
+                retired: None,
             },
         );
     }
@@ -1486,7 +1498,7 @@ fn service_flow<E: Egress>(
     }
     if flow.abort {
         socket.abort();
-        flow.kind = FlowKind::Done;
+        flow.finish();
         return true;
     }
     if flow.close_when_flushed && flow.pending_out() == 0 && !flow.closed {
@@ -1537,7 +1549,7 @@ fn tls_decrypt(flow: &mut Flow) {
         flow.raw_in.clear();
         flow.inbuf.clear();
         flow.out.clear();
-        flow.kind = FlowKind::Done;
+        flow.finish();
         flow.close_when_flushed = true;
         flow.close_notify_sent = true;
     }
@@ -1570,7 +1582,20 @@ fn release_flow(
     streams: &mut HashMap<StreamId, SocketHandle>,
     websockets: &mut HashMap<WebSocketId, SocketHandle>,
 ) {
-    match &flow.kind {
+    release_kind(&flow.kind, egress, exchanges, streams, websockets);
+    if let Some(kind) = &flow.retired {
+        release_kind(kind, egress, exchanges, streams, websockets);
+    }
+}
+
+fn release_kind(
+    kind: &FlowKind,
+    egress: &mut impl Egress,
+    exchanges: &mut HashMap<ExchangeId, SocketHandle>,
+    streams: &mut HashMap<StreamId, SocketHandle>,
+    websockets: &mut HashMap<WebSocketId, SocketHandle>,
+) {
+    match kind {
         FlowKind::Http(conn) => {
             if let Some(ex) = &conn.exchange {
                 if exchanges.remove(&ex.id).is_some() {
@@ -1631,7 +1656,7 @@ fn advance<E: Egress>(flow: &mut Flow, ctx: &mut Ctx<'_, E>) {
             Some(s) => s,
             None if flow.guest_eof && flow.inbuf.is_empty() => {
                 flow.close_when_flushed = true;
-                flow.kind = FlowKind::Done;
+                flow.finish();
                 return;
             }
             None if timed_out || flow.guest_eof => Sniffed::Other,
@@ -1825,7 +1850,7 @@ fn start_websocket<E: Egress>(flow: &mut Flow, head: RequestHead, ctx: &mut Ctx<
             .extend_from_slice(&error_response(status, kind, msg, false));
         flow.inbuf.clear();
         flow.close_when_flushed = true;
-        flow.kind = FlowKind::Done;
+        flow.finish();
     };
     let Some(key) = headers::get(&head.headers, "sec-websocket-key").map(str::to_string) else {
         return fail(flow, 400, "protocol", "missing Sec-WebSocket-Key");
