@@ -25,6 +25,23 @@ every commit.
   error and its stack; the engine Worker also logs uncaught errors and a main loop that stops for
   3 s.
 
+- **Page writes are on storage when `writeFile` resolves** (v0.1.0 known issue "unflushed
+  writes"): the guest fsyncs the file and its directory (agents with `fs-sync`), `/workspace`
+  syncs, `{ durable: false }` opts out; `pod.fs.sync()` is a barrier after such writes
+  (`importTar` writes so and syncs once: 1000 files in 34 s instead of 65). The page flushes the
+  guest and the FS Worker on `pagehide` and when hidden, and `pod.dispose()` returns once the FS
+  Worker has flushed.
+- **Page changes to `/workspace` reach the guest reliably**: they are replayed in the guest
+  (inotify) without racing its own writes, a spawn waits for the replays of earlier page writes,
+  `node_modules` stays on the guest's data disk (`localPaths`), and `writeFile` no longer fails
+  with ENOENT while a replay runs.
+
+### Added
+
+- **A pod's other tabs share its `/workspace`**: the tab holding it serves it to the others over a
+  `BroadcastChannel` (each its own 9P session, live changes both ways) and the next tab takes it
+  over when the holder closes (`docs/design/workspace-fs.md` §4; `workspace.shareTabs: false` to
+  keep phase 1's in-memory copy).
 ## v0.1.0 (2026-11-30)
 
 The first release: Linux pods in a browser tab, from the npm packages, a GPL engine distributed
