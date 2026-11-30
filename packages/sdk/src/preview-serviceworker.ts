@@ -129,7 +129,11 @@
     const d = event.data as { type?: string; podId?: string } | null;
     const source = event.source as Client | null;
     if (!d || typeof d.podId !== "string" || !source) return;
-    if (d.type === "webpod-register") owners.set(d.podId, source.id);
+    if (d.type === "webpod-register") {
+      owners.set(d.podId, source.id);
+      // The page waits for it before handing out preview URLs.
+      event.ports?.[0]?.postMessage({ registered: d.podId });
+    }
     if (d.type === "webpod-unregister" && owners.get(d.podId) === source.id) owners.delete(d.podId);
     if (d.type === "webpod-ws" && event.ports[0]) {
       // A preview document's WebSocket (shim): hand its port to the page that owns the pod.

@@ -66,14 +66,24 @@
       }
       try {
         const w = await active;
+        // A new bridge (the page reloaded the frame's parent?): the old one's pods are not served.
         bridge?.close();
+        for (const podId of pods) w.postMessage({ type: "webpod-unregister", podId });
+        pods.clear();
         bridge = port;
         port.onmessage = (e: MessageEvent<Bridge>) => {
           const m = e.data;
           if (!m || typeof m.podId !== "string") return;
           if (m.type === "register") {
-            pods.add(m.podId);
-            w.postMessage({ type: "webpod-register", podId: m.podId });
+            const podId = m.podId;
+            pods.add(podId);
+            // Confirmed once the worker knows its owner, so the page hands out the URL only then.
+            const ch = new MessageChannel();
+            ch.port1.onmessage = () => {
+              ch.port1.close();
+              port.postMessage({ type: "registered", podId });
+            };
+            w.postMessage({ type: "webpod-register", podId }, [ch.port2]);
           } else if (m.type === "unregister") {
             pods.delete(m.podId);
             w.postMessage({ type: "webpod-unregister", podId: m.podId });

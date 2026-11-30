@@ -75,11 +75,34 @@ interface Relay {
   scope: string;
   /** Pods registered through it: the only ones it may open ports of. */
   pods: Map<string, NetPortSink>;
+  /** Registrations the relay has not confirmed yet, by pod. */
+  registering: Map<string, () => void>;
 }
 
 /** Relays by URL, while they attach; then also in `attached`. */
 const relays = new Map<string, Promise<Relay>>();
 const attached = new Map<string, Relay>();
+/** Counts unexposePod calls by pod: an exposePort that awaited across one registers nothing. */
+const generations = new Map<string, number>();
+
+/** Resolves once the preview worker knows the owner (`registered`), or after `ms` (older workers). */
+function confirmed(register: (done: () => void) => void, ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    register(() => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+}
+
+/** Removes a relay that serves no pod any more: its documents get "Pod not running". */
+function dropRelay(url: string, relay: Relay): void {
+  attached.delete(url);
+  relays.delete(url);
+  relay.bridge.close();
+  relay.frame.remove();
+}
 
 const IDS_KEY = "webpod-preview-ids";
 let memoryIds: Record<string, string> = {};
@@ -135,6 +158,7 @@ function attachRelay(url: string): Promise<Relay> {
     frame.setAttribute("sandbox", "allow-scripts allow-same-origin");
     frame.title = "webpod preview relay";
     const pods = new Map<string, NetPortSink>();
+    const registering = new Map<string, () => void>();
     const timer = setTimeout(() => fail(new WebPodError("UNSUPPORTED", `preview relay ${target.href} did not load`)), 20000);
     const fail = (e: Error) => {
       clearTimeout(timer);
@@ -158,7 +182,10 @@ function attachRelay(url: string): Promise<Relay> {
           }
           if (scope?.origin !== target.origin) return fail(new WebPodError("EACCES", `preview relay ${target.href} answered for another origin`));
           clearTimeout(timer);
-          resolve({ bridge: port1, frame, scope: scope.href, pods });
+          resolve({ bridge: port1, frame, scope: scope.href, pods, registering });
+        } else if (m.type === "registered" && typeof m.podId === "string") {
+          registering.get(m.podId)?.();
+          registering.delete(m.podId);
         } else if (m.type === "refused") {
           fail(new WebPodError("EACCES", `preview relay refused this page: ${m.message}`));
         } else if (m.type === "open-port" && typeof m.podId === "string" && e.ports[0]) {
@@ -181,9 +208,20 @@ function attachRelay(url: string): Promise<Relay> {
 export async function exposePort(podId: string, sink: NetPortSink, port: number, options: ExposeOptions = {}): Promise<string> {
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new WebPodError("EINVAL", `invalid port: ${port}`);
   if (options.relay) {
-    const relay = await openRelay(options.relay.replaceAll("{id}", previewId(podId, port)));
+    const url = options.relay.replaceAll("{id}", previewId(podId, port));
+    const generation = generations.get(podId) ?? 0;
+    const relay = await openRelay(url);
+    if ((generations.get(podId) ?? 0) !== generation) {
+      // Disposed while its relay attached.
+      if (!relay.pods.size && attached.get(url) === relay) dropRelay(url, relay);
+      throw new WebPodError("DISPOSED", `pod ${podId} is gone`);
+    }
     relay.pods.set(podId, sink);
-    relay.bridge.postMessage({ type: "register", podId });
+    // Before the URL is out: a preview loading at once finds its owner.
+    await confirmed((done) => {
+      relay.registering.set(podId, done);
+      relay.bridge.postMessage({ type: "register", podId });
+    }, 5000);
     return new URL(`${PREVIEW_SEGMENT}/${encodeURIComponent(podId)}/${port}/`, relay.scope).href;
   }
   const c = container();
@@ -194,21 +232,28 @@ export async function exposePort(podId: string, sink: NetPortSink, port: number,
   }
   owned.set(podId, sink);
   const reg = await registration(c, options);
-  reg.active?.postMessage({ type: "webpod-register", podId });
+  const active = reg.active;
+  if (active) {
+    await confirmed((done) => {
+      const ch = new MessageChannel();
+      ch.port1.onmessage = () => {
+        ch.port1.close();
+        done();
+      };
+      active.postMessage({ type: "webpod-register", podId }, [ch.port2]);
+    }, 1000);
+  }
   return new URL(`${PREVIEW_SEGMENT}/${encodeURIComponent(podId)}/${port}/`, reg.scope).href;
 }
 
 /** Stops serving previews of `podId` from this page. */
 export function unexposePod(podId: string): void {
+  generations.set(podId, (generations.get(podId) ?? 0) + 1);
   for (const [url, relay] of attached) {
     if (!relay.pods.delete(podId)) continue;
+    relay.registering.delete(podId);
     relay.bridge.postMessage({ type: "unregister", podId });
-    if (relay.pods.size) continue;
-    // Its last pod: the preview origin's documents get "Pod not running".
-    attached.delete(url);
-    relays.delete(url);
-    relay.bridge.close();
-    relay.frame.remove();
+    if (!relay.pods.size) dropRelay(url, relay);
   }
   if (!owned.delete(podId)) return;
   const c = (globalThis.navigator as Navigator | undefined)?.serviceWorker;
