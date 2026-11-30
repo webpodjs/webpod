@@ -1,7 +1,7 @@
 // docs/quickstart.md's App; the booted pod is also left on window.__smoke for check.mjs.
 import "@xterm/xterm/css/xterm.css";
 import { bootPod, preview } from "virtual:webpod";
-import { PodPreview, PodProvider, PodTerminal } from "@webpod/react";
+import { PodPreview, PodProvider, PodTerminal } from "@webpodjs/react";
 
 const server = "require('http').createServer((q, s) => s.end('hello from the pod')).listen(3000)";
 let ready;

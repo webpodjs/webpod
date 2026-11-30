@@ -3,7 +3,7 @@
 //   host -> engine  { type: "boot", memory, cpus, kernelCmdline?, devices: [...], assets: {...},
 //                     incoming?: true,    (start paused, waiting for migrate-incoming over QMP)
 //                     jitThreshold?: n,   (TCI executions before a TB is compiled to wasm; default
-//                                          1500, 2147483647 = TCI only)
+//                                          4000, 2147483647 = TCI only)
 //                     jitMaxModules?: n,  (TB modules kept alive at most, 64..15000; default 15000,
 //                                          Firefox 5000: its ~16k modules per process are shared
 //                                          by every Worker of the page)
@@ -46,6 +46,9 @@
 //   new Worker(new URL("engine-worker.js", import.meta.url), { type: "module" })
 
 import { buildArgs, initialMemory } from "./qemu-args.js";
+
+/** TCI executions before a TB is compiled to wasm, unless the boot message says otherwise. */
+const DEFAULT_JIT_THRESHOLD = 4000;
 
 const post = (m) => self.postMessage(m);
 let module = null;
@@ -128,9 +131,10 @@ const STATS_FIELDS = [
   ["jitFailures", "u32", 120], ["watchdogTicks", "u32", 124], ["pollSleeps", "u64", 128],
   ["p9Inflight", "u32", 136], ["regionMax", "i32", 144], ["regionFails", "u32", 148],
   ["regions", "u64", 152], ["regionTbs", "u64", 160], ["regionGotoTb", "u64", 168],
-  ["regionDirect", "u64", 176],
+  ["regionDirect", "u64", 176], ["jitEvicted", "u64", 184], ["jitRewarms", "u64", 192],
+  ["jitSecondChances", "u64", 200],
 ];
-const STATS_SIZE = 184;
+const STATS_SIZE = 208;
 const STATS_WATCHDOG_TICKS = 124;
 
 /**
@@ -214,8 +218,13 @@ async function boot(m) {
     },
   };
 
-  if (m.jitThreshold !== undefined) {
-    const n = Number(m.jitThreshold);
+  // 4000 rather than the engine's built-in 1500: with 1500, long varied workloads fill the JIT
+  // cache, which then evicts half of it at once and recompiles the same TBs over and over (up to
+  // 7x slower, and Firefox runs out of executable memory); at 4000 they stay stable and faster, and
+  // short benchmarks mostly get faster too (v0.1.0 gate).
+  const jitThreshold = m.jitThreshold ?? DEFAULT_JIT_THRESHOLD;
+  {
+    const n = Number(jitThreshold);
     if (!Number.isInteger(n) || n < 0 || n > 2147483647) throw new Error(`bad jitThreshold ${m.jitThreshold}`);
   }
   const jitMaxModules = m.jitMaxModules ?? defaultJitMaxModules();
@@ -228,7 +237,7 @@ async function boot(m) {
     if (!Number.isInteger(n) || n < 0 || n > 64) throw new Error(`bad tbRegions ${m.tbRegions}`);
   }
   const setEnv = (env) => {
-    if (m.jitThreshold !== undefined) env.WEBPOD_JIT_THRESHOLD = String(Number(m.jitThreshold));
+    env.WEBPOD_JIT_THRESHOLD = String(Number(jitThreshold));
     if (jitMaxModules !== undefined) env.WEBPOD_JIT_MAX_MODULES = String(Number(jitMaxModules));
     if (m.tbRegions !== undefined) env.WEBPOD_TB_REGIONS = String(Number(m.tbRegions));
   };

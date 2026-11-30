@@ -89,13 +89,14 @@ async function saveCa(name, bundle) {
 // Without Atomics.waitAsync a guest frame is only noticed when the watchdog fires: keep it short.
 const idleWatchdogMs = typeof Atomics.waitAsync === "function" ? 50 : 4;
 
+// One channel for every yield: WebKit slows down all MessagePort traffic (pod.fetch, peers) as
+// channels pile up, and the pump yields hundreds of times a second.
+const yieldChannel = new MessageChannel();
+const yielding = [];
+yieldChannel.port1.onmessage = () => yielding.shift()?.();
 const yieldNow = () => new Promise((r) => {
-  const { port1, port2 } = new MessageChannel();
-  port1.onmessage = () => {
-    port1.close();
-    r();
-  };
-  port2.postMessage(null);
+  yielding.push(r);
+  yieldChannel.port2.postMessage(null);
 });
 
 /**

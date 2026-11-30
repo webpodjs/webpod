@@ -1,5 +1,5 @@
 {
-  "name": "@webpod/example-agent-sandbox",
+  "name": "@webpodjs/example-agent-sandbox",
   "version": "0.0.0",
   "private": true,
   "type": "module",
@@ -10,10 +10,10 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "@webpod/sdk": "*"
+    "@webpodjs/sdk": "*"
   },
   "devDependencies": {
-    "@webpod/vite-plugin": "*",
+    "@webpodjs/vite-plugin": "*",
     "vite": "^8.4.0"
   }
 }

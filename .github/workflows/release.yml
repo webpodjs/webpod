@@ -76,7 +76,7 @@ jobs:
           fi
           # Dependency order (scripts/release/packages.mjs): abi, sdk, the Workers, react, vite-plugin.
           for p in abi sdk fs-worker net-worker react vite-plugin; do
-            npm publish "dist/release/npm/webpod-$p-${{ steps.v.outputs.version }}.tgz" "$@"
+            npm publish "dist/release/webpodjs-$p-${{ steps.v.outputs.version }}.tgz" "$@"
           done
       - uses: actions/upload-artifact@v4
         with:
@@ -90,5 +90,5 @@ jobs:
           pre=""
           [ "${{ steps.v.outputs.prerelease }}" = true ] && pre=--prerelease
           gh release create "${{ steps.v.outputs.tag }}" \
-            dist/release/*.tar.zst dist/release/npm/*.tgz dist/release/release.json dist/release/SHA256SUMS \
+            dist/release/*.tar.zst dist/release/*.tgz dist/release/release.json dist/release/SHA256SUMS \
             --title "webpod ${{ steps.v.outputs.tag }}" --notes-file dist/release/NOTES.md ${pre:+"$pre"}

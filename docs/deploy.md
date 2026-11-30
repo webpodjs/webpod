@@ -15,7 +15,7 @@ Cross-Origin-Embedder-Policy: require-corp
 Use `require-corp`, not `credentialless`: Safari has no `credentialless`. Every subresource then
 needs to be same-origin, or CORS, or carry `Cross-Origin-Resource-Policy: cross-origin`; Workers
 and their scripts inherit the policy, so serve them with the same two headers. `vite dev` and
-`vite preview` already send them with `@webpod/vite-plugin`.
+`vite preview` already send them with `@webpodjs/vite-plugin`.
 
 | Host | How |
 |---|---|
@@ -80,7 +80,7 @@ match (`scripts/release/build-assets.sh`, `.github/workflows/release.yml`):
 |---|---|
 | `webpod-engine-qemu-wasm-X.Y.Z.tar.zst` | the engine dist (`engine-manifest.json` and the files it names). QEMU-Wasm is GPL-2.0, distributed separately from the Apache-2.0 packages |
 | `webpod-image-<name>-X.Y.Z.tar.zst` | built-in images (`base`, `node`, `python`): `root.erofs`, `.wpim`, `.wpz`, `image.json`, `build.json` and `boot/` (a boot snapshot for this release's engine) |
-| `webpod-<package>-X.Y.Z.tgz` | the npm packages: `@webpod/sdk`, `react`, `vite-plugin`, `fs-worker`, `net-worker`, `abi` |
+| `webpodjs-<package>-X.Y.Z.tgz` | the npm packages: `@webpodjs/sdk`, `react`, `vite-plugin`, `fs-worker`, `net-worker`, `abi` |
 | `release.json`, `SHA256SUMS` | the index (engine build id, images, the engine each boot snapshot is bound to) and checksums |
 
 ```sh
@@ -92,7 +92,7 @@ tar --zstd -xf webpod-engine-qemu-wasm-$v.tar.zst -C webpod/engine
 tar --zstd -xf webpod-image-node-$v.tar.zst -C webpod/images/node
 ```
 
-Point `@webpod/vite-plugin` at the directories (`webpod({ engine: "webpod/engine", images: { node:
+Point `@webpodjs/vite-plugin` at the directories (`webpod({ engine: "webpod/engine", images: { node:
 "webpod/images/node" } })`), or upload them to a CDN as described above: the engine with the
 page's headers (same origin, or CORS plus `Cross-Origin-Resource-Policy: cross-origin`), images
 with CORS and Range. Use the engine and the images of one release: a boot snapshot only resumes on
@@ -109,6 +109,13 @@ allow the app's origin (CORS). Requests carry the browser's `User-Agent`, not th
 every request need a preflight; the CORS proxy route passes the guest's on. Everything is
 configured with `network` (`bootPod({ network })` or `Pod.boot({ network })`; reference:
 `packages/net-worker/README.md`).
+
+These requests come from the app's page, so they can also reach the app's own origin (same-origin:
+responses are readable without CORS; cookies are never sent), `localhost` and the user's local
+network, and they carry the app's `Origin`. WebSockets are not limited by CORS at all. There is no
+built-in filter yet: a pod that runs untrusted code should use `mode: "none"` with one route per
+host it may reach (`examples/agent-sandbox`), and services that trust the app's `Origin` should not
+rely on it alone.
 
 ### CORS proxy and relay
 
@@ -157,7 +164,7 @@ IPs, so HTTP routes keep working) unless a route sends port 53 elsewhere. `mode:
 defaults off: only the routes' hosts are reachable, which suits sandboxes for untrusted code.
 
 For development run the relay on your machine (`cargo run -p webpod-relay -- serve --listen
-127.0.0.1:8790 --secret-env WEBPOD_RELAY_SECRET`); with `@webpod/vite-plugin`'s `devRelay` the dev
+127.0.0.1:8790 --secret-env WEBPOD_RELAY_SECRET`); with `@webpodjs/vite-plugin`'s `devRelay` the dev
 server signs the tokens (`bootPod({ network: { relay: devRelay } })`, `examples/agent-sandbox`),
 else issue them with `webpod-relay token --secret-env WEBPOD_RELAY_SECRET --sub dev`. Never ship a
 token or a secret in a built page.
@@ -169,9 +176,30 @@ Pods of one page with the same `network.lan` reach each other by host name over 
 allow: ["db:5432"] }` limits what a pod may open, e.g. an agent's pod that may only reach one
 service. Nothing leaves the page for this traffic.
 
+## Previews and isolation
+
+Previews (`pod.net.expose`, `<PodPreview>`) are served by the preview service worker under the
+app's own origin (`<scope>__webpod/<podId>/<port>/`), in an iframe without `sandbox`. Whatever the
+guest serves there, HTML and scripts included, runs as the app:
+
+- it can reach the app through `window.parent`: its DOM, its pods (`pod.exec`, files) and the
+  `getToken` callbacks of relays and CORS proxies;
+- it can read and write the origin's cookies, localStorage, IndexedDB and OPFS: pod disks,
+  workspaces, and each pod's interception CA (certificate and private key, `webpod-net/*.ca.pem`);
+- it can register as the owner of another pod's previews in the service worker.
+
+So a preview is as trusted as the app itself. Running untrusted code in a pod is fine (it stays in
+the guest, and `pod.fetch` or `pod.exec` only hand bytes to the page), but showing what it serves
+in a preview is not, on an origin that holds anything sensitive. Until previews get an origin of
+their own, an app that previews untrusted code (an agent's web server, a user's project) should run
+on a dedicated origin (its own host name, not a path of another site) with no other data,
+sessions or credentials, and issue relay and CORS proxy tokens with narrow `allow` lists and
+short lifetimes.
+
 ## Storage
 
 Pods keep their data disk and caches in the origin's OPFS (IndexedDB where OPFS does not work).
-Browsers count an OPFS file at its full size, so a formatted data disk uses its whole
-`dataSize` of quota (default 512 MiB in `bootPod`). Ask for persistent storage
-(`navigator.storage.persist()`) so the browser does not evict it.
+The data disk is stored in chunks, so the quota used follows what the guest wrote, not
+`dataSize` (default 2 GiB in `bootPod`; a freshly formatted disk takes about 20 MiB,
+`docs/storage.md`). Ask for persistent storage (`navigator.storage.persist()`) so the browser
+does not evict it.

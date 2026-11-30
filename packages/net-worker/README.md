@@ -1,4 +1,4 @@
-# @webpod/net-worker
+# @webpodjs/net-worker
 
 The guest NIC's gateway, as a dedicated module Worker (docs/host-engine.md §4): it consumes the
 guest's Ethernet frames from the engine's `fromEngine` ring, runs webpod-net's `NetStack` and
@@ -24,7 +24,9 @@ PROFILE=dev sh build.sh
 ```
 
 Needs the `wasm32-unknown-unknown` target, clang with the wasm32 target (ring) and
-wasm-bindgen-cli matching Cargo.lock. Serve `dist/` next to the page. The rings live in the
+wasm-bindgen-cli matching Cargo.lock. `npm run build` at the repository root does not run it (no
+Rust toolchain assumed), so after changing `crates/webpod-net*` or `src/worker.js` run `sh build.sh`
+again, or `dist/` keeps the old Worker. Serve `dist/` next to the page. The rings live in the
 engine's `SharedArrayBuffer`, so the page must be cross-origin isolated, and the Worker script must
 be served with `Cross-Origin-Embedder-Policy: require-corp` too (or through the SDK's
 `coi-serviceworker.js`).
@@ -32,7 +34,7 @@ be served with `Cross-Origin-Embedder-Policy: require-corp` too (or through the 
 ## Use
 
 ```js
-import { Pod, netWorker } from "@webpod/sdk";
+import { Pod, netWorker } from "@webpodjs/sdk";
 
 const pod = await Pod.boot({
   persist: "my-pod", // also keys the pod CA in OPFS
@@ -161,8 +163,9 @@ temporary profile) a new CA is generated each boot and a warning is logged.
 
 ## Scheduling
 
-While frames or egress data move, the Worker polls again immediately, yielding through
-`MessageChannel` every 16 rounds (timers are clamped to 4 ms). When idle it sleeps until a guest
+While frames or egress data move, the Worker polls again immediately, yielding through one reused
+`MessageChannel` every 16 rounds (timers are clamped to 4 ms; a new channel per yield piles up in
+WebKit, which then slows down every MessagePort, `pod.fetch` included). When idle it sleeps until a guest
 frame arrives (`Atomics.waitAsync` on the ring, 50 ms watchdog; 4 ms without `waitAsync`), an
 egress completion or page command notifies it, or the stack's next TCP timer is due.
 

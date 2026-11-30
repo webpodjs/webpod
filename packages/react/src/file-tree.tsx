@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import type { CSSProperties } from "react";
-import type { DirEntry } from "@webpod/sdk";
+import type { DirEntry } from "@webpodjs/sdk";
 import { usePod } from "./context.js";
 
 export interface PodFileTreeProps {

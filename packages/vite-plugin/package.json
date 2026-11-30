@@ -1,5 +1,5 @@
 {
-  "name": "@webpod/vite-plugin",
+  "name": "@webpodjs/vite-plugin",
   "version": "0.0.0",
   "description": "Vite plugin for webpod: cross-origin isolation headers, engine / Worker / image hosting, and a ready-made bootPod()",
   "keywords": [
@@ -43,11 +43,11 @@
     "test": "node --test test/*.test.js"
   },
   "dependencies": {
-    "@webpod/fs-worker": "*",
-    "@webpod/net-worker": "*"
+    "@webpodjs/fs-worker": "*",
+    "@webpodjs/net-worker": "*"
   },
   "peerDependencies": {
-    "@webpod/sdk": "*",
+    "@webpodjs/sdk": "*",
     "vite": ">=5"
   },
   "devDependencies": {

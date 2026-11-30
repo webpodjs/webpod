@@ -3,7 +3,7 @@ import type { CSSProperties } from "react";
 import { Terminal } from "@xterm/xterm";
 import type { ITerminalOptions } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
-import type { ExitStatus } from "@webpod/sdk";
+import type { ExitStatus } from "@webpodjs/sdk";
 import { usePod } from "./context.js";
 
 export interface PodTerminalProps {

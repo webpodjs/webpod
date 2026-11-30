@@ -1,6 +1,6 @@
 // End-to-end test of the FS Worker in real browsers (Playwright), the page acting as the engine.
 //   node test/browser.mjs [chromium|firefox|webkit]
-// Needs: ./build.sh, the SDK built (npm run build -w @webpod/sdk), playwright installed.
+// Needs: ./build.sh, the SDK built (npm run build -w @webpodjs/sdk), playwright installed.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
