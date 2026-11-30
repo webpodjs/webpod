@@ -1,0 +1,79 @@
+# Changelog
+
+All packages, the engine and the built-in images share one version (`docs/release.md`). The GitHub
+release notes list every `feat` / `fix` / `perf` commit (`scripts/release/changelog.mjs`); this
+file summarizes what matters to users.
+
+## v0.1.0 (unreleased)
+
+The first release: Linux pods in a browser tab, from the npm packages, a GPL engine distributed
+separately and prebuilt images. Release candidate: `develop` 0428c79 with the engine whose
+`engine-worker.js` defaults `jitThreshold` to 4000.
+
+### What is in it
+
+- **Pods in the page**: an x86-64 Linux guest on QEMU-Wasm (TCG with a wasm JIT), booted by
+  `Pod.boot()` (`@webpod/sdk`): `spawn` with or without a PTY, `exec`, `pod.fs` over the guest
+  agent, `exportTar` / `importTar`, snapshots (`pod.snapshot()`, export and import, restore).
+- **Images**: `base` (Alpine 3.24), `node` (Node.js 22, npm, yarn, pnpm via corepack), `python`
+  (Python 3.12, pip). EROFS root disks loaded lazily by HTTP Range, verified chunk by chunk, cached
+  in OPFS; `webpod-build` turns any OCI image into one (`images/README.md`).
+- **Boot snapshots**: each image ships one for the release's engine, so a pod's first boot resumes
+  it instead of booting Linux (node: 3.4 to 3.7 s to a ready pod in headless Chromium in the release
+  smoke test, about 1 s on iOS Simulators).
+- **Storage**: the data disk and caches in the origin's OPFS (IndexedDB where OPFS does not work),
+  stored in chunks so the quota follows what the guest wrote; a shared `/workspace` (9P) the page
+  reads and writes directly.
+- **Networking**: guest HTTP(S) through the browser's `fetch()` with TLS interception by a per-pod
+  CA the guest trusts, WebSockets, npm and PyPI without a proxy; a CORS proxy and an L4 relay
+  (TCP, UDP) for everything else, self-hosted or on Cloudflare (`edge/cloudflare`); routes and
+  allow lists; a page LAN between pods; previews of guest servers in an iframe (`pod.net.expose`,
+  HMR WebSockets included), `pod.fetch`, `pod.net.connect`.
+- **Dev kit**: `@webpod/vite-plugin` (isolation headers, assets, `bootPod()`, a dev relay token
+  signer) and `@webpod/react` (`PodProvider`, `PodTerminal`, `PodPreview`, `PodFileTree`,
+  `useProcess`); examples `examples/mini-ide` and `examples/agent-sandbox`.
+
+### Packages and assets
+
+npm: `@webpod/sdk`, `@webpod/react`, `@webpod/vite-plugin`, `@webpod/fs-worker`,
+`@webpod/net-worker`, `@webpod/abi` (Apache-2.0). Release assets: `webpod-engine-qemu-wasm-0.1.0.tar.zst`
+(GPL-2.0), `webpod-image-{base,node,python}-0.1.0.tar.zst`, the npm tarballs, `release.json`,
+`SHA256SUMS` (`docs/deploy.md`, "Release assets").
+
+| Asset | Size |
+|---|---|
+| engine | 11.8 MB |
+| image `base` (8.4 MiB root) | 14.6 MB |
+| image `node` (167 MiB root, 60 MB packed for transport) | 130 MB |
+| image `python` (51.6 MiB root) | 39 MB |
+
+### Tested on
+
+Linux, Playwright headless: Chromium 159, Firefox 159, WebKit 27.2 (end-to-end suite: 122 passed,
+4 skipped). iOS 18.6 and 26.0 in the Simulator: cold boot, warm resume, first visit from a boot
+snapshot, guest networking, two pods on a page LAN. Safari 27.2 on macOS: <!-- TODO(gate): result of
+the Safari real-device run --> pending. Details:.
+
+### Known issues
+
+- **Long-running pods recompile code.** When the JIT cache is full, the engine evicts half of it
+  and evicted code is compiled again when it next runs, so long varied workloads slow down over
+  time. v0.1.0's engine compiles less eagerly (`jitThreshold` 4000 instead of 1500): busybox
+  workloads stay flat for about 12 min in Chromium and Firefox, node workloads recompile about a
+  fifth as much as before, but a node pod still spends about 4 % of its time compiling and
+  `npm --version; npx --version; node --version` take 36 to 49 s together. Firefox limits
+  executable memory per content process: no warning in a 12 min node workload with this engine;
+  if it runs out, the engine falls back to smaller modules.
+- **iOS 26: guest egress through `fetch()` gets slower in long sessions** (about +35 ms per round
+  of a connection-churn soak, 0.5 s to 4.8 s in 15 min); inbound (`pod.fetch`, previews) stays
+  flat, and iOS 18.6 is flat. Not yet understood.
+- **Not yet verified on real devices**: DNS with fake IPs and HTTPS interception (the pod CA) were
+  tested in desktop browsers only; iOS was tested in the Simulator.
+- **Safari and WebKit run the guest much slower** than Chromium and Firefox, and Safari freezes a
+  background tab's JavaScript after about 7 s: the pod pauses until the tab is visible again.
+- **Boot snapshots are bound to one engine build** and to bootPod's default configuration (1 GiB,
+  2 GiB data disk, `/workspace`, networking). Anything else boots cold, which works but takes
+  about 20 s; a data disk smaller than the snapshot's is reported as an `EIO` from the restore
+  before the cold boot.
+- Requests from the guest carry the browser's `User-Agent`, not the guest tool's, unless they go
+  through the CORS proxy (`docs/deploy.md`, "Guest networking").

@@ -3,9 +3,11 @@
 High-level JS API for WebPod: `Pod.boot()`, `pod.spawn()`, `pod.fs`, feature detection and the
 cross-origin isolation fallback.
 
-Status: **v0 stub**. The API surface is in place; the default engine backend is not wired in yet,
-so `Pod.boot()` without `backend` rejects with `WebPodError` code `ENGINE_UNAVAILABLE`. Use
-`createMemoryBackend()` from `@webpod/sdk/testing` to exercise the API end to end.
+`Pod.boot({ engine: { manifestUrl, fs, net } })` boots a real pod on the QEMU-Wasm engine ("Engine"
+below); in a Vite app, `bootPod()` from `@webpod/vite-plugin` wires the engine, the FS and net Workers
+and the image for you (`docs/quickstart.md`). Without `engine` or `backend`, `Pod.boot()` rejects
+with `WebPodError` code `ENGINE_UNAVAILABLE`. `createMemoryBackend()` from `@webpod/sdk/testing`
+runs the API without an engine, for tests.
 
 ## Build artifacts (contract for E2E)
 

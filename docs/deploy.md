@@ -172,6 +172,7 @@ service. Nothing leaves the page for this traffic.
 ## Storage
 
 Pods keep their data disk and caches in the origin's OPFS (IndexedDB where OPFS does not work).
-Browsers count an OPFS file at its full size, so a formatted data disk uses its whole
-`dataSize` of quota (default 512 MiB in `bootPod`). Ask for persistent storage
-(`navigator.storage.persist()`) so the browser does not evict it.
+The data disk is stored in chunks, so the quota used follows what the guest wrote, not
+`dataSize` (default 2 GiB in `bootPod`; a freshly formatted disk takes about 20 MiB,
+`docs/storage.md`). Ask for persistent storage (`navigator.storage.persist()`) so the browser
+does not evict it.

@@ -48,7 +48,7 @@ shared `/workspace`, default true; `false` for none), `network` (`NetworkOptions
 guest networking) is served with it, and a *new* pod (its data disk never written) of that image
 resumes the snapshot instead of booting Linux (`Pod.boot({ engine: { bootSnapshot } })`: the FS
 Worker imports it, only the chunks it lacks and packed, restores its data disk, and the engine
-resumes from it; node image: pod ready in about 6 s instead of 20). If it does not match the
+resumes from it; node image: pod ready in a few seconds instead of about 20). If it does not match the
 engine or the pod's configuration (memory, cmdline, devices, image), the pod boots cold. Builds
 copy `boot/` without the raw `ram.img` / `data.img` (sparse, only a fallback for their `.wpz`).
 
