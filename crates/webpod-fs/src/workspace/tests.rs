@@ -602,3 +602,60 @@ fn deleting_inline_files_frees_the_budget() {
     let ws = reopen(ws, true);
     assert_eq!(ws.inline_bytes, 49 * 4096);
 }
+
+/// A content store with a quota: a write past `left` bytes fails the way a full OPFS origin does
+/// (`QuotaExceededError`, which `js_err` turns into `Error::NoSpace`).
+#[derive(Default)]
+struct Quota {
+    inner: MemoryContent,
+    left: usize,
+}
+
+impl ContentStore for Quota {
+    async fn read(&mut self, ino: Ino, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
+        self.inner.read(ino, offset, buf).await
+    }
+    async fn write(&mut self, ino: Ino, offset: u64, data: &[u8]) -> crate::Result<()> {
+        if data.len() > self.left {
+            return Err(crate::Error::NoSpace(
+                "QuotaExceededError: test quota".into(),
+            ));
+        }
+        self.left -= data.len();
+        self.inner.write(ino, offset, data).await
+    }
+    async fn truncate(&mut self, ino: Ino, size: u64) -> crate::Result<()> {
+        self.inner.truncate(ino, size).await
+    }
+    async fn remove(&mut self, ino: Ino) -> crate::Result<()> {
+        self.inner.remove(ino).await
+    }
+    async fn flush(&mut self, ino: Ino) -> crate::Result<()> {
+        self.inner.flush(ino).await
+    }
+    async fn list(&mut self) -> crate::Result<Vec<Ino>> {
+        self.inner.list().await
+    }
+}
+
+#[test]
+fn out_of_quota_is_enospc() {
+    let quota = Quota {
+        left: 4 * INLINE_MAX as usize,
+        ..Default::default()
+    };
+    let mut ws: Workspace<Quota, MemoryLogFile> =
+        block_on(Workspace::open(quota, Default::default(), opts())).unwrap();
+    let a = block_on(ws.create(ROOT_INO, b"big", Kind::File, 0o644, 1000, 1000, 0)).unwrap();
+    let fits = vec![1; 2 * INLINE_MAX as usize];
+    assert_eq!(block_on(ws.write(a.ino, 0, &fits)), Ok(fits.len()));
+    let too_big = vec![2; 4 * INLINE_MAX as usize];
+    assert_eq!(
+        block_on(ws.write(a.ino, fits.len() as u64, &too_big)),
+        Err(Errno::ENOSPC)
+    );
+    // What was written before stays readable.
+    let mut back = vec![0; fits.len()];
+    assert_eq!(block_on(ws.read(a.ino, 0, &mut back)), Ok(fits.len()));
+    assert_eq!(back, fits);
+}

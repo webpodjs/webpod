@@ -5,16 +5,22 @@ use web_sys::{IdbFactory, IdbRequest, IdbTransaction, StorageManager};
 
 use crate::error::Error;
 
+/// A JS exception as an [`Error`]: `"<name>: <message>"`, `QuotaExceededError` as
+/// [`Error::NoSpace`].
 pub(crate) fn js_err(v: JsValue) -> Error {
+    let named = |name: String, message: String| {
+        let m = format!("{name}: {message}");
+        if name == "QuotaExceededError" {
+            Error::NoSpace(m)
+        } else {
+            Error::Io(m)
+        }
+    };
     if let Some(e) = v.dyn_ref::<js_sys::Error>() {
-        return Error::Io(format!(
-            "{}: {}",
-            String::from(e.name()),
-            String::from(e.message())
-        ));
+        return named(String::from(e.name()), String::from(e.message()));
     }
     if let Some(e) = v.dyn_ref::<web_sys::DomException>() {
-        return Error::Io(format!("{}: {}", e.name(), e.message()));
+        return named(e.name(), e.message());
     }
     Error::Io(v.as_string().unwrap_or_else(|| format!("{v:?}")))
 }
