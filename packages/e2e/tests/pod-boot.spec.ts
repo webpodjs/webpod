@@ -46,6 +46,31 @@ test('Pod.boot with /workspace: the share is mounted in the guest, page writes a
   expect(r.timeline.some((e: { event: string }) => e.event.startsWith('mounted /workspace'))).toBe(true);
 });
 
+// Page changes to /workspace replayed in the guest (docs/design/workspace-fs.md §3, §5): local
+// paths on the data disk, sequential page writes into a new tree (no ENOENT), a guest inotify
+// watcher seeing every page create, no lost rewrite, and pod.fs.watch without replay echoes.
+test('Pod.boot with /workspace: page changes are replayed in the guest', async ({ page, browserName }) => {
+  test.skip(!enabled, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
+  test.setTimeout(300_000);
+  await page.goto(`/pod-boot/index.html?pod=e2e-replay-${browserName}-${Date.now()}&phase=1&ws=1&replay=1`);
+  const r = await page.evaluate(() => (window as unknown as { __podBoot: Promise<Record<string, any>> }).__podBoot);
+  expect(r.error, r.log).toBeUndefined();
+  const x = r.replay;
+  console.log(browserName, 'replay', JSON.stringify(x));
+  expect(x.localMount).toBe('ext4');
+  expect(x.rootListing).not.toContain('node_modules');
+  expect(x.localCat).toBe('nm');
+  expect(x.unwatched.count).toBe('300');
+  expect(x.unwatched.tmp).toBe('0');
+  test.skip(x.inotifyd === 'none', 'no inotifyd in the image');
+  expect(x.watched.count).toBe('20');
+  expect(x.watched.g0).toBe('again4');
+  expect(x.watched.pageEvents).toEqual({ creates: 20, deletes: 0, tmp: 0 });
+  // Needs a guest kernel whose 9p inotify works (fix/guest-9p-inotify).
+  if (x.guestInotify) expect(x.watched.guestSaw).toBe(20);
+  else console.log(browserName, 'replay: guest inotify on /workspace sees nothing (guest kernel without the 9p inode fix)');
+});
+
 // First visit from the image's published boot snapshot (engine.bootSnapshot): needs <image>/boot/,
 // e.g. webpod-build snapshot <staged images/base> --engine <engine dist> --data 256 (the fixture's
 // data disk; its NIC and /workspace share are the default device table's). The first boot of the
