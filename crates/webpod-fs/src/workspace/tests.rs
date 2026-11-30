@@ -602,3 +602,174 @@ fn deleting_inline_files_frees_the_budget() {
     let ws = reopen(ws, true);
     assert_eq!(ws.inline_bytes, 49 * 4096);
 }
+
+/// A log file whose writes fail while `fail` is set (a full origin, an I/O error).
+#[derive(Default)]
+struct FlakyLog {
+    inner: MemoryLogFile,
+    fail: std::rc::Rc<Cell<bool>>,
+}
+
+impl LogFile for FlakyLog {
+    async fn read_all(&mut self) -> crate::Result<Vec<u8>> {
+        self.inner.read_all().await
+    }
+    async fn write_at(&mut self, offset: u64, data: &[u8]) -> crate::Result<()> {
+        if self.fail.get() {
+            return Err(crate::Error::Io("injected log failure".into()));
+        }
+        self.inner.write_at(offset, data).await
+    }
+    async fn truncate(&mut self, len: u64) -> crate::Result<()> {
+        self.inner.truncate(len).await
+    }
+    async fn flush(&mut self) -> crate::Result<()> {
+        self.inner.flush().await
+    }
+}
+
+type Flaky = Workspace<MemoryContent, FlakyLog>;
+
+fn flaky() -> (Flaky, std::rc::Rc<Cell<bool>>) {
+    let fail = std::rc::Rc::new(Cell::new(false));
+    let logs = [
+        FlakyLog {
+            fail: fail.clone(),
+            ..Default::default()
+        },
+        FlakyLog {
+            fail: fail.clone(),
+            ..Default::default()
+        },
+    ];
+    let ws = block_on(Workspace::open(MemoryContent::default(), logs, opts())).unwrap();
+    (ws, fail)
+}
+
+/// Everything a client can observe below `dir`: entries, attributes, xattrs, contents, targets.
+fn dump(ws: &mut Flaky, dir: Ino, out: &mut Vec<String>) {
+    let a = ws.getattr(dir).unwrap();
+    out.push(format!("{dir} {a:?} {:?}", ws.listxattr(dir).unwrap()));
+    for e in ws.readdir(dir).unwrap() {
+        let a = ws.getattr(e.ino).unwrap();
+        let xattrs: Vec<_> = ws
+            .listxattr(e.ino)
+            .unwrap()
+            .into_iter()
+            .map(|n| (n.clone(), ws.getxattr(e.ino, &n).unwrap()))
+            .collect();
+        let body = match a.kind {
+            Kind::File => {
+                let mut buf = vec![0; a.size as usize];
+                block_on(ws.read(e.ino, 0, &mut buf)).unwrap();
+                format!("{buf:?}")
+            }
+            Kind::Symlink => format!("{:?}", ws.readlink(e.ino).unwrap()),
+            _ => String::new(),
+        };
+        out.push(format!("{}/{:?} {a:?} {xattrs:?} {body}", dir, e.name));
+        if a.kind == Kind::Dir {
+            dump(ws, e.ino, out);
+        }
+    }
+}
+
+fn state(ws: &mut Flaky) -> Vec<String> {
+    let mut out = Vec::new();
+    dump(ws, ROOT_INO, &mut out);
+    out
+}
+
+#[test]
+fn an_operation_whose_log_record_fails_has_no_effect() {
+    let (mut ws, fail) = flaky();
+    let d = block_on(ws.mkdir(ROOT_INO, b"d", 0o755, 1000, 1000)).unwrap().ino;
+    let small = block_on(ws.create(d, b"small", Kind::File, 0o644, 1000, 1000, 0)).unwrap().ino;
+    block_on(ws.write(small, 0, b"inline contents")).unwrap();
+    let big = block_on(ws.create(d, b"big", Kind::File, 0o644, 1000, 1000, 0)).unwrap().ino;
+    let bytes: Vec<u8> = (0..3 * INLINE_MAX as usize).map(|i| i as u8).collect();
+    block_on(ws.write(big, 0, &bytes)).unwrap();
+    block_on(ws.setxattr(big, b"user.a", b"1", XattrFlags::default())).unwrap();
+    block_on(ws.symlink(d, b"ln", b"small", 1000, 1000)).unwrap();
+    let e = block_on(ws.mkdir(ROOT_INO, b"e", 0o755, 1000, 1000)).unwrap().ino;
+    block_on(ws.create(e, b"there", Kind::File, 0o644, 1000, 1000, 0)).unwrap();
+    block_on(ws.mkdir(ROOT_INO, b"empty", 0o755, 1000, 1000)).unwrap();
+    block_on(ws.sync()).unwrap();
+    let before = state(&mut ws);
+
+    type Step = fn(&mut Flaky, Ino, Ino, Ino, Ino) -> Result<(), Errno>;
+    let steps: Vec<(&str, Step)> = vec![
+        ("create", |ws, d, _, _, _| block_on(ws.create(d, b"new", Kind::File, 0o644, 0, 0, 0)).map(|_| ())),
+        ("mknod", |ws, d, _, _, _| block_on(ws.create(d, b"dev", Kind::CharDev, 0o644, 0, 0, 0x0501)).map(|_| ())),
+        ("mkdir", |ws, d, _, _, _| block_on(ws.mkdir(d, b"sub", 0o755, 0, 0)).map(|_| ())),
+        ("symlink", |ws, d, _, _, _| block_on(ws.symlink(d, b"ln2", b"x", 0, 0)).map(|_| ())),
+        ("link", |ws, d, _, big, _| block_on(ws.link(big, d, b"hard")).map(|_| ())),
+        ("unlink", |ws, d, _, _, _| block_on(ws.unlink(d, b"big", false))),
+        ("rmdir", |ws, _, _, _, _| block_on(ws.unlink(ROOT_INO, b"empty", true))),
+        ("rename", |ws, d, _, _, e| block_on(ws.rename(d, b"small", e, b"moved"))),
+        ("rename over", |ws, d, _, _, e| block_on(ws.rename(d, b"big", e, b"there"))),
+        ("truncate inline", |ws, _, small, _, _| {
+            block_on(ws.setattr(small, SetAttr { size: Some(3), ..Default::default() })).map(|_| ())
+        }),
+        ("truncate object", |ws, _, _, big, _| {
+            block_on(ws.setattr(big, SetAttr { size: Some(10), ..Default::default() })).map(|_| ())
+        }),
+        ("grow past inline", |ws, _, small, _, _| {
+            block_on(ws.setattr(small, SetAttr { size: Some(2 * INLINE_MAX), ..Default::default() })).map(|_| ())
+        }),
+        ("chmod", |ws, _, small, _, _| {
+            block_on(ws.setattr(small, SetAttr { perm: Some(0o600), ..Default::default() })).map(|_| ())
+        }),
+        ("setxattr", |ws, _, _, big, _| block_on(ws.setxattr(big, b"user.a", b"2", XattrFlags::default()))),
+        ("new xattr", |ws, _, _, big, _| block_on(ws.setxattr(big, b"user.b", b"3", XattrFlags::default()))),
+        ("removexattr", |ws, _, _, big, _| block_on(ws.removexattr(big, b"user.a"))),
+    ];
+    for (what, step) in steps {
+        fail.set(true);
+        assert_eq!(step(&mut ws, d, small, big, e), Err(Errno::EIO), "{what}");
+        fail.set(false);
+        assert_eq!(state(&mut ws), before, "{what}: no effect");
+    }
+    // Nothing left behind: the same operations succeed now, and what is logged is what is seen.
+    block_on(ws.create(d, b"new", Kind::File, 0o644, 0, 0, 0)).unwrap();
+    block_on(ws.rename(d, b"small", e, b"moved")).unwrap();
+    block_on(ws.unlink(d, b"big", false)).unwrap();
+    block_on(ws.sync()).unwrap();
+    let after = state(&mut ws);
+    let (content, logs, opts) = ws.into_parts();
+    let logs = logs.map(|f| FlakyLog {
+        inner: MemoryLogFile {
+            data: f.inner.data.clone(),
+            durable: f.inner.data,
+        },
+        fail: fail.clone(),
+    });
+    let mut ws: Flaky = block_on(Workspace::open(content, logs, opts)).unwrap();
+    assert_eq!(state(&mut ws), after);
+}
+
+#[test]
+fn dirty_files_stay_dirty_when_their_sync_fails() {
+    let (mut ws, fail) = flaky();
+    let f = block_on(ws.create(ROOT_INO, b"f", Kind::File, 0o644, 0, 0, 0)).unwrap().ino;
+    let bytes = vec![7u8; 3 * INLINE_MAX as usize];
+    block_on(ws.write(f, 0, &bytes)).unwrap();
+    fail.set(true);
+    assert_eq!(block_on(ws.sync()), Err(Errno::EIO));
+    assert_eq!(block_on(ws.fsync(f)), Err(Errno::EIO));
+    fail.set(false);
+    block_on(ws.sync()).unwrap();
+    let (content, logs, opts) = ws.into_parts();
+    let logs = logs.map(|f| FlakyLog {
+        inner: MemoryLogFile {
+            data: f.inner.durable.clone(),
+            durable: f.inner.durable,
+        },
+        fail: fail.clone(),
+    });
+    let mut ws: Flaky = block_on(Workspace::open(content, logs, opts)).unwrap();
+    assert_eq!(ws.getattr(f).unwrap().size, bytes.len() as u64, "the size was logged at last");
+    let mut buf = vec![0; bytes.len()];
+    block_on(ws.read(f, 0, &mut buf)).unwrap();
+    assert_eq!(buf, bytes);
+}
