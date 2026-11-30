@@ -45,7 +45,7 @@ npm install /path/to/webpod/packages/{sdk,vite-plugin,react,fs-worker,net-worker
 // vite.config.js
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
-import webpod from "@webpod/vite-plugin";
+import webpod from "@webpodjs/vite-plugin";
 
 export default defineConfig({
   plugins: [
@@ -59,7 +59,7 @@ export default defineConfig({
 // src/App.jsx
 import "@xterm/xterm/css/xterm.css";
 import { bootPod, preview } from "virtual:webpod";
-import { PodPreview, PodProvider, PodTerminal } from "@webpod/react";
+import { PodPreview, PodProvider, PodTerminal } from "@webpodjs/react";
 
 const server = "require('http').createServer((q, s) => s.end('hello from the pod')).listen(3000)";
 

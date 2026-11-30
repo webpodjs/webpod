@@ -1,12 +1,12 @@
-# @webpod/sdk
+# @webpodjs/sdk
 
 High-level JS API for WebPod: `Pod.boot()`, `pod.spawn()`, `pod.fs`, feature detection and the
 cross-origin isolation fallback.
 
 `Pod.boot({ engine: { manifestUrl, fs, net } })` boots a real pod on the QEMU-Wasm engine ("Engine"
-below); in a Vite app, `bootPod()` from `@webpod/vite-plugin` wires the engine, the FS and net Workers
+below); in a Vite app, `bootPod()` from `@webpodjs/vite-plugin` wires the engine, the FS and net Workers
 and the image for you (`docs/quickstart.md`). Without `engine` or `backend`, `Pod.boot()` rejects
-with `WebPodError` code `ENGINE_UNAVAILABLE`. `createMemoryBackend()` from `@webpod/sdk/testing`
+with `WebPodError` code `ENGINE_UNAVAILABLE`. `createMemoryBackend()` from `@webpodjs/sdk/testing`
 runs the API without an engine, for tests.
 
 ## Build artifacts (contract for E2E)
@@ -16,8 +16,8 @@ dependencies, loadable directly with `<script type="module">`:
 
 | Path | Purpose |
 |---|---|
-| `packages/sdk/dist/index.js` | Main entry (`@webpod/sdk`) |
-| `packages/sdk/dist/testing/index.js` | `createMemoryBackend()` (`@webpod/sdk/testing`) |
+| `packages/sdk/dist/index.js` | Main entry (`@webpodjs/sdk`) |
+| `packages/sdk/dist/testing/index.js` | `createMemoryBackend()` (`@webpodjs/sdk/testing`) |
 | `packages/sdk/dist/coi-serviceworker.js` | Classic service worker for mode `coi-sw`; serve it from the page's origin (`?preview` also loads the preview worker) |
 | `packages/sdk/dist/preview-serviceworker.js` | Classic service worker serving `pod.net.expose()` previews; serve it next to the page (or load it from `coi-serviceworker.js?preview`) |
 
@@ -129,7 +129,7 @@ UTF-8 names; tar's GNU and POSIX formats read back), e.g. a project download or 
 another pod:
 
 ```ts
-import { exportTar, importTar } from "@webpod/sdk";
+import { exportTar, importTar } from "@webpodjs/sdk";
 const tar = await new Response(exportTar(pod.fs, "/workspace")).blob(); // files read as it streams
 await importTar(other.fs, tar, "/workspace"); // -> { files, dirs, symlinks, skipped }; skips ".."
 ```

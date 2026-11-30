@@ -1,4 +1,4 @@
-// PodFs RPC served on a MessagePort (the page side is createWorkspaceFs in @webpod/sdk).
+// PodFs RPC served on a MessagePort (the page side is createWorkspaceFs in @webpodjs/sdk).
 //
 // page -> worker: { id, op, args: [...], settle? }
 // worker -> page: { id, ok: true, value } | { id, ok: false, error: { code, errno, message } }

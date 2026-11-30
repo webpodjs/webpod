@@ -1,4 +1,4 @@
-# @webpod/net-worker
+# @webpodjs/net-worker
 
 The guest NIC's gateway, as a dedicated module Worker (docs/host-engine.md §4): it consumes the
 guest's Ethernet frames from the engine's `fromEngine` ring, runs webpod-net's `NetStack` and
@@ -34,7 +34,7 @@ be served with `Cross-Origin-Embedder-Policy: require-corp` too (or through the 
 ## Use
 
 ```js
-import { Pod, netWorker } from "@webpod/sdk";
+import { Pod, netWorker } from "@webpodjs/sdk";
 
 const pod = await Pod.boot({
   persist: "my-pod", // also keys the pod CA in OPFS

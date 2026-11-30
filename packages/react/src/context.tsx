@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import type { ExposeOptions, Pod } from "@webpod/sdk";
+import type { ExposeOptions, Pod } from "@webpodjs/sdk";
 
 export type PodStatus = "booting" | "ready" | "error";
 

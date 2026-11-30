@@ -1,5 +1,5 @@
 // webpod FS Worker (docs/host-engine.md §4): serves the pod's block disks and the shared
-// /workspace. Created by the host (fsWorker() in @webpod/sdk); must be a dedicated module Worker
+// /workspace. Created by the host (fsWorker() in @webpodjs/sdk); must be a dedicated module Worker
 // (OPFS sync access handles).
 //
 // host -> worker: init, attach (blk by serial, 9p by id), fs-port, stop

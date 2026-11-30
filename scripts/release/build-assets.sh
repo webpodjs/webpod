@@ -2,7 +2,7 @@
 # Builds a release's assets into OUT (default dist/release/<version>):
 #   webpod-engine-qemu-wasm-<version>.tar.zst   the engine dist (QEMU-Wasm, GPL-2.0; engine-manifest.json)
 #   webpod-image-<name>-<version>.tar.zst       built-in images with their boot snapshots (boot/)
-#   webpod-<package>-<version>.tgz               the npm packages (npm pack), FS/net Worker wasm included
+#   webpodjs-<package>-<version>.tgz             the npm packages (npm pack), FS/net Worker wasm included
 #   release.json                                 index: engine build id, images, boot snapshot bindings
 #   SHA256SUMS
 # Usage: scripts/release/build-assets.sh <version> [OUT]
@@ -43,7 +43,7 @@ if has npm; then
   for dir in $(node -e 'import("./scripts/release/packages.mjs").then((m) => console.log(m.PACKAGES.map((p) => p.dir).join(" ")))'); do
     (cd "packages/$dir" && npm pack --silent --pack-destination "$out" >/dev/null)
   done
-  ls "$out"/webpod-*.tgz
+  ls "$out"/webpodjs-*.tgz
 fi
 
 if has images; then

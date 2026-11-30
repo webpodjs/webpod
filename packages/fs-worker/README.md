@@ -1,4 +1,4 @@
-# @webpod/fs-worker
+# @webpodjs/fs-worker
 
 The pod's FS Worker (`docs/host-engine.md` §4, `docs/storage.md`, `docs/design/workspace-fs.md`).
 One dedicated module Worker serves:
@@ -9,12 +9,12 @@ One dedicated module Worker serves:
 | `webpod-data` | blk | persistent disk: OPFS, IndexedDB fallback |
 | `webpod-ws` | 9p | shared `/workspace` (inode store on OPFS, memory fallback) |
 
-and the page side of `/workspace` over a MessagePort (`createWorkspaceFs` in `@webpod/sdk`).
+and the page side of `/workspace` over a MessagePort (`createWorkspaceFs` in `@webpodjs/sdk`).
 
 ## Build
 
 ```sh
-./build.sh # dist/worker.js, dist/rpc.js, dist/pkg (wasm), dist/abi (copy of @webpod/abi)
+./build.sh # dist/worker.js, dist/rpc.js, dist/pkg (wasm), dist/abi (copy of @webpodjs/abi)
 ```
 
 Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
@@ -81,7 +81,7 @@ every 30 ms (`origin: "page"` events are what the SDK replays in the guest with 
 ## Test
 
 ```sh
-npm run build -w @webpod/sdk &&./build.sh
+npm run build -w @webpodjs/sdk &&./build.sh
 node test/browser.mjs chromium # also firefox, webkit (needs playwright)
 ```
 

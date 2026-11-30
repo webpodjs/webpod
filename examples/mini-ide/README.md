@@ -19,6 +19,6 @@ up in about 5 s instead of 15 to 20; without one it boots Linux.
 `vite build` writes a static site; `WEBPOD_COPY_IMAGES=1` also copies the image into it
 (see `docs/deploy.md` for hosting).
 
-What it uses: `@webpod/vite-plugin` (isolation headers, assets, `bootPod`), `@webpod/react`
+What it uses: `@webpodjs/vite-plugin` (isolation headers, assets, `bootPod`), `@webpodjs/react`
 (`PodProvider`, `PodFileTree`, `PodTerminal`, `PodPreview`, `useProcess`), `pod.fs` for the
 editor. The project lives on the pod's persistent data disk: it survives reloads.

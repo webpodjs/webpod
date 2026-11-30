@@ -1,5 +1,5 @@
 {
-  "name": "@webpod/net-worker",
+  "name": "@webpodjs/net-worker",
   "version": "0.0.0",
   "description": "Net Worker for webpod: the guest's gateway (webpod-net NetStack), browser egress and page connections",
   "keywords": [

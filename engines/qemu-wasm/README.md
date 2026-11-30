@@ -263,7 +263,7 @@ node engines/qemu-wasm/demo/serve.mjs engines/qemu-wasm/demo engines/qemu-wasm/d
 ```
 
 The page starts `engine-worker.js`, boots with a console device (and the agent port with
-`agent=1`) and connects the console rings to xterm.js with `@webpod/abi`. `serve.mjs` sends
+`agent=1`) and connects the console rings to xterm.js with `@webpodjs/abi`. `serve.mjs` sends
 `COOP: same-origin` and `COEP: require-corp` (`SharedArrayBuffer` needs cross-origin isolation). The
 page loads xterm.js from unpkg.
 

@@ -76,7 +76,7 @@ jobs:
           fi
           # Dependency order (scripts/release/packages.mjs): abi, sdk, the Workers, react, vite-plugin.
           for p in abi sdk fs-worker net-worker react vite-plugin; do
-            npm publish "dist/release/webpod-$p-${{ steps.v.outputs.version }}.tgz" "$@"
+            npm publish "dist/release/webpodjs-$p-${{ steps.v.outputs.version }}.tgz" "$@"
           done
       - uses: actions/upload-artifact@v4
         with:

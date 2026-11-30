@@ -60,7 +60,7 @@ out.push(
   "",
   "- `webpod-engine-qemu-wasm-*.tar.zst`: the engine (QEMU-Wasm, GPL-2.0), unpack and serve it (`engine-manifest.json`).",
   "- `webpod-image-<name>-*.tar.zst`: built-in images (base, node, python) with boot snapshots for this engine.",
-  "- `webpod-<package>-*.tgz`: the npm packages (`npm install ./webpod-sdk-*.tgz ...`), `SHA256SUMS`: checksums.",
+  "- `webpodjs-<package>-*.tgz`: the npm packages (`npm install ./webpodjs-sdk-*.tgz ...`), `SHA256SUMS`: checksums.",
   "",
   "See docs/deploy.md, \"Release assets\".",
 );

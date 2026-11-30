@@ -13,7 +13,7 @@ separately and prebuilt images. Release candidate: `develop` 0428c79 with the en
 ### What is in it
 
 - **Pods in the page**: an x86-64 Linux guest on QEMU-Wasm (TCG with a wasm JIT), booted by
-  `Pod.boot()` (`@webpod/sdk`): `spawn` with or without a PTY, `exec`, `pod.fs` over the guest
+  `Pod.boot()` (`@webpodjs/sdk`): `spawn` with or without a PTY, `exec`, `pod.fs` over the guest
   agent, `exportTar` / `importTar`, snapshots (`pod.snapshot()`, export and import, restore).
 - **Images**: `base` (Alpine 3.24), `node` (Node.js 22, npm, yarn, pnpm via corepack), `python`
   (Python 3.12, pip). EROFS root disks loaded lazily by HTTP Range, verified chunk by chunk, cached
@@ -29,14 +29,15 @@ separately and prebuilt images. Release candidate: `develop` 0428c79 with the en
   for everything else, self-hosted (TCP and UDP) or on Cloudflare (`edge/cloudflare`, TCP only); routes and
   allow lists; a page LAN between pods; previews of guest servers in an iframe (`pod.net.expose`,
   HMR WebSockets included), `pod.fetch`, `pod.net.connect`.
-- **Dev kit**: `@webpod/vite-plugin` (isolation headers, assets, `bootPod()`, a dev relay token
-  signer) and `@webpod/react` (`PodProvider`, `PodTerminal`, `PodPreview`, `PodFileTree`,
+- **Dev kit**: `@webpodjs/vite-plugin` (isolation headers, assets, `bootPod()`, a dev relay token
+  signer) and `@webpodjs/react` (`PodProvider`, `PodTerminal`, `PodPreview`, `PodFileTree`,
   `useProcess`); examples `examples/mini-ide` and `examples/agent-sandbox`.
 
 ### Packages and assets
 
-npm: `@webpod/sdk`, `@webpod/react`, `@webpod/vite-plugin`, `@webpod/fs-worker`,
-`@webpod/net-worker`, `@webpod/abi` (Apache-2.0). Release assets: `webpod-engine-qemu-wasm-0.1.0.tar.zst`
+npm: `@webpodjs/sdk`, `@webpodjs/react`, `@webpodjs/vite-plugin`, `@webpodjs/fs-worker`,
+`@webpodjs/net-worker`, `@webpodjs/abi` (Apache-2.0; the `@webpod` scope on npm belongs to another
+project). Release assets: `webpod-engine-qemu-wasm-0.1.0.tar.zst`
 (GPL-2.0), `webpod-image-{base,node,python}-0.1.0.tar.zst`, the npm tarballs, `release.json`,
 `SHA256SUMS` (`docs/deploy.md`, "Release assets").
 

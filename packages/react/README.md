@@ -1,11 +1,11 @@
-# @webpod/react
+# @webpodjs/react
 
-React components for webpod pods. With `@webpod/vite-plugin`:
+React components for webpod pods. With `@webpodjs/vite-plugin`:
 
 ```jsx
 import "@xterm/xterm/css/xterm.css";
 import { bootPod, preview } from "virtual:webpod";
-import { PodFileTree, PodPreview, PodProvider, PodTerminal, useProcess, usePod } from "@webpod/react";
+import { PodFileTree, PodPreview, PodProvider, PodTerminal, useProcess, usePod } from "@webpodjs/react";
 
 export function App() {
   return (
