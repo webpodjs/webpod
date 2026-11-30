@@ -11,6 +11,8 @@ export default defineConfig({
     webpod({
       engine: process.env.WEBPOD_ENGINE ?? repo + "engines/qemu-wasm/dist",
       images: { node: (process.env.WEBPOD_IMAGES ?? repo + "dist/images") + "/node" },
+      // WEBPOD_PATH: URL path of the webpod assets (default "webpod"), e.g. versioned for long caching.
+      path: process.env.WEBPOD_PATH,
       // Images are large: host them next to the app rather than in every build.
       copy: { images: process.env.WEBPOD_COPY_IMAGES === "1" },
     }),

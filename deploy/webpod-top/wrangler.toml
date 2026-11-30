@@ -1,0 +1,16 @@
+# webpod.top: the mini IDE demo. Static assets from dist/public (build.sh), the pod images from
+# the R2 bucket (deploy.sh uploads dist/r2). README.md describes the split.
+name = "webpod-top"
+main = "src/worker.js"
+compatibility_date = "2026-08-01"
+routes = [{ pattern = "webpod.top", custom_domain = true }]
+
+[assets]
+directory = "dist/public"
+binding = "ASSETS"
+# The Worker adds the isolation and cache headers to every response, so it runs first.
+run_worker_first = true
+
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "webpod-demo"
