@@ -91,8 +91,11 @@ const CLOSE_BATCH: usize = 8;
 /// Evicted handles left for the closer at most; older ones are closed at once. Safari fails
 /// `createSyncAccessHandle` with "I/O error" when npm left a few hundred waiting.
 const CLOSING_MAX: usize = 16;
-/// Waits before the retries of a failed `getFileHandle` / `createSyncAccessHandle` (ms).
-const OPEN_RETRIES: [u32; 3] = [20, 100, 500];
+/// Waits before the retries of a failed `getFileHandle` / `createSyncAccessHandle` (ms), for an
+/// open a request waits for, and for a background creation (its bytes stay buffered meanwhile).
+/// Safari refused every attempt for over 600 ms on a fresh origin's first page.
+const OPEN_RETRIES: &[u32] = &[20, 100, 500, 1000];
+const CREATE_RETRIES: &[u32] = &[20, 100, 500, 1000, 2000, 4000];
 
 /// A content object being created: its bytes so far (from offset 0), held until its handle is
 /// open.
@@ -124,6 +127,8 @@ struct Background {
     /// The store was dropped: creations still running close their handle.
     dropped: bool,
     failures: Failures,
+    /// `Date.now()` when the store was made.
+    started_ms: f64,
 }
 
 /// OPFS calls that failed, for the FS Worker's stats (Safari's refused removals).
@@ -141,6 +146,10 @@ pub struct Failures {
     pub open_last: String,
     /// Opens that failed, then succeeded when retried.
     pub open_retried: u32,
+    /// At the last failed open: the sync access handles this store had open (LRU, created,
+    /// closing, creations running) and the milliseconds since the store was made.
+    pub open_last_handles: u32,
+    pub open_last_at_ms: f64,
 }
 
 /// The DOMException name of an OPFS error (`js_err` formats it as "<name>: <message>").
@@ -165,6 +174,7 @@ impl Default for Background {
             closer: false,
             dropped: false,
             failures: Failures::default(),
+            started_ms: js_sys::Date::now(),
         }
     }
 }
@@ -223,21 +233,26 @@ async fn open_retrying(
     name: &str,
     create: bool,
     bg: &Rc<RefCell<Background>>,
+    retries: &[u32],
 ) -> Result<Option<FileSystemSyncAccessHandle>> {
-    let mut waits = OPEN_RETRIES.iter();
+    let mut waits = retries.iter();
     loop {
         match open_sync(dir, name, create).await {
             Ok(h) => {
-                if waits.len() < OPEN_RETRIES.len() {
+                if waits.len() < retries.len() {
                     bg.borrow_mut().failures.open_retried += 1;
                 }
                 return Ok(h);
             }
             Err(e) => {
                 {
-                    let f = &mut bg.borrow_mut().failures;
+                    let b = &mut *bg.borrow_mut();
+                    let handles = b.open_len + b.created.len() + b.closing.len() + b.running;
+                    let f = &mut b.failures;
                     f.open += 1;
                     f.open_last = error_name(&e);
+                    f.open_last_handles = handles as u32;
+                    f.open_last_at_ms = js_sys::Date::now() - b.started_ms;
                 }
                 match waits.next() {
                     Some(&ms) => sleep_ms(ms).await,
@@ -268,7 +283,7 @@ impl Background {
             };
             let (bg, dir2) = (this.clone(), dir.clone());
             spawn_local(async move {
-                let res = open_retrying(&dir2, &ino.to_string(), true, &bg).await;
+                let res = open_retrying(&dir2, &ino.to_string(), true, &bg, CREATE_RETRIES).await;
                 let mut b = bg.borrow_mut();
                 b.running -= 1;
                 let Some(mut c) = b.creating.remove(&ino) else {
@@ -479,10 +494,14 @@ impl OpfsContent {
         };
         let h = match taken {
             Some(h) => h,
-            None => match open_retrying(&self.dir, &ino.to_string(), create, &self.bg).await? {
-                Some(h) => h,
-                None => return Ok(None),
-            },
+            None => {
+                match open_retrying(&self.dir, &ino.to_string(), create, &self.bg, OPEN_RETRIES)
+                    .await?
+                {
+                    Some(h) => h,
+                    None => return Ok(None),
+                }
+            }
         };
         self.push_open(ino, h);
         Ok(self.open.back().map(|(_, h)| h))
