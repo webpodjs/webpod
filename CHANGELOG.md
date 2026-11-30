@@ -27,6 +27,12 @@ every commit.
   top origin's) or that make no progress reach the guest as ENOSPC ("No space left on device") and
   `pod.fs` as `WebPodError` code `ENOSPC` (new), so `npm` and other tools report a full disk. The
   data disk is unchanged: virtio-blk has only one error status, which the guest reports as EIO.
+- **A `/workspace` operation that fails to be recorded has no effect**: when
+  the metadata log could not be written (a full origin, an I/O error), the change stayed in memory
+  without being persisted, e.g. a file whose create failed with ENOSPC made the next create of the
+  name fail with EEXIST. Every structural operation is now undone when its record fails, a
+  shrinking truncate cuts the data only once recorded, and files whose sync fails are synced
+  again later.
 
 ## v0.1.2 (2026-11-30)
 
