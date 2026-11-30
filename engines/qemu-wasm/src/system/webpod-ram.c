@@ -40,7 +40,6 @@ static void webpod_announce_ram(Notifier *notifier, void *data)
     }
 }
 
-static Notifier webpod_ram_notifier = { .notify = webpod_announce_ram };
 
 /*
  * 1500: INSTANTIATE_NUM of tcg/wasm32.h, overridable with WEBPOD_JIT_THRESHOLD (host/engine-worker.js
@@ -58,32 +57,57 @@ WebpodStats webpod_stats = {
     .region_max = WEBPOD_TB_REGIONS_DEFAULT,
 };
 
-static void webpod_ram_init(void)
+/*
+ * webpod: a WEBPOD_* setting of the host (engine-worker.js puts it in Module.ENV), or -1. Read
+ * from Module.ENV on the main runtime thread, not with getenv(): emscripten copies the environment
+ * once, when the runtime starts, and the host prepares the runtime (engine-worker.js "prepare")
+ * before it knows the boot message, so getenv() never saw the boot's settings.
+ */
+static double webpod_param(const char *name)
 {
-    const char *v = getenv("WEBPOD_JIT_THRESHOLD");
+    return MAIN_THREAD_EM_ASM_DOUBLE({
+        var v = ENV[UTF8ToString($0)];
+        var n = v === undefined || v === "" ? NaN : Number(v);
+        return Number.isFinite(n) ? Math.trunc(n) : -1;
+    }, name);
+}
 
-    if (v && *v) {
-        long n = strtol(v, NULL, 10);
-        webpod_stats.threshold = n < 0 ? 0 : (n > INT32_MAX ? INT32_MAX : (int32_t)n);
+/* The host's JIT settings, when the machine is built: before any guest code runs. */
+static void webpod_read_params(void)
+{
+    double n = webpod_param("WEBPOD_JIT_THRESHOLD");
+
+    if (n >= 0) {
+        webpod_stats.threshold = n > INT32_MAX ? INT32_MAX : (int32_t)n;
     }
-    v = getenv("WEBPOD_JIT_MAX_MODULES");
-    if (v && *v) {
-        long n = strtol(v, NULL, 10);
+    n = webpod_param("WEBPOD_JIT_MAX_MODULES");
+    if (n >= 0) {
         webpod_stats.jit_max_modules = n < 64 ? 64 : (n > 15000 ? 15000 : (int32_t)n);
     }
-    v = getenv("WEBPOD_TB_REGIONS");
-    if (v && *v) {
-        long n = strtol(v, NULL, 10);
-        webpod_stats.region_max = n < 0 ? 0 : (n > 64 ? 64 : (int32_t)n);
+    n = webpod_param("WEBPOD_TB_REGIONS");
+    if (n >= 0) {
+        webpod_stats.region_max = n > 64 ? 64 : (int32_t)n;
     }
+}
+
+static void webpod_machine_done(Notifier *notifier, void *data)
+{
+    webpod_read_params();
+    webpod_announce_ram(notifier, data);
+}
+
+static Notifier webpod_machine_done_notifier = { .notify = webpod_machine_done };
+
+static void webpod_ram_init(void)
+{
     MAIN_THREAD_ASYNC_EM_ASM({
-        var info = ({ kind: "stats", id: "stats", offset: $0, threshold: $1 });
+        var info = ({ kind: "stats", id: "stats", offset: $0 });
         Module.webpodStats = info;
         if (Module.onWebpodChannel) {
             Module.onWebpodChannel(info);
         }
-    }, &webpod_stats, webpod_stats.threshold);
-    qemu_add_machine_init_done_notifier(&webpod_ram_notifier);
+    }, &webpod_stats);
+    qemu_add_machine_init_done_notifier(&webpod_machine_done_notifier);
 }
 
 type_init(webpod_ram_init);

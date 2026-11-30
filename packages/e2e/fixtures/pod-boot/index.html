@@ -74,6 +74,7 @@
       result.timeline = pod.backend.timeline;
       result.devices = pod.backend.host.devices.map((d) => `${d.class}:${d.serial ?? d.name ?? d.id}`);
       result.blkIndirect = pod.backend.host.devices.filter((d) => d.class === "blk").map((d) => `${d.serial}:${d.indirect === true}`);
+      result.jit = diag.jit();
       result.osRelease = (await step("exec cat os-release", () => pod.exec("cat", ["/etc/os-release"]))).stdout;
       result.mounts = (await step("exec cat mounts", () => pod.exec("cat", ["/proc/mounts"]))).stdout;
       result.path = (await step("exec sh", () => pod.exec("sh", ["-c", "echo $PATH; pwd"]))).stdout;
