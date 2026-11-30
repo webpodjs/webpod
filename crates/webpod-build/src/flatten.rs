@@ -264,6 +264,9 @@ pub fn flatten<W: Write>(
         let mut h = Header::new_ustar();
         h.set_entry_type(EntryType::Directory);
         h.set_mode(0o755);
+        h.set_uid(0);
+        h.set_gid(0);
+        h.set_mtime(0);
         h
     });
     let root = Out {
