@@ -38,6 +38,19 @@ const broadcasts = [];
 const post = (m, transfer = []) => self.postMessage(m, transfer);
 const log = (level, text) => post({ type: "log", level, text });
 
+/**
+ * New files' bytes held in memory while their OPFS objects are created (64 MiB by default): less
+ * on phones, tablets and devices with at most 4 GB (the SDK's constrainedDevice), where it adds to
+ * the inline budget in a tight WebContent memory.
+ */
+function limitBuffered(ws) {
+  const nav = self.navigator ?? {};
+  const ua = nav.userAgent ?? "";
+  const constrained = (typeof nav.deviceMemory === "number" && nav.deviceMemory <= 4) || nav.userAgentData?.mobile === true ||
+    /iPhone|iPad|iPod|Android|Mobile/.test(ua) || (/Macintosh/.test(ua) && (nav.maxTouchPoints ?? 0) > 1);
+  if (constrained) ws?.setBufferedMax?.(32 << 20);
+}
+
 /** Moves batches from the engine's request ring through `handle` into its reply ring. */
 async function pump(name, memory, fromEngine, toEngine, handle) {
   const rx = new RingConsumer(memory, fromEngine);
@@ -114,6 +127,7 @@ async function joinTabs(podId, args) {
     // The holder went meanwhile: this tab holds it now.
     client.detach();
     workspace = await takeover;
+    limitBuffered(workspace);
     startHost(podId, channel);
     return workspace;
   }
@@ -166,6 +180,7 @@ async function onInit(m) {
     const mountPoint = (w.mountPoint ?? "/workspace").replace(/\/+$/, "") || "/";
     const args = [m.podId, mountPoint, w.uid ?? 0, w.gid ?? 0, msize];
     workspace = await WorkspaceFs.open(...args);
+    limitBuffered(workspace);
     if (workspace.ephemeral === "") startHost(m.podId, new BroadcastChannel(`webpod:ws:${m.podId}`));
     else if (workspace.ephemeral === "locked" && w.shareTabs !== false) {
       // Another tab of the pod holds it: shared with that one rather than in memory here.
@@ -368,7 +383,7 @@ self.onmessage = async ({ data: m }) => {
         broadcasts.push(serveWorkspace(current, m.port, { settle, clear: clearOf, pending: (p) => replays.pendingType(p), hidden: isHidden, replayed: (seq) => replays.replayed(seq) }));
         return;
       case "stats":
-        return post({ type: "stats", root: await volumes?.rootStats() });
+        return post({ type: "stats", root: await volumes?.rootStats(), workspace: workspace?.contentStats?.() });
       case "snapshot":
         return post({ type: "snapshot", info: await takeSnapshot(m.name, m.meta) });
       case "restore":

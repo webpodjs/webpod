@@ -1077,6 +1077,10 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         (self.content, self.log.into_files(), self.opts)
     }
 
+    pub fn content(&self) -> &C {
+        &self.content
+    }
+
     pub fn content_mut(&mut self) -> &mut C {
         &mut self.content
     }

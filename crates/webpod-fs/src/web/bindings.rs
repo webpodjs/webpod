@@ -364,6 +364,58 @@ impl WorkspaceFs {
         })
     }
 
+    /// Bytes of new files held in memory while their OPFS objects are created, before writes wait
+    /// (default 64 MiB; the FS Worker uses less on constrained devices).
+    #[wasm_bindgen(js_name = setBufferedMax)]
+    pub fn set_buffered_max(&self, bytes: f64) {
+        if let Some(ws) = self.inner.ws.borrow_mut().as_mut() {
+            ws.content_mut().set_buffered_max(bytes as usize);
+        }
+    }
+
+    /// The content store's background work: `{buffered, bufferedPeak, bufferedMax, creating,
+    /// created, closing, failures: {remove, removeLast, removeLastHandles, removeRetried, open,
+    /// openLast}}` (failed OPFS calls: the last one's DOMException name; for a removal, the handles
+    /// this store had on the file before closing them), or `undefined` while a request holds the
+    /// workspace.
+    #[wasm_bindgen(js_name = contentStats)]
+    pub fn content_stats(&self) -> JsValue {
+        let Some(s) = self
+            .inner
+            .ws
+            .borrow()
+            .as_ref()
+            .map(|ws| ws.content().stats())
+        else {
+            return JsValue::UNDEFINED;
+        };
+        let o = Object::new();
+        for (k, v) in [
+            ("buffered", s.buffered),
+            ("bufferedPeak", s.buffered_peak),
+            ("bufferedMax", s.buffered_max),
+            ("creating", s.creating),
+            ("created", s.created),
+            ("closing", s.closing),
+        ] {
+            let _ = Reflect::set(&o, &k.into(), &JsValue::from(v as f64));
+        }
+        let f = Object::new();
+        let fl = &s.failures;
+        for (k, v) in [
+            ("remove", JsValue::from(fl.remove)),
+            ("removeLast", JsValue::from_str(&fl.remove_last)),
+            ("removeLastHandles", JsValue::from(fl.remove_last_handles)),
+            ("removeRetried", JsValue::from(fl.remove_retried)),
+            ("open", JsValue::from(fl.open)),
+            ("openLast", JsValue::from_str(&fl.open_last)),
+        ] {
+            let _ = Reflect::set(&f, &k.into(), &v);
+        }
+        let _ = Reflect::set(&o, &"failures".into(), &f);
+        o.into()
+    }
+
     /// [`WorkspaceFs::p9`] without a promise when it can: the reply itself if the request
     /// completed synchronously (the workspace was idle and the request needed no OPFS call that
     /// waits, which is most of them), else a promise of it. Requests stay in arrival order with

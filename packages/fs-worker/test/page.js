@@ -269,21 +269,26 @@ async function run() {
 
   // Files past the inline limit get their OPFS object in the background, their bytes held in
   // memory meanwhile: reading them, removing them and stopping right after the writes must not
-  // notice (the restart below checks what persisted).
+  // notice (the restart below checks what persisted). Not durable writes: a durable one waits for
+  // the object (its sync does).
   const bigc = new MessageChannel();
   wk.w.postMessage({ type: "fs-port", port: bigc.port2 }, [bigc.port2]);
   const bfs = createWorkspaceFs(bigc.port1, { onPageChanges: () => {} });
   const pattern = (n, seed) => Uint8Array.from({ length: n }, (_, i) => (i * 31 + seed) & 255);
   const sameBytes = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
   await bfs.mkdir("/workspace/big");
-  await bfs.writeFile("/workspace/big/a.bin", pattern(300000, 1));
+  const nd = { durable: false };
+  await bfs.writeFile("/workspace/big/a.bin", pattern(300000, 1), nd);
   check("a large file reads back before its object exists", sameBytes(await bfs.readFile("/workspace/big/a.bin"), pattern(300000, 1)));
-  await bfs.writeFile("/workspace/big/gone.bin", pattern(200000, 2));
+  await bfs.writeFile("/workspace/big/gone.bin", pattern(200000, 2), nd);
   await bfs.rm("/workspace/big/gone.bin");
-  await Promise.all(Array.from({ length: 40 }, (_, i) => bfs.writeFile(`/workspace/big/m${i}.bin`, pattern(20000 + i, i))));
+  await Promise.all(Array.from({ length: 40 }, (_, i) => bfs.writeFile(`/workspace/big/m${i}.bin`, pattern(20000 + i, i), nd)));
   await bfs.rename("/workspace/big/m0.bin", "/workspace/big/renamed.bin");
   check("large files written in parallel read back", sameBytes(await bfs.readFile("/workspace/big/m39.bin"), pattern(20039, 39)) &&
     sameBytes(await bfs.readFile("/workspace/big/renamed.bin"), pattern(20000, 0)));
+  const held = (await wk.request({ type: "stats" }, (m) => m.type === "stats")).workspace;
+  check("the worker reports what it holds for objects being created, and failed OPFS calls", !wsPersistent ||
+    (held?.bufferedPeak > 0 && held.bufferedMax >= 32 << 20 && held.failures?.remove >= 0 && typeof held.failures.openLast === "string"), held);
   bfs.close();
 
   // Unlinking files whose OPFS object has an open sync access handle (in the handle pool after a
@@ -470,6 +475,43 @@ async function run() {
     const head = new Uint8Array(await (await fetch("/fixture/boot/data.img", { headers: { range: "bytes=0-4095" } })).arrayBuffer());
     c = (await exchange(r.dev(1), [blk(50, 0, 0, 4096)])).map(completion);
     check("boot snapshot data disk restored", vol.type === "volumes" && c[0].status === 0 && head[1080] === 0x53 && head[1081] === 0xef && c[0].data.every((b, i) => b === head[i]), vol);
+  }
+  // A crash while objects are still being created: the worker is terminated right after large
+  // writes, without stop or sync. After reopening, every file reads without error and is in a state
+  // it had: synced.bin its synced content, empty (writeFile's truncation is logged at once) or the
+  // later content; each u<i>.bin missing, empty or whole.
+  if (wsPersistent) {
+    const cc = new MessageChannel();
+    wk.w.postMessage({ type: "fs-port", port: cc.port2 }, [cc.port2]);
+    const cfs = createWorkspaceFs(cc.port1, { onPageChanges: () => {} });
+    await cfs.mkdir("/workspace/crash");
+    await cfs.writeFile("/workspace/crash/synced.bin", pattern(100000, 3));
+    await cfs.writeFile("/workspace/crash/synced.bin", pattern(100000, 4), { durable: false });
+    await Promise.all(Array.from({ length: 20 }, (_, i) => cfs.writeFile(`/workspace/crash/u${i}.bin`, pattern(50000 + i, i), { durable: false })));
+    wk.w.terminate();
+    ({ wk, vol, r } = await boot(image));
+    const rc = new MessageChannel();
+    wk.w.postMessage({ type: "fs-port", port: rc.port2 }, [rc.port2]);
+    const rfs = createWorkspaceFs(rc.port1);
+    const errors = [];
+    const get = (p) => rfs.readFile(p).catch((e) => (errors.push(`${p}: ${e.code ?? e}`), null));
+    const sy = await get("/workspace/crash/synced.bin");
+    const names = new Set((await rfs.readdir("/workspace/crash").catch(() => [])).map((e) => e.name));
+    const states = { missing: 0, empty: 0, whole: 0, other: 0 };
+    for (let i = 0; i < 20; i++) {
+      if (!names.has(`u${i}.bin`)) { states.missing++; continue; }
+      const d = await get(`/workspace/crash/u${i}.bin`);
+      if (d === null) continue;
+      if (d.length === 0) states.empty++;
+      else if (sameBytes(d, pattern(50000 + i, i))) states.whole++;
+      else states.other++;
+    }
+    const syState = sy === null ? "error" : sameBytes(sy, pattern(100000, 3)) ? "synced" : sy.length === 0 ? "empty" :
+      sameBytes(sy, pattern(100000, 4)) ? "later" : `other (${sy.length} bytes)`;
+    check("after a crash during creations, files read without error and in a state they had", errors.length === 0 && states.other === 0 &&
+      ["synced", "empty", "later"].includes(syState), { errors, states, synced: syState });
+    timings.crash = { ...states, synced: syState };
+    rfs.close();
   }
   await wk.request({ type: "stop" }, (m) => m.type === "stopped");
   return { ok: checks.every((x) => x.ok), crossOriginIsolated, workspace: wsPersistent ? "opfs" : "memory", timings, checks, logs: wk.logs };
