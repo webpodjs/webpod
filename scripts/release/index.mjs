@@ -13,7 +13,8 @@ if (!dir || !version) {
 }
 // One file out of a .tar.zst asset.
 const member = (asset, file) => execFileSync("sh", ["-c", 'zstd -q -dc "$0" | tar -xO "$1"', join(dir, asset), file], { maxBuffer: 1 << 26 }).toString();
-const assets = readdirSync(dir);
+// Only this version's files: an OUT directory reused for another version keeps its old assets.
+const assets = readdirSync(dir).filter((a) => a === "release.json" || a.endsWith(`-${version}.tar.zst`) || a.endsWith(`-${version}.tgz`));
 const engineAsset = assets.find((a) => a.startsWith("webpod-engine-qemu-wasm-"));
 if (!engineAsset) throw new Error(`no engine asset in ${dir}`);
 const manifest = JSON.parse(member(engineAsset, "./engine-manifest.json"));
