@@ -258,9 +258,10 @@ async fn open_retrying(
                     f.open_last_handles = handles as u32;
                     f.open_last_at_ms = js_sys::Date::now() - b.started_ms;
                 }
+                // A full origin stays full: no point in waiting (ENOSPC).
                 match waits.next() {
-                    Some(&ms) => sleep_ms(ms).await,
-                    None => return Err(e),
+                    Some(&ms) if !matches!(e, Error::NoSpace(_)) => sleep_ms(ms).await,
+                    _ => return Err(e),
                 }
             }
         }
