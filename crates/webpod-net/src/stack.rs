@@ -186,6 +186,27 @@ struct Inbound {
 struct ExFlow<'a> {
     out: &'a mut Vec<u8>,
     abort: &'a mut bool,
+    marks: &'a mut Marks,
+}
+
+/// When a flow reached each step (first time only), logged at debug level when it is removed.
+#[derive(Default)]
+struct Marks(Vec<(&'static str, Instant)>);
+
+impl Marks {
+    fn mark(&mut self, name: &'static str, at: Instant) {
+        if !self.0.iter().any(|(n, _)| *n == name) {
+            self.0.push((name, at));
+        }
+    }
+
+    fn line(&self, from: Instant) -> String {
+        self.0
+            .iter()
+            .map(|(n, t)| format!("{n} +{}", (*t - from).total_millis()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 struct WsFlow<'a> {
@@ -231,6 +252,7 @@ struct Flow {
     /// What the flow was before `finish` made it `Done` (an error answer, a TLS failure, an
     /// abort): its exchange, stream or WebSocket is released with the flow all the same.
     retired: Option<FlowKind>,
+    marks: Marks,
 }
 
 enum FlowKind {
@@ -758,6 +780,7 @@ impl NetStack {
     /// Status line and headers are available (send them as soon as `fetch()` resolves; do not
     /// wait for the body).
     pub fn http_response_head(&mut self, id: ExchangeId, head: HttpResponseHead) {
+        let now = self.now;
         let Some((flow, ex)) = self.exchange_mut(id) else {
             return;
         };
@@ -766,6 +789,7 @@ impl NetStack {
         }
         let mut head = head;
         head.headers = split_combined(head.headers);
+        flow.marks.mark("response-head", now);
         let (bytes, framing, keep_alive) =
             encode_response_head(&head, &ex.method, ex.minor, ex.keep_alive);
         ex.keep_alive = keep_alive;
@@ -787,9 +811,11 @@ impl NetStack {
 
     /// The response body is complete.
     pub fn http_response_end(&mut self, id: ExchangeId) {
+        let now = self.now;
         let Some((flow, ex)) = self.exchange_mut(id) else {
             return;
         };
+        flow.marks.mark("response-end", now);
         match ex.framing {
             None => {
                 flow.out.extend_from_slice(&error_response(
@@ -997,13 +1023,17 @@ impl NetStack {
     fn exchange_mut(&mut self, id: ExchangeId) -> Option<(ExFlow<'_>, &mut Exchange)> {
         let h = self.exchanges.get(&id)?;
         let Flow {
-            kind, out, abort, ..
+            kind,
+            out,
+            abort,
+            marks,
+            ..
         } = self.flows.get_mut(h)?;
         let FlowKind::Http(conn) = kind else {
             return None;
         };
         let ex = conn.exchange.as_mut().filter(|e| e.id == id)?;
-        Some((ExFlow { out, abort }, ex))
+        Some((ExFlow { out, abort, marks }, ex))
     }
 
     // ---- ingress ------------------------------------------------------------------------
@@ -1246,6 +1276,7 @@ impl NetStack {
                 closed: false,
                 abort: false,
                 retired: None,
+                marks: Marks::default(),
             },
         );
     }
@@ -1308,7 +1339,15 @@ impl NetStack {
             };
             let remove = service_flow(flow, socket, &mut ctx);
             if remove {
-                let flow = self.flows.remove(&handle).expect("flow exists");
+                let mut flow = self.flows.remove(&handle).expect("flow exists");
+                flow.marks.mark("removed", self.now);
+                log::debug!(
+                    "flow {}:{}{}: {}",
+                    flow.target.host,
+                    flow.target.port,
+                    if flow.tls.is_some() { " (tls)" } else { "" },
+                    flow.marks.line(flow.created)
+                );
                 let aborted = flow.abort;
                 release_flow(
                     &flow,
@@ -1446,6 +1485,7 @@ fn service_flow<E: Egress>(
     }
     if flow.accepted_at.is_none() {
         flow.accepted_at = Some(ctx.now);
+        flow.marks.mark("accepted", ctx.now);
         if let Some(remote) = socket.remote_endpoint() {
             flow.tuple.0 = remote;
         }
@@ -1464,11 +1504,15 @@ fn service_flow<E: Egress>(
         });
     }
     let raw_eof = !socket.may_recv();
+    if !flow.inbuf.is_empty() || !flow.raw_in.is_empty() {
+        flow.marks.mark("first-byte", ctx.now);
+    }
     if flow.tls.is_some() {
         tls_decrypt(flow);
     }
     if raw_eof {
         flow.guest_eof = true;
+        flow.marks.mark("guest-fin", ctx.now);
     }
 
     if !flow.closed && !flow.abort {
@@ -1483,6 +1527,15 @@ fn service_flow<E: Egress>(
     }
     if flow.tls.is_some() {
         tls_encrypt(flow);
+        if flow.tls.as_ref().is_some_and(|t| !t.is_handshaking()) {
+            flow.marks.mark("handshake-done", ctx.now);
+        }
+        if flow.close_notify_sent {
+            flow.marks.mark("close-notify", ctx.now);
+        }
+    }
+    if flow.guest_eof {
+        flow.marks.mark("guest-eof", ctx.now);
     }
 
     // Write to the guest.
@@ -1504,6 +1557,7 @@ fn service_flow<E: Egress>(
     if flow.close_when_flushed && flow.pending_out() == 0 && !flow.closed {
         socket.close();
         flow.closed = true;
+        flow.marks.mark("fin", ctx.now);
     }
     false
 }
@@ -1688,6 +1742,7 @@ fn enter<E: Egress>(flow: &mut Flow, sniffed: Sniffed, ctx: &mut Ctx<'_, E>) {
             }
         }
         Sniffed::Tls(sni) => {
+            flow.marks.mark("client-hello", ctx.now);
             let has_sni = sni.is_some();
             if let Some(name) = sni {
                 flow.target.host = name;
@@ -1946,6 +2001,7 @@ fn advance_http<E: Egress>(flow: &mut Flow, ctx: &mut Ctx<'_, E>) {
                     }
                     Ok(Some((head, n))) => {
                         flow.inbuf.drain(..n);
+                        flow.marks.mark("request", ctx.now);
                         start_exchange(flow, head, ctx);
                     }
                 }
