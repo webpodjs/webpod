@@ -19,6 +19,11 @@ every commit.
 - **Watchers in the guest see changes on `/workspace`** (inotify: vite, nodemon, watchdog). The
   guest kernel's 9p client made a new inode for every lookup without a cache, so a watch never saw
   an event. The kernel changes: boot snapshots have to be made again.
+- **A JavaScript error in the engine Worker no longer hangs the pod.** A syscall that QEMU proxies to
+  the engine Worker (pipes of its event loop) and that threw left the calling thread waiting
+  forever, and the guest stopped answering. It now fails with `EIO` and the engine log has the
+  error and its stack; the engine Worker also logs uncaught errors and a main loop that stops for
+  3 s.
 
 ## v0.1.0 (2026-11-30)
 
