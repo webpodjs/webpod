@@ -1,4 +1,4 @@
-// The published dist/ stands alone: @webpod/abi's ring is compiled in (copied from packages/abi
+// The published dist/ stands alone: @webpodjs/abi's ring is compiled in (copied from packages/abi
 // at build time, scripts/sync-abi.mjs), and every relative import names a file that is there.
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
@@ -11,13 +11,13 @@ const files = (dir) => readdirSync(dir, { withFileTypes: true }).flatMap((e) => 
 const modules = files(dist).filter((f) => f.endsWith(".js"));
 const specifiers = (src) => [...src.matchAll(/(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)["']([^"']+)["']/g)].map((m) => m[1]);
 
-test("dist has no runtime dependency on @webpod/abi; the ring copy is current", () => {
+test("dist has no runtime dependency on @webpodjs/abi; the ring copy is current", () => {
   for (const f of modules) {
-    assert.ok(!specifiers(readFileSync(f, "utf8")).some((s) => s.startsWith("@webpod/")), `${f} imports a @webpod package`);
+    assert.ok(!specifiers(readFileSync(f, "utf8")).some((s) => s.startsWith("@webpodjs/")), `${f} imports a @webpod package`);
   }
   assert.ok(existsSync(join(dist, "host/ring.js")));
   const abi = readFileSync(new URL("../../abi/src/ring.ts", import.meta.url), "utf8");
-  assert.equal(readFileSync(new URL("../src/host/ring.ts", import.meta.url), "utf8"), abi, "rebuild: src/host/ring.ts differs from @webpod/abi");
+  assert.equal(readFileSync(new URL("../src/host/ring.ts", import.meta.url), "utf8"), abi, "rebuild: src/host/ring.ts differs from @webpodjs/abi");
 });
 
 test("every relative import in dist resolves", () => {

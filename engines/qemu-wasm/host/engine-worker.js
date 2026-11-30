@@ -140,9 +140,10 @@ const STATS_FIELDS = [
   ["jitFailures", "u32", 120], ["watchdogTicks", "u32", 124], ["pollSleeps", "u64", 128],
   ["p9Inflight", "u32", 136], ["regionMax", "i32", 144], ["regionFails", "u32", 148],
   ["regions", "u64", 152], ["regionTbs", "u64", 160], ["regionGotoTb", "u64", 168],
-  ["regionDirect", "u64", 176],
+  ["regionDirect", "u64", 176], ["jitEvicted", "u64", 184], ["jitRewarms", "u64", 192],
+  ["jitSecondChances", "u64", 200],
 ];
-const STATS_SIZE = 184;
+const STATS_SIZE = 208;
 const STATS_WATCHDOG_TICKS = 124;
 const STATS_MAIN_LOOP_ITERS = 48;
 const STATS_MAIN_LOOP_PHASE = 104;

@@ -389,12 +389,13 @@ window.__restore = async (snap, { worker = null } = {}) => {
   return { engineMs: Math.round(tBoot), fillMs: Math.round(tFill), totalMs: Math.round(performance.now() - t) };
 };
 
-/** Engine statistics of the current engine (src/include/qemu/webpod-stats.h, layout v5). */
+/** Engine statistics of the current engine (src/include/qemu/webpod-stats.h, layout v6). */
 window.__stats = () => {
   const e = window.__engine;
   const c = window.__channels;
   if (!e?.stats || !c) return null;
-  const v = new DataView(c.memory, e.stats.offset, 184);
+  const version = new DataView(c.memory, e.stats.offset, 16).getUint32(12, true);
+  const v = new DataView(c.memory, e.stats.offset, version >= 6 ? 208 : 184);
   const u64 = (o) => Number(v.getBigUint64(o, true));
   return {
     threshold: v.getInt32(8, true), version: v.getUint32(12, true),
@@ -408,6 +409,7 @@ window.__stats = () => {
     p9Inflight: v.getUint32(136, true), regionMax: v.getInt32(144, true),
     regionFails: v.getUint32(148, true), regions: u64(152), regionTbs: u64(160),
     regionGotoTb: u64(168), regionDirect: u64(176),
+    ...(v.byteLength >= 208 ? { jitEvicted: u64(184), jitRewarms: u64(192), jitSecondChances: u64(200) } : {}),
   };
 };
 window.__jitStats = window.__stats;

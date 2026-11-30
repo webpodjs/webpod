@@ -1,10 +1,10 @@
-// @webpod/vite-plugin: run webpod pods in a Vite app.
+// @webpodjs/vite-plugin: run webpod pods in a Vite app.
 //
 // - Cross-origin isolation (COOP same-origin, COEP require-corp) on the dev and preview servers.
 // - Hosts the engine build, the FS and net Workers, pod images and the preview service worker
 //   under <base>webpod/ (Range requests, MIME types, CORP) and <base>webpod-sw.js, and copies
 //   them into the build.
-// - `virtual:webpod`: their URLs and bootPod(), built on @webpod/sdk's public API.
+// - `virtual:webpod`: their URLs and bootPod(), built on @webpodjs/sdk's public API.
 import { createHmac } from "node:crypto";
 import { cpSync, existsSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -25,9 +25,9 @@ export interface WebpodPluginOptions {
   images?: Record<string, string>;
   /** URL path of the assets under Vite's `base`. Default `"webpod"`. */
   path?: string;
-  /** FS Worker build (default: the `dist` of the installed `@webpod/fs-worker`). */
+  /** FS Worker build (default: the `dist` of the installed `@webpodjs/fs-worker`). */
   fsWorker?: string;
-  /** Net Worker build (default: the `dist` of `@webpod/net-worker`); `false`: no guest networking. */
+  /** Net Worker build (default: the `dist` of `@webpodjs/net-worker`); `false`: no guest networking. */
   netWorker?: string | false;
   /** Send COOP/COEP from the dev and preview servers. Default true. */
   isolation?: boolean;
@@ -88,12 +88,12 @@ function packageDist(name: string, appRoot: string): string | null {
 function sdkFile(file: string, appRoot: string): string {
   for (const from of [join(appRoot, "package.json"), import.meta.url]) {
     try {
-      return createRequire(from).resolve(`@webpod/sdk/${file}`);
+      return createRequire(from).resolve(`@webpodjs/sdk/${file}`);
     } catch {
       // not installed there
     }
   }
-  throw new Error(`@webpod/vite-plugin: cannot find @webpod/sdk/${file}; install @webpod/sdk`);
+  throw new Error(`@webpodjs/vite-plugin: cannot find @webpodjs/sdk/${file}; install @webpodjs/sdk`);
 }
 
 interface Layout {
@@ -116,16 +116,16 @@ function layout(o: WebpodPluginOptions, config: ResolvedConfig): Layout {
   const path = (o.path ?? "webpod").replace(/^\/+|\/+$/g, "");
   const root = config.base.endsWith("/") ? config.base : config.base + "/";
   const prefix = `${root}${path}/`;
-  const fsDir = o.fsWorker ?? packageDist("@webpod/fs-worker", config.root);
-  if (!fsDir) throw new Error("@webpod/vite-plugin: set fsWorker or install @webpod/fs-worker");
-  const netDir = o.netWorker === false ? null : (o.netWorker ?? packageDist("@webpod/net-worker", config.root));
+  const fsDir = o.fsWorker ?? packageDist("@webpodjs/fs-worker", config.root);
+  if (!fsDir) throw new Error("@webpodjs/vite-plugin: set fsWorker or install @webpodjs/fs-worker");
+  const netDir = o.netWorker === false ? null : (o.netWorker ?? packageDist("@webpodjs/net-worker", config.root));
   const mounts: [string, string][] = [
     ["engine/", resolve(config.root, o.engine)],
     ["fs-worker/", resolve(config.root, fsDir)],
   ];
   if (netDir) mounts.push(["net-worker/", resolve(config.root, netDir)]);
   for (const [name, dir] of Object.entries(o.images ?? {})) {
-    if (!/^[A-Za-z0-9._-]+$/.test(name)) throw new Error(`@webpod/vite-plugin: bad image name ${name}`);
+    if (!/^[A-Za-z0-9._-]+$/.test(name)) throw new Error(`@webpodjs/vite-plugin: bad image name ${name}`);
     mounts.push([`images/${name}/`, resolve(config.root, dir)]);
   }
   for (const [, dir] of mounts) {
@@ -194,7 +194,7 @@ function client(l: Layout): string {
       },
     ]),
   );
-  return `import { Pod, fsWorker, netWorker } from "@webpod/sdk";
+  return `import { Pod, fsWorker, netWorker } from "@webpodjs/sdk";
 
 export const base = ${JSON.stringify(l.prefix)};
 export const urls = {

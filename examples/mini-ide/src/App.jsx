@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { bootPod, preview } from "virtual:webpod";
-import { PodFileTree, PodPreview, PodProvider, PodTerminal, usePod, useProcess } from "@webpod/react";
+import { PodFileTree, PodPreview, PodProvider, PodTerminal, usePod, useProcess } from "@webpodjs/react";
 import { ROOT, files } from "./template.js";
 
 // Boots the node image and writes the template project on first use (the data disk persists it).
@@ -36,6 +36,8 @@ function Editor({ path }) {
   }, [pod, path]);
   const save = useCallback(async () => {
     await pod.fs.writeFile(path, text);
+    // The guest flushes writes to the data disk every few seconds; sync so a reload keeps them.
+    await pod.exec("sync", []);
     setSaved(true);
   }, [pod, path, text]);
   if (!path) return <div className="empty">Select a file</div>;

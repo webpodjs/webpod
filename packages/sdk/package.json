@@ -1,5 +1,5 @@
 {
-  "name": "@webpod/sdk",
+  "name": "@webpodjs/sdk",
   "version": "0.0.0",
   "description": "Run Linux pods in the browser: boot a QEMU-Wasm guest, run processes, files, networking and snapshots",
   "keywords": [

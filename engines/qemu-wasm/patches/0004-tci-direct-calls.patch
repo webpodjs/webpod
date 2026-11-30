@@ -1,0 +1,437 @@
+diff --git a/tcg/wasm32.c b/tcg/wasm32.c
+index 6bd5a0b..f5f317c 100644
+--- a/tcg/wasm32.c
++++ b/tcg/wasm32.c
+@@ -857,6 +857,421 @@ static void tci_qemu_st(CPUArchState *env, uint64_t taddr, uint64_t val,
+ 
+ __thread tcg_target_ulong regs[TCG_TARGET_NB_REGS];
+ 
++/*
++ * webpod: TCI calls helpers through typed function pointers instead of libffi, whose emscripten
++ * port marshals every call through JavaScript. Arguments are 32 or 64 bits (pointers, i32 and
++ * i64), at most 6; anything else (Int128) still goes through ffi_call. The result is stored as
++ * libffi would: zero-extended in ret[0].
++ */
++static bool tci_call_direct(ffi_cif *cif, void *func, void **slots, uint64_t *ret)
++{
++    unsigned n = cif->nargs, key = 0;
++    if (n > 6) {
++        return false;
++    }
++    for (unsigned i = 0; i < n; i++) {
++        size_t sz = cif->arg_types[i]->size;
++        if (sz == 8) {
++            key |= 1u << i;
++        } else if (sz > 4) {
++            return false;
++        }
++    }
++    unsigned r = cif->rtype->type == FFI_TYPE_VOID ? 0 : cif->rtype->size == 8 ? 2 : 1;
++    if (r == 1 && cif->rtype->size > 4) {
++        return false;
++    }
++    key |= (n << 6) | (r << 9);
++#define A32(i) (*(uint32_t *)slots[i])
++#define A64(i) (*(uint64_t *)slots[i])
++    switch (key) {
++    case 0: ((void (*)(void))func)(); return true;
++    case 512: ret[0] = ((uint32_t (*)(void))func)(); return true;
++    case 1024: ret[0] = ((uint64_t (*)(void))func)(); return true;
++    case 64: ((void (*)(uint32_t))func)(A32(0)); return true;
++    case 576: ret[0] = ((uint32_t (*)(uint32_t))func)(A32(0)); return true;
++    case 1088: ret[0] = ((uint64_t (*)(uint32_t))func)(A32(0)); return true;
++    case 65: ((void (*)(uint64_t))func)(A64(0)); return true;
++    case 577: ret[0] = ((uint32_t (*)(uint64_t))func)(A64(0)); return true;
++    case 1089: ret[0] = ((uint64_t (*)(uint64_t))func)(A64(0)); return true;
++    case 128: ((void (*)(uint32_t, uint32_t))func)(A32(0), A32(1)); return true;
++    case 640: ret[0] = ((uint32_t (*)(uint32_t, uint32_t))func)(A32(0), A32(1)); return true;
++    case 1152: ret[0] = ((uint64_t (*)(uint32_t, uint32_t))func)(A32(0), A32(1)); return true;
++    case 129: ((void (*)(uint64_t, uint32_t))func)(A64(0), A32(1)); return true;
++    case 641: ret[0] = ((uint32_t (*)(uint64_t, uint32_t))func)(A64(0), A32(1)); return true;
++    case 1153: ret[0] = ((uint64_t (*)(uint64_t, uint32_t))func)(A64(0), A32(1)); return true;
++    case 130: ((void (*)(uint32_t, uint64_t))func)(A32(0), A64(1)); return true;
++    case 642: ret[0] = ((uint32_t (*)(uint32_t, uint64_t))func)(A32(0), A64(1)); return true;
++    case 1154: ret[0] = ((uint64_t (*)(uint32_t, uint64_t))func)(A32(0), A64(1)); return true;
++    case 131: ((void (*)(uint64_t, uint64_t))func)(A64(0), A64(1)); return true;
++    case 643: ret[0] = ((uint32_t (*)(uint64_t, uint64_t))func)(A64(0), A64(1)); return true;
++    case 1155: ret[0] = ((uint64_t (*)(uint64_t, uint64_t))func)(A64(0), A64(1)); return true;
++    case 192: ((void (*)(uint32_t, uint32_t, uint32_t))func)(A32(0), A32(1), A32(2)); return true;
++    case 704: ret[0] = ((uint32_t (*)(uint32_t, uint32_t, uint32_t))func)(A32(0), A32(1), A32(2)); return true;
++    case 1216: ret[0] = ((uint64_t (*)(uint32_t, uint32_t, uint32_t))func)(A32(0), A32(1), A32(2)); return true;
++    case 193: ((void (*)(uint64_t, uint32_t, uint32_t))func)(A64(0), A32(1), A32(2)); return true;
++    case 705: ret[0] = ((uint32_t (*)(uint64_t, uint32_t, uint32_t))func)(A64(0), A32(1), A32(2)); return true;
++    case 1217: ret[0] = ((uint64_t (*)(uint64_t, uint32_t, uint32_t))func)(A64(0), A32(1), A32(2)); return true;
++    case 194: ((void (*)(uint32_t, uint64_t, uint32_t))func)(A32(0), A64(1), A32(2)); return true;
++    case 706: ret[0] = ((uint32_t (*)(uint32_t, uint64_t, uint32_t))func)(A32(0), A64(1), A32(2)); return true;
++    case 1218: ret[0] = ((uint64_t (*)(uint32_t, uint64_t, uint32_t))func)(A32(0), A64(1), A32(2)); return true;
++    case 195: ((void (*)(uint64_t, uint64_t, uint32_t))func)(A64(0), A64(1), A32(2)); return true;
++    case 707: ret[0] = ((uint32_t (*)(uint64_t, uint64_t, uint32_t))func)(A64(0), A64(1), A32(2)); return true;
++    case 1219: ret[0] = ((uint64_t (*)(uint64_t, uint64_t, uint32_t))func)(A64(0), A64(1), A32(2)); return true;
++    case 196: ((void (*)(uint32_t, uint32_t, uint64_t))func)(A32(0), A32(1), A64(2)); return true;
++    case 708: ret[0] = ((uint32_t (*)(uint32_t, uint32_t, uint64_t))func)(A32(0), A32(1), A64(2)); return true;
++    case 1220: ret[0] = ((uint64_t (*)(uint32_t, uint32_t, uint64_t))func)(A32(0), A32(1), A64(2)); return true;
++    case 197: ((void (*)(uint64_t, uint32_t, uint64_t))func)(A64(0), A32(1), A64(2)); return true;
++    case 709: ret[0] = ((uint32_t (*)(uint64_t, uint32_t, uint64_t))func)(A64(0), A32(1), A64(2)); return true;
++    case 1221: ret[0] = ((uint64_t (*)(uint64_t, uint32_t, uint64_t))func)(A64(0), A32(1), A64(2)); return true;
++    case 198: ((void (*)(uint32_t, uint64_t, uint64_t))func)(A32(0), A64(1), A64(2)); return true;
++    case 710: ret[0] = ((uint32_t (*)(uint32_t, uint64_t, uint64_t))func)(A32(0), A64(1), A64(2)); return true;
++    case 1222: ret[0] = ((uint64_t (*)(uint32_t, uint64_t, uint64_t))func)(A32(0), A64(1), A64(2)); return true;
++    case 199: ((void (*)(uint64_t, uint64_t, uint64_t))func)(A64(0), A64(1), A64(2)); return true;
++    case 711: ret[0] = ((uint32_t (*)(uint64_t, uint64_t, uint64_t))func)(A64(0), A64(1), A64(2)); return true;
++    case 1223: ret[0] = ((uint64_t (*)(uint64_t, uint64_t, uint64_t))func)(A64(0), A64(1), A64(2)); return true;
++    case 256: ((void (*)(uint32_t, uint32_t, uint32_t, uint32_t))func)(A32(0), A32(1), A32(2), A32(3)); return true;
++    case 768: ret[0] = ((uint32_t (*)(uint32_t, uint32_t, uint32_t, uint32_t))func)(A32(0), A32(1), A32(2), A32(3)); return true;
++    case 1280: ret[0] = ((uint64_t (*)(uint32_t, uint32_t, uint32_t, uint32_t))func)(A32(0), A32(1), A32(2), A32(3)); return true;
++    case 257: ((void (*)(uint64_t, uint32_t, uint32_t, uint32_t))func)(A64(0), A32(1), A32(2), A32(3)); return true;
++    case 769: ret[0] = ((uint32_t (*)(uint64_t, uint32_t, uint32_t, uint32_t))func)(A64(0), A32(1), A32(2), A32(3)); return true;
++    case 1281: ret[0] = ((uint64_t (*)(uint64_t, uint32_t, uint32_t, uint32_t))func)(A64(0), A32(1), A32(2), A32(3)); return true;
++    case 258: ((void (*)(uint32_t, uint64_t, uint32_t, uint32_t))func)(A32(0), A64(1), A32(2), A32(3)); return true;
++    case 770: ret[0] = ((uint32_t (*)(uint32_t, uint64_t, uint32_t, uint32_t))func)(A32(0), A64(1), A32(2), A32(3)); return true;
++    case 1282: ret[0] = ((uint64_t (*)(uint32_t, uint64_t, uint32_t, uint32_t))func)(A32(0), A64(1), A32(2), A32(3)); return true;
++    case 259: ((void (*)(uint64_t, uint64_t, uint32_t, uint32_t))func)(A64(0), A64(1), A32(2), A32(3)); return true;
++    case 771: ret[0] = ((uint32_t (*)(uint64_t, uint64_t, uint32_t, uint32_t))func)(A64(0), A64(1), A32(2), A32(3)); return true;
++    case 1283: ret[0] = ((uint64_t (*)(uint64_t, uint64_t, uint32_t, uint32_t))func)(A64(0), A64(1), A32(2), A32(3)); return true;
++    case 260: ((void (*)(uint32_t, uint32_t, uint64_t, uint32_t))func)(A32(0), A32(1), A64(2), A32(3)); return true;
++    case 772: ret[0] = ((uint32_t (*)(uint32_t, uint32_t, uint64_t, uint32_t))func)(A32(0), A32(1), A64(2), A32(3)); return true;
++    case 1284: ret[0] = ((uint64_t (*)(uint32_t, uint32_t, uint64_t, uint32_t))func)(A32(0), A32(1), A64(2), A32(3)); return true;
++    case 261: ((void (*)(uint64_t, uint32_t, uint64_t, uint32_t))func)(A64(0), A32(1), A64(2), A32(3)); return true;
++    case 773: ret[0] = ((uint32_t (*)(uint64_t, uint32_t, uint64_t, uint32_t))func)(A64(0), A32(1), A64(2), A32(3)); return true;
++    case 1285: ret[0] = ((uint64_t (*)(uint64_t, uint32_t, uint64_t, uint32_t))func)(A64(0), A32(1), A64(2), A32(3)); return true;
++    case 262: ((void (*)(uint32_t, uint64_t, uint64_t, uint32_t))func)(A32(0), A64(1), A64(2), A32(3)); return true;
++    case 774: ret[0] = ((uint32_t (*)(uint32_t, uint64_t, uint64_t, uint32_t))func)(A32(0), A64(1), A64(2), A32(3)); return true;
++    case 1286: ret[0] = ((uint64_t (*)(uint32_t, uint64_t, uint64_t, uint32_t))func)(A32(0), A64(1), A64(2), A32(3)); return true;
++    case 263: ((void (*)(uint64_t, uint64_t, uint64_t, uint32_t))func)(A64(0), A64(1), A64(2), A32(3)); return true;
++    case 775: ret[0] = ((uint32_t (*)(uint64_t, uint64_t, uint64_t, uint32_t))func)(A64(0), A64(1), A64(2), A32(3)); return true;
++    case 1287: ret[0] = ((uint64_t (*)(uint64_t, uint64_t, uint64_t, uint32_t))func)(A64(0), A64(1), A64(2), A32(3)); return true;
++    case 264: ((void (*)(uint32_t, uint32_t, uint32_t, uint64_t))func)(A32(0), A32(1), A32(2), A64(3)); return true;
++    case 776: ret[0] = ((uint32_t (*)(uint32_t, uint32_t, uint32_t, uint64_t))func)(A32(0), A32(1), A32(2), A64(3)); return true;
++    case 1288: ret[0] = ((uint64_t (*)(uint32_t, uint32_t, uint32_t, uint64_t))func)(A32(0), A32(1), A32(2), A64(3)); return true;
++    case 265: ((void (*)(uint64_t, uint32_t, uint32_t, uint64_t))func)(A64(0), A32(1), A32(2), A64(3)); return true;
++    case 777: ret[0] = ((uint32_t (*)(uint64_t, uint32_t, uint32_t, uint64_t))func)(A64(0), A32(1), A32(2), A64(3)); return true;
++    case 1289: ret[0] = ((uint64_t (*)(uint64_t, uint32_t, uint32_t, uint64_t))func)(A64(0), A32(1), A32(2), A64(3)); return true;
++    case 266: ((void (*)(uint32_t, uint64_t, uint32_t, uint64_t))func)(A32(0), A64(1), A32(2), A64(3)); return true;
++    case 778: ret[0] = ((uint32_t (*)(uint32_t, uint64_t, uint32_t, uint64_t))func)(A32(0), A64(1), A32(2), A64(3)); return true;
++    case 1290: ret[0] = ((uint64_t (*)(uint32_t, uint64_t, uint32_t, uint64_t))func)(A32(0), A64(1), A32(2), A64(3)); return true;
++    case 267: ((void (*)(uint64_t, uint64_t, uint32_t, uint64_t))func)(A64(0), A64(1), A32(2), A64(3)); return true;
++    case 779: ret[0] = ((uint32_t (*)(uint64_t, uint64_t, uint32_t, uint64_t))func)(A64(0), A64(1), A32(2), A64(3)); return true;
++    case 1291: ret[0] = ((uint64_t (*)(uint64_t, uint64_t, uint32_t, uint64_t))func)(A64(0), A64(1), A32(2), A64(3)); return true;
++    case 268: ((void (*)(uint32_t, uint32_t, uint64_t, uint64_t))func)(A32(0), A32(1), A64(2), A64(3)); return true;
++    case 780: ret[0] = ((uint32_t (*)(uint32_t, uint32_t, uint64_t, uint64_t))func)(A32(0), A32(1), A64(2), A64(3)); return true;
++    case 1292: ret[0] = ((uint64_t (*)(uint32_t, uint32_t, uint64_t, uint64_t))func)(A32(0), A32(1), A64(2), A64(3)); return true;
++    case 269: ((void (*)(uint64_t, uint32_t, uint64_t, uint64_t))func)(A64(0), A32(1), A64(2), A64(3)); return true;
++    case 781: ret[0] = ((uint32_t (*)(uint64_t, uint32_t, uint64_t, uint64_t))func)(A64(0), A32(1), A64(2), A64(3)); return true;
++    case 1293: ret[0] = ((uint64_t (*)(uint64_t, uint32_t, uint64_t, uint64_t))func)(A64(0), A32(1), A64(2), A64(3)); return true;
++    case 270: ((void (*)(uint32_t, uint64_t, uint64_t, uint64_t))func)(A32(0), A64(1), A64(2), A64(3)); return true;
++    case 782: ret[0] = ((uint32_t (*)(uint32_t, uint64_t, uint64_t, uint64_t))func)(A32(0), A64(1), A64(2), A64(3)); return true;
++    case 1294: ret[0] = ((uint64_t (*)(uint32_t, uint64_t, uint64_t, uint64_t))func)(A32(0), A64(1), A64(2), A64(3)); return true;
++    case 271: ((void (*)(uint64_t, uint64_t, uint64_t, uint64_t))func)(A64(0), A64(1), A64(2), A64(3)); return true;
++    case 783: ret[0] = ((uint32_t (*)(uint64_t, uint64_t, uint64_t, uint64_t))func)(A64(0), A64(1), A64(2), A64(3)); return true;
++    case 1295: ret[0] = ((uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t))func)(A64(0), A64(1), A64(2), A64(3)); return true;
++    case 320: ((void (*)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t))func)(A32(0), A32(1), A32(2), A32(3), A32(4)); return true;
++    case 832: ret[0] = ((uint32_t (*)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t))func)(A32(0), A32(1), A32(2), A32(3), A32(4)); return true;
++    case 1344: ret[0] = ((uint64_t (*)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t))func)(A32(0), A32(1), A32(2), A32(3), A32(4)); return true;
++    case 321: ((void (*)(uint64_t, uint32_t, uint32_t, uint32_t, uint32_t))func)(A64(0), A32(1), A32(2), A32(3), A32(4)); return true;
++    case 833: ret[0] = ((uint32_t (*)(uint64_t, uint32_t, uint32_t, uint32_t, uint32_t))func)(A64(0), A32(1), A32(2), A32(3), A32(4)); return true;
++    case 1345: ret[0] = ((uint64_t (*)(uint64_t, uint32_t, uint32_t, uint32_t, uint32_t))func)(A64(0), A32(1), A32(2), A32(3), A32(4)); return true;
++    case 322: ((void (*)(uint32_t, uint64_t, uint32_t, uint32_t, uint32_t))func)(A32(0), A64(1), A32(2), A32(3), A32(4)); return true;
++    case 834: ret[0] = ((uint32_t (*)(uint32_t, uint64_t, uint32_t, uint32_t, uint32_t))func)(A32(0), A64(1), A32(2), A32(3), A32(4)); return true;
++    case 1346: ret[0] = ((uint64_t (*)(uint32_t, uint64_t, uint32_t, uint32_t, uint32_t))func)(A32(0), A64(1), A32(2), A32(3), A32(4)); return true;
++    case 323: ((void (*)(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t))func)(A64(0), A64(1), A32(2), A32(3), A32(4)); return true;
++    case 835: ret[0] = ((uint32_t (*)(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t))func)(A64(0), A64(1), A32(2), A32(3), A32(4)); return true;
++    case 1347: ret[0] = ((uint64_t (*)(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t))func)(A64(0), A64(1), A32(2), A32(3), A32(4)); return true;
++    case 324: ((void (*)(uint32_t, uint32_t, uint64_t, uint32_t, uint32_t))func)(A32(0), A32(1), A64(2), A32(3), A32(4)); return true;
++    case 836: ret[0] = ((uint32_t (*)(uint32_t, uint32_t, uint64_t, uint32_t, uint32_t))func)(A32(0), A32(1), A64(2), A32(3), A32(4)); return true;
++    case 1348: ret[0] = ((uint64_t (*)(uint32_t, uint32_t, uint64_t, uint32_t, uint32_t))func)(A32(0), A32(1), A64(2), A32(3), A32(4)); return true;
++    case 325: ((void (*)(uint64_t, uint32_t, uint64_t, uint32_t, uint32_t))func)(A64(0), A32(1), A64(2), A32(3), A32(4)); return true;
++    case 837: ret[0] = ((uint32_t (*)(uint64_t, uint32_t, uint64_t, uint32_t, uint32_t))func)(A64(0), A32(1), A64(2), A32(3), A32(4)); return true;
++    case 1349: ret[0] = ((uint64_t (*)(uint64_t, uint32_t, uint64_t, uint32_t, uint32_t))func)(A64(0), A32(1), A64(2), A32(3), A32(4)); return true;
++    case 326: ((void (*)(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t))func)(A32(0), A64(1), A64(2), A32(3), A32(4)); return true;
++    case 838: ret[0] = ((uint32_t (*)(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t))func)(A32(0), A64(1), A64(2), A32(3), A32(4)); return true;
++    case 1350: ret[0] = ((uint64_t (*)(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t))func)(A32(0), A64(1), A64(2), A32(3), A32(4)); return true;
++    case 327: ((void (*)(uint64_t, uint64_t, uint64_t, uint32_t, uint32_t))func)(A64(0), A64(1), A64(2), A32(3), A32(4)); return true;
++    case 839: ret[0] = ((uint32_t (*)(uint64_t, uint64_t, uint64_t, uint32_t, uint32_t))func)(A64(0), A64(1), A64(2), A32(3), A32(4)); return true;
++    case 1351: ret[0] = ((uint64_t (*)(uint64_t, uint64_t, uint64_t, uint32_t, uint32_t))func)(A64(0), A64(1), A64(2), A32(3), A32(4)); return true;
++    case 328: ((void (*)(uint32_t, uint32_t, uint32_t, uint64_t, uint32_t))func)(A32(0), A32(1), A32(2), A64(3), A32(4)); return true;
++    case 840: ret[0] = ((uint32_t (*)(uint32_t, uint32_t, uint32_t, uint64_t, uint32_t))func)(A32(0), A32(1), A32(2), A64(3), A32(4)); return true;
++    case 1352: ret[0] = ((uint64_t (*)(uint32_t, uint32_t, uint32_t, uint64_t, uint32_t))func)(A32(0), A32(1), A32(2), A64(3), A32(4)); return true;
++    case 329: ((void (*)(uint64_t, uint32_t, uint32_t, uint64_t, uint32_t))func)(A64(0), A32(1), A32(2), A64(3), A32(4)); return true;
++    case 841: ret[0] = ((uint32_t (*)(uint64_t, uint32_t, uint32_t, uint64_t, uint32_t))func)(A64(0), A32(1), A32(2), A64(3), A32(4)); return true;
++    case 1353: ret[0] = ((uint64_t (*)(uint64_t, uint32_t, uint32_t, uint64_t, uint32_t))func)(A64(0), A32(1), A32(2), A64(3), A32(4)); return true;
++    case 330: ((void (*)(uint32_t, uint64_t, uint32_t, uint64_t, uint32_t))func)(A32(0), A64(1), A32(2), A64(3), A32(4)); return true;
++    case 842: ret[0] = ((uint32_t (*)(uint32_t, uint64_t, uint32_t, uint64_t, uint32_t))func)(A32(0), A64(1), A32(2), A64(3), A32(4)); return true;
++    case 1354: ret[0] = ((uint64_t (*)(uint32_t, uint64_t, uint32_t, uint64_t, uint32_t))func)(A32(0), A64(1), A32(2), A64(3), A32(4)); return true;
++    case 331: ((void (*)(uint64_t, uint64_t, uint32_t, uint64_t, uint32_t))func)(A64(0), A64(1), A32(2), A64(3), A32(4)); return true;
++    case 843: ret[0] = ((uint32_t (*)(uint64_t, uint64_t, uint32_t, uint64_t, uint32_t))func)(A64(0), A64(1), A32(2), A64(3), A32(4)); return true;
++    case 1355: ret[0] = ((uint64_t (*)(uint64_t, uint64_t, uint32_t, uint64_t, uint32_t))func)(A64(0), A64(1), A32(2), A64(3), A32(4)); return true;
++    case 332: ((void (*)(uint32_t, uint32_t, uint64_t, uint64_t, uint32_t))func)(A32(0), A32(1), A64(2), A64(3), A32(4)); return true;
++    case 844: ret[0] = ((uint32_t (*)(uint32_t, uint32_t, uint64_t, uint64_t, uint32_t))func)(A32(0), A32(1), A64(2), A64(3), A32(4)); return true;
++    case 1356: ret[0] = ((uint64_t (*)(uint32_t, uint32_t, uint64_t, uint64_t, uint32_t))func)(A32(0), A32(1), A64(2), A64(3), A32(4)); return true;
++    case 333: ((void (*)(uint64_t, uint32_t, uint64_t, uint64_t, uint32_t))func)(A64(0), A32(1), A64(2), A64(3), A32(4)); return true;
++    case 845: ret[0] = ((uint32_t (*)(uint64_t, uint32_t, uint64_t, uint64_t, uint32_t))func)(A64(0), A32(1), A64(2), A64(3), A32(4)); return true;
++    case 1357: ret[0] = ((uint64_t (*)(uint64_t, uint32_t, uint64_t, uint64_t, uint32_t))func)(A64(0), A32(1), A64(2), A64(3), A32(4)); return true;
++    case 334: ((void (*)(uint32_t, uint64_t, uint64_t, uint64_t, uint32_t))func)(A32(0), A64(1), A64(2), A64(3), A32(4)); return true;
++    case 846: ret[0] = ((uint32_t (*)(uint32_t, uint64_t, uint64_t, uint64_t, uint32_t))func)(A32(0), A64(1), A64(2), A64(3), A32(4)); return true;
++    case 1358: ret[0] = ((uint64_t (*)(uint32_t, uint64_t, uint64_t, uint64_t, uint32_t))func)(A32(0), A64(1), A64(2), A64(3), A32(4)); return true;
++    case 335: ((void (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint32_t))func)(A64(0), A64(1), A64(2), A64(3), A32(4)); return true;
++    case 847: ret[0] = ((uint32_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint32_t))func)(A64(0), A64(1), A64(2), A64(3), A32(4)); return true;
++    case 1359: ret[0] = ((uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint32_t))func)(A64(0), A64(1), A64(2), A64(3), A32(4)); return true;
++    case 336: ((void (*)(uint32_t, uint32_t, uint32_t, uint32_t, uint64_t))func)(A32(0), A32(1), A32(2), A32(3), A64(4)); return true;
++    case 848: ret[0] = ((uint32_t (*)(uint32_t, uint32_t, uint32_t, uint32_t, uint64_t))func)(A32(0), A32(1), A32(2), A32(3), A64(4)); return true;
++    case 1360: ret[0] = ((uint64_t (*)(uint32_t, uint32_t, uint32_t, uint32_t, uint64_t))func)(A32(0), A32(1), A32(2), A32(3), A64(4)); return true;
++    case 337: ((void (*)(uint64_t, uint32_t, uint32_t, uint32_t, uint64_t))func)(A64(0), A32(1), A32(2), A32(3), A64(4)); return true;
++    case 849: ret[0] = ((uint32_t (*)(uint64_t, uint32_t, uint32_t, uint32_t, uint64_t))func)(A64(0), A32(1), A32(2), A32(3), A64(4)); return true;
++    case 1361: ret[0] = ((uint64_t (*)(uint64_t, uint32_t, uint32_t, uint32_t, uint64_t))func)(A64(0), A32(1), A32(2), A32(3), A64(4)); return true;
++    case 338: ((void (*)(uint32_t, uint64_t, uint32_t, uint32_t, uint64_t))func)(A32(0), A64(1), A32(2), A32(3), A64(4)); return true;
++    case 850: ret[0] = ((uint32_t (*)(uint32_t, uint64_t, uint32_t, uint32_t, uint64_t))func)(A32(0), A64(1), A32(2), A32(3), A64(4)); return true;
++    case 1362: ret[0] = ((uint64_t (*)(uint32_t, uint64_t, uint32_t, uint32_t, uint64_t))func)(A32(0), A64(1), A32(2), A32(3), A64(4)); return true;
++    case 339: ((void (*)(uint64_t, uint64_t, uint32_t, uint32_t, uint64_t))func)(A64(0), A64(1), A32(2), A32(3), A64(4)); return true;
++    case 851: ret[0] = ((uint32_t (*)(uint64_t, uint64_t, uint32_t, uint32_t, uint64_t))func)(A64(0), A64(1), A32(2), A32(3), A64(4)); return true;
++    case 1363: ret[0] = ((uint64_t (*)(uint64_t, uint64_t, uint32_t, uint32_t, uint64_t))func)(A64(0), A64(1), A32(2), A32(3), A64(4)); return true;
++    case 340: ((void (*)(uint32_t, uint32_t, uint64_t, uint32_t, uint64_t))func)(A32(0), A32(1), A64(2), A32(3), A64(4)); return true;
++    case 852: ret[0] = ((uint32_t (*)(uint32_t, uint32_t, uint64_t, uint32_t, uint64_t))func)(A32(0), A32(1), A64(2), A32(3), A64(4)); return true;
++    case 1364: ret[0] = ((uint64_t (*)(uint32_t, uint32_t, uint64_t, uint32_t, uint64_t))func)(A32(0), A32(1), A64(2), A32(3), A64(4)); return true;
++    case 341: ((void (*)(uint64_t, uint32_t, uint64_t, uint32_t, uint64_t))func)(A64(0), A32(1), A64(2), A32(3), A64(4)); return true;
++    case 853: ret[0] = ((uint32_t (*)(uint64_t, uint32_t, uint64_t, uint32_t, uint64_t))func)(A64(0), A32(1), A64(2), A32(3), A64(4)); return true;
++    case 1365: ret[0] = ((uint64_t (*)(uint64_t, uint32_t, uint64_t, uint32_t, uint64_t))func)(A64(0), A32(1), A64(2), A32(3), A64(4)); return true;
++    case 342: ((void (*)(uint32_t, uint64_t, uint64_t, uint32_t, uint64_t))func)(A32(0), A64(1), A64(2), A32(3), A64(4)); return true;
++    case 854: ret[0] = ((uint32_t (*)(uint32_t, uint64_t, uint64_t, uint32_t, uint64_t))func)(A32(0), A64(1), A64(2), A32(3), A64(4)); return true;
++    case 1366: ret[0] = ((uint64_t (*)(uint32_t, uint64_t, uint64_t, uint32_t, uint64_t))func)(A32(0), A64(1), A64(2), A32(3), A64(4)); return true;
++    case 343: ((void (*)(uint64_t, uint64_t, uint64_t, uint32_t, uint64_t))func)(A64(0), A64(1), A64(2), A32(3), A64(4)); return true;
++    case 855: ret[0] = ((uint32_t (*)(uint64_t, uint64_t, uint64_t, uint32_t, uint64_t))func)(A64(0), A64(1), A64(2), A32(3), A64(4)); return true;
++    case 1367: ret[0] = ((uint64_t (*)(uint64_t, uint64_t, uint64_t, uint32_t, uint64_t))func)(A64(0), A64(1), A64(2), A32(3), A64(4)); return true;
++    case 344: ((void (*)(uint32_t, uint32_t, uint32_t, uint64_t, uint64_t))func)(A32(0), A32(1), A32(2), A64(3), A64(4)); return true;
++    case 856: ret[0] = ((uint32_t (*)(uint32_t, uint32_t, uint32_t, uint64_t, uint64_t))func)(A32(0), A32(1), A32(2), A64(3), A64(4)); return true;
++    case 1368: ret[0] = ((uint64_t (*)(uint32_t, uint32_t, uint32_t, uint64_t, uint64_t))func)(A32(0), A32(1), A32(2), A64(3), A64(4)); return true;
++    case 345: ((void (*)(uint64_t, uint32_t, uint32_t, uint64_t, uint64_t))func)(A64(0), A32(1), A32(2), A64(3), A64(4)); return true;
++    case 857: ret[0] = ((uint32_t (*)(uint64_t, uint32_t, uint32_t, uint64_t, uint64_t))func)(A64(0), A32(1), A32(2), A64(3), A64(4)); return true;
++    case 1369: ret[0] = ((uint64_t (*)(uint64_t, uint32_t, uint32_t, uint64_t, uint64_t))func)(A64(0), A32(1), A32(2), A64(3), A64(4)); return true;
++    case 346: ((void (*)(uint32_t, uint64_t, uint32_t, uint64_t, uint64_t))func)(A32(0), A64(1), A32(2), A64(3), A64(4)); return true;
++    case 858: ret[0] = ((uint32_t (*)(uint32_t, uint64_t, uint32_t, uint64_t, uint64_t))func)(A32(0), A64(1), A32(2), A64(3), A64(4)); return true;
++    case 1370: ret[0] = ((uint64_t (*)(uint32_t, uint64_t, uint32_t, uint64_t, uint64_t))func)(A32(0), A64(1), A32(2), A64(3), A64(4)); return true;
++    case 347: ((void (*)(uint64_t, uint64_t, uint32_t, uint64_t, uint64_t))func)(A64(0), A64(1), A32(2), A64(3), A64(4)); return true;
++    case 859: ret[0] = ((uint32_t (*)(uint64_t, uint64_t, uint32_t, uint64_t, uint64_t))func)(A64(0), A64(1), A32(2), A64(3), A64(4)); return true;
++    case 1371: ret[0] = ((uint64_t (*)(uint64_t, uint64_t, uint32_t, uint64_t, uint64_t))func)(A64(0), A64(1), A32(2), A64(3), A64(4)); return true;
++    case 348: ((void (*)(uint32_t, uint32_t, uint64_t, uint64_t, uint64_t))func)(A32(0), A32(1), A64(2), A64(3), A64(4)); return true;
++    case 860: ret[0] = ((uint32_t (*)(uint32_t, uint32_t, uint64_t, uint64_t, uint64_t))func)(A32(0), A32(1), A64(2), A64(3), A64(4)); return true;
++    case 1372: ret[0] = ((uint64_t (*)(uint32_t, uint32_t, uint64_t, uint64_t, uint64_t))func)(A32(0), A32(1), A64(2), A64(3), A64(4)); return true;
++    case 349: ((void (*)(uint64_t, uint32_t, uint64_t, uint64_t, uint64_t))func)(A64(0), A32(1), A64(2), A64(3), A64(4)); return true;
++    case 861: ret[0] = ((uint32_t (*)(uint64_t, uint32_t, uint64_t, uint64_t, uint64_t))func)(A64(0), A32(1), A64(2), A64(3), A64(4)); return true;
++    case 1373: ret[0] = ((uint64_t (*)(uint64_t, uint32_t, uint64_t, uint64_t, uint64_t))func)(A64(0), A32(1), A64(2), A64(3), A64(4)); return true;
++    case 350: ((void (*)(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t))func)(A32(0), A64(1), A64(2), A64(3), A64(4)); return true;
++    case 862: ret[0] = ((uint32_t (*)(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t))func)(A32(0), A64(1), A64(2), A64(3), A64(4)); return true;
++    case 1374: ret[0] = ((uint64_t (*)(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t))func)(A32(0), A64(1), A64(2), A64(3), A64(4)); return true;
++    case 351: ((void (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))func)(A64(0), A64(1), A64(2), A64(3), A64(4)); return true;
++    case 863: ret[0] = ((uint32_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))func)(A64(0), A64(1), A64(2), A64(3), A64(4)); return true;
++    case 1375: ret[0] = ((uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))func)(A64(0), A64(1), A64(2), A64(3), A64(4)); return true;
++    case 384: ((void (*)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t))func)(A32(0), A32(1), A32(2), A32(3), A32(4), A32(5)); return true;
++    case 896: ret[0] = ((uint32_t (*)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t))func)(A32(0), A32(1), A32(2), A32(3), A32(4), A32(5)); return true;
++    case 1408: ret[0] = ((uint64_t (*)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t))func)(A32(0), A32(1), A32(2), A32(3), A32(4), A32(5)); return true;
++    case 385: ((void (*)(uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t))func)(A64(0), A32(1), A32(2), A32(3), A32(4), A32(5)); return true;
++    case 897: ret[0] = ((uint32_t (*)(uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t))func)(A64(0), A32(1), A32(2), A32(3), A32(4), A32(5)); return true;
++    case 1409: ret[0] = ((uint64_t (*)(uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t))func)(A64(0), A32(1), A32(2), A32(3), A32(4), A32(5)); return true;
++    case 386: ((void (*)(uint32_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t))func)(A32(0), A64(1), A32(2), A32(3), A32(4), A32(5)); return true;
++    case 898: ret[0] = ((uint32_t (*)(uint32_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t))func)(A32(0), A64(1), A32(2), A32(3), A32(4), A32(5)); return true;
++    case 1410: ret[0] = ((uint64_t (*)(uint32_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t))func)(A32(0), A64(1), A32(2), A32(3), A32(4), A32(5)); return true;
++    case 387: ((void (*)(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t))func)(A64(0), A64(1), A32(2), A32(3), A32(4), A32(5)); return true;
++    case 899: ret[0] = ((uint32_t (*)(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t))func)(A64(0), A64(1), A32(2), A32(3), A32(4), A32(5)); return true;
++    case 1411: ret[0] = ((uint64_t (*)(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t))func)(A64(0), A64(1), A32(2), A32(3), A32(4), A32(5)); return true;
++    case 388: ((void (*)(uint32_t, uint32_t, uint64_t, uint32_t, uint32_t, uint32_t))func)(A32(0), A32(1), A64(2), A32(3), A32(4), A32(5)); return true;
++    case 900: ret[0] = ((uint32_t (*)(uint32_t, uint32_t, uint64_t, uint32_t, uint32_t, uint32_t))func)(A32(0), A32(1), A64(2), A32(3), A32(4), A32(5)); return true;
++    case 1412: ret[0] = ((uint64_t (*)(uint32_t, uint32_t, uint64_t, uint32_t, uint32_t, uint32_t))func)(A32(0), A32(1), A64(2), A32(3), A32(4), A32(5)); return true;
++    case 389: ((void (*)(uint64_t, uint32_t, uint64_t, uint32_t, uint32_t, uint32_t))func)(A64(0), A32(1), A64(2), A32(3), A32(4), A32(5)); return true;
++    case 901: ret[0] = ((uint32_t (*)(uint64_t, uint32_t, uint64_t, uint32_t, uint32_t, uint32_t))func)(A64(0), A32(1), A64(2), A32(3), A32(4), A32(5)); return true;
++    case 1413: ret[0] = ((uint64_t (*)(uint64_t, uint32_t, uint64_t, uint32_t, uint32_t, uint32_t))func)(A64(0), A32(1), A64(2), A32(3), A32(4), A32(5)); return true;
++    case 390: ((void (*)(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t))func)(A32(0), A64(1), A64(2), A32(3), A32(4), A32(5)); return true;
++    case 902: ret[0] = ((uint32_t (*)(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t))func)(A32(0), A64(1), A64(2), A32(3), A32(4), A32(5)); return true;
++    case 1414: ret[0] = ((uint64_t (*)(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t))func)(A32(0), A64(1), A64(2), A32(3), A32(4), A32(5)); return true;
++    case 391: ((void (*)(uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t))func)(A64(0), A64(1), A64(2), A32(3), A32(4), A32(5)); return true;
++    case 903: ret[0] = ((uint32_t (*)(uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t))func)(A64(0), A64(1), A64(2), A32(3), A32(4), A32(5)); return true;
++    case 1415: ret[0] = ((uint64_t (*)(uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t))func)(A64(0), A64(1), A64(2), A32(3), A32(4), A32(5)); return true;
++    case 392: ((void (*)(uint32_t, uint32_t, uint32_t, uint64_t, uint32_t, uint32_t))func)(A32(0), A32(1), A32(2), A64(3), A32(4), A32(5)); return true;
++    case 904: ret[0] = ((uint32_t (*)(uint32_t, uint32_t, uint32_t, uint64_t, uint32_t, uint32_t))func)(A32(0), A32(1), A32(2), A64(3), A32(4), A32(5)); return true;
++    case 1416: ret[0] = ((uint64_t (*)(uint32_t, uint32_t, uint32_t, uint64_t, uint32_t, uint32_t))func)(A32(0), A32(1), A32(2), A64(3), A32(4), A32(5)); return true;
++    case 393: ((void (*)(uint64_t, uint32_t, uint32_t, uint64_t, uint32_t, uint32_t))func)(A64(0), A32(1), A32(2), A64(3), A32(4), A32(5)); return true;
++    case 905: ret[0] = ((uint32_t (*)(uint64_t, uint32_t, uint32_t, uint64_t, uint32_t, uint32_t))func)(A64(0), A32(1), A32(2), A64(3), A32(4), A32(5)); return true;
++    case 1417: ret[0] = ((uint64_t (*)(uint64_t, uint32_t, uint32_t, uint64_t, uint32_t, uint32_t))func)(A64(0), A32(1), A32(2), A64(3), A32(4), A32(5)); return true;
++    case 394: ((void (*)(uint32_t, uint64_t, uint32_t, uint64_t, uint32_t, uint32_t))func)(A32(0), A64(1), A32(2), A64(3), A32(4), A32(5)); return true;
++    case 906: ret[0] = ((uint32_t (*)(uint32_t, uint64_t, uint32_t, uint64_t, uint32_t, uint32_t))func)(A32(0), A64(1), A32(2), A64(3), A32(4), A32(5)); return true;
++    case 1418: ret[0] = ((uint64_t (*)(uint32_t, uint64_t, uint32_t, uint64_t, uint32_t, uint32_t))func)(A32(0), A64(1), A32(2), A64(3), A32(4), A32(5)); return true;
++    case 395: ((void (*)(uint64_t, uint64_t, uint32_t, uint64_t, uint32_t, uint32_t))func)(A64(0), A64(1), A32(2), A64(3), A32(4), A32(5)); return true;
++    case 907: ret[0] = ((uint32_t (*)(uint64_t, uint64_t, uint32_t, uint64_t, uint32_t, uint32_t))func)(A64(0), A64(1), A32(2), A64(3), A32(4), A32(5)); return true;
++    case 1419: ret[0] = ((uint64_t (*)(uint64_t, uint64_t, uint32_t, uint64_t, uint32_t, uint32_t))func)(A64(0), A64(1), A32(2), A64(3), A32(4), A32(5)); return true;
++    case 396: ((void (*)(uint32_t, uint32_t, uint64_t, uint64_t, uint32_t, uint32_t))func)(A32(0), A32(1), A64(2), A64(3), A32(4), A32(5)); return true;
++    case 908: ret[0] = ((uint32_t (*)(uint32_t, uint32_t, uint64_t, uint64_t, uint32_t, uint32_t))func)(A32(0), A32(1), A64(2), A64(3), A32(4), A32(5)); return true;
++    case 1420: ret[0] = ((uint64_t (*)(uint32_t, uint32_t, uint64_t, uint64_t, uint32_t, uint32_t))func)(A32(0), A32(1), A64(2), A64(3), A32(4), A32(5)); return true;
++    case 397: ((void (*)(uint64_t, uint32_t, uint64_t, uint64_t, uint32_t, uint32_t))func)(A64(0), A32(1), A64(2), A64(3), A32(4), A32(5)); return true;
++    case 909: ret[0] = ((uint32_t (*)(uint64_t, uint32_t, uint64_t, uint64_t, uint32_t, uint32_t))func)(A64(0), A32(1), A64(2), A64(3), A32(4), A32(5)); return true;
++    case 1421: ret[0] = ((uint64_t (*)(uint64_t, uint32_t, uint64_t, uint64_t, uint32_t, uint32_t))func)(A64(0), A32(1), A64(2), A64(3), A32(4), A32(5)); return true;
++    case 398: ((void (*)(uint32_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t))func)(A32(0), A64(1), A64(2), A64(3), A32(4), A32(5)); return true;
++    case 910: ret[0] = ((uint32_t (*)(uint32_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t))func)(A32(0), A64(1), A64(2), A64(3), A32(4), A32(5)); return true;
++    case 1422: ret[0] = ((uint64_t (*)(uint32_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t))func)(A32(0), A64(1), A64(2), A64(3), A32(4), A32(5)); return true;
++    case 399: ((void (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t))func)(A64(0), A64(1), A64(2), A64(3), A32(4), A32(5)); return true;
++    case 911: ret[0] = ((uint32_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t))func)(A64(0), A64(1), A64(2), A64(3), A32(4), A32(5)); return true;
++    case 1423: ret[0] = ((uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t))func)(A64(0), A64(1), A64(2), A64(3), A32(4), A32(5)); return true;
++    case 400: ((void (*)(uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, uint32_t))func)(A32(0), A32(1), A32(2), A32(3), A64(4), A32(5)); return true;
++    case 912: ret[0] = ((uint32_t (*)(uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, uint32_t))func)(A32(0), A32(1), A32(2), A32(3), A64(4), A32(5)); return true;
++    case 1424: ret[0] = ((uint64_t (*)(uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, uint32_t))func)(A32(0), A32(1), A32(2), A32(3), A64(4), A32(5)); return true;
++    case 401: ((void (*)(uint64_t, uint32_t, uint32_t, uint32_t, uint64_t, uint32_t))func)(A64(0), A32(1), A32(2), A32(3), A64(4), A32(5)); return true;
++    case 913: ret[0] = ((uint32_t (*)(uint64_t, uint32_t, uint32_t, uint32_t, uint64_t, uint32_t))func)(A64(0), A32(1), A32(2), A32(3), A64(4), A32(5)); return true;
++    case 1425: ret[0] = ((uint64_t (*)(uint64_t, uint32_t, uint32_t, uint32_t, uint64_t, uint32_t))func)(A64(0), A32(1), A32(2), A32(3), A64(4), A32(5)); return true;
++    case 402: ((void (*)(uint32_t, uint64_t, uint32_t, uint32_t, uint64_t, uint32_t))func)(A32(0), A64(1), A32(2), A32(3), A64(4), A32(5)); return true;
++    case 914: ret[0] = ((uint32_t (*)(uint32_t, uint64_t, uint32_t, uint32_t, uint64_t, uint32_t))func)(A32(0), A64(1), A32(2), A32(3), A64(4), A32(5)); return true;
++    case 1426: ret[0] = ((uint64_t (*)(uint32_t, uint64_t, uint32_t, uint32_t, uint64_t, uint32_t))func)(A32(0), A64(1), A32(2), A32(3), A64(4), A32(5)); return true;
++    case 403: ((void (*)(uint64_t, uint64_t, uint32_t, uint32_t, uint64_t, uint32_t))func)(A64(0), A64(1), A32(2), A32(3), A64(4), A32(5)); return true;
++    case 915: ret[0] = ((uint32_t (*)(uint64_t, uint64_t, uint32_t, uint32_t, uint64_t, uint32_t))func)(A64(0), A64(1), A32(2), A32(3), A64(4), A32(5)); return true;
++    case 1427: ret[0] = ((uint64_t (*)(uint64_t, uint64_t, uint32_t, uint32_t, uint64_t, uint32_t))func)(A64(0), A64(1), A32(2), A32(3), A64(4), A32(5)); return true;
++    case 404: ((void (*)(uint32_t, uint32_t, uint64_t, uint32_t, uint64_t, uint32_t))func)(A32(0), A32(1), A64(2), A32(3), A64(4), A32(5)); return true;
++    case 916: ret[0] = ((uint32_t (*)(uint32_t, uint32_t, uint64_t, uint32_t, uint64_t, uint32_t))func)(A32(0), A32(1), A64(2), A32(3), A64(4), A32(5)); return true;
++    case 1428: ret[0] = ((uint64_t (*)(uint32_t, uint32_t, uint64_t, uint32_t, uint64_t, uint32_t))func)(A32(0), A32(1), A64(2), A32(3), A64(4), A32(5)); return true;
++    case 405: ((void (*)(uint64_t, uint32_t, uint64_t, uint32_t, uint64_t, uint32_t))func)(A64(0), A32(1), A64(2), A32(3), A64(4), A32(5)); return true;
++    case 917: ret[0] = ((uint32_t (*)(uint64_t, uint32_t, uint64_t, uint32_t, uint64_t, uint32_t))func)(A64(0), A32(1), A64(2), A32(3), A64(4), A32(5)); return true;
++    case 1429: ret[0] = ((uint64_t (*)(uint64_t, uint32_t, uint64_t, uint32_t, uint64_t, uint32_t))func)(A64(0), A32(1), A64(2), A32(3), A64(4), A32(5)); return true;
++    case 406: ((void (*)(uint32_t, uint64_t, uint64_t, uint32_t, uint64_t, uint32_t))func)(A32(0), A64(1), A64(2), A32(3), A64(4), A32(5)); return true;
++    case 918: ret[0] = ((uint32_t (*)(uint32_t, uint64_t, uint64_t, uint32_t, uint64_t, uint32_t))func)(A32(0), A64(1), A64(2), A32(3), A64(4), A32(5)); return true;
++    case 1430: ret[0] = ((uint64_t (*)(uint32_t, uint64_t, uint64_t, uint32_t, uint64_t, uint32_t))func)(A32(0), A64(1), A64(2), A32(3), A64(4), A32(5)); return true;
++    case 407: ((void (*)(uint64_t, uint64_t, uint64_t, uint32_t, uint64_t, uint32_t))func)(A64(0), A64(1), A64(2), A32(3), A64(4), A32(5)); return true;
++    case 919: ret[0] = ((uint32_t (*)(uint64_t, uint64_t, uint64_t, uint32_t, uint64_t, uint32_t))func)(A64(0), A64(1), A64(2), A32(3), A64(4), A32(5)); return true;
++    case 1431: ret[0] = ((uint64_t (*)(uint64_t, uint64_t, uint64_t, uint32_t, uint64_t, uint32_t))func)(A64(0), A64(1), A64(2), A32(3), A64(4), A32(5)); return true;
++    case 408: ((void (*)(uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint32_t))func)(A32(0), A32(1), A32(2), A64(3), A64(4), A32(5)); return true;
++    case 920: ret[0] = ((uint32_t (*)(uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint32_t))func)(A32(0), A32(1), A32(2), A64(3), A64(4), A32(5)); return true;
++    case 1432: ret[0] = ((uint64_t (*)(uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint32_t))func)(A32(0), A32(1), A32(2), A64(3), A64(4), A32(5)); return true;
++    case 409: ((void (*)(uint64_t, uint32_t, uint32_t, uint64_t, uint64_t, uint32_t))func)(A64(0), A32(1), A32(2), A64(3), A64(4), A32(5)); return true;
++    case 921: ret[0] = ((uint32_t (*)(uint64_t, uint32_t, uint32_t, uint64_t, uint64_t, uint32_t))func)(A64(0), A32(1), A32(2), A64(3), A64(4), A32(5)); return true;
++    case 1433: ret[0] = ((uint64_t (*)(uint64_t, uint32_t, uint32_t, uint64_t, uint64_t, uint32_t))func)(A64(0), A32(1), A32(2), A64(3), A64(4), A32(5)); return true;
++    case 410: ((void (*)(uint32_t, uint64_t, uint32_t, uint64_t, uint64_t, uint32_t))func)(A32(0), A64(1), A32(2), A64(3), A64(4), A32(5)); return true;
++    case 922: ret[0] = ((uint32_t (*)(uint32_t, uint64_t, uint32_t, uint64_t, uint64_t, uint32_t))func)(A32(0), A64(1), A32(2), A64(3), A64(4), A32(5)); return true;
++    case 1434: ret[0] = ((uint64_t (*)(uint32_t, uint64_t, uint32_t, uint64_t, uint64_t, uint32_t))func)(A32(0), A64(1), A32(2), A64(3), A64(4), A32(5)); return true;
++    case 411: ((void (*)(uint64_t, uint64_t, uint32_t, uint64_t, uint64_t, uint32_t))func)(A64(0), A64(1), A32(2), A64(3), A64(4), A32(5)); return true;
++    case 923: ret[0] = ((uint32_t (*)(uint64_t, uint64_t, uint32_t, uint64_t, uint64_t, uint32_t))func)(A64(0), A64(1), A32(2), A64(3), A64(4), A32(5)); return true;
++    case 1435: ret[0] = ((uint64_t (*)(uint64_t, uint64_t, uint32_t, uint64_t, uint64_t, uint32_t))func)(A64(0), A64(1), A32(2), A64(3), A64(4), A32(5)); return true;
++    case 412: ((void (*)(uint32_t, uint32_t, uint64_t, uint64_t, uint64_t, uint32_t))func)(A32(0), A32(1), A64(2), A64(3), A64(4), A32(5)); return true;
++    case 924: ret[0] = ((uint32_t (*)(uint32_t, uint32_t, uint64_t, uint64_t, uint64_t, uint32_t))func)(A32(0), A32(1), A64(2), A64(3), A64(4), A32(5)); return true;
++    case 1436: ret[0] = ((uint64_t (*)(uint32_t, uint32_t, uint64_t, uint64_t, uint64_t, uint32_t))func)(A32(0), A32(1), A64(2), A64(3), A64(4), A32(5)); return true;
++    case 413: ((void (*)(uint64_t, uint32_t, uint64_t, uint64_t, uint64_t, uint32_t))func)(A64(0), A32(1), A64(2), A64(3), A64(4), A32(5)); return true;
++    case 925: ret[0] = ((uint32_t (*)(uint64_t, uint32_t, uint64_t, uint64_t, uint64_t, uint32_t))func)(A64(0), A32(1), A64(2), A64(3), A64(4), A32(5)); return true;
++    case 1437: ret[0] = ((uint64_t (*)(uint64_t, uint32_t, uint64_t, uint64_t, uint64_t, uint32_t))func)(A64(0), A32(1), A64(2), A64(3), A64(4), A32(5)); return true;
++    case 414: ((void (*)(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t))func)(A32(0), A64(1), A64(2), A64(3), A64(4), A32(5)); return true;
++    case 926: ret[0] = ((uint32_t (*)(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t))func)(A32(0), A64(1), A64(2), A64(3), A64(4), A32(5)); return true;
++    case 1438: ret[0] = ((uint64_t (*)(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t))func)(A32(0), A64(1), A64(2), A64(3), A64(4), A32(5)); return true;
++    case 415: ((void (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t))func)(A64(0), A64(1), A64(2), A64(3), A64(4), A32(5)); return true;
++    case 927: ret[0] = ((uint32_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t))func)(A64(0), A64(1), A64(2), A64(3), A64(4), A32(5)); return true;
++    case 1439: ret[0] = ((uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t))func)(A64(0), A64(1), A64(2), A64(3), A64(4), A32(5)); return true;
++    case 416: ((void (*)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t))func)(A32(0), A32(1), A32(2), A32(3), A32(4), A64(5)); return true;
++    case 928: ret[0] = ((uint32_t (*)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t))func)(A32(0), A32(1), A32(2), A32(3), A32(4), A64(5)); return true;
++    case 1440: ret[0] = ((uint64_t (*)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t))func)(A32(0), A32(1), A32(2), A32(3), A32(4), A64(5)); return true;
++    case 417: ((void (*)(uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t))func)(A64(0), A32(1), A32(2), A32(3), A32(4), A64(5)); return true;
++    case 929: ret[0] = ((uint32_t (*)(uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t))func)(A64(0), A32(1), A32(2), A32(3), A32(4), A64(5)); return true;
++    case 1441: ret[0] = ((uint64_t (*)(uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t))func)(A64(0), A32(1), A32(2), A32(3), A32(4), A64(5)); return true;
++    case 418: ((void (*)(uint32_t, uint64_t, uint32_t, uint32_t, uint32_t, uint64_t))func)(A32(0), A64(1), A32(2), A32(3), A32(4), A64(5)); return true;
++    case 930: ret[0] = ((uint32_t (*)(uint32_t, uint64_t, uint32_t, uint32_t, uint32_t, uint64_t))func)(A32(0), A64(1), A32(2), A32(3), A32(4), A64(5)); return true;
++    case 1442: ret[0] = ((uint64_t (*)(uint32_t, uint64_t, uint32_t, uint32_t, uint32_t, uint64_t))func)(A32(0), A64(1), A32(2), A32(3), A32(4), A64(5)); return true;
++    case 419: ((void (*)(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint64_t))func)(A64(0), A64(1), A32(2), A32(3), A32(4), A64(5)); return true;
++    case 931: ret[0] = ((uint32_t (*)(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint64_t))func)(A64(0), A64(1), A32(2), A32(3), A32(4), A64(5)); return true;
++    case 1443: ret[0] = ((uint64_t (*)(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint64_t))func)(A64(0), A64(1), A32(2), A32(3), A32(4), A64(5)); return true;
++    case 420: ((void (*)(uint32_t, uint32_t, uint64_t, uint32_t, uint32_t, uint64_t))func)(A32(0), A32(1), A64(2), A32(3), A32(4), A64(5)); return true;
++    case 932: ret[0] = ((uint32_t (*)(uint32_t, uint32_t, uint64_t, uint32_t, uint32_t, uint64_t))func)(A32(0), A32(1), A64(2), A32(3), A32(4), A64(5)); return true;
++    case 1444: ret[0] = ((uint64_t (*)(uint32_t, uint32_t, uint64_t, uint32_t, uint32_t, uint64_t))func)(A32(0), A32(1), A64(2), A32(3), A32(4), A64(5)); return true;
++    case 421: ((void (*)(uint64_t, uint32_t, uint64_t, uint32_t, uint32_t, uint64_t))func)(A64(0), A32(1), A64(2), A32(3), A32(4), A64(5)); return true;
++    case 933: ret[0] = ((uint32_t (*)(uint64_t, uint32_t, uint64_t, uint32_t, uint32_t, uint64_t))func)(A64(0), A32(1), A64(2), A32(3), A32(4), A64(5)); return true;
++    case 1445: ret[0] = ((uint64_t (*)(uint64_t, uint32_t, uint64_t, uint32_t, uint32_t, uint64_t))func)(A64(0), A32(1), A64(2), A32(3), A32(4), A64(5)); return true;
++    case 422: ((void (*)(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t, uint64_t))func)(A32(0), A64(1), A64(2), A32(3), A32(4), A64(5)); return true;
++    case 934: ret[0] = ((uint32_t (*)(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t, uint64_t))func)(A32(0), A64(1), A64(2), A32(3), A32(4), A64(5)); return true;
++    case 1446: ret[0] = ((uint64_t (*)(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t, uint64_t))func)(A32(0), A64(1), A64(2), A32(3), A32(4), A64(5)); return true;
++    case 423: ((void (*)(uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, uint64_t))func)(A64(0), A64(1), A64(2), A32(3), A32(4), A64(5)); return true;
++    case 935: ret[0] = ((uint32_t (*)(uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, uint64_t))func)(A64(0), A64(1), A64(2), A32(3), A32(4), A64(5)); return true;
++    case 1447: ret[0] = ((uint64_t (*)(uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, uint64_t))func)(A64(0), A64(1), A64(2), A32(3), A32(4), A64(5)); return true;
++    case 424: ((void (*)(uint32_t, uint32_t, uint32_t, uint64_t, uint32_t, uint64_t))func)(A32(0), A32(1), A32(2), A64(3), A32(4), A64(5)); return true;
++    case 936: ret[0] = ((uint32_t (*)(uint32_t, uint32_t, uint32_t, uint64_t, uint32_t, uint64_t))func)(A32(0), A32(1), A32(2), A64(3), A32(4), A64(5)); return true;
++    case 1448: ret[0] = ((uint64_t (*)(uint32_t, uint32_t, uint32_t, uint64_t, uint32_t, uint64_t))func)(A32(0), A32(1), A32(2), A64(3), A32(4), A64(5)); return true;
++    case 425: ((void (*)(uint64_t, uint32_t, uint32_t, uint64_t, uint32_t, uint64_t))func)(A64(0), A32(1), A32(2), A64(3), A32(4), A64(5)); return true;
++    case 937: ret[0] = ((uint32_t (*)(uint64_t, uint32_t, uint32_t, uint64_t, uint32_t, uint64_t))func)(A64(0), A32(1), A32(2), A64(3), A32(4), A64(5)); return true;
++    case 1449: ret[0] = ((uint64_t (*)(uint64_t, uint32_t, uint32_t, uint64_t, uint32_t, uint64_t))func)(A64(0), A32(1), A32(2), A64(3), A32(4), A64(5)); return true;
++    case 426: ((void (*)(uint32_t, uint64_t, uint32_t, uint64_t, uint32_t, uint64_t))func)(A32(0), A64(1), A32(2), A64(3), A32(4), A64(5)); return true;
++    case 938: ret[0] = ((uint32_t (*)(uint32_t, uint64_t, uint32_t, uint64_t, uint32_t, uint64_t))func)(A32(0), A64(1), A32(2), A64(3), A32(4), A64(5)); return true;
++    case 1450: ret[0] = ((uint64_t (*)(uint32_t, uint64_t, uint32_t, uint64_t, uint32_t, uint64_t))func)(A32(0), A64(1), A32(2), A64(3), A32(4), A64(5)); return true;
++    case 427: ((void (*)(uint64_t, uint64_t, uint32_t, uint64_t, uint32_t, uint64_t))func)(A64(0), A64(1), A32(2), A64(3), A32(4), A64(5)); return true;
++    case 939: ret[0] = ((uint32_t (*)(uint64_t, uint64_t, uint32_t, uint64_t, uint32_t, uint64_t))func)(A64(0), A64(1), A32(2), A64(3), A32(4), A64(5)); return true;
++    case 1451: ret[0] = ((uint64_t (*)(uint64_t, uint64_t, uint32_t, uint64_t, uint32_t, uint64_t))func)(A64(0), A64(1), A32(2), A64(3), A32(4), A64(5)); return true;
++    case 428: ((void (*)(uint32_t, uint32_t, uint64_t, uint64_t, uint32_t, uint64_t))func)(A32(0), A32(1), A64(2), A64(3), A32(4), A64(5)); return true;
++    case 940: ret[0] = ((uint32_t (*)(uint32_t, uint32_t, uint64_t, uint64_t, uint32_t, uint64_t))func)(A32(0), A32(1), A64(2), A64(3), A32(4), A64(5)); return true;
++    case 1452: ret[0] = ((uint64_t (*)(uint32_t, uint32_t, uint64_t, uint64_t, uint32_t, uint64_t))func)(A32(0), A32(1), A64(2), A64(3), A32(4), A64(5)); return true;
++    case 429: ((void (*)(uint64_t, uint32_t, uint64_t, uint64_t, uint32_t, uint64_t))func)(A64(0), A32(1), A64(2), A64(3), A32(4), A64(5)); return true;
++    case 941: ret[0] = ((uint32_t (*)(uint64_t, uint32_t, uint64_t, uint64_t, uint32_t, uint64_t))func)(A64(0), A32(1), A64(2), A64(3), A32(4), A64(5)); return true;
++    case 1453: ret[0] = ((uint64_t (*)(uint64_t, uint32_t, uint64_t, uint64_t, uint32_t, uint64_t))func)(A64(0), A32(1), A64(2), A64(3), A32(4), A64(5)); return true;
++    case 430: ((void (*)(uint32_t, uint64_t, uint64_t, uint64_t, uint32_t, uint64_t))func)(A32(0), A64(1), A64(2), A64(3), A32(4), A64(5)); return true;
++    case 942: ret[0] = ((uint32_t (*)(uint32_t, uint64_t, uint64_t, uint64_t, uint32_t, uint64_t))func)(A32(0), A64(1), A64(2), A64(3), A32(4), A64(5)); return true;
++    case 1454: ret[0] = ((uint64_t (*)(uint32_t, uint64_t, uint64_t, uint64_t, uint32_t, uint64_t))func)(A32(0), A64(1), A64(2), A64(3), A32(4), A64(5)); return true;
++    case 431: ((void (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint64_t))func)(A64(0), A64(1), A64(2), A64(3), A32(4), A64(5)); return true;
++    case 943: ret[0] = ((uint32_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint64_t))func)(A64(0), A64(1), A64(2), A64(3), A32(4), A64(5)); return true;
++    case 1455: ret[0] = ((uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint64_t))func)(A64(0), A64(1), A64(2), A64(3), A32(4), A64(5)); return true;
++    case 432: ((void (*)(uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, uint64_t))func)(A32(0), A32(1), A32(2), A32(3), A64(4), A64(5)); return true;
++    case 944: ret[0] = ((uint32_t (*)(uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, uint64_t))func)(A32(0), A32(1), A32(2), A32(3), A64(4), A64(5)); return true;
++    case 1456: ret[0] = ((uint64_t (*)(uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, uint64_t))func)(A32(0), A32(1), A32(2), A32(3), A64(4), A64(5)); return true;
++    case 433: ((void (*)(uint64_t, uint32_t, uint32_t, uint32_t, uint64_t, uint64_t))func)(A64(0), A32(1), A32(2), A32(3), A64(4), A64(5)); return true;
++    case 945: ret[0] = ((uint32_t (*)(uint64_t, uint32_t, uint32_t, uint32_t, uint64_t, uint64_t))func)(A64(0), A32(1), A32(2), A32(3), A64(4), A64(5)); return true;
++    case 1457: ret[0] = ((uint64_t (*)(uint64_t, uint32_t, uint32_t, uint32_t, uint64_t, uint64_t))func)(A64(0), A32(1), A32(2), A32(3), A64(4), A64(5)); return true;
++    case 434: ((void (*)(uint32_t, uint64_t, uint32_t, uint32_t, uint64_t, uint64_t))func)(A32(0), A64(1), A32(2), A32(3), A64(4), A64(5)); return true;
++    case 946: ret[0] = ((uint32_t (*)(uint32_t, uint64_t, uint32_t, uint32_t, uint64_t, uint64_t))func)(A32(0), A64(1), A32(2), A32(3), A64(4), A64(5)); return true;
++    case 1458: ret[0] = ((uint64_t (*)(uint32_t, uint64_t, uint32_t, uint32_t, uint64_t, uint64_t))func)(A32(0), A64(1), A32(2), A32(3), A64(4), A64(5)); return true;
++    case 435: ((void (*)(uint64_t, uint64_t, uint32_t, uint32_t, uint64_t, uint64_t))func)(A64(0), A64(1), A32(2), A32(3), A64(4), A64(5)); return true;
++    case 947: ret[0] = ((uint32_t (*)(uint64_t, uint64_t, uint32_t, uint32_t, uint64_t, uint64_t))func)(A64(0), A64(1), A32(2), A32(3), A64(4), A64(5)); return true;
++    case 1459: ret[0] = ((uint64_t (*)(uint64_t, uint64_t, uint32_t, uint32_t, uint64_t, uint64_t))func)(A64(0), A64(1), A32(2), A32(3), A64(4), A64(5)); return true;
++    case 436: ((void (*)(uint32_t, uint32_t, uint64_t, uint32_t, uint64_t, uint64_t))func)(A32(0), A32(1), A64(2), A32(3), A64(4), A64(5)); return true;
++    case 948: ret[0] = ((uint32_t (*)(uint32_t, uint32_t, uint64_t, uint32_t, uint64_t, uint64_t))func)(A32(0), A32(1), A64(2), A32(3), A64(4), A64(5)); return true;
++    case 1460: ret[0] = ((uint64_t (*)(uint32_t, uint32_t, uint64_t, uint32_t, uint64_t, uint64_t))func)(A32(0), A32(1), A64(2), A32(3), A64(4), A64(5)); return true;
++    case 437: ((void (*)(uint64_t, uint32_t, uint64_t, uint32_t, uint64_t, uint64_t))func)(A64(0), A32(1), A64(2), A32(3), A64(4), A64(5)); return true;
++    case 949: ret[0] = ((uint32_t (*)(uint64_t, uint32_t, uint64_t, uint32_t, uint64_t, uint64_t))func)(A64(0), A32(1), A64(2), A32(3), A64(4), A64(5)); return true;
++    case 1461: ret[0] = ((uint64_t (*)(uint64_t, uint32_t, uint64_t, uint32_t, uint64_t, uint64_t))func)(A64(0), A32(1), A64(2), A32(3), A64(4), A64(5)); return true;
++    case 438: ((void (*)(uint32_t, uint64_t, uint64_t, uint32_t, uint64_t, uint64_t))func)(A32(0), A64(1), A64(2), A32(3), A64(4), A64(5)); return true;
++    case 950: ret[0] = ((uint32_t (*)(uint32_t, uint64_t, uint64_t, uint32_t, uint64_t, uint64_t))func)(A32(0), A64(1), A64(2), A32(3), A64(4), A64(5)); return true;
++    case 1462: ret[0] = ((uint64_t (*)(uint32_t, uint64_t, uint64_t, uint32_t, uint64_t, uint64_t))func)(A32(0), A64(1), A64(2), A32(3), A64(4), A64(5)); return true;
++    case 439: ((void (*)(uint64_t, uint64_t, uint64_t, uint32_t, uint64_t, uint64_t))func)(A64(0), A64(1), A64(2), A32(3), A64(4), A64(5)); return true;
++    case 951: ret[0] = ((uint32_t (*)(uint64_t, uint64_t, uint64_t, uint32_t, uint64_t, uint64_t))func)(A64(0), A64(1), A64(2), A32(3), A64(4), A64(5)); return true;
++    case 1463: ret[0] = ((uint64_t (*)(uint64_t, uint64_t, uint64_t, uint32_t, uint64_t, uint64_t))func)(A64(0), A64(1), A64(2), A32(3), A64(4), A64(5)); return true;
++    case 440: ((void (*)(uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint64_t))func)(A32(0), A32(1), A32(2), A64(3), A64(4), A64(5)); return true;
++    case 952: ret[0] = ((uint32_t (*)(uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint64_t))func)(A32(0), A32(1), A32(2), A64(3), A64(4), A64(5)); return true;
++    case 1464: ret[0] = ((uint64_t (*)(uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint64_t))func)(A32(0), A32(1), A32(2), A64(3), A64(4), A64(5)); return true;
++    case 441: ((void (*)(uint64_t, uint32_t, uint32_t, uint64_t, uint64_t, uint64_t))func)(A64(0), A32(1), A32(2), A64(3), A64(4), A64(5)); return true;
++    case 953: ret[0] = ((uint32_t (*)(uint64_t, uint32_t, uint32_t, uint64_t, uint64_t, uint64_t))func)(A64(0), A32(1), A32(2), A64(3), A64(4), A64(5)); return true;
++    case 1465: ret[0] = ((uint64_t (*)(uint64_t, uint32_t, uint32_t, uint64_t, uint64_t, uint64_t))func)(A64(0), A32(1), A32(2), A64(3), A64(4), A64(5)); return true;
++    case 442: ((void (*)(uint32_t, uint64_t, uint32_t, uint64_t, uint64_t, uint64_t))func)(A32(0), A64(1), A32(2), A64(3), A64(4), A64(5)); return true;
++    case 954: ret[0] = ((uint32_t (*)(uint32_t, uint64_t, uint32_t, uint64_t, uint64_t, uint64_t))func)(A32(0), A64(1), A32(2), A64(3), A64(4), A64(5)); return true;
++    case 1466: ret[0] = ((uint64_t (*)(uint32_t, uint64_t, uint32_t, uint64_t, uint64_t, uint64_t))func)(A32(0), A64(1), A32(2), A64(3), A64(4), A64(5)); return true;
++    case 443: ((void (*)(uint64_t, uint64_t, uint32_t, uint64_t, uint64_t, uint64_t))func)(A64(0), A64(1), A32(2), A64(3), A64(4), A64(5)); return true;
++    case 955: ret[0] = ((uint32_t (*)(uint64_t, uint64_t, uint32_t, uint64_t, uint64_t, uint64_t))func)(A64(0), A64(1), A32(2), A64(3), A64(4), A64(5)); return true;
++    case 1467: ret[0] = ((uint64_t (*)(uint64_t, uint64_t, uint32_t, uint64_t, uint64_t, uint64_t))func)(A64(0), A64(1), A32(2), A64(3), A64(4), A64(5)); return true;
++    case 444: ((void (*)(uint32_t, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t))func)(A32(0), A32(1), A64(2), A64(3), A64(4), A64(5)); return true;
++    case 956: ret[0] = ((uint32_t (*)(uint32_t, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t))func)(A32(0), A32(1), A64(2), A64(3), A64(4), A64(5)); return true;
++    case 1468: ret[0] = ((uint64_t (*)(uint32_t, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t))func)(A32(0), A32(1), A64(2), A64(3), A64(4), A64(5)); return true;
++    case 445: ((void (*)(uint64_t, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t))func)(A64(0), A32(1), A64(2), A64(3), A64(4), A64(5)); return true;
++    case 957: ret[0] = ((uint32_t (*)(uint64_t, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t))func)(A64(0), A32(1), A64(2), A64(3), A64(4), A64(5)); return true;
++    case 1469: ret[0] = ((uint64_t (*)(uint64_t, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t))func)(A64(0), A32(1), A64(2), A64(3), A64(4), A64(5)); return true;
++    case 446: ((void (*)(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))func)(A32(0), A64(1), A64(2), A64(3), A64(4), A64(5)); return true;
++    case 958: ret[0] = ((uint32_t (*)(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))func)(A32(0), A64(1), A64(2), A64(3), A64(4), A64(5)); return true;
++    case 1470: ret[0] = ((uint64_t (*)(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))func)(A32(0), A64(1), A64(2), A64(3), A64(4), A64(5)); return true;
++    case 447: ((void (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))func)(A64(0), A64(1), A64(2), A64(3), A64(4), A64(5)); return true;
++    case 959: ret[0] = ((uint32_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))func)(A64(0), A64(1), A64(2), A64(3), A64(4), A64(5)); return true;
++    case 1471: ret[0] = ((uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))func)(A64(0), A64(1), A64(2), A64(3), A64(4), A64(5)); return true;
++    }
++#undef A32
++#undef A64
++    return false;
++}
++
+ static inline uintptr_t tcg_qemu_tb_exec_tci(CPUArchState *env)
+ {
+     uint32_t *tb_ptr = (uint8_t*)ctx.tb_ptr + *(uint32_t*)ctx.tb_ptr;
+@@ -921,7 +1336,9 @@ static inline uintptr_t tcg_qemu_tb_exec_tci(CPUArchState *env)
+ 
+                 /* Helper functions may need to access the "return address" */
+                 tci_tb_ptr = (uintptr_t)tb_ptr;
+-                ffi_call(cif, func, stack, call_slots);
++                if (!tci_call_direct(cif, func, call_slots, stack)) {
++                    ffi_call(cif, func, stack, call_slots);
++                }
+             }
+ 
+             switch (len) {

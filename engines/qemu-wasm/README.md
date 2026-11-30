@@ -21,6 +21,9 @@ pinned to commit `0ef7b4e2`.
 | `host/qemu-args.js` | QEMU argv for a boot message; shared by the engine Worker and native tools |
 | `host/engine-worker.js` | engine Worker implementing docs/host-engine.md |
 | `tb-regions.js`, `patches/0003-tb-regions.patch`, `test/` | TB regions: several TBs compiled into one wasm function (see "TB regions") |
+| `patches/0004-tci-direct-calls.patch` | TCI (TBs below the JIT threshold) calls helpers through typed function pointers instead of libffi, which emscripten implements in JavaScript |
+| `patches/0005-jmp-cache-pcrel.patch` | invalidating a TB drops only its own entries from the CPUs' jump caches, not the whole caches (x86 TBs are PC-relative) |
+| `patches/0006-jit-evict-clock.patch` | JIT eviction: an eighth at a time with a second chance for entries that ran (CLOCK); evicted TBs warm up in TCI again (see "TB regions") |
 | `guest/` | kernel config, initramfs `/init`, guest Dockerfile |
 | `demo/` | demo page, static server, Playwright boot test |
 
@@ -130,8 +133,9 @@ TB modules are kept alive at most (default 15000, Firefox 5000, see Browser note
 (demo: `?regions=N`) how many TBs are compiled together into one region at most (default 16, `0` =
 one module per TB; see "TB regions"). The engine
 announces its statistics as `{ type: "stats", offset }` (also `{ type: "jit" }` for older hosts): a
-struct in `memory`, layout v5 in `src/include/qemu/webpod-stats.h` (JIT: TCI/wasm executions,
-instantiations, rejects, failures, live modules and their limit, instantiate time, TB regions; main loop
+struct in `memory`, layout v6 in `src/include/qemu/webpod-stats.h` (JIT: TCI/wasm executions,
+instantiations, rejects, failures, live modules and their limit, instantiate time, TB regions,
+evictions; main loop
 iterations, phase, last poll timeout and sleeps; contended BQL acquisitions and wait time;
 ring-full events for chardev, net, block and 9p; 9p requests in flight; mailbox watchdog runs).
 The host reads it at any time, even when the main loop is starved; `boot.statsIntervalMs` (demo `?statsms=N`) also posts `stats-sample` and a
@@ -210,11 +214,29 @@ their values across calls as the backend requires. The fiber build keeps them in
 TB code generation is unchanged: the merge rewrites the per-TB modules that tcg/wasm32 already
 emits. All members get an `instance_running[]` entry for the region's function and share a
 reference-counted region slot, so the module leaves the function table with its last entry. A region
-is one module for `jitMaxModules` and `jitLiveModules`; entries are bounded by the table of
-running instances. Direct
+is one module for `jitMaxModules` and `jitLiveModules`; the table of running instances has four
+entries per module allowed, and a region only takes TBs that are already warm (run at least 1/16
+of the JIT threshold). Direct
 branches need no extra checks: an invalidated TB is unchained (`tb_reset_jump` zeroes the jump
 slot, so the `goto_tb` leaves the region), and a region cannot run across a `tb_flush` (it is only
 entered from `tcg_qemu_tb_exec()`, which finds new TBs' export slots empty).
+
+Code that keeps changing (V8's JIT in the guest, e.g. `npm install`) makes the JIT evict modules
+and recompile the TBs that are still hot. Regions
+used to make that much worse: `npm install --offline express` took 681 s with regions against 188 s
+without (Chromium, threads build), 716k module instantiations against 116k, because every region
+took entries for cold successors and the table filled 29 times as often. With the larger table and
+warm members only it takes 146 s (18k instantiations), CoreMark unchanged.
+
+Eviction (`patches/0006-jit-evict-clock.patch`): when the table or `jitMaxModules` is full, a sweep
+evicts about an eighth of the entries and modules, oldest first, and gives an entry that was entered
+since the last sweep a second chance (CLOCK: it moves to the end of the table). An evicted TB that
+runs again warms up in TCI for half the threshold before it is compiled again. qemu-wasm evicted the
+oldest half, hot or not, and compiled an evicted TB again at once, so a working set larger than the
+limit was recompiled over and over: busybox loops with `jitmax=500` (Chromium) did not finish a
+round in 14 minutes, against about 50 s per round now. Without that pressure it changes nothing
+measurable: with V8 in the guest the evicted TBs are dead code that never runs again (`jitRewarms`
+0). Statistics (v6): `jitEvicted`, `jitRewarms`, `jitSecondChances`.
 
 Limits: 16 TBs by default (64 at most): regions average about 5 TBs, and larger limits gain little
 (see the sizes below) while each region costs compile time and repeats the code of members that
@@ -249,7 +271,7 @@ size, Chromium, one run: 4 TBs: loop 29.4 s, CoreMark 860-1003; 8: 27.4 s, 984-1
 893-1145; 32: 25.6 s, 1071-1205.
 
 Settings: `TB_REGIONS=N engines/qemu-wasm/build.sh` sets the default (16; 0 builds without regions),
-`boot.tbRegions` / `WEBPOD_TB_REGIONS` overrides it per boot. Statistics (webpod-stats.h v5):
+`boot.tbRegions` / `WEBPOD_TB_REGIONS` overrides it per boot. Statistics (webpod-stats.h v5+):
 `regionMax`, `regions`, `regionTbs`, `regionGotoTb`, `regionDirect`, `regionFails`. Unit tests
 on synthetic TB modules: `node --test 'engines/qemu-wasm/test/*.test.mjs'`.
 
@@ -263,7 +285,7 @@ node engines/qemu-wasm/demo/serve.mjs engines/qemu-wasm/demo engines/qemu-wasm/d
 ```
 
 The page starts `engine-worker.js`, boots with a console device (and the agent port with
-`agent=1`) and connects the console rings to xterm.js with `@webpod/abi`. `serve.mjs` sends
+`agent=1`) and connects the console rings to xterm.js with `@webpodjs/abi`. `serve.mjs` sends
 `COOP: same-origin` and `COEP: require-corp` (`SharedArrayBuffer` needs cross-origin isolation). The
 page loads xterm.js from unpkg.
 

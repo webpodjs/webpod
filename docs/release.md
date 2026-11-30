@@ -1,6 +1,6 @@
 # Making a release
 
-All packages share one version (lockstep): the tag `vX.Y.Z` releases `@webpod/*@X.Y.Z`, the engine,
+All packages share one version (lockstep): the tag `vX.Y.Z` releases `@webpodjs/*@X.Y.Z`, the engine,
 the built-in images and their boot snapshots, all built in one run so that the boot snapshots are
 bound to the engine of the same release (`docs/design/snapshot.md` §2).
 
@@ -14,8 +14,8 @@ bound to the engine of the same release (`docs/design/snapshot.md` §2).
    - `scripts/release/smoke.sh dist/release`: `docs/quickstart.md` in a fresh Vite + React app
      installing the tarballs, built and previewed; headless Chromium boots the node pod from its
      boot snapshot, runs node and sees the preview;
-   - `scripts/release/changelog.mjs <tag>`: the release notes (`feat`, `fix`, `perf` commit
-     subjects since the previous tag);
+   - `scripts/release/changelog.mjs <tag>`: the release notes, the tag's section of `CHANGELOG.md`
+     (`## vX.Y.Z`), or without one the `feat`, `fix`, `perf` commit subjects since the previous tag;
    - npm: `npm publish --dry-run` unless the repository variable `NPM_PUBLISH` is `true` (then it
      publishes with the `NPM_TOKEN` secret);
    - a GitHub release with the assets and the notes.
@@ -25,5 +25,6 @@ bound to the engine of the same release (`docs/design/snapshot.md` §2).
 Locally: `scripts/release/build-assets.sh 0.1.0-rc.0 /tmp/assets && scripts/release/smoke.sh
 /tmp/assets` (needs what the workflow installs: Docker, Rust with the wasm32 and musl targets,
 wasm-bindgen-cli, clang, node 22, erofs-utils, qemu-system-x86 8.2, zstd, Playwright's Chromium).
-`STEPS` and `ENGINE_DIST` rerun single steps. `version.mjs` rewrites the packages' `package.json`:
-do not commit that (the repository stays at `0.0.0`).
+`STEPS` and `ENGINE_DIST` rerun single steps. `version.mjs` rewrites the packages' `package.json`
+and the SDK's `VERSION` constant (`packages/sdk/src/index.ts`): do not commit that (the repository
+stays at `0.0.0`). `index.mjs` and `SHA256SUMS` take only the given version's files from OUT.

@@ -14,18 +14,18 @@ zstd -q -dc "$assets"/webpod-engine-qemu-wasm-*.tar.zst | tar -x -C "$app/engine
 zstd -q -dc "$assets"/webpod-image-node-*.tar.zst | tar -x -C "$app/images/node"
 cp "$here/smoke/index.html" "$here/smoke/vite.config.js" "$app/"
 cp "$here/smoke/main.jsx" "$here/smoke/App.jsx" "$app/src/"
-tgz() { ls "$assets"/npm/webpod-"$1"-*.tgz; }
+tgz() { ls "$assets"/webpodjs-"$1"-*.tgz; }
 cat > "$app/package.json" <<EOF
 {
   "name": "webpod-smoke",
   "private": true,
   "type": "module",
   "dependencies": {
-    "@webpod/sdk": "file:$(tgz sdk)",
-    "@webpod/react": "file:$(tgz react)",
-    "@webpod/vite-plugin": "file:$(tgz vite-plugin)",
-    "@webpod/fs-worker": "file:$(tgz fs-worker)",
-    "@webpod/net-worker": "file:$(tgz net-worker)",
+    "@webpodjs/sdk": "file:$(tgz sdk)",
+    "@webpodjs/react": "file:$(tgz react)",
+    "@webpodjs/vite-plugin": "file:$(tgz vite-plugin)",
+    "@webpodjs/fs-worker": "file:$(tgz fs-worker)",
+    "@webpodjs/net-worker": "file:$(tgz net-worker)",
     "@xterm/xterm": "^6.0.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
