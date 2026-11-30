@@ -334,6 +334,8 @@ export interface FsWorkerAttachment {
   readonly dataFresh: boolean;
   /** Hands the FS Worker a port for page-side file access (ada's workspace RPC). */
   openPort(port: MessagePort): void;
+  /** The workspace and the data disk to storage; sent at once (pagehide cannot wait). */
+  flush(): void;
 }
 
 /**
@@ -399,6 +401,7 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
     dataFresh: reply.dataFresh === true,
     workspaceMount: shares.length > 0 ? (ws?.mountPoint ?? "/workspace") : null,
     openPort: (port) => worker.post({ type: "fs-port", port }, [port]),
+    flush: () => worker.post({ type: "flush" }),
     snapshots: {
       take: async (name, meta = {}) => (await worker.request({ type: "snapshot", name, meta }, (m) => m.type === "snapshot")).info as SnapshotInfo,
       list: async () => (await worker.request({ type: "snapshots" }, (m) => m.type === "snapshots")).list as SnapshotInfo[],

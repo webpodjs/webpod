@@ -78,6 +78,8 @@ export interface AgentBackend extends PodBackend {
    * to an older agent.
    */
   notifyChanges(changes: FsEvent[]): Promise<boolean>;
+  /** Every guest file system to disk (`sync`; agents with `fs-sync`, else nothing). */
+  sync(): Promise<void>;
   /** sync + FIFREEZE of each mount point; the agent thaws by itself after `timeoutMs`. */
   freeze(paths: string[], timeoutMs?: number): Promise<void>;
   thaw(): Promise<void>;
@@ -380,6 +382,7 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
   await send({ type: "hello", version: PROTOCOL_VERSION });
 
   const agentFs = new AgentFs({
+    canSync: /(^|\s)fs-sync(\s|$)/.test(agent),
     request(op: FsOp): Promise<FsReply> {
       const req = nextReq++;
       const pending = new Deferred<FsReply>();
@@ -447,6 +450,7 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
     reseed: (unixMs = Date.now(), entropy = crypto.getRandomValues(new Uint8Array(64))) =>
       op((req) => ({ type: "reseed", req, unixMs, entropy })),
     mount: (source, target, fstype, options = "") => op((req) => ({ type: "mount", req, source, target, fstype, options })),
+    sync: () => agentFs.sync(),
     notifyChanges: (changes) => {
       const msgs = changes.map((c) => ({ kind: EVENT_KINDS[c.type], path: c.path }));
       if (!replayAcks) return send({ type: "fsNotify", changes: msgs }).then(() => false);

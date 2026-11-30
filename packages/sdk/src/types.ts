@@ -88,8 +88,13 @@ export interface PodFs {
   readFile(path: string, encoding: "utf8"): Promise<string>;
   /** Streams a file in chunks, fetching the next chunk only as it is read. */
   createReadStream(path: string): ReadableStream<Uint8Array>;
-  /** Creates or truncates. A stream is written chunk by chunk as it arrives. */
-  writeFile(path: string, data: Uint8Array | string | ReadableStream<Uint8Array>, options?: { mode?: number }): Promise<void>;
+  /**
+   * Creates or truncates. A stream is written chunk by chunk as it arrives. `durable` (default
+   * true): resolves once the file is on storage, so a reload right after keeps it (the guest
+   * fsyncs it and its directory; the shared workspace syncs); `false` leaves that to the guest's
+   * writeback (a few seconds), for many small writes.
+   */
+  writeFile(path: string, data: Uint8Array | string | ReadableStream<Uint8Array>, options?: { mode?: number; durable?: boolean }): Promise<void>;
   readdir(path: string): Promise<DirEntry[]>;
   mkdir(path: string, options?: { recursive?: boolean; mode?: number }): Promise<void>;
   rm(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<void>;

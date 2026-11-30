@@ -196,6 +196,20 @@ pub fn run(op: FsOp, watches: &Watches, out: &Out) -> Result<FsReply, FsError> {
             thread::spawn(move || watcher.run(watch, &stop, &out));
             Ok(FsReply::Unit)
         }
+        FsOp::Sync { path } if path.is_empty() => {
+            // SAFETY: sync takes no arguments and cannot fail.
+            unsafe { libc::sync() };
+            Ok(FsReply::Unit)
+        }
+        FsOp::Sync { path } => {
+            let path = abs(&path)?;
+            File::open(path).and_then(|f| f.sync_all()).map_err(err)?;
+            // Its directory entry too: a new file is then there under its name after a crash.
+            if let Some(dir) = path.parent() {
+                File::open(dir).and_then(|d| d.sync_all()).map_err(err)?;
+            }
+            Ok(FsReply::Unit)
+        }
         FsOp::Unwatch { watch } => match watches.0.lock().unwrap().remove(&watch) {
             Some(stop) => {
                 stop.store(true, Ordering::Relaxed);

@@ -22,7 +22,9 @@ export type FsOp =
   | { op: "read"; path: string; offset: number; len: number }
   | { op: "write"; path: string; offset: number; data: Uint8Array; create: boolean; truncate: boolean; mode: number }
   | { op: "watch"; watch: number; path: string; recursive: boolean }
-  | { op: "unwatch"; watch: number };
+  | { op: "unwatch"; watch: number }
+  /** fsync of the file and its directory; "" syncs every file system (agents with fs-sync). */
+  | { op: "sync"; path: string };
 
 export type FsReply =
   | { kind: "unit" }
@@ -248,6 +250,9 @@ function encodeFsOp(w: Writer, op: FsOp): void {
       break;
     case "unwatch":
       w.u8(11).u32(op.watch);
+      break;
+    case "sync":
+      w.u8(12).str(op.path);
       break;
   }
 }

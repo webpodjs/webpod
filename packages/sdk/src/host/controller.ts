@@ -208,6 +208,8 @@ export class PodHost {
   #assets: Record<string, string> = {};
   /** Where the engine's statistics are in `memory` (QEMU-Wasm: src/include/qemu/webpod-stats.h). */
   #statsOffset: number | undefined;
+  /** The devices detached once the engine exited (the FS Worker stopped: flushed). */
+  #detached: Promise<void> = Promise.resolve();
   readonly devices: (DeviceSpec & ChannelInfo)[];
   readonly memory: SharedArrayBuffer;
   /** Guest agent byte stream (org.webpod.agent). */
@@ -502,7 +504,7 @@ export class PodHost {
     host.#statsOffset = statsOffset;
     host.#boot = boot;
     host.#assets = assets;
-    void exited.then(detachAll);
+    host.#detached = exited.then(detachAll).then(() => {});
     // Later messages (exit after boot) only end the host.
     worker.onmessage = ({ data }) => {
       const msg = data as EngineMsg;
@@ -533,7 +535,11 @@ export class PodHost {
     return host;
   }
 
-  /** Asks the engine to stop; terminates the Worker if it has not exited after `timeoutMs`. */
+  /**
+   * Asks the engine to stop; terminates the Worker if it has not exited after `timeoutMs`. Resolves
+   * once the devices are detached too: the FS Worker has flushed the disks and the workspace (or
+   * its grace period ran out), so the page may close right after.
+   */
   async stop(timeoutMs = 2000): Promise<EngineExit> {
     if (!this.#stopped) {
       this.#worker.postMessage({ type: "stop" });
@@ -542,6 +548,7 @@ export class PodHost {
       clearTimeout(timer);
     }
     this.terminate();
+    await this.#detached;
     return this.exited;
   }
 

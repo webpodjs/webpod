@@ -549,6 +549,35 @@ fn fs_watch_reports_coalesced_changes() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+#[test]
+fn fs_sync_flushes_a_file_or_everything() {
+    let root = scratch("fs-sync");
+    std::fs::create_dir_all(&root).unwrap();
+    let mut host = Host::start();
+    let f = format!("{root}/f");
+    host.ok(FsOp::Write {
+        path: f.clone(),
+        offset: 0,
+        data: b"durable".to_vec(),
+        create: true,
+        truncate: true,
+        mode: 0o644,
+    });
+    host.ok(FsOp::Sync { path: f.clone() });
+    host.ok(FsOp::Sync {
+        path: String::new(),
+    });
+    let e = host.fs(FsOp::Sync {
+        path: format!("{root}/missing"),
+    });
+    assert!(
+        matches!(e, Err(FsError { errno, .. }) if errno == libc::ENOENT),
+        "{e:?}"
+    );
+    assert_eq!(std::fs::read(&f).unwrap(), b"durable");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 const TEST_CA: &str = "-----BEGIN CERTIFICATE-----\nTUlJQnRlc3RjYQ==\n-----END CERTIFICATE-----\n";
 
 #[test]

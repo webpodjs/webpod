@@ -472,6 +472,23 @@ async function bootEngine(
   host.mark("agent hello");
   const ready = agent;
   const fs = fsAttachment;
+  // The page going away (pagehide, or hidden: mobile browsers may end it without pagehide): the
+  // guest's dirty pages to its disks, then the FS Worker's to storage. pagehide cannot wait, so the
+  // FS Worker is asked at once too.
+  const flush = () => {
+    if (!fs) return;
+    fs.flush();
+    void ready.sync().then(() => fs.flush(), () => {});
+  };
+  const onVisibility = () => {
+    if (globalThis.document?.visibilityState === "hidden") flush();
+  };
+  globalThis.addEventListener?.("pagehide", flush);
+  globalThis.document?.addEventListener?.("visibilitychange", onVisibility);
+  const unlisten = () => {
+    globalThis.removeEventListener?.("pagehide", flush);
+    globalThis.document?.removeEventListener?.("visibilitychange", onVisibility);
+  };
   const freezePaths = options.freezePaths ?? ["/data"];
   const snapshots: PodSnapshots | null = fs
     ? {
@@ -500,6 +517,7 @@ async function bootEngine(
     spawn: (req) => ready.spawn(req),
     installCa: (pem) => ready.installCa(pem),
     notifyChanges: (changes) => ready.notifyChanges(changes),
+    sync: () => ready.sync(),
     freeze: (paths, timeoutMs) => ready.freeze(paths, timeoutMs),
     thaw: () => ready.thaw(),
     reseed: (unixMs, entropy) => ready.reseed(unixMs, entropy),
@@ -552,6 +570,7 @@ async function bootEngine(
     timeline: host.timeline,
     net: options.net?.openPort ? { openPort: (port) => options.net!.openPort!(port) } : null,
     async dispose() {
+      unlisten();
       await ready.dispose();
       await host.stop();
     },

@@ -164,6 +164,11 @@ pub enum FsOp {
     Unwatch {
         watch: u32,
     },
+    /// `fsync` of `path` and of its directory (it is then on disk, under its name); an empty
+    /// `path` syncs every file system (`sync`). Agents with the `fs-sync` feature.
+    Sync {
+        path: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -785,6 +790,7 @@ fn encode_fs_op(w: &mut Writer<'_>, op: &FsOp) {
             recursive,
         } => w.u8(10).u32(*watch).str(path).bool(*recursive),
         FsOp::Unwatch { watch } => w.u8(11).u32(*watch),
+        FsOp::Sync { path } => w.u8(12).str(path),
     };
 }
 
@@ -836,6 +842,7 @@ fn decode_fs_op(r: &mut Reader<'_>) -> Result<FsOp, DecodeError> {
             recursive: r.bool()?,
         },
         11 => FsOp::Unwatch { watch: r.u32()? },
+        12 => FsOp::Sync { path: r.str()? },
         _ => return Err(DecodeError::BadValue("fs op")),
     })
 }
@@ -1248,6 +1255,10 @@ mod tests {
             HostMsg::Fs {
                 req: 12,
                 op: FsOp::Unwatch { watch: 1 },
+            },
+            HostMsg::Fs {
+                req: 13,
+                op: FsOp::Sync { path: "/f".into() },
             },
             HostMsg::InstallCa {
                 req: 13,
