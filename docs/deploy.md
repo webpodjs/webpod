@@ -110,6 +110,13 @@ every request need a preflight; the CORS proxy route passes the guest's on. Ever
 configured with `network` (`bootPod({ network })` or `Pod.boot({ network })`; reference:
 `packages/net-worker/README.md`).
 
+These requests come from the app's page, so they can also reach the app's own origin (same-origin:
+responses are readable without CORS; cookies are never sent), `localhost` and the user's local
+network, and they carry the app's `Origin`. WebSockets are not limited by CORS at all. There is no
+built-in filter yet: a pod that runs untrusted code should use `mode: "none"` with one route per
+host it may reach (`examples/agent-sandbox`), and services that trust the app's `Origin` should not
+rely on it alone.
+
 ### CORS proxy and relay
 
 For servers without CORS (package registries, git hosts, most APIs) deploy the CORS proxy; for raw

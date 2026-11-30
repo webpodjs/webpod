@@ -63,6 +63,10 @@ the Safari real-device run --> pending. Details:.
   and OPFS (which holds each pod's interception CA key). Do not preview untrusted code on an origin
   that holds anything sensitive; until previews get an origin of their own, deploy apps that preview
   untrusted code on a dedicated origin (`docs/deploy.md`, "Previews and isolation").
+- **Guest egress is not filtered by destination.** The guest's HTTP and WebSocket traffic goes
+  through the page's `fetch()` and `WebSocket`, so it can reach the app's own origin (readable,
+  without cookies), `localhost` and the user's local network, with the app's `Origin`. For untrusted
+  code use `mode: "none"` with explicit routes (`docs/deploy.md`, "Guest networking").
 - **Long-running pods recompile code.** When the JIT cache is full, the engine evicts half of it
   and evicted code is compiled again when it next runs, so long varied workloads slow down over
   time. v0.1.0's engine compiles less eagerly (`jitThreshold` 4000 instead of 1500): busybox
