@@ -178,4 +178,9 @@ test("fs router: longest prefix wins, EXDEV across mounts", async () => {
   await assert.rejects(ws.stat("/workspace/node_modules"), (e) => e.code === "ENOENT");
   await local.writeFile("/workspace/node_modulesX", "w");
   assert.equal(await ws.readFile("/workspace/node_modulesX", "utf8"), "w");
+  // sync reaches every file system once (the root through a null mount too).
+  const synced = [];
+  const counting = (fs, name) => Object.create(fs, { sync: { value: async () => void synced.push(name) } });
+  await createFsRouter(counting(root, "root"), { "/workspace": counting(ws, "ws"), "/workspace/deep": counting(deep, "deep"), "/workspace/nm": null }).sync();
+  assert.deepEqual(synced.sort(), ["deep", "root", "ws"]);
 });

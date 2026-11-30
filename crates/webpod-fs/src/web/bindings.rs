@@ -996,6 +996,22 @@ impl BlockVolumes {
         })
     }
 
+    /// Flushes the data disk's writes to storage (the page is going away: `pagehide`), as a
+    /// guest flush request does.
+    pub fn flush(&self) -> Promise {
+        let inner = self.inner.clone();
+        future_to_promise(async move {
+            let _t = inner.fifo.ticket().await;
+            let srv = inner.data.borrow_mut().take();
+            let Some(mut srv) = srv else {
+                return Ok(JsValue::UNDEFINED);
+            };
+            let r = srv.device().flush().await;
+            *inner.data.borrow_mut() = Some(srv);
+            r.map(|_| JsValue::UNDEFINED).map_err(err_js)
+        })
+    }
+
     /// Replaces the data disk's contents by a snapshot (manifest bytes from `SnapshotStore`).
     /// Only before the engine attaches: the guest must not see the disk change under it.
     #[wasm_bindgen(js_name = restoreData)]

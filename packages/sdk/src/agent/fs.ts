@@ -29,6 +29,8 @@ export interface FsChannel {
   /** Registers a listener for a watch id allocated by the channel. */
   addWatch(listener: (events: FsEventMsg[]) => void): number;
   removeWatch(watch: number): void;
+  /** The agent has the Fs op Sync (`fs-sync`). */
+  readonly canSync?: boolean;
 }
 
 function expect<K extends FsReply["kind"]>(reply: FsReply, kind: K): Extract<FsReply, { kind: K }> {
@@ -82,8 +84,21 @@ export class AgentFs implements PodFs {
     );
   }
 
-  async writeFile(path: string, data: Uint8Array | string | ReadableStream<Uint8Array>, options: { mode?: number } = {}): Promise<void> {
-    const mode = options.mode ?? 0o644;
+  async writeFile(
+    path: string,
+    data: Uint8Array | string | ReadableStream<Uint8Array>,
+    options: { mode?: number; durable?: boolean } = {},
+  ): Promise<void> {
+    await this.#write(path, data, options.mode ?? 0o644);
+    if ((options.durable ?? true) && this.channel.canSync) await this.channel.request({ op: "sync", path });
+  }
+
+  /** Every guest file system to disk (`sync`); nothing with an agent without `fs-sync`. */
+  async sync(): Promise<void> {
+    if (this.channel.canSync) await this.channel.request({ op: "sync", path: "" });
+  }
+
+  async #write(path: string, data: Uint8Array | string | ReadableStream<Uint8Array>, mode: number): Promise<void> {
     let offset = 0;
     let first = true;
     const put = async (chunk: Uint8Array) => {

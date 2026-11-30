@@ -402,6 +402,10 @@ self.onmessage = async ({ data: m }) => {
         return post({ type: "imported", info: await snapshots.importBlob(m.file, m.name ?? undefined) });
       case "trace":
         return post({ type: "trace", ...(await volumes?.rootTrace()) });
+      case "flush":
+        // The page is going away (pagehide, hidden): the workspace and the data disk to storage.
+        await Promise.all([workspace?.sync(), volumes?.flush()]);
+        return post({ type: "flushed" });
       case "stop":
         return await onStop();
       default:

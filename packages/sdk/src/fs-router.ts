@@ -42,5 +42,8 @@ export function createFsRouter(root: PodFs, mounts: Record<string, PodFs | null>
     symlink: (target, path) => route(path).symlink(target, path),
     readlink: (path) => route(path).readlink(path),
     watch: (path, listener, options) => route(path).watch(path, listener, options),
+    sync: async () => {
+      await Promise.all([...new Set([root, ...table.map(([, fs]) => fs)])].map((fs) => fs.sync?.()));
+    },
   };
 }

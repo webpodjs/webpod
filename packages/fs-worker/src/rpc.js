@@ -7,7 +7,8 @@
 // ops map 1:1 onto WorkspaceFs methods: readFile(path), readAt(path, offset, len),
 // write(path, offset, data, create, truncate, mode), readdir(path), mkdir(path, recursive, mode),
 // rm(path, recursive, force), stat(path, follow), rename(from, to), chmod(path, mode),
-// symlink(target, path), readlink(path).
+// symlink(target, path), readlink(path), sync() (contents and metadata to storage: a durable
+// writeFile).
 //
 // The agent's FsNotify replay of a page create hides the file for a moment. An op on a path that is
 // being replayed (the path, under it or above it; a read only the path itself) first waits for that
@@ -17,7 +18,7 @@
 // made so far, or gave up (replays.js): the SDK sends it before starting a guest process. An op
 // with settle: true (older SDKs) is answered that way too.
 
-const OPS = new Set(["readFile", "readAt", "write", "readdir", "mkdir", "rm", "stat", "rename", "chmod", "symlink", "readlink"]);
+const OPS = new Set(["readFile", "readAt", "write", "readdir", "mkdir", "rm", "stat", "rename", "chmod", "symlink", "readlink", "sync"]);
 const READS = new Set(["readFile", "readAt", "readdir", "stat", "readlink"]);
 /** The agent's temporary name suffix (replays.js). */
 const TMP = ".~wp";
