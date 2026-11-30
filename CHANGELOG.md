@@ -24,6 +24,9 @@ every commit.
   under load or on a fresh origin are retried, for up to about 8 s while a new file's bytes wait
   in memory (otter: Safari 27.2 and iOS 26, 33 npm rounds on fresh origins after the fix, 1
   failure, then none with the longer retries).
+- **Safari: the data disk no longer fails with EIO on a fresh origin**: the data disk's
+  OPFS files get the same retries when Safari refuses a sync access handle, and a discarded chunk
+  WebKit refuses to remove is emptied instead.
 - **A full origin is ENOSPC on `/workspace`, not EIO**: OPFS writes refused with
   `QuotaExceededError` (the origin's quota used up; WebKit gives a cross-origin frame a tenth of the
   top origin's) or that make no progress reach the guest as ENOSPC ("No space left on device") and
