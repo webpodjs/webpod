@@ -42,6 +42,9 @@ Behind a TLS-intercepting proxy, put the proxy's root CA (one PEM certificate pe
 a directory and pass it with `EXTRA_CA_DIR=/path/to/dir`. It is only trusted inside the build
 containers.
 
+`EXTRA_LDFLAGS` is added to the engine's link, e.g. `EXTRA_LDFLAGS=--profiling-funcs` keeps function names
+for CPU profiles; the code is unchanged.
+
 Steps:
 
 1. `cargo build -p webpod-agent --target x86_64-unknown-linux-musl` (static).
