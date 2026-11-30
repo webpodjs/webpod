@@ -4,7 +4,13 @@ All packages, the engine and the built-in images share one version (`docs/releas
 release's notes on GitHub are its section here (`scripts/release/changelog.mjs`); `git log` has
 every commit.
 
-## Unreleased
+## v0.1.2 (2026-11-30)
+
+A fix release: tools that need Wasm SIMD in the guest run (vite 8, vitest 5, today's
+create-vite template), Ctrl-C stops commands in a terminal again, Safari and iOS no longer keep
+memory for every `pod.fetch()`, and a first boot with `/workspace` is about 0.4 s faster. The guest
+CPU model changed (x86-64-v2), so memory snapshots taken with v0.1.1 do not resume; the engine is
+the build the release gate tested (wasm `b973e60f…`) and the images' boot snapshots are made for it.
 
 ### Fixed
 
