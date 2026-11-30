@@ -4,7 +4,13 @@ All packages, the engine and the built-in images share one version (`docs/releas
 release's notes on GitHub are its section here (`scripts/release/changelog.mjs`); `git log` has
 every commit.
 
-## Unreleased
+## v0.1.1 (2026-11-30)
+
+A fix release: long `npm install`s finish (the engine no longer recompiles code over and over),
+iOS 26 networking no longer slows down, page writes are durable, `/workspace` changes reach the
+guest reliably and are shared across tabs; previews can run on an origin of their own (optional).
+The engine is the build the release gate tested (wasm `c3a42e20…`); the images' boot snapshots
+are made for it.
 
 ### Fixed
 
