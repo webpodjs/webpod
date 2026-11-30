@@ -169,6 +169,26 @@ Pods of one page with the same `network.lan` reach each other by host name over 
 allow: ["db:5432"] }` limits what a pod may open, e.g. an agent's pod that may only reach one
 service. Nothing leaves the page for this traffic.
 
+## Previews and isolation
+
+Previews (`pod.net.expose`, `<PodPreview>`) are served by the preview service worker under the
+app's own origin (`<scope>__webpod/<podId>/<port>/`), in an iframe without `sandbox`. Whatever the
+guest serves there, HTML and scripts included, runs as the app:
+
+- it can reach the app through `window.parent`: its DOM, its pods (`pod.exec`, files) and the
+  `getToken` callbacks of relays and CORS proxies;
+- it can read and write the origin's cookies, localStorage, IndexedDB and OPFS: pod disks,
+  workspaces, and each pod's interception CA (certificate and private key, `webpod-net/*.ca.pem`);
+- it can register as the owner of another pod's previews in the service worker.
+
+So a preview is as trusted as the app itself. Running untrusted code in a pod is fine (it stays in
+the guest, and `pod.fetch` or `pod.exec` only hand bytes to the page), but showing what it serves
+in a preview is not, on an origin that holds anything sensitive. Until previews get an origin of
+their own, an app that previews untrusted code (an agent's web server, a user's project) should run
+on a dedicated origin (its own host name, not a path of another site) with no other data,
+sessions or credentials, and issue relay and CORS proxy tokens with narrow `allow` lists and
+short lifetimes.
+
 ## Storage
 
 Pods keep their data disk and caches in the origin's OPFS (IndexedDB where OPFS does not work).

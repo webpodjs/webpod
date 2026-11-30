@@ -85,6 +85,8 @@ rewritten; requests ask the guest for identity encoding (synthetic responses are
 `Set-Cookie` cannot be set on synthetic responses and is dropped; responses carry
 `Cross-Origin-Embedder-Policy` (`?coep=require-corp|credentialless|none`) so they load inside
 isolated pages. When the page that owns the pod is gone, previews answer 503 `Pod not running`.
+Previews run on the app's origin, with the app's privileges: do not preview untrusted code on an
+origin that holds anything sensitive (`docs/deploy.md`, "Previews and isolation").
 Only one service worker can control a scope: with `coi-sw`, register
 `coi-serviceworker.js?preview` instead of two workers, e.g.
 `navigator.serviceWorker.register("/coi-serviceworker.js?preview&coep=require-corp")`.

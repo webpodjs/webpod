@@ -56,6 +56,13 @@ the Safari real-device run --> pending. Details:.
 
 ### Known issues
 
+- **Previews run on the app's origin.** `pod.net.expose` URLs and `<PodPreview>` are served by the
+  preview service worker under the app's own origin, in an iframe without `sandbox`. A page the
+  guest serves therefore runs with the app's privileges: it can script the app through
+  `window.parent`, use its pods and tokens, and read or write its cookies, localStorage, IndexedDB
+  and OPFS (which holds each pod's interception CA key). Do not preview untrusted code on an origin
+  that holds anything sensitive; until previews get an origin of their own, deploy apps that preview
+  untrusted code on a dedicated origin (`docs/deploy.md`, "Previews and isolation").
 - **Long-running pods recompile code.** When the JIT cache is full, the engine evicts half of it
   and evicted code is compiled again when it next runs, so long varied workloads slow down over
   time. v0.1.0's engine compiles less eagerly (`jitThreshold` 4000 instead of 1500): busybox

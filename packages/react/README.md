@@ -23,7 +23,7 @@ export function App() {
 | `<PodProvider boot preview? fallback? error?>` | Boots the pod once per mount (`boot()`, e.g. `bootPod` from `virtual:webpod` or `Pod.boot(...)`), disposes of it on unmount. `preview`: `pod.net.expose` options for `PodPreview`. |
 | `usePod()` | `{ pod, status: "booting" \| "ready" \| "error", error }` |
 | `<PodTerminal command? args? cwd? env? options? onExit?>` | `command` (default `sh`) on a PTY, in xterm.js, resized with its container (FitAddon). Import `@xterm/xterm/css/xterm.css` once. |
-| `<PodPreview port path? waitForPort? timeout? options? fallback? reloadKey? onReady?>` | Waits until the guest port accepts connections, then shows it in an iframe through `pod.net.expose` and the preview service worker. |
+| `<PodPreview port path? waitForPort? timeout? options? fallback? reloadKey? onReady?>` | Waits until the guest port accepts connections, then shows it in an iframe through `pod.net.expose` and the preview service worker. The page in the iframe runs on the app's origin with the app's privileges: do not use it for untrusted code on an origin that holds anything sensitive (`docs/deploy.md`, "Previews and isolation"). |
 | `<PodFileTree root onSelect? selected? filter?>` | Lazily loaded directory tree, kept current with `pod.fs.watch`. |
 | `useProcess(command, args?, options?, deps?)` | Runs a command while mounted: `{ output, running, exit, error, kill }`. |
 | `waitForPort(pod, port, { timeout?, interval?, signal? })` | Resolves once the guest port accepts TCP connections. |
