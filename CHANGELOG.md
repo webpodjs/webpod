@@ -4,11 +4,11 @@ All packages, the engine and the built-in images share one version (`docs/releas
 release's notes on GitHub are its section here (`scripts/release/changelog.mjs`); `git log` has
 every commit.
 
-## v0.1.0 (unreleased)
+## v0.1.0 (2026-11-30)
 
 The first release: Linux pods in a browser tab, from the npm packages, a GPL engine distributed
-separately and prebuilt images. Release candidate: `develop` 0428c79 with the engine whose
-`engine-worker.js` defaults `jitThreshold` to 4000.
+separately and prebuilt images. The engine is the build the release gate tested (wasm `7855faea…`),
+with `engine-worker.js` defaulting `jitThreshold` to 4000.
 
 ### What is in it
 
