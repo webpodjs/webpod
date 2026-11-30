@@ -30,6 +30,15 @@ every commit.
   14 min (about 50,000 requests): 285 to 324 MB (was +23 to 35 MB a minute); Linux WebKit: 2 of
   1272 (was all of them).
 
+### Known issues
+
+- **The engine's JIT options from the SDK have no effect** (since v0.1.0; lotus): `Pod.boot()`
+  prepares the engine ahead, and the engine reads `jitThreshold`, `jitMaxModules` and `tbRegions`
+  when its runtime starts, before the boot message sets them. Engines therefore run with their
+  built-in values (a TB is compiled after 1500 runs, up to 15000 modules, 16 TBs per region), not
+  the 4000 (and 5000 modules in Firefox) that v0.1.0's notes and the engine's README give; every
+  published measurement was taken that way. A later release applies them.
+
 ## v0.1.1 (2026-11-30)
 
 A fix release: long `npm install`s finish (the engine no longer recompiles code over and over),
