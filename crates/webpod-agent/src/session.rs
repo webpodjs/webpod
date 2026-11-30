@@ -364,6 +364,8 @@ struct Started {
 fn start(req: &SpawnRequest) -> io::Result<Started> {
     let mut cmd = Command::new(&req.command);
     cmd.args(&req.args);
+    // SAFETY: the hook only makes async-signal-safe syscalls.
+    unsafe { cmd.pre_exec(sys::default_signals) };
     let image = image::config().as_ref();
     if let Some(image) = image {
         cmd.env_clear().envs(image::base_env(image));
