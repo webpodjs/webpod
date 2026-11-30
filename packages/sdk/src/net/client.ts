@@ -47,85 +47,96 @@ export async function fetchOverPort(sink: NetPortSink, input: RequestInfo | URL,
 
 /** Builds a streaming Response from replies on `port`. */
 export function responseFromPort(port: MessagePort, method: string, signal?: AbortSignal, mapHeaders?: (headers: Headers) => void): Promise<Response> {
-  return new Promise((resolve, reject) => {
-    let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
-    let settled = false;
-    let done = false;
-    let unacked = 0;
-    const finish = () => {
-      done = true;
-      port.onmessage = null;
-      port.close();
-    };
-    // Credit-based backpressure: acknowledge bytes once the consumer has room for more.
-    const ack = () => {
-      if (unacked > 0 && !done) {
-        send(port, { t: "ack", bytes: unacked });
-        unacked = 0;
-      }
-    };
-    signal?.addEventListener("abort", () => {
-      send(port, { t: "cancel" });
-      finish();
-      if (!settled) reject(new WebPodError("ABORTED", "request aborted"));
-      else controller?.error(new WebPodError("ABORTED", "request aborted"));
-    });
-    port.onmessage = (event: MessageEvent<InboundReply>) => {
-      const m = event.data;
-      switch (m.t) {
-        case "head": {
-          const headers = new Headers();
-          for (const [name, value] of m.headers) {
-            if (SKIP_RESPONSE_HEADERS.has(name.toLowerCase())) continue;
-            try {
-              headers.append(name, value);
-            } catch {
-              // invalid header value from the guest: drop it
-            }
-          }
-          mapHeaders?.(headers);
-          const nullBody = method === "HEAD" || NULL_BODY.has(m.status);
-          const body = nullBody
-            ? null
-            : new ReadableStream<Uint8Array>(
-                {
-                  start(c) {
-                    controller = c;
-                  },
-                  pull() {
-                    ack();
-                  },
-                  cancel() {
-                    send(port, { t: "cancel" });
-                    finish();
-                  },
-                },
-                { highWaterMark: HTTP_INITIAL_CREDIT, size: (chunk) => chunk.byteLength },
-              );
-          settled = true;
-          resolve(new Response(body, { status: m.status, statusText: m.statusText, headers }));
-          break;
-        }
-        case "data": {
-          const bytes = toBytes(m.chunk);
-          controller?.enqueue(bytes);
-          unacked += bytes.byteLength;
-          if ((controller?.desiredSize ?? 0) > 0) ack();
-          break;
-        }
-        case "end":
-          controller?.close();
-          finish();
-          break;
-        case "error":
-          finish();
-          if (!settled) reject(new WebPodError("ECONNREFUSED", m.message));
-          else controller?.error(new WebPodError("ECONNRESET", m.message));
-          break;
-      }
-    };
-    port.start();
+  // WebKit keeps a Response's body stream alive from native code, and the stream's callbacks
+  // share this scope: nothing reachable from here may lead back to the Response, or the cycle is
+  // never collected (every pod.fetch() kept about 10 KB until the page closed). So the
+  // promise's resolvers are dropped once used, and the abort listener when the exchange ends.
+  let settle: { resolve: (response: Response) => void; reject: (error: Error) => void } | null = null;
+  const result = new Promise<Response>((resolve, reject) => {
+    settle = { resolve, reject };
   });
+  let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
+  let done = false;
+  let unacked = 0;
+  const fail = (error: WebPodError) => {
+    if (settle) settle.reject(error);
+    else controller?.error(error);
+    settle = null;
+  };
+  const onAbort = () => {
+    send(port, { t: "cancel" });
+    finish();
+    fail(new WebPodError("ABORTED", "request aborted"));
+  };
+  const finish = () => {
+    done = true;
+    port.onmessage = null;
+    port.close();
+    signal?.removeEventListener("abort", onAbort);
+  };
+  // Credit-based backpressure: acknowledge bytes once the consumer has room for more.
+  const ack = () => {
+    if (unacked > 0 && !done) {
+      send(port, { t: "ack", bytes: unacked });
+      unacked = 0;
+    }
+  };
+  signal?.addEventListener("abort", onAbort);
+  port.onmessage = (event: MessageEvent<InboundReply>) => {
+    const m = event.data;
+    switch (m.t) {
+      case "head": {
+        const headers = new Headers();
+        for (const [name, value] of m.headers) {
+          if (SKIP_RESPONSE_HEADERS.has(name.toLowerCase())) continue;
+          try {
+            headers.append(name, value);
+          } catch {
+            // invalid header value from the guest: drop it
+          }
+        }
+        mapHeaders?.(headers);
+        const nullBody = method === "HEAD" || NULL_BODY.has(m.status);
+        const body = nullBody
+          ? null
+          : new ReadableStream<Uint8Array>(
+              {
+                start(c) {
+                  controller = c;
+                },
+                pull() {
+                  ack();
+                },
+                cancel() {
+                  send(port, { t: "cancel" });
+                  finish();
+                },
+              },
+              { highWaterMark: HTTP_INITIAL_CREDIT, size: (chunk) => chunk.byteLength },
+            );
+        settle?.resolve(new Response(body, { status: m.status, statusText: m.statusText, headers }));
+        settle = null;
+        break;
+      }
+      case "data": {
+        const bytes = toBytes(m.chunk);
+        controller?.enqueue(bytes);
+        unacked += bytes.byteLength;
+        if ((controller?.desiredSize ?? 0) > 0) ack();
+        break;
+      }
+      case "end":
+        controller?.close();
+        finish();
+        break;
+      case "error":
+        finish();
+        fail(new WebPodError(settle ? "ECONNREFUSED" : "ECONNRESET", m.message));
+        break;
+    }
+  };
+  port.start();
+  return result;
 }
 
 /** A TCP connection to a guest port. */

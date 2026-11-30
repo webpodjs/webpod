@@ -310,92 +310,97 @@
     local.postMessage({ t: "end" });
     owner.postMessage({ type: "webpod-open-port", podId }, [ch.port2]);
 
-    return new Promise<Response>((resolve) => {
-      let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
-      let settled = false;
-      let open = true;
-      let unacked = 0;
-      // Credit-based backpressure (InboundBridge): acknowledge bytes as the page consumes them.
-      const ack = () => {
-        if (unacked > 0 && open) {
-          local.postMessage({ t: "ack", bytes: unacked });
-          unacked = 0;
-        }
-      };
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        local.postMessage({ t: "cancel" });
-        local.close();
-        resolve(page(504, "Guest did not answer", `No response from port ${port} within ${HEAD_TIMEOUT_MS / 1000} s.`));
-      }, HEAD_TIMEOUT_MS);
-      const finish = () => {
-        open = false;
-        local.onmessage = null;
-        local.close();
-      };
-      local.onmessage = (e: MessageEvent<Reply>) => {
-        const m = e.data;
-        if (m.t === "head") {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          const h = new Headers();
-          for (const [name, value] of m.headers) {
-            const n = name.toLowerCase();
-            if (SKIP_RESP.has(n)) continue;
-            try {
-              h.append(name, n === "location" ? rewriteLocation(value, base, port) : value);
-            } catch {
-              // invalid value from the guest
-            }
-          }
-          if (coep !== "none") h.set("cross-origin-embedder-policy", coep);
-          if (!h.has("cross-origin-resource-policy")) h.set("cross-origin-resource-policy", corp);
-          const nullBody = request.method === "HEAD" || NULL_BODY.has(m.status);
-          let stream: ReadableStream<Uint8Array> | null = nullBody
-            ? null
-            : new ReadableStream<Uint8Array>(
-                {
-                  start(c) {
-                    controller = c;
-                  },
-                  pull() {
-                    ack();
-                  },
-                  cancel() {
-                    local.postMessage({ t: "cancel" });
-                    finish();
-                  },
-                },
-                { highWaterMark: CREDIT, size: (chunk) => chunk.byteLength },
-              );
-          const isDocument = request.mode === "navigate" || request.destination === "document" || request.destination === "iframe";
-          if (stream && isDocument && /^text\/html/i.test(h.get("content-type") ?? "")) {
-            stream = stream.pipeThrough(injectShim(podId, port, base));
-            h.delete("content-length");
-          }
-          resolve(new Response(stream, { status: m.status, statusText: m.statusText, headers: h }));
-        } else if (m.t === "data") {
-          const bytes = m.chunk instanceof Uint8Array ? m.chunk : new Uint8Array(m.chunk);
-          controller?.enqueue(bytes);
-          unacked += bytes.byteLength;
-          if ((controller?.desiredSize ?? 0) > 0) ack();
-        } else if (m.t === "end") {
-          controller?.close();
-          finish();
-        } else if (m.t === "error") {
-          finish();
-          if (!settled) {
-            settled = true;
-            clearTimeout(timer);
-            resolve(page(502, "Guest service unavailable", m.message));
-          } else {
-            controller?.error(new Error(m.message));
-          }
-        }
-      };
-      local.start();
+    // WebKit keeps a Response's body stream alive from native code, and the stream's callbacks
+    // share this scope: nothing reachable from here may lead back to the Response, or the cycle is
+    // never collected. So the promise's resolver is dropped once used.
+    let settle: ((response: Response) => void) | null = null;
+    const result = new Promise<Response>((resolve) => {
+      settle = resolve;
     });
+    let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
+    let open = true;
+    let unacked = 0;
+    // Credit-based backpressure (InboundBridge): acknowledge bytes as the page consumes them.
+    const ack = () => {
+      if (unacked > 0 && open) {
+        local.postMessage({ t: "ack", bytes: unacked });
+        unacked = 0;
+      }
+    };
+    const timer = setTimeout(() => {
+      if (!settle) return;
+      local.postMessage({ t: "cancel" });
+      local.close();
+      settle(page(504, "Guest did not answer", `No response from port ${port} within ${HEAD_TIMEOUT_MS / 1000} s.`));
+      settle = null;
+    }, HEAD_TIMEOUT_MS);
+    const finish = () => {
+      open = false;
+      local.onmessage = null;
+      local.close();
+    };
+    local.onmessage = (e: MessageEvent<Reply>) => {
+      const m = e.data;
+      if (m.t === "head") {
+        if (!settle) return;
+        clearTimeout(timer);
+        const h = new Headers();
+        for (const [name, value] of m.headers) {
+          const n = name.toLowerCase();
+          if (SKIP_RESP.has(n)) continue;
+          try {
+            h.append(name, n === "location" ? rewriteLocation(value, base, port) : value);
+          } catch {
+            // invalid value from the guest
+          }
+        }
+        if (coep !== "none") h.set("cross-origin-embedder-policy", coep);
+        if (!h.has("cross-origin-resource-policy")) h.set("cross-origin-resource-policy", corp);
+        const nullBody = request.method === "HEAD" || NULL_BODY.has(m.status);
+        let stream: ReadableStream<Uint8Array> | null = nullBody
+          ? null
+          : new ReadableStream<Uint8Array>(
+              {
+                start(c) {
+                  controller = c;
+                },
+                pull() {
+                  ack();
+                },
+                cancel() {
+                  local.postMessage({ t: "cancel" });
+                  finish();
+                },
+              },
+              { highWaterMark: CREDIT, size: (chunk) => chunk.byteLength },
+            );
+        const isDocument = request.mode === "navigate" || request.destination === "document" || request.destination === "iframe";
+        if (stream && isDocument && /^text\/html/i.test(h.get("content-type") ?? "")) {
+          stream = stream.pipeThrough(injectShim(podId, port, base));
+          h.delete("content-length");
+        }
+        settle(new Response(stream, { status: m.status, statusText: m.statusText, headers: h }));
+        settle = null;
+      } else if (m.t === "data") {
+        const bytes = m.chunk instanceof Uint8Array ? m.chunk : new Uint8Array(m.chunk);
+        controller?.enqueue(bytes);
+        unacked += bytes.byteLength;
+        if ((controller?.desiredSize ?? 0) > 0) ack();
+      } else if (m.t === "end") {
+        controller?.close();
+        finish();
+      } else if (m.t === "error") {
+        finish();
+        if (settle) {
+          clearTimeout(timer);
+          settle(page(502, "Guest service unavailable", m.message));
+          settle = null;
+        } else {
+          controller?.error(new Error(m.message));
+        }
+      }
+    };
+    local.start();
+    return result;
   }
 })();
