@@ -23,7 +23,9 @@ await sandbox.readFile(r.dir + "/output.json");
   tokens). Until previews get an origin of their own, deploy such an app on a dedicated origin
   that holds no other data or sessions (`docs/deploy.md`, "Previews and isolation").
 - **Limits**: each run gets its own directory under `/sandbox`, is killed with SIGKILL after
-  `timeoutMs`, and its output is capped at 1 MiB per stream.
+  `timeoutMs`, and its output is capped at 1 MiB per stream. Leave room for emulation: node
+  itself takes about 8 s to start and its first `fetch()` about 20 s more (Chromium), so the
+  page's default timeout is 60 s.
 
 ```js
 const sandbox = await createSandbox({ tcp: ["github.com:22"], relay: { url: "wss://relay.example/v1/connect", getToken } });

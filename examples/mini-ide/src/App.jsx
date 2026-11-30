@@ -36,6 +36,8 @@ function Editor({ path }) {
   }, [pod, path]);
   const save = useCallback(async () => {
     await pod.fs.writeFile(path, text);
+    // The guest flushes writes to the data disk every few seconds; sync so a reload keeps them.
+    await pod.exec("sync", []);
     setSaved(true);
   }, [pod, path, text]);
   if (!path) return <div className="empty">Select a file</div>;

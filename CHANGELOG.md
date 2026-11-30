@@ -1,8 +1,8 @@
 # Changelog
 
-All packages, the engine and the built-in images share one version (`docs/release.md`). The GitHub
-release notes list every `feat` / `fix` / `perf` commit (`scripts/release/changelog.mjs`); this
-file summarizes what matters to users.
+All packages, the engine and the built-in images share one version (`docs/release.md`). A
+release's notes on GitHub are its section here (`scripts/release/changelog.mjs`); `git log` has
+every commit.
 
 ## v0.1.0 (unreleased)
 
@@ -80,6 +80,12 @@ the Safari real-device run --> pending. Details:.
   flat, and iOS 18.6 is flat. Not yet understood.
 - **Not yet verified on real devices**: DNS with fake IPs and HTTPS interception (the pod CA) were
   tested in desktop browsers only; iOS was tested in the Simulator.
+- **Guest programs start slowly** under emulation (Chromium, Linux, 4 vCPUs): `node -e` takes
+  about 8 to 9 s, and the first `fetch()` in a node process about 20 s more (later ones on the
+  same connection 1 to 2 s); plan timeouts for that.
+- **Writes reach the data disk when the guest flushes them**, every few seconds (ext4). A file
+  written with `pod.fs.writeFile` (or in the guest) just before the page reloads or closes can be
+  lost; run `sync` in the pod (`pod.exec("sync", [])`) after writes that must survive.
 - **Safari and WebKit run the guest much slower** than Chromium and Firefox, and Safari freezes a
   background tab's JavaScript after about 7 s: the pod pauses until the tab is visible again.
 - **Boot snapshots are bound to one engine build** and to bootPod's default configuration (1 GiB,
