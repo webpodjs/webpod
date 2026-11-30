@@ -320,7 +320,8 @@ function onAttach(m) {
     if (!workspace) throw new Error("attach webpod-ws: workspace disabled in init");
     pumps.push(pump(id, m.memory, m.fromEngine, m.toEngine, async (batch) => {
       guestMounted = true;
-      const replies = await Promise.all(batch.map((msg) => workspace.p9(msg)));
+      // p9Fast answers most requests synchronously; the others (OPFS calls that wait) as promises.
+      const replies = await Promise.all(batch.map((msg) => workspace.p9Fast(msg)));
       if (replays.busy) flushEvents(); // a replay may just have finished
       return replies;
     }));

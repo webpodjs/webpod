@@ -13,8 +13,11 @@ const PATH_MAX: usize = 4095;
 const XATTR_VALUE_MAX: usize = 64 * 1024;
 const SYMLOOP_MAX: usize = 40;
 /// Files up to this size keep their contents inline in the metadata log, saving an OPFS file
-/// per small file (creating and opening one costs 3-11 ms in browsers).
-const INLINE_MAX: u64 = 4096;
+/// per small file (creating, opening and closing one costs about 1 ms in Chromium, 3-11 ms in
+/// other browsers). 16 KiB keeps two thirds of npm's extracted files (vite + react: 3.8k files,
+/// 1k of them past 4 KiB, 129 past 64 KiB) inline; a dirty inline file is logged whole at each
+/// sync, so the limit also bounds what an fsync of a small file writes.
+pub(crate) const INLINE_MAX: u64 = 16 << 10;
 /// Total inline bytes kept in memory; beyond it, files go to the content store.
 const INLINE_BUDGET: u64 = 64 << 20;
 
@@ -464,10 +467,14 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         n.name = name.to_vec();
         n.target = target.to_vec();
         n.attr.size = target.len() as u64;
-        if kind == Kind::File && self.inline_bytes < INLINE_BUDGET {
+        let inline = kind == Kind::File && self.inline_bytes < INLINE_BUDGET;
+        if inline {
             n.inline = Some(Vec::new());
         }
         self.nodes.insert(ino, n);
+        if kind == Kind::File && !inline {
+            self.content.create(ino).await?;
+        }
         let d = self.node_mut(dir)?;
         d.entries.insert(name.to_vec(), ino);
         d.attr.mtime = now;
@@ -863,6 +870,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
     async fn spill(&mut self, ino: Ino) -> R<()> {
         let data = self.node_mut(ino)?.inline.take().unwrap_or_default();
         self.inline_bytes -= data.len() as u64;
+        self.content.create(ino).await?;
         if !data.is_empty() {
             self.content.write(ino, 0, &data).await?;
         }

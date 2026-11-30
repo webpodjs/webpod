@@ -381,9 +381,9 @@ fn unlinked_open_file_stays_readable() {
 #[test]
 fn session_survives_a_memory_snapshot() {
     let mut c = Client::new();
-    let big: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+    let big: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
     c.create(0, 1, b"big", &big); // open, contents outside the metadata
-    let gone: Vec<u8> = vec![7; 9000];
+    let gone: Vec<u8> = vec![7; 36_000];
     c.create(0, 2, b"gone", &gone);
     c.call(TUNLINKAT, &body![u32b(0), s(b"gone"), u32b(0)])
         .ok(TUNLINKAT); // unlinked while open
@@ -438,8 +438,8 @@ fn session_survives_a_memory_snapshot() {
     .unwrap();
     let mut r = Client { srv, ws, tag: 100 };
     assert_eq!(r.srv.msize(), 65536);
-    assert_eq!(r.read(1, 0, 20_000), big);
-    assert_eq!(r.read(2, 0, 20_000), gone, "unlinked but open: still there");
+    assert_eq!(r.read(1, 0, 50_000), big);
+    assert_eq!(r.read(2, 0, 50_000), gone, "unlinked but open: still there");
     assert!(ino(&r, b"gone").is_err());
     let rest = r.readdir_from(3, offset, 8192);
     assert_eq!(
@@ -454,7 +454,7 @@ fn session_survives_a_memory_snapshot() {
     let big_ino = ino(&r, b"big").unwrap();
     assert_eq!(r.ws.getxattr(big_ino, b"user.color").unwrap(), b"blue");
     r.call(TLOPEN, &body![u32b(5), u32b(0)]).ok(TLOPEN);
-    assert_eq!(r.read(5, 9990, 100), &big[9990..]);
+    assert_eq!(r.read(5, 39_990, 100), &big[39_990..]);
     let objects = r.ws.content_mut().objects.len();
     r.clunk(2);
     assert_eq!(

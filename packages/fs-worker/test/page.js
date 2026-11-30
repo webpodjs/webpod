@@ -267,6 +267,49 @@ async function run() {
   check("writes do not wait; settle does, and not forever", createMs < 500 && modifyMs < 500 && unreplayedMs > 1500 && unreplayedMs < 4000,
     { createMs, modifyMs, unreplayedMs });
 
+  // Files past the inline limit get their OPFS object in the background, their bytes held in
+  // memory meanwhile: reading them, removing them and stopping right after the writes must not
+  // notice (the restart below checks what persisted).
+  const bigc = new MessageChannel();
+  wk.w.postMessage({ type: "fs-port", port: bigc.port2 }, [bigc.port2]);
+  const bfs = createWorkspaceFs(bigc.port1, { onPageChanges: () => {} });
+  const pattern = (n, seed) => Uint8Array.from({ length: n }, (_, i) => (i * 31 + seed) & 255);
+  const sameBytes = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+  await bfs.mkdir("/workspace/big");
+  await bfs.writeFile("/workspace/big/a.bin", pattern(300000, 1));
+  check("a large file reads back before its object exists", sameBytes(await bfs.readFile("/workspace/big/a.bin"), pattern(300000, 1)));
+  await bfs.writeFile("/workspace/big/gone.bin", pattern(200000, 2));
+  await bfs.rm("/workspace/big/gone.bin");
+  await Promise.all(Array.from({ length: 40 }, (_, i) => bfs.writeFile(`/workspace/big/m${i}.bin`, pattern(20000 + i, i))));
+  await bfs.rename("/workspace/big/m0.bin", "/workspace/big/renamed.bin");
+  check("large files written in parallel read back", sameBytes(await bfs.readFile("/workspace/big/m39.bin"), pattern(20039, 39)) &&
+    sameBytes(await bfs.readFile("/workspace/big/renamed.bin"), pattern(20000, 0)));
+  bfs.close();
+
+  // Unlinking files whose OPFS object has an open sync access handle (in the handle pool after a
+  // clunk; held by a fid that stays open) must not fail: WebKit refuses removeEntry on a file with
+  // an open handle, and an object left behind is collected on the next open.
+  const chunk = pattern(40000, 9);
+  rep = await p9x([
+    p9(110, 960, u32(0), u32(950), u16(0)),
+    p9(14, 961, u32(950), "ul-pool.bin", u32(0o102), u32(0o644), u32(1000)),
+    p9(118, 962, u32(950), u64(0), u32(chunk.length), chunk),
+    p9(120, 963, u32(950)),
+    p9(110, 964, u32(0), u32(951), u16(0)),
+    p9(14, 965, u32(951), "ul-open.bin", u32(0o102), u32(0o644), u32(1000)),
+    p9(118, 966, u32(951), u64(0), u32(chunk.length), chunk),
+  ]);
+  await new Promise((res) => setTimeout(res, 300)); // their objects exist by now
+  rep = rep.concat(await p9x([
+    p9(76, 967, u32(0), "ul-pool.bin", u32(0)),
+    p9(76, 968, u32(0), "ul-open.bin", u32(0)),
+    p9(116, 969, u32(951), u64(39990), u32(100)),
+    p9(120, 970, u32(951)),
+  ]));
+  const tail = rep[9];
+  check("unlink of files whose OPFS handle is open succeeds", rep.length === 11 && rep.every((m) => m[4] !== 7) &&
+    sameBytes(tail.subarray(11, 11 + new DataView(tail.buffer, tail.byteOffset).getUint32(7, true)), chunk.subarray(39990)), rep.map((m) => m[4]));
+
   // Stop, restart: everything persists.
   await wk.request({ type: "stop" }, (m) => m.type === "stopped");
   wk.w.terminate();
@@ -279,7 +322,11 @@ async function run() {
   const fs2 = createWorkspaceFs(ch.port1);
   if (wsPersistent) {
     check("workspace persists", (await fs2.readFile("/workspace/src/p.txt", "utf8")) === "from page" &&
-      (await fs2.readdir("/workspace")).map((e) => e.name).sort().join() === "g.txt,later.txt,src");
+      (await fs2.readdir("/workspace")).map((e) => e.name).sort().join() === "big,g.txt,later.txt,src");
+    const names = (await fs2.readdir("/workspace/big")).map((e) => e.name);
+    check("large files written just before the stop persist", sameBytes(await fs2.readFile("/workspace/big/a.bin"), pattern(300000, 1)) &&
+      sameBytes(await fs2.readFile("/workspace/big/m17.bin"), pattern(20017, 17)) && sameBytes(await fs2.readFile("/workspace/big/renamed.bin"), pattern(20000, 0)) &&
+      names.length === 41 && !names.includes("gone.bin") && !names.includes("m0.bin"), names);
   }
   const stats2 = await wk.request({ type: "stats" }, (m) => m.type === "stats");
   c = (await exchange(r.dev(0), [blk(8, 0, 8, 4096)])).map(completion);

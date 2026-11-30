@@ -8,10 +8,11 @@
 //! whose changes are recorded as `"page:<id>"` and `"guest:<id>"` (docs/design/workspace-fs.md
 //! §4).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::Future;
 use std::rc::Rc;
+use std::task::{Context, Poll, Waker};
 
 use sha2::Digest;
 
@@ -64,10 +65,11 @@ struct Inner {
 }
 
 /// Releases the ticket when dropped, also on error paths.
-struct Ticket(Function);
+struct Ticket(Function, Rc<Cell<usize>>);
 
 impl Drop for Ticket {
     fn drop(&mut self) {
+        self.1.set(self.1.get() - 1);
         let _ = self.0.call0(&JsValue::NULL);
     }
 }
@@ -360,6 +362,31 @@ impl WorkspaceFs {
                 })
                 .await
         })
+    }
+
+    /// [`WorkspaceFs::p9`] without a promise when it can: the reply itself if the request
+    /// completed synchronously (the workspace was idle and the request needed no OPFS call that
+    /// waits, which is most of them), else a promise of it. Requests stay in arrival order with
+    /// those of `p9` and the path methods.
+    #[wasm_bindgen(js_name = p9Fast)]
+    pub fn p9_fast(&self, msg: Vec<u8>) -> JsValue {
+        let inner = self.inner.clone();
+        let (origin, session) = (self.guest(), self.session());
+        let mut fut = Box::pin(async move {
+            inner
+                .run(origin, &session, |mut ws, mut p9| async move {
+                    let r = p9.handle(&mut ws, &msg).await;
+                    (ws, p9, Ok(r.map_or(JsValue::UNDEFINED, bytes)))
+                })
+                .await
+        });
+        let mut cx = Context::from_waker(Waker::noop());
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(Ok(v)) => v,
+            Poll::Ready(Err(e)) => Promise::reject(&e).into(),
+            // Polled again by the promise's executor, whose waker replaces the no-op one.
+            Poll::Pending => future_to_promise(fut).into(),
+        }
     }
 
     /// Ends the 9P session (guest reboot or disconnect): drops all fids. For another tab's view,
@@ -659,6 +686,10 @@ impl WorkspaceFs {
 #[derive(Default)]
 struct Fifo {
     tail: RefCell<Option<Promise>>,
+    /// Tickets taken and not released: with none, the previous one is released already and a
+    /// new ticket is granted at once (no microtask), which lets [`WorkspaceFs::p9_fast`] answer
+    /// synchronously.
+    held: Rc<Cell<usize>>,
 }
 
 impl Fifo {
@@ -666,10 +697,18 @@ impl Fifo {
         let mut release = None;
         let mine = Promise::new(&mut |res, _| release = Some(res));
         let prev = self.tail.replace(Some(mine));
-        if let Some(prev) = prev {
-            let _ = JsFuture::from(prev).await;
+        let held = self.held.get();
+        self.held.set(held + 1);
+        let t = Ticket(
+            release.expect("executor runs synchronously"),
+            self.held.clone(),
+        );
+        if held > 0 {
+            if let Some(prev) = prev {
+                let _ = JsFuture::from(prev).await;
+            }
         }
-        Ticket(release.expect("executor runs synchronously"))
+        t
     }
 }
 

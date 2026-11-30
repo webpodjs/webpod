@@ -80,7 +80,12 @@ const server = createServer(async (req, res) => {
 }).listen(0, "127.0.0.1");
 await new Promise((r) => server.once("listening", r));
 
-const browser = await pw[browserName].launch();
+// PROFILE=1: a persistent profile. Playwright's default context is ephemeral: Chromium then keeps
+// OPFS in memory (every sync access handle call is an IPC to the browser process) and WebKit has no
+// sync access handles at all (the workspace falls back to memory).
+const browser = process.env.PROFILE
+  ? await pw[browserName].launchPersistentContext(mkdtempSync(join(tmpdir(), `fsw-${browserName}-`)))
+  : await pw[browserName].launch();
 try {
   const page = await browser.newPage();
   page.on("console", (m) => console.error("[page]", m.text()));

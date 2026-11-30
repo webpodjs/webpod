@@ -1,5 +1,6 @@
 use std::cell::Cell;
 
+use super::fs::INLINE_MAX;
 use super::*;
 use crate::testutil::block_on;
 
@@ -504,11 +505,15 @@ fn small_files_stay_inline_and_persist() {
 #[test]
 fn growing_past_the_limit_spills_to_the_content_store() {
     let mut ws = fresh();
-    let f = mkfile(&mut ws, ROOT_INO, "grow", &[1u8; 4000]);
-    block_on(ws.write(f, 4000, &[2u8; 200])).unwrap(); // 4200 bytes: spills
-    assert_eq!(ws.content_mut().objects.get(&f).map(Vec::len), Some(4200));
+    let n = INLINE_MAX as usize - 100;
+    let f = mkfile(&mut ws, ROOT_INO, "grow", &vec![1u8; n]);
+    block_on(ws.write(f, n as u64, &[2u8; 200])).unwrap(); // past the limit: spills
+    assert_eq!(
+        ws.content_mut().objects.get(&f).map(Vec::len),
+        Some(n + 200)
+    );
     let data = read_all(&mut ws, f);
-    assert!(data[..4000].iter().all(|&b| b == 1) && data[4000..].iter().all(|&b| b == 2));
+    assert!(data[..n].iter().all(|&b| b == 1) && data[n..].iter().all(|&b| b == 2));
     block_on(ws.sync()).unwrap();
     let mut ws = reopen(ws, true);
     assert_eq!(read_all(&mut ws, f), data);
@@ -529,7 +534,7 @@ fn crash_between_spill_and_sync_keeps_the_inline_version() {
     let mut ws = fresh();
     let f = mkfile(&mut ws, ROOT_INO, "f", b"small");
     block_on(ws.fsync(f)).unwrap();
-    block_on(ws.write(f, 0, &[7u8; 8192])).unwrap(); // spilled, not synced
+    block_on(ws.write(f, 0, &vec![7u8; 2 * INLINE_MAX as usize])).unwrap(); // spilled, not synced
     assert!(ws.content_mut().objects.contains_key(&f));
     let mut ws = reopen(ws, true);
     assert_eq!(read_all(&mut ws, f), b"small");
