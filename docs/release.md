@@ -25,5 +25,6 @@ bound to the engine of the same release (`docs/design/snapshot.md` §2).
 Locally: `scripts/release/build-assets.sh 0.1.0-rc.0 /tmp/assets && scripts/release/smoke.sh
 /tmp/assets` (needs what the workflow installs: Docker, Rust with the wasm32 and musl targets,
 wasm-bindgen-cli, clang, node 22, erofs-utils, qemu-system-x86 8.2, zstd, Playwright's Chromium).
-`STEPS` and `ENGINE_DIST` rerun single steps. `version.mjs` rewrites the packages' `package.json`:
-do not commit that (the repository stays at `0.0.0`).
+`STEPS` and `ENGINE_DIST` rerun single steps. `version.mjs` rewrites the packages' `package.json`
+and the SDK's `VERSION` constant (`packages/sdk/src/index.ts`): do not commit that (the repository
+stays at `0.0.0`). `index.mjs` and `SHA256SUMS` take only the given version's files from OUT.

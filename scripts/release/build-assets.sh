@@ -20,7 +20,7 @@ images=${IMAGES:-base node python}
 engine=${ENGINE_DIST:-$PWD/engines/qemu-wasm/dist}
 has() { case " $steps " in *" $1 "*) return 0 ;; esac; return 1; }
 pack() { # pack <dir> <tar.zst>: deterministic order and owner; world-readable (served as is)
-  tar --sort=name --owner=0 --group=0 --numeric-owner --mode=u+rw,go+r,go-w -C "$1" -cf - "${3:-.}" | zstd -q -19 -T0 -o "$2" -f
+  tar --sort=name --owner=0 --group=0 --numeric-owner --mode=u+rw,go+rX,go-w -C "$1" -cf - "${3:-.}" | zstd -q -19 -T0 -o "$2" -f
 }
 
 if has engine; then
@@ -66,6 +66,6 @@ if has sums; then
   # release.json: the index (engine build, images, packages); fails when a boot snapshot is not
   # bound to this engine. The layout is flat, as on the GitHub release, so SHA256SUMS checks there too.
   node scripts/release/index.mjs "$out" "$version" > /dev/null
-  (cd "$out" && find . -maxdepth 1 -type f \( -name '*.tar.zst' -o -name '*.tgz' -o -name release.json \) | sed 's|^\./||' | sort | xargs sha256sum > SHA256SUMS)
+  (cd "$out" && find . -maxdepth 1 -type f \( -name "*-$version.tar.zst" -o -name "*-$version.tgz" -o -name release.json \) | sed 's|^\./||' | sort | xargs sha256sum > SHA256SUMS)
   cat "$out/SHA256SUMS"
 fi
