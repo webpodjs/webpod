@@ -4,6 +4,25 @@ All packages, the engine and the built-in images share one version (`docs/releas
 release's notes on GitHub are its section here (`scripts/release/changelog.mjs`); `git log` has
 every commit.
 
+## Unreleased
+
+### Changed
+
+- **`/workspace` is faster for the guest**: the FS Worker creates new
+  files' OPFS objects in the background (their bytes held in memory meanwhile, up to 64 MiB, 32
+  MiB on phones and tablets), keeps files up to 16 KiB inline in its metadata (was 4 KiB) and
+  answers most 9P requests without a promise: 3.7 µs a message instead of 37. `npm install` of
+  154 packages on `/workspace`: 6.40 → 4.78 s with an empty cache, 5.45 → 3.59 s with a
+  warm one (Chromium); Safari 27.2 warm 1.7–2.8 → 1.3 s. Durability is unchanged: `fsync`,
+  `pod.fs.sync()` and durable writes wait for the objects.
+
+### Fixed
+
+- **Safari: removing a file on `/workspace` no longer fails with EIO**: WebKit sometimes
+  refuses to remove a file whose sync access handle was just closed; the removal is now retried
+  in the background (an object still left is collected on the next open), and opens it refuses
+  under load are retried too.
+
 ## v0.1.2 (2026-11-30)
 
 A fix release: tools that need Wasm SIMD in the guest run (vite 8, vitest 5, today's
