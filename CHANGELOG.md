@@ -4,6 +4,16 @@ All packages, the engine and the built-in images share one version (`docs/releas
 release's notes on GitHub are its section here (`scripts/release/changelog.mjs`); `git log` has
 every commit.
 
+## Unreleased
+
+### Security
+
+- **Previews on an origin of their own**: `pod.net.expose(port, { relay })` and the vite plugin's
+  `previewOrigin` run previews on a separate origin, served by the SDK's relay page and that
+  origin's preview service worker, so the guest's pages cannot reach the app's DOM, pods, tokens or
+  storage (v0.1.0's known issue "Previews run on the app's origin"). `docs/deploy.md`, "Previews
+  and isolation", covers hosting it; `examples/mini-ide` uses it.
+
 ## v0.1.0 (unreleased)
 
 The first release: Linux pods in a browser tab, from the npm packages, a GPL engine distributed

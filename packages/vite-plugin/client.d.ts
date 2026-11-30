@@ -14,8 +14,11 @@ declare module "virtual:webpod" {
   };
   /** Images configured in the plugin, by name (`boot`: their boot snapshot, when built). */
   export const images: Record<string, { imageUrl: string; manifestUrl: string; boot?: string }>;
-  /** Options for `pod.net.expose(port, preview)`. */
-  export const preview: { serviceWorker: string; scope: string };
+  /**
+   * Options for `pod.net.expose(port, preview)`: the preview service worker on the app's origin,
+   * or with the plugin's `previewOrigin` the relay of the preview origin.
+   */
+  export const preview: { serviceWorker?: string; scope?: string; relay?: string };
   /** The plugin's `devRelay` under `vite dev` (null otherwise): `network: { relay: devRelay }`. */
   export const devRelay: { url: string; getToken: () => Promise<string> } | null;
 
@@ -50,6 +53,6 @@ declare module "virtual:webpod" {
   }
 
   export function bootPod(options?: BootPodOptions): Promise<Pod>;
-  /** Registers the preview service worker and waits until it is active (bootPod does it). */
+  /** Registers the preview service worker and waits until it is active (bootPod does it; null with `previewOrigin`). */
   export function registerPreview(): Promise<ServiceWorkerRegistration | null>;
 }

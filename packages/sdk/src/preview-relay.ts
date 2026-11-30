@@ -7,8 +7,10 @@
 // Served standalone as dist/preview-relay.js, loaded by dist/preview-relay.html (classic script,
 // no imports). Only app origins listed in webpod-preview.json next to the page may attach:
 // { "hosts": ["https://app.example"] }, served by the preview origin itself (also send
-// Content-Security-Policy: frame-ancestors with the same origins). Query parameters of the page:
-// coep=require-corp|credentialless|none, passed to the preview worker.
+// Content-Security-Policy: frame-ancestors with the same origins). "*" admits any app: for a
+// shared domain of origins per preview (ExposeOptions.relay with {id}), whose names nobody else
+// knows and whose service workers browsers partition by the embedding site. Query parameters of
+// the page: coep=require-corp|credentialless|none, passed to the preview worker.
 (() => {
   type Bridge = { type: "register" | "unregister"; podId: string };
   const here = new URL(location.href);
@@ -57,7 +59,7 @@
     if (event.source !== parent || d?.type !== "webpod-bridge" || !event.ports[0]) return;
     const port = event.ports[0];
     void hosts.then(async (allowed) => {
-      if (!allowed.includes(event.origin)) {
+      if (!allowed.includes(event.origin) && !allowed.includes("*")) {
         port.postMessage({ type: "refused", message: `${event.origin} is not in ${new URL("./webpod-preview.json", here).href}` });
         port.close();
         return;

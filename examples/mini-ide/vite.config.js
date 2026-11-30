@@ -13,6 +13,9 @@ export default defineConfig({
       images: { node: (process.env.WEBPOD_IMAGES ?? repo + "dist/images") + "/node" },
       // Images are large: host them next to the app rather than in every build.
       copy: { images: process.env.WEBPOD_COPY_IMAGES === "1" },
+      // The preview runs the project's own code: on an origin of its own (the next port), apart
+      // from the IDE's storage and pods. A deployed build sets url and hosts (docs/deploy.md).
+      previewOrigin: true,
     }),
   ],
 });

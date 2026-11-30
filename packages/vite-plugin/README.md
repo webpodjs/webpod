@@ -35,6 +35,7 @@ const url = await pod.net.expose(3000, preview);          // iframe.src = url
 | Assets | Served under `<base>webpod/`: `engine/`, `fs-worker/`, `net-worker/`, `images/<name>/`, `sw.js` (the SDK's preview service worker), with Range requests (images load lazily, chunk by chunk), correct MIME types (`application/wasm`) and `Cross-Origin-Resource-Policy`. |
 | Build | `vite build` copies them into `<outDir>/webpod/` (`copy: { images: false }` to host the images elsewhere, `copy: false` for none). |
 | `virtual:webpod` | `urls`, `images`, `preview` (options for `pod.net.expose`) and `bootPod(options)`: FS Worker on the image, net Worker, `Pod.boot` with the engine, all through `@webpod/sdk`'s public API. |
+| Preview origin | With `previewOrigin`, previews run on an origin of their own (below): on the next port under `vite dev` and `vite preview`, in `dist-preview/` for a build. |
 
 `bootPod` options: `image` (name, default the first), `id` (persistent pod id, default `"webpod"`),
 `memory` and `cpus` (default: the boot snapshot's, else `"1GiB"` and 1), `dataSize` (default 2 GiB;
@@ -54,7 +55,7 @@ copy `boot/` without the raw `ram.img` / `data.img` (sparse, only a fallback for
 
 Plugin options: `engine` (required), `images`, `path` (default `"webpod"`), `fsWorker` / `netWorker`
 (build directories; default the installed `@webpod/fs-worker` / `@webpod/net-worker`, `netWorker: false`
-for no guest networking), `isolation`, `copy`, `devRelay` (below).
+for no guest networking), `isolation`, `copy`, `devRelay` and `previewOrigin` (below).
 
 ## Guest networking
 
@@ -81,8 +82,31 @@ const pod = await bootPod({ network: { relay: devRelay } });   // devRelay: { ur
 `devRelay` exists only under `vite dev` (`<base>webpod/relay-token`, HS256, 10 minutes); in a build
 and in `vite preview` it is `null` and your backend issues the tokens.
 
-The preview service worker's scope is `<base>webpod/`, so it never controls the app's own pages;
-previews live at `<base>webpod/__webpod/<pod>/<port>/`.
+## Previews
+
+Without `previewOrigin`, `preview` points `pod.net.expose` at the preview service worker on the
+app's origin (`<base>webpod-sw.js`, scope `<base>`): previews live at
+`<base>__webpod/<pod>/<port>/` and run with the app's privileges, so only preview code you trust.
+
+`previewOrigin` puts them on an origin of their own, where the guest's pages cannot reach the app's
+DOM, storage or tokens (`docs/deploy.md`, "Previews and isolation"); `preview` then holds the
+relay URL (`{ relay }`) and `PodPreview` / `pod.net.expose(port, preview)` need no change:
+
+```js
+webpod({ engine, images, previewOrigin: true })                  // vite dev / vite preview
+webpod({ engine, images, previewOrigin: {                        // vite build
+  url: "https://preview.example-usercontent.com/",               // where dist-preview/ is hosted
+  hosts: ["https://app.example.com"],                            // the app's origins
+} })
+```
+
+- `vite dev` and `vite preview` serve it on the next port of the same host (`port` to choose),
+  for the app on that host and port only: another origin, the same site.
+- `vite build` writes `outDir` (default `dist-preview/`): the SDK's relay page and preview worker,
+  `webpod-preview.json` listing `hosts`, and `_headers` (Netlify, Cloudflare Pages) with
+  `Cross-Origin-Embedder-Policy`, `Cross-Origin-Resource-Policy: cross-origin` and
+  `frame-ancestors`; other hosts need these headers too. Host it on another site than the app, at
+  `url`; without `url`, the build expects it on the port after the app's, as `vite preview` does.
 
 ## Production hosting
 

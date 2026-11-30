@@ -178,9 +178,56 @@ service. Nothing leaves the page for this traffic.
 
 ## Previews and isolation
 
-Previews (`pod.net.expose`, `<PodPreview>`) are served by the preview service worker under the
-app's own origin (`<scope>__webpod/<podId>/<port>/`), in an iframe without `sandbox`. Whatever the
-guest serves there, HTML and scripts included, runs as the app:
+Previews (`pod.net.expose`, `<PodPreview>`) are pages the guest serves, shown in an iframe. Where
+they run decides what they can reach.
+
+**On a preview origin of their own** (`pod.net.expose(port, { relay })`, or the vite plugin's
+`previewOrigin`). The app embeds that origin's relay page in a hidden iframe and hands it a
+`MessagePort`; the relay registers the preview origin's own service worker, which passes preview
+requests back to the app over the port, and the app's net Worker serves them from the pod. Preview
+URLs are `<preview origin>/__webpod/<podId>/<port>/`. The guest's pages run on the preview origin,
+so they cannot reach the app's DOM, pods or tokens, nor its storage (OPFS holds the pod disks and
+each pod's interception CA). The relay only accepts the app origins listed in its
+`webpod-preview.json`, and the app only opens ports of pods it registered with that relay.
+
+A preview origin is a static host serving one directory:
+
+| File | |
+|---|---|
+| `preview-relay.html`, `preview-relay.js`, `preview-serviceworker.js` | from `@webpod/sdk/dist` |
+| `webpod-preview.json` | `{ "hosts": ["https://app.example.com"] }`: the app origins that may use it |
+
+with these headers on every file: `Cross-Origin-Embedder-Policy: require-corp` and
+`Cross-Origin-Resource-Policy: cross-origin` (a cross-origin isolated app embeds it), and
+`Content-Security-Policy: frame-ancestors https://app.example.com` (the same origins). `vite build`
+with `previewOrigin: { url, hosts }` writes that directory (`dist-preview/`, with a `_headers` file
+for Netlify and Cloudflare Pages); the app then uses `relay: "<url>preview-relay.html"`.
+
+- **Use another site**, a host name under another registrable domain (`example-usercontent.com`
+  for `app.example.com`), not a subdomain of the app's: subdomains share cookies set for the parent
+  domain and count as same-site.
+- **An origin per preview**: put `{id}` in the relay URL
+  (`https://{id}.preview.example-usercontent.com/preview-relay.html`) and serve the same files on
+  every subdomain (wildcard DNS and certificate). The SDK replaces `{id}` with a random id per pod
+  and port, kept in the app origin's localStorage (the same preview gets the same origin after a
+  reload). Each preview origin then serves one pod: the app opens ports of that pod only, so one
+  pod's pages cannot reach another pod or its previews. Nobody else knows these names, and
+  browsers partition the frames' service workers by the embedding site, so a domain shared by many
+  apps can admit any of them (`{ "hosts": ["*"] }`, `frame-ancestors *`). With the domain on the
+  Public Suffix List, the previews' cookies stay apart too.
+- **Without `{id}`, one preview origin serves all of the app's pods**, so previews of different
+  pods are same-origin with each other: one pod's page can script another's preview or answer for
+  it in the shared service worker.
+- **Frames only**: browsers partition the service workers of embedded cross-site frames by the
+  top-level site, so preview URLs work in the app's frames, not opened in a tab of their own.
+- **Development**: `vite dev` and `vite preview` with `previewOrigin: true` serve it on the next
+  port of the same host (`http://localhost:5174` for an app on `:5173`). Another origin, so the
+  guest's pages cannot reach the app's DOM or storage, but the same site: cookies are shared across
+  ports.
+
+**On the app's origin** (without `relay`, the default): the preview service worker serves previews
+under the app's own origin (`<scope>__webpod/<podId>/<port>/`), in an iframe without `sandbox`.
+Whatever the guest serves there, HTML and scripts included, runs as the app:
 
 - it can reach the app through `window.parent`: its DOM, its pods (`pod.exec`, files) and the
   `getToken` callbacks of relays and CORS proxies;
@@ -188,13 +235,11 @@ guest serves there, HTML and scripts included, runs as the app:
   workspaces, and each pod's interception CA (certificate and private key, `webpod-net/*.ca.pem`);
 - it can register as the owner of another pod's previews in the service worker.
 
-So a preview is as trusted as the app itself. Running untrusted code in a pod is fine (it stays in
-the guest, and `pod.fetch` or `pod.exec` only hand bytes to the page), but showing what it serves
-in a preview is not, on an origin that holds anything sensitive. Until previews get an origin of
-their own, an app that previews untrusted code (an agent's web server, a user's project) should run
-on a dedicated origin (its own host name, not a path of another site) with no other data,
-sessions or credentials, and issue relay and CORS proxy tokens with narrow `allow` lists and
-short lifetimes.
+So such a preview is as trusted as the app itself. Running untrusted code in a pod is fine (it
+stays in the guest, and `pod.fetch` or `pod.exec` only hand bytes to the page), but showing what it
+serves in a preview on the app's origin is not. An app that previews untrusted code (an agent's web
+server, a user's project) should use a preview origin; whatever previews it shows, issue relay and
+CORS proxy tokens with narrow `allow` lists and short lifetimes.
 
 ## Storage
 

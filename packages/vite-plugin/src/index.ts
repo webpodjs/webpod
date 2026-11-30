@@ -5,12 +5,18 @@
 //   under <base>webpod/ (Range requests, MIME types, CORP) and <base>webpod-sw.js, and copies
 //   them into the build.
 // - `virtual:webpod`: their URLs and bootPod(), built on @webpod/sdk's public API.
+// - `previewOrigin`: previews on an origin of their own (the SDK's preview relay), served next to
+//   the dev and preview servers and written apart from the build.
 import { createHmac } from "node:crypto";
-import { cpSync, existsSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { createServer as createHttpsServer } from "node:https";
+import type { ServerOptions as HttpsOptions } from "node:https";
 import { createRequire } from "node:module";
-import type { IncomingMessage, ServerResponse } from "node:http";
+import type { IncomingMessage, Server, ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
 import { dirname, join, resolve } from "node:path";
-import type { Plugin, ResolvedConfig } from "vite";
+import type { Logger, Plugin, ResolvedConfig } from "vite";
 import { ASSET_HEADERS, inside, sendFile } from "./serve.js";
 
 export { parseRange } from "./serve.js";
@@ -42,6 +48,33 @@ export interface WebpodPluginOptions {
    * null: there your backend issues tokens (docs/relay-protocol.md, "Issuing tokens").
    */
   devRelay?: DevRelayOptions;
+  /**
+   * Previews (`pod.net.expose`, `<PodPreview>`) on an origin of their own, so that the pages a
+   * guest serves cannot reach the app's DOM, storage, OPFS or tokens (docs/deploy.md, "Previews
+   * and isolation"). `vite dev` and `vite preview` serve it on the next port of the same host; a
+   * build writes it to `outDir`, for a static host of its own at `url`. `preview` from
+   * `virtual:webpod` then points `pod.net.expose` at it.
+   */
+  previewOrigin?: boolean | PreviewOriginOptions;
+}
+
+export interface PreviewOriginOptions {
+  /** Its port under `vite dev` and `vite preview`. Default: the app's port + 1. */
+  port?: number;
+  /**
+   * Builds: the URL of the deployed preview origin (the directory of its files), e.g.
+   * `"https://preview.example-usercontent.com/"`, or with `{id}` an origin per preview
+   * (`"https://{id}.preview.example-usercontent.com/"`, wildcard DNS). Default: the app's host on
+   * `port`, as with `vite preview`.
+   */
+  url?: string;
+  /**
+   * Builds: origins of the deployed app, which may use it (`webpod-preview.json`,
+   * `frame-ancestors`); `["*"]` for any, with an origin per preview.
+   */
+  hosts?: string[];
+  /** Builds: where its files go, relative to the root. Default `"dist-preview"`. */
+  outDir?: string;
 }
 
 export interface DevRelayOptions {
@@ -96,6 +129,9 @@ function sdkFile(file: string, appRoot: string): string {
   throw new Error(`@webpod/vite-plugin: cannot find @webpod/sdk/${file}; install @webpod/sdk`);
 }
 
+/** Files of a preview origin, by path: the SDK's relay page and its preview service worker. */
+const PREVIEW_FILES = ["preview-relay.html", "preview-relay.js", "preview-serviceworker.js"];
+
 interface Layout {
   /** Images that have a boot snapshot (`<dir>/boot/boot.json`, `webpod-build snapshot`). */
   bootSnapshots: string[];
@@ -110,6 +146,10 @@ interface Layout {
   net: boolean;
   /** `vite dev` with `devRelay`: the relay URL and token settings. */
   devRelay: (Required<Pick<DevRelayOptions, "url" | "secretEnv">> & DevRelayOptions) | null;
+  /** `vite build`. */
+  build: boolean;
+  /** `previewOrigin`: its options and files (name -> path). */
+  previewOrigin: { options: PreviewOriginOptions; files: Record<string, string> } | null;
 }
 
 function layout(o: WebpodPluginOptions, config: ResolvedConfig): Layout {
@@ -146,7 +186,77 @@ function layout(o: WebpodPluginOptions, config: ResolvedConfig): Layout {
       o.devRelay && config.command === "serve" && !config.isProduction
         ? { url: "ws://127.0.0.1:8790/v1/connect", secretEnv: "WEBPOD_RELAY_SECRET", ...o.devRelay }
         : null,
+    build: config.command === "build",
+    previewOrigin: o.previewOrigin
+      ? {
+          options: o.previewOrigin === true ? {} : o.previewOrigin,
+          files: Object.fromEntries(PREVIEW_FILES.map((f) => [f, sdkFile(f, config.root)])),
+        }
+      : null,
   };
+}
+
+/** Headers of a preview origin's files: embedded by the app (`hosts`), cross-origin isolated or not. */
+function previewHeaders(hosts: string[]): Record<string, string> {
+  return {
+    ...ASSET_HEADERS,
+    "Cross-Origin-Resource-Policy": "cross-origin",
+    "Content-Security-Policy": `frame-ancestors ${hosts.length ? hosts.join(" ") : "'none'"}`,
+  };
+}
+
+/**
+ * Serves the preview origin next to the dev or preview server `app` (once it listens): same host
+ * and address, the next port. The app is the same host name on the app's port.
+ */
+function servePreviewOrigin(l: Layout, app: Server, https: HttpsOptions | undefined, logger: Logger): void {
+  const files = l.previewOrigin!.files;
+  app.once("listening", () => {
+    const addr = app.address() as AddressInfo;
+    const port = l.previewOrigin!.options.port ?? addr.port + 1;
+    const scheme = https ? "https" : "http";
+    const handler = (req: IncomingMessage, res: ServerResponse) => {
+      let path: string;
+      let hostname: string;
+      try {
+        path = new URL(req.url ?? "/", "http://x").pathname;
+        hostname = new URL(`http://${req.headers.host ?? "localhost"}`).hostname;
+      } catch {
+        res.writeHead(400).end();
+        return;
+      }
+      const hosts = [`${scheme}://${hostname}:${addr.port}`];
+      const headers = previewHeaders(hosts);
+      if (path === "/webpod-preview.json") {
+        res.writeHead(200, { ...headers, "Content-Type": "application/json", "Cache-Control": "no-store" }).end(JSON.stringify({ hosts }));
+        return;
+      }
+      const file = files[path.slice(1)];
+      if (file && (req.method === "GET" || req.method === "HEAD") && sendFile(req, res, file, headers)) return;
+      res.writeHead(404, { ...headers, "Content-Type": "text/html" }).end(
+        `<!doctype html><meta charset="utf-8"><title>webpod previews</title><p>This is the webpod preview origin of the app on port ${addr.port}. Previews open from the app.</p>`,
+      );
+    };
+    const server = https ? createHttpsServer(https, handler) : createServer(handler);
+    server.on("error", (e) => logger.error(`[webpod] preview origin on port ${port}: ${e.message}`));
+    server.listen(port, addr.address, () => logger.info(`  webpod previews: ${scheme}://localhost:${port}/`));
+    app.once("close", () => server.close());
+  });
+}
+
+/** A build's preview origin, in `outDir` (default dist-preview), for a static host of its own. */
+function writePreviewOrigin(l: Layout, config: ResolvedConfig): void {
+  const { options, files } = l.previewOrigin!;
+  const out = resolve(config.root, options.outDir ?? "dist-preview");
+  const hosts = options.hosts ?? [];
+  if (!options.url) config.logger.warn(`[webpod] previewOrigin.url is not set: this build expects its preview origin on the port after the app's (vite preview)`);
+  if (!hosts.length) config.logger.warn(`[webpod] previewOrigin.hosts is not set: ${out} lets no app use it; list the app's origins`);
+  mkdirSync(out, { recursive: true });
+  for (const [name, file] of Object.entries(files)) copyFileSync(file, join(out, name));
+  writeFileSync(join(out, "webpod-preview.json"), JSON.stringify({ hosts }, null, 2) + "\n");
+  // Netlify and Cloudflare Pages; other hosts need the same headers configured.
+  const headers = Object.entries(previewHeaders(hosts)).filter(([k]) => k !== "Cross-Origin-Opener-Policy");
+  writeFileSync(join(out, "_headers"), `/*\n${headers.map(([k, v]) => `  ${k}: ${v}\n`).join("")}`);
 }
 
 /** `<base>webpod/relay-token` on the dev server (`devRelay`). */
@@ -182,6 +292,15 @@ function middleware(l: Layout, dev = false) {
   };
 }
 
+/** Expression for the relay URL of `previewOrigin`: `url` in a build, else the app's host on `port`. */
+function previewRelay(l: Layout): string {
+  const { url, port } = l.previewOrigin!.options;
+  // Not new URL(): `{id}` (an origin per preview) is no valid host name.
+  if (url && l.build) return JSON.stringify((url.endsWith("/") ? url : url + "/") + "preview-relay.html");
+  const p = port ?? '((Number(location.port) || (location.protocol === "https:" ? 443 : 80)) + 1)';
+  return `location.protocol + "//" + location.hostname + ":" + ${p} + "/preview-relay.html"`;
+}
+
 /** Source of `virtual:webpod`. */
 function client(l: Layout): string {
   const images = Object.fromEntries(
@@ -210,16 +329,22 @@ export const devRelay = ${
       ? `{ url: ${JSON.stringify(l.devRelay.url)}, getToken: () => fetch(base + "relay-token").then(async (r) => { if (!r.ok) throw new Error(await r.text()); return r.text(); }) }`
       : "null"
   };
-/** Options for pod.net.expose(): the preview service worker served by the plugin, scoped to the app. */
-export const preview = { serviceWorker: urls.serviceWorker, scope: ${JSON.stringify(l.root)} };
+${
+    l.previewOrigin
+      ? `/** Options for pod.net.expose(): previews on the plugin's preview origin (previewOrigin). */
+export const preview = { relay: ${previewRelay(l)} };`
+      : `/** Options for pod.net.expose(): the preview service worker served by the plugin, scoped to the app. */
+export const preview = { serviceWorker: urls.serviceWorker, scope: ${JSON.stringify(l.root)} };`
+  }
 
 /**
  * Registers the preview service worker and waits until it is active. bootPod does it first: a
  * worker activating while the pod's Workers run can stay "activating" in Firefox (clients.claim).
+ * With previewOrigin the app's origin has none: the preview origin registers its own.
  */
 export async function registerPreview() {
   const c = globalThis.navigator?.serviceWorker;
-  if (!c) return null;
+  if (!c || preview.relay) return null;
   const reg = (await c.getRegistration(preview.scope)) ?? (await c.register(urls.serviceWorker, { scope: preview.scope }));
   const w = reg.installing ?? reg.waiting ?? reg.active;
   if (w && w.state !== "activated") {
@@ -290,9 +415,11 @@ export default function webpod(options: WebpodPluginOptions): Plugin {
     },
     configureServer(server) {
       server.middlewares.use(middleware(l, true));
+      if (l.previewOrigin && server.httpServer) servePreviewOrigin(l, server.httpServer as Server, config.server.https, config.logger);
     },
     configurePreviewServer(server) {
       server.middlewares.use(middleware(l));
+      if (l.previewOrigin) servePreviewOrigin(l, server.httpServer as Server, config.preview.https, config.logger);
     },
     resolveId(id) {
       return id === VIRTUAL ? RESOLVED : undefined;
@@ -301,7 +428,9 @@ export default function webpod(options: WebpodPluginOptions): Plugin {
       return id === RESOLVED ? client(l) : undefined;
     },
     writeBundle() {
-      if (config.command !== "build" || config.build.ssr || options.copy === false) return;
+      if (config.command !== "build" || config.build.ssr) return;
+      if (l.previewOrigin) writePreviewOrigin(l, config);
+      if (options.copy === false) return;
       const images = typeof options.copy === "object" ? options.copy.images !== false : true;
       const out = join(resolve(config.root, config.build.outDir), l.prefix.slice(config.base.length));
       for (const [m, dir] of l.mounts) {

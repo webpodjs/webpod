@@ -152,6 +152,65 @@ describe("dev relay", () => {
   });
 });
 
+describe("preview origin", () => {
+  let server;
+  let app;
+  let origin;
+  before(async () => {
+    fixture();
+    server = await createServer({ configFile: false, root: join(dir, "app"), logLevel: "silent", plugins: [plugin({ previewOrigin: true })], server: { host: "127.0.0.1", port: 0 } });
+    await server.listen();
+    app = new URL(server.resolvedUrls.local[0]);
+    origin = `http://127.0.0.1:${Number(app.port) + 1}`;
+    // It listens once the dev server does.
+    for (let i = 0; i < 50; i++) {
+      if (await fetch(origin + "/webpod-preview.json").then(() => true, () => false)) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  });
+  after(async () => {
+    await server?.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("serves the relay and the preview worker on the next port, for the app only", async () => {
+    const relay = await fetch(origin + "/preview-relay.html");
+    assert.equal(relay.status, 200);
+    assert.equal(relay.headers.get("content-type"), "text/html");
+    assert.equal(relay.headers.get("cross-origin-embedder-policy"), "require-corp");
+    assert.equal(relay.headers.get("cross-origin-resource-policy"), "cross-origin");
+    assert.equal(relay.headers.get("content-security-policy"), `frame-ancestors ${app.origin}`);
+    assert.match(await relay.text(), /preview-relay\.js/);
+    assert.match(await (await fetch(origin + "/preview-relay.js")).text(), /webpod-bridge/);
+    assert.match(await (await fetch(origin + "/preview-serviceworker.js")).text(), /webpod/);
+    assert.deepEqual(await (await fetch(origin + "/webpod-preview.json")).json(), { hosts: [app.origin] });
+    assert.equal((await fetch(origin + "/__webpod/x/8000/")).status, 404);
+    assert.equal((await fetch(origin + "/webpod/engine/engine-manifest.json")).status, 404);
+  });
+
+  test("virtual:webpod points previews at it", async () => {
+    const js = await (await fetch(app.href + "@id/__x00__virtual:webpod")).text();
+    assert.match(js, /export const preview = \{ relay: location\.protocol \+ "\/\/" \+ location\.hostname/);
+    assert.match(js, /\|\| preview\.relay\) return null/);
+  });
+
+  test("a build writes it apart, for the configured app origins", async () => {
+    const outDir = join(dir, "out-preview");
+    const previewDir = join(dir, "preview-out");
+    const previewOrigin = { url: "https://{id}.preview.example-usercontent.test/", hosts: ["https://app.example.test"], outDir: previewDir };
+    await build({ configFile: false, root: join(dir, "app"), logLevel: "silent", plugins: [plugin({ previewOrigin, copy: false })], build: { outDir, emptyOutDir: true } });
+    for (const f of ["preview-relay.html", "preview-relay.js", "preview-serviceworker.js"]) assert.ok(existsSync(join(previewDir, f)), f);
+    assert.deepEqual(JSON.parse(readFileSync(join(previewDir, "webpod-preview.json"), "utf8")), { hosts: ["https://app.example.test"] });
+    const headers = readFileSync(join(previewDir, "_headers"), "utf8");
+    assert.match(headers, /^\/\*\n/);
+    assert.match(headers, /Cross-Origin-Resource-Policy: cross-origin/);
+    assert.match(headers, /Content-Security-Policy: frame-ancestors https:\/\/app\.example\.test/);
+    const assets = join(outDir, "assets");
+    const bundle = readdirSync(assets).map((f) => readFileSync(join(assets, f), "utf8")).join("");
+    assert.ok(bundle.includes("https://{id}.preview.example-usercontent.test/preview-relay.html"), "relay URL in the build");
+  });
+});
+
 describe("build", () => {
   before(fixture);
   after(() => rmSync(dir, { recursive: true, force: true }));

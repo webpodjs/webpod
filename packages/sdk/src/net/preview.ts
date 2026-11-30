@@ -12,15 +12,17 @@ export interface ExposeOptions {
   /** Registration scope; must contain the preview prefix. Default: the worker's directory. */
   scope?: string;
   /**
-   * URL of dist/preview-relay.html on an origin of its own (e.g. `https://preview.example-usercontent.com/preview-relay.html`,
-   * or `http://localhost:5174/preview-relay.html` next to an app on `http://localhost:5173`):
-   * previews then run on that origin, where the guest's pages cannot reach this app's DOM,
-   * storage, OPFS or tokens. `{pod}` in the URL is replaced by the pod id (a DNS label), for an
-   * origin per pod. That origin serves the relay with its preview service worker and a
-   * `webpod-preview.json` that lists this app's origin (`{ "hosts": [...] }`). Without `relay`,
-   * previews are served from this origin: only preview code you trust (docs/deploy.md).
+   * URL of dist/preview-relay.html on an origin of its own: previews then run on that origin, where
+   * the guest's pages cannot reach this app's DOM, storage, OPFS or tokens. `{id}` in it is
+   * replaced by an id of the preview (random, one per pod and port, kept in this origin's
+   * localStorage), for an origin per preview: `https://{id}.preview.example-usercontent.com/preview-relay.html`.
+   * Without `{id}`, previews of all pods share that origin
+   * (`http://localhost:5174/preview-relay.html` next to an app on `http://localhost:5173`).
+   * That origin serves the relay, its preview service worker and a `webpod-preview.json` listing
+   * the app origins that may use it (`{ "hosts": [...] }`). Without `relay` (or `false`), previews
+   * are served from this origin: only preview code you trust (docs/deploy.md).
    */
-  relay?: string;
+  relay?: string | false;
 }
 
 type Container = ServiceWorkerContainer;
@@ -68,21 +70,41 @@ function activated(reg: ServiceWorkerRegistration): Promise<void> {
 /** A preview origin's relay page, embedded in a hidden iframe, and the bridge to it. */
 interface Relay {
   bridge: MessagePort;
+  frame: HTMLIFrameElement;
   /** The relay's directory: the preview worker's scope. */
   scope: string;
+  /** Pods registered through it: the only ones it may open ports of. */
+  pods: Map<string, NetPortSink>;
 }
 
-/** Relays by URL, and the pods whose previews this page serves through one. */
+/** Relays by URL, while they attach; then also in `attached`. */
 const relays = new Map<string, Promise<Relay>>();
-const relayed = new Map<string, { url: string; sink: NetPortSink }>();
+const attached = new Map<string, Relay>();
 
-function relayUrl(template: string, podId: string): string {
-  if (!template.includes("{pod}")) return template;
-  const label = podId.toLowerCase();
-  if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) {
-    throw new WebPodError("EINVAL", `pod id ${podId} is not a DNS label, as {pod} in a preview relay URL needs`);
+const IDS_KEY = "webpod-preview-ids";
+let memoryIds: Record<string, string> = {};
+
+/** The id of the preview of `podId`:`port`: random, kept in localStorage (else for this page's life). */
+function previewId(podId: string, port: number): string {
+  const key = `${podId}:${port}`;
+  let ids = memoryIds;
+  try {
+    ids = { ...JSON.parse(globalThis.localStorage?.getItem(IDS_KEY) ?? "{}"), ...memoryIds };
+  } catch {
+    // no storage: ids for this page's life
   }
-  return template.replaceAll("{pod}", label);
+  let id = ids[key];
+  if (typeof id !== "string" || !/^[0-9a-f]{32}$/.test(id)) {
+    id = crypto.randomUUID().replaceAll("-", "");
+    ids[key] = id;
+    memoryIds = { ...memoryIds, [key]: id };
+    try {
+      globalThis.localStorage?.setItem(IDS_KEY, JSON.stringify(ids));
+    } catch {
+      // as above
+    }
+  }
+  return id;
 }
 
 function openRelay(url: string): Promise<Relay> {
@@ -90,7 +112,10 @@ function openRelay(url: string): Promise<Relay> {
   if (!r) {
     r = attachRelay(url);
     relays.set(url, r);
-    r.catch(() => relays.delete(url));
+    r.then(
+      (relay) => attached.set(url, relay),
+      () => relays.delete(url),
+    );
   }
   return r;
 }
@@ -107,6 +132,7 @@ function attachRelay(url: string): Promise<Relay> {
     frame.hidden = true;
     frame.setAttribute("aria-hidden", "true");
     frame.title = "webpod preview relay";
+    const pods = new Map<string, NetPortSink>();
     const timer = setTimeout(() => fail(new WebPodError("UNSUPPORTED", `preview relay ${target.href} did not load`)), 20000);
     const fail = (e: Error) => {
       clearTimeout(timer);
@@ -130,13 +156,14 @@ function attachRelay(url: string): Promise<Relay> {
           }
           if (scope?.origin !== target.origin) return fail(new WebPodError("EACCES", `preview relay ${target.href} answered for another origin`));
           clearTimeout(timer);
-          resolve({ bridge: port1, scope: scope.href });
+          resolve({ bridge: port1, frame, scope: scope.href, pods });
         } else if (m.type === "refused") {
           fail(new WebPodError("EACCES", `preview relay refused this page: ${m.message}`));
         } else if (m.type === "open-port" && typeof m.podId === "string" && e.ports[0]) {
-          // Only pods this page registered with this relay.
-          const r = relayed.get(m.podId);
-          if (r && r.url === url) r.sink.openPort(e.ports[0]);
+          // Only pods this page registered through this relay: whatever runs on the preview
+          // origin cannot reach other pods. Any port of such a pod is the guest's own.
+          const sink = pods.get(m.podId);
+          if (sink) sink.openPort(e.ports[0]);
           else e.ports[0].postMessage({ t: "error", message: `pod ${m.podId} is not running` });
         }
       };
@@ -152,9 +179,8 @@ function attachRelay(url: string): Promise<Relay> {
 export async function exposePort(podId: string, sink: NetPortSink, port: number, options: ExposeOptions = {}): Promise<string> {
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new WebPodError("EINVAL", `invalid port: ${port}`);
   if (options.relay) {
-    const url = relayUrl(options.relay, podId);
-    const relay = await openRelay(url);
-    relayed.set(podId, { url, sink });
+    const relay = await openRelay(options.relay.replaceAll("{id}", previewId(podId, port)));
+    relay.pods.set(podId, sink);
     relay.bridge.postMessage({ type: "register", podId });
     return new URL(`${PREVIEW_SEGMENT}/${encodeURIComponent(podId)}/${port}/`, relay.scope).href;
   }
@@ -172,10 +198,15 @@ export async function exposePort(podId: string, sink: NetPortSink, port: number,
 
 /** Stops serving previews of `podId` from this page. */
 export function unexposePod(podId: string): void {
-  const relay = relayed.get(podId);
-  if (relay) {
-    relayed.delete(podId);
-    void relays.get(relay.url)?.then((r) => r.bridge.postMessage({ type: "unregister", podId }));
+  for (const [url, relay] of attached) {
+    if (!relay.pods.delete(podId)) continue;
+    relay.bridge.postMessage({ type: "unregister", podId });
+    if (relay.pods.size) continue;
+    // Its last pod: the preview origin's documents get "Pod not running".
+    attached.delete(url);
+    relays.delete(url);
+    relay.bridge.close();
+    relay.frame.remove();
   }
   if (!owned.delete(podId)) return;
   const c = (globalThis.navigator as Navigator | undefined)?.serviceWorker;

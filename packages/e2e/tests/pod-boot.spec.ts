@@ -1,4 +1,5 @@
 import { test, expect } from './fixtures';
+import { PREVIEW } from './env';
 
 // Full Pod.boot: QEMU-Wasm engine + FS Worker (lazy EROFS base image, persistent ext4 data disk)
 // + guest agent in the overlay root. Stage assets with scripts/stage-pod.sh and serve them with
@@ -76,16 +77,21 @@ test('Pod.boot with a published boot snapshot: warm first boot, cold later boots
 
 // The same with the net Worker (/net-worker/, staged by scripts/stage-pod.sh): DHCP and DNS from the
 // gateway, HTTP and HTTPS (TLS interception, the pod CA in the guest's trust stores, no -k) through
-// the browser's fetch() to the fixture echo servers, pod.fetch and a preview of a guest service.
-// The CA is keyed by the pod name, so the second boot must present the same one.
+// the browser's fetch() to the fixture echo servers, pod.fetch and a preview of a guest service,
+// also on a preview origin of its own (another site, the SDK's relay). The CA is keyed by the pod
+// name, so the second boot must present the same one.
 test('Pod.boot with the net Worker: DHCP, DNS, HTTP(S) egress, pod.fetch, preview, stable CA', async ({ page, browserName }) => {
   test.skip(!enabled, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
   test.setTimeout(300_000);
   const pod = `e2e-net-${browserName}-${Date.now()}`;
   // Phase 2 registers the preview worker at the root scope, which also covers the pod's
-  // Workers (Firefox never finished activating it while they were blocked in Atomics.wait).
+  // Workers (Firefox never finished activating it while they were blocked in Atomics.wait), and
+  // shows the preview on the preview origin too. Not in phase 1: Playwright's Firefox does not
+  // finish navigating away from an isolated page that embeds a cross-site frame (any frame, an
+  // empty one too), so the relay's frame comes last.
   const boot = async (phase: number) => {
-    const sw = phase === 2 ? '&sw=/preview-serviceworker.js' : '';
+    // {id} in the query: the preview's own relay frame (an origin per preview needs wildcard DNS).
+    const sw = phase === 2 ? `&sw=/preview-serviceworker.js&relay=${encodeURIComponent(PREVIEW + '/preview-relay.html?p={id}')}` : '';
     await page.goto(`/pod-boot/index.html?pod=${pod}&phase=${phase}&net=1${sw}`);
     const r = await page.evaluate(() => (window as unknown as { __podBoot: Promise<Record<string, any>> }).__podBoot);
     console.log(browserName, `net phase ${phase}`, JSON.stringify(r.timings), `CA ${r.net?.caFingerprint?.slice(0, 16)}`);
@@ -106,6 +112,17 @@ test('Pod.boot with the net Worker: DHCP, DNS, HTTP(S) egress, pod.fetch, previe
     expect(n.caKeyInGuest.out).toBe('0'); // NET-228
     expect(n.fetch).toEqual({ status: 200, body: '<h1 id="t">served by the guest</h1>' }); // NET-501
     expect(n.preview.title, JSON.stringify(n.preview)).toBe('served by the guest'); // NET-500
+    if (phase === 2) {
+      // NET-507: the guest's page runs on the preview origin, the page is out of its reach (and it
+      // out of the page's).
+      const r = n.previewRelay;
+      expect(r?.error, JSON.stringify(r)).toBeUndefined();
+      expect(r.url.startsWith(`${PREVIEW}/__webpod/`), r.url).toBe(true);
+      expect(r).toMatchObject({ probe: 'served by the guest', origin: PREVIEW, from: PREVIEW, hostAccess: false, pageAccess: false });
+      expect(r.frames).toHaveLength(1);
+      expect(r.frames[0]).toMatch(/\/preview-relay\.html\?p=[0-9a-f]{32}$/);
+      expect(r.framesAfterDispose).toBe(0);
+    }
     return n;
   };
   const first = await boot(1);
