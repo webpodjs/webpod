@@ -154,11 +154,25 @@ replaced), idempotent, and split in two so boot is not held up by the distributi
 
 curl, wget, node, requests/pip, git and OpenSSL-based tools trust the CA from this point.
 
+If `/etc/webpod/certs` was made from the current bundle (an earlier boot with the same CA and an
+unchanged bundle), `SSL_CERT_FILE` already names `/etc/webpod/pod-ca.pem` and `SSL_CERT_DIR`
+`/etc/webpod/certs` (see the index step below).
+
 **Slow path → CaSettled** (background): `update-ca-certificates` / `update-ca-trust extract`,
 re-append to bundles they rebuilt, and per JDK replace the `webpod-pod-ca` alias
 (`keytool -importcert -cacerts`, JDK 8 keystore fallback) and drop stale `debian:webpod-pod-ca-*`
 entries. On success `/etc/webpod/ca-settled.pem` records the CA, so the next boot with the same
-CA sends CaSettled immediately. Java may not trust the CA before CaSettled. Natively the slow path
+CA sends CaSettled immediately. Java may not trust the CA before CaSettled.
+
+**Index, before CaSettled** (background, whenever the bundle changed since the last index): the
+bundle is split into `/etc/webpod/certs/<subject hash>.<n>` (OpenSSL's `openssl rehash` names,
+Pod CA included; `.source` records the bundle it came from), then `SSL_CERT_FILE` is set to the Pod
+CA alone and `SSL_CERT_DIR` to that directory for later spawns and in the profile. OpenSSL clients
+that use the default paths (Alpine's wget through `ssl_client`, Python's `ssl`, `openssl`) then
+load one certificate at start-up and look up public roots on demand (relayed TLS that is not
+intercepted) instead of parsing the whole bundle: under TCG that is ~1.7 s of each start (wget https
+2.4 s → 0.95 s). Variables that only take a bundle file (`CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`,
+`GIT_SSL_CAINFO`,...) keep the full bundle. Natively the slow path
 takes 1–2.5 s on Debian with a JDK; images that bake the agent should not need any other step.
 
 Verified natively against a locally signed server, including a CA rotation on the same rootfs:

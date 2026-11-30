@@ -163,6 +163,13 @@ With a relay, raw TCP and UDP use it by default (`ssh`, `psql`, `nc`); DNS stays
 IPs, so HTTP routes keep working) unless a route sends port 53 elsewhere. `mode: "none"` turns the
 defaults off: only the routes' hosts are reachable, which suits sandboxes for untrusted code.
 
+TLS tunnelled end to end (`protocol: "tls", via: "relay"`) is verified against the guest's public
+roots, not the pod CA. OpenSSL clients find them in `/etc/webpod/certs` through `SSL_CERT_DIR`,
+which the agent sets once it has indexed the system bundle (`SSL_CERT_FILE` names only the pod CA, so
+that each start parses one certificate instead of the whole bundle, about 1.7 s under emulation). A
+client that reads `SSL_CERT_FILE` but not `SSL_CERT_DIR` trusts only the pod CA and fails on such a
+route: give it the full bundle (`/etc/ssl/certs/ca-certificates.crt` on Debian and Alpine).
+
 For development run the relay on your machine (`cargo run -p webpod-relay -- serve --listen
 127.0.0.1:8790 --secret-env WEBPOD_RELAY_SECRET`); with `@webpodjs/vite-plugin`'s `devRelay` the dev
 server signs the tokens (`bootPod({ network: { relay: devRelay } })`, `examples/agent-sandbox`),
