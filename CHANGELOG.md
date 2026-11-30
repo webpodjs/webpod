@@ -13,6 +13,13 @@ every commit.
   `mount-bind`) instead of a busybox script whose commands are slow in a guest whose JIT is still
   cold (Chromium, cold boot: 430–490 ms → 65–85 ms for `node_modules`). Needs the engine of this
   release (its initramfs has the agent); older agents keep the script.
+- **Safari and iOS: `pod.fetch()` no longer keeps memory**: WebKit never
+  collected a `pod.fetch()` Response, its body stream or its MessagePort (about 10 KB a request
+  on iOS 26), because the stream's callbacks could reach the Response through the promise that
+  returned it and WebKit holds a Response's body stream from native code. The SDK now drops the
+  promise's resolvers once used; the preview service worker had the same cycle for every preview
+  request. Linux WebKit: 2 of 1272 Responses left after a collection (was all of them), the
+  content process no longer grows.
 
 ## v0.1.1 (2026-11-30)
 
