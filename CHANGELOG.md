@@ -24,7 +24,6 @@ every commit.
   forever, and the guest stopped answering. It now fails with `EIO` and the engine log has the
   error and its stack; the engine Worker also logs uncaught errors and a main loop that stops for
   3 s.
-
 - **Page writes are on storage when `writeFile` resolves** (v0.1.0 known issue "unflushed
   writes"): the guest fsyncs the file and its directory (agents with `fs-sync`), `/workspace`
   syncs, `{ durable: false }` opts out; `pod.fs.sync()` is a barrier after such writes
@@ -42,6 +41,7 @@ every commit.
   `BroadcastChannel` (each its own 9P session, live changes both ways) and the next tab takes it
   over when the holder closes (`docs/design/workspace-fs.md` §4; `workspace.shareTabs: false` to
   keep phase 1's in-memory copy).
+
 ## v0.1.0 (2026-11-30)
 
 The first release: Linux pods in a browser tab, from the npm packages, a GPL engine distributed
