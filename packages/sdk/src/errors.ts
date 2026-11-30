@@ -10,6 +10,7 @@ export type WebPodErrorCode =
   | "EXDEV"
   | "EBUSY"
   | "EIO"
+  | "ENOSPC"
   | "ECONNREFUSED"
   | "ECONNRESET"
   | "ABORTED"
