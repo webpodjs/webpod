@@ -289,24 +289,74 @@ export interface WaitOptions {
   signal?: AbortSignal;
 }
 
-const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+type WaitAsync = (a: Int32Array, i: number, v: number, t?: number) => { async: boolean; value: Promise<string> | string };
 
-/** Sleeps until the word changes from `value`, a notify, or the watchdog fires. Never blocks the thread. */
+/** An Atomics.waitAsync still pending on a word, and the sleeps it ends when it settles. */
+interface Waiter {
+  sleepers: Set<() => void>;
+}
+
+/** At most one outstanding waiter per word (see waitWord). */
+const waiters = new WeakMap<Int32Array, Map<number, Waiter>>();
+
+/**
+ * Sleeps until the word changes from `value`, a notify, the signal aborts, or the watchdog fires.
+ * Never blocks the thread.
+ *
+ * The waitAsync has no timeout and outlives the sleep: a notify wakes every waiter on the word
+ * whatever value it waited for, so the next sleep on the same word reuses it, and a new one is
+ * made only once it has settled. A waitAsync with a timeout per sleep, raced with a timer as
+ * before, made iOS 26 slower with every sleep: wake-ups took 16x longer within five minutes of a
+ * busy ring ( wa-pace.html), where one outstanding waiter stays flat. The watchdog
+ * still bounds each sleep (WebKit can lose waitAsync wake-ups); when it finds the word
+ * changed under a waiter that never fired, that waiter is given up and the next sleep makes a
+ * fresh one.
+ */
 async function waitWord(words: Int32Array, index: number, value: number, options: WaitOptions): Promise<void> {
   const ms = options.watchdogMs ?? 50;
-  const waitAsync = (Atomics as { waitAsync?: (a: Int32Array, i: number, v: number, t?: number) => { async: boolean; value: Promise<string> | string } }).waitAsync;
-  const abort = options.signal
-    ? new Promise<void>((r) => options.signal!.addEventListener("abort", () => r(), { once: true }))
-    : undefined;
-  const timers: Promise<void>[] = [sleep(ms)];
-  if (abort) timers.push(abort);
+  const signal = options.signal;
+  if (signal?.aborted) return;
+  const waitAsync = (Atomics as { waitAsync?: WaitAsync }).waitAsync;
+  let waiter: Waiter | undefined;
   if (typeof waitAsync === "function") {
-    const res = waitAsync(words, index, value, ms);
-    if (!res.async) return;
-    await Promise.race([res.value as Promise<string>, ...timers]);
-    return;
+    let byIndex = waiters.get(words);
+    if (!byIndex) waiters.set(words, (byIndex = new Map()));
+    waiter = byIndex.get(index);
+    if (!waiter) {
+      const res = waitAsync(words, index, value);
+      if (!res.async) return;
+      const w: Waiter = { sleepers: new Set() };
+      const map = byIndex;
+      // One reaction per waiter: it may outlive many sleeps, and a reaction per sleep would pile
+      // up on it while the ring is quiet.
+      void (res.value as Promise<string>).then(() => {
+        if (map.get(index) === w) map.delete(index);
+        for (const wake of w.sleepers) wake();
+      });
+      byIndex.set(index, w);
+      waiter = w;
+    } else if (Atomics.load(words, index) !== value) return;
   }
-  await Promise.race(timers);
+  let timedOut = false;
+  await new Promise<void>((resolve) => {
+    let timer: ReturnType<typeof setTimeout>;
+    const end = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", end);
+      waiter?.sleepers.delete(end);
+      resolve();
+    };
+    timer = setTimeout(() => {
+      timedOut = true;
+      end();
+    }, ms);
+    signal?.addEventListener("abort", end, { once: true });
+    waiter?.sleepers.add(end);
+  });
+  if (timedOut && waiter && Atomics.load(words, index) !== value) {
+    const byIndex = waiters.get(words);
+    if (byIndex?.get(index) === waiter) byIndex.delete(index);
+  }
 }
 
 /** Waits until the consumer has a message (or the watchdog fires; callers just re-check). */
