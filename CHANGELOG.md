@@ -33,10 +33,13 @@ every commit.
   3 s.
 - **Page writes are on storage when `writeFile` resolves** (v0.1.0 known issue "unflushed
   writes"): the guest fsyncs the file and its directory (agents with `fs-sync`), `/workspace`
-  syncs, `{ durable: false }` opts out; `pod.fs.sync()` is a barrier after such writes
-  (`importTar` writes so and syncs once: 1000 files in 34 s instead of 65). The page flushes the
-  guest and the FS Worker on `pagehide` and when hidden, and `pod.dispose()` returns once the FS
-  Worker has flushed.
+  syncs, `{ durable: false }` opts out; `pod.fs.sync()` is a barrier after such writes. On the
+  data disk that costs about 37 ms per file under emulation (1000 files of 1 KiB, Chromium: 48 s
+  durable, 11.5 s with `durable: false`, 14 s with `durable: false` and one `sync()` at the
+  end), so write many files with `durable: false`, then `sync()` once; `importTar` does
+  (1000 files in 34 s instead of 65). `/workspace` writes are cheap either way (1000 files in
+  1.3 s). The page flushes the guest and the FS Worker on `pagehide` and when hidden, and
+  `pod.dispose()` returns once the FS Worker has flushed.
 - **Page changes to `/workspace` reach the guest reliably**: they are replayed in the guest
   (inotify) without racing its own writes, a spawn waits for the replays of earlier page writes,
   `node_modules` stays on the guest's data disk (`localPaths`), and `writeFile` no longer fails
