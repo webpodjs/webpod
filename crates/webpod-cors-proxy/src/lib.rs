@@ -47,6 +47,9 @@ pub struct Config {
     pub timeout: Duration,
     pub max_redirects: usize,
     pub audit: Arc<dyn Fn(&str) + Send + Sync>,
+    /// Trusted for upstream TLS besides the web PKI roots: the CA of a TLS-intercepting egress
+    /// gateway (corporate networks, sandboxes), or a private CA (`--extra-ca`).
+    pub extra_roots: Vec<rustls_pki_types::CertificateDer<'static>>,
 }
 
 impl Config {
@@ -60,6 +63,7 @@ impl Config {
             timeout: Duration::from_secs(60),
             max_redirects: 10,
             audit: Arc::new(|l| println!("{l}")),
+            extra_roots: Vec::new(),
         }
     }
 }
@@ -126,8 +130,19 @@ pub async fn serve(listener: TcpListener, config: Config) -> std::io::Result<()>
     });
     http.enforce_http(false);
     http.set_connect_timeout(Some(Duration::from_secs(10)));
+    let mut roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    for c in &config.extra_roots {
+        roots
+            .add(c.clone())
+            .map_err(|e| std::io::Error::other(format!("extra CA: {e}")))?;
+    }
+    let tls = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     let https = hyper_rustls::HttpsConnectorBuilder::new()
-        .with_webpki_roots()
+        .with_tls_config(tls)
         .https_or_http()
         .enable_http1()
         .enable_http2()
@@ -147,6 +162,20 @@ pub async fn serve(listener: TcpListener, config: Config) -> std::io::Result<()>
                 .await;
         });
     }
+}
+
+/// The certificates of a PEM file (`--extra-ca`).
+pub fn load_certificates(
+    pem: &[u8],
+) -> Result<Vec<rustls_pki_types::CertificateDer<'static>>, String> {
+    use rustls_pki_types::pem::PemObject;
+    let certs = rustls_pki_types::CertificateDer::pem_slice_iter(pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("{e:?}"))?;
+    if certs.is_empty() {
+        return Err("no certificates".into());
+    }
+    Ok(certs)
 }
 
 pub async fn bind(
@@ -582,4 +611,34 @@ fn resolve_location(base: &Uri, location: &str) -> Option<Uri> {
         format!("{dir}/{location}")
     };
     format!("{scheme}://{authority}{path}").parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CA: &str = "-----BEGIN CERTIFICATE-----
+MIIBhjCCAS2gAwIBAgIUf6AQR5xp11CbfneJJgylQuVeNkwwCgYIKoZIzj0EAwIw
+GTEXMBUGA1UEAwwOd2VicG9kIHRlc3QgQ0EwHhcNMjYxMTI5MTgyNTA0WhcNMzYx
+MTI2MTgyNTA0WjAZMRcwFQYDVQQDDA53ZWJwb2QgdGVzdCBDQTBZMBMGByqGSM49
+AgEGCCqGSM49AwEHA0IABBsRBJvH0+dJbg+qSlMa1GsxokcOXbf6qpad7T5bIGlp
+YelrwHFITIufFU4TMGThbQKRvgEphRQ8nY2Zv/gyZ4ejUzBRMB0GA1UdDgQWBBTj
+Ir+ts41fUoADzEVXfSP8UxFN4jAfBgNVHSMEGDAWgBTjIr+ts41fUoADzEVXfSP8
+UxFN4jAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0cAMEQCIBcosXc8A0uT
+eAuQM9OUJ5ybEKKb3y1XQHfyOtvQ1a3IAiB/RXCoFkBMXgmpND5QMIREAm8maw0E
+oROIf+SPhdGv+g==
+-----END CERTIFICATE-----
+";
+
+    #[test]
+    fn extra_ca_files() {
+        let two = format!("{CA}{CA}");
+        assert_eq!(load_certificates(two.as_bytes()).unwrap().len(), 2);
+        assert!(load_certificates(b"not a certificate").is_err());
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(load_certificates(CA.as_bytes()).unwrap().remove(0))
+            .unwrap();
+        assert_eq!(roots.len(), 1);
+    }
 }
