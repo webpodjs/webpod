@@ -148,16 +148,25 @@ pub fn mount(source: &str, target: &str, fstype: &str, options: &str) -> io::Res
 
 /// Bind mounts the directory `source` on `target`, unless something is mounted on `target`
 /// already (a resumed guest keeps its mounts). Both are made if missing; a new `source` is owned
-/// like `target`'s parent. The SDK keeps a shared folder's local paths (node_modules) on the data
+/// like `target`'s closest existing ancestor (the shared folder's mount point for a nested path
+/// in a new workspace). The SDK keeps a shared folder's local paths (node_modules) on the data
 /// disk so: one round trip, where a shell script spent half a second in a cold guest.
 fn bind(source: &str, target: &str) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
-    if std::fs::read_to_string("/proc/self/mounts").is_ok_and(|m| target_mounted(&m, target)) {
+    let tgt = Path::new(target);
+    // /proc/mounts names a mount by its resolved path (mountpoint(1) resolves symlinks too).
+    let resolved = std::fs::canonicalize(tgt).unwrap_or_else(|_| tgt.to_path_buf());
+    if std::fs::read_to_string("/proc/self/mounts")
+        .is_ok_and(|m| target_mounted(&m, &resolved.to_string_lossy()))
+    {
         return Ok(());
     }
-    let tgt = Path::new(target);
     if !Path::new(source).is_dir() {
-        let owner = std::fs::metadata(tgt.parent().unwrap_or(Path::new("/")))?;
+        let owner = tgt
+            .ancestors()
+            .skip(1)
+            .find_map(|a| std::fs::metadata(a).ok())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
         std::fs::create_dir_all(source)?;
         std::os::unix::fs::chown(source, Some(owner.uid()), Some(owner.gid()))?;
     }

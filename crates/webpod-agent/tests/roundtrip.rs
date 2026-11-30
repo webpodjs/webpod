@@ -1130,7 +1130,8 @@ fn reseed_and_mount() {
 }
 
 /// `mount-bind`: a local path of a shared folder, kept on another file system (the SDK's
-/// localPaths): both directories made, the new source owned like the target's parent, then idempotent.
+/// localPaths): both directories made (nested ones too), the new source owned like the target's
+/// closest existing ancestor, then idempotent.
 #[test]
 fn bind_mount_makes_its_directories_once() {
     let mut host = Host::start();
@@ -1174,6 +1175,27 @@ fn bind_mount_makes_its_directories_once() {
         "{mounts}"
     );
     assert!(sh(&format!("umount {target}")));
+
+    // A nested path in a new workspace: its parents do not exist yet (as the script did, mkdir -p).
+    let nested = format!("{share}/apps/web/node_modules");
+    let nested_local = format!("{root}/data/local/share/apps/web/node_modules");
+    let (errno, msg) = host.result(
+        HostMsg::Mount {
+            req: 3,
+            source: nested_local.clone(),
+            target: nested.clone(),
+            fstype: "bind".into(),
+            options: String::new(),
+        },
+        3,
+    );
+    assert_eq!(errno, 0, "{msg}");
+    std::fs::write(format!("{nested}/x"), "y").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(format!("{nested_local}/x")).unwrap(),
+        "y"
+    );
+    assert!(sh(&format!("umount {nested}")));
     std::fs::remove_dir_all(&root).ok();
 }
 
