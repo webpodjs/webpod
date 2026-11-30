@@ -121,7 +121,9 @@
   // with, ^C on a PTY, kill("SIGINT") from the host. A process that ignores them is killed after 5 s.
   async function signalChecks(pod) {
     const r = {};
-    r.sigIgn = (await pod.exec("sh", ["-c", "grep SigIgn /proc/self/status"])).stdout.trim();
+    // Started by the agent directly: busybox sh ignores SIGQUIT itself and keeps that for a command
+    // it execs in place (sh -c "grep ..." shows 0x4 whatever the agent did).
+    r.sigIgn = (await pod.exec("grep", ["SigIgn", "/proc/self/status"])).stdout.trim();
     const within = (p, ms) => Promise.race([p, new Promise((res) => setTimeout(() => res("timeout"), ms))]);
     const tty = pod.spawn("sh", ["-c", "sleep 30"], { pty: true });
     tty.stdout.pipeTo(new WritableStream()).catch(() => {});

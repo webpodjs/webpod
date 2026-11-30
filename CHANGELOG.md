@@ -44,6 +44,11 @@ every commit.
   built-in values (a TB is compiled after 1500 runs, up to 15000 modules, 16 TBs per region), not
   the 4000 (and 5000 modules in Firefox) that v0.1.0's notes and the engine's README give; every
   published measurement was taken that way. A later release applies them.
+- **Safari and iOS: long builds in the guest take a lot of memory** (as in v0.1.1; otter): WebKit's
+  content process grows much faster with the engine's compiled code than other browsers'. Linux
+  WebKit, `npm ci` in a 1 GiB node pod: 3.4 to 7.6 GB in 4.5 min, then the process ended (Chromium:
+  1.6 to 3.4 GB, done in 392 s). On a real iPhone such a build may be ended by the system. WebKit
+  gets no lower limit on compiled modules than the engine's 15000; one is being measured with.
 
 ## v0.1.1 (2026-11-30)
 
