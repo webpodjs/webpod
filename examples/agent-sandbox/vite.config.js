@@ -1,5 +1,5 @@
 import { defineConfig } from "vite";
-import webpod from "@webpod/vite-plugin";
+import webpod from "@webpodjs/vite-plugin";
 
 const repo = new URL("../../", import.meta.url).pathname;
 export default defineConfig({

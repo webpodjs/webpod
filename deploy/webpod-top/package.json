@@ -1,0 +1,16 @@
+{
+  "name": "@webpodjs/deploy-webpod-top",
+  "version": "0.0.0",
+  "private": true,
+  "description": "webpod.top: the mini IDE demo on a Cloudflare Worker (static assets + R2)",
+  "type": "module",
+  "scripts": {
+    "build": "sh build.sh",
+    "dev": "wrangler dev",
+    "deploy": "sh deploy.sh",
+    "test": "node --test test/*.test.js"
+  },
+  "devDependencies": {
+    "wrangler": "^4.169.1"
+  }
+}

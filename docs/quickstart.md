@@ -24,10 +24,10 @@ Or build everything from this repository:
 
 ```sh
 git clone https://github.com/mirrorange/webpod && cd webpod
-npm install && npm run build # SDK, Vite plugin, React components
-sh packages/fs-worker/build.sh # FS Worker (Rust -> wasm; needs wasm-bindgen-cli)
-sh packages/net-worker/build.sh # net Worker (also needs clang for wasm32)
-images/build.sh node # dist/images/node (needs mkfs.erofs >= 1.7)
+npm install && npm run build                   # SDK, Vite plugin, React components
+sh packages/fs-worker/build.sh                 # FS Worker (Rust -> wasm; needs wasm-bindgen-cli)
+sh packages/net-worker/build.sh                # net Worker (also needs clang for wasm32)
+images/build.sh node                           # dist/images/node (needs mkfs.erofs >= 1.7)
 ```
 
 The engine (QEMU-Wasm, GPL, distributed separately) comes as a dist directory with
@@ -45,7 +45,7 @@ npm install /path/to/webpod/packages/{sdk,vite-plugin,react,fs-worker,net-worker
 // vite.config.js
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
-import webpod from "@webpod/vite-plugin";
+import webpod from "@webpodjs/vite-plugin";
 
 export default defineConfig({
   plugins: [
@@ -59,14 +59,14 @@ export default defineConfig({
 // src/App.jsx
 import "@xterm/xterm/css/xterm.css";
 import { bootPod, preview } from "virtual:webpod";
-import { PodPreview, PodProvider, PodTerminal } from "@webpod/react";
+import { PodPreview, PodProvider, PodTerminal } from "@webpodjs/react";
 
 const server = "require('http').createServer((q, s) => s.end('hello from the pod')).listen(3000)";
 
 export default function App() {
   return (
     <PodProvider
-      boot={async => {
+      boot={async () => {
         const pod = await bootPod({ image: "node", id: "quickstart" });
         pod.spawn("node", ["-e", server]);
         return pod;
@@ -77,12 +77,13 @@ export default function App() {
       <div style={{ height: 300 }}><PodTerminal /></div>
       <div style={{ height: 200 }}><PodPreview port={3000} /></div>
     </PodProvider>
-);
+  );
 }
 ```
 
-`npx vite`, open the page: the pod boots (about 20 s the first time, the image downloads lazily
-and is cached), the terminal is a shell in the pod and the frame shows the server's page.
+`npx vite`, open the page: the pod boots (with the release's node image, its boot snapshot brings
+the pod up in a few seconds; an image without one boots Linux, about 20 s; the image downloads
+lazily and is cached), the terminal is a shell in the pod and the frame shows the server's page.
 
 Without React, `bootPod()` gives you the SDK's `Pod`:
 
@@ -90,9 +91,9 @@ Without React, `bootPod()` gives you the SDK's `Pod`:
 import { bootPod, preview } from "virtual:webpod";
 
 const pod = await bootPod({ image: "node" });
-console.log((await pod.exec("node", ["-e", "console.log(6 * 7)"])).stdout); // "42\n"
+console.log((await pod.exec("node", ["-e", "console.log(6 * 7)"])).stdout);   // "42\n"
 await pod.fs.writeFile("/root/hello.txt", "hi");
-const url = await pod.net.expose(3000, preview); // for an iframe
+const url = await pod.net.expose(3000, preview);                              // for an iframe
 ```
 
 ## 3. Next
@@ -104,6 +105,8 @@ const url = await pod.net.expose(3000, preview); // for an iframe
 
 ## Known gaps
 
-- Use an engine build from `016c799` on: earlier ones lack the virtio-blk block
-  size the FS Worker needs and DHCP in the guest.
+- Use the engine and the images of the same release: a boot snapshot only resumes on the engine
+  build it was made with (otherwise the first boot is a cold one). Engine builds before `016c799`
+  lack the virtio-blk block size the FS Worker needs and DHCP in the guest.
 - Safari / WebKit run the guest much slower than Chromium and Firefox.
+- More in `CHANGELOG.md`, "Known issues".

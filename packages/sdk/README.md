@@ -1,11 +1,13 @@
-# @webpod/sdk
+# @webpodjs/sdk
 
 High-level JS API for WebPod: `Pod.boot()`, `pod.spawn()`, `pod.fs`, feature detection and the
 cross-origin isolation fallback.
 
-Status: **v0 stub**. The API surface is in place; the default engine backend is not wired in yet,
-so `Pod.boot()` without `backend` rejects with `WebPodError` code `ENGINE_UNAVAILABLE`. Use
-`createMemoryBackend()` from `@webpod/sdk/testing` to exercise the API end to end.
+`Pod.boot({ engine: { manifestUrl, fs, net } })` boots a real pod on the QEMU-Wasm engine ("Engine"
+below); in a Vite app, `bootPod()` from `@webpodjs/vite-plugin` wires the engine, the FS and net Workers
+and the image for you (`docs/quickstart.md`). Without `engine` or `backend`, `Pod.boot()` rejects
+with `WebPodError` code `ENGINE_UNAVAILABLE`. `createMemoryBackend()` from `@webpodjs/sdk/testing`
+runs the API without an engine, for tests.
 
 ## Build artifacts (contract for E2E)
 
@@ -14,8 +16,8 @@ dependencies, loadable directly with `<script type="module">`:
 
 | Path | Purpose |
 |---|---|
-| `packages/sdk/dist/index.js` | Main entry (`@webpod/sdk`) |
-| `packages/sdk/dist/testing/index.js` | `createMemoryBackend()` (`@webpod/sdk/testing`) |
+| `packages/sdk/dist/index.js` | Main entry (`@webpodjs/sdk`) |
+| `packages/sdk/dist/testing/index.js` | `createMemoryBackend()` (`@webpodjs/sdk/testing`) |
 | `packages/sdk/dist/coi-serviceworker.js` | Classic service worker for mode `coi-sw`; serve it from the page's origin (`?preview` also loads the preview worker) |
 | `packages/sdk/dist/preview-serviceworker.js` | Classic service worker serving `pod.net.expose()` previews; serve it next to the page (or load it from `coi-serviceworker.js?preview`) |
 
@@ -83,6 +85,8 @@ rewritten; requests ask the guest for identity encoding (synthetic responses are
 `Set-Cookie` cannot be set on synthetic responses and is dropped; responses carry
 `Cross-Origin-Embedder-Policy` (`?coep=require-corp|credentialless|none`) so they load inside
 isolated pages. When the page that owns the pod is gone, previews answer 503 `Pod not running`.
+Previews run on the app's origin, with the app's privileges: do not preview untrusted code on an
+origin that holds anything sensitive (`docs/deploy.md`, "Previews and isolation").
 Only one service worker can control a scope: with `coi-sw`, register
 `coi-serviceworker.js?preview` instead of two workers, e.g.
 `navigator.serviceWorker.register("/coi-serviceworker.js?preview&coep=require-corp")`.
@@ -125,7 +129,7 @@ UTF-8 names; tar's GNU and POSIX formats read back), e.g. a project download or 
 another pod:
 
 ```ts
-import { exportTar, importTar } from "@webpod/sdk";
+import { exportTar, importTar } from "@webpodjs/sdk";
 const tar = await new Response(exportTar(pod.fs, "/workspace")).blob(); // files read as it streams
 await importTar(other.fs, tar, "/workspace"); // -> { files, dirs, symlinks, skipped }; skips ".."
 ```

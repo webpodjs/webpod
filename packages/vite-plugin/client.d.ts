@@ -1,7 +1,7 @@
-// Types of the virtual module served by @webpod/vite-plugin:
-//   /// <reference types="@webpod/vite-plugin/client" />
+// Types of the virtual module served by @webpodjs/vite-plugin:
+//   /// <reference types="@webpodjs/vite-plugin/client" />
 declare module "virtual:webpod" {
-  import type { NetworkOptions, Pod } from "@webpod/sdk";
+  import type { NetworkOptions, Pod } from "@webpodjs/sdk";
 
   /** URL prefix of the assets, e.g. "/webpod/". */
   export const base: string;

@@ -1,5 +1,5 @@
 {
-  "name": "@webpod/react",
+  "name": "@webpodjs/react",
   "version": "0.0.0",
   "description": "React components for webpod: PodProvider, PodTerminal, PodPreview, PodFileTree, useProcess",
   "keywords": [
@@ -41,7 +41,7 @@
     "@xterm/xterm": "^6.0.0"
   },
   "peerDependencies": {
-    "@webpod/sdk": "*",
+    "@webpodjs/sdk": "*",
     "react": ">=18"
   },
   "devDependencies": {

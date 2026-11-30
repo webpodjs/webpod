@@ -21,7 +21,7 @@ background and architecture, and [CONTRIBUTING.md](CONTRIBUTING.md) for the work
 | `crates/webpod-cors-proxy` | Reference CORS proxy |
 | `crates/webpod-build` | OCI -> webpod image CLI |
 | `engines/qemu-wasm` | GPL emulation engine, distributed separately |
-| `packages/` | TypeScript packages: `@webpod/sdk`, `@webpod/vite-plugin`, `@webpod/react`, the FS and net Workers |
+| `packages/` | TypeScript packages: `@webpodjs/sdk`, `@webpodjs/vite-plugin`, `@webpodjs/react`, the FS and net Workers |
 | `examples/` | Example apps (mini IDE, agent sandbox) |
 | `images/` | Built-in image definitions |
 | `bench/` | Benchmarks |
