@@ -2,7 +2,7 @@
 # Builds a release's assets into OUT (default dist/release/<version>):
 #   webpod-engine-qemu-wasm-<version>.tar.zst   the engine dist (QEMU-Wasm, GPL-2.0; engine-manifest.json)
 #   webpod-image-<name>-<version>.tar.zst       built-in images with their boot snapshots (boot/)
-#   npm/webpod-<package>-<version>.tgz           the npm packages (npm pack), FS/net Worker wasm included
+#   webpod-<package>-<version>.tgz               the npm packages (npm pack), FS/net Worker wasm included
 #   release.json                                 index: engine build id, images, boot snapshot bindings
 #   SHA256SUMS
 # Usage: scripts/release/build-assets.sh <version> [OUT]
@@ -19,8 +19,8 @@ steps=${STEPS:-engine workers npm images sums}
 images=${IMAGES:-base node python}
 engine=${ENGINE_DIST:-$PWD/engines/qemu-wasm/dist}
 has() { case " $steps " in *" $1 "*) return 0 ;; esac; return 1; }
-pack() { # pack <dir> <tar.zst>: deterministic order and owner
-  tar --sort=name --owner=0 --group=0 --numeric-owner -C "$1" -cf - "${3:-.}" | zstd -q -19 -T0 -o "$2" -f
+pack() { # pack <dir> <tar.zst>: deterministic order and owner; world-readable (served as is)
+  tar --sort=name --owner=0 --group=0 --numeric-owner --mode=u+rw,go+r,go-w -C "$1" -cf - "${3:-.}" | zstd -q -19 -T0 -o "$2" -f
 }
 
 if has engine; then
@@ -40,11 +40,10 @@ if has npm; then
   node scripts/release/version.mjs "$version"
   npm install --no-audit --no-fund
   npm run build
-  mkdir -p "$out/npm"
   for dir in $(node -e 'import("./scripts/release/packages.mjs").then((m) => console.log(m.PACKAGES.map((p) => p.dir).join(" ")))'); do
-    (cd "packages/$dir" && npm pack --silent --pack-destination "$out/npm" >/dev/null)
+    (cd "packages/$dir" && npm pack --silent --pack-destination "$out" >/dev/null)
   done
-  ls "$out/npm"
+  ls "$out"/webpod-*.tgz
 fi
 
 if has images; then
@@ -65,8 +64,8 @@ fi
 
 if has sums; then
   # release.json: the index (engine build, images, packages); fails when a boot snapshot is not
-  # bound to this engine.
+  # bound to this engine. The layout is flat, as on the GitHub release, so SHA256SUMS checks there too.
   node scripts/release/index.mjs "$out" "$version" > /dev/null
-  (cd "$out" && find . -type f \( -name '*.tar.zst' -o -name '*.tgz' -o -name release.json \) | sed 's|^\./||' | sort | xargs sha256sum > SHA256SUMS)
+  (cd "$out" && find . -maxdepth 1 -type f \( -name '*.tar.zst' -o -name '*.tgz' -o -name release.json \) | sed 's|^\./||' | sort | xargs sha256sum > SHA256SUMS)
   cat "$out/SHA256SUMS"
 fi
