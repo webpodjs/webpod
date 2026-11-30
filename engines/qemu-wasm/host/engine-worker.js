@@ -54,6 +54,15 @@ const post = (m) => self.postMessage(m);
 let module = null;
 let state = "idle";
 
+// Errors thrown on this thread outside a call that reports them (an emscripten mailbox message,
+// a proxied call): logged, so that a hang that follows has its cause in the engine log.
+self.addEventListener("error", (e) => {
+  post({ type: "log", level: "error", text: `engine Worker: ${e.error?.stack ?? e.message}` });
+});
+self.addEventListener("unhandledrejection", (e) => {
+  post({ type: "log", level: "error", text: `engine Worker: unhandled rejection ${e.reason?.stack ?? e.reason}` });
+});
+
 self.onmessage = (e) => {
   const m = e.data;
   if (m?.type === "boot" && state === "idle") {
@@ -135,6 +144,10 @@ const STATS_FIELDS = [
 ];
 const STATS_SIZE = 184;
 const STATS_WATCHDOG_TICKS = 124;
+const STATS_MAIN_LOOP_ITERS = 48;
+const STATS_MAIN_LOOP_PHASE = 104;
+/** A main loop that has not iterated for this long is reported (it sleeps 50 ms at most). */
+const MAIN_LOOP_STALL_MS = 3000;
 
 /**
  * Firefox keeps about 16k wasm modules per content process (1 GiB of executable memory, at least
@@ -276,11 +289,33 @@ async function boot(m) {
   // bounds that to one tick; with nothing queued the call is cheap. Each run is counted in the
   // stats (watchdog_ticks): if the count stops while the main loop is stuck, this Worker itself is
   // blocked.
+  // It also reports a main loop that stops iterating, once per stall, with the stats then (the
+  // main loop wakes every 50 ms at most, so seconds without an iteration mean it is stuck).
   if (typeof module.checkMailbox === "function") {
+    let lastIters = -1;
+    let lastChange = 0;
+    let reported = false;
     setInterval(() => {
       const offset = module.webpodStats?.offset;
       if (offset && module.HEAPU8) {
         Atomics.add(new Uint32Array(module.HEAPU8.buffer, offset + STATS_WATCHDOG_TICKS, 1), 0, 1);
+        const v = new DataView(module.HEAPU8.buffer, offset, STATS_SIZE);
+        const iters = Number(v.getBigUint64(STATS_MAIN_LOOP_ITERS, true));
+        const now = performance.now();
+        if (iters !== lastIters) {
+          if (reported) {
+            post({ type: "log", level: "warn", text: `main loop running again after ${Math.round(now - lastChange)} ms` });
+          }
+          lastIters = iters;
+          lastChange = now;
+          reported = false;
+        } else if (!reported && state === "running" && now - lastChange > MAIN_LOOP_STALL_MS) {
+          reported = true;
+          const s = readStats(module.HEAPU8.buffer, offset);
+          post({ type: "log", level: "warn", text: `main loop stalled for ${Math.round(now - lastChange)} ms in phase ` +
+            `${v.getUint32(STATS_MAIN_LOOP_PHASE, true)} (0 dispatch, 1 glib, 2 poll, 3 BQL); proxied call errors ` +
+            `${module.webpodProxyErrors ?? 0}; stats ${JSON.stringify(s)}` });
+        }
       }
       try {
         module.checkMailbox();
