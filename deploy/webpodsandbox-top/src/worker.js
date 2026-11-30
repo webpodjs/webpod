@@ -1,5 +1,5 @@
-// *.sandbox.webpod.top: preview origins for webpod apps, one per preview
-// (ExposeOptions.relay "https://{id}.sandbox.webpod.top/v<version>/preview-relay.html",
+// *.webpodsandbox.top: preview origins for webpod apps, one per preview
+// (ExposeOptions.relay "https://{id}.webpodsandbox.top/v<version>/preview-relay.html",
 // docs/deploy.md "Previews and isolation"). It only serves the SDK's relay page, its preview
 // service worker and webpod-preview.json, per SDK version, from R2 (deploy.sh uploads them). The
 // previews themselves never reach it: the preview service worker answers them in the browser,

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Uploads one SDK version's preview origin files to the R2 bucket, under v<version>/, then deploys
 # the Worker. Versions add up: older ones stay, for apps still on them.
-# Usage: deploy/sandbox-webpod-top/deploy.sh <version> [<@webpodjs/sdk dist>] [--local]
+# Usage: deploy/webpodsandbox-top/deploy.sh <version> [<@webpodjs/sdk dist>] [--local]
 #   <@webpodjs/sdk dist>: default packages/sdk/dist (npm run build, after scripts/release/version.mjs
 #   for a release); a release's npm package works too (package/dist of webpod-sdk-<version>.tgz).
 #   --local: into the local R2 that `wrangler dev` uses, without deploying.

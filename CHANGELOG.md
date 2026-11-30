@@ -64,8 +64,8 @@ every commit.
   tokens or storage (v0.1.0's known issue "Previews run on the app's origin"). `{id}` in the
   relay URL gives each preview (pod and port) an origin of its own; `<PodPreview>` sandboxes such
   frames. Without `relay` / `previewOrigin` previews work as in 0.1.0. `docs/deploy.md`,
-  "Previews and isolation", covers hosting a preview origin (`deploy/sandbox-webpod-top`);
-  `examples/mini-ide` uses one under `vite dev`.
+  "Previews and isolation", covers hosting a preview origin (`deploy/webpodsandbox-top` hosts
+  them on `webpodsandbox.top`); `examples/mini-ide` uses one under `vite dev`.
 - **A pod's other tabs share its `/workspace`**: the tab holding it serves it to the others over a
   `BroadcastChannel` (each its own 9P session, live changes both ways) and the next tab takes it
   over when the holder closes (`docs/design/workspace-fs.md` §4; `workspace.shareTabs: false` to

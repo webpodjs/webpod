@@ -1,10 +1,11 @@
-# sandbox.webpod.top
+# webpodsandbox.top
 
 Preview origins for webpod apps, one per preview: an app that sets
-`relay: "https://{id}.sandbox.webpod.top/v<version>/preview-relay.html"` (`pod.net.expose`, or the
-vite plugin's `previewOrigin.url`) shows each preview on `<id>.sandbox.webpod.top`, a random name
+`relay: "https://{id}.webpodsandbox.top/v<version>/preview-relay.html"` (`pod.net.expose`, or the
+vite plugin's `previewOrigin.url`) shows each preview on `<id>.webpodsandbox.top`, a random name
 per pod and port, so the guest's pages reach neither the app nor other previews
-(`docs/deploy.md`, "Previews and isolation").
+(`docs/deploy.md`, "Previews and isolation"). The domain is a registrable domain of its own, so
+previews are another site than `webpod.top` and any app that embeds them.
 
 The Worker (`src/worker.js`) only serves, for names of one 32-hex-digit label under the domain:
 
@@ -26,26 +27,25 @@ embedding a name gets its own, empty worker.
 
 ## Set up (once)
 
-- **DNS**: a proxied wildcard record `*.sandbox` in the `webpod.top` zone (`AAAA 100::`, the
+- **DNS**: a proxied wildcard record `*` in the `webpodsandbox.top` zone (`AAAA 100::`, the
   Worker answers).
-- **Certificate**: Universal SSL covers `webpod.top` and `*.webpod.top` only, not
-  `*.sandbox.webpod.top`: order an advanced certificate for `*.sandbox.webpod.top` (Advanced
-  Certificate Manager), or use a domain of its own (better isolation: another site than
-  `webpod.top`; then change `routes`, `DOMAIN` and the apps' relay URL).
+- **Certificate**: Universal SSL covers `webpodsandbox.top` and `*.webpodsandbox.top`, which is
+  every preview name (one label).
 - **R2**: `npx wrangler r2 bucket create webpod-sandbox`.
-- Optional: list `sandbox.webpod.top` on the Public Suffix List, so previews cannot share cookies
-  through `Domain=sandbox.webpod.top`.
+- Optional: list `webpodsandbox.top` on the Public Suffix List, so previews cannot share cookies
+  through `Domain=webpodsandbox.top` (a pull request to `publicsuffix/list` by the domain's
+  owner, with its `_psl` TXT record).
 
 ## Deploy a version
 
 ```sh
-cd deploy/sandbox-webpod-top && npm install
+cd deploy/webpodsandbox-top && npm install
 npx wrangler login                                  # or CLOUDFLARE_API_TOKEN
-sh deploy.sh 0.2.0 ../../packages/sdk/dist          # R2 v0.2.0/..., then wrangler deploy
+sh deploy.sh 0.1.1 ../../packages/sdk/dist          # R2 v0.1.1/..., then wrangler deploy
 ```
 
-The SDK build must be that version (`scripts/release/version.mjs` sets `VERSION`, which the
-default relay URL will name); `deploy.sh` warns otherwise.
+The SDK build must be that version (`scripts/release/version.mjs` sets `VERSION`); `deploy.sh`
+warns otherwise.
 
 ## Local check
 
