@@ -160,9 +160,22 @@ async function mountShares(agent: AgentBackend, shares: ShareAttachment[], host:
  * Keeps `paths` (relative to the share's mount point) on the guest's data disk: each is a
  * directory under /data/.webpod/local<mountPoint>/, owned like the mount point, bind mounted over
  * <mountPoint>/<path> (unless already: a resumed guest keeps its mounts). The FS Worker hides the
- * mount points from the page. Run as root with the initramfs' busybox. Returns stderr on failure.
+ * mount points from the page. Agents with `mount-bind` do it themselves, one Mount each; older
+ * ones run a script as root with the initramfs' busybox (half a second in a cold guest). Returns
+ * the error on failure.
  */
 async function bindLocalPaths(agent: AgentBackend, mountPoint: string, paths: string[]): Promise<string> {
+  if (/(^|\s)mount-bind(\s|$)/.test(agent.agent)) {
+    for (const p of paths) {
+      const target = `${mountPoint}/${p}`.replace(/\/+/g, "/");
+      try {
+        await agent.mount(`/data/.webpod/local${target}`, target, "bind");
+      } catch (e) {
+        return `${target}: ${(e as Error).message}`;
+      }
+    }
+    return "";
+  }
   const bb = "/.webpod/bin/busybox";
   const script =
     `b=${bb}; mp=$1; shift; owner=$($b stat -c %u:%g "$mp"); for p; do d="$mp/$p"; s="/data/.webpod/local$mp/$p"; ` +

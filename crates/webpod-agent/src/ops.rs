@@ -111,8 +111,12 @@ pub fn reseed(unix_ms: u64, entropy: &[u8]) -> io::Result<()> {
 }
 
 /// Mounts `source` on `target`, unless it is mounted there with that type already (a guest init
-/// that still mounts it, or a resumed guest that kept it).
+/// that still mounts it, or a resumed guest that kept it). `fstype` "bind" bind mounts the
+/// directory `source` (agents with `mount-bind`, see [`bind`]).
 pub fn mount(source: &str, target: &str, fstype: &str, options: &str) -> io::Result<()> {
+    if fstype == "bind" {
+        return bind(source, target);
+    }
     if std::fs::read_to_string("/proc/self/mounts")
         .is_ok_and(|m| mounted_in(&m, source, target, fstype))
     {
@@ -142,24 +146,84 @@ pub fn mount(source: &str, target: &str, fstype: &str, options: &str) -> io::Res
     Ok(())
 }
 
-/// Whether `mounts` (the text of /proc/mounts) lists `source` on `target` as `fstype`.
-fn mounted_in(mounts: &str, source: &str, target: &str, fstype: &str) -> bool {
-    // Fields escape space, tab, newline and backslash as octal (\040, \011, \012, \134).
-    let unescape = |f: &str| {
-        f.replace("\\040", " ")
-            .replace("\\011", "\t")
-            .replace("\\012", "\n")
-            .replace("\\134", "\\")
-    };
-    let trim = |p: &str| match p.trim_end_matches('/') {
+/// Bind mounts the directory `source` on `target`, unless something is mounted on `target`
+/// already (a resumed guest keeps its mounts). Both are made if missing; a new `source` is owned
+/// like `target`'s closest existing ancestor (the shared folder's mount point for a nested path
+/// in a new workspace). The SDK keeps a shared folder's local paths (node_modules) on the data
+/// disk so: one round trip, where a shell script spent half a second in a cold guest.
+fn bind(source: &str, target: &str) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let tgt = Path::new(target);
+    // /proc/mounts names a mount by its resolved path (mountpoint(1) resolves symlinks too).
+    let resolved = std::fs::canonicalize(tgt).unwrap_or_else(|_| tgt.to_path_buf());
+    if std::fs::read_to_string("/proc/self/mounts")
+        .is_ok_and(|m| target_mounted(&m, &resolved.to_string_lossy()))
+    {
+        return Ok(());
+    }
+    if !Path::new(source).is_dir() {
+        let owner = tgt
+            .ancestors()
+            .skip(1)
+            .find_map(|a| std::fs::metadata(a).ok())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        std::fs::create_dir_all(source)?;
+        std::os::unix::fs::chown(source, Some(owner.uid()), Some(owner.gid()))?;
+    }
+    std::fs::create_dir_all(tgt)?;
+    let (src, tgt) = (
+        CString::new(Path::new(source).as_os_str().as_bytes())?,
+        CString::new(tgt.as_os_str().as_bytes())?,
+    );
+    // SAFETY: NUL-terminated paths; a bind mount takes no type or data.
+    if unsafe {
+        libc::mount(
+            src.as_ptr(),
+            tgt.as_ptr(),
+            std::ptr::null(),
+            libc::MS_BIND,
+            std::ptr::null(),
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Unescapes a /proc/mounts field (space, tab, newline and backslash are octal: \040, \011,
+/// \012, \134).
+fn unescape(f: &str) -> String {
+    f.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+}
+
+fn trim_slash(p: &str) -> String {
+    match p.trim_end_matches('/') {
         "" => "/".to_string(),
         t => t.to_string(),
-    };
+    }
+}
+
+/// Whether `mounts` (the text of /proc/mounts) has anything mounted on `target`.
+fn target_mounted(mounts: &str, target: &str) -> bool {
+    mounts
+        .lines()
+        .filter_map(|line| line.split(' ').nth(1))
+        .any(|t| trim_slash(&unescape(t)) == trim_slash(target))
+}
+
+/// Whether `mounts` (the text of /proc/mounts) lists `source` on `target` as `fstype`.
+fn mounted_in(mounts: &str, source: &str, target: &str, fstype: &str) -> bool {
     mounts.lines().any(|line| {
         let mut f = line.split(' ');
         match (f.next(), f.next(), f.next()) {
             (Some(s), Some(t), Some(ty)) => {
-                unescape(s) == source && trim(&unescape(t)) == trim(target) && ty == fstype
+                unescape(s) == source
+                    && trim_slash(&unescape(t)) == trim_slash(target)
+                    && ty == fstype
             }
             _ => false,
         }
@@ -168,7 +232,7 @@ fn mounted_in(mounts: &str, source: &str, target: &str, fstype: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::mounted_in;
+    use super::{mounted_in, target_mounted};
 
     #[test]
     fn mounts_are_recognised() {
@@ -182,5 +246,17 @@ mod tests {
         assert!(!mounted_in(mounts, "webpod-ws", "/work", "9p"));
         assert!(mounted_in(mounts, "/dev/vdb", "/my data", "ext4"));
         assert!(mounted_in(mounts, "overlay", "/", "overlay"));
+    }
+
+    #[test]
+    fn bind_targets_are_recognised() {
+        let mounts = "webpod-ws /workspace 9p rw,trans=virtio 0 0\n\
+                      /dev/vdb /workspace/node_modules ext4 rw 0 0\n\
+                      /dev/vdb /my\\040data ext4 rw 0 0\n";
+        assert!(target_mounted(mounts, "/workspace/node_modules"));
+        assert!(target_mounted(mounts, "/workspace/node_modules/"));
+        assert!(target_mounted(mounts, "/my data"));
+        assert!(!target_mounted(mounts, "/workspace/node"));
+        assert!(!target_mounted(mounts, "/workspace/app/node_modules"));
     }
 }

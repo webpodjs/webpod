@@ -68,7 +68,7 @@ strings are `u32 LE length` + bytes (strings UTF-8). Body at most 1 MiB; data ch
   `ca-gate` — a Spawn received while an InstallCa is still in its fast path waits for it (and
   so do the messages after it), so a host may hand the Pod out before CaInstalled and the first
   process still trusts the CA. `fs-replay` — FsReplay is understood. `fs-sync` — the Fs op Sync is
-  understood.
+  understood. `mount-bind` — Mount takes fstype `bind`.
 - Process ids are chosen by the host and unique within a connection.
 - With `pty`, the process gets a new session with the PTY as controlling terminal; stdout carries
   the terminal output, stderr is empty, Ctrl-C is just byte 0x03 on stdin, and CloseStdin sends
@@ -192,7 +192,11 @@ curl, wget, node fetch, requests, urllib, git and Java HttpClient trust the curr
   refused). Mandatory, otherwise every Pod restored from the same snapshot shares its RNG state.
 - **Mount** is `mount(2)` (target created if missing), e.g. the 9p workspace after a restore:
   `Mount { source: "webpod-ws", target: "/workspace", fstype: "9p",
-  options: "trans=virtio,version=9p2000.L,msize=1048576,cache=none" }`.
+  options: "trans=virtio,version=9p2000.L,msize=1048576,cache=none" }`. Skipped when `source` is
+  mounted on `target` with that type already. Fstype `bind` (`mount-bind`) bind mounts the
+  directory `source` on `target` unless something is mounted on `target` already; both are made if
+  missing, a new `source` owned like `target`'s parent: a shared folder's local paths
+  (`node_modules` kept on the data disk) in one round trip.
 
 ## Building
 
