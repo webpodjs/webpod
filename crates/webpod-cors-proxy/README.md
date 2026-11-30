@@ -22,3 +22,10 @@ cargo run -p webpod-cors-proxy -- --no-auth
 - Bodies are streamed both ways, request bodies limited by `--max-body` (default 256 MiB); one
   JSON audit line per request on stdout (tenant, peer, method, URL, result, duration), no payloads.
 - Put a TLS terminator in front, or a CDN: the proxy speaks HTTP/1.1 and HTTP/2 (h2c).
+
+## Behind a TLS-intercepting gateway
+
+Upstream TLS is verified against the web PKI roots. Where egress goes through a gateway that
+re-signs TLS with its own CA (corporate networks, some sandboxes), every HTTPS target fails with
+`invalid peer certificate: UnknownIssuer`; `--extra-ca <pem file>` adds that CA (or a private
+one) to the trusted roots: `webpod-cors-proxy --no-auth --extra-ca /usr/local/share/ca-certificates/gateway.crt`.

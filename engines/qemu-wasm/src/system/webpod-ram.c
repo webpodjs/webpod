@@ -43,7 +43,8 @@ static void webpod_announce_ram(Notifier *notifier, void *data)
 static Notifier webpod_ram_notifier = { .notify = webpod_announce_ram };
 
 /*
- * 1500: INSTANTIATE_NUM of tcg/wasm32.h, overridable with WEBPOD_JIT_THRESHOLD.
+ * 1500: INSTANTIATE_NUM of tcg/wasm32.h, overridable with WEBPOD_JIT_THRESHOLD (host/engine-worker.js
+ * sets 4000 unless the boot message says otherwise: 1500 makes long workloads churn the JIT cache).
  * 15000: MAX_INSTANCE_ALIVE of tcg/wasm32.c, lowered with WEBPOD_JIT_MAX_MODULES (Firefox keeps
  * at most about 16k wasm modules per process: 1 GiB of executable memory, 64 KiB per module).
  */

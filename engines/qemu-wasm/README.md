@@ -126,7 +126,8 @@ from the device, default `org.webpod.agent`) and `blk` (virtio-blk-pci with the 
 `webpod_fs::BlkServer`) and `net` (virtio-net-pci on a `webpod` netdev, MAC from the device or
 `52:54:00:12:34:xx`, `vnet_hdr` must be false; frames for webpod-net's NetStack) are implemented.
 `jitThreshold` in the boot message (demo: `?jit=N`) sets how many TCI executions a TB needs before
-it is compiled to a wasm module (default 1500; `2147483647` = TCI only); `jitMaxModules` how many
+it is compiled to a wasm module (default 4000, set by `engine-worker.js`; the engine alone uses 1500,
+which makes long varied workloads churn the JIT cache; `2147483647` = TCI only); `jitMaxModules` how many
 TB modules are kept alive at most (default 15000, Firefox 5000, see Browser notes); `tbRegions`
 (demo: `?regions=N`) how many TBs are compiled together into one region at most (default 16, `0` =
 one module per TB; see "TB regions"). The engine
