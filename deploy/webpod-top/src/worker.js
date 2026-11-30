@@ -96,7 +96,12 @@ export default {
     if (req.method !== "GET" && req.method !== "HEAD") {
       return new Response("method not allowed\n", { status: 405, headers: { Allow: "GET, HEAD", ...ISOLATION } });
     }
-    const path = decodeURIComponent(new URL(req.url).pathname);
+    let path;
+    try {
+      path = decodeURIComponent(new URL(req.url).pathname);
+    } catch {
+      return new Response("bad request\n", { status: 400, headers: { "Content-Type": "text/plain", ...ISOLATION } });
+    }
     const asset = await env.ASSETS.fetch(req);
     if (asset.status !== 404) return withHeaders(asset, path);
     const r2 = await fromR2(req, env, path);

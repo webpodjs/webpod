@@ -77,4 +77,5 @@ test("R2: ranges, HEAD, 304, 416, 404, 405", async () => {
   assert.equal(r.headers.get("Content-Range"), "bytes */1000");
   assert.equal((await get("/webpod/v1/images/node/missing")).status, 404);
   assert.equal((await get("/", {}, "POST")).status, 405);
+  assert.equal((await get("/%E0%A4%A")).status, 400);
 });
