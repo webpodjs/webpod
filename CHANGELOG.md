@@ -21,7 +21,9 @@ every commit.
 - **Safari: removing a file on `/workspace` no longer fails with EIO**: WebKit sometimes
   refuses to remove a file whose sync access handle was just closed; the removal is now retried
   in the background (an object still left is collected on the next open), and opens it refuses
-  under load are retried too.
+  under load or on a fresh origin are retried, for up to about 8 s while a new file's bytes wait
+  in memory (otter: Safari 27.2 and iOS 26, 33 npm rounds on fresh origins after the fix, 1
+  failure, then none with the longer retries).
 - **A full origin is ENOSPC on `/workspace`, not EIO**: OPFS writes refused with
   `QuotaExceededError` (the origin's quota used up; WebKit gives a cross-origin frame a tenth of the
   top origin's) or that make no progress reach the guest as ENOSPC ("No space left on device") and
