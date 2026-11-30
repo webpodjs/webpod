@@ -59,7 +59,7 @@ fn write_at(h: &FileSystemSyncAccessHandle, offset: u64, data: &[u8]) -> Result<
             .write_with_u8_array_and_options(&data[done..], &o)
             .map_err(js_err)? as usize;
         if n == 0 {
-            return Err(Error::Io("OPFS write made no progress (quota?)".into()));
+            return Err(Error::NoSpace("OPFS write made no progress".into()));
         }
         done += n;
     }
@@ -105,7 +105,7 @@ struct Creating {
     started: bool,
     removed: bool,
     /// The creation failed: the bytes stay here and `flush` reports it.
-    error: Option<String>,
+    error: Option<Error>,
     waiters: Vec<Function>,
 }
 
@@ -154,8 +154,12 @@ pub struct Failures {
 
 /// The DOMException name of an OPFS error (`js_err` formats it as "<name>: <message>").
 fn error_name(e: &Error) -> String {
-    let s = e.to_string();
-    s.split(':').next().unwrap_or_default().trim().to_string()
+    match e {
+        Error::Io(m) | Error::NoSpace(m) => {
+            m.split(':').next().unwrap_or_default().trim().to_string()
+        }
+        e => e.to_string(),
+    }
 }
 
 impl Default for Background {
@@ -337,7 +341,7 @@ impl Background {
                         b.created.push((ino, h));
                     }
                     Err(e) => {
-                        c.error = Some(e.to_string());
+                        c.error = Some(e);
                         c.started = false;
                         b.creating.insert(ino, c);
                     }
@@ -728,8 +732,14 @@ impl ContentStore for OpfsContent {
             let _ = JsFuture::from(p).await;
         }
         if let Some(c) = self.bg.borrow().creating.get(&ino) {
-            if let Some(e) = &c.error {
-                return Err(Error::Io(format!("creating content object {ino}: {e}")));
+            match &c.error {
+                Some(Error::NoSpace(m)) => {
+                    return Err(Error::NoSpace(format!(
+                        "creating content object {ino}: {m}"
+                    )));
+                }
+                Some(e) => return Err(Error::Io(format!("creating content object {ino}: {e}"))),
+                None => {}
             }
         }
         if let Some((_, h)) = self.open.iter().find(|(n, _)| *n == ino) {

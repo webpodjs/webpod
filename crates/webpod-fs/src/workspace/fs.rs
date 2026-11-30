@@ -129,7 +129,111 @@ fn valid_name(name: &[u8]) -> R<()> {
     Ok(())
 }
 
+/// A node's state apart from its directory entries, xattrs and inline contents.
+struct Meta {
+    attr: Attr,
+    parent: Ino,
+    name: Vec<u8>,
+}
+
+/// What a structural operation changed in memory, put back when its log record cannot be
+/// written (ENOSPC, EIO): the failed operation then has no effect at all.
+#[derive(Default)]
+struct Undo {
+    /// Nodes as they were before the operation (the first capture of each wins).
+    meta: Vec<(Ino, Meta)>,
+    /// Inodes the operation made (dropped again).
+    added: Vec<Ino>,
+    /// Nodes the operation deleted (put back).
+    removed: Vec<Node>,
+    /// Directory entries the operation inserted (dropped) and erased (put back).
+    inserted: Vec<(Ino, Vec<u8>)>,
+    erased: Vec<(Ino, Vec<u8>, Ino)>,
+    inline_bytes: Option<u64>,
+    /// Whether these inodes were dirty.
+    dirty: Vec<(Ino, bool)>,
+    /// An xattr's previous value (`None`: it did not exist).
+    xattr: Option<(Ino, Vec<u8>, Option<Vec<u8>>)>,
+    /// A file's previous inline contents.
+    inline: Option<(Ino, Vec<u8>)>,
+}
+
 impl<C: ContentStore, L: LogFile> Workspace<C, L> {
+    /// Records `ino`'s state in `u` before the operation changes it.
+    fn save(&self, u: &mut Undo, ino: Ino) {
+        if u.meta.iter().any(|(i, _)| *i == ino) {
+            return;
+        }
+        if let Some(n) = self.nodes.get(&ino) {
+            let meta = Meta {
+                attr: n.attr,
+                parent: n.parent,
+                name: n.name.clone(),
+            };
+            u.meta.push((ino, meta));
+        }
+    }
+
+    /// Puts back what an operation changed (see [`Undo`]).
+    fn undo(&mut self, u: Undo) {
+        for ino in u.added {
+            self.nodes.remove(&ino);
+            self.dirty.remove(&ino);
+        }
+        for (dir, name) in u.inserted {
+            if let Some(d) = self.nodes.get_mut(&dir) {
+                d.entries.remove(&name);
+            }
+        }
+        for n in u.removed {
+            self.nodes.insert(n.attr.ino, n);
+        }
+        for (dir, name, ino) in u.erased {
+            if let Some(d) = self.nodes.get_mut(&dir) {
+                d.entries.insert(name, ino);
+            }
+        }
+        for (ino, m) in u.meta {
+            if let Some(n) = self.nodes.get_mut(&ino) {
+                (n.attr, n.parent, n.name) = (m.attr, m.parent, m.name);
+            }
+        }
+        if let Some(b) = u.inline_bytes {
+            self.inline_bytes = b;
+        }
+        for (ino, dirty) in u.dirty {
+            if dirty {
+                self.dirty.insert(ino);
+            } else {
+                self.dirty.remove(&ino);
+            }
+        }
+        if let Some((ino, name, value)) = u.xattr {
+            if let Some(n) = self.nodes.get_mut(&ino) {
+                match value {
+                    Some(v) => n.xattrs.insert(name, v),
+                    None => n.xattrs.remove(&name),
+                };
+            }
+        }
+        if let Some((ino, data)) = u.inline {
+            if let Some(n) = self.nodes.get_mut(&ino) {
+                n.inline = Some(data);
+            }
+        }
+    }
+
+    /// Logs `ops`; when that fails, puts back what `u` recorded and returns the error.
+    async fn commit(&mut self, ops: &[Op], u: Undo) -> R<()> {
+        match self.log.append(ops).await {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.undo(u);
+                Err(e.into())
+            }
+        }
+    }
+
     /// Opens a workspace from its log files and content store, replaying the log, dropping a
     /// torn tail, and garbage-collecting orphans (inodes unlinked while open, content objects
     /// without an inode) left by a crash.
@@ -367,9 +471,10 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         n.pins = n.pins.saturating_sub(1);
         if n.pins == 0 && n.attr.nlink == 0 {
             let inline = n.inline.as_ref().map(|d| d.len() as u64);
-            self.nodes.remove(&ino);
-            self.dirty.remove(&ino);
-            self.log.append(&[Op::Del(ino)]).await?;
+            let mut u = Undo::default();
+            u.dirty.push((ino, self.dirty.remove(&ino)));
+            u.removed.push(self.nodes.remove(&ino).expect("exists"));
+            self.commit(&[Op::Del(ino)], u).await?;
             match inline {
                 Some(len) => self.inline_bytes -= len,
                 None => self.content.remove(ino).await?,
@@ -393,12 +498,9 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         if matches!(kind, Kind::Dir | Kind::Symlink) {
             return Err(Errno::EINVAL);
         }
-        let ino = self.add_entry(dir, name, kind, perm, uid, gid).await?;
-        if rdev != 0 {
-            self.node_mut(ino)?.attr.rdev = rdev;
-            let op = self.put(ino);
-            self.log.append(&[op]).await?;
-        }
+        let ino = self
+            .add_entry_with(dir, name, kind, perm, uid, gid, &[], rdev)
+            .await?;
         self.getattr(ino)
     }
 
@@ -422,7 +524,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             return Err(Errno::ENAMETOOLONG);
         }
         let ino = self
-            .add_entry_with(dir, name, Kind::Symlink, 0o777, uid, gid, target)
+            .add_entry_with(dir, name, Kind::Symlink, 0o777, uid, gid, target, 0)
             .await?;
         self.getattr(ino)
     }
@@ -436,7 +538,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         uid: u32,
         gid: u32,
     ) -> R<Ino> {
-        self.add_entry_with(dir, name, kind, perm, uid, gid, &[])
+        self.add_entry_with(dir, name, kind, perm, uid, gid, &[], 0)
             .await
     }
 
@@ -450,6 +552,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         uid: u32,
         gid: u32,
         target: &[u8],
+        rdev: u64,
     ) -> R<Ino> {
         valid_name(name)?;
         let d = self.dir(dir)?;
@@ -467,16 +570,25 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         n.name = name.to_vec();
         n.target = target.to_vec();
         n.attr.size = target.len() as u64;
+        n.attr.rdev = rdev;
         let inline = kind == Kind::File && self.inline_bytes < INLINE_BUDGET;
         if inline {
             n.inline = Some(Vec::new());
         }
+        let mut u = Undo::default();
+        self.save(&mut u, dir);
         self.nodes.insert(ino, n);
-        if kind == Kind::File && !inline {
-            self.content.create(ino).await?;
+        u.added.push(ino);
+        let object = kind == Kind::File && !inline;
+        if object {
+            if let Err(e) = self.content.create(ino).await {
+                self.undo(u);
+                return Err(e.into());
+            }
         }
         let d = self.node_mut(dir)?;
         d.entries.insert(name.to_vec(), ino);
+        u.inserted.push((dir, name.to_vec()));
         d.attr.mtime = now;
         d.attr.ctime = now;
         if kind == Kind::Dir {
@@ -491,7 +603,12 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             },
             self.put(dir),
         ];
-        self.log.append(&ops).await?;
+        if let Err(e) = self.commit(&ops, u).await {
+            if object {
+                let _ = self.content.remove(ino).await;
+            }
+            return Err(e);
+        }
         let path = self.entry_path(dir, name);
         self.event(EventKind::Create, path, kind == Kind::Dir);
         Ok(ino)
@@ -511,8 +628,12 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             return Err(Errno::EMLINK);
         }
         let now = self.now();
+        let mut u = Undo::default();
+        self.save(&mut u, dir);
+        self.save(&mut u, ino);
         let d = self.node_mut(dir)?;
         d.entries.insert(name.to_vec(), ino);
+        u.inserted.push((dir, name.to_vec()));
         d.attr.mtime = now;
         d.attr.ctime = now;
         let n = self.node_mut(ino)?;
@@ -532,7 +653,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             self.put(dir),
             self.put(ino),
         ];
-        self.log.append(&ops).await?;
+        self.commit(&ops, u).await?;
         let path = self.entry_path(dir, name);
         self.event(EventKind::Create, path, false);
         self.getattr(ino)
@@ -540,7 +661,15 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
 
     /// Drops one link to `ino`, which was just removed from `dir/name`. Returns the log ops and
     /// whether its content must be removed after logging.
-    fn drop_link(&mut self, ino: Ino, dir: Ino, name: &[u8], now: Timespec) -> (Vec<Op>, bool) {
+    fn drop_link(
+        &mut self,
+        ino: Ino,
+        dir: Ino,
+        name: &[u8],
+        now: Timespec,
+        u: &mut Undo,
+    ) -> (Vec<Op>, bool) {
+        self.save(u, ino);
         let n = self.nodes.get_mut(&ino).expect("linked inode exists");
         n.attr.ctime = now;
         if n.attr.kind == Kind::Dir {
@@ -551,9 +680,11 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         if n.attr.nlink == 0 {
             if n.pins == 0 || n.attr.kind == Kind::Dir {
                 let file = n.attr.kind == Kind::File && n.inline.is_none();
-                self.inline_bytes -= n.inline.as_ref().map_or(0, |d| d.len() as u64);
-                self.nodes.remove(&ino);
-                self.dirty.remove(&ino);
+                let freed = n.inline.as_ref().map_or(0, |d| d.len() as u64);
+                u.inline_bytes.get_or_insert(self.inline_bytes);
+                self.inline_bytes -= freed;
+                u.dirty.push((ino, self.dirty.remove(&ino)));
+                u.removed.push(self.nodes.remove(&ino).expect("exists"));
                 return (vec![Op::Del(ino)], file);
             }
             return (vec![self.put(ino)], false);
@@ -588,8 +719,11 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         }
         let path = self.entry_path(dir, name);
         let now = self.now();
+        let mut u = Undo::default();
+        self.save(&mut u, dir);
         let d = self.node_mut(dir)?;
         d.entries.remove(name);
+        u.erased.push((dir, name.to_vec(), ino));
         d.attr.mtime = now;
         d.attr.ctime = now;
         if rmdir {
@@ -602,9 +736,9 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             },
             self.put(dir),
         ];
-        let (more, remove) = self.drop_link(ino, dir, name, now);
+        let (more, remove) = self.drop_link(ino, dir, name, now, &mut u);
         ops.extend(more);
-        self.log.append(&ops).await?;
+        self.commit(&ops, u).await?;
         if remove {
             self.content.remove(ino).await?;
         }
@@ -657,9 +791,14 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         let now = self.now();
         let mut ops = Vec::new();
         let mut remove_content = None;
+        let mut u = Undo::default();
+        self.save(&mut u, odir);
+        self.save(&mut u, ndir);
+        self.save(&mut u, src);
         if let Some(dst) = dst {
             let d = self.node_mut(ndir)?;
             d.entries.remove(nname);
+            u.erased.push((ndir, nname.to_vec(), dst));
             if src_dir {
                 d.attr.nlink -= 1;
             }
@@ -667,7 +806,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
                 dir: ndir,
                 name: nname.to_vec(),
             });
-            let (more, remove) = self.drop_link(dst, ndir, nname, now);
+            let (more, remove) = self.drop_link(dst, ndir, nname, now, &mut u);
             ops.extend(more);
             if remove {
                 remove_content = Some(dst);
@@ -675,6 +814,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         }
         let o = self.node_mut(odir)?;
         o.entries.remove(oname);
+        u.erased.push((odir, oname.to_vec(), src));
         o.attr.mtime = now;
         o.attr.ctime = now;
         if src_dir {
@@ -682,6 +822,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         }
         let n = self.node_mut(ndir)?;
         n.entries.insert(nname.to_vec(), src);
+        u.inserted.push((ndir, nname.to_vec()));
         n.attr.mtime = now;
         n.attr.ctime = now;
         if src_dir {
@@ -706,7 +847,7 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             ops.push(self.put(ndir));
         }
         ops.push(self.put(src));
-        self.log.append(&ops).await?;
+        self.commit(&ops, u).await?;
         if let Some(ino) = remove_content {
             self.content.remove(ino).await?;
         }
@@ -731,9 +872,20 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             {
                 self.spill(ino).await?;
             }
-            if self.nodes[&ino].inline.is_none() {
-                // Shrink, or clear any stale tail before growing (zeros must read back).
-                self.content.truncate(ino, size.min(old_size)).await?;
+            if self.nodes[&ino].inline.is_none() && size >= old_size {
+                // Clear any stale tail before growing (zeros must read back). A shrink cuts the
+                // object only once logged: a failed setattr keeps every byte.
+                self.content.truncate(ino, old_size).await?;
+            }
+        }
+        // After a spill: the node stays spilled (and dirty) if the log append fails.
+        let mut u = Undo::default();
+        self.save(&mut u, ino);
+        u.dirty.push((ino, self.dirty.contains(&ino)));
+        if set.size.is_some() {
+            if let Some(d) = &self.nodes[&ino].inline {
+                u.inline = Some((ino, d.clone()));
+                u.inline_bytes = Some(self.inline_bytes);
             }
         }
         let now = self.now();
@@ -772,9 +924,13 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         }
         a.ctime = now;
         let attr = *a;
+        let shrink_object = n.inline.is_none() && set.size.is_some_and(|s| s < old_size);
         self.dirty.remove(&ino);
         let op = self.put(ino);
-        self.log.append(&[op]).await?;
+        self.commit(&[op], u).await?;
+        if shrink_object {
+            self.content.truncate(ino, attr.size).await?;
+        }
         if set.size.is_some() || set.mtime.is_some() {
             let path = self.primary_path(ino);
             self.event(EventKind::Modify, path, attr.kind == Kind::Dir);
@@ -882,11 +1038,20 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
     pub async fn fsync(&mut self, ino: Ino) -> R<()> {
         self.node(ino)?;
         if self.dirty.remove(&ino) {
-            if self.nodes[&ino].inline.is_none() {
-                self.content.flush(ino).await?;
+            // Still dirty if this fails: a later fsync or sync logs it.
+            let flushed = if self.nodes[&ino].inline.is_none() {
+                self.content.flush(ino).await
+            } else {
+                Ok(())
+            };
+            let logged = match flushed {
+                Ok(()) => self.log.append(&[self.put(ino)]).await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = logged {
+                self.dirty.insert(ino);
+                return Err(e.into());
             }
-            let op = self.put(ino);
-            self.log.append(&[op]).await?;
         }
         self.log.flush().await?;
         Ok(())
@@ -895,9 +1060,14 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
     /// Makes everything durable, compacting the log when it has grown.
     pub async fn sync(&mut self) -> R<()> {
         let dirty: Vec<Ino> = std::mem::take(&mut self.dirty).into_iter().collect();
+        // Still dirty if this fails: the next sync logs them.
+        let mut flushed = Ok(());
         for &ino in &dirty {
             if self.nodes.get(&ino).is_some_and(|n| n.inline.is_none()) {
-                self.content.flush(ino).await?;
+                flushed = self.content.flush(ino).await;
+                if flushed.is_err() {
+                    break;
+                }
             }
         }
         let ops: Vec<Op> = dirty
@@ -905,8 +1075,14 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             .filter(|i| self.nodes.contains_key(i))
             .map(|&i| self.put(i))
             .collect();
-        if !ops.is_empty() {
-            self.log.append(&ops).await?;
+        let logged = match flushed {
+            Ok(()) if !ops.is_empty() => self.log.append(&ops).await,
+            other => other,
+        };
+        if let Err(e) = logged {
+            self.dirty
+                .extend(dirty.into_iter().filter(|i| self.nodes.contains_key(i)));
+            return Err(e.into());
         }
         if self.log.wants_compaction() {
             let snap = snapshot(&self.nodes);
@@ -978,22 +1154,26 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
             return Err(Errno::ENODATA);
         }
         let now = self.now();
+        let mut u = Undo::default();
+        self.save(&mut u, ino);
         let n = self.node_mut(ino)?;
-        n.xattrs.insert(name.to_vec(), value.to_vec());
+        let old = n.xattrs.insert(name.to_vec(), value.to_vec());
+        u.xattr = Some((ino, name.to_vec(), old));
         n.attr.ctime = now;
         let op = self.put(ino);
-        self.log.append(&[op]).await?;
-        Ok(())
+        self.commit(&[op], u).await
     }
 
     pub async fn removexattr(&mut self, ino: Ino, name: &[u8]) -> R<()> {
         let now = self.now();
+        let mut u = Undo::default();
+        self.save(&mut u, ino);
         let n = self.nodes.get_mut(&ino).ok_or(Errno::ENOENT)?;
-        n.xattrs.remove(name).ok_or(Errno::ENODATA)?;
+        let old = n.xattrs.remove(name).ok_or(Errno::ENODATA)?;
+        u.xattr = Some((ino, name.to_vec(), Some(old)));
         n.attr.ctime = now;
         let op = self.put(ino);
-        self.log.append(&[op]).await?;
-        Ok(())
+        self.commit(&[op], u).await
     }
 
     pub fn statfs(&self) -> StatFs {

@@ -8,8 +8,8 @@ const dec = new TextDecoder();
 const checks = [];
 const check = (name, ok, detail) => checks.push(detail === undefined ? { name, ok: !!ok } : { name, ok: !!ok, detail });
 
-function startWorker() {
-  const w = new Worker("/dist/worker.js", { type: "module" });
+function startWorker(url = "/dist/worker.js") {
+  const w = new Worker(url, { type: "module" });
   const waiters = [];
   const logs = [];
   w.onmessage = ({ data }) => {
@@ -84,8 +84,8 @@ function p9(type, tag, ...fields) {
 }
 const u16 = (v) => [2, v], u32 = (v) => [4, v], u64 = (v) => [8, v];
 
-async function boot(image, extra = {}) {
-  const wk = startWorker();
+async function boot(image, extra = {}, workerUrl) {
+  const wk = startWorker(workerUrl);
   const init = { type: "init", podId: "e2e", imageUrl: "/fixture/root.img", dataSize: 64 << 20, workspace: { uid: 1000, gid: 1000, msize: 65536 }, ...extra };
   const vol = await wk.request(init, (m) => m.type === "volumes" || m.type === "error");
   const r = rings();
@@ -512,6 +512,31 @@ async function run() {
       ["synced", "empty", "later"].includes(syState), { errors, states, synced: syState });
     timings.crash = { ...states, synced: syState };
     rfs.close();
+  }
+
+  // Out of storage: OPFS writes failing with QuotaExceededError (a full origin, or the tenth of the
+  // quota WebKit gives a cross-origin frame) reach the guest as ENOSPC, not EIO (here at the
+  // create, whose metadata record cannot be written); once there is room again, creating, writing
+  // and syncing work again.
+  if (wsPersistent) {
+    await wk.request({ type: "stop" }, (m) => m.type === "stopped");
+    wk.w.terminate();
+    ({ wk, vol, r } = await boot(image, {}, "/test/quota-worker.js"));
+    const qs = r.dev(2);
+    await exchange(qs, [p9(100, 0xffff, u32(65536), "9P2000.L"), p9(104, 1, u32(0), u32(0xffffffff), "u", "", u32(1000))]);
+    const quota = (armed) => wk.request({ type: "test-quota", armed }, (m) => m.type === "test-quota");
+    const big = pattern(40000, 7);
+    await quota(true);
+    const create = (tag, name) => [p9(110, tag, u32(0), u32(990), u16(0)), p9(14, tag + 1, u32(990), name, u32(0o102), u32(0o644), u32(1000)),
+      p9(118, tag + 2, u32(990), u64(0), u32(big.length), big), p9(50, tag + 3, u32(990), u32(0))];
+    const ecode = (m) => (m[4] === 7 ? new DataView(m.buffer, m.byteOffset).getUint32(7, true) : 0);
+    rep = await exchange(qs, create(2, "q.bin"));
+    check("out of quota: the guest gets ENOSPC", rep.length === 4 && rep.some((m) => ecode(m) === 28) && !rep.some((m) => ecode(m) === 5), rep.map((m) => [m[4], ecode(m)]));
+    await quota(false);
+    rep = await exchange(qs, [p9(120, 10, u32(990)), ...create(11, "q2.bin"), p9(116, 15, u32(990), u64(39990), u32(100))]);
+    const rd = rep[5];
+    check("with room again, a create, write and fsync succeed and the file reads back", rep.map((m) => m[4]).join() === "121,111,15,119,51,117" &&
+      sameBytes(rd.subarray(11, 11 + new DataView(rd.buffer, rd.byteOffset).getUint32(7, true)), big.subarray(39990)), rep.map((m) => [m[4], ecode(m)]));
   }
   await wk.request({ type: "stop" }, (m) => m.type === "stopped");
   return { ok: checks.every((x) => x.ok), crossOriginIsolated, workspace: wsPersistent ? "opfs" : "memory", timings, checks, logs: wk.logs };

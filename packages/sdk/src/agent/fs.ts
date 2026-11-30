@@ -14,6 +14,7 @@ const ERRNO: Record<number, WebPodErrorCode> = {
   20: "ENOTDIR",
   21: "EISDIR",
   22: "EINVAL",
+  28: "ENOSPC",
   39: "ENOTEMPTY",
 };
 

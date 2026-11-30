@@ -187,7 +187,7 @@ fn write_at(h: &FileSystemSyncAccessHandle, at: u64, mut buf: &[u8]) -> Result<(
             .write_with_u8_array_and_options(buf, &opts)
             .map_err(js_err)? as usize;
         if n == 0 {
-            return Err(Error::Io("OPFS write made no progress (quota?)".into()));
+            return Err(Error::NoSpace("OPFS write made no progress".into()));
         }
         buf = &buf[n..];
         at += n as f64;

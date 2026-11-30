@@ -76,9 +76,9 @@ pub(crate) async fn write_file(
             o.set_at(done as f64);
             let n = h.write_with_u8_array_and_options(&data[done..], &o)? as usize;
             if n == 0 {
-                return Err(wasm_bindgen::JsValue::from_str(
-                    "OPFS write made no progress (quota?)",
-                ));
+                let e = js_sys::Error::new("OPFS write made no progress");
+                e.set_name("QuotaExceededError");
+                return Err(e.into());
             }
             done += n;
         }
