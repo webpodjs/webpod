@@ -19,7 +19,8 @@ every commit.
   returned it and WebKit holds a Response's body stream from native code. The SDK now drops the
   promise's resolvers once used; the preview service worker had the same cycle for every preview
   request. Safari 27.2, 5 min of inbound soak: 0 of 11424 Responses left after a collection, the
-  content process flat after the first minute (was +13 to 25 MB a minute); Linux WebKit: 2 of
+  content process flat after the first minute (was +13 to 25 MB a minute); iOS 26 Simulator,
+  14 min (about 50,000 requests): 285 to 324 MB (was +23 to 35 MB a minute); Linux WebKit: 2 of
   1272 (was all of them).
 
 ## v0.1.1 (2026-11-30)
@@ -108,8 +109,8 @@ are made for it.
 - **Safari and iOS: memory grows with `pod.fetch()` calls** (as in 0.1.0): WebKit keeps about
   10 KB per `pod.fetch()` until the pod is disposed (iOS 26 Simulator: +35 MB a minute at about 55
   requests a second, released after `dispose()`; Safari's content process reached 2.8 GB in a
-  60 min soak). Guest egress (bulk transfers, many short connections) does not grow. Under
-  investigation.
+  60 min soak). Guest egress (bulk transfers, many short connections) does not grow. Fixed in
+  0.1.2.
 
 ## v0.1.0 (2026-11-30)
 
