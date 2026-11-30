@@ -427,3 +427,37 @@ async fn udp_echo_and_stream_limits() {
         matches!(next(&mut ws).await.unwrap(), Frame::Rst { stream: 1, code, .. } if code == Code::Unsupported as u16)
     );
 }
+
+#[tokio::test]
+async fn silent_and_oversized_connections_are_closed() {
+    let (addr, _) = relay(|c| c.hello_timeout = Duration::from_millis(300)).await;
+
+    // A TCP connection that never completes the WebSocket handshake is dropped.
+    let mut raw = TcpStream::connect(addr).await.unwrap();
+    let mut buf = [0u8; 16];
+    let n = tokio::time::timeout(Duration::from_secs(5), raw.read(&mut buf))
+        .await
+        .expect("relay kept a silent connection open")
+        .unwrap_or(0);
+    assert_eq!(n, 0);
+
+    // A first message far above any valid frame is refused before it is buffered, even when it
+    // starts with a valid HELLO.
+    let mut req = format!("ws://{addr}/v1/connect")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut()
+        .insert("sec-websocket-protocol", "webpod-relay.v1".parse().unwrap());
+    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    let mut big = Frame::Hello {
+        version: 1,
+        token: token(|_| {}),
+    }
+    .encode();
+    big.resize(1 << 20, 0);
+    let _ = ws.send(Message::binary(big)).await;
+    match next(&mut ws).await {
+        None | Some(Frame::GoAway { .. }) => {}
+        other => panic!("oversized HELLO accepted: {other:?}"),
+    }
+}

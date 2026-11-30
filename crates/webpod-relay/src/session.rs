@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
@@ -14,6 +14,7 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use webpod_relay_proto::policy::{AllowRule, Denial, Policy};
 use webpod_relay_proto::{
     Code, FEATURE_UDP, Frame, MAX_DATA, MAX_DATAGRAM, Proto, SUBPROTOCOL, VERSION,
@@ -23,6 +24,11 @@ use crate::Shared;
 use crate::auth::{self, Claims};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
+
+/// Largest WebSocket message a client may send. The largest frames are HELLO (6 + 4 + a token of at
+/// most 64 KiB) and DATA (6 + MAX_DATA); tungstenite's default (64 MiB) would let unauthenticated
+/// connections make the relay buffer that much each.
+const MAX_MESSAGE: usize = 128 * 1024;
 
 /// Relay -> client credit for one stream.
 struct Credit {
@@ -97,6 +103,9 @@ struct StreamCtl {
     credit: Arc<Credit>,
     /// Client -> relay bytes not yet acknowledged with WINDOW.
     unacked: Arc<AtomicU64>,
+    /// Set once the stream's tenant slot is given back: by its task when it ends, or by the
+    /// session when it resets or aborts it, whichever comes first.
+    released: Arc<AtomicBool>,
     task: JoinHandle<()>,
 }
 
@@ -149,9 +158,17 @@ pub(crate) async fn run(
     shared: Arc<Shared>,
 ) -> Result<(), Error> {
     tcp.set_nodelay(true)?;
-    let ws = tokio_tungstenite::accept_hdr_async(tcp, negotiate).await?;
-    let (mut sink, mut stream) = ws.split();
     let config = &shared.config;
+    let ws_config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_MESSAGE))
+        .max_frame_size(Some(MAX_MESSAGE));
+    let ws = tokio::time::timeout(
+        config.hello_timeout,
+        tokio_tungstenite::accept_hdr_async_with_config(tcp, negotiate, Some(ws_config)),
+    )
+    .await
+    .map_err(|_| "WebSocket handshake timed out")??;
+    let (mut sink, mut stream) = ws.split();
 
     // HELLO
     let first = tokio::time::timeout(config.hello_timeout, stream.next()).await;
@@ -274,7 +291,7 @@ pub(crate) async fn run(
     };
     for (_, s) in streams.drain() {
         s.task.abort();
-        release_tenant(&shared, &ctx.claims.sub);
+        release_tenant(&shared, &ctx.claims.sub, &s.released);
     }
     drop(out_tx);
     drop(ctx);
@@ -282,7 +299,11 @@ pub(crate) async fn run(
     result
 }
 
-fn release_tenant(shared: &Shared, tenant: &str) {
+/// Gives back a stream's tenant slot, once per stream.
+fn release_tenant(shared: &Shared, tenant: &str, released: &AtomicBool) {
+    if released.swap(true, Ordering::AcqRel) {
+        return;
+    }
     let mut t = shared.tenants.lock().expect("tenant lock");
     if let Some(n) = t.get_mut(tenant) {
         *n = n.saturating_sub(1);
@@ -355,8 +376,9 @@ async fn handle(
                 notify: Notify::new(),
             });
             let unacked = Arc::new(AtomicU64::new(0));
+            let released = Arc::new(AtomicBool::new(false));
             let c = ctx.clone();
-            let (cr, un) = (credit.clone(), unacked.clone());
+            let (cr, un, rel) = (credit.clone(), unacked.clone(), released.clone());
             let task = tokio::spawn(async move {
                 let started = Instant::now();
                 let mut stats = Stats::default();
@@ -386,7 +408,7 @@ async fn handle(
                     }
                 };
                 audit(&c, stream, proto, &host, port, &stats, started, code);
-                release_tenant(&c.shared, &c.claims.sub);
+                release_tenant(&c.shared, &c.claims.sub, &rel);
                 let _ = c.done.send(stream);
             });
             streams.insert(
@@ -395,6 +417,7 @@ async fn handle(
                     tx,
                     credit,
                     unacked,
+                    released,
                     task,
                 },
             );
@@ -410,7 +433,7 @@ async fn handle(
                         .await;
                     if let Some(s) = streams.remove(&stream) {
                         s.task.abort();
-                        release_tenant(&ctx.shared, &ctx.claims.sub);
+                        release_tenant(&ctx.shared, &ctx.claims.sub, &s.released);
                     }
                     return None;
                 }
@@ -425,7 +448,7 @@ async fn handle(
         Frame::Rst { stream, .. } => {
             if let Some(s) = streams.remove(&stream) {
                 s.task.abort();
-                release_tenant(&ctx.shared, &ctx.claims.sub);
+                release_tenant(&ctx.shared, &ctx.claims.sub, &s.released);
             }
         }
         Frame::Window { stream, increment } => {
