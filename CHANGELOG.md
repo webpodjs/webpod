@@ -18,8 +18,9 @@ every commit.
   on iOS 26), because the stream's callbacks could reach the Response through the promise that
   returned it and WebKit holds a Response's body stream from native code. The SDK now drops the
   promise's resolvers once used; the preview service worker had the same cycle for every preview
-  request. Linux WebKit: 2 of 1272 Responses left after a collection (was all of them), the
-  content process no longer grows.
+  request. Safari 27.2, 5 min of inbound soak: 0 of 11424 Responses left after a collection, the
+  content process flat after the first minute (was +13 to 25 MB a minute); Linux WebKit: 2 of
+  1272 (was all of them).
 
 ## v0.1.1 (2026-11-30)
 
