@@ -12,8 +12,9 @@ every commit.
   was QEMU's `qemu64`, without SSSE3, SSE4.1, SSE4.2 and POPCNT, so node's V8 had no Wasm SIMD
   (`es-module-lexer`: "Wasm SIMD unsupported"). The engine now passes `-cpu
   qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt` (x86-64-v2), and V8's code is faster with it too (about
-  10 % on node workloads). Memory snapshots record the model (binding key `cpu`): boot snapshots
-  have to be made again with this engine.
+  10 % on node workloads); the first `node` after a boot may take about 0.3-0.5 s longer (0.8 s
+  after a cold boot). Memory snapshots record the model (binding key `cpu`): boot snapshots have to
+  be made again with this engine.
 - **A first boot with `/workspace` is about 0.4 s faster again**: the agent
   binds a shared folder's local paths itself (Mount with fstype `bind`, agents with
   `mount-bind`) instead of a busybox script whose commands are slow in a guest whose JIT is still
