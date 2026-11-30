@@ -2,7 +2,9 @@
 // of the pod owned by a page, through that page's net Worker. Served standalone as
 // dist/preview-serviceworker.js (classic script, no imports; the port protocol mirrors
 // net/protocol.ts). Query parameters: coep=require-corp|credentialless|none (header added to
-// preview responses so they can load inside cross-origin isolated pages; default require-corp).
+// preview responses so they can load inside cross-origin isolated pages; default require-corp),
+// corp=same-origin|cross-origin (Cross-Origin-Resource-Policy of responses without one; default
+// same-origin, cross-origin on a preview origin of its own, see preview-relay.ts).
 //
 // - Absolute-path subresources and links from a preview document (`/assets/app.js`) are routed to
 //   the same pod/port by client id or Referer; navigations are redirected back under the prefix.
@@ -23,6 +25,7 @@
     | { t: "error"; message: string };
 
   const coep = new URL(sw.location.href).searchParams.get("coep") ?? "require-corp";
+  const corp = new URL(sw.location.href).searchParams.get("corp") === "cross-origin" ? "cross-origin" : "same-origin";
   const scopePath = () => new URL(sw.registration.scope).pathname;
   const prefix = () => scopePath() + "__webpod/";
   const SKIP_REQ = new Set(["host", "connection", "keep-alive", "transfer-encoding", "te", "upgrade", "content-length", "accept-encoding"]);
@@ -164,7 +167,7 @@
     if (url.origin !== sw.location.origin) return;
     if (url.pathname === prefix() + "__shim.js") {
       (event as FetchEvent & { webpodHandled?: boolean }).webpodHandled = true;
-      event.respondWith(new Response(SHIM, { headers: { "content-type": "text/javascript", "cross-origin-resource-policy": "same-origin" } }));
+      event.respondWith(new Response(SHIM, { headers: { "content-type": "text/javascript", "cross-origin-resource-policy": corp } }));
       return;
     }
     let base = baseOf(url.pathname);
@@ -224,7 +227,7 @@
   function page(status: number, title: string, detail: string): Response {
     const esc = (s: string) => s.replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
     const html = `<!doctype html><meta charset="utf-8"><title>${esc(title)}</title><body style="font:15px system-ui;margin:2em"><h1>${esc(title)}</h1><p>${esc(detail)}</p>`;
-    const headers: Record<string, string> = { "content-type": "text/html; charset=utf-8", "x-webpod-error": status === 503 ? "pod-not-running" : "guest", "cross-origin-resource-policy": "same-origin" };
+    const headers: Record<string, string> = { "content-type": "text/html; charset=utf-8", "x-webpod-error": status === 503 ? "pod-not-running" : "guest", "cross-origin-resource-policy": corp };
     // Like guest responses: without it an isolated page blocks the error page instead of showing it.
     if (coep !== "none") headers["cross-origin-embedder-policy"] = coep;
     return new Response(html, { status, headers });
@@ -344,7 +347,7 @@
             }
           }
           if (coep !== "none") h.set("cross-origin-embedder-policy", coep);
-          if (!h.has("cross-origin-resource-policy")) h.set("cross-origin-resource-policy", "same-origin");
+          if (!h.has("cross-origin-resource-policy")) h.set("cross-origin-resource-policy", corp);
           const nullBody = request.method === "HEAD" || NULL_BODY.has(m.status);
           let stream: ReadableStream<Uint8Array> | null = nullBody
             ? null

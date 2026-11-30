@@ -32,21 +32,24 @@
       "default": "./dist/testing/index.js"
     },
     "./coi-serviceworker.js": "./dist/coi-serviceworker.js",
-    "./preview-serviceworker.js": "./dist/preview-serviceworker.js"
+    "./preview-serviceworker.js": "./dist/preview-serviceworker.js",
+    "./preview-relay.js": "./dist/preview-relay.js",
+    "./preview-relay.html": "./dist/preview-relay.html"
   },
   "files": [
     "dist"
   ],
   "sideEffects": [
     "./dist/coi-serviceworker.js",
-    "./dist/preview-serviceworker.js"
+    "./dist/preview-serviceworker.js",
+    "./dist/preview-relay.js"
   ],
   "publishConfig": {
     "access": "public"
   },
   "scripts": {
     "prebuild": "node scripts/sync-abi.mjs",
-    "build": "tsc -p .",
+    "build": "tsc -p . && node -e \"require('fs').copyFileSync('src/preview-relay.html','dist/preview-relay.html')\"",
     "test": "node --test test/*.test.js"
   }
 }
