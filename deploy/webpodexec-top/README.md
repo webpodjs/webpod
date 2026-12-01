@@ -38,14 +38,15 @@ directory `scripts/release/build-assets.sh` wrote):
 ```sh
 cd deploy/webpodexec-top && npm install
 npx wrangler login # or CLOUDFLARE_API_TOKEN
-sh deploy.sh 0.1.4 /path/to/release-assets # build.sh, the version's images to R2, then wrangler deploy
+sh deploy.sh 0.2.0 /path/to/release-assets # build.sh, the version's images to R2, then wrangler deploy
 ```
 
 A deploy replaces the whole set of static assets, so `build.sh` rebuilds every version listed in `versions` from
 its GitHub release (`gh release download`, cached in `~/.cache/webpod/releases`; gh must be logged in to the
 private repository), adds the new one from the given directory, and `deploy.sh` uploads the new version's images to
 R2 (older versions' are there from their own deploy) and appends it to `versions`: commit that file. The release
-needs `webpodjs-host-exec-<version>.tgz` for pods to run host processes there (releases from 0.1.4 have it).
+needs `webpodjs-host-exec-<version>.tgz` for pods to run host processes there, and `webpod-npm-tree-<version>.bin`
+for npm (served as `host-exec/tree.bin`, the frame's default `hostExec.tree`); releases from 0.2.0 have both.
 
 **Deploy the execution origin before publishing the SDK** whose default it is: until its files are live, a pod that
 boots there fails with `ENGINE_UNAVAILABLE` (the frame does not answer), which is safe, but every app on that SDK
