@@ -281,5 +281,19 @@ test('execution origin: a full storage quota is ENOSPC (WebKit, 100 MB in a cros
   });
   console.log('page write:', pageWrite);
   expect(pageWrite).toMatch(/^ENOSPC/);
+  // Many small files, as npm extracts them: the guest's writes end with ENOSPC (each new
+  // file's object may not be made: WebKit refuses its sync access handle with InvalidStateError),
+  // not stuck behind retries; then the workspace still works: rm, and a write once there is room.
+  const sh = (cmd: string, ms: number) =>
+    page.evaluate(([cmd, ms]) => Promise.race([(window as any).__sh(cmd), new Promise((res) => setTimeout(() => res(`TIMEOUT after ${ms} ms`), ms as number))]) as Promise<string>, [cmd, ms] as const);
+  const t0 = Date.now();
+  const loop = await sh('mkdir -p /workspace/g; i=0; while [ $i -lt 3000 ]; do dd if=/dev/zero of=/workspace/g/f$i bs=65536 count=1 2>/tmp/dd.err || { echo "failed at $i: $(grep -v records /tmp/dd.err)"; break; }; i=$((i+1)); done; echo "end $i"', 150_000);
+  console.log(`small files: ${loop} (${Date.now() - t0} ms)`);
+  expect(loop).toMatch(/failed at \d+: .*No space left on device/);
+  const rm = await sh('rm -rf /workspace/g /workspace/big2 && echo removed', 60_000);
+  expect(rm).toBe('removed');
+  const again = await sh('dd if=/dev/zero of=/workspace/after bs=65536 count=1 conv=fsync 2>&1 | grep -v records; ls -l /workspace/after | cut -c1-40', 60_000);
+  console.log('write after rm:', again);
+  expect(again).toMatch(/65536/);
   await page.evaluate(() => (window as any).__pod.dispose());
 });

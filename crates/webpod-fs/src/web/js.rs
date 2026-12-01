@@ -43,6 +43,31 @@ pub(crate) async fn sleep_ms(ms: u32) {
     let _ = JsFuture::from(p).await;
 }
 
+/// Room left in the origin below which an OPFS failure counts as a full origin (ENOSPC). WebKit
+/// reserves 1 MiB of quota for each file written through a sync access handle and, without room
+/// for it, refuses `createSyncAccessHandle` with `InvalidStateError`, not `QuotaExceededError`.
+const FULL_MARGIN: u64 = 2 << 20;
+
+/// Whether the origin's storage is (nearly) full, by `navigator.storage.estimate()`; false when
+/// it cannot tell.
+pub(crate) async fn origin_full() -> bool {
+    match super::storage::storage_estimate().await {
+        Ok((usage, quota)) => quota > 0 && usage.saturating_add(FULL_MARGIN) >= quota,
+        Err(_) => false,
+    }
+}
+
+/// `e`, as ENOSPC when the origin is full: WebKit's full origin fails OPFS calls with other names
+/// than `QuotaExceededError`.
+pub(crate) async fn no_space_if_full(e: Error) -> Error {
+    match e {
+        Error::Io(m) if origin_full().await => {
+            Error::NoSpace(format!("{m} (the origin's storage is full)"))
+        }
+        e => e,
+    }
+}
+
 /// Waits before the retries of a refused `createSyncAccessHandle` (ms).
 const SYNC_HANDLE_RETRIES: [u32; 4] = [20, 100, 500, 1000];
 
@@ -67,16 +92,20 @@ pub(crate) async fn sync_access_handle(
     loop {
         match await_promise(fh.create_sync_access_handle()).await {
             Ok(h) => return Ok(h.unchecked_into()),
-            Err(e) => match waits.next() {
-                Some(&ms) if !matches!(e, Error::NoSpace(_)) => {
-                    RETRIED.with(|r| {
-                        let (n, t) = r.get();
-                        r.set((n + 1, t + ms));
-                    });
-                    sleep_ms(ms).await
+            Err(e) => {
+                // WebKit's full origin refuses it with InvalidStateError: the estimate tells.
+                let e = no_space_if_full(e).await;
+                match waits.next() {
+                    Some(&ms) if !matches!(e, Error::NoSpace(_)) => {
+                        RETRIED.with(|r| {
+                            let (n, t) = r.get();
+                            r.set((n + 1, t + ms));
+                        });
+                        sleep_ms(ms).await
+                    }
+                    _ => return Err(e),
                 }
-                _ => return Err(e),
-            },
+            }
         }
     }
 }

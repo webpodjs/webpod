@@ -407,7 +407,21 @@ pods live in the app's own origin; for a single app nothing changes.
 and iOS, 100 MB in Playwright's WebKit on
 Linux. A storage-heavy pod (images, snapshots, a large data disk) on a small iPhone can hit it
 earlier than the app would. A full origin is `ENOSPC`, in the guest (`No space left on device`)
-and for `pod.fs`, not `EIO`.
+and for `pod.fs`, not `EIO`, also while many small files are written (npm): the write or create
+that finds no room gets it at once, and the workspace goes on working (remove files and write
+again; the few files accepted just before are written at its next sync).
+
+**WebKit counts quota in 1 MiB blocks for each file written through a sync access handle** (its
+data included), which the FS Worker uses for workspace files past 16 KiB, the data disk's chunks
+and the image cache: Safari 27.2, iOS 18.6 and 26.0 (simulators) and Playwright's WebKit on Linux
+alike, top-level and in a cross-site frame. It is not given back when the handle is closed or
+the file removed, only once the page is gone: the next page starts from what the files hold. A
+handle opened only to read costs nothing; `createWritable` costs the bytes written (iOS 18 has no
+`createWritable`). Chromium reserves the same while a handle is open and gives it back on close. So
+one page's session of an execution origin can count a MiB for every object it made, against a
+tenth of the quota (Safari 8.2 GB, the iOS simulators 4.1 GB): in Playwright's 100 MB a pod uses
+about 70 MB as it boots, and an `npm install` fills the rest. `packages/fs-worker/test/quota-cap.html`
+measures it in a browser, top-level or embedded by another site.
 
 ## Storage
 
