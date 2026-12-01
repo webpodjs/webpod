@@ -1,0 +1,31 @@
+// 's WASI runner on host mode's VFS: the file system
+// interface createWasi() takes, over the node-style VFS of impl-fs.js, so a wasm executable sees the same
+// workspace as host node and the guest.
+export function wasiFs(vfs) {
+  const O = { RDONLY: 0, RDWR: 2, CREAT: 0o100, EXCL: 0o200, TRUNC: 0o1000, NOFOLLOW: 0o400000 };
+  const TYPE = { 0o100000: "file", 0o040000: "dir", 0o120000: "symlink", 0o020000: "char", 0o060000: "block", 0o010000: "fifo", 0o140000: "socket" };
+  const ns = (ms) => BigInt(Math.round((ms ?? 0) * 1e6));
+  const st = (s) => ({ type: TYPE[s.mode & 0o170000] ?? "unknown", dev: s.dev, ino: s.ino, nlink: s.nlink, size: Number(s.size), atimeNs: ns(s.atimeMs), mtimeNs: ns(s.mtimeMs), ctimeNs: ns(s.ctimeMs) });
+  // WASI times are ns (bigint) or null (keep): the VFS takes seconds.
+  const sec = (t, keep) => (t === null ? keep : Number(t) / 1e9);
+  return {
+    stat: (p, follow) => st(vfs.stat(p, follow)),
+    fstat: (h) => st(vfs.fstat(h)),
+    open: (p, f) => vfs.open(p, (f.write ? O.RDWR : O.RDONLY) | (f.create ? O.CREAT : 0) | (f.excl ? O.EXCL : 0) | (f.trunc ? O.TRUNC : 0) | (f.follow ? 0 : O.NOFOLLOW), 0o666),
+    read: (h, buf, pos) => vfs.read(h, buf, 0, buf.length, pos),
+    write: (h, buf, pos) => vfs.write(h, buf, 0, buf.length, pos),
+    ftruncate: (h, n) => vfs.ftruncate(h, Number(n)),
+    fsync: (h) => vfs.fsync(h),
+    close: (h) => vfs.close(h),
+    readdir: (p) => vfs.readdir(p).map(([name, type]) => ({ name, type: type === "dir" || type === "file" || type === "symlink" ? type : "unknown" })),
+    mkdir: (p, m) => vfs.mkdir(p, m ?? 0o777),
+    rmdir: (p) => vfs.rmdir(p),
+    unlink: (p) => vfs.unlink(p),
+    rename: (a, b) => vfs.rename(a, b),
+    symlink: (t, p) => vfs.symlink(t, p),
+    readlink: (p) => vfs.readlink(p),
+    link: (a, b) => vfs.link(a, b),
+    utimes: (p, follow, a, m) => { const s = vfs.stat(p, follow); vfs.utimes(p, sec(a, s.atimeMs / 1e3), sec(m, s.mtimeMs / 1e3), follow); },
+    futimes: (h, a, m) => { const s = vfs.fstat(h); vfs.futimes(h, sec(a, s.atimeMs / 1e3), sec(m, s.mtimeMs / 1e3)); },
+  };
+}

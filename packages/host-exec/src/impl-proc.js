@@ -26,13 +26,21 @@ Object.assign(impls, {
       ref() { this.refd = true; this.live(); }
       unref() { this.refd = false; this.live(); }
       hasRef() { return this.refd; }
-      sinkClosed() { return this.closed || !this.child || this.fdNo !== 0; }
-      sink(bytes) { this.child.write(0, bytes); }
+      // The process's own stdout / stderr (open(1 | 2)): node makes them net.Sockets on a Pipe when they are pipes,
+      // as a host process's are (guessHandleType, worker.js host.handleType). Writes complete at once, as with
+      // libuv's blocking stdio pipes, so nothing is lost at exit.
+      sinkClosed() { return this.closed || (this.stdio ? false : !this.child || this.fdNo !== 0); }
+      sink(bytes) { if (this.stdio) ctx.host.write(this.fdNo, bytes); else this.child.write(0, bytes); }
       readStart() { this.reading = true; this.live(); if (this.queue.length) later(() => this.flush()); return 0; }
       readStop() { this.reading = false; this.live(); return 0; }
       shutdown(req) { this.pending++; this.live(); this.child?.end(this.fdNo); later(() => { this.pending--; this.live(); req.oncomplete(0); }); return 0; }
       close(cb) { if (this.closed) return; this.closed = true; this.live(); later(() => { if (typeof cb === "function") cb(); }); }
-      open() { return -22; }
+      open(fd) {
+        if (fd !== 1 && fd !== 2) return -22;
+        this.stdio = true; this.fdNo = fd; this.fd = fd;
+        return 0;
+      }
+      setBlocking() { return 0; }
       bind() { return -95; }
       listen() { return -95; }
       connect() { return -95; }

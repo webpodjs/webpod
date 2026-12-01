@@ -4,7 +4,8 @@
 import { initRing } from "../dist/abi/index.js";
 import { PipeWriter } from "../dist/pipe.js";
 
-const CAP = 1 << 20, REQ = 0, REP = 256 + CAP, GEN = 2 * (256 + CAP), CTL = 4 << 20;
+// 2 MiB rings: a write of msize (512 KiB) bytes fits (as the SDK's host sessions).
+const CAP = 2 << 20, REQ = 0, REP = 256 + CAP, GEN = 2 * (256 + CAP), CTL = 4 << 20;
 const te = new TextEncoder();
 
 export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/worker.js", network = null, netWorkerUrl = "/net-worker/worker.js", tree = null } = {}) {
@@ -62,6 +63,8 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
   Atomics.store(new Int32Array(pids), 0, 1000);
   const kids = new Map();
   const workers = new Set();
+  // Compiled wasm Modules the processes report, handed to every process started later (as the SDK's controller).
+  const wasmModules = {};
 
   // A host process: boot, then start. sink gets its out/exit messages when it has no port.
   const startNode = async (spec, port, sink) => {
@@ -75,6 +78,7 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
       else if (m.type === "spawn") spawn(m, m.port);
       else if (m.type === "spawnSync") spawnSync(m, ctl);
       else if (m.type === "reap" || m.type === "kill") { kids.get(m.pid)?.terminate(); kids.delete(m.pid); }
+      else if (m.type === "wasm-module") wasmModules[m.key] = m.module;
     };
     w.onerror = (e) => { sink?.({ type: "out", fd: 2, data: te.encode("[worker onerror] " + (e.message ?? e) + "\n") }); sink?.({ type: "exit", code: 70, signal: null }); };
     let net = null;
@@ -85,14 +89,14 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
       w.addEventListener("message", ({ data: m }) => { if (m.type === "exit") netw.postMessage({ type: "host-socket-close", id: spec.pid }); });
     }
     const mount = { prefix: "/workspace", ...(await session()) };
-    w.postMessage({ type: "boot", protocol: 1, mounts: [mount], ctl, pids, ...(spec.ppid !== 1 ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}) }, [mount.events, ...(net ? [net] : [])]);
+    w.postMessage({ type: "boot", protocol: 1, mounts: [mount], ctl, pids, ...(spec.ppid !== 1 ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), wasmModules: { ...wasmModules } }, [mount.events, ...(net ? [net] : [])]);
     w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port }, port ? [port] : []);
     return w;
   };
   const guest = (spec, port) => {
     // No guest here: what sh says for a missing command.
     const send = (m) => port.postMessage(m);
-    send({ type: "out", fd: 2, data: te.encode("sh: " + spec.file + ": not found\n") });
+    send({ type: "out", fd: 2, data: te.encode("sh: " + spec.file + ": not found" + (spec.reason ? " (host: " + spec.reason + ")" : "") + "\n") });
     send({ type: "exit", code: 127, signal: null });
   };
   const spawn = (m, port) => (m.runner === "node" ? startNode(m, port, null) : guest(m, port));

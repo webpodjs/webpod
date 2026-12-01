@@ -1,7 +1,7 @@
 // The 9P2000.L server of the browser tests: an in-memory tree, one session per attach, on the same rings and the
 // same generation word as the FS Worker's host sessions. It answers what
 // src/p9-vfs.js sends; permissions are not checked (the tests run as root).
-//   -> { type: "seed", files: { "/abs/path": "text" }, dirs?: ["/abs/dir"] }   <- { type: "seeded" }
+//   -> { type: "seed", files: { "/abs/path": "text" | Uint8Array }, dirs?: ["/abs/dir"] }   <- { type: "seeded" }
 //   -> { type: "attach", memory, req, rep, gen?, client?, events?, eventSeq? }                  <- { type: "attached" }
 // events: a MessagePort that gets the FS Worker's event stream: { type: "events", events: [{ origin, type:
 // "create" | "modify" | "delete", path, dir }] } for every change of every session, its own included; origin
@@ -39,7 +39,7 @@ function seed(files = {}, dirs = []) {
   for (const d of dirs) lookup(d, true);
   for (const [p, text] of Object.entries(files)) {
     const i = p.lastIndexOf("/"), dir = lookup(p.slice(0, i), true), f = inode(S_IFREG | 0o644);
-    f.data = te.encode(text); f.size = f.data.length;
+    f.data = typeof text === "string" ? te.encode(text) : new Uint8Array(text); f.size = f.data.length;
     dir.children.set(p.slice(i + 1), f);
   }
 }

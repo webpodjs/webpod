@@ -9,7 +9,7 @@
 // takes each mount's event stream (mounts[i].events). Not yet: listening ports, WASI.
 "use strict";
 // Node's bootstrap replaces these globals with its own; the realm's are needed later.
-const HostBlob = Blob, HostMessageChannel = MessageChannel, hostSetTimeout = setTimeout, hostClearTimeout = clearTimeout;
+const HostBlob = Blob, HostWorker = Worker, HostMessageChannel = MessageChannel, hostSetTimeout = setTimeout, hostClearTimeout = clearTimeout;
 const createObjectURL = URL.createObjectURL.bind(URL), hostImport = (u) => import(u), hostPost = self.postMessage.bind(self);
 importScripts("./host-node.js", "./node-ref.js");
 const PROTOCOL = 1;
@@ -42,8 +42,8 @@ async function boot(m) {
       if (!r.ok) throw new Error("node-lib.json: HTTP " + r.status);
       return r.json();
     });
-  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeWriter, PipeReader }, { route, vfsRouteFs, SIGNALS }, { roTree }, { netClient }] = await Promise.all(
-    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
+  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeWriter, PipeReader }, { route, vfsRouteFs, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH }] = await Promise.all(
+    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
   const errmap = new Map(NodeRef.uv.errmap); // [-errno, [name, message]]
   const host = {
@@ -153,6 +153,22 @@ async function boot(m) {
   const drainAll = () => { for (const d of drains) d(); };
 
   let stdinPipe = null;
+  // stdout and stderr are pipes (to the controller or the parent): node gives them net.Sockets on a Pipe
+  // (impl-proc.js), whose write callbacks are asynchronous like a real pipe's (esbuild-wasm's Go runtime relies on
+  // it). stdin stays a file read (readFileSync(0) and the read loop of fs streams).
+  host.handleType = (fd) => (fd === 1 || fd === 2 ? "PIPE" : undefined);
+  // Asynchronous reads of fd 0 wait for data or EOF without blocking (impl-fs.js).
+  host.stdinBlocked = () => !!stdinPipe && stdinPipe.available() === 0 && !stdinPipe.closed();
+  host.whenStdin = (cb) => {
+    const i = new Int32Array(host.stdin, 0, 4);
+    const check = () => {
+      const w = Atomics.load(i, 0);
+      if (!host.stdinBlocked()) return cb();
+      const x = Atomics.waitAsync ? Atomics.waitAsync(i, 0, w, 1000) : null;
+      if (x?.async) x.value.then(check); else hostSetTimeout(check, x ? 0 : 2);
+    };
+    check();
+  };
   const now = Date.now();
   const stdio = {
     fstat: () => ({ dev: 1, mode: 0o10600, nlink: 1, uid: host.uid, gid: host.gid, rdev: 0, blksize: 4096, ino: 3, size: 0, blocks: 0, atimeMs: now, mtimeMs: now, ctimeMs: now, birthtimeMs: now, isDir: false }),
@@ -197,14 +213,16 @@ async function boot(m) {
   const sigName = (s) => (typeof s === "string" ? s : Object.keys(SIGNALS).find((k) => SIGNALS[k] === s) ?? "SIGTERM");
   const absDir = (d) => { const out = []; for (const c of (d.startsWith("/") ? d : host.cwd + "/" + d).split("/")) { if (c === "..") out.pop(); else if (c && c !== ".") out.push(c); } return "/" + out.join("/"); };
   const noWasm = { has: () => false };
-  const routeOf = (o) => { o.cwd = absDir(o.cwd ?? host.cwd); return route(o, { fs: vfsRouteFs(host.vfs), execPath: host.execPath, wasm: noWasm }); };
+  const substitute = ({ pkg, version }) => host.wasmPackage(pkg, version);
+  const routeOf = (o) => { o.cwd = absDir(o.cwd ?? host.cwd); return route(o, { fs: vfsRouteFs(host.vfs), execPath: host.execPath, wasm: noWasm, substitute }); };
   const stdinOf = (o) => {
     if (o.stdio[0] === "inherit" && host.stdin) return host.stdin;
     const sab = PipeWriter.create();
     if (o.stdio[0] !== "pipe") new PipeWriter(sab).close();
     return sab;
   };
-  const spec = (o, r, pid) => ({ pid, ppid: host.pid, runner: r.kind, argv: r.argv, file: o.file, env: o.env, cwd: o.cwd, stdio: o.stdio });
+  // reason: why a guest child is not a host one (the route's), for the controller's diagnostics.
+  const spec = (o, r, pid) => ({ pid, ppid: host.pid, runner: r.kind, argv: r.argv, file: o.file, env: o.env, cwd: o.cwd, stdio: o.stdio, ...(r.reason ? { reason: r.reason } : {}) });
   host.spawn = (o, ev) => {
     drainAll(); // what this process wrote is on the server before a child (another session) looks
     const r = routeOf(o);
@@ -254,6 +272,40 @@ async function boot(m) {
     const cat = (l) => { if (!l) return null; const b = new Uint8Array(l.reduce((t, x) => t + x.length, 0)); let p = 0; for (const x of l) { b.set(x, p); p += x.length; } return b; };
     return { pid: res.pid, status: res.status, signal: res.signal, output: output.map(cat), error: res.error };
   };
+
+  // ---- wasm substitutes (substitutes.js): <pkg>@<version> unpacked in the workspace's cache, fetched from the
+  // registry on first use by a host node child (FETCH; its sockets follow the guest's egress rules). ----
+  const packages = new Map();
+  const isFile = (p) => { try { return !host.vfs.stat(p, true).isDir; } catch { return false; } };
+  host.wasmPackage = (pkg, version) => {
+    const key = pkg + "@" + version, dir = CACHE + "/" + key;
+    if (packages.has(key)) return packages.get(key);
+    let got;
+    if (isFile(dir + "/package.json")) got = { dir };
+    else if (!host.net) got = { reason: key + " is not in " + CACHE + " and this process has no network to fetch it" };
+    else {
+      const registry = host.env.npm_config_registry || host.env.NPM_CONFIG_REGISTRY || "https://registry.npmjs.org";
+      const r = host.spawnSync({ file: host.execPath, args: [host.execPath, "-e", FETCH, pkg, version, CACHE, registry], env: host.env, cwd: host.cwd, stdio: ["ignore", "pipe", "pipe"] });
+      got = r.status === 0 && isFile(dir + "/package.json") ? { dir } : { reason: "fetching " + key + " failed: " + (r.output?.[2] ? td.decode(r.output[2]).trim() : "exit " + r.status + (r.error ? " (" + r.error + ")" : "")) };
+    }
+    host.trace("wasm-package", key + " " + (got.dir ?? got.reason));
+    packages.set(key, got);
+    return got;
+  };
+  // Compiled wasm Modules shared by the page's processes: the controller hands over the ones it has (boot's
+  // wasmModules) and keeps the ones a process compiles ({ type: "wasm-module" }).
+  const modules = new Map(Object.entries(m.wasmModules ?? {}));
+  host.wasmModule = (key, compile) => {
+    let mod = modules.get(key);
+    if (!mod && compile) {
+      mod = compile();
+      modules.set(key, mod);
+      hostPost({ type: "wasm-module", key, module: mod });
+    }
+    return mod;
+  };
+  // A Web Worker running an ES module source (the wasm threads of napi-rs addons, impl-napi.js).
+  host.threadWorker = (source) => new HostWorker(createObjectURL(new HostBlob([source], { type: "text/javascript" })), { type: "module" });
 
   host.exit = (code) => {
     drainAll(); // posted writes and clunks answered before the process is gone
