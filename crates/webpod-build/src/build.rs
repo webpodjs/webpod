@@ -59,7 +59,14 @@ pub struct BuildOptions {
     pub cache: PathBuf,
     /// Host directories added on top of the image, in order (owned by root, mtime = epoch).
     pub add: Vec<PathBuf>,
+    /// Host shares the image declares (`build.json` `shares`, [`HOST_SHARES`]): 9P devices its pods attach
+    /// after the workspace's, and its boot snapshot has in its device table.
+    pub shares: Vec<String>,
 }
+
+/// The host shares an image may declare: host processes' `$HOME` and
+/// `/tmp`, served by the FS Worker (`init.shares`) and mounted in the guest with `hostExec` only.
+pub const HOST_SHARES: [&str; 2] = ["webpod-home", "webpod-tmp"];
 
 /// A tar layer from a host directory: sorted walk, root ownership, `mtime` for everything.
 pub fn dir_layer(dir: &Path, mtime: u64) -> Result<Vec<u8>> {
@@ -344,6 +351,10 @@ pub fn build(o: &BuildOptions) -> Result<Value> {
         "mkfs": mkfs_version(&[res.stdout.as_slice(), res.stderr.as_slice()].concat()),
         "webpodBuild": env!("CARGO_PKG_VERSION"),
     });
+    let mut summary = summary;
+    if !o.shares.is_empty() {
+        summary["shares"] = json!(o.shares);
+    }
     let mut f = File::create(o.out.join("build.json")).map_err(err(&o.out))?;
     f.write_all(&serde_json::to_vec_pretty(&summary).map_err(|e| e.to_string())?)
         .map_err(err(&o.out))?;

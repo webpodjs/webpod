@@ -174,7 +174,7 @@ class ShimProcess {
     const argv = [exec, ...this.#m.argv.slice(1)];
     const entry = this.#entry;
     const ws = c._backend().hostSessions?.workspace ?? "/workspace";
-    if (entry === null || inside(entry, ws)) return argv;
+    if (entry === null || [ws, ...c._sharePrefixes()].some((d) => inside(entry, d))) return argv;
     const tree = await c._tree().catch(() => undefined);
     if (treeHas(tree, entry)) return argv;
     const bin = exec.slice(0, exec.lastIndexOf("/") + 1);

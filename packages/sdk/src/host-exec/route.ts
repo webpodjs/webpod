@@ -9,8 +9,9 @@ export interface RouteContext {
   execPath: string;
   /** Commands the SDK entry starts as host node: name -> argv after execPath (scripts of the image). */
   commands: Record<string, string[]>;
-  /** Where host processes may run: the shared workspace's mount point. */
+  /** Where host processes may run: the shared workspace's mount point, and the other shares' (`$HOME`, /tmp). */
   workspace: string;
+  shares?: string[];
 }
 
 const inside = (path: string, dir: string) => path === dir || path.startsWith(dir.endsWith("/") ? dir : `${dir}/`);
@@ -29,7 +30,7 @@ export function routeTopLevel(req: BackendSpawnRequest, ctx: RouteContext): TopR
   if (req.pty) return guest("pty");
   if (req.user !== undefined) return guest("user");
   const cwd = req.cwd ?? ctx.workspace;
-  if (!cwd.startsWith("/") || !inside(cwd, ctx.workspace)) return guest(`cwd outside ${ctx.workspace}`);
+  if (!cwd.startsWith("/") || ![ctx.workspace, ...(ctx.shares ?? [])].some((d) => inside(cwd, d))) return guest(`cwd outside ${ctx.workspace}`);
   // node's own options come before the script (or -e / -p); npm's argv has none of node's.
   if (name === "node") {
     for (const a of req.args) {

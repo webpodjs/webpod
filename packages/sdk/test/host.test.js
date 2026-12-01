@@ -416,6 +416,42 @@ test("shared workspace: 9p device, page fs port, page changes reach the guest", 
   }
 });
 
+test("host shares: their devices are always attached, mounted only with hostShares", { skip }, async () => {
+  const boot = async (hostShares) => {
+    const logs = [];
+    const onLog = (_l, text) => logs.push(text);
+    const mountPoint = `/tmp/webpod-host-shares-${process.pid}`;
+    const fs = await fsWorker("mock-fs-worker.mjs", { podId: "p-sh", workspace: { mountPoint }, shares: ["webpod-home", "webpod-tmp"] }, { createWorker: deviceWorker("mock-fs-worker.mjs"), onLog });
+    assert.deepEqual(fs.hostShares, [{ id: "webpod-home", mountPoint: "/root" }, { id: "webpod-tmp", mountPoint: "/tmp" }]);
+    assert.equal(fs.workspaceMount, mountPoint);
+    assert.deepEqual(fs.shares.map((s) => [s.id, s.mountPoint, s.host === true]), [["webpod-ws", mountPoint, false], ["webpod-home", "/root", true], ["webpod-tmp", "/tmp", true]]);
+    const pod = await Pod.boot({ engine: engine({ onLog, fs, ...(hostShares ? { hostShares: true } : {}) }) });
+    // In the device table after the workspace's, in the FS Worker's order (the boot snapshot's layout).
+    assert.deepEqual(pod.backend.host.devices.filter((d) => d.class === "9p").map((d) => d.id), ["webpod-ws", "webpod-home", "webpod-tmp"]);
+    for (let i = 0; i < 300 && !logs.some((l) => l.startsWith("mount webpod-ws ")); i++) await new Promise((r) => setTimeout(r, 10));
+    return { pod, logs, mounted: (id) => logs.some((l) => l.startsWith(`mount ${id} on `)) };
+  };
+  let { pod, logs, mounted } = await boot(false);
+  try {
+    assert.ok(mounted("webpod-ws"), JSON.stringify(logs));
+    assert.ok(!mounted("webpod-home") && !mounted("webpod-tmp"), JSON.stringify(logs));
+    assert.deepEqual(pod.backend.hostSessions.shares, []);
+  } finally {
+    await pod.dispose();
+  }
+  ({ pod, logs, mounted } = await boot(true));
+  try {
+    // The host's agent has no virtio channel: each mount it is asked for fails, which the SDK only warns about.
+    assert.ok(logs.some((l) => l.startsWith("mount webpod-home on /root: ")) && logs.some((l) => l.startsWith("mount webpod-tmp on /tmp: ")), JSON.stringify(logs));
+    assert.deepEqual(pod.backend.hostSessions.shares.map((s) => s.prefix), ["/root", "/tmp"]);
+    const s = await pod.backend.hostSessions.shares[1].open("h7", { uid: 0, gid: 0 });
+    assert.equal(s.client, "h7@webpod-tmp");
+    s.close();
+  } finally {
+    await pod.dispose();
+  }
+});
+
 test("engine skipping unsupported devices: their Workers are released, boot continues", { skip }, async () => {
   const logs = [];
   const onLog = (_l, text) => logs.push(text);
@@ -610,6 +646,32 @@ test("a published boot snapshot: first boot resumes from it, later boots keep it
   } finally {
     server.close();
     rmSync(snapDir, { recursive: true, force: true });
+  }
+});
+
+test("a boot snapshot with host shares the FS Worker does not serve (or the other way): said, before the cold boot", { skip }, async () => {
+  const { createServer } = await import("node:http");
+  const logs = [];
+  const onLog = (_l, text) => logs.push(text);
+  const devices = [{ class: "blk", id: "blk0" }, { class: "9p", id: "webpod-ws" }, { class: "9p", id: "webpod-home" }, { class: "9p", id: "webpod-tmp" }];
+  const server = createServer((req, res) => {
+    if (req.url !== "/img/boot/boot.json") return res.writeHead(404).end();
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ kind: "boot", boot: { memory: "256M", cpus: 1, devices } }));
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const bootSnapshot = `http://127.0.0.1:${server.address().port}/img/boot`;
+  const fsFactory = (init) => () => fsWorker("mock-fs-worker.mjs", { podId: "p-hs", workspace: {}, ...init }, { createWorker: deviceWorker("mock-fs-worker.mjs", { dataFresh: true }), onLog });
+  try {
+    let pod = await Pod.boot({ engine: engine({ fs: fsFactory({}), bootSnapshot, onLog }) });
+    assert.ok(logs.some((l) => l.startsWith("this image's boot snapshot has host shares webpod-home, webpod-tmp: pass them in the FS Worker's init.shares")), JSON.stringify(logs));
+    await pod.dispose();
+    logs.length = 0;
+    pod = await Pod.boot({ engine: engine({ fs: fsFactory({ shares: ["webpod-home", "webpod-tmp"] }), bootSnapshot, onLog }) });
+    assert.ok(!logs.some((l) => /host shares/.test(l)), JSON.stringify(logs));
+    await pod.dispose();
+  } finally {
+    server.close();
   }
 });
 

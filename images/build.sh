@@ -1,6 +1,8 @@
 #!/bin/sh
 # Builds the built-in images into dist/images/<name>/ (root.erofs, root.erofs.wpim, root.erofs.wpz,
 # image.json, build.json). Usage: images/build.sh [name...]   (default: all)
+# images/<name>/shares: host shares the image declares, one per line (webpod-build build --share; their 9P
+# devices are in its boot snapshot's device layout).
 # Needs mkfs.erofs (erofs-utils >= 1.7) and network access to Docker Hub (blobs are cached).
 # ENGINE=<engine dist>: also a boot snapshot of each, in <name>/boot/ (webpod-build snapshot; needs
 # qemu-system-x86_64 8.2 and node), after images/<name>/warmup when there is one. It is tied to that
@@ -17,6 +19,9 @@ for name in $names; do
   log="$out/$name.log"
   add=""
   [ -d "images/$name/add" ] && add="--add images/$name/add"
+  if [ -f "images/$name/shares" ]; then
+    for s in $(grep -v '^#' "images/$name/shares"); do add="$add --share $s"; done
+  fi
   # shellcheck disable=SC2086
   target/release/webpod-build build "$ref" -o "$out/$name" $add > "$log" 2>&1 || { cat "$log"; exit 1; }
   rm -f "$log"

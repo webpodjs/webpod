@@ -896,3 +896,53 @@ fn out_of_quota_is_enospc() {
     assert_eq!(block_on(ws.read(a.ino, 0, &mut back)), Ok(fits.len()));
     assert_eq!(back, fits);
 }
+
+#[test]
+fn a_memory_store_with_a_limit_is_enospc_past_it_and_frees_on_unlink() {
+    let limit = 3 * INLINE_MAX as usize;
+    let store = MemoryContent::with_limit(limit);
+    let mut ws: Ws = block_on(Workspace::open(store, Default::default(), opts())).unwrap();
+    let new = |ws: &mut Ws, name: &[u8]| {
+        block_on(ws.create(ROOT_INO, name, Kind::File, 0o644, 0, 0, 0))
+            .unwrap()
+            .ino
+    };
+    let a = new(&mut ws, b"a");
+    let full = vec![3; limit];
+    assert_eq!(block_on(ws.write(a, 0, &full)), Ok(limit));
+    // A write past the limit: ENOSPC, nothing changed.
+    assert_eq!(
+        block_on(ws.write(a, limit as u64, b"x")),
+        Err(Errno::ENOSPC)
+    );
+    assert_eq!(ws.getattr(a).unwrap().size, limit as u64);
+    let mut back = vec![0; limit];
+    assert_eq!(block_on(ws.read(a, 0, &mut back)), Ok(limit));
+    assert_eq!(back, full);
+    // A truncate up is sparse (as on tmpfs): no bytes held, until written.
+    let sparse = new(&mut ws, b"sparse");
+    let huge = SetAttr {
+        size: Some(1 << 40),
+        ..Default::default()
+    };
+    assert!(block_on(ws.setattr(sparse, huge)).is_ok());
+    assert_eq!(
+        block_on(ws.write(sparse, (1 << 40) - 1, b"x")),
+        Err(Errno::ENOSPC)
+    );
+    // A small file growing past INLINE_MAX moves to the store: no room there, so it stays
+    // inline, intact.
+    let b = new(&mut ws, b"b");
+    assert_eq!(block_on(ws.write(b, 0, b"small")), Ok(5));
+    let more = vec![4; INLINE_MAX as usize];
+    assert_eq!(block_on(ws.write(b, 5, &more)), Err(Errno::ENOSPC));
+    let mut small = [0; 8];
+    assert_eq!(block_on(ws.read(b, 0, &mut small)), Ok(5));
+    assert_eq!(&small[..5], b"small");
+    assert_eq!(ws.getattr(b).unwrap().size, 5);
+    // Unlinking frees the room.
+    block_on(ws.unlink(ROOT_INO, b"a", false)).unwrap();
+    assert_eq!(ws.content_mut().used(), 0);
+    assert_eq!(block_on(ws.write(b, 5, &more)), Ok(more.len()));
+    assert_eq!(ws.content_mut().used(), 5 + more.len());
+}

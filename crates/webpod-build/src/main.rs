@@ -15,12 +15,14 @@ use webpod_fs::image::{Manifest, hash_chunk};
 const USAGE: &str = "usage:
   webpod-build build <source> -o OUT_DIR [--platform os/arch] [--creds user:pass]
                      [--chunk-size BYTES] [--compress lz4|lz4hc|...] [--add DIR]...
-                     [--mkfs PATH] [--keep-tar]
+                     [--mkfs PATH] [--keep-tar] [--share webpod-home|webpod-tmp]...
       Build a webpod image from an OCI image. <source> is a registry reference
       (alpine:3.20, ghcr.io/org/img@sha256:...), oci:DIR (OCI image layout) or
       docker-archive:FILE (docker save). Writes OUT_DIR/root.erofs, root.erofs.wpim,
       image.json and build.json. --add puts a host directory on top of the image
-      (root-owned). Needs mkfs.erofs (erofs-utils >= 1.7). Registry
+      (root-owned). --share declares a host share (build.json \"shares\"): its pods attach
+      that 9P device after the workspace's and its boot snapshot has it (host processes'
+      $HOME and /tmp with hostExec). Needs mkfs.erofs (erofs-utils >= 1.7). Registry
       blobs are cached in $WEBPOD_BUILD_CACHE (default ~/.cache/webpod-build).
   webpod-build prefetch <image.erofs> <trace.json>... [-o OUT]
       Merge boot traces (FS Worker \"trace\" replies: {manifest, chunks}) recorded against
@@ -76,6 +78,7 @@ fn build_cmd(args: &[String]) -> Result<(), String> {
     let mut mkfs = "mkfs.erofs".to_string();
     let mut keep_tar = false;
     let mut add = Vec::new();
+    let mut shares: Vec<String> = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = || it.next().cloned().ok_or_else(|| USAGE.to_string());
@@ -95,6 +98,18 @@ fn build_cmd(args: &[String]) -> Result<(), String> {
             "--mkfs" => mkfs = val()?,
             "--keep-tar" => keep_tar = true,
             "--add" => add.push(std::path::PathBuf::from(val()?)),
+            "--share" => {
+                let v = val()?;
+                if !build::HOST_SHARES.contains(&v.as_str()) {
+                    return Err(format!(
+                        "--share {v}: not a host share ({})",
+                        build::HOST_SHARES.join(", ")
+                    ));
+                }
+                if !shares.contains(&v) {
+                    shares.push(v);
+                }
+            }
             _ if source.is_none() && !a.starts_with('-') => source = Some(a.clone()),
             _ => return Err(USAGE.into()),
         }
@@ -116,6 +131,7 @@ fn build_cmd(args: &[String]) -> Result<(), String> {
         keep_tar,
         cache,
         add,
+        shares,
     };
     let summary = build::build(&opts)?;
     println!(
