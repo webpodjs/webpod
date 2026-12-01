@@ -28,6 +28,14 @@ export const netCases = (origin) => [
   { name: "net-listen-reopen", args: ["-e", script(listenReopen)], stdout: "again\n", page: [{ http: { port: 3003, target: "/" } }], pageOut: "200 second" },
   { name: "net-listen-eaddrinuse", args: ["-e", script(listenInUse)], stdout: "EADDRINUSE listen\n" },
   { name: "net-loopback-host", args: ["-e", script(loopbackHost)], stdout: "200 from the pod's localhost\n" },
+  // TLS servers (M3): host mode does not do TLS (the page's connections are plaintext, the page's channel is
+  // what protects them): an https, tls or http2 (allowHTTP1) server takes them as TLS sockets with the handshake done
+  // (encrypted, ALPN http/1.1 when the server offers it).
+  { name: "net-listen-https", args: ["-e", tlsScript(listenHttps)], stdout: "listening 3011\n", page: [{ http: { port: 3011, target: "/s" } }], pageOut: "200 true http/1.1 GET /s" },
+  { name: "net-listen-http2-http1", args: ["-e", tlsScript(listenHttp2)], stdout: "listening 3012\n", page: [{ http: { port: 3012, target: "/h" } }], pageOut: "200 1.1 http/1.1 /h" },
+  { name: "net-listen-tls", args: ["-e", tlsScript(listenTls)], stdout: "secure true false\n", page: [{ http: { port: 3013, target: "/" } }], pageOut: "200 tls" },
+  // A client that does TLS itself (the guest's: curl, a guest node) gets a failed handshake, and the server says why.
+  { name: "net-listen-tls-client-hello", args: ["-e", tlsScript(tlsClientHello)], stdout: "tlsClientError ERR_WEBPOD_HOST_UNSUPPORTED\nclient closed\n", stderr: /^webpod: a TLS client \(the guest's\?\) connected to a host mode TLS server/ },
   { name: "net-listen-any-port", args: ["-e", script(listenAnyPort)], stdout: "true\n" },
   // Data the net Worker held while the socket was stopped (its buffer full, nobody reading) arrives inside read()'s
   // _read (readStart delivers it): node runs no nextTick in the middle of that read, which it would corrupt (yarn's
@@ -95,6 +103,39 @@ function loopbackHost() {
   const http = require("http");
   const s = http.createServer((q, r) => r.end("from the pod's localhost")).listen(3010, () => {
     http.get("http://localhost:3010/", (r) => { let b = ""; r.on("data", (d) => (b += d)).on("end", () => { console.log(r.statusCode, b); s.close(); }); });
+  });
+}
+
+// A self-signed certificate for localhost (EC P-256): what @vitejs/plugin-basic-ssl or mkcert would give a server.
+const KEY = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgRn7B9zVL5OplrL/L\nMQBADdAlF5i1TcgNX2m8hFExeP2hRANCAAS3Wz/QA7ySExFRTMUqshiwN7Sie3W7\nwRaGsi2hUIo3Y8EnH802DqugTxuxzJHTjAb2RYMsLmYL3OtCCq7T3RQZ\n-----END PRIVATE KEY-----";
+const CERT = "-----BEGIN CERTIFICATE-----\nMIIBmzCCAUGgAwIBAgIUHEXKbgdaOX6nkqVQOHNUffnL6iowCgYIKoZIzj0EAwIw\nFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIwMTIyMzE1NloYDzIxMjYxMTA3\nMjIzMTU2WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO\nPQMBBwNCAAS3Wz/QA7ySExFRTMUqshiwN7Sie3W7wRaGsi2hUIo3Y8EnH802Dqug\nTxuxzJHTjAb2RYMsLmYL3OtCCq7T3RQZo28wbTAdBgNVHQ4EFgQULKIKYQShggTm\nk3aLgGAv0ktRklUwHwYDVR0jBBgwFoAULKIKYQShggTmk3aLgGAv0ktRklUwDwYD\nVR0TAQH/BAUwAwEB/zAaBgNVHREEEzARgglsb2NhbGhvc3SHBH8AAAEwCgYIKoZI\nzj0EAwIDSAAwRQIgVK3q5udIRlT5YIEbvN5/WBcIt4zzUHFI6X+AnV+LKI8CIQDd\nb93xe/gnZ5nrW7B3TT5BzWV/Zh5glwj4zAZ0dkRYJw==\n-----END CERTIFICATE-----";
+const tlsScript = (f) => "(" + f.toString() + ")(" + JSON.stringify(KEY) + ", " + JSON.stringify(CERT) + ")";
+
+function listenHttps(key, cert) {
+  const s = require("https").createServer({ key, cert }, (q, r) => { r.end(q.socket.encrypted + " " + q.socket.alpnProtocol + " " + q.method + " " + q.url); s.close(); });
+  s.listen(3011, () => console.log("listening", s.address().port));
+}
+
+// vite's https server: http2's secure server with allowHTTP1, the page's HTTP/1.1 through its compatibility layer.
+function listenHttp2(key, cert) {
+  const s = require("http2").createSecureServer({ key, cert, allowHTTP1: true }, (q, r) => { r.end(q.httpVersion + " " + q.socket.alpnProtocol + " " + q.url); s.close(); });
+  s.listen(3012, () => console.log("listening", s.address().port));
+}
+
+function listenTls(key, cert) {
+  const s = require("tls").createServer({ key, cert }, (sock) => {
+    console.log("secure", sock.encrypted, sock.authorized);
+    sock.once("data", () => { sock.end("HTTP/1.1 200 OK\r\ncontent-length: 3\r\nconnection: close\r\n\r\ntls"); s.close(); });
+  });
+  s.listen(3013);
+}
+
+function tlsClientHello(key, cert) {
+  const s = require("https").createServer({ key, cert }, () => {});
+  s.on("tlsClientError", (e) => { console.log("tlsClientError", e.code); s.close(); });
+  s.listen(3015, () => {
+    const c = require("net").connect(3015, "localhost", () => c.write(Buffer.from([0x16, 0x03, 0x01, 0x00, 0x05, 1, 0, 0, 1, 0])));
+    c.on("error", () => {}).on("close", () => console.log("client closed"));
   });
 }
 

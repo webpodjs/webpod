@@ -9,6 +9,9 @@
 // TLS is not done here (design §7.1): after startTLS the stream carries plaintext and whoever serves
 // the stream (the net Worker: intercepted HTTPS -> fetch) speaks TLS or HTTPS on our behalf, and the
 // browser verifies the certificate. So TLSWrap only marks the switch and reports a synthetic peer.
+// A server's TLSWrap (https, tls, http2's secure server: M3) takes its connections as they come, plaintext:
+// the page's (previews, pod.fetch: the page's channel is what protects them) and a host client's of the pod's
+// localhost (whose startTLS the net Worker lets through); the handshake is done with the first bytes.
 import { impls } from "./impls.js";
 
 let asyncIds = 1000;
@@ -172,7 +175,8 @@ Object.assign(impls, {
     class TLSWrap extends StreamBase {
       constructor(parent, isServer) {
         super();
-        this.parent = parent; this.isServer = isServer; this.servername = undefined; this.alpnList = []; this.secure = false; this.pendingWrites = []; this.alpn = false;
+        this.parent = parent; this.isServer = isServer; this.servername = undefined; this.alpnList = []; this.secure = isServer; this.pendingWrites = []; this.alpn = false;
+        this.handshaken = !isServer;
         parent.tls = this;
         // Anything the parent had queued before the takeover is the TLS stream's now.
         this.queue.push(...parent.queue.splice(0));
@@ -182,8 +186,30 @@ Object.assign(impls, {
       sinkClosed() { return this.parent.sinkClosed(); }
       sink(bytes) { if (this.secure) this.parent.sink(bytes); else this.pendingWrites.push(bytes); }
       shutdown(req) { return this.parent.shutdown(req); }
+      // A server's first bytes: the handshake done (node's lib emits 'secure', then 'secureConnection'), then them.
+      // A TLS record instead is a client that does TLS itself (the guest's), which this server cannot answer: a
+      // failed handshake (tlsClientError), as a client of another protocol would get.
+      deliver(item) {
+        if (!this.handshaken && typeof item !== "number") {
+          this.handshaken = true;
+          if (item[0] === 0x16 && item[1] === 0x03) {
+            const why = "a TLS client (the guest's?) connected to a host mode TLS server, which takes plaintext only (WEBPOD_NODE=guest runs the server on regular node)";
+            ctx.host.write?.(2, "webpod: " + why + "\n");
+            const e = new Error("webpod: " + why);
+            e.code = "ERR_WEBPOD_HOST_UNSUPPORTED";
+            this.onerror?.(e);
+            return;
+          }
+          // ALPN: the page and host clients speak HTTP/1.1.
+          if (this.alpnCb) this.alpn = this.ALPNCallback?.(ctx.requireBuiltin("buffer").Buffer.from("\x08http/1.1", "latin1")) === 0 ? "http/1.1" : false;
+          else this.alpn = this.alpnList.includes("http/1.1") ? "http/1.1" : false;
+          this.onhandshakestart?.(Date.now());
+          this.onhandshakedone?.();
+        }
+        super.deliver(item);
+      }
       start() {
-        if (this.isServer) throw ctx.unsupported?.("TLS servers") ?? new Error("TLS servers are not supported in host mode");
+        if (this.isServer) return;
         const stream = this.parent.stream;
         if (!stream) return;
         this.parent.live.pending++; this.parent.live.update();
@@ -212,9 +238,11 @@ Object.assign(impls, {
       }
       getALPNNegotiatedProtocol() { return this.alpn; }
       setVerifyMode() {}
-      // The browser (or the serving side of the stream) verified the chain; nothing to report.
+      // The browser (or the serving side of the stream) verified the chain; nothing to report. A server's peer sent
+      // no certificate (client certificates are not checked: requestCert authorizes every client).
       verifyError() { return null; }
       getPeerCertificate() {
+        if (this.isServer) return null;
         const cn = this.servername ?? "localhost";
         return { subject: { CN: cn }, issuer: { CN: "verified by the host browser" }, subjectaltname: "DNS:" + cn, valid_from: "", valid_to: "", fingerprint: "", fingerprint256: "", serialNumber: "", raw: undefined };
       }
@@ -241,7 +269,7 @@ Object.assign(impls, {
       setKeyCert() {}
       certCbDone() {}
       setMaxSendFragment() { return 1; }
-      enableCertCb() {} enableALPNCb() {} enableKeylogCallback() {} enableSessionCallbacks() {} enableTrace() {} enablePskCallback() {} setPskIdentityHint() {}
+      enableCertCb() {} enableALPNCb() { this.alpnCb = true; } enableKeylogCallback() {} enableSessionCallbacks() {} enableTrace() {} enablePskCallback() {} setPskIdentityHint() {}
       writesIssuedByPrevListenerDone() {}
       renegotiate() { throw ctx.unsupported?.("TLS renegotiation") ?? new Error("TLS renegotiation is not supported in host mode"); }
       exportKeyingMaterial() { throw ctx.unsupported?.("tls exportKeyingMaterial") ?? new Error("exportKeyingMaterial is not supported in host mode"); }
