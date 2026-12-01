@@ -102,7 +102,12 @@ export interface StartMessage {
 }
 
 /** After start (the guest shim's processes): a signal for its handlers, the terminal's size, a stream without reader. */
-export type ControlMessage = { type: "signal"; signal: number } | { type: "resize"; cols: number; rows: number } | { type: "out-closed"; fd: 1 | 2 };
+export type ControlMessage =
+  | { type: "signal"; signal: number }
+  | { type: "resize"; cols: number; rows: number }
+  | { type: "out-closed"; fd: 1 | 2 }
+  /** A node child of the process that another process's kill (kill-pid) ended: its exit by that signal. */
+  | { type: "child-exit"; pid: number; signal: string };
 
 export type PageToWorker = BootMessage | StartMessage | ControlMessage;
 
@@ -171,6 +176,11 @@ export type WorkerToPage =
   /** A detached child ended (StartMessage.detached): what its owner got on its port, for when the owner is gone. */
   | { type: "detached-exit" }
   | { type: "kill"; pid: number; signal?: string }
+  /**
+   * process.kill of a pid that is not the process's own child, blocking on ctl for a KillResult: signal (a name; null
+   * for 0, the check) and its number, the process's uid (the guest's kill(2) checks it).
+   */
+  | { type: "kill-pid"; pid: number; signal: string | null; signum: number; uid: number }
   | { type: "error"; message: string }
   /** A Module a process compiled (napi-wasm substitutes): handed to the Workers booted later. */
   | { type: "wasm-module"; key: string; module: WebAssembly.Module }
@@ -242,6 +252,9 @@ export const SYNC_HEADER = 8;
 
 /** listen's answer in ctl, in the layout of a SyncResult without segments. */
 export type ListenResult = { port: number; req: number } | { error: number };
+
+/** kill-pid's answer, as kill(2)'s: errno 0, or ESRCH (no such process), EPERM, EINVAL. */
+export type KillResult = { errno: number };
 
 export interface SyncResult {
   pid: number;

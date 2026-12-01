@@ -82,6 +82,8 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
   // As the SDK's (HOST_PID_BASE): above every pid the guest's kernel hands out.
   Atomics.store(new Int32Array(pids), 0, 32768);
   const kids = new Map();
+  // pid -> its parent's (kill-pid tells the parent of a child another process ended).
+  const parents = new Map();
   const workers = new Set();
   // Compiled wasm Modules the processes report, handed to every process started later (as the SDK's controller).
   const wasmModules = {};
@@ -94,13 +96,19 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
     // Its host socket on the net Worker: one per Worker, a thread's its own (as the SDK's controller has them).
     const netId = spec.thread ? spec.pid + "/" + spec.thread.tid : String(spec.pid);
     const ctl = new SharedArrayBuffer(8 + CTL);
-    if (!spec.thread) kids.set(spec.pid, w);
+    if (!spec.thread) { kids.set(spec.pid, w); parents.set(spec.pid, spec.ppid); }
     w.onmessage = ({ data: m }) => {
       if (m.type === "out" || m.type === "exit" || m.type === "fallback" || m.type === "tty" || m.type === "signals" || m.type === "stdin-want") sink?.(m);
       else if (m.type === "error") sink?.({ type: "out", fd: 2, data: te.encode("[worker error] " + m.message + "\n") }), sink?.({ type: "exit", code: 70, signal: null });
       else if (m.type === "spawn") spawn(m, m.port);
       else if (m.type === "spawnSync") spawnSync(m, ctl);
       else if (m.type === "reap" || m.type === "kill") { stop(kids.get(m.pid)); kids.delete(m.pid); }
+      // As the SDK's: a process here (a signal ends it, and its parent hears: child-exit), else none (no guest here).
+      else if (m.type === "kill-pid") {
+        const pid = Math.abs(m.pid), k = kids.get(pid);
+        if (k && m.signal) { stop(k); kids.delete(pid); kids.get(parents.get(pid))?.postMessage({ type: "child-exit", pid, signal: m.signal }); }
+        answerCtl(ctl, { errno: k ? 0 : 3 });
+      }
       else if (m.type === "wasm-module") wasmModules[m.key] = m.module;
       else if (m.type === "trace") traces.push(Math.round(performance.now()) + " [" + m.pid + "] " + m.text);
       else if (m.type === "listen") listen(netId, m, ctl);

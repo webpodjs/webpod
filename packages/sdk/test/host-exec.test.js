@@ -522,6 +522,26 @@ test("kill ends the process and its children, and frees its Worker and session",
   await pod.dispose();
 });
 
+test("process.kill of another pid: the table's processes, none above the host pids, the guest's below (kill)", async () => {
+  const be = backend();
+  const calls = [];
+  be.killPid = async (pid, signal, uid) => {
+    calls.push([pid, signal, uid]);
+    return pid === 100 ? 0 : 1;
+  };
+  await be.fs.mkdir("/workspace", { recursive: true });
+  const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "mock", createWorker: hostWorkers().create, preflight: ok, uid: 1000 } });
+  const p = pod.spawn("node", js(["hang"]));
+  const other = await p.pid;
+  // another host process (checked, then signalled), a pid above the host ones nobody has, guest pids (kill(2) there
+  // with the caller's uid: 0, EPERM), -1 (EPERM: it would reach the agent).
+  const r = await pod.exec("node", js(["killPid", other, 0], ["killPid", 40000, 0], ["killPid", 100, 15], ["killPid", 200, 0], ["killPid", -1, 9], ["killPid", other, 15]));
+  assert.deepEqual(r.stdout.trim().split("\n").map((l) => JSON.parse(l).errno), [0, 3, 0, 1, 1, 0]);
+  assert.deepEqual(calls, [[100, 15, 1000], [200, 0, 1000]]);
+  assert.deepEqual(await p.exit, { code: null, signal: "SIGTERM" });
+  await pod.dispose();
+});
+
 test("children: host node and guest children, stdio over their ports", async () => {
   const { pod, be } = await boot();
   const r = await pod.exec("node", js(

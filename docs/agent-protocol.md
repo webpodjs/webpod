@@ -104,7 +104,8 @@ strings are `u32 LE length` + bytes (strings UTF-8). Body at most 1 MiB; data ch
   `pid`, a process group when below -1, with the permission user `uid` has (the agent makes the
   call in a child that takes that uid; 0: the agent's own). Answered by **Killed** `{ req, errno }`:
   0, or kill(2)'s errno (ESRCH 3, EPERM 1, EINVAL 22). Host mode signals the group of a host
-  process's guest child with it.
+  process's guest child with it, and the guest's pids a host process signals (process.kill, with
+  the process's uid).
 - With `pty`, the process gets a new session with the PTY as controlling terminal; stdout carries
   the terminal output, stderr is empty, Ctrl-C is just byte 0x03 on stdin, and CloseStdin sends
   EOT (a PTY cannot be half-closed).

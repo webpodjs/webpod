@@ -155,6 +155,7 @@ Controller -> Worker:
   child spawned with `detached: true`): its `exit` (or `fallback`) is followed by `{ type: "detached-exit" }` to the
   controller, which reaps it so once its parent is gone (a detached child does not end with its parent).
 - After `start`: `{ type: "signal", signal }` (a number) runs the process's handlers of that signal (`process.on`);
+  `{ type: "child-exit", pid, signal }`: a node child of the process ended by another process's kill (kill-pid);
   `{ type: "resize", cols, rows }` changes the terminal's size and delivers SIGWINCH (`'resize'` on a TTY stdout);
   `{ type: "out-closed", fd }` (1 or 2): that stream has no reader any more, later writes fail with EPIPE.
 - A signal the process has no handler for is the controller's: `terminate()` (the default action of every signal
@@ -191,6 +192,11 @@ Worker -> controller (child processes, design §8):
   output to write to the parent's own stdout / stderr), then stores 1 in Int32 [0] of `ctl` and notifies it.
 - `{ type: "reap", pid }` (a child the parent saw exit) and `{ type: "kill", pid, signal }` (a node child):
   terminate that Worker.
+- `{ type: "kill-pid", pid, signal, signum, uid }` (process.kill of a pid that is not the process's child; `signal` a
+  name, null for 0 or a signal host processes do not take): the process blocks until the controller writes `{ errno }`
+  into `ctl` (as for listen), kill(2)'s answer: a process of the controller's table gets the signal (a node child's
+  parent then gets `{ type: "child-exit", pid, signal }` after `start`, its exit by that signal), a pid above the host
+  ones that none has is ESRCH, any other the guest's kill(2) with `uid` (docs/agent-protocol.md, Kill).
 
 Worker -> controller (servers, design §7.2):
 
