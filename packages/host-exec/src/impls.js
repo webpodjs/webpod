@@ -95,6 +95,12 @@ export const impls = {
       setEmitWarningSync: () => {},
       uptime: () => (hostNow0() - t0) / 1000,
       cpuUsage: (a) => { a[0] = 0; a[1] = 0; },
+      threadCpuUsage: (a) => { a[0] = 0; a[1] = 0; },
+      // getrusage: CPU times as cpuUsage's, maxRSS (KiB) as rss's, the rest 0.
+      resourceUsage: (a) => { a.fill(0); a[2] = 64e6 / 1024; },
+      // The guest's memory, as os.totalmem() / os.freemem() report it.
+      constrainedMemory: () => ctx.internalBinding("os").getTotalMem(),
+      availableMemory: () => ctx.internalBinding("os").getFreeMem(),
       _getActiveRequests: () => [], _getActiveHandles: () => [], getActiveResourcesInfo: () => [],
       _kill: (pid, sig) => ctx.host.kill?.(pid, sig) ?? 0,
       // Native addons (design §10): impl-napi.js wraps this with the napi-wasm substitutes.
