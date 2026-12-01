@@ -247,6 +247,30 @@ fn append_writes_go_to_the_end() {
 }
 
 #[test]
+fn appends_of_two_fids_interleave_in_order() {
+    let mut c = Client::new();
+    c.create(0, 1, b"log", b"");
+    c.clunk(1);
+    // Two fids opened with O_APPEND on one file (two writers' descriptors): each write goes after the other's.
+    for fid in [2, 3] {
+        c.walk(0, fid, &[b"log"]).ok(TWALK);
+        c.call(TLOPEN, &body![u32b(fid), u32b(0o2001)]).ok(TLOPEN);
+    }
+    for i in 0..6u32 {
+        let (fid, line) = if i % 2 == 0 { (2, format!("a{i}\n")) } else { (3, format!("b{i}\n")) };
+        // Their offsets say 0 (a client that does not know the size): the server places them.
+        c.call(
+            TWRITE,
+            &body![u32b(fid), u64b(0), u32b(line.len() as u32), line.as_bytes()],
+        )
+        .ok(TWRITE);
+    }
+    assert_eq!(c.read(2, 0, 100), b"a0\nb1\na2\nb3\na4\nb5\n");
+    c.clunk(2);
+    c.clunk(3);
+}
+
+#[test]
 fn walk_semantics() {
     let mut c = Client::new();
     c.call(TMKDIR, &body![u32b(0), s(b"a"), u32b(0o755), u32b(0)])
