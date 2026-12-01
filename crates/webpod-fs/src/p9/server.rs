@@ -58,6 +58,8 @@ const MAY_WRITE: u32 = 2;
 const MAY_EXEC: u32 = 1;
 const S_ISGID: u32 = 0o2000;
 const S_ISVTX: u32 = 0o1000;
+/// The agent's temporary name of a file it replays a page change of (`<name>.~wp`, FsNotify).
+const REPLAY_SUFFIX: &[u8] = b".~wp";
 
 /// The identity a session's requests are checked against, as the kernel checks a process's
 /// (`access=client` for a client that does not check them itself: a host process).
@@ -349,9 +351,8 @@ impl P9Server {
         }))
     }
 
-    /// The guest paths a request reaches by name (walked, created, linked, renamed, removed, or
-    /// listed: a directory's entries), and whether it only looks them up (`true`: the paths
-    /// themselves matter; else what is under and above them too). `None` when it reaches nothing
+    /// The guest paths a request reaches by name (walked, created, linked, renamed, removed), and
+    /// whether it only looks them up (`true`) or changes them. `None` when it reaches nothing
     /// by name (requests on open fids work on inodes) or cannot be decoded. The FS Worker holds a
     /// host session's request back while one of them is being replayed in the guest.
     pub fn paths<C: ContentStore, L: LogFile>(
@@ -401,7 +402,7 @@ impl P9Server {
                 let ndir = ino(d.u32())?;
                 (vec![ws.dir_path(file), entry(ndir, d.str()?)], false)
             }
-            TREMOVE | TREADDIR => (vec![ws.dir_path(ino(d.u32())?)], false),
+            TREMOVE => (vec![ws.dir_path(ino(d.u32())?)], false),
             _ => return None,
         })
     }
@@ -462,6 +463,23 @@ impl P9Server {
         match self.creds {
             None => Ok(()),
             Some(_) => self.may(&ws.getattr(ino)?, want),
+        }
+    }
+
+    /// `name` in `dir`. Checked sessions (host processes) also find a file the guest is replaying
+    /// a page change of: renamed away for a moment (`<name>.~wp`, the agent's FsNotify replay),
+    /// it is the same inode under another name.
+    fn lookup<C: ContentStore, L: LogFile>(
+        &self,
+        ws: &Workspace<C, L>,
+        dir: Ino,
+        name: &[u8],
+    ) -> R<Attr> {
+        match ws.lookup(dir, name) {
+            Err(Errno::ENOENT) if self.creds.is_some() && name != b"." && name != b".." => ws
+                .lookup(dir, &[name, REPLAY_SUFFIX].concat())
+                .map_err(|_| Errno::ENOENT),
+            r => r,
         }
     }
 
@@ -608,7 +626,7 @@ impl P9Server {
                     // Checked sessions: searching a directory needs its x bit (an error even
                     // past the first name: a partial walk would read as ENOENT).
                     self.may_ino(ws, ino, MAY_EXEC)?;
-                    match ws.lookup(ino, name) {
+                    match self.lookup(ws, ino, name) {
                         Ok(a) => {
                             qids.push(qid_of(&a));
                             ino = a.ino;
@@ -894,6 +912,7 @@ impl P9Server {
                 let fid = need(d.u32())?;
                 let (offset, count) = (need(d.u64())?, need(d.u32())?);
                 let count = count.min(self.msize.saturating_sub(IOHDR)) as usize;
+                let checked = self.creds.is_some();
                 let Some(Fid::Node {
                     ino,
                     open: true,
@@ -910,9 +929,21 @@ impl P9Server {
                         (b".".to_vec(), qid_of(&me), 4),
                         (b"..".to_vec(), qid_of(&parent), 4),
                     ];
-                    for e in ws.readdir(*ino)? {
+                    let entries = ws.readdir(*ino)?;
+                    let names: std::collections::HashSet<&[u8]> =
+                        entries.iter().map(|e| e.name.as_slice()).collect();
+                    for e in &entries {
                         let a = ws.getattr(e.ino)?;
-                        l.push((e.name, qid_of(&a), e.kind.dtype()));
+                        let mut name = e.name.clone();
+                        // Checked sessions: a file the guest is replaying is listed under its own
+                        // name (see `lookup`).
+                        if checked && let Some(base) = name.strip_suffix(REPLAY_SUFFIX) {
+                            if names.contains(base) {
+                                continue;
+                            }
+                            name = base.to_vec();
+                        }
+                        l.push((name, qid_of(&a), e.kind.dtype()));
                     }
                     *listing = Some(l);
                 }

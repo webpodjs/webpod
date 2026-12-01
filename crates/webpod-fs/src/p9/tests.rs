@@ -946,3 +946,48 @@ fn paths_a_request_reaches_by_name() {
     let unknown_fid = msg(TUNLINKAT, &body![u32b(77), s(b"x"), u32b(0)]);
     assert_eq!(paths(&c, &unknown_fid), None);
 }
+
+#[test]
+fn host_sessions_find_a_file_the_guest_is_replaying() {
+    let mut c = Client::new();
+    c.create(0, 1, b"f", b"data");
+    c.clunk(1);
+    // The agent's replay of a page create: renamed away for a moment.
+    c.call(TRENAMEAT, &body![u32b(0), s(b"f"), u32b(0), s(b"f.~wp")])
+        .ok(TRENAMEAT);
+    assert_eq!(
+        c.walk(0, 1, &[b"f"]).err(),
+        2,
+        "the guest's session: ENOENT"
+    );
+    let mut host = checked_session(&mut c, 0);
+    as_session(&mut c, &mut host, |c| {
+        c.walk(0, 1, &[b"f"]).ok(TWALK);
+        c.call(TLOPEN, &body![u32b(1), u32b(0)]).ok(TLOPEN);
+        assert_eq!(c.read(1, 0, 100), b"data");
+        c.walk(0, 2, &[]).ok(TWALK);
+        c.call(TLOPEN, &body![u32b(2), u32b(0)]).ok(TLOPEN);
+        let names = c.readdir_all(2, 8192);
+        assert!(
+            names.contains(&"f".to_string()) && !names.iter().any(|n| n.ends_with(".~wp")),
+            "{names:?}"
+        );
+        c.clunk(2);
+        assert_eq!(c.walk(0, 3, &[b"g"]).err(), 2);
+    });
+    // Linked back: both names for a moment; listed once.
+    c.walk(0, 4, &[b"f.~wp"]).ok(TWALK);
+    c.call(TLINK, &body![u32b(0), u32b(4), s(b"f")]).ok(TLINK);
+    c.clunk(4);
+    as_session(&mut c, &mut host, |c| {
+        c.walk(0, 2, &[]).ok(TWALK);
+        c.call(TLOPEN, &body![u32b(2), u32b(0)]).ok(TLOPEN);
+        let names = c.readdir_all(2, 8192);
+        assert_eq!(
+            names.iter().filter(|n| n.starts_with('f')).count(),
+            1,
+            "{names:?}"
+        );
+        c.clunk(2);
+    });
+}

@@ -58,6 +58,8 @@ const pumps = [];
 const broadcasts = [];
 /** Host sessions by client: { origin, view, gen, events, abort }. */
 const hosts = new Map();
+/** 9P requests that reach paths by name (P9Server::paths): walk, lcreate, symlink, mknod, rename, link, mkdir, renameat, unlinkat, remove. */
+const BY_NAME = new Set([110, 14, 16, 18, 20, 70, 72, 74, 76, 122]);
 /** A host session pump's polling before it sleeps, in µs (attach spinUs). */
 const HOST_SPIN_US = 100;
 /** The workspace's uid/gid (init): a host session's identity when attach gives none. */
@@ -410,12 +412,15 @@ function attachHost(m) {
     let replies;
     if (!replays.busy) replies = await Promise.all(batch.map((msg) => view.p9Fast(msg)));
     else {
-      // A path being replayed in the guest is away for a moment (renamed to <path>.~wp): a request
-      // that reaches it by name waits for the replay, as the page's do (clearOf), one at a time.
+      // The guest replays page and host changes for its watchers (replays.js): a created file is
+      // renamed away to <path>.~wp for a moment, where the host's lookups find it (P9Server), and a
+      // deleted path is created again for a moment. One at a time, a request that changes a path
+      // being replayed by name, or looks up one whose delete is, waits for that replay (clearOf).
       replies = [];
       for (const msg of batch) {
-        const reach = replays.busy ? await view.p9Paths(msg) : undefined;
-        const gate = reach && clearOf(reach.paths, reach.read);
+        const reach = replays.busy && BY_NAME.has(msg[4]) ? await view.p9Paths(msg) : undefined;
+        const wait = reach && (!reach.read || reach.paths.some((p) => replays.pendingType(p) === "delete"));
+        const gate = wait && clearOf(reach.paths, true);
         if (gate) await gate;
         replies.push(await view.p9Fast(msg));
       }
