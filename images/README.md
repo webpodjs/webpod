@@ -43,7 +43,7 @@ the guest otherwise. With a default pod it behaves as `node`.
 | `/usr/local/sbin/node` | the node shim: a symlink to the agent (`/.webpod/bin/webpod-agent`, its `node` entry, docs/agent-protocol.md "Host mode"), first in `PATH` where `node` has wrapper |
 | `/usr/libexec/webpod/node` | the guest's node, which the shim runs for what stays in the guest (`WEBPOD_NODE=guest`, fallbacks, no host): wrapper, with the same flags and `WEBPOD_NODE_FLAGS` |
 | `/usr/local/bin/node` | the binary, where it is in `node`: `process.execPath` of the guest's node, so its `fork()` stays there |
-| `/etc/webpod/host-exec.json` | the image's fallback table (`{ "guest": [pattern] }`): `next` (AsyncLocalStorage across `await`), `**/node-gyp/**` (native builds) |
+| `/etc/webpod/host-exec.json` | the image's fallback table (`{ "guest": [pattern] }`, also for the node children of host processes, `npx vitest`, `npm test`): `next` (AsyncLocalStorage across `await`), `**/node-gyp/**` (native builds), `vitest` (its default `forks` pool needs `fork()`'s IPC channel), `pnpm` (needs a writable `/tmp`) and `yarn` (a writable cache directory: `$HOME` or `/tmp`; both until host processes have them), `oxlint` (its bin is an ES module loaded with `require()`) |
 
 The binary stays at `/usr/local/bin/node` rather than moving to `/usr/libexec/webpod/node` because an
 `add/` tree can only add paths, and in `node` too it is `PATH`'s second `node` behind the wrapper: a
