@@ -77,12 +77,6 @@ const log = (level, text) => post({ type: "log", level, text });
 let constrainedHint;
 
 /**
- * New files' bytes held in memory while their OPFS objects are created (64 MiB by default): less
- * on phones, tablets and devices with at most 4 GB (the SDK's constrainedDevice), where it adds to
- * the inline budget in a tight WebContent memory. In WebKit, fewer objects are created in parallel:
- * Safari refuses createSyncAccessHandle ("I/O error") under npm's load with 16.
- */
-/**
  * The workspace's periodic sync. One at a time: a sync that takes longer than the period (a full
  * origin, a slow disk) must not queue more of them ahead of the guest's requests. A failure
  * is logged when it changes, else once a minute.
@@ -110,6 +104,12 @@ function syncWorkspace() {
   ).finally(() => (syncing = false));
 }
 
+/**
+ * New files' bytes held in memory while their OPFS objects are created (64 MiB by default): less
+ * on phones, tablets and devices with at most 4 GB (the SDK's constrainedDevice), where it adds to
+ * the inline budget in a tight WebContent memory. In WebKit, fewer objects are created in parallel:
+ * Safari refuses createSyncAccessHandle ("I/O error") under npm's load with 16.
+ */
 function limitBuffered(ws) {
   const nav = self.navigator ?? {};
   const ua = nav.userAgent ?? "";
@@ -440,6 +440,9 @@ async function prefetch(url) {
   }
 }
 
+/** An Rlerror reply with ENOENT. */
+const isEnoent = (reply) => reply instanceof Uint8Array && reply[4] === 7 && reply.length >= 11 && new DataView(reply.buffer, reply.byteOffset).getUint32(7, true) === 2;
+
 /** A host process's 9P session (see the top of this file). */
 function attachHost(m) {
   const client = String(m.client);
@@ -456,8 +459,10 @@ function attachHost(m) {
   hosts.set(client, h);
   const spinUs = typeof m.spinUs === "number" && m.spinUs >= 0 ? m.spinUs : HOST_SPIN_US;
   pumps.push(pump(client, m.memory, m.fromEngine, m.toEngine, async (batch) => {
+    // The guest's requests answered so far count: a replay that has just started is pending.
+    flushEvents();
     let replies;
-    if (!replays.busy) replies = await Promise.all(batch.map((msg) => view.p9Fast(msg)));
+    if (!replays.busy && !replays.expecting) replies = await Promise.all(batch.map((msg) => view.p9Fast(msg)));
     else {
       // The guest replays page and host changes for its watchers (replays.js): a created file is
       // renamed away to <path>.~wp for a moment, where the host's lookups find it (P9Server), and a
@@ -465,11 +470,24 @@ function attachHost(m) {
       // being replayed by name, or looks up one whose delete is, waits for that replay (clearOf).
       replies = [];
       for (const msg of batch) {
-        const reach = replays.busy && BY_NAME.has(msg[4]) ? await view.p9Paths(msg) : undefined;
+        const byName = BY_NAME.has(msg[4]);
+        const reach = replays.busy && byName ? await view.p9Paths(msg) : undefined;
         const wait = reach && (!reach.read || reach.paths.some((p) => replays.pendingType(p) === "delete"));
         const gate = wait && clearOf(reach.paths, true);
         if (gate) await gate;
-        replies.push(await view.p9Fast(msg));
+        let reply = await view.p9Fast(msg);
+        // ENOENT while the guest started to replay the path (its rename to <path>.~wp was queued
+        // ahead of this request) is that replay, not the path's absence: once it is done, the
+        // request goes again (an ENOENT changed nothing).
+        if (byName && isEnoent(reply)) {
+          flushEvents();
+          const again = replays.busy && clearOf((reach ?? (await view.p9Paths(msg))).paths, true);
+          if (again) {
+            await again;
+            reply = await view.p9Fast(msg);
+          }
+        }
+        replies.push(reply);
       }
     }
     flushEvents();

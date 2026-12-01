@@ -203,6 +203,20 @@ test("expected host replays are forgotten when the agent answers past them, or a
   assert.equal(r.size, 0);
 });
 
+test("expecting: host changes whose replay may start (the host's requests then go one at a time)", () => {
+  const { r } = clock();
+  assert.equal(r.expecting, false);
+  r.record([host("create", "/w/e")], true);
+  assert.equal(r.expecting, true);
+  assert.equal(r.busy, false);
+  r.replayed(r.seq);
+  assert.equal(r.expecting, false);
+  r.record([host("create", "/w/f")], true);
+  r.record([guest("delete", "/w/f"), guest("create", "/w/f.~wp")], true);
+  assert.equal(r.expecting, false, "started: pending now");
+  assert.equal(r.pendingType("/w/f"), "create");
+});
+
 test("1000 host creates without a guest watcher: nothing ever waits", () => {
   const { r } = clock();
   for (let i = 0; i < 1000; i++) {
