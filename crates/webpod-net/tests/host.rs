@@ -179,8 +179,10 @@ fn raw_tcp_is_denied_by_default_and_relayed_when_routed() {
         Some("denied by the network policy")
     );
 
-    let mut router = Router::default();
-    router.default_tcp = Route::Relay("relay".into());
+    let router = Router {
+        default_tcp: Route::Relay("relay".into()),
+        ..Default::default()
+    };
     let mut h = Harness::new(router);
     h.egress.streams_supported = true;
     let ip = h.stack.host_lookup("github.com");
