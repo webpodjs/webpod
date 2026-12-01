@@ -314,4 +314,11 @@ Firefox 159: spawn → first render 4.95, 5.66 s on the host
 about half as fast as in Chromium (SpiderMonkey on Node's lib and webpod's bindings; the registry
 requests and the 9P round trips are not slower), hence its `npm install`.
 
+Memory:
+npm install, npm ci, vite dev with HMR, vitest, then vite dev and vitest at once peak at 3.4–4.1 GB
+with host mode, 8.3 GB with the guest's node (Chromium: 2.7 and 3.7 GB). An idle host process costs
+17–27 MB on WebKit, 10 MB on Chromium: the page's Workers share one indexed copy of Node's lib, and
+each decodes the modules its process compiles. Host processes give their memory back when they exit;
+on WebKit the guest's keeps growing with the processes it runs.
+
  has the conditions and the raw results.
