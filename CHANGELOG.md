@@ -23,15 +23,15 @@ every commit.
   fennel, cobalt, aspen, sparrow, otter, garnet): `Pod.boot({ hostExec: { node: true } })` runs
   the `node`, `npm` and `npx` of `pod.spawn` and `pod.exec` in Workers of the page, on Node's own
   library (v22.23.5, the image's node) and webpod's bindings (`@webpodjs/host-exec`): a
-  154-package `npm install` takes 4 to 8 s instead of 2 to 10 minutes. Host processes see `/workspace` live
-  through the FS Worker, connect through the net Worker (its routes, deny rules and relay), listen
-  in the guest's port space (previews, `pod.fetch` and the guest's `localhost` reach them), and
-  start node children, `fork()` children with IPC, `worker_threads` threads and unix sockets as
-  host processes too; esbuild, rollup, rolldown and lightningcss run as their wasm builds, and any
-  other program runs in the guest with its stdio, exit code and signals. A process that meets
-  something host mode cannot do runs again in the guest when nothing visible happened yet, else
-  exits with code 70 (`pod.hostExec`'s `fallback` event); `pod.hostExec` has its `status` and an
-  `enabled` switch. Release assets `webpodjs-host-exec-<version>.tgz` and
+  154-package `npm install` takes 4 to 8 s instead of 2 to 10 minutes. Host processes see
+  `/workspace` live through the FS Worker, connect through the net Worker (its routes, deny rules
+  and relay), listen in the guest's port space (previews, `pod.fetch` and the guest's `localhost`
+  reach them), and start node children, `fork()` children with IPC, `worker_threads` threads and
+  unix sockets as host processes too; esbuild, rollup, rolldown and lightningcss run as their wasm
+  builds, and any other program runs in the guest with its stdio, exit code and signals. A process
+  that meets something host mode cannot do runs again in the guest when nothing visible happened
+  yet, else exits with code 70 (`pod.hostExec`'s `fallback` event); `pod.hostExec` has its
+  `status` and an `enabled` switch. Release assets `webpodjs-host-exec-<version>.tgz` and
   `webpod-npm-tree-<version>.bin` (`docs/host-exec.md`: options, differences from node, known
   gaps, numbers).
 
