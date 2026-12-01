@@ -1,0 +1,63 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>webpod: where Pod.boot's time goes</title>
+<pre id="out"></pre>
+<script type="module">
+  // ?seed=<n>: puts n small files in this origin's OPFS (seed/), then stops: WebKit's first sync access handle use
+  // after a later page load costs about 0.3-0.4 ms per OPFS file of the origin.
+  // Else boots a pod (the staged images/base, data disk as its boot snapshot's) and reports, in ms since
+  // Pod.boot: the FS Worker's init (factory called, volumes), the engine Worker (created, prepared, channels,
+  // started), the host's timeline and agent hello. &boot=1: from the image's boot snapshot (made with webpod-build
+  // snapshot's defaults: 2 GiB data disk, a NIC, the image's host shares); &pod=<id>.
+  import { Pod, fsWorker, netWorker } from "/sdk/index.js";
+  const q = new URLSearchParams(location.search);
+  const out = document.getElementById("out");
+  window.__timing = (async () => {
+    if (q.has("seed")) {
+      const n = Number(q.get("seed"));
+      const root = await navigator.storage.getDirectory();
+      const dir = await root.getDirectoryHandle("seed", { create: true });
+      let have = 0;
+      for await (const _ of dir.keys()) have++;
+      for (let i = have; i < n; i++) {
+        const f = await dir.getFileHandle("f" + i, { create: true });
+        const w = await f.createWritable();
+        await w.write("x");
+        await w.close();
+      }
+      return { seeded: n };
+    }
+    const t0 = performance.now();
+    const ms = () => Math.round(performance.now() - t0);
+    const t = {};
+    const init = { podId: q.get("pod") ?? "boot-timing", imageUrl: "/images/base/root.erofs", manifestUrl: "/images/base/root.erofs.wpim", dataSize: Number(q.get("data") ?? 2 ** 31), workspace: {},
+      // As the image declares them (build.json shares): its boot snapshot's device layout.
+      shares: await fetch("/images/base/build.json").then((r) => (r.ok ? r.json() : {})).then((b) => b.shares ?? [], () => []) };
+    const fs = () => {
+      t.fsFactory ??= ms();
+      return fsWorker("/fs-worker/worker.js", init, { onLog: (l, x) => (x.startsWith("init ") ? (t.fsInitLog = x) : null) }).then((a) => ((t.fsReady ??= ms()), a));
+    };
+    const createWorker = (url, type) => {
+      t.engineWorker ??= ms();
+      const w = new Worker(url, { type });
+      w.addEventListener("message", ({ data }) => {
+        if (data?.type && ["prepared", "channels", "started"].includes(data.type)) t["engine " + data.type] ??= ms();
+      });
+      return w;
+    };
+    try {
+      const pod = await Pod.boot({
+        executionOrigin: false,
+        // The NIC too: boot snapshots are taken with one (bootPod's default).
+        engine: { manifestUrl: "/engine/engine-manifest.json", fs, createWorker, net: netWorker("/net-worker/worker.js"), onLog: (l, x) => (l === "warn" || l === "info") && (t.log ??= []).push(x), ...(q.get("boot") === "1" ? { bootSnapshot: "/images/base/boot/" } : {}) },
+      });
+      t.agentHello = ms();
+      const r = { ok: true, bootedFrom: pod.backend.bootedFrom, t, timeline: pod.backend.timeline, echo: (await pod.exec("echo", ["up"])).stdout };
+      await pod.dispose();
+      out.textContent = JSON.stringify(r, null, 2);
+      return r;
+    } catch (e) {
+      return { ok: false, error: String(e?.message ?? e), t };
+    }
+  })();
+</script>

@@ -446,3 +446,10 @@ The data disk is stored in chunks, so the quota used follows what the guest wrot
 `dataSize` (default 2 GiB in `bootPod`; a freshly formatted disk takes about 20 MiB,
 `docs/storage.md`). Ask for persistent storage (`navigator.storage.persist()`) so the browser
 does not evict it.
+
+Safari pays once per page load when the first pod opens its volumes: WebKit's first sync access
+handle use after a page load takes about 0.3–0.4 ms per file in the origin's OPFS, and every pod's disk chunks and `/workspace` files are files there,
+so it reaches a second in an origin that has run pods for a while. Pass `engine.fs` as a factory
+(`fs: => fsWorker(url, spec)`, or as data in an execution origin) rather than an attachment
+awaited before `Pod.boot`: the engine then starts while the FS Worker opens the volumes, and a boot
+snapshot is imported while the engine starts.

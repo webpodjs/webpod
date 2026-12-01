@@ -167,6 +167,13 @@ export interface PodHostOptions {
   pumps?: "worker" | "main";
   /** Defaults to `new Worker(new URL("./pump-worker.js", import.meta.url), { type: "module" })`. */
   createPumpWorker?: () => PumpWorker;
+  /**
+   * @internal Work on the device Workers that has to finish before their devices attach or detach
+   * (a boot snapshot's data disk restore, which the FS Worker refuses once attached): the engine
+   * starts meanwhile. Its failure ends the start, at once if the engine has not reported its
+   * channels yet.
+   */
+  beforeAttach?: Promise<void>;
 }
 
 /** Guest RAM inside the engine's memory (in place; x-ignore-shared snapshots). */
@@ -416,7 +423,10 @@ export class PodHost {
     if (options.net) {
       attach.push([add("net", { vnet_hdr: false, mac: options.net.mac ?? "52:54:00:12:34:56" }), options.net]);
     }
-    const detachAll = () => Promise.allSettled(attach.map(([, a]) => a.detach?.()));
+    const detachAll = async () => {
+      await options.beforeAttach?.catch(() => {});
+      return Promise.allSettled(attach.map(([, a]) => a.detach?.()));
+    };
 
     const base = new URL(options.manifestUrl, globalThis.location?.href);
     const assets = prepared?.assets ?? resolveAssets(manifest, base);
@@ -476,7 +486,7 @@ export class PodHost {
     const deadline = visibleDeadline(options.bootTimeoutMs ?? 60000, (note) => new WebPodError("ENGINE_UNAVAILABLE", `engine did not report its channels${note}`));
     let ch: Extract<EngineMsg, { type: "channels" }>;
     try {
-      ch = await Promise.race([channels, deadline.promise]);
+      ch = await Promise.race([channels, deadline.promise, ...(options.beforeAttach ? [options.beforeAttach.then(() => new Promise<never>(() => {}))] : [])]);
     } catch (e) {
       worker.terminate();
       finish({ reason: "terminated" });
@@ -537,6 +547,13 @@ export class PodHost {
     };
     worker.onerror = (e) => host.#finish({ reason: "error", message: e.message ?? "engine worker error" });
     try {
+      if (options.beforeAttach) {
+        await options.beforeAttach;
+        if (host.#stopped) {
+          const exit = await exited;
+          throw new WebPodError("ENGINE_UNAVAILABLE", `engine stopped during boot: ${exit.message ?? `exit code ${exit.code}`}`);
+        }
+      }
       await Promise.all(attached.map(([spec, a]) => a.attach(host.rings(spec.slot))));
       for (const [spec, a] of attach) if (skipped.has(spec.slot)) await a.detach?.();
       host.mark("attached");
