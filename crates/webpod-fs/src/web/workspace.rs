@@ -892,6 +892,8 @@ pub enum Ephemeral {
     NoOpfs,
     /// Another tab or worker holds the workspace (FS-050, phase 1).
     Locked,
+    /// Kept in memory by design (a share such as `/tmp`, [`open_memory`]).
+    Memory,
 }
 
 /// `Date.now()` as a timestamp.
@@ -911,39 +913,64 @@ pub async fn open_workspace(
     pod_id: &str,
     opts: WorkspaceOptions,
 ) -> std::result::Result<(WebWorkspace, Option<VolumeLock>, Ephemeral), Errno> {
-    let memory = |opts| async {
-        Workspace::open(
-            AnyContent::Memory(MemoryContent::default()),
-            [
-                AnyLogFile::Memory(Default::default()),
-                AnyLogFile::Memory(Default::default()),
-            ],
-            opts,
-        )
-        .await
-    };
+    open_store(WORKSPACE_STORE, pod_id, opts).await
+}
+
+/// The OPFS directory of the workspaces (`webpod-ws/<pod_id>/`).
+pub const WORKSPACE_STORE: &str = "webpod-ws";
+
+/// A workspace kept in OPFS under `<store>/<pod_id>/` (`webpod-ws` for the shared workspace,
+/// `webpod-home` for host processes' `$HOME`), with its Web Lock ([`store_lock_name`]); in
+/// memory when OPFS does not work or another context holds the lock, as [`open_workspace`].
+pub async fn open_store(
+    store: &str,
+    pod_id: &str,
+    opts: WorkspaceOptions,
+) -> std::result::Result<(WebWorkspace, Option<VolumeLock>, Ephemeral), Errno> {
     if !probe_opfs_sync().await {
-        return Ok((memory(opts).await?, None, Ephemeral::NoOpfs));
+        return Ok((open_memory(opts).await?, None, Ephemeral::NoOpfs));
     }
-    let Some(lock) = VolumeLock::try_acquire(&lock_name(pod_id)).await? else {
-        return Ok((memory(opts).await?, None, Ephemeral::Locked));
+    let Some(lock) = VolumeLock::try_acquire(&store_lock_name(store, pod_id)).await? else {
+        return Ok((open_memory(opts).await?, None, Ephemeral::Locked));
     };
-    let (content, logs) = opfs_stores(pod_id).await?;
+    let (content, logs) = opfs_stores(store, pod_id).await?;
     let ws = Workspace::open(content, logs, opts).await?;
     Ok((ws, Some(lock), Ephemeral::No))
 }
 
-/// The Web Lock of a pod's workspace: one tab (FS Worker) at a time opens it.
-pub fn lock_name(pod_id: &str) -> String {
-    format!("webpod:ws:{pod_id}")
+/// A workspace in memory: gone with the FS Worker.
+pub async fn open_memory(opts: WorkspaceOptions) -> std::result::Result<WebWorkspace, Errno> {
+    Workspace::open(
+        AnyContent::Memory(MemoryContent::default()),
+        [
+            AnyLogFile::Memory(Default::default()),
+            AnyLogFile::Memory(Default::default()),
+        ],
+        opts,
+    )
+    .await
 }
 
-/// The OPFS stores of `pod_id`'s workspace (`webpod-ws/<pod_id>/{meta.a,meta.b,blobs/}`).
-async fn opfs_stores(pod_id: &str) -> Result<(AnyContent, [AnyLogFile; 2])> {
+/// The Web Lock of a pod's workspace: one tab (FS Worker) at a time opens it.
+pub fn lock_name(pod_id: &str) -> String {
+    store_lock_name(WORKSPACE_STORE, pod_id)
+}
+
+/// The Web Lock of `pod_id`'s workspace in `store`: `webpod:ws:<pod_id>` for `webpod-ws`,
+/// `webpod:home:<pod_id>` for `webpod-home`.
+pub fn store_lock_name(store: &str, pod_id: &str) -> String {
+    format!(
+        "webpod:{}:{pod_id}",
+        store.strip_prefix("webpod-").unwrap_or(store)
+    )
+}
+
+/// The OPFS stores of `pod_id`'s workspace in `store` (`<store>/<pod_id>/{meta.a,meta.b,blobs/}`).
+async fn opfs_stores(store: &str, pod_id: &str) -> Result<(AnyContent, [AnyLogFile; 2])> {
     let root: FileSystemDirectoryHandle = await_promise(storage()?.get_directory())
         .await?
         .unchecked_into();
-    let top = subdir(&root, "webpod-ws", true).await?.expect("created");
+    let top = subdir(&root, store, true).await?.expect("created");
     let dir = subdir(&top, pod_id, true).await?.expect("created");
     let blobs = subdir(&dir, "blobs", true).await?.expect("created");
     let logs = [
@@ -961,6 +988,6 @@ pub async fn open_taken_over(
     opts: WorkspaceOptions,
     pins: &[Ino],
 ) -> std::result::Result<WebWorkspace, Errno> {
-    let (content, logs) = opfs_stores(pod_id).await?;
+    let (content, logs) = opfs_stores(WORKSPACE_STORE, pod_id).await?;
     Workspace::open_taking_over(content, logs, opts, pins).await
 }

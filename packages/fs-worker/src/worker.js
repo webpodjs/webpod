@@ -28,6 +28,18 @@
 // - spinUs: after answering, the session's pump polls its ring this long before it sleeps
 //   (default HOST_SPIN_US; 0: no polling). A blocked client's next request usually follows at once.
 // Only the tab that holds the workspace serves host sessions. Without any, nothing changes.
+//
+// Host shares (init.shares, e4-integration.md §2.3): more 9P devices, for host processes' $HOME and /tmp, which
+// the host mounts in the guest only with hostExec on. An image declares the ones its boot snapshot was taken
+// with (webpod-build build --share, build.json "shares"): their devices are always there, so the snapshot's
+// device layout matches with hostExec on and off.
+//   webpod-home: /root, kept in OPFS (webpod-home/<podId>, Web Lock webpod:home:<podId>), opened at its first
+//                9P request or host session (a pod that never mounts it never creates it); in memory when
+//                another tab holds it.
+//   webpod-tmp:  /tmp, in memory (gone with this Worker), root directory 1777.
+// The guest and host sessions only (no page port, no inotify replay of host changes, not in snapshots; a memory
+// snapshot's guest mounts them again). Host sessions attach with the share's id, as webpod-ws's, with their own
+// gen and events; detach { id, client }.
 import init, { BlockVolumes, SnapshotStore, WorkspaceFs, syncHandleRetries } from "./pkg/webpod_fs_wasm.js";
 import { RingConsumer, RingProducer, settleWaits, waitReadable, waitWritable } from "./abi/index.js";
 import { Replays } from "./replays.js";
@@ -70,6 +82,14 @@ const BY_NAME = new Set([110, 14, 16, 18, 20, 70, 72, 74, 76, 122]);
 const HOST_SPIN_US = 100;
 /** The workspace's uid/gid (init): a host session's identity when attach gives none. */
 let wsOwner = { uid: 0, gid: 0 };
+/** Host shares this Worker can serve (see the top of this file). */
+const SHARES = {
+  "webpod-home": { mountPoint: "/root", store: "webpod-home", mode: 0o700 },
+  "webpod-tmp": { mountPoint: "/tmp", store: "", mode: 0o1777 },
+};
+/** init.shares by id: { id, mountPoint, store, mode, msize, fs, opening, hosts }. */
+const shares = new Map();
+let podId = "";
 const post = (m, transfer = []) => self.postMessage(m, transfer);
 const log = (level, text) => post({ type: "log", level, text });
 
@@ -145,7 +165,25 @@ function relativePath(p) {
   return parts.length && !parts.includes("..") ? parts.join("/") : null;
 }
 
+/** A share's changes to its host sessions (else dropped: nobody else sees them). */
+function flushShare(sh) {
+  const events = sh.fs?.takeEvents() ?? [];
+  if (events.length && sh.hosts.size) toHosts(events, sh.hosts);
+}
+
+/** A share's WorkspaceFs, opened at first use. */
+function shareFs(sh) {
+  sh.opening ??= WorkspaceFs.openShare(podId, sh.store, sh.mountPoint, 0, 0, sh.mode, sh.msize).then((fs) => {
+    if (sh.store) limitBuffered(fs);
+    if (sh.store && fs.ephemeral) log("warn", `${sh.id}: in memory (${fs.ephemeral}): ${sh.mountPoint} does not persist in this tab`);
+    sh.fs = fs;
+    return fs;
+  });
+  return sh.opening;
+}
+
 function flushEvents() {
+  for (const sh of shares.values()) flushShare(sh);
   if (!workspace) return;
   const all = workspace.takeEvents();
   if (all.length && hosts.size) toHosts(all);
@@ -158,9 +196,10 @@ function flushEvents() {
   if (events.length) for (const b of broadcasts) b(events, replays.seq);
 }
 
-/** Workspace events to the host sessions: their generation words, then their event ports. */
-function toHosts(events) {
-  for (const h of hosts.values()) {
+/** Workspace (or a share's) events to its host sessions: their generation words, then their event ports. */
+function toHosts(events, sessions = hosts) {
+  for (const h of sessions.values()) {
+    if (!h) continue; // still attaching
     if (h.gen && events.some((e) => e.origin !== h.origin)) Atomics.add(h.gen, 0, 1);
     if (h.events) h.events.postMessage({ type: "events", events, ...(h.seq ? { seq: Atomics.add(h.seq, 0, 1) + 1 } : {}) });
   }
@@ -249,6 +288,14 @@ async function onInit(m) {
   ];
   let wsEphemeral = "";
   let tWorkspace = tVolumes;
+  podId = m.podId;
+  for (const id of m.shares ?? []) {
+    const def = SHARES[id];
+    if (!def) throw new Error(`init: unknown share ${id} (known: ${Object.keys(SHARES).join(", ")})`);
+    if (shares.has(id)) continue;
+    const msize = m.workspace?.msize ?? 512 * 1024;
+    shares.set(id, { id, ...def, msize, fs: null, opening: null, hosts: new Map() });
+  }
   if (m.workspace !== false) {
     const w = m.workspace ?? {};
     const msize = w.msize ?? 512 * 1024;
@@ -272,10 +319,17 @@ async function onInit(m) {
     const localPaths = (w.localPaths ?? ["node_modules"]).map(relativePath).filter((p) => p !== null);
     hidden = new Set(localPaths.map((p) => `${mountPoint === "/" ? "" : mountPoint}/${p}`));
     devices.push({ class: "9p", id: "webpod-ws", msize, localPaths });
+    tWorkspace = performance.now();
+  }
+  // After the workspace's, in init.shares' order: the device layout of the image's boot snapshot.
+  for (const sh of shares.values()) devices.push({ class: "9p", id: sh.id, msize: sh.msize, mountPoint: sh.mountPoint });
+  if (workspace || shares.size) {
     // Also gives up replays without progress, waking what waits for them.
     setInterval(flushEvents, 30);
-    setInterval(() => workspace?.sync().catch((e) => log("warn", `workspace sync: ${e?.message ?? e}`)), 1000);
-    tWorkspace = performance.now();
+    setInterval(() => {
+      workspace?.sync().catch((e) => log("warn", `workspace sync: ${e?.message ?? e}`));
+      for (const sh of shares.values()) if (sh.store) sh.fs?.sync().catch((e) => log("warn", `${sh.id} sync: ${e?.message ?? e}`));
+    }, 1000);
   }
   // Snapshots live in OPFS; without it (e.g. WebKit temporary profiles) they are unavailable.
   snapshots = await SnapshotStore.open(m.podId).catch((e) => {
@@ -412,21 +466,41 @@ async function prefetch(url) {
   }
 }
 
-/** A host process's 9P session (see the top of this file). */
-function attachHost(m) {
+/** A host process's 9P session (see the top of this file): of the workspace, or of share `sh`. */
+async function attachHost(m, sh) {
   const client = String(m.client);
-  if (typeof workspace?.forHost !== "function") throw new Error("host sessions need the tab that holds the workspace");
-  if (hosts.has(client)) throw new Error("session already open");
+  const sessions = sh ? sh.hosts : hosts;
+  if (sessions.has(client)) throw new Error("session already open");
+  if (!sh && typeof workspace?.forHost !== "function") throw new Error("host sessions need the tab that holds the workspace");
+  // Taken before the share opens: a second attach of the client fails at once.
+  sessions.set(client, null);
+  let target;
+  try {
+    target = sh ? await shareFs(sh) : workspace;
+  } catch (e) {
+    sessions.delete(client);
+    throw e;
+  }
   const id = (v, d) => (Number.isInteger(v) && v >= 0 && v < 2 ** 32 ? v : d);
   const groups = Array.isArray(m.groups) ? m.groups.filter((g) => id(g, -1) >= 0) : [];
-  const view = workspace.forHost(client, id(m.uid, wsOwner.uid), id(m.gid, wsOwner.gid), Uint32Array.from(groups));
+  const owner = sh ? { uid: 0, gid: 0 } : wsOwner;
+  const view = target.forHost(client, id(m.uid, owner.uid), id(m.gid, owner.gid), Uint32Array.from(groups));
   const word = (offset) => (Number.isInteger(offset) ? new Int32Array(m.memory, offset, 1) : null);
   const gen = word(m.gen);
   const seq = m.events ? word(m.eventSeq) : null;
   const abort = new AbortController();
   const h = { origin: `host:${client}`, view, gen, events: m.events ?? null, seq, abort };
-  hosts.set(client, h);
+  sessions.set(client, h);
   const spinUs = typeof m.spinUs === "number" && m.spinUs >= 0 ? m.spinUs : HOST_SPIN_US;
+  if (sh) {
+    pumps.push(pump(client, m.memory, m.fromEngine, m.toEngine, async (batch) => {
+      const replies = await Promise.all(batch.map((msg) => view.p9Fast(msg)));
+      flushShare(sh);
+      return replies;
+    }, { signal: abort.signal, spinUs }));
+    post({ type: "ready", id: sh.id, client });
+    return;
+  }
   pumps.push(pump(client, m.memory, m.fromEngine, m.toEngine, async (batch) => {
     let replies;
     if (!replays.busy) replies = await Promise.all(batch.map((msg) => view.p9Fast(msg)));
@@ -450,27 +524,39 @@ function attachHost(m) {
   post({ type: "ready", id: "webpod-ws", client });
 }
 
-/** Ends a host session: its pump, its fids, its event port. */
-async function detachHost(client) {
-  const h = hosts.get(client);
+/** Ends a host session (of the workspace, or of share `id`): its pump, its fids, its event port. */
+async function detachHost(client, id) {
+  const sh = id === undefined || id === "webpod-ws" ? null : shares.get(id);
+  if (sh === undefined) throw new Error(`no share ${id}`);
+  const sessions = sh ? sh.hosts : hosts;
+  const h = sessions.get(client);
   if (!h) throw new Error("no such session");
-  hosts.delete(client);
+  sessions.delete(client);
   h.abort.abort();
   // Queued after the requests of the batch in progress, if any: the pump takes no more.
   await h.view.p9Reset();
   flushEvents();
   h.events?.close();
-  post({ type: "detached", client });
+  post({ type: "detached", ...(sh ? { id: sh.id } : {}), client });
 }
 
 function onAttach(m) {
   const id = m.serial ?? m.id;
-  if (id === "webpod-ws" && m.client !== undefined) {
-    try {
-      attachHost(m);
-    } catch (e) {
-      post({ type: "error", client: m.client, message: `attach ${m.client}: ${e?.message ?? e}` });
-    }
+  const sh = shares.get(id);
+  if ((id === "webpod-ws" || sh) && m.client !== undefined) {
+    attachHost(m, sh).catch((e) => post({ type: "error", client: m.client, message: `attach ${m.client}: ${e?.message ?? e}` }));
+    return;
+  }
+  if (sh) {
+    // Opened at the guest's first request: nothing is created for a pod that never mounts it.
+    pumps.push(pump(id, m.memory, m.fromEngine, m.toEngine, async (batch) => {
+      const fs = sh.fs ?? (await shareFs(sh));
+      const replies = await Promise.all(batch.map((msg) => fs.p9Fast(msg)));
+      if (sh.hosts.size) flushShare(sh);
+      return replies;
+    }));
+    attached++;
+    post({ type: "ready", id });
     return;
   }
   if (id === "webpod-ws") {
@@ -506,8 +592,13 @@ async function onStop() {
   if (ramResumed) await snapshots?.persistRam().catch(() => {});
   else snapshots?.discardUnpersisted();
   flushEvents();
-  for (const h of hosts.values()) h.events?.close();
+  for (const h of hosts.values()) h?.events?.close();
   hosts.clear();
+  for (const sh of shares.values()) {
+    for (const h of sh.hosts.values()) h?.events?.close();
+    sh.hosts.clear();
+    await sh.opening?.then((fs) => fs.close(), () => {});
+  }
   host?.close();
   await workspace?.close();
   await volumes?.close();
@@ -524,7 +615,7 @@ self.onmessage = async ({ data: m }) => {
       case "attach":
         return onAttach(m);
       case "detach":
-        return await detachHost(String(m.client)).catch((e) => post({ type: "error", client: m.client, message: `detach ${m.client}: ${e?.message ?? e}` }));
+        return await detachHost(String(m.client), m.id).catch((e) => post({ type: "error", client: m.client, message: `detach ${m.client}: ${e?.message ?? e}` }));
       case "fs-port":
         if (!workspace) throw new Error("fs-port: workspace disabled in init");
         broadcasts.push(serveWorkspace(current, m.port, { settle, clear: clearOf, pending: (p) => replays.pendingType(p), hidden: isHidden, replayed: (seq) => replays.replayed(seq), changed: flushForHosts }));
@@ -571,7 +662,7 @@ self.onmessage = async ({ data: m }) => {
         return post({ type: "trace", ...(await volumes?.rootTrace()) });
       case "flush":
         // The page is going away (pagehide, hidden): the workspace and the data disk to storage.
-        await Promise.all([workspace?.sync(), volumes?.flush()]);
+        await Promise.all([workspace?.sync(), volumes?.flush(), ...[...shares.values()].map((sh) => (sh.store ? sh.fs?.sync() : null))]);
         return post({ type: "flushed" });
       case "stop":
         return await onStop();

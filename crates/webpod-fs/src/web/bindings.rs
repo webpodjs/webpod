@@ -23,7 +23,10 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{JsFuture, future_to_promise};
 
 use super::volume::{AnyChunkCache, DataBackend, DataDevice, OnConflict, PodVolumes, VolumeSpec};
-use super::workspace::{Ephemeral, WebWorkspace, lock_name, now, open_taken_over, open_workspace};
+use super::workspace::{
+    Ephemeral, WORKSPACE_STORE, WebWorkspace, lock_name, now, open_memory, open_store,
+    open_taken_over, open_workspace,
+};
 use super::{HttpRangeFetcher, ImageFetcher, VolumeLock};
 use crate::blk_server::BlkServer;
 use crate::device::BlockDevice;
@@ -254,6 +257,60 @@ impl WorkspaceFs {
         })
     }
 
+    /// Another share of the pod ( §2.3: host processes'
+    /// `$HOME` and `/tmp`), served like the workspace but to the guest and host processes only:
+    /// kept in OPFS under `<store>/<podId>/` (a name `webpod-<a-z0-9->`, not the workspace's) with
+    /// the Web Lock `webpod:<name>:<podId>`, or in memory with `store` `""` (`ephemeral`
+    /// `"memory"`). A fresh root directory gets `rootUid`, `rootGid` and `rootPerm` (e.g.
+    /// `0o1777` for `/tmp`); files created through path operations are owned by them too.
+    #[wasm_bindgen(js_name = openShare)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_share(
+        pod_id: String,
+        store: String,
+        mount_point: String,
+        root_uid: u32,
+        root_gid: u32,
+        root_perm: u32,
+        msize: u32,
+    ) -> Result<WorkspaceFs, JsValue> {
+        let named = store.strip_prefix("webpod-").is_some_and(|n| {
+            !n.is_empty()
+                && n.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        });
+        if !store.is_empty() && (!named || store == WORKSPACE_STORE) {
+            return Err(JsValue::from_str(&format!(
+                "openShare: bad store name {store:?}"
+            )));
+        }
+        let opts = WorkspaceOptions {
+            mount_point: mount_point.into_bytes(),
+            root_uid,
+            root_gid,
+            root_perm: root_perm & 0o7777,
+            default_uid: root_uid,
+            default_gid: root_gid,
+            clock: Box::new(now),
+            ..Default::default()
+        };
+        let (ws, lock, ephemeral) = if store.is_empty() {
+            let ws = open_memory(opts).await.map_err(|e| js_error(e, &pod_id))?;
+            (ws, None, Ephemeral::Memory)
+        } else {
+            open_store(&store, &pod_id, opts)
+                .await
+                .map_err(|e| js_error(e, &pod_id))?
+        };
+        let inner = Inner::new(pod_id, ws, P9Server::new(msize), msize, lock);
+        Ok(WorkspaceFs {
+            inner: Rc::new(inner),
+            ephemeral,
+            client: None,
+            host: false,
+        })
+    }
+
     /// For a tab that another serves the workspace to: waits until that one releases the
     /// workspace lock (closes or ends), then opens it from OPFS and goes on with the 9P session
     /// `session()` returns then (a `Uint8Array`, the last one of this tab's guest the other sent,
@@ -406,13 +463,14 @@ impl WorkspaceFs {
         })
     }
 
-    /// `""` when persistent, else why not: `"no-opfs"` or `"locked"`.
+    /// `""` when persistent, else why not: `"no-opfs"`, `"locked"` or `"memory"` (`openShare`).
     #[wasm_bindgen(getter)]
     pub fn ephemeral(&self) -> String {
         match self.ephemeral {
             Ephemeral::No => "",
             Ephemeral::NoOpfs => "no-opfs",
             Ephemeral::Locked => "locked",
+            Ephemeral::Memory => "memory",
         }
         .into()
     }
