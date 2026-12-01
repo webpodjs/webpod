@@ -10,7 +10,7 @@
 import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join, relative } from "node:path";
-import { nodeSource, nodeVersion } from "./node-source.mjs";
+import { cacheDir, nodeSource, nodeVersion, SourceUnavailable } from "./node-source.mjs";
 
 const here = new URL("..", import.meta.url).pathname;
 const dist = join(here, "dist");
@@ -24,7 +24,22 @@ if (existsSync(imageFile)) {
 }
 const ref = JSON.parse(readFileSync(join(here, "node-ref/bindings.json"), "utf8"));
 if (ref.process.versions.node !== pin.version) throw new Error("node-ref/bindings.json is node " + ref.process.versions.node + ", node-version.json pins " + pin.version + " (npm run gen-ref on that node)");
-const src = await nodeSource();
+// Without the source (offline), the repository's build goes on without this package: a warning, no dist/. CI and
+// WEBPOD_HOST_EXEC_STRICT=1 fail instead.
+let src;
+try {
+  src = await nodeSource();
+} catch (e) {
+  if (!(e instanceof SourceUnavailable)) throw e;
+  const how = [
+    "@webpodjs/host-exec: " + e.message + ".",
+    "  Put it in place by hand: download " + pin.source.url + " (sha256 " + pin.source.sha256 + "),",
+    "  unpack it and build with NODE_SRC=/path/to/node-v" + pin.version + ", or retry online (it is cached in " + join(cacheDir(), "node-src") + ").",
+  ].join("\n");
+  if (process.env.CI || process.env.WEBPOD_HOST_EXEC_STRICT === "1") { console.error(how); process.exit(1); }
+  console.warn("warning: " + how + "\n  Skipped: dist/ not (re)built; the other packages are not affected.");
+  process.exit(0);
+}
 
 rmSync(dist, { recursive: true, force: true });
 mkdirSync(join(dist, "abi"), { recursive: true });

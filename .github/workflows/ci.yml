@@ -32,7 +32,7 @@ jobs:
       # Node's source for @webpodjs/host-exec's build (node-version.json pins it).
       - uses: actions/cache@v4
         with:
-          path: packages/host-exec/.cache
+          path: ~/.cache/webpod/node-src
           key: host-exec-node-src-${{ hashFiles('packages/host-exec/node-version.json') }}
       - run: npm install
       - run: npm run build
@@ -52,7 +52,7 @@ jobs:
       # Node's source for @webpodjs/host-exec's build (node-version.json pins it).
       - uses: actions/cache@v4
         with:
-          path: packages/host-exec/.cache
+          path: ~/.cache/webpod/node-src
           key: host-exec-node-src-${{ hashFiles('packages/host-exec/node-version.json') }}
       - run: npm install
       - run: npm run build

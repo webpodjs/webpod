@@ -104,7 +104,7 @@ jobs:
       # Node's source tarball of node-version.json (the build checks its sha256).
       - uses: actions/cache@v4
         with:
-          path: packages/host-exec/.cache
+          path: ~/.cache/webpod/node-src
           key: host-exec-node-src-${{ hashFiles('packages/host-exec/node-version.json') }}
       - run: npm run build -w @webpodjs/abi -w @webpodjs/host-exec
       - run: npx playwright install --with-deps ${{ matrix.browser }}

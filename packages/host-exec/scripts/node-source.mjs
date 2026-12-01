@@ -1,14 +1,24 @@
 // Node's source of node-version.json, for the build: $NODE_SRC (an unpacked node-v<version> tree), else the
 // release tarball from nodejs.org, checked against the pinned sha256 and unpacked (only what the build reads)
-// into .cache/. Either way src/node_version.h must say the pinned version.
+// into a cache outside the repository, downloaded once per version: $WEBPOD_CACHE_DIR/node-src/v<version>, by
+// default ~/.cache/webpod/node-src/v<version> ($XDG_CACHE_HOME/webpod when set). Either way src/node_version.h
+// must say the pinned version. A download that fails throws SourceUnavailable (scripts/build.mjs decides).
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
+import { homedir } from "node:os";
 import { join } from "node:path";
 
 const here = new URL("..", import.meta.url).pathname;
 // What the build takes from the tree (scripts/build.mjs).
 export const MEMBERS = ["LICENSE", "src/node_version.h", "lib", "deps/acorn", "deps/minimatch", "deps/cjs-module-lexer", "deps/undici", "deps/amaro"];
+
+export class SourceUnavailable extends Error {}
+
+export function cacheDir() {
+  if (process.env.WEBPOD_CACHE_DIR) return process.env.WEBPOD_CACHE_DIR;
+  return join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "webpod");
+}
 
 export function nodeVersion() {
   return JSON.parse(readFileSync(join(here, "node-version.json"), "utf8"));
@@ -24,11 +34,16 @@ export async function nodeSource() {
   const pin = nodeVersion();
   let dir = process.env.NODE_SRC;
   if (!dir) {
-    dir = join(here, ".cache", "node-v" + pin.version);
+    dir = join(cacheDir(), "node-src", "v" + pin.version);
     if (!existsSync(join(dir, ".complete"))) {
-      const res = await fetch(pin.source.url);
-      if (!res.ok) throw new Error("download " + pin.source.url + ": HTTP " + res.status);
-      const data = Buffer.from(await res.arrayBuffer());
+      let data;
+      try {
+        const res = await fetch(pin.source.url);
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        data = Buffer.from(await res.arrayBuffer());
+      } catch (e) {
+        throw new SourceUnavailable("cannot download Node's source " + pin.source.url + " (" + (e?.cause?.code ?? e?.message ?? e) + ")");
+      }
       const sum = createHash("sha256").update(data).digest("hex");
       if (sum !== pin.source.sha256) throw new Error(pin.source.url + ": sha256 " + sum + ", node-version.json pins " + pin.source.sha256);
       const tmp = dir + ".tmp";

@@ -25,3 +25,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 npm install && npm run build
 ```
+
+`npm run build` includes `@webpodjs/host-exec`, which needs Node's source of its pinned version: downloaded once
+(about 50 MB, sha256 checked) into `~/.cache/webpod/node-src/`. Offline, that package is skipped with a warning
+that says how to provide the source by hand (`NODE_SRC=...`); see packages/host-exec/README.md "Build".

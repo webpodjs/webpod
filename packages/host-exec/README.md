@@ -31,7 +31,11 @@ npm run build -w @webpodjs/abi -w @webpodjs/host-exec # also part of the root np
 ```
 
 The build takes Node's source from `$NODE_SRC` (an unpacked `node-v<version>` tree) or downloads the release
-tarball of `node-version.json` into `.cache/` and checks its sha256. It fails when the pins disagree: the
+tarball of `node-version.json` (about 50 MB), checks its sha256 and keeps what it needs outside the repository,
+once per version: `~/.cache/webpod/node-src/v<version>` (`$XDG_CACHE_HOME/webpod`, or `$WEBPOD_CACHE_DIR`, when set),
+so `git clean` does not drop it. When the download fails (offline), the build prints how to put the source in place
+by hand (`NODE_SRC=...`) and skips this package with a warning, so the root `npm run build` and the other packages
+go on; with `CI` or `WEBPOD_HOST_EXEC_STRICT=1` set it fails instead. It fails when the pins disagree: the
 image in `images/node/source`, the version in the source's `src/node_version.h` and the node that dumped
 `node-ref/bindings.json` must all be the one in `node-version.json`.
 
