@@ -746,7 +746,7 @@ async function boot(m) {
     if (stdinPipe && host.env.WEBPOD_HOST_DIAG) stdinPipe.onLongWait = (s) => diag("waiting for stdin " + s + " s");
     // A program run as another package's script (substitutes.js SCRIPT: pnpm 12's wrapper as @pnpm/wasm), that
     // package fetched first if it has to be; without it, the program itself.
-    const sub = !host.thread && scriptSubstitute(host.argv, host.cwd, vfsRouteFs(host.vfs));
+    const sub = !host.thread && scriptSubstitute(host.argv, host.cwd, vfsRouteFs(host.vfs), host.env);
     if (sub) {
       const got = host.wasmPackage(sub.pkg, sub.version);
       host.trace("script", host.argv[sub.index] + " -> " + (got.dir ? sub.pkg + "@" + sub.version + " " + (sub.bin ?? "(nothing)") : got.reason));

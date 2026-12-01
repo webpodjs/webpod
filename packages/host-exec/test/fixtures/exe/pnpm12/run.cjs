@@ -1,6 +1,8 @@
 // pnpm 12 through its npm wrapper (node_modules/pnpm/bin/pnpm.mjs, as its placeholder bins run it): an install of
 // app/; what is stable across runs goes to dist/. PNPM_TEST_REGISTRY: the registry (a native run behind a TLS-
 // inspecting egress uses a plain-HTTP proxy).
+// @pnpm/wasm is opt-in on the host (src/substitutes.js): its children inherit this.
+process.env.WEBPOD_HOST_PNPM_WASM = "1";
 const { spawnSync } = require("child_process"), fs = require("fs");
 const head = fs.readFileSync("node_modules/pnpm/pnpm").subarray(0, 4);
 console.log("node_modules/pnpm/pnpm is", head[0] === 0x7f && head.toString("latin1", 1, 4) === "ELF" ? "the native executable" : "the placeholder");

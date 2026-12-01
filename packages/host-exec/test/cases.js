@@ -781,6 +781,20 @@ export const cases = [
 
   // An executable substitute asked only its --version answers without fetching or running anything (esbuild's
   // postinstall); sync and async. Host only: natively the fake binary is an exec format error.
+  // pnpm 12's binary goes to @pnpm/wasm only with WEBPOD_HOST_PNPM_WASM=1 (its threads do not fit in maxThreads):
+  // answered there (--version), else the guest's (none in this harness: 127).
+  {
+    name: "substitute-pnpm-opt-in", hostOnly: true,
+    files: { "node_modules/@pnpm/exe.linux-x64/package.json": '{ "name": "@pnpm/exe.linux-x64", "version": "12.25.1" }' },
+    args: ["-e", lines(
+      "const fs = require('fs'), cp = require('child_process'), bin = 'node_modules/@pnpm/exe.linux-x64/pnpm';",
+      "fs.writeFileSync(bin, Buffer.from([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0])); fs.chmodSync(bin, 0o755);",
+      "const on = cp.spawnSync(bin, ['--version'], { env: { ...process.env, WEBPOD_HOST_PNPM_WASM: '1' }, encoding: 'utf8' });",
+      "const off = cp.spawnSync(bin, ['--version'], { encoding: 'utf8' });",
+      "console.log(on.status, JSON.stringify(on.stdout), off.status);",
+    )],
+    stdout: "0 \"12.25.1\\n\" 127\n",
+  },
   {
     name: "substitute-version", hostOnly: true,
     files: { "node_modules/@esbuild/linux-x64/package.json": '{ "name": "@esbuild/linux-x64", "version": "0.25.12" }' },

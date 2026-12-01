@@ -154,7 +154,7 @@ export function route({ file, args, env, cwd }, { fs, execPath, wasm, substitute
     return node([execPath, ...sb.slice(1), path, ...args.slice(1)]);
   }
   if (isElf(head)) {
-    const sub = substitute && execSubstitute(path, real, fs, args);
+    const sub = substitute && execSubstitute(path, real, fs, args, env);
     if (sub?.reason) return guest(sub.reason);
     if (sub) {
       // `--version` alone: the substitute is the same version's build, which prints just that. Nothing to fetch or run

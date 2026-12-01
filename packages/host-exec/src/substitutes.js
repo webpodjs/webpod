@@ -15,9 +15,12 @@ export const CACHE = "/workspace/.webpod/cache/npm-wasm";
 export const EXEC = [
   { test: /(?:^|\/)(?:@esbuild\/linux-x64|esbuild)\/bin\/esbuild$/, pkg: (p) => p.replace(/\/bin\/esbuild$/, "/package.json"), use: "esbuild-wasm", bin: "bin/esbuild" },
   // pnpm 12's native executable (@pnpm/exe.<target>, or linked over the pnpm wrapper's bins by its install script):
-  // @pnpm/wasm's entries of the same version (SCRIPT below; none for an older pnpm: it runs in the guest).
-  { test: /(?:^|\/)(?:@pnpm\/exe\.[^/]+|pnpm)\/(?:pnpm|pn)$/, pkg: (p) => p.replace(/\/[^/]+$/, "/package.json"), use: "@pnpm/wasm", bin: "dist/pnpm.mjs" },
-  { test: /(?:^|\/)(?:@pnpm\/exe\.[^/]+|pnpm)\/(?:pnpx|pnx)$/, pkg: (p) => p.replace(/\/[^/]+$/, "/package.json"), use: "@pnpm/wasm", bin: "dist/pnpx.mjs" },
+  // @pnpm/wasm's entries of the same version (SCRIPT below; none for an older pnpm: it runs in the guest). Only with
+  // WEBPOD_HOST_PNPM_WASM=1 (optIn): @pnpm/wasm's wasm threads are worker_threads threads, 40 to 60 at once for an
+  // install, more than hostExec.maxThreads (16 by default) allows, each a host Worker of its own (about 55 MB), so
+  // pnpm 12 runs in the guest by default.
+  { test: /(?:^|\/)(?:@pnpm\/exe\.[^/]+|pnpm)\/(?:pnpm|pn)$/, pkg: (p) => p.replace(/\/[^/]+$/, "/package.json"), use: "@pnpm/wasm", bin: "dist/pnpm.mjs", optIn: "WEBPOD_HOST_PNPM_WASM" },
+  { test: /(?:^|\/)(?:@pnpm\/exe\.[^/]+|pnpm)\/(?:pnpx|pnx)$/, pkg: (p) => p.replace(/\/[^/]+$/, "/package.json"), use: "@pnpm/wasm", bin: "dist/pnpx.mjs", optIn: "WEBPOD_HOST_PNPM_WASM" },
   // TypeScript 7's tsc (Go): TypeScript's own wasip1 build of the same version, @typescript/typescript-wasip1-wasm
   // (a lib/tsc.wasm, no runner: TSGO is). It exists for the 7.1 nightlies only: 7.0.x runs in the guest. Single
   // threaded, no file watcher, stdin at EOF: --watch, --lsp and --api run in the guest.
@@ -65,20 +68,22 @@ export const NAPI = [
 // the placeholder bins, does nothing, as with --ignore-scripts (so a shell's `pnpm` stays the placeholder, which a
 // node runs on the host), once @pnpm/wasm of that version is there. min: the first version @pnpm/wasm has.
 export const SCRIPT = [
-  { test: /\/pnpm\/bin\/(pnpm|pnpx)\.mjs$/, name: "pnpm", min: [12, 9, 1], use: "@pnpm/wasm", bin: (m) => "dist/" + m[1] + ".mjs" },
-  { test: /\/pnpm\/install\.js$/, name: "pnpm", min: [12, 9, 1], use: "@pnpm/wasm", bin: () => null },
+  { test: /\/pnpm\/bin\/(pnpm|pnpx)\.mjs$/, name: "pnpm", min: [12, 9, 1], use: "@pnpm/wasm", bin: (m) => "dist/" + m[1] + ".mjs", optIn: "WEBPOD_HOST_PNPM_WASM" },
+  { test: /\/pnpm\/install\.js$/, name: "pnpm", min: [12, 9, 1], use: "@pnpm/wasm", bin: () => null, optIn: "WEBPOD_HOST_PNPM_WASM" },
 ];
 
 /**
- * The script substitute for a node process's argv (its script, `node script ...`, resolved against cwd): null when
- * the table has none, else { pkg, version, bin, index } (bin null: nothing to run), index the script's in argv.
+ * The script substitute for a node process's argv (its script, `node script ...`, resolved against cwd; env its
+ * environment): null when the table has none, else { pkg, version, bin, index } (bin null: nothing to run), index the
+ * script's in argv. An entry with optIn applies only when that variable is "1" in env.
  */
-export function scriptSubstitute(argv, cwd, fs) {
+export function scriptSubstitute(argv, cwd, fs, env = {}) {
   const index = 1, script = argv[index];
   if (typeof script !== "string" || script.startsWith("-")) return null;
   const path = script.startsWith("/") ? script : (cwd === "/" ? "" : cwd) + "/" + script;
   const real = fs.realpath(path) ?? path;
   for (const t of SCRIPT) {
+    if (t.optIn && env[t.optIn] !== "1") continue;
     const m = t.test.exec(real) ?? t.test.exec(path);
     if (!m) continue;
     const dir = m.input.slice(0, m.index) + m[0].slice(0, m[0].indexOf("/" + t.name + "/") + t.name.length + 1);
@@ -92,11 +97,13 @@ export function scriptSubstitute(argv, cwd, fs) {
 }
 
 /**
- * The executable substitute for `path` (its realpath `real`, run with `args`): null when the table has none, else
- * the package to run ({ pkg, version, bin | runner, versionText: what --version prints }) or why not ({ reason }).
+ * The executable substitute for `path` (its realpath `real`, run with `args` in `env`): null when the table has
+ * none, else the package to run ({ pkg, version, bin | runner, versionText: what --version prints }) or why not
+ * ({ reason }). An entry with optIn applies only when that variable is "1" in env.
  */
-export function execSubstitute(path, real, fs, args = []) {
+export function execSubstitute(path, real, fs, args = [], env = {}) {
   for (const t of EXEC) {
+    if (t.optIn && env?.[t.optIn] !== "1") continue;
     const hit = t.test.test(path) ? path : t.test.test(real) ? real : null;
     if (!hit) continue;
     let version;
