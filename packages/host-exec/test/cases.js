@@ -70,6 +70,170 @@ export const cases = [
   { name: "esm-import-in-eval", files: { "x.mjs": "export default 'from -e';" }, args: ["-e", "import('./x.mjs').then((m) => console.log(m.default))"], stdout: "from -e\n" },
   { name: "esm-import-in-vm", files: { "x.mjs": "export const v = 'vm';" }, args: ["-e", "const vm = require('vm'); vm.runInThisContext(\"import('./x.mjs')\", { importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER }).then((m) => console.log(m.v))"], stdout: "vm\n", stderr: /^(|[\s\S]*ExperimentalWarning[\s\S]*)$/ },
   { name: "esm-throw", files: { "main.mjs": "throw new RangeError('esm boom')" }, args: ["main.mjs"], code: 1, stderr: /RangeError: esm boom/ },
+  // ---- require(esm) (Node 22.12+): a synchronous ES module graph loaded by require() ----
+  {
+    name: "require-esm-mjs",
+    files: {
+      "main.cjs": "const m = require('./x.mjs'); console.log(m.x, typeof m.default, m.default.name, m.__esModule, Object.keys(m).join(), require('util').types.isModuleNamespaceObject(m), process.features.require_module)",
+      "x.mjs": "export const x = 1; export default function f() {}",
+    },
+    args: ["main.cjs"],
+    stdout: "1 function f true __esModule,default,x true true\n",
+  },
+  {
+    name: "require-esm-type-module",
+    files: {
+      "main.js": "const m = require('esm-only'); console.log(m, m.add(2, 3), require('esm-only') === m)",
+      "node_modules/esm-only/package.json": "{ \"name\": \"esm-only\", \"type\": \"module\", \"main\": \"index.js\" }",
+      "node_modules/esm-only/index.js": "import { join } from 'node:path'; import fs from 'fs'; import data from './lib.cjs'; export const add = (a, b) => a + b; export const ok = typeof fs.readFileSync === 'function' && join('a', 'b') === 'a/b' && data.n === 7;",
+      "node_modules/esm-only/lib.cjs": "module.exports = { n: 7 };",
+    },
+    args: ["main.js"],
+    stdout: "[Module: null prototype] { add: [Function: add], ok: true } 5 true\n",
+  },
+  {
+    name: "require-esm-exports-conditions",
+    files: {
+      "main.js": "console.log(require('a').which, require('b').which, require('c').which)",
+      "node_modules/a/package.json": "{ \"name\": \"a\", \"exports\": { \"module-sync\": \"./sync.mjs\", \"require\": \"./req.cjs\" } }",
+      "node_modules/a/sync.mjs": "export const which = 'a:module-sync';",
+      "node_modules/a/req.cjs": "exports.which = 'a:require';",
+      "node_modules/b/package.json": "{ \"name\": \"b\", \"exports\": { \"import\": \"./i.mjs\", \"default\": \"./d.mjs\" } }",
+      "node_modules/b/i.mjs": "export const which = 'b:import';",
+      "node_modules/b/d.mjs": "export const which = 'b:default';",
+      "node_modules/c/package.json": "{ \"name\": \"c\", \"type\": \"module\", \"exports\": { \".\": { \"require\": \"./lib/index.js\" } } }",
+      "node_modules/c/lib/index.js": "export const which = 'c:require';",
+    },
+    args: ["main.js"],
+    stdout: "a:module-sync b:default c:require\n",
+  },
+  {
+    name: "require-esm-module-exports-name",
+    files: {
+      "main.cjs": "const m = require('./x.mjs'); console.log(m === require('./x.mjs'), typeof m, m.hello, m.name)",
+      "x.mjs": "function Greeter() {} Greeter.hello = 'world'; export { Greeter as 'module.exports' }; export const ignored = 1;",
+    },
+    args: ["main.cjs"],
+    stdout: "true function world Greeter\n",
+  },
+  {
+    name: "require-esm-tla",
+    files: {
+      "main.cjs": "for (const f of ['./t.mjs', './deep.mjs']) { try { require(f) } catch (e) { console.log(f, e.code) } } import('./t.mjs').then((m) => console.log('imported', m.v))",
+      "t.mjs": "console.log('t ran'); export const v = await Promise.resolve('tla');",
+      "deep.mjs": "console.log('deep ran'); import './dep.mjs';",
+      "dep.mjs": "await null; console.log('dep ran');",
+    },
+    args: ["main.cjs"],
+    stdout: "./t.mjs ERR_REQUIRE_ASYNC_MODULE\n./deep.mjs ERR_REQUIRE_ASYNC_MODULE\nt ran\nimported tla\n",
+  },
+  {
+    name: "require-esm-cycle",
+    files: {
+      "main.cjs": "try { require('./a.mjs') } catch (e) { console.log('main', e.code) } const p = require('./p.mjs'); console.log(p.ping(3), p.fromPong)",
+      "a.mjs": "import './c.cjs'; export const a = 1;",
+      "c.cjs": "try { require('./a.mjs') } catch (e) { console.log('c', e.code) }",
+      "p.mjs": "import { pong } from './q.mjs'; export function ping(n) { return n ? pong(n - 1) : 'ping'; } export const fromPong = pong(2);",
+      "q.mjs": "import { ping } from './p.mjs'; export function pong(n) { return n ? ping(n - 1) : 'pong'; }",
+    },
+    args: ["main.cjs"],
+    stdout: "c ERR_REQUIRE_CYCLE_MODULE\npong pong\n",
+  },
+  {
+    name: "require-esm-same-instance",
+    files: {
+      "main.cjs": "const r = require('./x.mjs'); r.inc(); import('./x.mjs').then(async (m) => { const y = await import('./y.mjs'); console.log(m === r, m.obj === r.obj, m.count, y.same, y.count) })",
+      "x.mjs": "console.log('x evaluated'); export const obj = {}; export let count = 0; export function inc() { count++; }",
+      "y.mjs": "import { obj, count, inc } from './x.mjs'; inc(); export const same = obj === (await import('./x.mjs')).obj; export { count };",
+    },
+    args: ["main.cjs"],
+    stdout: "x evaluated\ntrue true 2 true 2\n",
+  },
+  {
+    name: "require-esm-after-import",
+    files: {
+      "main.mjs": "import { obj } from './x.mjs'; import { createRequire } from 'node:module'; const require = createRequire(import.meta.url); const r = require('./x.mjs'); console.log(r.obj === obj, r === await import('./x.mjs'))",
+      "x.mjs": "console.log('x evaluated'); export const obj = {};",
+    },
+    args: ["main.mjs"],
+    stdout: "x evaluated\ntrue true\n",
+  },
+  {
+    name: "require-esm-live-bindings",
+    files: {
+      "main.cjs": "const m = require('./a.mjs'); console.log(m.seen, m.count, m.meta, typeof m.later)",
+      "a.mjs": "import { count, inc } from './counter.mjs'; export * from './counter.mjs'; inc(); export const seen = count; export const meta = [import.meta.url.endsWith('/a.mjs'), import.meta.filename.endsWith('/a.mjs'), typeof import.meta.dirname, typeof import.meta.resolve].join(); export const later = () => import('./counter.mjs');",
+      "counter.mjs": "export let count = 0; export function inc() { count++; }",
+    },
+    args: ["main.cjs"],
+    stdout: "1 1 true,true,string,function function\n",
+  },
+  {
+    name: "require-esm-errors",
+    files: {
+      "main.cjs": "let e1, e2; try { require('./bad.mjs') } catch (e) { e1 = e } try { require('./bad.mjs') } catch (e) { e2 = e } console.log(e1.message, e1 === e2); try { require('./missing.mjs') } catch (e) { console.log(e.name, /does not provide an export named 'nope'/.test(e.message)) } try { require('./detect.js') } catch (e) { console.log('detect', e.message) }",
+      "bad.mjs": "throw new Error('bad module');",
+      "missing.mjs": "import { nope } from './x.mjs';",
+      "x.mjs": "export const yes = 1;",
+      "detect.js": "export const detected = 'esm syntax'; console.log(detected, typeof require);",
+    },
+    args: ["main.cjs"],
+    stdout: "bad module true\nSyntaxError true\nesm syntax undefined\n",
+  },
+  {
+    name: "require-esm-disabled",
+    files: { "main.cjs": "console.log(process.features.require_module); try { require('./x.mjs') } catch (e) { console.log(e.code) }", "x.mjs": "export const x = 1;" },
+    args: ["--no-experimental-require-module", "main.cjs"],
+    stdout: "false\nERR_REQUIRE_ESM\n",
+  },
+  {
+    name: "require-esm-default-forms",
+    files: {
+      "main.cjs": "const a = require('./a.mjs'), b = require('./b.mjs'), c = require('./c.mjs'), d = require('./d.mjs'), e = require('./e.mjs'); console.log(a.default.name, b.default.name, typeof c.default, c.default.name, d.default, e.default.name, Object.keys(e)); console.log(require('./f.mjs'), require('./g.mjs').__esModule)",
+      "a.mjs": "export default function () { return 1 }",
+      "b.mjs": "export default class { static x = 1 }",
+      "c.mjs": "export default () => 2;",
+      "d.mjs": "const v = 5; export { v as default };",
+      "e.mjs": "export default function* gen() {} export const after = gen.name;",
+      "f.mjs": "export default { a: 1 }; export const b = [1];",
+      "g.mjs": "export const __esModule = 'mine'; export default 2;",
+    },
+    args: ["main.cjs"],
+    stdout: "default default function default 5 gen [ '__esModule', 'after', 'default' ]\n[Module: null prototype] {\n  __esModule: true,\n  b: [ 1 ],\n  default: { a: 1 }\n} mine\n",
+  },
+  {
+    name: "require-esm-graph",
+    files: {
+      "main.cjs": "const m = require('./a.mjs'); console.log(Object.keys(m).join(), m.shared, m.x, m.r, m['str name'], m.ns.k, m.f())",
+      "a.mjs": "import './order.mjs'; export * from './b.mjs'; export * from './c.mjs'; export const { x, y: [, ...r] } = { x: 1, y: [2, 3, 4] }; const s = 's'; export { s as 'str name' }; export * as ns from './k.cjs'; import k, * as kns from './k.cjs'; export const f = () => k.k + kns.k;",
+      "b.mjs": "export const dup = 1, shared = 's'; export const onlyB = 1;",
+      "c.mjs": "export const dup = 2; export { shared } from './b.mjs';",
+      "order.mjs": "import './o1.mjs'; import './o2.cjs'; console.log('order');",
+      "o1.mjs": "console.log('o1');",
+      "o2.cjs": "console.log('o2');",
+      "k.cjs": "exports.k = 'K';",
+    },
+    args: ["main.cjs"],
+    stdout: "o1\no2\norder\nf,ns,onlyB,r,shared,str name,x s 1 [ 3, 4 ] s K KK\n",
+  },
+  {
+    name: "require-esm-live-facade",
+    files: {
+      "main.cjs": "const a = require('./a.mjs'); a.inc(); import('./b.mjs').then((b) => { console.log(b.c(), b.count); a.inc(); console.log(b.c(), b.count) })",
+      "a.mjs": "export let count = 0; export function inc() { count += 1 }",
+      "b.mjs": "import { count } from './a.mjs'; export const c = () => count; export { count } from './a.mjs';",
+    },
+    args: ["main.cjs"],
+    stdout: "1 1\n2 2\n",
+  },
+  // An extensionless file in a "type": "module" package is an ES module (oxlint's bin/oxlint: import "../dist/cli.js").
+  {
+    name: "esm-extensionless-bin",
+    files: { "node_modules/tool/package.json": "{ \"name\": \"tool\", \"type\": \"module\" }", "node_modules/tool/bin/tool": "#!/usr/bin/env node\nimport '../dist/cli.js';", "node_modules/tool/dist/cli.js": "console.log('cli', typeof require, import.meta.url.endsWith('/dist/cli.js'));" },
+    args: ["node_modules/tool/bin/tool"],
+    stdout: "cli undefined true\n",
+  },
+  { name: "esm-detect-hashbang-cjs", files: { "main.mjs": "import t from './bin/tool'; import u from './lib/u.js'; console.log(t, u)", "bin/tool": "#!/usr/bin/env node\nmodule.exports = 'cjs tool';", "lib/u.js": "#!/usr/bin/env node\nmodule.exports = 'cjs u';" }, args: ["main.mjs"], stdout: "cjs tool cjs u\n" },
 
   // ---- fs over 9P ----
   {
@@ -354,4 +518,6 @@ export const cases = [
   { name: "fallback-rerun", hostOnly: true, files: { "x.node": "not an addon" }, args: ["-e", "require('fs').readFileSync('x.node'); require('./x.node')"], fallback: { rerun: true }, stdout: "" },
   { name: "fallback-after-output", hostOnly: true, files: { "x.node": "not an addon" }, args: ["-e", "console.log('hi'); require('./x.node')"], fallback: { rerun: false }, stdout: "hi\n" },
   { name: "fallback-after-write", hostOnly: true, files: { "x.node": "not an addon" }, args: ["-e", "require('fs').writeFileSync('f.txt', 'x'); require('./x.node')"], fallback: { rerun: false }, stdout: "" },
+  // ... or what the uncaught error was caused by: a napi-rs loader's "Cannot find native binding", its cause chain copies of each failed attempt (oxlint)
+  { name: "fallback-cause", hostOnly: true, files: { "x.node": "not an addon", "load.mjs": "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url); let binding, errors = []; try { binding = require('./x.node') } catch (e) { errors.push(e) } try { binding ??= require('./x.wasi.cjs') } catch (e) { errors.push(e) } if (!binding) { const e = new Error('Cannot find native binding'); e.cause = errors.reduce((prev, cur) => { const x = new Error(cur.message); x.cause = prev; return x }, null); throw e }" }, args: ["load.mjs"], fallback: { rerun: true }, stdout: "" },
 ];

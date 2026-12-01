@@ -56,6 +56,16 @@ Object.assign(impls, {
     // A hashbang is only valid at the very start of a script, not in a Function body: keep it as a comment.
     // The realm's own Function (webpod_esm wraps the global one for code made at run time).
     const RealmFunction = Function.prototype.constructor;
+    // Node retries a CommonJS compile that failed on ES module syntax as a module (--experimental-detect-module).
+    // V8's messages name that syntax; JavaScriptCore's and SpiderMonkey's differ, so otherwise acorn decides: the
+    // source parses as a module.
+    const esmSyntax = (code, e) => {
+      if (ESM_HINTS.some((r) => r.test(e.message))) return true;
+      try {
+        ctx.requireBuiltin("internal/deps/acorn/acorn/dist/acorn").parse(code, { ecmaVersion: "latest", sourceType: "module", allowHashBang: true });
+        return true;
+      } catch { return false; }
+    };
     const compile = (params, code, filename) => new RealmFunction(...params, (code.startsWith("#!") ? "//" + code.slice(2) : code) + "\n//# sourceURL=" + filename);
     return {
       compileFunctionForCJSLoader: (content, filename, isSeaMain, shouldDetect) => {
@@ -70,7 +80,7 @@ Object.assign(impls, {
           };
           return { cachedDataRejected: false, sourceMapURL: undefined, function: run, canParseAsESM: false };
         } catch (e) {
-          if (shouldDetect && e instanceof SyntaxError && ESM_HINTS.some((r) => r.test(e.message))) return { cachedDataRejected: false, sourceMapURL: undefined, function: undefined, canParseAsESM: true };
+          if (shouldDetect && e instanceof SyntaxError && esmSyntax(content, e)) return { cachedDataRejected: false, sourceMapURL: undefined, function: undefined, canParseAsESM: true };
           ctx.trace("compile-error", filename + ": " + e.message + " :: " + JSON.stringify(String(content).slice(0, 120)));
           throw e;
         }
@@ -79,7 +89,7 @@ Object.assign(impls, {
         const fn = compile(params ?? [], code, filename);
         return { function: fn, sourceMapURL: undefined, cachedDataRejected: false };
       },
-      containsModuleSyntax: (code) => { try { new RealmFunction(code); return false; } catch (e) { return ESM_HINTS.some((r) => r.test(e.message)); } },
+      containsModuleSyntax: (code) => { try { new RealmFunction(code.startsWith("#!") ? "//" + code.slice(2) : code); return false; } catch (e) { return e instanceof SyntaxError && esmSyntax(code, e); } },
       ContextifyScript: class ContextifyScript {
         // Compiled as node does at construction (syntax errors throw here), run by indirect eval
         // (global scope, script semantics). node's vm.Script overrides runInThisContext and calls

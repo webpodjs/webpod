@@ -3,9 +3,14 @@
 // source is produced here: specifiers resolved by Node's own resolver and rewritten to canonical
 // URLs, import() rewritten to __wp_import() so it follows Node's rules, import.meta filled in, and
 // builtins / CommonJS / JSON behind generated facades.
-//   file:///abs/x.mjs           an ES module, rewritten
 //   webpod-builtin:<id>         facade over require('<id>')
 //   webpod-cjs:file:///abs/x    facade over require('/abs/x') (CommonJS and JSON)
+//   webpod-esm:file:///x        what importers of file:///x load: a thin wrapper over the module itself that
+//                               records its namespace once evaluated, so a later require() gets that same instance
+//   file:///x.mjs               the module itself, rewritten
+//   webpod-required:file:///x   facade over the namespace of a module require() loaded (below)
+// require(esm) (Node 22.12+) needs a module graph loaded and evaluated synchronously, which the realm's engine
+// cannot do: such graphs are run here instead (requireModule), each module compiled to a function (syncModule).
 import { impls } from "./impls.js";
 // The realm's own decoder (node's TextDecoder replaces the global during bootstrap).
 const td = new TextDecoder();
@@ -16,6 +21,8 @@ const functionCallee = (n, parent, edits) => {
 };
 
 Object.assign(impls, {
+  // node's CommonJS loader takes createRequiredModuleFacade from here for require(esm) of a module with a default export.
+  module_wrap: (ctx) => ({ createRequiredModuleFacade: (wrap) => ctx.internalBinding("webpod_esm").createRequiredModuleFacade(wrap) }),
   webpod_esm: (ctx) => {
     const req = (id) => ctx.requireBuiltin(id);
     const lazy = (f) => { let v; return () => (v ??= f()); };
@@ -34,7 +41,12 @@ Object.assign(impls, {
     const formatOf = (url) => {
       const path = fileURLToPath(url);
       const ext = path.slice(path.lastIndexOf(".") + 1);
-      if (path.lastIndexOf(".") <= path.lastIndexOf("/")) return "commonjs";
+      if (path.lastIndexOf(".") <= path.lastIndexOf("/")) {
+        // Extensionless (bin/oxlint): the package's type, else syntax detection.
+        const type = ctx.internalBinding("modules").getPackageType(url);
+        if (type === "module" || type === "commonjs") return type;
+        return ctx.internalBinding("contextify").containsModuleSyntax(readText(path), path, url) ? "module" : "commonjs";
+      }
       if (ext === "mjs") return "module";
       if (ext === "cjs") return "commonjs";
       if (ext === "json") return "json";
@@ -51,7 +63,7 @@ Object.assign(impls, {
       if (url.startsWith("node:")) return "webpod-builtin:" + url.slice(5);
       if (!url.startsWith("file:")) throw ctx.unsupported?.("import of " + url) ?? new Error("unsupported import of " + url);
       const f = formatOf(url);
-      if (f === "module") return url;
+      if (f === "module") return sync.get(url)?.kind === "esm" ? "webpod-required:" + url : "webpod-esm:" + url;
       if (f === "commonjs" || f === "json") return "webpod-cjs:" + url;
       throw ctx.unsupported?.("import of a " + f + " module (" + url + ")") ?? new Error("unsupported " + f + " module " + url);
     };
@@ -83,9 +95,340 @@ Object.assign(impls, {
       return names;
     };
 
+    // ---- require(esm): synchronous module graphs (Node's importSyncForRequire / ModuleJobSync) ----
+    // The realm's engine evaluates modules only asynchronously, so a graph require() loads runs here: each ES module
+    // is compiled to a generator whose first step is its instantiation (export getters recorded; function
+    // declarations are hoisted, let / const / class stay in their TDZ) and whose second is its evaluation. Its import
+    // bindings are getters of a scope object it runs in (with), so they stay live and cannot be assigned. Records
+    // carry module_wrap's statuses: node's CommonJS loader reads them (getExportsForCircularRequire).
+    const MW = lazy(() => ctx.internalBinding("module_wrap"));
+    const errors = lazy(() => req("internal/errors").codes);
+    const kRequiredModuleSymbol = lazy(() => req("internal/modules/cjs/loader").kRequiredModuleSymbol);
+    /** url -> record of a module require() loaded (or one of its graph): { kind: "esm" | "cjs" | "builtin" | "native", ... } */
+    const sync = new Map();
+    /** url -> the namespace of a native module once evaluated; nativeStarted: those whose evaluation began. */
+    const native = new Map(), nativeStarted = new Set(), nativeTLA = new Set();
+    const nameOf = (n) => (n.type === "Identifier" ? n.name : n.value);
+    const AMBIGUOUS = {};
+
+    const hasTopLevelAwait = (ast) => {
+      let found = false;
+      const w = walk();
+      w.recursive(ast, null, {
+        Function() {},
+        AwaitExpression() { found = true; },
+        ForOfStatement(n, st, c) { if (n.await) found = true; else w.base.ForOfStatement(n, st, c); },
+      });
+      return found;
+    };
+    // The names a declaration binds (export const { a, b: [c] } = ...).
+    const bound = (d, out = []) => {
+      if (!d) return out;
+      if (d.type === "VariableDeclaration") for (const x of d.declarations) bound(x.id, out);
+      else if (d.type === "Identifier") out.push(d.name);
+      else if (d.type === "FunctionDeclaration" || d.type === "ClassDeclaration") out.push(d.id.name);
+      else if (d.type === "ObjectPattern") for (const p of d.properties) bound(p.type === "RestElement" ? p.argument : p.value, out);
+      else if (d.type === "ArrayPattern") for (const e of d.elements) bound(e, out);
+      else if (d.type === "RestElement") bound(d.argument, out);
+      else if (d.type === "AssignmentPattern") bound(d.left, out);
+      return out;
+    };
+
+    // A module namespace object: sorted keys, live values, non-configurable writable data properties, not extensible.
+    const namespaces = new WeakSet();
+    const makeNamespace = (getters) => {
+      const target = Object.create(null);
+      for (const k of [...getters.keys()].sort()) Object.defineProperty(target, k, { value: undefined, writable: true, enumerable: true, configurable: false });
+      Object.defineProperty(target, Symbol.toStringTag, { value: "Module" });
+      Object.preventExtensions(target);
+      const own = (k) => typeof k === "string" && getters.has(k);
+      const ns = new Proxy(target, {
+        get: (t, k) => (own(k) ? getters.get(k)() : t[k]),
+        getOwnPropertyDescriptor: (t, k) => (own(k) ? { value: getters.get(k)(), writable: true, enumerable: true, configurable: false } : Reflect.getOwnPropertyDescriptor(t, k)),
+        set: () => false,
+        defineProperty: () => false,
+        deleteProperty: (t, k) => !(k in t),
+        setPrototypeOf: (t, p) => p === null,
+      });
+      namespaces.add(ns);
+      return ns;
+    };
+    // export { a as "a", ... } of a namespace: the realm's modules importing one require() loaded. Its bindings are
+    // updated (__wp_facade's updater) whenever a module of ours assigns one of its exported variables (__wp_touch).
+    const namespaceFacade = (expr, names) => {
+      let s = "const __m = " + expr + ";\n";
+      if (names.length) {
+        s += "let " + names.map((n, i) => "__e" + i).join(", ") + ";\n";
+        s += "__wp_facade(() => { " + names.map((n, i) => "__e" + i + " = __m[" + JSON.stringify(n) + "];").join(" ") + " });\n";
+        s += "export { " + names.map((n, i) => "__e" + i + " as " + JSON.stringify(n)).join(", ") + " };\n";
+      }
+      return s;
+    };
+    const facades = [];
+    globalThis.__wp_facade = (update) => { update(); facades.push(update); };
+    const touch = (v) => {
+      for (const update of facades) try { update(); } catch {}
+      return v;
+    };
+
+    // Export resolution (ResolveExport): a binding { module, name } or { module, ns: true }, null or AMBIGUOUS.
+    const resolveExport = (m, name, seen = []) => {
+      if (m.kind !== "esm") return m.names.includes(name) ? { module: m, name } : null;
+      if (seen.some(([x, n]) => x === m && n === name)) return null;
+      seen.push([m, name]);
+      if (m.locals.has(name)) return { module: m, name };
+      if (m.indirect.has(name)) {
+        const [d, n] = m.indirect.get(name), dep = m.deps[d];
+        return n === "*" ? { module: dep, ns: true } : resolveExport(dep, n, seen);
+      }
+      if (name === "default") return null;
+      let star = null;
+      for (const d of m.stars) {
+        const r = resolveExport(m.deps[d], name, seen);
+        if (r === AMBIGUOUS) return r;
+        if (r && star && (r.module !== star.module || r.name !== star.name || !!r.ns !== !!star.ns)) return AMBIGUOUS;
+        star ??= r;
+      }
+      return star;
+    };
+    const exportedNames = (m, seen = new Set()) => {
+      if (m.kind !== "esm") return m.names;
+      if (seen.has(m)) return [];
+      seen.add(m);
+      const out = [...m.locals.keys(), ...m.indirect.keys()];
+      for (const d of m.stars) for (const n of exportedNames(m.deps[d], seen)) if (n !== "default") out.push(n);
+      return out;
+    };
+    const reader = (b) => (b.ns ? () => namespaceOf(b.module) : b.module.read(b.name));
+    const namespaceOf = (m) => {
+      if (m.namespace) return m.namespace;
+      if (m.kind === "native") return (m.namespace = m.ns);
+      const getters = new Map();
+      for (const n of new Set(exportedNames(m))) {
+        const b = resolveExport(m, n);
+        if (b && b !== AMBIGUOUS) getters.set(n, reader(b));
+      }
+      return (m.namespace = makeNamespace(getters));
+    };
+    // module_wrap.createRequiredModuleFacade: the namespace plus __esModule: true (node's facade module's).
+    const createRequiredModuleFacade = (m) => {
+      if (m.facade) return m.facade;
+      const ns = namespaceOf(m), getters = new Map(Object.keys(ns).map((k) => [k, () => ns[k]]));
+      getters.set("__esModule", () => true);
+      return (m.facade = makeNamespace(getters));
+    };
+
+    const record = (url, kind, props) => ({ url, kind, status: MW().kInstantiated, error: undefined, namespace: null, deps: [], getStatus() { return this.status; }, ...props });
+    const urlToFilename = (u) => (typeof u === "string" && u.startsWith("file:") ? fileURLToPath(u) : u);
+    const cycleError = (filename, parentFilename) => {
+      let message = "Cannot require() ES Module " + filename + " in a cycle.";
+      if (parentFilename) message += " (from " + parentFilename + ")";
+      message += " A cycle involving require(esm) is not allowed to maintain invariants mandated by the ECMAScript specification. Try making at least part of the dependency in the graph lazily loaded.";
+      return new (errors().ERR_REQUIRE_CYCLE_MODULE)(message);
+    };
+    // A native module require() reaches: its namespace once evaluated; while it evaluates, node's kEvaluating.
+    const nativeRecords = new Map();
+    const nativeRecord = (url, parentFilename) => {
+      if (native.has(url)) {
+        let m = nativeRecords.get(url);
+        if (!m) {
+          const ns = native.get(url);
+          nativeRecords.set(url, (m = record(url, "native", { status: MW().kEvaluated, ns, names: Object.keys(ns), read: (n) => () => ns[n] })));
+        }
+        return m;
+      }
+      if (!nativeStarted.has(url)) return null;
+      if (nativeTLA.has(url)) throw new (errors().ERR_REQUIRE_ASYNC_MODULE)(fileURLToPath(url), parentFilename);
+      throw cycleError(fileURLToPath(url), parentFilename);
+    };
+
+    // An ES module as a function: (scope, meta, setExports, named) -> generator (instantiate, then evaluate).
+    const syncModule = (url, src, ast) => {
+      const edits = [], requests = [], imports = [], locals = new Map(), indirect = new Map(), stars = [];
+      const request = (spec) => { const i = requests.indexOf(spec); return i < 0 ? requests.push(spec) - 1 : i; };
+      // Removed text keeps its line breaks, so line numbers stay as they are.
+      const blank = (s, e) => edits.push([s, e, src.slice(s, e).replace(/[^\n]/g, "")]);
+      let namedLater = "";
+      for (const n of ast.body) {
+        if (n.type === "ImportDeclaration") {
+          const d = request(n.source.value);
+          for (const s of n.specifiers) imports.push([s.local.name, d, s.type === "ImportNamespaceSpecifier" ? "*" : s.type === "ImportDefaultSpecifier" ? "default" : nameOf(s.imported)]);
+          blank(n.start, n.end);
+        } else if (n.type === "ExportAllDeclaration") {
+          const d = request(n.source.value);
+          if (n.exported) indirect.set(nameOf(n.exported), [d, "*"]); else stars.push(d);
+          blank(n.start, n.end);
+        } else if (n.type === "ExportNamedDeclaration") {
+          if (n.source) {
+            const d = request(n.source.value);
+            for (const s of n.specifiers) indirect.set(nameOf(s.exported), [d, nameOf(s.local)]);
+            blank(n.start, n.end);
+          } else if (n.declaration) {
+            for (const id of bound(n.declaration)) locals.set(id, id);
+            blank(n.start, n.declaration.start);
+          } else {
+            for (const s of n.specifiers) locals.set(nameOf(s.exported), s.local.name);
+            blank(n.start, n.end);
+          }
+        } else if (n.type === "ExportDefaultDeclaration") {
+          const d = n.declaration;
+          if ((d.type === "FunctionDeclaration" || d.type === "ClassDeclaration") && d.id) {
+            locals.set("default", d.id.name);
+            blank(n.start, d.start);
+          } else if (d.type === "FunctionDeclaration" || d.type === "ClassDeclaration") {
+            // export default function () {}: a hoisted declaration named "default".
+            const head = d.type === "FunctionDeclaration" ? /^(?:async\s+)?function\s*(?:\*\s*)?/.exec(src.slice(d.start))[0].length : 5;
+            locals.set("default", "__wp_default");
+            blank(n.start, d.start);
+            edits.push([d.start + head, d.start + head, " __wp_default "]);
+            if (d.type === "FunctionDeclaration") namedLater = "__wp_named(__wp_default);";
+            else edits.push([d.end, d.end, ";__wp_named(__wp_default);"]);
+          } else {
+            const anonymous = (d.type === "ArrowFunctionExpression" || d.type === "FunctionExpression" || d.type === "ClassExpression") && !d.id;
+            locals.set("default", "__wp_default");
+            edits.push([n.start, d.start, "const __wp_default = ("], [d.end, d.end, ");" + (anonymous ? "__wp_named(__wp_default);" : "")]);
+          }
+        }
+      }
+      const parent = JSON.stringify(url), made = (n) => functionCallee(n, parent, edits);
+      const meta = (n) => { if (n.meta.name === "import") edits.push([n.start, n.end, "__wp_meta"]); };
+      // An assignment to a name this module exports (or to a shadowing one: no harm) updates the facades.
+      const exported = new Set(locals.values());
+      const assigned = (n) => {
+        const target = n.type === "UpdateExpression" ? n.argument : n.left;
+        if (bound(target).some((id) => exported.has(id))) edits.push([n.start, n.start, "__wp_touch("], [n.end, n.end, ")"]);
+      };
+      walk().simple(ast, IMPORT_CALL.test(src) ? {
+        MetaProperty: meta, AssignmentExpression: assigned, UpdateExpression: assigned,
+        ImportExpression: (n) => { edits.push([n.start, n.source.start, "__wp_import("], [n.source.end, n.source.end, ", " + parent]); },
+        NewExpression: made, CallExpression: made,
+      } : { MetaProperty: meta, AssignmentExpression: assigned, UpdateExpression: assigned });
+      edits.sort((a, b) => b[0] - a[0] || b[1] - a[1]);
+      let body = src;
+      for (const [s, e, t] of edits) body = body.slice(0, s) + t + body.slice(e);
+      if (body.startsWith("#!")) body = "//" + body.slice(2);
+      const getters = [...locals].map(([e, l]) => JSON.stringify(e) + ": () => " + l).join(", ");
+      const code = "(function (__wp_scope, __wp_meta, __wp_exports, __wp_named, __wp_touch) { with (__wp_scope) return function* () { \"use strict\"; __wp_exports({ " + getters + " }); " + namedLater + "yield; " + body + "\n}; })\n//# sourceURL=" + fileURLToPath(url);
+      return { requests, imports, locals, indirect, stars, code };
+    };
+    const named = (v) => {
+      const d = (typeof v === "function") && Object.getOwnPropertyDescriptor(v, "name");
+      if (d && d.value === "__wp_default" || d && d.value === "") Object.defineProperty(v, "name", { value: "default", configurable: true });
+    };
+
+    // Links url (and its dependencies) into sync; the records it made go to created.
+    const link = (url, created, given) => {
+      let m = sync.get(url);
+      if (m) return m;
+      if (url.startsWith("node:")) {
+        const exports = Module()._load(url, null, false);
+        m = record(url, "builtin", { status: MW().kEvaluated, names: ["default", ...Object.keys(exports)], read: (n) => (n === "default" ? () => exports : () => exports[n]) });
+      } else {
+        const f = given === undefined ? formatOf(url) : "module";
+        if (f === "commonjs" || f === "json") {
+          const path = fileURLToPath(url), values = {};
+          const names = f === "json" ? ["default"] : ["default", ...cjsNames(path).filter((n) => n !== "default")];
+          m = record(url, "cjs", {
+            names, read: (n) => () => values[n],
+            run() {
+              const exports = Module()._load(path, null, false);
+              for (const n of names) values[n] = n === "default" ? exports : exports?.[n];
+            },
+          });
+        } else if (f === "module") {
+          if ((m = nativeRecord(url))) return m;
+          const src = given ?? readText(fileURLToPath(url));
+          const ast = parseModule(src);
+          const mod = syncModule(url, src, ast);
+          m = record(url, "esm", { ...mod, tla: hasTopLevelAwait(ast), getters: null, read: (n) => () => m.getters[n]() });
+        } else {
+          throw ctx.unsupported?.("require() of a " + f + " module (" + url + ")") ?? new Error("unsupported " + f + " module " + url);
+        }
+      }
+      sync.set(url, m);
+      created.push(m);
+      if (m.kind === "esm") m.deps = m.requests.map((spec) => link(resolve(spec, url), created));
+      return m;
+    };
+    // The import bindings of a linked module, compiled and instantiated.
+    const instantiate = (m) => {
+      const scope = Object.create(null);
+      for (const [local, d, name] of m.imports) {
+        const dep = m.deps[d];
+        let get;
+        if (name === "*") get = () => namespaceOf(dep);
+        else {
+          const b = resolveExport(dep, name);
+          if (!b || b === AMBIGUOUS) {
+            const spec = JSON.stringify(m.requests[d]).slice(1, -1);
+            throw new SyntaxError(dep.kind === "cjs"
+              ? "Named export '" + name + "' not found. The requested module '" + spec + "' is a CommonJS module, which may not support all module.exports as named exports.\nCommonJS modules can always be imported via the default export, for example using:\n\nimport pkg from '" + spec + "';\nconst { " + name + " } = pkg;\n"
+              : b ? "The requested module '" + spec + "' contains conflicting star exports for name '" + name + "'" : "The requested module '" + spec + "' does not provide an export named '" + name + "'");
+          }
+          get = reader(b);
+        }
+        Object.defineProperty(scope, local, { get, set() { throw new TypeError("Assignment to constant variable."); }, enumerable: true });
+      }
+      const filename = fileURLToPath(m.url);
+      const meta = Object.assign(Object.create(null), { dirname: filename.slice(0, filename.lastIndexOf("/")) || "/", filename, resolve: (s) => resolve(s, m.url), url: m.url });
+      const gen = (0, eval)(m.code)(scope, meta, (getters) => { m.getters = getters; }, named, touch)();
+      gen.next();
+      m.run = () => { gen.next(); };
+      m.code = null;
+    };
+    // Post-order evaluation; a module already evaluating is part of a cycle among ES modules.
+    const evaluate = (m) => {
+      const { kEvaluating, kEvaluated, kErrored } = MW();
+      if (m.status === kEvaluated || m.status === kEvaluating) return;
+      if (m.status === kErrored) throw m.error;
+      m.status = kEvaluating;
+      try {
+        for (const d of m.deps) evaluate(d);
+        m.run?.();
+        m.status = kEvaluated;
+      } catch (e) {
+        m.status = kErrored;
+        m.error = e;
+        throw e;
+      }
+    };
+    const graph = (m, out = new Set()) => { if (!out.has(m)) { out.add(m); for (const d of m.deps) graph(d, out); } return out; };
+
+    // The cascaded loader's importSyncForRequire (internal/modules/esm/loader.js), for loadESMFromCJS.
+    const importSyncForRequire = (mod, filename, source, isMain, parent) => {
+      const url = pathToFileURL(filename).href, parentFilename = urlToFilename(parent?.filename);
+      const { kEvaluating, kEvaluated } = MW();
+      let m = sync.get(url) ?? nativeRecord(url, parentFilename);
+      if (m) {
+        mod[kRequiredModuleSymbol()] = m;
+        if (m.status === kEvaluating) throw cycleError(filename, parentFilename);
+        if (m.status !== kEvaluated && [...graph(m)].some((x) => x.tla && x.status !== kEvaluated)) throw new (errors().ERR_REQUIRE_ASYNC_MODULE)(filename, parentFilename);
+        evaluate(m);
+        return { wrap: m, namespace: namespaceOf(m) };
+      }
+      const created = [];
+      try {
+        m = link(url, created, source);
+        if ([...graph(m)].some((x) => x.tla && x.status !== kEvaluated)) throw new (errors().ERR_REQUIRE_ASYNC_MODULE)(filename, parentFilename);
+        for (const x of created) if (x.kind === "esm") instantiate(x);
+      } catch (e) {
+        // Nothing of the graph ran: a later import() loads it on the realm's engine, a later require() tries again.
+        for (const x of created) sync.delete(x.url);
+        throw e;
+      }
+      mod[kRequiredModuleSymbol()] = m;
+      evaluate(m);
+      return { wrap: m, namespace: namespaceOf(m) };
+    };
+
+    const parseModule = (src) => acorn().parse(src, { ecmaVersion: "latest", sourceType: "module", allowHashBang: true, allowAwaitOutsideFunction: true });
+    // A native module's AST, parsed for its wrapper and kept for its body.
+    const asts = new Map();
+    const astOf = (url) => { let a = asts.get(url); if (!a) asts.set(url, (a = parseModule(readText(fileURLToPath(url))))); return a; };
     const rewrite = (url, src) => {
       const edits = [];
-      const ast = acorn().parse(src, { ecmaVersion: "latest", sourceType: "module", allowHashBang: true, allowAwaitOutsideFunction: true });
+      const ast = asts.get(url) ?? parseModule(src);
+      asts.delete(url);
       for (const n of ast.body) {
         if ((n.type === "ImportDeclaration" || n.type === "ExportAllDeclaration" || n.type === "ExportNamedDeclaration") && n.source) {
           edits.push([n.source.start, n.source.end, JSON.stringify(moduleUrl(canonical(resolve(n.source.value, url))))]);
@@ -98,13 +441,21 @@ Object.assign(impls, {
       edits.sort((a, b) => b[0] - a[0] || b[1] - a[1]);
       let out = src;
       for (const [s, e, t] of edits) out = out.slice(0, s) + t + out.slice(e);
+      // On the first line, so line numbers stay as they are.
+      let pre = "__wp_esm_started(" + JSON.stringify(url) + ");";
       if (out.includes("import.meta")) {
-        // On the first line, so line numbers stay as they are.
         const filename = fileURLToPath(url);
-        const pre = "import.meta.url=" + JSON.stringify(url) + ";import.meta.filename=" + JSON.stringify(filename) + ";import.meta.dirname=" + JSON.stringify(filename.slice(0, filename.lastIndexOf("/")) || "/") + ";import.meta.resolve=(s)=>__wp_resolve(s," + JSON.stringify(url) + ");";
-        out = out.startsWith("#!") ? pre + "//" + out.slice(2) : pre + out;
+        pre += "import.meta.url=" + JSON.stringify(url) + ";import.meta.filename=" + JSON.stringify(filename) + ";import.meta.dirname=" + JSON.stringify(filename.slice(0, filename.lastIndexOf("/")) || "/") + ";import.meta.resolve=(s)=>__wp_resolve(s," + JSON.stringify(url) + ");";
       }
-      return out;
+      return out.startsWith("#!") ? pre + "//" + out.slice(2) : pre + out;
+    };
+    const hasDefaultExport = (ast) => ast.body.some((n) => n.type === "ExportDefaultDeclaration" || (n.type === "ExportNamedDeclaration" && n.specifiers.some((s) => nameOf(s.exported) === "default")));
+    // A native module: a wrapper that re-exports its body and records the body's namespace once evaluated (under the
+    // wrapper's own URL: the body's is replaced in this text by the blob's, worker.js blobOf).
+    const wrapper = (url) => {
+      const ast = astOf(url), body = JSON.stringify(moduleUrl(url));
+      if (hasTopLevelAwait(ast)) nativeTLA.add(url);
+      return "import * as __wp_ns from " + body + ";\n__wp_esm_done(" + JSON.stringify("webpod-esm:" + url) + ", __wp_ns);\nexport * from " + body + ";\n" + (hasDefaultExport(ast) ? "export { default } from " + body + ";\n" : "");
     };
 
     const source = (url) => {
@@ -116,6 +467,11 @@ Object.assign(impls, {
         const path = fileURLToPath(url.slice(11));
         return facade("__wp_require(" + JSON.stringify(path) + ")", cjsNames(path));
       }
+      if (url.startsWith("webpod-required:")) {
+        const u = url.slice(16);
+        return namespaceFacade("__wp_required(" + JSON.stringify(u) + ")", Object.keys(namespaceOf(sync.get(u))));
+      }
+      if (url.startsWith("webpod-esm:")) return wrapper(url.slice(11));
       return rewrite(url, readText(fileURLToPath(url)));
     };
 
@@ -123,11 +479,17 @@ Object.assign(impls, {
     g.__wp_builtin = (id) => Module()._load("node:" + id, null, false);
     g.__wp_require = (path) => Module()._load(path, null, false);
     g.__wp_resolve = (specifier, parentURL) => resolve(specifier, parentURL);
+    g.__wp_required = (url) => { const m = sync.get(url); evaluate(m); return namespaceOf(m); };
+    g.__wp_esm_started = (url) => { nativeStarted.add(url); };
+    g.__wp_esm_done = (url, ns) => { native.set(url.slice(11), ns); };
     g.__wp_import = async (specifier, parent, options) => {
       ctx.loop.ref();
       try {
         const url = canonical(resolve(String(specifier), toParentURL(parent)));
-        return await ctx.host.importModule(moduleUrl(url), source);
+        // The namespace require() returns too: that of a module it loaded, or the body's of a native one.
+        if (url.startsWith("webpod-required:")) return g.__wp_required(url.slice(16));
+        const ns = await ctx.host.importModule(moduleUrl(url), source);
+        return (url.startsWith("webpod-esm:") && native.get(url.slice(11))) || ns;
       } finally { ctx.loop.unref(); }
     };
 
@@ -184,6 +546,6 @@ Object.assign(impls, {
     Object.defineProperty(HookedFunction, "prototype", { value: NativeFunction.prototype });
     Object.defineProperty(g, "Function", { value: HookedFunction, writable: true, configurable: true, enumerable: false });
     Object.defineProperty(NativeFunction.prototype, "constructor", { value: HookedFunction, writable: true, configurable: true, enumerable: false });
-    return { source, resolve, rewriteCJS, rewriteScript, scripts, importModule: g.__wp_import };
+    return { source, resolve, rewriteCJS, rewriteScript, scripts, importModule: g.__wp_import, importSyncForRequire, createRequiredModuleFacade };
   },
 });
