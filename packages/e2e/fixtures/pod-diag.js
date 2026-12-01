@@ -79,5 +79,11 @@ export function podDiag(log, extra = () => "", everyMs = 20000) {
     stop() {
       clearInterval(timer);
     },
+    /** The JIT settings in effect (webpod-stats.h: threshold, jit_max_modules, region_max), or null. */
+    jit() {
+      if (stats === null || !rings) return null;
+      const v = new DataView(rings.memory, stats, 148);
+      return { threshold: v.getInt32(8, true), jitMaxModules: v.getInt32(112, true), regionMax: v.getInt32(144, true) };
+    },
   };
 }
