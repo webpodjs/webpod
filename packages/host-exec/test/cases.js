@@ -404,6 +404,30 @@ export const cases = [
     )],
     stdout: lines("false", "true", "false true", "true", "2", "false false", "1", "true b,child,h,o,s", "ENOENT", "0"),
   },
+  // A stat in the same batch as a mkdir or a create of the name, in a directory made here: whatever it answers (as in
+  // node, the calls race), the name exists afterwards. yarn's mkdirp (mkdir of a scope directory twice at once, stat on
+  // EEXIST) failed with EEXIST when that stat had been answered "absent" before the mkdir and kept.
+  {
+    name: "fs-made-dirs-race",
+    args: ["-e", lines(
+      "const fs = require('fs');",
+      "fs.mkdirSync('y');",
+      "const out = [];",
+      "const fin = () => { if (out.length === 5) console.log(out.sort().join(' ')); };",
+      "for (let i = 0; i < 2; i++) fs.mkdir('y/@s', (e) => { out.push(e ? e.code : 'ok'); if (e) fs.stat('y/@s', (e2, st) => { out.push('dir ' + (e2 ? e2.code : st.isDirectory())); fin(); }); else fin(); });",
+      "fs.stat('y/@s', () => {}); fs.lstat('y/@s', () => {});",
+      "fs.open('y/f', 'w', (e, fd) => fs.close(fd, () => fs.stat('y/f', (e2, st) => { out.push('file ' + (e2 ? e2.code : st.size)); fin(); })));",
+      "fs.stat('y/f', () => {});",
+      // yarn's links: mkdirp of y/n/@j/a, y/n/@j/b and y/n/c at once. The second round is mkdir y/n/@j twice and mkdir
+      // y/n in one batch: the first two fall back after the third was sent, so y/n/@j is made before y/n's call
+      // finishes, and y/n's listing has it.
+      "const mkdirp = (p, cb) => fs.mkdir(p, (e) => !e ? cb(null) : e.code === 'ENOENT' ? mkdirp(require('path').dirname(p), (e2) => e2 ? cb(e2) : mkdirp(p, cb)) : fs.stat(p, (e3, st) => cb(e3 || !st.isDirectory() ? e : null)));",
+      "let k = 3; const res = [];",
+      "const done = (e) => { res.push(e ? e.code : 'ok'); if (!--k) { out.push('mkdirp ' + res.join()); fin(); } };",
+      "mkdirp('y/n/@j/a', done); mkdirp('y/n/@j/b', done); mkdirp('y/n/c', done);",
+    )],
+    stdout: "EEXIST dir true file 0 mkdirp ok,ok,ok ok\n",
+  },
   // Asynchronous readdir and rename in a batch: listings, through a symlink, errors; a rename into a made directory.
   {
     name: "fs-readdir-rename",
