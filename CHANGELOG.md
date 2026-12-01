@@ -6,6 +6,19 @@ every commit.
 
 ## Unreleased
 
+### Added
+
+- **Execution origin**: `Pod.boot({ executionOrigin })` runs the pod (engine,
+  FS and net Workers, agent) in a hidden cross-origin, cross-origin isolated iframe on a site of
+  its own (the SDK's `exec-frame.html`); the app's `Pod` keeps its API and talks to it over one
+  MessagePort. What runs there cannot read the app's OPFS, IndexedDB, Cache Storage, cookies or
+  DOM, sends no request to the app (the guest is denied the app's origin), and the app's page
+  compiles no wasm. Optional: without it nothing changes. `engine.fs` / `engine.net` are passed
+  as data there (`{ url, init, options }` / `{ url, options }`). The vite plugin's
+  `executionOrigin` serves it in development and writes `dist-exec/`. Pods' storage is then
+  partitioned by the embedding site, and WebKit gives the frame a tenth of the quota
+  (`docs/deploy.md`, "Execution origin").
+
 ### Changed
 
 - **node in the node image runs V8 with fewer tiers**: `node` is a wrapper
