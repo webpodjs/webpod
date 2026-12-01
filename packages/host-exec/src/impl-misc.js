@@ -105,8 +105,10 @@ Object.assign(impls, {
           throw e;
         }
       },
-      compileFunction: (code, filename, lineOffset, columnOffset, cachedData, produceCachedData, parsingContext, contextExtensions, params) => {
+      compileFunction: (code, filename, lineOffset, columnOffset, cachedData, produceCachedData, parsingContext, contextExtensions, params, hostDefinedOptionId) => {
         const fn = compile(params ?? [], code, filename);
+        // The key node's vm registers importModuleDynamically under (esm/utils registerModule), as ContextifyScript's.
+        if (hostDefinedOptionId !== undefined) Object.defineProperty(fn, ctx.privateSymbols.host_defined_option_symbol, { value: hostDefinedOptionId });
         return { function: fn, sourceMapURL: undefined, cachedDataRejected: false };
       },
       containsModuleSyntax: (code) => { try { new RealmFunction(code.startsWith("#!") ? "//" + code.slice(2) : code); return false; } catch (e) { return e instanceof SyntaxError && esmSyntax(code, e); } },
