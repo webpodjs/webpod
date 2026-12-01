@@ -646,6 +646,17 @@ export async function bootPod(options = {}) {
 `;
 }
 
+/**
+ * The isolation headers on every response of a server, before Vite's own middlewares: Vite adds server.headers (and
+ * preview.headers) to its 200s only, not to the 304s that revalidate a static file, a public file or a transformed
+ * module, and WebKit takes the headers of a Worker script revalidated under a service worker (the preview one, or the
+ * app's own) from the 304: it refused the Worker under require-corp.
+ */
+const isolate = (_req: IncomingMessage, res: ServerResponse, next: () => void) => {
+  for (const [k, v] of Object.entries(ISOLATION_HEADERS)) res.setHeader(k, v);
+  next();
+};
+
 export default function webpod(options: WebpodPluginOptions): Plugin {
   let config: ResolvedConfig;
   let l: Layout;
@@ -660,11 +671,13 @@ export default function webpod(options: WebpodPluginOptions): Plugin {
       l = layout(options, c);
     },
     configureServer(server) {
+      if (options.isolation !== false) server.middlewares.use(isolate);
       server.middlewares.use(middleware(l, true));
       if (l.previewOrigin && server.httpServer) servePreviewOrigin(l, server.httpServer as Server, config.server.https, config.logger);
       if (l.executionOrigin && server.httpServer) serveExecutionOrigin(l, server.httpServer as Server, config.server.https, config.logger);
     },
     configurePreviewServer(server) {
+      if (options.isolation !== false) server.middlewares.use(isolate);
       server.middlewares.use(middleware(l));
       if (l.previewOrigin) servePreviewOrigin(l, server.httpServer as Server, config.preview.https, config.logger);
       if (l.executionOrigin) serveExecutionOrigin(l, server.httpServer as Server, config.preview.https, config.logger);

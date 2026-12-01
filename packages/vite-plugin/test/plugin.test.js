@@ -5,7 +5,7 @@ import { createHmac } from "node:crypto";
 import { dirname, join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { build, createServer } from "vite";
+import { build, createServer, preview } from "vite";
 import webpod, { HOST_EXEC_CSP, executionHeaders, parseRange } from "../dist/index.js";
 
 // Inside the repo, so the app resolves @webpodjs/sdk from the workspace.
@@ -17,6 +17,8 @@ function fixture() {
   mkdirSync(join(dir, "app"), { recursive: true });
   writeFileSync(join(dir, "app/index.html"), '<!doctype html><script type="module" src="/main.js"></script>');
   writeFileSync(join(dir, "app/main.js"), 'import { bootPod, devRelay, urls } from "virtual:webpod";\nwindow.boot = bootPod;\nconsole.log(urls, devRelay);\n');
+  mkdirSync(join(dir, "app/public"), { recursive: true });
+  writeFileSync(join(dir, "app/public/w.js"), "// a Worker the app loads from public/");
   for (const [d, files] of Object.entries({
     engine: { "engine-manifest.json": '{"js":"q.js"}', "q.wasm": "\0asm" },
     fsw: { "worker.js": "// fs" },
@@ -55,6 +57,13 @@ describe("dev server", () => {
     assert.equal(r.status, 200);
     assert.equal(r.headers.get("cross-origin-opener-policy"), "same-origin");
     assert.equal(r.headers.get("cross-origin-embedder-policy"), "require-corp");
+  });
+
+  // Vite answers a revalidation with a 304 that has no server.headers, and WebKit takes a Worker script's headers from
+  // the 304 in a page a service worker controls (it refuses it under require-corp): the plugin sets them on every
+  // response (packages/e2e/tests/vite-plugin.spec.ts runs it in the browsers).
+  test("revalidated files (304) keep the isolation headers", async () => {
+    await revalidated(url, ["w.js", "main.js"]);
   });
 
   test("assets: types and isolation headers", async () => {
@@ -119,6 +128,36 @@ describe("dev server", () => {
     assert.deepEqual(await (await fetch(url + "webpod/images/node/boot/boot.json")).json(), { kind: "boot" });
   });
 });
+
+describe("preview server", () => {
+  let server;
+  before(async () => {
+    fixture();
+    const outDir = join(dir, "out-preview-server");
+    await build({ configFile: false, root: join(dir, "app"), logLevel: "silent", plugins: [plugin({ copy: false })], build: { outDir, emptyOutDir: true } });
+    server = await preview({ configFile: false, root: join(dir, "app"), logLevel: "silent", plugins: [plugin({ copy: false })], build: { outDir }, preview: { host: "127.0.0.1", port: 0 } });
+  });
+  after(async () => {
+    await new Promise((r) => server?.httpServer.close(r));
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("revalidated files (304) keep the isolation headers", async () => {
+    await revalidated(server.resolvedUrls.local[0], ["w.js", ""]);
+  });
+});
+
+/** Each path's 304 (If-None-Match with its ETag) has COOP and COEP. */
+async function revalidated(base, paths) {
+  for (const path of paths) {
+    const etag = (await fetch(base + path)).headers.get("etag");
+    assert.ok(etag, `${path || "/"}: an ETag`);
+    const again = await fetch(base + path, { headers: { "if-none-match": etag } });
+    assert.equal(again.status, 304, path || "/");
+    assert.equal(again.headers.get("cross-origin-embedder-policy"), "require-corp", path || "/");
+    assert.equal(again.headers.get("cross-origin-opener-policy"), "same-origin", path || "/");
+  }
+}
 
 describe("dev relay", () => {
   let server;
