@@ -1,8 +1,8 @@
 // I3: the await rewrite of AsyncLocalStorage across await (impl-acf.js, after R2's prototype). V8 carries the
 // continuation-preserved embedder data (node's AsyncContextFrame) into every promise reaction; this realm has no such
 // hook, and an async function resumed from an await is no call of then(). So the source says it itself:
-//   await x            ->  __wp_acf.r(__wp_f = __wp_acf.c(), await __wp_acf.t(x))    the frame taken before, set
-//                          again after (t: a thenable's then() called in it)
+//   await x            ->  __wp_acf.r(__wp_f = __wp_acf.c(), await __wp_acf.t((x)))    the frame taken before, set
+//                          again after (t: a thenable's then() called in it; x in parentheses of its own: await (a, b))
 //   yield x            ->  the same, in an async generator (it resumes in its own frame)
 //   catch / finally    ->  their block starts with __wp_acf.s(__wp_f)     (the await that threw set nothing)
 //   for await (...) s  ->  { __wp_f = __wp_acf.c(); for await (...) { __wp_acf.s(__wp_f); s } __wp_acf.s(__wp_f); }
@@ -11,7 +11,7 @@
 // start). No microtask more than before: the order of execution stays the same. An eval("...") whose string has an
 // await is rewritten too (webpack's eval devtools put the modules there). Also used at build time on node's lib.
 export const ACF_HINT = /\bawait\b|\byield\b/;
-export const ACF_VERSION = 2;
+export const ACF_VERSION = 3;
 
 /**
  * The edits ([start, end, text]: insertions, one per place, and replacements, none overlapping) for src, whose ESTree
@@ -35,7 +35,7 @@ export function acfEdits(src, ast, parse, { topLevel = true } = {}) {
     const asyncFn = fn && (fn.async || fn.type === "Program");
     switch (n.type) {
       case "AwaitExpression":
-        if (asyncFn) { uses.add(fn); open(n.start, "__wp_acf.r(__wp_f = __wp_acf.c(), "); open(n.argument.start, "__wp_acf.t("); close(n.argument.end, ")"); close(n.end, ")"); }
+        if (asyncFn) { uses.add(fn); open(n.start, "__wp_acf.r(__wp_f = __wp_acf.c(), "); open(n.argument.start, "__wp_acf.t(("); close(n.argument.end, "))"); close(n.end, ")"); }
         break;
       case "YieldExpression":
         if (fn?.async && fn.generator) { uses.add(fn); open(n.start, "__wp_acf.r(__wp_f = __wp_acf.c(), "); close(n.end, ")"); }

@@ -1,0 +1,39 @@
+[
+ {
+  "name": "next-dev-webpack",
+  "args": [
+   "driver.js",
+   "20"
+  ],
+  "env": {
+   "NO_AGENT": "1",
+   "NEXT_TEST_WASM_DIR": "/workspace/app/node_modules/@next/swc-wasm-nodejs"
+  },
+  "timeoutMs": 600000
+ },
+ {
+  "name": "next-start",
+  "args": [
+   "driver.js",
+   "40"
+  ],
+  "env": {
+   "NEXT_MODE": "start",
+   "NO_AGENT": "1"
+  },
+  "timeoutMs": 300000
+ },
+ {
+  "name": "next-start-acf-off",
+  "args": [
+   "driver.js",
+   "40"
+  ],
+  "env": {
+   "NEXT_MODE": "start",
+   "NO_AGENT": "1",
+   "WEBPOD_ACF": "0"
+  },
+  "timeoutMs": 300000
+ }
+]

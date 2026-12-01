@@ -12,6 +12,7 @@ off by default; nothing else in the repository uses this package unless `hostExe
 | `src/boot.js`, `src/bindings.js`, `src/impls.js`, `src/impl-*.js` | Node's bootstrap on our bindings; each binding function we have not written is a traced stub |
 | `src/stack-trace.js` | V8's stack trace API (CallSites, `Error.prepareStackTrace`, `Error.captureStackTrace`) on JavaScriptCore and SpiderMonkey; how modules are evaluated so their frames name them |
 | `src/impl-vm.js` | vm contexts without a new realm (below) |
+| `src/acf-frame.js`, `src/acf-rewrite.js`, `src/impl-acf.js` | AsyncLocalStorage across await (below) |
 | `src/p9-vfs.js` | 9P2000.L client and the synchronous VFS over it; the mount table |
 | `src/spawn-route.js` | where a child process runs: another host node, or the guest |
 | `src/ro-tree.js` | the read-only tree mounted at `/` under the 9P mounts |
@@ -65,6 +66,21 @@ receiver gets this realm's global. Not done: `vm.SourceTextModule`, `microtaskMo
 fallback), `timeout` (the script runs to its end), a ReferenceError for a name nothing defines (it reads as undefined).
 `test/run.mjs --project <dir> <cmds.json>` runs commands of a project with its node_modules (jsdom, jest, vitest) in host
 mode and natively and compares them.
+
+## AsyncLocalStorage
+
+Node 24's model on node 22's lib (`src/impl-acf.js`): `--experimental-async-context-frame` is on, so AsyncLocalStorage
+keeps its stores in an AsyncContextFrame that timers, nextTick, queueMicrotask and AsyncResource carry themselves. What V8
+does there is done here: the frame is a variable (`internalBinding('async_context_frame')`), `Promise.prototype.then`
+binds its callbacks to the frame it was called in (`src/acf-frame.js`, before node's primordials take it), a binding's
+request or handle calls back in the frame it was made in, and since an async function resumed from an await calls no
+`then()`, sources are rewritten (`src/acf-rewrite.js`): each `await`, an async generator's `yield`, `catch`, `finally` and
+`for await` restore the frame, without a microtask more. CommonJS, ES modules, scripts, vm code, the Function constructor
+and `eval("...")` string literals (webpack's eval devtools) are rewritten as they load, node's own lib at build time. Rewritten
+sources of 8 KB and more are cached by path, size and a hash of the text under `$WEBPOD_ACF_CACHE` (default
+`/workspace/.webpod/cache/acf`). `WEBPOD_ACF=0` turns it all off. `WEBPOD_HOST_STATS` reports the rewrite (`acf`: sources
+parsed, from the cache, bytes, ms). `test/bench` (`run.mjs --project test/bench test/, after `node
+test/) measures it: a big module loaded cold and from the cache, await and then() throughput, vm lookups.
 
 ## Build
 
