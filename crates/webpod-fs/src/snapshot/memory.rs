@@ -371,7 +371,10 @@ mod tests {
             .map(|k| (k.to_string(), "x".to_string()))
             .collect();
         let mut b = a.clone();
-        assert!(check_binding(&a, &b).is_empty(), "older engine on both sides");
+        assert!(
+            check_binding(&a, &b).is_empty(),
+            "older engine on both sides"
+        );
         b.insert("cpu".into(), "qemu64,+popcnt".into());
         assert_eq!(check_binding(&a, &b), ["cpu: (missing) != qemu64,+popcnt"]);
         a.insert("cpu".into(), "qemu64".into());
