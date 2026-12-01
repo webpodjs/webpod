@@ -1,11 +1,12 @@
 // A host node process: one dedicated (classic) Worker running Node's own lib on our bindings (design
 // §3). The controller (the SDK's HostExec) drives it with the messages of
 // protocol 1, README.md "Worker protocol":
-//   -> { type: "boot", protocol: 1, mounts, ctl, pids?, tree?, sources?, options? }   <- { type: "booted" } | { type: "error" }
+//   -> { type: "boot", protocol: 1, mounts, ctl, pids?, tree?, sources?, net?, options? }   <- { type: "booted" } | { type: "error" }
 //   -> { type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port? }
 //   <- { type: "out", fd, data } ... { type: "exit", code, signal }  (on port when given, else here)
 //   <- spawn / spawnSync / reap / kill (child processes, always here)
-// A signal is the controller's terminate(). Not in this step: network, file events, listening ports, WASI.
+// A signal is the controller's terminate(). Sockets go to the net Worker over net (src/net-client.js). Not yet:
+// file events, listening ports, WASI.
 "use strict";
 // Node's bootstrap replaces these globals with its own; the realm's are needed later.
 const HostBlob = Blob, HostMessageChannel = MessageChannel, hostSetTimeout = setTimeout, hostClearTimeout = clearTimeout;
@@ -41,8 +42,8 @@ async function boot(m) {
       if (!r.ok) throw new Error("node-lib.json: HTTP " + r.status);
       return r.json();
     });
-  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeWriter, PipeReader }, { route, vfsRouteFs, SIGNALS }, { roTree }] = await Promise.all(
-    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
+  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeWriter, PipeReader }, { route, vfsRouteFs, SIGNALS }, { roTree }, { netClient }] = await Promise.all(
+    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
   const errmap = new Map(NodeRef.uv.errmap); // [-errno, [name, message]]
   const host = {
@@ -66,6 +67,8 @@ async function boot(m) {
   const batchTurns = opt.batchTurns ?? 8;
   host.deferIdle = (f) => { let n = 0; const g = () => { if (jobs.length && n++ < batchTurns) host.defer(g); else f(); }; host.defer(g); };
   host.onRejection = (f) => { onRejection = f; };
+  // Sockets: the net Worker's host connections, when the controller gave this process a port to it.
+  if (m.net) host.net = netClient(m.net, { warn: (why) => host.write(2, "webpod: " + why + "\n") });
   host.setTimeout = (f, ms) => hostSetTimeout(f, ms);
   host.clearTimeout = (t) => hostClearTimeout(t);
 

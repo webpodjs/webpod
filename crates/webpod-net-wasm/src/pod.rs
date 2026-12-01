@@ -7,7 +7,9 @@ use wasm_bindgen::prelude::*;
 use web_sys::MessagePort;
 use webpod_net::tls::{Clock, PodCa, TlsInterceptor};
 use webpod_net::web::{InboundBridge, RelayConfig, TokenSource, WebEgress, WebEgressConfig};
-use webpod_net::{FramePort, HostMatch, NetConfig, NetStack, Protocol, Route, Router, Rule};
+use webpod_net::{
+    FramePort, HostConnId, HostEvent, HostMatch, NetConfig, NetStack, Protocol, Route, Router, Rule,
+};
 
 /// Link MTU unless `network.mtu` says otherwise: the QEMU-Wasm engine's virtio-net `host_mtu`
 /// default. Every frame costs guest CPU under TCG, so 64 KiB frames download about 3x faster than
@@ -332,5 +334,68 @@ impl NetPod {
     /// A frame a peer forwarded for this guest.
     pub fn push_forwarded(&mut self, frame: &[u8]) -> bool {
         self.stack.deliver_forwarded(frame)
+    }
+
+    // ---- host connections ----
+
+    /// The IPv4 address a host process gets for `name` (the guest's DNS answer).
+    pub fn host_lookup(&mut self, name: &str) -> String {
+        self.stack.host_lookup(name).to_string()
+    }
+
+    /// Opens a host connection to an IPv4 address; returns its id, or throws the reason it is
+    /// refused.
+    pub fn host_connect(&mut self, address: &str, port: u16) -> Result<f64, JsValue> {
+        let ip: Ipv4Addr = address
+            .parse()
+            .map_err(|_| JsValue::from_str(&format!("not an IPv4 address: {address}")))?;
+        self.stack
+            .host_connect(ip, port)
+            .map(|id| id.0 as f64)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    /// `tls.connect` on a host connection: returns the reason it cannot, or undefined.
+    pub fn host_start_tls(&mut self, id: f64, servername: Option<String>) -> Option<String> {
+        self.stack
+            .host_start_tls(HostConnId(id as u64), servername.as_deref())
+            .err()
+    }
+
+    pub fn host_send(&mut self, id: f64, data: &[u8]) {
+        self.stack.host_send(HostConnId(id as u64), data);
+    }
+
+    pub fn host_end(&mut self, id: f64) {
+        self.stack.host_end(HostConnId(id as u64));
+    }
+
+    pub fn host_abort(&mut self, id: f64) {
+        self.stack.host_abort(HostConnId(id as u64));
+    }
+
+    pub fn host_ack(&mut self, id: f64, bytes: f64) {
+        self.stack.host_ack(HostConnId(id as u64), bytes as usize);
+    }
+
+    /// What happened to host connections since the last call: `[[id, "data", Uint8Array] |
+    /// [id, "end"] | [id, "reset", reason], ...]`.
+    pub fn take_host_events(&mut self) -> Array {
+        let out = Array::new();
+        for e in self.stack.host_events() {
+            let row = match e {
+                HostEvent::Data(id, d) => Array::of3(
+                    &(id.0 as f64).into(),
+                    &"data".into(),
+                    &Uint8Array::from(&d[..]),
+                ),
+                HostEvent::End(id) => Array::of2(&(id.0 as f64).into(), &"end".into()),
+                HostEvent::Reset(id, why) => {
+                    Array::of3(&(id.0 as f64).into(), &"reset".into(), &why.into())
+                }
+            };
+            out.push(&row);
+        }
+        out
     }
 }

@@ -154,6 +154,128 @@ impl phy::TxToken for TxToken<'_> {
 
 type Tuple = (IpEndpoint, IpEndpoint);
 
+/// A connection the gateway terminates: a guest TCP socket, or a host process's stream ( host
+/// mode: node running on the page, whose sockets come to the gateway as byte streams).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum FlowKey {
+    Guest(SocketHandle),
+    Host(HostConnId),
+}
+
+/// Identifies a host process's connection (see [`NetStack::host_connect`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct HostConnId(pub u64);
+
+/// What happened to host connections, drained with [`NetStack::host_events`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostEvent {
+    /// Bytes for the host process. Acknowledge them with [`NetStack::host_ack`] once delivered:
+    /// at most [`HOST_WINDOW`] bytes are unacknowledged.
+    Data(HostConnId, Vec<u8>),
+    /// The far end closed its sending side (FIN).
+    End(HostConnId),
+    /// Refused or reset; the id is gone. The reason says why (routing policy, unsupported).
+    Reset(HostConnId, String),
+}
+
+/// Unacknowledged bytes towards a host connection before the gateway stops sending.
+pub const HOST_WINDOW: usize = 1 << 20;
+
+/// The host side of a host connection: what the process sent, and its window.
+#[derive(Default)]
+struct HostPipe {
+    inbox: VecDeque<u8>,
+    /// The process closed its sending side.
+    eof_in: bool,
+    /// The process destroyed the connection.
+    aborted: bool,
+    /// We sent End.
+    sent_end: bool,
+    unacked: usize,
+}
+
+/// Where a flow's bytes come from and go to.
+trait FlowIo {
+    /// Appends at most about room bytes from the peer to dst.
+    fn recv(&mut self, dst: &mut Vec<u8>, room: usize);
+    /// The peer closed its sending side and everything it sent has been taken.
+    fn eof(&self) -> bool;
+    fn may_send(&self) -> bool;
+    /// Sends what fits; returns how many bytes were taken.
+    fn send(&mut self, data: &[u8]) -> usize;
+    fn abort(&mut self, reason: Option<&str>);
+    fn close(&mut self);
+}
+
+impl FlowIo for tcp::Socket<'_> {
+    fn recv(&mut self, dst: &mut Vec<u8>, room: usize) {
+        let start = dst.len();
+        while self.can_recv() && dst.len() - start < room {
+            let _ = tcp::Socket::recv(self, |buf| {
+                dst.extend_from_slice(buf);
+                (buf.len(), ())
+            });
+        }
+    }
+    fn eof(&self) -> bool {
+        !self.may_recv()
+    }
+    fn may_send(&self) -> bool {
+        tcp::Socket::may_send(self)
+    }
+    fn send(&mut self, data: &[u8]) -> usize {
+        self.send_slice(data).unwrap_or(0)
+    }
+    fn abort(&mut self, _reason: Option<&str>) {
+        tcp::Socket::abort(self);
+    }
+    fn close(&mut self) {
+        tcp::Socket::close(self);
+    }
+}
+
+struct HostIo<'a> {
+    id: HostConnId,
+    pipe: &'a mut HostPipe,
+    events: &'a mut Vec<HostEvent>,
+}
+
+impl FlowIo for HostIo<'_> {
+    fn recv(&mut self, dst: &mut Vec<u8>, room: usize) {
+        let n = room.min(self.pipe.inbox.len());
+        dst.extend(self.pipe.inbox.drain(..n));
+    }
+    fn eof(&self) -> bool {
+        self.pipe.eof_in && self.pipe.inbox.is_empty()
+    }
+    fn may_send(&self) -> bool {
+        !self.pipe.sent_end && !self.pipe.aborted
+    }
+    fn send(&mut self, data: &[u8]) -> usize {
+        let n = data
+            .len()
+            .min(HOST_WINDOW.saturating_sub(self.pipe.unacked));
+        if n > 0 {
+            self.events
+                .push(HostEvent::Data(self.id, data[..n].to_vec()));
+            self.pipe.unacked += n;
+        }
+        n
+    }
+    fn abort(&mut self, reason: Option<&str>) {
+        if !self.pipe.aborted {
+            self.events.push(HostEvent::Reset(
+                self.id,
+                reason.unwrap_or("connection reset").into(),
+            ));
+        }
+    }
+    fn close(&mut self) {
+        self.events.push(HostEvent::End(self.id));
+        self.pipe.sent_end = true;
+    }
+}
+
 /// Identifies a host-initiated connection to a guest port (inbound networking).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct InboundId(pub u64);
@@ -253,6 +375,11 @@ struct Flow {
     /// abort): its exchange, stream or WebSocket is released with the flow all the same.
     retired: Option<FlowKind>,
     marks: Marks,
+    /// A host connection after tls.connect: the process sends the plaintext of TLS (design
+    /// e4-host-node.md §7.1), handled as intercepted HTTPS without TLS of our own.
+    plaintext_tls: bool,
+    /// Why the connection was refused, for host connections (guests just see a reset).
+    refusal: Option<String>,
 }
 
 enum FlowKind {
@@ -313,10 +440,12 @@ pub struct NetStack {
     /// Egress policy; may be changed at any time.
     pub router: Router,
     tls: Option<TlsInterceptor>,
-    flows: HashMap<SocketHandle, Flow>,
-    exchanges: HashMap<ExchangeId, SocketHandle>,
-    streams: HashMap<StreamId, SocketHandle>,
-    websockets: HashMap<WebSocketId, SocketHandle>,
+    flows: HashMap<FlowKey, Flow>,
+    exchanges: HashMap<ExchangeId, FlowKey>,
+    streams: HashMap<StreamId, FlowKey>,
+    websockets: HashMap<WebSocketId, FlowKey>,
+    host_pipes: HashMap<HostConnId, HostPipe>,
+    host_events: Vec<HostEvent>,
     inbound: HashMap<InboundId, Inbound>,
     inbound_events: Vec<InboundEvent>,
     /// Aborted inbound sockets waiting for their RST to be sent.
@@ -385,6 +514,8 @@ impl NetStack {
             exchanges: HashMap::new(),
             streams: HashMap::new(),
             websockets: HashMap::new(),
+            host_pipes: HashMap::new(),
+            host_events: Vec::new(),
             inbound: HashMap::new(),
             inbound_events: Vec::new(),
             orphans: Vec::new(),
@@ -764,6 +895,120 @@ impl NetStack {
             }
             !done
         });
+    }
+
+    // ---- host connections: sockets of host processes ---------------------
+
+    /// The address a host process gets for name: the guest's DNS answer (fake IP).
+    pub fn host_lookup(&mut self, name: &str) -> Ipv4Addr {
+        self.dns.resolve(name)
+    }
+
+    /// A host process connects to ip:port; the connection is routed as a guest connection to
+    /// that address would be. Loopback is neither the browser's nor (yet) the guest's: refused
+    /// (Err with the reason). Progress comes as [`HostEvent`]s.
+    pub fn host_connect(&mut self, ip: Ipv4Addr, port: u16) -> Result<HostConnId, String> {
+        if ip.is_loopback() || ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast() {
+            return Err(format!("connection refused: {ip}"));
+        }
+        let id = HostConnId(self.next_id);
+        self.next_id += 1;
+        let unknown_fake_ip = self.dns.pool.contains(ip) && self.dns.pool.name_of(ip).is_none();
+        let host = self.host_for(ip);
+        let mut marks = Marks::default();
+        marks.mark("accepted", self.now);
+        let any = IpEndpoint::new(IpAddress::Ipv4(Ipv4Addr::UNSPECIFIED), 0);
+        self.flows.insert(
+            FlowKey::Host(id),
+            Flow {
+                tuple: (any, IpEndpoint::new(IpAddress::Ipv4(ip), port)),
+                target: Target { host, port },
+                unknown_fake_ip,
+                created: self.now,
+                accepted_at: Some(self.now),
+                kind: FlowKind::Sniff,
+                inbuf: Vec::new(),
+                out: Vec::new(),
+                tls: None,
+                raw_in: Vec::new(),
+                raw_out: Vec::new(),
+                close_notify_sent: false,
+                guest_eof: false,
+                close_when_flushed: false,
+                closed: false,
+                abort: false,
+                retired: None,
+                marks,
+                plaintext_tls: false,
+                refusal: None,
+            },
+        );
+        self.host_pipes.insert(id, HostPipe::default());
+        Ok(id)
+    }
+
+    /// tls.connect on a host connection, before it sent anything: from now on it carries the
+    /// plaintext of TLS to servername (the SNI it would send). Fails after plaintext bytes
+    /// (STARTTLS), which host mode does not support.
+    pub fn host_start_tls(
+        &mut self,
+        id: HostConnId,
+        servername: Option<&str>,
+    ) -> Result<(), String> {
+        let (Some(flow), Some(pipe)) = (
+            self.flows.get_mut(&FlowKey::Host(id)),
+            self.host_pipes.get(&id),
+        ) else {
+            return Err("no such connection".into());
+        };
+        if !matches!(flow.kind, FlowKind::Sniff) || !flow.inbuf.is_empty() || !pipe.inbox.is_empty()
+        {
+            return Err("unsupported: TLS after plaintext (STARTTLS) needs regular node".into());
+        }
+        flow.plaintext_tls = true;
+        if let Some(name) = servername.filter(|n| !n.is_empty() && n.parse::<Ipv4Addr>().is_err()) {
+            flow.target.host = name.trim_end_matches('.').to_ascii_lowercase();
+            flow.unknown_fake_ip = false;
+        }
+        Ok(())
+    }
+
+    /// Bytes the host process wrote.
+    pub fn host_send(&mut self, id: HostConnId, data: &[u8]) {
+        if let Some(p) = self.host_pipes.get_mut(&id) {
+            p.inbox.extend(data);
+        }
+    }
+
+    /// The host process closed its sending side.
+    pub fn host_end(&mut self, id: HostConnId) {
+        if let Some(p) = self.host_pipes.get_mut(&id) {
+            p.eof_in = true;
+        }
+    }
+
+    /// The host process destroyed the connection; nothing more is reported for it.
+    pub fn host_abort(&mut self, id: HostConnId) {
+        if let Some(p) = self.host_pipes.get_mut(&id) {
+            p.aborted = true;
+        }
+    }
+
+    /// The host process took this many bytes of [`HostEvent::Data`]: they leave the window.
+    pub fn host_ack(&mut self, id: HostConnId, bytes: usize) {
+        if let Some(p) = self.host_pipes.get_mut(&id) {
+            p.unacked = p.unacked.saturating_sub(bytes);
+        }
+    }
+
+    /// Take the host connection events raised since the last call.
+    pub fn host_events(&mut self) -> Vec<HostEvent> {
+        std::mem::take(&mut self.host_events)
+    }
+
+    /// Live host connections.
+    pub fn host_connection_count(&self) -> usize {
+        self.host_pipes.len()
     }
 
     // ---- egress completions -------------------------------------------------------------
@@ -1254,7 +1499,7 @@ impl NetStack {
             self.dns.pool.contains(dst_ip) && self.dns.pool.name_of(dst_ip).is_none();
         let handle = self.sockets.add(socket);
         self.flows.insert(
-            handle,
+            FlowKey::Guest(handle),
             Flow {
                 tuple: (guest, dst),
                 target: Target {
@@ -1277,6 +1522,8 @@ impl NetStack {
                 abort: false,
                 retired: None,
                 marks: Marks::default(),
+                plaintext_tls: false,
+                refusal: None,
             },
         );
     }
@@ -1321,12 +1568,11 @@ impl NetStack {
     }
 
     fn service_flows(&mut self, egress: &mut impl Egress) {
-        let handles: Vec<SocketHandle> = self.flows.keys().copied().collect();
-        for handle in handles {
-            let socket = self.sockets.get_mut::<tcp::Socket>(handle);
-            let flow = self.flows.get_mut(&handle).expect("flow exists");
+        let keys: Vec<FlowKey> = self.flows.keys().copied().collect();
+        for key in keys {
+            let flow = self.flows.get_mut(&key).expect("flow exists");
             let mut ctx = Ctx {
-                handle,
+                handle: key,
                 now: self.now,
                 config: &self.config,
                 router: &self.router,
@@ -1337,15 +1583,28 @@ impl NetStack {
                 next_id: &mut self.next_id,
                 egress,
             };
-            let remove = service_flow(flow, socket, &mut ctx);
+            let remove = match key {
+                FlowKey::Guest(handle) => {
+                    service_flow(flow, self.sockets.get_mut::<tcp::Socket>(handle), &mut ctx)
+                }
+                FlowKey::Host(id) => {
+                    let pipe = self.host_pipes.get_mut(&id).expect("host pipe exists");
+                    service_host_flow(flow, id, pipe, &mut self.host_events, &mut ctx)
+                }
+            };
             if remove {
-                let mut flow = self.flows.remove(&handle).expect("flow exists");
+                let mut flow = self.flows.remove(&key).expect("flow exists");
                 flow.marks.mark("removed", self.now);
                 log::debug!(
-                    "flow {}:{}{}: {}",
+                    "flow {}:{}{}{}: {}",
                     flow.target.host,
                     flow.target.port,
                     if flow.tls.is_some() { " (tls)" } else { "" },
+                    if matches!(key, FlowKey::Host(_)) {
+                        " (host)"
+                    } else {
+                        ""
+                    },
                     flow.marks.line(flow.created)
                 );
                 let aborted = flow.abort;
@@ -1356,11 +1615,15 @@ impl NetStack {
                     &mut self.streams,
                     &mut self.websockets,
                 );
-                if aborted {
-                    // Keep the socket until its RST has been sent.
-                    self.orphans.push(handle);
-                } else {
-                    self.sockets.remove(handle);
+                match key {
+                    // Keep an aborted socket until its RST has been sent.
+                    FlowKey::Guest(handle) if aborted => self.orphans.push(handle),
+                    FlowKey::Guest(handle) => {
+                        self.sockets.remove(handle);
+                    }
+                    FlowKey::Host(id) => {
+                        self.host_pipes.remove(&id);
+                    }
                 }
             }
         }
@@ -1450,14 +1713,14 @@ fn dhcp_reply(config: &NetConfig, data: &[u8]) -> Option<Vec<u8>> {
 }
 
 struct Ctx<'a, E: Egress> {
-    handle: SocketHandle,
+    handle: FlowKey,
     now: Instant,
     config: &'a NetConfig,
     router: &'a Router,
     tls: Option<&'a TlsInterceptor>,
-    exchanges: &'a mut HashMap<ExchangeId, SocketHandle>,
-    streams: &'a mut HashMap<StreamId, SocketHandle>,
-    websockets: &'a mut HashMap<WebSocketId, SocketHandle>,
+    exchanges: &'a mut HashMap<ExchangeId, FlowKey>,
+    streams: &'a mut HashMap<StreamId, FlowKey>,
+    websockets: &'a mut HashMap<WebSocketId, FlowKey>,
     next_id: &'a mut u64,
     egress: &'a mut E,
 }
@@ -1491,19 +1754,43 @@ fn service_flow<E: Egress>(
         }
     }
 
-    // Read from the guest.
-    while socket.can_recv() && flow.inbuf.len() + flow.raw_in.len() < REQUEST_HIGH_WATER {
+    drive(flow, socket, ctx)
+}
+
+/// Drive a host connection. Returns true when it is finished and can be removed.
+fn service_host_flow<E: Egress>(
+    flow: &mut Flow,
+    id: HostConnId,
+    pipe: &mut HostPipe,
+    events: &mut Vec<HostEvent>,
+    ctx: &mut Ctx<'_, E>,
+) -> bool {
+    if pipe.aborted {
+        flow.finish();
+        return true;
+    }
+    let mut io = HostIo { id, pipe, events };
+    if drive(flow, &mut io, ctx) {
+        return true;
+    }
+    // Both sides closed and everything delivered.
+    flow.closed && io.eof()
+}
+
+/// Move bytes between a connection and its flow, and advance the flow. Returns true when the
+/// connection was aborted.
+fn drive<E: Egress>(flow: &mut Flow, io: &mut impl FlowIo, ctx: &mut Ctx<'_, E>) -> bool {
+    // Read from the peer.
+    let room = REQUEST_HIGH_WATER.saturating_sub(flow.inbuf.len() + flow.raw_in.len());
+    if room > 0 {
         let dst = if flow.tls.is_some() {
             &mut flow.raw_in
         } else {
             &mut flow.inbuf
         };
-        let _ = socket.recv(|buf| {
-            dst.extend_from_slice(buf);
-            (buf.len(), ())
-        });
+        io.recv(dst, room);
     }
-    let raw_eof = !socket.may_recv();
+    let raw_eof = io.eof();
     if !flow.inbuf.is_empty() || !flow.raw_in.is_empty() {
         flow.marks.mark("first-byte", ctx.now);
     }
@@ -1544,18 +1831,17 @@ fn service_flow<E: Egress>(
     } else {
         &mut flow.out
     };
-    if !pending.is_empty() && socket.may_send() {
-        if let Ok(n) = socket.send_slice(pending) {
-            pending.drain(..n);
-        }
+    if !pending.is_empty() && io.may_send() {
+        let n = io.send(pending);
+        pending.drain(..n);
     }
     if flow.abort {
-        socket.abort();
+        io.abort(flow.refusal.as_deref());
         flow.finish();
         return true;
     }
     if flow.close_when_flushed && flow.pending_out() == 0 && !flow.closed {
-        socket.close();
+        io.close();
         flow.closed = true;
         flow.marks.mark("fin", ctx.now);
     }
@@ -1632,9 +1918,9 @@ fn tls_encrypt(flow: &mut Flow) {
 fn release_flow(
     flow: &Flow,
     egress: &mut impl Egress,
-    exchanges: &mut HashMap<ExchangeId, SocketHandle>,
-    streams: &mut HashMap<StreamId, SocketHandle>,
-    websockets: &mut HashMap<WebSocketId, SocketHandle>,
+    exchanges: &mut HashMap<ExchangeId, FlowKey>,
+    streams: &mut HashMap<StreamId, FlowKey>,
+    websockets: &mut HashMap<WebSocketId, FlowKey>,
 ) {
     release_kind(&flow.kind, egress, exchanges, streams, websockets);
     if let Some(kind) = &flow.retired {
@@ -1645,9 +1931,9 @@ fn release_flow(
 fn release_kind(
     kind: &FlowKind,
     egress: &mut impl Egress,
-    exchanges: &mut HashMap<ExchangeId, SocketHandle>,
-    streams: &mut HashMap<StreamId, SocketHandle>,
-    websockets: &mut HashMap<WebSocketId, SocketHandle>,
+    exchanges: &mut HashMap<ExchangeId, FlowKey>,
+    streams: &mut HashMap<StreamId, FlowKey>,
+    websockets: &mut HashMap<WebSocketId, FlowKey>,
 ) {
     match kind {
         FlowKind::Http(conn) => {
@@ -1716,7 +2002,11 @@ fn advance<E: Egress>(flow: &mut Flow, ctx: &mut Ctx<'_, E>) {
             None if timed_out || flow.guest_eof => Sniffed::Other,
             None => return,
         };
-        enter(flow, sniffed, ctx);
+        if flow.plaintext_tls {
+            enter_plaintext_tls(flow, sniffed, ctx);
+        } else {
+            enter(flow, sniffed, ctx);
+        }
     }
     match &mut flow.kind {
         FlowKind::Http(_) => advance_http(flow, ctx),
@@ -1787,9 +2077,47 @@ fn enter<E: Egress>(flow: &mut Flow, sniffed: Sniffed, ctx: &mut Ctx<'_, E>) {
     }
 }
 
+/// A host connection's plaintext of TLS: HTTP goes to the TLS route as intercepted HTTPS does;
+/// anything else would need real TLS upstream, which host mode does not do.
+fn enter_plaintext_tls<E: Egress>(flow: &mut Flow, sniffed: Sniffed, ctx: &mut Ctx<'_, E>) {
+    let route = ctx.router.route(&flow.target, Protocol::Tls);
+    let refuse = |flow: &mut Flow, why: &str| {
+        log::debug!(
+            "host tls to {}:{}: {why}",
+            flow.target.host,
+            flow.target.port
+        );
+        flow.refusal = Some(why.into());
+        flow.abort = true;
+    };
+    if !matches!(sniffed, Sniffed::Http) {
+        return refuse(
+            flow,
+            "unsupported: TLS that does not carry HTTP needs regular node",
+        );
+    }
+    if route == Route::Deny {
+        return refuse(flow, "denied by the network policy");
+    }
+    if !route.is_http_level() {
+        return refuse(flow, "unsupported: TLS through a relay needs regular node");
+    }
+    flow.kind = FlowKind::Http(HttpConn {
+        scheme: "https",
+        route: Some(route),
+        exchange: None,
+        closing: false,
+    });
+}
+
 fn open_stream<E: Egress>(flow: &mut Flow, route: Route, ctx: &mut Ctx<'_, E>) {
     if route == Route::Deny || route.is_http_level() {
         log::debug!("tcp to {}:{} denied", flow.target.host, flow.target.port);
+        flow.refusal = Some(if route == Route::Deny {
+            "denied by the network policy".into()
+        } else {
+            "no route for raw TCP (configure a relay)".into()
+        });
         flow.abort = true;
         return;
     }
@@ -1800,6 +2128,7 @@ fn open_stream<E: Egress>(flow: &mut Flow, route: Route, ctx: &mut Ctx<'_, E>) {
             flow.target.host,
             flow.target.port
         );
+        flow.refusal = Some("unknown fake IP".into());
         flow.abort = true;
         return;
     }

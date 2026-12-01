@@ -1,7 +1,7 @@
 // Sockets for Node's lib: stream_wrap, tcp_wrap, tls_wrap, cares_wrap, and crypto's SecureContext.
 // Everything sits on ctx.host.net, a "virtual stream" service (the net Worker in the browser, node's
 // net/tls in the vm spike):
-//   lookup(hostname, family)          -> [address, ...]   (the net Worker's fake-IP table; sync)
+//   lookup(hostname, family, cb)      cb([address, ...])  (the net Worker's fake-IP table)
 //   connect(address, port, events)    -> stream            events: onconnect(status), ondata(bytes),
 //                                                                  onend(), onerror(errno)
 //   stream.write(bytes) / end() / close() / pause() / resume()
@@ -265,12 +265,9 @@ Object.assign(impls, {
       ...b, GetAddrInfoReqWrap, GetNameInfoReqWrap, QueryReqWrap, ChannelWrap,
       getaddrinfo: (req, hostname, family, hints, order) => {
         ctx.loop.ref();
-        ctx.host.defer(() => {
-          ctx.loop.refs--;
-          let list;
-          try { list = ctx.host.net?.lookup(hostname, family) ?? []; } catch { list = []; }
-          ctx.loop.callback(() => (list.length ? req.oncomplete(0, list) : req.oncomplete(UV_EAI_NONAME)));
-        });
+        const done = (list) => { ctx.loop.refs--; ctx.loop.callback(() => (list.length ? req.oncomplete(0, list) : req.oncomplete(UV_EAI_NONAME))); };
+        if (!ctx.host.net) ctx.host.defer(() => done([]));
+        else ctx.host.net.lookup(hostname, family, done);
         return 0;
       },
       // uv_inet_pton(AF_INET6): 16 bytes, or null when it is not an IPv6 address

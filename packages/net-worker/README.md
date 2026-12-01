@@ -153,6 +153,26 @@ guest reaches another, over any protocol (TCP, UDP, ICMP), with real source addr
   none. Replies within connections other members opened always pass, so isolating an untrusted
   pod only needs its own list.
 
+## Host sockets
+
+Host mode runs node on the page; its sockets come here. The controller gives each host
+process a MessagePort: `{ type: "host-socket", id, port }` (transferred), and `{ type: "host-socket-close", id }` when
+the process is gone (its connections are dropped). A host connection is routed exactly as a guest connection to the
+same address: the same router (routes, `mode`, CORS proxy, relay, deny), sniffing, HTTP proxy and egress, and names
+resolve in the guest's DNS (fake IPs). Loopback is refused (localhost is not the browser's).
+
+On the port, the process sends `{ type: "lookup", id, host }` (answered `{ type: "lookup", id, address }`, IPv4),
+`{ type: "connect", id, address, port }` (answered `connected`, or `reset` with a reason), `{ type: "tls", id,
+servername }` before any data (answered `{ type: "tls", id, error? }`), `{ type: "data", id, data }`, `{ type: "end", id }`
+(FIN) and `{ type: "close", id }` (destroy); it acknowledges what it took with `{ type: "ack", id, bytes }` (at most
+1 MiB is unacknowledged). This Worker sends `{ type: "data", id, data }`, `{ type: "end", id }` and
+`{ type: "reset", id, reason }`.
+
+TLS is not done in the process (design §7.1): after `tls`, the connection carries the
+plaintext of TLS, which is handled as intercepted HTTPS (the browser checks the certificate). TLS that does not carry
+HTTP, TLS whose route is a relay (which needs the TLS bytes) and STARTTLS are refused, the reason starting with
+`unsupported`.
+
 ## The pod CA
 
 Generated on first attach (P-256, valid 10 years) and kept **inside the Worker**: with a `caKey` it

@@ -19,7 +19,8 @@ off by default; nothing else in the repository uses this package unless `hostExe
 | `node-ref/bindings.json` | the data of that node's internal bindings (constants, option tables, error maps) |
 | `test/` | the browser tests: an in-memory 9P server, a small controller, the cases |
 
-Not in this step: the network (sockets go to the net Worker in step 3), the WASI runner and the napi-wasm
+Sockets go to the pod's net Worker (`src/net-client.js`, packages/net-worker/README.md "Host sockets"). Not in
+this step: the WASI runner and the napi-wasm
 substitutes (step 4: `node:wasi` and every `.node` throw `ERR_WEBPOD_HOST_UNSUPPORTED`), listening ports and
 `fs.watch` events (step 5). ES modules load from blob: URLs; the Service Worker loader of design §6 replaces
 `host.importModule` / `host.moduleUrl` in `src/worker.js` later. Module graphs with cycles are unsupported until then.
@@ -54,7 +55,20 @@ npx playwright install chromium webkit
 npm run test:browser -w @webpodjs/host-exec # BROWSERS=chromium,webkit,firefox to choose
 node packages/host-exec/test/run.mjs --native # the same cases on the local node: checks the expectations
 node packages/host-exec/test/run.mjs --serve 8124 # then open http://localhost:8124/test/page.html?only=eval,cjs
+sh packages/net-worker/build.sh # for the next two
+node packages/host-exec/test/run.mjs --net # host sockets through a net Worker (--no-internet: no registry cases)
+node packages/host-exec/test/run.mjs --npm [dir] # npm install --ignore-scripts of a fixture, node_modules vs native npm
 ```
+
+`--net` (`test/net-cases.js`): a net Worker without a guest; every host process gets a host socket. A local
+HTTP origin under a name only the browser maps to loopback (`hx.test`: Chromium's resolver rules, Firefox's
+localDomains, WebKit through the resolver proxy of packages/e2e), so host mode reaches it as it would a real
+host: dns.lookup (fake IPs, localhost), HTTP GET / POST, node's fetch, a 5 MB download, a deny route (HTTP 502,
+HTTPS reset), loopback refused, raw TCP refused without a relay, and HTTPS to registry.npmjs.org.
+`--npm` packs the local npm into a read-only tree, installs the fixture with native npm (empty cache) and in
+host mode (empty cache, then from the cache), and compares `test/hash-tree.cjs` of both node_modules (types,
+modes, nlink, sha1; the lockfile). `PW_IGNORE_HTTPS_ERRORS=1` behind a TLS-inspecting egress gateway.
+The 9P server of these tests is in memory: their timings are not those of the FS Worker on OPFS.
 
 `test/cases.js`: `node -e` / `-p`, stdin, scripts, exit codes (exit, exitCode, uncaught exceptions and
 rejections, handlers), CommonJS, ES modules (TLA, `import()` from CommonJS, `"type": "module"`, exports maps),
@@ -73,7 +87,7 @@ A classic Worker: `new Worker(".../dist/worker.js")`. It loads `host-node.js`, `
 
 Controller -> Worker:
 
-- `{ type: "boot", protocol: 1, mounts, ctl, pids?, tree?, sources?, options? }`, answered by `{ type: "booted" }` or
+- `{ type: "boot", protocol: 1, mounts, ctl, pids?, tree?, sources?, net?, options? }`, answered by `{ type: "booted" }` or
   `{ type: "error", message }`. A pre-warmed Worker is one that has booted and waits for `start`.
   - `mounts`: `[{ prefix: "/workspace", session: { memory, req, rep, gen? } }]`, one 9P session each: the
     request ring at byte `req` and the reply ring at byte `rep` of `memory` (`@webpodjs/abi` rings), and
@@ -85,6 +99,8 @@ Controller -> Worker:
     `/usr/local/bin/node`.
   - `sources`: a SharedArrayBuffer holding `node-lib.json`'s bytes (UTF-8), fetched once by the controller and
     shared by every Worker; without it the Worker fetches `node-lib.json` itself.
+  - `net`: a MessagePort to the net Worker (transferred), whose other end the controller gave the net Worker as
+    `{ type: "host-socket", id, port }`; without it sockets are unsupported.
   - `options`: `msize`, `pipeline` (default true), `clientSpinUs`, `batchTurns`, `debug`.
 - `{ type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port? }`: `argv[0]` is node's path;
   `stdin` a pipe (`src/pipe.js`) or null (EOF). With `port` (a child process) stdio and the exit go to the
