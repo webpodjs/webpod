@@ -70,13 +70,15 @@ vendor += "const zlibInflateWasm = undefined;\nconst sha512Wasm = undefined;\n";
 // 4. host-node.js: the binding sources in one classic script (their imports are the shared scope).
 const strip = (s) => s.replace(/^export /gm, "").replace(/^import .*$/gm, "");
 const part = (f, block) => (block ? "{\n" : "") + strip(readFileSync(join(here, "src", f), "utf8")) + (block ? "\n}" : "");
-const impls = ["buffer", "fs", "misc", "types", "url", "os", "esm", "encoding", "crypto", "net", "http", "zlib", "proc", "messaging", "signal", "fsevent"];
-writeFileSync(join(dist, "host-node.js"), "self.HostNode = (() => {\n'use strict';\n" + vendor + part("boot.js") + part("bindings.js") + part("impls.js") + part("impl-loop.js")
+const impls = ["buffer", "fs", "misc", "types", "url", "os", "esm", "encoding", "crypto", "net", "http", "zlib", "proc", "messaging", "signal", "fsevent", "napi", "wasi"];
+// 's WASI preview1 runner (node:wasi, impl-wasi.js) on the process's VFS (wasi-vfs.js); the substitutes' table.
+const wasi = "const WasiPreview1 = (() => {\n" + part("wasi-preview1.js") + "\nreturn { createWasi, WasiExit };\n})();\n" + part("wasi-vfs.js") + "\n";
+writeFileSync(join(dist, "host-node.js"), "self.HostNode = (() => {\n'use strict';\n" + vendor + wasi + part("substitutes.js") + part("boot.js") + part("bindings.js") + part("impls.js") + part("impl-loop.js")
   + impls.map((n) => part("impl-" + n + ".js", true)).join("\n") + "\nreturn { bootNode, makeBindingsFactory, impls, Loop };\n})();\n");
 writeFileSync(join(dist, "node-ref.js"), "self.NodeRef = " + JSON.stringify(ref) + ";\n");
 
 // 5. The Worker and its modules.
-for (const f of ["worker.js", "p9-vfs.js", "pipe.js", "pipe.d.ts", "spawn-route.js", "ro-tree.js", "net-client.js"]) copyFileSync(join(here, "src", f), join(dist, f));
+for (const f of ["worker.js", "p9-vfs.js", "pipe.js", "pipe.d.ts", "spawn-route.js", "substitutes.js", "ro-tree.js", "net-client.js"]) copyFileSync(join(here, "src", f), join(dist, f));
 const abi = join(here, "../abi/dist");
 if (!existsSync(join(abi, "index.js"))) throw new Error("@webpodjs/abi is not built (npm run build -w @webpodjs/abi)");
 for (const f of readdirSync(abi)) if (f.endsWith(".js")) copyFileSync(join(abi, f), join(dist, "abi", f));

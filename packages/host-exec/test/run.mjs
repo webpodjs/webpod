@@ -6,11 +6,14 @@
 //   node test/run.mjs --net [--no-internet] the host socket cases (net-cases.js) through a net Worker
 //   node test/run.mjs --npm [fixture dir]  npm install --ignore-scripts of a fixture (default: bench/webcontainers/
 //                                          fixture/vite-react) in host mode, node_modules compared with native npm's
+//     --scripts                            with the install scripts (esbuild's postinstall runs esbuild-wasm)
+//     --build                              then vite build, twice; dist/'s sha1s compared with a native vite build's
+//                                          (the napi-wasm substitutes: rollup, rolldown, lightningcss)
 //   node test/run.mjs --serve [port]       only serve; open http://localhost:<port>/test/page.html (?only=a,b)
 // Needs dist/ (npm run build) and Playwright's browsers (npx playwright install chromium webkit); --net also
 // packages/net-worker/dist (sh packages/net-worker/build.sh).
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, extname, join, normalize } from "node:path";
@@ -57,7 +60,11 @@ if (args[0] === "--native") {
 const types = { ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".json": "application/json", ".wasm": "application/wasm" };
 const netDist = join(root, "../net-worker/dist");
 // --npm: the fixture and npm's tree, generated into a temporary directory served at /test/fixture/.
-const npmMode = args.includes("--npm");
+const npmMode = args.includes("--npm"), scriptsMode = args.includes("--scripts"), buildMode = args.includes("--build");
+const installArgs = scriptsMode ? [] : ["--ignore-scripts"];
+const BUILD = process.env.BUILD_ARGS ? JSON.parse(process.env.BUILD_ARGS) : ["node_modules/vite/bin/vite.js", "build", "--logLevel", "warn"];
+// sha1 of every file under dist/, sorted: the same script as npm-page.js's.
+const DIST_HASH = "const fs=require('fs'),c=require('crypto'),o=[];const w=(d)=>{for(const n of fs.readdirSync(d).sort()){const p=d+'/'+n;fs.statSync(p).isDirectory()?w(p):o.push(c.createHash('sha1').update(fs.readFileSync(p)).digest('hex')+' '+p)}};w('dist');console.log(o.join('\\n'))";
 let fixtureDir = null, native = null;
 if (npmMode) {
   const { execFileSync } = await import("node:child_process");
@@ -66,17 +73,33 @@ if (npmMode) {
   fixtureDir = mkdtempSync(join(tmpdir(), "host-exec-npm-"));
   const npmDir = join(dirname(process.execPath), "../lib/node_modules/npm");
   execFileSync(process.execPath, [join(root, "test/npm-tree.mjs"), npmDir, "/usr/local/lib/node_modules/npm", join(fixtureDir, "npm-tree.bin")], { stdio: "inherit" });
-  const fixture = { "package.json": readFileSync(join(src, "package.json"), "utf8"), "package-lock.json": readFileSync(join(src, "package-lock.json"), "utf8") };
+  // The whole project (its sources too, for --build), binary files as { b64 }.
+  const fixture = {};
+  const pack = (dir, rel = "") => {
+    for (const n of readdirSync(join(dir, rel))) {
+      const r = rel ? rel + "/" + n : n;
+      if (r === "node_modules" || r === "dist") continue;
+      if (statSync(join(dir, r)).isDirectory()) pack(dir, r);
+      else { const b = readFileSync(join(dir, r)); const t = b.toString("utf8"); fixture[r] = Buffer.from(t, "utf8").equals(b) ? t : { b64: b.toString("base64") }; }
+    }
+  };
+  pack(src);
   writeFileSync(join(fixtureDir, "fixture.json"), JSON.stringify(fixture));
   // Native npm on the same machine, empty cache, for the comparison.
   const app = join(fixtureDir, "native");
-  mkdirSync(app);
-  for (const [p, t] of Object.entries(fixture)) writeFileSync(join(app, p), t);
+  cpSync(src, app, { recursive: true, filter: (p) => !/\/(node_modules|dist)(\/|$)/.test(p.slice(src.length)) });
   const t0 = Date.now();
-  execFileSync(process.execPath, [join(npmDir, "bin/npm-cli.js"), "install", "--ignore-scripts", "--no-audit", "--no-fund"], { cwd: app, env: { ...process.env, npm_config_cache: join(fixtureDir, "native-cache"), npm_config_update_notifier: "false" }, stdio: "inherit" });
+  execFileSync(process.execPath, [join(npmDir, "bin/npm-cli.js"), "install", ...installArgs, "--no-audit", "--no-fund"], { cwd: app, env: { ...process.env, npm_config_cache: join(fixtureDir, "native-cache"), npm_config_update_notifier: "false" }, stdio: "inherit" });
   const ms = Date.now() - t0;
   native = { ms, hash: JSON.parse(execFileSync(process.execPath, [join(root, "test/hash-tree.cjs")], { cwd: app, encoding: "utf8", maxBuffer: 1 << 28 }).trim().split("\n").pop()) };
   console.log("native npm " + execFileSync(process.execPath, [join(npmDir, "bin/npm-cli.js"), "--version"], { encoding: "utf8" }).trim() + " (node " + process.version + "): " + ms + " ms, " + native.hash.n + " entries");
+  if (buildMode) {
+    const b0 = Date.now();
+    execFileSync(process.execPath, BUILD, { cwd: app, stdio: "inherit" });
+    native.buildMs = Date.now() - b0;
+    native.dist = execFileSync(process.execPath, ["-e", DIST_HASH], { cwd: app, encoding: "utf8" }).trim();
+    console.log("native vite build: " + native.buildMs + " ms, dist " + native.dist.split("\n").length + " files");
+  }
 }
 const server = createServer((req, res) => {
   const path = normalize(decodeURIComponent(new URL(req.url, "http://x").pathname));
@@ -119,7 +142,7 @@ if (netMode) {
   proxy = createResolverProxy({ "hx.test": "127.0.0.1" });
   await new Promise((r) => proxy.listen(0, "127.0.0.1", r));
 }
-const url = "http://localhost:" + server.address().port + (npmMode ? "/test/npm.html?runs=" + (process.env.RUNS ?? 2) : "/test/page.html" + (netMode ? "?net=" + encodeURIComponent(origin) + (internet ? "" : "&internet=0") : ""));
+const url = "http://localhost:" + server.address().port + (npmMode ? "/test/npm.html?runs=" + (process.env.RUNS ?? 2) + "&args=" + encodeURIComponent(JSON.stringify(installArgs)) + (buildMode ? "&build=" + encodeURIComponent(JSON.stringify(BUILD)) + (process.env.BUILD_TIMEOUT ? "&buildTimeout=" + process.env.BUILD_TIMEOUT : "") : "") : "/test/page.html" + (netMode ? "?net=" + encodeURIComponent(origin) + (internet ? "" : "&internet=0") : ""));
 const expected = netMode ? netCases(origin).filter((c) => internet || !c.internet) : cases;
 const launchOptions = (name) => !netMode ? {}
   : name === "chromium" ? { args: ["--host-resolver-rules=MAP hx.test 127.0.0.1"] }
@@ -150,6 +173,12 @@ if (args[0] === "--serve") {
         }
         console.log((same ? "ok   " : "FAIL ") + name + " node_modules " + (hh?.n ?? "?") + " entries, " + (same ? "identical to native npm's (types, modes, nlink, sha1) and the same lockfile" : "differs from native npm's: " + JSON.stringify(hh?.error ?? "").slice(0, 300)));
         if (!same || results.runs.some((r) => r.code !== 0)) failed++;
+        for (const [i, b] of (results.build ?? []).entries()) {
+          const ok = b.code === 0 && b.dist === native.dist;
+          console.log((ok ? "ok   " : "FAIL ") + name + " vite build " + (i + 1) + ": exit " + b.code + ", " + b.ms + " ms (native " + native.buildMs + " ms), dist " + (ok ? "identical to native's (sha1)" : "differs") + (b.code !== 0 ? "\n" + b.stdout + "\n" + b.stderr : ""));
+          if (!ok && b.code === 0) console.log("  host:\n" + b.dist + "\n  native:\n" + native.dist);
+          if (!ok) failed++;
+        }
         continue;
       }
       failed += report(name, expected, results);

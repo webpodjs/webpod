@@ -1,0 +1,263 @@
+// WASI preview1 for webpod's host-side runner.
+// Environment-agnostic: the file system and stdio are injected, so the same code runs in a page
+// Worker (backend: 9P session on the FS Worker / agent slow path) and natively in node (backend:
+// node:fs, used to benchmark the shim itself). Paths seen by the program are guest paths.
+
+const E = { SUCCESS: 0, ACCES: 2, AGAIN: 6, BADF: 8, BUSY: 10, EXIST: 20, FBIG: 22, INVAL: 28, IO: 29,
+  ISDIR: 31, LOOP: 32, MFILE: 33, MLINK: 34, NAMETOOLONG: 37, NOENT: 44, NOMEM: 48, NOSPC: 51, NOSYS: 52,
+  NOTDIR: 54, NOTEMPTY: 55, NOTSUP: 58, NOTTY: 59, PERM: 63, PIPE: 64, RANGE: 68, ROFS: 69, SPIPE: 70, XDEV: 75 };
+const CODES = { EACCES: E.ACCES, EAGAIN: E.AGAIN, EBADF: E.BADF, EBUSY: E.BUSY, EEXIST: E.EXIST, EFBIG: E.FBIG,
+  EINVAL: E.INVAL, EIO: E.IO, EISDIR: E.ISDIR, ELOOP: E.LOOP, EMFILE: E.MFILE, EMLINK: E.MLINK,
+  ENAMETOOLONG: E.NAMETOOLONG, ENOENT: E.NOENT, ENOMEM: E.NOMEM, ENOSPC: E.NOSPC, ENOSYS: E.NOSYS,
+  ENOTDIR: E.NOTDIR, ENOTEMPTY: E.NOTEMPTY, ENOTSUP: E.NOTSUP, EOPNOTSUPP: E.NOTSUP, ENOTTY: E.NOTTY,
+  EPERM: E.PERM, EPIPE: E.PIPE, ERANGE: E.RANGE, EROFS: E.ROFS, ESPIPE: E.SPIPE, EXDEV: E.XDEV };
+const FT = { unknown: 0, block: 1, char: 2, dir: 3, file: 4, socket: 6, symlink: 7, fifo: 0 };
+const ALL_RIGHTS = 0x1fffffffn;
+
+export class WasiExit extends Error {
+  constructor(code) { super("exit " + code); this.code = code; }
+}
+
+function errno(e) {
+  if (e instanceof WasiExit) throw e;
+  if (typeof e?.wasi === "number") return e.wasi;
+  const c = CODES[e?.code];
+  if (c !== undefined) return c;
+  throw e; // a bug in the shim or the backend, not a program error
+}
+
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+// Taken at load: host node's bootstrap replaces the global with its own.
+const webCrypto = globalThis.crypto;
+
+function join(dir, p) {
+  if (p.startsWith("/")) return p;
+  if (p === "" || p === ".") return dir;
+  return (dir.endsWith("/") ? dir : dir + "/") + p;
+}
+
+/**
+ * @param {object} o
+ * @param {string[]} o.args argv, argv[0] included
+ * @param {Record<string,string>} o.env
+ * @param {string} o.cwd guest cwd (absolute)
+ * @param {object} o.fs sync backend: stat, open, fstat, read, write, ftruncate, fsync, close, readdir,
+ *   mkdir, rmdir, unlink, rename, symlink, readlink, link, utimes, futimes. Errors carry .code (ENOENT ...).
+ * @param {object} o.stdio { read(u8, nonblock) -> n (0 at EOF, -1 would block), wait(ms) -> stdin readable,
+ *   write(fd, u8) }. wait is optional (stdin then always counts as readable).
+ * @param {(ns: bigint) => void} [o.sleep] blocks the thread (Atomics.wait in a Worker)
+ */
+export function createWasi(o) {
+  let mem;
+  const u8 = () => new Uint8Array(mem.buffer);
+  const dv = () => new DataView(mem.buffer);
+  // A copy: TextDecoder rejects views of shared memory (wasi-threads).
+  const str = (p, n) => dec.decode(u8().slice(p, p + n));
+  const fds = new Map();
+  fds.set(0, { kind: "stdio", n: 0 });
+  fds.set(1, { kind: "stdio", n: 1 });
+  fds.set(2, { kind: "stdio", n: 2 });
+  // fd 3 = "/", fd 4 = "." (the cwd), so both Go (absolute paths) and wasi-libc (relative paths
+  // against a "." preopen) resolve the way a Linux process would.
+  fds.set(3, { kind: "dir", path: "/", pre: "/" });
+  fds.set(4, { kind: "dir", path: o.cwd, pre: "." });
+  let nextFd = 5;
+  const sleep = o.sleep ?? ((ns) => { const end = performance.now() + Number(ns) / 1e6; while (performance.now() < end); });
+
+  const get = (fd) => fds.get(fd);
+  const dirPath = (fd) => { const f = get(fd); if (!f) throw { wasi: E.BADF }; if (f.kind !== "dir") throw { wasi: E.NOTDIR }; return f.path; };
+  const iovs = (ptr, n) => { const d = dv(); const out = []; for (let i = 0; i < n; i++) out.push([d.getUint32(ptr + i * 8, true), d.getUint32(ptr + i * 8 + 4, true)]); return out; };
+
+  function putStat(ptr, s) {
+    const d = dv();
+    d.setBigUint64(ptr, BigInt(s.dev ?? 0), true);
+    d.setBigUint64(ptr + 8, BigInt(s.ino ?? 0), true);
+    d.setUint8(ptr + 16, FT[s.type] ?? 0);
+    d.setBigUint64(ptr + 24, BigInt(s.nlink ?? 1), true);
+    d.setBigUint64(ptr + 32, BigInt(s.size ?? 0), true);
+    d.setBigUint64(ptr + 40, BigInt(s.atimeNs ?? 0), true);
+    d.setBigUint64(ptr + 48, BigInt(s.mtimeNs ?? 0), true);
+    d.setBigUint64(ptr + 56, BigInt(s.ctimeNs ?? 0), true);
+  }
+
+  const wrap = (fn) => (...a) => { try { return fn(...a) ?? E.SUCCESS; } catch (e) { return errno(e); } };
+
+  function rw(fd, iovPtr, iovCnt, nPtr, pos, write) {
+    const f = get(fd);
+    if (!f) return E.BADF;
+    let total = 0;
+    if (f.kind === "stdio") {
+      for (const [b, l] of iovs(iovPtr, iovCnt)) {
+        if (write) { o.stdio.write(f.n, u8().slice(b, b + l)); total += l; }
+        else {
+          const n = o.stdio.read(u8().subarray(b, b + l), f.nonblock && total === 0);
+          if (n < 0) return E.AGAIN;
+          total += n; if (n < l) break;
+          if (o.stdio.wait && !o.stdio.wait(0)) break; // a short read, like a pipe
+        }
+      }
+    } else if (f.kind === "file") {
+      let p = pos ?? (write && f.append ? o.fs.fstat(f.h).size : f.pos);
+      for (const [b, l] of iovs(iovPtr, iovCnt)) {
+        if (l === 0) continue;
+        const n = write ? o.fs.write(f.h, u8().subarray(b, b + l), p) : o.fs.read(f.h, u8().subarray(b, b + l), p);
+        total += n; p += n;
+        if (n < l) break;
+      }
+      if (pos === undefined) f.pos = p;
+    } else return f.kind === "dir" ? E.ISDIR : E.BADF;
+    dv().setUint32(nPtr, total, true);
+  }
+
+  function times(fst, a, m) {
+    const now = BigInt(Date.now()) * 1000000n;
+    return [fst & 2 ? now : fst & 1 ? a : null, fst & 8 ? now : fst & 4 ? m : null];
+  }
+
+  const imp = {
+    args_sizes_get: (c, s) => { dv().setUint32(c, o.args.length, true); dv().setUint32(s, o.args.reduce((t, a) => t + enc.encode(a).length + 1, 0), true); },
+    args_get: (argv, buf) => { for (const a of o.args) { dv().setUint32(argv, buf, true); argv += 4; const b = enc.encode(a + "\0"); u8().set(b, buf); buf += b.length; } },
+    environ_sizes_get: (c, s) => { const e = Object.entries(o.env); dv().setUint32(c, e.length, true); dv().setUint32(s, e.reduce((t, [k, v]) => t + enc.encode(k + "=" + v).length + 1, 0), true); },
+    environ_get: (envp, buf) => { for (const [k, v] of Object.entries(o.env)) { dv().setUint32(envp, buf, true); envp += 4; const b = enc.encode(k + "=" + v + "\0"); u8().set(b, buf); buf += b.length; } },
+    clock_res_get: (id, p) => { dv().setBigUint64(p, 1000n, true); },
+    clock_time_get: (id, _prec, p) => {
+      const ns = id === 0 ? BigInt(Date.now()) * 1000000n + BigInt(Math.floor((performance.now() % 1) * 1e6))
+        : BigInt(Math.round(performance.now() * 1e6));
+      dv().setBigUint64(p, ns, true);
+    },
+    fd_advise: () => {}, fd_allocate: () => E.NOTSUP,
+    fd_close: wrap((fd) => { const f = get(fd); if (!f) return E.BADF; if (f.kind === "file") o.fs.close(f.h); if (fd > 4) fds.delete(fd); }),
+    fd_datasync: wrap((fd) => { const f = get(fd); if (f?.kind === "file") o.fs.fsync(f.h); }),
+    fd_sync: wrap((fd) => { const f = get(fd); if (f?.kind === "file") o.fs.fsync(f.h); }),
+    fd_fdstat_get: wrap((fd, p) => {
+      const f = get(fd); if (!f) return E.BADF;
+      const d = dv();
+      d.setUint8(p, f.kind === "dir" ? FT.dir : f.kind === "file" ? FT.file : FT.char);
+      d.setUint16(p + 2, (f.append ? 1 : 0) | (f.nonblock ? 4 : 0), true);
+      d.setBigUint64(p + 8, ALL_RIGHTS, true); d.setBigUint64(p + 16, ALL_RIGHTS, true);
+    }),
+    fd_fdstat_set_flags: wrap((fd, fl) => { const f = get(fd); if (!f) return E.BADF; f.append = !!(fl & 1); f.nonblock = !!(fl & 4); }),
+    fd_fdstat_set_rights: () => {},
+    fd_filestat_get: wrap((fd, p) => {
+      const f = get(fd); if (!f) return E.BADF;
+      if (f.kind === "file") putStat(p, o.fs.fstat(f.h));
+      else if (f.kind === "dir") putStat(p, o.fs.stat(f.path, true));
+      else putStat(p, { type: "char" });
+    }),
+    fd_filestat_set_size: wrap((fd, size) => { const f = get(fd); if (f?.kind !== "file") return E.BADF; o.fs.ftruncate(f.h, Number(size)); }),
+    fd_filestat_set_times: wrap((fd, a, m, fst) => { const f = get(fd); if (!f) return E.BADF; const [at, mt] = times(fst, a, m); f.kind === "file" ? o.fs.futimes(f.h, at, mt) : o.fs.utimes(f.path, true, at, mt); }),
+    fd_pread: wrap((fd, iov, n, off, np) => rw(fd, iov, n, np, Number(off), false)),
+    fd_pwrite: wrap((fd, iov, n, off, np) => rw(fd, iov, n, np, Number(off), true)),
+    fd_read: wrap((fd, iov, n, np) => rw(fd, iov, n, np, undefined, false)),
+    fd_write: wrap((fd, iov, n, np) => rw(fd, iov, n, np, undefined, true)),
+    fd_prestat_get: (fd, p) => { const f = get(fd); if (!f?.pre) return E.BADF; dv().setUint8(p, 0); dv().setUint32(p + 4, enc.encode(f.pre).length, true); },
+    fd_prestat_dir_name: (fd, p, n) => { const f = get(fd); if (!f?.pre) return E.BADF; u8().set(enc.encode(f.pre).subarray(0, n), p); },
+    fd_readdir: wrap((fd, buf, len, cookie, usedPtr) => {
+      const f = get(fd); if (f?.kind !== "dir") return E.NOTDIR;
+      if (cookie === 0n || !f.entries) f.entries = [{ name: ".", type: "dir", ino: 0 }, { name: "..", type: "dir", ino: 0 }, ...o.fs.readdir(f.path)];
+      let used = 0;
+      const m = u8(), d = dv();
+      for (let i = Number(cookie); i < f.entries.length && used < len; i++) {
+        const e = f.entries[i], name = enc.encode(e.name), ent = new Uint8Array(24 + name.length), ed = new DataView(ent.buffer);
+        ed.setBigUint64(0, BigInt(i + 1), true); ed.setBigUint64(8, BigInt(e.ino ?? 0), true);
+        ed.setUint32(16, name.length, true); ed.setUint8(20, FT[e.type] ?? 0); ent.set(name, 24);
+        const n = Math.min(ent.length, len - used);
+        m.set(ent.subarray(0, n), buf + used); used += n;
+      }
+      d.setUint32(usedPtr, used, true);
+    }),
+    fd_renumber: wrap((from, to) => { const f = get(from); if (!f) return E.BADF; const t = get(to); if (t?.kind === "file") o.fs.close(t.h); fds.set(to, f); fds.delete(from); }),
+    fd_seek: wrap((fd, off, whence, p) => {
+      const f = get(fd); if (!f) return E.BADF; if (f.kind !== "file") return E.SPIPE;
+      const base = whence === 0 ? 0 : whence === 1 ? f.pos : o.fs.fstat(f.h).size;
+      const np = base + Number(off); if (np < 0) return E.INVAL;
+      f.pos = np; dv().setBigUint64(p, BigInt(np), true);
+    }),
+    fd_tell: wrap((fd, p) => { const f = get(fd); if (f?.kind !== "file") return E.SPIPE; dv().setBigUint64(p, BigInt(f.pos), true); }),
+    path_create_directory: wrap((fd, p, n) => o.fs.mkdir(join(dirPath(fd), str(p, n)), 0o777)),
+    path_filestat_get: wrap((fd, fl, p, n, out) => putStat(out, o.fs.stat(join(dirPath(fd), str(p, n)), !!(fl & 1)))),
+    path_filestat_set_times: wrap((fd, fl, p, n, a, m, fst) => { const [at, mt] = times(fst, a, m); o.fs.utimes(join(dirPath(fd), str(p, n)), !!(fl & 1), at, mt); }),
+    path_link: wrap((ofd, _fl, op, on, nfd, np, nn) => o.fs.link(join(dirPath(ofd), str(op, on)), join(dirPath(nfd), str(np, nn)))),
+    path_open: wrap((fd, lookup, p, n, oflags, rights, _inh, fdflags, out) => {
+      const path = join(dirPath(fd), str(p, n));
+      const follow = !!(lookup & 1);
+      const wantDir = !!(oflags & 2);
+      let st = null;
+      try { st = o.fs.stat(path, follow); } catch (e) { if (e?.code !== "ENOENT" || !(oflags & 1)) throw e; }
+      if (st && (oflags & 4) && (oflags & 1)) return E.EXIST;
+      if (st?.type === "dir" || (wantDir && st)) {
+        if (st.type !== "dir") return E.NOTDIR;
+        const nfd = nextFd++; fds.set(nfd, { kind: "dir", path }); dv().setUint32(out, nfd, true); return;
+      }
+      if (wantDir) return E.NOENT;
+      const write = (rights & 0x40n) !== 0n || (oflags & 9) !== 0; // fd_write right, creat/trunc
+      const h = o.fs.open(path, { read: true, write, create: !!(oflags & 1), excl: !!(oflags & 4), trunc: !!(oflags & 8), follow });
+      const nfd = nextFd++;
+      fds.set(nfd, { kind: "file", h, pos: 0, append: !!(fdflags & 1), path });
+      dv().setUint32(out, nfd, true);
+    }),
+    path_readlink: wrap((fd, p, n, buf, len, usedPtr) => { const t = enc.encode(o.fs.readlink(join(dirPath(fd), str(p, n)))); const k = Math.min(t.length, len); u8().set(t.subarray(0, k), buf); dv().setUint32(usedPtr, k, true); }),
+    path_remove_directory: wrap((fd, p, n) => o.fs.rmdir(join(dirPath(fd), str(p, n)))),
+    path_rename: wrap((ofd, op, on, nfd, np, nn) => o.fs.rename(join(dirPath(ofd), str(op, on)), join(dirPath(nfd), str(np, nn)))),
+    path_symlink: wrap((op, on, fd, np, nn) => o.fs.symlink(str(op, on), join(dirPath(fd), str(np, nn)))),
+    path_unlink_file: wrap((fd, p, n) => o.fs.unlink(join(dirPath(fd), str(p, n)))),
+    poll_oneoff: wrap((inp, outp, nsubs, neventsPtr) => {
+      const d = dv();
+      const subs = [];
+      let minTimeout = null;
+      for (let i = 0; i < nsubs; i++) {
+        const s = inp + i * 48, ud = d.getBigUint64(s, true), tag = d.getUint8(s + 8);
+        if (tag === 0) {
+          let t = d.getBigUint64(s + 24, true);
+          if (d.getUint16(s + 40, true) & 1) t -= BigInt(Math.round(performance.now() * 1e6));
+          if (t < 0n) t = 0n;
+          subs.push({ ud, tag, t });
+          if (minTimeout === null || t < minTimeout) minTimeout = t;
+        } else subs.push({ ud, tag, fd: d.getUint32(s + 16, true) });
+      }
+      // Only stdin can be "not ready": files and output are always ready.
+      const ready = (x) => x.tag !== 0 && !(x.tag === 1 && x.fd === 0 && get(0)?.kind === "stdio" && o.stdio.wait && !o.stdio.wait(0));
+      let fired = subs.filter(ready);
+      if (fired.length === 0) {
+        const waitsStdin = subs.some((x) => x.tag === 1 && x.fd === 0);
+        const ms = minTimeout === null ? Infinity : Number(minTimeout) / 1e6;
+        if (waitsStdin && o.stdio.wait) o.stdio.wait(ms);
+        else if (minTimeout !== null) sleep(minTimeout);
+        fired = subs.filter(ready);
+        if (fired.length === 0) fired = subs.filter((x) => x.tag === 0 && x.t === minTimeout);
+      }
+      let events = 0;
+      for (const x of fired) {
+        const e = outp + events++ * 32;
+        d.setBigUint64(e, x.ud, true); d.setUint16(e + 8, 0, true); d.setUint8(e + 10, x.tag);
+        d.setBigUint64(e + 16, x.tag === 0 ? 0n : BigInt(x.fd === 0 && o.stdio.available ? o.stdio.available() : 1), true);
+        d.setUint16(e + 24, x.tag === 1 && x.fd === 0 && o.stdio.closed?.() ? 1 : 0, true);
+      }
+      d.setUint32(neventsPtr, events, true);
+    }),
+    proc_exit: (code) => { throw new WasiExit(code); },
+    proc_raise: () => E.NOSYS,
+    // Through a private buffer: getRandomValues rejects views of shared memory (wasi-threads).
+    random_get: (p, n) => { for (let i = 0; i < n; i += 65536) { const b = new Uint8Array(Math.min(n - i, 65536)); webCrypto.getRandomValues(b); u8().set(b, p + i); } },
+    sched_yield: () => {},
+    sock_accept: () => E.NOSYS, sock_recv: () => E.NOSYS, sock_send: () => E.NOSYS, sock_shutdown: () => E.NOSYS,
+  };
+
+  if (o.profile) {
+    for (const [k, fn] of Object.entries(imp)) {
+      imp[k] = (...a) => { const t = performance.now(); try { return fn(...a); } finally { const p = (o.profile[k] ??= { calls: 0, ms: 0 }); p.calls++; p.ms += performance.now() - t; } };
+    }
+  }
+  return {
+    imports: { wasi_snapshot_preview1: imp },
+    /** Runs _start; returns the exit code. */
+    // For a module that imports its memory (wasi-threads, emnapi): node:wasi's initialize() sets it.
+    setMemory(memory) { mem = memory; },
+    start(instance) {
+      mem = instance.exports.memory;
+      try { instance.exports._start(); return 0; } catch (e) { if (e instanceof WasiExit) return e.code; throw e; }
+      finally { for (const f of fds.values()) if (f.kind === "file") try { o.fs.close(f.h); } catch {} }
+    },
+  };
+}

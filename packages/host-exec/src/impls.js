@@ -96,11 +96,8 @@ export const impls = {
       cpuUsage: (a) => { a[0] = 0; a[1] = 0; },
       _getActiveRequests: () => [], _getActiveHandles: () => [], getActiveResourcesInfo: () => [],
       _kill: () => 0,
-      // Native addons (design §10): the napi-wasm substitutes come with the WASI runner (step 4); until then
-      // every .node is unsupported.
+      // Native addons (design §10): impl-napi.js wraps this with the napi-wasm substitutes.
       dlopen: (module, filename) => { throw ctx.unsupported("native addon " + filename); },
     };
   },
-  // node:wasi needs the WASI runner (step 4).
-  wasi: (ctx) => { throw ctx.unsupported("node:wasi"); },
 };

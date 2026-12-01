@@ -3,6 +3,9 @@
 // Layout: Uint32 [0] bytes written, [1] bytes read (both wrap at 2^32), [2] closed; the data after 16 bytes.
 // The data capacity is a power of two, so a position is (count & (capacity - 1)) across the wrap.
 const HDR = 16;
+// The realm's timer, taken when the module loads (in a host node Worker, before node replaces the global).
+const realmSetTimeout = globalThis.setTimeout;
+const sleep = (ms) => new Promise((r) => realmSetTimeout(r, ms));
 
 const view = (sab) => {
   const i = new Int32Array(sab, 0, 4), d = new Uint8Array(sab, HDR), cap = d.length;
@@ -54,8 +57,9 @@ export class PipeWriter {
     while (o < data.length) {
       const r = Atomics.load(this.i, 1), w = Atomics.load(this.i, 0) >>> 0, free = this.cap - used(this.i);
       if (free === 0) {
+        // Raced by a short sleep: WebKit sometimes never settles a waitAsync, notified or timed out.
         const x = Atomics.waitAsync(this.i, 1, r, 50);
-        if (x.async) await x.value;
+        if (x.async) await Promise.race([x.value, sleep(20)]);
         continue;
       }
       const k = Math.min(free, data.length - o);

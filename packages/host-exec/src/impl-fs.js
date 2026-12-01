@@ -154,7 +154,18 @@ Object.assign(impls, {
       open: (path, flags, mode, req) => batched(req, "open", path, undefined, () => (vfs.begin ? vfs.begin("open", abs(path), flags, mode) : () => vfs.open(abs(path), flags, mode))),
       openFileHandle: (path, flags, mode, req) => call(req, "open", path, undefined, () => new FileHandle(vfs.open(abs(path), flags, mode))),
       close: (fd, req) => batched(req, "close", undefined, undefined, () => (vfs.begin ? vfs.begin("close", fd) : () => vfs.close(fd))),
-      read: (fd, buffer, offset, length, position, req) => call(req, "read", undefined, undefined, () => vfs.read(fd, buffer, offset, length, position === null || position < 0 ? -1 : Number(position))),
+      read: (fd, buffer, offset, length, position, req) => {
+        const op = () => vfs.read(fd, buffer, offset, length, position === null || position < 0 ? -1 : Number(position));
+        // An asynchronous read of an empty stdin pipe waits without blocking the thread, as libuv's thread pool
+        // read does: the process keeps running meanwhile (esbuild-wasm's Go runtime answers on stdout while its
+        // stdin read is pending).
+        if (fd === 0 && req !== undefined && ctx.host.stdinBlocked?.()) {
+          ctx.loop.ref();
+          const later = new Promise((resolve) => ctx.host.whenStdin(() => { ctx.loop.refs--; resolve(call(req, "read", undefined, undefined, op)); }));
+          return req === kUsePromises ? later : undefined;
+        }
+        return call(req, "read", undefined, undefined, op);
+      },
       readBuffers: (fd, buffers, position, req) => call(req, "read", undefined, undefined, () => { let n = 0; for (const bf of buffers) { const k = vfs.read(fd, bf, 0, bf.byteLength, position < 0 || position == null ? -1 : position + n); n += k; if (k < bf.byteLength) break; } return n; }),
       // An asynchronous write does not wait for the server (P9Vfs.writeBehind; errors at close/fsync).
       writeBuffer: (fd, buffer, offset, length, position, req) => call(req, "write", undefined, undefined, () => (req && vfs.writeBehind ? vfs.writeBehind : vfs.write).call(vfs, fd, buffer, offset, length, position === null || position < 0 ? -1 : Number(position))),

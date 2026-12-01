@@ -1,0 +1,97 @@
+// Host substitutes for native code: the same version's wasm build of a package, fetched
+// from the npm registry like the package itself (dist.integrity checked) into the workspace's cache, so a host
+// process loads or runs it instead of the x86-64 Linux binary:
+//   EXEC  executables a child process would run (spawn-route.js): esbuild's binary -> esbuild-wasm's bin/esbuild,
+//         a node script with the same CLI and service protocol, run as a host node child
+//   NAPI  .node addons process.dlopen would load (impl-napi.js): napi-rs / wasm-bindgen builds of the same version
+// The user's node_modules and lockfile stay untouched (regular node still loads the native binary). Nothing here
+// is known to the SDK: the table ships with host-exec.
+
+/** Where the substitutes are unpacked, one directory per <name>@<version> (a 9P share host processes and the guest see). */
+export const CACHE = "/workspace/.webpod/cache/npm-wasm";
+
+// The executable's version comes from the package that ships it (esbuild/bin/esbuild is a hard link to the
+// platform package's binary after esbuild's postinstall, so both carry the version).
+export const EXEC = [
+  { test: /(?:^|\/)(?:@esbuild\/linux-x64|esbuild)\/bin\/esbuild$/, pkg: (p) => p.replace(/\/bin\/esbuild$/, "/package.json"), use: "esbuild-wasm", bin: "bin/esbuild" },
+];
+
+// [addon path, wasm package, entry inside it, loader]: the addon's own package.json gives the version.
+export const NAPI = [
+  // rollup 4: @rollup/wasm-node's native.js has the binding's exports (parse, parseAsync, xxhash*).
+  [/\/@rollup\/rollup-[^/]+\/rollup\.[^/]+\.node$/, "@rollup/wasm-node", "dist/native.js"],
+  // lightningcss: lightningcss-wasm's node entry instantiates synchronously; its exports are the wrapped API
+  // (transform, bundle, ...), which lightningcss/node/index.js wraps once more (a no-op the second time).
+  [/\/lightningcss-[^/]+\/lightningcss\.[^/]+\.node$/, "lightningcss-wasm", "wasm-node.cjs", "lightningcss"],
+  // rolldown (napi-rs, wasm32-wasip1-threads): its generated node loader, with node:wasi ours and the wasi threads
+  // as Web Workers running the package's browser thread script.
+  [/\/@rolldown\/binding-[^/]+\/rolldown-binding\.[^/]+\.node$/, "@rolldown/binding-wasm32-wasi", "rolldown-binding.wasi.cjs", "napi-rs"],
+];
+
+/**
+ * The executable substitute for `path` (its realpath `real`): null when the table has none, else the package to
+ * run ({ pkg, version, bin }) or why not ({ reason }).
+ */
+export function execSubstitute(path, real, fs) {
+  for (const t of EXEC) {
+    const hit = t.test.test(path) ? path : t.test.test(real) ? real : null;
+    if (!hit) continue;
+    let version;
+    try { version = JSON.parse(fs.text(t.pkg(hit)) ?? "null")?.version; } catch {}
+    return version ? { pkg: t.use, version, bin: t.bin } : { reason: "no version for " + hit };
+  }
+  return null;
+}
+
+// Fetches <pkg>@<version> into <cache>/<pkg>@<version>: node -e FETCH <pkg> <version> <cache> <registry>. Runs as a
+// host node child (its sockets go through the net Worker, the guest's egress rules); exits 0 when the directory is
+// there, else 1 with the reason on stderr. Unpacked into a temporary directory first, renamed at the end: a
+// process that finds the directory finds all of it.
+function fetchPackage() {
+  const [pkg, version, cache, registry] = process.argv.slice(1);
+  const https = require("https"), http = require("http"), crypto = require("crypto"), zlib = require("zlib"), fs = require("fs"), path = require("path");
+  const get = (url, n = 0) => new Promise((resolve, reject) => {
+    (url.startsWith("https:") ? https : http).get(url, { headers: { accept: "application/json, application/octet-stream" } }, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && n < 5) { res.resume(); return resolve(get(new URL(res.headers.location, url).href, n + 1)); }
+      if (res.statusCode !== 200) { res.resume(); return reject(new Error(url + ": HTTP " + res.statusCode)); }
+      const parts = [];
+      res.on("data", (d) => parts.push(d)).on("end", () => resolve(Buffer.concat(parts))).on("error", reject);
+    }).on("error", reject);
+  });
+  const octal = (b, o, n) => parseInt(b.toString("latin1", o, o + n).replace(/\0.*$/, "").trim() || "0", 8);
+  const str = (b, o, n) => b.toString("utf8", o, o + n).replace(/\0.*$/, "");
+  (async () => {
+    const dir = path.join(cache, pkg + "@" + version);
+    if (fs.existsSync(path.join(dir, "package.json"))) return;
+    const meta = JSON.parse(await get(registry.replace(/\/$/, "") + "/" + pkg.replace("/", "%2f") + "/" + version));
+    const { tarball, integrity } = meta.dist ?? {};
+    if (!tarball || !/^sha512-/.test(integrity ?? "")) throw new Error(pkg + "@" + version + ": no tarball or sha512 integrity in the registry metadata");
+    const tgz = await get(tarball);
+    if ("sha512-" + crypto.createHash("sha512").update(tgz).digest("base64") !== integrity) throw new Error(tarball + ": integrity mismatch");
+    const tar = zlib.gunzipSync(tgz);
+    const tmp = dir + ".tmp-" + process.pid;
+    fs.rmSync(tmp, { recursive: true, force: true });
+    let longName = null;
+    for (let o = 0; o + 512 <= tar.length;) {
+      const h = tar.subarray(o, o + 512);
+      if (h.every((x) => x === 0)) break;
+      const size = octal(h, 124, 12), type = String.fromCharCode(h[156] || 48);
+      let name = longName ?? ((h.toString("latin1", 257, 262) === "ustar" && str(h, 345, 155) ? str(h, 345, 155) + "/" : "") + str(h, 0, 100));
+      const body = tar.subarray(o + 512, o + 512 + size);
+      o += 512 + Math.ceil(size / 512) * 512;
+      if (type === "L") { longName = str(body, 0, body.length); continue; }
+      if (type === "x") { const m = /\d+ path=([^\n]*)\n/.exec(body.toString("utf8")); longName = m ? m[1] : null; continue; }
+      longName = null;
+      if (type !== "0" && type !== "5") continue; // links, devices: npm packages have none that matter
+      const rel = name.replace(/^[^/]+\//, "");
+      if (!rel || rel.split("/").includes("..")) continue;
+      const to = path.join(tmp, rel);
+      if (type === "5") { fs.mkdirSync(to, { recursive: true }); continue; }
+      fs.mkdirSync(path.dirname(to), { recursive: true });
+      fs.writeFileSync(to, body, { mode: (octal(h, 100, 8) & 0o111) ? 0o755 : 0o644 });
+    }
+    if (!fs.existsSync(path.join(tmp, "package.json"))) throw new Error(tarball + ": no package.json in the tarball");
+    try { fs.renameSync(tmp, dir); } catch (e) { fs.rmSync(tmp, { recursive: true, force: true }); if (!fs.existsSync(path.join(dir, "package.json"))) throw e; }
+  })().catch((e) => { process.stderr.write("webpod: " + (e && e.message || e) + "\n"); process.exitCode = 1; });
+}
+export const FETCH = "(" + fetchPackage.toString() + ")()";
