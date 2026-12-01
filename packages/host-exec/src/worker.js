@@ -28,6 +28,18 @@ let onRejection = null;
 self.addEventListener("unhandledrejection", (e) => { if (onRejection) { e.preventDefault(); onRejection(0, e.promise, e.reason); } });
 self.addEventListener("rejectionhandled", (e) => onRejection?.(1, e.promise));
 const EXEC_PATH = "/usr/local/bin/node";
+// The controller's indexed node-lib.json (the SDK's indexSources: "WPNL", u32 count, u32 offset and length of each
+// module's id and source, the UTF-8 bytes): each source is decoded when node compiles it, so a Worker holds only the
+// modules it uses (a JSON.parse of node-lib.json keeps all 8 MB in every Worker).
+const isIndexed = (sab) => sab.byteLength >= 8 && td.decode(new Uint8Array(sab, 0, 4).slice()) === "WPNL";
+function indexedSources(sab) {
+  const u8 = new Uint8Array(sab), dv = new DataView(sab), out = {};
+  const part = (i) => u8.slice(dv.getUint32(8 + i * 8, true), dv.getUint32(8 + i * 8, true) + dv.getUint32(12 + i * 8, true));
+  for (let i = 0, n = dv.getUint32(4, true); i < n; i++) {
+    Object.defineProperty(out, td.decode(part(2 * i)), { enumerable: true, configurable: true, get: () => td.decode(part(2 * i + 1)) });
+  }
+  return out;
+}
 // Signals whose default action is to do nothing: SIGCHLD, SIGCONT, SIGURG, SIGWINCH.
 const DEFAULT_IGNORED = new Set([17, 18, 23, 28]);
 
@@ -95,7 +107,7 @@ async function boot(m) {
   // Node's lib: the controller's shared copy of node-lib.json (one fetch for the page), else our own fetch.
   // A shared view cannot be decoded: copied first.
   const libSources = m.sources
-    ? Promise.resolve().then(() => JSON.parse(td.decode(new Uint8Array(m.sources).slice())))
+    ? Promise.resolve().then(() => (isIndexed(m.sources) ? indexedSources(m.sources) : JSON.parse(td.decode(new Uint8Array(m.sources).slice()))))
     : fetch(new URL("./node-lib.json", self.location.href)).then((r) => {
       if (!r.ok) throw new Error("node-lib.json: HTTP " + r.status);
       return r.json();

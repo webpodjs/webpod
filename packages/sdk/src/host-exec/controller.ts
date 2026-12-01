@@ -629,7 +629,10 @@ export class HostExecController implements HostExecSide {
     return this.#tree;
   }
 
-  /** node-lib.json once for every Worker of the page; when the default one fails, each Worker fetches its own. */
+  /**
+   * node-lib.json once for every Worker of the page (indexed: indexSources); when the default one fails, each Worker
+   * fetches its own.
+   */
   #loadSources(): Promise<SharedArrayBuffer | undefined> {
     const s = this.#o.sources;
     if (s === false) return Promise.resolve(undefined);
@@ -642,7 +645,7 @@ export class HostExecController implements HostExecSide {
     // Every pod of the page shares one copy.
     let p = SOURCES.get(url);
     if (!p) {
-      p = fetchShared(url, "sources");
+      p = fetchShared(url, "sources").then(indexSources);
       SOURCES.set(url, p);
       p.catch(() => SOURCES.delete(url));
     }
@@ -1024,6 +1027,29 @@ const pow2 = (n: number) => 2 ** Math.ceil(Math.log2(n));
 const SOURCES = new Map<string, Promise<SharedArrayBuffer>>();
 
 /** One copy of a resource that every process reads. */
+/**
+ * node-lib.json in the form the Workers read without parsing it whole (each keeps only the modules it compiles):
+ * "WPNL", a u32 count, a u32 offset and length for each module's id and then its source (UTF-8), then the bytes.
+ */
+export function indexSources(json: SharedArrayBuffer): SharedArrayBuffer {
+  const lib = JSON.parse(new TextDecoder().decode(new Uint8Array(json).slice())) as Record<string, string>;
+  const parts = Object.entries(lib).flatMap(([id, src]) => [te.encode(id), te.encode(src)]);
+  const head = 8 + parts.length * 8;
+  const sab = new SharedArrayBuffer(head + parts.reduce((t, p) => t + p.length, 0));
+  const u8 = new Uint8Array(sab);
+  const dv = new DataView(sab);
+  u8.set(te.encode("WPNL"));
+  dv.setUint32(4, parts.length / 2, true);
+  let at = head;
+  parts.forEach((p, i) => {
+    dv.setUint32(8 + i * 8, at, true);
+    dv.setUint32(12 + i * 8, p.length, true);
+    u8.set(p, at);
+    at += p.length;
+  });
+  return sab;
+}
+
 async function fetchShared(url: string, what: string): Promise<SharedArrayBuffer> {
   const r = await fetch(url);
   if (!r.ok) throw new WebPodError("ENGINE_UNAVAILABLE", `host-exec ${what} ${url}: HTTP ${r.status}`);
