@@ -735,6 +735,8 @@ export const cases = [
   },
 
   // ---- what host mode does not support says so (host only: native node loads the addon or fails otherwise) ----
+  // node:wasi's stdout and stderr are the process's (fd 1 went to the WASI's stdin fd: TS 7's diagnostics were lost)
+  { name: "wasi-stdio", args: ["-e", "process.emitWarning = () => {}; const { WASI } = require('wasi'); const wasi = new WASI({ version: 'preview1' }); const m = new WebAssembly.Module(Buffer.from('AGFzbQEAAAABDAJgBH9/f38Bf2AAAAIjARZ3YXNpX3NuYXBzaG90X3ByZXZpZXcxCGZkX3dyaXRlAAADAgEBBQMBAAEHEwIGbWVtb3J5AgAGX3N0YXJ0AAEKLwEtAEEAQRA2AgBBBEEENgIAQQFBAEEBQQgQABpBAEEYNgIAQQJBAEEBQQgQABoLCxMCAEEQCwRvdXQKAEEYCwRlcnIK', 'base64')); wasi.start(new WebAssembly.Instance(m, wasi.getImportObject()))"], stdout: "out\n", stderr: /^err\n$/ },
   { name: "unsupported-addon", hostOnly: true, files: { "x.node": "not an addon" }, args: ["-e", "try { require('./x.node') } catch (e) { console.log(e.code) }"], stdout: "ERR_WEBPOD_HOST_UNSUPPORTED\n" },
 
   // ---- process.kill: the process's own signals (npm run re-raises its script's SIGINT that way), other pids ----
