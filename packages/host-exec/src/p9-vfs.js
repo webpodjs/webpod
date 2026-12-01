@@ -87,6 +87,9 @@ export class P9Vfs {
     // Directories this client made, with every name made in them since: while nobody else changed the tree
     // (gen), any other name is not there. Extracting a tarball into new directories then looks up nothing.
     this.listed = new Map();
+    // Directories a batch's mkdir is making (key -> { names made in them meanwhile, calls in flight }): the call that
+    // made one may finish after others of the batch made things in it (a one-phase mkdir a call fell back to).
+    this.making = new Map();
     this.cstats = { statHits: 0, statMisses: 0, dirHits: 0, flushes: 0 };
     const r = this.rpc(new Enc(T.VERSION).u32(msize).str("9P2000.L").done());
     this.msize = r.u32();
@@ -212,16 +215,30 @@ export class P9Vfs {
 
   // ---- caches ----
   fresh() { const g = Atomics.load(this.gen, 0); if (g !== this.seenGen) { this.seenGen = g; this.flush(); } }
-  flush() { this.cstats.flushes++; this.stats.clear(); this.listed.clear(); for (const d of this.dirs.values()) this.clunk(d.fid); this.dirs.clear(); this.mut = (this.mut ?? 0) + 1; }
-  /** A directory made here (key: its names from the mount's root, no symlink): empty but for what is made in it next. */
-  madeDir(key) { this.listed.set(key, new Set()); this.named(key); }
+  flush() { this.cstats.flushes++; this.stats.clear(); this.listed.clear(); for (const m of this.making.values()) m.names.clear(); for (const d of this.dirs.values()) this.clunk(d.fid); this.dirs.clear(); this.mut = (this.mut ?? 0) + 1; }
+  /**
+   * A directory made here (key: its names from the mount's root, no symlink): empty but for what is made in it next,
+   * and for what the batch made in it while the call that made it was in flight (making).
+   */
+  madeDir(key) { this.listed.set(key, new Set(this.making.get(key)?.names)); this.named(key); }
+  /** A batch's mkdir of `key` begins (makingDone when it finishes): the names made in it meanwhile are kept. */
+  makingDir(key) { const m = this.making.get(key); if (m) m.n++; else this.making.set(key, { names: new Set(), n: 1 }); }
+  makingDone(key) { const m = this.making.get(key); if (m && !--m.n) this.making.delete(key); }
   /** `key` now names something (made, linked, renamed to): its directory's listing has it. */
-  named(key) { const i = key.lastIndexOf("/"); this.listed.get(i < 0 ? "" : key.slice(0, i))?.add(key.slice(i + 1)); }
+  named(key) {
+    const i = key.lastIndexOf("/"), dir = i < 0 ? "" : key.slice(0, i), name = key.slice(i + 1);
+    this.listed.get(dir)?.add(name);
+    this.making.get(dir)?.names.add(name);
+  }
   /** `key` names nothing any more; tree: nor anything below it (a directory removed or moved). */
   unnamed(key, tree = false) {
-    const i = key.lastIndexOf("/");
-    this.listed.get(i < 0 ? "" : key.slice(0, i))?.delete(key.slice(i + 1));
-    if (tree) for (const k of [...this.listed.keys()]) if (k === key || k.startsWith(key + "/")) this.listed.delete(k);
+    const i = key.lastIndexOf("/"), dir = i < 0 ? "" : key.slice(0, i), name = key.slice(i + 1);
+    this.listed.get(dir)?.delete(name);
+    this.making.get(dir)?.names.delete(name);
+    if (tree) {
+      for (const k of [...this.listed.keys()]) if (k === key || k.startsWith(key + "/")) this.listed.delete(k);
+      for (const [k, m] of this.making) if (k === key || k.startsWith(key + "/")) m.names.clear();
+    }
   }
   /**
    * Not there, for sure: its directory was made here and nothing made it since (call after fresh()). A batch's call
@@ -702,6 +719,7 @@ export class P9Vfs {
       const key = names.slice(0, base + i + 1).join("/"), fid = this.fid(), lv = { key, fid, made: null, walk: null };
       this.touched(this.prefix + "/" + key);
       this.named(key);
+      this.makingDir(key);
       this.post(new Enc(T.MKDIR).u32(dfid).str(rest[i]).u32(mode & ~umask & 0o7777).u32(gid).done(), (r) => { lv.made = r; });
       this.post(new Enc(T.WALK).u32(dfid).u32(fid).u16(1).str(rest[i]).done(), (r) => { lv.walk = r; });
       levels.push(lv);
@@ -716,13 +734,13 @@ export class P9Vfs {
         if (!walked) { this.freeFids.push(lv.fid); stop = i; return; }
         const d = new Dec(lv.walk); d.u16(); const qid = d.qid();
         if (!(qid.type & QTDIR)) { this.clunk(lv.fid); stop = i; return; }
-        if (!this.lerror(lv.made)) { first ??= this.prefix + "/" + lv.key; this.madeDir(lv.key); }
+        // Its listing only while nobody else changed the tree since the call began.
+        if (!this.lerror(lv.made)) { first ??= this.prefix + "/" + lv.key; if (fresh) this.madeDir(lv.key); }
         if (fresh && !this.dirs.has(lv.key)) this.cacheDir(lv.key, lv.fid, qid); else this.clunk(lv.fid);
       });
-      if (stop < 0) { this.cstats.pipelined = (this.cstats.pipelined ?? 0) + 1; return first; }
+      if (stop < 0) { for (const lv of levels) this.makingDone(lv.key); this.cstats.pipelined = (this.cstats.pipelined ?? 0) + 1; return first; }
       this.cstats.pipeFallback = (this.cstats.pipeFallback ?? 0) + 1;
-      const rest2 = slow(path);
-      return first ?? rest2;
+      try { const rest2 = slow(path); return first ?? rest2; } finally { for (const lv of levels) this.makingDone(lv.key); }
     };
   }
   /**
@@ -753,6 +771,7 @@ export class P9Vfs {
     }
     this.touched(path);
     this.named(key);
+    this.makingDir(key);
     const { gid, umask } = this.creds(), nfid = this.fid(), g = this.seenGen;
     this.post(new Enc(T.MKDIR).u32(dfid).str(name).u32(mode & ~umask & 0o7777).u32(gid).done(), (r) => { made = r; });
     this.post(new Enc(T.WALK).u32(dfid).u32(nfid).u16(1).str(name).done(), (r) => { walk = r; });
@@ -763,10 +782,11 @@ export class P9Vfs {
         // Not at the parent: nothing was made. As the one-phase call, with its errors.
         if (walked) this.clunk(nfid); else this.freeFids.push(nfid);
         this.cstats.pipeFallback = (this.cstats.pipeFallback ?? 0) + 1;
-        return this.mkdir(path, mode);
+        try { return this.mkdir(path, mode); } finally { this.makingDone(key); }
       }
       const e = this.lerror(made);
-      if (!e) this.madeDir(key);
+      if (!e && fresh) this.madeDir(key);
+      this.makingDone(key);
       let qid = null;
       if (walked) { const d = new Dec(walk); d.u16(); qid = d.qid(); }
       // Made, or there already (EEXIST): a directory is cached either way (what comes next goes into it).
