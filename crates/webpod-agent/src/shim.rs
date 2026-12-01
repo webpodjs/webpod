@@ -47,6 +47,9 @@ const WITH_VALUE: &[&str] = &[
     "--dns-result-order",
     "--experimental-default-type",
     "--redirect-warnings",
+    // node.cc's.env files: boot.js reads them.
+    "--env-file",
+    "--env-file-if-exists",
 ];
 const FLAGS: &[&str] = &[
     "--enable-source-maps",
@@ -424,6 +427,18 @@ mod tests {
             ),
             host(Some("app.js"))
         );
+        assert_eq!(
+            plan(
+                &s(&["--env-file=.env", "--env-file-if-exists", "x.env", "a.js"]),
+                None,
+                false
+            ),
+            host(Some("a.js"))
+        );
+        assert!(matches!(
+            plan(&s(&["--watch", "a.js"]), None, false),
+            Plan::Guest(_)
+        ));
         assert!(matches!(plan(&s(&[]), None, true), Plan::Guest(_)));
         assert!(matches!(plan(&s(&["-"]), None, false), Plan::Guest(_)));
         assert!(matches!(plan(&s(&["-i"]), None, false), Plan::Guest(_)));

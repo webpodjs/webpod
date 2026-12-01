@@ -384,6 +384,12 @@ test("routeTopLevel", () => {
   assert.equal(routeTopLevel({ command: "/usr/bin/node", args: [] }, ctx), null);
   assert.equal(routeTopLevel({ command: "node", args: [], cwd: "/workspacex" }, ctx).runner, "guest");
   assert.equal(routeTopLevel({ command: "node", args: ["--cpu-prof", "a.js"] }, ctx).runner, "guest");
+  // The shim's allowlist (M4): an option host mode does not run with goes to the guest, not ignored on the host.
+  for (const args of [["--watch", "a.js"], ["--test"], ["--loader", "ts-node/esm", "a.js"], ["--max-old-space-size", "4096", "a.js"], ["-i"]]) assert.equal(routeTopLevel({ command: "node", args }, ctx).reason, `node option ${args[0]}`);
+  for (const args of [["--env-file=.env", "a.js"], ["--env-file", ".env", "-r", "x", "--max-old-space-size=4096", "a.js", "--watch"], ["--no-warnings", "--import", "tsx", "-e", "1"]]) assert.equal(routeTopLevel({ command: "node", args }, ctx).runner, "host", args.join(" "));
+  assert.equal(routeTopLevel({ command: "node", args: ["a.js"], env: { NODE_OPTIONS: "--max-old-space-size=4096 --inspect" } }, ctx).reason, "node option --inspect (NODE_OPTIONS)");
+  assert.equal(routeTopLevel({ command: "npm", args: ["test"], env: { NODE_OPTIONS: "--watch" } }, ctx).reason, "node option --watch (NODE_OPTIONS)");
+  assert.equal(routeTopLevel({ command: "node", args: ["a.js"], env: { NODE_OPTIONS: "-r ./x --enable-source-maps" } }, ctx).runner, "host");
 });
 
 test("the pool boots a Worker ahead; each process takes one and the pool refills", async () => {

@@ -1,7 +1,35 @@
 import type { BackendSpawnRequest } from "../types.js";
 
-/** node options the host cannot honour (design §11.1): such a process runs in the guest. */
-const GUEST_OPTIONS = /^--(?:inspect|debug|prof|cpu-prof|heap-prof|build-snapshot|experimental-sea-config|perf-|jitless|interpreted-frames-native-stack)/;
+/**
+ * The node options host mode runs with: the shim's allowlist (crates/webpod-agent/src/shim.rs plan()), as
+ * host-exec's spawn-route.js has it for a host process's children. Any other option (--watch, --test, --loader,
+ * --inspect, ...) runs the process in the guest instead of being ignored on the host. With a value (`--opt v` or
+ * `--opt=v`), without, or `--opt=v` only.
+ */
+const WITH_VALUE = new Set(["-e", "--eval", "-p", "--print", "-r", "--require", "--import", "--input-type", "-C", "--conditions", "--title", "--disable-warning", "--unhandled-rejections", "--dns-result-order", "--experimental-default-type", "--redirect-warnings", "--env-file", "--env-file-if-exists"]);
+const FLAGS = new Set(["--enable-source-maps", "--no-warnings", "--trace-warnings", "--no-deprecation", "--trace-deprecation", "--throw-deprecation", "--pending-deprecation", "--trace-uncaught", "--preserve-symlinks", "--preserve-symlinks-main", "--experimental-vm-modules", "--experimental-require-module", "--no-experimental-require-module", "--experimental-detect-module", "--no-experimental-detect-module", "--experimental-import-meta-resolve", "--no-maglev", "--no-sparkplug"]);
+const WITH_EQUALS = new Set(["--invocation-count-for-turbofan", "--invocation-count-for-osr", "--max-old-space-size", "--max-semi-space-size", "--stack-size"]);
+
+/** The option of argv (node's own, before the script) or NODE_OPTIONS that sends node to the guest, as the reason. */
+function guestNodeOption(args: string[], nodeOptions: string | undefined): string | null {
+  const check = (opts: string[], inEnv: boolean): string | null => {
+    for (let i = 0; i < opts.length; i++) {
+      const a = opts[i];
+      if (a === "--" || !a.startsWith("-") || a === "-") return null;
+      const eq = a.indexOf("=");
+      let name = eq > 0 ? a.slice(0, eq) : a;
+      if (name === "-pe") name = "-e";
+      if (WITH_VALUE.has(name)) {
+        if (eq < 0) i++;
+        continue;
+      }
+      if (eq < 0 ? FLAGS.has(name) : WITH_EQUALS.has(name)) continue;
+      return `node option ${name}${inEnv ? " (NODE_OPTIONS)" : ""}`;
+    }
+    return null;
+  };
+  return (nodeOptions ? check(nodeOptions.split(/\s+/).filter(Boolean), true) : null) ?? check(args, false);
+}
 
 export type TopRoute = { runner: "host"; argv: string[]; cwd: string } | { runner: "guest"; reason: string };
 
@@ -31,13 +59,8 @@ export function routeTopLevel(req: BackendSpawnRequest, ctx: RouteContext): TopR
   if (req.user !== undefined) return guest("user");
   const cwd = req.cwd ?? ctx.workspace;
   if (!cwd.startsWith("/") || ![ctx.workspace, ...(ctx.shares ?? [])].some((d) => inside(cwd, d))) return guest(`cwd outside ${ctx.workspace}`);
-  // node's own options come before the script (or -e / -p); npm's argv has none of node's.
-  if (name === "node") {
-    for (const a of req.args) {
-      if (!a.startsWith("-")) break;
-      if (GUEST_OPTIONS.test(a)) return guest(`node option ${a.split("=")[0]}`);
-      if (a === "-e" || a === "-p" || a === "--eval" || a === "--print" || a === "-r" || a === "--require" || a === "--") break;
-    }
-  }
+  // node's own options come before the script (or -e / -p); npm's argv has none of node's, NODE_OPTIONS may.
+  const option = guestNodeOption(name === "node" ? req.args : [], req.env?.NODE_OPTIONS);
+  if (option) return guest(option);
   return { runner: "host", argv: [ctx.execPath, ...prefix, ...req.args], cwd };
 }

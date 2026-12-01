@@ -656,6 +656,17 @@ async function boot(m) {
     drainAll();
     sink({ type: "fallback", reason, rerun: !host.effects });
   };
+  // A binding stub reached (I1, src/bindings.js) before any side effect: the process falls back now, whatever catches the
+  // error it would throw, and this Worker's JS stops here (the owner reruns it in the guest and ends this Worker). Not
+  // in a worker thread (the process cannot rerun without it) nor with an IPC channel (a forked child cannot rerun in the
+  // guest): those throw, as after a side effect. WEBPOD_NODE_TRACE prints which stub, as the shim prints why.
+  host.forceFallback = (what) => {
+    if (host.effects || host.thread || host.ipc) return;
+    host.trace("forced-fallback", what);
+    if (host.env.WEBPOD_NODE_TRACE) sink({ type: "out", fd: 2, data: te.encode("webpod: node runs in the guest: " + what + " is not supported in host mode\n") });
+    host.fallback(what + " is not supported in host mode");
+    for (const stop = new Int32Array(new SharedArrayBuffer(4)); ; ) Atomics.wait(stop, 0, 0);
+  };
   // Signals with a handler (signal_wrap): the owner delivers those, and takes the default action for the others.
   host.onSignals = (signals) => sink({ type: "signals", signals });
   // process.kill: another process's pid goes to the controller (its table has the children, host and guest); the
