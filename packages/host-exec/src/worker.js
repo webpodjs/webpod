@@ -326,6 +326,7 @@ async function boot(m) {
 
   host.exit = (code) => {
     drainAll(); // posted writes and clunks answered before the process is gone
+    host.net?.bye(); // its sockets' last data reaches the net Worker before it closes them
     sink({ type: "exit", code, signal: null });
   };
 

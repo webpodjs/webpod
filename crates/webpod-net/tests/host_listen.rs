@@ -193,6 +193,65 @@ fn guest_connections_to_the_gateway_reach_the_host_listener() {
     assert_eq!(h.stack.connection_count(), 0);
 }
 
+/// A server answers, ends and closes at once (node's http server with Connection: close): the page
+/// still reads the whole response, slowly, and the guest too.
+#[test]
+fn a_close_after_the_end_delivers_what_was_sent() {
+    let mut h = Harness::new(Router::default());
+    h.stack.host_listen(5173).unwrap();
+    let big: Vec<u8> = (0..3_000_000u32).map(|i| (i % 253) as u8).collect();
+    let id = h.stack.inbound_connect(5173);
+    let mut hev = Vec::new();
+    run_host(&mut h, &mut hev, |e| !accepted(e).is_empty());
+    let c = accepted(&hev)[0].0;
+    h.stack.host_send(c, &big);
+    h.stack.host_end(c);
+    h.stack.host_abort(c);
+    let mut got = Vec::new();
+    let mut iev = Vec::new();
+    for _ in 0..2000 {
+        iev.extend(h.stack.inbound_events());
+        got.extend(h.stack.inbound_read(id, 64 * 1024));
+        assert!(!iev.contains(&InboundEvent::Reset(id)));
+        if iev.contains(&InboundEvent::Closed(id)) {
+            break;
+        }
+        h.step();
+    }
+    assert!(got == big, "{} of {} bytes", got.len(), big.len());
+    // Nothing more for the process; the connection is gone (a late close is nothing).
+    h.stack.inbound_close(id);
+    h.run(2);
+    assert!(h.stack.host_events().iter().all(|e| !matches!(
+        e,
+        HostEvent::Data(..) | HostEvent::End(_) | HostEvent::Reset(..)
+    )));
+    assert_eq!(h.stack.stats().inbound, 0);
+    assert_eq!(h.stack.host_connection_count(), 0);
+
+    // The guest's side (spliced): the same.
+    let gw = NetConfig::default().gateway_ip;
+    let s = h.connect(gw, 5173);
+    let mut hev = Vec::new();
+    run_host(&mut h, &mut hev, |e| !accepted(e).is_empty());
+    let g = accepted(&hev)[0].0;
+    h.stack.host_send(g, &big);
+    h.stack.host_end(g);
+    h.stack.host_abort(g);
+    let mut back = Vec::new();
+    h.run_until(|h| {
+        back.extend(h.recv_all(s));
+        !h.tcp(s).may_recv()
+    });
+    assert!(back == big, "{} of {} bytes", back.len(), big.len());
+    // Without the end first, a close is a reset.
+    let s2 = h.connect(gw, 5173);
+    let mut hev = Vec::new();
+    run_host(&mut h, &mut hev, |e| !accepted(e).is_empty());
+    h.stack.host_abort(accepted(&hev)[0].0);
+    h.run_until(|h| h.tcp(s2).state() == tcp::State::Closed);
+}
+
 #[test]
 fn a_large_transfer_respects_the_window() {
     let mut h = Harness::new(Router::default());

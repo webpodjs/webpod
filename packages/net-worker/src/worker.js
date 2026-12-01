@@ -61,13 +61,18 @@ function hostUnlisten(id, port) {
 
 function openHostSocket({ id, port }) {
   closeHostSocket(id);
-  const hs = { port, conns: new Map() };
+  const hs = { port, conns: new Map(), bye: false, closing: null };
   hostSockets.set(id, hs);
   const reply = (m, transfer) => port.postMessage(m, transfer);
   port.onmessage = ({ data: m }) => {
     if (!pod) return;
     const conn = hs.conns.get(m.id);
     switch (m.type) {
+      // The process ended; all it sent came before this (its connections' last data, end and close).
+      case "bye":
+        hs.bye = true;
+        if (hs.closing) hs.closing();
+        break;
       case "lookup":
         reply({ type: "lookup", id: m.id, address: pod.host_lookup(String(m.host)) });
         break;
@@ -110,6 +115,19 @@ function openHostSocket({ id, port }) {
   };
 }
 
+/**
+ * The process is gone. Its port may still hold what it sent last (another channel than this message): until its
+ * "bye" (or a second), then its listens end, the connections it accepted close as a process's exit closes them
+ * (what it wrote still goes out), the ones it opened are reset.
+ */
+function closeHostSocketSoon(id) {
+  const hs = hostSockets.get(id);
+  if (!hs || hs.bye) return closeHostSocket(id);
+  if (hs.closing) return;
+  const t = setTimeout(() => closeHostSocket(id), 1000);
+  hs.closing = () => { clearTimeout(t); closeHostSocket(id); };
+}
+
 function closeHostSocket(id) {
   const hs = hostSockets.get(id);
   if (!hs) return;
@@ -119,7 +137,8 @@ function closeHostSocket(id) {
     hostListeners.delete(p);
     pod?.host_unlisten(p);
   }
-  for (const c of hs.conns.values()) {
+  for (const [local, c] of hs.conns) {
+    if (local < 0) pod?.host_end(c);
     pod?.host_abort(c);
     hostConns.delete(c);
   }
@@ -333,7 +352,7 @@ self.onmessage = async ({ data: m }) => {
       case "host-socket-close": {
         const i = pendingHostSockets.findIndex((h) => h.id === m.id);
         if (i >= 0) pendingHostSockets.splice(i, 1)[0].port.close();
-        closeHostSocket(m.id);
+        closeHostSocketSoon(m.id);
         break;
       }
       case "peer-gone":
