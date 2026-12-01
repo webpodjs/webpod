@@ -444,3 +444,62 @@ fn terminal_raw_mode_and_size() {
     // The terminal is as it was.
     assert_ne!(lflag() & libc::ICANON, 0);
 }
+
+#[test]
+fn a_closed_reader_is_reported_once() {
+    let mut fx = Fixture::new("epipe", true);
+    let mut child = fx.shim("ws", &["app.js"], &[]);
+    let id = fx.host_spawn().id;
+    fx.send(HostMsg::HostStarted { id });
+    // node app.js | head -1: the reader is gone.
+    drop(child.stdout.take());
+    let stream = OutputStream::Stdout;
+    fx.send(HostMsg::HostOutput {
+        id,
+        stream,
+        data: b"one\n".to_vec(),
+    });
+    assert_eq!(fx.recv(), GuestMsg::HostOutputClosed { id, stream });
+    assert_eq!(
+        fx.recv(),
+        GuestMsg::HostOutputAck {
+            id,
+            stream,
+            bytes: 4
+        }
+    );
+    fx.send(HostMsg::HostOutput {
+        id,
+        stream,
+        data: b"two\n".to_vec(),
+    });
+    assert_eq!(
+        fx.recv(),
+        GuestMsg::HostOutputAck {
+            id,
+            stream,
+            bytes: 4
+        }
+    );
+    // stderr still works.
+    let stream = OutputStream::Stderr;
+    fx.send(HostMsg::HostOutput {
+        id,
+        stream,
+        data: b"e\n".to_vec(),
+    });
+    assert_eq!(
+        fx.recv(),
+        GuestMsg::HostOutputAck {
+            id,
+            stream,
+            bytes: 2
+        }
+    );
+    fx.send(HostMsg::HostExited {
+        id,
+        status: ExitStatus::Code(1),
+    });
+    let (status, _, err) = output(child);
+    assert_eq!((status.code(), err.as_str()), (Some(1), "e\n"));
+}

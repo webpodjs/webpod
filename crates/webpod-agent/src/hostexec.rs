@@ -437,9 +437,11 @@ fn start(p: &Arc<HProc>) {
         threads.push(thread::spawn(move || {
             let mut broken = false;
             for data in rx {
-                // A closed reader (node x | head -1): the rest is dropped, credit still returned.
+                // A closed reader (node x | head -1): the host hears it once (its writes then fail
+                // with EPIPE); the rest is dropped, credit still returned.
                 if !broken && file.write_all(&data).is_err() {
                     broken = true;
+                    send(GuestMsg::HostOutputClosed { id, stream });
                 }
                 send(GuestMsg::HostOutputAck {
                     id,

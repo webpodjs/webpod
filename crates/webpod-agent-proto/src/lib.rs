@@ -44,6 +44,7 @@
 //! [`DEFAULT_WINDOW`] returned by [`GuestMsg::HostOutputAck`] once written. Stdin is read on demand:
 //! its credit starts at 0 and the host grants it with [`HostMsg::HostStdinAck`] while the process
 //! reads stdin, so the agent never takes bytes from fd 0 that the process did not ask for.
+//! A stream whose reader went away is reported once with [`GuestMsg::HostOutputClosed`].
 //! [`HostMsg::HostExited`] comes after all output of the process.
 
 use std::fmt;
@@ -441,6 +442,12 @@ pub enum GuestMsg {
         stream: OutputStream,
         bytes: u32,
     },
+    /// The shim's fd 1 or 2 has no reader any more (EPIPE): later writes of the process to that
+    /// stream fail with EPIPE, as in the guest. HostOutput for it is still acknowledged (and dropped).
+    HostOutputClosed {
+        id: u32,
+        stream: OutputStream,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -682,7 +689,8 @@ mod tag {
     pub const G_HOST_SIGNAL: u8 = 0x90;
     pub const G_HOST_RESIZE: u8 = 0x91;
     pub const G_HOST_OUTPUT_ACK: u8 = 0x92;
-    // 0x93: reserved (HostChildEvent).
+    pub const G_HOST_OUTPUT_CLOSED: u8 = 0x93;
+    // 0x94: reserved (HostChildEvent).
 }
 
 impl Message for HostMsg {
@@ -1217,6 +1225,9 @@ impl Message for GuestMsg {
                     .u8(*stream as u8)
                     .u32(*bytes);
             }
+            GuestMsg::HostOutputClosed { id, stream } => {
+                w.u8(tag::G_HOST_OUTPUT_CLOSED).u32(*id).u8(*stream as u8);
+            }
         }
     }
 
@@ -1330,6 +1341,10 @@ impl Message for GuestMsg {
                 id: r.u32()?,
                 stream: r.stream()?,
                 bytes: r.u32()?,
+            },
+            tag::G_HOST_OUTPUT_CLOSED => GuestMsg::HostOutputClosed {
+                id: r.u32()?,
+                stream: r.stream()?,
             },
             t => return Err(DecodeError::UnknownTag(t)),
         };
@@ -1772,6 +1787,10 @@ mod tests {
                 id: 1,
                 stream: OutputStream::Stdout,
                 bytes: 12,
+            },
+            GuestMsg::HostOutputClosed {
+                id: 1,
+                stream: OutputStream::Stderr,
             },
         ]
     }

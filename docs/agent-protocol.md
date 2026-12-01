@@ -72,7 +72,8 @@ strings are `u32 LE length` + bytes (strings UTF-8). Body at most 1 MiB; data ch
 | 0x90 | HostSignal | id, signal u8 |
 | 0x91 | HostResize | id, cols u16, rows u16 |
 | 0x92 | HostOutputAck | id, stream u8, bytes u32 |
-| 0x93 | reserved for host mode | |
+| 0x93 | HostOutputClosed | id, stream u8 |
+| 0x94 | reserved for host mode | |
 
 `opt` = u8 0/1 then the value; `[T]` = u32 count then elements.
 
@@ -127,8 +128,10 @@ host mode, `/usr/local/bin/node` is this binary, which acts as a shim when calle
   within the credit, so data the process never asked for stays for whoever reads next
   (`{ node -e 1; cat; } < file`, keys typed in a terminal). EOF is HostCloseStdin.
 - **Output.** HostOutput goes to the shim's fd 1 or 2, written by a thread per stream; HostOutputAck
-  returns the credit once written (at most 256 KiB unacknowledged per stream, as Output). A closed
-  reader drops the rest of that stream (credit still returned).
+  returns the credit once written (at most 256 KiB unacknowledged per stream, as Output). When the
+  fd has no reader any more (EPIPE: `node x | head -1`) the agent sends HostOutputClosed once; the
+  host then fails the process's later writes to that stream with EPIPE, as in the guest. HostOutput
+  for it is still acknowledged, and dropped.
 - **Terminal.** HostTty switches fd `fd` to libuv's raw mode or back; the agent restores the settings
   at the end. The shim forwards SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGUSR1, SIGUSR2 and SIGCONT as
   HostSignal; on SIGWINCH the agent reads the terminal's size and sends HostResize.
@@ -137,6 +140,9 @@ host mode, `/usr/local/bin/node` is this binary, which acts as a shim when calle
   A shim that goes away (killed) gets its host process a HostSignal SIGKILL. When the host goes or a
   Resume replaces it, a process not started yet runs in the guest's node, a started one ends as by
   SIGHUP; so does a shim whose agent went away after the start.
+- **Known difference.** Ctrl-Z (SIGTSTP) stops the shim, not the host process. To do later: the shim
+  takes SIGTSTP, sends HostSignal SIGTSTP and stops itself (SIGSTOP), forwards SIGCONT; the host
+  pauses the process's Worker between two turns of its event loop.
 
 ## Image defaults
 
