@@ -11,7 +11,8 @@
 //                                          (the napi-wasm substitutes: rollup, rolldown, lightningcss)
 //   node test/run.mjs --project <dir> <cmds.json>  commands of a project with its node_modules (npm install it natively
 //                                          first), in host mode and natively: exit codes and stdout compared.
-//                                          cmds.json: [{ name, args, env?, timeoutMs? }] (args after node; no .bin links)
+//                                          cmds.json: [{ name, args, env?, timeoutMs?, compare? }] (args after node,
+//                                          no .bin links; compare: "code" for the exit code only, as test runners print times)
 //   node test/run.mjs --serve [port]       only serve; open http://localhost:<port>/test/page.html (?only=a,b)
 // Needs dist/ (npm run build) and Playwright's browsers (npx playwright install chromium webkit); --net also
 // packages/net-worker/dist (sh packages/net-worker/build.sh).
@@ -219,10 +220,11 @@ if (args[0] === "--serve") {
       if (projectMode) {
         for (const r of results) {
           const n = projectNative.find((x) => x.name === r.name);
-          const ok = !r.fallback && r.code === n.code && r.stdout === n.stdout;
+          const c = projectCmds.find((x) => x.name === r.name);
+          const ok = !r.fallback && r.code === n.code && (c.compare === "code" || r.stdout === n.stdout);
           if (!ok) failed++;
           console.log((ok ? "ok   " : "FAIL ") + name + " " + r.name + ": " + (r.fallback ? "fallback (" + r.fallback.reason + ")" : "exit " + r.code + (r.signal ? " (" + r.signal + ")" : "")) + ", " + r.ms + " ms (native exit " + n.code + ", " + n.ms + " ms)"
-            + (r.stdout !== n.stdout ? "\n  stdout " + JSON.stringify(r.stdout.slice(0, 1500)) + "\n  native " + JSON.stringify(n.stdout.slice(0, 1500)) : "")
+            + (r.stdout !== n.stdout && (c.compare !== "code" || !ok || process.env.VERBOSE) ? "\n  stdout " + JSON.stringify(r.stdout.slice(0, 1500)) + "\n  native " + JSON.stringify(n.stdout.slice(0, 1500)) : "")
             + (!ok || process.env.VERBOSE ? "\n  stderr " + r.stderr.slice(-3000).replace(/\n/g, "\n         ") : ""));
         }
         continue;
