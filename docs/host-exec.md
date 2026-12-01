@@ -276,6 +276,10 @@ privileges: its OPFS and IndexedDB, same-origin requests with its cookies. So:
 The task that closes one updates this list when it is merged:
 
 - ES module graphs with an import cycle do not load on the host yet (they run in the guest).
+- sass-embedded's compiler, a native program (Dart Sass on the Dart VM), runs in the guest: its
+  asynchronous API (`compileAsync`, `compileStringAsync`: vite, sass-loader) works, more slowly
+  than `sass`, and its synchronous API (`compile`, `compileString`) hangs. `sass` has the same API
+  and runs on the host.
 - Firefox delivers no `SharedArrayBuffer` over a `MessagePort` between Workers: there one crosses
   between threads only in `workerData` and the messages sent before the thread starts.
 

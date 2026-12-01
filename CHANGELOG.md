@@ -141,6 +141,12 @@ every commit.
   contexts (jsdom, jest's environments), `AsyncLocalStorage` across `await` and ES module graphs
   with an import cycle fall back to it too. Host processes and the guest's processes cannot connect
   to each other's unix sockets.
+- **Host processes: sass-embedded runs its compiler in the guest**: its compiler is a native
+  program (Dart Sass on the Dart VM), which a host process starts in the guest. Its asynchronous
+  API (`compileAsync`, `compileStringAsync`, which vite and sass-loader use) works, more slowly
+  (Playwright's Chromium: a vite build with one SCSS file takes 7.7 s, 3.7 s with `sass`); its
+  synchronous API (`compile`, `compileString`) hangs. Install `sass` for the synchronous API.
+  0.3.0 loads `sass` in place of `sass-embedded` on the host.
 - **Host processes in Safari and Firefox: V8's stack trace API is emulated**:
   `Error.prepareStackTrace` gets CallSites and `Error.captureStackTrace` works there too (depd,
   callsites, source-map-support; pnpm), but the CallSites know no receiver (`getTypeName()` is
