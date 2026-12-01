@@ -265,7 +265,7 @@ privileges: its OPFS and IndexedDB, same-origin requests with its cookies. So:
 | IPC | `fork()` and `stdio: "ipc"` between host processes, `json` and `advanced` serialization; no handles (`send(message, socket)`); a child with a channel that would run in the guest makes its parent fall back |
 | Unix sockets | between host processes, on any path; a guest's socket file is ECONNREFUSED to a host process, and the other way round |
 | Threads | `worker_threads`: each thread a Worker of its own (about 170 ms to start), with `workerData`, ports, `receiveMessageOnPort`, `SHARE_ENV` and shared memory; `resourceLimits` are ignored, heap snapshots unsupported |
-| ES modules | `import` of a graph with a cycle falls back to the guest; `require()` of an ES module as node 22's (top-level await: `ERR_REQUIRE_ASYNC_MODULE`) |
+| ES modules | a graph with a cycle (which the browser's module loader cannot link) is linked and run by host mode's own loader, the one `require()` of an ES module uses: the same order and live bindings, a top-level await waited for as node does; one with a top-level `for await` falls back to the guest. `require()` of an ES module as node 22's (top-level await: `ERR_REQUIRE_ASYNC_MODULE`) |
 | Timing | `process.nextTick` and Promise ordering is close to node's, not exact; `AsyncLocalStorage` does not follow `await` |
 | Stacks | V8's API on every engine: `Error.prepareStackTrace` gets CallSites, `Error.captureStackTrace(obj, fn)`, `Error.stackTraceLimit` (10); on JavaScriptCore (Safari) and SpiderMonkey (Firefox) the CallSites come from the engine's stack, so they know no receiver (`getTypeName()` is null, a method prints as `fn (file:line:col)`); on JavaScriptCore, frames of code under `node_modules` and of node's lib have no file or line, and an error the engine throws itself (`null.x`) keeps JSC's `Error.stack` (printed in V8's shape when uncaught) |
 | Native addons | only those with a wasm build host mode knows (rollup, rolldown, lightningcss; esbuild's binary), fetched from the npm registry into `/workspace/.webpod/cache/npm-wasm`; others (node-gyp builds) fall back |
@@ -275,7 +275,6 @@ privileges: its OPFS and IndexedDB, same-origin requests with its cookies. So:
 
 The task that closes one updates this list when it is merged:
 
-- ES module graphs with an import cycle do not load on the host yet (they run in the guest).
 - Firefox delivers no `SharedArrayBuffer` over a `MessagePort` between Workers: there one crosses
   between threads only in `workerData` and the messages sent before the thread starts.
 

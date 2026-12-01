@@ -291,7 +291,7 @@ Object.assign(impls, {
     };
 
     // An ES module as a function: (scope, meta, setExports, named) -> generator (instantiate, then evaluate).
-    const syncModule = (url, src, ast) => {
+    const syncModule = (url, src, ast, tla) => {
       const edits = [], requests = [], imports = [], locals = new Map(), indirect = new Map(), stars = [];
       const request = (spec) => { const i = requests.indexOf(spec); return i < 0 ? requests.push(spec) - 1 : i; };
       // Removed text keeps its line breaks, so line numbers stay as they are.
@@ -351,13 +351,27 @@ Object.assign(impls, {
         ImportExpression: (n) => { edits.push([n.start, n.source.start, "__wp_import("], [n.source.end, n.source.end, ", " + parent]); },
         NewExpression: made, CallExpression: made,
       } : { MetaProperty: meta, AssignmentExpression: assigned, UpdateExpression: assigned });
+      // A top-level await: a yield of its operand, which instantiate's run awaits (after the edits above: its closing
+      // parentheses come first where they end together). A top-level for await is not rewritten (forAwait).
+      let forAwait = false;
+      if (tla) {
+        const w = walk();
+        w.recursive(ast, null, {
+          Function() {},
+          AwaitExpression(n, st, c) {
+            edits.push([n.start, n.argument.start, "(yield (" + src.slice(n.start, n.argument.start).replace(/[^\n]/g, "")], [n.argument.end, n.argument.end, "))"]);
+            c(n.argument, st);
+          },
+          ForOfStatement(n, st, c) { if (n.await) forAwait = true; w.base.ForOfStatement(n, st, c); },
+        });
+      }
       edits.sort((a, b) => b[0] - a[0] || b[1] - a[1]);
       let body = src;
       for (const [s, e, t] of edits) body = body.slice(0, s) + t + body.slice(e);
       if (body.startsWith("#!")) body = "//" + body.slice(2);
       const getters = [...locals].map(([e, l]) => JSON.stringify(e) + ": () => " + l).join(", ");
       const head = "(function (__wp_scope, __wp_meta, __wp_exports, __wp_named, __wp_touch) { with (__wp_scope) return function* () { \"use strict\"; __wp_exports({ " + getters + " }); " + namedLater + "yield; ";
-      return { requests, imports, locals, indirect, stars, code: head + body + "\n}; })", column: head.length };
+      return { requests, imports, locals, indirect, stars, code: head + body + "\n}; })", column: head.length, forAwait };
     };
     const named = (v) => {
       const d = (typeof v === "function") && Object.getOwnPropertyDescriptor(v, "name");
@@ -387,8 +401,8 @@ Object.assign(impls, {
           if ((m = nativeRecord(url))) return m;
           const src = given ?? textOf(url);
           const ast = parseModule(src);
-          const mod = syncModule(url, src, ast);
-          m = record(url, "esm", { ...mod, tla: hasTopLevelAwait(ast), getters: null, read: (n) => () => m.getters[n]() });
+          const tla = hasTopLevelAwait(ast);
+          m = record(url, "esm", { ...syncModule(url, src, ast, tla), tla, getters: null, read: (n) => () => m.getters[n]() });
         } else {
           throw ctx.unsupported?.("require() of a " + f + " module (" + url + ")") ?? new Error("unsupported " + f + " module " + url);
         }
@@ -421,7 +435,19 @@ Object.assign(impls, {
       const meta = Object.assign(Object.create(null), { dirname: filename.slice(0, filename.lastIndexOf("/")) || "/", filename, resolve: (s, p) => metaResolve(s, p, m.url), url: m.url });
       const gen = evaluateAs(m.code, filename, m.column)(scope, meta, (getters) => { m.getters = getters; }, named, touch)();
       gen.next();
-      m.run = () => { gen.next(); };
+      // A top-level await is a yield of its operand (syncModule): the body runs up to the first one at once, as in the
+      // engine, and on once each value settles (a promise of its end; none when it ended without awaiting).
+      m.run = () => {
+        let r = gen.next();
+        if (r.done) return undefined;
+        return (async () => {
+          while (!r.done) {
+            let v, failed = false;
+            try { v = await r.value; } catch (e) { (v = e), (failed = true); }
+            r = failed ? gen.throw(v) : gen.next(v);
+          }
+        })();
+      };
       m.code = null;
     };
     // Post-order evaluation; a module already evaluating is part of a cycle among ES modules.
@@ -467,6 +493,85 @@ Object.assign(impls, {
       mod[kRequiredModuleSymbol()] = m;
       evaluate(m);
       return { wrap: m, namespace: namespaceOf(m) };
+    };
+
+    // The modules of m's graph whose evaluation waits for a top-level await: those with one, and those that import
+    // them, directly or not (not evaluated yet).
+    const asyncOf = (m) => {
+      const { kEvaluated } = MW();
+      const all = [...graph(m)].filter((x) => x.status !== kEvaluated), users = new Map(all.map((x) => [x, []]));
+      for (const x of all) for (const d of x.deps) users.get(d)?.push(x);
+      const out = new Set(all.filter((x) => x.tla)), todo = [...out];
+      while (todo.length) for (const u of users.get(todo.pop())) if (!out.has(u)) (out.add(u), todo.push(u));
+      return out;
+    };
+    // evaluate() for a graph with a top-level await (import() only): the same post-order, a module of asyncs
+    // evaluated once the asynchronous ones it imports are done (a promise), the others at once, so that the ones
+    // that do not wait for an await run during the walk, as in the engine's. path: the modules being walked (one
+    // reached again is a cycle's, not waited for).
+    const evaluateAsync = (m, asyncs, path = new Set()) => {
+      const { kEvaluating, kEvaluated, kErrored } = MW();
+      if (m.status === kEvaluated) return undefined;
+      if (m.status === kErrored) throw m.error;
+      if (m.status === kEvaluating) return path.has(m) ? undefined : m.done;
+      if (!asyncs.has(m)) return void evaluate(m);
+      const fail = (e) => {
+        m.status = kErrored;
+        m.error = e;
+        throw e;
+      };
+      m.status = kEvaluating;
+      path.add(m);
+      const pending = [];
+      try {
+        for (const d of m.deps) {
+          const p = evaluateAsync(d, asyncs, path);
+          // Done already (no await on its way), or failed: no need to wait.
+          if (d.status === kErrored) {
+            p?.catch(() => {});
+            throw d.error;
+          }
+          if (p && d.status !== kEvaluated) pending.push(p);
+        }
+      } catch (e) {
+        fail(e);
+      } finally {
+        path.delete(m);
+      }
+      m.done = (async () => {
+        try {
+          if (pending.length) await Promise.all(pending);
+          const r = m.run?.();
+          if (m.tla) await r;
+          m.status = kEvaluated;
+        } catch (e) {
+          fail(e);
+        }
+      })();
+      return m.done;
+    };
+
+    // import() of a graph with a cycle among its ES modules (the realm's engine cannot load it, worker.js blobOf):
+    // the whole graph is linked and evaluated here, as require() does, in the same order, and its modules are then
+    // those of this process (a later import gets them as webpod-required:). A top-level await in it makes the
+    // evaluation asynchronous (evaluateAsync); a top-level for await, not rewritten, leaves it unsupported (cause: the
+    // guest runs it).
+    const importCycle = async (url, cause) => {
+      ctx.trace?.("esm-cycle", url);
+      const created = [];
+      let m;
+      try {
+        m = link(url, created);
+        if (created.some((x) => x.forAwait)) throw cause;
+        for (const x of created) if (x.kind === "esm") instantiate(x);
+      } catch (e) {
+        for (const x of created) sync.delete(x.url);
+        throw e;
+      }
+      const asyncs = asyncOf(m);
+      if (asyncs.size) await evaluateAsync(m, asyncs);
+      else evaluate(m);
+      return namespaceOf(m);
     };
 
     const parseModule = (src) => acorn().parse(src, { ecmaVersion: "latest", sourceType: "module", allowHashBang: true, allowAwaitOutsideFunction: true });
@@ -537,7 +642,13 @@ Object.assign(impls, {
         const url = canonical(resolve(String(specifier), toParentURL(parent), attributes), attributes);
         // The namespace require() returns too: that of a module it loaded, or the body's of a native one.
         if (url.startsWith("webpod-required:")) return g.__wp_required(url.slice(16));
-        const ns = await ctx.host.importModule(moduleUrl(url), source);
+        let ns;
+        try {
+          ns = await ctx.host.importModule(moduleUrl(url), source);
+        } catch (e) {
+          if (!e?.esmCycle) throw e;
+          return await importCycle(url.slice(11), e);
+        }
         return (url.startsWith("webpod-esm:") && native.get(url.slice(11))) || ns;
       } finally { ctx.loop.unref(); }
     };

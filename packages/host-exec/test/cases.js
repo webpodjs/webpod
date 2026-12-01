@@ -181,6 +181,65 @@ export const cases = [
     args: ["--import", "./register.mjs", "main.ts"],
     stdout: "hello thread hooks\n",
   },
+  // ---- ES module cycles: blob: URLs cannot express one, so such a graph is linked and run by the synchronous loader ----
+  {
+    name: "esm-cycle",
+    files: {
+      "main.mjs": "import { a } from './a.mjs'; console.log('main', a)",
+      "a.mjs": "console.log('a start'); import { b, useA } from './b.mjs'; export function hoisted() { return 'h'; } export let a = 'a1'; console.log('a', b, useA()); a = 'a2'; console.log('a', useA());",
+      "b.mjs": "import { hoisted, a } from './a.mjs'; import { join } from 'node:path'; import cjs from './c.cjs'; console.log('b', hoisted(), join('x', 'y'), cjs.n, import.meta.url.endsWith('/b.mjs')); let tdz; try { a; } catch (e) { tdz = e.constructor.name; } console.log('tdz', tdz); export const b = 'b'; export const useA = () => a; export default 'bd';",
+      "c.cjs": "module.exports = { n: 7 };",
+    },
+    args: ["main.mjs"],
+    stdout: "b h x/y 7 true\ntdz ReferenceError\na start\na b a1\na a2\nmain a2\n",
+  },
+  {
+    name: "esm-cycle-dynamic",
+    files: {
+      "main.cjs": "import('./x.mjs').then(async (x) => { const p = await import('./p.mjs'); const q = await import('./q.mjs'); console.log(p.ping(3), p.fromPong, q.pong(0), p.x === x.x, (await import('./p.mjs')) === p, Object.keys(p).join()) })",
+      "x.mjs": "console.log('x evaluated'); export const x = {};",
+      "p.mjs": "import { pong } from './q.mjs'; export { x } from './x.mjs'; export function ping(n) { return n ? pong(n - 1) : 'ping'; } export const fromPong = pong(2);",
+      "q.mjs": "import { ping } from './p.mjs'; export function pong(n) { return n ? ping(n - 1) : 'pong'; }",
+    },
+    args: ["main.cjs"],
+    stdout: "x evaluated\npong pong pong true true fromPong,ping,x\n",
+  },
+  // A top-level await in such a graph: the modules that wait for it are evaluated after it, the others during the walk
+  // (y before x ends, after x's first statements), as by the engine.
+  {
+    name: "esm-cycle-tla",
+    files: {
+      "main.mjs": "import './x.mjs'; import './y.mjs'; console.log('main'); await null; console.log('main end');",
+      "x.mjs": "import './c1.mjs'; console.log('x start'); globalThis.fromX = 1; await new Promise((r) => setTimeout(r, 5)); console.log('x end');",
+      "y.mjs": "import './c1.mjs'; console.log('y', globalThis.fromX);",
+      "c1.mjs": "import { c2 } from './c2.mjs'; export const c1 = 'c1'; console.log('c1', c2);",
+      "c2.mjs": "import { c1, } from './c1.mjs'; export const c2 = 'c2'; export const get = () => c1; console.log('c2');",
+    },
+    args: ["main.mjs"],
+    stdout: "c2\nc1 c2\nx start\ny 1\nx end\nmain\nmain end\n",
+  },
+  // The await in a module of the cycle, its value exported, an await in a compound assignment.
+  {
+    name: "esm-cycle-tla-in-cycle",
+    files: {
+      "main.mjs": "import { a } from './a.mjs'; import { b, late } from './b.mjs'; console.log('main', a, b, late());",
+      "a.mjs": "import { b } from './b.mjs'; export const a = 'a'; console.log('a', typeof b);",
+      "b.mjs": "import { a } from './a.mjs'; console.log('b start'); export const b = await Promise.resolve('B'); let x = 1; x += await 2; export const late = () => a + x; console.log('b end', x);",
+    },
+    args: ["main.mjs"],
+    stdout: "b start\nb end 3\na string\nmain a B a3\n",
+  },
+  // An error after the await: import() rejects with it, and so does the next import() of the module.
+  {
+    name: "esm-cycle-tla-error",
+    files: {
+      "main.cjs": "import('./m.mjs').then(() => console.log('no'), (e) => console.log('caught', e.message)).then(() => import('./m.mjs')).then(() => console.log('no'), (e) => console.log('again', e.message));",
+      "m.mjs": "import './n.mjs'; console.log('m'); await null; throw new Error('boom');",
+      "n.mjs": "import './m.mjs'; console.log('n');",
+    },
+    args: ["main.cjs"],
+    stdout: "n\nm\ncaught boom\nagain boom\n",
+  },
   // ---- require(esm) (Node 22.12+): a synchronous ES module graph loaded by require() ----
   {
     name: "require-esm-mjs",

@@ -413,13 +413,14 @@ async function boot(m) {
   host.vfs.begin = function (op, ...a) { if ((op === "open" && writing(a[1])) || op === "mkdir" || op === "mkdirp" || op === "rename") host.effects = true; return begin.call(this, op, ...a); };
 
   // ---- ESM: every module of a graph becomes a blob: URL, dependencies first (design §6 serves them from a
-  // Service Worker instead; that loader replaces host.importModule / host.moduleUrl). Cycles are unsupported. ----
+  // Service Worker instead; that loader replaces host.importModule / host.moduleUrl). A cycle cannot be one (a blob's
+  // text names its dependencies' blobs): the error says so (esmCycle), and src/impl-esm.js runs that graph itself. ----
   let deps = null;
   const blobs = new Map();
   host.moduleUrl = (u) => { deps?.push(u); return u; };
   const blobOf = (u, source, path = []) => {
     if (blobs.has(u)) return blobs.get(u);
-    if (path.includes(u)) throw unsupported("an ES module cycle through " + u);
+    if (path.includes(u)) throw Object.assign(unsupported("an ES module cycle through " + u), { esmCycle: true });
     const mine = (deps = []);
     let text = source(u);
     deps = null;
