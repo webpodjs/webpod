@@ -31,6 +31,27 @@ type Container = ServiceWorkerContainer;
 const owned = new Map<string, NetPortSink>();
 let listening = false;
 
+/**
+ * How often a page serving previews pings the preview worker. Browsers stop an idle service worker
+ * after 30 s (Firefox also one whose fetch event runs past its extended timeout, such as the
+ * guest's first, slow response of a vite dev server), and a restarted worker has forgotten which
+ * documents are previews; an event every few seconds keeps it running.
+ */
+export const KEEPALIVE_MS = 10_000;
+let keepalive: ReturnType<typeof setInterval> | undefined;
+
+function keepAlive(reg: ServiceWorkerRegistration): void {
+  if (keepalive !== undefined) return;
+  keepalive = setInterval(() => {
+    if (!owned.size) {
+      clearInterval(keepalive);
+      keepalive = undefined;
+      return;
+    }
+    reg.active?.postMessage({ type: "webpod-keepalive" });
+  }, KEEPALIVE_MS);
+}
+
 function onMessage(event: MessageEvent): void {
   const d = event.data as { type?: string; podId?: string } | null;
   if (!d || typeof d.podId !== "string") return;
@@ -232,6 +253,7 @@ export async function exposePort(podId: string, sink: NetPortSink, port: number,
   }
   owned.set(podId, sink);
   const reg = await registration(c, options);
+  keepAlive(reg);
   const active = reg.active;
   if (active) {
     await confirmed((done) => {

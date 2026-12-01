@@ -46,6 +46,16 @@ every commit.
 
 ### Fixed
 
+- **Previews keep loading their modules after the preview service worker restarts** (Firefox, also Chromium): a preview document's absolute-path requests (`/@vite/client`,
+  `/src/main.jsx`) are routed by the document's client id, which the worker remembered from the
+  navigation, or by their Referer. A worker that had stopped and started again (after 30 s idle,
+  or, in Firefox, once a fetch event outlasted its extended timeout, such as a guest's first, slow
+  vite response) had forgotten the client, and a module imported by another module has that
+  module as its Referer: those requests went to the app's server (vite dev: 404 or its
+  `index.html`), and a vite app in the preview never rendered (Firefox, after a long `npm
+  install`). The worker now asks such a client for its URL, once per client and worker run; and
+  pages that serve previews (and the preview origin's relay) send it an event every 10 s, so it
+  keeps running.
 - **The engine's JIT options apply**: the engine read
   `jitThreshold`, `jitMaxModules` and `tbRegions` when its runtime started, before the boot
   message set them, so a pod that `Pod.boot()` had prepared ahead (the default) always ran with

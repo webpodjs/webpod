@@ -42,6 +42,11 @@
       }),
   );
 
+  // Keeps the preview worker running while pods are served (net/preview.ts, KEEPALIVE_MS).
+  setInterval(() => {
+    if (pods.size) void active.then((w) => w.postMessage({ type: "webpod-keepalive" })).catch(() => {});
+  }, 10_000);
+
   // The worker asks the page that owns a pod for a port per request (net/preview.ts does the same).
   sw.addEventListener("message", (event) => {
     const d = event.data as { type?: string; podId?: string } | null;

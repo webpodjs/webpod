@@ -121,9 +121,10 @@ test("no net backend: UNSUPPORTED", async () => {
 
 // ---- preview service worker, run in a fake ServiceWorkerGlobalScope ----
 
-async function loadWorker({ owners = [] } = {}) {
+async function loadWorker({ owners = [], others = [] } = {}) {
   const listeners = {};
-  const clients = new Map(owners.map((c) => [c.id, c]));
+  const clients = new Map([...owners, ...others].map((c) => [c.id, c]));
+  const fetched = [];
   const self = {
     location: { href: "https://app.test/preview-serviceworker.js?coep=credentialless", origin: "https://app.test" },
     registration: { scope: "https://app.test/" },
@@ -131,7 +132,9 @@ async function loadWorker({ owners = [] } = {}) {
     skipWaiting: async () => {},
     addEventListener: (type, fn) => (listeners[type] = fn),
   };
-  const ctx = vm.createContext({ self, URL, Response, Headers, Request, ReadableStream, TransformStream, MessageChannel, setTimeout, clearTimeout, TextEncoder, Promise, Map, Set, Uint8Array });
+  // The network, for requests the worker passes on (fetch(request)).
+  const fetch = async (request) => (fetched.push(request.url), new Response("from the network", { status: 299 }));
+  const ctx = vm.createContext({ self, URL, Response, Headers, Request, ReadableStream, TransformStream, MessageChannel, setTimeout, clearTimeout, TextEncoder, Promise, Map, Set, Uint8Array, fetch });
   vm.runInContext(await readFile(new URL("../dist/preview-serviceworker.js", import.meta.url), "utf8"), ctx);
   const fetchEvent = (url, init = {}, extra = {}) => {
     let result;
@@ -142,7 +145,7 @@ async function loadWorker({ owners = [] } = {}) {
     listeners.fetch(ev);
     return result;
   };
-  return { listeners, fetchEvent, self };
+  return { listeners, fetchEvent, self, fetched };
 }
 
 function ownerClient(id, sink, podId) {
@@ -185,6 +188,37 @@ test("preview worker serves guest ports with rewrites and COEP (NET-500/502)", a
   // Unrelated requests are left to the network.
   assert.equal(fetchEvent("https://app.test/index.html"), undefined);
   assert.equal(fetchEvent("https://cdn.test/lib.js"), undefined);
+});
+
+test("preview worker: a restarted worker finds preview documents by their client", async () => {
+  const { sink, seen } = mockNet();
+  const owner = ownerClient("c1", sink, "pod1");
+  // A worker that never saw the navigation (stopped and started again since): no previewClients.
+  const doc = { id: "doc9", url: "https://app.test/__webpod/pod1/8000/" };
+  const app = { id: "app1", url: "https://app.test/ide/" };
+  const { listeners, fetchEvent, fetched } = await loadWorker({ owners: [owner], others: [doc, app] });
+  listeners.message({ data: { type: "webpod-keepalive" }, source: owner });
+  listeners.message({ data: { type: "webpod-register", podId: "pod1" }, source: owner });
+
+  // A module imported by a module: its Referer is that module, not the document.
+  const nested = await fetchEvent("https://app.test/echo/env.mjs", { referrer: "https://app.test/@vite/client" }, { clientId: "doc9" });
+  assert.equal(nested.status, 201);
+  assert.equal(seen.at(-1).target, "/echo/env.mjs");
+  // Remembered: the next one is routed without asking the client.
+  const again = await fetchEvent("https://app.test/echo/react.js?v=1", { referrer: "https://app.test/src/main.jsx" }, { clientId: "doc9" });
+  assert.equal(again.status, 201);
+  assert.equal(seen.at(-1).target, "/echo/react.js?v=1");
+
+  // The owner page's own requests stay with the network, synchronously.
+  assert.equal(fetchEvent("https://app.test/assets/index.js", {}, { clientId: "c1" }), undefined);
+  // Another client is looked up once: its first request is fetched, the next ones are left alone.
+  const first = await fetchEvent("https://app.test/ide/main.js", {}, { clientId: "app1" });
+  assert.equal(first.status, 299);
+  assert.deepEqual(fetched, ["https://app.test/ide/main.js"]);
+  assert.equal(fetchEvent("https://app.test/ide/other.js", {}, { clientId: "app1" }), undefined);
+  // A client that is gone, or none: the network.
+  assert.equal((await fetchEvent("https://app.test/x.js", {}, { clientId: "gone" })).status, 299);
+  assert.equal(fetchEvent("https://app.test/y.js"), undefined);
 });
 
 test("preview worker: pod not running gives 503, guest errors 502 (NET-507)", async () => {
