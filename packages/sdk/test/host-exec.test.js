@@ -128,6 +128,46 @@ test("node runs on the host: output, exit code, env, cwd, pid, a session per pro
   await pod.dispose();
 });
 
+test("worker_threads: a thread is a Worker booted as one, with the process's pid; it ends with thread-end or the process", async () => {
+  const { pod, be, workers } = await boot({ pool: 0, uid: 1000, gid: 1000 });
+  const r = await pod.exec("node", js(["thread", "hello"]), { cwd: "/workspace/app" });
+  assert.equal(r.code, 0, r.stderr);
+  const [answer, exit] = r.stdout.trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(answer.got, "hello");
+  assert.deepEqual([answer.tid, answer.name, answer.cwd, answer.bcPrefix, answer.env], [1, "T", "/workspace/app", "p:", { A: "1" }]);
+  assert.deepEqual(answer.argv, ["/usr/local/bin/node", "--x"]);
+  assert.deepEqual(answer.mounts, ["/workspace"]);
+  assert.equal(exit.code, 3);
+  // The process's Worker and the thread's, each with its own session of the same identity.
+  assert.equal(workers.made.length, 2);
+  assert.deepEqual(be.opened.map((o) => o.identity), [{ uid: 1000, gid: 1000 }, { uid: 1000, gid: 1000 }]);
+  await until(() => workers.made.every((w) => w.terminated));
+  // A thread still running when its process ends is retired with it.
+  const p = pod.spawn("node", js(["thread", "hang"]));
+  await new Promise((res) => setTimeout(res, 300));
+  assert.equal((await p.exit).code, 0);
+  await until(() => workers.made.length === 4 && workers.made.every((w) => w.terminated));
+  await pod.dispose();
+});
+
+test("maxThreads: a thread past it is refused as node reports one that could not start", async () => {
+  const { pod, workers } = await boot({ pool: 0, maxThreads: 1 });
+  // One thread that stays (its process waits), then a second one: refused, its Worker never made.
+  const first = pod.spawn("node", js(["thread", "hang"], ["sleep", 400]));
+  await until(() => workers.made.length === 2);
+  const r = await pod.exec("node", js(["thread", "x"]));
+  const refused = JSON.parse(r.stdout.trim().split("\n")[0]).refused;
+  assert.deepEqual([refused.type, refused.code, refused.error], ["exit", 1, "ERR_WORKER_INIT_FAILED"]);
+  assert.match(refused.reason, /at most 1 worker threads/);
+  assert.equal(workers.made.length, 3);
+  await first.exit;
+  // Its slot is free again once the first thread went with its process.
+  await until(() => workers.made.every((w) => w.terminated));
+  const again = await pod.exec("node", js(["thread", "y"]));
+  assert.equal(JSON.parse(again.stdout.trim().split("\n")[0]).got, "y");
+  await pod.dispose();
+});
+
 test("host shares: a session of each per process, mounted at its prefix; cwd there runs on the host", async () => {
   const be = backend();
   const shareOpened = [];

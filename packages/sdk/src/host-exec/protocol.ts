@@ -59,6 +59,8 @@ export interface BootMessage {
   /** The process's sockets: a port the net Worker serves (`host-socket`). */
   net?: MessagePort;
   options?: { msize?: number; pipeline?: boolean; clientSpinUs?: number; batchTurns?: number; debug?: boolean };
+  /** A worker_threads thread of a process (ThreadSpec), booted as one. */
+  thread?: { tid: number; name: string };
 }
 
 export interface StartMessage {
@@ -84,6 +86,8 @@ export interface StartMessage {
   size?: { cols: number; rows: number };
   /** Each read of an empty stdin pipe reports stdin-want (stdin is handed over as it is read). */
   stdinDemand?: boolean;
+  /** A thread: its environment port (node's internal port to the parent), the process's thread ids and prefix. */
+  thread?: { envPort: MessagePort; envBoxes: ThreadBoxes; initial: unknown[]; threadIds: SharedArrayBuffer; bcPrefix: string; shareEnv?: SharedArrayBuffer };
 }
 
 /** After start (the guest shim's processes): a signal for its handlers, the terminal's size, a stream without reader. */
@@ -107,6 +111,36 @@ export interface ChildSpec {
   ipc?: number;
   /** Why a guest child is not a host one (the Worker's route). */
   reason?: string;
+}
+
+/** A cross-thread port's two mailboxes, as its thread's end sees them. */
+export interface ThreadBoxes {
+  id: string;
+  inbox: SharedArrayBuffer;
+  outbox: SharedArrayBuffer;
+}
+
+/**
+ * A worker_threads thread a process starts (host-exec's src/impl-worker.js): another Worker with the process's pid.
+ * envPort and port (to the parent: its out and exit) go to the thread's start.
+ */
+export interface ThreadSpec {
+  tid: number;
+  name: string;
+  /** null: SHARE_ENV (shareEnv). */
+  env: Record<string, string> | null;
+  execArgv: string[];
+  cwd: string;
+  envPort: MessagePort;
+  /** The environment port's mailboxes (receiveMessageOnPort while the thread cannot take realm messages). */
+  envBoxes: ThreadBoxes;
+  /** What the parent sent on envPort before the start (node's LOAD_SCRIPT), and their transferables: the thread's first. */
+  initial: unknown[];
+  initialTransfer: Transferable[];
+  port: MessagePort;
+  threadIds: SharedArrayBuffer;
+  bcPrefix: string;
+  shareEnv?: SharedArrayBuffer;
 }
 
 /** Output and exit of a process: on the Worker (top level) or on its port (child). exit comes last. */
@@ -146,7 +180,10 @@ export type WorkerToPage =
   | { type: "unix-listen"; key: string }
   | { type: "unix-unlisten"; req: number }
   | { type: "unix-connect"; id: number; key: string }
-  | { type: "unix-close"; cid: number };
+  | { type: "unix-close"; cid: number }
+  /** worker_threads: start a thread; it ended (its exit, terminate()). */
+  | ({ type: "thread" } & ThreadSpec)
+  | { type: "thread-end"; tid: number };
 
 /** A unix-listen's answer in ctl. */
 export type UnixListenResult = { req: number } | { error: number };

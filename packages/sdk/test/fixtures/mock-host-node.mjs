@@ -45,6 +45,15 @@ parentPort.on("message", (m) => {
 async function run(m) {
   myPid = m.pid;
   const report = (x, t) => (m.port ? m.port.postMessage(x, t) : parentPort.postMessage(x, t));
+  // A worker_threads thread (boot.thread): answers the first message on its environment port with what it was
+  // started with, then exits with code 3 (or hangs, for "thread-hang" threads).
+  if (boot.thread) {
+    m.thread.envPort.once("message", (x) => {
+      m.thread.envPort.postMessage({ got: x, tid: boot.thread.tid, name: boot.thread.name, pid: m.pid, ppid: m.ppid, argv: m.argv, env: m.env, cwd: m.cwd, bcPrefix: m.thread.bcPrefix, mounts: boot.mounts.map((b) => b.prefix) });
+      if (x !== "hang") report({ type: "exit", code: 3 });
+    });
+    return;
+  }
   const out = (fd, s) => report({ type: "out", fd, data: te.encode(s) });
   const exit = (code) => report({ type: "exit", code, signal: null });
   if (m.argv[1]?.endsWith("npm-cli.js")) {
@@ -133,6 +142,25 @@ async function run(m) {
       // A child left running (its parent exits without waiting for it): stdin never closed.
       const pid = Atomics.add(new Int32Array(boot.pids), 0, 1), ch = new MessageChannel();
       parentPort.postMessage({ type: "spawn", pid, ppid: m.pid, runner: "node", file: "node", argv: x[0], env: {}, cwd: m.cwd, stdio: ["pipe", "pipe", "pipe"], stdin: createPipe(1 << 12), port: ch.port2 }, [ch.port2]);
+    }
+    else if (op === "thread") {
+      // [op, message, end?]: starts thread 1, sends message on its environment port, prints the answer and its exit
+      // (or the controller's refusal on the thread's port: maxThreads).
+      const env = new MessageChannel(), ctl = new MessageChannel();
+      parentPort.postMessage({ type: "thread", tid: 1, name: "T", env: { A: "1" }, execArgv: ["--x"], cwd: m.cwd, envPort: env.port2, port: ctl.port2, threadIds: new SharedArrayBuffer(4), bcPrefix: "p:" }, [env.port2, ctl.port2]);
+      env.port1.postMessage(x[0]);
+      const ctlMsgs = [];
+      let wake = null;
+      ctl.port1.on("message", (e) => { ctlMsgs.push(e); wake?.(); });
+      const nextCtl = () => (ctlMsgs.length ? Promise.resolve(ctlMsgs.shift()) : new Promise((r) => (wake = () => { wake = null; r(ctlMsgs.shift()); })));
+      const answer = await Promise.race([new Promise((r) => env.port1.once("message", r)), nextCtl().then((e) => ({ refused: e }))]);
+      out(1, JSON.stringify(answer) + "\n");
+      if (!answer.refused && x[0] !== "hang") {
+        out(1, JSON.stringify(await nextCtl()) + "\n");
+        if (x[1] !== false) parentPort.postMessage({ type: "thread-end", tid: 1 });
+      }
+      env.port1.close();
+      ctl.port1.close();
     }
     else if (op === "crash") return parentPort.postMessage({ type: "error", message: x[0] });
     else if (op === "spawn") {

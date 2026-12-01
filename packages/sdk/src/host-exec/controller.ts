@@ -74,6 +74,11 @@ export interface HostExecOptions {
   pool?: number;
   /** Host processes alive at once; more wait for one to exit. Default 8, 4 on constrained devices. */
   maxProcesses?: number;
+  /**
+   * worker_threads threads of host processes alive at once (each a Worker of its own); a thread past it fails to start
+   * (its 'error' is ERR_WORKER_INIT_FAILED). Default twice maxProcesses.
+   */
+  maxThreads?: number;
   /** node's path in the image. Default /usr/local/bin/node. */
   execPath?: string;
   /** Commands the SDK runs as host node, with the script before the arguments. Default node, npm, npx. */
@@ -168,6 +173,12 @@ export interface HostWorker {
   abort?: () => void;
   pid?: number;
   ppid?: number;
+  /** Who its sessions are checked as. */
+  identity?: HostIdentity;
+  /** Its process's worker_threads threads it started, by threadId (Workers of their own). */
+  threads?: Map<number, HostWorker>;
+  /** Called once when it is retired (a thread: its slot of maxThreads). */
+  onRetire?: () => void;
   dead: boolean;
 }
 
@@ -194,6 +205,7 @@ export class HostExecController implements HostExecSide {
   #status: HostExecStatus;
   #enabled: boolean;
   #live = 0;
+  #threads = 0;
   #clients = 0;
   /** The fallback tables' patterns host processes route their node children by (the image's, the learned one). */
   #guestTable: string[] = [];
@@ -484,6 +496,9 @@ export class HostExecController implements HostExecSide {
     for (const l of w.listens?.values() ?? []) if (l.guest !== null) this.#backend.hostListen?.unlisten(l.guest);
     w.listens?.clear();
     this.#unixGone(w);
+    for (const t of w.threads?.values() ?? []) this.#retire(t);
+    w.threads?.clear();
+    w.onRetire?.();
   }
 
   #fill(): void {
@@ -495,7 +510,7 @@ export class HostExecController implements HostExecSide {
     }
   }
 
-  async #boot(identity = this._identity()): Promise<HostWorker> {
+  async #boot(identity = this._identity(), thread?: { tid: number; name: string }): Promise<HostWorker> {
     const sessions = this.#sessions!;
     const client = `h${++this.#clients}`;
     const opened = [sessions.open(client, identity), ...(sessions.shares ?? []).map((s) => s.open(client, identity))];
@@ -515,7 +530,7 @@ export class HostExecController implements HostExecSide {
     }
     const url = this.#o.workerUrl!;
     const w = (this.#o.createWorker ?? ((u) => new Worker(u) as unknown as HostWorkerLike))(url);
-    const rec: HostWorker = { w, session, shares: shareSessions, ctl: new SharedArrayBuffer(SYNC_HEADER + (this.#o.syncBufferBytes ?? 16 << 20)), dead: false };
+    const rec: HostWorker = { w, session, shares: shareSessions, identity, ctl: new SharedArrayBuffer(SYNC_HEADER + (this.#o.syncBufferBytes ?? 16 << 20)), dead: false };
     // One of its 9P sessions failed in the FS Worker: the process ends (exit 70), the Worker is retired.
     for (const s of all)
       s.onerror = (message) => {
@@ -569,6 +584,7 @@ export class HostExecController implements HostExecSide {
         ...(sources ? { sources } : {}),
         ...(net ? { net } : {}),
         ...(this.#o.workerOptions ? { options: this.#o.workerOptions } : {}),
+        ...(thread ? { thread } : {}),
       },
       [...(net ? [net] : []), ...all.flatMap((s) => (s.events ? [s.events] : []))],
     );
@@ -652,6 +668,14 @@ export class HostExecController implements HostExecSide {
       case "unix-close":
         this.#unixConns.delete(m.cid);
         return;
+      case "thread":
+        return void this.#thread(rec, m).catch((e) => this.#log("warn", `host-exec: thread ${m.tid} of ${rec.pid}: ${(e as Error).message}`));
+      case "thread-end": {
+        const t = rec.threads?.get(m.tid);
+        rec.threads?.delete(m.tid);
+        if (t) this.#retire(t);
+        return;
+      }
       default:
         rec.report?.(m);
     }
@@ -749,6 +773,44 @@ export class HostExecController implements HostExecSide {
     rec.listens!.delete(req);
     if (rec.netId) this.#backend.hostNet?.unlisten?.(rec.netId, l.port);
     if (l.guest !== null) this.#backend.hostListen?.unlisten(l.guest);
+  }
+
+  /**
+   * A worker_threads thread of `parent`'s process: a Worker booted as a thread, with the process's pid and its own
+   * sessions; it ends with the process (#retire). Threads do not count against maxProcesses.
+   */
+  async #thread(parent: HostWorker, m: Extract<WorkerToPage, { type: "thread" }>): Promise<void> {
+    // As node reports a thread that could not start: 'error' (ERR_WORKER_INIT_FAILED), then 'exit' 1.
+    const refuse = (reason: string) => m.port.postMessage({ type: "exit", code: 1, error: "ERR_WORKER_INIT_FAILED", reason });
+    const max = this.#o.maxThreads ?? 2 * this.#max;
+    if (this.#threads >= max) return refuse(`host mode runs at most ${max} worker threads at once (hostExec.maxThreads)`);
+    this.#threads++;
+    let w: HostWorker;
+    try {
+      w = await this.#boot(parent.identity, { tid: m.tid, name: m.name });
+    } catch (e) {
+      this.#threads--;
+      refuse(`the thread's Worker did not start: ${(e as Error).message}`);
+      throw e;
+    }
+    w.onRetire = () => this.#threads--;
+    if (parent.dead) return this.#retire(w);
+    (parent.threads ??= new Map()).set(m.tid, w);
+    w.pid = parent.pid;
+    w.ppid = parent.ppid;
+    w.report = (r) => {
+      if (r.type === "error") {
+        this.#log("warn", `host-exec: thread ${m.tid} of ${parent.pid} failed: ${r.message}`);
+        parent.threads?.delete(m.tid);
+        this.#retire(w);
+      }
+    };
+    const o = this.#o;
+    const thread = { envPort: m.envPort, envBoxes: m.envBoxes, initial: m.initial ?? [], threadIds: m.threadIds, bcPrefix: m.bcPrefix, ...(m.shareEnv ? { shareEnv: m.shareEnv } : {}) };
+    w.w.postMessage(
+      { type: "start", argv: [this.#execPath, ...m.execArgv], env: m.env ?? {}, cwd: m.cwd, pid: parent.pid ?? 0, ppid: parent.ppid ?? 1, uid: parent.identity?.uid ?? o.uid ?? 0, gid: parent.identity?.gid ?? o.gid ?? 0, stdin: null, port: m.port, thread },
+      [m.port, m.envPort, ...(m.initialTransfer ?? [])],
+    );
   }
 
   /** A child of a host process; `port` is its owner's end. Resolves once it is started. */

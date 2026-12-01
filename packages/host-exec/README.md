@@ -187,8 +187,49 @@ Worker <-> controller (unix sockets between the pod's host processes, `src/unix-
 A process blocked in a synchronous call (execSync, spawnSync) takes no connection meanwhile: a child that connects to
 its parent's socket waits for the parent, as with node.
 
+Worker -> controller (worker_threads, `src/impl-worker.js`):
+
+- `{ type: "thread", tid, name, env, execArgv, cwd, envPort, port, threadIds, bcPrefix, shareEnv? }` (`envPort` and
+  `port` transferred): start thread `tid` of this process. The controller boots another Worker with boot's
+  `thread: { tid, name }` (node's switches for a thread that does not own the process state, and
+  `internal/main/worker_thread`) and its own 9P sessions and host socket, then starts it with the process's pid and
+  ppid, `argv` `[execPath,...execArgv]`, `env` (null: SHARE_ENV, the `shareEnv` store), `cwd`, `port` and start's
+  `thread: { envPort, threadIds, bcPrefix, shareEnv? }`. Node's own JS then talks over `envPort` (LOAD_SCRIPT, the
+  public port, stdio, errors); the thread's direct writes to fds 1 and 2 (`{ type: "out" }`) and its end
+  (`{ type: "exit", code }`) go to `port`, the parent's.
+- `{ type: "thread-end", tid }`: the thread ended (its exit, `terminate()`): retire its Worker. The process's own
+  end ends its threads.
+
 Reserved for later steps: `fallback` (`{ type: "fallback", reason, rerun }`, design §11.3), `net-connect`,
 `wasm-module`.
+
+## Threads
+
+`worker_threads` (`src/impl-worker.js`): each thread is a host Worker of its own (above), cold started (about 170 ms;
+the pre-warmed Workers are main threads). `isMainThread`, `threadId` (one counter per process), `workerData`,
+`parentPort`, `eval`, ES module workers, `terminate()` (exit code 1), `process.exit()` in a thread, uncaught errors
+(node's `error_serdes`, on `internalBinding('serdes')`), stdio (node's worker stdio), `SHARE_ENV` (one environment in
+a SharedArrayBuffer store), and the thread's fs, sockets and child processes as the main thread's.
+`internalBinding('messaging')`: a port whose peer is in another thread wraps a MessagePort of the realm and two
+mailboxes (SharedArrayBuffers, one each way, growing up to 16 MiB). What `v8.serialize` can write (no transfer list,
+no ports, no SharedArrayBuffer) goes into the peer's mailbox with a doorbell on the realm port, the rest as the
+realm's structured clone (SharedArrayBuffers shared, `Atomics.wait` / `notify` across threads; transferred
+ArrayBuffers move; ports go along); sequence numbers keep both in order. So `receiveMessageOnPort` returns what is in
+the mailbox even while the realm can deliver nothing: a thread blocked in `Atomics.wait` that then reads the answer
+synchronously (esbuild-wasm's `transformSync`, node's `module.register()` hooks thread, piscina / tinypool with
+`useAtomics`). What the parent sends on a new thread's environment port before its start (node's `LOAD_SCRIPT`, with
+the thread's public port) goes with the start, so a thread starts even when its parent blocks right away. A
+thread's exit waits (2 s at most) for the realm messages it sent before it on other ports. `BroadcastChannel` is the
+realm's, under a prefix per process (no other pod or tab shares it).
+
+- What goes on the realm port (a transfer list, a SharedArrayBuffer, a message over 16 MiB) is not there for
+  `receiveMessageOnPort` while the thread is blocked; the mailbox's later messages wait for it (order).
+- Firefox (not a first-phase browser) does not deliver a SharedArrayBuffer over a MessagePort between Workers
+  (`messageerror`): only `workerData` and the start's messages carry one there.
+- `resourceLimits` are ignored (`getResourceLimits()` is zeros), `worker.getHeapSnapshot()` is unsupported, and
+  `loopIdleTime` / `performance.eventLoopUtilization` of a thread are 0.
+- Threads do not count against the controller's `maxProcesses`; `hostExec.maxThreads` (default twice that) bounds
+  them: a thread past it fails to start (`'error'` ERR_WORKER_INIT_FAILED, then `'exit'` 1).
 
 ## Known differences from node
 
