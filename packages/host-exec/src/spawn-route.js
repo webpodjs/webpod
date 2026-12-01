@@ -1,0 +1,111 @@
+// Which of three ways a child process of a host node runs (design §8):
+//   node  another host node (the file is node, or a script whose shebang names node)
+// wasi an executable with a wasm build of the same version, on 's WASI runner
+//   guest everything else: the guest runs it (the agent's spawn), stdio / exit / signals passed through
+// Shared by the page Workers (fs: the 9P mount table) and the vm spike (fs: node:fs).
+//   route({ file, args, env, cwd }, { fs, execPath, wasm }) -> { kind: "node" | "wasi" | "guest", argv, file, wasm?, reason? }
+//   fs: { kind(path) -> "file" | "dir" | null (follows links, needs x for file), head(path, n) -> Uint8Array | null,
+//         text(path) -> string | null, realpath(path) -> string | null }
+//   wasm: has(name) for the wasm builds the page can run ("esbuild-wasip1@0.25.12")
+
+// 's platform-binary table: the x86-64 Linux executable -> the same version's wasm build. The version
+// comes from the package that ships the binary (esbuild/bin/esbuild is a hard link to the platform
+// package's binary after esbuild's postinstall, so both carry the version).
+export const WASI_TABLE = [
+  { test: /(?:^|\/)(?:@esbuild\/linux-x64|esbuild)\/bin\/esbuild$/, pkg: (p) => p.replace(/\/bin\/esbuild$/, "/package.json"), name: "esbuild-wasip1" },
+];
+
+export const SIGNALS = { SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGKILL: 9, SIGUSR1: 10, SIGUSR2: 12, SIGPIPE: 13, SIGALRM: 14, SIGTERM: 15 };
+const SHELLS = new Set(["sh", "bash", "dash"]);
+// node options the host cannot honour (design §11.1): the process goes to the guest.
+const GUEST_OPTIONS = /^--(?:inspect|debug|prof|cpu-prof|heap-prof|build-snapshot|experimental-sea-config|perf-|jitless|interpreted-frames-native-stack)/;
+
+const base = (p) => p.slice(p.lastIndexOf("/") + 1);
+const abs = (p, cwd) => (p.startsWith("/") ? p : (cwd.endsWith("/") ? cwd : cwd + "/") + p).replace(/\/\.\//g, "/");
+
+// execvp's lookup: a name with a slash is taken as is, otherwise the first executable file on PATH.
+export function which(file, env, cwd, fs) {
+  if (file.includes("/")) { const p = abs(file, cwd); return fs.kind(p) === "file" ? p : null; }
+  for (const dir of (env.PATH ?? "/usr/local/bin:/usr/bin:/bin").split(":")) {
+    const p = abs((dir || ".") + "/" + file, cwd);
+    if (fs.kind(p) === "file") return p;
+  }
+  return null;
+}
+
+// `sh -c "<one simple command>"`: words, quotes without expansions; no operators, redirections,
+// expansions, globs or assignments. sh would exec that command (dash and bash both do for the last
+// command of -c), so running it directly is the same process tree minus one guest sh.
+export function simpleCommand(s) {
+  const words = [];
+  let i = 0, w = null;
+  for (; i < s.length; i++) {
+    const c = s[i];
+    if (c === " " || c === "\t") { if (w !== null) { words.push(w); w = null; } continue; }
+    if (c === "'") { const j = s.indexOf("'", i + 1); if (j < 0) return null; w = (w ?? "") + s.slice(i + 1, j); i = j; continue; }
+    if (c === '"') { const j = s.indexOf('"', i + 1); if (j < 0) return null; const q = s.slice(i + 1, j); if (/[$`\\!]/.test(q)) return null; w = (w ?? "") + q; i = j; continue; }
+    if (/[|&;<>()$`\\*?[\]{}~#!\n\r]/.test(c)) return null;
+    if (c === "=" && words.length === 0) return null;
+    w = (w ?? "") + c;
+  }
+  if (w !== null) words.push(w);
+  return words.length ? words : null;
+}
+
+const dec = new TextDecoder();
+function shebang(head) {
+  if (!head || head[0] !== 0x23 || head[1] !== 0x21) return null;
+  let line = dec.decode(head.subarray(2)).split("\n")[0].trim();
+  if (!line) return null;
+  let parts = line.split(/[ \t]+/);
+  if (base(parts[0]) === "env") { parts = parts.slice(1); if (parts[0] === "-S") parts = parts.slice(1).join(" ").split(/[ \t]+/); }
+  return parts;
+}
+const isElf = (h) => h && h[0] === 0x7f && h[1] === 0x45 && h[2] === 0x4c && h[3] === 0x46;
+
+export function route({ file, args, env, cwd }, { fs, execPath, wasm }, depth = 0) {
+  const guest = (reason) => ({ kind: "guest", file, argv: args, reason });
+  if (depth > 4) return guest("nested too deep");
+  // The shell itself lives in the guest only: its name is enough.
+  if (SHELLS.has(base(file)) && args.length === 3 && args[1] === "-c") {
+    const words = simpleCommand(args[2]);
+    if (!words) return guest("shell script");
+    const r = route({ file: words[0], args: words, env, cwd }, { fs, execPath, wasm }, depth + 1);
+    return r.kind === "guest" ? guest(r.reason) : { ...r, via: "sh -c" };
+  }
+  const path = which(file, env, cwd, fs);
+  if (!path) return guest("not found on the host");
+  const real = fs.realpath(path) ?? path;
+  const node = (argv) => argv.slice(1).some((a) => GUEST_OPTIONS.test(a)) ? guest("node option") : { kind: "node", file: execPath, argv: [execPath, ...argv.slice(1)] };
+  if (real === execPath || path === execPath) return node(args);
+  const head = fs.head(path, 256);
+  const sb = shebang(head);
+  if (sb) {
+    if (base(sb[0]) !== "node") return guest("interpreter " + sb[0]);
+    return node([execPath, ...sb.slice(1), path, ...args.slice(1)]);
+  }
+  if (isElf(head)) {
+    for (const t of WASI_TABLE) {
+      if (!t.test.test(real) && !t.test.test(path)) continue;
+      let version;
+      try { version = JSON.parse(fs.text(t.pkg(t.test.test(path) ? path : real)) ?? "null")?.version; } catch {}
+      const w = version && t.name + "@" + version;
+      if (w && wasm.has(w)) return { kind: "wasi", file: path, wasm: w, argv: args };
+      return guest("no wasm build " + (w || t.name));
+    }
+    return guest("native executable");
+  }
+  return guest("not a host program");
+}
+
+// The route fs on a VFS of impl-fs.js (MountVfs / P9Vfs).
+export function vfsRouteFs(vfs) {
+  const S_IFMT = 0o170000, S_IFREG = 0o100000, S_IFDIR = 0o40000;
+  const read = (p, n) => { const fd = vfs.open(p, 0, 0); try { const b = new Uint8Array(n); const k = vfs.read(fd, b, 0, n, 0); return b.subarray(0, k); } finally { vfs.close(fd); } };
+  return {
+    kind: (p) => { try { const st = vfs.stat(p, true); const t = st.mode & S_IFMT; return t === S_IFDIR ? "dir" : t === S_IFREG && st.mode & 0o111 ? "file" : null; } catch { return null; } },
+    head: (p, n) => { try { return read(p, n); } catch { return null; } },
+    text: (p) => { try { const st = vfs.stat(p, true); return dec.decode(read(p, st.size)); } catch { return null; } },
+    realpath: (p) => { try { return vfs.realpath(p); } catch { return null; } },
+  };
+}

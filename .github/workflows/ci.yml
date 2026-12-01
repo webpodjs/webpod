@@ -29,6 +29,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      # Node's source for @webpodjs/host-exec's build (node-version.json pins it).
+      - uses: actions/cache@v4
+        with:
+          path: packages/host-exec/.cache
+          key: host-exec-node-src-${{ hashFiles('packages/host-exec/node-version.json') }}
       - run: npm install
       - run: npm run build
       - run: npm test
@@ -44,6 +49,11 @@ jobs:
         with:
           node-version: 22
       - run: cargo build -p webpod-agent
+      # Node's source for @webpodjs/host-exec's build (node-version.json pins it).
+      - uses: actions/cache@v4
+        with:
+          path: packages/host-exec/.cache
+          key: host-exec-node-src-${{ hashFiles('packages/host-exec/node-version.json') }}
       - run: npm install
       - run: npm run build
       - run: npm test

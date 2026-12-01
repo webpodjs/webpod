@@ -6,6 +6,7 @@
     "packages/sdk",
     "packages/fs-worker",
     "packages/net-worker",
+    "packages/host-exec",
     "packages/react",
     "packages/vite-plugin",
     "packages/e2e",

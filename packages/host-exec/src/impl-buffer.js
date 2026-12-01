@@ -1,0 +1,89 @@
+// internalBinding('buffer') (node_buffer.cc semantics).
+import { impls } from "./impls.js";
+const te = new TextEncoder();
+const utf8d = new TextDecoder("utf-8");
+const u16d = new TextDecoder("utf-16le");
+const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const B64U = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+const B64REV = new Int16Array(256).fill(-1);
+for (let i = 0; i < 64; i++) { B64REV[B64.charCodeAt(i)] = i; B64REV[B64U.charCodeAt(i)] = i; }
+const u8 = (v) => (v instanceof Uint8Array ? v : new Uint8Array(v.buffer, v.byteOffset, v.byteLength));
+export function latin1(bytes, s = 0, e = bytes.length) { let out = ""; for (let i = s; i < e; i += 8192) out += String.fromCharCode.apply(null, bytes.subarray(i, Math.min(e, i + 8192))); return out; }
+export function b64encode(bytes, url) {
+  const A = url ? B64U : B64; let out = "", i = 0;
+  for (; i + 2 < bytes.length; i += 3) { const n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2]; out += A[n >> 18] + A[(n >> 12) & 63] + A[(n >> 6) & 63] + A[n & 63]; }
+  if (i < bytes.length) { const n = (bytes[i] << 16) | ((bytes[i + 1] ?? 0) << 8); out += A[n >> 18] + A[(n >> 12) & 63] + (i + 1 < bytes.length ? A[(n >> 6) & 63] : url ? "" : "=") + (url ? "" : "="); }
+  return out;
+}
+/** Lenient base64/base64url decode as node does (skips characters outside the alphabet, stops at '='). */
+export function b64decode(str) {
+  const out = new Uint8Array(((str.length + 3) >> 2) * 3); let n = 0, acc = 0, bits = 0;
+  for (let i = 0; i < str.length; i++) { const c = str.charCodeAt(i); if (c === 61) break; const v = c < 256 ? B64REV[c] : -1; if (v < 0) continue; acc = (acc << 6) | v; bits += 6; if (bits >= 8) { bits -= 8; out[n++] = (acc >> bits) & 255; } }
+  return out.subarray(0, n);
+}
+export function hexdecode(str) { const out = new Uint8Array(str.length >> 1); let n = 0; for (; n < out.length; n++) { const v = parseInt(str.substr(n * 2, 2), 16); if (!/^[0-9a-fA-F]{2}$/.test(str.substr(n * 2, 2))) break; out[n] = v; } return out.subarray(0, n); }
+export function encodeString(str, enc) {
+  switch (enc) {
+    case "utf8": case "utf-8": return te.encode(str);
+    case "ucs2": case "ucs-2": case "utf16le": case "utf-16le": { const o = new Uint8Array(str.length * 2); for (let i = 0; i < str.length; i++) { const c = str.charCodeAt(i); o[i * 2] = c & 255; o[i * 2 + 1] = c >> 8; } return o; }
+    case "latin1": case "binary": case "ascii": { const o = new Uint8Array(str.length); for (let i = 0; i < str.length; i++) o[i] = str.charCodeAt(i) & 255; return o; }
+    case "base64": case "base64url": return b64decode(str);
+    case "hex": return hexdecode(str);
+    default: return te.encode(str);
+  }
+}
+const ENC = ["ascii", "utf8", "base64", "ucs2", "latin1", "hex", "buffer", "base64url"]; // internal/util enum encodings? (node: enum encoding)
+function indexOf(hay, needle, from, forward) {
+  const n = hay.length, m = needle.length;
+  if (from < 0) from += n; if (from < 0) from = forward ? 0 : -1; if (from >= n && forward) return m === 0 ? n : -1;
+  if (m === 0) return Math.min(Math.max(from, 0), n);
+  if (forward) { outer: for (let i = Math.max(from, 0); i <= n - m; i++) { for (let j = 0; j < m; j++) if (hay[i + j] !== needle[j]) continue outer; return i; } }
+  else { outer2: for (let i = Math.min(from, n - m); i >= 0; i--) { for (let j = 0; j < m; j++) if (hay[i + j] !== needle[j]) continue outer2; return i; } }
+  return -1;
+}
+const writeAt = (buf, bytes, offset, length) => { const k = Math.min(bytes.length, length ?? buf.length - offset, buf.length - offset); buf.set(bytes.subarray(0, k), offset); return k; };
+Object.assign(impls, {
+  buffer: (ctx, b) => ({
+    setBufferPrototype: (p) => { ctx.bufferPrototype = p; },
+    createUnsafeArrayBuffer: (size) => new ArrayBuffer(size),
+    byteLengthUtf8: (s) => { let n = 0; for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); if (c < 0x80) n += 1; else if (c < 0x800) n += 2; else if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length && (s.charCodeAt(i + 1) & 0xfc00) === 0xdc00) { n += 4; i++; } else n += 3; } return n; },
+    compare: (a, c) => { a = u8(a); c = u8(c); const n = Math.min(a.length, c.length); for (let i = 0; i < n; i++) if (a[i] !== c[i]) return a[i] < c[i] ? -1 : 1; return a.length === c.length ? 0 : a.length < c.length ? -1 : 1; },
+    compareOffset: (src, tgt, ts, ss, te_, se) => { src = u8(src); tgt = u8(tgt); const a = src.subarray(ss, se), c = tgt.subarray(ts, te_); const n = Math.min(a.length, c.length); for (let i = 0; i < n; i++) if (a[i] !== c[i]) return a[i] < c[i] ? -1 : 1; return a.length === c.length ? 0 : a.length < c.length ? -1 : 1; },
+    copy: (src, tgt, ts, ss, nb) => { u8(tgt).set(u8(src).subarray(ss, ss + nb), ts); return nb; },
+    fill: (buf, val, start, end, encoding) => {
+      buf = u8(buf); if (end > buf.length || start > end) return -2;
+      if (typeof val === "number") { buf.fill(val & 255, start, end); return; }
+      const bytes = typeof val === "string" ? encodeString(val, encoding) : u8(val);
+      if (bytes.length === 0) return -1;
+      for (let i = start; i < end; i += bytes.length) buf.set(bytes.subarray(0, Math.min(bytes.length, end - i)), i);
+    },
+    isAscii: (v) => u8(v).every((x) => x < 128),
+    isUtf8: (v) => { try { new TextDecoder("utf-8", { fatal: true }).decode(u8(v)); return true; } catch { return false; } },
+    indexOfString: (buf, val, from, enc, dir) => indexOf(u8(buf), encodeString(val, ENC[enc] ?? enc), from, dir),
+    indexOfBuffer: (buf, val, from, enc, dir) => indexOf(u8(buf), u8(val), from, dir),
+    indexOfNumber: (buf, num, from, dir) => indexOf(u8(buf), new Uint8Array([num & 255]), from, dir),
+    swap16: (x) => { x = u8(x); for (let i = 0; i + 1 < x.length; i += 2) { const t = x[i]; x[i] = x[i + 1]; x[i + 1] = t; } },
+    swap32: (x) => { x = u8(x); for (let i = 0; i + 3 < x.length; i += 4) { x.subarray(i, i + 4).reverse(); } },
+    swap64: (x) => { x = u8(x); for (let i = 0; i + 7 < x.length; i += 8) { x.subarray(i, i + 8).reverse(); } },
+    atob: (s) => { s = String(s).replace(/[\t\n\f\r ]/g, ""); if (s.length % 4 === 0) s = s.replace(/==?$/, ""); if (s.length % 4 === 1) return -1; if (/[^A-Za-z0-9+/]/.test(s)) return -2; return latin1(b64decode(s)); },
+    btoa: (s) => { s = String(s); for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) > 255) return -1; return b64encode(encodeString(s, "latin1")); },
+    asciiSlice(s, e) { const x = u8(this); let o = ""; for (let i = s; i < e; i++) o += String.fromCharCode(x[i] & 127); return o; },
+    latin1Slice(s, e) { return latin1(u8(this), s, e); },
+    utf8Slice(s, e) { return utf8d.decode(u8(this).subarray(s, e)); },
+    ucs2Slice(s, e) { const x = u8(this).subarray(s, e); return u16d.decode(x.subarray(0, x.length & ~1)); },
+    hexSlice(s, e) { const x = u8(this); let o = ""; for (let i = s; i < e; i++) o += (x[i] < 16 ? "0" : "") + x[i].toString(16); return o; },
+    base64Slice(s, e) { return b64encode(u8(this).subarray(s, e), false); },
+    base64urlSlice(s, e) { return b64encode(u8(this).subarray(s, e), true); },
+    // *WriteStatic take the buffer first; the others are prototype methods (this = buffer).
+    asciiWriteStatic: (x, str, off, len) => writeAt(u8(x), encodeString(str, "latin1"), off, len),
+    latin1WriteStatic: (x, str, off, len) => writeAt(u8(x), encodeString(str, "latin1"), off, len),
+    base64Write(str, off, len) { return writeAt(u8(this), b64decode(str), off, len); },
+    base64urlWrite(str, off, len) { return writeAt(u8(this), b64decode(str), off, len); },
+    hexWrite(str, off, len) { return writeAt(u8(this), hexdecode(str), off, len); },
+    ucs2Write(str, off, len) { const x = u8(this); len = Math.min(len ?? x.length - off, x.length - off) & ~1; return writeAt(x, encodeString(str, "ucs2"), off, len); },
+    utf8WriteStatic(x, str, off, len) {
+      x = u8(x); len = Math.min(len ?? x.length - off, x.length - off);
+      const r = te.encodeInto(str, x.subarray(off, off + len)); return r.written;
+    },
+  }),
+});

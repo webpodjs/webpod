@@ -86,6 +86,32 @@ jobs:
           path: packages/e2e/test-results/probe/
           if-no-files-found: ignore
 
+  # Host mode's node Worker (@webpodjs/host-exec): packages/host-exec/test/cases.js as host processes.
+  host-exec:
+    name: host-exec (${{ matrix.browser }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, webkit]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      # Node's source tarball of node-version.json (the build checks its sha256).
+      - uses: actions/cache@v4
+        with:
+          path: packages/host-exec/.cache
+          key: host-exec-node-src-${{ hashFiles('packages/host-exec/node-version.json') }}
+      - run: npm run build -w @webpodjs/abi -w @webpodjs/host-exec
+      - run: npx playwright install --with-deps ${{ matrix.browser }}
+      - run: npm run test:browser -w @webpodjs/host-exec
+        env:
+          BROWSERS: ${{ matrix.browser }}
+
   matrix:
     needs: [playwright, macos]
     if: always()

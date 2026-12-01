@@ -1,0 +1,318 @@
+// Sockets for Node's lib: stream_wrap, tcp_wrap, tls_wrap, cares_wrap, and crypto's SecureContext.
+// Everything sits on ctx.host.net, a "virtual stream" service (the net Worker in the browser, node's
+// net/tls in the vm spike):
+//   lookup(hostname, family)          -> [address, ...]   (the net Worker's fake-IP table; sync)
+//   connect(address, port, events)    -> stream            events: onconnect(status), ondata(bytes),
+//                                                                  onend(), onerror(errno)
+//   stream.write(bytes) / end() / close() / pause() / resume()
+//   stream.startTLS({ servername, alpn }, cb(err, { alpn }))
+// TLS is not done here (design §7.1): after startTLS the stream carries plaintext and whoever serves
+// the stream (the net Worker: intercepted HTTPS -> fetch) speaks TLS or HTTPS on our behalf, and the
+// browser verifies the certificate. So TLSWrap only marks the switch and reports a synthetic peer.
+import { impls } from "./impls.js";
+
+let asyncIds = 1000;
+const UV_EOF = -4095, UV_EPIPE = -32, UV_ENOTSUP = -95, UV_EINVAL = -22, UV_EAI_NONAME = -3008, UV_ECANCELED = -125;
+
+/** Keeps the loop alive while a handle is ref'ed and active (reading or with requests in flight), as libuv. */
+class Liveness {
+  constructor(loop) { this.loop = loop; this.ref = true; this.reading = false; this.pending = 0; this.closed = false; this.counted = false; }
+  update() {
+    const want = this.ref && !this.closed && (this.reading || this.pending > 0);
+    if (want === this.counted) return;
+    this.counted = want;
+    if (want) this.loop.ref(); else this.loop.unref();
+  }
+}
+
+Object.assign(impls, {
+  stream_wrap: (ctx, b) => {
+    ctx.streamBaseState = b.streamBaseState;
+    class WriteWrap { getAsyncId() { return (this._id ??= asyncIds++); } }
+    class ShutdownWrap { getAsyncId() { return (this._id ??= asyncIds++); } }
+    class LibuvStreamWrap {}
+    return { streamBaseState: b.streamBaseState, WriteWrap, ShutdownWrap, LibuvStreamWrap };
+  },
+
+  tcp_wrap: (ctx, b) => {
+    const net = () => ctx.host.net ?? (() => { throw ctx.unsupported?.("sockets") ?? new Error("no network in host mode"); })();
+    const state = () => ctx.streamBaseState ?? ctx.internalBinding("stream_wrap").streamBaseState;
+    // Like a libuv request or a closing handle, a deferred completion keeps the loop alive until it ran.
+    const later = (f) => { ctx.loop.ref(); ctx.host.defer(() => { ctx.loop.refs--; ctx.loop.callback(f); }); };
+    ctx.loop.later = later;
+    const Buffer = () => ctx.requireBuiltin("buffer").Buffer;
+
+    /** The part of a StreamBase both TCP and TLSWrap share: reads into onread, writes into a sink. */
+    class StreamBase {
+      constructor() { this.bytesRead = 0; this.bytesWritten = 0; this.fd = -1; this.writeQueueSize = 0; this.reading = false; this.queue = []; this.ended = false; }
+      get isStreamBase() { return true; }
+      getAsyncId() { return (this._asyncId ??= asyncIds++); }
+      getProviderType() { return 0; }
+      // Data or EOF/error arriving from the stream: straight to onread while reading, else queued.
+      deliver(item) { if (this.reading && this.queue.length === 0) this.emitRead(item); else this.queue.push(item); }
+      emitRead(item) {
+        const s = state();
+        if (typeof item === "number") { s[0] = item; this.onread?.(undefined); return; }
+        const ab = new ArrayBuffer(item.length);
+        new Uint8Array(ab).set(item);
+        this.bytesRead += item.length;
+        s[0] = item.length; s[1] = 0;
+        this.onread?.(ab);
+      }
+      flush() { while (this.reading && this.queue.length) this.emitRead(this.queue.shift()); }
+      writeBytes(req, bytes) {
+        const s = state();
+        s[2] = bytes.length; s[3] = 0;
+        if (this.sinkClosed()) return UV_EPIPE;
+        this.bytesWritten += bytes.length;
+        this.sink(Uint8Array.from(bytes));
+        return 0;
+      }
+      writeBuffer(req, buf) { return this.writeBytes(req, new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)); }
+      writeUtf8String(req, s) { return this.writeBuffer(req, Buffer().from(s, "utf8")); }
+      writeAsciiString(req, s) { return this.writeBuffer(req, Buffer().from(s, "latin1")); }
+      writeLatin1String(req, s) { return this.writeBuffer(req, Buffer().from(s, "latin1")); }
+      writeUcs2String(req, s) { return this.writeBuffer(req, Buffer().from(s, "ucs2")); }
+      writev(req, chunks, allBuffers) {
+        const parts = [];
+        if (allBuffers) for (const c of chunks) parts.push(c);
+        else for (let i = 0; i < chunks.length; i += 2) parts.push(typeof chunks[i] === "string" ? Buffer().from(chunks[i], chunks[i + 1]) : chunks[i]);
+        const all = Buffer().concat(parts);
+        return this.writeBuffer(req, all);
+      }
+      useUserBuffer() { throw ctx.unsupported?.("onread with a user buffer") ?? new Error("useUserBuffer is not supported in host mode"); }
+    }
+
+    class TCP extends StreamBase {
+      constructor(type) {
+        super();
+        this.type = type; this.live = new Liveness(ctx.loop); this.stream = null; this.peer = null; this.tls = null;
+      }
+      ref() { this.live.ref = true; this.live.update(); }
+      unref() { this.live.ref = false; this.live.update(); }
+      hasRef() { return this.live.ref; }
+      sinkClosed() { return !this.stream || this.live.closed; }
+      sink(bytes) { this.stream.write(bytes); }
+      // Where reads go: this handle, or the TLSWrap that took it over.
+      target() { return this.tls ?? this; }
+      connect(req, address, port) { return this.connectTo(req, address, port, "IPv4"); }
+      connect6(req, address, port) { return this.connectTo(req, address, port, "IPv6"); }
+      connectTo(req, address, port, family) {
+        this.peer = { address, port, family };
+        this.live.pending++; this.live.update();
+        let done = false;
+        const complete = (status) => { if (done) return; done = true; this.live.pending--; this.live.update(); ctx.loop.callback(() => req.oncomplete(status, this, req, true, true)); };
+        this.stream = net().connect(address, port, {
+          onconnect: (status) => complete(status),
+          ondata: (bytes) => ctx.loop.callback(() => { const t = this.target(); t.deliver(bytes); }),
+          onend: () => ctx.loop.callback(() => this.target().deliver(UV_EOF)),
+          onerror: (errno) => { if (!done) complete(errno); else ctx.loop.callback(() => this.target().deliver(errno)); },
+        });
+        return 0;
+      }
+      readStart() { this.reading = true; this.live.reading = true; this.live.update(); this.stream?.resume(); if (this.queue.length) later(() => this.flush()); return 0; }
+      readStop() { this.reading = false; this.live.reading = false; this.live.update(); this.stream?.pause(); return 0; }
+      shutdown(req) {
+        this.live.pending++; this.live.update();
+        this.stream?.end();
+        later(() => { this.live.pending--; this.live.update(); req.oncomplete(0); });
+        return 0;
+      }
+      close(cb) {
+        if (this.live.closed) return;
+        this.live.closed = true; this.live.update();
+        this.stream?.close();
+        this.server?.close();
+        later(() => { if (typeof cb === "function") cb(); });
+      }
+      reset(cb) { this.close(cb); return 0; }
+      getsockname(out) {
+        if (this.bound) { Object.assign(out, { address: this.bound.address, family: this.bound.family, port: this.bound.port }); return 0; }
+        out.address = this.peer?.family === "IPv6" ? "::1" : "10.0.2.15"; out.family = this.peer?.family ?? "IPv4"; out.port = (this._lport ??= 40000 + (asyncIds % 20000)); return 0;
+      }
+      getpeername(out) { if (!this.peer) return UV_EINVAL; Object.assign(out, this.peer); return 0; }
+      setNoDelay() { return 0; }
+      setKeepAlive() { return 0; }
+      setBlocking() { return 0; }
+      setSimultaneousAccepts() {}
+      open() { return UV_EINVAL; }
+      // Servers (design §7.2): host.net.listen registers the port where the page's connections (preview, HMR,
+      // pod.fetch) arrive; each one becomes a TCP handle handed to onconnection.
+      bind(address, port) { this.bound = { address, port, family: "IPv4" }; return 0; }
+      bind6(address, port) { this.bound = { address, port, family: "IPv6" }; return 0; }
+      listen(backlog) {
+        if (!this.bound) this.bound = { address: "0.0.0.0", port: 0, family: "IPv4" };
+        const r = net().listen?.(this.bound.address, this.bound.port, (peer, attach) => {
+          const c = new TCP(0);
+          c.peer = peer;
+          c.stream = attach({
+            ondata: (bytes) => ctx.loop.callback(() => c.target().deliver(bytes)),
+            onend: () => ctx.loop.callback(() => c.target().deliver(UV_EOF)),
+            onerror: (errno) => ctx.loop.callback(() => c.target().deliver(errno)),
+          });
+          ctx.loop.callback(() => this.onconnection?.(0, c));
+        });
+        if (!r) return UV_ENOTSUP;
+        if (r.error) return r.error;
+        this.server = r;
+        this.bound.port = r.port;
+        this.live.reading = true; this.live.update();
+        return 0;
+      }
+    }
+    class TCPConnectWrap { getAsyncId() { return (this._id ??= asyncIds++); } }
+    ctx.TCPStreamBase = StreamBase;
+    return { TCP, TCPConnectWrap, constants: b.constants };
+  },
+
+  tls_wrap: (ctx, b) => {
+    const StreamBase = ctx.TCPStreamBase ?? (ctx.internalBinding("tcp_wrap"), ctx.TCPStreamBase);
+    class TLSWrap extends StreamBase {
+      constructor(parent, isServer) {
+        super();
+        this.parent = parent; this.isServer = isServer; this.servername = undefined; this.alpnList = []; this.secure = false; this.pendingWrites = []; this.alpn = false;
+        parent.tls = this;
+        // Anything the parent had queued before the takeover is the TLS stream's now.
+        this.queue.push(...parent.queue.splice(0));
+      }
+      readStart() { this.reading = true; this.parent.readStart(); if (this.queue.length) ctx.loop.later(() => this.flush()); return 0; }
+      readStop() { this.reading = false; return this.parent.readStop(); }
+      sinkClosed() { return this.parent.sinkClosed(); }
+      sink(bytes) { if (this.secure) this.parent.sink(bytes); else this.pendingWrites.push(bytes); }
+      shutdown(req) { return this.parent.shutdown(req); }
+      start() {
+        if (this.isServer) throw ctx.unsupported?.("TLS servers") ?? new Error("TLS servers are not supported in host mode");
+        const stream = this.parent.stream;
+        if (!stream) return;
+        this.parent.live.pending++; this.parent.live.update();
+        stream.startTLS({ servername: this.servername, alpn: this.alpnList }, (err, info) => ctx.loop.callback(() => {
+          this.parent.live.pending--; this.parent.live.update();
+          if (err) {
+            const e = new Error(err.message ?? String(err));
+            e.code = err.code ?? "ECONNRESET";
+            this.onerror?.(e);
+            return;
+          }
+          this.secure = true;
+          this.alpn = info?.alpn || false;
+          for (const w of this.pendingWrites.splice(0)) this.parent.sink(w);
+          this.onhandshakedone?.();
+        }));
+      }
+      setServername(name) { this.servername = name; }
+      getServername() { return this.servername ?? false; }
+      setALPNProtocols(buf) {
+        // Wire format: length-prefixed names.
+        const u8 = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+        const list = [];
+        for (let i = 0; i < u8.length; ) { const n = u8[i]; list.push(new TextDecoder().decode(u8.subarray(i + 1, i + 1 + n))); i += 1 + n; }
+        this.alpnList = list;
+      }
+      getALPNNegotiatedProtocol() { return this.alpn; }
+      setVerifyMode() {}
+      // The browser (or the serving side of the stream) verified the chain; nothing to report.
+      verifyError() { return null; }
+      getPeerCertificate() {
+        const cn = this.servername ?? "localhost";
+        return { subject: { CN: cn }, issuer: { CN: "verified by the host browser" }, subjectaltname: "DNS:" + cn, valid_from: "", valid_to: "", fingerprint: "", fingerprint256: "", serialNumber: "", raw: undefined };
+      }
+      getPeerX509Certificate() { return undefined; }
+      getCertificate() { return null; }
+      getX509Certificate() { return undefined; }
+      getCipher() { return { name: "TLS_AES_128_GCM_SHA256", standardName: "TLS_AES_128_GCM_SHA256", version: "TLSv1.3" }; }
+      getProtocol() { return "TLSv1.3"; }
+      getEphemeralKeyInfo() { return {}; }
+      getSharedSigalgs() { return []; }
+      getSession() { return undefined; }
+      getTLSTicket() { return undefined; }
+      getFinished() { return undefined; }
+      getPeerFinished() { return undefined; }
+      isSessionReused() { return false; }
+      setSession() {}
+      loadSession() {}
+      newSessionDone() {}
+      destroySSL() {}
+      endParser() {}
+      receive() {}
+      requestOCSP() {}
+      setOCSPResponse() {}
+      setKeyCert() {}
+      certCbDone() {}
+      setMaxSendFragment() { return 1; }
+      enableCertCb() {} enableALPNCb() {} enableKeylogCallback() {} enableSessionCallbacks() {} enableTrace() {} enablePskCallback() {} setPskIdentityHint() {}
+      writesIssuedByPrevListenerDone() {}
+      renegotiate() { throw ctx.unsupported?.("TLS renegotiation") ?? new Error("TLS renegotiation is not supported in host mode"); }
+      exportKeyingMaterial() { throw ctx.unsupported?.("tls exportKeyingMaterial") ?? new Error("exportKeyingMaterial is not supported in host mode"); }
+    }
+    return { TLSWrap, wrap: (handle, context, isServer) => new TLSWrap(handle, isServer), HAVE_SSL_TRACE: 0 };
+  },
+
+  cares_wrap: (ctx, b) => {
+    class GetAddrInfoReqWrap { getAsyncId() { return (this._id ??= asyncIds++); } }
+    class GetNameInfoReqWrap { getAsyncId() { return (this._id ??= asyncIds++); } }
+    class QueryReqWrap { getAsyncId() { return (this._id ??= asyncIds++); } }
+    const noQuery = () => UV_ENOTSUP;
+    class ChannelWrap {
+      constructor(timeout, tries) { this.servers = []; }
+      getServers() { return this.servers; }
+      setServers(s) { this.servers = s; return 0; }
+      setLocalAddress() {}
+      cancel() {}
+      getAsyncId() { return (this._id ??= asyncIds++); }
+    }
+    for (const q of ["getHostByAddr", "queryA", "queryAny", "queryAaaa", "queryCaa", "queryCname", "queryMx", "queryNaptr", "queryNs", "queryPtr", "querySrv", "querySoa", "queryTlsa", "queryTxt"]) ChannelWrap.prototype[q] = noQuery;
+    return {
+      ...b, GetAddrInfoReqWrap, GetNameInfoReqWrap, QueryReqWrap, ChannelWrap,
+      getaddrinfo: (req, hostname, family, hints, order) => {
+        ctx.loop.ref();
+        ctx.host.defer(() => {
+          ctx.loop.refs--;
+          let list;
+          try { list = ctx.host.net?.lookup(hostname, family) ?? []; } catch { list = []; }
+          ctx.loop.callback(() => (list.length ? req.oncomplete(0, list) : req.oncomplete(UV_EAI_NONAME)));
+        });
+        return 0;
+      },
+      // uv_inet_pton(AF_INET6): 16 bytes, or null when it is not an IPv6 address
+      convertIpv6StringToBuffer: (ip) => {
+        let s = String(ip), tail = [];
+        const v4 = /(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(s);
+        if (v4) { tail = v4.slice(1).map(Number); if (tail.some((x) => x > 255)) return null; s = s.slice(0, v4.index) + "0:0"; }
+        const halves = s.split("::");
+        if (halves.length > 2) return null;
+        const part = (h) => (h ? h.split(":") : []);
+        const head = part(halves[0]), rest = halves.length === 2 ? part(halves[1]) : [];
+        const groups = halves.length === 2 ? [...head, ...Array(8 - head.length - rest.length).fill("0"), ...rest] : head;
+        if (groups.length !== 8 || groups.some((g) => !/^[0-9a-f]{1,4}$/i.test(g))) return null;
+        const out = ctx.requireBuiltin("buffer").Buffer.alloc(16);
+        groups.forEach((g, i) => { const n = parseInt(g, 16); out[2 * i] = n >> 8; out[2 * i + 1] = n & 255; });
+        if (v4) out.set(tail, 12);
+        return out;
+      },
+      getnameinfo: (req, address, port) => { ctx.loop.ref(); ctx.host.defer(() => { ctx.loop.refs--; ctx.loop.callback(() => req.oncomplete(0, "localhost", String(port))); }); return 0; },
+      canonicalizeIP: (ip) => {
+        const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+        if (m && m.slice(1).every((x) => Number(x) < 256)) return m.slice(1).map(Number).join(".");
+        return ip.includes(":") ? ip.toLowerCase() : undefined;
+      },
+      strerror: (code) => ctx.internalBinding("uv").getErrorMessage?.(code) ?? "DNS error " + code,
+    };
+  },
+});
+
+// crypto.SecureContext: holds options only; TLS is done by whoever serves the stream (see above).
+const cryptoBase = impls.crypto;
+impls.crypto = (ctx, b, ref) => {
+  const base = cryptoBase(ctx, b, ref);
+  class SecureContext {
+    init(secureProtocol, minVersion, maxVersion) { this.min = minVersion; this.max = maxVersion; }
+    getMinProto() { return this.min ?? 0x0303; }
+    getMaxProto() { return this.max ?? 0x0304; }
+    close() {}
+  }
+  for (const m of ["setKey", "setCert", "addCACert", "setAllowPartialTrustChain", "addCRL", "addRootCerts", "setCipherSuites", "setCiphers", "setSigalgs", "setECDHCurve", "setDHParam", "setMaxProto", "setMinProto", "setOptions", "setSessionIdContext", "setSessionTimeout", "loadPKCS12", "setTicketKeys", "enableTicketKeyCallback", "setEngineKey", "setClientCertEngine"]) SecureContext.prototype[m] = function () {};
+  SecureContext.prototype.getTicketKeys = () => undefined;
+  SecureContext.prototype.getCertificate = () => null;
+  SecureContext.prototype.getIssuer = () => null;
+  return { ...base, SecureContext, getRootCertificates: () => [], getBundledRootCertificates: () => [], getExtraCACertificates: () => [], getSystemCACertificates: () => [] };
+};

@@ -1,0 +1,112 @@
+# @webpodjs/host-exec
+
+Host mode's node: Node's own `lib/` (MIT, exactly the
+image's version) on `internalBinding()` implementations of ours, one dedicated Worker per node process. The
+SDK's HostExec controller starts these Workers; the design is
+
+**Private, not published yet.** The release gets host mode only with the execution origin (step 7). Host mode is
+off by default; nothing else in the repository uses this package unless `hostExec` is turned on.
+
+| Path | What |
+|---|---|
+| `src/boot.js`, `src/bindings.js`, `src/impls.js`, `src/impl-*.js` | Node's bootstrap on our bindings; each binding function we have not written is a traced stub |
+| `src/p9-vfs.js` | 9P2000.L client and the synchronous VFS over it; the mount table |
+| `src/spawn-route.js` | where a child process runs: another host node, or the guest |
+| `src/ro-tree.js` | the read-only tree mounted at `/` under the 9P mounts |
+| `src/pipe.js` | the stdin pipe in a SharedArrayBuffer |
+| `src/worker.js` | the Worker entry (protocol below) |
+| `node-version.json` | the node this is built for: version, the image, the source tarball's sha256 |
+| `node-ref/bindings.json` | the data of that node's internal bindings (constants, option tables, error maps) |
+| `test/` | the browser tests: an in-memory 9P server, a small controller, the cases |
+
+Not in this step: the network (sockets go to the net Worker in step 3), the WASI runner and the napi-wasm
+substitutes (step 4: `node:wasi` and every `.node` throw `ERR_WEBPOD_HOST_UNSUPPORTED`), listening ports and
+`fs.watch` events (step 5). ES modules load from blob: URLs; the Service Worker loader of design §6 replaces
+`host.importModule` / `host.moduleUrl` in `src/worker.js` later. Module graphs with cycles are unsupported until then.
+
+## Build
+
+```sh
+npm run build -w @webpodjs/abi -w @webpodjs/host-exec # also part of the root npm run build
+```
+
+The build takes Node's source from `$NODE_SRC` (an unpacked `node-v<version>` tree) or downloads the release
+tarball of `node-version.json` into `.cache/` and checks its sha256. It fails when the pins disagree: the
+image in `images/node/source`, the version in the source's `src/node_version.h` and the node that dumped
+`node-ref/bindings.json` must all be the one in `node-version.json`.
+
+To move to another node: change `images/node/source`, then `node-version.json` (version, image, tarball URL
+and sha256 from nodejs.org's `SHASUMS256.txt`), then on exactly that node run `npm run gen-ref -w @webpodjs/host-exec`
+and compare the binding functions it lists with ours.
+
+`dist/`: `worker.js` with its modules (`p9-vfs.js`, `pipe.js`, `spawn-route.js`, `ro-tree.js`, `abi/`),
+`host-node.js` (the bindings, classic script), `node-lib.json` (Node's lib, 8.6 MB), `node-ref.js`,
+`LICENSE.node` (Node's LICENSE as released) and `THIRD_PARTY_NOTICES.md`.
+
+## Tests
+
+```sh
+npx playwright install chromium webkit
+npm run test:browser -w @webpodjs/host-exec # BROWSERS=chromium,webkit,firefox to choose
+node packages/host-exec/test/run.mjs --native # the same cases on the local node: checks the expectations
+node packages/host-exec/test/run.mjs --serve 8124 # then open http://localhost:8124/test/page.html?only=eval,cjs
+```
+
+`test/cases.js`: `node -e` / `-p`, stdin, scripts, exit codes (exit, exitCode, uncaught exceptions and
+rejections, handlers), CommonJS, ES modules (TLA, `import()` from CommonJS, `"type": "module"`, exports maps),
+fs over 9P (sync, callbacks, promises, streams, symlinks, binary data), process, timers and their order, child
+processes (spawnSync with input, spawn, a child seeing the parent's writes), zlib and crypto. CI runs them in
+Chromium and WebKit (`.github/workflows/e2e.yml`, job `host-exec`).
+
+The 9P server of the tests is `test/p9-mem.js` (in memory, the FS Worker's ring layout and generation word), so
+the tests do not depend on the FS Worker's wasm build. Against the real FS Worker host sessions (step 1) the
+SDK's tests take over.
+
+## Worker protocol (1)
+
+A classic Worker: `new Worker(".../dist/worker.js")`. It loads `host-node.js`, `node-ref.js` and
+`node-lib.json` from its own directory, which must be served with COOP/COEP (SharedArrayBuffer, Atomics.wait).
+
+Controller -> Worker:
+
+- `{ type: "boot", protocol: 1, mounts, ctl, pids?, tree?, options? }`, answered by `{ type: "booted" }` or
+  `{ type: "error", message }`. A pre-warmed Worker is one that has booted and waits for `start`.
+  - `mounts`: `[{ prefix: "/workspace", session: { memory, req, rep, gen? } }]`, one 9P session each: the
+    request ring at byte `req` and the reply ring at byte `rep` of `memory` (`@webpodjs/abi` rings), and
+    `gen` the byte offset of the generation word the server bumps when another client changed the tree (no
+    `gen`: nothing is cached).
+  - `ctl`: a SharedArrayBuffer of 8 bytes plus the largest spawnSync result (spawnSync below).
+  - `pids`: a SharedArrayBuffer whose Int32 [0] is the next pid; children take theirs with `Atomics.add`.
+  - `tree`: the read-only tree at `/` (format in `src/ro-tree.js`); without it `/` has only
+    `/usr/local/bin/node`.
+  - `options`: `msize`, `pipeline` (default true), `clientSpinUs`, `batchTurns`, `debug`.
+- `{ type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port? }`: `argv[0]` is node's path;
+  `stdin` a pipe (`src/pipe.js`) or null (EOF). With `port` (a child process) stdio and the exit go to the
+  port, otherwise to the controller.
+- A signal is `terminate()`: host processes take the default action of every signal.
+
+Worker -> its owner (the port, or the controller):
+
+- `{ type: "out", fd: 1 | 2, data: Uint8Array }` (transferred), then `{ type: "exit", code, signal: null }`
+  after every `out`.
+
+Worker -> controller (child processes, design §8):
+
+- `{ type: "spawn", pid, ppid, runner: "node" | "guest", argv, file, env, cwd, stdio, stdin, port }`: start it;
+  `port` (transferred) is the parent's, and the child's `out` / `exit` go there. A node child gets `stdin`
+  (its pipe, which the parent writes); for a guest child the parent sends `{ type: "stdin", data }`,
+  `{ type: "stdin-end" }` and `{ type: "kill", signal }` on the port.
+- `{ type: "spawnSync",...the same without port, stdin, input, timeout, maxBuffer, killSignal }`: the parent
+  blocks until the controller writes the result into `ctl`: from byte 8 a u32 length, that JSON
+  `{ pid, status, signal, error, segs: [[kind, length]] }`, then the segments (kind 1 / 2 the pipes, -1 / -2
+  output to write to the parent's own stdout / stderr), then stores 1 in Int32 [0] of `ctl` and notifies it.
+- `{ type: "reap", pid }` (a child the parent saw exit) and `{ type: "kill", pid, signal }` (a node child):
+  terminate that Worker.
+
+Reserved for later steps: `fallback` (`{ type: "fallback", reason, rerun }`, design §11.3), `fsevent`,
+`listen` / `net-connect`, `wasm-module`.
+
+## Known differences from node
+
+Besides those of e4-integration.md §3.3: on JSC (Safari) an uncaught error is printed with its stack turned into
+V8's shape (`Name: message` and `at` frames); errors printed by `console.log(err)` keep JSC's own stack.

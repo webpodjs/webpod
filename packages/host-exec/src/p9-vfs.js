@@ -1,0 +1,616 @@
+// 9P2000.L client codec and a synchronous VFS over it (design §5.1). The transport is a blocking
+// call(Tmsg) -> Rmsg: the ring to the FS Worker's 9P session with Atomics.wait in the browser, a
+// socket to webpod-fs's p9_serve in the spike.
+//
+// Paths are resolved here, component by component as the kernel's v9fs does: one Twalk for the
+// whole path, and on a symlink (qid type QTSYMLINK) a Treadlink and a restart. A target leaving
+// this mount (absolute, or ".." above its root) is handed back to the mount table as P9Escape.
+const T = { LERROR: 6, STATFS: 8, LOPEN: 12, LCREATE: 14, SYMLINK: 16, RENAME: 20, READLINK: 22, GETATTR: 24, SETATTR: 26, READDIR: 40, FSYNC: 50, LINK: 70, MKDIR: 72, RENAMEAT: 74, UNLINKAT: 76, VERSION: 100, ATTACH: 104, WALK: 110, READ: 116, WRITE: 118, CLUNK: 120 };
+const NOFID = 0xffffffff, QTDIR = 0x80, QTSYMLINK = 0x02, MAX_WALK = 16, IOHDR = 24;
+const O = { ACCMODE: 3, RDONLY: 0, CREAT: 0o100, EXCL: 0o200, TRUNC: 0o1000, APPEND: 0o2000, DIRECTORY: 0o200000, NOFOLLOW: 0o400000 };
+const S_IFMT = 0o170000, S_IFDIR = 0o040000, S_IFLNK = 0o120000;
+const DT = { 1: "fifo", 2: "char", 4: "dir", 6: "block", 8: "file", 10: "link", 12: "socket" };
+const te9 = new TextEncoder(), td9 = new TextDecoder();
+
+// Messages are built in one scratch buffer (they are copied into the ring when sent, before the next is
+// built); a second Enc while one is open (none today) gets its own.
+let scratch = new Uint8Array(4096), scratchView = new DataView(scratch.buffer), scratchBusy = false;
+class Enc {
+  constructor(type) {
+    if (scratchBusy) { this.b = new Uint8Array(256); this.v = new DataView(this.b.buffer); this.own = true; }
+    else { scratchBusy = true; this.b = scratch; this.v = scratchView; }
+    this.n = 4; this.u8(type); this.u16(1);
+  }
+  room(k) {
+    if (this.n + k <= this.b.length) return;
+    const nb = new Uint8Array(Math.max(this.b.length * 2, this.n + k)); nb.set(this.b.subarray(0, this.n)); this.b = nb; this.v = new DataView(nb.buffer);
+    if (!this.own) { scratch = nb; scratchView = this.v; }
+  }
+  u8(x) { this.room(1); this.v.setUint8(this.n, x); this.n += 1; return this; }
+  u16(x) { this.room(2); this.v.setUint16(this.n, x, true); this.n += 2; return this; }
+  u32(x) { this.room(4); this.v.setUint32(this.n, x >>> 0, true); this.n += 4; return this; }
+  u64(x) { this.room(8); this.v.setBigUint64(this.n, BigInt(x), true); this.n += 8; return this; }
+  str(s) {
+    if (typeof s !== "string") { this.u16(s.length); return this.raw(s); }
+    this.room(2 + s.length * 3);
+    const { written } = te9.encodeInto(s, this.b.subarray(this.n + 2));
+    this.v.setUint16(this.n, written, true); this.n += 2 + written;
+    return this;
+  }
+  raw(a) { this.room(a.length); this.b.set(a, this.n); this.n += a.length; return this; }
+  done() { this.v.setUint32(0, this.n, true); if (!this.own) scratchBusy = false; return this.b.subarray(0, this.n); }
+}
+class Dec {
+  constructor(m) { this.m = m; this.v = new DataView(m.buffer, m.byteOffset, m.byteLength); this.n = 7; }
+  u8() { return this.v.getUint8(this.n++); }
+  u16() { const x = this.v.getUint16(this.n, true); this.n += 2; return x; }
+  u32() { const x = this.v.getUint32(this.n, true); this.n += 4; return x; }
+  u64() { const x = this.v.getBigUint64(this.n, true); this.n += 8; return Number(x); }
+  str() { const k = this.u16(); const s = td9.decode(this.m.subarray(this.n, this.n + k)); this.n += k; return s; }
+  qid() { const type = this.u8(); this.n += 4; return { type, path: this.u64() }; }
+  bytes(k) { const b = this.m.subarray(this.n, this.n + k); this.n += k; return b; }
+}
+
+export class P9Escape { constructor(path) { this.path = path; } }
+
+const split = (p) => p.split("/").filter((c) => c && c !== ".");
+const timeOf = (sec, nsec) => sec * 1000 + nsec / 1e6;
+
+export class P9Vfs {
+  /**
+   * @param call      (Uint8Array) => Uint8Array, blocking
+   * @param prefix    where this session is mounted ("/workspace")
+   * @param errname   errno (positive, Linux) -> code ("ENOENT")
+   * @param creds     () => ({ uid, gid, umask })
+   * @param gen       Int32Array of one word the server bumps when another client changed the tree
+   *                  (FS Worker events); the caches are dropped when it moves. Without it nothing
+   *                  is cached (other writers would go unnoticed).
+   * @param post      optional (Tmsg, onReply) => void: sends without waiting; the server answers in
+   *                  order, so a later call() first hands the earlier replies to their onReply. With
+   *                  it, Tclunk is not waited for, dependent requests go out together (stat: Twalk +
+   * Tgetattr + Tclunk in one round trip) and writeBehind() does not wait.
+   * @param drain     with post: () => void, blocks until every posted request has its reply.
+   */
+  constructor({ call, post = null, drain = null, prefix, errname, creds, msize = 1 << 20, aname = "", gen = null, maxDirs = 4096 }) {
+    Object.assign(this, { call, post, drain, prefix: prefix === "/" ? "" : prefix.replace(/\/$/, ""), errname, creds });
+    this.nextFid = 1; this.freeFids = []; this.fds = new Map(); this.nextFd = 3;
+    // Metadata caches (design §5, risk "9P round trips"): directory fids by path (walks start at
+    // the deepest cached directory; mkdir/create/unlink/rename use the parent's fid without a walk
+    // or clunk) and stat/lstat results, negative ones included. Own changes invalidate what they
+    // touch; anyone else's bump gen, which drops everything.
+    this.gen = gen; this.seenGen = gen ? Atomics.load(gen, 0) : 0; this.maxDirs = maxDirs;
+    this.dirs = new Map(); this.stats = new Map();
+    this.cstats = { statHits: 0, statMisses: 0, dirHits: 0, flushes: 0 };
+    const r = this.rpc(new Enc(T.VERSION).u32(msize).str("9P2000.L").done());
+    this.msize = r.u32();
+    this.root = this.fid();
+    this.rpc(new Enc(T.ATTACH).u32(this.root).u32(NOFID).str("root").str(aname).u32(creds().uid).done());
+  }
+  err(errno) { return { code: this.errname(errno) ?? "EIO", errno: -errno }; }
+  rpc(msg) {
+    const r = this.call(msg);
+    if (r[4] === T.LERROR + 1) throw this.err(new DataView(r.buffer, r.byteOffset).getUint32(7, true));
+    return new Dec(r);
+  }
+  fid() { return this.freeFids.pop() ?? this.nextFid++; }
+  // Nothing to learn from an Rclunk: posted when the transport can. The fid number can be reused at once
+  // (the server takes requests in order).
+  clunk(fid) {
+    if (this.post) { this.post(new Enc(T.CLUNK).u32(fid).done(), null); this.freeFids.push(fid); return; }
+    try { this.rpc(new Enc(T.CLUNK).u32(fid).done()); } finally { this.freeFids.push(fid); }
+  }
+  lerror(r) { return r[4] === T.LERROR + 1 ? this.err(new DataView(r.buffer, r.byteOffset).getUint32(7, true)) : null; }
+  /** Twalk from root over names (any count): [qids, fid or undefined when partial]. */
+  walkNames(names) {
+    const fid = this.fid();
+    let from = this.root, qids = [];
+    // Start at the deepest cached directory (its components are known directories, no symlinks).
+    if (this.gen) {
+      this.fresh();
+      for (let k = names.length; k > 0; k--) {
+        const d = this.dirs.get(names.slice(0, k).join("/"));
+        if (d) { from = d.fid; this.cstats.dirHits++; qids = Array.from({ length: k - 1 }, () => ({ type: QTDIR, path: 0 })); qids.push(d.qid); names = names.slice(k); break; }
+      }
+      if (from !== this.root && !names.length) {
+        // The whole path is a cached directory: the caller gets a clone (it clunks its fid).
+        try { this.rpc(new Enc(T.WALK).u32(from).u32(fid).u16(0).done()); } catch (e) { this.freeFids.push(fid); throw e; }
+        return [qids, fid];
+      }
+    }
+    try {
+      for (let i = 0; i < names.length || i === 0; i += MAX_WALK) {
+        const part = names.slice(i, i + MAX_WALK);
+        const e = new Enc(T.WALK).u32(from).u32(fid).u16(part.length);
+        for (const n of part) e.str(n);
+        const d = this.rpc(e.done());
+        const k = d.u16();
+        for (let j = 0; j < k; j++) qids.push(d.qid());
+        if (k < part.length) { if (from === fid) this.clunk(fid); else this.freeFids.push(fid); return [qids, undefined]; }
+        from = fid;
+        if (!names.length) break;
+      }
+    } catch (e) {
+      if (from === fid) this.clunk(fid); else this.freeFids.push(fid);
+      if (e?.code === "ENOENT") return [qids, undefined];
+      throw e;
+    }
+    return [qids, fid];
+  }
+  /** Resolves a path under this mount: { fid, names, qid } with symlinks followed (the last one only if follow). */
+  resolve(path, follow = true, keep = true) {
+    let names = this.namesOf(path);
+    for (let hops = 0; hops < 40; hops++) {
+      const [qids, fid] = this.walkNames(names);
+      let link = -1;
+      for (let i = 0; i < qids.length; i++) if (qids[i].type & QTSYMLINK && (i < names.length - 1 || follow)) { link = i; break; }
+      if (link < 0) {
+        if (fid === undefined) {
+          const last = qids[qids.length - 1];
+          throw this.err(qids.length && !(last.type & QTDIR) ? 20 : 2); // ENOTDIR : ENOENT
+        }
+        if (!keep) { this.clunk(fid); return { names, qid: qids[qids.length - 1] }; }
+        return { fid, names, qid: qids[qids.length - 1] ?? { type: QTDIR, path: 0 } };
+      }
+      if (fid !== undefined) this.clunk(fid);
+      const target = this.readlinkNames(names.slice(0, link + 1));
+      names = this.join(names.slice(0, link), target, names.slice(link + 1));
+    }
+    throw this.err(40); // ELOOP
+  }
+  namesOf(path) {
+    if (path !== this.prefix && !path.startsWith(this.prefix + "/")) throw new P9Escape(path);
+    const out = [];
+    for (const c of split(path.slice(this.prefix.length))) { if (c === "..") { if (!out.length) throw new P9Escape(this.prefix.slice(0, this.prefix.lastIndexOf("/")) || "/"); out.pop(); } else out.push(c); }
+    return out;
+  }
+  // Names after substituting a symlink at base/<link> -> target, then rest; escapes the mount if it leaves it.
+  join(base, target, rest) {
+    const abs = target.startsWith("/") ? target : this.prefix + "/" + [...base, target].join("/");
+    const full = abs + (rest.length ? "/" + rest.join("/") : "");
+    const parts = [];
+    for (const c of split(full)) { if (c === "..") parts.pop(); else parts.push(c); }
+    const norm = "/" + parts.join("/");
+    if (norm !== this.prefix && !norm.startsWith(this.prefix + "/")) throw new P9Escape(norm);
+    return split(norm.slice(this.prefix.length));
+  }
+  readlinkNames(names) {
+    const [, fid] = this.walkNames(names);
+    if (fid === undefined) throw this.err(2);
+    try { return this.rpc(new Enc(T.READLINK).u32(fid).done()).str(); } finally { this.clunk(fid); }
+  }
+  /** Parent directory fid (followed) and the last name. */
+  parent(path) {
+    const names = this.namesOf(path);
+    if (!names.length) throw this.err(16); // EBUSY: the mount root itself
+    const name = names.pop();
+    if (this.gen) {
+      this.fresh();
+      const key = names.join("/");
+      if (!names.length) return { dfid: this.root, name, dirNames: names, cached: true };
+      const hit = this.dirs.get(key);
+      if (hit) { this.dirs.delete(key); this.dirs.set(key, hit); this.cstats.dirHits++; return { dfid: hit.fid, name, dirNames: names, cached: true }; }
+      const dir = this.resolve(this.prefix + "/" + key, true);
+      // Cached under the literal path only when it had no symlink (then names are the same).
+      if (dir.names.join("/") === key && dir.qid.type & QTDIR) { this.cacheDir(key, dir.fid, dir.qid); return { dfid: dir.fid, name, dirNames: names, cached: true }; }
+      return { dfid: dir.fid, name, dirNames: dir.names };
+    }
+    const dir = this.resolve(this.prefix + "/" + names.join("/"), true);
+    return { dfid: dir.fid, name, dirNames: dir.names };
+  }
+  withFid(path, follow, f) { const r = this.resolve(path, follow); try { return f(r.fid, r); } finally { this.clunk(r.fid); } }
+  withParent(path, f) { const p = this.parent(path); try { return f(p.dfid, p.name, p); } finally { if (!p.cached) this.clunk(p.dfid); } }
+
+  // ---- caches ----
+  fresh() { const g = Atomics.load(this.gen, 0); if (g !== this.seenGen) { this.seenGen = g; this.flush(); } }
+  flush() { this.cstats.flushes++; this.stats.clear(); for (const d of this.dirs.values()) this.clunk(d.fid); this.dirs.clear(); this.mut = (this.mut ?? 0) + 1; }
+  cacheDir(key, fid, qid) {
+    this.dirs.set(key, { fid, qid });
+    if (this.dirs.size > this.maxDirs) { const [k, d] = this.dirs.entries().next().value; this.dirs.delete(k); this.clunk(d.fid); }
+  }
+  /** Drops the stat entries of path (and its parent's: mtime, nlink); tree: also everything below. */
+  touched(path, tree = false) {
+    this.mut = (this.mut ?? 0) + 1;
+    if (!this.gen) return;
+    const key = this.keyOf(path);
+    if (key === null) return;
+    const parentKey = key.slice(0, Math.max(0, key.lastIndexOf("/")));
+    for (const k of [key, parentKey]) { this.stats.delete(k + "\0" + 1); this.stats.delete(k + "\0" + 0); }
+    if (tree) {
+      const pre = key + "/";
+      for (const k of [...this.stats.keys()]) if (k.startsWith(pre)) this.stats.delete(k);
+      for (const [k, d] of [...this.dirs]) if (k === key || k.startsWith(pre)) { this.dirs.delete(k); this.clunk(d.fid); }
+    }
+  }
+  keyOf(path) { try { return this.namesOf(path).join("/"); } catch { return null; } }
+  getattr(fid) { return this.attrs(this.rpc(new Enc(T.GETATTR).u32(fid).u64(0x3fff).done())); }
+  attrs(d) {
+    d.u64(); const qid = d.qid();
+    const mode = d.u32(), uid = d.u32(), gid = d.u32(), nlink = d.u64(), rdev = d.u64(), size = d.u64(), blksize = d.u64(), blocks = d.u64();
+    const at = timeOf(d.u64(), d.u64()), mt = timeOf(d.u64(), d.u64()), ct = timeOf(d.u64(), d.u64()), bt = timeOf(d.u64(), d.u64());
+    return { dev: 0x9f9, mode, nlink, uid, gid, rdev, blksize, ino: qid.path, size, blocks, atimeMs: at, mtimeMs: mt, ctimeMs: ct, birthtimeMs: bt || ct, isDir: (mode & S_IFMT) === S_IFDIR };
+  }
+  setattr(fid, valid, { mode = 0, uid = 0, gid = 0, size = 0, atime = 0, mtime = 0 } = {}) {
+    const sec = (t) => Math.floor(t), nsec = (t) => Math.round((t - Math.floor(t)) * 1e9);
+    this.rpc(new Enc(T.SETATTR).u32(fid).u32(valid).u32(mode).u32(uid).u32(gid).u64(size).u64(sec(atime)).u64(nsec(atime)).u64(sec(mtime)).u64(nsec(mtime)).done());
+  }
+  fd(fd) { const f = this.fds.get(fd); if (!f) throw this.err(9); return f; }
+
+  // ---- the VFS interface (impl-fs.js) ----
+  stat(path, follow) { const finish = this.begin("stat", path, follow); this.drain?.(); return finish(); }
+  /**
+   * Two-phase operations for a batch of asynchronous fs calls (impl-fs.js): begin(op,...args) sends what it
+   * can and returns finish(), to be called after drain(); a batch of n calls then waits once instead of n times.
+   * op: stat (path, follow), open (path, flags, mode), close (fd), fstat (fd). Results and errors are those of
+   * the one-phase calls.
+   */
+  begin(op, ...a) {
+    if (op === "stat") return this.statBegin(...a);
+    if (op === "open") return this.openBegin(...a);
+    if (op === "close") return this.closeBegin(...a);
+    if (op === "fstat") return this.fstatBegin(...a);
+    return () => this[op](...a);
+  }
+  statBegin(path, follow) {
+    if (!this.gen) return () => this.withFid(path, follow, (fid) => this.getattr(fid));
+    this.fresh();
+    const key = this.keyOf(path);
+    const ck = key + "\0" + (follow ? 1 : 0);
+    const hit = key !== null && this.stats.get(ck);
+    if (hit) { this.cstats.statHits++; return () => { if (hit.err) throw hit.err; return hit.st; }; }
+    this.cstats.statMisses++;
+    const fast = this.post && key !== null ? this.statPipelined(key, follow) : null;
+    // A change between begin and finish (another call of the batch) leaves the result uncached.
+    const mut = this.mut;
+    return () => {
+      try {
+        const st = (fast && fast()) || this.withFid(path, follow, (fid) => this.getattr(fid));
+        // Hard-linked files change behind other names: not cached.
+        if (key !== null && mut === this.mut && (st.isDir || st.nlink === 1)) this.stats.set(ck, { st });
+        return st;
+      } catch (e) {
+        if (key !== null && mut === this.mut && (e?.code === "ENOENT" || e?.code === "ENOTDIR")) this.stats.set(ck, { err: e });
+        throw e;
+      }
+    };
+  }
+  fstatBegin(fd) {
+    const f = this.fd(fd);
+    if (!this.post) return () => this.getattr(f.fid);
+    let r;
+    this.post(new Enc(T.GETATTR).u32(f.fid).u64(0x3fff).done(), (x) => { r = x; });
+    return () => { const e = this.lerror(r); if (e) throw e; return this.attrs(new Dec(r)); };
+  }
+  /**
+   * A stat cache miss in one round trip: Twalk from the deepest cached directory, Tgetattr and Tclunk on
+   * the new fid, sent together; returns the parse of their replies (after drain), or null if not eligible. It answers what it can be sure of (the attributes; ENOENT / ENOTDIR from a
+   * walk that stopped at a known directory or file); a symlink on the way, or anything else, returns
+   * null for the component-by-component path.
+   */
+  statPipelined(key, follow) {
+    let names = key === "" ? [] : key.split("/"), from = this.root, base = 0;
+    for (let k = names.length; k > 0; k--) { const d = this.dirs.get(names.slice(0, k).join("/")); if (d) { from = d.fid; base = k; break; } }
+    const rest = names.slice(base);
+    if (rest.length > MAX_WALK) return null;
+    const fid = this.fid(), e = new Enc(T.WALK).u32(from).u32(fid).u16(rest.length);
+    for (const n of rest) e.str(n);
+    let walk, attr;
+    this.post(e.done(), (r) => { walk = r; });
+    this.post(new Enc(T.GETATTR).u32(fid).u64(0x3fff).done(), (r) => { attr = r; });
+    this.clunk(fid);
+    return () => this.statReplies(walk, attr, rest, follow);
+  }
+  statReplies(walk, attr, rest, follow) {
+    const werr = this.lerror(walk);
+    if (werr) return werr.code === "ENOENT" ? (() => { throw werr; })() : null; // first name missing in a directory
+    const w = new Dec(walk), k = w.u16(), qids = [];
+    for (let j = 0; j < k; j++) qids.push(w.qid());
+    for (let i = 0; i < qids.length; i++) if (qids[i].type & QTSYMLINK && (i < rest.length - 1 || follow)) { this.cstats.pipeFallback = (this.cstats.pipeFallback ?? 0) + 1; return null; }
+    if (k < rest.length) throw this.err(qids[k - 1].type & QTDIR ? 2 : 20); // ENOENT : ENOTDIR
+    if (this.lerror(attr)) { this.cstats.pipeFallback = (this.cstats.pipeFallback ?? 0) + 1; return null; }
+    this.cstats.pipelined = (this.cstats.pipelined ?? 0) + 1;
+    return this.attrs(new Dec(attr));
+  }
+  fstat(fd) { return this.getattr(this.fd(fd).fid); }
+  access(path, mode) {
+    const st = this.stat(path, true), { uid, gid } = this.creds();
+    if (!mode) return;
+    if (uid === 0) { if (mode & 1 && !(st.mode & 0o111) && !st.isDir) throw this.err(13); return; }
+    const bits = st.uid === uid ? (st.mode >> 6) & 7 : st.gid === gid ? (st.mode >> 3) & 7 : st.mode & 7;
+    if ((bits & mode) !== mode) throw this.err(13);
+  }
+  open(path, flags, mode = 0o666) { const finish = this.openBegin(path, flags, mode); this.drain?.(); return finish(); }
+  openBegin(path, flags, mode = 0o666) {
+    if (this.gen && (flags & (O.ACCMODE | O.TRUNC | O.CREAT))) this.touched(path);
+    if (this.gen && !(flags & O.CREAT)) { const neg = this.stats.get(this.keyOf(path) + "\0" + (flags & O.NOFOLLOW ? 0 : 1)); if (neg?.err) { this.cstats.statHits++; return () => { throw neg.err; }; } }
+    const fast = this.post && this.gen ? this.openPipelined(path, flags, mode) : null;
+    return () => {
+      const { fid, qid } = (fast && fast()) || this.openSlow(path, flags, mode);
+      const fd = this.nextFd++;
+      this.fds.set(fd, { fid, pos: 0, append: !!(flags & O.APPEND), dir: !!(qid.type & QTDIR), path });
+      return fd;
+    };
+  }
+  openSlow(path, flags, mode) {
+    let fid, qid;
+    try {
+      ({ fid, qid } = this.resolve(path, !(flags & O.NOFOLLOW)));
+      if (flags & O.CREAT && flags & O.EXCL) { this.clunk(fid); throw this.err(17); }
+      if (qid.type & QTSYMLINK) { this.clunk(fid); throw this.err(40); }
+      if (flags & O.DIRECTORY && !(qid.type & QTDIR)) { this.clunk(fid); throw this.err(20); }
+      if (qid.type & QTDIR && (flags & O.ACCMODE) !== O.RDONLY) { this.clunk(fid); throw this.err(21); }
+      try { this.rpc(new Enc(T.LOPEN).u32(fid).u32(flags & (O.ACCMODE | O.TRUNC | O.APPEND | O.DIRECTORY)).done()); } catch (e) { this.clunk(fid); throw e; }
+    } catch (e) {
+      if (!(flags & O.CREAT) || e?.code !== "ENOENT") throw e;
+      const p = this.parent(path);
+      fid = p.dfid;
+      // Tlcreate turns the directory fid into the new file's: a cached one is cloned first.
+      if (p.cached) { fid = this.fid(); try { this.rpc(new Enc(T.WALK).u32(p.dfid).u32(fid).u16(0).done()); } catch (e) { this.freeFids.push(fid); throw e; } }
+      const { gid, umask } = this.creds();
+      try { qid = this.rpc(new Enc(T.LCREATE).u32(fid).str(p.name).u32(flags & ~(O.CREAT | O.EXCL)).u32(mode & ~umask & 0o7777).u32(gid).done()).qid(); }
+      catch (e2) { this.clunk(fid); throw e2; }
+    }
+    return { fid, qid };
+  }
+  /**
+   * open() in one round trip (returns the parse of the replies, for after drain), from the deepest cached directory: Twalk + Tlopen of the path and, with O_CREAT
+   * and the parent cached, a speculative clone of the parent + Tlcreate (which fails with EEXIST, without
+   * effect, when the walk found the file). The server takes them in order, so exactly one of the two can
+   * succeed. Anything it is not sure of (a symlink, an error other than the plain ones) undoes what it got
+   * and returns null for the component-by-component path. Throws what that path would.
+   */
+  openPipelined(path, flags, mode) {
+    this.fresh();
+    const names = this.namesOf(path);
+    if (!names.length) return null;
+    let from = this.root, base = 0;
+    for (let k = names.length - 1; k > 0; k--) { const d = this.dirs.get(names.slice(0, k).join("/")); if (d) { from = d.fid; base = k; break; } }
+    const rest = names.slice(base);
+    if (rest.length > MAX_WALK) return null;
+    const create = !!(flags & O.CREAT) && base === names.length - 1;
+    const fid = this.fid(), e = new Enc(T.WALK).u32(from).u32(fid).u16(rest.length);
+    for (const n of rest) e.str(n);
+    let walk, lopen, clone, lcreate, cfid;
+    this.post(e.done(), (r) => { walk = r; });
+    this.post(new Enc(T.LOPEN).u32(fid).u32(flags & (O.ACCMODE | O.TRUNC | O.APPEND | O.DIRECTORY)).done(), (r) => { lopen = r; });
+    if (create) {
+      cfid = this.fid();
+      const { gid, umask } = this.creds();
+      this.post(new Enc(T.WALK).u32(from).u32(cfid).u16(0).done(), (r) => { clone = r; });
+      this.post(new Enc(T.LCREATE).u32(cfid).str(rest[0]).u32(flags & ~(O.CREAT | O.EXCL)).u32(mode & ~umask & 0o7777).u32(gid).done(), (r) => { lcreate = r; });
+    }
+    return () => this.openReplies({ walk, lopen, clone, lcreate }, { fid, cfid, rest, create, flags });
+  }
+  openReplies({ walk, lopen, clone, lcreate }, { fid, cfid, rest, create, flags }) {
+    const walked = !this.lerror(walk) && new Dec(walk).u16() === rest.length;
+    const qids = [];
+    if (!this.lerror(walk)) { const w = new Dec(walk), k = w.u16(); for (let j = 0; j < k; j++) qids.push(w.qid()); }
+    const created = create && !this.lerror(clone) && !this.lerror(lcreate);
+    const undo = () => { if (walked) this.clunk(fid); else this.freeFids.push(fid); if (create) { if (!this.lerror(clone)) this.clunk(cfid); else this.freeFids.push(cfid); } return null; };
+    if (qids.some((q, i) => q.type & QTSYMLINK && (i < rest.length - 1 || !(flags & O.NOFOLLOW)))) return undo();
+    if (walked) {
+      const qid = qids[qids.length - 1] ?? { type: QTDIR, path: 0 };
+      if (create) { if (!this.lerror(clone)) this.clunk(cfid); else this.freeFids.push(cfid); }
+      const fail = (errno) => { this.clunk(fid); throw this.err(errno); };
+      if (flags & O.CREAT && flags & O.EXCL) fail(17);
+      if (qid.type & QTSYMLINK) fail(40);
+      if (flags & O.DIRECTORY && !(qid.type & QTDIR)) fail(20);
+      if (qid.type & QTDIR && (flags & O.ACCMODE) !== O.RDONLY) fail(21);
+      const le = this.lerror(lopen);
+      if (le) { this.clunk(fid); throw le; }
+      return { fid, qid };
+    }
+    this.freeFids.push(fid);
+    if (created) return { fid: cfid, qid: new Dec(lcreate).qid() };
+    if (create) { if (!this.lerror(clone)) this.clunk(cfid); else this.freeFids.push(cfid); }
+    // Not there, and not created: the plain errors when the walk stopped at a known directory or file.
+    if (!(flags & O.CREAT) && (this.lerror(walk)?.code === "ENOENT" || qids.length < rest.length)) {
+      const last = qids[qids.length - 1];
+      throw this.err(qids.length && !(last.type & QTDIR) ? 20 : 2);
+    }
+    return null;
+  }
+  close(fd) { const finish = this.closeBegin(fd); if (this.fdPending) this.drain(); return finish(); }
+  // A write-behind failure shows at close, as with a kernel's page cache: finish() after the writes' replies.
+  closeBegin(fd) {
+    const f = this.fd(fd);
+    this.fds.delete(fd);
+    this.fdPending = !!f.pending;
+    this.clunk(f.fid);
+    return () => { if (f.err) throw f.err; };
+  }
+  read(fd, buf, off, len, pos) {
+    const f = this.fd(fd);
+    if (f.dir) throw this.err(21);
+    const at = pos < 0 ? f.pos : pos;
+    // One Tread carries at most msize - IOHDR bytes: keep reading until len or EOF, as v9fs does, since
+    // callers take a short read from a regular file as its end (fs.promises.readFile does).
+    let k = 0;
+    while (k < len) {
+      const want = Math.min(len - k, this.msize - IOHDR);
+      const d = this.rpc(new Enc(T.READ).u32(f.fid).u64(at + k).u32(want).done());
+      const n = d.u32();
+      buf.set(d.bytes(n), off + k);
+      k += n;
+      if (n < want) break;
+    }
+    if (pos < 0) f.pos += k;
+    return k;
+  }
+  readAll(fd) {
+    const f = this.fd(fd);
+    let size = this.getattr(f.fid).size, buf = new Uint8Array(size || 4096), n = 0;
+    for (;;) {
+      if (n === buf.length) { const nb = new Uint8Array(buf.length * 2); nb.set(buf); buf = nb; }
+      const k = this.read(fd, buf, n, buf.length - n, -1);
+      if (!k) break;
+      n += k;
+    }
+    return buf.subarray(0, n);
+  }
+  write(fd, buf, off, len, pos) {
+    const f = this.fd(fd);
+    if (this.gen) this.touched(f.path);
+    let at = f.append ? this.getattr(f.fid).size : pos < 0 ? f.pos : pos, done = 0;
+    const src = buf instanceof Uint8Array ? buf : new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+    while (done < len) {
+      const chunk = src.subarray(off + done, off + Math.min(len, done + this.msize - IOHDR));
+      const k = this.rpc(new Enc(T.WRITE).u32(f.fid).u64(at + done).u32(chunk.length).raw(chunk).done()).u32();
+      done += k;
+      if (k < chunk.length) break;
+    }
+    if (pos < 0 || f.append) f.pos = at + done;
+    return done;
+  }
+  /**
+   * write() for an asynchronous fs.write (impl-fs.js): with a posting transport the Twrite is sent and the
+   * write counts as done; a failure is kept and reported by close() or fsync(), as with a kernel's page
+   * cache. The data is copied into the message, so the caller may reuse its buffer.
+   */
+  writeBehind(fd, buf, off, len, pos) {
+    const f = this.fd(fd);
+    if (!this.post || f.append) return this.write(fd, buf, off, len, pos);
+    if (f.err) throw f.err;
+    if (this.gen) this.touched(f.path);
+    const at = pos < 0 ? f.pos : pos;
+    const src = buf instanceof Uint8Array ? buf : new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+    for (let done = 0; done < len;) {
+      const chunk = src.subarray(off + done, off + Math.min(len, done + this.msize - IOHDR));
+      f.pending = (f.pending ?? 0) + 1;
+      this.post(new Enc(T.WRITE).u32(f.fid).u64(at + done).u32(chunk.length).raw(chunk).done(), (r) => {
+        f.pending--;
+        const e = this.lerror(r);
+        if (e) f.err ??= e;
+        else if (new Dec(r).u32() < chunk.length) f.err ??= this.err(28); // ENOSPC
+      });
+      done += chunk.length;
+    }
+    if (pos < 0) f.pos = at + len;
+    return len;
+  }
+  readdir(path) {
+    return this.withFid(path, true, (fid, r) => {
+      if (!(r.qid.type & QTDIR)) throw this.err(20);
+      this.rpc(new Enc(T.LOPEN).u32(fid).u32(O.DIRECTORY).done());
+      const out = [];
+      for (let offset = 0; ;) {
+        const d = this.rpc(new Enc(T.READDIR).u32(fid).u64(offset).u32(this.msize - IOHDR).done());
+        const end = d.n + 4 + d.u32();
+        if (end === d.n) break;
+        while (d.n < end) { d.qid(); offset = d.u64(); const type = d.u8(); const name = d.str(); if (name !== "." && name !== "..") out.push([name, DT[type] ?? "unknown"]); }
+      }
+      return out;
+    });
+  }
+  mkdir(path, mode = 0o777) {
+    if (!this.namesOf(path).length) throw this.err(17); // the mount root exists
+    // mkdir -p (libuv's order: the full path first) mostly finds directories that exist.
+    if (this.gen) { this.fresh(); const k = this.keyOf(path); if (this.dirs.has(k) || this.stats.get(k + "\0" + 0)?.st || this.stats.get(k + "\0" + 1)?.st?.isDir) { this.cstats.statHits++; throw this.err(17); } }
+    this.touched(path);
+    const { gid, umask } = this.creds(); this.withParent(path, (dfid, name) => this.rpc(new Enc(T.MKDIR).u32(dfid).str(name).u32(mode & ~umask & 0o7777).u32(gid).done())); }
+  rmdir(path) { this.touched(path, true); this.withParent(path, (dfid, name) => this.rpc(new Enc(T.UNLINKAT).u32(dfid).str(name).u32(0x200).done())); }
+  unlink(path) { this.touched(path); this.withParent(path, (dfid, name) => this.rpc(new Enc(T.UNLINKAT).u32(dfid).str(name).u32(0).done())); }
+  rename(from, to) {
+    // A directory or symlink may move: drop every stat (aliases through symlinks) and the fids below both.
+    if (this.gen) { this.touched(from, true); this.touched(to, true); this.stats.clear(); }
+    this.withParent(from, (ofid, oname) => this.withParent(to, (nfid, nname) => this.rpc(new Enc(T.RENAMEAT).u32(ofid).str(oname).u32(nfid).str(nname).done())));
+  }
+  readlink(path) {
+    const r = this.resolve(path, false, false);
+    return this.readlinkNames(r.names);
+  }
+  symlink(target, path) { this.touched(path); const { gid } = this.creds(); this.withParent(path, (dfid, name) => this.rpc(new Enc(T.SYMLINK).u32(dfid).str(name).str(target).u32(gid).done())); }
+  link(from, to) { this.touched(from); this.touched(to); this.withFid(from, false, (fid) => this.withParent(to, (dfid, name) => this.rpc(new Enc(T.LINK).u32(dfid).u32(fid).str(name).done()))); }
+  realpath(path) { const r = this.resolve(path, true, false); return this.prefix + "/" + r.names.join("/") || "/"; }
+  chmod(path, mode) { this.attrChanged(path); this.withFid(path, true, (fid) => this.setattr(fid, 0x1, { mode })); }
+  fchmod(fd, mode) { this.touched(this.fd(fd).path); this.setattr(this.fd(fd).fid, 0x1, { mode }); }
+  chown(path, uid, gid, follow) { this.attrChanged(path); this.withFid(path, follow, (fid) => this.setattr(fid, (uid !== -1 ? 0x2 : 0) | (gid !== -1 ? 0x4 : 0), { uid, gid })); }
+  fchown(fd, uid, gid) { this.touched(this.fd(fd).path); this.setattr(this.fd(fd).fid, (uid !== -1 ? 0x2 : 0) | (gid !== -1 ? 0x4 : 0), { uid, gid }); }
+  utimes(path, atime, mtime, follow) { this.attrChanged(path); this.withFid(path, follow, (fid) => this.setattr(fid, 0x10 | 0x20 | 0x80 | 0x100, { atime, mtime })); }
+  futimes(fd, atime, mtime) { this.touched(this.fd(fd).path); this.setattr(this.fd(fd).fid, 0x10 | 0x20 | 0x80 | 0x100, { atime, mtime }); }
+  ftruncate(fd, size) { this.touched(this.fd(fd).path); this.setattr(this.fd(fd).fid, 0x8, { size }); }
+  // chmod/chown/utimes through a path: through a symlink they change its target, whose own path is
+  // not known here, so a cached symlink drops all stats.
+  attrChanged(path) {
+    if (!this.gen) return;
+    const k = this.keyOf(path);
+    if (this.stats.get(k + "\0" + 0)?.st && (this.stats.get(k + "\0" + 0).st.mode & S_IFMT) === S_IFLNK) this.stats.clear();
+    this.touched(path);
+  }
+  fsync(fd) { const f = this.fd(fd); this.rpc(new Enc(T.FSYNC).u32(f.fid).u32(0).done()); if (f.err) throw f.err; }
+  copyFile(from, to, mode) {
+    const src = this.open(from, 0);
+    try {
+      const data = this.readAll(src), st = this.fstat(src);
+      const dst = this.open(to, 1 | O.CREAT | O.TRUNC | (mode & 1 ? O.EXCL : 0), st.mode & 0o7777);
+      try { this.write(dst, data, 0, data.length, 0); } finally { this.close(dst); }
+    } finally { this.close(src); }
+  }
+}
+
+/**
+ * The mount table: longest prefix wins; fds are global; a P9Escape restarts the operation on the
+ * escaped path; rename/link across mounts are EXDEV, copyFile across mounts is read+write.
+ */
+export class MountVfs {
+  /** stdio: the vfs that owns fds 0-2 (the process's inherited stdio). */
+  constructor(mounts, stdio) { this.mounts = [...mounts].sort((a, b) => b.prefix.length - a.prefix.length); this.fds = new Map(); this.nextFd = 100; if (stdio) for (let i = 0; i < 3; i++) this.fds.set(i, { v: stdio, inner: i }); }
+  find(path) { for (const m of this.mounts) if (m.prefix === "/" || path === m.prefix || path.startsWith(m.prefix + "/")) return m; throw { code: "ENOENT", errno: -2 }; }
+  on(path, f) { for (let i = 0; i < 40; i++) { try { return f(this.find(path).vfs, path); } catch (e) { if (!(e instanceof P9Escape)) throw e; path = e.path; } } throw { code: "ELOOP", errno: -40 }; }
+  fd(fd) { const f = this.fds.get(fd); if (!f) throw { code: "EBADF", errno: -9 }; return f; }
+  stat(p, follow) { return this.on(p, (v, p) => v.stat(p, follow)); }
+  /** P9Vfs.begin across the mounts: a P9Escape (at begin or at finish) restarts the call one-phase. */
+  begin(op, ...a) {
+    const two = (path, mk, retry) => {
+      let fin;
+      try { const v = this.find(path).vfs; fin = mk(v, path); } catch (e) { if (!(e instanceof P9Escape)) throw e; return () => retry(e.path); }
+      return () => { try { return fin(); } catch (e) { if (e instanceof P9Escape) return retry(e.path); throw e; } };
+    };
+    if (op === "stat") return two(a[0], (v, p) => (v.begin ? v.begin("stat", p, a[1]) : () => v.stat(p, a[1])), (p) => this.stat(p, a[1]));
+    if (op === "open") {
+      const reg = (v, inner) => { const fd = this.nextFd++; this.fds.set(fd, { v, inner }); return fd; };
+      return two(a[0], (v, p) => { const fin = v.begin ? v.begin("open", p, a[1], a[2]) : () => v.open(p, a[1], a[2]); return () => reg(v, fin()); }, (p) => this.open(p, a[1], a[2]));
+    }
+    if (op === "close" || op === "fstat") {
+      const f = this.fd(a[0]);
+      if (op === "close") this.fds.delete(a[0]);
+      return f.v.begin ? f.v.begin(op, f.inner) : () => f.v[op](f.inner);
+    }
+    return () => this[op](...a);
+  }
+  drain() { for (const m of this.mounts) m.vfs.drain?.(); }
+  access(p, m) { return this.on(p, (v, p) => v.access(p, m)); }
+  open(p, flags, mode) { return this.on(p, (v, p) => { const inner = v.open(p, flags, mode); const fd = this.nextFd++; this.fds.set(fd, { v, inner }); return fd; }); }
+  close(fd) { const f = this.fd(fd); this.fds.delete(fd); f.v.close(f.inner); }
+  fstat(fd) { const f = this.fd(fd); return f.v.fstat(f.inner); }
+  read(fd, ...a) { const f = this.fd(fd); return f.v.read(f.inner, ...a); }
+  readAll(fd) { const f = this.fd(fd); return f.v.readAll(f.inner); }
+  write(fd, ...a) { const f = this.fd(fd); return f.v.write(f.inner, ...a); }
+  writeBehind(fd, ...a) { const f = this.fd(fd); return (f.v.writeBehind ?? f.v.write).call(f.v, f.inner, ...a); }
+  fchmod(fd, m) { const f = this.fd(fd); return f.v.fchmod(f.inner, m); }
+  fchown(fd, u, g) { const f = this.fd(fd); return f.v.fchown(f.inner, u, g); }
+  futimes(fd, a, m) { const f = this.fd(fd); return f.v.futimes(f.inner, a, m); }
+  ftruncate(fd, l) { const f = this.fd(fd); return f.v.ftruncate(f.inner, l); }
+  fsync(fd) { const f = this.fd(fd); return f.v.fsync(f.inner); }
+  readdir(p) { return this.on(p, (v, p) => v.readdir(p)); }
+  mkdir(p, m) { return this.on(p, (v, p) => v.mkdir(p, m)); }
+  rmdir(p) { return this.on(p, (v, p) => v.rmdir(p)); }
+  unlink(p) { return this.on(p, (v, p) => v.unlink(p)); }
+  readlink(p) { return this.on(p, (v, p) => v.readlink(p)); }
+  symlink(t, p) { return this.on(p, (v, p) => v.symlink(t, p)); }
+  realpath(p) { return this.on(p, (v, p) => v.realpath(p)); }
+  chmod(p, m) { return this.on(p, (v, p) => v.chmod(p, m)); }
+  chown(p, u, g, f) { return this.on(p, (v, p) => v.chown(p, u, g, f)); }
+  utimes(p, a, m, f) { return this.on(p, (v, p) => v.utimes(p, a, m, f)); }
+  rename(a, b) { const va = this.find(a).vfs; if (va !== this.find(b).vfs) throw { code: "EXDEV", errno: -18 }; return va.rename(a, b); }
+  link(a, b) { const va = this.find(a).vfs; if (va !== this.find(b).vfs) throw { code: "EXDEV", errno: -18 }; return va.link(a, b); }
+  copyFile(a, b, mode) {
+    const va = this.find(a).vfs;
+    if (va === this.find(b).vfs) return va.copyFile(a, b, mode);
+    const src = this.open(a, 0);
+    try {
+      const data = this.readAll(src), st = this.fstat(src);
+      const dst = this.open(b, 1 | O.CREAT | O.TRUNC | (mode & 1 ? O.EXCL : 0), st.mode & 0o7777);
+      try { this.write(dst, data, 0, data.length, 0); } finally { this.close(dst); }
+    } finally { this.close(src); }
+  }
+}

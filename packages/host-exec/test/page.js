@@ -1,0 +1,30 @@
+// Runs every case of cases.js as a host process (or ?only=name,name), each in /workspace/<name>, one after the other;
+// the results are window.results (run.mjs reads them) and the <pre>.
+import { cases } from "./cases.js";
+import { createHost } from "./harness.js";
+
+const out = document.getElementById("out");
+const only = new URLSearchParams(location.search).get("only")?.split(",");
+const list = only ? cases.filter((c) => only.includes(c.name)) : cases;
+window.results = null;
+try {
+  if (!crossOriginIsolated) throw new Error("the page is not cross-origin isolated (COOP/COEP)");
+  // The 9P server's root is the mount's, /workspace.
+  const files = {}, dirs = [];
+  for (const c of list) {
+    dirs.push("/" + c.name);
+    for (const [p, text] of Object.entries(c.files ?? {})) files["/" + c.name + "/" + p] = text;
+  }
+  const host = await createHost({ files, dirs });
+  const results = [];
+  for (const c of list) {
+    const r = await host.run({ argv: ["/usr/local/bin/node", ...c.args], env: c.env, cwd: "/workspace/" + c.name, stdin: c.stdin ?? null });
+    results.push({ name: c.name, ...r });
+    out.textContent = results.map((x) => x.name + " " + x.code + " " + x.ms + " ms").join("\n");
+  }
+  host.close();
+  window.results = results;
+} catch (e) {
+  window.results = { error: String(e?.stack ?? e) };
+  out.textContent = window.results.error;
+}
