@@ -126,6 +126,12 @@ every commit.
   after a restore reused the chunks of the restored snapshot that were not written since; when that
   snapshot had been deleted (its chunks freed), restoring the new one failed. Those chunks are
   read again now.
+- **The vite plugin's 304s had no COOP / COEP**: Vite adds `server.headers` to its
+  200s only, so a file it revalidated (a `public/` file, a module) came back as a 304 without the
+  isolation headers, and in a page a service worker controls (the plugin's preview service worker,
+  or the app's own) WebKit refused a Worker started from it again ("Worker load was blocked by
+  Cross-Origin-Embedder-Policy"; pnpm's threads in host mode). The plugin's dev and preview
+  servers set them on every response.
 
 ### Known issues
 
