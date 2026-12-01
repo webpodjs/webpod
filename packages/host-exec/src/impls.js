@@ -43,7 +43,9 @@ export const impls = {
         const m = /(?:\(|@|at )(\/[^():]+):\d+:\d+\)?\s*$/.exec(line);
         if (m) return m[1].includes("/node_modules/");
       }
-      return defaultValue;
+      // JavaScriptCore's stacks have no //# sourceURL: the CommonJS module being run, if any (contextify's).
+      const scripts = ctx.internalBinding("webpod_esm").scripts, top = scripts[scripts.length - 1];
+      return top ? top.includes("/node_modules/") : defaultValue;
     },
     getConstructorName: (o) => { for (let p = o; p; p = Object.getPrototypeOf(p)) { const c = Object.getOwnPropertyDescriptor(p, "constructor")?.value; if (typeof c === "function" && c.name) return c.name; } return ""; },
     getProxyDetails: () => undefined,
