@@ -1651,9 +1651,11 @@ impl SnapshotStore {
 
     /// Stores the RAM chunks `importBoot` kept in memory, a few at a time with the Worker's other
     /// tasks in between (call it once the pod has resumed). Anything that reads RAM chunks from
-    /// the store stores them first anyway.
+    /// the store stores them first anyway. `gate`: called before each few, the promise it returns
+    /// awaited (the FS Worker waits for its devices to be quiet: an npm install's 9P requests
+    /// first).
     #[wasm_bindgen(js_name = persistRam)]
-    pub fn persist_ram(&self) -> Promise {
+    pub fn persist_ram(&self, gate: Option<Function>) -> Promise {
         let (snaps, fifo, pending) = (
             self.snaps.clone(),
             self.fifo.clone(),
@@ -1661,6 +1663,13 @@ impl SnapshotStore {
         );
         future_to_promise(async move {
             loop {
+                if let Some(g) = &gate
+                    && !pending.borrow().is_empty()
+                    && let Ok(p) = g.call0(&JsValue::NULL)
+                    && let Ok(p) = p.dyn_into::<Promise>()
+                {
+                    let _ = JsFuture::from(p).await;
+                }
                 {
                     // Taken and written under one ticket: another persistRam (or a drain) that
                     // finds nothing pending then knows it is all stored.

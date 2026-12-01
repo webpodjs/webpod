@@ -15,6 +15,10 @@ export function netClient(port, { warn = () => {}, listen = null, unlisten = () 
   /** port -> [onconnection, ...] (a process may listen on one port at several addresses) */
   const servers = new Map();
   const post = (m, transfer) => port.postMessage(m, transfer);
+  //: per connection, connect -> first byte -> end; the most open at once.
+  const st = { conns: 0, open: 0, maxOpen: 0, bytesIn: 0, bytesOut: 0, ttfb: [], total: [] };
+  const now = () => performance.now();
+  const pct = (a, p) => { const s = [...a].sort((x, y) => x - y); return s.length ? Math.round(s[Math.min(s.length - 1, Math.floor((s.length * p) / 100))]) : null; };
   port.onmessage = ({ data: m }) => {
     if (m.type === "lookup") {
       const cb = lookups.get(m.id);
@@ -53,6 +57,7 @@ export function netClient(port, { warn = () => {}, listen = null, unlisten = () 
     }
   };
   return {
+    stats: () => ({ conns: st.conns, maxOpen: st.maxOpen, bytesIn: st.bytesIn, bytesOut: st.bytesOut, ttfbMs: { p50: pct(st.ttfb, 50), p90: pct(st.ttfb, 90) }, connMs: { p50: pct(st.total, 50), p90: pct(st.total, 90), sum: Math.round(st.total.reduce((t, x) => t + x, 0)) } }),
     /** The process ends: its last messages are on the way (the net Worker closes its connections after this). */
     bye: () => post({ type: "bye" }),
     /** dns.lookup: IPv4 only; localhost is loopback. cb(addresses) */
@@ -99,6 +104,10 @@ export function netClient(port, { warn = () => {}, listen = null, unlisten = () 
   };
 
   function conn(id, address, portNo, ev) {
+    st.conns++; st.open++; st.maxOpen = Math.max(st.maxOpen, st.open);
+    const t0 = now();
+    let first = false, done = false;
+    const finish = () => { if (done) return; done = true; st.open--; st.total.push(now() - t0); };
     const c = {
       address, port: portNo, ev, connected: false, paused: false, queue: [], tlsCb: null, alpn: false,
       // Delivers what arrived while not paused, acknowledging data as the process takes it (the net Worker
@@ -106,7 +115,9 @@ export function netClient(port, { warn = () => {}, listen = null, unlisten = () 
       flush() {
         while (!c.paused && c.queue.length && conns.get(id) === c) {
           const m = c.queue.shift();
-          if (m.type === "end") { ev.onend(); continue; }
+          if (m.type === "end") { finish(); ev.onend(); continue; }
+          if (!first) { first = true; st.ttfb.push(now() - t0); }
+          st.bytesIn += m.data.length;
           ev.ondata(m.data);
           post({ type: "ack", id, bytes: m.data.length });
         }
@@ -114,10 +125,11 @@ export function netClient(port, { warn = () => {}, listen = null, unlisten = () 
     };
     conns.set(id, c);
     c.stream = {
-      write: (bytes) => { const data = Uint8Array.prototype.slice.call(bytes); post({ type: "data", id, data }, [data.buffer]); },
+      write: (bytes) => { const data = Uint8Array.prototype.slice.call(bytes); st.bytesOut += data.length; post({ type: "data", id, data }, [data.buffer]); },
       end: () => post({ type: "end", id }),
       // As close(2): what was written still goes out, then FIN; a reset when data arrived that the process never read.
       close: () => {
+        finish();
         if (!conns.delete(id)) return;
         if (!c.queue.some((m) => m.type === "data")) post({ type: "end", id });
         post({ type: "close", id });

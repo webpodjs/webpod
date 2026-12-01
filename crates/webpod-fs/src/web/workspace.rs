@@ -316,7 +316,8 @@ async fn write_failed(bg: &Rc<RefCell<Background>>, e: Error) -> Error {
 }
 
 /// Creates `ino`'s object through a sync access handle and writes its bytes so far. A new object
-/// starts empty, even over an orphan left with this name (a removal that failed, see remove).
+/// starts empty, even over an orphan left with this name (a removal that failed, see remove); a
+/// truncate costs about 0.25 ms in Chromium, so only when there is something to cut.
 async fn create_sync(
     dir: &FileSystemDirectoryHandle,
     ino: Ino,
@@ -327,8 +328,15 @@ async fn create_sync(
         .expect("created");
     let written = match bg.borrow().creating.get(&ino) {
         Some(c) if !c.removed => h
-            .truncate_with_f64(0.0)
+            .get_size()
             .map_err(js_err)
+            .and_then(|n| {
+                if n > 0.0 {
+                    h.truncate_with_f64(0.0).map_err(js_err)
+                } else {
+                    Ok(())
+                }
+            })
             .and_then(|_| write_at(&h, 0, &c.data)),
         _ => Ok(()),
     };

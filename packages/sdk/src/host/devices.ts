@@ -497,13 +497,15 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
       const gen = 2 * (RING_HEADER_SIZE + HOST_RING);
       // An Int32 the FS Worker increments before each events message: a watch started later skips older ones.
       const eventSeq = gen + 4;
+      // An Int32 the process sets while nothing on it watches: the FS Worker posts no events messages then.
+      const quiet = gen + 8;
       const memory = new SharedArrayBuffer(gen + 64);
       initRing(memory, req, HOST_RING);
       initRing(memory, rep, HOST_RING);
       // The session's change events (fs.watch in host processes): one end to the FS Worker, the other to the process.
       const events = new MessageChannel();
       await worker.request(
-        { type: "attach", id, client, memory, fromEngine: req, toEngine: rep, gen, uid, gid, ...(groups ? { groups } : {}), events: events.port2, eventSeq },
+        { type: "attach", id, client, memory, fromEngine: req, toEngine: rep, gen, uid, gid, ...(groups ? { groups } : {}), events: events.port2, eventSeq, quiet },
         (m) => m.type === "ready" && m.client === client,
         [events.port2],
       );
@@ -515,6 +517,9 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
         rep,
         gen,
         eventSeq,
+        quiet,
+        // This FS Worker's P9Server places the writes of fids opened with O_APPEND at the end itself.
+        append: true,
         events: events.port1,
         onerror: null,
         close() {

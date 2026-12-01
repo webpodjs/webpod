@@ -3,7 +3,8 @@
 // wasi an executable with a wasm build of the same version, on 's WASI runner
 //   guest everything else: the guest runs it (the agent's spawn), stdio / exit / signals passed through
 // Shared by the page Workers (fs: the 9P mount table) and the vm spike (fs: node:fs).
-//   route({ file, args, env, cwd }, { fs, execPath, wasm, substitute? }) -> { kind: "node" | "wasi" | "guest", argv, file, wasm?, reason? }
+//   route({ file, args, env, cwd }, { fs, execPath, wasm, substitute? }) -> { kind: "node" | "wasi" | "guest" | "answer", argv, file, wasm?, reason?, stdout? }
+//   answer: nothing to run, the process prints stdout and exits 0 (an executable substitute asked only its --version)
 //   fs: { kind(path) -> "file" | "dir" | null (follows links, needs x for file), head(path, n) -> Uint8Array | null,
 //         text(path) -> string | null, realpath(path) -> string | null }
 //   wasm: has(name) for the wasm builds the page can run ("esbuild-wasip1@0.25.12")
@@ -131,6 +132,9 @@ export function route({ file, args, env, cwd }, { fs, execPath, wasm, substitute
     const sub = substitute && execSubstitute(path, real, fs);
     if (sub?.reason) return guest(sub.reason);
     if (sub) {
+      // `--version` alone: the substitute is the same version's build, which prints just that. Nothing to fetch or run
+      //.
+      if (args.length === 2 && args[1] === "--version") return { kind: "answer", file: path, argv: args, stdout: sub.version + "\n", via: sub.pkg + "@" + sub.version };
       const got = substitute(sub);
       if (!got.dir) return guest(got.reason);
       return { kind: "node", file: execPath, argv: [execPath, got.dir + "/" + sub.bin, ...args.slice(1)], via: sub.pkg + "@" + sub.version };

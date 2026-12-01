@@ -9,7 +9,7 @@
 // Host sessions: a host process (@webpodjs/sdk's
 // hostExec) speaks 9P to the workspace in its own session, on its own rings.
 //   attach { id: "webpod-ws", client, memory, fromEngine, toEngine, gen?, spinUs?, uid?, gid?,
-//            groups?, events?, eventSeq? }  ->  ready { id: "webpod-ws", client }  |  error { client, message }
+//            groups?, events?, eventSeq?, quiet? }  ->  ready { id: "webpod-ws", client }  |  error { client, message }
 //   detach { client }  ->  detached { client }  |  error { client, message }
 // - client: the session's name, unique in this tab; its changes have origin "host:<client>". To
 //   the guest they are the page's (flushEvents replays them); the page's watchers see them too.
@@ -25,6 +25,8 @@
 // - eventSeq: byte offset in `memory` of an Int32 the worker increments before it posts each events
 //   message, which then carries the new value as `seq`: a watch started after reading it skips the
 //   messages up to it (changes made before the watch, as inotify does).
+// - quiet: byte offset in `memory` of an Int32 the client sets while it watches nothing: no events
+// messages are posted (nor counted in eventSeq) then.
 // - spinUs: after answering, the session's pump polls its ring this long before it sleeps
 //   (default HOST_SPIN_US; 0: no polling). A blocked client's next request usually follows at once.
 // Only the tab that holds the workspace serves host sessions. Without any, nothing changes.
@@ -89,6 +91,24 @@ const hosts = new Map();
 const BY_NAME = new Set([110, 14, 16, 18, 20, 70, 72, 74, 76, 122]);
 /** A host session pump's polling before it sleeps, in µs (attach spinUs). */
 const HOST_SPIN_US = 100;
+/** When a pump last handled a batch (performance.now()): background work waits for the devices to be quiet. */
+let lastActive = 0;
+/** Quiet: no batch for this long (ms); background work waits at most QUIET_MAX_MS for it each time. An npm install
+ * leaves gaps of a few hundred ms (waiting for the registry): a store in one of them holds its next requests up. */
+const QUIET_MS = 1000;
+const QUIET_MAX_MS = 10000;
+/** Resolves once no device had a request for QUIET_MS, or after QUIET_MAX_MS. */
+function quiet() {
+  const t0 = performance.now();
+  return new Promise((resolve) => {
+    const check = () => {
+      const now = performance.now();
+      if (now - lastActive >= QUIET_MS || now - t0 >= QUIET_MAX_MS) resolve();
+      else setTimeout(check, QUIET_MS - (now - lastActive));
+    };
+    check();
+  });
+}
 /** The workspace's uid/gid (init): a host session's identity when attach gives none. */
 let wsOwner = { uid: 0, gid: 0 };
 /** Host shares this Worker can serve (see the top of this file). */
@@ -173,6 +193,7 @@ async function pump(name, memory, fromEngine, toEngine, handle, { signal, spinUs
         await waitReadable(rx, { signal });
         continue;
       }
+      lastActive = performance.now();
       const replies = await handle(batch, tx);
       if (!signal) {
         for (const reply of replies) if (reply) await tx.pushAsync(reply);
@@ -238,12 +259,12 @@ function flushEvents() {
   if (events.length) for (const b of broadcasts) b(events, replays.seq);
 }
 
-/** Workspace (or a share's) events to its host sessions: their generation words, then their event ports. */
+/** Workspace (or a share's) events to its host sessions: their generation words, then their event ports (unless quiet). */
 function toHosts(events, sessions = hosts) {
   for (const h of sessions.values()) {
     if (!h) continue; // still attaching
     if (h.gen && events.some((e) => e.origin !== h.origin)) Atomics.add(h.gen, 0, 1);
-    if (h.events) h.events.postMessage({ type: "events", events, ...(h.seq ? { seq: Atomics.add(h.seq, 0, 1) + 1 } : {}) });
+    if (h.events && !(h.quiet && Atomics.load(h.quiet, 0) !== 0)) h.events.postMessage({ type: "events", events, ...(h.seq ? { seq: Atomics.add(h.seq, 0, 1) + 1 } : {}) });
   }
 }
 
@@ -568,8 +589,9 @@ async function attachHost(m, sh) {
   const word = (offset) => (Number.isInteger(offset) ? new Int32Array(m.memory, offset, 1) : null);
   const gen = word(m.gen);
   const seq = m.events ? word(m.eventSeq) : null;
+  const quietWord = m.events ? word(m.quiet) : null;
   const abort = new AbortController();
-  const h = { origin: `host:${client}`, view, gen, events: m.events ?? null, seq, abort };
+  const h = { origin: `host:${client}`, view, gen, events: m.events ?? null, seq, quiet: quietWord, abort };
   sessions.set(client, h);
   const spinUs = typeof m.spinUs === "number" && m.spinUs >= 0 ? m.spinUs : HOST_SPIN_US;
   if (sh) {
@@ -718,9 +740,10 @@ self.onmessage = async ({ data: m }) => {
       case "restore-memory": {
         const r = await restoreMemory(m);
         post({ type: "memory-restored", ...r }, [r.deviceState.buffer]);
-        // A boot snapshot's RAM is stored once the pod is up (import kept it in memory).
+        // A boot snapshot's RAM is stored once the pod is up (import kept it in memory), a few chunks at a time when
+        // the devices are quiet (an npm install right after the boot first).
         ramResumed = true;
-        setTimeout(() => snapshots?.persistRam().catch((e) => log("warn", `persist RAM: ${e?.message ?? e}`)), 3000);
+        setTimeout(() => snapshots?.persistRam(quiet).catch((e) => log("warn", `persist RAM: ${e?.message ?? e}`)), 3000);
         return;
       }
       case "fetch-boot-snapshot": {

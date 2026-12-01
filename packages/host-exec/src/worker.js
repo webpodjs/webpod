@@ -18,7 +18,7 @@
 "use strict";
 // Node's bootstrap replaces these globals with its own; the realm's are needed later.
 const HostBlob = Blob, HostWorker = Worker, HostMessageChannel = MessageChannel, hostSetTimeout = setTimeout, hostClearTimeout = clearTimeout;
-const createObjectURL = URL.createObjectURL.bind(URL), hostImport = (u) => import(u), hostPost = self.postMessage.bind(self);
+const createObjectURL = URL.createObjectURL.bind(URL), hostImport = (u) => import(u), hostPost = self.postMessage.bind(self), hostConsole = console;
 importScripts("./host-node.js", "./node-ref.js");
 const PROTOCOL = 1;
 const td = new TextDecoder(), te = new TextEncoder();
@@ -104,7 +104,21 @@ async function boot(m) {
     ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
   const errmap = new Map(NodeRef.uv.errmap); // [-errno, [name, message]]
+  // WEBPOD_HOST_STATS: where the process's time went, posted as a trace at its exit.
+  const stats = { t0: performance.now(), busyMs: 0, callbacks: 0, p9: { calls: 0, posts: 0, waits: 0, waitMs: 0, bytesOut: 0 } };
+  const reportStats = (code) => {
+    if (!host.env.WEBPOD_HOST_STATS) return;
+    const r = (x) => Math.round(x);
+    const n = host.net?.stats?.();
+    const vfs = Object.fromEntries((host.vfs?.mounts ?? []).filter((x) => x.vfs.cstats).map((x) => [x.prefix, x.vfs.cstats]));
+    const out = { pid: host.pid, argv: host.argv.slice(1, 3).join(" ").slice(0, 80), code, wallMs: r(performance.now() - stats.t0), busyMs: r(stats.busyMs), callbacks: stats.callbacks, p9: { ...stats.p9, waitMs: r(stats.p9.waitMs) }, ...(n ? { net: n } : {}), vfs, batches: host.batchSizes ?? {} };
+    hostPost({ type: "trace", pid: host.pid, text: "stats " + JSON.stringify(out) });
+  };
+  // WEBPOD_HOST_PROFILE: the process's CPU profile, from its start to its exit, as console.profile (a DevTools client
+  // attached to the Worker gets it; bench/webcontainers/profile.mjs).
+  const profileTitle = () => "host-exec " + host.pid + " " + host.argv.slice(1, 2).join(" ").split("/").pop().slice(0, 40);
   const host = {
+    stats,
     argv: [EXEC_PATH], env: {}, cwd: "/", umask: 0o22, uid: 0, gid: 0, pid: 0, ppid: 0, execPath: EXEC_PATH,
     // The guest's: the image's libc (node-version.json), so that npm installs what the guest's node can load too.
     os: { libc: NodeRef.libc ?? { family: "musl", version: "1.2.6" } },
@@ -150,43 +164,86 @@ async function boot(m) {
   // ---- 9P mounts: one session each, a request ring and a reply ring with Atomics.wait ----
   const clientSpin = (opt.clientSpinUs ?? 0) / 1000;
   const drains = [];
+  // Batches of asynchronous fs calls complete without blocking (whenDrained below) where Atomics.waitAsync wakes this
+  // thread; without it a batch waits for its replies (options.asyncBatches: false, the same everywhere).
+  const asyncBatches = opt.asyncBatches !== false && typeof Atomics.waitAsync === "function";
   const p9mount = ({ prefix, session: s, events }) => {
     const tx = new RingProducer(s.memory, s.req), rx = new RingConsumer(s.memory, s.rep);
+    const st = host.stats.p9;
     // post() sends without waiting: the server answers in order, so the replies of posted requests come first and
     // go to their callbacks when call() or drain() reads them.
     const posted = [];
+    // whenDrained: a batch of asynchronous calls (impl-fs.js) completes once the replies up to its last request
+    // are in, without blocking: replies are taken as they come (takeReplies) while the loop runs other work; a call()
+    // or drain() meanwhile takes them too. [the posted count to reach, cb], counts increasing.
+    let postedN = 0, takenN = 0, waiting = false;
+    const waiters = [];
+    const settle = () => { while (waiters.length && takenN >= waiters[0][0]) host.defer(waiters.shift()[1]); };
+    const take = (r) => { takenN++; posted.shift()?.(r); };
     const nextReply = (block) => {
       let r = rx.tryPop();
       if (r || !block) return r;
+      const t0 = performance.now();
+      try {
       if (clientSpin) { const until = performance.now() + clientSpin; do { r = rx.tryPop(); if (r) return r; } while (performance.now() < until); }
       for (;;) {
         r = rx.tryPop();
         if (r) return r;
         if (rx.prepareWait()) { const [w, i, v] = rx.waitTarget(); Atomics.wait(w, i, v, 1000); }
       }
+      } finally { st.waits++; st.waitMs += performance.now() - t0; }
     };
     const send = (msg) => {
       while (!tx.tryPush(msg)) {
         // The server may be waiting for room in the reply ring: take what is there.
         const r = posted.length ? nextReply(false) : null;
-        if (r) posted.shift()?.(r); else Atomics.wait(...tx.waitTarget(), 1);
+        if (r) { take(r); settle(); } else Atomics.wait(...tx.waitTarget(), 1);
       }
     };
-    const drain = () => { while (posted.length) posted.shift()?.(nextReply(true)); };
-    const call = (msg) => { send(msg); drain(); return nextReply(true); };
-    const post = (msg, onReply) => { send(msg); posted.push(onReply ?? (() => {})); };
+    const drain = () => { while (posted.length) take(nextReply(true)); settle(); };
+    const types = (st.types ??= {});
+    const callTypes = (st.callTypes ??= {});
+    const call = (msg) => { st.calls++; st.bytesOut += msg.length; types[msg[4]] = (types[msg[4]] ?? 0) + 1; callTypes[msg[4]] = (callTypes[msg[4]] ?? 0) + 1; send(msg); drain(); return nextReply(true); };
+    const post = (msg, onReply) => { st.posts++; st.bytesOut += msg.length; types[msg[4]] = (types[msg[4]] ?? 0) + 1; send(msg); postedN++; posted.push(onReply ?? (() => {})); };
+    // The wait for more replies: one Atomics.waitAsync on the reply ring outstanding at a time, and a watchdog on the
+    // realm's own timer (node's would keep its loop alive and post loop turns; WebKit can lose a waitAsync wake-up).
+    let armed = null, watchdog = 0;
+    const wake = () => { if (!waiting) return; waiting = false; hostClearTimeout(watchdog); takeReplies(); };
+    const takeReplies = () => {
+      while (posted.length) { const r = rx.tryPop(); if (!r) break; take(r); }
+      settle();
+      if (!waiters.length || waiting) return;
+      waiting = true;
+      if (!rx.prepareWait()) { Promise.resolve().then(wake); return; }
+      if (!armed) {
+        const [w, i, v] = rx.waitTarget(), res = Atomics.waitAsync(w, i, v);
+        if (!res.async) { Promise.resolve().then(wake); return; }
+        armed = res.value.then(() => { armed = null; });
+      }
+      armed.then(wake);
+      watchdog = hostSetTimeout(wake, 20);
+    };
+    const whenDrained = (cb) => {
+      if (!posted.length) return cb();
+      st.async = (st.async ?? 0) + 1;
+      waiters.push([postedN, cb]);
+      takeReplies();
+    };
     drains.push(drain);
     const pipeline = opt.pipeline !== false;
     const vfs = new P9Vfs({
       call, prefix, errname: (e) => errmap.get(-e)?.[0], creds: () => ({ uid: host.uid, gid: host.gid, umask: host.umask }),
-      msize: opt.msize ?? 512 << 10, gen: typeof s.gen === "number" ? new Int32Array(s.memory, s.gen, 1) : null,
-      ...(pipeline ? { post, drain } : {}),
+      msize: opt.msize ?? 512 << 10, gen: typeof s.gen === "number" ? new Int32Array(s.memory, s.gen, 1) : null, serverAppend: s.append === true,
+      ...(pipeline ? { post, drain, ...(asyncBatches ? { whenDrained } : {}) } : {}),
     });
     // eventSeq: an Int32 the server increments before it posts an events message, whose seq is the new value. A watch
     // started at seq n skips messages up to n: changes made before it (this process's own included, once drained).
     const seq = events && typeof s.eventSeq === "number" ? new Int32Array(s.memory, s.eventSeq, 1) : null;
     if (events) events.onmessage = ({ data }) => { if (data?.type === "events") onEvents(data.events, data.seq); };
-    return { prefix, vfs, events, seqNow: () => (seq ? Atomics.load(seq, 0) : null) };
+    // quiet: set while no fs.watch is on this mount, so the server does not post its events.
+    const quiet = events && typeof s.quiet === "number" ? new Int32Array(s.memory, s.quiet, 1) : null;
+    if (quiet) Atomics.store(quiet, 0, 1);
+    return { prefix, vfs, events, seqNow: () => (seq ? Atomics.load(seq, 0) : null), quiet, watching: 0 };
   };
   // ---- fs.watch (src/impl-fsevent.js): the mounts' event streams (the FS Worker's: every origin, this
   // process's own changes included) as inotify reports them to libuv. A watched file: "change" when it is
@@ -205,7 +262,7 @@ async function boot(m) {
         for (const w of live) {
           if (e.path !== w.path || !watchers.has(w)) continue;
           if (e.type === "modify") w.cb("change", baseOf(w.path));
-          else if (e.type === "delete") { watchers.delete(w); if (!renamed && !w.dir) w.cb("change", baseOf(w.path)); w.cb("rename", baseOf(w.path)); }
+          else if (e.type === "delete") { unwatch(w); if (!renamed && !w.dir) w.cb("change", baseOf(w.path)); w.cb("rename", baseOf(w.path)); }
         }
       };
       const dir = () => { for (const w of live) if (w.dir && parent === w.path && watchers.has(w)) w.cb(e.type === "modify" ? "change" : "rename", baseOf(e.path)); };
@@ -221,9 +278,15 @@ async function boot(m) {
     // The read-only tree at / never changes; a mount without an event stream cannot be watched.
     if (mount.prefix !== "/" && !mount.events) throw { code: "ENOSYS", errno: -38 };
     drainAll();
-    const w = { path: real, dir: st.isDir, cb, since: mount.seqNow?.() ?? null };
+    // Events posted again before the seq is read: what comes after it reaches the watch.
+    if (mount.prefix !== "/" && mount.watching++ === 0 && mount.quiet) Atomics.store(mount.quiet, 0, 0);
+    const w = { path: real, dir: st.isDir, cb, since: mount.seqNow?.() ?? null, mount };
     if (mount.prefix !== "/") watchers.add(w);
-    return { close: () => watchers.delete(w) };
+    return { close: () => unwatch(w) };
+  };
+  const unwatch = (w) => {
+    if (!watchers.delete(w)) return;
+    if (--w.mount.watching === 0 && w.mount.quiet) Atomics.store(w.mount.quiet, 0, 1);
   };
   const drainAll = () => { for (const d of drains) d(); };
 
@@ -296,7 +359,7 @@ async function boot(m) {
   const writing = (flags) => (flags & 3) !== 0 || (flags & 0o1100) !== 0;
   const open = host.vfs.open, begin = host.vfs.begin;
   host.vfs.open = function (p, flags, mode) { if (writing(flags)) host.effects = true; return open.call(this, p, flags, mode); };
-  host.vfs.begin = function (op, ...a) { if (op === "open" && writing(a[1])) host.effects = true; return begin.call(this, op, ...a); };
+  host.vfs.begin = function (op, ...a) { if ((op === "open" && writing(a[1])) || op === "mkdir" || op === "mkdirp" || op === "rename") host.effects = true; return begin.call(this, op, ...a); };
 
   // ---- ESM: every module of a graph becomes a blob: URL, dependencies first (design §6 serves them from a
   // Service Worker instead; that loader replaces host.importModule / host.moduleUrl). Cycles are unsupported. ----
@@ -385,6 +448,7 @@ async function boot(m) {
     drainAll(); // what this process wrote is on the server before a child (another session) looks
     const r = routeOf(o);
     host.trace("spawn", r.kind + " " + r.argv.join(" ") + (r.reason ? " (" + r.reason + ")" : ""));
+    if (r.kind === "answer") return answered(o, r, ev);
     const guest = r.kind === "guest", ipcFd = o.stdio.indexOf("ipc");
     // The guest's processes have no channel to a host one: the whole tree goes to the guest instead (fallback; no
     // side effect of the child's yet).
@@ -426,11 +490,27 @@ async function boot(m) {
   };
   /** pid -> kill of this process's running children (process.kill of their pid). */
   const children = new Map();
+  // A child the route answers itself (kind "answer": its stdout, exit 0), on later turns as a child's events come.
+  const answered = (o, r, ev) => {
+    host.effects = true;
+    const pid = newPid(), out = te.encode(r.stdout ?? "");
+    hostSetTimeout(() => {
+      if (out.length && o.stdio[1] === "pipe") ev.ondata(1, out); else if (out.length && o.stdio[1] === "inherit") host.write(1, out);
+      for (const fd of [1, 2]) if (o.stdio[fd] === "pipe") ev.onend(fd);
+      ev.onexit(0, null);
+    }, 0);
+    return { pid, write: () => {}, end: () => {}, kill: () => {} };
+  };
   host.spawnSync = (o) => {
     host.effects = true;
     drainAll();
     const r = routeOf(o);
     host.trace("spawnSync", r.kind + " " + r.argv.join(" ") + (r.reason ? " (" + r.reason + ")" : ""));
+    if (r.kind === "answer") {
+      const out = te.encode(r.stdout ?? "");
+      if (o.stdio[1] === "inherit") host.write(1, out);
+      return { pid: newPid(), status: 0, signal: null, output: [null, o.stdio[1] === "pipe" ? out : null, o.stdio[2] === "pipe" ? new Uint8Array(0) : null], error: undefined };
+    }
     const pid = newPid(), ctl = new Int32Array(m.ctl, 0, 2);
     Atomics.store(ctl, 0, 0);
     const input = o.input ? new Uint8Array(o.input.buffer ?? o.input, o.input.byteOffset ?? 0, o.input.byteLength ?? o.input.length).slice() : null;
@@ -483,6 +563,8 @@ async function boot(m) {
 
   host.exit = (code) => {
     drainAll(); // posted writes and clunks answered before the process is gone
+    if (host.env.WEBPOD_HOST_PROFILE) hostConsole.profileEnd(profileTitle());
+    reportStats(code);
     host.net?.bye(); // its sockets' last data reaches the net Worker before it closes them
     host.unix.bye();
     // A thread's realm messages on its ports, which its parent waits for (impl-messaging.js).
@@ -526,6 +608,8 @@ async function boot(m) {
   });
   return (s) => {
     Object.assign(host, { argv: s.argv, env: s.env ?? {}, cwd: s.cwd ?? "/", pid: s.pid, ppid: s.ppid ?? 0, stdin: s.stdin ?? null, guestPatterns: s.guest ?? [] });
+    stats.t0 = performance.now();
+    if (host.env.WEBPOD_HOST_PROFILE) hostConsole.profile(profileTitle());
     if (Array.isArray(s.tty)) host.tty = [0, 1, 2].map((i) => !!s.tty[i]);
     if (s.size) host.winsize = { cols: s.size.cols | 0, rows: s.size.rows | 0 };
     stdinDemand = s.stdinDemand === true;

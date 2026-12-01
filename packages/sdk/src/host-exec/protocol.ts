@@ -18,6 +18,13 @@ export interface HostSessionRef {
   gen?: number;
   /** Byte offset of the Int32 the server increments before each events message (its seq). */
   eventSeq?: number;
+  /**
+   * Byte offset of an Int32 the process sets while it does not want the events messages (no fs.watch on this mount):
+   * the server does not post them then. 0: posted.
+   */
+  quiet?: number;
+  /** The server writes at the end of a file opened with O_APPEND, whatever the offset (the FS Worker since). */
+  append?: boolean;
 }
 
 /** Who a host session's requests are checked as (the FS Worker's attach uid, gid, groups). */
@@ -58,7 +65,7 @@ export interface BootMessage {
   sources?: SharedArrayBuffer;
   /** The process's sockets: a port the net Worker serves (`host-socket`). */
   net?: MessagePort;
-  options?: { msize?: number; pipeline?: boolean; clientSpinUs?: number; batchTurns?: number; debug?: boolean };
+  options?: { msize?: number; pipeline?: boolean; clientSpinUs?: number; batchTurns?: number; asyncBatches?: boolean; debug?: boolean };
   /** A worker_threads thread of a process (ThreadSpec), booted as one. */
   thread?: { tid: number; name: string };
 }

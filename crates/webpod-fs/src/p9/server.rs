@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::wire::*;
 use crate::workspace::{
@@ -13,6 +13,7 @@ const AT_REMOVEDIR: u32 = 0x200;
 const O_ACCMODE: u32 = 3;
 const O_RDONLY: u32 = 0;
 const O_TRUNC: u32 = 0o1000;
+const O_APPEND: u32 = 0o2000;
 const V9FS_MAGIC: u32 = 0x0102_1997;
 const XATTR_SIZE_MAX: u64 = 64 * 1024;
 const GETATTR_BASIC: u64 = 0x7ff;
@@ -86,6 +87,10 @@ pub struct P9Server {
     creds: Option<Creds>,
     /// Checked sessions: the access each open fid was opened with.
     access: HashMap<u32, u32>,
+    /// Fids opened with `O_APPEND`: their writes go to the end of the file whatever their offset
+    /// (as QEMU's local backend, whose `pwrite` on an `O_APPEND` descriptor appends). A host
+    /// process then posts its appends without asking for the size first.
+    appending: HashSet<u32>,
 }
 
 fn need<T>(v: Option<T>) -> R<T> {
@@ -134,6 +139,7 @@ impl P9Server {
             max_msize,
             creds: None,
             access: HashMap::new(),
+            appending: HashSet::new(),
         }
     }
 
@@ -287,6 +293,7 @@ impl P9Server {
             max_msize,
             creds: None,
             access: HashMap::new(),
+            appending: HashSet::new(),
         })
     }
 
@@ -410,6 +417,7 @@ impl P9Server {
     /// Drops every fid (end of session), releasing pins.
     pub async fn reset<C: ContentStore, L: LogFile>(&mut self, ws: &mut Workspace<C, L>) {
         self.access.clear();
+        self.appending.clear();
         for (_, fid) in self.fids.drain() {
             if let Fid::Node {
                 ino, open: true, ..
@@ -679,6 +687,9 @@ impl P9Server {
                 if self.creds.is_some() {
                     self.access.insert(fid, want);
                 }
+                if flags & O_APPEND != 0 && a.kind == Kind::File {
+                    self.appending.insert(fid);
+                }
                 r.raw(&qid_of(&ws.getattr(ino)?)).u32(0);
             }
             TLCREATE => {
@@ -701,6 +712,9 @@ impl P9Server {
                 if self.creds.is_some() {
                     // The creator gets the access it asked for, whatever the new mode says.
                     self.access.insert(fid, open_access(flags));
+                }
+                if flags & O_APPEND != 0 {
+                    self.appending.insert(fid);
                 }
                 r.raw(&qid_of(&a)).u32(0);
             }
@@ -1010,10 +1024,14 @@ impl P9Server {
                 if matches!(self.fids.get(&fid), Some(Fid::Node { open: true, .. })) {
                     self.opened_for(fid, MAY_WRITE)?;
                 }
+                let append = self.appending.contains(&fid);
                 let n = match self.fids.get_mut(&fid) {
                     Some(Fid::Node {
                         ino, open: true, ..
-                    }) => ws.write(*ino, offset, data).await?,
+                    }) => {
+                        let at = if append { ws.getattr(*ino)?.size } else { offset };
+                        ws.write(*ino, at, data).await?
+                    }
                     Some(Fid::XattrWrite { size, buf, .. }) => {
                         if offset != buf.len() as u64 || (buf.len() + data.len()) as u64 > *size {
                             return Err(Errno::EINVAL);
@@ -1118,6 +1136,7 @@ impl P9Server {
         fid: u32,
     ) -> R<()> {
         self.access.remove(&fid);
+        self.appending.remove(&fid);
         match self.fids.remove(&fid) {
             Some(Fid::Node {
                 ino, open: true, ..
