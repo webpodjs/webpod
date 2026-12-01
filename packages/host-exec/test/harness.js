@@ -101,6 +101,7 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
       else if (m.type === "wasm-module") wasmModules[m.key] = m.module;
       else if (m.type === "trace") traces.push(Math.round(performance.now()) + " [" + m.pid + "] " + m.text);
       else if (m.type === "listen") listen(spec.pid, m, ctl);
+      else if (m.type === "crypto") webcrypto(m.calls).then((r) => answerCtl(ctl, r));
       else if (m.type === "unlisten") { const p = listens.get(m.req); listens.delete(m.req); if (p !== undefined) netw?.postMessage({ type: "host-unlisten", id: spec.pid, port: p }); }
       else if (typeof m.type === "string" && m.type.startsWith("unix-")) unix(w, m, ctl);
       else if (m.type === "thread") threads.set(m.tid, startNode({ argv: [EXEC, ...(m.execArgv ?? [])], env: m.env ?? {}, cwd: m.cwd, pid: spec.pid, ppid: spec.ppid, thread: m }, m.port, null));
@@ -182,6 +183,34 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
     };
     netw.addEventListener("message", h);
     netw.postMessage({ type: "host-listen", req, id, port: m.port });
+  };
+  // A host process's synchronous WebCrypto calls (impl-crypto.js webcryptoRun's, as the SDK's controller runs them).
+  const WEBCRYPTO_OPS = ["importKey", "exportKey", "generateKey", "sign", "verify", "encrypt", "decrypt", "deriveBits"];
+  const b64 = (buf) => { const u = new Uint8Array(buf); let s = ""; for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000)); return btoa(s); };
+  const importedKeys = new Map();
+  const importKey = async (args) => {
+    const [format, data, ...rest] = args;
+    let id = format + " " + JSON.stringify(rest) + " ";
+    if (format === "jwk") id += JSON.stringify(data);
+    else { const u = ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : new Uint8Array(data); for (let i = 0; i < u.length; i += 0x2000) id += String.fromCharCode.apply(null, u.subarray(i, i + 0x2000)); }
+    let k = importedKeys.get(id);
+    if (k) importedKeys.delete(id);
+    else k = await crypto.subtle.importKey(...args);
+    importedKeys.set(id, k);
+    if (importedKeys.size > 32) importedKeys.delete(importedKeys.keys().next().value);
+    return k;
+  };
+  const webcrypto = async (calls) => {
+    try {
+      const out = [];
+      const arg = (a) => (a && typeof a === "object" && "ref" in a ? (a.part ? out[a.ref][a.part] : out[a.ref]) : a && typeof a === "object" && !ArrayBuffer.isView(a) && !(a instanceof ArrayBuffer) && !Array.isArray(a) ? Object.fromEntries(Object.entries(a).map(([k, v]) => [k, arg(v)])) : a);
+      for (const c of calls) {
+        if (!WEBCRYPTO_OPS.includes(c.op)) throw new TypeError("not a WebCrypto call: " + c.op);
+        const args = c.args.map(arg);
+        out.push(await (c.op === "importKey" ? importKey(args) : crypto.subtle[c.op](...args)));
+      }
+      return { results: out.map((r) => (r instanceof ArrayBuffer ? { b64: b64(r) } : typeof r === "boolean" || (r && r.kty) ? r : null)) };
+    } catch (e) { return { error: { name: e?.name ?? "Error", message: String(e?.message ?? e) } }; }
   };
   /** A connection from the page to the net Worker (as pod.fetch and previews): a MessagePort, packages/net-worker. */
   const inbound = () => {

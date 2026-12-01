@@ -198,6 +198,13 @@ async function boot(m) {
     return JSON.parse(td.decode(new Uint8Array(m.ctl, 12, n).slice()));
   };
   const listen = (address, port) => ctlCall({ type: "listen", address, port, uid: host.uid });
+  // WebCrypto calls run by the page while this process waits (impl-crypto.js: what node does synchronously in C++,
+  // createSign, generateKeyPairSync, ...): { results } (ArrayBuffers as { b64 }) or { error: { name, message } }.
+  host.webcrypto = (calls) => {
+    const r = ctlCall({ type: "crypto", calls });
+    if (r.results) r.results = r.results.map((x) => (x && typeof x.b64 === "string" ? Uint8Array.from(atob(x.b64), (c) => c.charCodeAt(0)).buffer : x));
+    return r;
+  };
   const unlisten = (req) => hostPost({ type: "unlisten", req });
   if (m.net) host.net = netClient(m.net, { warn: (why) => host.write(2, "webpod: " + why + "\n"), listen, unlisten });
   host.setTimeout = (f, ms) => hostSetTimeout(f, ms);
