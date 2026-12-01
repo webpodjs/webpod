@@ -6,7 +6,10 @@
 //                                          4000, 2147483647 = TCI only)
 //                     jitMaxModules?: n,  (TB modules kept alive at most, 64..15000; default 15000,
 //                                          Firefox 5000: its ~16k modules per process are shared
-//                                          by every Worker of the page)
+//                                          by every Worker of the page; WebKit 3000, 1000 on
+//                                          iPhone and iPad)
+//                     constrained?: true, (a phone or tablet, as the page tells: an iPad asking
+//                                          for desktop pages has a Mac's user agent here)
 //                     tbRegions?: n,      (TBs compiled together into one region module at most,
 //                                          tb-regions.js; default 16, 0 = one module per TB)
 //                     statsIntervalMs?: n, (post { type: "stats-sample" } and a log line every n ms)
@@ -155,13 +158,13 @@ const MAIN_LOOP_STALL_MS = 3000;
  * 64 KiB per module), shared by every Worker of the page; past it any compilation fails, a new
  * pthread Worker included. JavaScriptCore keeps about 0.5 MB per live TB module, and
  * WebKit ends a Web process at its memory limit (8 GiB on desktop, much less on iOS): 3000
- * modules, 1000 on iPhone and iPad (an iPad asking for desktop pages looks like a Mac here).
- * Chromium needs no limit below the engine's own 15000.
+ * modules, 1000 on iPhone and iPad (an iPad asking for desktop pages looks like a Mac here: the
+ * page tells, boot.constrained). Chromium needs no limit below the engine's own 15000.
  */
-const defaultJitMaxModules = () => {
+const defaultJitMaxModules = (constrained) => {
   const ua = self.navigator?.userAgent ?? "";
   if (/\bFirefox\//.test(ua)) return 5000;
-  if (/AppleWebKit\//.test(ua) && !/(Chrome|Chromium|Edg)\//.test(ua)) return /\b(iPhone|iPad|iPod)\b/.test(ua) ? 1000 : 3000;
+  if (/AppleWebKit\//.test(ua) && !/(Chrome|Chromium|Edg)\//.test(ua)) return constrained || /\b(iPhone|iPad|iPod)\b/.test(ua) ? 1000 : 3000;
   return undefined;
 };
 
@@ -248,7 +251,7 @@ async function boot(m) {
     const n = Number(jitThreshold);
     if (!Number.isInteger(n) || n < 0 || n > 2147483647) throw new Error(`bad jitThreshold ${m.jitThreshold}`);
   }
-  const jitMaxModules = m.jitMaxModules ?? defaultJitMaxModules();
+  const jitMaxModules = m.jitMaxModules ?? defaultJitMaxModules(m.constrained === true);
   if (jitMaxModules !== undefined) {
     const n = Number(jitMaxModules);
     if (!Number.isInteger(n) || n < 64 || n > 15000) throw new Error(`bad jitMaxModules ${m.jitMaxModules}`);

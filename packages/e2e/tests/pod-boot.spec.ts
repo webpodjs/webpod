@@ -42,6 +42,23 @@ test('full Pod.boot: image root, data disk persistence, agent in the pod root', 
   expect(second.persisted).toBe('survives reboot');
 });
 
+// An iPad asking for desktop pages has a Mac's user agent, in its Workers too: the SDK tells the engine
+// (boot.constrained), which keeps the iPhone's 1000 JIT modules in WebKit. The page's navigator
+// is an iPad's here; the engine Worker's stays Linux WebKit's.
+test('Pod.boot on an iPad asking for desktop pages: the engine keeps 1000 JIT modules', async ({ page, browserName }) => {
+  test.skip(!enabled, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
+  test.skip(browserName !== 'webkit', 'the limit is WebKit\'s');
+  test.setTimeout(300_000);
+  await page.addInitScript(() => {
+    Object.defineProperty(Navigator.prototype, 'userAgent', { get: () => 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15' });
+    Object.defineProperty(Navigator.prototype, 'maxTouchPoints', { get: () => 5 });
+  });
+  await page.goto(`/pod-boot/index.html?pod=e2e-ipad-${Date.now()}&phase=1`);
+  const r = await page.evaluate(() => (window as unknown as { __podBoot: Promise<Record<string, any>> }).__podBoot);
+  expect(r.error, r.console).toBeUndefined();
+  expect(r.jit).toEqual({ threshold: 4000, jitMaxModules: 1000, regionMax: 16 });
+});
+
 // /workspace: the guest's init does not mount the 9p share any more; the SDK has the agent mount
 // it once it answers (older engines whose init still mounts it answer EBUSY, also fine).
 test('Pod.boot with /workspace: the share is mounted in the guest, page writes are visible', async ({ page, browserName }) => {
