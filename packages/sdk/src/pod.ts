@@ -180,9 +180,7 @@ export class Pod {
       const release = claimLan(options, new URL(execution, globalThis.location?.href).href);
       try {
         if (!options.engine) throw new WebPodError("ENGINE_UNAVAILABLE", "no engine configured: pass options.engine (manifestUrl)");
-        if (options.hostExec?.node === true && !options.hostExec.workerUrl) {
-          throw new WebPodError("EINVAL", "hostExec.node needs hostExec.workerUrl (@webpodjs/host-exec's dist/worker.js, on the execution origin)");
-        }
+        // hostExec.workerUrl defaults to the execution origin's own (frameHostExec).
         const backend = await bootRemote({ ...options, executionOrigin: execution });
         return new Pod(backend.config, withRelease(backend, release), backend.hostExec);
       } catch (e) {
