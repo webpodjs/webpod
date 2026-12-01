@@ -57,6 +57,8 @@ export function netClient(port, { warn = () => {}, listen = null, unlisten = () 
     }
   };
   return {
+    //: each connection's state (WEBPOD_HOST_DIAG).
+    diag: () => [...conns].map(([id, c]) => ({ id, address: c.address + ":" + c.port, connected: c.connected, paused: c.paused, queued: c.queue.length })),
     stats: () => ({ conns: st.conns, maxOpen: st.maxOpen, bytesIn: st.bytesIn, bytesOut: st.bytesOut, ttfbMs: { p50: pct(st.ttfb, 50), p90: pct(st.ttfb, 90) }, connMs: { p50: pct(st.total, 50), p90: pct(st.total, 90), sum: Math.round(st.total.reduce((t, x) => t + x, 0)) } }),
     /** The process ends: its last messages are on the way (the net Worker closes its connections after this). */
     bye: () => post({ type: "bye" }),

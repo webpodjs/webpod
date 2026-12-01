@@ -1,0 +1,23 @@
+--- a/system/lib/pthread/emscripten_futex_wait.c
++++ b/system/lib/pthread/emscripten_futex_wait.c
+@@ -17,6 +17,10 @@
+ 
+ extern void* _emscripten_main_thread_futex;
+ 
++// webpod: engines/qemu-wasm/webpod-lib.js. A wait that timed out calls into JavaScript, which
++// lets JavaScriptCore finish a garbage collection of this thread's heap that waits for the thread.
++extern void webpod_futex_timed_out(void);
++
+ static int futex_wait_main_browser_thread(volatile void* addr,
+                                           uint32_t val,
+                                           double timeout) {
+@@ -163,6 +167,9 @@
+     webpod_capped = 1;
+   }
+   ret = __builtin_wasm_memory_atomic_wait32((int*)addr, val, max_wait_ns);
++  if (ret == 2) {
++    webpod_futex_timed_out();
++  }
+   if (webpod_capped && ret == 2) {
+     ret = 0;
+   }

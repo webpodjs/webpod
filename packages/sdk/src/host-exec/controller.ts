@@ -677,7 +677,8 @@ export class HostExecController implements HostExecSide {
         this.#wasmModules[m.key] = m.module;
         return;
       case "trace":
-        return this.#log("debug", `host-exec [${m.pid}] ${m.text}`);
+        // WEBPOD_HOST_DIAG's traces are for someone looking into a stuck process: shown as warnings.
+        return this.#log(m.text.startsWith("diag ") ? "warn" : "debug", `host-exec [${m.pid}] ${m.text}`);
       case "listen":
         return void this.#listen(rec, m).then(
           (r) => writeCtl(rec.ctl, r),

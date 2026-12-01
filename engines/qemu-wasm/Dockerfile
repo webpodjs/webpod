@@ -106,12 +106,15 @@ WORKDIR /build/qemu
 # functions that JSC can fully optimise. Execution-side code (cpu_exec, helpers, softmmu,
 # tcg_qemu_tb_exec) stays instrumented: MMIO from a vCPU can drain block devices and resume
 # coroutines on that thread.
-COPY webpod-pre.js asyncify-remove.json emsdk-futex-cap.patch emsdk-proxy-throw.patch /build/
+COPY webpod-pre.js webpod-lib.js asyncify-remove.json emsdk-futex-cap.patch emsdk-futex-gc.patch emsdk-proxy-throw.patch /build/
 # - emsdk-futex-cap.patch: emscripten_futex_wait sleeps at most 100 ms at a time (lost futex
 # wake-ups on some kernels must not hang a thread); the pthread libc is rebuilt with it.
+# - emsdk-futex-gc.patch: a futex wait that timed out calls webpod_futex_timed_out (webpod-lib.js,
+# webpod-pre.js): JavaScriptCore can then end a garbage collection of the thread's heap.
 # - emsdk-proxy-throw.patch: a JS exception in a call proxied to the engine Worker (a syscall)
 # fails that call with EIO and is logged, instead of leaving the calling thread waiting forever.
 RUN cd /emsdk/upstream/emscripten && patch -p1 < /build/emsdk-futex-cap.patch && \
+    patch -p1 < /build/emsdk-futex-gc.patch && \
     patch -p1 < /build/emsdk-proxy-throw.patch && \
     rm -f cache/sysroot/lib/wasm32-emscripten/libc-mt*.a
 # - tb-regions.js: TB regions, a hot TB compiled together with the TBs it chains to into one wasm
@@ -121,7 +124,7 @@ COPY tb-regions.js /build/
 ARG TB_REGIONS=16
 ENV WEBPOD_CFLAGS="-DWEBPOD_TB_REGIONS_DEFAULT=$TB_REGIONS"
 ARG EXTRA_LDFLAGS=""
-ENV WEBPOD_LDFLAGS="--pre-js=/build/webpod-pre.js --pre-js=/build/tb-regions.js $EXTRA_LDFLAGS"
+ENV WEBPOD_LDFLAGS="--pre-js=/build/webpod-pre.js --pre-js=/build/tb-regions.js --js-library=/build/webpod-lib.js $EXTRA_LDFLAGS"
 ENV QEMU_CFLAGS="-O3 -Wno-error=unused-command-line-argument -matomics -mbulk-memory -DNDEBUG -DG_DISABLE_ASSERT -D_GNU_SOURCE -pthread -sPROXY_TO_PTHREAD=1 -sFORCE_FILESYSTEM -sALLOW_TABLE_GROWTH -sINITIAL_MEMORY=128MB -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=4032MB -sWASM_BIGINT -sMALLOC=mimalloc -sEXPORT_ES6=1"
 # - --disable-malloc-trim: the break never moves down, so memory taken from above it is still
 # zero: guest RAM and the TCG buffer come from sbrk without a memset (util/mmap-alloc.c,

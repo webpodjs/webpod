@@ -41,7 +41,7 @@ export const impls = {
     getCallSites: () => [],
     toUSVString: (s) => s.toWellFormed(),
     WeakReference: class WeakReference { #r; #s = 0; #v; constructor(o) { this.#r = new WeakRef(o); } get() { return this.#r.deref(); } incRef() { if (this.#s++ === 0) this.#v = this.#r.deref(); } decRef() { if (--this.#s === 0) this.#v = undefined; } },
-    sleep: (ms) => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); },
+    sleep: (ms) => { (ctx.host?.waitGC ?? Atomics.wait)(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); },
     arrayBufferViewHasBuffer: () => true,
     getCallerLocation: () => undefined,
     isArrayBufferDetached: (buf) => buf.detached === true,

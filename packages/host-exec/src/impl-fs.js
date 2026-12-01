@@ -35,6 +35,7 @@ Object.assign(impls, {
     const call = (req, syscall, path, dest, op) => {
       let result, error;
       ctx.host.fsOp = syscall + (req === undefined ? "Sync" : "");
+      ctx.host.diagOps?.push(ctx.host.fsOp + " " + (path === undefined ? "" : pathStr(path)));
       try { result = op(); } catch (e) { error = uvErr(e, syscall, path, dest); }
       ctx.host.fsOp = undefined;
       if (req === undefined) { if (error) throw error; return result; }
@@ -73,6 +74,7 @@ Object.assign(impls, {
       if (req === undefined || !vfs.begin) return call(req, syscall, path, dest, () => { const fin = begin(); vfs.drain?.(); return then(fin()); });
       ctx.loop.ref();
       if (!batch.length) (ctx.host.deferIdle ?? ctx.host.defer)(flush);
+      ctx.host.diagOps?.push("batch " + syscall + " " + (path === undefined ? "" : pathStr(path)));
       const it = { req, syscall, path, dest, begin, then };
       batch.push(it);
       if (req === kUsePromises) return new Promise((resolve, reject) => Object.assign(it, { resolve, reject }));

@@ -112,7 +112,7 @@ async function boot(m) {
       if (!r.ok) throw new Error("node-lib.json: HTTP " + r.status);
       return r.json();
     });
-  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeWriter, PipeReader }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH }, { unixClient }] = await Promise.all(
+  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeWriter, PipeReader, waitGC, letGCRun }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH }, { unixClient }] = await Promise.all(
     ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
   const errmap = new Map(NodeRef.uv.errmap); // [-errno, [name, message]]
@@ -126,11 +126,41 @@ async function boot(m) {
     const out = { pid: host.pid, argv: host.argv.slice(1, 3).join(" ").slice(0, 80), code, wallMs: r(performance.now() - stats.t0), busyMs: r(stats.busyMs), callbacks: stats.callbacks, p9: { ...stats.p9, waitMs: r(stats.p9.waitMs) }, ...(n ? { net: n } : {}), vfs, batches: host.batchSizes ?? {} };
     hostPost({ type: "trace", pid: host.pid, text: "stats " + JSON.stringify(out) });
   };
+  // WEBPOD_HOST_DIAG: traces ("diag...", the controller logs them as warnings) of what the process waits for:
+  // a heartbeat every 2 s with its state (the last fs operations, its loop, mounts, sockets, children), blocking
+  // waits longer than 5 s, and each wasm compile and instantiation before and after. self.__webpodDiag() returns the
+  // same state (Playwright's worker.evaluate asks it; it answers only while the event loop is free).
+  const diag = (text) => { if (host.env.WEBPOD_HOST_DIAG) hostPost({ type: "trace", pid: host.pid, text: "diag " + text }); };
+  const installDiag = () => {
+    host.diagOps = [];
+    const state = () => {
+      const l = host.ctx?.loop;
+      return {
+        pid: host.pid, argv: host.argv.slice(1, 4).join(" ").slice(0, 160), fsOp: host.fsOp ?? null, ops: host.diagOps.slice(-12), exitPosted: host.exitPosted ?? 0,
+        loop: l ? { refs: l.refs, timer: l.timer !== null, timerRef: l.timerRef, inCallback: !!l.inCallback, exiting: l.exiting, checkPosted: l.checkPosted } : null,
+        jobs: jobs.length, mounts: (host.vfs?.mounts ?? []).filter((x) => x.diag).map((x) => ({ prefix: x.prefix, ...x.diag() })), net: host.net?.diag?.() ?? null, children: [...children.keys()],
+      };
+    };
+    self.__webpodDiag = state;
+    // WebKit stopped in an instantiation now and then (a garbage collection that never ended, pipe.js's waitGC).
+    const W = WebAssembly, size = (b) => b?.byteLength ?? b?.length ?? "?";
+    const Mod = W.Module, Inst = W.Instance, inst = W.instantiate.bind(W), comp = W.compile.bind(W);
+    W.Module = function Module(bytes) { diag("wasm compile " + size(bytes) + " B"); const m = new Mod(bytes); diag("wasm compiled"); return m; };
+    W.Module.prototype = Mod.prototype; Object.setPrototypeOf(W.Module, Mod);
+    W.Instance = function Instance(mod, imports) { diag("wasm instantiate (" + Mod.exports(mod).length + " exports)"); const i = new Inst(mod, imports); diag("wasm instantiated"); return i; };
+    W.Instance.prototype = Inst.prototype; Object.setPrototypeOf(W.Instance, Inst);
+    W.instantiate = (a, b) => { diag("wasm instantiate, async (" + size(a) + ")"); return inst(a, b).then((x) => (diag("wasm instantiated, async"), x)); };
+    W.compile = (a) => { diag("wasm compile, async (" + size(a) + " B)"); return comp(a).then((x) => (diag("wasm compiled, async"), x)); };
+    const beat = () => { diag("alive " + JSON.stringify(state()).slice(0, 1500)); hostSetTimeout(beat, 2000); };
+    hostSetTimeout(beat, 2000);
+  };
   // WEBPOD_HOST_PROFILE: the process's CPU profile, from its start to its exit, as console.profile (a DevTools client
   // attached to the Worker gets it; bench/webcontainers/profile.mjs).
   const profileTitle = () => "host-exec " + host.pid + " " + host.argv.slice(1, 2).join(" ").split("/").pop().slice(0, 40);
   const host = {
     stats,
+    // Blocking waits of the bindings (sleep): pipe.js's waitGC, which lets WebKit's garbage collector go on.
+    waitGC,
     argv: [EXEC_PATH], env: {}, cwd: "/", umask: 0o22, uid: 0, gid: 0, pid: 0, ppid: 0, execPath: EXEC_PATH,
     // The guest's: the image's libc (node-version.json), so that npm installs what the guest's node can load too.
     os: { libc: NodeRef.libc ?? { family: "musl", version: "1.2.6" } },
@@ -163,7 +193,7 @@ async function boot(m) {
     const ctl = new Int32Array(m.ctl, 0, 2);
     Atomics.store(ctl, 0, 0);
     hostPost(msg);
-    while (Atomics.load(ctl, 0) === 0) Atomics.wait(ctl, 0, 0);
+    for (let n = 0; Atomics.load(ctl, 0) === 0; n++) if (waitGC(ctl, 0, 0, 5000) === "timed-out") diag("waiting in " + msg.type + " " + (n + 1) * 5 + " s");
     const n = new DataView(m.ctl).getUint32(8, true);
     return JSON.parse(td.decode(new Uint8Array(m.ctl, 12, n).slice()));
   };
@@ -198,18 +228,20 @@ async function boot(m) {
       const t0 = performance.now();
       try {
       if (clientSpin) { const until = performance.now() + clientSpin; do { r = rx.tryPop(); if (r) return r; } while (performance.now() < until); }
-      for (;;) {
+      for (let n = 0; ; n++) {
         r = rx.tryPop();
         if (r) return r;
-        if (rx.prepareWait()) { const [w, i, v] = rx.waitTarget(); Atomics.wait(w, i, v, 1000); }
+        if (rx.prepareWait()) { const [w, i, v] = rx.waitTarget(); waitGC(w, i, v, 1000); }
+        if (n % 5 === 4) diag("waiting for a 9P reply on " + prefix + " " + (n + 1) + " s, posted " + posted.length + ", fsOp " + host.fsOp);
       }
       } finally { st.waits++; st.waitMs += performance.now() - t0; }
     };
     const send = (msg) => {
-      while (!tx.tryPush(msg)) {
+      for (let spins = 1; !tx.tryPush(msg); spins++) {
+        if (!(spins % 100)) letGCRun();
         // The server may be waiting for room in the reply ring: take what is there.
         const r = posted.length ? nextReply(false) : null;
-        if (r) { take(r); settle(); } else Atomics.wait(...tx.waitTarget(), 1);
+        if (r) { take(r); settle(); } else { Atomics.wait(...tx.waitTarget(), 1); if (spins % 5000 === 0) diag("request ring full on " + prefix + " " + spins + " ms"); }
       }
     };
     const drain = () => { while (posted.length) take(nextReply(true)); settle(); };
@@ -558,7 +590,7 @@ async function boot(m) {
     Atomics.store(ctl, 0, 0);
     const input = o.input ? new Uint8Array(o.input.buffer ?? o.input, o.input.byteOffset ?? 0, o.input.byteLength ?? o.input.length).slice() : null;
     hostPost({ type: "spawnSync", ...spec(o, r, pid), guestArgv: o.args, stdin: o.stdio[0] === "inherit" ? host.stdin ?? null : null, input, timeout: o.timeout, maxBuffer: o.maxBuffer, killSignal: o.killSignal === undefined ? undefined : sigName(o.killSignal) });
-    while (Atomics.load(ctl, 0) === 0) Atomics.wait(ctl, 0, 0);
+    for (let n = 0; Atomics.load(ctl, 0) === 0; n++) if (waitGC(ctl, 0, 0, 5000) === "timed-out") diag("waiting in spawnSync " + pid + " " + (n + 1) * 5 + " s");
     // [u32 json length][json { pid, status, signal, error, segs: [[kind, length]] }][segments]; kind 1/2 the
     // pipes, -1/-2 output to inherit (written here, in order, now that this process runs again).
     const dv = new DataView(m.ctl), u8 = new Uint8Array(m.ctl, 8);
@@ -594,6 +626,7 @@ async function boot(m) {
   const modules = new Map(Object.entries(m.wasmModules ?? {}));
   host.wasmModule = (key, compile) => {
     let mod = modules.get(key);
+    diag("wasm module " + key + (mod ? ", shared" : ""));
     if (!mod && compile) {
       mod = compile();
       modules.set(key, mod);
@@ -613,6 +646,7 @@ async function boot(m) {
     // A thread's realm messages on its ports, which its parent waits for (impl-messaging.js).
     const fences = host.thread ? host.fences?.() : undefined;
     sink({ type: "exit", code, signal: null, ...(fences?.length ? { fences } : {}) });
+    host.exitPosted = (host.exitPosted ?? 0) + 1;
   };
   // An uncaught HostUnsupported (boot.js fatal): the owner runs the program on regular node instead, from the start
   // when nothing visible happened yet (rerun), else it ends with 70.
@@ -637,7 +671,7 @@ async function boot(m) {
     host.net?.bye?.();
     host.unix.bye();
     sink({ type: "exit", code: null, signal: sigName(signum) });
-    for (const stop = new Int32Array(new SharedArrayBuffer(4)); ; ) Atomics.wait(stop, 0, 0);
+    for (const stop = new Int32Array(new SharedArrayBuffer(4)); ; ) waitGC(stop, 0, 0);
   };
 
   const unsupported = (what) => {
@@ -647,12 +681,13 @@ async function boot(m) {
   };
   const booted = HostNode.bootNode({
     sources: await libSources, processInfo: NodeRef.process, env: host.env, thread: !!host.thread,
-    makeBindings: (ctx) => { ctx.host = host; ctx.trace = (k, w) => host.trace(k, w); ctx.unsupported = unsupported; return HostNode.makeBindingsFactory(NodeRef, HostNode.impls)(ctx); },
+    makeBindings: (ctx) => { ctx.host = host; host.ctx = ctx; ctx.trace = (k, w) => host.trace(k, w); ctx.unsupported = unsupported; return HostNode.makeBindingsFactory(NodeRef, HostNode.impls)(ctx); },
   });
   return (s) => {
     Object.assign(host, { argv: s.argv, env: s.env ?? {}, cwd: s.cwd ?? "/", pid: s.pid, ppid: s.ppid ?? 0, stdin: s.stdin ?? null, guestPatterns: s.guest ?? [] });
     stats.t0 = performance.now();
     if (host.env.WEBPOD_HOST_PROFILE) hostConsole.profile(profileTitle());
+    if (host.env.WEBPOD_HOST_DIAG) installDiag();
     if (Array.isArray(s.tty)) host.tty = [0, 1, 2].map((i) => !!s.tty[i]);
     if (s.size) host.winsize = { cols: s.size.cols | 0, rows: s.size.rows | 0 };
     stdinDemand = s.stdinDemand === true;
@@ -687,6 +722,7 @@ async function boot(m) {
       host.ipc = (fd) => (fd === s.ipc ? channel : null);
     }
     stdinPipe = host.stdin ? new PipeReader(host.stdin) : null;
+    if (stdinPipe && host.env.WEBPOD_HOST_DIAG) stdinPipe.onLongWait = (s) => diag("waiting for stdin " + s + " s");
     booted.start();
   };
 }

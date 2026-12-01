@@ -421,6 +421,17 @@ Block path (in-memory disk, same setup): `mke2fs` on 64 MiB, 2 MiB random write,
   `jitMaxModules` defaults to 3000 there (1000 on iPhone and iPad). Playwright WebKit, `npm
   install --offline express`: 1000 modules 191 s / peak 5.1 GB, 3000 177-187 s / 5.5 GB, 5000
   184 s / 7.2 GB (Chromium 155 s / 2.8 GB).
+- JavaScriptCore keeps a thread's heap access while it waits in `memory.atomic.wait` (and
+  `Atomics.wait`), so a garbage collection of that thread's heap cannot end until the thread runs
+  JavaScript that allocates, and the page's GC helper threads (one fewer than the cores, shared by
+  every Worker) stay with that collection meanwhile. Engine threads waiting in a futex in the
+  middle of a collection (a vCPU halted after the JIT's GC pressure above, coroutine threads) held
+  every helper, and a host process that then waited for its own collection never got it back:
+  vite dev in host mode never listened, and the WebContent process grew to 11 GB ( reproduces it without webpod). `emsdk-futex-gc.patch`
+  makes a futex wait that timed out call `webpod_futex_timed_out` (`webpod-lib.js`, linked with
+  `--js-library`), and on JavaScriptCore `webpod-pre.js` has it allocate a 4 KiB `ArrayBuffer`
+  (at most every 50 ms per thread): its extra memory report is where JSC lets the thread take its
+  collection to the end. With the 100 ms cap above, an idle thread does so at least every 100 ms.
 - Engine threads do not use `Atomics.waitAsync` (`webpod-pre.js`, linked with `--pre-js`):
   emscripten's pthread mailbox prefers it, and in JavaScriptCore its wake-ups between Workers are
   lost or delayed up to a 30 s timeout, which starved QEMU's main loop (boot took minutes in
