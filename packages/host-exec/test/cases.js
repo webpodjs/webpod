@@ -797,6 +797,8 @@ export const cases = [
 
   // ---- what host mode does not support says so (host only: native node loads the addon or fails otherwise) ----
   { name: "unsupported-addon", hostOnly: true, files: { "x.node": "not an addon" }, args: ["-e", "try { require('./x.node') } catch (e) { console.log(e.code) }"], stdout: "ERR_WEBPOD_HOST_UNSUPPORTED\n" },
+  // performance.timeOrigin (the milestones node's binding has; NaN broke emscripten's clock_time_get: sharp's wasm build)
+  { name: "perf-time-origin", args: ["-p", "[performance.timeOrigin > 1.7e12, Math.abs(performance.timeOrigin + performance.now() - Date.now()) < 100]"], stdout: "[ true, true ]\n" },
 
   // ---- process.kill: the process's own signals (npm run re-raises its script's SIGINT that way), other pids ----
   { name: "kill-self", args: ["-e", "const c = require('child_process').spawn(process.execPath, ['-e', \"process.kill(process.pid, 'SIGTERM'); setTimeout(() => console.log('alive'), 300)\"], { stdio: ['ignore', 'pipe', 'inherit'] }); let o = ''; c.stdout.on('data', (d) => (o += d)); c.on('close', (code, sig) => console.log(code, sig, JSON.stringify(o)))"], stdout: "null SIGTERM \"\"\n" },
