@@ -14,7 +14,12 @@ export const CACHE = "/workspace/.webpod/cache/npm-wasm";
 // platform package's binary after esbuild's postinstall, so both carry the version).
 export const EXEC = [
   { test: /(?:^|\/)(?:@esbuild\/linux-x64|esbuild)\/bin\/esbuild$/, pkg: (p) => p.replace(/\/bin\/esbuild$/, "/package.json"), use: "esbuild-wasm", bin: "bin/esbuild" },
+  // pnpm 12's native executable (@pnpm/exe.<target>, or linked over the pnpm wrapper's bins by its install script):
+  // @pnpm/wasm's entries of the same version (SCRIPT below; none for an older pnpm: it runs in the guest).
+  { test: /(?:^|\/)(?:@pnpm\/exe\.[^/]+|pnpm)\/(?:pnpm|pn)$/, pkg: (p) => p.replace(/\/[^/]+$/, "/package.json"), use: "@pnpm/wasm", bin: "dist/pnpm.mjs" },
+  { test: /(?:^|\/)(?:@pnpm\/exe\.[^/]+|pnpm)\/(?:pnpx|pnx)$/, pkg: (p) => p.replace(/\/[^/]+$/, "/package.json"), use: "@pnpm/wasm", bin: "dist/pnpx.mjs" },
 ];
+
 
 // [addon path, wasm package, entry inside it, loader]: the addon's own package.json gives the version.
 export const NAPI = [
@@ -27,6 +32,39 @@ export const NAPI = [
   // as Web Workers running the package's browser thread script.
   [/\/@rolldown\/binding-[^/]+\/rolldown-binding\.[^/]+\.node$/, "@rolldown/binding-wasm32-wasi", "rolldown-binding.wasi.cjs", "napi-rs"],
 ];
+
+// Node programs run as another package's script (worker.js, when a host process starts): pnpm 12 is a native
+// executable (Rust) its npm package only wraps, and @pnpm/wasm, pnpm's own build for WebContainers, is the same
+// version as a node program (a wasm32-wasi pnpm on worker_threads). The wrapper's entry (bin/pnpm.mjs, which its
+// placeholder bins and corepack run) runs @pnpm/wasm's; its install script, which links the native executable over
+// the placeholder bins, does nothing, as with --ignore-scripts (so a shell's `pnpm` stays the placeholder, which a
+// node runs on the host), once @pnpm/wasm of that version is there. min: the first version @pnpm/wasm has.
+export const SCRIPT = [
+  { test: /\/pnpm\/bin\/(pnpm|pnpx)\.mjs$/, name: "pnpm", min: [12, 9, 1], use: "@pnpm/wasm", bin: (m) => "dist/" + m[1] + ".mjs" },
+  { test: /\/pnpm\/install\.js$/, name: "pnpm", min: [12, 9, 1], use: "@pnpm/wasm", bin: () => null },
+];
+
+/**
+ * The script substitute for a node process's argv (its script, `node script ...`, resolved against cwd): null when
+ * the table has none, else { pkg, version, bin, index } (bin null: nothing to run), index the script's in argv.
+ */
+export function scriptSubstitute(argv, cwd, fs) {
+  const index = 1, script = argv[index];
+  if (typeof script !== "string" || script.startsWith("-")) return null;
+  const path = script.startsWith("/") ? script : (cwd === "/" ? "" : cwd) + "/" + script;
+  const real = fs.realpath(path) ?? path;
+  for (const t of SCRIPT) {
+    const m = t.test.exec(real) ?? t.test.exec(path);
+    if (!m) continue;
+    const dir = m.input.slice(0, m.index) + m[0].slice(0, m[0].indexOf("/" + t.name + "/") + t.name.length + 1);
+    let pj = null;
+    try { pj = JSON.parse(fs.text(dir + "/package.json") ?? "null"); } catch {}
+    const v = /^(\d+)\.(\d+)\.(\d+)/.exec(pj?.version ?? "")?.slice(1).map(Number);
+    if (pj?.name !== t.name || !v || v[0] !== t.min[0] || v[1] < t.min[1] || (v[1] === t.min[1] && v[2] < t.min[2])) return null;
+    return { pkg: t.use, version: pj.version, bin: t.bin(m), index };
+  }
+  return null;
+}
 
 /**
  * The executable substitute for `path` (its realpath `real`): null when the table has none, else the package to
