@@ -132,6 +132,77 @@ fn refused_soon(port: u16) {
 }
 
 #[test]
+fn host_connect_reaches_the_guests_localhost() {
+    let mut a = Agent::start();
+    // The "guest's" server on its loopback.
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    a.send(HostMsg::HostConnect { req: 5, port });
+    let via = match a.recv() {
+        GuestMsg::HostConnected {
+            req: 5,
+            errno: 0,
+            port,
+        } => port,
+        m => panic!("expected HostConnected, got {m:?}"),
+    };
+    let (mut inside, _) = server.accept().unwrap();
+    inside.set_read_timeout(Some(TIMEOUT)).unwrap();
+    // The gateway (127.0.0.1 here) dials the offer.
+    let mut gw = TcpStream::connect(("127.0.0.1", via)).unwrap();
+    gw.set_read_timeout(Some(TIMEOUT)).unwrap();
+    gw.write_all(b"GET /").unwrap();
+    assert_eq!(read_n(&mut inside, 5), b"GET /");
+    inside.write_all(b"200").unwrap();
+    inside.shutdown(Shutdown::Write).unwrap();
+    let mut back = Vec::new();
+    gw.read_to_end(&mut back).unwrap();
+    assert_eq!(back, b"200");
+    // The offer was for one connection.
+    refused_on(via);
+    // An offer nobody takes ends after its 10 s, and the guest's connection with it.
+    let server2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    a.send(HostMsg::HostConnect {
+        req: 7,
+        port: server2.local_addr().unwrap().port(),
+    });
+    let via2 = match a.recv() {
+        GuestMsg::HostConnected {
+            req: 7,
+            errno: 0,
+            port,
+        } => port,
+        m => panic!("expected HostConnected, got {m:?}"),
+    };
+    let (mut waiting, _) = server2.accept().unwrap();
+    waiting
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    let t0 = Instant::now();
+    let mut b = [0u8; 1];
+    assert!(matches!(waiting.read(&mut b), Ok(0) | Err(_)));
+    assert!(t0.elapsed() >= Duration::from_secs(8), "{:?}", t0.elapsed());
+    refused_on(via2);
+    // Nothing on that port in the guest: refused.
+    drop(server);
+    a.send(HostMsg::HostConnect { req: 6, port });
+    assert!(
+        matches!(a.recv(), GuestMsg::HostConnected { req: 6, errno, port: 0 } if errno == libc::ECONNREFUSED)
+    );
+}
+
+fn refused_on(port: u16) {
+    let start = Instant::now();
+    loop {
+        match TcpStream::connect(("127.0.0.1", port)) {
+            Err(e) if e.kind() == ErrorKind::ConnectionRefused => return,
+            _ if start.elapsed() > TIMEOUT => panic!("port {port} still open"),
+            _ => thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
+#[test]
 fn guest_connections_are_forwarded_to_the_gateway() {
     let mut a = Agent::start();
     let (gw, port) = gateway();

@@ -23,6 +23,7 @@ export const netCases = (origin) => [
   { name: "net-listen-websocket", args: ["-e", script(listenWebSocket)], stdout: "ws up\nws closed\n", page: [{ ws: { port: 3002, target: "/hmr", send: "ping" } }], pageOut: "open hello echo:ping" },
   { name: "net-listen-reopen", args: ["-e", script(listenReopen)], stdout: "again\n", page: [{ http: { port: 3003, target: "/" } }], pageOut: "200 second" },
   { name: "net-listen-eaddrinuse", args: ["-e", script(listenInUse)], stdout: "EADDRINUSE listen\n" },
+  { name: "net-loopback-host", args: ["-e", script(loopbackHost)], stdout: "200 from the pod's localhost\n" },
   { name: "net-listen-any-port", args: ["-e", script(listenAnyPort)], stdout: "true\n" },
 ];
 
@@ -78,6 +79,14 @@ function listenInUse() {
   const a = require("net").createServer().listen(3005, () => {
     const c = require("child_process").spawn(process.execPath, ["-e", "require('net').createServer().listen(3005).on('error', (e) => { console.log(e.code, e.syscall) })"], { stdio: "inherit" });
     c.on("exit", () => a.close());
+  });
+}
+
+// A host process connects to the pod's localhost where a host process listens (here, itself): joined in the net Worker.
+function loopbackHost() {
+  const http = require("http");
+  const s = http.createServer((q, r) => r.end("from the pod's localhost")).listen(3010, () => {
+    http.get("http://localhost:3010/", (r) => { let b = ""; r.on("data", (d) => (b += d)).on("end", () => { console.log(r.statusCode, b); s.close(); }); });
   });
 }
 

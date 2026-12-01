@@ -123,6 +123,8 @@ export interface ShareAttachment {
    * mounted over the share (e.g. node_modules: many small files the page does not need).
    */
   localPaths?: string[];
+  /** A host share (`$HOME`, `/tmp` of host processes): mounted only for `hostExec` (`EngineOptions.hostShares`). */
+  host?: boolean;
   attach(rings: DeviceRings): void | Promise<void>;
   detach?(): void | Promise<void>;
 }

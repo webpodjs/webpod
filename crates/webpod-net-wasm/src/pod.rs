@@ -390,6 +390,21 @@ impl NetPod {
         self.stack.host_unlisten(port);
     }
 
+    /// A host connection to the pod's localhost:port where a host process listens (joined here);
+    /// throws "connection refused" when none does.
+    pub fn host_connect_local(&mut self, port: u16) -> Result<f64, JsValue> {
+        self.stack
+            .host_connect_local(port)
+            .map(|id| id.0 as f64)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    /// A host connection into the guest: the gateway dials `port` on the guest's address (the
+    /// agent's HostConnect listener).
+    pub fn host_connect_guest(&mut self, port: u16) -> f64 {
+        self.stack.host_connect_guest(port).0 as f64
+    }
+
     /// What happened to host connections since the last call: `[[id, "data", Uint8Array] |
     /// [id, "end"] | [id, "reset", reason] | [id, "accept", port], ...]`.
     pub fn take_host_events(&mut self) -> Array {

@@ -154,6 +154,37 @@ const probes = {
 })();
 `;
 
+//: the FS Worker's host shares give host processes a writable $HOME and /tmp, which the guest mounts too, in the
+// app's page and in the execution origin alike.
+for (const exec of [false, true]) {
+  test(`host shares: $HOME and /tmp of host processes, shared with the guest${exec ? ' [execution origin]' : ''}`, async ({ page, browserName }) => {
+    test.skip(!process.env.WEBPOD_E2E_POD, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
+    test.skip(!hostBuilt, 'packages/host-exec/dist is not built (npm run build -w @webpodjs/host-exec)');
+    test.skip(browserName === 'firefox', 'host processes: Chromium and WebKit first (e4-integration.md §6)');
+    test.setTimeout(300_000);
+    await page.goto(`/pod-live/index.html?host=1&shares=1${exec ? '&exec=1' : ''}&pod=e2e-shares-${exec ? 'exec' : 'page'}-${Date.now()}`);
+    const ready = await page.evaluate(() => (window as unknown as { __ready: Promise<{ error?: string; log?: string }> }).__ready);
+    expect(ready.error, ready.log).toBeUndefined();
+    const r = await page.evaluate(async () => {
+      const w = window as any;
+      const node = async (args: string[]) => {
+        const p = w.__pod.spawn('node', args, { stdin: '' });
+        const [stdout, st] = await Promise.all([new Response(p.stdout).text(), p.exit]);
+        return { runner: p.runner as string, code: st.code as number, stdout: (stdout as string).trim() };
+      };
+      const dirs = await node(['-p', "const os = require('os'), fs = require('fs'); fs.writeFileSync(os.homedir() + '/.h', 'home'); fs.writeFileSync(os.tmpdir() + '/t', 'tmp'); [os.homedir(), os.tmpdir()].join(' ')"]);
+      const mounts = await w.__sh("grep -E ' (/root|/tmp) ' /proc/mounts | grep 9p | cut -d' ' -f1,2 | sort | tr '\\n' ,");
+      const seen = await w.__sh('cat /root/.h /tmp/t; echo g > /tmp/g');
+      const back = await node(['-p', "require('fs').readFileSync('/tmp/g', 'utf8').trim()"]);
+      return { dirs, mounts, seen, back };
+    });
+    expect(r.dirs).toEqual({ runner: 'host', code: 0, stdout: '/root /tmp' });
+    expect(r.mounts).toBe('webpod-home /root,webpod-tmp /tmp,');
+    expect(r.seen).toBe('hometmp');
+    expect(r.back.stdout).toBe('g');
+  });
+}
+
 test('execution origin: host processes run there, apart from the app', async ({ page, browserName }) => {
   test.skip(!process.env.WEBPOD_E2E_POD, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
   test.skip(!hostBuilt, 'packages/host-exec/dist is not built (npm run build -w @webpodjs/host-exec)');

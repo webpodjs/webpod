@@ -716,7 +716,108 @@ async function run() {
       sameBytes(rd.subarray(11, 11 + new DataView(rd.buffer, rd.byteOffset).getUint32(7, true)), big.subarray(39990)), rep.map((m) => [m[4], ecode(m)]));
   }
   await wk.request({ type: "stop" }, (m) => m.type === "stopped");
+  wk.w.terminate();
+  await hostShares(image, wsPersistent);
   return { ok: checks.every((x) => x.ok), crossOriginIsolated, workspace: wsPersistent ? "opfs" : "memory", timings, checks, logs: wk.logs };
+}
+
+// Host shares (init.shares, e4-integration.md §2.3): webpod-home (OPFS, opened at first use) and webpod-tmp
+// (memory, 1777) as more 9P devices after the workspace, served to the guest and to host sessions.
+async function hostShares(image, opfs) {
+  const opfsDirs = async () => { const names = []; for await (const k of (await navigator.storage.getDirectory()).keys()) names.push(k); return names; };
+  const bad = startWorker();
+  const refused = await bad.request({ type: "init", podId: "e2e-sh", imageUrl: "/fixture/root.img", dataSize: 64 << 20, shares: ["webpod-etc"] }, (m) => m.type === "volumes" || m.type === "error");
+  check("shares: an unknown share is refused at init", refused.type === "error" && /unknown share webpod-etc/.test(refused.message), refused);
+  bad.w.terminate();
+  const start = async () => {
+    const wk = startWorker();
+    const vol = await wk.request({ type: "init", podId: "e2e-sh", imageUrl: "/fixture/root.img", dataSize: 64 << 20, workspace: { msize: 65536 }, shares: ["webpod-home", "webpod-tmp"] }, (m) => m.type === "volumes" || m.type === "error");
+    const r = rings();
+    // Rings 0-1: the workspace; 2-3: home and tmp (rings() has three devices' worth).
+    const devs = { "webpod-ws": r.dev(0), "webpod-home": r.dev(1), "webpod-tmp": r.dev(2) };
+    const ready = [];
+    for (const [id, d] of Object.entries(devs)) ready.push(await wk.request({ type: "attach", id, ...d }, (m) => (m.type === "ready" && m.id === id) || m.type === "error"));
+    return { wk, vol, devs, ready };
+  };
+  let { wk, vol, devs, ready } = await start();
+  const ids = vol.devices.filter((d) => d.class === "9p").map((d) => `${d.id}:${d.mountPoint ?? ""}`);
+  check("shares: their devices come after the workspace's, with their mount points", vol.type === "volumes" && ids.join() === "webpod-ws:,webpod-home:/root,webpod-tmp:/tmp" && ready.every((m) => m.type === "ready"), { ids, ready });
+  check("shares: webpod-home's store is not created before its first use", !(await opfsDirs()).includes("webpod-home"), await opfsDirs());
+  const ecode = (m) => (m[4] === 7 ? new DataView(m.buffer, m.byteOffset).getUint32(7, true) : 0);
+  const rtext = (m) => (m[4] === 117 ? dec.decode(m.subarray(11, 11 + new DataView(m.buffer, m.byteOffset).getUint32(7, true))) : `Rlerror ${ecode(m)}`);
+  // Rgetattr: size[4] tag[2] valid[8] qid[13] mode[4]
+  const mode = (m) => (m[4] === 25 ? new DataView(m.buffer, m.byteOffset).getUint32(7 + 8 + 13, true) : -ecode(m));
+  const hello = [p9(100, 0xffff, u32(65536), "9P2000.L"), p9(104, 1, u32(0), u32(0xffffffff), "root", "", u32(0)), p9(24, 2, u32(0), u64(0x7ff))];
+  let rep = await exchange(devs["webpod-tmp"], hello);
+  check("shares: the guest mounts webpod-tmp, whose root is 1777", rep.map((m) => m[4]).join() === "101,105,25" && mode(rep[2]) === 0o41777, rep.map((m) => [m[4], mode(m)]));
+  rep = await exchange(devs["webpod-home"], hello);
+  check("shares: webpod-home's root is root's 0700, its store created at the first request", mode(rep[2]) === 0o40700 && (!opfs || (await opfsDirs()).includes("webpod-home")), { mode: mode(rep[2]), dirs: await opfsDirs() });
+  // A host session on webpod-tmp: own rings, generation word, events.
+  const hostRings = () => {
+    const memory = new SharedArrayBuffer(slot(2) + 64);
+    initRing(memory, slot(0), CAP);
+    initRing(memory, slot(1), CAP);
+    return { memory, fromEngine: slot(0), toEngine: slot(1), gen: slot(2), word: new Int32Array(memory, slot(2), 1) };
+  };
+  const events = [];
+  const ev = new MessageChannel();
+  ev.port1.onmessage = ({ data }) => data.type === "events" && events.push(...data.events);
+  const ht = hostRings();
+  const ok = await wk.request({ type: "attach", id: "webpod-tmp", client: "h1@tmp", memory: ht.memory, fromEngine: ht.fromEngine, toEngine: ht.toEngine, gen: ht.gen, uid: 1000, gid: 1000, events: ev.port2 },
+    (m) => m.client === "h1@tmp", [ev.port2]);
+  check("shares: a host session attaches to webpod-tmp", ok.type === "ready" && ok.id === "webpod-tmp", ok);
+  // The guest (root) writes /tmp/g.txt: the host's generation moves before the guest's answer.
+  const g0 = Atomics.load(ht.word, 0);
+  rep = await exchange(devs["webpod-tmp"], [p9(110, 3, u32(0), u32(1), u16(0)), p9(14, 4, u32(1), "g.txt", u32(0o102), u32(0o644), u32(0)),
+    p9(118, 5, u32(1), u64(0), u32(5), enc.encode("guest")), p9(120, 6, u32(1))]);
+  const g1 = Atomics.load(ht.word, 0);
+  check("shares: the guest's change on webpod-tmp bumps the host session's generation", rep.map((m) => m[4]).join() === "111,15,119,121" && g1 > g0, { g0, g1, rep: rep.map((m) => [m[4], ecode(m)]) });
+  // The host (uid 1000, the sticky 1777 root) reads it, creates its own and cannot remove root's.
+  rep = await exchange(ht, [p9(100, 0xffff, u32(65536), "9P2000.L"), p9(104, 1, u32(0), u32(0xffffffff), "u", "", u32(1000)),
+    p9(110, 2, u32(0), u32(1), u16(1), "g.txt"), p9(12, 3, u32(1), u32(0)), p9(116, 4, u32(1), u64(0), u32(100)),
+    p9(110, 5, u32(0), u32(2), u16(0)), p9(14, 6, u32(2), "h.txt", u32(0o102), u32(0o644), u32(1000)), p9(118, 7, u32(2), u64(0), u32(4), enc.encode("host")), p9(120, 8, u32(2)),
+    p9(76, 9, u32(0), "g.txt", u32(0))]);
+  check("shares: the host reads the guest's /tmp file, writes its own, and the sticky bit keeps root's", rtext(rep[4]) === "guest" && rep[8][4] === 121 && ecode(rep[9]) === 1,
+    rep.map((m) => [m[4], ecode(m)]));
+  rep = await exchange(devs["webpod-tmp"], [p9(110, 7, u32(0), u32(2), u16(1), "h.txt"), p9(12, 8, u32(2), u32(0)), p9(116, 9, u32(2), u64(0), u32(100)), p9(24, 10, u32(2), u64(0x7ff))]);
+  const owner = rep[3][4] === 25 ? new DataView(rep[3].buffer, rep[3].byteOffset).getUint32(7 + 8 + 13 + 4, true) : -1;
+  check("shares: the guest reads the host's file, owned by the host's identity", rtext(rep[2]) === "host" && owner === 1000, { text: rtext(rep[2]), owner });
+  await new Promise((res) => setTimeout(res, 100));
+  check("shares: the host session's events have /tmp paths of every origin", events.some((e) => e.origin === "guest" && e.path === "/tmp/g.txt") && events.some((e) => e.origin === "host:h1@tmp" && e.path === "/tmp/h.txt"),
+    events.slice(0, 6));
+  // webpod-home: a host session writes ~/.npm/x; it persists (OPFS), /tmp does not.
+  const hh = hostRings();
+  await wk.request({ type: "attach", id: "webpod-home", client: "h1@home", memory: hh.memory, fromEngine: hh.fromEngine, toEngine: hh.toEngine }, (m) => m.client === "h1@home");
+  rep = await exchange(hh, [p9(100, 0xffff, u32(65536), "9P2000.L"), p9(104, 1, u32(0), u32(0xffffffff), "root", "", u32(0)),
+    p9(72, 2, u32(0), ".npm", u32(0o755), u32(0)), p9(110, 3, u32(0), u32(1), u16(1), ".npm"), p9(14, 4, u32(1), "x", u32(0o102), u32(0o644), u32(0)),
+    p9(118, 5, u32(1), u64(0), u32(5), enc.encode("cache")), p9(120, 6, u32(1))]);
+  check("shares: a host session writes in webpod-home", rep.map((m) => m[4]).join() === "101,105,73,111,15,119,121", rep.map((m) => [m[4], ecode(m)]));
+  const det = await wk.request({ type: "detach", id: "webpod-tmp", client: "h1@tmp" }, (m) => m.client === "h1@tmp");
+  const det2 = await wk.request({ type: "detach", id: "webpod-tmp", client: "h1@tmp" }, (m) => m.client === "h1@tmp");
+  check("shares: detach ends a share's host session (once)", det.type === "detached" && det.id === "webpod-tmp" && det2.type === "error", [det, det2]);
+  await wk.request({ type: "stop" }, (m) => m.type === "stopped");
+  wk.w.terminate();
+  ({ wk, vol, devs } = await start());
+  const look = (d) => exchange(d, [...hello.slice(0, 2), p9(110, 3, u32(0), u32(1), u16(2), ".npm", "x"), p9(12, 4, u32(1), u32(0)), p9(116, 5, u32(1), u64(0), u32(100))]);
+  rep = await look(devs["webpod-home"]);
+  check("shares: webpod-home persists across FS Workers (OPFS)", !opfs || rtext(rep[4]) === "cache", rep.map((m) => [m[4], ecode(m)]));
+  rep = await exchange(devs["webpod-tmp"], [...hello.slice(0, 2), p9(110, 3, u32(0), u32(1), u16(1), "h.txt")]);
+  check("shares: webpod-tmp starts empty in a new FS Worker", ecode(rep[2]) === 2, rep.map((m) => [m[4], ecode(m)]));
+  await wk.request({ type: "stop" }, (m) => m.type === "stopped");
+  wk.w.terminate();
+  // webpod-tmp holds at most maxBytes (default 512 MiB): past it, ENOSPC, and statfs says its size.
+  const lw = startWorker();
+  await lw.request({ type: "init", podId: "e2e-sh2", imageUrl: "/fixture/root.img", dataSize: 64 << 20, workspace: false, shares: [{ id: "webpod-tmp", maxBytes: 256 << 10 }] }, (m) => m.type === "volumes" || m.type === "error");
+  const lr = rings();
+  await lw.request({ type: "attach", id: "webpod-tmp", ...lr.dev(0) }, (m) => m.type === "ready" || m.type === "error");
+  const chunk = new Uint8Array(60000).fill(7);
+  const writes = [0, 1, 2, 3, 4].map((i) => p9(118, 10 + i, u32(1), u64(i * chunk.length), u32(chunk.length), chunk));
+  rep = await exchange(lr.dev(0), [...hello.slice(0, 2), p9(110, 3, u32(0), u32(1), u16(0)), p9(14, 4, u32(1), "big", u32(0o102), u32(0o644), u32(0)), ...writes, p9(8, 20, u32(0))]);
+  const codes = rep.slice(4, 9).map((m) => (m[4] === 119 ? "ok" : ecode(m)));
+  const blocks = rep[9][4] === 9 ? Number(new DataView(rep[9].buffer, rep[9].byteOffset).getBigUint64(15, true)) : -1;
+  check("shares: past webpod-tmp's maxBytes a write is ENOSPC; statfs reports its size", codes.join() === "ok,ok,ok,ok,28" && blocks === 64, { codes, blocks });
+  await lw.request({ type: "stop" }, (m) => m.type === "stopped");
+  lw.w.terminate();
 }
 
 window.result = run().catch((e) => ({ ok: false, error: String(e?.stack ?? e), checks }));
