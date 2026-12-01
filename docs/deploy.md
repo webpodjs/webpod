@@ -447,9 +447,10 @@ The data disk is stored in chunks, so the quota used follows what the guest wrot
 `docs/storage.md`). Ask for persistent storage (`navigator.storage.persist()`) so the browser
 does not evict it.
 
-Safari pays once per page load when the first pod opens its volumes: WebKit's first sync access
-handle use after a page load takes about 0.3–0.4 ms per file in the origin's OPFS, and every pod's disk chunks and `/workspace` files are files there,
-so it reaches a second in an origin that has run pods for a while. Pass `engine.fs` as a factory
+iOS pays once per page load when the first pod opens its volumes: WebKit's first sync access
+handle operations after a page load take 0.3–0.55 s on the iOS 18.6 and 26.0 simulators, whatever
+the number of files in the origin's OPFS (none, or hundreds), but in the origin's very first page
+load; Safari on a Mac pays a few milliseconds. Pass `engine.fs` as a factory
 (`fs: => fsWorker(url, spec)`, or as data in an execution origin) rather than an attachment
 awaited before `Pod.boot`: the engine then starts while the FS Worker opens the volumes, and a boot
 snapshot is imported while the engine starts.
