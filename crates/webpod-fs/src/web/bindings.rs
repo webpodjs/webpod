@@ -358,6 +358,34 @@ impl WorkspaceFs {
         })
     }
 
+    /// The paths a 9P request of this view's session reaches by name, after the requests before
+    /// it: `{paths, read}` (`P9Server::paths`), or `undefined`.
+    #[wasm_bindgen(js_name = p9Paths)]
+    pub fn p9_paths(&self, msg: Vec<u8>) -> Promise {
+        let inner = self.inner.clone();
+        let session = self.session();
+        future_to_promise(async move {
+            let _t = inner.fifo.ticket().await;
+            let ws = inner.ws.borrow();
+            let ws = ws
+                .as_ref()
+                .ok_or_else(|| JsValue::from_str("workspace closed"))?;
+            let Some((paths, read)) = inner
+                .p9
+                .borrow()
+                .get(&session)
+                .and_then(|p| p.paths(ws, &msg))
+            else {
+                return Ok(JsValue::UNDEFINED);
+            };
+            let o = Object::new();
+            let list: Array = paths.into_iter().map(text).collect();
+            let _ = Reflect::set(&o, &"paths".into(), &list);
+            let _ = Reflect::set(&o, &"read".into(), &JsValue::from(read));
+            Ok(o.into())
+        })
+    }
+
     /// Goes on with `session` (another tab's, from `p9Session` of the workspace's previous
     /// holder) as this view's 9P session: the fids of what this workspace has go on working,
     /// open ones pinned again. Resolves to the number of fids dropped.

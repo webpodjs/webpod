@@ -194,11 +194,12 @@ async function run() {
     const away = p9(74, p9tag++, u32(900), name, u32(900), name + ".~wp");
     const back = [p9(74, p9tag++, u32(900), name + ".~wp", u32(900), name), p9(120, p9tag++, u32(900))];
     let out = await p9x([walk, away]);
-    // slow.txt: the guest takes 300 ms between renaming it away and back.
+    // slow.txt: the guest takes 300 ms between renaming it away and back (rw*: 20 ms).
     if (name === "slow.txt") {
       slowAway(performance.now());
       await new Promise((res) => setTimeout(res, 300));
     }
+    if (name.startsWith("rw")) await new Promise((res) => setTimeout(res, 20));
     const r = { path, backAt: performance.now() };
     replayed.push(r);
     out = out.concat(await p9x(back));
@@ -352,6 +353,27 @@ async function run() {
   check("after the host's unlink and rename the guest and the page agree", rep.every((m) => m[4] !== 7) && ecode(gsee[0]) === 2 && ecode(gsee[1]) === 2 && gsee[2][4] === 111 &&
     (await fs.stat("/workspace/h2.txt").then(() => false, (e) => e.code === "ENOENT")) && (await fs.readFile("/workspace/moved.txt", "utf8")) === "guest",
   [rep.map((m) => [m[4], ecode(m)]), gsee.map((m) => [m[4], ecode(m)])]);
+  // While the guest replays a host change (the file away under <path>.~wp for a moment), the
+  // host's requests that reach the path by name wait for it, as the page's do: no ENOENT.
+  await fs.settle();
+  await replayQ;
+  const RW = 20;
+  const rwErrors = [];
+  for (let i = 0; i < RW; i++) {
+    const n = `rw${i}`;
+    let rr = await hx(h1, [p9(110, 300, u32(0), u32(50), u16(0)), p9(14, 301, u32(50), n, u32(0o102), u32(0o644), u32(0xffffffff)),
+      p9(118, 302, u32(50), u64(0), u32(2), enc.encode("rw")), p9(120, 303, u32(50))]);
+    rr = rr.concat(await hx(h1, [p9(110, 304, u32(0), u32(51), u16(1), n), p9(24, 305, u32(51), u64(0x7ff)), p9(120, 306, u32(51)),
+      p9(74, 307, u32(0), n, u32(0), `${n}.r`), p9(110, 308, u32(0), u32(52), u16(1), `${n}.r`), p9(120, 309, u32(52))]));
+    rwErrors.push(...rr.filter((m) => m[4] === 7).map((m) => [n, m[6] << 8 | m[5], ecode(m)]));
+  }
+  const rwDone = () => replayed.filter((x) => /^\/workspace\/rw\d+(\.r)?$/.test(x.path));
+  for (let i = 0; i < 100 && rwDone().length < 2 * RW; i++) await new Promise((res) => setTimeout(res, 30));
+  await replayQ;
+  const rwReplayed = rwDone();
+  check("host requests on paths being replayed wait for the replay (no ENOENT), and the guest replays them all", rwErrors.length === 0 &&
+    rwReplayed.length === 2 * RW && rwReplayed.every((x) => x.ok), { rwErrors, replayed: rwReplayed.length, missing: [...Array(RW).keys()].flatMap((i) => [`rw${i}`, `rw${i}.r`]).filter((n) => !rwReplayed.some((x) => x.path === `/workspace/${n}`)) });
+  for (let i = 0; i < RW; i++) await fs.rm(`/workspace/rw${i}.r`);
   // The event stream: every origin, the session's own changes included.
   await new Promise((res) => setTimeout(res, 50));
   const origins = new Set(hostEvents.map((e) => e.origin));

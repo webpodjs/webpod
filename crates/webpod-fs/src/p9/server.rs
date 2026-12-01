@@ -349,6 +349,63 @@ impl P9Server {
         }))
     }
 
+    /// The guest paths a request reaches by name (walked, created, linked, renamed, removed, or
+    /// listed: a directory's entries), and whether it only looks them up (`true`: the paths
+    /// themselves matter; else what is under and above them too). `None` when it reaches nothing
+    /// by name (requests on open fids work on inodes) or cannot be decoded. The FS Worker holds a
+    /// host session's request back while one of them is being replayed in the guest.
+    pub fn paths<C: ContentStore, L: LogFile>(
+        &self,
+        ws: &Workspace<C, L>,
+        msg: &[u8],
+    ) -> Option<(Vec<Vec<u8>>, bool)> {
+        if msg.len() < HEADER {
+            return None;
+        }
+        let mut d = Dec::new(&msg[HEADER..]);
+        let ino = |fid: Option<u32>| match self.fids.get(&fid?) {
+            Some(Fid::Node { ino, .. }) => Some(*ino),
+            _ => None,
+        };
+        let entry = |dir: Ino, name: &[u8]| ws.entry_path(dir, name);
+        Some(match msg[4] {
+            TWALK => {
+                let dir = ino(d.u32())?;
+                d.u32()?;
+                let mut p = ws.dir_path(dir);
+                let mut out = Vec::new();
+                for _ in 0..d.u16()?.min(MAX_WALK as u16) {
+                    p.push(b'/');
+                    p.extend_from_slice(d.str()?);
+                    out.push(p.clone());
+                }
+                (out, true)
+            }
+            TLCREATE | TSYMLINK | TMKNOD | TMKDIR | TUNLINKAT => {
+                let dir = ino(d.u32())?;
+                (vec![entry(dir, d.str()?)], false)
+            }
+            TLINK => {
+                let dir = ino(d.u32())?;
+                d.u32()?;
+                (vec![entry(dir, d.str()?)], false)
+            }
+            TRENAMEAT => {
+                let odir = ino(d.u32())?;
+                let oname = d.str()?;
+                let ndir = ino(d.u32())?;
+                (vec![entry(odir, oname), entry(ndir, d.str()?)], false)
+            }
+            TRENAME => {
+                let file = ino(d.u32())?;
+                let ndir = ino(d.u32())?;
+                (vec![ws.dir_path(file), entry(ndir, d.str()?)], false)
+            }
+            TREMOVE | TREADDIR => (vec![ws.dir_path(ino(d.u32())?)], false),
+            _ => return None,
+        })
+    }
+
     /// Drops every fid (end of session), releasing pins.
     pub async fn reset<C: ContentStore, L: LogFile>(&mut self, ws: &mut Workspace<C, L>) {
         self.access.clear();

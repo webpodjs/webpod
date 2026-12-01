@@ -893,3 +893,56 @@ fn host_sessions_are_checked_against_their_identity() {
     c.call(TLOPEN, &body![u32b(1), u32b(2)]).ok(TLOPEN);
     c.clunk(1);
 }
+
+#[test]
+fn paths_a_request_reaches_by_name() {
+    let mut c = Client::new();
+    mkdir(&mut c, b"d");
+    c.walk(0, 1, &[b"d"]).ok(TWALK);
+    let msg = |ty: u8, body: &[u8]| {
+        let mut m = ((HEADER + body.len()) as u32).to_le_bytes().to_vec();
+        m.push(ty);
+        m.extend_from_slice(&1u16.to_le_bytes());
+        m.extend_from_slice(body);
+        m
+    };
+    let paths = |c: &Client, m: &[u8]| {
+        c.srv.paths(&c.ws, m).map(|(p, read)| {
+            let p: Vec<String> = p
+                .into_iter()
+                .map(|p| String::from_utf8(p).unwrap())
+                .collect();
+            (p, read)
+        })
+    };
+    let walk = msg(
+        TWALK,
+        &body![u32b(0), u32b(2), 2u16.to_le_bytes(), s(b"d"), s(b"f")],
+    );
+    assert_eq!(
+        paths(&c, &walk),
+        Some((vec!["/workspace/d".into(), "/workspace/d/f".into()], true))
+    );
+    let create = msg(
+        TLCREATE,
+        &body![u32b(1), s(b"n"), u32b(0), u32b(0o644), u32b(0)],
+    );
+    assert_eq!(
+        paths(&c, &create),
+        Some((vec!["/workspace/d/n".into()], false))
+    );
+    let rename = msg(TRENAMEAT, &body![u32b(1), s(b"a"), u32b(0), s(b"b")]);
+    assert_eq!(
+        paths(&c, &rename),
+        Some((vec!["/workspace/d/a".into(), "/workspace/b".into()], false))
+    );
+    let unlink = msg(TUNLINKAT, &body![u32b(0), s(b"d"), u32b(0x200)]);
+    assert_eq!(
+        paths(&c, &unlink),
+        Some((vec!["/workspace/d".into()], false))
+    );
+    let read = msg(TREAD, &body![u32b(1), u64b(0), u32b(10)]);
+    assert_eq!(paths(&c, &read), None, "open fids work on inodes");
+    let unknown_fid = msg(TUNLINKAT, &body![u32b(77), s(b"x"), u32b(0)]);
+    assert_eq!(paths(&c, &unknown_fid), None);
+}

@@ -407,7 +407,19 @@ function attachHost(m) {
   hosts.set(client, h);
   const spinUs = typeof m.spinUs === "number" && m.spinUs >= 0 ? m.spinUs : HOST_SPIN_US;
   pumps.push(pump(client, m.memory, m.fromEngine, m.toEngine, async (batch) => {
-    const replies = await Promise.all(batch.map((msg) => view.p9Fast(msg)));
+    let replies;
+    if (!replays.busy) replies = await Promise.all(batch.map((msg) => view.p9Fast(msg)));
+    else {
+      // A path being replayed in the guest is away for a moment (renamed to <path>.~wp): a request
+      // that reaches it by name waits for the replay, as the page's do (clearOf), one at a time.
+      replies = [];
+      for (const msg of batch) {
+        const reach = replays.busy ? await view.p9Paths(msg) : undefined;
+        const gate = reach && clearOf(reach.paths, reach.read);
+        if (gate) await gate;
+        replies.push(await view.p9Fast(msg));
+      }
+    }
     flushEvents();
     return replies;
   }, { signal: abort.signal, spinUs }));
