@@ -8,6 +8,8 @@ One dedicated module Worker serves:
 | `webpod-root` | blk, read-only | lazy base image over HTTP Range + OPFS chunk cache |
 | `webpod-data` | blk | persistent disk: OPFS, IndexedDB fallback |
 | `webpod-ws` | 9p | shared `/workspace` (inode store on OPFS, memory fallback) |
+| `webpod-home` | 9p | host processes' `$HOME`, `/root` (`init.shares`; OPFS `webpod-home/<podId>`, memory fallback) |
+| `webpod-tmp` | 9p | host processes' `/tmp` (`init.shares`; in memory, root directory 1777) |
 
 and the page side of `/workspace` over a MessagePort (`createWorkspaceFs` in `@webpodjs/sdk`).
 
@@ -30,8 +32,12 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
                                     // in memory here (false; ephemeral.workspace "locked")
   prefetch?: false | url, // default <imageUrl>.prefetch.json, fetched in the background if present
   packedUrl?: false | url, // default <imageUrl>.wpz: the packed image, read instead of the blob if present
-  restore?: name, force? } // restore a snapshot before serving (refused if taken on another image)
-{ type: "attach", serial: "webpod-root"|"webpod-data" | id: "webpod-ws", memory, toEngine, fromEngine }
+  restore?: name, force?, // restore a snapshot before serving (refused if taken on another image)
+  shares?: ["webpod-home", "webpod-tmp" | { id: "webpod-tmp", maxBytes }] } // host shares, below
+{ type: "attach", serial: "webpod-root"|"webpod-data" | id: "webpod-ws"|<share>, memory, toEngine, fromEngine }
+{ type: "attach", id: "webpod-ws"|<share>, client, memory, fromEngine, toEngine, gen?, eventSeq?, events?,
+  uid?, gid?, groups?, spinUs? } // a host process's 9P session (src/worker.js) -> ready { id, client }
+{ type: "detach", client, id? } // ends it -> detached { client, id? }
 { type: "fs-port", port: MessagePort } // transferred; page PodFs RPC (src/rpc.js); an op on a
                                          // path being replayed waits for that replay first
                                          // (src/replays.js); the "settle" op is answered once
@@ -72,7 +78,8 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
                                          // (the SDK sends it on pagehide / hidden)
 { type: "stop" }
 // worker -> host
-{ type: "volumes", devices: [{ serial, sizeBytes, readOnly, indirect },..., { class: "9p", id, msize, localPaths }],
+{ type: "volumes", devices: [{ serial, sizeBytes, readOnly, indirect },..., { class: "9p", id, msize, localPaths },
+...{ class: "9p", id: <share>, msize, mountPoint }],
   ephemeral: { data: ""|"locked"|"memory", workspace: ""|"locked"|"no-opfs"|"shared" }, dataFresh }
 { type: "ready", serial } | { type: "ready", id } | { type: "stopped" } | { type: "log", level, text } | { type: "error", message }
 ```
@@ -85,6 +92,25 @@ writes to the engine memory given in `attach` (`docs/design/blk-indirect.md`).
 The workspace is synced every second and on `stop`; change events are pushed to every page port
 every 30 ms (`origin: "page"` events are what the SDK replays in the guest with `FsNotify`; the
 guest's replay events and `*.~wp` names are left out; `dir: true` marks a directory).
+
+### Host shares
+
+`init.shares` adds 9P devices after `webpod-ws`, in its order, for host
+processes (`hostExec`): `webpod-home` (`/root`, kept in OPFS under `webpod-home/<podId>` with the Web Lock
+`webpod:home:<podId>`, root directory 0700; in memory when another tab holds it) and `webpod-tmp` (`/tmp`, in
+memory, gone with the Worker, root directory 1777, at most 512 MiB of file contents: `{ id: "webpod-tmp", maxBytes }`
+in `init.shares` sets it, ENOSPC past it; small files kept inline add at most 64 MiB). An image declares the ones its boot snapshot was taken with
+(`webpod-build build --share`, build.json `shares`; the Vite plugin passes them): their devices are attached
+whether `hostExec` is on or not, so the snapshot's device layout matches, and the SDK mounts them in the guest
+only with `hostExec`. A share is opened at its first 9P request or host session: a pod that never mounts it
+creates nothing in OPFS. Shares serve the guest and host sessions only: no page port, no inotify replay of host
+changes in the guest, not in disk or memory snapshots (a resumed guest mounts them again). With `hostExec` the
+guest's own `/tmp` is the share too: 9P is slower than tmpfs, which programs that make many temporary files (compilers
+and the like) notice.
+
+Unix sockets and FIFOs work on them in the guest as on tmpfs (bind, connect, mkfifo), but only on one side: a
+host process cannot connect to a guest's socket file, nor the other way. `flock` locks between guest processes;
+the server grants every `Tlock`, so a guest's and a host process's locks do not exclude each other.
 
 ## Test
 

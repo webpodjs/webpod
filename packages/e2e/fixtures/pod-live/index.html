@@ -8,7 +8,8 @@
   // ?pod=<id>. window.__ready resolves to { storage, error? }; then window.__pod, window.__sh(cmd)
   // (root shell, stdout + stderr) and window.__log(). &exec=1: in the fixture's execution origin
   // (another site, http://127.0.0.1:4178), the FS Worker passed as data. &host=1: host node
-  // processes (hostExec, packages/host-exec/dist; in this page unless &exec=1).
+  // processes (hostExec, packages/host-exec/dist; in this page unless &exec=1). &shares=1: with the FS
+  // Worker's host shares (their $HOME and /tmp).
   import { Pod, fsWorker } from "/sdk/index.js";
   const q = new URLSearchParams(location.search);
   const out = document.getElementById("out");
@@ -24,6 +25,8 @@
         dataSize: 256 << 20,
         // Host processes need the whole workspace shared (nothing kept on the data disk).
         workspace: { mountPoint: "/workspace", ...(q.get("host") === "1" ? { localPaths: [] } : {}) },
+        // &shares=1: the host shares (host processes' $HOME and /tmp).
+        ...(q.get("shares") === "1" ? { shares: ["webpod-home", "webpod-tmp"] } : {}),
       };
       const options = { onLog: (l, t) => log(`[fs ${l}] ${t}`) };
       const fs = exec ? { url: "/fs-worker/worker.js", init, options } : await fsWorker("/fs-worker/worker.js", init, options);

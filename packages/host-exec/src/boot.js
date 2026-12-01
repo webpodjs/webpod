@@ -56,7 +56,7 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
   ctx.fatal = (err, fromPromise) => fatal(ctx, err, fromPromise);
   // node's SelectLoadMode: -e/-p run internal/main/eval_string, else the main module.
   const start = () => {
-    const cli = parseNodeArgv(ctx.host.argv);
+    const cli = parseNodeArgv(ctx.host.argv, ctx.internalBinding("options").getCLIOptionsInfo());
     ctx.host.argv = cli.argv;
     ctx.host.execArgv = cli.execArgv;
     ctx.host.cli = { ...(ctx.host.cli ?? {}), ...cli.options };
@@ -103,17 +103,37 @@ function routeEsmLoader(ctx) {
   };
 }
 
+// node_options.h OptionType
+const OPTION_NOOP = 0, OPTION_V8 = 1, OPTION_BOOLEAN = 2, OPTION_INTEGER = 3, OPTION_UINTEGER = 4, OPTION_STRING_LIST = 7;
+const EVAL_OPTIONS = new Set(["--eval", "--print", "-e", "-p"]);
+
 /**
  * Splits a node command line as node's option parser does for what host mode supports:
  * node [options] [-e code | -p code | script] [args]. Unknown options before the script are kept in
  * execArgv (the shim's preflight, design §11.1, has already sent unsupported ones to guest node).
  */
-export function parseNodeArgv(argv) {
+export function parseNodeArgv(argv, info) {
   const [exec, ...rest] = argv;
   const execArgv = [], options = {};
   let main, i = 0;
   for (; i < rest.length; i++) {
     const a = rest[i];
+    // An option node knows (getCLIOptionsInfo): its value, inline (--x=v) or the next argument, goes into the
+    // options (--require, --import and --conditions take effect that way), never taken for the script.
+    const eq = a.startsWith("--") ? a.indexOf("=") : -1;
+    let name = eq > 0 ? a.slice(0, eq) : a;
+    name = info?.aliases.get(name)?.[0] ?? name;
+    const negated = !info?.options.has(name) && name.startsWith("--no-") && info?.options.get("--" + name.slice(5))?.type === OPTION_BOOLEAN;
+    const o = EVAL_OPTIONS.has(name) ? undefined : info?.options.get(negated ? "--" + name.slice(5) : name);
+    if (o && o.type !== OPTION_BOOLEAN && o.type !== OPTION_NOOP && o.type !== OPTION_V8) {
+      const value = eq > 0 ? a.slice(eq + 1) : rest[++i];
+      execArgv.push(...(eq > 0 ? [a] : [a, value]));
+      if (value === undefined) break;
+      if (o.type === OPTION_STRING_LIST) (options[name] ??= []).push(value);
+      else options[name] = o.type === OPTION_INTEGER || o.type === OPTION_UINTEGER ? Number(value) : value;
+      continue;
+    }
+    if (o?.type === OPTION_BOOLEAN) { execArgv.push(a); options[negated ? "--" + name.slice(5) : name] = !negated; continue; }
     if (a === "-e" || a === "--eval" || a === "-p" || a === "--print") {
       execArgv.push(a, rest[i + 1]);
       options["--eval"] = rest[++i] ?? "";

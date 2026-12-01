@@ -8,6 +8,7 @@ import { WebPodError } from "../errors.js";
 import { ramBytes, snapshotBinding } from "./binding.js";
 import { constrainedDevice } from "../features.js";
 import { hiddenNote, visibleDeadline, visibleTimeout } from "../timers.js";
+import type { HostIdentity } from "../host-exec/protocol.js";
 import { type WorkspaceFs, createWorkspaceFs } from "../fs/workspace.js";
 import type { NetworkOptions } from "../net/options.js";
 
@@ -23,6 +24,7 @@ export interface EngineOptions {
     closeHostSocket?(id: string): void;
     hostListen?(id: string, port: number): Promise<number>;
     hostUnlisten?(id: string, port: number): void;
+    setHostConnector?(connect: ((port: number) => Promise<number>) | null): void;
   };
   /** Guest networking options, applied to `net` before it attaches (`Pod.boot({ network })`). */
   network?: NetworkOptions;
@@ -90,6 +92,11 @@ export interface EngineOptions {
   prepared?: PreparedEngine | Promise<PreparedEngine>;
   /** Milliseconds from channels to the agent's hello (guest boot). Default 120000. */
   bootTimeoutMs?: number;
+  /**
+   * Mount the FS Worker's host shares (`fsAttachment.hostShares`: `$HOME`, `/tmp`) in the guest, for host processes
+   * (`Pod.boot` sets it with `hostExec.node`). Default false: their devices are attached, nothing is mounted.
+   */
+  hostShares?: boolean;
 }
 
 export interface EngineBackend extends AgentBackend {
@@ -131,13 +138,14 @@ const STATE_FILE = "/tmp/webpod-snapshot.state";
  * that still mounts it) is skipped by the agent or reported busy. Pod.boot resolves after this,
  * so nothing sees the mount point before. A failed mount leaves the guest without it (warned).
  */
-async function mountShares(agent: AgentBackend, shares: ShareAttachment[], host: PodHost, onLog: ((level: string, text: string) => void) | undefined, resumed: boolean): Promise<void> {
+async function mountShares(agent: AgentBackend, shares: ShareAttachment[], host: PodHost, onLog: ((level: string, text: string) => void) | undefined, resumed: boolean, resumedHost: boolean): Promise<void> {
   for (const s of shares) {
     if (!s.mountPoint) continue;
     // A guest resumed from a memory snapshot without its 9P session (taken before the FS Worker
     // saved sessions) may still have the share mounted on the snapshot's session, whose fids this
     // FS Worker does not know: detach that mount and mount it again; handles opened in it are lost.
-    if (resumed && (await detachMount(agent, s.mountPoint))) {
+    // Host shares never come back with their sessions (webpod-tmp is in memory).
+    if ((s.host ? resumedHost : resumed) && (await detachMount(agent, s.mountPoint))) {
       host.mark(`${s.mountPoint} remounted`);
       onLog?.("warn", `workspace remounted, open handles invalidated (${s.mountPoint})`);
     }
@@ -249,6 +257,8 @@ interface PublishedBoot {
   memoryBytes?: number;
   cpus?: number;
   kernelCmdline?: string;
+  /** The host shares in its device table (9p devices besides webpod-ws). */
+  hostShares?: string[];
 }
 
 /** The machine a published boot snapshot was taken on (its boot.json `boot` message). */
@@ -256,8 +266,9 @@ async function loadPublishedBoot(url: string, onLog?: (level: string, text: stri
   try {
     const res = await fetch(`${url}boot.json`);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const boot = ((await res.json()) as { boot?: { memory?: string | number; cpus?: number; kernelCmdline?: string } }).boot ?? {};
-    return { memoryBytes: boot.memory === undefined ? undefined : ramBytes(boot.memory), cpus: boot.cpus, kernelCmdline: boot.kernelCmdline };
+    const boot = ((await res.json()) as { boot?: { memory?: string | number; cpus?: number; kernelCmdline?: string; devices?: { class?: string; id?: string }[] } }).boot ?? {};
+    const hostShares = Array.isArray(boot.devices) ? boot.devices.filter((d) => d?.class === "9p" && d.id !== "webpod-ws").map((d) => String(d.id)) : undefined;
+    return { memoryBytes: boot.memory === undefined ? undefined : ramBytes(boot.memory), cpus: boot.cpus, kernelCmdline: boot.kernelCmdline, ...(hostShares ? { hostShares } : {}) };
   } catch (e) {
     onLog?.("warn", `boot snapshot ${url}: ${(e as Error).message}; booting without it`);
     return undefined;
@@ -295,6 +306,14 @@ export async function createEngineBackend(config: PodConfig, engineOptions: Engi
   };
   const prepared = options.prepared ? Promise.resolve(options.prepared) : prepare();
   const fs = await openFs(prepared);
+  if (published?.hostShares && fs?.dataFresh) {
+    // The snapshot's device layout has to be the pod's (snapshot.md §2): say why it will not resume.
+    const served = fs.hostShares.map((h) => h.id);
+    const missing = published.hostShares.filter((id) => !served.includes(id));
+    const extra = served.filter((id) => !published.hostShares!.includes(id));
+    if (missing.length) options.onLog?.("warn", `this image's boot snapshot has host shares ${missing.join(", ")}: pass them in the FS Worker's init.shares (as its build.json "shares"), or the pod boots cold`);
+    if (extra.length) options.onLog?.("warn", `the FS Worker serves host shares ${extra.join(", ")} that this image's boot snapshot does not have (webpod-build build --share): the pod boots cold`);
+  }
   if (published && bootUrl && fs?.dataFresh) {
     if (typeof options.fs !== "function") {
       options.onLog?.("warn", "boot snapshot needs engine.fs as a factory (to cold boot if it fails); booting cold");
@@ -451,6 +470,7 @@ async function bootEngine(
   for (const s of fsAttachment?.shares ?? []) {
     for (const p of s.mountPoint ? (s.localPaths ?? []) : []) mounts[`${s.mountPoint}/${p}`] = null;
   }
+  const hostShares = options.hostShares === true ? (fsAttachment?.hostShares ?? []) : [];
   let caSettled: Promise<string[]> | null = null;
   try {
     // TLS interception: the net Worker's CA unless the caller brings one.
@@ -477,7 +497,14 @@ async function bootEngine(
     await Promise.all([
       gated ? null : ca,
       snapshot !== undefined ? a.reseed() : null,
-      mountShares(a, fsAttachment?.shares ?? [], host, options.onLog, snapshot !== undefined && snapshot !== BOOT_SNAPSHOT && !workspaceSession),
+      mountShares(
+        a,
+        (fsAttachment?.shares ?? []).filter((s) => !s.host || options.hostShares === true),
+        host,
+        options.onLog,
+        snapshot !== undefined && snapshot !== BOOT_SNAPSHOT && !workspaceSession,
+        snapshot !== undefined && snapshot !== BOOT_SNAPSHOT,
+      ),
     ]);
     caSettled = ca ? ca.then((r) => r.settled) : null;
     caSettled?.catch(() => {});
@@ -490,6 +517,14 @@ async function bootEngine(
   host.mark("agent hello");
   const ready = agent;
   const fs = fsAttachment;
+  // Host processes connecting to the guest's localhost go through the agent (HostConnect).
+  const connect = ready.hostListen?.connect;
+  if (connect)
+    options.net?.setHostConnector?.(async (port) => {
+      const r = await connect(port);
+      if ("errno" in r) throw new Error(r.errno === 111 ? "connection refused" : `errno ${r.errno}`);
+      return r.port;
+    });
   // The page going away (pagehide, or hidden: mobile browsers may end it without pagehide): the
   // guest's dirty pages to its disks, then the FS Worker's to storage. pagehide cannot wait, so the
   // FS Worker is asked at once too.
@@ -534,7 +569,12 @@ async function bootEngine(
     fs: ready.fs,
     spawn: (req) => ready.spawn(req),
     hostSessions: fs?.workspaceMount
-      ? { workspace: fs.workspaceMount, localPaths: fs.shares[0]?.localPaths ?? [], open: (client, identity) => fs.openHostSession(client, identity) }
+      ? {
+          workspace: fs.workspaceMount,
+          localPaths: fs.shares.find((s) => !s.host)?.localPaths ?? [],
+          open: (client, identity) => fs.openHostSession(client, identity),
+          shares: hostShares.map((h) => ({ prefix: h.mountPoint, open: (client: string, identity: HostIdentity) => fs.openHostSession(`${client}@${h.id}`, identity, h.id) })),
+        }
       : null,
     hostNet:
       options.net?.openHostSocket && options.net.closeHostSocket

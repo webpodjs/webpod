@@ -168,6 +168,47 @@ test("maxThreads: a thread past it is refused as node reports one that could not
   await pod.dispose();
 });
 
+test("host shares: a session of each per process, mounted at its prefix; cwd there runs on the host", async () => {
+  const be = backend();
+  const shareOpened = [];
+  const shareClosed = [];
+  const share = (prefix, id) => ({
+    prefix,
+    open: async (client, identity) => {
+      shareOpened.push(`${client}@${id}`);
+      return { client: `${client}@${id}`, memory: new SharedArrayBuffer(64), req: 0, rep: 0, events: new MessageChannel().port1, close: () => shareClosed.push(`${client}@${id}`) };
+    },
+  });
+  be.hostSessions.shares = [share("/root", "webpod-home"), share("/tmp", "webpod-tmp")];
+  await be.fs.mkdir("/workspace", { recursive: true });
+  const workers = hostWorkers();
+  const logs = [];
+  const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "mock", createWorker: workers.create, preflight: ok, pool: 0, onLog: (_l, t) => logs.push(t) } });
+  const info = JSON.parse((await pod.exec("node", js(["info"]), { cwd: "/tmp" })).stdout);
+  assert.equal(info.cwd, "/tmp");
+  assert.deepEqual(info.mounts, ["/workspace", "/root", "/tmp"]);
+  assert.equal(info.env.HOME, "/root");
+  assert.deepEqual(shareOpened, ["h1@webpod-home", "h1@webpod-tmp"]);
+  await until(() => shareClosed.length === 2);
+  assert.deepEqual(be.closed, ["h1"]);
+  assert.equal(pod.spawn("node", [], { cwd: "/root/app" }).runner, "host");
+  assert.equal(pod.spawn("node", [], { cwd: "/etc" }).runner, "guest");
+  assert.ok(!logs.some((l) => /declares no host shares/.test(l)), JSON.stringify(logs));
+  await pod.dispose();
+  // Without them (an image that declares none): said once, HOME and /tmp are the read-only tree's.
+  const plain = await boot({ onLog: (_l, t) => logs.push(t) });
+  assert.deepEqual(JSON.parse((await plain.pod.exec("node", js(["info"]))).stdout).mounts, ["/workspace"]);
+  assert.ok(logs.some((l) => /declares no host shares/.test(l)), JSON.stringify(logs));
+  await plain.pod.dispose();
+});
+
+test("routeTopLevel: cwd in a share's prefix is a host route", () => {
+  const ctx = { execPath: "/usr/local/bin/node", commands: { node: [] }, workspace: "/workspace", shares: ["/root", "/tmp"] };
+  assert.equal(routeTopLevel({ command: "node", args: [], cwd: "/tmp/x" }, ctx).runner, "host");
+  assert.equal(routeTopLevel({ command: "node", args: [], cwd: "/tmpx" }, ctx).runner, "guest");
+  assert.equal(routeTopLevel({ command: "node", args: [], cwd: "/tmp" }, { ...ctx, shares: undefined }).runner, "guest");
+});
+
 test("each host process gets a host socket port of the net Worker, closed when it goes", async () => {
   const be = backend();
   const net = { opened: [], closed: [] };

@@ -18,9 +18,13 @@ parentPort.on("message", async (msg) => {
       { serial: "webpod-data", sizeBytes: 2 ** 31, readOnly: false },
     ];
     if (msg.workspace) devices.push({ class: "9p", id: "webpod-ws", msize: 1 << 20, ...(msg.workspace.localPaths ? { localPaths: msg.workspace.localPaths } : {}) });
+    const at = { "webpod-home": "/root", "webpod-tmp": "/tmp" };
+    for (const id of msg.shares ?? []) devices.push({ class: "9p", id, msize: 1 << 20, mountPoint: at[id] });
     post({ type: "volumes", devices, ephemeral: { data: "", workspace: "no-opfs" }, dataFresh: workerData?.dataFresh === true && !msg.restore });
     post({ type: "log", level: "info", text: `fs init pod=${msg.podId}` });
-  } else if (msg.type === "attach" && msg.id === "webpod-ws") {
+  } else if (msg.type === "attach" && msg.client !== undefined) {
+    post({ type: "ready", id: msg.id, client: msg.client });
+  } else if (msg.type === "attach" && msg.id?.startsWith("webpod-")) {
     // 9P: answer Tversion (type 100) with Rversion (type 101), same tag and msize.
     const rx = new RingConsumer(msg.memory, msg.fromEngine);
     const tx = new RingProducer(msg.memory, msg.toEngine);

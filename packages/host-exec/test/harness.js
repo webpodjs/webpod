@@ -55,6 +55,8 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
         if (data.type === "ready") resolve();
         else if (data.type === "error") reject(new Error(data.message));
         else if (data.type === "log" && data.level !== "debug" && data.level !== "trace") console.log("[net " + data.level + "] " + data.text);
+        // No guest here: its localhost refuses.
+        else if (data.type === "host-connect-guest") netw.postMessage({ type: "host-connect-guest", req: data.req, error: "connection refused" });
       });
     });
     netw.postMessage({ type: "attach", memory, toEngine: 0, fromEngine: 256 + 65536, mac: [2, 0, 0, 0, 0, 2], network, logLevel: "info" });
@@ -103,7 +105,7 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
     w.postMessage({ type: "boot", protocol: 1, mounts: [mount], ctl, pids, ...thread, ...(spec.ppid !== 1 ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), wasmModules: { ...wasmModules }, ...(options ? { options } : {}) }, [mount.events, ...(net ? [net] : [])]);
     const t = spec.thread;
     const startThread = t ? { thread: { envPort: t.envPort, envBoxes: t.envBoxes, initial: t.initial, threadIds: t.threadIds, bcPrefix: t.bcPrefix, ...(t.shareEnv ? { shareEnv: t.shareEnv } : {}) } } : {};
-    w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, ...spec.shim, ...startThread }, [...(port ? [port] : []), ...(t ? [t.envPort, ...(t.initialTransfer ?? [])] : [])]);
+    w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}), ...spec.shim, ...startThread }, [...(port ? [port] : []), ...(t ? [t.envPort, ...(t.initialTransfer ?? [])] : [])]);
     return w;
   };
   // listen: only the net Worker here (no guest, no agent); the answer goes into the process's ctl.
