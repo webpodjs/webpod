@@ -156,7 +156,10 @@ if (netMode) {
   proxy = createResolverProxy({ "hx.test": "127.0.0.1" });
   await new Promise((r) => proxy.listen(0, "127.0.0.1", r));
 }
-const url = "http://localhost:" + server.address().port + (npmMode ? "/test/npm.html?runs=" + (process.env.RUNS ?? 2) + "&args=" + encodeURIComponent(JSON.stringify(installArgs)) + (buildMode ? "&build=" + encodeURIComponent(JSON.stringify(BUILD)) + (process.env.BUILD_TIMEOUT ? "&buildTimeout=" + process.env.BUILD_TIMEOUT : "") : "") : "/test/page.html" + (netMode ? "?net=" + encodeURIComponent(origin) + (internet ? "" : "&internet=0") : "") + (process.env.ONLY ? (netMode ? "&" : "?") + "only=" + process.env.ONLY : ""));
+// SOURCES=indexed: node-lib.json in the SDK's indexed form for every process (harness.js).
+const srcQ = process.env.SOURCES === "indexed" ? "sources=indexed" : "";
+const url0 = "http://localhost:" + server.address().port + (npmMode ? "/test/npm.html?runs=" + (process.env.RUNS ?? 2) + "&args=" + encodeURIComponent(JSON.stringify(installArgs)) + (buildMode ? "&build=" + encodeURIComponent(JSON.stringify(BUILD)) + (process.env.BUILD_TIMEOUT ? "&buildTimeout=" + process.env.BUILD_TIMEOUT : "") : "") : "/test/page.html" + (netMode ? "?net=" + encodeURIComponent(origin) + (internet ? "" : "&internet=0") : "") + (process.env.ONLY ? (netMode ? "&" : "?") + "only=" + process.env.ONLY : ""));
+const url = srcQ ? url0 + (url0.includes("?") ? "&" : "?") + srcQ : url0;
 // ONLY=a,b: those cases.
 const only = process.env.ONLY?.split(",");
 const expected = (netMode ? netCases(origin).filter((c) => internet || !c.internet) : cases).filter((c) => !only || only.includes(c.name));

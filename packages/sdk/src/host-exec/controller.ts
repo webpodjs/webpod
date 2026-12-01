@@ -79,7 +79,10 @@ export interface HostExecOptions {
   sources?: string | false;
   /** Booted Workers kept ready for the next process. Default 1. */
   pool?: number;
-  /** Host processes alive at once; more wait for one to exit. Default 8, 4 on constrained devices. */
+  /**
+   * Host processes alive at once; more wait for one to exit. Default 8, 6 on constrained devices (with 4, a vite dev
+   * server and vitest started next to it left vitest's forks no slot: they timed out).
+   */
   maxProcesses?: number;
   /**
    * worker_threads threads of host processes alive at once (each a Worker of its own); a thread past it fails to start
@@ -237,7 +240,7 @@ export class HostExecController implements HostExecSide {
     this.#o = options;
     this.#status = status;
     this.#enabled = status.node === "on";
-    this.#max = options.maxProcesses ?? (constrainedDevice() ? 4 : 8);
+    this.#max = options.maxProcesses ?? (constrainedDevice() ? 6 : 8);
     if (this.#pids) Atomics.store(new Int32Array(this.#pids), 0, 300);
   }
 
@@ -629,7 +632,10 @@ export class HostExecController implements HostExecSide {
     return this.#tree;
   }
 
-  /** node-lib.json once for every Worker of the page; when the default one fails, each Worker fetches its own. */
+  /**
+   * node-lib.json once for every Worker of the page (indexed: indexSources); when the default one fails, each Worker
+   * fetches its own.
+   */
   #loadSources(): Promise<SharedArrayBuffer | undefined> {
     const s = this.#o.sources;
     if (s === false) return Promise.resolve(undefined);
@@ -642,7 +648,7 @@ export class HostExecController implements HostExecSide {
     // Every pod of the page shares one copy.
     let p = SOURCES.get(url);
     if (!p) {
-      p = fetchShared(url, "sources");
+      p = fetchShared(url, "sources").then(indexSources);
       SOURCES.set(url, p);
       p.catch(() => SOURCES.delete(url));
     }
@@ -1022,6 +1028,29 @@ export class HostExecController implements HostExecSide {
 const pow2 = (n: number) => 2 ** Math.ceil(Math.log2(n));
 
 const SOURCES = new Map<string, Promise<SharedArrayBuffer>>();
+
+/**
+ * node-lib.json in the form the Workers read without parsing it whole (each keeps only the modules it compiles):
+ * "WPNL", a u32 count, a u32 offset and length for each module's id and then its source (UTF-8), then the bytes.
+ */
+export function indexSources(json: SharedArrayBuffer): SharedArrayBuffer {
+  const lib = JSON.parse(new TextDecoder().decode(new Uint8Array(json).slice())) as Record<string, string>;
+  const parts = Object.entries(lib).flatMap(([id, src]) => [te.encode(id), te.encode(src)]);
+  const head = 8 + parts.length * 8;
+  const sab = new SharedArrayBuffer(head + parts.reduce((t, p) => t + p.length, 0));
+  const u8 = new Uint8Array(sab);
+  const dv = new DataView(sab);
+  u8.set(te.encode("WPNL"));
+  dv.setUint32(4, parts.length / 2, true);
+  let at = head;
+  parts.forEach((p, i) => {
+    dv.setUint32(8 + i * 8, at, true);
+    dv.setUint32(12 + i * 8, p.length, true);
+    u8.set(p, at);
+    at += p.length;
+  });
+  return sab;
+}
 
 /** One copy of a resource that every process reads. */
 async function fetchShared(url: string, what: string): Promise<SharedArrayBuffer> {
