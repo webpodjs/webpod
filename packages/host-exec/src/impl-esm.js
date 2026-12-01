@@ -107,7 +107,7 @@ Object.assign(impls, {
     /** url -> record of a module require() loaded (or one of its graph): { kind: "esm" | "cjs" | "builtin" | "native", ... } */
     const sync = new Map();
     /** url -> the namespace of a native module once evaluated; nativeStarted: those whose evaluation began. */
-    const native = new Map(), nativeStarted = new Set(), nativeTLA = new Set();
+    const native = new Map(), nativeStarted = new Set();
     const nameOf = (n) => (n.type === "Identifier" ? n.name : n.value);
     const AMBIGUOUS = {};
 
@@ -238,7 +238,8 @@ Object.assign(impls, {
         return m;
       }
       if (!nativeStarted.has(url)) return null;
-      if (nativeTLA.has(url)) throw new (errors().ERR_REQUIRE_ASYNC_MODULE)(fileURLToPath(url), parentFilename);
+      // Suspended at a top-level await (looked for only now: rare, and a walk of the whole tree).
+      if (hasTopLevelAwait(parseModule(readText(fileURLToPath(url))))) throw new (errors().ERR_REQUIRE_ASYNC_MODULE)(fileURLToPath(url), parentFilename);
       throw cycleError(fileURLToPath(url), parentFilename);
     };
 
@@ -454,7 +455,6 @@ Object.assign(impls, {
     // wrapper's own URL: the body's is replaced in this text by the blob's, worker.js blobOf).
     const wrapper = (url) => {
       const ast = astOf(url), body = JSON.stringify(moduleUrl(url));
-      if (hasTopLevelAwait(ast)) nativeTLA.add(url);
       return "import * as __wp_ns from " + body + ";\n__wp_esm_done(" + JSON.stringify("webpod-esm:" + url) + ", __wp_ns);\nexport * from " + body + ";\n" + (hasDefaultExport(ast) ? "export { default } from " + body + ";\n" : "");
     };
 
