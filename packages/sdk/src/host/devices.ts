@@ -4,6 +4,11 @@ import { WebPodError } from "../errors.js";
 import { constrainedDevice } from "../features.js";
 import { hiddenNote, visibleDeadline, visibleTimeout } from "../timers.js";
 import type { BlockAttachment, DeviceRings, NetAttachment, ShareAttachment } from "./controller.js";
+import type { HostSession } from "../host-exec/protocol.js";
+import { RING_HEADER_SIZE, initRing } from "./ring.js";
+
+/** Ring capacity of a host session (each way): a 9P message up to the FS Worker's msize fits. */
+const HOST_RING = 2 << 20;
 
 /** `Worker` subset used for device Workers (node worker_threads in tests). */
 export interface DeviceWorkerLike {
@@ -28,7 +33,7 @@ type Reply = { type: string; [k: string]: unknown };
 /** A host-side device Worker speaking docs/host-engine.md §4 (attach / ready / stop). */
 export class DeviceWorker {
   readonly #worker: DeviceWorkerLike;
-  readonly #waiters = new Set<{ type: string; match: (m: Reply) => boolean; resolve: (m: Reply) => void; reject: (e: unknown) => void }>();
+  readonly #waiters = new Set<{ type: string; client?: unknown; match: (m: Reply) => boolean; resolve: (m: Reply) => void; reject: (e: unknown) => void }>();
   readonly #timeoutMs: number;
   #error: WebPodError | undefined;
 
@@ -49,7 +54,8 @@ export class DeviceWorker {
       else if (msg.type === "error") {
         // "<request type>: ..." fails that request only; anything else means the Worker is broken.
         const message = String(msg.message ?? "error");
-        const waiter = [...this.#waiters].find((w) => message.startsWith(`${w.type}:`));
+        // A host session's error names its client (e.g. a second tab cannot open one).
+        const waiter = [...this.#waiters].find((w) => (msg.client !== undefined ? w.client === msg.client : message.startsWith(`${w.type}:`)));
         if (waiter) {
           this.#waiters.delete(waiter);
           waiter.reject(new WebPodError(/no snapshot/.test(message) ? "ENOENT" : /need OPFS/.test(message) ? "UNSUPPORTED" : "EIO", message));
@@ -81,6 +87,7 @@ export class DeviceWorker {
       });
       const waiter = {
         type: String((message as Reply).type),
+        client: (message as Reply).client,
         match,
         resolve: (m: Reply) => {
           cancel();
@@ -338,6 +345,12 @@ export interface FsWorkerAttachment {
   readonly dataFresh: boolean;
   /** Hands the FS Worker a port for page-side file access (ada's workspace RPC). */
   openPort(port: MessagePort): void;
+  /**
+   * Another 9P session of the shared workspace, for one host process (`hostExec`): its own fids,
+   * checked as `identity`; its changes are the page's to the guest. Fails in a tab that does not
+   * hold the workspace.
+   */
+  openHostSession(client: string, identity: { uid: number; gid: number }): Promise<HostSession>;
   /** The workspace and the data disk to storage; sent at once (pagehide cannot wait). */
   flush(): void;
 }
@@ -406,6 +419,34 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
     dataFresh: reply.dataFresh === true,
     workspaceMount: shares.length > 0 ? (ws?.mountPoint ?? "/workspace") : null,
     openPort: (port) => worker.post({ type: "fs-port", port }, [port]),
+    async openHostSession(client, { uid, gid }) {
+      const id = shares[0]?.id;
+      if (!id) throw new WebPodError("UNSUPPORTED", "this FS Worker has no workspace");
+      // [request ring][reply ring][generation word]
+      const req = 0;
+      const rep = RING_HEADER_SIZE + HOST_RING;
+      const gen = 2 * (RING_HEADER_SIZE + HOST_RING);
+      const memory = new SharedArrayBuffer(gen + 64);
+      initRing(memory, req, HOST_RING);
+      initRing(memory, rep, HOST_RING);
+      await worker.request(
+        { type: "attach", id, client, memory, fromEngine: req, toEngine: rep, gen, uid, gid },
+        (m) => m.type === "ready" && m.client === client,
+      );
+      let closed = false;
+      return {
+        client,
+        memory,
+        req,
+        rep,
+        gen,
+        close() {
+          if (closed) return;
+          closed = true;
+          worker.request({ type: "detach", client }, (m) => m.type === "detached" && m.client === client).catch(() => {});
+        },
+      };
+    },
     flush: () => worker.post({ type: "flush" }),
     snapshots: {
       take: async (name, meta = {}) => (await worker.request({ type: "snapshot", name, meta }, (m) => m.type === "snapshot")).info as SnapshotInfo,

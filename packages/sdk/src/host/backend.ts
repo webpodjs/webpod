@@ -529,6 +529,7 @@ async function bootEngine(
     },
     fs: ready.fs,
     spawn: (req) => ready.spawn(req),
+    hostSessions: fs?.workspaceMount ? { workspace: fs.workspaceMount, open: (client, identity) => fs.openHostSession(client, identity) } : null,
     installCa: (pem) => ready.installCa(pem),
     notifyChanges: (changes) => ready.notifyChanges(changes),
     sync: () => ready.sync(),

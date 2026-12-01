@@ -48,6 +48,8 @@ export interface PodProcess {
   readonly exit: Promise<ExitStatus>;
   kill(signal?: Signal): Promise<void>;
   resize(size: PtySize): Promise<void>;
+  /** Where it runs: "host" for a host node process (`Pod.boot({ hostExec })`), else "guest". */
+  readonly runner?: "guest" | "host";
 }
 
 export interface ExecResult extends ExitStatus {
@@ -139,6 +141,8 @@ export interface PodBackend {
   /** Guest console byte stream, when the backend has one. */
   readonly console?: { readable: ReadableStream<Uint8Array>; writable: WritableStream<Uint8Array> };
   spawn(request: BackendSpawnRequest): BackendProcess;
+  /** 9P sessions of the shared workspace for host processes (`Pod.boot({ hostExec })`). */
+  readonly hostSessions?: import("./host-exec/controller.js").HostSessions | null;
   dispose(): Promise<void>;
 }
 
@@ -162,6 +166,11 @@ export interface BootOptions {
   engine?: import("./host/backend.js").EngineOptions;
   /** Guest networking (egress routes, CORS proxy, relay); needs `engine.net` (netWorker). */
   network?: import("./net/options.js").NetworkOptions;
+  /**
+   * Experimental: run node, npm and npx on the host instead of in the guest (needs cross-origin
+   * isolation and a shared workspace). Off by default; `pod.hostExec.status` tells whether it is on.
+   */
+  hostExec?: import("./host-exec/controller.js").HostExecOptions;
   /** Custom backend; skips the engine. */
   backend?: PodBackend | ((config: PodConfig) => PodBackend | Promise<PodBackend>);
 }

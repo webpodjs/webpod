@@ -1,0 +1,772 @@
+import { WebPodError } from "../errors.js";
+import { constrainedDevice } from "../features.js";
+import type { BackendProcess, BackendSpawnRequest, ExitStatus, PodBackend, Signal } from "../types.js";
+import { SIGNAL_NUMBERS } from "../types.js";
+import { PipeWriter, createPipe } from "./pipe.js";
+import { hostPreflight } from "./preflight.js";
+import { type ChildSpec, type HostSession, PROTOCOL, type ProcessReport, SYNC_HEADER, type SyncResult, type WorkerToPage } from "./protocol.js";
+import { routeTopLevel } from "./route.js";
+
+/** `Worker` subset the controller uses (node worker_threads in tests). */
+export interface HostWorkerLike {
+  postMessage(message: unknown, transfer?: Transferable[]): void;
+  terminate(): void;
+  onmessage: ((event: { data: unknown }) => void) | null;
+  onerror: ((event: { message?: string }) => void) | null;
+}
+
+/** What a backend offers host processes: 9P sessions of its shared workspace (an FS Worker's). */
+export interface HostSessions {
+  /** Mount point of the shared workspace. */
+  readonly workspace: string;
+  open(client: string, identity: { uid: number; gid: number }): Promise<HostSession>;
+}
+
+/** `Pod.boot({ hostExec })`: run node on the host instead of the guest (experimental, off by default). */
+export interface HostExecOptions {
+  /** Host node for `pod.spawn("node" | "npm" | "npx", ...)`. Default false. */
+  node?: boolean;
+  /** The node Worker (@webpodjs/host-exec's dist/worker.js), a classic Worker. Required with `node`. */
+  workerUrl?: string;
+  /** Read-only tree mounted at "/" in host processes (npm and the like), or a URL to fetch it from. */
+  tree?: SharedArrayBuffer | ArrayBuffer | string;
+  /** Booted Workers kept ready for the next process. Default 1. */
+  pool?: number;
+  /** Host processes alive at once; more wait for one to exit. Default 8, 4 on constrained devices. */
+  maxProcesses?: number;
+  /** node's path in the image. Default /usr/local/bin/node. */
+  execPath?: string;
+  /** Commands the SDK runs as host node, with the script before the arguments. Default node, npm, npx. */
+  commands?: Record<string, string[]>;
+  /** Environment of host processes, under the spawn's own `env`. */
+  env?: Record<string, string>;
+  /** Identity of host processes (the image's user). Default 0:0. */
+  uid?: number;
+  gid?: number;
+  /** Bytes of a process's stdin pipe (a power of two). Default 64 KiB. */
+  stdinBytes?: number;
+  /** Bytes for a spawnSync child's output. Default 16 MiB. */
+  syncBufferBytes?: number;
+  /** stdin kept to replay when a process falls back to the guest before reading it. Default 1 MiB. */
+  replayBytes?: number;
+  /** Passed to the Worker's boot (msize, pipeline, clientSpinUs, batchTurns, debug). */
+  workerOptions?: Record<string, unknown>;
+  /** Defaults to `new Worker(url)`. */
+  createWorker?: (url: string) => HostWorkerLike;
+  /** Replaces the browser preflight: resolves with why host processes cannot run, or null. */
+  preflight?: () => Promise<string | null>;
+  onLog?: (level: string, text: string) => void;
+}
+
+export type HostRunner = "guest" | "host";
+
+export interface HostExecStatus {
+  node: "on" | "off" | "unavailable";
+  /** Why `node` is "unavailable". */
+  reason?: string;
+  runners: "node"[];
+}
+
+/** A process that was meant for the host and runs in the guest instead. */
+export interface HostExecFallback {
+  /** The host process's pid; null when routed to the guest at its start. */
+  pid: number | null;
+  argv: string[];
+  reason: string;
+  /** Run again from the start in the guest (nothing visible had happened); false: exited with 70. */
+  rerun: boolean;
+}
+
+/** `pod.hostExec`. */
+export interface PodHostExec {
+  readonly status: HostExecStatus;
+  /** false: processes started from now on run in the guest; running ones are not affected. */
+  enabled: boolean;
+  on(event: "fallback", listener: (event: HostExecFallback) => void): () => void;
+}
+
+const DEFAULT_EXEC_PATH = "/usr/local/bin/node";
+const NPM = "/usr/local/lib/node_modules/npm/bin";
+const DEFAULT_COMMANDS: Record<string, string[]> = { node: [], npm: [`${NPM}/npm-cli.js`], npx: [`${NPM}/npx-cli.js`] };
+const DEFAULT_ENV = { PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", HOME: "/root" };
+const ENOBUFS = -105;
+const ETIMEDOUT = -110;
+const ENOENT = -2;
+const EXIT_FALLBACK = 70;
+const BOOT_TIMEOUT_MS = 30000;
+
+const te = new TextEncoder();
+
+const signalName = (s: unknown): Signal => (typeof s === "string" && s in SIGNAL_NUMBERS ? (s as Signal) : "SIGTERM");
+
+/** A booted node Worker with its 9P session. */
+interface HostWorker {
+  readonly w: HostWorkerLike;
+  readonly session: HostSession;
+  readonly ctl: SharedArrayBuffer;
+  /** Where its process's output and exit go (top level: the PodProcess; children report on their port). */
+  report?: (m: WorkerToPage) => void;
+  /** Fails its boot (while booting). */
+  abort?: () => void;
+  pid?: number;
+  ppid?: number;
+  dead: boolean;
+}
+
+/** A process of the table: a node Worker or a guest child of a host process. */
+interface Entry {
+  pid: number;
+  ppid: number;
+  kill(signal: Signal): void;
+}
+
+export class HostExecController implements PodHostExec {
+  readonly #backend: PodBackend;
+  readonly #sessions: HostSessions | null;
+  readonly #o: HostExecOptions;
+  readonly #listeners = new Set<(e: HostExecFallback) => void>();
+  readonly #pids = new SharedArrayBuffer(4);
+  readonly #table = new Map<number, Entry>();
+  /** pids reaped or killed before their Worker was up. */
+  readonly #gone = new Set<number>();
+  readonly #queue: (() => void)[] = [];
+  readonly #warm: Promise<HostWorker>[] = [];
+  readonly #workers = new Set<HostWorker>();
+  readonly #max: number;
+  #status: HostExecStatus;
+  #enabled: boolean;
+  #live = 0;
+  #clients = 0;
+  #tree: Promise<SharedArrayBuffer | ArrayBuffer | undefined> | undefined;
+  #disposed = false;
+
+  private constructor(backend: PodBackend, options: HostExecOptions, status: HostExecStatus) {
+    this.#backend = backend;
+    this.#sessions = backend.hostSessions ?? null;
+    this.#o = options;
+    this.#status = status;
+    this.#enabled = status.node === "on";
+    this.#max = options.maxProcesses ?? (constrainedDevice() ? 4 : 8);
+    Atomics.store(new Int32Array(this.#pids), 0, 300);
+  }
+
+  /** Checks what host processes need; `status.node` tells the outcome. Never throws for a missing capability. */
+  static async create(backend: PodBackend, options: HostExecOptions = {}): Promise<HostExecController> {
+    const off = (node: "off" | "unavailable", reason?: string) => new HostExecController(backend, options, { node, ...(reason ? { reason } : {}), runners: [] });
+    if (options.node !== true) return off("off");
+    if (!options.workerUrl) throw new WebPodError("EINVAL", "hostExec.node needs hostExec.workerUrl (@webpodjs/host-exec's dist/worker.js)");
+    if (!backend.hostSessions) return off("unavailable", "no shared workspace (needs an engine with an FS Worker and a workspace)");
+    const reason = await (options.preflight ?? hostPreflight)();
+    if (reason) return off("unavailable", reason);
+    const c = new HostExecController(backend, options, { node: "on", runners: ["node"] });
+    c.#fill();
+    return c;
+  }
+
+  get status(): HostExecStatus {
+    return { ...this.#status, runners: [...this.#status.runners] };
+  }
+
+  get enabled(): boolean {
+    return this.#enabled;
+  }
+
+  set enabled(on: boolean) {
+    on = on === true && this.#status.node === "on";
+    if (on === this.#enabled) return;
+    this.#enabled = on;
+    if (on) this.#fill();
+    else for (const p of this.#warm.splice(0)) void p.then((w) => this.#retire(w), () => {});
+  }
+
+  on(event: "fallback", listener: (event: HostExecFallback) => void): () => void {
+    if (event !== "fallback") throw new WebPodError("EINVAL", `unknown hostExec event: ${String(event)}`);
+    this.#listeners.add(listener);
+    return () => this.#listeners.delete(listener);
+  }
+
+  /** Starts `req` as a host process, or returns null: it runs in the guest. */
+  spawn(req: BackendSpawnRequest): (BackendProcess & { runner: HostRunner }) | null {
+    if (!this.#enabled || this.#disposed || !this.#sessions) return null;
+    const route = routeTopLevel(req, { execPath: this.#execPath, commands: this.#o.commands ?? DEFAULT_COMMANDS, workspace: this.#sessions.workspace });
+    if (!route) return null;
+    if (route.runner === "guest") {
+      this.#emit({ pid: null, argv: [req.command, ...req.args], reason: route.reason, rerun: false });
+      return null;
+    }
+    return new HostProcess(this, req, route.argv, route.cwd);
+  }
+
+  async dispose(): Promise<void> {
+    if (this.#disposed) return;
+    this.#disposed = true;
+    this.#enabled = false;
+    for (const q of this.#queue.splice(0)) q();
+    const warm = this.#warm.splice(0);
+    for (const e of [...this.#table.values()]) e.kill("SIGKILL");
+    for (const w of [...this.#workers]) this.#retire(w);
+    await Promise.allSettled(warm.map((p) => p.then((w) => this.#retire(w))));
+  }
+
+  get #execPath(): string {
+    return this.#o.execPath ?? DEFAULT_EXEC_PATH;
+  }
+
+  // --- internals shared with HostProcess ---
+
+  /** @internal */
+  _emit(e: HostExecFallback): void {
+    this.#emit(e);
+  }
+
+  /** @internal */
+  _backend(): PodBackend {
+    return this.#backend;
+  }
+
+  /** @internal */
+  _options(): HostExecOptions {
+    return this.#o;
+  }
+
+  /** @internal The next pid (the Workers take theirs from the same counter). */
+  _pid(): number {
+    return Atomics.add(new Int32Array(this.#pids), 0, 1);
+  }
+
+  /** @internal Waits for a process slot (`maxProcesses`); `force` takes one anyway (spawnSync: the parent is blocked). */
+  _acquire(force = false): Promise<void> {
+    if (this.#disposed) return Promise.reject(new WebPodError("DISPOSED", "pod has been disposed"));
+    if (force || this.#live < this.#max) {
+      this.#live++;
+      return Promise.resolve();
+    }
+    return new Promise((resolve, reject) =>
+      this.#queue.push(() => {
+        if (this.#disposed) return reject(new WebPodError("DISPOSED", "pod has been disposed"));
+        this.#live++;
+        resolve();
+      }),
+    );
+  }
+
+  /** @internal */
+  _release(): void {
+    this.#live--;
+    if (this.#live < this.#max) this.#queue.shift()?.();
+  }
+
+  /** @internal A booted Worker: from the pool, else a new one. */
+  async _worker(): Promise<HostWorker> {
+    while (this.#warm.length > 0) {
+      const p = this.#warm.shift()!;
+      this.#fill();
+      try {
+        return await p;
+      } catch (e) {
+        this.#log("warn", `host-exec: pooled Worker failed: ${(e as Error).message}`);
+      }
+    }
+    return this.#boot();
+  }
+
+  /** @internal */
+  _register(e: Entry): void {
+    this.#table.set(e.pid, e);
+  }
+
+  /** @internal */
+  _unregister(pid: number): void {
+    this.#table.delete(pid);
+  }
+
+  /** @internal Kills the processes below `pid` (its own exit or kill ends the tree, as a process group). */
+  _killChildren(pid: number, signal: Signal): void {
+    for (const e of [...this.#table.values()]) {
+      if (e.ppid !== pid) continue;
+      this._killChildren(e.pid, signal);
+      e.kill(signal);
+    }
+  }
+
+  /** @internal Terminates a Worker and ends its session. */
+  _retire(w: HostWorker): void {
+    this.#retire(w);
+  }
+
+  #retire(w: HostWorker): void {
+    if (w.dead) return;
+    w.dead = true;
+    w.abort?.();
+    this.#workers.delete(w);
+    w.w.terminate();
+    w.session.close();
+  }
+
+  #fill(): void {
+    const pool = this.#o.pool ?? 1;
+    while (this.#enabled && !this.#disposed && this.#warm.length < pool) {
+      const p = this.#boot();
+      p.catch(() => {});
+      this.#warm.push(p);
+    }
+  }
+
+  async #boot(): Promise<HostWorker> {
+    const sessions = this.#sessions!;
+    const client = `h${++this.#clients}`;
+    const [session, tree] = await Promise.all([sessions.open(client, { uid: this.#o.uid ?? 0, gid: this.#o.gid ?? 0 }), this.#loadTree()]);
+    if (this.#disposed) {
+      session.close();
+      throw new WebPodError("DISPOSED", "pod has been disposed");
+    }
+    const url = this.#o.workerUrl!;
+    const w = (this.#o.createWorker ?? ((u) => new Worker(u) as unknown as HostWorkerLike))(url);
+    const rec: HostWorker = { w, session, ctl: new SharedArrayBuffer(SYNC_HEADER + (this.#o.syncBufferBytes ?? 16 << 20)), dead: false };
+    this.#workers.add(rec);
+    const booted = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("no reply to boot")), BOOT_TIMEOUT_MS);
+      const settle = () => {
+        clearTimeout(timer);
+        rec.report = rec.abort = undefined;
+      };
+      rec.abort = () => {
+        settle();
+        reject(new Error("terminated while booting"));
+      };
+      rec.report = (m) => {
+        if (m.type === "booted") {
+          settle();
+          resolve();
+        } else if (m.type === "error") {
+          settle();
+          reject(new Error(m.message));
+        }
+      };
+    });
+    w.onmessage = ({ data }) => this.#onWorker(rec, data as WorkerToPage);
+    w.onerror = (e) => rec.report?.({ type: "error", message: e.message ?? "worker error" });
+    const { memory, req, rep, gen } = session;
+    w.postMessage({
+      type: "boot",
+      protocol: PROTOCOL,
+      mounts: [{ prefix: sessions.workspace, session: { memory, req, rep, ...(gen !== undefined ? { gen } : {}) } }],
+      ctl: rec.ctl,
+      pids: this.#pids,
+      ...(tree ? { tree } : {}),
+      ...(this.#o.workerOptions ? { options: this.#o.workerOptions } : {}),
+    });
+    try {
+      await booted;
+    } catch (e) {
+      this.#retire(rec);
+      throw new WebPodError("ENGINE_UNAVAILABLE", `host-exec Worker ${url}: ${(e as Error).message}`);
+    }
+    return rec;
+  }
+
+  #loadTree(): Promise<SharedArrayBuffer | ArrayBuffer | undefined> {
+    const t = this.#o.tree;
+    if (typeof t !== "string") return Promise.resolve(t);
+    this.#tree ??= fetch(t).then(async (r) => {
+      if (!r.ok) throw new WebPodError("ENGINE_UNAVAILABLE", `host-exec tree ${t}: HTTP ${r.status}`);
+      // One copy shared by every process.
+      const bytes = new Uint8Array(await r.arrayBuffer());
+      const sab = new SharedArrayBuffer(bytes.length);
+      new Uint8Array(sab).set(bytes);
+      return sab;
+    });
+    return this.#tree;
+  }
+
+  #onWorker(rec: HostWorker, m: WorkerToPage): void {
+    switch (m.type) {
+      case "spawn":
+        return void this.#child(m, m.port, rec).catch((e) => this.#log("warn", `host-exec: spawn ${m.argv.join(" ")}: ${(e as Error).message}`));
+      case "spawnSync":
+        return this.#spawnSync(m, rec);
+      case "reap":
+      case "kill": {
+        const e = this.#table.get(m.pid);
+        if (e) e.kill(signalName(m.type === "kill" ? m.signal : "SIGKILL"));
+        else this.#gone.add(m.pid);
+        return;
+      }
+      default:
+        rec.report?.(m);
+    }
+  }
+
+  /** A child of a host process; `port` is its owner's end. Resolves once it is started. */
+  async #child(spec: ChildSpec, port: MessagePort, parent: HostWorker | null, force = false): Promise<void> {
+    if (spec.runner === "guest") return this.#guestChild(spec, port);
+    await this._acquire(force);
+    let w: HostWorker;
+    try {
+      w = await this._worker();
+    } catch (e) {
+      this._release();
+      port.postMessage({ type: "out", fd: 2, data: te.encode(`webpod: cannot start ${spec.argv[0]}: ${(e as Error).message}\n`) });
+      port.postMessage({ type: "exit", code: 127, signal: null });
+      throw e;
+    }
+    let done = false;
+    const end = () => {
+      if (done) return;
+      done = true;
+      this._unregister(spec.pid);
+      this.#retire(w);
+      this._release();
+    };
+    w.pid = spec.pid;
+    w.ppid = spec.ppid;
+    // A child reports on its port; what reaches the Worker itself is its end (crash or error).
+    w.report = (m) => {
+      if (m.type === "error") {
+        port.postMessage({ type: "out", fd: 2, data: te.encode(`webpod: host process failed: ${m.message}\n`) });
+        port.postMessage({ type: "exit", code: EXIT_FALLBACK, signal: null });
+        end();
+      }
+    };
+    this._register({ pid: spec.pid, ppid: spec.ppid, kill: end });
+    if (this.#gone.delete(spec.pid) || parent?.dead) return end();
+    w.w.postMessage(
+      { type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, uid: this.#o.uid ?? 0, gid: this.#o.gid ?? 0, stdin: spec.stdin ?? null, port },
+      [port],
+    );
+  }
+
+  /** A guest child (the agent's spawn): its stdio and exit relayed on `port`. */
+  #guestChild(spec: ChildSpec, port: MessagePort): void {
+    let p: BackendProcess;
+    try {
+      p = this.#backend.spawn({ command: spec.file, args: spec.argv.slice(1), cwd: spec.cwd, env: spec.env });
+    } catch (e) {
+      port.postMessage({ type: "out", fd: 2, data: te.encode(`webpod: ${spec.file}: ${(e as Error).message}\n`) });
+      port.postMessage({ type: "exit", code: 127, signal: null });
+      port.close();
+      return;
+    }
+    const stdin = p.stdin.getWriter();
+    if (spec.stdio[0] !== "pipe") void stdin.close().catch(() => {});
+    let stdinChain = Promise.resolve();
+    port.onmessage = ({ data }) => {
+      const x = data as { type: string; data?: Uint8Array; signal?: string };
+      if (x.type === "stdin" && x.data) stdinChain = stdinChain.then(() => stdin.write(x.data!)).catch(() => {});
+      else if (x.type === "stdin-end") stdinChain = stdinChain.then(() => stdin.close()).catch(() => {});
+      else if (x.type === "kill") void p.kill(signalName(x.signal)).catch(() => {});
+    };
+    this._register({ pid: spec.pid, ppid: spec.ppid, kill: (sig) => void p.kill(sig).catch(() => {}) });
+    if (this.#gone.delete(spec.pid)) void p.kill("SIGKILL").catch(() => {});
+    const pump = async (s: ReadableStream<Uint8Array>, fd: 1 | 2) => {
+      for (const reader = s.getReader(); ; ) {
+        const { done, value } = await reader.read();
+        if (done) return;
+        port.postMessage({ type: "out", fd, data: value });
+      }
+    };
+    const outs = Promise.all([pump(p.stdout, 1), pump(p.stderr, 2)]).catch(() => {});
+    void p.exit.then(
+      async (st) => {
+        await outs;
+        port.postMessage({ type: "exit", code: st.code, signal: st.signal });
+      },
+      // It never started: its output may never end.
+      (e) => {
+        port.postMessage({ type: "out", fd: 2, data: te.encode(`webpod: ${spec.file}: ${(e as Error).message}\n`) });
+        port.postMessage({ type: "exit", code: 127, signal: null });
+      },
+    ).finally(() => {
+      this._unregister(spec.pid);
+      port.close();
+    });
+  }
+
+  /** A blocking child: this table owns it and writes the result into the parent's control SAB. */
+  #spawnSync(m: Extract<WorkerToPage, { type: "spawnSync" }>, parent: HostWorker): void {
+    const ch = new MessageChannel();
+    const max = m.maxBuffer ?? 1024 * 1024;
+    const segs: [number, Uint8Array][] = [];
+    const size = [0, 0, 0];
+    let error: number | undefined;
+    let done = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (code: number | null, signal: string | null) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      ch.port1.close();
+      writeSync(parent.ctl, { pid: m.pid, status: signal ? null : code, signal, ...(error !== undefined ? { error } : {}), segs: [] }, segs);
+    };
+    const kill = (signal: string) => {
+      if (m.runner === "guest") return ch.port1.postMessage({ type: "kill", signal });
+      const e = this.#table.get(m.pid);
+      if (e) e.kill(signalName(signal));
+      else this.#gone.add(m.pid);
+      finish(null, signal);
+    };
+    ch.port1.onmessage = ({ data }) => {
+      const x = data as ProcessReport;
+      if (x.type === "out") {
+        const kind = m.stdio[x.fd];
+        if (kind === "inherit") segs.push([-x.fd, x.data]);
+        else if (kind === "pipe") {
+          segs.push([x.fd, x.data]);
+          size[x.fd] += x.data.length;
+          if (size[x.fd] > max && error === undefined) {
+            error = ENOBUFS;
+            kill(m.killSignal ?? "SIGTERM");
+          }
+        }
+      } else if (x.type === "exit") finish(x.code ?? null, x.signal ?? null);
+    };
+    let stdin = m.stdin ?? null;
+    if (m.runner === "guest") {
+      if (m.input) ch.port1.postMessage({ type: "stdin", data: m.input });
+      ch.port1.postMessage({ type: "stdin-end" });
+    } else if (!stdin) {
+      stdin = createPipe(pow2(Math.max(1 << 16, (m.input?.length ?? 0) + 1)));
+      const w = new PipeWriter(stdin);
+      void (m.input ? w.write(m.input) : Promise.resolve()).then(() => w.close(), () => w.close());
+    }
+    if (m.timeout && m.timeout > 0)
+      timer = setTimeout(() => {
+        error = ETIMEDOUT;
+        kill(m.killSignal ?? "SIGTERM");
+      }, m.timeout);
+    this.#child({ ...m, stdin }, ch.port2, parent, true).catch(() => {
+      error ??= ENOENT;
+      finish(null, null);
+    });
+  }
+
+  #emit(e: HostExecFallback): void {
+    for (const l of this.#listeners) {
+      try {
+        l(e);
+      } catch (err) {
+        this.#log("warn", `hostExec fallback listener: ${(err as Error).message}`);
+      }
+    }
+  }
+
+  #log(level: string, text: string): void {
+    this.#o.onLog?.(level, text);
+  }
+}
+
+const pow2 = (n: number) => 2 ** Math.ceil(Math.log2(n));
+
+function writeSync(ctl: SharedArrayBuffer, res: SyncResult, segs: [number, Uint8Array][]): void {
+  let out = segs;
+  res.segs = out.map(([k, b]) => [k, b.length]);
+  let json = te.encode(JSON.stringify(res));
+  const total = 4 + json.length + out.reduce((t, [, b]) => t + b.length, 0);
+  if (total > ctl.byteLength - SYNC_HEADER) {
+    res.error = ENOBUFS;
+    res.segs = [];
+    out = [];
+    json = te.encode(JSON.stringify(res));
+  }
+  const dv = new DataView(ctl);
+  const u8 = new Uint8Array(ctl, SYNC_HEADER);
+  dv.setUint32(SYNC_HEADER, json.length, true);
+  u8.set(json, 4);
+  let o = 4 + json.length;
+  for (const [, b] of out) {
+    u8.set(b, o);
+    o += b.length;
+  }
+  const i = new Int32Array(ctl, 0, 2);
+  Atomics.store(i, 1, o);
+  Atomics.store(i, 0, 1);
+  Atomics.notify(i, 0);
+}
+
+/** A top-level host process (`pod.spawn`), with the PodProcess surface of a guest one. */
+class HostProcess implements BackendProcess {
+  readonly runner: HostRunner = "host";
+  readonly pid: Promise<number>;
+  readonly stdin: WritableStream<Uint8Array>;
+  readonly stdout: ReadableStream<Uint8Array>;
+  readonly stderr: ReadableStream<Uint8Array>;
+  readonly exit: Promise<ExitStatus>;
+  readonly #c: HostExecController;
+  readonly #req: BackendSpawnRequest;
+  readonly #argv: string[];
+  readonly #pidValue: number;
+  readonly #out: [ReadableStreamDefaultController<Uint8Array> | null, ReadableStreamDefaultController<Uint8Array> | null] = [null, null];
+  readonly #pipe: SharedArrayBuffer;
+  readonly #writer: PipeWriter;
+  #resolveExit!: (s: ExitStatus) => void;
+  #worker: HostWorker | null = null;
+  #state: "starting" | "running" | "guest" | "done" = "starting";
+  /** stdin written while on the host, for a rerun in the guest; null once over replayBytes. */
+  #replay: Uint8Array[] | null = [];
+  #replayed = 0;
+  #guestStdin: WritableStreamDefaultWriter<Uint8Array> | null = null;
+  #stdinClosed = false;
+  #slot = false;
+
+  constructor(c: HostExecController, req: BackendSpawnRequest, argv: string[], cwd: string) {
+    this.#c = c;
+    this.#req = req;
+    this.#argv = argv;
+    this.#pidValue = c._pid();
+    this.pid = Promise.resolve(this.#pidValue);
+    const o = c._options();
+    this.#pipe = createPipe(o.stdinBytes ?? 1 << 16);
+    this.#writer = new PipeWriter(this.#pipe);
+    this.stdout = new ReadableStream({ start: (ctrl) => void (this.#out[0] = ctrl) });
+    this.stderr = new ReadableStream({ start: (ctrl) => void (this.#out[1] = ctrl) });
+    this.stdin = new WritableStream({
+      write: (chunk) => this.#writeStdin(chunk),
+      close: () => this.#closeStdin(),
+      abort: () => this.#closeStdin(),
+    });
+    this.exit = new Promise((r) => (this.#resolveExit = r));
+    c._register({ pid: this.#pidValue, ppid: 0, kill: (sig) => void this.kill(sig) });
+    void this.#start({ ...DEFAULT_ENV, ...o.env, ...req.env }, cwd);
+  }
+
+  async #start(env: Record<string, string>, cwd: string): Promise<void> {
+    const c = this.#c;
+    try {
+      await c._acquire();
+      this.#slot = true;
+      if (this.#state !== "starting") return this.#end();
+      const w = await c._worker();
+      if (this.#state !== "starting") {
+        c._retire(w);
+        return this.#end();
+      }
+      this.#worker = w;
+      w.pid = this.#pidValue;
+      w.report = (m) => this.#onReport(m);
+      this.#state = "running";
+      const o = c._options();
+      w.w.postMessage({ type: "start", argv: this.#argv, env, cwd, pid: this.#pidValue, ppid: 1, uid: o.uid ?? 0, gid: o.gid ?? 0, stdin: this.#pipe });
+    } catch (e) {
+      // Nothing ran on the host: the guest runs it from the start.
+      if (this.#state === "starting") this.#toGuest(`host start failed: ${(e as Error).message}`);
+      else this.#end();
+    }
+  }
+
+  #onReport(m: WorkerToPage): void {
+    if (this.#state !== "running") return;
+    if (m.type === "out") this.#out[m.fd - 1]?.enqueue(m.data);
+    else if (m.type === "exit") this.#finish({ code: m.code, signal: m.signal ? signalName(m.signal) : null });
+    else if (m.type === "fallback") {
+      if (m.rerun && this.#replay) this.#toGuest(m.reason);
+      else this.#fail(m.reason);
+    } else if (m.type === "error") this.#fail(`host process failed: ${m.message}`);
+  }
+
+  /** Runs the request in the guest from the start (stdin written so far replayed). */
+  #toGuest(reason: string): void {
+    const c = this.#c;
+    c._emit({ pid: this.#pidValue, argv: this.#argv, reason, rerun: true });
+    this.#end();
+    this.#state = "guest";
+    let p: BackendProcess;
+    try {
+      p = c._backend().spawn(this.#req);
+    } catch (e) {
+      this.#out[1]?.enqueue(te.encode(`webpod: ${(e as Error).message}\n`));
+      return this.#finish({ code: 127, signal: null });
+    }
+    this.#guest = p;
+    const w = p.stdin.getWriter();
+    for (const b of this.#replay ?? []) void w.write(b).catch(() => {});
+    this.#replay = null;
+    this.#guestStdin = w;
+    if (this.#stdinClosed) void w.close().catch(() => {});
+    const pump = async (s: ReadableStream<Uint8Array>, i: 0 | 1) => {
+      for (const r = s.getReader(); ; ) {
+        const { done, value } = await r.read();
+        if (done) return;
+        this.#out[i]?.enqueue(value);
+      }
+    };
+    const outs = Promise.all([pump(p.stdout, 0), pump(p.stderr, 1)]).catch(() => {});
+    void p.exit.then(
+      async (st) => {
+        await outs;
+        this.#finish(st);
+      },
+      (e) => {
+        this.#out[1]?.enqueue(te.encode(`webpod: ${(e as Error).message}\n`));
+        this.#finish({ code: 127, signal: null });
+      },
+    );
+  }
+
+  #guest: BackendProcess | null = null;
+
+  /** A runtime fallback after visible effects: cannot rerun. */
+  #fail(reason: string): void {
+    this.#c._emit({ pid: this.#pidValue, argv: this.#argv, reason, rerun: false });
+    this.#out[1]?.enqueue(te.encode(`webpod: ${reason}; this program needs regular node (WEBPOD_NODE=guest)\n`));
+    this.#finish({ code: EXIT_FALLBACK, signal: null });
+  }
+
+  #finish(status: ExitStatus): void {
+    if (this.#state === "done") return;
+    this.#state = "done";
+    this.#end();
+    for (const ctrl of this.#out) {
+      try {
+        ctrl?.close();
+      } catch {
+        // already closed or errored
+      }
+    }
+    this.#writer.close();
+    this.#c._unregister(this.#pidValue);
+    this.#resolveExit(status);
+  }
+
+  /** The host side of the process is over: its Worker, session, slot and children. */
+  #end(): void {
+    const c = this.#c;
+    c._killChildren(this.#pidValue, "SIGKILL");
+    if (this.#worker) {
+      c._retire(this.#worker);
+      this.#worker = null;
+    }
+    if (this.#slot) {
+      this.#slot = false;
+      c._release();
+    }
+  }
+
+  async #writeStdin(chunk: Uint8Array): Promise<void> {
+    if (this.#guestStdin) return this.#guestStdin.write(chunk);
+    if (this.#state === "done") return;
+    if (this.#replay) {
+      this.#replayed += chunk.length;
+      if (this.#replayed > (this.#c._options().replayBytes ?? 1 << 20)) this.#replay = null;
+      else this.#replay.push(chunk.slice());
+    }
+    // A process that exited leaves the rest unread, like a closed pipe.
+    await this.#writer.write(chunk).catch(() => {});
+  }
+
+  async #closeStdin(): Promise<void> {
+    this.#stdinClosed = true;
+    if (this.#guestStdin) return this.#guestStdin.close();
+    this.#writer.close();
+  }
+
+  async kill(signal: Signal = "SIGTERM"): Promise<void> {
+    if (this.#state === "done") return;
+    if (this.#state === "guest" && this.#guest) return this.#guest.kill(signal);
+    // Worker processes take the default action of every signal.
+    this.#finish({ code: null, signal });
+  }
+
+  async resize(): Promise<void> {
+    // No tty on the host (pty requests run in the guest).
+  }
+}
