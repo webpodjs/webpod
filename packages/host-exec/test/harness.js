@@ -96,7 +96,7 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
     }
     const mount = { prefix: "/workspace", ...(await session()) };
     w.postMessage({ type: "boot", protocol: 1, mounts: [mount], ctl, pids, ...(spec.ppid !== 1 ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), wasmModules: { ...wasmModules }, ...(options ? { options } : {}) }, [mount.events, ...(net ? [net] : [])]);
-    w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, ...spec.shim }, port ? [port] : []);
+    w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}), ...spec.shim }, port ? [port] : []);
     return w;
   };
   // listen: only the net Worker here (no guest, no agent); the answer goes into the process's ctl.
