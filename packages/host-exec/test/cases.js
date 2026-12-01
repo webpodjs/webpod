@@ -179,6 +179,9 @@ export const cases = [
   { name: "esm-import-in-function", files: { "a.cjs": "new Function('m', 'return import(m)')('./x.mjs').then((m) => console.log(m.default))", "x.mjs": "console.log('x loaded'); export default 42;" }, args: ["a.cjs"], stdout: "x loaded\n42\n" },
   { name: "esm-import-in-eval", files: { "x.mjs": "export default 'from -e';" }, args: ["-e", "import('./x.mjs').then((m) => console.log(m.default))"], stdout: "from -e\n" },
   { name: "esm-import-in-vm", files: { "x.mjs": "export const v = 'vm';" }, args: ["-e", "const vm = require('vm'); vm.runInThisContext(\"import('./x.mjs')\", { importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER }).then((m) => console.log(m.v))"], stdout: "vm\n", stderr: /^(|[\s\S]*ExperimentalWarning[\s\S]*)$/ },
+  // vm.compileFunction with importModuleDynamically: node registers the callback under the function's host-defined
+  // option (jest 30's ModuleExecutor.compile); without one, a WeakMap key error
+  { name: "vm-compile-function-import", args: ["-e", "const vm = require('vm'); const f = vm.compileFunction('return a + 1', ['a'], { importModuleDynamically: async () => ({}) }); console.log(f(1))"], stdout: "2\n" },
   { name: "esm-throw", files: { "main.mjs": "throw new RangeError('esm boom')" }, args: ["main.mjs"], code: 1, stderr: /RangeError: esm boom/ },
   // ---- loader hooks (module.registerHooks, module.register): every module of an ESM graph goes through them ----
   // A minimal TypeScript loader (tsx's way since Node 22.22.3: module.registerHooks, in the thread): type annotations
