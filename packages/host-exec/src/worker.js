@@ -48,7 +48,9 @@ async function boot(m) {
   const errmap = new Map(NodeRef.uv.errmap); // [-errno, [name, message]]
   const host = {
     argv: [EXEC_PATH], env: {}, cwd: "/", umask: 0o22, uid: 0, gid: 0, pid: 0, ppid: 0, execPath: EXEC_PATH,
-    trace: opt.debug ? (kind, what) => console.debug("[host-exec " + host.pid + "] " + kind + " " + String(what).slice(0, 300)) : () => {},
+    // debug: "post" sends the trace to the controller ({ type: "trace" }; consoles of Workers are not always visible).
+    trace: opt.debug === "post" ? (kind, what) => hostPost({ type: "trace", pid: host.pid, text: kind + " " + String(what).slice(0, 300) })
+      : opt.debug ? (kind, what) => console.debug("[host-exec " + host.pid + "] " + kind + " " + String(what).slice(0, 300)) : () => {},
   };
   // Where stdio and the exit go: the owner's port (a child process) or the controller.
   let sink = hostPost;
@@ -161,11 +163,15 @@ async function boot(m) {
   host.stdinBlocked = () => !!stdinPipe && stdinPipe.available() === 0 && !stdinPipe.closed();
   host.whenStdin = (cb) => {
     const i = new Int32Array(host.stdin, 0, 4);
+    // Atomics.waitAsync, raced by a short poll: WebKit sometimes never settles a waitAsync, notified or timed out.
+    let done = false;
     const check = () => {
+      if (done) return;
       const w = Atomics.load(i, 0);
-      if (!host.stdinBlocked()) return cb();
+      if (!host.stdinBlocked()) { done = true; return cb(); }
       const x = Atomics.waitAsync ? Atomics.waitAsync(i, 0, w, 1000) : null;
-      if (x?.async) x.value.then(check); else hostSetTimeout(check, x ? 0 : 2);
+      if (x?.async) x.value.then(check);
+      hostSetTimeout(check, x?.async ? 20 : 2);
     };
     check();
   };
