@@ -70,6 +70,15 @@ export const cases = [
     stdout: "2 100000 1+7 Uint8Array 1\n4 100000 2+7 Uint8Array 2\n6 100000 3+7 Uint8Array 3 undefined\n",
   },
   {
+    // sass-embedded's synchronous API (sync-child-process, sync-message-port): a thread runs the child and posts its
+    // output chunks, transferred, to its parent blocked in Atomics.wait on a counter; both counters were posted on the
+    // port before it went to the thread, which takes them at once.
+    name: "thread-sync-child",
+    files: { "scp.js": "const { Worker, MessageChannel, receiveMessageOnPort } = require('worker_threads');\nconst ch = new MessageChannel();\nconst b1 = new SharedArrayBuffer(16), b2 = new SharedArrayBuffer(16);\nch.port1.postMessage(b1); ch.port1.postMessage(b2); ch.port2.postMessage(b2); ch.port2.postMessage(b1);\nreceiveMessageOnPort(ch.port1);\nconst recv = new BigInt64Array(receiveMessageOnPort(ch.port1).message);\nconst [cmd, ...args] = process.argv[2] === 'node' ? [process.execPath, '-e', 'console.log(\"hi\")'] : ['sh', '-c', 'echo hi'];\nconst w = new Worker(require('path').join(__dirname, 'scp-thread.js'), { workerData: { port: ch.port2, cmd, args }, transferList: [ch.port2] });\nw.on('error', (e) => console.log('thread error', e.message));\nconst out = [];\nfor (;;) {\n  let n = 0;\n  while (Atomics.load(recv, 0) === 0n) if (Atomics.wait(recv, 0, 0n, 3000) === 'timed-out') { console.log('timed out', out.join(', ')); setTimeout(() => process.exit(1), 500); return; }\n  const m = receiveMessageOnPort(ch.port1);\n  Atomics.sub(recv, 0, 1n);\n  if (!m) { console.log('no message'); break; }\n  const x = m.message;\n  out.push(x.type + (x.data ? ' ' + Buffer.from(x.data.buffer, x.data.byteOffset, x.data.length).toString().trim() : '') + (x.code !== undefined ? ' ' + x.code : ''));\n  if (x.type === 'exit') break;\n}\nconsole.log(out.join('\\n'));\nw.terminate();\n", "scp-thread.js": "const { workerData: { port, cmd, args }, receiveMessageOnPort } = require('worker_threads');\nconst a = receiveMessageOnPort(port), b = receiveMessageOnPort(port);\nif (!a || !b) throw new Error('no buffers: ' + !!a + ' ' + !!b);\nconst post = new BigInt64Array(a.message);\nconst emit = (m, t) => { port.postMessage(m, t); if (Atomics.add(post, 0, 1n) === 0n) Atomics.notify(post, 0, 1); };\nconst p = require('child_process').spawn(cmd, args);\np.stdout.on('data', (d) => emit({ type: 'stdout', data: d }, [d.buffer]));\np.stderr.on('data', (d) => emit({ type: 'stderr', data: d }, [d.buffer]));\np.on('error', (e) => emit({ type: 'error', error: String(e) }));\np.on('exit', (code) => emit({ type: 'exit', code }));\n" },
+    args: ["scp.js", "node"],
+    stdout: "stdout hi\nexit 0\n",
+  },
+  {
     name: "thread-order",
     notIn: ["firefox"],
     why: "Firefox does not deliver a SharedArrayBuffer over a MessagePort between Workers (messageerror)",

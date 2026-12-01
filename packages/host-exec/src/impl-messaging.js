@@ -3,17 +3,19 @@
 // loop alive, closing one port closes its peer).
 // A port's peer is in this process (a local pair), or in another thread (worker_threads, impl-worker.js): then the
 // port wraps a MessagePort of the realm plus two mailboxes (SharedArrayBuffers, one each way). A message that
-// v8.serialize can write (no transfer list, no ports, no SharedArrayBuffer) goes into the peer's mailbox, with a
-// doorbell on the realm port; any other goes on the realm port as the realm's structured clone (SharedArrayBuffers
-// shared, ArrayBuffers transferred). Each carries a sequence number: the receiver takes them in order from both.
+// v8.serialize can write (no ports, no SharedArrayBuffer; ArrayBuffers it transfers are copied, then detached) goes
+// into the peer's mailbox, with a doorbell on the realm port; any other goes on the realm port as the realm's
+// structured clone (SharedArrayBuffers shared, ArrayBuffers transferred). Each carries a sequence number: the
+// receiver takes them in order from both.
 // So receiveMessageOnPort works while the realm cannot deliver anything (a thread blocked in Atomics.wait, then
 // reading the answer synchronously: esbuild-wasm's transformSync, node's hooks thread), for what is in the mailbox.
 // Realm messages: { k: 0, s, v } (a message), { k: 1, s } (the peer closed), { k: 2 } (look in the mailbox).
 // What the parent sends on a new thread's environment port before starting it (node's LOAD_SCRIPT, with the thread's
 // public port) goes with the start instead (held, then taken by impl-worker.js): the thread may be started while its
 // parent is blocked, and Firefox loses ports sent through a channel that is itself still in transit.
-// A port transferred to another thread leaves as { __webpodPort: realm port, id, inbox, outbox, sseq, rseq }; a local
-// pair is split by a new realm channel first. BroadcastChannel is the realm's, its name under the process's prefix.
+// A port transferred to another thread leaves as { __webpodPort: realm port, id, inbox, outbox, sseq, rseq, queued? }
+// (queued: the messages it had received, which the other thread can take at once); a local pair is split by a new
+// realm channel first. BroadcastChannel is the realm's, its name under the process's prefix.
 import { impls } from "./impls.js";
 // The realm's own (node's bootstrap replaces the globals with its own).
 const nativeClone = globalThis.structuredClone;
@@ -263,7 +265,12 @@ Object.assign(impls, {
       const map = new Map();
       const data = replaceIn(v, (x) => {
         if (!isMark(x)) return undefined;
-        if (!map.has(x)) { const p = remotePort(x.__webpodPort, x); map.set(x, p); ports.push(p); }
+        if (!map.has(x)) {
+          const p = remotePort(x.__webpodPort, x);
+          for (const q of x.queued ?? []) S.get(p).queue.push(incoming(q));
+          map.set(x, p);
+          ports.push(p);
+        }
         return map.get(x);
       });
       return { data, ports };
@@ -283,9 +290,16 @@ Object.assign(impls, {
       }
       const { local, remote } = newRemote();
       const queued = st.queue.splice(0);
+      // What it received and nobody took yet goes with it, as node moves a port's queue: the other thread can take it
+      // at once (sync-message-port's counters, read with receiveMessageOnPort as the thread starts). From the first
+      // message that carries ports on, they go through the new channel instead.
+      let n = queued.findIndex((m) => m.ports.length);
+      if (n < 0) n = queued.length;
+      const carried = queued.slice(0, n).map((m) => m.data);
+      S.get(local).sseq = n;
       if (st.remote) {
         // What it already received goes first, then this thread relays both ways.
-        for (const m of queued) send(local, m.data, []);
+        for (const m of queued.slice(n)) send(local, m.data, []);
         const peer = S.get(t);
         const old = make();
         attach(old, peer.remote, { id: peer.id, inbox: peer.inbox.sab, outbox: peer.outbox.sab, sseq: peer.sseq, rseq: peer.rseq });
@@ -298,7 +312,7 @@ Object.assign(impls, {
       } else {
         const u = st.peer;
         neuter(t);
-        for (const m of queued) send(local, m.data, []);
+        for (const m of queued.slice(n)) send(local, m.data, []);
         // The peer stays here: it becomes the local end of the new channel.
         if (u && !S.get(u).closed) {
           const su = S.get(u), sl = S.get(local);
@@ -313,7 +327,7 @@ Object.assign(impls, {
           neuter(local);
         }
       }
-      return { __webpodPort: remote.port, id: remote.id, inbox: remote.inbox, outbox: remote.outbox, sseq: 0, rseq: 0 };
+      return { __webpodPort: remote.port, id: remote.id, inbox: remote.inbox, outbox: remote.outbox, sseq: 0, rseq: n, queued: carried };
     };
     /** Messages `from` gets go on to `to` (a port this thread no longer owns, relayed). */
     const relay = (from, to) => {
@@ -331,10 +345,15 @@ Object.assign(impls, {
       const s = S.get(p);
       if (s.held) return void s.held.push([value, transfer]);
       const seq = s.sseq++;
-      if (!transfer.length && s.outbox) {
+      // Transferred ArrayBuffers are copied into the mailbox, then detached here: a receiver blocked in Atomics.wait
+      // takes them too (sync-child-process's output chunks).
+      if (s.outbox && transfer.every((t) => t instanceof ArrayBuffer)) {
         let bytes = null;
         try { bytes = getCodec().encode(seq, value); } catch {}
-        if (bytes && s.outbox.push(bytes)) return s.remote.postMessage({ k: 2 });
+        if (bytes && s.outbox.push(bytes)) {
+          if (transfer.length) try { nativeClone(transfer, { transfer }); } catch {}
+          return s.remote.postMessage({ k: 2 });
+        }
       }
       s.webSent = true;
       s.remote.postMessage({ k: 0, s: seq, v: value }, transfer);
