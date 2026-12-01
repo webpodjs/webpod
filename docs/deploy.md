@@ -69,7 +69,10 @@ a new path. Boot snapshots (`webpod-build snapshot`, `docs/design/snapshot.md`) 
 in `boot/`, with the same CORS headers: `boot.json`, `devstate.bin`, and `ram.img` / `data.img`
 as their `.wpim` and `.wpz` (the raw files are sparse and only a fallback). They are tied to the
 engine build: make them again with each new engine, and pass their URL with the image's
-(`bootPod({..., boot: "https://cdn.example/images/node/boot/" })`).
+(`bootPod({..., boot: "https://cdn.example/images/node/boot/" })`). An image whose `build.json` has
+`shares` (`node-fast`: `["webpod-home", "webpod-tmp"]`, host processes' `$HOME` and `/tmp`) took its
+boot snapshot with those 9P devices: give them to its FS Worker (`init.shares`; `bootPod` does it), or
+the snapshot does not resume (the SDK says so in the log) and the pod boots cold.
 
 ## Release assets
 
@@ -334,6 +337,10 @@ const pod = await Pod.boot({
   hostExec: { node: true, workerUrl: "../host-exec/worker.js", onLog },
 });
 ```
+
+With `node-fast`, add its host shares to `init` (`shares: ["webpod-home", "webpod-tmp"]`, its build.json's):
+host processes then have a writable `$HOME` and `/tmp`, which the guest mounts too (packages/fs-worker/README.md
+"Host shares"), and its boot snapshot resumes.
 
 - The controller runs in the frame, next to the FS and net Workers: the host Workers and their
   pool, node's lib (`node-lib.json`, fetched once by the frame's page and shared, as the Workers

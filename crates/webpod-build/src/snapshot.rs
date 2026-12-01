@@ -178,10 +178,11 @@ fn extract_pack(loader: &Path, data: &Path, out: &Path) -> Result<()> {
 }
 
 /// The pod's default devices (what PodHost asks for with the FS Worker's volumes) plus QMP.
-fn device_table(root_size: u64, data_size: u64, net: bool) -> Value {
+fn device_table(root_size: u64, data_size: u64, net: bool, shares: &[String]) -> Value {
     // As PodHost lays it out (packages/sdk/src/host/controller.ts): console, agent, qmp, the FS
-    // Worker's volumes (its disks and the /workspace share, default msize 512 KiB), then the NIC
-    // (bootPod attaches the net Worker by default).
+    // Worker's volumes (its disks, the /workspace share, default msize 512 KiB, and the image's
+    // host shares after it, as the FS Worker reports them), then the NIC (bootPod attaches the
+    // net Worker by default).
     let mut t = json!([
         { "slot": 0, "class": "console", "id": "console0", "capacity": 65536 },
         { "slot": 1, "class": "agent", "id": "agent0", "name": "org.webpod.agent", "capacity": 65536 },
@@ -192,12 +193,38 @@ fn device_table(root_size: u64, data_size: u64, net: bool) -> Value {
           "readOnly": false, "blockSize": 4096, "capacity": 1 << 20 },
         { "slot": 5, "class": "9p", "id": "webpod-ws", "msize": 524288, "capacity": 4 << 20 },
     ]);
+    let a = t.as_array_mut().expect("array");
+    for id in shares {
+        let slot = a.len();
+        a.push(
+            json!({ "slot": slot, "class": "9p", "id": id, "msize": 524288, "capacity": 4 << 20 }),
+        );
+    }
     if net {
-        t.as_array_mut().expect("array").push(json!(
-            { "slot": 6, "class": "net", "id": "net0", "vnet_hdr": false, "mac": "52:54:00:12:34:56", "capacity": 1 << 20 }
+        let slot = a.len();
+        a.push(json!(
+            { "slot": slot, "class": "net", "id": "net0", "vnet_hdr": false, "mac": "52:54:00:12:34:56", "capacity": 1 << 20 }
         ));
     }
     t
+}
+
+/// The host shares an image declares (`build.json` `shares`, `webpod-build build --share`).
+fn image_shares(image: &Path) -> Result<Vec<String>> {
+    let path = image.join("build.json");
+    let Ok(bytes) = fs::read(&path) else {
+        return Ok(Vec::new());
+    };
+    let b: Value =
+        serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(b["shares"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default())
 }
 
 /// The NIC's native backend: a hub port with nothing else on the hub. Not QEMU's user network,
@@ -602,7 +629,8 @@ pub fn snapshot(o: &SnapshotOptions) -> Result<Value> {
     let root_size = fs::metadata(&root)
         .map_err(|e| format!("{}: {e}", root.display()))?
         .len();
-    let table = device_table(root_size, o.data_mib << 20, o.net);
+    let shares = image_shares(&o.image)?;
+    let table = device_table(root_size, o.data_mib << 20, o.net, &shares);
     let boot_msg = json!({
         "memory": format!("{}M", o.ram_mib),
         "cpus": o.cpus,
@@ -791,7 +819,7 @@ mod tests {
 
     #[test]
     fn engine_args_get_native_backends_in_the_same_order() {
-        let table = device_table(8138752, 64 << 20, false);
+        let table = device_table(8138752, 64 << 20, false, &[]);
         let run = Run {
             ram: Path::new("/shm/ram"),
             root: Path::new("/img/root.erofs"),
@@ -852,7 +880,7 @@ mod tests {
 
     #[test]
     fn unsupported_engine_backends_are_refused() {
-        let table = device_table(4096, 4096, false);
+        let table = device_table(4096, 4096, false, &[]);
         let run = Run {
             ram: Path::new("r"),
             root: Path::new("a"),
@@ -887,19 +915,53 @@ mod tests {
     #[test]
     fn device_layout_ignores_sizes_and_qmp() {
         assert_eq!(
-            crate::binding::layout(&device_table(4096, 1 << 30, false)),
+            crate::binding::layout(&device_table(4096, 1 << 30, false, &[])),
             "console\nagent name=org.webpod.agent\nblk serial=webpod-root ro=1 bs=4096\n\
              blk serial=webpod-data ro=0 bs=4096\n9p tag=webpod-ws"
         );
         assert_eq!(
-            crate::binding::layout(&device_table(4096, 1 << 30, false)),
-            crate::binding::layout(&device_table(8192, 1 << 20, false))
+            crate::binding::layout(&device_table(4096, 1 << 30, false, &[])),
+            crate::binding::layout(&device_table(8192, 1 << 20, false, &[]))
         );
         assert!(
-            crate::binding::layout(&device_table(4096, 1 << 30, true))
+            crate::binding::layout(&device_table(4096, 1 << 30, true, &[]))
                 .ends_with("\n9p tag=webpod-ws\nnet mac=52:54:00:12:34:56 mtu=65520"),
             "the NIC comes after the FS Worker's volumes, as in PodHost"
         );
+    }
+
+    #[test]
+    fn host_shares_come_after_the_workspace_and_before_the_nic() {
+        let shares = ["webpod-home".to_string(), "webpod-tmp".to_string()];
+        let t = device_table(4096, 1 << 30, true, &shares);
+        let slots: Vec<u64> = t
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["slot"].as_u64().unwrap())
+            .collect();
+        assert_eq!(slots, (0..9).collect::<Vec<_>>());
+        assert!(
+            crate::binding::layout(&t).ends_with(
+                "\n9p tag=webpod-ws\n9p tag=webpod-home\n9p tag=webpod-tmp\nnet mac=52:54:00:12:34:56 mtu=65520"
+            ),
+            "in the FS Worker's order (init.shares), as PodHost lays them out"
+        );
+        let dir = std::env::temp_dir().join(format!("webpod-shares-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        assert!(
+            image_shares(&dir).unwrap().is_empty(),
+            "no build.json: none"
+        );
+        fs::write(dir.join("build.json"), r#"{"rootSize": 1}"#).unwrap();
+        assert!(image_shares(&dir).unwrap().is_empty());
+        fs::write(
+            dir.join("build.json"),
+            r#"{"shares": ["webpod-home", "webpod-tmp"]}"#,
+        )
+        .unwrap();
+        assert_eq!(image_shares(&dir).unwrap(), shares);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

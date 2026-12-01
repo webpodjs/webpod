@@ -160,5 +160,11 @@ Reserved for later steps: `fallback` (`{ type: "fallback", reason, rerun }`, des
 
 ## Known differences from node
 
+`$HOME` (/root) and `/tmp` are writable when the image declares host shares (`node-fast`: `webpod-home`,
+`webpod-tmp`, packages/fs-worker/README.md "Host shares"): the SDK mounts them in the guest and in every host
+process, so both sides see the same files there (npm's cache in `~/.npm`, yarn's in `/tmp`). Otherwise they are
+the read-only tree's, and tools that write there need another directory (`npm_config_cache`). Unix sockets
+(`net.createServer().listen(path)`) are not supported in host processes (ENOTSUP) wherever the path is.
+
 Besides those of e4-integration.md §3.3: on JSC (Safari) an uncaught error is printed with its stack turned into
 V8's shape (`Name: message` and `at` frames); errors printed by `console.log(err)` keep JSC's own stack.
