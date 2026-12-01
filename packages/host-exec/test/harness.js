@@ -26,9 +26,9 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
       // The session's event stream (fs.watch): one end to the server, the other to the process's mount.
       const events = new MessageChannel();
       const done = reply("attached");
-      fsw.postMessage({ type: "attach", memory, req: REQ, rep: REP, gen: GEN, events: events.port1, eventSeq: GEN + 4 }, [events.port1]);
+      fsw.postMessage({ type: "attach", memory, req: REQ, rep: REP, gen: GEN, events: events.port1, eventSeq: GEN + 4, quiet: GEN + 8 }, [events.port1]);
       await done;
-      return { session: { memory, req: REQ, rep: REP, gen: GEN, eventSeq: GEN + 4 }, events: events.port2 };
+      return { session: { memory, req: REQ, rep: REP, gen: GEN, eventSeq: GEN + 4, quiet: GEN + 8, append: true }, events: events.port2 };
     });
     chain = p.then(() => {}, () => {});
     return p;

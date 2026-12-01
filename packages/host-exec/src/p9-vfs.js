@@ -70,9 +70,13 @@ export class P9Vfs {
    *                  it, Tclunk is not waited for, dependent requests go out together (stat: Twalk +
    * Tgetattr + Tclunk in one round trip) and writeBehind() does not wait.
    * @param drain     with post: () => void, blocks until every posted request has its reply.
+   * @param whenDrained with post, optional: (cb) => void, calls cb (on a later turn) once every request posted so far
+   * has its reply, without blocking; without it, whenDrained() drains, then calls cb.
+   * @param serverAppend the server writes at the end of a file opened with O_APPEND whatever the offset (the FS
+   * Worker's): appends need no Tgetattr first and are posted like other writes.
    */
-  constructor({ call, post = null, drain = null, prefix, errname, creds, msize = 1 << 20, aname = "", gen = null, maxDirs = 4096 }) {
-    Object.assign(this, { call, post, drain, prefix: prefix === "/" ? "" : prefix.replace(/\/$/, ""), errname, creds });
+  constructor({ call, post = null, drain = null, whenDrained = null, prefix, errname, creds, msize = 1 << 20, aname = "", gen = null, maxDirs = 4096, serverAppend = false }) {
+    Object.assign(this, { call, post, drain, drainedFn: whenDrained, serverAppend, prefix: prefix === "/" ? "" : prefix.replace(/\/$/, ""), errname, creds });
     this.nextFid = 1; this.freeFids = []; this.fds = new Map(); this.nextFd = 3;
     // Metadata caches (design §5, risk "9P round trips"): directory fids by path (walks start at
     // the deepest cached directory; mkdir/create/unlink/rename use the parent's fid without a walk
@@ -200,6 +204,9 @@ export class P9Vfs {
   withFid(path, follow, f) { const r = this.resolve(path, follow); try { return f(r.fid, r); } finally { this.clunk(r.fid); } }
   withParent(path, f) { const p = this.parent(path); try { return f(p.dfid, p.name, p); } finally { if (!p.cached) this.clunk(p.dfid); } }
 
+  /** cb once the requests posted so far have their replies (constructor's whenDrained). */
+  whenDrained(cb) { if (this.drainedFn) this.drainedFn(cb); else { this.drain?.(); cb(); } }
+
   // ---- caches ----
   fresh() { const g = Atomics.load(this.gen, 0); if (g !== this.seenGen) { this.seenGen = g; this.flush(); } }
   flush() { this.cstats.flushes++; this.stats.clear(); for (const d of this.dirs.values()) this.clunk(d.fid); this.dirs.clear(); this.mut = (this.mut ?? 0) + 1; }
@@ -222,6 +229,8 @@ export class P9Vfs {
     }
   }
   keyOf(path) { try { return this.namesOf(path).join("/"); } catch { return null; } }
+  /** A directory in the directory cache (walked without a symlink, the tree unchanged since): no round trip. */
+  knownDir(path) { if (!this.gen) return false; this.fresh(); const k = this.keyOf(path); return k === "" || (k !== null && this.dirs.has(k)); }
   getattr(fid) { return this.attrs(this.rpc(new Enc(T.GETATTR).u32(fid).u64(0x3fff).done())); }
   attrs(d) {
     d.u64(); const qid = d.qid();
@@ -240,14 +249,15 @@ export class P9Vfs {
   /**
    * Two-phase operations for a batch of asynchronous fs calls (impl-fs.js): begin(op,...args) sends what it
    * can and returns finish(), to be called after drain(); a batch of n calls then waits once instead of n times.
-   * op: stat (path, follow), open (path, flags, mode), close (fd), fstat (fd). Results and errors are those of
-   * the one-phase calls.
+   * op: stat (path, follow), open (path, flags, mode), close (fd), fstat (fd), mkdir (path, mode). Results and errors
+   * are those of the one-phase calls.
    */
   begin(op, ...a) {
     if (op === "stat") return this.statBegin(...a);
     if (op === "open") return this.openBegin(...a);
     if (op === "close") return this.closeBegin(...a);
     if (op === "fstat") return this.fstatBegin(...a);
+    if (op === "mkdir") return this.mkdirBegin(...a);
     return () => this[op](...a);
   }
   statBegin(path, follow) {
@@ -366,7 +376,15 @@ export class P9Vfs {
     for (let k = names.length - 1; k > 0; k--) { const d = this.dirs.get(names.slice(0, k).join("/")); if (d) { from = d.fid; base = k; break; } }
     const rest = names.slice(base);
     if (rest.length > MAX_WALK) return null;
-    const create = !!(flags & O.CREAT) && base === names.length - 1;
+    const create = !!(flags & O.CREAT), g = this.seenGen;
+    // The parent not cached: a walk to it goes first, the create is made in it, and it is cached.
+    let pfid, pwalk;
+    if (create && rest.length > 1) {
+      pfid = this.fid();
+      const pe = new Enc(T.WALK).u32(from).u32(pfid).u16(rest.length - 1);
+      for (const n of rest.slice(0, -1)) pe.str(n);
+      this.post(pe.done(), (r) => { pwalk = r; });
+    }
     const fid = this.fid(), e = new Enc(T.WALK).u32(from).u32(fid).u16(rest.length);
     for (const n of rest) e.str(n);
     let walk, lopen, clone, lcreate, cfid;
@@ -375,10 +393,28 @@ export class P9Vfs {
     if (create) {
       cfid = this.fid();
       const { gid, umask } = this.creds();
-      this.post(new Enc(T.WALK).u32(from).u32(cfid).u16(0).done(), (r) => { clone = r; });
-      this.post(new Enc(T.LCREATE).u32(cfid).str(rest[0]).u32(flags & ~(O.CREAT | O.EXCL)).u32(mode & ~umask & 0o7777).u32(gid).done(), (r) => { lcreate = r; });
+      this.post(new Enc(T.WALK).u32(pfid ?? from).u32(cfid).u16(0).done(), (r) => { clone = r; });
+      this.post(new Enc(T.LCREATE).u32(cfid).str(rest[rest.length - 1]).u32(flags & ~(O.CREAT | O.EXCL)).u32(mode & ~umask & 0o7777).u32(gid).done(), (r) => { lcreate = r; });
     }
-    return () => this.openReplies({ walk, lopen, clone, lcreate }, { fid, cfid, rest, create, flags });
+    return () => {
+      this.keepParent(pwalk, pfid, names.slice(0, -1).join("/"), rest.length - 1, g);
+      return this.openReplies({ walk, lopen, clone, lcreate }, { fid, cfid, rest, create, flags });
+    };
+  }
+  /**
+   * The reply of a walk over `n` names to a parent directory, sent ahead of a create in it (openPipelined,
+   * mkdirBegin): its fid is cached under `pkey` (unless the tree changed since `g`), or let go. Whether it got
+   * there: all `n` names walked, no symlink, a directory.
+   */
+  keepParent(pwalk, pfid, pkey, n, g) {
+    if (pfid === undefined) return true;
+    const d = this.lerror(pwalk) ? null : new Dec(pwalk), k = d ? d.u16() : 0, qids = [];
+    for (let j = 0; j < k; j++) qids.push(d.qid());
+    if (k < n) { this.freeFids.push(pfid); return false; }
+    const ok = qids.every((q) => !(q.type & QTSYMLINK)) && !!(qids[n - 1].type & QTDIR);
+    if (ok && this.seenGen === g && Atomics.load(this.gen, 0) === g && !this.dirs.has(pkey)) this.cacheDir(pkey, pfid, qids[n - 1]);
+    else this.clunk(pfid);
+    return ok;
   }
   openReplies({ walk, lopen, clone, lcreate }, { fid, cfid, rest, create, flags }) {
     const walked = !this.lerror(walk) && new Dec(walk).u16() === rest.length;
@@ -421,6 +457,8 @@ export class P9Vfs {
   read(fd, buf, off, len, pos) {
     const f = this.fd(fd);
     if (f.dir) throw this.err(21);
+    // After appends the server placed: the position is the end of the file.
+    if (pos < 0 && f.atEnd) { f.pos = this.getattr(f.fid).size; f.atEnd = false; }
     const at = pos < 0 ? f.pos : pos;
     // One Tread carries at most msize - IOHDR bytes: keep reading until len or EOF, as v9fs does, since
     // callers take a short read from a regular file as its end (fs.promises.readFile does).
@@ -450,7 +488,8 @@ export class P9Vfs {
   write(fd, buf, off, len, pos) {
     const f = this.fd(fd);
     if (this.gen) this.touched(f.path);
-    let at = f.append ? this.getattr(f.fid).size : pos < 0 ? f.pos : pos, done = 0;
+    const placed = f.append && this.serverAppend;
+    let at = placed ? 0 : f.append ? this.getattr(f.fid).size : pos < 0 ? f.pos : pos, done = 0;
     const src = buf instanceof Uint8Array ? buf : new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
     while (done < len) {
       const chunk = src.subarray(off + done, off + Math.min(len, done + this.msize - IOHDR));
@@ -458,7 +497,8 @@ export class P9Vfs {
       done += k;
       if (k < chunk.length) break;
     }
-    if (pos < 0 || f.append) f.pos = at + done;
+    if (placed) f.atEnd = true;
+    else if (pos < 0 || f.append) f.pos = at + done;
     return done;
   }
   /**
@@ -468,7 +508,7 @@ export class P9Vfs {
    */
   writeBehind(fd, buf, off, len, pos) {
     const f = this.fd(fd);
-    if (!this.post || f.append) return this.write(fd, buf, off, len, pos);
+    if (!this.post || (f.append && !this.serverAppend)) return this.write(fd, buf, off, len, pos);
     if (f.err) throw f.err;
     if (this.gen) this.touched(f.path);
     const at = pos < 0 ? f.pos : pos;
@@ -484,7 +524,8 @@ export class P9Vfs {
       });
       done += chunk.length;
     }
-    if (pos < 0) f.pos = at + len;
+    if (f.append) f.atEnd = true;
+    else if (pos < 0) f.pos = at + len;
     return len;
   }
   readdir(path) {
@@ -506,7 +547,77 @@ export class P9Vfs {
     // mkdir -p (libuv's order: the full path first) mostly finds directories that exist.
     if (this.gen) { this.fresh(); const k = this.keyOf(path); if (this.dirs.has(k) || this.stats.get(k + "\0" + 0)?.st || this.stats.get(k + "\0" + 1)?.st?.isDir) { this.cstats.statHits++; throw this.err(17); } }
     this.touched(path);
-    const { gid, umask } = this.creds(); this.withParent(path, (dfid, name) => this.rpc(new Enc(T.MKDIR).u32(dfid).str(name).u32(mode & ~umask & 0o7777).u32(gid).done())); }
+    const { gid, umask } = this.creds();
+    this.withParent(path, (dfid, name, p) => {
+      this.rpc(new Enc(T.MKDIR).u32(dfid).str(name).u32(mode & ~umask & 0o7777).u32(gid).done());
+      // What is made next usually goes into it (tar, mkdir -p): its fid for the cache, without waiting.
+      if (p.cached) this.cacheMade(dfid, [...p.dirNames, name].join("/"), name);
+    });
+  }
+  /**
+   * A directory this client just made: a Twalk to it is sent behind (its reply is taken at the next drain) for a
+   * fid in the directory cache. Not cached when anyone else changed the tree meanwhile (gen), or the name is not a
+   * directory then.
+   */
+  cacheMade(dfid, key, name) {
+    if (!this.post || !this.gen || this.dirs.has(key)) return;
+    const nfid = this.fid(), g = this.seenGen;
+    this.post(new Enc(T.WALK).u32(dfid).u32(nfid).u16(1).str(name).done(), (r) => {
+      if (this.lerror(r)) { this.freeFids.push(nfid); return; }
+      const d = new Dec(r), qid = d.u16() === 1 ? d.qid() : null;
+      if (qid && qid.type & QTDIR && this.seenGen === g && Atomics.load(this.gen, 0) === g && !this.dirs.has(key)) this.cacheDir(key, nfid, qid);
+      else this.clunk(nfid);
+    });
+  }
+  /**
+   * mkdir() in one round trip (for a batch of asynchronous calls): Tmkdir in the parent's cached fid, or in a
+   * fid walked to it from the deepest cached directory in the same round trip (then cached), and a Twalk to the new
+   * directory for the cache. A walk to the parent that does not get there (a missing name, a symlink on the way)
+   * makes the Tmkdir fail without effect: the component-by-component path then runs, with its errors.
+   */
+  mkdirBegin(path, mode = 0o777) {
+    if (!this.post || !this.gen) return () => this.mkdir(path, mode);
+    const names = this.namesOf(path);
+    if (!names.length) return () => { throw this.err(17); };
+    this.fresh();
+    const key = names.join("/");
+    if (this.dirs.has(key) || this.stats.get(key + "\0" + 0)?.st || this.stats.get(key + "\0" + 1)?.st?.isDir) { this.cstats.statHits++; return () => { throw this.err(17); }; }
+    const name = names[names.length - 1], dirNames = names.slice(0, -1), pkey = dirNames.join("/");
+    let dfid = dirNames.length ? this.dirs.get(pkey)?.fid : this.root, pfid, rest, pwalk, made, walk;
+    if (dfid !== undefined && dirNames.length) { const hit = this.dirs.get(pkey); this.dirs.delete(pkey); this.dirs.set(pkey, hit); this.cstats.dirHits++; }
+    if (dfid === undefined) {
+      let from = this.root, base = 0;
+      for (let k = dirNames.length - 1; k > 0; k--) { const d = this.dirs.get(dirNames.slice(0, k).join("/")); if (d) { from = d.fid; base = k; break; } }
+      rest = dirNames.slice(base);
+      if (rest.length > MAX_WALK) return () => this.mkdir(path, mode);
+      pfid = dfid = this.fid();
+      const e = new Enc(T.WALK).u32(from).u32(pfid).u16(rest.length);
+      for (const n of rest) e.str(n);
+      this.post(e.done(), (r) => { pwalk = r; });
+    }
+    this.touched(path);
+    const { gid, umask } = this.creds(), nfid = this.fid(), g = this.seenGen;
+    this.post(new Enc(T.MKDIR).u32(dfid).str(name).u32(mode & ~umask & 0o7777).u32(gid).done(), (r) => { made = r; });
+    this.post(new Enc(T.WALK).u32(dfid).u32(nfid).u16(1).str(name).done(), (r) => { walk = r; });
+    return () => {
+      const walked = !this.lerror(walk) && new Dec(walk).u16() === 1;
+      const fresh = this.seenGen === g && Atomics.load(this.gen, 0) === g;
+      if (!this.keepParent(pwalk, pfid, pkey, rest?.length ?? 0, g)) {
+        // Not at the parent: nothing was made. As the one-phase call, with its errors.
+        if (walked) this.clunk(nfid); else this.freeFids.push(nfid);
+        this.cstats.pipeFallback = (this.cstats.pipeFallback ?? 0) + 1;
+        return this.mkdir(path, mode);
+      }
+      const e = this.lerror(made);
+      let qid = null;
+      if (walked) { const d = new Dec(walk); d.u16(); qid = d.qid(); }
+      // Made, or there already (EEXIST): a directory is cached either way (what comes next goes into it).
+      if (qid && qid.type & QTDIR && fresh && !this.dirs.has(key)) this.cacheDir(key, nfid, qid);
+      else if (walked) this.clunk(nfid); else this.freeFids.push(nfid);
+      this.cstats.pipelined = (this.cstats.pipelined ?? 0) + 1;
+      if (e) throw e;
+    };
+  }
   rmdir(path) { this.touched(path, true); this.withParent(path, (dfid, name) => this.rpc(new Enc(T.UNLINKAT).u32(dfid).str(name).u32(0x200).done())); }
   unlink(path) { this.touched(path); this.withParent(path, (dfid, name) => this.rpc(new Enc(T.UNLINKAT).u32(dfid).str(name).u32(0).done())); }
   rename(from, to) {
@@ -570,6 +681,7 @@ export class MountVfs {
       const reg = (v, inner) => { const fd = this.nextFd++; this.fds.set(fd, { v, inner }); return fd; };
       return two(a[0], (v, p) => { const fin = v.begin ? v.begin("open", p, a[1], a[2]) : () => v.open(p, a[1], a[2]); return () => reg(v, fin()); }, (p) => this.open(p, a[1], a[2]));
     }
+    if (op === "mkdir") return two(a[0], (v, p) => (v.begin ? v.begin("mkdir", p, a[1]) : () => v.mkdir(p, a[1])), (p) => this.mkdir(p, a[1]));
     if (op === "close" || op === "fstat") {
       const f = this.fd(a[0]);
       if (op === "close") this.fds.delete(a[0]);
@@ -578,6 +690,14 @@ export class MountVfs {
     return () => this[op](...a);
   }
   drain() { for (const m of this.mounts) m.vfs.drain?.(); }
+  /** cb once every mount's posted requests have their replies (P9Vfs.whenDrained); mounts without posting have none. */
+  whenDrained(cb) {
+    let n = 1;
+    const one = () => { if (--n === 0) cb(); };
+    for (const m of this.mounts) if (m.vfs.whenDrained) { n++; m.vfs.whenDrained(one); }
+    one();
+  }
+  knownDir(p) { try { return !!this.find(p).vfs.knownDir?.(p); } catch { return false; } }
   access(p, m) { return this.on(p, (v, p) => v.access(p, m)); }
   open(p, flags, mode) { return this.on(p, (v, p) => { const inner = v.open(p, flags, mode); const fd = this.nextFd++; this.fds.set(fd, { v, inner }); return fd; }); }
   close(fd) { const f = this.fd(fd); this.fds.delete(fd); f.v.close(f.inner); }
