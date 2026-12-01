@@ -5,7 +5,7 @@ import { SIGNAL_NUMBERS } from "../types.js";
 import { PipeWriter, createPipe } from "./pipe.js";
 import { hostPreflight } from "./preflight.js";
 import { type ChildSpec, type HostIdentity, type HostSession, type ListenResult, PROTOCOL, type ProcessReport, SYNC_HEADER, type SyncResult, type WorkerToPage } from "./protocol.js";
-import { routeTopLevel } from "./route.js";
+import { type RouteContext, routeTopLevel } from "./route.js";
 import { ShimBridge, treeRoots } from "./shim.js";
 
 /** `Worker` subset the controller uses (node worker_threads in tests). */
@@ -26,6 +26,11 @@ export interface HostSessions {
    */
   readonly localPaths?: readonly string[];
   open(client: string, identity: HostIdentity): Promise<HostSession>;
+  /**
+   * More shares host processes mount (the image's host shares: `$HOME` at /root, /tmp; e4-integration.md §2.3),
+   * a session of each per process. None: those paths are the read-only tree's.
+   */
+  readonly shares?: readonly { prefix: string; open(client: string, identity: HostIdentity): Promise<HostSession> }[];
 }
 
 /** Host processes' sockets, on the net Worker (same routes and deny rules as the guest's). */
@@ -46,6 +51,8 @@ export interface HostGuestPorts {
   /** Holds addr:port in the guest for a process of `uid` (port 0: the guest picks): the port, or a Linux errno. */
   listen(addr: string, port: number, uid: number): Promise<{ req: number; port: number } | { errno: number }>;
   unlisten(req: number): void;
+  /** A host process connects to the guest's localhost:port: the port of the agent's one-time offer, or an errno. */
+  connect?(port: number): Promise<{ port: number } | { errno: number }>;
 }
 
 /** `Pod.boot({ hostExec })`: run node on the host instead of the guest (experimental, off by default). */
@@ -58,7 +65,9 @@ export interface HostExecOptions {
   tree?: SharedArrayBuffer | ArrayBuffer | string;
   /**
    * Node's lib (the Worker's node-lib.json), fetched once and shared by every Worker instead of each
-   * fetching and holding its own copy. Default: node-lib.json next to `workerUrl`; false: each Worker fetches it.
+   * fetching and holding its own copy. Default: node-lib.json next to `workerUrl` (if the page cannot
+   * fetch it, each Worker tries itself); a URL: that one, and failing to fetch it fails the Workers'
+   * boot; false: each Worker fetches it.
    */
   sources?: string | false;
   /** Booted Workers kept ready for the next process. Default 1. */
@@ -116,6 +125,15 @@ export interface PodHostExec {
   on(event: "fallback", listener: (event: HostExecFallback) => void): () => void;
 }
 
+/** What a Pod drives: the controller itself, or its proxy for a pod in an execution origin. */
+export interface HostExecSide extends PodHostExec {
+  /** Starts `req` as a host process here, or null (the backend runs it: the guest, or the execution origin). */
+  spawn(req: BackendSpawnRequest): (BackendProcess & { runner: HostRunner }) | null;
+  /** Where the backend will run `req` when `spawn` returned null (default "guest"). */
+  runnerOf?(req: BackendSpawnRequest): HostRunner;
+  dispose(): Promise<void>;
+}
+
 const DEFAULT_EXEC_PATH = "/usr/local/bin/node";
 const NPM = "/usr/local/lib/node_modules/npm/bin";
 const DEFAULT_COMMANDS: Record<string, string[]> = { node: [], npm: [`${NPM}/npm-cli.js`], npx: [`${NPM}/npx-cli.js`] };
@@ -132,10 +150,13 @@ const te = new TextEncoder();
 
 const signalName = (s: unknown): Signal => (typeof s === "string" && s in SIGNAL_NUMBERS ? (s as Signal) : "SIGTERM");
 
-/** A booted node Worker with its 9P session. */
+/** A booted node Worker with its 9P sessions. */
 export interface HostWorker {
   readonly w: HostWorkerLike;
+  /** Its workspace session. */
   readonly session: HostSession;
+  /** Its sessions of the other shares (HostSessions.shares). */
+  readonly shares: readonly HostSession[];
   readonly ctl: SharedArrayBuffer;
   /** Its host socket on the net Worker, if any. */
   netId?: string;
@@ -157,7 +178,7 @@ interface Entry {
   kill(signal: Signal): void;
 }
 
-export class HostExecController implements PodHostExec {
+export class HostExecController implements HostExecSide {
   readonly #backend: PodBackend;
   readonly #sessions: HostSessions | null;
   readonly #o: HostExecOptions;
@@ -207,6 +228,7 @@ export class HostExecController implements PodHostExec {
     const reason = await (options.preflight ?? hostPreflight)();
     if (reason) return off("unavailable", reason);
     const c = new HostExecController(backend, options, { node: "on", runners: ["node"] });
+    if (!backend.hostSessions.shares?.length) c.#log("info", "host-exec: the image declares no host shares (webpod-home, webpod-tmp): $HOME and /tmp are read-only to host processes");
     await c._reloadTables();
     c.#fill();
     if (backend.hostMode) {
@@ -237,7 +259,12 @@ export class HostExecController implements PodHostExec {
     const node = this.#enabled && !this.#disposed && this.#hostOk === true;
     const tree = node ? await this.#loadTree().catch(() => undefined) : undefined;
     const s = this.#sessions!;
-    shim.update({ runners: node && this.#enabled ? ["node"] : [], mounts: [s.workspace, ...treeRoots(tree, this.#execPath)], excludes: (s.localPaths ?? []).map((p) => `${s.workspace}/${p}`) });
+    shim.update({ runners: node && this.#enabled ? ["node"] : [], mounts: [s.workspace, ...this._sharePrefixes(), ...treeRoots(tree, this.#execPath)], excludes: (s.localPaths ?? []).map((p) => `${s.workspace}/${p}`) });
+  }
+
+  /** What routeTopLevel needs, to tell where a request runs without starting it (an execution origin's app side). */
+  get routeContext(): RouteContext | null {
+    return this.#sessions ? { execPath: this.#execPath, commands: this.#o.commands ?? DEFAULT_COMMANDS, workspace: this.#sessions.workspace, shares: this._sharePrefixes() } : null;
   }
 
   get status(): HostExecStatus {
@@ -271,7 +298,7 @@ export class HostExecController implements PodHostExec {
   /** Starts `req` as a host process, or returns null: it runs in the guest. */
   spawn(req: BackendSpawnRequest): (BackendProcess & { runner: HostRunner }) | null {
     if (!this.#enabled || this.#disposed || !this.#sessions) return null;
-    const route = routeTopLevel(req, { execPath: this.#execPath, commands: this.#o.commands ?? DEFAULT_COMMANDS, workspace: this.#sessions.workspace });
+    const route = routeTopLevel(req, { execPath: this.#execPath, commands: this.#o.commands ?? DEFAULT_COMMANDS, workspace: this.#sessions.workspace, shares: this._sharePrefixes() });
     if (!route) return null;
     if (route.runner === "guest") {
       this.#emit({ pid: null, argv: [req.command, ...req.args], reason: route.reason, rerun: false });
@@ -376,6 +403,11 @@ export class HostExecController implements PodHostExec {
     return this.#enabled && !this.#disposed;
   }
 
+  /** @internal Where the other shares are mounted in host processes (and in the guest). */
+  _sharePrefixes(): string[] {
+    return (this.#sessions?.shares ?? []).map((s) => s.prefix);
+  }
+
   /** @internal */
   _execPath(): string {
     return this.#execPath;
@@ -443,6 +475,7 @@ export class HostExecController implements PodHostExec {
     this.#workers.delete(w);
     w.w.terminate();
     w.session.close();
+    for (const s of w.shares) s.close();
     if (w.netId) this.#backend.hostNet?.close(w.netId);
     for (const l of w.listens?.values() ?? []) if (l.guest !== null) this.#backend.hostListen?.unlisten(l.guest);
     w.listens?.clear();
@@ -460,20 +493,31 @@ export class HostExecController implements PodHostExec {
   async #boot(identity = this._identity()): Promise<HostWorker> {
     const sessions = this.#sessions!;
     const client = `h${++this.#clients}`;
-    const [session, tree, sources] = await Promise.all([sessions.open(client, identity), this.#loadTree(), this.#loadSources()]);
+    const opened = [sessions.open(client, identity), ...(sessions.shares ?? []).map((s) => s.open(client, identity))];
+    let all: HostSession[];
+    let tree: SharedArrayBuffer | ArrayBuffer | undefined;
+    let sources: SharedArrayBuffer | undefined;
+    try {
+      [all, tree, sources] = await Promise.all([Promise.all(opened), this.#loadTree(), this.#loadSources()]);
+    } catch (e) {
+      for (const p of opened) void p.then((s) => s.close(), () => {});
+      throw e;
+    }
+    const [session, ...shareSessions] = all;
     if (this.#disposed) {
-      session.close();
+      for (const s of all) s.close();
       throw new WebPodError("DISPOSED", "pod has been disposed");
     }
     const url = this.#o.workerUrl!;
     const w = (this.#o.createWorker ?? ((u) => new Worker(u) as unknown as HostWorkerLike))(url);
-    const rec: HostWorker = { w, session, ctl: new SharedArrayBuffer(SYNC_HEADER + (this.#o.syncBufferBytes ?? 16 << 20)), dead: false };
-    // Its 9P session failed in the FS Worker: the process ends (exit 70), the Worker is retired.
-    session.onerror = (message) => {
-      this.#log("warn", `host-exec: session ${client} failed: ${message}`);
-      if (rec.report) rec.report({ type: "error", message: `its file system session failed: ${message}` });
-      else this.#retire(rec);
-    };
+    const rec: HostWorker = { w, session, shares: shareSessions, ctl: new SharedArrayBuffer(SYNC_HEADER + (this.#o.syncBufferBytes ?? 16 << 20)), dead: false };
+    // One of its 9P sessions failed in the FS Worker: the process ends (exit 70), the Worker is retired.
+    for (const s of all)
+      s.onerror = (message) => {
+        this.#log("warn", `host-exec: session ${s.client} failed: ${message}`);
+        if (rec.report) rec.report({ type: "error", message: `its file system session failed: ${message}` });
+        else this.#retire(rec);
+      };
     this.#workers.add(rec);
     const booted = new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error("no reply to boot")), BOOT_TIMEOUT_MS);
@@ -497,7 +541,10 @@ export class HostExecController implements PodHostExec {
     });
     w.onmessage = ({ data }) => this.#onWorker(rec, data as WorkerToPage);
     w.onerror = (e) => rec.report?.({ type: "error", message: e.message ?? "worker error" });
-    const { memory, req, rep, gen, eventSeq } = session;
+    const mount = (prefix: string, s: HostSession) => {
+      const { memory, req, rep, gen, eventSeq } = s;
+      return { prefix, session: { memory, req, rep, ...(gen !== undefined ? { gen } : {}), ...(eventSeq !== undefined ? { eventSeq } : {}) }, ...(s.events ? { events: s.events } : {}) };
+    };
     let net: MessagePort | undefined;
     if (this.#backend.hostNet) {
       const ch = new MessageChannel();
@@ -509,7 +556,7 @@ export class HostExecController implements PodHostExec {
       {
         type: "boot",
         protocol: PROTOCOL,
-        mounts: [{ prefix: sessions.workspace, session: { memory, req, rep, ...(gen !== undefined ? { gen } : {}), ...(eventSeq !== undefined ? { eventSeq } : {}) }, ...(session.events ? { events: session.events } : {}) }],
+        mounts: [mount(sessions.workspace, session), ...shareSessions.map((s, i) => mount(sessions.shares![i].prefix, s))],
       wasmModules: { ...this.#wasmModules },
         ctl: rec.ctl,
         pids: this.#pids,
@@ -518,7 +565,7 @@ export class HostExecController implements PodHostExec {
         ...(net ? { net } : {}),
         ...(this.#o.workerOptions ? { options: this.#o.workerOptions } : {}),
       },
-      [...(net ? [net] : []), ...(session.events ? [session.events] : [])],
+      [...(net ? [net] : []), ...all.flatMap((s) => (s.events ? [s.events] : []))],
     );
     try {
       await booted;
@@ -537,7 +584,7 @@ export class HostExecController implements PodHostExec {
     return this.#tree;
   }
 
-  /** node-lib.json once for every Worker of the page; when that fails, each Worker fetches its own. */
+  /** node-lib.json once for every Worker of the page; when the default one fails, each Worker fetches its own. */
   #loadSources(): Promise<SharedArrayBuffer | undefined> {
     const s = this.#o.sources;
     if (s === false) return Promise.resolve(undefined);
@@ -554,6 +601,7 @@ export class HostExecController implements PodHostExec {
       SOURCES.set(url, p);
       p.catch(() => SOURCES.delete(url));
     }
+    if (s !== undefined) return p;
     return p.catch((e) => {
       this.#log("warn", `host-exec: ${(e as Error).message}; each Worker loads its own`);
       return undefined;
@@ -703,6 +751,7 @@ export class HostExecController implements PodHostExec {
         stdin: spec.stdin ?? null,
         port,
         guest: this.#guestTable,
+        ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}),
       },
       [port],
     );

@@ -53,6 +53,7 @@ and compare the binding functions it lists with ours.
 npx playwright install chromium webkit
 npm run test:browser -w @webpodjs/host-exec # BROWSERS=chromium,webkit,firefox to choose
 node packages/host-exec/test/run.mjs --native # the same cases on the local node: checks the expectations
+node packages/host-exec/test/serdes-native.mjs # src/impl-serdes.js against the local node's V8: same bytes, reads both ways
 node packages/host-exec/test/run.mjs --serve 8124 # then open http://localhost:8124/test/page.html?only=eval,cjs
 sh packages/net-worker/build.sh # for the next two
 node packages/host-exec/test/run.mjs --net # host sockets through a net Worker (--no-internet: no registry cases)
@@ -73,7 +74,8 @@ The 9P server of these tests is in memory: their timings are not those of the FS
 rejections, handlers), CommonJS, ES modules (TLA, `import()` from CommonJS, `"type": "module"`, exports maps),
 fs over 9P (sync, callbacks, promises, streams, symlinks, binary data, opendir), fs.watch (files, directories,
 recursive, another process's changes, fs.promises.watch) and fs.watchFile, process, timers and their order, child
-processes (spawnSync with input, spawn, a child seeing the parent's writes), zlib and crypto. CI runs them in
+processes (spawnSync with input, spawn, a child seeing the parent's writes, fork and stdio 'ipc' with json and
+'advanced' serialization, large messages, disconnect from either side, the child's exit), v8.serialize, zlib and crypto. CI runs them in
 Chromium and WebKit (`.github/workflows/e2e.yml`, job `host-exec`).
 
 The 9P server of the tests is `test/p9-mem.js` (in memory, the FS Worker's ring layout, generation word and event
@@ -113,7 +115,8 @@ Controller -> Worker:
   node's path; `stdin` a pipe (`src/pipe.js`) or null (EOF). With `port` (a child process) stdio and the exit go to the
   port, otherwise to the controller. The guest shim's processes (the SDK's HostSpawn bridge) also pass `tty`, which of
   fds 0-2 are terminals (`[bool, bool, bool]`: node makes those `tty.ReadStream` / `tty.WriteStream`, `src/impl-tty.js`),
-  `size` (`{ cols, rows }`, the terminal's) and `stdinDemand: true` (below).
+  `size` (`{ cols, rows }`, the terminal's) and `stdinDemand: true` (below). `ipc` (a child forked with a channel): the fd
+  of node's IPC channel (`NODE_CHANNEL_FD`, which node's bootstrap opens), carried on `port` (below).
 - After `start`: `{ type: "signal", signal }` (a number) runs the process's handlers of that signal (`process.on`);
   `{ type: "resize", cols, rows }` changes the terminal's size and delivers SIGWINCH (`'resize'` on a TTY stdout);
   `{ type: "out-closed", fd }` (1 or 2): that stream has no reader any more, later writes fail with EPIPE.
@@ -135,8 +138,13 @@ Worker -> its owner (the port, or the controller):
 
 Worker -> controller (child processes, design §8):
 
-- `{ type: "spawn", pid, ppid, runner: "node" | "guest", argv, file, env, cwd, stdio, stdin, port }`: start it;
-  `port` (transferred) is the parent's, and the child's `out` / `exit` go there. A node child gets `stdin`
+- `{ type: "spawn", pid, ppid, runner: "node" | "guest", argv, file, env, cwd, stdio, stdin, port, ipc? }`: start it;
+  `port` (transferred) is the parent's, and the child's `out` / `exit` go there. `ipc`: the child has an IPC channel
+  at that fd (fork, stdio `'ipc'`), the controller passes it on in `start`. Its bytes go both ways on `port` as
+  `{ type: "ipc", data }` (transferred), and `{ type: "ipc-end" }` when a side closes the channel; node's lib frames
+  them (lines of JSON, or `'advanced'`: a length and V8 serializer bytes, `serdes` in `src/impl-serdes.js`). The
+  child's exit ends the parent's side of the channel, after the data the child sent before. A child with a channel
+  that would run in the guest is HostUnsupported for the parent (the fallback below), and so is sending a handle. A node child gets `stdin`
   (its pipe, which the parent writes); for a guest child the parent sends `{ type: "stdin", data }`,
   `{ type: "stdin-end" }` and `{ type: "kill", signal }` on the port.
 - `{ type: "spawnSync",...the same without port, stdin, input, timeout, maxBuffer, killSignal }`: the parent
@@ -159,6 +167,17 @@ Reserved for later steps: `fallback` (`{ type: "fallback", reason, rerun }`, des
 `wasm-module`.
 
 ## Known differences from node
+
+`$HOME` (/root) and `/tmp` are writable when the image declares host shares (`node-fast`: `webpod-home`,
+`webpod-tmp`, packages/fs-worker/README.md "Host shares"): the SDK mounts them in the guest and in every host
+process, so both sides see the same files there (npm's cache in `~/.npm`, yarn's in `/tmp`). Otherwise they are
+the read-only tree's, and tools that write there need another directory (`npm_config_cache`). Unix sockets
+(`net.createServer().listen(path)`) are not supported in host processes (ENOTSUP) wherever the path is.
+
+`v8.serialize` (`src/impl-serdes.js`) writes V8's bytes except where JS cannot see V8's representation: an array of
+doubles has its integral elements as Int32 (V8: all as doubles when its elements are packed doubles), an array is dense
+when it has no holes (V8: when its elements are packed), a string is one-byte when its chars fit. Either reads the
+other's. IPC cannot send handles (`send(message, socket)`).
 
 Besides those of e4-integration.md §3.3: on JSC (Safari) an uncaught error is printed with its stack turned into
 V8's shape (`Name: message` and `at` frames); errors printed by `console.log(err)` keep JSC's own stack.

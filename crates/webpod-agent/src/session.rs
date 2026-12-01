@@ -351,6 +351,14 @@ fn handle(msg: HostMsg, procs: &Procs, watches: &Watches, out: &Out) {
             out.send(GuestMsg::HostListening { req, errno, port }).ok();
         }
         HostMsg::HostUnlisten { req } => listen::unlisten(req),
+        // Off the session's thread: the connect to the guest's localhost may take a moment.
+        HostMsg::HostConnect { req, port } => {
+            let out = out.clone();
+            thread::spawn(move || {
+                let (errno, port) = listen::connect(port);
+                out.send(GuestMsg::HostConnected { req, errno, port }).ok();
+            });
+        }
         HostMsg::Fs { req, op } => {
             let (out, watches) = (out.clone(), watches.clone());
             thread::spawn(move || {

@@ -180,6 +180,12 @@ Registrations are by the current listener: after an unlisten, new connections go
 closes and listens again on its port); accepted ones go on. The gateway serves only UDP itself (DNS 53, DHCP 67), so
 no port of its own is taken by a host listener. `host-socket-close` ends the process's listens too.
 
+**The pod's localhost.** A process's `connect` to `127.0.0.1` or `::1`: where a host process listens on that
+port, the two connections are joined here (the listener gets `accept`); otherwise this Worker asks the host for the
+guest's localhost with `{ type: "host-connect-guest", req, port }`, answered `{ type: "host-connect-guest", req, port }`
+(the agent's one-time port, docs/agent-protocol.md HostConnect) or `{..., error }`, and dials that port on the
+guest's address from the gateway (a refusal is `reset`). Other loopback addresses stay refused.
+
 **The end of a process.** A process's `close` of a connection it ended (`end` first) is close(2) after shutdown: what
 it sent is still delivered, nothing more is reported; without the `end` it is a reset. When it exits it sends
 `{ type: "bye" }` last: `host-socket-close` (which comes on another channel) waits for it (at most a second), so the

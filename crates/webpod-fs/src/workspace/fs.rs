@@ -1027,9 +1027,16 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
     async fn spill(&mut self, ino: Ino) -> R<()> {
         let data = self.node_mut(ino)?.inline.take().unwrap_or_default();
         self.inline_bytes -= data.len() as u64;
-        self.content.create(ino).await?;
-        if !data.is_empty() {
-            self.content.write(ino, 0, &data).await?;
+        let mut stored = self.content.create(ino).await;
+        if stored.is_ok() && !data.is_empty() {
+            stored = self.content.write(ino, 0, &data).await;
+        }
+        if let Err(e) = stored {
+            // No room for the object (ENOSPC): the file stays inline, as it was.
+            let _ = self.content.remove(ino).await;
+            self.inline_bytes += data.len() as u64;
+            self.node_mut(ino)?.inline = Some(data);
+            return Err(e.into());
         }
         self.dirty.insert(ino);
         Ok(())

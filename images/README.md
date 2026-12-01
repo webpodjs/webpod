@@ -45,6 +45,15 @@ the guest otherwise. With a default pod it behaves as `node`.
 | `/usr/local/bin/node` | the binary, where it is in `node`: `process.execPath` of the guest's node, so its `fork()` stays there |
 | `/etc/webpod/host-exec.json` | the image's fallback table (`{ "guest": [pattern] }`, also for the node children of host processes, `npx vitest`, `npm test`): `next` (AsyncLocalStorage across `await`), `**/node-gyp/**` (native builds), `vitest` (its default `forks` pool needs `fork()`'s IPC channel), `pnpm` (needs a writable `/tmp`) and `yarn` (a writable cache directory: `$HOME` or `/tmp`; both until host processes have them), `oxlint` (its bin is an ES module loaded with `require()`) |
 
+`images/node-fast/shares` declares the host shares `webpod-home` and `webpod-tmp` (`webpod-build build --share`,
+build.json `shares`): host processes' `$HOME` and `/tmp`, 9P shares of the FS Worker that the SDK mounts at `/root`
+and `/tmp` in the guest and in host processes when the pod has `hostExec` (packages/fs-worker/README.md "Host
+shares"). Their devices are attached either way, so the boot snapshot (made with them in its device table) resumes
+with `hostExec` on and off; without `hostExec` the guest's `/root` (data disk) and `/tmp` (tmpfs) are as in `node`.
+With it, `/root` is the share: the image's own `/root` is empty in `node:22-alpine`, and what a pod wrote to its
+`/root` without `hostExec` stays on its data disk, hidden while the share is mounted. The guest's `/tmp` is then
+the share too (in memory, 512 MiB at most), slower than tmpfs for programs that make many temporary files.
+
 The binary stays at `/usr/local/bin/node` rather than moving to `/usr/libexec/webpod/node` because an
 `add/` tree can only add paths, and in `node` too it is `PATH`'s second `node` behind the wrapper: a
 script that names `/usr/local/bin/node` itself runs the guest's node in both images.

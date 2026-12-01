@@ -153,6 +153,8 @@ export type NetWorkerAttachment = NetAttachment &
     /** Host socket `id` listens on `port` (0: any free one): the port, or rejects (EADDRINUSE). */
     hostListen(id: string, port: number): Promise<number>;
     hostUnlisten(id: string, port: number): void;
+    /** How host processes reach the guest's localhost (the agent's HostConnect): resolves with the port to dial. */
+    setHostConnector(connect: ((port: number) => Promise<number>) | null): void;
   };
 
 export interface NetWorkerOptions extends DeviceWorkerOptions {
@@ -206,8 +208,20 @@ export function netWorker(url: string, options: NetWorkerOptions = {}): NetWorke
   let caKey = options.caKey ?? null;
   let worker: DeviceWorker;
   let nextListen = 0;
+  let hostConnector: ((port: number) => Promise<number>) | null = null;
   const onMessage = (m: { type: string; [k: string]: unknown }) => {
     options.onMessage?.(m);
+    if (m.type === "host-connect-guest") {
+      // A host process connects to the guest's localhost: the agent's one-time port for it, or why not.
+      const req = m.req;
+      const answer = (fields: Record<string, unknown>) => worker.post({ type: "host-connect-guest", req, ...fields });
+      if (!hostConnector) return answer({ error: "connection refused" });
+      hostConnector(Number(m.port)).then(
+        (port) => answer({ port }),
+        (e) => answer({ error: String((e as Error)?.message ?? e) }),
+      );
+      return;
+    }
     if (m.type !== "relay-token-request") return;
     const id = m.id;
     const reply = (fields: Record<string, unknown>) => worker.post({ type: "relay-token", id, ...fields });
@@ -322,6 +336,9 @@ export function netWorker(url: string, options: NetWorkerOptions = {}): NetWorke
     hostUnlisten(id, port) {
       worker.post({ type: "host-unlisten", id, port });
     },
+    setHostConnector(connect) {
+      hostConnector = connect;
+    },
     detach() {
       stopped = true;
       attached = false;
@@ -331,9 +348,12 @@ export function netWorker(url: string, options: NetWorkerOptions = {}): NetWorke
   };
 }
 
+/** The shared workspace's 9P device (its mount tag). */
+const WORKSPACE_SHARE = "webpod-ws";
+
 export type FsVolume =
   | { class?: "blk"; serial: string; sizeBytes: number; readOnly: boolean; blockSize?: number; indirect?: boolean; indirectMin?: number }
-  | { class: "9p"; id: string; msize: number; localPaths?: string[] };
+  | { class: "9p"; id: string; msize: number; localPaths?: string[]; mountPoint?: string };
 
 /**
  * Why storage is not persistent (from the FS Worker): "" = persistent. Workspace "shared": persistent,
@@ -372,6 +392,11 @@ export interface FsWorkerAttachment {
   readonly ephemeral: FsEphemeral | null;
   /** Mount point of the shared workspace (9p share), if any. */
   readonly workspaceMount: string | null;
+  /**
+   * The host shares (`init.shares`: webpod-home at /root, webpod-tmp at /tmp; e4-integration.md §2.3): their
+   * devices are attached whenever the FS Worker serves them, the guest mounts them for `hostExec` only.
+   */
+  readonly hostShares: { id: string; mountPoint: string }[];
   /** The data disk was never written (and no restore was asked for): this pod's first boot. */
   readonly dataFresh: boolean;
   /** Hands the FS Worker a port for page-side file access (ada's workspace RPC). */
@@ -381,7 +406,7 @@ export interface FsWorkerAttachment {
    * checked as `identity`; its changes are the page's to the guest. Fails in a tab that does not
    * hold the workspace.
    */
-  openHostSession(client: string, identity: HostIdentity): Promise<HostSession>;
+  openHostSession(client: string, identity: HostIdentity, share?: string): Promise<HostSession>;
   /** The workspace and the data disk to storage; sent at once (pagehide cannot wait). */
   flush(): void;
 }
@@ -421,12 +446,16 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
   const blocks: BlockAttachment[] = [];
   const shares: ShareAttachment[] = [];
   const ws = (init.workspace as { mountPoint?: string } | undefined) ?? undefined;
+  const hostShares: { id: string; mountPoint: string }[] = [];
   for (const v of volumes) {
     if (v.class === "9p") {
+      const host = v.id !== WORKSPACE_SHARE && v.mountPoint !== undefined;
+      if (host) hostShares.push({ id: v.id, mountPoint: v.mountPoint! });
       shares.push({
         id: v.id,
         msize: v.msize,
-        mountPoint: ws?.mountPoint ?? "/workspace",
+        mountPoint: host ? v.mountPoint : (ws?.mountPoint ?? "/workspace"),
+        ...(host ? { host: true } : {}),
         localPaths: v.localPaths ?? [],
         async attach(rings: DeviceRings) {
           live.add(`9p:${v.id}`);
@@ -456,11 +485,12 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
     shares,
     ephemeral: (reply.ephemeral as FsEphemeral | undefined) ?? null,
     dataFresh: reply.dataFresh === true,
-    workspaceMount: shares.length > 0 ? (ws?.mountPoint ?? "/workspace") : null,
+    workspaceMount: shares.some((s) => s.id === WORKSPACE_SHARE) ? (ws?.mountPoint ?? "/workspace") : null,
+    hostShares,
     openPort: (port) => worker.post({ type: "fs-port", port }, [port]),
-    async openHostSession(client, { uid, gid, groups }) {
-      const id = shares[0]?.id;
-      if (!id) throw new WebPodError("UNSUPPORTED", "this FS Worker has no workspace");
+    async openHostSession(client, { uid, gid, groups }, share = WORKSPACE_SHARE) {
+      const id = shares.find((s) => s.id === share)?.id;
+      if (!id) throw new WebPodError("UNSUPPORTED", share === WORKSPACE_SHARE ? "this FS Worker has no workspace" : `this FS Worker has no share ${share}`);
       // [request ring][reply ring][generation word]
       const req = 0;
       const rep = RING_HEADER_SIZE + HOST_RING;
@@ -491,7 +521,7 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
           if (closed) return;
           closed = true;
           sessionErrors.delete(client);
-          worker.request({ type: "detach", client }, (m) => m.type === "detached" && m.client === client).catch(() => {});
+          worker.request({ type: "detach", ...(id === WORKSPACE_SHARE ? {} : { id }), client }, (m) => m.type === "detached" && m.client === client).catch(() => {});
         },
       };
       sessionErrors.set(client, (message) => session.onerror?.(message));

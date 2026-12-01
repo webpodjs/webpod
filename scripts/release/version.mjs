@@ -24,13 +24,13 @@ for (const { dir } of PACKAGES) {
   writeFileSync(file, JSON.stringify(pkg, null, 2) + "\n");
   console.log(`${pkg.name}@${version}`);
 }
-// @webpodjs/sdk exports VERSION (packages/sdk/src/index.ts): the same version, set before the build.
-const sdkIndex = new URL("../../packages/sdk/src/index.ts", import.meta.url);
-const src = readFileSync(sdkIndex, "utf8");
+// @webpodjs/sdk exports VERSION (packages/sdk/src/version.ts): the same version, set before the build.
+const sdkVersion = new URL("../../packages/sdk/src/version.ts", import.meta.url);
+const src = readFileSync(sdkVersion, "utf8");
 const constant = /^export const VERSION = "[^"]*";$/m;
 if (!constant.test(src)) {
-  console.error("version.mjs: no 'export const VERSION = \"...\";' line in packages/sdk/src/index.ts");
+  console.error("version.mjs: no 'export const VERSION = \"...\";' line in packages/sdk/src/version.ts");
   process.exit(1);
 }
-writeFileSync(sdkIndex, src.replace(constant, `export const VERSION = "${version}";`));
+writeFileSync(sdkVersion, src.replace(constant, `export const VERSION = "${version}";`));
 console.log(`@webpodjs/sdk VERSION = ${version}`);

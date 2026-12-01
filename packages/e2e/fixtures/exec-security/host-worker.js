@@ -1,6 +1,6 @@
-// Served as host node Workers will be in the execution origin (lib/exec-origin.mjs:
-// script-src 'self' blob: 'wasm-unsafe-eval'; connect-src 'none'): whatever npm's code does with the
-// Worker's own APIs, no request leaves; blob: modules (the ESM loader) still load.
+// Served as host node Workers are in the execution origin (lib/exec-origin.mjs:
+// script-src 'self' blob: 'unsafe-eval' 'wasm-unsafe-eval'; connect-src 'none'): whatever npm's code
+// does with the Worker's own APIs, no request leaves; blob: modules (the ESM loader) still load.
 const attempt = async (f) => {
   try {
     await Promise.race([f(), new Promise((_, rj) => setTimeout(() => rj(new Error("timeout")), 3000))]);

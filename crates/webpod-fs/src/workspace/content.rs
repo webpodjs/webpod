@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use super::node::Ino;
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 /// Storage for regular-file contents, one object per inode (an OPFS file in the browser).
 ///
@@ -24,10 +24,48 @@ pub trait ContentStore {
     async fn list(&mut self) -> Result<Vec<Ino>>;
 }
 
-/// In-memory content store.
+/// In-memory content store, optionally with a byte limit ([`MemoryContent::with_limit`]).
 #[derive(Debug, Default, Clone)]
 pub struct MemoryContent {
     pub objects: HashMap<Ino, Vec<u8>>,
+    /// The most bytes its objects may hold together: a write or truncate that would grow them
+    /// past it fails with [`Error::NoSpace`] (ENOSPC) and changes nothing.
+    limit: Option<usize>,
+    /// Bytes its objects hold.
+    used: usize,
+}
+
+impl MemoryContent {
+    /// A store whose objects hold at most `bytes` together (e.g. a share's `/tmp`, as tmpfs'
+    /// `size=`).
+    pub fn with_limit(bytes: usize) -> Self {
+        Self {
+            limit: Some(bytes),
+            ..Default::default()
+        }
+    }
+
+    /// Bytes its objects hold.
+    pub fn used(&self) -> usize {
+        self.used
+    }
+
+    /// Room for `ino`'s object to become `len` bytes long.
+    fn reserve(&self, ino: Ino, len: usize) -> Result<()> {
+        let have = self.objects.get(&ino).map_or(0, Vec::len);
+        match self.limit {
+            Some(limit) if len > have && self.used + (len - have) > limit => Err(Error::NoSpace(
+                format!("in-memory store full ({limit} bytes)"),
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    fn resize(&mut self, ino: Ino, len: usize) {
+        let o = self.objects.entry(ino).or_default();
+        self.used = self.used - o.len().min(self.used) + len;
+        o.resize(len, 0);
+    }
 }
 
 impl ContentStore for MemoryContent {
@@ -42,24 +80,29 @@ impl ContentStore for MemoryContent {
     }
 
     async fn write(&mut self, ino: Ino, offset: u64, data: &[u8]) -> Result<()> {
-        let o = self.objects.entry(ino).or_default();
         let end = offset as usize + data.len();
-        if o.len() < end {
-            o.resize(end, 0);
+        let len = self.objects.get(&ino).map_or(0, Vec::len);
+        if len < end {
+            self.reserve(ino, end)?;
+            self.resize(ino, end);
         }
+        let o = self.objects.entry(ino).or_default();
         o[offset as usize..end].copy_from_slice(data);
         Ok(())
     }
 
     async fn truncate(&mut self, ino: Ino, size: u64) -> Result<()> {
-        if let Some(o) = self.objects.get_mut(&ino) {
-            o.resize(size as usize, 0);
+        if self.objects.contains_key(&ino) {
+            self.reserve(ino, size as usize)?;
+            self.resize(ino, size as usize);
         }
         Ok(())
     }
 
     async fn remove(&mut self, ino: Ino) -> Result<()> {
-        self.objects.remove(&ino);
+        if let Some(o) = self.objects.remove(&ino) {
+            self.used -= o.len().min(self.used);
+        }
         Ok(())
     }
 

@@ -289,20 +289,44 @@ async function boot(m) {
     return sab;
   };
   // reason: why a guest child is not a host one (the route's), for the controller's diagnostics.
-  const spec = (o, r, pid) => ({ pid, ppid: host.pid, runner: r.kind, argv: r.argv, file: o.file, env: o.env, cwd: o.cwd, stdio: o.stdio, ...(r.reason ? { reason: r.reason } : {}) });
+  const spec = (o, r, pid) => ({ pid, ppid: host.pid, runner: r.kind, argv: r.argv, file: o.file, env: o.env, cwd: o.cwd, stdio: o.stdio.slice(0, 3), ...(r.reason ? { reason: r.reason } : {}) });
+  // An IPC channel over a child's port (src/impl-proc.js): { type: "ipc", data } and { type: "ipc-end" } both ways.
+  // What arrives before node binds it waits; once either side ended it, writes are dropped.
+  const ipcChannel = (post) => {
+    let peer = null, sentEnd = false, gotEnd = false, early = [];
+    const take = (m) => {
+      if (gotEnd) return;
+      if (m.type === "ipc") peer.ondata(m.data);
+      else { gotEnd = true; peer.onend(); }
+    };
+    return {
+      write: (b) => { if (!sentEnd && !gotEnd) { const copy = copyBytes(b); post({ type: "ipc", data: copy }, [copy.buffer]); } },
+      end: () => { if (!sentEnd) { sentEnd = true; post({ type: "ipc-end" }); } },
+      bind: (p) => { peer = p; for (const m of early) take(m); early = null; },
+      // From the other side.
+      receive: (m) => (peer ? take(m) : early.push(m)),
+    };
+  };
   host.spawn = (o, ev) => {
-    host.effects = true;
     drainAll(); // what this process wrote is on the server before a child (another session) looks
     const r = routeOf(o);
     host.trace("spawn", r.kind + " " + r.argv.join(" ") + (r.reason ? " (" + r.reason + ")" : ""));
-    const pid = newPid(), guest = r.kind === "guest";
+    const guest = r.kind === "guest", ipcFd = o.stdio.indexOf("ipc");
+    // The guest's processes have no channel to a host one: the whole tree goes to the guest instead (fallback; no
+    // side effect of the child's yet).
+    if (ipcFd >= 0 && guest) throw unsupported("an IPC channel (fork, stdio 'ipc') to a child that runs in the guest (" + (r.reason ?? r.argv[0]) + ")");
+    host.effects = true;
+    const pid = newPid();
     const chan = new HostMessageChannel(), sab = guest ? null : stdinOf(o), stdin = sab && o.stdio[0] === "pipe" ? new PipeWriter(sab) : null;
+    const ipc = ipcFd >= 0 ? ipcChannel((m, t) => chan.port1.postMessage(m, t)) : null;
     let exited = false, writes = Promise.resolve();
     const finish = (code, signal) => {
       if (exited) return;
       exited = true;
       children.delete(pid);
       for (const fd of [1, 2]) if (o.stdio[fd] === "pipe") ev.onend(fd);
+      // The channel closes with the process, after everything it sent (the same port).
+      if (ipc) { ipc.receive({ type: "ipc-end" }); ipc.end(); }
       ev.onexit(code, signal);
       chan.port1.close();
       hostPost({ type: "reap", pid });
@@ -310,8 +334,9 @@ async function boot(m) {
     chan.port1.onmessage = ({ data: x }) => {
       if (x.type === "out") { if (o.stdio[x.fd] === "pipe") ev.ondata(x.fd, x.data); else if (o.stdio[x.fd] === "inherit") host.write(x.fd, x.data); }
       else if (x.type === "exit") finish(x.code ?? null, x.signal ?? null);
+      else if ((x.type === "ipc" || x.type === "ipc-end") && ipc) ipc.receive(x);
     };
-    hostPost({ type: "spawn", ...spec(o, r, pid), stdin: sab, port: chan.port2 }, [chan.port2]);
+    hostPost({ type: "spawn", ...spec(o, r, pid), ...(ipc ? { ipc: ipcFd } : {}), stdin: sab, port: chan.port2 }, [chan.port2]);
     const kill = (sig) => {
       if (guest) chan.port1.postMessage({ type: "kill", signal: sigName(sig) });
       else { hostPost({ type: "kill", pid, signal: sigName(sig) }); hostSetTimeout(() => finish(null, sigName(sig)), 0); }
@@ -322,6 +347,7 @@ async function boot(m) {
       write: (fd, b) => { const copy = copyBytes(b); if (guest) chan.port1.postMessage({ type: "stdin", data: copy }, [copy.buffer]); else if (stdin) writes = writes.then(() => stdin.write(copy)); },
       end: () => { if (guest) chan.port1.postMessage({ type: "stdin-end" }); else if (stdin) writes = writes.then(() => stdin.close()); },
       kill,
+      ...(ipc ? { ipc } : {}),
     };
   };
   /** pid -> kill of this process's running children (process.kill of their pid). */
@@ -438,6 +464,12 @@ async function boot(m) {
     if (s.umask !== undefined) host.umask = s.umask;
     booted.ctx.process.env = host.env;
     if (s.port) sink = (msg, transfer) => s.port.postMessage(msg, transfer);
+    // Started with an IPC channel (fork): node's bootstrap opens it at NODE_CHANNEL_FD (pre_execution's _forkChild).
+    if (s.port && Number.isInteger(s.ipc)) {
+      const channel = ipcChannel((m, t) => s.port.postMessage(m, t));
+      s.port.onmessage = ({ data: x }) => { if (x?.type === "ipc" || x?.type === "ipc-end") channel.receive(x); };
+      host.ipc = (fd) => (fd === s.ipc ? channel : null);
+    }
     stdinPipe = host.stdin ? new PipeReader(host.stdin) : null;
     booted.start();
   };

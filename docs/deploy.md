@@ -69,7 +69,10 @@ a new path. Boot snapshots (`webpod-build snapshot`, `docs/design/snapshot.md`) 
 in `boot/`, with the same CORS headers: `boot.json`, `devstate.bin`, and `ram.img` / `data.img`
 as their `.wpim` and `.wpz` (the raw files are sparse and only a fallback). They are tied to the
 engine build: make them again with each new engine, and pass their URL with the image's
-(`bootPod({..., boot: "https://cdn.example/images/node/boot/" })`).
+(`bootPod({..., boot: "https://cdn.example/images/node/boot/" })`). An image whose `build.json` has
+`shares` (`node-fast`: `["webpod-home", "webpod-tmp"]`, host processes' `$HOME` and `/tmp`) took its
+boot snapshot with those 9P devices: give them to its FS Worker (`init.shares`; `bootPod` does it), or
+the snapshot does not resume (the SDK says so in the log) and the pod boots cold.
 
 ## Release assets
 
@@ -264,8 +267,8 @@ app's page keeps a `Pod` with the same API, which forwards each call over one `M
 control channel); hot paths (9P, the disks' rings, the console and agent channels) stay inside the
 frame. Previews and `pod.fetch` are unchanged: the app hands their ports to the frame's net Worker.
 
-What it buys: whatever runs in the pod's place (the SDK's Workers today, host processes with npm's
-code later) has the execution origin's privileges, not the app's. It cannot read the app's OPFS,
+What it buys: whatever runs in the pod's place (the SDK's Workers, host processes with the code
+npm installs) has the execution origin's privileges, not the app's. It cannot read the app's OPFS,
 IndexedDB, Cache Storage, cookies or DOM, nor reach its BroadcastChannels; the app's cookies do not
 go with its requests; the app accepts nothing from it but answers on the control channel. The
 guest may not reach the app's origin either: the frame adds a `deny` route for it after the app's
@@ -311,6 +314,47 @@ const pod = await Pod.boot({
 - **The page going away** (reload, close): the frame gets `pagehide` too and the FS Worker flushes
   there, as on a top-level page.
 
+### Host processes
+
+Host node processes (`hostExec`, experimental) run the code npm installs, install scripts
+included, in browser Workers: in the app's page they would have its privileges (its OPFS and
+IndexedDB, same-origin requests with its cookies). So **a pod with `hostExec.node` runs in an
+execution origin unless `executionOrigin` says otherwise**: by default the SDK's own,
+`Pod.defaultExecutionOrigin` (`https://webpodexec.top/webpod/v<SDK version>/sdk/exec-frame.html`,
+`deploy/webpodexec-top`: per SDK version its `sdk/`, `engine/`, `fs-worker/`, `net-worker/`,
+`host-exec/` and the built-in images under `images/<name>/`, for any app), or one of yours.
+`executionOrigin: false` runs them in the app's page: **only for code you trust**. Pods without
+`hostExec.node` are not affected.
+
+```js
+const pod = await Pod.boot({
+  // No executionOrigin: Pod.defaultExecutionOrigin. URLs are relative to its page.
+  engine: {
+    manifestUrl: "../engine/engine-manifest.json",
+    fs: { url: "../fs-worker/worker.js", init: { podId: "app", imageUrl: "../images/node/root.erofs", manifestUrl: "../images/node/root.erofs.wpim", workspace: { localPaths: [] } } },
+    net: { url: "../net-worker/worker.js" },
+  },
+  hostExec: { node: true, workerUrl: "../host-exec/worker.js", onLog },
+});
+```
+
+With `node-fast`, add its host shares to `init` (`shares: ["webpod-home", "webpod-tmp"]`, its build.json's):
+host processes then have a writable `$HOME` and `/tmp`, which the guest mounts too (packages/fs-worker/README.md
+"Host shares"), and its boot snapshot resumes.
+
+- The controller runs in the frame, next to the FS and net Workers: the host Workers and their
+  pool, node's lib (`node-lib.json`, fetched once by the frame's page and shared, as the Workers
+  may not fetch), the compiled wasm Modules, and the npm wasm cache in the workspace.
+  `pod.hostExec` in the app is its proxy: `status` comes with the boot, `enabled` and the
+  `fallback` events go over the control channel, `PodProcess.runner` is known at the spawn.
+- `hostExec` crosses as data: `workerUrl`, `tree` (a URL or an `ArrayBuffer`, not a
+  `SharedArrayBuffer`) and `sources` are resolved by the frame's page; `onLog` stays in the app;
+  `createWorker`, `preflight` and `sources: false` are refused (`UNSUPPORTED`).
+- Their sockets go through the frame's net Worker, under its routes and the `deny` route for the
+  app: npm reaches the registry, not the app.
+- The default execution origin of a version answers only once that version is deployed
+  (`docs/release.md`): before, a boot fails with `ENGINE_UNAVAILABLE` (the frame did not answer).
+
 ### Hosting it
 
 A static host on **another site** than the app (another registrable domain: not a subdomain, which
@@ -323,25 +367,34 @@ and `sdk/webpod-exec.json` listing the app origins that may attach
 | Path | Headers |
 |---|---|
 | everything | `Cross-Origin-Embedder-Policy: require-corp`, `Cross-Origin-Resource-Policy: cross-origin` |
-| `sdk/exec-frame.html` | `Content-Security-Policy: frame-ancestors <the app origins>; default-src 'self'; script-src 'self'; worker-src 'self'; connect-src 'self'` |
+| `sdk/exec-frame.html` | `Content-Security-Policy: frame-ancestors <the app origins>; default-src 'self'; script-src 'self'; worker-src 'self'; connect-src 'self'` (a shared one: `connect-src 'self' https:`, below) |
 | `fs-worker/*`, `net-worker/*` | `Content-Security-Policy: script-src 'self' 'wasm-unsafe-eval'` |
 | `engine/*` | `Content-Security-Policy: script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval'` |
+| `host-exec/*` | `Content-Security-Policy: default-src 'self'; script-src 'self' blob: 'unsafe-eval' 'wasm-unsafe-eval'; connect-src 'none'` |
 
 The engine's Worker needs `'unsafe-eval'`: `engine-worker.js` runs emscripten's file packager
-loader (`webpod-guest-load.js`) with `new Function`; nothing else does. Host process Workers will
-get `script-src 'self' blob: 'wasm-unsafe-eval'; connect-src 'none'` (their sockets go through the
-net Worker; `blob:` for the ESM loader). Give each path one CSP: a second one only narrows the
+loader (`webpod-guest-load.js`) with `new Function`. Host process Workers need `'unsafe-eval'`
+too (node's builtins and CommonJS modules are compiled with `new Function`), and may not connect
+anywhere: `connect-src 'none'` blocks `fetch`, `WebSocket`, `XMLHttpRequest` and `EventSource`
+whatever npm's code does with them (their sockets go through the net Worker, `node-lib.json` comes
+from the frame's page; `blob:` for the ESM loader). The net Worker must keep `connect-src` open:
+the guest's requests are its `fetch()`. Give each path one CSP: a second one only narrows the
 first. The app's iframe gets `allow="cross-origin-isolated"` from the SDK; the app's page itself
 stays cross-origin isolated (a frame can only be isolated in an isolated page).
 
 With `@webpodjs/vite-plugin`, `executionOrigin: true` serves it under `vite dev` and `vite
 preview` (port + 2 of the other loopback name: `127.0.0.1` for an app on `localhost`, another
 site), and `executionOrigin: { url, hosts }` makes `vite build` write it to `dist-exec/` with a
-`_headers` file (Netlify, Cloudflare Pages); `bootPod()` then boots there.
+`_headers` file (Netlify, Cloudflare Pages); `bootPod()` then boots there. Its `hostExec` option
+serves @webpodjs/host-exec's Worker (and npm's tree) there with the CSP above and turns
+`executionOrigin` on unless it is `false`; `bootPod({ hostExec: { node: true } })` fills in their URLs.
 
 **A shared execution origin** (one domain for many apps, like a preview domain) may admit any app
 (`{ "hosts": ["*"] }`, `frame-ancestors *`): browsers partition an embedded frame's storage by the
-top-level site, so each app gets an empty, separate execution origin of its own.
+top-level site, so each app gets an empty, separate execution origin of its own. Its frame's page
+also gets `connect-src 'self' https:` (`executionHeaders(path, ["*"])` of the vite plugin), since
+the apps' own images and boot snapshots are elsewhere (with CORS and `Cross-Origin-Resource-Policy:
+cross-origin`); the frame's page runs only the SDK's own scripts (`script-src 'self'`).
 
 ### Storage in an execution origin
 

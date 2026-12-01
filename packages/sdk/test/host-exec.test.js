@@ -128,6 +128,47 @@ test("node runs on the host: output, exit code, env, cwd, pid, a session per pro
   await pod.dispose();
 });
 
+test("host shares: a session of each per process, mounted at its prefix; cwd there runs on the host", async () => {
+  const be = backend();
+  const shareOpened = [];
+  const shareClosed = [];
+  const share = (prefix, id) => ({
+    prefix,
+    open: async (client, identity) => {
+      shareOpened.push(`${client}@${id}`);
+      return { client: `${client}@${id}`, memory: new SharedArrayBuffer(64), req: 0, rep: 0, events: new MessageChannel().port1, close: () => shareClosed.push(`${client}@${id}`) };
+    },
+  });
+  be.hostSessions.shares = [share("/root", "webpod-home"), share("/tmp", "webpod-tmp")];
+  await be.fs.mkdir("/workspace", { recursive: true });
+  const workers = hostWorkers();
+  const logs = [];
+  const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "mock", createWorker: workers.create, preflight: ok, pool: 0, onLog: (_l, t) => logs.push(t) } });
+  const info = JSON.parse((await pod.exec("node", js(["info"]), { cwd: "/tmp" })).stdout);
+  assert.equal(info.cwd, "/tmp");
+  assert.deepEqual(info.mounts, ["/workspace", "/root", "/tmp"]);
+  assert.equal(info.env.HOME, "/root");
+  assert.deepEqual(shareOpened, ["h1@webpod-home", "h1@webpod-tmp"]);
+  await until(() => shareClosed.length === 2);
+  assert.deepEqual(be.closed, ["h1"]);
+  assert.equal(pod.spawn("node", [], { cwd: "/root/app" }).runner, "host");
+  assert.equal(pod.spawn("node", [], { cwd: "/etc" }).runner, "guest");
+  assert.ok(!logs.some((l) => /declares no host shares/.test(l)), JSON.stringify(logs));
+  await pod.dispose();
+  // Without them (an image that declares none): said once, HOME and /tmp are the read-only tree's.
+  const plain = await boot({ onLog: (_l, t) => logs.push(t) });
+  assert.deepEqual(JSON.parse((await plain.pod.exec("node", js(["info"]))).stdout).mounts, ["/workspace"]);
+  assert.ok(logs.some((l) => /declares no host shares/.test(l)), JSON.stringify(logs));
+  await plain.pod.dispose();
+});
+
+test("routeTopLevel: cwd in a share's prefix is a host route", () => {
+  const ctx = { execPath: "/usr/local/bin/node", commands: { node: [] }, workspace: "/workspace", shares: ["/root", "/tmp"] };
+  assert.equal(routeTopLevel({ command: "node", args: [], cwd: "/tmp/x" }, ctx).runner, "host");
+  assert.equal(routeTopLevel({ command: "node", args: [], cwd: "/tmpx" }, ctx).runner, "guest");
+  assert.equal(routeTopLevel({ command: "node", args: [], cwd: "/tmp" }, { ...ctx, shares: undefined }).runner, "guest");
+});
+
 test("each host process gets a host socket port of the net Worker, closed when it goes", async () => {
   const be = backend();
   const net = { opened: [], closed: [] };
@@ -421,6 +462,37 @@ test("a Worker that cannot boot: the process runs in the guest; a crash exits 70
   const r2 = await c.pod.exec("node", js(["crash", "out of memory"]));
   assert.equal(r2.code, 70);
   assert.match(r2.stderr, /host process failed: out of memory/);
+  await c.pod.dispose();
+});
+
+test("node-lib.json: fetched once for the Workers; the default one may fail (each Worker fetches its own), a given one may not", async (t) => {
+  const real = globalThis.fetch;
+  const asked = [];
+  globalThis.fetch = async (url) => (asked.push(String(url)), String(url).endsWith("/ok/node-lib.json") ? new Response("{}") : new Response("", { status: 404 }));
+  t.after(() => (globalThis.fetch = real));
+  const info = async (pod) => {
+    const p = pod.spawn("node", js(["info"]), { stdin: "" });
+    const [out] = await Promise.all([new Response(p.stdout).text(), p.exit]);
+    return { runner: p.runner, ...(out ? JSON.parse(out) : {}) };
+  };
+  const a = await boot({ workerUrl: "https://x.example/ok/worker.js", pool: 0 });
+  assert.equal((await info(a.pod)).sources, true);
+  assert.equal((await info(a.pod)).sources, true);
+  assert.deepEqual(asked, ["https://x.example/ok/node-lib.json"]);
+  await a.pod.dispose();
+  const b = await boot({ workerUrl: "https://x.example/missing/worker.js", pool: 0 });
+  const without = await info(b.pod);
+  assert.equal(without.runner, "host");
+  assert.equal(without.sources, false);
+  await b.pod.dispose();
+  const c = await boot({ workerUrl: "https://x.example/ok/worker.js", sources: "https://x.example/missing/node-lib.json", pool: 0 });
+  const events = [];
+  c.pod.hostExec.on("fallback", (e) => events.push(e));
+  // Rerun in the guest (its node is cat here: no output), no Worker made.
+  assert.deepEqual(await info(c.pod), { runner: "host" });
+  assert.equal(c.workers.made.length, 0);
+  assert.equal(events[0].rerun, true);
+  assert.match(events[0].reason, /sources https:\/\/x\.example\/missing\/node-lib\.json: HTTP 404/);
   await c.pod.dispose();
 });
 
