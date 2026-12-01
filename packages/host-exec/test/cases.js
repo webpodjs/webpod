@@ -13,6 +13,61 @@ export const cases = [
   { name: "script", files: { "main.js": "console.log('main', require.main === module, __filename.endsWith('/main.js'))" }, args: ["main.js"], stdout: "main true true\n" },
   { name: "stderr", args: ["-e", "console.error('to stderr'); process.stdout.write('to stdout\\n')"], stdout: "to stdout\n", stderr: /^to stderr\n$/ },
 
+  // ---- worker_threads (src/impl-worker.js): each thread is a host Worker of its own ----
+  {
+    name: "thread-data",
+    files: { "main.js": "const { Worker, isMainThread, threadId } = require('worker_threads'); console.log('main', isMainThread, threadId); const w = new Worker(__dirname + '/w.js', { workerData: { n: 21 } }); w.on('online', () => console.log('online')); w.on('message', (m) => console.log('got', m)); w.on('exit', (c) => console.log('exit', c, w.threadId))", "w.js": "const { parentPort, workerData, isMainThread, threadId } = require('worker_threads'); parentPort.postMessage([workerData.n * 2, isMainThread, threadId, process.pid === Number(process.env.PARENT_PID || process.pid)].join(' '))" },
+    args: ["main.js"],
+    stdout: "main true 0\nonline\ngot 42 false 1 true\nexit 0 -1\n",
+  },
+  { name: "thread-eval", args: ["-e", "const { Worker } = require('worker_threads'); new Worker(\"require('worker_threads').parentPort.postMessage(typeof require + ' ' + __filename)\", { eval: true }).on('message', console.log)"], stdout: "function [worker eval]\n" },
+  {
+    name: "thread-sab",
+    args: ["-e", "const { Worker } = require('worker_threads'); const a = new Int32Array(new SharedArrayBuffer(8)); const w = new Worker(\"const a = new Int32Array(require('worker_threads').workerData); Atomics.wait(a, 1, 0); for (let i = 0; i < 1000; i++) Atomics.add(a, 0, 1)\", { eval: true, workerData: a.buffer }); setTimeout(() => { Atomics.store(a, 1, 1); Atomics.notify(a, 1) }, 50); w.on('exit', (c) => console.log(Atomics.load(a, 0), c))"],
+    stdout: "1000 0\n",
+  },
+  {
+    name: "thread-transfer",
+    args: ["-e", "const { Worker } = require('worker_threads'); const w = new Worker(\"const { parentPort } = require('worker_threads'); parentPort.once('message', (b) => { parentPort.postMessage(new Uint8Array(b).reduce((x, y) => x + y, 0)); })\", { eval: true }); const b = new Uint8Array([1, 2, 3, 4]).buffer; w.postMessage(b, [b]); console.log('sent', b.byteLength); w.on('message', (s) => { console.log('sum', s); w.terminate() })"],
+    stdout: "sent 0\nsum 10\n",
+  },
+  { name: "thread-terminate", args: ["-e", "const { Worker } = require('worker_threads'); const w = new Worker('setInterval(() => {}, 1000)', { eval: true }); w.on('online', async () => console.log('terminated', await w.terminate()))"], stdout: "terminated 1\n" },
+  { name: "thread-error", args: ["-e", "const { Worker } = require('worker_threads'); const w = new Worker(\"throw new RangeError('in thread')\", { eval: true }); w.on('error', (e) => console.log('error', e.name, e.message)); w.on('exit', (c) => console.log('exit', c))"], stdout: "error RangeError in thread\nexit 1\n" },
+  { name: "thread-exit", args: ["-e", "const { Worker } = require('worker_threads'); new Worker('process.exit(7)', { eval: true }).on('exit', (c) => console.log('exit', c, 'main goes on'))"], stdout: "exit 7 main goes on\n" },
+  {
+    name: "thread-esm",
+    files: { "main.mjs": "import { Worker } from 'node:worker_threads'; new Worker(new URL('./w.mjs', import.meta.url)).on('message', (m) => console.log(m))", "w.mjs": "import { parentPort, workerData } from 'node:worker_threads'; import { sep } from 'node:path'; parentPort.postMessage('esm ' + sep + ' ' + workerData)" },
+    args: ["main.mjs"],
+    stdout: "esm / undefined\n",
+  },
+  {
+    name: "thread-fs-stdout",
+    args: ["-e", "const { Worker } = require('worker_threads'); const fs = require('fs'); new Worker(\"const fs = require('fs'); fs.writeFileSync('from-thread.txt', 'written in a thread'); console.log('thread says', fs.readFileSync('from-main.txt', 'utf8'))\", { eval: true }).on('exit', () => console.log('main reads', fs.readFileSync('from-thread.txt', 'utf8'))); fs.writeFileSync('from-main.txt', 'hi')"],
+    stdout: "thread says hi\nmain reads written in a thread\n",
+  },
+  {
+    name: "thread-ports",
+    args: ["-e", "const { Worker, MessageChannel } = require('worker_threads'); const { port1, port2 } = new MessageChannel(); const w = new Worker(\"const { parentPort } = require('worker_threads'); parentPort.once('message', ({ port }) => { port.postMessage('over the transferred port'); port.close() })\", { eval: true }); w.postMessage({ port: port2 }, [port2]); port1.on('message', (m) => console.log(m)); port1.on('close', () => console.log('closed'))"],
+    stdout: "over the transferred port\nclosed\n",
+  },
+  {
+    name: "thread-share-env",
+    args: ["-e", "const { Worker, SHARE_ENV } = require('worker_threads'); process.env.FROM_MAIN = 'm'; new Worker(\"process.env.FROM_THREAD = process.env.FROM_MAIN + 't'\", { eval: true, env: SHARE_ENV }).on('exit', () => { console.log(process.env.FROM_THREAD); new Worker(\"process.env.COPY = '1'\", { eval: true }).on('exit', () => console.log(process.env.COPY)) })"],
+    stdout: "mt\nundefined\n",
+  },
+  {
+    name: "thread-broadcast",
+    args: ["-e", "const { Worker, BroadcastChannel } = require('worker_threads'); const bc = new BroadcastChannel('ch'); bc.onmessage = (e) => { console.log('main got', e.data); bc.close() }; new Worker(\"const { BroadcastChannel } = require('worker_threads'); const bc = new BroadcastChannel('ch'); bc.postMessage('hello'); bc.close()\", { eval: true })"],
+    stdout: "main got hello\n",
+  },
+
+  // ---- v8.serialize (src/impl-serdes.js): V8's wire format, byte for byte ----
+  {
+    name: "v8-serialize",
+    args: ["-e", "const v8 = require('v8'); const e = new RangeError('r'); e.stack = 'S'; const o = { a: 1, b: 'x', 5: 'five', c: [1, , 3], dense: [true, null, undefined], d: new Date(0), e: /a/gi, f: new Map([[1, { y: 2 }]]), g: new Set(['s']), h: new Uint8Array([1, 2]), buf: Buffer.from('hi'), i: 2n ** 70n, neg: -5n, j: -0, k: 1.5, big: 2 ** 40, l: 'ü€', m: e, n: new Float64Array([0.5]), str: Object('w'), ab: new Uint8Array([9]).buffer }; o.self = o; const b = v8.serialize(o); console.log(b.toString('hex')); const r = v8.deserialize(b); console.log(r.self === r, r.c.length, 1 in r.c, r.d.getTime(), String(r.e), r.f.get(1).y, [...r.g], [...r.h], r.buf.toString(), r.i === 2n ** 70n, r.neg, Object.is(r.j, -0), r.l, r.m instanceof RangeError, r.m.message, r.m.stack, r.n[0], typeof r.str, new Uint8Array(r.ab)[0], r[5])"],
+    stdout: "ff0f6f490a220466697665220161490222016222017822016361034900490249044906400203220564656e7365410354305f24000322016444000000000000000022016552220161032201663b49026f22017949047b013a02220167272201732c012201685c0102010222036275665c0a0268692201695a200000000000000000400000000000000022036e65675a11050000000000000022016a4e000000000000008022016b4e000000000000f83f22036269674e000000000000704222016c006304fc00ac2022016d72526d220172732201532e22016e5c0808000000000000e03f22037374727322017722026162420109220473656c665e007b16\ntrue 3 false 0 /a/gi 2 [ 's' ] [ 1, 2 ] hi true -5n true ü€ true r S 0.5 object 9 five\n",
+  },
+
   // ---- exit codes ----
   { name: "exit-code", args: ["-e", "process.exit(3)"], code: 3 },
   { name: "exit-code-property", args: ["-e", "process.exitCode = 4; setTimeout(() => console.log('later'), 10)"], stdout: "later\n", code: 4 },

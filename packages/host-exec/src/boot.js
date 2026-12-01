@@ -3,7 +3,9 @@
 // The realm's Function, taken before webpod_esm wraps the global one for user code.
 const BuiltinFunction = Function;
 
-export function bootNode({ sources, functions, makeBindings, processInfo, env = {}, mainId = "internal/main/run_main_module", trace = () => {} }) {
+// thread: a worker_threads thread (impl-worker.js): node's switches for a thread that does not own the process state,
+// and internal/main/worker_thread, which runs what the parent's LOAD_SCRIPT message says.
+export function bootNode({ sources, functions, makeBindings, processInfo, env = {}, mainId = "internal/main/run_main_module", thread = false, trace = () => {} }) {
   const params = (id) =>
     id === "internal/bootstrap/realm" ? ["process", "getLinkedBinding", "getInternalBinding", "primordials"]
     : id.startsWith("internal/per_context/") ? ["exports", "primordials", "privateSymbols", "perIsolateSymbols"]
@@ -49,8 +51,8 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
   run("internal/bootstrap/node");
   run("internal/bootstrap/web/exposed-wildcard");
   run("internal/bootstrap/web/exposed-window-or-worker");
-  run("internal/bootstrap/switches/is_main_thread");
-  run("internal/bootstrap/switches/does_own_process_state");
+  run(thread ? "internal/bootstrap/switches/is_not_main_thread" : "internal/bootstrap/switches/is_main_thread");
+  run(thread ? "internal/bootstrap/switches/does_not_own_process_state" : "internal/bootstrap/switches/does_own_process_state");
   ctx.fatal = (err, fromPromise) => fatal(ctx, err, fromPromise);
   // node's SelectLoadMode: -e/-p run internal/main/eval_string, else the main module.
   const start = () => {
@@ -59,7 +61,7 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
     ctx.host.execArgv = cli.execArgv;
     ctx.host.cli = { ...(ctx.host.cli ?? {}), ...cli.options };
     routeEsmLoader(ctx);
-    ctx.loop.callback(() => run(cli.main ?? mainId));
+    ctx.loop.callback(() => run(thread ? "internal/main/worker_thread" : cli.main ?? mainId));
   };
   return { ctx, start };
 }

@@ -8,6 +8,9 @@
 //   <- { type: "fallback", reason, rerun } | { type: "signals", signals } | { type: "tty", fd, raw } | { type: "stdin-want", bytes }
 //   <- spawn / spawnSync / reap / kill (child processes, always here)
 //   <- listen { address, port, uid } (blocks on ctl for { port, req } | { error }), unlisten { req }
+//   <- thread { tid, name, env, execArgv, cwd, envPort, port, threadIds, bcPrefix, shareEnv? } / thread-end { tid }
+//      (worker_threads, src/impl-worker.js); a thread is booted with boot's thread { tid, name } and started with
+//      start's thread { envPort, threadIds, bcPrefix, shareEnv? }, its out and exit on start's port (the parent's)
 // A signal without a handler is the controller's terminate(). Sockets go to the net Worker over net
 // (src/net-client.js), listening through the controller; fs.watch takes each mount's event stream (mounts[i].events).
 "use strict";
@@ -39,6 +42,46 @@ self.onmessage = ({ data: m }) => {
 };
 // The started process's handler of the controller's signal / resize / out-closed.
 let control = null;
+
+/** SHARE_ENV's store: [i32 lock][i32 version][u32 length][the environment as JSON]. */
+const ENV_BYTES = 1 << 20;
+function sharedEnv(sab, initial) {
+  const hdr = new Int32Array(sab, 0, 3), bytes = new Uint8Array(sab, 12);
+  let version = -1, cache = {};
+  const lock = () => { while (Atomics.compareExchange(hdr, 0, 0, 1) !== 0) Atomics.wait(hdr, 0, 1, 5); };
+  const unlock = () => { Atomics.store(hdr, 0, 0); Atomics.notify(hdr, 0); };
+  const parse = () => (hdr[2] ? JSON.parse(td.decode(bytes.slice(0, hdr[2]))) : {});
+  const read = () => {
+    if (Atomics.load(hdr, 1) === version) return cache;
+    lock();
+    try { version = Atomics.load(hdr, 1); cache = parse(); } finally { unlock(); }
+    return cache;
+  };
+  const write = (f) => {
+    lock();
+    try {
+      const env = parse();
+      f(env);
+      const enc = te.encode(JSON.stringify(env));
+      if (enc.length > bytes.length) throw new RangeError("the shared environment is over " + bytes.length + " bytes");
+      bytes.set(enc);
+      hdr[2] = enc.length;
+      Atomics.add(hdr, 1, 1);
+      version = -1;
+    } finally { unlock(); }
+  };
+  if (initial) write((env) => Object.assign(env, initial));
+  const str = (k) => typeof k === "string";
+  return new Proxy({}, {
+    get: (_, k) => (str(k) ? read()[k] : undefined),
+    set: (_, k, v) => { if (str(k)) write((env) => { env[k] = String(v); }); return true; },
+    defineProperty: (_, k, d) => { if (str(k)) write((env) => { env[k] = String(d.value); }); return true; },
+    deleteProperty: (_, k) => { if (str(k)) write((env) => { delete env[k]; }); return true; },
+    has: (_, k) => str(k) && Object.hasOwn(read(), k),
+    ownKeys: () => Object.keys(read()),
+    getOwnPropertyDescriptor: (_, k) => (str(k) && Object.hasOwn(read(), k) ? { value: read()[k], writable: true, enumerable: true, configurable: true } : undefined),
+  });
+}
 
 async function boot(m) {
   if (m.protocol !== PROTOCOL) throw new Error("host-exec worker speaks protocol " + PROTOCOL + ", got " + m.protocol);
@@ -263,6 +306,26 @@ async function boot(m) {
   };
   host.importModule = (url, source) => hostImport(blobOf(url, source));
 
+  // ---- worker_threads (src/impl-worker.js): a thread is another host Worker the owner starts, with the process's
+  // pid; the process's threads take their ids from one counter (threadIds) and share a BroadcastChannel prefix. ----
+  host.thread = m.thread ? { tid: m.thread.tid, name: m.thread.name ?? "WorkerThread" } : null;
+  host.RealmChannel = HostMessageChannel;
+  host.newThreadId = () => Atomics.add(new Int32Array(host.threadIds), 0, 1) + 1;
+  host.startThread = (t) => {
+    host.effects = true;
+    drainAll();
+    hostPost({ type: "thread", tid: t.tid, name: t.name, env: t.env, execArgv: t.execArgv, cwd: host.cwd, envPort: t.envPort, port: t.port,
+      threadIds: host.threadIds, bcPrefix: host.bcPrefix, ...(t.shareEnv ? { shareEnv: host.shareEnv } : {}) }, [t.envPort, t.port]);
+  };
+  host.endThread = (tid) => hostPost({ type: "thread-end", tid });
+  // SHARE_ENV: the environment moves to a SharedArrayBuffer store the threads get too.
+  host.shareEnvironment = () => {
+    if (host.shareEnv) return;
+    host.shareEnv = new SharedArrayBuffer(12 + ENV_BYTES);
+    host.env = sharedEnv(host.shareEnv, { ...booted.ctx.process.env });
+    booted.ctx.process.env = host.env;
+  };
+
   // ---- child processes (design §8): src/spawn-route.js picks node (another host node Worker) or the guest; the
   // controller starts them. A child talks to its owner over a MessagePort; spawnSync blocks on ctl. ----
   const pids = m.pids ? new Int32Array(m.pids) : null;
@@ -408,7 +471,7 @@ async function boot(m) {
     return e;
   };
   const booted = HostNode.bootNode({
-    sources: await libSources, processInfo: NodeRef.process, env: host.env,
+    sources: await libSources, processInfo: NodeRef.process, env: host.env, thread: !!host.thread,
     makeBindings: (ctx) => { ctx.host = host; ctx.trace = (k, w) => host.trace(k, w); ctx.unsupported = unsupported; return HostNode.makeBindingsFactory(NodeRef, HostNode.impls)(ctx); },
   });
   return (s) => {
@@ -424,6 +487,15 @@ async function boot(m) {
         booted.ctx.deliverSignal?.(28); // SIGWINCH
       }
     };
+    if (host.thread) {
+      host.thread.envPort = s.thread?.envPort ?? null;
+      host.threadIds = s.thread?.threadIds ?? new SharedArrayBuffer(4);
+      host.bcPrefix = s.thread?.bcPrefix ?? "webpod-bc:" + crypto.randomUUID() + ":";
+      if (s.thread?.shareEnv) { host.shareEnv = s.thread.shareEnv; host.env = sharedEnv(host.shareEnv); }
+    } else {
+      host.threadIds = new SharedArrayBuffer(4);
+      host.bcPrefix = "webpod-bc:" + crypto.randomUUID() + ":";
+    }
     if (s.uid !== undefined) host.uid = s.uid;
     if (s.gid !== undefined) host.gid = s.gid;
     if (s.umask !== undefined) host.umask = s.umask;
