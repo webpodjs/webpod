@@ -63,6 +63,9 @@ function fetchPackage() {
   (async () => {
     const dir = path.join(cache, pkg + "@" + version);
     if (fs.existsSync(path.join(dir, "package.json"))) return;
+    // The cache is in the user's project: keep it out of git (.webpod/cache/.gitignore, once).
+    fs.mkdirSync(cache, { recursive: true });
+    try { fs.writeFileSync(path.join(path.dirname(cache), ".gitignore"), "*\n", { flag: "wx" }); } catch {}
     const meta = JSON.parse(await get(registry.replace(/\/$/, "") + "/" + pkg.replace("/", "%2f") + "/" + version));
     const { tarball, integrity } = meta.dist ?? {};
     if (!tarball || !/^sha512-/.test(integrity ?? "")) throw new Error(pkg + "@" + version + ": no tarball or sha512 integrity in the registry metadata");
