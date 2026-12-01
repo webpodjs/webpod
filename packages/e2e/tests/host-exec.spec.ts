@@ -5,7 +5,7 @@ import { test, expect } from './fixtures';
 // cases (packages/host-exec/test/cases.js) through pod.spawn, the pool, cold starts, maxProcesses, routing.
 // Needs packages/host-exec/dist (npm run build -w @webpodjs/host-exec; skipped without it) and the SDK's dist.
 const built = existsSync(new URL('../../host-exec/dist/worker.js', import.meta.url));
-type Case = { name: string; code?: number; stdout?: string; stderr?: RegExp; shim?: unknown; fallback?: unknown };
+type Case = { name: string; code?: number; stdout?: string; stderr?: RegExp; shim?: unknown; fallback?: unknown; notIn?: string[] };
 type Result = { name: string; code: number | null; signal: string | null; stdout: string; stderr: string; runner: string; ms: number };
 
 test('hostExec runs node on the host through the SDK', async ({ page, browserName }) => {
@@ -18,8 +18,9 @@ test('hostExec runs node on the host through the SDK', async ({ page, browserNam
   expect(r.status).toEqual({ node: 'on', runners: ['node'] });
   const { cases } = (await import('../../host-exec/test/cases.js')) as { cases: Case[] };
   const failures: string[] = [];
-  // As the fixture: the guest shim's cases and the runtime fallbacks are the Worker's own (host-exec's run.mjs).
-  for (const c of cases.filter((x) => !x.shim && !x.fallback)) {
+  // As the fixture: the guest shim's cases and the runtime fallbacks are the Worker's own (host-exec's run.mjs);
+  // a case's notIn are browsers it does not hold in (run.mjs skips them too).
+  for (const c of cases.filter((x) => !x.shim && !x.fallback && !(x.notIn ?? []).includes(browserName))) {
     const x = (r.results as Result[]).find((y) => y.name === c.name);
     if (!x) {
       failures.push(`${c.name}: no result`);
