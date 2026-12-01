@@ -15,14 +15,15 @@
 /** blob: URL or file name -> { name, column } (the name a frame shows, the columns its first line is shifted by). */
 export const stackSources = new Map();
 
-// The realm's, before node's bootstrap replaces the globals.
+// The realm's, before node's bootstrap (or a package) replaces the globals.
+const realmEval = eval;
 const realmImportScripts = typeof importScripts === "function" ? importScripts : null;
 const RealmBlob = typeof Blob === "function" ? Blob : null;
 const realmObjectURL = typeof URL === "function" && URL.createObjectURL ? [URL.createObjectURL.bind(URL), URL.revokeObjectURL.bind(URL)] : null;
 // JavaScriptCore gives code made by eval or Function no location in error stacks (it ignores //# sourceURL); a
 // script's frames have its URL. There, the project's own modules (not under node_modules) are loaded as blob: scripts,
 // which costs about 0.6 ms more per module: all of an npm install's would add 0.5 s in Playwright's WebKit.
-let scriptsForStacks = !!(realmImportScripts && RealmBlob && realmObjectURL) && !String((0, eval)("new Error().stack\n//# sourceURL=webpod:probe")).includes("webpod:probe");
+let scriptsForStacks = !!(realmImportScripts && RealmBlob && realmObjectURL) && !String(realmEval("new Error().stack\n//# sourceURL=webpod:probe")).includes("webpod:probe");
 
 /**
  * The value of the expression `expr` evaluated in the global scope as code named `name` (its frames' file), whose
@@ -47,7 +48,7 @@ export function evaluateAs(expr, name, column = 0) {
     }
   }
   if (column) stackSources.set(name, { name, column });
-  return (0, eval)(expr + "\n//# sourceURL=" + name);
+  return realmEval(expr + "\n//# sourceURL=" + name);
 }
 
 const ERRORS = ["Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "EvalError", "URIError", "AggregateError"];
@@ -268,11 +269,15 @@ export function installStackTraces(callback) {
   });
 
   if (accessor) {
+    // Only an error has a stack, as in V8: not Error.prototype (SpiderMonkey's getter says "") nor another object
+    // inheriting it.
+    const isError = NativeError.isError ?? ((v) => Object.prototype.toString.call(v) === "[object Error]" && !ERRORS.some((n) => globalThis[n]?.prototype === v));
     Object.defineProperty(NativeError.prototype, "stack", {
       enumerable: false, configurable: true,
       get() {
         let raw;
         try { raw = rawStack(this); } catch { return undefined; }
+        if (!isError(this)) return undefined;
         if (typeof raw !== "string") return raw;
         return settle(this, stackOf(this, parseStack(raw).slice(0, limit())));
       },
