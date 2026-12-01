@@ -61,6 +61,20 @@ export const cases = [
     stdout: "main got hello\n",
   },
 
+  {
+    // esbuild-wasm's transformSync, node's hooks thread: block on a SharedArrayBuffer, then take the answer at once.
+    name: "thread-receive-sync",
+    args: ["-e", "const { Worker, MessageChannel, receiveMessageOnPort } = require('worker_threads'); const { port1, port2 } = new MessageChannel(); const lock = new Int32Array(new SharedArrayBuffer(4)); const w = new Worker(\"const { parentPort, workerData: { port, lock } } = require('worker_threads'); parentPort.on('message', (n) => { port.postMessage({ n: n * 2, big: 'x'.repeat(100000), bytes: new Uint8Array([n, 7]), at: new Date(n) }); Atomics.store(lock, 0, 1); Atomics.notify(lock, 0) })\", { eval: true, workerData: { port: port2, lock }, transferList: [port2] }); const got = []; for (let i = 1; i <= 3; i++) { Atomics.store(lock, 0, 0); w.postMessage(i); Atomics.wait(lock, 0, 0); const m = receiveMessageOnPort(port1).message; got.push([m.n, m.big.length, [...m.bytes].join('+'), m.bytes.constructor.name, m.at.getTime()].join(' ')) } console.log(got.join('\\n'), receiveMessageOnPort(port1)); w.terminate()"],
+    stdout: "2 100000 1+7 Uint8Array 1\n4 100000 2+7 Uint8Array 2\n6 100000 3+7 Uint8Array 3 undefined\n",
+  },
+  {
+    name: "thread-order",
+    notIn: ["firefox"],
+    why: "Firefox does not deliver a SharedArrayBuffer over a MessagePort between Workers (messageerror)",
+    args: ["-e", "const { Worker } = require('worker_threads'); const w = new Worker(\"const { parentPort } = require('worker_threads'); parentPort.postMessage(1); parentPort.postMessage(new SharedArrayBuffer(2)); const b = new ArrayBuffer(3); parentPort.postMessage(b, [b]); parentPort.postMessage('four'); parentPort.close()\", { eval: true }); const got = []; w.on('message', (m) => got.push(m?.constructor?.name ?? typeof m)); w.on('exit', () => console.log(got.join(' ')))"],
+    stdout: "Number SharedArrayBuffer ArrayBuffer String\n",
+  },
+
   // ---- v8.serialize (src/impl-serdes.js): V8's wire format, byte for byte ----
   {
     name: "v8-serialize",

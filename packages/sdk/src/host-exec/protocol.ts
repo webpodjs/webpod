@@ -83,7 +83,7 @@ export interface StartMessage {
   /** Each read of an empty stdin pipe reports stdin-want (stdin is handed over as it is read). */
   stdinDemand?: boolean;
   /** A thread: its environment port (node's internal port to the parent), the process's thread ids and prefix. */
-  thread?: { envPort: MessagePort; threadIds: SharedArrayBuffer; bcPrefix: string; shareEnv?: SharedArrayBuffer };
+  thread?: { envPort: MessagePort; envBoxes: ThreadBoxes; initial: unknown[]; threadIds: SharedArrayBuffer; bcPrefix: string; shareEnv?: SharedArrayBuffer };
 }
 
 /** After start (the guest shim's processes): a signal for its handlers, the terminal's size, a stream without reader. */
@@ -107,6 +107,13 @@ export interface ChildSpec {
   reason?: string;
 }
 
+/** A cross-thread port's two mailboxes, as its thread's end sees them. */
+export interface ThreadBoxes {
+  id: string;
+  inbox: SharedArrayBuffer;
+  outbox: SharedArrayBuffer;
+}
+
 /**
  * A worker_threads thread a process starts (host-exec's src/impl-worker.js): another Worker with the process's pid.
  * envPort and port (to the parent: its out and exit) go to the thread's start.
@@ -119,6 +126,11 @@ export interface ThreadSpec {
   execArgv: string[];
   cwd: string;
   envPort: MessagePort;
+  /** The environment port's mailboxes (receiveMessageOnPort while the thread cannot take realm messages). */
+  envBoxes: ThreadBoxes;
+  /** What the parent sent on envPort before the start (node's LOAD_SCRIPT), and their transferables: the thread's first. */
+  initial: unknown[];
+  initialTransfer: Transferable[];
   port: MessagePort;
   threadIds: SharedArrayBuffer;
   bcPrefix: string;

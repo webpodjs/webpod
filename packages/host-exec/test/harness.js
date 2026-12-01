@@ -102,8 +102,8 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
     const thread = spec.thread ? { thread: { tid: spec.thread.tid, name: spec.thread.name } } : {};
     w.postMessage({ type: "boot", protocol: 1, mounts: [mount], ctl, pids, ...thread, ...(spec.ppid !== 1 ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), wasmModules: { ...wasmModules }, ...(options ? { options } : {}) }, [mount.events, ...(net ? [net] : [])]);
     const t = spec.thread;
-    const startThread = t ? { thread: { envPort: t.envPort, threadIds: t.threadIds, bcPrefix: t.bcPrefix, ...(t.shareEnv ? { shareEnv: t.shareEnv } : {}) } } : {};
-    w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, ...spec.shim, ...startThread }, [...(port ? [port] : []), ...(t ? [t.envPort] : [])]);
+    const startThread = t ? { thread: { envPort: t.envPort, envBoxes: t.envBoxes, initial: t.initial, threadIds: t.threadIds, bcPrefix: t.bcPrefix, ...(t.shareEnv ? { shareEnv: t.shareEnv } : {}) } } : {};
+    w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, ...spec.shim, ...startThread }, [...(port ? [port] : []), ...(t ? [t.envPort, ...(t.initialTransfer ?? [])] : [])]);
     return w;
   };
   // listen: only the net Worker here (no guest, no agent); the answer goes into the process's ctl.

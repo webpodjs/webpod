@@ -8,9 +8,10 @@
 //   <- { type: "fallback", reason, rerun } | { type: "signals", signals } | { type: "tty", fd, raw } | { type: "stdin-want", bytes }
 //   <- spawn / spawnSync / reap / kill (child processes, always here)
 //   <- listen { address, port, uid } (blocks on ctl for { port, req } | { error }), unlisten { req }
-//   <- thread { tid, name, env, execArgv, cwd, envPort, port, threadIds, bcPrefix, shareEnv? } / thread-end { tid }
+//   <- thread { tid, name, env, execArgv, cwd, envPort, envBoxes, initial, initialTransfer, port, threadIds, bcPrefix,
+//      shareEnv? } / thread-end { tid }
 //      (worker_threads, src/impl-worker.js); a thread is booted with boot's thread { tid, name } and started with
-//      start's thread { envPort, threadIds, bcPrefix, shareEnv? }, its out and exit on start's port (the parent's)
+//      start's thread { envPort, envBoxes, initial, threadIds, bcPrefix, shareEnv? }, its out and exit on start's port (the parent's)
 // A signal without a handler is the controller's terminate(). Sockets go to the net Worker over net
 // (src/net-client.js), listening through the controller; fs.watch takes each mount's event stream (mounts[i].events).
 "use strict";
@@ -314,8 +315,8 @@ async function boot(m) {
   host.startThread = (t) => {
     host.effects = true;
     drainAll();
-    hostPost({ type: "thread", tid: t.tid, name: t.name, env: t.env, execArgv: t.execArgv, cwd: host.cwd, envPort: t.envPort, port: t.port,
-      threadIds: host.threadIds, bcPrefix: host.bcPrefix, ...(t.shareEnv ? { shareEnv: host.shareEnv } : {}) }, [t.envPort, t.port]);
+    hostPost({ type: "thread", tid: t.tid, name: t.name, env: t.env, execArgv: t.execArgv, cwd: host.cwd, envPort: t.envPort, envBoxes: t.envBoxes, initial: t.initial.messages,
+      initialTransfer: t.initial.transfer, port: t.port, threadIds: host.threadIds, bcPrefix: host.bcPrefix, ...(t.shareEnv ? { shareEnv: host.shareEnv } : {}) }, [t.envPort, t.port, ...t.initial.transfer]);
   };
   host.endThread = (tid) => hostPost({ type: "thread-end", tid });
   // SHARE_ENV: the environment moves to a SharedArrayBuffer store the threads get too.
@@ -438,7 +439,9 @@ async function boot(m) {
   host.exit = (code) => {
     drainAll(); // posted writes and clunks answered before the process is gone
     host.net?.bye(); // its sockets' last data reaches the net Worker before it closes them
-    sink({ type: "exit", code, signal: null });
+    // A thread's realm messages on its ports, which its parent waits for (impl-messaging.js).
+    const fences = host.thread ? host.fences?.() : undefined;
+    sink({ type: "exit", code, signal: null, ...(fences?.length ? { fences } : {}) });
   };
   // An uncaught HostUnsupported (boot.js fatal): the owner runs the program on regular node instead, from the start
   // when nothing visible happened yet (rerun), else it ends with 70.
@@ -489,6 +492,8 @@ async function boot(m) {
     };
     if (host.thread) {
       host.thread.envPort = s.thread?.envPort ?? null;
+      host.thread.envBoxes = s.thread?.envBoxes ?? null;
+      host.thread.initial = s.thread?.initial ?? [];
       host.threadIds = s.thread?.threadIds ?? new SharedArrayBuffer(4);
       host.bcPrefix = s.thread?.bcPrefix ?? "webpod-bc:" + crypto.randomUUID() + ":";
       if (s.thread?.shareEnv) { host.shareEnv = s.thread.shareEnv; host.env = sharedEnv(host.shareEnv); }

@@ -67,6 +67,11 @@ export interface HostExecOptions {
   pool?: number;
   /** Host processes alive at once; more wait for one to exit. Default 8, 4 on constrained devices. */
   maxProcesses?: number;
+  /**
+   * worker_threads threads of host processes alive at once (each a Worker of its own); a thread past it fails to start
+   * (its 'error' is ERR_WORKER_INIT_FAILED). Default twice maxProcesses.
+   */
+  maxThreads?: number;
   /** node's path in the image. Default /usr/local/bin/node. */
   execPath?: string;
   /** Commands the SDK runs as host node, with the script before the arguments. Default node, npm, npx. */
@@ -162,6 +167,8 @@ export interface HostWorker {
   identity?: HostIdentity;
   /** Its process's worker_threads threads it started, by threadId (Workers of their own). */
   threads?: Map<number, HostWorker>;
+  /** Called once when it is retired (a thread: its slot of maxThreads). */
+  onRetire?: () => void;
   dead: boolean;
 }
 
@@ -188,6 +195,7 @@ export class HostExecController implements HostExecSide {
   #status: HostExecStatus;
   #enabled: boolean;
   #live = 0;
+  #threads = 0;
   #clients = 0;
   #listenReqs = 0;
   #tree: Promise<SharedArrayBuffer | ArrayBuffer | undefined> | undefined;
@@ -440,6 +448,7 @@ export class HostExecController implements HostExecSide {
     w.listens?.clear();
     for (const t of w.threads?.values() ?? []) this.#retire(t);
     w.threads?.clear();
+    w.onRetire?.();
   }
 
   #fill(): void {
@@ -663,14 +672,20 @@ export class HostExecController implements HostExecSide {
    * sessions; it ends with the process (#retire). Threads do not count against maxProcesses.
    */
   async #thread(parent: HostWorker, m: Extract<WorkerToPage, { type: "thread" }>): Promise<void> {
+    // As node reports a thread that could not start: 'error' (ERR_WORKER_INIT_FAILED), then 'exit' 1.
+    const refuse = (reason: string) => m.port.postMessage({ type: "exit", code: 1, error: "ERR_WORKER_INIT_FAILED", reason });
+    const max = this.#o.maxThreads ?? 2 * this.#max;
+    if (this.#threads >= max) return refuse(`host mode runs at most ${max} worker threads at once (hostExec.maxThreads)`);
+    this.#threads++;
     let w: HostWorker;
     try {
       w = await this.#boot(parent.identity, { tid: m.tid, name: m.name });
     } catch (e) {
-      m.port.postMessage({ type: "out", fd: 2, data: te.encode(`webpod: cannot start a thread: ${(e as Error).message}\n`) });
-      m.port.postMessage({ type: "exit", code: 1 });
+      this.#threads--;
+      refuse(`the thread's Worker did not start: ${(e as Error).message}`);
       throw e;
     }
+    w.onRetire = () => this.#threads--;
     if (parent.dead) return this.#retire(w);
     (parent.threads ??= new Map()).set(m.tid, w);
     w.pid = parent.pid;
@@ -683,10 +698,10 @@ export class HostExecController implements HostExecSide {
       }
     };
     const o = this.#o;
-    const thread = { envPort: m.envPort, threadIds: m.threadIds, bcPrefix: m.bcPrefix, ...(m.shareEnv ? { shareEnv: m.shareEnv } : {}) };
+    const thread = { envPort: m.envPort, envBoxes: m.envBoxes, initial: m.initial ?? [], threadIds: m.threadIds, bcPrefix: m.bcPrefix, ...(m.shareEnv ? { shareEnv: m.shareEnv } : {}) };
     w.w.postMessage(
       { type: "start", argv: [this.#execPath, ...m.execArgv], env: m.env ?? {}, cwd: m.cwd, pid: parent.pid ?? 0, ppid: parent.ppid ?? 1, uid: parent.identity?.uid ?? o.uid ?? 0, gid: parent.identity?.gid ?? o.gid ?? 0, stdin: null, port: m.port, thread },
-      [m.port, m.envPort],
+      [m.port, m.envPort, ...(m.initialTransfer ?? [])],
     );
   }
 

@@ -93,15 +93,19 @@ async function run(m) {
     } else if (op === "unlisten") parentPort.postMessage({ type: "unlisten", req: x[0] });
     else if (op === "sleep") await new Promise((r) => setTimeout(r, x[0]));
     else if (op === "thread") {
-      // [op, message, end?]: starts thread 1, sends message on its environment port, prints the answer and its exit.
+      // [op, message, end?]: starts thread 1, sends message on its environment port, prints the answer and its exit
+      // (or the controller's refusal on the thread's port: maxThreads).
       const env = new MessageChannel(), ctl = new MessageChannel();
       parentPort.postMessage({ type: "thread", tid: 1, name: "T", env: { A: "1" }, execArgv: ["--x"], cwd: m.cwd, envPort: env.port2, port: ctl.port2, threadIds: new SharedArrayBuffer(4), bcPrefix: "p:" }, [env.port2, ctl.port2]);
       env.port1.postMessage(x[0]);
-      const answer = await new Promise((r) => env.port1.once("message", r));
+      const ctlMsgs = [];
+      let wake = null;
+      ctl.port1.on("message", (e) => { ctlMsgs.push(e); wake?.(); });
+      const nextCtl = () => (ctlMsgs.length ? Promise.resolve(ctlMsgs.shift()) : new Promise((r) => (wake = () => { wake = null; r(ctlMsgs.shift()); })));
+      const answer = await Promise.race([new Promise((r) => env.port1.once("message", r)), nextCtl().then((e) => ({ refused: e }))]);
       out(1, JSON.stringify(answer) + "\n");
-      if (x[0] !== "hang") {
-        const st = await new Promise((r) => ctl.port1.once("message", r));
-        out(1, JSON.stringify(st) + "\n");
+      if (!answer.refused && x[0] !== "hang") {
+        out(1, JSON.stringify(await nextCtl()) + "\n");
         if (x[1] !== false) parentPort.postMessage({ type: "thread-end", tid: 1 });
       }
       env.port1.close();

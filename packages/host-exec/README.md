@@ -178,17 +178,26 @@ the pre-warmed Workers are main threads). `isMainThread`, `threadId` (one counte
 `parentPort`, `eval`, ES module workers, `terminate()` (exit code 1), `process.exit()` in a thread, uncaught errors
 (node's `error_serdes`, on `internalBinding('serdes')`), stdio (node's worker stdio), `SHARE_ENV` (one environment in
 a SharedArrayBuffer store), and the thread's fs, sockets and child processes as the main thread's.
-`internalBinding('messaging')`: a port whose peer is in another thread wraps a MessagePort of the realm, so messages
-are the realm's structured clones: SharedArrayBuffers are shared (`Atomics.wait` / `notify` across threads), transferred
-ArrayBuffers move; ports transferred to another thread go along. `BroadcastChannel` is the realm's, under a prefix per
-process (no other pod or tab shares it).
+`internalBinding('messaging')`: a port whose peer is in another thread wraps a MessagePort of the realm and two
+mailboxes (SharedArrayBuffers, one each way, growing up to 16 MiB). What `v8.serialize` can write (no transfer list,
+no ports, no SharedArrayBuffer) goes into the peer's mailbox with a doorbell on the realm port, the rest as the
+realm's structured clone (SharedArrayBuffers shared, `Atomics.wait` / `notify` across threads; transferred
+ArrayBuffers move; ports go along); sequence numbers keep both in order. So `receiveMessageOnPort` returns what is in
+the mailbox even while the realm can deliver nothing: a thread blocked in `Atomics.wait` that then reads the answer
+synchronously (esbuild-wasm's `transformSync`, node's `module.register()` hooks thread, piscina / tinypool with
+`useAtomics`). What the parent sends on a new thread's environment port before its start (node's `LOAD_SCRIPT`, with
+the thread's public port) goes with the start, so a thread starts even when its parent blocks right away. A
+thread's exit waits (2 s at most) for the realm messages it sent before it on other ports. `BroadcastChannel` is the
+realm's, under a prefix per process (no other pod or tab shares it).
 
-- `receiveMessageOnPort` only returns what reached the thread already: a thread blocked in `Atomics.wait` gets no
-  message of the realm, so the pattern "wait on a SharedArrayBuffer, then receiveMessageOnPort" (esbuild-wasm's
-  `transformSync`, node's `module.register()` hooks, piscina / tinypool with `useAtomics`) does not work yet.
+- What goes on the realm port (a transfer list, a SharedArrayBuffer, a message over 16 MiB) is not there for
+  `receiveMessageOnPort` while the thread is blocked; the mailbox's later messages wait for it (order).
+- Firefox (not a first-phase browser) does not deliver a SharedArrayBuffer over a MessagePort between Workers
+  (`messageerror`): only `workerData` and the start's messages carry one there.
 - `resourceLimits` are ignored (`getResourceLimits()` is zeros), `worker.getHeapSnapshot()` is unsupported, and
   `loopIdleTime` / `performance.eventLoopUtilization` of a thread are 0.
-- Threads do not count against the controller's `maxProcesses`.
+- Threads do not count against the controller's `maxProcesses`; `hostExec.maxThreads` (default twice that) bounds
+  them: a thread past it fails to start (`'error'` ERR_WORKER_INIT_FAILED, then `'exit'` 1).
 
 ## Known differences from node
 

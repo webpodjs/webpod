@@ -44,6 +44,9 @@ function check(c, r) {
 
 function report(label, list, results) {
   let failed = 0;
+  // notIn: browsers a case cannot pass in (what the browser does not do), said and skipped.
+  for (const c of list.filter((x) => x.notIn?.includes(label))) console.log("skip " + label + " " + c.name + " (" + c.why + ")");
+  list = list.filter((x) => !x.notIn?.includes(label));
   for (const c of list) {
     const r = results.find((x) => x.name === c.name);
     const errs = r ? check(c, r) : ["no result"];
