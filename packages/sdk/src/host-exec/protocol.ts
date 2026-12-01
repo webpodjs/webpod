@@ -38,6 +38,10 @@ export interface BootMessage {
   pids: SharedArrayBuffer;
   /** Read-only tree mounted at "/" (npm-tree.bin format). */
   tree?: SharedArrayBuffer | ArrayBuffer;
+  /** node-lib.json's UTF-8 bytes, one copy for every Worker (else the Worker fetches it). */
+  sources?: SharedArrayBuffer;
+  /** The process's sockets: a port the net Worker serves (`host-socket`). */
+  net?: MessagePort;
   options?: { msize?: number; pipeline?: boolean; clientSpinUs?: number; batchTurns?: number; debug?: boolean };
 }
 

@@ -118,6 +118,20 @@ test("node runs on the host: output, exit code, env, cwd, pid, a session per pro
   await pod.dispose();
 });
 
+test("each host process gets a host socket port of the net Worker, closed when it goes", async () => {
+  const be = backend();
+  const net = { opened: [], closed: [] };
+  be.hostNet = { open: (id, port) => (net.opened.push(id), port.close()), close: (id) => net.closed.push(id) };
+  await be.fs.mkdir("/workspace", { recursive: true });
+  const workers = hostWorkers();
+  const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "mock", createWorker: workers.create, preflight: ok, pool: 0 } });
+  assert.equal(JSON.parse((await pod.exec("node", js(["info"]))).stdout).net, true);
+  assert.deepEqual(net.opened, ["h1"]);
+  await until(() => net.closed.length === 1);
+  assert.deepEqual(net.closed, ["h1"]);
+  await pod.dispose();
+});
+
 test("npm and npx run node with their cli", async () => {
   const { pod } = await boot();
   assert.equal((await pod.exec("npm", ["install", "--no-audit"])).stdout, "npm install --no-audit\n");

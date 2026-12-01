@@ -20,7 +20,7 @@ export { exportTar, importTar } from "./fs/tar.js";
 export type { TarImportResult } from "./fs/tar.js";
 export type { WorkspaceFs, WorkspaceFsOptions } from "./fs/workspace.js";
 export { createEngineBackend } from "./host/backend.js";
-export type { HostExecFallback, HostExecOptions, HostExecStatus, HostRunner, HostSessions, HostWorkerLike, PodHostExec } from "./host-exec/controller.js";
+export type { HostExecFallback, HostExecOptions, HostNet, HostExecStatus, HostRunner, HostSessions, HostWorkerLike, PodHostExec } from "./host-exec/controller.js";
 export type { HostSession, HostSessionRef } from "./host-exec/protocol.js";
 export type { EngineBackend, EngineOptions, PodSnapshots } from "./host/backend.js";
 export { PodHost, PreparedEngine } from "./host/controller.js";

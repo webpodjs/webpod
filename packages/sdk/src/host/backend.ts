@@ -19,6 +19,8 @@ export interface EngineOptions {
   net?: NetAttachment & Partial<NetPortSink> & {
     configure?(network: NetworkOptions, caKey?: string | null): void;
     caCertificate?(): Promise<string>;
+    openHostSocket?(id: string, port: MessagePort): void;
+    closeHostSocket?(id: string): void;
   };
   /** Guest networking options, applied to `net` before it attaches (`Pod.boot({ network })`). */
   network?: NetworkOptions;
@@ -530,6 +532,10 @@ async function bootEngine(
     fs: ready.fs,
     spawn: (req) => ready.spawn(req),
     hostSessions: fs?.workspaceMount ? { workspace: fs.workspaceMount, open: (client, identity) => fs.openHostSession(client, identity) } : null,
+    hostNet:
+      options.net?.openHostSocket && options.net.closeHostSocket
+        ? { open: (id, port) => options.net!.openHostSocket!(id, port), close: (id) => options.net!.closeHostSocket!(id) }
+        : null,
     installCa: (pem) => ready.installCa(pem),
     notifyChanges: (changes) => ready.notifyChanges(changes),
     sync: () => ready.sync(),

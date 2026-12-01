@@ -22,6 +22,13 @@ export interface HostSessions {
   open(client: string, identity: { uid: number; gid: number }): Promise<HostSession>;
 }
 
+/** Host processes' sockets, on the net Worker (same routes and deny rules as the guest's). */
+export interface HostNet {
+  /** `port` carries one process's sockets (lookup, connect, tls, data, ...) until `close(id)`. */
+  open(id: string, port: MessagePort): void;
+  close(id: string): void;
+}
+
 /** `Pod.boot({ hostExec })`: run node on the host instead of the guest (experimental, off by default). */
 export interface HostExecOptions {
   /** Host node for `pod.spawn("node" | "npm" | "npx", ...)`. Default false. */
@@ -109,6 +116,8 @@ interface HostWorker {
   readonly w: HostWorkerLike;
   readonly session: HostSession;
   readonly ctl: SharedArrayBuffer;
+  /** Its host socket on the net Worker, if any. */
+  netId?: string;
   /** Where its process's output and exit go (top level: the PodProcess; children report on their port). */
   report?: (m: WorkerToPage) => void;
   /** Fails its boot (while booting). */
@@ -181,7 +190,12 @@ export class HostExecController implements PodHostExec {
     if (on === this.#enabled) return;
     this.#enabled = on;
     if (on) this.#fill();
-    else for (const p of this.#warm.splice(0)) void p.then((w) => this.#retire(w), () => {});
+    else
+      for (const p of this.#warm.splice(0))
+        void p.then(
+          (w) => this.#retire(w),
+          () => {},
+        );
   }
 
   on(event: "fallback", listener: (event: HostExecFallback) => void): () => void {
@@ -306,6 +320,7 @@ export class HostExecController implements PodHostExec {
     this.#workers.delete(w);
     w.w.terminate();
     w.session.close();
+    if (w.netId) this.#backend.hostNet?.close(w.netId);
   }
 
   #fill(): void {
@@ -320,11 +335,7 @@ export class HostExecController implements PodHostExec {
   async #boot(): Promise<HostWorker> {
     const sessions = this.#sessions!;
     const client = `h${++this.#clients}`;
-    const [session, tree, sources] = await Promise.all([
-      sessions.open(client, { uid: this.#o.uid ?? 0, gid: this.#o.gid ?? 0 }),
-      this.#loadTree(),
-      this.#loadSources(),
-    ]);
+    const [session, tree, sources] = await Promise.all([sessions.open(client, { uid: this.#o.uid ?? 0, gid: this.#o.gid ?? 0 }), this.#loadTree(), this.#loadSources()]);
     if (this.#disposed) {
       session.close();
       throw new WebPodError("DISPOSED", "pod has been disposed");
@@ -356,16 +367,27 @@ export class HostExecController implements PodHostExec {
     w.onmessage = ({ data }) => this.#onWorker(rec, data as WorkerToPage);
     w.onerror = (e) => rec.report?.({ type: "error", message: e.message ?? "worker error" });
     const { memory, req, rep, gen } = session;
-    w.postMessage({
-      type: "boot",
-      protocol: PROTOCOL,
-      mounts: [{ prefix: sessions.workspace, session: { memory, req, rep, ...(gen !== undefined ? { gen } : {}) } }],
-      ctl: rec.ctl,
-      pids: this.#pids,
-      ...(tree ? { tree } : {}),
-      ...(sources ? { sources } : {}),
-      ...(this.#o.workerOptions ? { options: this.#o.workerOptions } : {}),
-    });
+    let net: MessagePort | undefined;
+    if (this.#backend.hostNet) {
+      const ch = new MessageChannel();
+      this.#backend.hostNet.open(client, ch.port1);
+      rec.netId = client;
+      net = ch.port2;
+    }
+    w.postMessage(
+      {
+        type: "boot",
+        protocol: PROTOCOL,
+        mounts: [{ prefix: sessions.workspace, session: { memory, req, rep, ...(gen !== undefined ? { gen } : {}) } }],
+        ctl: rec.ctl,
+        pids: this.#pids,
+        ...(tree ? { tree } : {}),
+        ...(sources ? { sources } : {}),
+        ...(net ? { net } : {}),
+        ...(this.#o.workerOptions ? { options: this.#o.workerOptions } : {}),
+      },
+      net ? [net] : [],
+    );
     try {
       await booted;
     } catch (e) {
@@ -458,7 +480,18 @@ export class HostExecController implements PodHostExec {
     this._register({ pid: spec.pid, ppid: spec.ppid, kill: end });
     if (this.#gone.delete(spec.pid) || parent?.dead) return end();
     w.w.postMessage(
-      { type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, uid: this.#o.uid ?? 0, gid: this.#o.gid ?? 0, stdin: spec.stdin ?? null, port },
+      {
+        type: "start",
+        argv: spec.argv,
+        env: spec.env,
+        cwd: spec.cwd,
+        pid: spec.pid,
+        ppid: spec.ppid,
+        uid: this.#o.uid ?? 0,
+        gid: this.#o.gid ?? 0,
+        stdin: spec.stdin ?? null,
+        port,
+      },
       [port],
     );
   }
@@ -486,27 +519,29 @@ export class HostExecController implements PodHostExec {
     this._register({ pid: spec.pid, ppid: spec.ppid, kill: (sig) => void p.kill(sig).catch(() => {}) });
     if (this.#gone.delete(spec.pid)) void p.kill("SIGKILL").catch(() => {});
     const pump = async (s: ReadableStream<Uint8Array>, fd: 1 | 2) => {
-      for (const reader = s.getReader(); ; ) {
+      for (const reader = s.getReader(); ;) {
         const { done, value } = await reader.read();
         if (done) return;
         port.postMessage({ type: "out", fd, data: value });
       }
     };
     const outs = Promise.all([pump(p.stdout, 1), pump(p.stderr, 2)]).catch(() => {});
-    void p.exit.then(
-      async (st) => {
-        await outs;
-        port.postMessage({ type: "exit", code: st.code, signal: st.signal });
-      },
-      // It never started: its output may never end.
-      (e) => {
-        port.postMessage({ type: "out", fd: 2, data: te.encode(`webpod: ${spec.file}: ${(e as Error).message}\n`) });
-        port.postMessage({ type: "exit", code: 127, signal: null });
-      },
-    ).finally(() => {
-      this._unregister(spec.pid);
-      port.close();
-    });
+    void p.exit
+      .then(
+        async (st) => {
+          await outs;
+          port.postMessage({ type: "exit", code: st.code, signal: st.signal });
+        },
+        // It never started: its output may never end.
+        (e) => {
+          port.postMessage({ type: "out", fd: 2, data: te.encode(`webpod: ${spec.file}: ${(e as Error).message}\n`) });
+          port.postMessage({ type: "exit", code: 127, signal: null });
+        },
+      )
+      .finally(() => {
+        this._unregister(spec.pid);
+        port.close();
+      });
   }
 
   /** A blocking child: this table owns it and writes the result into the parent's control SAB. */
@@ -554,7 +589,10 @@ export class HostExecController implements PodHostExec {
     } else if (!stdin) {
       stdin = createPipe(pow2(Math.max(1 << 16, (m.input?.length ?? 0) + 1)));
       const w = new PipeWriter(stdin);
-      void (m.input ? w.write(m.input) : Promise.resolve()).then(() => w.close(), () => w.close());
+      void (m.input ? w.write(m.input) : Promise.resolve()).then(
+        () => w.close(),
+        () => w.close(),
+      );
     }
     if (m.timeout && m.timeout > 0)
       timer = setTimeout(() => {
@@ -722,7 +760,7 @@ class HostProcess implements BackendProcess {
     this.#guestStdin = w;
     if (this.#stdinClosed) void w.close().catch(() => {});
     const pump = async (s: ReadableStream<Uint8Array>, i: 0 | 1) => {
-      for (const r = s.getReader(); ; ) {
+      for (const r = s.getReader(); ;) {
         const { done, value } = await r.read();
         if (done) return;
         this.#out[i]?.enqueue(value);

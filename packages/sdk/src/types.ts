@@ -143,6 +143,8 @@ export interface PodBackend {
   spawn(request: BackendSpawnRequest): BackendProcess;
   /** 9P sessions of the shared workspace for host processes (`Pod.boot({ hostExec })`). */
   readonly hostSessions?: import("./host-exec/controller.js").HostSessions | null;
+  /** Sockets of host processes through the guest's egress (the net Worker's host sockets). */
+  readonly hostNet?: import("./host-exec/controller.js").HostNet | null;
   dispose(): Promise<void>;
 }
 

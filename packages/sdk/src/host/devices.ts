@@ -138,6 +138,9 @@ export type NetWorkerAttachment = NetAttachment &
      * packages/net-worker/README.md), or null before it is attached. For soak tests and leaks.
      */
     stats(): Promise<Record<string, number> | null>;
+    /** A host process's sockets (hostExec): `port` speaks the host socket protocol until closed. */
+    openHostSocket(id: string, port: MessagePort): void;
+    closeHostSocket(id: string): void;
   };
 
 export interface NetWorkerOptions extends DeviceWorkerOptions {
@@ -290,6 +293,12 @@ export function netWorker(url: string, options: NetWorkerOptions = {}): NetWorke
     },
     openPort(port: MessagePort) {
       worker.post({ type: "inbound", port }, [port]);
+    },
+    openHostSocket(id, port) {
+      worker.post({ type: "host-socket", id, port }, [port]);
+    },
+    closeHostSocket(id) {
+      worker.post({ type: "host-socket-close", id });
     },
     detach() {
       stopped = true;
