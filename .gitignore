@@ -1,6 +1,9 @@
 /target
 node_modules/
 dist/
+# the vite plugin's execution and preview origins of a build
+dist-exec/
+dist-preview/
 *.tsbuildinfo
 .DS_Store
 # copied from packages/abi by packages/sdk/scripts/sync-abi.mjs

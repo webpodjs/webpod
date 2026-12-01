@@ -1,8 +1,12 @@
 html, body, #root { height: 100%; margin: 0; }
 body { font: 14px system-ui, sans-serif; background: #1e1e1e; color: #ddd; }
-.ide { display: grid; grid-template-columns: 220px 1fr 1fr; height: 100%; }
+.ide { display: grid; grid-template-columns: 220px 1fr 1fr; grid-template-rows: auto 1fr; height: 100%; }
+.mode { grid-column: 1 / -1; display: flex; gap: 12px; align-items: baseline; padding: 4px 8px; background: #2d2d30; border-bottom: 1px solid #333; font-size: 12px; white-space: nowrap; overflow: hidden; }
+.mode .status, .mode .fallback { color: #aaa; }
+.mode .fallback { color: #d7ba7d; overflow: hidden; text-overflow: ellipsis; }
+.mode a { margin-left: auto; color: #4fc1ff; }
 aside { border-right: 1px solid #333; padding: 6px; overflow: auto; }
-main { display: grid; grid-template-rows: 1fr 260px; min-width: 0; }
+main { display: grid; grid-template-rows: 1fr 260px; min-width: 0; min-height: 0; }
 .editor { display: flex; flex-direction: column; min-height: 0; }
 .editor textarea { flex: 1; background: #1e1e1e; color: #ddd; border: 0; padding: 8px; font: 13px ui-monospace, monospace; resize: none; outline: none; }
 .bar { padding: 4px 8px; background: #252526; border-bottom: 1px solid #333; font-size: 12px; white-space: nowrap; overflow: hidden; }
@@ -12,11 +16,13 @@ main { display: grid; grid-template-rows: 1fr 260px; min-width: 0; }
 .preview { display: flex; flex-direction: column; border-left: 1px solid #333; background: #fff; }
 .preview iframe { flex: 1; }
 .empty { padding: 1em; color: #888; }
+pre.empty { margin: 0; white-space: pre-wrap; font: 12px ui-monospace, monospace; overflow: auto; }
 
 /* Phones: one column (files, the editor and the terminal, then the preview) in a page that scrolls. */
 @media (max-width: 760px) {
   html, body, #root { height: auto; }
-  .ide { grid-template-columns: 1fr; height: auto; }
+  .ide { grid-template-columns: 1fr; grid-template-rows: auto; height: auto; }
+  .mode { flex-wrap: wrap; white-space: normal; }
   aside { border-right: 0; border-bottom: 1px solid #333; max-height: 18vh; }
   main { grid-template-rows: 42vh 32vh; }
   .preview { border-left: 0; border-top: 1px solid #333; height: 75vh; }
