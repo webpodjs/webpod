@@ -1,5 +1,16 @@
 // Binding implementations. Each entry: (ctx, base, ref) => properties overriding the traced stubs of src/bindings.js.
 const hostPerf = globalThis.performance, hostNow0 = hostPerf.now.bind(hostPerf), hostOrigin0 = hostPerf.timeOrigin;
+// The realm's TextDecoder takes no views of shared memory, node's Buffer and TextDecoder do: those are decoded from a
+// copy (a napi-rs substitute's buffers are views of its wasm memory, which is shared: @rspack/binding's source maps).
+const isShared = (x) => typeof SharedArrayBuffer !== "undefined" && x.buffer instanceof SharedArrayBuffer;
+export const unshared = (x) => { if (!isShared(x)) return x; const c = new Uint8Array(x.byteLength); c.set(new Uint8Array(x.buffer, x.byteOffset, x.byteLength)); return c; };
+// Firefox's TextEncoder.encodeInto writes into no view of shared memory either: there it goes through a copy.
+export const encodeInto = (enc, s, dest) => {
+  if (!isShared(dest)) return enc.encodeInto(s, dest);
+  const tmp = new Uint8Array(Math.min(dest.length, s.length * 3)), r = enc.encodeInto(s, tmp);
+  dest.set(tmp.subarray(0, r.written));
+  return r;
+};
 export const impls = {
   builtins: (ctx) => {
     const ids = Object.keys(ctx.functions ?? ctx.sources);

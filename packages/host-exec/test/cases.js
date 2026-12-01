@@ -779,6 +779,9 @@ export const cases = [
   { name: "ipc-send-handle", hostOnly: true, files: { "child.js": "process.on('message', () => {})" }, args: ["-e", "const c = require('child_process').fork('child.js'); const { Pipe, constants } = process.binding('pipe_wrap'); try { c.send('x', new Pipe(constants.SOCKET)) } catch (e) { console.log(e.code) } c.disconnect()"], stdout: "ERR_WEBPOD_HOST_UNSUPPORTED\n" },
 
   // ---- other modules on our bindings ----
+  // Buffers over shared memory decode as node's (the realm's TextDecoder takes no shared views): a napi-rs substitute's
+  // buffers are views of its wasm memory (@rspack/binding's source maps, rsbuild dev).
+  { name: "buffer-shared", args: ["-e", "const b = Buffer.from(new SharedArrayBuffer(8)); b.write('h\\u00e9llo'); const d = new TextDecoder(); console.log(JSON.stringify([b.toString('utf8', 0, 6), b.toString('ucs2', 0, 4), require('buffer').isUtf8(b), d.decode(b.subarray(0, 3), { stream: true }) + d.decode(b.subarray(3, 6)), new TextDecoder('latin1').decode(b.subarray(0, 3)), new (require('string_decoder').StringDecoder)('utf8').write(b.subarray(0, 6))]))"], stdout: '["h\u00e9llo","\uc368\u6ca9",true,"h\u00e9llo","h\u00c3\u00a9","h\u00e9llo"]\n' },
   { name: "zlib-crypto", args: ["-e", "const z = require('zlib'), c = require('crypto'); const s = 'abc'.repeat(1000); console.log(z.gunzipSync(z.gzipSync(s)).toString() === s, c.createHash('sha256').update('abc').digest('hex'), c.randomBytes(8).length)"], stdout: "true ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad 8\n" },
 
   // An executable substitute asked only its --version answers without fetching or running anything (esbuild's
