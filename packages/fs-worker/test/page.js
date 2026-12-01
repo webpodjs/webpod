@@ -492,6 +492,53 @@ async function run() {
   check("unlink of files whose OPFS handle is open succeeds", rep.length === 11 && rep.every((m) => m[4] !== 7) &&
     sameBytes(tail.subarray(11, 11 + new DataView(tail.buffer, tail.byteOffset).getUint32(7, true)), chunk.subarray(39990)), rep.map((m) => m[4]));
 
+  // WebKit counts each OPFS file a sync access handle wrote as at least 1 MiB while the page lives
+  //. Where it has createWritable (Safari 27, iOS 26; not iOS 18), a new object waits for its
+  // file's close and is written whole with it; a later change goes through a sync access handle.
+  // Other browsers (and WebKit without createWritable) create objects with sync access handles.
+  const wcUa = navigator.userAgent;
+  const wcWritable = wsPersistent && /AppleWebKit/.test(wcUa) && !/Chrome\/|Chromium\//.test(wcUa) && typeof FileSystemFileHandle.prototype.createWritable === "function";
+  const wcStats = async () => (await wk.request({ type: "stats" }, (m) => m.type === "stats")).workspace;
+  const wcUsage = async () => (await navigator.storage.estimate()).usage;
+  const NWC = 20, wbytes = 40000;
+  const wcFs = createWorkspaceFs((() => { const ch = new MessageChannel(); wk.w.postMessage({ type: "fs-port", port: ch.port2 }, [ch.port2]); return ch.port1; })(), { onPageChanges: () => {} });
+  await wcFs.mkdir("/workspace/wc");
+  const wcBefore = await wcStats(), wcUsage0 = await wcUsage();
+  const wcWrites = [];
+  for (let i = 0; i < NWC; i++) {
+    const fid = 980 + i, data = pattern(wbytes, 50 + i);
+    wcWrites.push(
+      p9(110, 1000 + 4 * i, u32(0), u32(fid), u16(1), "wc"),
+      p9(14, 1001 + 4 * i, u32(fid), `wc${i}.bin`, u32(0o102), u32(0o644), u32(1000)),
+      // two writes, as a tar extraction makes them
+      p9(118, 1002 + 4 * i, u32(fid), u64(0), u32(wbytes / 2), data.subarray(0, wbytes / 2)),
+      p9(118, 1003 + 4 * i, u32(fid), u64(wbytes / 2), u32(wbytes / 2), data.subarray(wbytes / 2)),
+      p9(120, 1080 + i, u32(fid)),
+    );
+  }
+  rep = await p9x(wcWrites);
+  let wcAfter;
+  for (let t = 0; t < 100; t++) {
+    wcAfter = await wcStats();
+    if (wcAfter.creating === 0) break;
+    await new Promise((res) => setTimeout(res, 20));
+  }
+  const wcGrownMiB = ((await wcUsage()) - wcUsage0) / (1 << 20);
+  const wcMade = { writable: wcAfter.writable - wcBefore.writable, syncCreated: wcAfter.syncCreated - wcBefore.syncCreated, again: wcAfter.writableAgain - wcBefore.writableAgain, gaveUp: wcAfter.writableGaveUp - wcBefore.writableGaveUp, grownMiB: +wcGrownMiB.toFixed(2) };
+  check(wcWritable ? "WebKit: new files are written with createWritable once closed, at their size in quota" : "new files get their objects through sync access handles",
+    rep.every((m) => m[4] !== 7) && (wcWritable ? wcMade.writable === NWC && wcMade.syncCreated === 0 && wcGrownMiB < NWC / 2 : wcMade.writable === 0 && wcMade.syncCreated >= NWC), wcMade);
+  // A later change (another open) goes through a sync access handle; reads see it.
+  rep = await p9x([
+    p9(110, 1100, u32(0), u32(990), u16(2), "wc", "wc3.bin"),
+    p9(12, 1101, u32(990), u32(2)),
+    p9(118, 1102, u32(990), u64(wbytes - 4), u32(8), enc.encode("changed!")),
+    p9(120, 1103, u32(990)),
+  ]);
+  const wcChanged = Uint8Array.from([...pattern(wbytes, 53).subarray(0, wbytes - 4), ...enc.encode("changed!")]);
+  check("a file created that way changes and reads back", rep.every((m) => m[4] !== 7) && sameBytes(await wcFs.readFile("/workspace/wc/wc3.bin"), wcChanged) &&
+    sameBytes(await wcFs.readFile("/workspace/wc/wc7.bin"), pattern(wbytes, 57)), rep.map((m) => [m[4], ecode(m)]));
+  wcFs.close();
+
   // Stop, restart: everything persists.
   await wk.request({ type: "stop" }, (m) => m.type === "stopped");
   wk.w.terminate();
@@ -504,11 +551,13 @@ async function run() {
   const fs2 = createWorkspaceFs(ch.port1);
   if (wsPersistent) {
     check("workspace persists", (await fs2.readFile("/workspace/src/p.txt", "utf8")) === "from page" &&
-      (await fs2.readdir("/workspace")).map((e) => e.name).sort().join() === "big,g.txt,later.txt,src");
+      (await fs2.readdir("/workspace")).map((e) => e.name).sort().join() === "big,g.txt,later.txt,src,wc");
     const names = (await fs2.readdir("/workspace/big")).map((e) => e.name);
     check("large files written just before the stop persist", sameBytes(await fs2.readFile("/workspace/big/a.bin"), pattern(300000, 1)) &&
       sameBytes(await fs2.readFile("/workspace/big/m17.bin"), pattern(20017, 17)) && sameBytes(await fs2.readFile("/workspace/big/renamed.bin"), pattern(20000, 0)) &&
       names.length === 41 && !names.includes("gone.bin") && !names.includes("m0.bin"), names);
+    check("files created with createWritable (or not) and changed after persist", sameBytes(await fs2.readFile("/workspace/wc/wc3.bin"), wcChanged) &&
+      sameBytes(await fs2.readFile("/workspace/wc/wc19.bin"), pattern(wbytes, 69)) && (await fs2.readdir("/workspace/wc")).length === NWC);
   }
   const stats2 = await wk.request({ type: "stats" }, (m) => m.type === "stats");
   c = (await exchange(r.dev(0), [blk(8, 0, 8, 4096)])).map(completion);
@@ -719,14 +768,16 @@ async function run() {
     // refused with InvalidStateError. Files past the inline limit, one after another as a guest
     // writes them: every request is answered at once, ENOSPC as soon as an object cannot be made
     // (not seconds of retries, nor bytes held without end); the periodic sync does not pile up ahead
-    // of the guest; with room again, the file written before is made and reads back.
+    // of the guest; with room again, the file written before is made and reads back. Each file is
+    // fsynced: where new objects wait for their file's close or fsync (WebKit with createWritable,
+    //), that is where the first ENOSPC comes; the creates after it get theirs at once.
     await wk.request({ type: "test-quota", armed: true, webkit: true }, (m) => m.type === "test-quota");
     const slow = [];
     let full = null;
     for (let i = 0; i < 20 && !full; i++) {
       const t = performance.now();
       rep = await exchange(qs, [p9(110, 20, u32(0), u32(1000 + i), u16(0)), p9(14, 21, u32(1000 + i), `wk${i}.bin`, u32(0o102), u32(0o644), u32(1000)),
-        p9(118, 22, u32(1000 + i), u64(0), u32(big.length), big)]);
+        p9(118, 22, u32(1000 + i), u64(0), u32(big.length), big), p9(50, 23, u32(1000 + i), u32(0))]);
       const ms = Math.round(performance.now() - t);
       if (ms > 1000) slow.push([i, ms]);
       if (rep.some((m) => ecode(m) !== 0)) full = { i, ms, rep: rep.map((m) => [m[4], ecode(m)]) };

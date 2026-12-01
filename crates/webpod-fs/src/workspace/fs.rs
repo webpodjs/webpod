@@ -470,6 +470,12 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
     pub async fn unpin(&mut self, ino: Ino) -> R<()> {
         let n = self.node_mut(ino)?;
         n.pins = n.pins.saturating_sub(1);
+        if n.pins == 0 && n.attr.nlink > 0 && n.attr.kind == Kind::File && n.inline.is_none() {
+            // Closed: a store holding the new file's bytes back writes them now (its failure is
+            // that of a later fsync / sync, which wait for the object).
+            let _ = self.content.released(ino).await;
+            return Ok(());
+        }
         if n.pins == 0 && n.attr.nlink == 0 {
             let inline = n.inline.as_ref().map(|d| d.len() as u64);
             let mut u = Undo::default();

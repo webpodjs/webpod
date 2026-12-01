@@ -9,7 +9,7 @@ import { PREVIEW_SEGMENT } from "./protocol.js";
  * Unreleased builds (VERSION 0.0.0, which webpodsandbox.top does not serve) keep previews on the
  * app's origin.
  */
-export const DEFAULT_PREVIEW_RELAY: string | false = VERSION === "0.0.0" ? false : `https://{id}.webpodsandbox.top/v${VERSION}/preview-relay.html`;
+export const DEFAULT_PREVIEW_RELAY: string | false = (VERSION as string) === "0.0.0" ? false : `https://{id}.webpodsandbox.top/v${VERSION}/preview-relay.html`;
 
 export interface ExposeOptions {
   /**

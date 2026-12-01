@@ -517,8 +517,10 @@ impl WorkspaceFs {
     }
 
     /// The content store's background work: `{buffered, bufferedPeak, bufferedMax, creating,
-    /// created, closing, full, failures: {remove, removeLast, removeLastHandles, removeRetried, open,
-    /// openLast, openRetried, openLastHandles, openLastAtMs, write, writeLast}}` (`full`: out of
+    /// created, closing, writable, writableAgain, writableGaveUp, syncCreated, full, failures: {remove,
+    /// removeLast, removeLastHandles, removeRetried, open, openLast, openRetried, openLastHandles,
+    /// openLastAtMs, write, writeLast}}` (`writable` ... `syncCreated`: objects created with createWritable,
+    /// written again, given a sync access handle after all, created through one; `full`: out of
     /// space since a creation failed; failed OPFS calls: the last one's DOMException name; for a removal, the handles
     /// this store had on the file before closing them), or `undefined` while a request holds the
     /// workspace.
@@ -541,6 +543,10 @@ impl WorkspaceFs {
             ("creating", s.creating),
             ("created", s.created),
             ("closing", s.closing),
+            ("writable", s.writable as usize),
+            ("writableAgain", s.writable_again as usize),
+            ("writableGaveUp", s.writable_gave_up as usize),
+            ("syncCreated", s.sync_created as usize),
         ] {
             let _ = Reflect::set(&o, &k.into(), &JsValue::from(v as f64));
         }
@@ -944,6 +950,15 @@ impl crate::EngineMemory for JsEngineMemory {
         let a = addr as u32;
         self.0.subarray(a, a + data.len() as u32).copy_from(data);
     }
+}
+
+/// New OPFS files (workspace objects, image chunk cache, snapshot blobs) get their contents through
+/// `createWritable` instead of a sync access handle: WebKit counts every file a sync access handle
+/// wrote as at least 1 MiB of the origin's quota while the page lives. The FS Worker turns
+/// it on in WebKit where `createWritable` exists, before opening anything.
+#[wasm_bindgen(js_name = setWritableCreate)]
+pub fn set_writable_create(on: bool) {
+    super::js::set_writable_create(on);
 }
 
 /// `[retries, ms waited]` of refused `createSyncAccessHandle` calls (data disk, snapshots) since

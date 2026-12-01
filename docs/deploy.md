@@ -428,11 +428,16 @@ and the image cache: Safari 27.2, iOS 18.6 and 26.0 (simulators) and Playwright'
 alike, top-level and in a cross-site frame. It is not given back when the handle is closed or
 the file removed, only once the page is gone: the next page starts from what the files hold. A
 handle opened only to read costs nothing; `createWritable` costs the bytes written (iOS 18 has no
-`createWritable`). Chromium reserves the same while a handle is open and gives it back on close. So
-one page's session of an execution origin can count a MiB for every object it made, against a
-tenth of the quota (Safari 8.2 GB, the iOS simulators 4.1 GB): in Playwright's 100 MB a pod uses
-about 70 MB as it boots, and an `npm install` fills the rest. `packages/fs-worker/test/quota-cap.html`
-measures it in a browser, top-level or embedded by another site.
+`createWritable`). Chromium reserves the same while a handle is open and gives it back on close.
+So where WebKit has `createWritable` (Safari 27, iOS 26), the FS Worker writes new files with it: a workspace file past 16 KiB once it is closed (or fsynced, or at the next sync), whole;
+image cache chunks and snapshot blobs at once. A later change to such a file goes through a sync
+access handle and costs its MiB then; the data disk's chunks (4 MiB, written in place) and the
+metadata logs still use sync access handles. In Playwright's WebKit (a top-level page), booting
+node-fast from its snapshot counts 22.6 MB instead of 47 MB, and a host-mode `npm ci` of 154 packages after it
+190 MB instead of 880 MB (the files hold 135 MB). On iOS 18, one page's session of an execution
+origin can still count a MiB for every object it made, against a tenth of the quota (the iOS
+simulators 4.1 GB). `packages/fs-worker/test/quota-cap.html` measures it in a browser, top-level or
+embedded by another site.
 
 ## Storage
 

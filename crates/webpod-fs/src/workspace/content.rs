@@ -18,6 +18,11 @@ pub trait ContentStore {
     async fn write(&mut self, ino: Ino, offset: u64, data: &[u8]) -> Result<()>;
     async fn truncate(&mut self, ino: Ino, size: u64) -> Result<()>;
     async fn remove(&mut self, ino: Ino) -> Result<()>;
+    /// `ino`'s file was closed (its last open handle released) and is still linked: a store
+    /// holding its bytes back may write them out now.
+    async fn released(&mut self, _ino: Ino) -> Result<()> {
+        Ok(())
+    }
     /// Makes completed writes to `ino` durable.
     async fn flush(&mut self, ino: Ino) -> Result<()>;
     /// Every inode with an object, for garbage collection of orphans after a crash.

@@ -8,7 +8,9 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{FileSystemDirectoryHandle, FileSystemReadWriteOptions, FileSystemSyncAccessHandle};
 
 use super::chunk_cache::{file, subdir};
-use super::js::{await_promise, js_err, no_space_if_full, sleep_ms, storage};
+use super::js::{
+    await_promise, js_err, no_space_if_full, sleep_ms, storage, writable_create, write_whole_js,
+};
 use super::{VolumeLock, probe_opfs_sync};
 use crate::error::{Error, Result};
 use crate::workspace::{
@@ -74,6 +76,12 @@ fn write_at(h: &FileSystemSyncAccessHandle, offset: u64, data: &[u8]) -> Result<
 /// [`CREATING_MAX`] at a time, their first bytes held in memory until the handle is open, and
 /// evicted handles are closed after the request that evicted them. `flush` of such an object
 /// waits for it, so durability is unchanged.
+///
+/// Where WebKit would count each object written through a sync access handle as 1 MiB
+/// ([`writable_create`]), a new object waits until its file is closed (its last 9P fid clunked,
+/// [`ContentStore::released`]), flushed, or its bytes are needed elsewhere (the buffered bound),
+/// and is then written whole with `createWritable`; later writes to it go through a sync access
+/// handle as before (reads alone cost nothing).
 pub struct OpfsContent {
     dir: FileSystemDirectoryHandle,
     open: VecDeque<(Ino, FileSystemSyncAccessHandle)>,
@@ -102,6 +110,10 @@ const CREATE_RETRIES: &[u32] = &[20, 100, 500, 1000, 2000, 4000];
 #[derive(Default)]
 struct Creating {
     data: Vec<u8>,
+    /// Bumped by every change of `data`: a `createWritable` write of an older copy is done again.
+    version: u64,
+    /// Not queued yet: waits for its file to be closed or flushed (writable creations).
+    deferred: bool,
     started: bool,
     removed: bool,
     /// The creation failed: the bytes stay here and `flush` reports it.
@@ -121,6 +133,13 @@ struct Background {
     open_len: usize,
     /// Handles of objects created in the background, not yet taken into the LRU.
     created: Vec<(Ino, FileSystemSyncAccessHandle)>,
+    /// Objects created with `createWritable`, those written again because their bytes changed
+    /// meanwhile, and those that kept changing and got a sync access handle after all.
+    writable: u32,
+    writable_again: u32,
+    writable_gave_up: u32,
+    /// Objects created through a sync access handle.
+    sync_created: u32,
     /// Evicted handles to close (an object reopened meanwhile takes its handle back).
     closing: VecDeque<(Ino, FileSystemSyncAccessHandle)>,
     closer: bool,
@@ -181,6 +200,10 @@ impl Default for Background {
             creating_max: CREATING_MAX,
             open_len: 0,
             created: Vec::new(),
+            writable: 0,
+            writable_again: 0,
+            writable_gave_up: 0,
+            sync_created: 0,
             closing: VecDeque::new(),
             closer: false,
             dropped: false,
@@ -203,6 +226,12 @@ pub struct ContentStats {
     /// Handles of created objects not in the LRU yet, and evicted handles not closed yet.
     pub created: usize,
     pub closing: usize,
+    /// Objects created with `createWritable` (written again / given a sync access handle after
+    /// all, see [`OpfsContent`]) and through a sync access handle.
+    pub writable: u32,
+    pub writable_again: u32,
+    pub writable_gave_up: u32,
+    pub sync_created: u32,
     /// A creation failed for want of space and none succeeded since.
     pub full: bool,
     pub failures: Failures,
@@ -265,7 +294,146 @@ async fn open_retrying(
     }
 }
 
+/// How a background creation made its object.
+enum Made {
+    /// Through a sync access handle (kept for the next writes), its bytes written.
+    Handle(FileSystemSyncAccessHandle),
+    /// Written whole with `createWritable`, no handle open.
+    Written,
+}
+
+/// `createWritable` writes of an object whose bytes keep changing meanwhile, before it gets a sync
+/// access handle instead.
+const WRITABLE_ROUNDS: usize = 3;
+
+/// Records a failed write to an object, as ENOSPC when the origin is full.
+async fn write_failed(bg: &Rc<RefCell<Background>>, e: Error) -> Error {
+    let e = no_space_if_full(e).await;
+    let f = &mut bg.borrow_mut().failures;
+    f.write += 1;
+    f.write_last = error_name(&e);
+    e
+}
+
+/// Creates `ino`'s object through a sync access handle and writes its bytes so far. A new object
+/// starts empty, even over an orphan left with this name (a removal that failed, see remove); a
+/// truncate costs about 0.25 ms in Chromium, so only when there is something to cut.
+async fn create_sync(
+    dir: &FileSystemDirectoryHandle,
+    ino: Ino,
+    bg: &Rc<RefCell<Background>>,
+) -> Result<Made> {
+    let h = open_retrying(dir, &ino.to_string(), true, bg, CREATE_RETRIES)
+        .await?
+        .expect("created");
+    let written = match bg.borrow().creating.get(&ino) {
+        Some(c) if !c.removed => h
+            .get_size()
+            .map_err(js_err)
+            .and_then(|n| {
+                if n > 0.0 {
+                    h.truncate_with_f64(0.0).map_err(js_err)
+                } else {
+                    Ok(())
+                }
+            })
+            .and_then(|_| write_at(&h, 0, &c.data)),
+        _ => Ok(()),
+    };
+    match written {
+        Ok(()) => {
+            bg.borrow_mut().sync_created += 1;
+            Ok(Made::Handle(h))
+        }
+        Err(e) => {
+            h.close();
+            Err(write_failed(bg, e).await)
+        }
+    }
+}
+
+/// Creates `ino`'s object with its bytes so far through `createWritable` (see [`OpfsContent`]),
+/// again when they changed during the write; one still changing after [`WRITABLE_ROUNDS`] gets a
+/// sync access handle ([`create_sync`]).
+async fn create_writable(
+    dir: &FileSystemDirectoryHandle,
+    ino: Ino,
+    bg: &Rc<RefCell<Background>>,
+) -> Result<Made> {
+    let mut waits = CREATE_RETRIES.iter();
+    let fh = loop {
+        match file(dir, &ino.to_string(), true).await {
+            Ok(fh) => break fh.expect("created"),
+            Err(e) => {
+                let e = no_space_if_full(e).await;
+                match waits.next() {
+                    Some(&ms) if !matches!(e, Error::NoSpace(_)) => sleep_ms(ms).await,
+                    _ => return Err(e),
+                }
+            }
+        }
+    };
+    for round in 0..WRITABLE_ROUNDS {
+        let (bytes, version) = {
+            let b = bg.borrow();
+            match b.creating.get(&ino) {
+                // Removed meanwhile: the caller removes the file.
+                Some(c) if !c.removed => (js_sys::Uint8Array::from(&c.data[..]).into(), c.version),
+                _ => return Ok(Made::Written),
+            }
+        };
+        if round > 0 {
+            bg.borrow_mut().writable_again += 1;
+        }
+        if let Err(e) = write_whole_js(&fh, &bytes).await {
+            return Err(write_failed(bg, e).await);
+        }
+        let mut b = bg.borrow_mut();
+        if b.creating
+            .get(&ino)
+            .is_none_or(|c| c.removed || c.version == version)
+        {
+            b.writable += 1;
+            return Ok(Made::Written);
+        }
+    }
+    bg.borrow_mut().writable_gave_up += 1;
+    create_sync(dir, ino, bg).await
+}
+
 impl Background {
+    /// Queues deferred creations ([`OpfsContent`]): `ino`'s (first in the queue when `first`),
+    /// or every one (oldest first). Whether one was queued.
+    fn undefer(&mut self, ino: Option<Ino>, first: bool) -> bool {
+        let inos: Vec<Ino> = match ino {
+            Some(i) => self
+                .creating
+                .get(&i)
+                .filter(|c| c.deferred)
+                .map(|_| vec![i])
+                .unwrap_or_default(),
+            None => {
+                let mut v: Vec<Ino> = self
+                    .creating
+                    .iter()
+                    .filter(|(_, c)| c.deferred)
+                    .map(|(i, _)| *i)
+                    .collect();
+                v.sort_unstable();
+                v
+            }
+        };
+        for &i in &inos {
+            self.creating.get_mut(&i).expect("present").deferred = false;
+            if first {
+                self.queue.push_front(i);
+            } else {
+                self.queue.push_back(i);
+            }
+        }
+        !inos.is_empty()
+    }
+
     /// Starts queued creations up to [`CREATING_MAX`].
     fn pump(this: &Rc<RefCell<Self>>, dir: &FileSystemDirectoryHandle) {
         loop {
@@ -285,45 +453,15 @@ impl Background {
             };
             let (bg, dir2) = (this.clone(), dir.clone());
             spawn_local(async move {
-                let res =
-                    match open_retrying(&dir2, &ino.to_string(), true, &bg, CREATE_RETRIES).await {
-                        Ok(h) => {
-                            let h = h.expect("created");
-                            // A new object starts empty, even over an orphan left with this name (a
-                            // removal that failed, see remove). A truncate costs about 0.25 ms in
-                            // Chromium: only when there is something to cut.
-                            let written = match bg.borrow().creating.get(&ino) {
-                                Some(c) if !c.removed => h
-                                    .get_size()
-                                    .map_err(js_err)
-                                    .and_then(|n| {
-                                        if n > 0.0 {
-                                            h.truncate_with_f64(0.0).map_err(js_err)
-                                        } else {
-                                            Ok(())
-                                        }
-                                    })
-                                    .and_then(|_| write_at(&h, 0, &c.data)),
-                                _ => Ok(()),
-                            };
-                            match written {
-                                Ok(()) => Ok(h),
-                                Err(e) => {
-                                    h.close();
-                                    let e = no_space_if_full(e).await;
-                                    let f = &mut bg.borrow_mut().failures;
-                                    f.write += 1;
-                                    f.write_last = error_name(&e);
-                                    Err(e)
-                                }
-                            }
-                        }
-                        Err(e) => Err(e),
-                    };
+                let res = if writable_create() {
+                    create_writable(&dir2, ino, &bg).await
+                } else {
+                    create_sync(&dir2, ino, &bg).await
+                };
                 let mut b = bg.borrow_mut();
                 b.running -= 1;
                 let Some(mut c) = b.creating.remove(&ino) else {
-                    if let Ok(h) = res {
+                    if let Ok(Made::Handle(h)) = res {
                         h.close();
                     }
                     drop(b);
@@ -332,8 +470,10 @@ impl Background {
                 };
                 let waiters = std::mem::take(&mut c.waiters);
                 match res {
-                    Ok(h) if c.removed => {
-                        h.close();
+                    Ok(made) if c.removed => {
+                        if let Made::Handle(h) = made {
+                            h.close();
+                        }
                         b.full = false;
                         b.buffered -= c.data.len();
                         let d = dir2.clone();
@@ -358,14 +498,19 @@ impl Background {
                             }
                         });
                     }
-                    Ok(h) if b.dropped => {
+                    Ok(Made::Handle(h)) if b.dropped => {
                         let _ = h.flush();
                         h.close();
                     }
-                    Ok(h) => {
+                    Ok(Made::Handle(h)) => {
                         b.full = false;
                         b.buffered -= c.data.len();
                         b.created.push((ino, h));
+                    }
+                    // createWritable wrote these very bytes (create_writable checked).
+                    Ok(Made::Written) => {
+                        b.full = false;
+                        b.buffered -= c.data.len();
                     }
                     Err(e) => {
                         if matches!(e, Error::NoSpace(_)) {
@@ -479,6 +624,10 @@ impl OpfsContent {
             creating: b.creating.len(),
             created: b.created.len(),
             closing: b.closing.len(),
+            writable: b.writable,
+            writable_again: b.writable_again,
+            writable_gave_up: b.writable_gave_up,
+            sync_created: b.sync_created,
             full: b.full,
             failures: b.failures.clone(),
         }
@@ -562,8 +711,18 @@ impl OpfsContent {
         }
     }
 
+    /// Queues the deferred creations (all, or `ino`'s first) and starts what it can.
+    fn undefer(&mut self, ino: Option<Ino>) {
+        if self.bg.borrow_mut().undefer(ino, ino.is_some()) {
+            Background::pump(&self.bg, &self.dir);
+        }
+    }
+
     /// Waits until at most [`BUFFERED_MAX`] bytes are held for objects being created.
     async fn backpressure(&mut self) -> Result<()> {
+        if self.bg.borrow().buffered > self.bg.borrow().buffered_max {
+            self.undefer(None);
+        }
         loop {
             let p = {
                 let mut b = self.bg.borrow_mut();
@@ -586,8 +745,9 @@ impl OpfsContent {
         }
     }
 
-    /// Waits for every creation in progress.
+    /// Waits for every creation in progress (the deferred ones started).
     async fn settle(&mut self) {
+        self.undefer(None);
         loop {
             let p = {
                 let mut b = self.bg.borrow_mut();
@@ -647,10 +807,25 @@ impl ContentStore for OpfsContent {
         }
         {
             let mut b = self.bg.borrow_mut();
-            b.creating.insert(ino, Creating::default());
-            b.queue.push_back(ino);
+            // createWritable writes an object whole: it waits for its file to be closed.
+            let deferred = writable_create();
+            b.creating.insert(
+                ino,
+                Creating {
+                    deferred,
+                    ..Creating::default()
+                },
+            );
+            if !deferred {
+                b.queue.push_back(ino);
+            }
         }
         Background::pump(&self.bg, &self.dir);
+        Ok(())
+    }
+
+    async fn released(&mut self, ino: Ino) -> Result<()> {
+        self.undefer(Some(ino));
         Ok(())
     }
 
@@ -685,6 +860,7 @@ impl ContentStore for OpfsContent {
                         c.data.resize(end, 0);
                     }
                     c.data[offset as usize..end].copy_from_slice(data);
+                    c.version += 1;
                     b.buffered += growth;
                     b.buffered_peak = b.buffered_peak.max(b.buffered);
                     true
@@ -719,6 +895,7 @@ impl ContentStore for OpfsContent {
                 let len = c.data.len();
                 if len as u64 > size {
                     c.data.truncate(size as usize);
+                    c.version += 1;
                     b.buffered -= len - size as usize;
                 }
                 return Ok(());
@@ -779,6 +956,7 @@ impl ContentStore for OpfsContent {
     }
 
     async fn flush(&mut self, ino: Ino) -> Result<()> {
+        self.undefer(Some(ino));
         // A creation that failed is tried again once per flush.
         let retry = {
             let mut b = self.bg.borrow_mut();
@@ -921,6 +1099,9 @@ impl ContentStore for AnyContent {
     }
     async fn remove(&mut self, ino: Ino) -> Result<()> {
         either!(self, c => c.remove(ino).await, Opfs, Memory, AnyContent)
+    }
+    async fn released(&mut self, ino: Ino) -> Result<()> {
+        either!(self, c => c.released(ino).await, Opfs, Memory, AnyContent)
     }
     async fn flush(&mut self, ino: Ino) -> Result<()> {
         either!(self, c => c.flush(ino).await, Opfs, Memory, AnyContent)
