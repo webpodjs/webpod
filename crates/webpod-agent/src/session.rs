@@ -18,6 +18,7 @@ use webpod_agent_proto::{
 
 use crate::ca;
 use crate::fs::{self, Watches};
+use crate::hostexec;
 use crate::image;
 use crate::ops;
 use crate::sys;
@@ -109,6 +110,7 @@ pub fn run<R: Read, W: Write + Send + 'static>(mut reader: R, writer: W) -> io::
     let out = Out(tx);
     let writer_thread = thread::spawn(move || write_loop(writer, rx));
     out.send(hello()).ok();
+    hostexec::attach(out.clone());
 
     let procs: Procs = Arc::default();
     let watches = Watches::default();
@@ -120,6 +122,7 @@ pub fn run<R: Read, W: Write + Send + 'static>(mut reader: R, writer: W) -> io::
         }
     };
 
+    hostexec::reset(true);
     watches.stop_all();
     for proc in procs.lock().unwrap().values() {
         sys::kill(proc.pid, libc::SIGKILL as u8).ok();
@@ -144,7 +147,7 @@ fn write_loop<W: Write>(mut writer: W, rx: Receiver<Outgoing>) {
 }
 
 /// Words after the version in Hello's agent string name optional behaviour (docs/agent-protocol.md).
-const FEATURES: &str = "ca-gate fs-replay fs-sync mount-bind";
+const FEATURES: &str = "ca-gate fs-replay fs-sync mount-bind host-exec";
 
 fn hello() -> GuestMsg {
     GuestMsg::Hello {
@@ -215,6 +218,7 @@ fn handle(msg: HostMsg, procs: &Procs, watches: &Watches, out: &Out) {
         HostMsg::Hello { .. } => {}
         HostMsg::Resume => {
             reset(procs, watches);
+            hostexec::reset(false);
             out.send(hello()).ok();
         }
         HostMsg::Spawn(req) => {
@@ -326,6 +330,13 @@ fn handle(msg: HostMsg, procs: &Procs, watches: &Watches, out: &Out) {
                 }
             });
         }
+        m @ (HostMsg::HostExecInfo { .. }
+        | HostMsg::HostStarted { .. }
+        | HostMsg::HostFallback { .. }
+        | HostMsg::HostOutput { .. }
+        | HostMsg::HostStdinAck { .. }
+        | HostMsg::HostTty { .. }
+        | HostMsg::HostExited { .. }) => hostexec::handle(m),
         HostMsg::Fs { req, op } => {
             let (out, watches) = (out.clone(), watches.clone());
             thread::spawn(move || {

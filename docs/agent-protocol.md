@@ -43,6 +43,14 @@ strings are `u32 LE length` + bytes (strings UTF-8). Body at most 1 MiB; data ch
 | 0x0e | Mount | req u32, source str, target str, fstype str, options str |
 | 0x0f | Resume | — |
 | 0x10 | FsReplay | req u32, [(kind u8, path str)] — FsNotify answered with Result (`fs-replay`) |
+| 0x11 | HostExecInfo | runners [str], mounts [str], excludes [str] (`host-exec`, below) |
+| 0x12 | HostStarted | id |
+| 0x13 | HostFallback | id, reason str |
+| 0x14 | HostOutput | id, stream u8, data bytes |
+| 0x15 | HostStdinAck | id, bytes u32 |
+| 0x16 | HostTty | id, fd u8, raw bool |
+| 0x17 | HostExited | id, kind u8 (0 code, 1 signal), code i32 or signal u8 |
+| 0x18–0x1f | reserved for host mode | |
 
 | Tag | Guest -> host | Fields |
 |---|---|---|
@@ -58,6 +66,13 @@ strings are `u32 LE length` + bytes (strings UTF-8). Body at most 1 MiB; data ch
 | 0x8b | CaSettled | req u32, warnings [str] |
 | 0x8c | Result | req u32, errno i32 (0 = ok), message str — answers Freeze / Thaw / Reseed / Mount / FsReplay |
 | 0x89 | FsEvents | watch u32, [(kind u8, path str)] — kind 1 create, 2 modify, 3 delete, 4 overflow |
+| 0x8d | HostSpawn | id u32, runner u8 (1 node), argv [str], env [(str, str)], cwd str, umask u32, uid u32, gid u32, groups [u32], pid u32, ppid u32, tty 3×bool (fd 0/1/2), cols u16, rows u16 |
+| 0x8e | HostStdin | id, data bytes |
+| 0x8f | HostCloseStdin | id |
+| 0x90 | HostSignal | id, signal u8 |
+| 0x91 | HostResize | id, cols u16, rows u16 |
+| 0x92 | HostOutputAck | id, stream u8, bytes u32 |
+| 0x93 | reserved for host mode | |
 
 `opt` = u8 0/1 then the value; `[T]` = u32 count then elements.
 
@@ -68,7 +83,8 @@ strings are `u32 LE length` + bytes (strings UTF-8). Body at most 1 MiB; data ch
   `ca-gate` — a Spawn received while an InstallCa is still in its fast path waits for it (and
   so do the messages after it), so a host may hand the Pod out before CaInstalled and the first
   process still trusts the CA. `fs-replay` — FsReplay is understood. `fs-sync` — the Fs op Sync is
-  understood. `mount-bind` — Mount takes fstype `bind`.
+  understood. `mount-bind` — Mount takes fstype `bind`. `host-exec` — host mode (below): the host
+  may send HostExecInfo and the other host-mode messages; a host never sends them otherwise.
 - Process ids are chosen by the host and unique within a connection.
 - With `pty`, the process gets a new session with the PTY as controlling terminal; stdout carries
   the terminal output, stderr is empty, Ctrl-C is just byte 0x03 on stdin, and CloseStdin sends
@@ -78,6 +94,49 @@ strings are `u32 LE length` + bytes (strings UTF-8). Body at most 1 MiB; data ch
   backpressures the guest process instead of buffering without bound. Symmetrically the host keeps
   at most 256 KiB of Stdin unacknowledged by StdinAck.
 - Exited is sent after all Output of that process.
+
+## Host mode (`host-exec`)
+
+The guest's `node` can run in the page instead: in images with
+host mode, `/usr/local/bin/node` is this binary, which acts as a shim when called as `node` or
+`webpod-hostexec`, and the guest's node is `/usr/libexec/webpod/node` (`WEBPOD_GUEST_NODE`).
+
+- **Negotiation.** The agent names `host-exec` in Hello. A host that can run node in the page sends
+  HostExecInfo: its `runners` (`node`), and the path prefixes its processes see (`mounts`, minus
+  `excludes`, e.g. a workspace's local paths kept on the data disk). It may send it again when that
+  changes. Until the agent has one with `node` (and again after a Resume, or when the host goes),
+  every shim runs the guest's node.
+- **Shim.** It runs the guest's node (`execv`, argv, env and stdin untouched) when `WEBPOD_NODE=guest`,
+  `NODE_CHANNEL_FD` is set, a node option of argv or `NODE_OPTIONS` is not one host mode runs with
+  (`--inspect*`, `--prof`, `--cpu-prof`, `--jitless`, `-i`, unknown ones,...; `--no-maglev`,
+  `--no-sparkplug`, `--invocation-count-for-*` are accepted and ignored by the host), there is no script
+  and no `-e`/`-p` (REPL, script on stdin), or the entry is in a fallback table
+  (`/etc/webpod/host-exec.json`, `/workspace/.webpod/host-exec.json`,
+  `$HOME/.cache/webpod/host-exec-fallback.json`: `{ "guest": [pattern] }`, a pattern with `/` a glob on
+  the entry's real path, one without a package or file name). Otherwise it connects to
+  `/run/webpod/hostexec.sock` (`WEBPOD_HOSTEXEC_SOCK`; mode 0666, the agent takes the caller's identity
+  from SO_PEERCRED) and hands over argv, env, cwd, the resolved entry and its fds 0/1/2 (SCM_RIGHTS).
+- **Agent.** It answers a shim with Fallback at once when there is no host, no HostExecInfo with
+  `node`, the cwd or the entry is not under `mounts` (or is under `excludes`), or HostSpawn would be
+  larger than a frame. Otherwise it sends HostSpawn with an id of its own (pid, ppid, uid, gid, groups
+  and umask of the shim, which fds are terminals and their size).
+- **Start or fall back.** The host answers HostStarted, or HostFallback (only before HostStarted): the
+  shim then runs the guest's node, which finds stdin as it was.
+- **Stdin on demand.** The stdin credit starts at 0: the host grants it with HostStdinAck while the
+  process reads stdin (readStart) and stops granting it after readStop. The agent reads fd 0 only
+  within the credit, so data the process never asked for stays for whoever reads next
+  (`{ node -e 1; cat; } < file`, keys typed in a terminal). EOF is HostCloseStdin.
+- **Output.** HostOutput goes to the shim's fd 1 or 2, written by a thread per stream; HostOutputAck
+  returns the credit once written (at most 256 KiB unacknowledged per stream, as Output). A closed
+  reader drops the rest of that stream (credit still returned).
+- **Terminal.** HostTty switches fd `fd` to libuv's raw mode or back; the agent restores the settings
+  at the end. The shim forwards SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGUSR1, SIGUSR2 and SIGCONT as
+  HostSignal; on SIGWINCH the agent reads the terminal's size and sends HostResize.
+- **End.** HostExited comes after all HostOutput. The agent closes its copies of the shim's fds,
+  then the shim exits with the code, or kills itself with the signal (its parent sees WIFSIGNALED).
+  A shim that goes away (killed) gets its host process a HostSignal SIGKILL. When the host goes or a
+  Resume replaces it, a process not started yet runs in the guest's node, a started one ends as by
+  SIGHUP; so does a shim whose agent went away after the start.
 
 ## Image defaults
 

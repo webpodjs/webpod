@@ -5,6 +5,9 @@
 //! - vsock connect to the host (CID 2) on port 1024
 //!
 //! `--stdio` speaks the protocol on stdin/stdout, for native tests.
+//!
+//! Called as `node` or `webpod-hostexec` it is the host-mode shim instead (src/shim.rs); the agent
+//! serves shims on the host-exec socket (src/hostexec.rs).
 
 #[cfg(target_os = "linux")]
 mod ca;
@@ -13,11 +16,15 @@ mod certhash;
 #[cfg(target_os = "linux")]
 mod fs;
 #[cfg(target_os = "linux")]
+mod hostexec;
+#[cfg(target_os = "linux")]
 mod image;
 #[cfg(target_os = "linux")]
 mod ops;
 #[cfg(target_os = "linux")]
 mod session;
+#[cfg(target_os = "linux")]
+mod shim;
 #[cfg(target_os = "linux")]
 mod sys;
 
@@ -69,11 +76,27 @@ fn main() {
         }
     }
 
+    let argv0 = std::env::args_os().next().unwrap_or_default();
+    let name = Path::new(&argv0)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if name == "node" || name == "webpod-hostexec" {
+        shim::main();
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(transport) = parse(&args) else {
         eprintln!("{USAGE}");
         std::process::exit(2);
     };
+    // The shims' socket; with --stdio (tests) only where WEBPOD_HOSTEXEC_SOCK says.
+    if !matches!(transport, Transport::Stdio) || std::env::var_os("WEBPOD_HOSTEXEC_SOCK").is_some()
+    {
+        let path = hostexec::socket_path();
+        if let Err(e) = hostexec::listen(&path) {
+            eprintln!("webpod-agent: host-exec socket {path}: {e}");
+        }
+    }
     if let Transport::Stdio = transport {
         let stdin = io::stdin().lock();
         if let Err(e) = session::run(stdin, io::stdout()) {

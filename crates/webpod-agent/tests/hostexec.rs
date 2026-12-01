@@ -1,0 +1,446 @@
+//! Host mode end to end: the real binary as agent (--stdio, a fake host here) and as the \`node\` shim.
+#![cfg(target_os = "linux")]
+
+use std::io::{BufReader, Write};
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use webpod_agent_proto::{
+    ExitStatus, GuestMsg, HostMsg, HostSpawnRequest, OutputStream, PROTOCOL_VERSION, read_message,
+    write_message,
+};
+
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+struct Fixture {
+    dir: PathBuf,
+    agent: Child,
+    tx: Option<ChildStdin>,
+    rx: Receiver<GuestMsg>,
+}
+
+impl Fixture {
+    /// An agent with a host that has (\`info\`) or has not host mode, and a shim and a guest node.
+    fn new(tag: &str, info: bool) -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("webpod-hostexec-{tag}-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::create_dir_all(dir.join("ws/excluded")).unwrap();
+        std::fs::create_dir_all(dir.join("root")).unwrap();
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_webpod-agent"), dir.join("bin/node"))
+            .unwrap();
+        // The guest's node: says so, echoes its stdin, exits 3.
+        let guest = dir.join("guest-node");
+        std::fs::write(&guest, "#!/bin/sh\necho \"guest node: $*\"\ncat\nexit 3\n").unwrap();
+        std::fs::set_permissions(&guest, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        std::fs::write(dir.join("ws/app.js"), "").unwrap();
+        let mut agent = Command::new(env!("CARGO_BIN_EXE_webpod-agent"))
+            .arg("--stdio")
+            .env("WEBPOD_HOSTEXEC_SOCK", dir.join("hx.sock"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut tx = agent.stdin.take();
+        let mut out = BufReader::new(agent.stdout.take().unwrap());
+        let (msg_tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            while let Ok(Some(m)) = read_message::<GuestMsg, _>(&mut out) {
+                if msg_tx.send(m).is_err() {
+                    return;
+                }
+            }
+        });
+        match rx.recv_timeout(TIMEOUT).unwrap() {
+            GuestMsg::Hello { agent, .. } => {
+                assert!(agent.split(' ').any(|w| w == "host-exec"), "{agent}")
+            }
+            m => panic!("expected hello, got {m:?}"),
+        }
+        let w = tx.as_mut().unwrap();
+        write_message(
+            w,
+            &HostMsg::Hello {
+                version: PROTOCOL_VERSION,
+            },
+        )
+        .unwrap();
+        if info {
+            let ws = dir.join("ws").canonicalize().unwrap();
+            let info = HostMsg::HostExecInfo {
+                runners: vec!["node".into()],
+                mounts: vec![ws.to_string_lossy().into()],
+                excludes: vec![ws.join("excluded").to_string_lossy().into()],
+            };
+            write_message(w, &info).unwrap();
+        }
+        let start = Instant::now();
+        while !dir.join("hx.sock").exists() {
+            assert!(start.elapsed() < TIMEOUT, "no host-exec socket");
+            thread::sleep(Duration::from_millis(10));
+        }
+        Fixture { dir, agent, tx, rx }
+    }
+
+    fn send(&mut self, msg: HostMsg) {
+        write_message(self.tx.as_mut().unwrap(), &msg).unwrap();
+    }
+
+    fn recv(&self) -> GuestMsg {
+        self.rx
+            .recv_timeout(TIMEOUT)
+            .expect("agent did not answer in time")
+    }
+
+    /// Nothing from the agent for a while.
+    fn quiet(&self, ms: u64) {
+        if let Ok(m) = self.rx.recv_timeout(Duration::from_millis(ms)) {
+            panic!("unexpected {m:?}");
+        }
+    }
+
+    fn shim(&self, cwd: &str, args: &[&str], env: &[(&str, &str)]) -> Child {
+        Command::new(self.dir.join("bin/node"))
+            .args(args)
+            .current_dir(self.dir.join(cwd))
+            .env("WEBPOD_HOSTEXEC_SOCK", self.dir.join("hx.sock"))
+            .env("WEBPOD_GUEST_NODE", self.dir.join("guest-node"))
+            .env("WEBPOD_AGENT_SYSROOT", self.dir.join("root"))
+            .env_remove("NODE_OPTIONS")
+            .envs(env.iter().copied())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    fn host_spawn(&self) -> HostSpawnRequest {
+        match self.recv() {
+            GuestMsg::HostSpawn(req) => req,
+            m => panic!("expected HostSpawn, got {m:?}"),
+        }
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.agent.kill().ok();
+        self.agent.wait().ok();
+        std::fs::remove_dir_all(&self.dir).ok();
+    }
+}
+
+fn output(child: Child) -> (std::process::ExitStatus, String, String) {
+    let out = child.wait_with_output().unwrap();
+    (
+        out.status,
+        String::from_utf8(out.stdout).unwrap(),
+        String::from_utf8(out.stderr).unwrap(),
+    )
+}
+
+fn real(p: &Path) -> String {
+    p.canonicalize().unwrap().to_string_lossy().into_owned()
+}
+
+#[test]
+fn runs_on_the_host_with_stdio_and_exit_code() {
+    let mut fx = Fixture::new("run", true);
+    let mut child = fx.shim("ws", &["--no-warnings", "app.js", "a b"], &[("FOO", "bar")]);
+    let req = fx.host_spawn();
+    assert_eq!(req.argv[1..], ["--no-warnings", "app.js", "a b"]);
+    assert!(req.argv[0].ends_with("/bin/node"));
+    assert_eq!(req.cwd, real(&fx.dir.join("ws")));
+    assert_eq!(req.pid, child.id());
+    assert_eq!(req.ppid, std::process::id());
+    assert!(req.env.contains(&("FOO".into(), "bar".into())));
+    assert_eq!(req.tty, [false; 3]);
+    // SAFETY: plain syscalls.
+    assert_eq!((req.uid, req.gid), unsafe {
+        (libc::getuid(), libc::getgid())
+    });
+    let id = req.id;
+    fx.send(HostMsg::HostStarted { id });
+    // Stdin is not touched before the host asks for it.
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"input").unwrap();
+    drop(stdin);
+    fx.quiet(300);
+    fx.send(HostMsg::HostStdinAck { id, bytes: 3 });
+    assert_eq!(
+        fx.recv(),
+        GuestMsg::HostStdin {
+            id,
+            data: b"inp".to_vec()
+        }
+    );
+    fx.quiet(200);
+    fx.send(HostMsg::HostStdinAck { id, bytes: 100 });
+    assert_eq!(
+        fx.recv(),
+        GuestMsg::HostStdin {
+            id,
+            data: b"ut".to_vec()
+        }
+    );
+    assert_eq!(fx.recv(), GuestMsg::HostCloseStdin { id });
+    for (stream, data) in [
+        (OutputStream::Stdout, "hello\n"),
+        (OutputStream::Stderr, "warn\n"),
+    ] {
+        fx.send(HostMsg::HostOutput {
+            id,
+            stream,
+            data: data.into(),
+        });
+        assert_eq!(
+            fx.recv(),
+            GuestMsg::HostOutputAck {
+                id,
+                stream,
+                bytes: data.len() as u32
+            }
+        );
+    }
+    fx.send(HostMsg::HostOutput {
+        id,
+        stream: OutputStream::Stdout,
+        data: b"bye\n".to_vec(),
+    });
+    fx.send(HostMsg::HostExited {
+        id,
+        status: ExitStatus::Code(7),
+    });
+    // The output before the exit, and EOF on the pipes once it is reported.
+    let (status, out, err) = output(child);
+    assert_eq!(status.code(), Some(7));
+    assert_eq!(out, "hello\nbye\n");
+    assert_eq!(err, "warn\n");
+}
+
+#[test]
+fn signals_both_ways() {
+    let mut fx = Fixture::new("signals", true);
+    let child = fx.shim("ws", &["-e", "1"], &[]);
+    let id = fx.host_spawn().id;
+    fx.send(HostMsg::HostStarted { id });
+    thread::sleep(Duration::from_millis(100));
+    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGUSR1] {
+        // SAFETY: plain syscall to our child.
+        unsafe { libc::kill(child.id() as i32, sig) };
+        assert_eq!(
+            fx.recv(),
+            GuestMsg::HostSignal {
+                id,
+                signal: sig as u8
+            }
+        );
+    }
+    fx.send(HostMsg::HostExited {
+        id,
+        status: ExitStatus::Signal(libc::SIGTERM as u8),
+    });
+    let (status, _, _) = output(child);
+    assert_eq!(status.signal(), Some(libc::SIGTERM));
+}
+
+#[test]
+fn host_fallback_runs_the_guest_node_with_stdin_untouched() {
+    let mut fx = Fixture::new("fallback", true);
+    let mut child = fx.shim("ws", &["app.js", "x"], &[]);
+    let id = fx.host_spawn().id;
+    child.stdin.take().unwrap().write_all(b"kept\n").unwrap();
+    fx.send(HostMsg::HostFallback {
+        id,
+        reason: "test".into(),
+    });
+    let (status, out, _) = output(child);
+    assert_eq!(status.code(), Some(3));
+    assert_eq!(out, "guest node: app.js x\nkept\n");
+}
+
+#[test]
+fn prechecks_send_it_to_the_guest() {
+    let fx = Fixture::new("precheck", true);
+    for (cwd, args, env) in [
+        ("ws", &["--inspect", "app.js"][..], &[][..]),
+        ("ws", &["app.js"], &[("WEBPOD_NODE", "guest")][..]),
+        ("ws", &["app.js"], &[("NODE_OPTIONS", "--cpu-prof")][..]),
+        ("ws", &["app.js"], &[("NODE_CHANNEL_FD", "3")][..]),
+        // Not on the host's file systems: the agent refuses at once.
+        ("ws/excluded", &["../app.js"], &[][..]),
+        (".", &["-e", "1"], &[][..]),
+    ] {
+        let mut child = fx.shim(cwd, args, env);
+        drop(child.stdin.take());
+        let (status, out, _) = output(child);
+        assert_eq!(status.code(), Some(3), "{args:?} {env:?}");
+        assert!(out.starts_with("guest node: "), "{out}");
+    }
+    fx.quiet(100);
+}
+
+#[test]
+fn fallback_table_of_the_project() {
+    let fx = Fixture::new("table", true);
+    let root = fx.dir.join("root/workspace/.webpod");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("host-exec.json"), r#"{ "guest": ["app"] }"#).unwrap();
+    let mut child = fx.shim("ws", &["app.js"], &[]);
+    drop(child.stdin.take());
+    assert_eq!(output(child).0.code(), Some(3));
+    fx.quiet(100);
+}
+
+#[test]
+fn without_host_mode_node_stays_in_the_guest() {
+    let fx = Fixture::new("noinfo", false);
+    let mut child = fx.shim("ws", &["app.js"], &[]);
+    drop(child.stdin.take());
+    assert_eq!(output(child).0.code(), Some(3));
+    fx.quiet(100);
+}
+
+#[test]
+fn a_killed_shim_kills_the_host_process() {
+    let mut fx = Fixture::new("killed", true);
+    let mut child = fx.shim("ws", &["app.js"], &[]);
+    let id = fx.host_spawn().id;
+    fx.send(HostMsg::HostStarted { id });
+    thread::sleep(Duration::from_millis(100));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(
+        fx.recv(),
+        GuestMsg::HostSignal {
+            id,
+            signal: libc::SIGKILL as u8
+        }
+    );
+}
+
+#[test]
+fn host_gone_before_and_after_the_start() {
+    // Before HostStarted: the guest's node runs it.
+    let mut fx = Fixture::new("gone1", true);
+    let mut child = fx.shim("ws", &["app.js"], &[]);
+    fx.host_spawn();
+    drop(child.stdin.take());
+    drop(fx.tx.take());
+    let (status, out, _) = output(child);
+    assert_eq!(status.code(), Some(3));
+    assert!(out.starts_with("guest node: app.js"));
+    // After: it ends as by SIGHUP.
+    let mut fx = Fixture::new("gone2", true);
+    let child = fx.shim("ws", &["app.js"], &[]);
+    let id = fx.host_spawn().id;
+    fx.send(HostMsg::HostStarted { id });
+    thread::sleep(Duration::from_millis(100));
+    drop(fx.tx.take());
+    assert_eq!(output(child).0.signal(), Some(libc::SIGHUP));
+}
+
+#[test]
+fn resume_drops_host_mode_until_the_new_host_says() {
+    let mut fx = Fixture::new("resume", true);
+    fx.send(HostMsg::Resume);
+    assert!(matches!(fx.recv(), GuestMsg::Hello { .. }));
+    let mut child = fx.shim("ws", &["app.js"], &[]);
+    drop(child.stdin.take());
+    assert_eq!(output(child).0.code(), Some(3));
+}
+
+#[test]
+fn terminal_raw_mode_and_size() {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let mut fx = Fixture::new("tty", true);
+    let (mut master, mut slave) = (-1, -1);
+    let ws = libc::winsize {
+        ws_row: 24,
+        ws_col: 80,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: valid out-pointers; name and termios may be null.
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &ws,
+            )
+        },
+        0
+    );
+    // SAFETY: both were just returned by openpty and are owned here only.
+    let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+    let lflag = || {
+        // SAFETY: termios is plain old data; tcgetattr fills it.
+        let mut t: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::tcgetattr(slave.as_raw_fd(), &mut t) }, 0);
+        t.c_lflag
+    };
+    let child = Command::new(fx.dir.join("bin/node"))
+        .args(["app.js"])
+        .current_dir(fx.dir.join("ws"))
+        .env("WEBPOD_HOSTEXEC_SOCK", fx.dir.join("hx.sock"))
+        .env("WEBPOD_AGENT_SYSROOT", fx.dir.join("root"))
+        .stdin(Stdio::from(slave.try_clone().unwrap()))
+        .stdout(Stdio::from(slave.try_clone().unwrap()))
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let req = fx.host_spawn();
+    assert_eq!(req.tty, [true, true, false]);
+    assert_eq!((req.size.cols, req.size.rows), (80, 24));
+    let id = req.id;
+    fx.send(HostMsg::HostStarted { id });
+    assert_ne!(lflag() & libc::ICANON, 0);
+    fx.send(HostMsg::HostTty {
+        id,
+        fd: 0,
+        raw: true,
+    });
+    let start = Instant::now();
+    while lflag() & libc::ICANON != 0 {
+        assert!(start.elapsed() < TIMEOUT, "raw mode not set");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let ws = libc::winsize {
+        ws_row: 30,
+        ws_col: 100,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: TIOCSWINSZ reads a winsize; kill is a plain syscall to our child.
+    unsafe {
+        libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &ws);
+        libc::kill(child.id() as i32, libc::SIGWINCH);
+    }
+    assert_eq!(
+        fx.recv(),
+        GuestMsg::HostResize {
+            id,
+            size: webpod_agent_proto::PtySize {
+                cols: 100,
+                rows: 30
+            }
+        }
+    );
+    fx.send(HostMsg::HostExited {
+        id,
+        status: ExitStatus::Code(0),
+    });
+    assert_eq!(output(child).0.code(), Some(0));
+    // The terminal is as it was.
+    assert_ne!(lflag() & libc::ICANON, 0);
+}

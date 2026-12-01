@@ -1,0 +1,459 @@
+//! The \`node\` shim (host mode): \`/usr/local/bin/node\` is this binary. It checks whether the
+//! process can run on the host; if so it hands itself to the
+//! agent (src/hostexec.rs) and waits, forwarding signals, then exits as the host process did. Anything
+//! else, or a Fallback from the host, runs the guest's node (\`execv\`, argv and env untouched).
+
+use std::ffi::CString;
+use std::io::{self, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+
+use webpod_agent_proto::ExitStatus;
+
+use crate::hostexec::{ToAgent, ToShim, read_frame, socket_path};
+use crate::sys;
+
+/// The guest's node: \`WEBPOD_GUEST_NODE\`, else this.
+const GUEST_NODE: &str = "/usr/libexec/webpod/node";
+
+/// Signals the shim passes on (SIGWINCH: the agent reads the new size).
+const FORWARDED: [libc::c_int; 8] = [
+    libc::SIGINT,
+    libc::SIGTERM,
+    libc::SIGHUP,
+    libc::SIGQUIT,
+    libc::SIGUSR1,
+    libc::SIGUSR2,
+    libc::SIGCONT,
+    libc::SIGWINCH,
+];
+
+/// Options host mode runs with; with a value (\`--opt v\` or \`--opt=v\`) or without.
+const WITH_VALUE: &[&str] = &[
+    "-e",
+    "--eval",
+    "-p",
+    "--print",
+    "-r",
+    "--require",
+    "--import",
+    "--input-type",
+    "-C",
+    "--conditions",
+    "--title",
+    "--disable-warning",
+    "--unhandled-rejections",
+    "--dns-result-order",
+    "--experimental-default-type",
+    "--redirect-warnings",
+];
+const FLAGS: &[&str] = &[
+    "--enable-source-maps",
+    "--no-warnings",
+    "--trace-warnings",
+    "--no-deprecation",
+    "--trace-deprecation",
+    "--throw-deprecation",
+    "--pending-deprecation",
+    "--trace-uncaught",
+    "--preserve-symlinks",
+    "--preserve-symlinks-main",
+    "--experimental-vm-modules",
+    "--experimental-require-module",
+    "--no-experimental-require-module",
+    "--experimental-detect-module",
+    "--no-experimental-detect-module",
+    "--experimental-import-meta-resolve",
+    // tuning (the image's node wrapper adds them); nothing to do on the host.
+    "--no-maglev",
+    "--no-sparkplug",
+];
+/// \`--opt=v\` only (V8 tuning the host ignores).
+const WITH_EQUALS: &[&str] = &[
+    "--invocation-count-for-turbofan",
+    "--invocation-count-for-osr",
+    "--max-old-space-size",
+    "--max-semi-space-size",
+    "--stack-size",
+];
+
+/// Where host mode stands for this command line: the script, or why it cannot run on the host.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Plan {
+    /// \`script\`: the entry (None with -e / -p).
+    Host {
+        script: Option<String>,
+    },
+    Guest(String),
+}
+
+/// Checks the node options of \`args\` (argv without argv[0]) and NODE_OPTIONS.
+pub fn plan(args: &[String], node_options: Option<&str>, stdin_tty: bool) -> Plan {
+    let mut eval = false;
+    let check = |opts: &[String], in_env: bool, eval: &mut bool| -> Result<Option<usize>, String> {
+        let mut i = 0;
+        while i < opts.len() {
+            let a = opts[i].as_str();
+            if a == "--" {
+                return Ok(Some(i + 1));
+            }
+            if !a.starts_with('-') || a == "-" {
+                return Ok(Some(i));
+            }
+            let (name, has_value) = match a.split_once('=') {
+                Some((n, _)) => (n, true),
+                None => (a, false),
+            };
+            let name = if name == "-pe" { "-e" } else { name };
+            if matches!(name, "-e" | "--eval" | "-p" | "--print") {
+                *eval = true;
+            }
+            if WITH_VALUE.contains(&name) {
+                if !has_value {
+                    i += 1;
+                }
+            } else if !(FLAGS.contains(&name) && !has_value
+                || WITH_EQUALS.contains(&name) && has_value)
+            {
+                return Err(format!(
+                    "node option {a}{}",
+                    if in_env { " (NODE_OPTIONS)" } else { "" }
+                ));
+            }
+            i += 1;
+        }
+        Ok(None)
+    };
+    if let Some(env) = node_options {
+        let opts: Vec<String> = env.split_whitespace().map(str::to_string).collect();
+        if let Err(why) = check(&opts, true, &mut eval) {
+            return Plan::Guest(why);
+        }
+    }
+    match check(args, false, &mut eval) {
+        Err(why) => Plan::Guest(why),
+        Ok(Some(i)) if !eval && args.get(i).is_some_and(|s| s != "-") => Plan::Host {
+            script: Some(args[i].clone()),
+        },
+        Ok(_) if eval => Plan::Host { script: None },
+        Ok(_) if stdin_tty => Plan::Guest("the REPL".into()),
+        Ok(_) => Plan::Guest("a script on stdin".into()),
+    }
+}
+
+/// The package a path is in (\`node_modules/<name>\` or \`node_modules/@scope/name\`).
+fn package_of(path: &str) -> Option<String> {
+    let rest = &path[path.rfind("/node_modules/")? + "/node_modules/".len()..];
+    let mut parts = rest.split('/');
+    let first = parts.next()?;
+    if first.starts_with('@') {
+        Some(format!("{first}/{}", parts.next()?))
+    } else {
+        Some(first.to_string())
+    }
+}
+
+/// \`*\` within a path segment, \`**\` across them.
+fn glob(pattern: &str, path: &str) -> bool {
+    fn m(p: &[u8], s: &[u8]) -> bool {
+        match p {
+            [] => s.is_empty(),
+            [b'*', b'*', rest @ ..] => (0..=s.len()).any(|k| m(rest, &s[k..])),
+            [b'*', rest @ ..] => (0..=s.len())
+                .take_while(|&k| k == 0 || s[k - 1] != b'/')
+                .any(|k| m(rest, &s[k..])),
+            [c, rest @ ..] => s.first() == Some(c) && m(rest, &s[1..]),
+        }
+    }
+    m(pattern.as_bytes(), path.as_bytes())
+}
+
+/// The fallback tables ({ "guest": [pattern] }): the image's, the project's, the learned one. A
+/// pattern with a \`/\` is a glob on the entry's real path, one without names its package or file.
+fn listed(script: &str, root: &Path, home: Option<&str>) -> Option<String> {
+    let mut tables = vec![
+        root.join("etc/webpod/host-exec.json"),
+        root.join("workspace/.webpod/host-exec.json"),
+    ];
+    if let Some(home) = home {
+        tables.push(
+            root.join(home.trim_start_matches('/'))
+                .join(".cache/webpod/host-exec-fallback.json"),
+        );
+    }
+    let pkg = package_of(script);
+    let file = Path::new(script)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    for t in tables {
+        let Ok(text) = std::fs::read_to_string(&t) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        for p in v["guest"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p.as_str())
+        {
+            let hit = if p.contains('/') {
+                glob(p, script)
+            } else {
+                pkg.as_deref() == Some(p) || file == p
+            };
+            if hit {
+                return Some(format!("{p} in {}", t.display()));
+            }
+        }
+    }
+    None
+}
+
+fn trace(why: &str) {
+    if std::env::var_os("WEBPOD_NODE_TRACE").is_some() {
+        eprintln!("webpod: node runs in the guest: {why}");
+    }
+}
+
+/// Runs the guest's node in place of this process.
+fn exec_guest(argv: &[String], why: &str) -> ! {
+    trace(why);
+    // The mask is inherited across exec: what the shim blocked goes back.
+    // SAFETY: sigset_t is plain old data; the calls only read and write it.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::pthread_sigmask(libc::SIG_SETMASK, &set, std::ptr::null_mut());
+    }
+    let node = std::env::var("WEBPOD_GUEST_NODE").unwrap_or_else(|_| GUEST_NODE.into());
+    let c = |s: &str| CString::new(s).unwrap_or_default();
+    let path = c(&node);
+    let args: Vec<CString> = argv.iter().map(|a| c(a)).collect();
+    let mut ptrs: Vec<*const libc::c_char> = args.iter().map(|a| a.as_ptr()).collect();
+    ptrs.push(std::ptr::null());
+    // SAFETY: path and ptrs are NUL-terminated and outlive the call.
+    unsafe { libc::execv(path.as_ptr(), ptrs.as_ptr()) };
+    eprintln!("webpod: cannot run {node}: {}", io::Error::last_os_error());
+    std::process::exit(127);
+}
+
+fn exit_as(status: ExitStatus) -> ! {
+    match status {
+        ExitStatus::Code(c) => std::process::exit(c),
+        ExitStatus::Signal(s) => {
+            let sig = libc::c_int::from(s);
+            // SAFETY: back to the default action, unblocked, then raised: the parent sees WIFSIGNALED.
+            unsafe {
+                libc::signal(sig, libc::SIG_DFL);
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut set);
+                libc::sigaddset(&mut set, sig);
+                libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+                libc::raise(sig);
+            }
+            std::process::exit(128 + sig);
+        }
+    }
+}
+
+pub fn main() -> ! {
+    let argv: Vec<String> = std::env::args().collect();
+    let guest = |why: &str| -> ! { exec_guest(&argv, why) };
+    if std::env::var("WEBPOD_NODE").is_ok_and(|v| v == "guest") {
+        guest("WEBPOD_NODE=guest");
+    }
+    if std::env::var_os("NODE_CHANNEL_FD").is_some() {
+        guest("an IPC channel (NODE_CHANNEL_FD)");
+    }
+    let Ok(cwd) = std::env::current_dir() else {
+        guest("no cwd")
+    };
+    let cwd = cwd.to_string_lossy().into_owned();
+    let script = match plan(
+        &argv[1..],
+        std::env::var("NODE_OPTIONS").ok().as_deref(),
+        sys::isatty(0),
+    ) {
+        Plan::Guest(why) => guest(&why),
+        Plan::Host { script } => script.map(|s| {
+            let p = Path::new(&cwd).join(&s);
+            std::fs::canonicalize(&p)
+                .unwrap_or(p)
+                .to_string_lossy()
+                .into_owned()
+        }),
+    };
+    if let Some(s) = &script {
+        let root =
+            PathBuf::from(std::env::var_os("WEBPOD_AGENT_SYSROOT").unwrap_or_else(|| "/".into()));
+        if let Some(why) = listed(s, &root, std::env::var("HOME").ok().as_deref()) {
+            guest(&why);
+        }
+    }
+    let Ok(mut conn) = UnixStream::connect(socket_path()) else {
+        guest("no agent")
+    };
+
+    // Forwarded signals are taken by a thread (sigwait), so they are blocked before it starts.
+    // SAFETY: sigset_t is plain old data; pthread_sigmask only reads it.
+    let set = unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for s in FORWARDED {
+            libc::sigaddset(&mut set, s);
+        }
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        set
+    };
+    let env: Vec<(String, String)> = std::env::vars().collect();
+    let spawn = ToAgent::Spawn {
+        argv: argv.clone(),
+        env,
+        cwd,
+        entry: script,
+    };
+    let frame = spawn.to_frame();
+    let sent = sys::send_with_fds(conn.as_raw_fd(), &frame, &[0, 1, 2])
+        .and_then(|n| conn.write_all(&frame[n..]));
+    if sent.is_err() {
+        guest("the agent did not take the process");
+    }
+    let mut signals = match conn.try_clone() {
+        Ok(c) => c,
+        Err(_) => guest("no agent"),
+    };
+    std::thread::spawn(move || {
+        loop {
+            let mut sig = 0;
+            // SAFETY: set is a valid sigset_t; sig a valid out-pointer.
+            if unsafe { libc::sigwait(&set, &mut sig) } == 0
+                && signals
+                    .write_all(&ToAgent::Signal(sig as u8).to_frame())
+                    .is_err()
+            {
+                return;
+            }
+        }
+    });
+    let mut started = false;
+    loop {
+        let msg = read_frame(&mut conn)
+            .ok()
+            .flatten()
+            .and_then(|b| ToShim::decode(&b).ok());
+        match msg {
+            Some(ToShim::Started) => started = true,
+            Some(ToShim::Fallback(why)) if !started => guest(&why),
+            Some(ToShim::Fallback(_)) => {}
+            Some(ToShim::Exited(status)) => exit_as(status),
+            // The agent is gone: before the start nothing happened yet, after it the page went away.
+            None if !started => guest("the agent went away"),
+            None => exit_as(ExitStatus::Signal(libc::SIGHUP as u8)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn plans() {
+        let host = |p: Option<&str>| Plan::Host {
+            script: p.map(str::to_string),
+        };
+        assert_eq!(
+            plan(&s(&["app.js", "--inspect"]), None, false),
+            host(Some("app.js"))
+        );
+        assert_eq!(
+            plan(&s(&["-r", "x", "--no-warnings", "app.js"]), None, false),
+            host(Some("app.js"))
+        );
+        assert_eq!(plan(&s(&["-e", "1"]), None, false), host(None));
+        assert_eq!(plan(&s(&["-p", "1+1"]), None, false), host(None));
+        assert_eq!(plan(&s(&["--eval=1", "a"]), None, false), host(None));
+        assert_eq!(
+            plan(
+                &s(&[
+                    "--no-maglev",
+                    "--invocation-count-for-turbofan=3000",
+                    "a.js"
+                ]),
+                None,
+                false
+            ),
+            host(Some("a.js"))
+        );
+        assert_eq!(plan(&s(&["--", "-x.js"]), None, false), host(Some("-x.js")));
+        assert!(matches!(
+            plan(&s(&["--inspect", "app.js"]), None, false),
+            Plan::Guest(_)
+        ));
+        assert!(matches!(
+            plan(&s(&["--inspect-brk=9229", "app.js"]), None, false),
+            Plan::Guest(_)
+        ));
+        assert!(matches!(
+            plan(&s(&["--jitless", "app.js"]), None, false),
+            Plan::Guest(_)
+        ));
+        assert!(matches!(
+            plan(&s(&["--frobnicate", "app.js"]), None, false),
+            Plan::Guest(_)
+        ));
+        assert!(matches!(
+            plan(&s(&["app.js"]), Some("--cpu-prof"), false),
+            Plan::Guest(_)
+        ));
+        assert_eq!(
+            plan(
+                &s(&["app.js"]),
+                Some("--max-old-space-size=4096 -r ./x"),
+                false
+            ),
+            host(Some("app.js"))
+        );
+        assert!(matches!(plan(&s(&[]), None, true), Plan::Guest(_)));
+        assert!(matches!(plan(&s(&["-"]), None, false), Plan::Guest(_)));
+        assert!(matches!(plan(&s(&["-i"]), None, false), Plan::Guest(_)));
+    }
+
+    #[test]
+    fn tables() {
+        assert_eq!(
+            package_of("/w/node_modules/a/node_modules/@s/b/bin/x.js").as_deref(),
+            Some("@s/b")
+        );
+        assert_eq!(
+            package_of("/w/node_modules/next/dist/bin/next").as_deref(),
+            Some("next")
+        );
+        assert_eq!(package_of("/w/app.js"), None);
+        assert!(glob(
+            "**/node-gyp/**",
+            "/w/node_modules/node-gyp/bin/node-gyp.js"
+        ));
+        assert!(glob("/w/*.js", "/w/a.js"));
+        assert!(!glob("/w/*.js", "/w/d/a.js"));
+        let root = std::env::temp_dir().join(format!("webpod-shim-tables-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("workspace/.webpod")).unwrap();
+        std::fs::write(
+            root.join("workspace/.webpod/host-exec.json"),
+            r#"{ "guest": ["next", "**/tools/*.js"] }"#,
+        )
+        .unwrap();
+        assert!(listed("/workspace/node_modules/next/dist/bin/next", &root, None).is_some());
+        assert!(listed("/workspace/tools/gen.js", &root, None).is_some());
+        assert!(listed("/workspace/app.js", &root, None).is_none());
+        std::fs::remove_dir_all(root).ok();
+    }
+}

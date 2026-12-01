@@ -34,6 +34,17 @@
 //! variables for processes it spawns, then answers with [`GuestMsg::CaInstalled`] (plain file
 //! operations, fast). Distribution tools and JDK imports follow in the background and end with
 //! [`GuestMsg::CaSettled`] for the same request.
+//!
+//! Host mode: `node` in the guest is a shim that hands the
+//! process to the host, which runs it in the page. The host announces what it can run with
+//! [`HostMsg::HostExecInfo`] (only to agents that name `host-exec` in Hello); the agent then sends
+//! [`GuestMsg::HostSpawn`] with an id it chooses (its own space, not the host's Spawn ids). The host
+//! answers [`HostMsg::HostStarted`] or, before that only, [`HostMsg::HostFallback`] (the shim runs the
+//! guest's node instead). Output goes the other way than for Spawn: [`HostMsg::HostOutput`] within
+//! [`DEFAULT_WINDOW`] returned by [`GuestMsg::HostOutputAck`] once written. Stdin is read on demand:
+//! its credit starts at 0 and the host grants it with [`HostMsg::HostStdinAck`] while the process
+//! reads stdin, so the agent never takes bytes from fd 0 that the process did not ask for.
+//! [`HostMsg::HostExited`] comes after all output of the process.
 
 use std::fmt;
 
@@ -80,6 +91,35 @@ pub enum ExitStatus {
     Code(i32),
     /// Terminated by this signal number.
     Signal(u8),
+}
+
+/// What runs a host-mode process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostRunner {
+    Node = 1,
+}
+
+/// A process the guest hands to the host (host mode): the shim's own identity and stdio.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostSpawnRequest {
+    /// Chosen by the agent, unique per session.
+    pub id: u32,
+    pub runner: HostRunner,
+    /// As the shim got it; `argv[0]` is how it was called.
+    pub argv: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub cwd: String,
+    pub umask: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub groups: Vec<u32>,
+    /// The shim's pid and parent pid in the guest.
+    pub pid: u32,
+    pub ppid: u32,
+    /// Whether fd 0, 1 and 2 are terminals.
+    pub tty: [bool; 3],
+    /// The terminal's size; zeros when no fd is a terminal.
+    pub size: PtySize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -274,6 +314,45 @@ pub enum HostMsg {
         fstype: String,
         options: String,
     },
+    /// Host mode is available (agents with `host-exec`; sent again when it changes): the runners
+    /// it has, and the path prefixes its processes see (`mounts`, except under `excludes`). A
+    /// process whose cwd or entry is elsewhere runs in the guest.
+    HostExecInfo {
+        runners: Vec<String>,
+        mounts: Vec<String>,
+        excludes: Vec<String>,
+    },
+    /// The host runs HostSpawn `id`.
+    HostStarted {
+        id: u32,
+    },
+    /// The host does not run HostSpawn `id` (only before HostStarted): the guest's node runs it.
+    HostFallback {
+        id: u32,
+        reason: String,
+    },
+    /// Output of a host process, for the shim's fd 1 or 2.
+    HostOutput {
+        id: u32,
+        stream: OutputStream,
+        data: Vec<u8>,
+    },
+    /// Stdin credit: the agent may read and send this many more bytes of the shim's fd 0.
+    HostStdinAck {
+        id: u32,
+        bytes: u32,
+    },
+    /// Raw mode on (`raw`) or off for terminal `fd` (setRawMode).
+    HostTty {
+        id: u32,
+        fd: u8,
+        raw: bool,
+    },
+    /// The host process ended; after all its HostOutput.
+    HostExited {
+        id: u32,
+        status: ExitStatus,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -334,6 +413,33 @@ pub enum GuestMsg {
         req: u32,
         errno: i32,
         message: String,
+    },
+    /// The shim asks the host to run a process (after HostExecInfo).
+    HostSpawn(HostSpawnRequest),
+    /// Bytes of the shim's fd 0, within the credit HostStdinAck gave.
+    HostStdin {
+        id: u32,
+        data: Vec<u8>,
+    },
+    /// The shim's fd 0 is at EOF.
+    HostCloseStdin {
+        id: u32,
+    },
+    /// A signal for the host process (forwarded by the shim, or SIGKILL when the shim is gone).
+    HostSignal {
+        id: u32,
+        signal: u8,
+    },
+    /// The terminal changed size (the shim got SIGWINCH).
+    HostResize {
+        id: u32,
+        size: PtySize,
+    },
+    /// HostOutput written to the shim's fd: credit back.
+    HostOutputAck {
+        id: u32,
+        stream: OutputStream,
+        bytes: u32,
     },
 }
 
@@ -425,6 +531,19 @@ impl Writer<'_> {
     fn pty(&mut self, v: PtySize) -> &mut Self {
         self.u16(v.cols).u16(v.rows)
     }
+    fn strs(&mut self, v: &[String]) -> &mut Self {
+        self.u32(v.len() as u32);
+        for s in v {
+            self.str(s);
+        }
+        self
+    }
+    fn status(&mut self, v: ExitStatus) -> &mut Self {
+        match v {
+            ExitStatus::Code(code) => self.u8(0).i32(code),
+            ExitStatus::Signal(sig) => self.u8(1).u8(sig),
+        }
+    }
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -500,6 +619,16 @@ impl<'a> Reader<'a> {
             _ => Err(DecodeError::BadValue("output stream")),
         }
     }
+    fn strs(&mut self) -> Result<Vec<String>, DecodeError> {
+        (0..self.len()?).map(|_| self.str()).collect()
+    }
+    fn status(&mut self) -> Result<ExitStatus, DecodeError> {
+        match self.u8()? {
+            0 => Ok(ExitStatus::Code(self.i32()?)),
+            1 => Ok(ExitStatus::Signal(self.u8()?)),
+            _ => Err(DecodeError::BadValue("exit status")),
+        }
+    }
     fn finish<T>(self, v: T) -> Result<T, DecodeError> {
         if self.0.is_empty() {
             Ok(v)
@@ -526,6 +655,14 @@ mod tag {
     pub const H_MOUNT: u8 = 0x0e;
     pub const H_RESUME: u8 = 0x0f;
     pub const H_FS_REPLAY: u8 = 0x10;
+    pub const H_HOST_EXEC_INFO: u8 = 0x11;
+    pub const H_HOST_STARTED: u8 = 0x12;
+    pub const H_HOST_FALLBACK: u8 = 0x13;
+    pub const H_HOST_OUTPUT: u8 = 0x14;
+    pub const H_HOST_STDIN_ACK: u8 = 0x15;
+    pub const H_HOST_TTY: u8 = 0x16;
+    pub const H_HOST_EXITED: u8 = 0x17;
+    // 0x18-0x1f: reserved for host mode (HostChildSpawn, HostListen, ...).
 
     pub const G_HELLO: u8 = 0x81;
     pub const G_SPAWNED: u8 = 0x82;
@@ -539,6 +676,13 @@ mod tag {
     pub const G_CA_INSTALLED: u8 = 0x8a;
     pub const G_CA_SETTLED: u8 = 0x8b;
     pub const G_RESULT: u8 = 0x8c;
+    pub const G_HOST_SPAWN: u8 = 0x8d;
+    pub const G_HOST_STDIN: u8 = 0x8e;
+    pub const G_HOST_CLOSE_STDIN: u8 = 0x8f;
+    pub const G_HOST_SIGNAL: u8 = 0x90;
+    pub const G_HOST_RESIZE: u8 = 0x91;
+    pub const G_HOST_OUTPUT_ACK: u8 = 0x92;
+    // 0x93: reserved (HostChildEvent).
 }
 
 impl Message for HostMsg {
@@ -644,6 +788,37 @@ impl Message for HostMsg {
                     .str(fstype)
                     .str(options);
             }
+            HostMsg::HostExecInfo {
+                runners,
+                mounts,
+                excludes,
+            } => {
+                w.u8(tag::H_HOST_EXEC_INFO)
+                    .strs(runners)
+                    .strs(mounts)
+                    .strs(excludes);
+            }
+            HostMsg::HostStarted { id } => {
+                w.u8(tag::H_HOST_STARTED).u32(*id);
+            }
+            HostMsg::HostFallback { id, reason } => {
+                w.u8(tag::H_HOST_FALLBACK).u32(*id).str(reason);
+            }
+            HostMsg::HostOutput { id, stream, data } => {
+                w.u8(tag::H_HOST_OUTPUT)
+                    .u32(*id)
+                    .u8(*stream as u8)
+                    .bytes(data);
+            }
+            HostMsg::HostStdinAck { id, bytes } => {
+                w.u8(tag::H_HOST_STDIN_ACK).u32(*id).u32(*bytes);
+            }
+            HostMsg::HostTty { id, fd, raw } => {
+                w.u8(tag::H_HOST_TTY).u32(*id).u8(*fd).bool(*raw);
+            }
+            HostMsg::HostExited { id, status } => {
+                w.u8(tag::H_HOST_EXITED).u32(*id).status(*status);
+            }
         }
     }
 
@@ -722,6 +897,34 @@ impl Message for HostMsg {
                 target: r.str()?,
                 fstype: r.str()?,
                 options: r.str()?,
+            },
+            tag::H_HOST_EXEC_INFO => HostMsg::HostExecInfo {
+                runners: r.strs()?,
+                mounts: r.strs()?,
+                excludes: r.strs()?,
+            },
+            tag::H_HOST_STARTED => HostMsg::HostStarted { id: r.u32()? },
+            tag::H_HOST_FALLBACK => HostMsg::HostFallback {
+                id: r.u32()?,
+                reason: r.str()?,
+            },
+            tag::H_HOST_OUTPUT => HostMsg::HostOutput {
+                id: r.u32()?,
+                stream: r.stream()?,
+                data: r.bytes()?.to_vec(),
+            },
+            tag::H_HOST_STDIN_ACK => HostMsg::HostStdinAck {
+                id: r.u32()?,
+                bytes: r.u32()?,
+            },
+            tag::H_HOST_TTY => HostMsg::HostTty {
+                id: r.u32()?,
+                fd: r.u8()?,
+                raw: r.bool()?,
+            },
+            tag::H_HOST_EXITED => HostMsg::HostExited {
+                id: r.u32()?,
+                status: r.status()?,
             },
             t => return Err(DecodeError::UnknownTag(t)),
         };
@@ -973,6 +1176,47 @@ impl Message for GuestMsg {
                     w.str(warning);
                 }
             }
+            GuestMsg::HostSpawn(req) => {
+                w.u8(tag::G_HOST_SPAWN)
+                    .u32(req.id)
+                    .u8(req.runner as u8)
+                    .strs(&req.argv)
+                    .u32(req.env.len() as u32);
+                for (k, v) in &req.env {
+                    w.str(k).str(v);
+                }
+                w.str(&req.cwd)
+                    .u32(req.umask)
+                    .u32(req.uid)
+                    .u32(req.gid)
+                    .u32(req.groups.len() as u32);
+                for g in &req.groups {
+                    w.u32(*g);
+                }
+                w.u32(req.pid).u32(req.ppid);
+                for t in req.tty {
+                    w.bool(t);
+                }
+                w.pty(req.size);
+            }
+            GuestMsg::HostStdin { id, data } => {
+                w.u8(tag::G_HOST_STDIN).u32(*id).bytes(data);
+            }
+            GuestMsg::HostCloseStdin { id } => {
+                w.u8(tag::G_HOST_CLOSE_STDIN).u32(*id);
+            }
+            GuestMsg::HostSignal { id, signal } => {
+                w.u8(tag::G_HOST_SIGNAL).u32(*id).u8(*signal);
+            }
+            GuestMsg::HostResize { id, size } => {
+                w.u8(tag::G_HOST_RESIZE).u32(*id).pty(*size);
+            }
+            GuestMsg::HostOutputAck { id, stream, bytes } => {
+                w.u8(tag::G_HOST_OUTPUT_ACK)
+                    .u32(*id)
+                    .u8(*stream as u8)
+                    .u32(*bytes);
+            }
         }
     }
 
@@ -1037,6 +1281,55 @@ impl Message for GuestMsg {
             tag::G_CA_SETTLED => GuestMsg::CaSettled {
                 req: r.u32()?,
                 warnings: (0..r.len()?).map(|_| r.str()).collect::<Result<_, _>>()?,
+            },
+            tag::G_HOST_SPAWN => {
+                let id = r.u32()?;
+                let runner = match r.u8()? {
+                    1 => HostRunner::Node,
+                    _ => return Err(DecodeError::BadValue("host runner")),
+                };
+                let argv = r.strs()?;
+                let env = (0..r.len()?)
+                    .map(|_| Ok((r.str()?, r.str()?)))
+                    .collect::<Result<_, _>>()?;
+                let cwd = r.str()?;
+                let (umask, uid, gid) = (r.u32()?, r.u32()?, r.u32()?);
+                let groups = (0..r.len()?).map(|_| r.u32()).collect::<Result<_, _>>()?;
+                let (pid, ppid) = (r.u32()?, r.u32()?);
+                let tty = [r.bool()?, r.bool()?, r.bool()?];
+                GuestMsg::HostSpawn(HostSpawnRequest {
+                    id,
+                    runner,
+                    argv,
+                    env,
+                    cwd,
+                    umask,
+                    uid,
+                    gid,
+                    groups,
+                    pid,
+                    ppid,
+                    tty,
+                    size: r.pty()?,
+                })
+            }
+            tag::G_HOST_STDIN => GuestMsg::HostStdin {
+                id: r.u32()?,
+                data: r.bytes()?.to_vec(),
+            },
+            tag::G_HOST_CLOSE_STDIN => GuestMsg::HostCloseStdin { id: r.u32()? },
+            tag::G_HOST_SIGNAL => GuestMsg::HostSignal {
+                id: r.u32()?,
+                signal: r.u8()?,
+            },
+            tag::G_HOST_RESIZE => GuestMsg::HostResize {
+                id: r.u32()?,
+                size: r.pty()?,
+            },
+            tag::G_HOST_OUTPUT_ACK => GuestMsg::HostOutputAck {
+                id: r.u32()?,
+                stream: r.stream()?,
+                bytes: r.u32()?,
             },
             t => return Err(DecodeError::UnknownTag(t)),
         };
@@ -1302,6 +1595,43 @@ mod tests {
                     path: "/workspace/c".into(),
                 }],
             },
+            HostMsg::HostExecInfo {
+                runners: vec!["node".into()],
+                mounts: vec!["/workspace".into()],
+                excludes: vec!["/workspace/node_modules".into()],
+            },
+            HostMsg::HostExecInfo {
+                runners: vec![],
+                mounts: vec![],
+                excludes: vec![],
+            },
+            HostMsg::HostStarted { id: 3 },
+            HostMsg::HostFallback {
+                id: 4,
+                reason: "--inspect".into(),
+            },
+            HostMsg::HostOutput {
+                id: 3,
+                stream: OutputStream::Stderr,
+                data: b"err\n".to_vec(),
+            },
+            HostMsg::HostStdinAck {
+                id: 3,
+                bytes: DEFAULT_WINDOW,
+            },
+            HostMsg::HostTty {
+                id: 3,
+                fd: 0,
+                raw: true,
+            },
+            HostMsg::HostExited {
+                id: 3,
+                status: ExitStatus::Code(7),
+            },
+            HostMsg::HostExited {
+                id: 5,
+                status: ExitStatus::Signal(15),
+            },
         ]
     }
 
@@ -1407,6 +1737,42 @@ mod tests {
                 errno: 95,
                 message: "not supported".into(),
             },
+            GuestMsg::HostSpawn(HostSpawnRequest {
+                id: 1,
+                runner: HostRunner::Node,
+                argv: vec!["node".into(), "app.js".into(), "✓".into()],
+                env: vec![
+                    ("PATH".into(), "/usr/bin".into()),
+                    ("E".into(), String::new()),
+                ],
+                cwd: "/workspace/app".into(),
+                umask: 0o022,
+                uid: 1000,
+                gid: 1000,
+                groups: vec![1000, 27],
+                pid: 321,
+                ppid: 300,
+                tty: [true, true, false],
+                size: PtySize {
+                    cols: 132,
+                    rows: 43,
+                },
+            }),
+            GuestMsg::HostStdin {
+                id: 1,
+                data: vec![3, 4],
+            },
+            GuestMsg::HostCloseStdin { id: 1 },
+            GuestMsg::HostSignal { id: 1, signal: 9 },
+            GuestMsg::HostResize {
+                id: 1,
+                size: PtySize { cols: 80, rows: 24 },
+            },
+            GuestMsg::HostOutputAck {
+                id: 1,
+                stream: OutputStream::Stdout,
+                bytes: 12,
+            },
         ]
     }
 
@@ -1459,6 +1825,14 @@ mod tests {
         assert_eq!(
             HostMsg::decode_body(&[tag::H_OUTPUT_ACK, 0, 0, 0, 0, 3, 0, 0, 0, 0]),
             Err(DecodeError::BadValue("output stream"))
+        );
+        assert_eq!(
+            GuestMsg::decode_body(&[tag::G_HOST_SPAWN, 1, 0, 0, 0, 2]),
+            Err(DecodeError::BadValue("host runner"))
+        );
+        assert_eq!(
+            HostMsg::decode_body(&[tag::H_HOST_TTY, 1, 0, 0, 0, 0, 2]),
+            Err(DecodeError::BadValue("bool"))
         );
         // Huge element count must not allocate.
         let mut spawn = vec![tag::H_SPAWN, 0, 0, 0, 0, 0, 0, 0, 0];
