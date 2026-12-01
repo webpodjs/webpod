@@ -1,5 +1,6 @@
 // Boots Node's own lib on bindings of ours, in whatever realm this runs in (a Worker in the
 // browser, a vm context in the spike). Mirrors node.cc / node_realm.cc / node_builtins.cc.
+import { REDIRECT } from "./substitutes.js";
 // The realm's Function, taken before webpod_esm wraps the global one for user code.
 const BuiltinFunction = Function;
 
@@ -69,6 +70,7 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
     ctx.host.execArgv = cli.execArgv;
     ctx.host.cli = { ...(ctx.host.cli ?? {}), ...cli.options };
     routeEsmLoader(ctx);
+    redirectPackages(ctx);
     ctx.loop.callback(() => {
       if (!thread && !loadEnvFiles(ctx, cli.execArgv)) return;
       run(thread ? "internal/main/worker_thread" : cli.main ?? mainId);
@@ -104,6 +106,79 @@ function markStackFrames(fn, id, names) {
  * entry, --import, import() from Node's own code) and eval (--input-type=module -e, evalModules) go to webpod_esm instead, and so does require(esm)
  * (loadESMFromCJS's importSyncForRequire: webpod_esm's synchronous graphs).
  */
+// substitutes.js REDIRECT: a bare specifier naming one of these packages, installed, or a path another resolver found
+// to one of its entry points, resolves to the same version of another package: the one installed where node finds it
+// from the first's directory, else the substitutes' cache's (fetched on first use, complete with its dependencies);
+// without it, as it is. CommonJS here (Module._resolveFilename), ES modules in webpod_esm's resolve (ctx.redirect,
+// ctx.redirectPath). The target resolves as its own self-reference ("exports", node's conditions). Only an exact
+// package name, or a path under node_modules/<name>/, is looked at: no loader hook on every resolution.
+function redirectPackages(ctx) {
+  const { Module } = ctx.requireBuiltin("internal/modules/cjs/loader");
+  const vfs = ctx.host.vfs;
+  const td = new TextDecoder();
+  const readJson = (p) => { try { const fd = vfs.open(p, 0, 0); try { return JSON.parse(td.decode(vfs.readAll(fd))); } finally { vfs.close(fd); } } catch { return null; } };
+  const found = (dir, name, version) => {
+    for (const nm of Module._nodeModulePaths(dir)) {
+      const pj = readJson(nm + "/" + name + "/package.json");
+      if (pj && (version === undefined || pj.version === version)) return { dir: nm + "/" + name, pj };
+    }
+    return null;
+  };
+  // A fetched copy only with its dependencies (FETCH installs them into its node_modules).
+  const complete = (dir) => (dir && Object.keys(readJson(dir + "/package.json")?.dependencies ?? {}).every((d) => found(dir, d)) ? dir : null);
+  const memo = new Map();
+  /** For the package REDIRECT names installed at `pkgDir` (its package.json `pj`): { name, dir, entries } or null. */
+  const targetOf = (r, pkgDir, pj) => {
+    if (!memo.has(pkgDir)) {
+      const to = found(pkgDir.slice(0, pkgDir.lastIndexOf("/node_modules/")) || "/", r.use, pj.version)?.dir ?? complete(ctx.host.wasmPackage?.(r.use, pj.version)?.dir) ?? null;
+      ctx.trace("redirect", r.name + "@" + pj.version + " -> " + (to ?? "(none)"));
+      // Its entry points (main, the "." export's targets): a path another resolver found (vite's) is redirected too.
+      const leaves = (x) => (typeof x === "string" ? [x] : x && typeof x === "object" ? Object.values(x).flatMap(leaves) : []);
+      const ex = pj.exports && (typeof pj.exports === "string" || Array.isArray(pj.exports) || !Object.keys(pj.exports).some((k) => k.startsWith(".")) ? pj.exports : pj.exports?.["."]);
+      const entries = new Set([pj.main ?? "index.js", ...leaves(ex)].map((p) => pkgDir + "/" + p.replace(/^\.\//, "")));
+      memo.set(pkgDir, to && { name: r.use, dir: to, entries });
+    }
+    return memo.get(pkgDir);
+  };
+  // A bare specifier from a module in fromDir, or a resolved path that is one of such a package's entry points.
+  const bySpecifier = (specifier, fromDir) => {
+    const r = REDIRECT.find((x) => x.name === specifier);
+    const from = r && found(fromDir, r.name);
+    return from ? targetOf(r, from.dir, from.pj) : null;
+  };
+  const byPath = (path) => {
+    for (const r of REDIRECT) {
+      const i = path.lastIndexOf("/node_modules/" + r.name + "/");
+      if (i < 0) continue;
+      const pkgDir = path.slice(0, i + 14 + r.name.length), pj = readJson(pkgDir + "/package.json");
+      const t = pj?.name === r.name && targetOf(r, pkgDir, pj);
+      if (t && t.entries.has(path)) return t;
+    }
+    return null;
+  };
+  const self = (t) => ({ id: t.dir + "/package.json", filename: t.dir + "/package.json", paths: Module._nodeModulePaths(t.dir) });
+  const resolveFilename = Module._resolveFilename;
+  Module._resolveFilename = function _resolveFilename(request, parent, isMain, options) {
+    if (REDIRECT.some((x) => x.name === request)) {
+      const dir = parent?.filename ? parent.filename.slice(0, parent.filename.lastIndexOf("/")) || "/" : options?.paths?.[0] ?? ctx.host.cwd;
+      const t = bySpecifier(request, dir);
+      if (t) return resolveFilename.call(this, t.name, self(t), isMain);
+    }
+    const path = resolveFilename.call(this, request, parent, isMain, options);
+    const t = typeof path === "string" && path.includes("/node_modules/") && byPath(path);
+    return t ? resolveFilename.call(this, t.name, self(t), isMain) : path;
+  };
+  /** For webpod_esm's resolve: the specifier and parent to resolve instead of (specifier, parent), or null. */
+  ctx.redirect = (specifier, parentPath) => {
+    const t = bySpecifier(specifier, parentPath.slice(0, parentPath.lastIndexOf("/")) || "/");
+    return t && { specifier: t.name, parent: t.dir + "/package.json" };
+  };
+  ctx.redirectPath = (path) => {
+    const t = path.includes("/node_modules/") && byPath(path);
+    return t && { specifier: t.name, parent: t.dir + "/package.json" };
+  };
+}
+
 function routeEsmLoader(ctx) {
   const esm = ctx.internalBinding("webpod_esm");
   const L = ctx.requireBuiltin("internal/modules/esm/loader");

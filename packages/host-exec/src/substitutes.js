@@ -28,6 +28,13 @@ export const NAPI = [
   [/\/@rolldown\/binding-[^/]+\/rolldown-binding\.[^/]+\.node$/, "@rolldown/binding-wasm32-wasi", "rolldown-binding.wasi.cjs", "napi-rs"],
 ];
 
+// Packages loaded as another package of the same version (boot.js redirectPackages: a bare specifier's resolution):
+// sass-embedded, whose compiler is a native executable (Dart Sass on the Dart VM, spoken to over stdio), as sass, the
+// same Dart Sass compiled to JS with the same JS API (its sass.js has no --embedded: no EXEC substitute).
+export const REDIRECT = [
+  { name: "sass-embedded", use: "sass" },
+];
+
 /**
  * The executable substitute for `path` (its realpath `real`): null when the table has none, else the package to
  * run ({ pkg, version, bin }) or why not ({ reason }).
