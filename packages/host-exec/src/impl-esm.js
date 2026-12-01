@@ -10,6 +10,10 @@ import { impls } from "./impls.js";
 // The realm's own decoder (node's TextDecoder replaces the global during bootstrap).
 const td = new TextDecoder();
 const IMPORT_CALL = /\bimport\s*\(/;
+/** A module's `Function(` / `new Function(`: its callee becomes (__wp_function(<parent>)) (webpod_esm's Function). */
+const functionCallee = (n, parent, edits) => {
+  if (parent && n.callee.type === "Identifier" && n.callee.name === "Function") edits.push([n.callee.start, n.callee.end, "(__wp_function(" + parent + "))"]);
+};
 
 Object.assign(impls, {
   webpod_esm: (ctx) => {
@@ -88,7 +92,8 @@ Object.assign(impls, {
         }
       }
       if (IMPORT_CALL.test(src)) {
-        walk().simple(ast, { ImportExpression: (n) => { edits.push([n.start, n.source.start, "__wp_import("], [n.source.end, n.source.end, ", " + JSON.stringify(url)]); } });
+        const parent = JSON.stringify(url), made = (n) => functionCallee(n, parent, edits);
+        walk().simple(ast, { ImportExpression: (n) => { edits.push([n.start, n.source.start, "__wp_import("], [n.source.end, n.source.end, ", " + parent]); }, NewExpression: made, CallExpression: made });
       }
       edits.sort((a, b) => b[0] - a[0] || b[1] - a[1]);
       let out = src;
@@ -133,8 +138,8 @@ Object.assign(impls, {
       if (!IMPORT_CALL.test(src)) return src;
       let ast;
       try { ast = acorn().parse(src, { ecmaVersion: "latest", sourceType: "script", allowHashBang: true, allowReturnOutsideFunction: true, allowAwaitOutsideFunction: true }); } catch { return src; }
-      const edits = [];
-      walk().simple(ast, { ImportExpression: (n) => { edits.push([n.start, n.source.start, "__wp_import("]); if (parent) edits.push([n.source.end, n.source.end, ", " + parent]); } });
+      const edits = [], made = (n) => functionCallee(n, parent, edits);
+      walk().simple(ast, { ImportExpression: (n) => { edits.push([n.start, n.source.start, "__wp_import("]); if (parent) edits.push([n.source.end, n.source.end, ", " + parent]); }, NewExpression: made, CallExpression: made });
       edits.sort((a, b) => b[0] - a[0] || b[1] - a[1]);
       for (const [s, e, t] of edits) src = src.slice(0, s) + t + src.slice(e);
       return src;
@@ -145,26 +150,36 @@ Object.assign(impls, {
     // the realm's import(), which would resolve against the Worker's URL: its body is rewritten too. The global
     // Function and Function.prototype.constructor become a wrapper; functions are still made by the realm's.
     // Its import() resolves against the script that made the function, as in V8 (the active script at creation:
-    // prettier's bin imports "../internal/cli.mjs" relative to itself): the CommonJS module being run (scripts, kept
-    // by contextify's CommonJS compile), else the first file frame of the stack, else the cwd.
+    // prettier's bin imports "../internal/cli.mjs" relative to itself). A module's own `Function(` and
+    // `new Function(` (in a source with an import(), as such code is) are rewritten to name it:
+    // (__wp_function(<module>))(...), whatever the engine. Other callers get the first file frame of the stack
+    // (none in JavaScriptCore, which ignores //# sourceURL there), else the CommonJS module being run (scripts, kept
+    // by contextify's CommonJS compile), else the cwd.
     const NativeFunction = Function.prototype.constructor;
     const scripts = [];
+    // Frames of our own code have http(s) URLs, not paths; JavaScriptCore and SpiderMonkey have no message line.
     const callerFile = () => {
-      for (const line of String(new Error().stack).split("\n").slice(2)) {
+      for (const line of String(new Error().stack).split("\n")) {
         const m = /(?:\(|@|at )(\/[^():]+):\d+:\d+\)?\s*$/.exec(line);
         if (m) return m[1];
       }
       return undefined;
     };
-    const HookedFunction = function Function(...args) {
+    const withReferrer = (args, referrer) => {
       if (args.length) {
         const body = String(args[args.length - 1]);
         if (IMPORT_CALL.test(body)) {
-          const file = scripts.length ? scripts[scripts.length - 1] : callerFile();
+          const file = typeof referrer === "function" ? referrer() : referrer;
           args[args.length - 1] = rewriteScript(body, file ? JSON.stringify(file) : undefined);
         }
       }
-      return Reflect.construct(NativeFunction, args, new.target ?? NativeFunction);
+      return args;
+    };
+    const HookedFunction = function Function(...args) {
+      return Reflect.construct(NativeFunction, withReferrer(args, () => callerFile() ?? scripts[scripts.length - 1]), new.target ?? NativeFunction);
+    };
+    g.__wp_function = (parent) => function Function(...args) {
+      return Reflect.construct(NativeFunction, withReferrer(args, parent.startsWith("file:") ? fileURLToPath(parent) : parent));
     };
     Object.defineProperty(HookedFunction, "prototype", { value: NativeFunction.prototype });
     Object.defineProperty(g, "Function", { value: HookedFunction, writable: true, configurable: true, enumerable: false });
