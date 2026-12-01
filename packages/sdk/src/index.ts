@@ -1,5 +1,6 @@
 // @webpodjs/sdk: high-level JS API (Pod.boot / spawn / fs / net).
-export { Pod } from "./pod.js";
+import { Pod } from "./pod.js";
+export { Pod };
 export type { PodNet } from "./pod.js";
 export type { PodSocket } from "./net/client.js";
 export type { ExposeOptions } from "./net/preview.js";
@@ -50,3 +51,11 @@ export { SIGNAL_NUMBERS } from "./types.js";
 export type * from "./types.js";
 
 export const VERSION = "0.0.0";
+
+/**
+ * The SDK's own execution origin for this version (docs/deploy.md, "Execution origin"): where pods
+ * with host processes run by default (Pod.defaultExecutionOrigin). Its assets are under the same
+ * version: relative to this page, ../engine/, ../fs-worker/, ../net-worker/, ../host-exec/.
+ */
+export const DEFAULT_EXECUTION_ORIGIN = `https://webpodexec.top/webpod/v${VERSION}/sdk/exec-frame.html`;
+Pod.defaultExecutionOrigin = DEFAULT_EXECUTION_ORIGIN;

@@ -20,7 +20,7 @@ export interface NetWorkerSpec {
 }
 
 /** Callbacks that work in execution-origin mode (they run in the app's page). */
-export const CALLBACKS = ["engine.onLog", "engine.onConsole", "engine.fs.options.onLog", "engine.net.options.onLog", "network.relay.getToken"] as const;
+export const CALLBACKS = ["engine.onLog", "engine.onConsole", "engine.fs.options.onLog", "engine.net.options.onLog", "network.relay.getToken", "hostExec.onLog"] as const;
 export type CallbackPath = (typeof CALLBACKS)[number];
 
 const HINTS: Record<string, string> = {
@@ -31,6 +31,10 @@ const HINTS: Record<string, string> = {
   "engine.mounts": "page-side file systems cannot serve the guest from another origin; not supported there",
   "engine.createWorkspaceFs": "the workspace's page side runs in the execution origin; leave it out",
   backend: "a custom backend runs in the app's page: boot without executionOrigin",
+  "hostExec.createWorker": "host Workers are created in the execution origin; leave it out",
+  "hostExec.preflight": "the execution origin checks itself; leave it out",
+  "hostExec.tree": "pass hostExec.tree as a URL (relative to the execution origin's page) or an ArrayBuffer; a SharedArrayBuffer cannot cross origins",
+  "hostExec.sources": "host Workers there may not fetch (CSP connect-src 'none'): the frame fetches node-lib.json for them; leave hostExec.sources out or give its URL",
 };
 
 const isSpec = (v: unknown): v is { url: string } => typeof v === "object" && v !== null && typeof (v as { url?: unknown }).url === "string" && !("worker" in v) && !("attach" in v);
@@ -47,6 +51,8 @@ export function splitBootOptions(options: BootOptions, origin: string): { spec: 
   for (const key of ["prepared", "blocks", "mounts"]) {
     if (engine?.[key] !== undefined) throw new WebPodError("UNSUPPORTED", `engine.${key} ${where}: ${HINTS[`engine.${key}`]}`);
   }
+  if (typeof SharedArrayBuffer === "function" && options.hostExec?.tree instanceof SharedArrayBuffer) throw new WebPodError("UNSUPPORTED", `hostExec.tree ${where}: ${HINTS["hostExec.tree"]}`);
+  if (options.hostExec?.sources === false) throw new WebPodError("UNSUPPORTED", `hostExec.sources: false ${where}: ${HINTS["hostExec.sources"]}`);
   const callbacks: Partial<Record<CallbackPath, (...a: never[]) => unknown>> = {};
   const walk = (value: unknown, path: string, seen: Set<unknown>): unknown => {
     if (typeof value === "function") {
