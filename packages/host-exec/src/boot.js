@@ -90,7 +90,8 @@ function markStackFrames(fn, id, names) {
 /**
  * Node's ESM loader (ModuleJob over module_wrap) is not ours: the realm's native ESM engine is (design §6).
  * Every caller reaches the loader through getOrInitializeCascadedLoader(), so its import() (an ESM main
- * entry, --import, import() from Node's own code) goes to webpod_esm instead.
+ * entry, --import, import() from Node's own code) goes to webpod_esm instead, and so does require(esm)
+ * (loadESMFromCJS's importSyncForRequire: webpod_esm's synchronous graphs).
  */
 function routeEsmLoader(ctx) {
   const esm = ctx.internalBinding("webpod_esm");
@@ -98,7 +99,7 @@ function routeEsmLoader(ctx) {
   const get = L.getOrInitializeCascadedLoader;
   L.getOrInitializeCascadedLoader = () => {
     const loader = get();
-    if (!loader.__webpod) Object.assign(loader, { __webpod: true, import: (specifier, parentURL) => esm.importModule(specifier, parentURL) });
+    if (!loader.__webpod) Object.assign(loader, { __webpod: true, import: (specifier, parentURL) => esm.importModule(specifier, parentURL), importSyncForRequire: esm.importSyncForRequire });
     return loader;
   };
 }
@@ -146,6 +147,11 @@ export function parseNodeArgv(argv, info) {
     if (a === "--") { i++; break; }
     if (!a.startsWith("-") || a === "-") break;
     execArgv.push(a);
+    // Options node's lib reads that host mode honours (getOptionValue): require(esm) and its format detection.
+    const flag = /^--(no-)?(experimental-require-module|experimental-detect-module)$/.exec(a);
+    if (flag) options["--" + flag[2]] = !flag[1];
+    else if (a.startsWith("--trace-require-module=")) options["--trace-require-module"] = a.slice(a.indexOf("=") + 1);
+    else if (a === "--trace-require-module" && i + 1 < rest.length) { options["--trace-require-module"] = rest[++i]; execArgv.push(rest[i]); }
   }
   return { argv: [exec, ...rest.slice(i)], execArgv, options, main };
 }
@@ -165,6 +171,13 @@ function v8StyleStack(err) {
   try { Object.defineProperty(err, "stack", { value: head + "\n" + frames.join("\n"), writable: true, configurable: true }); } catch {}
 }
 
+function unsupportedCause(err) {
+  for (let e = err, n = 0; e && n < 64; e = e.cause, n++) {
+    if (e.code === "ERR_WEBPOD_HOST_UNSUPPORTED" || (n > 0 && /^webpod: .+ is not supported in host mode/.test(e.message))) return e;
+  }
+  return null;
+}
+
 /** errors.triggerUncaughtException: process._fatalException, else print as node does and exit. */
 export function fatal(ctx, err, fromPromise) {
   const process = ctx.process;
@@ -174,10 +187,14 @@ export function fatal(ctx, err, fromPromise) {
   try { handled = process._fatalException(err, fromPromise); } catch (e) { ctx.host.write(2, String(e?.stack ?? e) + "\n"); ctx.host.exit(7); return; }
   // Handled, or it exited (a worker thread's handler ends with process.exit(), which never returns in node).
   if (handled || ctx.loop.exiting) return;
-  // Something host mode cannot do: the owner falls back to regular node.
-  if (err?.code === "ERR_WEBPOD_HOST_UNSUPPORTED" && ctx.host.fallback) {
+  // Something host mode cannot do: the owner falls back to regular node. Also when it is
+  // what the error was caused by: napi-rs loaders catch each failed attempt (our dlopen's among them) and throw
+  // "Cannot find native binding" with copies of those errors (their messages only) chained as its cause (oxlint,
+  // which has no wasm build).
+  const unsupported = unsupportedCause(err);
+  if (unsupported && ctx.host.fallback) {
     ctx.loop.exiting = true;
-    ctx.host.fallback(String(err.message).replace(/^webpod: /, "").replace(/ \(WEBPOD_NODE=guest.*$/, ""));
+    ctx.host.fallback(String(unsupported.message).replace(/^webpod: /, "").replace(/ \(WEBPOD_NODE=guest.*$/, ""));
     return;
   }
   let text;

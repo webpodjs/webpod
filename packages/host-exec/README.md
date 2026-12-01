@@ -25,6 +25,17 @@ too: the page's connections to a listening process (pod.fetch, previews, their W
 processes with each other (`src/unix-socket.js`), not with the guest's. `fs.watch` takes the FS Worker's event stream of each mount (below); `fs.watchFile` polls stat over 9P. ES modules load from blob: URLs; the Service Worker loader of design §6 replaces
 `host.importModule` / `host.moduleUrl` in `src/worker.js` later. Module graphs with cycles are unsupported until then.
 
+`require()` of an ES module (Node 22.12+'s require(esm), `process.features.require_module`) cannot use the realm's module
+engine, which evaluates only asynchronously: `src/impl-esm.js` loads such a graph itself, synchronously (node's
+`importSyncForRequire`, reached through `loadESMFromCJS`). Each module is compiled to a generator whose first step
+instantiates it and whose second evaluates it; its import bindings are getters of the scope it runs in, so they are
+live. Node's rules hold: a `"module.exports"` export is what require() returns, a default export gets the
+`__esModule` facade, a graph with top-level await is `ERR_REQUIRE_ASYNC_MODULE` before anything in it runs (a later
+`import()` loads it as usual), and a cycle through require() is `ERR_REQUIRE_CYCLE_MODULE`; the `module-sync` export
+condition and `--no-experimental-require-module` are node's lib's own. Both ways share instances: a module require()
+loaded is imported as a facade over its namespace (`import()` returns the namespace itself), and every module the
+realm loads is behind a small wrapper that records its namespace once evaluated, for a later require().
+
 ## Build
 
 ```sh
@@ -72,7 +83,7 @@ modes, nlink, sha1; the lockfile). `PW_IGNORE_HTTPS_ERRORS=1` behind a TLS-inspe
 The 9P server of these tests is in memory: their timings are not those of the FS Worker on OPFS.
 
 `test/cases.js`: `node -e` / `-p`, stdin, scripts, exit codes (exit, exitCode, uncaught exceptions and
-rejections, handlers), CommonJS, ES modules (TLA, `import()` from CommonJS, `"type": "module"`, exports maps),
+rejections, handlers), CommonJS, ES modules (TLA, `import()` from CommonJS, `"type": "module"`, exports maps, extensionless files), require(esm),
 fs over 9P (sync, callbacks, promises, streams, symlinks, binary data, opendir), fs.watch (files, directories,
 recursive, another process's changes, fs.promises.watch) and fs.watchFile, process, timers and their order, child
 processes (spawnSync with input, spawn, a child seeing the parent's writes, fork and stdio 'ipc' with json and
@@ -129,9 +140,10 @@ Worker -> its owner (the port, or the controller):
 - `{ type: "out", fd: 1 | 2, data: Uint8Array }` (transferred), then `{ type: "exit", code, signal: null }`
   after every `out`.
 - `{ type: "fallback", reason, rerun }` instead of the exit: an uncaught
-  `ERR_WEBPOD_HOST_UNSUPPORTED` (what host mode cannot do: an addon without a substitute,...). `rerun` is true when
-  the process had no side effect yet (no output, no file system change, no child, no socket): it may run again from
-  the start on regular node. Otherwise the owner ends it (the SDK: exit code 70).
+  `ERR_WEBPOD_HOST_UNSUPPORTED` (what host mode cannot do: an addon without a substitute,...), or an uncaught error whose
+  `cause` chain has one (napi-rs loaders rethrow "Cannot find native binding" over copies of their attempts' errors).
+  `rerun` is true when the process had no side effect yet (no output, no file system change, no child, no socket): it
+  may run again from the start on regular node. Otherwise the owner ends it (the SDK: exit code 70).
 - `{ type: "signals", signals: [number] }`: the signals the process has handlers for, whenever that changes.
 - `{ type: "tty", fd, raw }`: `setRawMode` of a terminal fd (the owner sets the terminal).
 - `{ type: "stdin-want", bytes }` (with `stdinDemand`): a read of fd 0 found the pipe empty and waits for up to
@@ -250,3 +262,9 @@ V8's shape (`Name: message` and `at` frames); errors printed by `console.log(err
 
 When a host process ends, its child processes end with it, detached ones too (no init adopts an orphan here: nobody
 could reap it or take its output): a CLI that starts a detached background service and exits loses the service.
+
+require(esm): a module the realm has linked but not started evaluating (an `import` graph still on its way) is
+evaluated by node when something require()s it; here require() loads another instance of it. A module of a
+require()d graph seen from the realm's modules updates their bindings when it assigns one of its exported variables
+(not when it changes one through `for (x of...)` or `for (x in...)`). A required module's own stack frames name its
+file in V8 only (JSC and SpiderMonkey show evaluated code there, as for CommonJS modules).
