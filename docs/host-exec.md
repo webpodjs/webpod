@@ -19,7 +19,7 @@ node (v22.23.5), on webpod's bindings (`@webpodjs/host-exec`):
 | Files | the guest's `/workspace`, through the FS Worker and live: what the guest writes there is visible at once, and the other way round. `$HOME` (`/root`) and `/tmp` are shared with the guest when the image declares host shares (`node-fast`, below), read-only otherwise. The rest of `/` is a read-only tree with npm's files |
 | Network | sockets go through the pod's net Worker: the guest's routes, deny rules, CORS proxy and relay |
 | Ports | the guest's port space: a host process listening on 5173 holds that port in the guest too (`curl localhost:5173` there reaches it), and previews and `pod.fetch` reach it; a host process's `localhost:<port>` reaches the guest's servers |
-| Children | a node child (a script whose shebang is node, `sh -c` of one simple command that runs one) is another host process; esbuild, rollup, rolldown and lightningcss run as their wasm builds; anything else (shell scripts, `git`, native programs) runs in the guest, with its stdio, exit code and signals passed through |
+| Children | a node child (a script whose shebang is node, `sh -c` of one simple command that runs one) is another host process, a `fork()` child too, with its IPC channel; esbuild, rollup, rolldown and lightningcss run as their wasm builds; anything else (shell scripts, `git`, native programs) runs in the guest, with its stdio, exit code and signals passed through |
 | Exit | exit codes and signals as node's; a process that meets something host mode cannot do runs again in the guest if nothing visible happened yet, else it exits with code 70 (below) |
 
 Host processes start in two ways:
@@ -260,6 +260,7 @@ privileges: its OPFS and IndexedDB, same-origin requests with its cookies. So:
 | `/proc`, `os` | no `/proc/self` of their own; `os.cpus()` is the device's cores, memory figures are estimates |
 | File system | the same files; `fs.watch` reports the FS Worker's change events (the guest's, the page's and other processes' changes too), not inotify's |
 | Locks | `flock` excludes between guest processes, not between the guest and host processes |
+| IPC | `fork()` and `stdio: "ipc"` between host processes, `json` and `advanced` serialization; no handles (`send(message, socket)`); a child with a channel that would run in the guest makes its parent fall back |
 | Unix sockets | not yet: `listen(path)` and `connect(path)` fail with ENOTSUP |
 | Timing | `process.nextTick` and Promise ordering is close to node's, not exact; `AsyncLocalStorage` does not follow `await` |
 | Stacks | as node's on V8 (Chromium); on JavaScriptCore (Safari) `Error.stack` is JSC's, and an uncaught error is printed in V8's shape |
@@ -270,8 +271,6 @@ privileges: its OPFS and IndexedDB, same-origin requests with its cookies. So:
 
 Being worked on; the task that closes one updates this list when it is merged:
 
-- `child_process.fork` and `stdio: "ipc"`: such a child runs in the guest (vitest's default
-  `forks` pool, tsx's CLI).
 - `worker_threads`: no `new Worker` yet (pnpm, vitest's `threads` pool, `module.register`
   loaders such as tsx's).
 - Unix sockets between host processes.
