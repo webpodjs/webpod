@@ -31,6 +31,7 @@ export interface BootMessage {
   devices: DeviceSpec[];
   incoming?: true;
   tbSize?: number;
+  constrained?: true;
 }
 
 export type DeviceClass = "console" | "agent" | "net" | "blk" | "9p" | "qmp";
@@ -149,6 +150,11 @@ export interface PodHostOptions {
   incoming?: boolean;
   /** TCG translation buffer in MiB (QEMU-Wasm: committed whole, part of the engine's memory). Engine default when unset. */
   tbSize?: number;
+  /**
+   * A phone or tablet (the SDK's constrainedDevice()): the engine keeps a smaller JIT cache. An
+   * engine Worker cannot tell an iPad asking for desktop pages from a Mac (no maxTouchPoints).
+   */
+  constrained?: boolean;
   /** An engine Worker started ahead with `PodHost.prepare` (its manifest replaces manifestUrl's). */
   prepared?: PreparedEngine;
   /**
@@ -462,6 +468,7 @@ export class PodHost {
       devices: specs,
       ...(options.incoming ? { incoming: true as const } : {}),
       ...(options.tbSize ? { tbSize: options.tbSize } : {}),
+      ...(options.constrained ? { constrained: true as const } : {}),
     };
     worker.postMessage({ type: "boot", ...boot, assets });
     const deadline = visibleDeadline(options.bootTimeoutMs ?? 60000, (note) => new WebPodError("ENGINE_UNAVAILABLE", `engine did not report its channels${note}`));

@@ -46,9 +46,13 @@ Host -> engine:
   devices: DeviceSpec[],
   assets: Record<string, string>,
   incoming?: true, // start paused (-incoming defer): memory snapshot restore
-  tbSize?: number } // QEMU-Wasm: TCG buffer in MiB (default 256; 32..2048). It
+  tbSize?: number, // QEMU-Wasm: TCG buffer in MiB (default 256; 32..2048). It
                                         // is committed whole: the engine's memory is RAM + tbSize
                                         // + 256 MiB. SDK: 256, 128 on mobile / deviceMemory <= 4
+  constrained?: true } // a phone or tablet (SDK: constrainedDevice()), which a
+                                        // Worker cannot always tell (an iPad asking for desktop
+                                        // pages has a Mac's user agent). QEMU-Wasm: WebKit keeps
+                                        // 1000 JIT modules instead of 3000
 { type: "prepare", assets, memory?, tbSize? } // optional, before boot: initialise the runtime
                                         // (compile, instantiate, guest package, threads); boot may
                                         // follow at once and then only runs main. Engines without it

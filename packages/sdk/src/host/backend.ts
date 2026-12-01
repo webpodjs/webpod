@@ -364,6 +364,7 @@ async function bootEngine(
     onLog: options.onLog,
     bootTimeoutMs: options.engineTimeoutMs,
     tbSize,
+    constrained: constrainedDevice(),
     pumps: options.pumps,
     createPumpWorker: options.createPumpWorker,
   });

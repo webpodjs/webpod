@@ -119,6 +119,27 @@ test("Pod.boot prepares the engine while the FS Worker opens, then boots it", { 
   }
 });
 
+test("Pod.boot on an iPad asking for desktop pages: a smaller TCG buffer, constrained in the boot message", { skip }, async () => {
+  const nav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: { userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15", maxTouchPoints: 5 },
+  });
+  const logs = [];
+  let pod;
+  try {
+    pod = await Pod.boot({ memory: "256MiB", engine: engine({ onLog: (l, t) => logs.push(t) }) });
+  } finally {
+    if (nav) Object.defineProperty(globalThis, "navigator", nav);
+    else delete globalThis.navigator;
+  }
+  try {
+    assert.match(logs.find((l) => l.startsWith("mock engine:")), / tbSize=128 constrained cmdline=/);
+  } finally {
+    await pod.dispose();
+  }
+});
+
 test("engine.prepare false; an engine prepared ahead of Pod.boot is used once", { skip }, async () => {
   const logs = [];
   let pod = await Pod.boot({ memory: "256MiB", engine: engine({ prepare: false, onLog: (l, t) => logs.push(t) }) });
