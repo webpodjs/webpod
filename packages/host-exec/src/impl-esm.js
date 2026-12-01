@@ -345,8 +345,8 @@ Object.assign(impls, {
       for (const [s, e, t] of edits) body = body.slice(0, s) + t + body.slice(e);
       if (body.startsWith("#!")) body = "//" + body.slice(2);
       const getters = [...locals].map(([e, l]) => JSON.stringify(e) + ": () => " + l).join(", ");
-      const code = "(function (__wp_scope, __wp_meta, __wp_exports, __wp_named, __wp_touch) { with (__wp_scope) return function* () { \"use strict\"; __wp_exports({ " + getters + " }); " + namedLater + "yield; " + body + "\n}; })\n//# sourceURL=" + fileURLToPath(url);
-      return { requests, imports, locals, indirect, stars, code };
+      const head = "(function (__wp_scope, __wp_meta, __wp_exports, __wp_named, __wp_touch) { with (__wp_scope) return function* () { \"use strict\"; __wp_exports({ " + getters + " }); " + namedLater + "yield; ";
+      return { requests, imports, locals, indirect, stars, code: head + body + "\n}; })", column: head.length };
     };
     const named = (v) => {
       const d = (typeof v === "function") && Object.getOwnPropertyDescriptor(v, "name");
@@ -408,7 +408,7 @@ Object.assign(impls, {
       }
       const filename = fileURLToPath(m.url);
       const meta = Object.assign(Object.create(null), { dirname: filename.slice(0, filename.lastIndexOf("/")) || "/", filename, resolve: (s) => resolve(s, m.url), url: m.url });
-      const gen = (0, eval)(m.code)(scope, meta, (getters) => { m.getters = getters; }, named, touch)();
+      const gen = evaluateAs(m.code, filename, m.column)(scope, meta, (getters) => { m.getters = getters; }, named, touch)();
       gen.next();
       m.run = () => { gen.next(); };
       m.code = null;

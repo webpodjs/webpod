@@ -419,6 +419,8 @@ async function boot(m) {
     for (const d of new Set(mine)) text = text.split(JSON.stringify(d)).join(JSON.stringify(blobOf(d, source, [...path, u])));
     const b = createObjectURL(new HostBlob([text + "\n//# sourceURL=" + u], { type: "text/javascript" }));
     blobs.set(u, b);
+    // JavaScriptCore names a module's frames after the blob: URL (src/stack-trace.js: its CallSites, the module's).
+    HostNode.stackSources.set(b, { name: u, column: 0 });
     return b;
   };
   host.importModule = (url, source) => hostImport(blobOf(url, source));
