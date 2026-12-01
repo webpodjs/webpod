@@ -21,13 +21,16 @@ try {
     dirs.push("/" + c.name);
     for (const [p, text] of Object.entries(c.files ?? {})) files["/" + c.name + "/" + p] = text;
   }
-  const host = await createHost({ files, dirs, network: net ? NETWORK : null });
+  // ?debug=post: each case's binding traces (stub calls, fallbacks) in its result (run.mjs TRACE=<file>).
+  const debug = q.get("debug");
+  const host = await createHost({ files, dirs, network: net ? NETWORK : null, options: debug ? { debug } : null });
   const results = [];
   for (const c of list) {
     const running = host.run({ argv: ["/usr/local/bin/node", ...c.args], env: c.env, cwd: "/workspace/" + c.name, stdin: c.stdin ?? null, shim: c.shim ?? null });
     const page = c.page ? pageSteps(host, c.page) : null;
+    const t0 = host.traces.length;
     const r = await running;
-    results.push({ name: c.name, ...r, ...(page ? { page: await page } : {}) });
+    results.push({ name: c.name, ...r, ...(page ? { page: await page } : {}), ...(debug ? { traces: host.traces.slice(t0) } : {}) });
     out.textContent = results.map((x) => x.name + " " + x.code + " " + x.ms + " ms").join("\n");
   }
   host.close();

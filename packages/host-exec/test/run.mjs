@@ -158,7 +158,7 @@ if (netMode) {
 }
 // SOURCES=indexed: node-lib.json in the SDK's indexed form for every process (harness.js).
 const srcQ = process.env.SOURCES === "indexed" ? "sources=indexed" : "";
-const url0 = "http://localhost:" + server.address().port + (npmMode ? "/test/npm.html?runs=" + (process.env.RUNS ?? 2) + "&args=" + encodeURIComponent(JSON.stringify(installArgs)) + (buildMode ? "&build=" + encodeURIComponent(JSON.stringify(BUILD)) + (process.env.BUILD_TIMEOUT ? "&buildTimeout=" + process.env.BUILD_TIMEOUT : "") : "") : "/test/page.html" + (netMode ? "?net=" + encodeURIComponent(origin) + (internet ? "" : "&internet=0") : "") + (process.env.ONLY ? (netMode ? "&" : "?") + "only=" + process.env.ONLY : ""));
+const url0 = "http://localhost:" + server.address().port + (npmMode ? "/test/npm.html?runs=" + (process.env.RUNS ?? 2) + "&args=" + encodeURIComponent(JSON.stringify(installArgs)) + (buildMode ? "&build=" + encodeURIComponent(JSON.stringify(BUILD)) + (process.env.BUILD_TIMEOUT ? "&buildTimeout=" + process.env.BUILD_TIMEOUT : "") : "") : "/test/page.html" + (netMode ? "?net=" + encodeURIComponent(origin) + (internet ? "" : "&internet=0") : "") + (process.env.ONLY ? (netMode ? "&" : "?") + "only=" + process.env.ONLY : "") + (process.env.TRACE ? (netMode || process.env.ONLY ? "&" : "?") + "debug=post" : ""));
 const url = srcQ ? url0 + (url0.includes("?") ? "&" : "?") + srcQ : url0;
 // ONLY=a,b: those cases.
 const only = process.env.ONLY?.split(",");
@@ -201,6 +201,17 @@ if (args[0] === "--serve") {
         continue;
       }
       failed += report(name, expected, results);
+      // TRACE=<file>: the binding stubs each case called ("call"), the bindings' missing properties it read ("missing").
+      if (process.env.TRACE) {
+        const stubs = {};
+        for (const x of results) for (const t of x.traces ?? []) {
+          const m = /^\d+ \[\d+\] (call|missing) (\S+)/.exec(t);
+          if (m) ((stubs[m[2]] ??= { call: [], missing: [] })[m[1]]).includes(x.name) || stubs[m[2]][m[1]].push(x.name);
+        }
+        const file = process.env.TRACE.replace(/(\.json)?$/, "-" + name + ".json");
+        writeFileSync(file, JSON.stringify(stubs, null, 1) + "\n");
+        console.log(name + ": " + Object.keys(stubs).length + " stubs traced -> " + file);
+      }
     } finally {
       await browser.close();
     }
