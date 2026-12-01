@@ -82,6 +82,34 @@ let constrainedHint;
  * the inline budget in a tight WebContent memory. In WebKit, fewer objects are created in parallel:
  * Safari refuses createSyncAccessHandle ("I/O error") under npm's load with 16.
  */
+/**
+ * The workspace's periodic sync. One at a time: a sync that takes longer than the period (a full
+ * origin, a slow disk) must not queue more of them ahead of the guest's requests. A failure
+ * is logged when it changes, else once a minute.
+ */
+let syncing = false;
+let syncFailure = { text: "", at: 0 };
+function syncWorkspace() {
+  if (!workspace || syncing) return;
+  syncing = true;
+  workspace.sync().then(
+    () => {
+      if (syncFailure.text) log("info", "workspace sync: ok again");
+      syncFailure = { text: "", at: 0 };
+    },
+    (e) => {
+      const text = `workspace sync: ${e?.message ?? e}`;
+      const now = performance.now();
+      if (text !== syncFailure.text || now - syncFailure.at > 60000) {
+        const s = workspace?.contentStats?.();
+        const f = s?.failures;
+        log("warn", s ? `${text} (creating ${s.creating}, buffered ${s.buffered}${s.full ? ", out of space" : ""}; failed opens ${f.open} ${f.openLast}, writes ${f.write} ${f.writeLast})` : text);
+        syncFailure = { text, at: now };
+      }
+    },
+  ).finally(() => (syncing = false));
+}
+
 function limitBuffered(ws) {
   const nav = self.navigator ?? {};
   const ua = nav.userAgent ?? "";
@@ -274,7 +302,7 @@ async function onInit(m) {
     devices.push({ class: "9p", id: "webpod-ws", msize, localPaths });
     // Also gives up replays without progress, waking what waits for them.
     setInterval(flushEvents, 30);
-    setInterval(() => workspace?.sync().catch((e) => log("warn", `workspace sync: ${e?.message ?? e}`)), 1000);
+    setInterval(syncWorkspace, 1000);
     tWorkspace = performance.now();
   }
   // Snapshots live in OPFS; without it (e.g. WebKit temporary profiles) they are unavailable.

@@ -451,8 +451,9 @@ impl WorkspaceFs {
     }
 
     /// The content store's background work: `{buffered, bufferedPeak, bufferedMax, creating,
-    /// created, closing, failures: {remove, removeLast, removeLastHandles, removeRetried, open,
-    /// openLast, openRetried, openLastHandles, openLastAtMs}}` (failed OPFS calls: the last one's DOMException name; for a removal, the handles
+    /// created, closing, full, failures: {remove, removeLast, removeLastHandles, removeRetried, open,
+    /// openLast, openRetried, openLastHandles, openLastAtMs, write, writeLast}}` (`full`: out of
+    /// space since a creation failed; failed OPFS calls: the last one's DOMException name; for a removal, the handles
     /// this store had on the file before closing them), or `undefined` while a request holds the
     /// workspace.
     #[wasm_bindgen(js_name = contentStats)]
@@ -477,6 +478,7 @@ impl WorkspaceFs {
         ] {
             let _ = Reflect::set(&o, &k.into(), &JsValue::from(v as f64));
         }
+        let _ = Reflect::set(&o, &"full".into(), &JsValue::from(s.full));
         let f = Object::new();
         let fl = &s.failures;
         for (k, v) in [
@@ -489,6 +491,8 @@ impl WorkspaceFs {
             ("openRetried", JsValue::from(fl.open_retried)),
             ("openLastHandles", JsValue::from(fl.open_last_handles)),
             ("openLastAtMs", JsValue::from(fl.open_last_at_ms.round())),
+            ("write", JsValue::from(fl.write)),
+            ("writeLast", JsValue::from_str(&fl.write_last)),
         ] {
             let _ = Reflect::set(&f, &k.into(), &v);
         }

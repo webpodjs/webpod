@@ -29,6 +29,17 @@ every commit.
   dist built before is refused with an error naming the fix, `engines/qemu-wasm/guest-load-module.sh
   <dist>` (`build.sh` runs it; no engine rebuild).
 
+### Fixed
+
+- **A full origin no longer stalls the workspace**: writing many small files into a
+  full origin (npm in WebKit's cross-origin frame, 100 MB in Playwright) left the guest's writes
+  waiting for good, its processes unkillable. WebKit refuses a new sync access handle there with
+  `InvalidStateError`, which the FS Worker retried for 7.6 s per file; its periodic syncs, each
+  that long, queued up ahead of every request; and the bytes of files whose object could not be
+  made were held without end. Now an OPFS failure in a full origin (by `navigator.storage.estimate()`)
+  is `ENOSPC` at once, a create or write that finds no room gets it, syncs no longer pile up, and
+  the workspace goes on working; a file that could not leave the inline store keeps its contents.
+
 ## v0.1.3 (2026-12-01)
 
 A performance release, above all for Safari and iOS. The engine's JIT settings apply now (since
