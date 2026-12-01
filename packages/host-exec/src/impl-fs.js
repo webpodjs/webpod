@@ -104,9 +104,50 @@ Object.assign(impls, {
         return first ?? p;
       }
     };
+    // fs.watchFile: libuv's uv_fs_poll. A stat now and then every interval; the first only records (an error is
+    // reported), then a change of what libuv compares (not atime) or of the error is onchange(status, stats) with
+    // stats the current values then the previous ones (zeros for a file that is not there).
+    const ZERO = { dev: 0, mode: 0, nlink: 0, uid: 0, gid: 0, rdev: 0, blksize: 0, ino: 0, size: 0, blocks: 0, atimeMs: 0, mtimeMs: 0, ctimeMs: 0, birthtimeMs: 0 };
+    const sameStat = (a, b) => ["ctimeMs", "mtimeMs", "birthtimeMs", "size", "mode", "uid", "gid", "ino", "dev"].every((k) => (a[k] ?? a.ctimeMs) === (b[k] ?? b.ctimeMs));
+    class StatWatcher {
+      constructor(bigint) { this.bigint = bigint; this.timer = null; this.refd = true; this.counted = false; this.busy = 0; this.last = ZERO; }
+      live() { const want = this.refd && this.timer !== null; if (want !== this.counted) { this.counted = want; if (want) ctx.loop.ref(); else ctx.loop.unref(); } }
+      start(path, interval) {
+        if (this.timer !== null) return 0;
+        this.path = abs(path); this.interval = Math.max(1, interval);
+        // libuv starts the first stat at once; its result comes on a later turn.
+        const first = this.stat();
+        this.timer = ctx.host.setTimeout(() => this.poll(first), 0);
+        this.live();
+        return 0;
+      }
+      stat() { try { return { st: vfs.stat(this.path, true), err: 0 }; } catch (e) { return { st: null, err: typeof e?.errno === "number" ? e.errno : -2 }; } }
+      poll(result = this.stat()) {
+        const { st, err } = result;
+        if (err) { if (this.busy !== err) { this.busy = err; this.emit(err, ZERO, this.last); } }
+        else {
+          const prev = this.last, report = this.busy < 0 || (this.busy > 0 && !sameStat(prev, st));
+          this.last = st;
+          this.busy = 1;
+          if (report) this.emit(0, st, prev);
+        }
+        if (this.timer !== null) this.timer = ctx.host.setTimeout(() => this.poll(), this.interval);
+      }
+      emit(status, curr, prev) {
+        const arr = this.bigint ? new BigInt64Array(36) : new Float64Array(36);
+        statFill(curr, this.bigint, arr, 0);
+        statFill(prev, this.bigint, arr, 18);
+        ctx.loop.callback(() => this.onchange?.(status, arr));
+      }
+      close() { if (this.timer !== null) ctx.host.clearTimeout(this.timer); this.timer = null; this.live(); }
+      ref() { this.refd = true; this.live(); }
+      unref() { this.refd = false; this.live(); }
+      hasRef() { return this.refd && this.timer !== null; }
+      getAsyncId() { return -1; }
+    }
     ctx.fsCore = { abs, call, encName };
     return {
-      FSReqCallback, FileHandle,
+      FSReqCallback, FileHandle, StatWatcher,
       statValues: b.statValues, bigintStatValues: b.bigintStatValues,
       access: (path, mode, req) => call(req, "access", path, undefined, () => vfs.access(abs(path), mode)),
       existsSync: (path) => { try { vfs.stat(abs(path), true); return true; } catch { return false; } },

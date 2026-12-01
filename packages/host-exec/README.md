@@ -21,8 +21,8 @@ off by default; nothing else in the repository uses this package unless `hostExe
 
 Sockets go to the pod's net Worker (`src/net-client.js`, packages/net-worker/README.md "Host sockets"). Not in
 this step: the WASI runner and the napi-wasm
-substitutes (step 4: `node:wasi` and every `.node` throw `ERR_WEBPOD_HOST_UNSUPPORTED`), listening ports and
-`fs.watch` events (step 5). ES modules load from blob: URLs; the Service Worker loader of design §6 replaces
+substitutes (step 4: `node:wasi` and every `.node` throw `ERR_WEBPOD_HOST_UNSUPPORTED`) and listening ports
+(step 5). `fs.watch` takes the FS Worker's event stream of each mount (below); `fs.watchFile` polls stat over 9P. ES modules load from blob: URLs; the Service Worker loader of design §6 replaces
 `host.importModule` / `host.moduleUrl` in `src/worker.js` later. Module graphs with cycles are unsupported until then.
 
 ## Build
@@ -72,11 +72,13 @@ The 9P server of these tests is in memory: their timings are not those of the FS
 
 `test/cases.js`: `node -e` / `-p`, stdin, scripts, exit codes (exit, exitCode, uncaught exceptions and
 rejections, handlers), CommonJS, ES modules (TLA, `import()` from CommonJS, `"type": "module"`, exports maps),
-fs over 9P (sync, callbacks, promises, streams, symlinks, binary data, opendir), process, timers and their order, child
+fs over 9P (sync, callbacks, promises, streams, symlinks, binary data, opendir), fs.watch (files, directories,
+recursive, another process's changes, fs.promises.watch) and fs.watchFile, process, timers and their order, child
 processes (spawnSync with input, spawn, a child seeing the parent's writes), zlib and crypto. CI runs them in
 Chromium and WebKit (`.github/workflows/e2e.yml`, job `host-exec`).
 
-The 9P server of the tests is `test/p9-mem.js` (in memory, the FS Worker's ring layout and generation word), so
+The 9P server of the tests is `test/p9-mem.js` (in memory, the FS Worker's ring layout, generation word and event
+stream), so
 the tests do not depend on the FS Worker's wasm build. Against the real FS Worker host sessions (step 1) the
 SDK's tests take over.
 
@@ -89,10 +91,16 @@ Controller -> Worker:
 
 - `{ type: "boot", protocol: 1, mounts, ctl, pids?, tree?, sources?, net?, options? }`, answered by `{ type: "booted" }` or
   `{ type: "error", message }`. A pre-warmed Worker is one that has booted and waits for `start`.
-  - `mounts`: `[{ prefix: "/workspace", session: { memory, req, rep, gen? } }]`, one 9P session each: the
-    request ring at byte `req` and the reply ring at byte `rep` of `memory` (`@webpodjs/abi` rings), and
+  - `mounts`: `[{ prefix: "/workspace", session: { memory, req, rep, gen?, eventSeq? }, events? }]`, one 9P session
+    each: the request ring at byte `req` and the reply ring at byte `rep` of `memory` (`@webpodjs/abi` rings), and
     `gen` the byte offset of the generation word the server bumps when another client changed the tree (no
     `gen`: nothing is cached).
+    `events` (transferred): the session's event stream, the FS Worker's `{ type: "events", events: [{ origin, type:
+    "create" | "modify" | "delete", path, dir? }], seq? }`, every origin and this session's own changes, paths
+    under `prefix`; `fs.watch` reports them with inotify's semantics. Without it `fs.watch` under that mount is
+    ENOSYS. `eventSeq`: the byte offset of an Int32 the server increments before it posts an events message, that
+    message's `seq`; a watch then skips the changes made before it started (without it, those still in flight reach
+    it).
   - `ctl`: a SharedArrayBuffer of 8 bytes plus the largest spawnSync result (spawnSync below).
   - `pids`: a SharedArrayBuffer whose Int32 [0] is the next pid; children take theirs with `Atomics.add`.
   - `tree`: the read-only tree at `/` (format in `src/ro-tree.js`); without it `/` has only
@@ -125,7 +133,7 @@ Worker -> controller (child processes, design §8):
 - `{ type: "reap", pid }` (a child the parent saw exit) and `{ type: "kill", pid, signal }` (a node child):
   terminate that Worker.
 
-Reserved for later steps: `fallback` (`{ type: "fallback", reason, rerun }`, design §11.3), `fsevent`,
+Reserved for later steps: `fallback` (`{ type: "fallback", reason, rerun }`, design §11.3),
 `listen` / `net-connect`, `wasm-module`.
 
 ## Known differences from node
