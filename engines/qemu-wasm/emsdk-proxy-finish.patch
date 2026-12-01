@@ -1,0 +1,26 @@
+--- a/system/lib/pthread/proxying.c
++++ b/system/lib/pthread/proxying.c
+@@ -323,8 +323,11 @@
+     pthread_mutex_lock(&ctx->sync.mutex);
+     ctx->sync.state = DONE;
+     remove_active_ctx(ctx);
+-    pthread_mutex_unlock(&ctx->sync.mutex);
++    // webpod (emscripten PR #26582): signal before unlock. The waiting thread's ctx is on its stack:
++    // once the mutex is free it can see DONE, return and reuse that memory, and a signal after the
++    // unlock then walks a condition variable that is gone (Out of bounds memory access in WebKit).
+     pthread_cond_signal(&ctx->sync.cond);
++    pthread_mutex_unlock(&ctx->sync.mutex);
+   } else {
+     // Schedule the callback on the caller thread. If the caller thread has
+     // already died or dies before the callback is executed, then at least make
+@@ -349,8 +352,9 @@
+   if (ctx->kind == SYNC) {
+     pthread_mutex_lock(&ctx->sync.mutex);
+     ctx->sync.state = CANCELED;
+-    pthread_mutex_unlock(&ctx->sync.mutex);
++    // webpod (emscripten PR #26582): signal before unlock, as in emscripten_proxy_finish.
+     pthread_cond_signal(&ctx->sync.cond);
++    pthread_mutex_unlock(&ctx->sync.mutex);
+   } else {
+     if (ctx->cb.cancel == NULL ||
+         !do_proxy(ctx->cb.queue,
