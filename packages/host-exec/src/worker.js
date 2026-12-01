@@ -299,14 +299,15 @@ async function boot(m) {
     };
   };
   host.spawn = (o, ev) => {
-    host.effects = true;
     drainAll(); // what this process wrote is on the server before a child (another session) looks
     const r = routeOf(o);
     host.trace("spawn", r.kind + " " + r.argv.join(" ") + (r.reason ? " (" + r.reason + ")" : ""));
-    const pid = newPid(), guest = r.kind === "guest";
-    const ipcFd = o.stdio.indexOf("ipc");
-    // The guest's processes have no channel to a host one: the whole tree goes to the guest instead (fallback).
+    const guest = r.kind === "guest", ipcFd = o.stdio.indexOf("ipc");
+    // The guest's processes have no channel to a host one: the whole tree goes to the guest instead (fallback; no
+    // side effect of the child's yet).
     if (ipcFd >= 0 && guest) throw unsupported("an IPC channel (fork, stdio 'ipc') to a child that runs in the guest (" + (r.reason ?? r.argv[0]) + ")");
+    host.effects = true;
+    const pid = newPid();
     const chan = new HostMessageChannel(), sab = guest ? null : stdinOf(o), stdin = sab && o.stdio[0] === "pipe" ? new PipeWriter(sab) : null;
     const ipc = ipcFd >= 0 ? ipcChannel((m, t) => chan.port1.postMessage(m, t)) : null;
     let exited = false, writes = Promise.resolve();
