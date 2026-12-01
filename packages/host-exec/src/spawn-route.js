@@ -66,8 +66,9 @@ function shebang(head) {
   if (base(parts[0]) === "env") { parts = parts.slice(1); if (parts[0] === "-S") parts = parts.slice(1).join(" ").split(/[ \t]+/); }
   return parts;
 }
-// The fallback tables' patterns (the shim's, crates/webpod-agent/src/shim.rs): one with a "/" is a glob on the script's
-// real path (* within a segment, ** across), one without names its package (node_modules/<name>, @scope/name) or file.
+// The fallback tables' patterns (the shim's, crates/webpod-agent/src/shim.rs): a package name (node_modules/<name>, or
+// @scope/name: an @ and one "/") or a file's, else, with a "/", a glob on the script's real path (* within a segment,
+// ** across).
 export function listedIn(patterns, script) {
   const m = /\/node_modules\/((?:@[^/]+\/)?[^/]+)/g;
   let pkg = null;
@@ -75,7 +76,8 @@ export function listedIn(patterns, script) {
   const file = base(script).replace(/\.[^.]*$/, "");
   for (const p of patterns ?? []) {
     if (typeof p !== "string") continue;
-    if (p.includes("/") ? globMatch(p, script) : p === pkg || p === file) return p;
+    const name = !p.includes("/") || /^@[^/]+\/[^/]+$/.test(p);
+    if (name ? p === pkg || p === file : globMatch(p, script)) return p;
   }
   return null;
 }
