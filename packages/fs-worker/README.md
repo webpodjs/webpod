@@ -74,7 +74,8 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
 { type: "fetch-boot-snapshot", url, name } // -> { type: "boot-snapshot", info, fetchedBytes }: imports a
                                          // published boot snapshot (`webpod-build snapshot` output at url)
                                          // as snapshot name; downloads only the chunks the store lacks
-                                         // (its RAM stays in memory for prefetch-memory and is stored
+                                         // (its RAM, downloaded or read back from the store, stays in
+                                         // memory for prefetch-memory; what was downloaded is stored
                                          // 3 s after restore-memory, or on stop)
 // info = { name, created (ms), volumes: { data, workspace?, p9?, ram?, devstate? } (manifest ids),
 // meta: { image, kind?, engine, machine, cpus, ram, devices, kernel, cmdline,... } }

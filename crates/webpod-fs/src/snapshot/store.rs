@@ -34,6 +34,7 @@ pub trait BlobStore {
 /// once and a second pod's import of a boot snapshot downloads none. `delete` and `list` of
 /// chunks see only the pod's own old ones (its [`super::Snapshots::gc`]); the shared ones are
 /// collected by [`sweep_shared`] over every pod's snapshots.
+#[derive(Clone)]
 pub struct WithSharedChunks<P, S> {
     pub pod: P,
     pub shared: S,

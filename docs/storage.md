@@ -148,9 +148,10 @@ every manifest id and chunk hash before indexing. Messages: `packages/fs-worker/
 
 With OPFS, the pods of an origin store each chunk once: a second
 pod booting from the same boot snapshot downloads only `boot.json`, the manifests and the device
-state (node image, Chromium: 0.4 MB instead of 27.4 MB, its import 0.4 s instead of 1.2 s, its boot
-2.1 s instead of 2.5-2.8 s, 40 MB of storage instead of 81 MB; WebKit 0.6 s instead of 1.4 s and
-2.6 s instead of 3.0-3.2 s). A chunk is written whole or not at all where `createWritable` exists
+state, and reads its RAM back from the store while the rest is imported (node image: 0.4 MB
+instead of 27.4 MB, 40 MB more storage instead of 81 MB; with 40 ms and 100 Mbit/s per request,
+its boot takes 1.8 s instead of 4.5-4.9 s in Chromium, 2.4 s instead of 3.2 s in WebKit; served
+locally, about the same). A chunk is written whole or not at all where `createWritable` exists
 (an empty file reads as absent), and verified on every read: a corrupt one is deleted, so the
 next import downloads it again. The pod's own `chunks/` of earlier versions stay readable and move
 to the shared store with the pod's next snapshot.

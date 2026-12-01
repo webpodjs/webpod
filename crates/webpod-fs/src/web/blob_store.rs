@@ -12,6 +12,7 @@ use crate::snapshot::{BlobStore, Snapshots, WithSharedChunks, referenced_chunks,
 /// A [`BlobStore`] in an OPFS directory: key `a/b/c` is file `c` in subdirectory `a/b`.
 /// Writes use sync access handles (dedicated worker), or `createWritable` where WebKit would count
 /// a sync-written file as 1 MiB (`writable_create`); reads use `File.arrayBuffer()`.
+#[derive(Clone)]
 pub struct OpfsBlobStore {
     root: FileSystemDirectoryHandle,
 }
@@ -182,6 +183,7 @@ pub const SNAPSHOTS_DIR: &str = "webpod-snapshots";
 /// cache, `webpod-chunks`), under the keys `chunks/<hash>`. A chunk is written whole or not at
 /// all: through `createWritable` (a swap file, in place at `close`) where there is one, so another
 /// tab never reads half of it; an empty file (a write that did not finish) is no chunk.
+#[derive(Clone)]
 pub struct OpfsSharedChunks {
     root: FileSystemDirectoryHandle,
 }
@@ -392,7 +394,9 @@ pub async fn gc_shared_chunks(mut gate: impl AsyncFnMut() -> bool) -> Result<Sha
 /// A pod's snapshot store in OPFS: its own directory, the origin's shared chunks.
 pub type OpfsPodSnapshots = WithSharedChunks<OpfsBlobStore, OpfsSharedChunks>;
 
-/// The pod snapshot store: OPFS, or IndexedDB where OPFS sync handles do not work.
+/// The pod snapshot store: OPFS, or IndexedDB where OPFS sync handles do not work. A clone is
+/// another handle on the same storage.
+#[derive(Clone)]
 pub enum AnyBlobStore {
     Opfs(OpfsPodSnapshots),
     Idb(super::IdbBlobStore),

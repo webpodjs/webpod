@@ -11,6 +11,7 @@ const STORE: &str = "blobs";
 
 /// A [`BlobStore`] in IndexedDB (one object store, string keys): the snapshot store where OPFS
 /// does not work (Safari private windows, WebKit temporary profiles).
+#[derive(Clone)]
 pub struct IdbBlobStore {
     db: IdbDatabase,
 }

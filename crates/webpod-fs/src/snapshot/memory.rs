@@ -139,25 +139,7 @@ impl LoadedRam {
     /// Reads every non-zero chunk of `m` from `store`, [`LOAD_BATCH`] at a time (at once where the
     /// store can: OPFS reads are the browser's I/O).
     pub async fn load<S: BlobStore>(m: &Manifest, store: &mut S) -> Result<Self> {
-        let cs = u64::from(m.chunk_size());
-        let wanted: Vec<usize> = (0..m.chunk_count())
-            .filter(|&i| *m.hash(i) != ZERO_HASH)
-            .collect();
-        let mut chunks = Vec::with_capacity(wanted.len());
-        for batch in wanted.chunks(LOAD_BATCH) {
-            let want: Vec<_> = batch
-                .iter()
-                .map(|&i| (*m.hash(i), m.chunk_len(i)))
-                .collect();
-            for (&i, data) in batch.iter().zip(get_chunks(store, &want).await?) {
-                let data = data.ok_or_else(|| Error::Io(format!("RAM chunk {i} missing")))?;
-                chunks.push((i as u64 * cs, Rc::from(data)));
-            }
-        }
-        Ok(Self {
-            manifest: m.clone(),
-            chunks,
-        })
+        Self::assemble(m, &std::collections::HashMap::new(), store).await
     }
 
     /// [`LoadedRam::load`] with the chunks in `known` (by hash, e.g. just downloaded and verified)
@@ -167,22 +149,34 @@ impl LoadedRam {
         known: &std::collections::HashMap<crate::image::Hash, Rc<[u8]>>,
         store: &mut S,
     ) -> Result<Self> {
-        let cs = u64::from(m.chunk_size());
-        let mut chunks = Vec::new();
-        for i in 0..m.chunk_count() {
-            let h = *m.hash(i);
-            if h == ZERO_HASH {
-                continue;
+        // The first index of each distinct chunk to read back.
+        let mut seen = std::collections::HashSet::new();
+        let wanted: Vec<usize> = (0..m.chunk_count())
+            .filter(|&i| {
+                let h = m.hash(i);
+                *h != ZERO_HASH && !known.contains_key(h) && seen.insert(*h)
+            })
+            .collect();
+        let mut stored = std::collections::HashMap::new();
+        for batch in wanted.chunks(LOAD_BATCH) {
+            let want: Vec<_> = batch
+                .iter()
+                .map(|&i| (*m.hash(i), m.chunk_len(i)))
+                .collect();
+            for (&i, data) in batch.iter().zip(get_chunks(store, &want).await?) {
+                let data = data.ok_or_else(|| Error::Io(format!("RAM chunk {i} missing")))?;
+                stored.insert(*m.hash(i), Rc::<[u8]>::from(data));
             }
-            let data = match known.get(&h) {
-                Some(d) => Rc::clone(d),
-                None => get_chunk(store, &h, m.chunk_len(i))
-                    .await?
-                    .map(Rc::from)
-                    .ok_or_else(|| Error::Io(format!("RAM chunk {i} missing")))?,
-            };
-            chunks.push((i as u64 * cs, data));
         }
+        let cs = u64::from(m.chunk_size());
+        let chunks = (0..m.chunk_count())
+            .filter(|&i| *m.hash(i) != ZERO_HASH)
+            .map(|i| {
+                let h = m.hash(i);
+                let data = known.get(h).or_else(|| stored.get(h)).expect("read");
+                (i as u64 * cs, Rc::clone(data))
+            })
+            .collect();
         Ok(Self {
             manifest: m.clone(),
             chunks,

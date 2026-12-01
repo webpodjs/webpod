@@ -236,8 +236,9 @@ snapshot's non-zero chunks are written (data disk restore: 1.76 s -> 0.60 s in C
 
 Boot snapshot chunks are stored once per origin (`webpod-snapshot-chunks`, docs/storage.md
 "Snapshots"): another pod of the same image downloads only `boot.json`, the manifests and the
-device state (node image, Chromium: 0.4 MB instead of 27.4 MB, import 0.4 s instead of 1.2 s), and
-reads the RAM from storage while the engine starts (prefetch-memory).
+device state (node image: 0.4 MB instead of 27.4 MB), and its import reads the RAM back from
+storage (decompressed and verified, as a download is: 0.7 s in Chromium, 1.1 s in WebKit for
+104 MB) while it imports the rest.
 
 ## 6. Open questions
 

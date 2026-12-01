@@ -1863,6 +1863,56 @@ async fn import_published<S: crate::snapshot::BlobStore>(
     import_volume(&mut HttpRangeFetcher::new(url), m, store, 4 << 20).await
 }
 
+/// A published boot snapshot's volume `vol` (`boot.json` `hdr`): its URL, its pack's, and its
+/// manifest, checked against `boot.json`.
+async fn published_volume(
+    base_url: &str,
+    hdr: &JsValue,
+    vol: &str,
+) -> Result<(String, Option<String>, Manifest), JsValue> {
+    let file = json_str(hdr, &[vol, "file"])
+        .ok_or_else(|| JsValue::from_str(&format!("boot.json: no {vol}")))?;
+    let url = format!("{base_url}{file}");
+    let m = Manifest::decode(
+        &super::fetch_bytes(&format!("{url}.wpim"))
+            .await
+            .map_err(err_js)?,
+    )
+    .map_err(err_js)?;
+    if json_str(hdr, &[vol, "manifest"]).as_deref() != Some(m.id().as_str()) {
+        return Err(JsValue::from_str(&format!(
+            "{url}.wpim does not match boot.json"
+        )));
+    }
+    let packed = json_str(hdr, &[vol, "packed"]).map(|f| format!("{base_url}{f}"));
+    Ok((url, packed, m))
+}
+
+/// Both futures at once.
+async fn join2<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
+    let (mut a, mut b) = (std::pin::pin!(a), std::pin::pin!(b));
+    let (mut ra, mut rb) = (None, None);
+    std::future::poll_fn(|cx| {
+        if ra.is_none()
+            && let Poll::Ready(v) = a.as_mut().poll(cx)
+        {
+            ra = Some(v);
+        }
+        if rb.is_none()
+            && let Poll::Ready(v) = b.as_mut().poll(cx)
+        {
+            rb = Some(v);
+        }
+        if ra.is_some() && rb.is_some() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    (ra.expect("ready"), rb.expect("ready"))
+}
+
 #[wasm_bindgen]
 impl SnapshotStore {
     /// Imports a published boot snapshot (`webpod-build snapshot` output under `base_url`,
@@ -1887,74 +1937,59 @@ impl SnapshotStore {
                 }
             }
             meta.insert("kind".into(), "boot".into());
-            let mut fetched = 0u64;
-            let mut vols = Vec::new();
-            for vol in ["ram", "data"] {
-                let file = json_str(&hdr, &[vol, "file"])
-                    .ok_or_else(|| JsValue::from_str(&format!("boot.json: no {vol}")))?;
-                let url = format!("{base_url}{file}");
-                let m = Manifest::decode(
-                    &super::fetch_bytes(&format!("{url}.wpim"))
-                        .await
-                        .map_err(err_js)?,
-                )
+            // The RAM is restored next: what was downloaded (verified) stays in memory for
+            // prefetch-memory, and is stored after the resume (persistRam).
+            let (url, packed, ram_m) = published_volume(&base_url, &hdr, "ram").await?;
+            let mut known = HashMap::new();
+            let mut fetched =
+                import_published(&url, packed.as_deref(), &ram_m, s.store(), false, |i, d| {
+                    known.insert(*ram_m.hash(i), Rc::<[u8]>::from(d));
+                })
+                .await
                 .map_err(err_js)?;
-                if json_str(&hdr, &[vol, "manifest"]).as_deref() != Some(m.id().as_str()) {
-                    return Err(JsValue::from_str(&format!(
-                        "{url}.wpim does not match boot.json"
-                    )));
-                }
-                let packed = json_str(&hdr, &[vol, "packed"]).map(|f| format!("{base_url}{f}"));
-                // The RAM is restored next: what was downloaded (verified) stays in memory for
-                // prefetch-memory, and is stored after the resume (persistRam).
-                let ram = vol == "ram";
-                let mut known = std::collections::HashMap::new();
-                fetched +=
-                    import_published(&url, packed.as_deref(), &m, s.store(), !ram, |i, d| {
-                        if ram {
-                            known.insert(*m.hash(i), Rc::<[u8]>::from(d));
-                        }
-                    })
+            // What the store had (another pod of the origin imported it) is read back while
+            // the data disk and the device state are imported.
+            let mut reader = s.store().clone();
+            let ram = LoadedRam::assemble(&ram_m, &known, &mut reader);
+            let rest = async {
+                let (url, packed, m) = published_volume(&base_url, &hdr, "data").await?;
+                let n = import_published(&url, packed.as_deref(), &m, s.store(), true, |_, _| {})
                     .await
                     .map_err(err_js)?;
-                // All of it in the store already (another pod of the origin imported it): read later,
-                // by prefetch-memory while the engine starts, not on the import's path.
-                if ram && !known.is_empty() {
-                    let loaded = LoadedRam::assemble(&m, &known, s.store())
-                        .await
-                        .map_err(err_js)?;
-                    *prefetched.borrow_mut() = Some(loaded);
-                    unpersisted.borrow_mut().extend(known);
+                let dev_file = json_str(&hdr, &["devstate", "file"])
+                    .ok_or_else(|| JsValue::from_str("boot.json: no devstate"))?;
+                let dev = super::fetch_bytes(&format!("{base_url}{dev_file}"))
+                    .await
+                    .map_err(err_js)?;
+                let want = json_str(&hdr, &["devstate", "sha256"]).unwrap_or_default();
+                let got: String = sha2::Sha256::digest(&dev)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                if got != want {
+                    return Err(JsValue::from_str("devstate.bin does not match boot.json"));
                 }
-                vols.push((vol.to_string(), m));
-            }
-            let dev_file = json_str(&hdr, &["devstate", "file"])
-                .ok_or_else(|| JsValue::from_str("boot.json: no devstate"))?;
-            let dev = super::fetch_bytes(&format!("{base_url}{dev_file}"))
-                .await
-                .map_err(err_js)?;
-            let want = json_str(&hdr, &["devstate", "sha256"]).unwrap_or_default();
-            let got: String = sha2::Sha256::digest(&dev)
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
-            if got != want {
-                return Err(JsValue::from_str("devstate.bin does not match boot.json"));
-            }
-            fetched += dev.len() as u64;
-            let mut sink = ChunkSink::new(s.store(), SNAPSHOT_CHUNK);
-            sink.write(&(dev.len() as u64).to_le_bytes())
-                .await
-                .map_err(err_js)?;
-            sink.write(&dev).await.map_err(err_js)?;
-            vols.push(("devstate".to_string(), sink.finish().await.map_err(err_js)?));
+                let mut sink = ChunkSink::new(s.store(), SNAPSHOT_CHUNK);
+                sink.write(&(dev.len() as u64).to_le_bytes())
+                    .await
+                    .map_err(err_js)?;
+                sink.write(&dev).await.map_err(err_js)?;
+                let dev_m = sink.finish().await.map_err(err_js)?;
+                Ok((n + dev.len() as u64, m, dev_m))
+            };
+            let (loaded, rest) = join2(ram, rest).await;
+            let (n, data_m, dev_m) = rest?;
+            fetched += n;
+            *prefetched.borrow_mut() = Some(loaded.map_err(err_js)?);
+            unpersisted.borrow_mut().extend(known);
+            let vols = [("ram", ram_m), ("data", data_m), ("devstate", dev_m)];
             let info = SnapshotInfo {
                 name,
                 created_ms: js_sys::Date::now() as u64,
                 volumes: Default::default(),
                 meta,
             };
-            let refs: Vec<(&str, &Manifest)> = vols.iter().map(|(k, m)| (k.as_str(), m)).collect();
+            let refs: Vec<(&str, &Manifest)> = vols.iter().map(|(k, m)| (*k, m)).collect();
             let info = s.save(info, &refs).await.map_err(err_js)?;
             let o = Object::new();
             let _ = Reflect::set(&o, &"info".into(), &info_js(&info));
