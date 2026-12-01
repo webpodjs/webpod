@@ -1,0 +1,96 @@
+// What crosses to the execution origin at boot: BootOptions as structured-clone data. Functions
+// cannot cross origins; the few callbacks the frame may need (logs, console, relay tokens) become
+// messages, every other function is refused with a hint.
+import { WebPodError } from "../errors.js";
+import type { BootOptions } from "../types.js";
+import { type DeviceWorkerOptions, type NetWorkerOptions, fsWorker, netWorker } from "../host/devices.js";
+import type { EngineOptions } from "../host/backend.js";
+
+/** `engine.fs` as data: the arguments of `fsWorker(url, init, options)`, created where the pod runs. */
+export interface FsWorkerSpec {
+  url: string;
+  init: Record<string, unknown>;
+  options?: Pick<DeviceWorkerOptions, "timeoutMs" | "onLog">;
+}
+
+/** `engine.net` as data: the arguments of `netWorker(url, options)`, created where the pod runs. */
+export interface NetWorkerSpec {
+  url: string;
+  options?: Omit<NetWorkerOptions, "createWorker" | "onMessage" | "network">;
+}
+
+/** Callbacks that work in execution-origin mode (they run in the app's page). */
+export const CALLBACKS = ["engine.onLog", "engine.onConsole", "engine.fs.options.onLog", "engine.net.options.onLog", "network.relay.getToken"] as const;
+export type CallbackPath = (typeof CALLBACKS)[number];
+
+const HINTS: Record<string, string> = {
+  "engine.fs": "pass engine.fs as { url, init, options } (the arguments of fsWorker()); the FS Worker is created in the execution origin, url relative to its page",
+  "engine.net": "pass engine.net as { url, options } (the arguments of netWorker()); the net Worker is created in the execution origin, url relative to its page",
+  "engine.prepared": "PodHost.prepare runs in the app's page; leave engine.prepared out (the frame prepares the engine itself, engine.prepare)",
+  "engine.blocks": "extra block devices need Workers of the execution origin; not supported there yet",
+  "engine.mounts": "page-side file systems cannot serve the guest from another origin; not supported there",
+  "engine.createWorkspaceFs": "the workspace's page side runs in the execution origin; leave it out",
+  backend: "a custom backend runs in the app's page: boot without executionOrigin",
+};
+
+const isSpec = (v: unknown): v is { url: string } => typeof v === "object" && v !== null && typeof (v as { url?: unknown }).url === "string" && !("worker" in v) && !("attach" in v);
+
+/** Splits options for the execution origin: structured-clone data, and the callbacks left here. */
+export function splitBootOptions(options: BootOptions, origin: string): { spec: Record<string, unknown>; callbacks: Partial<Record<CallbackPath, (...a: never[]) => unknown>> } {
+  const where = `in execution-origin mode (the pod runs in ${origin}, functions and Workers cannot be passed there)`;
+  const engine = options.engine as Record<string, unknown> | undefined;
+  for (const key of ["backend"] as const) if (options[key] !== undefined) throw new WebPodError("UNSUPPORTED", `${key} ${where}: ${HINTS[key]}`);
+  for (const key of ["fs", "net"]) {
+    const v = engine?.[key];
+    if (v !== undefined && !isSpec(v)) throw new WebPodError("UNSUPPORTED", `engine.${key} is a Worker or a function ${where}: ${HINTS[`engine.${key}`]}`);
+  }
+  for (const key of ["prepared", "blocks", "mounts"]) {
+    if (engine?.[key] !== undefined) throw new WebPodError("UNSUPPORTED", `engine.${key} ${where}: ${HINTS[`engine.${key}`]}`);
+  }
+  const callbacks: Partial<Record<CallbackPath, (...a: never[]) => unknown>> = {};
+  const walk = (value: unknown, path: string, seen: Set<unknown>): unknown => {
+    if (typeof value === "function") {
+      if ((CALLBACKS as readonly string[]).includes(path)) {
+        callbacks[path as CallbackPath] = value as (...a: never[]) => unknown;
+        return undefined;
+      }
+      throw new WebPodError("UNSUPPORTED", `${path} is a function ${where}: ${HINTS[path] ?? `leave it out; only ${CALLBACKS.join(", ")} are forwarded`}`);
+    }
+    if (typeof value !== "object" || value === null || ArrayBuffer.isView(value) || value instanceof ArrayBuffer || value instanceof Blob) return value;
+    if (seen.has(value)) throw new WebPodError("EINVAL", `${path}: circular`);
+    seen.add(value);
+    if (Array.isArray(value)) return value.map((v, i) => walk(v, `${path}[${i}]`, seen));
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      const w = walk(v, path ? `${path}.${k}` : k, seen);
+      if (w !== undefined) out[k] = w;
+    }
+    return out;
+  };
+  const { executionOrigin: _url, ...rest } = options;
+  return { spec: walk(rest, "", new Set()) as Record<string, unknown>, callbacks };
+}
+
+/**
+ * `engine.fs` / `engine.net` given as specs (FsWorkerSpec, NetWorkerSpec) become what
+ * createEngineBackend takes: an fsWorker factory and a netWorker attachment. Others pass through.
+ */
+export function engineFromSpecs(engine: EngineOptions | ExecutionEngineOptions): EngineOptions {
+  const { fs, net } = engine as { fs?: unknown; net?: unknown };
+  const out = { ...engine } as EngineOptions;
+  if (isSpec(fs)) {
+    const s = fs as FsWorkerSpec;
+    out.fs = () => fsWorker(s.url, s.init ?? {}, s.options ?? {});
+  }
+  if (isSpec(net)) {
+    const s = net as NetWorkerSpec;
+    out.net = netWorker(s.url, s.options ?? {});
+  }
+  return out;
+}
+
+/** EngineOptions as data, for `Pod.boot({ executionOrigin, engine })` (top-level boots take them too). */
+export type ExecutionEngineOptions = Omit<EngineOptions, "fs" | "net" | "createWorker" | "loadManifest" | "createPumpWorker" | "createWorkspaceFs" | "prepared" | "blocks" | "mounts"> & {
+  fs?: FsWorkerSpec;
+  net?: NetWorkerSpec;
+};

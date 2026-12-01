@@ -7,8 +7,10 @@
 //   proxy       http://127.0.0.1:$PROXY_PORT  HTTP proxy mapping echo.webpod.test to loopback (WebKit)
 //   preview     http://127.0.0.1:$PREVIEW_PORT preview origin for the static pages (another site
 //                                             than localhost: SDK preview relay, pod-boot &relay=)
+//   exec        http://127.0.0.1:$EXEC_PORT   execution origin for the static pages: the static files
+//                                             with its headers (executionOrigin, pod-boot &exec=1)
 //
-// Env: PORT (4173), ECHO_PORT (4174), TLS_PORT (4175), PROXY_PORT (4176), PREVIEW_PORT (4177), HOST (localhost),
+// Env: PORT (4173), ECHO_PORT (4174), TLS_PORT (4175), PROXY_PORT (4176), PREVIEW_PORT (4177), EXEC_PORT (4178), HOST (localhost),
 //      WEBPOD_E2E_ROOTS (extra static roots, path-delimiter separated),
 //      WEBPOD_E2E_SDK (the SDK dist served at /sdk/, before every root; default ../sdk/dist),
 //      WEBPOD_E2E_CERT_DIR (where the test CA is cached; default .certs/).
@@ -20,6 +22,7 @@ import { createSecureServer } from 'node:http2';
 import { delimiter, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { attachWebSocket, createEchoHandler } from './lib/echo.mjs';
+import { createExecOriginHandler } from './lib/exec-origin.mjs';
 import { createPreviewOriginHandler } from './lib/preview-origin.mjs';
 import { createResolverProxy } from './lib/proxy.mjs';
 import { createStaticHandler } from './lib/static.mjs';
@@ -33,6 +36,7 @@ const ports = {
   tls: Number(process.env.TLS_PORT ?? 4175),
   proxy: Number(process.env.PROXY_PORT ?? 4176),
   preview: Number(process.env.PREVIEW_PORT ?? 4177),
+  exec: Number(process.env.EXEC_PORT ?? 4178),
 };
 
 const sdkDist = process.env.WEBPOD_E2E_SDK ? resolve(process.env.WEBPOD_E2E_SDK) : here('../sdk/dist');
@@ -67,6 +71,8 @@ await serve(() => createSecureServer({ cert: certs.cert, key: certs.key, allowHT
 await listen(createResolverProxy({ 'echo.webpod.test': '127.0.0.1' }), ports.proxy, '127.0.0.1');
 const pages = [`http://${host}:${ports.static}`, ...(host === 'localhost' ? [`http://127.0.0.1:${ports.static}`, `http://[::1]:${ports.static}`] : [])];
 await listen(createServer(createPreviewOriginHandler({ sdkDist, hosts: pages })), ports.preview, '127.0.0.1');
+// echo.webpod.test: the app on a name the guest can reach (exec-origin.spec.ts, the guest's egress).
+await listen(createServer(createExecOriginHandler({ staticHandler, hosts: [...pages, `http://echo.webpod.test:${ports.static}`] })), ports.exec, '127.0.0.1');
 console.log(
-  `webpod e2e: static http://${host}:${ports.static}/ (/sdk/ = ${sdkDist})  echo http://${host}:${ports.echo}/  tls https://${host}:${ports.tls}/  proxy http://127.0.0.1:${ports.proxy}/  preview http://127.0.0.1:${ports.preview}/`,
+  `webpod e2e: static http://${host}:${ports.static}/ (/sdk/ = ${sdkDist})  echo http://${host}:${ports.echo}/  tls https://${host}:${ports.tls}/  proxy http://127.0.0.1:${ports.proxy}/  preview http://127.0.0.1:${ports.preview}/  exec http://127.0.0.1:${ports.exec}/`,
 );

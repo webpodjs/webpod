@@ -20,6 +20,8 @@ export { exportTar, importTar } from "./fs/tar.js";
 export type { TarImportResult } from "./fs/tar.js";
 export type { WorkspaceFs, WorkspaceFsOptions } from "./fs/workspace.js";
 export { createEngineBackend } from "./host/backend.js";
+export type { RemoteBackend } from "./exec/client.js";
+export type { ExecutionEngineOptions, FsWorkerSpec, NetWorkerSpec } from "./exec/options.js";
 export type { EngineBackend, EngineOptions, PodSnapshots } from "./host/backend.js";
 export { PodHost, PreparedEngine } from "./host/controller.js";
 export type {

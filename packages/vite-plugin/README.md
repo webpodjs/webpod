@@ -36,13 +36,15 @@ const url = await pod.net.expose(3000, preview);          // iframe.src = url
 | Build | `vite build` copies them into `<outDir>/webpod/` (`copy: { images: false }` to host the images elsewhere, `copy: false` for none). |
 | `virtual:webpod` | `urls`, `images`, `preview` (options for `pod.net.expose`) and `bootPod(options)`: FS Worker on the image, net Worker, `Pod.boot` with the engine, all through `@webpodjs/sdk`'s public API. |
 | Preview origin | With `previewOrigin`, previews run on an origin of their own (below): on the next port under `vite dev` and `vite preview`, in `dist-preview/` for a build. |
+| Execution origin | With `executionOrigin`, `bootPod` boots pods in an origin of their own (below): port + 2 of the other loopback name under `vite dev` and `vite preview`, in `dist-exec/` for a build. |
 
 `bootPod` options: `image` (name, default the first), `id` (persistent pod id, default `"webpod"`),
 `memory` and `cpus` (default: the boot snapshot's, else `"1GiB"` and 1), `dataSize` (default 2 GiB;
 quota follows what the guest writes), `cmdline` (extra kernel arguments; default: the boot
 snapshot's), `boot` (boot snapshot URL, default the image's; `false` for none), `workspace` (the
 shared `/workspace`, default true; `false` for none), `network` (`NetworkOptions`, or `false`),
-`fs` (extra FS Worker init fields, e.g. `restore`), `onLog`, `onConsole`.
+`fs` (extra FS Worker init fields, e.g. `restore`), `onLog`, `onConsole`, `executionOrigin`
+(`false`: in this page although the plugin has one).
 
 **Boot snapshots**: an image directory with `boot/boot.json` (`webpod-build snapshot <image>
 --engine <engine dist>`, made with bootPod's defaults: 1 GiB, 2 GiB data disk, `/workspace`,
@@ -55,7 +57,7 @@ copy `boot/` without the raw `ram.img` / `data.img` (sparse, only a fallback for
 
 Plugin options: `engine` (required), `images`, `path` (default `"webpod"`), `fsWorker` / `netWorker`
 (build directories; default the installed `@webpodjs/fs-worker` / `@webpodjs/net-worker`, `netWorker: false`
-for no guest networking), `isolation`, `copy`, `devRelay` and `previewOrigin` (below).
+for no guest networking), `isolation`, `copy`, `devRelay`, `previewOrigin` and `executionOrigin` (below).
 
 ## Guest networking
 
@@ -107,6 +109,29 @@ webpod({ engine, images, previewOrigin: {                        // vite build
   `Cross-Origin-Embedder-Policy`, `Cross-Origin-Resource-Policy: cross-origin` and
   `frame-ancestors`; other hosts need these headers too. Host it on another site than the app, at
   `url`; without `url`, the build expects it on the port after the app's, as `vite preview` does.
+
+## Execution origin
+
+`executionOrigin` makes `bootPod` boot pods in a cross-origin iframe on a site of their own
+(`Pod.boot({ executionOrigin })`, `docs/deploy.md`, "Execution origin"): the engine, the Workers
+and the guest then cannot reach the app's storage, cookies or DOM. `virtual:webpod` exports its
+page's URL as `executionOrigin`.
+
+```js
+webpod({ engine, images, executionOrigin: true })                // vite dev / vite preview
+webpod({ engine, images, executionOrigin: {                      // vite build
+  url: "https://exec.example-sandbox.net/",                      // where dist-exec/ is hosted
+  hosts: ["https://app.example.com"],                            // the app's origins
+} })
+```
+
+- `vite dev` and `vite preview` serve it on port + 2 (`port` to choose) of the other loopback name,
+  `127.0.0.1` for an app on `localhost` and the other way round: another site, as it must be.
+  Only on this machine (it listens on 127.0.0.1).
+- `vite build` writes `outDir` (default `dist-exec/`): the SDK's `dist` as `sdk/` (with
+  `exec-frame.html` and `webpod-exec.json` listing `hosts`), its own copy of the engine, Workers
+  and images, and `_headers` (Netlify, Cloudflare Pages) with the headers of the table in
+  `docs/deploy.md`; other hosts need them too. Host it on another site than the app, at `url`.
 
 ## Production hosting
 

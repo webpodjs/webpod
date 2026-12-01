@@ -1,0 +1,383 @@
+// The app's side of an execution origin (BootOptions.executionOrigin): a hidden cross-origin
+// iframe (exec/frame.ts) runs the pods, and the Pod the app gets is backed by RemoteBackend, which
+// forwards over the frame's control port. One frame per executionOrigin URL, shared by the pods
+// booted with it, removed with the last one.
+import { WebPodError } from "../errors.js";
+import type { BackendProcess, BackendSpawnRequest, BootOptions, DirEntry, FsEvent, FsWatcher, PodBackend, PodConfig, PodFs, Stat } from "../types.js";
+import type { BootEvent, BootMessage, ChannelInfo, DeviceSpec, EngineExit, EngineManifest } from "../host/controller.js";
+import type { FsEphemeral, NetPortSink, SnapshotInfo } from "../host/devices.js";
+import type { PodSnapshots } from "../host/backend.js";
+import { visibleTimeout } from "../timers.js";
+import { type CallbackPath, splitBootOptions } from "./options.js";
+import { EXEC_PROTOCOL } from "./protocol.js";
+import { type Lifetime, Rpc, readableFromPort, writableToPort } from "./wire.js";
+
+/** What `pod.backend` is for a pod in an execution origin. */
+export interface RemoteBackend extends PodBackend {
+  /** The execution origin's page this pod runs in. */
+  readonly executionOrigin: string;
+  readonly config: PodConfig;
+  readonly agent: string | null;
+  readonly bootedFrom: "cold" | "snapshot" | null;
+  readonly storage: FsEphemeral | null;
+  /** Boot milestones as of the boot; `refreshTimeline()` fetches later ones. */
+  readonly timeline: BootEvent[];
+  refreshTimeline(): Promise<BootEvent[]>;
+  /** What the engine was booted with (a copy; the PodHost itself lives in the execution origin). */
+  readonly host: { boot: BootMessage; devices: (DeviceSpec & ChannelInfo)[]; manifest: EngineManifest } | null;
+  readonly exited: Promise<EngineExit>;
+  readonly snapshots: PodSnapshots | null;
+  snapshotMemory(name: string, meta?: Record<string, unknown>): Promise<SnapshotInfo>;
+  /** The pod CA certificate (PEM) of its net Worker, null without one. */
+  caCertificate(): Promise<string | null>;
+}
+
+interface Frame {
+  url: string;
+  origin: string;
+  iframe: HTMLIFrameElement;
+  rpc: Rpc;
+  lifetime: Lifetime;
+  pods: Map<string, PodLink>;
+  crossOriginIsolated: boolean;
+  stopPing: () => void;
+}
+
+interface PodLink {
+  callbacks: Partial<Record<CallbackPath, (...a: never[]) => unknown>>;
+  exited: (exit: EngineExit) => void;
+}
+
+const frames = new Map<string, Promise<Frame>>();
+let nextKey = 1;
+
+/** Milliseconds of visible time without an answer after which the frame counts as gone (crashed, hung). */
+const PING_EVERY = 2000;
+const DEAD_AFTER = 20000;
+const ATTACH_TIMEOUT = 30000;
+
+function hostOf(origin: string): string {
+  return new URL(origin).hostname.replace(/^\[|\]$/g, "").toLowerCase();
+}
+
+/**
+ * Same site as the app (a subdomain, another port of the same host)? Such an origin gets the app's
+ * SameSite cookies with its requests: refused. Without a public suffix list, two hosts that end in
+ * the same two labels are taken for one site unless the second last is short (co.uk, com.au, ...),
+ * which only warns.
+ */
+export function checkSite(appOrigin: string, execOrigin: string): "other" | "same" | "unsure" {
+  const a = hostOf(appOrigin);
+  const b = hostOf(execOrigin);
+  if (a === b) return "same";
+  const ip = (h: string) => /^[\d.]+$/.test(h) || h.includes(":");
+  if (ip(a) || ip(b)) return "other";
+  const la = a.split(".");
+  const lb = b.split(".");
+  if (la.length < 2 || lb.length < 2) return "other";
+  const tail = (l: string[]) => l.slice(-2).join(".");
+  if (tail(la) !== tail(lb)) return "other";
+  const second = la[la.length - 2];
+  if (second.length <= 3 && la[la.length - 1].length === 2) {
+    // e.g. app.example.co.uk and exec.other.co.uk: one site only if the third last label matches too.
+    if (la.length < 3 || lb.length < 3) return "unsure";
+    return la.slice(-3).join(".") === lb.slice(-3).join(".") ? "unsure" : "other";
+  }
+  return "same";
+}
+
+function attachFrame(url: string): Promise<Frame> {
+  const existing = frames.get(url);
+  if (existing) return existing;
+  const p = openFrame(url);
+  frames.set(url, p);
+  p.catch(() => frames.delete(url));
+  return p;
+}
+
+async function openFrame(url: string): Promise<Frame> {
+  const doc = globalThis.document;
+  if (!doc) throw new WebPodError("UNSUPPORTED", "executionOrigin needs a page (an iframe of the execution origin)");
+  const origin = new URL(url, location.href).origin;
+  if (origin === "null") throw new WebPodError("EINVAL", `executionOrigin ${url}: not an http(s) URL`);
+  const site = checkSite(location.origin, origin);
+  if (site === "same") throw new WebPodError("EINVAL", `executionOrigin ${origin} is the same site as this app (${location.origin}): it would get the app's cookies with its requests; use a site of its own`);
+  if (site === "unsure") console.warn(`webpod: executionOrigin ${origin} may be the same site as ${location.origin}; use a site of its own`);
+  const iframe = doc.createElement("iframe");
+  iframe.title = "webpod execution origin";
+  iframe.allow = "cross-origin-isolated";
+  iframe.setAttribute("aria-hidden", "true");
+  iframe.style.cssText = "position:absolute;width:0;height:0;border:0;visibility:hidden";
+  iframe.src = new URL(url, location.href).href;
+  const { port1, port2 } = new MessageChannel();
+  let cleanup = () => {};
+  const ready = new Promise<{ crossOriginIsolated: boolean }>((resolve, reject) => {
+    const cancel = visibleTimeout(ATTACH_TIMEOUT, () => {
+      cleanup();
+      reject(new WebPodError("ENGINE_UNAVAILABLE", `execution origin ${url} did not answer (is it served, with CORP cross-origin and COEP, and does its CSP frame-ancestors list ${location.origin}?)`));
+    });
+    const onWindow = (event: MessageEvent) => {
+      // Only that frame, from that origin; the attach message goes to that origin only.
+      if (event.source !== iframe.contentWindow || event.origin !== origin || (event.data as { type?: string } | null)?.type !== "webpod-exec-loaded") return;
+      removeEventListener("message", onWindow);
+      iframe.contentWindow!.postMessage({ type: "webpod-exec-attach", version: EXEC_PROTOCOL }, origin, [port2]);
+    };
+    port1.onmessage = (e: MessageEvent<{ type?: string; message?: string; crossOriginIsolated?: boolean }>) => {
+      cleanup();
+      if (e.data?.type === "ready") resolve({ crossOriginIsolated: e.data.crossOriginIsolated === true });
+      else reject(new WebPodError("UNSUPPORTED", `execution origin ${url} refused this app: ${e.data?.message ?? "no reason"}`));
+    };
+    cleanup = () => {
+      cancel();
+      removeEventListener("message", onWindow);
+    };
+    addEventListener("message", onWindow);
+  });
+  doc.body.appendChild(iframe);
+  let info: { crossOriginIsolated: boolean };
+  try {
+    info = await ready;
+  } catch (e) {
+    iframe.remove();
+    port1.close();
+    throw e;
+  }
+  const lifetime: Lifetime = new Set();
+  const pods = new Map<string, PodLink>();
+  const frame: Frame = {
+    url,
+    origin,
+    iframe,
+    lifetime,
+    pods,
+    crossOriginIsolated: info.crossOriginIsolated,
+    stopPing: () => {},
+    rpc: new Rpc(
+      port1,
+      {
+        // The only thing the frame may ask of this page: a relay token from the app's getToken.
+        async getToken([key]) {
+          const get = pods.get(String(key))?.callbacks["network.relay.getToken"] as (() => string | Promise<string>) | undefined;
+          if (!get) throw new WebPodError("EINVAL", "no getToken configured");
+          return String(await get());
+        },
+      },
+      (event) => {
+        const link = pods.get(String(event.key));
+        if (!link) return;
+        if (event.ev === "log") {
+          const cb = link.callbacks[`${event.source === "engine" ? "engine" : `engine.${String(event.source)}.options`}.onLog` as CallbackPath] as ((level: string, text: string) => void) | undefined;
+          cb?.(String(event.level), String(event.text));
+        } else if (event.ev === "console") (link.callbacks["engine.onConsole"] as ((b: Uint8Array) => void) | undefined)?.(event.bytes as Uint8Array);
+        else if (event.ev === "exited") link.exited(event.exit as EngineExit);
+      },
+    ),
+  };
+  frame.stopPing = watchFrame(frame);
+  return frame;
+}
+
+/** Pings the frame; one that stops answering (crashed, hung, removed) fails its pods. */
+function watchFrame(frame: Frame): () => void {
+  let lastPong = performance.now();
+  let hiddenAt = 0;
+  const timer = setInterval(() => {
+    const hidden = globalThis.document?.visibilityState === "hidden";
+    if (hidden) {
+      hiddenAt ||= performance.now();
+      return;
+    }
+    if (hiddenAt) {
+      // Hidden time does not count: the frame may have been throttled or frozen with the page.
+      lastPong += performance.now() - hiddenAt;
+      hiddenAt = 0;
+    }
+    if (performance.now() - lastPong > DEAD_AFTER) return void killFrame(frame, new WebPodError("ENGINE_UNAVAILABLE", `execution origin ${frame.url} stopped answering (crashed or hung)`));
+    frame.rpc.call("ping").then(() => (lastPong = performance.now()), () => {});
+  }, PING_EVERY);
+  return () => clearInterval(timer);
+}
+
+function killFrame(frame: Frame, error: Error): void {
+  frame.stopPing();
+  frames.delete(frame.url);
+  frame.rpc.close(error);
+  for (const fail of [...frame.lifetime]) fail(error);
+  for (const link of frame.pods.values()) link.exited({ reason: "error", message: error.message });
+  frame.pods.clear();
+  frame.iframe.remove();
+}
+
+/** Boots a pod in the execution origin `options.executionOrigin`. */
+export async function bootRemote(options: BootOptions & { executionOrigin: string }): Promise<RemoteBackend> {
+  const url = options.executionOrigin;
+  const { spec, callbacks } = splitBootOptions(options, new URL(url, location.href).origin);
+  const frame = await attachFrame(url);
+  const key = `p${nextKey++}`;
+  let exited!: (exit: EngineExit) => void;
+  const exitedP = new Promise<EngineExit>((resolve) => (exited = resolve));
+  frame.pods.set(key, { callbacks, exited });
+  type BootReply = {
+    config: PodConfig;
+    agent: string | null;
+    bootedFrom: "cold" | "snapshot" | null;
+    storage: FsEphemeral | null;
+    timeline: BootEvent[];
+    host: RemoteBackend["host"];
+    has: { console: boolean; net: boolean; snapshots: boolean; snapshotMemory: boolean };
+  };
+  let reply: BootReply;
+  try {
+    reply = await frame.rpc.call<BootReply>("boot", [key, spec, Object.keys(callbacks)]);
+  } catch (e) {
+    release(frame, key);
+    throw e;
+  }
+  return remoteBackend(frame, key, reply, exitedP);
+}
+
+function release(frame: Frame, key: string): void {
+  frame.pods.delete(key);
+  if (frame.pods.size > 0 || frames.get(frame.url) === undefined) return;
+  frame.stopPing();
+  frames.delete(frame.url);
+  frame.rpc.close(new WebPodError("DISPOSED", "pod has been disposed"));
+  frame.iframe.remove();
+}
+
+function remoteBackend(
+  frame: Frame,
+  key: string,
+  reply: {
+    config: PodConfig;
+    agent: string | null;
+    bootedFrom: "cold" | "snapshot" | null;
+    storage: FsEphemeral | null;
+    timeline: BootEvent[];
+    host: RemoteBackend["host"];
+    has: { console: boolean; net: boolean; snapshots: boolean; snapshotMemory: boolean };
+  },
+  exited: Promise<EngineExit>,
+): RemoteBackend {
+  const { rpc, lifetime } = frame;
+  const call = <T>(op: string, args: unknown[] = [], transfer: Transferable[] = []) => rpc.call<T>(op, [key, ...args], transfer);
+  const channel = () => new MessageChannel();
+  let console_: { readable: ReadableStream<Uint8Array>; writable: WritableStream<Uint8Array> } | undefined;
+  const readFile = (async (path: string, encoding?: "utf8") => call("fs.readFile", [path, encoding])) as PodFs["readFile"];
+  const fs: PodFs = {
+    readFile,
+    createReadStream(path) {
+      const ch = channel();
+      const stream = readableFromPort(ch.port1, lifetime);
+      call("fs.createReadStream", [path], [ch.port2]).catch((e) => void stream.cancel(e).catch(() => {}));
+      return stream;
+    },
+    async writeFile(path, data, options) {
+      if (data instanceof ReadableStream) {
+        const ch = channel();
+        const done = call<void>("fs.writeFile", [path, null, options], [ch.port2]);
+        await Promise.all([data.pipeTo(writableToPort(ch.port1, lifetime)), done]);
+        return;
+      }
+      await call("fs.writeFile", [path, data, options]);
+    },
+    readdir: (path) => call<DirEntry[]>("fs.readdir", [path]),
+    mkdir: (path, options) => call<void>("fs.mkdir", [path, options]),
+    rm: (path, options) => call<void>("fs.rm", [path, options]),
+    stat: (path) => call<Stat>("fs.stat", [path]),
+    lstat: (path) => call<Stat>("fs.lstat", [path]),
+    rename: (from, to) => call<void>("fs.rename", [from, to]),
+    chmod: (path, mode) => call<void>("fs.chmod", [path, mode]),
+    symlink: (target, path) => call<void>("fs.symlink", [target, path]),
+    readlink: (path) => call<string>("fs.readlink", [path]),
+    async watch(path, listener, options): Promise<FsWatcher> {
+      const ch = channel();
+      ch.port1.onmessage = (e: MessageEvent<FsEvent[]>) => listener(e.data);
+      const id = await call<number>("fs.watch", [path, options], [ch.port2]);
+      return {
+        close: async () => {
+          ch.port1.close();
+          await rpc.call("fs.unwatch", [id]);
+        },
+      };
+    },
+    sync: () => call<void>("fs.sync"),
+  };
+  const net: NetPortSink | null = reply.has.net
+    ? {
+        openPort(port) {
+          call("net.open", [], [port]).catch(() => port.close());
+        },
+      }
+    : null;
+  const snapshots: PodSnapshots | null = reply.has.snapshots
+    ? {
+        take: (name, meta) => call("snapshots.take", [name, meta]),
+        list: () => call("snapshots.list"),
+        delete: (name) => call("snapshots.delete", [name]),
+        export: (name) => call("snapshots.export", [name]),
+        import: (file, name) => call("snapshots.import", [file, name]),
+      }
+    : null;
+  let timeline = reply.timeline;
+  return {
+    executionOrigin: frame.url,
+    config: reply.config,
+    agent: reply.agent,
+    bootedFrom: reply.bootedFrom,
+    storage: reply.storage,
+    get timeline() {
+      return timeline;
+    },
+    async refreshTimeline() {
+      timeline = await call<BootEvent[]>("timeline");
+      return timeline;
+    },
+    host: reply.host,
+    exited,
+    fs,
+    net,
+    snapshots,
+    get console() {
+      if (!reply.has.console) return undefined as never;
+      if (!console_) {
+        const out = channel();
+        const inp = channel();
+        console_ = { readable: readableFromPort(out.port1, lifetime), writable: writableToPort(inp.port1, lifetime) };
+        call("console.open", [], [out.port2, inp.port2]).catch(() => {});
+      }
+      return console_;
+    },
+    snapshotMemory(name, meta) {
+      return call("snapshotMemory", [name, meta]);
+    },
+    caCertificate: () => call<string | null>("net.caCertificate"),
+    spawn(request: BackendSpawnRequest): BackendProcess {
+      const stdin = channel();
+      const stdout = channel();
+      const stderr = channel();
+      const id = call<number>("spawn", [request], [stdin.port2, stdout.port2, stderr.port2]);
+      // Both asked for at once: the frame forgets the process once it answered both.
+      const exit = id.then((i) => rpc.call<{ code: number | null; signal: never }>("proc.exit", [i]));
+      const pid = id.then((i) => rpc.call<number>("proc.pid", [i]));
+      exit.catch(() => {});
+      pid.catch(() => {});
+      return {
+        pid,
+        stdin: writableToPort(stdin.port1, lifetime),
+        stdout: readableFromPort(stdout.port1, lifetime),
+        stderr: readableFromPort(stderr.port1, lifetime),
+        exit,
+        kill: async (signal) => void (await rpc.call("proc.kill", [await id, signal])),
+        resize: async (size) => void (await rpc.call("proc.resize", [await id, size])),
+      };
+    },
+    async dispose() {
+      try {
+        if (!rpc.closed) await call("dispose");
+      } finally {
+        release(frame, key);
+      }
+    },
+  };
+}

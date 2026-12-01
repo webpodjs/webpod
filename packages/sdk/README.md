@@ -20,6 +20,7 @@ dependencies, loadable directly with `<script type="module">`:
 | `packages/sdk/dist/testing/index.js` | `createMemoryBackend()` (`@webpodjs/sdk/testing`) |
 | `packages/sdk/dist/coi-serviceworker.js` | Classic service worker for mode `coi-sw`; serve it from the page's origin (`?preview` also loads the preview worker) |
 | `packages/sdk/dist/preview-serviceworker.js` | Classic service worker serving `pod.net.expose()` previews; serve it next to the page (or load it from `coi-serviceworker.js?preview`) |
+| `packages/sdk/dist/exec-frame.html` | The execution origin's page (`Pod.boot({ executionOrigin })`): serve the whole `dist/` on a site of its own (`docs/deploy.md`, "Execution origin") |
 
 ```html
 <script type="module">
@@ -66,6 +67,17 @@ Isolation: `isolation: "auto"` (default) picks `iso` when `crossOriginIsolated` 
 (`cpus > 1` requires `iso`); `"require"` fails without isolation. For hosts that cannot send
 COOP/COEP, call `ensureCrossOriginIsolation({ serviceWorkerUrl: "/coi-serviceworker.js" })` before
 booting: it registers the worker, reloads once, and resolves `{ isolated, via | reason }`.
+
+## Execution origin
+
+`Pod.boot({ executionOrigin: "<url of dist/exec-frame.html on another site>", engine })` boots the
+pod in a hidden cross-origin iframe there: the engine, the FS and net Workers and the agent run
+apart from the app's origin, which they can no longer reach (storage, cookies, DOM), and the app's
+`Pod` forwards over one MessagePort, with the same API. `engine.fs` / `engine.net` are passed as
+data (`{ url, init, options }` / `{ url, options }`); only the log and console callbacks and
+`network.relay.getToken` may be functions. `pod.backend` is then a `RemoteBackend` (no `PodHost`;
+`host` is a copy of the boot message and devices). Hosting, headers and storage partitioning:
+`docs/deploy.md`, "Execution origin".
 
 ## Inbound networking (previews, `pod.fetch`, `pod.net.connect`)
 

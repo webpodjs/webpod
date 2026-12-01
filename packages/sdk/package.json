@@ -34,7 +34,8 @@
     "./coi-serviceworker.js": "./dist/coi-serviceworker.js",
     "./preview-serviceworker.js": "./dist/preview-serviceworker.js",
     "./preview-relay.js": "./dist/preview-relay.js",
-    "./preview-relay.html": "./dist/preview-relay.html"
+    "./preview-relay.html": "./dist/preview-relay.html",
+    "./exec-frame.html": "./dist/exec-frame.html"
   },
   "files": [
     "dist"
@@ -42,14 +43,15 @@
   "sideEffects": [
     "./dist/coi-serviceworker.js",
     "./dist/preview-serviceworker.js",
-    "./dist/preview-relay.js"
+    "./dist/preview-relay.js",
+    "./dist/exec/frame.js"
   ],
   "publishConfig": {
     "access": "public"
   },
   "scripts": {
     "prebuild": "node scripts/sync-abi.mjs",
-    "build": "tsc -p . && node -e \"require('fs').copyFileSync('src/preview-relay.html','dist/preview-relay.html')\"",
+    "build": "tsc -p . && node -e \"for (const f of ['preview-relay.html','exec-frame.html']) require('fs').copyFileSync('src/'+f,'dist/'+f)\"",
     "test": "node --test test/*.test.js"
   }
 }

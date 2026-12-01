@@ -6,7 +6,8 @@
   // Memory snapshot route (c): cold boot, change guest state, snapshotMemory; then a fresh engine
   // resumes from it (RAM filled in place, device state, disks restored, agent taken over, clock
   // and RNG reseeded). ?pod=<id>&phase=take|resume (&prepare=0: no engine prepare while the FS
-  // Worker opens). Result: window.__podSnapshot.
+  // Worker opens), &exec=1: in the fixture's execution origin (another site, http://127.0.0.1:4178;
+  // the FS Worker passed as data, so without noblk / only). Result: window.__podSnapshot.
   import { Pod, fsWorker } from "/sdk/index.js";
   import { podDiag } from "/pod-diag.js";
   const q = new URLSearchParams(location.search);
@@ -27,15 +28,17 @@
     if (only) return { ...a, blocks: a.blocks.filter((b) => b.serial === only), snapshots: a.snapshots, worker: a.worker, openPort: a.openPort };
     return a;
   };
-  const makeFs = () =>
-    fsWorker("/fs-worker/worker.js", {
-      podId: pod,
-      imageUrl: "/images/base/root.erofs",
-      manifestUrl: "/images/base/root.erofs.wpim",
-      dataSize: 256 << 20,
-      workspace: withWs ? { mountPoint: "/workspace" } : false,
-      ...(phase === "resume" ? { restore: "warm" } : {}),
-    }, { onLog: (l, t) => log(`[fs ${l}] ${t}`) });
+  const fsInit = {
+    podId: pod,
+    imageUrl: "/images/base/root.erofs",
+    manifestUrl: "/images/base/root.erofs.wpim",
+    dataSize: 256 << 20,
+    workspace: withWs ? { mountPoint: "/workspace" } : false,
+    ...(phase === "resume" ? { restore: "warm" } : {}),
+  };
+  const fsOptions = { onLog: (l, t) => log(`[fs ${l}] ${t}`) };
+  const makeFs = () => fsWorker("/fs-worker/worker.js", fsInit, fsOptions);
+  const exec = q.get("exec") === "1" ? `http://127.0.0.1:${Number(location.port) + 5}/sdk/exec-frame.html` : undefined;
   window.__podSnapshot = (async () => {
     const t0 = performance.now();
     const ms = () => Math.round(performance.now() - t0);
@@ -45,10 +48,11 @@
     try {
       log("boot: start");
       const p = await diag.step("boot", () => Pod.boot({
+        executionOrigin: exec,
         memory: "512MiB",
         engine: {
           manifestUrl: "/engine/engine-manifest.json",
-          fs,
+          fs: exec ? { url: "/fs-worker/worker.js", init: fsInit, options: fsOptions } : fs,
           snapshot: phase === "resume" ? "warm" : undefined,
           snapshotFallback: false,
           // Slow engines (Safari cold boot takes minutes): ?bootTimeout=<ms> raises the hello timeout.
@@ -59,7 +63,7 @@
             result.console = ((result.console ?? "") + s).slice(-2000);
             log("[console] " + JSON.stringify(s));
           },
-          createWorker: diag.createWorker,
+          ...(exec ? {} : { createWorker: diag.createWorker }),
           ...(q.get("prepare") === "0" ? { prepare: false } : {}),
         },
       }));

@@ -11,8 +11,8 @@ const enabled = !!process.env.WEBPOD_E2E_POD;
 
 type Ready = { storage?: { data: string; workspace: string }; error?: string; log?: string };
 
-async function open(page: Page, pod: string): Promise<void> {
-  await page.goto(`/pod-live/index.html?pod=${pod}`);
+async function open(page: Page, pod: string, query: string): Promise<void> {
+  await page.goto(`/pod-live/index.html?${query}pod=${pod}`);
   const r = await page.evaluate(() => (window as unknown as { __ready: Promise<Ready> }).__ready);
   expect(r.error, r.log).toBeUndefined();
 }
@@ -21,46 +21,55 @@ const sh = (page: Page, cmd: string) => page.evaluate((c) => (window as any).__s
 const read = (page: Page, path: string) =>
   page.evaluate((p) => (window as any).__pod.fs.readFile(p, 'utf8').catch((e: any) => `error ${e.code}`) as Promise<string>, path);
 
-test('page writes survive a reload right after; dispose waits for the flush', async ({ context, browserName }) => {
-  test.skip(!enabled, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
-  test.setTimeout(300_000);
-  const pod = `e2e-durable-${browserName}-${Date.now()}`;
-  const a = await context.newPage();
-  await open(a, pod);
-  // A small tar, which importTar writes without a sync per file, then syncs once.
-  const dir = mkdtempSync(join(tmpdir(), 'durable-'));
-  mkdirSync(join(dir, 'src/sub'), { recursive: true });
-  for (let i = 0; i < 20; i++) writeFileSync(join(dir, 'src/sub', `f${i}`), `imported ${i}`);
-  execFileSync('tar', ['-cf', join(dir, 't.tar'), '-C', join(dir, 'src'), '.']);
-  const tar = readFileSync(join(dir, 't.tar')).toString('base64');
-  // On the data disk (through the agent) and on the shared workspace, then the page is gone.
-  await a.evaluate(async (tar) => {
-    const fs = (window as any).__pod.fs;
-    await fs.mkdir('/root/keep', { recursive: true });
-    await fs.writeFile('/root/keep/disk.txt', 'on the data disk');
-    await fs.writeFile('/workspace/ws.txt', 'on the workspace');
-    const { importTar } = await import('/sdk/index.js');
-    const bytes = Uint8Array.from(atob(tar), (c) => c.charCodeAt(0));
-    await fs.mkdir('/root/imp', { recursive: true });
-    await importTar(fs, bytes, '/root/imp');
-    await fs.mkdir('/workspace/imp', { recursive: true });
-    await importTar(fs, bytes, '/workspace/imp');
-  }, tar);
-  await a.close();
+// Also in the execution origin (BootOptions.executionOrigin): the FS Worker flushes on the frame's
+// pagehide, which it gets when the app's page goes away.
+const MODES = [
+  { exec: false, title: '', query: '' },
+  { exec: true, title: ' [execution origin]', query: 'exec=1&' },
+];
 
-  const b = await context.newPage();
-  await open(b, pod);
-  expect(await read(b, '/root/keep/disk.txt')).toBe('on the data disk');
-  expect(await read(b, '/workspace/ws.txt')).toBe('on the workspace');
-  expect(await read(b, '/root/imp/sub/f19')).toBe('imported 19');
-  expect(await read(b, '/workspace/imp/sub/f19')).toBe('imported 19');
-  // A guest write just before dispose(), and the page closed as soon as it resolves.
-  await sh(b, 'echo from the guest > /workspace/guest.txt');
-  await b.evaluate(() => (window as any).__pod.dispose());
-  await b.close();
+for (const m of MODES) {
+  test('page writes survive a reload right after; dispose waits for the flush' + m.title, async ({ context, browserName }) => {
+    test.skip(!enabled, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
+    test.setTimeout(300_000);
+    const pod = `e2e-durable-${m.exec ? 'x-' : ''}${browserName}-${Date.now()}`;
+    const a = await context.newPage();
+    await open(a, pod, m.query);
+    // A small tar, which importTar writes without a sync per file, then syncs once.
+    const dir = mkdtempSync(join(tmpdir(), 'durable-'));
+    mkdirSync(join(dir, 'src/sub'), { recursive: true });
+    for (let i = 0; i < 20; i++) writeFileSync(join(dir, 'src/sub', `f${i}`), `imported ${i}`);
+    execFileSync('tar', ['-cf', join(dir, 't.tar'), '-C', join(dir, 'src'), '.']);
+    const tar = readFileSync(join(dir, 't.tar')).toString('base64');
+    // On the data disk (through the agent) and on the shared workspace, then the page is gone.
+    await a.evaluate(async (tar) => {
+      const fs = (window as any).__pod.fs;
+      await fs.mkdir('/root/keep', { recursive: true });
+      await fs.writeFile('/root/keep/disk.txt', 'on the data disk');
+      await fs.writeFile('/workspace/ws.txt', 'on the workspace');
+      const { importTar } = await import('/sdk/index.js');
+      const bytes = Uint8Array.from(atob(tar), (c) => c.charCodeAt(0));
+      await fs.mkdir('/root/imp', { recursive: true });
+      await importTar(fs, bytes, '/root/imp');
+      await fs.mkdir('/workspace/imp', { recursive: true });
+      await importTar(fs, bytes, '/workspace/imp');
+    }, tar);
+    await a.close();
 
-  const c = await context.newPage();
-  await open(c, pod);
-  expect(await read(c, '/workspace/guest.txt')).toBe('from the guest\n');
-  await c.evaluate(() => (window as any).__pod.dispose());
-});
+    const b = await context.newPage();
+    await open(b, pod, m.query);
+    expect(await read(b, '/root/keep/disk.txt')).toBe('on the data disk');
+    expect(await read(b, '/workspace/ws.txt')).toBe('on the workspace');
+    expect(await read(b, '/root/imp/sub/f19')).toBe('imported 19');
+    expect(await read(b, '/workspace/imp/sub/f19')).toBe('imported 19');
+    // A guest write just before dispose(), and the page closed as soon as it resolves.
+    await sh(b, 'echo from the guest > /workspace/guest.txt');
+    await b.evaluate(() => (window as any).__pod.dispose());
+    await b.close();
+
+    const c = await context.newPage();
+    await open(c, pod, m.query);
+    expect(await read(c, '/workspace/guest.txt')).toBe('from the guest\n');
+    await c.evaluate(() => (window as any).__pod.dispose());
+  });
+}

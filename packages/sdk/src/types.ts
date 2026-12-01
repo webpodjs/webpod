@@ -158,8 +158,22 @@ export interface BootOptions {
    * `"require"` fails without isolation.
    */
   isolation?: "auto" | "require";
-  /** Boot a real guest with this engine build (webpod-host). */
-  engine?: import("./host/backend.js").EngineOptions;
+  /**
+   * Boot a real guest with this engine build (webpod-host). `fs` and `net` may also be given as
+   * data (`{ url, init, options }` / `{ url, options }`, the arguments of fsWorker / netWorker):
+   * required with `executionOrigin`, where functions cannot be passed.
+   */
+  engine?: import("./host/backend.js").EngineOptions | import("./exec/options.js").ExecutionEngineOptions;
+  /**
+   * URL of dist/exec-frame.html on a site of its own (the execution origin): the pod (engine, FS
+   * and net Workers, guest agent) runs in a hidden cross-origin iframe there, and this page talks
+   * to it over one MessagePort. The pod's code and its storage then live apart from the app's:
+   * it cannot read the app's OPFS, IndexedDB, cookies or DOM. Worker and engine URLs are resolved
+   * against that page; only `engine.onLog`, `engine.onConsole`, the Workers' `options.onLog`
+   * and `network.relay.getToken` may be functions. Pods with the same URL share one frame.
+   * `false` or unset: the pod runs in this page. docs/deploy.md, "Execution origin".
+   */
+  executionOrigin?: string | false;
   /** Guest networking (egress routes, CORS proxy, relay); needs `engine.net` (netWorker). */
   network?: import("./net/options.js").NetworkOptions;
   /** Custom backend; skips the engine. */

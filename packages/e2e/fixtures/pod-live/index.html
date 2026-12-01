@@ -6,28 +6,33 @@
   // A pod kept running for the test to drive: the QEMU-Wasm engine (/engine/), the FS Worker
   // (/fs-worker/) with /workspace and the base image (/images/base/), as staged for pod-boot.
   // ?pod=<id>. window.__ready resolves to { storage, error? }; then window.__pod, window.__sh(cmd)
-  // (root shell, stdout + stderr) and window.__log().
+  // (root shell, stdout + stderr) and window.__log(). &exec=1: in the fixture's execution origin
+  // (another site, http://127.0.0.1:4178), the FS Worker passed as data.
   import { Pod, fsWorker } from "/sdk/index.js";
   const q = new URLSearchParams(location.search);
   const out = document.getElementById("out");
   const log = (s) => (out.textContent += s + "\n");
   window.__log = () => out.textContent.slice(-6000);
   window.__ready = (async () => {
+    const exec = q.get("exec") === "1" ? `http://127.0.0.1:${Number(location.port) + 5}/sdk/exec-frame.html` : undefined;
     try {
-      const fs = await fsWorker("/fs-worker/worker.js", {
+      const init = {
         podId: q.get("pod") ?? "e2e-pod-live",
         imageUrl: "/images/base/root.erofs",
         manifestUrl: "/images/base/root.erofs.wpim",
         dataSize: 256 << 20,
         workspace: { mountPoint: "/workspace" },
-      }, { onLog: (l, t) => log(`[fs ${l}] ${t}`) });
+      };
+      const options = { onLog: (l, t) => log(`[fs ${l}] ${t}`) };
+      const fs = exec ? { url: "/fs-worker/worker.js", init, options } : await fsWorker("/fs-worker/worker.js", init, options);
       const pod = await Pod.boot({
+        executionOrigin: exec,
         memory: "512MiB",
         engine: { manifestUrl: "/engine/engine-manifest.json", fs, onLog: (l, t) => log(`[engine ${l}] ${t}`) },
       });
       window.__pod = pod;
       window.__sh = async (cmd) => (await pod.exec("sh", ["-c", cmd + " 2>&1"], { user: "0:0" })).stdout.trim();
-      return { storage: fs.ephemeral };
+      return { storage: exec ? pod.backend.storage : fs.ephemeral };
     } catch (e) {
       return { error: `${e?.name ?? "Error"}: ${e?.message ?? e}`, log: window.__log() };
     }

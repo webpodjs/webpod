@@ -1,0 +1,155 @@
+import * as playwright from 'playwright';
+import { test, expect } from './fixtures';
+import { BASE, EXEC, ports } from './env';
+
+// The SDK's execution origin (BootOptions.executionOrigin): the security checks of
+// against the real frame, and how the SDK fails when the
+// execution origin is not usable. The pod is the mock engine's (fixtures/host-mock): what is
+// checked is the origin, not the guest. The full engine runs there in pod-boot, pod-durable,
+// pod-snapshot and pod-lan ([execution origin]).
+
+type Probe = {
+  crossOriginIsolated: boolean;
+  sab: boolean;
+  worker: { sab: boolean; coi: boolean; wait: string; notify: number };
+  opfs: string[];
+  idb: string[];
+  caches: string[];
+  document: { cors: string; noCors: string };
+  host: { fetch: string; ws: string; xhr: string; es: string; blobImport: string };
+};
+
+test('execution origin: isolated from the app, no requests to it, only the frame attaches', async ({ page }) => {
+  test.setTimeout(120_000);
+  await page.goto('/exec-security/index.html');
+  const r = await page.evaluate(() => (window as unknown as { __execSecurity: Promise<Record<string, any>> }).__execSecurity);
+  console.log('exec-security', JSON.stringify(r));
+  expect(r.error).toBeUndefined();
+  expect(r.echo).toBe('through the frame\n');
+  expect(r.frames).toContain('webpod execution origin');
+  expect(r.framesAfterDispose).toBe(0);
+  const p = r.probe as Probe;
+  // SAB and Atomics.wait work there as on a top-level page (the engine and the FS Worker need them).
+  expect(p.crossOriginIsolated).toBe(true);
+  expect(p.worker).toMatchObject({ sab: true, coi: true, wait: 'timed-out' });
+  // The app's storage is not visible from the execution origin; its BroadcastChannel stays apart.
+  expect(p.opfs).not.toContain('app-secret.txt');
+  expect(p.idb).not.toContain('app-db');
+  expect(p.caches).not.toContain('app-cache');
+  expect(r.heard).toEqual([]);
+  // Its document (the frame's CSP: connect-src 'self') cannot send requests to the app, let alone
+  // read the responses; host Workers (connect-src 'none') send nothing anywhere, blob: modules load.
+  expect(p.document.cors).toMatch(/^blocked/);
+  expect(p.document.noCors).toMatch(/^blocked/);
+  for (const k of ['fetch', 'ws', 'xhr', 'es'] as const) expect(p.host[k], k).toMatch(/^blocked/);
+  expect(p.host.blobImport).toBe('ok');
+  // So no request of the execution origin reached the app: no cookie, SameSite or not, went with one.
+  expect(r.cookies).toEqual([]);
+  expect(r.control[0].cookie).toMatch(/appsecret=s3cret/);
+  expect(r.control[0].cookie).toMatch(/applax=s3cret/);
+  // A third origin forging the frame's "loaded" message got nothing (the SDK answers only the
+  // frame's window, from the execution origin, and posts the port to that origin only).
+  expect(r.other.got).toEqual([]);
+});
+
+test('execution origin: refused when same-site, not admitted, given functions, or gone', async ({ page }) => {
+  test.setTimeout(120_000);
+  const mock = { memory: '256MiB', engine: { manifestUrl: '/host-mock/manifest.json' } };
+  // The same site as the app (127.0.0.1, another port): it would get the app's SameSite cookies.
+  await page.goto(`http://127.0.0.1:${ports.static}/exec-security/blank.html`);
+  const sameSite = await page.evaluate(async ([exec, mock]) => {
+    const { Pod } = await import('/sdk/index.js');
+    return Pod.boot({ ...mock, executionOrigin: `${exec}/sdk/exec-frame.html` }).then(() => 'booted', (e) => e.message);
+  }, [EXEC, mock] as const);
+  expect(sameSite).toMatch(/^EINVAL: .*same site/);
+
+  await page.goto(`${BASE}/exec-security/blank.html`);
+  const r = await page.evaluate(async ([exec, mock]) => {
+    const { Pod } = await import('/sdk/index.js');
+    const code = (p: Promise<unknown>) => p.then(() => 'booted', (e) => e.message);
+    const out: Record<string, string> = {};
+    // A frame whose webpod-exec.json does not list this app (frame-ancestors does here).
+    out.notAdmitted = await code(Pod.boot({ ...mock, executionOrigin: `${exec}/exec-strict/exec-frame.html` }));
+    // Functions cannot cross origins: refused with what to pass instead.
+    out.fsWorker = await code(Pod.boot({ ...mock, executionOrigin: `${exec}/sdk/exec-frame.html`, engine: { ...mock.engine, fs: async () => ({}) } } as never));
+    out.createWorker = await code(Pod.boot({ ...mock, executionOrigin: `${exec}/sdk/exec-frame.html`, engine: { ...mock.engine, createWorker: () => ({}) } } as never));
+    // The frame going away (navigated, crashed, hung) fails its pods instead of leaving them hanging.
+    const pod = await Pod.boot({ ...mock, executionOrigin: `${exec}/sdk/exec-frame.html` });
+    out.before = (await pod.exec('echo', ['up'])).stdout;
+    const sleeping = pod.spawn('cat'); // the mock's cat runs until its stdin closes
+    (window as unknown as { __sleeping: unknown }).__sleeping = sleeping;
+    return out;
+  }, [EXEC, mock] as const);
+  expect(r.notAdmitted).toMatch(/^UNSUPPORTED: .*refused this app: http:\/\/localhost:\d+ is not in .*webpod-exec\.json/);
+  expect(r.fsWorker).toMatch(/^UNSUPPORTED: engine\.fs is a Worker or a function in execution-origin mode .*\{ url, init, options \}/);
+  expect(r.createWorker).toMatch(/^UNSUPPORTED: engine\.createWorker is a function in execution-origin mode/);
+  expect(r.before).toBe('up\n');
+  // The frame navigates away by itself; Playwright's Firefox does not list the cross-origin frame,
+  // so there the page points it elsewhere.
+  const frame = page.frame({ url: /\/sdk\/exec-frame\.html$/ });
+  const t0 = Date.now();
+  if (frame) await frame.evaluate(() => void setTimeout(() => (location.href = 'about:blank'), 0));
+  else await page.evaluate(() => void (document.querySelector('iframe[title="webpod execution origin"]')!.setAttribute('src', 'about:blank')));
+  const gone = await page.evaluate(async () => {
+    const p = (window as unknown as { __sleeping: { exit: Promise<unknown> } }).__sleeping;
+    return p.exit.then(() => 'exited', (e: { message?: string }) => String(e.message));
+  });
+  console.log('frame gone ->', gone, `after ${Date.now() - t0} ms`);
+  expect(gone).toMatch(/^ENGINE_UNAVAILABLE: execution origin .* stopped answering/);
+  expect(await page.locator('iframe[title="webpod execution origin"]').count()).toBe(0);
+});
+
+// The guest's requests leave from the execution origin, which the app's cookies do not follow on
+// fetch (the net Worker omits credentials), but Firefox would send its SameSite-less ones with a
+// WebSocket: so the frame denies the app's origin to the guest. The app must have a name the guest
+// can use (not localhost, the guest's own): http://echo.webpod.test, a secure context by Firefox's
+// dom.securecontext.allowlist. Chromium's --unsafely-treat-insecure-origin-as-secure leaves the
+// Workers of the page's cross-origin frame without crypto.randomUUID (not a secure context), and
+// WebKit has no such switch; the deny route is the frame's and the net Worker's, the same code there.
+test('execution origin: the guest cannot reach the app origin, other origins it can', async ({ browserName }) => {
+  test.skip(!process.env.WEBPOD_E2E_POD, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
+  test.skip(browserName !== 'firefox', 'needs the app on a name the guest can use, in a secure context: Firefox only');
+  test.setTimeout(300_000);
+  const app = `http://echo.webpod.test:${ports.static}`;
+  const browser = await playwright.firefox.launch({ firefoxUserPrefs: { 'network.dns.localDomains': 'echo.webpod.test', 'dom.securecontext.allowlist': 'echo.webpod.test' } });
+  try {
+    const page = await browser.newPage();
+    await page.goto(`${app}/exec-security/egress.html`);
+    const r = await page.evaluate(() => (window as unknown as { __egress: Promise<Record<string, any>> }).__egress);
+    console.log(browserName, 'egress', JSON.stringify({ ...r, log: undefined }));
+    expect(r.error, r.log).toBeUndefined();
+    expect(r.other.code, r.other.out).toBe(0);
+    expect(r.other.out).toContain('"host":"echo.webpod.test:');
+    expect(r.app.code, r.app.out).not.toBe(0);
+    expect(r.cookies).toEqual([]);
+  } finally {
+    await browser.close();
+  }
+});
+
+// WebKit gives a cross-origin frame a tenth of the top origin's quota (Playwright's WPE: 100 MB,
+// Safari and iOS: GBs). A full origin is ENOSPC, in the guest and for the page, not EIO.
+test('execution origin: a full storage quota is ENOSPC (WebKit, 100 MB in a cross-origin frame)', async ({ page, browserName }) => {
+  test.skip(!process.env.WEBPOD_E2E_POD, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
+  test.skip(browserName !== 'webkit', 'only WebKit has a quota small enough to fill here');
+  test.setTimeout(300_000);
+  await page.goto(`/pod-live/index.html?exec=1&pod=e2e-quota-${Date.now()}`);
+  const ready = await page.evaluate(() => (window as unknown as { __ready: Promise<{ error?: string; log?: string }> }).__ready);
+  expect(ready.error, ready.log).toBeUndefined();
+  const guest = await page.evaluate(() => (window as any).__sh('dd if=/dev/urandom of=/workspace/big bs=1M count=160 2>&1; echo exit=$?; ls -l /workspace/big; rm -f /workspace/big') as Promise<string>);
+  console.log('guest dd:', guest);
+  // FS Workers before d263f2e (v0.1.2 included) report a full origin as EIO.
+  test.skip(/I\/O error/.test(guest), 'the staged FS Worker reports a full origin as EIO (before d263f2e): stage packages/fs-worker/dist');
+  expect(guest).toMatch(/No space left on device/);
+  const pageWrite = await page.evaluate(async () => {
+    const pod = (window as any).__pod;
+    const chunk = new Uint8Array(1 << 20);
+    crypto.getRandomValues(chunk.subarray(0, 65536));
+    let n = 0;
+    const body = new ReadableStream({ pull: (c) => (++n > 160 ? c.close() : c.enqueue(chunk.slice())) });
+    return pod.fs.writeFile('/workspace/big2', body).then(() => 'written', (e: { code?: string; message?: string }) => `${e.code}: ${e.message}`);
+  });
+  console.log('page write:', pageWrite);
+  expect(pageWrite).toMatch(/^ENOSPC/);
+  await page.evaluate(() => (window as any).__pod.dispose());
+});
