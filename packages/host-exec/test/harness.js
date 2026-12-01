@@ -23,7 +23,7 @@ function indexSources(bytes) {
   return sab;
 }
 
-export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/worker.js", network = null, netWorkerUrl = "/net-worker/worker.js", tree = null, options = null } = {}) {
+export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/worker.js", network = null, netWorkerUrl = "/net-worker/worker.js", tree = null, options = null, cpus = null } = {}) {
   // tree: the read-only tree at / (src/ro-tree.js), one shared copy for every process.
   let sharedTree = null;
   if (tree) { sharedTree = new SharedArrayBuffer(tree.byteLength); new Uint8Array(sharedTree).set(new Uint8Array(tree)); }
@@ -119,7 +119,7 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
     }
     const mount = { prefix: "/workspace", ...(await session()) };
     const thread = spec.thread ? { thread: { tid: spec.thread.tid, name: spec.thread.name } } : {};
-    w.postMessage({ type: "boot", protocol: 1, mounts: [mount], ctl, pids, ...thread, ...(spec.ppid !== 1 || indexed ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), wasmModules: { ...wasmModules }, ...(options ? { options } : {}) }, [mount.events, ...(net ? [net] : [])]);
+    w.postMessage({ type: "boot", protocol: 1, mounts: [mount], ctl, pids, ...(cpus ? { cpus } : {}), ...thread, ...(spec.ppid !== 1 || indexed ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), wasmModules: { ...wasmModules }, ...(options ? { options } : {}) }, [mount.events, ...(net ? [net] : [])]);
     const t = spec.thread;
     const startThread = t ? { thread: { envPort: t.envPort, envBoxes: t.envBoxes, initial: t.initial, threadIds: t.threadIds, bcPrefix: t.bcPrefix, ...(t.shareEnv ? { shareEnv: t.shareEnv } : {}) } } : {};
     w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}), ...spec.shim, ...startThread }, [...(port ? [port] : []), ...(t ? [t.envPort, ...(t.initialTransfer ?? [])] : [])]);

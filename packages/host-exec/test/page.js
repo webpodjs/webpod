@@ -23,7 +23,8 @@ try {
   }
   // ?debug=post: each case's binding traces (stub calls, fallbacks) in its result (run.mjs TRACE=<file>).
   const debug = q.get("debug");
-  const host = await createHost({ files, dirs, network: net ? NETWORK : null, options: debug ? { debug } : null });
+  // cpus: as the SDK's controller sends its own (the case os-cpus checks that it arrives).
+  const host = await createHost({ files, dirs, network: net ? NETWORK : null, options: debug ? { debug } : null, cpus: 3 });
   const results = [];
   for (const c of list) {
     const running = host.run({ argv: ["/usr/local/bin/node", ...c.args], env: c.env, cwd: "/workspace/" + c.name, stdin: c.stdin ?? null, shim: c.shim ?? null });

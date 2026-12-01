@@ -123,7 +123,7 @@ A classic Worker: `new Worker(".../dist/worker.js")`. It loads `host-node.js`, `
 
 Controller -> Worker:
 
-- `{ type: "boot", protocol: 1, mounts, ctl, pids?, tree?, sources?, net?, options? }`, answered by `{ type: "booted" }` or
+- `{ type: "boot", protocol: 1, mounts, ctl, pids?, cpus?, tree?, sources?, net?, options? }`, answered by `{ type: "booted" }` or
   `{ type: "error", message }`. A pre-warmed Worker is one that has booted and waits for `start`.
   - `mounts`: `[{ prefix: "/workspace", session: { memory, req, rep, gen?, eventSeq? }, events? }]`, one 9P session
     each: the request ring at byte `req` and the reply ring at byte `rep` of `memory` (`@webpodjs/abi` rings), and
@@ -137,6 +137,8 @@ Controller -> Worker:
     it).
   - `ctl`: a SharedArrayBuffer of 8 bytes plus the largest spawnSync result (spawnSync below).
   - `pids`: a SharedArrayBuffer whose Int32 [0] is the next pid; children take theirs with `Atomics.add`.
+  - `cpus`: what `os.cpus()`, `os.availableParallelism()` and `navigator.hardwareConcurrency` report (the SDK's: the
+    device's cores within its process and thread limits); without it the Worker's `navigator.hardwareConcurrency`.
   - `tree`: the read-only tree at `/` (format in `src/ro-tree.js`); without it `/` has only
     `/usr/local/bin/node`.
   - `sources`: a SharedArrayBuffer holding `node-lib.json`'s bytes (UTF-8), fetched once by the controller and
