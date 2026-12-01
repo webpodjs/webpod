@@ -261,7 +261,8 @@ impl WorkspaceFs {
     /// `$HOME` and `/tmp`), served like the workspace but to the guest and host processes only:
     /// kept in OPFS under `<store>/<podId>/` (a name `webpod-<a-z0-9->`, not the workspace's) with
     /// the Web Lock `webpod:<name>:<podId>`, or in memory with `store` `""` (`ephemeral`
-    /// `"memory"`). A fresh root directory gets `rootUid`, `rootGid` and `rootPerm` (e.g.
+    /// `"memory"`), holding at most `maxBytes` of file contents (0: no limit; ENOSPC past it, and
+    /// `statfs`'s size). A fresh root directory gets `rootUid`, `rootGid` and `rootPerm` (e.g.
     /// `0o1777` for `/tmp`); files created through path operations are owned by them too.
     #[wasm_bindgen(js_name = openShare)]
     #[allow(clippy::too_many_arguments)]
@@ -273,6 +274,7 @@ impl WorkspaceFs {
         root_gid: u32,
         root_perm: u32,
         msize: u32,
+        max_bytes: f64,
     ) -> Result<WorkspaceFs, JsValue> {
         let named = store.strip_prefix("webpod-").is_some_and(|n| {
             !n.is_empty()
@@ -284,7 +286,8 @@ impl WorkspaceFs {
                 "openShare: bad store name {store:?}"
             )));
         }
-        let opts = WorkspaceOptions {
+        let limit = (store.is_empty() && max_bytes >= 1.0).then_some(max_bytes as usize);
+        let mut opts = WorkspaceOptions {
             mount_point: mount_point.into_bytes(),
             root_uid,
             root_gid,
@@ -294,8 +297,13 @@ impl WorkspaceFs {
             clock: Box::new(now),
             ..Default::default()
         };
+        if let Some(l) = limit {
+            opts.capacity_bytes = l as u64;
+        }
         let (ws, lock, ephemeral) = if store.is_empty() {
-            let ws = open_memory(opts).await.map_err(|e| js_error(e, &pod_id))?;
+            let ws = open_memory(opts, limit)
+                .await
+                .map_err(|e| js_error(e, &pod_id))?;
             (ws, None, Ephemeral::Memory)
         } else {
             open_store(&store, &pod_id, opts)

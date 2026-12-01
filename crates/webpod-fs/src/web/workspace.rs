@@ -928,20 +928,25 @@ pub async fn open_store(
     opts: WorkspaceOptions,
 ) -> std::result::Result<(WebWorkspace, Option<VolumeLock>, Ephemeral), Errno> {
     if !probe_opfs_sync().await {
-        return Ok((open_memory(opts).await?, None, Ephemeral::NoOpfs));
+        return Ok((open_memory(opts, None).await?, None, Ephemeral::NoOpfs));
     }
     let Some(lock) = VolumeLock::try_acquire(&store_lock_name(store, pod_id)).await? else {
-        return Ok((open_memory(opts).await?, None, Ephemeral::Locked));
+        return Ok((open_memory(opts, None).await?, None, Ephemeral::Locked));
     };
     let (content, logs) = opfs_stores(store, pod_id).await?;
     let ws = Workspace::open(content, logs, opts).await?;
     Ok((ws, Some(lock), Ephemeral::No))
 }
 
-/// A workspace in memory: gone with the FS Worker.
-pub async fn open_memory(opts: WorkspaceOptions) -> std::result::Result<WebWorkspace, Errno> {
+/// A workspace in memory: gone with the FS Worker. `limit`: the most bytes of file contents it
+/// holds in its content store (ENOSPC past it); small files kept inline add at most 64 MiB.
+pub async fn open_memory(
+    opts: WorkspaceOptions,
+    limit: Option<usize>,
+) -> std::result::Result<WebWorkspace, Errno> {
+    let content = limit.map_or_else(MemoryContent::default, MemoryContent::with_limit);
     Workspace::open(
-        AnyContent::Memory(MemoryContent::default()),
+        AnyContent::Memory(content),
         [
             AnyLogFile::Memory(Default::default()),
             AnyLogFile::Memory(Default::default()),

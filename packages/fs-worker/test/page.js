@@ -805,6 +805,19 @@ async function hostShares(image, opfs) {
   check("shares: webpod-tmp starts empty in a new FS Worker", ecode(rep[2]) === 2, rep.map((m) => [m[4], ecode(m)]));
   await wk.request({ type: "stop" }, (m) => m.type === "stopped");
   wk.w.terminate();
+  // webpod-tmp holds at most maxBytes (default 512 MiB): past it, ENOSPC, and statfs says its size.
+  const lw = startWorker();
+  await lw.request({ type: "init", podId: "e2e-sh2", imageUrl: "/fixture/root.img", dataSize: 64 << 20, workspace: false, shares: [{ id: "webpod-tmp", maxBytes: 256 << 10 }] }, (m) => m.type === "volumes" || m.type === "error");
+  const lr = rings();
+  await lw.request({ type: "attach", id: "webpod-tmp", ...lr.dev(0) }, (m) => m.type === "ready" || m.type === "error");
+  const chunk = new Uint8Array(60000).fill(7);
+  const writes = [0, 1, 2, 3, 4].map((i) => p9(118, 10 + i, u32(1), u64(i * chunk.length), u32(chunk.length), chunk));
+  rep = await exchange(lr.dev(0), [...hello.slice(0, 2), p9(110, 3, u32(0), u32(1), u16(0)), p9(14, 4, u32(1), "big", u32(0o102), u32(0o644), u32(0)), ...writes, p9(8, 20, u32(0))]);
+  const codes = rep.slice(4, 9).map((m) => (m[4] === 119 ? "ok" : ecode(m)));
+  const blocks = rep[9][4] === 9 ? Number(new DataView(rep[9].buffer, rep[9].byteOffset).getBigUint64(15, true)) : -1;
+  check("shares: past webpod-tmp's maxBytes a write is ENOSPC; statfs reports its size", codes.join() === "ok,ok,ok,ok,28" && blocks === 64, { codes, blocks });
+  await lw.request({ type: "stop" }, (m) => m.type === "stopped");
+  lw.w.terminate();
 }
 
 window.result = run().catch((e) => ({ ok: false, error: String(e?.stack ?? e), checks }));

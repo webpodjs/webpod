@@ -33,7 +33,7 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
   prefetch?: false | url, // default <imageUrl>.prefetch.json, fetched in the background if present
   packedUrl?: false | url, // default <imageUrl>.wpz: the packed image, read instead of the blob if present
   restore?: name, force?, // restore a snapshot before serving (refused if taken on another image)
-  shares?: ["webpod-home", "webpod-tmp"] } // host shares, below
+  shares?: ["webpod-home", "webpod-tmp" | { id: "webpod-tmp", maxBytes }] } // host shares, below
 { type: "attach", serial: "webpod-root"|"webpod-data" | id: "webpod-ws"|<share>, memory, toEngine, fromEngine }
 { type: "attach", id: "webpod-ws"|<share>, client, memory, fromEngine, toEngine, gen?, eventSeq?, events?,
   uid?, gid?, groups?, spinUs? } // a host process's 9P session (src/worker.js) -> ready { id, client }
@@ -98,12 +98,15 @@ guest's replay events and `*.~wp` names are left out; `dir: true` marks a direct
 `init.shares` adds 9P devices after `webpod-ws`, in its order, for host
 processes (`hostExec`): `webpod-home` (`/root`, kept in OPFS under `webpod-home/<podId>` with the Web Lock
 `webpod:home:<podId>`, root directory 0700; in memory when another tab holds it) and `webpod-tmp` (`/tmp`, in
-memory, gone with the Worker, root directory 1777). An image declares the ones its boot snapshot was taken with
+memory, gone with the Worker, root directory 1777, at most 512 MiB of file contents: `{ id: "webpod-tmp", maxBytes }`
+in `init.shares` sets it, ENOSPC past it; small files kept inline add at most 64 MiB). An image declares the ones its boot snapshot was taken with
 (`webpod-build build --share`, build.json `shares`; the Vite plugin passes them): their devices are attached
 whether `hostExec` is on or not, so the snapshot's device layout matches, and the SDK mounts them in the guest
 only with `hostExec`. A share is opened at its first 9P request or host session: a pod that never mounts it
 creates nothing in OPFS. Shares serve the guest and host sessions only: no page port, no inotify replay of host
-changes in the guest, not in disk or memory snapshots (a resumed guest mounts them again).
+changes in the guest, not in disk or memory snapshots (a resumed guest mounts them again). With `hostExec` the
+guest's own `/tmp` is the share too: 9P is slower than tmpfs, which programs that make many temporary files (compilers
+and the like) notice.
 
 Unix sockets and FIFOs work on them in the guest as on tmpfs (bind, connect, mkfifo), but only on one side: a
 host process cannot connect to a guest's socket file, nor the other way. `flock` locks between guest processes;

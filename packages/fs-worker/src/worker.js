@@ -36,7 +36,9 @@
 //   webpod-home: /root, kept in OPFS (webpod-home/<podId>, Web Lock webpod:home:<podId>), opened at its first
 //                9P request or host session (a pod that never mounts it never creates it); in memory when
 //                another tab holds it.
-//   webpod-tmp:  /tmp, in memory (gone with this Worker), root directory 1777.
+//   webpod-tmp:  /tmp, in memory (gone with this Worker), root directory 1777, at most maxBytes of file contents
+//                (default 512 MiB, as tmpfs' size=; ENOSPC past it).
+// init.shares: their ids, or { id, maxBytes? } (webpod-tmp's limit).
 // The guest and host sessions only (no page port, no inotify replay of host changes, not in snapshots; a memory
 // snapshot's guest mounts them again). Host sessions attach with the share's id, as webpod-ws's, with their own
 // gen and events; detach { id, client }.
@@ -85,9 +87,9 @@ let wsOwner = { uid: 0, gid: 0 };
 /** Host shares this Worker can serve (see the top of this file). */
 const SHARES = {
   "webpod-home": { mountPoint: "/root", store: "webpod-home", mode: 0o700 },
-  "webpod-tmp": { mountPoint: "/tmp", store: "", mode: 0o1777 },
+  "webpod-tmp": { mountPoint: "/tmp", store: "", mode: 0o1777, maxBytes: 512 << 20 },
 };
-/** init.shares by id: { id, mountPoint, store, mode, msize, fs, opening, hosts }. */
+/** init.shares by id: { id, mountPoint, store, mode, maxBytes, msize, fs, opening, syncing, hosts }. */
 const shares = new Map();
 let podId = "";
 const post = (m, transfer = []) => self.postMessage(m, transfer);
@@ -173,7 +175,7 @@ function flushShare(sh) {
 
 /** A share's WorkspaceFs, opened at first use. */
 function shareFs(sh) {
-  sh.opening ??= WorkspaceFs.openShare(podId, sh.store, sh.mountPoint, 0, 0, sh.mode, sh.msize).then((fs) => {
+  sh.opening ??= WorkspaceFs.openShare(podId, sh.store, sh.mountPoint, 0, 0, sh.mode, sh.msize, sh.maxBytes ?? 0).then((fs) => {
     if (sh.store) limitBuffered(fs);
     if (sh.store && fs.ephemeral) log("warn", `${sh.id}: in memory (${fs.ephemeral}): ${sh.mountPoint} does not persist in this tab`);
     sh.fs = fs;
@@ -289,12 +291,14 @@ async function onInit(m) {
   let wsEphemeral = "";
   let tWorkspace = tVolumes;
   podId = m.podId;
-  for (const id of m.shares ?? []) {
+  for (const s of m.shares ?? []) {
+    const { id, maxBytes } = typeof s === "string" ? { id: s } : (s ?? {});
     const def = SHARES[id];
     if (!def) throw new Error(`init: unknown share ${id} (known: ${Object.keys(SHARES).join(", ")})`);
     if (shares.has(id)) continue;
     const msize = m.workspace?.msize ?? 512 * 1024;
-    shares.set(id, { id, ...def, msize, fs: null, opening: null, hosts: new Map() });
+    const limit = def.store === "" && Number.isFinite(maxBytes) && maxBytes > 0 ? { maxBytes: Math.floor(maxBytes) } : {};
+    shares.set(id, { id, ...def, ...limit, msize, fs: null, opening: null, syncing: false, hosts: new Map() });
   }
   if (m.workspace !== false) {
     const w = m.workspace ?? {};
@@ -319,16 +323,23 @@ async function onInit(m) {
     const localPaths = (w.localPaths ?? ["node_modules"]).map(relativePath).filter((p) => p !== null);
     hidden = new Set(localPaths.map((p) => `${mountPoint === "/" ? "" : mountPoint}/${p}`));
     devices.push({ class: "9p", id: "webpod-ws", msize, localPaths });
+    // Also gives up replays without progress, waking what waits for them.
+    setInterval(flushEvents, 30);
+    setInterval(() => workspace?.sync().catch((e) => log("warn", `workspace sync: ${e?.message ?? e}`)), 1000);
     tWorkspace = performance.now();
   }
   // After the workspace's, in init.shares' order: the device layout of the image's boot snapshot.
   for (const sh of shares.values()) devices.push({ class: "9p", id: sh.id, msize: sh.msize, mountPoint: sh.mountPoint });
-  if (workspace || shares.size) {
-    // Also gives up replays without progress, waking what waits for them.
-    setInterval(flushEvents, 30);
+  // Their events reach their host sessions after each request; what no session takes is dropped here.
+  if (shares.size && !workspace) setInterval(flushEvents, 30);
+  // webpod-home's: one at a time (a sync on a full origin takes seconds; requests would queue behind more).
+  if ([...shares.values()].some((sh) => sh.store)) {
     setInterval(() => {
-      workspace?.sync().catch((e) => log("warn", `workspace sync: ${e?.message ?? e}`));
-      for (const sh of shares.values()) if (sh.store) sh.fs?.sync().catch((e) => log("warn", `${sh.id} sync: ${e?.message ?? e}`));
+      for (const sh of shares.values()) {
+        if (!sh.store || !sh.fs || sh.syncing) continue;
+        sh.syncing = true;
+        sh.fs.sync().catch((e) => log("warn", `${sh.id} sync: ${e?.message ?? e}`)).finally(() => (sh.syncing = false));
+      }
     }, 1000);
   }
   // Snapshots live in OPFS; without it (e.g. WebKit temporary profiles) they are unavailable.
