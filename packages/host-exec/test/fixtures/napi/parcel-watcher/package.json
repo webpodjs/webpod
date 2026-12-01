@@ -1,0 +1,1 @@
+{ "name": "fx-parcel-watcher", "private": true, "devDependencies": { "@parcel/watcher": "2.5.1", "tailwindcss": "^4.3.0", "@tailwindcss/cli": "^4.3.0" } }

@@ -45,6 +45,7 @@ impls.process_methods = (ctx, b, ref) => {
     const hit = NAPI.find(([re]) => re.test(filename));
     if (hit) {
       const [, pkg, entry, loader] = hit;
+      if (!pkg && loader) return { loader };
       if (!pkg) return { reason: "no wasm substitute (the package loads its own wasm build)" };
       const version = readJson(dirOf(filename) + "/package.json")?.version ?? owner?.pj.version;
       return version ? { pkg, version, entry, loader, from: dirOf(filename) } : { reason: "no version for " + filename };
@@ -58,6 +59,8 @@ impls.process_methods = (ctx, b, ref) => {
   out.dlopen = (module, filename) => {
     const sub = substituteOf(filename);
     if (sub.reason) throw fail(filename, sub.reason);
+    // A binding written here, on host mode's own APIs (no package to fetch).
+    if (sub.loader === "parcel-watcher") { module.exports = parcelWatcherBinding(ctx); return; }
     // A project that declares swc wasm plugins, which @swc/wasm cannot run: to the guest now, before anything of the
     // program's happened (vite's plugin-react-swc transforms after its server listens: a fallback then ends with 70),
     // and not as an error @swc/core's loader would catch.
@@ -192,6 +195,77 @@ function swcBinding(ctx, wasm) {
     bundle: async () => unsupported("bundle (spack)"),
     analyze: async () => unsupported("experimental_analyze"),
     Compiler: class Compiler {},
+  };
+}
+
+// @parcel/watcher's binding (its index.js wraps it: wrapper.js) on this process's fs.watch, which follows the 9P
+// server's change events. @parcel/watcher-wasm is the wrapped API on an fs of its own, no binding. Events
+// are batched as the native backend's are (one call per batch, a path once: create then delete is nothing, delete
+// then create an update); a snapshot is the tree's files with their mtime and size.
+function parcelWatcherBinding(ctx) {
+  const fs = ctx.requireBuiltin("fs"), path = ctx.requireBuiltin("path");
+  const BATCH_MS = 50;
+  const filter = (opts) => {
+    const paths = opts?.ignorePaths ?? [], globs = (opts?.ignoreGlobs ?? []).map((g) => new RegExp(g));
+    return (p) => paths.some((x) => p === x || p.startsWith(x + "/")) || globs.some((r) => r.test(p));
+  };
+  const walk = (dir, ignored, out = new Map()) => {
+    let list;
+    try { list = fs.readdirSync(dir, { withFileTypes: true }); } catch { return out; }
+    for (const d of list) {
+      const p = dir + "/" + d.name;
+      if (ignored(p)) continue;
+      if (d.isDirectory()) { out.set(p, "d"); walk(p, ignored, out); }
+      else { try { const st = fs.statSync(p); out.set(p, st.mtimeMs + ":" + st.size); } catch {} }
+    }
+    return out;
+  };
+  const subs = [];
+  return {
+    subscribe(dir, fn, opts) {
+      const ignored = filter(opts);
+      let pending = new Map(), timer = null;
+      const flush = () => {
+        timer = null;
+        const events = [...pending].filter(([, t]) => t).map(([p, type]) => ({ path: p, type }));
+        pending = new Map();
+        if (events.length) fn(null, events);
+      };
+      const merge = (p, type) => {
+        const prev = pending.get(p);
+        pending.set(p, prev === "create" ? (type === "delete" ? null : "create") : prev === "delete" && type === "create" ? "update" : prev === null && type === "create" ? "create" : type);
+        timer ??= setTimeout(flush, BATCH_MS);
+      };
+      const w = fs.watch(dir, { recursive: true }, (kind, name) => {
+        if (name == null) return;
+        const p = path.join(dir, String(name));
+        if (ignored(p)) return;
+        merge(p, kind === "change" ? "update" : fs.existsSync(p) ? "create" : "delete");
+      });
+      // (The watcher keeps the process alive, as the native subscription does.)
+      w.on("error", (e) => fn(e, []));
+      subs.push({ dir, fn, w });
+      return Promise.resolve();
+    },
+    unsubscribe(dir, fn) {
+      for (let i = subs.length - 1; i >= 0; i--) {
+        if (subs[i].dir !== dir || subs[i].fn !== fn) continue;
+        subs[i].w.close();
+        subs.splice(i, 1);
+      }
+      return Promise.resolve();
+    },
+    writeSnapshot(dir, snapshot, opts) {
+      const files = walk(dir, filter(opts));
+      fs.writeFileSync(snapshot, JSON.stringify({ webpod: 1, dir, files: [...files] }));
+      return Promise.resolve(snapshot);
+    },
+    getEventsSince(dir, snapshot, opts) {
+      const before = new Map(JSON.parse(fs.readFileSync(snapshot, "utf8")).files), now = walk(dir, filter(opts)), events = [];
+      for (const [p, v] of now) if (!before.has(p)) events.push({ path: p, type: "create" }); else if (before.get(p) !== v) events.push({ path: p, type: "update" });
+      for (const p of before.keys()) if (!now.has(p)) events.push({ path: p, type: "delete" });
+      return Promise.resolve(events);
+    },
   };
 }
 
