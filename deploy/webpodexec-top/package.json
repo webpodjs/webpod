@@ -1,0 +1,14 @@
+{
+  "name": "@webpodjs/deploy-webpodexec-top",
+  "version": "0.0.0",
+  "private": true,
+  "description": "webpodexec.top: the shared execution origin of webpod apps (Cloudflare Worker static assets + R2)",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "test": "node --test test/*.test.js"
+  },
+  "devDependencies": {
+    "wrangler": "^4.169.1"
+  }
+}
