@@ -145,6 +145,8 @@ export interface PodBackend {
   readonly hostSessions?: import("./host-exec/controller.js").HostSessions | null;
   /** Sockets of host processes through the guest's egress (the net Worker's host sockets). */
   readonly hostNet?: import("./host-exec/controller.js").HostNet | null;
+  /** The guest's node shim (agents with `host-exec`): HostSpawn and its stdio. */
+  readonly hostMode?: import("./agent/backend.js").HostModeChannel | null;
   dispose(): Promise<void>;
 }
 

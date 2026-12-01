@@ -538,6 +538,7 @@ async function bootEngine(
       options.net?.openHostSocket && options.net.closeHostSocket
         ? { open: (id, port) => options.net!.openHostSocket!(id, port), close: (id) => options.net!.closeHostSocket!(id) }
         : null,
+    hostMode: ready.hostMode,
     installCa: (pem) => ready.installCa(pem),
     notifyChanges: (changes) => ready.notifyChanges(changes),
     sync: () => ready.sync(),

@@ -4,6 +4,7 @@
 |---|---|---|
 | `base` | `alpine:3.24` | busybox, apk, musl (the Alpine of `node` and `python`) |
 | `node` | `node:22-alpine` | Node.js 22 LTS, npm, npx, yarn 1, `pnpm`/`pnpx` via corepack (downloaded on first use) |
+| `node-fast` | `node:22-alpine` | `node` with host mode (experimental): node runs in the page when the pod has `hostExec` |
 | `python` | `python:3.12-alpine` | Python 3.12, pip, venv |
 
 Each `<name>/source` pins an OCI image by digest; an optional `<name>/add/` tree is layered on
@@ -31,6 +32,22 @@ translates far less code (`npm install` about 0.8x, vite HMR
 6.8 → 1.6 s, CPU-bound code unchanged). npm, npx and scripts reach it through `PATH`, `fork()` passes
 the flags on (`process.execArgv`; `process.execPath` is the binary). `WEBPOD_NODE_FLAGS` replaces
 the flags, set and empty it turns them off (`pod.spawn("node", args, { env: { WEBPOD_NODE_FLAGS: "" } })`).
+
+`node-fast` is `node` (the same digest) with host mode (
+§1.1, §2.6): `node` started anywhere in the guest (a terminal, an npm script, a `#!/usr/bin/env node`
+bin) runs in the page as a host node process when the pod has `hostExec: { node: true }`, and in
+the guest otherwise. With a default pod it behaves as `node`.
+
+| Path | What |
+|---|---|
+| `/usr/local/sbin/node` | the node shim: a symlink to the agent (`/.webpod/bin/webpod-agent`, its `node` entry, docs/agent-protocol.md "Host mode"), first in `PATH` where `node` has wrapper |
+| `/usr/libexec/webpod/node` | the guest's node, which the shim runs for what stays in the guest (`WEBPOD_NODE=guest`, fallbacks, no host): wrapper, with the same flags and `WEBPOD_NODE_FLAGS` |
+| `/usr/local/bin/node` | the binary, where it is in `node`: `process.execPath` of the guest's node, so its `fork()` stays there |
+| `/etc/webpod/host-exec.json` | the image's fallback table (`{ "guest": [pattern] }`): `next` (AsyncLocalStorage across `await`), `**/node-gyp/**` (native builds) |
+
+The binary stays at `/usr/local/bin/node` rather than moving to `/usr/libexec/webpod/node` because an
+`add/` tree can only add paths, and in `node` too it is `PATH`'s second `node` behind the wrapper: a
+script that names `/usr/local/bin/node` itself runs the guest's node in both images.
 
 `webpod-build build` (`crates/webpod-build`) pulls the image, merges its layers (whiteouts,
 opaque directories, hard links), adds the webpod conventions and makes the EROFS root disk:

@@ -6,7 +6,7 @@
 //   node-ref.js           self.NodeRef = node-ref/bindings.json
 //   LICENSE.node, THIRD_PARTY_NOTICES.md
 // Node's lib must be the image's node: node-version.json pins the version, the image and the source tarball;
-// the build fails when images/node/source, the source tree or node-ref/bindings.json say otherwise.
+// the build fails when images/node/source (or node-fast's), the source tree or node-ref/bindings.json say otherwise.
 import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join, relative } from "node:path";
@@ -16,11 +16,12 @@ const here = new URL("..", import.meta.url).pathname;
 const dist = join(here, "dist");
 const pin = nodeVersion();
 
-// 1. The pins agree.
-const imageFile = join(here, "../../images/node/source");
-if (existsSync(imageFile)) {
+// 1. The pins agree (node-fast, host mode's image, is the same node).
+for (const name of ["node", "node-fast"]) {
+  const imageFile = join(here, "../../images/" + name + "/source");
+  if (!existsSync(imageFile)) continue;
   const image = readFileSync(imageFile, "utf8").split("\n").map((l) => l.trim()).find((l) => l && !l.startsWith("#"));
-  if (image !== pin.image) throw new Error("images/node/source is " + image + ", node-version.json pins " + pin.image + " (node v" + pin.version + "): bump them together");
+  if (image !== pin.image) throw new Error("images/" + name + "/source is " + image + ", node-version.json pins " + pin.image + " (node v" + pin.version + "): bump them together");
 }
 const ref = JSON.parse(readFileSync(join(here, "node-ref/bindings.json"), "utf8"));
 if (ref.process.versions.node !== pin.version) throw new Error("node-ref/bindings.json is node " + ref.process.versions.node + ", node-version.json pins " + pin.version + " (npm run gen-ref on that node)");

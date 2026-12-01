@@ -10,7 +10,9 @@ import {
   type FsEventMsg,
   type FsOp,
   type FsReply,
+  type GuestHostModeMsg,
   type GuestMsg,
+  type HostModeMsg,
   type HostMsg,
   MAX_CHUNK,
   type OutputStreamId,
@@ -64,6 +66,15 @@ export interface CaInstallResult {
   settled: Promise<string[]>;
 }
 
+/** Host mode messages with the agent (agents with `host-exec`, docs/agent-protocol.md "Host mode"). */
+export interface HostModeChannel {
+  send(msg: HostModeMsg): Promise<void>;
+  /** Where the agent's host mode messages go (one listener; null drops them). */
+  listen(listener: ((msg: GuestHostModeMsg) => void) | null): void;
+  /** Resolves once the connection to the agent is over. */
+  readonly closed: Promise<void>;
+}
+
 export interface AgentBackend extends PodBackend {
   /** Agent identification from its hello, e.g. `webpod-agent 0.0.0`. */
   readonly agent: string;
@@ -86,6 +97,8 @@ export interface AgentBackend extends PodBackend {
   /** After restoring a memory snapshot: wall clock and RNG reseed (defaults: now, 64 random bytes). */
   reseed(unixMs?: number, entropy?: Uint8Array): Promise<void>;
   mount(source: string, target: string, fstype: string, options?: string): Promise<void>;
+  /** Host mode, when the agent has it (`host-exec`), else null. */
+  readonly hostMode: HostModeChannel | null;
 }
 
 const SIGNAL_NAMES = new Map<number, Signal>(Object.entries(SIGNAL_NUMBERS).map(([k, v]) => [v, k as Signal]));
@@ -268,9 +281,12 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
   };
 
   const hello = new Deferred<string>();
+  const ended = new Deferred<void>();
+  let hostListener: ((msg: GuestHostModeMsg) => void) | null = null;
   const shutdown = (error: unknown) => {
     if (closed !== undefined) return;
     closed = error;
+    ended.resolve();
     hello.reject(error);
     for (const p of procs.values()) p.fail(error);
     procs.clear();
@@ -329,6 +345,10 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
     }
     if (msg.type === "error") {
       console.warn(`webpod-agent: ${msg.message}`);
+      return;
+    }
+    if (msg.type.startsWith("host")) {
+      hostListener?.(msg as GuestHostModeMsg);
       return;
     }
     const proc = procs.get(msg.id);
@@ -441,8 +461,17 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
     return pending.promise;
   };
 
+  const hostMode: HostModeChannel | null = /(^|\s)host-exec(\s|$)/.test(agent)
+    ? {
+        send: (msg) => send(msg),
+        listen: (listener) => void (hostListener = listener),
+        closed: ended.promise,
+      }
+    : null;
+
   return {
     agent,
+    hostMode,
     installCa,
     caSettled,
     freeze: (paths, timeoutMs = 10000) => op((req) => ({ type: "freeze", req, paths, timeoutMs })),

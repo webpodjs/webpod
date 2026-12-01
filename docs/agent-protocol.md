@@ -99,8 +99,9 @@ strings are `u32 LE length` + bytes (strings UTF-8). Body at most 1 MiB; data ch
 ## Host mode (`host-exec`)
 
 The guest's `node` can run in the page instead: in images with
-host mode, `/usr/local/bin/node` is this binary, which acts as a shim when called as `node` or
-`webpod-hostexec`, and the guest's node is `/usr/libexec/webpod/node` (`WEBPOD_GUEST_NODE`).
+host mode (`node-fast`: `/usr/local/sbin/node`, first in `PATH`, images/README.md) `node` is this binary, which
+acts as a shim when called as `node` or `webpod-hostexec`, and the guest's node is `/usr/libexec/webpod/node`
+(`WEBPOD_GUEST_NODE`).
 
 - **Negotiation.** The agent names `host-exec` in Hello. A host that can run node in the page sends
   HostExecInfo: its `runners` (`node`), and the path prefixes its processes see (`mounts`, minus
