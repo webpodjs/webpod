@@ -165,7 +165,21 @@ export function makeSerdes(toBuffer) {
       this.#ids.set(v, this.#nextId++);
       if (Array.isArray(v)) return this.#array(v);
       if (ArrayBuffer.isView(v)) return this.#view(v);
-      if (isArrayBuffer(v)) return this.#arrayBuffer(v);
+      // A plain object (the common case: a worker_threads message's envelope) without the brand checks below, each
+      // of which throws for it (napi-rs's / pnpm's wasm threads post one per system call: most of their time). An
+      // object of a kind with internal slots whose prototype was made Object.prototype is the one it gets wrong.
+      const proto = Object.getPrototypeOf(v);
+      if ((proto === Object.prototype || proto === null) && !isError(v)) return this.#plain(v);
+      // The brand checks throw for every kind but the object's: without stack traces (most of their cost).
+      const limit = Error.stackTraceLimit;
+      Error.stackTraceLimit = 0;
+      try { return this.#branded(v); } finally { Error.stackTraceLimit = limit; }
+    }
+    #branded(v) {
+      // ArrayBuffer's byteLength getter throws for a SharedArrayBuffer (a message's usual one) with a message of its
+      // receiver: the tag says which of the two to check.
+      const tag = Object.prototype.toString.call(v);
+      if (tag !== "[object SharedArrayBuffer]" && isArrayBuffer(v)) return this.#arrayBuffer(v);
       if (isShared(v)) {
         const f = this._getSharedArrayBufferId;
         if (typeof f !== "function") throw this.#cloneError(v);
@@ -204,6 +218,9 @@ export function makeSerdes(toBuffer) {
       }
       if (isError(v)) return this.#error(v);
       if (typeof v === "function" || unclonable.some((t) => t(v))) throw this.#cloneError(v);
+      this.#plain(v);
+    }
+    #plain(v) {
       this.#byte(TAG.object);
       const n = this.#properties(v, Object.keys(v));
       this.#byte(TAG.endObject);

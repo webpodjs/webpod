@@ -104,6 +104,7 @@ Object.assign(impls, {
     const dataCloneError = (m) => new (ctx.perContextExports.DOMException ?? Error)(m, "DataCloneError");
     // Mailbox records: [u32 seq][v8.serialize of the message, ArrayBufferViews as structured clone has them].
     let codec = null;
+    const NOT_CLONEABLE = new Error("not cloneable");
     const getCodec = () => {
       if (codec) return codec;
       const v8 = ctx.requireBuiltin("v8");
@@ -112,12 +113,13 @@ Object.assign(impls, {
         constructor() { super(); this._setTreatArrayBufferViewsAsHostObjects(true); }
         _writeHostObject(view) {
           let i = VIEWS.findIndex((C) => C && (C === DataView ? view instanceof DataView : Object.prototype.toString.call(view) === "[object " + C.name + "]"));
-          if (i < 0) throw new Error("not cloneable");
+          if (i < 0) throw NOT_CLONEABLE;
           this.writeUint32(i);
           this.writeUint32(view.byteLength);
           this.writeRawBytes(new Uint8Array(view.buffer, view.byteOffset, view.byteLength));
         }
-        _getSharedArrayBufferId() { throw new Error("not cloneable"); }
+        // Thrown for each message with a SharedArrayBuffer (it goes on the realm port): one error, no stack each time.
+        _getSharedArrayBufferId() { throw NOT_CLONEABLE; }
       }
       class Des extends v8.Deserializer {
         _readHostObject() {
