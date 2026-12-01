@@ -107,6 +107,30 @@ export const cases = [
     stdout: lines("100000 100000 a.txt:f", "null 100000", "copied 100000"),
   },
   { name: "fs-binary", args: ["-e", "const fs = require('fs'); const b = Buffer.alloc(300000); for (let i = 0; i < b.length; i++) b[i] = (i * 7) & 255; fs.writeFileSync('bin', b); console.log(fs.readFileSync('bin').equals(b))"], stdout: "true\n" },
+  // A batched promise (stat, open, ...) settling as the last work: the process exits (prettier --check a.js b.js hung).
+  { name: "fs-promises-last", files: { "a.txt": "a" }, args: ["-e", "const fsp = require('fs').promises; console.log('start'); setTimeout(() => fsp.stat('a.txt').then(() => fsp.stat('a.txt')).then((st) => { fsp.stat('.'); fsp.stat('a.txt'); process.stdout.write(st.size + '\\n') }), 5)"], stdout: "start\n1\n" },
+  {
+    name: "fs-opendir",
+    files: { "a.txt": "a", "c": "c", "sub/b.txt": "b" },
+    args: ["-e", [
+      "const fs = require('fs'), fsp = fs.promises;",
+      "(async () => {",
+      "  const names = [];",
+      "  for await (const e of await fsp.opendir('.')) names.push(e.name + (e.isDirectory() ? '/' : ''));",
+      "  const d = await fsp.opendir('.', { bufferSize: 1 }), read = [];",
+      "  for (let e; (e = await d.read()); ) read.push(e.name);",
+      "  await d.close();",
+      "  const s = fs.opendirSync('sub');",
+      "  console.log(names.sort().join(), read.sort().join(), s.readSync().name, s.readSync(), s.path);",
+      "  s.closeSync();",
+      "  const all = [];",
+      "  for await (const e of await fsp.opendir('.', { recursive: true })) all.push(e.name);",
+      "  console.log(all.sort().join());",
+      "  fs.opendir('nope', (err) => console.log(err.code, err.syscall));",
+      "})();",
+    ].join("\n")],
+    stdout: lines("a.txt,c,sub/ a.txt,c,sub b.txt null sub", "a.txt,b.txt,c,sub", "ENOENT opendir"),
+  },
 
   // ---- process ----
   { name: "process", args: ["-e", "console.log(process.platform, process.arch, process.version.startsWith('v22.'), typeof process.pid, process.cwd().endsWith('/process'), process.env.FOO, require('path').basename(process.execPath))"], env: { FOO: "bar" }, stdout: "linux x64 true number true bar node\n" },
