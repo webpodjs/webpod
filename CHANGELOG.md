@@ -18,6 +18,14 @@ every commit.
   it, syncs no longer pile up, and the workspace goes on working; a file that could not leave the
   inline store keeps its contents.
 
+### Added
+
+- **The FS Worker logs where its start goes**: one `info` line per init with the
+  whole time, when its wasm was ready, the volumes by step (image manifest, OPFS probe, chunk cache,
+  pod lock, data disk), the workspace, the snapshot store, and the `createSyncAccessHandle` calls Safari
+  refused and were retried, with the time waited: for iOS, where 0.1.3's FS Worker starts
+  200–400 ms later than 0.1.2's.
+
 ## v0.1.3 (2026-12-01)
 
 A performance release, above all for Safari and iOS. The engine's JIT settings apply now (since
