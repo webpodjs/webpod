@@ -7,6 +7,7 @@
 //   LICENSE.node, THIRD_PARTY_NOTICES.md
 // Node's lib must be the image's node: node-version.json pins the version, the image and the source tarball;
 // the build fails when images/node/source (or node-fast's), the source tree or node-ref/bindings.json say otherwise.
+import { createHash } from "node:crypto";
 import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join, relative } from "node:path";
@@ -88,8 +89,14 @@ writeFileSync(join(dist, "host-node.js"), "self.HostNode = (() => {\n'use strict
 writeFileSync(join(dist, "node-ref.js"), "self.NodeRef = " + JSON.stringify({ ...ref, libc: pin.libc }) + ";\n");
 
 // 5. The Worker and its modules.
-// SQLite's official wasm build (node:sqlite, 0.9 MB): a file of its own, which a process fetches when it first uses it.
-copyFileSync(createRequire(import.meta.url).resolve("@sqlite.org/sqlite-wasm/sqlite3.wasm"), join(dist, "sqlite3.wasm"));
+// SQLite's official wasm build as published (node:sqlite, 0.9 MB): a file of its own, which the controller fetches for a
+// process when it first opens a database (an asset: worker.js host.codecWasm). impl-sqlite.js implements this build's
+// imports (emscripten's syscalls), so another one is a deliberate change of SQLITE_WASM.
+const SQLITE_WASM = { file: "@sqlite.org/sqlite-wasm/sqlite3.wasm", sha256: "b8a92a19f441a90ff2339fe988fbe317c4adf3ed844096f12aee04aa72d58257" };
+const sqlite = readFileSync(createRequire(import.meta.url).resolve(SQLITE_WASM.file));
+const sqliteSum = createHash("sha256").update(sqlite).digest("hex");
+if (sqliteSum !== SQLITE_WASM.sha256) throw new Error(SQLITE_WASM.file + ": sha256 " + sqliteSum + ", expected " + SQLITE_WASM.sha256);
+writeFileSync(join(dist, "sqlite3.wasm"), sqlite);
 for (const f of ["worker.js", "p9-vfs.js", "pipe.js", "pipe.d.ts", "spawn-route.js", "substitutes.js", "ro-tree.js", "net-client.js", "unix-socket.js"]) copyFileSync(join(here, "src", f), join(dist, f));
 const abi = join(here, "../abi/dist");
 if (!existsSync(join(abi, "index.js"))) throw new Error("@webpodjs/abi is not built (npm run build -w @webpodjs/abi)");

@@ -72,13 +72,18 @@ clang's wasm32 target (and `wasm-ld`) or the tarball the build goes on with the 
 `WEBPOD_HOST_EXEC_STRICT=1` fails instead (a release build should have them). `WEBPOD_CLANG`, `ZLIB_SRC` override
 the compiler and the source.
 
+`node:sqlite` runs on SQLite's official wasm build as it is published: `sqlite3.wasm` of the devDependency
+@sqlite.org/sqlite-wasm (SQLite 3.54.1, node 22.23.5's), its sha256 pinned in `scripts/build.mjs` (`src/impl-sqlite.js`
+implements that build's imports), copied to `dist/sqlite3.wasm`; no compiler is involved.
+
 To move to another node: change `images/node/source`, then `node-version.json` (version, image, tarball URL
 and sha256 from nodejs.org's `SHASUMS256.txt`), then on exactly that node run `npm run gen-ref -w @webpodjs/host-exec`
 and compare the binding functions it lists with ours.
 
 `dist/`: `worker.js` with its modules (`p9-vfs.js`, `pipe.js`, `spawn-route.js`, `ro-tree.js`, `abi/`),
-`host-node.js` (the bindings, classic script), `node-lib.json` (Node's lib, 8.6 MB), `node-ref.js`,
-`LICENSE.node` (Node's LICENSE as released) and `THIRD_PARTY_NOTICES.md`.
+`host-node.js` (the bindings, classic script), `node-lib.json` (Node's lib, 8.6 MB), `node-ref.js`, `sqlite3.wasm`
+(0.9 MB, fetched for a process when it first opens a database: an `asset`, below), `LICENSE.node` (Node's LICENSE as
+released) and `THIRD_PARTY_NOTICES.md`.
 
 ## Tests
 
@@ -234,6 +239,14 @@ Worker -> controller (worker_threads, `src/impl-worker.js`):
   (`{ type: "exit", code }`) go to `port`, the parent's.
 - `{ type: "thread-end", tid }`: the thread ended (its exit, `terminate()`): retire its Worker. The process's own
   end ends its threads.
+
+Worker -> controller (a wasm build next to the Worker that a binding needs synchronously, `host.codecWasm`):
+
+- `{ type: "asset", name }`: `name` is one of the SDK's `HOST_ASSETS` (`sqlite3.wasm`). The Worker cannot fetch it
+  (its CSP is `connect-src 'none'`): the controller fetches the file next to `workerUrl`, once for the page, while the
+  process blocks on `ctl` as for `listen`, until it writes `{ size }` and the bytes after it, or `{ error }` (another
+  name, a failed request, bytes larger than `ctl`: the binding falls back). The Worker compiles the bytes and reports
+  the Module (`wasm-module`), so the Workers booted later have it.
 
 Worker -> controller (what node's crypto does synchronously and WebCrypto only asynchronously, `src/impl-crypto.js`):
 
