@@ -808,6 +808,14 @@ impl crate::EngineMemory for JsEngineMemory {
     }
 }
 
+/// `[retries, ms waited]` of refused `createSyncAccessHandle` calls (data disk, snapshots) since
+/// this Worker started: the FS Worker logs them with its init timings.
+#[wasm_bindgen(js_name = syncHandleRetries)]
+pub fn sync_handle_retries() -> Array {
+    let (n, ms) = super::js::sync_handle_retries();
+    Array::of2(&n.into(), &ms.into())
+}
+
 /// The pod's two block devices for the FS Worker: `webpod-root` (lazy read-only base image)
 /// and `webpod-data` (persistent writable disk), served from channel-mode block messages.
 #[wasm_bindgen]
@@ -818,6 +826,7 @@ pub struct BlockVolumes {
     ephemeral: bool,
     data_fresh: bool,
     root_id: String,
+    open_timings: String,
 }
 
 #[wasm_bindgen]
@@ -855,7 +864,9 @@ impl BlockVolumes {
             .await
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
         let ephemeral = v.ephemeral;
+        let t = js_sys::Date::now();
         let data_fresh = v.data.is_blank().await.unwrap_or(false);
+        let open_timings = format!("{}, blank {}", v.timings, (js_sys::Date::now() - t).round());
         let (root, data, lock) = v.into_parts();
         let root_id = root.manifest().id();
         let root_size = root.geometry().size_bytes() as f64;
@@ -880,6 +891,7 @@ impl BlockVolumes {
             ephemeral,
             data_fresh,
             root_id,
+            open_timings,
         })
     }
 
@@ -1042,6 +1054,13 @@ impl BlockVolumes {
 
     /// Manifest id of the root image (to match a prefetch list, and in snapshot bindings). Kept
     /// from `open`: the root's server is lent out while it serves a request (a prefetch too).
+    /// Where `open` spent its time, ms per step (`"manifest 12, probe 3, cache 1, lock 2, data 30,
+    /// blank 1"`): the FS Worker logs it with its init timings.
+    #[wasm_bindgen(getter, js_name = openTimings)]
+    pub fn open_timings(&self) -> String {
+        self.open_timings.clone()
+    }
+
     #[wasm_bindgen(getter, js_name = rootManifestId)]
     pub fn root_manifest_id(&self) -> String {
         self.root_id.clone()

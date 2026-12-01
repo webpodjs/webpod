@@ -46,6 +46,17 @@ pub(crate) async fn sleep_ms(ms: u32) {
 /// Waits before the retries of a refused `createSyncAccessHandle` (ms).
 const SYNC_HANDLE_RETRIES: [u32; 4] = [20, 100, 500, 1000];
 
+thread_local! {
+    /// Retries of [`sync_access_handle`] so far, and the milliseconds they waited (the FS Worker
+    /// logs them with its init timings).
+    static RETRIED: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// `(retries, ms waited)` of [`sync_access_handle`] since the Worker started.
+pub(crate) fn sync_handle_retries() -> (u32, u32) {
+    RETRIED.with(|r| r.get())
+}
+
 /// `fh.createSyncAccessHandle()`, retried after 20, 100, 500 and 1000 ms when it fails: Safari
 /// refuses it now and then on a fresh origin or under load ("I/O error") and grants
 /// it a moment later. A full origin (ENOSPC) is not retried.
@@ -57,7 +68,13 @@ pub(crate) async fn sync_access_handle(
         match await_promise(fh.create_sync_access_handle()).await {
             Ok(h) => return Ok(h.unchecked_into()),
             Err(e) => match waits.next() {
-                Some(&ms) if !matches!(e, Error::NoSpace(_)) => sleep_ms(ms).await,
+                Some(&ms) if !matches!(e, Error::NoSpace(_)) => {
+                    RETRIED.with(|r| {
+                        let (n, t) = r.get();
+                        r.set((n + 1, t + ms));
+                    });
+                    sleep_ms(ms).await
+                }
                 _ => return Err(e),
             },
         }
