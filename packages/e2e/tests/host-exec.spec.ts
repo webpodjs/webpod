@@ -28,7 +28,9 @@ test('hostExec runs node on the host through the SDK', async ({ page, browserNam
     }
     if (x.runner !== 'host') failures.push(`${c.name}: runner ${x.runner}`);
     if (x.code !== (c.code ?? 0)) failures.push(`${c.name}: exit ${x.code} (${x.signal}), expected ${c.code ?? 0}: ${x.stderr.slice(0, 300)}`);
-    if (c.stdout !== undefined && x.stdout !== c.stdout) failures.push(`${c.name}: stdout ${JSON.stringify(x.stdout)}, expected ${JSON.stringify(c.stdout)}`);
+    // os-cpus: the harness's 3 CPUs are min(cores, 3) here (the fixture's maxThreads).
+    const stdout = c.name === 'os-cpus' ? c.stdout?.replace(/\b3\b/g, String(Math.min(r.cores, 3))) : c.stdout;
+    if (stdout !== undefined && x.stdout !== stdout) failures.push(`${c.name}: stdout ${JSON.stringify(x.stdout)}, expected ${JSON.stringify(stdout)}`);
     if (c.stderr ? !c.stderr.test(x.stderr) : (c.code ?? 0) === 0 && x.stderr !== '') failures.push(`${c.name}: stderr ${JSON.stringify(x.stderr.slice(0, 300))}`);
   }
   expect(failures).toEqual([]);
