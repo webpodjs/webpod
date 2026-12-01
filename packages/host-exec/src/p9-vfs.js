@@ -5,7 +5,7 @@
 // Paths are resolved here, component by component as the kernel's v9fs does: one Twalk for the
 // whole path, and on a symlink (qid type QTSYMLINK) a Treadlink and a restart. A target leaving
 // this mount (absolute, or ".." above its root) is handed back to the mount table as P9Escape.
-const T = { LERROR: 6, STATFS: 8, LOPEN: 12, LCREATE: 14, SYMLINK: 16, RENAME: 20, READLINK: 22, GETATTR: 24, SETATTR: 26, READDIR: 40, FSYNC: 50, LINK: 70, MKDIR: 72, RENAMEAT: 74, UNLINKAT: 76, VERSION: 100, ATTACH: 104, WALK: 110, READ: 116, WRITE: 118, CLUNK: 120 };
+const T = { LERROR: 6, STATFS: 8, LOPEN: 12, LCREATE: 14, SYMLINK: 16, MKNOD: 18, RENAME: 20, READLINK: 22, GETATTR: 24, SETATTR: 26, READDIR: 40, FSYNC: 50, LINK: 70, MKDIR: 72, RENAMEAT: 74, UNLINKAT: 76, VERSION: 100, ATTACH: 104, WALK: 110, READ: 116, WRITE: 118, CLUNK: 120 };
 const NOFID = 0xffffffff, QTDIR = 0x80, QTSYMLINK = 0x02, MAX_WALK = 16, IOHDR = 24;
 const O = { ACCMODE: 3, RDONLY: 0, CREAT: 0o100, EXCL: 0o200, TRUNC: 0o1000, APPEND: 0o2000, DIRECTORY: 0o200000, NOFOLLOW: 0o400000 };
 const S_IFMT = 0o170000, S_IFDIR = 0o040000, S_IFLNK = 0o120000;
@@ -507,6 +507,13 @@ export class P9Vfs {
     if (this.gen) { this.fresh(); const k = this.keyOf(path); if (this.dirs.has(k) || this.stats.get(k + "\0" + 0)?.st || this.stats.get(k + "\0" + 1)?.st?.isDir) { this.cstats.statHits++; throw this.err(17); } }
     this.touched(path);
     const { gid, umask } = this.creds(); this.withParent(path, (dfid, name) => this.rpc(new Enc(T.MKDIR).u32(dfid).str(name).u32(mode & ~umask & 0o7777).u32(gid).done())); }
+  /** A special file: a socket (S_IFSOCK) or a FIFO; mode's permission bits under the umask. */
+  mknod(path, mode, rdev = 0) {
+    if (!this.namesOf(path).length) throw this.err(17);
+    this.touched(path);
+    const { gid, umask } = this.creds();
+    this.withParent(path, (dfid, name) => this.rpc(new Enc(T.MKNOD).u32(dfid).str(name).u32((mode & S_IFMT) | (mode & ~umask & 0o7777)).u32((rdev >>> 8) & 0xfff).u32(rdev & 0xff).u32(gid).done()));
+  }
   rmdir(path) { this.touched(path, true); this.withParent(path, (dfid, name) => this.rpc(new Enc(T.UNLINKAT).u32(dfid).str(name).u32(0x200).done())); }
   unlink(path) { this.touched(path); this.withParent(path, (dfid, name) => this.rpc(new Enc(T.UNLINKAT).u32(dfid).str(name).u32(0).done())); }
   rename(from, to) {
@@ -593,6 +600,7 @@ export class MountVfs {
   fsync(fd) { const f = this.fd(fd); return f.v.fsync(f.inner); }
   readdir(p) { return this.on(p, (v, p) => v.readdir(p)); }
   mkdir(p, m) { return this.on(p, (v, p) => v.mkdir(p, m)); }
+  mknod(p, m, d) { return this.on(p, (v, p) => v.mknod(p, m, d)); }
   rmdir(p) { return this.on(p, (v, p) => v.rmdir(p)); }
   unlink(p) { return this.on(p, (v, p) => v.unlink(p)); }
   readlink(p) { return this.on(p, (v, p) => v.readlink(p)); }

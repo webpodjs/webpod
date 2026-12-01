@@ -57,7 +57,7 @@ export function roTree(buf, { execPath }) {
       return [...out];
     },
     realpath: (p) => (st(p), p), readlink: () => E("EINVAL", -22),
-    write: rofs, mkdir: rofs, unlink: rofs, rmdir: rofs, rename: rofs, chmod: rofs, fchmod: rofs, chown: rofs, fchown: rofs,
+    write: rofs, mkdir: rofs, mknod: rofs, unlink: rofs, rmdir: rofs, rename: rofs, chmod: rofs, fchmod: rofs, chown: rofs, fchown: rofs,
     utimes: rofs, futimes: rofs, fsync() {}, ftruncate: rofs, symlink: rofs, link: rofs, copyFile: rofs,
   };
 }

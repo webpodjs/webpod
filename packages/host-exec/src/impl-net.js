@@ -65,7 +65,8 @@ Object.assign(impls, {
         s[2] = bytes.length; s[3] = 0;
         if (this.sinkClosed()) return UV_EPIPE;
         this.bytesWritten += bytes.length;
-        this.sink(Uint8Array.from(bytes));
+        // A sink that cannot take the bytes yet (a unix socket's full window) completes req later.
+        if (this.sink(Uint8Array.from(bytes), req)) s[3] = 1;
         return 0;
       }
       writeBuffer(req, buf) { return this.writeBytes(req, new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)); }
