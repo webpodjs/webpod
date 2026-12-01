@@ -22,6 +22,9 @@ export const cases = [
   // Object.create(Object.getPrototypeOf(globalThis)): the Worker's accessors there throw on another receiver).
   { name: "global-proto-object", args: ["-e", "const o = Object.create(Object.getPrototypeOf(globalThis)), bad = []; for (let p = Object.getPrototypeOf(globalThis); p; p = Object.getPrototypeOf(p)) for (const k of Reflect.ownKeys(p)) { try { o[k]; } catch (e) { bad.push(String(k)); } } console.log(bad.join(' ') || 'none')"], stdout: "none\n" },
 
+  // Atomics.wait as the engine's (on WebKit it waits in slices that let a garbage collection end): its results,
+  // its timeout as a number, a BigInt64Array, a notify after several slices (a thread's, 300 ms later), its name and arity.
+  { name: "atomics-wait", args: ["-e", "const { Worker } = require('worker_threads'); const a = new Int32Array(new SharedArrayBuffer(8)), b = new BigInt64Array(new SharedArrayBuffer(8)); const r = [Atomics.wait(a, 0, 1), Atomics.wait(a, 0, 0, 10), Atomics.wait(a, 0, 0, '20'), Atomics.wait(a, 0, 0, -5), Atomics.wait(b, 0, 0n, 5), Atomics.wait.name, Atomics.wait.length]; let e; try { Atomics.wait(new Int32Array(4), 0, 0, 1) } catch (x) { e = x.constructor.name } const w = new Worker(\"const a = new Int32Array(require('worker_threads').workerData); setTimeout(() => { Atomics.store(a, 0, 1); Atomics.notify(a, 0) }, 300)\", { eval: true, workerData: a.buffer }); const t = Date.now(); r.push(Atomics.wait(a, 0, 0, 5000), Date.now() - t >= 250, e); console.log(r.join(' ')); w.terminate()"], stdout: "not-equal timed-out timed-out timed-out timed-out wait 4 ok true TypeError\n" },
   // ---- worker_threads (src/impl-worker.js): each thread is a host Worker of its own ----
   {
     name: "thread-data",

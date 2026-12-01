@@ -20,11 +20,16 @@ const used = (i) => (Atomics.load(i, 0) - Atomics.load(i, 1)) >>> 0;
 // collection none is left, and one that then waits for its own collection (a WebAssembly.Memory past JSC's 8 fast
 // memories, a Worker's heap shutting down) waits for ever: vite dev never listened. On WebKit a long wait goes in
 // slices of 100 ms with an ArrayBuffer in between: its extra memory report is where JSC lets this thread take its
-// collection to the end. The engine's threads do the same
-// in their futex waits (engines/qemu-wasm/webpod-pre.js).
+// collection to the end (bench/webcontainers/jsc-gc-repro/). The engine's threads do the same
+// in their futex waits (engines/qemu-wasm/webpod-pre.js). On WebKit a host process's Atomics.wait is this as well, the
+// program's and in a napi-rs substitute's Web Worker threads (worker.js): emnapi's async work threads idle in a
+// condition variable's Atomics.wait, and five substitutes in one process stopped every time.
 const SLICE_MS = 100;
 const ua = globalThis.navigator?.userAgent ?? "";
-const isWebKit = /AppleWebKit\//.test(ua) && !/(Chrome|Chromium|Edg)\//.test(ua);
+export const isWebKit = /AppleWebKit\//.test(ua) && !/(Chrome|Chromium|Edg)\//.test(ua);
+// The realm's, taken when the module loads: on WebKit a host process's Atomics.wait is waitGC itself (worker.js), and a
+// program may replace performance.
+const realWait = Atomics.wait, now = performance.now.bind(performance);
 const litter = new Array(8);
 let litterAt = 0;
 /** Lets a garbage collection of this thread's heap that waits for the thread go on (WebKit; see waitGC). */
@@ -32,16 +37,18 @@ export const letGCRun = () => { litter[litterAt++ & 7] = new ArrayBuffer(4096); 
 /** Atomics.wait; on WebKit in slices with letGCRun between them, "ok" when the value changed between two slices. */
 export function waitGC(ta, index, value, ms = Infinity) {
   if (Number.isNaN(ms)) ms = Infinity;
-  if (!isWebKit || !(ms > SLICE_MS)) return Atomics.wait(ta, index, value, ms);
-  const end = performance.now() + ms;
-  let r = Atomics.wait(ta, index, value, SLICE_MS);
-  for (let left; r === "timed-out" && (left = end - performance.now()) > 0; ) {
+  if (!isWebKit || !(ms > SLICE_MS)) return realWait(ta, index, value, ms);
+  const end = now() + ms;
+  let r = realWait(ta, index, value, SLICE_MS);
+  for (let left; r === "timed-out" && (left = end - now()) > 0; ) {
     letGCRun();
-    r = Atomics.wait(ta, index, value, Math.min(SLICE_MS, left));
+    r = realWait(ta, index, value, Math.min(SLICE_MS, left));
     if (r === "not-equal") r = "ok";
   }
   return r;
 }
+/** Atomics.wait as waitGC (its timeout as Atomics.wait reads it): what a host process has as Atomics.wait on WebKit. */
+export const atomicsWaitGC = function wait(typedArray, index, value, timeout) { return waitGC(typedArray, index, value, timeout === undefined ? Infinity : Number(timeout)); };
 
 export class PipeReader {
   constructor(sab) { Object.assign(this, view(sab)); }
