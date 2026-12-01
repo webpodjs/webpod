@@ -6,23 +6,31 @@
   // NET-506: two pods (engine + FS Worker + net Worker each, staged like pod-boot) on one page
   // LAN. pod-b serves HTTP on :8000 and a TCP echo on :7000 (busybox nc); pod-a reaches the
   // first by name (curl or wget http://pod-b:8000/), while its allow list (only pod-b:8000)
-  // refuses the second. ?run=<id>&mem=384MiB. Result: window.__podLan.
+  // refuses the second. ?run=<id>&mem=384MiB, &exec=1: both pods in the fixture's execution origin
+  // (another site, http://127.0.0.1:4178). A third pod in the other place may not join that LAN
+  // (result.mixed: the error code). Result: window.__podLan.
   import { Pod, fsWorker, netWorker } from "/sdk/index.js";
   const q = new URLSearchParams(location.search);
   const out = document.getElementById("out");
   const log = (s) => (out.textContent += s + "\n");
   const run = q.get("run") ?? String(Date.now());
 
-  async function boot(name, network) {
-    const fs = await fsWorker("/fs-worker/worker.js", {
+  const execUrl = `http://127.0.0.1:${Number(location.port) + 5}/sdk/exec-frame.html`;
+  async function boot(name, network, exec = q.get("exec") === "1") {
+    const init = {
       podId: `e2e-lan-${name}-${run}`,
       imageUrl: "/images/base/root.erofs",
       manifestUrl: "/images/base/root.erofs.wpim",
       dataSize: 256 << 20,
       workspace: false,
-    }, { onLog: (l, t) => log(`[${name} fs ${l}] ${t}`) });
-    const net = netWorker("/net-worker/worker.js", { network, onLog: (l, t) => log(`[${name} net ${l}] ${t}`) });
+    };
+    const fsOptions = { onLog: (l, t) => log(`[${name} fs ${l}] ${t}`) };
+    const netOptions = { onLog: (l, t) => log(`[${name} net ${l}] ${t}`) };
+    const fs = exec ? { url: "/fs-worker/worker.js", init, options: fsOptions } : await fsWorker("/fs-worker/worker.js", init, fsOptions);
+    const net = exec ? { url: "/net-worker/worker.js", options: netOptions } : netWorker("/net-worker/worker.js", netOptions);
     return Pod.boot({
+      executionOrigin: exec ? execUrl : undefined,
+      network,
       memory: q.get("mem") ?? "384MiB",
       engine: { manifestUrl: "/engine/engine-manifest.json", fs, net, onLog: (l, t) => log(`[${name} engine ${l}] ${t}`) },
     });
@@ -73,6 +81,8 @@
       result.local = await root(b, "echo hi | nc -w 3 127.0.0.1 7000");
       result.blocked = await root(a, "echo hi | nc -w 3 pod-b 7000");
       result.timings.checked = Math.round(performance.now() - t0);
+      // Pods on one LAN share a place: a pod in the other one is refused before it boots.
+      result.mixed = await boot("pod-c", { lan: "e2e", hostname: "pod-c" }, q.get("exec") !== "1").then((c) => (c.dispose(), "booted"), (e) => e.code);
       result.ok = true;
     } catch (e) {
       result.ok = false;
