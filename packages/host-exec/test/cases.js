@@ -796,6 +796,8 @@ export const cases = [
   },
 
   // ---- what host mode does not support says so (host only: native node loads the addon or fails otherwise) ----
+  // no global postMessage, in the process and in its threads, as in node (emscripten's pthreads look for one: sharp)
+  { name: "no-global-postmessage", args: ["-e", "const { Worker } = require('worker_threads'); console.log(typeof postMessage, 'postMessage' in globalThis); const w = new Worker(\"require('worker_threads').parentPort.postMessage(typeof postMessage + ' ' + ('postMessage' in globalThis))\", { eval: true }); w.on('message', (m) => { console.log(m); w.terminate() })"], stdout: "undefined false\nundefined false\n" },
   { name: "unsupported-addon", hostOnly: true, files: { "x.node": "not an addon" }, args: ["-e", "try { require('./x.node') } catch (e) { console.log(e.code) }"], stdout: "ERR_WEBPOD_HOST_UNSUPPORTED\n" },
   // A napi-rs platform package's addon is replaced by <name>-wasm32-wasi of its version: without it installed and
   // without a network to fetch it, the error names it; after output, the lookup itself is no side effect (rerun).

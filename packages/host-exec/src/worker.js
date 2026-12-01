@@ -63,7 +63,8 @@ self.addEventListener("message", ({ data: m }) => {
 {
   let onmessage = null;
   Object.defineProperty(self, "onmessage", { get: () => onmessage, set: (f) => { onmessage = f; }, configurable: true, enumerable: true });
-  for (let p = Object.getPrototypeOf(self); p && p !== Object.prototype; p = Object.getPrototypeOf(p)) if (Object.prototype.hasOwnProperty.call(p, "postMessage")) delete p.postMessage;
+  // (A [Global] interface's operations are the global object's own properties, as well as on its prototypes.)
+  for (let p = self; p && p !== Object.prototype; p = Object.getPrototypeOf(p)) if (Object.prototype.hasOwnProperty.call(p, "postMessage")) delete p.postMessage;
 }
 // The started process's handler of the controller's signal / resize / out-closed.
 let control = null;

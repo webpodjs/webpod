@@ -14,7 +14,7 @@ BUILD_ARGS='["run.cjs"]' node test/run.mjs --npm $F/jest30 --build # jest 30 (un
 BUILD_ARGS='["node_modules/@rsbuild/core/bin/rsbuild.js","build"]' \
   node test/run.mjs --npm $F/rsbuild --build # rsbuild 2 (@rspack/binding)
 BUILD_ARGS='["run.cjs"]' node test/run.mjs --npm $F/napi-misc --build # oxc-parser, oxc-resolver, oxc-transform, unrs-resolver, astro's compiler
-BUILD_ARGS='["run.cjs"]' node test/run.mjs --npm $F/sharp --build # sharp (its own @img/sharp-wasm32; known gap: its image operations do not finish)
+BUILD_ARGS='["run.cjs"]' node test/run.mjs --npm $F/sharp --build # sharp (its own @img/sharp-wasm32: emscripten pthreads on worker_threads)
 ```
 
 Behind a TLS-inspecting egress gateway add PW_IGNORE_HTTPS_ERRORS=1; BROWSERS=chromium for one browser.
