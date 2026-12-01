@@ -353,18 +353,23 @@ Object.assign(impls, {
       } : { MetaProperty: meta, AssignmentExpression: assigned, UpdateExpression: assigned });
       // A top-level await: a yield of its operand, which instantiate's run awaits (after the edits above: its closing
       // parentheses come first where they end together). A top-level for await is not rewritten (forAwait).
+      // AsyncLocalStorage across await (impl-acf.js): the yield takes the frame before and sets it again after, as the
+      // rewrite does for an await (acf-rewrite.js, here without the module's top level, which is this one's).
+      const acfOn = !!ctx.acf?.enabled;
       let forAwait = false;
       if (tla) {
         const w = walk();
         w.recursive(ast, null, {
           Function() {},
           AwaitExpression(n, st, c) {
-            edits.push([n.start, n.argument.start, "(yield (" + src.slice(n.start, n.argument.start).replace(/[^\n]/g, "")], [n.argument.end, n.argument.end, "))"]);
+            edits.push([n.start, n.argument.start, (acfOn ? "__wp_acf.r(__wp_f = __wp_acf.c(), " : "") + "(yield (" + src.slice(n.start, n.argument.start).replace(/[^\n]/g, "")], [n.argument.end, n.argument.end, acfOn ? ")))" : "))"]);
             c(n.argument, st);
           },
           ForOfStatement(n, st, c) { if (n.await) forAwait = true; w.base.ForOfStatement(n, st, c); },
         });
       }
+      edits.push(...(ctx.acf?.edits(src, ast, { topLevel: false }) ?? []));
+      if (tla && acfOn) { const at = src.startsWith("#!") ? src.indexOf("\n") + 1 || src.length : 0; edits.push([at, at, "var __wp_f = __wp_acf.c();"]); }
       edits.sort((a, b) => b[0] - a[0] || b[1] - a[1]);
       let body = src;
       for (const [s, e, t] of edits) body = body.slice(0, s) + t + body.slice(e);
@@ -592,6 +597,8 @@ Object.assign(impls, {
         const parent = JSON.stringify(url), made = (n) => functionCallee(n, parent, edits);
         walk().simple(ast, { ImportExpression: (n) => { edits.push([n.start, n.source.start, "__wp_import("], [n.source.end, n.source.end, ", " + parent]); }, NewExpression: made, CallExpression: made });
       }
+      // AsyncLocalStorage across await (impl-acf.js), after the edits above (an await's close goes before import()'s parent).
+      edits.push(...(ctx.acf?.edits(src, ast) ?? []));
       edits.sort((a, b) => b[0] - a[0] || b[1] - a[1]);
       let out = src;
       for (const [s, e, t] of edits) out = out.slice(0, s) + t + out.slice(e);
@@ -697,7 +704,7 @@ Object.assign(impls, {
     };
     const withReferrer = (args, referrer) => {
       if (args.length) {
-        const body = String(args[args.length - 1]);
+        const body = (args[args.length - 1] = ctx.acf ? ctx.acf.rewrite(String(args[args.length - 1])) : String(args[args.length - 1]));
         if (IMPORT_CALL.test(body)) {
           const file = typeof referrer === "function" ? referrer() : referrer;
           args[args.length - 1] = rewriteScript(body, file ? JSON.stringify(file) : undefined);

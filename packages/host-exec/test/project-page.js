@@ -9,6 +9,7 @@ try {
   const [fixture, cmds] = await Promise.all([fetch("./fixture/fixture.json").then((r) => r.json()), fetch("./fixture/cmds.json").then((r) => r.json())]);
   const bytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
   const files = Object.fromEntries(Object.entries(fixture.files).map(([p, v]) => ["/app/" + p, typeof v === "string" ? v : bytes(v.b64)]));
+  for (const [p, v] of Object.entries(fixture.root ?? {})) files["/" + p] = typeof v === "string" ? v : bytes(v.b64);
   const host = await createHost({ files, dirs: ["/app", "/home", "/tmp", ...fixture.dirs.map((d) => "/app/" + d)] });
   const results = [];
   for (const c of cmds) {

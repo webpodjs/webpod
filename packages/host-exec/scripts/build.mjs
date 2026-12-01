@@ -12,6 +12,7 @@ import { createRequire } from "node:module";
 import { join, relative } from "node:path";
 import { cacheDir, nodeSource, nodeVersion, SourceUnavailable } from "./node-source.mjs";
 import { wasmCodecs } from "./wasm-codecs.mjs";
+import { ACF_HINT, acfEdits, applyEdits } from "../src/acf-rewrite.js";
 
 const here = new URL("..", import.meta.url).pathname;
 const dist = join(here, "dist");
@@ -54,6 +55,18 @@ walk(join(src, "lib"), (p) => { if (p.endsWith(".js")) lib[relative(join(src, "l
 for (const d of ["acorn/acorn/dist/acorn.js", "acorn/acorn-walk/dist/walk.js", "minimatch/index.js", "cjs-module-lexer/lexer.js", "cjs-module-lexer/dist/lexer.js", "undici/undici.js", "amaro/dist/index.js"]) {
   lib["internal/deps/" + d.slice(0, -3)] = readFileSync(join(src, "deps", d), "utf8");
 }
+// Node's own async functions (fs/promises, streams, undici's fetch, ...) rewritten for AsyncLocalStorage across await
+// (src/impl-acf.js), here rather than in each process.
+{
+  const acorn = await import(join(src, "deps/acorn/acorn/dist/acorn.mjs"));
+  const parse = (code) => acorn.parse(code, { ecmaVersion: "latest", sourceType: "script", allowHashBang: true, allowReturnOutsideFunction: true });
+  let n = 0;
+  for (const [id, code] of Object.entries(lib)) {
+    if (!ACF_HINT.test(code)) continue;
+    try { const e = acfEdits(code, parse(code), parse); if (e.length) { lib[id] = applyEdits(code, e); n++; } } catch (e) { console.warn("warning: " + id + " not rewritten for async context frames: " + e.message); }
+  }
+  console.log("async context frames: " + n + " of node's lib modules rewritten");
+}
 writeFileSync(join(dist, "node-lib.json"), JSON.stringify(lib));
 
 // 3. Third-party code the bindings use: pako's port of zlib (internalBinding('zlib')) and llhttp as wasm, the
@@ -79,10 +92,10 @@ vendor += "const zlibInflateWasm = " + b64(codecs.zlib) + ";\nconst sha512Wasm =
 // 4. host-node.js: the binding sources in one classic script (their imports are the shared scope).
 const strip = (s) => s.replace(/^export /gm, "").replace(/^import .*$/gm, "");
 const part = (f, block) => (block ? "{\n" : "") + strip(readFileSync(join(here, "src", f), "utf8")) + (block ? "\n}" : "");
-const impls = ["buffer", "fs", "misc", "vm", "types", "url", "os", "esm", "encoding", "crypto", "net", "http", "zlib", "proc", "messaging", "serdes", "worker", "signal", "tty", "fsevent", "napi", "wasi"];
+const impls = ["buffer", "fs", "misc", "vm", "types", "url", "os", "esm", "encoding", "crypto", "net", "http", "zlib", "proc", "messaging", "serdes", "worker", "signal", "tty", "fsevent", "napi", "wasi", "acf"];
 // 's WASI preview1 runner (node:wasi, impl-wasi.js) on the process's VFS (wasi-vfs.js); the substitutes' table.
 const wasi = "const WasiPreview1 = (() => {\n" + part("wasi-preview1.js") + "\nreturn { createWasi, WasiExit };\n})();\n" + part("wasi-vfs.js") + "\n";
-writeFileSync(join(dist, "host-node.js"), "self.HostNode = (() => {\n'use strict';\n" + vendor + wasi + part("substitutes.js") + part("stack-trace.js") + part("boot.js") + part("bindings.js") + part("impls.js") + part("impl-loop.js")
+writeFileSync(join(dist, "host-node.js"), "self.HostNode = (() => {\n'use strict';\n" + vendor + wasi + part("substitutes.js") + part("stack-trace.js") + part("acf-rewrite.js") + part("acf-frame.js") + part("boot.js") + part("bindings.js") + part("impls.js") + part("impl-loop.js")
   + impls.map((n) => part("impl-" + n + ".js", true)).join("\n") + "\nreturn { bootNode, makeBindingsFactory, impls, Loop, stackSources };\n})();\n");
 // The image's libc (process.report's header): npm installs the native optional dependencies of that one.
 writeFileSync(join(dist, "node-ref.js"), "self.NodeRef = " + JSON.stringify({ ...ref, libc: pin.libc }) + ";\n");

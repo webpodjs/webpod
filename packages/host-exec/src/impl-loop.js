@@ -30,8 +30,12 @@ export class Loop {
     const outer = this.inCallback;
     this.inCallback = true;
     const t0 = outer ? 0 : hostNow();
+    // A callback from the host starts in the root async context frame and leaves it so (impl-acf.js), as
+    // InternalCallbackScope; a binding's request or handle sets its own around its callback.
+    if (!outer) this.ctx.acfFrame?.set(undefined);
     try { r = fn(...args); } catch (e) { this.ctx.fatal(e, false); }
     if (!outer) try { this.tick(); } catch (e) { this.ctx.fatal(e, false); }
+    if (!outer) this.ctx.acfFrame?.set(undefined);
     this.inCallback = outer;
     if (!outer && this.ctx.host?.stats) { this.ctx.host.stats.busyMs += hostNow() - t0; this.ctx.host.stats.callbacks++; }
     this.schedule();

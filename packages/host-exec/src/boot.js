@@ -6,6 +6,8 @@ const BuiltinFunction = Function;
 // thread: a worker_threads thread (impl-worker.js): node's switches for a thread that does not own the process state,
 // and internal/main/worker_thread, which runs what the parent's LOAD_SCRIPT message says.
 export function bootNode({ sources, functions, makeBindings, processInfo, env = {}, mainId = "internal/main/run_main_module", thread = false, trace = () => {} }) {
+  // Before node's primordials take Promise.prototype.then (AsyncLocalStorage across await, impl-acf.js).
+  const acfFrame = installAcfFrame();
   const params = (id) =>
     id === "internal/bootstrap/realm" ? ["process", "getLinkedBinding", "getInternalBinding", "primordials"]
     : id.startsWith("internal/per_context/") ? ["exports", "primordials", "privateSymbols", "perIsolateSymbols"]
@@ -41,7 +43,7 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
   // kExiting, kExitCode, kHasExitCode (node_process_object.cc)
   const exitInfo = new Int32Array(3);
   Object.defineProperty(process, privateSymbols.exit_info_private_symbol, { value: exitInfo });
-  const ctx = { exitInfo, functions, sources, compile, params, privateSymbols, perIsolateSymbols, primordials, perContextExports, process, trace };
+  const ctx = { exitInfo, functions, sources, compile, params, privateSymbols, perIsolateSymbols, primordials, perContextExports, process, trace, acfFrame };
   realm = ctx;
   ctx.loop = new Loop(ctx);
   const bindings = makeBindings(ctx);
@@ -68,6 +70,7 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
     ctx.host.argv = cli.argv;
     ctx.host.execArgv = cli.execArgv;
     ctx.host.cli = { ...(ctx.host.cli ?? {}), ...cli.options };
+    acfFrame.enabled = ctx.host.env?.WEBPOD_ACF !== "0";
     routeEsmLoader(ctx);
     ctx.loop.callback(() => {
       if (!thread && !loadEnvFiles(ctx, cli.execArgv)) return;

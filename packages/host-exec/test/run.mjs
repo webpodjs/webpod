@@ -13,6 +13,7 @@
 //                                          first), in host mode and natively: exit codes and stdout compared.
 //                                          cmds.json: [{ name, args, env?, timeoutMs?, compare? }] (args after node,
 //                                          no .bin links; compare: "code" for the exit code only, as test runners print times)
+//     --wasm-cache <dir>                   the substitutes' wasm packages (<dir>/<pkg>@<version>/), for no network
 //   node test/run.mjs --serve [port]       only serve; open http://localhost:<port>/test/page.html (?only=a,b)
 // Needs dist/ (npm run build) and Playwright's browsers (npx playwright install chromium webkit); --net also
 // packages/net-worker/dist (sh packages/net-worker/build.sh).
@@ -140,7 +141,20 @@ if (projectMode) {
     }
   };
   pack("");
-  writeFileSync(join(fixtureDir, "fixture.json"), JSON.stringify({ files, dirs }));
+  // --wasm-cache <dir>: the substitutes' packages (<pkg>@<version>/, src/substitutes.js CACHE), as if fetched before.
+  const cache = args.includes("--wasm-cache") ? args[args.indexOf("--wasm-cache") + 1] : null;
+  const root = {};
+  if (cache) {
+    const walk = (rel) => {
+      for (const n of readdirSync(join(cache, rel))) {
+        const r = rel ? rel + "/" + n : n, st = lstatSync(join(cache, r));
+        if (st.isDirectory()) walk(r);
+        else if (st.isFile()) { const b = readFileSync(join(cache, r)), t = b.toString("utf8"); root[".webpod/cache/npm-wasm/" + r] = Buffer.from(t, "utf8").equals(b) ? t : { b64: b.toString("base64") }; }
+      }
+    };
+    walk("");
+  }
+  writeFileSync(join(fixtureDir, "fixture.json"), JSON.stringify({ files, dirs, root }));
   writeFileSync(join(fixtureDir, "cmds.json"), JSON.stringify(projectCmds));
   projectNative = projectCmds.map((c) => {
     const t0 = Date.now();

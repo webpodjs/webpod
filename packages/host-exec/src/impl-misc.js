@@ -66,9 +66,12 @@ Object.assign(impls, {
         return true;
       } catch { return false; }
     };
+    // AsyncLocalStorage across await (impl-acf.js): the source rewritten, or as it is.
+    const acf = (code, filename) => ctx.acf?.rewrite(code, { filename }) ?? code;
     // As node's old Module.wrap: the source's lines keep their numbers in error stacks (the Function constructor's
     // would be two lines down), only the first line's columns are shifted.
     const compile = (params, code, filename) => {
+      code = acf(code, filename);
       const head = "(function (" + params.join(", ") + ") { ";
       return evaluateAs(head + (code.startsWith("#!") ? "//" + code.slice(2) : code) + "\n})", filename, head.length);
     };
@@ -105,7 +108,7 @@ Object.assign(impls, {
           // when the script has one, else to the cwd, as in node.
           const parent = typeof filename === "string" && filename.startsWith("/") ? JSON.stringify(filename) : undefined;
           if (IMPORT_CALL.test(code)) code = ctx.internalBinding("webpod_esm").rewriteScript(code, parent);
-          this.code = code + "\n//# sourceURL=" + filename;
+          this.code = acf(code, typeof filename === "string" && filename.startsWith("/") ? filename : undefined) + "\n//# sourceURL=" + filename;
           // The key node's ESM loader registers dynamic import() callbacks under (esm/utils registerModule).
           if (hostDefinedOptionId !== undefined) this[ctx.privateSymbols.host_defined_option_symbol] = hostDefinedOptionId;
         }
