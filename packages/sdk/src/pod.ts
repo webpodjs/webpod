@@ -38,6 +38,14 @@ import { createEngineBackend } from "./host/backend.js";
 import { HostExecController, type HostExecSide, type PodHostExec } from "./host-exec/controller.js";
 import { engineFromSpecs } from "./exec/options.js";
 import { bootRemote } from "./exec/client.js";
+import { VERSION } from "./version.js";
+
+/**
+ * The SDK's own execution origin for this version (docs/deploy.md, "Execution origin"): where pods
+ * with host processes run by default (Pod.defaultExecutionOrigin). Its assets are under the same
+ * version: relative to this page, ../engine/, ../fs-worker/, ../net-worker/, ../host-exec/.
+ */
+export const DEFAULT_EXECUTION_ORIGIN = `https://webpodexec.top/webpod/v${VERSION}/sdk/exec-frame.html`;
 
 /** Where each LAN of this page lives: pods on one LAN must run in the same place. */
 const lanPlaces = new Map<string, { place: string; pods: number }>();
@@ -142,7 +150,7 @@ export class Pod {
    * `executionOrigin`): an execution origin of the SDK's own, so that code npm installs runs apart
    * from the app. Set it to your own deployment, or to false to run them in the page by default.
    */
-  static defaultExecutionOrigin: string | false = false;
+  static defaultExecutionOrigin: string | false = DEFAULT_EXECUTION_ORIGIN;
 
   private constructor(config: PodConfig, backend: PodBackend, hostExec: HostExecSide) {
     this.config = config;
