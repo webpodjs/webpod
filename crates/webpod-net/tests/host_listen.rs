@@ -1,0 +1,345 @@
+//! Host listeners: a host process listening on a port gets the page's connections
+//! to it (pod.fetch, previews, pod.net.connect) and the guest's connections to the gateway on that
+//! port (the agent's forwarder of the guest's localhost), as host connections.
+
+mod common;
+
+use common::Harness;
+use smoltcp::socket::tcp;
+use webpod_net::inbound::{GuestEvent, GuestRequest, HttpClient};
+use webpod_net::{HOST_WINDOW, HostConnId, HostEvent, InboundEvent, NetConfig, Router};
+
+/// Host events until f says done (data acknowledged as it comes).
+fn run_host(h: &mut Harness, all: &mut Vec<HostEvent>, mut f: impl FnMut(&[HostEvent]) -> bool) {
+    for _ in 0..2000 {
+        for e in h.stack.host_events() {
+            if let HostEvent::Data(id, d) = &e {
+                h.stack.host_ack(*id, d.len());
+            }
+            all.push(e);
+        }
+        if f(all) {
+            return;
+        }
+        h.step();
+    }
+    panic!("condition not reached: {all:?}");
+}
+
+fn accepted(evs: &[HostEvent]) -> Vec<(HostConnId, u16)> {
+    evs.iter()
+        .filter_map(|e| match e {
+            HostEvent::Accept(c, p) => Some((*c, *p)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn data_of(evs: &[HostEvent], id: HostConnId) -> Vec<u8> {
+    evs.iter()
+        .filter_map(|e| match e {
+            HostEvent::Data(i, d) if *i == id => Some(d.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+fn inbound(
+    h: &mut Harness,
+    all: &mut Vec<InboundEvent>,
+    mut f: impl FnMut(&mut Harness, &[InboundEvent]) -> bool,
+) {
+    for _ in 0..2000 {
+        all.extend(h.stack.inbound_events());
+        if f(h, all) {
+            return;
+        }
+        h.step();
+    }
+    panic!("condition not reached: {all:?}");
+}
+
+#[test]
+fn page_connections_reach_the_host_listener() {
+    let mut h = Harness::new(Router::default());
+    assert_eq!(h.stack.host_listen(5173), Ok(5173));
+    let id = h.stack.inbound_connect(5173);
+    let mut hev = Vec::new();
+    run_host(&mut h, &mut hev, |e| !accepted(e).is_empty());
+    let (c, port) = accepted(&hev)[0];
+    assert_eq!(port, 5173);
+    let mut iev = Vec::new();
+    inbound(&mut h, &mut iev, |_, e| {
+        e.contains(&InboundEvent::Connected(id))
+    });
+
+    // page -> process
+    assert_eq!(h.stack.inbound_write(id, b"GET / HTTP/1.1\r\n\r\n"), 18);
+    run_host(&mut h, &mut hev, |e| data_of(e, c).len() == 18);
+    // process -> page
+    h.stack.host_send(c, b"HTTP/1.1 200 OK\r\n\r\nhi");
+    inbound(&mut h, &mut iev, |_, e| {
+        e.contains(&InboundEvent::Readable(id))
+    });
+    assert_eq!(
+        h.stack.inbound_read(id, 1 << 16),
+        b"HTTP/1.1 200 OK\r\n\r\nhi"
+    );
+
+    // Both sides close: gone.
+    h.stack.host_end(c);
+    inbound(&mut h, &mut iev, |_, e| {
+        e.contains(&InboundEvent::Closed(id))
+    });
+    h.stack.inbound_close(id);
+    run_host(&mut h, &mut hev, |e| e.contains(&HostEvent::End(c)));
+    h.run(2);
+    assert_eq!(h.stack.stats().inbound, 0);
+    assert_eq!(h.stack.host_connection_count(), 0);
+}
+
+#[test]
+fn pod_fetch_to_a_host_server() {
+    let mut h = Harness::new(Router::default());
+    h.stack.host_listen(3000).unwrap();
+    let mut client = HttpClient::new();
+    let req = client.start(
+        &mut h.stack,
+        GuestRequest {
+            port: 3000,
+            method: "GET".into(),
+            target: "/x".into(),
+            headers: vec![],
+            body_length: Some(0),
+        },
+    );
+    client.body_end(&mut h.stack, req);
+    let mut hev = Vec::new();
+    let mut got = Vec::new();
+    let mut served = false;
+    let mut conn = None;
+    for _ in 0..2000 {
+        let evs = h.stack.inbound_events();
+        got.extend(client.process(&mut h.stack, &evs));
+        for e in h.stack.host_events() {
+            if let HostEvent::Data(id, d) = &e {
+                h.stack.host_ack(*id, d.len());
+            }
+            hev.push(e);
+        }
+        if let Some((c, _)) = accepted(&hev).first().copied() {
+            conn = Some(c);
+            let seen = String::from_utf8(data_of(&hev, c)).unwrap();
+            if !served && seen.ends_with("\r\n\r\n") {
+                assert!(seen.starts_with("GET /x HTTP/1.1\r\n"), "{seen}");
+                assert!(seen.contains("Host: localhost:3000\r\n"), "{seen}");
+                h.stack.host_send(
+                    c,
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+                );
+                h.stack.host_end(c);
+                served = true;
+            }
+        }
+        if got.iter().any(|e| matches!(e, GuestEvent::End(_))) {
+            break;
+        }
+        h.step();
+    }
+    assert!(conn.is_some());
+    assert!(
+        matches!(&got[0], GuestEvent::Head { status: 200, .. }),
+        "{got:?}"
+    );
+    let body: Vec<u8> = got
+        .iter()
+        .filter_map(|e| match e {
+            GuestEvent::Data(_, d) => Some(d.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(body, b"hello");
+}
+
+#[test]
+fn guest_connections_to_the_gateway_reach_the_host_listener() {
+    let mut h = Harness::new(Router::default());
+    let gw = NetConfig::default().gateway_ip;
+    h.stack.host_listen(5173).unwrap();
+    let s = h.connect(gw, 5173);
+    let mut hev = Vec::new();
+    run_host(&mut h, &mut hev, |e| !accepted(e).is_empty());
+    let (c, port) = accepted(&hev)[0];
+    assert_eq!(port, 5173);
+
+    h.send(s, b"ping");
+    run_host(&mut h, &mut hev, |e| data_of(e, c) == b"ping");
+    h.stack.host_send(c, b"pong");
+    let mut back = Vec::new();
+    h.run_until(|h| {
+        back.extend(h.recv_all(s));
+        back == b"pong"
+    });
+
+    // The guest closes first, then the process.
+    h.tcp(s).close();
+    run_host(&mut h, &mut hev, |e| e.contains(&HostEvent::End(c)));
+    h.stack.host_end(c);
+    h.run_until(|h| !h.tcp(s).may_recv());
+    h.run(50);
+    assert_eq!(h.stack.host_connection_count(), 0);
+    assert_eq!(h.stack.connection_count(), 0);
+}
+
+#[test]
+fn a_large_transfer_respects_the_window() {
+    let mut h = Harness::new(Router::default());
+    h.stack.host_listen(8080).unwrap();
+    let id = h.stack.inbound_connect(8080);
+    let mut hev = Vec::new();
+    for e in h.stack.host_events() {
+        hev.push(e);
+    }
+    let (c, _) = accepted(&hev)[0];
+    let big = vec![7u8; HOST_WINDOW + 1000];
+    let n = h.stack.inbound_write(id, &big);
+    assert_eq!(n, HOST_WINDOW);
+    assert_eq!(h.stack.inbound_send_capacity(id), 0);
+    let mut iev = Vec::new();
+    h.step();
+    iev.extend(h.stack.inbound_events());
+    assert!(!iev.contains(&InboundEvent::Writable(id)));
+    let taken: usize = h
+        .stack
+        .host_events()
+        .iter()
+        .map(|e| match e {
+            HostEvent::Data(_, d) => d.len(),
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(taken, HOST_WINDOW);
+    h.stack.host_ack(c, 4096);
+    inbound(&mut h, &mut iev, |_, e| {
+        e.contains(&InboundEvent::Writable(id))
+    });
+    assert_eq!(h.stack.inbound_write(id, &big[n..]), 1000);
+
+    // A guest sending more than the window is held back until acknowledged.
+    let gw = NetConfig::default().gateway_ip;
+    let s = h.connect(gw, 8080);
+    h.step();
+    let mut hev = Vec::new();
+    for e in h.stack.host_events() {
+        hev.push(e);
+    }
+    let g = accepted(&hev)[0].0;
+    let chunk = vec![1u8; 128 * 1024];
+    let mut sent = 0;
+    let mut got = 0;
+    for _ in 0..4000 {
+        if sent < 3 * HOST_WINDOW && h.tcp(s).can_send() {
+            let k = h.tcp(s).send_slice(&chunk).unwrap();
+            sent += k;
+        }
+        for e in h.stack.host_events() {
+            if let HostEvent::Data(i, d) = e {
+                assert_eq!(i, g);
+                got += d.len();
+            }
+        }
+        // Nothing acknowledged: at most one window arrives.
+        assert!(got <= HOST_WINDOW);
+        if got == HOST_WINDOW {
+            break;
+        }
+        h.step();
+    }
+    assert_eq!(got, HOST_WINDOW);
+    h.stack.host_ack(g, got);
+    let mut more = 0;
+    for _ in 0..200 {
+        h.step();
+        for e in h.stack.host_events() {
+            if let HostEvent::Data(_, d) = e {
+                more += d.len();
+            }
+        }
+        if more > 0 {
+            break;
+        }
+    }
+    assert!(more > 0);
+}
+
+#[test]
+fn ports_and_their_owners() {
+    let mut h = Harness::new(Router::default());
+    assert_eq!(h.stack.host_listen(5173), Ok(5173));
+    assert_eq!(h.stack.host_listen(5173), Err("EADDRINUSE".into()));
+    let any = h.stack.host_listen(0).unwrap();
+    assert!(any >= 32768 && any != 5173);
+    assert_ne!(h.stack.host_listen(0).unwrap(), any);
+
+    // listen -> close -> listen (vite 8's probe): the current registration counts.
+    let id = h.stack.inbound_connect(5173);
+    let mut hev = Vec::new();
+    run_host(&mut h, &mut hev, |e| !accepted(e).is_empty());
+    let (c, _) = accepted(&hev)[0];
+    h.stack.host_unlisten(5173);
+    // Not listened: the page's connection goes to the guest (nothing there: reset).
+    let refused = h.stack.inbound_connect(5173);
+    let mut iev = Vec::new();
+    inbound(&mut h, &mut iev, |_, e| {
+        e.contains(&InboundEvent::Reset(refused))
+    });
+    assert_eq!(h.stack.host_listen(5173), Ok(5173));
+    let again = h.stack.inbound_connect(5173);
+    run_host(&mut h, &mut hev, |e| accepted(e).len() == 2);
+    // The connection accepted before the close goes on.
+    h.stack.host_send(c, b"still here");
+    inbound(&mut h, &mut iev, |_, e| {
+        e.contains(&InboundEvent::Readable(id))
+    });
+    assert_eq!(h.stack.inbound_read(id, 100), b"still here");
+
+    // The process destroys a connection: the page sees a reset.
+    h.stack.host_abort(c);
+    inbound(&mut h, &mut iev, |_, e| {
+        e.contains(&InboundEvent::Reset(id))
+    });
+    // The page aborts one: the process sees a reset.
+    h.stack.inbound_abort(again);
+    let c2 = accepted(&hev)[1].0;
+    run_host(&mut h, &mut hev, |e| {
+        e.iter()
+            .any(|x| matches!(x, HostEvent::Reset(i, _) if *i == c2))
+    });
+    h.run(2);
+    assert_eq!(h.stack.stats().inbound, 0);
+    assert_eq!(h.stack.host_connection_count(), 0);
+}
+
+#[test]
+fn guest_connections_after_unlisten_are_not_spliced() {
+    let mut h = Harness::new(Router::default());
+    let gw = NetConfig::default().gateway_ip;
+    h.stack.host_listen(5173).unwrap();
+    let s = h.connect(gw, 5173);
+    let mut hev = Vec::new();
+    run_host(&mut h, &mut hev, |e| !accepted(e).is_empty());
+    let c = accepted(&hev)[0].0;
+    h.stack.host_unlisten(5173);
+
+    // A new connection is the gateway's as before (the router's, not the process's).
+    let _s2 = h.connect(gw, 5173);
+    h.run(20);
+    assert_eq!(accepted(&h.stack.host_events()).len(), 0);
+    assert_eq!(h.stack.connection_count(), 1);
+
+    // The process destroys the first one: the guest sees a reset.
+    h.stack.host_abort(c);
+    h.run_until(|h| h.tcp(s).state() == tcp::State::Closed);
+}
