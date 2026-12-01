@@ -74,6 +74,11 @@ OPFS tree would make `mv dir`, `ln` and `chmod` slow or impossible. Proposed ins
   patched (`engines/qemu-wasm/guest/patches/0001-9p-reuse-inodes-without-cache.patch`): a lookup
   uses the inode already in memory for that qid, its attributes refreshed from the lookup's getattr.
   Safe with this server: a qid path is an inode number it never reuses, and the version is 0.
+  A watcher that adds a file's watch only once it learns of the file misses what changed before:
+  tsx watch watches each import when its child reports it over a socket, which the child does once
+  its event loop first turns, after the run's first output. In the guest that is about a second
+  later (natively a few milliseconds), so an edit right after the first output is never seen and
+  nothing reruns; a later edit does.
 - **page -> guest** (FS-040/042): page writes go into the same store (the FS Worker is the only
   writer), so the next guest access sees them (`cache=none`). Watchers need inotify events,
   which a remote change does not produce. The host sends the agent a batch of changed paths and
