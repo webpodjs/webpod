@@ -59,6 +59,8 @@ export interface BootMessage {
   ctl: SharedArrayBuffer;
   /** Int32 [0]: the next pid, shared by every process of the pod (children take theirs with Atomics.add). */
   pids: SharedArrayBuffer;
+  /** The CPUs the process reports (os.cpus(), os.availableParallelism(), navigator.hardwareConcurrency). */
+  cpus?: number;
   /** Read-only tree mounted at "/" (npm-tree.bin format). */
   tree?: SharedArrayBuffer | ArrayBuffer;
   /** node-lib.json's UTF-8 bytes, one copy for every Worker (else the Worker fetches it). */

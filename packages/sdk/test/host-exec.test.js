@@ -168,6 +168,15 @@ test("maxThreads: a thread past it is refused as node reports one that could not
   await pod.dispose();
 });
 
+test("cpus (M5): the device's cores, at most maxProcesses - 2 and half of maxThreads (pools sized by them fit)", async () => {
+  const cores = navigator.hardwareConcurrency;
+  for (const [o, want] of [[{}, Math.min(cores, 6)], [{ maxProcesses: 12, maxThreads: 6 }, Math.min(cores, 3)], [{ maxProcesses: 3 }, 1], [{ maxProcesses: 64 }, cores]]) {
+    const { pod } = await boot({ pool: 0, ...o });
+    assert.equal((await pod.exec("node", js(["cpus"]))).stdout, want + "\n", JSON.stringify(o));
+    await pod.dispose();
+  }
+});
+
 test("host shares: a session of each per process, mounted at its prefix; cwd there runs on the host", async () => {
   const be = backend();
   const shareOpened = [];
