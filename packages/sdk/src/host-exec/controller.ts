@@ -671,6 +671,7 @@ export class HostExecController implements PodHostExec {
         gid: this.#o.gid ?? 0,
         stdin: spec.stdin ?? null,
         port,
+        ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}),
       },
       [port],
     );
