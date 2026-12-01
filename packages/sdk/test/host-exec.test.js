@@ -353,6 +353,34 @@ test("crypto: a process's WebCrypto calls run in order on the page, a call's res
   await small.pod.dispose();
 });
 
+test("assets: host-exec's wasm files next to the Worker, fetched by the page once; no other name, no URL of the process's", async (t) => {
+  const real = globalThis.fetch;
+  const asked = [];
+  let fail = true;
+  globalThis.fetch = async (url) => (asked.push(String(url)), fail ? new Response("", { status: 503 }) : new Response(String(url).includes("/big/") ? new Uint8Array(100) : new Uint8Array([0, 0x61, 0x73, 0x6d])));
+  t.after(() => (globalThis.fetch = real));
+  const logs = [];
+  const { pod } = await boot({ workerUrl: "https://x.example/hx/worker.js", sources: false, pool: 0, onLog: (level, text) => logs.push([level, text]) });
+  const run = async (...names) => (await pod.exec("node", js(...names.map((n) => ["asset", n])))).stdout.trim().split("\n");
+  // A failed request: an error (the binding falls back), asked again next time.
+  assert.deepEqual(await run("sqlite3.wasm"), [JSON.stringify({ error: "HTTP 503" })]);
+  assert.ok(logs.some(([level, text]) => level === "warn" && text === "host-exec: sqlite3.wasm: HTTP 503"), JSON.stringify(logs));
+  fail = false;
+  assert.deepEqual(await run("sqlite3.wasm", "sqlite3.wasm", "../sdk/index.js", "https://evil.example/x"), [
+    JSON.stringify({ size: 4 }) + " 0061736d",
+    JSON.stringify({ size: 4 }) + " 0061736d",
+    JSON.stringify({ error: "not an asset of host-exec's" }),
+    JSON.stringify({ error: "not an asset of host-exec's" }),
+  ]);
+  // The failed request and the one after it (npm's tree is asked for too).
+  assert.deepEqual(asked.filter((u) => u.endsWith(".wasm")), ["https://x.example/hx/sqlite3.wasm", "https://x.example/hx/sqlite3.wasm"]);
+  await pod.dispose();
+  // Bytes that do not fit in ctl: an error, not a process waiting for good.
+  const small = await boot({ workerUrl: "https://x.example/big/worker.js", sources: false, pool: 0, syncBufferBytes: 96 });
+  assert.deepEqual((await small.pod.exec("node", js(["asset", "sqlite3.wasm"]))).stdout, JSON.stringify({ error: "sqlite3.wasm is larger than hostExec.syncBufferBytes" }) + "\n");
+  await small.pod.dispose();
+});
+
 test("wasm Modules a process compiled go to the Workers booted later; a session's events port goes to its Worker", async () => {
   const be = backend();
   const open = be.hostSessions.open;
