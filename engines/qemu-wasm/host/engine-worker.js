@@ -153,9 +153,17 @@ const MAIN_LOOP_STALL_MS = 3000;
 /**
  * Firefox keeps about 16k wasm modules per content process (1 GiB of executable memory, at least
  * 64 KiB per module), shared by every Worker of the page; past it any compilation fails, a new
- * pthread Worker included. Other engines have no such limit.
+ * pthread Worker included. JavaScriptCore keeps about 0.5 MB per live TB module, and
+ * WebKit ends a Web process at its memory limit (8 GiB on desktop, much less on iOS): 3000
+ * modules, 1000 on iPhone and iPad (an iPad asking for desktop pages looks like a Mac here).
+ * Chromium needs no limit below the engine's own 15000.
  */
-const defaultJitMaxModules = () => (/\bFirefox\//.test(self.navigator?.userAgent ?? "") ? 5000 : undefined);
+const defaultJitMaxModules = () => {
+  const ua = self.navigator?.userAgent ?? "";
+  if (/\bFirefox\//.test(ua)) return 5000;
+  if (/AppleWebKit\//.test(ua) && !/(Chrome|Chromium|Edg)\//.test(ua)) return /\b(iPhone|iPad|iPod)\b/.test(ua) ? 1000 : 3000;
+  return undefined;
+};
 
 function readStats(memory, offset) {
   const v = new DataView(memory, offset, STATS_SIZE);

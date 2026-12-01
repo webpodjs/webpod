@@ -1,0 +1,20 @@
+diff --git a/tcg/wasm32.c b/tcg/wasm32.c
+index 54bb78ba69..75ca1f5665 100644
+--- a/tcg/wasm32.c
++++ b/tcg/wasm32.c
+@@ -79,6 +79,7 @@ EM_JS(int, instantiate_wasm, (), {
+ 
+             const fidx = addFunction(inst.exports.start, 'ii');
+             Module.__wasm32_tb.inst_gc_registry.register(inst, "instance");
++            if (Module.webpodJitAllocated) Module.webpodJitAllocated(); /* webpod-pre.js */
+             return fidx;
+         } catch (e) {
+             if (!Module.__wasm32_tb.failed) {
+@@ -380,6 +381,7 @@ EM_JS(int, instantiate_region_js, (int members_ptr, int n, int export_off, int r
+                                               { env: { buffer: wasmMemory }, helper: helper });
+         const fidx = addFunction(inst.exports.start, 'ii');
+         Module.__wasm32_tb.inst_gc_registry.register(inst, "instance");
++        if (Module.webpodJitAllocated) Module.webpodJitAllocated(); /* webpod-pre.js */
+         return fidx;
+     } catch (e) {
+         if (!Module.webpodTbRegions.error) {

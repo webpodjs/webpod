@@ -25,6 +25,7 @@ pinned to commit `0ef7b4e2`.
 | `patches/0005-jmp-cache-pcrel.patch` | invalidating a TB drops only its own entries from the CPUs' jump caches, not the whole caches (x86 TBs are PC-relative) |
 | `patches/0006-jit-evict-clock.patch` | JIT eviction: an eighth at a time with a second chance for entries that ran (CLOCK); evicted TBs warm up in TCI again (see "TB regions") |
 | `patches/0007-ctpop.patch` | `ctpop` (x86 POPCNT): the backend took the wrong operands, and the 32-bit wasm left an i32 in an i64 register (see "Guest boot") |
+| `patches/0008-jsc-gc-pressure.patch` | each TB module instantiation calls `Module.webpodJitAllocated` (`webpod-pre.js`: on JavaScriptCore, GC pressure so that evicted modules are collected; see "Browser notes") |
 | `guest/` | kernel config and patches (`guest/patches/`), initramfs `/init`, guest Dockerfile |
 | `demo/` | demo page, static server, Playwright boot test |
 
@@ -410,6 +411,15 @@ Block path (in-memory disk, same setup): `mke2fs` on 64 MiB, 2 MiB random write,
   when an instantiation fails anyway it lowers the limit and runs the TB in TCI. The thread pool
   holds 4 Workers (`-Dc_thread_count`; meson overrides a `-sPTHREAD_POOL_SIZE` in the ldflags), the
   others are created on demand.
+- JavaScriptCore keeps about 0.5 MB per live TB module and does not count their code toward its
+  garbage collection: the modules the JIT evicted were not collected (about 0.7 MB each) until
+  WebKit ended the Web process at its memory limit (Playwright WebKit: `npm install` killed at
+  8 GiB after about 10k instantiations). `webpod-pre.js` therefore has each instantiation
+  (`patches/0008`) allocate about 1 MiB of short-lived memory on JavaScriptCore (a 32 MiB
+  `ArrayBuffer` every 32, never written, so not committed; 8 MiB every 32 was not enough), and
+  `jitMaxModules` defaults to 3000 there (1000 on iPhone and iPad). Playwright WebKit, `npm
+  install --offline express`: 1000 modules 191 s / peak 5.1 GB, 3000 177-187 s / 5.5 GB, 5000
+  184 s / 7.2 GB (Chromium 155 s / 2.8 GB).
 - Engine threads do not use `Atomics.waitAsync` (`webpod-pre.js`, linked with `--pre-js`):
   emscripten's pthread mailbox prefers it, and in JavaScriptCore its wake-ups between Workers are
   lost or delayed up to a 30 s timeout, which starved QEMU's main loop (boot took minutes in

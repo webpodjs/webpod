@@ -18,6 +18,13 @@ every commit.
 
 ### Fixed
 
+- **Safari and iOS: long builds in a pod no longer run the Web process out of memory**. JavaScriptCore did not count the code of the wasm modules the JIT compiles
+  toward its garbage collection, so the ones it evicts were not collected: about 0.7 MB each,
+  until WebKit ended the Web process at its memory limit (Playwright WebKit on Linux: `npm install`
+  killed at 8 GiB after about 10k modules). On JavaScriptCore each module now also allocates about
+  1 MiB of short-lived memory that the collector does count, and the engine keeps at most 3000
+  modules alive (1000 on iPhone and iPad; Firefox 5000). Playwright WebKit, `npm install
+  --offline express`: 177-191 s, peak 5.1-5.5 GB (was killed).
 - **Safari: removing a file on `/workspace` no longer fails with EIO**: WebKit sometimes
   refuses to remove a file whose sync access handle was just closed; the removal is now retried
   in the background (an object still left is collected on the next open), and opens it refuses
