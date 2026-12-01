@@ -51,7 +51,8 @@ and `/tmp` in the guest and in host processes when the pod has `hostExec` (packa
 shares"). Their devices are attached either way, so the boot snapshot (made with them in its device table) resumes
 with `hostExec` on and off; without `hostExec` the guest's `/root` (data disk) and `/tmp` (tmpfs) are as in `node`.
 With it, `/root` is the share: the image's own `/root` is empty in `node:22-alpine`, and what a pod wrote to its
-`/root` without `hostExec` stays on its data disk, hidden while the share is mounted.
+`/root` without `hostExec` stays on its data disk, hidden while the share is mounted. The guest's `/tmp` is then
+the share too (in memory, 512 MiB at most), slower than tmpfs for programs that make many temporary files.
 
 The binary stays at `/usr/local/bin/node` rather than moving to `/usr/libexec/webpod/node` because an
 `add/` tree can only add paths, and in `node` too it is `PATH`'s second `node` behind the wrapper: a

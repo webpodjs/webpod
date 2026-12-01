@@ -256,6 +256,8 @@ interface PublishedBoot {
   memoryBytes?: number;
   cpus?: number;
   kernelCmdline?: string;
+  /** The host shares in its device table (9p devices besides webpod-ws). */
+  hostShares?: string[];
 }
 
 /** The machine a published boot snapshot was taken on (its boot.json `boot` message). */
@@ -263,8 +265,9 @@ async function loadPublishedBoot(url: string, onLog?: (level: string, text: stri
   try {
     const res = await fetch(`${url}boot.json`);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const boot = ((await res.json()) as { boot?: { memory?: string | number; cpus?: number; kernelCmdline?: string } }).boot ?? {};
-    return { memoryBytes: boot.memory === undefined ? undefined : ramBytes(boot.memory), cpus: boot.cpus, kernelCmdline: boot.kernelCmdline };
+    const boot = ((await res.json()) as { boot?: { memory?: string | number; cpus?: number; kernelCmdline?: string; devices?: { class?: string; id?: string }[] } }).boot ?? {};
+    const hostShares = Array.isArray(boot.devices) ? boot.devices.filter((d) => d?.class === "9p" && d.id !== "webpod-ws").map((d) => String(d.id)) : undefined;
+    return { memoryBytes: boot.memory === undefined ? undefined : ramBytes(boot.memory), cpus: boot.cpus, kernelCmdline: boot.kernelCmdline, ...(hostShares ? { hostShares } : {}) };
   } catch (e) {
     onLog?.("warn", `boot snapshot ${url}: ${(e as Error).message}; booting without it`);
     return undefined;
@@ -302,6 +305,14 @@ export async function createEngineBackend(config: PodConfig, engineOptions: Engi
   };
   const prepared = options.prepared ? Promise.resolve(options.prepared) : prepare();
   const fs = await openFs(prepared);
+  if (published?.hostShares && fs?.dataFresh) {
+    // The snapshot's device layout has to be the pod's (snapshot.md §2): say why it will not resume.
+    const served = fs.hostShares.map((h) => h.id);
+    const missing = published.hostShares.filter((id) => !served.includes(id));
+    const extra = served.filter((id) => !published.hostShares!.includes(id));
+    if (missing.length) options.onLog?.("warn", `this image's boot snapshot has host shares ${missing.join(", ")}: pass them in the FS Worker's init.shares (as its build.json "shares"), or the pod boots cold`);
+    if (extra.length) options.onLog?.("warn", `the FS Worker serves host shares ${extra.join(", ")} that this image's boot snapshot does not have (webpod-build build --share): the pod boots cold`);
+  }
   if (published && bootUrl && fs?.dataFresh) {
     if (typeof options.fs !== "function") {
       options.onLog?.("warn", "boot snapshot needs engine.fs as a factory (to cold boot if it fails); booting cold");
