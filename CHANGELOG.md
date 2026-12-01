@@ -108,6 +108,18 @@ every commit.
   dist built before is refused with an error naming the fix, `engines/qemu-wasm/guest-load-module.sh
   <dist>` (`build.sh` runs it; no engine rebuild).
 
+- **WebKit: the engine's idle threads let garbage collections end**: JavaScriptCore
+  keeps a thread's heap access while it waits in `memory.atomic.wait` or `Atomics.wait`, so a
+  collection of its heap cannot end, and the page's GC helper threads (one fewer than the cores)
+  wait with it. Engine threads idle in a futex in the middle of one held them all, and a host
+  process that then waited for a collection of its own (a new `WebAssembly.Memory`, a Worker
+  exiting) never got it: in Playwright's WebKit, `vite dev` in host mode never listened in 34 of
+  73 runs, three at once. A futex wait of the engine that times out (at least every 100 ms) now
+  lets the thread end its collection (`engines/qemu-wasm/emsdk-futex-gc.patch`, an engine
+  rebuild), and host processes' blocking waits go in slices of 100 ms: 0 of 24, and 20 runs of 20
+  in a row. Chromium and Firefox are unchanged; reproduces it
+  without webpod.
+
 ### Fixed
 
 - **A snapshot taken after its base was deleted**: the data disk's next snapshot
