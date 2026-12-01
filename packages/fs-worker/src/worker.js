@@ -2,10 +2,34 @@
 // /workspace. Created by the host (fsWorker() in @webpodjs/sdk); must be a dedicated module Worker
 // (OPFS sync access handles).
 //
-// host -> worker: init, attach (blk by serial, 9p by id), fs-port, stop
-// worker -> host: volumes, ready, stopped, log, error
+// host -> worker: init, attach (blk by serial, 9p by id; webpod-ws with a client: a host
+//                session), detach (a host session), fs-port, stop
+// worker -> host: volumes, ready, detached, stopped, log, error
+//
+// Host sessions: a host process (@webpodjs/sdk's
+// hostExec) speaks 9P to the workspace in its own session, on its own rings.
+//   attach { id: "webpod-ws", client, memory, fromEngine, toEngine, gen?, spinUs?, uid?, gid?,
+//            groups?, events?, eventSeq? }  ->  ready { id: "webpod-ws", client }  |  error { client, message }
+//   detach { client }  ->  detached { client }  |  error { client, message }
+// - client: the session's name, unique in this tab; its changes have origin "host:<client>". To
+//   the guest they are the page's (flushEvents replays them); the page's watchers see them too.
+// - uid, gid, groups: what every request of the session is checked against (permissions,
+//   ownership, sticky directories), whatever its Tattach claims; uid 0 is root. Default: the
+//   workspace's uid/gid (init).
+// - gen: byte offset in `memory` of an Int32 the worker increments (Atomics.add) for every change
+//   from another origin (the guest, the page, other host sessions, other tabs), before it answers
+//   the request that made it: the session's client drops its metadata cache when it changed.
+// - events: a MessagePort; gets { type: "events", events: [{ origin, type, path, dir? }] } for
+//   every change, the session's own included (origins: "guest", "page", "host:<client>",
+//   "page:<tab>", "guest:<tab>"), local paths too (fs.watch, with inotify's semantics).
+// - eventSeq: byte offset in `memory` of an Int32 the worker increments before it posts each events
+//   message, which then carries the new value as `seq`: a watch started after reading it skips the
+//   messages up to it (changes made before the watch, as inotify does).
+// - spinUs: after answering, the session's pump polls its ring this long before it sleeps
+//   (default HOST_SPIN_US; 0: no polling). A blocked client's next request usually follows at once.
+// Only the tab that holds the workspace serves host sessions. Without any, nothing changes.
 import init, { BlockVolumes, SnapshotStore, WorkspaceFs } from "./pkg/webpod_fs_wasm.js";
-import { RingConsumer, RingProducer, settleWaits, waitReadable } from "./abi/index.js";
+import { RingConsumer, RingProducer, settleWaits, waitReadable, waitWritable } from "./abi/index.js";
 import { Replays } from "./replays.js";
 import { serveWorkspace } from "./rpc.js";
 import { HELLO_TIMEOUT_MS, WorkspaceClient, WorkspaceHost, tabLock } from "./tabs.js";
@@ -35,6 +59,14 @@ let attached = 0;
 let stopping = false;
 const pumps = [];
 const broadcasts = [];
+/** Host sessions by client: { origin, view, gen, events, seq, abort }. */
+const hosts = new Map();
+/** 9P requests that reach paths by name (P9Server::paths): walk, lcreate, symlink, mknod, rename, link, mkdir, renameat, unlinkat, remove. */
+const BY_NAME = new Set([110, 14, 16, 18, 20, 70, 72, 74, 76, 122]);
+/** A host session pump's polling before it sleeps, in µs (attach spinUs). */
+const HOST_SPIN_US = 100;
+/** The workspace's uid/gid (init): a host session's identity when attach gives none. */
+let wsOwner = { uid: 0, gid: 0 };
 const post = (m, transfer = []) => self.postMessage(m, transfer);
 const log = (level, text) => post({ type: "log", level, text });
 
@@ -56,21 +88,36 @@ function limitBuffered(ws) {
   if (/AppleWebKit/.test(ua) && !/Chrome\/|Chromium\//.test(ua)) ws?.setCreatingMax?.(4);
 }
 
-/** Moves batches from the engine's request ring through `handle` into its reply ring. */
-async function pump(name, memory, fromEngine, toEngine, handle) {
+/**
+ * Moves batches from the engine's request ring through `handle` into its reply ring. `signal`
+ * ends it (a host session's detach); `spinUs`: polls the ring this long before sleeping.
+ */
+async function pump(name, memory, fromEngine, toEngine, handle, { signal, spinUs = 0 } = {}) {
   const rx = new RingConsumer(memory, fromEngine);
   const tx = new RingProducer(memory, toEngine);
+  const ended = () => stopping || signal?.aborted;
   try {
-    while (!stopping) {
+    while (!ended()) {
       const batch = rx.drain(256);
       if (batch.length === 0) {
-        await waitReadable(rx);
+        if (spinUs > 0) {
+          const until = performance.now() + spinUs / 1000;
+          while (!rx.hasMessages() && performance.now() < until);
+          if (rx.hasMessages()) continue;
+        }
+        await waitReadable(rx, { signal });
         continue;
       }
-      for (const reply of await handle(batch, tx)) if (reply) await tx.pushAsync(reply);
+      const replies = await handle(batch, tx);
+      if (!signal) {
+        for (const reply of replies) if (reply) await tx.pushAsync(reply);
+        continue;
+      }
+      // A detached session's client may be gone: do not wait for room that never comes.
+      for (const reply of replies) while (reply && !tx.tryPush(reply) && !ended()) await waitWritable(tx, reply.length, { signal });
     }
   } catch (e) {
-    if (!stopping) post({ type: "error", message: `${name}: ${e?.message ?? e}` });
+    if (!stopping) post({ type: "error", message: `${name}: ${e?.message ?? e}`, ...(signal ? { client: name } : {}) });
   }
 }
 
@@ -97,12 +144,27 @@ function relativePath(p) {
 
 function flushEvents() {
   if (!workspace) return;
-  const raw = workspace.takeEvents().filter((e) => !isHidden(e.path));
+  const all = workspace.takeEvents();
+  if (all.length && hosts.size) toHosts(all);
+  const raw = all.filter((e) => !isHidden(e.path));
   host?.broadcast(raw);
   // Other tabs' changes (page:<tab>, guest:<tab>) are, to this guest, made behind it like the page's.
   const local = raw.map((e) => (e.origin === "page" || e.origin === "guest" ? e : { ...e, origin: "page" }));
   const events = replays.record(local, guestMounted);
   if (events.length) for (const b of broadcasts) b(events, replays.seq);
+}
+
+/** Workspace events to the host sessions: their generation words, then their event ports. */
+function toHosts(events) {
+  for (const h of hosts.values()) {
+    if (h.gen && events.some((e) => e.origin !== h.origin)) Atomics.add(h.gen, 0, 1);
+    if (h.events) h.events.postMessage({ type: "events", events, ...(h.seq ? { seq: Atomics.add(h.seq, 0, 1) + 1 } : {}) });
+  }
+}
+
+/** With host sessions, every change reaches them before its request is answered. */
+function flushForHosts() {
+  if (hosts.size) flushEvents();
 }
 
 /** Serves this tab's workspace to the pod's other tabs on `channel`. */
@@ -185,6 +247,7 @@ async function onInit(m) {
     const msize = w.msize ?? 512 * 1024;
     const mountPoint = (w.mountPoint ?? "/workspace").replace(/\/+$/, "") || "/";
     const args = [m.podId, mountPoint, w.uid ?? 0, w.gid ?? 0, msize];
+    wsOwner = { uid: w.uid ?? 0, gid: w.gid ?? 0 };
     workspace = await WorkspaceFs.open(...args);
     limitBuffered(workspace);
     if (workspace.ephemeral === "") startHost(m.podId, new BroadcastChannel(`webpod:ws:${m.podId}`));
@@ -335,15 +398,75 @@ async function prefetch(url) {
   }
 }
 
+/** A host process's 9P session (see the top of this file). */
+function attachHost(m) {
+  const client = String(m.client);
+  if (typeof workspace?.forHost !== "function") throw new Error("host sessions need the tab that holds the workspace");
+  if (hosts.has(client)) throw new Error("session already open");
+  const id = (v, d) => (Number.isInteger(v) && v >= 0 && v < 2 ** 32 ? v : d);
+  const groups = Array.isArray(m.groups) ? m.groups.filter((g) => id(g, -1) >= 0) : [];
+  const view = workspace.forHost(client, id(m.uid, wsOwner.uid), id(m.gid, wsOwner.gid), Uint32Array.from(groups));
+  const word = (offset) => (Number.isInteger(offset) ? new Int32Array(m.memory, offset, 1) : null);
+  const gen = word(m.gen);
+  const seq = m.events ? word(m.eventSeq) : null;
+  const abort = new AbortController();
+  const h = { origin: `host:${client}`, view, gen, events: m.events ?? null, seq, abort };
+  hosts.set(client, h);
+  const spinUs = typeof m.spinUs === "number" && m.spinUs >= 0 ? m.spinUs : HOST_SPIN_US;
+  pumps.push(pump(client, m.memory, m.fromEngine, m.toEngine, async (batch) => {
+    let replies;
+    if (!replays.busy) replies = await Promise.all(batch.map((msg) => view.p9Fast(msg)));
+    else {
+      // The guest replays page and host changes for its watchers (replays.js): a created file is
+      // renamed away to <path>.~wp for a moment, where the host's lookups find it (P9Server), and a
+      // deleted path is created again for a moment. One at a time, a request that changes a path
+      // being replayed by name, or looks up one whose delete is, waits for that replay (clearOf).
+      replies = [];
+      for (const msg of batch) {
+        const reach = replays.busy && BY_NAME.has(msg[4]) ? await view.p9Paths(msg) : undefined;
+        const wait = reach && (!reach.read || reach.paths.some((p) => replays.pendingType(p) === "delete"));
+        const gate = wait && clearOf(reach.paths, true);
+        if (gate) await gate;
+        replies.push(await view.p9Fast(msg));
+      }
+    }
+    flushEvents();
+    return replies;
+  }, { signal: abort.signal, spinUs }));
+  post({ type: "ready", id: "webpod-ws", client });
+}
+
+/** Ends a host session: its pump, its fids, its event port. */
+async function detachHost(client) {
+  const h = hosts.get(client);
+  if (!h) throw new Error("no such session");
+  hosts.delete(client);
+  h.abort.abort();
+  // Queued after the requests of the batch in progress, if any: the pump takes no more.
+  await h.view.p9Reset();
+  flushEvents();
+  h.events?.close();
+  post({ type: "detached", client });
+}
+
 function onAttach(m) {
   const id = m.serial ?? m.id;
+  if (id === "webpod-ws" && m.client !== undefined) {
+    try {
+      attachHost(m);
+    } catch (e) {
+      post({ type: "error", client: m.client, message: `attach ${m.client}: ${e?.message ?? e}` });
+    }
+    return;
+  }
   if (id === "webpod-ws") {
     if (!workspace) throw new Error("attach webpod-ws: workspace disabled in init");
     pumps.push(pump(id, m.memory, m.fromEngine, m.toEngine, async (batch) => {
       guestMounted = true;
       // p9Fast answers most requests synchronously; the others (OPFS calls that wait) as promises.
       const replies = await Promise.all(batch.map((msg) => workspace.p9Fast(msg)));
-      if (replays.busy) flushEvents(); // a replay may just have finished
+      // A replay may just have finished; host sessions see the guest's changes at once.
+      if (replays.busy || hosts.size) flushEvents();
       return replies;
     }));
   } else if (id === "webpod-root" || id === "webpod-data") {
@@ -369,6 +492,8 @@ async function onStop() {
   if (ramResumed) await snapshots?.persistRam().catch(() => {});
   else snapshots?.discardUnpersisted();
   flushEvents();
+  for (const h of hosts.values()) h.events?.close();
+  hosts.clear();
   host?.close();
   await workspace?.close();
   await volumes?.close();
@@ -384,9 +509,11 @@ self.onmessage = async ({ data: m }) => {
         return await onInit(m);
       case "attach":
         return onAttach(m);
+      case "detach":
+        return await detachHost(String(m.client)).catch((e) => post({ type: "error", client: m.client, message: `detach ${m.client}: ${e?.message ?? e}` }));
       case "fs-port":
         if (!workspace) throw new Error("fs-port: workspace disabled in init");
-        broadcasts.push(serveWorkspace(current, m.port, { settle, clear: clearOf, pending: (p) => replays.pendingType(p), hidden: isHidden, replayed: (seq) => replays.replayed(seq) }));
+        broadcasts.push(serveWorkspace(current, m.port, { settle, clear: clearOf, pending: (p) => replays.pendingType(p), hidden: isHidden, replayed: (seq) => replays.replayed(seq), changed: flushForHosts }));
         return;
       case "stats":
         return post({ type: "stats", root: await volumes?.rootStats(), workspace: workspace?.contentStats?.() });

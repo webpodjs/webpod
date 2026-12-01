@@ -194,11 +194,12 @@ async function run() {
     const away = p9(74, p9tag++, u32(900), name, u32(900), name + ".~wp");
     const back = [p9(74, p9tag++, u32(900), name + ".~wp", u32(900), name), p9(120, p9tag++, u32(900))];
     let out = await p9x([walk, away]);
-    // slow.txt: the guest takes 300 ms between renaming it away and back.
+    // slow.txt: the guest takes 300 ms between renaming it away and back (rw*: 20 ms).
     if (name === "slow.txt") {
       slowAway(performance.now());
       await new Promise((res) => setTimeout(res, 300));
     }
+    if (name.startsWith("rw")) await new Promise((res) => setTimeout(res, 20));
     const r = { path, backAt: performance.now() };
     replayed.push(r);
     out = out.concat(await p9x(back));
@@ -252,6 +253,151 @@ async function run() {
   const st = await fs.stat("/workspace/later.txt");
   check("guest file mode visible to page", (st.mode & 0o777) === 0o600 && st.type === "file", st);
   check("ENOENT", await fs.readFile("/workspace/none").then(() => false, (e) => e.code === "ENOENT"));
+
+  // Host sessions: a host process's own 9P session,
+  // on its own rings, checked against its identity; a generation word; an event stream.
+  const hostRings = () => {
+    const memory = new SharedArrayBuffer(slot(2) + 64);
+    initRing(memory, slot(0), CAP);
+    initRing(memory, slot(1), CAP);
+    return { memory, fromEngine: slot(0), toEngine: slot(1), gen: slot(2), word: new Int32Array(memory, slot(2), 1), seqWord: new Int32Array(memory, slot(2) + 4, 1) };
+  };
+  const hostEvents = [];
+  const hostSeqs = [];
+  const hev = new MessageChannel();
+  hev.port1.onmessage = ({ data }) => data.type === "events" && (hostEvents.push(...data.events), hostSeqs.push(data.seq));
+  const h1 = hostRings();
+  const ready = await wk.request({ type: "attach", id: "webpod-ws", client: "h1", memory: h1.memory, fromEngine: h1.fromEngine, toEngine: h1.toEngine,
+    gen: h1.gen, eventSeq: h1.gen + 4, uid: 1000, gid: 1000, groups: [50], events: hev.port2 }, (m) => (m.type === "ready" && m.client === "h1") || m.type === "error", [hev.port2]);
+  check("host session attached", ready.type === "ready" && ready.client === "h1" && ready.id === "webpod-ws", ready);
+  const hd = hostRings();
+  const dup = await wk.request({ type: "attach", id: "webpod-ws", client: "h1", memory: hd.memory, fromEngine: hd.fromEngine, toEngine: hd.toEngine }, (m) => m.client === "h1");
+  check("a second attach of the same host session is refused", dup.type === "error" && /already open/.test(dup.message), dup);
+  const ecode = (m) => (m[4] === 7 ? new DataView(m.buffer, m.byteOffset).getUint32(7, true) : 0);
+  const rtext = (m) => (m[4] === 117 ? dec.decode(m.subarray(11, 11 + new DataView(m.buffer, m.byteOffset).getUint32(7, true))) : `Rlerror ${ecode(m)}`);
+  const hx = (r, msgs) => exchange(r, msgs);
+  // The workspace's root is root's (0755): the guest gives it to the user, as an image would.
+  rep = await p9x([p9(26, p9tag++, u32(0), u32(0x6), u32(0), u32(1000), u32(1000), u64(0), u64(0), u64(0), u64(0), u64(0))]);
+  // Claims root in Tattach: the session stays uid 1000.
+  rep = await hx(h1, [p9(100, 0xffff, u32(65536), "9P2000.L"), p9(104, 1, u32(0), u32(0xffffffff), "root", "", u32(0)),
+    p9(110, 2, u32(0), u32(1), u16(0)), p9(14, 3, u32(1), "h.txt", u32(0o102), u32(0o644), u32(0xffffffff)),
+    p9(118, 4, u32(1), u64(0), u32(4), enc.encode("host")), p9(120, 5, u32(1))]);
+  check("host session creates and writes", rep.length === 6 && rep.map((m) => m[4]).join() === "101,105,111,15,119,121", rep.map((m) => [m[4], ecode(m)]));
+  check("its own change leaves its generation alone", Atomics.load(h1.word, 0) === 0, Atomics.load(h1.word, 0));
+  check("the page reads the host's file", (await fs.readFile("/workspace/h.txt", "utf8")) === "host");
+  // To the guest, the host's changes are the page's: replayed (FsNotify) like them.
+  await fs.settle();
+  await replayQ;
+  check("the guest replays the host's changes", pageChanges.some((e) => e.type === "create" && e.path === "/workspace/h.txt") &&
+    replayed.some((x) => x.path === "/workspace/h.txt" && x.ok), { pageChanges: pageChanges.slice(-4), replayed: replayed.slice(-2) });
+  const ga = (await p9x([p9(110, p9tag++, u32(0), u32(799), u16(1), "h.txt"), p9(24, p9tag++, u32(799), u64(0x7ff)), p9(120, p9tag++, u32(799))]))[1];
+  const gav = new DataView(ga.buffer, ga.byteOffset);
+  const hst = ga[4] === 25 ? { mode: gav.getUint32(28, true), uid: gav.getUint32(32, true), gid: gav.getUint32(36, true) } : ecode(ga);
+  check("the host's file is owned by its identity, not by what Tattach claimed", hst.uid === 1000 && hst.gid === 1000, hst);
+  rep = await p9x([p9(110, p9tag++, u32(0), u32(800), u16(1), "h.txt"), p9(12, p9tag++, u32(800), u32(0)), p9(116, p9tag++, u32(800), u64(0), u32(100)), p9(120, p9tag++, u32(800))]);
+  check("the guest reads the host's file", rtext(rep[2]) === "host", rep.map((m) => [m[4], ecode(m)]));
+  // The guest's and the page's changes bump the generation before they are answered.
+  let g0 = Atomics.load(h1.word, 0);
+  rep = await p9x([p9(110, p9tag++, u32(0), u32(801), u16(0)), p9(14, p9tag++, u32(801), "fromguest.txt", u32(0o102), u32(0o644), u32(1000)),
+    p9(118, p9tag++, u32(801), u64(0), u32(5), enc.encode("guest")), p9(120, p9tag++, u32(801))]);
+  const g1 = Atomics.load(h1.word, 0);
+  await fs.writeFile("/workspace/frompage.txt", "page");
+  const g2 = Atomics.load(h1.word, 0);
+  check("guest and page changes bump the host's generation before their answer", g1 > g0 && g2 > g1, { g0, g1, g2 });
+  // A second host session: the first one's changes are another origin to it.
+  const h2 = hostRings();
+  await wk.request({ type: "attach", id: "webpod-ws", client: "h2", memory: h2.memory, fromEngine: h2.fromEngine, toEngine: h2.toEngine, gen: h2.gen, uid: 2000, gid: 2000 }, (m) => m.client === "h2");
+  rep = await hx(h2, [p9(100, 0xffff, u32(65536), "9P2000.L"), p9(104, 1, u32(0), u32(0xffffffff), "u", "", u32(2000))]);
+  g0 = Atomics.load(h2.word, 0);
+  const g1own = Atomics.load(h1.word, 0);
+  rep = await hx(h1, [p9(110, 10, u32(0), u32(2), u16(1), "h.txt"), p9(12, 11, u32(2), u32(2)), p9(118, 12, u32(2), u64(4), u32(5), enc.encode(" more")), p9(120, 13, u32(2))]);
+  check("one host session's change bumps the others' generation only", Atomics.load(h2.word, 0) > g0 && Atomics.load(h1.word, 0) === g1own,
+    [g0, Atomics.load(h2.word, 0), g1own, Atomics.load(h1.word, 0)]);
+  // Permissions: uid 2000 may read h.txt (0644), not write it; root's 0600 file not at all.
+  rep = await hx(h2, [p9(110, 2, u32(0), u32(1), u16(1), "h.txt"), p9(12, 3, u32(1), u32(2)), p9(12, 4, u32(1), u32(0)), p9(116, 5, u32(1), u64(0), u32(100)), p9(120, 6, u32(1))]);
+  check("host sessions are checked against their identity: read yes, write no", ecode(rep[1]) === 13 && rtext(rep[3]) === "host more", rep.map((m) => [m[4], ecode(m)]));
+  rep = await p9x([p9(110, p9tag++, u32(0), u32(802), u16(0)), p9(14, p9tag++, u32(802), "rootonly.txt", u32(0o102), u32(0o600), u32(0)),
+    p9(26, p9tag++, u32(802), u32(0x2), u32(0), u32(0), u32(0), u64(0), u64(0), u64(0), u64(0), u64(0)), p9(120, p9tag++, u32(802))]);
+  rep = await hx(h1, [p9(110, 20, u32(0), u32(3), u16(1), "rootonly.txt"), p9(12, 21, u32(3), u32(0)), p9(120, 22, u32(3))]);
+  check("a root file of mode 0600 is EACCES to a host session", ecode(rep[1]) === 13, rep.map((m) => [m[4], ecode(m)]));
+  // Concurrent reads and writes from the guest and a host on the same file and on others.
+  await fs.settle();
+  await replayQ;
+  const N = 40;
+  const guestW = [p9(110, p9tag++, u32(0), u32(803), u16(1), "h.txt"), p9(12, p9tag++, u32(803), u32(2))];
+  const hostW = [p9(110, 30, u32(0), u32(4), u16(1), "h.txt"), p9(12, 31, u32(4), u32(2))];
+  for (let i = 0; i < N; i++) {
+    guestW.push(p9(118, p9tag++, u32(803), u64(100 + 2 * i), u32(1), enc.encode("g")));
+    hostW.push(p9(118, 40 + i, u32(4), u64(101 + 2 * i), u32(1), enc.encode("h")));
+  }
+  for (let i = 0; i < 10; i++) {
+    guestW.push(p9(110, p9tag++, u32(0), u32(810 + i), u16(0)), p9(14, p9tag++, u32(810 + i), `gc${i}`, u32(0o102), u32(0o644), u32(1000)), p9(120, p9tag++, u32(810 + i)));
+    hostW.push(p9(110, 100 + 3 * i, u32(0), u32(10 + i), u16(0)), p9(14, 101 + 3 * i, u32(10 + i), `hc${i}`, u32(0o102), u32(0o644), u32(0xffffffff)), p9(120, 102 + 3 * i, u32(10 + i)));
+  }
+  guestW.push(p9(120, p9tag++, u32(803)));
+  hostW.push(p9(120, 200, u32(4)));
+  const [gr, hr] = await Promise.all([p9x(guestW), hx(h1, hostW)]);
+  const interleaved = "g" + "hg".repeat(N - 1) + "h";
+  const fromHost = await hx(h1, [p9(110, 201, u32(0), u32(5), u16(1), "h.txt"), p9(12, 202, u32(5), u32(0)), p9(116, 203, u32(5), u64(100), u32(2 * N)), p9(120, 204, u32(5))]);
+  const fromPage = (await fs.readFile("/workspace/h.txt", "utf8")).slice(100);
+  const names = (await fs.readdir("/workspace")).map((e) => e.name);
+  check("concurrent guest and host writes: both sides see all of them", gr.every((m) => m[4] !== 7) && hr.every((m) => m[4] !== 7) &&
+    rtext(fromHost[2]) === interleaved && fromPage === interleaved && [...Array(10).keys()].every((i) => names.includes(`gc${i}`) && names.includes(`hc${i}`)),
+  { guest: gr.filter((m) => m[4] === 7).map(ecode), host: hr.filter((m) => m[4] === 7).map(ecode), fromHost: rtext(fromHost[2]), fromPage });
+  // rename and unlink: both sides agree right after.
+  rep = await p9x([p9(74, p9tag++, u32(0), "h.txt", u32(0), "h2.txt")]);
+  rep = await hx(h1, [p9(110, 210, u32(0), u32(6), u16(1), "h.txt"), p9(110, 211, u32(0), u32(6), u16(1), "h2.txt"), p9(12, 212, u32(6), u32(0)), p9(116, 213, u32(6), u64(0), u32(9)), p9(120, 214, u32(6))]);
+  check("after the guest's rename the host sees the new name only", ecode(rep[0]) === 2 && rtext(rep[3]) === "host more", rep.map((m) => [m[4], ecode(m)]));
+  rep = await hx(h1, [p9(76, 220, u32(0), "h2.txt", u32(0)), p9(74, 221, u32(0), "fromguest.txt", u32(0), "moved.txt")]);
+  const gsee = await p9x([p9(110, p9tag++, u32(0), u32(804), u16(1), "h2.txt"), p9(110, p9tag++, u32(0), u32(804), u16(1), "fromguest.txt"),
+    p9(110, p9tag++, u32(0), u32(804), u16(1), "moved.txt"), p9(120, p9tag++, u32(804))]);
+  check("after the host's unlink and rename the guest and the page agree", rep.every((m) => m[4] !== 7) && ecode(gsee[0]) === 2 && ecode(gsee[1]) === 2 && gsee[2][4] === 111 &&
+    (await fs.stat("/workspace/h2.txt").then(() => false, (e) => e.code === "ENOENT")) && (await fs.readFile("/workspace/moved.txt", "utf8")) === "guest",
+  [rep.map((m) => [m[4], ecode(m)]), gsee.map((m) => [m[4], ecode(m)])]);
+  // While the guest replays a host change (the file away under <path>.~wp for a moment), the
+  // host's requests that reach the path by name wait for it, as the page's do: no ENOENT.
+  await fs.settle();
+  await replayQ;
+  const RW = 20;
+  const rwErrors = [];
+  for (let i = 0; i < RW; i++) {
+    const n = `rw${i}`;
+    let rr = await hx(h1, [p9(110, 300, u32(0), u32(50), u16(0)), p9(14, 301, u32(50), n, u32(0o102), u32(0o644), u32(0xffffffff)),
+      p9(118, 302, u32(50), u64(0), u32(2), enc.encode("rw")), p9(120, 303, u32(50))]);
+    rr = rr.concat(await hx(h1, [p9(110, 304, u32(0), u32(51), u16(1), n), p9(24, 305, u32(51), u64(0x7ff)), p9(120, 306, u32(51)),
+      p9(74, 307, u32(0), n, u32(0), `${n}.r`), p9(110, 308, u32(0), u32(52), u16(1), `${n}.r`), p9(120, 309, u32(52))]));
+    rwErrors.push(...rr.filter((m) => m[4] === 7).map((m) => [n, m[6] << 8 | m[5], ecode(m)]));
+  }
+  const rwDone = () => replayed.filter((x) => /^\/workspace\/rw\d+(\.r)?$/.test(x.path));
+  for (let i = 0; i < 100 && rwDone().length < 2 * RW; i++) await new Promise((res) => setTimeout(res, 30));
+  await replayQ;
+  const rwReplayed = rwDone();
+  check("host requests on paths being replayed wait for the replay (no ENOENT), and the guest replays them all", rwErrors.length === 0 &&
+    rwReplayed.length === 2 * RW && rwReplayed.every((x) => x.ok), { rwErrors, replayed: rwReplayed.length, missing: [...Array(RW).keys()].flatMap((i) => [`rw${i}`, `rw${i}.r`]).filter((n) => !rwReplayed.some((x) => x.path === `/workspace/${n}`)) });
+  for (let i = 0; i < RW; i++) await fs.rm(`/workspace/rw${i}.r`);
+  // The event stream: every origin, the session's own changes included.
+  await new Promise((res) => setTimeout(res, 50));
+  const origins = new Set(hostEvents.map((e) => e.origin));
+  check("the host's event stream has every origin's changes, its own too", ["guest", "page", "host:h1"].every((o) => origins.has(o)) &&
+    hostEvents.some((e) => e.origin === "host:h1" && e.type === "create" && e.path === "/workspace/h.txt") &&
+    hostEvents.some((e) => e.origin === "guest" && e.type === "create" && e.path === "/workspace/fromguest.txt") &&
+    hostEvents.some((e) => e.origin === "page" && e.path === "/workspace/frompage.txt") &&
+    hostEvents.some((e) => e.origin === "host:h1" && e.type === "delete" && e.path === "/workspace/h2.txt"), [...origins]);
+  check("each events message carries the eventSeq word's new value", hostSeqs.length > 0 && hostSeqs.every((s, i) => s === i + 1) &&
+    Atomics.load(h1.seqWord, 0) >= hostSeqs.length, { seqs: hostSeqs.slice(-3), n: hostSeqs.length, word: Atomics.load(h1.seqWord, 0) });
+  // detach: the session's fids are dropped, its pump stops; the name can be attached again.
+  const det = await wk.request({ type: "detach", client: "h1" }, (m) => m.client === "h1");
+  const det2 = await wk.request({ type: "detach", client: "h1" }, (m) => m.client === "h1");
+  check("detach ends a host session (once)", det.type === "detached" && det2.type === "error", [det, det2]);
+  const h1b = hostRings();
+  await wk.request({ type: "attach", id: "webpod-ws", client: "h1", memory: h1b.memory, fromEngine: h1b.fromEngine, toEngine: h1b.toEngine, uid: 1000, gid: 1000 }, (m) => m.client === "h1");
+  rep = await hx(h1b, [p9(110, 1, u32(0), u32(1), u16(0))]);
+  check("a session attached again under the same name starts empty", ecode(rep[0]) === 9, rep.map((m) => [m[4], ecode(m)]));
+  await wk.request({ type: "detach", client: "h1" }, (m) => m.client === "h1");
+  await wk.request({ type: "detach", client: "h2" }, (m) => m.client === "h2");
+  await fs.settle();
+  await replayQ;
+  for (const n of ["moved.txt", "frompage.txt", "rootonly.txt", ...[...Array(10).keys()].flatMap((i) => [`gc${i}`, `hc${i}`])]) await fs.rm(`/workspace/${n}`);
   const stats = await wk.request({ type: "stats" }, (m) => m.type === "stats");
   check("lazy root fetched little", stats.root.fetchedBytes > 0 && stats.root.fetchedBytes < image.length, stats.root);
   fs.close();

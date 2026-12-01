@@ -376,8 +376,8 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         Op::Put(Box::new(self.nodes[&ino].clone()))
     }
 
-    /// Guest path of a directory.
-    fn dir_path(&self, mut ino: Ino) -> Vec<u8> {
+    /// Guest path of a directory (of any inode: its primary link's).
+    pub fn dir_path(&self, mut ino: Ino) -> Vec<u8> {
         let mut parts = Vec::new();
         while ino != ROOT_INO {
             let Some(n) = self.nodes.get(&ino) else { break };
@@ -392,7 +392,8 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
         p
     }
 
-    fn entry_path(&self, dir: Ino, name: &[u8]) -> Vec<u8> {
+    /// Guest path of `name` in `dir`.
+    pub fn entry_path(&self, dir: Ino, name: &[u8]) -> Vec<u8> {
         let mut p = self.dir_path(dir);
         p.push(b'/');
         p.extend_from_slice(name);
