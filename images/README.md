@@ -24,6 +24,14 @@ fills is kept: node's first start after a resume then takes 6 s instead of 11 (C
 about 50 MB through the root disk otherwise), for 17 MB more snapshot RAM to download (26 MB
 packed instead of 9) and about 2.5 s more until the pod is ready.
 
+In `node`, `node` is a wrapper (`add/usr/local/sbin/node`, first in the image's `PATH`) that starts
+`/usr/local/bin/node` with V8's tiers set for an emulated CPU: `--no-maglev --no-sparkplug
+--invocation-count-for-turbofan=30000 --invocation-count-for-osr=8000`, so that the guest's JIT
+translates far less code (`npm install` about 0.8x, vite HMR
+6.8 → 1.6 s, CPU-bound code unchanged). npm, npx and scripts reach it through `PATH`, `fork()` passes
+the flags on (`process.execArgv`; `process.execPath` is the binary). `WEBPOD_NODE_FLAGS` replaces
+the flags, set and empty it turns them off (`pod.spawn("node", args, { env: { WEBPOD_NODE_FLAGS: "" } })`).
+
 `webpod-build build` (`crates/webpod-build`) pulls the image, merges its layers (whiteouts,
 opaque directories, hard links), adds the webpod conventions and makes the EROFS root disk:
 
