@@ -75,6 +75,8 @@ export interface StartMessage {
   stdin: SharedArrayBuffer | null;
   /** Owner of a child process; absent for a top-level one. */
   port?: MessagePort;
+  /** A child with an IPC channel (fork): its fd (NODE_CHANNEL_FD), carried on `port` as ipc / ipc-end messages. */
+  ipc?: number;
   /** The guest shim's processes: which of fds 0-2 are terminals, and its size. */
   tty?: [boolean, boolean, boolean];
   size?: { cols: number; rows: number };
@@ -99,6 +101,8 @@ export interface ChildSpec {
   stdio: [Stdio, Stdio, Stdio];
   /** node children: fd 0 of the child. */
   stdin?: SharedArrayBuffer | null;
+  /** node children: the fd of an IPC channel to the parent (fork), on the child's port. */
+  ipc?: number;
   /** Why a guest child is not a host one (the Worker's route). */
   reason?: string;
 }
