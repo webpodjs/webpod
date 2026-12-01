@@ -20,6 +20,14 @@ export interface HostSessionRef {
   eventSeq?: number;
 }
 
+/** Who a host session's requests are checked as (the FS Worker's attach uid, gid, groups). */
+export interface HostIdentity {
+  uid: number;
+  gid: number;
+  /** Supplementary groups. */
+  groups?: number[];
+}
+
 export interface HostSession extends HostSessionRef {
   readonly client: string;
   /** The FS Worker's change events for this session, for fs.watch. */
@@ -67,9 +75,17 @@ export interface StartMessage {
   stdin: SharedArrayBuffer | null;
   /** Owner of a child process; absent for a top-level one. */
   port?: MessagePort;
+  /** The guest shim's processes: which of fds 0-2 are terminals, and its size. */
+  tty?: [boolean, boolean, boolean];
+  size?: { cols: number; rows: number };
+  /** Each read of an empty stdin pipe reports stdin-want (stdin is handed over as it is read). */
+  stdinDemand?: boolean;
 }
 
-export type PageToWorker = BootMessage | StartMessage;
+/** After start (the guest shim's processes): a signal for its handlers, the terminal's size, a stream without reader. */
+export type ControlMessage = { type: "signal"; signal: number } | { type: "resize"; cols: number; rows: number } | { type: "out-closed"; fd: 1 | 2 };
+
+export type PageToWorker = BootMessage | StartMessage | ControlMessage;
 
 /** A child process a host process starts; `runner` is the route its spawn-route.js chose. */
 export interface ChildSpec {
@@ -102,6 +118,12 @@ export type WorkerToPage =
   | { type: "error"; message: string }
   /** A Module a process compiled (napi-wasm substitutes): handed to the Workers booted later. */
   | { type: "wasm-module"; key: string; module: WebAssembly.Module }
+  /** The signals the process has handlers for (the others take their default action). */
+  | { type: "signals"; signals: number[] }
+  /** setRawMode of terminal fd. */
+  | { type: "tty"; fd: number; raw: boolean }
+  /** With stdinDemand: a read of fd 0 waits for up to bytes. */
+  | { type: "stdin-want"; bytes: number }
   | { type: "trace"; pid: number; text: string };
 
 /** On a guest child's port, from its owner (a node child's stdin is its pipe; kill goes to the controller). */

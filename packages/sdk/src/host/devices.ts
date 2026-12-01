@@ -4,7 +4,7 @@ import { WebPodError } from "../errors.js";
 import { constrainedDevice } from "../features.js";
 import { hiddenNote, visibleDeadline, visibleTimeout } from "../timers.js";
 import type { BlockAttachment, DeviceRings, NetAttachment, ShareAttachment } from "./controller.js";
-import type { HostSession } from "../host-exec/protocol.js";
+import type { HostIdentity, HostSession } from "../host-exec/protocol.js";
 import { RING_HEADER_SIZE, initRing } from "./ring.js";
 
 /** Ring capacity of a host session (each way): a 9P message up to the FS Worker's msize fits. */
@@ -368,7 +368,7 @@ export interface FsWorkerAttachment {
    * checked as `identity`; its changes are the page's to the guest. Fails in a tab that does not
    * hold the workspace.
    */
-  openHostSession(client: string, identity: { uid: number; gid: number }): Promise<HostSession>;
+  openHostSession(client: string, identity: HostIdentity): Promise<HostSession>;
   /** The workspace and the data disk to storage; sent at once (pagehide cannot wait). */
   flush(): void;
 }
@@ -445,7 +445,7 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
     dataFresh: reply.dataFresh === true,
     workspaceMount: shares.length > 0 ? (ws?.mountPoint ?? "/workspace") : null,
     openPort: (port) => worker.post({ type: "fs-port", port }, [port]),
-    async openHostSession(client, { uid, gid }) {
+    async openHostSession(client, { uid, gid, groups }) {
       const id = shares[0]?.id;
       if (!id) throw new WebPodError("UNSUPPORTED", "this FS Worker has no workspace");
       // [request ring][reply ring][generation word]
@@ -460,7 +460,7 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
       // The session's change events (fs.watch in host processes): one end to the FS Worker, the other to the process.
       const events = new MessageChannel();
       await worker.request(
-        { type: "attach", id, client, memory, fromEngine: req, toEngine: rep, gen, uid, gid, events: events.port2, eventSeq },
+        { type: "attach", id, client, memory, fromEngine: req, toEngine: rep, gen, uid, gid, ...(groups ? { groups } : {}), events: events.port2, eventSeq },
         (m) => m.type === "ready" && m.client === client,
         [events.port2],
       );

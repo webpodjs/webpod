@@ -23,7 +23,7 @@ try {
   const host = await createHost({ files, dirs, network: net ? NETWORK : null });
   const results = [];
   for (const c of list) {
-    const r = await host.run({ argv: ["/usr/local/bin/node", ...c.args], env: c.env, cwd: "/workspace/" + c.name, stdin: c.stdin ?? null });
+    const r = await host.run({ argv: ["/usr/local/bin/node", ...c.args], env: c.env, cwd: "/workspace/" + c.name, stdin: c.stdin ?? null, shim: c.shim ?? null });
     results.push({ name: c.name, ...r });
     out.textContent = results.map((x) => x.name + " " + x.code + " " + x.ms + " ms").join("\n");
   }

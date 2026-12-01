@@ -2,11 +2,13 @@
 // §3). The controller (the SDK's HostExec) drives it with the messages of
 // protocol 1, README.md "Worker protocol":
 //   -> { type: "boot", protocol: 1, mounts, ctl, pids?, tree?, sources?, net?, options? }   <- { type: "booted" } | { type: "error" }
-//   -> { type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port? }
+//   -> { type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port?, tty?, size?, stdinDemand? }
+//   -> { type: "signal", signal } | { type: "resize", cols, rows } | { type: "out-closed", fd }   (after start)
 //   <- { type: "out", fd, data } ... { type: "exit", code, signal }  (on port when given, else here)
+//   <- { type: "fallback", reason, rerun } | { type: "signals", signals } | { type: "tty", fd, raw } | { type: "stdin-want", bytes }
 //   <- spawn / spawnSync / reap / kill (child processes, always here)
-// A signal is the controller's terminate(). Sockets go to the net Worker over net (src/net-client.js); fs.watch
-// takes each mount's event stream (mounts[i].events). Not yet: listening ports, WASI.
+// A signal without a handler is the controller's terminate(). Sockets go to the net Worker over net
+// (src/net-client.js); fs.watch takes each mount's event stream (mounts[i].events). Not yet: listening ports.
 "use strict";
 // Node's bootstrap replaces these globals with its own; the realm's are needed later.
 const HostBlob = Blob, HostWorker = Worker, HostMessageChannel = MessageChannel, hostSetTimeout = setTimeout, hostClearTimeout = clearTimeout;
@@ -28,8 +30,12 @@ self.onmessage = ({ data: m }) => {
   } else if (m?.type === "start") {
     if (!booting) return hostPost({ type: "error", message: "start before boot" });
     booting.then((start) => start(m), () => {});
+  } else if (m?.type === "signal" || m?.type === "resize" || m?.type === "out-closed") {
+    booting?.then(() => control?.(m), () => {});
   }
 };
+// The started process's handler of the controller's signal / resize / out-closed.
+let control = null;
 
 async function boot(m) {
   if (m.protocol !== PROTOCOL) throw new Error("host-exec worker speaks protocol " + PROTOCOL + ", got " + m.protocol);
@@ -55,6 +61,7 @@ async function boot(m) {
   // Where stdio and the exit go: the owner's port (a child process) or the controller.
   let sink = hostPost;
   host.write = (fd, s) => {
+    host.effects = true;
     // A copy of its own (a node Buffer's slice() is a view, often of the shared pool): its buffer is transferred.
     const data = typeof s === "string" ? te.encode(s) : copyBytes(s);
     sink({ type: "out", fd, data }, [data.buffer]);
@@ -157,12 +164,27 @@ async function boot(m) {
   let stdinPipe = null;
   // stdout and stderr are pipes (to the controller or the parent): node gives them net.Sockets on a Pipe
   // (impl-proc.js), whose write callbacks are asynchronous like a real pipe's (esbuild-wasm's Go runtime relies on
-  // it). stdin stays a file read (readFileSync(0) and the read loop of fs streams).
-  host.handleType = (fd) => (fd === 1 || fd === 2 ? "PIPE" : undefined);
+  // it). stdin stays a file read (readFileSync(0) and the read loop of fs streams). A terminal (start's tty, the
+  // guest shim's fds) is a TTY (impl-tty.js) instead.
+  host.tty = [false, false, false];
+  host.winsize = { cols: 0, rows: 0 };
+  host.handleType = (fd) => (fd <= 2 && host.tty[fd] ? "TTY" : fd === 1 || fd === 2 ? "PIPE" : undefined);
+  // The owner's raw mode for a terminal fd (setRawMode).
+  host.setRawMode = (fd, raw) => sink({ type: "tty", fd, raw: !!raw });
+  // fd 1 / 2 with no reader any more (out-closed): writes fail with EPIPE.
+  host.outClosed = [false, false, false];
+  // Side effects: a process that made none can run again from the start in the guest.
+  host.effects = false;
+  // stdinDemand (the guest shim's processes): the owner hands stdin over only when it is read, so each read of an
+  // empty pipe says how much it wants.
+  let stdinDemand = false;
+  const wantStdin = (bytes) => { if (stdinDemand) sink({ type: "stdin-want", bytes }); };
   // Asynchronous reads of fd 0 wait for data or EOF without blocking (impl-fs.js).
   host.stdinBlocked = () => !!stdinPipe && stdinPipe.available() === 0 && !stdinPipe.closed();
-  host.whenStdin = (cb) => {
+  host.readStdin = (buf) => stdinPipe ? stdinPipe.read(buf, true) : 0;
+  host.whenStdin = (cb, bytes = 65536) => {
     const i = new Int32Array(host.stdin, 0, 4);
+    if (host.stdinBlocked()) wantStdin(bytes);
     // Atomics.waitAsync, raced by a short poll: WebKit sometimes never settles a waitAsync, notified or timed out.
     let done = false;
     const check = () => {
@@ -178,12 +200,16 @@ async function boot(m) {
   const now = Date.now();
   const stdio = {
     fstat: () => ({ dev: 1, mode: 0o10600, nlink: 1, uid: host.uid, gid: host.gid, rdev: 0, blksize: 4096, ino: 3, size: 0, blocks: 0, atimeMs: now, mtimeMs: now, ctimeMs: now, birthtimeMs: now, isDir: false }),
-    write: (fd, buf, off, len) => { host.write(fd, buf.subarray(off, off + len)); return len; },
+    write: (fd, buf, off, len) => {
+      if (host.outClosed[fd]) throw { code: "EPIPE", errno: -32 };
+      host.write(fd, buf.subarray(off, off + len));
+      return len;
+    },
     // fd 0 reads the stdin pipe, blocking like a read of a pipe; no pipe is EOF.
-    read: (fd, buf, off, len) => (fd === 0 && stdinPipe ? stdinPipe.read(buf.subarray(off, off + len), false) : 0),
+    read: (fd, buf, off, len) => (fd === 0 && stdinPipe ? readBlocking(buf.subarray(off, off + len)) : 0),
     readAll: (fd) => {
       const parts = [];
-      for (let n = 0; ;) { const b = new Uint8Array(65536); const k = fd === 0 && stdinPipe ? stdinPipe.read(b, false) : 0; if (!k) break; parts.push(b.subarray(0, k)); n += k; }
+      for (let n = 0; ;) { const b = new Uint8Array(65536); const k = fd === 0 && stdinPipe ? readBlocking(b) : 0; if (!k) break; parts.push(b.subarray(0, k)); n += k; }
       const out = new Uint8Array(parts.reduce((t, p) => t + p.length, 0));
       let o = 0;
       for (const p of parts) { out.set(p, o); o += p.length; }
@@ -191,7 +217,20 @@ async function boot(m) {
     },
     close() {},
   };
+  const readBlocking = (buf) => {
+    if (host.stdinBlocked()) wantStdin(buf.length);
+    return stdinPipe.read(buf, false);
+  };
   host.vfs = new MountVfs([...(m.mounts ?? []).map(p9mount), { prefix: "/", vfs: roTree(m.tree ?? null, { execPath: EXEC_PATH }) }], stdio);
+  // What changes a file system is a side effect (an open for writing or creating included).
+  for (const k of ["write", "writeBehind", "mkdir", "rmdir", "unlink", "symlink", "chmod", "chown", "utimes", "rename", "link", "copyFile", "fchmod", "fchown", "futimes", "ftruncate"]) {
+    const f = host.vfs[k];
+    host.vfs[k] = function (...a) { if (!(k === "write" && a[0] <= 2)) host.effects = true; return f.apply(this, a); };
+  }
+  const writing = (flags) => (flags & 3) !== 0 || (flags & 0o1100) !== 0;
+  const open = host.vfs.open, begin = host.vfs.begin;
+  host.vfs.open = function (p, flags, mode) { if (writing(flags)) host.effects = true; return open.call(this, p, flags, mode); };
+  host.vfs.begin = function (op, ...a) { if (op === "open" && writing(a[1])) host.effects = true; return begin.call(this, op, ...a); };
 
   // ---- ESM: every module of a graph becomes a blob: URL, dependencies first (design §6 serves them from a
   // Service Worker instead; that loader replaces host.importModule / host.moduleUrl). Cycles are unsupported. ----
@@ -230,6 +269,7 @@ async function boot(m) {
   // reason: why a guest child is not a host one (the route's), for the controller's diagnostics.
   const spec = (o, r, pid) => ({ pid, ppid: host.pid, runner: r.kind, argv: r.argv, file: o.file, env: o.env, cwd: o.cwd, stdio: o.stdio, ...(r.reason ? { reason: r.reason } : {}) });
   host.spawn = (o, ev) => {
+    host.effects = true;
     drainAll(); // what this process wrote is on the server before a child (another session) looks
     const r = routeOf(o);
     host.trace("spawn", r.kind + " " + r.argv.join(" ") + (r.reason ? " (" + r.reason + ")" : ""));
@@ -260,6 +300,7 @@ async function boot(m) {
     };
   };
   host.spawnSync = (o) => {
+    host.effects = true;
     drainAll();
     const r = routeOf(o);
     host.trace("spawnSync", r.kind + " " + r.argv.join(" ") + (r.reason ? " (" + r.reason + ")" : ""));
@@ -317,6 +358,14 @@ async function boot(m) {
     drainAll(); // posted writes and clunks answered before the process is gone
     sink({ type: "exit", code, signal: null });
   };
+  // An uncaught HostUnsupported (boot.js fatal): the owner runs the program on regular node instead, from the start
+  // when nothing visible happened yet (rerun), else it ends with 70.
+  host.fallback = (reason) => {
+    drainAll();
+    sink({ type: "fallback", reason, rerun: !host.effects });
+  };
+  // Signals with a handler (signal_wrap): the owner delivers those, and takes the default action for the others.
+  host.onSignals = (signals) => sink({ type: "signals", signals });
 
   const unsupported = (what) => {
     const e = new Error("webpod: " + what + " is not supported in host mode (WEBPOD_NODE=guest runs it on regular node)");
@@ -329,6 +378,17 @@ async function boot(m) {
   });
   return (s) => {
     Object.assign(host, { argv: s.argv, env: s.env ?? {}, cwd: s.cwd ?? "/", pid: s.pid, ppid: s.ppid ?? 0, stdin: s.stdin ?? null });
+    if (Array.isArray(s.tty)) host.tty = [0, 1, 2].map((i) => !!s.tty[i]);
+    if (s.size) host.winsize = { cols: s.size.cols | 0, rows: s.size.rows | 0 };
+    stdinDemand = s.stdinDemand === true;
+    control = (c) => {
+      if (c.type === "signal") booted.ctx.deliverSignal?.(c.signal);
+      else if (c.type === "out-closed") { if (c.fd === 1 || c.fd === 2) host.outClosed[c.fd] = true; }
+      else if (c.type === "resize") {
+        host.winsize = { cols: c.cols | 0, rows: c.rows | 0 };
+        booted.ctx.deliverSignal?.(28); // SIGWINCH
+      }
+    };
     if (s.uid !== undefined) host.uid = s.uid;
     if (s.gid !== undefined) host.gid = s.gid;
     if (s.umask !== undefined) host.umask = s.umask;

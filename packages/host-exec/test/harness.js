@@ -74,7 +74,7 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
     const ctl = new SharedArrayBuffer(8 + CTL);
     kids.set(spec.pid, w);
     w.onmessage = ({ data: m }) => {
-      if (m.type === "out" || m.type === "exit") sink?.(m);
+      if (m.type === "out" || m.type === "exit" || m.type === "fallback" || m.type === "tty" || m.type === "signals" || m.type === "stdin-want") sink?.(m);
       else if (m.type === "error") sink?.({ type: "out", fd: 2, data: te.encode("[worker error] " + m.message + "\n") }), sink?.({ type: "exit", code: 70, signal: null });
       else if (m.type === "spawn") spawn(m, m.port);
       else if (m.type === "spawnSync") spawnSync(m, ctl);
@@ -92,7 +92,7 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
     }
     const mount = { prefix: "/workspace", ...(await session()) };
     w.postMessage({ type: "boot", protocol: 1, mounts: [mount], ctl, pids, ...(spec.ppid !== 1 ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), wasmModules: { ...wasmModules }, ...(options ? { options } : {}) }, [mount.events, ...(net ? [net] : [])]);
-    w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port }, port ? [port] : []);
+    w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, ...spec.shim }, port ? [port] : []);
     return w;
   };
   const guest = (spec, port) => {
@@ -134,24 +134,45 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
   };
 
   const td = new TextDecoder();
-  /** Runs one top-level host process: { code, signal, stdout, stderr, ms }. */
-  const run = async ({ argv, env = {}, cwd = "/workspace", stdin = null, timeoutMs = 30000 }) => {
+  /**
+   * Runs one top-level host process: { code, signal, stdout, stderr, ms, events, fallback? }. shim: what the SDK's
+   * shim bridge passes and sends, { tty, size, stdinDemand, control: [[stdout text, message],...] }: with
+   * stdinDemand, stdin is written only as stdin-want asks for it; each control message goes to the Worker once
+   * stdout contains its text. events: the Worker's tty / signals / fallback messages and the first stdin-want.
+   */
+  const run = async ({ argv, env = {}, cwd = "/workspace", stdin = null, timeoutMs = 30000, shim = null }) => {
     const pid = Atomics.add(new Int32Array(pids), 0, 1);
-    let sab = null;
-    if (stdin !== null) { sab = PipeWriter.create(1 << 16); const pw = new PipeWriter(sab); pw.write(te.encode(stdin)).then(() => pw.close()); }
+    let sab = null, pending = null, pw = null;
+    if (stdin !== null) {
+      sab = PipeWriter.create(1 << 16);
+      pw = new PipeWriter(sab);
+      if (shim?.stdinDemand) pending = te.encode(stdin);
+      else pw.write(te.encode(stdin)).then(() => pw.close());
+    }
     const out = { 1: [], 2: [] };
+    const events = [];
+    const control = [...(shim?.control ?? [])];
     const t0 = performance.now();
     let w;
+    const text = (l) => td.decode(l.reduce((a, b) => { const c = new Uint8Array(a.length + b.length); c.set(a); c.set(b, a.length); return c; }, new Uint8Array(0)));
+    const { control: _, ...start } = shim ?? {};
     const result = await new Promise((resolve) => {
       const timer = setTimeout(() => resolve({ code: null, signal: "timeout" }), timeoutMs);
-      startNode({ argv, env: { PATH: "/usr/local/bin:/usr/bin:/bin", HOME: "/root", ...env }, cwd, pid, ppid: 1, stdin: sab }, null, (m) => {
-        if (m.type === "out") out[m.fd]?.push(m.data);
-        else { clearTimeout(timer); resolve({ code: m.code, signal: m.signal }); }
+      startNode({ argv, env: { PATH: "/usr/local/bin:/usr/bin:/bin", HOME: "/root", ...env }, cwd, pid, ppid: 1, stdin: sab, shim: start }, null, (m) => {
+        if (m.type === "out") {
+          out[m.fd]?.push(m.data);
+          const s = text(out[1]);
+          while (control.length && s.includes(control[0][0])) w?.postMessage(control.shift()[1]);
+        } else if (m.type === "stdin-want") {
+          if (!events.some((e) => e.type === "stdin-want")) events.push({ type: "stdin-want" });
+          if (pending) { const chunk = pending.subarray(0, m.bytes); pending = pending.subarray(chunk.length); pw.write(chunk).then(() => { if (!pending.length) pw.close(); }); }
+        } else if (m.type === "exit") { clearTimeout(timer); resolve({ code: m.code, signal: m.signal }); }
+        else if (m.type === "fallback") { events.push(m); clearTimeout(timer); resolve({ code: null, signal: null, fallback: { reason: m.reason, rerun: m.rerun } }); }
+        else events.push(m);
       }).then((x) => { w = x; });
     });
     w?.terminate();
-    const text = (l) => td.decode(l.reduce((a, b) => { const c = new Uint8Array(a.length + b.length); c.set(a); c.set(b, a.length); return c; }, new Uint8Array(0)));
-    return { ...result, stdout: text(out[1]), stderr: text(out[2]), ms: Math.round(performance.now() - t0) };
+    return { ...result, stdout: text(out[1]), stderr: text(out[2]), ms: Math.round(performance.now() - t0), events };
   };
   const close = () => { for (const w of workers) w.terminate(); fsw.terminate(); netw?.terminate(); };
   return { run, close, traces };

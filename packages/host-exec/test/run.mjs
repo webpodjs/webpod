@@ -25,9 +25,19 @@ const args = process.argv.slice(2);
 
 function check(c, r) {
   const errs = [];
-  if (r.code !== (c.code ?? 0)) errs.push("exit code " + r.code + (r.signal ? " (" + r.signal + ")" : "") + ", expected " + (c.code ?? 0));
+  // A case that falls back (shim bridge): rerun as expected instead of an exit code.
+  if (c.fallback) { if (r.fallback?.rerun !== c.fallback.rerun) errs.push("fallback " + JSON.stringify(r.fallback ?? null) + ", expected rerun " + c.fallback.rerun); }
+  else if (r.code !== (c.code ?? 0)) errs.push("exit code " + r.code + (r.signal ? " (" + r.signal + ")" : "") + ", expected " + (c.code ?? 0));
   if (c.stdout !== undefined && r.stdout !== c.stdout) errs.push("stdout " + JSON.stringify(r.stdout) + ", expected " + JSON.stringify(c.stdout));
-  if (c.stderr ? !c.stderr.test(r.stderr) : (c.code ?? 0) === 0 && r.stderr !== "") errs.push("stderr " + JSON.stringify(r.stderr.slice(0, 600)) + (c.stderr ? ", expected " + c.stderr : ", expected none"));
+  // events: these of the Worker's messages, in this order (others may come between); absent: types never sent.
+  let at = 0;
+  for (const e of c.events ?? []) {
+    const i = (r.events ?? []).findIndex((x, j) => j >= at && Object.entries(e).every(([k, v]) => JSON.stringify(x[k]) === JSON.stringify(v)));
+    if (i < 0) { errs.push("no event " + JSON.stringify(e) + " in " + JSON.stringify(r.events ?? [])); break; }
+    at = i + 1;
+  }
+  for (const t of c.absent ?? []) if ((r.events ?? []).some((x) => x.type === t)) errs.push("unexpected " + t + " event");
+  if (c.stderr ? !c.stderr.test(r.stderr) : (c.code ?? 0) === 0 && !c.fallback && r.stderr !== "") errs.push("stderr " + JSON.stringify(r.stderr.slice(0, 600)) + (c.stderr ? ", expected " + c.stderr : ", expected none"));
   return errs;
 }
 
