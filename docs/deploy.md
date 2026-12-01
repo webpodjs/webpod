@@ -334,7 +334,7 @@ const pod = await Pod.boot({
     fs: { url: "../fs-worker/worker.js", init: { podId: "app", imageUrl: "../images/node/root.erofs", manifestUrl: "../images/node/root.erofs.wpim", workspace: { localPaths: [] } } },
     net: { url: "../net-worker/worker.js" },
   },
-  hostExec: { node: true, workerUrl: "../host-exec/worker.js", onLog },
+  hostExec: { node: true, onLog },
 });
 ```
 
@@ -349,7 +349,9 @@ host processes then have a writable `$HOME` and `/tmp`, which the guest mounts t
   `fallback` events go over the control channel, `PodProcess.runner` is known at the spawn.
 - `hostExec` crosses as data: `workerUrl`, `tree` (a URL or an `ArrayBuffer`, not a
   `SharedArrayBuffer`) and `sources` are resolved by the frame's page; `onLog` stays in the app;
-  `createWorker`, `preflight` and `sources: false` are refused (`UNSUPPORTED`).
+  `createWorker`, `preflight` and `sources: false` are refused (`UNSUPPORTED`). The Worker defaults
+  to the execution origin's `host-exec/worker.js`, npm's tree to its `host-exec/tree.bin` (the
+  release's `webpod-npm-tree-<version>.bin`; without one, node runs there and npm does not).
 - Their sockets go through the frame's net Worker, under its routes and the `deny` route for the
   app: npm reaches the registry, not the app.
 - The default execution origin of a version answers only once that version is deployed

@@ -6,7 +6,7 @@ emulated Linux: a 154-package `npm install` takes about 7 s instead of 2 to 5 mi
 processes use its files, its network and its ports, and every other program (a shell, `git`, a
 compiler) still runs in the guest. It is off by default; without `hostExec` nothing changes.
 
-This is an experimental feature of 0.1.4 (`hostExec`). Its API may change, and some of node is not
+This is an experimental feature of 0.2.0 (`hostExec`). Its API may change, and some of node is not
 there yet ("Known gaps").
 
 ## What runs where
@@ -32,23 +32,25 @@ Host processes start in two ways:
 
 ## The pieces
 
-- **`@webpodjs/host-exec`**: the host process Worker (`dist/worker.js`, with Node's lib in
-  `node-lib.json`). From 0.1.4 a release has it as `webpodjs-host-exec-<version>.tgz` (packed, not
-  published to npm; `npm install` the file), or build it: `npm run build -w @webpodjs/host-exec`
-  (downloads Node's source once, `packages/host-exec/README.md`).
-- **npm's tree**: what host processes see at `/` besides the shares, npm of the image's node
-  (10.9.x). Without it `node` runs and `npm` does not. Packed with this repository's
-  `packages/host-exec/test/npm-tree.mjs`:
+A release has them, prebuilt for its engine and SDK (`docs/deploy.md`, "Release assets"); an app
+on the default execution origin (`webpodexec.top`, below) needs none of them, it serves this
+version's.
 
-  ```sh
-  npm pack npm@10.9.9 && tar -xzf npm-10.9.9.tgz # package/: npm with its bundled dependencies
-  node packages/host-exec/test/npm-tree.mjs package /usr/local/lib/node_modules/npm npm-tree.bin
-  ```
+| Release asset | |
+|---|---|
+| `webpodjs-host-exec-<version>.tgz` | `@webpodjs/host-exec`: the host process Worker (`dist/worker.js`, with Node's lib in `node-lib.json`). Packed, not published to npm: `npm install` the file |
+| `webpod-npm-tree-<version>.bin` | npm's tree: what host processes see at `/` besides the shares, the `node` image's own npm (`release.json`'s `npmTree`). Without it `node` runs and `npm` does not |
+| `webpod-image-node-fast-<version>.tar.zst` | the `node-fast` image (below): for node started in the guest, and a writable `$HOME` and `/tmp`. With the `node` image, `pod.spawn` of node, npm and npx runs on the host too |
 
-- **The `node-fast` image** (only for node started in the guest, and for a writable `$HOME` and
-  `/tmp`): `images/build.sh node-fast` (`ENGINE=<engine dist>` for its boot snapshot,
-  `images/README.md`). With the `node` image, `pod.spawn` of node, npm and npx runs on the host
-  too.
+From this repository: `npm run build -w @webpodjs/host-exec` (it downloads Node's source once,
+`packages/host-exec/README.md`), `images/build.sh node-fast` (`ENGINE=<engine dist>` for its boot
+snapshot, `images/README.md`), and the tree packed from an npm of the image's node (10.9.x) by
+`packages/host-exec/test/npm-tree.mjs`:
+
+```sh
+npm pack npm@10.9.9 && tar -xzf npm-10.9.9.tgz # package/: npm with its bundled dependencies
+node packages/host-exec/test/npm-tree.mjs package /usr/local/lib/node_modules/npm npm-tree.bin
+```
 
 ## Turning it on
 
@@ -65,7 +67,7 @@ export default {
     engine: "./webpod/engine",
     images: { "node-fast": "./webpod/images/node-fast" },
     // npm's tree; the Worker is the installed @webpodjs/host-exec's (or dir: its dist/)
-    hostExec: { tree: "./webpod/npm-tree.bin" },
+    hostExec: { tree: "./webpod/webpod-npm-tree-0.2.0.bin" },
     // vite build: where dist-exec/ will be hosted (another site than the app's), and the app's origins
     // executionOrigin: { url: "https://exec.example-sandbox.net/", hosts: ["https://app.example.com"] },
   })],
@@ -97,22 +99,23 @@ import { Pod } from "@webpodjs/sdk";
 const pod = await Pod.boot({
   // No executionOrigin: Pod.defaultExecutionOrigin. Its page resolves the URLs:
   // https://webpodexec.top/webpod/v<SDK version>/sdk/exec-frame.html serves this version's engine,
-  // Workers, host-exec and built-in images.
+  // Workers, host-exec with npm's tree, and the built-in images.
   engine: {
     manifestUrl: "../engine/engine-manifest.json",
     fs: {
       url: "../fs-worker/worker.js",
-      init: { podId: "app", imageUrl: "../images/node/root.erofs", manifestUrl: "../images/node/root.erofs.wpim", workspace: { localPaths: [] } },
+      init: {
+        podId: "app",
+        imageUrl: "../images/node-fast/root.erofs",
+        manifestUrl: "../images/node-fast/root.erofs.wpim",
+        workspace: { localPaths: [] },
+        shares: ["webpod-home", "webpod-tmp"],
+      },
     },
     net: { url: "../net-worker/worker.js" },
+    bootSnapshot: "../images/node-fast/boot/",
   },
-  hostExec: {
-    node: true,
-    workerUrl: "../host-exec/worker.js",
-    tree: "https://cdn.example/webpod/npm-tree.bin", // with CORS and Cross-Origin-Resource-Policy: cross-origin
-    env: { npm_config_cache: "/workspace/.npm" }, // the node image: $HOME is read-only to host processes
-    onLog: (level, text) => console.log(level, text),
-  },
+  hostExec: { node: true, onLog: (level, text) => console.log(level, text) },
 });
 ```
 
@@ -120,24 +123,26 @@ const pod = await Pod.boot({
   `Pod.defaultExecutionOrigin`. Set `executionOrigin` to your own deployment of the SDK's
   `exec-frame.html` (`docs/deploy.md`) to use that one, or to `false` to run the pod and its host
   processes in the app's page. A boot that fails says where it went and how to choose.
-- **Options cross as data** into an execution origin: `workerUrl`, `tree` (a URL the frame's
-  page can fetch, or an `ArrayBuffer`) and `sources` are resolved there, `onLog` stays in the
-  app; `createWorker`, `preflight` and `sources: false` are refused.
+- **In an execution origin** the Worker is its `host-exec/worker.js` and npm's tree its
+  `host-exec/tree.bin` unless `workerUrl` and `tree` say otherwise (`webpodexec.top` and the vite
+  plugin's `dist-exec/` have both). Options cross as data: `workerUrl`, `tree` (a URL the frame's
+  page can fetch, or an `ArrayBuffer`) and `sources` are resolved there, `onLog` stays in the app;
+  `createWorker`, `preflight` and `sources: false` are refused. In the app's page
+  (`executionOrigin: false`) `workerUrl` is required.
 - **The whole workspace is shared**: `workspace: { localPaths: [] }` in the FS Worker's init. By
   default `node_modules` stays on the guest's data disk, where host processes would not see it;
   `status` then says so.
-- **`$HOME` and `/tmp`**: with `node-fast`, add its host shares to `init` (`shares:
-  ["webpod-home", "webpod-tmp"]`, its `build.json`'s), or its boot snapshot does not resume. With
-  the `node` image they are read-only to host processes: point `npm_config_cache` (and `TMPDIR`)
-  into `/workspace`.
+- **`$HOME` and `/tmp`**: `node-fast`'s host shares (`init.shares`, its `build.json`'s), without
+  which its boot snapshot does not resume either. With the `node` image they are read-only to host
+  processes: point `npm_config_cache` (and `TMPDIR`) into `/workspace` (`hostExec.env`).
 
 `hostExec`'s options (`HostExecOptions` in the SDK's types has them all):
 
 | Option | |
 |---|---|
 | `node` | `true`: `node`, `npm` and `npx` run on the host (default false) |
-| `workerUrl` | `@webpodjs/host-exec`'s `dist/worker.js` (required with `node`) |
-| `tree` | npm's tree at `/`: a URL or an `ArrayBuffer` |
+| `workerUrl` | `@webpodjs/host-exec`'s `dist/worker.js`: required with `node` in the app's page; in an execution origin, its `host-exec/worker.js` by default |
+| `tree` | npm's tree at `/`: a URL or an `ArrayBuffer` (default: `tree.bin` next to the Worker, if there is one) |
 | `sources` | Node's lib, fetched once and shared by the Workers (default: `node-lib.json` next to the Worker) |
 | `pool` | Workers booted ahead for the next processes (default 1) |
 | `maxProcesses` | host processes at once; more wait (default 8, 4 on phones and small devices) |
@@ -272,7 +277,6 @@ Being worked on; the task that closes one updates this list when it is merged:
 - `require()` of ES modules.
 - Firefox: host-exec's own tests pass there; the e2e tests and the numbers below are
   Chromium's and WebKit's (Safari, iOS) so far.
-- npm's tree comes with the app, not with the image or the release.
 
 ## Performance
 
