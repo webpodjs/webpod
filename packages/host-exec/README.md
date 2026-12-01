@@ -10,6 +10,7 @@ off by default; nothing else in the repository uses this package unless `hostExe
 | Path | What |
 |---|---|
 | `src/boot.js`, `src/bindings.js`, `src/impls.js`, `src/impl-*.js` | Node's bootstrap on our bindings; each binding function we have not written is a traced stub |
+| `src/stack-trace.js` | V8's stack trace API (CallSites, `Error.prepareStackTrace`, `Error.captureStackTrace`) on JavaScriptCore and SpiderMonkey; how modules are evaluated so their frames name them |
 | `src/p9-vfs.js` | 9P2000.L client and the synchronous VFS over it; the mount table |
 | `src/spawn-route.js` | where a child process runs: another host node, or the guest |
 | `src/ro-tree.js` | the read-only tree mounted at `/` under the 9P mounts |
@@ -24,6 +25,18 @@ too: the page's connections to a listening process (pod.fetch, previews, their W
 `localhost:<port>` (through the agent) reach it (step 5, "Worker protocol" below). Unix sockets connect host
 processes with each other (`src/unix-socket.js`), not with the guest's. `fs.watch` takes the FS Worker's event stream of each mount (below); `fs.watchFile` polls stat over 9P. ES modules load from blob: URLs; the Service Worker loader of design §6 replaces
 `host.importModule` / `host.moduleUrl` in `src/worker.js` later. Module graphs with cycles are unsupported until then.
+
+Stacks follow V8's API on every engine (`src/stack-trace.js`). A CommonJS module is evaluated as
+`(function (exports, require, module, __filename, __dirname) { <source>\n})` named by its file (`//# sourceURL`), so its
+lines keep their numbers (the Function constructor put them two lines down); V8 still sees eval code, so the functions
+in `Error.prepareStackTrace` get CallSites that name the file (`getFileName()`, `isEval()` false; an ES module's
+blob: URL becomes its URL). JavaScriptCore and SpiderMonkey never call `Error.prepareStackTrace`: the engine's stack,
+captured when an error is made, is parsed into CallSites and formatted by node's PrepareStackTraceCallback the first
+time `error.stack` is read. On SpiderMonkey that is `Error.prototype.stack`'s getter, for every error; on
+JavaScriptCore, whose errors get their stack as an own value, the error constructors are wrapped (errors the engine
+throws keep JSC's string). JavaScriptCore gives code made by eval no location at all: there the project's own modules
+(not under `node_modules`) are loaded as blob: scripts instead, about 0.6 ms more each (all of an npm install's
+modules would add 0.5 s).
 
 `require()` of an ES module (Node 22.12+'s require(esm), `process.features.require_module`) cannot use the realm's module
 engine, which evaluates only asynchronously: `src/impl-esm.js` loads such a graph itself, synchronously (node's

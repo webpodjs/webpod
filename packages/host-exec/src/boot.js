@@ -18,6 +18,10 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
     const fn = new BuiltinFunction(...params(id), src + "\n//# sourceURL=node:" + id);
     return jscStacks && jscStackMarks[id] ? markStackFrames(fn, id, jscStackMarks[id]) : fn;
   };
+  // V8's stack trace API on JavaScriptCore and SpiderMonkey (src/stack-trace.js), before the primordials take Error's
+  // functions: the stack of an error is what node's PrepareStackTraceCallback makes of its CallSites, once there.
+  let realm = null;
+  const emulatedStacks = installStackTraces(() => realm?.prepareStackTrace);
   const symbolTable = (prefix) => new Proxy({}, { get: (t, k) => (typeof k === "string" ? (t[k] ??= Symbol(prefix ? k : k)) : undefined) });
   const privateSymbols = symbolTable(true);
   const perIsolateSymbols = symbolTable(false);
@@ -38,6 +42,7 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
   const exitInfo = new Int32Array(3);
   Object.defineProperty(process, privateSymbols.exit_info_private_symbol, { value: exitInfo });
   const ctx = { exitInfo, functions, sources, compile, params, privateSymbols, perIsolateSymbols, primordials, perContextExports, process, trace };
+  realm = ctx;
   ctx.loop = new Loop(ctx);
   const bindings = makeBindings(ctx);
   const getInternalBinding = (name) => {
@@ -48,6 +53,7 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
   const getLinkedBinding = (name) => { throw new Error("No such binding: " + name); };
   // realm.js hands its loaders over through builtins.setInternalLoaders (ctx.internalBinding, ctx.requireBuiltin).
   compile("internal/bootstrap/realm")(process, getLinkedBinding, getInternalBinding, primordials);
+  if (!emulatedStacks) nameV8CallSites();
   const run = (id) => compile(id)(process, ctx.requireBuiltin, ctx.internalBinding, primordials);
   run("internal/bootstrap/node");
   run("internal/bootstrap/web/exposed-wildcard");
@@ -169,17 +175,15 @@ export function parseNodeArgv(argv, info) {
 
 /**
  * JSC's Error.stack is only frames ("fn@url:line:col"), without the "Name: message" line V8 starts with; node
- * prints such an error as [stack]. The error an uncaught exception prints gets V8's shape.
+ * prints such an error as [stack]. An error JSC made itself (`null.x`'s TypeError: src/stack-trace.js formats the
+ * others) gets V8's shape when an uncaught exception prints it, made by node's PrepareStackTraceCallback.
  */
-function v8StyleStack(err) {
+function v8StyleStack(ctx, err) {
   const s = err?.stack;
-  if (typeof s !== "string" || /^\s+at /m.test(s) || !(err instanceof Error)) return;
-  const frames = s.split("\n").filter(Boolean).map((line) => {
-    const i = line.indexOf("@"), fn = i > 0 ? line.slice(0, i) : "", loc = line.slice(i + 1) || "<anonymous>";
-    return "    at " + (fn ? fn + " (" + loc + ")" : loc);
-  });
-  const head = String(err.name ?? "Error") + (err.code !== undefined && !String(err.name).includes("[") ? " [" + err.code + "]" : "") + (err.message ? ": " + err.message : "");
-  try { Object.defineProperty(err, "stack", { value: head + "\n" + frames.join("\n"), writable: true, configurable: true }); } catch {}
+  if (typeof s !== "string" || /^\s+at /m.test(s) || !(err instanceof Error) || !ctx.prepareStackTrace) return;
+  let value;
+  try { value = ctx.prepareStackTrace(globalThis, err, parseStack(s).map((f) => new CallSite(f))); } catch { return; }
+  try { Object.defineProperty(err, "stack", { value, writable: true, configurable: true }); } catch {}
 }
 
 function unsupportedCause(err) {
@@ -192,7 +196,7 @@ function unsupportedCause(err) {
 /** errors.triggerUncaughtException: process._fatalException, else print as node does and exit. */
 export function fatal(ctx, err, fromPromise) {
   const process = ctx.process;
-  if (jscStacks) v8StyleStack(err);
+  if (jscStacks) v8StyleStack(ctx, err);
   ctx.trace("fatal", String(err?.stack ?? err).slice(0, 600));
   let handled = false;
   try { handled = process._fatalException(err, fromPromise); } catch (e) { ctx.host.write(2, String(e?.stack ?? e) + "\n"); ctx.host.exit(7); return; }
