@@ -21,7 +21,7 @@ try {
   const bytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
   const files = Object.fromEntries(Object.entries(fixture).map(([p, v]) => ["/app/" + p, typeof v === "string" ? v : bytes(v.b64)]));
   const build = q.get("build") ? JSON.parse(q.get("build")) : null;
-  const host = await createHost({ files, dirs: ["/app", "/home", "/tmp"], network: {}, tree });
+  const host = await createHost({ files, dirs: ["/app", "/home", "/tmp"], network: {}, tree, tmp: true });
   const env = { HOME: "/workspace/home", TMPDIR: "/workspace/tmp", npm_config_update_notifier: "false", npm_config_progress: "false", npm_config_audit: "false", npm_config_fund: "false" };
   const npm = ["/usr/local/bin/node", "/usr/local/lib/node_modules/npm/bin/npm-cli.js"];
   const results = { runs: [] };
