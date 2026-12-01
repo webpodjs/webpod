@@ -4,20 +4,23 @@
 #   webpod-image-<name>-<version>.tar.zst       built-in images with their boot snapshots (boot/)
 #   webpodjs-<package>-<version>.tgz             the npm packages (npm pack), FS/net Worker wasm included,
 #                                                and the private ones (packed, never published: host-exec)
+#   webpod-npm-tree-<version>.bin                npm's read-only tree for host processes (hostExec.tree), the
+#                                                node image's own npm (with the images step, when it builds node)
 #   release.json                                 index: engine build id, images, boot snapshot bindings
 #   SHA256SUMS
 # Usage: scripts/release/build-assets.sh <version> [OUT]
-# STEPS (default "engine workers npm images sums") picks steps; IMAGES (default "base node python").
+# STEPS (default "engine workers npm images sums") picks steps; IMAGES (default "base node node-fast python").
 # ENGINE_DIST reuses an engine dist instead of building one (steps "images" needs an engine: its
 # boot snapshots are bound to that build). Needs: Docker (engine), Rust with wasm32 + musl targets,
-# wasm-bindgen-cli, clang (net Worker), node 22, mkfs.erofs >= 1.7, qemu-system-x86_64 8.2, zstd.
+# wasm-bindgen-cli, clang (net Worker), node 22, erofs-utils >= 1.7 (mkfs.erofs, fsck.erofs), qemu-system-x86_64 8.2,
+# zstd.
 set -eu
 cd "$(dirname "$0")/../.."
 version=${1:?usage: build-assets.sh <version> [OUT]}
 version=${version#v}
 out=$(mkdir -p "${2:-dist/release/$version}" && cd "${2:-dist/release/$version}" && pwd)
 steps=${STEPS:-engine workers npm images sums}
-images=${IMAGES:-base node python}
+images=${IMAGES:-base node node-fast python}
 engine=${ENGINE_DIST:-$PWD/engines/qemu-wasm/dist}
 has() { case " $steps " in *" $1 "*) return 0 ;; esac; return 1; }
 pack() { # pack <dir> <tar.zst>: deterministic order and owner; world-readable (served as is)
@@ -63,6 +66,11 @@ if has images; then
     for f in "$dir"/boot/ram.img "$dir"/boot/data.img; do [ -f "$f.wpz" ] && rm -f "$f"; done
     pack "$dir" "$out/webpod-image-$name-$version.tar.zst"
   done
+  # npm's tree for host processes: the node image's npm, the guest's version.
+  if [ -f "$work/node/root.erofs" ]; then
+    fsck.erofs --extract="$work/node-root" --preserve-perms --no-preserve-owner "$work/node/root.erofs" > /dev/null
+    node packages/host-exec/test/npm-tree.mjs "$work/node-root/usr/local/lib/node_modules/npm" /usr/local/lib/node_modules/npm "$out/webpod-npm-tree-$version.bin"
+  fi
   rm -rf "$work"
 fi
 
@@ -70,6 +78,6 @@ if has sums; then
   # release.json: the index (engine build, images, packages); fails when a boot snapshot is not
   # bound to this engine. The layout is flat, as on the GitHub release, so SHA256SUMS checks there too.
   node scripts/release/index.mjs "$out" "$version" > /dev/null
-  (cd "$out" && find . -maxdepth 1 -type f \( -name "*-$version.tar.zst" -o -name "*-$version.tgz" -o -name release.json \) | sed 's|^\./||' | sort | xargs sha256sum > SHA256SUMS)
+  (cd "$out" && find . -maxdepth 1 -type f \( -name "*-$version.tar.zst" -o -name "*-$version.tgz" -o -name "*-$version.bin" -o -name release.json \) | sed 's|^\./||' | sort | xargs sha256sum > SHA256SUMS)
   cat "$out/SHA256SUMS"
 fi
