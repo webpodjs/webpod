@@ -1,10 +1,22 @@
 // internalBinding() for Node's lib in a plain JS realm. Data comes from the reference dump of a
 // real node (dist/bindings-ref.json: constants, option defaults, error maps); behaviour from impls.
-// Functions not written yet are traced stubs: calling one records it (ctx.trace) and returns
-// undefined, or throws with strict.
+// Functions not written yet are stubs: calling one records it (ctx.trace) and throws ERR_WEBPOD_HOST_UNSUPPORTED
+// (ctx.unsupported), so that the process falls back to regular node instead of going on with undefined (a TypeError
+// further on, or a wrong result). Only the stubs of HARMLESS return undefined; strict makes those throw too.
 export function makeBindingsFactory(ref, impls, { strict = false } = {}) {
   return (ctx) => {
     const out = {};
+    const stub = (name, f) => {
+      const key = name + "." + f;
+      const harmless = !strict && HARMLESS.has(key);
+      const fn = function stub() {
+        ctx.trace("call", key, arguments);
+        if (harmless) return;
+        throw ctx.unsupported?.("node's internalBinding('" + name + "')." + f) ?? Object.assign(new Error("unimplemented binding " + key), { code: "ERR_WEBPOD_HOST_UNSUPPORTED" });
+      };
+      Object.defineProperty(fn, "name", { value: f });
+      return fn;
+    };
     for (const name of Object.keys(ref)) {
       if (!ref[name].fns) continue;
       out[name] = () => {
@@ -14,20 +26,14 @@ export function makeBindingsFactory(ref, impls, { strict = false } = {}) {
           if (o.typed) b[k] = new globalThis[o.typed](o.length);
           else if (o.kind === "[object Symbol]") b[k] = ctx.perIsolateSymbols[k];
         }
-        for (const f of r.fns) {
-          b[f] = function stub() {
-            ctx.trace("call", name + "." + f, arguments);
-            if (strict) throw new Error("unimplemented binding " + name + "." + f);
-          };
-          Object.defineProperty(b[f], "name", { value: f });
-        }
+        for (const f of r.fns) b[f] = stub(name, f);
         const impl = impls[name]?.(ctx, b, r);
         if (impl) Object.assign(b, impl);
-        // Functions node deletes from its bindings after bootstrap are not in the dump: traced too.
+        // Functions node deletes from its bindings after bootstrap are not in the dump: stubs too.
         return new Proxy(b, { get: (t, k) => {
           if (k in t || typeof k !== "string" || k === "then") return t[k];
           ctx.trace("missing", name + "." + k);
-          return (t[k] = function missing() { ctx.trace("call", name + "." + k); if (strict) throw new Error("unimplemented binding " + name + "." + k); });
+          return (t[k] = stub(name, k));
         } });
       };
     }
@@ -35,3 +41,26 @@ export function makeBindingsFactory(ref, impls, { strict = false } = {}) {
     return out;
   };
 }
+
+// Stubs that may stay no-ops: node's lib registers callbacks or reports events through them, for what host mode does
+// not have (the inspector, V8's module and promise hooks, snapshot and certificate machinery), and nothing it does
+// depends on what they return. Every other stub throws. A stub called on a common path that is not harmless needs an
+// implementation, not an entry here (ctx.trace "call" lists them: test/run.mjs TRACE=<file>).
+export const HARMLESS = new Set([
+  // bootstrap: callbacks node's lib hands to C++
+  "async_wrap.setupHooks", "async_wrap.setCallbackTrampoline", "async_wrap.registerDestroyHook", "async_wrap.queueDestroyAsyncId",
+  "async_wrap.clearAsyncIdStack", "async_wrap.pushAsyncContext", "async_wrap.popAsyncContext",
+  // AsyncLocalStorage across await (promise hooks, async_context_frame) is: until then these stay what they were.
+  "async_wrap.setPromiseHooks", "async_wrap.getPromiseHooks", "async_wrap.executionAsyncResource",
+  "async_context_frame.getContinuationPreservedEmbedderData", "async_context_frame.setContinuationPreservedEmbedderData",
+  "module_wrap.setImportModuleDynamicallyCallback", "module_wrap.setInitializeImportMetaObjectCallback",
+  "messaging.setDeserializerCreateObjectFunction",
+  "wasm_web_api.setImplementation",
+  "http2.setCallbackFunctions",
+  "crypto.startLoadingCertificatesOffThread",
+  // the inspector: none (config.hasInspector is the dump's, but nothing connects)
+  "inspector.setConsoleExtensionInstaller", "inspector.registerAsyncHook", "inspector.isEnabled",
+  "inspector.asyncTaskScheduled", "inspector.asyncTaskCanceled", "inspector.asyncTaskStarted", "inspector.asyncTaskFinished",
+  "inspector.emitProtocolEvent", "inspector.setupNetworkTracking", "inspector.putNetworkResource",
+  "builtins.getCacheUsage",
+]);
