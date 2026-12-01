@@ -139,9 +139,10 @@ every commit.
   node-fast's fallback table sends `next` (`AsyncLocalStorage` does not follow `await`), native
   builds (`**/node-gyp/**`), `oxlint` (no wasm build of its binding) and jest (`jest`,
   `jest-worker`: its test files run in `vm` contexts) to the guest; `AsyncLocalStorage` across
-  `await` and ES module graphs with an import cycle fall back to it too. Host processes have no
-  `vm` contexts before 0.3.0, and a tool that catches the error does not fall back: vitest's
-  `jsdom` and `happy-dom` environments fail on the host, so list `vitest` in the project's
+  `await` and ES module graphs with an import cycle fall back to it too. Before 0.3.0 host
+  processes have no `vm` contexts and cannot replace the Worker's getter-only globals (`self`,
+  `location`), and a tool that catches the error does not fall back: vitest's `jsdom` and
+  `happy-dom` environments fail on the host, so list `vitest` in the project's
   `.webpod/host-exec.json` to run such tests in the guest. Host processes and the guest's
   processes cannot connect to each other's unix sockets.
 - **Host processes in Safari and Firefox: V8's stack trace API is emulated**:

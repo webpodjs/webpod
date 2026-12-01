@@ -279,9 +279,10 @@ The task that closes one updates this list when it is merged:
 - `vm` contexts (`vm.createContext`, `runInNewContext`, `runInContext`) are not there before 0.3.0: the
   call throws `ERR_WEBPOD_HOST_UNSUPPORTED`, and the process falls back to the guest only when nothing
   catches it. Test runners catch it, so node-fast's table sends jest to the guest (`jest`, `jest-worker`;
-  jest runs every test file in a context), and vitest's `jsdom` and `happy-dom` environments fail on
-  the host: list `vitest` in `/workspace/.webpod/host-exec.json` for such a project. Its node
-  environment needs no context and runs on the host.
+  jest runs every test file in a context), and vitest's `jsdom` environment fails on the host; its
+  `happy-dom` one too, as the Worker's getter-only globals (`self`, `location`) cannot be replaced
+  before 0.3.0 either. List `vitest` in `/workspace/.webpod/host-exec.json` for such a project. Its
+  node environment needs neither and runs on the host.
 - Firefox delivers no `SharedArrayBuffer` over a `MessagePort` between Workers: there one crosses
   between threads only in `workerData` and the messages sent before the thread starts.
 
