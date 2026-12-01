@@ -6,6 +6,11 @@
 //!
 //! One thread per listener blocks in accept (HostUnlisten shuts the socket down to end it); each
 //! forwarded connection is two threads, one per direction, as the agent's process output.
+//!
+//! The other way (HostConnect): a host process connects to the guest's localhost:port. The agent
+//! connects there itself (so a server bound to 127.0.0.1 is reached as from the guest), then offers
+//! that connection on a one-time listener of the guest's address, which the gateway dials; the first
+//! connection from the gateway is joined to it.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -74,6 +79,63 @@ fn bind(ip: IpAddr, port: u16) -> io::Result<TcpListener> {
         }
         r => r,
     }
+}
+
+/// How long a HostConnect's one-time listener waits for the gateway.
+const OFFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// HostConnect: (errno, port of the one-time listener) once 127.0.0.1:port took the connection.
+pub fn connect(port: u16) -> (i32, u16) {
+    let upstream = match TcpStream::connect((Ipv4Addr::LOCALHOST, port)) {
+        Ok(s) => s,
+        Err(e) => return (e.raw_os_error().unwrap_or(libc::ECONNREFUSED), 0),
+    };
+    let offer = match TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)) {
+        Ok(l) => Arc::new(l),
+        Err(e) => return (e.raw_os_error().unwrap_or(libc::EIO), 0),
+    };
+    let via = match offer.local_addr() {
+        Ok(a) => a.port(),
+        Err(e) => return (e.raw_os_error().unwrap_or(libc::EIO), 0),
+    };
+    // Nobody came within the time: accept fails (EAGAIN, Linux takes SO_RCVTIMEO for accept), the offer ends and
+    // the connection with it. No timer thread: vite's proxy opens a connection per request.
+    let tv = libc::timeval {
+        tv_sec: OFFER_TIMEOUT.as_secs() as libc::time_t,
+        tv_usec: 0,
+    };
+    // SAFETY: setsockopt with a valid timeval on a socket we own.
+    unsafe {
+        libc::setsockopt(
+            offer.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&raw const tv).cast(),
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        )
+    };
+    let id = NEXT_CONN.fetch_add(1, Ordering::Relaxed) as u32 | 0x8000_0000;
+    STATE.lock().unwrap().listeners.insert(id, offer.clone());
+    thread::spawn(move || {
+        let gw = gateway().map(IpAddr::V4);
+        let accepted = loop {
+            match offer.accept() {
+                // Only the gateway's: another pod of the page LAN reaches this address too.
+                Ok((s, from)) if Some(from.ip()) == gw => break Some(s),
+                Ok((s, _)) => drop(s),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                // Timed out (WouldBlock), or shut down by a reset.
+                Err(_) => break None,
+            }
+        };
+        stop(&offer);
+        STATE.lock().unwrap().listeners.remove(&id);
+        match accepted {
+            Some(s) => splice(s, upstream),
+            None => reset_stream(&upstream),
+        }
+    });
+    (0, via)
 }
 
 /// HostUnlisten: the socket is closed; connections forwarded already go on.
@@ -162,6 +224,11 @@ fn forward(guest: TcpStream, port: u16) {
             return;
         }
     };
+    splice(guest, upstream);
+}
+
+/// Joins two connections until both directions ended.
+fn splice(guest: TcpStream, upstream: TcpStream) {
     guest.set_nodelay(true).ok();
     upstream.set_nodelay(true).ok();
     let (Ok(g2), Ok(u2), Ok(g3), Ok(u3)) = (

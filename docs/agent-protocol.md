@@ -52,7 +52,8 @@ strings are `u32 LE length` + bytes (strings UTF-8). Body at most 1 MiB; data ch
 | 0x17 | HostExited | id, kind u8 (0 code, 1 signal), code i32 or signal u8 |
 | 0x18 | HostListen | req u32, addr str, port u16, uid u32 (`host-listen`, below) |
 | 0x19 | HostUnlisten | req u32 |
-| 0x1a–0x1f | reserved for host mode | |
+| 0x1a | HostConnect | req u32, port u16 (`host-listen`, below) |
+| 0x1b–0x1f | reserved for host mode | |
 
 | Tag | Guest -> host | Fields |
 |---|---|---|
@@ -77,6 +78,7 @@ strings are `u32 LE length` + bytes (strings UTF-8). Body at most 1 MiB; data ch
 | 0x93 | HostOutputClosed | id, stream u8 |
 | 0x94 | reserved for host mode (HostChildEvent) | |
 | 0x95 | HostListening | req u32, errno i32 (0 = ok), port u16 |
+| 0x96 | HostConnected | req u32, errno i32 (0 = ok), port u16 |
 
 `opt` = u8 0/1 then the value; `[T]` = u32 count then elements.
 
@@ -178,6 +180,16 @@ hold the same port in the guest, so both sides see one port space, and forward t
 - When the host goes or a Resume replaces it, every listener and forwarded connection is closed.
 - Without `host-listen` (an older agent) the host's listen only registers on the net Worker: the guest
   neither sees the port taken nor reaches it.
+- **HostConnect** `{ req, port }`, the other way: a host process connects to the pod's localhost and no host
+  process listens there (the net Worker joins those itself), so it is the guest's. The agent connects to
+  `127.0.0.1:port` in the guest (a server bound to the guest's loopback is reached as from the guest), then
+  offers that connection on a one-time listener (`0.0.0.0`, a port the kernel picks) and answers
+  **HostConnected** `{ req, errno, port }` with that port, or the connect's errno (ECONNREFUSED 111). The
+  net Worker dials it from the gateway; the first connection whose source is the default gateway is joined to
+  the guest's (another pod of the page LAN may reach the address too), then the listener closes. Nobody
+  within 10 s: the offer and the connection end. A Resume or the host's going ends them as the listeners.
+  HostConnect and HostListen both come with `host-listen`, from 0.1.4 on (development agents with HostListen
+  only end the session on the unknown tag; there is no compatibility for those).
 
 ## Image defaults
 

@@ -54,6 +54,8 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
         if (data.type === "ready") resolve();
         else if (data.type === "error") reject(new Error(data.message));
         else if (data.type === "log" && data.level !== "debug" && data.level !== "trace") console.log("[net " + data.level + "] " + data.text);
+        // No guest here: its localhost refuses.
+        else if (data.type === "host-connect-guest") netw.postMessage({ type: "host-connect-guest", req: data.req, error: "connection refused" });
       });
     });
     netw.postMessage({ type: "attach", memory, toEngine: 0, fromEngine: 256 + 65536, mac: [2, 0, 0, 0, 0, 2], network, logLevel: "info" });

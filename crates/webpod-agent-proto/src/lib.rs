@@ -372,6 +372,12 @@ pub enum HostMsg {
     HostUnlisten {
         req: u32,
     },
+    /// A host process connects to the guest's localhost:`port`: connect there, and offer the
+    /// connection on a one-time listener the gateway dials. Answered by [`GuestMsg::HostConnected`].
+    HostConnect {
+        req: u32,
+        port: u16,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -469,6 +475,13 @@ pub enum GuestMsg {
     /// Answers HostListen `req`: errno 0 and the port held (the one picked for port 0), or why not
     /// (EADDRINUSE, EACCES, ...).
     HostListening {
+        req: u32,
+        errno: i32,
+        port: u16,
+    },
+    /// Answers HostConnect `req`: errno 0 and the one-time listener's port on the guest's address, or
+    /// why the guest's localhost refused (ECONNREFUSED, ...).
+    HostConnected {
         req: u32,
         errno: i32,
         port: u16,
@@ -696,7 +709,8 @@ mod tag {
     pub const H_HOST_EXITED: u8 = 0x17;
     pub const H_HOST_LISTEN: u8 = 0x18;
     pub const H_HOST_UNLISTEN: u8 = 0x19;
-    // 0x1a-0x1f: reserved for host mode (HostChildSpawn, ...).
+    pub const H_HOST_CONNECT: u8 = 0x1a;
+    // 0x1b-0x1f: reserved for host mode (HostChildSpawn, ...).
 
     pub const G_HELLO: u8 = 0x81;
     pub const G_SPAWNED: u8 = 0x82;
@@ -719,6 +733,7 @@ mod tag {
     pub const G_HOST_OUTPUT_CLOSED: u8 = 0x93;
     // 0x94: reserved (HostChildEvent).
     pub const G_HOST_LISTENING: u8 = 0x95;
+    pub const G_HOST_CONNECTED: u8 = 0x96;
 }
 
 impl Message for HostMsg {
@@ -870,6 +885,9 @@ impl Message for HostMsg {
             HostMsg::HostUnlisten { req } => {
                 w.u8(tag::H_HOST_UNLISTEN).u32(*req);
             }
+            HostMsg::HostConnect { req, port } => {
+                w.u8(tag::H_HOST_CONNECT).u32(*req).u16(*port);
+            }
         }
     }
 
@@ -984,6 +1002,10 @@ impl Message for HostMsg {
                 uid: r.u32()?,
             },
             tag::H_HOST_UNLISTEN => HostMsg::HostUnlisten { req: r.u32()? },
+            tag::H_HOST_CONNECT => HostMsg::HostConnect {
+                req: r.u32()?,
+                port: r.u16()?,
+            },
             t => return Err(DecodeError::UnknownTag(t)),
         };
         r.finish(msg)
@@ -1281,6 +1303,9 @@ impl Message for GuestMsg {
             GuestMsg::HostListening { req, errno, port } => {
                 w.u8(tag::G_HOST_LISTENING).u32(*req).i32(*errno).u16(*port);
             }
+            GuestMsg::HostConnected { req, errno, port } => {
+                w.u8(tag::G_HOST_CONNECTED).u32(*req).i32(*errno).u16(*port);
+            }
         }
     }
 
@@ -1400,6 +1425,11 @@ impl Message for GuestMsg {
                 stream: r.stream()?,
             },
             tag::G_HOST_LISTENING => GuestMsg::HostListening {
+                req: r.u32()?,
+                errno: r.i32()?,
+                port: r.u16()?,
+            },
+            tag::G_HOST_CONNECTED => GuestMsg::HostConnected {
                 req: r.u32()?,
                 errno: r.i32()?,
                 port: r.u16()?,
@@ -1718,6 +1748,10 @@ mod tests {
                 uid: 0,
             },
             HostMsg::HostUnlisten { req: 9 },
+            HostMsg::HostConnect {
+                req: 11,
+                port: 3000,
+            },
         ]
     }
 
@@ -1872,6 +1906,11 @@ mod tests {
                 req: 10,
                 errno: 98,
                 port: 0,
+            },
+            GuestMsg::HostConnected {
+                req: 11,
+                errno: 0,
+                port: 40123,
             },
         ]
     }

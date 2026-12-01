@@ -402,3 +402,80 @@ fn guest_connections_after_unlisten_are_not_spliced() {
     h.stack.host_abort(c);
     h.run_until(|h| h.tcp(s).state() == tcp::State::Closed);
 }
+
+/// A host process connects to the pod's localhost where another host process listens: joined in the
+/// gateway, without the guest.
+#[test]
+fn host_to_host_on_localhost() {
+    let mut h = Harness::new(Router::default());
+    assert!(h.stack.host_connect_local(5173).is_err());
+    h.stack.host_listen(5173).unwrap();
+    let a = h.stack.host_connect_local(5173).unwrap();
+    let mut hev = Vec::new();
+    run_host(&mut h, &mut hev, |e| !accepted(e).is_empty());
+    let (b, port) = accepted(&hev)[0];
+    assert_eq!(port, 5173);
+    let big: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+    h.stack.host_send(a, &big);
+    h.stack.host_send(b, b"pong");
+    run_host(&mut h, &mut hev, |e| {
+        data_of(e, b).len() == big.len() && data_of(e, a) == b"pong"
+    });
+    assert!(data_of(&hev, b) == big);
+    h.stack.host_end(a);
+    run_host(&mut h, &mut hev, |e| e.contains(&HostEvent::End(b)));
+    h.stack.host_send(b, b"late");
+    h.stack.host_end(b);
+    run_host(&mut h, &mut hev, |e| e.contains(&HostEvent::End(a)));
+    assert_eq!(data_of(&hev, a), b"ponglate");
+    h.run(2);
+    assert_eq!(h.stack.host_connection_count(), 0);
+
+    // A reset passes across.
+    let a = h.stack.host_connect_local(5173).unwrap();
+    let mut hev = Vec::new();
+    run_host(&mut h, &mut hev, |e| !accepted(e).is_empty());
+    let b = accepted(&hev)[0].0;
+    h.stack.host_abort(b);
+    run_host(&mut h, &mut hev, |e| {
+        e.iter()
+            .any(|x| matches!(x, HostEvent::Reset(i, _) if *i == a))
+    });
+    h.run(2);
+    assert_eq!(h.stack.host_connection_count(), 0);
+}
+
+/// A host connection into the guest (HostConnect's one-time listener): the gateway dials the guest's
+/// port and splices it to the process.
+#[test]
+fn host_into_the_guest() {
+    let mut h = Harness::new(Router::default());
+    let l = h.listen(4000);
+    let c = h.stack.host_connect_guest(4000);
+    h.run_until(|h| h.tcp(l).may_send());
+    h.stack.host_send(c, b"GET /");
+    let mut got = Vec::new();
+    h.run_until(|h| {
+        got.extend(h.recv_all(l));
+        got == b"GET /"
+    });
+    h.send(l, b"200 OK");
+    h.tcp(l).close();
+    let mut hev = Vec::new();
+    run_host(&mut h, &mut hev, |e| {
+        data_of(e, c) == b"200 OK" && e.contains(&HostEvent::End(c))
+    });
+    h.stack.host_end(c);
+    h.run(60);
+    assert_eq!(h.stack.host_connection_count(), 0);
+
+    // Nothing listening there: refused.
+    let r = h.stack.host_connect_guest(4001);
+    let mut hev = Vec::new();
+    run_host(&mut h, &mut hev, |e| {
+        e.iter().any(
+            |x| matches!(x, HostEvent::Reset(i, why) if *i == r && why == "connection refused"),
+        )
+    });
+    assert_eq!(h.stack.host_connection_count(), 0);
+}
