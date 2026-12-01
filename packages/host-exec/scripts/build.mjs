@@ -76,7 +76,8 @@ const impls = ["buffer", "fs", "misc", "types", "url", "os", "esm", "encoding", 
 const wasi = "const WasiPreview1 = (() => {\n" + part("wasi-preview1.js") + "\nreturn { createWasi, WasiExit };\n})();\n" + part("wasi-vfs.js") + "\n";
 writeFileSync(join(dist, "host-node.js"), "self.HostNode = (() => {\n'use strict';\n" + vendor + wasi + part("substitutes.js") + part("boot.js") + part("bindings.js") + part("impls.js") + part("impl-loop.js")
   + impls.map((n) => part("impl-" + n + ".js", true)).join("\n") + "\nreturn { bootNode, makeBindingsFactory, impls, Loop };\n})();\n");
-writeFileSync(join(dist, "node-ref.js"), "self.NodeRef = " + JSON.stringify(ref) + ";\n");
+// The image's libc (process.report's header): npm installs the native optional dependencies of that one.
+writeFileSync(join(dist, "node-ref.js"), "self.NodeRef = " + JSON.stringify({ ...ref, libc: pin.libc }) + ";\n");
 
 // 5. The Worker and its modules.
 for (const f of ["worker.js", "p9-vfs.js", "pipe.js", "pipe.d.ts", "spawn-route.js", "substitutes.js", "ro-tree.js", "net-client.js"]) copyFileSync(join(here, "src", f), join(dist, f));

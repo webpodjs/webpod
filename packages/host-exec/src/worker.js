@@ -57,6 +57,8 @@ async function boot(m) {
   const errmap = new Map(NodeRef.uv.errmap); // [-errno, [name, message]]
   const host = {
     argv: [EXEC_PATH], env: {}, cwd: "/", umask: 0o22, uid: 0, gid: 0, pid: 0, ppid: 0, execPath: EXEC_PATH,
+    // The guest's: the image's libc (node-version.json), so that npm installs what the guest's node can load too.
+    os: { libc: NodeRef.libc ?? { family: "musl", version: "1.2.6" } },
     // debug: "post" sends the trace to the controller ({ type: "trace" }; consoles of Workers are not always visible).
     trace: opt.debug === "post" ? (kind, what) => hostPost({ type: "trace", pid: host.pid, text: kind + " " + String(what).slice(0, 300) })
       : opt.debug ? (kind, what) => console.debug("[host-exec " + host.pid + "] " + kind + " " + String(what).slice(0, 300)) : () => {},
