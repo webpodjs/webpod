@@ -190,10 +190,10 @@ guest otherwise. Without `hostExec` it behaves as `node` (`images/README.md`).
 | `/etc/webpod/host-exec.json` | the image's fallback table |
 
 The shim runs the guest's node, in place of itself, when `WEBPOD_NODE=guest` is set
-(`WEBPOD_NODE=guest npm test`), when the process has an IPC channel (a `fork()` child), a node
-option host mode does not know (on its command line or in `NODE_OPTIONS`), no script (the REPL, a
-script on stdin), a cwd or a script outside what host processes see, or a script a fallback table
-lists, and when the pod has no host mode. `WEBPOD_NODE_TRACE=1` prints why.
+(`WEBPOD_NODE=guest npm test`), when the process has an IPC channel (forked by the guest's node),
+a node option host mode does not know (on its command line or in `NODE_OPTIONS`), no script (the
+REPL, a script on stdin), a cwd or a script outside what host processes see, or a script a
+fallback table lists, and when the pod has no host mode. `WEBPOD_NODE_TRACE=1` prints why.
 
 **Host shares.** `node-fast` declares `webpod-home` and `webpod-tmp` (`images/node-fast/shares`, its
 `build.json`'s `shares`): with `hostExec`, the guest and host processes mount them at `/root` and
