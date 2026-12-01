@@ -1,27 +1,61 @@
 import { useCallback, useEffect, useState } from "react";
 import { bootPod, preview } from "virtual:webpod";
 import { PodFileTree, PodPreview, PodProvider, PodTerminal, usePod, useProcess } from "@webpodjs/react";
-import { ROOT, files } from "./template.js";
+import { FAST_ROOT, ROOT, fastFiles, files } from "./template.js";
 
-// Boots the node image and writes the template project on first use (the data disk persists it).
+// The fast mode (default): node, npm and npx run as host processes, in the browser's own JavaScript
+// engine, on the node-fast image, in the SDK's execution origin (docs/host-exec.md). ?mode=guest: the
+// regular mode, node in the pod's emulated Linux (the node image), in this page. Each has its own pod.
+const MODES = {
+  fast: { id: "mini-ide-fast", image: "node-fast", root: FAST_ROOT, files: fastFiles, first: "index.html", label: "fast mode: node and npm on the browser's engine" },
+  guest: { id: "mini-ide", image: "node", root: ROOT, files, first: "public/index.html", label: "regular mode: node in the pod's Linux" },
+};
+const mode = new URLSearchParams(location.search).get("mode") === "guest" ? "guest" : "fast";
+const M = MODES[mode];
+
+// Boots the mode's pod and writes its template project on first use (the pod persists it).
 async function boot() {
   const dec = new TextDecoder();
   const pod = await bootPod({
-    image: "node",
-    id: "mini-ide",
+    image: M.image,
+    id: M.id,
+    ...(mode === "fast" ? { hostExec: { node: true } } : { executionOrigin: false }),
     // The guest console (hvc0), for the browser console and test/e2e.mjs.
     onConsole: (bytes) => (window.__console = (window.__console ?? "") + dec.decode(bytes, { stream: true })),
   });
   window.__pod = pod;
-  const exists = await pod.fs.stat(`${ROOT}/server.js`).then(() => true, () => false);
+  window.__fallbacks = [];
+  pod.hostExec.on("fallback", (e) => window.__fallbacks.push(e));
+  const exists = await pod.fs.stat(`${M.root}/${Object.keys(M.files)[0]}`).then(() => true, () => false);
   if (!exists) {
-    for (const [name, text] of Object.entries(files)) {
-      const path = `${ROOT}/${name}`;
+    for (const [name, text] of Object.entries(M.files)) {
+      const path = `${M.root}/${name}`;
       await pod.fs.mkdir(path.slice(0, path.lastIndexOf("/")), { recursive: true });
       await pod.fs.writeFile(path, text);
     }
   }
   return pod;
+}
+
+// The mode, host mode's status and what ran in the guest instead (fallback events).
+function ModeBar() {
+  const { pod } = usePod();
+  const [fallbacks, setFallbacks] = useState([]);
+  useEffect(() => pod.hostExec.on("fallback", (e) => setFallbacks((f) => [...f, e].slice(-5))), [pod]);
+  const s = pod.hostExec.status;
+  const other = mode === "fast" ? "guest" : "fast";
+  return (
+    <header className="mode">
+      <b>{M.label}</b>
+      <span className="status">hostExec: {s.node}{s.reason ? ` (${s.reason})` : ""}</span>
+      {fallbacks.map((f, i) => (
+        <span key={i} className="fallback" title={f.reason}>
+          in the guest: {f.argv.join(" ").slice(0, 60)} ({f.reason})
+        </span>
+      ))}
+      <a href={`?mode=${other}`}>switch to the {other === "fast" ? "fast" : "regular"} mode</a>
+    </header>
+  );
 }
 
 function Editor({ path }) {
@@ -61,32 +95,59 @@ function Editor({ path }) {
   );
 }
 
+const state = (p) => (p.error ? `failed: ${p.error.message}` : p.running ? "running" : p.exit ? `exited (${p.exit.code ?? p.exit.signal})` : "starting");
+const last = (p) => p.output.trim().split("\n").pop();
+
 function Server() {
   const p = useProcess("node", [`${ROOT}/server.js`], { cwd: ROOT });
   return (
     <div className="bar">
-      server: {p.error ? `failed: ${p.error.message}` : p.running ? "running" : p.exit ? `exited (${p.exit.code ?? p.exit.signal})` : "starting"}{" "}
-      <span className="log">{p.output.trim().split("\n").pop()}</span>
+      server: {state(p)} <span className="log">{last(p)}</span>
     </div>
   );
 }
 
+// Fast mode: npm install (a line per registry request, shown until the preview is up), then vite dev on
+// port 3000, both host processes.
+function FastPreview() {
+  const install = useProcess("npm", ["install", "--no-audit", "--no-fund", "--loglevel=http"], { cwd: FAST_ROOT });
+  const ok = install.exit?.code === 0;
+  const dev = useProcess(ok ? "npm" : null, ["run", "dev"], { cwd: FAST_ROOT }, [ok]);
+  const p = ok ? dev : install;
+  const log = p.output.trim().split("\n").slice(-30).join("\n");
+  return (
+    <>
+      <div className="bar">
+        {ok ? "vite dev" : "npm install"}: {state(p)} <span className="log">{last(p)}</span>
+      </div>
+      <PodPreview port={3000} fallback={<pre className="empty">{ok ? "Starting vite…" : "npm install…"}{"\n"}{log}</pre>} />
+    </>
+  );
+}
+
 function Ide() {
-  const [path, setPath] = useState(`${ROOT}/public/index.html`);
+  const [path, setPath] = useState(`${M.root}/${M.first}`);
   return (
     <div className="ide">
+      <ModeBar />
       <aside>
-        <PodFileTree root={ROOT} selected={path} onSelect={setPath} filter={(e) => e.name !== "node_modules"} />
+        <PodFileTree root={M.root} selected={path} onSelect={setPath} filter={(e) => e.name !== "node_modules"} />
       </aside>
       <main>
         <Editor path={path} />
         <div className="terminal">
-          <PodTerminal command="sh" args={["-l"]} cwd={ROOT} />
+          <PodTerminal command="sh" args={["-l"]} cwd={M.root} />
         </div>
       </main>
       <section className="preview">
-        <Server />
-        <PodPreview port={3000} fallback={<div className="empty">Starting the server…</div>} />
+        {mode === "fast" ? (
+          <FastPreview />
+        ) : (
+          <>
+            <Server />
+            <PodPreview port={3000} fallback={<div className="empty">Starting the server…</div>} />
+          </>
+        )}
       </section>
     </div>
   );
