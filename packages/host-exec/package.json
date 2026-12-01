@@ -30,6 +30,7 @@
     "test:browser": "node test/run.mjs"
   },
   "dependencies": {
+    "@sqlite.org/sqlite-wasm": "3.54.1-build1",
     "pako": "2.1.0"
   },
   "devDependencies": {

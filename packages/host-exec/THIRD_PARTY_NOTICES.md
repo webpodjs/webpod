@@ -19,6 +19,7 @@ No GPL component is included, and npm is not bundled (host processes read it fro
 | Node.js `lib/internal/fs/cp/cp.js`'s checks and error messages, which `fs.cpSync`'s binding in `src/impl-fs.js` follows | `host-node.js` | MIT, `LICENSE.node` |
 | pako 2.1.0, `lib/zlib/*` (a port of zlib) | `host-node.js` (`pakoZlib`) | MIT and zlib License, below |
 | zlib 1.3.1 (`inflate.c`, `inftrees.c`, `inffast.c`, `adler32.c`, `crc32.c`), compiled to wasm | `host-node.js` (`zlibInflateWasm`) | zlib License, below |
+| SQLite 3.54.1, the official wasm build (`sqlite3.wasm` of @sqlite.org/sqlite-wasm 3.54.1-build1, as published) | `sqlite3.wasm` | public domain (SQLite's blessing; the package's wrapper JS, Apache-2.0, is not shipped) |
 
 The SHA-3 / SHAKE, PBKDF2, HKDF, scrypt and AES (ECB, CBC, CTR, GCM) code of `src/impl-crypto.js` is our own, written
 from the specifications (FIPS 202, RFC 8018, RFC 5869, RFC 7914, FIPS 197, NIST SP 800-38D); of node and OpenSSL 3 it
