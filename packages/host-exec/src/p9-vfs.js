@@ -84,6 +84,9 @@ export class P9Vfs {
     // touch; anyone else's bump gen, which drops everything.
     this.gen = gen; this.seenGen = gen ? Atomics.load(gen, 0) : 0; this.maxDirs = maxDirs;
     this.dirs = new Map(); this.stats = new Map();
+    // Directories this client made, with every name made in them since: while nobody else changed the tree
+    // (gen), any other name is not there. Extracting a tarball into new directories then looks up nothing.
+    this.listed = new Map();
     this.cstats = { statHits: 0, statMisses: 0, dirHits: 0, flushes: 0 };
     const r = this.rpc(new Enc(T.VERSION).u32(msize).str("9P2000.L").done());
     this.msize = r.u32();
@@ -209,7 +212,19 @@ export class P9Vfs {
 
   // ---- caches ----
   fresh() { const g = Atomics.load(this.gen, 0); if (g !== this.seenGen) { this.seenGen = g; this.flush(); } }
-  flush() { this.cstats.flushes++; this.stats.clear(); for (const d of this.dirs.values()) this.clunk(d.fid); this.dirs.clear(); this.mut = (this.mut ?? 0) + 1; }
+  flush() { this.cstats.flushes++; this.stats.clear(); this.listed.clear(); for (const d of this.dirs.values()) this.clunk(d.fid); this.dirs.clear(); this.mut = (this.mut ?? 0) + 1; }
+  /** A directory made here (key: its names from the mount's root, no symlink): empty but for what is made in it next. */
+  madeDir(key) { this.listed.set(key, new Set()); this.named(key); }
+  /** `key` now names something (made, linked, renamed to): its directory's listing has it. */
+  named(key) { const i = key.lastIndexOf("/"); this.listed.get(i < 0 ? "" : key.slice(0, i))?.add(key.slice(i + 1)); }
+  /** `key` names nothing any more; tree: nor anything below it (a directory removed or moved). */
+  unnamed(key, tree = false) {
+    const i = key.lastIndexOf("/");
+    this.listed.get(i < 0 ? "" : key.slice(0, i))?.delete(key.slice(i + 1));
+    if (tree) for (const k of [...this.listed.keys()]) if (k === key || k.startsWith(key + "/")) this.listed.delete(k);
+  }
+  /** Not there, for sure: its directory was made here and nothing made it since (call after fresh()). */
+  knownAbsent(key) { if (!key) return false; const i = key.lastIndexOf("/"), names = this.listed.get(i < 0 ? "" : key.slice(0, i)); return !!names && !names.has(key.slice(i + 1)); }
   cacheDir(key, fid, qid) {
     this.dirs.set(key, { fid, qid });
     if (this.dirs.size > this.maxDirs) { const [k, d] = this.dirs.entries().next().value; this.dirs.delete(k); this.clunk(d.fid); }
@@ -268,6 +283,7 @@ export class P9Vfs {
     const ck = key + "\0" + (follow ? 1 : 0);
     const hit = key !== null && this.stats.get(ck);
     if (hit) { this.cstats.statHits++; return () => { if (hit.err) throw hit.err; return hit.st; }; }
+    if (key !== null && this.knownAbsent(key)) { this.cstats.absent = (this.cstats.absent ?? 0) + 1; const err = this.err(2); this.stats.set(ck, { err }); return () => { throw err; }; }
     this.cstats.statMisses++;
     const fast = this.post && key !== null ? this.statPipelined(key, follow) : null;
     // A change between begin and finish (another call of the batch) leaves the result uncached.
@@ -359,6 +375,7 @@ export class P9Vfs {
       const { gid, umask } = this.creds();
       try { qid = this.rpc(new Enc(T.LCREATE).u32(fid).str(p.name).u32(flags & ~(O.CREAT | O.EXCL)).u32(mode & ~umask & 0o7777).u32(gid).done()).qid(); }
       catch (e2) { this.clunk(fid); throw e2; }
+      this.named([...p.dirNames, p.name].join("/"));
     }
     return { fid, qid };
   }
@@ -377,7 +394,23 @@ export class P9Vfs {
     for (let k = names.length - 1; k > 0; k--) { const d = this.dirs.get(names.slice(0, k).join("/")); if (d) { from = d.fid; base = k; break; } }
     const rest = names.slice(base);
     if (rest.length > MAX_WALK) return null;
-    const create = !!(flags & O.CREAT), g = this.seenGen;
+    const create = !!(flags & O.CREAT), g = this.seenGen, key = names.join("/");
+    // Not there for sure (a directory made here): ENOENT, or with O_CREAT only the create (clone + Tlcreate).
+    if (this.knownAbsent(key)) {
+      if (!create) { this.cstats.absent = (this.cstats.absent ?? 0) + 1; const err = this.err(2); return () => { throw err; }; }
+      const d = names.length === 1 ? { fid: this.root } : this.dirs.get(names.slice(0, -1).join("/"));
+      if (d) {
+        const cfid = this.fid(), { gid, umask } = this.creds();
+        let clone, lcreate;
+        this.post(new Enc(T.WALK).u32(d.fid).u32(cfid).u16(0).done(), (r) => { clone = r; });
+        this.post(new Enc(T.LCREATE).u32(cfid).str(names[names.length - 1]).u32(flags & ~(O.CREAT | O.EXCL)).u32(mode & ~umask & 0o7777).u32(gid).done(), (r) => { lcreate = r; });
+        return () => {
+          if (!this.lerror(clone) && !this.lerror(lcreate)) { this.named(key); this.cstats.absent = (this.cstats.absent ?? 0) + 1; return { fid: cfid, qid: new Dec(lcreate).qid() }; }
+          if (!this.lerror(clone)) this.clunk(cfid); else this.freeFids.push(cfid);
+          return null;
+        };
+      }
+    }
     // The parent not cached: a walk to it goes first, the create is made in it, and it is cached.
     let pfid, pwalk;
     if (create && rest.length > 1) {
@@ -399,7 +432,7 @@ export class P9Vfs {
     }
     return () => {
       this.keepParent(pwalk, pfid, names.slice(0, -1).join("/"), rest.length - 1, g);
-      return this.openReplies({ walk, lopen, clone, lcreate }, { fid, cfid, rest, create, flags });
+      return this.openReplies({ walk, lopen, clone, lcreate }, { fid, cfid, rest, create, flags, key });
     };
   }
   /**
@@ -417,7 +450,7 @@ export class P9Vfs {
     else this.clunk(pfid);
     return ok;
   }
-  openReplies({ walk, lopen, clone, lcreate }, { fid, cfid, rest, create, flags }) {
+  openReplies({ walk, lopen, clone, lcreate }, { fid, cfid, rest, create, flags, key }) {
     const walked = !this.lerror(walk) && new Dec(walk).u16() === rest.length;
     const qids = [];
     if (!this.lerror(walk)) { const w = new Dec(walk), k = w.u16(); for (let j = 0; j < k; j++) qids.push(w.qid()); }
@@ -437,7 +470,7 @@ export class P9Vfs {
       return { fid, qid };
     }
     this.freeFids.push(fid);
-    if (created) return { fid: cfid, qid: new Dec(lcreate).qid() };
+    if (created) { this.named(key); return { fid: cfid, qid: new Dec(lcreate).qid() }; }
     if (create) { if (!this.lerror(clone)) this.clunk(cfid); else this.freeFids.push(cfid); }
     // Not there, and not created: the plain errors when the walk stopped at a known directory or file.
     if (!(flags & O.CREAT) && (this.lerror(walk)?.code === "ENOENT" || qids.length < rest.length)) {
@@ -551,6 +584,7 @@ export class P9Vfs {
     const { gid, umask } = this.creds();
     this.withParent(path, (dfid, name, p) => {
       this.rpc(new Enc(T.MKDIR).u32(dfid).str(name).u32(mode & ~umask & 0o7777).u32(gid).done());
+      this.madeDir([...p.dirNames, name].join("/"));
       // What is made next usually goes into it (tar, mkdir -p): its fid for the cache, without waiting.
       if (p.cached) this.cacheMade(dfid, [...p.dirNames, name].join("/"), name);
     });
@@ -612,7 +646,7 @@ export class P9Vfs {
         if (!walked) { this.freeFids.push(lv.fid); stop = i; return; }
         const d = new Dec(lv.walk); d.u16(); const qid = d.qid();
         if (!(qid.type & QTDIR)) { this.clunk(lv.fid); stop = i; return; }
-        if (!this.lerror(lv.made)) first ??= this.prefix + "/" + lv.key;
+        if (!this.lerror(lv.made)) { first ??= this.prefix + "/" + lv.key; this.madeDir(lv.key); }
         if (fresh && !this.dirs.has(lv.key)) this.cacheDir(lv.key, lv.fid, qid); else this.clunk(lv.fid);
       });
       if (stop < 0) { this.cstats.pipelined = (this.cstats.pipelined ?? 0) + 1; return first; }
@@ -655,6 +689,7 @@ export class P9Vfs {
         return this.mkdir(path, mode);
       }
       const e = this.lerror(made);
+      if (!e) this.madeDir(key);
       let qid = null;
       if (walked) { const d = new Dec(walk); d.u16(); qid = d.qid(); }
       // Made, or there already (EEXIST): a directory is cached either way (what comes next goes into it).
@@ -664,19 +699,23 @@ export class P9Vfs {
       if (e) throw e;
     };
   }
-  rmdir(path) { this.touched(path, true); this.withParent(path, (dfid, name) => this.rpc(new Enc(T.UNLINKAT).u32(dfid).str(name).u32(0x200).done())); }
-  unlink(path) { this.touched(path); this.withParent(path, (dfid, name) => this.rpc(new Enc(T.UNLINKAT).u32(dfid).str(name).u32(0).done())); }
+  rmdir(path) { this.touched(path, true); this.withParent(path, (dfid, name, p) => { this.rpc(new Enc(T.UNLINKAT).u32(dfid).str(name).u32(0x200).done()); this.unnamed([...p.dirNames, name].join("/"), true); }); }
+  unlink(path) { this.touched(path); this.withParent(path, (dfid, name, p) => { this.rpc(new Enc(T.UNLINKAT).u32(dfid).str(name).u32(0).done()); this.unnamed([...p.dirNames, name].join("/")); }); }
   rename(from, to) {
     // A directory or symlink may move: drop every stat (aliases through symlinks) and the fids below both.
     if (this.gen) { this.touched(from, true); this.touched(to, true); this.stats.clear(); }
-    this.withParent(from, (ofid, oname) => this.withParent(to, (nfid, nname) => this.rpc(new Enc(T.RENAMEAT).u32(ofid).str(oname).u32(nfid).str(nname).done())));
+    this.withParent(from, (ofid, oname, op) => this.withParent(to, (nfid, nname, np) => {
+      this.rpc(new Enc(T.RENAMEAT).u32(ofid).str(oname).u32(nfid).str(nname).done());
+      const ok = [...op.dirNames, oname].join("/"), nk = [...np.dirNames, nname].join("/");
+      this.unnamed(ok, true); this.unnamed(nk, true); this.named(nk);
+    }));
   }
   readlink(path) {
     const r = this.resolve(path, false, false);
     return this.readlinkNames(r.names);
   }
-  symlink(target, path) { this.touched(path); const { gid } = this.creds(); this.withParent(path, (dfid, name) => this.rpc(new Enc(T.SYMLINK).u32(dfid).str(name).str(target).u32(gid).done())); }
-  link(from, to) { this.touched(from); this.touched(to); this.withFid(from, false, (fid) => this.withParent(to, (dfid, name) => this.rpc(new Enc(T.LINK).u32(dfid).u32(fid).str(name).done()))); }
+  symlink(target, path) { this.touched(path); const { gid } = this.creds(); this.withParent(path, (dfid, name, p) => { this.rpc(new Enc(T.SYMLINK).u32(dfid).str(name).str(target).u32(gid).done()); this.named([...p.dirNames, name].join("/")); }); }
+  link(from, to) { this.touched(from); this.touched(to); this.withFid(from, false, (fid) => this.withParent(to, (dfid, name, p) => { this.rpc(new Enc(T.LINK).u32(dfid).u32(fid).str(name).done()); this.named([...p.dirNames, name].join("/")); })); }
   realpath(path) { const r = this.resolve(path, true, false); return this.prefix + "/" + r.names.join("/") || "/"; }
   chmod(path, mode) { this.attrChanged(path); this.withFid(path, true, (fid) => this.setattr(fid, 0x1, { mode })); }
   fchmod(fd, mode) { this.touched(this.fd(fd).path); this.setattr(this.fd(fd).fid, 0x1, { mode }); }

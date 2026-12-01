@@ -109,6 +109,26 @@ export const cases = [
     ].join("\n")],
     stdout: lines("100000 100000 a.txt:f", "null 100000", "copied 100000"),
   },
+  // Directories this process made: names it did not make there are known absent, until anyone else changes the
+  // tree (a child's file is seen); renames, links, symlinks, removals keep the listing right.
+  {
+    name: "fs-made-dirs",
+    args: ["-e", lines(
+      "const fs = require('fs'), cp = require('child_process');",
+      "fs.mkdirSync('m');",
+      "console.log(fs.existsSync('m/a'));",
+      "fs.writeFileSync('m/a', '1'); console.log(fs.existsSync('m/a'));",
+      "fs.renameSync('m/a', 'm/b'); console.log(fs.existsSync('m/a'), fs.existsSync('m/b'));",
+      "fs.symlinkSync('b', 'm/s'); console.log(fs.lstatSync('m/s').isSymbolicLink());",
+      "fs.linkSync('m/b', 'm/h'); console.log(fs.statSync('m/h').nlink);",
+      "fs.mkdirSync('m/d'); fs.writeFileSync('m/d/x', 'x'); fs.rmSync('m/d', { recursive: true }); console.log(fs.existsSync('m/d'), fs.existsSync('m/d/x'));",
+      "fs.writeFileSync('other', '1'); fs.renameSync('other', 'm/o'); console.log(fs.readFileSync('m/o', 'utf8'));",
+      "cp.execFileSync(process.execPath, ['-e', \"require('fs').writeFileSync('m/child', 'c')\"]);",
+      "console.log(fs.existsSync('m/child'), fs.readdirSync('m').sort().join(','));",
+      "fs.mkdir('n', () => fs.stat('n/q', (e) => { console.log(e.code); fs.open('n/q', 'wx', (e2, fd) => { fs.close(fd, () => fs.stat('n/q', (e3, st) => console.log(e3 ? e3.code : st.size))); }); }));",
+    )],
+    stdout: lines("false", "true", "false true", "true", "2", "false false", "1", "true b,child,h,o,s", "ENOENT", "0"),
+  },
   // mkdir -p: what it returns and its errors, through a symlink too.
   {
     name: "fs-mkdir-recursive",

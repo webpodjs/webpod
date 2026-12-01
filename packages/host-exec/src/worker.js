@@ -51,7 +51,7 @@ async function boot(m) {
       if (!r.ok) throw new Error("node-lib.json: HTTP " + r.status);
       return r.json();
     });
-  const [{ RingConsumer, RingProducer, waitReadable }, { P9Vfs, MountVfs }, { PipeWriter, PipeReader }, { route, vfsRouteFs, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH }] = await Promise.all(
+  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeWriter, PipeReader }, { route, vfsRouteFs, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH }] = await Promise.all(
     ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
   const errmap = new Map(NodeRef.uv.errmap); // [-errno, [name, message]]
@@ -148,14 +148,26 @@ async function boot(m) {
       }
     };
     const drain = () => { while (posted.length) take(nextReply(true)); settle(); };
-    const call = (msg) => { st.calls++; st.bytesOut += msg.length; send(msg); drain(); return nextReply(true); };
-    const post = (msg, onReply) => { st.posts++; st.bytesOut += msg.length; send(msg); postedN++; posted.push(onReply ?? (() => {})); };
+    const types = (st.types ??= {});
+    const call = (msg) => { st.calls++; st.bytesOut += msg.length; types[msg[4]] = (types[msg[4]] ?? 0) + 1; send(msg); drain(); return nextReply(true); };
+    const post = (msg, onReply) => { st.posts++; st.bytesOut += msg.length; types[msg[4]] = (types[msg[4]] ?? 0) + 1; send(msg); postedN++; posted.push(onReply ?? (() => {})); };
+    // The wait for more replies: one Atomics.waitAsync on the reply ring outstanding at a time, and a watchdog on the
+    // realm's own timer (node's would keep its loop alive and post loop turns; WebKit can lose a waitAsync wake-up).
+    let armed = null, watchdog = 0;
+    const wake = () => { if (!waiting) return; waiting = false; hostClearTimeout(watchdog); takeReplies(); };
     const takeReplies = () => {
       while (posted.length) { const r = rx.tryPop(); if (!r) break; take(r); }
       settle();
       if (!waiters.length || waiting) return;
       waiting = true;
-      waitReadable(rx, { watchdogMs: 20 }).then(() => { waiting = false; takeReplies(); });
+      if (!rx.prepareWait()) { Promise.resolve().then(wake); return; }
+      if (!armed) {
+        const [w, i, v] = rx.waitTarget(), res = Atomics.waitAsync(w, i, v);
+        if (!res.async) { Promise.resolve().then(wake); return; }
+        armed = res.value.then(() => { armed = null; });
+      }
+      armed.then(wake);
+      watchdog = hostSetTimeout(wake, 20);
     };
     const whenDrained = (cb) => {
       if (!posted.length) return cb();
