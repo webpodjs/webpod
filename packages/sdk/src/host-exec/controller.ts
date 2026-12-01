@@ -969,7 +969,10 @@ export class HostExecController implements HostExecSide {
     };
     // A host child that falls back: with nothing visible done yet it runs again in the guest
     // (its input written again; guestArgv: its own command line, before the route expanded it), else it ends with 70.
+    // One killed or timed out meanwhile has its result already. One that read an inherited stdin (stdio[0] "inherit")
+    // before it fell back is not told apart: its rerun does not get what it read.
     const fellBack = (x: { reason: string; rerun: boolean }) => {
+      if (done) return;
       this.#table.get(m.pid)?.kill("SIGKILL");
       if (!x.rerun) {
         const kind = m.stdio[2] === "pipe" ? 2 : m.stdio[2] === "inherit" ? -2 : 0;

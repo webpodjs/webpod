@@ -459,7 +459,7 @@ async function boot(m) {
     let chan = new HostMessageChannel();
     const sab = guest ? null : stdinOf(o), stdin = sab && o.stdio[0] === "pipe" ? new PipeWriter(sab) : null;
     const ipc = ipcFd >= 0 ? ipcChannel((m, t) => chan.port1.postMessage(m, t)) : null;
-    let exited = false, writes = Promise.resolve(), wroteStdin = false, endedStdin = false;
+    let exited = false, killed = null, writes = Promise.resolve(), wroteStdin = false, endedStdin = false;
     const finish = (code, signal) => {
       if (exited) return;
       exited = true;
@@ -483,9 +483,14 @@ async function boot(m) {
     // A host child that falls back: its Worker goes; with nothing visible done yet it runs again
     // from the start in the guest, under the same pid and stdio, unless it has an IPC channel (the guest's processes
     // have none to a host one) or this process already wrote its stdin; otherwise it ends with 70, as the SDK's do.
+    // One that ended meanwhile is done; one this process killed meanwhile ends with that signal, not again in the guest.
+    // A child that read an inherited stdin (stdio[0] "inherit": this process's) before it fell back is not told apart:
+    // its rerun does not get what it read.
     const fellBack = (x) => {
+      if (exited) return;
       hostPost({ type: "reap", pid });
       host.trace("child-fallback", pid + " " + x.reason + (x.rerun ? " (rerun)" : ""));
+      if (killed) return finish(null, killed);
       if (x.rerun && !ipc && !wroteStdin) {
         guest = true;
         chan.port1.close();
@@ -501,6 +506,7 @@ async function boot(m) {
     listen();
     hostPost({ type: "spawn", ...spec(o, r, pid), ...(ipc ? { ipc: ipcFd } : {}), stdin: sab, port: chan.port2 }, [chan.port2]);
     const kill = (sig) => {
+      killed ??= sigName(sig);
       if (guest) chan.port1.postMessage({ type: "kill", signal: sigName(sig) });
       else { hostPost({ type: "kill", pid, signal: sigName(sig) }); hostSetTimeout(() => finish(null, sigName(sig)), 0); }
     };
