@@ -440,8 +440,34 @@ async function prefetch(url) {
   }
 }
 
-/** An Rlerror reply with ENOENT. */
-const isEnoent = (reply) => reply instanceof Uint8Array && reply[4] === 7 && reply.length >= 11 && new DataView(reply.buffer, reply.byteOffset).getUint32(7, true) === 2;
+/** An Rlerror reply, and one with ENOENT. */
+const isError = (reply) => reply instanceof Uint8Array && reply[4] === 7;
+const isEnoent = (reply) => isError(reply) && reply.length >= 11 && new DataView(reply.buffer, reply.byteOffset).getUint32(7, true) === 2;
+
+/**
+ * A host batch's by-name request answered ENOENT because the guest had just begun to replay its path (its rename to
+ * <path>.~wp was queued ahead of the request, or answered and not yet seen): once that replay is done, it goes again,
+ * and so do the batch's requests after it that failed (on it, maybe); a failed request changed nothing, and a batch's
+ * requests are concurrent anyway. Only an ENOENT costs anything here.
+ */
+async function retryReplayed(view, batch, replies) {
+  const first = replies.findIndex((r, i) => isEnoent(r) && BY_NAME.has(batch[i][4]));
+  if (first < 0) return;
+  flushEvents();
+  if (!replays.busy) return;
+  let retried = false;
+  for (let i = first; i < batch.length; i++) {
+    if (!isError(replies[i])) continue;
+    if (isEnoent(replies[i]) && BY_NAME.has(batch[i][4])) {
+      const gate = clearOf((await view.p9Paths(batch[i])).paths, true);
+      if (gate) {
+        await gate;
+        retried = true;
+      }
+    }
+    if (retried) replies[i] = await view.p9Fast(batch[i]);
+  }
+}
 
 /** A host process's 9P session (see the top of this file). */
 function attachHost(m) {
@@ -459,10 +485,8 @@ function attachHost(m) {
   hosts.set(client, h);
   const spinUs = typeof m.spinUs === "number" && m.spinUs >= 0 ? m.spinUs : HOST_SPIN_US;
   pumps.push(pump(client, m.memory, m.fromEngine, m.toEngine, async (batch) => {
-    // The guest's requests answered so far count: a replay that has just started is pending.
-    flushEvents();
     let replies;
-    if (!replays.busy && !replays.expecting) replies = await Promise.all(batch.map((msg) => view.p9Fast(msg)));
+    if (!replays.busy) replies = await Promise.all(batch.map((msg) => view.p9Fast(msg)));
     else {
       // The guest replays page and host changes for its watchers (replays.js): a created file is
       // renamed away to <path>.~wp for a moment, where the host's lookups find it (P9Server), and a
@@ -470,26 +494,14 @@ function attachHost(m) {
       // being replayed by name, or looks up one whose delete is, waits for that replay (clearOf).
       replies = [];
       for (const msg of batch) {
-        const byName = BY_NAME.has(msg[4]);
-        const reach = replays.busy && byName ? await view.p9Paths(msg) : undefined;
+        const reach = replays.busy && BY_NAME.has(msg[4]) ? await view.p9Paths(msg) : undefined;
         const wait = reach && (!reach.read || reach.paths.some((p) => replays.pendingType(p) === "delete"));
         const gate = wait && clearOf(reach.paths, true);
         if (gate) await gate;
-        let reply = await view.p9Fast(msg);
-        // ENOENT while the guest started to replay the path (its rename to <path>.~wp was queued
-        // ahead of this request) is that replay, not the path's absence: once it is done, the
-        // request goes again (an ENOENT changed nothing).
-        if (byName && isEnoent(reply)) {
-          flushEvents();
-          const again = replays.busy && clearOf((reach ?? (await view.p9Paths(msg))).paths, true);
-          if (again) {
-            await again;
-            reply = await view.p9Fast(msg);
-          }
-        }
-        replies.push(reply);
+        replies.push(await view.p9Fast(msg));
       }
     }
+    await retryReplayed(view, batch, replies);
     flushEvents();
     return replies;
   }, { signal: abort.signal, spinUs }));

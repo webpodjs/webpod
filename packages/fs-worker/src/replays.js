@@ -166,11 +166,6 @@ export class Replays {
     return this.#pending.size > 0 || this.#waiters.length > 0;
   }
 
-  /** Host changes whose replay may start any moment (expected, not pending yet). */
-  get expecting() {
-    return this.#expected.size > 0;
-  }
-
   #blocks(paths, read) {
     for (const p of this.#pending.keys()) if (paths.some((q) => (read ? p === q : related(p, q)))) return true;
     return false;
