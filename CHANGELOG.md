@@ -137,10 +137,13 @@ every commit.
 
 - **Host processes: what runs in the guest's node instead** (`docs/host-exec.md`, "Known gaps"):
   node-fast's fallback table sends `next` (`AsyncLocalStorage` does not follow `await`), native
-  builds (`**/node-gyp/**`) and `oxlint` (no wasm build of its binding) to the guest; `vm`
-  contexts (jsdom, jest's environments), `AsyncLocalStorage` across `await` and ES module graphs
-  with an import cycle fall back to it too. Host processes and the guest's processes cannot connect
-  to each other's unix sockets.
+  builds (`**/node-gyp/**`), `oxlint` (no wasm build of its binding) and jest (`jest`,
+  `jest-worker`: its test files run in `vm` contexts) to the guest; `AsyncLocalStorage` across
+  `await` and ES module graphs with an import cycle fall back to it too. Host processes have no
+  `vm` contexts before 0.3.0, and a tool that catches the error does not fall back: vitest's
+  `jsdom` and `happy-dom` environments fail on the host, so list `vitest` in the project's
+  `.webpod/host-exec.json` to run such tests in the guest. Host processes and the guest's
+  processes cannot connect to each other's unix sockets.
 - **Host processes in Safari and Firefox: V8's stack trace API is emulated**:
   `Error.prepareStackTrace` gets CallSites and `Error.captureStackTrace` works there too (depd,
   callsites, source-map-support; pnpm), but the CallSites know no receiver (`getTypeName()` is

@@ -276,6 +276,12 @@ privileges: its OPFS and IndexedDB, same-origin requests with its cookies. So:
 The task that closes one updates this list when it is merged:
 
 - ES module graphs with an import cycle do not load on the host yet (they run in the guest).
+- `vm` contexts (`vm.createContext`, `runInNewContext`, `runInContext`) are not there before 0.3.0: the
+  call throws `ERR_WEBPOD_HOST_UNSUPPORTED`, and the process falls back to the guest only when nothing
+  catches it. Test runners catch it, so node-fast's table sends jest to the guest (`jest`, `jest-worker`;
+  jest runs every test file in a context), and vitest's `jsdom` and `happy-dom` environments fail on
+  the host: list `vitest` in `/workspace/.webpod/host-exec.json` for such a project. Its node
+  environment needs no context and runs on the host.
 - Firefox delivers no `SharedArrayBuffer` over a `MessagePort` between Workers: there one crosses
   between threads only in `workerData` and the messages sent before the thread starts.
 
