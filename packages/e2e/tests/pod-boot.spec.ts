@@ -24,8 +24,9 @@ test('full Pod.boot: image root, data disk persistence, agent in the pod root', 
   // The FS Worker's indirect capability reaches the engine's device spec (docs/design/blk-indirect.md).
   expect(first.blkIndirect).toEqual(['webpod-root:true', 'webpod-data:true']);
   // engine-worker.js's JIT settings reach the engine although the SDK prepared its runtime before
-  // the boot message: threshold 4000, at most 5000 modules in Firefox, 16 TBs per region.
-  expect(first.jit).toEqual({ threshold: 4000, jitMaxModules: browserName === 'firefox' ? 5000 : 15000, regionMax: 16 });
+  // the boot message: threshold 4000, at most 5000 modules in Firefox and 3000 in WebKit
+  //, 16 TBs per region.
+  expect(first.jit).toEqual({ threshold: 4000, jitMaxModules: browserName === 'firefox' ? 5000 : browserName === 'webkit' ? 3000 : 15000, regionMax: 16 });
   expect(first.osRelease).toContain('Alpine Linux');
   expect(first.df).toMatch(/^overlay\s/m);
   expect(first.wrote).toBe('survives reboot');
