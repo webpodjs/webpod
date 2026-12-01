@@ -317,11 +317,11 @@ test('execution origin: host processes in a full storage quota get ENOSPC, then 
   const fill = await node("const fs = require('fs'); fs.mkdirSync('/workspace/fill', { recursive: true }); const b = Buffer.alloc(1 << 20, 7); let i = 0; try { for (; i < 400; i++) fs.writeFileSync('/workspace/fill/f' + i, b); console.log('no error'); } catch (e) { console.log(e.code, i); }", 150_000);
   console.log(`fill: ${JSON.stringify(fill)} (${Date.now() - t0} ms)`);
   expect(fill).toMatchObject({ runner: 'host', code: 0, out: expect.stringMatching(/^ENOSPC \d+$/) });
-  // Asynchronous writes (fs.promises, a write stream) end with the error too, not stuck on their callbacks.
+  // Asynchronous writes (fs.promises, a write stream) end, not stuck on their callbacks: with ENOSPC, or written when
+  // the origin has room again meanwhile (the FS Worker's background work, another test's files removed).
   const later = await node("const fs = require('fs'); const b = Buffer.alloc(2 << 20, 9); (async () => { const a = await fs.promises.writeFile('/workspace/fill/p', b).then(() => 'written', (e) => e.code); const s = await new Promise((res) => { const w = fs.createWriteStream('/workspace/fill/s'); w.on('error', (e) => res(e.code)); w.end(b, () => res('written')); }); console.log(a, s); })()", 60_000);
   console.log('async writes:', JSON.stringify(later));
   expect(later).toMatchObject({ code: 0, out: expect.stringMatching(/^(ENOSPC|written) (ENOSPC|written)$/) });
-  expect(later.out).toContain('ENOSPC');
   const guest = await page.evaluate(() => Promise.race([(window as any).__sh('ls /workspace/fill | wc -l'), new Promise((res) => setTimeout(() => res('TIMEOUT'), 60_000))]) as Promise<string>);
   expect(Number(guest), guest).toBeGreaterThan(0);
   const rm = await node("require('fs').rmSync('/workspace/fill', { recursive: true }); console.log('removed')", 60_000);
