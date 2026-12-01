@@ -7,9 +7,9 @@
 // host -> worker: attach { memory, toEngine, fromEngine, mac, network?, caKey?, logLevel? }, inbound { port },
 //                 ca, relay-token { id, token | error }, peer { id, hostname, index, port }, peer-gone { id },
 //                 host-socket { id, port }, host-socket-close { id }, host-listen { req, id, port },
-//                 host-unlisten { id, port }, stats, stop
+//                 host-unlisten { id, port }, host-connect-guest { req, port | error }, stats, stop
 // worker -> host: ready, ca { pem }, relay-token-request { id }, peer-added { id }, stats { stats },
-//                 host-listen { req, port | error }, stopped, log, error
+//                 host-listen { req, port | error }, host-connect-guest { req, port }, stopped, log, error
 import init, { NetPod, set_logger } from "./pkg/webpod_net_wasm.js";
 import { RingConsumer, RingProducer, settleWaits, waitReadable } from "./abi/index.js";
 
@@ -38,6 +38,18 @@ const hostConns = new Map();
 const hostListeners = new Map();
 /** Local ids of accepted connections are this Worker's: negative, apart from the ids processes pick. */
 let nextAccepted = 0;
+
+/**
+ * The guest's localhost:port for a host process: the host asks the guest's agent (HostConnect), which connects there
+ * and offers the connection on a one-time port of the guest's address; resolves with that port.
+ */
+const guestConnects = new Map();
+let nextGuestConnect = 0;
+function guestLocalhost(port) {
+  const req = ++nextGuestConnect;
+  post({ type: "host-connect-guest", req, port });
+  return new Promise((resolve, reject) => guestConnects.set(req, { resolve, reject }));
+}
 
 /** A process listens on port (0: any free one): the port, or throws "EADDRINUSE". */
 function hostListen(id, port) {
@@ -77,6 +89,22 @@ function openHostSocket({ id, port }) {
         reply({ type: "lookup", id: m.id, address: pod.host_lookup(String(m.host)) });
         break;
       case "connect": {
+        const attach = (c) => {
+          hs.conns.set(m.id, c);
+          hostConns.set(c, [id, m.id]);
+          reply({ type: "connected", id: m.id });
+          wake?.();
+        };
+        // The pod's localhost: a host process listening there, else the guest's localhost through the agent.
+        if (m.address === "127.0.0.1" || m.address === "::1") {
+          if (hostListeners.has(m.port)) attach(pod.host_connect_local(m.port));
+          else
+            guestLocalhost(m.port).then(
+              (via) => (hostSockets.get(id) === hs && pod ? attach(pod.host_connect_guest(via)) : undefined),
+              (e) => reply({ type: "reset", id: m.id, reason: String(e?.message ?? e) }),
+            );
+          break;
+        }
         let c;
         try {
           c = pod.host_connect(String(m.address), m.port);
@@ -84,9 +112,7 @@ function openHostSocket({ id, port }) {
           reply({ type: "reset", id: m.id, reason: String(e?.message ?? e) });
           break;
         }
-        hs.conns.set(m.id, c);
-        hostConns.set(c, [id, m.id]);
-        reply({ type: "connected", id: m.id });
+        attach(c);
         break;
       }
       case "tls": {
@@ -344,6 +370,13 @@ self.onmessage = async ({ data: m }) => {
         }
         post({ type: "host-listen", req: m.req, ...reply });
         wake?.();
+        break;
+      }
+      case "host-connect-guest": {
+        const w = guestConnects.get(m.req);
+        guestConnects.delete(m.req);
+        if (typeof m.port === "number") w?.resolve(m.port);
+        else w?.reject(new Error(m.error ?? "connection refused"));
         break;
       }
       case "host-unlisten":

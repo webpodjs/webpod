@@ -268,6 +268,7 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
   const caRequests = new Map<number, { installed: Deferred<CaInstallResult>; settled: Deferred<string[]> }>();
   const opRequests = new Map<number, Deferred<void>>();
   const listenRequests = new Map<number, Deferred<{ req: number; port: number } | { errno: number }>>();
+  const connectRequests = new Map<number, Deferred<{ port: number } | { errno: number }>>();
   const watches = new Map<number, (events: FsEventMsg[]) => void>();
   let nextReq = 1;
   let nextWatch = 1;
@@ -299,6 +300,8 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
     opRequests.clear();
     for (const r of listenRequests.values()) r.reject(error);
     listenRequests.clear();
+    for (const r of connectRequests.values()) r.reject(error);
+    connectRequests.clear();
     for (const r of caRequests.values()) {
       r.installed.reject(error);
       r.settled.reject(error);
@@ -337,6 +340,12 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
       opRequests.delete(msg.req);
       if (msg.errno === 0) pending?.resolve();
       else pending?.reject(errnoError(msg.errno, msg.message || `errno ${msg.errno}`));
+      return;
+    }
+    if (msg.type === "hostConnected") {
+      const pending = connectRequests.get(msg.req);
+      connectRequests.delete(msg.req);
+      pending?.resolve(msg.errno === 0 ? { port: msg.port } : { errno: msg.errno });
       return;
     }
     if (msg.type === "hostListening") {
@@ -486,6 +495,16 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
         },
         unlisten(req: number) {
           void send({ type: "hostUnlisten", req }).catch(() => {});
+        },
+        connect(port: number) {
+          const req = nextReq++;
+          const pending = new Deferred<{ port: number } | { errno: number }>();
+          connectRequests.set(req, pending);
+          send({ type: "hostConnect", req, port }).catch((e) => {
+            connectRequests.delete(req);
+            pending.reject(e);
+          });
+          return pending.promise;
         },
       }
     : null;

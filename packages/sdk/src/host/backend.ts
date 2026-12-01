@@ -23,6 +23,7 @@ export interface EngineOptions {
     closeHostSocket?(id: string): void;
     hostListen?(id: string, port: number): Promise<number>;
     hostUnlisten?(id: string, port: number): void;
+    setHostConnector?(connect: ((port: number) => Promise<number>) | null): void;
   };
   /** Guest networking options, applied to `net` before it attaches (`Pod.boot({ network })`). */
   network?: NetworkOptions;
@@ -490,6 +491,14 @@ async function bootEngine(
   host.mark("agent hello");
   const ready = agent;
   const fs = fsAttachment;
+  // Host processes connecting to the guest's localhost go through the agent (HostConnect).
+  const connect = ready.hostListen?.connect;
+  if (connect)
+    options.net?.setHostConnector?.(async (port) => {
+      const r = await connect(port);
+      if ("errno" in r) throw new Error(r.errno === 111 ? "connection refused" : `errno ${r.errno}`);
+      return r.port;
+    });
   // The page going away (pagehide, or hidden: mobile browsers may end it without pagehide): the
   // guest's dirty pages to its disks, then the FS Worker's to storage. pagehide cannot wait, so the
   // FS Worker is asked at once too.

@@ -317,6 +317,30 @@ test("hostListen: the agent holds the port and forwards to the gateway (host-lis
   }
 });
 
+test("hostListen.connect: the agent connects to the guest's localhost and offers it on a one-time port", { skip }, async () => {
+  const net = await import("node:net");
+  const { pod, backend, child } = await bootAgentPod(undefined, { WEBPOD_GATEWAY: "127.0.0.1" });
+  const server = net.createServer((s) => s.on("data", (d) => s.end("echo " + d)));
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    const port = server.address().port;
+    const offer = await backend.hostListen.connect(port);
+    assert.ok(offer.port > 0, JSON.stringify(offer));
+    const c = net.connect(offer.port, "127.0.0.1");
+    c.write("hi");
+    const reply = await new Promise((resolve) => { let s = ""; c.on("data", (d) => (s += d)).on("end", () => resolve(s)); });
+    assert.equal(reply, "echo hi");
+    server.close();
+    await new Promise((r) => setTimeout(r, 50));
+    // Nothing there any more: refused.
+    assert.deepEqual(await backend.hostListen.connect(port), { errno: 111 });
+  } finally {
+    server.close();
+    await pod.dispose();
+    child.kill();
+  }
+});
+
 test("codec rejects malformed frames", () => {
   const d = new FrameDecoder();
   d.push(new Uint8Array([0, 0, 0, 0]));

@@ -153,6 +153,8 @@ export type NetWorkerAttachment = NetAttachment &
     /** Host socket `id` listens on `port` (0: any free one): the port, or rejects (EADDRINUSE). */
     hostListen(id: string, port: number): Promise<number>;
     hostUnlisten(id: string, port: number): void;
+    /** How host processes reach the guest's localhost (the agent's HostConnect): resolves with the port to dial. */
+    setHostConnector(connect: ((port: number) => Promise<number>) | null): void;
   };
 
 export interface NetWorkerOptions extends DeviceWorkerOptions {
@@ -206,8 +208,20 @@ export function netWorker(url: string, options: NetWorkerOptions = {}): NetWorke
   let caKey = options.caKey ?? null;
   let worker: DeviceWorker;
   let nextListen = 0;
+  let hostConnector: ((port: number) => Promise<number>) | null = null;
   const onMessage = (m: { type: string; [k: string]: unknown }) => {
     options.onMessage?.(m);
+    if (m.type === "host-connect-guest") {
+      // A host process connects to the guest's localhost: the agent's one-time port for it, or why not.
+      const req = m.req;
+      const answer = (fields: Record<string, unknown>) => worker.post({ type: "host-connect-guest", req, ...fields });
+      if (!hostConnector) return answer({ error: "connection refused" });
+      hostConnector(Number(m.port)).then(
+        (port) => answer({ port }),
+        (e) => answer({ error: String((e as Error)?.message ?? e) }),
+      );
+      return;
+    }
     if (m.type !== "relay-token-request") return;
     const id = m.id;
     const reply = (fields: Record<string, unknown>) => worker.post({ type: "relay-token", id, ...fields });
@@ -321,6 +335,9 @@ export function netWorker(url: string, options: NetWorkerOptions = {}): NetWorke
     },
     hostUnlisten(id, port) {
       worker.post({ type: "host-unlisten", id, port });
+    },
+    setHostConnector(connect) {
+      hostConnector = connect;
     },
     detach() {
       stopped = true;

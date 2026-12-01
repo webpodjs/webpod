@@ -46,6 +46,8 @@ export interface HostGuestPorts {
   /** Holds addr:port in the guest for a process of `uid` (port 0: the guest picks): the port, or a Linux errno. */
   listen(addr: string, port: number, uid: number): Promise<{ req: number; port: number } | { errno: number }>;
   unlisten(req: number): void;
+  /** A host process connects to the guest's localhost:port: the port of the agent's one-time offer, or an errno. */
+  connect?(port: number): Promise<{ port: number } | { errno: number }>;
 }
 
 /** `Pod.boot({ hostExec })`: run node on the host instead of the guest (experimental, off by default). */

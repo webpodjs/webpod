@@ -73,6 +73,7 @@ export type HostMsg =
   | { type: "mount"; req: number; source: string; target: string; fstype: string; options: string }
   | { type: "hostListen"; req: number; addr: string; port: number; uid: number }
   | { type: "hostUnlisten"; req: number }
+  | { type: "hostConnect"; req: number; port: number }
   | HostModeMsg;
 
 /** Host mode (agents with `host-exec`, docs/agent-protocol.md "Host mode"): host -> guest. */
@@ -132,6 +133,7 @@ export type GuestMsg =
   | { type: "caSettled"; req: number; warnings: string[] }
   | { type: "result"; req: number; errno: number; message: string }
   | { type: "hostListening"; req: number; errno: number; port: number }
+  | { type: "hostConnected"; req: number; errno: number; port: number }
   | GuestHostModeMsg;
 
 const encoder = new TextEncoder();
@@ -271,6 +273,9 @@ export function encodeHostMsg(msg: HostMsg): Uint8Array {
       break;
     case "hostUnlisten":
       w.u8(0x19).u32(msg.req);
+      break;
+    case "hostConnect":
+      w.u8(0x1a).u32(msg.req).u16(msg.port);
       break;
     case "hostExecInfo":
       w.u8(0x11).strs(msg.runners).strs(msg.mounts).strs(msg.excludes);
@@ -494,6 +499,8 @@ export function decodeGuestMsg(body: Uint8Array): GuestMsg {
       return r.finish({ type: "result", req: r.u32(), errno: r.i32(), message: r.str() });
     case 0x95:
       return r.finish({ type: "hostListening", req: r.u32(), errno: r.i32(), port: r.u16() });
+    case 0x96:
+      return r.finish({ type: "hostConnected", req: r.u32(), errno: r.i32(), port: r.u16() });
     case 0x8b: {
       const req = r.u32();
       const warnings = Array.from({ length: r.len() }, () => r.str());

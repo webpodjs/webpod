@@ -336,12 +336,16 @@ enum InboundSide {
 }
 
 /// A guest connection to the gateway on a port the host listens on (the agent's forwarder of the
-/// guest's localhost, docs/agent-protocol.md HostListen), spliced to a host connection.
+/// guest's localhost, docs/agent-protocol.md HostListen), or one the gateway opened for a host
+/// connection into the guest ([`NetStack::host_connect_guest`]), spliced to a host connection.
 struct Splice {
     tuple: Tuple,
     created: Instant,
-    /// Set once the guest's handshake completed and the host was told.
+    /// Set once the guest's handshake completed and the host was told (from the start when the
+    /// gateway dialed).
     conn: Option<HostConnId>,
+    /// The handshake completed.
+    established: bool,
     /// The guest's FIN was passed on.
     sent_end: bool,
     /// The process's FIN was passed on.
@@ -495,6 +499,8 @@ pub struct NetStack {
     /// Ports host processes listen on.
     host_listeners: std::collections::BTreeSet<u16>,
     splices: HashMap<SocketHandle, Splice>,
+    /// Host connections joined to each other (host_connect_local).
+    local_pairs: Vec<(HostConnId, HostConnId)>,
     /// Aborted inbound sockets waiting for their RST to be sent.
     orphans: Vec<SocketHandle>,
     /// Guest UDP flows relayed through the egress, and their stream ids.
@@ -567,6 +573,7 @@ impl NetStack {
             inbound_events: Vec::new(),
             host_listeners: Default::default(),
             splices: HashMap::new(),
+            local_pairs: Vec::new(),
             orphans: Vec::new(),
             udp_flows: HashMap::new(),
             udp_streams: HashMap::new(),
@@ -751,6 +758,7 @@ impl NetStack {
         self.service_udp();
         self.service_flows(egress);
         self.service_splices();
+        self.service_local_pairs();
         self.iface.poll(now, &mut self.device, &mut self.sockets);
         self.service_inbound();
         while let Some(frame) = self.device.tx.pop_front() {
@@ -1098,19 +1106,106 @@ impl NetStack {
         self.host_listeners.remove(&port);
     }
 
+    /// A host process connects to `port` of this pod's localhost where another host process listens
+    /// ([`Self::host_listen`]): the two connections are joined here, the listener gets a
+    /// [`HostEvent::Accept`]. Err (connection refused) when nothing listens there.
+    pub fn host_connect_local(&mut self, port: u16) -> Result<HostConnId, String> {
+        if !self.host_listeners.contains(&port) {
+            return Err(format!("connection refused: localhost:{port}"));
+        }
+        let a = HostConnId(self.next_id);
+        let b = HostConnId(self.next_id + 1);
+        self.next_id += 2;
+        self.host_pipes.insert(a, HostPipe::default());
+        self.host_pipes.insert(b, HostPipe::default());
+        self.host_events.push(HostEvent::Accept(b, port));
+        self.local_pairs.push((a, b));
+        Ok(a)
+    }
+
+    /// A host connection into the guest: the gateway connects to `port` on the guest's address (the
+    /// agent's one-time listener of HostConnect, which carries it on to the guest's localhost). A
+    /// refusal or timeout comes as [`HostEvent::Reset`].
+    pub fn host_connect_guest(&mut self, port: u16) -> HostConnId {
+        let conn = HostConnId(self.next_id);
+        self.next_id += 1;
+        self.host_pipes.insert(conn, HostPipe::default());
+        let mut socket = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; self.config.tcp_rx_buffer]),
+            tcp::SocketBuffer::new(vec![0; self.config.tcp_tx_buffer]),
+        );
+        socket.set_nagle_enabled(false);
+        let local_port = 49152 + (self.next_ephemeral % 16384);
+        self.next_ephemeral = self.next_ephemeral.wrapping_add(1);
+        let remote = IpEndpoint::new(IpAddress::Ipv4(self.config.guest_ip), port);
+        let local = IpEndpoint::new(IpAddress::Ipv4(self.config.gateway_ip), local_port);
+        if socket
+            .connect(self.iface.context(), remote, IpListenEndpoint::from(local))
+            .is_err()
+        {
+            refuse(&mut self.host_pipes, &mut self.host_events, conn);
+            return conn;
+        }
+        let handle = self.sockets.add(socket);
+        self.splices.insert(
+            handle,
+            Splice {
+                tuple: (remote, local),
+                created: self.now,
+                conn: Some(conn),
+                established: false,
+                sent_end: false,
+                closed: false,
+            },
+        );
+        conn
+    }
+
+    /// Host connections joined to each other (localhost of the pod): what one side sent is the other's
+    /// data, within its window; FIN and reset pass across.
+    fn service_local_pairs(&mut self) {
+        let pipes = &mut self.host_pipes;
+        let events = &mut self.host_events;
+        self.local_pairs.retain(|&(a, b)| {
+            let (Some(mut pa), Some(mut pb)) = (pipes.remove(&a), pipes.remove(&b)) else {
+                pipes.remove(&a);
+                pipes.remove(&b);
+                return false;
+            };
+            let keep = join_pipes((a, &mut pa), (b, &mut pb), events);
+            if keep {
+                pipes.insert(a, pa);
+                pipes.insert(b, pb);
+            }
+            keep
+        });
+    }
+
     /// Guest connections to the gateway on host-listened ports.
     fn service_splices(&mut self) {
         let mut gone = Vec::new();
         for (handle, s) in self.splices.iter_mut() {
             let socket = self.sockets.get_mut::<tcp::Socket>(*handle);
             match socket.state() {
-                tcp::State::Listen | tcp::State::SynReceived => {
+                tcp::State::Listen | tcp::State::SynReceived | tcp::State::SynSent => {
                     if self.now - s.created > HANDSHAKE_TIMEOUT {
-                        gone.push((*handle, false));
+                        socket.abort();
+                        if let Some(c) = s.conn.take() {
+                            refuse(&mut self.host_pipes, &mut self.host_events, c);
+                        }
+                        gone.push((*handle, true));
                     }
                     continue;
                 }
-                _ => {}
+                tcp::State::Closed if !s.established => {
+                    // The guest refused the gateway's connection.
+                    if let Some(c) = s.conn.take() {
+                        refuse(&mut self.host_pipes, &mut self.host_events, c);
+                    }
+                    gone.push((*handle, false));
+                    continue;
+                }
+                _ => s.established = true,
             }
             let conn = match s.conn {
                 Some(c) => c,
@@ -1803,6 +1898,7 @@ impl NetStack {
                     tuple: (guest, dst),
                     created: self.now,
                     conn: None,
+                    established: false,
                     sent_end: false,
                     closed: false,
                 },
@@ -2069,6 +2165,63 @@ fn service_flow<E: Egress>(
     }
 
     drive(flow, socket, ctx)
+}
+
+/// One turn of two joined host connections: what one sent goes to the other within its window, FIN
+/// and reset pass across. False when both are over (or one was reset).
+fn join_pipes(
+    (a, pa): (HostConnId, &mut HostPipe),
+    (b, pb): (HostConnId, &mut HostPipe),
+    events: &mut Vec<HostEvent>,
+) -> bool {
+    fn step(
+        x: &mut HostPipe,
+        to: HostConnId,
+        y: &mut HostPipe,
+        events: &mut Vec<HostEvent>,
+    ) -> bool {
+        if x.aborted {
+            if !y.aborted && !y.closed {
+                events.push(HostEvent::Reset(to, "connection reset".into()));
+            }
+            return false;
+        }
+        let mut io = HostIo {
+            id: to,
+            pipe: y,
+            events,
+        };
+        if !x.inbox.is_empty() && io.may_send() {
+            let (s1, s2) = x.inbox.as_slices();
+            let mut n = io.send(s1);
+            if n == s1.len() && !s2.is_empty() {
+                n += io.send(s2);
+            }
+            x.inbox.drain(..n);
+        }
+        if x.eof_in && x.inbox.is_empty() && !io.pipe.sent_end {
+            io.close();
+        }
+        true
+    }
+    if !step(pa, b, pb, events) || !step(pb, a, pa, events) {
+        return false;
+    }
+    let done = |p: &HostPipe| p.inbox.is_empty() && p.eof_in && (p.sent_end || p.closed);
+    !(done(pa) && done(pb))
+}
+
+/// A host connection that never got through: reset, and gone.
+fn refuse(
+    pipes: &mut HashMap<HostConnId, HostPipe>,
+    events: &mut Vec<HostEvent>,
+    conn: HostConnId,
+) {
+    if let Some(p) = pipes.remove(&conn) {
+        if !p.aborted && !p.closed {
+            events.push(HostEvent::Reset(conn, "connection refused".into()));
+        }
+    }
 }
 
 /// Drive a host connection. Returns true when it is finished and can be removed.
