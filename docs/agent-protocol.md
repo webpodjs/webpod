@@ -154,7 +154,8 @@ A host process (host mode, or any process the host runs in the page) that listen
 hold the same port in the guest, so both sides see one port space, and forward the guest's connections to it.
 
 - **HostListen** `{ req, addr, port, uid }`: the agent binds and listens on `addr:port` (an IP literal;
-  SO_REUSEADDR as node does; `::` takes IPv4 too unless the guest's `bindv6only` says otherwise; port 0: the
+  SO_REUSEADDR as node does; `::` takes IPv4 too unless the guest's `bindv6only` says otherwise, and on a guest
+  kernel without IPv6, the default one, `::` and `::1` are bound as `0.0.0.0` and `127.0.0.1`; port 0: the
   guest's kernel picks) and answers **HostListening** `{ req, errno, port }` with the port held. A port the
   guest's programs hold already is EADDRINUSE (98); then the host's listen fails the same way. Once held, a
   guest program binding it gets EADDRINUSE from the guest's kernel. `uid` is the host process's identity: a
