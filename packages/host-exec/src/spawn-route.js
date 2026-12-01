@@ -9,6 +9,8 @@
 //   wasm: has(name) for the wasm builds the page can run ("esbuild-wasip1@0.25.12")
 //   substitute: ({ pkg, version, bin }) -> { dir } | { reason }: an executable of substitutes.js's EXEC table, made
 //         available (fetched into the cache); its bin is then run as a host node script
+//   listed: (script) -> reason | null: a node script of the fallback tables ({ "guest": [pattern] }, listedIn) runs in
+//         the guest, as the shim does for the processes the guest starts (docs/agent-protocol.md "Host mode")
 import { execSubstitute } from "./substitutes.js";
 
 // 's platform-binary table: the x86-64 Linux executable -> the same version's wasm build. The version
@@ -64,22 +66,58 @@ function shebang(head) {
   if (base(parts[0]) === "env") { parts = parts.slice(1); if (parts[0] === "-S") parts = parts.slice(1).join(" ").split(/[ \t]+/); }
   return parts;
 }
+// The fallback tables' patterns (the shim's, crates/webpod-agent/src/shim.rs): one with a "/" is a glob on the script's
+// real path (* within a segment, ** across), one without names its package (node_modules/<name>, @scope/name) or file.
+export function listedIn(patterns, script) {
+  const m = /\/node_modules\/((?:@[^/]+\/)?[^/]+)/g;
+  let pkg = null;
+  for (let x; (x = m.exec(script)); ) pkg = x[1];
+  const file = base(script).replace(/\.[^.]*$/, "");
+  for (const p of patterns ?? []) {
+    if (typeof p !== "string") continue;
+    if (p.includes("/") ? globMatch(p, script) : p === pkg || p === file) return p;
+  }
+  return null;
+}
+function globMatch(p, s) {
+  if (!p.length) return !s.length;
+  if (p.startsWith("**")) { for (let k = 0; k <= s.length; k++) if (globMatch(p.slice(2), s.slice(k))) return true; return false; }
+  if (p[0] === "*") { for (let k = 0; k <= s.length && (k === 0 || s[k - 1] !== "/"); k++) if (globMatch(p.slice(1), s.slice(k))) return true; return false; }
+  return s[0] === p[0] && globMatch(p.slice(1), s.slice(1));
+}
+
+// The script node runs with argv (none for -e, -p, a REPL, stdin).
+function scriptOf(argv) {
+  for (let i = 1; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "-e" || a === "-p" || a === "--eval" || a === "--print" || a === "-" || a === "--") return null;
+    if (a === "-r" || a === "--require" || a === "--import" || a === "--loader" || a === "--experimental-loader") { i++; continue; }
+    if (!a.startsWith("-")) return a;
+  }
+  return null;
+}
+
 const isElf = (h) => h && h[0] === 0x7f && h[1] === 0x45 && h[2] === 0x4c && h[3] === 0x46;
 
-export function route({ file, args, env, cwd }, { fs, execPath, wasm, substitute }, depth = 0) {
+export function route({ file, args, env, cwd }, { fs, execPath, wasm, substitute, listed }, depth = 0) {
   const guest = (reason) => ({ kind: "guest", file, argv: args, reason });
   if (depth > 4) return guest("nested too deep");
   // The shell itself lives in the guest only: its name is enough.
   if (SHELLS.has(base(file)) && args.length === 3 && args[1] === "-c") {
     const words = simpleCommand(args[2]);
     if (!words) return guest("shell script");
-    const r = route({ file: words[0], args: words, env, cwd }, { fs, execPath, wasm, substitute }, depth + 1);
+    const r = route({ file: words[0], args: words, env, cwd }, { fs, execPath, wasm, substitute, listed }, depth + 1);
     return r.kind === "guest" ? guest(r.reason) : { ...r, via: "sh -c" };
   }
   const path = which(file, env, cwd, fs);
   if (!path) return guest("not found on the host");
   const real = fs.realpath(path) ?? path;
-  const node = (argv) => argv.slice(1).some((a) => GUEST_OPTIONS.test(a)) ? guest("node option") : { kind: "node", file: execPath, argv: [execPath, ...argv.slice(1)] };
+  const node = (argv) => {
+    if (argv.slice(1).some((a) => GUEST_OPTIONS.test(a))) return guest("node option");
+    const script = listed && scriptOf(argv);
+    const hit = script && listed(fs.realpath(abs(script, cwd)) ?? abs(script, cwd));
+    return hit ? guest(hit) : { kind: "node", file: execPath, argv: [execPath, ...argv.slice(1)] };
+  };
   if (real === execPath || path === execPath) return node(args);
   const head = fs.head(path, 256);
   const sb = shebang(head);
