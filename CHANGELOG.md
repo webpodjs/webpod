@@ -21,19 +21,19 @@ every commit.
 
 - **Host processes** (experimental;: meadow, cinder, flint, finch, amber, teal,
   fennel, cobalt, aspen, sparrow, otter, garnet): `Pod.boot({ hostExec: { node: true } })` runs
-  the `node`, `npm` and `npx` of `pod.spawn` and `pod.exec` in Workers of the page, on Node's own
-  library (v22.23.5, the image's node) and webpod's bindings (`@webpodjs/host-exec`): a
-  154-package `npm install` takes 4 to 8 s instead of 2 to 10 minutes. Host processes see
-  `/workspace` live through the FS Worker, connect through the net Worker (its routes, deny rules
-  and relay), listen in the guest's port space (previews, `pod.fetch` and the guest's `localhost`
-  reach them), and start node children, `fork()` children with IPC, `worker_threads` threads and
-  unix sockets as host processes too; esbuild, rollup, rolldown and lightningcss run as their wasm
-  builds, and any other program runs in the guest with its stdio, exit code and signals. A process
-  that meets something host mode cannot do runs again in the guest when nothing visible happened
-  yet, else exits with code 70 (`pod.hostExec`'s `fallback` event); `pod.hostExec` has its
-  `status` and an `enabled` switch. Release assets `webpodjs-host-exec-<version>.tgz` and
-  `webpod-npm-tree-<version>.bin` (`docs/host-exec.md`: options, differences from node, known
-  gaps, numbers).
+  the `node`, `npm` and `npx` of `pod.spawn` and `pod.exec` in Workers next to the pod (in its
+  execution origin by default), on Node's own library (v22.23.5, the image's node) and webpod's
+  bindings (`@webpodjs/host-exec`): a 154-package `npm install` takes 4 to 8 s instead of 2 to 10
+  minutes. Host processes see `/workspace` live through the FS Worker, connect through the net
+  Worker (its routes, deny rules and relay), listen in the guest's port space (previews,
+  `pod.fetch` and the guest's `localhost` reach them), and start node children, `fork()` children
+  with IPC, `worker_threads` threads and unix sockets as host processes too; esbuild, rollup,
+  rolldown and lightningcss run as their wasm builds, and any other program runs in the guest with
+  its stdio, exit code and signals. A process that meets something host mode cannot do runs again
+  in the guest when nothing visible happened yet, else exits with code 70 (`pod.hostExec`'s
+  `fallback` event); `pod.hostExec` has its `status` and an `enabled` switch. Release assets
+  `webpodjs-host-exec-<version>.tgz` and `webpod-npm-tree-<version>.bin` (`docs/host-exec.md`:
+  options, differences from node, known gaps, numbers).
 
 - **The `node-fast` image**: the `node` image with host mode.
   With `hostExec`, a `node` started in the guest (a terminal, an npm script, a `#!/usr/bin/env
@@ -93,11 +93,12 @@ every commit.
   takes 383 small files instead of 23 before `ENOSPC`. Other browsers are unchanged.
 
 - **Previews default to the SDK's own preview origins**: `pod.net.expose` (and
-  `<PodPreview>`, the vite plugin's `preview`) without `relay` show each preview on an origin of its own,
-  `https://{id}.webpodsandbox.top/v<version>/preview-relay.html` (`Pod.defaultPreviewRelay`, `DEFAULT_PREVIEW_RELAY`),
-  where the guest's pages reach neither the app nor other previews. Before, they ran on the app's
-  origin, as the app. `relay: false` (or `Pod.defaultPreviewRelay = false`, the plugin's `previewOrigin:
-  false`) keeps previews on the app's origin; unreleased builds (`VERSION` 0.0.0) default to it.
+  `<PodPreview>`, the vite plugin's `preview`) without `relay` show each preview on an origin of
+  its own, `https://{id}.webpodsandbox.top/v<version>/preview-relay.html`
+  (`Pod.defaultPreviewRelay`, `DEFAULT_PREVIEW_RELAY`), where the guest's pages reach neither the
+  app nor other previews. Before, they ran on the app's origin, as the app. `relay: false` (or
+  `Pod.defaultPreviewRelay = false`, the plugin's `previewOrigin: false`) keeps previews on the
+  app's origin; unreleased builds (`VERSION` 0.0.0) default to it.
 
 - **The engine needs no `'unsafe-eval'` in the CSP**: the engine Worker ran the
   emscripten file packager output (`webpod-guest-load.js`) with `new Function`, so sites and apps
@@ -113,6 +114,22 @@ every commit.
   after a restore reused the chunks of the restored snapshot that were not written since; when that
   snapshot had been deleted (its chunks freed), restoring the new one failed. Those chunks are
   read again now.
+
+### Known issues
+
+- **Host processes: what runs in the guest's node instead** (`docs/host-exec.md`, "Known gaps"):
+  node-fast's fallback table sends `next` (`AsyncLocalStorage` does not follow `await`), native
+  builds (`**/node-gyp/**`) and `oxlint` (no wasm build of its binding) to the guest; `vm`
+  contexts (jsdom, jest's environments), `AsyncLocalStorage` across `await` and ES module graphs
+  with an import cycle fall back to it too. Host processes and the guest's processes cannot connect
+  to each other's unix sockets.
+- **Host processes in Safari and Firefox: stack frames without call sites**:
+  JavaScriptCore and SpiderMonkey do not call `Error.prepareStackTrace`, so packages that read
+  call sites (depd, callsites, source-map-support) get incomplete ones; pnpm fails in fast mode on
+  Safari.
+- **Playwright's WebKit: a cross-site frame holds about 100 MB**: WebKit gives the execution
+  origin a tenth of the quota, so in Playwright's WebKit a large `npm ci` there ends with `ENOSPC`,
+  and a host process started after it may hang. Safari and iOS give the frame gigabytes.
 
 ## v0.1.4 (2026-12-01)
 
