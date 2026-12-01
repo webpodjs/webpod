@@ -167,10 +167,17 @@ Worker <-> controller (unix sockets between the pod's host processes, `src/unix-
   on the Worker's own channel by `{ type: "unix-connected", id, cid, port }` or `{ type: "unix-connected", id, error:
   "ECONNREFUSED" }` (no host process listens: a socket made in the guest cannot be reached). The listener gets
   `{ type: "unix-accept", req, cid, port }`: the two ports are one MessageChannel, the connection's bytes go from one
-  Worker to the other: `{ type: "data", data }`, `{ type: "end" }` (FIN; the other way stays open) and
-  `{ type: "reset" }`. A process sends `end` on its connections as it exits; `{ type: "unix-close", cid }` tells the
-  controller it closed one.
-- `{ type: "unix-gone", cid }`: the process at the other end is gone (killed: no `end` came); EOF after what it sent.
+  Worker to the other: `{ type: "data", data }`, acknowledged with `{ type: "ack", bytes }` once the reader's handle
+  took them (a paused reader takes none: at most 256 KiB are unacknowledged, later writes wait, in `writeQueueSize`,
+  and complete asynchronously; `{ type: "held", on }` says when a writer has bytes waiting), `{ type: "end" }` (FIN;
+  the other way stays open) and `{ type: "reset" }` (close(2) with unread data). A process closes its connections as
+  it exits; `{ type: "unix-close", cid }` tells the controller it closed one.
+- `{ type: "unix-gone", cid }`: the process at the other end is gone (killed: nothing came from it). As the kernel
+  closes its socket: ECONNRESET when it had not taken what was sent to it or had bytes waiting to send, else EOF after
+  what it sent.
+
+A process blocked in a synchronous call (execSync, spawnSync) takes no connection meanwhile: a child that connects to
+its parent's socket waits for the parent, as with node.
 
 Reserved for later steps: `fallback` (`{ type: "fallback", reason, rerun }`, design §11.3), `net-connect`,
 `wasm-module`.

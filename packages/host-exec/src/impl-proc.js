@@ -13,6 +13,16 @@ Object.assign(impls, {
     const StreamBase = ctx.TCPStreamBase;
     const later = (f) => ctx.loop.later(f);
     const UV_EOF = -4095, UV_ENOTSUP = -95, UV_EINVAL = -22;
+    let ownerSymbol;
+    // Why a connection was refused, in its error's message (net's afterConnect made it; it is emitted later).
+    const noteError = (handle, note) => {
+      ownerSymbol ??= ctx.requireBuiltin("internal/async_hooks").symbols.owner_symbol;
+      const ex = handle[ownerSymbol]?.errored;
+      if (!ex || typeof ex !== "object" || ex.code !== "ECONNREFUSED" || typeof ex.message !== "string") return;
+      const first = ex.message;
+      ex.message += note;
+      if (typeof ex.stack === "string") ex.stack = ex.stack.replace(first, ex.message);
+    };
     // A unix socket's events (src/unix-socket.js), into the handle's reads.
     const events = (p) => ({
       ondata: (bytes) => ctx.loop.callback(() => p.deliver(bytes)),
@@ -40,7 +50,21 @@ Object.assign(impls, {
         if (this.sock) return this.closed || this.sock.closed;
         return this.closed || (this.stdio ? !!ctx.host.outClosed?.[this.fdNo] : !this.child || this.fdNo !== 0);
       }
-      sink(bytes) { if (this.sock) this.sock.write(bytes); else if (this.stdio) ctx.host.write(this.fdNo, bytes); else this.child.write(0, bytes); }
+      sink(bytes, req) {
+        if (this.sock) return this.sockWrite(bytes, req);
+        if (this.stdio) ctx.host.write(this.fdNo, bytes); else this.child.write(0, bytes);
+      }
+      // A unix socket's write: done at once, or held for the window (an async write, in writeQueueSize meanwhile).
+      sockWrite(bytes, req) {
+        const waits = this.sock.write(bytes, (status) => {
+          this.pending--; this.live();
+          this.writeQueueSize = this.sock.waiting;
+          ctx.loop.callback(() => req?.oncomplete?.(status));
+        });
+        if (waits) { this.pending++; this.live(); }
+        this.writeQueueSize = this.sock.waiting;
+        return waits;
+      }
       readStart() { this.reading = true; this.live(); this.sock?.resume(); if (this.queue.length) later(() => this.flush()); return 0; }
       readStop() { this.reading = false; this.live(); this.sock?.pause(); return 0; }
       shutdown(req) {
@@ -89,14 +113,17 @@ Object.assign(impls, {
       connect(req, name) {
         if (!ctx.host.unix) return UV_ENOTSUP;
         this.pending++; this.live();
-        ctx.host.unix.connect(name, (status, attach) => {
+        ctx.host.unix.connect(name, (status, attach, note) => {
           this.pending--;
           if (status === 0) {
             const s = attach(events(this));
             if (this.closed) s.close(); else this.sock = s;
           }
           this.live();
-          ctx.loop.callback(() => req.oncomplete(status, this, req, true, true));
+          ctx.loop.callback(() => {
+            req.oncomplete(status, this, req, true, true);
+            if (note) noteError(this, note);
+          });
         });
         return 0;
       }
