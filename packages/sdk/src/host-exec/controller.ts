@@ -1029,7 +1029,6 @@ const pow2 = (n: number) => 2 ** Math.ceil(Math.log2(n));
 
 const SOURCES = new Map<string, Promise<SharedArrayBuffer>>();
 
-/** One copy of a resource that every process reads. */
 /**
  * node-lib.json in the form the Workers read without parsing it whole (each keeps only the modules it compiles):
  * "WPNL", a u32 count, a u32 offset and length for each module's id and then its source (UTF-8), then the bytes.
@@ -1053,6 +1052,7 @@ export function indexSources(json: SharedArrayBuffer): SharedArrayBuffer {
   return sab;
 }
 
+/** One copy of a resource that every process reads. */
 async function fetchShared(url: string, what: string): Promise<SharedArrayBuffer> {
   const r = await fetch(url);
   if (!r.ok) throw new WebPodError("ENGINE_UNAVAILABLE", `host-exec ${what} ${url}: HTTP ${r.status}`);
