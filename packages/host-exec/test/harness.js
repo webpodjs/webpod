@@ -182,14 +182,24 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
   const spawn = (m, port) => (m.runner === "node" ? startNode(m, port, null) : guest(m, port));
   // spawnSync: this side collects the child's output, then writes the result into the parent's ctl and wakes it.
   const spawnSync = (m, ctl) => {
-    const ch = new MessageChannel(), segs = [], chunks = [];
+    let ch = new MessageChannel();
+    const segs = [], chunks = [];
     let stdin = m.stdin;
     if (m.runner === "node" && !stdin) {
       stdin = PipeWriter.create(Math.max(16, m.input?.length ?? 0));
       const pw = new PipeWriter(stdin);
       (m.input ? pw.write(m.input) : Promise.resolve()).then(() => pw.close());
     }
-    ch.port1.onmessage = ({ data: x }) => {
+    // A host child that falls back: again in the guest when it may (rerun), else exit 70 (as the SDK's controller).
+    const onReport = ({ data: x }) => {
+      if (x.type === "fallback") {
+        stop(kids.get(m.pid));
+        kids.delete(m.pid);
+        if (x.rerun) { ch.port1.close(); ch = new MessageChannel(); ch.port1.onmessage = onReport; return guest({ ...m, runner: "guest", argv: m.guestArgv ?? m.argv }, ch.port2); }
+        const msg = te.encode("webpod: " + x.reason + "; this program needs regular node (WEBPOD_NODE=guest)\n");
+        if (m.stdio[2] === "pipe" || m.stdio[2] === "inherit") { segs.push([m.stdio[2] === "pipe" ? 2 : -2, msg.length]); chunks.push(msg); }
+        return onReport({ data: { type: "exit", code: 70, signal: null } });
+      }
       if (x.type === "out") {
         const k = m.stdio[x.fd] === "pipe" ? x.fd : m.stdio[x.fd] === "inherit" ? -x.fd : 0;
         if (k) { segs.push([k, x.data.length]); chunks.push(x.data); }
@@ -208,6 +218,7 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
         Atomics.notify(flag, 0);
       }
     };
+    ch.port1.onmessage = onReport;
     if (m.runner === "node") startNode({ ...m, stdin }, ch.port2, null); else guest(m, ch.port2);
   };
 

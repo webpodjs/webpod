@@ -159,7 +159,8 @@ export type WorkerToPage =
   /** Runtime fallback: `rerun` when nothing visible happened yet. */
   | { type: "fallback"; reason: string; rerun: boolean }
   | ({ type: "spawn"; port: MessagePort } & ChildSpec)
-  | ({ type: "spawnSync"; input?: Uint8Array | null; timeout?: number; maxBuffer?: number; killSignal?: string } & ChildSpec)
+  /** guestArgv: the child's own command line (argv before the route expanded a shebang), for a rerun in the guest. */
+  | ({ type: "spawnSync"; input?: Uint8Array | null; timeout?: number; maxBuffer?: number; killSignal?: string; guestArgv?: string[] } & ChildSpec)
   | { type: "reap"; pid: number }
   | { type: "kill"; pid: number; signal?: string }
   | { type: "error"; message: string }

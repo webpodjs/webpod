@@ -942,7 +942,8 @@ export class HostExecController implements HostExecSide {
 
   /** A blocking child: this table owns it and writes the result into the parent's control SAB. */
   #spawnSync(m: Extract<WorkerToPage, { type: "spawnSync" }>, parent: HostWorker): void {
-    const ch = new MessageChannel();
+    let ch = new MessageChannel();
+    let runner = m.runner;
     const max = m.maxBuffer ?? 1024 * 1024;
     const segs: [number, Uint8Array][] = [];
     const size = [0, 0, 0];
@@ -957,17 +958,35 @@ export class HostExecController implements HostExecSide {
       writeSync(parent.ctl, { pid: m.pid, status: signal ? null : code, signal, ...(error !== undefined ? { error } : {}), segs: [] }, segs);
       // A node child that exited goes with its Worker and its process slot: no parent reaps it as one does an async
       // child.
-      if (m.runner !== "guest") this.#table.get(m.pid)?.kill("SIGKILL");
+      if (runner !== "guest") this.#table.get(m.pid)?.kill("SIGKILL");
     };
     const kill = (signal: string) => {
-      if (m.runner === "guest") return ch.port1.postMessage({ type: "kill", signal });
+      if (runner === "guest") return ch.port1.postMessage({ type: "kill", signal });
       const e = this.#table.get(m.pid);
       if (e) e.kill(signalName(signal));
       else this.#gone.add(m.pid);
       finish(null, signal);
     };
-    ch.port1.onmessage = ({ data }) => {
-      const x = data as ProcessReport;
+    // A host child that falls back: with nothing visible done yet it runs again in the guest
+    // (its input written again; guestArgv: its own command line, before the route expanded it), else it ends with 70.
+    const fellBack = (x: { reason: string; rerun: boolean }) => {
+      this.#table.get(m.pid)?.kill("SIGKILL");
+      if (!x.rerun) {
+        const kind = m.stdio[2] === "pipe" ? 2 : m.stdio[2] === "inherit" ? -2 : 0;
+        if (kind) segs.push([kind, te.encode(`webpod: ${x.reason}; this program needs regular node (WEBPOD_NODE=guest)\n`)]);
+        return finish(EXIT_FALLBACK, null);
+      }
+      runner = "guest";
+      ch.port1.close();
+      ch = new MessageChannel();
+      ch.port1.onmessage = onReport;
+      if (m.input) ch.port1.postMessage({ type: "stdin", data: m.input });
+      ch.port1.postMessage({ type: "stdin-end" });
+      this.#guestChild({ ...m, runner: "guest", argv: m.guestArgv ?? m.argv, reason: x.reason }, ch.port2);
+    };
+    const onReport = ({ data }: MessageEvent) => {
+      const x = data as ProcessReport | { type: "fallback"; reason: string; rerun: boolean };
+      if (x.type === "fallback") return fellBack(x);
       if (x.type === "out") {
         const kind = m.stdio[x.fd];
         if (kind === "inherit") segs.push([-x.fd, x.data]);
@@ -981,6 +1000,7 @@ export class HostExecController implements HostExecSide {
         }
       } else if (x.type === "exit") finish(x.code ?? null, x.signal ?? null);
     };
+    ch.port1.onmessage = onReport;
     let stdin = m.stdin ?? null;
     if (m.runner === "guest") {
       if (m.input) ch.port1.postMessage({ type: "stdin", data: m.input });
