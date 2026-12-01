@@ -268,7 +268,7 @@ privileges: its OPFS and IndexedDB, same-origin requests with its cookies. So:
 | ES modules | a graph with a cycle (which the browser's module loader cannot link) is linked and run by host mode's own loader, the one `require()` of an ES module uses: the same order and live bindings, a top-level await waited for as node does; one with a top-level `for await` falls back to the guest. `require()` of an ES module as node 22's (top-level await: `ERR_REQUIRE_ASYNC_MODULE`) |
 | Timing | `process.nextTick` and Promise ordering is close to node's, not exact; `AsyncLocalStorage` does not follow `await` |
 | Stacks | V8's API on every engine: `Error.prepareStackTrace` gets CallSites, `Error.captureStackTrace(obj, fn)`, `Error.stackTraceLimit` (10); on JavaScriptCore (Safari) and SpiderMonkey (Firefox) the CallSites come from the engine's stack, so they know no receiver (`getTypeName()` is null, a method prints as `fn (file:line:col)`); on JavaScriptCore, frames of code under `node_modules` and of node's lib have no file or line, and an error the engine throws itself (`null.x`) keeps JSC's `Error.stack` (printed in V8's shape when uncaught) |
-| Native addons | rollup and lightningcss as their wasm packages, esbuild's binary as esbuild-wasm, and any napi-rs platform package (`<name>-linux-x64-gnu`,...) as `<name>-wasm32-wasi` of the same version: from node_modules when npm installed it, else fetched from the npm registry with its dependencies into `/workspace/.webpod/cache/npm-wasm`; others (node-gyp builds, napi-rs packages without a wasm build) fall back |
+| Native addons | rollup and lightningcss as their wasm packages, esbuild's binary as esbuild-wasm, and any napi-rs platform package (`<name>-linux-x64-gnu`,...) as `<name>-wasm32-wasi` of the same version: from node_modules when npm installed it, else fetched from the npm registry with its dependencies into `/workspace/.webpod/cache/npm-wasm`; others (node-gyp builds, napi-rs packages without a wasm build) fall back. A napi-rs substitute's wasm threads are Web Workers, or `worker_threads` threads for `@tailwindcss/oxide`, whose synchronous calls wait for threads that read files (`WEBPOD_NAPI_THREADS=web` or `node`: the one or the other for every addon) |
 | Synchronous calls | a process in `execSync` / `spawnSync` serves no connection meanwhile (as node) |
 
 ## Known gaps
@@ -277,6 +277,11 @@ The task that closes one updates this list when it is merged:
 
 - Firefox delivers no `SharedArrayBuffer` over a `MessagePort` between Workers: there one crosses
   between threads only in `workerData` and the messages sent before the thread starts.
+- WebKit: a process with several napi-rs substitutes can stop in a garbage collection that waits for their idle
+  threads (JavaScriptCore's deadlock of `src/pipe.js`'s `waitGC`: these threads wait in wasm's
+  `memory.atomic.wait32` and in emnapi's `Atomics.wait`, not in waits that let a collection end). Five in one
+  process (oxc-parser, oxc-resolver, oxc-transform, unrs-resolver and astro's compiler: the `napi-misc` fixture) stop
+  every time; vite 8 with tailwind 4, and rsbuild, did not (6 of 6 runs each).
 
 ## Diagnostics
 
@@ -285,7 +290,8 @@ makes the process post traces, which the SDK logs as warnings (`host-exec [pid] 
 last file system operations, event loop, mounts, sockets and children), each blocking wait past 5 s (a 9P reply,
 `spawnSync`, the controller, stdin), and each wasm compilation and instantiation before and after. In its Worker,
 `self.__webpodDiag()` returns that state while the event loop is free. runs vite
-dev with it in a loop and asks every Worker when one gets stuck.
+dev with it in a loop and asks every Worker when one gets stuck. `WEBPOD_NAPI_DEBUG=1` prints the messages between a
+napi-rs substitute and its Web Worker threads.
 
 ## Performance
 
