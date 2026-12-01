@@ -8,6 +8,14 @@ every commit.
 
 ### Changed
 
+- **node in the node image runs V8 with fewer tiers**: `node` is a wrapper
+  that starts it with `--no-maglev --no-sparkplug --invocation-count-for-turbofan=30000
+  --invocation-count-for-osr=8000`, so that the guest's JIT translates far less code. With this
+  release's JIT threshold: `npm install` of vite + react 0.80x the time
+  (543/577 → 433/460 s), vite HMR 6.4–6.6 → 1.7 s, CPU-bound code unchanged, `node -e 1` 0.1–0.3 s
+  slower; every case of the front-end compatibility suite gives the same results with and without
+  it. `WEBPOD_NODE_FLAGS` replaces the flags, set and empty turns them off
+  (`images/README.md`).
 - **`/workspace` is faster for the guest**: the FS Worker creates new
   files' OPFS objects in the background (their bytes held in memory meanwhile, up to 64 MiB, 32
   MiB on phones and tablets), keeps files up to 16 KiB inline in its metadata (was 4 KiB) and
