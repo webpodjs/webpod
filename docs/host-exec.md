@@ -282,6 +282,10 @@ The task that closes one updates this list when it is merged:
   jest runs every test file in a context), and vitest's `jsdom` environment fails on the host: use
   its `happy-dom` environment, or list `vitest` in `/workspace/.webpod/host-exec.json` for such a
   project. Its node and `happy-dom` environments need no context and run on the host.
+- sass-embedded's compiler, a native program (Dart Sass on the Dart VM), runs in the guest: its
+  asynchronous API (`compileAsync`, `compileStringAsync`: vite, sass-loader) works, more slowly
+  than `sass`, and its synchronous API (`compile`, `compileString`) hangs. `sass` has the same API
+  and runs on the host.
 - Firefox delivers no `SharedArrayBuffer` over a `MessagePort` between Workers: there one crosses
   between threads only in `workerData` and the messages sent before the thread starts.
 
