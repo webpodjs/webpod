@@ -57,7 +57,9 @@ Object.assign(impls, {
         let result, error;
         try { if (fins[i].e) throw fins[i].e; result = it.then(fins[i].fin()); } catch (e) { error = uvErr(e, it.syscall, it.path, it.dest); }
         ctx.loop.refs--;
-        if (it.req === kUsePromises) { if (error) it.reject(error); else it.resolve(result); }
+        // A settled promise is a callback too: the loop must look again once its reactions ran (they may have been
+        // the last work; without this the process stays alive with nothing to wait for, as prettier with two files).
+        if (it.req === kUsePromises) ctx.loop.callback(() => (error ? it.reject(error) : it.resolve(result)));
         else ctx.loop.callback(() => (error ? it.req.oncomplete(error) : it.req.oncomplete(null, result)));
       });
     };
@@ -102,6 +104,7 @@ Object.assign(impls, {
         return first ?? p;
       }
     };
+    ctx.fsCore = { abs, call, encName };
     return {
       FSReqCallback, FileHandle,
       statValues: b.statValues, bigintStatValues: b.bigintStatValues,
@@ -169,6 +172,27 @@ Object.assign(impls, {
       getFormatOfExtensionlessFile: (path) => { try { const fd = vfs.open(abs(path), 0, 0); const h = new Uint8Array(4); vfs.read(fd, h, 0, 4, 0); vfs.close(fd); return h[0] === 0 && h[1] === 0x61 && h[2] === 0x73 && h[3] === 0x6d ? 1 : 0; } catch { return 0; } },
       cpSyncCheckPaths: undefined,
     };
+  },
+  // fs.opendir / Dir (lib/internal/fs/dir.js loads 'fs' first). A handle lists the directory when opened, as one
+  // uv_fs_scandir; read() hands out bufferSize entries at a time as [name, type, name, type, ...], null at the end.
+  fs_dir: (ctx) => {
+    const fs = () => ctx.fsCore;
+    class DirHandle {
+      constructor(entries) { this.entries = entries; this.pos = 0; }
+      read(encoding, bufferSize, req) {
+        return fs().call(req, "scandir", undefined, undefined, () => {
+          if (!this.entries) throw Object.assign(new Error("EBADF"), { code: "EBADF", errno: -9 });
+          if (this.pos >= this.entries.length) return null;
+          const out = [];
+          for (const [name, type] of this.entries.slice(this.pos, this.pos + Math.max(1, bufferSize))) out.push(fs().encName(name, encoding), DT[type] ?? 0);
+          this.pos += out.length / 2;
+          return out;
+        });
+      }
+      close(req) { return fs().call(req, "closedir", undefined, undefined, () => { this.entries = null; }); }
+    }
+    const open = (path, req) => fs().call(req, "opendir", path, undefined, () => new DirHandle(ctx.host.vfs.readdir(fs().abs(path))));
+    return { DirHandle, opendir: (path, encoding, req) => open(path, req), opendirSync: (path) => open(path, undefined) };
   },
   modules: (ctx) => {
     const vfs = ctx.host.vfs;

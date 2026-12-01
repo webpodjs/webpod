@@ -72,7 +72,7 @@ The 9P server of these tests is in memory: their timings are not those of the FS
 
 `test/cases.js`: `node -e` / `-p`, stdin, scripts, exit codes (exit, exitCode, uncaught exceptions and
 rejections, handlers), CommonJS, ES modules (TLA, `import()` from CommonJS, `"type": "module"`, exports maps),
-fs over 9P (sync, callbacks, promises, streams, symlinks, binary data), process, timers and their order, child
+fs over 9P (sync, callbacks, promises, streams, symlinks, binary data, opendir), process, timers and their order, child
 processes (spawnSync with input, spawn, a child seeing the parent's writes), zlib and crypto. CI runs them in
 Chromium and WebKit (`.github/workflows/e2e.yml`, job `host-exec`).
 
