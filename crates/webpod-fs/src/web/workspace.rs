@@ -285,8 +285,11 @@ impl Background {
                     let h = h.expect("created");
                     if !c.removed {
                         // A new object starts empty, even over an orphan left with this name
-                        // (a removal that failed, see remove).
-                        h.truncate_with_f64(0.0).map_err(js_err)?;
+                        // (a removal that failed, see remove). A truncate costs about 0.25 ms
+                        // in Chromium: only when there is something to cut.
+                        if h.get_size().map_err(js_err)? > 0.0 {
+                            h.truncate_with_f64(0.0).map_err(js_err)?;
+                        }
                         write_at(&h, 0, &c.data)?;
                     }
                     Ok(h)
