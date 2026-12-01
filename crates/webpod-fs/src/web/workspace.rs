@@ -8,7 +8,7 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{FileSystemDirectoryHandle, FileSystemReadWriteOptions, FileSystemSyncAccessHandle};
 
 use super::chunk_cache::{file, subdir};
-use super::js::{await_promise, js_err, sleep_ms, storage};
+use super::js::{await_promise, js_err, no_space_if_full, sleep_ms, storage};
 use super::{VolumeLock, probe_opfs_sync};
 use crate::error::{Error, Result};
 use crate::workspace::{
@@ -126,6 +126,10 @@ struct Background {
     closer: bool,
     /// The store was dropped: creations still running close their handle.
     dropped: bool,
+    /// A creation failed for want of space and none succeeded since: creates are tried at once
+    /// (their ENOSPC goes to the create; one that succeeds ends it) and failed objects take no
+    /// more bytes.
+    full: bool,
     failures: Failures,
     /// `Date.now()` when the store was made.
     started_ms: f64,
@@ -150,6 +154,9 @@ pub struct Failures {
     /// closing, creations running) and the milliseconds since the store was made.
     pub open_last_handles: u32,
     pub open_last_at_ms: f64,
+    /// Writes to objects that failed, and the last one's error.
+    pub write: u32,
+    pub write_last: String,
 }
 
 /// The DOMException name of an OPFS error (`js_err` formats it as "<name>: <message>").
@@ -177,6 +184,7 @@ impl Default for Background {
             closing: VecDeque::new(),
             closer: false,
             dropped: false,
+            full: false,
             failures: Failures::default(),
             started_ms: js_sys::Date::now(),
         }
@@ -195,6 +203,8 @@ pub struct ContentStats {
     /// Handles of created objects not in the LRU yet, and evicted handles not closed yet.
     pub created: usize,
     pub closing: usize,
+    /// A creation failed for want of space and none succeeded since.
+    pub full: bool,
     pub failures: Failures,
 }
 
@@ -243,7 +253,9 @@ async fn open_retrying(
                     f.open_last_handles = handles as u32;
                     f.open_last_at_ms = js_sys::Date::now() - b.started_ms;
                 }
-                // A full origin stays full: no point in waiting (ENOSPC).
+                // A full origin stays full: no point in waiting (ENOSPC). WebKit refuses
+                // createSyncAccessHandle there with InvalidStateError: the estimate tells.
+                let e = no_space_if_full(e).await;
                 match waits.next() {
                     Some(&ms) if !matches!(e, Error::NoSpace(_)) => sleep_ms(ms).await,
                     _ => return Err(e),
@@ -273,28 +285,48 @@ impl Background {
             };
             let (bg, dir2) = (this.clone(), dir.clone());
             spawn_local(async move {
-                let res = open_retrying(&dir2, &ino.to_string(), true, &bg, CREATE_RETRIES).await;
+                let res =
+                    match open_retrying(&dir2, &ino.to_string(), true, &bg, CREATE_RETRIES).await {
+                        Ok(h) => {
+                            let h = h.expect("created");
+                            // A new object starts empty, even over an orphan left with this name (a
+                            // removal that failed, see remove).
+                            let written = match bg.borrow().creating.get(&ino) {
+                                Some(c) if !c.removed => h
+                                    .truncate_with_f64(0.0)
+                                    .map_err(js_err)
+                                    .and_then(|_| write_at(&h, 0, &c.data)),
+                                _ => Ok(()),
+                            };
+                            match written {
+                                Ok(()) => Ok(h),
+                                Err(e) => {
+                                    h.close();
+                                    let e = no_space_if_full(e).await;
+                                    let f = &mut bg.borrow_mut().failures;
+                                    f.write += 1;
+                                    f.write_last = error_name(&e);
+                                    Err(e)
+                                }
+                            }
+                        }
+                        Err(e) => Err(e),
+                    };
                 let mut b = bg.borrow_mut();
                 b.running -= 1;
                 let Some(mut c) = b.creating.remove(&ino) else {
+                    if let Ok(h) = res {
+                        h.close();
+                    }
                     drop(b);
                     Self::pump(&bg, &dir2);
                     return;
                 };
-                let res = res.and_then(|h| {
-                    let h = h.expect("created");
-                    if !c.removed {
-                        // A new object starts empty, even over an orphan left with this name
-                        // (a removal that failed, see remove).
-                        h.truncate_with_f64(0.0).map_err(js_err)?;
-                        write_at(&h, 0, &c.data)?;
-                    }
-                    Ok(h)
-                });
                 let waiters = std::mem::take(&mut c.waiters);
                 match res {
                     Ok(h) if c.removed => {
                         h.close();
+                        b.full = false;
                         b.buffered -= c.data.len();
                         let d = dir2.clone();
                         let bg2 = bg.clone();
@@ -323,10 +355,14 @@ impl Background {
                         h.close();
                     }
                     Ok(h) => {
+                        b.full = false;
                         b.buffered -= c.data.len();
                         b.created.push((ino, h));
                     }
                     Err(e) => {
+                        if matches!(e, Error::NoSpace(_)) {
+                            b.full = true;
+                        }
                         c.error = Some(e);
                         c.started = false;
                         b.creating.insert(ino, c);
@@ -435,6 +471,7 @@ impl OpfsContent {
             creating: b.creating.len(),
             created: b.created.len(),
             closing: b.closing.len(),
+            full: b.full,
             failures: b.failures.clone(),
         }
     }
@@ -581,11 +618,27 @@ impl Drop for OpfsContent {
 
 impl ContentStore for OpfsContent {
     async fn create(&mut self, ino: Ino) -> Result<()> {
+        if self.bg.borrow().creating.contains_key(&ino) {
+            return Ok(());
+        }
+        // A full origin: made at once instead of in the background, so that the create gets
+        // the ENOSPC and no bytes are held for an object that cannot be made.
+        if self.bg.borrow().full {
+            match open_retrying(&self.dir, &ino.to_string(), true, &self.bg, &[]).await {
+                Ok(h) => {
+                    let h = h.expect("created");
+                    // A new object starts empty, even over an orphan left with this name.
+                    h.truncate_with_f64(0.0).map_err(js_err)?;
+                    self.bg.borrow_mut().full = false;
+                    self.push_open(ino, h);
+                    return Ok(());
+                }
+                Err(e @ Error::NoSpace(_)) => return Err(e),
+                Err(_) => {} // to the background, with its retries
+            }
+        }
         {
             let mut b = self.bg.borrow_mut();
-            if b.creating.contains_key(&ino) {
-                return Ok(());
-            }
             b.creating.insert(ino, Creating::default());
             b.queue.push_back(ino);
         }
@@ -609,8 +662,15 @@ impl ContentStore for OpfsContent {
     async fn write(&mut self, ino: Ino, offset: u64, data: &[u8]) -> Result<()> {
         let buffered = {
             let mut b = self.bg.borrow_mut();
+            let full = b.full;
             match b.creating.get_mut(&ino) {
                 Some(c) => {
+                    // Its creation failed for want of space: no more bytes held for it.
+                    if let (true, Some(Error::NoSpace(m))) = (full, &c.error) {
+                        return Err(Error::NoSpace(format!(
+                            "creating content object {ino}: {m}"
+                        )));
+                    }
                     let end = offset as usize + data.len();
                     let growth = end.saturating_sub(c.data.len());
                     if c.data.len() < end {
@@ -627,8 +687,21 @@ impl ContentStore for OpfsContent {
         if buffered {
             return self.backpressure().await;
         }
-        let h = self.handle(ino, true).await?.expect("created");
-        write_at(h, offset, data)
+        let written = write_at(
+            self.handle(ino, true).await?.expect("created"),
+            offset,
+            data,
+        );
+        match written {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let e = no_space_if_full(e).await;
+                let f = &mut self.bg.borrow_mut().failures;
+                f.write += 1;
+                f.write_last = error_name(&e);
+                Err(e)
+            }
+        }
     }
 
     async fn truncate(&mut self, ino: Ino, size: u64) -> Result<()> {
@@ -788,13 +861,19 @@ impl LogFile for OpfsLogFile {
         Ok(buf)
     }
     async fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<()> {
-        write_at(&self.h, offset, data)
+        match write_at(&self.h, offset, data) {
+            Ok(()) => Ok(()),
+            Err(e) => Err(no_space_if_full(e).await),
+        }
     }
     async fn truncate(&mut self, len: u64) -> Result<()> {
         self.h.truncate_with_f64(len as f64).map_err(js_err)
     }
     async fn flush(&mut self) -> Result<()> {
-        self.h.flush().map_err(js_err)
+        match self.h.flush().map_err(js_err) {
+            Ok(()) => Ok(()),
+            Err(e) => Err(no_space_if_full(e).await),
+        }
     }
 }
 

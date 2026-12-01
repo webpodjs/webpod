@@ -30,11 +30,11 @@ Check in the console: `crossOriginIsolated === true`.
 ## What `vite build` produces
 
 ```
-dist/index.html, dist/assets/...      the app
-dist/webpod-sw.js                     preview service worker (pod.net.expose), scope: the app
-dist/webpod/engine/                   engine build (engine-manifest.json, .wasm, .data, ...)
-dist/webpod/fs-worker/, net-worker/   Workers (worker.js, pkg/*.wasm)
-dist/webpod/images/<name>/            pod images, unless copy: { images: false }
+dist/index.html, dist/assets/... the app
+dist/webpod-sw.js preview service worker (pod.net.expose), scope: the app
+dist/webpod/engine/ engine build (engine-manifest.json,.wasm,.data,...)
+dist/webpod/fs-worker/, net-worker/ Workers (worker.js, pkg/*.wasm)
+dist/webpod/images/<name>/ pod images, unless copy: { images: false }
 ```
 
 The service worker must stay at the app's root (its scope has to contain the page). `.wasm`
@@ -69,7 +69,7 @@ a new path. Boot snapshots (`webpod-build snapshot`, `docs/design/snapshot.md`) 
 in `boot/`, with the same CORS headers: `boot.json`, `devstate.bin`, and `ram.img` / `data.img`
 as their `.wpim` and `.wpz` (the raw files are sparse and only a fallback). They are tied to the
 engine build: make them again with each new engine, and pass their URL with the image's
-(`bootPod({ ..., boot: "https://cdn.example/images/node/boot/" })`).
+(`bootPod({..., boot: "https://cdn.example/images/node/boot/" })`).
 
 ## Release assets
 
@@ -105,7 +105,7 @@ Out of the box the guest's HTTP(S) goes through the browser's `fetch()` (HTTPS i
 the pod CA, which the agent installs in the guest's trust stores, so `curl`, npm, pip and git need
 no flags) and WebSocket upgrades through the browser's `WebSocket`. That only reaches servers that
 allow the app's origin (CORS). Requests carry the browser's `User-Agent`, not the guest tool's
-(`curl`, `pip`, ...): Chromium never sends a page-set one, and in Firefox and Safari it would make
+(`curl`, `pip`,...): Chromium never sends a page-set one, and in Firefox and Safari it would make
 every request need a preflight; the CORS proxy route passes the guest's on. Everything is
 configured with `network` (`bootPod({ network })` or `Pod.boot({ network })`; reference:
 `packages/net-worker/README.md`).
@@ -138,11 +138,11 @@ token's `allow` claim narrows what one user may reach.
 await bootPod({
   image: "node",
   network: {
-    corsProxy: { url: "https://edge.example", token },          // the client adds /v1/fetch
-    relay: { url: "wss://edge.example/v1/connect", getToken: () => fetch("/api/relay-token").then((r) => r.text()) },
+    corsProxy: { url: "https://edge.example", token }, // the client adds /v1/fetch
+    relay: { url: "wss://edge.example/v1/connect", getToken: => fetch("/api/relay-token").then((r) => r.text()) },
     routes: [
-      { host: "npm.example.com", via: "cors-proxy" },             // a private registry (Authorization)
-      { host: "github.com", protocol: "tls", via: "relay" },      // HTTPS tunnelled end to end (git)
+      { host: "npm.example.com", via: "cors-proxy" }, // a private registry (Authorization)
+      { host: "github.com", protocol: "tls", via: "relay" }, // HTTPS tunnelled end to end (git)
       { host: "8.8.8.8", ports: 53, protocol: "udp", via: "relay" }, // DNS to a chosen server
     ],
   },
@@ -153,7 +153,7 @@ npm and pip work without a proxy for public packages: by default the npm and PyP
 (`registry.npmjs.org`, `registry.yarnpkg.com`, `pypi.org`, `files.pythonhosted.org`) go through
 `fetch()` with `stripHeaders: "non-safelisted"`, which sends only CORS-safelisted request headers.
 These registries answer simple requests with `Access-Control-Allow-Origin: *` but refuse the
-preflights that the package managers' own headers (`npm-session`, `Cache-Control`, ...) would
+preflights that the package managers' own headers (`npm-session`, `Cache-Control`,...) would
 trigger. Every other header is dropped, `Authorization` included: for private packages or `npm
 publish` route the registry through the CORS proxy (`{ host: "registry.npmjs.org", via:
 "cors-proxy" }`; your routes come first). Other origins that refuse preflights can get the same
@@ -261,3 +261,23 @@ The data disk is stored in chunks, so the quota used follows what the guest wrot
 `dataSize` (default 2 GiB in `bootPod`; a freshly formatted disk takes about 20 MiB,
 `docs/storage.md`). Ask for persistent storage (`navigator.storage.persist()`) so the browser
 does not evict it.
+
+A full origin is `ENOSPC`, in the guest (`No space left on device`) and for `pod.fs`, not `EIO`,
+also while many small files are written (npm): the write or create that finds no room gets it at
+once, and the workspace goes on working (remove files and write again; the few files accepted just
+before are written at its next sync). **WebKit gives a cross-origin frame a tenth of the top-level
+origin's quota** (Safari 27.2 8.2 GB, the iOS simulators 4.1 GB, Playwright's WebKit on Linux 100
+MB), and partitions its storage by the embedding site: an app that runs its pods in a frame of
+another site meets that limit first.
+
+**WebKit counts quota in 1 MiB blocks for each file written through a sync access handle** (its
+data included), which the FS Worker uses for workspace files past 16 KiB, the data disk's chunks
+and the image cache: Safari 27.2, iOS 18.6 and 26.0 (simulators) and Playwright's WebKit on Linux
+alike, top-level and in a cross-site frame. It is not given back when the handle is closed or
+the file removed, only once the page is gone: the next page starts from what the files hold. A
+handle opened only to read costs nothing; `createWritable` costs the bytes written (iOS 18 has no
+`createWritable`). Chromium reserves the same while a handle is open and gives it back on close. So
+one page's session can count a MiB for every object it made: in Playwright's 100 MB frame a pod
+uses about 70 MB as it boots, and an `npm install` fills the rest.
+`packages/fs-worker/test/quota-cap.html` measures it in a browser, top-level or embedded by another
+site.

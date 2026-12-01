@@ -537,6 +537,37 @@ async function run() {
     const rd = rep[5];
     check("with room again, a create, write and fsync succeed and the file reads back", rep.map((m) => m[4]).join() === "121,111,15,119,51,117" &&
       sameBytes(rd.subarray(11, 11 + new DataView(rd.buffer, rd.byteOffset).getUint32(7, true)), big.subarray(39990)), rep.map((m) => [m[4], ecode(m)]));
+
+    // WebKit's full origin: writes through open handles go on, new sync access handles are
+    // refused with InvalidStateError. Files past the inline limit, one after another as a guest
+    // writes them: every request is answered at once, ENOSPC as soon as an object cannot be made
+    // (not seconds of retries, nor bytes held without end); the periodic sync does not pile up ahead
+    // of the guest; with room again, the file written before is made and reads back.
+    await wk.request({ type: "test-quota", armed: true, webkit: true }, (m) => m.type === "test-quota");
+    const slow = [];
+    let full = null;
+    for (let i = 0; i < 20 && !full; i++) {
+      const t = performance.now();
+      rep = await exchange(qs, [p9(110, 20, u32(0), u32(1000 + i), u16(0)), p9(14, 21, u32(1000 + i), `wk${i}.bin`, u32(0o102), u32(0o644), u32(1000)),
+        p9(118, 22, u32(1000 + i), u64(0), u32(big.length), big)]);
+      const ms = Math.round(performance.now() - t);
+      if (ms > 1000) slow.push([i, ms]);
+      if (rep.some((m) => ecode(m) !== 0)) full = { i, ms, rep: rep.map((m) => [m[4], ecode(m)]) };
+    }
+    // (A few may be accepted, held for creations already under way when the first one failed.)
+    check("WebKit's full origin: a write past the inline limit gets ENOSPC, at once", full?.rep.at(-1)?.[1] === 28 && full.i < 16 && slow.length === 0, { full, slow });
+    await new Promise((res) => setTimeout(res, 3000));
+    let t = performance.now();
+    rep = await exchange(qs, [p9(24, 30, u32(1000), u64(0x7ff)), p9(50, 31, u32(1000), u32(0))]);
+    const waited = Math.round(performance.now() - t);
+    check("WebKit's full origin: 3 s later requests are not behind piled-up syncs, an fsync of a file that could not be made is ENOSPC",
+      waited < 1000 && rep[0][4] === 25 && ecode(rep[1]) === 28, { waited, rep: rep.map((m) => [m[4], ecode(m)]) });
+    await wk.request({ type: "test-quota", armed: false }, (m) => m.type === "test-quota");
+    rep = await exchange(qs, [p9(50, 32, u32(1000), u32(0)), p9(116, 33, u32(1000), u64(0), u32(big.length))]);
+    const back = rep[1];
+    check("with room again, the file accepted before is made, synced and reads back",
+      ecode(rep[0]) === 0 && rep[0][4] === 51 && back[4] === 117 && sameBytes(back.subarray(11, 11 + new DataView(back.buffer, back.byteOffset).getUint32(7, true)), big), rep.map((m) => [m[4], ecode(m)]));
+    for (let i = 0; i <= (full?.i ?? 19); i++) await exchange(qs, [p9(120, 40, u32(1000 + i))]);
   }
   await wk.request({ type: "stop" }, (m) => m.type === "stopped");
   return { ok: checks.every((x) => x.ok), crossOriginIsolated, workspace: wsPersistent ? "opfs" : "memory", timings, checks, logs: wk.logs };

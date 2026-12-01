@@ -5,6 +5,7 @@
 //   /coi-sw/<path>    coi-sw  no isolation headers; pages register the SDK's
 //                             coi-serviceworker (served at /coi-sw/coi-serviceworker.js)
 //   /coep-credentialless/<path>  COOP same-origin + COEP credentialless
+//   /cross-origin/<path>  iso with CORP cross-origin: a cross-origin iframe of an iso page (pod-frame)
 //
 // /sdk/* maps to packages/sdk/dist (build the SDK first), as do /coi-serviceworker.js and
 // /preview-serviceworker.js (root scope). Results posted to
@@ -30,7 +31,12 @@ const ISOLATION = {
   'Cross-Origin-Resource-Policy': 'same-origin',
 };
 
-const MODES = { noiso: {}, 'coi-sw': {}, 'coep-credentialless': { ...ISOLATION, 'Cross-Origin-Embedder-Policy': 'credentialless' } };
+const MODES = {
+  noiso: {},
+  'coi-sw': {},
+  'coep-credentialless': { ...ISOLATION, 'Cross-Origin-Embedder-Policy': 'credentialless' },
+  'cross-origin': { ...ISOLATION, 'Cross-Origin-Resource-Policy': 'cross-origin' },
+};
 const MAX_REPORT = 1 << 20;
 
 function send(res, status, body, headers = {}) {
