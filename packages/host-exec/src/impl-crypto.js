@@ -88,9 +88,9 @@ class SHA256 extends MD {
 // SHA-512 on hi/lo 32-bit halves.
 const K512 = Uint32Array.from("428a2f98d728ae22 7137449123ef65cd b5c0fbcfec4d3b2f e9b5dba58189dbbc 3956c25bf348b538 59f111f1b605d019 923f82a4af194f9b ab1c5ed5da6d8118 d807aa98a3030242 12835b0145706fbe 243185be4ee4b28c 550c7dc3d5ffb4e2 72be5d74f27b896f 80deb1fe3b1696b1 9bdc06a725c71235 c19bf174cf692694 e49b69c19ef14ad2 efbe4786384f25e3 0fc19dc68b8cd5b5 240ca1cc77ac9c65 2de92c6f592b0275 4a7484aa6ea6e483 5cb0a9dcbd41fbd4 76f988da831153b5 983e5152ee66dfab a831c66d2db43210 b00327c898fb213f bf597fc7beef0ee4 c6e00bf33da88fc2 d5a79147930aa725 06ca6351e003826f 142929670a0e6e70 27b70a8546d22ffc 2e1b21385c26c926 4d2c6dfc5ac42aed 53380d139d95b3df 650a73548baf63de 766a0abb3c77b2a8 81c2c92e47edaee6 92722c851482353b a2bfe8a14cf10364 a81a664bbc423001 c24b8b70d0f89791 c76c51a30654be30 d192e819d6ef5218 d69906245565a910 f40e35855771202a 106aa07032bbd1b8 19a4c116b8d2d0c8 1e376c085141ab53 2748774cdf8eeb99 34b0bcb5e19b48a8 391c0cb3c5c95a63 4ed8aa4ae3418acb 5b9cca4f7763e373 682e6ff3d6b2b8a3 748f82ee5defb2fc 78a5636f43172f60 84c87814a1f0ab72 8cc702081a6439ec 90befffa23631e28 a4506cebde82bde9 bef9a3f7b2c67915 c67178f2e372532b ca273eceea26619c d186b8c721c0c207 eada7dd6cde0eb1e f57d4f7fee6ed178 06f067aa72176fba 0a637dc5a2c898a6 113f9804bef90dae 1b710b35131c471b 28db77f523047d84 32caab7b40c72493 3c9ebe0a15c9bebc 431d67c49c100d4c 4cc5d4becb3e42b6 597f299cfc657e2a 5fcb6fab3ad6faec 6c44198c4a475817".split(" ").flatMap((h) => [parseInt(h.slice(0, 8), 16), parseInt(h.slice(8), 16)]));
 const K512H = Int32Array.from({ length: 80 }, (_, i) => K512[i * 2]), K512L = Int32Array.from({ length: 80 }, (_, i) => K512[i * 2 + 1]);
-const IV512 = { 512: "6a09e667f3bcc908 bb67ae8584caa73b 3c6ef372fe94f82b a54ff53a5f1d36f1 510e527fade682d1 9b05688c2b3e6c1f 1f83d9abfb41bd6b 5be0cd19137e2179", 384: "cbbb9d5dc1059ed8 629a292a367cd507 9159015a3070dd17 152fecd8f70e5939 67332667ffc00b31 8eb44a8768581511 db0c2e0d64f98fa7 47b5481dbefa4fa4" };
+const IV512 = { "512/224": "8c3d37c819544da2 73e1996689dcd4d6 1dfab7ae32ff9c82 679dd514582f9fcf 0f6d2b697bd44da8 77e36f7304c48942 3f9d85a86a1d36c8 1112e6ad91d692a1", "512/256": "22312194fc2bf72c 9f555fa3c84c64c2 2393b86b6f53b151 963877195940eabd 96283ee2a88effe3 be5e1e2553863992 2b0199fc2c85b8aa 0eb72ddc81c52ca2", 512: "6a09e667f3bcc908 bb67ae8584caa73b 3c6ef372fe94f82b a54ff53a5f1d36f1 510e527fade682d1 9b05688c2b3e6c1f 1f83d9abfb41bd6b 5be0cd19137e2179", 384: "cbbb9d5dc1059ed8 629a292a367cd507 9159015a3070dd17 152fecd8f70e5939 67332667ffc00b31 8eb44a8768581511 db0c2e0d64f98fa7 47b5481dbefa4fa4" };
 class SHA512 extends MD {
-  constructor(bits = 512) { super(128, bits / 8, true); this.bits = bits; this.h = Uint32Array.from(IV512[bits].split(" ").flatMap((h) => [parseInt(h.slice(0, 8), 16), parseInt(h.slice(8), 16)])); this.wh = new Int32Array(80); this.wl = new Int32Array(80); }
+  constructor(bits = 512) { super(128, bits === "512/224" ? 28 : bits === "512/256" ? 32 : bits / 8, true); this.bits = bits; this.h = Uint32Array.from(IV512[bits].split(" ").flatMap((h) => [parseInt(h.slice(0, 8), 16), parseInt(h.slice(8), 16)])); this.wh = new Int32Array(80); this.wl = new Int32Array(80); }
   words() { return this.h; }
   // 64-bit adds as in noble-hashes: low halves summed as unsigned, carry folded into the high half.
   compress(dv, off) {
@@ -157,46 +157,276 @@ const sha512Exports = () => {
   const e = new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from(atob(sha512Wasm), (ch) => ch.charCodeAt(0))), {}).exports;
   return (sha512X = { sha512_blocks: e.sha512_blocks, malloc: e.malloc, free: e.free, memory: e.memory, cap: 0, buf: 0, st: 0 });
 };
-const ALGOS = { md5: () => new MD5(), sha1: () => new SHA1(), sha224: () => new SHA256(true), sha256: () => new SHA256(false), sha384: () => new SHA512(384), sha512: () => new SHA512(512) };
-const ALIASES = { "rsa-md5": "md5", "rsa-sha1": "sha1", "sha-1": "sha1", "rsa-sha256": "sha256", "sha-256": "sha256", "rsa-sha224": "sha224", "sha-224": "sha224", "rsa-sha384": "sha384", "sha-384": "sha384", "rsa-sha512": "sha512", "sha-512": "sha512", ssl3_md5: "md5", ssl3_sha1: "sha1" };
+
+// Keccak-f[1600] on 32-bit halves (lane i: lo s[2i], hi s[2i + 1]); SHA-3 (FIPS 202, domain 0x06) and SHAKE (0x1f).
+const KECCAK_RC = Uint32Array.from("1 0 8082 0 808a 80000000 80008000 80000000 808b 0 80000001 0 80008081 80000000 8009 80000000 8a 0 88 0 80008009 0 8000000a 0 8000808b 0 8b 80000000 8089 80000000 8003 80000000 8002 80000000 80 80000000 800a 0 8000000a 80000000 80008081 80000000 8080 80000000 80000001 0 80008008 80000000".split(" "), (h) => parseInt(h, 16));
+// rho offsets by lane x + 5y, and pi: lane x + 5y goes to y + 5((2x + 3y) % 5)
+const KECCAK_ROT = [0, 1, 62, 28, 27, 36, 44, 6, 55, 20, 3, 10, 43, 25, 39, 41, 45, 15, 21, 8, 18, 2, 61, 56, 14];
+const KECCAK_PI = Array.from({ length: 25 }, (_, i) => { const x = i % 5, y = (i / 5) | 0; return y + 5 * ((2 * x + 3 * y) % 5); });
+function keccakF(s) {
+  const c = new Int32Array(10), b = new Int32Array(50);
+  for (let round = 0; round < 24; round++) {
+    for (let x = 0; x < 5; x++) { c[2 * x] = s[2 * x] ^ s[2 * x + 10] ^ s[2 * x + 20] ^ s[2 * x + 30] ^ s[2 * x + 40]; c[2 * x + 1] = s[2 * x + 1] ^ s[2 * x + 11] ^ s[2 * x + 21] ^ s[2 * x + 31] ^ s[2 * x + 41]; }
+    for (let x = 0; x < 5; x++) {
+      const p = (x + 4) % 5, n = (x + 1) % 5;
+      const dl = c[2 * p] ^ ((c[2 * n] << 1) | (c[2 * n + 1] >>> 31)), dh = c[2 * p + 1] ^ ((c[2 * n + 1] << 1) | (c[2 * n] >>> 31));
+      for (let y = 0; y < 25; y += 5) { s[2 * (x + y)] ^= dl; s[2 * (x + y) + 1] ^= dh; }
+    }
+    for (let i = 0; i < 25; i++) {
+      let lo = s[2 * i], hi = s[2 * i + 1], r = KECCAK_ROT[i];
+      if (r >= 32) { const t = lo; lo = hi; hi = t; r -= 32; }
+      const j = KECCAK_PI[i];
+      if (r) { b[2 * j] = (lo << r) | (hi >>> (32 - r)); b[2 * j + 1] = (hi << r) | (lo >>> (32 - r)); } else { b[2 * j] = lo; b[2 * j + 1] = hi; }
+    }
+    for (let y = 0; y < 25; y += 5) for (let x = 0; x < 5; x++) {
+      const i = x + y, i1 = ((x + 1) % 5) + y, i2 = ((x + 2) % 5) + y;
+      s[2 * i] = b[2 * i] ^ (~b[2 * i1] & b[2 * i2]); s[2 * i + 1] = b[2 * i + 1] ^ (~b[2 * i1 + 1] & b[2 * i2 + 1]);
+    }
+    s[0] ^= KECCAK_RC[2 * round]; s[1] ^= KECCAK_RC[2 * round + 1];
+  }
+}
+class Keccak {
+  constructor(rate, outLen, pad) { this.block = rate; this.outLen = outLen; this.pad = pad; this.s = new Int32Array(50); this.buf = new Uint8Array(rate); this.pos = 0; }
+  absorb() { const dv = new DataView(this.buf.buffer); for (let i = 0; i < this.block / 4; i++) this.s[i] ^= dv.getInt32(i * 4, true); keccakF(this.s); this.pos = 0; }
+  update(data) { for (let i = 0; i < data.length; ) { const k = Math.min(this.block - this.pos, data.length - i); this.buf.set(data.subarray(i, i + k), this.pos); this.pos += k; i += k; if (this.pos === this.block) this.absorb(); } return this; }
+  digest() {
+    this.buf.fill(0, this.pos); this.buf[this.pos] ^= this.pad; this.buf[this.block - 1] ^= 0x80; this.absorb();
+    const out = new Uint8Array(this.outLen), lanes = new Uint8Array(this.s.buffer);
+    for (let at = 0; ; ) { const k = Math.min(this.block, out.length - at); out.set(lanes.subarray(0, k), at); at += k; if (at >= out.length) break; keccakF(this.s); }
+    return out;
+  }
+  clone() { const c = new Keccak(this.block, this.outLen, this.pad); c.s.set(this.s); c.buf.set(this.buf); c.pos = this.pos; return c; }
+}
+const sha3 = (bits) => () => new Keccak(200 - bits / 4, bits / 8, 0x06);
+const shake = (bits) => (xofLen) => new Keccak(200 - bits / 4, xofLen ?? bits / 8, 0x1f);
+const ALGOS = { md5: () => new MD5(), sha1: () => new SHA1(), sha224: () => new SHA256(true), sha256: () => new SHA256(false), sha384: () => new SHA512(384), sha512: () => new SHA512(512), "sha512-224": () => new SHA512("512/224"), "sha512-256": () => new SHA512("512/256"), "sha3-224": sha3(224), "sha3-256": sha3(256), "sha3-384": sha3(384), "sha3-512": sha3(512), shake128: shake(128), shake256: shake(256) };
+const ALIASES = { "sha512/224": "sha512-224", "sha512/256": "sha512-256", "rsa-sha512/224": "sha512-224", "rsa-sha512/256": "sha512-256", "rsa-sha3-224": "sha3-224", "rsa-sha3-256": "sha3-256", "rsa-sha3-384": "sha3-384", "rsa-sha3-512": "sha3-512", "sha3_256": "sha3-256", "rsa-md5": "md5", "rsa-sha1": "sha1", "sha-1": "sha1", "rsa-sha256": "sha256", "sha-256": "sha256", "rsa-sha224": "sha224", "sha-224": "sha224", "rsa-sha384": "sha384", "sha-384": "sha384", "rsa-sha512": "sha512", "sha-512": "sha512", ssl3_md5: "md5", ssl3_sha1: "sha1" };
 const algo = (name) => { const n = String(name).toLowerCase(); return ALGOS[ALIASES[n] ?? n]; };
-const BLOCK = { md5: 64, sha1: 64, sha224: 64, sha256: 64, sha384: 128, sha512: 128 };
+// Digests OpenSSL 3 has that are not here: HostUnsupported (the process falls back), not "Digest method not supported".
+const NATIVE_ONLY = new Set(["ripemd", "ripemd160", "rmd160", "rsa-ripemd160", "ripemd160withrsa", "blake2b512", "blake2s256", "sm3", "rsa-sm3", "sm3withrsaencryption", "md5-sha1"]);
+// OpenSSL 3's legacy provider, which node does not load: error:0308010C (ERR_OSSL_EVP_UNSUPPORTED).
+const LEGACY = new Set(["md4", "rsa-md4", "md4withrsaencryption", "whirlpool", "mdc2", "rsa-mdc2"]);
+
+
+// AES (FIPS 197) with T-tables; decryption is the equivalent inverse cipher (InvMixColumns on the round keys).
+const AES_TABLES = (() => {
+  const sbox = new Uint8Array(256), inv = new Uint8Array(256), d = new Uint8Array(256), t = new Uint8Array(256);
+  for (let i = 0, x = 1; i < 256; i++) { d[i] = x; t[x] = i; x ^= (x << 1) ^ (x & 0x80 ? 0x11b : 0); x &= 0xff; }
+  for (let i = 0; i < 256; i++) {
+    let x = i ? d[255 - t[i]] : 0;
+    x ^= (x << 1) ^ (x << 2) ^ (x << 3) ^ (x << 4); x = (x ^ (x >> 8) ^ 0x63) & 0xff;
+    sbox[i] = x; inv[x] = i;
+  }
+  const mul = (a, b) => (a && b ? d[(t[a] + t[b]) % 255] : 0);
+  const Te = [0, 1, 2, 3].map(() => new Uint32Array(256)), Td = [0, 1, 2, 3].map(() => new Uint32Array(256));
+  for (let i = 0; i < 256; i++) {
+    const s = sbox[i], e = (mul(s, 2) << 24) | (s << 16) | (s << 8) | mul(s, 3);
+    const v = inv[i], f = (mul(v, 14) << 24) | (mul(v, 9) << 16) | (mul(v, 13) << 8) | mul(v, 11);
+    for (let k = 0; k < 4; k++) { Te[k][i] = (e >>> (8 * k)) | (e << (32 - 8 * k)); Td[k][i] = (f >>> (8 * k)) | (f << (32 - 8 * k)); }
+  }
+  return { sbox, inv, Te, Td };
+})();
+class AES {
+  constructor(key) {
+    const { sbox, Td } = AES_TABLES, nk = key.length / 4, nr = nk + 6, n = 4 * (nr + 1);
+    const w = new Uint32Array(n), dv = new DataView(key.buffer, key.byteOffset, key.byteLength);
+    for (let i = 0; i < nk; i++) w[i] = dv.getUint32(i * 4);
+    for (let i = nk, rcon = 1; i < n; i++) {
+      let x = w[i - 1];
+      if (i % nk === 0) { x = (sbox[(x >>> 16) & 255] << 24) | (sbox[(x >>> 8) & 255] << 16) | (sbox[x & 255] << 8) | sbox[x >>> 24]; x ^= rcon << 24; rcon = (rcon << 1) ^ (rcon & 0x80 ? 0x11b : 0); }
+      else if (nk > 6 && i % nk === 4) x = (sbox[x >>> 24] << 24) | (sbox[(x >>> 16) & 255] << 16) | (sbox[(x >>> 8) & 255] << 8) | sbox[x & 255];
+      w[i] = w[i - nk] ^ x;
+    }
+    const dk = new Uint32Array(n);
+    for (let r = 0; r <= nr; r++) for (let c = 0; c < 4; c++) {
+      const x = w[4 * (nr - r) + c];
+      dk[4 * r + c] = r === 0 || r === nr ? x : Td[0][sbox[x >>> 24]] ^ Td[1][sbox[(x >>> 16) & 255]] ^ Td[2][sbox[(x >>> 8) & 255]] ^ Td[3][sbox[x & 255]];
+    }
+    this.nr = nr; this.ek = w; this.dk = dk; this.s = new Uint32Array(4);
+  }
+  // One block of src at si into dst at di (Uint8Arrays).
+  crypt(src, si, dst, di, decrypt) {
+    const { Te, Td, sbox, inv } = AES_TABLES, T = decrypt ? Td : Te, S = decrypt ? inv : sbox, k = decrypt ? this.dk : this.ek, nr = this.nr;
+    let a = ((src[si] << 24) | (src[si + 1] << 16) | (src[si + 2] << 8) | src[si + 3]) ^ k[0];
+    let b = ((src[si + 4] << 24) | (src[si + 5] << 16) | (src[si + 6] << 8) | src[si + 7]) ^ k[1];
+    let c = ((src[si + 8] << 24) | (src[si + 9] << 16) | (src[si + 10] << 8) | src[si + 11]) ^ k[2];
+    let d = ((src[si + 12] << 24) | (src[si + 13] << 16) | (src[si + 14] << 8) | src[si + 15]) ^ k[3];
+    // Encryption takes columns b, c, d after a; decryption d, c, b (InvShiftRows).
+    for (let r = 1, o = 4; r < nr; r++, o += 4) {
+      let a2, b2, c2, d2;
+      if (!decrypt) {
+        a2 = T[0][a >>> 24] ^ T[1][(b >>> 16) & 255] ^ T[2][(c >>> 8) & 255] ^ T[3][d & 255] ^ k[o];
+        b2 = T[0][b >>> 24] ^ T[1][(c >>> 16) & 255] ^ T[2][(d >>> 8) & 255] ^ T[3][a & 255] ^ k[o + 1];
+        c2 = T[0][c >>> 24] ^ T[1][(d >>> 16) & 255] ^ T[2][(a >>> 8) & 255] ^ T[3][b & 255] ^ k[o + 2];
+        d2 = T[0][d >>> 24] ^ T[1][(a >>> 16) & 255] ^ T[2][(b >>> 8) & 255] ^ T[3][c & 255] ^ k[o + 3];
+      } else {
+        a2 = T[0][a >>> 24] ^ T[1][(d >>> 16) & 255] ^ T[2][(c >>> 8) & 255] ^ T[3][b & 255] ^ k[o];
+        b2 = T[0][b >>> 24] ^ T[1][(a >>> 16) & 255] ^ T[2][(d >>> 8) & 255] ^ T[3][c & 255] ^ k[o + 1];
+        c2 = T[0][c >>> 24] ^ T[1][(b >>> 16) & 255] ^ T[2][(a >>> 8) & 255] ^ T[3][d & 255] ^ k[o + 2];
+        d2 = T[0][d >>> 24] ^ T[1][(c >>> 16) & 255] ^ T[2][(b >>> 8) & 255] ^ T[3][a & 255] ^ k[o + 3];
+      }
+      a = a2; b = b2; c = c2; d = d2;
+    }
+    const o = 4 * nr, cols = decrypt ? [[a, d, c, b], [b, a, d, c], [c, b, a, d], [d, c, b, a]] : [[a, b, c, d], [b, c, d, a], [c, d, a, b], [d, a, b, c]];
+    for (let i = 0; i < 4; i++) {
+      const [w0, w1, w2, w3] = cols[i], x = ((S[w0 >>> 24] << 24) | (S[(w1 >>> 16) & 255] << 16) | (S[(w2 >>> 8) & 255] << 8) | S[w3 & 255]) ^ k[o + i];
+      dst[di + 4 * i] = x >>> 24; dst[di + 4 * i + 1] = x >>> 16; dst[di + 4 * i + 2] = x >>> 8; dst[di + 4 * i + 3] = x;
+    }
+  }
+}
+// GHASH (NIST SP 800-38D): Y = (Y ^ X) * H in GF(2^128), bit by bit.
+class GHash {
+  constructor(h) { const dv = new DataView(h.buffer, h.byteOffset, 16); this.h = [0, 4, 8, 12].map((i) => dv.getUint32(i)); this.y = [0, 0, 0, 0]; this.buf = new Uint8Array(16); this.pos = 0; }
+  block(b, o) {
+    const y = this.y;
+    for (let i = 0; i < 4; i++) y[i] = (y[i] ^ ((b[o + 4 * i] << 24) | (b[o + 4 * i + 1] << 16) | (b[o + 4 * i + 2] << 8) | b[o + 4 * i + 3])) >>> 0;
+    let z0 = 0, z1 = 0, z2 = 0, z3 = 0, [v0, v1, v2, v3] = this.h;
+    for (let i = 0; i < 128; i++) {
+      if ((y[i >>> 5] >>> (31 - (i & 31))) & 1) { z0 ^= v0; z1 ^= v1; z2 ^= v2; z3 ^= v3; }
+      const lsb = v3 & 1;
+      v3 = (v3 >>> 1) | (v2 << 31); v2 = (v2 >>> 1) | (v1 << 31); v1 = (v1 >>> 1) | (v0 << 31); v0 >>>= 1;
+      if (lsb) v0 ^= 0xe1000000;
+    }
+    y[0] = z0 >>> 0; y[1] = z1 >>> 0; y[2] = z2 >>> 0; y[3] = z3 >>> 0;
+  }
+  update(data) { for (let i = 0; i < data.length; ) { const k = Math.min(16 - this.pos, data.length - i); this.buf.set(data.subarray(i, i + k), this.pos); this.pos += k; i += k; if (this.pos === 16) { this.block(this.buf, 0); this.pos = 0; } } }
+  pad() { if (this.pos) { this.buf.fill(0, this.pos); this.block(this.buf, 0); this.pos = 0; } }
+  bytes() { const out = new Uint8Array(16), dv = new DataView(out.buffer); this.y.forEach((x, i) => dv.setUint32(4 * i, x)); return out; }
+}
+const lenBlock = (a, c) => { const b = new Uint8Array(16), dv = new DataView(b.buffer); dv.setUint32(0, Math.floor(a * 8 / 2 ** 32)); dv.setUint32(4, (a * 8) >>> 0); dv.setUint32(8, Math.floor(c * 8 / 2 ** 32)); dv.setUint32(12, (c * 8) >>> 0); return b; };
+const incr32 = (ctr) => { for (let i = 15; i >= 12; i--) if (++ctr[i] & 0xff) break; else ctr[i] = 0; };
+const incr128 = (ctr) => { for (let i = 15; i >= 0; i--) if (++ctr[i] & 0xff) break; else ctr[i] = 0; };
+// The ciphers here: name -> [mode, key length, nid] (OpenSSL's names and nids).
+const CIPHERS = {};
+for (const [bits, nids] of [[128, { ecb: 418, cbc: 419, ctr: 904, gcm: 895 }], [192, { ecb: 422, cbc: 423, ctr: 905, gcm: 898 }], [256, { ecb: 426, cbc: 427, ctr: 906, gcm: 901 }]]) {
+  for (const mode of ["ecb", "cbc", "ctr", "gcm"]) CIPHERS["aes-" + bits + "-" + mode] = { mode, keyLength: bits / 8, nid: nids[mode], name: mode === "gcm" ? "id-aes" + bits + "-GCM" : "aes-" + bits + "-" + mode };
+  CIPHERS["aes" + bits] = CIPHERS["aes-" + bits + "-cbc"];
+  CIPHERS["id-aes" + bits + "-gcm"] = CIPHERS["aes-" + bits + "-gcm"];
+}
+// OpenSSL 3's other ciphers: HostUnsupported, not "Unknown cipher".
+const NATIVE_CIPHER = /^(?:aes-?(?:128|192|256)-(?:cfb\d*|ofb|ccm|ocb|xts|cbc-hmac-sha(?:1|256)|wrap(?:-pad)?)|aes(?:128|192|256)-wrap(?:-pad)?|id-aes(?:128|192|256)-(?:ccm|wrap(?:-pad)?)|chacha20(?:-poly1305)?|des.*|bf.*|blowfish|camellia.*|aria.*|sm4.*|cast.*|rc2.*|rc4.*|seed.*|idea.*)$/;
+// HMAC (RFC 2104) on a digest constructor: the inner and outer states after the padded key, cloned per message.
+function hmacKey(f, k) {
+  const block = f().block;
+  if (k.length > block) k = f().update(k).digest();
+  const pad = (x) => { const p = new Uint8Array(block).fill(x); for (let i = 0; i < k.length; i++) p[i] ^= k[i]; return p; };
+  return { inner: f().update(pad(0x36)), outer: f().update(pad(0x5c)) };
+}
+function hmac(f, key, data) { const { inner, outer } = hmacKey(f, key); return outer.update(inner.update(data).digest()).digest(); }
+// PBKDF2 (RFC 8018 §5.2) with HMAC-f.
+function pbkdf2(f, password, salt, iterations, keylen) {
+  const { inner, outer } = hmacKey(f, password);
+  const prf = (m) => outer.clone().update(inner.clone().update(m).digest()).digest();
+  const out = new Uint8Array(keylen), hLen = f().outLen;
+  for (let i = 1, at = 0; at < keylen; i++, at += hLen) {
+    const s = new Uint8Array(salt.length + 4); s.set(salt); new DataView(s.buffer).setUint32(salt.length, i);
+    let u = prf(s); const t = u.slice();
+    for (let j = 1; j < iterations; j++) { u = prf(u); for (let k = 0; k < t.length; k++) t[k] ^= u[k]; }
+    out.set(t.subarray(0, Math.min(hLen, keylen - at)), at);
+  }
+  return out;
+}
+// HKDF (RFC 5869): extract with salt (hLen zeros when empty), expand with info.
+function hkdf(f, ikm, salt, info, length) {
+  const hLen = f().outLen;
+  const prk = hmac(f, salt.length ? salt : new Uint8Array(hLen), ikm);
+  const out = new Uint8Array(length);
+  let t = new Uint8Array(0);
+  for (let i = 1, at = 0; at < length; i++, at += hLen) {
+    const m = new Uint8Array(t.length + info.length + 1); m.set(t); m.set(info, t.length); m[m.length - 1] = i;
+    t = hmac(f, prk, m);
+    out.set(t.subarray(0, Math.min(hLen, length - at)), at);
+  }
+  return out;
+}
+// scrypt (RFC 7914): PBKDF2-HMAC-SHA256, ROMix with BlockMix over Salsa20/8, PBKDF2 again.
+function salsa208(B, x) {
+  for (let i = 0; i < 16; i++) x[i] = B[i];
+  const R = (a, b) => (a << b) | (a >>> (32 - b));
+  for (let i = 0; i < 8; i += 2) {
+    x[4] ^= R(x[0] + x[12], 7); x[8] ^= R(x[4] + x[0], 9); x[12] ^= R(x[8] + x[4], 13); x[0] ^= R(x[12] + x[8], 18);
+    x[9] ^= R(x[5] + x[1], 7); x[13] ^= R(x[9] + x[5], 9); x[1] ^= R(x[13] + x[9], 13); x[5] ^= R(x[1] + x[13], 18);
+    x[14] ^= R(x[10] + x[6], 7); x[2] ^= R(x[14] + x[10], 9); x[6] ^= R(x[2] + x[14], 13); x[10] ^= R(x[6] + x[2], 18);
+    x[3] ^= R(x[15] + x[11], 7); x[7] ^= R(x[3] + x[15], 9); x[11] ^= R(x[7] + x[3], 13); x[15] ^= R(x[11] + x[7], 18);
+    x[1] ^= R(x[0] + x[3], 7); x[2] ^= R(x[1] + x[0], 9); x[3] ^= R(x[2] + x[1], 13); x[0] ^= R(x[3] + x[2], 18);
+    x[6] ^= R(x[5] + x[4], 7); x[7] ^= R(x[6] + x[5], 9); x[4] ^= R(x[7] + x[6], 13); x[5] ^= R(x[4] + x[7], 18);
+    x[11] ^= R(x[10] + x[9], 7); x[8] ^= R(x[11] + x[10], 9); x[9] ^= R(x[8] + x[11], 13); x[10] ^= R(x[9] + x[8], 18);
+    x[12] ^= R(x[15] + x[14], 7); x[13] ^= R(x[12] + x[15], 9); x[14] ^= R(x[13] + x[12], 13); x[15] ^= R(x[14] + x[13], 18);
+  }
+  for (let i = 0; i < 16; i++) B[i] = (B[i] + x[i]) | 0;
+}
+function scrypt(password, salt, N, r, p, keylen) {
+  const sha256 = () => new SHA256(false);
+  const B = pbkdf2(sha256, password, salt, 1, p * 128 * r);
+  const words = 32 * r, X = new Int32Array(words), Y = new Int32Array(words), V = new Int32Array(words * N), T = new Int32Array(16), x = new Int32Array(16);
+  const dv = new DataView(B.buffer);
+  const blockMix = (src, dst) => {
+    T.set(src.subarray(words - 16));
+    for (let i = 0; i < 2 * r; i++) {
+      for (let k = 0; k < 16; k++) T[k] ^= src[i * 16 + k];
+      salsa208(T, x);
+      dst.set(T, ((i & 1) * r + (i >> 1)) * 16);
+    }
+  };
+  for (let blk = 0; blk < p; blk++) {
+    const off = blk * 128 * r;
+    for (let i = 0; i < words; i++) X[i] = dv.getInt32(off + i * 4, true);
+    for (let i = 0; i < N; i++) { V.set(X, i * words); blockMix(X, Y); X.set(Y); }
+    for (let i = 0; i < N; i++) {
+      const j = X[words - 16] & (N - 1);
+      for (let k = 0; k < words; k++) X[k] ^= V[j * words + k];
+      blockMix(X, Y); X.set(Y);
+    }
+    for (let i = 0; i < words; i++) dv.setInt32(off + i * 4, X[i], true);
+  }
+  return pbkdf2(sha256, password, B, 1, keylen);
+}
 
 Object.assign(impls, {
-  crypto: (ctx) => {
+  crypto: (ctx, b) => {
+    const { kCryptoJobSync, kSignJobModeSign } = b;
     sha512Off = ctx.host.wasmCodecs === false; // A/B switch
     const { Buffer } = ctx.requireBuiltin("buffer");
     const errors = () => ctx.requireBuiltin("internal/errors");
     const bytes = (data, enc) => (typeof data === "string" ? Buffer.from(data, enc && enc !== "buffer" ? enc : "utf8") : ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : new Uint8Array(data));
     const out = (u8, enc) => { const b = Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength); return enc && enc !== "buffer" ? b.toString(enc) : b; };
     const unsupported = (what) => ctx.unsupported?.(what) ?? new Error(what + " is not supported in host mode");
+    // A digest by name, as EVP_get_digestbyname: ours, or what OpenSSL would say.
+    const digestOf = (name, invalid) => {
+      const f = algo(name);
+      if (f) return f;
+      const n = String(name).toLowerCase();
+      if (NATIVE_ONLY.has(n)) throw unsupported("the " + name + " digest");
+      if (LEGACY.has(n)) throw Object.assign(new Error("error:0308010C:digital envelope routines::unsupported"), { library: "digital envelope routines", reason: "unsupported", code: "ERR_OSSL_EVP_UNSUPPORTED" });
+      throw invalid();
+    };
+    const invalidDigest = (name) => () => new (errors().codes.ERR_CRYPTO_INVALID_DIGEST)(name);
     class Hash {
       constructor(algorithm, xofLen) {
-        if (algorithm instanceof Hash) { this.h = algorithm.h.clone(); return; }
-        const f = algo(algorithm);
-        if (!f) throw new (errors().codes.ERR_OSSL_EVP_UNSUPPORTED ?? Error)("Digest method not supported");
-        if (xofLen !== undefined && xofLen !== f().outLen) throw unsupported("XOF output length for " + algorithm);
-        this.h = f();
+        if (algorithm instanceof Hash) { this.h = algorithm.h.clone(); if (xofLen !== undefined) this.h.outLen = xofLen; return; }
+        const f = digestOf(algorithm, () => new Error("Digest method not supported"));
+        const xof = /^shake/.test(ALIASES[String(algorithm).toLowerCase()] ?? String(algorithm).toLowerCase());
+        if (xofLen !== undefined && !xof && xofLen !== f().outLen) throw unsupported("XOF output length for " + algorithm);
+        this.h = f(xofLen);
       }
       update(data, enc) { this.h.update(bytes(data, enc)); return true; }
       digest(enc) { return out(this.h.digest(), enc); }
     }
     class KeyObjectHandle {
       init(type, data) { if (type !== 0) throw unsupported("asymmetric KeyObject"); this.type = 0; this.key = Uint8Array.from(bytes(data)); }
+      // WebCrypto's import of a JWK (kty oct only): kKeyTypeSecret.
+      initJwk(jwk) { if (jwk?.kty !== "oct") throw unsupported("asymmetric JWK"); this.type = 0; this.key = Uint8Array.from(Buffer.from(String(jwk.k ?? ""), "base64url")); return 0; }
+      keyDetail(o) { o.length = this.key.length * 8; return o; }
       getSymmetricKeySize() { return this.key.length; }
-      export() { return Buffer.from(this.key); }
+      // A Buffer of its own ArrayBuffer (WebCrypto's exportKey takes .buffer), not a slice of the pool.
+      export() { return Buffer.from(this.key.slice().buffer); }
       equals(o) { return o.key && o.key.length === this.key.length && o.key.every((v, i) => v === this.key[i]); }
       exportJwk(obj) { obj.kty = "oct"; obj.k = Buffer.from(this.key).toString("base64url"); return obj; }
     }
     class Hmac {
       init(name, key) {
-        const f = algo(name);
-        if (!f) throw new (errors().codes.ERR_CRYPTO_INVALID_DIGEST ?? Error)("Invalid digest: " + name);
-        let k = key instanceof KeyObjectHandle ? key.key : bytes(key);
-        const block = BLOCK[ALIASES[String(name).toLowerCase()] ?? String(name).toLowerCase()];
-        if (k.length > block) k = f().update(k).digest();
-        const pad = (x) => { const p = new Uint8Array(block).fill(x); for (let i = 0; i < k.length; i++) p[i] ^= k[i]; return p; };
-        this.inner = f().update(pad(0x36)); this.outer = f().update(pad(0x5c));
+        const f = digestOf(name, invalidDigest(name));
+        Object.assign(this, hmacKey(f, key instanceof KeyObjectHandle ? key.key : bytes(key)));
       }
       update(data, enc) { this.inner.update(bytes(data, enc)); return true; }
       digest(enc) { return out(this.outer.update(this.inner.digest()).digest(), enc); }
@@ -211,12 +441,199 @@ Object.assign(impls, {
         ctx.host.defer(() => { ctx.loop.refs--; ctx.loop.callback(() => this.ondone(undefined)); });
       }
     }
+    // A CryptoJob (crypto_util.h): run() computes; sync mode returns [err, result], async calls ondone(err, result) on
+    // a later turn, as RandomBytesJob does.
+    const job = (mode, compute) => ({
+      run() {
+        if (mode === kCryptoJobSync) { try { return [undefined, compute()]; } catch (e) { return [e]; } }
+        ctx.loop.ref();
+        ctx.host.defer(() => {
+          ctx.loop.refs--;
+          let err, result;
+          try { result = compute(); } catch (e) { err = e; }
+          ctx.loop.callback(() => this.ondone(err, result));
+        });
+      },
+    });
+    // node_errors.h's errors (thrown from C++, not in internal/errors).
+    const cppError = (C, code, message) => Object.assign(new C(message), { code });
+    const keyBytes = (k) => (k instanceof KeyObjectHandle ? k.key : k?.handle instanceof KeyObjectHandle ? k.handle.key : bytes(k));
+    const ab = (u8) => u8.buffer.byteLength === u8.byteLength ? u8.buffer : u8.slice().buffer;
+    class CryptoJob { run() { return this.job.run.call(this); } }
+    class PBKDF2Job extends CryptoJob {
+      constructor(mode, password, salt, iterations, keylen, digest) {
+        super();
+        const f = digestOf(digest, invalidDigest(digest));
+        this.job = job(mode, () => ab(pbkdf2(f, keyBytes(password), bytes(salt), iterations, keylen)));
+      }
+    }
+    class HKDFJob extends CryptoJob {
+      constructor(mode, hash, key, salt, info, length) {
+        super();
+        const f = digestOf(hash, invalidDigest(hash));
+        this.job = job(mode, () => {
+          if (length > 255 * f().outLen) throw cppError(RangeError, "ERR_CRYPTO_INVALID_KEYLEN", "Invalid key length");
+          return ab(hkdf(f, keyBytes(key), bytes(salt), bytes(info), length));
+        });
+      }
+    }
+    class ScryptJob extends CryptoJob {
+      constructor(mode, password, salt, N, r, p, maxmem, keylen) {
+        super();
+        // EVP_PBE_scrypt's checks: N a power of 2 above 1, p * r below 2^30, then B and V within maxmem.
+        if (N < 2 || (N & (N - 1)) !== 0 || p * r >= 2 ** 30) throw cppError(RangeError, "ERR_CRYPTO_INVALID_SCRYPT_PARAMS", "Invalid scrypt params");
+        if (128 * r * p + 128 * r * (N + 2) > maxmem) throw cppError(RangeError, "ERR_CRYPTO_INVALID_SCRYPT_PARAMS", "Invalid scrypt params: error:030000AC:digital envelope routines::memory limit exceeded");
+        this.job = job(mode, () => ab(scrypt(keyBytes(password), bytes(salt), N, r, p, keylen)));
+      }
+    }
+    class HashJob extends CryptoJob {
+      constructor(mode, name, data, length) {
+        super();
+        const f = digestOf(name, invalidDigest(name));
+        this.job = job(mode, () => ab(f(length === undefined ? undefined : length / 8).update(bytes(data)).digest()));
+      }
+    }
+    // kSignJobModeSign / kSignJobModeVerify: the MAC, or whether it matches signature.
+    class HmacJob extends CryptoJob {
+      constructor(mode, signMode, hash, key, data, signature) {
+        super();
+        const f = digestOf(hash, invalidDigest(hash));
+        this.job = job(mode, () => {
+          const mac = hmac(f, keyBytes(key), bytes(data));
+          if (signMode === kSignJobModeSign) return ab(mac);
+          const sig = bytes(signature);
+          let d = sig.length ^ mac.length;
+          for (let i = 0; i < mac.length && i < sig.length; i++) d |= mac[i] ^ sig[i];
+          return d === 0;
+        });
+      }
+    }
+    class SecretKeyGenJob extends CryptoJob {
+      constructor(mode, length) {
+        super();
+        this.job = job(mode, () => { const h = new KeyObjectHandle(); const k = new Uint8Array(length / 8); fillRandom(k); h.init(0, k); return h; });
+      }
+    }
+    const ossl = (lib, reason, code, hex) => Object.assign(new Error("error:" + hex + ":" + lib + "::" + reason), { library: lib, reason, code });
+    // CipherBase (crypto_cipher.cc): AES in ECB, CBC (PKCS#7 padding unless setAutoPadding(false)), CTR and GCM.
+    class CipherBase {
+      // new CipherBase(true): a Cipher; false: a Decipher.
+      constructor(encrypt) { this.decrypt = !encrypt; }
+      init() { throw unsupported("createCipher without an IV"); }
+      initiv(name, key, iv, authTagLength) {
+        if (authTagLength === -1) authTagLength = undefined; // kNoAuthTagLength
+        const n = String(name).toLowerCase(), c = CIPHERS[n];
+        if (!c) { if (NATIVE_CIPHER.test(n)) throw unsupported("the " + name + " cipher"); throw cppError(Error, "ERR_CRYPTO_UNKNOWN_CIPHER", "Unknown cipher"); }
+        const k = keyBytes(key), v = iv == null ? null : bytes(iv);
+        if (k.length !== c.keyLength) throw cppError(RangeError, "ERR_CRYPTO_INVALID_KEYLEN", "Invalid key length");
+        if (c.mode === "ecb" ? v && v.length : c.mode === "gcm" ? !v || v.length === 0 : !v || v.length !== 16) throw cppError(TypeError, "ERR_CRYPTO_INVALID_IV", "Invalid initialization vector");
+        if (c.mode === "gcm" && authTagLength !== undefined && !(authTagLength === 4 || authTagLength === 8 || (authTagLength >= 12 && authTagLength <= 16))) throw cppError(TypeError, "ERR_CRYPTO_INVALID_AUTH_TAG", "Invalid authentication tag length: " + authTagLength);
+        Object.assign(this, { mode: c.mode, aes: new AES(k), padding: true, pending: new Uint8Array(0), done: false, tagLength: authTagLength });
+        if (c.mode === "cbc") this.chain = Uint8Array.from(v);
+        if (c.mode === "ctr") { this.ctr = Uint8Array.from(v); this.ks = new Uint8Array(16); this.ksPos = 16; }
+        if (c.mode === "gcm") {
+          const h = new Uint8Array(16); this.aes.crypt(new Uint8Array(16), 0, h, 0, false);
+          let j0;
+          if (v.length === 12) { j0 = new Uint8Array(16); j0.set(v); j0[15] = 1; }
+          else { const g = new GHash(h); g.update(v); g.pad(); g.update(lenBlock(0, v.length)); j0 = g.bytes(); }
+          this.j0 = j0; this.ghash = new GHash(h); this.aad = 0; this.len = 0; this.aadDone = false;
+          this.ctr = Uint8Array.from(j0); incr32(this.ctr); this.ks = new Uint8Array(16); this.ksPos = 16;
+        }
+      }
+      keystream(data) {
+        const out = new Uint8Array(data.length);
+        for (let i = 0; i < data.length; i++) {
+          if (this.ksPos === 16) { this.aes.crypt(this.ctr, 0, this.ks, 0, false); this.mode === "gcm" ? incr32(this.ctr) : incr128(this.ctr); this.ksPos = 0; }
+          out[i] = data[i] ^ this.ks[this.ksPos++];
+        }
+        return out;
+      }
+      blocks(data, keepLast) {
+        const all = new Uint8Array(this.pending.length + data.length); all.set(this.pending); all.set(data, this.pending.length);
+        let n = all.length - (all.length % 16);
+        if (keepLast && n === all.length && n > 0) n -= 16;
+        const out = new Uint8Array(n);
+        for (let i = 0; i < n; i += 16) {
+          if (this.mode === "cbc" && !this.decrypt) { for (let j = 0; j < 16; j++) this.chain[j] ^= all[i + j]; this.aes.crypt(this.chain, 0, out, i, false); this.chain.set(out.subarray(i, i + 16)); }
+          else { this.aes.crypt(all, i, out, i, this.decrypt); if (this.mode === "cbc") { for (let j = 0; j < 16; j++) out[i + j] ^= this.chain[j]; this.chain.set(all.subarray(i, i + 16)); } }
+        }
+        this.pending = all.slice(n);
+        return out;
+      }
+      update(data, enc) {
+        if (this.done) throw new (errors().codes.ERR_CRYPTO_INVALID_STATE)("update");
+        const d = bytes(data, enc);
+        if (this.mode === "ctr") return out(this.keystream(d));
+        if (this.mode === "gcm") {
+          if (!this.aadDone) { this.ghash.pad(); this.aadDone = true; }
+          const r = this.keystream(d);
+          this.ghash.update(this.decrypt ? d : r); this.len += d.length;
+          return out(r);
+        }
+        return out(this.blocks(d, this.decrypt && this.padding));
+      }
+      final() {
+        if (this.done) throw new (errors().codes.ERR_CRYPTO_INVALID_STATE)("final");
+        this.done = true;
+        if (this.mode === "ctr") return out(new Uint8Array(0));
+        if (this.mode === "gcm") {
+          if (!this.aadDone) { this.ghash.pad(); this.aadDone = true; }
+          this.ghash.pad(); this.ghash.update(lenBlock(this.aad, this.len));
+          const s = this.ghash.bytes(), tag = new Uint8Array(16);
+          this.aes.crypt(this.j0, 0, tag, 0, false);
+          for (let i = 0; i < 16; i++) tag[i] ^= s[i];
+          if (!this.decrypt) { this.tag = tag.subarray(0, this.tagLength ?? 16); return out(new Uint8Array(0)); }
+          // In constant time, as the HMAC verify above: no early exit on the first differing byte.
+          const want = this.expected;
+          let d = !want || (this.tagLength !== undefined && want.length !== this.tagLength) ? 1 : 0;
+          for (let i = 0; want && i < want.length; i++) d |= want[i] ^ tag[i];
+          if (d) throw new Error("Unsupported state or unable to authenticate data");
+          return out(new Uint8Array(0));
+        }
+        if (!this.decrypt) {
+          let tail = this.pending;
+          if (this.padding) { const n = 16 - (tail.length % 16); tail = new Uint8Array(tail.length + n).fill(n); tail.set(this.pending); }
+          else if (tail.length) throw ossl("Provider routines", "wrong final block length", "ERR_OSSL_WRONG_FINAL_BLOCK_LENGTH", "1C80006B");
+          this.pending = new Uint8Array(0);
+          return out(this.blocks(tail, false));
+        }
+        if (this.pending.length % 16 || (this.padding && !this.pending.length)) throw ossl("Provider routines", "wrong final block length", "ERR_OSSL_WRONG_FINAL_BLOCK_LENGTH", "1C80006B");
+        const last = this.blocks(new Uint8Array(0), false);
+        if (!this.padding) return out(last);
+        const n = last[last.length - 1];
+        if (!n || n > 16 || last.subarray(last.length - n).some((x) => x !== n)) throw ossl("Provider routines", "bad decrypt", "ERR_OSSL_BAD_DECRYPT", "1C800064");
+        return out(last.subarray(0, last.length - n));
+      }
+      setAutoPadding(on) { if (this.done) return false; this.padding = on; return true; }
+      setAAD(data) { if (this.mode !== "gcm" || this.done || this.aadDone) return false; const d = bytes(data); this.ghash.update(d); this.aad += d.length; return true; }
+      getAuthTag() { return !this.decrypt && this.tag ? Buffer.from(this.tag) : undefined; }
+      setAuthTag(tag) {
+        if (this.mode !== "gcm" || !this.decrypt || this.done || this.expected) return false;
+        const t = bytes(tag);
+        if (!(t.length === 4 || t.length === 8 || (t.length >= 12 && t.length <= 16))) throw cppError(TypeError, "ERR_CRYPTO_INVALID_AUTH_TAG", "Invalid authentication tag length: " + t.length);
+        this.expected = Uint8Array.from(t);
+        return true;
+      }
+    }
     return {
-      Hash, Hmac, KeyObjectHandle, RandomBytesJob,
-      getHashes: () => ["RSA-MD5", "RSA-SHA1", "RSA-SHA224", "RSA-SHA256", "RSA-SHA384", "RSA-SHA512", "md5", "sha1", "sha224", "sha256", "sha384", "sha512"],
+      CipherBase,
+      getCipherInfo: (o, nameOrNid, keyLength, ivLength) => {
+        const c = typeof nameOrNid === "number" ? Object.values(CIPHERS).find((x) => x.nid === nameOrNid) : CIPHERS[String(nameOrNid).toLowerCase()];
+        if (!c) return undefined;
+        const iv = c.mode === "ecb" ? undefined : c.mode === "gcm" ? 12 : 16;
+        if (keyLength !== undefined && keyLength !== c.keyLength) return undefined;
+        if (ivLength !== undefined && (c.mode === "gcm" ? ivLength < 1 : ivLength !== iv)) return undefined;
+        Object.assign(o, { mode: c.mode, name: c.name, nid: c.nid, blockSize: c.mode === "ecb" || c.mode === "cbc" ? 16 : 1 });
+        if (iv !== undefined) o.ivLength = ivLength ?? iv;
+        o.keyLength = c.keyLength;
+        return o;
+      },
+      Hash, Hmac, KeyObjectHandle, RandomBytesJob, PBKDF2Job, HKDFJob, ScryptJob, HashJob, HmacJob, SecretKeyGenJob,
+      getHashes: () => ["RSA-MD5", "RSA-SHA1", "RSA-SHA224", "RSA-SHA256", "RSA-SHA3-224", "RSA-SHA3-256", "RSA-SHA3-384", "RSA-SHA3-512", "RSA-SHA384", "RSA-SHA512", "RSA-SHA512/224", "RSA-SHA512/256", "md5", "sha1", "sha224", "sha256", "sha3-224", "sha3-256", "sha3-384", "sha3-512", "sha384", "sha512", "sha512-224", "sha512-256", "shake128", "shake256"],
       getCachedAliases: () => ({}),
-      getCiphers: () => [], getSSLCiphers: () => [], getCurves: () => [],
-      oneShotDigest: (algorithm, id, cache, input, normalized, encId) => { const f = algo(algorithm); if (!f) throw new Error("Digest method not supported"); return out(f().update(bytes(input)).digest(), normalized); },
+      getCiphers: () => Object.keys(CIPHERS).filter((n) => !n.startsWith("id-")).concat(["id-aes128-GCM", "id-aes192-GCM", "id-aes256-GCM"]).sort(),
+      getSSLCiphers: () => [], getCurves: () => [],
+      oneShotDigest: (algorithm, id, cache, input, normalized, encId) => out(digestOf(algorithm, () => new Error("Digest method not supported"))().update(bytes(input)).digest(), normalized),
       createNativeKeyObjectClass: (cb) => {
         class NativeKeyObject { constructor(handle) { this.handle = handle; } }
         return cb(NativeKeyObject);

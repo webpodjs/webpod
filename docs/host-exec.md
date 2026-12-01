@@ -259,7 +259,7 @@ privileges: its OPFS and IndexedDB, same-origin requests with its cookies. So:
 | Signals | a process the shim started gets its signals (Ctrl-C, `kill` in the guest): its handlers run; the app's host processes (`p.kill()`) and the node children of host processes end at any signal, as by the signal's default action; SIGSTOP and SIGTSTP do not stop them |
 | Terminal | the app's host processes have no TTY (`pty` runs in the guest): start interactive CLIs (`npm init`) from a terminal in the guest |
 | Environment | the app's host processes get `PATH`, `HOME`, `hostExec.env` and the spawn's `env`, not the image's environment |
-| `/proc`, `os` | no `/proc/self` of their own; `os.cpus()` is the device's cores, memory figures are estimates |
+| `/proc`, `os` | no `/proc/self` of their own; `os.cpus()` and `os.availableParallelism()` are the device's cores, at most `maxProcesses` − 2 and half of `maxThreads` (worker pools sized by them, jest-worker's or piscina's, fit in the limits); memory figures are estimates |
 | File system | the same files; `fs.watch` reports the FS Worker's change events (the guest's, the page's and other processes' changes too), not inotify's |
 | Locks | `flock` excludes between guest processes, not between the guest and host processes |
 | IPC | `fork()` and `stdio: "ipc"` between host processes, `json` and `advanced` serialization; no handles (`send(message, socket)`); a child with a channel that would run in the guest makes its parent fall back |

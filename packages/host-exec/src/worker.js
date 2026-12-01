@@ -1,7 +1,7 @@
 // A host node process: one dedicated (classic) Worker running Node's own lib on our bindings (design
 // §3). The controller (the SDK's HostExec) drives it with the messages of
 // protocol 1, README.md "Worker protocol":
-//   -> { type: "boot", protocol: 1, mounts, ctl, pids?, tree?, sources?, net?, options? }   <- { type: "booted" } | { type: "error" }
+//   -> { type: "boot", protocol: 1, mounts, ctl, pids?, cpus?, tree?, sources?, net?, options? }   <- { type: "booted" } | { type: "error" }
 //   -> { type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port?, tty?, size?, stdinDemand?, guest? }
 //   -> { type: "signal", signal } | { type: "resize", cols, rows } | { type: "out-closed", fd }   (after start)
 //   <- { type: "out", fd, data } ... { type: "exit", code, signal }  (on port when given, else here)
@@ -163,7 +163,7 @@ async function boot(m) {
     waitGC,
     argv: [EXEC_PATH], env: {}, cwd: "/", umask: 0o22, uid: 0, gid: 0, pid: 0, ppid: 0, execPath: EXEC_PATH,
     // The guest's: the image's libc (node-version.json), so that npm installs what the guest's node can load too.
-    os: { libc: NodeRef.libc ?? { family: "musl", version: "1.2.6" } },
+    os: { libc: NodeRef.libc ?? { family: "musl", version: "1.2.6" }, ...(m.cpus > 0 ? { cpus: m.cpus } : {}) },
     // debug: "post" sends the trace to the controller ({ type: "trace" }; consoles of Workers are not always visible).
     trace: opt.debug === "post" ? (kind, what) => hostPost({ type: "trace", pid: host.pid, text: kind + " " + String(what).slice(0, 300) })
       : opt.debug ? (kind, what) => console.debug("[host-exec " + host.pid + "] " + kind + " " + String(what).slice(0, 300)) : () => {},

@@ -83,11 +83,22 @@ Object.assign(impls, {
       loaded.set(url, (r = { format: res.format, source: s == null ? null : typeof s === "string" ? s : td.decode(s) }));
       return r;
     };
-    const formatFor = (url, attributes) => (hooked() ? hookedLoad(url, attributes).format : formatOf(url));
-    /** A module's text: what the load hooks gave, else the file's. */
-    const textOf = (url) => (hooked() ? hookedLoad(url).source : null) ?? readText(fileURLToPath(url));
+    /** Module sources given as text (node --input-type=module -e, the loader's eval): no file, no load hooks. */
+    const evals = new Map();
+    const formatFor = (url, attributes) => (evals.has(url) ? "module" : hooked() ? hookedLoad(url, attributes).format : formatOf(url));
+    /** A module's text: an eval's, what the load hooks gave, else the file's. */
+    const textOf = (url) => evals.get(url) ?? (hooked() ? hookedLoad(url).source : null) ?? readText(fileURLToPath(url));
     /** A CommonJS file's text, for its export names: the load hooks' source when they gave one. */
     const cjsText = (path) => (hooked() ? loaded.get(pathToFileURL(path).href)?.source : null) ?? readText(path);
+    // import.meta.resolve (initialize_import_meta.js createImportMetaResolve): a module that is not there still has
+    // a URL, the one its ERR_MODULE_NOT_FOUND carries; a second argument only with --experimental-import-meta-resolve.
+    const metaResolve = (specifier, parentURL, base) => {
+      if (parentURL === undefined || !req("internal/options").getOptionValue("--experimental-import-meta-resolve")) parentURL = base;
+      try { return resolve(specifier, parentURL); } catch (e) {
+        if ((e?.code === "ERR_MODULE_NOT_FOUND" || e?.code === "ERR_UNSUPPORTED_DIR_IMPORT") && e.url) return e.url;
+        throw e;
+      }
+    };
     const resolve = (specifier, parentURL, attributes) => {
       if (!hooked()) return req("internal/modules/esm/resolve").defaultResolve(specifier, { parentURL }).url;
       const r = cascaded().resolveSync(specifier, parentURL, attributes ?? { __proto__: null });
@@ -407,7 +418,7 @@ Object.assign(impls, {
         Object.defineProperty(scope, local, { get, set() { throw new TypeError("Assignment to constant variable."); }, enumerable: true });
       }
       const filename = fileURLToPath(m.url);
-      const meta = Object.assign(Object.create(null), { dirname: filename.slice(0, filename.lastIndexOf("/")) || "/", filename, resolve: (s) => resolve(s, m.url), url: m.url });
+      const meta = Object.assign(Object.create(null), { dirname: filename.slice(0, filename.lastIndexOf("/")) || "/", filename, resolve: (s, p) => metaResolve(s, p, m.url), url: m.url });
       const gen = evaluateAs(m.code, filename, m.column)(scope, meta, (getters) => { m.getters = getters; }, named, touch)();
       gen.next();
       m.run = () => { gen.next(); };
@@ -483,7 +494,7 @@ Object.assign(impls, {
       let pre = "__wp_esm_started(" + JSON.stringify(url) + ");";
       if (out.includes("import.meta")) {
         const filename = fileURLToPath(url);
-        pre += "import.meta.url=" + JSON.stringify(url) + ";import.meta.filename=" + JSON.stringify(filename) + ";import.meta.dirname=" + JSON.stringify(filename.slice(0, filename.lastIndexOf("/")) || "/") + ";import.meta.resolve=(s)=>__wp_resolve(s," + JSON.stringify(url) + ");";
+        pre += "import.meta.url=" + JSON.stringify(url) + ";import.meta.filename=" + JSON.stringify(filename) + ";import.meta.dirname=" + JSON.stringify(filename.slice(0, filename.lastIndexOf("/")) || "/") + ";import.meta.resolve=(s,p)=>__wp_resolve(s,p," + JSON.stringify(url) + ");";
       }
       return out.startsWith("#!") ? pre + "//" + out.slice(2) : pre + out;
     };
@@ -515,7 +526,7 @@ Object.assign(impls, {
     const g = globalThis;
     g.__wp_builtin = (id) => Module()._load("node:" + id, null, false);
     g.__wp_require = (path) => Module()._load(path, null, false);
-    g.__wp_resolve = (specifier, parentURL) => resolve(specifier, parentURL);
+    g.__wp_resolve = (specifier, parentURL, base) => metaResolve(specifier, parentURL, base);
     g.__wp_required = (url) => { const m = sync.get(url); evaluate(m); return namespaceOf(m); };
     g.__wp_esm_started = (url) => { nativeStarted.add(url); };
     g.__wp_esm_done = (url, ns) => { native.set(url.slice(11), ns); };
@@ -529,6 +540,14 @@ Object.assign(impls, {
         const ns = await ctx.host.importModule(moduleUrl(url), source);
         return (url.startsWith("webpod-esm:") && native.get(url.slice(11))) || ns;
       } finally { ctx.loop.unref(); }
+    };
+
+    // The cascaded loader's eval(source, url) (evalModuleEntryPoint: --input-type=module -e / --eval of module syntax):
+    // that source as the module at url, imported as any other.
+    const evalModule = async (text, url) => {
+      evals.set(url, String(text));
+      ctx.loop.ref();
+      try { return { __proto__: null, namespace: await ctx.host.importModule(moduleUrl("webpod-esm:" + url), source) }; } finally { ctx.loop.unref(); }
     };
 
     // Scripts: import(x) -> __wp_import(x, <parent>), so it follows Node's rules instead of resolving against the
@@ -586,6 +605,6 @@ Object.assign(impls, {
     Object.defineProperty(NativeFunction.prototype, "constructor", { value: HookedFunction, writable: true, configurable: true, enumerable: false });
     // module.register was called (boot.js routeEsmLoader): its hooks run on node's hooks thread from now on.
     const customize = () => { customized = true; };
-    return { source, resolve, rewriteCJS, rewriteScript, scripts, importModule: g.__wp_import, importSyncForRequire, createRequiredModuleFacade, customize };
+    return { source, resolve, rewriteCJS, rewriteScript, scripts, importModule: g.__wp_import, evalModule, importSyncForRequire, createRequiredModuleFacade, customize };
   },
 });

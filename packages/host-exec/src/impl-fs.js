@@ -5,7 +5,78 @@ const te = new TextEncoder();
 const td = new TextDecoder();
 // uv_dirent_type_t
 const DT = { unknown: 0, file: 1, dir: 2, link: 3, fifo: 4, socket: 5, char: 6, block: 7 };
+const TEMP_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+const tempSuffix = () => Array.from(crypto.getRandomValues(new Uint8Array(6)), (x) => TEMP_CHARS[x % 62]).join("");
 const pathStr = (p) => (typeof p === "string" ? p : p instanceof Uint8Array ? td.decode(p) : String(p));
+
+// fs.cpSync's C++ parts (node_file.cc CpSyncCheckPaths, CpSyncCopyDir, CpSyncOverrideFile; lib/internal/fs/cp/cp-sync.js
+// does the rest), on node's own sync fs, with the checks and errors of lib/internal/fs/cp/cp.js.
+function cpSync(ctx) {
+  const fs = () => ctx.requireBuiltin("fs");
+  const path = () => ctx.requireBuiltin("path");
+  const codes = () => ctx.requireBuiltin("internal/errors").codes;
+  const errno = () => ctx.internalBinding("constants").os.errno;
+  const cpError = (code, message, p, err) => new (codes()[code])({ message, path: p, syscall: "cp", errno: errno()[err], code: err });
+  const statOf = (p, deref) => (deref ? fs().statSync : fs().lstatSync)(p, { bigint: true, throwIfNoEntry: false });
+  const identical = (a, b) => b.ino && b.dev && b.ino === a.ino && b.dev === a.dev;
+  const isSubdir = (src, dest) => { const { resolve, sep } = path(); const s = resolve(src).split(sep).filter(Boolean), d = resolve(dest).split(sep).filter(Boolean); return s.every((x, i) => d[i] === x); };
+  const copyLink = (src, dest, destStat, verbatim) => {
+    const { isAbsolute, resolve, dirname } = path();
+    let target = fs().readlinkSync(src);
+    if (!verbatim && !isAbsolute(target)) target = resolve(dirname(src), target);
+    if (!destStat) return fs().symlinkSync(target, dest);
+    let destTarget;
+    try { destTarget = fs().readlinkSync(dest); } catch (e) { if (e.code === "EINVAL") { fs().unlinkSync(dest); return fs().symlinkSync(target, dest); } throw e; }
+    if (!isAbsolute(destTarget)) destTarget = resolve(dirname(dest), destTarget);
+    if (fs().statSync(src).isDirectory() && isSubdir(target, destTarget)) throw cpError("ERR_FS_CP_EINVAL", "cannot copy " + target + " to a subdirectory of self " + destTarget, dest, "EINVAL");
+    if (fs().statSync(dest).isDirectory() && isSubdir(destTarget, target)) throw cpError("ERR_FS_CP_SYMLINK_TO_SUBDIRECTORY", "cannot overwrite " + destTarget + " with " + target, dest, "EINVAL");
+    fs().unlinkSync(dest);
+    return fs().symlinkSync(target, dest);
+  };
+  const overrideFile = (src, dest, mode, preserveTimestamps) => {
+    fs().unlinkSync(dest);
+    fs().copyFileSync(src, dest, mode);
+    if (preserveTimestamps) { const st = fs().statSync(src); fs().utimesSync(dest, st.atime, st.mtime); }
+  };
+  const copyDir = (src, dest, force, deref, errorOnExist, verbatim, preserveTimestamps) => {
+    if (!statOf(dest, false)) fs().mkdirSync(dest, { recursive: true });
+    for (const name of fs().readdirSync(src)) {
+      const s = src + "/" + name, d = dest + "/" + name;
+      const st = statOf(s, deref), dst = statOf(d, deref);
+      if (st.isDirectory()) copyDir(s, d, force, deref, errorOnExist, verbatim, preserveTimestamps);
+      else if (st.isSymbolicLink()) copyLink(s, d, dst, verbatim);
+      else if (!dst) { fs().copyFileSync(s, d); if (preserveTimestamps) fs().utimesSync(d, Number(st.atimeMs) / 1000, Number(st.mtimeMs) / 1000); }
+      else if (force) overrideFile(s, d, 0, preserveTimestamps);
+      else if (errorOnExist) throw cpError("ERR_FS_CP_EEXIST", d + " already exists", d, "EEXIST");
+    }
+  };
+  return {
+    cpSyncCheckPaths: (src, dest, deref, recursive) => {
+      src = String(src); dest = String(dest);
+      const srcStat = statOf(src, deref);
+      if (!srcStat) throw new (ctx.requireBuiltin("internal/errors").UVException)({ errno: errno().ENOENT ? -errno().ENOENT : -2, code: "ENOENT", syscall: "cp", path: src });
+      const destStat = statOf(dest, deref);
+      if (destStat) {
+        if (identical(srcStat, destStat)) throw cpError("ERR_FS_CP_EINVAL", "src and dest cannot be the same " + dest, dest, "EINVAL");
+        if (srcStat.isDirectory() && !destStat.isDirectory()) throw cpError("ERR_FS_CP_DIR_TO_NON_DIR", "cannot overwrite non-directory " + dest + " with directory " + src, dest, "EISDIR");
+        if (!srcStat.isDirectory() && destStat.isDirectory()) throw cpError("ERR_FS_CP_NON_DIR_TO_DIR", "cannot overwrite directory " + dest + " with non-directory " + src, dest, "ENOTDIR");
+      }
+      if (srcStat.isDirectory() && !recursive) throw cpError("ERR_FS_EISDIR", "Recursive option is required to copy a directory: " + src, src, "EISDIR");
+      if (srcStat.isDirectory() && isSubdir(src, dest)) throw cpError("ERR_FS_CP_EINVAL", "cannot copy " + src + " to a subdirectory of self " + dest, dest, "EINVAL");
+      // A dest parent that is src itself (through a link) is a subdirectory too; a missing parent is made.
+      const { resolve, dirname } = path();
+      const srcParent = resolve(dirname(src));
+      for (let p = resolve(dirname(dest)); p !== srcParent && p !== "/"; p = dirname(p)) {
+        const st = statOf(p, true);
+        if (!st) continue;
+        if (identical(srcStat, st)) throw cpError("ERR_FS_CP_EINVAL", "cannot copy " + src + " to a subdirectory of self " + dest, dest, "EINVAL");
+      }
+      if (!statOf(dirname(resolve(dest)), true)) fs().mkdirSync(dirname(resolve(dest)), { recursive: true });
+    },
+    cpSyncCopyDir: (src, dest, force, deref, errorOnExist, verbatim, preserveTimestamps) => copyDir(String(src), String(dest), force, deref, errorOnExist, verbatim, preserveTimestamps),
+    cpSyncOverrideFile: (src, dest, mode, preserveTimestamps) => overrideFile(String(src), String(dest), mode, preserveTimestamps),
+  };
+}
 
 Object.assign(impls, {
   fs: (ctx, b) => {
@@ -188,7 +259,8 @@ Object.assign(impls, {
       // first, then the parents on ENOENT.
       mkdir: (path, mode, recursive, req) => !vfs.begin ? call(req, "mkdir", path, undefined, () => (recursive ? mkdirp(abs(path), mode) : vfs.mkdir(abs(path), mode)))
         : batched(req, "mkdir", path, undefined, () => (recursive ? vfs.begin("mkdirp", abs(path), mode, (p) => mkdirp(p, mode)) : vfs.begin("mkdir", abs(path), mode)), (x) => (recursive ? x : undefined)),
-      mkdtemp: (prefix, enc, req) => call(req, "mkdtemp", prefix, undefined, () => { for (;;) { const p = prefix + Math.random().toString(36).slice(2, 8); try { vfs.mkdir(p, 0o700); return p; } catch (e) { if (e.code !== "EEXIST") throw e; } } }),
+      // mkdtemp(3): the prefix and six random characters, relative to the cwd as given.
+      mkdtemp: (prefix, enc, req) => call(req, "mkdtemp", prefix, undefined, () => { for (;;) { const p = pathStr(prefix) + tempSuffix(); try { vfs.mkdir(abs(p), 0o700); return encName(p, enc); } catch (e) { if (e.code !== "EEXIST") throw e; } } }),
       rmdir: (path, req) => call(req, "rmdir", path, undefined, () => vfs.rmdir(abs(path))),
       unlink: (path, req) => call(req, "unlink", path, undefined, () => vfs.unlink(abs(path))),
       rename: (from, to, req) => !vfs.begin ? call(req, "rename", from, to, () => vfs.rename(abs(from), abs(to))) : batched(req, "rename", from, to, () => vfs.begin("rename", abs(from), abs(to))),
@@ -234,7 +306,7 @@ Object.assign(impls, {
         throw new (ctx.requireBuiltin("internal/errors").codes.ERR_MODULE_NOT_FOUND)(dir, base && ctx.requireBuiltin("internal/url").fileURLToPath(base), "package");
       },
       getFormatOfExtensionlessFile: (path) => { try { const fd = vfs.open(abs(path), 0, 0); const h = new Uint8Array(4); vfs.read(fd, h, 0, 4, 0); vfs.close(fd); return h[0] === 0 && h[1] === 0x61 && h[2] === 0x73 && h[3] === 0x6d ? 1 : 0; } catch { return 0; } },
-      cpSyncCheckPaths: undefined,
+      ...cpSync(ctx),
     };
   },
   // fs.opendir / Dir (lib/internal/fs/dir.js loads 'fs' first). A handle lists the directory when opened, as one

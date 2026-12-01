@@ -81,7 +81,10 @@ export interface HostExecOptions {
   pool?: number;
   /**
    * Host processes alive at once; more wait for one to exit. Default 8, 6 on constrained devices (with 4, a vite dev
-   * server and vitest started next to it left vitest's forks no slot: they timed out).
+   * server and vitest started next to it left vitest's forks no slot: they timed out). Host processes
+   * report the device's cores as their CPUs (os.cpus(), os.availableParallelism(), navigator.hardwareConcurrency),
+   * at most maxProcesses - 2 and half of maxThreads: worker pools sized by the CPUs (jest-worker, piscina, tinypool)
+   * then fit in the limits.
    */
   maxProcesses?: number;
   /**
@@ -213,6 +216,9 @@ export class HostExecController implements HostExecSide {
   readonly #warm: Promise<HostWorker>[] = [];
   readonly #workers = new Set<HostWorker>();
   readonly #max: number;
+  readonly #maxThreads: number;
+  /** What host processes report as their CPUs (boot's cpus). */
+  readonly #cpus: number;
   #status: HostExecStatus;
   #enabled: boolean;
   #live = 0;
@@ -241,6 +247,10 @@ export class HostExecController implements HostExecSide {
     this.#status = status;
     this.#enabled = status.node === "on";
     this.#max = options.maxProcesses ?? (constrainedDevice() ? 6 : 8);
+    this.#maxThreads = options.maxThreads ?? 2 * this.#max;
+    // The device's cores, but only as many as the worker pools sized by them can start within the limits: jest-worker's
+    // cpus - 1 child processes next to jest and npm, piscina's 1.5 x cpus threads.
+    this.#cpus = Math.max(1, Math.min(globalThis.navigator?.hardwareConcurrency || 1, this.#max - 2, Math.floor(this.#maxThreads / 2)));
     if (this.#pids) Atomics.store(new Int32Array(this.#pids), 0, 300);
   }
 
@@ -593,6 +603,7 @@ export class HostExecController implements HostExecSide {
       wasmModules: { ...this.#wasmModules },
         ctl: rec.ctl,
         pids: this.#pids,
+        cpus: this.#cpus,
         ...(tree ? { tree } : {}),
         ...(sources ? { sources } : {}),
         ...(net ? { net } : {}),
@@ -813,7 +824,7 @@ export class HostExecController implements HostExecSide {
   async #thread(parent: HostWorker, m: Extract<WorkerToPage, { type: "thread" }>): Promise<void> {
     // As node reports a thread that could not start: 'error' (ERR_WORKER_INIT_FAILED), then 'exit' 1.
     const refuse = (reason: string) => m.port.postMessage({ type: "exit", code: 1, error: "ERR_WORKER_INIT_FAILED", reason });
-    const max = this.#o.maxThreads ?? 2 * this.#max;
+    const max = this.#maxThreads;
     if (this.#threads >= max) return refuse(`host mode runs at most ${max} worker threads at once (hostExec.maxThreads)`);
     this.#threads++;
     let w: HostWorker;

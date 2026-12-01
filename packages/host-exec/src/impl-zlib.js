@@ -60,6 +60,15 @@ class WasmInflate {
   end() { this.x.inflateEnd(this.s); for (const p of [this.inPtr, this.outPtr, this.s]) if (p) this.x.free(p); this.s = 0; }
 }
 
+// zlib's configuration_table (deflate.c) by level: good_length, max_lazy, nice_length, max_chain.
+const DEFLATE_CONFIG = [[0, 0, 0, 0], [4, 4, 8, 4], [4, 5, 16, 8], [4, 6, 32, 32], [4, 4, 16, 16], [8, 16, 32, 32], [8, 16, 128, 128], [8, 32, 128, 256], [32, 128, 258, 1024], [32, 258, 258, 4096]];
+// zlib's slide_hash on pako's deflate state.
+function slideHash(s) {
+  const w = s.w_size;
+  for (let p = 0; p < s.hash_size; p++) { const m = s.head[p]; s.head[p] = m >= w ? m - w : 0; }
+  for (let p = 0; p < w; p++) { const m = s.prev[p]; s.prev[p] = m >= w ? m - w : 0; }
+}
+
 Object.assign(impls, {
   zlib: (ctx, b) => {
     const { inflate: I, deflate: D, ZStream, crc32: crc, messages } = pakoZlib;
@@ -170,9 +179,27 @@ Object.assign(impls, {
           });
         });
       }
+      // zlib's deflateParams on pako's state (pako has none). node_zlib.cc's SetParams: deflate and deflate-raw only.
       params(level, strategy) {
-        if (level === this.args[1] && strategy === this.args[3]) return;
-        throw ctx.unsupported?.("zlib params()") ?? new Error("zlib params() is not supported in host mode");
+        if (this.mode !== DEFLATE && this.mode !== DEFLATERAW) return;
+        const s = this.strm.state, kind = (l) => (l === 0 ? 0 : l <= 3 ? 1 : 2);
+        if (level === -1) level = 6;
+        if (!(level >= 0 && level <= 9) || !(strategy >= 0 && strategy <= 4)) return this.fail(-2, "Failed to set parameters");
+        // node flushed (Z_SYNC_FLUSH) first: a change of the compression function has nothing left to flush.
+        if ((strategy !== s.strategy || kind(s.level) !== kind(level)) && s.last_flush !== -2) {
+          if (D.deflate(this.strm, 5 /* Z_BLOCK */) === -2) return this.fail(-2, "Failed to set parameters");
+          if (this.strm.avail_in || s.strstart - s.block_start + s.lookahead) return;
+        }
+        if (s.level !== level) {
+          if (s.level === 0 && s.matches !== 0) {
+            if (s.matches === 1) slideHash(s);
+            else s.head.fill(0);
+            s.matches = 0;
+          }
+          s.level = level;
+          [s.good_match, s.max_lazy_match, s.nice_match, s.max_chain_length] = DEFLATE_CONFIG[level];
+        }
+        s.strategy = strategy;
       }
       reset() { if (this.w) this.w.reset(); else if (this.isDeflate()) D.deflateReset(this.strm); else I.inflateReset(this.strm); }
       close() {

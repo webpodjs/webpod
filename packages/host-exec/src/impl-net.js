@@ -249,11 +249,94 @@ Object.assign(impls, {
     return { TLSWrap, wrap: (handle, context, isServer) => new TLSWrap(handle, isServer), HAVE_SSL_TRACE: 0 };
   },
 
+  // internalBinding('block_list') (node_sockaddr.cc): SocketAddress handles (inet_pton / uv_inet_ntop forms) and
+  // net.BlockList's rules, an IPv4 address and its IPv4-mapped IPv6 form matching each other.
+  block_list: (ctx) => {
+    const AF_INET = 2, AF_INET6 = 10;
+    const invalid = () => Object.assign(new Error("Invalid socket address"), { code: "ERR_INVALID_ADDRESS" });
+    const v4 = (s) => { const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(s); if (!m || m.slice(1).some((x) => (x.length > 1 && x[0] === "0") || Number(x) > 255)) return null; return m.slice(1).map(Number); };
+    // 16 bytes of an IPv6 address, or null.
+    const v6 = (s) => {
+      const m = /^(.*:)(\d+\.\d+\.\d+\.\d+)$/.exec(s);
+      if (m) { const t = v4(m[2]); if (!t) return null; s = m[1] + ((t[0] << 8) | t[1]).toString(16) + ":" + ((t[2] << 8) | t[3]).toString(16); }
+      const halves = s.split("::");
+      if (halves.length > 2) return null;
+      const part = (h) => (h ? h.split(":") : []);
+      const head = part(halves[0]), rest = halves.length === 2 ? part(halves[1]) : [];
+      if (halves.length === 2 && head.length + rest.length > 7) return null;
+      const groups = halves.length === 2 ? [...head, ...Array(8 - head.length - rest.length).fill("0"), ...rest] : head;
+      if (groups.length !== 8 || groups.some((g) => !/^[0-9a-f]{1,4}$/i.test(g))) return null;
+      return groups.map((g) => parseInt(g, 16));
+    };
+    // uv_inet_ntop's AF_INET6 (BIND's): the longest run of zero words as ::, IPv4-mapped and -compatible dotted.
+    const ntop6 = (w) => {
+      let best = { base: -1, len: 0 }, cur = { base: -1, len: 0 };
+      for (let i = 0; i < 8; i++) {
+        if (w[i] === 0) { if (cur.base < 0) cur = { base: i, len: 1 }; else cur.len++; }
+        else if (cur.base >= 0) { if (best.base < 0 || cur.len > best.len) best = cur; cur = { base: -1, len: 0 }; }
+      }
+      if (cur.base >= 0 && (best.base < 0 || cur.len > best.len)) best = cur;
+      if (best.base >= 0 && best.len < 2) best = { base: -1, len: 0 };
+      let out = "";
+      for (let i = 0; i < 8; i++) {
+        if (best.base >= 0 && i >= best.base && i < best.base + best.len) { if (i === best.base) out += ":"; continue; }
+        if (i) out += ":";
+        if (i === 6 && best.base === 0 && (best.len === 6 || (best.len === 5 && w[5] === 0xffff))) { out += [w[6] >> 8, w[6] & 255, w[7] >> 8, w[7] & 255].join("."); break; }
+        out += w[i].toString(16);
+      }
+      if (best.base >= 0 && best.base + best.len === 8) out += ":";
+      return out;
+    };
+    class SocketAddress {
+      constructor(address, port, type, flowlabel) {
+        const s = String(address);
+        const w = type === AF_INET ? v4(s) : v6(s);
+        if (!w) throw invalid();
+        Object.assign(this, { type, port, flow: type === AF_INET ? 0 : flowlabel, words: type === AF_INET ? [0, 0, 0, 0, 0, 0xffff, (w[0] << 8) | w[1], (w[2] << 8) | w[3]] : w });
+        this.text = type === AF_INET ? w.join(".") : ntop6(w);
+      }
+      detail(o) { return Object.assign(o, { address: this.text, port: this.port, family: this.type, flowlabel: this.flow }); }
+      flowlabel() { return this.flow; }
+      // A 128-bit value; IPv4 as its IPv4-mapped IPv6 form, so that the two match.
+      key() { return this.words.reduce((n, x) => (n << 16n) | BigInt(x), 0n); }
+    }
+    const fam = (a) => (a.type === AF_INET ? "IPv4" : "IPv6");
+    class BlockList {
+      constructor() { this.rules = []; }
+      addAddress(a) { this.rules.unshift({ text: "Address: " + fam(a) + " " + a.text, test: (k) => k === a.key() }); }
+      addRange(a, b) {
+        if (a.key() > b.key()) return false;
+        this.rules.unshift({ text: "Range: " + fam(a) + " " + a.text + "-" + b.text, test: (k) => k >= a.key() && k <= b.key() });
+        return true;
+      }
+      addSubnet(a, prefix) {
+        const bits = a.type === AF_INET ? prefix + 96 : prefix, mask = bits === 0 ? 0n : ((1n << BigInt(bits)) - 1n) << BigInt(128 - bits);
+        this.rules.unshift({ text: "Subnet: " + fam(a) + " " + a.text + "/" + prefix, test: (k) => (k & mask) === (a.key() & mask) });
+      }
+      check(a) { const k = a.key(); return this.rules.some((r) => r.test(k)); }
+      getRules() { return this.rules.map((r) => r.text); }
+    }
+    return { BlockList, SocketAddress, AF_INET, AF_INET6 };
+  },
+
   cares_wrap: (ctx, b) => {
     class GetAddrInfoReqWrap { getAsyncId() { return (this._id ??= asyncIds++); } }
     class GetNameInfoReqWrap { getAsyncId() { return (this._id ??= asyncIds++); } }
     class QueryReqWrap { getAsyncId() { return (this._id ??= asyncIds++); } }
-    const noQuery = () => UV_ENOTSUP;
+    // dns.resolve4 / resolve6 (and Resolver's): the addresses getaddrinfo finds, as c-ares would answer A and AAAA,
+    // asynchronously (none: ENOTFOUND); TTLs 0. Other record types need a DNS server: HostUnsupported.
+    const addressQuery = (v6) => function (req, name) {
+      ctx.loop.ref();
+      const done = (list) => {
+        ctx.loop.refs--;
+        const found = list.filter((a) => a.includes(":") === v6);
+        ctx.loop.callback(() => (found.length ? req.oncomplete(0, found, req.ttl ? found.map(() => 0) : undefined) : req.oncomplete("ENOTFOUND")));
+      };
+      if (!ctx.host.net) ctx.host.defer(() => done([]));
+      else ctx.host.net.lookup(name, v6 ? 6 : 4, done);
+      return 0;
+    };
+    const noQuery = (q) => () => { throw ctx.unsupported?.("dns " + q) ?? new Error("dns " + q + " is not supported in host mode"); };
     class ChannelWrap {
       constructor(timeout, tries) { this.servers = []; }
       getServers() { return this.servers; }
@@ -262,7 +345,9 @@ Object.assign(impls, {
       cancel() {}
       getAsyncId() { return (this._id ??= asyncIds++); }
     }
-    for (const q of ["getHostByAddr", "queryA", "queryAny", "queryAaaa", "queryCaa", "queryCname", "queryMx", "queryNaptr", "queryNs", "queryPtr", "querySrv", "querySoa", "queryTlsa", "queryTxt"]) ChannelWrap.prototype[q] = noQuery;
+    for (const q of ["getHostByAddr", "queryAny", "queryCaa", "queryCname", "queryMx", "queryNaptr", "queryNs", "queryPtr", "querySrv", "querySoa", "queryTlsa", "queryTxt"]) ChannelWrap.prototype[q] = noQuery(q);
+    ChannelWrap.prototype.queryA = addressQuery(false);
+    ChannelWrap.prototype.queryAaaa = addressQuery(true);
     return {
       ...b, GetAddrInfoReqWrap, GetNameInfoReqWrap, QueryReqWrap, ChannelWrap,
       getaddrinfo: (req, hostname, family, hints, order) => {
