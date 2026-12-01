@@ -15,6 +15,10 @@ export const cases = [
   // jest's createProcessObject calls every constructor on process's prototype chain (R2, quill): an ES class cannot be.
   { name: "process-ctor", args: ["-e", "const out = []; let p = process; while (p) { const c = Object.prototype.hasOwnProperty.call(p, 'constructor') ? p.constructor : null; if (typeof c === 'function') { try { c.call(Object.create(c.prototype)); out.push(c.name + ':call'); } catch (e) { out.push(c.name + ':' + e.constructor.name); } } p = Object.getPrototypeOf(p); } console.log(out.join(' '), process.constructor.name, Object.getPrototypeOf(process) === process.constructor.prototype, process instanceof require('events'));"], stdout: "process:call EventEmitter:call Object:call process true true\n" },
 
+  // The Worker's global self is a getter on WorkerGlobalScope.prototype: assigning it fails in strict code (vitest's jsdom
+  // environment copies the window's keys onto globalThis, self among them). In node it is no global at all.
+  { name: "self-assign", args: ["-e", "'use strict'; globalThis.self = 1; globalThis.location = 2; globalThis.name = 3; const l = location; delete globalThis.location; console.log(self, l, name, typeof location); globalThis.location = l; console.log(location)"], stdout: "1 2 3 undefined\n2\n" },
+
   // ---- worker_threads (src/impl-worker.js): each thread is a host Worker of its own ----
   {
     name: "thread-data",
