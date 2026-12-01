@@ -140,6 +140,17 @@ test("boot options: data crosses, the listed callbacks stay here, other function
   assert.throws(() => splitBootOptions({ backend: {} }, "https://exec.example"), (e) => e.code === "UNSUPPORTED" && /boot without executionOrigin/.test(e.message));
 });
 
+test("boot options: an object given twice is no cycle; a cycle is refused", () => {
+  const onLog = () => {};
+  const log = { onLog };
+  const { spec, callbacks } = splitBootOptions({ engine: { manifestUrl: "/m", fs: { url: "/fs.js", init: {}, options: log }, net: { url: "/net.js", options: log } } }, "https://exec.example");
+  assert.deepEqual(spec.engine, { manifestUrl: "/m", fs: { url: "/fs.js", init: {}, options: {} }, net: { url: "/net.js", options: {} } });
+  assert.deepEqual(Object.keys(callbacks).sort(), ["engine.fs.options.onLog", "engine.net.options.onLog"]);
+  const init = { podId: "a" };
+  init.self = init;
+  assert.throws(() => splitBootOptions({ engine: { manifestUrl: "/m", fs: { url: "/fs.js", init } } }, "https://exec.example"), (e) => e.code === "EINVAL" && /engine\.fs\.init\.self: circular/.test(e.message));
+});
+
 test("boot options: hostExec crosses as data, its onLog stays here, what cannot cross is refused with a hint", () => {
   const onLog = () => {};
   const tree = new ArrayBuffer(8);

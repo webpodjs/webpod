@@ -64,14 +64,19 @@ export function splitBootOptions(options: BootOptions, origin: string): { spec: 
     }
     if (typeof value !== "object" || value === null || ArrayBuffer.isView(value) || value instanceof ArrayBuffer || value instanceof Blob) return value;
     if (seen.has(value)) throw new WebPodError("EINVAL", `${path}: circular`);
+    // The objects on the way from the root: one given twice (the same options for both Workers) is no cycle.
     seen.add(value);
-    if (Array.isArray(value)) return value.map((v, i) => walk(v, `${path}[${i}]`, seen));
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value)) {
-      const w = walk(v, path ? `${path}.${k}` : k, seen);
-      if (w !== undefined) out[k] = w;
+    try {
+      if (Array.isArray(value)) return value.map((v, i) => walk(v, `${path}[${i}]`, seen));
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value)) {
+        const w = walk(v, path ? `${path}.${k}` : k, seen);
+        if (w !== undefined) out[k] = w;
+      }
+      return out;
+    } finally {
+      seen.delete(value);
     }
-    return out;
   };
   const { executionOrigin: _url, ...rest } = options;
   return { spec: walk(rest, "", new Set()) as Record<string, unknown>, callbacks };
