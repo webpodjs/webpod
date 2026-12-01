@@ -31,4 +31,20 @@ if (typeof navigator !== "undefined" && /AppleWebKit\//.test(navigator.userAgent
     // written, so its pages are not committed; the previous one becomes garbage.
     if (++instantiations % 32 === 0) Module.webpodGcPressure = new ArrayBuffer(32 << 20);
   };
+  // JavaScriptCore keeps a thread's heap access while it waits in memory.atomic.wait, so a garbage
+  // collection of that thread's heap cannot end until the thread allocates again, and the page's GC
+  // helper threads (one fewer than the cores, shared by every Worker) wait with it meanwhile. Idle
+  // engine threads in the middle of a collection (the pressure above, then a halted vCPU) held every
+  // helper, and a collection a host process waited for (a WebAssembly.Memory past JSC's 8 fast
+  // memories, a Worker's heap shutting down) never ended: vite dev never listened. A futex
+  // wait that times out, at least every 100 ms in a thread that waits for long
+  // (emsdk-futex-cap.patch), calls this (emsdk-futex-gc.patch, webpod-lib.js): an ArrayBuffer's
+  // extra memory report is where JSC lets the thread take its collection to the end.
+  let futexIdleAt = 0;
+  Module.webpodFutexTimedOut = () => {
+    const now = performance.now();
+    if (now - futexIdleAt < 50) return;
+    futexIdleAt = now;
+    Module.webpodFutexIdle = new ArrayBuffer(4096);
+  };
 }
