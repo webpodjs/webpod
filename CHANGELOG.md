@@ -65,13 +65,13 @@ every commit.
 
 - **A first boot from a boot snapshot starts sooner**: the engine starts (QEMU up to
   its channels) while the FS Worker imports the image's boot snapshot and restores the data disk
-  from it, and attaches its devices once that is done; the FS Worker starts while `boot.json`
-  loads, and opens the volumes with the image manifest's fetch, the OPFS probe and the pod lock at
-  once. A first visit from node-fast's boot snapshot reaches the agent about 0.45 s sooner in
-  Playwright's Chromium (median 4.47 s before, 4.03 s after) and 0.5 s in its WebKit (5.55 s,
-  5.03 s). WebKit's one-time OPFS cost on a page's first pod (0.3–0.55 s on the iOS simulators, about a
-  second in Playwright's WebKit, whatever the origin's OPFS holds) stays: with `engine.fs` as a
-  factory the engine starts meanwhile (`docs/deploy.md`, "Storage").
+  from it, and attaches its devices once that is done; the FS Worker starts while `boot.json` loads,
+  and opens the volumes with the image manifest's fetch, the OPFS probe and the pod lock at once. A
+  first visit from node-fast's boot snapshot reaches the agent about 0.45 s sooner in Playwright's
+  Chromium (median 4.47 s before, 4.03 s after) and 0.5 s in its WebKit (5.55 s, 5.03 s). WebKit's
+  one-time OPFS cost on a page's first pod (0.3–0.55 s on the iOS simulators, about a second in
+  Playwright's WebKit, whatever the origin's OPFS holds) stays: with `engine.fs` as a factory the
+  engine starts meanwhile (`docs/deploy.md`, "Storage").
 
 - **Pods of an origin share their snapshot chunks**: with OPFS, the chunks of
   snapshots (data disk, workspace, RAM, device state) go to one store per origin,
@@ -132,11 +132,11 @@ every commit.
   or the app's own) WebKit refused a Worker started from it again ("Worker load was blocked by
   Cross-Origin-Embedder-Policy"; pnpm's threads in host mode). The plugin's dev and preview
   servers set them on every response.
-- **The engine could stop at boot with "Out of bounds memory access"**: a race in
-  emscripten 3.1.50's synchronous proxied calls (the caller's context freed before the call was
-  signalled done) made WebKit's engine stop now and then under a full CPU (twice in 0.2.0-rc.0's e2e; the race is in
-  every engine so far); signalled before the unlock now, as emscripten does since PR (an engine
-  rebuild, `engines/qemu-wasm/emsdk-proxy-finish.patch`).
+- **The engine could stop at boot with "Out of bounds memory access"**: a race in emscripten
+  3.1.50's synchronous proxied calls (the caller's context freed before the call was signalled done)
+  made WebKit's engine stop now and then under a full CPU (twice in 0.2.0-rc.0's e2e; the race is in
+  every engine so far); signalled before the unlock now, as emscripten does since PR (an
+  engine rebuild, `engines/qemu-wasm/emsdk-proxy-finish.patch`).
 
 ### Known issues
 
@@ -144,11 +144,11 @@ every commit.
   node-fast's fallback table sends `next` (`AsyncLocalStorage` does not follow `await`), native
   builds (`**/node-gyp/**`), `oxlint` (no wasm build of its binding) and jest (`jest`,
   `jest-worker`: its test files run in `vm` contexts) to the guest; `AsyncLocalStorage` across
-  `await` and ES module graphs with an import cycle fall back to it too. Host processes have no
-  `vm` contexts before 0.3.0, and a tool that catches the error does not fall back: vitest's
-  `jsdom` environment fails on the host (its `happy-dom` one works), so use `happy-dom` or list
-  `vitest` in the project's `.webpod/host-exec.json` to run such tests in the guest. Host processes and the guest's
-  processes cannot connect to each other's unix sockets.
+  `await` and ES module graphs with an import cycle fall back to it too. Host processes have no `vm`
+  contexts before 0.3.0, and a tool that catches the error does not fall back: vitest's `jsdom`
+  environment fails on the host (its `happy-dom` one works), so use `happy-dom` or list `vitest` in
+  the project's `.webpod/host-exec.json` to run such tests in the guest. Host processes and the
+  guest's processes cannot connect to each other's unix sockets.
 - **Host processes in Safari and Firefox: V8's stack trace API is emulated**:
   `Error.prepareStackTrace` gets CallSites and `Error.captureStackTrace` works there too (depd,
   callsites, source-map-support; pnpm), but the CallSites know no receiver (`getTypeName()` is
