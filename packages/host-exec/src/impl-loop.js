@@ -25,9 +25,11 @@ export class Loop {
     let r;
     const outer = this.inCallback;
     this.inCallback = true;
+    const t0 = outer ? 0 : hostNow();
     try { r = fn(...args); } catch (e) { this.ctx.fatal(e, false); }
     try { this.tick(); } catch (e) { this.ctx.fatal(e, false); }
     this.inCallback = outer;
+    if (!outer && this.ctx.host?.stats) { this.ctx.host.stats.busyMs += hostNow() - t0; this.ctx.host.stats.callbacks++; }
     this.schedule();
     return r;
   }

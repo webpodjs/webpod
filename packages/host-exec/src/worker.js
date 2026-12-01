@@ -55,7 +55,17 @@ async function boot(m) {
     ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
   const errmap = new Map(NodeRef.uv.errmap); // [-errno, [name, message]]
+  // WEBPOD_HOST_STATS: where the process's time went, posted as a trace at its exit.
+  const stats = { t0: performance.now(), busyMs: 0, callbacks: 0, p9: { calls: 0, posts: 0, waits: 0, waitMs: 0, bytesOut: 0 } };
+  const reportStats = (code) => {
+    if (!host.env.WEBPOD_HOST_STATS) return;
+    const r = (x) => Math.round(x);
+    const n = host.net?.stats?.();
+    const out = { pid: host.pid, argv: host.argv.slice(1, 3).join(" ").slice(0, 80), code, wallMs: r(performance.now() - stats.t0), busyMs: r(stats.busyMs), callbacks: stats.callbacks, p9: { ...stats.p9, waitMs: r(stats.p9.waitMs) }, ...(n ? { net: n } : {}) };
+    hostPost({ type: "trace", pid: host.pid, text: "stats " + JSON.stringify(out) });
+  };
   const host = {
+    stats,
     argv: [EXEC_PATH], env: {}, cwd: "/", umask: 0o22, uid: 0, gid: 0, pid: 0, ppid: 0, execPath: EXEC_PATH,
     // debug: "post" sends the trace to the controller ({ type: "trace" }; consoles of Workers are not always visible).
     trace: opt.debug === "post" ? (kind, what) => hostPost({ type: "trace", pid: host.pid, text: kind + " " + String(what).slice(0, 300) })
@@ -99,18 +109,22 @@ async function boot(m) {
   const drains = [];
   const p9mount = ({ prefix, session: s, events }) => {
     const tx = new RingProducer(s.memory, s.req), rx = new RingConsumer(s.memory, s.rep);
+    const st = host.stats.p9;
     // post() sends without waiting: the server answers in order, so the replies of posted requests come first and
     // go to their callbacks when call() or drain() reads them.
     const posted = [];
     const nextReply = (block) => {
       let r = rx.tryPop();
       if (r || !block) return r;
+      const t0 = performance.now();
+      try {
       if (clientSpin) { const until = performance.now() + clientSpin; do { r = rx.tryPop(); if (r) return r; } while (performance.now() < until); }
       for (;;) {
         r = rx.tryPop();
         if (r) return r;
         if (rx.prepareWait()) { const [w, i, v] = rx.waitTarget(); Atomics.wait(w, i, v, 1000); }
       }
+      } finally { st.waits++; st.waitMs += performance.now() - t0; }
     };
     const send = (msg) => {
       while (!tx.tryPush(msg)) {
@@ -120,8 +134,8 @@ async function boot(m) {
       }
     };
     const drain = () => { while (posted.length) posted.shift()?.(nextReply(true)); };
-    const call = (msg) => { send(msg); drain(); return nextReply(true); };
-    const post = (msg, onReply) => { send(msg); posted.push(onReply ?? (() => {})); };
+    const call = (msg) => { st.calls++; st.bytesOut += msg.length; send(msg); drain(); return nextReply(true); };
+    const post = (msg, onReply) => { st.posts++; st.bytesOut += msg.length; send(msg); posted.push(onReply ?? (() => {})); };
     drains.push(drain);
     const pipeline = opt.pipeline !== false;
     const vfs = new P9Vfs({
@@ -374,6 +388,7 @@ async function boot(m) {
 
   host.exit = (code) => {
     drainAll(); // posted writes and clunks answered before the process is gone
+    reportStats(code);
     host.net?.bye(); // its sockets' last data reaches the net Worker before it closes them
     sink({ type: "exit", code, signal: null });
   };
@@ -413,6 +428,7 @@ async function boot(m) {
   });
   return (s) => {
     Object.assign(host, { argv: s.argv, env: s.env ?? {}, cwd: s.cwd ?? "/", pid: s.pid, ppid: s.ppid ?? 0, stdin: s.stdin ?? null });
+    stats.t0 = performance.now();
     if (Array.isArray(s.tty)) host.tty = [0, 1, 2].map((i) => !!s.tty[i]);
     if (s.size) host.winsize = { cols: s.size.cols | 0, rows: s.size.rows | 0 };
     stdinDemand = s.stdinDemand === true;
