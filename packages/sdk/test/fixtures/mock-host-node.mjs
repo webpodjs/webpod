@@ -25,6 +25,15 @@ parentPort.on("message", (m) => {
 
 async function run(m) {
   const report = (x, t) => (m.port ? m.port.postMessage(x, t) : parentPort.postMessage(x, t));
+  // A worker_threads thread (boot.thread): answers the first message on its environment port with what it was
+  // started with, then exits with code 3 (or hangs, for "thread-hang" threads).
+  if (boot.thread) {
+    m.thread.envPort.once("message", (x) => {
+      m.thread.envPort.postMessage({ got: x, tid: boot.thread.tid, name: boot.thread.name, pid: m.pid, ppid: m.ppid, argv: m.argv, env: m.env, cwd: m.cwd, bcPrefix: m.thread.bcPrefix, mounts: boot.mounts.map((b) => b.prefix) });
+      if (x !== "hang") report({ type: "exit", code: 3 });
+    });
+    return;
+  }
   const out = (fd, s) => report({ type: "out", fd, data: te.encode(s) });
   const exit = (code) => report({ type: "exit", code, signal: null });
   if (m.argv[1]?.endsWith("npm-cli.js")) {
@@ -83,6 +92,21 @@ async function run(m) {
       out(1, td.decode(new Uint8Array(boot.ctl, 12, n).slice()) + "\n");
     } else if (op === "unlisten") parentPort.postMessage({ type: "unlisten", req: x[0] });
     else if (op === "sleep") await new Promise((r) => setTimeout(r, x[0]));
+    else if (op === "thread") {
+      // [op, message, end?]: starts thread 1, sends message on its environment port, prints the answer and its exit.
+      const env = new MessageChannel(), ctl = new MessageChannel();
+      parentPort.postMessage({ type: "thread", tid: 1, name: "T", env: { A: "1" }, execArgv: ["--x"], cwd: m.cwd, envPort: env.port2, port: ctl.port2, threadIds: new SharedArrayBuffer(4), bcPrefix: "p:" }, [env.port2, ctl.port2]);
+      env.port1.postMessage(x[0]);
+      const answer = await new Promise((r) => env.port1.once("message", r));
+      out(1, JSON.stringify(answer) + "\n");
+      if (x[0] !== "hang") {
+        const st = await new Promise((r) => ctl.port1.once("message", r));
+        out(1, JSON.stringify(st) + "\n");
+        if (x[1] !== false) parentPort.postMessage({ type: "thread-end", tid: 1 });
+      }
+      env.port1.close();
+      ctl.port1.close();
+    }
     else if (op === "crash") return parentPort.postMessage({ type: "error", message: x[0] });
     else if (op === "spawn") {
       const c = x[0], pid = Atomics.add(pids, 0, 1), ch = new MessageChannel();

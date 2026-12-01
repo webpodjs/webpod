@@ -158,6 +158,10 @@ export interface HostWorker {
   abort?: () => void;
   pid?: number;
   ppid?: number;
+  /** Who its sessions are checked as. */
+  identity?: HostIdentity;
+  /** Its process's worker_threads threads it started, by threadId (Workers of their own). */
+  threads?: Map<number, HostWorker>;
   dead: boolean;
 }
 
@@ -434,6 +438,8 @@ export class HostExecController implements HostExecSide {
     if (w.netId) this.#backend.hostNet?.close(w.netId);
     for (const l of w.listens?.values() ?? []) if (l.guest !== null) this.#backend.hostListen?.unlisten(l.guest);
     w.listens?.clear();
+    for (const t of w.threads?.values() ?? []) this.#retire(t);
+    w.threads?.clear();
   }
 
   #fill(): void {
@@ -445,7 +451,7 @@ export class HostExecController implements HostExecSide {
     }
   }
 
-  async #boot(identity = this._identity()): Promise<HostWorker> {
+  async #boot(identity = this._identity(), thread?: { tid: number; name: string }): Promise<HostWorker> {
     const sessions = this.#sessions!;
     const client = `h${++this.#clients}`;
     const [session, tree, sources] = await Promise.all([sessions.open(client, identity), this.#loadTree(), this.#loadSources()]);
@@ -455,7 +461,7 @@ export class HostExecController implements HostExecSide {
     }
     const url = this.#o.workerUrl!;
     const w = (this.#o.createWorker ?? ((u) => new Worker(u) as unknown as HostWorkerLike))(url);
-    const rec: HostWorker = { w, session, ctl: new SharedArrayBuffer(SYNC_HEADER + (this.#o.syncBufferBytes ?? 16 << 20)), dead: false };
+    const rec: HostWorker = { w, session, identity, ctl: new SharedArrayBuffer(SYNC_HEADER + (this.#o.syncBufferBytes ?? 16 << 20)), dead: false };
     // Its 9P session failed in the FS Worker: the process ends (exit 70), the Worker is retired.
     session.onerror = (message) => {
       this.#log("warn", `host-exec: session ${client} failed: ${message}`);
@@ -505,6 +511,7 @@ export class HostExecController implements HostExecSide {
         ...(sources ? { sources } : {}),
         ...(net ? { net } : {}),
         ...(this.#o.workerOptions ? { options: this.#o.workerOptions } : {}),
+        ...(thread ? { thread } : {}),
       },
       [...(net ? [net] : []), ...(session.events ? [session.events] : [])],
     );
@@ -578,6 +585,14 @@ export class HostExecController implements HostExecSide {
         );
       case "unlisten":
         return this.#unlisten(rec, m.req);
+      case "thread":
+        return void this.#thread(rec, m).catch((e) => this.#log("warn", `host-exec: thread ${m.tid} of ${rec.pid}: ${(e as Error).message}`));
+      case "thread-end": {
+        const t = rec.threads?.get(m.tid);
+        rec.threads?.delete(m.tid);
+        if (t) this.#retire(t);
+        return;
+      }
       default:
         rec.report?.(m);
     }
@@ -641,6 +656,38 @@ export class HostExecController implements HostExecSide {
     rec.listens!.delete(req);
     if (rec.netId) this.#backend.hostNet?.unlisten?.(rec.netId, l.port);
     if (l.guest !== null) this.#backend.hostListen?.unlisten(l.guest);
+  }
+
+  /**
+   * A worker_threads thread of `parent`'s process: a Worker booted as a thread, with the process's pid and its own
+   * sessions; it ends with the process (#retire). Threads do not count against maxProcesses.
+   */
+  async #thread(parent: HostWorker, m: Extract<WorkerToPage, { type: "thread" }>): Promise<void> {
+    let w: HostWorker;
+    try {
+      w = await this.#boot(parent.identity, { tid: m.tid, name: m.name });
+    } catch (e) {
+      m.port.postMessage({ type: "out", fd: 2, data: te.encode(`webpod: cannot start a thread: ${(e as Error).message}\n`) });
+      m.port.postMessage({ type: "exit", code: 1 });
+      throw e;
+    }
+    if (parent.dead) return this.#retire(w);
+    (parent.threads ??= new Map()).set(m.tid, w);
+    w.pid = parent.pid;
+    w.ppid = parent.ppid;
+    w.report = (r) => {
+      if (r.type === "error") {
+        this.#log("warn", `host-exec: thread ${m.tid} of ${parent.pid} failed: ${r.message}`);
+        parent.threads?.delete(m.tid);
+        this.#retire(w);
+      }
+    };
+    const o = this.#o;
+    const thread = { envPort: m.envPort, threadIds: m.threadIds, bcPrefix: m.bcPrefix, ...(m.shareEnv ? { shareEnv: m.shareEnv } : {}) };
+    w.w.postMessage(
+      { type: "start", argv: [this.#execPath, ...m.execArgv], env: m.env ?? {}, cwd: m.cwd, pid: parent.pid ?? 0, ppid: parent.ppid ?? 1, uid: parent.identity?.uid ?? o.uid ?? 0, gid: parent.identity?.gid ?? o.gid ?? 0, stdin: null, port: m.port, thread },
+      [m.port, m.envPort],
+    );
   }
 
   /** A child of a host process; `port` is its owner's end. Resolves once it is started. */
