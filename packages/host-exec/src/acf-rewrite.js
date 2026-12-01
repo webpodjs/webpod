@@ -102,10 +102,12 @@ export function acfEdits(src, ast, parse, { topLevel = true } = {}) {
   return edits;
 }
 
-/** Applies edits that do not overlap (an insertion at the start of a replaced range goes before it). */
+/** Applies edits that do not overlap (an insertion at the start of a replaced range goes before it), in one pass. */
 export function applyEdits(src, edits) {
-  const sorted = [...edits].sort((a, b) => b[0] - a[0] || b[1] - a[1]);
-  let out = src;
-  for (const [s, e, t] of sorted) out = out.slice(0, s) + t + out.slice(e);
-  return out;
+  const sorted = [...edits].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const parts = [];
+  let at = 0;
+  for (const [s, e, t] of sorted) { parts.push(src.slice(at, s), t); at = e; }
+  parts.push(src.slice(at));
+  return parts.join("");
 }

@@ -14,6 +14,8 @@
 //                                          cmds.json: [{ name, args, env?, timeoutMs?, compare? }] (args after node,
 //                                          no .bin links; compare: "code" for the exit code only, as test runners print times)
 //     --wasm-cache <dir>                   the substitutes' wasm packages (<dir>/<pkg>@<version>/), for no network
+//     PROJECT_SKIP=<regex>                 paths not packed (/node_modules/...: source maps, native builds)
+//     PROJECT_OVERLAY=<dir>                files packed over the project's
 //   node test/run.mjs --serve [port]       only serve; open http://localhost:<port>/test/page.html (?only=a,b)
 // Needs dist/ (npm run build) and Playwright's browsers (npx playwright install chromium webkit); --net also
 // packages/net-worker/dist (sh packages/net-worker/build.sh).
@@ -128,11 +130,13 @@ if (projectMode) {
   projectCmds = JSON.parse(readFileSync(cmdsFile, "utf8"));
   fixtureDir = mkdtempSync(join(tmpdir(), "host-exec-project-"));
   const { lstatSync } = await import("node:fs");
+  // PROJECT_SKIP=<regex>: paths (from the project's root, /node_modules/...) not packed (source maps, other platforms').
+  const skip = process.env.PROJECT_SKIP ? new RegExp(process.env.PROJECT_SKIP) : null;
   const files = {}, dirs = [];
   const pack = (rel) => {
     for (const n of readdirSync(join(dir, rel))) {
       const r = rel ? rel + "/" + n : n;
-      if (n === ".bin" || n === ".git") continue;
+      if (n === ".bin" || n === ".git" || (skip && skip.test("/" + r))) continue;
       const st = lstatSync(join(dir, r));
       if (st.isSymbolicLink()) continue;
       if (st.isDirectory()) { dirs.push(r); pack(r); continue; }
@@ -141,6 +145,16 @@ if (projectMode) {
     }
   };
   pack("");
+  // PROJECT_OVERLAY=<dir>: files packed over the project's (stand-ins for what PROJECT_SKIP left out).
+  if (process.env.PROJECT_OVERLAY) {
+    const over = (rel) => {
+      for (const n of readdirSync(join(process.env.PROJECT_OVERLAY, rel))) {
+        const r = rel ? rel + "/" + n : n, p = join(process.env.PROJECT_OVERLAY, r);
+        if (statSync(p).isDirectory()) { dirs.push(r); over(r); } else files[r] = readFileSync(p, "utf8");
+      }
+    };
+    over("");
+  }
   // --wasm-cache <dir>: the substitutes' packages (<pkg>@<version>/, src/substitutes.js CACHE), as if fetched before.
   const cache = args.includes("--wasm-cache") ? args[args.indexOf("--wasm-cache") + 1] : null;
   const root = {};
@@ -239,7 +253,9 @@ if (args[0] === "--serve") {
           if (!ok) failed++;
           console.log((ok ? "ok   " : "FAIL ") + name + " " + r.name + ": " + (r.fallback ? "fallback (" + r.fallback.reason + ")" : "exit " + r.code + (r.signal ? " (" + r.signal + ")" : "")) + ", " + r.ms + " ms (native exit " + n.code + ", " + n.ms + " ms)"
             + (r.stdout !== n.stdout && (c.compare !== "code" || !ok || process.env.VERBOSE) ? "\n  stdout " + JSON.stringify(r.stdout.slice(0, 1500)) + "\n  native " + JSON.stringify(n.stdout.slice(0, 1500)) : "")
-            + (!ok || process.env.VERBOSE ? "\n  stderr " + r.stderr.slice(-3000).replace(/\n/g, "\n         ") : ""));
+            + (!ok || process.env.VERBOSE ? "\n  stderr " + r.stderr.slice(-3000).replace(/\n/g, "\n         ") : "")
+            + (r.stats?.length ? "\n  " + r.stats.join("\n  ") : "")
+            + (ok && c.compare === "code" && r.stdout.length < 300 ? "\n  host:   " + r.stdout.trim() + "\n  native: " + n.stdout.trim() : ""));
         }
         continue;
       }

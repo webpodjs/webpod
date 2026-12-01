@@ -1,0 +1,59 @@
+[
+ {
+  "name": "load-acf-off",
+  "args": [
+   "load.js"
+  ],
+  "env": {
+   "WEBPOD_ACF": "0",
+   "WEBPOD_HOST_STATS": "1"
+  },
+  "compare": "code"
+ },
+ {
+  "name": "load-acf-cold",
+  "args": [
+   "load.js"
+  ],
+  "env": {
+   "WEBPOD_HOST_STATS": "1"
+  },
+  "compare": "code"
+ },
+ {
+  "name": "load-acf-cached",
+  "args": [
+   "load.js"
+  ],
+  "env": {
+   "WEBPOD_HOST_STATS": "1"
+  },
+  "compare": "code"
+ },
+ {
+  "name": "await-acf-off",
+  "args": [
+   "await.js"
+  ],
+  "env": {
+   "WEBPOD_ACF": "0"
+  },
+  "compare": "code"
+ },
+ {
+  "name": "await-acf-on",
+  "args": [
+   "await.js"
+  ],
+  "env": {},
+  "compare": "code"
+ },
+ {
+  "name": "vm",
+  "args": [
+   "vm.js"
+  ],
+  "env": {},
+  "compare": "code"
+ }
+]

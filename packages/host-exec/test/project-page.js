@@ -15,7 +15,9 @@ try {
   for (const c of cmds) {
     const env = { HOME: "/workspace/home", TMPDIR: "/workspace/tmp", ...c.env };
     const r = await host.run({ argv: ["/usr/local/bin/node", ...c.args], env, cwd: "/workspace/app", timeoutMs: c.timeoutMs ?? 10 * 60 * 1000 });
-    results.push({ name: c.name, code: r.code, signal: r.signal, ms: r.ms, stdout: r.stdout, stderr: r.stderr.slice(-6000), fallback: r.fallback });
+    // WEBPOD_HOST_STATS=1 in a command's env: its processes' stats traces (src/worker.js reportStats).
+    const stats = c.env?.WEBPOD_HOST_STATS ? host.traces.splice(0).filter((t) => / stats /.test(t)) : (host.traces.length = 0, undefined);
+    results.push({ name: c.name, code: r.code, signal: r.signal, ms: r.ms, stdout: r.stdout, stderr: r.stderr.slice(-6000), fallback: r.fallback, stats });
     out.textContent = results.map((x) => x.name + " " + x.code + " " + x.ms + " ms").join("\n");
   }
   host.close();

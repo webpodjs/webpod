@@ -17,6 +17,18 @@ import { impls } from "./impls.js";
 // The realm's own decoder (node's TextDecoder replaces the global during bootstrap).
 const td = new TextDecoder();
 const IMPORT_CALL = /\bimport\s*\(/;
+/**
+ * Edits [start, end, text] applied as from the end, one after the other (insertions at one place: the last one first),
+ * in one pass: a module with many edits (an await rewritten is three) is not copied once per edit.
+ */
+const applyFromEnd = (src, edits) => {
+  const sorted = edits.map((e, i) => [e[0], e[1], e[2], i]).sort((a, b) => a[0] - b[0] || a[1] - b[1] || b[3] - a[3]);
+  const parts = [];
+  let at = 0;
+  for (const [s, e, t] of sorted) { parts.push(src.slice(at, s), t); at = e; }
+  parts.push(src.slice(at));
+  return parts.join("");
+};
 /** A module's `Function(` / `new Function(`: its callee becomes (__wp_function(<parent>)) (webpod_esm's Function). */
 const functionCallee = (n, parent, edits) => {
   if (parent && n.callee.type === "Identifier" && n.callee.name === "Function") edits.push([n.callee.start, n.callee.end, "(__wp_function(" + parent + "))"]);
@@ -370,9 +382,7 @@ Object.assign(impls, {
       }
       edits.push(...(ctx.acf?.edits(src, ast, { topLevel: false }) ?? []));
       if (tla && acfOn) { const at = src.startsWith("#!") ? src.indexOf("\n") + 1 || src.length : 0; edits.push([at, at, "var __wp_f = __wp_acf.c();"]); }
-      edits.sort((a, b) => b[0] - a[0] || b[1] - a[1]);
-      let body = src;
-      for (const [s, e, t] of edits) body = body.slice(0, s) + t + body.slice(e);
+      let body = applyFromEnd(src, edits);
       if (body.startsWith("#!")) body = "//" + body.slice(2);
       const getters = [...locals].map(([e, l]) => JSON.stringify(e) + ": () => " + l).join(", ");
       const head = "(function (__wp_scope, __wp_meta, __wp_exports, __wp_named, __wp_touch) { with (__wp_scope) return function* () { \"use strict\"; __wp_exports({ " + getters + " }); " + namedLater + "yield; ";
@@ -599,9 +609,7 @@ Object.assign(impls, {
       }
       // AsyncLocalStorage across await (impl-acf.js), after the edits above (an await's close goes before import()'s parent).
       edits.push(...(ctx.acf?.edits(src, ast) ?? []));
-      edits.sort((a, b) => b[0] - a[0] || b[1] - a[1]);
-      let out = src;
-      for (const [s, e, t] of edits) out = out.slice(0, s) + t + out.slice(e);
+      let out = applyFromEnd(src, edits);
       // On the first line, so line numbers stay as they are.
       let pre = "__wp_esm_started(" + JSON.stringify(url) + ");";
       if (out.includes("import.meta")) {

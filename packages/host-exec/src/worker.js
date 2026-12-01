@@ -123,7 +123,7 @@ async function boot(m) {
     const r = (x) => Math.round(x);
     const n = host.net?.stats?.();
     const vfs = Object.fromEntries((host.vfs?.mounts ?? []).filter((x) => x.vfs.cstats).map((x) => [x.prefix, x.vfs.cstats]));
-    const out = { pid: host.pid, argv: host.argv.slice(1, 3).join(" ").slice(0, 80), code, wallMs: r(performance.now() - stats.t0), busyMs: r(stats.busyMs), callbacks: stats.callbacks, p9: { ...stats.p9, waitMs: r(stats.p9.waitMs) }, ...(n ? { net: n } : {}), vfs, batches: host.batchSizes ?? {} };
+    const out = { pid: host.pid, argv: host.argv.slice(1, 3).join(" ").slice(0, 80), code, wallMs: r(performance.now() - stats.t0), busyMs: r(stats.busyMs), callbacks: stats.callbacks, p9: { ...stats.p9, waitMs: r(stats.p9.waitMs) }, ...(n ? { net: n } : {}), vfs, batches: host.batchSizes ?? {}, ...(host.acfStats ? { acf: { ...host.acfStats, ms: r(host.acfStats.ms) } } : {}) };
     hostPost({ type: "trace", pid: host.pid, text: "stats " + JSON.stringify(out) });
   };
   // WEBPOD_HOST_DIAG: traces ("diag...", the controller logs them as warnings) of what the process waits for:
