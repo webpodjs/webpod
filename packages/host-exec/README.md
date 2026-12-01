@@ -11,6 +11,7 @@ off by default; nothing else in the repository uses this package unless `hostExe
 |---|---|
 | `src/boot.js`, `src/bindings.js`, `src/impls.js`, `src/impl-*.js` | Node's bootstrap on our bindings; each binding function we have not written is a traced stub |
 | `src/stack-trace.js` | V8's stack trace API (CallSites, `Error.prepareStackTrace`, `Error.captureStackTrace`) on JavaScriptCore and SpiderMonkey; how modules are evaluated so their frames name them |
+| `src/impl-vm.js` | vm contexts without a new realm (below) |
 | `src/p9-vfs.js` | 9P2000.L client and the synchronous VFS over it; the mount table |
 | `src/spawn-route.js` | where a child process runs: another host node, or the guest |
 | `src/ro-tree.js` | the read-only tree mounted at `/` under the 9P mounts |
@@ -48,6 +49,22 @@ live. Node's rules hold: a `"module.exports"` export is what require() returns, 
 condition and `--no-experimental-require-module` are node's lib's own. Both ways share instances: a module require()
 loaded is imported as a facade over its namespace (`import()` returns the namespace itself), and every module the
 realm loads is behind a small wrapper that records its namespace once evaluated, for a later require().
+
+## vm contexts
+
+`vm.createContext`, `runInContext`, `runInNewContext`, `Script` (one Script in many contexts), `compileFunction` with
+`parsingContext` or `contextExtensions`, `vm.constants.DONT_CONTEXTIFY` (`src/impl-vm.js`): a Worker has no second realm,
+so a context is its sandbox behind a Proxy, its globalThis, and its code runs inside `with` (jsdom with `runScripts`,
+happy-dom, jest's node and jsdom environments, node's own getInternalGlobal). The sandbox's properties come first (its
+prototype chain too, as V8's interceptors; one whose value is the sandbox reads as the global), then the ECMAScript
+built-ins; writes and definitions go to the sandbox. A script's top-level `var` and function declarations are the
+sandbox's properties, its `let`, `const` and `class` the context's own bindings, kept from one script to the next. The
+name `eval` is the context's (an indirect eval runs in it); a direct `eval(...)` stays direct. It is no isolation: the
+built-ins are this realm's (`[] instanceof vm.runInNewContext("Array")` is true), and a sloppy function called without a
+receiver gets this realm's global. Not done: `vm.SourceTextModule`, `microtaskMode: 'afterEvaluate'` (unsupported: the
+fallback), `timeout` (the script runs to its end), a ReferenceError for a name nothing defines (it reads as undefined).
+`test/run.mjs --project <dir> <cmds.json>` runs commands of a project with its node_modules (jsdom, jest, vitest) in host
+mode and natively and compares them.
 
 ## Build
 

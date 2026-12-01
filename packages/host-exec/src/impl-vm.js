@@ -125,10 +125,14 @@ impls.contextify = (ctx, b, ref) => {
   const contextOf = (o) => { const c = o?.[kContext]; return c instanceof VmContext ? c : undefined; };
 
   const parse = (code, options) => acorn().parse(code, { ecmaVersion: "latest", sourceType: "script", allowHashBang: true, ...options });
+  // Edits that do not overlap (an insertion at the start of a replaced range goes before it), in one pass.
   const apply = (code, edits) => {
-    edits.sort((x, y) => y[0] - x[0] || y[1] - x[1]);
-    for (const [s, e, t] of edits) code = code.slice(0, s) + t + code.slice(e);
-    return code;
+    edits.sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+    const parts = [];
+    let at = 0;
+    for (const [s, e, t] of edits) { parts.push(code.slice(at, s), t); at = e; }
+    parts.push(code.slice(at));
+    return parts.join("");
   };
   // Direct evals: eval(...) -> (__wp_vm_arm(), eval(...)). Sources that do not say eval( are not parsed.
   const DIRECT_EVAL = /\beval\s*\(/;
