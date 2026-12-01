@@ -404,6 +404,30 @@ export const cases = [
     )],
     stdout: lines("false", "true", "false true", "true", "2", "false false", "1", "true b,child,h,o,s", "ENOENT", "0"),
   },
+  // A stat in the same batch as a mkdir or a create of the name, in a directory made here: whatever it answers (as in
+  // node, the calls race), the name exists afterwards. yarn's mkdirp (mkdir of a scope directory twice at once, stat on
+  // EEXIST) failed with EEXIST when that stat had been answered "absent" before the mkdir and kept.
+  {
+    name: "fs-made-dirs-race",
+    args: ["-e", lines(
+      "const fs = require('fs');",
+      "fs.mkdirSync('y');",
+      "const out = [];",
+      "const fin = () => { if (out.length === 5) console.log(out.sort().join(' ')); };",
+      "for (let i = 0; i < 2; i++) fs.mkdir('y/@s', (e) => { out.push(e ? e.code : 'ok'); if (e) fs.stat('y/@s', (e2, st) => { out.push('dir ' + (e2 ? e2.code : st.isDirectory())); fin(); }); else fin(); });",
+      "fs.stat('y/@s', () => {}); fs.lstat('y/@s', () => {});",
+      "fs.open('y/f', 'w', (e, fd) => fs.close(fd, () => fs.stat('y/f', (e2, st) => { out.push('file ' + (e2 ? e2.code : st.size)); fin(); })));",
+      "fs.stat('y/f', () => {});",
+      // yarn's links: mkdirp of y/n/@j/a, y/n/@j/b and y/n/c at once. The second round is mkdir y/n/@j twice and mkdir
+      // y/n in one batch: the first two fall back after the third was sent, so y/n/@j is made before y/n's call
+      // finishes, and y/n's listing has it.
+      "const mkdirp = (p, cb) => fs.mkdir(p, (e) => !e ? cb(null) : e.code === 'ENOENT' ? mkdirp(require('path').dirname(p), (e2) => e2 ? cb(e2) : mkdirp(p, cb)) : fs.stat(p, (e3, st) => cb(e3 || !st.isDirectory() ? e : null)));",
+      "let k = 3; const res = [];",
+      "const done = (e) => { res.push(e ? e.code : 'ok'); if (!--k) { out.push('mkdirp ' + res.join()); fin(); } };",
+      "mkdirp('y/n/@j/a', done); mkdirp('y/n/@j/b', done); mkdirp('y/n/c', done);",
+    )],
+    stdout: "EEXIST dir true file 0 mkdirp ok,ok,ok ok\n",
+  },
   // Asynchronous readdir and rename in a batch: listings, through a symlink, errors; a rename into a made directory.
   {
     name: "fs-readdir-rename",
@@ -746,6 +770,9 @@ export const cases = [
   { name: "fallback-after-write", hostOnly: true, files: { "x.node": "not an addon" }, args: ["-e", "require('fs').writeFileSync('f.txt', 'x'); require('./x.node')"], fallback: { rerun: false }, stdout: "" },
   // ... or what the uncaught error was caused by: a napi-rs loader's "Cannot find native binding", its cause chain copies of each failed attempt (oxlint)
   { name: "fallback-cause", hostOnly: true, files: { "x.node": "not an addon", "load.mjs": "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url); let binding, errors = []; try { binding = require('./x.node') } catch (e) { errors.push(e) } try { binding ??= require('./x.wasi.cjs') } catch (e) { errors.push(e) } if (!binding) { const e = new Error('Cannot find native binding'); e.cause = errors.reduce((prev, cur) => { const x = new Error(cur.message); x.cause = prev; return x }, null); throw e }" }, args: ["load.mjs"], fallback: { rerun: true }, stdout: "" },
+  // ---- a host child that falls back: rerun in the guest (here: exit 127, the harness has no guest), or 70 ----
+  { name: "child-fallback", hostOnly: true, files: { "x.node": "not an addon" }, args: ["-e", "const cp = require('child_process'); const run = (code, opts, cb) => { const c = cp.spawn(process.execPath, ['-e', code], { stdio: 'pipe', ...opts }); let e = ''; c.stderr.on('data', (d) => (e += d)); c.on('exit', (status) => cb(status, e)); return c; }; run(\"require('./x.node')\", {}, (s1) => { const c = run(\"console.log('out'); require('./x.node')\", {}, (s2, e2) => { console.log(s1, s2, /needs regular node/.test(e2)); run(\"process.stdin.resume(); require('./x.node')\", {}, (s3) => console.log(s3)).stdin.end(); }); })"], stdout: "127 70 true\n127\n" },
+  { name: "child-fallback-sync", hostOnly: true, files: { "x.node": "not an addon" }, args: ["-e", "const cp = require('child_process'); const a = cp.spawnSync(process.execPath, ['-e', \"require('./x.node')\"], { encoding: 'utf8' }); const b = cp.spawnSync(process.execPath, ['-e', \"console.log('out'); require('./x.node')\"], { encoding: 'utf8' }); console.log(a.status, b.status, b.stdout.trim(), /needs regular node/.test(b.stderr))"], stdout: "127 70 out true\n" },
   // ---- V8's stack trace API (src/stack-trace.js: JavaScriptCore and SpiderMonkey have not got it) ----
   // V8's CallSite: the methods of its prototype
   { name: "stack-api", files: { "main.js": "Error.prepareStackTrace = (e, s) => s;\nconst s = new Error().stack;\nError.prepareStackTrace = undefined;\nconst proto = Object.getPrototypeOf(s[0]);\nconst names = Object.getOwnPropertyNames(proto).filter((n) => n !== \"constructor\").sort();\nconsole.log(Array.isArray(s), s.length > 0, names.join(\",\"));\nconsole.log(names.filter((n) => typeof proto[n] !== \"function\").length, String(s[0]) === s[0].toString(), typeof s[0].getFileName());\n" }, args: ["main.js"], stdout: "true true getColumnNumber,getEnclosingColumnNumber,getEnclosingLineNumber,getEvalOrigin,getFileName,getFunction,getFunctionName,getLineNumber,getMethodName,getPosition,getPromiseIndex,getScriptHash,getScriptNameOrSourceURL,getThis,getTypeName,isAsync,isConstructor,isEval,isNative,isPromiseAll,isToplevel,toString\n0 true string\n" },

@@ -23,7 +23,7 @@ async fn missing_chunks<S: BlobStore>(manifest: &Manifest, store: &mut S) -> Res
 }
 
 /// Runs `futs` concurrently (single-threaded: concurrent fetches in the browser).
-async fn join_all<F: Future>(futs: Vec<F>) -> Vec<F::Output> {
+pub(crate) async fn join_all<F: Future>(futs: Vec<F>) -> Vec<F::Output> {
     let mut futs: Vec<Pin<Box<F>>> = futs.into_iter().map(Box::pin).collect();
     let mut out: Vec<Option<F::Output>> = futs.iter().map(|_| None).collect();
     std::future::poll_fn(|cx| {
@@ -187,6 +187,42 @@ mod tests {
         let before = store.blobs.len();
         block_on(snapshot_ram(&mut ram, 1 << 20, &mut store, 65536, None)).unwrap();
         assert_eq!(store.blobs.len(), before);
+    }
+
+    #[test]
+    fn a_chunk_cut_short_is_discarded_then_fetched_again() {
+        let mut ram = vec![0u8; 1 << 20];
+        ram[..100_000].fill(3);
+        ram[600_000..610_000].fill(4);
+        let m = Manifest::build(&ram, 65536).unwrap();
+        let mut store = MemoryBlobStore::default();
+        let mut blob = Blob(ram.clone(), vec![]);
+        block_on(import_volume(&mut blob, &m, &mut store, 4 << 20)).unwrap();
+        // Half of chunk 9's file, as a write cut short leaves it (no createWritable): there for
+        // the import, not for the read back.
+        let key = chunk_key(m.hash(9));
+        let whole = store.blobs[&key].clone();
+        store
+            .blobs
+            .insert(key.clone(), whole[..whole.len() / 2].to_vec());
+        assert_eq!(
+            block_on(import_volume(&mut blob, &m, &mut store, 4 << 20)).unwrap(),
+            0
+        );
+        let fresh = std::collections::HashSet::new();
+        assert_eq!(
+            block_on(super::super::discard_corrupt(&m, &mut store, &fresh)).unwrap(),
+            1
+        );
+        assert_eq!(
+            block_on(import_volume(&mut blob, &m, &mut store, 4 << 20)).unwrap(),
+            65536,
+            "chunk 9 again"
+        );
+        assert_eq!(store.blobs[&key], whole);
+        let mut back = vec![0u8; 1 << 20];
+        block_on(restore_ram(&m, &mut store, &mut back, true)).unwrap();
+        assert_eq!(back, ram);
     }
 
     #[test]

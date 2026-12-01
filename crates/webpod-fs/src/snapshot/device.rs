@@ -1,4 +1,4 @@
-use super::store::{BlobStore, get_chunk, put_chunk};
+use super::store::{BlobStore, chunk_key, get_chunk, manifest_key, put_chunk};
 use crate::device::{BlockDevice, Geometry};
 use crate::error::{Error, Result};
 use crate::image::{Manifest, ZERO_HASH, hash_chunk};
@@ -122,7 +122,8 @@ impl<D: BlockDevice> BlockDevice for Tracked<D> {
 
 /// Snapshots `dev` into `store`: returns the volume's manifest after storing every chunk it
 /// does not already have. With `base` (the previous snapshot of this device and the chunks
-/// written since), clean chunks reuse their old hash without being read.
+/// written since), clean chunks reuse their old hash without being read, unless the store lost
+/// them (the base's snapshot deleted, its chunks freed).
 pub async fn snapshot_volume<D: BlockDevice, S: BlobStore>(
     dev: &mut D,
     store: &mut S,
@@ -142,12 +143,20 @@ pub async fn snapshot_volume<D: BlockDevice, S: BlobStore>(
             && b.image_size() == g.size_bytes()
             && d.chunk_size() == chunk_size
     });
+    // The base's manifest still stored: a snapshot uses it, so its chunks are kept too.
+    let base_kept = match base {
+        Some((b, _)) => store.contains(&manifest_key(&b.id())).await?,
+        None => false,
+    };
     let bs = u64::from(g.block_size);
     let mut buf = vec![0u8; chunk_size as usize];
     for i in 0..m.chunk_count() {
-        if let Some((b, dirty)) = base {
-            if !dirty.is_dirty(i) {
-                m.set(i, *b.hash(i));
+        if let Some((b, dirty)) = base
+            && !dirty.is_dirty(i)
+        {
+            let h = *b.hash(i);
+            if h == ZERO_HASH || base_kept || store.contains(&chunk_key(&h)).await? {
+                m.set(i, h);
                 continue;
             }
         }

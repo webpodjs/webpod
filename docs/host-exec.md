@@ -147,7 +147,7 @@ const pod = await Pod.boot({
 | `tree` | npm's tree at `/`: a URL or an `ArrayBuffer` (default: `tree.bin` next to the Worker, if there is one) |
 | `sources` | Node's lib, fetched once and shared by the Workers (default: `node-lib.json` next to the Worker) |
 | `pool` | Workers booted ahead for the next processes (default 1) |
-| `maxProcesses` | host processes at once; more wait (default 8, 4 on phones and small devices) |
+| `maxProcesses` | host processes at once; more wait (default 8, 6 on phones and small devices) |
 | `maxThreads` | their `worker_threads` threads at once; one more fails to start (default twice `maxProcesses`) |
 | `env` | their environment, under each spawn's own `env` (`PATH` and `HOME=/root` by default) |
 | `uid`, `gid` | the identity of the app's host processes (default 0:0) |
@@ -313,5 +313,12 @@ Firefox 159: spawn → first render 4.95, 5.66 s on the host
 (guest: 174, 186 s), HMR 95, 106 ms (guest: 2.79, 2.87 s). There host processes' JavaScript runs
 about half as fast as in Chromium (SpiderMonkey on Node's lib and webpod's bindings; the registry
 requests and the 9P round trips are not slower), hence its `npm install`.
+
+Memory:
+npm install, npm ci, vite dev with HMR, vitest, then vite dev and vitest at once peak at 3.4–4.1 GB
+with host mode, 8.3 GB with the guest's node (Chromium: 2.7 and 3.7 GB). An idle host process costs
+17–27 MB on WebKit, 10 MB on Chromium: the page's Workers share one indexed copy of Node's lib, and
+each decodes the modules its process compiles. Host processes give their memory back when they exit;
+on WebKit the guest's keeps growing with the processes it runs.
 
  has the conditions and the raw results.

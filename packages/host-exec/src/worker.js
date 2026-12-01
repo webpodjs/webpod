@@ -28,6 +28,18 @@ let onRejection = null;
 self.addEventListener("unhandledrejection", (e) => { if (onRejection) { e.preventDefault(); onRejection(0, e.promise, e.reason); } });
 self.addEventListener("rejectionhandled", (e) => onRejection?.(1, e.promise));
 const EXEC_PATH = "/usr/local/bin/node";
+// The controller's indexed node-lib.json (the SDK's indexSources: "WPNL", u32 count, u32 offset and length of each
+// module's id and source, the UTF-8 bytes): each source is decoded when node compiles it, so a Worker holds only the
+// modules it uses (a JSON.parse of node-lib.json keeps all 8 MB in every Worker).
+const isIndexed = (sab) => sab.byteLength >= 8 && td.decode(new Uint8Array(sab, 0, 4).slice()) === "WPNL";
+function indexedSources(sab) {
+  const u8 = new Uint8Array(sab), dv = new DataView(sab), out = {};
+  const part = (i) => u8.slice(dv.getUint32(8 + i * 8, true), dv.getUint32(8 + i * 8, true) + dv.getUint32(12 + i * 8, true));
+  for (let i = 0, n = dv.getUint32(4, true); i < n; i++) {
+    Object.defineProperty(out, td.decode(part(2 * i)), { enumerable: true, configurable: true, get: () => td.decode(part(2 * i + 1)) });
+  }
+  return out;
+}
 // Signals whose default action is to do nothing: SIGCHLD, SIGCONT, SIGURG, SIGWINCH.
 const DEFAULT_IGNORED = new Set([17, 18, 23, 28]);
 
@@ -95,7 +107,7 @@ async function boot(m) {
   // Node's lib: the controller's shared copy of node-lib.json (one fetch for the page), else our own fetch.
   // A shared view cannot be decoded: copied first.
   const libSources = m.sources
-    ? Promise.resolve().then(() => JSON.parse(td.decode(new Uint8Array(m.sources).slice())))
+    ? Promise.resolve().then(() => (isIndexed(m.sources) ? indexedSources(m.sources) : JSON.parse(td.decode(new Uint8Array(m.sources).slice()))))
     : fetch(new URL("./node-lib.json", self.location.href)).then((r) => {
       if (!r.ok) throw new Error("node-lib.json: HTTP " + r.status);
       return r.json();
@@ -451,15 +463,17 @@ async function boot(m) {
     const r = routeOf(o);
     host.trace("spawn", r.kind + " " + r.argv.join(" ") + (r.reason ? " (" + r.reason + ")" : ""));
     if (r.kind === "answer") return answered(o, r, ev);
-    const guest = r.kind === "guest", ipcFd = o.stdio.indexOf("ipc");
+    let guest = r.kind === "guest";
+    const ipcFd = o.stdio.indexOf("ipc");
     // The guest's processes have no channel to a host one: the whole tree goes to the guest instead (fallback; no
     // side effect of the child's yet).
     if (ipcFd >= 0 && guest) throw unsupported("an IPC channel (fork, stdio 'ipc') to a child that runs in the guest (" + (r.reason ?? r.argv[0]) + ")");
     host.effects = true;
     const pid = newPid();
-    const chan = new HostMessageChannel(), sab = guest ? null : stdinOf(o), stdin = sab && o.stdio[0] === "pipe" ? new PipeWriter(sab) : null;
+    let chan = new HostMessageChannel();
+    const sab = guest ? null : stdinOf(o), stdin = sab && o.stdio[0] === "pipe" ? new PipeWriter(sab) : null;
     const ipc = ipcFd >= 0 ? ipcChannel((m, t) => chan.port1.postMessage(m, t)) : null;
-    let exited = false, writes = Promise.resolve();
+    let exited = false, killed = null, writes = Promise.resolve(), wroteStdin = false, endedStdin = false;
     const finish = (code, signal) => {
       if (exited) return;
       exited = true;
@@ -471,21 +485,50 @@ async function boot(m) {
       chan.port1.close();
       hostPost({ type: "reap", pid });
     };
-    chan.port1.onmessage = ({ data: x }) => {
-      if (x.type === "out") { if (o.stdio[x.fd] === "pipe") ev.ondata(x.fd, x.data); else if (o.stdio[x.fd] === "inherit") host.write(x.fd, x.data); }
-      else if (x.type === "exit") finish(x.code ?? null, x.signal ?? null);
-      else if ((x.type === "ipc" || x.type === "ipc-end") && ipc) ipc.receive(x);
+    const out = (fd, data) => { if (o.stdio[fd] === "pipe") ev.ondata(fd, data); else if (o.stdio[fd] === "inherit") host.write(fd, data); };
+    const listen = () => {
+      chan.port1.onmessage = ({ data: x }) => {
+        if (x.type === "out") out(x.fd, x.data);
+        else if (x.type === "exit") finish(x.code ?? null, x.signal ?? null);
+        else if ((x.type === "ipc" || x.type === "ipc-end") && ipc) ipc.receive(x);
+        else if (x.type === "fallback") fellBack(x);
+      };
     };
+    // A host child that falls back: its Worker goes; with nothing visible done yet it runs again
+    // from the start in the guest, under the same pid and stdio, unless it has an IPC channel (the guest's processes
+    // have none to a host one) or this process already wrote its stdin; otherwise it ends with 70, as the SDK's do.
+    // One that ended meanwhile is done; one this process killed meanwhile ends with that signal, not again in the guest.
+    // A child that read an inherited stdin (stdio[0] "inherit": this process's) before it fell back is not told apart:
+    // its rerun does not get what it read.
+    const fellBack = (x) => {
+      if (exited) return;
+      hostPost({ type: "reap", pid });
+      host.trace("child-fallback", pid + " " + x.reason + (x.rerun ? " (rerun)" : ""));
+      if (killed) return finish(null, killed);
+      if (x.rerun && !ipc && !wroteStdin) {
+        guest = true;
+        chan.port1.close();
+        chan = new HostMessageChannel();
+        listen();
+        hostPost({ type: "spawn", ...spec(o, { kind: "guest", argv: o.args, reason: x.reason }, pid), port: chan.port2 }, [chan.port2]);
+        if (endedStdin) chan.port1.postMessage({ type: "stdin-end" });
+        return;
+      }
+      out(2, te.encode("webpod: " + x.reason + "; this program needs regular node (WEBPOD_NODE=guest)\n"));
+      finish(70, null);
+    };
+    listen();
     hostPost({ type: "spawn", ...spec(o, r, pid), ...(ipc ? { ipc: ipcFd } : {}), stdin: sab, port: chan.port2 }, [chan.port2]);
     const kill = (sig) => {
+      killed ??= sigName(sig);
       if (guest) chan.port1.postMessage({ type: "kill", signal: sigName(sig) });
       else { hostPost({ type: "kill", pid, signal: sigName(sig) }); hostSetTimeout(() => finish(null, sigName(sig)), 0); }
     };
     children.set(pid, kill);
     return {
       pid,
-      write: (fd, b) => { const copy = copyBytes(b); if (guest) chan.port1.postMessage({ type: "stdin", data: copy }, [copy.buffer]); else if (stdin) writes = writes.then(() => stdin.write(copy)); },
-      end: () => { if (guest) chan.port1.postMessage({ type: "stdin-end" }); else if (stdin) writes = writes.then(() => stdin.close()); },
+      write: (fd, b) => { wroteStdin = true; const copy = copyBytes(b); if (guest) chan.port1.postMessage({ type: "stdin", data: copy }, [copy.buffer]); else if (stdin) writes = writes.then(() => stdin.write(copy)); },
+      end: () => { endedStdin = true; if (guest) chan.port1.postMessage({ type: "stdin-end" }); else if (stdin) writes = writes.then(() => stdin.close()); },
       kill,
       ...(ipc ? { ipc } : {}),
     };
@@ -516,7 +559,7 @@ async function boot(m) {
     const pid = newPid(), ctl = new Int32Array(m.ctl, 0, 2);
     Atomics.store(ctl, 0, 0);
     const input = o.input ? new Uint8Array(o.input.buffer ?? o.input, o.input.byteOffset ?? 0, o.input.byteLength ?? o.input.length).slice() : null;
-    hostPost({ type: "spawnSync", ...spec(o, r, pid), stdin: o.stdio[0] === "inherit" ? host.stdin ?? null : null, input, timeout: o.timeout, maxBuffer: o.maxBuffer, killSignal: o.killSignal === undefined ? undefined : sigName(o.killSignal) });
+    hostPost({ type: "spawnSync", ...spec(o, r, pid), guestArgv: o.args, stdin: o.stdio[0] === "inherit" ? host.stdin ?? null : null, input, timeout: o.timeout, maxBuffer: o.maxBuffer, killSignal: o.killSignal === undefined ? undefined : sigName(o.killSignal) });
     while (Atomics.load(ctl, 0) === 0) Atomics.wait(ctl, 0, 0);
     // [u32 json length][json { pid, status, signal, error, segs: [[kind, length]] }][segments]; kind 1/2 the
     // pipes, -1/-2 output to inherit (written here, in order, now that this process runs again).

@@ -9,6 +9,20 @@ const CAP = 2 << 20, REQ = 0, REP = 256 + CAP, GEN = 2 * (256 + CAP), CTL = 4 <<
 const te = new TextEncoder();
 const EXEC = "/usr/local/bin/node";
 
+// The SDK's indexSources (packages/sdk/src/host-exec/controller.ts): "WPNL", u32 count, u32 offset and length of each
+// module's id and source, the UTF-8 bytes.
+function indexSources(bytes) {
+  const parts = Object.entries(JSON.parse(new TextDecoder().decode(bytes))).flatMap(([id, src]) => [te.encode(id), te.encode(src)]);
+  const head = 8 + parts.length * 8;
+  const sab = new SharedArrayBuffer(head + parts.reduce((t, p) => t + p.length, 0));
+  const u8 = new Uint8Array(sab), dv = new DataView(sab);
+  u8.set(te.encode("WPNL"));
+  dv.setUint32(4, parts.length / 2, true);
+  let at = head;
+  parts.forEach((p, i) => { dv.setUint32(8 + i * 8, at, true); dv.setUint32(12 + i * 8, p.length, true); u8.set(p, at); at += p.length; });
+  return sab;
+}
+
 export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/worker.js", network = null, netWorkerUrl = "/net-worker/worker.js", tree = null, options = null } = {}) {
   // tree: the read-only tree at / (src/ro-tree.js), one shared copy for every process.
   let sharedTree = null;
@@ -41,8 +55,10 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
   // node-lib.json once for the page, shared with child processes (top-level ones fetch it themselves: both
   // ways of the boot message are used).
   const lib = new Uint8Array(await (await fetch(new URL(workerUrl.replace(/worker\.js$/, "node-lib.json"), import.meta.url))).arrayBuffer());
-  const sources = new SharedArrayBuffer(lib.length);
-  new Uint8Array(sources).set(lib);
+  // ?sources=indexed (the SDK's form, its indexSources): every process gets it, top-level ones too.
+  const indexed = new URLSearchParams(globalThis.location?.search ?? "").get("sources") === "indexed";
+  const sources = indexed ? indexSources(lib) : new SharedArrayBuffer(lib.length);
+  if (!indexed) new Uint8Array(sources).set(lib);
   // network: a net Worker without a guest (its NIC rings stay empty); every host process gets a host socket.
   let netw = null;
   if (network) {
@@ -103,7 +119,7 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
     }
     const mount = { prefix: "/workspace", ...(await session()) };
     const thread = spec.thread ? { thread: { tid: spec.thread.tid, name: spec.thread.name } } : {};
-    w.postMessage({ type: "boot", protocol: 1, mounts: [mount], ctl, pids, ...thread, ...(spec.ppid !== 1 ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), wasmModules: { ...wasmModules }, ...(options ? { options } : {}) }, [mount.events, ...(net ? [net] : [])]);
+    w.postMessage({ type: "boot", protocol: 1, mounts: [mount], ctl, pids, ...thread, ...(spec.ppid !== 1 || indexed ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), wasmModules: { ...wasmModules }, ...(options ? { options } : {}) }, [mount.events, ...(net ? [net] : [])]);
     const t = spec.thread;
     const startThread = t ? { thread: { envPort: t.envPort, envBoxes: t.envBoxes, initial: t.initial, threadIds: t.threadIds, bcPrefix: t.bcPrefix, ...(t.shareEnv ? { shareEnv: t.shareEnv } : {}) } } : {};
     w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}), ...spec.shim, ...startThread }, [...(port ? [port] : []), ...(t ? [t.envPort, ...(t.initialTransfer ?? [])] : [])]);
@@ -182,14 +198,24 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
   const spawn = (m, port) => (m.runner === "node" ? startNode(m, port, null) : guest(m, port));
   // spawnSync: this side collects the child's output, then writes the result into the parent's ctl and wakes it.
   const spawnSync = (m, ctl) => {
-    const ch = new MessageChannel(), segs = [], chunks = [];
+    let ch = new MessageChannel();
+    const segs = [], chunks = [];
     let stdin = m.stdin;
     if (m.runner === "node" && !stdin) {
       stdin = PipeWriter.create(Math.max(16, m.input?.length ?? 0));
       const pw = new PipeWriter(stdin);
       (m.input ? pw.write(m.input) : Promise.resolve()).then(() => pw.close());
     }
-    ch.port1.onmessage = ({ data: x }) => {
+    // A host child that falls back: again in the guest when it may (rerun), else exit 70 (as the SDK's controller).
+    const onReport = ({ data: x }) => {
+      if (x.type === "fallback") {
+        stop(kids.get(m.pid));
+        kids.delete(m.pid);
+        if (x.rerun) { ch.port1.close(); ch = new MessageChannel(); ch.port1.onmessage = onReport; return guest({ ...m, runner: "guest", argv: m.guestArgv ?? m.argv }, ch.port2); }
+        const msg = te.encode("webpod: " + x.reason + "; this program needs regular node (WEBPOD_NODE=guest)\n");
+        if (m.stdio[2] === "pipe" || m.stdio[2] === "inherit") { segs.push([m.stdio[2] === "pipe" ? 2 : -2, msg.length]); chunks.push(msg); }
+        return onReport({ data: { type: "exit", code: 70, signal: null } });
+      }
       if (x.type === "out") {
         const k = m.stdio[x.fd] === "pipe" ? x.fd : m.stdio[x.fd] === "inherit" ? -x.fd : 0;
         if (k) { segs.push([k, x.data.length]); chunks.push(x.data); }
@@ -208,6 +234,7 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
         Atomics.notify(flag, 0);
       }
     };
+    ch.port1.onmessage = onReport;
     if (m.runner === "node") startNode({ ...m, stdin }, ch.port2, null); else guest(m, ch.port2);
   };
 
