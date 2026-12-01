@@ -53,6 +53,7 @@ Object.assign(impls, {
         s.posted = false;
         ctx.loop.unref();
         ctx.loop.callback(() => { while (s.started && !s.closed && s.queue.length) { const m = s.queue.shift(); emit.call(p, m.data, m.ports, "message"); } });
+        if (s.peerClosed && !s.queue.length) closeOne(p);
       });
     };
     const closeOne = (p) => {
@@ -88,7 +89,8 @@ Object.assign(impls, {
       w.onmessage = (e) => {
         if (s.closed) return;
         const d = e.data;
-        if (d?.k === 1) return closeOne(p);
+        // The peer closed: what it sent before is delivered first.
+        if (d?.k === 1) { if (s.queue.length && s.started) { s.peerClosed = true; return flush(p); } return closeOne(p); }
         const { data, ports } = incoming(d?.v);
         s.queue.push({ data, ports });
         flush(p);

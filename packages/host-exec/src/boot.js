@@ -152,7 +152,8 @@ export function fatal(ctx, err, fromPromise) {
   ctx.trace("fatal", String(err?.stack ?? err).slice(0, 600));
   let handled = false;
   try { handled = process._fatalException(err, fromPromise); } catch (e) { ctx.host.write(2, String(e?.stack ?? e) + "\n"); ctx.host.exit(7); return; }
-  if (handled) return;
+  // Handled, or it exited (a worker thread's handler ends with process.exit(), which never returns in node).
+  if (handled || ctx.loop.exiting) return;
   // Something host mode cannot do: the owner falls back to regular node.
   if (err?.code === "ERR_WEBPOD_HOST_UNSUPPORTED" && ctx.host.fallback) {
     ctx.loop.exiting = true;
