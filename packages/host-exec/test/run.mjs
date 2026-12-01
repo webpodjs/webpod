@@ -253,7 +253,7 @@ if (args[0] === "--serve") {
           if (!ok) failed++;
           console.log((ok ? "ok   " : "FAIL ") + name + " " + r.name + ": " + (r.fallback ? "fallback (" + r.fallback.reason + ")" : "exit " + r.code + (r.signal ? " (" + r.signal + ")" : "")) + ", " + r.ms + " ms (native exit " + n.code + ", " + n.ms + " ms)"
             + (r.stdout !== n.stdout && (c.compare !== "code" || !ok || process.env.VERBOSE) ? "\n  stdout " + JSON.stringify(r.stdout.slice(0, 1500)) + "\n  native " + JSON.stringify(n.stdout.slice(0, 1500)) : "")
-            + (!ok || process.env.VERBOSE ? "\n  stderr " + r.stderr.slice(-3000).replace(/\n/g, "\n         ") : "")
+            + (!ok || process.env.VERBOSE || c.verbose ? "\n  stderr " + r.stderr.slice(-3000).replace(/\n/g, "\n         ") : "")
             + (r.stats?.length ? "\n  " + r.stats.join("\n  ") : "")
             + (ok && c.compare === "code" && r.stdout.length < 300 ? "\n  host:   " + r.stdout.trim() + "\n  native: " + n.stdout.trim() : ""));
         }
