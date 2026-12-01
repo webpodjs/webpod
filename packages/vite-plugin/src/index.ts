@@ -56,6 +56,29 @@ export interface WebpodPluginOptions {
    * `virtual:webpod` then points `pod.net.expose` at it.
    */
   previewOrigin?: boolean | PreviewOriginOptions;
+  /**
+   * Pods in an execution origin (`Pod.boot({ executionOrigin })`): the engine, the FS and net Workers
+   * and the guest run in a cross-origin iframe on a site of their own, so neither the pod's code nor
+   * its storage share the app's origin (docs/deploy.md, "Execution origin"). `vite dev` and `vite
+   * preview` serve it on another port of the other loopback name (127.0.0.1 for an app on
+   * localhost, and the other way round: another site); a build writes it to `outDir`, for a static
+   * host of its own at `url`. `bootPod` from `virtual:webpod` then boots there.
+   */
+  executionOrigin?: boolean | ExecutionOriginOptions;
+}
+
+export interface ExecutionOriginOptions {
+  /** Its port under `vite dev` and `vite preview`. Default: the app's port + 2. */
+  port?: number;
+  /**
+   * Builds: the URL of the deployed execution origin (the directory of its files: `sdk/`,
+   * `engine/`, ...), e.g. `"https://exec.example-sandbox.net/"`, on another site than the app's.
+   */
+  url?: string;
+  /** Builds: origins of the deployed app, which may use it (`webpod-exec.json`, `frame-ancestors`); `["*"]` for any. */
+  hosts?: string[];
+  /** Builds: where its files go, relative to the root. Default `"dist-exec"`. */
+  outDir?: string;
 }
 
 export interface PreviewOriginOptions {
@@ -150,6 +173,8 @@ interface Layout {
   build: boolean;
   /** `previewOrigin`: its options and files (name -> path). */
   previewOrigin: { options: PreviewOriginOptions; files: Record<string, string> } | null;
+  /** `executionOrigin`: its options and the SDK's dist (served as `sdk/`). */
+  executionOrigin: { options: ExecutionOriginOptions; sdk: string } | null;
 }
 
 function layout(o: WebpodPluginOptions, config: ResolvedConfig): Layout {
@@ -193,7 +218,97 @@ function layout(o: WebpodPluginOptions, config: ResolvedConfig): Layout {
           files: Object.fromEntries(PREVIEW_FILES.map((f) => [f, sdkFile(f, config.root)])),
         }
       : null,
+    executionOrigin: o.executionOrigin
+      ? { options: o.executionOrigin === true ? {} : o.executionOrigin, sdk: dirname(sdkFile("exec-frame.html", config.root)) }
+      : null,
   };
+}
+
+/**
+ * Headers of an execution origin's files (docs/deploy.md, "Execution origin"): embedded by the
+ * app's isolated page; the frame's page loads and connects to this origin only and evaluates
+ * nothing; Workers compile wasm; the engine's Worker also evaluates its file packager's loader.
+ */
+export function executionHeaders(path: string, hosts: string[]): Record<string, string> {
+  const h: Record<string, string> = { "Cross-Origin-Embedder-Policy": "require-corp", "Cross-Origin-Resource-Policy": "cross-origin" };
+  if (path.endsWith("/exec-frame.html")) {
+    h["Content-Security-Policy"] = `frame-ancestors ${hosts.length ? hosts.join(" ") : "'none'"}; default-src 'self'; script-src 'self'; worker-src 'self'; connect-src 'self'`;
+  } else if (/\.m?js$/.test(path)) {
+    h["Content-Security-Policy"] = /(^|\/)engine\//.test(path) ? "script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval'" : "script-src 'self' 'wasm-unsafe-eval'";
+  }
+  return h;
+}
+
+/** The execution origin's files: `sdk/` (the SDK's dist, with exec-frame.html) and the asset mounts. */
+function executionFile(l: Layout, rel: string): string | null {
+  if (rel.startsWith("sdk/")) return inside(l.executionOrigin!.sdk, rel.slice(4));
+  const mount = l.mounts.find(([m]) => rel.startsWith(m));
+  return mount ? inside(mount[1], rel.slice(mount[0].length)) : null;
+}
+
+/**
+ * Serves the execution origin next to the dev or preview server `app` (once it listens): the
+ * other loopback name (another site than the app's), on `port`. Its files are at the root.
+ */
+function serveExecutionOrigin(l: Layout, app: Server, https: HttpsOptions | undefined, logger: Logger): void {
+  app.once("listening", () => {
+    const addr = app.address() as AddressInfo;
+    const port = l.executionOrigin!.options.port ?? addr.port + 2;
+    const scheme = https ? "https" : "http";
+    const hosts = [`${scheme}://localhost:${addr.port}`, `${scheme}://127.0.0.1:${addr.port}`];
+    const handler = (req: IncomingMessage, res: ServerResponse) => {
+      let path: string;
+      try {
+        path = decodeURIComponent(new URL(req.url ?? "/", "http://x").pathname);
+      } catch {
+        res.writeHead(400).end();
+        return;
+      }
+      const headers = executionHeaders(path, hosts);
+      if (path === "/sdk/webpod-exec.json") {
+        res.writeHead(200, { ...headers, "Content-Type": "application/json", "Cache-Control": "no-store" }).end(JSON.stringify({ hosts }));
+        return;
+      }
+      const file = executionFile(l, path.slice(1));
+      if (file && (req.method === "GET" || req.method === "HEAD") && sendFile(req, res, file, headers)) return;
+      res.writeHead(404, headers).end();
+    };
+    const server = https ? createHttpsServer(https, handler) : createServer(handler);
+    server.on("error", (e) => logger.error(`[webpod] execution origin on port ${port}: ${e.message}`));
+    server.listen(port, "127.0.0.1", () => logger.info(`  webpod execution origin: ${scheme}://127.0.0.1:${port}/ (localhost:${port} for an app on 127.0.0.1)`));
+    app.once("close", () => server.close());
+  });
+}
+
+/** A build's execution origin, in `outDir` (default dist-exec), for a static host of its own. */
+function writeExecutionOrigin(l: Layout, config: ResolvedConfig, images: boolean): void {
+  const { options, sdk } = l.executionOrigin!;
+  const out = resolve(config.root, options.outDir ?? "dist-exec");
+  const hosts = options.hosts ?? [];
+  if (!options.url) config.logger.warn(`[webpod] executionOrigin.url is not set: this build expects its execution origin on port + 2 of the other loopback name (vite preview)`);
+  if (!hosts.length) config.logger.warn(`[webpod] executionOrigin.hosts is not set: ${out} lets no app use it; list the app's origins`);
+  mkdirSync(out, { recursive: true });
+  cpSync(sdk, join(out, "sdk"), { recursive: true, dereference: true, filter: (src) => !src.endsWith(".map") && !src.endsWith(".d.ts") });
+  for (const [m, dir] of l.mounts) {
+    if (!images && m.startsWith("images/")) continue;
+    const filter = (src: string) => !(/[\\/]boot[\\/](ram|data)\.img$/.test(src) && existsSync(src + ".wpz"));
+    if (existsSync(dir)) cpSync(dir, join(out, m), { recursive: true, dereference: true, filter });
+  }
+  writeFileSync(join(out, "sdk", "webpod-exec.json"), JSON.stringify({ hosts }, null, 2) + "\n");
+  // Netlify and Cloudflare Pages; other hosts need the same headers configured. Paths that match
+  // several blocks get every block's headers, and a second CSP would only narrow the first: so
+  // each CSP is on paths no other CSP block matches.
+  const csp = (path: string) => ({ "Content-Security-Policy": executionHeaders(path, hosts)["Content-Security-Policy"] });
+  const block = (path: string, h: Record<string, string>) => `${path}\n${Object.entries(h).map(([k, v]) => `  ${k}: ${v}\n`).join("")}`;
+  writeFileSync(
+    join(out, "_headers"),
+    [
+      block("/*", executionHeaders("/", hosts)),
+      block("/sdk/exec-frame.html", csp("/sdk/exec-frame.html")),
+      block("/engine/*", csp("/engine/x.js")),
+      ...l.mounts.filter(([m]) => m.endsWith("-worker/")).map(([m]) => block(`/${m}*`, csp(`/${m}x.js`))),
+    ].join(""),
+  );
 }
 
 /** Headers of a preview origin's files: embedded by the app (`hosts`), cross-origin isolated or not. */
@@ -301,6 +416,14 @@ function previewRelay(l: Layout): string {
   return `location.protocol + "//" + location.hostname + ":" + ${p} + "/preview-relay.html"`;
 }
 
+/** Expression for the URL of the execution origin's exec-frame.html: `url` in a build, else the other loopback name on `port`. */
+function executionFrame(l: Layout): string {
+  const { url, port } = l.executionOrigin!.options;
+  if (url && l.build) return JSON.stringify(new URL("sdk/exec-frame.html", url.endsWith("/") ? url : url + "/").href);
+  const p = port ?? '((Number(location.port) || (location.protocol === "https:" ? 443 : 80)) + 2)';
+  return `location.protocol + "//" + (location.hostname === "127.0.0.1" ? "localhost" : "127.0.0.1") + ":" + ${p} + "/sdk/exec-frame.html"`;
+}
+
 /** Source of `virtual:webpod`. */
 function client(l: Layout): string {
   const images = Object.fromEntries(
@@ -316,6 +439,10 @@ function client(l: Layout): string {
   return `import { Pod, fsWorker, netWorker } from "@webpodjs/sdk";
 
 export const base = ${JSON.stringify(l.prefix)};
+/** URL of the execution origin's page (plugin option executionOrigin), or null: pods boot in this page. */
+export const executionOrigin = ${l.executionOrigin ? executionFrame(l) : "null"};
+/** Where the assets are for a pod in the execution origin (its root: sdk/, engine/, ...). */
+const execBase = executionOrigin && new URL("../", executionOrigin).href;
 export const urls = {
   engineManifest: base + "engine/engine-manifest.json",
   fsWorker: base + "fs-worker/worker.js",
@@ -370,14 +497,38 @@ export async function bootPod(options = {}) {
   const log = {
     onLog: options.onLog ?? ((level, text) => (level === "warn" || level === "error") && console.warn("[webpod]", text)),
   };
+  // In the execution origin (unless options.executionOrigin is false) its own copies of the
+  // assets, the Workers passed as data.
+  const exec = options.executionOrigin === false ? null : execBase;
+  const at = (url) => (exec ? exec + url.slice(base.length) : url);
   const init = {
-    podId: id, imageUrl: image.imageUrl, manifestUrl: image.manifestUrl,
+    podId: id, imageUrl: at(image.imageUrl), manifestUrl: at(image.manifestUrl),
     // The shared /workspace (9p) by default, as webpod-build's boot snapshots have it.
     dataSize: options.dataSize ?? 2 ** 31, workspace: options.workspace === false ? false : {}, ...options.fs,
   };
   // A new pod of an image with a boot snapshot resumes it instead of booting Linux (the SDK boots
   // cold if anything does not match: engine, memory, cmdline, devices, image).
-  const bootSnapshot = (options.boot ?? image.boot) || undefined;
+  const bootSnapshot = (options.boot ?? (image.boot && at(image.boot))) || undefined;
+  const noNet = options.network === false || !urls.netWorker;
+  if (exec) {
+    return Pod.boot({
+      executionOrigin,
+      memory: options.memory ?? (bootSnapshot ? undefined : "1GiB"),
+      cpus: options.cpus,
+      persist: id,
+      isolation: "require",
+      network: options.network || undefined,
+      engine: {
+        manifestUrl: at(urls.engineManifest),
+        fs: { url: at(urls.fsWorker), init, options: log },
+        net: noNet ? undefined : { url: at(urls.netWorker), options: log },
+        bootSnapshot,
+        cmdline: options.cmdline,
+        ...log,
+        onConsole: options.onConsole,
+      },
+    });
+  }
   return Pod.boot({
     // Left unset with a boot snapshot: the SDK takes it from its boot.json (as the vCPUs and cmdline).
     memory: options.memory ?? (bootSnapshot ? undefined : "1GiB"),
@@ -389,7 +540,7 @@ export async function bootPod(options = {}) {
       manifestUrl: urls.engineManifest,
       // A factory: a snapshot that does not resume falls back to a cold boot on a new FS Worker.
       fs: () => fsWorker(urls.fsWorker, init, log),
-      net: options.network === false || !urls.netWorker ? undefined : netWorker(urls.netWorker, log),
+      net: noNet ? undefined : netWorker(urls.netWorker, log),
       bootSnapshot,
       cmdline: options.cmdline,
       ...log,
@@ -416,10 +567,12 @@ export default function webpod(options: WebpodPluginOptions): Plugin {
     configureServer(server) {
       server.middlewares.use(middleware(l, true));
       if (l.previewOrigin && server.httpServer) servePreviewOrigin(l, server.httpServer as Server, config.server.https, config.logger);
+      if (l.executionOrigin && server.httpServer) serveExecutionOrigin(l, server.httpServer as Server, config.server.https, config.logger);
     },
     configurePreviewServer(server) {
       server.middlewares.use(middleware(l));
       if (l.previewOrigin) servePreviewOrigin(l, server.httpServer as Server, config.preview.https, config.logger);
+      if (l.executionOrigin) serveExecutionOrigin(l, server.httpServer as Server, config.preview.https, config.logger);
     },
     resolveId(id) {
       return id === VIRTUAL ? RESOLVED : undefined;
@@ -430,8 +583,9 @@ export default function webpod(options: WebpodPluginOptions): Plugin {
     writeBundle() {
       if (config.command !== "build" || config.build.ssr) return;
       if (l.previewOrigin) writePreviewOrigin(l, config);
-      if (options.copy === false) return;
       const images = typeof options.copy === "object" ? options.copy.images !== false : true;
+      if (l.executionOrigin) writeExecutionOrigin(l, config, images);
+      if (options.copy === false) return;
       const out = join(resolve(config.root, config.build.outDir), l.prefix.slice(config.base.length));
       for (const [m, dir] of l.mounts) {
         if (!images && m.startsWith("images/")) continue;

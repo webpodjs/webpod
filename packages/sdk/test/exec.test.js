@@ -1,0 +1,159 @@
+// Execution origin (BootOptions.executionOrigin): the control channel's wire layer, the boot
+// options that may cross, and the same-site check. The frame itself runs in the e2e suite
+// (packages/e2e/tests/exec-origin.spec.ts and the [execution origin] tests).
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { WebPodError } from "../dist/index.js";
+import { Rpc, WithTransfer, portToWritable, readableFromPort, readableToPort, writableToPort } from "../dist/exec/wire.js";
+import { engineFromSpecs, splitBootOptions } from "../dist/exec/options.js";
+import { checkSite } from "../dist/exec/client.js";
+
+const bytes = (n, v = 1) => new Uint8Array(n).fill(v);
+async function drain(stream) {
+  const chunks = [];
+  for await (const c of stream) chunks.push(c);
+  return chunks;
+}
+
+test("a byte stream crosses a port in order, pulled by the consumer", async () => {
+  const { port1, port2 } = new MessageChannel();
+  let reads = 0;
+  const source = new ReadableStream({
+    pull(c) {
+      if (++reads > 100) return c.close();
+      c.enqueue(bytes(1000, reads));
+    },
+  }, { highWaterMark: 0 });
+  readableToPort(source, port1);
+  const out = readableFromPort(port2);
+  // Nothing is read beyond the consumer's window before it reads.
+  await new Promise((r) => setTimeout(r, 50));
+  assert.ok(reads <= 17, `read ${reads} chunks ahead`);
+  const chunks = await drain(out);
+  assert.equal(chunks.length, 100);
+  assert.deepEqual(chunks.map((c) => c[0]), Array.from({ length: 100 }, (_, i) => (i + 1) & 255));
+});
+
+test("a producer's error reaches the consumer as the same WebPodError", async () => {
+  const { port1, port2 } = new MessageChannel();
+  readableToPort(new ReadableStream({ start: (c) => (c.enqueue(bytes(3)), c.error(new WebPodError("ENOSPC", "full"))) }), port1);
+  await assert.rejects(drain(readableFromPort(port2)), (e) => e instanceof WebPodError && e.code === "ENOSPC" && e.message === "ENOSPC: full");
+});
+
+test("cancelling the consumer cancels the producer", async () => {
+  const { port1, port2 } = new MessageChannel();
+  let cancelled;
+  readableToPort(new ReadableStream({ pull: (c) => c.enqueue(bytes(10)), cancel: (r) => void (cancelled = r ?? "yes") }), port1);
+  const reader = readableFromPort(port2).getReader();
+  await reader.read();
+  await reader.cancel("enough");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(cancelled, "enough");
+});
+
+test("a writable crosses a port: chunks in order, close waits for the far end, errors come back", async () => {
+  const { port1, port2 } = new MessageChannel();
+  const got = [];
+  let closed = false;
+  portToWritable(port2, new WritableStream({ write: async (c) => (await new Promise((r) => setTimeout(r, 1)), got.push(c[0])), close: () => void (closed = true) }));
+  const w = writableToPort(port1).getWriter();
+  for (let i = 0; i < 40; i++) await w.write(bytes(10, i));
+  await w.close();
+  assert.equal(closed, true);
+  assert.deepEqual(got, Array.from({ length: 40 }, (_, i) => i));
+
+  const ch = new MessageChannel();
+  portToWritable(ch.port2, new WritableStream({ write: () => { throw new WebPodError("EIO", "broken"); } }));
+  const w2 = writableToPort(ch.port1).getWriter();
+  await w2.write(bytes(1)).catch(() => {});
+  await assert.rejects(w2.close(), (e) => e.code === "EIO");
+});
+
+test("a channel that ends fails its streams (lifetime)", async () => {
+  const { port1, port2 } = new MessageChannel();
+  const lifetime = new Set();
+  readableToPort(new ReadableStream({ pull: () => new Promise(() => {}) }), port1);
+  const pending = drain(readableFromPort(port2, lifetime));
+  const w = writableToPort(new MessageChannel().port1, lifetime);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(lifetime.size, 2);
+  for (const fail of [...lifetime]) fail(new WebPodError("ENGINE_UNAVAILABLE", "gone"));
+  await assert.rejects(pending, (e) => e.code === "ENGINE_UNAVAILABLE");
+  await assert.rejects(w.getWriter().write(bytes(1)), (e) => e.code === "ENGINE_UNAVAILABLE");
+  assert.equal(lifetime.size, 0);
+});
+
+test("rpc: only listed ops are served; errors, transfers and close", async () => {
+  const { port1, port2 } = new MessageChannel();
+  const server = new Rpc(port2, {
+    add: ([a, b]) => a + b,
+    fail: () => {
+      throw new WebPodError("ENOENT", "no such file");
+    },
+    buf: () => {
+      const b = bytes(8, 5);
+      return new WithTransfer(b, [b.buffer]);
+    },
+  });
+  const events = [];
+  const client = new Rpc(port1, {}, (e) => events.push(e));
+  assert.equal(await client.call("add", [2, 3]), 5);
+  await assert.rejects(client.call("fail"), (e) => e instanceof WebPodError && e.code === "ENOENT");
+  await assert.rejects(client.call("constructor"), (e) => e.code === "PROTOCOL");
+  await assert.rejects(client.call("toString"), (e) => e.code === "PROTOCOL");
+  assert.deepEqual([...(await client.call("buf"))], [5, 5, 5, 5, 5, 5, 5, 5]);
+  server.emit("log", { text: "hi" });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(events, [{ ev: "log", text: "hi" }]);
+  const hanging = client.call("add", [1, 1]);
+  client.close(new WebPodError("DISPOSED", "closed"));
+  await assert.rejects(hanging, (e) => e.code === "DISPOSED");
+  await assert.rejects(client.call("add", [1, 1]), (e) => e.code === "DISPOSED");
+  server.close(new Error("done"));
+});
+
+test("boot options: data crosses, the listed callbacks stay here, other functions are refused with a hint", () => {
+  const onLog = () => {};
+  const getToken = () => "t";
+  const { spec, callbacks } = splitBootOptions(
+    {
+      executionOrigin: "https://exec.example/exec-frame.html",
+      memory: "1GiB",
+      network: { relay: { url: "wss://relay.example", getToken }, routes: [{ host: "*", via: "fetch" }] },
+      engine: { manifestUrl: "/engine/engine-manifest.json", onLog, fs: { url: "/fs-worker/worker.js", init: { podId: "a", dataSize: 1 }, options: { onLog } }, net: { url: "/net-worker/worker.js" } },
+    },
+    "https://exec.example",
+  );
+  assert.deepEqual(spec, {
+    memory: "1GiB",
+    network: { relay: { url: "wss://relay.example" }, routes: [{ host: "*", via: "fetch" }] },
+    engine: { manifestUrl: "/engine/engine-manifest.json", fs: { url: "/fs-worker/worker.js", init: { podId: "a", dataSize: 1 }, options: {} }, net: { url: "/net-worker/worker.js" } },
+  });
+  assert.deepEqual(Object.keys(callbacks).sort(), ["engine.fs.options.onLog", "engine.onLog", "network.relay.getToken"]);
+  structuredClone(spec);
+  const refused = (engine, re) => assert.throws(() => splitBootOptions({ engine: { manifestUrl: "/m", ...engine } }, "https://exec.example"), (e) => e.code === "UNSUPPORTED" && re.test(e.message));
+  refused({ fs: async () => ({}) }, /engine\.fs is a Worker or a function .*\{ url, init, options \}/);
+  refused({ fs: { worker: {}, blocks: [] } }, /engine\.fs is a Worker/);
+  refused({ net: { attach() {}, mac: "x" } }, /engine\.net is a Worker or a function .*\{ url, options \}/);
+  refused({ createWorker: () => ({}) }, /engine\.createWorker is a function in execution-origin mode \(the pod runs in https:\/\/exec\.example/);
+  refused({ prepared: {} }, /engine\.prepared/);
+  assert.throws(() => splitBootOptions({ backend: {} }, "https://exec.example"), (e) => e.code === "UNSUPPORTED" && /boot without executionOrigin/.test(e.message));
+});
+
+test("fs and net specs become what createEngineBackend takes; attachments pass through", () => {
+  const e = engineFromSpecs({ manifestUrl: "/m", fs: { url: "/fs-worker/worker.js", init: {} } });
+  assert.equal(typeof e.fs, "function");
+  const attachment = { worker: {}, blocks: [] };
+  assert.equal(engineFromSpecs({ manifestUrl: "/m", fs: attachment }).fs, attachment);
+});
+
+test("same site: refused for the same host or a subdomain, unsure for short second-level labels", () => {
+  assert.equal(checkSite("https://app.example.com", "https://exec.example.com"), "same");
+  assert.equal(checkSite("https://example.com", "https://exec.example.com"), "same");
+  assert.equal(checkSite("http://localhost:5173", "http://localhost:5174"), "same");
+  assert.equal(checkSite("http://127.0.0.1:4173", "http://127.0.0.1:4178"), "same");
+  assert.equal(checkSite("http://localhost:4173", "http://127.0.0.1:4178"), "other");
+  assert.equal(checkSite("https://app.example.com", "https://webpod-exec.net"), "other");
+  assert.equal(checkSite("https://a.example.co.uk", "https://b.example.co.uk"), "unsure");
+  assert.equal(checkSite("https://a.example.co.uk", "https://b.other.co.uk"), "other");
+});

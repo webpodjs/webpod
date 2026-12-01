@@ -30,11 +30,11 @@ Check in the console: `crossOriginIsolated === true`.
 ## What `vite build` produces
 
 ```
-dist/index.html, dist/assets/...      the app
-dist/webpod-sw.js                     preview service worker (pod.net.expose), scope: the app
-dist/webpod/engine/                   engine build (engine-manifest.json, .wasm, .data, ...)
-dist/webpod/fs-worker/, net-worker/   Workers (worker.js, pkg/*.wasm)
-dist/webpod/images/<name>/            pod images, unless copy: { images: false }
+dist/index.html, dist/assets/... the app
+dist/webpod-sw.js preview service worker (pod.net.expose), scope: the app
+dist/webpod/engine/ engine build (engine-manifest.json,.wasm,.data,...)
+dist/webpod/fs-worker/, net-worker/ Workers (worker.js, pkg/*.wasm)
+dist/webpod/images/<name>/ pod images, unless copy: { images: false }
 ```
 
 The service worker must stay at the app's root (its scope has to contain the page). `.wasm`
@@ -69,7 +69,7 @@ a new path. Boot snapshots (`webpod-build snapshot`, `docs/design/snapshot.md`) 
 in `boot/`, with the same CORS headers: `boot.json`, `devstate.bin`, and `ram.img` / `data.img`
 as their `.wpim` and `.wpz` (the raw files are sparse and only a fallback). They are tied to the
 engine build: make them again with each new engine, and pass their URL with the image's
-(`bootPod({ ..., boot: "https://cdn.example/images/node/boot/" })`).
+(`bootPod({..., boot: "https://cdn.example/images/node/boot/" })`).
 
 ## Release assets
 
@@ -105,7 +105,7 @@ Out of the box the guest's HTTP(S) goes through the browser's `fetch()` (HTTPS i
 the pod CA, which the agent installs in the guest's trust stores, so `curl`, npm, pip and git need
 no flags) and WebSocket upgrades through the browser's `WebSocket`. That only reaches servers that
 allow the app's origin (CORS). Requests carry the browser's `User-Agent`, not the guest tool's
-(`curl`, `pip`, ...): Chromium never sends a page-set one, and in Firefox and Safari it would make
+(`curl`, `pip`,...): Chromium never sends a page-set one, and in Firefox and Safari it would make
 every request need a preflight; the CORS proxy route passes the guest's on. Everything is
 configured with `network` (`bootPod({ network })` or `Pod.boot({ network })`; reference:
 `packages/net-worker/README.md`).
@@ -138,11 +138,11 @@ token's `allow` claim narrows what one user may reach.
 await bootPod({
   image: "node",
   network: {
-    corsProxy: { url: "https://edge.example", token },          // the client adds /v1/fetch
-    relay: { url: "wss://edge.example/v1/connect", getToken: () => fetch("/api/relay-token").then((r) => r.text()) },
+    corsProxy: { url: "https://edge.example", token }, // the client adds /v1/fetch
+    relay: { url: "wss://edge.example/v1/connect", getToken: => fetch("/api/relay-token").then((r) => r.text()) },
     routes: [
-      { host: "npm.example.com", via: "cors-proxy" },             // a private registry (Authorization)
-      { host: "github.com", protocol: "tls", via: "relay" },      // HTTPS tunnelled end to end (git)
+      { host: "npm.example.com", via: "cors-proxy" }, // a private registry (Authorization)
+      { host: "github.com", protocol: "tls", via: "relay" }, // HTTPS tunnelled end to end (git)
       { host: "8.8.8.8", ports: 53, protocol: "udp", via: "relay" }, // DNS to a chosen server
     ],
   },
@@ -153,7 +153,7 @@ npm and pip work without a proxy for public packages: by default the npm and PyP
 (`registry.npmjs.org`, `registry.yarnpkg.com`, `pypi.org`, `files.pythonhosted.org`) go through
 `fetch()` with `stripHeaders: "non-safelisted"`, which sends only CORS-safelisted request headers.
 These registries answer simple requests with `Access-Control-Allow-Origin: *` but refuse the
-preflights that the package managers' own headers (`npm-session`, `Cache-Control`, ...) would
+preflights that the package managers' own headers (`npm-session`, `Cache-Control`,...) would
 trigger. Every other header is dropped, `Authorization` included: for private packages or `npm
 publish` route the registry through the CORS proxy (`{ host: "registry.npmjs.org", via:
 "cors-proxy" }`; your routes come first). Other origins that refuse preflights can get the same
@@ -253,6 +253,108 @@ stays in the guest, and `pod.fetch` or `pod.exec` only hand bytes to the page), 
 serves in a preview on the app's origin is not. An app that previews untrusted code (an agent's web
 server, a user's project) should use a preview origin; whatever previews it shows, issue relay and
 CORS proxy tokens with narrow `allow` lists and short lifetimes.
+
+## Execution origin
+
+`Pod.boot({ executionOrigin })` runs the pod in another place than the app's page: a hidden,
+cross-origin and cross-origin isolated iframe on a site of its own (the execution origin, the SDK's
+`exec-frame.html`). The engine, the FS and net Workers and the guest agent connection all run
+there: the engine and the FS Worker share memory, and memory cannot be shared across origins. The
+app's page keeps a `Pod` with the same API, which forwards each call over one `MessagePort` (the
+control channel); hot paths (9P, the disks' rings, the console and agent channels) stay inside the
+frame. Previews and `pod.fetch` are unchanged: the app hands their ports to the frame's net Worker.
+
+What it buys: whatever runs in the pod's place (the SDK's Workers today, host processes with npm's
+code later) has the execution origin's privileges, not the app's. It cannot read the app's OPFS,
+IndexedDB, Cache Storage, cookies or DOM, nor reach its BroadcastChannels; the app's cookies do not
+go with its requests; the app accepts nothing from it but answers on the control channel. The
+guest may not reach the app's origin either: the frame adds a `deny` route for it after the app's
+own `network.routes` (route it explicitly to allow it). And the app's own CSP no longer needs
+`'wasm-unsafe-eval'`: no wasm is compiled in its page.
+
+```js
+const pod = await Pod.boot({
+  executionOrigin: "https://exec.example-sandbox.net/sdk/exec-frame.html",
+  engine: {
+    // Paths on the execution origin: its own copies.
+    manifestUrl: "/engine/engine-manifest.json",
+    // The Workers as data (the arguments of fsWorker() and netWorker()): created there.
+    fs: { url: "/fs-worker/worker.js", init: { podId: "app", imageUrl: "/images/node/root.erofs", manifestUrl: "/images/node/root.erofs.wpim" } },
+    net: { url: "/net-worker/worker.js", options: { onLog } },
+    onLog,
+  },
+  network: { relay: { url: "wss://relay.example/v1/connect", getToken } },
+});
+```
+
+- **Functions cannot cross origins.** `engine.fs` and `engine.net` are given as data
+  (`{ url, init, options }`, `{ url, options }`; top-level boots take them too). The callbacks
+  `engine.onLog`, `engine.onConsole`, the Workers' `options.onLog` and `network.relay.getToken`
+  stay in the app and are called over the control channel. Any other function
+  (`createWorker`, `loadManifest`, an `fsWorker()` attachment, `prepared`, `blocks`, `mounts`, a
+  custom `backend`) is refused with `UNSUPPORTED` and what to pass instead.
+- **URLs** are resolved in the execution origin (by its page; image URLs by the FS Worker, against
+  its script's URL): Worker scripts must be the execution origin's (Workers are same-origin with
+  their page). Images and boot snapshots may be on a CDN with CORS
+  and `Cross-Origin-Resource-Policy: cross-origin`; the frame's CSP must then list them in
+  `connect-src` (boot.json is fetched by the page, the image chunks by the FS Worker).
+- `pod.backend` is a `RemoteBackend`: `config`, `agent`, `bootedFrom`, `storage`, `timeline`
+  (`refreshTimeline()`), `snapshots`, `snapshotMemory()`, `caCertificate()`, `exited`, and `host`
+  as a copy of what the engine was booted with (`boot`, `devices`, `manifest`): the `PodHost`
+  itself lives in the frame.
+- **One frame per `executionOrigin` URL**, shared by the pods booted with it and removed with the
+  last one. Pods on one LAN (`network.lan`) must share it: a pod in another place than the LAN's
+  other pods is refused (`EINVAL`).
+- **A frame that stops answering** (crashed, out of memory, navigated away) fails its pods: their
+  calls and streams reject with `ENGINE_UNAVAILABLE` after 20 s without an answer (visible time:
+  a hidden page does not count).
+- **The page going away** (reload, close): the frame gets `pagehide` too and the FS Worker flushes
+  there, as on a top-level page.
+
+### Hosting it
+
+A static host on **another site** than the app (another registrable domain: not a subdomain, which
+shares the app's cookies and counts as same-site; the SDK refuses an execution origin on the app's
+site, and warns when it cannot tell, such as two names under `co.uk`). It serves the SDK's
+`dist/` (as `sdk/`, with `exec-frame.html`), the engine, the FS and net Workers and the images,
+and `sdk/webpod-exec.json` listing the app origins that may attach
+(`{ "hosts": ["https://app.example.com"] }`; the frame refuses others). Headers:
+
+| Path | Headers |
+|---|---|
+| everything | `Cross-Origin-Embedder-Policy: require-corp`, `Cross-Origin-Resource-Policy: cross-origin` |
+| `sdk/exec-frame.html` | `Content-Security-Policy: frame-ancestors <the app origins>; default-src 'self'; script-src 'self'; worker-src 'self'; connect-src 'self'` |
+| `fs-worker/*`, `net-worker/*` | `Content-Security-Policy: script-src 'self' 'wasm-unsafe-eval'` |
+| `engine/*` | `Content-Security-Policy: script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval'` |
+
+The engine's Worker needs `'unsafe-eval'`: `engine-worker.js` runs emscripten's file packager
+loader (`webpod-guest-load.js`) with `new Function`; nothing else does. Host process Workers will
+get `script-src 'self' blob: 'wasm-unsafe-eval'; connect-src 'none'` (their sockets go through the
+net Worker; `blob:` for the ESM loader). Give each path one CSP: a second one only narrows the
+first. The app's iframe gets `allow="cross-origin-isolated"` from the SDK; the app's page itself
+stays cross-origin isolated (a frame can only be isolated in an isolated page).
+
+With `@webpodjs/vite-plugin`, `executionOrigin: true` serves it under `vite dev` and `vite
+preview` (port + 2 of the other loopback name: `127.0.0.1` for an app on `localhost`, another
+site), and `executionOrigin: { url, hosts }` makes `vite build` write it to `dist-exec/` with a
+`_headers` file (Netlify, Cloudflare Pages); `bootPod()` then boots there.
+
+**A shared execution origin** (one domain for many apps, like a preview domain) may admit any app
+(`{ "hosts": ["*"] }`, `frame-ancestors *`): browsers partition an embedded frame's storage by the
+top-level site, so each app gets an empty, separate execution origin of its own.
+
+### Storage in an execution origin
+
+The pods' storage (data disks, workspaces, snapshots, the pod CA) is the execution origin's,
+**partitioned by the embedding app's site**: the same pod embedded by another site starts empty; an
+app that moves to another domain loses its pods; clearing the app's site data clears them. Today's
+pods live in the app's own origin; for a single app nothing changes.
+
+**WebKit gives a cross-origin frame a tenth of the top-level origin's quota**: gigabytes on Safari
+and iOS, 100 MB in Playwright's WebKit on
+Linux. A storage-heavy pod (images, snapshots, a large data disk) on a small iPhone can hit it
+earlier than the app would. A full origin is `ENOSPC`, in the guest (`No space left on device`)
+and for `pod.fs`, not `EIO`.
 
 ## Storage
 

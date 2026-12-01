@@ -211,6 +211,71 @@ describe("preview origin", () => {
   });
 });
 
+describe("execution origin", () => {
+  let server;
+  let app;
+  let origin;
+  before(async () => {
+    fixture();
+    server = await createServer({ configFile: false, root: join(dir, "app"), logLevel: "silent", plugins: [plugin({ executionOrigin: true })], server: { host: "127.0.0.1", port: 0 } });
+    await server.listen();
+    app = new URL(server.resolvedUrls.local[0]);
+    origin = `http://127.0.0.1:${Number(app.port) + 2}`;
+    for (let i = 0; i < 50; i++) {
+      if (await fetch(origin + "/sdk/webpod-exec.json").then(() => true, () => false)) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  });
+  after(async () => {
+    await server?.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("serves the SDK's frame and the assets on port + 2, for the app only", async () => {
+    const frame = await fetch(origin + "/sdk/exec-frame.html");
+    assert.equal(frame.status, 200);
+    assert.equal(frame.headers.get("cross-origin-embedder-policy"), "require-corp");
+    assert.equal(frame.headers.get("cross-origin-resource-policy"), "cross-origin");
+    const hosts = [`http://localhost:${app.port}`, `http://127.0.0.1:${app.port}`];
+    assert.equal(frame.headers.get("content-security-policy"), `frame-ancestors ${hosts.join(" ")}; default-src 'self'; script-src 'self'; worker-src 'self'; connect-src 'self'`);
+    assert.match(await frame.text(), /exec\/frame\.js/);
+    assert.equal((await fetch(origin + "/sdk/exec/frame.js")).status, 200);
+    assert.deepEqual(await (await fetch(origin + "/sdk/webpod-exec.json")).json(), { hosts });
+    const engine = await fetch(origin + "/engine/engine-manifest.json");
+    assert.equal(engine.status, 200);
+    assert.equal(engine.headers.get("cross-origin-resource-policy"), "cross-origin");
+    assert.equal((await fetch(origin + "/fs-worker/worker.js")).headers.get("content-security-policy"), "script-src 'self' 'wasm-unsafe-eval'");
+    const range = await fetch(origin + "/images/base/root.erofs", { headers: { Range: "bytes=0-15" } });
+    assert.equal(range.status, 206);
+    assert.equal((await fetch(origin + "/webpod/engine/engine-manifest.json")).status, 404);
+  });
+
+  test("virtual:webpod boots there", async () => {
+    const js = await (await fetch(app.href + "@id/__x00__virtual:webpod")).text();
+    assert.match(js, /export const executionOrigin = location\.protocol \+ "\/\/" \+ \(location\.hostname === "127\.0\.0\.1" \? "localhost" : "127\.0\.0\.1"\)/);
+    assert.match(js, /fs: \{ url: at\(urls\.fsWorker\), init, options: log \}/);
+  });
+
+  test("a build writes it apart, for the configured app origins", async () => {
+    const outDir = join(dir, "out-exec");
+    const execDir = join(dir, "exec-out");
+    const executionOrigin = { url: "https://exec.example-sandbox.test/", hosts: ["https://app.example.test"], outDir: execDir };
+    await build({ configFile: false, root: join(dir, "app"), logLevel: "silent", plugins: [plugin({ executionOrigin, copy: false })], build: { outDir, emptyOutDir: true } });
+    for (const f of ["sdk/exec-frame.html", "sdk/exec/frame.js", "sdk/pod.js", "engine/engine-manifest.json", "fs-worker/worker.js", "images/base/root.erofs"]) assert.ok(existsSync(join(execDir, f)), f);
+    assert.ok(!existsSync(join(execDir, "images/node/boot/ram.img")), "sparse boot image left out");
+    assert.deepEqual(JSON.parse(readFileSync(join(execDir, "sdk/webpod-exec.json"), "utf8")), { hosts: ["https://app.example.test"] });
+    const headers = readFileSync(join(execDir, "_headers"), "utf8");
+    assert.match(headers, /^\/\*\n  Cross-Origin-Embedder-Policy: require-corp\n  Cross-Origin-Resource-Policy: cross-origin\n/);
+    assert.match(headers, /\n\/sdk\/exec-frame\.html\n  Content-Security-Policy: frame-ancestors https:\/\/app\.example\.test; default-src 'self'/);
+    assert.match(headers, /\n\/engine\/\*\n  Content-Security-Policy: script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval'\n/);
+    assert.match(headers, /\n\/fs-worker\/\*\n  Content-Security-Policy: script-src 'self' 'wasm-unsafe-eval'\n/);
+    assert.equal(headers.match(/Content-Security-Policy/g).length, 4);
+    const assets = join(outDir, "assets");
+    const bundle = readdirSync(assets).map((f) => readFileSync(join(assets, f), "utf8")).join("");
+    assert.ok(bundle.includes("https://exec.example-sandbox.test/sdk/exec-frame.html"), "frame URL in the build");
+  });
+});
+
 describe("build", () => {
   before(fixture);
   after(() => rmSync(dir, { recursive: true, force: true }));
