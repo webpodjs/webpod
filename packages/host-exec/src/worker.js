@@ -44,7 +44,7 @@ function indexedSources(sab) {
 const DEFAULT_IGNORED = new Set([17, 18, 23, 28]);
 
 let booting = null;
-self.onmessage = ({ data: m }) => {
+self.addEventListener("message", ({ data: m }) => {
   if (m?.type === "boot") {
     booting = boot(m).then((start) => { hostPost({ type: "booted" }); return start; }, (e) => { hostPost({ type: "error", message: String(e?.message ?? e) }); throw e; });
   } else if (m?.type === "start") {
@@ -55,7 +55,16 @@ self.onmessage = ({ data: m }) => {
   } else if (typeof m?.type === "string" && m.type.startsWith("unix-")) {
     booting?.then(() => unixMessage?.(m), () => {});
   }
-};
+});
+// Node's globals are this Worker's: a program's globalThis.onmessage (an emscripten or napi-rs thread script run on
+// worker_threads sets it) is a property of its own, as in node, not this Worker's handler of the controller; and
+// there is no global postMessage, as in node (emscripten's pthreads on worker_threads hook parentPort only without
+// one: @img/sharp-wasm32). (The getter-only globals, self among them, become ordinary ones at start.)
+{
+  let onmessage = null;
+  Object.defineProperty(self, "onmessage", { get: () => onmessage, set: (f) => { onmessage = f; }, configurable: true, enumerable: true });
+  for (let p = Object.getPrototypeOf(self); p && p !== Object.prototype; p = Object.getPrototypeOf(p)) if (Object.prototype.hasOwnProperty.call(p, "postMessage")) delete p.postMessage;
+}
 // The started process's handler of the controller's signal / resize / out-closed.
 let control = null;
 // Its unix sockets' messages from the controller (unix-accept, unix-connected, unix-gone).
