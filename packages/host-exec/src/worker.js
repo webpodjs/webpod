@@ -763,16 +763,19 @@ async function boot(m) {
     }
     stdinPipe = host.stdin ? new PipeReader(host.stdin) : null;
     if (stdinPipe && host.env.WEBPOD_HOST_DIAG) stdinPipe.onLongWait = (s) => diag("waiting for stdin " + s + " s");
-    // The Worker's own globals that are getters only on its prototypes (self, location, name, origin, ...) become
-    // ordinary ones the program may replace or delete, as a global of its own would be in node (vitest's jsdom
-    // environment assigns the window's self, location, ..., deletes them and puts the old ones back).
+    // The Worker's globals that are accessors on its prototypes become the global's own, as a global of its own would
+    // be in node: a getter only (self, location, name, ...) an ordinary global the program may replace or delete
+    // (vitest's jsdom environment assigns the window's self, location, ..., deletes them and puts the old ones back),
+    // the others (scheduler, origin, onerror, ...) the same accessor on the global. An object made from the global's
+    // prototype reads none of them (jest 30's environment global: their getters throw on another receiver).
     for (let p = Object.getPrototypeOf(globalThis); p && p !== Object.prototype; p = Object.getPrototypeOf(p)) {
       for (const [k, d] of Object.entries(Object.getOwnPropertyDescriptors(p))) {
-        if (!d.get || d.set || Object.prototype.hasOwnProperty.call(globalThis, k)) continue;
+        if (!d.get && !d.set) continue;
+        const own = Object.prototype.hasOwnProperty.call(globalThis, k);
         let v;
-        try { v = Reflect.get(p, k, globalThis); } catch { continue; }
-        if (!Reflect.deleteProperty(p, k)) continue;
-        Object.defineProperty(globalThis, k, { value: v, writable: true, enumerable: d.enumerable, configurable: true });
+        if (!own && !d.set) { try { v = Reflect.get(p, k, globalThis); } catch { continue; } }
+        if (!Reflect.deleteProperty(p, k) || own) continue;
+        Object.defineProperty(globalThis, k, d.set ? { get: d.get, set: d.set, enumerable: d.enumerable, configurable: true } : { value: v, writable: true, enumerable: d.enumerable, configurable: true });
       }
     }
     booted.start();

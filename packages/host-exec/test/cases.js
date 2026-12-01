@@ -18,6 +18,9 @@ export const cases = [
   // The Worker's global self is a getter on WorkerGlobalScope.prototype: assigning it fails in strict code (vitest's jsdom
   // environment copies the window's keys onto globalThis, self among them). In node it is no global at all.
   { name: "self-assign", args: ["-e", "'use strict'; globalThis.self = 1; globalThis.location = 2; globalThis.name = 3; const l = location; delete globalThis.location; console.log(self, l, name, typeof location); globalThis.location = l; console.log(location)"], stdout: "1 2 3 undefined\n2\n" },
+  // An object made from the global's prototype reads all of its properties, as in node (jest 30's environment global is
+  // Object.create(Object.getPrototypeOf(globalThis)): the Worker's accessors there throw on another receiver).
+  { name: "global-proto-object", args: ["-e", "const o = Object.create(Object.getPrototypeOf(globalThis)), bad = []; for (let p = Object.getPrototypeOf(globalThis); p; p = Object.getPrototypeOf(p)) for (const k of Reflect.ownKeys(p)) { try { o[k]; } catch (e) { bad.push(String(k)); } } console.log(bad.join(' ') || 'none')"], stdout: "none\n" },
 
   // ---- worker_threads (src/impl-worker.js): each thread is a host Worker of its own ----
   {
