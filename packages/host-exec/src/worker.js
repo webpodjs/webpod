@@ -165,7 +165,7 @@ async function boot(m) {
   const clientSpin = (opt.clientSpinUs ?? 0) / 1000;
   const drains = [];
   // Batches of asynchronous fs calls complete without blocking (whenDrained below) where Atomics.waitAsync wakes this
-  // thread; elsewhere (Firefox) a batch waits for its replies (options.asyncBatches: false, the same everywhere).
+  // thread; without it a batch waits for its replies (options.asyncBatches: false, the same everywhere).
   const asyncBatches = opt.asyncBatches !== false && typeof Atomics.waitAsync === "function";
   const p9mount = ({ prefix, session: s, events }) => {
     const tx = new RingProducer(s.memory, s.req), rx = new RingConsumer(s.memory, s.rep);
@@ -174,7 +174,7 @@ async function boot(m) {
     // go to their callbacks when call() or drain() reads them.
     const posted = [];
     // whenDrained: a batch of asynchronous calls (impl-fs.js) completes once the replies up to its last request
-    // are in, without blocking: replies are taken as they come (waitReadable) while the loop runs other work; a call()
+    // are in, without blocking: replies are taken as they come (takeReplies) while the loop runs other work; a call()
     // or drain() meanwhile takes them too. [the posted count to reach, cb], counts increasing.
     let postedN = 0, takenN = 0, waiting = false;
     const waiters = [];
