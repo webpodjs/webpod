@@ -5,8 +5,8 @@
 //   -> { type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port? }
 //   <- { type: "out", fd, data } ... { type: "exit", code, signal }  (on port when given, else here)
 //   <- spawn / spawnSync / reap / kill (child processes, always here)
-// A signal is the controller's terminate(). Sockets go to the net Worker over net (src/net-client.js). Not yet:
-// file events, listening ports, WASI.
+// A signal is the controller's terminate(). Sockets go to the net Worker over net (src/net-client.js); fs.watch
+// takes each mount's event stream (mounts[i].events). Not yet: listening ports, WASI.
 "use strict";
 // Node's bootstrap replaces these globals with its own; the realm's are needed later.
 const HostBlob = Blob, HostMessageChannel = MessageChannel, hostSetTimeout = setTimeout, hostClearTimeout = clearTimeout;
@@ -75,7 +75,7 @@ async function boot(m) {
   // ---- 9P mounts: one session each, a request ring and a reply ring with Atomics.wait ----
   const clientSpin = (opt.clientSpinUs ?? 0) / 1000;
   const drains = [];
-  const p9mount = ({ prefix, session: s }) => {
+  const p9mount = ({ prefix, session: s, events }) => {
     const tx = new RingProducer(s.memory, s.req), rx = new RingConsumer(s.memory, s.rep);
     // post() sends without waiting: the server answers in order, so the replies of posted requests come first and
     // go to their callbacks when call() or drain() reads them.
@@ -107,7 +107,48 @@ async function boot(m) {
       msize: opt.msize ?? 512 << 10, gen: typeof s.gen === "number" ? new Int32Array(s.memory, s.gen, 1) : null,
       ...(pipeline ? { post, drain } : {}),
     });
-    return { prefix, vfs };
+    // eventSeq: an Int32 the server increments before it posts an events message, whose seq is the new value. A watch
+    // started at seq n skips messages up to n: changes made before it (this process's own included, once drained).
+    const seq = events && typeof s.eventSeq === "number" ? new Int32Array(s.memory, s.eventSeq, 1) : null;
+    if (events) events.onmessage = ({ data }) => { if (data?.type === "events") onEvents(data.events, data.seq); };
+    return { prefix, vfs, events, seqNow: () => (seq ? Atomics.load(seq, 0) : null) };
+  };
+  // ---- fs.watch (src/impl-fsevent.js): the mounts' event streams (the FS Worker's: every origin, this
+  // process's own changes included) as inotify reports them to libuv. A watched file: "change" when it is
+  // modified, "rename" when it is deleted or renamed, which ends the watch (an unlink is "change" first: the link
+  // count). A watched directory: the same for itself, and for each direct entry "rename" (created, deleted,
+  // renamed) or "change" (modified), with the entry's name. Recursive watching is node's own on Linux (internal/fs/recursive_watch.js), on these. ----
+  const watchers = new Set();
+  const baseOf = (p) => p.slice(p.lastIndexOf("/") + 1);
+  const onEvents = (events, seq) => {
+    const live = [...watchers].filter((w) => w.since === null || typeof seq !== "number" || seq > w.since);
+    events.forEach((e, i) => {
+      const parent = e.path.slice(0, e.path.lastIndexOf("/")) || "/";
+      // A rename is a delete and a create of the same kind of entry, one after the other.
+      const renamed = e.type === "delete" && events[i + 1]?.type === "create" && !!events[i + 1].dir === !!e.dir;
+      const self = () => {
+        for (const w of live) {
+          if (e.path !== w.path || !watchers.has(w)) continue;
+          if (e.type === "modify") w.cb("change", baseOf(w.path));
+          else if (e.type === "delete") { watchers.delete(w); if (!renamed && !w.dir) w.cb("change", baseOf(w.path)); w.cb("rename", baseOf(w.path)); }
+        }
+      };
+      const dir = () => { for (const w of live) if (w.dir && parent === w.path && watchers.has(w)) w.cb(e.type === "modify" ? "change" : "rename", baseOf(e.path)); };
+      // inotify's order: a modification reaches the directory's watch first, a deletion the entry's own.
+      if (e.type === "delete") { self(); dir(); } else { dir(); self(); }
+    });
+  };
+  host.watch = (path, opts, cb) => {
+    let real = host.vfs.realpath(absDir(path));
+    if (real.length > 1 && real.endsWith("/")) real = real.slice(0, -1);
+    const st = host.vfs.stat(real, true);
+    const mount = host.vfs.find(real);
+    // The read-only tree at / never changes; a mount without an event stream cannot be watched.
+    if (mount.prefix !== "/" && !mount.events) throw { code: "ENOSYS", errno: -38 };
+    drainAll();
+    const w = { path: real, dir: st.isDir, cb, since: mount.seqNow?.() ?? null };
+    if (mount.prefix !== "/") watchers.add(w);
+    return { close: () => watchers.delete(w) };
   };
   const drainAll = () => { for (const d of drains) d(); };
 

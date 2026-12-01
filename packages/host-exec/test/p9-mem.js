@@ -2,7 +2,11 @@
 // same generation word as the FS Worker's host sessions. It answers what
 // src/p9-vfs.js sends; permissions are not checked (the tests run as root).
 //   -> { type: "seed", files: { "/abs/path": "text" }, dirs?: ["/abs/dir"] }   <- { type: "seeded" }
-//   -> { type: "attach", memory, req, rep, gen? }                                               <- { type: "attached" }
+//   -> { type: "attach", memory, req, rep, gen?, client?, events?, eventSeq? }                  <- { type: "attached" }
+// events: a MessagePort that gets the FS Worker's event stream: { type: "events", events: [{ origin, type:
+// "create" | "modify" | "delete", path, dir }] } for every change of every session, its own included; origin
+// "host:<client>", paths under the mount point /workspace, a rename is a delete and a create, repeats coalesced.
+// eventSeq: byte offset in memory of an Int32 incremented before each events message to that port, its seq.
 import { RingConsumer, RingProducer, waitReadable } from "../dist/abi/index.js";
 
 const T = { LERROR: 6, STATFS: 8, LOPEN: 12, LCREATE: 14, SYMLINK: 16, READLINK: 22, GETATTR: 24, SETATTR: 26, READDIR: 40, FSYNC: 50, LINK: 70, MKDIR: 72, RENAMEAT: 74, UNLINKAT: 76, VERSION: 100, ATTACH: 104, WALK: 110, READ: 116, WRITE: 118, CLUNK: 120 };
@@ -64,24 +68,27 @@ class Writer {
 class P9Error { constructor(errno) { this.errno = errno; } }
 const fail = (errno) => { throw new P9Error(errno); };
 
-/** One session: its fids. */
-function session(onMutate) {
+const MOUNT = "/workspace";
+const join = (p, name) => (name === "." ? p : name === ".." ? p.slice(0, p.lastIndexOf("/")) : p + "/" + name);
+
+/** One session: its fids (each with its path, for the events). */
+function session(onMutate, event) {
   const fids = new Map();
   const fidOf = (r) => fids.get(r.u32()) ?? fail(E.BADF);
   const child = (dir, name) => { if (!isDir(dir)) fail(E.NOTDIR); return name === ".." ? dir.parent : name === "." ? dir : dir.children.get(name); };
   const handlers = {
     [T.VERSION]: (r, w) => { const msize = r.u32(); w.u32(msize).str("9P2000.L"); },
-    [T.ATTACH]: (r, w) => { fids.set(r.u32(), { node: root }); w.qid(root); },
+    [T.ATTACH]: (r, w) => { fids.set(r.u32(), { node: root, path: "" }); w.qid(root); },
     [T.WALK]: (r, w) => {
       const from = fidOf(r), newfid = r.u32(), k = r.u16(), qids = [];
-      let n = from.node;
+      let n = from.node, path = from.path;
       for (let i = 0; i < k; i++) {
         const name = r.str();
         const c = isDir(n) ? child(n, name) : null;
         if (!c) { if (i === 0) fail(isDir(n) ? E.NOENT : E.NOTDIR); break; }
-        n = c; qids.push(n);
+        n = c; path = n === root ? "" : join(path, name); qids.push(n);
       }
-      if (qids.length === k) fids.set(newfid, { node: n });
+      if (qids.length === k) fids.set(newfid, { node: n, path });
       w.u16(qids.length);
       for (const q of qids) w.qid(q);
     },
@@ -92,7 +99,7 @@ function session(onMutate) {
       w.u64(0).u64(0);
     },
     [T.SETATTR]: (r, w) => {
-      const n = fidOf(r).node, valid = r.u32(), mode = r.u32(), uid = r.u32(), gid = r.u32(), size = r.u64();
+      const f = fidOf(r), n = f.node, valid = r.u32(), mode = r.u32(), uid = r.u32(), gid = r.u32(), size = r.u64();
       const at = [r.u64(), r.u64()], mt = [r.u64(), r.u64()];
       if (valid & 1) n.mode = (n.mode & S_IFMT) | (mode & 0o7777);
       if (valid & 2) n.uid = uid;
@@ -101,15 +108,17 @@ function session(onMutate) {
       if (valid & 0x10) n.atime = valid & 0x80 ? at : nowT();
       if (valid & 0x20) n.mtime = valid & 0x100 ? mt : nowT();
       n.ctime = nowT();
+      event("modify", f.path, isDir(n));
     },
-    [T.LOPEN]: (r, w) => { const f = fidOf(r), flags = r.u32(); if (flags & 0o1000 && !isDir(f.node)) { resize(f.node, 0); touch(f.node); } f.open = true; w.qid(f.node).u32(0); },
+    [T.LOPEN]: (r, w) => { const f = fidOf(r), flags = r.u32(); if (flags & 0o1000 && !isDir(f.node)) { resize(f.node, 0); touch(f.node); event("modify", f.path, false); } f.open = true; w.qid(f.node).u32(0); },
     [T.LCREATE]: (r, w) => {
       const f = fidOf(r), name = r.str(), flags = r.u32(), mode = r.u32(), gid = r.u32();
       if (child(f.node, name)) fail(E.EXIST);
       const n = inode(S_IFREG | (mode & 0o7777), { gid });
       f.node.children.set(name, n); touch(f.node);
       if (flags & 0o1000) resize(n, 0);
-      f.node = n; f.open = true;
+      f.node = n; f.path = join(f.path, name); f.open = true;
+      event("create", f.path, false);
       w.qid(n).u32(0);
     },
     [T.READ]: (r, w) => {
@@ -119,7 +128,8 @@ function session(onMutate) {
       w.u32(b.length).raw(b);
     },
     [T.WRITE]: (r, w) => {
-      const n = fidOf(r).node, off = r.u64(), count = r.u32(), b = r.bytes(count);
+      const f = fidOf(r), n = f.node, off = r.u64(), count = r.u32(), b = r.bytes(count);
+      event("modify", f.path, false);
       if (off + count > n.size) resize(n, off + count);
       n.data.set(b, off); touch(n);
       w.u32(count);
@@ -140,20 +150,22 @@ function session(onMutate) {
       w.u32(body.n).raw(body.b.subarray(0, body.n));
     },
     [T.MKDIR]: (r, w) => {
-      const d = fidOf(r).node, name = r.str(), mode = r.u32(), gid = r.u32();
+      const df = fidOf(r), d = df.node, name = r.str(), mode = r.u32(), gid = r.u32();
       if (child(d, name)) fail(E.EXIST);
       const n = inode(S_IFDIR | (mode & 0o7777), { gid });
       n.parent = d; d.children.set(name, n); d.nlink++; touch(d);
+      event("create", join(df.path, name), true);
       w.qid(n);
     },
     [T.UNLINKAT]: (r) => {
-      const d = fidOf(r).node, name = r.str(), flags = r.u32(), n = child(d, name) ?? fail(E.NOENT);
+      const df = fidOf(r), d = df.node, name = r.str(), flags = r.u32(), n = child(d, name) ?? fail(E.NOENT);
       if (flags & 0x200) { if (!isDir(n)) fail(E.NOTDIR); if (n.children.size) fail(E.NOTEMPTY); d.nlink--; }
       else if (isDir(n)) fail(E.ISDIR);
       d.children.delete(name); n.nlink--; touch(d);
+      event("delete", join(df.path, name), isDir(n));
     },
     [T.RENAMEAT]: (r) => {
-      const od = fidOf(r).node, on = r.str(), nd = fidOf(r).node, nn = r.str(), n = child(od, on) ?? fail(E.NOENT);
+      const of = fidOf(r), od = of.node, on = r.str(), nf = fidOf(r), nd = nf.node, nn = r.str(), n = child(od, on) ?? fail(E.NOENT);
       const old = child(nd, nn);
       if (old === n) return;
       if (old) {
@@ -164,20 +176,24 @@ function session(onMutate) {
       od.children.delete(on); nd.children.set(nn, n);
       if (isDir(n)) { n.parent = nd; od.nlink--; nd.nlink++; }
       touch(od); touch(nd); n.ctime = nowT();
+      event("delete", join(of.path, on), isDir(n));
+      event("create", join(nf.path, nn), isDir(n));
     },
     [T.SYMLINK]: (r, w) => {
-      const d = fidOf(r).node, name = r.str(), target = r.str(), gid = r.u32();
+      const df = fidOf(r), d = df.node, name = r.str(), target = r.str(), gid = r.u32();
       if (child(d, name)) fail(E.EXIST);
       const n = inode(S_IFLNK | 0o777, { target, gid });
       d.children.set(name, n); touch(d);
+      event("create", join(df.path, name), false);
       w.qid(n);
     },
     [T.READLINK]: (r, w) => { const n = fidOf(r).node; if ((n.mode & S_IFMT) !== S_IFLNK) fail(E.INVAL); w.str(n.target); },
     [T.LINK]: (r) => {
-      const d = fidOf(r).node, n = fidOf(r).node, name = r.str();
+      const df = fidOf(r), d = df.node, n = fidOf(r).node, name = r.str();
       if (isDir(n)) fail(1); // EPERM
       if (child(d, name)) fail(E.EXIST);
       d.children.set(name, n); n.nlink++; touch(d); n.ctime = nowT();
+      event("create", join(df.path, name), false);
     },
     [T.FSYNC]: (r) => { fidOf(r); },
     [T.STATFS]: (r, w) => { fidOf(r); w.u32(0x01021997).u32(4096).u64(1 << 20).u64(1 << 19).u64(1 << 19).u64(1 << 16).u64(1 << 15).u64(0).u32(255); },
@@ -204,16 +220,35 @@ function resize(n, size) {
 }
 
 const gens = [];
+// Every session's event port, and the changes not sent yet: sent before the answer of the request that made them,
+// as the FS Worker flushes its events while there are host sessions.
+const ports = []; // [port, seq word | null]
+let pending = [];
+const flushEvents = () => {
+  if (!pending.length) return;
+  const events = pending;
+  pending = [];
+  for (const [p, seq] of ports) p.postMessage({ type: "events", events, ...(seq ? { seq: Atomics.add(seq, 0, 1) + 1 } : {}) });
+};
+let sessions = 0;
 async function pump(m) {
   const gen = typeof m.gen === "number" ? new Int32Array(m.memory, m.gen, 1) : null;
   if (gen) gens.push(gen);
+  if (m.events) ports.push([m.events, typeof m.eventSeq === "number" ? new Int32Array(m.memory, m.eventSeq, 1) : null]);
+  const origin = "host:" + (m.client ?? "s" + ++sessions);
+  const event = (type, path, dir) => {
+    const last = pending.at(-1);
+    path = MOUNT + path;
+    if (last && last.type === type && last.path === path) return;
+    pending.push({ origin, type, path, dir });
+  };
   // Any change bumps the generation word of every other session (their caches are dropped).
-  const serve = session(() => { for (const g of gens) if (g !== gen) Atomics.add(g, 0, 1); });
+  const serve = session(() => { for (const g of gens) if (g !== gen) Atomics.add(g, 0, 1); }, event);
   const rx = new RingConsumer(m.memory, m.req), tx = new RingProducer(m.memory, m.rep);
   for (;;) {
     const batch = rx.drain(256);
     if (!batch.length) { await waitReadable(rx); continue; }
-    for (const msg of batch) await tx.pushAsync(serve(msg));
+    for (const msg of batch) { const reply = serve(msg); flushEvents(); await tx.pushAsync(reply); }
   }
 }
 

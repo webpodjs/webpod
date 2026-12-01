@@ -22,10 +22,12 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
       const memory = new SharedArrayBuffer(GEN + 64);
       initRing(memory, REQ, CAP);
       initRing(memory, REP, CAP);
+      // The session's event stream (fs.watch): one end to the server, the other to the process's mount.
+      const events = new MessageChannel();
       const done = reply("attached");
-      fsw.postMessage({ type: "attach", memory, req: REQ, rep: REP, gen: GEN });
+      fsw.postMessage({ type: "attach", memory, req: REQ, rep: REP, gen: GEN, events: events.port1, eventSeq: GEN + 4 }, [events.port1]);
       await done;
-      return { memory, req: REQ, rep: REP, gen: GEN };
+      return { session: { memory, req: REQ, rep: REP, gen: GEN, eventSeq: GEN + 4 }, events: events.port2 };
     });
     chain = p.then(() => {}, () => {});
     return p;
@@ -82,7 +84,8 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
       net = ch.port2;
       w.addEventListener("message", ({ data: m }) => { if (m.type === "exit") netw.postMessage({ type: "host-socket-close", id: spec.pid }); });
     }
-    w.postMessage({ type: "boot", protocol: 1, mounts: [{ prefix: "/workspace", session: await session() }], ctl, pids, ...(spec.ppid !== 1 ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}) }, net ? [net] : []);
+    const mount = { prefix: "/workspace", ...(await session()) };
+    w.postMessage({ type: "boot", protocol: 1, mounts: [mount], ctl, pids, ...(spec.ppid !== 1 ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}) }, [mount.events, ...(net ? [net] : [])]);
     w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port }, port ? [port] : []);
     return w;
   };
