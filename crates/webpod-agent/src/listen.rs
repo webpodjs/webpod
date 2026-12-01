@@ -40,7 +40,7 @@ pub fn listen(req: u32, addr: &str, port: u16, uid: u32) -> (i32, u16) {
     if uid != 0 && port != 0 && port < unprivileged_port_start() {
         return (libc::EACCES, 0);
     }
-    let listener = match TcpListener::bind(SocketAddr::new(ip, port)) {
+    let listener = match bind(ip, port) {
         Ok(l) => Arc::new(l),
         Err(e) => return (e.raw_os_error().unwrap_or(libc::EIO), 0),
     };
@@ -58,6 +58,22 @@ pub fn listen(req: u32, addr: &str, port: u16, uid: u32) -> (i32, u16) {
     }
     thread::spawn(move || accept_loop(&listener, bound));
     (0, bound)
+}
+
+/// A guest kernel without IPv6 (the default one: CONFIG_IPV6 is off) cannot bind `::` or `::1`: their IPv4
+/// counterparts then, as node itself listens on 0.0.0.0 where `::` fails. The host process keeps its address.
+fn bind(ip: IpAddr, port: u16) -> io::Result<TcpListener> {
+    match TcpListener::bind(SocketAddr::new(ip, port)) {
+        Err(e) if e.raw_os_error() == Some(libc::EAFNOSUPPORT) => {
+            let v4 = match ip {
+                IpAddr::V6(v6) if v6.is_unspecified() => Ipv4Addr::UNSPECIFIED,
+                IpAddr::V6(v6) if v6.is_loopback() => Ipv4Addr::LOCALHOST,
+                _ => return Err(e),
+            };
+            TcpListener::bind(SocketAddr::new(IpAddr::V4(v4), port))
+        }
+        r => r,
+    }
 }
 
 /// HostUnlisten: the socket is closed; connections forwarded already go on.
