@@ -212,9 +212,12 @@ export function installStackTraces(callback) {
   const stackOf = (error, frames) => {
     // Read again while it is being formatted (by its formatter): what the engine has.
     if (formatting.has(error)) return undefined;
+    // Another error's, read while one is formatted (in Error.prepareStackTrace): V8's format, as V8 does then.
+    const nested = formatting.size > 0;
     formatting.add(error);
     try {
       const sites = frames.map((f) => new CallSite(f));
+      if (nested) return v8Format(error, sites);
       const make = callback?.();
       if (make) return make(globalThis, error, sites);
       return typeof NativeError.prepareStackTrace === "function" ? NativeError.prepareStackTrace(error, sites) : v8Format(error, sites);
