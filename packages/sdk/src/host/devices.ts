@@ -435,12 +435,17 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
       const req = 0;
       const rep = RING_HEADER_SIZE + HOST_RING;
       const gen = 2 * (RING_HEADER_SIZE + HOST_RING);
+      // An Int32 the FS Worker increments before each events message: a watch started later skips older ones.
+      const eventSeq = gen + 4;
       const memory = new SharedArrayBuffer(gen + 64);
       initRing(memory, req, HOST_RING);
       initRing(memory, rep, HOST_RING);
+      // The session's change events (fs.watch in host processes): one end to the FS Worker, the other to the process.
+      const events = new MessageChannel();
       await worker.request(
-        { type: "attach", id, client, memory, fromEngine: req, toEngine: rep, gen, uid, gid },
+        { type: "attach", id, client, memory, fromEngine: req, toEngine: rep, gen, uid, gid, events: events.port2, eventSeq },
         (m) => m.type === "ready" && m.client === client,
+        [events.port2],
       );
       let closed = false;
       return {
@@ -449,6 +454,8 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
         req,
         rep,
         gen,
+        eventSeq,
+        events: events.port1,
         close() {
           if (closed) return;
           closed = true;

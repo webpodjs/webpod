@@ -34,12 +34,13 @@ async function run(m) {
     const [op, ...x] = a;
     if (op === "out") out(x[0], x[1]);
     else if (op === "exit") return exit(x[0]);
-    else if (op === "info") out(1, JSON.stringify({ pid: m.pid, ppid: m.ppid, cwd: m.cwd, uid: m.uid, env: m.env, argv: m.argv, mounts: boot.mounts.map((b) => b.prefix), gen: boot.mounts[0].session.gen, net: !!boot.net }) + "\n");
+    else if (op === "info") out(1, JSON.stringify({ pid: m.pid, ppid: m.ppid, cwd: m.cwd, uid: m.uid, env: m.env, argv: m.argv, mounts: boot.mounts.map((b) => b.prefix), gen: boot.mounts[0].session.gen, net: !!boot.net, events: !!boot.mounts[0].events, wasm: Object.keys(boot.wasmModules ?? {}) }) + "\n");
     else if (op === "cat") {
       const r = m.stdin ? new PipeReader(m.stdin) : null;
       const buf = new Uint8Array(4096);
       for (let n; r && (n = r.read(buf)) > 0; ) report({ type: "out", fd: 1, data: buf.slice(0, n) });
-    } else if (op === "fallback") return report({ type: "fallback", reason: x[0], rerun: x[1] });
+    } else if (op === "wasm") parentPort.postMessage({ type: "wasm-module", key: x[0], module: new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])) });
+    else if (op === "fallback") return report({ type: "fallback", reason: x[0], rerun: x[1] });
     else if (op === "hang") return;
     else if (op === "crash") return parentPort.postMessage({ type: "error", message: x[0] });
     else if (op === "spawn") {

@@ -152,6 +152,8 @@ export class HostExecController implements PodHostExec {
   #live = 0;
   #clients = 0;
   #tree: Promise<SharedArrayBuffer | ArrayBuffer | undefined> | undefined;
+  /** Compiled wasm Modules the processes report (napi-wasm substitutes), handed to every Worker booted later. */
+  readonly #wasmModules: Record<string, WebAssembly.Module> = {};
   #disposed = false;
 
   private constructor(backend: PodBackend, options: HostExecOptions, status: HostExecStatus) {
@@ -366,7 +368,7 @@ export class HostExecController implements PodHostExec {
     });
     w.onmessage = ({ data }) => this.#onWorker(rec, data as WorkerToPage);
     w.onerror = (e) => rec.report?.({ type: "error", message: e.message ?? "worker error" });
-    const { memory, req, rep, gen } = session;
+    const { memory, req, rep, gen, eventSeq } = session;
     let net: MessagePort | undefined;
     if (this.#backend.hostNet) {
       const ch = new MessageChannel();
@@ -378,7 +380,8 @@ export class HostExecController implements PodHostExec {
       {
         type: "boot",
         protocol: PROTOCOL,
-        mounts: [{ prefix: sessions.workspace, session: { memory, req, rep, ...(gen !== undefined ? { gen } : {}) } }],
+        mounts: [{ prefix: sessions.workspace, session: { memory, req, rep, ...(gen !== undefined ? { gen } : {}), ...(eventSeq !== undefined ? { eventSeq } : {}) }, ...(session.events ? { events: session.events } : {}) }],
+      wasmModules: { ...this.#wasmModules },
         ctl: rec.ctl,
         pids: this.#pids,
         ...(tree ? { tree } : {}),
@@ -386,7 +389,7 @@ export class HostExecController implements PodHostExec {
         ...(net ? { net } : {}),
         ...(this.#o.workerOptions ? { options: this.#o.workerOptions } : {}),
       },
-      net ? [net] : [],
+      [...(net ? [net] : []), ...(session.events ? [session.events] : [])],
     );
     try {
       await booted;
@@ -441,6 +444,11 @@ export class HostExecController implements PodHostExec {
         else if (m.type === "kill") this.#gone.add(m.pid);
         return;
       }
+      case "wasm-module":
+        this.#wasmModules[m.key] = m.module;
+        return;
+      case "trace":
+        return this.#log("debug", `host-exec [${m.pid}] ${m.text}`);
       default:
         rec.report?.(m);
     }

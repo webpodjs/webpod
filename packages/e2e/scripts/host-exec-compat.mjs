@@ -106,7 +106,7 @@ const page = `<!doctype html><meta charset="utf-8"><script type="module">
 import { Pod, initRing } from "/sdk/index.js";
 import { createMemoryBackend } from "/sdk/testing/index.js";
 const { cases, seed, hash } = await (await fetch("/cases.json")).json();
-const CAP = 1 << 20, REP = 256 + CAP, GEN = 2 * (256 + CAP);
+const CAP = 2 << 20, REP = 256 + CAP, GEN = 2 * (256 + CAP);
 window.results = null;
 try {
   const results = {};

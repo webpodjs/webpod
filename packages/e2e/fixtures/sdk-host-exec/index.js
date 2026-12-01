@@ -6,7 +6,7 @@ import { Pod, initRing } from "/sdk/index.js";
 import { createMemoryBackend } from "/sdk/testing/index.js";
 import { cases } from "/host-exec/test/cases.js";
 
-const CAP = 1 << 20, REQ = 0, REP = 256 + CAP, GEN = 2 * (256 + CAP);
+const CAP = 2 << 20, REQ = 0, REP = 256 + CAP, GEN = 2 * (256 + CAP);
 const workerUrl = "/host-exec/dist/worker.js";
 
 /** host-exec's 9P server, seeded with every case's files (its root is the mount's, /workspace). */
@@ -40,10 +40,12 @@ async function memoryServer(list) {
         initRing(memory, REQ, CAP);
         initRing(memory, REP, CAP);
         const done = reply("attached");
-        fsw.postMessage({ type: "attach", memory, req: REQ, rep: REP, gen: GEN });
+        // The change events (fs.watch), as the FS Worker's host sessions have them.
+        const events = new MessageChannel();
+        fsw.postMessage({ type: "attach", memory, req: REQ, rep: REP, gen: GEN, events: events.port1, eventSeq: GEN + 4 }, [events.port1]);
         await done;
         // p9-mem has no detach: the session stays until the page goes.
-        return { client, memory, req: REQ, rep: REP, gen: GEN, close() {} };
+        return { client, memory, req: REQ, rep: REP, gen: GEN, eventSeq: GEN + 4, events: events.port2, close() {} };
       });
       chain = p.then(() => {}, () => {});
       return p;

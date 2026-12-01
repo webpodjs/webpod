@@ -132,6 +132,21 @@ test("each host process gets a host socket port of the net Worker, closed when i
   await pod.dispose();
 });
 
+test("wasm Modules a process compiled go to the Workers booted later; a session's events port goes to its Worker", async () => {
+  const be = backend();
+  const open = be.hostSessions.open;
+  be.hostSessions.open = async (client, id) => ({ ...(await open(client, id)), events: new MessageChannel().port1 });
+  await be.fs.mkdir("/workspace", { recursive: true });
+  const workers = hostWorkers();
+  const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "mock", createWorker: workers.create, preflight: ok, pool: 0 } });
+  const first = JSON.parse((await pod.exec("node", js(["info"], ["wasm", "rollup@4"]))).stdout);
+  assert.deepEqual(first.wasm, []);
+  assert.equal(first.events, true);
+  const second = JSON.parse((await pod.exec("node", js(["info"]))).stdout);
+  assert.deepEqual(second.wasm, ["rollup@4"]);
+  await pod.dispose();
+});
+
 test("npm and npx run node with their cli", async () => {
   const { pod } = await boot();
   assert.equal((await pod.exec("npm", ["install", "--no-audit"])).stdout, "npm install --no-audit\n");

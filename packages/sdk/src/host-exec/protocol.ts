@@ -16,10 +16,14 @@ export interface HostSessionRef {
   rep: number;
   /** Byte offset of the Int32 cache generation word, bumped when another client changes the tree. */
   gen?: number;
+  /** Byte offset of the Int32 the server increments before each events message (its seq). */
+  eventSeq?: number;
 }
 
 export interface HostSession extends HostSessionRef {
   readonly client: string;
+  /** The FS Worker's change events for this session, for fs.watch. */
+  readonly events?: MessagePort;
   /** Ends the session (the process is gone). Idempotent. */
   close(): void;
 }
@@ -31,7 +35,9 @@ export const PROTOCOL = 1;
 export interface BootMessage {
   type: "boot";
   protocol: typeof PROTOCOL;
-  mounts: { prefix: string; session: HostSessionRef }[];
+  mounts: { prefix: string; session: HostSessionRef; events?: MessagePort }[];
+  /** Compiled wasm Modules other processes made (key: the Worker's), so this one does not compile them again. */
+  wasmModules?: Record<string, WebAssembly.Module>;
   /** spawnSync results (see SYNC_HEADER). */
   ctl: SharedArrayBuffer;
   /** Int32 [0]: the next pid, shared by every process of the pod (children take theirs with Atomics.add). */
@@ -75,6 +81,8 @@ export interface ChildSpec {
   stdio: [Stdio, Stdio, Stdio];
   /** node children: fd 0 of the child. */
   stdin?: SharedArrayBuffer | null;
+  /** Why a guest child is not a host one (the Worker's route). */
+  reason?: string;
 }
 
 /** Output and exit of a process: on the Worker (top level) or on its port (child). exit comes last. */
@@ -89,7 +97,10 @@ export type WorkerToPage =
   | ({ type: "spawnSync"; input?: Uint8Array | null; timeout?: number; maxBuffer?: number; killSignal?: string } & ChildSpec)
   | { type: "reap"; pid: number }
   | { type: "kill"; pid: number; signal?: string }
-  | { type: "error"; message: string };
+  | { type: "error"; message: string }
+  /** A Module a process compiled (napi-wasm substitutes): handed to the Workers booted later. */
+  | { type: "wasm-module"; key: string; module: WebAssembly.Module }
+  | { type: "trace"; pid: number; text: string };
 
 /** On a guest child's port, from its owner (a node child's stdin is its pipe; kill goes to the controller). */
 export type OwnerToGuestChild = { type: "stdin"; data: Uint8Array } | { type: "stdin-end" } | { type: "kill"; signal: string };
