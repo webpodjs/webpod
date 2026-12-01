@@ -83,9 +83,11 @@ Object.assign(impls, {
       loaded.set(url, (r = { format: res.format, source: s == null ? null : typeof s === "string" ? s : td.decode(s) }));
       return r;
     };
-    const formatFor = (url, attributes) => (hooked() ? hookedLoad(url, attributes).format : formatOf(url));
-    /** A module's text: what the load hooks gave, else the file's. */
-    const textOf = (url) => (hooked() ? hookedLoad(url).source : null) ?? readText(fileURLToPath(url));
+    /** Module sources given as text (node --input-type=module -e, the loader's eval): no file, no load hooks. */
+    const evals = new Map();
+    const formatFor = (url, attributes) => (evals.has(url) ? "module" : hooked() ? hookedLoad(url, attributes).format : formatOf(url));
+    /** A module's text: an eval's, what the load hooks gave, else the file's. */
+    const textOf = (url) => evals.get(url) ?? (hooked() ? hookedLoad(url).source : null) ?? readText(fileURLToPath(url));
     /** A CommonJS file's text, for its export names: the load hooks' source when they gave one. */
     const cjsText = (path) => (hooked() ? loaded.get(pathToFileURL(path).href)?.source : null) ?? readText(path);
     // import.meta.resolve (initialize_import_meta.js createImportMetaResolve): a module that is not there still has
@@ -540,6 +542,14 @@ Object.assign(impls, {
       } finally { ctx.loop.unref(); }
     };
 
+    // The cascaded loader's eval(source, url) (evalModuleEntryPoint: --input-type=module -e / --eval of module syntax):
+    // that source as the module at url, imported as any other.
+    const evalModule = async (text, url) => {
+      evals.set(url, String(text));
+      ctx.loop.ref();
+      try { return { __proto__: null, namespace: await ctx.host.importModule(moduleUrl("webpod-esm:" + url), source) }; } finally { ctx.loop.unref(); }
+    };
+
     // Scripts: import(x) -> __wp_import(x, <parent>), so it follows Node's rules instead of resolving against the
     // Worker's URL. Only sources that seem to contain one are parsed; one that does not parse is left as it is.
     // parent: a JS expression (CommonJS: __filename), or none (the cwd, as for node's eval and Function code).
@@ -595,6 +605,6 @@ Object.assign(impls, {
     Object.defineProperty(NativeFunction.prototype, "constructor", { value: HookedFunction, writable: true, configurable: true, enumerable: false });
     // module.register was called (boot.js routeEsmLoader): its hooks run on node's hooks thread from now on.
     const customize = () => { customized = true; };
-    return { source, resolve, rewriteCJS, rewriteScript, scripts, importModule: g.__wp_import, importSyncForRequire, createRequiredModuleFacade, customize };
+    return { source, resolve, rewriteCJS, rewriteScript, scripts, importModule: g.__wp_import, evalModule, importSyncForRequire, createRequiredModuleFacade, customize };
   },
 });

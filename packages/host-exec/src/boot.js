@@ -100,7 +100,7 @@ function markStackFrames(fn, id, names) {
 /**
  * Node's ESM loader (ModuleJob over module_wrap) is not ours: the realm's native ESM engine is (design §6).
  * Every caller reaches the loader through getOrInitializeCascadedLoader(), so its import() (an ESM main
- * entry, --import, import() from Node's own code) goes to webpod_esm instead, and so does require(esm)
+ * entry, --import, import() from Node's own code) and eval (--input-type=module -e, evalModules) go to webpod_esm instead, and so does require(esm)
  * (loadESMFromCJS's importSyncForRequire: webpod_esm's synchronous graphs).
  */
 function routeEsmLoader(ctx) {
@@ -119,7 +119,7 @@ function routeEsmLoader(ctx) {
   const get = L.getOrInitializeCascadedLoader;
   L.getOrInitializeCascadedLoader = () => {
     const loader = get();
-    if (!loader.__webpod) Object.assign(loader, { __webpod: true, import: (specifier, parentURL) => esm.importModule(specifier, parentURL), importSyncForRequire: esm.importSyncForRequire });
+    if (!loader.__webpod) Object.assign(loader, { __webpod: true, import: (specifier, parentURL) => esm.importModule(specifier, parentURL), importSyncForRequire: esm.importSyncForRequire, ...evalModules(ctx, esm) });
     return loader;
   };
 }
@@ -158,6 +158,22 @@ function loadEnvFiles(ctx, execArgv) {
   const env = ctx.process.env;
   for (const [k, v] of Object.entries(store)) if (env[k] === undefined) env[k] = v;
   return true;
+}
+
+/**
+ * The loader's eval (--input-type=module -e) and the eval of module syntax (-e with import / export, through
+ * evalTypeScriptModuleEntryPoint) are createModuleWrap(source, url) then executeModuleJob(url, wrap): the source is
+ * checked as a module there (a syntax error lets node retry with the types stripped), and runs as webpod_esm's module
+ * at url.
+ */
+function evalModules(ctx, esm) {
+  return {
+    createModuleWrap(source, url) {
+      ctx.requireBuiltin("internal/deps/acorn/acorn/dist/acorn").parse(source, { ecmaVersion: "latest", sourceType: "module", allowHashBang: true });
+      return { __webpodEval: true, source, url };
+    },
+    executeModuleJob(url, wrap) { return esm.evalModule(wrap.source, url); },
+  };
 }
 
 // node_options.h OptionType
