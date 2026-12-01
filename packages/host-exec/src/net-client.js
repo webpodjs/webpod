@@ -53,6 +53,8 @@ export function netClient(port, { warn = () => {}, listen = null, unlisten = () 
     }
   };
   return {
+    /** The process ends: its last messages are on the way (the net Worker closes its connections after this). */
+    bye: () => post({ type: "bye" }),
     /** dns.lookup: IPv4 only; localhost is loopback. cb(addresses) */
     lookup(hostname, family, cb) {
       const name = String(hostname).toLowerCase().replace(/\.$/, "");
@@ -114,7 +116,12 @@ export function netClient(port, { warn = () => {}, listen = null, unlisten = () 
     c.stream = {
       write: (bytes) => { const data = Uint8Array.prototype.slice.call(bytes); post({ type: "data", id, data }, [data.buffer]); },
       end: () => post({ type: "end", id }),
-      close: () => { if (conns.delete(id)) post({ type: "close", id }); },
+      // As close(2): what was written still goes out, then FIN; a reset when data arrived that the process never read.
+      close: () => {
+        if (!conns.delete(id)) return;
+        if (!c.queue.some((m) => m.type === "data")) post({ type: "end", id });
+        post({ type: "close", id });
+      },
       pause: () => { c.paused = true; },
       resume: () => { c.paused = false; c.flush(); },
       // ALPN: the net Worker speaks HTTP/1.1 to the process.

@@ -180,6 +180,12 @@ Registrations are by the current listener: after an unlisten, new connections go
 closes and listens again on its port); accepted ones go on. The gateway serves only UDP itself (DNS 53, DHCP 67), so
 no port of its own is taken by a host listener. `host-socket-close` ends the process's listens too.
 
+**The end of a process.** A process's `close` of a connection it ended (`end` first) is close(2) after shutdown: what
+it sent is still delivered, nothing more is reported; without the `end` it is a reset. When it exits it sends
+`{ type: "bye" }` last: `host-socket-close` (which comes on another channel) waits for it (at most a second), so the
+response a server wrote just before exiting is not lost; then the connections it accepted close that way and the
+ones it opened are reset.
+
 TLS is not done in the process (design §7.1): after `tls`, the connection carries the
 plaintext of TLS, which is handled as intercepted HTTPS (the browser checks the certificate). TLS that does not carry
 HTTP, TLS whose route is a relay (which needs the TLS bytes) and STARTTLS are refused, the reason starting with

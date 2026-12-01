@@ -50,6 +50,8 @@ declare module "virtual:webpod" {
     /** Engine and Worker logs. Default: warnings and errors go to the browser console. */
     onLog?: (level: string, text: string) => void;
     onConsole?: (bytes: Uint8Array) => void;
+    /** Pod.boot's `hostExec` (experimental: node on the host; needs `fs: { workspace: { localPaths: [] } }`). */
+    hostExec?: import("@webpodjs/sdk").HostExecOptions;
   }
 
   export function bootPod(options?: BootPodOptions): Promise<Pod>;

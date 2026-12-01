@@ -193,6 +193,9 @@ struct HostPipe {
     eof_in: bool,
     /// The process destroyed the connection.
     aborted: bool,
+    /// The process closed the connection after its FIN (close(2) after shutdown): what it sent is still
+    /// delivered, what would reach it is dropped, nothing more is reported.
+    closed: bool,
     /// We sent End.
     sent_end: bool,
     unacked: usize,
@@ -256,6 +259,9 @@ impl FlowIo for HostIo<'_> {
         !self.pipe.sent_end && !self.pipe.aborted
     }
     fn send(&mut self, data: &[u8]) -> usize {
+        if self.pipe.closed {
+            return data.len();
+        }
         let n = data
             .len()
             .min(HOST_WINDOW.saturating_sub(self.pipe.unacked));
@@ -267,7 +273,7 @@ impl FlowIo for HostIo<'_> {
         n
     }
     fn abort(&mut self, reason: Option<&str>) {
-        if !self.pipe.aborted {
+        if !self.pipe.aborted && !self.pipe.closed {
             self.events.push(HostEvent::Reset(
                 self.id,
                 reason.unwrap_or("connection reset").into(),
@@ -275,7 +281,9 @@ impl FlowIo for HostIo<'_> {
         }
     }
     fn close(&mut self) {
-        self.events.push(HostEvent::End(self.id));
+        if !self.pipe.closed {
+            self.events.push(HostEvent::End(self.id));
+        }
         self.pipe.sent_end = true;
     }
 }
@@ -856,6 +864,7 @@ impl NetStack {
         };
         let n = match c.side {
             InboundSide::Host(conn) => match self.host_pipes.get_mut(&conn) {
+                Some(p) if p.closed => data.len(),
                 Some(p) if !p.sent_end && !p.aborted => {
                     let n = data.len().min(HOST_WINDOW.saturating_sub(p.unacked));
                     if n > 0 {
@@ -886,7 +895,9 @@ impl NetStack {
     pub fn inbound_send_capacity(&self, id: InboundId) -> usize {
         self.inbound.get(&id).map_or(0, |c| match c.side {
             InboundSide::Host(conn) => self.host_pipes.get(&conn).map_or(0, |p| {
-                if p.sent_end || p.aborted {
+                if p.closed {
+                    HOST_WINDOW
+                } else if p.sent_end || p.aborted {
                     0
                 } else {
                     HOST_WINDOW.saturating_sub(p.unacked)
@@ -910,7 +921,9 @@ impl NetStack {
                 if let Some(p) = self.host_pipes.get_mut(&conn) {
                     if !p.sent_end && !p.aborted {
                         p.sent_end = true;
-                        self.host_events.push(HostEvent::End(conn));
+                        if !p.closed {
+                            self.host_events.push(HostEvent::End(conn));
+                        }
                     }
                 }
             }
@@ -929,7 +942,7 @@ impl NetStack {
         match c.side {
             InboundSide::Host(conn) => {
                 if let Some(p) = self.host_pipes.remove(&conn) {
-                    if !p.aborted {
+                    if !p.aborted && !p.closed {
                         self.host_events
                             .push(HostEvent::Reset(conn, "connection reset".into()));
                     }
@@ -1035,7 +1048,7 @@ impl NetStack {
                 c.readable_notified = true;
                 self.inbound_events.push(InboundEvent::Readable(*id));
             }
-            if c.want_write && !p.sent_end && p.unacked < HOST_WINDOW {
+            if c.want_write && !p.sent_end && (p.closed || p.unacked < HOST_WINDOW) {
                 c.want_write = false;
                 self.inbound_events.push(InboundEvent::Writable(*id));
             }
@@ -1043,7 +1056,7 @@ impl NetStack {
                 c.eof_notified = true;
                 self.inbound_events.push(InboundEvent::Closed(*id));
             }
-            if c.eof_notified && p.sent_end {
+            if c.eof_notified && (p.sent_end || p.closed) {
                 gone.push(*id);
             }
         }
@@ -1265,10 +1278,16 @@ impl NetStack {
         }
     }
 
-    /// The host process destroyed the connection; nothing more is reported for it.
+    /// The host process destroyed the connection; nothing more is reported for it. After its
+    /// [`Self::host_end`] that is a close: what it sent is still delivered (a server's response, then
+    /// the close), else a reset.
     pub fn host_abort(&mut self, id: HostConnId) {
         if let Some(p) = self.host_pipes.get_mut(&id) {
-            p.aborted = true;
+            if p.eof_in {
+                p.closed = true;
+            } else {
+                p.aborted = true;
+            }
         }
     }
 

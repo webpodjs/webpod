@@ -18,6 +18,7 @@ export const netCases = (origin) => [
   // Servers: the page's connections (as pod.fetch and previews) reach a listening host process. `page`
   // is what the page does meanwhile, each step retried until the server answers; `pageOut` what it got.
   { name: "net-listen-http", args: ["-e", script(listenHttp)], stdout: "listening 3000\nclosed\n", page: [{ http: { port: 3000, target: "/a" } }, { http: { port: 3000, target: "/b?x" } }], pageOut: "200 hi GET /a|200 hi GET /b?x" },
+  { name: "net-listen-big", args: ["-e", script(listenBig)], stdout: "", page: [{ http: { port: 3006, target: "/", size: true } }], pageOut: "200 3000000 " + bigSum(3e6) },
   { name: "net-listen-localhost", args: ["-e", script(listenLocalhost)], stdout: "127.0.0.1 3004\n", page: [{ http: { port: 3004, target: "/" } }], pageOut: "200 local" },
   { name: "net-listen-websocket", args: ["-e", script(listenWebSocket)], stdout: "ws up\nws closed\n", page: [{ ws: { port: 3002, target: "/hmr", send: "ping" } }], pageOut: "open hello echo:ping" },
   { name: "net-listen-reopen", args: ["-e", script(listenReopen)], stdout: "again\n", page: [{ http: { port: 3003, target: "/" } }], pageOut: "200 second" },
@@ -32,6 +33,14 @@ function listenHttp() {
   const s = require("http").createServer((q, r) => { r.end("hi " + q.method + " " + q.url); if (++n === 2) s.close(); });
   s.on("close", () => console.log("closed"));
   s.listen(3000, () => console.log("listening", s.address().port));
+}
+
+// A response far larger than the page's window, then the close at once (Connection: close): all of it arrives.
+function listenBig() {
+  const body = Buffer.alloc(3e6);
+  for (let i = 0; i < body.length; i++) body[i] = (i * 31) & 255;
+  const s = require("http").createServer((q, r) => { r.end(body); s.close(); });
+  s.listen(3006);
 }
 
 function listenLocalhost() {
@@ -77,8 +86,8 @@ function listenAnyPort() {
 }
 
 // The body of /big: 5e6 bytes of (i * 31) & 255.
-export function bigSum() {
+export function bigSum(n = 5e6) {
   let sum = 0;
-  for (let i = 0; i < 5e6; i++) sum = (sum + ((i * 31) & 255)) % 65521;
+  for (let i = 0; i < n; i++) sum = (sum + ((i * 31) & 255)) % 65521;
   return sum;
 }

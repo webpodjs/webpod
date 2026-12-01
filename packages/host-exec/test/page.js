@@ -55,18 +55,24 @@ async function pageSteps(host, steps) {
   return outs.join("|");
 }
 
-function httpOnce(host, { port, target }) {
+function httpOnce(host, { port, target, size }) {
   return new Promise((resolve, reject) => {
     const p = host.inbound();
-    let status = 0, body = "";
-    const t = setTimeout(() => { p.close(); reject(new Error("timeout")); }, 500);
+    let status = 0, body = "", n = 0, sum = 0;
+    // Nothing listening yet: no answer at all. Once the head is there, the body may take a while.
+    const fail = () => { p.close(); reject(new Error("timeout")); };
+    let t = setTimeout(fail, 500);
     p.onmessage = ({ data: m }) => {
-      if (m.t === "head") status = m.status;
-      else if (m.t === "data") body += td.decode(m.chunk, { stream: true });
+      if (m.t === "head") { status = m.status; clearTimeout(t); t = setTimeout(fail, 10000); }
+      else if (m.t === "data") {
+        const b = new Uint8Array(m.chunk);
+        p.postMessage({ t: "ack", bytes: b.length });
+        if (size) { n += b.length; for (const x of b) sum = (sum + x) % 65521; } else body += td.decode(b, { stream: true });
+      }
       else if (m.t === "end" || m.t === "error") {
         clearTimeout(t);
         p.close();
-        if (m.t === "end") resolve(status + " " + body); else reject(new Error(m.message));
+        if (m.t === "end") resolve(status + " " + (size ? n + " " + sum : body)); else reject(new Error(m.message));
       }
     };
     p.postMessage({ t: "http", port, method: "GET", target, headers: [], bodyLength: 0 });
