@@ -190,6 +190,42 @@ mod tests {
     }
 
     #[test]
+    fn a_chunk_cut_short_is_discarded_then_fetched_again() {
+        let mut ram = vec![0u8; 1 << 20];
+        ram[..100_000].fill(3);
+        ram[600_000..610_000].fill(4);
+        let m = Manifest::build(&ram, 65536).unwrap();
+        let mut store = MemoryBlobStore::default();
+        let mut blob = Blob(ram.clone(), vec![]);
+        block_on(import_volume(&mut blob, &m, &mut store, 4 << 20)).unwrap();
+        // Half of chunk 9's file, as a write cut short leaves it (no createWritable): there for
+        // the import, not for the read back.
+        let key = chunk_key(m.hash(9));
+        let whole = store.blobs[&key].clone();
+        store
+            .blobs
+            .insert(key.clone(), whole[..whole.len() / 2].to_vec());
+        assert_eq!(
+            block_on(import_volume(&mut blob, &m, &mut store, 4 << 20)).unwrap(),
+            0
+        );
+        let fresh = std::collections::HashSet::new();
+        assert_eq!(
+            block_on(super::super::discard_corrupt(&m, &mut store, &fresh)).unwrap(),
+            1
+        );
+        assert_eq!(
+            block_on(import_volume(&mut blob, &m, &mut store, 4 << 20)).unwrap(),
+            65536,
+            "chunk 9 again"
+        );
+        assert_eq!(store.blobs[&key], whole);
+        let mut back = vec![0u8; 1 << 20];
+        block_on(restore_ram(&m, &mut store, &mut back, true)).unwrap();
+        assert_eq!(back, ram);
+    }
+
+    #[test]
     fn repeated_chunks_are_fetched_once() {
         let mut ram = vec![7u8; 4 * 65536];
         ram[65536..131072].fill(8);

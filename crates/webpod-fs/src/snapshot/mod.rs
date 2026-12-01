@@ -29,8 +29,8 @@ pub use memory::{
 #[cfg(all(target_arch = "wasm32", feature = "bindings"))]
 pub(crate) use store::put_chunk;
 pub use store::{
-    BlobStore, MemoryBlobStore, WithSharedChunks, decode_chunk, encode_chunk, referenced_chunks,
-    sweep_shared,
+    BlobStore, MemoryBlobStore, WithSharedChunks, decode_chunk, discard_corrupt, encode_chunk,
+    referenced_chunks, sweep_shared,
 };
 pub use stream::{ChunkSink, ChunkSource};
 

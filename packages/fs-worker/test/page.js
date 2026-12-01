@@ -760,6 +760,52 @@ async function run() {
     const head = new Uint8Array(await (await fetch("/fixture/boot/data.img", { headers: { range: "bytes=0-4095" } })).arrayBuffer());
     c = (await exchange(r.dev(1), [blk(50, 0, 0, 4096)])).map(completion);
     check("boot snapshot data disk restored", vol.type === "volumes" && c[0].status === 0 && head[1080] === 0x53 && head[1081] === 0xef && c[0].data.every((b, i) => b === head[i]), vol);
+    // Chunks cut short (without createWritable, iOS 18, the shared chunks are written through sync access handles: a
+    // page that goes away mid-write leaves part of one): another pod's import reads back what the store has, downloads
+    // them again and resumes from them.
+    if (wsPersistent && hdr.ram.chunkSize) {
+      const hexOf = async (bytes) => [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))].map((b) => b.toString(16).padStart(2, "0")).join("");
+      const chunkFile = async (hex) => (await (await (await navigator.storage.getDirectory()).getDirectoryHandle("webpod-snapshot-chunks")).getDirectoryHandle(hex.slice(0, 2))).getFileHandle(hex);
+      const cutShort = (hex) => new Promise((resolve) => {
+        const src = `onmessage = async ({ data: hex }) => {
+          try {
+            const d = await (await (await navigator.storage.getDirectory()).getDirectoryHandle("webpod-snapshot-chunks")).getDirectoryHandle(hex.slice(0, 2));
+            const h = await (await d.getFileHandle(hex)).createSyncAccessHandle();
+            const size = h.getSize();
+            h.truncate(size >> 1);
+            h.flush();
+            h.close();
+            postMessage(size);
+          } catch (e) { postMessage(String(e)); }
+        };`;
+        const w = new Worker(URL.createObjectURL(new Blob([src], { type: "text/javascript" })));
+        w.onmessage = ({ data }) => (w.terminate(), resolve(data));
+        w.postMessage(hex);
+      });
+      const dataHead = new Uint8Array(await (await fetch("/fixture/boot/data.img", { headers: { range: `bytes=0-${hdr.data.chunkSize - 1}` } })).arrayBuffer());
+      const keys = [await hexOf(published.subarray(0, hdr.ram.chunkSize)), await hexOf(dataHead)];
+      const sizes = [];
+      for (const k of keys) sizes.push(await cutShort(k));
+      const other = await boot(image, { podId: "e2e-boot2", dataSize: hdr.data.size, sweepChunksMs: 1e9 });
+      const imp2 = await other.wk.request({ type: "fetch-boot-snapshot", url: "/fixture/boot/", name: "boot1" }, (m) => m.type === "boot-snapshot" || m.type === "error");
+      const mem2 = new SharedArrayBuffer(ramOffset + hdr.ram.size);
+      const br2 = await other.wk.request({ type: "restore-memory", name: "boot1", memory: mem2, ramOffset, ramSize: hdr.ram.size, meta: bmeta, force: true }, (m) => m.type === "memory-restored" || m.type === "error");
+      const ram2 = new Uint8Array(mem2, ramOffset, hdr.ram.size);
+      let eq2 = br2.type === "memory-restored";
+      for (let i = 0; eq2 && i < published.length; i++) if (ram2[i] !== published[i]) eq2 = false;
+      // The RAM chunk downloaded again is stored once the pod is up (or stops), as an import's.
+      await other.wk.request({ type: "stop" }, (m) => m.type === "stopped");
+      other.wk.w.terminate();
+      const after = await Promise.all(keys.map((k) => chunkFile(k).then((fh) => fh.getFile()).then((f) => f.size, () => 0)));
+      check("chunks cut short: the next import downloads them again and resumes from them",
+        imp2.type === "boot-snapshot" && imp2.fetchedBytes > hdr.devstate.size && eq2 && sizes.every((n, i) => typeof n === "number" && after[i] === n),
+        { imported: imp2.type === "error" ? imp2 : imp2.fetchedBytes, restored: br2.type === "error" ? br2 : br2.bytes, sizes, after });
+      const again2 = await boot(image, { podId: "e2e-boot2", dataSize: hdr.data.size, restore: "boot1", force: true, sweepChunksMs: 1e9 });
+      const c2 = (await exchange(again2.r.dev(1), [blk(51, 0, 0, 4096)])).map(completion);
+      check("... and its data disk", again2.vol.type === "volumes" && c2[0].status === 0 && c2[0].data.every((b, i) => b === dataHead[i]), again2.vol);
+      await again2.wk.request({ type: "stop" }, (m) => m.type === "stopped");
+      again2.wk.w.terminate();
+    }
   }
   // A crash while objects are still being created: the worker is terminated right after large
   // writes, without stop or sync. After reopening, every file reads without error and is in a state

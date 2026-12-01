@@ -116,6 +116,32 @@ fn export_import_verifies_and_renames() {
 }
 
 #[test]
+fn an_import_writes_again_a_chunk_cut_short() {
+    let mut snaps = Snapshots::new(MemoryBlobStore::default());
+    let mut dev = disk();
+    let m = block_on(snapshot_volume(&mut dev, snaps.store(), CS, None)).unwrap();
+    block_on(snaps.save(info("orig"), &[("data", &m)])).unwrap();
+    let tar = block_on(export_snapshot(&mut snaps, "orig", Vec::new())).unwrap();
+    let key = snaps
+        .store()
+        .blobs
+        .keys()
+        .find(|k| k.starts_with("chunks/"))
+        .unwrap()
+        .clone();
+    let whole = snaps.store().blobs[&key].clone();
+    snaps
+        .store()
+        .blobs
+        .insert(key.clone(), whole[..whole.len() / 2].to_vec());
+    block_on(import_snapshot(&mut snaps, &tar[..], Some("again"))).unwrap();
+    assert_eq!(snaps.store().blobs[&key], whole);
+    let mut back = MemoryBlockDevice::new(4096, 256);
+    block_on(restore_volume(&m, snaps.store(), &mut back)).unwrap();
+    assert_eq!(back.as_bytes(), dev.inner().as_bytes());
+}
+
+#[test]
 fn names_and_records() {
     assert!(valid_name("before-npm-install_2"));
     assert!(!valid_name("") && !valid_name(".hidden") && !valid_name("a b") && !valid_name("x/y"));

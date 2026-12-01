@@ -226,6 +226,13 @@ pub(crate) async fn put_chunk<S: BlobStore>(
     Ok(())
 }
 
+/// `stored` decoded, if it is the chunk of hash `h` and length `len`.
+fn verified(stored: &[u8], h: &[u8; 32], len: usize) -> Option<Vec<u8>> {
+    decode_chunk(stored)
+        .ok()
+        .filter(|d| d.len() == len && crate::image::hash_chunk(d) == *h)
+}
+
 /// Loads and verifies a chunk: `None` if absent, an error if corrupt.
 pub(crate) async fn get_chunk<S: BlobStore>(
     store: &mut S,
@@ -235,9 +242,9 @@ pub(crate) async fn get_chunk<S: BlobStore>(
     let Some(stored) = store.get(&chunk_key(h)).await? else {
         return Ok(None);
     };
-    match decode_chunk(&stored) {
-        Ok(data) if data.len() == len && crate::image::hash_chunk(&data) == *h => Ok(Some(data)),
-        _ => {
+    match verified(&stored, h, len) {
+        Some(data) => Ok(Some(data)),
+        None => {
             // Gone, so that an import fetches it again (a boot snapshot's) and no other pod reads it.
             store.discard(&chunk_key(h)).await?;
             Err(crate::Error::Io(format!("chunk {} is corrupt", hex(h))))
@@ -245,29 +252,63 @@ pub(crate) async fn get_chunk<S: BlobStore>(
     }
 }
 
-/// [`get_chunk`] of several chunks (hash, length), read at once where the store can.
+/// [`get_chunk`] of several chunks (hash, length), read at once where the store can. Every corrupt
+/// one is discarded before the error.
 pub(crate) async fn get_chunks<S: BlobStore>(
     store: &mut S,
     wanted: &[([u8; 32], usize)],
 ) -> Result<Vec<Option<Vec<u8>>>> {
     let keys: Vec<String> = wanted.iter().map(|(h, _)| chunk_key(h)).collect();
     let mut out = Vec::with_capacity(wanted.len());
+    let mut corrupt = 0;
     for ((h, len), stored) in wanted.iter().zip(store.get_many(&keys).await?) {
-        let Some(stored) = stored else {
-            out.push(None);
-            continue;
-        };
-        match decode_chunk(&stored) {
-            Ok(data) if data.len() == *len && crate::image::hash_chunk(&data) == *h => {
-                out.push(Some(data))
-            }
-            _ => {
+        match stored.map(|s| verified(&s, h, *len)) {
+            None => out.push(None),
+            Some(Some(data)) => out.push(Some(data)),
+            Some(None) => {
                 store.discard(&chunk_key(h)).await?;
-                return Err(crate::Error::Io(format!("chunk {} is corrupt", hex(h))));
+                corrupt += 1;
+                out.push(None);
             }
         }
     }
+    if corrupt > 0 {
+        return Err(crate::Error::Io(format!(
+            "{corrupt} chunks corrupt (discarded)"
+        )));
+    }
     Ok(out)
+}
+
+/// Reads back the distinct non-zero chunks of `m` that `store` has, but those in `fresh` (just
+/// stored, verified): a corrupt one, e.g. a write cut short where writes are not atomic (no
+/// `createWritable`: iOS 18), is discarded so that an import fetches it again. Returns how many
+/// were.
+pub async fn discard_corrupt<S: BlobStore>(
+    m: &crate::image::Manifest,
+    store: &mut S,
+    fresh: &std::collections::HashSet<crate::image::Hash>,
+) -> Result<usize> {
+    let mut seen = std::collections::HashSet::new();
+    let wanted: Vec<usize> = (0..m.chunk_count())
+        .filter(|&i| {
+            let h = m.hash(i);
+            *h != ZERO_HASH && !fresh.contains(h) && seen.insert(*h)
+        })
+        .collect();
+    let mut discarded = 0;
+    for batch in wanted.chunks(16) {
+        let keys: Vec<String> = batch.iter().map(|&i| chunk_key(m.hash(i))).collect();
+        for (&i, stored) in batch.iter().zip(store.get_many(&keys).await?) {
+            if let Some(s) = stored
+                && verified(&s, m.hash(i), m.chunk_len(i)).is_none()
+            {
+                store.discard(&chunk_key(m.hash(i))).await?;
+                discarded += 1;
+            }
+        }
+    }
+    Ok(discarded)
 }
 
 pub(crate) fn hex(h: &[u8]) -> String {

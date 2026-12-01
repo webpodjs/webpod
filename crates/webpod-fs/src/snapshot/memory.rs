@@ -158,15 +158,27 @@ impl LoadedRam {
             })
             .collect();
         let mut stored = std::collections::HashMap::new();
+        let mut failed = None;
         for batch in wanted.chunks(LOAD_BATCH) {
             let want: Vec<_> = batch
                 .iter()
                 .map(|&i| (*m.hash(i), m.chunk_len(i)))
                 .collect();
-            for (&i, data) in batch.iter().zip(get_chunks(store, &want).await?) {
-                let data = data.ok_or_else(|| Error::Io(format!("RAM chunk {i} missing")))?;
-                stored.insert(*m.hash(i), Rc::<[u8]>::from(data));
+            match get_chunks(store, &want).await {
+                Ok(got) => {
+                    for (&i, data) in batch.iter().zip(got) {
+                        let data =
+                            data.ok_or_else(|| Error::Io(format!("RAM chunk {i} missing")))?;
+                        stored.insert(*m.hash(i), Rc::<[u8]>::from(data));
+                    }
+                }
+                // Corrupt chunks, discarded: the other batches are read too, so that one import
+                // fetches them all again.
+                Err(e) => failed = Some(e),
             }
+        }
+        if let Some(e) = failed {
+            return Err(e);
         }
         let cs = u64::from(m.chunk_size());
         let chunks = (0..m.chunk_count())
@@ -269,6 +281,31 @@ mod tests {
         let mut dirty = vec![9u8; 1 << 20];
         loaded.fill(&mut dirty, false).unwrap();
         assert_eq!(dirty, ram);
+    }
+
+    #[test]
+    fn loading_discards_every_corrupt_chunk() {
+        // 32 distinct chunks of 64 KiB.
+        let ram: Vec<u8> = (0..1usize << 21)
+            .map(|i| (i * 7 / 65536) as u8 + 1)
+            .collect();
+        let mut store = MemoryBlobStore::default();
+        let m = block_on(snapshot_ram(
+            &mut ram.clone(),
+            1 << 21,
+            &mut store,
+            65536,
+            None,
+        ))
+        .unwrap();
+        // Chunks 1 and 30 (two batches) cut short: both gone, for one import to fetch again.
+        let keys = [1, 30].map(|i| super::super::store::chunk_key(m.hash(i)));
+        for k in &keys {
+            let v = store.blobs[k].clone();
+            store.blobs.insert(k.clone(), v[..v.len() / 2].to_vec());
+        }
+        assert!(block_on(LoadedRam::load(&m, &mut store)).is_err());
+        assert!(keys.iter().all(|k| !store.blobs.contains_key(k)));
     }
 
     #[test]

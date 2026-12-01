@@ -152,9 +152,11 @@ state, and reads its RAM back from the store while the rest is imported (node im
 instead of 27.4 MB, 40 MB more storage instead of 81 MB; with 40 ms and 100 Mbit/s per request,
 its boot takes 1.8 s instead of 4.5-4.9 s in Chromium, 2.4 s instead of 3.2 s in WebKit; served
 locally, about the same). A chunk is written whole or not at all where `createWritable` exists
-(an empty file reads as absent), and verified on every read: a corrupt one is deleted, so the
-next import downloads it again. The pod's own `chunks/` of earlier versions stay readable and move
-to the shared store with the pod's next snapshot.
+(an empty file reads as absent); without it (iOS 18) a write cut short can leave part of one.
+Every read verifies the chunk and deletes a corrupt one; a boot snapshot's import reads back the
+chunks the store had (RAM and data disk) and downloads the corrupt ones again, and
+`import-snapshot` writes them again. The pod's own `chunks/` of earlier versions stay readable and
+move to the shared store with the pod's next snapshot.
 
 A pod's snapshot deletion frees nothing in the shared store at once: a sweep
 (`SnapshotStore.gcShared`) deletes the chunks no pod's snapshot references, reading every pod's

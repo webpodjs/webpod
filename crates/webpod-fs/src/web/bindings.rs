@@ -11,7 +11,7 @@
 //! §2.3).
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
@@ -34,8 +34,8 @@ use crate::image::{LazyImage, PackedFetcher};
 use crate::p9::{Creds, P9Server};
 use crate::snapshot::{
     ChunkSink, ChunkSource, LoadedRam, Manifest, RamSink, RamSource, SnapshotInfo, Snapshots,
-    Tracked, check_binding, export_snapshot, import_packed, import_snapshot, import_volume,
-    put_chunk, restore_ram, restore_volume, snapshot_ram, snapshot_volume,
+    Tracked, check_binding, discard_corrupt, export_snapshot, import_packed, import_snapshot,
+    import_volume, put_chunk, restore_ram, restore_volume, snapshot_ram, snapshot_volume,
 };
 use crate::workspace::Workspace;
 
@@ -1953,9 +1953,24 @@ impl SnapshotStore {
             let ram = LoadedRam::assemble(&ram_m, &known, &mut reader);
             let rest = async {
                 let (url, packed, m) = published_volume(&base_url, &hdr, "data").await?;
-                let n = import_published(&url, packed.as_deref(), &m, s.store(), true, |_, _| {})
+                let mut fresh = HashSet::new();
+                let mut n =
+                    import_published(&url, packed.as_deref(), &m, s.store(), true, |i, _| {
+                        fresh.insert(*m.hash(i));
+                    })
                     .await
                     .map_err(err_js)?;
+                // What the store had is read back: a chunk cut short (writes are not atomic without
+                // createWritable, iOS 18) is downloaded again.
+                if discard_corrupt(&m, s.store(), &fresh)
+                    .await
+                    .map_err(err_js)?
+                    > 0
+                {
+                    n += import_published(&url, packed.as_deref(), &m, s.store(), true, |_, _| {})
+                        .await
+                        .map_err(err_js)?;
+                }
                 let dev_file = json_str(&hdr, &["devstate", "file"])
                     .ok_or_else(|| JsValue::from_str("boot.json: no devstate"))?;
                 let dev = super::fetch_bytes(&format!("{base_url}{dev_file}"))
@@ -1980,7 +1995,32 @@ impl SnapshotStore {
             let (loaded, rest) = join2(ram, rest).await;
             let (n, data_m, dev_m) = rest?;
             fetched += n;
-            *prefetched.borrow_mut() = Some(loaded.map_err(err_js)?);
+            let loaded = match loaded {
+                Ok(l) => l,
+                // Chunks the store had were corrupt (discarded as they were read): downloaded now,
+                // the ones just downloaded stored first.
+                Err(_) => {
+                    for (h, d) in &known {
+                        put_chunk(s.store(), h, d).await.map_err(err_js)?;
+                    }
+                    fetched += import_published(
+                        &url,
+                        packed.as_deref(),
+                        &ram_m,
+                        s.store(),
+                        false,
+                        |i, d| {
+                            known.insert(*ram_m.hash(i), Rc::<[u8]>::from(d));
+                        },
+                    )
+                    .await
+                    .map_err(err_js)?;
+                    LoadedRam::assemble(&ram_m, &known, s.store())
+                        .await
+                        .map_err(err_js)?
+                }
+            };
+            *prefetched.borrow_mut() = Some(loaded);
             unpersisted.borrow_mut().extend(known);
             let vols = [("ram", ram_m), ("data", data_m), ("devstate", dev_m)];
             let info = SnapshotInfo {
