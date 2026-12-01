@@ -26,8 +26,9 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
   for (const id of ["internal/per_context/primordials", "internal/per_context/domexception", "internal/per_context/messageport"]) {
     compile(id)(perContextExports, primordials, privateSymbols, perIsolateSymbols);
   }
-  // As node_process_object.cc CreateProcessObject: what exists before any JS runs.
-  const process = new (class process {})();
+  // As node_process_object.cc CreateProcessObject: what exists before any JS runs. A plain function, as the
+  // FunctionTemplate's: jest calls every constructor on process's prototype chain, which an ES class refuses.
+  const process = new (function process() {})();
   const { versions, arch, platform, release } = processInfo;
   for (const [k, v] of Object.entries({ version: "v" + versions.node, versions: Object.freeze({ ...versions }), arch, platform, release: { ...release } })) {
     Object.defineProperty(process, k, { value: v, enumerable: true, writable: false, configurable: false });

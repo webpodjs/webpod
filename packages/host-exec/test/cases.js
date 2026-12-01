@@ -12,6 +12,8 @@ export const cases = [
   { name: "stdin-sync", args: ["-e", "console.log(require('fs').readFileSync(0, 'utf8').split('\\n').length)"], stdin: "a\nb\nc", stdout: "3\n" },
   { name: "script", files: { "main.js": "console.log('main', require.main === module, __filename.endsWith('/main.js'))" }, args: ["main.js"], stdout: "main true true\n" },
   { name: "stderr", args: ["-e", "console.error('to stderr'); process.stdout.write('to stdout\\n')"], stdout: "to stdout\n", stderr: /^to stderr\n$/ },
+  // jest's createProcessObject calls every constructor on process's prototype chain (R2, quill): an ES class cannot be.
+  { name: "process-ctor", args: ["-e", "const out = []; let p = process; while (p) { const c = Object.prototype.hasOwnProperty.call(p, 'constructor') ? p.constructor : null; if (typeof c === 'function') { try { c.call(Object.create(c.prototype)); out.push(c.name + ':call'); } catch (e) { out.push(c.name + ':' + e.constructor.name); } } p = Object.getPrototypeOf(p); } console.log(out.join(' '), process.constructor.name, Object.getPrototypeOf(process) === process.constructor.prototype, process instanceof require('events'));"], stdout: "process:call EventEmitter:call Object:call process true true\n" },
 
   // ---- worker_threads (src/impl-worker.js): each thread is a host Worker of its own ----
   {
