@@ -6,7 +6,7 @@
 //
 // host -> worker: attach { memory, toEngine, fromEngine, mac, network?, caKey?, logLevel? }, inbound { port },
 //                 ca, relay-token { id, token | error }, peer { id, hostname, index, port }, peer-gone { id },
-//                 stats, stop
+//                 host-socket { id, port }, host-socket-close { id }, stats, stop
 // worker -> host: ready, ca { pem }, relay-token-request { id }, peer-added { id }, stats { stats },
 //                 stopped, log, error
 import init, { NetPod, set_logger } from "./pkg/webpod_net_wasm.js";
@@ -24,6 +24,94 @@ const peers = new Map();
 const tokenWaiters = new Map();
 let nextToken = 0;
 let wake = null;
+
+/**
+ * Host sockets: each host process has a MessagePort here; its
+ * connections are the stack's host connections, routed like the guest's. id -> { port, conns: local id -> stack id }.
+ */
+const hostSockets = new Map();
+const pendingHostSockets = [];
+/** stack connection id -> [host socket id, local id] */
+const hostConns = new Map();
+
+function openHostSocket({ id, port }) {
+  closeHostSocket(id);
+  const hs = { port, conns: new Map() };
+  hostSockets.set(id, hs);
+  const reply = (m, transfer) => port.postMessage(m, transfer);
+  port.onmessage = ({ data: m }) => {
+    if (!pod) return;
+    const conn = hs.conns.get(m.id);
+    switch (m.type) {
+      case "lookup":
+        reply({ type: "lookup", id: m.id, address: pod.host_lookup(String(m.host)) });
+        break;
+      case "connect": {
+        let c;
+        try {
+          c = pod.host_connect(String(m.address), m.port);
+        } catch (e) {
+          reply({ type: "reset", id: m.id, reason: String(e?.message ?? e) });
+          break;
+        }
+        hs.conns.set(m.id, c);
+        hostConns.set(c, [id, m.id]);
+        reply({ type: "connected", id: m.id });
+        break;
+      }
+      case "tls": {
+        const error = conn === undefined ? "no such connection" : pod.host_start_tls(conn, m.servername ?? undefined);
+        reply({ type: "tls", id: m.id, ...(error ? { error } : {}) });
+        break;
+      }
+      case "data":
+        if (conn !== undefined) pod.host_send(conn, m.data);
+        break;
+      case "ack":
+        if (conn !== undefined) pod.host_ack(conn, m.bytes);
+        break;
+      case "end":
+        if (conn !== undefined) pod.host_end(conn);
+        break;
+      case "close":
+        if (conn !== undefined) {
+          pod.host_abort(conn);
+          hs.conns.delete(m.id);
+          hostConns.delete(conn);
+        }
+        break;
+    }
+    wake?.();
+  };
+}
+
+function closeHostSocket(id) {
+  const hs = hostSockets.get(id);
+  if (!hs) return;
+  hostSockets.delete(id);
+  for (const c of hs.conns.values()) {
+    pod?.host_abort(c);
+    hostConns.delete(c);
+  }
+  hs.port.close();
+  wake?.();
+}
+
+/** The stack's host connection events, to their processes. */
+function deliverHostEvents() {
+  for (const [c, kind, payload] of pod.take_host_events()) {
+    const owner = hostConns.get(c);
+    if (!owner) continue;
+    const hs = hostSockets.get(owner[0]);
+    if (kind === "data") hs?.port.postMessage({ type: "data", id: owner[1], data: payload }, [payload.buffer]);
+    else if (kind === "end") hs?.port.postMessage({ type: "end", id: owner[1] });
+    else {
+      hs?.port.postMessage({ type: "reset", id: owner[1], reason: payload });
+      hs?.conns.delete(owner[1]);
+      hostConns.delete(c);
+    }
+  }
+}
 
 /** Relay tokens come from the page (getToken() cannot cross to the Worker). */
 function requestToken() {
@@ -115,6 +203,7 @@ async function pump(memory, fromEngine, toEngine) {
       for (const f of batch) pod.push(f);
       const now = performance.now();
       const active = pod.poll(now);
+      if (hostConns.size) deliverHostEvents();
       const out = pod.take();
       for (const f of out) if (!tx.tryPush(f)) await tx.pushAsync(f);
       for (const [id, f] of pod.take_forwarded()) peers.get(id)?.postMessage(f, [f.buffer]);
@@ -147,6 +236,7 @@ async function onAttach(m) {
   setInterval(() => pod?.set_unix_time(Date.now() / 1000), 60_000);
   for (const p of pendingInbound.splice(0)) pod.open_inbound(p);
   for (const p of pendingPeers.splice(0)) addPeer(p);
+  for (const h of pendingHostSockets.splice(0)) openHostSocket(h);
   post({ type: "ready" });
   pump(m.memory, m.fromEngine, m.toEngine);
 }
@@ -178,6 +268,16 @@ self.onmessage = async ({ data: m }) => {
         if (pod) addPeer(m);
         else pendingPeers.push(m);
         break;
+      case "host-socket":
+        if (pod) openHostSocket(m);
+        else pendingHostSockets.push(m);
+        break;
+      case "host-socket-close": {
+        const i = pendingHostSockets.findIndex((h) => h.id === m.id);
+        if (i >= 0) pendingHostSockets.splice(i, 1)[0].port.close();
+        closeHostSocket(m.id);
+        break;
+      }
       case "peer-gone":
         peers.get(m.id)?.close();
         peers.delete(m.id);

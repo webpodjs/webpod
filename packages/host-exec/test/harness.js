@@ -7,7 +7,7 @@ import { PipeWriter } from "../dist/pipe.js";
 const CAP = 1 << 20, REQ = 0, REP = 256 + CAP, GEN = 2 * (256 + CAP), CTL = 4 << 20;
 const te = new TextEncoder();
 
-export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/worker.js" } = {}) {
+export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/worker.js", network = null, netWorkerUrl = "/net-worker/worker.js" } = {}) {
   const fsw = new Worker(new URL("./p9-mem.js", import.meta.url), { type: "module" });
   const reply = (type) => new Promise((resolve, reject) => {
     const h = ({ data }) => { if (data.type === type || data.type === "error") { fsw.removeEventListener("message", h); data.type === "error" ? reject(new Error(data.message)) : resolve(data); } };
@@ -36,6 +36,23 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
   const lib = new Uint8Array(await (await fetch(new URL(workerUrl.replace(/worker\.js$/, "node-lib.json"), import.meta.url))).arrayBuffer());
   const sources = new SharedArrayBuffer(lib.length);
   new Uint8Array(sources).set(lib);
+  // network: a net Worker without a guest (its NIC rings stay empty); every host process gets a host socket.
+  let netw = null;
+  if (network) {
+    netw = new Worker(netWorkerUrl, { type: "module" });
+    const memory = new SharedArrayBuffer(2 * (256 + 65536));
+    initRing(memory, 0, 65536);
+    initRing(memory, 256 + 65536, 65536);
+    const ready = new Promise((resolve, reject) => {
+      netw.addEventListener("message", ({ data }) => {
+        if (data.type === "ready") resolve();
+        else if (data.type === "error") reject(new Error(data.message));
+        else if (data.type === "log" && data.level !== "debug" && data.level !== "trace") console.log("[net " + data.level + "] " + data.text);
+      });
+    });
+    netw.postMessage({ type: "attach", memory, toEngine: 0, fromEngine: 256 + 65536, mac: [2, 0, 0, 0, 0, 2], network, logLevel: "info" });
+    await ready;
+  }
   const pids = new SharedArrayBuffer(4);
   Atomics.store(new Int32Array(pids), 0, 1000);
   const kids = new Map();
@@ -55,7 +72,14 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
       else if (m.type === "reap" || m.type === "kill") { kids.get(m.pid)?.terminate(); kids.delete(m.pid); }
     };
     w.onerror = (e) => { sink?.({ type: "out", fd: 2, data: te.encode("[worker onerror] " + (e.message ?? e) + "\n") }); sink?.({ type: "exit", code: 70, signal: null }); };
-    w.postMessage({ type: "boot", protocol: 1, mounts: [{ prefix: "/workspace", session: await session() }], ctl, pids, ...(spec.ppid !== 1 ? { sources } : {}) });
+    let net = null;
+    if (netw) {
+      const ch = new MessageChannel();
+      netw.postMessage({ type: "host-socket", id: spec.pid, port: ch.port1 }, [ch.port1]);
+      net = ch.port2;
+      w.addEventListener("message", ({ data: m }) => { if (m.type === "exit") netw.postMessage({ type: "host-socket-close", id: spec.pid }); });
+    }
+    w.postMessage({ type: "boot", protocol: 1, mounts: [{ prefix: "/workspace", session: await session() }], ctl, pids, ...(spec.ppid !== 1 ? { sources } : {}), ...(net ? { net } : {}) }, net ? [net] : []);
     w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port }, port ? [port] : []);
     return w;
   };
@@ -117,6 +141,6 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
     const text = (l) => td.decode(l.reduce((a, b) => { const c = new Uint8Array(a.length + b.length); c.set(a); c.set(b, a.length); return c; }, new Uint8Array(0)));
     return { ...result, stdout: text(out[1]), stderr: text(out[2]), ms: Math.round(performance.now() - t0) };
   };
-  const close = () => { for (const w of workers) w.terminate(); fsw.terminate(); };
+  const close = () => { for (const w of workers) w.terminate(); fsw.terminate(); netw?.terminate(); };
   return { run, close };
 }
