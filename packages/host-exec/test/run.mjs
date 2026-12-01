@@ -16,6 +16,7 @@
 //     --wasm-cache <dir>                   the substitutes' wasm packages (<dir>/<pkg>@<version>/), for no network
 //     PROJECT_SKIP=<regex>                 paths not packed (/node_modules/...: source maps, native builds)
 //     PROJECT_OVERLAY=<dir>                files packed over the project's
+//     --with-npm                           npm at /usr/local/lib/node_modules/npm ($NPM in a command's args, natively)
 //   node test/run.mjs --serve [port]       only serve; open http://localhost:<port>/test/page.html (?only=a,b)
 // Needs dist/ (npm run build) and Playwright's browsers (npx playwright install chromium webkit); --net also
 // packages/net-worker/dist (sh packages/net-worker/build.sh).
@@ -170,9 +171,15 @@ if (projectMode) {
   }
   writeFileSync(join(fixtureDir, "fixture.json"), JSON.stringify({ files, dirs, root }));
   writeFileSync(join(fixtureDir, "cmds.json"), JSON.stringify(projectCmds));
+  // --with-npm: the local npm as the read-only tree at /usr/local/lib/node_modules/npm (as --npm); a command's nativeArgs,
+  // when it has them, are what runs natively (npm's own path there).
+  if (args.includes("--with-npm")) {
+    const { execFileSync } = await import("node:child_process");
+    execFileSync(process.execPath, [join(root, "test/npm-tree.mjs"), join(dirname(process.execPath), "../lib/node_modules/npm"), "/usr/local/lib/node_modules/npm", join(fixtureDir, "npm-tree.bin")], { stdio: "inherit" });
+  }
   projectNative = projectCmds.map((c) => {
     const t0 = Date.now();
-    const r = spawnSync(process.execPath, c.args, { cwd: dir, env: { PATH: process.env.PATH, HOME: process.env.HOME, ...c.env }, encoding: "utf8" });
+    const r = spawnSync(process.execPath, (c.nativeArgs ?? c.args).map((a) => a.replaceAll("$NPM", join(dirname(process.execPath), "../lib/node_modules/npm"))), { cwd: dir, env: { PATH: process.env.PATH, HOME: process.env.HOME, ...c.env }, encoding: "utf8" });
     return { name: c.name, code: r.status, stdout: r.stdout, stderr: r.stderr, ms: Date.now() - t0 };
   });
   console.log("project " + dir + ": " + Object.keys(files).length + " files; native " + process.version + ": " + projectNative.map((r) => r.name + " exit " + r.code + " " + r.ms + " ms").join(", "));
