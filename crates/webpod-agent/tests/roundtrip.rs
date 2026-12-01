@@ -79,6 +79,10 @@ impl Host {
             GuestMsg::Hello { version, agent } => {
                 assert_eq!(version, PROTOCOL_VERSION);
                 assert!(agent.starts_with("webpod-agent"));
+                // The kernel's pid_max, which the host's own pids stay above.
+                let pid_max = std::fs::read_to_string("/proc/sys/kernel/pid_max").unwrap();
+                let word = format!("pid-max={}", pid_max.trim());
+                assert!(agent.split(' ').any(|w| w == word), "{agent}");
             }
             m => panic!("expected hello, got {m:?}"),
         }

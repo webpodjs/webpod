@@ -255,7 +255,7 @@ privileges: its OPFS and IndexedDB, same-origin requests with its cookies. So:
 
 | | Host processes |
 |---|---|
-| Process tree | one the app started has no pid in the guest (`ps` does not list it); one the shim started has the shim's pid; when a host process ends, its children end with it, detached ones too (no init adopts them) |
+| Process tree | one the app or another host process started has a pid of 32768 or more, which no guest process has (`ps` does not list it); one the shim started has the shim's pid; when a host process ends, its children end with it, detached ones too (no init adopts them) |
 | Signals | a process the shim started gets its signals (Ctrl-C, `kill` in the guest): its handlers run; the app's host processes (`p.kill()`) and the node children of host processes end at any signal, as by the signal's default action; SIGSTOP and SIGTSTP do not stop them |
 | Terminal | the app's host processes have no TTY (`pty` runs in the guest): start interactive CLIs (`npm init`) from a terminal in the guest |
 | Environment | the app's host processes get `PATH`, `HOME`, `hostExec.env` and the spawn's `env`, not the image's environment |

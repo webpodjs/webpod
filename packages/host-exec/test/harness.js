@@ -79,7 +79,8 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
     await ready;
   }
   const pids = new SharedArrayBuffer(4);
-  Atomics.store(new Int32Array(pids), 0, 1000);
+  // As the SDK's (HOST_PID_BASE): above every pid the guest's kernel hands out.
+  Atomics.store(new Int32Array(pids), 0, 32768);
   const kids = new Map();
   const workers = new Set();
   // Compiled wasm Modules the processes report, handed to every process started later (as the SDK's controller).
