@@ -215,7 +215,10 @@ fn append_writes_go_to_the_end() {
     c.call(TLOPEN, &body![u32b(2), u32b(0o2001)]).ok(TLOPEN);
     for line in [&b"two\n"[..], b"three\n"] {
         let r = c
-            .call(TWRITE, &body![u32b(2), u64b(0), u32b(line.len() as u32), line])
+            .call(
+                TWRITE,
+                &body![u32b(2), u64b(0), u32b(line.len() as u32), line],
+            )
             .ok(TWRITE);
         assert_eq!(r, u32b(line.len() as u32));
     }
@@ -257,7 +260,11 @@ fn appends_of_two_fids_interleave_in_order() {
         c.call(TLOPEN, &body![u32b(fid), u32b(0o2001)]).ok(TLOPEN);
     }
     for i in 0..6u32 {
-        let (fid, line) = if i % 2 == 0 { (2, format!("a{i}\n")) } else { (3, format!("b{i}\n")) };
+        let (fid, line) = if i % 2 == 0 {
+            (2, format!("a{i}\n"))
+        } else {
+            (3, format!("b{i}\n"))
+        };
         // Their offsets say 0 (a client that does not know the size): the server places them.
         c.call(
             TWRITE,

@@ -1029,7 +1029,11 @@ impl P9Server {
                     Some(Fid::Node {
                         ino, open: true, ..
                     }) => {
-                        let at = if append { ws.getattr(*ino)?.size } else { offset };
+                        let at = if append {
+                            ws.getattr(*ino)?.size
+                        } else {
+                            offset
+                        };
                         ws.write(*ino, at, data).await?
                     }
                     Some(Fid::XattrWrite { size, buf, .. }) => {
