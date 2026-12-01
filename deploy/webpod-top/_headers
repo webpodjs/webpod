@@ -1,0 +1,10 @@
+# Headers of the static assets (build.sh copies this file into dist/public). Workers static assets
+# answer these files without running the Worker; it only answers what is not here (the R2 objects).
+/*
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Embedder-Policy: require-corp
+  Cross-Origin-Resource-Policy: same-origin
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable
+/webpod/*
+  Cache-Control: public, max-age=31536000, immutable

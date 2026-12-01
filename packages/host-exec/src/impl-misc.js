@@ -1,0 +1,99 @@
+// Small bindings: uv, trace_events, contextify (CJS compile), credentials helpers, timers glue.
+import { impls } from "./impls.js";
+Object.assign(impls, {
+  uv: (ctx, b, ref) => {
+    const map = new Map(ref.errmap);
+    return { errmap: new Map(ref.errmap), errname: (e) => map.get(e)?.[0] ?? "Unknown system error " + e, getErrorMap: () => new Map(ref.errmap), getErrorMessage: (e) => map.get(e)?.[1] ?? "Unknown system error " + e };
+  },
+  internal_only_v8: (ctx) => ({ queryObjects: () => { throw ctx.unsupported?.("v8.queryObjects") ?? new Error("v8.queryObjects is not supported in host mode"); } }),
+  // v8.getHeapStatistics() and friends: the realm has no heap API; report a plausible fixed heap.
+  v8: (ctx, b, ref) => ({
+    cachedDataVersionTag: () => 0,
+    setFlagsFromString: () => {},
+    isStringOneByteRepresentation: (s) => !/[^\u0000-\u00ff]/.test(s),
+    updateHeapStatisticsBuffer: () => {
+      const a = b.heapStatisticsBuffer, k = ref.data;
+      const limit = globalThis.performance?.memory?.jsHeapSizeLimit ?? 4144e6;
+      a.fill(0);
+      a[k.kTotalHeapSizeIndex] = 64e6; a[k.kTotalPhysicalSizeIndex] = 64e6; a[k.kUsedHeapSizeIndex] = 32e6;
+      a[k.kTotalAvailableSize] = limit - 32e6; a[k.kHeapSizeLimitIndex] = limit; a[k.kNumberOfNativeContextsIndex] = 1;
+    },
+    updateHeapCodeStatisticsBuffer: () => b.heapCodeStatisticsBuffer.fill(0),
+    updateHeapSpaceStatisticsBuffer: () => b.heapSpaceStatisticsBuffer.fill(0),
+    getCppHeapStatistics: () => ({}),
+    setHeapSnapshotNearHeapLimit: () => {},
+  }),
+  // process.report: a minimal report of the guest (tools read the libc family from it, e.g. npm's
+  // platform checks for optional dependencies). host.os.libc: { family: "glibc"|"musl", version }.
+  report: (ctx) => {
+    const state = { compact: false, excludeNetwork: false, excludeEnv: false, directory: "", filename: "", signal: "SIGUSR2", onFatal: false, onSignal: false, onUncaught: false };
+    const getReport = () => {
+      const libc = ctx.host.os?.libc ?? { family: "glibc", version: "2.36" };
+      const p = ctx.process;
+      const header = { reportVersion: 3, event: "JavaScript API", trigger: "GetReport", nodejsVersion: p.version, arch: p.arch, platform: p.platform, componentVersions: p.versions, release: p.release, osName: "Linux", host: ctx.host.os?.hostname ?? "webpod", cwd: ctx.host.cwd, commandLine: [...ctx.host.argv] };
+      if (libc.family === "glibc") header.glibcVersionRuntime = header.glibcVersionCompiler = libc.version;
+      const sharedObjects = libc.family === "musl" ? ["/lib/ld-musl-x86_64.so.1"] : ["/lib/x86_64-linux-gnu/libc.so.6"];
+      return JSON.stringify({ header, javascriptStack: { message: "No stack.", stack: [] }, javascriptHeap: {}, libuv: [], workers: [], environmentVariables: state.excludeEnv ? undefined : { ...ctx.host.env }, sharedObjects });
+    };
+    return {
+      writeReport: () => { throw ctx.unsupported?.("process.report.writeReport") ?? new Error("writeReport is not supported in host mode"); },
+      getReport,
+      getCompact: () => state.compact, setCompact: (v) => { state.compact = v; },
+      getExcludeNetwork: () => state.excludeNetwork, setExcludeNetwork: (v) => { state.excludeNetwork = v; },
+      getExcludeEnv: () => state.excludeEnv, setExcludeEnv: (v) => { state.excludeEnv = v; },
+      getDirectory: () => state.directory, setDirectory: (v) => { state.directory = v; },
+      getFilename: () => state.filename, setFilename: (v) => { state.filename = v; },
+      getSignal: () => state.signal, setSignal: (v) => { state.signal = v; },
+      shouldReportOnFatalError: () => state.onFatal, setReportOnFatalError: (v) => { state.onFatal = v; },
+      shouldReportOnSignal: () => state.onSignal, setReportOnSignal: (v) => { state.onSignal = v; },
+      shouldReportOnUncaughtException: () => state.onUncaught, setReportOnUncaughtException: (v) => { state.onUncaught = v; },
+    };
+  },
+  trace_events: () => ({ getCategoryEnabledBuffer: () => new Uint8Array(1), isTraceCategoryEnabled: () => false, trace: () => {}, setTraceCategoryStateUpdateHandler: () => {}, getEnabledCategories: () => undefined }),
+  contextify: (ctx) => {
+    const IMPORT_CALL = /\bimport\s*\(/;
+    const ESM_HINTS = [/Cannot use import statement outside a module/, /Unexpected token 'export'/, /Cannot use 'import\.meta' outside a module/, /await is only valid in async functions/];
+    // A hashbang is only valid at the very start of a script, not in a Function body: keep it as a comment.
+    // The realm's own Function (webpod_esm wraps the global one for code made at run time).
+    const RealmFunction = Function.prototype.constructor;
+    const compile = (params, code, filename) => new RealmFunction(...params, (code.startsWith("#!") ? "//" + code.slice(2) : code) + "\n//# sourceURL=" + filename);
+    return {
+      compileFunctionForCJSLoader: (content, filename, isSeaMain, shouldDetect) => {
+        try {
+          const code = IMPORT_CALL.test(content) ? ctx.internalBinding("webpod_esm").rewriteCJS(content) : content;
+          return { cachedDataRejected: false, sourceMapURL: undefined, function: compile(["exports", "require", "module", "__filename", "__dirname"], code, filename), canParseAsESM: false };
+        } catch (e) {
+          if (shouldDetect && e instanceof SyntaxError && ESM_HINTS.some((r) => r.test(e.message))) return { cachedDataRejected: false, sourceMapURL: undefined, function: undefined, canParseAsESM: true };
+          ctx.trace("compile-error", filename + ": " + e.message + " :: " + JSON.stringify(String(content).slice(0, 120)));
+          throw e;
+        }
+      },
+      compileFunction: (code, filename, lineOffset, columnOffset, cachedData, produceCachedData, parsingContext, contextExtensions, params) => {
+        const fn = compile(params ?? [], code, filename);
+        return { function: fn, sourceMapURL: undefined, cachedDataRejected: false };
+      },
+      containsModuleSyntax: (code) => { try { new RealmFunction(code); return false; } catch (e) { return ESM_HINTS.some((r) => r.test(e.message)); } },
+      ContextifyScript: class ContextifyScript {
+        // Compiled as node does at construction (syntax errors throw here), run by indirect eval
+        // (global scope, script semantics). node's vm.Script overrides runInThisContext and calls
+        // this method with a null context.
+        constructor(code, filename, lineOffset, columnOffset, cachedData, produceCachedData, parsingContext, hostDefinedOptionId) {
+          new RealmFunction(code);
+          // import() in it (node -e, vm with the main context's loader) goes to Node's loader, relative to the file
+          // when the script has one, else to the cwd, as in node.
+          const parent = typeof filename === "string" && filename.startsWith("/") ? JSON.stringify(filename) : undefined;
+          if (IMPORT_CALL.test(code)) code = ctx.internalBinding("webpod_esm").rewriteScript(code, parent);
+          this.code = code + "\n//# sourceURL=" + filename;
+          // The key node's ESM loader registers dynamic import() callbacks under (esm/utils registerModule).
+          if (hostDefinedOptionId !== undefined) this[ctx.privateSymbols.host_defined_option_symbol] = hostDefinedOptionId;
+        }
+        runInContext(contextified) {
+          if (contextified != null) throw ctx.unsupported?.("vm contexts") ?? new Error("vm contexts are not supported in host mode");
+          return (0, eval)(this.code);
+        }
+      },
+      makeContext: () => { throw ctx.unsupported("vm.createContext"); },
+      startSigintWatchdog: () => {}, stopSigintWatchdog: () => false, watchdogHasPendingSigint: () => false,
+    };
+  },
+});

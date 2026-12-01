@@ -1,0 +1,212 @@
+// internalBinding('fs'), 'fs_dir', 'modules' over a synchronous VFS (ctx.host.vfs): the 9P client in the
+// browser, node's own fs in the vm spike. VFS errors carry { code, errno } (negative errno, libuv style).
+import { impls } from "./impls.js";
+const te = new TextEncoder();
+const td = new TextDecoder();
+// uv_dirent_type_t
+const DT = { unknown: 0, file: 1, dir: 2, link: 3, fifo: 4, socket: 5, char: 6, block: 7 };
+const pathStr = (p) => (typeof p === "string" ? p : p instanceof Uint8Array ? td.decode(p) : String(p));
+
+Object.assign(impls, {
+  fs: (ctx, b) => {
+    const vfs = ctx.host.vfs;
+    // libuv resolves relative paths against the process cwd; the VFS takes absolute ones.
+    const abs = (p) => {
+      const s = pathStr(p);
+      if (s.startsWith("/")) return s;
+      const out = [];
+      for (const c of (ctx.host.cwd + "/" + s).split("/")) { if (!c || c === ".") continue; if (c === "..") out.pop(); else out.push(c); }
+      return "/" + out.join("/");
+    };
+    const errors = () => ctx.requireBuiltin("internal/errors");
+    const uvErr = (e, syscall, path, dest) => {
+      if (!e || typeof e.errno !== "number") return e;
+      const ctxo = { errno: e.errno, code: e.code, syscall };
+      if (path !== undefined) ctxo.path = pathStr(path);
+      if (dest !== undefined) ctxo.dest = pathStr(dest);
+      return new (errors().UVException)(ctxo);
+    };
+    const { kUsePromises } = b;
+    class FSReqCallback { constructor(bigint) { this.bigint = bigint; } }
+    class FileHandle { constructor(fd) { this.fd = fd; } getAsyncId() { return -1; } close() { return new Promise((res, rej) => { try { vfs.close(this.fd); res(); } catch (e) { rej(uvErr(e, "close")); } }); } releaseFD() { const fd = this.fd; this.fd = -1; return fd; } }
+    // Runs op synchronously; delivers the result as node would for req (sync: throw / return,
+    // FSReqCallback: oncomplete on a later turn, kUsePromises: a promise).
+    const call = (req, syscall, path, dest, op) => {
+      let result, error;
+      ctx.host.fsOp = syscall + (req === undefined ? "Sync" : "");
+      try { result = op(); } catch (e) { error = uvErr(e, syscall, path, dest); }
+      ctx.host.fsOp = undefined;
+      if (req === undefined) { if (error) throw error; return result; }
+      if (req === kUsePromises) return error ? Promise.reject(error) : Promise.resolve(result);
+      // A pending request keeps the loop alive, as a libuv fs request does; completion is a callback into JS.
+      ctx.loop.ref();
+      ctx.host.defer(() => { ctx.loop.refs--; ctx.loop.callback(() => (error ? req.oncomplete(error) : req.oncomplete(null, result))); });
+    };
+    // Asynchronous calls that the VFS can do in two phases (vfs.begin: stat, lstat, open, close, fstat) are queued
+    // for the end of this turn: the batch sends all its requests, waits once, then finishes each. As with
+    // libuv's thread pool, concurrent asynchronous calls have no order among themselves; each completes as above.
+    const batch = [];
+    const flush = () => {
+      const items = batch.splice(0);
+      const bs = (ctx.host.batchSizes ??= {}); const bk = items.length > 8 ? "9+" : String(items.length); bs[bk] = (bs[bk] ?? 0) + 1;
+      ctx.host.fsOp = "batch";
+      const fins = items.map((it) => { try { return { fin: it.begin() }; } catch (e) { return { e }; } });
+      vfs.drain?.();
+      ctx.host.fsOp = undefined;
+      items.forEach((it, i) => {
+        let result, error;
+        try { if (fins[i].e) throw fins[i].e; result = it.then(fins[i].fin()); } catch (e) { error = uvErr(e, it.syscall, it.path, it.dest); }
+        ctx.loop.refs--;
+        if (it.req === kUsePromises) { if (error) it.reject(error); else it.resolve(result); }
+        else ctx.loop.callback(() => (error ? it.req.oncomplete(error) : it.req.oncomplete(null, result)));
+      });
+    };
+    const batched = (req, syscall, path, dest, begin, then = (x) => x) => {
+      if (req === undefined || !vfs.begin) return call(req, syscall, path, dest, () => { const fin = begin(); vfs.drain?.(); return then(fin()); });
+      ctx.loop.ref();
+      if (!batch.length) (ctx.host.deferIdle ?? ctx.host.defer)(flush);
+      const it = { req, syscall, path, dest, begin, then };
+      batch.push(it);
+      if (req === kUsePromises) return new Promise((resolve, reject) => Object.assign(it, { resolve, reject }));
+    };
+    const statFill = (st, bigint, out = bigint ? b.bigintStatValues : b.statValues, offset = 0) => {
+      const ns = (ms) => [Math.floor(ms / 1000), Math.round((ms % 1000) * 1e6)];
+      const v = [st.dev, st.mode, st.nlink, st.uid, st.gid, st.rdev, st.blksize, st.ino, st.size, st.blocks, ...ns(st.atimeMs), ...ns(st.mtimeMs), ...ns(st.ctimeMs), ...ns(st.birthtimeMs ?? st.ctimeMs)];
+      for (let i = 0; i < 18; i++) out[offset + i] = bigint ? BigInt(Math.trunc(v[i])) : v[i];
+      return out;
+    };
+    // Sync calls return the shared stat array (as node); an async result is delivered later, after other
+    // calls may have reused that array, so it gets its own (node fills the shared one right before the callback).
+    const own = (req, bigint) => (req === undefined ? undefined : bigint ? new BigInt64Array(18) : new Float64Array(18));
+    const statOp = (follow) => (path, bigint, req, throwIfNoEntry) => {
+      if (req === undefined && throwIfNoEntry === false) { try { return statFill(vfs.stat(abs(path), follow), bigint); } catch (e) { if (e?.code === "ENOENT" || e?.code === "ENOTDIR") return undefined; throw uvErr(e, follow ? "stat" : "lstat", path); } }
+      return batched(req, follow ? "stat" : "lstat", path, undefined, () => vfs.begin ? vfs.begin("stat", abs(path), follow) : () => vfs.stat(abs(path), follow), (st) => statFill(st, bigint, own(req, bigint)));
+    };
+    // Names in the requested encoding: 'buffer' gives Buffers, as node's StringBytes::Encode.
+    const encName = (s, encoding) => (encoding === "buffer" ? ctx.requireBuiltin("buffer").Buffer.from(s) : s);
+    const dirents = (path, encoding, withTypes) => {
+      const list = vfs.readdir(abs(path));
+      const names = list.map((e) => encName(e[0], encoding));
+      return withTypes ? [names, list.map((e) => DT[e[1]] ?? 0)] : names;
+    };
+    // libuv's MKDirpSync: the full path first, parents only on ENOENT (one call when the parent exists).
+    // Returns the first directory created, as node's mkdir({ recursive }) does.
+    const mkdirp = (p, mode) => {
+      try { vfs.mkdir(p, mode); return p; } catch (e) {
+        if (e.code === "EEXIST") { if (!vfs.stat(p, true).isDir) throw Object.assign(new Error("EEXIST"), { code: "EEXIST", errno: -17 }); return undefined; }
+        if (e.code !== "ENOENT") throw e;
+        const parent = p.slice(0, p.lastIndexOf("/")) || "/";
+        if (parent === p) throw e;
+        const first = mkdirp(parent, mode);
+        try { vfs.mkdir(p, mode); } catch (e2) { if (e2.code !== "EEXIST") throw e2; }
+        return first ?? p;
+      }
+    };
+    return {
+      FSReqCallback, FileHandle,
+      statValues: b.statValues, bigintStatValues: b.bigintStatValues,
+      access: (path, mode, req) => call(req, "access", path, undefined, () => vfs.access(abs(path), mode)),
+      existsSync: (path) => { try { vfs.stat(abs(path), true); return true; } catch { return false; } },
+      open: (path, flags, mode, req) => batched(req, "open", path, undefined, () => (vfs.begin ? vfs.begin("open", abs(path), flags, mode) : () => vfs.open(abs(path), flags, mode))),
+      openFileHandle: (path, flags, mode, req) => call(req, "open", path, undefined, () => new FileHandle(vfs.open(abs(path), flags, mode))),
+      close: (fd, req) => batched(req, "close", undefined, undefined, () => (vfs.begin ? vfs.begin("close", fd) : () => vfs.close(fd))),
+      read: (fd, buffer, offset, length, position, req) => call(req, "read", undefined, undefined, () => vfs.read(fd, buffer, offset, length, position === null || position < 0 ? -1 : Number(position))),
+      readBuffers: (fd, buffers, position, req) => call(req, "read", undefined, undefined, () => { let n = 0; for (const bf of buffers) { const k = vfs.read(fd, bf, 0, bf.byteLength, position < 0 || position == null ? -1 : position + n); n += k; if (k < bf.byteLength) break; } return n; }),
+      // An asynchronous write does not wait for the server (P9Vfs.writeBehind; errors at close/fsync).
+      writeBuffer: (fd, buffer, offset, length, position, req) => call(req, "write", undefined, undefined, () => (req && vfs.writeBehind ? vfs.writeBehind : vfs.write).call(vfs, fd, buffer, offset, length, position === null || position < 0 ? -1 : Number(position))),
+      writeBuffers: (fd, buffers, position, req) => call(req, "write", undefined, undefined, () => { let n = 0; for (const bf of buffers) n += vfs.write(fd, bf, 0, bf.byteLength, position == null || position < 0 ? -1 : position + n); return n; }),
+      writeString: (fd, str, pos, enc, req) => call(req, "write", undefined, undefined, () => { const bytes = enc && enc !== "utf8" && enc !== "utf-8" ? ctx.requireBuiltin("buffer").Buffer.from(str, enc) : te.encode(str); return vfs.write(fd, bytes, 0, bytes.length, pos == null || pos < 0 ? -1 : pos); }),
+      stat: statOp(true), lstat: statOp(false),
+      fstat: (fd, bigint, req, shouldNotThrow) => batched(req, "fstat", undefined, undefined, () => (vfs.begin ? vfs.begin("fstat", fd) : () => vfs.fstat(fd)), (st) => statFill(st, bigint, own(req, bigint))),
+      statfs: (path, bigint, req) => call(req, "statfs", path, undefined, () => { const o = req === undefined ? (bigint ? b.bigintStatFsValues : b.statFsValues) : bigint ? new BigInt64Array(7) : new Float64Array(7); const v = [0x01021997, 4096, 1e6, 5e5, 5e5, 1e6, 5e5]; v.forEach((x, i) => (o[i] = bigint ? BigInt(x) : x)); return o; }),
+      readdir: (path, encoding, withTypes, req) => call(req, "scandir", path, undefined, () => dirents(path, encoding, withTypes)),
+      mkdir: (path, mode, recursive, req) => call(req, "mkdir", path, undefined, () => (recursive ? mkdirp(abs(path), mode) : vfs.mkdir(abs(path), mode))),
+      mkdtemp: (prefix, enc, req) => call(req, "mkdtemp", prefix, undefined, () => { for (;;) { const p = prefix + Math.random().toString(36).slice(2, 8); try { vfs.mkdir(p, 0o700); return p; } catch (e) { if (e.code !== "EEXIST") throw e; } } }),
+      rmdir: (path, req) => call(req, "rmdir", path, undefined, () => vfs.rmdir(abs(path))),
+      unlink: (path, req) => call(req, "unlink", path, undefined, () => vfs.unlink(abs(path))),
+      rename: (from, to, req) => call(req, "rename", from, to, () => vfs.rename(abs(from), abs(to))),
+      readlink: (path, enc, req) => call(req, "readlink", path, undefined, () => encName(vfs.readlink(abs(path)), enc)),
+      symlink: (target, path, flags, req) => call(req, "symlink", target, path, () => vfs.symlink(pathStr(target), abs(path))),
+      link: (from, to, req) => call(req, "link", from, to, () => vfs.link(abs(from), abs(to))),
+      realpath: (path, enc, req) => call(req, "realpath", path, undefined, () => encName(vfs.realpath(abs(path)), enc)),
+      chmod: (path, mode, req) => call(req, "chmod", path, undefined, () => vfs.chmod(abs(path), mode)),
+      fchmod: (fd, mode, req) => call(req, "fchmod", undefined, undefined, () => vfs.fchmod(fd, mode)),
+      chown: (path, uid, gid, req) => call(req, "chown", path, undefined, () => vfs.chown(abs(path), uid, gid, true)),
+      lchown: (path, uid, gid, req) => call(req, "lchown", path, undefined, () => vfs.chown(abs(path), uid, gid, false)),
+      fchown: (fd, uid, gid, req) => call(req, "fchown", undefined, undefined, () => vfs.fchown(fd, uid, gid)),
+      utimes: (path, at, mt, req) => call(req, "utime", path, undefined, () => vfs.utimes(abs(path), at, mt, true)),
+      lutimes: (path, at, mt, req) => call(req, "lutime", path, undefined, () => vfs.utimes(abs(path), at, mt, false)),
+      futimes: (fd, at, mt, req) => call(req, "futime", undefined, undefined, () => vfs.futimes(fd, at, mt)),
+      ftruncate: (fd, len, req) => call(req, "ftruncate", undefined, undefined, () => vfs.ftruncate(fd, len)),
+      fsync: (fd, req) => call(req, "fsync", undefined, undefined, () => vfs.fsync(fd)),
+      fdatasync: (fd, req) => call(req, "fdatasync", undefined, undefined, () => vfs.fsync(fd)),
+      copyFile: (src, dest, mode, req) => call(req, "copyfile", src, dest, () => vfs.copyFile(abs(src), abs(dest), mode)),
+      readFileUtf8: (path, flags) => {
+        try {
+          if (typeof path === "number") return td.decode(vfs.readAll(path));
+          const fd = vfs.open(abs(path), flags, 0o666);
+          try { return td.decode(vfs.readAll(fd)); } finally { vfs.close(fd); }
+        } catch (e) { throw uvErr(e, "open", path); }
+      },
+      writeFileUtf8: (path, data, flag, mode) => {
+        const fd = typeof path === "number" ? path : call(undefined, "open", path, undefined, () => vfs.open(abs(path), flag, mode));
+        try { const bytes = te.encode(data); let off = 0; while (off < bytes.length) off += vfs.write(fd, bytes, off, bytes.length - off, -1); } catch (e) { throw uvErr(e, "write"); } finally { if (typeof path !== "number") vfs.close(fd); }
+      },
+      internalModuleStat: (...a) => { const p = abs(a[a.length - 1]); try { return vfs.stat(p, true).isDir ? 1 : 0; } catch { return -2; } },
+      // Index into esm/resolve.js legacyMainResolveExtensions of the first candidate that is a file.
+      legacyMainResolve: (pkgPath, main, base) => {
+        const isFile = (p) => { try { return !vfs.stat(p, true).isDir; } catch { return false; } };
+        const dir = pkgPath.endsWith("/") ? pkgPath : pkgPath + "/";
+        if (typeof main === "string") {
+          const m = main.startsWith("/") ? main : dir + main;
+          const exts = ["", ".js", ".json", ".node", "/index.js", "/index.json", "/index.node"];
+          for (let i = 0; i < exts.length; i++) if (isFile(m + exts[i])) return i;
+        }
+        const idx = ["index.js", "index.json", "index.node"];
+        for (let i = 0; i < idx.length; i++) if (isFile(dir + idx[i])) return 7 + i;
+        throw new (ctx.requireBuiltin("internal/errors").codes.ERR_MODULE_NOT_FOUND)(dir, base && ctx.requireBuiltin("internal/url").fileURLToPath(base), "package");
+      },
+      getFormatOfExtensionlessFile: (path) => { try { const fd = vfs.open(abs(path), 0, 0); const h = new Uint8Array(4); vfs.read(fd, h, 0, 4, 0); vfs.close(fd); return h[0] === 0 && h[1] === 0x61 && h[2] === 0x73 && h[3] === 0x6d ? 1 : 0; } catch { return 0; } },
+      cpSyncCheckPaths: undefined,
+    };
+  },
+  modules: (ctx) => {
+    const vfs = ctx.host.vfs;
+    const cache = new Map();
+    const read = (path) => {
+      if (cache.has(path)) return cache.get(path);
+      let text;
+      try { const fd = vfs.open(path, 0, 0); try { text = td.decode(vfs.readAll(fd)); } finally { vfs.close(fd); } } catch { cache.set(path, undefined); return undefined; }
+      let j;
+      try { j = JSON.parse(text); } catch (e) { const err = new (ctx.requireBuiltin("internal/errors").codes.ERR_INVALID_PACKAGE_CONFIG)(path, undefined, e.message); throw err; }
+      const s = (v) => (v === undefined ? undefined : typeof v === "string" ? v : JSON.stringify(v));
+      const r = [typeof j.name === "string" ? j.name : undefined, typeof j.main === "string" ? j.main : undefined, j.type === "module" || j.type === "commonjs" ? j.type : "none", s(j.imports), s(j.exports), path];
+      cache.set(path, r);
+      return r;
+    };
+    const fromUrl = (u) => (u.startsWith("file://") ? decodeURIComponent(new URL(u).pathname) : u);
+    const scope = (resolved) => {
+      let dir = fromUrl(resolved);
+      let last;
+      for (;;) {
+        const i = dir.lastIndexOf("/");
+        if (i < 0) break;
+        dir = dir.slice(0, i);
+        if (dir.endsWith("/node_modules")) break;
+        last = (dir || "") + "/package.json";
+        const r = read(last);
+        if (r) return r;
+        if (!dir) break;
+      }
+      return last ?? "/package.json";
+    };
+    return {
+      readPackageJSON: (path) => read(path),
+      getNearestParentPackageJSON: (p) => { const r = scope(p); return Array.isArray(r) ? r : undefined; },
+      getNearestParentPackageJSONType: (p) => { const r = scope(p); return Array.isArray(r) ? r[2] : "none"; },
+      getPackageScopeConfig: (u) => scope(u),
+      getPackageType: (u) => { const r = scope(u); return Array.isArray(r) ? r[2] : undefined; },
+      enableCompileCache: () => [3], getCompileCacheDir: () => undefined, flushCompileCache: () => {}, setLazyPathHelpers: () => {},
+    };
+  },
+});

@@ -1,0 +1,70 @@
+// A one-way byte pipe in a SharedArrayBuffer: stdin of a host process. The writer is asynchronous (the page's or
+// a parent Worker's event loop), the reader blocks in Atomics.wait (a host node Worker reading fd 0).
+// Layout: Uint32 [0] bytes written, [1] bytes read (both wrap at 2^32), [2] closed; the data after 16 bytes.
+// The data capacity is a power of two, so a position is (count & (capacity - 1)) across the wrap.
+const HDR = 16;
+
+const view = (sab) => {
+  const i = new Int32Array(sab, 0, 4), d = new Uint8Array(sab, HDR), cap = d.length;
+  if (!cap || cap & (cap - 1)) throw new RangeError("pipe capacity must be a power of two, got " + cap);
+  return { i, d, cap, mask: cap - 1 };
+};
+const used = (i) => (Atomics.load(i, 0) - Atomics.load(i, 1)) >>> 0;
+
+export class PipeReader {
+  constructor(sab) { Object.assign(this, view(sab)); }
+  available() { return used(this.i); }
+  closed() { return Atomics.load(this.i, 2) !== 0; }
+  /** Waits until data or EOF, at most ms (Infinity: no limit); true if readable now. */
+  wait(ms) {
+    const w = Atomics.load(this.i, 0);
+    if (this.available() > 0 || this.closed()) return true;
+    Atomics.wait(this.i, 0, w, ms);
+    return this.available() > 0 || this.closed();
+  }
+  /** Reads into buf; blocks unless nonblock. Returns bytes read, 0 at EOF, -1 when it would block. */
+  read(buf, nonblock = false) {
+    for (;;) {
+      const n = this.available();
+      if (n > 0) {
+        const r = Atomics.load(this.i, 1) >>> 0, k = Math.min(n, buf.length);
+        for (let j = 0; j < k; j++) buf[j] = this.d[(r + j) & this.mask];
+        Atomics.store(this.i, 1, (r + k) | 0);
+        Atomics.notify(this.i, 1);
+        return k;
+      }
+      if (this.closed()) return 0;
+      if (nonblock) return -1;
+      this.wait(Infinity);
+    }
+  }
+}
+
+export class PipeWriter {
+  constructor(sab) { Object.assign(this, view(sab)); }
+  /** A new pipe's buffer; capacity is rounded up to a power of two. */
+  static create(capacity = 1 << 20) {
+    let cap = 1;
+    while (cap < capacity) cap *= 2;
+    return new SharedArrayBuffer(HDR + cap);
+  }
+  /** Writes all of data, waiting (asynchronously) for room. */
+  async write(data) {
+    let o = 0;
+    while (o < data.length) {
+      const r = Atomics.load(this.i, 1), w = Atomics.load(this.i, 0) >>> 0, free = this.cap - used(this.i);
+      if (free === 0) {
+        const x = Atomics.waitAsync(this.i, 1, r, 50);
+        if (x.async) await x.value;
+        continue;
+      }
+      const k = Math.min(free, data.length - o);
+      for (let j = 0; j < k; j++) this.d[(w + j) & this.mask] = data[o + j];
+      Atomics.store(this.i, 0, (w + k) | 0);
+      Atomics.notify(this.i, 0);
+      o += k;
+    }
+  }
+  /** EOF for the reader once it has read what was written. */
+  close() { Atomics.store(this.i, 2, 1); Atomics.add(this.i, 0, 0); Atomics.notify(this.i, 0); }
+}

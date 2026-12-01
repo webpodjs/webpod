@@ -1,0 +1,38 @@
+{
+  "name": "@webpodjs/host-exec",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Host mode for webpod: Node's own lib on bindings of ours, one browser Worker per node process (docs/experiments/e4-host-node.md)",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mirrorange/webpod.git",
+    "directory": "packages/host-exec"
+  },
+  "type": "module",
+  "exports": {
+    "./worker.js": "./dist/worker.js",
+    "./pipe.js": {
+      "types": "./dist/pipe.d.ts",
+      "default": "./dist/pipe.js"
+    },
+    "./dist/*": "./dist/*",
+    "./node-version.json": "./node-version.json",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "node-version.json"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "gen-ref": "node --expose-internals scripts/gen-ref.cjs",
+    "test:browser": "node test/run.mjs"
+  },
+  "dependencies": {
+    "pako": "2.1.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.1"
+  }
+}

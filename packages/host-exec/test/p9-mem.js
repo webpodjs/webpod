@@ -1,0 +1,223 @@
+// The 9P2000.L server of the browser tests: an in-memory tree, one session per attach, on the same rings and the
+// same generation word as the FS Worker's host sessions. It answers what
+// src/p9-vfs.js sends; permissions are not checked (the tests run as root).
+//   -> { type: "seed", files: { "/abs/path": "text" }, dirs?: ["/abs/dir"] }   <- { type: "seeded" }
+//   -> { type: "attach", memory, req, rep, gen? }                                               <- { type: "attached" }
+import { RingConsumer, RingProducer, waitReadable } from "../dist/abi/index.js";
+
+const T = { LERROR: 6, STATFS: 8, LOPEN: 12, LCREATE: 14, SYMLINK: 16, READLINK: 22, GETATTR: 24, SETATTR: 26, READDIR: 40, FSYNC: 50, LINK: 70, MKDIR: 72, RENAMEAT: 74, UNLINKAT: 76, VERSION: 100, ATTACH: 104, WALK: 110, READ: 116, WRITE: 118, CLUNK: 120 };
+const MUTATES = new Set([T.LCREATE, T.SYMLINK, T.SETATTR, T.LINK, T.MKDIR, T.RENAMEAT, T.UNLINKAT, T.WRITE]);
+const S_IFDIR = 0o040000, S_IFREG = 0o100000, S_IFLNK = 0o120000, S_IFMT = 0o170000;
+const E = { NOENT: 2, BADF: 9, EXIST: 17, NOTDIR: 20, ISDIR: 21, INVAL: 22, NOTEMPTY: 39 };
+const te = new TextEncoder(), td = new TextDecoder();
+
+let nextIno = 1;
+const nowT = () => { const ms = Date.now(); return [Math.floor(ms / 1000), (ms % 1000) * 1e6]; };
+function inode(mode, extra = {}) {
+  const t = nowT();
+  return { ino: nextIno++, mode, uid: 0, gid: 0, nlink: (mode & S_IFMT) === S_IFDIR ? 2 : 1, data: new Uint8Array(0), size: 0, children: (mode & S_IFMT) === S_IFDIR ? new Map() : null, target: "", atime: t, mtime: t, ctime: t, ...extra };
+}
+const root = inode(S_IFDIR | 0o755);
+root.parent = root;
+const isDir = (n) => (n.mode & S_IFMT) === S_IFDIR;
+const touch = (n) => { n.mtime = n.ctime = nowT(); };
+
+function lookup(path, create = false) {
+  let n = root;
+  for (const c of path.split("/").filter(Boolean)) {
+    let k = n.children.get(c);
+    if (!k) { if (!create) return null; k = inode(S_IFDIR | 0o755); k.parent = n; n.children.set(c, k); n.nlink++; }
+    n = k;
+  }
+  return n;
+}
+function seed(files = {}, dirs = []) {
+  for (const d of dirs) lookup(d, true);
+  for (const [p, text] of Object.entries(files)) {
+    const i = p.lastIndexOf("/"), dir = lookup(p.slice(0, i), true), f = inode(S_IFREG | 0o644);
+    f.data = te.encode(text); f.size = f.data.length;
+    dir.children.set(p.slice(i + 1), f);
+  }
+}
+
+class Reader {
+  constructor(m) { this.m = m; this.v = new DataView(m.buffer, m.byteOffset, m.byteLength); this.n = 7; }
+  u8() { return this.v.getUint8(this.n++); }
+  u16() { const x = this.v.getUint16(this.n, true); this.n += 2; return x; }
+  u32() { const x = this.v.getUint32(this.n, true); this.n += 4; return x; }
+  u64() { const x = Number(this.v.getBigUint64(this.n, true)); this.n += 8; return x; }
+  str() { const k = this.u16(); const s = td.decode(this.m.subarray(this.n, this.n + k)); this.n += k; return s; }
+  bytes(k) { const b = this.m.subarray(this.n, this.n + k); this.n += k; return b; }
+}
+class Writer {
+  constructor(type, tag) { this.b = new Uint8Array(256); this.v = new DataView(this.b.buffer); this.n = 4; this.u8(type); this.u16(tag); }
+  room(k) { if (this.n + k > this.b.length) { const nb = new Uint8Array(Math.max(this.b.length * 2, this.n + k)); nb.set(this.b); this.b = nb; this.v = new DataView(nb.buffer); } }
+  u8(x) { this.room(1); this.v.setUint8(this.n++, x); return this; }
+  u16(x) { this.room(2); this.v.setUint16(this.n, x, true); this.n += 2; return this; }
+  u32(x) { this.room(4); this.v.setUint32(this.n, x >>> 0, true); this.n += 4; return this; }
+  u64(x) { this.room(8); this.v.setBigUint64(this.n, BigInt(x), true); this.n += 8; return this; }
+  str(s) { const b = te.encode(s); this.u16(b.length); return this.raw(b); }
+  raw(b) { this.room(b.length); this.b.set(b, this.n); this.n += b.length; return this; }
+  qid(n) { const t = n.mode & S_IFMT; return this.u8(t === S_IFDIR ? 0x80 : t === S_IFLNK ? 0x02 : 0).u32(0).u64(n.ino); }
+  done() { this.v.setUint32(0, this.n, true); return this.b.slice(0, this.n); }
+}
+class P9Error { constructor(errno) { this.errno = errno; } }
+const fail = (errno) => { throw new P9Error(errno); };
+
+/** One session: its fids. */
+function session(onMutate) {
+  const fids = new Map();
+  const fidOf = (r) => fids.get(r.u32()) ?? fail(E.BADF);
+  const child = (dir, name) => { if (!isDir(dir)) fail(E.NOTDIR); return name === ".." ? dir.parent : name === "." ? dir : dir.children.get(name); };
+  const handlers = {
+    [T.VERSION]: (r, w) => { const msize = r.u32(); w.u32(msize).str("9P2000.L"); },
+    [T.ATTACH]: (r, w) => { fids.set(r.u32(), { node: root }); w.qid(root); },
+    [T.WALK]: (r, w) => {
+      const from = fidOf(r), newfid = r.u32(), k = r.u16(), qids = [];
+      let n = from.node;
+      for (let i = 0; i < k; i++) {
+        const name = r.str();
+        const c = isDir(n) ? child(n, name) : null;
+        if (!c) { if (i === 0) fail(isDir(n) ? E.NOENT : E.NOTDIR); break; }
+        n = c; qids.push(n);
+      }
+      if (qids.length === k) fids.set(newfid, { node: n });
+      w.u16(qids.length);
+      for (const q of qids) w.qid(q);
+    },
+    [T.GETATTR]: (r, w) => {
+      const n = fidOf(r).node;
+      w.u64(0x3fff).qid(n).u32(n.mode).u32(n.uid).u32(n.gid).u64(n.nlink).u64(0).u64(isDir(n) ? 4096 : (n.mode & S_IFMT) === S_IFLNK ? te.encode(n.target).length : n.size).u64(4096).u64(Math.ceil(n.size / 512));
+      for (const t of [n.atime, n.mtime, n.ctime, n.ctime]) w.u64(t[0]).u64(t[1]);
+      w.u64(0).u64(0);
+    },
+    [T.SETATTR]: (r, w) => {
+      const n = fidOf(r).node, valid = r.u32(), mode = r.u32(), uid = r.u32(), gid = r.u32(), size = r.u64();
+      const at = [r.u64(), r.u64()], mt = [r.u64(), r.u64()];
+      if (valid & 1) n.mode = (n.mode & S_IFMT) | (mode & 0o7777);
+      if (valid & 2) n.uid = uid;
+      if (valid & 4) n.gid = gid;
+      if (valid & 8) { if (isDir(n)) fail(E.ISDIR); resize(n, size); touch(n); }
+      if (valid & 0x10) n.atime = valid & 0x80 ? at : nowT();
+      if (valid & 0x20) n.mtime = valid & 0x100 ? mt : nowT();
+      n.ctime = nowT();
+    },
+    [T.LOPEN]: (r, w) => { const f = fidOf(r), flags = r.u32(); if (flags & 0o1000 && !isDir(f.node)) { resize(f.node, 0); touch(f.node); } f.open = true; w.qid(f.node).u32(0); },
+    [T.LCREATE]: (r, w) => {
+      const f = fidOf(r), name = r.str(), flags = r.u32(), mode = r.u32(), gid = r.u32();
+      if (child(f.node, name)) fail(E.EXIST);
+      const n = inode(S_IFREG | (mode & 0o7777), { gid });
+      f.node.children.set(name, n); touch(f.node);
+      if (flags & 0o1000) resize(n, 0);
+      f.node = n; f.open = true;
+      w.qid(n).u32(0);
+    },
+    [T.READ]: (r, w) => {
+      const n = fidOf(r).node, off = r.u64(), count = r.u32();
+      if (isDir(n)) fail(E.ISDIR);
+      const b = n.data.subarray(Math.min(off, n.size), Math.min(off + count, n.size));
+      w.u32(b.length).raw(b);
+    },
+    [T.WRITE]: (r, w) => {
+      const n = fidOf(r).node, off = r.u64(), count = r.u32(), b = r.bytes(count);
+      if (off + count > n.size) resize(n, off + count);
+      n.data.set(b, off); touch(n);
+      w.u32(count);
+    },
+    [T.CLUNK]: (r) => { fids.delete(r.u32()); },
+    [T.READDIR]: (r, w) => {
+      const n = fidOf(r).node, off = r.u64(), count = r.u32();
+      if (!isDir(n)) fail(E.NOTDIR);
+      const entries = [[".", n], ["..", n.parent], ...n.children];
+      const body = new Writer(0, 0);
+      body.n = 0;
+      for (let i = off; i < entries.length; i++) {
+        const [name, c] = entries[i], len = 13 + 8 + 1 + 2 + te.encode(name).length;
+        if (body.n + len > count) break;
+        const t = c.mode & S_IFMT;
+        body.qid(c).u64(i + 1).u8(t === S_IFDIR ? 4 : t === S_IFLNK ? 10 : 8).str(name);
+      }
+      w.u32(body.n).raw(body.b.subarray(0, body.n));
+    },
+    [T.MKDIR]: (r, w) => {
+      const d = fidOf(r).node, name = r.str(), mode = r.u32(), gid = r.u32();
+      if (child(d, name)) fail(E.EXIST);
+      const n = inode(S_IFDIR | (mode & 0o7777), { gid });
+      n.parent = d; d.children.set(name, n); d.nlink++; touch(d);
+      w.qid(n);
+    },
+    [T.UNLINKAT]: (r) => {
+      const d = fidOf(r).node, name = r.str(), flags = r.u32(), n = child(d, name) ?? fail(E.NOENT);
+      if (flags & 0x200) { if (!isDir(n)) fail(E.NOTDIR); if (n.children.size) fail(E.NOTEMPTY); d.nlink--; }
+      else if (isDir(n)) fail(E.ISDIR);
+      d.children.delete(name); n.nlink--; touch(d);
+    },
+    [T.RENAMEAT]: (r) => {
+      const od = fidOf(r).node, on = r.str(), nd = fidOf(r).node, nn = r.str(), n = child(od, on) ?? fail(E.NOENT);
+      const old = child(nd, nn);
+      if (old === n) return;
+      if (old) {
+        if (isDir(old) !== isDir(n)) fail(isDir(old) ? E.ISDIR : E.NOTDIR);
+        if (isDir(old) && old.children.size) fail(E.NOTEMPTY);
+        old.nlink--;
+      }
+      od.children.delete(on); nd.children.set(nn, n);
+      if (isDir(n)) { n.parent = nd; od.nlink--; nd.nlink++; }
+      touch(od); touch(nd); n.ctime = nowT();
+    },
+    [T.SYMLINK]: (r, w) => {
+      const d = fidOf(r).node, name = r.str(), target = r.str(), gid = r.u32();
+      if (child(d, name)) fail(E.EXIST);
+      const n = inode(S_IFLNK | 0o777, { target, gid });
+      d.children.set(name, n); touch(d);
+      w.qid(n);
+    },
+    [T.READLINK]: (r, w) => { const n = fidOf(r).node; if ((n.mode & S_IFMT) !== S_IFLNK) fail(E.INVAL); w.str(n.target); },
+    [T.LINK]: (r) => {
+      const d = fidOf(r).node, n = fidOf(r).node, name = r.str();
+      if (isDir(n)) fail(1); // EPERM
+      if (child(d, name)) fail(E.EXIST);
+      d.children.set(name, n); n.nlink++; touch(d); n.ctime = nowT();
+    },
+    [T.FSYNC]: (r) => { fidOf(r); },
+    [T.STATFS]: (r, w) => { fidOf(r); w.u32(0x01021997).u32(4096).u64(1 << 20).u64(1 << 19).u64(1 << 19).u64(1 << 16).u64(1 << 15).u64(0).u32(255); },
+  };
+  return (msg) => {
+    const r = new Reader(msg), type = msg[4], tag = r.v.getUint16(5, true);
+    const h = handlers[type];
+    const w = new Writer(type + 1, tag);
+    try {
+      if (!h) fail(95); // EOPNOTSUPP
+      h(r, w);
+      if (MUTATES.has(type)) onMutate();
+      return w.done();
+    } catch (e) {
+      if (!(e instanceof P9Error)) throw e;
+      return new Writer(T.LERROR + 1, tag).u32(e.errno).done();
+    }
+  };
+}
+function resize(n, size) {
+  if (size > n.data.length) { const b = new Uint8Array(Math.max(size, n.data.length * 2)); b.set(n.data.subarray(0, n.size)); n.data = b; }
+  else if (size < n.size) n.data.fill(0, size, n.size);
+  n.size = size;
+}
+
+const gens = [];
+async function pump(m) {
+  const gen = typeof m.gen === "number" ? new Int32Array(m.memory, m.gen, 1) : null;
+  if (gen) gens.push(gen);
+  // Any change bumps the generation word of every other session (their caches are dropped).
+  const serve = session(() => { for (const g of gens) if (g !== gen) Atomics.add(g, 0, 1); });
+  const rx = new RingConsumer(m.memory, m.req), tx = new RingProducer(m.memory, m.rep);
+  for (;;) {
+    const batch = rx.drain(256);
+    if (!batch.length) { await waitReadable(rx); continue; }
+    for (const msg of batch) await tx.pushAsync(serve(msg));
+  }
+}
+
+self.onmessage = ({ data: m }) => {
+  if (m.type === "seed") { seed(m.files, m.dirs); self.postMessage({ type: "seeded" }); }
+  else if (m.type === "attach") { pump(m).catch((e) => self.postMessage({ type: "error", message: String(e?.stack ?? e) })); self.postMessage({ type: "attached" }); }
+};

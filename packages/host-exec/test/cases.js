@@ -1,0 +1,132 @@
+// The host-exec cases: each runs `node <args>` in its own directory (/workspace/<name> in host mode) with the given
+// files and stdin. Expected stdout and exit code are what node v22 prints (node test/run.mjs --native checks them
+// against the local node); stderr is matched loosely. Nothing here needs the network.
+const lines = (...l) => l.join("\n") + "\n";
+
+export const cases = [
+  // ---- node -e / -p ----
+  { name: "eval", args: ["-e", "console.log(1 + 1, 'two')"], stdout: "2 two\n" },
+  { name: "print", args: ["-p", "[typeof require, typeof module, __filename]"], stdout: "[ 'function', 'object', '[eval]' ]\n" },
+  { name: "eval-argv", args: ["-e", "console.log(process.argv.slice(1))", "a", "b c"], stdout: "[ 'a', 'b c' ]\n" },
+  { name: "eval-stdin", args: ["-e", "let s = ''; process.stdin.on('data', (d) => (s += d)).on('end', () => console.log(s.toUpperCase().trim()))"], stdin: "hello\nworld\n", stdout: "HELLO\nWORLD\n" },
+  { name: "stdin-sync", args: ["-e", "console.log(require('fs').readFileSync(0, 'utf8').split('\\n').length)"], stdin: "a\nb\nc", stdout: "3\n" },
+  { name: "script", files: { "main.js": "console.log('main', require.main === module, __filename.endsWith('/main.js'))" }, args: ["main.js"], stdout: "main true true\n" },
+  { name: "stderr", args: ["-e", "console.error('to stderr'); process.stdout.write('to stdout\\n')"], stdout: "to stdout\n", stderr: /^to stderr\n$/ },
+
+  // ---- exit codes ----
+  { name: "exit-code", args: ["-e", "process.exit(3)"], code: 3 },
+  { name: "exit-code-property", args: ["-e", "process.exitCode = 4; setTimeout(() => console.log('later'), 10)"], stdout: "later\n", code: 4 },
+  { name: "exit-throw", args: ["-e", "throw new Error('boom')"], code: 1, stderr: /Error: boom/ },
+  { name: "exit-rejection", args: ["-e", "Promise.reject(new TypeError('nope'))"], code: 1, stderr: /TypeError: nope/ },
+  { name: "exit-handlers", args: ["-e", "process.on('beforeExit', (c) => console.log('beforeExit', c)); process.on('exit', (c) => console.log('exit', c))"], stdout: "beforeExit 0\nexit 0\n" },
+  { name: "exit-uncaught-handler", args: ["-e", "process.on('uncaughtException', (e) => { console.log('caught', e.message); process.exitCode = 5 }); setTimeout(() => { throw new Error('late') }, 1)"], stdout: "caught late\n", code: 5 },
+  { name: "exit-missing-module", args: ["-e", "require('./nope')"], code: 1, stderr: /Cannot find module '\.\/nope'/ },
+  { name: "exit-syntax", files: { "bad.js": "let x = ;\n" }, args: ["bad.js"], code: 1, stderr: /SyntaxError/ },
+
+  // ---- CommonJS ----
+  {
+    name: "cjs",
+    files: {
+      "index.js": "const lib = require('./lib'); const pkg = require('pkg'); const data = require('./data.json'); console.log(lib.add(2, 3), pkg.name(), data.n, require('pkg/package.json').version, require.resolve('pkg').endsWith('/node_modules/pkg/main.js'))",
+      "lib.js": "exports.add = (a, b) => a + b;",
+      "data.json": "{ \"n\": 7 }",
+      "node_modules/pkg/package.json": "{ \"name\": \"pkg\", \"version\": \"1.2.3\", \"main\": \"main.js\" }",
+      "node_modules/pkg/main.js": "module.exports = { name: () => 'pkg' };",
+    },
+    args: ["index.js"],
+    stdout: "5 pkg 7 1.2.3 true\n",
+  },
+  {
+    name: "cjs-cycle-cache",
+    files: { "a.js": "exports.a = 1; const b = require('./b'); exports.done = true; console.log('a sees', b.b, b.sawA);", "b.js": "const a = require('./a'); exports.b = 2; exports.sawA = a.a; exports.partial = !Object.prototype.hasOwnProperty.call(a, 'done');", "main.js": "require('./a'); console.log(require('./b').partial, require('./a') === require('./a.js'))" },
+    args: ["main.js"],
+    stdout: "a sees 2 1\ntrue true\n",
+  },
+  { name: "cjs-builtins", args: ["-e", "const p = require('path'), u = require('node:util'); console.log(p.join('/a', '../b', 'c'), u.format('%s=%d', 'x', 5), require('os').EOL === '\\n', typeof require('events').once)"], stdout: "/b/c x=5 true function\n" },
+
+  // ---- ES modules ----
+  {
+    name: "esm",
+    files: {
+      "main.mjs": "import { sum } from './math.mjs'; import cjs, { named } from './legacy.cjs'; import { basename } from 'node:path'; import def from 'esm-pkg'; console.log(sum(1, 2), cjs.value, named, basename(import.meta.url), def, typeof import.meta.resolve)",
+      "math.mjs": "export const sum = (a, b) => a + b;",
+      "legacy.cjs": "exports.value = 'cjs'; exports.named = 'named';",
+      "node_modules/esm-pkg/package.json": "{ \"name\": \"esm-pkg\", \"type\": \"module\", \"exports\": { \".\": \"./index.js\" } }",
+      "node_modules/esm-pkg/index.js": "export default 'esm-pkg';",
+    },
+    args: ["main.mjs"],
+    stdout: "3 cjs named main.mjs esm-pkg function\n",
+  },
+  { name: "esm-tla", files: { "main.mjs": "const v = await new Promise((r) => setTimeout(() => r('awaited'), 5)); console.log(v)" }, args: ["main.mjs"], stdout: "awaited\n" },
+  { name: "esm-dynamic-from-cjs", files: { "main.js": "import('./m.mjs').then((m) => console.log(m.default, m.x))", "m.mjs": "export default 'dyn'; export const x = 42;" }, args: ["main.js"], stdout: "dyn 42\n" },
+  { name: "esm-type-module", files: { "package.json": "{ \"type\": \"module\" }", "main.js": "import { x } from './dep.js'; console.log(x, typeof require)", "dep.js": "export const x = 'type-module';" }, args: ["main.js"], stdout: "type-module undefined\n" },
+  // import() in code that did not come from a module file: new Function (prettier's bin), -e, vm with the main loader.
+  { name: "esm-import-in-function", files: { "a.cjs": "new Function('m', 'return import(m)')('./x.mjs').then((m) => console.log(m.default))", "x.mjs": "console.log('x loaded'); export default 42;" }, args: ["a.cjs"], stdout: "x loaded\n42\n" },
+  { name: "esm-import-in-eval", files: { "x.mjs": "export default 'from -e';" }, args: ["-e", "import('./x.mjs').then((m) => console.log(m.default))"], stdout: "from -e\n" },
+  { name: "esm-import-in-vm", files: { "x.mjs": "export const v = 'vm';" }, args: ["-e", "const vm = require('vm'); vm.runInThisContext(\"import('./x.mjs')\", { importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER }).then((m) => console.log(m.v))"], stdout: "vm\n", stderr: /^(|[\s\S]*ExperimentalWarning[\s\S]*)$/ },
+  { name: "esm-throw", files: { "main.mjs": "throw new RangeError('esm boom')" }, args: ["main.mjs"], code: 1, stderr: /RangeError: esm boom/ },
+
+  // ---- fs over 9P ----
+  {
+    name: "fs-sync",
+    files: { "in.txt": "seed" },
+    args: ["-e", [
+      "const fs = require('fs');",
+      "fs.mkdirSync('d/e/f', { recursive: true });",
+      "fs.writeFileSync('d/e/f/x.txt', 'hello');",
+      "fs.appendFileSync('d/e/f/x.txt', ' world');",
+      "console.log(fs.readFileSync('d/e/f/x.txt', 'utf8'), fs.statSync('d/e/f/x.txt').size, fs.statSync('d').isDirectory());",
+      "fs.renameSync('d/e/f/x.txt', 'd/y.txt');",
+      "console.log(fs.existsSync('d/e/f/x.txt'), fs.readdirSync('d').sort().join(','));",
+      "fs.symlinkSync('y.txt', 'd/link');",
+      "console.log(fs.readlinkSync('d/link'), fs.realpathSync('d/link') === process.cwd() + '/d/y.txt', fs.lstatSync('d/link').isSymbolicLink());",
+      "fs.unlinkSync('d/link'); fs.rmSync('d', { recursive: true });",
+      "console.log(fs.existsSync('d'), fs.readFileSync('in.txt', 'utf8'));",
+      "try { fs.readFileSync('missing') } catch (e) { console.log(e.code, e.syscall) }",
+    ].join("\n")],
+    stdout: lines("hello world 11 true", "false e,y.txt", "y.txt true true", "false seed", "ENOENT open"),
+  },
+  {
+    name: "fs-async",
+    args: ["-e", [
+      "const fs = require('fs'), fsp = require('fs/promises');",
+      "(async () => {",
+      "  await fsp.writeFile('a.txt', 'A'.repeat(100000));",
+      "  const st = await fsp.stat('a.txt');",
+      "  const data = await fsp.readFile('a.txt', 'utf8');",
+      "  const names = await fsp.readdir('.', { withFileTypes: true });",
+      "  console.log(st.size, data.length, names.map((d) => d.name + (d.isFile() ? ':f' : '')).join());",
+      "  fs.readFile('a.txt', (err, b) => {",
+      "    console.log(err, b.length);",
+      "    fs.createReadStream('a.txt').pipe(fs.createWriteStream('b.txt')).on('finish', () => console.log('copied', fs.statSync('b.txt').size));",
+      "  });",
+      "})();",
+    ].join("\n")],
+    stdout: lines("100000 100000 a.txt:f", "null 100000", "copied 100000"),
+  },
+  { name: "fs-binary", args: ["-e", "const fs = require('fs'); const b = Buffer.alloc(300000); for (let i = 0; i < b.length; i++) b[i] = (i * 7) & 255; fs.writeFileSync('bin', b); console.log(fs.readFileSync('bin').equals(b))"], stdout: "true\n" },
+
+  // ---- process ----
+  { name: "process", args: ["-e", "console.log(process.platform, process.arch, process.version.startsWith('v22.'), typeof process.pid, process.cwd().endsWith('/process'), process.env.FOO, require('path').basename(process.execPath))"], env: { FOO: "bar" }, stdout: "linux x64 true number true bar node\n" },
+  { name: "process-chdir", files: { "sub/.keep": "" }, args: ["-e", "process.chdir('sub'); console.log(process.cwd().endsWith('/process-chdir/sub')); try { process.chdir('nope') } catch (e) { console.log(e.code) }"], stdout: "true\nENOENT\n" },
+  { name: "process-hrtime", args: ["-e", "const a = process.hrtime.bigint(); const t = Date.now(); while (Date.now() - t < 20); const d = Number(process.hrtime.bigint() - a) / 1e6; console.log(d >= 15 && d < 2000, typeof performance.now())"], stdout: "true number\n" },
+
+  // ---- timers and ordering ----
+  // (A timeout of 0 against an immediate from the main module is not deterministic in node either.)
+  { name: "order", args: ["-e", "setImmediate(() => console.log('immediate')); Promise.resolve().then(() => console.log('promise')); process.nextTick(() => console.log('tick')); console.log('sync')"], stdout: "sync\ntick\npromise\nimmediate\n" },
+  { name: "order-io", args: ["-e", "require('fs').stat('.', () => { setTimeout(() => console.log('timeout'), 0); setImmediate(() => console.log('immediate')); process.nextTick(() => console.log('tick')) })"], stdout: "tick\nimmediate\ntimeout\n" },
+  { name: "timers", args: ["-e", "let n = 0; const iv = setInterval(() => { if (++n === 3) { clearInterval(iv); console.log('interval', n) } }, 5); const t = setTimeout(() => console.log('cleared'), 1); clearTimeout(t); setTimeout(() => console.log('b'), 80); setTimeout(() => console.log('a'), 50)"], stdout: "interval 3\na\nb\n" },
+  { name: "timers-promises", args: ["-e", "const { setTimeout: sleep } = require('timers/promises'); (async () => { const t = Date.now(); const v = await sleep(30, 'v'); console.log(v, Date.now() - t >= 25) })()"], stdout: "v true\n" },
+  { name: "timer-unref", args: ["-e", "setTimeout(() => console.log('never'), 100000).unref(); console.log('done')"], stdout: "done\n" },
+
+  // ---- child processes (node children are host processes) ----
+  { name: "child-sync", args: ["-e", "const cp = require('child_process'); console.log(cp.execFileSync(process.execPath, ['-e', 'console.log(6 * 7)'], { encoding: 'utf8' }).trim()); const r = cp.spawnSync(process.execPath, ['-e', 'process.stdin.pipe(process.stdout); process.exitCode = 9'], { input: 'piped', encoding: 'utf8' }); console.log(r.status, r.stdout)"], stdout: "42\n9 piped\n" },
+  { name: "child-async", args: ["-e", "const c = require('child_process').spawn(process.execPath, ['-e', 'console.log(process.argv[1]); process.exit(2)', 'arg']); let s = ''; c.stdout.on('data', (d) => (s += d)); c.on('close', (code) => console.log(JSON.stringify(s), code))"], stdout: "\"arg\\n\" 2\n" },
+  { name: "child-shares-fs", args: ["-e", "require('fs').writeFileSync('shared.txt', 'from parent'); console.log(require('child_process').execFileSync(process.execPath, ['-p', \"require('fs').readFileSync('shared.txt', 'utf8')\"], { encoding: 'utf8' }).trim())"], stdout: "from parent\n" },
+
+  // ---- other modules on our bindings ----
+  { name: "zlib-crypto", args: ["-e", "const z = require('zlib'), c = require('crypto'); const s = 'abc'.repeat(1000); console.log(z.gunzipSync(z.gzipSync(s)).toString() === s, c.createHash('sha256').update('abc').digest('hex'), c.randomBytes(8).length)"], stdout: "true ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad 8\n" },
+
+  // ---- what host mode does not support says so (host only: native node loads the addon or fails otherwise) ----
+  { name: "unsupported-addon", hostOnly: true, files: { "x.node": "not an addon" }, args: ["-e", "try { require('./x.node') } catch (e) { console.log(e.code) }"], stdout: "ERR_WEBPOD_HOST_UNSUPPORTED\n" },
+];

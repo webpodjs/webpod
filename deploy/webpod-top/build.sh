@@ -1,6 +1,7 @@
 #!/bin/sh
 # Builds the webpod.top demo (examples/mini-ide) into deploy/webpod-top/dist:
-#   public/   Workers static assets: the page, Vite's assets, the engine, the FS and net Workers
+#   public/   Workers static assets: the page, Vite's assets, the engine, the FS and net Workers,
+#             and _headers (their isolation and cache headers: they are answered without the Worker)
 #   r2/       R2 objects, keyed by their URL path: the node image with its boot snapshot (read with
 #             Range requests) and any other file over 25 MiB (the static assets limit)
 # The webpod assets are served under webpod/v<version>/, so they can be cached for a year.
@@ -35,6 +36,7 @@ cd "$out/public"
   mkdir -p "$out/r2/$(dirname "$p")"
   mv "$p" "$out/r2/$p"
 done
+cp "$here/_headers" "$out/public/_headers"
 cd "$out"
 echo "== static assets: $(find public -type f | wc -l) files, $(du -sh public | cut -f1)"
 echo "== R2 objects: $(find r2 -type f | wc -l) files, $(du -sh r2 | cut -f1)"

@@ -1,0 +1,96 @@
+// Child processes: process_wrap, pipe_wrap, spawn_sync on ctx.host.spawn / spawnSync. In the browser
+// the host routes each child (src/spawn-route.js, design §8.1): node -> another host node, an executable
+// with a wasm build -> the WASI runner, the rest -> the guest. In the vm spike they are native processes.
+//   host.spawn({ file, args, cwd, env, stdio: ["pipe"|"ignore"|"inherit", ...], detached }, events)
+//     -> { pid, write(fd, bytes), end(fd), kill(signal) } | { error: errno }
+//     events: ondata(fd, bytes), onend(fd), onexit(code, signal)
+//   host.spawnSync({ ...same, input, timeout, maxBuffer, killSignal }) -> { pid, status, signal, output: [null, bytes, bytes], error }
+import { impls } from "./impls.js";
+
+Object.assign(impls, {
+  pipe_wrap: (ctx, b) => {
+    if (!ctx.TCPStreamBase) ctx.internalBinding("tcp_wrap");
+    const StreamBase = ctx.TCPStreamBase;
+    const later = (f) => ctx.loop.later(f);
+    class Pipe extends StreamBase {
+      constructor(type) {
+        super();
+        this.type = type; this.refd = true; this.counted = false; this.closed = false; this.child = null; this.fdNo = -1; this.pending = 0;
+      }
+      live() {
+        const want = this.refd && !this.closed && (this.reading || this.pending > 0);
+        if (want !== this.counted) { this.counted = want; if (want) ctx.loop.ref(); else ctx.loop.unref(); }
+      }
+      // Wired by Process.spawn: this pipe is the parent's end of the child's fd.
+      attach(child, fd) { this.child = child; this.fdNo = fd; }
+      ref() { this.refd = true; this.live(); }
+      unref() { this.refd = false; this.live(); }
+      hasRef() { return this.refd; }
+      sinkClosed() { return this.closed || !this.child || this.fdNo !== 0; }
+      sink(bytes) { this.child.write(0, bytes); }
+      readStart() { this.reading = true; this.live(); if (this.queue.length) later(() => this.flush()); return 0; }
+      readStop() { this.reading = false; this.live(); return 0; }
+      shutdown(req) { this.pending++; this.live(); this.child?.end(this.fdNo); later(() => { this.pending--; this.live(); req.oncomplete(0); }); return 0; }
+      close(cb) { if (this.closed) return; this.closed = true; this.live(); later(() => { if (typeof cb === "function") cb(); }); }
+      open() { return -22; }
+      bind() { return -95; }
+      listen() { return -95; }
+      connect() { return -95; }
+      fchmod() { return 0; }
+      setPendingInstances() {}
+    }
+    class PipeConnectWrap {}
+    return { Pipe, PipeConnectWrap, constants: b.constants };
+  },
+
+  process_wrap: (ctx) => {
+    const host = () => ctx.host.spawn ? ctx.host : (() => { throw ctx.unsupported?.("child processes") ?? new Error("no child processes in host mode"); })();
+    const env = (pairs) => { const o = {}; for (const p of pairs ?? []) { const i = p.indexOf("="); if (i > 0) o[p.slice(0, i)] = p.slice(i + 1); } return o; };
+    class Process {
+      constructor() { this.pid = 0; this.refd = true; this.counted = false; this.closed = false; this.running = false; }
+      live() {
+        const want = this.refd && this.running && !this.closed;
+        if (want !== this.counted) { this.counted = want; if (want) ctx.loop.ref(); else ctx.loop.unref(); }
+      }
+      spawn(options) {
+        const stdio = (options.stdio ?? []).map((s) => (s.type === "pipe" || s.type === "overlapped" ? "pipe" : s.type === "ignore" ? "ignore" : s.type === "inherit" || (s.type === "fd" && s.fd <= 2) ? "inherit" : "ignore"));
+        const pipes = (options.stdio ?? []).map((s) => (s.type === "pipe" && !s.ipc ? s.handle : null));
+        if ((options.stdio ?? []).some((s) => s.ipc || s.type === "wrap" || (s.type === "fd" && s.fd > 2))) throw ctx.unsupported?.("child process stdio of this kind (ipc, wrap, fd > 2)") ?? new Error("unsupported child stdio");
+        const child = host().spawn({ file: options.file, args: options.args ?? [], cwd: options.cwd ?? ctx.host.cwd, env: env(options.envPairs), stdio, detached: !!options.detached }, {
+          ondata: (fd, bytes) => ctx.loop.callback(() => pipes[fd]?.deliver(bytes)),
+          onend: (fd) => ctx.loop.callback(() => pipes[fd]?.deliver(-4095)),
+          onexit: (code, signal) => ctx.loop.callback(() => { this.running = false; this.live(); this.onexit?.(code ?? 0, signal ?? null); }),
+        });
+        if (child.error) return child.error;
+        this.child = child;
+        this.pid = child.pid;
+        this.running = true;
+        this.live();
+        pipes.forEach((p, fd) => p?.attach(child, fd));
+        return 0;
+      }
+      kill(signal) { if (!this.running) return -3; this.child.kill(signal); return 0; }
+      close(cb) { this.closed = true; this.live(); if (typeof cb === "function") ctx.loop.later(cb); }
+      ref() { this.refd = true; this.live(); }
+      unref() { this.refd = false; this.live(); }
+      hasRef() { return this.refd; }
+      getAsyncId() { return (this._id ??= 9000 + Math.floor(Math.random() * 1e6)); }
+    }
+    return { Process };
+  },
+
+  spawn_sync: (ctx) => ({
+    spawn: (options) => {
+      if (!ctx.host.spawnSync) throw ctx.unsupported?.("spawnSync") ?? new Error("no spawnSync in host mode");
+      const env = {};
+      for (const p of options.envPairs ?? []) { const i = p.indexOf("="); if (i > 0) env[p.slice(0, i)] = p.slice(i + 1); }
+      const stdio = (options.stdio ?? []).map((s) => (s.type === "pipe" ? "pipe" : s.type === "ignore" ? "ignore" : "inherit"));
+      const input = options.stdio?.[0]?.input;
+      const r = ctx.host.spawnSync({ file: options.file, args: options.args ?? [], cwd: options.cwd ?? ctx.host.cwd, env, stdio, input, timeout: options.timeout, maxBuffer: options.maxBuffer, killSignal: options.killSignal });
+      const Buffer = ctx.requireBuiltin("buffer").Buffer;
+      const out = { pid: r.pid ?? 0, status: r.status ?? null, signal: r.signal ?? null, output: r.output ? r.output.map((x) => (x == null ? null : Buffer.from(x))) : null };
+      if (r.error) out.error = r.error;
+      return out;
+    },
+  }),
+});

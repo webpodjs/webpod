@@ -1,0 +1,135 @@
+// internalBinding('http_parser') on llhttp compiled to wasm: the same build undici ships inside Node
+// (deps/undici/src/lib/llhttp, MIT), so parsing is llhttp's, as in node_http_parser.cc.
+// The module comes from ctx.host.wasmModule("llhttp", compile), the Modules the page's processes share (impl-napi.js), else
+// compiled from the bundle (dist/vendor.js).
+import { impls } from "./impls.js";
+
+Object.assign(impls, {
+  http_parser: (ctx, b) => {
+    let inst = null, current = null, buf = 0, bufSize = 0;
+    const td = new TextDecoder("latin1");
+    const piece = (at, len) => new Uint8Array(inst.exports.memory.buffer, at, len);
+    const text = (at, len) => td.decode(piece(at, len));
+    const env = {
+      wasm_on_message_begin: () => current.onMessageBegin(),
+      wasm_on_url: (p, at, len) => { current.url += text(at, len); return 0; },
+      wasm_on_status: (p, at, len) => { current.statusMessage += text(at, len); return 0; },
+      wasm_on_header_field: (p, at, len) => current.onField(text(at, len)),
+      wasm_on_header_value: (p, at, len) => { current.inField = false; current.value += text(at, len); return 0; },
+      wasm_on_headers_complete: (p, status, upgrade, keepAlive) => current.onHeadersComplete(status, upgrade, keepAlive),
+      wasm_on_body: (p, at, len) => current.onBody(at, len),
+      wasm_on_message_complete: () => current.onMessageComplete(),
+    };
+    const compile = () => new WebAssembly.Module(Uint8Array.from(atob(llhttpWasmBase64), (c) => c.charCodeAt(0)));
+    const module = () => ctx.host.wasmModule?.("llhttp", compile) ?? compile();
+    const llhttp = () => (inst ??= new WebAssembly.Instance(module(), { env })).exports;
+    const ERR = { OK: 0, PAUSED: 21, PAUSED_UPGRADE: 22 };
+    const methods = b.methods ?? [];
+    // llhttp's method enum is ordered as allMethods; node reports the index into methods.
+    const allMethods = b.allMethods ?? methods;
+
+    class HTTPParser {
+      constructor() { this.ptr = 0; this._id = 0; }
+      initialize(type, resource, maxHeaderSize, lenient) {
+        const l = llhttp();
+        if (this.ptr) l.llhttp_free(this.ptr);
+        this.ptr = l.llhttp_alloc(type === HTTPParser.REQUEST ? 1 : 2);
+        this.type = type;
+        if (lenient & 1) l.llhttp_set_lenient_headers(this.ptr, 1);
+        if (lenient & 2) l.llhttp_set_lenient_chunked_length(this.ptr, 1);
+        if (lenient & 4) l.llhttp_set_lenient_keep_alive(this.ptr, 1);
+        if (lenient & 8) l.llhttp_set_lenient_transfer_encoding(this.ptr, 1);
+        this.resetMessage();
+        this.paused = false;
+      }
+      resetMessage() { this.url = ""; this.statusMessage = ""; this.fields = []; this.field = ""; this.value = ""; this.inField = false; }
+      onMessageBegin() { this.resetMessage(); const f = this[HTTPParser.kOnMessageBegin]; if (typeof f === "function") f.call(this); return 0; }
+      onField(s) {
+        if (!this.inField && this.field) { this.fields.push(this.field, this.value); this.field = ""; this.value = ""; }
+        this.inField = true;
+        this.field += s;
+        return 0;
+      }
+      onHeadersComplete(status, upgrade, keepAlive) {
+        if (this.field) { this.fields.push(this.field, this.value); this.field = ""; this.value = ""; }
+        const l = llhttp();
+        const major = l.llhttp_get_http_major(this.ptr), minor = l.llhttp_get_http_minor(this.ptr);
+        let method, url, statusCode, statusMessage;
+        if (this.type === HTTPParser.REQUEST) {
+          const name = allMethods[l.llhttp_get_method(this.ptr)];
+          method = methods.indexOf(name);
+          url = this.url;
+        } else {
+          statusCode = status;
+          statusMessage = this.statusMessage;
+        }
+        const f = this[HTTPParser.kOnHeadersComplete];
+        if (typeof f !== "function") return 0;
+        const r = f.call(this, major, minor, this.fields, method, url, statusCode, statusMessage, !!upgrade, !!keepAlive);
+        return typeof r === "number" ? r : 0;
+      }
+      onBody(at, len) {
+        const f = this[HTTPParser.kOnBody];
+        if (typeof f !== "function") return 0;
+        // A slice of the chunk being executed, as node passes (not of wasm memory).
+        const start = at - buf;
+        f.call(this, this.chunk.subarray(start, start + len));
+        return 0;
+      }
+      onMessageComplete() {
+        const f = this[HTTPParser.kOnMessageComplete];
+        if (typeof f === "function") f.call(this);
+        return 0;
+      }
+      execute(data) {
+        const l = llhttp();
+        if (data.length > bufSize) { if (buf) l.free(buf); bufSize = Math.ceil(data.length / 4096) * 4096; buf = l.malloc(bufSize); }
+        new Uint8Array(l.memory.buffer, buf, data.length).set(data);
+        this.chunk = data;
+        current = this;
+        let ret;
+        try { ret = l.llhttp_execute(this.ptr, buf, data.length); } finally { current = null; }
+        const pos = l.llhttp_get_error_pos(this.ptr);
+        if (ret === ERR.OK) return data.length;
+        if (ret === ERR.PAUSED_UPGRADE) { l.llhttp_resume_after_upgrade(this.ptr); return pos - buf; }
+        if (ret === ERR.PAUSED) return pos - buf;
+        return this.error(ret, pos ? pos - buf : 0);
+      }
+      error(ret, bytesParsed) {
+        const l = llhttp();
+        const name = this.cstr(l.llhttp_errno_name(ret));
+        const reason = this.cstr(l.llhttp_get_error_reason(this.ptr));
+        const e = new Error("Parse Error: " + reason);
+        e.bytesParsed = bytesParsed;
+        e.code = "HPE_" + name.replace(/^HPE_/, "");
+        e.reason = reason;
+        return e;
+      }
+      cstr(p) { if (!p) return ""; const m = new Uint8Array(llhttp().memory.buffer); let e = p; while (m[e]) e++; return td.decode(m.subarray(p, e)); }
+      finish() {
+        if (!this.ptr) return;
+        current = this;
+        let ret;
+        try { ret = llhttp().llhttp_finish(this.ptr); } finally { current = null; }
+        if (ret !== ERR.OK) return this.error(ret, 0);
+      }
+      pause() { llhttp().llhttp_pause(this.ptr); this.paused = true; }
+      resume() { llhttp().llhttp_resume(this.ptr); this.paused = false; }
+      // The server reads through 'data' events instead (node's consume() is an optimization).
+      consume() {}
+      unconsume() {}
+      getCurrentBuffer() { return this.chunk; }
+      remove() {}
+      close() { this.free(); }
+      free() { if (this.ptr) { llhttp().llhttp_free(this.ptr); this.ptr = 0; } }
+      getAsyncId() { return (this._id ||= ++HTTPParser.ids); }
+      asyncReset() {}
+      getProviderType() { return 0; }
+    }
+    HTTPParser.ids = 5000;
+    Object.assign(HTTPParser, { REQUEST: 1, RESPONSE: 2, kOnMessageBegin: 0, kOnHeaders: 1, kOnHeadersComplete: 2, kOnBody: 3, kOnMessageComplete: 4, kOnExecute: 5, kOnTimeout: 6,
+      kLenientNone: 0, kLenientHeaders: 1, kLenientChunkedLength: 2, kLenientKeepAlive: 4, kLenientTransferEncoding: 8, kLenientVersion: 16, kLenientDataAfterClose: 32, kLenientOptionalLFAfterCR: 64, kLenientOptionalCRLFAfterChunk: 128, kLenientOptionalCRBeforeLF: 256, kLenientSpacesAfterChunkSize: 512, kLenientAll: 1023 });
+    class ConnectionsList { all() { return []; } idle() { return []; } active() { return []; } expired() { return []; } push() {} pop() {} }
+    return { HTTPParser, ConnectionsList, methods, allMethods };
+  },
+});

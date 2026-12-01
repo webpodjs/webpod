@@ -1,0 +1,238 @@
+// A host node process: one dedicated (classic) Worker running Node's own lib on our bindings (design
+// §3). The controller (the SDK's HostExec) drives it with the messages of
+// protocol 1, README.md "Worker protocol":
+//   -> { type: "boot", protocol: 1, mounts, ctl, pids?, tree?, sources?, options? }   <- { type: "booted" } | { type: "error" }
+//   -> { type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port? }
+//   <- { type: "out", fd, data } ... { type: "exit", code, signal }  (on port when given, else here)
+//   <- spawn / spawnSync / reap / kill (child processes, always here)
+// A signal is the controller's terminate(). Not in this step: network, file events, listening ports, WASI.
+"use strict";
+// Node's bootstrap replaces these globals with its own; the realm's are needed later.
+const HostBlob = Blob, HostMessageChannel = MessageChannel, hostSetTimeout = setTimeout, hostClearTimeout = clearTimeout;
+const createObjectURL = URL.createObjectURL.bind(URL), hostImport = (u) => import(u), hostPost = self.postMessage.bind(self);
+importScripts("./host-node.js", "./node-ref.js");
+const PROTOCOL = 1;
+const td = new TextDecoder(), te = new TextEncoder();
+const copyBytes = (b) => Uint8Array.prototype.slice.call(b);
+// Promise rejections nobody handled, as the realm reports them (node's PromiseRejectCallback; src/impl-loop.js).
+let onRejection = null;
+self.addEventListener("unhandledrejection", (e) => { if (onRejection) { e.preventDefault(); onRejection(0, e.promise, e.reason); } });
+self.addEventListener("rejectionhandled", (e) => onRejection?.(1, e.promise));
+const EXEC_PATH = "/usr/local/bin/node";
+
+let booting = null;
+self.onmessage = ({ data: m }) => {
+  if (m?.type === "boot") {
+    booting = boot(m).then((start) => { hostPost({ type: "booted" }); return start; }, (e) => { hostPost({ type: "error", message: String(e?.message ?? e) }); throw e; });
+  } else if (m?.type === "start") {
+    if (!booting) return hostPost({ type: "error", message: "start before boot" });
+    booting.then((start) => start(m), () => {});
+  }
+};
+
+async function boot(m) {
+  if (m.protocol !== PROTOCOL) throw new Error("host-exec worker speaks protocol " + PROTOCOL + ", got " + m.protocol);
+  const opt = m.options ?? {};
+  // Node's lib: the controller's shared copy of node-lib.json (one fetch for the page), else our own fetch.
+  // A shared view cannot be decoded: copied first.
+  const libSources = m.sources
+    ? Promise.resolve().then(() => JSON.parse(td.decode(new Uint8Array(m.sources).slice())))
+    : fetch(new URL("./node-lib.json", self.location.href)).then((r) => {
+      if (!r.ok) throw new Error("node-lib.json: HTTP " + r.status);
+      return r.json();
+    });
+  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeWriter, PipeReader }, { route, vfsRouteFs, SIGNALS }, { roTree }] = await Promise.all(
+    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
+  );
+  const errmap = new Map(NodeRef.uv.errmap); // [-errno, [name, message]]
+  const host = {
+    argv: [EXEC_PATH], env: {}, cwd: "/", umask: 0o22, uid: 0, gid: 0, pid: 0, ppid: 0, execPath: EXEC_PATH,
+    trace: opt.debug ? (kind, what) => console.debug("[host-exec " + host.pid + "] " + kind + " " + String(what).slice(0, 300)) : () => {},
+  };
+  // Where stdio and the exit go: the owner's port (a child process) or the controller.
+  let sink = hostPost;
+  host.write = (fd, s) => {
+    // A copy of its own (a node Buffer's slice() is a view, often of the shared pool): its buffer is transferred.
+    const data = typeof s === "string" ? te.encode(s) : copyBytes(s);
+    sink({ type: "out", fd, data }, [data.buffer]);
+  };
+
+  // Deferred work on a MessageChannel (setTimeout(0) is clamped to 4 ms once nested).
+  const ch = new HostMessageChannel(), jobs = [];
+  ch.port1.onmessage = () => jobs.shift()?.();
+  host.defer = (f) => { jobs.push(f); ch.port2.postMessage(0); };
+  // After the work queued so far, and again while more keeps coming (at most batchTurns times): the fs batch of
+  // impl-fs.js gathers the calls of several callbacks that way.
+  const batchTurns = opt.batchTurns ?? 8;
+  host.deferIdle = (f) => { let n = 0; const g = () => { if (jobs.length && n++ < batchTurns) host.defer(g); else f(); }; host.defer(g); };
+  host.onRejection = (f) => { onRejection = f; };
+  host.setTimeout = (f, ms) => hostSetTimeout(f, ms);
+  host.clearTimeout = (t) => hostClearTimeout(t);
+
+  // ---- 9P mounts: one session each, a request ring and a reply ring with Atomics.wait ----
+  const clientSpin = (opt.clientSpinUs ?? 0) / 1000;
+  const drains = [];
+  const p9mount = ({ prefix, session: s }) => {
+    const tx = new RingProducer(s.memory, s.req), rx = new RingConsumer(s.memory, s.rep);
+    // post() sends without waiting: the server answers in order, so the replies of posted requests come first and
+    // go to their callbacks when call() or drain() reads them.
+    const posted = [];
+    const nextReply = (block) => {
+      let r = rx.tryPop();
+      if (r || !block) return r;
+      if (clientSpin) { const until = performance.now() + clientSpin; do { r = rx.tryPop(); if (r) return r; } while (performance.now() < until); }
+      for (;;) {
+        r = rx.tryPop();
+        if (r) return r;
+        if (rx.prepareWait()) { const [w, i, v] = rx.waitTarget(); Atomics.wait(w, i, v, 1000); }
+      }
+    };
+    const send = (msg) => {
+      while (!tx.tryPush(msg)) {
+        // The server may be waiting for room in the reply ring: take what is there.
+        const r = posted.length ? nextReply(false) : null;
+        if (r) posted.shift()?.(r); else Atomics.wait(...tx.waitTarget(), 1);
+      }
+    };
+    const drain = () => { while (posted.length) posted.shift()?.(nextReply(true)); };
+    const call = (msg) => { send(msg); drain(); return nextReply(true); };
+    const post = (msg, onReply) => { send(msg); posted.push(onReply ?? (() => {})); };
+    drains.push(drain);
+    const pipeline = opt.pipeline !== false;
+    const vfs = new P9Vfs({
+      call, prefix, errname: (e) => errmap.get(-e)?.[0], creds: () => ({ uid: host.uid, gid: host.gid, umask: host.umask }),
+      msize: opt.msize ?? 512 << 10, gen: typeof s.gen === "number" ? new Int32Array(s.memory, s.gen, 1) : null,
+      ...(pipeline ? { post, drain } : {}),
+    });
+    return { prefix, vfs };
+  };
+  const drainAll = () => { for (const d of drains) d(); };
+
+  let stdinPipe = null;
+  const now = Date.now();
+  const stdio = {
+    fstat: () => ({ dev: 1, mode: 0o10600, nlink: 1, uid: host.uid, gid: host.gid, rdev: 0, blksize: 4096, ino: 3, size: 0, blocks: 0, atimeMs: now, mtimeMs: now, ctimeMs: now, birthtimeMs: now, isDir: false }),
+    write: (fd, buf, off, len) => { host.write(fd, buf.subarray(off, off + len)); return len; },
+    // fd 0 reads the stdin pipe, blocking like a read of a pipe; no pipe is EOF.
+    read: (fd, buf, off, len) => (fd === 0 && stdinPipe ? stdinPipe.read(buf.subarray(off, off + len), false) : 0),
+    readAll: (fd) => {
+      const parts = [];
+      for (let n = 0; ;) { const b = new Uint8Array(65536); const k = fd === 0 && stdinPipe ? stdinPipe.read(b, false) : 0; if (!k) break; parts.push(b.subarray(0, k)); n += k; }
+      const out = new Uint8Array(parts.reduce((t, p) => t + p.length, 0));
+      let o = 0;
+      for (const p of parts) { out.set(p, o); o += p.length; }
+      return out;
+    },
+    close() {},
+  };
+  host.vfs = new MountVfs([...(m.mounts ?? []).map(p9mount), { prefix: "/", vfs: roTree(m.tree ?? null, { execPath: EXEC_PATH }) }], stdio);
+
+  // ---- ESM: every module of a graph becomes a blob: URL, dependencies first (design §6 serves them from a
+  // Service Worker instead; that loader replaces host.importModule / host.moduleUrl). Cycles are unsupported. ----
+  let deps = null;
+  const blobs = new Map();
+  host.moduleUrl = (u) => { deps?.push(u); return u; };
+  const blobOf = (u, source, path = []) => {
+    if (blobs.has(u)) return blobs.get(u);
+    if (path.includes(u)) throw unsupported("an ES module cycle through " + u);
+    const mine = (deps = []);
+    let text = source(u);
+    deps = null;
+    for (const d of new Set(mine)) text = text.split(JSON.stringify(d)).join(JSON.stringify(blobOf(d, source, [...path, u])));
+    const b = createObjectURL(new HostBlob([text + "\n//# sourceURL=" + u], { type: "text/javascript" }));
+    blobs.set(u, b);
+    return b;
+  };
+  host.importModule = (url, source) => hostImport(blobOf(url, source));
+
+  // ---- child processes (design §8): src/spawn-route.js picks node (another host node Worker) or the guest; the
+  // controller starts them. A child talks to its owner over a MessagePort; spawnSync blocks on ctl. ----
+  const pids = m.pids ? new Int32Array(m.pids) : null;
+  let nextChild = 0;
+  const newPid = () => (pids ? Atomics.add(pids, 0, 1) : host.pid * 100 + ++nextChild);
+  const sigName = (s) => (typeof s === "string" ? s : Object.keys(SIGNALS).find((k) => SIGNALS[k] === s) ?? "SIGTERM");
+  const absDir = (d) => { const out = []; for (const c of (d.startsWith("/") ? d : host.cwd + "/" + d).split("/")) { if (c === "..") out.pop(); else if (c && c !== ".") out.push(c); } return "/" + out.join("/"); };
+  const noWasm = { has: () => false };
+  const routeOf = (o) => { o.cwd = absDir(o.cwd ?? host.cwd); return route(o, { fs: vfsRouteFs(host.vfs), execPath: host.execPath, wasm: noWasm }); };
+  const stdinOf = (o) => {
+    if (o.stdio[0] === "inherit" && host.stdin) return host.stdin;
+    const sab = PipeWriter.create();
+    if (o.stdio[0] !== "pipe") new PipeWriter(sab).close();
+    return sab;
+  };
+  const spec = (o, r, pid) => ({ pid, ppid: host.pid, runner: r.kind, argv: r.argv, file: o.file, env: o.env, cwd: o.cwd, stdio: o.stdio });
+  host.spawn = (o, ev) => {
+    drainAll(); // what this process wrote is on the server before a child (another session) looks
+    const r = routeOf(o);
+    host.trace("spawn", r.kind + " " + r.argv.join(" ") + (r.reason ? " (" + r.reason + ")" : ""));
+    const pid = newPid(), guest = r.kind === "guest";
+    const chan = new HostMessageChannel(), sab = guest ? null : stdinOf(o), stdin = sab && o.stdio[0] === "pipe" ? new PipeWriter(sab) : null;
+    let exited = false, writes = Promise.resolve();
+    const finish = (code, signal) => {
+      if (exited) return;
+      exited = true;
+      for (const fd of [1, 2]) if (o.stdio[fd] === "pipe") ev.onend(fd);
+      ev.onexit(code, signal);
+      chan.port1.close();
+      hostPost({ type: "reap", pid });
+    };
+    chan.port1.onmessage = ({ data: x }) => {
+      if (x.type === "out") { if (o.stdio[x.fd] === "pipe") ev.ondata(x.fd, x.data); else if (o.stdio[x.fd] === "inherit") host.write(x.fd, x.data); }
+      else if (x.type === "exit") finish(x.code ?? null, x.signal ?? null);
+    };
+    hostPost({ type: "spawn", ...spec(o, r, pid), stdin: sab, port: chan.port2 }, [chan.port2]);
+    return {
+      pid,
+      write: (fd, b) => { const copy = copyBytes(b); if (guest) chan.port1.postMessage({ type: "stdin", data: copy }, [copy.buffer]); else if (stdin) writes = writes.then(() => stdin.write(copy)); },
+      end: () => { if (guest) chan.port1.postMessage({ type: "stdin-end" }); else if (stdin) writes = writes.then(() => stdin.close()); },
+      kill: (sig) => {
+        if (guest) chan.port1.postMessage({ type: "kill", signal: sigName(sig) });
+        else { hostPost({ type: "kill", pid, signal: sigName(sig) }); hostSetTimeout(() => finish(null, sigName(sig)), 0); }
+      },
+    };
+  };
+  host.spawnSync = (o) => {
+    drainAll();
+    const r = routeOf(o);
+    host.trace("spawnSync", r.kind + " " + r.argv.join(" ") + (r.reason ? " (" + r.reason + ")" : ""));
+    const pid = newPid(), ctl = new Int32Array(m.ctl, 0, 2);
+    Atomics.store(ctl, 0, 0);
+    const input = o.input ? new Uint8Array(o.input.buffer ?? o.input, o.input.byteOffset ?? 0, o.input.byteLength ?? o.input.length).slice() : null;
+    hostPost({ type: "spawnSync", ...spec(o, r, pid), stdin: o.stdio[0] === "inherit" ? host.stdin ?? null : null, input, timeout: o.timeout, maxBuffer: o.maxBuffer, killSignal: o.killSignal === undefined ? undefined : sigName(o.killSignal) });
+    while (Atomics.load(ctl, 0) === 0) Atomics.wait(ctl, 0, 0);
+    // [u32 json length][json { pid, status, signal, error, segs: [[kind, length]] }][segments]; kind 1/2 the
+    // pipes, -1/-2 output to inherit (written here, in order, now that this process runs again).
+    const dv = new DataView(m.ctl), u8 = new Uint8Array(m.ctl, 8);
+    const jl = dv.getUint32(8, true), res = JSON.parse(td.decode(u8.slice(4, 4 + jl)));
+    const output = [null, o.stdio[1] === "pipe" ? [] : null, o.stdio[2] === "pipe" ? [] : null];
+    let off = 4 + jl;
+    for (const [k, n] of res.segs) { const b = u8.slice(off, off + n); off += n; if (k > 0) output[k].push(b); else host.write(-k, b); }
+    const cat = (l) => { if (!l) return null; const b = new Uint8Array(l.reduce((t, x) => t + x.length, 0)); let p = 0; for (const x of l) { b.set(x, p); p += x.length; } return b; };
+    return { pid: res.pid, status: res.status, signal: res.signal, output: output.map(cat), error: res.error };
+  };
+
+  host.exit = (code) => {
+    drainAll(); // posted writes and clunks answered before the process is gone
+    sink({ type: "exit", code, signal: null });
+  };
+
+  const unsupported = (what) => {
+    const e = new Error("webpod: " + what + " is not supported in host mode (WEBPOD_NODE=guest runs it on regular node)");
+    e.code = "ERR_WEBPOD_HOST_UNSUPPORTED";
+    return e;
+  };
+  const booted = HostNode.bootNode({
+    sources: await libSources, processInfo: NodeRef.process, env: host.env,
+    makeBindings: (ctx) => { ctx.host = host; ctx.trace = (k, w) => host.trace(k, w); ctx.unsupported = unsupported; return HostNode.makeBindingsFactory(NodeRef, HostNode.impls)(ctx); },
+  });
+  return (s) => {
+    Object.assign(host, { argv: s.argv, env: s.env ?? {}, cwd: s.cwd ?? "/", pid: s.pid, ppid: s.ppid ?? 0, stdin: s.stdin ?? null });
+    if (s.uid !== undefined) host.uid = s.uid;
+    if (s.gid !== undefined) host.gid = s.gid;
+    if (s.umask !== undefined) host.umask = s.umask;
+    booted.ctx.process.env = host.env;
+    if (s.port) sink = (msg, transfer) => s.port.postMessage(msg, transfer);
+    stdinPipe = host.stdin ? new PipeReader(host.stdin) : null;
+    booted.start();
+  };
+}

@@ -1,0 +1,88 @@
+// Builds dist/ (README.md "Build"):
+// worker.js the host node Worker (protocol 1), with its modules: p9-vfs.js, pipe.js, spawn-route.js,
+//                         ro-tree.js and a copy of @webpodjs/abi (abi/)
+//   host-node.js          classic script: boot + bindings (self.HostNode)
+//   node-lib.json         Node's own lib (and the deps node embeds), id -> source, as node's js2c sees them
+//   node-ref.js           self.NodeRef = node-ref/bindings.json
+//   LICENSE.node, THIRD_PARTY_NOTICES.md
+// Node's lib must be the image's node: node-version.json pins the version, the image and the source tarball;
+// the build fails when images/node/source, the source tree or node-ref/bindings.json say otherwise.
+import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { join, relative } from "node:path";
+import { cacheDir, nodeSource, nodeVersion, SourceUnavailable } from "./node-source.mjs";
+
+const here = new URL("..", import.meta.url).pathname;
+const dist = join(here, "dist");
+const pin = nodeVersion();
+
+// 1. The pins agree.
+const imageFile = join(here, "../../images/node/source");
+if (existsSync(imageFile)) {
+  const image = readFileSync(imageFile, "utf8").split("\n").map((l) => l.trim()).find((l) => l && !l.startsWith("#"));
+  if (image !== pin.image) throw new Error("images/node/source is " + image + ", node-version.json pins " + pin.image + " (node v" + pin.version + "): bump them together");
+}
+const ref = JSON.parse(readFileSync(join(here, "node-ref/bindings.json"), "utf8"));
+if (ref.process.versions.node !== pin.version) throw new Error("node-ref/bindings.json is node " + ref.process.versions.node + ", node-version.json pins " + pin.version + " (npm run gen-ref on that node)");
+// Without the source (offline), the repository's build goes on without this package: a warning, no dist/. CI and
+// WEBPOD_HOST_EXEC_STRICT=1 fail instead.
+let src;
+try {
+  src = await nodeSource();
+} catch (e) {
+  if (!(e instanceof SourceUnavailable)) throw e;
+  const how = [
+    "@webpodjs/host-exec: " + e.message + ".",
+    "  Put it in place by hand: download " + pin.source.url + " (sha256 " + pin.source.sha256 + "),",
+    "  unpack it and build with NODE_SRC=/path/to/node-v" + pin.version + ", or retry online (it is cached in " + join(cacheDir(), "node-src") + ").",
+  ].join("\n");
+  if (process.env.CI || process.env.WEBPOD_HOST_EXEC_STRICT === "1") { console.error(how); process.exit(1); }
+  console.warn("warning: " + how + "\n  Skipped: dist/ not (re)built; the other packages are not affected.");
+  process.exit(0);
+}
+
+rmSync(dist, { recursive: true, force: true });
+mkdirSync(join(dist, "abi"), { recursive: true });
+
+// 2. Node's lib, as node's js2c names it: lib/fs.js -> "fs", deps/acorn/acorn/dist/acorn.js ->
+// "internal/deps/acorn/acorn/dist/acorn". The deps are node.gyp's deps_files and shareable builtins.
+const lib = {};
+const walk = (dir, f) => { for (const n of readdirSync(dir)) { const p = join(dir, n); statSync(p).isDirectory() ? walk(p, f) : f(p); } };
+walk(join(src, "lib"), (p) => { if (p.endsWith(".js")) lib[relative(join(src, "lib"), p).slice(0, -3)] = readFileSync(p, "utf8"); });
+for (const d of ["acorn/acorn/dist/acorn.js", "acorn/acorn-walk/dist/walk.js", "minimatch/index.js", "cjs-module-lexer/lexer.js", "cjs-module-lexer/dist/lexer.js", "undici/undici.js", "amaro/dist/index.js"]) {
+  lib["internal/deps/" + d.slice(0, -3)] = readFileSync(join(src, "deps", d), "utf8");
+}
+writeFileSync(join(dist, "node-lib.json"), JSON.stringify(lib));
+
+// 3. Third-party code the bindings use: pako's port of zlib (internalBinding('zlib')) and llhttp as wasm, the
+// build undici ships inside Node (internalBinding('http_parser')).
+const pako = join(createRequire(import.meta.url).resolve("pako/package.json"), "..");
+let vendor = "const pakoZlib = (() => {\nconst defs = {\n";
+for (const n of ["adler32", "crc32", "constants", "messages", "zstream", "gzheader", "inffast", "inftrees", "inflate", "trees", "deflate"]) {
+  vendor += JSON.stringify("./" + n) + ": function (module, exports, require) {\n" + readFileSync(join(pako, "lib/zlib", n + ".js"), "utf8") + "\n},\n";
+}
+vendor += "};\nconst cache = {};\nconst req = (id) => { if (!cache[id]) { const m = { exports: {} }; cache[id] = m; defs[id](m, m.exports, req); } return cache[id].exports; };\n";
+vendor += "return { inflate: req('./inflate'), deflate: req('./deflate'), ZStream: req('./zstream'), crc32: req('./crc32'), messages: req('./messages') };\n})();\n";
+vendor += "const llhttpWasmBase64 = " + JSON.stringify(readFileSync(join(src, "deps/undici/src/lib/llhttp/llhttp.wasm")).toString("base64")) + ";\n";
+// The optional wasm codecs of impl-zlib.js / impl-crypto.js are not built: they fall back to JS.
+vendor += "const zlibInflateWasm = undefined;\nconst sha512Wasm = undefined;\n";
+
+// 4. host-node.js: the binding sources in one classic script (their imports are the shared scope).
+const strip = (s) => s.replace(/^export /gm, "").replace(/^import .*$/gm, "");
+const part = (f, block) => (block ? "{\n" : "") + strip(readFileSync(join(here, "src", f), "utf8")) + (block ? "\n}" : "");
+const impls = ["buffer", "fs", "misc", "types", "url", "os", "esm", "encoding", "crypto", "net", "http", "zlib", "proc", "messaging", "signal", "fsevent"];
+writeFileSync(join(dist, "host-node.js"), "self.HostNode = (() => {\n'use strict';\n" + vendor + part("boot.js") + part("bindings.js") + part("impls.js") + part("impl-loop.js")
+  + impls.map((n) => part("impl-" + n + ".js", true)).join("\n") + "\nreturn { bootNode, makeBindingsFactory, impls, Loop };\n})();\n");
+writeFileSync(join(dist, "node-ref.js"), "self.NodeRef = " + JSON.stringify(ref) + ";\n");
+
+// 5. The Worker and its modules.
+for (const f of ["worker.js", "p9-vfs.js", "pipe.js", "pipe.d.ts", "spawn-route.js", "ro-tree.js"]) copyFileSync(join(here, "src", f), join(dist, f));
+const abi = join(here, "../abi/dist");
+if (!existsSync(join(abi, "index.js"))) throw new Error("@webpodjs/abi is not built (npm run build -w @webpodjs/abi)");
+for (const f of readdirSync(abi)) if (f.endsWith(".js")) copyFileSync(join(abi, f), join(dist, "abi", f));
+
+// 6. Licenses: Node's LICENSE as it is (lib/ and the deps above), and our notices.
+copyFileSync(join(src, "LICENSE"), join(dist, "LICENSE.node"));
+cpSync(join(here, "THIRD_PARTY_NOTICES.md"), join(dist, "THIRD_PARTY_NOTICES.md"));
+const mb = (f) => (statSync(join(dist, f)).size / 1e6).toFixed(1) + " MB";
+console.log("built dist/ for node v" + pin.version + ": node-lib.json " + Object.keys(lib).length + " modules " + mb("node-lib.json") + ", host-node.js " + mb("host-node.js"));

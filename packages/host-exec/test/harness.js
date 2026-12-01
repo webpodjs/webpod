@@ -1,0 +1,122 @@
+// The browser tests' controller: a small stand-in for the SDK's HostExec that speaks the Worker protocol
+// (README.md "Worker protocol") to dist/worker.js. Every host process has its own 9P session of one in-memory
+// server; node children are host processes too, guest children fail as "not found" (exit 127).
+import { initRing } from "../dist/abi/index.js";
+import { PipeWriter } from "../dist/pipe.js";
+
+const CAP = 1 << 20, REQ = 0, REP = 256 + CAP, GEN = 2 * (256 + CAP), CTL = 4 << 20;
+const te = new TextEncoder();
+
+export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/worker.js" } = {}) {
+  const fsw = new Worker(new URL("./p9-mem.js", import.meta.url), { type: "module" });
+  const reply = (type) => new Promise((resolve, reject) => {
+    const h = ({ data }) => { if (data.type === type || data.type === "error") { fsw.removeEventListener("message", h); data.type === "error" ? reject(new Error(data.message)) : resolve(data); } };
+    fsw.addEventListener("message", h);
+  });
+  let chain = Promise.resolve();
+  const session = () => {
+    const p = chain.then(async () => {
+      const memory = new SharedArrayBuffer(GEN + 64);
+      initRing(memory, REQ, CAP);
+      initRing(memory, REP, CAP);
+      const done = reply("attached");
+      fsw.postMessage({ type: "attach", memory, req: REQ, rep: REP, gen: GEN });
+      await done;
+      return { memory, req: REQ, rep: REP, gen: GEN };
+    });
+    chain = p.then(() => {}, () => {});
+    return p;
+  };
+  const seeded = reply("seeded");
+  fsw.postMessage({ type: "seed", files, dirs });
+  await seeded;
+
+  // node-lib.json once for the page, shared with child processes (top-level ones fetch it themselves: both
+  // ways of the boot message are used).
+  const lib = new Uint8Array(await (await fetch(new URL(workerUrl.replace(/worker\.js$/, "node-lib.json"), import.meta.url))).arrayBuffer());
+  const sources = new SharedArrayBuffer(lib.length);
+  new Uint8Array(sources).set(lib);
+  const pids = new SharedArrayBuffer(4);
+  Atomics.store(new Int32Array(pids), 0, 1000);
+  const kids = new Map();
+  const workers = new Set();
+
+  // A host process: boot, then start. sink gets its out/exit messages when it has no port.
+  const startNode = async (spec, port, sink) => {
+    const w = new Worker(new URL(workerUrl, import.meta.url));
+    workers.add(w);
+    const ctl = new SharedArrayBuffer(8 + CTL);
+    kids.set(spec.pid, w);
+    w.onmessage = ({ data: m }) => {
+      if (m.type === "out" || m.type === "exit") sink?.(m);
+      else if (m.type === "error") sink?.({ type: "out", fd: 2, data: te.encode("[worker error] " + m.message + "\n") }), sink?.({ type: "exit", code: 70, signal: null });
+      else if (m.type === "spawn") spawn(m, m.port);
+      else if (m.type === "spawnSync") spawnSync(m, ctl);
+      else if (m.type === "reap" || m.type === "kill") { kids.get(m.pid)?.terminate(); kids.delete(m.pid); }
+    };
+    w.onerror = (e) => { sink?.({ type: "out", fd: 2, data: te.encode("[worker onerror] " + (e.message ?? e) + "\n") }); sink?.({ type: "exit", code: 70, signal: null }); };
+    w.postMessage({ type: "boot", protocol: 1, mounts: [{ prefix: "/workspace", session: await session() }], ctl, pids, ...(spec.ppid !== 1 ? { sources } : {}) });
+    w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port }, port ? [port] : []);
+    return w;
+  };
+  const guest = (spec, port) => {
+    // No guest here: what sh says for a missing command.
+    const send = (m) => port.postMessage(m);
+    send({ type: "out", fd: 2, data: te.encode("sh: " + spec.file + ": not found\n") });
+    send({ type: "exit", code: 127, signal: null });
+  };
+  const spawn = (m, port) => (m.runner === "node" ? startNode(m, port, null) : guest(m, port));
+  // spawnSync: this side collects the child's output, then writes the result into the parent's ctl and wakes it.
+  const spawnSync = (m, ctl) => {
+    const ch = new MessageChannel(), segs = [], chunks = [];
+    let stdin = m.stdin;
+    if (m.runner === "node" && !stdin) {
+      stdin = PipeWriter.create(Math.max(16, m.input?.length ?? 0));
+      const pw = new PipeWriter(stdin);
+      (m.input ? pw.write(m.input) : Promise.resolve()).then(() => pw.close());
+    }
+    ch.port1.onmessage = ({ data: x }) => {
+      if (x.type === "out") {
+        const k = m.stdio[x.fd] === "pipe" ? x.fd : m.stdio[x.fd] === "inherit" ? -x.fd : 0;
+        if (k) { segs.push([k, x.data.length]); chunks.push(x.data); }
+      } else if (x.type === "exit") {
+        ch.port1.close();
+        kids.get(m.pid)?.terminate();
+        kids.delete(m.pid);
+        const json = te.encode(JSON.stringify({ pid: m.pid, status: x.code, signal: x.signal, segs }));
+        const u8 = new Uint8Array(ctl, 8), dv = new DataView(ctl);
+        dv.setUint32(8, json.length, true);
+        u8.set(json, 4);
+        let off = 4 + json.length;
+        for (const c of chunks) { u8.set(c, off); off += c.length; }
+        const flag = new Int32Array(ctl, 0, 2);
+        Atomics.store(flag, 0, 1);
+        Atomics.notify(flag, 0);
+      }
+    };
+    if (m.runner === "node") startNode({ ...m, stdin }, ch.port2, null); else guest(m, ch.port2);
+  };
+
+  const td = new TextDecoder();
+  /** Runs one top-level host process: { code, signal, stdout, stderr, ms }. */
+  const run = async ({ argv, env = {}, cwd = "/workspace", stdin = null, timeoutMs = 30000 }) => {
+    const pid = Atomics.add(new Int32Array(pids), 0, 1);
+    let sab = null;
+    if (stdin !== null) { sab = PipeWriter.create(1 << 16); const pw = new PipeWriter(sab); pw.write(te.encode(stdin)).then(() => pw.close()); }
+    const out = { 1: [], 2: [] };
+    const t0 = performance.now();
+    let w;
+    const result = await new Promise((resolve) => {
+      const timer = setTimeout(() => resolve({ code: null, signal: "timeout" }), timeoutMs);
+      startNode({ argv, env: { PATH: "/usr/local/bin:/usr/bin:/bin", HOME: "/root", ...env }, cwd, pid, ppid: 1, stdin: sab }, null, (m) => {
+        if (m.type === "out") out[m.fd]?.push(m.data);
+        else { clearTimeout(timer); resolve({ code: m.code, signal: m.signal }); }
+      }).then((x) => { w = x; });
+    });
+    w?.terminate();
+    const text = (l) => td.decode(l.reduce((a, b) => { const c = new Uint8Array(a.length + b.length); c.set(a); c.set(b, a.length); return c; }, new Uint8Array(0)));
+    return { ...result, stdout: text(out[1]), stderr: text(out[2]), ms: Math.round(performance.now() - t0) };
+  };
+  const close = () => { for (const w of workers) w.terminate(); fsw.terminate(); };
+  return { run, close };
+}

@@ -1,5 +1,5 @@
-# *.webpodsandbox.top: preview origins for webpod apps (README.md). The files come from the R2
-# bucket, per SDK version (deploy.sh).
+# *.webpodsandbox.top: preview origins for webpod apps (README.md). The files are static assets,
+# per SDK version (build.sh); the Worker only answers what they do not have.
 name = "webpodsandbox-top"
 main = "src/worker.js"
 compatibility_date = "2026-08-01"
@@ -7,9 +7,13 @@ compatibility_date = "2026-08-01"
 # README.md; Universal SSL covers *.webpodsandbox.top).
 routes = [{ pattern = "*.webpodsandbox.top/*", zone_name = "webpodsandbox.top" }]
 
+# Answered before the Worker runs (and not counted as Worker requests), with the headers in
+# _headers. A path that is not a file falls through to the Worker.
+[assets]
+directory = "dist/public"
+# The SDK asks for preview-relay.html by that name: serve it there, not redirected to an
+# extensionless URL (the default auto-trailing-slash).
+html_handling = "none"
+
 [vars]
 DOMAIN = "webpodsandbox.top"
-
-[[r2_buckets]]
-binding = "BUCKET"
-bucket_name = "webpod-sandbox"

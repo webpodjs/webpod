@@ -1,6 +1,8 @@
 // webpod.top: the mini IDE demo (examples/mini-ide) on Workers static assets, with the files
 // static assets cannot hold (over 25 MiB, or read with Range requests: the pod images) in R2.
-// Every response carries the headers of a cross-origin isolated page (SharedArrayBuffer).
+// Static assets are answered before this Worker runs, with the headers in _headers; the Worker
+// only serves what they do not have, from R2. Every response carries the headers of a
+// cross-origin isolated page (SharedArrayBuffer).
 const ISOLATION = {
   "Cross-Origin-Opener-Policy": "same-origin",
   "Cross-Origin-Embedder-Policy": "require-corp",
@@ -41,13 +43,6 @@ export function parseRange(header) {
   if (m[2] === "") return { offset };
   const end = Number(m[2]);
   return end < offset ? "bad" : { offset, length: end - offset + 1 };
-}
-
-function withHeaders(res, path, extra = {}) {
-  const h = new Headers(res.headers);
-  for (const [k, v] of Object.entries({ ...ISOLATION, ...extra })) h.set(k, v);
-  if (res.status < 300) h.set("Cache-Control", cacheControl(path));
-  return new Response(res.body, { status: res.status, statusText: res.statusText, headers: h });
 }
 
 async function fromR2(req, env, path) {
@@ -102,8 +97,6 @@ export default {
     } catch {
       return new Response("bad request\n", { status: 400, headers: { "Content-Type": "text/plain", ...ISOLATION } });
     }
-    const asset = await env.ASSETS.fetch(req);
-    if (asset.status !== 404) return withHeaders(asset, path);
     const r2 = await fromR2(req, env, path);
     if (r2) return r2;
     return new Response("not found\n", { status: 404, headers: { "Content-Type": "text/plain", "Cache-Control": "no-cache", ...ISOLATION } });

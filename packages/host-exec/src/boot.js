@@ -1,0 +1,163 @@
+// Boots Node's own lib on bindings of ours, in whatever realm this runs in (a Worker in the
+// browser, a vm context in the spike). Mirrors node.cc / node_realm.cc / node_builtins.cc.
+// The realm's Function, taken before webpod_esm wraps the global one for user code.
+const BuiltinFunction = Function;
+
+export function bootNode({ sources, functions, makeBindings, processInfo, env = {}, mainId = "internal/main/run_main_module", trace = () => {} }) {
+  const params = (id) =>
+    id === "internal/bootstrap/realm" ? ["process", "getLinkedBinding", "getInternalBinding", "primordials"]
+    : id.startsWith("internal/per_context/") ? ["exports", "primordials", "privateSymbols", "perIsolateSymbols"]
+    : id.startsWith("internal/main/") || id.startsWith("internal/bootstrap/") ? ["process", "require", "internalBinding", "primordials"]
+    : ["exports", "require", "module", "process", "internalBinding", "primordials"];
+  const compile = (id) => {
+    if (functions?.[id]) return functions[id];
+    const src = sources[id];
+    if (src === undefined) throw new Error("no builtin " + id);
+    const fn = new BuiltinFunction(...params(id), src + "\n//# sourceURL=node:" + id);
+    return jscStacks && jscStackMarks[id] ? markStackFrames(fn, id, jscStackMarks[id]) : fn;
+  };
+  const symbolTable = (prefix) => new Proxy({}, { get: (t, k) => (typeof k === "string" ? (t[k] ??= Symbol(prefix ? k : k)) : undefined) });
+  const privateSymbols = symbolTable(true);
+  const perIsolateSymbols = symbolTable(false);
+  const primordials = Object.create(null);
+  const perContextExports = Object.create(null);
+  for (const id of ["internal/per_context/primordials", "internal/per_context/domexception", "internal/per_context/messageport"]) {
+    compile(id)(perContextExports, primordials, privateSymbols, perIsolateSymbols);
+  }
+  // As node_process_object.cc CreateProcessObject: what exists before any JS runs.
+  const process = new (class process {})();
+  const { versions, arch, platform, release } = processInfo;
+  for (const [k, v] of Object.entries({ version: "v" + versions.node, versions: Object.freeze({ ...versions }), arch, platform, release: { ...release } })) {
+    Object.defineProperty(process, k, { value: v, enumerable: true, writable: false, configurable: false });
+  }
+  process.env = env;
+  // kExiting, kExitCode, kHasExitCode (node_process_object.cc)
+  const exitInfo = new Int32Array(3);
+  Object.defineProperty(process, privateSymbols.exit_info_private_symbol, { value: exitInfo });
+  const ctx = { exitInfo, functions, sources, compile, params, privateSymbols, perIsolateSymbols, primordials, perContextExports, process, trace };
+  ctx.loop = new Loop(ctx);
+  const bindings = makeBindings(ctx);
+  const getInternalBinding = (name) => {
+    const b = bindings[name];
+    if (!b) throw new Error("No such binding: " + name);
+    return typeof b === "function" ? (bindings[name] = b()) : b;
+  };
+  const getLinkedBinding = (name) => { throw new Error("No such binding: " + name); };
+  // realm.js hands its loaders over through builtins.setInternalLoaders (ctx.internalBinding, ctx.requireBuiltin).
+  compile("internal/bootstrap/realm")(process, getLinkedBinding, getInternalBinding, primordials);
+  const run = (id) => compile(id)(process, ctx.requireBuiltin, ctx.internalBinding, primordials);
+  run("internal/bootstrap/node");
+  run("internal/bootstrap/web/exposed-wildcard");
+  run("internal/bootstrap/web/exposed-window-or-worker");
+  run("internal/bootstrap/switches/is_main_thread");
+  run("internal/bootstrap/switches/does_own_process_state");
+  ctx.fatal = (err, fromPromise) => fatal(ctx, err, fromPromise);
+  // node's SelectLoadMode: -e/-p run internal/main/eval_string, else the main module.
+  const start = () => {
+    const cli = parseNodeArgv(ctx.host.argv);
+    ctx.host.argv = cli.argv;
+    ctx.host.execArgv = cli.execArgv;
+    ctx.host.cli = { ...(ctx.host.cli ?? {}), ...cli.options };
+    routeEsmLoader(ctx);
+    ctx.loop.callback(() => run(cli.main ?? mainId));
+  };
+  return { ctx, start };
+}
+
+// JSC (Safari) has no //# sourceURL in Error.stack and does proper tail calls in strict code, so
+// a stack never shows a frame of node:https (https.request ends in a tail call). agent-base (npm's
+// agents, the proxy agents) tells https from http by finding "node:https:" in new Error().stack;
+// without it, npm's https requests fail with ERR_INVALID_PROTOCOL. On JSC, the listed exports get a
+// wrapper named "node:<id>:" that calls them in non-tail position and has displayName "node:<id>:" (JSC names stack frames by
+// displayName), so the frame reads node:https:@...
+const jscStacks = !/^\s+at /m.test(new Error().stack);
+const jscStackMarks = { https: ["request", "get"] };
+function markStackFrames(fn, id, names) {
+  return function (exports, require, module, ...rest) {
+    const r = fn.call(this, exports, require, module, ...rest);
+    for (const n of names) {
+      const inner = module.exports[n];
+      const wrapped = function (...args) { const v = Reflect.apply(inner, this, args); return v; };
+      Object.defineProperties(wrapped, { name: { value: inner.name }, length: { value: inner.length }, displayName: { value: "node:" + id + ":" } });
+      module.exports[n] = wrapped;
+    }
+    return r;
+  };
+}
+
+/**
+ * Node's ESM loader (ModuleJob over module_wrap) is not ours: the realm's native ESM engine is (design §6).
+ * Every caller reaches the loader through getOrInitializeCascadedLoader(), so its import() (an ESM main
+ * entry, --import, import() from Node's own code) goes to webpod_esm instead.
+ */
+function routeEsmLoader(ctx) {
+  const esm = ctx.internalBinding("webpod_esm");
+  const L = ctx.requireBuiltin("internal/modules/esm/loader");
+  const get = L.getOrInitializeCascadedLoader;
+  L.getOrInitializeCascadedLoader = () => {
+    const loader = get();
+    if (!loader.__webpod) Object.assign(loader, { __webpod: true, import: (specifier, parentURL) => esm.importModule(specifier, parentURL) });
+    return loader;
+  };
+}
+
+/**
+ * Splits a node command line as node's option parser does for what host mode supports:
+ * node [options] [-e code | -p code | script] [args]. Unknown options before the script are kept in
+ * execArgv (the shim's preflight, design §11.1, has already sent unsupported ones to guest node).
+ */
+export function parseNodeArgv(argv) {
+  const [exec, ...rest] = argv;
+  const execArgv = [], options = {};
+  let main, i = 0;
+  for (; i < rest.length; i++) {
+    const a = rest[i];
+    if (a === "-e" || a === "--eval" || a === "-p" || a === "--print") {
+      execArgv.push(a, rest[i + 1]);
+      options["--eval"] = rest[++i] ?? "";
+      options["[has_eval_string]"] = true;
+      if (a === "-p" || a === "--print") options["--print"] = true;
+      main = "internal/main/eval_string";
+      i++;
+      break;
+    }
+    if (a === "--") { i++; break; }
+    if (!a.startsWith("-") || a === "-") break;
+    execArgv.push(a);
+  }
+  return { argv: [exec, ...rest.slice(i)], execArgv, options, main };
+}
+
+/**
+ * JSC's Error.stack is only frames ("fn@url:line:col"), without the "Name: message" line V8 starts with; node
+ * prints such an error as [stack]. The error an uncaught exception prints gets V8's shape.
+ */
+function v8StyleStack(err) {
+  const s = err?.stack;
+  if (typeof s !== "string" || /^\s+at /m.test(s) || !(err instanceof Error)) return;
+  const frames = s.split("\n").filter(Boolean).map((line) => {
+    const i = line.indexOf("@"), fn = i > 0 ? line.slice(0, i) : "", loc = line.slice(i + 1) || "<anonymous>";
+    return "    at " + (fn ? fn + " (" + loc + ")" : loc);
+  });
+  const head = String(err.name ?? "Error") + (err.code !== undefined && !String(err.name).includes("[") ? " [" + err.code + "]" : "") + (err.message ? ": " + err.message : "");
+  try { Object.defineProperty(err, "stack", { value: head + "\n" + frames.join("\n"), writable: true, configurable: true }); } catch {}
+}
+
+/** errors.triggerUncaughtException: process._fatalException, else print as node does and exit. */
+export function fatal(ctx, err, fromPromise) {
+  const process = ctx.process;
+  if (jscStacks) v8StyleStack(err);
+  ctx.trace("fatal", String(err?.stack ?? err).slice(0, 600));
+  let handled = false;
+  try { handled = process._fatalException(err, fromPromise); } catch (e) { ctx.host.write(2, String(e?.stack ?? e) + "\n"); ctx.host.exit(7); return; }
+  if (handled) return;
+  let text;
+  try {
+    const [before, after] = ctx.enhanceStack ?? [];
+    if (before) before(err);
+    text = after ? after(err) : err?.stack ?? String(err);
+  } catch { text = String(err?.stack ?? err); }
+  const source = ctx.errorSource?.(err) ?? "";
+  ctx.host.write(2, source + (typeof text === "string" ? text : String(err)) + "\n\nNode.js " + process.version + "\n");
+  ctx.loop.exit(ctx.exitInfo[2] ? ctx.exitInfo[1] : 1);
+}
