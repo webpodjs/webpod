@@ -19,6 +19,48 @@ every commit.
   partitioned by the embedding site, and WebKit gives the frame a tenth of the quota
   (`docs/deploy.md`, "Execution origin").
 
+- **Host processes** (experimental;: meadow, cinder, flint, finch, amber, teal,
+  fennel, cobalt, aspen, sparrow, otter, garnet): `Pod.boot({ hostExec: { node: true } })` runs
+  the `node`, `npm` and `npx` of `pod.spawn` and `pod.exec` in Workers of the page, on Node's own
+  library (v22.23.5, the image's node) and webpod's bindings (`@webpodjs/host-exec`): a
+  154-package `npm install` takes 4 to 8 s instead of 2 to 10 minutes. Host processes see `/workspace` live
+  through the FS Worker, connect through the net Worker (its routes, deny rules and relay), listen
+  in the guest's port space (previews, `pod.fetch` and the guest's `localhost` reach them), and
+  start node children, `fork()` children with IPC, `worker_threads` threads and unix sockets as
+  host processes too; esbuild, rollup, rolldown and lightningcss run as their wasm builds, and any
+  other program runs in the guest with its stdio, exit code and signals. A process that meets
+  something host mode cannot do runs again in the guest when nothing visible happened yet, else
+  exits with code 70 (`pod.hostExec`'s `fallback` event); `pod.hostExec` has its `status` and an
+  `enabled` switch. Release assets `webpodjs-host-exec-<version>.tgz` and
+  `webpod-npm-tree-<version>.bin` (`docs/host-exec.md`: options, differences from node, known
+  gaps, numbers).
+
+- **The `node-fast` image**: the `node` image with host mode.
+  With `hostExec`, a `node` started in the guest (a terminal, an npm script, a `#!/usr/bin/env
+  node` bin) runs on the host through the image's node shim, with its terminal, stdin, signals and
+  exit code; `$HOME` and `/tmp` are host shares that both sides see (`webpod-home` in OPFS,
+  `webpod-tmp` in memory, at most 512 MiB); fallback tables (the image's, the project's
+  `.webpod/host-exec.json`, the SDK's) send programs by name to the guest's node. Without
+  `hostExec` it behaves as `node`.
+
+- **A default execution origin for host processes**: with
+  `hostExec.node` and no `executionOrigin`, the pod runs in `Pod.defaultExecutionOrigin`,
+  `https://webpodexec.top/webpod/v<version>/sdk/exec-frame.html`, which serves this version's
+  engine, Workers, host-exec with npm's tree and the built-in images. Host processes' Workers may
+  send no request themselves (`connect-src 'none'`). `executionOrigin: false` runs them in the
+  app's page, with its privileges: only for code you trust.
+
+- **The vite plugin's `hostExec`**: serves host-exec's Worker and npm's tree in the
+  app and in the execution origin (`dist-exec/`); `bootPod` shares the whole workspace with host
+  processes and gives the FS Worker the image's host shares.
+
+- **Host mode in the agent protocol**: `HostSpawn` for the node
+  shim, `HostListen` / `HostUnlisten` to hold a host process's port in the guest,
+  `HostOutputClosed` (`docs/agent-protocol.md`, "Host mode").
+
+- **mini-ide's fast mode**: `node-fast`, `hostExec` and the execution origin by
+  default; `?mode=guest` boots the regular way.
+
 ### Changed
 
 - **A first boot from a boot snapshot starts sooner**: the engine starts (QEMU up to
