@@ -352,7 +352,9 @@ describe("host processes", () => {
     assert.ok(!existsSync(join(dir, "dist-exec")));
     const assets = join(outDir, "assets");
     const bundle = readdirSync(assets).map((f) => readFileSync(join(assets, f), "utf8")).join("");
-    assert.ok(!bundle.includes("exec-frame.html"), "no execution origin in the build");
+    // The SDK's own default (Pod.defaultExecutionOrigin, in pod.js) aside.
+    const own = bundle.replace(/webpodexec\.top\/webpod\/v[^/]+\/sdk\/exec-frame\.html/g, "");
+    assert.ok(!own.includes("exec-frame.html"), "no execution origin in the build");
   });
 });
 
