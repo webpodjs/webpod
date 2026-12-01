@@ -75,6 +75,8 @@ export interface StartMessage {
   stdin: SharedArrayBuffer | null;
   /** Owner of a child process; absent for a top-level one. */
   port?: MessagePort;
+  /** Fallback tables' patterns: node children whose script they name run in the guest (spawn-route.js listedIn). */
+  guest?: string[];
   /** A child with an IPC channel (fork): its fd (NODE_CHANNEL_FD), carried on `port` as ipc / ipc-end messages. */
   ipc?: number;
   /** The guest shim's processes: which of fds 0-2 are terminals, and its size. */

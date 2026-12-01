@@ -195,6 +195,8 @@ export class HostExecController implements HostExecSide {
   #enabled: boolean;
   #live = 0;
   #clients = 0;
+  /** The fallback tables' patterns host processes route their node children by (the image's, the learned one). */
+  #guestTable: string[] = [];
   #listenReqs = 0;
   #tree: Promise<SharedArrayBuffer | ArrayBuffer | undefined> | undefined;
   /** The guest's node shim (agents with host-exec), when host mode is on. */
@@ -227,6 +229,7 @@ export class HostExecController implements HostExecSide {
     if (reason) return off("unavailable", reason);
     const c = new HostExecController(backend, options, { node: "on", runners: ["node"] });
     if (!backend.hostSessions.shares?.length) c.#log("info", "host-exec: the image declares no host shares (webpod-home, webpod-tmp): $HOME and /tmp are read-only to host processes");
+    await c._reloadTables();
     c.#fill();
     if (backend.hostMode) {
       c.#shim = new ShimBridge(c, backend.hostMode);
@@ -322,6 +325,31 @@ export class HostExecController implements HostExecSide {
   }
 
   // --- internals shared with HostProcess ---
+
+  /**
+   * @internal Reads the fallback tables of the guest ({ "guest": [pattern] }: the image's /etc/webpod/host-exec.json and
+   * the learned $HOME/.cache/webpod/host-exec-fallback.json), which host processes apply to the node processes they
+   * start, as the shim does to the guest's (the project's table, in the workspace, they read themselves).
+   */
+  async _reloadTables(): Promise<void> {
+    const home = this.#o.env?.HOME ?? DEFAULT_ENV.HOME;
+    const files = ["/etc/webpod/host-exec.json", `${home}/.cache/webpod/host-exec-fallback.json`];
+    const all = new Set<string>();
+    for (const f of files) {
+      try {
+        const t = JSON.parse(await this.#backend.fs.readFile(f, "utf8")) as { guest?: unknown };
+        if (Array.isArray(t.guest)) for (const g of t.guest) if (typeof g === "string") all.add(g);
+      } catch {
+        // no table there
+      }
+    }
+    this.#guestTable = [...all];
+  }
+
+  /** @internal */
+  _guestTable(): string[] {
+    return this.#guestTable;
+  }
 
   /** @internal */
   _emit(e: HostExecFallback): void {
@@ -691,6 +719,9 @@ export class HostExecController implements HostExecSide {
     const end = () => {
       if (done) return;
       done = true;
+      // Its children end with it: an orphan has nobody to reap it or take its output (its owner was this Worker), and
+      // one waiting for its stdin (esbuild's service) would hold its slot for good.
+      this._killChildren(spec.pid, "SIGKILL");
       this._unregister(spec.pid);
       this.#retire(w);
       this._release();
@@ -719,6 +750,7 @@ export class HostExecController implements HostExecSide {
         gid: this.#o.gid ?? 0,
         stdin: spec.stdin ?? null,
         port,
+        guest: this.#guestTable,
         ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}),
       },
       [port],
@@ -962,7 +994,7 @@ class HostProcess implements BackendProcess {
       w.report = (m) => this.#onReport(m);
       this.#state = "running";
       const o = c._options();
-      w.w.postMessage({ type: "start", argv: this.#argv, env, cwd, pid: this.#pidValue, ppid: 1, uid: o.uid ?? 0, gid: o.gid ?? 0, stdin: this.#pipe });
+      w.w.postMessage({ type: "start", argv: this.#argv, env, cwd, pid: this.#pidValue, ppid: 1, uid: o.uid ?? 0, gid: o.gid ?? 0, stdin: this.#pipe, guest: c._guestTable() });
     } catch (e) {
       // Nothing ran on the host: the guest runs it from the start.
       if (this.#state === "starting") this.#toGuest(`host start failed: ${(e as Error).message}`);

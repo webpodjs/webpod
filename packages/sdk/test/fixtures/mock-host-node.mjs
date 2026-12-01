@@ -65,7 +65,7 @@ async function run(m) {
       }
     }
     else if (op === "exit") return exit(x[0]);
-    else if (op === "info") out(1, JSON.stringify({ pid: m.pid, ppid: m.ppid, cwd: m.cwd, uid: m.uid, env: m.env, argv: m.argv, mounts: boot.mounts.map((b) => b.prefix), gen: boot.mounts[0].session.gen, net: !!boot.net, events: !!boot.mounts[0].events, wasm: Object.keys(boot.wasmModules ?? {}), sources: !!boot.sources }) + "\n");
+    else if (op === "info") out(1, JSON.stringify({ pid: m.pid, ppid: m.ppid, cwd: m.cwd, uid: m.uid, env: m.env, argv: m.argv, mounts: boot.mounts.map((b) => b.prefix), gen: boot.mounts[0].session.gen, net: !!boot.net, events: !!boot.mounts[0].events, wasm: Object.keys(boot.wasmModules ?? {}), sources: !!boot.sources, guest: m.guest ?? null }) + "\n");
     else if (op === "cat") {
       const r = m.stdin ? new PipeReader(m.stdin) : null;
       const buf = new Uint8Array(4096);
@@ -83,6 +83,11 @@ async function run(m) {
       out(1, td.decode(new Uint8Array(boot.ctl, 12, n).slice()) + "\n");
     } else if (op === "unlisten") parentPort.postMessage({ type: "unlisten", req: x[0] });
     else if (op === "sleep") await new Promise((r) => setTimeout(r, x[0]));
+    else if (op === "spawnNoWait") {
+      // A child left running (its parent exits without waiting for it): stdin never closed.
+      const pid = Atomics.add(new Int32Array(boot.pids), 0, 1), ch = new MessageChannel();
+      parentPort.postMessage({ type: "spawn", pid, ppid: m.pid, runner: "node", file: "node", argv: x[0], env: {}, cwd: m.cwd, stdio: ["pipe", "pipe", "pipe"], stdin: createPipe(1 << 12), port: ch.port2 }, [ch.port2]);
+    }
     else if (op === "crash") return parentPort.postMessage({ type: "error", message: x[0] });
     else if (op === "spawn") {
       const c = x[0], pid = Atomics.add(pids, 0, 1), ch = new MessageChannel();

@@ -355,6 +355,32 @@ test("maxProcesses: more processes wait for one to exit", async () => {
   await pod.dispose();
 });
 
+test("the guest's fallback tables (image's, learned) go to every host process for its node children", async () => {
+  const be = backend();
+  await be.fs.mkdir("/etc/webpod", { recursive: true });
+  await be.fs.writeFile("/etc/webpod/host-exec.json", JSON.stringify({ guest: ["next", "**/node-gyp/**"] }));
+  await be.fs.mkdir("/root/.cache/webpod", { recursive: true });
+  await be.fs.writeFile("/root/.cache/webpod/host-exec-fallback.json", JSON.stringify({ guest: ["vitest", "next"] }));
+  await be.fs.mkdir("/workspace", { recursive: true });
+  const workers = hostWorkers();
+  const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "mock", createWorker: workers.create, preflight: ok, pool: 0 } });
+  assert.deepEqual(JSON.parse((await pod.exec("node", js(["info"]))).stdout).guest, ["next", "**/node-gyp/**", "vitest"]);
+  const child = { runner: "node", argv: ["node", "-e", JSON.stringify([["info"]])] };
+  const r = JSON.parse((await pod.exec("node", js(["spawn", child]))).stdout.trim());
+  assert.deepEqual(JSON.parse(r.stdout).guest, ["next", "**/node-gyp/**", "vitest"]);
+  await pod.dispose();
+});
+
+test("a child's children end with it: an orphan would hold its Worker and slot for good", async () => {
+  const { pod, workers } = await boot({ pool: 0, sources: false });
+  // top -> mid -> a grandchild that waits for stdin; mid exits once the grandchild runs, then top.
+  const mid = { runner: "node", argv: ["node", "-e", JSON.stringify([["spawnNoWait", ["node", "-e", JSON.stringify([["cat"]])]], ["sleep", 1500], ["exit", 0]])] };
+  const r = await pod.exec("node", js(["spawn", mid]));
+  assert.equal(JSON.parse(r.stdout.trim()).code, 0);
+  await until(() => workers.made.length === 3 && workers.made.every((w) => w.terminated));
+  await pod.dispose();
+});
+
 test("kill ends the process and its children, and frees its Worker and session", async () => {
   const { pod, be, workers } = await boot({ pool: 0 });
   const p = pod.spawn("node", js(["spawn", { runner: "node", argv: ["node", ...js(["hang"])] }]));
