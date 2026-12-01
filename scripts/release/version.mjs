@@ -1,9 +1,11 @@
 #!/usr/bin/env node
-// Sets one version on every published package (lockstep: the release tag vX.Y.Z is X.Y.Z) and pins
-// the packages' references to each other to it, and the SDK's VERSION constant. Usage: node
-// scripts/release/version.mjs 0.1.0
+// Sets one version on every package of a release, published or only packed (lockstep: the release
+// tag vX.Y.Z is X.Y.Z) and pins the packages' references to each other to it, and the SDK's VERSION
+// constant. Usage: node scripts/release/version.mjs 0.1.0
 import { readFileSync, writeFileSync } from "node:fs";
-import { PACKAGES } from "./packages.mjs";
+import { PACKAGES as PUBLISHED, PRIVATE_PACKAGES } from "./packages.mjs";
+
+const PACKAGES = [...PUBLISHED, ...PRIVATE_PACKAGES];
 
 const version = process.argv[2]?.replace(/^v/, "");
 if (!version || !/^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/.test(version)) {

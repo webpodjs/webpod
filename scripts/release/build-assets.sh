@@ -2,7 +2,8 @@
 # Builds a release's assets into OUT (default dist/release/<version>):
 #   webpod-engine-qemu-wasm-<version>.tar.zst   the engine dist (QEMU-Wasm, GPL-2.0; engine-manifest.json)
 #   webpod-image-<name>-<version>.tar.zst       built-in images with their boot snapshots (boot/)
-#   webpodjs-<package>-<version>.tgz             the npm packages (npm pack), FS/net Worker wasm included
+#   webpodjs-<package>-<version>.tgz             the npm packages (npm pack), FS/net Worker wasm included,
+#                                                and the private ones (packed, never published: host-exec)
 #   release.json                                 index: engine build id, images, boot snapshot bindings
 #   SHA256SUMS
 # Usage: scripts/release/build-assets.sh <version> [OUT]
@@ -40,7 +41,10 @@ if has npm; then
   node scripts/release/version.mjs "$version"
   npm install --no-audit --no-fund
   npm run build
-  for dir in $(node -e 'import("./scripts/release/packages.mjs").then((m) => console.log(m.PACKAGES.map((p) => p.dir).join(" ")))'); do
+  # host-exec's build needs Node's source (~/.cache/webpod/node-src) and skips itself offline: a release
+  # must have its dist.
+  [ -f packages/host-exec/dist/worker.js ] || { echo "packages/host-exec/dist is not built (Node's source, packages/host-exec/README.md)" >&2; exit 1; }
+  for dir in $(node -e 'import("./scripts/release/packages.mjs").then((m) => console.log([...m.PACKAGES, ...m.PRIVATE_PACKAGES].map((p) => p.dir).join(" ")))'); do
     (cd "packages/$dir" && npm pack --silent --pack-destination "$out" >/dev/null)
   done
   ls "$out"/webpodjs-*.tgz
