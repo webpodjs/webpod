@@ -14,8 +14,15 @@ No GPL component is included, and npm is not bundled (host processes read it fro
 | llhttp, the wasm build undici ships | `host-node.js` (`llhttpWasmBase64`) | MIT, in `LICENSE.node` |
 | amaro (Node's `deps/amaro`, TypeScript type stripping) | `node-lib.json` | MIT, in `LICENSE.node` |
 | V8's ValueSerializer wire format (`v8/src/objects/value-serializer.cc`: tags, layout, version 15), which `src/impl-serdes.js` follows (our JS, no V8 code) | `host-node.js` (`serdes`) | BSD-3-Clause, V8's license in `LICENSE.node` |
+| Node.js `src/node_dotenv.cc` (`Dotenv::ParseContent`, ported line for line to `parseDotenv` in `src/impls.js`; `GetDataFromArgs` and `SetEnvironment`, which `--env-file` in `src/boot.js` follows) and `src/node_process_methods.cc` (`LoadEnvFile`), of the version of node-version.json | `host-node.js` | MIT, `LICENSE.node` |
+| HdrHistogram_c (Node's `deps/histogram`), ported to JS in `src/impl-loop.js` (`HdrHistogram`: bucket layout, equivalent-value ranges, the percentile iterator) as `src/node_histogram.cc` uses it | `host-node.js` | CC0 1.0 or BSD-2-Clause, in `LICENSE.node` |
+| Node.js `lib/internal/fs/cp/cp.js`'s checks and error messages, which `fs.cpSync`'s binding in `src/impl-fs.js` follows | `host-node.js` | MIT, `LICENSE.node` |
 | pako 2.1.0, `lib/zlib/*` (a port of zlib) | `host-node.js` (`pakoZlib`) | MIT and zlib License, below |
 | zlib 1.3.1 (`inflate.c`, `inftrees.c`, `inffast.c`, `adler32.c`, `crc32.c`), compiled to wasm | `host-node.js` (`zlibInflateWasm`) | zlib License, below |
+
+The SHA-3 / SHAKE, PBKDF2, HKDF, scrypt and AES (ECB, CBC, CTR, GCM) code of `src/impl-crypto.js` is our own, written
+from the specifications (FIPS 202, RFC 8018, RFC 5869, RFC 7914, FIPS 197, NIST SP 800-38D); of node and OpenSSL 3 it
+reproduces only error codes and messages, and EVP_PBE_scrypt's memory limit, as node reports them.
 
 ## pako
 
