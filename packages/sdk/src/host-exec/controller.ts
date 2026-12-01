@@ -290,7 +290,8 @@ export class HostExecController implements PodHostExec {
       const p = this.#warm.shift()!;
       this.#fill();
       try {
-        return await p;
+        const w = await p;
+        if (!w.dead) return w; // its session failed while it waited
       } catch (e) {
         this.#log("warn", `host-exec: pooled Worker failed: ${(e as Error).message}`);
       }
@@ -352,6 +353,12 @@ export class HostExecController implements PodHostExec {
     const url = this.#o.workerUrl!;
     const w = (this.#o.createWorker ?? ((u) => new Worker(u) as unknown as HostWorkerLike))(url);
     const rec: HostWorker = { w, session, ctl: new SharedArrayBuffer(SYNC_HEADER + (this.#o.syncBufferBytes ?? 16 << 20)), dead: false };
+    // Its 9P session failed in the FS Worker: the process ends (exit 70), the Worker is retired.
+    session.onerror = (message) => {
+      this.#log("warn", `host-exec: session ${client} failed: ${message}`);
+      if (rec.report) rec.report({ type: "error", message: `its file system session failed: ${message}` });
+      else this.#retire(rec);
+    };
     this.#workers.add(rec);
     const booted = new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error("no reply to boot")), BOOT_TIMEOUT_MS);

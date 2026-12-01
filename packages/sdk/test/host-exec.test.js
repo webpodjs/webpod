@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Worker } from "node:worker_threads";
-import { Pod, WebPodError } from "../dist/index.js";
+import { DeviceWorker, Pod, WebPodError } from "../dist/index.js";
 import { routeTopLevel } from "../dist/host-exec/route.js";
 import { PipeReader, PipeWriter, createPipe } from "../dist/host-exec/pipe.js";
 import { createMemoryBackend } from "../dist/testing/index.js";
@@ -28,7 +28,9 @@ function backend({ sessions = true } = {}) {
   const opened = [];
   const closed = [];
   const spawned = [];
+  const list = [];
   return {
+    list,
     opened,
     closed,
     spawned,
@@ -43,7 +45,9 @@ function backend({ sessions = true } = {}) {
           workspace: "/workspace",
           open: async (client, identity) => {
             opened.push({ client, identity });
-            return { client, memory: new SharedArrayBuffer(64), req: 0, rep: 0, gen: 16, close: () => closed.push(client) };
+            const s = { client, memory: new SharedArrayBuffer(64), req: 0, rep: 0, gen: 16, close: () => closed.push(client) };
+            list.push(s);
+            return s;
           },
         }
       : null,
@@ -318,6 +322,38 @@ test("a Worker that cannot boot: the process runs in the guest; a crash exits 70
   assert.equal(r2.code, 70);
   assert.match(r2.stderr, /host process failed: out of memory/);
   await c.pod.dispose();
+});
+
+test("a session the FS Worker reports failed ends its process (exit 70) and nothing else", async () => {
+  const { pod, be, workers } = await boot({ pool: 1 });
+  await until(() => be.list.length === 1 && typeof be.list[0].onerror === "function");
+  // The pooled Worker's session fails while it waits: it is not handed out.
+  be.list[0].onerror("pump: EIO");
+  await until(() => workers.made[0].terminated === true);
+  const p = pod.spawn("node", js(["out", 1, "up"], ["hang"]));
+  const reader = p.stdout.getReader();
+  assert.equal(new TextDecoder().decode((await reader.read()).value), "up");
+  // The running process's session: the one whose Worker is not terminated and was not refilled after it.
+  const mine = be.list.find((s, i) => i > 0 && workers.made[i] && !workers.made[i].terminated);
+  mine.onerror("pump: EIO");
+  const [err, st] = await Promise.all([new Response(p.stderr).text(), p.exit]);
+  assert.equal(st.code, 70);
+  assert.match(err, /file system session failed: pump: EIO/);
+  assert.equal((await pod.exec("node", js(["out", 1, "still fine"]))).stdout, "still fine");
+  await pod.dispose();
+});
+
+test("DeviceWorker: an error naming a client with nothing of it waiting ends that session, not the Worker", async () => {
+  let fake;
+  const seen = [];
+  const dw = new DeviceWorker("fake", {
+    createWorker: () => (fake = { onmessage: null, onerror: null, terminate() {}, postMessage(m) { if (m.type === "ping") queueMicrotask(() => fake.onmessage({ data: { type: "pong" } })); } }),
+    onClientError: (client, message) => seen.push([client, message]),
+    onLog: () => {},
+  });
+  fake.onmessage({ data: { type: "error", client: "h3", message: "h3: pump failed" } });
+  assert.deepEqual(seen, [["h3", "h3: pump failed"]]);
+  assert.equal((await dw.request({ type: "ping" }, (m) => m.type === "pong")).type, "pong");
 });
 
 test("dispose ends host processes", async () => {

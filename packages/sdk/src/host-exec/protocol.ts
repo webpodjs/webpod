@@ -24,6 +24,8 @@ export interface HostSession extends HostSessionRef {
   readonly client: string;
   /** The FS Worker's change events for this session, for fs.watch. */
   readonly events?: MessagePort;
+  /** Set by the controller: the FS Worker reports this session failed (its process cannot go on). */
+  onerror?: ((message: string) => void) | null;
   /** Ends the session (the process is gone). Idempotent. */
   close(): void;
 }
