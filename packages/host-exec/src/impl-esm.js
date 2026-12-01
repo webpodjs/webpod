@@ -470,6 +470,13 @@ Object.assign(impls, {
         if ((n.type === "ImportDeclaration" || n.type === "ExportAllDeclaration" || n.type === "ExportNamedDeclaration") && n.source) {
           const attributes = n.attributes?.length ? Object.fromEntries(n.attributes.map((a) => [nameOf(a.key), a.value.value])) : undefined;
           edits.push([n.source.start, n.source.end, JSON.stringify(moduleUrl(canonical(resolve(n.source.value, url, attributes), attributes)))]);
+          // The attributes are Node's (the format they asked for is checked by its resolve and load): what the realm
+          // loads is our JavaScript (a JSON module's facade), which with { type: "json" } it would refuse. Removed text
+          // keeps its line breaks.
+          if (attributes) {
+            const close = src.indexOf("}", n.attributes[n.attributes.length - 1].end) + 1;
+            edits.push([n.source.end, close, src.slice(n.source.end, close).replace(/[^\n]/g, "")]);
+          }
         }
       }
       if (IMPORT_CALL.test(src)) {

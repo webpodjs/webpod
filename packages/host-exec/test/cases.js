@@ -194,6 +194,15 @@ export const cases = [
     args: ["--import", "./register.mjs", "main.ts"],
     stdout: "hello thread hooks\n",
   },
+  {
+    name: "esm-import-json-attributes",
+    files: {
+      "main.mjs": "import data from './d.json' with { type: 'json' }; import * as ns from './d.json' with { type: 'json' }; export { default as again } from './d.json' with { type: 'json' }; const dyn = await import('./d.json', { with: { type: 'json' } }); console.log(data.n, ns.default === data, dyn.default === data, data.list.join())",
+      "d.json": "{ \"n\": 7, \"list\": [1, 2] }",
+    },
+    args: ["main.mjs"],
+    stdout: "7 true true 1,2\n",
+  },
   // ---- require(esm) (Node 22.12+): a synchronous ES module graph loaded by require() ----
   {
     name: "require-esm-mjs",
