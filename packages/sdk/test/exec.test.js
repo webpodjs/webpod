@@ -177,6 +177,7 @@ test("docs/host-exec.md: the SDK example's options cross into the execution orig
             podId: "app",
             imageUrl: "../images/node-fast/root.erofs",
             manifestUrl: "../images/node-fast/root.erofs.wpim",
+            dataSize: 2 ** 31,
             workspace: { localPaths: [] },
             shares: ["webpod-home", "webpod-tmp"],
           },

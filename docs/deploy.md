@@ -282,7 +282,7 @@ const pod = await Pod.boot({
     // Paths on the execution origin: its own copies.
     manifestUrl: "/engine/engine-manifest.json",
     // The Workers as data (the arguments of fsWorker() and netWorker()): created there.
-    fs: { url: "/fs-worker/worker.js", init: { podId: "app", imageUrl: "/images/node/root.erofs", manifestUrl: "/images/node/root.erofs.wpim" } },
+    fs: { url: "/fs-worker/worker.js", init: { podId: "app", imageUrl: "/images/node/root.erofs", manifestUrl: "/images/node/root.erofs.wpim", dataSize: 2 ** 31 } },
     net: { url: "/net-worker/worker.js", options: { onLog } },
     onLog,
   },
@@ -331,7 +331,7 @@ const pod = await Pod.boot({
   // No executionOrigin: Pod.defaultExecutionOrigin. URLs are relative to its page.
   engine: {
     manifestUrl: "../engine/engine-manifest.json",
-    fs: { url: "../fs-worker/worker.js", init: { podId: "app", imageUrl: "../images/node/root.erofs", manifestUrl: "../images/node/root.erofs.wpim", workspace: { localPaths: [] } } },
+    fs: { url: "../fs-worker/worker.js", init: { podId: "app", imageUrl: "../images/node/root.erofs", manifestUrl: "../images/node/root.erofs.wpim", dataSize: 2 ** 31, workspace: { localPaths: [] } } },
     net: { url: "../net-worker/worker.js" },
   },
   hostExec: { node: true, onLog },

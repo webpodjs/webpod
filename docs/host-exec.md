@@ -108,6 +108,7 @@ const pod = await Pod.boot({
         podId: "app",
         imageUrl: "../images/node-fast/root.erofs",
         manifestUrl: "../images/node-fast/root.erofs.wpim",
+        dataSize: 2 ** 31, // bootPod's, as the boot snapshot's
         workspace: { localPaths: [] },
         shares: ["webpod-home", "webpod-tmp"],
       },
