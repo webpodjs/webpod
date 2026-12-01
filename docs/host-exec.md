@@ -303,8 +303,12 @@ row is one machine on one day: compare within a row.
 | Safari 27.2, Mac | 123.5 s | 7.8, 4.0 s | 6.3, 3.9 s | |
 | iOS 26.0 Simulator | 171.3 s | 7.0, 6.7 s | 6.3, 6.9 s | |
 | iOS 18.6 Simulator | 172.3 s | 7.1, 6.7 s | 6.5, 6.6 s | |
+| Safari 27.2, Mac (0.2.0-rc.0 gate) | 117.1 s | 4.3, 2.8 s | 2.9, 3.6 s | |
+| iOS 26.0 Simulator (0.2.0-rc.0 gate) | 162.8 s | 6.6, 5.8 s | 6.2, 6.1 s | |
+| iOS 18.6 Simulator (0.2.0-rc.0 gate) | 170.3 s | 6.8, 5.9 s | 6.2, 5.9 s | |
 
-Safari and iOS ran 0.1.3's engine and `node` image; Safari's second runs had the tarballs in the
+ Safari and iOS rows ran 0.1.3's engine and `node` image, the gate's rows 0.2.0-rc.0's engine,
+`node` and `node-fast`; Safari's second runs had the tarballs in the
 browser's HTTP cache. Host npm's `node_modules` is the same as native npm's: types, modes, links,
 the sha1 of every file and the lockfile (`packages/host-exec/test/run.mjs --npm`,
 `--ignore-scripts`).
