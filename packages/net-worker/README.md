@@ -196,6 +196,8 @@ TLS is not done in the process (design §7.1): after `tls`, the connection carri
 plaintext of TLS, which is handled as intercepted HTTPS (the browser checks the certificate). TLS that does not carry
 HTTP, TLS whose route is a relay (which needs the TLS bytes) and STARTTLS are refused, the reason starting with
 `unsupported`.
+On a connection to the pod's localhost joined to a host listener, `tls` is answered at once: both ends carry
+plaintext (a host process's TLS server takes it as TLS, M3); to the guest's localhost it is refused.
 
 ## The pod CA
 

@@ -34,6 +34,11 @@ const hostSockets = new Map();
 const pendingHostSockets = [];
 /** stack connection id -> [host socket id, local id] */
 const hostConns = new Map();
+/**
+ * Host connections to the pod's localhost: stack id -> "local" (joined to a host process's listener) or "guest" (the
+ * guest's localhost). TLS on a local one is plaintext at both ends (host mode does no TLS, its servers neither: M3).
+ */
+const loopbackConns = new Map();
 /** Ports host processes listen on: port -> { owner: host socket id, count } (a process may listen on several addresses). */
 const hostListeners = new Map();
 /** Local ids of accepted connections are this Worker's: negative, apart from the ids processes pick. */
@@ -95,7 +100,8 @@ function openHostSocket({ id, port }) {
         reply({ type: "lookup", id: m.id, address: pod.host_lookup(String(m.host)) });
         break;
       case "connect": {
-        const attach = (c) => {
+        const attach = (c, loopback) => {
+          if (loopback) loopbackConns.set(c, loopback);
           hs.conns.set(m.id, c);
           hostConns.set(c, [id, m.id]);
           reply({ type: "connected", id: m.id });
@@ -105,13 +111,13 @@ function openHostSocket({ id, port }) {
         if (m.address === "127.0.0.1" || m.address === "::1") {
           if (hostListeners.has(m.port)) {
             try {
-              attach(pod.host_connect_local(m.port));
+              attach(pod.host_connect_local(m.port), "local");
             } catch (e) {
               reply({ type: "reset", id: m.id, reason: String(e?.message ?? e) });
             }
           } else
             guestLocalhost(m.port).then(
-              (via) => (hostSockets.get(id) === hs && pod ? attach(pod.host_connect_guest(via)) : undefined),
+              (via) => (hostSockets.get(id) === hs && pod ? attach(pod.host_connect_guest(via), "guest") : undefined),
               (e) => reply({ type: "reset", id: m.id, reason: String(e?.message ?? e) }),
             );
           break;
@@ -127,7 +133,15 @@ function openHostSocket({ id, port }) {
         break;
       }
       case "tls": {
-        const error = conn === undefined ? "no such connection" : pod.host_start_tls(conn, m.servername ?? undefined);
+        const loopback = loopbackConns.get(conn);
+        const error =
+          conn === undefined
+            ? "no such connection"
+            : loopback === "local"
+              ? undefined
+              : loopback === "guest"
+                ? "unsupported: TLS to the guest's localhost needs regular node"
+                : pod.host_start_tls(conn, m.servername ?? undefined);
         reply({ type: "tls", id: m.id, ...(error ? { error } : {}) });
         break;
       }
@@ -145,6 +159,7 @@ function openHostSocket({ id, port }) {
           pod.host_abort(conn);
           hs.conns.delete(m.id);
           hostConns.delete(conn);
+          loopbackConns.delete(conn);
         }
         break;
     }
@@ -178,6 +193,7 @@ function closeHostSocket(id) {
     if (local < 0) pod?.host_end(c);
     pod?.host_abort(c);
     hostConns.delete(c);
+    loopbackConns.delete(c);
   }
   hs.port.close();
   wake?.();
@@ -208,6 +224,7 @@ function deliverHostEvents() {
       hs?.port.postMessage({ type: "reset", id: owner[1], reason: payload });
       hs?.conns.delete(owner[1]);
       hostConns.delete(c);
+      loopbackConns.delete(c);
     }
   }
 }

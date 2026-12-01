@@ -97,7 +97,8 @@ node packages/host-exec/test/run.mjs --npm [dir] # npm install --ignore-scripts 
 HTTP origin under a name only the browser maps to loopback (`hx.test`: Chromium's resolver rules, Firefox's
 localDomains, WebKit through the resolver proxy of packages/e2e), so host mode reaches it as it would a real
 host: dns.lookup (fake IPs, localhost), HTTP GET / POST, node's fetch, a 5 MB download, a deny route (HTTP 502,
-HTTPS reset), loopback refused, raw TCP refused without a relay, and HTTPS to registry.npmjs.org.
+HTTPS reset), loopback refused, raw TCP refused without a relay, HTTPS to registry.npmjs.org, and TLS servers
+(https, tls, http2's with allowHTTP1) that the page and a host client of the pod's localhost reach.
 `--npm` packs the local npm into a read-only tree, installs the fixture with native npm (empty cache) and in
 host mode (empty cache, then from the cache), and compares `test/hash-tree.cjs` of both node_modules (types,
 modes, nlink, sha1; the lockfile). `PW_IGNORE_HTTPS_ERRORS=1` behind a TLS-inspecting egress gateway.

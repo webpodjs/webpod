@@ -34,6 +34,8 @@ export const netCases = (origin) => [
   { name: "net-listen-https", args: ["-e", tlsScript(listenHttps)], stdout: "listening 3011\n", page: [{ http: { port: 3011, target: "/s" } }], pageOut: "200 true http/1.1 GET /s" },
   { name: "net-listen-http2-http1", args: ["-e", tlsScript(listenHttp2)], stdout: "listening 3012\n", page: [{ http: { port: 3012, target: "/h" } }], pageOut: "200 1.1 http/1.1 /h" },
   { name: "net-listen-tls", args: ["-e", tlsScript(listenTls)], stdout: "secure true false\n", page: [{ http: { port: 3013, target: "/" } }], pageOut: "200 tls" },
+  // ... and a host TLS client of the pod's localhost: plaintext at both ends (the net Worker lets its TLS through).
+  { name: "net-loopback-https", args: ["-e", tlsScript(loopbackHttps)], stdout: "200 true from https\n" },
   // A client that does TLS itself (the guest's: curl, a guest node) gets a failed handshake, and the server says why.
   { name: "net-listen-tls-client-hello", args: ["-e", tlsScript(tlsClientHello)], stdout: "tlsClientError ERR_WEBPOD_HOST_UNSUPPORTED\nclient closed\n", stderr: /^webpod: a TLS client \(the guest's\?\) connected to a host mode TLS server/ },
   { name: "net-listen-any-port", args: ["-e", script(listenAnyPort)], stdout: "true\n" },
@@ -128,6 +130,14 @@ function listenTls(key, cert) {
     sock.once("data", () => { sock.end("HTTP/1.1 200 OK\r\ncontent-length: 3\r\nconnection: close\r\n\r\ntls"); s.close(); });
   });
   s.listen(3013);
+}
+
+// An https server and a client of it in the pod (wait-on, a proxy, the app's own fetch of itself).
+function loopbackHttps(key, cert) {
+  const https = require("https");
+  const s = https.createServer({ key, cert }, (q, r) => r.end("from https")).listen(3014, () => {
+    https.get("https://localhost:3014/", { ca: cert }, (r) => { const ok = r.socket.authorized; let b = ""; r.on("data", (d) => (b += d)).on("end", () => { console.log(r.statusCode, ok, b); s.close(); }); });
+  });
 }
 
 function tlsClientHello(key, cert) {
