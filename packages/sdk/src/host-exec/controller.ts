@@ -455,7 +455,9 @@ export class HostExecController implements HostExecSide {
     const own = this._identity();
     const same = (i: HostIdentity) => i.uid === own.uid && i.gid === own.gid && (i.uid === 0 || (i.groups ?? []).every((g) => g === i.gid));
     if (identity && !same(identity)) return this.#boot(identity);
-    while (this.#warm.length > 0) {
+    // A few from the pool, then a new one whose failure is the caller's: when every boot fails (the FS Worker cannot
+    // open a session), taking the next pooled one and refilling would go on for ever and freeze the page.
+    for (let tries = 0; tries < 3 && this.#warm.length > 0; tries++) {
       const p = this.#warm.shift()!;
       this.#fill();
       try {

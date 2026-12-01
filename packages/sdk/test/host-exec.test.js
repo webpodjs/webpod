@@ -519,6 +519,14 @@ test("a Worker that cannot boot: the process runs in the guest; a crash exits 70
   await c.pod.dispose();
 });
 
+test("pooled Workers that never boot: a spawn tries a few, then runs in the guest (no endless refill)", async () => {
+  const { pod, workers } = await boot({ pool: 1 }, { workerData: { failBoot: true } });
+  const r = await pod.exec("node", js(["exit", 0]), { stdin: "guest ran it" });
+  assert.equal(r.stdout, "guest ran it");
+  assert.ok(workers.made.length <= 6, String(workers.made.length));
+  await pod.dispose();
+});
+
 test("node-lib.json: fetched once for the Workers; the default one may fail (each Worker fetches its own), a given one may not", async (t) => {
   const real = globalThis.fetch;
   const asked = [];
