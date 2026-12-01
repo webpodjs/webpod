@@ -109,6 +109,26 @@ export const cases = [
     ].join("\n")],
     stdout: lines("100000 100000 a.txt:f", "null 100000", "copied 100000"),
   },
+  // mkdir -p: what it returns and its errors, through a symlink too.
+  {
+    name: "fs-mkdir-recursive",
+    args: ["-e", lines(
+      "const fs = require('fs'), path = require('path');",
+      "fs.writeFileSync('file', 'x'); fs.mkdirSync('real'); fs.symlinkSync('real', 'link');",
+      "const r = (p) => p === undefined ? 'undefined' : path.relative(process.cwd(), p);",
+      "const cases = ['a/b/c', 'a/b/c', 'a/b/d/e', 'file/x', 'file', 'link/y/z', 'link', 'a/./b/../b/f'];",
+      "(async () => {",
+      "  for (const p of cases) {",
+      "    try { console.log(p, r(await fs.promises.mkdir(p, { recursive: true }))); } catch (e) { console.log(p, e.code); }",
+      "  }",
+      "  fs.mkdir('cb/1/2', { recursive: true }, (e, first) => {",
+      "    console.log('cb', e?.code ?? r(first), fs.statSync('real/y/z').isDirectory(), fs.statSync('a/b/f').isDirectory());",
+      "    console.log('sync', r(fs.mkdirSync('s/t', { recursive: true })), r(fs.mkdirSync('s/t', { recursive: true })));",
+      "  });",
+      "})();",
+    )],
+    stdout: lines("a/b/c a", "a/b/c undefined", "a/b/d/e a/b/d", "file/x ENOTDIR", "file EEXIST", "link/y/z link/y", "link undefined", "a/./b/../b/f a/b/f", "cb cb true true", "sync s undefined"),
+  },
   // O_APPEND: writes at the end whatever their position, sync, async, streams; 'a+' reads at the end after them.
   {
     name: "fs-append",
@@ -256,6 +276,20 @@ export const cases = [
 
   // ---- other modules on our bindings ----
   { name: "zlib-crypto", args: ["-e", "const z = require('zlib'), c = require('crypto'); const s = 'abc'.repeat(1000); console.log(z.gunzipSync(z.gzipSync(s)).toString() === s, c.createHash('sha256').update('abc').digest('hex'), c.randomBytes(8).length)"], stdout: "true ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad 8\n" },
+
+  // An executable substitute asked only its --version answers without fetching or running anything (esbuild's
+  // postinstall); sync and async. Host only: natively the fake binary is an exec format error.
+  {
+    name: "substitute-version", hostOnly: true,
+    files: { "node_modules/@esbuild/linux-x64/package.json": '{ "name": "@esbuild/linux-x64", "version": "0.25.12" }' },
+    args: ["-e", lines(
+      "const fs = require('fs'), cp = require('child_process'), bin = 'node_modules/@esbuild/linux-x64/bin/esbuild';",
+      "fs.mkdirSync('node_modules/@esbuild/linux-x64/bin'); fs.writeFileSync(bin, Buffer.from([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0])); fs.chmodSync(bin, 0o755);",
+      "process.stdout.write(cp.execFileSync(bin, ['--version']));",
+      "cp.execFile(bin, ['--version'], (e, out) => console.log(e?.code ?? 0, JSON.stringify(out)));",
+    )],
+    stdout: "0.25.12\n0 \"0.25.12\\n\"\n",
+  },
 
   // ---- what host mode does not support says so (host only: native node loads the addon or fails otherwise) ----
   { name: "unsupported-addon", hostOnly: true, files: { "x.node": "not an addon" }, args: ["-e", "try { require('./x.node') } catch (e) { console.log(e.code) }"], stdout: "ERR_WEBPOD_HOST_UNSUPPORTED\n" },

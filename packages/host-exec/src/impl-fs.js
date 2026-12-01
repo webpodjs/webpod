@@ -181,16 +181,10 @@ Object.assign(impls, {
       fstat: (fd, bigint, req, shouldNotThrow) => batched(req, "fstat", undefined, undefined, () => (vfs.begin ? vfs.begin("fstat", fd) : () => vfs.fstat(fd)), (st) => statFill(st, bigint, own(req, bigint))),
       statfs: (path, bigint, req) => call(req, "statfs", path, undefined, () => { const o = req === undefined ? (bigint ? b.bigintStatFsValues : b.statFsValues) : bigint ? new BigInt64Array(7) : new Float64Array(7); const v = [0x01021997, 4096, 1e6, 5e5, 5e5, 1e6, 5e5]; v.forEach((x, i) => (o[i] = bigint ? BigInt(x) : x)); return o; }),
       readdir: (path, encoding, withTypes, req) => call(req, "scandir", path, undefined, () => dirents(path, encoding, withTypes)),
-      // In a batch: the path itself in one round trip; mkdir -p goes on from its result (EEXIST of a directory:
-      // nothing made; ENOENT: libuv's order, the parents first).
+      // In a batch, in one round trip; mkdir -p falls back to libuv's order, the full path
+      // first, then the parents on ENOENT.
       mkdir: (path, mode, recursive, req) => !vfs.begin ? call(req, "mkdir", path, undefined, () => (recursive ? mkdirp(abs(path), mode) : vfs.mkdir(abs(path), mode)))
-        : batched(req, "mkdir", path, undefined, () => {
-          const p = abs(path), fin = vfs.begin("mkdir", p, mode);
-          return () => {
-            if (!recursive) return fin();
-            try { fin(); return p; } catch (e) { if (e?.code === "EEXIST" || e?.code === "ENOENT") return mkdirp(p, mode); throw e; }
-          };
-        }),
+        : batched(req, "mkdir", path, undefined, () => (recursive ? vfs.begin("mkdirp", abs(path), mode, (p) => mkdirp(p, mode)) : vfs.begin("mkdir", abs(path), mode)), (x) => (recursive ? x : undefined)),
       mkdtemp: (prefix, enc, req) => call(req, "mkdtemp", prefix, undefined, () => { for (;;) { const p = prefix + Math.random().toString(36).slice(2, 8); try { vfs.mkdir(p, 0o700); return p; } catch (e) { if (e.code !== "EEXIST") throw e; } } }),
       rmdir: (path, req) => call(req, "rmdir", path, undefined, () => vfs.rmdir(abs(path))),
       unlink: (path, req) => call(req, "unlink", path, undefined, () => vfs.unlink(abs(path))),

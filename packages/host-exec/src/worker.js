@@ -293,7 +293,7 @@ async function boot(m) {
   const writing = (flags) => (flags & 3) !== 0 || (flags & 0o1100) !== 0;
   const open = host.vfs.open, begin = host.vfs.begin;
   host.vfs.open = function (p, flags, mode) { if (writing(flags)) host.effects = true; return open.call(this, p, flags, mode); };
-  host.vfs.begin = function (op, ...a) { if ((op === "open" && writing(a[1])) || op === "mkdir") host.effects = true; return begin.call(this, op, ...a); };
+  host.vfs.begin = function (op, ...a) { if ((op === "open" && writing(a[1])) || op === "mkdir" || op === "mkdirp") host.effects = true; return begin.call(this, op, ...a); };
 
   // ---- ESM: every module of a graph becomes a blob: URL, dependencies first (design §6 serves them from a
   // Service Worker instead; that loader replaces host.importModule / host.moduleUrl). Cycles are unsupported. ----
@@ -336,6 +336,7 @@ async function boot(m) {
     drainAll(); // what this process wrote is on the server before a child (another session) looks
     const r = routeOf(o);
     host.trace("spawn", r.kind + " " + r.argv.join(" ") + (r.reason ? " (" + r.reason + ")" : ""));
+    if (r.kind === "answer") return answered(o, r, ev);
     const pid = newPid(), guest = r.kind === "guest";
     const chan = new HostMessageChannel(), sab = guest ? null : stdinOf(o), stdin = sab && o.stdio[0] === "pipe" ? new PipeWriter(sab) : null;
     let exited = false, writes = Promise.resolve();
@@ -367,11 +368,26 @@ async function boot(m) {
   };
   /** pid -> kill of this process's running children (process.kill of their pid). */
   const children = new Map();
+  // A child the route answers itself (kind "answer": its stdout, exit 0), on later turns as a child's events come.
+  const answered = (o, r, ev) => {
+    const pid = newPid(), out = te.encode(r.stdout ?? "");
+    hostSetTimeout(() => {
+      if (out.length && o.stdio[1] === "pipe") ev.ondata(1, out); else if (out.length && o.stdio[1] === "inherit") host.write(1, out);
+      for (const fd of [1, 2]) if (o.stdio[fd] === "pipe") ev.onend(fd);
+      ev.onexit(0, null);
+    }, 0);
+    return { pid, write: () => {}, end: () => {}, kill: () => {} };
+  };
   host.spawnSync = (o) => {
     host.effects = true;
     drainAll();
     const r = routeOf(o);
     host.trace("spawnSync", r.kind + " " + r.argv.join(" ") + (r.reason ? " (" + r.reason + ")" : ""));
+    if (r.kind === "answer") {
+      const out = te.encode(r.stdout ?? "");
+      if (o.stdio[1] === "inherit") host.write(1, out);
+      return { pid: newPid(), status: 0, signal: null, output: [null, o.stdio[1] === "pipe" ? out : null, o.stdio[2] === "pipe" ? new Uint8Array(0) : null], error: undefined };
+    }
     const pid = newPid(), ctl = new Int32Array(m.ctl, 0, 2);
     Atomics.store(ctl, 0, 0);
     const input = o.input ? new Uint8Array(o.input.buffer ?? o.input, o.input.byteOffset ?? 0, o.input.byteLength ?? o.input.length).slice() : null;

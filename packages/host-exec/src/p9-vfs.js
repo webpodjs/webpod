@@ -249,8 +249,8 @@ export class P9Vfs {
   /**
    * Two-phase operations for a batch of asynchronous fs calls (impl-fs.js): begin(op,...args) sends what it
    * can and returns finish(), to be called after drain(); a batch of n calls then waits once instead of n times.
-   * op: stat (path, follow), open (path, flags, mode), close (fd), fstat (fd), mkdir (path, mode). Results and errors
-   * are those of the one-phase calls.
+   * op: stat (path, follow), open (path, flags, mode), close (fd), fstat (fd), mkdir (path, mode), mkdirp (path, mode,
+   * slow: the one-phase mkdir -p, (path) => first made). Results and errors are those of the one-phase calls.
    */
   begin(op, ...a) {
     if (op === "stat") return this.statBegin(...a);
@@ -258,6 +258,7 @@ export class P9Vfs {
     if (op === "close") return this.closeBegin(...a);
     if (op === "fstat") return this.fstatBegin(...a);
     if (op === "mkdir") return this.mkdirBegin(...a);
+    if (op === "mkdirp") return this.mkdirpBegin(...a);
     return () => this[op](...a);
   }
   statBegin(path, follow) {
@@ -575,6 +576,51 @@ export class P9Vfs {
    * directory for the cache. A walk to the parent that does not get there (a missing name, a symlink on the way)
    * makes the Tmkdir fail without effect: the component-by-component path then runs, with its errors.
    */
+  /**
+   * mkdir -p in one round trip: from the deepest cached
+   * directory, a Tmkdir and a Twalk to it for each name after it, sent together (an EEXIST is fine, the walk goes on);
+   * the walked directories are cached. Returns the first directory made (or undefined), as node's mkdir({ recursive }).
+   * A walk that does not reach a directory (a symlink, a file, an error) stops the chain there without effect: slow(path),
+   * the component-by-component mkdir -p, does the rest with its errors.
+   */
+  mkdirpBegin(path, mode = 0o777, slow) {
+    if (!this.post || !this.gen) return () => slow(path);
+    const names = this.namesOf(path);
+    if (!names.length) return () => undefined;
+    this.fresh();
+    let from = this.root, base = 0;
+    for (let k = names.length; k > 0; k--) { const d = this.dirs.get(names.slice(0, k).join("/")); if (d) { from = d.fid; base = k; break; } }
+    if (base === names.length) { this.cstats.dirHits++; return () => undefined; }
+    const rest = names.slice(base);
+    if (rest.length > MAX_WALK) return () => slow(path);
+    const { gid, umask } = this.creds(), g = this.seenGen, levels = [];
+    let dfid = from;
+    for (let i = 0; i < rest.length; i++) {
+      const key = names.slice(0, base + i + 1).join("/"), fid = this.fid(), lv = { key, fid, made: null, walk: null };
+      this.touched(this.prefix + "/" + key);
+      this.post(new Enc(T.MKDIR).u32(dfid).str(rest[i]).u32(mode & ~umask & 0o7777).u32(gid).done(), (r) => { lv.made = r; });
+      this.post(new Enc(T.WALK).u32(dfid).u32(fid).u16(1).str(rest[i]).done(), (r) => { lv.walk = r; });
+      levels.push(lv);
+      dfid = fid;
+    }
+    return () => {
+      const fresh = this.seenGen === g && Atomics.load(this.gen, 0) === g;
+      let first, stop = -1;
+      levels.forEach((lv, i) => {
+        if (stop >= 0) { this.freeFids.push(lv.fid); return; } // its walk started from a fid that was not made
+        const walked = !this.lerror(lv.walk) && new Dec(lv.walk).u16() === 1;
+        if (!walked) { this.freeFids.push(lv.fid); stop = i; return; }
+        const d = new Dec(lv.walk); d.u16(); const qid = d.qid();
+        if (!(qid.type & QTDIR)) { this.clunk(lv.fid); stop = i; return; }
+        if (!this.lerror(lv.made)) first ??= this.prefix + "/" + lv.key;
+        if (fresh && !this.dirs.has(lv.key)) this.cacheDir(lv.key, lv.fid, qid); else this.clunk(lv.fid);
+      });
+      if (stop < 0) { this.cstats.pipelined = (this.cstats.pipelined ?? 0) + 1; return first; }
+      this.cstats.pipeFallback = (this.cstats.pipeFallback ?? 0) + 1;
+      const rest2 = slow(path);
+      return first ?? rest2;
+    };
+  }
   mkdirBegin(path, mode = 0o777) {
     if (!this.post || !this.gen) return () => this.mkdir(path, mode);
     const names = this.namesOf(path);
@@ -682,6 +728,7 @@ export class MountVfs {
       return two(a[0], (v, p) => { const fin = v.begin ? v.begin("open", p, a[1], a[2]) : () => v.open(p, a[1], a[2]); return () => reg(v, fin()); }, (p) => this.open(p, a[1], a[2]));
     }
     if (op === "mkdir") return two(a[0], (v, p) => (v.begin ? v.begin("mkdir", p, a[1]) : () => v.mkdir(p, a[1])), (p) => this.mkdir(p, a[1]));
+    if (op === "mkdirp") return two(a[0], (v, p) => (v.begin ? v.begin("mkdirp", p, a[1], a[2]) : () => a[2](p)), (p) => a[2](p));
     if (op === "close" || op === "fstat") {
       const f = this.fd(a[0]);
       if (op === "close") this.fds.delete(a[0]);
