@@ -181,6 +181,29 @@ export const cases = [
     args: ["--import", "./register.mjs", "main.ts"],
     stdout: "hello thread hooks\n",
   },
+  // ---- ES module cycles: blob: URLs cannot express one, so such a graph is linked and run by the synchronous loader ----
+  {
+    name: "esm-cycle",
+    files: {
+      "main.mjs": "import { a } from './a.mjs'; console.log('main', a)",
+      "a.mjs": "console.log('a start'); import { b, useA } from './b.mjs'; export function hoisted() { return 'h'; } export let a = 'a1'; console.log('a', b, useA()); a = 'a2'; console.log('a', useA());",
+      "b.mjs": "import { hoisted, a } from './a.mjs'; import { join } from 'node:path'; import cjs from './c.cjs'; console.log('b', hoisted(), join('x', 'y'), cjs.n, import.meta.url.endsWith('/b.mjs')); let tdz; try { a; } catch (e) { tdz = e.constructor.name; } console.log('tdz', tdz); export const b = 'b'; export const useA = () => a; export default 'bd';",
+      "c.cjs": "module.exports = { n: 7 };",
+    },
+    args: ["main.mjs"],
+    stdout: "b h x/y 7 true\ntdz ReferenceError\na start\na b a1\na a2\nmain a2\n",
+  },
+  {
+    name: "esm-cycle-dynamic",
+    files: {
+      "main.cjs": "import('./x.mjs').then(async (x) => { const p = await import('./p.mjs'); const q = await import('./q.mjs'); console.log(p.ping(3), p.fromPong, q.pong(0), p.x === x.x, (await import('./p.mjs')) === p, Object.keys(p).join()) })",
+      "x.mjs": "console.log('x evaluated'); export const x = {};",
+      "p.mjs": "import { pong } from './q.mjs'; export { x } from './x.mjs'; export function ping(n) { return n ? pong(n - 1) : 'ping'; } export const fromPong = pong(2);",
+      "q.mjs": "import { ping } from './p.mjs'; export function pong(n) { return n ? ping(n - 1) : 'pong'; }",
+    },
+    args: ["main.cjs"],
+    stdout: "x evaluated\npong pong pong true true fromPong,ping,x\n",
+  },
   // ---- require(esm) (Node 22.12+): a synchronous ES module graph loaded by require() ----
   {
     name: "require-esm-mjs",

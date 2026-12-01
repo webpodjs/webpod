@@ -458,6 +458,26 @@ Object.assign(impls, {
       return { wrap: m, namespace: namespaceOf(m) };
     };
 
+    // import() of a graph with a cycle among its ES modules (the realm's engine cannot load it, worker.js blobOf):
+    // the whole graph is linked and evaluated here, as require() does, in the same order, and its modules are then
+    // those of this process (a later import gets them as webpod-required:). With a top-level await anywhere in it,
+    // which this loader cannot run, the cycle stays unsupported (cause: the guest runs it).
+    const importCycle = (url, cause) => {
+      ctx.trace?.("esm-cycle", url);
+      const created = [];
+      let m;
+      try {
+        m = link(url, created);
+        if ([...graph(m)].some((x) => x.tla && x.status !== MW().kEvaluated)) throw cause;
+        for (const x of created) if (x.kind === "esm") instantiate(x);
+      } catch (e) {
+        for (const x of created) sync.delete(x.url);
+        throw e;
+      }
+      evaluate(m);
+      return namespaceOf(m);
+    };
+
     const parseModule = (src) => acorn().parse(src, { ecmaVersion: "latest", sourceType: "module", allowHashBang: true, allowAwaitOutsideFunction: true });
     // A native module's AST, parsed for its wrapper and kept for its body.
     const asts = new Map();
@@ -526,7 +546,13 @@ Object.assign(impls, {
         const url = canonical(resolve(String(specifier), toParentURL(parent), attributes), attributes);
         // The namespace require() returns too: that of a module it loaded, or the body's of a native one.
         if (url.startsWith("webpod-required:")) return g.__wp_required(url.slice(16));
-        const ns = await ctx.host.importModule(moduleUrl(url), source);
+        let ns;
+        try {
+          ns = await ctx.host.importModule(moduleUrl(url), source);
+        } catch (e) {
+          if (!e?.esmCycle) throw e;
+          return importCycle(url.slice(11), e);
+        }
         return (url.startsWith("webpod-esm:") && native.get(url.slice(11))) || ns;
       } finally { ctx.loop.unref(); }
     };
