@@ -1,7 +1,7 @@
 // A host node process: one dedicated (classic) Worker running Node's own lib on our bindings (design
 // §3). The controller (the SDK's HostExec) drives it with the messages of
 // protocol 1, README.md "Worker protocol":
-//   -> { type: "boot", protocol: 1, mounts, ctl, pids?, tree?, options? }   <- { type: "booted" } | { type: "error" }
+//   -> { type: "boot", protocol: 1, mounts, ctl, pids?, tree?, sources?, options? }   <- { type: "booted" } | { type: "error" }
 //   -> { type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port? }
 //   <- { type: "out", fd, data } ... { type: "exit", code, signal }  (on port when given, else here)
 //   <- spawn / spawnSync / reap / kill (child processes, always here)
@@ -11,10 +11,6 @@
 const HostBlob = Blob, HostMessageChannel = MessageChannel, hostSetTimeout = setTimeout, hostClearTimeout = clearTimeout;
 const createObjectURL = URL.createObjectURL.bind(URL), hostImport = (u) => import(u), hostPost = self.postMessage.bind(self);
 importScripts("./host-node.js", "./node-ref.js");
-const libSources = fetch(new URL("./node-lib.json", self.location.href)).then((r) => {
-  if (!r.ok) throw new Error("node-lib.json: HTTP " + r.status);
-  return r.json();
-});
 const PROTOCOL = 1;
 const td = new TextDecoder(), te = new TextEncoder();
 const copyBytes = (b) => Uint8Array.prototype.slice.call(b);
@@ -37,6 +33,14 @@ self.onmessage = ({ data: m }) => {
 async function boot(m) {
   if (m.protocol !== PROTOCOL) throw new Error("host-exec worker speaks protocol " + PROTOCOL + ", got " + m.protocol);
   const opt = m.options ?? {};
+  // Node's lib: the controller's shared copy of node-lib.json (one fetch for the page), else our own fetch.
+  // A shared view cannot be decoded: copied first.
+  const libSources = m.sources
+    ? Promise.resolve().then(() => JSON.parse(td.decode(new Uint8Array(m.sources).slice())))
+    : fetch(new URL("./node-lib.json", self.location.href)).then((r) => {
+      if (!r.ok) throw new Error("node-lib.json: HTTP " + r.status);
+      return r.json();
+    });
   const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeWriter, PipeReader }, { route, vfsRouteFs, SIGNALS }, { roTree }] = await Promise.all(
     ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );

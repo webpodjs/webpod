@@ -73,7 +73,7 @@ A classic Worker: `new Worker(".../dist/worker.js")`. It loads `host-node.js`, `
 
 Controller -> Worker:
 
-- `{ type: "boot", protocol: 1, mounts, ctl, pids?, tree?, options? }`, answered by `{ type: "booted" }` or
+- `{ type: "boot", protocol: 1, mounts, ctl, pids?, tree?, sources?, options? }`, answered by `{ type: "booted" }` or
   `{ type: "error", message }`. A pre-warmed Worker is one that has booted and waits for `start`.
   - `mounts`: `[{ prefix: "/workspace", session: { memory, req, rep, gen? } }]`, one 9P session each: the
     request ring at byte `req` and the reply ring at byte `rep` of `memory` (`@webpodjs/abi` rings), and
@@ -83,6 +83,8 @@ Controller -> Worker:
   - `pids`: a SharedArrayBuffer whose Int32 [0] is the next pid; children take theirs with `Atomics.add`.
   - `tree`: the read-only tree at `/` (format in `src/ro-tree.js`); without it `/` has only
     `/usr/local/bin/node`.
+  - `sources`: a SharedArrayBuffer holding `node-lib.json`'s bytes (UTF-8), fetched once by the controller and
+    shared by every Worker; without it the Worker fetches `node-lib.json` itself.
   - `options`: `msize`, `pipeline` (default true), `clientSpinUs`, `batchTurns`, `debug`.
 - `{ type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port? }`: `argv[0]` is node's path;
   `stdin` a pipe (`src/pipe.js`) or null (EOF). With `port` (a child process) stdio and the exit go to the

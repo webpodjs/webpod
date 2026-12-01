@@ -31,6 +31,11 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
   fsw.postMessage({ type: "seed", files, dirs });
   await seeded;
 
+  // node-lib.json once for the page, shared with child processes (top-level ones fetch it themselves: both
+  // ways of the boot message are used).
+  const lib = new Uint8Array(await (await fetch(new URL(workerUrl.replace(/worker\.js$/, "node-lib.json"), import.meta.url))).arrayBuffer());
+  const sources = new SharedArrayBuffer(lib.length);
+  new Uint8Array(sources).set(lib);
   const pids = new SharedArrayBuffer(4);
   Atomics.store(new Int32Array(pids), 0, 1000);
   const kids = new Map();
@@ -50,7 +55,7 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
       else if (m.type === "reap" || m.type === "kill") { kids.get(m.pid)?.terminate(); kids.delete(m.pid); }
     };
     w.onerror = (e) => { sink?.({ type: "out", fd: 2, data: te.encode("[worker onerror] " + (e.message ?? e) + "\n") }); sink?.({ type: "exit", code: 70, signal: null }); };
-    w.postMessage({ type: "boot", protocol: 1, mounts: [{ prefix: "/workspace", session: await session() }], ctl, pids });
+    w.postMessage({ type: "boot", protocol: 1, mounts: [{ prefix: "/workspace", session: await session() }], ctl, pids, ...(spec.ppid !== 1 ? { sources } : {}) });
     w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port }, port ? [port] : []);
     return w;
   };
