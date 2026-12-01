@@ -218,6 +218,8 @@ test('execution origin: host processes run there, apart from the app', async ({ 
         esm: await node(['probe.mjs'], { cwd: '/workspace' }),
         // node:sqlite's sqlite3.wasm, which the Worker cannot fetch: the controller gives it (an asset).
         sqlite: await node(['-e', "const { DatabaseSync } = require('node:sqlite'); console.log(new DatabaseSync(':memory:').prepare('SELECT sqlite_version() AS v').get().v)"]),
+        // zlib's brotli and zstd: their wasm too (assets).
+        codecs: await node(['-e', "const z = require('zlib'); console.log(z.brotliDecompressSync(z.brotliCompressSync('br')).toString(), z.zstdDecompressSync(z.zstdCompressSync('zstd')).toString())"]),
         // pod.hostExec over the control channel: fallback events, enabled. (The guest may have no
         // node: only where each runs is looked at.)
         routed: {} as Record<string, unknown>,
@@ -242,10 +244,11 @@ test('execution origin: host processes run there, apart from the app', async ({ 
     console.log(browserName, exec ? 'execution origin' : 'page', JSON.stringify(r));
     expect(r.executionOrigin).toEqual(exec ? expect.stringContaining('/sdk/exec-frame.html') : null);
     expect(r.status).toEqual({ node: 'on', runners: ['node'] });
-    for (const x of [r.version, r.probe, r.esm, r.sqlite]) expect(x, x.stderr).toMatchObject({ runner: 'host', code: 0 });
+    for (const x of [r.version, r.probe, r.esm, r.sqlite, r.codecs]) expect(x, x.stderr).toMatchObject({ runner: 'host', code: 0 });
     expect(r.version.stdout).toMatch(/^v22\./);
     expect(r.esm.stdout).toBe('esm/ok\n');
     expect(r.sqlite.stdout).toBe('3.54.1\n');
+    expect(r.codecs.stdout).toBe('br zstd\n');
     expect(r.routed).toEqual({ inspect: 'guest', disabled: 'guest', enabled: 'host', events: [{ pid: null, argv: ['node', '--inspect', '-e', '0'], reason: 'node option --inspect', rerun: false }] });
     const p = JSON.parse(r.probe.stdout);
     if (exec) {
