@@ -54,7 +54,9 @@ Object.assign(impls, {
     const IMPORT_CALL = /\bimport\s*\(/;
     const ESM_HINTS = [/Cannot use import statement outside a module/, /Unexpected token 'export'/, /Cannot use 'import\.meta' outside a module/, /await is only valid in async functions/];
     // A hashbang is only valid at the very start of a script, not in a Function body: keep it as a comment.
-    const compile = (params, code, filename) => new Function(...params, (code.startsWith("#!") ? "//" + code.slice(2) : code) + "\n//# sourceURL=" + filename);
+    // The realm's own Function (webpod_esm wraps the global one for code made at run time).
+    const RealmFunction = Function.prototype.constructor;
+    const compile = (params, code, filename) => new RealmFunction(...params, (code.startsWith("#!") ? "//" + code.slice(2) : code) + "\n//# sourceURL=" + filename);
     return {
       compileFunctionForCJSLoader: (content, filename, isSeaMain, shouldDetect) => {
         try {
@@ -70,14 +72,18 @@ Object.assign(impls, {
         const fn = compile(params ?? [], code, filename);
         return { function: fn, sourceMapURL: undefined, cachedDataRejected: false };
       },
-      containsModuleSyntax: (code) => { try { new Function(code); return false; } catch (e) { return ESM_HINTS.some((r) => r.test(e.message)); } },
+      containsModuleSyntax: (code) => { try { new RealmFunction(code); return false; } catch (e) { return ESM_HINTS.some((r) => r.test(e.message)); } },
       ContextifyScript: class ContextifyScript {
         // Compiled as node does at construction (syntax errors throw here), run by indirect eval
         // (global scope, script semantics). node's vm.Script overrides runInThisContext and calls
         // this method with a null context.
         constructor(code, filename, lineOffset, columnOffset, cachedData, produceCachedData, parsingContext, hostDefinedOptionId) {
+          new RealmFunction(code);
+          // import() in it (node -e, vm with the main context's loader) goes to Node's loader, relative to the file
+          // when the script has one, else to the cwd, as in node.
+          const parent = typeof filename === "string" && filename.startsWith("/") ? JSON.stringify(filename) : undefined;
+          if (IMPORT_CALL.test(code)) code = ctx.internalBinding("webpod_esm").rewriteScript(code, parent);
           this.code = code + "\n//# sourceURL=" + filename;
-          new Function(code);
           // The key node's ESM loader registers dynamic import() callbacks under (esm/utils registerModule).
           if (hostDefinedOptionId !== undefined) this[ctx.privateSymbols.host_defined_option_symbol] = hostDefinedOptionId;
         }

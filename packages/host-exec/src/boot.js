@@ -1,5 +1,8 @@
 // Boots Node's own lib on bindings of ours, in whatever realm this runs in (a Worker in the
 // browser, a vm context in the spike). Mirrors node.cc / node_realm.cc / node_builtins.cc.
+// The realm's Function, taken before webpod_esm wraps the global one for user code.
+const BuiltinFunction = Function;
+
 export function bootNode({ sources, functions, makeBindings, processInfo, env = {}, mainId = "internal/main/run_main_module", trace = () => {} }) {
   const params = (id) =>
     id === "internal/bootstrap/realm" ? ["process", "getLinkedBinding", "getInternalBinding", "primordials"]
@@ -10,7 +13,7 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
     if (functions?.[id]) return functions[id];
     const src = sources[id];
     if (src === undefined) throw new Error("no builtin " + id);
-    const fn = new Function(...params(id), src + "\n//# sourceURL=node:" + id);
+    const fn = new BuiltinFunction(...params(id), src + "\n//# sourceURL=node:" + id);
     return jscStacks && jscStackMarks[id] ? markStackFrames(fn, id, jscStackMarks[id]) : fn;
   };
   const symbolTable = (prefix) => new Proxy({}, { get: (t, k) => (typeof k === "string" ? (t[k] ??= Symbol(prefix ? k : k)) : undefined) });

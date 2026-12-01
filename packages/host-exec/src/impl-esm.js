@@ -126,17 +126,35 @@ Object.assign(impls, {
       } finally { ctx.loop.unref(); }
     };
 
-    // CommonJS: import() -> __wp_import(..., __filename). Only sources that seem to contain one are parsed.
-    const rewriteCJS = (src) => {
+    // Scripts: import(x) -> __wp_import(x, <parent>), so it follows Node's rules instead of resolving against the
+    // Worker's URL. Only sources that seem to contain one are parsed; one that does not parse is left as it is.
+    // parent: a JS expression (CommonJS: __filename), or none (the cwd, as for node's eval and Function code).
+    const rewriteScript = (src, parent) => {
       if (!IMPORT_CALL.test(src)) return src;
       let ast;
-      try { ast = acorn().parse(src, { ecmaVersion: "latest", sourceType: "script", allowHashBang: true, allowReturnOutsideFunction: true }); } catch { return src; }
+      try { ast = acorn().parse(src, { ecmaVersion: "latest", sourceType: "script", allowHashBang: true, allowReturnOutsideFunction: true, allowAwaitOutsideFunction: true }); } catch { return src; }
       const edits = [];
-      walk().simple(ast, { ImportExpression: (n) => { edits.push([n.start, n.source.start, "__wp_import("], [n.source.end, n.source.end, ", __filename"]); } });
+      walk().simple(ast, { ImportExpression: (n) => { edits.push([n.start, n.source.start, "__wp_import("]); if (parent) edits.push([n.source.end, n.source.end, ", " + parent]); } });
       edits.sort((a, b) => b[0] - a[0] || b[1] - a[1]);
       for (const [s, e, t] of edits) src = src.slice(0, s) + t + src.slice(e);
       return src;
     };
-    return { source, resolve, rewriteCJS, importModule: g.__wp_import };
+    const rewriteCJS = (src) => rewriteScript(src, "__filename");
+
+    // Code made at run time by the Function constructor (prettier's bin: new Function("m", "return import(m)")) has
+    // the realm's import(), which would resolve against the Worker's URL: its body is rewritten too. The global
+    // Function and Function.prototype.constructor become a wrapper; functions are still made by the realm's.
+    const NativeFunction = Function.prototype.constructor;
+    const HookedFunction = function Function(...args) {
+      if (args.length) {
+        const body = String(args[args.length - 1]);
+        if (IMPORT_CALL.test(body)) args[args.length - 1] = rewriteScript(body);
+      }
+      return Reflect.construct(NativeFunction, args, new.target ?? NativeFunction);
+    };
+    Object.defineProperty(HookedFunction, "prototype", { value: NativeFunction.prototype });
+    Object.defineProperty(g, "Function", { value: HookedFunction, writable: true, configurable: true, enumerable: false });
+    Object.defineProperty(NativeFunction.prototype, "constructor", { value: HookedFunction, writable: true, configurable: true, enumerable: false });
+    return { source, resolve, rewriteCJS, rewriteScript, importModule: g.__wp_import };
   },
 });
