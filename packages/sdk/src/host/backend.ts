@@ -31,12 +31,14 @@ export interface EngineOptions {
   /**
    * The FS Worker: `await fsWorker(url, spec)` (disks and shared workspace), or a function making
    * one — needed for `snapshot` so a failed restore can fall back to a cold boot with a fresh Worker.
+   * Given a function, the engine starts while the FS Worker opens its volumes (in Safari about a
+   * second on a page's first boot, docs/deploy.md "Storage").
    */
   fs?: FsWorkerAttachment | (() => Promise<FsWorkerAttachment>);
   /**
    * A published boot snapshot (`<image>/boot/`, made by `webpod-build snapshot`): the pod's first
-   * boot (the FS Worker reports a data disk never written) imports it and resumes from it instead
-   * of booting cold. Memory, vCPUs and the kernel command line left to their defaults come from its
+   * boot (the FS Worker reports a data disk never written) imports it while the engine starts and
+   * resumes from it instead of booting cold. Memory, vCPUs and the kernel command line left to their defaults come from its
    * boot.json on every boot of the pod, so the machine matches it; the data disk must be at least
    * as large as the snapshot's and the devices (workspace share, NIC) the same. Needs `fs` as a
    * factory; anything that fails boots cold.
@@ -281,6 +283,9 @@ export async function createEngineBackend(config: PodConfig, engineOptions: Engi
   // The persistent volume name keys the pod CA too, so its fingerprint survives reboots.
   if (options.network || config.persist) options.net?.configure?.(options.network ?? {}, config.persist);
   const bootUrl = options.bootSnapshot && !options.snapshot ? (options.bootSnapshot.endsWith("/") ? options.bootSnapshot : `${options.bootSnapshot}/`) : undefined;
+  // The FS Worker opens its volumes while boot.json loads; the engine waits for it (its machine).
+  const opening = bootUrl && typeof options.fs === "function" ? options.fs() : undefined;
+  opening?.catch(() => {}); // reported by openFs
   const published = bootUrl ? await loadPublishedBoot(bootUrl, options.onLog) : undefined;
   if (published) {
     // Every boot of the pod: the machine stays the snapshot's, which its binding requires.
@@ -296,16 +301,16 @@ export async function createEngineBackend(config: PodConfig, engineOptions: Engi
     return p;
   };
   // The engine starts while the FS Worker opens (or restores) its volumes.
-  const openFs = async (prepared: Promise<PreparedEngine> | undefined) => {
+  const openFs = async (prepared: Promise<PreparedEngine> | undefined, opened?: Promise<FsWorkerAttachment>) => {
     try {
-      return typeof options.fs === "function" ? await options.fs() : options.fs;
+      return typeof options.fs === "function" ? await (opened ?? options.fs()) : options.fs;
     } catch (e) {
       void prepared?.then((p) => p.terminate(), () => {});
       throw e;
     }
   };
   const prepared = options.prepared ? Promise.resolve(options.prepared) : prepare();
-  const fs = await openFs(prepared);
+  const fs = await openFs(prepared, opening);
   if (published?.hostShares && fs?.dataFresh) {
     // The snapshot's device layout has to be the pod's (snapshot.md §2): say why it will not resume.
     const served = fs.hostShares.map((h) => h.id);
@@ -318,17 +323,23 @@ export async function createEngineBackend(config: PodConfig, engineOptions: Engi
     if (typeof options.fs !== "function") {
       options.onLog?.("warn", "boot snapshot needs engine.fs as a factory (to cold boot if it fails); booting cold");
     } else {
-      try {
-        const imported = await fs.worker.request({ type: "fetch-boot-snapshot", url: bootUrl, name: BOOT_SNAPSHOT }, (m) => m.type === "boot-snapshot");
-        options.onLog?.("info", `boot snapshot ${bootUrl}: ${Math.round(Number(imported.fetchedBytes ?? 0) / 1e5) / 10} MB fetched`);
+      // Imported while the engine starts (it takes longer); the devices attach once it is done.
+      const imported = (async () => {
+        const r = await fs.worker.request({ type: "fetch-boot-snapshot", url: bootUrl, name: BOOT_SNAPSHOT }, (m) => m.type === "boot-snapshot");
+        options.onLog?.("info", `boot snapshot ${bootUrl}: ${Math.round(Number(r.fetchedBytes ?? 0) / 1e5) / 10} MB fetched`);
         // The data disk becomes the snapshot's (formatted during the snapshot boot), before any attach.
         await fs.worker.request({ type: "restore", name: BOOT_SNAPSHOT }, (m) => m.type === "restored");
+      })();
+      imported.catch(() => {}); // fails the boot that waits for it
+      try {
         // Taken while the guest's DHCP client was still asking (no DHCP server natively): it retries
         // by itself within a second or so.
-        return await bootEngine(config, options, fs, BOOT_SNAPSHOT, prepared, tbSize);
+        return await bootEngine(config, options, fs, BOOT_SNAPSHOT, prepared, tbSize, imported);
       } catch (e) {
         options.onLog?.("warn", `boot snapshot not resumed (${(e as Error).message}); cold boot`);
         void prepared?.then((p) => p.terminate(), () => {});
+        // Not stopped halfway through restoring the data disk: the cold boot gets it whole.
+        await imported.catch(() => {});
         await fs.worker.stop().catch(() => {});
         const again = prepare();
         return bootEngine(config, options, await openFs(again), undefined, again, tbSize);
@@ -355,6 +366,8 @@ async function bootEngine(
   snapshot: string | undefined,
   preparing: Promise<PreparedEngine> | undefined,
   tbSize: number,
+  /** A boot snapshot being imported (and restored): the devices attach once it is. */
+  imported?: Promise<void>,
 ): Promise<EngineBackend> {
   let extraBlocks: BlockAttachment[];
   try {
@@ -365,10 +378,8 @@ async function bootEngine(
   }
   // The FS Worker reads (and decompresses) the snapshot's RAM while the engine boots, so
   // restore-memory only copies it. Its requests run in order: restore-memory needs no wait for this.
-  const prefetch =
-    snapshot !== undefined && fsAttachment
-      ? fsAttachment.worker.request({ type: "prefetch-memory", name: snapshot }, (m) => m.type === "memory-prefetched" && m.name === snapshot)
-      : undefined;
+  const prefetchMemory = () => fsAttachment!.worker.request({ type: "prefetch-memory", name: snapshot }, (m) => m.type === "memory-prefetched" && m.name === snapshot);
+  const prefetch = snapshot !== undefined && fsAttachment ? (imported ? imported.then(prefetchMemory) : prefetchMemory()) : undefined;
   prefetch?.catch(() => {}); // an FS Worker without it (or a missing snapshot) fails restore-memory instead
   const prepared = preparing ? await preparing : undefined;
   const host = await PodHost.start({
@@ -390,6 +401,7 @@ async function bootEngine(
     constrained: constrainedDevice(),
     pumps: options.pumps,
     createPumpWorker: options.createPumpWorker,
+    beforeAttach: imported,
   });
   // Watch the console from the first byte: boot milestones (first output, "webpod: ..." lines from
   // the initramfs) until the agent says hello, and onConsole for as long as it is set.

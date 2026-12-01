@@ -21,6 +21,16 @@ every commit.
 
 ### Changed
 
+- **A first boot from a boot snapshot starts sooner**: the engine starts (QEMU up to
+  its channels) while the FS Worker imports the image's boot snapshot and restores the data disk
+  from it, and attaches its devices once that is done; the FS Worker starts while `boot.json`
+  loads, and opens the volumes with the image manifest's fetch, the OPFS probe and the pod lock at
+  once. A first visit from node-fast's boot snapshot reaches the agent about 0.45 s sooner in
+  Playwright's Chromium (median 4.47 s before, 4.03 s after) and 0.5 s in its WebKit (5.55 s,
+  5.03 s). WebKit's one-time OPFS cost on a page's first pod (about a second in an origin that has
+  run pods for a while) stays: with `engine.fs` as a factory the engine starts meanwhile
+  (`docs/deploy.md`, "Storage").
+
 - **WebKit counts new files at their size**: WebKit counts every OPFS file written
   through a sync access handle as at least 1 MiB of quota for as long as the page lives. Where
   it has `createWritable` (Safari 27, iOS 26; not iOS 18), the FS Worker now writes new files with
