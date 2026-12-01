@@ -129,7 +129,7 @@ class ShimProcess {
       await c._acquire();
       this.#slot = true;
       if (this.#state !== "starting" || this.#exit) return this.#end();
-      const w = await c._worker({ uid: m.uid, gid: m.gid });
+      const w = await c._worker({ uid: m.uid, gid: m.gid, groups: m.groups });
       if (this.#state !== "starting" || this.#exit) {
         c._retire(w);
         return this.#end();

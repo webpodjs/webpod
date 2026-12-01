@@ -20,6 +20,14 @@ export interface HostSessionRef {
   eventSeq?: number;
 }
 
+/** Who a host session's requests are checked as (the FS Worker's attach uid, gid, groups). */
+export interface HostIdentity {
+  uid: number;
+  gid: number;
+  /** Supplementary groups. */
+  groups?: number[];
+}
+
 export interface HostSession extends HostSessionRef {
   readonly client: string;
   /** The FS Worker's change events for this session, for fs.watch. */

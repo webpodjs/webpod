@@ -4,7 +4,7 @@ import type { BackendProcess, BackendSpawnRequest, ExitStatus, PodBackend, Signa
 import { SIGNAL_NUMBERS } from "../types.js";
 import { PipeWriter, createPipe } from "./pipe.js";
 import { hostPreflight } from "./preflight.js";
-import { type ChildSpec, type HostSession, PROTOCOL, type ProcessReport, SYNC_HEADER, type SyncResult, type WorkerToPage } from "./protocol.js";
+import { type ChildSpec, type HostIdentity, type HostSession, PROTOCOL, type ProcessReport, SYNC_HEADER, type SyncResult, type WorkerToPage } from "./protocol.js";
 import { routeTopLevel } from "./route.js";
 import { ShimBridge, treeRoots } from "./shim.js";
 
@@ -25,7 +25,7 @@ export interface HostSessions {
    * node_modules): host processes would see a different tree there, so hostExec needs none.
    */
   readonly localPaths?: readonly string[];
-  open(client: string, identity: { uid: number; gid: number }): Promise<HostSession>;
+  open(client: string, identity: HostIdentity): Promise<HostSession>;
 }
 
 /** Host processes' sockets, on the net Worker (same routes and deny rules as the guest's). */
@@ -321,7 +321,7 @@ export class HostExecController implements PodHostExec {
   }
 
   /** @internal The identity of pooled Workers' sessions. */
-  _identity(): { uid: number; gid: number } {
+  _identity(): HostIdentity {
     return { uid: this.#o.uid ?? 0, gid: this.#o.gid ?? 0 };
   }
 
@@ -345,10 +345,14 @@ export class HostExecController implements PodHostExec {
     this.#log(level, text);
   }
 
-  /** @internal A booted Worker: from the pool, else a new one; one of its own for another identity than the pool's. */
-  async _worker(identity?: { uid: number; gid: number }): Promise<HostWorker> {
+  /**
+   * @internal A booted Worker: from the pool, else a new one; one of its own for another identity than the pool's
+   * (supplementary groups count, except for root, whom the FS Worker does not check).
+   */
+  async _worker(identity?: HostIdentity): Promise<HostWorker> {
     const own = this._identity();
-    if (identity && (identity.uid !== own.uid || identity.gid !== own.gid)) return this.#boot(identity);
+    const same = (i: HostIdentity) => i.uid === own.uid && i.gid === own.gid && (i.uid === 0 || (i.groups ?? []).every((g) => g === i.gid));
+    if (identity && !same(identity)) return this.#boot(identity);
     while (this.#warm.length > 0) {
       const p = this.#warm.shift()!;
       this.#fill();

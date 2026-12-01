@@ -42,6 +42,7 @@ function hostWorkers() {
  */
 async function setup({ hostExec = {}, tree } = {}) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "webpod-hostspawn-")));
+  chmodSync(dir, 0o755);
   for (const d of ["bin", "ws", "home"]) mkdirSync(join(dir, d));
   symlinkSync(bin, join(dir, "bin/node"));
   writeFileSync(join(dir, "guest-node"), '#!/bin/sh\necho "guest node: $*"\ncat\nexit 3\n');
@@ -99,6 +100,28 @@ test("node in the guest runs on the host: argv, cwd, identity, output, exit code
     assert.equal(s.env.HOME, t.env.HOME);
     assert.ok(s.pid > 0 && s.ppid > 0);
     assert.equal(t.fallbacks.length, 0);
+  } finally {
+    await t.close();
+  }
+});
+
+test("another user: a Worker and a 9P session of its own, checked as that user with its groups", { skip: skip || (process.getuid() !== 0 && "needs root") }, async () => {
+  const t = await setup();
+  try {
+    const pooled = t.sessions.length;
+    const r = await t.sh(`node -e ${q([["start"]])}`, { user: "1234:1234" });
+    assert.equal(r.code, 0, r.stderr);
+    const s = JSON.parse(r.stdout);
+    assert.deepEqual([s.uid, s.gid], [1234, 1234]);
+    const own = t.sessions.slice(pooled).find((x) => x.identity.uid === 1234);
+    assert.ok(own, JSON.stringify(t.sessions));
+    assert.equal(own.identity.gid, 1234);
+    assert.ok(Array.isArray(own.identity.groups));
+    // root shares the pool's sessions.
+    const before = t.sessions.length;
+    await t.sh(`node -e ${q([["out", 1, "x"]])}`);
+    await until(() => t.sessions.length >= before);
+    assert.ok(t.sessions.slice(before).every((x) => x.identity.uid === 0));
   } finally {
     await t.close();
   }
