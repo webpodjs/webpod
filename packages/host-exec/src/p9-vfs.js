@@ -223,7 +223,11 @@ export class P9Vfs {
     this.listed.get(i < 0 ? "" : key.slice(0, i))?.delete(key.slice(i + 1));
     if (tree) for (const k of [...this.listed.keys()]) if (k === key || k.startsWith(key + "/")) this.listed.delete(k);
   }
-  /** Not there, for sure: its directory was made here and nothing made it since (call after fresh()). */
+  /**
+   * Not there, for sure: its directory was made here and nothing made it since (call after fresh()). A batch's call
+   * that may make a name names it when it begins (mkdirBegin, mkdirpBegin, openPipelined, renameBegin): the calls of
+   * the batch after it are then sent to the server, which takes them in order, instead of answered "absent" here.
+   */
   knownAbsent(key) { if (!key) return false; const i = key.lastIndexOf("/"), names = this.listed.get(i < 0 ? "" : key.slice(0, i)); return !!names && !names.has(key.slice(i + 1)); }
   cacheDir(key, fid, qid) {
     this.dirs.set(key, { fid, qid });
@@ -407,6 +411,7 @@ export class P9Vfs {
         let clone, lcreate;
         this.post(new Enc(T.WALK).u32(d.fid).u32(cfid).u16(0).done(), (r) => { clone = r; });
         this.post(new Enc(T.LCREATE).u32(cfid).str(names[names.length - 1]).u32(flags & ~(O.CREAT | O.EXCL)).u32(mode & ~umask & 0o7777).u32(gid).done(), (r) => { lcreate = r; });
+        this.named(key);
         return () => {
           if (!this.lerror(clone) && !this.lerror(lcreate)) { this.named(key); this.cstats.absent = (this.cstats.absent ?? 0) + 1; return { fid: cfid, qid: new Dec(lcreate).qid() }; }
           if (!this.lerror(clone)) this.clunk(cfid); else this.freeFids.push(cfid);
@@ -432,6 +437,7 @@ export class P9Vfs {
       const { gid, umask } = this.creds();
       this.post(new Enc(T.WALK).u32(pfid ?? from).u32(cfid).u16(0).done(), (r) => { clone = r; });
       this.post(new Enc(T.LCREATE).u32(cfid).str(rest[rest.length - 1]).u32(flags & ~(O.CREAT | O.EXCL)).u32(mode & ~umask & 0o7777).u32(gid).done(), (r) => { lcreate = r; });
+      this.named(key);
     }
     return () => {
       this.keepParent(pwalk, pfid, names.slice(0, -1).join("/"), rest.length - 1, g);
@@ -623,6 +629,7 @@ export class P9Vfs {
     if (ofid === undefined || nfid === undefined) return () => this.rename(from, to);
     let r;
     this.post(new Enc(T.RENAMEAT).u32(ofid).str(fn[fn.length - 1]).u32(nfid).str(tn[tn.length - 1]).done(), (x) => { r = x; });
+    this.named(tn.join("/"));
     return () => {
       const e = this.lerror(r);
       if (e) throw e;
@@ -694,6 +701,7 @@ export class P9Vfs {
     for (let i = 0; i < rest.length; i++) {
       const key = names.slice(0, base + i + 1).join("/"), fid = this.fid(), lv = { key, fid, made: null, walk: null };
       this.touched(this.prefix + "/" + key);
+      this.named(key);
       this.post(new Enc(T.MKDIR).u32(dfid).str(rest[i]).u32(mode & ~umask & 0o7777).u32(gid).done(), (r) => { lv.made = r; });
       this.post(new Enc(T.WALK).u32(dfid).u32(fid).u16(1).str(rest[i]).done(), (r) => { lv.walk = r; });
       levels.push(lv);
@@ -744,6 +752,7 @@ export class P9Vfs {
       this.post(e.done(), (r) => { pwalk = r; });
     }
     this.touched(path);
+    this.named(key);
     const { gid, umask } = this.creds(), nfid = this.fid(), g = this.seenGen;
     this.post(new Enc(T.MKDIR).u32(dfid).str(name).u32(mode & ~umask & 0o7777).u32(gid).done(), (r) => { made = r; });
     this.post(new Enc(T.WALK).u32(dfid).u32(nfid).u16(1).str(name).done(), (r) => { walk = r; });
