@@ -4,7 +4,15 @@ All packages, the engine and the built-in images share one version (`docs/releas
 release's notes on GitHub are its section here (`scripts/release/changelog.mjs`); `git log` has
 every commit.
 
-## Unreleased
+## v0.1.4 (2026-12-01)
+
+A fix release for the FS Worker. A pod that writes many small files into a full origin (npm in a
+pod that runs in WebKit's cross-site frame, whose quota is a tenth of the top origin's) no longer
+leaves the guest's writes hanging and its processes unkillable: they fail with `ENOSPC` at once, and
+`/workspace` goes on working. The FS Worker also logs where its start goes. The engine is v0.1.3's,
+file for file (wasm `8e4cad01…`, the same kernel and initramfs) but its manifest's build commit, and
+the images are rebuilt for it; as every release, memory snapshots are bound to the engine build, so
+v0.1.3's do not resume.
 
 ### Fixed
 
@@ -23,8 +31,9 @@ every commit.
 - **The FS Worker logs where its start goes**: one `info` line per init with the
   whole time, when its wasm was ready, the volumes by step (image manifest, OPFS probe, chunk cache,
   pod lock, data disk), the workspace, the snapshot store, and the `createSyncAccessHandle` calls Safari
-  refused and were retried, with the time waited: for iOS, where 0.1.3's FS Worker starts
-  200–400 ms later than 0.1.2's.
+  refused and were retried, with the time waited. It showed why 0.1.3's FS Worker started
+  200–400 ms later than 0.1.2's on iOS: not the code, WebKit's one-time cost per page load for the
+  OPFS files of the origin, 0.3–0.4 ms each.
 
 ## v0.1.3 (2026-12-01)
 
