@@ -10,7 +10,6 @@ type Result = { name: string; code: number | null; signal: string | null; stdout
 
 test('hostExec runs node on the host through the SDK', async ({ page, browserName }) => {
   test.skip(!built, 'packages/host-exec/dist is not built');
-  test.skip(browserName === 'firefox', 'first phase: Chromium and WebKit (e4-integration.md §6)');
   test.setTimeout(5 * 60_000);
   // WEBPOD_E2E_HOST_EXEC_QUERY: e.g. sources=0 (each Worker fetches node-lib.json), for A/B.
   await page.goto('/sdk-host-exec/index.html?' + (process.env.WEBPOD_E2E_HOST_EXEC_QUERY ?? ''));
