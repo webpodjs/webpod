@@ -110,6 +110,74 @@ pub(crate) async fn sync_access_handle(
     }
 }
 
+thread_local! {
+    /// New OPFS files get their first contents through `createWritable` rather than a sync access
+    /// handle ([`set_writable_create`]).
+    static WRITABLE_CREATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether new files are written with `createWritable` (WebKit: Safari 27, iOS 26). WebKit counts
+/// every file written through a sync access handle as at least 1 MiB against the origin's quota
+/// for as long as the page lives (1 MiB blocks, data included, given back only when the page
+/// goes), and a file written with `createWritable` at its size; a sync access handle opened on it
+/// later only to read costs nothing. The FS Worker turns it on in WebKit when `createWritable`
+/// exists (iOS 18 has none); other browsers count bytes either way.
+pub(crate) fn writable_create() -> bool {
+    WRITABLE_CREATE.with(|w| w.get())
+}
+
+pub(crate) fn set_writable_create(on: bool) {
+    WRITABLE_CREATE.with(|w| w.set(on));
+}
+
+/// Replaces `fh`'s contents with `data` through a `FileSystemWritableFileStream` (written to a
+/// swap file, in place at `close`): aborted, the file is left as it was.
+pub(crate) async fn write_whole(fh: &FileSystemFileHandle, data: &[u8]) -> Result<(), Error> {
+    // A copy outside wasm memory: that memory may be a SharedArrayBuffer, which write() refuses.
+    write_whole_js(fh, &js_sys::Uint8Array::from(data).into()).await
+}
+
+/// [`write_whole`] of bytes already copied out of wasm memory (a `Uint8Array`); a failure is
+/// ENOSPC when the origin is full ([`no_space_if_full`]).
+pub(crate) async fn write_whole_js(
+    fh: &FileSystemFileHandle,
+    bytes: &JsValue,
+) -> Result<(), Error> {
+    match write_whole_inner(fh, bytes).await {
+        Ok(()) => Ok(()),
+        Err(e) => Err(no_space_if_full(e).await),
+    }
+}
+
+async fn write_whole_inner(fh: &FileSystemFileHandle, bytes: &JsValue) -> Result<(), Error> {
+    let create: Function = get(fh, "createWritable")?
+        .dyn_into()
+        .map_err(|_| Error::Io("createWritable unavailable".into()))?;
+    let opts = js_sys::Object::new();
+    Reflect::set(&opts, &"keepExistingData".into(), &JsValue::FALSE).map_err(js_err)?;
+    let p: Promise = create.call1(fh, &opts).map_err(js_err)?.unchecked_into();
+    let stream = await_promise(p).await?;
+    let call = |name: &str, arg: Option<&JsValue>| -> Result<Promise, Error> {
+        let f: Function = get(&stream, name)?.unchecked_into();
+        let r = match arg {
+            Some(a) => f.call1(&stream, a),
+            None => f.call0(&stream),
+        };
+        Ok(r.map_err(js_err)?.unchecked_into())
+    };
+    let written = match call("write", Some(bytes)) {
+        Ok(p) => await_promise(p).await.map(|_| ()),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = written {
+        if let Ok(p) = call("abort", None) {
+            let _ = await_promise(p).await;
+        }
+        return Err(e);
+    }
+    await_promise(call("close", None)?).await.map(|_| ())
+}
+
 pub(crate) fn get(target: &JsValue, key: &str) -> Result<JsValue, Error> {
     Reflect::get(target, &JsValue::from_str(key)).map_err(js_err)
 }

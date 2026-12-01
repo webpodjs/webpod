@@ -5,7 +5,7 @@ use web_sys::{
     FileSystemGetFileOptions, FileSystemReadWriteOptions, FileSystemSyncAccessHandle,
 };
 
-use super::js::{await_promise, get, js_err, storage};
+use super::js::{await_promise, get, js_err, storage, writable_create, write_whole};
 use crate::error::{Error, Result};
 use crate::image::{ChunkCache, Hash};
 
@@ -83,6 +83,10 @@ impl ChunkCache for OpfsChunkCache {
         let (shard, name) = Self::names(hash);
         let dir = subdir(&self.root, &shard, true).await?.expect("created");
         let fh = file(&dir, &name, true).await?.expect("created");
+        // WebKit counts a chunk written through a sync access handle as 1 MiB (writable_create).
+        if writable_create() {
+            return write_whole(&fh, data).await;
+        }
         let h: FileSystemSyncAccessHandle = await_promise(fh.create_sync_access_handle())
             .await?
             .unchecked_into();

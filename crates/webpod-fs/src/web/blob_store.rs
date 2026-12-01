@@ -5,12 +5,13 @@ use wasm_bindgen::JsCast;
 use web_sys::{FileSystemDirectoryHandle, FileSystemReadWriteOptions, FileSystemSyncAccessHandle};
 
 use super::chunk_cache::{file, subdir};
-use super::js::{await_promise, get, js_err, storage};
+use super::js::{await_promise, get, js_err, storage, writable_create, write_whole};
 use crate::error::{Error, Result};
 use crate::snapshot::BlobStore;
 
 /// A [`BlobStore`] in an OPFS directory: key `a/b/c` is file `c` in subdirectory `a/b`.
-/// Writes use sync access handles (dedicated worker); reads use `File.arrayBuffer()`.
+/// Writes use sync access handles (dedicated worker), or `createWritable` where WebKit would count
+/// a sync-written file as 1 MiB (`writable_create`); reads use `File.arrayBuffer()`.
 pub struct OpfsBlobStore {
     root: FileSystemDirectoryHandle,
 }
@@ -65,6 +66,9 @@ pub(crate) async fn write_file(
     data: &[u8],
 ) -> Result<()> {
     let fh = file(dir, name, true).await?.expect("created");
+    if writable_create() {
+        return write_whole(&fh, data).await;
+    }
     let h: FileSystemSyncAccessHandle = await_promise(fh.create_sync_access_handle())
         .await?
         .unchecked_into();
