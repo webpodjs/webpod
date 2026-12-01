@@ -2,11 +2,11 @@
 // §3). The controller (the SDK's HostExec) drives it with the messages of
 // protocol 1, README.md "Worker protocol":
 //   -> { type: "boot", protocol: 1, mounts, ctl, pids?, cpus?, tree?, sources?, net?, options? }   <- { type: "booted" } | { type: "error" }
-//   -> { type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port?, tty?, size?, stdinDemand?, guest? }
+//   -> { type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port?, tty?, size?, stdinDemand?, guest?, detached? }
 //   -> { type: "signal", signal } | { type: "resize", cols, rows } | { type: "out-closed", fd }   (after start)
 //   <- { type: "out", fd, data } ... { type: "exit", code, signal }  (on port when given, else here)
 //   <- { type: "fallback", reason, rerun } | { type: "signals", signals } | { type: "tty", fd, raw } | { type: "stdin-want", bytes }
-//   <- spawn / spawnSync / reap / kill (child processes, always here)
+//   <- spawn / spawnSync / reap / kill (child processes, always here); detached-exit (a detached child's end, here too)
 //   <- listen { address, port, uid } (blocks on ctl for { port, req } | { error }), unlisten { req }
 //   <-> unix-* (unix sockets between host processes, src/unix-socket.js)
 //   <- thread { tid, name, env, execArgv, cwd, envPort, envBoxes, initial, initialTransfer, port, threadIds, bcPrefix,
@@ -480,7 +480,7 @@ async function boot(m) {
     return sab;
   };
   // reason: why a guest child is not a host one (the route's), for the controller's diagnostics.
-  const spec = (o, r, pid) => ({ pid, ppid: host.pid, runner: r.kind, argv: r.argv, file: o.file, env: o.env, cwd: o.cwd, stdio: o.stdio.slice(0, 3), ...(r.reason ? { reason: r.reason } : {}) });
+  const spec = (o, r, pid) => ({ pid, ppid: host.pid, runner: r.kind, argv: r.argv, file: o.file, env: o.env, cwd: o.cwd, stdio: o.stdio.slice(0, 3), ...(r.reason ? { reason: r.reason } : {}), ...(o.detached ? { detached: true } : {}) });
   // An IPC channel over a child's port (src/impl-proc.js): { type: "ipc", data } and { type: "ipc-end" } both ways.
   // What arrives before node binds it waits; once either side ended it, writes are dropped.
   const ipcChannel = (post) => {
@@ -736,6 +736,12 @@ async function boot(m) {
     if (s.umask !== undefined) host.umask = s.umask;
     booted.ctx.process.env = host.env;
     if (s.port) sink = (msg, transfer) => s.port.postMessage(msg, transfer);
+    // A detached child: its end goes to the controller too, which reaps it once its owner is gone (it is not ended
+    // with its owner).
+    if (s.port && s.detached) {
+      const toOwner = sink;
+      sink = (msg, transfer) => { toOwner(msg, transfer); if (msg.type === "exit" || msg.type === "fallback") hostPost({ type: "detached-exit" }); };
+    }
     // Started with an IPC channel (fork): node's bootstrap opens it at NODE_CHANNEL_FD (pre_execution's _forkChild).
     if (s.port && Number.isInteger(s.ipc)) {
       const channel = ipcChannel((m, t) => s.port.postMessage(m, t));

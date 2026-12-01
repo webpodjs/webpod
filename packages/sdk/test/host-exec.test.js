@@ -497,6 +497,20 @@ test("a child's children end with it: an orphan would hold its Worker and slot f
   await pod.dispose();
 });
 
+test("a detached child does not end with its parent; it is reaped when it exits", async () => {
+  const { pod, workers } = await boot({ pool: 0, sources: false });
+  // top -> mid -> a detached child that exits after a while, and one that waits for stdin; mid exits once both run.
+  const detached = ["spawnNoWait", ["node", "-e", JSON.stringify([["sleep", 1000], ["exit", 0]])], { detached: true }];
+  const mid = { runner: "node", argv: ["node", "-e", JSON.stringify([detached, ["spawnNoWait", ["node", "-e", JSON.stringify([["cat"]])]], ["sleep", 400], ["exit", 0]])] };
+  const r = await pod.exec("node", js(["spawn", mid]));
+  assert.equal(JSON.parse(r.stdout.trim()).code, 0);
+  // top, mid and the waiting child end; the detached one goes on, then its exit ends its Worker.
+  await until(() => workers.made.length === 4 && workers.made.filter((w) => w.terminated).length === 3);
+  assert.ok(!workers.made[2].terminated);
+  await until(() => workers.made.every((w) => w.terminated));
+  await pod.dispose();
+});
+
 test("kill ends the process and its children, and frees its Worker and session", async () => {
   const { pod, be, workers } = await boot({ pool: 0 });
   const p = pod.spawn("node", js(["spawn", { runner: "node", argv: ["node", ...js(["hang"])] }]));

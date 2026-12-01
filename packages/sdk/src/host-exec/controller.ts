@@ -198,7 +198,10 @@ export interface HostWorker {
 /** A process of the table: a node Worker or a guest child of a host process. */
 interface Entry {
   pid: number;
+  /** 1 once a detached child's parent is gone. */
   ppid: number;
+  /** spawn's detached: it does not end with its parent. */
+  detached?: boolean;
   kill(signal: Signal): void;
 }
 
@@ -513,10 +516,17 @@ export class HostExecController implements HostExecSide {
     this.#table.delete(pid);
   }
 
-  /** @internal Kills the processes below `pid` (its own exit or kill ends the tree, as a process group). */
+  /**
+   * @internal Kills the processes below `pid` (its own exit or kill ends the tree, as a process group). A detached child
+   * (and what is below it) goes on, adopted as by init (ppid 1): it ends by itself, by a kill or with the pod.
+   */
   _killChildren(pid: number, signal: Signal): void {
     for (const e of [...this.#table.values()]) {
       if (e.ppid !== pid) continue;
+      if (e.detached) {
+        e.ppid = 1;
+        continue;
+      }
       this._killChildren(e.pid, signal);
       e.kill(signal);
     }
@@ -954,16 +964,19 @@ export class HostExecController implements HostExecSide {
     };
     w.pid = spec.pid;
     w.ppid = spec.ppid;
-    // A child reports on its port; what reaches the Worker itself is its end (crash or error).
+    const entry: Entry = { pid: spec.pid, ppid: spec.ppid, kill: end, ...(spec.detached ? { detached: true } : {}) };
+    // A child reports on its port; what reaches the Worker itself is its end (crash or error), and a detached one's
+    // exit, which ends it here once its parent is gone (nobody else reaps it then).
     w.report = (m) => {
       if (m.type === "error") {
         port.postMessage({ type: "out", fd: 2, data: te.encode(`webpod: host process failed: ${m.message}\n`) });
         port.postMessage({ type: "exit", code: EXIT_FALLBACK, signal: null });
         end();
-      }
+      } else if (m.type === "detached-exit" && entry.ppid === 1) end();
     };
-    this._register({ pid: spec.pid, ppid: spec.ppid, kill: end });
-    if (this.#gone.delete(spec.pid) || parent?.dead) return end();
+    this._register(entry);
+    if (this.#gone.delete(spec.pid) || (parent?.dead && !spec.detached)) return end();
+    if (parent?.dead) entry.ppid = 1;
     w.w.postMessage(
       {
         type: "start",
@@ -978,6 +991,7 @@ export class HostExecController implements HostExecSide {
         port,
         guest: this.#guestTable,
         ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}),
+        ...(spec.detached ? { detached: true } : {}),
       },
       [port],
     );
@@ -1003,7 +1017,7 @@ export class HostExecController implements HostExecSide {
       else if (x.type === "stdin-end") stdinChain = stdinChain.then(() => stdin.close()).catch(() => {});
       else if (x.type === "kill") void p.kill(signalName(x.signal)).catch(() => {});
     };
-    this._register({ pid: spec.pid, ppid: spec.ppid, kill: (sig) => void p.kill(sig).catch(() => {}) });
+    this._register({ pid: spec.pid, ppid: spec.ppid, kill: (sig) => void p.kill(sig).catch(() => {}), ...(spec.detached ? { detached: true } : {}) });
     if (this.#gone.delete(spec.pid)) void p.kill("SIGKILL").catch(() => {});
     const pump = async (s: ReadableStream<Uint8Array>, fd: 1 | 2) => {
       for (const reader = s.getReader(); ;) {

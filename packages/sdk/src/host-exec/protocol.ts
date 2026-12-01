@@ -95,6 +95,8 @@ export interface StartMessage {
   size?: { cols: number; rows: number };
   /** Each read of an empty stdin pipe reports stdin-want (stdin is handed over as it is read). */
   stdinDemand?: boolean;
+  /** A detached child: its exit (or fallback) is reported here too (detached-exit), for when its owner is gone. */
+  detached?: boolean;
   /** A thread: its environment port (node's internal port to the parent), the process's thread ids and prefix. */
   thread?: { envPort: MessagePort; envBoxes: ThreadBoxes; initial: unknown[]; threadIds: SharedArrayBuffer; bcPrefix: string; shareEnv?: SharedArrayBuffer };
 }
@@ -120,6 +122,8 @@ export interface ChildSpec {
   ipc?: number;
   /** Why a guest child is not a host one (the Worker's route). */
   reason?: string;
+  /** spawn's detached: the child does not end with its parent (it is adopted, as by init). */
+  detached?: boolean;
 }
 
 /** A cross-thread port's two mailboxes, as its thread's end sees them. */
@@ -164,6 +168,8 @@ export type WorkerToPage =
   /** guestArgv: the child's own command line (argv before the route expanded a shebang), for a rerun in the guest. */
   | ({ type: "spawnSync"; input?: Uint8Array | null; timeout?: number; maxBuffer?: number; killSignal?: string; guestArgv?: string[] } & ChildSpec)
   | { type: "reap"; pid: number }
+  /** A detached child ended (StartMessage.detached): what its owner got on its port, for when the owner is gone. */
+  | { type: "detached-exit" }
   | { type: "kill"; pid: number; signal?: string }
   | { type: "error"; message: string }
   /** A Module a process compiled (napi-wasm substitutes): handed to the Workers booted later. */
