@@ -1,12 +1,12 @@
 # webpod.top
 
 The public demo: `examples/mini-ide` (editor, terminal and live preview on a node pod) on a
-Cloudflare Worker. Workers static assets serve the page; an R2 bucket serves the pod image.
-The Worker adds the cross-origin isolation headers to every response.
+Cloudflare Worker. Workers static assets serve the page, without running the Worker; an R2 bucket
+serves the pod image, through the Worker. Every response has the cross-origin isolation headers.
 
 | What | Where | Why |
 |---|---|---|
-| `index.html`, `webpod-sw.js` (preview service worker) | static assets | `Cache-Control: no-cache` (revalidated with the ETag) |
+| `index.html`, `webpod-sw.js` (preview service worker) | static assets | revalidated with the ETag (the static assets' default `Cache-Control`) |
 | `assets/*` (Vite, hashed names) | static assets | cached for a year |
 | `webpod/v<version>/engine/`, `fs-worker/`, `net-worker/` | static assets | every file is under 25 MiB (largest: `webpod-guest.data`, 21 MB); cached for a year |
 | `webpod/v<version>/images/node/` (`root.erofs`, `.wpim`, `.wpz`, `boot/`) | R2 `webpod-demo`, key = URL path | the FS Worker reads them with Range requests; `root.erofs` is 175 MB; cached for a year |
@@ -17,12 +17,14 @@ The webpod assets live under `webpod/v<version>/` (the Vite plugin's `path`, `WE
 is safe. Deploy them as a whole with a new version: a boot snapshot only resumes on the engine
 it was made with.
 
-The Worker (`src/worker.js`) handles only GET and HEAD. It tries the static assets first and R2
-second. Every response gets `Cross-Origin-Opener-Policy: same-origin`,
-`Cross-Origin-Embedder-Policy: require-corp` and `Cross-Origin-Resource-Policy: same-origin`. R2
-objects are served with single `bytes=` ranges (206 with `Content-Range`, or 416), `Accept-Ranges`,
-`ETag` and `Last-Modified`, conditional requests (304), and a `Content-Type` taken from the file
-extension. No relay or CORS proxy is configured: guest HTTP(S) goes through the browser's
+Static assets are answered before the Worker runs, so they cost no Worker request; their headers
+come from `_headers` (`build.sh` copies it into `dist/public`): `Cross-Origin-Opener-Policy:
+same-origin`, `Cross-Origin-Embedder-Policy: require-corp` and `Cross-Origin-Resource-Policy:
+same-origin` on every file, a year of cache under `assets/` and `webpod/`. The Worker
+(`src/worker.js`) only sees the paths that are not a file there: it handles GET and HEAD, serves
+them from R2 with the same headers, and answers 404 otherwise. R2 objects are served with single
+`bytes=` ranges (206 with `Content-Range`, or 416), `Accept-Ranges`, `ETag` and `Last-Modified`,
+conditional requests (304), and a `Content-Type` taken from the file extension. No relay or CORS proxy is configured: guest HTTP(S) goes through the browser's
 `fetch()` and reaches only servers that allow the page's origin (npm and PyPI do).
 
 ## Build

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import worker, { cacheControl, parseRange } from "../src/worker.js";
 
@@ -40,19 +41,10 @@ function bucket(key, bytes) {
 }
 
 const env = {
-  ASSETS: { fetch: async (req) => (new URL(req.url).pathname === "/" ? new Response("<html>", { headers: { "Content-Type": "text/html" } }) : new Response(null, { status: 404 })) },
   BUCKET: bucket("webpod/v1/images/node/root.erofs.wpz", new Uint8Array(1000).map((_, i) => i % 251)),
 };
 const get = (path, headers = {}, method = "GET") => worker.fetch(new Request("https://webpod.top" + path, { method, headers }), env);
 const img = "/webpod/v1/images/node/root.erofs.wpz";
-
-test("static assets get the isolation headers", async () => {
-  const r = await get("/");
-  assert.equal(r.status, 200);
-  assert.equal(r.headers.get("Cross-Origin-Opener-Policy"), "same-origin");
-  assert.equal(r.headers.get("Cross-Origin-Embedder-Policy"), "require-corp");
-  assert.equal(r.headers.get("Cache-Control"), "no-cache");
-});
 
 test("R2: ranges, HEAD, 304, 416, 404, 405", async () => {
   let r = await get(img, { Range: "bytes=10-19" });
@@ -78,4 +70,20 @@ test("R2: ranges, HEAD, 304, 416, 404, 405", async () => {
   assert.equal((await get("/webpod/v1/images/node/missing")).status, 404);
   assert.equal((await get("/", {}, "POST")).status, 405);
   assert.equal((await get("/%E0%A4%A")).status, 400);
+});
+
+test("_headers gives the static assets the Worker's isolation and cache headers", () => {
+  const rules = {};
+  let rule;
+  for (const line of readFileSync(new URL("../_headers", import.meta.url), "utf8").split("\n")) {
+    if (!line || line.startsWith("#")) continue;
+    if (!line.startsWith(" ")) rules[(rule = line)] = {};
+    else {
+      const [name, ...value] = line.trim().split(":");
+      rules[rule][name] = value.join(":").trim();
+    }
+  }
+  assert.deepEqual(rules["/*"], { "Cross-Origin-Opener-Policy": "same-origin", "Cross-Origin-Embedder-Policy": "require-corp", "Cross-Origin-Resource-Policy": "same-origin" });
+  // Hashed Vite assets and versioned webpod assets: the same as cacheControl() for the R2 objects.
+  for (const r of ["/assets/*", "/webpod/*"]) assert.deepEqual(rules[r], { "Cache-Control": cacheControl(r.replace("*", "v1/x.js")) });
 });
