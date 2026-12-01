@@ -1,0 +1,1 @@
+{ "name": "fx-napi-misc", "private": true, "devDependencies": { "oxc-parser": "*", "oxc-resolver": "*", "oxc-transform": "*", "unrs-resolver": "*", "@astrojs/compiler-rs": "*" } }

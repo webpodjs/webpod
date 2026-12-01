@@ -23,10 +23,26 @@ export const NAPI = [
   // lightningcss: lightningcss-wasm's node entry instantiates synchronously; its exports are the wrapped API
   // (transform, bundle, ...), which lightningcss/node/index.js wraps once more (a no-op the second time).
   [/\/lightningcss-[^/]+\/lightningcss\.[^/]+\.node$/, "lightningcss-wasm", "wasm-node.cjs", "lightningcss"],
-  // rolldown (napi-rs, wasm32-wasip1-threads): its generated node loader, with node:wasi ours and the wasi threads
-  // as Web Workers running the package's browser thread script.
-  [/\/@rolldown\/binding-[^/]+\/rolldown-binding\.[^/]+\.node$/, "@rolldown/binding-wasm32-wasi", "rolldown-binding.wasi.cjs", "napi-rs"],
+  // sharp: no substitute here, its own loader goes on to @img/sharp-wasm32 (emnapi; npm installs it on every
+  // platform) when the native addon does not load; null spares the registry lookup of the napi-rs rule below.
+  [/\/@img\/sharp-[^/]+\/lib\/sharp-[^/]+\.node$/, null],
 ];
+
+// Any other napi-rs addon: napi-rs publishes a package per platform, <name>-<platform>-<arch>[-<abi>], and
+// most projects also publish <name>-wasm32-wasi, the same version built for wasm32-wasip1-threads, whose main is the
+// generated node loader (<binary>.wasi.cjs): rolldown, @tailwindcss/oxide, oxc-parser, oxc-resolver, oxc-transform,
+// unrs-resolver, @rspack/binding, @astrojs/compiler-binding, ... The rule is the name; whether the build exists is
+// the registry's answer (a package without one is remembered: <cache>/<pkg>@<version>.none).
+const PLATFORM = /-(?:linux|darwin|win32|freebsd|android|openharmony)-(?:x64|arm64|arm|ia32|riscv64|s390x|ppc64|loong64)(?:-(?:gnu|musl|msvc|gnueabihf|musleabihf|eabi))?$/;
+// A napi-rs substitute's wasm threads are Web Workers of the process (impl-napi.js), whose file system calls its main
+// thread serves, and which start once it has returned to its event loop (a nested Worker does not start while its
+// parent is blocked). An addon whose synchronous calls block on threads that it starts then, or that read files,
+// would deadlock: these have their threads as worker_threads threads instead (its own node thread script, each a
+// host node thread with its own file system; slower to start). @tailwindcss/oxide: Scanner.scan() (rayon).
+export const NAPI_THREADS_NODE = ["@tailwindcss/oxide-wasm32-wasi"];
+
+/** The napi-rs wasm build of a platform package (by its name), or null. */
+export const napiRsWasm = (name) => (PLATFORM.test(name) ? name.replace(PLATFORM, "-wasm32-wasi") : null);
 
 /**
  * The executable substitute for `path` (its realpath `real`): null when the table has none, else the package to
@@ -45,35 +61,33 @@ export function execSubstitute(path, real, fs) {
 
 // Fetches <pkg>@<version> into <cache>/<pkg>@<version>: node -e FETCH <pkg> <version> <cache> <registry>. Runs as a
 // host node child (its sockets go through the net Worker, the guest's egress rules); exits 0 when the directory is
-// there, else 1 with the reason on stderr. Unpacked into a temporary directory first, renamed at the end: a
-// process that finds the directory finds all of it.
+// there, 2 when the registry has no such package or version (then <cache>/<pkg>@<version>.none is written), else 1
+// with the reason on stderr. The package's dependencies (and required peers) not bundled in its tarball are installed
+// into its node_modules as npm would lay them out (napi-rs wasm builds need @napi-rs/wasm-runtime and emnapi), from
+// the same registry, each tarball's sha512 integrity checked. Unpacked into a temporary directory first, renamed at
+// the end: a process that finds the directory finds all of it.
 function fetchPackage() {
   const [pkg, version, cache, registry] = process.argv.slice(1);
   const https = require("https"), http = require("http"), crypto = require("crypto"), zlib = require("zlib"), fs = require("fs"), path = require("path");
-  const get = (url, n = 0) => new Promise((resolve, reject) => {
-    (url.startsWith("https:") ? https : http).get(url, { headers: { accept: "application/json, application/octet-stream" } }, (res) => {
-      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && n < 5) { res.resume(); return resolve(get(new URL(res.headers.location, url).href, n + 1)); }
-      if (res.statusCode !== 200) { res.resume(); return reject(new Error(url + ": HTTP " + res.statusCode)); }
+  class NotFound extends Error {}
+  const get = (url, accept, n = 0) => new Promise((resolve, reject) => {
+    (url.startsWith("https:") ? https : http).get(url, { headers: { accept } }, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && n < 5) { res.resume(); return resolve(get(new URL(res.headers.location, url).href, accept, n + 1)); }
+      if (res.statusCode !== 200) { res.resume(); return reject(new (res.statusCode === 404 ? NotFound : Error)(url + ": HTTP " + res.statusCode)); }
       const parts = [];
       res.on("data", (d) => parts.push(d)).on("end", () => resolve(Buffer.concat(parts))).on("error", reject);
     }).on("error", reject);
   });
   const octal = (b, o, n) => parseInt(b.toString("latin1", o, o + n).replace(/\0.*$/, "").trim() || "0", 8);
   const str = (b, o, n) => b.toString("utf8", o, o + n).replace(/\0.*$/, "");
-  (async () => {
-    const dir = path.join(cache, pkg + "@" + version);
-    if (fs.existsSync(path.join(dir, "package.json"))) return;
-    // The cache is in the user's project: keep it out of git (.webpod/cache/.gitignore, once).
-    fs.mkdirSync(cache, { recursive: true });
-    try { fs.writeFileSync(path.join(path.dirname(cache), ".gitignore"), "*\n", { flag: "wx" }); } catch {}
-    const meta = JSON.parse(await get(registry.replace(/\/$/, "") + "/" + pkg.replace("/", "%2f") + "/" + version));
+  const readJson = (p) => { try { return JSON.parse(fs.readFileSync(p, "utf8")); } catch { return null; } };
+  // A version's tarball, integrity checked, unpacked into dir.
+  const unpack = async (meta, dir) => {
     const { tarball, integrity } = meta.dist ?? {};
-    if (!tarball || !/^sha512-/.test(integrity ?? "")) throw new Error(pkg + "@" + version + ": no tarball or sha512 integrity in the registry metadata");
-    const tgz = await get(tarball);
+    if (!tarball || !/^sha512-/.test(integrity ?? "")) throw new Error(meta.name + "@" + meta.version + ": no tarball or sha512 integrity in the registry metadata");
+    const tgz = await get(tarball, "application/octet-stream");
     if ("sha512-" + crypto.createHash("sha512").update(tgz).digest("base64") !== integrity) throw new Error(tarball + ": integrity mismatch");
     const tar = zlib.gunzipSync(tgz);
-    const tmp = dir + ".tmp-" + process.pid;
-    fs.rmSync(tmp, { recursive: true, force: true });
     let longName = null;
     for (let o = 0; o + 512 <= tar.length;) {
       const h = tar.subarray(o, o + 512);
@@ -88,12 +102,123 @@ function fetchPackage() {
       if (type !== "0" && type !== "5") continue; // links, devices: npm packages have none that matter
       const rel = name.replace(/^[^/]+\//, "");
       if (!rel || rel.split("/").includes("..")) continue;
-      const to = path.join(tmp, rel);
+      const to = path.join(dir, rel);
       if (type === "5") { fs.mkdirSync(to, { recursive: true }); continue; }
       fs.mkdirSync(path.dirname(to), { recursive: true });
       fs.writeFileSync(to, body, { mode: (octal(h, 100, 8) & 0o111) ? 0o755 : 0o644 });
     }
-    if (!fs.existsSync(path.join(tmp, "package.json"))) throw new Error(tarball + ": no package.json in the tarball");
+    if (!fs.existsSync(path.join(dir, "package.json"))) throw new Error(tarball + ": no package.json in the tarball");
+  };
+  // semver ranges as npm reads them (||, hyphen ranges, ^ ~ x and comparators); a prerelease only satisfies a set
+  // with a comparator on the same major.minor.patch that has one too.
+  const parse = (v) => { const m = /^\s*[v=]?\s*(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?\s*$/.exec(v); return m && { n: [+m[1], +m[2], +m[3]], pre: m[4] ? m[4].split(".") : [] }; };
+  const cmp = (a, b) => {
+    for (let i = 0; i < 3; i++) if (a.n[i] !== b.n[i]) return a.n[i] - b.n[i];
+    if (!a.pre.length || !b.pre.length) return b.pre.length - a.pre.length;
+    for (let i = 0; i < Math.max(a.pre.length, b.pre.length); i++) {
+      const x = a.pre[i], y = b.pre[i];
+      if (x === undefined) return -1;
+      if (y === undefined) return 1;
+      if (x === y) continue;
+      const nx = /^\d+$/.test(x), ny = /^\d+$/.test(y);
+      return nx && ny ? x - y : nx ? -1 : ny ? 1 : x < y ? -1 : 1;
+    }
+    return 0;
+  };
+  const V = (M, m, p, pre = []) => ({ n: [M, m, p], pre });
+  // A partial version (1, 1.2, 1.x, *): its numbers, and how many are given.
+  const partial = (s) => { const m = /^[v=]?(\d+|[xX*])?(?:\.(\d+|[xX*]))?(?:\.(\d+|[xX*]))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(s); if (!m) return null; const p = [m[1], m[2], m[3]]; const k = p.findIndex((x) => x === undefined || /[xX*]/.test(x)); const given = k < 0 ? 3 : k; return { n: p.map((x, i) => (i < given ? +x : 0)), given, pre: m[4] && given === 3 ? m[4].split(".") : [] }; };
+  const comparators = (tok) => {
+    const m = /^(<=|>=|<|>|=|\^|~>?)?\s*(.*)$/.exec(tok), op = m[1] ?? "", p = partial(m[2]);
+    if (!p) throw new Error("unsupported version range " + tok);
+    const [M, mi, pa] = p.n, lo = V(M, mi, pa, p.pre), any = [];
+    if (p.given === 0) return op === "<" || op === ">" ? [[op, V(0, 0, 0)], ["<", V(0, 0, 0, ["0"])]] : any;
+    const next = (k) => (k === 0 ? V(M + 1, 0, 0, ["0"]) : k === 1 ? V(M, mi + 1, 0, ["0"]) : V(M, mi, pa + 1, ["0"]));
+    if (op === "^") return [[">=", lo], ["<", next(M > 0 || p.given === 1 ? 0 : mi > 0 || p.given === 2 ? 1 : 2), true]];
+    if (op === "~" || op === "~>") return [[">=", lo], ["<", next(p.given === 1 ? 0 : 1), true]];
+    if (op === "" || op === "=") return p.given === 3 ? [["=", lo]] : [[">=", lo], ["<", next(p.given - 1), true]];
+    if (op === ">") return p.given === 3 ? [[">", lo]] : [[">=", next(p.given - 1)]];
+    if (op === "<=") return p.given === 3 ? [["<=", lo]] : [["<", next(p.given - 1), true]];
+    return [[op, lo]];
+  };
+  const sets = (range) => range.split("||").map((r) => {
+    r = r.trim().replace(/(<=|>=|<|>|=|\^|~>?)\s+/g, "$1");
+    const hy = /^(\S+)\s+-\s+(\S+)$/.exec(r);
+    const toks = hy ? [">=" + hy[1], "<=" + hy[2]] : r.split(/\s+/).filter(Boolean);
+    return toks.flatMap(comparators);
+  });
+  const test = { "=": (c) => c === 0, ">": (c) => c > 0, ">=": (c) => c >= 0, "<": (c) => c < 0, "<=": (c) => c <= 0 };
+  const satisfies = (version, range) => {
+    const v = parse(version);
+    if (!v) return false;
+    if (range === "" || range === "latest") range = "*";
+    return sets(range).some((set) => set.every(([op, c]) => test[op](cmp(v, c))) &&
+      (!v.pre.length || set.some(([, c, synthetic]) => !synthetic && c.pre.length && c.n.every((x, i) => x === v.n[i]))));
+  };
+  const packuments = new Map();
+  const packument = (name) => {
+    if (!packuments.has(name)) packuments.set(name, get(registry.replace(/\/$/, "") + "/" + name.replace("/", "%2f"), "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8").then((b) => JSON.parse(b)));
+    return packuments.get(name);
+  };
+  // The version npm would pick: the latest tag when it satisfies the range, else the highest that does.
+  const pick = async (name, range) => {
+    const doc = await packument(name), latest = doc["dist-tags"]?.latest;
+    if (doc.versions?.[range]) return doc.versions[range];
+    if (latest && satisfies(latest, range)) return doc.versions[latest];
+    const best = Object.keys(doc.versions ?? {}).filter((v) => satisfies(v, range)).sort((a, b) => cmp(parse(b), parse(a)))[0];
+    if (!best) throw new Error(name + "@" + range + ": no matching version in the registry");
+    return doc.versions[best];
+  };
+  // node's lookup from dir up to root: the package.json of name, or null.
+  const lookup = (dir, name, root) => {
+    for (let d = dir; ; d = path.dirname(d)) {
+      const pj = readJson(path.join(d, "node_modules", name, "package.json"));
+      if (pj) return pj;
+      if (d === root || !d.startsWith(root)) return null;
+    }
+  };
+  const install = async (root) => {
+    const queue = [root];
+    while (queue.length) {
+      const at = queue.shift(), pj = readJson(path.join(at, "package.json"));
+      const optionalPeer = (n) => pj.peerDependenciesMeta?.[n]?.optional;
+      const deps = { ...Object.fromEntries(Object.entries(pj.peerDependencies ?? {}).filter(([n]) => !optionalPeer(n))), ...pj.dependencies };
+      for (const [name, range] of Object.entries(deps)) {
+        if (pj.optionalDependencies?.[name]) continue;
+        const there = lookup(at, name, root);
+        // A peer is whatever the tree has (npm warns and goes on); a dependency must satisfy its range.
+        if (there && (!pj.dependencies?.[name] || satisfies(there.version, range))) continue;
+        const meta = await pick(name, range);
+        const top = path.join(root, "node_modules", name);
+        const to = fs.existsSync(top) ? path.join(at, "node_modules", name) : top;
+        await unpack(meta, to);
+        queue.push(to);
+      }
+    }
+  };
+  (async () => {
+    const dir = path.join(cache, pkg + "@" + version);
+    if (fs.existsSync(path.join(dir, "package.json"))) return;
+    // The cache is in the user's project: keep it out of git (.webpod/cache/.gitignore, once).
+    fs.mkdirSync(cache, { recursive: true });
+    try { fs.writeFileSync(path.join(path.dirname(cache), ".gitignore"), "*\n", { flag: "wx" }); } catch {}
+    let meta;
+    try {
+      meta = JSON.parse(await get(registry.replace(/\/$/, "") + "/" + pkg.replace("/", "%2f") + "/" + version, "application/json"));
+    } catch (e) {
+      if (!(e instanceof NotFound)) throw e;
+      fs.mkdirSync(path.dirname(dir), { recursive: true });
+      fs.writeFileSync(dir + ".none", e.message + "\n");
+      process.stderr.write("webpod: " + e.message + "\n");
+      process.exitCode = 2;
+      return;
+    }
+    const tmp = dir + ".tmp-" + process.pid;
+    fs.rmSync(tmp, { recursive: true, force: true });
+    try {
+      await unpack(meta, tmp);
+      await install(tmp);
+    } catch (e) { fs.rmSync(tmp, { recursive: true, force: true }); throw e; }
     try { fs.renameSync(tmp, dir); } catch (e) { fs.rmSync(tmp, { recursive: true, force: true }); if (!fs.existsSync(path.join(dir, "package.json"))) throw e; }
   })().catch((e) => { process.stderr.write("webpod: " + (e && e.message || e) + "\n"); process.exitCode = 1; });
 }

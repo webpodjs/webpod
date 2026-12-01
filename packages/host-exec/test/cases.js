@@ -18,6 +18,9 @@ export const cases = [
   // The Worker's global self is a getter on WorkerGlobalScope.prototype: assigning it fails in strict code (vitest's jsdom
   // environment copies the window's keys onto globalThis, self among them). In node it is no global at all.
   { name: "self-assign", args: ["-e", "'use strict'; globalThis.self = 1; globalThis.location = 2; globalThis.name = 3; const l = location; delete globalThis.location; console.log(self, l, name, typeof location); globalThis.location = l; console.log(location)"], stdout: "1 2 3 undefined\n2\n" },
+  // An object made from the global's prototype reads all of its properties, as in node (jest 30's environment global is
+  // Object.create(Object.getPrototypeOf(globalThis)): the Worker's accessors there throw on another receiver).
+  { name: "global-proto-object", args: ["-e", "const o = Object.create(Object.getPrototypeOf(globalThis)), bad = []; for (let p = Object.getPrototypeOf(globalThis); p; p = Object.getPrototypeOf(p)) for (const k of Reflect.ownKeys(p)) { try { o[k]; } catch (e) { bad.push(String(k)); } } console.log(bad.join(' ') || 'none')"], stdout: "none\n" },
 
   // ---- worker_threads (src/impl-worker.js): each thread is a host Worker of its own ----
   {
@@ -661,6 +664,9 @@ export const cases = [
   },
 
   // ---- process ----
+  // navigator.language: ICU's default locale, from LC_ALL, LC_MESSAGES or LANG (emscripten reads navigator.languages: sharp)
+  { name: "default-locale", env: { LC_MESSAGES: "de_DE.UTF-8", LANG: "fr_FR.UTF-8" }, args: ["-p", "[navigator.language, navigator.languages.join()]"], stdout: "[ 'de-DE', 'de-DE' ]\n" },
+  { name: "default-locale-c", env: { LANG: "C.UTF-8" }, args: ["-p", "navigator.language"], stdout: "en-US\n" },
   { name: "process", args: ["-e", "console.log(process.platform, process.arch, process.version.startsWith('v22.'), typeof process.pid, process.cwd().endsWith('/process'), process.env.FOO, require('path').basename(process.execPath))"], env: { FOO: "bar" }, stdout: "linux x64 true number true bar node\n" },
   { name: "process-chdir", files: { "sub/.keep": "" }, args: ["-e", "process.chdir('sub'); console.log(process.cwd().endsWith('/process-chdir/sub')); try { process.chdir('nope') } catch (e) { console.log(e.code) }"], stdout: "true\nENOENT\n" },
   { name: "process-hrtime", args: ["-e", "const a = process.hrtime.bigint(); const t = Date.now(); while (Date.now() - t < 20); const d = Number(process.hrtime.bigint() - a) / 1e6; console.log(d >= 15 && d < 2000, typeof performance.now())"], stdout: "true number\n" },
@@ -781,6 +787,9 @@ export const cases = [
   { name: "ipc-send-handle", hostOnly: true, files: { "child.js": "process.on('message', () => {})" }, args: ["-e", "const c = require('child_process').fork('child.js'); const { Pipe, constants } = process.binding('pipe_wrap'); try { c.send('x', new Pipe(constants.SOCKET)) } catch (e) { console.log(e.code) } c.disconnect()"], stdout: "ERR_WEBPOD_HOST_UNSUPPORTED\n" },
 
   // ---- other modules on our bindings ----
+  // Buffers over shared memory decode as node's (the realm's TextDecoder takes no shared views): a napi-rs substitute's
+  // buffers are views of its wasm memory (@rspack/binding's source maps, rsbuild dev).
+  { name: "buffer-shared", args: ["-e", "const b = Buffer.from(new SharedArrayBuffer(8)); b.write('h\\u00e9llo'); const d = new TextDecoder(); console.log(JSON.stringify([b.toString('utf8', 0, 6), b.toString('ucs2', 0, 4), require('buffer').isUtf8(b), d.decode(b.subarray(0, 3), { stream: true }) + d.decode(b.subarray(3, 6)), new TextDecoder('latin1').decode(b.subarray(0, 3)), new (require('string_decoder').StringDecoder)('utf8').write(b.subarray(0, 6))]))"], stdout: '["h\u00e9llo","\uc368\u6ca9",true,"h\u00e9llo","h\u00c3\u00a9","h\u00e9llo"]\n' },
   { name: "zlib-crypto", args: ["-e", "const z = require('zlib'), c = require('crypto'); const s = 'abc'.repeat(1000); console.log(z.gunzipSync(z.gzipSync(s)).toString() === s, c.createHash('sha256').update('abc').digest('hex'), c.randomBytes(8).length)"], stdout: "true ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad 8\n" },
 
   // An executable substitute asked only its --version answers without fetching or running anything (esbuild's
@@ -798,7 +807,15 @@ export const cases = [
   },
 
   // ---- what host mode does not support says so (host only: native node loads the addon or fails otherwise) ----
+  // no global postMessage, in the process and in its threads, as in node (emscripten's pthreads look for one: sharp)
+  { name: "no-global-postmessage", args: ["-e", "const { Worker } = require('worker_threads'); console.log(typeof postMessage, 'postMessage' in globalThis); const w = new Worker(\"require('worker_threads').parentPort.postMessage(typeof postMessage + ' ' + ('postMessage' in globalThis))\", { eval: true }); w.on('message', (m) => { console.log(m); w.terminate() })"], stdout: "undefined false\nundefined false\n" },
   { name: "unsupported-addon", hostOnly: true, files: { "x.node": "not an addon" }, args: ["-e", "try { require('./x.node') } catch (e) { console.log(e.code) }"], stdout: "ERR_WEBPOD_HOST_UNSUPPORTED\n" },
+  // A napi-rs platform package's addon is replaced by <name>-wasm32-wasi of its version: without it installed and
+  // without a network to fetch it, the error names it; after output, the lookup itself is no side effect (rerun).
+  { name: "napi-rs-rule", hostOnly: true, files: { "node_modules/@x/y-linux-x64-gnu/package.json": '{"name":"@x/y-linux-x64-gnu","version":"1.2.3"}', "node_modules/@x/y-linux-x64-gnu/y.linux-x64-gnu.node": "not an addon" }, args: ["-e", "try { require('@x/y-linux-x64-gnu/y.linux-x64-gnu.node') } catch (e) { console.log(e.code, /@x\\/y-wasm32-wasi@1\\.2\\.3/.test(e.message)) }"], stdout: "ERR_WEBPOD_HOST_UNSUPPORTED true\n" },
+  { name: "napi-rs-rule-not-platform", hostOnly: true, files: { "node_modules/z/package.json": '{"name":"z","version":"1.0.0"}', "node_modules/z/z.node": "not an addon" }, args: ["-e", "try { require('z/z.node') } catch (e) { console.log(e.code, /no wasm substitute/.test(e.message)) }"], stdout: "ERR_WEBPOD_HOST_UNSUPPORTED true\n" },
+  // performance.timeOrigin (the milestones node's binding has; NaN broke emscripten's clock_time_get: sharp's wasm build)
+  { name: "perf-time-origin", args: ["-p", "[performance.timeOrigin > 1.7e12, Math.abs(performance.timeOrigin + performance.now() - Date.now()) < 100]"], stdout: "[ true, true ]\n" },
 
   // ---- process.kill: the process's own signals (npm run re-raises its script's SIGINT that way), other pids ----
   { name: "kill-self", args: ["-e", "const c = require('child_process').spawn(process.execPath, ['-e', \"process.kill(process.pid, 'SIGTERM'); setTimeout(() => console.log('alive'), 300)\"], { stdio: ['ignore', 'pipe', 'inherit'] }); let o = ''; c.stdout.on('data', (d) => (o += d)); c.on('close', (code, sig) => console.log(code, sig, JSON.stringify(o)))"], stdout: "null SIGTERM \"\"\n" },

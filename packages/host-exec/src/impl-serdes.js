@@ -54,6 +54,10 @@ const unclonable = [
   typeof WeakRef === "function" ? brand((v) => WeakRef.prototype.deref.call(v)) : () => false,
   typeof FinalizationRegistry === "function" ? brand((v) => FinalizationRegistry.prototype.unregister.call(v, {})) : () => false,
   (v) => ["Promise", "Arguments", "Generator", "AsyncGenerator", "Map Iterator", "Set Iterator", "Array Iterator", "String Iterator", "RegExp String Iterator", "Module"].includes(Object.prototype.toString.call(v).slice(8, -1)),
+  // WebAssembly objects (v8 writes a Module or a shared Memory only through a delegate node's Serializer lacks): a
+  // worker_threads message with one goes as the realm's structured clone (impl-messaging.js), as napi-rs's wasm
+  // threads' "load" ({ wasmModule, wasmMemory }) must.
+  (v) => Object.prototype.toString.call(v).startsWith("[object WebAssembly."),
 ];
 const INDEX = /^(?:0|[1-9]\d*)$/;
 const isIndex = (k) => INDEX.test(k) && Number(k) <= 2 ** 32 - 2;
