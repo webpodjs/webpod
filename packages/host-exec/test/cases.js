@@ -800,6 +800,8 @@ export const cases = [
   { name: "kill-self-zero", args: ["-e", "console.log(process.kill(process.pid, 0))"], stdout: "true\n" },
   { name: "kill-child", args: ["-e", "const c = require('child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)'], { stdio: 'ignore' }); setTimeout(() => process.kill(c.pid, 'SIGTERM'), 200); c.on('exit', (code, sig) => console.log(code, sig))"], stdout: "null SIGTERM\n" },
   // ---- the guest's libc (the image's musl): npm picks native optional dependencies the guest's node can load ----
+  // ... and process.execPath is an ELF whose interpreter is musl's (sass-embedded reads it to pick its compiler package)
+  { name: "execpath-elf", hostOnly: true, args: ["-e", "const b = require('fs').readFileSync(process.execPath); console.log(b.subarray(1, 4).toString(), b.includes('/lib/ld-musl-x86_64.so.1'))"], stdout: "ELF true\n" },
   { name: "report-libc", hostOnly: true, args: ["-p", "const r = process.report.getReport(); [r.header.glibcVersionRuntime, r.sharedObjects[0]].join(' ')"], stdout: " /lib/ld-musl-x86_64.so.1\n" },
   // ---- the fallback tables (start's guest: the image's and the learned one): a listed node child runs in the guest ----
   { name: "listed-child", hostOnly: true, shim: { guest: ["listed"] }, files: { "node_modules/listed/cli.js": "console.log('on the host')", "node_modules/other/cli.js": "console.log('on the host')" }, args: ["-e", "const { spawnSync } = require('child_process'); for (const p of ['listed', 'other']) { const r = spawnSync(process.execPath, ['node_modules/' + p + '/cli.js'], { encoding: 'utf8' }); console.log(p, r.status, r.stdout.trim(), /fallback table \\(listed\\)/.test(r.stderr)) }"], stdout: "listed 127  true\nother 0 on the host false\n" },
