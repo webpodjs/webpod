@@ -132,6 +132,11 @@ every commit.
   or the app's own) WebKit refused a Worker started from it again ("Worker load was blocked by
   Cross-Origin-Embedder-Policy"; pnpm's threads in host mode). The plugin's dev and preview
   servers set them on every response.
+- **The engine could stop at boot with "Out of bounds memory access"**: a race in
+  emscripten 3.1.50's synchronous proxied calls (the caller's context freed before the call was
+  signalled done) made WebKit's engine stop now and then under a full CPU (twice in 0.2.0-rc.0's e2e; the race is in
+  every engine so far); signalled before the unlock now, as emscripten does since PR (an engine
+  rebuild, `engines/qemu-wasm/emsdk-proxy-finish.patch`).
 
 ### Known issues
 
