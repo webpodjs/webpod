@@ -1,3 +1,4 @@
+import * as playwright from 'playwright';
 import { test, expect } from './fixtures';
 import { BASE, EXEC, ports } from './env';
 
@@ -96,4 +97,59 @@ test('execution origin: refused when same-site, not admitted, given functions, o
   console.log('frame gone ->', gone, `after ${Date.now() - t0} ms`);
   expect(gone).toMatch(/^ENGINE_UNAVAILABLE: execution origin .* stopped answering/);
   expect(await page.locator('iframe[title="webpod execution origin"]').count()).toBe(0);
+});
+
+// The guest's requests leave from the execution origin, which the app's cookies do not follow on
+// fetch (the net Worker omits credentials), but Firefox would send its SameSite-less ones with a
+// WebSocket: so the frame denies the app's origin to the guest. The app must have a name the guest
+// can use (not localhost, the guest's own): http://echo.webpod.test, a secure context by Firefox's
+// dom.securecontext.allowlist. Chromium's --unsafely-treat-insecure-origin-as-secure leaves the
+// Workers of the page's cross-origin frame without crypto.randomUUID (not a secure context), and
+// WebKit has no such switch; the deny route is the frame's and the net Worker's, the same code there.
+test('execution origin: the guest cannot reach the app origin, other origins it can', async ({ browserName }) => {
+  test.skip(!process.env.WEBPOD_E2E_POD, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
+  test.skip(browserName !== 'firefox', 'needs the app on a name the guest can use, in a secure context: Firefox only');
+  test.setTimeout(300_000);
+  const app = `http://echo.webpod.test:${ports.static}`;
+  const browser = await playwright.firefox.launch({ firefoxUserPrefs: { 'network.dns.localDomains': 'echo.webpod.test', 'dom.securecontext.allowlist': 'echo.webpod.test' } });
+  try {
+    const page = await browser.newPage();
+    await page.goto(`${app}/exec-security/egress.html`);
+    const r = await page.evaluate(() => (window as unknown as { __egress: Promise<Record<string, any>> }).__egress);
+    console.log(browserName, 'egress', JSON.stringify({ ...r, log: undefined }));
+    expect(r.error, r.log).toBeUndefined();
+    expect(r.other.code, r.other.out).toBe(0);
+    expect(r.other.out).toContain('"host":"echo.webpod.test:');
+    expect(r.app.code, r.app.out).not.toBe(0);
+    expect(r.cookies).toEqual([]);
+  } finally {
+    await browser.close();
+  }
+});
+
+// WebKit gives a cross-origin frame a tenth of the top origin's quota (Playwright's WPE: 100 MB,
+// Safari and iOS: GBs). A full origin is ENOSPC, in the guest and for the page, not EIO.
+test('execution origin: a full storage quota is ENOSPC (WebKit, 100 MB in a cross-origin frame)', async ({ page, browserName }) => {
+  test.skip(!process.env.WEBPOD_E2E_POD, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
+  test.skip(browserName !== 'webkit', 'only WebKit has a quota small enough to fill here');
+  test.setTimeout(300_000);
+  await page.goto(`/pod-live/index.html?exec=1&pod=e2e-quota-${Date.now()}`);
+  const ready = await page.evaluate(() => (window as unknown as { __ready: Promise<{ error?: string; log?: string }> }).__ready);
+  expect(ready.error, ready.log).toBeUndefined();
+  const guest = await page.evaluate(() => (window as any).__sh('dd if=/dev/urandom of=/workspace/big bs=1M count=160 2>&1; echo exit=$?; ls -l /workspace/big; rm -f /workspace/big') as Promise<string>);
+  console.log('guest dd:', guest);
+  // FS Workers before d263f2e (v0.1.2 included) report a full origin as EIO.
+  test.skip(/I\/O error/.test(guest), 'the staged FS Worker reports a full origin as EIO (before d263f2e): stage packages/fs-worker/dist');
+  expect(guest).toMatch(/No space left on device/);
+  const pageWrite = await page.evaluate(async () => {
+    const pod = (window as any).__pod;
+    const chunk = new Uint8Array(1 << 20);
+    crypto.getRandomValues(chunk.subarray(0, 65536));
+    let n = 0;
+    const body = new ReadableStream({ pull: (c) => (++n > 160 ? c.close() : c.enqueue(chunk.slice())) });
+    return pod.fs.writeFile('/workspace/big2', body).then(() => 'written', (e: { code?: string; message?: string }) => `${e.code}: ${e.message}`);
+  });
+  console.log('page write:', pageWrite);
+  expect(pageWrite).toMatch(/^ENOSPC/);
+  await page.evaluate(() => (window as any).__pod.dispose());
 });

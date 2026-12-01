@@ -71,7 +71,8 @@ await serve(() => createSecureServer({ cert: certs.cert, key: certs.key, allowHT
 await listen(createResolverProxy({ 'echo.webpod.test': '127.0.0.1' }), ports.proxy, '127.0.0.1');
 const pages = [`http://${host}:${ports.static}`, ...(host === 'localhost' ? [`http://127.0.0.1:${ports.static}`, `http://[::1]:${ports.static}`] : [])];
 await listen(createServer(createPreviewOriginHandler({ sdkDist, hosts: pages })), ports.preview, '127.0.0.1');
-await listen(createServer(createExecOriginHandler({ staticHandler, hosts: pages })), ports.exec, '127.0.0.1');
+// echo.webpod.test: the app on a name the guest can reach (exec-origin.spec.ts, the guest's egress).
+await listen(createServer(createExecOriginHandler({ staticHandler, hosts: [...pages, `http://echo.webpod.test:${ports.static}`] })), ports.exec, '127.0.0.1');
 console.log(
   `webpod e2e: static http://${host}:${ports.static}/ (/sdk/ = ${sdkDist})  echo http://${host}:${ports.echo}/  tls https://${host}:${ports.tls}/  proxy http://127.0.0.1:${ports.proxy}/  preview http://127.0.0.1:${ports.preview}/  exec http://127.0.0.1:${ports.exec}/`,
 );

@@ -1,0 +1,11 @@
+import { chromium, firefox, webkit } from 'playwright';
+const [,, name = 'chromium', path = '/exec-security/index.html', key = '__execSecurity'] = process.argv;
+const b = await ({ chromium, firefox, webkit })[name].launch();
+const page = await b.newPage();
+page.on('console', (m) => console.log('console', m.type(), m.text().slice(0, 300)));
+page.on('pageerror', (e) => console.log('pageerror', e.message));
+await page.goto('http://localhost:4173' + path);
+const r = await Promise.race([page.evaluate((k) => window[k], key), new Promise((r) => setTimeout(() => r('TIMEOUT'), 40000))]);
+console.log(JSON.stringify(r, null, 1).slice(0, 5000));
+if (r === 'TIMEOUT') console.log(await page.locator('pre').textContent(), page.frames().map((f) => f.url()));
+await b.close();
