@@ -29,6 +29,7 @@ function check(c, r) {
   if (c.fallback) { if (r.fallback?.rerun !== c.fallback.rerun) errs.push("fallback " + JSON.stringify(r.fallback ?? null) + ", expected rerun " + c.fallback.rerun); }
   else if (r.code !== (c.code ?? 0)) errs.push("exit code " + r.code + (r.signal ? " (" + r.signal + ")" : "") + ", expected " + (c.code ?? 0));
   if (c.stdout !== undefined && r.stdout !== c.stdout) errs.push("stdout " + JSON.stringify(r.stdout) + ", expected " + JSON.stringify(c.stdout));
+  if (c.pageOut !== undefined && r.page !== c.pageOut) errs.push("page " + JSON.stringify(r.page) + ", expected " + JSON.stringify(c.pageOut));
   // events: these of the Worker's messages, in this order (others may come between); absent: types never sent.
   let at = 0;
   for (const e of c.events ?? []) {

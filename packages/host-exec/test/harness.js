@@ -81,6 +81,8 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
       else if (m.type === "reap" || m.type === "kill") { kids.get(m.pid)?.terminate(); kids.delete(m.pid); }
       else if (m.type === "wasm-module") wasmModules[m.key] = m.module;
       else if (m.type === "trace") traces.push(Math.round(performance.now()) + " [" + m.pid + "] " + m.text);
+      else if (m.type === "listen") listen(spec.pid, m, ctl);
+      else if (m.type === "unlisten") { const p = listens.get(m.req); listens.delete(m.req); if (p !== undefined) netw?.postMessage({ type: "host-unlisten", id: spec.pid, port: p }); }
     };
     w.onerror = (e) => { sink?.({ type: "out", fd: 2, data: te.encode("[worker onerror] " + (e.message ?? e) + "\n") }); sink?.({ type: "exit", code: 70, signal: null }); };
     let net = null;
@@ -94,6 +96,36 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
     w.postMessage({ type: "boot", protocol: 1, mounts: [mount], ctl, pids, ...(spec.ppid !== 1 ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), wasmModules: { ...wasmModules }, ...(options ? { options } : {}) }, [mount.events, ...(net ? [net] : [])]);
     w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, ...spec.shim }, port ? [port] : []);
     return w;
+  };
+  // listen: only the net Worker here (no guest, no agent); the answer goes into the process's ctl.
+  const listens = new Map();
+  let nextListen = 0;
+  const listen = (id, m, ctl) => {
+    const req = ++nextListen;
+    const answer = (res) => {
+      const json = te.encode(JSON.stringify(res));
+      new DataView(ctl).setUint32(8, json.length, true);
+      new Uint8Array(ctl, 12).set(json);
+      const flag = new Int32Array(ctl, 0, 2);
+      Atomics.store(flag, 0, 1);
+      Atomics.notify(flag, 0);
+    };
+    if (!netw) return answer({ error: -95 });
+    const h = ({ data }) => {
+      if (data.type !== "host-listen" || data.req !== req) return;
+      netw.removeEventListener("message", h);
+      if (data.error) return answer({ error: -98 });
+      listens.set(req, data.port);
+      answer({ port: data.port, req });
+    };
+    netw.addEventListener("message", h);
+    netw.postMessage({ type: "host-listen", req, id, port: m.port });
+  };
+  /** A connection from the page to the net Worker (as pod.fetch and previews): a MessagePort, packages/net-worker. */
+  const inbound = () => {
+    const ch = new MessageChannel();
+    netw.postMessage({ type: "inbound", port: ch.port2 }, [ch.port2]);
+    return ch.port1;
   };
   const guest = (spec, port) => {
     // No guest here: what sh says for a missing command.
@@ -175,5 +207,5 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
     return { ...result, stdout: text(out[1]), stderr: text(out[2]), ms: Math.round(performance.now() - t0), events };
   };
   const close = () => { for (const w of workers) w.terminate(); fsw.terminate(); netw?.terminate(); };
-  return { run, close, traces };
+  return { run, close, traces, inbound };
 }

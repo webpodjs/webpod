@@ -67,16 +67,42 @@ export function createWorkspaceFs(port: MessagePort, options: WorkspaceFsOptions
   const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: unknown) => void }>();
   const watchers = new Set<{ path: string; recursive: boolean; listener: (events: FsEvent[]) => void }>();
 
+  // Page changes go to onPageChanges (the guest's replay) one batch at a time: those that come while a batch is
+  // out go together in the next, so a host process writing thousands of files makes a few guest round trips, not
+  // one per write. `queuedSeq`: the last seq of the queued ones, acknowledged once the guest has replayed them.
+  let queued: FsEvent[] = [];
+  let queuedSeq: number | undefined;
+  let inFlight = false;
+  const sendPageChanges = () => {
+    if (inFlight || queued.length === 0) return;
+    const batch = queued;
+    const seq = queuedSeq;
+    queued = [];
+    queuedSeq = undefined;
+    const done = options.onPageChanges?.(batch);
+    if (typeof (done as Promise<unknown> | undefined)?.then !== "function") return;
+    inFlight = true;
+    void (done as Promise<boolean | undefined>)
+      .then(
+        (replayed) => {
+          if (replayed && seq !== undefined && !closed) port.postMessage({ op: "replayed", args: [seq] });
+        },
+        () => {},
+      )
+      .finally(() => {
+        inFlight = false;
+        sendPageChanges();
+      });
+  };
+
   port.onmessage = ({ data }: MessageEvent) => {
     if (data?.type === "events") {
       const events = data.events as WireEvent[];
       const page = events.filter((e) => e.origin === "page").map(({ type, path }) => ({ type, path }));
-      const seq = data.seq as number | undefined;
-      const done = page.length ? options.onPageChanges?.(page) : undefined;
-      if (done && seq !== undefined) {
-        void done.then((replayed) => {
-          if (replayed && !closed) port.postMessage({ op: "replayed", args: [seq] });
-        });
+      if (page.length) {
+        queued.push(...page);
+        if (data.seq !== undefined) queuedSeq = data.seq as number;
+        sendPageChanges();
       }
       for (const w of watchers) {
         const mine = events.filter((e) => under(e.path, w.path, w.recursive)).map(({ type, path }) => ({ type, path }));

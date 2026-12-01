@@ -5,6 +5,7 @@
 import { execFileSync } from "node:child_process";
 import { readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { PRIVATE_PACKAGES } from "./packages.mjs";
 
 const [dir, version] = process.argv.slice(2);
 if (!dir || !version) {
@@ -34,8 +35,12 @@ for (const a of assets.filter((a) => a.startsWith("webpod-image-"))) {
   images[name] = { asset: a, source: image.source, rootSize: image.rootSize, bootSnapshot: boot ? { memory: boot.boot.memory, engine: boot.binding.engine, image: boot.binding.image } : null };
   if (boot && boot.binding.engine !== engineId) problems.push(`${name}: boot snapshot bound to ${boot.binding.engine}, engine is ${engineId}`);
 }
-const npm = assets.filter((a) => a.startsWith("webpodjs-") && a.endsWith(".tgz")).sort();
-const index = { version, engine: { asset: engineAsset, id: engineId, kernel: manifest.kernel ?? null }, images, npm };
+// npm: the published packages; packed: the private ones, only release assets (packages.mjs).
+const privateTgz = new Set(PRIVATE_PACKAGES.map((p) => `webpodjs-${p.dir}-${version}.tgz`));
+const tgz = assets.filter((a) => a.startsWith("webpodjs-") && a.endsWith(".tgz")).sort();
+const npm = tgz.filter((a) => !privateTgz.has(a));
+const packed = tgz.filter((a) => privateTgz.has(a));
+const index = { version, engine: { asset: engineAsset, id: engineId, kernel: manifest.kernel ?? null }, images, npm, packed };
 writeFileSync(join(dir, "release.json"), JSON.stringify(index, null, 2) + "\n");
 console.log(JSON.stringify(index, null, 2));
 if (problems.length) {

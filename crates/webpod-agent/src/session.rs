@@ -20,6 +20,7 @@ use crate::ca;
 use crate::fs::{self, Watches};
 use crate::hostexec;
 use crate::image;
+use crate::listen;
 use crate::ops;
 use crate::sys;
 
@@ -123,6 +124,7 @@ pub fn run<R: Read, W: Write + Send + 'static>(mut reader: R, writer: W) -> io::
     };
 
     hostexec::reset(true);
+    listen::reset();
     watches.stop_all();
     for proc in procs.lock().unwrap().values() {
         sys::kill(proc.pid, libc::SIGKILL as u8).ok();
@@ -147,7 +149,7 @@ fn write_loop<W: Write>(mut writer: W, rx: Receiver<Outgoing>) {
 }
 
 /// Words after the version in Hello's agent string name optional behaviour (docs/agent-protocol.md).
-const FEATURES: &str = "ca-gate fs-replay fs-sync mount-bind host-exec";
+const FEATURES: &str = "ca-gate fs-replay fs-sync mount-bind host-exec host-listen";
 
 fn hello() -> GuestMsg {
     GuestMsg::Hello {
@@ -219,6 +221,7 @@ fn handle(msg: HostMsg, procs: &Procs, watches: &Watches, out: &Out) {
         HostMsg::Resume => {
             reset(procs, watches);
             hostexec::reset(false);
+            listen::reset();
             out.send(hello()).ok();
         }
         HostMsg::Spawn(req) => {
@@ -337,6 +340,17 @@ fn handle(msg: HostMsg, procs: &Procs, watches: &Watches, out: &Out) {
         | HostMsg::HostStdinAck { .. }
         | HostMsg::HostTty { .. }
         | HostMsg::HostExited { .. }) => hostexec::handle(m),
+        // Inline: a HostUnlisten and the HostListen after it (vite's listen, close, listen) keep their order.
+        HostMsg::HostListen {
+            req,
+            addr,
+            port,
+            uid,
+        } => {
+            let (errno, port) = listen::listen(req, &addr, port, uid);
+            out.send(GuestMsg::HostListening { req, errno, port }).ok();
+        }
+        HostMsg::HostUnlisten { req } => listen::unlisten(req),
         HostMsg::Fs { req, op } => {
             let (out, watches) = (out.clone(), watches.clone());
             thread::spawn(move || {

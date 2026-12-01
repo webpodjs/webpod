@@ -71,6 +71,8 @@ export type HostMsg =
   | { type: "resume" }
   | { type: "reseed"; req: number; unixMs: number; entropy: Uint8Array }
   | { type: "mount"; req: number; source: string; target: string; fstype: string; options: string }
+  | { type: "hostListen"; req: number; addr: string; port: number; uid: number }
+  | { type: "hostUnlisten"; req: number }
   | HostModeMsg;
 
 /** Host mode (agents with `host-exec`, docs/agent-protocol.md "Host mode"): host -> guest. */
@@ -129,6 +131,7 @@ export type GuestMsg =
   | { type: "caInstalled"; req: number; bundle: string | null; warnings: string[] }
   | { type: "caSettled"; req: number; warnings: string[] }
   | { type: "result"; req: number; errno: number; message: string }
+  | { type: "hostListening"; req: number; errno: number; port: number }
   | GuestHostModeMsg;
 
 const encoder = new TextEncoder();
@@ -262,6 +265,12 @@ export function encodeHostMsg(msg: HostMsg): Uint8Array {
       break;
     case "mount":
       w.u8(0x0e).u32(msg.req).str(msg.source).str(msg.target).str(msg.fstype).str(msg.options);
+      break;
+    case "hostListen":
+      w.u8(0x18).u32(msg.req).str(msg.addr).u16(msg.port).u32(msg.uid);
+      break;
+    case "hostUnlisten":
+      w.u8(0x19).u32(msg.req);
       break;
     case "hostExecInfo":
       w.u8(0x11).strs(msg.runners).strs(msg.mounts).strs(msg.excludes);
@@ -483,6 +492,8 @@ export function decodeGuestMsg(body: Uint8Array): GuestMsg {
     }
     case 0x8c:
       return r.finish({ type: "result", req: r.u32(), errno: r.i32(), message: r.str() });
+    case 0x95:
+      return r.finish({ type: "hostListening", req: r.u32(), errno: r.i32(), port: r.u16() });
     case 0x8b: {
       const req = r.u32();
       const warnings = Array.from({ length: r.len() }, () => r.str());

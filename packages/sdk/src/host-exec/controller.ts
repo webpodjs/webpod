@@ -4,7 +4,7 @@ import type { BackendProcess, BackendSpawnRequest, ExitStatus, PodBackend, Signa
 import { SIGNAL_NUMBERS } from "../types.js";
 import { PipeWriter, createPipe } from "./pipe.js";
 import { hostPreflight } from "./preflight.js";
-import { type ChildSpec, type HostIdentity, type HostSession, PROTOCOL, type ProcessReport, SYNC_HEADER, type SyncResult, type WorkerToPage } from "./protocol.js";
+import { type ChildSpec, type HostIdentity, type HostSession, type ListenResult, PROTOCOL, type ProcessReport, SYNC_HEADER, type SyncResult, type WorkerToPage } from "./protocol.js";
 import { routeTopLevel } from "./route.js";
 import { ShimBridge, treeRoots } from "./shim.js";
 
@@ -33,6 +33,19 @@ export interface HostNet {
   /** `port` carries one process's sockets (lookup, connect, tls, data, ...) until `close(id)`. */
   open(id: string, port: MessagePort): void;
   close(id: string): void;
+  /**
+   * Connections to `port` (0: any free one) from the page and from the guest to the gateway go to
+   * socket `id` (`accept` on its port): the port, or rejects (EADDRINUSE).
+   */
+  listen?(id: string, port: number): Promise<number>;
+  unlisten?(id: string, port: number): void;
+}
+
+/** The guest side of a host process's port (the agent's HostListen, docs/agent-protocol.md "Host listen"). */
+export interface HostGuestPorts {
+  /** Holds addr:port in the guest for a process of `uid` (port 0: the guest picks): the port, or a Linux errno. */
+  listen(addr: string, port: number, uid: number): Promise<{ req: number; port: number } | { errno: number }>;
+  unlisten(req: number): void;
 }
 
 /** `Pod.boot({ hostExec })`: run node on the host instead of the guest (experimental, off by default). */
@@ -110,6 +123,8 @@ const DEFAULT_ENV = { PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/
 const ENOBUFS = -105;
 const ETIMEDOUT = -110;
 const ENOENT = -2;
+const EADDRINUSE = 98;
+const ENOTSUP = 95;
 const EXIT_FALLBACK = 70;
 const BOOT_TIMEOUT_MS = 30000;
 
@@ -124,6 +139,8 @@ export interface HostWorker {
   readonly ctl: SharedArrayBuffer;
   /** Its host socket on the net Worker, if any. */
   netId?: string;
+  /** Its listens: req -> port on the net Worker, and the agent's req. */
+  listens?: Map<number, { port: number; guest: number | null }>;
   /** Where its process's output and exit go (top level: the PodProcess; children report on their port). */
   report?: (m: WorkerToPage) => void;
   /** Fails its boot (while booting). */
@@ -159,6 +176,7 @@ export class HostExecController implements PodHostExec {
   #clients = 0;
   /** The fallback tables' patterns host processes route their node children by (the image's, the learned one). */
   #guestTable: string[] = [];
+  #listenReqs = 0;
   #tree: Promise<SharedArrayBuffer | ArrayBuffer | undefined> | undefined;
   /** The guest's node shim (agents with host-exec), when host mode is on. */
   #shim: ShimBridge | null = null;
@@ -385,7 +403,8 @@ export class HostExecController implements PodHostExec {
       const p = this.#warm.shift()!;
       this.#fill();
       try {
-        return await p;
+        const w = await p;
+        if (!w.dead) return w; // its session failed while it waited
       } catch (e) {
         this.#log("warn", `host-exec: pooled Worker failed: ${(e as Error).message}`);
       }
@@ -425,6 +444,8 @@ export class HostExecController implements PodHostExec {
     w.w.terminate();
     w.session.close();
     if (w.netId) this.#backend.hostNet?.close(w.netId);
+    for (const l of w.listens?.values() ?? []) if (l.guest !== null) this.#backend.hostListen?.unlisten(l.guest);
+    w.listens?.clear();
   }
 
   #fill(): void {
@@ -447,6 +468,12 @@ export class HostExecController implements PodHostExec {
     const url = this.#o.workerUrl!;
     const w = (this.#o.createWorker ?? ((u) => new Worker(u) as unknown as HostWorkerLike))(url);
     const rec: HostWorker = { w, session, ctl: new SharedArrayBuffer(SYNC_HEADER + (this.#o.syncBufferBytes ?? 16 << 20)), dead: false };
+    // Its 9P session failed in the FS Worker: the process ends (exit 70), the Worker is retired.
+    session.onerror = (message) => {
+      this.#log("warn", `host-exec: session ${client} failed: ${message}`);
+      if (rec.report) rec.report({ type: "error", message: `its file system session failed: ${message}` });
+      else this.#retire(rec);
+    };
     this.#workers.add(rec);
     const booted = new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error("no reply to boot")), BOOT_TIMEOUT_MS);
@@ -552,9 +579,79 @@ export class HostExecController implements PodHostExec {
         return;
       case "trace":
         return this.#log("debug", `host-exec [${m.pid}] ${m.text}`);
+      case "listen":
+        return void this.#listen(rec, m).then(
+          (r) => writeCtl(rec.ctl, r),
+          (e) => {
+            this.#log("warn", `host-exec: listen ${m.address}:${m.port}: ${(e as Error).message}`);
+            writeCtl(rec.ctl, { error: -ENOTSUP });
+          },
+        );
+      case "unlisten":
+        return this.#unlisten(rec, m.req);
       default:
         rec.report?.(m);
     }
+  }
+
+  /**
+   * A process listens: the net Worker takes the page's connections to the port, the agent holds it in the guest
+   * (and forwards the guest's). A fixed port is registered on the net Worker first, so the guest's first
+   * connection is not reset; port 0 needs the guest's pick first.
+   */
+  async #listen(rec: HostWorker, m: Extract<WorkerToPage, { type: "listen" }>): Promise<ListenResult> {
+    const net = this.#backend.hostNet;
+    if (!net?.listen || !net.unlisten || !rec.netId) return { error: -ENOTSUP };
+    const id = rec.netId;
+    const guest = this.#backend.hostListen ?? null;
+    const onNet = async (port: number): Promise<number | null> => {
+      try {
+        return await net.listen!(id, port);
+      } catch {
+        return null;
+      }
+    };
+    let port: number | null;
+    let held: number | null = null;
+    if (m.port === 0 && guest) {
+      const g = await guest.listen(m.address, 0, m.uid);
+      if ("errno" in g) return { error: -g.errno };
+      held = g.req;
+      port = await onNet(g.port);
+      if (port === null) {
+        guest.unlisten(g.req);
+        return { error: -EADDRINUSE };
+      }
+    } else {
+      port = await onNet(m.port);
+      if (port === null) return { error: -EADDRINUSE };
+      if (guest) {
+        const g = await guest.listen(m.address, port, m.uid).catch((e: Error) => {
+          net.unlisten!(id, port!);
+          throw e;
+        });
+        if ("errno" in g) {
+          net.unlisten(id, port);
+          return { error: -g.errno };
+        }
+        held = g.req;
+      }
+    }
+    if (rec.dead) {
+      if (held !== null) guest?.unlisten(held);
+      return { error: -ENOTSUP };
+    }
+    const req = ++this.#listenReqs;
+    (rec.listens ??= new Map()).set(req, { port, guest: held });
+    return { port, req };
+  }
+
+  #unlisten(rec: HostWorker, req: number): void {
+    const l = rec.listens?.get(req);
+    if (!l) return;
+    rec.listens!.delete(req);
+    if (rec.netId) this.#backend.hostNet?.unlisten?.(rec.netId, l.port);
+    if (l.guest !== null) this.#backend.hostListen?.unlisten(l.guest);
   }
 
   /** A child of a host process; `port` is its owner's end. Resolves once it is started. */
@@ -747,6 +844,17 @@ async function fetchShared(url: string, what: string): Promise<SharedArrayBuffer
   const sab = new SharedArrayBuffer(bytes.length);
   new Uint8Array(sab).set(bytes);
   return sab;
+}
+
+/** A listen's answer, for the Worker blocked on ctl. */
+function writeCtl(ctl: SharedArrayBuffer, res: ListenResult): void {
+  const json = te.encode(JSON.stringify(res));
+  new DataView(ctl).setUint32(SYNC_HEADER, json.length, true);
+  new Uint8Array(ctl, SYNC_HEADER + 4).set(json);
+  const i = new Int32Array(ctl, 0, 2);
+  Atomics.store(i, 1, 4 + json.length);
+  Atomics.store(i, 0, 1);
+  Atomics.notify(i, 0);
 }
 
 function writeSync(ctl: SharedArrayBuffer, res: SyncResult, segs: [number, Uint8Array][]): void {

@@ -194,13 +194,42 @@ pub struct PodVolumes {
     /// [`DataBackend::Memory`]: writes will not survive.
     pub ephemeral: bool,
     lock: Option<VolumeLock>,
+    /// Where `open` spent its time: `"manifest 12, probe 3, ..."` (ms per step; the FS Worker logs it).
+    pub timings: String,
+}
+
+/// Milliseconds per step, as `"name ms, ..."`.
+#[derive(Default)]
+struct Steps {
+    at: f64,
+    out: Vec<String>,
+}
+
+impl Steps {
+    fn start() -> Self {
+        Steps {
+            at: js_sys::Date::now(),
+            out: Vec::new(),
+        }
+    }
+    fn mark(&mut self, name: &str) {
+        let now = js_sys::Date::now();
+        self.out.push(format!("{name} {}", (now - self.at).round()));
+        self.at = now;
+    }
+    fn done(self) -> String {
+        self.out.join(", ")
+    }
 }
 
 impl PodVolumes {
     /// Opens a pod's volumes. Must run in the FS Worker (OPFS sync handles).
     pub async fn open(spec: &VolumeSpec) -> Result<Self> {
+        let mut steps = Steps::start();
         let manifest = Manifest::decode(&fetch_bytes(&spec.manifest_url).await?)?;
+        steps.mark("manifest");
         let sync = probe_opfs_sync().await;
+        steps.mark("probe");
         let cache = match sync {
             true => match OpfsChunkCache::open(CHUNK_CACHE_DIR).await {
                 Ok(c) => AnyChunkCache::Opfs(c),
@@ -208,6 +237,7 @@ impl PodVolumes {
             },
             false => AnyChunkCache::None(NoCache),
         };
+        steps.mark("cache");
         let fetcher = ImageFetcher::new(&spec.image_url, spec.packed_url.as_deref(), &manifest);
         let root = LazyImage::new(manifest, fetcher, cache, spec.memory_chunks);
 
@@ -219,9 +249,11 @@ impl PodVolumes {
                 data: memory(),
                 ephemeral: true,
                 lock: None,
+                timings: steps.done(),
             });
         }
         let lock = VolumeLock::try_acquire(&spec.lock_name()).await?;
+        steps.mark("lock");
         if lock.is_none() {
             return match spec.on_conflict {
                 OnConflict::Fail => Err(Error::Io(format!(
@@ -233,6 +265,7 @@ impl PodVolumes {
                     data: memory(),
                     ephemeral: true,
                     lock: None,
+                    timings: steps.done(),
                 }),
             };
         }
@@ -266,11 +299,13 @@ impl PodVolumes {
         } else {
             idb().await?
         };
+        steps.mark("data");
         Ok(Self {
             root,
             data,
             ephemeral: false,
             lock,
+            timings: steps.done(),
         })
     }
 

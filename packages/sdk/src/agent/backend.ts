@@ -97,6 +97,8 @@ export interface AgentBackend extends PodBackend {
   /** After restoring a memory snapshot: wall clock and RNG reseed (defaults: now, 64 random bytes). */
   reseed(unixMs?: number, entropy?: Uint8Array): Promise<void>;
   mount(source: string, target: string, fstype: string, options?: string): Promise<void>;
+  /** Host processes' ports held in the guest (agents with `host-listen`), else null. */
+  readonly hostListen: import("../host-exec/controller.js").HostGuestPorts | null;
   /** Host mode, when the agent has it (`host-exec`), else null. */
   readonly hostMode: HostModeChannel | null;
 }
@@ -265,6 +267,7 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
   const fsRequests = new Map<number, Deferred<FsReply>>();
   const caRequests = new Map<number, { installed: Deferred<CaInstallResult>; settled: Deferred<string[]> }>();
   const opRequests = new Map<number, Deferred<void>>();
+  const listenRequests = new Map<number, Deferred<{ req: number; port: number } | { errno: number }>>();
   const watches = new Map<number, (events: FsEventMsg[]) => void>();
   let nextReq = 1;
   let nextWatch = 1;
@@ -294,6 +297,8 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
     fsRequests.clear();
     for (const r of opRequests.values()) r.reject(error);
     opRequests.clear();
+    for (const r of listenRequests.values()) r.reject(error);
+    listenRequests.clear();
     for (const r of caRequests.values()) {
       r.installed.reject(error);
       r.settled.reject(error);
@@ -332,6 +337,12 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
       opRequests.delete(msg.req);
       if (msg.errno === 0) pending?.resolve();
       else pending?.reject(errnoError(msg.errno, msg.message || `errno ${msg.errno}`));
+      return;
+    }
+    if (msg.type === "hostListening") {
+      const pending = listenRequests.get(msg.req);
+      listenRequests.delete(msg.req);
+      pending?.resolve(msg.errno === 0 ? { req: msg.req, port: msg.port } : { errno: msg.errno });
       return;
     }
     if (msg.type === "caSettled") {
@@ -461,6 +472,24 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
     return pending.promise;
   };
 
+  const hostListen = /(^|\s)host-listen(\s|$)/.test(agent)
+    ? {
+        listen(addr: string, port: number, uid: number) {
+          const req = nextReq++;
+          const pending = new Deferred<{ req: number; port: number } | { errno: number }>();
+          listenRequests.set(req, pending);
+          send({ type: "hostListen", req, addr, port, uid }).catch((e) => {
+            listenRequests.delete(req);
+            pending.reject(e);
+          });
+          return pending.promise;
+        },
+        unlisten(req: number) {
+          void send({ type: "hostUnlisten", req }).catch(() => {});
+        },
+      }
+    : null;
+
   const hostMode: HostModeChannel | null = /(^|\s)host-exec(\s|$)/.test(agent)
     ? {
         send: (msg) => send(msg),
@@ -471,6 +500,7 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
 
   return {
     agent,
+    hostListen,
     hostMode,
     installCa,
     caSettled,

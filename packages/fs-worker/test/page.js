@@ -194,6 +194,12 @@ async function run() {
     const away = p9(74, p9tag++, u32(900), name, u32(900), name + ".~wp");
     const back = [p9(74, p9tag++, u32(900), name + ".~wp", u32(900), name), p9(120, p9tag++, u32(900))];
     let out = await p9x([walk, away]);
+    // A path that changed since (a host renamed or removed it first) is skipped, as the agent does.
+    if (out.some((m) => m[4] === 7 && new DataView(m.buffer, m.byteOffset).getUint32(7, true) === 2)) {
+      replayed.push({ path, backAt: performance.now(), ok: true, skipped: true });
+      await p9x([p9(120, p9tag++, u32(900))]);
+      return;
+    }
     // slow.txt: the guest takes 300 ms between renaming it away and back (rw*: 20 ms).
     if (name === "slow.txt") {
       slowAway(performance.now());
@@ -208,8 +214,11 @@ async function run() {
   const { port1, port2 } = new MessageChannel();
   wk.w.postMessage({ type: "fs-port", port: port2 }, [port2]);
   const pageChanges = [];
+  // watching = false: nothing watches in the guest, so the agent answers at once without renaming anything.
+  let watching = true;
   const fs = createWorkspaceFs(port1, { onPageChanges: (e) => {
     pageChanges.push(...e);
+    if (!watching) return new Promise((res) => setTimeout(() => res(true), 20));
     for (const c of e) if (c.type === "create") replay(c.path);
   } });
   const watched = [];
@@ -375,6 +384,28 @@ async function run() {
   check("host requests on paths being replayed wait for the replay (no ENOENT), and the guest replays them all", rwErrors.length === 0 &&
     rwReplayed.length === 2 * RW && rwReplayed.every((x) => x.ok), { rwErrors, replayed: rwReplayed.length, missing: [...Array(RW).keys()].flatMap((i) => [`rw${i}`, `rw${i}.r`]).filter((n) => !rwReplayed.some((x) => x.path === `/workspace/${n}`)) });
   for (let i = 0; i < RW; i++) await fs.rm(`/workspace/rw${i}.r`);
+  // Nothing watches in the guest (the agent skips the replays, answering after a guest round trip): the host does
+  // not wait for that answer. 1000 files as npm writes them: a temporary file created and written, then renamed
+  // into place (a by-name change of a path that was just created) and looked up, one batch each.
+  await fs.settle();
+  await replayQ;
+  watching = false;
+  const NW = 1000;
+  const nwErrors = [];
+  const nw0 = performance.now();
+  for (let i = 0; i < NW; i++) {
+    const n = `nw${i}`;
+    const rr = await hx(h1, [p9(110, 400, u32(0), u32(60), u16(0)), p9(14, 401, u32(60), n, u32(0o102), u32(0o644), u32(0xffffffff)),
+      p9(118, 402, u32(60), u64(0), u32(2), enc.encode("nw")), p9(120, 403, u32(60)), p9(74, 406, u32(0), n, u32(0), `${n}.f`),
+      p9(110, 404, u32(0), u32(61), u16(1), `${n}.f`), p9(120, 405, u32(61))]);
+    nwErrors.push(...rr.filter((m) => m[4] === 7).map((m) => [n, ecode(m)]));
+  }
+  const nwMs = (performance.now() - nw0) / NW;
+  timings.hostNoWatcherMsPerFile = Math.round(nwMs * 100) / 100;
+  check("without a guest watcher, host creates do not wait for the replay's answer (< 5 ms a file)", nwErrors.length === 0 && nwMs < 5, { nwErrors: nwErrors.slice(0, 5), msPerFile: nwMs });
+  await new Promise((res) => setTimeout(res, 100));
+  watching = true;
+  await hx(h1, [...Array(NW).keys()].map((i) => p9(76, 410 + (i % 1000), u32(0), `nw${i}.f`, u32(0))));
   // The event stream: every origin, the session's own changes included.
   await new Promise((res) => setTimeout(res, 50));
   const origins = new Set(hostEvents.map((e) => e.origin));

@@ -32,6 +32,8 @@ export interface HostSession extends HostSessionRef {
   readonly client: string;
   /** The FS Worker's change events for this session, for fs.watch. */
   readonly events?: MessagePort;
+  /** Set by the controller: the FS Worker reports this session failed (its process cannot go on). */
+  onerror?: ((message: string) => void) | null;
   /** Ends the session (the process is gone). Idempotent. */
   close(): void;
 }
@@ -46,7 +48,7 @@ export interface BootMessage {
   mounts: { prefix: string; session: HostSessionRef; events?: MessagePort }[];
   /** Compiled wasm Modules other processes made (key: the Worker's), so this one does not compile them again. */
   wasmModules?: Record<string, WebAssembly.Module>;
-  /** spawnSync results (see SYNC_HEADER). */
+  /** spawnSync and listen results (see SYNC_HEADER). */
   ctl: SharedArrayBuffer;
   /** Int32 [0]: the next pid, shared by every process of the pod (children take theirs with Atomics.add). */
   pids: SharedArrayBuffer;
@@ -124,7 +126,14 @@ export type WorkerToPage =
   | { type: "tty"; fd: number; raw: boolean }
   /** With stdinDemand: a read of fd 0 waits for up to bytes. */
   | { type: "stdin-want"; bytes: number }
-  | { type: "trace"; pid: number; text: string };
+  | { type: "trace"; pid: number; text: string }
+  /**
+   * The process listens (tcp_wrap's listen, blocking on ctl until the controller wrote a ListenResult):
+   * the guest's agent holds the port, the net Worker hands its connections over (`accept` on net).
+   */
+  | { type: "listen"; address: string; port: number; uid: number }
+  /** Ends the listen `req` of a ListenResult. */
+  | { type: "unlisten"; req: number };
 
 /** On a guest child's port, from its owner (a node child's stdin is its pipe; kill goes to the controller). */
 export type OwnerToGuestChild = { type: "stdin"; data: Uint8Array } | { type: "stdin-end" } | { type: "kill"; signal: string };
@@ -134,6 +143,9 @@ export type OwnerToGuestChild = { type: "stdin"; data: Uint8Array } | { type: "s
  * [u32 json length][json SyncResult][segments], each segment's bytes in order.
  */
 export const SYNC_HEADER = 8;
+
+/** listen's answer in ctl, in the layout of a SyncResult without segments. */
+export type ListenResult = { port: number; req: number } | { error: number };
 
 export interface SyncResult {
   pid: number;

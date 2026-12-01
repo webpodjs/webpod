@@ -28,14 +28,17 @@
 // - spinUs: after answering, the session's pump polls its ring this long before it sleeps
 //   (default HOST_SPIN_US; 0: no polling). A blocked client's next request usually follows at once.
 // Only the tab that holds the workspace serves host sessions. Without any, nothing changes.
-import init, { BlockVolumes, SnapshotStore, WorkspaceFs } from "./pkg/webpod_fs_wasm.js";
+import init, { BlockVolumes, SnapshotStore, WorkspaceFs, syncHandleRetries } from "./pkg/webpod_fs_wasm.js";
 import { RingConsumer, RingProducer, settleWaits, waitReadable, waitWritable } from "./abi/index.js";
 import { Replays } from "./replays.js";
 import { serveWorkspace } from "./rpc.js";
 import { HELLO_TIMEOUT_MS, WorkspaceClient, WorkspaceHost, tabLock } from "./tabs.js";
 
 const COMPLETION_HEADER = 12;
-const ready = init();
+/** When this Worker started and its wasm was ready (init's timing log line). */
+const started = performance.now();
+let wasmReady = 0;
+const ready = init().then((v) => ((wasmReady = performance.now()), v));
 let volumes = null;
 /** WorkspaceFs, or a WorkspaceClient while another tab of the pod holds the workspace. */
 let workspace = null;
@@ -148,8 +151,9 @@ function flushEvents() {
   if (all.length && hosts.size) toHosts(all);
   const raw = all.filter((e) => !isHidden(e.path));
   host?.broadcast(raw);
-  // Other tabs' changes (page:<tab>, guest:<tab>) are, to this guest, made behind it like the page's.
-  const local = raw.map((e) => (e.origin === "page" || e.origin === "guest" ? e : { ...e, origin: "page" }));
+  // Other tabs' changes (page:<tab>, guest:<tab>) are, to this guest, made behind it like the page's; so are host
+  // processes' (host:<client>), whose replays only become pending once the guest starts them (replays.js).
+  const local = raw.map((e) => (e.origin === "page" || e.origin === "guest" ? e : { ...e, origin: "page", ...(e.origin.startsWith("host:") ? { host: true } : {}) }));
   const events = replays.record(local, guestMounted);
   if (events.length) for (const b of broadcasts) b(events, replays.seq);
 }
@@ -232,9 +236,11 @@ function clearOf(paths, read) {
 
 async function onInit(m) {
   if (typeof m.constrained === "boolean") constrainedHint = m.constrained;
+  const t0 = performance.now();
   // The packed image (webpod-build writes <image>.wpz) is read instead of the blob when present.
   const packedUrl = m.packedUrl === false ? null : (m.packedUrl ?? `${m.imageUrl}.wpz`);
   volumes = await BlockVolumes.open(m.podId, m.imageUrl, m.manifestUrl ?? "", m.dataSize, m.dataBackend ?? "auto", m.onConflict ?? "fail", packedUrl);
+  const tVolumes = performance.now();
   // indirect: large reads and writes may pass their data by descriptor into the engine memory
   // (docs/design/blk-indirect.md); the host enables it in the engine's device spec.
   const devices = [
@@ -242,6 +248,7 @@ async function onInit(m) {
     { serial: "webpod-data", sizeBytes: volumes.dataSize, readOnly: false, indirect: true },
   ];
   let wsEphemeral = "";
+  let tWorkspace = tVolumes;
   if (m.workspace !== false) {
     const w = m.workspace ?? {};
     const msize = w.msize ?? 512 * 1024;
@@ -268,6 +275,7 @@ async function onInit(m) {
     // Also gives up replays without progress, waking what waits for them.
     setInterval(flushEvents, 30);
     setInterval(() => workspace?.sync().catch((e) => log("warn", `workspace sync: ${e?.message ?? e}`)), 1000);
+    tWorkspace = performance.now();
   }
   // Snapshots live in OPFS; without it (e.g. WebKit temporary profiles) they are unavailable.
   snapshots = await SnapshotStore.open(m.podId).catch((e) => {
@@ -279,6 +287,12 @@ async function onInit(m) {
   // dataFresh: nothing was ever written to the data disk (a new pod, not restored), so a boot
   // snapshot's data disk can replace it.
   const dataFresh = volumes.dataFresh && !m.restore;
+  // Where an init's time goes (iOS took 200-400 ms more in 0.1.3 than in 0.1.2), with
+  // the sync access handles Safari refused and the retries' waits.
+  const ms = (a, b) => Math.round(b - a);
+  const [retries, waited] = syncHandleRetries();
+  const openRetried = workspace?.contentStats?.()?.failures?.openRetried ?? 0;
+  log("info", `init ${ms(t0, performance.now())} ms (wasm ready ${ms(started, wasmReady)} ms after start): volumes ${ms(t0, tVolumes)} (${volumes.openTimings ?? ""}), workspace ${ms(tVolumes, tWorkspace)}, snapshots ${ms(tWorkspace, performance.now())}; sync handles retried ${retries} (${waited} ms), workspace opens retried ${openRetried}`);
   post({ type: "volumes", devices, ephemeral: { data: dataEphemeral, workspace: wsEphemeral }, dataFresh });
   if (m.prefetch !== false) prefetch(typeof m.prefetch === "string" ? m.prefetch : `${m.imageUrl}.prefetch.json`);
 }

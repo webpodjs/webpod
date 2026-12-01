@@ -10,9 +10,18 @@
 // (`clear`; reads only on the path itself, and a directory listing shows the page's view instead:
 // `pendingType`), and settle (before a guest process starts) waits for the replays (`settle`).
 // The guest's own replay events are not reported to watchers.
+//
+// A host process's change (e.host) is not pending from the start: the guest may never replay it (the agent skips
+// replays while nothing watches), and a host process must not wait for the agent's answer, a guest round trip,
+// for every file it writes (npm install). It is expected instead, and becomes pending only when the guest starts
+// to replay it (its first replay event: the file renamed to <path>.~wp, a deleted path made again); from then on
+// host operations on the path wait as the page's do. Expected replays are given up after EXPECT_TIMEOUT_MS or
+// when the agent answers past them (replayed). settle does not wait for them.
 
 /** Pending replays are given up after this long without progress (no agent replaying them). */
 export const REPLAY_TIMEOUT_MS = 2000;
+/** Expected (not started) replays of host changes are forgotten after this long. */
+export const EXPECT_TIMEOUT_MS = 60000;
 
 /** The agent's temporary names (`<path>.~wp`): never reported. */
 const TMP = ".~wp";
@@ -24,9 +33,21 @@ export function related(a, b) {
   return long.startsWith(short.endsWith("/") ? short : `${short}/`);
 }
 
+/**
+ * The guest's event `e` is the first of the replay of host change `x`: a created file renamed away (<path>.~wp
+ * appears, or the path goes), a deleted path made again, a created directory made again or touched.
+ */
+function startsReplay(x, e, tmp) {
+  if (x.type === "delete") return !tmp && e.type === "create";
+  if (x.need.length === 2) return !tmp;
+  return (tmp && e.type === "create") || (!tmp && e.type === "delete");
+}
+
 export class Replays {
   /** path -> { type, seq, at, need: alternatives, each the guest events that together complete it, seen } */
   #pending = new Map();
+  /** path -> the same, for host changes whose replay has not started (see above) */
+  #expected = new Map();
   /** { paths, read, resolve } (clear) or { upTo, resolve } (settle) */
   #waiters = [];
   #seq = 0;
@@ -52,6 +73,7 @@ export class Replays {
   replayed(seq) {
     const now = this.now();
     for (const [path, p] of this.#pending) if (p.seq <= seq) this.#pending.delete(path);
+    for (const [path, p] of this.#expected) if (p.seq <= seq) this.#expected.delete(path);
     this.#progress = now;
     this.#update(now);
   }
@@ -68,14 +90,32 @@ export class Replays {
       if (e.origin === "page") {
         if (replayed && e.type !== "modify") {
           const need = e.type === "delete" ? [["delete"]] : e.dir ? [["create"], ["modify"]] : [["create", "tmp-delete"]];
-          this.#pending.set(e.path, { type: e.type, seq: ++this.#seq, at: now, need, seen: new Set() });
+          const r = { type: e.type, seq: ++this.#seq, at: now, need, seen: new Set() };
+          if (e.host) {
+            this.#expected.set(e.path, r);
+            this.#pending.delete(e.path);
+          } else {
+            this.#pending.set(e.path, r);
+            this.#expected.delete(e.path);
+          }
         }
-        out.push(e);
+        const { host, ...rest } = e;
+        out.push(host === undefined ? e : rest);
         continue;
       }
       const tmp = e.path.endsWith(TMP);
       const path = tmp ? e.path.slice(0, -TMP.length) : e.path;
-      const r = this.#pending.get(path);
+      let r = this.#pending.get(path);
+      if (!r) {
+        // The guest starts to replay a host change: from now on it is pending.
+        const x = this.#expected.get(path);
+        if (x && startsReplay(x, e, tmp)) {
+          this.#expected.delete(path);
+          x.at = now;
+          this.#pending.set(path, x);
+          r = x;
+        }
+      }
       if (!r) {
         if (!tmp) out.push(e);
         continue;
@@ -84,6 +124,7 @@ export class Replays {
       r.seen.add(tmp ? `tmp-${e.type}` : e.type);
       if (r.need.some((keys) => keys.every((k) => r.seen.has(k)))) {
         for (const [q, p] of this.#pending) if (p.seq <= r.seq) this.#pending.delete(q);
+        for (const [q, p] of this.#expected) if (p.seq <= r.seq) this.#expected.delete(q);
         this.#progress = now;
       }
     }
@@ -131,6 +172,7 @@ export class Replays {
   }
 
   #update(now) {
+    for (const [path, p] of this.#expected) if (now - p.at > EXPECT_TIMEOUT_MS) this.#expected.delete(path);
     let first = Infinity;
     for (const [path, p] of this.#pending) {
       if (now - Math.max(p.at, this.#progress) > REPLAY_TIMEOUT_MS) this.#pending.delete(path);

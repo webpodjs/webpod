@@ -176,6 +176,10 @@ pub enum HostEvent {
     End(HostConnId),
     /// Refused or reset; the id is gone. The reason says why (routing policy, unsupported).
     Reset(HostConnId, String),
+    /// A connection to a port the host listens on ([`NetStack::host_listen`]): from the page
+    /// ([`NetStack::inbound_connect`]) or from the guest to the gateway. It comes before any other
+    /// event of the id, which is then used like one of [`NetStack::host_connect`].
+    Accept(HostConnId, u16),
 }
 
 /// Unacknowledged bytes towards a host connection before the gateway stops sending.
@@ -189,6 +193,9 @@ struct HostPipe {
     eof_in: bool,
     /// The process destroyed the connection.
     aborted: bool,
+    /// The process closed the connection after its FIN (close(2) after shutdown): what it sent is still
+    /// delivered, what would reach it is dropped, nothing more is reported.
+    closed: bool,
     /// We sent End.
     sent_end: bool,
     unacked: usize,
@@ -252,6 +259,9 @@ impl FlowIo for HostIo<'_> {
         !self.pipe.sent_end && !self.pipe.aborted
     }
     fn send(&mut self, data: &[u8]) -> usize {
+        if self.pipe.closed {
+            return data.len();
+        }
         let n = data
             .len()
             .min(HOST_WINDOW.saturating_sub(self.pipe.unacked));
@@ -263,7 +273,7 @@ impl FlowIo for HostIo<'_> {
         n
     }
     fn abort(&mut self, reason: Option<&str>) {
-        if !self.pipe.aborted {
+        if !self.pipe.aborted && !self.pipe.closed {
             self.events.push(HostEvent::Reset(
                 self.id,
                 reason.unwrap_or("connection reset").into(),
@@ -271,7 +281,9 @@ impl FlowIo for HostIo<'_> {
         }
     }
     fn close(&mut self) {
-        self.events.push(HostEvent::End(self.id));
+        if !self.pipe.closed {
+            self.events.push(HostEvent::End(self.id));
+        }
         self.pipe.sent_end = true;
     }
 }
@@ -296,12 +308,44 @@ pub enum InboundEvent {
     Reset(InboundId),
 }
 
+impl Inbound {
+    fn new(side: InboundSide) -> Self {
+        Self {
+            side,
+            connected: false,
+            readable_notified: false,
+            eof_notified: false,
+            want_write: false,
+        }
+    }
+}
+
 struct Inbound {
-    handle: SocketHandle,
+    side: InboundSide,
     connected: bool,
     readable_notified: bool,
     eof_notified: bool,
     want_write: bool,
+}
+
+/// Where an inbound connection goes: a guest port, or a port the host listens on.
+#[derive(Clone, Copy)]
+enum InboundSide {
+    Guest(SocketHandle),
+    Host(HostConnId),
+}
+
+/// A guest connection to the gateway on a port the host listens on (the agent's forwarder of the
+/// guest's localhost, docs/agent-protocol.md HostListen), spliced to a host connection.
+struct Splice {
+    tuple: Tuple,
+    created: Instant,
+    /// Set once the guest's handshake completed and the host was told.
+    conn: Option<HostConnId>,
+    /// The guest's FIN was passed on.
+    sent_end: bool,
+    /// The process's FIN was passed on.
+    closed: bool,
 }
 
 /// The parts of a [`Flow`] an egress completion may touch.
@@ -448,6 +492,9 @@ pub struct NetStack {
     host_events: Vec<HostEvent>,
     inbound: HashMap<InboundId, Inbound>,
     inbound_events: Vec<InboundEvent>,
+    /// Ports host processes listen on.
+    host_listeners: std::collections::BTreeSet<u16>,
+    splices: HashMap<SocketHandle, Splice>,
     /// Aborted inbound sockets waiting for their RST to be sent.
     orphans: Vec<SocketHandle>,
     /// Guest UDP flows relayed through the egress, and their stream ids.
@@ -518,6 +565,8 @@ impl NetStack {
             host_events: Vec::new(),
             inbound: HashMap::new(),
             inbound_events: Vec::new(),
+            host_listeners: Default::default(),
+            splices: HashMap::new(),
             orphans: Vec::new(),
             udp_flows: HashMap::new(),
             udp_streams: HashMap::new(),
@@ -701,6 +750,7 @@ impl NetStack {
         self.iface.poll(now, &mut self.device, &mut self.sockets);
         self.service_udp();
         self.service_flows(egress);
+        self.service_splices();
         self.iface.poll(now, &mut self.device, &mut self.sockets);
         self.service_inbound();
         while let Some(frame) = self.device.tx.pop_front() {
@@ -729,11 +779,21 @@ impl NetStack {
 
     // ---- inbound: host -> guest connections --------------------------------------------
 
-    /// Open a TCP connection from the gateway to `port` on the guest. Progress is reported by
+    /// Open a TCP connection from the gateway to `port` on the guest, or to the host process
+    /// listening on `port` ([`Self::host_listen`]). Progress is reported by
     /// [`Self::inbound_events`] after the next polls.
     pub fn inbound_connect(&mut self, port: u16) -> InboundId {
         let id = InboundId(self.next_id);
         self.next_id += 1;
+        if self.host_listeners.contains(&port) {
+            let conn = HostConnId(self.next_id);
+            self.next_id += 1;
+            self.host_pipes.insert(conn, HostPipe::default());
+            self.host_events.push(HostEvent::Accept(conn, port));
+            self.inbound
+                .insert(id, Inbound::new(InboundSide::Host(conn)));
+            return id;
+        }
         let mut socket = tcp::Socket::new(
             tcp::SocketBuffer::new(vec![0; self.config.tcp_rx_buffer]),
             tcp::SocketBuffer::new(vec![0; self.config.tcp_tx_buffer]),
@@ -751,16 +811,8 @@ impl NetStack {
             return id;
         }
         let handle = self.sockets.add(socket);
-        self.inbound.insert(
-            id,
-            Inbound {
-                handle,
-                connected: false,
-                readable_notified: false,
-                eof_notified: false,
-                want_write: false,
-            },
-        );
+        self.inbound
+            .insert(id, Inbound::new(InboundSide::Guest(handle)));
         id
     }
 
@@ -775,18 +827,31 @@ impl NetStack {
         let Some(c) = self.inbound.get_mut(&id) else {
             return Vec::new();
         };
-        let socket = self.sockets.get_mut::<tcp::Socket>(c.handle);
         let mut out = Vec::new();
-        while out.len() < max && socket.can_recv() {
-            let want = max - out.len();
-            let _ = socket.recv(|buf| {
-                let n = buf.len().min(want);
-                out.extend_from_slice(&buf[..n]);
-                (n, ())
-            });
-        }
-        if !socket.can_recv() {
-            c.readable_notified = false;
+        match c.side {
+            InboundSide::Host(conn) => {
+                if let Some(p) = self.host_pipes.get_mut(&conn) {
+                    let n = max.min(p.inbox.len());
+                    out.extend(p.inbox.drain(..n));
+                    if p.inbox.is_empty() {
+                        c.readable_notified = false;
+                    }
+                }
+            }
+            InboundSide::Guest(handle) => {
+                let socket = self.sockets.get_mut::<tcp::Socket>(handle);
+                while out.len() < max && socket.can_recv() {
+                    let want = max - out.len();
+                    let _ = socket.recv(|buf| {
+                        let n = buf.len().min(want);
+                        out.extend_from_slice(&buf[..n]);
+                        (n, ())
+                    });
+                }
+                if !socket.can_recv() {
+                    c.readable_notified = false;
+                }
+            }
         }
         out
     }
@@ -797,11 +862,28 @@ impl NetStack {
         let Some(c) = self.inbound.get_mut(&id) else {
             return 0;
         };
-        let socket = self.sockets.get_mut::<tcp::Socket>(c.handle);
-        let n = if socket.may_send() {
-            socket.send_slice(data).unwrap_or(0)
-        } else {
-            0
+        let n = match c.side {
+            InboundSide::Host(conn) => match self.host_pipes.get_mut(&conn) {
+                Some(p) if p.closed => data.len(),
+                Some(p) if !p.sent_end && !p.aborted => {
+                    let n = data.len().min(HOST_WINDOW.saturating_sub(p.unacked));
+                    if n > 0 {
+                        self.host_events
+                            .push(HostEvent::Data(conn, data[..n].to_vec()));
+                        p.unacked += n;
+                    }
+                    n
+                }
+                _ => 0,
+            },
+            InboundSide::Guest(handle) => {
+                let socket = self.sockets.get_mut::<tcp::Socket>(handle);
+                if socket.may_send() {
+                    socket.send_slice(data).unwrap_or(0)
+                } else {
+                    0
+                }
+            }
         };
         if n < data.len() {
             c.want_write = true;
@@ -811,36 +893,76 @@ impl NetStack {
 
     /// Free space in the send buffer of an inbound connection.
     pub fn inbound_send_capacity(&self, id: InboundId) -> usize {
-        self.inbound.get(&id).map_or(0, |c| {
-            let s = self.sockets.get::<tcp::Socket>(c.handle);
-            if s.may_send() {
-                s.send_capacity() - s.send_queue()
-            } else {
-                0
+        self.inbound.get(&id).map_or(0, |c| match c.side {
+            InboundSide::Host(conn) => self.host_pipes.get(&conn).map_or(0, |p| {
+                if p.closed {
+                    HOST_WINDOW
+                } else if p.sent_end || p.aborted {
+                    0
+                } else {
+                    HOST_WINDOW.saturating_sub(p.unacked)
+                }
+            }),
+            InboundSide::Guest(handle) => {
+                let s = self.sockets.get::<tcp::Socket>(handle);
+                if s.may_send() {
+                    s.send_capacity() - s.send_queue()
+                } else {
+                    0
+                }
             }
         })
     }
 
     /// Close the sending side (FIN). Reading continues until [`InboundEvent::Closed`].
     pub fn inbound_close(&mut self, id: InboundId) {
-        if let Some(c) = self.inbound.get(&id) {
-            self.sockets.get_mut::<tcp::Socket>(c.handle).close();
+        match self.inbound.get(&id).map(|c| c.side) {
+            Some(InboundSide::Host(conn)) => {
+                if let Some(p) = self.host_pipes.get_mut(&conn) {
+                    if !p.sent_end && !p.aborted {
+                        p.sent_end = true;
+                        if !p.closed {
+                            self.host_events.push(HostEvent::End(conn));
+                        }
+                    }
+                }
+            }
+            Some(InboundSide::Guest(handle)) => {
+                self.sockets.get_mut::<tcp::Socket>(handle).close();
+            }
+            None => {}
         }
     }
 
     /// Reset and forget the connection.
     pub fn inbound_abort(&mut self, id: InboundId) {
-        if let Some(c) = self.inbound.remove(&id) {
-            self.sockets.get_mut::<tcp::Socket>(c.handle).abort();
-            // Let the RST go out on the next poll; the socket is removed when it is closed.
-            self.orphans.push(c.handle);
+        let Some(c) = self.inbound.remove(&id) else {
+            return;
+        };
+        match c.side {
+            InboundSide::Host(conn) => {
+                if let Some(p) = self.host_pipes.remove(&conn) {
+                    if !p.aborted && !p.closed {
+                        self.host_events
+                            .push(HostEvent::Reset(conn, "connection reset".into()));
+                    }
+                }
+            }
+            InboundSide::Guest(handle) => {
+                self.sockets.get_mut::<tcp::Socket>(handle).abort();
+                // Let the RST go out on the next poll; the socket is removed when it is closed.
+                self.orphans.push(handle);
+            }
         }
     }
 
     fn service_inbound(&mut self) {
         let mut gone = Vec::new();
         for (id, c) in self.inbound.iter_mut() {
-            let socket = self.sockets.get_mut::<tcp::Socket>(c.handle);
+            let InboundSide::Guest(handle) = c.side else {
+                continue;
+            };
+            let socket = self.sockets.get_mut::<tcp::Socket>(handle);
             let state = socket.state();
             if !c.connected && socket.may_send() {
                 c.connected = true;
@@ -877,10 +999,15 @@ impl NetStack {
             }
         }
         for id in gone {
-            if let Some(c) = self.inbound.remove(&id) {
-                self.sockets.remove(c.handle);
+            if let Some(Inbound {
+                side: InboundSide::Guest(handle),
+                ..
+            }) = self.inbound.remove(&id)
+            {
+                self.sockets.remove(handle);
             }
         }
+        self.service_host_inbound();
         let sockets = &mut self.sockets;
         self.orphans.retain(|h| {
             let s = sockets.get::<tcp::Socket>(*h);
@@ -895,6 +1022,170 @@ impl NetStack {
             }
             !done
         });
+    }
+
+    /// Inbound connections to host listeners: the host pipe is the other end.
+    fn service_host_inbound(&mut self) {
+        let mut gone = Vec::new();
+        for (id, c) in self.inbound.iter_mut() {
+            let InboundSide::Host(conn) = c.side else {
+                continue;
+            };
+            let Some(p) = self.host_pipes.get(&conn) else {
+                gone.push(*id);
+                continue;
+            };
+            if p.aborted {
+                self.inbound_events.push(InboundEvent::Reset(*id));
+                gone.push(*id);
+                continue;
+            }
+            if !c.connected {
+                c.connected = true;
+                self.inbound_events.push(InboundEvent::Connected(*id));
+            }
+            if !p.inbox.is_empty() && !c.readable_notified {
+                c.readable_notified = true;
+                self.inbound_events.push(InboundEvent::Readable(*id));
+            }
+            if c.want_write && !p.sent_end && (p.closed || p.unacked < HOST_WINDOW) {
+                c.want_write = false;
+                self.inbound_events.push(InboundEvent::Writable(*id));
+            }
+            if p.eof_in && p.inbox.is_empty() && !c.eof_notified {
+                c.eof_notified = true;
+                self.inbound_events.push(InboundEvent::Closed(*id));
+            }
+            if c.eof_notified && (p.sent_end || p.closed) {
+                gone.push(*id);
+            }
+        }
+        for id in gone {
+            if let Some(Inbound {
+                side: InboundSide::Host(conn),
+                ..
+            }) = self.inbound.remove(&id)
+            {
+                self.host_pipes.remove(&conn);
+            }
+        }
+    }
+
+    // ---- host listeners: ports of host processes -------------------------
+
+    /// A host process listens on `port` (0: any free one): connections to it from the page
+    /// ([`Self::inbound_connect`]) and from the guest to the gateway's address go to the host
+    /// as [`HostEvent::Accept`] instead of the guest. Returns the port, or Err("EADDRINUSE") when
+    /// a host process listens on it already.
+    pub fn host_listen(&mut self, port: u16) -> Result<u16, String> {
+        let port = if port == 0 {
+            let from = u32::from(self.next_ephemeral);
+            (0..28232u32)
+                .map(|i| (32768 + (i + from) % 28232) as u16)
+                .find(|p| !self.host_listeners.contains(p))
+                .ok_or_else(|| "EADDRINUSE".to_string())?
+        } else {
+            port
+        };
+        if !self.host_listeners.insert(port) {
+            return Err("EADDRINUSE".into());
+        }
+        Ok(port)
+    }
+
+    /// The host stops listening on `port`; accepted connections go on.
+    pub fn host_unlisten(&mut self, port: u16) {
+        self.host_listeners.remove(&port);
+    }
+
+    /// Guest connections to the gateway on host-listened ports.
+    fn service_splices(&mut self) {
+        let mut gone = Vec::new();
+        for (handle, s) in self.splices.iter_mut() {
+            let socket = self.sockets.get_mut::<tcp::Socket>(*handle);
+            match socket.state() {
+                tcp::State::Listen | tcp::State::SynReceived => {
+                    if self.now - s.created > HANDSHAKE_TIMEOUT {
+                        gone.push((*handle, false));
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            let conn = match s.conn {
+                Some(c) => c,
+                None => {
+                    if !self.host_listeners.contains(&s.tuple.1.port) {
+                        socket.abort();
+                        gone.push((*handle, true));
+                        continue;
+                    }
+                    let c = HostConnId(self.next_id);
+                    self.next_id += 1;
+                    self.host_pipes.insert(c, HostPipe::default());
+                    self.host_events.push(HostEvent::Accept(c, s.tuple.1.port));
+                    s.conn = Some(c);
+                    c
+                }
+            };
+            let Some(p) = self.host_pipes.get_mut(&conn) else {
+                socket.abort();
+                gone.push((*handle, true));
+                continue;
+            };
+            if p.aborted {
+                socket.abort();
+                self.host_pipes.remove(&conn);
+                gone.push((*handle, true));
+                continue;
+            }
+            // Guest -> host, within the process's window.
+            let mut io = HostIo {
+                id: conn,
+                pipe: p,
+                events: &mut self.host_events,
+            };
+            let mut buf = Vec::new();
+            let room = HOST_WINDOW.saturating_sub(io.pipe.unacked);
+            if room > 0 {
+                FlowIo::recv(socket, &mut buf, room);
+            }
+            if !buf.is_empty() {
+                io.send(&buf);
+            }
+            if !socket.may_recv() && !socket.can_recv() && !s.sent_end {
+                s.sent_end = true;
+                io.close();
+            }
+            // Host -> guest.
+            if !io.pipe.inbox.is_empty() && socket.may_send() {
+                let (a, b) = io.pipe.inbox.as_slices();
+                let mut n = socket.send_slice(a).unwrap_or(0);
+                if n == a.len() && !b.is_empty() {
+                    n += socket.send_slice(b).unwrap_or(0);
+                }
+                io.pipe.inbox.drain(..n);
+            }
+            if io.pipe.eof_in && io.pipe.inbox.is_empty() && !s.closed {
+                s.closed = true;
+                socket.close();
+            }
+            if matches!(socket.state(), tcp::State::Closed | tcp::State::TimeWait) {
+                if !(s.sent_end && s.closed) {
+                    io.abort(None);
+                }
+                self.host_pipes.remove(&conn);
+                gone.push((*handle, false));
+            }
+        }
+        for (handle, aborted) in gone {
+            self.splices.remove(&handle);
+            if aborted {
+                self.orphans.push(handle);
+            } else {
+                self.sockets.remove(handle);
+            }
+        }
     }
 
     // ---- host connections: sockets of host processes ---------------------
@@ -987,10 +1278,16 @@ impl NetStack {
         }
     }
 
-    /// The host process destroyed the connection; nothing more is reported for it.
+    /// The host process destroyed the connection; nothing more is reported for it. After its
+    /// [`Self::host_end`] that is a close: what it sent is still delivered (a server's response, then
+    /// the close), else a reset.
     pub fn host_abort(&mut self, id: HostConnId) {
         if let Some(p) = self.host_pipes.get_mut(&id) {
-            p.aborted = true;
+            if p.eof_in {
+                p.closed = true;
+            } else {
+                p.aborted = true;
+            }
         }
     }
 
@@ -1476,9 +1773,13 @@ impl NetStack {
 
     /// Make sure a listening socket exists for a new guest connection to `dst`.
     fn prepare_listener(&mut self, guest: IpEndpoint, dst: IpEndpoint) {
-        if self.flows.values().any(|f| f.tuple == (guest, dst)) {
+        if self.flows.values().any(|f| f.tuple == (guest, dst))
+            || self.splices.values().any(|s| s.tuple == (guest, dst))
+        {
             return;
         }
+        let to_host = dst.addr == IpAddress::Ipv4(self.config.gateway_ip)
+            && self.host_listeners.contains(&dst.port);
         let IpAddress::Ipv4(dst_ip) = dst.addr;
         let mut socket = tcp::Socket::new(
             tcp::SocketBuffer::new(vec![0; self.config.tcp_rx_buffer]),
@@ -1494,10 +1795,23 @@ impl NetStack {
         {
             return;
         }
+        let handle = self.sockets.add(socket);
+        if to_host {
+            self.splices.insert(
+                handle,
+                Splice {
+                    tuple: (guest, dst),
+                    created: self.now,
+                    conn: None,
+                    sent_end: false,
+                    closed: false,
+                },
+            );
+            return;
+        }
         let host = self.host_for(dst_ip);
         let unknown_fake_ip =
             self.dns.pool.contains(dst_ip) && self.dns.pool.name_of(dst_ip).is_none();
-        let handle = self.sockets.add(socket);
         self.flows.insert(
             FlowKey::Guest(handle),
             Flow {

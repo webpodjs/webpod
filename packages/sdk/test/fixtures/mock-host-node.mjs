@@ -73,6 +73,15 @@ async function run(m) {
     } else if (op === "wasm") parentPort.postMessage({ type: "wasm-module", key: x[0], module: new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])) });
     else if (op === "fallback") return report({ type: "fallback", reason: x[0], rerun: x[1] });
     else if (op === "hang") return;
+    else if (op === "listen") {
+      // tcp_wrap's listen: blocks on ctl for the controller's answer.
+      const ctl = new Int32Array(boot.ctl, 0, 2);
+      Atomics.store(ctl, 0, 0);
+      parentPort.postMessage({ type: "listen", address: x[0], port: x[1], uid: m.uid ?? 0 });
+      while (Atomics.load(ctl, 0) === 0) Atomics.wait(ctl, 0, 0);
+      const n = new DataView(boot.ctl).getUint32(8, true);
+      out(1, td.decode(new Uint8Array(boot.ctl, 12, n).slice()) + "\n");
+    } else if (op === "unlisten") parentPort.postMessage({ type: "unlisten", req: x[0] });
     else if (op === "sleep") await new Promise((r) => setTimeout(r, x[0]));
     else if (op === "spawnNoWait") {
       // A child left running (its parent exits without waiting for it): stdin never closed.

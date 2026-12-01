@@ -7,8 +7,9 @@
 //   <- { type: "out", fd, data } ... { type: "exit", code, signal }  (on port when given, else here)
 //   <- { type: "fallback", reason, rerun } | { type: "signals", signals } | { type: "tty", fd, raw } | { type: "stdin-want", bytes }
 //   <- spawn / spawnSync / reap / kill (child processes, always here)
+//   <- listen { address, port, uid } (blocks on ctl for { port, req } | { error }), unlisten { req }
 // A signal without a handler is the controller's terminate(). Sockets go to the net Worker over net
-// (src/net-client.js); fs.watch takes each mount's event stream (mounts[i].events). Not yet: listening ports.
+// (src/net-client.js), listening through the controller; fs.watch takes each mount's event stream (mounts[i].events).
 "use strict";
 // Node's bootstrap replaces these globals with its own; the realm's are needed later.
 const HostBlob = Blob, HostWorker = Worker, HostMessageChannel = MessageChannel, hostSetTimeout = setTimeout, hostClearTimeout = clearTimeout;
@@ -78,8 +79,18 @@ async function boot(m) {
   const batchTurns = opt.batchTurns ?? 8;
   host.deferIdle = (f) => { let n = 0; const g = () => { if (jobs.length && n++ < batchTurns) host.defer(g); else f(); }; host.defer(g); };
   host.onRejection = (f) => { onRejection = f; };
-  // Sockets: the net Worker's host connections, when the controller gave this process a port to it.
-  if (m.net) host.net = netClient(m.net, { warn: (why) => host.write(2, "webpod: " + why + "\n") });
+  // Sockets: the net Worker's host connections, when the controller gave this process a port to it. A listen
+  // blocks until the controller answered (libuv's listen is synchronous: vite tries the next port on EADDRINUSE).
+  const listen = (address, port) => {
+    const ctl = new Int32Array(m.ctl, 0, 2);
+    Atomics.store(ctl, 0, 0);
+    hostPost({ type: "listen", address, port, uid: host.uid });
+    while (Atomics.load(ctl, 0) === 0) Atomics.wait(ctl, 0, 0);
+    const n = new DataView(m.ctl).getUint32(8, true);
+    return JSON.parse(td.decode(new Uint8Array(m.ctl, 12, n).slice()));
+  };
+  const unlisten = (req) => hostPost({ type: "unlisten", req });
+  if (m.net) host.net = netClient(m.net, { warn: (why) => host.write(2, "webpod: " + why + "\n"), listen, unlisten });
   host.setTimeout = (f, ms) => hostSetTimeout(f, ms);
   host.clearTimeout = (t) => hostClearTimeout(t);
 
@@ -370,6 +381,7 @@ async function boot(m) {
 
   host.exit = (code) => {
     drainAll(); // posted writes and clunks answered before the process is gone
+    host.net?.bye(); // its sockets' last data reaches the net Worker before it closes them
     sink({ type: "exit", code, signal: null });
   };
   // An uncaught HostUnsupported (boot.js fatal): the owner runs the program on regular node instead, from the start

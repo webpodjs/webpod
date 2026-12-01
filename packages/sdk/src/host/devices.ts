@@ -24,6 +24,11 @@ export interface DeviceWorkerOptions {
   onLog?: (level: string, text: string) => void;
   /** Every message from the Worker (after the built-in handling). */
   onMessage?: (message: { type: string; [k: string]: unknown }) => void;
+  /**
+   * An error that names a client (a host session's) with no request of that client waiting: it ends
+   * that session only, the Worker goes on. Without this hook it is logged.
+   */
+  onClientError?: (client: string, message: string) => void;
   /** Milliseconds to wait for each reply. Default 30000. */
   timeoutMs?: number;
 }
@@ -59,6 +64,10 @@ export class DeviceWorker {
         if (waiter) {
           this.#waiters.delete(waiter);
           waiter.reject(new WebPodError(/no snapshot/.test(message) ? "ENOENT" : /need OPFS/.test(message) ? "UNSUPPORTED" : "EIO", message));
+        } else if (msg.client !== undefined) {
+          // One host session failed (its pump, after the attach): not the Worker.
+          options.onLog?.("warn", message);
+          options.onClientError?.(String(msg.client), message);
         } else fail(message);
         return;
       }
@@ -141,6 +150,9 @@ export type NetWorkerAttachment = NetAttachment &
     /** A host process's sockets (hostExec): `port` speaks the host socket protocol until closed. */
     openHostSocket(id: string, port: MessagePort): void;
     closeHostSocket(id: string): void;
+    /** Host socket `id` listens on `port` (0: any free one): the port, or rejects (EADDRINUSE). */
+    hostListen(id: string, port: number): Promise<number>;
+    hostUnlisten(id: string, port: number): void;
   };
 
 export interface NetWorkerOptions extends DeviceWorkerOptions {
@@ -193,6 +205,7 @@ export function netWorker(url: string, options: NetWorkerOptions = {}): NetWorke
   let network = options.network ?? {};
   let caKey = options.caKey ?? null;
   let worker: DeviceWorker;
+  let nextListen = 0;
   const onMessage = (m: { type: string; [k: string]: unknown }) => {
     options.onMessage?.(m);
     if (m.type !== "relay-token-request") return;
@@ -300,6 +313,15 @@ export function netWorker(url: string, options: NetWorkerOptions = {}): NetWorke
     closeHostSocket(id) {
       worker.post({ type: "host-socket-close", id });
     },
+    async hostListen(id, port) {
+      const req = ++nextListen;
+      const m = await worker.request({ type: "host-listen", req, id, port }, (r) => r.type === "host-listen" && r.req === req);
+      if (typeof m.error === "string") throw new Error(m.error);
+      return Number(m.port);
+    },
+    hostUnlisten(id, port) {
+      worker.post({ type: "host-unlisten", id, port });
+    },
     detach() {
       stopped = true;
       attached = false;
@@ -369,7 +391,15 @@ export interface FsWorkerAttachment {
  * with the volumes it serves, which become the engine's blk / 9p devices.
  */
 export async function fsWorker(url: string, init: Record<string, unknown>, options: DeviceWorkerOptions = {}): Promise<FsWorkerAttachment> {
-  const worker = new DeviceWorker(url, options);
+  // A host session that fails after its attach (its pump) ends that session's process only.
+  const sessionErrors = new Map<string, (message: string) => void>();
+  const worker = new DeviceWorker(url, {
+    ...options,
+    onClientError: (client, message) => {
+      sessionErrors.get(client)?.(message);
+      options.onClientError?.(client, message);
+    },
+  });
   let reply: Awaited<ReturnType<DeviceWorker["request"]>>;
   try {
     // constrained: the page's view (a Worker cannot tell an iPad from a Mac), for its memory budgets.
@@ -448,7 +478,7 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
         [events.port2],
       );
       let closed = false;
-      return {
+      const session: HostSession = {
         client,
         memory,
         req,
@@ -456,12 +486,16 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
         gen,
         eventSeq,
         events: events.port1,
+        onerror: null,
         close() {
           if (closed) return;
           closed = true;
+          sessionErrors.delete(client);
           worker.request({ type: "detach", client }, (m) => m.type === "detached" && m.client === client).catch(() => {});
         },
       };
+      sessionErrors.set(client, (message) => session.onerror?.(message));
+      return session;
     },
     flush: () => worker.post({ type: "flush" }),
     snapshots: {
