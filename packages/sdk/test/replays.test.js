@@ -3,9 +3,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { REPLAY_TIMEOUT_MS, Replays, related } from "../../fs-worker/src/replays.js";
+import { EXPECT_TIMEOUT_MS, REPLAY_TIMEOUT_MS, Replays, related } from "../../fs-worker/src/replays.js";
 
 const page = (type, path, dir) => ({ origin: "page", type, path, ...(dir ? { dir: true } : {}) });
+const host = (type, path, dir) => ({ origin: "page", host: true, type, path, ...(dir ? { dir: true } : {}) });
 const guest = (type, path, dir) => ({ origin: "guest", type, path, ...(dir ? { dir: true } : {}) });
 const tick = () => new Promise((r) => setTimeout(r, 0));
 
@@ -151,4 +152,63 @@ test("replayed(seq): the agent confirmed the batches up to seq, no guest event n
   await tick();
   assert.equal(settled, true);
   assert.equal(r.size, 0);
+});
+
+test("a host change is not pending until the guest starts to replay it; then it is, until done", async () => {
+  const { r } = clock();
+  // Reported as the page's (without the host flag), but nothing waits: the guest may never replay it.
+  assert.deepEqual(r.record([host("create", "/w/f")], true), [page("create", "/w/f")]);
+  assert.equal(r.size, 0);
+  assert.equal(r.busy, false);
+  assert.equal(r.clear(["/w/f"]), undefined);
+  assert.equal(r.pendingType("/w/f"), undefined);
+  await r.settle();
+  // The agent renames it away: from now on host requests on it wait.
+  assert.deepEqual(r.record([guest("delete", "/w/f"), guest("create", "/w/f.~wp")], true), []);
+  assert.equal(r.pendingType("/w/f"), "create");
+  let cleared = false;
+  void r.clear(["/w/f"]).then(() => (cleared = true));
+  assert.deepEqual(r.record([guest("create", "/w/f")], true), []);
+  await tick();
+  assert.equal(cleared, false, "still away under its temporary name until that goes");
+  assert.deepEqual(r.record([guest("delete", "/w/f.~wp")], true), []);
+  await tick();
+  assert.equal(cleared, true);
+  assert.equal(r.size, 0);
+});
+
+test("host deletes start their replay when the guest makes the path again; other guest changes are reported", () => {
+  const { r } = clock();
+  r.record([host("delete", "/w/d"), host("create", "/w/x")], true);
+  // A guest change of another path, and a modify of the expected one: not a replay.
+  assert.deepEqual(r.record([guest("create", "/w/other"), guest("modify", "/w/x")], true), [guest("create", "/w/other"), guest("modify", "/w/x")]);
+  assert.equal(r.size, 0);
+  assert.deepEqual(r.record([guest("create", "/w/d")], true), []);
+  assert.equal(r.pendingType("/w/d"), "delete");
+  assert.deepEqual(r.record([guest("delete", "/w/d")], true), []);
+  assert.equal(r.size, 0);
+});
+
+test("expected host replays are forgotten when the agent answers past them, or after a while", () => {
+  const { r, advance } = clock();
+  r.record([host("create", "/w/a")], true);
+  r.replayed(r.seq);
+  // The agent skipped it (nothing watches): a later guest rename of /w/a is the guest's own.
+  assert.deepEqual(r.record([guest("create", "/w/a.~wp")], true), []);
+  assert.equal(r.size, 0);
+  r.record([host("create", "/w/b")], true);
+  advance(EXPECT_TIMEOUT_MS + 1);
+  r.tick();
+  assert.deepEqual(r.record([guest("delete", "/w/b")], true), [guest("delete", "/w/b")]);
+  assert.equal(r.size, 0);
+});
+
+test("1000 host creates without a guest watcher: nothing ever waits", () => {
+  const { r } = clock();
+  for (let i = 0; i < 1000; i++) {
+    r.record([host("create", "/w/n" + i), host("modify", "/w/n" + i)], true);
+    assert.equal(r.clear(["/w/n" + i]), undefined);
+  }
+  assert.equal(r.busy, false);
+  r.replayed(r.seq);
 });

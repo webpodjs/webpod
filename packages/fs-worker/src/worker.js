@@ -148,8 +148,9 @@ function flushEvents() {
   if (all.length && hosts.size) toHosts(all);
   const raw = all.filter((e) => !isHidden(e.path));
   host?.broadcast(raw);
-  // Other tabs' changes (page:<tab>, guest:<tab>) are, to this guest, made behind it like the page's.
-  const local = raw.map((e) => (e.origin === "page" || e.origin === "guest" ? e : { ...e, origin: "page" }));
+  // Other tabs' changes (page:<tab>, guest:<tab>) are, to this guest, made behind it like the page's; so are host
+  // processes' (host:<client>), whose replays only become pending once the guest starts them (replays.js).
+  const local = raw.map((e) => (e.origin === "page" || e.origin === "guest" ? e : { ...e, origin: "page", ...(e.origin.startsWith("host:") ? { host: true } : {}) }));
   const events = replays.record(local, guestMounted);
   if (events.length) for (const b of broadcasts) b(events, replays.seq);
 }
