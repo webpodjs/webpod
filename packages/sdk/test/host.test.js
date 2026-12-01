@@ -603,7 +603,8 @@ test("a published boot snapshot: first boot resumes from it, later boots keep it
   const snapDir = mkdtempSync("/tmp/webpod-boot-snap-");
   const logs = [];
   const onLog = (_l, text) => logs.push(text);
-  const fsFactory = (data) => () => fsWorker("mock-fs-worker.mjs", { podId: "p8" }, { createWorker: deviceWorker("mock-fs-worker.mjs", { snapDir, ...data }), onLog });
+  const order = [];
+  const fsFactory = (data) => () => (order.push("fs factory"), fsWorker("mock-fs-worker.mjs", { podId: "p8" }, { createWorker: deviceWorker("mock-fs-worker.mjs", { snapDir, ...data }), onLog }));
   // The "published" snapshot: a memory snapshot of a 256 MiB pod (a build tool would make it).
   const source = await Pod.boot({ memory: "256MiB", engine: engine({ fs: fsFactory({}) }) });
   await source.backend.snapshotMemory("published");
@@ -611,17 +612,28 @@ test("a published boot snapshot: first boot resumes from it, later boots keep it
   await source.dispose();
   const server = createServer((req, res) => {
     if (req.url !== "/img/boot/boot.json") return res.writeHead(404).end();
-    res.setHeader("content-type", "application/json");
-    res.end(JSON.stringify({ kind: "boot", boot: { memory: "256M", cpus: 1, kernelCmdline } }));
+    // A slow one: the FS Worker opens meanwhile.
+    setTimeout(() => {
+      order.push("boot.json");
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ kind: "boot", boot: { memory: "256M", cpus: 1, kernelCmdline } }));
+    }, 100);
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const bootSnapshot = `http://127.0.0.1:${server.address().port}/img/boot`;
   try {
     // First boot (fresh data disk), memory left to its default: imported, data disk restored, resumed.
-    let pod = await Pod.boot({ engine: engine({ fs: fsFactory({ dataFresh: true, bootFrom: "published" }), bootSnapshot, onLog }) });
+    // The FS Worker opens while boot.json loads, the engine starts while the snapshot is imported,
+    // and its devices attach once the data disk is restored.
+    order.length = 0;
+    logs.length = 0;
+    let pod = await Pod.boot({ engine: engine({ fs: fsFactory({ dataFresh: true, bootFrom: "published", importMs: 200 }), bootSnapshot, onLog }) });
     assert.equal(pod.backend.bootedFrom, "snapshot");
     assert.equal(pod.backend.host.boot.memory, "256M");
+    assert.deepEqual(order, ["fs factory", "boot.json"]);
     assert.ok(logs.includes(`fs fetch-boot-snapshot ${bootSnapshot}/ as boot`) && logs.includes("fs restore boot"), JSON.stringify(logs));
+    const at = (prefix) => logs.findIndex((l) => l.startsWith(prefix));
+    assert.ok(at("mock engine: ") < at("fs restore boot") && at("fs restore boot") < at("fs attach "), JSON.stringify(logs));
     assert.equal((await pod.exec("echo", ["from boot snapshot"])).stdout, "from boot snapshot\n");
     await pod.dispose();
     // A later boot (data disk in use): cold, but on the snapshot's machine.
@@ -636,6 +648,37 @@ test("a published boot snapshot: first boot resumes from it, later boots keep it
     assert.equal(pod.backend.bootedFrom, "cold");
     assert.ok(logs.some((l) => /boot snapshot not resumed .*HTTP 404.*; cold boot/.test(l)), JSON.stringify(logs));
     await pod.dispose();
+    // The restore fails, before the engine reports its channels (it is not waited for) or after:
+    // that engine is stopped with its devices never attached, its FS Worker stopped before the
+    // fresh one opens, and the pod boots cold.
+    for (const [restoreFail, channelsMs] of [[0, 300], [300, 0]]) {
+      logs.length = 0;
+      const engines = [];
+      const createWorker = (url, type) => {
+        const w = nodeWorker({ channelsMs })(url, type);
+        const seen = { types: [], terminated: false };
+        engines.push(seen);
+        let onmessage = null;
+        Object.defineProperty(w, "onmessage", { get: () => onmessage && ((e) => (seen.types.push(e.data?.type), onmessage(e))), set: (h) => (onmessage = h) });
+        const terminate = w.terminate;
+        w.terminate = () => ((seen.terminated = true), terminate());
+        return w;
+      };
+      pod = await Pod.boot({ engine: engine({ fs: fsFactory({ dataFresh: true, bootFrom: "published", restoreFail }), bootSnapshot, onLog, createWorker }) });
+      const why = JSON.stringify({ restoreFail, logs, engines });
+      assert.equal(pod.backend.bootedFrom, "cold");
+      const warned = logs.indexOf("boot snapshot not resumed (EIO: restore: mock restore failed); cold boot");
+      assert.ok(warned >= 0, why);
+      assert.ok(!logs.slice(0, warned).some((l) => l.startsWith("fs attach ")), why);
+      const inits = logs.flatMap((l, i) => (l.startsWith("fs init ") ? [i] : []));
+      assert.equal(inits.length, 2, why);
+      assert.ok(logs.indexOf("fs stop") > inits[0] && logs.indexOf("fs stop") < inits[1], why);
+      assert.equal(engines.length, 2, why);
+      assert.deepEqual([engines[0].terminated, engines[1].terminated], [true, false], why);
+      assert.equal(engines[0].types.includes("channels"), channelsMs === 0, why);
+      assert.equal((await pod.exec("echo", ["cold"])).stdout, "cold\n");
+      await pod.dispose();
+    }
     // An explicit memory size wins (and no longer matches: cold boot, warned).
     logs.length = 0;
     pod = await Pod.boot({ memory: "512MiB", engine: engine({ fs: fsFactory({ dataFresh: true, bootFrom: "published" }), bootSnapshot, onLog }) });

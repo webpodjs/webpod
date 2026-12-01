@@ -1,3 +1,7 @@
+use std::future::Future;
+use std::pin::pin;
+use std::task::Poll;
+
 use crate::device::{BlockDevice, Geometry};
 use crate::error::{Error, Result};
 use crate::image::{ChunkCache, Hash, LazyImage, Manifest, NoCache};
@@ -217,19 +221,86 @@ impl Steps {
         self.out.push(format!("{name} {}", (now - self.at).round()));
         self.at = now;
     }
+    /// Steps that ran at once: each one's own time, then their wall time as "first".
+    fn mark_parallel(&mut self, each: &[(&str, f64)]) {
+        for (name, ms) in each {
+            self.out.push(format!("{name} {}", ms.round()));
+        }
+        self.mark("first");
+    }
     fn done(self) -> String {
         self.out.join(", ")
     }
+}
+
+/// `f`'s output and how long it took, in ms.
+async fn timed<F: Future>(f: F) -> (F::Output, f64) {
+    let t = js_sys::Date::now();
+    let v = f.await;
+    (v, js_sys::Date::now() - t)
+}
+
+/// The three futures at once.
+async fn join3<A: Future, B: Future, C: Future>(
+    a: A,
+    b: B,
+    c: C,
+) -> (A::Output, B::Output, C::Output) {
+    let (mut a, mut b, mut c) = (pin!(a), pin!(b), pin!(c));
+    let (mut ra, mut rb, mut rc) = (None, None, None);
+    std::future::poll_fn(|cx| {
+        if ra.is_none() {
+            if let Poll::Ready(v) = a.as_mut().poll(cx) {
+                ra = Some(v);
+            }
+        }
+        if rb.is_none() {
+            if let Poll::Ready(v) = b.as_mut().poll(cx) {
+                rb = Some(v);
+            }
+        }
+        if rc.is_none() {
+            if let Poll::Ready(v) = c.as_mut().poll(cx) {
+                rc = Some(v);
+            }
+        }
+        match ra.is_some() && rb.is_some() && rc.is_some() {
+            true => Poll::Ready(()),
+            false => Poll::Pending,
+        }
+    })
+    .await;
+    (ra.unwrap(), rb.unwrap(), rc.unwrap())
 }
 
 impl PodVolumes {
     /// Opens a pod's volumes. Must run in the FS Worker (OPFS sync handles).
     pub async fn open(spec: &VolumeSpec) -> Result<Self> {
         let mut steps = Steps::start();
-        let manifest = Manifest::decode(&fetch_bytes(&spec.manifest_url).await?)?;
-        steps.mark("manifest");
-        let sync = probe_opfs_sync().await;
-        steps.mark("probe");
+        // Three independent first steps, at once: the root image's manifest (the network), the OPFS
+        // probe (WebKit's first sync access handle use after a page load costs about 0.3-0.4 ms per
+        // OPFS file of the origin) and the pod's lock, which is held
+        // before anything of the pod's in OPFS is touched (below). Each logs its own time, then
+        // the three's ("first"). A failure of one drops the others' results: the lock is released.
+        let needs_lock = spec.data_backend != DataBackend::Memory;
+        let ((manifest, t_manifest), (sync, t_probe), (lock, t_lock)) = join3(
+            timed(async { Manifest::decode(&fetch_bytes(&spec.manifest_url).await?) }),
+            timed(probe_opfs_sync()),
+            timed(async {
+                match needs_lock {
+                    true => VolumeLock::try_acquire(&spec.lock_name()).await,
+                    false => Ok(None),
+                }
+            }),
+        )
+        .await;
+        let lock = lock?;
+        let manifest = manifest?;
+        steps.mark_parallel(&[
+            ("manifest", t_manifest),
+            ("probe", t_probe),
+            ("lock", t_lock),
+        ]);
         let cache = match sync {
             true => match OpfsChunkCache::open(CHUNK_CACHE_DIR).await {
                 Ok(c) => AnyChunkCache::Opfs(c),
@@ -252,8 +323,6 @@ impl PodVolumes {
                 timings: steps.done(),
             });
         }
-        let lock = VolumeLock::try_acquire(&spec.lock_name()).await?;
-        steps.mark("lock");
         if lock.is_none() {
             return match spec.on_conflict {
                 OnConflict::Fail => Err(Error::Io(format!(

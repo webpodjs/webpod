@@ -28,6 +28,7 @@ parentPort.on("message", async (msg) => {
     // 9P: answer Tversion (type 100) with Rversion (type 101), same tag and msize.
     const rx = new RingConsumer(msg.memory, msg.fromEngine);
     const tx = new RingProducer(msg.memory, msg.toEngine);
+    post({ type: "log", level: "info", text: `fs attach ${msg.id}` });
     post({ type: "ready", id: msg.id });
     while (!stopped) {
       const pdu = rx.tryPop();
@@ -48,6 +49,7 @@ parentPort.on("message", async (msg) => {
   } else if (msg.type === "attach") {
     const requests = new RingConsumer(msg.memory, msg.fromEngine);
     const completions = new RingProducer(msg.memory, msg.toEngine);
+    post({ type: "log", level: "info", text: `fs attach ${msg.serial}` });
     post({ type: "ready", serial: msg.serial });
     while (!stopped) {
       const req = requests.tryPop();
@@ -81,10 +83,17 @@ parentPort.on("message", async (msg) => {
     post({ type: "log", level: "info", text: `fs fetch-boot-snapshot ${msg.url} as ${msg.name}` });
     const from = workerData?.bootFrom;
     if (!from || !existsSync(`${SNAP_DIR}/${from}.json`)) return post({ type: "error", message: `fetch-boot-snapshot: ${msg.url}boot.json: HTTP 404` });
+    // A download that takes a while (the engine starts meanwhile).
+    if (workerData?.importMs) await new Promise((r) => setTimeout(r, workerData.importMs));
     for (const ext of ["json", "ram"]) copyFileSync(`${SNAP_DIR}/${from}.${ext}`, `${SNAP_DIR}/${msg.name}.${ext}`);
     post({ type: "boot-snapshot", info: { name: msg.name }, fetchedBytes: 1234567 });
   } else if (msg.type === "restore") {
     post({ type: "log", level: "info", text: `fs restore ${msg.name}` });
+    // workerData.restoreFail: milliseconds until the restore fails.
+    if (workerData?.restoreFail !== undefined) {
+      await new Promise((r) => setTimeout(r, workerData.restoreFail));
+      return post({ type: "error", message: "restore: mock restore failed" });
+    }
     if (!existsSync(`${SNAP_DIR}/${msg.name}.json`)) return post({ type: "error", message: `restore: no snapshot ${msg.name}` });
     post({ type: "restored", info: { name: msg.name } });
   } else if (msg.type === "prefetch-memory") {
@@ -113,6 +122,7 @@ parentPort.on("message", async (msg) => {
     snaps.set(info.name, info);
     post({ type: "imported", info });
   } else if (msg.type === "stop") {
+    post({ type: "log", level: "info", text: "fs stop" });
     stopped = true;
     post({ type: "stopped" });
   }

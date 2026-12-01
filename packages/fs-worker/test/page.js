@@ -520,13 +520,17 @@ async function run() {
   let wcAfter;
   for (let t = 0; t < 100; t++) {
     wcAfter = await wcStats();
-    if (wcAfter.creating === 0) break;
+    if (!(wcAfter?.creating > 0)) break;
     await new Promise((res) => setTimeout(res, 20));
   }
   const wcGrownMiB = ((await wcUsage()) - wcUsage0) / (1 << 20);
   const wcMade = { writable: wcAfter.writable - wcBefore.writable, syncCreated: wcAfter.syncCreated - wcBefore.syncCreated, again: wcAfter.writableAgain - wcBefore.writableAgain, gaveUp: wcAfter.writableGaveUp - wcBefore.writableGaveUp, grownMiB: +wcGrownMiB.toFixed(2) };
-  check(wcWritable ? "WebKit: new files are written with createWritable once closed, at their size in quota" : "new files get their objects through sync access handles",
-    rep.every((m) => m[4] !== 7) && (wcWritable ? wcMade.writable === NWC && wcMade.syncCreated === 0 && wcGrownMiB < NWC / 2 : wcMade.writable === 0 && wcMade.syncCreated >= NWC), wcMade);
+  // A workspace in memory (no OPFS here: Playwright's WebKit without a persistent profile) makes no objects at all.
+  const wcName = !wsPersistent ? "new files of a workspace in memory: written, no OPFS objects"
+    : wcWritable ? "WebKit: new files are written with createWritable once closed, at their size in quota" : "new files get their objects through sync access handles";
+  const wcOk = !wsPersistent ? !(wcMade.writable > 0) && !(wcMade.syncCreated > 0)
+    : wcWritable ? wcMade.writable === NWC && wcMade.syncCreated === 0 && wcGrownMiB < NWC / 2 : wcMade.writable === 0 && wcMade.syncCreated >= NWC;
+  check(wcName, rep.every((m) => m[4] !== 7) && wcOk, wcMade);
   // A later change (another open) goes through a sync access handle; reads see it.
   rep = await p9x([
     p9(110, 1100, u32(0), u32(990), u16(2), "wc", "wc3.bin"),
@@ -861,7 +865,8 @@ async function run() {
 // Host shares (init.shares, e4-integration.md §2.3): webpod-home (OPFS, opened at first use) and webpod-tmp
 // (memory, 1777) as more 9P devices after the workspace, served to the guest and to host sessions.
 async function hostShares(image, opfs) {
-  const opfsDirs = async () => { const names = []; for await (const k of (await navigator.storage.getDirectory()).keys()) names.push(k); return names; };
+  // Without OPFS (Playwright's WebKit without a persistent profile) getDirectory() itself fails: nothing is there.
+  const opfsDirs = async () => { if (!opfs) return []; const names = []; for await (const k of (await navigator.storage.getDirectory()).keys()) names.push(k); return names; };
   const bad = startWorker();
   const refused = await bad.request({ type: "init", podId: "e2e-sh", imageUrl: "/fixture/root.img", dataSize: 64 << 20, shares: ["webpod-etc"] }, (m) => m.type === "volumes" || m.type === "error");
   check("shares: an unknown share is refused at init", refused.type === "error" && /unknown share webpod-etc/.test(refused.message), refused);
@@ -957,5 +962,6 @@ async function hostShares(image, opfs) {
   lw.w.terminate();
 }
 
-window.result = run().catch((e) => ({ ok: false, error: String(e?.stack ?? e), checks }));
+// JavaScriptCore's DOMExceptions have an empty stack: their message then.
+window.result = run().catch((e) => ({ ok: false, error: String(e?.stack || e?.message || e), checks }));
 window.result.then((r) => (document.getElementById("out").textContent = JSON.stringify(r, null, 2)));
