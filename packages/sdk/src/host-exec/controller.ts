@@ -4,7 +4,7 @@ import type { BackendProcess, BackendSpawnRequest, ExitStatus, PodBackend, Signa
 import { SIGNAL_NUMBERS } from "../types.js";
 import { PipeWriter, createPipe } from "./pipe.js";
 import { hostPreflight } from "./preflight.js";
-import { type ChildSpec, type HostIdentity, type HostSession, type ListenResult, PROTOCOL, type ProcessReport, SYNC_HEADER, type SyncResult, type UnixListenResult, type UnixToWorker, type WorkerToPage } from "./protocol.js";
+import { type ChildSpec, type CryptoResult, type HostIdentity, type HostSession, type ListenResult, PROTOCOL, type ProcessReport, SYNC_HEADER, type SyncResult, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WorkerToPage } from "./protocol.js";
 import { type RouteContext, routeTopLevel } from "./route.js";
 import { ShimBridge, treeRoots } from "./shim.js";
 
@@ -238,6 +238,8 @@ export class HostExecController implements HostExecSide {
   #hostOk: boolean | null = null;
   /** Compiled wasm Modules the processes report (napi-wasm substitutes), handed to every Worker booted later. */
   readonly #wasmModules: Record<string, WebAssembly.Module> = {};
+  /** Keys the processes' WebCrypto calls imported, by their bytes and parameters (the last 32, #webcrypto). */
+  readonly #importedKeys = new Map<string, CryptoKey>();
   #disposed = false;
 
   private constructor(backend: PodBackend, options: HostExecOptions, status: HostExecStatus) {
@@ -718,6 +720,8 @@ export class HostExecController implements HostExecSide {
         if (t) this.#retire(t);
         return;
       }
+      case "crypto":
+        return void this.#webcrypto(m.calls).then((r) => writeCtl(rec.ctl, r));
       default:
         rec.report?.(m);
     }
@@ -815,6 +819,51 @@ export class HostExecController implements HostExecSide {
     rec.listens!.delete(req);
     if (rec.netId) this.#backend.hostNet?.unlisten?.(rec.netId, l.port);
     if (l.guest !== null) this.#backend.hostListen?.unlisten(l.guest);
+  }
+
+  /**
+   * A process's WebCrypto calls (host-exec's impl-crypto.js webcryptoRun, for what node does synchronously), in order
+   * on the page's crypto.subtle while the process waits on ctl. Only SubtleCrypto's key and cipher operations; the keys
+   * stay here. Imported keys are kept: jsonwebtoken signs with the same key every time, and importing an RSA key costs
+   * about half as much as a signature.
+   */
+  async #webcrypto(calls: WebCryptoCall[]): Promise<CryptoResult> {
+    const subtle = crypto.subtle as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
+    const out: unknown[] = [];
+    const arg = (a: unknown): unknown => {
+      if (!a || typeof a !== "object" || ArrayBuffer.isView(a) || a instanceof ArrayBuffer || Array.isArray(a)) return a;
+      if ("ref" in a) {
+        const { ref, part } = a as { ref: number; part?: string };
+        return part ? (out[ref] as Record<string, unknown>)[part] : out[ref];
+      }
+      return Object.fromEntries(Object.entries(a).map(([k, v]) => [k, arg(v)]));
+    };
+    const importKey = async (args: unknown[]): Promise<unknown> => {
+      const [format, data, ...rest] = args;
+      let id = `${format} ${JSON.stringify(rest)} `;
+      if (format === "jwk") id += JSON.stringify(data);
+      else {
+        const u = ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : new Uint8Array(data as ArrayBuffer);
+        for (let i = 0; i < u.length; i += 0x2000) id += String.fromCharCode(...u.subarray(i, i + 0x2000));
+      }
+      const keys = this.#importedKeys;
+      let k = keys.get(id);
+      if (k) keys.delete(id);
+      else k = (await subtle.importKey!(...args)) as CryptoKey;
+      keys.set(id, k);
+      if (keys.size > 32) keys.delete(keys.keys().next().value!);
+      return k;
+    };
+    try {
+      for (const c of calls) {
+        if (!WEBCRYPTO_OPS.has(c.op)) throw new TypeError(`not a WebCrypto call: ${c.op}`);
+        const args = c.args.map(arg);
+        out.push(await (c.op === "importKey" ? importKey(args) : subtle[c.op]!(...args)));
+      }
+      return { results: out.map((r) => (r instanceof ArrayBuffer ? { b64: base64(new Uint8Array(r)) } : typeof r === "boolean" || (r as JsonWebKey | null)?.kty ? r : null)) };
+    } catch (e) {
+      return { error: { name: (e as Error)?.name ?? "Error", message: String((e as Error)?.message ?? e) } };
+    }
   }
 
   /**
@@ -1097,8 +1146,16 @@ async function fetchShared(url: string, what: string): Promise<SharedArrayBuffer
   return sab;
 }
 
-/** A listen's (or unix-listen's) answer, for the Worker blocked on ctl. */
-function writeCtl(ctl: SharedArrayBuffer, res: ListenResult | UnixListenResult): void {
+const WEBCRYPTO_OPS = new Set(["importKey", "exportKey", "generateKey", "sign", "verify", "encrypt", "decrypt", "deriveBits"]);
+
+function base64(u: Uint8Array): string {
+  let s = "";
+  for (let i = 0; i < u.length; i += 0x2000) s += String.fromCharCode(...u.subarray(i, i + 0x2000));
+  return btoa(s);
+}
+
+/** A listen's, unix-listen's or crypto's answer, for the Worker blocked on ctl. */
+function writeCtl(ctl: SharedArrayBuffer, res: ListenResult | UnixListenResult | CryptoResult): void {
   const json = te.encode(JSON.stringify(res));
   new DataView(ctl).setUint32(SYNC_HEADER, json.length, true);
   new Uint8Array(ctl, SYNC_HEADER + 4).set(json);

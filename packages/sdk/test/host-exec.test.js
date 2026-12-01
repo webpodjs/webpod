@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
 import { test } from "node:test";
 import { Worker } from "node:worker_threads";
 import { DeviceWorker, Pod, WebPodError } from "../dist/index.js";
@@ -304,6 +305,25 @@ test("listen without a net Worker that listens: ENOTSUP; without an agent that d
   const p2 = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "mock", createWorker: workers.create, preflight: ok, pool: 0 } });
   assert.equal((await p2.exec("node", js(["listen", "0.0.0.0", 3000]))).stdout, JSON.stringify({ port: 3000, req: 1 }) + "\n");
   await p2.dispose();
+});
+
+test("crypto: a process's WebCrypto calls run in order on the page, a call's result by ref; only SubtleCrypto's key operations", async () => {
+  const { pod } = await boot({ pool: 0 });
+  const key = { hex: "6b6579" }, data = { hex: "616263" }, hmac = { name: "HMAC", hash: "SHA-256" }, ec = { name: "ECDSA", hash: "SHA-256" };
+  const r = await pod.exec("node", js(
+    ["crypto", [{ op: "importKey", args: ["raw", key, hmac, false, ["sign"]] }, { op: "sign", args: ["HMAC", { ref: 0 }, data] }]],
+    ["crypto", [{ op: "generateKey", args: [{ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]] }, { op: "sign", args: [ec, { ref: 0, part: "privateKey" }, data] }, { op: "verify", args: [ec, { ref: 0, part: "publicKey" }, { ref: 1 }, data] }, { op: "exportKey", args: ["jwk", { ref: 0, part: "publicKey" }] }]],
+    // The same key for verify only: imported keys are kept by their parameters too.
+    ["crypto", [{ op: "importKey", args: ["raw", key, hmac, false, ["verify"]] }, { op: "sign", args: ["HMAC", { ref: 0 }, data] }]],
+    ["crypto", [{ op: "digest", args: ["SHA-256", data] }]],
+  ));
+  const [a, b, c, d] = r.stdout.trim().split("\n").map((l) => JSON.parse(l));
+  assert.deepEqual(a, { results: [null, { b64: createHmac("sha256", "key").update("abc").digest("base64") }] });
+  const [pair, sig, verified, jwk] = b.results;
+  assert.deepEqual([pair, Buffer.from(sig.b64, "base64").length, verified, jwk.kty, jwk.crv, "d" in jwk], [null, 64, true, "EC", "P-256", false]);
+  assert.equal(c.error.name, "InvalidAccessError");
+  assert.deepEqual(d, { error: { name: "TypeError", message: "not a WebCrypto call: digest" } });
+  await pod.dispose();
 });
 
 test("wasm Modules a process compiled go to the Workers booted later; a session's events port goes to its Worker", async () => {

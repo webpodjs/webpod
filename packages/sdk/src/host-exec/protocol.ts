@@ -193,7 +193,24 @@ export type WorkerToPage =
   | { type: "unix-close"; cid: number }
   /** worker_threads: start a thread; it ended (its exit, terminate()). */
   | ({ type: "thread" } & ThreadSpec)
-  | { type: "thread-end"; tid: number };
+  | { type: "thread-end"; tid: number }
+  /**
+   * WebCrypto calls the page runs while the process blocks on ctl for their CryptoResult (host-exec's impl-crypto.js:
+   * what node does synchronously, createSign, crypto.sign, generateKeyPairSync, publicEncrypt, ...).
+   */
+  | { type: "crypto"; calls: WebCryptoCall[] };
+
+/**
+ * A SubtleCrypto call (importKey, exportKey, generateKey, sign, verify, encrypt, decrypt, deriveBits); an argument
+ * { ref: i, part? } is call i's result (a CryptoKey, or a key pair's publicKey / privateKey).
+ */
+export interface WebCryptoCall {
+  op: string;
+  args: unknown[];
+}
+
+/** A crypto message's answer in ctl: each call's result (ArrayBuffers as { b64 }, JWKs, booleans; CryptoKeys null), or the first error. */
+export type CryptoResult = { results: unknown[] } | { error: { name: string; message: string } };
 
 /** A unix-listen's answer in ctl. */
 export type UnixListenResult = { req: number } | { error: number };
