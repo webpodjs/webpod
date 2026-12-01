@@ -135,10 +135,11 @@ every commit.
   contexts (jsdom, jest's environments), `AsyncLocalStorage` across `await` and ES module graphs
   with an import cycle fall back to it too. Host processes and the guest's processes cannot connect
   to each other's unix sockets.
-- **Host processes in Safari and Firefox: stack frames without call sites**:
-  JavaScriptCore and SpiderMonkey do not call `Error.prepareStackTrace`, so packages that read
-  call sites (depd, callsites, source-map-support) get incomplete ones; pnpm fails in fast mode on
-  Safari.
+- **Host processes in Safari and Firefox: V8's stack trace API is emulated**:
+  `Error.prepareStackTrace` gets CallSites and `Error.captureStackTrace` works there too (depd,
+  callsites, source-map-support; pnpm), but the CallSites know no receiver (`getTypeName()` is
+  null), and in Safari the frames of code under `node_modules` and of node's library have no file
+  or line (`docs/host-exec.md`, "Differences from node in the guest").
 - **Playwright's WebKit: a cross-site frame holds about 100 MB**: WebKit gives the execution
   origin a tenth of the quota, so in Playwright's WebKit a large `npm ci` there ends with `ENOSPC`,
   and a host process started after it may hang. Safari and iOS give the frame gigabytes.
