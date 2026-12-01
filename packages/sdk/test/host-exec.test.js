@@ -429,6 +429,37 @@ test("node-lib.json: fetched once for the Workers; the default one may fail (eac
   await c.pod.dispose();
 });
 
+test("unix sockets: listeners by key, a MessagePort between the two processes, ECONNREFUSED, the other end told when one goes", async () => {
+  const { pod } = await boot({ pool: 0 });
+  const td = new TextDecoder();
+  const lines = (p) => {
+    const reader = p.stdout.getReader();
+    let buf = "";
+    return async () => {
+      while (!buf.includes("\n")) buf += td.decode((await reader.read()).value);
+      const i = buf.indexOf("\n");
+      const line = buf.slice(0, i);
+      buf = buf.slice(i + 1);
+      return line;
+    };
+  };
+  const listener = pod.spawn("node", js(["unix-listen", "/workspace/s.sock"], ["hang"]), { stdin: "" });
+  assert.match(await lines(listener)(), /^\{"req":\d+\}$/);
+  const lpid = await listener.pid;
+  assert.equal((await pod.exec("node", js(["unix-connect", "/workspace/s.sock"]))).stdout, `got hello from ${lpid}\n`);
+  assert.equal((await pod.exec("node", js(["unix-connect", "/workspace/none.sock"]))).stdout, '{"error":"ECONNREFUSED"}\n');
+  // A connection held open while its listener's process is killed: its process is told.
+  const holder = pod.spawn("node", js(["unix-connect", "/workspace/s.sock", "hold"]), { stdin: "" });
+  const next = lines(holder);
+  assert.equal(await next(), `got hello from ${lpid}`);
+  listener.kill("SIGKILL");
+  assert.equal(await next(), "gone");
+  assert.equal((await holder.exit).code, 0);
+  // Its listener went with it.
+  assert.equal((await pod.exec("node", js(["unix-connect", "/workspace/s.sock"]))).stdout, '{"error":"ECONNREFUSED"}\n');
+  await pod.dispose();
+});
+
 test("a session the FS Worker reports failed ends its process (exit 70) and nothing else", async () => {
   const { pod, be, workers } = await boot({ pool: 1 });
   await until(() => be.list.length === 1 && typeof be.list[0].onerror === "function");

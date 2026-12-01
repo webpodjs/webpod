@@ -9,11 +9,30 @@ const td = new TextDecoder();
 let boot = null;
 const controls = [];
 let onControl = null;
+// Unix sockets: an accepted connection gets "hello from <pid>" and FIN; the rest waits in unix for run().
+let myPid = 0;
+const unix = [];
+let onUnix = null;
+const unixMessage = (match) => new Promise((resolve) => {
+  const look = () => {
+    const i = unix.findIndex(match);
+    if (i < 0) return false;
+    resolve(unix.splice(i, 1)[0]);
+    return true;
+  };
+  if (!look()) onUnix = () => { if (look()) onUnix = null; };
+});
 
 parentPort.on("message", (m) => {
   if (m.type === "signal" || m.type === "resize" || m.type === "out-closed") {
     controls.push(m);
     onControl?.();
+  } else if (m.type === "unix-accept") {
+    m.port.postMessage({ type: "data", data: te.encode("hello from " + myPid) });
+    m.port.postMessage({ type: "end" });
+  } else if (m.type === "unix-connected" || m.type === "unix-gone") {
+    unix.push(m);
+    onUnix?.();
   } else if (m.type === "boot") {
     if (workerData?.failBoot) return parentPort.postMessage({ type: "error", message: "boot failed (mock)" });
     boot = m;
@@ -24,6 +43,7 @@ parentPort.on("message", (m) => {
 });
 
 async function run(m) {
+  myPid = m.pid;
   const report = (x, t) => (m.port ? m.port.postMessage(x, t) : parentPort.postMessage(x, t));
   const out = (fd, s) => report({ type: "out", fd, data: te.encode(s) });
   const exit = (code) => report({ type: "exit", code, signal: null });
@@ -82,6 +102,32 @@ async function run(m) {
       const n = new DataView(boot.ctl).getUint32(8, true);
       out(1, td.decode(new Uint8Array(boot.ctl, 12, n).slice()) + "\n");
     } else if (op === "unlisten") parentPort.postMessage({ type: "unlisten", req: x[0] });
+    else if (op === "unix-listen") {
+      const ctl = new Int32Array(boot.ctl, 0, 2);
+      Atomics.store(ctl, 0, 0);
+      parentPort.postMessage({ type: "unix-listen", key: x[0] });
+      while (Atomics.load(ctl, 0) === 0) Atomics.wait(ctl, 0, 0);
+      const n = new DataView(boot.ctl).getUint32(8, true);
+      out(1, td.decode(new Uint8Array(boot.ctl, 12, n).slice()) + "\n");
+    } else if (op === "unix-unlisten") parentPort.postMessage({ type: "unix-unlisten", req: x[0] });
+    else if (op === "unix-connect") {
+      // ["unix-connect", key, "hold"?]: what the listener sends until its FIN; held: then until it is gone.
+      const id = Math.random();
+      parentPort.postMessage({ type: "unix-connect", id, key: x[0] });
+      const r = await unixMessage((u) => u.type === "unix-connected" && u.id === id);
+      if (r.error) out(1, JSON.stringify({ error: r.error }) + "\n");
+      else {
+        let got = "";
+        await new Promise((resolve) => r.port.on("message", (d) => { if (d.type === "data") got += td.decode(d.data); else if (d.type === "end") resolve(); }));
+        out(1, "got " + got + "\n");
+        if (x[1] === "hold") {
+          await unixMessage((u) => u.type === "unix-gone" && u.cid === r.cid);
+          out(1, "gone\n");
+        }
+        r.port.close();
+        parentPort.postMessage({ type: "unix-close", cid: r.cid });
+      }
+    }
     else if (op === "sleep") await new Promise((r) => setTimeout(r, x[0]));
     else if (op === "crash") return parentPort.postMessage({ type: "error", message: x[0] });
     else if (op === "spawn") {

@@ -4,7 +4,7 @@ import type { BackendProcess, BackendSpawnRequest, ExitStatus, PodBackend, Signa
 import { SIGNAL_NUMBERS } from "../types.js";
 import { PipeWriter, createPipe } from "./pipe.js";
 import { hostPreflight } from "./preflight.js";
-import { type ChildSpec, type HostIdentity, type HostSession, type ListenResult, PROTOCOL, type ProcessReport, SYNC_HEADER, type SyncResult, type WorkerToPage } from "./protocol.js";
+import { type ChildSpec, type HostIdentity, type HostSession, type ListenResult, PROTOCOL, type ProcessReport, SYNC_HEADER, type SyncResult, type UnixListenResult, type UnixToWorker, type WorkerToPage } from "./protocol.js";
 import { type RouteContext, routeTopLevel } from "./route.js";
 import { ShimBridge, treeRoots } from "./shim.js";
 
@@ -186,6 +186,10 @@ export class HostExecController implements HostExecSide {
   #live = 0;
   #clients = 0;
   #listenReqs = 0;
+  /** Unix sockets of host processes: listeners by key, connections by id with the two processes' Workers. */
+  readonly #unixListeners = new Map<string, { rec: HostWorker; req: number }>();
+  readonly #unixConns = new Map<number, [HostWorker, HostWorker]>();
+  #unixIds = 0;
   #tree: Promise<SharedArrayBuffer | ArrayBuffer | undefined> | undefined;
   /** The guest's node shim (agents with host-exec), when host mode is on. */
   #shim: ShimBridge | null = null;
@@ -434,6 +438,7 @@ export class HostExecController implements HostExecSide {
     if (w.netId) this.#backend.hostNet?.close(w.netId);
     for (const l of w.listens?.values() ?? []) if (l.guest !== null) this.#backend.hostListen?.unlisten(l.guest);
     w.listens?.clear();
+    this.#unixGone(w);
   }
 
   #fill(): void {
@@ -578,6 +583,16 @@ export class HostExecController implements HostExecSide {
         );
       case "unlisten":
         return this.#unlisten(rec, m.req);
+      case "unix-listen":
+        return writeCtl(rec.ctl, this.#unixListen(rec, m.key));
+      case "unix-unlisten":
+        for (const [key, l] of this.#unixListeners) if (l.rec === rec && l.req === m.req) this.#unixListeners.delete(key);
+        return;
+      case "unix-connect":
+        return this.#unixConnect(rec, m.id, m.key);
+      case "unix-close":
+        this.#unixConns.delete(m.cid);
+        return;
       default:
         rec.report?.(m);
     }
@@ -633,6 +648,40 @@ export class HostExecController implements HostExecSide {
     const req = ++this.#listenReqs;
     (rec.listens ??= new Map()).set(req, { port, guest: held });
     return { port, req };
+  }
+
+  /**
+   * A process listens on a unix socket: connections to key go to it from now on (as a socket file bound again after
+   * the last one's was removed, the newest listener has the path).
+   */
+  #unixListen(rec: HostWorker, key: string): UnixListenResult {
+    if (rec.dead) return { error: -ENOTSUP };
+    const req = ++this.#unixIds;
+    this.#unixListeners.set(key, { rec, req });
+    return { req };
+  }
+
+  /** A connection between two host processes: a MessageChannel, one end to each of their Workers. */
+  #unixConnect(rec: HostWorker, id: number, key: string): void {
+    const l = this.#unixListeners.get(key);
+    const post = (to: HostWorker, m: UnixToWorker) => to.w.postMessage(m, "port" in m ? [m.port] : []);
+    if (!l || l.rec.dead) return post(rec, { type: "unix-connected", id, error: "ECONNREFUSED" });
+    const cid = ++this.#unixIds;
+    const { port1, port2 } = new MessageChannel();
+    this.#unixConns.set(cid, [rec, l.rec]);
+    post(l.rec, { type: "unix-accept", req: l.req, cid, port: port1 });
+    post(rec, { type: "unix-connected", id, cid, port: port2 });
+  }
+
+  /** A process's Worker is gone: its listeners with it, the other ends of its connections are told. */
+  #unixGone(w: HostWorker): void {
+    for (const [key, l] of this.#unixListeners) if (l.rec === w) this.#unixListeners.delete(key);
+    for (const [cid, ends] of this.#unixConns) {
+      if (!ends.includes(w)) continue;
+      this.#unixConns.delete(cid);
+      const other = ends[0] === w ? ends[1] : ends[0];
+      if (!other.dead) other.w.postMessage({ type: "unix-gone", cid } satisfies UnixToWorker);
+    }
   }
 
   #unlisten(rec: HostWorker, req: number): void {
@@ -831,8 +880,8 @@ async function fetchShared(url: string, what: string): Promise<SharedArrayBuffer
   return sab;
 }
 
-/** A listen's answer, for the Worker blocked on ctl. */
-function writeCtl(ctl: SharedArrayBuffer, res: ListenResult): void {
+/** A listen's (or unix-listen's) answer, for the Worker blocked on ctl. */
+function writeCtl(ctl: SharedArrayBuffer, res: ListenResult | UnixListenResult): void {
   const json = te.encode(JSON.stringify(res));
   new DataView(ctl).setUint32(SYNC_HEADER, json.length, true);
   new Uint8Array(ctl, SYNC_HEADER + 4).set(json);

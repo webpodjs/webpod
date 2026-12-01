@@ -131,7 +131,29 @@ export type WorkerToPage =
    */
   | { type: "listen"; address: string; port: number; uid: number }
   /** Ends the listen `req` of a ListenResult. */
-  | { type: "unlisten"; req: number };
+  | { type: "unlisten"; req: number }
+  /**
+   * Unix sockets between host processes (host-exec's src/unix-socket.js): a listener by key (its socket file's
+   * real path, or an abstract "\0" name), blocking on ctl for a UnixListenResult; a connection asked for (answered
+   * `unix-connected`, a UnixToWorker); one of the process's connections it closed.
+   */
+  | { type: "unix-listen"; key: string }
+  | { type: "unix-unlisten"; req: number }
+  | { type: "unix-connect"; id: number; key: string }
+  | { type: "unix-close"; cid: number };
+
+/** A unix-listen's answer in ctl. */
+export type UnixListenResult = { req: number } | { error: number };
+
+/**
+ * To a host process for its unix sockets: a connection to its listener `req` (one end of a MessageChannel whose other
+ * end the connecting process got), its connect's answer, a connection whose other process is gone.
+ */
+export type UnixToWorker =
+  | { type: "unix-accept"; req: number; cid: number; port: MessagePort }
+  | { type: "unix-connected"; id: number; cid: number; port: MessagePort }
+  | { type: "unix-connected"; id: number; error: "ECONNREFUSED" }
+  | { type: "unix-gone"; cid: number };
 
 /** On a guest child's port, from its owner (a node child's stdin is its pipe; kill goes to the controller). */
 export type OwnerToGuestChild = { type: "stdin"; data: Uint8Array } | { type: "stdin-end" } | { type: "kill"; signal: string };

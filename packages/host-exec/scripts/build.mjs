@@ -79,7 +79,7 @@ writeFileSync(join(dist, "host-node.js"), "self.HostNode = (() => {\n'use strict
 writeFileSync(join(dist, "node-ref.js"), "self.NodeRef = " + JSON.stringify(ref) + ";\n");
 
 // 5. The Worker and its modules.
-for (const f of ["worker.js", "p9-vfs.js", "pipe.js", "pipe.d.ts", "spawn-route.js", "substitutes.js", "ro-tree.js", "net-client.js"]) copyFileSync(join(here, "src", f), join(dist, f));
+for (const f of ["worker.js", "p9-vfs.js", "pipe.js", "pipe.d.ts", "spawn-route.js", "substitutes.js", "ro-tree.js", "net-client.js", "unix-socket.js"]) copyFileSync(join(here, "src", f), join(dist, f));
 const abi = join(here, "../abi/dist");
 if (!existsSync(join(abi, "index.js"))) throw new Error("@webpodjs/abi is not built (npm run build -w @webpodjs/abi)");
 for (const f of readdirSync(abi)) if (f.endsWith(".js")) copyFileSync(join(abi, f), join(dist, "abi", f));

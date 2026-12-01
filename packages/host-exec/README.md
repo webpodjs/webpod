@@ -21,7 +21,8 @@ off by default; nothing else in the repository uses this package unless `hostExe
 
 Sockets go to the pod's net Worker (`src/net-client.js`, packages/net-worker/README.md "Host sockets"), servers
 too: the page's connections to a listening process (pod.fetch, previews, their WebSockets) and the guest's to
-`localhost:<port>` (through the agent) reach it (step 5, "Worker protocol" below). `fs.watch` takes the FS Worker's event stream of each mount (below); `fs.watchFile` polls stat over 9P. ES modules load from blob: URLs; the Service Worker loader of design §6 replaces
+`localhost:<port>` (through the agent) reach it (step 5, "Worker protocol" below). Unix sockets connect host
+processes with each other (`src/unix-socket.js`), not with the guest's. `fs.watch` takes the FS Worker's event stream of each mount (below); `fs.watchFile` polls stat over 9P. ES modules load from blob: URLs; the Service Worker loader of design §6 replaces
 `host.importModule` / `host.moduleUrl` in `src/worker.js` later. Module graphs with cycles are unsupported until then.
 
 ## Build
@@ -154,6 +155,22 @@ Worker -> controller (servers, design §7.2):
   net Worker for the process's host socket and has the guest's agent hold it (docs/agent-protocol.md "Host
   listen"); connections then arrive on `net` as `{ type: "accept", id, port }` (packages/net-worker/README.md).
 - `{ type: "unlisten", req }`: the server closed.
+
+Worker <-> controller (unix sockets between the pod's host processes, `src/unix-socket.js`):
+
+- `{ type: "unix-listen", key }`: the process listens on a unix socket (pipe_wrap's listen), blocking on `ctl` as for
+  `listen` until the controller writes `{ req }` or `{ error }`. `key` is the socket file's real path (bind made the
+  file with Tmknod, `S_IFSOCK`; an existing path is EADDRINUSE) or an abstract name starting with `"\0"` (no file).
+  The newest listener of a key takes its connections. `{ type: "unix-unlisten", req }`: the server closed (its file
+  is removed then, as libuv does).
+- `{ type: "unix-connect", id, key }` (after a stat: no file is ENOENT, a file that is no socket ECONNREFUSED), answered
+  on the Worker's own channel by `{ type: "unix-connected", id, cid, port }` or `{ type: "unix-connected", id, error:
+  "ECONNREFUSED" }` (no host process listens: a socket made in the guest cannot be reached). The listener gets
+  `{ type: "unix-accept", req, cid, port }`: the two ports are one MessageChannel, the connection's bytes go from one
+  Worker to the other: `{ type: "data", data }`, `{ type: "end" }` (FIN; the other way stays open) and
+  `{ type: "reset" }`. A process sends `end` on its connections as it exits; `{ type: "unix-close", cid }` tells the
+  controller it closed one.
+- `{ type: "unix-gone", cid }`: the process at the other end is gone (killed: no `end` came); EOF after what it sent.
 
 Reserved for later steps: `fallback` (`{ type: "fallback", reason, rerun }`, design §11.3), `net-connect`,
 `wasm-module`.

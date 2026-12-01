@@ -12,13 +12,20 @@ Object.assign(impls, {
     if (!ctx.TCPStreamBase) ctx.internalBinding("tcp_wrap");
     const StreamBase = ctx.TCPStreamBase;
     const later = (f) => ctx.loop.later(f);
+    const UV_EOF = -4095, UV_ENOTSUP = -95, UV_EINVAL = -22;
+    // A unix socket's events (src/unix-socket.js), into the handle's reads.
+    const events = (p) => ({
+      ondata: (bytes) => ctx.loop.callback(() => p.deliver(bytes)),
+      onend: () => ctx.loop.callback(() => p.deliver(UV_EOF)),
+      onerror: (errno) => ctx.loop.callback(() => p.deliver(errno)),
+    });
     class Pipe extends StreamBase {
       constructor(type) {
         super();
         this.type = type; this.refd = true; this.counted = false; this.closed = false; this.child = null; this.fdNo = -1; this.pending = 0;
       }
       live() {
-        const want = this.refd && !this.closed && (this.reading || this.pending > 0);
+        const want = this.refd && !this.closed && (this.reading || this.pending > 0 || !!this.server);
         if (want !== this.counted) { this.counted = want; if (want) ctx.loop.ref(); else ctx.loop.unref(); }
       }
       // Wired by Process.spawn: this pipe is the parent's end of the child's fd.
@@ -29,21 +36,70 @@ Object.assign(impls, {
       // The process's own stdout / stderr (open(1 | 2)): node makes them net.Sockets on a Pipe when they are pipes,
       // as a host process's are (guessHandleType, worker.js host.handleType). Writes complete at once, as with
       // libuv's blocking stdio pipes, so nothing is lost at exit.
-      sinkClosed() { return this.closed || (this.stdio ? !!ctx.host.outClosed?.[this.fdNo] : !this.child || this.fdNo !== 0); }
-      sink(bytes) { if (this.stdio) ctx.host.write(this.fdNo, bytes); else this.child.write(0, bytes); }
-      readStart() { this.reading = true; this.live(); if (this.queue.length) later(() => this.flush()); return 0; }
-      readStop() { this.reading = false; this.live(); return 0; }
-      shutdown(req) { this.pending++; this.live(); this.child?.end(this.fdNo); later(() => { this.pending--; this.live(); req.oncomplete(0); }); return 0; }
-      close(cb) { if (this.closed) return; this.closed = true; this.live(); later(() => { if (typeof cb === "function") cb(); }); }
+      sinkClosed() {
+        if (this.sock) return this.closed || this.sock.closed;
+        return this.closed || (this.stdio ? !!ctx.host.outClosed?.[this.fdNo] : !this.child || this.fdNo !== 0);
+      }
+      sink(bytes) { if (this.sock) this.sock.write(bytes); else if (this.stdio) ctx.host.write(this.fdNo, bytes); else this.child.write(0, bytes); }
+      readStart() { this.reading = true; this.live(); this.sock?.resume(); if (this.queue.length) later(() => this.flush()); return 0; }
+      readStop() { this.reading = false; this.live(); this.sock?.pause(); return 0; }
+      shutdown(req) {
+        this.pending++; this.live();
+        if (this.sock) this.sock.end(); else this.child?.end(this.fdNo);
+        later(() => { this.pending--; this.live(); req.oncomplete(0); });
+        return 0;
+      }
+      close(cb) {
+        if (this.closed) return;
+        this.closed = true; this.live();
+        this.sock?.close();
+        this.server?.close();
+        // libuv removes the socket file of a pipe it bound.
+        if (this.sockPath) ctx.host.unix.unlink(this.sockPath);
+        later(() => { if (typeof cb === "function") cb(); });
+      }
       open(fd) {
         if (fd !== 1 && fd !== 2) return -22;
         this.stdio = true; this.fdNo = fd; this.fd = fd;
         return 0;
       }
       setBlocking() { return 0; }
-      bind() { return -95; }
-      listen() { return -95; }
-      connect() { return -95; }
+      // Unix sockets between host processes (src/unix-socket.js): bind makes the socket file, listen takes
+      // the connections to it, connect reaches another host process's.
+      bind(name) {
+        if (!ctx.host.unix) return UV_ENOTSUP;
+        const r = ctx.host.unix.bind(name);
+        if (r.error) return r.error;
+        this.sockKey = r.key;
+        this.sockPath = r.path ?? null;
+        return 0;
+      }
+      listen() {
+        if (!this.sockKey) return UV_EINVAL;
+        const r = ctx.host.unix.listen(this.sockKey, (attach) => {
+          const c = new Pipe(0);
+          c.sock = attach(events(c));
+          ctx.loop.callback(() => this.onconnection?.(0, c));
+        });
+        if (r.error) return r.error;
+        this.server = r;
+        this.live();
+        return 0;
+      }
+      connect(req, name) {
+        if (!ctx.host.unix) return UV_ENOTSUP;
+        this.pending++; this.live();
+        ctx.host.unix.connect(name, (status, attach) => {
+          this.pending--;
+          if (status === 0) {
+            const s = attach(events(this));
+            if (this.closed) s.close(); else this.sock = s;
+          }
+          this.live();
+          ctx.loop.callback(() => req.oncomplete(status, this, req, true, true));
+        });
+        return 0;
+      }
       fchmod() { return 0; }
       setPendingInstances() {}
     }

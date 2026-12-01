@@ -8,6 +8,7 @@
 //   <- { type: "fallback", reason, rerun } | { type: "signals", signals } | { type: "tty", fd, raw } | { type: "stdin-want", bytes }
 //   <- spawn / spawnSync / reap / kill (child processes, always here)
 //   <- listen { address, port, uid } (blocks on ctl for { port, req } | { error }), unlisten { req }
+//   <-> unix-* (unix sockets between host processes, src/unix-socket.js)
 // A signal without a handler is the controller's terminate(). Sockets go to the net Worker over net
 // (src/net-client.js), listening through the controller; fs.watch takes each mount's event stream (mounts[i].events).
 "use strict";
@@ -35,10 +36,14 @@ self.onmessage = ({ data: m }) => {
     booting.then((start) => start(m), () => {});
   } else if (m?.type === "signal" || m?.type === "resize" || m?.type === "out-closed") {
     booting?.then(() => control?.(m), () => {});
+  } else if (typeof m?.type === "string" && m.type.startsWith("unix-")) {
+    booting?.then(() => unixMessage?.(m), () => {});
   }
 };
 // The started process's handler of the controller's signal / resize / out-closed.
 let control = null;
+// Its unix sockets' messages from the controller (unix-accept, unix-connected, unix-gone).
+let unixMessage = null;
 
 async function boot(m) {
   if (m.protocol !== PROTOCOL) throw new Error("host-exec worker speaks protocol " + PROTOCOL + ", got " + m.protocol);
@@ -51,8 +56,8 @@ async function boot(m) {
       if (!r.ok) throw new Error("node-lib.json: HTTP " + r.status);
       return r.json();
     });
-  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeWriter, PipeReader }, { route, vfsRouteFs, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH }] = await Promise.all(
-    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
+  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeWriter, PipeReader }, { route, vfsRouteFs, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH }, { unixClient }] = await Promise.all(
+    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
   const errmap = new Map(NodeRef.uv.errmap); // [-errno, [name, message]]
   const host = {
@@ -81,14 +86,16 @@ async function boot(m) {
   host.onRejection = (f) => { onRejection = f; };
   // Sockets: the net Worker's host connections, when the controller gave this process a port to it. A listen
   // blocks until the controller answered (libuv's listen is synchronous: vite tries the next port on EADDRINUSE).
-  const listen = (address, port) => {
+  // A message the controller answers in ctl, while this process waits.
+  const ctlCall = (msg) => {
     const ctl = new Int32Array(m.ctl, 0, 2);
     Atomics.store(ctl, 0, 0);
-    hostPost({ type: "listen", address, port, uid: host.uid });
+    hostPost(msg);
     while (Atomics.load(ctl, 0) === 0) Atomics.wait(ctl, 0, 0);
     const n = new DataView(m.ctl).getUint32(8, true);
     return JSON.parse(td.decode(new Uint8Array(m.ctl, 12, n).slice()));
   };
+  const listen = (address, port) => ctlCall({ type: "listen", address, port, uid: host.uid });
   const unlisten = (req) => hostPost({ type: "unlisten", req });
   if (m.net) host.net = netClient(m.net, { warn: (why) => host.write(2, "webpod: " + why + "\n"), listen, unlisten });
   host.setTimeout = (f, ms) => hostSetTimeout(f, ms);
@@ -236,7 +243,7 @@ async function boot(m) {
   };
   host.vfs = new MountVfs([...(m.mounts ?? []).map(p9mount), { prefix: "/", vfs: roTree(m.tree ?? null, { execPath: EXEC_PATH }) }], stdio);
   // What changes a file system is a side effect (an open for writing or creating included).
-  for (const k of ["write", "writeBehind", "mkdir", "rmdir", "unlink", "symlink", "chmod", "chown", "utimes", "rename", "link", "copyFile", "fchmod", "fchown", "futimes", "ftruncate"]) {
+  for (const k of ["write", "writeBehind", "mkdir", "mknod", "rmdir", "unlink", "symlink", "chmod", "chown", "utimes", "rename", "link", "copyFile", "fchmod", "fchown", "futimes", "ftruncate"]) {
     const f = host.vfs[k];
     host.vfs[k] = function (...a) { if (!(k === "write" && a[0] <= 2)) host.effects = true; return f.apply(this, a); };
   }
@@ -270,6 +277,9 @@ async function boot(m) {
   const newPid = () => (pids ? Atomics.add(pids, 0, 1) : host.pid * 100 + ++nextChild);
   const sigName = (s) => (typeof s === "string" ? s : Object.keys(SIGNALS).find((k) => SIGNALS[k] === s) ?? "SIGTERM");
   const absDir = (d) => { const out = []; for (const c of (d.startsWith("/") ? d : host.cwd + "/" + d).split("/")) { if (c === "..") out.pop(); else if (c && c !== ".") out.push(c); } return "/" + out.join("/"); };
+  // Unix sockets with the pod's other host processes (src/unix-socket.js), registered with the controller.
+  host.unix = unixClient({ post: hostPost, call: ctlCall, vfs: host.vfs, abs: absDir, warn: (why) => host.write(2, "webpod: " + why + "\n"), setTimeout: hostSetTimeout });
+  unixMessage = (msg) => host.unix.onMessage(msg);
   const noWasm = { has: () => false };
   const substitute = ({ pkg, version }) => host.wasmPackage(pkg, version);
   const routeOf = (o) => { o.cwd = absDir(o.cwd ?? host.cwd); return route(o, { fs: vfsRouteFs(host.vfs), execPath: host.execPath, wasm: noWasm, substitute }); };
@@ -375,6 +385,7 @@ async function boot(m) {
   host.exit = (code) => {
     drainAll(); // posted writes and clunks answered before the process is gone
     host.net?.bye(); // its sockets' last data reaches the net Worker before it closes them
+    host.unix.bye();
     sink({ type: "exit", code, signal: null });
   };
   // An uncaught HostUnsupported (boot.js fatal): the owner runs the program on regular node instead, from the start
@@ -398,6 +409,7 @@ async function boot(m) {
     if (!signum || booted.ctx.deliverSignal?.(signum) || DEFAULT_IGNORED.has(signum)) return 0;
     drainAll();
     host.net?.bye?.();
+    host.unix.bye();
     sink({ type: "exit", code: null, signal: sigName(signum) });
     for (const stop = new Int32Array(new SharedArrayBuffer(4)); ; ) Atomics.wait(stop, 0, 0);
   };
