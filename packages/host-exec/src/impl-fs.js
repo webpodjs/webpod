@@ -92,11 +92,11 @@ Object.assign(impls, {
     };
     // Names in the requested encoding: 'buffer' gives Buffers, as node's StringBytes::Encode.
     const encName = (s, encoding) => (encoding === "buffer" ? ctx.requireBuiltin("buffer").Buffer.from(s) : s);
-    const dirents = (path, encoding, withTypes) => {
-      const list = vfs.readdir(abs(path));
+    const direntsOf = (list, encoding, withTypes) => {
       const names = list.map((e) => encName(e[0], encoding));
       return withTypes ? [names, list.map((e) => DT[e[1]] ?? 0)] : names;
     };
+    const dirents = (path, encoding, withTypes) => direntsOf(vfs.readdir(abs(path)), encoding, withTypes);
     // libuv's MKDirpSync: the full path first, parents only on ENOENT (one call when the parent exists).
     // Returns the first directory created, as node's mkdir({ recursive }) does.
     const mkdirp = (p, mode) => {
@@ -180,7 +180,8 @@ Object.assign(impls, {
       stat: statOp(true), lstat: statOp(false),
       fstat: (fd, bigint, req, shouldNotThrow) => batched(req, "fstat", undefined, undefined, () => (vfs.begin ? vfs.begin("fstat", fd) : () => vfs.fstat(fd)), (st) => statFill(st, bigint, own(req, bigint))),
       statfs: (path, bigint, req) => call(req, "statfs", path, undefined, () => { const o = req === undefined ? (bigint ? b.bigintStatFsValues : b.statFsValues) : bigint ? new BigInt64Array(7) : new Float64Array(7); const v = [0x01021997, 4096, 1e6, 5e5, 5e5, 1e6, 5e5]; v.forEach((x, i) => (o[i] = bigint ? BigInt(x) : x)); return o; }),
-      readdir: (path, encoding, withTypes, req) => call(req, "scandir", path, undefined, () => dirents(path, encoding, withTypes)),
+      readdir: (path, encoding, withTypes, req) => !vfs.begin ? call(req, "scandir", path, undefined, () => dirents(path, encoding, withTypes))
+        : batched(req, "scandir", path, undefined, () => vfs.begin("readdir", abs(path)), (list) => direntsOf(list, encoding, withTypes)),
       // In a batch, in one round trip; mkdir -p falls back to libuv's order, the full path
       // first, then the parents on ENOENT.
       mkdir: (path, mode, recursive, req) => !vfs.begin ? call(req, "mkdir", path, undefined, () => (recursive ? mkdirp(abs(path), mode) : vfs.mkdir(abs(path), mode)))
@@ -188,7 +189,7 @@ Object.assign(impls, {
       mkdtemp: (prefix, enc, req) => call(req, "mkdtemp", prefix, undefined, () => { for (;;) { const p = prefix + Math.random().toString(36).slice(2, 8); try { vfs.mkdir(p, 0o700); return p; } catch (e) { if (e.code !== "EEXIST") throw e; } } }),
       rmdir: (path, req) => call(req, "rmdir", path, undefined, () => vfs.rmdir(abs(path))),
       unlink: (path, req) => call(req, "unlink", path, undefined, () => vfs.unlink(abs(path))),
-      rename: (from, to, req) => call(req, "rename", from, to, () => vfs.rename(abs(from), abs(to))),
+      rename: (from, to, req) => !vfs.begin ? call(req, "rename", from, to, () => vfs.rename(abs(from), abs(to))) : batched(req, "rename", from, to, () => vfs.begin("rename", abs(from), abs(to))),
       readlink: (path, enc, req) => call(req, "readlink", path, undefined, () => encName(vfs.readlink(abs(path)), enc)),
       symlink: (target, path, flags, req) => call(req, "symlink", target, path, () => vfs.symlink(pathStr(target), abs(path))),
       link: (from, to, req) => call(req, "link", from, to, () => vfs.link(abs(from), abs(to))),

@@ -265,7 +265,8 @@ export class P9Vfs {
    * Two-phase operations for a batch of asynchronous fs calls (impl-fs.js): begin(op,...args) sends what it
    * can and returns finish(), to be called after drain(); a batch of n calls then waits once instead of n times.
    * op: stat (path, follow), open (path, flags, mode), close (fd), fstat (fd), mkdir (path, mode), mkdirp (path, mode,
-   * slow: the one-phase mkdir -p, (path) => first made). Results and errors are those of the one-phase calls.
+   * slow: the one-phase mkdir -p, (path) => first made), readdir (path), rename (from, to). Results and errors are those
+   * of the one-phase calls.
    */
   begin(op, ...a) {
     if (op === "stat") return this.statBegin(...a);
@@ -274,6 +275,8 @@ export class P9Vfs {
     if (op === "fstat") return this.fstatBegin(...a);
     if (op === "mkdir") return this.mkdirBegin(...a);
     if (op === "mkdirp") return this.mkdirpBegin(...a);
+    if (op === "readdir") return this.readdirBegin(...a);
+    if (op === "rename") return this.renameBegin(...a);
     return () => this[op](...a);
   }
   statBegin(path, follow) {
@@ -521,6 +524,9 @@ export class P9Vfs {
   }
   write(fd, buf, off, len, pos) {
     const f = this.fd(fd);
+    // An append the server places: sent behind like an asynchronous write, its failure at close or fsync (npm's
+    // debug log, a writeSync per line, waited each time for everything sent before it).
+    if (f.append && this.serverAppend && this.post) return this.writeBehind(fd, buf, off, len, pos);
     if (this.gen) this.touched(f.path);
     const placed = f.append && this.serverAppend;
     let at = placed ? 0 : f.append ? this.getattr(f.fid).size : pos < 0 ? f.pos : pos, done = 0;
@@ -561,6 +567,68 @@ export class P9Vfs {
     if (f.append) f.atEnd = true;
     else if (pos < 0) f.pos = at + len;
     return len;
+  }
+  /**
+   * readdir() in one round trip: Twalk from the deepest cached directory, Tlopen, a first Treaddir; a short
+   * reply is the whole listing (the server stops only when the next entry would not fit), else the rest is read on.
+   * A walk that does not end at the path (missing, a symlink) or a failure: the one-phase readdir, with its errors.
+   */
+  readdirBegin(path) {
+    if (!this.post || !this.gen) return () => this.readdir(path);
+    this.fresh();
+    const names = this.namesOf(path);
+    let from = this.root, base = 0;
+    for (let k = names.length; k > 0; k--) { const d = this.dirs.get(names.slice(0, k).join("/")); if (d) { from = d.fid; base = k; break; } }
+    const rest = names.slice(base);
+    if (rest.length > MAX_WALK) return () => this.readdir(path);
+    const fid = this.fid(), count = this.msize - IOHDR, e = new Enc(T.WALK).u32(from).u32(fid).u16(rest.length);
+    for (const n of rest) e.str(n);
+    let walk, lopen, rd;
+    this.post(e.done(), (r) => { walk = r; });
+    this.post(new Enc(T.LOPEN).u32(fid).u32(O.DIRECTORY).done(), (r) => { lopen = r; });
+    this.post(new Enc(T.READDIR).u32(fid).u64(0).u32(count).done(), (r) => { rd = r; });
+    return () => {
+      const qids = [];
+      if (!this.lerror(walk)) { const w = new Dec(walk), k = w.u16(); for (let j = 0; j < k; j++) qids.push(w.qid()); }
+      const walked = !this.lerror(walk) && qids.length === rest.length;
+      if (!walked || qids.some((q) => q.type & QTSYMLINK) || this.lerror(lopen) || this.lerror(rd)) {
+        if (walked) this.clunk(fid); else this.freeFids.push(fid);
+        this.cstats.pipeFallback = (this.cstats.pipeFallback ?? 0) + 1;
+        return this.readdir(path);
+      }
+      try {
+        const out = [];
+        let d = new Dec(rd), offset = 0;
+        for (;;) {
+          const n = d.u32(), end = d.n + n;
+          while (d.n < end) { d.qid(); offset = d.u64(); const type = d.u8(); const name = d.str(); if (name !== "." && name !== "..") out.push([name, DT[type] ?? "unknown"]); }
+          if (n === 0 || n < count - 300) break; // NAME_MAX + an entry's fixed part: the next one would have fit
+          d = this.rpc(new Enc(T.READDIR).u32(fid).u64(offset).u32(count).done());
+        }
+        this.cstats.pipelined = (this.cstats.pipelined ?? 0) + 1;
+        return out;
+      } finally { this.clunk(fid); }
+    };
+  }
+  /** rename() in one round trip when both parents are cached directories. */
+  renameBegin(from, to) {
+    if (!this.post || !this.gen) return () => this.rename(from, to);
+    this.fresh();
+    const fn = this.namesOf(from), tn = this.namesOf(to);
+    if (!fn.length || !tn.length) return () => this.rename(from, to);
+    // A directory or symlink may move: drop every stat (aliases through symlinks) and the fids below both.
+    this.touched(from, true); this.touched(to, true); this.stats.clear();
+    const dir = (names) => (names.length === 1 ? this.root : this.dirs.get(names.slice(0, -1).join("/"))?.fid);
+    const ofid = dir(fn), nfid = dir(tn);
+    if (ofid === undefined || nfid === undefined) return () => this.rename(from, to);
+    let r;
+    this.post(new Enc(T.RENAMEAT).u32(ofid).str(fn[fn.length - 1]).u32(nfid).str(tn[tn.length - 1]).done(), (x) => { r = x; });
+    return () => {
+      const e = this.lerror(r);
+      if (e) throw e;
+      this.unnamed(fn.join("/"), true); this.unnamed(tn.join("/"), true); this.named(tn.join("/"));
+      this.cstats.pipelined = (this.cstats.pipelined ?? 0) + 1;
+    };
   }
   readdir(path) {
     return this.withFid(path, true, (fid, r) => {
@@ -768,6 +836,12 @@ export class MountVfs {
     }
     if (op === "mkdir") return two(a[0], (v, p) => (v.begin ? v.begin("mkdir", p, a[1]) : () => v.mkdir(p, a[1])), (p) => this.mkdir(p, a[1]));
     if (op === "mkdirp") return two(a[0], (v, p) => (v.begin ? v.begin("mkdirp", p, a[1], a[2]) : () => a[2](p)), (p) => a[2](p));
+    if (op === "readdir") return two(a[0], (v, p) => (v.begin ? v.begin("readdir", p) : () => v.readdir(p)), (p) => this.readdir(p));
+    if (op === "rename") {
+      const va = this.find(a[0]).vfs;
+      if (va !== this.find(a[1]).vfs || !va.begin) return () => this.rename(a[0], a[1]);
+      return va.begin("rename", a[0], a[1]);
+    }
     if (op === "close" || op === "fstat") {
       const f = this.fd(a[0]);
       if (op === "close") this.fds.delete(a[0]);

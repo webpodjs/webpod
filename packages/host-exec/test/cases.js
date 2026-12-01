@@ -129,6 +129,26 @@ export const cases = [
     )],
     stdout: lines("false", "true", "false true", "true", "2", "false false", "1", "true b,child,h,o,s", "ENOENT", "0"),
   },
+  // Asynchronous readdir and rename in a batch: listings, through a symlink, errors; a rename into a made directory.
+  {
+    name: "fs-readdir-rename",
+    args: ["-e", lines(
+      "const fs = require('fs');",
+      "fs.mkdirSync('d/sub', { recursive: true }); for (let i = 0; i < 40; i++) fs.writeFileSync('d/f' + String(i).padStart(2, '0') + '-' + 'x'.repeat(200), '');",
+      "fs.symlinkSync('d', 'l'); fs.writeFileSync('file', '');",
+      "const p = fs.promises;",
+      "(async () => {",
+      "  const a = await p.readdir('d'); console.log(a.length, a.sort()[0].slice(0, 6), a.includes('sub'));",
+      "  const t = await p.readdir('l', { withFileTypes: true }); console.log(t.filter((e) => e.isDirectory()).map((e) => e.name).join());",
+      "  for (const x of ['file', 'nope']) await p.readdir(x).catch((e) => console.log(x, e.code));",
+      "  await p.rename('d/sub', 'd/moved'); console.log(fs.existsSync('d/sub'), fs.statSync('d/moved').isDirectory());",
+      "  await p.rename('nope', 'x').catch((e) => console.log('rename', e.code));",
+      "  fs.mkdirSync('m'); fs.writeFileSync('tmp1', 'a');",
+      "  fs.rename('tmp1', 'm/one', (e) => { console.log(e?.code ?? 'ok', fs.readFileSync('m/one', 'utf8'), fs.readdirSync('m').join()); });",
+      "})();",
+    )],
+    stdout: lines("41 f00-xx true", "sub", "file ENOTDIR", "nope ENOENT", "false true", "rename ENOENT", "ok a one"),
+  },
   // mkdir -p: what it returns and its errors, through a symlink too.
   {
     name: "fs-mkdir-recursive",

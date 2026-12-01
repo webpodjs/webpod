@@ -149,7 +149,8 @@ async function boot(m) {
     };
     const drain = () => { while (posted.length) take(nextReply(true)); settle(); };
     const types = (st.types ??= {});
-    const call = (msg) => { st.calls++; st.bytesOut += msg.length; types[msg[4]] = (types[msg[4]] ?? 0) + 1; send(msg); drain(); return nextReply(true); };
+    const callTypes = (st.callTypes ??= {});
+    const call = (msg) => { st.calls++; st.bytesOut += msg.length; types[msg[4]] = (types[msg[4]] ?? 0) + 1; callTypes[msg[4]] = (callTypes[msg[4]] ?? 0) + 1; send(msg); drain(); return nextReply(true); };
     const post = (msg, onReply) => { st.posts++; st.bytesOut += msg.length; types[msg[4]] = (types[msg[4]] ?? 0) + 1; send(msg); postedN++; posted.push(onReply ?? (() => {})); };
     // The wait for more replies: one Atomics.waitAsync on the reply ring outstanding at a time, and a watchdog on the
     // realm's own timer (node's would keep its loop alive and post loop turns; WebKit can lose a waitAsync wake-up).
@@ -305,7 +306,7 @@ async function boot(m) {
   const writing = (flags) => (flags & 3) !== 0 || (flags & 0o1100) !== 0;
   const open = host.vfs.open, begin = host.vfs.begin;
   host.vfs.open = function (p, flags, mode) { if (writing(flags)) host.effects = true; return open.call(this, p, flags, mode); };
-  host.vfs.begin = function (op, ...a) { if ((op === "open" && writing(a[1])) || op === "mkdir" || op === "mkdirp") host.effects = true; return begin.call(this, op, ...a); };
+  host.vfs.begin = function (op, ...a) { if ((op === "open" && writing(a[1])) || op === "mkdir" || op === "mkdirp" || op === "rename") host.effects = true; return begin.call(this, op, ...a); };
 
   // ---- ESM: every module of a graph becomes a blob: URL, dependencies first (design §6 serves them from a
   // Service Worker instead; that loader replaces host.importModule / host.moduleUrl). Cycles are unsupported. ----
