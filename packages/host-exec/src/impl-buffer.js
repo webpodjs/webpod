@@ -45,6 +45,8 @@ const writeAt = (buf, bytes, offset, length) => { const k = Math.min(bytes.lengt
 Object.assign(impls, {
   buffer: (ctx, b) => ({
     setBufferPrototype: (p) => { ctx.bufferPrototype = p; },
+    // ReadableByteStreamController's copies (webstreams/readablestream.js), ArrayBuffers.
+    copyArrayBuffer: (dest, destOffset, src, srcOffset, n) => { new Uint8Array(dest, destOffset, n).set(new Uint8Array(src, srcOffset, n)); },
     createUnsafeArrayBuffer: (size) => new ArrayBuffer(size),
     byteLengthUtf8: (s) => { let n = 0; for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); if (c < 0x80) n += 1; else if (c < 0x800) n += 2; else if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length && (s.charCodeAt(i + 1) & 0xfc00) === 0xdc00) { n += 4; i++; } else n += 3; } return n; },
     compare: (a, c) => { a = u8(a); c = u8(c); const n = Math.min(a.length, c.length); for (let i = 0; i < n; i++) if (a[i] !== c[i]) return a[i] < c[i] ? -1 : 1; return a.length === c.length ? 0 : a.length < c.length ? -1 : 1; },
