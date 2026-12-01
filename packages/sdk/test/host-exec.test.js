@@ -1,0 +1,348 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { Worker } from "node:worker_threads";
+import { Pod, WebPodError } from "../dist/index.js";
+import { routeTopLevel } from "../dist/host-exec/route.js";
+import { PipeReader, PipeWriter, createPipe } from "../dist/host-exec/pipe.js";
+import { createMemoryBackend } from "../dist/testing/index.js";
+
+const WORKER = "mock-host-node.mjs";
+
+/** createWorker for the mock host node; `made` counts the Workers. */
+function hostWorkers(workerData) {
+  const made = [];
+  const create = () => {
+    const w = new Worker(new URL(`./fixtures/${WORKER}`, import.meta.url), { workerData });
+    const adapter = { onmessage: null, onerror: null, postMessage: (m, t) => w.postMessage(m, t), terminate: () => ((adapter.terminated = true), void w.terminate()) };
+    w.on("message", (data) => adapter.onmessage?.({ data }));
+    w.on("error", (e) => adapter.onerror?.({ message: e.message }));
+    made.push(adapter);
+    return adapter;
+  };
+  return { create, made };
+}
+
+/** A memory backend with host sessions; `node` in the guest is `cat` (for reruns). */
+function backend({ sessions = true } = {}) {
+  const b = createMemoryBackend();
+  const opened = [];
+  const closed = [];
+  const spawned = [];
+  return {
+    opened,
+    closed,
+    spawned,
+    fs: b.fs,
+    spawn: (req) => {
+      spawned.push(req);
+      return b.spawn(req.command === "node" ? { ...req, command: "cat", args: [] } : req);
+    },
+    dispose: () => b.dispose(),
+    hostSessions: sessions
+      ? {
+          workspace: "/workspace",
+          open: async (client, identity) => {
+            opened.push({ client, identity });
+            return { client, memory: new SharedArrayBuffer(64), req: 0, rep: 0, gen: 16, close: () => closed.push(client) };
+          },
+        }
+      : null,
+  };
+}
+
+const ok = async () => null;
+async function boot(hostExec = {}, opts = {}) {
+  const be = backend(opts);
+  const workers = hostWorkers(opts.workerData);
+  await be.fs.mkdir("/workspace", { recursive: true });
+  const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "mock", createWorker: workers.create, preflight: ok, ...hostExec } });
+  return { pod, be, workers };
+}
+const js = (...actions) => ["-e", JSON.stringify(actions)];
+const until = async (f, ms = 3000) => {
+  for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 5))) if (f()) return;
+  throw new Error("timed out");
+};
+
+test("hostExec is off by default: everything runs in the guest as before", async () => {
+  const pod = await Pod.boot({ backend: backend() });
+  assert.deepEqual(pod.hostExec.status, { node: "off", runners: [] });
+  assert.equal(pod.hostExec.enabled, false);
+  pod.hostExec.enabled = true;
+  assert.equal(pod.hostExec.enabled, false);
+  const p = pod.spawn("echo", ["hi"]);
+  assert.equal(p.runner, "guest");
+  assert.deepEqual(await pod.exec("echo", ["hi"]), { code: 0, signal: null, stdout: "hi\n", stderr: "" });
+  await pod.dispose();
+});
+
+test("hostExec.node needs a workerUrl", async () => {
+  await assert.rejects(Pod.boot({ backend: backend(), hostExec: { node: true } }), (e) => e instanceof WebPodError && e.code === "EINVAL");
+});
+
+test("preflight or a backend without host sessions: unavailable, commands run in the guest", async () => {
+  const { pod, workers } = await boot({ preflight: async () => "not cross-origin isolated" });
+  assert.deepEqual(pod.hostExec.status, { node: "unavailable", reason: "not cross-origin isolated", runners: [] });
+  const r = await pod.exec("node", ["-e", "1"], { stdin: "via guest" });
+  assert.equal(r.stdout, "via guest");
+  assert.equal(pod.spawn("node", []).runner, "guest");
+  assert.equal(workers.made.length, 0);
+  await pod.dispose();
+  const lp = backend();
+  lp.hostSessions.localPaths = ["node_modules"];
+  const withLocal = await Pod.boot({ backend: lp, hostExec: { node: true, workerUrl: "mock", preflight: ok } });
+  assert.equal(withLocal.hostExec.status.node, "unavailable");
+  assert.match(withLocal.hostExec.status.reason, /node_modules.*localPaths: \[\]/);
+  await withLocal.dispose();
+  const b = await boot({}, { sessions: false });
+  assert.equal(b.pod.hostExec.status.node, "unavailable");
+  assert.match(b.pod.hostExec.status.reason, /workspace/);
+  await b.pod.dispose();
+});
+
+test("node runs on the host: output, exit code, env, cwd, pid, a session per process", async () => {
+  const { pod, be } = await boot({ env: { BASE: "1" }, uid: 1000, gid: 1000 });
+  assert.deepEqual(pod.hostExec.status, { node: "on", runners: ["node"] });
+  const p = pod.spawn("node", js(["out", 1, "a"], ["out", 2, "b"], ["exit", 3]));
+  assert.equal(p.runner, "host");
+  const [stdout, stderr, st] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exit]);
+  assert.deepEqual([stdout, stderr, st], ["a", "b", { code: 3, signal: null }]);
+  assert.ok((await p.pid) >= 300);
+  const info = JSON.parse((await pod.exec("node", js(["info"]), { env: { FOO: "bar" }, cwd: "/workspace/app" })).stdout);
+  assert.equal(info.cwd, "/workspace/app");
+  assert.equal(info.env.FOO, "bar");
+  assert.equal(info.env.BASE, "1");
+  assert.match(info.env.PATH, /\/usr\/local\/bin/);
+  assert.equal(info.uid, 1000);
+  assert.deepEqual(info.mounts, ["/workspace"]);
+  assert.equal(info.gen, 16);
+  assert.equal(info.argv[0], "/usr/local/bin/node");
+  assert.deepEqual(be.opened[0].identity, { uid: 1000, gid: 1000 });
+  // the default cwd is the workspace
+  assert.equal(JSON.parse((await pod.exec("node", js(["info"]))).stdout).cwd, "/workspace");
+  await until(() => be.closed.length >= 2);
+  await pod.dispose();
+});
+
+test("each host process gets a host socket port of the net Worker, closed when it goes", async () => {
+  const be = backend();
+  const net = { opened: [], closed: [] };
+  be.hostNet = { open: (id, port) => (net.opened.push(id), port.close()), close: (id) => net.closed.push(id) };
+  await be.fs.mkdir("/workspace", { recursive: true });
+  const workers = hostWorkers();
+  const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "mock", createWorker: workers.create, preflight: ok, pool: 0 } });
+  assert.equal(JSON.parse((await pod.exec("node", js(["info"]))).stdout).net, true);
+  assert.deepEqual(net.opened, ["h1"]);
+  await until(() => net.closed.length === 1);
+  assert.deepEqual(net.closed, ["h1"]);
+  await pod.dispose();
+});
+
+test("wasm Modules a process compiled go to the Workers booted later; a session's events port goes to its Worker", async () => {
+  const be = backend();
+  const open = be.hostSessions.open;
+  be.hostSessions.open = async (client, id) => ({ ...(await open(client, id)), events: new MessageChannel().port1 });
+  await be.fs.mkdir("/workspace", { recursive: true });
+  const workers = hostWorkers();
+  const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "mock", createWorker: workers.create, preflight: ok, pool: 0 } });
+  const first = JSON.parse((await pod.exec("node", js(["info"], ["wasm", "rollup@4"]))).stdout);
+  assert.deepEqual(first.wasm, []);
+  assert.equal(first.events, true);
+  const second = JSON.parse((await pod.exec("node", js(["info"]))).stdout);
+  assert.deepEqual(second.wasm, ["rollup@4"]);
+  await pod.dispose();
+});
+
+test("npm and npx run node with their cli", async () => {
+  const { pod } = await boot();
+  assert.equal((await pod.exec("npm", ["install", "--no-audit"])).stdout, "npm install --no-audit\n");
+  await pod.dispose();
+});
+
+test("stdin is a pipe: written data arrives, close is EOF", async () => {
+  const { pod } = await boot({ stdinBytes: 64 });
+  const big = "x".repeat(10000);
+  const r = await pod.exec("node", js(["cat"]), { stdin: big });
+  assert.equal(r.stdout, big);
+  const p = pod.spawn("node", js(["cat"]));
+  const w = p.stdin.getWriter();
+  await w.write(new TextEncoder().encode("one "));
+  await w.write(new TextEncoder().encode("two"));
+  await w.close();
+  assert.equal(await new Response(p.stdout).text(), "one two");
+  assert.equal((await p.exit).code, 0);
+  await pod.dispose();
+});
+
+test("routing: what the host cannot run goes to the guest with a fallback event", async () => {
+  const { pod } = await boot();
+  const events = [];
+  pod.hostExec.on("fallback", (e) => events.push(e));
+  assert.equal(pod.spawn("node", ["--inspect", "x.js"]).runner, "guest");
+  assert.equal(pod.spawn("node", [], { pty: true }).runner, "guest");
+  assert.equal(pod.spawn("node", [], { cwd: "/tmp" }).runner, "guest");
+  assert.equal(pod.spawn("node", [], { env: { WEBPOD_NODE: "guest" } }).runner, "guest");
+  assert.equal(pod.spawn("node", [], { user: "1000" }).runner, "guest");
+  assert.equal(pod.spawn("echo", ["x"]).runner, "guest");
+  assert.deepEqual(events.map((e) => e.reason), ["node option --inspect", "pty", "cwd outside /workspace", "WEBPOD_NODE=guest", "user"]);
+  assert.ok(events.every((e) => e.pid === null && e.rerun === false));
+  // runtime switch
+  pod.hostExec.enabled = false;
+  assert.equal(pod.spawn("node", js(["exit", 0])).runner, "guest");
+  pod.hostExec.enabled = true;
+  assert.equal(pod.spawn("node", js(["exit", 0])).runner, "host");
+  await pod.dispose();
+});
+
+test("routeTopLevel", () => {
+  const ctx = { execPath: "/usr/local/bin/node", commands: { node: [], npm: ["/npm-cli.js"] }, workspace: "/workspace" };
+  assert.deepEqual(routeTopLevel({ command: "node", args: ["-e", "--inspect"] }, ctx), { runner: "host", argv: ["/usr/local/bin/node", "-e", "--inspect"], cwd: "/workspace" });
+  assert.deepEqual(routeTopLevel({ command: "/usr/local/bin/node", args: ["a.js", "--prof"], cwd: "/workspace/x" }, ctx), { runner: "host", argv: ["/usr/local/bin/node", "a.js", "--prof"], cwd: "/workspace/x" });
+  assert.deepEqual(routeTopLevel({ command: "npm", args: ["--inspect"] }, ctx).runner, "host");
+  assert.equal(routeTopLevel({ command: "/usr/bin/node", args: [] }, ctx), null);
+  assert.equal(routeTopLevel({ command: "node", args: [], cwd: "/workspacex" }, ctx).runner, "guest");
+  assert.equal(routeTopLevel({ command: "node", args: ["--cpu-prof", "a.js"] }, ctx).runner, "guest");
+});
+
+test("the pool boots a Worker ahead; each process takes one and the pool refills", async () => {
+  const { pod, workers } = await boot({ pool: 1 });
+  await until(() => workers.made.length === 1);
+  await pod.exec("node", js(["exit", 0]));
+  await until(() => workers.made.length === 2);
+  assert.equal(workers.made[0].terminated, true);
+  pod.hostExec.enabled = false;
+  await until(() => workers.made[1].terminated === true);
+  await pod.dispose();
+  const none = await boot({ pool: 0 });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(none.workers.made.length, 0);
+  await none.pod.exec("node", js(["exit", 0]));
+  assert.equal(none.workers.made.length, 1);
+  await none.pod.dispose();
+});
+
+test("maxProcesses: more processes wait for one to exit", async () => {
+  const { pod } = await boot({ maxProcesses: 1, pool: 0 });
+  const a = pod.spawn("node", js(["hang"]));
+  const b = pod.spawn("node", js(["out", 1, "b"]));
+  let bDone = false;
+  void b.exit.then(() => (bDone = true));
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(bDone, false);
+  await a.kill("SIGTERM");
+  assert.deepEqual(await a.exit, { code: null, signal: "SIGTERM" });
+  assert.equal(await new Response(b.stdout).text(), "b");
+  assert.equal((await b.exit).code, 0);
+  await pod.dispose();
+});
+
+test("kill ends the process and its children, and frees its Worker and session", async () => {
+  const { pod, be, workers } = await boot({ pool: 0 });
+  const p = pod.spawn("node", js(["spawn", { runner: "node", argv: ["node", ...js(["hang"])] }]));
+  await until(() => workers.made.length === 2);
+  await p.kill("SIGINT");
+  assert.deepEqual(await p.exit, { code: null, signal: "SIGINT" });
+  await until(() => workers.made.every((w) => w.terminated));
+  await until(() => be.closed.length === 2);
+  await pod.dispose();
+});
+
+test("children: host node and guest children, stdio over their ports", async () => {
+  const { pod, be } = await boot();
+  const r = await pod.exec("node", js(
+    ["spawn", { runner: "node", argv: ["node", ...js(["cat"], ["out", 2, "e"], ["exit", 4])], input: "to child" }],
+    ["spawn", { runner: "guest", file: "echo", argv: ["echo", "from", "guest"] }],
+    ["spawn", { runner: "guest", file: "cat", argv: ["cat"], input: "guest stdin" }],
+  ));
+  const [node, guest, cat] = r.stdout.trim().split("\n").map((l) => JSON.parse(l));
+  assert.deepEqual([node.code, node.stdout, node.stderr], [4, "to child", "e"]);
+  assert.deepEqual([guest.code, guest.stdout], [0, "from guest\n"]);
+  assert.deepEqual([cat.code, cat.stdout], [0, "guest stdin"]);
+  assert.ok(be.spawned.some((s) => s.command === "echo" && s.args.join(" ") === "from guest"));
+  await pod.dispose();
+});
+
+test("spawnSync: input, pipes and inherit, maxBuffer, timeout, guest children", async () => {
+  const { pod } = await boot();
+  const r = await pod.exec("node", js(
+    ["spawnSync", { runner: "node", argv: ["node", ...js(["cat"], ["out", 2, "err"], ["exit", 2])], input: "in" }],
+    ["spawnSync", { runner: "node", argv: ["node", ...js(["out", 1, "shown"], ["out", 2, "hidden"])], stdio: ["pipe", "inherit", "ignore"] }],
+    ["spawnSync", { runner: "node", argv: ["node", ...js(["out", 1, "x".repeat(100)])], maxBuffer: 10 }],
+    ["spawnSync", { runner: "node", argv: ["node", ...js(["hang"])], timeout: 100 }],
+    ["spawnSync", { runner: "guest", file: "cat", argv: ["cat"], input: "sync guest" }],
+  ));
+  const lines = r.stdout.trim().split("\n");
+  assert.equal(lines[1], "shown{\"status\":0,\"signal\":null,\"error\":null,\"stdout\":\"\",\"stderr\":\"\"}");
+  const [a, , c, d, e] = lines.map((l) => (l.startsWith("{") ? JSON.parse(l) : null));
+  assert.deepEqual(a, { status: 2, signal: null, error: null, stdout: "in", stderr: "err" });
+  assert.equal(c.error, -105);
+  assert.equal(c.signal, "SIGTERM");
+  assert.deepEqual([d.error, d.signal, d.status], [-110, "SIGTERM", null]);
+  assert.deepEqual([e.status, e.stdout], [0, "sync guest"]);
+  await pod.dispose();
+});
+
+test("runtime fallback: rerun in the guest with stdin replayed, or exit 70", async () => {
+  const { pod, be } = await boot();
+  const events = [];
+  pod.hostExec.on("fallback", (e) => events.push(e));
+  const p = pod.spawn("node", js(["fallback", "vm needs real isolation", true]));
+  const w = p.stdin.getWriter();
+  await w.write(new TextEncoder().encode("replayed"));
+  await w.close();
+  assert.equal(await new Response(p.stdout).text(), "replayed");
+  assert.equal((await p.exit).code, 0);
+  assert.equal(be.spawned.at(-1).command, "node");
+  assert.deepEqual(events[0].reason, "vm needs real isolation");
+  assert.equal(events[0].rerun, true);
+  assert.equal(events[0].pid, await p.pid);
+  const r = await pod.exec("node", js(["out", 1, "partial"], ["fallback", "http2 server", false]));
+  assert.equal(r.code, 70);
+  assert.equal(r.stdout, "partial");
+  assert.match(r.stderr, /^webpod: http2 server; this program needs regular node/);
+  assert.equal(events[1].rerun, false);
+  await pod.dispose();
+});
+
+test("a Worker that cannot boot: the process runs in the guest; a crash exits 70", async () => {
+  const { pod, be } = await boot({ pool: 0 }, { workerData: { failBoot: true } });
+  const events = [];
+  pod.hostExec.on("fallback", (e) => events.push(e));
+  const r = await pod.exec("node", js(["exit", 0]), { stdin: "guest ran it" });
+  assert.equal(r.stdout, "guest ran it");
+  assert.match(events[0].reason, /boot failed \(mock\)/);
+  assert.equal(be.closed.length, 1);
+  await pod.dispose();
+  const c = await boot();
+  const r2 = await c.pod.exec("node", js(["crash", "out of memory"]));
+  assert.equal(r2.code, 70);
+  assert.match(r2.stderr, /host process failed: out of memory/);
+  await c.pod.dispose();
+});
+
+test("dispose ends host processes", async () => {
+  const { pod, workers } = await boot();
+  const p = pod.spawn("node", js(["hang"]));
+  await until(() => workers.made.length >= 1);
+  await pod.dispose();
+  assert.deepEqual(await p.exit, { code: null, signal: "SIGKILL" });
+  assert.ok(workers.made.every((w) => w.terminated));
+});
+
+test("pipe: wraps around a small ring, EOF after close", async () => {
+  const sab = createPipe(8);
+  const w = new PipeWriter(sab);
+  const r = new PipeReader(sab);
+  const got = [];
+  const writing = w.write(new Uint8Array(100).map((_, i) => i)).then(() => w.close());
+  const buf = new Uint8Array(5);
+  for (;;) {
+    const n = r.read(buf, false);
+    if (n === 0) break;
+    if (n < 0) await new Promise((res) => setTimeout(res, 1));
+    else got.push(...buf.subarray(0, n));
+  }
+  await writing;
+  assert.deepEqual(got, [...Array(100).keys()]);
+  assert.throws(() => createPipe(100), RangeError);
+});

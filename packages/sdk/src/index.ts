@@ -22,6 +22,8 @@ export type { WorkspaceFs, WorkspaceFsOptions } from "./fs/workspace.js";
 export { createEngineBackend } from "./host/backend.js";
 export type { RemoteBackend } from "./exec/client.js";
 export type { ExecutionEngineOptions, FsWorkerSpec, NetWorkerSpec } from "./exec/options.js";
+export type { HostExecFallback, HostExecOptions, HostNet, HostExecStatus, HostRunner, HostSessions, HostWorkerLike, PodHostExec } from "./host-exec/controller.js";
+export type { HostSession, HostSessionRef } from "./host-exec/protocol.js";
 export type { EngineBackend, EngineOptions, PodSnapshots } from "./host/backend.js";
 export { PodHost, PreparedEngine } from "./host/controller.js";
 export type {

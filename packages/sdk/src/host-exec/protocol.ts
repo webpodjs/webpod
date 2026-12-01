@@ -1,0 +1,122 @@
+/**
+ * Messages between the HostExec controller and a host node Worker (@webpodjs/host-exec's
+ * dist/worker.js, a classic Worker), protocol 1 as agreed with.
+ *
+ * A Worker is booted first (its 9P sessions open, node bootstrapped, no argv yet: the pre-warm
+ * pool), then started once. A top-level process reports on the Worker itself; a child of another
+ * host process on the MessagePort it was started with (its owner: the parent Worker, or the
+ * controller for spawnSync and guest children).
+ */
+
+/** One 9P session of the FS Worker's workspace. */
+export interface HostSessionRef {
+  memory: SharedArrayBuffer;
+  /** Byte offsets in `memory`: the request ring (client -> server) and the reply ring. */
+  req: number;
+  rep: number;
+  /** Byte offset of the Int32 cache generation word, bumped when another client changes the tree. */
+  gen?: number;
+  /** Byte offset of the Int32 the server increments before each events message (its seq). */
+  eventSeq?: number;
+}
+
+export interface HostSession extends HostSessionRef {
+  readonly client: string;
+  /** The FS Worker's change events for this session, for fs.watch. */
+  readonly events?: MessagePort;
+  /** Ends the session (the process is gone). Idempotent. */
+  close(): void;
+}
+
+export type Stdio = "pipe" | "inherit" | "ignore";
+
+export const PROTOCOL = 1;
+
+export interface BootMessage {
+  type: "boot";
+  protocol: typeof PROTOCOL;
+  mounts: { prefix: string; session: HostSessionRef; events?: MessagePort }[];
+  /** Compiled wasm Modules other processes made (key: the Worker's), so this one does not compile them again. */
+  wasmModules?: Record<string, WebAssembly.Module>;
+  /** spawnSync results (see SYNC_HEADER). */
+  ctl: SharedArrayBuffer;
+  /** Int32 [0]: the next pid, shared by every process of the pod (children take theirs with Atomics.add). */
+  pids: SharedArrayBuffer;
+  /** Read-only tree mounted at "/" (npm-tree.bin format). */
+  tree?: SharedArrayBuffer | ArrayBuffer;
+  /** node-lib.json's UTF-8 bytes, one copy for every Worker (else the Worker fetches it). */
+  sources?: SharedArrayBuffer;
+  /** The process's sockets: a port the net Worker serves (`host-socket`). */
+  net?: MessagePort;
+  options?: { msize?: number; pipeline?: boolean; clientSpinUs?: number; batchTurns?: number; debug?: boolean };
+}
+
+export interface StartMessage {
+  type: "start";
+  argv: string[];
+  env: Record<string, string>;
+  cwd: string;
+  pid: number;
+  ppid: number;
+  uid?: number;
+  gid?: number;
+  umask?: number;
+  /** fd 0 (a pipe, see pipe.ts), or null for EOF. */
+  stdin: SharedArrayBuffer | null;
+  /** Owner of a child process; absent for a top-level one. */
+  port?: MessagePort;
+}
+
+export type PageToWorker = BootMessage | StartMessage;
+
+/** A child process a host process starts; `runner` is the route its spawn-route.js chose. */
+export interface ChildSpec {
+  pid: number;
+  ppid: number;
+  runner: "node" | "guest";
+  file: string;
+  argv: string[];
+  env: Record<string, string>;
+  cwd: string;
+  stdio: [Stdio, Stdio, Stdio];
+  /** node children: fd 0 of the child. */
+  stdin?: SharedArrayBuffer | null;
+  /** Why a guest child is not a host one (the Worker's route). */
+  reason?: string;
+}
+
+/** Output and exit of a process: on the Worker (top level) or on its port (child). exit comes last. */
+export type ProcessReport = { type: "out"; fd: 1 | 2; data: Uint8Array } | { type: "exit"; code: number | null; signal: string | null };
+
+export type WorkerToPage =
+  | { type: "booted" }
+  | ProcessReport
+  /** Runtime fallback: `rerun` when nothing visible happened yet. */
+  | { type: "fallback"; reason: string; rerun: boolean }
+  | ({ type: "spawn"; port: MessagePort } & ChildSpec)
+  | ({ type: "spawnSync"; input?: Uint8Array | null; timeout?: number; maxBuffer?: number; killSignal?: string } & ChildSpec)
+  | { type: "reap"; pid: number }
+  | { type: "kill"; pid: number; signal?: string }
+  | { type: "error"; message: string }
+  /** A Module a process compiled (napi-wasm substitutes): handed to the Workers booted later. */
+  | { type: "wasm-module"; key: string; module: WebAssembly.Module }
+  | { type: "trace"; pid: number; text: string };
+
+/** On a guest child's port, from its owner (a node child's stdin is its pipe; kill goes to the controller). */
+export type OwnerToGuestChild = { type: "stdin"; data: Uint8Array } | { type: "stdin-end" } | { type: "kill"; signal: string };
+
+/**
+ * spawnSync result in BootMessage.ctl: Int32 [0] set to 1 when done, [1] bytes used; from byte 8
+ * [u32 json length][json SyncResult][segments], each segment's bytes in order.
+ */
+export const SYNC_HEADER = 8;
+
+export interface SyncResult {
+  pid: number;
+  status: number | null;
+  signal: string | null;
+  /** Negative errno (ENOBUFS, ETIMEDOUT, ENOENT), when it failed. */
+  error?: number;
+  /** [kind, length]: kind 1 / 2 the pipes, -1 / -2 output the parent writes to its own fd. */
+  segs: [number, number][];
+}

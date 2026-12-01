@@ -35,6 +35,7 @@ function randomId(): string {
   return Math.random().toString(16).slice(2, 18);
 }
 import { createEngineBackend } from "./host/backend.js";
+import { HostExecController, type PodHostExec } from "./host-exec/controller.js";
 import { engineFromSpecs } from "./exec/options.js";
 import { bootRemote } from "./exec/client.js";
 
@@ -133,11 +134,13 @@ export class Pod {
   /** Identifies this pod in preview URLs. */
   readonly id = randomId();
   #backend: PodBackend;
+  #hostExec: HostExecController;
   #disposed = false;
 
-  private constructor(config: PodConfig, backend: PodBackend) {
+  private constructor(config: PodConfig, backend: PodBackend, hostExec: HostExecController) {
     this.config = config;
     this.#backend = backend;
+    this.#hostExec = hostExec;
     this.fs = this.#guardFs(backend.fs);
     this.net = {
       expose: async (port, options) => exposePort(this.id, this.#netSink(), port, options),
@@ -160,14 +163,19 @@ export class Pod {
       const release = claimLan(options, new URL(execution, globalThis.location?.href).href);
       try {
         if (!options.engine) throw new WebPodError("ENGINE_UNAVAILABLE", "no engine configured: pass options.engine (manifestUrl)");
+        // Host processes in an execution origin come with its next step: not yet.
+        if (options.hostExec?.node === true) throw new WebPodError("UNSUPPORTED", "hostExec.node with executionOrigin: not supported yet; boot without one of them");
         const backend = await bootRemote({ ...options, executionOrigin: execution });
-        return new Pod(backend.config, withRelease(backend, release));
+        return new Pod(backend.config, withRelease(backend, release), await HostExecController.create(backend));
       } catch (e) {
         release?.();
         throw e;
       }
     }
     const config = resolveConfig(options);
+    if (options.hostExec?.node === true && !options.hostExec.workerUrl) {
+      throw new WebPodError("EINVAL", "hostExec.node needs hostExec.workerUrl (@webpodjs/host-exec's dist/worker.js)");
+    }
     const source = options.backend;
     let backend: PodBackend;
     const release = claimLan(options, "page");
@@ -179,7 +187,20 @@ export class Pod {
       release?.();
       throw e;
     }
-    return new Pod(config, withRelease(backend, release));
+    backend = withRelease(backend, release);
+    let hostExec: HostExecController;
+    try {
+      hostExec = await HostExecController.create(backend, options.hostExec);
+    } catch (e) {
+      await backend.dispose().catch(() => {});
+      throw e;
+    }
+    return new Pod(config, backend, hostExec);
+  }
+
+  /** Host node processes (experimental; `Pod.boot({ hostExec: { node: true } })`). */
+  get hostExec(): PodHostExec {
+    return this.#hostExec;
   }
 
   /** `iso` when running cross-origin isolated (SAB, multiple vCPUs), `noiso` otherwise. */
@@ -220,7 +241,11 @@ export class Pod {
   spawn(command: string, args: string[] = [], options: SpawnOptions = {}): PodProcess {
     this.#check();
     const pty = options.pty === true ? { cols: 80, rows: 24 } : options.pty || undefined;
-    const proc: BackendProcess = this.#backend.spawn({ command, args, cwd: options.cwd, env: options.env, pty, user: options.user });
+    const req = { command, args, cwd: options.cwd, env: options.env, pty, user: options.user };
+    const host = this.#hostExec.spawn(req);
+    const proc: BackendProcess = host ?? this.#backend.spawn(req);
+    const runner = host ? "host" : "guest";
+    if (proc.runner === undefined) Object.defineProperty(proc, "runner", { value: runner, enumerable: true });
     // `for await (const c of p.stdout)` must work on iOS too.
     withAsyncIterator(proc.stdout);
     withAsyncIterator(proc.stderr);
@@ -236,6 +261,7 @@ export class Pod {
       exit: proc.exit,
       kill: (signal) => proc.kill(signal),
       resize: (size) => proc.resize(size),
+      runner,
     };
   }
 
@@ -250,6 +276,7 @@ export class Pod {
     if (this.#disposed) return;
     this.#disposed = true;
     unexposePod(this.id);
+    await this.#hostExec.dispose();
     await this.#backend.dispose();
   }
 

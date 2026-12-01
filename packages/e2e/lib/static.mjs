@@ -8,6 +8,7 @@
 //   /csp/<path>       iso + a CSP without 'unsafe-eval' (only 'wasm-unsafe-eval'), on every
 //                     response: pages and Worker scripts (fixtures/pod-csp)
 //
+// /host-exec/* maps to packages/host-exec (its dist/ and test/; build it first).
 // /sdk/* maps to packages/sdk/dist (build the SDK first), as do /coi-serviceworker.js and
 // /preview-serviceworker.js (root scope). Results posted to
 // /__report?id=<id> can be read back from /__report/<id>; /__cookie?id=<id>&from=<f> records the
@@ -60,16 +61,18 @@ async function resolveIn(root, rel) {
   return (await isFile(index)) ? index : null;
 }
 
-export function createStaticHandler({ roots, sdkDist }) {
+export function createStaticHandler({ roots, sdkDist, prefixes = {} }) {
   const reports = new Map();
   roots = roots.map((r) => resolve(r));
   sdkDist = resolve(sdkDist);
+  const mapped = Object.entries(prefixes).map(([p, dir]) => [p, resolve(dir)]);
 
   async function find(path) {
     if (path === '/coi-serviceworker.js') return resolveIn(sdkDist, 'coi-serviceworker.js');
     // Root scope: also covers the pod's Worker scripts (pod-boot &sw=/preview-serviceworker.js).
     if (path === '/preview-serviceworker.js') return resolveIn(sdkDist, 'preview-serviceworker.js');
     if (path === '/sdk' || path.startsWith('/sdk/')) return resolveIn(sdkDist, path.slice('/sdk'.length));
+    for (const [prefix, dir] of mapped) if (path.startsWith(prefix + '/')) return resolveIn(dir, path.slice(prefix.length));
     for (const root of roots) {
       const file = await resolveIn(root, path);
       if (file) return file;
