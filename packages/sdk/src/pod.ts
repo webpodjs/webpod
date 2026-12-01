@@ -35,6 +35,29 @@ function randomId(): string {
   return Math.random().toString(16).slice(2, 18);
 }
 import { createEngineBackend } from "./host/backend.js";
+import { engineFromSpecs } from "./exec/options.js";
+import { bootRemote } from "./exec/client.js";
+
+/** Where each LAN of this page lives: pods on one LAN must run in the same place. */
+const lanPlaces = new Map<string, { place: string; pods: number }>();
+
+function claimLan(options: BootOptions, place: string): (() => void) | null {
+  const lan = options.network?.lan;
+  const name = typeof lan === "string" ? lan : lan?.name;
+  if (!name || options.backend !== undefined) return null;
+  const held = lanPlaces.get(name);
+  const where = (p: string) => (p === "page" ? "this page" : `execution origin ${p}`);
+  if (held && held.place !== place) throw new WebPodError("EINVAL", `LAN ${name} has pods in ${where(held.place)}; a pod in ${where(place)} cannot join it (pods on one LAN share an executionOrigin)`);
+  if (held) held.pods++;
+  else lanPlaces.set(name, { place, pods: 1 });
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const h = lanPlaces.get(name);
+    if (h && --h.pods === 0) lanPlaces.delete(name);
+  };
+}
 
 const DEFAULT_IMAGE = "webpod/base";
 const DEFAULT_MEMORY = 512 * 1024 ** 2;
@@ -58,6 +81,20 @@ function resolveConfig(options: BootOptions): PodConfig {
   };
 }
 
+
+/** `backend` with `release` run once it is disposed (same object, its dispose wrapped). */
+function withRelease<B extends PodBackend>(backend: B, release: (() => void) | null): B {
+  if (!release) return backend;
+  const dispose = backend.dispose.bind(backend);
+  backend.dispose = async () => {
+    try {
+      await dispose();
+    } finally {
+      release();
+    }
+  };
+  return backend;
+}
 
 function toStream(data: ReadableStream<Uint8Array> | Uint8Array | string): ReadableStream<Uint8Array> {
   if (data instanceof ReadableStream) return data;
@@ -118,13 +155,31 @@ export class Pod {
   }
 
   static async boot(options: BootOptions = {}): Promise<Pod> {
+    if (typeof options.executionOrigin === "string") {
+      const execution = options.executionOrigin;
+      const release = claimLan(options, new URL(execution, globalThis.location?.href).href);
+      try {
+        if (!options.engine) throw new WebPodError("ENGINE_UNAVAILABLE", "no engine configured: pass options.engine (manifestUrl)");
+        const backend = await bootRemote({ ...options, executionOrigin: execution });
+        return new Pod(backend.config, withRelease(backend, release));
+      } catch (e) {
+        release?.();
+        throw e;
+      }
+    }
     const config = resolveConfig(options);
     const source = options.backend;
     let backend: PodBackend;
-    if (source !== undefined) backend = typeof source === "function" ? await source(config) : source;
-    else if (options.engine) backend = await createEngineBackend(config, { network: options.network, ...options.engine });
-    else throw new WebPodError("ENGINE_UNAVAILABLE", "no engine configured: pass options.engine (manifestUrl) or options.backend");
-    return new Pod(config, backend);
+    const release = claimLan(options, "page");
+    try {
+      if (source !== undefined) backend = typeof source === "function" ? await source(config) : source;
+      else if (options.engine) backend = await createEngineBackend(config, { network: options.network, ...engineFromSpecs(options.engine) });
+      else throw new WebPodError("ENGINE_UNAVAILABLE", "no engine configured: pass options.engine (manifestUrl) or options.backend");
+    } catch (e) {
+      release?.();
+      throw e;
+    }
+    return new Pod(config, withRelease(backend, release));
   }
 
   /** `iso` when running cross-origin isolated (SAB, multiple vCPUs), `noiso` otherwise. */

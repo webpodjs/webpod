@@ -1,0 +1,34 @@
+// Execution origin (BootOptions.executionOrigin): the static fixture server's files (engine, FS and
+// net Workers, images, the SDK with exec-frame.html) on another site than the static pages, as a
+// deployment would serve them (docs/deploy.md, "Execution origin"):
+//   - everything: COEP require-corp, CORP cross-origin (embedded by the app's isolated page);
+//   - /sdk/exec-frame.html: CSP frame-ancestors <the static pages>, scripts and connections to
+//     this origin only, no eval;
+//   - Worker scripts: CSP with 'wasm-unsafe-eval' (wasm-bindgen, the engine's TB modules), no
+//     'unsafe-eval' but in the engine's (/engine/: engine-worker.js runs emscripten's file packager
+//     loader, webpod-guest-load.js, with new Function);
+//   - /sdk/webpod-exec.json: the app origins that may attach.
+
+export function createExecOriginHandler({ staticHandler, hosts }) {
+  const frameCsp = [`frame-ancestors ${hosts.filter((h) => !h.includes('[')).join(' ')}`, "default-src 'self'", "script-src 'self'", "worker-src 'self'", "connect-src 'self'"].join('; ');
+  const workerCsp = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src *";
+  const engineCsp = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval'; connect-src 'self'";
+  return (req, res) => {
+    const path = new URL(req.url ?? '/', 'http://localhost').pathname;
+    if (path === '/sdk/webpod-exec.json') {
+      res.writeHead(200, { 'Cache-Control': 'no-store', 'Content-Type': 'application/json; charset=utf-8', 'Cross-Origin-Resource-Policy': 'cross-origin' });
+      res.end(JSON.stringify({ hosts }));
+      return;
+    }
+    const writeHead = res.writeHead.bind(res);
+    res.writeHead = (status, headers = {}) => {
+      const h = { ...headers, 'Cross-Origin-Embedder-Policy': 'require-corp', 'Cross-Origin-Resource-Policy': 'cross-origin' };
+      delete h['Cross-Origin-Opener-Policy'];
+      if (path === '/sdk/exec-frame.html') h['Content-Security-Policy'] = frameCsp;
+      else if (path.startsWith('/engine/') && /\.m?js$/.test(path)) h['Content-Security-Policy'] = engineCsp;
+      else if (/\.m?js$/.test(path)) h['Content-Security-Policy'] = workerCsp;
+      return writeHead(status, h);
+    };
+    return staticHandler(req, res);
+  };
+}

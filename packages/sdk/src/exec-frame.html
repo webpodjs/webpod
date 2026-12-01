@@ -1,0 +1,10 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>webpod execution origin</title>
+<!--
+  The execution origin's page (BootOptions.executionOrigin): serve this directory (the SDK's dist)
+  on a site of its own, with webpod-exec.json next to this page and these headers on everything:
+  Cross-Origin-Embedder-Policy: require-corp, Cross-Origin-Resource-Policy: cross-origin; on this
+  page also Content-Security-Policy: frame-ancestors <the app origins> (docs/deploy.md).
+-->
+<script type="module" src="./exec/frame.js"></script>
