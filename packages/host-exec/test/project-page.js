@@ -1,0 +1,25 @@
+// Commands of a project with its node_modules in host mode (run.mjs --project): the project, packed with
+// node_modules by run.mjs, is /workspace/app; each command of the list runs there in turn.
+// Results: window.results = [{ name, code, signal, ms, stdout, stderr, fallback? }].
+import { createHost } from "./harness.js";
+
+const out = document.getElementById("out");
+window.results = null;
+try {
+  const [fixture, cmds] = await Promise.all([fetch("./fixture/fixture.json").then((r) => r.json()), fetch("./fixture/cmds.json").then((r) => r.json())]);
+  const bytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+  const files = Object.fromEntries(Object.entries(fixture.files).map(([p, v]) => ["/app/" + p, typeof v === "string" ? v : bytes(v.b64)]));
+  const host = await createHost({ files, dirs: ["/app", "/home", "/tmp", ...fixture.dirs.map((d) => "/app/" + d)] });
+  const results = [];
+  for (const c of cmds) {
+    const env = { HOME: "/workspace/home", TMPDIR: "/workspace/tmp", ...c.env };
+    const r = await host.run({ argv: ["/usr/local/bin/node", ...c.args], env, cwd: "/workspace/app", timeoutMs: c.timeoutMs ?? 10 * 60 * 1000 });
+    results.push({ name: c.name, code: r.code, signal: r.signal, ms: r.ms, stdout: r.stdout, stderr: r.stderr.slice(-6000), fallback: r.fallback });
+    out.textContent = results.map((x) => x.name + " " + x.code + " " + x.ms + " ms").join("\n");
+  }
+  host.close();
+  window.results = results;
+} catch (e) {
+  window.results = { error: String(e?.stack ?? e) };
+  out.textContent = window.results.error;
+}

@@ -4,20 +4,31 @@
 // to Array.prototype in a context is seen outside), and a sloppy function called without a receiver gets this
 // realm's global, not the context's. Not done: vm.SourceTextModule, microtaskMode 'afterEvaluate' (unsupported:
 // the fallback), timeout (the script runs to its end), a ReferenceError for a name nothing defines (undefined).
+//
 // The context's globalThis (`this` of its scripts, vm.runInContext("this")) is a Proxy of the sandbox: its properties
 // (its prototype chain too, as V8's interceptors), then the built-ins; writes and definitions go to the sandbox.
+// Code runs in three `with` scopes, innermost first: lex (the context's let, const and class bindings), global, and
+// free (every other name, so that none reaches this realm's global: it reads as undefined, as typeof must not
+// throw, and a sloppy assignment to it goes to the sandbox). A function found in global is called with the global as
+// `this` (with's base object), as a sloppy global function is in V8. __wp_* (ours: __wp_import, the runner's names)
+// are in none of them: they resolve to this realm's.
 // A script's top-level declarations become the context's, as on V8's contextified global: var and function
 // declarations are the sandbox's properties (functions hoisted, in order, to the start), let, const and class
 // declarations the context's lexical bindings (kept from one script to the next, a TDZ until initialized,
 // redeclaring one is a SyntaxError).
+// The name eval in a context is the context's eval, an indirect eval in the context (`(0, eval)("this")` is its global;
+// jsdom's window.eval is vm.runInContext("eval")). A direct eval must call this realm's own: the runner's, and each
+// `eval(...)` of the context's sources, rewritten to `(__wp_vm_arm(), eval(...))`, arm the lookup that follows.
 import { impls } from "./impls.js";
 
 const baseContextify = impls.contextify;
 impls.contextify = (ctx, b, ref) => {
   const base = baseContextify(ctx, b, ref);
   const RealmFunction = BuiltinFunction;
+  const realmEval = globalThis.eval;
   const kContext = ctx.privateSymbols.contextify_context_private_symbol;
   const acorn = () => ctx.requireBuiltin("internal/deps/acorn/acorn/dist/acorn");
+  const walk = () => ctx.requireBuiltin("internal/deps/acorn/acorn-walk/dist/walk");
   // A new V8 context's own global properties, in V8's order (ECMA-262's, console, WebAssembly). console is V8's, whose
   // calls go to the inspector only: methods that do nothing.
   const BUILTINS = ["Object", "Function", "Array", "Number", "parseFloat", "parseInt", "Infinity", "NaN", "undefined", "Boolean", "String", "Symbol", "Date", "Promise", "RegExp", "Error", "AggregateError", "EvalError", "RangeError",
@@ -31,13 +42,13 @@ impls.contextify = (ctx, b, ref) => {
     const console = Object.fromEntries(CONSOLE.map((n) => [n, { [n]() {} }[n]]));
     builtins = new Map(BUILTINS.filter((n) => n in globalThis).map((n) => [n, n === "console" ? console : globalThis[n]]));
   };
-  const isOurs = (k) => k === "eval" || (typeof k === "string" && k.startsWith("__wp_"));
+  const isOurs = (k) => typeof k === "string" && k.startsWith("__wp_");
+  let armed = false;
+  const arm = () => { armed = true; };
 
-  // Code runs in three \`with\` scopes, innermost first: lex (the context's let, const and class bindings), global, and
-  // free (every other name, so that none reaches this realm's global). A function found in global is called with the
-  // global as \`this\` (with's base object), as a sloppy one is in V8. eval is not in global's \`in\` and __wp_* (ours:
-  // __wp_import, the runner's names) are in none, so they resolve to this realm's: a direct eval stays direct.
-  const runner = new RealmFunction("__wp_vm_free", "__wp_vm_global", "__wp_vm_lex", "__wp_vm_code", "with (__wp_vm_free) with (__wp_vm_global) with (__wp_vm_lex) return eval(__wp_vm_code);");
+  // Sloppy (`with`), made by the realm's Function; called with the context's global as `this`.
+  const SCOPES = ["__wp_vm_free", "__wp_vm_global", "__wp_vm_lex", "__wp_vm_arm"];
+  const runner = new RealmFunction(...SCOPES, "__wp_vm_code", "with (__wp_vm_free) with (__wp_vm_global) with (__wp_vm_lex) return (__wp_vm_arm(), eval(__wp_vm_code));");
 
   class VmContext {
     constructor(sandbox, name) {
@@ -47,23 +58,28 @@ impls.contextify = (ctx, b, ref) => {
       this.lex = new Map();
       const s = sandbox, lex = this.lex, self = this;
       const get = (k) => {
-        if (k in s) return Reflect.get(s, k, s);
+        if (k === "eval") { const v = k in s ? Reflect.get(s, k, s) : realmEval; return v === realmEval ? self.eval : v; }
+        // A property whose value is the sandbox reads as the global (contextify's PropertyGetterCallback).
+        if (k in s) { const v = Reflect.get(s, k, s); return v === s ? self.global : v; }
         if (k === "globalThis") return self.global;
-        if (k === "eval") return self.eval;
         return builtins.get(k);
       };
+      // The sandbox's own property k as the global's. A Proxy may report a non-configurable property only when its
+      // target has it: such a property is copied to the target (jest's sharedEnv, jsdom's [LegacyUnforgeable] ones).
+      const own = (t, k) => {
+        const d = Reflect.getOwnPropertyDescriptor(s, k);
+        if (d && "value" in d && d.value === s) d.value = self.global;
+        if (d && !d.configurable) Reflect.defineProperty(t, k, d);
+        return d;
+      };
       this.global = new Proxy({}, {
-        has: (t, k) => k in s || (builtins.has(k) && k !== "eval"),
+        has: (t, k) => (k === "eval" ? !armed : k in s || builtins.has(k)),
         get: (t, k) => (k === Symbol.unscopables ? undefined : get(k)),
         set: (t, k, v) => Reflect.set(s, k, v, s),
-        defineProperty: (t, k, d) => Reflect.defineProperty(s, k, d),
+        defineProperty: (t, k, d) => Reflect.defineProperty(s, k, d) && (own(t, k), true),
         deleteProperty: (t, k) => Reflect.deleteProperty(s, k),
-        ownKeys: () => { const own = Reflect.ownKeys(s); const seen = new Set(own); return [...own, ...[...builtins.keys()].filter((k) => !seen.has(k))]; },
-        getOwnPropertyDescriptor: (t, k) => {
-          const d = Reflect.getOwnPropertyDescriptor(s, k) ?? (builtins.has(k) ? { value: get(k), writable: k !== "undefined" && k !== "NaN" && k !== "Infinity", enumerable: false } : undefined);
-          if (d) d.configurable = true;
-          return d;
-        },
+        ownKeys: () => { const keys = Reflect.ownKeys(s); const seen = new Set(keys); return [...keys, ...[...builtins.keys()].filter((k) => !seen.has(k))]; },
+        getOwnPropertyDescriptor: (t, k) => own(t, k) ?? (builtins.has(k) ? { value: get(k), writable: k !== "undefined" && k !== "NaN" && k !== "Infinity", enumerable: false, configurable: true } : undefined),
         getPrototypeOf: () => Reflect.getPrototypeOf(s),
         setPrototypeOf: (t, p) => Reflect.setPrototypeOf(s, p),
         preventExtensions: () => false,
@@ -83,13 +99,17 @@ impls.contextify = (ctx, b, ref) => {
           return true;
         },
       });
-      // A name nothing defines: reads as undefined (not a ReferenceError: typeof must not throw), assigned to the sandbox.
       this.free = new Proxy({}, {
         has: (t, k) => typeof k === "string" && !isOurs(k),
-        get: () => undefined,
+        get: (t, k) => {
+          if (k !== "eval") return undefined;
+          if (!armed) return self.eval;
+          armed = false;
+          return realmEval;
+        },
         set: (t, k, v) => Reflect.set(s, k, v, s),
       });
-      // eval as the context's global property (window.eval(code), globalThis.eval): an indirect eval in the context.
+      this.scopes = [this.free, this.global, this.lexScope, arm];
       this.eval = { eval(code) { return typeof code === "string" ? self.run(code) : code; } }.eval;
       Object.defineProperty(sandbox, kContext, { value: this, configurable: true });
     }
@@ -99,10 +119,24 @@ impls.contextify = (ctx, b, ref) => {
       for (const k of t.vars) if (this.lex.has(k)) throw new SyntaxError("Identifier '" + k + "' has already been declared");
       for (const [k, kind] of t.lex) this.lex.set(k, { kind, init: false, value: undefined });
       for (const k of t.vars) if (!(k in this.sandbox)) this.sandbox[k] = undefined;
-      return Reflect.apply(runner, this.global, [this.free, this.global, this.lexScope, t.code]);
+      return Reflect.apply(runner, this.global, [...this.scopes, t.code]);
     }
   }
   const contextOf = (o) => { const c = o?.[kContext]; return c instanceof VmContext ? c : undefined; };
+
+  const parse = (code, options) => acorn().parse(code, { ecmaVersion: "latest", sourceType: "script", allowHashBang: true, ...options });
+  const apply = (code, edits) => {
+    edits.sort((x, y) => y[0] - x[0] || y[1] - x[1]);
+    for (const [s, e, t] of edits) code = code.slice(0, s) + t + code.slice(e);
+    return code;
+  };
+  // Direct evals: eval(...) -> (__wp_vm_arm(), eval(...)). Sources that do not say eval( are not parsed.
+  const DIRECT_EVAL = /\beval\s*\(/;
+  const directEvals = (code, ast) => {
+    const edits = [];
+    walk().simple(ast, { CallExpression: (n) => { if (n.callee.type === "Identifier" && n.callee.name === "eval" && !n.optional) edits.push([n.start, n.start, "(__wp_vm_arm(), "], [n.end, n.end, ")"]); } });
+    return edits.length ? apply(code, edits) : code;
+  };
 
   // The names a script declares at its top level, and its source with those declarations turned into assignments.
   // var a = 1, b  ->  var __wp_vm_t = (a = 1)   (a var statement: its completion value stays empty)
@@ -110,12 +144,19 @@ impls.contextify = (ctx, b, ref) => {
   // let x = 1 / const y = 2 / class C {}  ->  the same assignments, to the context's lexical bindings
   // Sources without such a declaration are not parsed, as jest's module wrapper (one expression).
   const JEST_WRAPPER = /^\(\{"[^"\\]*":function\(/;
+  const JEST_WRAPPER_END = /\}\}\);?\s*(?:\/\/# sourceURL=[^\n]*)?\s*$/;
   const DECL = /\b(?:var|function|let|const|class)\b/;
   const declarations = (code) => {
     const none = { code, vars: [], lex: [] };
-    if (!DECL.test(code) || (JEST_WRAPPER.test(code) && /\}\}\);?\s*(?:\/\/# sourceURL=[^\n]*)?\s*$/.test(code))) return none;
+    const evals = DIRECT_EVAL.test(code);
+    const decls = DECL.test(code) && !(JEST_WRAPPER.test(code) && JEST_WRAPPER_END.test(code));
+    if (!evals && !decls) return none;
     let ast;
-    try { ast = acorn().parse(code, { ecmaVersion: "latest", sourceType: "script", allowHashBang: true }); } catch { return none; }
+    try {
+      ast = parse(code);
+      if (evals) { code = directEvals(code, ast); none.code = code; if (decls) ast = parse(code); }
+    } catch { return none; }
+    if (!decls) return none;
     const fns = [], vars = new Set(), lex = [], edits = [], hoist = [];
     const text = (n) => code.slice(n.start, n.end);
     const names = (p, out) => {
@@ -130,7 +171,7 @@ impls.contextify = (ctx, b, ref) => {
     const assignments = (d, all) => d.declarations.filter((x) => x.init || all).map((x) => text(x.id) + " = " + (x.init ? text(x.init) : "undefined")).join(", ");
     const statement = (d, all) => { const a = assignments(d, all); return a ? "var __wp_vm_t = (" + a + ");" : ";"; };
     // var declarations anywhere outside functions: in blocks, loops, try, switch, labels.
-    const walk = (n) => {
+    const visit = (n) => {
       if (!n || typeof n.type !== "string") return;
       switch (n.type) {
         case "VariableDeclaration":
@@ -144,18 +185,18 @@ impls.contextify = (ctx, b, ref) => {
             const a = assignments(n.init, false);
             edits.push([n.init.start, n.init.end, a ? "(" + a + ")" : ""]);
           }
-          return walk(n.body);
+          return visit(n.body);
         case "ForInStatement": case "ForOfStatement":
           if (n.left.type === "VariableDeclaration" && n.left.kind === "var") {
             names(n.left.declarations[0].id, []).forEach((k) => vars.add(k));
             edits.push([n.left.start, n.left.end, text(n.left.declarations[0].id)]);
           }
-          return walk(n.body);
-        case "BlockStatement": case "StaticBlock": return n.body.forEach(walk);
-        case "IfStatement": walk(n.consequent); return walk(n.alternate);
-        case "WhileStatement": case "DoWhileStatement": case "LabeledStatement": case "WithStatement": return walk(n.body);
-        case "TryStatement": walk(n.block); walk(n.handler?.body); return walk(n.finalizer);
-        case "SwitchStatement": return n.cases.forEach((c) => c.consequent.forEach(walk));
+          return visit(n.body);
+        case "BlockStatement": case "StaticBlock": return n.body.forEach(visit);
+        case "IfStatement": visit(n.consequent); return visit(n.alternate);
+        case "WhileStatement": case "DoWhileStatement": case "LabeledStatement": case "WithStatement": return visit(n.body);
+        case "TryStatement": visit(n.block); visit(n.handler?.body); return visit(n.finalizer);
+        case "SwitchStatement": return n.cases.forEach((c) => c.consequent.forEach(visit));
       }
     };
     for (const n of ast.body) {
@@ -169,27 +210,23 @@ impls.contextify = (ctx, b, ref) => {
       } else if (n.type === "VariableDeclaration" && n.kind !== "var") {
         for (const x of n.declarations) for (const k of names(x.id, [])) lex.push([k, n.kind]);
         edits.push([n.start, n.end, statement(n, true)]);
-      } else walk(n);
+      } else visit(n);
     }
     if (!edits.length) return none;
     // After the directive prologue ("use strict" keeps applying) and a hashbang.
     let prologue = code.startsWith("#!") ? code.indexOf("\n") + 1 || code.length : 0;
     for (const n of ast.body) { if (n.type === "ExpressionStatement" && n.directive !== undefined) prologue = Math.max(prologue, n.end); else break; }
     if (hoist.length) edits.push([prologue, prologue, hoist.join(" ")]);
-    edits.sort((x, y) => y[0] - x[0] || y[1] - x[1]);
-    let out = code;
-    for (const [s, e, t] of edits) out = out.slice(0, s) + t + out.slice(e);
     // As GlobalDeclarationInstantiation: the functions' properties first, then the vars'.
-    return { code: out, vars: [...new Set([...fns, ...vars])], lex };
+    return { code: apply(code, edits), vars: [...new Set([...fns, ...vars])], lex };
   };
 
-  const BaseScript = base.ContextifyScript;
-  class ContextifyScript extends BaseScript {
+  class ContextifyScript extends base.ContextifyScript {
     runInContext(contextified, ...rest) {
       if (contextified == null) return super.runInContext(contextified, ...rest);
       const c = contextOf(contextified);
       if (!c) throw new TypeError("not a vm context");
-      // Parsed once per Script, run in any number of contexts.
+      // Rewritten once per Script, run in any number of contexts.
       this.declared ??= declarations(this.code);
       return c.run(this.code, this.declared);
     }
@@ -206,14 +243,16 @@ impls.contextify = (ctx, b, ref) => {
       // vm.constants.DONT_CONTEXTIFY: the context's global itself.
       return own ? c.global : sandbox;
     },
+    // In a parsing context, or with context extensions (more `with` scopes, the last innermost).
     compileFunction: (code, filename, lineOffset, columnOffset, cachedData, produceCachedData, parsingContext, contextExtensions, params) => {
       const c = parsingContext == null ? undefined : contextOf(parsingContext);
       const ext = contextExtensions ?? [];
       if (!c && !ext.length) return base.compileFunction(code, filename, lineOffset, columnOffset, cachedData, produceCachedData, parsingContext, contextExtensions, params);
-      const scopes = [...(c ? [c.free, c.global, c.lexScope] : []), ...ext];
-      const names = scopes.map((_, i) => "__wp_vm_s" + i);
-      const make = new RealmFunction(...names, names.map((n) => "with (" + n + ") ").join("") + "return function (" + (params ?? []).join(", ") + ") {\n" + code + "\n};\n//# sourceURL=" + filename);
-      return { function: make(...scopes), sourceMapURL: undefined, cachedDataRejected: false };
+      if (c && DIRECT_EVAL.test(code)) { try { code = directEvals(code, parse(code, { allowReturnOutsideFunction: true })); } catch {} }
+      const names = [...(c ? SCOPES : []), ...ext.map((_, i) => "__wp_vm_x" + i)];
+      const scopes = names.filter((n) => n !== "__wp_vm_arm").map((n) => "with (" + n + ") ").join("");
+      const make = new RealmFunction(...names, scopes + "return function (" + (params ?? []).join(", ") + ") {\n" + code + "\n};\n//# sourceURL=" + filename);
+      return { function: make(...(c ? c.scopes : []), ...ext), sourceMapURL: undefined, cachedDataRejected: false };
     },
   };
 };

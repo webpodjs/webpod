@@ -9,6 +9,9 @@
 //     --scripts                            with the install scripts (esbuild's postinstall runs esbuild-wasm)
 //     --build                              then vite build, twice; dist/'s sha1s compared with a native vite build's
 //                                          (the napi-wasm substitutes: rollup, rolldown, lightningcss)
+//   node test/run.mjs --project <dir> <cmds.json>  commands of a project with its node_modules (npm install it natively
+//                                          first), in host mode and natively: exit codes and stdout compared.
+//                                          cmds.json: [{ name, args, env?, timeoutMs? }] (args after node; no .bin links)
 //   node test/run.mjs --serve [port]       only serve; open http://localhost:<port>/test/page.html (?only=a,b)
 // Needs dist/ (npm run build) and Playwright's browsers (npx playwright install chromium webkit); --net also
 // packages/net-worker/dist (sh packages/net-worker/build.sh).
@@ -115,6 +118,36 @@ if (npmMode) {
     console.log("native vite build: " + native.buildMs + " ms, dist " + native.dist.split("\n").length + " files");
   }
 }
+// --project: the project (node_modules too, symlinks skipped) and its commands, served at /test/fixture/.
+const projectMode = args.includes("--project");
+let projectCmds = null, projectNative = null;
+if (projectMode) {
+  const dir = args[args.indexOf("--project") + 1], cmdsFile = args[args.indexOf("--project") + 2];
+  projectCmds = JSON.parse(readFileSync(cmdsFile, "utf8"));
+  fixtureDir = mkdtempSync(join(tmpdir(), "host-exec-project-"));
+  const { lstatSync } = await import("node:fs");
+  const files = {}, dirs = [];
+  const pack = (rel) => {
+    for (const n of readdirSync(join(dir, rel))) {
+      const r = rel ? rel + "/" + n : n;
+      if (n === ".bin" || n === ".git") continue;
+      const st = lstatSync(join(dir, r));
+      if (st.isSymbolicLink()) continue;
+      if (st.isDirectory()) { dirs.push(r); pack(r); continue; }
+      const b = readFileSync(join(dir, r)); const t = b.toString("utf8");
+      files[r] = Buffer.from(t, "utf8").equals(b) ? t : { b64: b.toString("base64") };
+    }
+  };
+  pack("");
+  writeFileSync(join(fixtureDir, "fixture.json"), JSON.stringify({ files, dirs }));
+  writeFileSync(join(fixtureDir, "cmds.json"), JSON.stringify(projectCmds));
+  projectNative = projectCmds.map((c) => {
+    const t0 = Date.now();
+    const r = spawnSync(process.execPath, c.args, { cwd: dir, env: { PATH: process.env.PATH, HOME: process.env.HOME, ...c.env }, encoding: "utf8" });
+    return { name: c.name, code: r.status, stdout: r.stdout, stderr: r.stderr, ms: Date.now() - t0 };
+  });
+  console.log("project " + dir + ": " + Object.keys(files).length + " files; native " + process.version + ": " + projectNative.map((r) => r.name + " exit " + r.code + " " + r.ms + " ms").join(", "));
+}
 const server = createServer((req, res) => {
   const path = normalize(decodeURIComponent(new URL(req.url, "http://x").pathname));
   const file = path.startsWith("/net-worker/") ? join(netDist, path.slice("/net-worker/".length))
@@ -158,7 +191,7 @@ if (netMode) {
 }
 // SOURCES=indexed: node-lib.json in the SDK's indexed form for every process (harness.js).
 const srcQ = process.env.SOURCES === "indexed" ? "sources=indexed" : "";
-const url0 = "http://localhost:" + server.address().port + (npmMode ? "/test/npm.html?runs=" + (process.env.RUNS ?? 2) + "&args=" + encodeURIComponent(JSON.stringify(installArgs)) + (buildMode ? "&build=" + encodeURIComponent(JSON.stringify(BUILD)) + (process.env.BUILD_TIMEOUT ? "&buildTimeout=" + process.env.BUILD_TIMEOUT : "") : "") : "/test/page.html" + (netMode ? "?net=" + encodeURIComponent(origin) + (internet ? "" : "&internet=0") : "") + (process.env.ONLY ? (netMode ? "&" : "?") + "only=" + process.env.ONLY : "") + (process.env.TRACE ? (netMode || process.env.ONLY ? "&" : "?") + "debug=post" : ""));
+const url0 = "http://localhost:" + server.address().port + (projectMode ? "/test/project.html" : npmMode ? "/test/npm.html?runs=" + (process.env.RUNS ?? 2) + "&args=" + encodeURIComponent(JSON.stringify(installArgs)) + (buildMode ? "&build=" + encodeURIComponent(JSON.stringify(BUILD)) + (process.env.BUILD_TIMEOUT ? "&buildTimeout=" + process.env.BUILD_TIMEOUT : "") : "") : "/test/page.html" + (netMode ? "?net=" + encodeURIComponent(origin) + (internet ? "" : "&internet=0") : "") + (process.env.ONLY ? (netMode ? "&" : "?") + "only=" + process.env.ONLY : "") + (process.env.TRACE ? (netMode || process.env.ONLY ? "&" : "?") + "debug=post" : ""));
 const url = srcQ ? url0 + (url0.includes("?") ? "&" : "?") + srcQ : url0;
 // ONLY=a,b: those cases.
 const only = process.env.ONLY?.split(",");
@@ -183,6 +216,17 @@ if (args[0] === "--serve") {
       await page.waitForFunction(() => window.results !== null, null, { timeout: 30 * 60 * 1000 });
       const results = await page.evaluate(() => window.results);
       if (results.error) { console.log("FAIL " + name + ": " + results.error); failed++; continue; }
+      if (projectMode) {
+        for (const r of results) {
+          const n = projectNative.find((x) => x.name === r.name);
+          const ok = !r.fallback && r.code === n.code && r.stdout === n.stdout;
+          if (!ok) failed++;
+          console.log((ok ? "ok   " : "FAIL ") + name + " " + r.name + ": " + (r.fallback ? "fallback (" + r.fallback.reason + ")" : "exit " + r.code + (r.signal ? " (" + r.signal + ")" : "")) + ", " + r.ms + " ms (native exit " + n.code + ", " + n.ms + " ms)"
+            + (r.stdout !== n.stdout ? "\n  stdout " + JSON.stringify(r.stdout.slice(0, 1500)) + "\n  native " + JSON.stringify(n.stdout.slice(0, 1500)) : "")
+            + (!ok || process.env.VERBOSE ? "\n  stderr " + r.stderr.slice(-3000).replace(/\n/g, "\n         ") : ""));
+        }
+        continue;
+      }
       if (npmMode) {
         for (const [i, r] of results.runs.entries()) console.log(name + " run " + (i + 1) + (i ? " (cache)" : " (empty cache)") + ": exit " + r.code + ", " + r.ms + " ms" + (r.code ? "\n" + r.stderr : ""));
         const hh = results.hash, same = hh && hh.all === native.hash.all && hh.lock === native.hash.lock;
