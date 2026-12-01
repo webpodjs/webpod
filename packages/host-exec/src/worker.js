@@ -647,7 +647,8 @@ async function boot(m) {
     }
     return mod;
   };
-  // A wasm build of host-exec's next to this Worker (the controller's HOST_ASSETS: sqlite3.wasm), compiled once for the
+  // A wasm build of host-exec's next to this Worker (the controller's HOST_ASSETS: sqlite3.wasm, brotli.wasm,
+  // zstd.wasm), compiled once for the
   // page's processes; null without one (the build has no such file), and the binding that asked falls back. The page
   // fetches it: this Worker fetches nothing (connect-src 'none').
   host.codecWasm = (name) => {

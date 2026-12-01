@@ -194,7 +194,7 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
   // An asset file next to the Worker a process asks for (worker.js host.codecWasm), as the SDK's controller fetches it.
   const assets = new Map();
   const asset = (name) => {
-    if (name !== "sqlite3.wasm") return Promise.reject(new Error("not an asset of host-exec's"));
+    if (!["sqlite3.wasm", "brotli.wasm", "zstd.wasm"].includes(name)) return Promise.reject(new Error("not an asset of host-exec's"));
     if (!assets.has(name)) assets.set(name, fetch(new URL(name, new URL(workerUrl, import.meta.url))).then(async (r) => { if (!r.ok) throw new Error("HTTP " + r.status); return new Uint8Array(await r.arrayBuffer()); }));
     return assets.get(name);
   };

@@ -206,8 +206,8 @@ export type WorkerToPage =
    */
   | { type: "asset"; name: string };
 
-/** The files an asset message may ask for: wasm builds a process loads when it first needs one (node:sqlite's). */
-export const HOST_ASSETS: readonly string[] = ["sqlite3.wasm"];
+/** The files an asset message may ask for: wasm builds a process loads when it first needs one (node:sqlite's, zlib's brotli and zstd). */
+export const HOST_ASSETS: readonly string[] = ["sqlite3.wasm", "brotli.wasm", "zstd.wasm"];
 
 /** An asset message's answer in ctl, in the layout of a SyncResult: its bytes as the one segment, or why there are none. */
 export type AssetResult = { size: number } | { error: string };

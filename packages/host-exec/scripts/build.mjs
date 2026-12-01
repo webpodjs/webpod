@@ -77,6 +77,7 @@ if (codecs.reason) {
 const b64 = (x) => (x ? JSON.stringify(x.toString("base64")) : "undefined");
 vendor += "const zlibInflateWasm = " + b64(codecs.zlib) + ";\nconst sha512Wasm = " + b64(codecs.sha512) + ";\n";
 
+
 // 4. host-node.js: the binding sources in one classic script (their imports are the shared scope).
 const strip = (s) => s.replace(/^export /gm, "").replace(/^import .*$/gm, "");
 const part = (f, block) => (block ? "{\n" : "") + strip(readFileSync(join(here, "src", f), "utf8")) + (block ? "\n}" : "");
@@ -97,6 +98,9 @@ const sqlite = readFileSync(createRequire(import.meta.url).resolve(SQLITE_WASM.f
 const sqliteSum = createHash("sha256").update(sqlite).digest("hex");
 if (sqliteSum !== SQLITE_WASM.sha256) throw new Error(SQLITE_WASM.file + ": sha256 " + sqliteSum + ", expected " + SQLITE_WASM.sha256);
 writeFileSync(join(dist, "sqlite3.wasm"), sqlite);
+// brotli and zstd (about 0.8 and 0.5 MB): files of their own too, which the controller fetches for a process when it
+// first uses one (assets).
+for (const n of ["brotli", "zstd"]) if (codecs[n]) writeFileSync(join(dist, n + ".wasm"), codecs[n]);
 for (const f of ["worker.js", "p9-vfs.js", "pipe.js", "pipe.d.ts", "spawn-route.js", "substitutes.js", "ro-tree.js", "net-client.js", "unix-socket.js"]) copyFileSync(join(here, "src", f), join(dist, f));
 const abi = join(here, "../abi/dist");
 if (!existsSync(join(abi, "index.js"))) throw new Error("@webpodjs/abi is not built (npm run build -w @webpodjs/abi)");

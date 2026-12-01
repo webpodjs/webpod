@@ -1,7 +1,8 @@
 // internalBinding('zlib') on pako's port of zlib (dist/vendor.js: pakoZlib), with node_zlib.cc's
 // semantics: write/writeSync into the caller's buffers, writeState = [availOutAfter, availInAfter],
 // UNZIP detects gzip, GUNZIP continues across concatenated members, errors through onerror.
-// Brotli and zstd are not here yet: constructing one reports HostUnsupported.
+// Brotli and zstd: the official C sources (brotli 1.1.0, zstd 1.5.7, the versions node 22 has) compiled to wasm
+// (scripts/wasm-codecs.mjs), fetched when a process first uses one (host.codecWasm); without them HostUnsupported.
 // Inflate runs on zlib 1.3.1 itself compiled to wasm (wasm/zlib/build.sh, embedded by build.mjs as zlibInflateWasm,
 // base64) when the bundle has it: about 3x pako's speed. Deflate stays on pako (standard zlib's output).
 import { impls } from "./impls.js";
@@ -58,6 +59,90 @@ class WasmInflate {
   setDictionary(dict) { const p = this.x.malloc(dict.length); this.mem().set(dict, p); const e = this.x.inflateSetDictionary(this.s, p, dict.length); this.x.free(p); return e; }
   reset() { return this.x.inflateReset(this.s); }
   end() { this.x.inflateEnd(this.s); for (const p of [this.inPtr, this.outPtr, this.s]) if (p) this.x.free(p); this.s = 0; }
+}
+
+// The names node_zlib.cc's ZstdStrerror gives zstd's error codes (zstd_errors.h).
+const ZSTD_ERRORS = { 1: "GENERIC", 10: "prefix_unknown", 12: "version_unsupported", 14: "frameParameter_unsupported", 16: "frameParameter_windowTooLarge", 20: "corruption_detected", 22: "checksum_wrong", 24: "literals_headerWrong", 30: "dictionary_corrupted", 32: "dictionary_wrong", 34: "dictionaryCreation_failed", 40: "parameter_unsupported", 41: "parameter_combination_unsupported", 42: "parameter_outOfBound", 44: "tableLog_tooLarge", 46: "maxSymbolValue_tooLarge", 48: "maxSymbolValue_tooSmall", 49: "cannotProduce_uncompressedBlock", 50: "stabilityCondition_notRespected", 60: "stage_wrong", 62: "init_missing", 64: "memory_allocation", 66: "workSpace_tooSmall", 70: "dstSize_tooSmall", 72: "srcSize_wrong", 74: "dstBuffer_null", 80: "noForwardProgress_destFull", 82: "noForwardProgress_inputEmpty", 100: "frameIndex_tooLarge", 102: "seekableIO", 104: "dstBuffer_wrong", 105: "srcBuffer_wrong", 106: "sequenceProducer_failed", 107: "externalSequences_invalid" };
+
+/**
+ * One brotli or zstd stream in its codec's wasm instance: node_zlib.cc's BrotliEncoderContext / BrotliDecoderContext /
+ * ZstdCompressContext / ZstdDecompressContext. run(flush, input, output) -> [availIn, availOut] after, err() -> null or
+ * [message, errno, code] (CompressionError). The input and output pass through buffers of the stream's own in wasm
+ * memory, grown as needed (the allocator reuses freed blocks of one size only).
+ */
+class CodecStream {
+  constructor(x, kind) { this.x = x; this.kind = kind; this.bufs = { in: [0, 0], out: [0, 0] }; this.scratch = x.malloc(32); this.error = null; this.last = 1; }
+  mem() { return new Uint8Array(this.x.memory.buffer); }
+  dv() { return new DataView(this.x.memory.buffer); }
+  buf(which, n) {
+    const b = this.bufs[which];
+    if (n > b[1]) { if (b[0]) this.x.free(b[0]); b[1] = Math.max(n, 16384); b[0] = this.x.malloc(b[1]); }
+    return b[0];
+  }
+  cstr(p) { const m = this.mem(); let e = p; while (m[e]) e++; return new TextDecoder().decode(m.subarray(p, e)); }
+  init(params, pledged, dict) {
+    const x = this.x, k = this.kind;
+    this.flush = 0;
+    if (k === "brotli-enc" || k === "brotli-dec") this.s = k === "brotli-enc" ? x.BrotliEncoderCreateInstance(0, 0, 0) : x.BrotliDecoderCreateInstance(0, 0, 0);
+    else {
+      this.s = k === "zstd-c" ? x.ZSTD_createCCtx() : x.ZSTD_createDCtx();
+      if (this.s && dict?.length) {
+        const p = x.malloc(dict.length); this.mem().set(dict, p);
+        const r = k === "zstd-c" ? x.ZSTD_CCtx_loadDictionary(this.s, p, dict.length) : x.ZSTD_DCtx_loadDictionary(this.s, p, dict.length);
+        x.free(p);
+        if (x.ZSTD_isError(r)) return ["Failed to load zstd dictionary", -1, "ERR_ZLIB_DICTIONARY_LOAD_FAILED"];
+      }
+      if (this.s && k === "zstd-c" && x.ZSTD_isError(x.ZSTD_CCtx_setPledgedSrcSize(this.s, pledged ?? 0xffffffffffffffffn))) return ["Could not set pledged src size", -1, "ERR_ZLIB_INITIALIZATION_FAILED"];
+    }
+    if (!this.s) return ["Could not initialize " + (k.startsWith("brotli") ? "Brotli" : "zstd") + " instance", -1, "ERR_ZLIB_INITIALIZATION_FAILED"];
+    for (let i = 0; i < (params?.length ?? 0); i++) {
+      if (params[i] === 0xffffffff) continue;
+      const ok = k === "brotli-enc" ? x.BrotliEncoderSetParameter(this.s, i, params[i]) : k === "brotli-dec" ? x.BrotliDecoderSetParameter(this.s, i, params[i])
+        : !x.ZSTD_isError(k === "zstd-c" ? x.ZSTD_CCtx_setParameter(this.s, i, params[i] | 0) : x.ZSTD_DCtx_setParameter(this.s, i, params[i] | 0));
+      if (!ok) return ["Setting parameter failed", -1, k.startsWith("brotli") ? "ERR_BROTLI_PARAM_SET_FAILED" : "ERR_ZSTD_PARAM_SET_FAILED"];
+    }
+    return null;
+  }
+  run(flush, input, output) {
+    const x = this.x, k = this.kind, inP = this.buf("in", input.length), outP = this.buf("out", output.length), sc = this.scratch;
+    this.mem().set(input, inP);
+    this.flush = flush;
+    let availIn, availOut;
+    if (k.startsWith("brotli")) {
+      const d = this.dv();
+      d.setUint32(sc, input.length, true); d.setUint32(sc + 4, inP, true); d.setUint32(sc + 8, output.length, true); d.setUint32(sc + 12, outP, true);
+      if (k === "brotli-enc") this.last = x.BrotliEncoderCompressStream(this.s, flush, sc, sc + 4, sc + 8, sc + 12, 0);
+      else {
+        this.last = x.BrotliDecoderDecompressStream(this.s, sc, sc + 4, sc + 8, sc + 12, 0);
+        if (this.last === 0) { const code = x.BrotliDecoderGetErrorCode(this.s); this.error = ["Decompression failed", code, "ERR_" + this.cstr(x.BrotliDecoderErrorString(code))]; }
+      }
+      const d2 = this.dv();
+      availIn = d2.getUint32(sc, true); availOut = d2.getUint32(sc + 8, true);
+    } else {
+      const d = this.dv(), inB = sc, outB = sc + 12;
+      d.setUint32(inB, inP, true); d.setUint32(inB + 4, input.length, true); d.setUint32(inB + 8, 0, true);
+      d.setUint32(outB, outP, true); d.setUint32(outB + 4, output.length, true); d.setUint32(outB + 8, 0, true);
+      const r = k === "zstd-c" ? x.ZSTD_compressStream2(this.s, outB, inB, flush) : x.ZSTD_decompressStream(this.s, outB, inB);
+      if (x.ZSTD_isError(r)) { const code = x.ZSTD_getErrorCode(r); this.error = [this.cstr(x.ZSTD_getErrorName(r)), code, "ZSTD_error_" + (ZSTD_ERRORS[code] ?? "GENERIC")]; }
+      const d2 = this.dv();
+      availIn = input.length - d2.getUint32(inB + 8, true); availOut = output.length - d2.getUint32(outB + 8, true);
+    }
+    output.set(this.mem().subarray(outP, outP + output.length - availOut));
+    return [availIn, availOut];
+  }
+  err() {
+    if (this.error) return this.error;
+    if (this.kind === "brotli-enc" && !this.last) return ["Compression failed", -1, "ERR_BROTLI_COMPRESSION_FAILED"];
+    // BROTLI_OPERATION_FINISH with BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT: zlib's error for it.
+    if (this.kind === "brotli-dec" && this.flush === 2 && this.last === 2) return ["unexpected end of file", -5, "Z_BUF_ERROR"];
+    return null;
+  }
+  close() {
+    const x = this.x, k = this.kind;
+    if (this.s) { if (k === "brotli-enc") x.BrotliEncoderDestroyInstance(this.s); else if (k === "brotli-dec") x.BrotliDecoderDestroyInstance(this.s); else if (k === "zstd-c") x.ZSTD_freeCCtx(this.s); else x.ZSTD_freeDCtx(this.s); this.s = 0; }
+    for (const b of Object.values(this.bufs)) if (b[0]) { x.free(b[0]); b[0] = 0; b[1] = 0; }
+    if (this.scratch) { x.free(this.scratch); this.scratch = 0; }
+  }
 }
 
 // zlib's configuration_table (deflate.c) by level: good_length, max_lazy, nice_length, max_chain.
@@ -213,11 +298,60 @@ Object.assign(impls, {
       asyncReset() {}
       getProviderType() { return 0; }
     }
-    const unsupported = (what) => class { constructor() { throw ctx.unsupported?.(what) ?? new Error(what + " is not supported in host mode"); } };
+    // The codec's instance, one per process (env.log2: brotli's encoder's fast_log.h).
+    const codecs = {};
+    const codec = (name) => {
+      if (codecs[name] !== undefined) return codecs[name];
+      const mod = ctx.host.wasmCodecs === false ? null : ctx.host.codecWasm?.(name);
+      return (codecs[name] = mod ? new WebAssembly.Instance(mod, { env: { log2: Math.log2, log: Math.log } }).exports : null);
+    };
+    // BrotliEncoder / BrotliDecoder / ZstdCompress / ZstdDecompress (node_zlib.cc's CompressionStream): init, then
+    // write / writeSync as Zlib's, errors through onerror; reset makes a new instance (ResetStream), as node's.
+    const codecClass = (name, kind, zstd) => class {
+      constructor() {
+        const x = codec(name);
+        if (!x) throw ctx.unsupported?.(name) ?? new Error(name + " is not supported in host mode");
+        this.c = new CodecStream(x, kind); this.pending = false; this.closed = false;
+      }
+      init(params, ...rest) {
+        // brotli: (params, writeState, callback); zstd: (params, pledgedSrcSize, writeState, callback, dictionary)
+        const [pledged, writeState, callback, dict] = zstd ? rest : [undefined, ...rest];
+        this.writeState = writeState; this.callback = callback;
+        this.params = params; this.pledged = typeof pledged === "number" ? BigInt(pledged) : undefined; this.dict = dict ? Uint8Array.from(u8(dict)) : undefined;
+        const e = this.c.init(params, this.pledged, this.dict);
+        if (e) { this.onerror?.(...e); throw new (ctx.requireBuiltin("internal/errors").codes.ERR_ZLIB_INITIALIZATION_FAILED)(); }
+      }
+      run(flush, input, inOff, inLen, out, outOff, outLen) {
+        const [availIn, availOut] = this.c.run(flush, input ? u8(input).subarray(inOff, inOff + inLen) : new Uint8Array(0), u8(out).subarray(outOff, outOff + outLen));
+        this.writeState[0] = availOut; this.writeState[1] = availIn;
+        return this.c.err();
+      }
+      writeSync(...a) { const e = this.run(...a); if (e) this.onerror?.(...e); }
+      write(...a) {
+        this.pending = true;
+        ctx.loop.ref();
+        ctx.host.defer(() => {
+          ctx.loop.refs--;
+          ctx.loop.callback(() => {
+            this.pending = false;
+            if (this.closed) return;
+            const e = this.run(...a);
+            if (e) this.onerror?.(...e); else this.callback.call(this);
+            if (this.closeAfter) this.close();
+          });
+        });
+      }
+      params() {}
+      reset() { const x = this.c.x; this.c.close(); this.c = new CodecStream(x, kind); const e = this.c.init(undefined, this.pledged, undefined); if (e) this.onerror?.(...e); }
+      close() { if (this.pending) { this.closeAfter = true; return; } if (this.closed) return; this.closed = true; this.c.close(); }
+      getAsyncId() { return (this._id ??= ids++); }
+      asyncReset() {}
+      getProviderType() { return 0; }
+    };
     return {
       ...b, Zlib,
-      BrotliEncoder: unsupported("brotli"), BrotliDecoder: unsupported("brotli"),
-      ZstdCompress: unsupported("zstd"), ZstdDecompress: unsupported("zstd"),
+      BrotliEncoder: codecClass("brotli", "brotli-enc", false), BrotliDecoder: codecClass("brotli", "brotli-dec", false),
+      ZstdCompress: codecClass("zstd", "zstd-c", true), ZstdDecompress: codecClass("zstd", "zstd-d", true),
       crc32: (data, value = 0) => { const bytes = typeof data === "string" ? new TextEncoder().encode(data) : u8(data); return crc(value, bytes, bytes.length, 0) >>> 0; },
     };
   },
