@@ -144,17 +144,31 @@ Object.assign(impls, {
     // Code made at run time by the Function constructor (prettier's bin: new Function("m", "return import(m)")) has
     // the realm's import(), which would resolve against the Worker's URL: its body is rewritten too. The global
     // Function and Function.prototype.constructor become a wrapper; functions are still made by the realm's.
+    // Its import() resolves against the script that made the function, as in V8 (the active script at creation:
+    // prettier's bin imports "../internal/cli.mjs" relative to itself): the CommonJS module being run (scripts, kept
+    // by contextify's CommonJS compile), else the first file frame of the stack, else the cwd.
     const NativeFunction = Function.prototype.constructor;
+    const scripts = [];
+    const callerFile = () => {
+      for (const line of String(new Error().stack).split("\n").slice(2)) {
+        const m = /(?:\(|@|at )(\/[^():]+):\d+:\d+\)?\s*$/.exec(line);
+        if (m) return m[1];
+      }
+      return undefined;
+    };
     const HookedFunction = function Function(...args) {
       if (args.length) {
         const body = String(args[args.length - 1]);
-        if (IMPORT_CALL.test(body)) args[args.length - 1] = rewriteScript(body);
+        if (IMPORT_CALL.test(body)) {
+          const file = scripts.length ? scripts[scripts.length - 1] : callerFile();
+          args[args.length - 1] = rewriteScript(body, file ? JSON.stringify(file) : undefined);
+        }
       }
       return Reflect.construct(NativeFunction, args, new.target ?? NativeFunction);
     };
     Object.defineProperty(HookedFunction, "prototype", { value: NativeFunction.prototype });
     Object.defineProperty(g, "Function", { value: HookedFunction, writable: true, configurable: true, enumerable: false });
     Object.defineProperty(NativeFunction.prototype, "constructor", { value: HookedFunction, writable: true, configurable: true, enumerable: false });
-    return { source, resolve, rewriteCJS, rewriteScript, importModule: g.__wp_import };
+    return { source, resolve, rewriteCJS, rewriteScript, scripts, importModule: g.__wp_import };
   },
 });
