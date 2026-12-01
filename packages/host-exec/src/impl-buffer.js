@@ -86,4 +86,65 @@ Object.assign(impls, {
       const r = te.encodeInto(str, x.subarray(off, off + len)); return r.written;
     },
   }),
+  // internalBinding('blob') (node_blob.cc): a Blob's handle is its parts, bytes (copied by internal/blob.js's getSource)
+  // or a range of a file (fs.openAsBlob), read when the blob is; slices share them. A reader's pull(cb) calls cb(1,
+  // ArrayBuffer) for each part, then cb(0) (bob::Status EOS); a file that changed since is cb(-1) (NotReadableError).
+  blob: (ctx) => {
+    class BlobHandle {
+      constructor(parts) { this.parts = parts; }
+      get length() { return this.parts.reduce((n, p) => n + p.length, 0); }
+      slice(start, end) {
+        const out = [];
+        let at = 0;
+        for (const p of this.parts) {
+          const s = Math.max(start - at, 0), e = Math.min(end - at, p.length);
+          if (s < e) out.push(p.bytes ? { bytes: p.bytes.subarray(s, e), length: e - s } : { ...p, offset: p.offset + s, length: e - s });
+          at += p.length;
+        }
+        return new BlobHandle(out);
+      }
+      getReader() {
+        let i = 0;
+        return {
+          pull: (cb) => {
+            if (i >= this.parts.length) return cb(0, undefined);
+            const p = this.parts[i++];
+            let bytes = p.bytes;
+            if (!bytes) {
+              try { bytes = readRange(p); } catch { return cb(-1, undefined); }
+            }
+            cb(1, bytes.slice().buffer);
+          },
+        };
+      }
+    }
+    const fs = () => ctx.requireBuiltin("fs");
+    const readRange = (p) => {
+      const st = fs().statSync(p.path);
+      if (st.size !== p.size || st.mtimeMs !== p.mtimeMs) throw new Error("changed");
+      const fd = fs().openSync(p.path, "r");
+      try { const b = new Uint8Array(p.length); let n = 0; while (n < p.length) { const k = fs().readSync(fd, b, n, p.length - n, p.offset + n); if (!k) break; n += k; } return b.subarray(0, n); } finally { fs().closeSync(fd); }
+    };
+    const store = new Map();
+    const objectId = (url) => { const m = /^blob:nodedata:(.+)$/.exec(String(url)); return m ? m[1] : null; };
+    return {
+      createBlob: (sources, length) => new BlobHandle(sources.flatMap((x) => (x instanceof BlobHandle ? x.parts : [{ bytes: x, length: x.byteLength }]))),
+      createBlobFromFilePath: (path) => {
+        let st;
+        try { st = fs().statSync(path); } catch { return undefined; }
+        if (!st.isFile()) return undefined;
+        return [new BlobHandle([{ path: String(path), offset: 0, length: st.size, size: st.size, mtimeMs: st.mtimeMs }]), st.size];
+      },
+      concat: (buffers) => {
+        const views = buffers.map((x) => (x instanceof ArrayBuffer ? new Uint8Array(x) : new Uint8Array(x.buffer, x.byteOffset, x.byteLength)));
+        const out = new Uint8Array(views.reduce((n, v) => n + v.length, 0));
+        let at = 0;
+        for (const v of views) { out.set(v, at); at += v.length; }
+        return out.buffer;
+      },
+      storeDataObject: (id, handle, length, type) => { store.set(String(id), [handle, length, type]); },
+      getDataObject: (id) => store.get(String(id)),
+      revokeObjectURL: (url) => { const id = objectId(url); if (id !== null) store.delete(id); },
+    };
+  },
 });
