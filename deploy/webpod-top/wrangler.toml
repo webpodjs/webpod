@@ -5,11 +5,10 @@ main = "src/worker.js"
 compatibility_date = "2026-08-01"
 routes = [{ pattern = "webpod.top", custom_domain = true }]
 
+# Answered before the Worker runs (and not counted as Worker requests), with the headers in
+# _headers. A path that is not a file falls through to the Worker, which serves it from R2.
 [assets]
 directory = "dist/public"
-binding = "ASSETS"
-# The Worker adds the isolation and cache headers to every response, so it runs first.
-run_worker_first = true
 
 [[r2_buckets]]
 binding = "BUCKET"

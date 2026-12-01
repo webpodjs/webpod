@@ -1,0 +1,7 @@
+# Headers of the static assets (build.sh copies this file into dist/public). Workers static assets
+# answer these files without running the Worker; it only answers what is not here (404, 405).
+/*
+  Cross-Origin-Embedder-Policy: require-corp
+  Cross-Origin-Resource-Policy: cross-origin
+  X-Content-Type-Options: nosniff
+  Cache-Control: public, max-age=86400
