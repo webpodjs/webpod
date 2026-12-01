@@ -448,7 +448,8 @@ export class P9Vfs {
     for (const n of rest) e.str(n);
     let walk, lopen, clone, lcreate, cfid;
     this.post(e.done(), (r) => { walk = r; });
-    this.post(new Enc(T.LOPEN).u32(fid).u32(flags & (O.ACCMODE | O.TRUNC | O.APPEND | O.DIRECTORY)).done(), (r) => { lopen = r; });
+    // With O_EXCL a file that is there is EEXIST: its Tlopen, sent ahead, must not truncate it (fs.openSync(f, "wx")).
+    this.post(new Enc(T.LOPEN).u32(fid).u32(flags & (O.ACCMODE | O.TRUNC | O.APPEND | O.DIRECTORY) & ~(create && flags & O.EXCL ? O.TRUNC : 0)).done(), (r) => { lopen = r; });
     if (create) {
       cfid = this.fid();
       const { gid, umask } = this.creds();

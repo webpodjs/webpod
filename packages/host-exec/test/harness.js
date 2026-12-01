@@ -90,8 +90,10 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
   const startNode = async (spec, port, sink) => {
     const w = new Worker(new URL(workerUrl, import.meta.url));
     workers.add(w);
+    // Its host socket on the net Worker: one per Worker, a thread's its own (as the SDK's controller has them).
+    const netId = spec.thread ? spec.pid + "/" + spec.thread.tid : String(spec.pid);
     const ctl = new SharedArrayBuffer(8 + CTL);
-    kids.set(spec.pid, w);
+    if (!spec.thread) kids.set(spec.pid, w);
     w.onmessage = ({ data: m }) => {
       if (m.type === "out" || m.type === "exit" || m.type === "fallback" || m.type === "tty" || m.type === "signals" || m.type === "stdin-want") sink?.(m);
       else if (m.type === "error") sink?.({ type: "out", fd: 2, data: te.encode("[worker error] " + m.message + "\n") }), sink?.({ type: "exit", code: 70, signal: null });
@@ -100,8 +102,8 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
       else if (m.type === "reap" || m.type === "kill") { stop(kids.get(m.pid)); kids.delete(m.pid); }
       else if (m.type === "wasm-module") wasmModules[m.key] = m.module;
       else if (m.type === "trace") traces.push(Math.round(performance.now()) + " [" + m.pid + "] " + m.text);
-      else if (m.type === "listen") listen(spec.pid, m, ctl);
-      else if (m.type === "unlisten") { const p = listens.get(m.req); listens.delete(m.req); if (p !== undefined) netw?.postMessage({ type: "host-unlisten", id: spec.pid, port: p }); }
+      else if (m.type === "listen") listen(netId, m, ctl);
+      else if (m.type === "unlisten") { const p = listens.get(m.req); listens.delete(m.req); if (p !== undefined) netw?.postMessage({ type: "host-unlisten", id: netId, port: p }); }
       else if (typeof m.type === "string" && m.type.startsWith("unix-")) unix(w, m, ctl);
       else if (m.type === "thread") threads.set(m.tid, startNode({ argv: [EXEC, ...(m.execArgv ?? [])], env: m.env ?? {}, cwd: m.cwd, pid: spec.pid, ppid: spec.ppid, thread: m }, m.port, null));
       else if (m.type === "thread-end") { threads.get(m.tid)?.then((t) => t.terminate()); threads.delete(m.tid); }
@@ -113,9 +115,9 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
     let net = null;
     if (netw) {
       const ch = new MessageChannel();
-      netw.postMessage({ type: "host-socket", id: spec.pid, port: ch.port1 }, [ch.port1]);
+      netw.postMessage({ type: "host-socket", id: netId, port: ch.port1 }, [ch.port1]);
       net = ch.port2;
-      w.addEventListener("message", ({ data: m }) => { if (m.type === "exit") netw.postMessage({ type: "host-socket-close", id: spec.pid }); });
+      w.addEventListener("message", ({ data: m }) => { if (m.type === "exit") netw.postMessage({ type: "host-socket-close", id: netId }); });
     }
     const mount = { prefix: "/workspace", ...(await session()) };
     const thread = spec.thread ? { thread: { tid: spec.thread.tid, name: spec.thread.name } } : {};

@@ -68,6 +68,7 @@ Object.assign(impls, {
     };
     // As node's old Module.wrap: the source's lines keep their numbers in error stacks (the Function constructor's
     // would be two lines down), only the first line's columns are shifted.
+    const kContext = ctx.privateSymbols.contextify_context_private_symbol, INTERNAL = Symbol("internal context");
     const compile = (params, code, filename) => {
       const head = "(function (" + params.join(", ") + ") { ";
       return evaluateAs(head + (code.startsWith("#!") ? "//" + code.slice(2) : code) + "\n})", filename, head.length);
@@ -106,15 +107,23 @@ Object.assign(impls, {
           const parent = typeof filename === "string" && filename.startsWith("/") ? JSON.stringify(filename) : undefined;
           if (IMPORT_CALL.test(code)) code = ctx.internalBinding("webpod_esm").rewriteScript(code, parent);
           this.code = code + "\n//# sourceURL=" + filename;
+          this.internal = code === "this";
           // The key node's ESM loader registers dynamic import() callbacks under (esm/utils registerModule).
           if (hostDefinedOptionId !== undefined) this[ctx.privateSymbols.host_defined_option_symbol] = hostDefinedOptionId;
         }
         runInContext(contextified) {
-          if (contextified != null) throw ctx.unsupported?.("vm contexts") ?? new Error("vm contexts are not supported in host mode");
-          return (0, eval)(this.code);
+          if (contextified != null && !(this.internal && contextified[kContext] === INTERNAL)) throw ctx.unsupported?.("vm contexts") ?? new Error("vm contexts are not supported in host mode");
+          return contextified != null ? globalThis : (0, eval)(this.code);
         }
       },
-      makeContext: () => { throw ctx.unsupported("vm.createContext"); },
+      // node's internal/util getInternalGlobal, vm.runInNewContext("this", undefined, { contextName: "internal" }): another
+      // realm's RegExp for its side-effect-free calls (web streams' reader release: the end of every for await over a
+      // ReadableStream). Without vm contexts, this realm's: the one context, for that script only.
+      makeContext: (sandbox, name) => {
+        if (name !== "internal") throw ctx.unsupported("vm.createContext");
+        Object.defineProperty(sandbox, kContext, { value: INTERNAL });
+        return sandbox;
+      },
       startSigintWatchdog: () => {}, stopSigintWatchdog: () => false, watchdogHasPendingSigint: () => false,
     };
   },
