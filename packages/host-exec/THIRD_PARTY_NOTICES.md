@@ -13,6 +13,7 @@ No GPL component is included, and npm is not bundled (host processes read it fro
 | undici (Node's `deps/undici`) | `node-lib.json` | MIT, in `LICENSE.node` |
 | llhttp, the wasm build undici ships | `host-node.js` (`llhttpWasmBase64`) | MIT, in `LICENSE.node` |
 | amaro (Node's `deps/amaro`, TypeScript type stripping) | `node-lib.json` | MIT, in `LICENSE.node` |
+| V8's ValueSerializer wire format (`v8/src/objects/value-serializer.cc`: tags, layout, version 15), which `src/impl-serdes.js` follows (our JS, no V8 code) | `host-node.js` (`serdes`) | BSD-3-Clause, V8's license in `LICENSE.node` |
 | pako 2.1.0, `lib/zlib/*` (a port of zlib) | `host-node.js` (`pakoZlib`) | MIT and zlib License, below |
 | zlib 1.3.1 (`inflate.c`, `inftrees.c`, `inffast.c`, `adler32.c`, `crc32.c`), compiled to wasm | `host-node.js` (`zlibInflateWasm`) | zlib License, below |
 

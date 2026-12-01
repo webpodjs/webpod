@@ -13,6 +13,75 @@ export const cases = [
   { name: "script", files: { "main.js": "console.log('main', require.main === module, __filename.endsWith('/main.js'))" }, args: ["main.js"], stdout: "main true true\n" },
   { name: "stderr", args: ["-e", "console.error('to stderr'); process.stdout.write('to stdout\\n')"], stdout: "to stdout\n", stderr: /^to stderr\n$/ },
 
+  // ---- worker_threads (src/impl-worker.js): each thread is a host Worker of its own ----
+  {
+    name: "thread-data",
+    files: { "main.js": "const { Worker, isMainThread, threadId } = require('worker_threads'); console.log('main', isMainThread, threadId); const w = new Worker(__dirname + '/w.js', { workerData: { n: 21 } }); w.on('online', () => console.log('online')); w.on('message', (m) => console.log('got', m)); w.on('exit', (c) => console.log('exit', c, w.threadId))", "w.js": "const { parentPort, workerData, isMainThread, threadId } = require('worker_threads'); parentPort.postMessage([workerData.n * 2, isMainThread, threadId, process.pid === Number(process.env.PARENT_PID || process.pid)].join(' '))" },
+    args: ["main.js"],
+    stdout: "main true 0\nonline\ngot 42 false 1 true\nexit 0 -1\n",
+  },
+  { name: "thread-eval", args: ["-e", "const { Worker } = require('worker_threads'); new Worker(\"require('worker_threads').parentPort.postMessage(typeof require + ' ' + __filename)\", { eval: true }).on('message', console.log)"], stdout: "function [worker eval]\n" },
+  {
+    name: "thread-sab",
+    args: ["-e", "const { Worker } = require('worker_threads'); const a = new Int32Array(new SharedArrayBuffer(8)); const w = new Worker(\"const a = new Int32Array(require('worker_threads').workerData); Atomics.wait(a, 1, 0); for (let i = 0; i < 1000; i++) Atomics.add(a, 0, 1)\", { eval: true, workerData: a.buffer }); setTimeout(() => { Atomics.store(a, 1, 1); Atomics.notify(a, 1) }, 50); w.on('exit', (c) => console.log(Atomics.load(a, 0), c))"],
+    stdout: "1000 0\n",
+  },
+  {
+    name: "thread-transfer",
+    args: ["-e", "const { Worker } = require('worker_threads'); const w = new Worker(\"const { parentPort } = require('worker_threads'); parentPort.once('message', (b) => { parentPort.postMessage(new Uint8Array(b).reduce((x, y) => x + y, 0)); })\", { eval: true }); const b = new Uint8Array([1, 2, 3, 4]).buffer; w.postMessage(b, [b]); console.log('sent', b.byteLength); w.on('message', (s) => { console.log('sum', s); w.terminate() })"],
+    stdout: "sent 0\nsum 10\n",
+  },
+  { name: "thread-terminate", args: ["-e", "const { Worker } = require('worker_threads'); const w = new Worker('setInterval(() => {}, 1000)', { eval: true }); w.on('online', async () => console.log('terminated', await w.terminate()))"], stdout: "terminated 1\n" },
+  { name: "thread-error", args: ["-e", "const { Worker } = require('worker_threads'); const w = new Worker(\"throw new RangeError('in thread')\", { eval: true }); w.on('error', (e) => console.log('error', e.name, e.message)); w.on('exit', (c) => console.log('exit', c))"], stdout: "error RangeError in thread\nexit 1\n" },
+  { name: "thread-exit", args: ["-e", "const { Worker } = require('worker_threads'); new Worker('process.exit(7)', { eval: true }).on('exit', (c) => console.log('exit', c, 'main goes on'))"], stdout: "exit 7 main goes on\n" },
+  {
+    name: "thread-esm",
+    files: { "main.mjs": "import { Worker } from 'node:worker_threads'; new Worker(new URL('./w.mjs', import.meta.url)).on('message', (m) => console.log(m))", "w.mjs": "import { parentPort, workerData } from 'node:worker_threads'; import { sep } from 'node:path'; parentPort.postMessage('esm ' + sep + ' ' + workerData)" },
+    args: ["main.mjs"],
+    stdout: "esm / undefined\n",
+  },
+  {
+    name: "thread-fs-stdout",
+    args: ["-e", "const { Worker } = require('worker_threads'); const fs = require('fs'); new Worker(\"const fs = require('fs'); fs.writeFileSync('from-thread.txt', 'written in a thread'); console.log('thread says', fs.readFileSync('from-main.txt', 'utf8'))\", { eval: true }).on('exit', () => console.log('main reads', fs.readFileSync('from-thread.txt', 'utf8'))); fs.writeFileSync('from-main.txt', 'hi')"],
+    stdout: "thread says hi\nmain reads written in a thread\n",
+  },
+  {
+    name: "thread-ports",
+    args: ["-e", "const { Worker, MessageChannel } = require('worker_threads'); const { port1, port2 } = new MessageChannel(); const w = new Worker(\"const { parentPort } = require('worker_threads'); parentPort.once('message', ({ port }) => { port.postMessage('over the transferred port'); port.close() })\", { eval: true }); w.postMessage({ port: port2 }, [port2]); port1.on('message', (m) => console.log(m)); port1.on('close', () => console.log('closed'))"],
+    stdout: "over the transferred port\nclosed\n",
+  },
+  {
+    name: "thread-share-env",
+    args: ["-e", "const { Worker, SHARE_ENV } = require('worker_threads'); process.env.FROM_MAIN = 'm'; new Worker(\"process.env.FROM_THREAD = process.env.FROM_MAIN + 't'\", { eval: true, env: SHARE_ENV }).on('exit', () => { console.log(process.env.FROM_THREAD); new Worker(\"process.env.COPY = '1'\", { eval: true }).on('exit', () => console.log(process.env.COPY)) })"],
+    stdout: "mt\nundefined\n",
+  },
+  {
+    name: "thread-broadcast",
+    args: ["-e", "const { Worker, BroadcastChannel } = require('worker_threads'); const bc = new BroadcastChannel('ch'); bc.onmessage = (e) => { console.log('main got', e.data); bc.close() }; new Worker(\"const { BroadcastChannel } = require('worker_threads'); const bc = new BroadcastChannel('ch'); bc.postMessage('hello'); bc.close()\", { eval: true })"],
+    stdout: "main got hello\n",
+  },
+
+  {
+    // esbuild-wasm's transformSync, node's hooks thread: block on a SharedArrayBuffer, then take the answer at once.
+    name: "thread-receive-sync",
+    args: ["-e", "const { Worker, MessageChannel, receiveMessageOnPort } = require('worker_threads'); const { port1, port2 } = new MessageChannel(); const lock = new Int32Array(new SharedArrayBuffer(4)); const w = new Worker(\"const { parentPort, workerData: { port, lock } } = require('worker_threads'); parentPort.on('message', (n) => { port.postMessage({ n: n * 2, big: 'x'.repeat(100000), bytes: new Uint8Array([n, 7]), at: new Date(n) }); Atomics.store(lock, 0, 1); Atomics.notify(lock, 0) })\", { eval: true, workerData: { port: port2, lock }, transferList: [port2] }); const got = []; for (let i = 1; i <= 3; i++) { Atomics.store(lock, 0, 0); w.postMessage(i); Atomics.wait(lock, 0, 0); const m = receiveMessageOnPort(port1).message; got.push([m.n, m.big.length, [...m.bytes].join('+'), m.bytes.constructor.name, m.at.getTime()].join(' ')) } console.log(got.join('\\n'), receiveMessageOnPort(port1)); w.terminate()"],
+    stdout: "2 100000 1+7 Uint8Array 1\n4 100000 2+7 Uint8Array 2\n6 100000 3+7 Uint8Array 3 undefined\n",
+  },
+  {
+    name: "thread-order",
+    notIn: ["firefox"],
+    why: "Firefox does not deliver a SharedArrayBuffer over a MessagePort between Workers (messageerror)",
+    args: ["-e", "const { Worker } = require('worker_threads'); const w = new Worker(\"const { parentPort } = require('worker_threads'); parentPort.postMessage(1); parentPort.postMessage(new SharedArrayBuffer(2)); const b = new ArrayBuffer(3); parentPort.postMessage(b, [b]); parentPort.postMessage('four'); parentPort.close()\", { eval: true }); const got = []; w.on('message', (m) => got.push(m?.constructor?.name ?? typeof m)); w.on('exit', () => console.log(got.join(' ')))"],
+    stdout: "Number SharedArrayBuffer ArrayBuffer String\n",
+  },
+
+  // ---- v8.serialize (src/impl-serdes.js): V8's wire format, byte for byte ----
+  {
+    name: "v8-serialize",
+    args: ["-e", "const v8 = require('v8'); const e = new RangeError('r'); e.stack = 'S'; const o = { a: 1, b: 'x', 5: 'five', c: [1, , 3], dense: [true, null, undefined], d: new Date(0), e: /a/gi, f: new Map([[1, { y: 2 }]]), g: new Set(['s']), h: new Uint8Array([1, 2]), buf: Buffer.from('hi'), i: 2n ** 70n, neg: -5n, j: -0, k: 1.5, big: 2 ** 40, l: 'ü€', m: e, n: new Float64Array([0.5]), str: Object('w'), ab: new Uint8Array([9]).buffer }; o.self = o; const b = v8.serialize(o); console.log(b.toString('hex')); const r = v8.deserialize(b); console.log(r.self === r, r.c.length, 1 in r.c, r.d.getTime(), String(r.e), r.f.get(1).y, [...r.g], [...r.h], r.buf.toString(), r.i === 2n ** 70n, r.neg, Object.is(r.j, -0), r.l, r.m instanceof RangeError, r.m.message, r.m.stack, r.n[0], typeof r.str, new Uint8Array(r.ab)[0], r[5])"],
+    stdout: "ff0f6f490a220466697665220161490222016222017822016361034900490249044906400203220564656e7365410354305f24000322016444000000000000000022016552220161032201663b49026f22017949047b013a02220167272201732c012201685c0102010222036275665c0a0268692201695a200000000000000000400000000000000022036e65675a11050000000000000022016a4e000000000000008022016b4e000000000000f83f22036269674e000000000000704222016c006304fc00ac2022016d72526d220172732201532e22016e5c0808000000000000e03f22037374727322017722026162420109220473656c665e007b16\ntrue 3 false 0 /a/gi 2 [ 's' ] [ 1, 2 ] hi true -5n true ü€ true r S 0.5 object 9 five\n",
+  },
+
   // ---- exit codes ----
   { name: "exit-code", args: ["-e", "process.exit(3)"], code: 3 },
   { name: "exit-code-property", args: ["-e", "process.exitCode = 4; setTimeout(() => console.log('later'), 10)"], stdout: "later\n", code: 4 },
@@ -70,6 +139,170 @@ export const cases = [
   { name: "esm-import-in-eval", files: { "x.mjs": "export default 'from -e';" }, args: ["-e", "import('./x.mjs').then((m) => console.log(m.default))"], stdout: "from -e\n" },
   { name: "esm-import-in-vm", files: { "x.mjs": "export const v = 'vm';" }, args: ["-e", "const vm = require('vm'); vm.runInThisContext(\"import('./x.mjs')\", { importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER }).then((m) => console.log(m.v))"], stdout: "vm\n", stderr: /^(|[\s\S]*ExperimentalWarning[\s\S]*)$/ },
   { name: "esm-throw", files: { "main.mjs": "throw new RangeError('esm boom')" }, args: ["main.mjs"], code: 1, stderr: /RangeError: esm boom/ },
+  // ---- require(esm) (Node 22.12+): a synchronous ES module graph loaded by require() ----
+  {
+    name: "require-esm-mjs",
+    files: {
+      "main.cjs": "const m = require('./x.mjs'); console.log(m.x, typeof m.default, m.default.name, m.__esModule, Object.keys(m).join(), require('util').types.isModuleNamespaceObject(m), process.features.require_module)",
+      "x.mjs": "export const x = 1; export default function f() {}",
+    },
+    args: ["main.cjs"],
+    stdout: "1 function f true __esModule,default,x true true\n",
+  },
+  {
+    name: "require-esm-type-module",
+    files: {
+      "main.js": "const m = require('esm-only'); console.log(m, m.add(2, 3), require('esm-only') === m)",
+      "node_modules/esm-only/package.json": "{ \"name\": \"esm-only\", \"type\": \"module\", \"main\": \"index.js\" }",
+      "node_modules/esm-only/index.js": "import { join } from 'node:path'; import fs from 'fs'; import data from './lib.cjs'; export const add = (a, b) => a + b; export const ok = typeof fs.readFileSync === 'function' && join('a', 'b') === 'a/b' && data.n === 7;",
+      "node_modules/esm-only/lib.cjs": "module.exports = { n: 7 };",
+    },
+    args: ["main.js"],
+    stdout: "[Module: null prototype] { add: [Function: add], ok: true } 5 true\n",
+  },
+  {
+    name: "require-esm-exports-conditions",
+    files: {
+      "main.js": "console.log(require('a').which, require('b').which, require('c').which)",
+      "node_modules/a/package.json": "{ \"name\": \"a\", \"exports\": { \"module-sync\": \"./sync.mjs\", \"require\": \"./req.cjs\" } }",
+      "node_modules/a/sync.mjs": "export const which = 'a:module-sync';",
+      "node_modules/a/req.cjs": "exports.which = 'a:require';",
+      "node_modules/b/package.json": "{ \"name\": \"b\", \"exports\": { \"import\": \"./i.mjs\", \"default\": \"./d.mjs\" } }",
+      "node_modules/b/i.mjs": "export const which = 'b:import';",
+      "node_modules/b/d.mjs": "export const which = 'b:default';",
+      "node_modules/c/package.json": "{ \"name\": \"c\", \"type\": \"module\", \"exports\": { \".\": { \"require\": \"./lib/index.js\" } } }",
+      "node_modules/c/lib/index.js": "export const which = 'c:require';",
+    },
+    args: ["main.js"],
+    stdout: "a:module-sync b:default c:require\n",
+  },
+  {
+    name: "require-esm-module-exports-name",
+    files: {
+      "main.cjs": "const m = require('./x.mjs'); console.log(m === require('./x.mjs'), typeof m, m.hello, m.name)",
+      "x.mjs": "function Greeter() {} Greeter.hello = 'world'; export { Greeter as 'module.exports' }; export const ignored = 1;",
+    },
+    args: ["main.cjs"],
+    stdout: "true function world Greeter\n",
+  },
+  {
+    name: "require-esm-tla",
+    files: {
+      "main.cjs": "for (const f of ['./t.mjs', './deep.mjs']) { try { require(f) } catch (e) { console.log(f, e.code) } } import('./t.mjs').then((m) => console.log('imported', m.v))",
+      "t.mjs": "console.log('t ran'); export const v = await Promise.resolve('tla');",
+      "deep.mjs": "console.log('deep ran'); import './dep.mjs';",
+      "dep.mjs": "await null; console.log('dep ran');",
+    },
+    args: ["main.cjs"],
+    stdout: "./t.mjs ERR_REQUIRE_ASYNC_MODULE\n./deep.mjs ERR_REQUIRE_ASYNC_MODULE\nt ran\nimported tla\n",
+  },
+  {
+    name: "require-esm-cycle",
+    files: {
+      "main.cjs": "try { require('./a.mjs') } catch (e) { console.log('main', e.code) } const p = require('./p.mjs'); console.log(p.ping(3), p.fromPong)",
+      "a.mjs": "import './c.cjs'; export const a = 1;",
+      "c.cjs": "try { require('./a.mjs') } catch (e) { console.log('c', e.code) }",
+      "p.mjs": "import { pong } from './q.mjs'; export function ping(n) { return n ? pong(n - 1) : 'ping'; } export const fromPong = pong(2);",
+      "q.mjs": "import { ping } from './p.mjs'; export function pong(n) { return n ? ping(n - 1) : 'pong'; }",
+    },
+    args: ["main.cjs"],
+    stdout: "c ERR_REQUIRE_CYCLE_MODULE\npong pong\n",
+  },
+  {
+    name: "require-esm-same-instance",
+    files: {
+      "main.cjs": "const r = require('./x.mjs'); r.inc(); import('./x.mjs').then(async (m) => { const y = await import('./y.mjs'); console.log(m === r, m.obj === r.obj, m.count, y.same, y.count) })",
+      "x.mjs": "console.log('x evaluated'); export const obj = {}; export let count = 0; export function inc() { count++; }",
+      "y.mjs": "import { obj, count, inc } from './x.mjs'; inc(); export const same = obj === (await import('./x.mjs')).obj; export { count };",
+    },
+    args: ["main.cjs"],
+    stdout: "x evaluated\ntrue true 2 true 2\n",
+  },
+  {
+    name: "require-esm-after-import",
+    files: {
+      "main.mjs": "import { obj } from './x.mjs'; import { createRequire } from 'node:module'; const require = createRequire(import.meta.url); const r = require('./x.mjs'); console.log(r.obj === obj, r === await import('./x.mjs'))",
+      "x.mjs": "console.log('x evaluated'); export const obj = {};",
+    },
+    args: ["main.mjs"],
+    stdout: "x evaluated\ntrue true\n",
+  },
+  {
+    name: "require-esm-live-bindings",
+    files: {
+      "main.cjs": "const m = require('./a.mjs'); console.log(m.seen, m.count, m.meta, typeof m.later)",
+      "a.mjs": "import { count, inc } from './counter.mjs'; export * from './counter.mjs'; inc(); export const seen = count; export const meta = [import.meta.url.endsWith('/a.mjs'), import.meta.filename.endsWith('/a.mjs'), typeof import.meta.dirname, typeof import.meta.resolve].join(); export const later = () => import('./counter.mjs');",
+      "counter.mjs": "export let count = 0; export function inc() { count++; }",
+    },
+    args: ["main.cjs"],
+    stdout: "1 1 true,true,string,function function\n",
+  },
+  {
+    name: "require-esm-errors",
+    files: {
+      "main.cjs": "let e1, e2; try { require('./bad.mjs') } catch (e) { e1 = e } try { require('./bad.mjs') } catch (e) { e2 = e } console.log(e1.message, e1 === e2); try { require('./missing.mjs') } catch (e) { console.log(e.name, /does not provide an export named 'nope'/.test(e.message)) } try { require('./detect.js') } catch (e) { console.log('detect', e.message) }",
+      "bad.mjs": "throw new Error('bad module');",
+      "missing.mjs": "import { nope } from './x.mjs';",
+      "x.mjs": "export const yes = 1;",
+      "detect.js": "export const detected = 'esm syntax'; console.log(detected, typeof require);",
+    },
+    args: ["main.cjs"],
+    stdout: "bad module true\nSyntaxError true\nesm syntax undefined\n",
+  },
+  {
+    name: "require-esm-disabled",
+    files: { "main.cjs": "console.log(process.features.require_module); try { require('./x.mjs') } catch (e) { console.log(e.code) }", "x.mjs": "export const x = 1;" },
+    args: ["--no-experimental-require-module", "main.cjs"],
+    stdout: "false\nERR_REQUIRE_ESM\n",
+  },
+  {
+    name: "require-esm-default-forms",
+    files: {
+      "main.cjs": "const a = require('./a.mjs'), b = require('./b.mjs'), c = require('./c.mjs'), d = require('./d.mjs'), e = require('./e.mjs'); console.log(a.default.name, b.default.name, typeof c.default, c.default.name, d.default, e.default.name, Object.keys(e)); console.log(require('./f.mjs'), require('./g.mjs').__esModule)",
+      "a.mjs": "export default function () { return 1 }",
+      "b.mjs": "export default class { static x = 1 }",
+      "c.mjs": "export default () => 2;",
+      "d.mjs": "const v = 5; export { v as default };",
+      "e.mjs": "export default function* gen() {} export const after = gen.name;",
+      "f.mjs": "export default { a: 1 }; export const b = [1];",
+      "g.mjs": "export const __esModule = 'mine'; export default 2;",
+    },
+    args: ["main.cjs"],
+    stdout: "default default function default 5 gen [ '__esModule', 'after', 'default' ]\n[Module: null prototype] {\n  __esModule: true,\n  b: [ 1 ],\n  default: { a: 1 }\n} mine\n",
+  },
+  {
+    name: "require-esm-graph",
+    files: {
+      "main.cjs": "const m = require('./a.mjs'); console.log(Object.keys(m).join(), m.shared, m.x, m.r, m['str name'], m.ns.k, m.f())",
+      "a.mjs": "import './order.mjs'; export * from './b.mjs'; export * from './c.mjs'; export const { x, y: [, ...r] } = { x: 1, y: [2, 3, 4] }; const s = 's'; export { s as 'str name' }; export * as ns from './k.cjs'; import k, * as kns from './k.cjs'; export const f = () => k.k + kns.k;",
+      "b.mjs": "export const dup = 1, shared = 's'; export const onlyB = 1;",
+      "c.mjs": "export const dup = 2; export { shared } from './b.mjs';",
+      "order.mjs": "import './o1.mjs'; import './o2.cjs'; console.log('order');",
+      "o1.mjs": "console.log('o1');",
+      "o2.cjs": "console.log('o2');",
+      "k.cjs": "exports.k = 'K';",
+    },
+    args: ["main.cjs"],
+    stdout: "o1\no2\norder\nf,ns,onlyB,r,shared,str name,x s 1 [ 3, 4 ] s K KK\n",
+  },
+  {
+    name: "require-esm-live-facade",
+    files: {
+      "main.cjs": "const a = require('./a.mjs'); a.inc(); import('./b.mjs').then((b) => { console.log(b.c(), b.count); a.inc(); console.log(b.c(), b.count) })",
+      "a.mjs": "export let count = 0; export function inc() { count += 1 }",
+      "b.mjs": "import { count } from './a.mjs'; export const c = () => count; export { count } from './a.mjs';",
+    },
+    args: ["main.cjs"],
+    stdout: "1 1\n2 2\n",
+  },
+  // An extensionless file in a "type": "module" package is an ES module (oxlint's bin/oxlint: import "../dist/cli.js").
+  {
+    name: "esm-extensionless-bin",
+    files: { "node_modules/tool/package.json": "{ \"name\": \"tool\", \"type\": \"module\" }", "node_modules/tool/bin/tool": "#!/usr/bin/env node\nimport '../dist/cli.js';", "node_modules/tool/dist/cli.js": "console.log('cli', typeof require, import.meta.url.endsWith('/dist/cli.js'));" },
+    args: ["node_modules/tool/bin/tool"],
+    stdout: "cli undefined true\n",
+  },
+  { name: "esm-detect-hashbang-cjs", files: { "main.mjs": "import t from './bin/tool'; import u from './lib/u.js'; console.log(t, u)", "bin/tool": "#!/usr/bin/env node\nmodule.exports = 'cjs tool';", "lib/u.js": "#!/usr/bin/env node\nmodule.exports = 'cjs u';" }, args: ["main.mjs"], stdout: "cjs tool cjs u\n" },
 
   // ---- fs over 9P ----
   {
@@ -314,6 +547,108 @@ export const cases = [
   { name: "child-async", args: ["-e", "const c = require('child_process').spawn(process.execPath, ['-e', 'console.log(process.argv[1]); process.exit(2)', 'arg']); let s = ''; c.stdout.on('data', (d) => (s += d)); c.on('close', (code) => console.log(JSON.stringify(s), code))"], stdout: "\"arg\\n\" 2\n" },
   { name: "child-shares-fs", args: ["-e", "require('fs').writeFileSync('shared.txt', 'from parent'); console.log(require('child_process').execFileSync(process.execPath, ['-p', \"require('fs').readFileSync('shared.txt', 'utf8')\"], { encoding: 'utf8' }).trim())"], stdout: "from parent\n" },
 
+  // ---- child_process.fork / stdio 'ipc' (the channel's bytes over the child's port, framed by node's lib) ----
+  {
+    name: "fork-json",
+    files: {
+      "parent.js": "const c = require('child_process').fork('child.js'); c.on('message', (m) => { console.log('parent got', JSON.stringify(m), process.connected === undefined, c.connected); if (m.done) c.disconnect(); else c.send({ n: m.n + 1 }); }); c.on('disconnect', () => console.log('disconnect', c.connected)); c.on('exit', (code, sig) => console.log('exit', code, sig)); c.send({ n: 0, s: 'caf\u00e9 \u4f60\u597d' });",
+      "child.js": "process.on('message', (m) => process.send(m.n >= 2 ? { done: true, n: m.n, connected: process.connected } : { n: m.n, s: m.s }));",
+    },
+    args: ["parent.js"],
+    stdout: lines('parent got {"n":0,"s":"caf\u00e9 \u4f60\u597d"} true true', 'parent got {"n":1} true true', 'parent got {"done":true,"n":2,"connected":true} true true', "disconnect false", "exit 0 null"),
+  },
+  {
+    name: "fork-advanced",
+    files: {
+      "parent.js": [
+        "const util = require('util'), c = require('child_process').fork('child.js', { serialization: 'advanced' });",
+        "const cyc = { name: 'cyc' }; cyc.self = cyc;",
+        "const v = { map: new Map([[1, { a: [1n, -(2n ** 70n)] }]]), set: new Set(['x', 2]), date: new Date(0), buf: Buffer.from('hi'), u16: new Uint16Array([1, 65535]), re: /x+/gi, err: new RangeError('r', { cause: 'c' }), cyc, sparse: [1, , 3], nested: [[{ deep: true }]] };",
+        "c.on('message', (m) => { console.log(util.isDeepStrictEqual(m.v, v), m.v.cyc.self === m.v.cyc, Buffer.isBuffer(m.v.buf), m.v.u16 instanceof Uint16Array, m.v.err instanceof RangeError, m.v.err.message, m.v.err.cause, m.v.map.get(1).a[1], 1 in m.v.sparse, m.kinds); c.disconnect(); });",
+        "c.send({ v });",
+      ].join("\n"),
+      "child.js": "process.once('message', (m) => process.send({ v: m.v, kinds: [m.v.map.constructor.name, m.v.set.constructor.name, m.v.date.constructor.name, m.v.re.flags] }));",
+    },
+    args: ["parent.js"],
+    stdout: "true true true true true r c -1180591620717411303424n false [ 'Map', 'Set', 'Date', 'gi' ]\n",
+  },
+  {
+    name: "fork-large",
+    files: {
+      "parent.js": [
+        "const { fork } = require('child_process'), crypto = require('crypto'), h = (b) => crypto.createHash('sha1').update(b).digest('hex').slice(0, 12);",
+        "const s = 'x'.repeat(3 * 1024 * 1024) + '\u00e9', b = crypto.createHash('sha512').update('seed').digest(), big = Buffer.alloc(5 * 1024 * 1024).map((_, i) => b[i % 64] ^ (i & 255));",
+        "const json = fork('child.js'); json.send({ s }); json.on('message', (m) => { console.log('json', m.len, m.h === h(s)); json.disconnect();",
+        "  const adv = fork('child.js', { serialization: 'advanced' }); adv.send({ big }); adv.on('message', (m) => { console.log('advanced', m.len, m.h === h(big)); adv.disconnect(); }); });",
+      ].join("\n"),
+      "child.js": "const crypto = require('crypto'); process.on('message', (m) => { const x = m.s ?? m.big; process.send({ len: x.length, h: crypto.createHash('sha1').update(x).digest('hex').slice(0, 12) }); });",
+    },
+    args: ["parent.js"],
+    stdout: lines("json 3145729 true", "advanced 5242880 true"),
+  },
+  {
+    name: "fork-child-disconnect",
+    files: {
+      "parent.js": "const c = require('child_process').fork('child.js'), ev = []; c.on('message', (m) => ev.push('message ' + m)); c.on('disconnect', () => ev.push('disconnect')); c.on('exit', (code) => ev.push('exit ' + code)); c.on('close', () => console.log(ev.join(', ')));",
+      "child.js": "process.send('bye', () => { process.disconnect(); console.log('child connected', process.connected); setTimeout(() => console.log('child still runs'), 50); });",
+    },
+    args: ["parent.js"],
+    stdout: lines("child connected false", "child still runs", "message bye, disconnect, exit 0"),
+  },
+  {
+    name: "fork-child-exit",
+    files: {
+      "parent.js": "const c = require('child_process').fork('child.js'), ev = []; c.on('message', (m) => ev.push('message ' + m)); c.on('disconnect', () => ev.push('disconnect')); c.on('exit', (code) => ev.push('exit ' + code)); c.on('close', (code) => console.log(ev.sort().join(', '), 'close', code, c.connected));",
+      "child.js": "process.send('last'); process.exit(3);",
+    },
+    args: ["parent.js"],
+    stdout: "disconnect, exit 3, message last close 3 false\n",
+  },
+  {
+    name: "fork-parent-disconnect",
+    files: {
+      "parent.js": "const c = require('child_process').fork('child.js', [], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] }); c.once('message', () => c.disconnect()); c.on('exit', (code) => console.log('exit', code, c.connected));",
+      "child.js": "process.on('disconnect', () => { process.exitCode = process.connected ? 5 : 4; }); process.on('message', () => {}); process.send('ready');",
+    },
+    args: ["parent.js"],
+    stdout: "exit 4 false\n",
+  },
+  {
+    name: "fork-esm-pipe",
+    files: {
+      "parent.mjs": "import { fork } from 'node:child_process'; const c = fork('child.mjs', [], { stdio: 'pipe', serialization: 'advanced', env: { ...process.env, X: '1' } }); let out = ''; c.stdout.on('data', (d) => (out += d)); c.on('message', (m) => { console.log('got', m.echo, m.x); c.kill(); }); c.on('exit', (code, sig) => console.log('exit', code, sig, JSON.stringify(out))); c.send({ hello: 'w' });",
+      "child.mjs": "import 'node:vm'; import 'node:util'; import { setTimeout as wait } from 'node:timers/promises'; const send = process.send.bind(process); process.on('disconnect', () => process.exit(1)); console.log('child up'); process.on('message', async (m) => { await wait(20); send({ echo: m.hello, x: process.env.X }); });",
+    },
+    args: ["parent.mjs"],
+    stdout: lines("got w 1", 'exit null SIGTERM "child up\\n"'),
+  },
+  {
+    name: "fork-execargv",
+    files: {
+      "parent.js": "const c = require('child_process').fork('child.js', ['a'], { execArgv: ['--experimental-import-meta-resolve', '--require', './pre.cjs', '--conditions', 'node', '--conditions', 'development'] }); c.on('message', (m) => { console.log(JSON.stringify(m)); c.disconnect(); });",
+      "pre.cjs": "globalThis.pre = 'loaded';",
+      "child.js": "process.send({ pre: globalThis.pre, argv: process.argv.slice(2), execArgv: process.execArgv });",
+    },
+    args: ["parent.js"],
+    stdout: '{"pre":"loaded","argv":["a"],"execArgv":["--experimental-import-meta-resolve","--require","./pre.cjs","--conditions","node","--conditions","development"]}\n',
+  },
+  {
+    name: "spawn-ipc",
+    files: {
+      "parent.js": "const c = require('child_process').spawn(process.execPath, ['child.js', 'arg'], { stdio: ['inherit', 'inherit', 'inherit', 'ipc'] }); c.on('message', (m) => { console.log(JSON.stringify(m)); c.send('stop'); }); c.on('exit', (code) => console.log('exit', code));",
+      "child.js": "process.send({ argv: process.argv.slice(2), fd: process.env.NODE_CHANNEL_FD ?? 'deleted', mode: process.env.NODE_CHANNEL_SERIALIZATION_MODE ?? 'deleted' }); process.on('message', (m) => { if (m === 'stop') process.exit(0); });",
+    },
+    args: ["parent.js"],
+    stdout: lines('{"argv":["arg"],"fd":"deleted","mode":"deleted"}', "exit 0"),
+  },
+  {
+    name: "serdes",
+    args: ["-e", "const v8 = require('v8'), x = { a: [1, 2.5, 'two', null], m: new Map([['k', new Set([1n])]]), d: new Date(5), b: Buffer.from([1, 2]) }; const b = v8.serialize(x); console.log(b.toString('hex')); console.log(require('util').isDeepStrictEqual(v8.deserialize(b), x)); try { v8.serialize({ f() {} }) } catch (e) { console.log(e.message) }"],
+    stdout: lines("ff0f6f220161410449024e0000000000000440220374776f3024000422016d3b22016b275a1001000000000000002c013a022201644400000000000014402201625c0a0201027b04", "true", "f() {} could not be cloned."),
+  },
+  { name: "ipc-guest-child", hostOnly: true, args: ["-e", "require('child_process').spawn('sh', ['-c', 'true'], { stdio: ['inherit', 'inherit', 'inherit', 'ipc'] })"], fallback: { rerun: true }, stdout: "" },
+  { name: "ipc-send-handle", hostOnly: true, files: { "child.js": "process.on('message', () => {})" }, args: ["-e", "const c = require('child_process').fork('child.js'); const { Pipe, constants } = process.binding('pipe_wrap'); try { c.send('x', new Pipe(constants.SOCKET)) } catch (e) { console.log(e.code) } c.disconnect()"], stdout: "ERR_WEBPOD_HOST_UNSUPPORTED\n" },
+
   // ---- other modules on our bindings ----
   { name: "zlib-crypto", args: ["-e", "const z = require('zlib'), c = require('crypto'); const s = 'abc'.repeat(1000); console.log(z.gunzipSync(z.gzipSync(s)).toString() === s, c.createHash('sha256').update('abc').digest('hex'), c.randomBytes(8).length)"], stdout: "true ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad 8\n" },
 
@@ -339,6 +674,20 @@ export const cases = [
   { name: "kill-self-handled", args: ["-e", "process.on('SIGUSR2', (s) => { console.log('got', s); process.exit(0) }); process.kill(process.pid, 'SIGUSR2'); setTimeout(() => console.log('not delivered'), 1000)"], stdout: "got SIGUSR2\n" },
   { name: "kill-self-zero", args: ["-e", "console.log(process.kill(process.pid, 0))"], stdout: "true\n" },
   { name: "kill-child", args: ["-e", "const c = require('child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)'], { stdio: 'ignore' }); setTimeout(() => process.kill(c.pid, 'SIGTERM'), 200); c.on('exit', (code, sig) => console.log(code, sig))"], stdout: "null SIGTERM\n" },
+  // ---- the guest's libc (the image's musl): npm picks native optional dependencies the guest's node can load ----
+  { name: "report-libc", hostOnly: true, args: ["-p", "const r = process.report.getReport(); [r.header.glibcVersionRuntime, r.sharedObjects[0]].join(' ')"], stdout: " /lib/ld-musl-x86_64.so.1\n" },
+  // ---- the fallback tables (start's guest: the image's and the learned one): a listed node child runs in the guest ----
+  { name: "listed-child", hostOnly: true, shim: { guest: ["listed"] }, files: { "node_modules/listed/cli.js": "console.log('on the host')", "node_modules/other/cli.js": "console.log('on the host')" }, args: ["-e", "const { spawnSync } = require('child_process'); for (const p of ['listed', 'other']) { const r = spawnSync(process.execPath, ['node_modules/' + p + '/cli.js'], { encoding: 'utf8' }); console.log(p, r.status, r.stdout.trim(), /fallback table \\(listed\\)/.test(r.stderr)) }"], stdout: "listed 127  true\nother 0 on the host false\n" },
+  // docs/host-exec.md's example table: a scoped package name is a name, not a glob (the shim's rule, c3b5c33).
+  { name: "listed-scoped", hostOnly: true, shim: { guest: ["next", "@my-org/codegen", "**/scripts/legacy-*.js"] }, files: { "node_modules/@my-org/codegen/bin/cli.js": "console.log('on the host')", "scripts/legacy-build.js": "console.log('on the host')", "scripts/build.js": "console.log('on the host')" }, args: ["-e", "const { spawnSync } = require('child_process'); for (const p of ['node_modules/@my-org/codegen/bin/cli.js', 'scripts/legacy-build.js', 'scripts/build.js']) console.log(spawnSync(process.execPath, [p]).status)"], stdout: "127\n127\n0\n" },
+  // ---- unix sockets between host processes (src/unix-socket.js): the socket file, half-close, errors, a peer killed ----
+  { name: "unix-socket", args: ["-e", "const net = require('net'), fs = require('fs'); const srv = net.createServer((c) => { let s = ''; c.on('data', (d) => (s += d)).on('end', () => c.end('pong:' + s)); }); srv.listen('s.sock', () => { console.log('socket', fs.statSync('s.sock').isSocket(), srv.address()); const c = net.connect('s.sock', () => c.end('ping')); let got = ''; c.on('data', (d) => (got += d)).on('end', () => { console.log(got); srv.close(() => console.log('gone', !fs.existsSync('s.sock'))); }); })"], stdout: "socket true s.sock\npong:ping\ngone true\n" },
+  { name: "unix-socket-errors", files: { taken: "" }, args: ["-e", "const net = require('net'); net.createServer().on('error', (e) => { console.log('listen', e.code); net.connect('missing.sock').on('error', (e) => { console.log('connect missing', e.code); net.connect('taken').on('error', (e) => console.log('connect file', e.code)); }); }).listen('taken')"], stdout: "listen EADDRINUSE\nconnect missing ENOENT\nconnect file ECONNREFUSED\n" },
+  { name: "unix-socket-big", args: ["-e", "const net = require('net'), crypto = require('crypto'); const N = 10 << 20, buf = Buffer.alloc(N); for (let i = 0; i < N; i++) buf[i] = (i * 31) & 255; const want = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16); const srv = net.createServer((c) => { const h = crypto.createHash('sha256'); let n = 0; c.on('data', (d) => { n += d.length; h.update(d); }).on('end', () => c.end(n + ' ' + h.digest('hex').slice(0, 16))); }); srv.listen('big.sock', () => { const c = net.connect('big.sock', () => c.end(buf)); let got = ''; c.on('data', (d) => (got += d)).on('end', () => { console.log(got === N + ' ' + want ? 'ok' : got); srv.close(); }); })"], stdout: "ok\n" },
+  { name: "unix-socket-abstract", args: ["-e", "const net = require('net'), name = '\\0webpod-' + process.pid; const srv = net.createServer((c) => c.end('abstract')).listen(name, () => net.connect(name).on('data', (d) => { console.log(String(d)); srv.close(); }))"], stdout: "abstract\n" },
+  { name: "unix-socket-flow", args: ["-e", "const net = require('net'); const N = 10 << 20, CH = 64 << 10; let done = 0; const srv = net.createServer((c) => { c.pause(); setTimeout(() => { console.log('held back', done > 0 && done < N); let got = 0; c.on('data', (d) => (got += d.length)).on('end', () => { console.log('received', got); srv.close(); }); c.resume(); }, 500); }); srv.listen('flow.sock', () => { const c = net.connect('flow.sock', () => { const chunk = Buffer.alloc(CH, 7); for (let i = 0; i < N / CH; i++) c.write(chunk, () => { done += CH; if (done === N) { console.log('written', done); c.end(); } }); }); })"], stdout: "held back true\nwritten 10485760\nreceived 10485760\n" },
+  { name: "unix-socket-killed-unread", args: ["-e", "const net = require('net'), cp = require('child_process'); const child = cp.spawn(process.execPath, ['-e', \"require('net').createServer({ pauseOnConnect: true }, () => console.log('accepted')).listen('r.sock', () => console.log('up'))\"], { stdio: ['ignore', 'pipe', 'inherit'] }); let out = ''; child.stdout.on('data', (d) => { out += d; if (out === 'up\\n') net.connect('r.sock', function () { this.write('never read'); }).on('error', (e) => console.log('error', e.code)).on('close', () => console.log('closed')); else if (out === 'up\\naccepted\\n') setTimeout(() => child.kill('SIGKILL'), 200); })"], stdout: "error ECONNRESET\nclosed\n" },
+  { name: "unix-socket-processes", args: ["-e", "const net = require('net'), cp = require('child_process'); const child = cp.spawn(process.execPath, ['-e', \"require('net').createServer((c) => c.write('hi from ' + process.pid)).listen('k.sock', () => console.log('up'))\"], { stdio: ['ignore', 'pipe', 'inherit'] }); child.stdout.once('data', () => { const c = net.connect('k.sock'); c.once('data', (d) => { console.log(String(d) === 'hi from ' + child.pid); child.kill('SIGKILL'); }); c.on('end', () => console.log('end')).on('close', () => console.log('closed')); })"], stdout: "true\nend\nclosed\n" },
   // ---- the guest shim's processes (start's tty / size / stdinDemand, signal / resize / out-closed) ----
   { name: "shim-tty", hostOnly: true, shim: { tty: [true, true, true], size: { cols: 100, rows: 30 } }, args: ["-e", "console.log(process.stdout.isTTY, process.stdin.isTTY, require('tty').isatty(1), process.stdout.columns, process.stdout.rows); process.stdin.setRawMode(true); process.stdin.setRawMode(false)"], stdout: "true true true 100 30\n", events: [{ type: "tty", fd: 0, raw: true }, { type: "tty", fd: 0, raw: false }] },
   { name: "shim-no-tty", hostOnly: true, shim: { tty: [false, false, false] }, args: ["-e", "console.log(!!process.stdout.isTTY, !!process.stdin.isTTY, require('tty').isatty(0))"], stdout: "false false false\n", absent: ["tty"] },
@@ -353,4 +702,6 @@ export const cases = [
   { name: "fallback-rerun", hostOnly: true, files: { "x.node": "not an addon" }, args: ["-e", "require('fs').readFileSync('x.node'); require('./x.node')"], fallback: { rerun: true }, stdout: "" },
   { name: "fallback-after-output", hostOnly: true, files: { "x.node": "not an addon" }, args: ["-e", "console.log('hi'); require('./x.node')"], fallback: { rerun: false }, stdout: "hi\n" },
   { name: "fallback-after-write", hostOnly: true, files: { "x.node": "not an addon" }, args: ["-e", "require('fs').writeFileSync('f.txt', 'x'); require('./x.node')"], fallback: { rerun: false }, stdout: "" },
+  // ... or what the uncaught error was caused by: a napi-rs loader's "Cannot find native binding", its cause chain copies of each failed attempt (oxlint)
+  { name: "fallback-cause", hostOnly: true, files: { "x.node": "not an addon", "load.mjs": "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url); let binding, errors = []; try { binding = require('./x.node') } catch (e) { errors.push(e) } try { binding ??= require('./x.wasi.cjs') } catch (e) { errors.push(e) } if (!binding) { const e = new Error('Cannot find native binding'); e.cause = errors.reduce((prev, cur) => { const x = new Error(cur.message); x.cause = prev; return x }, null); throw e }" }, args: ["load.mjs"], fallback: { rerun: true }, stdout: "" },
 ];

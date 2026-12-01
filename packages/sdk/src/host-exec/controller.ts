@@ -4,7 +4,7 @@ import type { BackendProcess, BackendSpawnRequest, ExitStatus, PodBackend, Signa
 import { SIGNAL_NUMBERS } from "../types.js";
 import { PipeWriter, createPipe } from "./pipe.js";
 import { hostPreflight } from "./preflight.js";
-import { type ChildSpec, type HostIdentity, type HostSession, type ListenResult, PROTOCOL, type ProcessReport, SYNC_HEADER, type SyncResult, type WorkerToPage } from "./protocol.js";
+import { type ChildSpec, type HostIdentity, type HostSession, type ListenResult, PROTOCOL, type ProcessReport, SYNC_HEADER, type SyncResult, type UnixListenResult, type UnixToWorker, type WorkerToPage } from "./protocol.js";
 import { type RouteContext, routeTopLevel } from "./route.js";
 import { ShimBridge, treeRoots } from "./shim.js";
 
@@ -59,9 +59,16 @@ export interface HostGuestPorts {
 export interface HostExecOptions {
   /** Host node for `pod.spawn("node" | "npm" | "npx", ...)`. Default false. */
   node?: boolean;
-  /** The node Worker (@webpodjs/host-exec's dist/worker.js), a classic Worker. Required with `node`. */
+  /**
+   * The node Worker (@webpodjs/host-exec's dist/worker.js), a classic Worker. Required with `node`, except in an
+   * execution origin: there its own, `../host-exec/worker.js` from its exec-frame.html.
+   */
   workerUrl?: string;
-  /** Read-only tree mounted at "/" in host processes (npm and the like), or a URL to fetch it from. */
+  /**
+   * Read-only tree mounted at "/" in host processes (npm and the like), or a URL to fetch it from. Default: tree.bin
+   * next to `workerUrl`, when there is one (the vite plugin's host-exec/, webpodexec.top's). Without a tree node
+   * runs and npm does not.
+   */
   tree?: SharedArrayBuffer | ArrayBuffer | string;
   /**
    * Node's lib (the Worker's node-lib.json), fetched once and shared by every Worker instead of each
@@ -74,6 +81,11 @@ export interface HostExecOptions {
   pool?: number;
   /** Host processes alive at once; more wait for one to exit. Default 8, 4 on constrained devices. */
   maxProcesses?: number;
+  /**
+   * worker_threads threads of host processes alive at once (each a Worker of its own); a thread past it fails to start
+   * (its 'error' is ERR_WORKER_INIT_FAILED). Default twice maxProcesses.
+   */
+  maxThreads?: number;
   /** node's path in the image. Default /usr/local/bin/node. */
   execPath?: string;
   /** Commands the SDK runs as host node, with the script before the arguments. Default node, npm, npx. */
@@ -168,6 +180,12 @@ export interface HostWorker {
   abort?: () => void;
   pid?: number;
   ppid?: number;
+  /** Who its sessions are checked as. */
+  identity?: HostIdentity;
+  /** Its process's worker_threads threads it started, by threadId (Workers of their own). */
+  threads?: Map<number, HostWorker>;
+  /** Called once when it is retired (a thread: its slot of maxThreads). */
+  onRetire?: () => void;
   dead: boolean;
 }
 
@@ -183,7 +201,8 @@ export class HostExecController implements HostExecSide {
   readonly #sessions: HostSessions | null;
   readonly #o: HostExecOptions;
   readonly #listeners = new Set<(e: HostExecFallback) => void>();
-  readonly #pids = new SharedArrayBuffer(4);
+  /** The pid counter host Workers share; none where there is no SharedArrayBuffer (host mode is unavailable there). */
+  readonly #pids = typeof SharedArrayBuffer === "function" ? new SharedArrayBuffer(4) : null;
   readonly #table = new Map<number, Entry>();
   /** pids reaped or killed before their Worker was up. */
   readonly #gone = new Set<number>();
@@ -194,8 +213,15 @@ export class HostExecController implements HostExecSide {
   #status: HostExecStatus;
   #enabled: boolean;
   #live = 0;
+  #threads = 0;
   #clients = 0;
+  /** The fallback tables' patterns host processes route their node children by (the image's, the learned one). */
+  #guestTable: string[] = [];
   #listenReqs = 0;
+  /** Unix sockets of host processes: listeners by key, connections by id with the two processes' Workers. */
+  readonly #unixListeners = new Map<string, { rec: HostWorker; req: number }>();
+  readonly #unixConns = new Map<number, [HostWorker, HostWorker]>();
+  #unixIds = 0;
   #tree: Promise<SharedArrayBuffer | ArrayBuffer | undefined> | undefined;
   /** The guest's node shim (agents with host-exec), when host mode is on. */
   #shim: ShimBridge | null = null;
@@ -212,7 +238,7 @@ export class HostExecController implements HostExecSide {
     this.#status = status;
     this.#enabled = status.node === "on";
     this.#max = options.maxProcesses ?? (constrainedDevice() ? 4 : 8);
-    Atomics.store(new Int32Array(this.#pids), 0, 300);
+    if (this.#pids) Atomics.store(new Int32Array(this.#pids), 0, 300);
   }
 
   /** Checks what host processes need; `status.node` tells the outcome. Never throws for a missing capability. */
@@ -227,6 +253,7 @@ export class HostExecController implements HostExecSide {
     if (reason) return off("unavailable", reason);
     const c = new HostExecController(backend, options, { node: "on", runners: ["node"] });
     if (!backend.hostSessions.shares?.length) c.#log("info", "host-exec: the image declares no host shares (webpod-home, webpod-tmp): $HOME and /tmp are read-only to host processes");
+    await c._reloadTables();
     c.#fill();
     if (backend.hostMode) {
       c.#shim = new ShimBridge(c, backend.hostMode);
@@ -323,6 +350,31 @@ export class HostExecController implements HostExecSide {
 
   // --- internals shared with HostProcess ---
 
+  /**
+   * @internal Reads the fallback tables of the guest ({ "guest": [pattern] }: the image's /etc/webpod/host-exec.json and
+   * the learned $HOME/.cache/webpod/host-exec-fallback.json), which host processes apply to the node processes they
+   * start, as the shim does to the guest's (the project's table, in the workspace, they read themselves).
+   */
+  async _reloadTables(): Promise<void> {
+    const home = this.#o.env?.HOME ?? DEFAULT_ENV.HOME;
+    const files = ["/etc/webpod/host-exec.json", `${home}/.cache/webpod/host-exec-fallback.json`];
+    const all = new Set<string>();
+    for (const f of files) {
+      try {
+        const t = JSON.parse(await this.#backend.fs.readFile(f, "utf8")) as { guest?: unknown };
+        if (Array.isArray(t.guest)) for (const g of t.guest) if (typeof g === "string") all.add(g);
+      } catch {
+        // no table there
+      }
+    }
+    this.#guestTable = [...all];
+  }
+
+  /** @internal */
+  _guestTable(): string[] {
+    return this.#guestTable;
+  }
+
   /** @internal */
   _emit(e: HostExecFallback): void {
     this.#emit(e);
@@ -340,7 +392,7 @@ export class HostExecController implements HostExecSide {
 
   /** @internal The next pid (the Workers take theirs from the same counter). */
   _pid(): number {
-    return Atomics.add(new Int32Array(this.#pids), 0, 1);
+    return Atomics.add(new Int32Array(this.#pids!), 0, 1);
   }
 
   /** @internal Waits for a process slot (`maxProcesses`); `force` takes one anyway (spawnSync: the parent is blocked). */
@@ -403,7 +455,9 @@ export class HostExecController implements HostExecSide {
     const own = this._identity();
     const same = (i: HostIdentity) => i.uid === own.uid && i.gid === own.gid && (i.uid === 0 || (i.groups ?? []).every((g) => g === i.gid));
     if (identity && !same(identity)) return this.#boot(identity);
-    while (this.#warm.length > 0) {
+    // A few from the pool, then a new one whose failure is the caller's: when every boot fails (the FS Worker cannot
+    // open a session), taking the next pooled one and refilling would go on for ever and freeze the page.
+    for (let tries = 0; tries < 3 && this.#warm.length > 0; tries++) {
       const p = this.#warm.shift()!;
       this.#fill();
       try {
@@ -451,6 +505,10 @@ export class HostExecController implements HostExecSide {
     if (w.netId) this.#backend.hostNet?.close(w.netId);
     for (const l of w.listens?.values() ?? []) if (l.guest !== null) this.#backend.hostListen?.unlisten(l.guest);
     w.listens?.clear();
+    this.#unixGone(w);
+    for (const t of w.threads?.values() ?? []) this.#retire(t);
+    w.threads?.clear();
+    w.onRetire?.();
   }
 
   #fill(): void {
@@ -462,7 +520,7 @@ export class HostExecController implements HostExecSide {
     }
   }
 
-  async #boot(identity = this._identity()): Promise<HostWorker> {
+  async #boot(identity = this._identity(), thread?: { tid: number; name: string }): Promise<HostWorker> {
     const sessions = this.#sessions!;
     const client = `h${++this.#clients}`;
     const opened = [sessions.open(client, identity), ...(sessions.shares ?? []).map((s) => s.open(client, identity))];
@@ -482,7 +540,7 @@ export class HostExecController implements HostExecSide {
     }
     const url = this.#o.workerUrl!;
     const w = (this.#o.createWorker ?? ((u) => new Worker(u) as unknown as HostWorkerLike))(url);
-    const rec: HostWorker = { w, session, shares: shareSessions, ctl: new SharedArrayBuffer(SYNC_HEADER + (this.#o.syncBufferBytes ?? 16 << 20)), dead: false };
+    const rec: HostWorker = { w, session, shares: shareSessions, identity, ctl: new SharedArrayBuffer(SYNC_HEADER + (this.#o.syncBufferBytes ?? 16 << 20)), dead: false };
     // One of its 9P sessions failed in the FS Worker: the process ends (exit 70), the Worker is retired.
     for (const s of all)
       s.onerror = (message) => {
@@ -536,6 +594,7 @@ export class HostExecController implements HostExecSide {
         ...(sources ? { sources } : {}),
         ...(net ? { net } : {}),
         ...(this.#o.workerOptions ? { options: this.#o.workerOptions } : {}),
+        ...(thread ? { thread } : {}),
       },
       [...(net ? [net] : []), ...all.flatMap((s) => (s.events ? [s.events] : []))],
     );
@@ -551,7 +610,21 @@ export class HostExecController implements HostExecSide {
 
   #loadTree(): Promise<SharedArrayBuffer | ArrayBuffer | undefined> {
     const t = this.#o.tree;
-    if (typeof t !== "string") return Promise.resolve(t);
+    if (t !== undefined && typeof t !== "string") return Promise.resolve(t);
+    if (t === undefined) {
+      // The default: tree.bin next to the Worker, if there is one.
+      let url: string;
+      try {
+        url = new URL("tree.bin", new URL(this.#o.workerUrl!, globalThis.location?.href)).href;
+      } catch {
+        return Promise.resolve(undefined);
+      }
+      this.#tree ??= fetchShared(url, "tree").catch((e) => {
+        this.#log("warn", `host-exec: no npm tree (${(e as Error).message}): npm and npx need one on the host (hostExec.tree)`);
+        return undefined;
+      });
+      return this.#tree;
+    }
     this.#tree ??= fetchShared(t, "tree");
     return this.#tree;
   }
@@ -609,6 +682,24 @@ export class HostExecController implements HostExecSide {
         );
       case "unlisten":
         return this.#unlisten(rec, m.req);
+      case "unix-listen":
+        return writeCtl(rec.ctl, this.#unixListen(rec, m.key));
+      case "unix-unlisten":
+        for (const [key, l] of this.#unixListeners) if (l.rec === rec && l.req === m.req) this.#unixListeners.delete(key);
+        return;
+      case "unix-connect":
+        return this.#unixConnect(rec, m.id, m.key);
+      case "unix-close":
+        this.#unixConns.delete(m.cid);
+        return;
+      case "thread":
+        return void this.#thread(rec, m).catch((e) => this.#log("warn", `host-exec: thread ${m.tid} of ${rec.pid}: ${(e as Error).message}`));
+      case "thread-end": {
+        const t = rec.threads?.get(m.tid);
+        rec.threads?.delete(m.tid);
+        if (t) this.#retire(t);
+        return;
+      }
       default:
         rec.report?.(m);
     }
@@ -666,12 +757,84 @@ export class HostExecController implements HostExecSide {
     return { port, req };
   }
 
+  /**
+   * A process listens on a unix socket: connections to key go to it from now on (as a socket file bound again after
+   * the last one's was removed, the newest listener has the path).
+   */
+  #unixListen(rec: HostWorker, key: string): UnixListenResult {
+    if (rec.dead) return { error: -ENOTSUP };
+    const req = ++this.#unixIds;
+    this.#unixListeners.set(key, { rec, req });
+    return { req };
+  }
+
+  /** A connection between two host processes: a MessageChannel, one end to each of their Workers. */
+  #unixConnect(rec: HostWorker, id: number, key: string): void {
+    const l = this.#unixListeners.get(key);
+    const post = (to: HostWorker, m: UnixToWorker) => to.w.postMessage(m, "port" in m ? [m.port] : []);
+    if (!l || l.rec.dead) return post(rec, { type: "unix-connected", id, error: "ECONNREFUSED" });
+    const cid = ++this.#unixIds;
+    const { port1, port2 } = new MessageChannel();
+    this.#unixConns.set(cid, [rec, l.rec]);
+    post(l.rec, { type: "unix-accept", req: l.req, cid, port: port1 });
+    post(rec, { type: "unix-connected", id, cid, port: port2 });
+  }
+
+  /** A process's Worker is gone: its listeners with it, the other ends of its connections are told. */
+  #unixGone(w: HostWorker): void {
+    for (const [key, l] of this.#unixListeners) if (l.rec === w) this.#unixListeners.delete(key);
+    for (const [cid, ends] of this.#unixConns) {
+      if (!ends.includes(w)) continue;
+      this.#unixConns.delete(cid);
+      const other = ends[0] === w ? ends[1] : ends[0];
+      if (!other.dead) other.w.postMessage({ type: "unix-gone", cid } satisfies UnixToWorker);
+    }
+  }
+
   #unlisten(rec: HostWorker, req: number): void {
     const l = rec.listens?.get(req);
     if (!l) return;
     rec.listens!.delete(req);
     if (rec.netId) this.#backend.hostNet?.unlisten?.(rec.netId, l.port);
     if (l.guest !== null) this.#backend.hostListen?.unlisten(l.guest);
+  }
+
+  /**
+   * A worker_threads thread of `parent`'s process: a Worker booted as a thread, with the process's pid and its own
+   * sessions; it ends with the process (#retire). Threads do not count against maxProcesses.
+   */
+  async #thread(parent: HostWorker, m: Extract<WorkerToPage, { type: "thread" }>): Promise<void> {
+    // As node reports a thread that could not start: 'error' (ERR_WORKER_INIT_FAILED), then 'exit' 1.
+    const refuse = (reason: string) => m.port.postMessage({ type: "exit", code: 1, error: "ERR_WORKER_INIT_FAILED", reason });
+    const max = this.#o.maxThreads ?? 2 * this.#max;
+    if (this.#threads >= max) return refuse(`host mode runs at most ${max} worker threads at once (hostExec.maxThreads)`);
+    this.#threads++;
+    let w: HostWorker;
+    try {
+      w = await this.#boot(parent.identity, { tid: m.tid, name: m.name });
+    } catch (e) {
+      this.#threads--;
+      refuse(`the thread's Worker did not start: ${(e as Error).message}`);
+      throw e;
+    }
+    w.onRetire = () => this.#threads--;
+    if (parent.dead) return this.#retire(w);
+    (parent.threads ??= new Map()).set(m.tid, w);
+    w.pid = parent.pid;
+    w.ppid = parent.ppid;
+    w.report = (r) => {
+      if (r.type === "error") {
+        this.#log("warn", `host-exec: thread ${m.tid} of ${parent.pid} failed: ${r.message}`);
+        parent.threads?.delete(m.tid);
+        this.#retire(w);
+      }
+    };
+    const o = this.#o;
+    const thread = { envPort: m.envPort, envBoxes: m.envBoxes, initial: m.initial ?? [], threadIds: m.threadIds, bcPrefix: m.bcPrefix, ...(m.shareEnv ? { shareEnv: m.shareEnv } : {}) };
+    w.w.postMessage(
+      { type: "start", argv: [this.#execPath, ...m.execArgv], env: m.env ?? {}, cwd: m.cwd, pid: parent.pid ?? 0, ppid: parent.ppid ?? 1, uid: parent.identity?.uid ?? o.uid ?? 0, gid: parent.identity?.gid ?? o.gid ?? 0, stdin: null, port: m.port, thread },
+      [m.port, m.envPort, ...(m.initialTransfer ?? [])],
+    );
   }
 
   /** A child of a host process; `port` is its owner's end. Resolves once it is started. */
@@ -691,6 +854,9 @@ export class HostExecController implements HostExecSide {
     const end = () => {
       if (done) return;
       done = true;
+      // Its children end with it: an orphan has nobody to reap it or take its output (its owner was this Worker), and
+      // one waiting for its stdin (esbuild's service) would hold its slot for good.
+      this._killChildren(spec.pid, "SIGKILL");
       this._unregister(spec.pid);
       this.#retire(w);
       this._release();
@@ -719,6 +885,8 @@ export class HostExecController implements HostExecSide {
         gid: this.#o.gid ?? 0,
         stdin: spec.stdin ?? null,
         port,
+        guest: this.#guestTable,
+        ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}),
       },
       [port],
     );
@@ -862,8 +1030,8 @@ async function fetchShared(url: string, what: string): Promise<SharedArrayBuffer
   return sab;
 }
 
-/** A listen's answer, for the Worker blocked on ctl. */
-function writeCtl(ctl: SharedArrayBuffer, res: ListenResult): void {
+/** A listen's (or unix-listen's) answer, for the Worker blocked on ctl. */
+function writeCtl(ctl: SharedArrayBuffer, res: ListenResult | UnixListenResult): void {
   const json = te.encode(JSON.stringify(res));
   new DataView(ctl).setUint32(SYNC_HEADER, json.length, true);
   new Uint8Array(ctl, SYNC_HEADER + 4).set(json);
@@ -961,7 +1129,7 @@ class HostProcess implements BackendProcess {
       w.report = (m) => this.#onReport(m);
       this.#state = "running";
       const o = c._options();
-      w.w.postMessage({ type: "start", argv: this.#argv, env, cwd, pid: this.#pidValue, ppid: 1, uid: o.uid ?? 0, gid: o.gid ?? 0, stdin: this.#pipe });
+      w.w.postMessage({ type: "start", argv: this.#argv, env, cwd, pid: this.#pidValue, ppid: 1, uid: o.uid ?? 0, gid: o.gid ?? 0, stdin: this.#pipe, guest: c._guestTable() });
     } catch (e) {
       // Nothing ran on the host: the guest runs it from the start.
       if (this.#state === "starting") this.#toGuest(`host start failed: ${(e as Error).message}`);

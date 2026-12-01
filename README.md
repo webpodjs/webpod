@@ -4,7 +4,8 @@ Linux containers in the browser, written in Rust. An open-source, high-compatibi
 container2wasm and WebContainers.
 
 Start with [docs/quickstart.md](docs/quickstart.md) (a pod in a Vite app) and
-[docs/deploy.md](docs/deploy.md). See [] for the
+[docs/deploy.md](docs/deploy.md); [docs/host-exec.md](docs/host-exec.md) runs node and npm on the
+browser's own engine (experimental). See [] for the
 background and architecture, and [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow.
 
 ## Layout

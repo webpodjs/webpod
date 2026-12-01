@@ -119,6 +119,34 @@ const log = (level, text) => post({ type: "log", level, text });
 let constrainedHint;
 
 /**
+ * The workspace's periodic sync. One at a time: a sync that takes longer than the period (a full
+ * origin, a slow disk) must not queue more of them ahead of the guest's requests. A failure
+ * is logged when it changes, else once a minute.
+ */
+let syncing = false;
+let syncFailure = { text: "", at: 0 };
+function syncWorkspace() {
+  if (!workspace || syncing) return;
+  syncing = true;
+  workspace.sync().then(
+    () => {
+      if (syncFailure.text) log("info", "workspace sync: ok again");
+      syncFailure = { text: "", at: 0 };
+    },
+    (e) => {
+      const text = `workspace sync: ${e?.message ?? e}`;
+      const now = performance.now();
+      if (text !== syncFailure.text || now - syncFailure.at > 60000) {
+        const s = workspace?.contentStats?.();
+        const f = s?.failures;
+        log("warn", s ? `${text} (creating ${s.creating}, buffered ${s.buffered}${s.full ? ", out of space" : ""}; failed opens ${f.open} ${f.openLast}, writes ${f.write} ${f.writeLast})` : text);
+        syncFailure = { text, at: now };
+      }
+    },
+  ).finally(() => (syncing = false));
+}
+
+/**
  * New files' bytes held in memory while their OPFS objects are created (64 MiB by default): less
  * on phones, tablets and devices with at most 4 GB (the SDK's constrainedDevice), where it adds to
  * the inline budget in a tight WebContent memory. In WebKit, fewer objects are created in parallel:
@@ -346,7 +374,7 @@ async function onInit(m) {
     devices.push({ class: "9p", id: "webpod-ws", msize, localPaths });
     // Also gives up replays without progress, waking what waits for them.
     setInterval(flushEvents, 30);
-    setInterval(() => workspace?.sync().catch((e) => log("warn", `workspace sync: ${e?.message ?? e}`)), 1000);
+    setInterval(syncWorkspace, 1000);
     tWorkspace = performance.now();
   }
   // After the workspace's, in init.shares' order: the device layout of the image's boot snapshot.
@@ -498,6 +526,35 @@ async function prefetch(url) {
   }
 }
 
+/** An Rlerror reply, and one with ENOENT. */
+const isError = (reply) => reply instanceof Uint8Array && reply[4] === 7;
+const isEnoent = (reply) => isError(reply) && reply.length >= 11 && new DataView(reply.buffer, reply.byteOffset).getUint32(7, true) === 2;
+
+/**
+ * A host batch's by-name request answered ENOENT because the guest had just begun to replay its path (its rename to
+ * <path>.~wp was queued ahead of the request, or answered and not yet seen): once that replay is done, it goes again,
+ * and so do the batch's requests after it that failed (on it, maybe); a failed request changed nothing, and a batch's
+ * requests are concurrent anyway. Only an ENOENT costs anything here.
+ */
+async function retryReplayed(view, batch, replies) {
+  const first = replies.findIndex((r, i) => isEnoent(r) && BY_NAME.has(batch[i][4]));
+  if (first < 0) return;
+  flushEvents();
+  if (!replays.busy) return;
+  let retried = false;
+  for (let i = first; i < batch.length; i++) {
+    if (!isError(replies[i])) continue;
+    if (isEnoent(replies[i]) && BY_NAME.has(batch[i][4])) {
+      const gate = clearOf((await view.p9Paths(batch[i])).paths, true);
+      if (gate) {
+        await gate;
+        retried = true;
+      }
+    }
+    if (retried) replies[i] = await view.p9Fast(batch[i]);
+  }
+}
+
 /** A host process's 9P session (see the top of this file): of the workspace, or of share `sh`. */
 async function attachHost(m, sh) {
   const client = String(m.client);
@@ -551,6 +608,7 @@ async function attachHost(m, sh) {
         replies.push(await view.p9Fast(msg));
       }
     }
+    await retryReplayed(view, batch, replies);
     flushEvents();
     return replies;
   }, { signal: abort.signal, spinUs }));

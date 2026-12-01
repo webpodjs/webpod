@@ -21,6 +21,13 @@ every commit.
 
 ### Changed
 
+- **Previews default to the SDK's own preview origins**: `pod.net.expose` (and
+  `<PodPreview>`, the vite plugin's `preview`) without `relay` show each preview on an origin of its own,
+  `https://{id}.webpodsandbox.top/v<version>/preview-relay.html` (`Pod.defaultPreviewRelay`, `DEFAULT_PREVIEW_RELAY`),
+  where the guest's pages reach neither the app nor other previews. Before, they ran on the app's
+  origin, as the app. `relay: false` (or `Pod.defaultPreviewRelay = false`, the plugin's `previewOrigin:
+  false`) keeps previews on the app's origin; unreleased builds (`VERSION` 0.0.0) default to it.
+
 - **The engine needs no `'unsafe-eval'` in the CSP**: the engine Worker ran the
   emscripten file packager output (`webpod-guest-load.js`) with `new Function`, so sites and apps
   had to allow `'unsafe-eval'` for `/engine/`. The engine dist now also has it as an ES module,
@@ -28,6 +35,37 @@ every commit.
   imports; `'wasm-unsafe-eval'` is enough. The new `engine-worker.js` needs that key: an engine
   dist built before is refused with an error naming the fix, `engines/qemu-wasm/guest-load-module.sh
   <dist>` (`build.sh` runs it; no engine rebuild).
+
+## v0.1.4 (2026-12-01)
+
+A fix release for the FS Worker. A pod that writes many small files into a full origin (npm in a
+pod that runs in WebKit's cross-site frame, whose quota is a tenth of the top origin's) no longer
+leaves the guest's writes hanging and its processes unkillable: they fail with `ENOSPC` at once, and
+`/workspace` goes on working. The FS Worker also logs where its start goes. The engine is v0.1.3's,
+file for file (wasm `8e4cad01…`, the same kernel and initramfs) but its manifest's build commit, and
+the images are rebuilt for it; as every release, memory snapshots are bound to the engine build, so
+v0.1.3's do not resume.
+
+### Fixed
+
+- **A full origin no longer stalls the workspace**: writing many small files into a
+  full origin (npm in a pod in WebKit's cross-origin frame, 100 MB in Playwright) left the guest's
+  writes waiting for good, its processes unkillable. WebKit refuses a new sync access handle there
+  with `InvalidStateError`, which the FS Worker retried for 7.6 s per file; its periodic syncs,
+  each that long, queued up ahead of every request; and the bytes of files whose object could not
+  be made were held without end. Now an OPFS failure in a full origin (by
+  `navigator.storage.estimate()`) is `ENOSPC` at once, a create or write that finds no room gets
+  it, syncs no longer pile up, and the workspace goes on working; a file that could not leave the
+  inline store keeps its contents.
+
+### Added
+
+- **The FS Worker logs where its start goes**: one `info` line per init with the
+  whole time, when its wasm was ready, the volumes by step (image manifest, OPFS probe, chunk cache,
+  pod lock, data disk), the workspace, the snapshot store, and the `createSyncAccessHandle` calls Safari
+  refused and were retried, with the time waited. It showed why 0.1.3's FS Worker started
+  200–400 ms later than 0.1.2's on iOS: not the code, WebKit's one-time cost per page load for the
+  OPFS files of the origin, 0.3–0.4 ms each.
 
 ## v0.1.3 (2026-12-01)
 

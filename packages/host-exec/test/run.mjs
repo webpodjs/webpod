@@ -44,6 +44,9 @@ function check(c, r) {
 
 function report(label, list, results) {
   let failed = 0;
+  // notIn: browsers a case cannot pass in (what the browser does not do), said and skipped.
+  for (const c of list.filter((x) => x.notIn?.includes(label))) console.log("skip " + label + " " + c.name + " (" + c.why + ")");
+  list = list.filter((x) => !x.notIn?.includes(label));
   for (const c of list) {
     const r = results.find((x) => x.name === c.name);
     const errs = r ? check(c, r) : ["no result"];
@@ -153,8 +156,10 @@ if (netMode) {
   proxy = createResolverProxy({ "hx.test": "127.0.0.1" });
   await new Promise((r) => proxy.listen(0, "127.0.0.1", r));
 }
-const url = "http://localhost:" + server.address().port + (npmMode ? "/test/npm.html?runs=" + (process.env.RUNS ?? 2) + "&args=" + encodeURIComponent(JSON.stringify(installArgs)) + (buildMode ? "&build=" + encodeURIComponent(JSON.stringify(BUILD)) + (process.env.BUILD_TIMEOUT ? "&buildTimeout=" + process.env.BUILD_TIMEOUT : "") : "") : "/test/page.html" + (netMode ? "?net=" + encodeURIComponent(origin) + (internet ? "" : "&internet=0") : ""));
-const expected = netMode ? netCases(origin).filter((c) => internet || !c.internet) : cases;
+const url = "http://localhost:" + server.address().port + (npmMode ? "/test/npm.html?runs=" + (process.env.RUNS ?? 2) + "&args=" + encodeURIComponent(JSON.stringify(installArgs)) + (buildMode ? "&build=" + encodeURIComponent(JSON.stringify(BUILD)) + (process.env.BUILD_TIMEOUT ? "&buildTimeout=" + process.env.BUILD_TIMEOUT : "") : "") : "/test/page.html" + (netMode ? "?net=" + encodeURIComponent(origin) + (internet ? "" : "&internet=0") : "") + (process.env.ONLY ? (netMode ? "&" : "?") + "only=" + process.env.ONLY : ""));
+// ONLY=a,b: those cases.
+const only = process.env.ONLY?.split(",");
+const expected = (netMode ? netCases(origin).filter((c) => internet || !c.internet) : cases).filter((c) => !only || only.includes(c.name));
 const launchOptions = (name) => !netMode ? {}
   : name === "chromium" ? { args: ["--host-resolver-rules=MAP hx.test 127.0.0.1"] }
   : name === "firefox" ? { firefoxUserPrefs: { "network.dns.localDomains": "hx.test" } }

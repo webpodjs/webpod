@@ -276,7 +276,7 @@
     }
     log(`[net check] pod.fetch -> ${JSON.stringify(n.fetch)}`);
     try {
-      const url = await within(pod.net.expose(8000, { serviceWorker: q.get("sw") ?? "/sdk/preview-serviceworker.js" }), 30000, "expose");
+      const url = await within(pod.net.expose(8000, { serviceWorker: q.get("sw") ?? "/sdk/preview-serviceworker.js", relay: false }), 30000, "expose");
       const frame = document.getElementById("preview");
       await new Promise((resolve, reject) => {
         frame.onload = resolve;

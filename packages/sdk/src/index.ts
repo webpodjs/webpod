@@ -3,6 +3,7 @@ export { DEFAULT_EXECUTION_ORIGIN, Pod } from "./pod.js";
 export type { PodNet } from "./pod.js";
 export type { PodSocket } from "./net/client.js";
 export type { ExposeOptions } from "./net/preview.js";
+export { DEFAULT_PREVIEW_RELAY } from "./net/preview.js";
 export type { NetworkOptions, NetworkRoute, NetworkVia } from "./net/options.js";
 export type { InboundCommand, InboundReply } from "./net/protocol.js";
 export { WebPodError } from "./errors.js";

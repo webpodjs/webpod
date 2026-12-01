@@ -21,8 +21,20 @@ off by default; nothing else in the repository uses this package unless `hostExe
 
 Sockets go to the pod's net Worker (`src/net-client.js`, packages/net-worker/README.md "Host sockets"), servers
 too: the page's connections to a listening process (pod.fetch, previews, their WebSockets) and the guest's to
-`localhost:<port>` (through the agent) reach it (step 5, "Worker protocol" below). `fs.watch` takes the FS Worker's event stream of each mount (below); `fs.watchFile` polls stat over 9P. ES modules load from blob: URLs; the Service Worker loader of design §6 replaces
+`localhost:<port>` (through the agent) reach it (step 5, "Worker protocol" below). Unix sockets connect host
+processes with each other (`src/unix-socket.js`), not with the guest's. `fs.watch` takes the FS Worker's event stream of each mount (below); `fs.watchFile` polls stat over 9P. ES modules load from blob: URLs; the Service Worker loader of design §6 replaces
 `host.importModule` / `host.moduleUrl` in `src/worker.js` later. Module graphs with cycles are unsupported until then.
+
+`require()` of an ES module (Node 22.12+'s require(esm), `process.features.require_module`) cannot use the realm's module
+engine, which evaluates only asynchronously: `src/impl-esm.js` loads such a graph itself, synchronously (node's
+`importSyncForRequire`, reached through `loadESMFromCJS`). Each module is compiled to a generator whose first step
+instantiates it and whose second evaluates it; its import bindings are getters of the scope it runs in, so they are
+live. Node's rules hold: a `"module.exports"` export is what require() returns, a default export gets the
+`__esModule` facade, a graph with top-level await is `ERR_REQUIRE_ASYNC_MODULE` before anything in it runs (a later
+`import()` loads it as usual), and a cycle through require() is `ERR_REQUIRE_CYCLE_MODULE`; the `module-sync` export
+condition and `--no-experimental-require-module` are node's lib's own. Both ways share instances: a module require()
+loaded is imported as a facade over its namespace (`import()` returns the namespace itself), and every module the
+realm loads is behind a small wrapper that records its namespace once evaluated, for a later require().
 
 ## Build
 
@@ -61,6 +73,7 @@ and compare the binding functions it lists with ours.
 npx playwright install chromium webkit
 npm run test:browser -w @webpodjs/host-exec # BROWSERS=chromium,webkit,firefox to choose
 node packages/host-exec/test/run.mjs --native # the same cases on the local node: checks the expectations
+node packages/host-exec/test/serdes-native.mjs # src/impl-serdes.js against the local node's V8: same bytes, reads both ways
 node packages/host-exec/test/run.mjs --serve 8124 # then open http://localhost:8124/test/page.html?only=eval,cjs
 sh packages/net-worker/build.sh # for the next two
 node packages/host-exec/test/run.mjs --net # host sockets through a net Worker (--no-internet: no registry cases)
@@ -78,10 +91,11 @@ modes, nlink, sha1; the lockfile). `PW_IGNORE_HTTPS_ERRORS=1` behind a TLS-inspe
 The 9P server of these tests is in memory: their timings are not those of the FS Worker on OPFS.
 
 `test/cases.js`: `node -e` / `-p`, stdin, scripts, exit codes (exit, exitCode, uncaught exceptions and
-rejections, handlers), CommonJS, ES modules (TLA, `import()` from CommonJS, `"type": "module"`, exports maps),
+rejections, handlers), CommonJS, ES modules (TLA, `import()` from CommonJS, `"type": "module"`, exports maps, extensionless files), require(esm),
 fs over 9P (sync, callbacks, promises, streams, symlinks, binary data, opendir), fs.watch (files, directories,
 recursive, another process's changes, fs.promises.watch) and fs.watchFile, process, timers and their order, child
-processes (spawnSync with input, spawn, a child seeing the parent's writes), zlib and crypto. CI runs them in
+processes (spawnSync with input, spawn, a child seeing the parent's writes, fork and stdio 'ipc' with json and
+'advanced' serialization, large messages, disconnect from either side, the child's exit), v8.serialize, zlib and crypto. CI runs them in
 Chromium and WebKit (`.github/workflows/e2e.yml`, job `host-exec`).
 
 The 9P server of the tests is `test/p9-mem.js` (in memory, the FS Worker's ring layout, generation word and event
@@ -121,7 +135,8 @@ Controller -> Worker:
   node's path; `stdin` a pipe (`src/pipe.js`) or null (EOF). With `port` (a child process) stdio and the exit go to the
   port, otherwise to the controller. The guest shim's processes (the SDK's HostSpawn bridge) also pass `tty`, which of
   fds 0-2 are terminals (`[bool, bool, bool]`: node makes those `tty.ReadStream` / `tty.WriteStream`, `src/impl-tty.js`),
-  `size` (`{ cols, rows }`, the terminal's) and `stdinDemand: true` (below).
+  `size` (`{ cols, rows }`, the terminal's) and `stdinDemand: true` (below). `ipc` (a child forked with a channel): the fd
+  of node's IPC channel (`NODE_CHANNEL_FD`, which node's bootstrap opens), carried on `port` (below).
 - After `start`: `{ type: "signal", signal }` (a number) runs the process's handlers of that signal (`process.on`);
   `{ type: "resize", cols, rows }` changes the terminal's size and delivers SIGWINCH (`'resize'` on a TTY stdout);
   `{ type: "out-closed", fd }` (1 or 2): that stream has no reader any more, later writes fail with EPIPE.
@@ -133,9 +148,10 @@ Worker -> its owner (the port, or the controller):
 - `{ type: "out", fd: 1 | 2, data: Uint8Array }` (transferred), then `{ type: "exit", code, signal: null }`
   after every `out`.
 - `{ type: "fallback", reason, rerun }` instead of the exit: an uncaught
-  `ERR_WEBPOD_HOST_UNSUPPORTED` (what host mode cannot do: an addon without a substitute,...). `rerun` is true when
-  the process had no side effect yet (no output, no file system change, no child, no socket): it may run again from
-  the start on regular node. Otherwise the owner ends it (the SDK: exit code 70).
+  `ERR_WEBPOD_HOST_UNSUPPORTED` (what host mode cannot do: an addon without a substitute,...), or an uncaught error whose
+  `cause` chain has one (napi-rs loaders rethrow "Cannot find native binding" over copies of their attempts' errors).
+  `rerun` is true when the process had no side effect yet (no output, no file system change, no child, no socket): it
+  may run again from the start on regular node. Otherwise the owner ends it (the SDK: exit code 70).
 - `{ type: "signals", signals: [number] }`: the signals the process has handlers for, whenever that changes.
 - `{ type: "tty", fd, raw }`: `setRawMode` of a terminal fd (the owner sets the terminal).
 - `{ type: "stdin-want", bytes }` (with `stdinDemand`): a read of fd 0 found the pipe empty and waits for up to
@@ -143,8 +159,13 @@ Worker -> its owner (the port, or the controller):
 
 Worker -> controller (child processes, design §8):
 
-- `{ type: "spawn", pid, ppid, runner: "node" | "guest", argv, file, env, cwd, stdio, stdin, port }`: start it;
-  `port` (transferred) is the parent's, and the child's `out` / `exit` go there. A node child gets `stdin`
+- `{ type: "spawn", pid, ppid, runner: "node" | "guest", argv, file, env, cwd, stdio, stdin, port, ipc? }`: start it;
+  `port` (transferred) is the parent's, and the child's `out` / `exit` go there. `ipc`: the child has an IPC channel
+  at that fd (fork, stdio `'ipc'`), the controller passes it on in `start`. Its bytes go both ways on `port` as
+  `{ type: "ipc", data }` (transferred), and `{ type: "ipc-end" }` when a side closes the channel; node's lib frames
+  them (lines of JSON, or `'advanced'`: a length and V8 serializer bytes, `serdes` in `src/impl-serdes.js`). The
+  child's exit ends the parent's side of the channel, after the data the child sent before. A child with a channel
+  that would run in the guest is HostUnsupported for the parent (the fallback below), and so is sending a handle. A node child gets `stdin`
   (its pipe, which the parent writes); for a guest child the parent sends `{ type: "stdin", data }`,
   `{ type: "stdin-end" }` and `{ type: "kill", signal }` on the port.
 - `{ type: "spawnSync",...the same without port, stdin, input, timeout, maxBuffer, killSignal }`: the parent
@@ -163,8 +184,72 @@ Worker -> controller (servers, design §7.2):
   listen"); connections then arrive on `net` as `{ type: "accept", id, port }` (packages/net-worker/README.md).
 - `{ type: "unlisten", req }`: the server closed.
 
+Worker <-> controller (unix sockets between the pod's host processes, `src/unix-socket.js`):
+
+- `{ type: "unix-listen", key }`: the process listens on a unix socket (pipe_wrap's listen), blocking on `ctl` as for
+  `listen` until the controller writes `{ req }` or `{ error }`. `key` is the socket file's real path (bind made the
+  file with Tmknod, `S_IFSOCK`; an existing path is EADDRINUSE) or an abstract name starting with `"\0"` (no file).
+  The newest listener of a key takes its connections. `{ type: "unix-unlisten", req }`: the server closed (its file
+  is removed then, as libuv does).
+- `{ type: "unix-connect", id, key }` (after a stat: no file is ENOENT, a file that is no socket ECONNREFUSED), answered
+  on the Worker's own channel by `{ type: "unix-connected", id, cid, port }` or `{ type: "unix-connected", id, error:
+  "ECONNREFUSED" }` (no host process listens: a socket made in the guest cannot be reached). The listener gets
+  `{ type: "unix-accept", req, cid, port }`: the two ports are one MessageChannel, the connection's bytes go from one
+  Worker to the other: `{ type: "data", data }`, acknowledged with `{ type: "ack", bytes }` once the reader's handle
+  took them (a paused reader takes none: at most 256 KiB are unacknowledged, later writes wait, in `writeQueueSize`,
+  and complete asynchronously; `{ type: "held", on }` says when a writer has bytes waiting), `{ type: "end" }` (FIN;
+  the other way stays open) and `{ type: "reset" }` (close(2) with unread data). A process closes its connections as
+  it exits; `{ type: "unix-close", cid }` tells the controller it closed one.
+- `{ type: "unix-gone", cid }`: the process at the other end is gone (killed: nothing came from it). As the kernel
+  closes its socket: ECONNRESET when it had not taken what was sent to it or had bytes waiting to send, else EOF after
+  what it sent.
+
+A process blocked in a synchronous call (execSync, spawnSync) takes no connection meanwhile: a child that connects to
+its parent's socket waits for the parent, as with node.
+
+Worker -> controller (worker_threads, `src/impl-worker.js`):
+
+- `{ type: "thread", tid, name, env, execArgv, cwd, envPort, port, threadIds, bcPrefix, shareEnv? }` (`envPort` and
+  `port` transferred): start thread `tid` of this process. The controller boots another Worker with boot's
+  `thread: { tid, name }` (node's switches for a thread that does not own the process state, and
+  `internal/main/worker_thread`) and its own 9P sessions and host socket, then starts it with the process's pid and
+  ppid, `argv` `[execPath,...execArgv]`, `env` (null: SHARE_ENV, the `shareEnv` store), `cwd`, `port` and start's
+  `thread: { envPort, threadIds, bcPrefix, shareEnv? }`. Node's own JS then talks over `envPort` (LOAD_SCRIPT, the
+  public port, stdio, errors); the thread's direct writes to fds 1 and 2 (`{ type: "out" }`) and its end
+  (`{ type: "exit", code }`) go to `port`, the parent's.
+- `{ type: "thread-end", tid }`: the thread ended (its exit, `terminate()`): retire its Worker. The process's own
+  end ends its threads.
+
 Reserved for later steps: `fallback` (`{ type: "fallback", reason, rerun }`, design §11.3), `net-connect`,
 `wasm-module`.
+
+## Threads
+
+`worker_threads` (`src/impl-worker.js`): each thread is a host Worker of its own (above), cold started (about 170 ms;
+the pre-warmed Workers are main threads). `isMainThread`, `threadId` (one counter per process), `workerData`,
+`parentPort`, `eval`, ES module workers, `terminate()` (exit code 1), `process.exit()` in a thread, uncaught errors
+(node's `error_serdes`, on `internalBinding('serdes')`), stdio (node's worker stdio), `SHARE_ENV` (one environment in
+a SharedArrayBuffer store), and the thread's fs, sockets and child processes as the main thread's.
+`internalBinding('messaging')`: a port whose peer is in another thread wraps a MessagePort of the realm and two
+mailboxes (SharedArrayBuffers, one each way, growing up to 16 MiB). What `v8.serialize` can write (no transfer list,
+no ports, no SharedArrayBuffer) goes into the peer's mailbox with a doorbell on the realm port, the rest as the
+realm's structured clone (SharedArrayBuffers shared, `Atomics.wait` / `notify` across threads; transferred
+ArrayBuffers move; ports go along); sequence numbers keep both in order. So `receiveMessageOnPort` returns what is in
+the mailbox even while the realm can deliver nothing: a thread blocked in `Atomics.wait` that then reads the answer
+synchronously (esbuild-wasm's `transformSync`, node's `module.register()` hooks thread, piscina / tinypool with
+`useAtomics`). What the parent sends on a new thread's environment port before its start (node's `LOAD_SCRIPT`, with
+the thread's public port) goes with the start, so a thread starts even when its parent blocks right away. A
+thread's exit waits (2 s at most) for the realm messages it sent before it on other ports. `BroadcastChannel` is the
+realm's, under a prefix per process (no other pod or tab shares it).
+
+- What goes on the realm port (a transfer list, a SharedArrayBuffer, a message over 16 MiB) is not there for
+  `receiveMessageOnPort` while the thread is blocked; the mailbox's later messages wait for it (order).
+- Firefox (not a first-phase browser) does not deliver a SharedArrayBuffer over a MessagePort between Workers
+  (`messageerror`): only `workerData` and the start's messages carry one there.
+- `resourceLimits` are ignored (`getResourceLimits()` is zeros), `worker.getHeapSnapshot()` is unsupported, and
+  `loopIdleTime` / `performance.eventLoopUtilization` of a thread are 0.
+- Threads do not count against the controller's `maxProcesses`; `hostExec.maxThreads` (default twice that) bounds
+  them: a thread past it fails to start (`'error'` ERR_WORKER_INIT_FAILED, then `'exit'` 1).
 
 ## Known differences from node
 
@@ -172,7 +257,22 @@ Reserved for later steps: `fallback` (`{ type: "fallback", reason, rerun }`, des
 `webpod-tmp`, packages/fs-worker/README.md "Host shares"): the SDK mounts them in the guest and in every host
 process, so both sides see the same files there (npm's cache in `~/.npm`, yarn's in `/tmp`). Otherwise they are
 the read-only tree's, and tools that write there need another directory (`npm_config_cache`). Unix sockets
-(`net.createServer().listen(path)`) are not supported in host processes (ENOTSUP) wherever the path is.
+(`net.createServer().listen(path)`) connect host processes with each other wherever the path is, not with the
+guest's (a guest's socket file is ECONNREFUSED to a host process, and the other way round).
+
+`v8.serialize` (`src/impl-serdes.js`) writes V8's bytes except where JS cannot see V8's representation: an array of
+doubles has its integral elements as Int32 (V8: all as doubles when its elements are packed doubles), an array is dense
+when it has no holes (V8: when its elements are packed), a string is one-byte when its chars fit. Either reads the
+other's. IPC cannot send handles (`send(message, socket)`).
 
 Besides those of e4-integration.md §3.3: on JSC (Safari) an uncaught error is printed with its stack turned into
 V8's shape (`Name: message` and `at` frames); errors printed by `console.log(err)` keep JSC's own stack.
+
+When a host process ends, its child processes end with it, detached ones too (no init adopts an orphan here: nobody
+could reap it or take its output): a CLI that starts a detached background service and exits loses the service.
+
+require(esm): a module the realm has linked but not started evaluating (an `import` graph still on its way) is
+evaluated by node when something require()s it; here require() loads another instance of it. A module of a
+require()d graph seen from the realm's modules updates their bindings when it assigns one of its exported variables
+(not when it changes one through `for (x of...)` or `for (x in...)`). A required module's own stack frames name its
+file in V8 only (JSC and SpiderMonkey show evaluated code there, as for CommonJS modules).

@@ -7,6 +7,7 @@ import { PipeWriter } from "../dist/pipe.js";
 // 2 MiB rings: a write of msize (512 KiB) bytes fits (as the SDK's host sessions).
 const CAP = 2 << 20, REQ = 0, REP = 256 + CAP, GEN = 2 * (256 + CAP), CTL = 4 << 20;
 const te = new TextEncoder();
+const EXEC = "/usr/local/bin/node";
 
 export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/worker.js", network = null, netWorkerUrl = "/net-worker/worker.js", tree = null, options = null } = {}) {
   // tree: the read-only tree at / (src/ro-tree.js), one shared copy for every process.
@@ -80,12 +81,18 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
       else if (m.type === "error") sink?.({ type: "out", fd: 2, data: te.encode("[worker error] " + m.message + "\n") }), sink?.({ type: "exit", code: 70, signal: null });
       else if (m.type === "spawn") spawn(m, m.port);
       else if (m.type === "spawnSync") spawnSync(m, ctl);
-      else if (m.type === "reap" || m.type === "kill") { kids.get(m.pid)?.terminate(); kids.delete(m.pid); }
+      else if (m.type === "reap" || m.type === "kill") { stop(kids.get(m.pid)); kids.delete(m.pid); }
       else if (m.type === "wasm-module") wasmModules[m.key] = m.module;
       else if (m.type === "trace") traces.push(Math.round(performance.now()) + " [" + m.pid + "] " + m.text);
       else if (m.type === "listen") listen(spec.pid, m, ctl);
       else if (m.type === "unlisten") { const p = listens.get(m.req); listens.delete(m.req); if (p !== undefined) netw?.postMessage({ type: "host-unlisten", id: spec.pid, port: p }); }
+      else if (typeof m.type === "string" && m.type.startsWith("unix-")) unix(w, m, ctl);
+      else if (m.type === "thread") threads.set(m.tid, startNode({ argv: [EXEC, ...(m.execArgv ?? [])], env: m.env ?? {}, cwd: m.cwd, pid: spec.pid, ppid: spec.ppid, thread: m }, m.port, null));
+      else if (m.type === "thread-end") { threads.get(m.tid)?.then((t) => t.terminate()); threads.delete(m.tid); }
     };
+    // worker_threads: this process's threads (Workers of their own) end with it.
+    const threads = new Map();
+    w.addEventListener("message", ({ data: m }) => { if (m.type === "exit" && !spec.thread) for (const t of threads.values()) t.then((x) => x.terminate()); });
     w.onerror = (e) => { sink?.({ type: "out", fd: 2, data: te.encode("[worker onerror] " + (e.message ?? e) + "\n") }); sink?.({ type: "exit", code: 70, signal: null }); };
     let net = null;
     if (netw) {
@@ -95,23 +102,60 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
       w.addEventListener("message", ({ data: m }) => { if (m.type === "exit") netw.postMessage({ type: "host-socket-close", id: spec.pid }); });
     }
     const mount = { prefix: "/workspace", ...(await session()) };
-    w.postMessage({ type: "boot", protocol: 1, mounts: [mount], ctl, pids, ...(spec.ppid !== 1 ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), wasmModules: { ...wasmModules }, ...(options ? { options } : {}) }, [mount.events, ...(net ? [net] : [])]);
-    w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, ...spec.shim }, port ? [port] : []);
+    const thread = spec.thread ? { thread: { tid: spec.thread.tid, name: spec.thread.name } } : {};
+    w.postMessage({ type: "boot", protocol: 1, mounts: [mount], ctl, pids, ...thread, ...(spec.ppid !== 1 ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), wasmModules: { ...wasmModules }, ...(options ? { options } : {}) }, [mount.events, ...(net ? [net] : [])]);
+    const t = spec.thread;
+    const startThread = t ? { thread: { envPort: t.envPort, envBoxes: t.envBoxes, initial: t.initial, threadIds: t.threadIds, bcPrefix: t.bcPrefix, ...(t.shareEnv ? { shareEnv: t.shareEnv } : {}) } } : {};
+    w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}), ...spec.shim, ...startThread }, [...(port ? [port] : []), ...(t ? [t.envPort, ...(t.initialTransfer ?? [])] : [])]);
     return w;
+  };
+  // An answer a process waits for in its ctl (listen, unix-listen).
+  const answerCtl = (ctl, res) => {
+    const json = te.encode(JSON.stringify(res));
+    new DataView(ctl).setUint32(8, json.length, true);
+    new Uint8Array(ctl, 12).set(json);
+    const flag = new Int32Array(ctl, 0, 2);
+    Atomics.store(flag, 0, 1);
+    Atomics.notify(flag, 0);
+  };
+  // Unix sockets between host processes (src/unix-socket.js), as the SDK's controller has them: listeners by key,
+  // a MessageChannel between the two Workers per connection, the survivor told when a process goes.
+  const unixListeners = new Map(); // key -> { w, req }
+  const unixConns = new Map(); // cid -> [w, w]
+  let nextUnix = 0;
+  const unix = (w, m, ctl) => {
+    if (m.type === "unix-listen") {
+      const req = ++nextUnix;
+      unixListeners.set(m.key, { w, req });
+      answerCtl(ctl, { req });
+    } else if (m.type === "unix-unlisten") {
+      for (const [k, l] of unixListeners) if (l.w === w && l.req === m.req) unixListeners.delete(k);
+    } else if (m.type === "unix-connect") {
+      const l = unixListeners.get(m.key);
+      if (!l) return w.postMessage({ type: "unix-connected", id: m.id, error: "ECONNREFUSED" });
+      const cid = ++nextUnix, ch = new MessageChannel();
+      unixConns.set(cid, [w, l.w]);
+      l.w.postMessage({ type: "unix-accept", req: l.req, cid, port: ch.port1 }, [ch.port1]);
+      w.postMessage({ type: "unix-connected", id: m.id, cid, port: ch.port2 }, [ch.port2]);
+    } else if (m.type === "unix-close") unixConns.delete(m.cid);
+  };
+  // A process's Worker ends: its listens with it, the other ends of its connections are told.
+  const stop = (w) => {
+    if (!w) return;
+    for (const [k, l] of unixListeners) if (l.w === w) unixListeners.delete(k);
+    for (const [cid, ends] of unixConns) {
+      if (!ends.includes(w)) continue;
+      unixConns.delete(cid);
+      ends.find((x) => x !== w)?.postMessage({ type: "unix-gone", cid });
+    }
+    w.terminate();
   };
   // listen: only the net Worker here (no guest, no agent); the answer goes into the process's ctl.
   const listens = new Map();
   let nextListen = 0;
   const listen = (id, m, ctl) => {
     const req = ++nextListen;
-    const answer = (res) => {
-      const json = te.encode(JSON.stringify(res));
-      new DataView(ctl).setUint32(8, json.length, true);
-      new Uint8Array(ctl, 12).set(json);
-      const flag = new Int32Array(ctl, 0, 2);
-      Atomics.store(flag, 0, 1);
-      Atomics.notify(flag, 0);
-    };
+    const answer = (res) => answerCtl(ctl, res);
     if (!netw) return answer({ error: -95 });
     const h = ({ data }) => {
       if (data.type !== "host-listen" || data.req !== req) return;
@@ -151,7 +195,7 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
         if (k) { segs.push([k, x.data.length]); chunks.push(x.data); }
       } else if (x.type === "exit") {
         ch.port1.close();
-        kids.get(m.pid)?.terminate();
+        stop(kids.get(m.pid));
         kids.delete(m.pid);
         const json = te.encode(JSON.stringify({ pid: m.pid, status: x.code, signal: x.signal, segs }));
         const u8 = new Uint8Array(ctl, 8), dv = new DataView(ctl);
@@ -205,7 +249,7 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
         else events.push(m);
       }).then((x) => { w = x; });
     });
-    w?.terminate();
+    stop(w);
     return { ...result, stdout: text(out[1]), stderr: text(out[2]), ms: Math.round(performance.now() - t0), events };
   };
   const close = () => { for (const w of workers) w.terminate(); fsw.terminate(); netw?.terminate(); };

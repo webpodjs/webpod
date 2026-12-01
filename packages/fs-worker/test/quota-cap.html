@@ -1,0 +1,18 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>webpod: what sync access handles cost in quota</title>
+<pre id="out">running…</pre>
+<script type="module">
+  //: MB of navigator.storage.estimate().usage per step, for n files of `bytes` each
+  // (?n=20&bytes=1024). Open it top-level, or embed it from another site for a cross-origin frame's
+  // numbers. Each step's delta: syncOpen (written, handles open), syncClosed, removed, after5s,
+  // writable (createWritable), syncReadOnly (a handle opened on a file only read).
+  const q = new URLSearchParams(location.search);
+  const w = new Worker("./quota-cap-worker.js");
+  w.onmessage = (e) => {
+    document.getElementById("out").textContent = JSON.stringify({ userAgent: navigator.userAgent, crossOrigin: window !== top, ...e.data }, null, 2);
+    window.result = e.data;
+  };
+  w.onerror = (e) => (document.getElementById("out").textContent = "error: " + e.message);
+  w.postMessage({ n: Number(q.get("n") ?? 20), bytes: Number(q.get("bytes") ?? 1024) });
+</script>

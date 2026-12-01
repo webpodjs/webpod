@@ -10,8 +10,8 @@
 // quiet: byte offset in memory of an Int32 the client sets while it watches nothing: no events messages to it then.
 import { RingConsumer, RingProducer, waitReadable } from "../dist/abi/index.js";
 
-const T = { LERROR: 6, STATFS: 8, LOPEN: 12, LCREATE: 14, SYMLINK: 16, READLINK: 22, GETATTR: 24, SETATTR: 26, READDIR: 40, FSYNC: 50, LINK: 70, MKDIR: 72, RENAMEAT: 74, UNLINKAT: 76, VERSION: 100, ATTACH: 104, WALK: 110, READ: 116, WRITE: 118, CLUNK: 120 };
-const MUTATES = new Set([T.LCREATE, T.SYMLINK, T.SETATTR, T.LINK, T.MKDIR, T.RENAMEAT, T.UNLINKAT, T.WRITE]);
+const T = { LERROR: 6, STATFS: 8, LOPEN: 12, LCREATE: 14, SYMLINK: 16, MKNOD: 18, READLINK: 22, GETATTR: 24, SETATTR: 26, READDIR: 40, FSYNC: 50, LINK: 70, MKDIR: 72, RENAMEAT: 74, UNLINKAT: 76, VERSION: 100, ATTACH: 104, WALK: 110, READ: 116, WRITE: 118, CLUNK: 120 };
+const MUTATES = new Set([T.LCREATE, T.SYMLINK, T.MKNOD, T.SETATTR, T.LINK, T.MKDIR, T.RENAMEAT, T.UNLINKAT, T.WRITE]);
 const S_IFDIR = 0o040000, S_IFREG = 0o100000, S_IFLNK = 0o120000, S_IFMT = 0o170000;
 const E = { NOENT: 2, BADF: 9, EXIST: 17, NOTDIR: 20, ISDIR: 21, INVAL: 22, NOTEMPTY: 39 };
 const te = new TextEncoder(), td = new TextDecoder();
@@ -185,6 +185,17 @@ function session(onMutate, event) {
       const df = fidOf(r), d = df.node, name = r.str(), target = r.str(), gid = r.u32();
       if (child(d, name)) fail(E.EXIST);
       const n = inode(S_IFLNK | 0o777, { target, gid });
+      d.children.set(name, n); touch(d);
+      event("create", join(df.path, name), false);
+      w.qid(n);
+    },
+    // A socket or FIFO (host processes' unix sockets).
+    [T.MKNOD]: (r, w) => {
+      const df = fidOf(r), d = df.node, name = r.str(), mode = r.u32();
+      r.u32(); r.u32();
+      const gid = r.u32();
+      if (child(d, name)) fail(E.EXIST);
+      const n = inode(mode, { gid });
       d.children.set(name, n); touch(d);
       event("create", join(df.path, name), false);
       w.qid(n);

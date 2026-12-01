@@ -846,9 +846,19 @@ fn dirty_files_stay_dirty_when_their_sync_fails() {
 struct Quota {
     inner: MemoryContent,
     left: usize,
+    /// Creates fail too (OpfsContent on a full origin).
+    refuse_create: bool,
 }
 
 impl ContentStore for Quota {
+    async fn create(&mut self, _ino: Ino) -> crate::Result<()> {
+        if self.refuse_create {
+            return Err(crate::Error::NoSpace(
+                "QuotaExceededError: test quota".into(),
+            ));
+        }
+        Ok(())
+    }
     async fn read(&mut self, ino: Ino, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
         self.inner.read(ino, offset, buf).await
     }
@@ -945,4 +955,35 @@ fn a_memory_store_with_a_limit_is_enospc_past_it_and_frees_on_unlink() {
     assert_eq!(ws.content_mut().used(), 0);
     assert_eq!(block_on(ws.write(b, 5, &more)), Ok(more.len()));
     assert_eq!(ws.content_mut().used(), 5 + more.len());
+}
+
+/// An inline file that grows past INLINE_MAX in a full store: the write gets ENOSPC and the file
+/// keeps its contents, inline (its object could not be created, or not written).
+#[test]
+fn a_file_that_cannot_leave_inline_keeps_its_contents() {
+    for refuse_create in [true, false] {
+        let quota = Quota {
+            left: 0,
+            refuse_create,
+            ..Default::default()
+        };
+        let mut ws: Workspace<Quota, MemoryLogFile> =
+            block_on(Workspace::open(quota, Default::default(), opts())).unwrap();
+        let a = block_on(ws.create(ROOT_INO, b"grows", Kind::File, 0o644, 1000, 1000, 0)).unwrap();
+        let small = vec![1; 100];
+        assert_eq!(block_on(ws.write(a.ino, 0, &small)), Ok(small.len()));
+        let big = vec![2; INLINE_MAX as usize];
+        assert_eq!(
+            block_on(ws.write(a.ino, small.len() as u64, &big)),
+            Err(Errno::ENOSPC),
+            "refuse_create {refuse_create}"
+        );
+        let mut back = vec![0; 200];
+        assert_eq!(block_on(ws.read(a.ino, 0, &mut back)), Ok(small.len()));
+        assert_eq!(&back[..small.len()], &small[..]);
+        assert_eq!(ws.getattr(a.ino).unwrap().size, small.len() as u64);
+        // Small writes go on inline.
+        assert_eq!(block_on(ws.write(a.ino, 100, &[3; 10])), Ok(10));
+        assert_eq!(block_on(ws.fsync(a.ino)), Ok(()));
+    }
 }

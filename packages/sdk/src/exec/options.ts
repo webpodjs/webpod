@@ -37,6 +37,26 @@ const HINTS: Record<string, string> = {
   "hostExec.sources": "host Workers there may not fetch (CSP connect-src 'none'): the frame fetches node-lib.json for them; leave hostExec.sources out or give its URL",
 };
 
+/**
+ * `hostExec` where the pod runs, in the execution origin's frame (`page`: its URL). The Worker defaults to the
+ * origin's own, `../host-exec/worker.js` from exec-frame.html (webpodexec.top's and the vite plugin's dist-exec/
+ * layout; npm's tree is then its tree.bin, the controller's default). Its Workers may not fetch (connect-src
+ * 'none'): node-lib.json comes from this page.
+ */
+export function frameHostExec(hostExec: NonNullable<BootOptions["hostExec"]>, page: string): NonNullable<BootOptions["hostExec"]> {
+  if (hostExec.node !== true) return hostExec;
+  const workerUrl = hostExec.workerUrl ?? new URL("../host-exec/worker.js", page).href;
+  let sources = hostExec.sources;
+  if (sources === undefined) {
+    try {
+      sources = new URL("node-lib.json", new URL(workerUrl, page)).href;
+    } catch {
+      // a bad workerUrl fails the Workers' boot
+    }
+  }
+  return { ...hostExec, workerUrl, ...(sources !== undefined ? { sources } : {}) };
+}
+
 const isSpec = (v: unknown): v is { url: string } => typeof v === "object" && v !== null && typeof (v as { url?: unknown }).url === "string" && !("worker" in v) && !("attach" in v);
 
 /** Splits options for the execution origin: structured-clone data, and the callbacks left here. */

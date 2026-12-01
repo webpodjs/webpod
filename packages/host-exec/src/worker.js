@@ -2,12 +2,17 @@
 // §3). The controller (the SDK's HostExec) drives it with the messages of
 // protocol 1, README.md "Worker protocol":
 //   -> { type: "boot", protocol: 1, mounts, ctl, pids?, tree?, sources?, net?, options? }   <- { type: "booted" } | { type: "error" }
-//   -> { type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port?, tty?, size?, stdinDemand? }
+//   -> { type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port?, tty?, size?, stdinDemand?, guest? }
 //   -> { type: "signal", signal } | { type: "resize", cols, rows } | { type: "out-closed", fd }   (after start)
 //   <- { type: "out", fd, data } ... { type: "exit", code, signal }  (on port when given, else here)
 //   <- { type: "fallback", reason, rerun } | { type: "signals", signals } | { type: "tty", fd, raw } | { type: "stdin-want", bytes }
 //   <- spawn / spawnSync / reap / kill (child processes, always here)
 //   <- listen { address, port, uid } (blocks on ctl for { port, req } | { error }), unlisten { req }
+//   <-> unix-* (unix sockets between host processes, src/unix-socket.js)
+//   <- thread { tid, name, env, execArgv, cwd, envPort, envBoxes, initial, initialTransfer, port, threadIds, bcPrefix,
+//      shareEnv? } / thread-end { tid }
+//      (worker_threads, src/impl-worker.js); a thread is booted with boot's thread { tid, name } and started with
+//      start's thread { envPort, envBoxes, initial, threadIds, bcPrefix, shareEnv? }, its out and exit on start's port (the parent's)
 // A signal without a handler is the controller's terminate(). Sockets go to the net Worker over net
 // (src/net-client.js), listening through the controller; fs.watch takes each mount's event stream (mounts[i].events).
 "use strict";
@@ -35,10 +40,54 @@ self.onmessage = ({ data: m }) => {
     booting.then((start) => start(m), () => {});
   } else if (m?.type === "signal" || m?.type === "resize" || m?.type === "out-closed") {
     booting?.then(() => control?.(m), () => {});
+  } else if (typeof m?.type === "string" && m.type.startsWith("unix-")) {
+    booting?.then(() => unixMessage?.(m), () => {});
   }
 };
 // The started process's handler of the controller's signal / resize / out-closed.
 let control = null;
+// Its unix sockets' messages from the controller (unix-accept, unix-connected, unix-gone).
+let unixMessage = null;
+
+/** SHARE_ENV's store: [i32 lock][i32 version][u32 length][the environment as JSON]. */
+const ENV_BYTES = 1 << 20;
+function sharedEnv(sab, initial) {
+  const hdr = new Int32Array(sab, 0, 3), bytes = new Uint8Array(sab, 12);
+  let version = -1, cache = {};
+  const lock = () => { while (Atomics.compareExchange(hdr, 0, 0, 1) !== 0) Atomics.wait(hdr, 0, 1, 5); };
+  const unlock = () => { Atomics.store(hdr, 0, 0); Atomics.notify(hdr, 0); };
+  const parse = () => (hdr[2] ? JSON.parse(td.decode(bytes.slice(0, hdr[2]))) : {});
+  const read = () => {
+    if (Atomics.load(hdr, 1) === version) return cache;
+    lock();
+    try { version = Atomics.load(hdr, 1); cache = parse(); } finally { unlock(); }
+    return cache;
+  };
+  const write = (f) => {
+    lock();
+    try {
+      const env = parse();
+      f(env);
+      const enc = te.encode(JSON.stringify(env));
+      if (enc.length > bytes.length) throw new RangeError("the shared environment is over " + bytes.length + " bytes");
+      bytes.set(enc);
+      hdr[2] = enc.length;
+      Atomics.add(hdr, 1, 1);
+      version = -1;
+    } finally { unlock(); }
+  };
+  if (initial) write((env) => Object.assign(env, initial));
+  const str = (k) => typeof k === "string";
+  return new Proxy({}, {
+    get: (_, k) => (str(k) ? read()[k] : undefined),
+    set: (_, k, v) => { if (str(k)) write((env) => { env[k] = String(v); }); return true; },
+    defineProperty: (_, k, d) => { if (str(k)) write((env) => { env[k] = String(d.value); }); return true; },
+    deleteProperty: (_, k) => { if (str(k)) write((env) => { delete env[k]; }); return true; },
+    has: (_, k) => str(k) && Object.hasOwn(read(), k),
+    ownKeys: () => Object.keys(read()),
+    getOwnPropertyDescriptor: (_, k) => (str(k) && Object.hasOwn(read(), k) ? { value: read()[k], writable: true, enumerable: true, configurable: true } : undefined),
+  });
+}
 
 async function boot(m) {
   if (m.protocol !== PROTOCOL) throw new Error("host-exec worker speaks protocol " + PROTOCOL + ", got " + m.protocol);
@@ -51,8 +100,8 @@ async function boot(m) {
       if (!r.ok) throw new Error("node-lib.json: HTTP " + r.status);
       return r.json();
     });
-  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeWriter, PipeReader }, { route, vfsRouteFs, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH }] = await Promise.all(
-    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
+  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeWriter, PipeReader }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH }, { unixClient }] = await Promise.all(
+    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
   const errmap = new Map(NodeRef.uv.errmap); // [-errno, [name, message]]
   // WEBPOD_HOST_STATS: where the process's time went, posted as a trace at its exit.
@@ -71,6 +120,8 @@ async function boot(m) {
   const host = {
     stats,
     argv: [EXEC_PATH], env: {}, cwd: "/", umask: 0o22, uid: 0, gid: 0, pid: 0, ppid: 0, execPath: EXEC_PATH,
+    // The guest's: the image's libc (node-version.json), so that npm installs what the guest's node can load too.
+    os: { libc: NodeRef.libc ?? { family: "musl", version: "1.2.6" } },
     // debug: "post" sends the trace to the controller ({ type: "trace" }; consoles of Workers are not always visible).
     trace: opt.debug === "post" ? (kind, what) => hostPost({ type: "trace", pid: host.pid, text: kind + " " + String(what).slice(0, 300) })
       : opt.debug ? (kind, what) => console.debug("[host-exec " + host.pid + "] " + kind + " " + String(what).slice(0, 300)) : () => {},
@@ -95,14 +146,16 @@ async function boot(m) {
   host.onRejection = (f) => { onRejection = f; };
   // Sockets: the net Worker's host connections, when the controller gave this process a port to it. A listen
   // blocks until the controller answered (libuv's listen is synchronous: vite tries the next port on EADDRINUSE).
-  const listen = (address, port) => {
+  // A message the controller answers in ctl, while this process waits.
+  const ctlCall = (msg) => {
     const ctl = new Int32Array(m.ctl, 0, 2);
     Atomics.store(ctl, 0, 0);
-    hostPost({ type: "listen", address, port, uid: host.uid });
+    hostPost(msg);
     while (Atomics.load(ctl, 0) === 0) Atomics.wait(ctl, 0, 0);
     const n = new DataView(m.ctl).getUint32(8, true);
     return JSON.parse(td.decode(new Uint8Array(m.ctl, 12, n).slice()));
   };
+  const listen = (address, port) => ctlCall({ type: "listen", address, port, uid: host.uid });
   const unlisten = (req) => hostPost({ type: "unlisten", req });
   if (m.net) host.net = netClient(m.net, { warn: (why) => host.write(2, "webpod: " + why + "\n"), listen, unlisten });
   host.setTimeout = (f, ms) => hostSetTimeout(f, ms);
@@ -299,7 +352,7 @@ async function boot(m) {
   };
   host.vfs = new MountVfs([...(m.mounts ?? []).map(p9mount), { prefix: "/", vfs: roTree(m.tree ?? null, { execPath: EXEC_PATH }) }], stdio);
   // What changes a file system is a side effect (an open for writing or creating included).
-  for (const k of ["write", "writeBehind", "mkdir", "rmdir", "unlink", "symlink", "chmod", "chown", "utimes", "rename", "link", "copyFile", "fchmod", "fchown", "futimes", "ftruncate"]) {
+  for (const k of ["write", "writeBehind", "mkdir", "mknod", "rmdir", "unlink", "symlink", "chmod", "chown", "utimes", "rename", "link", "copyFile", "fchmod", "fchown", "futimes", "ftruncate"]) {
     const f = host.vfs[k];
     host.vfs[k] = function (...a) { if (!(k === "write" && a[0] <= 2)) host.effects = true; return f.apply(this, a); };
   }
@@ -326,6 +379,26 @@ async function boot(m) {
   };
   host.importModule = (url, source) => hostImport(blobOf(url, source));
 
+  // ---- worker_threads (src/impl-worker.js): a thread is another host Worker the owner starts, with the process's
+  // pid; the process's threads take their ids from one counter (threadIds) and share a BroadcastChannel prefix. ----
+  host.thread = m.thread ? { tid: m.thread.tid, name: m.thread.name ?? "WorkerThread" } : null;
+  host.RealmChannel = HostMessageChannel;
+  host.newThreadId = () => Atomics.add(new Int32Array(host.threadIds), 0, 1) + 1;
+  host.startThread = (t) => {
+    host.effects = true;
+    drainAll();
+    hostPost({ type: "thread", tid: t.tid, name: t.name, env: t.env, execArgv: t.execArgv, cwd: host.cwd, envPort: t.envPort, envBoxes: t.envBoxes, initial: t.initial.messages,
+      initialTransfer: t.initial.transfer, port: t.port, threadIds: host.threadIds, bcPrefix: host.bcPrefix, ...(t.shareEnv ? { shareEnv: host.shareEnv } : {}) }, [t.envPort, t.port, ...t.initial.transfer]);
+  };
+  host.endThread = (tid) => hostPost({ type: "thread-end", tid });
+  // SHARE_ENV: the environment moves to a SharedArrayBuffer store the threads get too.
+  host.shareEnvironment = () => {
+    if (host.shareEnv) return;
+    host.shareEnv = new SharedArrayBuffer(12 + ENV_BYTES);
+    host.env = sharedEnv(host.shareEnv, { ...booted.ctx.process.env });
+    booted.ctx.process.env = host.env;
+  };
+
   // ---- child processes (design §8): src/spawn-route.js picks node (another host node Worker) or the guest; the
   // controller starts them. A child talks to its owner over a MessagePort; spawnSync blocks on ctl. ----
   const pids = m.pids ? new Int32Array(m.pids) : null;
@@ -333,9 +406,19 @@ async function boot(m) {
   const newPid = () => (pids ? Atomics.add(pids, 0, 1) : host.pid * 100 + ++nextChild);
   const sigName = (s) => (typeof s === "string" ? s : Object.keys(SIGNALS).find((k) => SIGNALS[k] === s) ?? "SIGTERM");
   const absDir = (d) => { const out = []; for (const c of (d.startsWith("/") ? d : host.cwd + "/" + d).split("/")) { if (c === "..") out.pop(); else if (c && c !== ".") out.push(c); } return "/" + out.join("/"); };
+  // Unix sockets with the pod's other host processes (src/unix-socket.js), registered with the controller.
+  host.unix = unixClient({ post: hostPost, call: ctlCall, vfs: host.vfs, abs: absDir, setTimeout: hostSetTimeout });
+  unixMessage = (msg) => host.unix.onMessage(msg);
   const noWasm = { has: () => false };
   const substitute = ({ pkg, version }) => host.wasmPackage(pkg, version);
-  const routeOf = (o) => { o.cwd = absDir(o.cwd ?? host.cwd); return route(o, { fs: vfsRouteFs(host.vfs), execPath: host.execPath, wasm: noWasm, substitute }); };
+  // The fallback tables for this process's node children: the image's and the learned one (start's guest, from the
+  // controller), the project's (/workspace/.webpod/host-exec.json, read when a child starts).
+  const projectTable = () => { try { const t = JSON.parse(td.decode(vfsRouteFs(host.vfs).head("/workspace/.webpod/host-exec.json", 1 << 16) ?? new Uint8Array())); return Array.isArray(t?.guest) ? t.guest : []; } catch { return []; } };
+  const listed = (script) => {
+    const p = listedIn(host.guestPatterns, script) ?? listedIn(projectTable(), script);
+    return p && "listed in a fallback table (" + p + ")";
+  };
+  const routeOf = (o) => { o.cwd = absDir(o.cwd ?? host.cwd); return route(o, { fs: vfsRouteFs(host.vfs), execPath: host.execPath, wasm: noWasm, substitute, listed }); };
   const stdinOf = (o) => {
     if (o.stdio[0] === "inherit" && host.stdin) return host.stdin;
     const sab = PipeWriter.create();
@@ -343,21 +426,45 @@ async function boot(m) {
     return sab;
   };
   // reason: why a guest child is not a host one (the route's), for the controller's diagnostics.
-  const spec = (o, r, pid) => ({ pid, ppid: host.pid, runner: r.kind, argv: r.argv, file: o.file, env: o.env, cwd: o.cwd, stdio: o.stdio, ...(r.reason ? { reason: r.reason } : {}) });
+  const spec = (o, r, pid) => ({ pid, ppid: host.pid, runner: r.kind, argv: r.argv, file: o.file, env: o.env, cwd: o.cwd, stdio: o.stdio.slice(0, 3), ...(r.reason ? { reason: r.reason } : {}) });
+  // An IPC channel over a child's port (src/impl-proc.js): { type: "ipc", data } and { type: "ipc-end" } both ways.
+  // What arrives before node binds it waits; once either side ended it, writes are dropped.
+  const ipcChannel = (post) => {
+    let peer = null, sentEnd = false, gotEnd = false, early = [];
+    const take = (m) => {
+      if (gotEnd) return;
+      if (m.type === "ipc") peer.ondata(m.data);
+      else { gotEnd = true; peer.onend(); }
+    };
+    return {
+      write: (b) => { if (!sentEnd && !gotEnd) { const copy = copyBytes(b); post({ type: "ipc", data: copy }, [copy.buffer]); } },
+      end: () => { if (!sentEnd) { sentEnd = true; post({ type: "ipc-end" }); } },
+      bind: (p) => { peer = p; for (const m of early) take(m); early = null; },
+      // From the other side.
+      receive: (m) => (peer ? take(m) : early.push(m)),
+    };
+  };
   host.spawn = (o, ev) => {
-    host.effects = true;
     drainAll(); // what this process wrote is on the server before a child (another session) looks
     const r = routeOf(o);
     host.trace("spawn", r.kind + " " + r.argv.join(" ") + (r.reason ? " (" + r.reason + ")" : ""));
     if (r.kind === "answer") return answered(o, r, ev);
-    const pid = newPid(), guest = r.kind === "guest";
+    const guest = r.kind === "guest", ipcFd = o.stdio.indexOf("ipc");
+    // The guest's processes have no channel to a host one: the whole tree goes to the guest instead (fallback; no
+    // side effect of the child's yet).
+    if (ipcFd >= 0 && guest) throw unsupported("an IPC channel (fork, stdio 'ipc') to a child that runs in the guest (" + (r.reason ?? r.argv[0]) + ")");
+    host.effects = true;
+    const pid = newPid();
     const chan = new HostMessageChannel(), sab = guest ? null : stdinOf(o), stdin = sab && o.stdio[0] === "pipe" ? new PipeWriter(sab) : null;
+    const ipc = ipcFd >= 0 ? ipcChannel((m, t) => chan.port1.postMessage(m, t)) : null;
     let exited = false, writes = Promise.resolve();
     const finish = (code, signal) => {
       if (exited) return;
       exited = true;
       children.delete(pid);
       for (const fd of [1, 2]) if (o.stdio[fd] === "pipe") ev.onend(fd);
+      // The channel closes with the process, after everything it sent (the same port).
+      if (ipc) { ipc.receive({ type: "ipc-end" }); ipc.end(); }
       ev.onexit(code, signal);
       chan.port1.close();
       hostPost({ type: "reap", pid });
@@ -365,8 +472,9 @@ async function boot(m) {
     chan.port1.onmessage = ({ data: x }) => {
       if (x.type === "out") { if (o.stdio[x.fd] === "pipe") ev.ondata(x.fd, x.data); else if (o.stdio[x.fd] === "inherit") host.write(x.fd, x.data); }
       else if (x.type === "exit") finish(x.code ?? null, x.signal ?? null);
+      else if ((x.type === "ipc" || x.type === "ipc-end") && ipc) ipc.receive(x);
     };
-    hostPost({ type: "spawn", ...spec(o, r, pid), stdin: sab, port: chan.port2 }, [chan.port2]);
+    hostPost({ type: "spawn", ...spec(o, r, pid), ...(ipc ? { ipc: ipcFd } : {}), stdin: sab, port: chan.port2 }, [chan.port2]);
     const kill = (sig) => {
       if (guest) chan.port1.postMessage({ type: "kill", signal: sigName(sig) });
       else { hostPost({ type: "kill", pid, signal: sigName(sig) }); hostSetTimeout(() => finish(null, sigName(sig)), 0); }
@@ -377,12 +485,14 @@ async function boot(m) {
       write: (fd, b) => { const copy = copyBytes(b); if (guest) chan.port1.postMessage({ type: "stdin", data: copy }, [copy.buffer]); else if (stdin) writes = writes.then(() => stdin.write(copy)); },
       end: () => { if (guest) chan.port1.postMessage({ type: "stdin-end" }); else if (stdin) writes = writes.then(() => stdin.close()); },
       kill,
+      ...(ipc ? { ipc } : {}),
     };
   };
   /** pid -> kill of this process's running children (process.kill of their pid). */
   const children = new Map();
   // A child the route answers itself (kind "answer": its stdout, exit 0), on later turns as a child's events come.
   const answered = (o, r, ev) => {
+    host.effects = true;
     const pid = newPid(), out = te.encode(r.stdout ?? "");
     hostSetTimeout(() => {
       if (out.length && o.stdio[1] === "pipe") ev.ondata(1, out); else if (out.length && o.stdio[1] === "inherit") host.write(1, out);
@@ -456,7 +566,10 @@ async function boot(m) {
     if (host.env.WEBPOD_HOST_PROFILE) hostConsole.profileEnd(profileTitle());
     reportStats(code);
     host.net?.bye(); // its sockets' last data reaches the net Worker before it closes them
-    sink({ type: "exit", code, signal: null });
+    host.unix.bye();
+    // A thread's realm messages on its ports, which its parent waits for (impl-messaging.js).
+    const fences = host.thread ? host.fences?.() : undefined;
+    sink({ type: "exit", code, signal: null, ...(fences?.length ? { fences } : {}) });
   };
   // An uncaught HostUnsupported (boot.js fatal): the owner runs the program on regular node instead, from the start
   // when nothing visible happened yet (rerun), else it ends with 70.
@@ -479,6 +592,7 @@ async function boot(m) {
     if (!signum || booted.ctx.deliverSignal?.(signum) || DEFAULT_IGNORED.has(signum)) return 0;
     drainAll();
     host.net?.bye?.();
+    host.unix.bye();
     sink({ type: "exit", code: null, signal: sigName(signum) });
     for (const stop = new Int32Array(new SharedArrayBuffer(4)); ; ) Atomics.wait(stop, 0, 0);
   };
@@ -489,11 +603,11 @@ async function boot(m) {
     return e;
   };
   const booted = HostNode.bootNode({
-    sources: await libSources, processInfo: NodeRef.process, env: host.env,
+    sources: await libSources, processInfo: NodeRef.process, env: host.env, thread: !!host.thread,
     makeBindings: (ctx) => { ctx.host = host; ctx.trace = (k, w) => host.trace(k, w); ctx.unsupported = unsupported; return HostNode.makeBindingsFactory(NodeRef, HostNode.impls)(ctx); },
   });
   return (s) => {
-    Object.assign(host, { argv: s.argv, env: s.env ?? {}, cwd: s.cwd ?? "/", pid: s.pid, ppid: s.ppid ?? 0, stdin: s.stdin ?? null });
+    Object.assign(host, { argv: s.argv, env: s.env ?? {}, cwd: s.cwd ?? "/", pid: s.pid, ppid: s.ppid ?? 0, stdin: s.stdin ?? null, guestPatterns: s.guest ?? [] });
     stats.t0 = performance.now();
     if (host.env.WEBPOD_HOST_PROFILE) hostConsole.profile(profileTitle());
     if (Array.isArray(s.tty)) host.tty = [0, 1, 2].map((i) => !!s.tty[i]);
@@ -507,11 +621,28 @@ async function boot(m) {
         booted.ctx.deliverSignal?.(28); // SIGWINCH
       }
     };
+    if (host.thread) {
+      host.thread.envPort = s.thread?.envPort ?? null;
+      host.thread.envBoxes = s.thread?.envBoxes ?? null;
+      host.thread.initial = s.thread?.initial ?? [];
+      host.threadIds = s.thread?.threadIds ?? new SharedArrayBuffer(4);
+      host.bcPrefix = s.thread?.bcPrefix ?? "webpod-bc:" + crypto.randomUUID() + ":";
+      if (s.thread?.shareEnv) { host.shareEnv = s.thread.shareEnv; host.env = sharedEnv(host.shareEnv); }
+    } else {
+      host.threadIds = new SharedArrayBuffer(4);
+      host.bcPrefix = "webpod-bc:" + crypto.randomUUID() + ":";
+    }
     if (s.uid !== undefined) host.uid = s.uid;
     if (s.gid !== undefined) host.gid = s.gid;
     if (s.umask !== undefined) host.umask = s.umask;
     booted.ctx.process.env = host.env;
     if (s.port) sink = (msg, transfer) => s.port.postMessage(msg, transfer);
+    // Started with an IPC channel (fork): node's bootstrap opens it at NODE_CHANNEL_FD (pre_execution's _forkChild).
+    if (s.port && Number.isInteger(s.ipc)) {
+      const channel = ipcChannel((m, t) => s.port.postMessage(m, t));
+      s.port.onmessage = ({ data: x }) => { if (x?.type === "ipc" || x?.type === "ipc-end") channel.receive(x); };
+      host.ipc = (fd) => (fd === s.ipc ? channel : null);
+    }
     stdinPipe = host.stdin ? new PipeReader(host.stdin) : null;
     booted.start();
   };

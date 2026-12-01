@@ -3,7 +3,8 @@
 # "Execution origin"), one directory per SDK version:
 #   dist/public/webpod/v<version>/sdk/          @webpodjs/sdk's dist (exec-frame.html), and webpod-exec.json
 #   dist/public/webpod/v<version>/engine/       the engine (its runtime files: guest/ and agent/ are in webpod-guest.data)
-#   dist/public/webpod/v<version>/fs-worker/, net-worker/, host-exec/   the Workers (same-origin with the frame)
+#   dist/public/webpod/v<version>/fs-worker/, net-worker/, host-exec/   the Workers (same-origin with the frame);
+#                                               host-exec/tree.bin: npm's read-only tree (webpod-npm-tree-<version>.bin)
 #   dist/r2/webpod/v<version>/images/<name>/    the images with their boot snapshots: R2 objects (root.erofs is 175 MB)
 #   dist/public/_headers                        each version's headers, from its @webpodjs/vite-plugin (headers.mjs)
 # Every version in `versions` is rebuilt from its GitHub release (a deploy replaces the whole set of static assets;
@@ -28,7 +29,7 @@ fetch() { # fetch <version>: prints the directory of the release's assets this s
     mkdir -p "$d"
     gh release download "v$1" --repo mirrorange/webpod -D "$d" --clobber -p SHA256SUMS -p "webpod-engine-qemu-wasm-$1.tar.zst" \
       -p "webpodjs-sdk-$1.tgz" -p "webpodjs-fs-worker-$1.tgz" -p "webpodjs-net-worker-$1.tgz" -p "webpodjs-host-exec-$1.tgz" \
-      -p "webpodjs-vite-plugin-$1.tgz" >&2
+      -p "webpodjs-vite-plugin-$1.tgz" -p "webpod-npm-tree-$1.bin" >&2
     sha_check "$d"
     touch "$d/.complete"
   fi
@@ -44,15 +45,18 @@ unpack() { # unpack <tgz> <dir>: the npm package's dist
 put() { # put <version> <assets dir> <images: 0|1>
   v=$1; d=$2; b=$out/public/webpod/v$v
   [ -f "$d/webpodjs-sdk-$v.tgz" ] || { echo "no webpodjs-sdk-$v.tgz in $d" >&2; exit 1; }
-  [ -f "$d/webpodjs-host-exec-$v.tgz" ] || echo "warning: no webpodjs-host-exec-$v.tgz in $d (releases from 0.1.4 have it): pods there cannot run host processes" >&2
+  [ -f "$d/webpodjs-host-exec-$v.tgz" ] || echo "warning: no webpodjs-host-exec-$v.tgz in $d (releases from 0.2.0 have it): pods there cannot run host processes" >&2
   mkdir -p "$b/engine"
   zstd -q -dc "$d/webpod-engine-qemu-wasm-$v.tar.zst" | tar -x -C "$b/engine"
   rm -rf "$b/engine/guest" "$b/engine/agent"
   unpack "$d/webpodjs-sdk-$v.tgz" "$b/sdk"
-  [ -f "$b/sdk/exec-frame.html" ] || { echo "@webpodjs/sdk $v has no exec-frame.html (execution origins need 0.1.4 or later)" >&2; exit 1; }
+  [ -f "$b/sdk/exec-frame.html" ] || { echo "@webpodjs/sdk $v has no exec-frame.html (execution origins need 0.2.0 or later)" >&2; exit 1; }
   for p in fs-worker net-worker host-exec; do
     if [ -f "$d/webpodjs-$p-$v.tgz" ]; then unpack "$d/webpodjs-$p-$v.tgz" "$b/$p"; fi
   done
+  # npm's tree for host processes (hostExec.tree's default in the frame: ../host-exec/tree.bin).
+  if [ -f "$d/webpod-npm-tree-$v.bin" ] && [ -d "$b/host-exec" ]; then cp "$d/webpod-npm-tree-$v.bin" "$b/host-exec/tree.bin"
+  elif [ -d "$b/host-exec" ]; then echo "warning: no webpod-npm-tree-$v.bin in $d: host processes there have no npm" >&2; fi
   unpack "$d/webpodjs-vite-plugin-$v.tgz" "$out/plugins/v$v"
   # Any app may embed it: browsers partition the frame's storage by the embedding site (docs/deploy.md).
   printf '{ "hosts": ["*"] }\n' > "$b/sdk/webpod-exec.json"

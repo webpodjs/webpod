@@ -9,11 +9,30 @@ const td = new TextDecoder();
 let boot = null;
 const controls = [];
 let onControl = null;
+// Unix sockets: an accepted connection gets "hello from <pid>" and FIN; the rest waits in unix for run().
+let myPid = 0;
+const unix = [];
+let onUnix = null;
+const unixMessage = (match) => new Promise((resolve) => {
+  const look = () => {
+    const i = unix.findIndex(match);
+    if (i < 0) return false;
+    resolve(unix.splice(i, 1)[0]);
+    return true;
+  };
+  if (!look()) onUnix = () => { if (look()) onUnix = null; };
+});
 
 parentPort.on("message", (m) => {
   if (m.type === "signal" || m.type === "resize" || m.type === "out-closed") {
     controls.push(m);
     onControl?.();
+  } else if (m.type === "unix-accept") {
+    m.port.postMessage({ type: "data", data: te.encode("hello from " + myPid) });
+    m.port.postMessage({ type: "end" });
+  } else if (m.type === "unix-connected" || m.type === "unix-gone") {
+    unix.push(m);
+    onUnix?.();
   } else if (m.type === "boot") {
     if (workerData?.failBoot) return parentPort.postMessage({ type: "error", message: "boot failed (mock)" });
     boot = m;
@@ -24,7 +43,17 @@ parentPort.on("message", (m) => {
 });
 
 async function run(m) {
+  myPid = m.pid;
   const report = (x, t) => (m.port ? m.port.postMessage(x, t) : parentPort.postMessage(x, t));
+  // A worker_threads thread (boot.thread): answers the first message on its environment port with what it was
+  // started with, then exits with code 3 (or hangs, for "thread-hang" threads).
+  if (boot.thread) {
+    m.thread.envPort.once("message", (x) => {
+      m.thread.envPort.postMessage({ got: x, tid: boot.thread.tid, name: boot.thread.name, pid: m.pid, ppid: m.ppid, argv: m.argv, env: m.env, cwd: m.cwd, bcPrefix: m.thread.bcPrefix, mounts: boot.mounts.map((b) => b.prefix) });
+      if (x !== "hang") report({ type: "exit", code: 3 });
+    });
+    return;
+  }
   const out = (fd, s) => report({ type: "out", fd, data: te.encode(s) });
   const exit = (code) => report({ type: "exit", code, signal: null });
   if (m.argv[1]?.endsWith("npm-cli.js")) {
@@ -65,7 +94,7 @@ async function run(m) {
       }
     }
     else if (op === "exit") return exit(x[0]);
-    else if (op === "info") out(1, JSON.stringify({ pid: m.pid, ppid: m.ppid, cwd: m.cwd, uid: m.uid, env: m.env, argv: m.argv, mounts: boot.mounts.map((b) => b.prefix), gen: boot.mounts[0].session.gen, net: !!boot.net, events: !!boot.mounts[0].events, wasm: Object.keys(boot.wasmModules ?? {}), sources: !!boot.sources }) + "\n");
+    else if (op === "info") out(1, JSON.stringify({ pid: m.pid, ppid: m.ppid, cwd: m.cwd, uid: m.uid, env: m.env, argv: m.argv, mounts: boot.mounts.map((b) => b.prefix), gen: boot.mounts[0].session.gen, net: !!boot.net, events: !!boot.mounts[0].events, wasm: Object.keys(boot.wasmModules ?? {}), sources: !!boot.sources, guest: m.guest ?? null, tree: !!boot.tree }) + "\n");
     else if (op === "cat") {
       const r = m.stdin ? new PipeReader(m.stdin) : null;
       const buf = new Uint8Array(4096);
@@ -82,7 +111,57 @@ async function run(m) {
       const n = new DataView(boot.ctl).getUint32(8, true);
       out(1, td.decode(new Uint8Array(boot.ctl, 12, n).slice()) + "\n");
     } else if (op === "unlisten") parentPort.postMessage({ type: "unlisten", req: x[0] });
+    else if (op === "unix-listen") {
+      const ctl = new Int32Array(boot.ctl, 0, 2);
+      Atomics.store(ctl, 0, 0);
+      parentPort.postMessage({ type: "unix-listen", key: x[0] });
+      while (Atomics.load(ctl, 0) === 0) Atomics.wait(ctl, 0, 0);
+      const n = new DataView(boot.ctl).getUint32(8, true);
+      out(1, td.decode(new Uint8Array(boot.ctl, 12, n).slice()) + "\n");
+    } else if (op === "unix-unlisten") parentPort.postMessage({ type: "unix-unlisten", req: x[0] });
+    else if (op === "unix-connect") {
+      // ["unix-connect", key, "hold"?]: what the listener sends until its FIN; held: then until it is gone.
+      const id = Math.random();
+      parentPort.postMessage({ type: "unix-connect", id, key: x[0] });
+      const r = await unixMessage((u) => u.type === "unix-connected" && u.id === id);
+      if (r.error) out(1, JSON.stringify({ error: r.error }) + "\n");
+      else {
+        let got = "";
+        await new Promise((resolve) => r.port.on("message", (d) => { if (d.type === "data") got += td.decode(d.data); else if (d.type === "end") resolve(); }));
+        out(1, "got " + got + "\n");
+        if (x[1] === "hold") {
+          await unixMessage((u) => u.type === "unix-gone" && u.cid === r.cid);
+          out(1, "gone\n");
+        }
+        r.port.close();
+        parentPort.postMessage({ type: "unix-close", cid: r.cid });
+      }
+    }
     else if (op === "sleep") await new Promise((r) => setTimeout(r, x[0]));
+    else if (op === "spawnNoWait") {
+      // A child left running (its parent exits without waiting for it): stdin never closed.
+      const pid = Atomics.add(new Int32Array(boot.pids), 0, 1), ch = new MessageChannel();
+      parentPort.postMessage({ type: "spawn", pid, ppid: m.pid, runner: "node", file: "node", argv: x[0], env: {}, cwd: m.cwd, stdio: ["pipe", "pipe", "pipe"], stdin: createPipe(1 << 12), port: ch.port2 }, [ch.port2]);
+    }
+    else if (op === "thread") {
+      // [op, message, end?]: starts thread 1, sends message on its environment port, prints the answer and its exit
+      // (or the controller's refusal on the thread's port: maxThreads).
+      const env = new MessageChannel(), ctl = new MessageChannel();
+      parentPort.postMessage({ type: "thread", tid: 1, name: "T", env: { A: "1" }, execArgv: ["--x"], cwd: m.cwd, envPort: env.port2, port: ctl.port2, threadIds: new SharedArrayBuffer(4), bcPrefix: "p:" }, [env.port2, ctl.port2]);
+      env.port1.postMessage(x[0]);
+      const ctlMsgs = [];
+      let wake = null;
+      ctl.port1.on("message", (e) => { ctlMsgs.push(e); wake?.(); });
+      const nextCtl = () => (ctlMsgs.length ? Promise.resolve(ctlMsgs.shift()) : new Promise((r) => (wake = () => { wake = null; r(ctlMsgs.shift()); })));
+      const answer = await Promise.race([new Promise((r) => env.port1.once("message", r)), nextCtl().then((e) => ({ refused: e }))]);
+      out(1, JSON.stringify(answer) + "\n");
+      if (!answer.refused && x[0] !== "hang") {
+        out(1, JSON.stringify(await nextCtl()) + "\n");
+        if (x[1] !== false) parentPort.postMessage({ type: "thread-end", tid: 1 });
+      }
+      env.port1.close();
+      ctl.port1.close();
+    }
     else if (op === "crash") return parentPort.postMessage({ type: "error", message: x[0] });
     else if (op === "spawn") {
       const c = x[0], pid = Atomics.add(pids, 0, 1), ch = new MessageChannel();

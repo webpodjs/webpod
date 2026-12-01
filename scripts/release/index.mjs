@@ -3,7 +3,7 @@
 // boot snapshot must be bound to this release's engine build (docs/design/snapshot.md §2), or a
 // first boot would fall back to a cold one. Usage: index.mjs <assets dir> <version>
 import { execFileSync } from "node:child_process";
-import { readdirSync, writeFileSync } from "node:fs";
+import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { PRIVATE_PACKAGES } from "./packages.mjs";
 
@@ -15,7 +15,7 @@ if (!dir || !version) {
 // One file out of a .tar.zst asset.
 const member = (asset, file) => execFileSync("sh", ["-c", 'zstd -q -dc "$0" | tar -xO "$1"', join(dir, asset), file], { maxBuffer: 1 << 26 }).toString();
 // Only this version's files: an OUT directory reused for another version keeps its old assets.
-const assets = readdirSync(dir).filter((a) => a === "release.json" || a.endsWith(`-${version}.tar.zst`) || a.endsWith(`-${version}.tgz`));
+const assets = readdirSync(dir).filter((a) => a === "release.json" || a.endsWith(`-${version}.tar.zst`) || a.endsWith(`-${version}.tgz`) || a.endsWith(`-${version}.bin`));
 const engineAsset = assets.find((a) => a.startsWith("webpod-engine-qemu-wasm-"));
 if (!engineAsset) throw new Error(`no engine asset in ${dir}`);
 const manifest = JSON.parse(member(engineAsset, "./engine-manifest.json"));
@@ -40,7 +40,19 @@ const privateTgz = new Set(PRIVATE_PACKAGES.map((p) => `webpodjs-${p.dir}-${vers
 const tgz = assets.filter((a) => a.startsWith("webpodjs-") && a.endsWith(".tgz")).sort();
 const npm = tgz.filter((a) => !privateTgz.has(a));
 const packed = tgz.filter((a) => privateTgz.has(a));
-const index = { version, engine: { asset: engineAsset, id: engineId, kernel: manifest.kernel ?? null }, images, npm, packed };
+// npm's tree for host processes (hostExec.tree; packages/host-exec/test/npm-tree.mjs's format): its npm version.
+const treeAsset = assets.find((a) => a === `webpod-npm-tree-${version}.bin`);
+let npmTree = null;
+if (treeAsset) {
+  const b = readFileSync(join(dir, treeAsset));
+  for (let o = 0; o < b.length; ) {
+    const pl = b.readUInt32LE(o), path = b.toString("utf8", o + 4, o + 4 + pl), dl = b.readUInt32LE(o + 8 + pl), at = o + 12 + pl;
+    if (path === "/usr/local/lib/node_modules/npm/package.json") npmTree = { asset: treeAsset, npm: JSON.parse(b.toString("utf8", at, at + dl)).version };
+    o = at + dl;
+  }
+  if (!npmTree) problems.push(`${treeAsset}: no /usr/local/lib/node_modules/npm/package.json`);
+}
+const index = { version, engine: { asset: engineAsset, id: engineId, kernel: manifest.kernel ?? null }, images, npm, packed, npmTree };
 writeFileSync(join(dir, "release.json"), JSON.stringify(index, null, 2) + "\n");
 console.log(JSON.stringify(index, null, 2));
 if (problems.length) {

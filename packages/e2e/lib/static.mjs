@@ -7,6 +7,7 @@
 //   /coep-credentialless/<path>  COOP same-origin + COEP credentialless
 //   /csp/<path>       iso + a CSP without 'unsafe-eval' (only 'wasm-unsafe-eval'), on every
 //                     response: pages and Worker scripts (fixtures/pod-csp)
+//   /cross-origin/<path>  iso with CORP cross-origin: a cross-origin iframe of an iso page (pod-frame)
 //
 // /host-exec/* maps to packages/host-exec (its dist/ and test/; build it first).
 // /sdk/* maps to packages/sdk/dist (build the SDK first), as do /coi-serviceworker.js and
@@ -41,6 +42,7 @@ const MODES = {
   'coi-sw': {},
   'coep-credentialless': { ...ISOLATION, 'Cross-Origin-Embedder-Policy': 'credentialless' },
   csp: { ...ISOLATION, 'Content-Security-Policy': CSP },
+  'cross-origin': { ...ISOLATION, 'Cross-Origin-Resource-Policy': 'cross-origin' },
 };
 const MAX_REPORT = 1 << 20;
 

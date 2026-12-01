@@ -105,6 +105,9 @@ describe("dev server", () => {
     assert.match(js, /net-worker\/worker\.js/);
     assert.match(js, /"\/webpod-sw\.js\?coep=require-corp"/);
     assert.match(js, /scope: "\/"/);
+    // Without previewOrigin the SDK's default relay decides (no relay key; the worker only when it is false).
+    assert.match(js, /export const preview = \{ serviceWorker: urls\.serviceWorker, scope: "\/" \};/);
+    assert.match(js, /\|\| \(preview\.relay \?\? Pod\.defaultPreviewRelay\)\) return null/);
     // Boot snapshots (webpod-build snapshot) are found next to the image.
     const images = JSON.parse(js.match(/export const images = (\{.*\});/)[1]);
     assert.equal(images.node.boot, "/webpod/images/node/boot/");
@@ -197,7 +200,7 @@ describe("preview origin", () => {
   test("virtual:webpod points previews at it", async () => {
     const js = await (await fetch(app.href + "@id/__x00__virtual:webpod")).text();
     assert.match(js, /export const preview = \{ relay: location\.protocol \+ "\/\/" \+ location\.hostname/);
-    assert.match(js, /\|\| preview\.relay\) return null/);
+    assert.match(js, /\|\| \(preview\.relay \?\? Pod\.defaultPreviewRelay\)\) return null/);
   });
 
   test("a build writes it apart, for the configured app origins", async () => {
@@ -365,6 +368,17 @@ describe("host processes", () => {
 describe("build", () => {
   before(fixture);
   after(() => rmSync(dir, { recursive: true, force: true }));
+
+  test("previewOrigin: false keeps previews on the app's origin, whatever the SDK's default", async () => {
+    const outDir = join(dir, "out-same-origin");
+    const bundleOf = async (o) => {
+      await build({ configFile: false, root: join(dir, "app"), logLevel: "silent", plugins: [plugin({ copy: false, ...o })], build: { outDir, emptyOutDir: true, minify: false } });
+      const assets = join(outDir, "assets");
+      return readdirSync(assets).map((f) => readFileSync(join(assets, f), "utf8")).join("");
+    };
+    assert.match(await bundleOf({ previewOrigin: false }), / preview = \{\s*serviceWorker: urls\.serviceWorker,\s*scope: "\/",\s*relay: false\s*\}/);
+    assert.match(await bundleOf({}), / preview = \{\s*serviceWorker: urls\.serviceWorker,\s*scope: "\/"\s*\}/);
+  });
 
   test("copies the assets under the base", async () => {
     const outDir = join(dir, "out");

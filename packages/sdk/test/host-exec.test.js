@@ -128,6 +128,46 @@ test("node runs on the host: output, exit code, env, cwd, pid, a session per pro
   await pod.dispose();
 });
 
+test("worker_threads: a thread is a Worker booted as one, with the process's pid; it ends with thread-end or the process", async () => {
+  const { pod, be, workers } = await boot({ pool: 0, uid: 1000, gid: 1000 });
+  const r = await pod.exec("node", js(["thread", "hello"]), { cwd: "/workspace/app" });
+  assert.equal(r.code, 0, r.stderr);
+  const [answer, exit] = r.stdout.trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(answer.got, "hello");
+  assert.deepEqual([answer.tid, answer.name, answer.cwd, answer.bcPrefix, answer.env], [1, "T", "/workspace/app", "p:", { A: "1" }]);
+  assert.deepEqual(answer.argv, ["/usr/local/bin/node", "--x"]);
+  assert.deepEqual(answer.mounts, ["/workspace"]);
+  assert.equal(exit.code, 3);
+  // The process's Worker and the thread's, each with its own session of the same identity.
+  assert.equal(workers.made.length, 2);
+  assert.deepEqual(be.opened.map((o) => o.identity), [{ uid: 1000, gid: 1000 }, { uid: 1000, gid: 1000 }]);
+  await until(() => workers.made.every((w) => w.terminated));
+  // A thread still running when its process ends is retired with it.
+  const p = pod.spawn("node", js(["thread", "hang"]));
+  await new Promise((res) => setTimeout(res, 300));
+  assert.equal((await p.exit).code, 0);
+  await until(() => workers.made.length === 4 && workers.made.every((w) => w.terminated));
+  await pod.dispose();
+});
+
+test("maxThreads: a thread past it is refused as node reports one that could not start", async () => {
+  const { pod, workers } = await boot({ pool: 0, maxThreads: 1 });
+  // One thread that stays (its process waits), then a second one: refused, its Worker never made.
+  const first = pod.spawn("node", js(["thread", "hang"], ["sleep", 400]));
+  await until(() => workers.made.length === 2);
+  const r = await pod.exec("node", js(["thread", "x"]));
+  const refused = JSON.parse(r.stdout.trim().split("\n")[0]).refused;
+  assert.deepEqual([refused.type, refused.code, refused.error], ["exit", 1, "ERR_WORKER_INIT_FAILED"]);
+  assert.match(refused.reason, /at most 1 worker threads/);
+  assert.equal(workers.made.length, 3);
+  await first.exit;
+  // Its slot is free again once the first thread went with its process.
+  await until(() => workers.made.every((w) => w.terminated));
+  const again = await pod.exec("node", js(["thread", "y"]));
+  assert.equal(JSON.parse(again.stdout.trim().split("\n")[0]).got, "y");
+  await pod.dispose();
+});
+
 test("host shares: a session of each per process, mounted at its prefix; cwd there runs on the host", async () => {
   const be = backend();
   const shareOpened = [];
@@ -313,6 +353,20 @@ test("routing: what the host cannot run goes to the guest with a fallback event"
   await pod.dispose();
 });
 
+test("docs/host-exec.md: the pod.hostExec example", async () => {
+  const { pod } = await boot();
+  const events = [];
+  assert.deepEqual(pod.hostExec.status, { node: "on", runners: ["node"] });
+  pod.hostExec.on("fallback", (e) => events.push(e));
+  const p = pod.spawn("node", ["--inspect", "server.js"], { cwd: "/workspace/app" });
+  assert.equal(p.runner, "guest");
+  assert.deepEqual(events, [{ pid: null, argv: ["node", "--inspect", "server.js"], reason: "node option --inspect", rerun: false }]);
+  pod.hostExec.enabled = false;
+  assert.equal(pod.spawn("node", ["server.js"], { cwd: "/workspace/app" }).runner, "guest");
+  assert.equal(events.length, 1);
+  await pod.dispose();
+});
+
 test("routeTopLevel", () => {
   const ctx = { execPath: "/usr/local/bin/node", commands: { node: [], npm: ["/npm-cli.js"] }, workspace: "/workspace" };
   assert.deepEqual(routeTopLevel({ command: "node", args: ["-e", "--inspect"] }, ctx), { runner: "host", argv: ["/usr/local/bin/node", "-e", "--inspect"], cwd: "/workspace" });
@@ -352,6 +406,32 @@ test("maxProcesses: more processes wait for one to exit", async () => {
   assert.deepEqual(await a.exit, { code: null, signal: "SIGTERM" });
   assert.equal(await new Response(b.stdout).text(), "b");
   assert.equal((await b.exit).code, 0);
+  await pod.dispose();
+});
+
+test("the guest's fallback tables (image's, learned) go to every host process for its node children", async () => {
+  const be = backend();
+  await be.fs.mkdir("/etc/webpod", { recursive: true });
+  await be.fs.writeFile("/etc/webpod/host-exec.json", JSON.stringify({ guest: ["next", "**/node-gyp/**"] }));
+  await be.fs.mkdir("/root/.cache/webpod", { recursive: true });
+  await be.fs.writeFile("/root/.cache/webpod/host-exec-fallback.json", JSON.stringify({ guest: ["vitest", "next"] }));
+  await be.fs.mkdir("/workspace", { recursive: true });
+  const workers = hostWorkers();
+  const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "mock", createWorker: workers.create, preflight: ok, pool: 0 } });
+  assert.deepEqual(JSON.parse((await pod.exec("node", js(["info"]))).stdout).guest, ["next", "**/node-gyp/**", "vitest"]);
+  const child = { runner: "node", argv: ["node", "-e", JSON.stringify([["info"]])] };
+  const r = JSON.parse((await pod.exec("node", js(["spawn", child]))).stdout.trim());
+  assert.deepEqual(JSON.parse(r.stdout).guest, ["next", "**/node-gyp/**", "vitest"]);
+  await pod.dispose();
+});
+
+test("a child's children end with it: an orphan would hold its Worker and slot for good", async () => {
+  const { pod, workers } = await boot({ pool: 0, sources: false });
+  // top -> mid -> a grandchild that waits for stdin; mid exits once the grandchild runs, then top.
+  const mid = { runner: "node", argv: ["node", "-e", JSON.stringify([["spawnNoWait", ["node", "-e", JSON.stringify([["cat"]])]], ["sleep", 1500], ["exit", 0]])] };
+  const r = await pod.exec("node", js(["spawn", mid]));
+  assert.equal(JSON.parse(r.stdout.trim()).code, 0);
+  await until(() => workers.made.length === 3 && workers.made.every((w) => w.terminated));
   await pod.dispose();
 });
 
@@ -439,6 +519,14 @@ test("a Worker that cannot boot: the process runs in the guest; a crash exits 70
   await c.pod.dispose();
 });
 
+test("pooled Workers that never boot: a spawn tries a few, then runs in the guest (no endless refill)", async () => {
+  const { pod, workers } = await boot({ pool: 1 }, { workerData: { failBoot: true } });
+  const r = await pod.exec("node", js(["exit", 0]), { stdin: "guest ran it" });
+  assert.equal(r.stdout, "guest ran it");
+  assert.ok(workers.made.length <= 6, String(workers.made.length));
+  await pod.dispose();
+});
+
 test("node-lib.json: fetched once for the Workers; the default one may fail (each Worker fetches its own), a given one may not", async (t) => {
   const real = globalThis.fetch;
   const asked = [];
@@ -452,7 +540,7 @@ test("node-lib.json: fetched once for the Workers; the default one may fail (eac
   const a = await boot({ workerUrl: "https://x.example/ok/worker.js", pool: 0 });
   assert.equal((await info(a.pod)).sources, true);
   assert.equal((await info(a.pod)).sources, true);
-  assert.deepEqual(asked, ["https://x.example/ok/node-lib.json"]);
+  assert.deepEqual(asked.filter((u) => u.endsWith(".json")), ["https://x.example/ok/node-lib.json"]);
   await a.pod.dispose();
   const b = await boot({ workerUrl: "https://x.example/missing/worker.js", pool: 0 });
   const without = await info(b.pod);
@@ -467,6 +555,63 @@ test("node-lib.json: fetched once for the Workers; the default one may fail (eac
   assert.equal(c.workers.made.length, 0);
   assert.equal(events[0].rerun, true);
   assert.match(events[0].reason, /sources https:\/\/x\.example\/missing\/node-lib\.json: HTTP 404/);
+  await c.pod.dispose();
+});
+
+test("unix sockets: listeners by key, a MessagePort between the two processes, ECONNREFUSED, the other end told when one goes", async () => {
+  const { pod } = await boot({ pool: 0 });
+  const td = new TextDecoder();
+  const lines = (p) => {
+    const reader = p.stdout.getReader();
+    let buf = "";
+    return async () => {
+      while (!buf.includes("\n")) buf += td.decode((await reader.read()).value);
+      const i = buf.indexOf("\n");
+      const line = buf.slice(0, i);
+      buf = buf.slice(i + 1);
+      return line;
+    };
+  };
+  const listener = pod.spawn("node", js(["unix-listen", "/workspace/s.sock"], ["hang"]), { stdin: "" });
+  assert.match(await lines(listener)(), /^\{"req":\d+\}$/);
+  const lpid = await listener.pid;
+  assert.equal((await pod.exec("node", js(["unix-connect", "/workspace/s.sock"]))).stdout, `got hello from ${lpid}\n`);
+  assert.equal((await pod.exec("node", js(["unix-connect", "/workspace/none.sock"]))).stdout, '{"error":"ECONNREFUSED"}\n');
+  // A connection held open while its listener's process is killed: its process is told.
+  const holder = pod.spawn("node", js(["unix-connect", "/workspace/s.sock", "hold"]), { stdin: "" });
+  const next = lines(holder);
+  assert.equal(await next(), `got hello from ${lpid}`);
+  listener.kill("SIGKILL");
+  assert.equal(await next(), "gone");
+  assert.equal((await holder.exit).code, 0);
+  // Its listener went with it.
+  assert.equal((await pod.exec("node", js(["unix-connect", "/workspace/s.sock"]))).stdout, '{"error":"ECONNREFUSED"}\n');
+  await pod.dispose();
+});
+
+test("npm's tree: tree.bin next to the Worker by default, if there is one; a given one", async (t) => {
+  const real = globalThis.fetch;
+  const asked = [];
+  const bin = new Uint8Array([1, 2, 3]);
+  globalThis.fetch = async (url) => (asked.push(String(url)), String(url).includes("/ok/") ? new Response(bin) : new Response("", { status: 404 }));
+  t.after(() => (globalThis.fetch = real));
+  const info = async (pod) => JSON.parse((await pod.exec("node", js(["info"]))).stdout);
+  const a = await boot({ workerUrl: "https://x.example/ok/worker.js", sources: false, pool: 0 });
+  assert.equal((await info(a.pod)).tree, true);
+  assert.deepEqual(asked, ["https://x.example/ok/tree.bin"]);
+  await a.pod.dispose();
+  // None there: node still runs on the host, without a tree, and the log says so.
+  const logs = [];
+  const b = await boot({ workerUrl: "https://x.example/missing/worker.js", sources: false, pool: 0, onLog: (level, text) => logs.push([level, text]) });
+  const without = await info(b.pod);
+  assert.equal(without.tree, false);
+  assert.ok(logs.some(([level, text]) => level === "warn" && /no npm tree .*missing\/tree\.bin: HTTP 404/.test(text)), JSON.stringify(logs));
+  await b.pod.dispose();
+  // A given one is fetched instead.
+  asked.length = 0;
+  const c = await boot({ workerUrl: "https://x.example/missing/worker.js", tree: "https://cdn.example/ok/npm-tree.bin", sources: false, pool: 0 });
+  assert.equal((await info(c.pod)).tree, true);
+  assert.deepEqual(asked, ["https://cdn.example/ok/npm-tree.bin"]);
   await c.pod.dispose();
 });
 

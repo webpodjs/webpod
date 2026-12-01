@@ -170,7 +170,8 @@ fn glob(pattern: &str, path: &str) -> bool {
 }
 
 /// The fallback tables ({ "guest": [pattern] }): the image's, the project's, the learned one. A
-/// pattern with a \`/\` is a glob on the entry's real path, one without names its package or file.
+/// pattern with a \`/\` is a glob on the entry's real path, one without names its package or file;
+/// \`@scope/name\` is a package too (the SDK learns scoped packages so).
 fn listed(script: &str, root: &Path, home: Option<&str>) -> Option<String> {
     let mut tables = vec![
         root.join("etc/webpod/host-exec.json"),
@@ -200,7 +201,8 @@ fn listed(script: &str, root: &Path, home: Option<&str>) -> Option<String> {
             .flatten()
             .filter_map(|p| p.as_str())
         {
-            let hit = if p.contains('/') {
+            let scoped = p.starts_with('@') && p.matches('/').count() == 1;
+            let hit = if p.contains('/') && !scoped {
                 glob(p, script)
             } else {
                 pkg.as_deref() == Some(p) || file == p
@@ -454,6 +456,33 @@ mod tests {
         assert!(listed("/workspace/node_modules/next/dist/bin/next", &root, None).is_some());
         assert!(listed("/workspace/tools/gen.js", &root, None).is_some());
         assert!(listed("/workspace/app.js", &root, None).is_none());
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    /// docs/host-exec.md's example table, and a file name.
+    #[test]
+    fn docs_table() {
+        let root = std::env::temp_dir().join(format!("webpod-shim-docs-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("workspace/.webpod")).unwrap();
+        std::fs::write(
+            root.join("workspace/.webpod/host-exec.json"),
+            r#"{ "guest": ["prisma", "@my-org/codegen", "/workspace/scripts/**", "build"] }"#,
+        )
+        .unwrap();
+        for hit in [
+            "/workspace/node_modules/prisma/build/index.js",
+            "/workspace/node_modules/@my-org/codegen/bin/cli.js",
+            "/workspace/scripts/db/seed.mjs",
+            "/workspace/tools/build.mjs",
+        ] {
+            assert!(listed(hit, &root, None).is_some(), "{hit}");
+        }
+        for miss in [
+            "/workspace/node_modules/@my-org/other/cli.js",
+            "/workspace/app/scripts/x.js",
+        ] {
+            assert!(listed(miss, &root, None).is_none(), "{miss}");
+        }
         std::fs::remove_dir_all(root).ok();
     }
 }

@@ -1,0 +1,317 @@
+# Host processes (experimental)
+
+`node`, `npm` and `npx` can run in the browser's own JavaScript engine instead of in the pod's
+emulated Linux: a 154-package `npm install` takes 4 to 8 s (Firefox: 20 s) instead of 2 to 10
+minutes, and `vite dev` answers in 2 s and updates in 50 to 100 ms (numbers below). The pod stays
+the same: host processes use its files, its network and its ports, and every other program (a
+shell, `git`, a compiler) still runs in the guest. It is off by default; without `hostExec` nothing
+changes.
+
+This is an experimental feature of 0.2.0 (`hostExec`). Its API may change, and some of node is not
+there yet ("Known gaps").
+
+## What runs where
+
+A **host process** is one dedicated Worker running Node's own JavaScript library, of the image's
+node (v22.23.5), on webpod's bindings (`@webpodjs/host-exec`):
+
+| | Host processes |
+|---|---|
+| Files | the guest's `/workspace`, through the FS Worker and live: what the guest writes there is visible at once, and the other way round. `$HOME` (`/root`) and `/tmp` are shared with the guest when the image declares host shares (`node-fast`, below), read-only otherwise. The rest of `/` is a read-only tree with npm's files |
+| Network | sockets go through the pod's net Worker: the guest's routes, deny rules, CORS proxy and relay |
+| Ports | the guest's port space: a host process listening on 5173 holds that port in the guest too (`curl localhost:5173` there reaches it), and previews and `pod.fetch` reach it; a host process's `localhost:<port>` reaches the guest's servers |
+| Children | a node child (a script whose shebang is node, `sh -c` of one simple command that runs one) is another host process, a `fork()` child too, with its IPC channel, and a `worker_threads` thread a Worker of its own; esbuild, rollup, rolldown and lightningcss run as their wasm builds; anything else (shell scripts, `git`, native programs) runs in the guest, with its stdio, exit code and signals passed through |
+| Exit | exit codes and signals as node's; a process that meets something host mode cannot do runs again in the guest if nothing visible happened yet, else it exits with code 70 (below) |
+
+Host processes start in two ways:
+
+- **From the app**: `pod.spawn` and `pod.exec` of `node`, `npm` or `npx`, with a cwd under
+  `/workspace` (the default) or a host share. The process's `runner` says `"host"` or `"guest"`.
+- **From the guest**, with an image that has host mode (`node-fast`, below): a `node` started
+  there (a terminal, an npm script, a `#!/usr/bin/env node` bin) runs on the host through the
+  image's node shim, with its terminal, stdin, signals and exit code passed through.
+
+## The pieces
+
+A release has them, prebuilt for its engine and SDK (`docs/deploy.md`, "Release assets"); an app
+on the default execution origin (`webpodexec.top`, below) needs none of them, it serves this
+version's.
+
+| Release asset | |
+|---|---|
+| `webpodjs-host-exec-<version>.tgz` | `@webpodjs/host-exec`: the host process Worker (`dist/worker.js`, with Node's lib in `node-lib.json`). Packed, not published to npm: `npm install` the file |
+| `webpod-npm-tree-<version>.bin` | npm's tree: what host processes see at `/` besides the shares, the `node` image's own npm (`release.json`'s `npmTree`). Without it `node` runs and `npm` does not |
+| `webpod-image-node-fast-<version>.tar.zst` | the `node-fast` image (below): for node started in the guest, and a writable `$HOME` and `/tmp`. With the `node` image, `pod.spawn` of node, npm and npx runs on the host too |
+
+From this repository: `npm run build -w @webpodjs/host-exec` (it downloads Node's source once,
+`packages/host-exec/README.md`), `images/build.sh node-fast` (`ENGINE=<engine dist>` for its boot
+snapshot, `images/README.md`), and the tree packed from an npm of the image's node (10.9.x) by
+`packages/host-exec/test/npm-tree.mjs`:
+
+```sh
+npm pack npm@10.9.9 && tar -xzf npm-10.9.9.tgz # package/: npm with its bundled dependencies
+node packages/host-exec/test/npm-tree.mjs package /usr/local/lib/node_modules/npm npm-tree.bin
+```
+
+## Turning it on
+
+The page must be cross-origin isolated, as for any pod (`docs/deploy.md`, "Headers").
+
+### With the vite plugin
+
+```js
+// vite.config.js
+import webpod from "@webpodjs/vite-plugin";
+
+export default {
+  plugins: [webpod({
+    engine: "./webpod/engine",
+    images: { "node-fast": "./webpod/images/node-fast" },
+    // npm's tree; the Worker is the installed @webpodjs/host-exec's (or dir: its dist/)
+    hostExec: { tree: "./webpod/webpod-npm-tree-0.2.0.bin" },
+    // vite build: where dist-exec/ will be hosted (another site than the app's), and the app's origins
+    // executionOrigin: { url: "https://exec.example-sandbox.net/", hosts: ["https://app.example.com"] },
+  })],
+};
+```
+
+```js
+// in the app
+import { bootPod } from "virtual:webpod";
+
+const pod = await bootPod({ hostExec: { node: true } });
+pod.hostExec.status; // { node: "on", runners: ["node"] }
+const r = await pod.exec("npm", ["install"], { cwd: "/workspace/app" });
+```
+
+The plugin serves the Worker and the tree next to the engine and turns its `executionOrigin` on:
+under `vite dev` and `vite preview` the pod runs on port + 2 of the other loopback name, and `vite
+build` writes `dist-exec/` for a host of its own (`docs/deploy.md`, "Execution origin").
+`bootPod` fills in the Worker's and the tree's URLs, shares all of `/workspace` with host processes
+(`localPaths: []`) and gives the FS Worker the image's host shares. `executionOrigin: false`, in
+the plugin's options or `bootPod`'s, runs host processes in the app's page instead: only for code
+you trust (below).
+
+### With the SDK
+
+```js
+import { Pod } from "@webpodjs/sdk";
+
+const pod = await Pod.boot({
+  // No executionOrigin: Pod.defaultExecutionOrigin. Its page resolves the URLs:
+  // https://webpodexec.top/webpod/v<SDK version>/sdk/exec-frame.html serves this version's engine,
+  // Workers, host-exec with npm's tree, and the built-in images.
+  engine: {
+    manifestUrl: "../engine/engine-manifest.json",
+    fs: {
+      url: "../fs-worker/worker.js",
+      init: {
+        podId: "app",
+        imageUrl: "../images/node-fast/root.erofs",
+        manifestUrl: "../images/node-fast/root.erofs.wpim",
+        dataSize: 2 ** 31, // bootPod's, as the boot snapshot's
+        workspace: { localPaths: [] },
+        shares: ["webpod-home", "webpod-tmp"],
+      },
+    },
+    net: { url: "../net-worker/worker.js" },
+    bootSnapshot: "../images/node-fast/boot/",
+  },
+  hostExec: { node: true, onLog: (level, text) => console.log(level, text) },
+});
+```
+
+- **Where the pod runs.** With `hostExec.node` and no `executionOrigin` the pod runs in
+  `Pod.defaultExecutionOrigin`. Set `executionOrigin` to your own deployment of the SDK's
+  `exec-frame.html` (`docs/deploy.md`) to use that one, or to `false` to run the pod and its host
+  processes in the app's page. A boot that fails says where it went and how to choose.
+- **In an execution origin** the Worker is its `host-exec/worker.js` and npm's tree its
+  `host-exec/tree.bin` unless `workerUrl` and `tree` say otherwise (`webpodexec.top` and the vite
+  plugin's `dist-exec/` have both). Options cross as data: `workerUrl`, `tree` (a URL the frame's
+  page can fetch, or an `ArrayBuffer`) and `sources` are resolved there, `onLog` stays in the app;
+  `createWorker`, `preflight` and `sources: false` are refused. In the app's page
+  (`executionOrigin: false`) `workerUrl` is required.
+- **The whole workspace is shared**: `workspace: { localPaths: [] }` in the FS Worker's init. By
+  default `node_modules` stays on the guest's data disk, where host processes would not see it;
+  `status` then says so.
+- **`$HOME` and `/tmp`**: `node-fast`'s host shares (`init.shares`, its `build.json`'s), without
+  which its boot snapshot does not resume either. With the `node` image they are read-only to host
+  processes: point `npm_config_cache` (and `TMPDIR`) into `/workspace` (`hostExec.env`).
+
+`hostExec`'s options (`HostExecOptions` in the SDK's types has them all):
+
+| Option | |
+|---|---|
+| `node` | `true`: `node`, `npm` and `npx` run on the host (default false) |
+| `workerUrl` | `@webpodjs/host-exec`'s `dist/worker.js`: required with `node` in the app's page; in an execution origin, its `host-exec/worker.js` by default |
+| `tree` | npm's tree at `/`: a URL or an `ArrayBuffer` (default: `tree.bin` next to the Worker, if there is one) |
+| `sources` | Node's lib, fetched once and shared by the Workers (default: `node-lib.json` next to the Worker) |
+| `pool` | Workers booted ahead for the next processes (default 1) |
+| `maxProcesses` | host processes at once; more wait (default 8, 4 on phones and small devices) |
+| `maxThreads` | their `worker_threads` threads at once; one more fails to start (default twice `maxProcesses`) |
+| `env` | their environment, under each spawn's own `env` (`PATH` and `HOME=/root` by default) |
+| `uid`, `gid` | the identity of the app's host processes (default 0:0) |
+| `execPath`, `commands` | node's path in the image (`/usr/local/bin/node`) and the commands that run as host node (`node`, `npm`, `npx`) |
+| `onLog` | `(level, text)`: what the controller reports (fallbacks, Workers that failed) |
+
+### `pod.hostExec`
+
+```js
+pod.hostExec.status; // { node: "on" | "off" | "unavailable", reason?, runners }
+pod.hostExec.on("fallback", ({ pid, argv, reason, rerun }) => console.warn(argv.join(" "), reason));
+const p = pod.spawn("node", ["--inspect", "server.js"], { cwd: "/workspace/app" });
+p.runner; // "guest": --inspect needs regular node (a fallback, pid null)
+pod.hostExec.enabled = false; // processes started from now on run in the guest; running ones go on
+```
+
+`status.node` is `"unavailable"`, with the reason, when the page is not cross-origin isolated (or
+lacks `SharedArrayBuffer` or Workers), the pod has no workspace, or the workspace keeps
+`localPaths`; everything then runs in the guest. A `fallback` event says that a process meant for
+the host runs in the guest:
+
+- **At its start** (`pid: null`, `rerun: false`): a node option host mode does not run with
+  (`--inspect*`, `--prof`, `--cpu-prof`, `--jitless`,...), a `pty`, a `user`, a cwd outside
+  `/workspace` and the shares, or `WEBPOD_NODE: "guest"` in its `env`.
+- **While it runs**, when it does what host mode cannot (a native addon without a wasm build, an
+  API not there yet): with nothing visible done yet (no output, file change, child or socket) it
+  runs again in the guest from the start, stdin replayed (`rerun: true`); otherwise it ends with
+  exit code 70 and `webpod: <reason>; this program needs regular node (WEBPOD_NODE=guest)` on
+  stderr (`rerun: false`).
+
+## The `node-fast` image
+
+`node-fast` is the `node` image (the same `node:22-alpine`) with host mode: a `node` started
+anywhere in the guest runs on the host when the pod has `hostExec: { node: true }`, and in the
+guest otherwise. Without `hostExec` it behaves as `node` (`images/README.md`).
+
+| Path | |
+|---|---|
+| `/usr/local/sbin/node` | the node shim, first in `PATH`: hands the process to the host (`docs/agent-protocol.md`, "Host mode") |
+| `/usr/libexec/webpod/node` | the guest's node, which the shim runs for what stays in the guest |
+| `/usr/local/bin/node` | node's binary: a script that names it runs in the guest |
+| `/etc/webpod/host-exec.json` | the image's fallback table |
+
+The shim runs the guest's node, in place of itself, when `WEBPOD_NODE=guest` is set
+(`WEBPOD_NODE=guest npm test`), when the process has an IPC channel (forked by the guest's node),
+a node option host mode does not know (on its command line or in `NODE_OPTIONS`), no script (the
+REPL, a script on stdin), a cwd or a script outside what host processes see, or a script a
+fallback table lists, and when the pod has no host mode. `WEBPOD_NODE_TRACE=1` prints why.
+
+**Host shares.** `node-fast` declares `webpod-home` and `webpod-tmp` (`images/node-fast/shares`, its
+`build.json`'s `shares`): with `hostExec`, the guest and host processes mount them at `/root` and
+`/tmp`, so both see the same files there (npm's cache in `~/.npm`). `/root` is kept in OPFS (per
+pod); `/tmp` is in memory, at most 512 MiB, and goes with the page; the guest's `/tmp` is then this
+share too, slower than tmpfs for programs that make many temporary files. Without `hostExec` the
+guest's `/root` and `/tmp` are as in `node` (`packages/fs-worker/README.md`, "Host shares").
+
+### Fallback tables
+
+A node program that host mode runs wrongly can be sent to the guest by name, in three tables, each
+`{ "guest": [pattern,...] }`. The shim reads them for node started in the guest, and host
+processes for the node children they start (`npm test`, `npx vitest`):
+
+| Table | Written by |
+|---|---|
+| `/etc/webpod/host-exec.json` | the image: `next` (`AsyncLocalStorage` does not follow `await`), `**/node-gyp/**` (native builds) and what host mode does not run yet, each with its reason in `images/README.md` |
+| `/workspace/.webpod/host-exec.json` | the project |
+| `$HOME/.cache/webpod/host-exec-fallback.json` | the SDK: a program the shim started that fell back at run time is added, and runs in the guest from then on |
+
+A package name (`next`, `@scope/name`) matches the scripts in that package (`node_modules/<name>/`),
+a name without `/` also the script's file name without its extension (`build` for
+`tools/build.mjs`), and any other pattern with a `/` is a glob on the script's real path (`*` within
+a path segment, `**` across). For example:
+
+```json
+{ "guest": ["prisma", "@my-org/codegen", "/workspace/scripts/**"] }
+```
+
+`pod.spawn` of node itself does not read them: give it `WEBPOD_NODE: "guest"` in its `env` (its
+children inherit it).
+
+## Security
+
+What host processes run is the code `npm install` brings, install scripts included: arbitrary
+JavaScript, in Workers of whatever origin hosts them. In the app's page they would have its
+privileges: its OPFS and IndexedDB, same-origin requests with its cookies. So:
+
+- **A pod with host processes runs in an execution origin by default**: a cross-origin,
+  cross-origin isolated iframe on a site of its own (`docs/deploy.md`, "Execution origin").
+  Nothing there can read the app's storage, cookies or DOM, and neither the guest's nor the host
+  processes' requests may reach the app's origin. Its storage is partitioned by the embedding site
+  (WebKit gives it a tenth of the quota).
+- **Host process Workers may send no request**: their scripts are served with
+  `Content-Security-Policy: default-src 'self'; script-src 'self' blob: 'unsafe-eval'
+  'wasm-unsafe-eval'; connect-src 'none'`, so `fetch`, `WebSocket`, `XMLHttpRequest` and
+  `EventSource` are blocked whatever npm's code does; their sockets go through the net Worker,
+  under its routes and deny rules.
+- **`executionOrigin: false`** runs them in the app's page, with the app's privileges: only for
+  code you trust (your own scripts, a locked set of dependencies).
+- **Deploy the execution origin first.** `webpodexec.top` serves each SDK version under its own
+  path; your own execution origin is deployed before the app whose SDK or build names it
+  (`docs/deploy.md`, "Hosting it"; `docs/release.md`): until then its pods fail to boot with
+  `ENGINE_UNAVAILABLE`.
+
+## Differences from node in the guest
+
+| | Host processes |
+|---|---|
+| Process tree | one the app started has no pid in the guest (`ps` does not list it); one the shim started has the shim's pid; when a host process ends, its children end with it, detached ones too (no init adopts them) |
+| Signals | a process the shim started gets its signals (Ctrl-C, `kill` in the guest): its handlers run; the app's host processes (`p.kill()`) and the node children of host processes end at any signal, as by the signal's default action; SIGSTOP and SIGTSTP do not stop them |
+| Terminal | the app's host processes have no TTY (`pty` runs in the guest): start interactive CLIs (`npm init`) from a terminal in the guest |
+| Environment | the app's host processes get `PATH`, `HOME`, `hostExec.env` and the spawn's `env`, not the image's environment |
+| `/proc`, `os` | no `/proc/self` of their own; `os.cpus()` is the device's cores, memory figures are estimates |
+| File system | the same files; `fs.watch` reports the FS Worker's change events (the guest's, the page's and other processes' changes too), not inotify's |
+| Locks | `flock` excludes between guest processes, not between the guest and host processes |
+| IPC | `fork()` and `stdio: "ipc"` between host processes, `json` and `advanced` serialization; no handles (`send(message, socket)`); a child with a channel that would run in the guest makes its parent fall back |
+| Unix sockets | between host processes, on any path; a guest's socket file is ECONNREFUSED to a host process, and the other way round |
+| Threads | `worker_threads`: each thread a Worker of its own (about 170 ms to start), with `workerData`, ports, `receiveMessageOnPort`, `SHARE_ENV` and shared memory; `resourceLimits` are ignored, heap snapshots unsupported |
+| ES modules | `import` of a graph with a cycle falls back to the guest; `require()` of an ES module as node 22's (top-level await: `ERR_REQUIRE_ASYNC_MODULE`) |
+| Timing | `process.nextTick` and Promise ordering is close to node's, not exact; `AsyncLocalStorage` does not follow `await` |
+| Stacks | as node's on V8 (Chromium); on JavaScriptCore (Safari) `Error.stack` is JSC's, and an uncaught error is printed in V8's shape |
+| Native addons | only those with a wasm build host mode knows (rollup, rolldown, lightningcss; esbuild's binary), fetched from the npm registry into `/workspace/.webpod/cache/npm-wasm`; others (node-gyp builds) fall back |
+| Synchronous calls | a process in `execSync` / `spawnSync` serves no connection meanwhile (as node) |
+
+## Known gaps
+
+The task that closes one updates this list when it is merged:
+
+- ES module graphs with an import cycle do not load on the host yet (they run in the guest).
+- Firefox delivers no `SharedArrayBuffer` over a `MessagePort` between Workers: there one crosses
+  between threads only in `workerData` and the messages sent before the thread starts.
+
+## Performance
+
+`npm install` of the fixture (vite 6 + react 19 + eslint, 154 packages, with
+its lockfile), empty npm cache, a new pod each run, cold phase. Each
+row is one machine on one day: compare within a row.
+
+| | guest's node | host, in the page | host, in an execution origin | WebContainers 1.6.4 |
+|---|---|---|---|---|
+| Chromium 159, Linux, 4 vCPUs | 290 s (272–308) | 6.9 s (6.7–8.4) | | 2.9 s (2.7–3.0) |
+| Chromium 159, Linux, 4 vCPUs | | 6.1 s | 6.4 s | |
+| WebKit 27.2 (Playwright), Linux | | 8.1 s (7.8–8.5) | | |
+| Firefox 159, Linux | 608, 612 s | 20.2, 20.1 s | 17.5, 16.7 s | |
+| Safari 27.2, Mac | 123.5 s | 7.8, 4.0 s | 6.3, 3.9 s | |
+| iOS 26.0 Simulator | 171.3 s | 7.0, 6.7 s | 6.3, 6.9 s | |
+| iOS 18.6 Simulator | 172.3 s | 7.1, 6.7 s | 6.5, 6.6 s | |
+
+Safari and iOS ran 0.1.3's engine and `node` image; Safari's second runs had the tarballs in the
+browser's HTTP cache. Host npm's `node_modules` is the same as native npm's: types, modes, links,
+the sha1 of every file and the lockfile (`packages/host-exec/test/run.mjs --npm`,
+`--ignore-scripts`).
+
+`vite dev` of the same app (the Linux machine above; medians of 2 runs, 4 for the host in
+Chromium; HMR is the median of 3 edits per run):
+
+| | guest's node | host, Chromium | WebContainers | host, WebKit |
+|---|---|---|---|---|
+| spawn → the port answers | 47.2 s | 1.97 s | 2.29 s | 2.04 s |
+| preview → first React render | 54.0 s | 1.55 s | 1.65 s | 1.66 s |
+| HMR: write `App.jsx` → re-render | 1.19 s | 44 ms | 50 ms | 71 ms |
+
+Firefox 159: spawn → first render 4.95, 5.66 s on the host
+(guest: 174, 186 s), HMR 95, 106 ms (guest: 2.79, 2.87 s). There host processes' JavaScript runs
+about half as fast as in Chromium (SpiderMonkey on Node's lib and webpod's bindings; the registry
+requests and the 9P round trips are not slower), hence its `npm install`.
+
+ has the conditions and the raw results.

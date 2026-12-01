@@ -1,6 +1,15 @@
 import { WebPodError } from "../errors.js";
+import { VERSION } from "../version.js";
 import type { NetPortSink } from "./protocol.js";
 import { PREVIEW_SEGMENT } from "./protocol.js";
+
+/**
+ * The SDK's own preview origins for this version (deploy/webpodsandbox-top): an origin per preview,
+ * on a site of its own, which any app may embed (docs/deploy.md, "Previews and isolation").
+ * Unreleased builds (VERSION 0.0.0, which webpodsandbox.top does not serve) keep previews on the
+ * app's origin.
+ */
+export const DEFAULT_PREVIEW_RELAY: string | false = VERSION === "0.0.0" ? false : `https://{id}.webpodsandbox.top/v${VERSION}/preview-relay.html`;
 
 export interface ExposeOptions {
   /**
@@ -19,8 +28,9 @@ export interface ExposeOptions {
    * Without `{id}`, previews of all pods share that origin
    * (`http://localhost:5174/preview-relay.html` next to an app on `http://localhost:5173`).
    * That origin serves the relay, its preview service worker and a `webpod-preview.json` listing
-   * the app origins that may use it (`{ "hosts": [...] }`). Without `relay` (or `false`), previews
-   * are served from this origin: only preview code you trust (docs/deploy.md).
+   * the app origins that may use it (`{ "hosts": [...] }`). Default `Pod.defaultPreviewRelay`: the
+   * SDK's own preview origins, one per preview (`DEFAULT_PREVIEW_RELAY`). `false`: previews are served
+   * from this origin (`serviceWorker`, `scope`): only preview code you trust (docs/deploy.md).
    */
   relay?: string | false;
 }

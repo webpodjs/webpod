@@ -82,9 +82,11 @@ match (`scripts/release/build-assets.sh`, `.github/workflows/release.yml`):
 | Asset | What |
 |---|---|
 | `webpod-engine-qemu-wasm-X.Y.Z.tar.zst` | the engine dist (`engine-manifest.json` and the files it names). QEMU-Wasm is GPL-2.0, distributed separately from the Apache-2.0 packages |
-| `webpod-image-<name>-X.Y.Z.tar.zst` | built-in images (`base`, `node`, `python`): `root.erofs`, `.wpim`, `.wpz`, `image.json`, `build.json` and `boot/` (a boot snapshot for this release's engine) |
+| `webpod-image-<name>-X.Y.Z.tar.zst` | built-in images (`base`, `node`, `node-fast`, `python`): `root.erofs`, `.wpim`, `.wpz`, `image.json`, `build.json` and `boot/` (a boot snapshot for this release's engine). `node-fast` (from 0.2.0) is `node` for host processes (`docs/host-exec.md`) |
 | `webpodjs-<package>-X.Y.Z.tgz` | the npm packages: `@webpodjs/sdk`, `react`, `vite-plugin`, `fs-worker`, `net-worker`, `abi` |
-| `release.json`, `SHA256SUMS` | the index (engine build id, images, the engine each boot snapshot is bound to) and checksums |
+| `webpodjs-host-exec-X.Y.Z.tgz` | `@webpodjs/host-exec` (from 0.2.0): the host processes' node Worker, packed only, not on npm |
+| `webpod-npm-tree-X.Y.Z.bin` | npm's read-only tree for host processes (`hostExec.tree`, from 0.2.0): the node image's own npm |
+| `release.json`, `SHA256SUMS` | the index (engine build id, images, the engine each boot snapshot is bound to, the tree's npm version) and checksums |
 
 ```sh
 v=0.1.0; base=https://github.com/mirrorange/webpod/releases/download/v$v
@@ -191,6 +193,13 @@ service. Nothing leaves the page for this traffic.
 Previews (`pod.net.expose`, `<PodPreview>`) are pages the guest serves, shown in an iframe. Where
 they run decides what they can reach.
 
+**By default** (from 0.2.0 on) they run on the SDK's own preview origins: `relay` defaults to
+`Pod.defaultPreviewRelay`, `https://{id}.webpodsandbox.top/v<version>/preview-relay.html`
+(`DEFAULT_PREVIEW_RELAY`, `deploy/webpodsandbox-top`), an origin per preview on a site of its own that any
+app may embed, as described next. Set `Pod.defaultPreviewRelay` (or `relay`) to a preview origin of your
+own, or to `false` for previews on the app's origin. Unreleased builds of the SDK (`VERSION` 0.0.0, which
+webpodsandbox.top does not serve) default to the app's origin.
+
 **On a preview origin of their own** (`pod.net.expose(port, { relay })`, or the vite plugin's
 `previewOrigin`). The app embeds that origin's relay page in a hidden iframe and hands it a
 `MessagePort`; the relay registers the preview origin's own service worker, which passes preview
@@ -241,7 +250,7 @@ for Netlify and Cloudflare Pages); the app then uses `relay: "<url>preview-relay
   guest's pages cannot reach the app's DOM or storage, but the same site: cookies are shared across
   ports.
 
-**On the app's origin** (without `relay`, the default): the preview service worker serves previews
+**On the app's origin** (`relay: false`; before 0.2.0 the default): the preview service worker serves previews
 under the app's own origin (`<scope>__webpod/<podId>/<port>/`), in an iframe without `sandbox`.
 Whatever the guest serves there, HTML and scripts included, runs as the app:
 
@@ -282,7 +291,7 @@ const pod = await Pod.boot({
     // Paths on the execution origin: its own copies.
     manifestUrl: "/engine/engine-manifest.json",
     // The Workers as data (the arguments of fsWorker() and netWorker()): created there.
-    fs: { url: "/fs-worker/worker.js", init: { podId: "app", imageUrl: "/images/node/root.erofs", manifestUrl: "/images/node/root.erofs.wpim" } },
+    fs: { url: "/fs-worker/worker.js", init: { podId: "app", imageUrl: "/images/node/root.erofs", manifestUrl: "/images/node/root.erofs.wpim", dataSize: 2 ** 31 } },
     net: { url: "/net-worker/worker.js", options: { onLog } },
     onLog,
   },
@@ -331,10 +340,10 @@ const pod = await Pod.boot({
   // No executionOrigin: Pod.defaultExecutionOrigin. URLs are relative to its page.
   engine: {
     manifestUrl: "../engine/engine-manifest.json",
-    fs: { url: "../fs-worker/worker.js", init: { podId: "app", imageUrl: "../images/node/root.erofs", manifestUrl: "../images/node/root.erofs.wpim", workspace: { localPaths: [] } } },
+    fs: { url: "../fs-worker/worker.js", init: { podId: "app", imageUrl: "../images/node/root.erofs", manifestUrl: "../images/node/root.erofs.wpim", dataSize: 2 ** 31, workspace: { localPaths: [] } } },
     net: { url: "../net-worker/worker.js" },
   },
-  hostExec: { node: true, workerUrl: "../host-exec/worker.js", onLog },
+  hostExec: { node: true, onLog },
 });
 ```
 
@@ -349,7 +358,9 @@ host processes then have a writable `$HOME` and `/tmp`, which the guest mounts t
   `fallback` events go over the control channel, `PodProcess.runner` is known at the spawn.
 - `hostExec` crosses as data: `workerUrl`, `tree` (a URL or an `ArrayBuffer`, not a
   `SharedArrayBuffer`) and `sources` are resolved by the frame's page; `onLog` stays in the app;
-  `createWorker`, `preflight` and `sources: false` are refused (`UNSUPPORTED`).
+  `createWorker`, `preflight` and `sources: false` are refused (`UNSUPPORTED`). The Worker defaults
+  to the execution origin's `host-exec/worker.js`, npm's tree to its `host-exec/tree.bin` (the
+  release's `webpod-npm-tree-<version>.bin`; without one, node runs there and npm does not).
 - Their sockets go through the frame's net Worker, under its routes and the `deny` route for the
   app: npm reaches the registry, not the app.
 - The default execution origin of a version answers only once that version is deployed
@@ -407,7 +418,21 @@ pods live in the app's own origin; for a single app nothing changes.
 and iOS, 100 MB in Playwright's WebKit on
 Linux. A storage-heavy pod (images, snapshots, a large data disk) on a small iPhone can hit it
 earlier than the app would. A full origin is `ENOSPC`, in the guest (`No space left on device`)
-and for `pod.fs`, not `EIO`.
+and for `pod.fs`, not `EIO`, also while many small files are written (npm): the write or create
+that finds no room gets it at once, and the workspace goes on working (remove files and write
+again; the few files accepted just before are written at its next sync).
+
+**WebKit counts quota in 1 MiB blocks for each file written through a sync access handle** (its
+data included), which the FS Worker uses for workspace files past 16 KiB, the data disk's chunks
+and the image cache: Safari 27.2, iOS 18.6 and 26.0 (simulators) and Playwright's WebKit on Linux
+alike, top-level and in a cross-site frame. It is not given back when the handle is closed or
+the file removed, only once the page is gone: the next page starts from what the files hold. A
+handle opened only to read costs nothing; `createWritable` costs the bytes written (iOS 18 has no
+`createWritable`). Chromium reserves the same while a handle is open and gives it back on close. So
+one page's session of an execution origin can count a MiB for every object it made, against a
+tenth of the quota (Safari 8.2 GB, the iOS simulators 4.1 GB): in Playwright's 100 MB a pod uses
+about 70 MB as it boots, and an `npm install` fills the rest. `packages/fs-worker/test/quota-cap.html`
+measures it in a browser, top-level or embedded by another site.
 
 ## Storage
 

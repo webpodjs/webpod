@@ -66,7 +66,7 @@ export class ShimBridge {
 
   /** @internal Records the entry in $HOME/.cache/webpod/host-exec-fallback.json, which the shim reads. */
   _learn(m: HostSpawnMsg, pattern: string): void {
-    this.#learning = this.#learning.then(() => learn(this.#c, m, pattern)).catch((e) => this.#c._log("warn", `host-exec: fallback table: ${(e as Error).message}`));
+    this.#learning = this.#learning.then(() => learn(this.#c, m, pattern)).then(() => this.#c._reloadTables()).catch((e) => this.#c._log("warn", `host-exec: fallback table: ${(e as Error).message}`));
   }
 
   #on(m: GuestHostModeMsg): void {
@@ -160,6 +160,7 @@ class ShimProcess {
       tty: m.tty,
       size: this.#size,
       stdinDemand: true,
+      guest: c._guestTable(),
     });
   }
 
