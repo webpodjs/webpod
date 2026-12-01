@@ -119,7 +119,8 @@ fn node_options_words(text: &str) -> Vec<String> {
 }
 
 /// Checks the node options of \`args\` (argv without argv[0]) and NODE_OPTIONS. In
-/// NODE_OPTIONS a word that is no option is passed over, as node does; in argv it is the script.
+/// argv a word that is no option is the script. In NODE_OPTIONS node stops at one and ignores the
+/// rest; this passes over it and checks the rest, so that in doubt the process runs in the guest.
 pub fn plan(args: &[String], node_options: Option<&str>, stdin_tty: bool) -> Plan {
     let mut eval = false;
     let check = |opts: &[String], in_env: bool, eval: &mut bool| -> Result<Option<usize>, String> {

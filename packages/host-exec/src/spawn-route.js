@@ -47,8 +47,9 @@ export function nodeOptionsWords(text) {
 }
 
 /** The node option of argv (after node, up to the script) or of NODE_OPTIONS that host mode does not run with, as the
- * reason the process runs in the guest; null when there is none. In NODE_OPTIONS a word that is no option is passed
- * over, as node does; in argv it is the script. */
+ * reason the process runs in the guest; null when there is none. In argv a word that is no option is the script. In
+ * NODE_OPTIONS node stops at one and ignores the rest; this passes over it and checks the rest, so that in doubt the
+ * process runs in the guest. */
 export function guestNodeOption(args, nodeOptions) {
   const check = (opts, inEnv) => {
     for (let i = 0; i < opts.length; i++) {

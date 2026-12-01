@@ -35,7 +35,8 @@ function nodeOptionsWords(text: string): string[] {
 
 /**
  * The option of argv (node's own, before the script) or NODE_OPTIONS that sends node to the guest, as the reason. In
- * NODE_OPTIONS a word that is no option is passed over, as node does; in argv it is the script.
+ * argv a word that is no option is the script. In NODE_OPTIONS node stops at one and ignores the rest; this passes over
+ * it and checks the rest, so that in doubt the process runs in the guest.
  */
 function guestNodeOption(args: string[], nodeOptions: string | undefined): string | null {
   const check = (opts: string[], inEnv: boolean): string | null => {

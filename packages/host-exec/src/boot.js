@@ -192,8 +192,9 @@ const setBoolean = (options, key, value) => { options[key] = value; if (key.star
 
 /**
  * NODE_OPTIONS as node takes it (ParseNodeOptionsEnvVar, then its options): words at spaces, a double-quoted part one
- * word (a backslash in it escapes the next character); a word that is no option is passed over, an option node does not
- * allow there (eval, envVarSettings) is an error. { options, error }: the options as parseNodeArgv's.
+ * word (a backslash in it escapes the next character); they end at a word that is no option (node ignores the rest). An
+ * option node does not allow there (eval, envVarSettings, --) or without its value is an error. { options, error }: the
+ * options as parseNodeArgv's.
  */
 export function parseNodeOptions(text, info) {
   if (!text) return { options: {} };
@@ -210,16 +211,16 @@ export function parseNodeOptions(text, info) {
   const options = {};
   for (let i = 0; i < words.length; i++) {
     const w = words[i];
-    if (!w.startsWith("-") || w === "-") continue;
+    if (!w.startsWith("-") || w === "-") break;
     const eq = w.startsWith("--") ? w.indexOf("=") : -1, raw = eq > 0 ? w.slice(0, eq) : w;
     const name = info?.aliases.get(raw)?.[0] ?? raw;
     const negated = !info?.options.has(name) && name.startsWith("--no-") && info?.options.get("--" + name.slice(5))?.type === OPTION_BOOLEAN;
     const key = negated ? "--" + name.slice(5) : name, o = info?.options.get(key);
-    if (EVAL_OPTIONS.has(name) || o?.envVarSettings === 1) return { options: {}, error: raw + " is not allowed in NODE_OPTIONS" };
+    if (w === "--" || EVAL_OPTIONS.has(name) || o?.envVarSettings === 1) return { options: {}, error: raw + " is not allowed in NODE_OPTIONS" };
     if (!o || o.type === OPTION_NOOP || o.type === OPTION_V8) continue;
     if (o.type === OPTION_BOOLEAN) { setBoolean(options, key, !negated); continue; }
     const value = eq > 0 ? w.slice(eq + 1) : words[++i];
-    if (value === undefined) break;
+    if (!value || (eq < 0 && value.startsWith("-"))) return { options: {}, error: w + " requires an argument" };
     if (o.type === OPTION_STRING_LIST) (options[key] ??= []).push(value);
     else options[key] = o.type === OPTION_INTEGER || o.type === OPTION_UINTEGER ? Number(value) : value;
   }
