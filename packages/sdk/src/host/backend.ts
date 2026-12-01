@@ -549,6 +549,7 @@ async function bootEngine(
     get hostListen() {
       return ready.hostListen;
     },
+    hostMode: ready.hostMode,
     installCa: (pem) => ready.installCa(pem),
     notifyChanges: (changes) => ready.notifyChanges(changes),
     sync: () => ready.sync(),

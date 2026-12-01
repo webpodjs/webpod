@@ -24,7 +24,7 @@ try {
   const host = await createHost({ files, dirs, network: net ? NETWORK : null });
   const results = [];
   for (const c of list) {
-    const running = host.run({ argv: ["/usr/local/bin/node", ...c.args], env: c.env, cwd: "/workspace/" + c.name, stdin: c.stdin ?? null });
+    const running = host.run({ argv: ["/usr/local/bin/node", ...c.args], env: c.env, cwd: "/workspace/" + c.name, stdin: c.stdin ?? null, shim: c.shim ?? null });
     const page = c.page ? pageSteps(host, c.page) : null;
     const r = await running;
     results.push({ name: c.name, ...r, ...(page ? { page: await page } : {}) });

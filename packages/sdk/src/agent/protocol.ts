@@ -72,7 +72,50 @@ export type HostMsg =
   | { type: "reseed"; req: number; unixMs: number; entropy: Uint8Array }
   | { type: "mount"; req: number; source: string; target: string; fstype: string; options: string }
   | { type: "hostListen"; req: number; addr: string; port: number; uid: number }
-  | { type: "hostUnlisten"; req: number };
+  | { type: "hostUnlisten"; req: number }
+  | HostModeMsg;
+
+/** Host mode (agents with `host-exec`, docs/agent-protocol.md "Host mode"): host -> guest. */
+export type HostModeMsg =
+  | { type: "hostExecInfo"; runners: string[]; mounts: string[]; excludes: string[] }
+  | { type: "hostStarted"; id: number }
+  | { type: "hostFallback"; id: number; reason: string }
+  | { type: "hostOutput"; id: number; stream: OutputStreamId; data: Uint8Array }
+  | { type: "hostStdinAck"; id: number; bytes: number }
+  | { type: "hostTty"; id: number; fd: number; raw: boolean }
+  | { type: "hostExited"; id: number; code: number | null; signal: number | null };
+
+/** A process the guest's node shim hands to the host. */
+export interface HostSpawnMsg {
+  type: "hostSpawn";
+  id: number;
+  /** 1: node. */
+  runner: number;
+  /** As the shim got it; argv[0] is how it was called. */
+  argv: string[];
+  env: [string, string][];
+  cwd: string;
+  umask: number;
+  uid: number;
+  gid: number;
+  groups: number[];
+  pid: number;
+  ppid: number;
+  /** Whether fd 0, 1 and 2 are terminals. */
+  tty: [boolean, boolean, boolean];
+  /** The terminal's size; zeros when no fd is a terminal. */
+  size: PtySizeMsg;
+}
+
+/** Host mode: guest -> host. */
+export type GuestHostModeMsg =
+  | HostSpawnMsg
+  | { type: "hostStdin"; id: number; data: Uint8Array }
+  | { type: "hostCloseStdin"; id: number }
+  | { type: "hostSignal"; id: number; signal: number }
+  | { type: "hostResize"; id: number; size: PtySizeMsg }
+  | { type: "hostOutputAck"; id: number; stream: OutputStreamId; bytes: number }
+  | { type: "hostOutputClosed"; id: number; stream: OutputStreamId };
 
 export type GuestMsg =
   | { type: "hello"; version: number; agent: string }
@@ -88,7 +131,8 @@ export type GuestMsg =
   | { type: "caInstalled"; req: number; bundle: string | null; warnings: string[] }
   | { type: "caSettled"; req: number; warnings: string[] }
   | { type: "result"; req: number; errno: number; message: string }
-  | { type: "hostListening"; req: number; errno: number; port: number };
+  | { type: "hostListening"; req: number; errno: number; port: number }
+  | GuestHostModeMsg;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -129,8 +173,18 @@ class Writer {
     if (!Number.isSafeInteger(v) || v < 0) throw new RangeError(`invalid u64: ${v}`);
     return this.u32(v % 2 ** 32).u32(Math.floor(v / 2 ** 32));
   }
+  i32(v: number): this {
+    const at = this.#reserve(4);
+    this.#view.setInt32(at, v, true);
+    return this;
+  }
   bool(v: boolean): this {
     return this.u8(v ? 1 : 0);
+  }
+  strs(v: string[]): this {
+    this.u32(v.length);
+    for (const s of v) this.str(s);
+    return this;
   }
   bytes(v: Uint8Array): this {
     this.u32(v.length);
@@ -217,6 +271,29 @@ export function encodeHostMsg(msg: HostMsg): Uint8Array {
       break;
     case "hostUnlisten":
       w.u8(0x19).u32(msg.req);
+      break;
+    case "hostExecInfo":
+      w.u8(0x11).strs(msg.runners).strs(msg.mounts).strs(msg.excludes);
+      break;
+    case "hostStarted":
+      w.u8(0x12).u32(msg.id);
+      break;
+    case "hostFallback":
+      w.u8(0x13).u32(msg.id).str(msg.reason);
+      break;
+    case "hostOutput":
+      w.u8(0x14).u32(msg.id).u8(msg.stream).bytes(msg.data);
+      break;
+    case "hostStdinAck":
+      w.u8(0x15).u32(msg.id).u32(msg.bytes);
+      break;
+    case "hostTty":
+      w.u8(0x16).u32(msg.id).u8(msg.fd).bool(msg.raw);
+      break;
+    case "hostExited":
+      w.u8(0x17).u32(msg.id);
+      if (msg.signal !== null) w.u8(1).u8(msg.signal);
+      else w.u8(0).i32(msg.code ?? 0);
       break;
   }
   return w.frame();
@@ -327,6 +404,17 @@ class Reader {
     if (t < 1 || t > 4) throw new ProtocolError("invalid file type");
     return t as FileTypeId;
   }
+  bool(): boolean {
+    const v = this.u8();
+    if (v > 1) throw new ProtocolError("invalid bool");
+    return v === 1;
+  }
+  strs(): string[] {
+    return Array.from({ length: this.len() }, () => this.str());
+  }
+  pty(): PtySizeMsg {
+    return { cols: this.u16(), rows: this.u16() };
+  }
   stream(): OutputStreamId {
     const s = this.u8();
     if (s !== 1 && s !== 2) throw new ProtocolError("invalid output stream");
@@ -411,6 +499,34 @@ export function decodeGuestMsg(body: Uint8Array): GuestMsg {
       const warnings = Array.from({ length: r.len() }, () => r.str());
       return r.finish({ type: "caSettled", req, warnings });
     }
+    case 0x8d: {
+      const id = r.u32();
+      const runner = r.u8();
+      if (runner !== 1) throw new ProtocolError("invalid host runner");
+      const argv = r.strs();
+      const env = Array.from({ length: r.len() }, () => [r.str(), r.str()] as [string, string]);
+      const cwd = r.str();
+      const umask = r.u32();
+      const uid = r.u32();
+      const gid = r.u32();
+      const groups = Array.from({ length: r.len() }, () => r.u32());
+      const pid = r.u32();
+      const ppid = r.u32();
+      const tty: [boolean, boolean, boolean] = [r.bool(), r.bool(), r.bool()];
+      return r.finish({ type: "hostSpawn", id, runner, argv, env, cwd, umask, uid, gid, groups, pid, ppid, tty, size: r.pty() });
+    }
+    case 0x8e:
+      return r.finish({ type: "hostStdin", id: r.u32(), data: r.bytes() });
+    case 0x8f:
+      return r.finish({ type: "hostCloseStdin", id: r.u32() });
+    case 0x90:
+      return r.finish({ type: "hostSignal", id: r.u32(), signal: r.u8() });
+    case 0x91:
+      return r.finish({ type: "hostResize", id: r.u32(), size: r.pty() });
+    case 0x92:
+      return r.finish({ type: "hostOutputAck", id: r.u32(), stream: r.stream(), bytes: r.u32() });
+    case 0x93:
+      return r.finish({ type: "hostOutputClosed", id: r.u32(), stream: r.stream() });
     default:
       throw new ProtocolError(`unknown message tag 0x${tag.toString(16)}`);
   }

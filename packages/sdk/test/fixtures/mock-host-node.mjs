@@ -1,14 +1,20 @@
 // Mock host node Worker (@webpodjs/host-exec protocol 1, src/host-exec/protocol.ts) for the
-// controller's tests. argv: [execPath, "-e", JSON list of actions] (see run()), or npm's cli.
+// controller's tests. argv: [execPath, "-e", JSON list of actions] (see run()), npm's cli, or a script with the
+// actions in env MOCK_ACTIONS. Control messages (signal, resize, out-closed) after start go to "await" / "spam".
 import { parentPort, workerData } from "node:worker_threads";
 import { PipeReader, PipeWriter, createPipe } from "../../dist/host-exec/pipe.js";
 
 const te = new TextEncoder();
 const td = new TextDecoder();
 let boot = null;
+const controls = [];
+let onControl = null;
 
 parentPort.on("message", (m) => {
-  if (m.type === "boot") {
+  if (m.type === "signal" || m.type === "resize" || m.type === "out-closed") {
+    controls.push(m);
+    onControl?.();
+  } else if (m.type === "boot") {
     if (workerData?.failBoot) return parentPort.postMessage({ type: "error", message: "boot failed (mock)" });
     boot = m;
     parentPort.postMessage({ type: "booted", mounts: m.mounts.map((x) => x.prefix), tree: !!m.tree });
@@ -25,14 +31,39 @@ async function run(m) {
     out(1, "npm " + m.argv.slice(2).join(" ") + "\n");
     return exit(0);
   }
-  if (m.argv[1] !== "-e") {
+  const actions = m.argv[1] === "-e" ? m.argv[2] : m.env?.MOCK_ACTIONS;
+  if (actions === undefined) {
     out(2, "mock: unknown argv " + JSON.stringify(m.argv) + "\n");
     return exit(9);
   }
   const pids = new Int32Array(boot.pids);
-  for (const a of JSON.parse(m.argv[2])) {
+  const control = () => (controls.length ? Promise.resolve(controls.shift()) : new Promise((r) => (onControl = () => { onControl = null; r(controls.shift()); })));
+  for (const a of JSON.parse(actions)) {
     const [op, ...x] = a;
     if (op === "out") out(x[0], x[1]);
+    else if (op === "start") out(1, JSON.stringify({ argv: m.argv, cwd: m.cwd, pid: m.pid, ppid: m.ppid, uid: m.uid, gid: m.gid, umask: m.umask, tty: m.tty, size: m.size, stdinDemand: m.stdinDemand, env: m.env }) + "\n");
+    else if (op === "signals" || op === "tty") report(op === "signals" ? { type: "signals", signals: x[0] } : { type: "tty", fd: x[0], raw: x[1] });
+    else if (op === "await") out(1, JSON.stringify(await control()) + "\n");
+    else if (op === "spam") {
+      // Output until the stream loses its reader, then say so on the other.
+      for (let i = 0; !controls.some((c) => c.type === "out-closed" && c.fd === x[0]); i++) {
+        out(x[0], "x".repeat(4096));
+        await new Promise((r) => setTimeout(r, 1));
+        if (i > 20000) return exit(8);
+      }
+      out(x[0] === 1 ? 2 : 1, "closed\n");
+    } else if (op === "catd") {
+      // cat, asking for stdin as the shim's processes do (stdin-want before each read of an empty pipe).
+      const r = new PipeReader(m.stdin);
+      const buf = new Uint8Array(4096);
+      for (;;) {
+        if (r.available() === 0 && !r.closed()) report({ type: "stdin-want", bytes: buf.length });
+        const n = r.read(buf);
+        if (n <= 0) break;
+        report({ type: "out", fd: 1, data: buf.slice(0, n) });
+        if (x[0] === "once") break;
+      }
+    }
     else if (op === "exit") return exit(x[0]);
     else if (op === "info") out(1, JSON.stringify({ pid: m.pid, ppid: m.ppid, cwd: m.cwd, uid: m.uid, env: m.env, argv: m.argv, mounts: boot.mounts.map((b) => b.prefix), gen: boot.mounts[0].session.gen, net: !!boot.net, events: !!boot.mounts[0].events, wasm: Object.keys(boot.wasmModules ?? {}) }) + "\n");
     else if (op === "cat") {

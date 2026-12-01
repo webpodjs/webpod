@@ -109,15 +109,29 @@ Controller -> Worker:
   - `net`: a MessagePort to the net Worker (transferred), whose other end the controller gave the net Worker as
     `{ type: "host-socket", id, port }`; without it sockets are unsupported.
   - `options`: `msize`, `pipeline` (default true), `clientSpinUs`, `batchTurns`, `debug`.
-- `{ type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port? }`: `argv[0]` is node's path;
-  `stdin` a pipe (`src/pipe.js`) or null (EOF). With `port` (a child process) stdio and the exit go to the
-  port, otherwise to the controller.
-- A signal is `terminate()`: host processes take the default action of every signal.
+- `{ type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port?, tty?, size?, stdinDemand? }`: `argv[0]` is
+  node's path; `stdin` a pipe (`src/pipe.js`) or null (EOF). With `port` (a child process) stdio and the exit go to the
+  port, otherwise to the controller. The guest shim's processes (the SDK's HostSpawn bridge) also pass `tty`, which of
+  fds 0-2 are terminals (`[bool, bool, bool]`: node makes those `tty.ReadStream` / `tty.WriteStream`, `src/impl-tty.js`),
+  `size` (`{ cols, rows }`, the terminal's) and `stdinDemand: true` (below).
+- After `start`: `{ type: "signal", signal }` (a number) runs the process's handlers of that signal (`process.on`);
+  `{ type: "resize", cols, rows }` changes the terminal's size and delivers SIGWINCH (`'resize'` on a TTY stdout);
+  `{ type: "out-closed", fd }` (1 or 2): that stream has no reader any more, later writes fail with EPIPE.
+- A signal the process has no handler for is the controller's: `terminate()` (the default action of every signal
+  but SIGCHLD, SIGCONT, SIGURG and SIGWINCH, which are ignored).
 
 Worker -> its owner (the port, or the controller):
 
 - `{ type: "out", fd: 1 | 2, data: Uint8Array }` (transferred), then `{ type: "exit", code, signal: null }`
   after every `out`.
+- `{ type: "fallback", reason, rerun }` instead of the exit: an uncaught
+  `ERR_WEBPOD_HOST_UNSUPPORTED` (what host mode cannot do: an addon without a substitute,...). `rerun` is true when
+  the process had no side effect yet (no output, no file system change, no child, no socket): it may run again from
+  the start on regular node. Otherwise the owner ends it (the SDK: exit code 70).
+- `{ type: "signals", signals: [number] }`: the signals the process has handlers for, whenever that changes.
+- `{ type: "tty", fd, raw }`: `setRawMode` of a terminal fd (the owner sets the terminal).
+- `{ type: "stdin-want", bytes }` (with `stdinDemand`): a read of fd 0 found the pipe empty and waits for up to
+  `bytes`; the owner hands stdin over only as it is read (the shim's terminal or pipe keeps the rest).
 
 Worker -> controller (child processes, design §8):
 

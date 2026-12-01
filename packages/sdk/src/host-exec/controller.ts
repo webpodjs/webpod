@@ -4,8 +4,9 @@ import type { BackendProcess, BackendSpawnRequest, ExitStatus, PodBackend, Signa
 import { SIGNAL_NUMBERS } from "../types.js";
 import { PipeWriter, createPipe } from "./pipe.js";
 import { hostPreflight } from "./preflight.js";
-import { type ChildSpec, type HostSession, type ListenResult, PROTOCOL, type ProcessReport, SYNC_HEADER, type SyncResult, type WorkerToPage } from "./protocol.js";
+import { type ChildSpec, type HostIdentity, type HostSession, type ListenResult, PROTOCOL, type ProcessReport, SYNC_HEADER, type SyncResult, type WorkerToPage } from "./protocol.js";
 import { routeTopLevel } from "./route.js";
+import { ShimBridge, treeRoots } from "./shim.js";
 
 /** `Worker` subset the controller uses (node worker_threads in tests). */
 export interface HostWorkerLike {
@@ -24,7 +25,7 @@ export interface HostSessions {
    * node_modules): host processes would see a different tree there, so hostExec needs none.
    */
   readonly localPaths?: readonly string[];
-  open(client: string, identity: { uid: number; gid: number }): Promise<HostSession>;
+  open(client: string, identity: HostIdentity): Promise<HostSession>;
 }
 
 /** Host processes' sockets, on the net Worker (same routes and deny rules as the guest's). */
@@ -132,7 +133,7 @@ const te = new TextEncoder();
 const signalName = (s: unknown): Signal => (typeof s === "string" && s in SIGNAL_NUMBERS ? (s as Signal) : "SIGTERM");
 
 /** A booted node Worker with its 9P session. */
-interface HostWorker {
+export interface HostWorker {
   readonly w: HostWorkerLike;
   readonly session: HostSession;
   readonly ctl: SharedArrayBuffer;
@@ -175,6 +176,10 @@ export class HostExecController implements PodHostExec {
   #clients = 0;
   #listenReqs = 0;
   #tree: Promise<SharedArrayBuffer | ArrayBuffer | undefined> | undefined;
+  /** The guest's node shim (agents with host-exec), when host mode is on. */
+  #shim: ShimBridge | null = null;
+  /** Whether host processes can start (a Worker booted with its session): null until known. */
+  #hostOk: boolean | null = null;
   /** Compiled wasm Modules the processes report (napi-wasm substitutes), handed to every Worker booted later. */
   readonly #wasmModules: Record<string, WebAssembly.Module> = {};
   #disposed = false;
@@ -201,7 +206,35 @@ export class HostExecController implements PodHostExec {
     if (reason) return off("unavailable", reason);
     const c = new HostExecController(backend, options, { node: "on", runners: ["node"] });
     c.#fill();
+    if (backend.hostMode) {
+      c.#shim = new ShimBridge(c, backend.hostMode);
+      // Until a Worker has booted with its session (the workspace may be another tab's), the shim runs guest node.
+      const first = c.#warm[0] ?? c.#sessions!.open("probe", c._identity()).then((s) => s.close());
+      void Promise.resolve(first).then(
+        () => c.#setHostOk(true),
+        (e) => {
+          c.#log("warn", `host-exec: the guest's node shim runs regular node: ${(e as Error).message}`);
+          c.#setHostOk(false);
+        },
+      );
+    }
     return c;
+  }
+
+  #setHostOk(ok: boolean): void {
+    if (this.#hostOk === ok) return;
+    this.#hostOk = ok;
+    void this.#announce();
+  }
+
+  /** HostExecInfo for the guest's node shim: node while host processes can start, the paths they see. */
+  async #announce(): Promise<void> {
+    const shim = this.#shim;
+    if (!shim) return;
+    const node = this.#enabled && !this.#disposed && this.#hostOk === true;
+    const tree = node ? await this.#loadTree().catch(() => undefined) : undefined;
+    const s = this.#sessions!;
+    shim.update({ runners: node && this.#enabled ? ["node"] : [], mounts: [s.workspace, ...treeRoots(tree, this.#execPath)], excludes: (s.localPaths ?? []).map((p) => `${s.workspace}/${p}`) });
   }
 
   get status(): HostExecStatus {
@@ -216,6 +249,7 @@ export class HostExecController implements PodHostExec {
     on = on === true && this.#status.node === "on";
     if (on === this.#enabled) return;
     this.#enabled = on;
+    void this.#announce();
     if (on) this.#fill();
     else
       for (const p of this.#warm.splice(0))
@@ -247,6 +281,8 @@ export class HostExecController implements PodHostExec {
     if (this.#disposed) return;
     this.#disposed = true;
     this.#enabled = false;
+    await this.#announce();
+    this.#shim?.close();
     for (const q of this.#queue.splice(0)) q();
     const warm = this.#warm.splice(0);
     for (const e of [...this.#table.values()]) e.kill("SIGKILL");
@@ -302,8 +338,39 @@ export class HostExecController implements PodHostExec {
     if (this.#live < this.#max) this.#queue.shift()?.();
   }
 
-  /** @internal A booted Worker: from the pool, else a new one. */
-  async _worker(): Promise<HostWorker> {
+  /** @internal The identity of pooled Workers' sessions. */
+  _identity(): HostIdentity {
+    return { uid: this.#o.uid ?? 0, gid: this.#o.gid ?? 0 };
+  }
+
+  /** @internal Whether processes start on the host now (enabled, not disposed). */
+  _on(): boolean {
+    return this.#enabled && !this.#disposed;
+  }
+
+  /** @internal */
+  _execPath(): string {
+    return this.#execPath;
+  }
+
+  /** @internal The read-only tree, if any. */
+  _tree(): Promise<SharedArrayBuffer | ArrayBuffer | undefined> {
+    return this.#loadTree();
+  }
+
+  /** @internal */
+  _log(level: string, text: string): void {
+    this.#log(level, text);
+  }
+
+  /**
+   * @internal A booted Worker: from the pool, else a new one; one of its own for another identity than the pool's
+   * (supplementary groups count, except for root, whom the FS Worker does not check).
+   */
+  async _worker(identity?: HostIdentity): Promise<HostWorker> {
+    const own = this._identity();
+    const same = (i: HostIdentity) => i.uid === own.uid && i.gid === own.gid && (i.uid === 0 || (i.groups ?? []).every((g) => g === i.gid));
+    if (identity && !same(identity)) return this.#boot(identity);
     while (this.#warm.length > 0) {
       const p = this.#warm.shift()!;
       this.#fill();
@@ -361,10 +428,10 @@ export class HostExecController implements PodHostExec {
     }
   }
 
-  async #boot(): Promise<HostWorker> {
+  async #boot(identity = this._identity()): Promise<HostWorker> {
     const sessions = this.#sessions!;
     const client = `h${++this.#clients}`;
-    const [session, tree, sources] = await Promise.all([sessions.open(client, { uid: this.#o.uid ?? 0, gid: this.#o.gid ?? 0 }), this.#loadTree(), this.#loadSources()]);
+    const [session, tree, sources] = await Promise.all([sessions.open(client, identity), this.#loadTree(), this.#loadSources()]);
     if (this.#disposed) {
       session.close();
       throw new WebPodError("DISPOSED", "pod has been disposed");
@@ -424,6 +491,7 @@ export class HostExecController implements PodHostExec {
       this.#retire(rec);
       throw new WebPodError("ENGINE_UNAVAILABLE", `host-exec Worker ${url}: ${(e as Error).message}`);
     }
+    if (this.#shim) this.#setHostOk(true);
     return rec;
   }
 
