@@ -546,6 +546,9 @@ export class HostExecController implements PodHostExec {
     const end = () => {
       if (done) return;
       done = true;
+      // Its children end with it: an orphan has nobody to reap it or take its output (its owner was this Worker), and
+      // one waiting for its stdin (esbuild's service) would hold its slot for good.
+      this._killChildren(spec.pid, "SIGKILL");
       this._unregister(spec.pid);
       this.#retire(w);
       this._release();

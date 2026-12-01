@@ -73,6 +73,12 @@ async function run(m) {
     } else if (op === "wasm") parentPort.postMessage({ type: "wasm-module", key: x[0], module: new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])) });
     else if (op === "fallback") return report({ type: "fallback", reason: x[0], rerun: x[1] });
     else if (op === "hang") return;
+    else if (op === "sleep") await new Promise((r) => setTimeout(r, x[0]));
+    else if (op === "spawnNoWait") {
+      // A child left running (its parent exits without waiting for it): stdin never closed.
+      const pid = Atomics.add(new Int32Array(boot.pids), 0, 1), ch = new MessageChannel();
+      parentPort.postMessage({ type: "spawn", pid, ppid: m.pid, runner: "node", file: "node", argv: x[0], env: {}, cwd: m.cwd, stdio: ["pipe", "pipe", "pipe"], stdin: createPipe(1 << 12), port: ch.port2 }, [ch.port2]);
+    }
     else if (op === "crash") return parentPort.postMessage({ type: "error", message: x[0] });
     else if (op === "spawn") {
       const c = x[0], pid = Atomics.add(pids, 0, 1), ch = new MessageChannel();
