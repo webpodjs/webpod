@@ -47,7 +47,8 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
   const bindings = makeBindings(ctx);
   const getInternalBinding = (name) => {
     const b = bindings[name];
-    if (!b) throw new Error("No such binding: " + name);
+    // A binding of node's that host mode does not have (sqlite: node:sqlite): a fallback, not a crash.
+    if (!b) throw ctx.unsupported?.("node's internalBinding('" + name + "')") ?? new Error("No such binding: " + name);
     return typeof b === "function" ? (bindings[name] = b()) : b;
   };
   const getLinkedBinding = (name) => { throw new Error("No such binding: " + name); };
@@ -68,7 +69,10 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
     ctx.host.execArgv = cli.execArgv;
     ctx.host.cli = { ...(ctx.host.cli ?? {}), ...cli.options };
     routeEsmLoader(ctx);
-    ctx.loop.callback(() => run(thread ? "internal/main/worker_thread" : cli.main ?? mainId));
+    ctx.loop.callback(() => {
+      if (!thread && !loadEnvFiles(ctx, cli.execArgv)) return;
+      run(thread ? "internal/main/worker_thread" : cli.main ?? mainId);
+    });
   };
   return { ctx, start };
 }
@@ -97,7 +101,7 @@ function markStackFrames(fn, id, names) {
 /**
  * Node's ESM loader (ModuleJob over module_wrap) is not ours: the realm's native ESM engine is (design §6).
  * Every caller reaches the loader through getOrInitializeCascadedLoader(), so its import() (an ESM main
- * entry, --import, import() from Node's own code) goes to webpod_esm instead, and so does require(esm)
+ * entry, --import, import() from Node's own code) and eval (--input-type=module -e, evalModules) go to webpod_esm instead, and so does require(esm)
  * (loadESMFromCJS's importSyncForRequire: webpod_esm's synchronous graphs).
  */
 function routeEsmLoader(ctx) {
@@ -116,8 +120,60 @@ function routeEsmLoader(ctx) {
   const get = L.getOrInitializeCascadedLoader;
   L.getOrInitializeCascadedLoader = () => {
     const loader = get();
-    if (!loader.__webpod) Object.assign(loader, { __webpod: true, import: (specifier, parentURL) => esm.importModule(specifier, parentURL), importSyncForRequire: esm.importSyncForRequire });
+    if (!loader.__webpod) Object.assign(loader, { __webpod: true, import: (specifier, parentURL) => esm.importModule(specifier, parentURL), importSyncForRequire: esm.importSyncForRequire, ...evalModules(ctx, esm) });
     return loader;
+  };
+}
+
+/**
+ * --env-file / --env-file-if-exists (node.cc, before the environment exists: Dotenv::GetDataFromArgs, ParsePath, then
+ * SetEnvironment): the files in order, a later one's keys over an earlier one's, none over the environment's. False:
+ * a file is missing, the process exited.
+ * NODE_OPTIONS from a file would change node's options, which host mode took already: that process falls back.
+ */
+function loadEnvFiles(ctx, execArgv) {
+  const files = [];
+  for (let i = 0; i < execArgv.length; i++) {
+    const m = /^(--env-file(?:-if-exists)?)(?:=(.*))?$/s.exec(execArgv[i]);
+    if (m) files.push({ path: m[2] ?? execArgv[++i], optional: m[1] === "--env-file-if-exists" });
+  }
+  if (!files.length) return true;
+  const fs = ctx.requireBuiltin("fs"), { parseEnv } = ctx.internalBinding("util");
+  const store = {}, missing = [];
+  for (const f of files) {
+    let text;
+    try { text = fs.readFileSync(f.path, "utf8"); } catch {
+      if (f.optional) ctx.host.write(2, f.path + " not found. Continuing without it.\n");
+      else missing.push(f.path);
+      continue;
+    }
+    Object.assign(store, parseEnv(text));
+  }
+  if (missing.length) {
+    ctx.host.write(2, missing.map((p) => (ctx.host.argv[0] ?? "node") + ": " + p + ": not found\n").join(""));
+    ctx.loop.exiting = true;
+    ctx.host.exit(9);
+    return false;
+  }
+  if (store.NODE_OPTIONS !== undefined && store.NODE_OPTIONS !== ctx.process.env.NODE_OPTIONS) throw ctx.unsupported?.("NODE_OPTIONS in an --env-file") ?? new Error("NODE_OPTIONS in an --env-file is not supported in host mode");
+  const env = ctx.process.env;
+  for (const [k, v] of Object.entries(store)) if (env[k] === undefined) env[k] = v;
+  return true;
+}
+
+/**
+ * The loader's eval (--input-type=module -e) and the eval of module syntax (-e with import / export, through
+ * evalTypeScriptModuleEntryPoint) are createModuleWrap(source, url) then executeModuleJob(url, wrap): the source is
+ * checked as a module there (a syntax error lets node retry with the types stripped), and runs as webpod_esm's module
+ * at url.
+ */
+function evalModules(ctx, esm) {
+  return {
+    createModuleWrap(source, url) {
+      ctx.requireBuiltin("internal/deps/acorn/acorn/dist/acorn").parse(source, { ecmaVersion: "latest", sourceType: "module", allowHashBang: true });
+      return { __webpodEval: true, source, url };
+    },
+    executeModuleJob(url, wrap) { return esm.evalModule(wrap.source, url); },
   };
 }
 

@@ -23,8 +23,32 @@ export const WASI_TABLE = [
 
 export const SIGNALS = { SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGKILL: 9, SIGUSR1: 10, SIGUSR2: 12, SIGPIPE: 13, SIGALRM: 14, SIGTERM: 15 };
 const SHELLS = new Set(["sh", "bash", "dash"]);
-// node options the host cannot honour (design §11.1): the process goes to the guest.
-const GUEST_OPTIONS = /^--(?:inspect|debug|prof|cpu-prof|heap-prof|build-snapshot|experimental-sea-config|perf-|jitless|interpreted-frames-native-stack)/;
+// The node options host mode runs with, the shim's (crates/webpod-agent/src/shim.rs plan(), and the SDK's route.ts for
+// pod.spawn): an allowlist. Any other option (--watch, --test, --loader, --inspect, -i, ...) runs the process in the
+// guest, correct if slower, instead of being ignored on the host. With a value (`--opt v` or `--opt=v`), without, or
+// `--opt=v` only (V8 tuning the host ignores).
+export const NODE_OPTIONS_WITH_VALUE = new Set(["-e", "--eval", "-p", "--print", "-r", "--require", "--import", "--input-type", "-C", "--conditions", "--title", "--disable-warning", "--unhandled-rejections", "--dns-result-order", "--experimental-default-type", "--redirect-warnings", "--env-file", "--env-file-if-exists"]);
+export const NODE_OPTIONS_FLAGS = new Set(["--enable-source-maps", "--no-warnings", "--trace-warnings", "--no-deprecation", "--trace-deprecation", "--throw-deprecation", "--pending-deprecation", "--trace-uncaught", "--preserve-symlinks", "--preserve-symlinks-main", "--experimental-vm-modules", "--experimental-require-module", "--no-experimental-require-module", "--experimental-detect-module", "--no-experimental-detect-module", "--experimental-import-meta-resolve", "--no-maglev", "--no-sparkplug"]);
+export const NODE_OPTIONS_WITH_EQUALS = new Set(["--invocation-count-for-turbofan", "--invocation-count-for-osr", "--max-old-space-size", "--max-semi-space-size", "--stack-size"]);
+
+/** The node option of argv (after node, up to the script) or of NODE_OPTIONS that host mode does not run with, as the
+ * reason the process runs in the guest; null when there is none. */
+export function guestNodeOption(args, nodeOptions) {
+  const check = (opts, inEnv) => {
+    for (let i = 0; i < opts.length; i++) {
+      const a = opts[i];
+      if (a === "--" || !a.startsWith("-") || a === "-") return null;
+      const eq = a.indexOf("=");
+      let name = eq > 0 ? a.slice(0, eq) : a;
+      if (name === "-pe") name = "-e";
+      if (NODE_OPTIONS_WITH_VALUE.has(name)) { if (eq < 0) i++; continue; }
+      if (eq < 0 ? NODE_OPTIONS_FLAGS.has(name) : NODE_OPTIONS_WITH_EQUALS.has(name)) continue;
+      return "node option " + name + (inEnv ? " (NODE_OPTIONS)" : "");
+    }
+    return null;
+  };
+  return (nodeOptions ? check(nodeOptions.split(/\s+/).filter(Boolean), true) : null) ?? check(args, false);
+}
 
 const base = (p) => p.slice(p.lastIndexOf("/") + 1);
 const abs = (p, cwd) => (p.startsWith("/") ? p : (cwd.endsWith("/") ? cwd : cwd + "/") + p).replace(/\/\.\//g, "/");
@@ -116,7 +140,8 @@ export function route({ file, args, env, cwd }, { fs, execPath, wasm, substitute
   if (!path) return guest("not found on the host");
   const real = fs.realpath(path) ?? path;
   const node = (argv) => {
-    if (argv.slice(1).some((a) => GUEST_OPTIONS.test(a))) return guest("node option");
+    const option = guestNodeOption(argv.slice(1), env.NODE_OPTIONS);
+    if (option) return guest(option);
     const script = listed && scriptOf(argv);
     const hit = script && listed(fs.realpath(abs(script, cwd)) ?? abs(script, cwd));
     return hit ? guest(hit) : { kind: "node", file: execPath, argv: [execPath, ...argv.slice(1)] };

@@ -72,7 +72,9 @@ const list = (only ? sdkCases.filter((c) => only.includes(c.name)) : sdkCases);
 async function main() {
   if (!crossOriginIsolated) throw new Error("the page is not cross-origin isolated");
   const server = await memoryServer(list);
-  const pod = await boot(server, {});
+  // maxThreads 6: processes report min(cores, maxProcesses - 2, maxThreads / 2) CPUs, here min(cores, 3), host-exec's
+  // harness's 3 (case os-cpus). No case runs more than two threads at once.
+  const pod = await boot(server, { maxThreads: 6 });
   const status = pod.hostExec.status;
   const events = [];
   pod.hostExec.on("fallback", (e) => events.push(e));
@@ -110,7 +112,7 @@ async function main() {
   await coldPod.dispose();
   await limited.dispose();
   server.close();
-  return { status, results, events, timing: { warm, cold }, npm: { code: npm.code, stderr: npm.stderr.slice(0, 300) }, routed, limit: { out: both.map((r) => r.stdout), ms: limitMs }, opened: server.opened.length };
+  return { status, cores: navigator.hardwareConcurrency, results, events, timing: { warm, cold }, npm: { code: npm.code, stderr: npm.stderr.slice(0, 300) }, routed, limit: { out: both.map((r) => r.stdout), ms: limitMs }, opened: server.opened.length };
 }
 
 window.__hostExec = main().catch((e) => ({ error: String(e?.stack ?? e) }));

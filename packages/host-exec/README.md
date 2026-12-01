@@ -123,7 +123,7 @@ A classic Worker: `new Worker(".../dist/worker.js")`. It loads `host-node.js`, `
 
 Controller -> Worker:
 
-- `{ type: "boot", protocol: 1, mounts, ctl, pids?, tree?, sources?, net?, options? }`, answered by `{ type: "booted" }` or
+- `{ type: "boot", protocol: 1, mounts, ctl, pids?, cpus?, tree?, sources?, net?, options? }`, answered by `{ type: "booted" }` or
   `{ type: "error", message }`. A pre-warmed Worker is one that has booted and waits for `start`.
   - `mounts`: `[{ prefix: "/workspace", session: { memory, req, rep, gen?, eventSeq? }, events? }]`, one 9P session
     each: the request ring at byte `req` and the reply ring at byte `rep` of `memory` (`@webpodjs/abi` rings), and
@@ -137,6 +137,8 @@ Controller -> Worker:
     it).
   - `ctl`: a SharedArrayBuffer of 8 bytes plus the largest spawnSync result (spawnSync below).
   - `pids`: a SharedArrayBuffer whose Int32 [0] is the next pid; children take theirs with `Atomics.add`.
+  - `cpus`: what `os.cpus()`, `os.availableParallelism()` and `navigator.hardwareConcurrency` report (the SDK's: the
+    device's cores within its process and thread limits); without it the Worker's `navigator.hardwareConcurrency`.
   - `tree`: the read-only tree at `/` (format in `src/ro-tree.js`); without it `/` has only
     `/usr/local/bin/node`.
   - `sources`: a SharedArrayBuffer holding `node-lib.json`'s bytes (UTF-8), fetched once by the controller and
@@ -232,6 +234,18 @@ Worker -> controller (worker_threads, `src/impl-worker.js`):
   (`{ type: "exit", code }`) go to `port`, the parent's.
 - `{ type: "thread-end", tid }`: the thread ended (its exit, `terminate()`): retire its Worker. The process's own
   end ends its threads.
+
+Worker -> controller (what node's crypto does synchronously and WebCrypto only asynchronously, `src/impl-crypto.js`):
+
+- `{ type: "crypto", calls: [{ op, args }] }`: createSign / createVerify, `crypto.sign` / `verify` without a callback,
+  generateKeyPairSync, publicEncrypt / privateDecrypt, diffieHellman. The controller runs the calls in order on its
+  own `crypto.subtle` while the process blocks on `ctl` as for `listen`, until it writes `{ results }` or
+  `{ error: { name, message } }` (the failed call's). `op` is one of importKey, exportKey, generateKey, sign, verify,
+  encrypt, decrypt, deriveBits; an argument `{ ref: i, part? }` is call i's result (a CryptoKey, or a key pair's
+  `publicKey` / `privateKey`), so an import and its use are one round trip. Results: ArrayBuffers as `{ b64 }`, JWKs
+  and booleans as they are, CryptoKeys null (they stay with the controller, which may keep imported ones: the SDK's
+  keeps the last 32 by their bytes and parameters). The asynchronous paths (generateKeyPair, `crypto.subtle`) use the
+  Worker's own WebCrypto.
 
 Reserved for later steps: `fallback` (`{ type: "fallback", reason, rerun }`, design §11.3), `net-connect`,
 `wasm-module`.

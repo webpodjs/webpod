@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
 import { test } from "node:test";
 import { Worker } from "node:worker_threads";
 import { DeviceWorker, Pod, WebPodError } from "../dist/index.js";
@@ -168,6 +169,15 @@ test("maxThreads: a thread past it is refused as node reports one that could not
   await pod.dispose();
 });
 
+test("cpus (M5): the device's cores, at most maxProcesses - 2 and half of maxThreads (pools sized by them fit)", async () => {
+  const cores = navigator.hardwareConcurrency;
+  for (const [o, want] of [[{}, Math.min(cores, 6)], [{ maxProcesses: 12, maxThreads: 6 }, Math.min(cores, 3)], [{ maxProcesses: 3 }, 1], [{ maxProcesses: 64 }, cores]]) {
+    const { pod } = await boot({ pool: 0, ...o });
+    assert.equal((await pod.exec("node", js(["cpus"]))).stdout, want + "\n", JSON.stringify(o));
+    await pod.dispose();
+  }
+});
+
 test("host shares: a session of each per process, mounted at its prefix; cwd there runs on the host", async () => {
   const be = backend();
   const shareOpened = [];
@@ -297,6 +307,33 @@ test("listen without a net Worker that listens: ENOTSUP; without an agent that d
   await p2.dispose();
 });
 
+test("crypto: a process's WebCrypto calls run in order on the page, a call's result by ref; only SubtleCrypto's key operations", async () => {
+  const { pod } = await boot({ pool: 0 });
+  const key = { hex: "6b6579" }, data = { hex: "616263" }, hmac = { name: "HMAC", hash: "SHA-256" }, ec = { name: "ECDSA", hash: "SHA-256" };
+  const r = await pod.exec("node", js(
+    ["crypto", [{ op: "importKey", args: ["raw", key, hmac, false, ["sign"]] }, { op: "sign", args: ["HMAC", { ref: 0 }, data] }]],
+    ["crypto", [{ op: "generateKey", args: [{ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]] }, { op: "sign", args: [ec, { ref: 0, part: "privateKey" }, data] }, { op: "verify", args: [ec, { ref: 0, part: "publicKey" }, { ref: 1 }, data] }, { op: "exportKey", args: ["jwk", { ref: 0, part: "publicKey" }] }]],
+    // The same key for verify only: imported keys are kept by their parameters too.
+    ["crypto", [{ op: "importKey", args: ["raw", key, hmac, false, ["verify"]] }, { op: "sign", args: ["HMAC", { ref: 0 }, data] }]],
+    ["crypto", [{ op: "digest", args: ["SHA-256", data] }]],
+    ["crypto", [{ op: "generateKey", args: [{ name: "ECDSA", namedCurve: "P-256" }, true, ["sign"]] }, { op: "exportKey", args: ["jwk", { ref: 0, part: "constructor" }] }]],
+  ));
+  const [a, b, c, d, e] = r.stdout.trim().split("\n").map((l) => JSON.parse(l));
+  assert.deepEqual(a, { results: [null, { b64: createHmac("sha256", "key").update("abc").digest("base64") }] });
+  const [pair, sig, verified, jwk] = b.results;
+  assert.deepEqual([pair, Buffer.from(sig.b64, "base64").length, verified, jwk.kty, jwk.crv, "d" in jwk], [null, 64, true, "EC", "P-256", false]);
+  assert.equal(c.error.name, "InvalidAccessError");
+  assert.deepEqual(d, { error: { name: "TypeError", message: "not a WebCrypto call: digest" } });
+  assert.deepEqual(e, { error: { name: "TypeError", message: "not a key pair's half: constructor" } });
+  await pod.dispose();
+  // A result larger than ctl: NotSupportedError (the process falls back), not a process waiting for good.
+  const small = await boot({ pool: 0, syncBufferBytes: 128 });
+  const aes = { name: "AES-GCM", iv: { hex: "00".repeat(12) } };
+  const big = await small.pod.exec("node", js(["crypto", [{ op: "importKey", args: ["raw", { hex: "00".repeat(16) }, "AES-GCM", false, ["encrypt"]] }, { op: "encrypt", args: [aes, { ref: 0 }, { hex: "00".repeat(200) }] }]]));
+  assert.deepEqual(JSON.parse(big.stdout), { error: { name: "NotSupportedError", message: "a WebCrypto result larger than hostExec.syncBufferBytes" } });
+  await small.pod.dispose();
+});
+
 test("wasm Modules a process compiled go to the Workers booted later; a session's events port goes to its Worker", async () => {
   const be = backend();
   const open = be.hostSessions.open;
@@ -375,6 +412,12 @@ test("routeTopLevel", () => {
   assert.equal(routeTopLevel({ command: "/usr/bin/node", args: [] }, ctx), null);
   assert.equal(routeTopLevel({ command: "node", args: [], cwd: "/workspacex" }, ctx).runner, "guest");
   assert.equal(routeTopLevel({ command: "node", args: ["--cpu-prof", "a.js"] }, ctx).runner, "guest");
+  // The shim's allowlist (M4): an option host mode does not run with goes to the guest, not ignored on the host.
+  for (const args of [["--watch", "a.js"], ["--test"], ["--loader", "ts-node/esm", "a.js"], ["--max-old-space-size", "4096", "a.js"], ["-i"]]) assert.equal(routeTopLevel({ command: "node", args }, ctx).reason, `node option ${args[0]}`);
+  for (const args of [["--env-file=.env", "a.js"], ["--env-file", ".env", "-r", "x", "--max-old-space-size=4096", "a.js", "--watch"], ["--no-warnings", "--import", "tsx", "-e", "1"]]) assert.equal(routeTopLevel({ command: "node", args }, ctx).runner, "host", args.join(" "));
+  assert.equal(routeTopLevel({ command: "node", args: ["a.js"], env: { NODE_OPTIONS: "--max-old-space-size=4096 --inspect" } }, ctx).reason, "node option --inspect (NODE_OPTIONS)");
+  assert.equal(routeTopLevel({ command: "npm", args: ["test"], env: { NODE_OPTIONS: "--watch" } }, ctx).reason, "node option --watch (NODE_OPTIONS)");
+  assert.equal(routeTopLevel({ command: "node", args: ["a.js"], env: { NODE_OPTIONS: "-r ./x --enable-source-maps" } }, ctx).runner, "host");
 });
 
 test("the pool boots a Worker ahead; each process takes one and the pool refills", async () => {

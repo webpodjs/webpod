@@ -4,7 +4,7 @@ import type { BackendProcess, BackendSpawnRequest, ExitStatus, PodBackend, Signa
 import { SIGNAL_NUMBERS } from "../types.js";
 import { PipeWriter, createPipe } from "./pipe.js";
 import { hostPreflight } from "./preflight.js";
-import { type ChildSpec, type HostIdentity, type HostSession, type ListenResult, PROTOCOL, type ProcessReport, SYNC_HEADER, type SyncResult, type UnixListenResult, type UnixToWorker, type WorkerToPage } from "./protocol.js";
+import { type ChildSpec, type CryptoResult, type HostIdentity, type HostSession, type ListenResult, PROTOCOL, type ProcessReport, SYNC_HEADER, type SyncResult, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WorkerToPage } from "./protocol.js";
 import { type RouteContext, routeTopLevel } from "./route.js";
 import { ShimBridge, treeRoots } from "./shim.js";
 
@@ -81,7 +81,10 @@ export interface HostExecOptions {
   pool?: number;
   /**
    * Host processes alive at once; more wait for one to exit. Default 8, 6 on constrained devices (with 4, a vite dev
-   * server and vitest started next to it left vitest's forks no slot: they timed out).
+   * server and vitest started next to it left vitest's forks no slot: they timed out). Host processes
+   * report the device's cores as their CPUs (os.cpus(), os.availableParallelism(), navigator.hardwareConcurrency),
+   * at most maxProcesses - 2 and half of maxThreads: worker pools sized by the CPUs (jest-worker, piscina, tinypool)
+   * then fit in the limits.
    */
   maxProcesses?: number;
   /**
@@ -213,6 +216,9 @@ export class HostExecController implements HostExecSide {
   readonly #warm: Promise<HostWorker>[] = [];
   readonly #workers = new Set<HostWorker>();
   readonly #max: number;
+  readonly #maxThreads: number;
+  /** What host processes report as their CPUs (boot's cpus). */
+  readonly #cpus: number;
   #status: HostExecStatus;
   #enabled: boolean;
   #live = 0;
@@ -232,6 +238,8 @@ export class HostExecController implements HostExecSide {
   #hostOk: boolean | null = null;
   /** Compiled wasm Modules the processes report (napi-wasm substitutes), handed to every Worker booted later. */
   readonly #wasmModules: Record<string, WebAssembly.Module> = {};
+  /** Keys the processes' WebCrypto calls imported, by their bytes and parameters (the last 32, #webcrypto). */
+  readonly #importedKeys = new Map<string, CryptoKey>();
   #disposed = false;
 
   private constructor(backend: PodBackend, options: HostExecOptions, status: HostExecStatus) {
@@ -241,6 +249,10 @@ export class HostExecController implements HostExecSide {
     this.#status = status;
     this.#enabled = status.node === "on";
     this.#max = options.maxProcesses ?? (constrainedDevice() ? 6 : 8);
+    this.#maxThreads = options.maxThreads ?? 2 * this.#max;
+    // The device's cores, but only as many as the worker pools sized by them can start within the limits: jest-worker's
+    // cpus - 1 child processes next to jest and npm, piscina's 1.5 x cpus threads.
+    this.#cpus = Math.max(1, Math.min(globalThis.navigator?.hardwareConcurrency || 1, this.#max - 2, Math.floor(this.#maxThreads / 2)));
     if (this.#pids) Atomics.store(new Int32Array(this.#pids), 0, 300);
   }
 
@@ -593,6 +605,7 @@ export class HostExecController implements HostExecSide {
       wasmModules: { ...this.#wasmModules },
         ctl: rec.ctl,
         pids: this.#pids,
+        cpus: this.#cpus,
         ...(tree ? { tree } : {}),
         ...(sources ? { sources } : {}),
         ...(net ? { net } : {}),
@@ -690,7 +703,7 @@ export class HostExecController implements HostExecSide {
       case "unlisten":
         return this.#unlisten(rec, m.req);
       case "unix-listen":
-        return writeCtl(rec.ctl, this.#unixListen(rec, m.key));
+        return void writeCtl(rec.ctl, this.#unixListen(rec, m.key));
       case "unix-unlisten":
         for (const [key, l] of this.#unixListeners) if (l.rec === rec && l.req === m.req) this.#unixListeners.delete(key);
         return;
@@ -707,6 +720,11 @@ export class HostExecController implements HostExecSide {
         if (t) this.#retire(t);
         return;
       }
+      case "crypto":
+        // A result that does not fit in ctl (an AES-GCM of megabytes) is NotSupportedError: the process falls back.
+        return void this.#webcrypto(m.calls)
+          .catch((e): CryptoResult => ({ error: { name: "OperationError", message: String((e as Error)?.message ?? e) } }))
+          .then((r) => writeCtl(rec.ctl, r) || writeCtl(rec.ctl, { error: { name: "NotSupportedError", message: "a WebCrypto result larger than hostExec.syncBufferBytes" } }));
       default:
         rec.report?.(m);
     }
@@ -807,13 +825,61 @@ export class HostExecController implements HostExecSide {
   }
 
   /**
+   * A process's WebCrypto calls (host-exec's impl-crypto.js webcryptoRun, for what node does synchronously), in order
+   * on the page's crypto.subtle while the process waits on ctl. Only SubtleCrypto's key and cipher operations; the keys
+   * stay here. Imported keys are kept: jsonwebtoken signs with the same key every time, and importing an RSA key costs
+   * about half as much as a signature.
+   */
+  async #webcrypto(calls: WebCryptoCall[]): Promise<CryptoResult> {
+    // Without WebCrypto (not a secure context) the process falls back.
+    if (!globalThis.crypto?.subtle) return { error: { name: "NotSupportedError", message: "this page has no WebCrypto (crypto.subtle)" } };
+    const subtle = crypto.subtle as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
+    const out: unknown[] = [];
+    const arg = (a: unknown): unknown => {
+      if (!a || typeof a !== "object" || ArrayBuffer.isView(a) || a instanceof ArrayBuffer || Array.isArray(a) || a instanceof CryptoKey) return a;
+      if ("ref" in a) {
+        const { ref, part } = a as { ref: number; part?: string };
+        if (part !== undefined && part !== "publicKey" && part !== "privateKey") throw new TypeError(`not a key pair's half: ${part}`);
+        return part ? (out[ref] as CryptoKeyPair)[part] : out[ref];
+      }
+      return Object.fromEntries(Object.entries(a).map(([k, v]) => [k, arg(v)]));
+    };
+    const importKey = async (args: unknown[]): Promise<unknown> => {
+      const [format, data, ...rest] = args;
+      let id = `${format} ${JSON.stringify(rest)} `;
+      if (format === "jwk") id += JSON.stringify(data);
+      else {
+        const u = ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : new Uint8Array(data as ArrayBuffer);
+        for (let i = 0; i < u.length; i += 0x2000) id += String.fromCharCode(...u.subarray(i, i + 0x2000));
+      }
+      const keys = this.#importedKeys;
+      let k = keys.get(id);
+      if (k) keys.delete(id);
+      else k = (await subtle.importKey!(...args)) as CryptoKey;
+      keys.set(id, k);
+      if (keys.size > 32) keys.delete(keys.keys().next().value!);
+      return k;
+    };
+    try {
+      for (const c of calls) {
+        if (!WEBCRYPTO_OPS.has(c.op)) throw new TypeError(`not a WebCrypto call: ${c.op}`);
+        const args = c.args.map(arg);
+        out.push(await (c.op === "importKey" ? importKey(args) : subtle[c.op]!(...args)));
+      }
+      return { results: out.map((r) => (r instanceof ArrayBuffer ? { b64: base64(new Uint8Array(r)) } : typeof r === "boolean" || (r as JsonWebKey | null)?.kty ? r : null)) };
+    } catch (e) {
+      return { error: { name: (e as Error)?.name ?? "Error", message: String((e as Error)?.message ?? e) } };
+    }
+  }
+
+  /**
    * A worker_threads thread of `parent`'s process: a Worker booted as a thread, with the process's pid and its own
    * sessions; it ends with the process (#retire). Threads do not count against maxProcesses.
    */
   async #thread(parent: HostWorker, m: Extract<WorkerToPage, { type: "thread" }>): Promise<void> {
     // As node reports a thread that could not start: 'error' (ERR_WORKER_INIT_FAILED), then 'exit' 1.
     const refuse = (reason: string) => m.port.postMessage({ type: "exit", code: 1, error: "ERR_WORKER_INIT_FAILED", reason });
-    const max = this.#o.maxThreads ?? 2 * this.#max;
+    const max = this.#maxThreads;
     if (this.#threads >= max) return refuse(`host mode runs at most ${max} worker threads at once (hostExec.maxThreads)`);
     this.#threads++;
     let w: HostWorker;
@@ -1086,15 +1152,25 @@ async function fetchShared(url: string, what: string): Promise<SharedArrayBuffer
   return sab;
 }
 
-/** A listen's (or unix-listen's) answer, for the Worker blocked on ctl. */
-function writeCtl(ctl: SharedArrayBuffer, res: ListenResult | UnixListenResult): void {
+const WEBCRYPTO_OPS = new Set(["importKey", "exportKey", "generateKey", "sign", "verify", "encrypt", "decrypt", "deriveBits"]);
+
+function base64(u: Uint8Array): string {
+  let s = "";
+  for (let i = 0; i < u.length; i += 0x2000) s += String.fromCharCode(...u.subarray(i, i + 0x2000));
+  return btoa(s);
+}
+
+/** A listen's, unix-listen's or crypto's answer, for the Worker blocked on ctl; false when it does not fit. */
+function writeCtl(ctl: SharedArrayBuffer, res: ListenResult | UnixListenResult | CryptoResult): boolean {
   const json = te.encode(JSON.stringify(res));
+  if (SYNC_HEADER + 4 + json.length > ctl.byteLength) return false;
   new DataView(ctl).setUint32(SYNC_HEADER, json.length, true);
   new Uint8Array(ctl, SYNC_HEADER + 4).set(json);
   const i = new Int32Array(ctl, 0, 2);
   Atomics.store(i, 1, 4 + json.length);
   Atomics.store(i, 0, 1);
   Atomics.notify(i, 0);
+  return true;
 }
 
 function writeSync(ctl: SharedArrayBuffer, res: SyncResult, segs: [number, Uint8Array][]): void {

@@ -409,6 +409,10 @@ Object.assign(impls, {
     };
     return {
       MessagePort, MessageChannel,
+      // The realm's DOMException is the global one user code sees (and the realm's own APIs throw): node's errors
+      // (lazyDOMException: AbortError, TimeoutError, ...) are that class too, so instanceof DOMException holds.
+      DOMException: globalThis.DOMException ?? ctx.perContextExports.DOMException,
+      exposeLazyDOMExceptionProperty: (target) => { if (!("DOMException" in target)) Object.defineProperty(target, "DOMException", { value: ctx.perContextExports.DOMException, writable: true, configurable: true }); },
       structuredClone: (value, options) => nativeClone(value, options),
       checkMessagePort: (p) => S.has(p),
       drainMessagePort: (p) => { for (let m; (m = take(p)); ) emit.call(p, m.data, m.ports, "message"); },

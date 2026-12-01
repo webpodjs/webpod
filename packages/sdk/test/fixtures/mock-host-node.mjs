@@ -94,6 +94,7 @@ async function run(m) {
       }
     }
     else if (op === "exit") return exit(x[0]);
+    else if (op === "cpus") out(1, boot.cpus + "\n");
     else if (op === "info") out(1, JSON.stringify({ pid: m.pid, ppid: m.ppid, cwd: m.cwd, uid: m.uid, env: m.env, argv: m.argv, mounts: boot.mounts.map((b) => b.prefix), gen: boot.mounts[0].session.gen, net: !!boot.net, events: !!boot.mounts[0].events, wasm: Object.keys(boot.wasmModules ?? {}), sources: !!boot.sources, guest: m.guest ?? null, tree: !!boot.tree }) + "\n");
     else if (op === "cat") {
       const r = m.stdin ? new PipeReader(m.stdin) : null;
@@ -119,6 +120,16 @@ async function run(m) {
       const n = new DataView(boot.ctl).getUint32(8, true);
       out(1, td.decode(new Uint8Array(boot.ctl, 12, n).slice()) + "\n");
     } else if (op === "unix-unlisten") parentPort.postMessage({ type: "unix-unlisten", req: x[0] });
+    else if (op === "crypto") {
+      // impl-crypto.js's synchronous WebCrypto calls ({ hex } is bytes): blocks on ctl for the controller's answer.
+      const bytes = (a) => (Array.isArray(a) ? a.map(bytes) : a && typeof a === "object" ? (typeof a.hex === "string" ? Uint8Array.from(a.hex.match(/../g) ?? [], (h) => parseInt(h, 16)) : Object.fromEntries(Object.entries(a).map(([k, v]) => [k, bytes(v)]))) : a);
+      const ctl = new Int32Array(boot.ctl, 0, 2);
+      Atomics.store(ctl, 0, 0);
+      parentPort.postMessage({ type: "crypto", calls: x[0].map((c) => ({ op: c.op, args: bytes(c.args) })) });
+      while (Atomics.load(ctl, 0) === 0) Atomics.wait(ctl, 0, 0);
+      const n = new DataView(boot.ctl).getUint32(8, true);
+      out(1, td.decode(new Uint8Array(boot.ctl, 12, n).slice()) + "\n");
+    }
     else if (op === "unix-connect") {
       // ["unix-connect", key, "hold"?]: what the listener sends until its FIN; held: then until it is gone.
       const id = Math.random();

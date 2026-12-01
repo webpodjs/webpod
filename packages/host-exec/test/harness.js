@@ -23,7 +23,7 @@ function indexSources(bytes) {
   return sab;
 }
 
-export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/worker.js", network = null, netWorkerUrl = "/net-worker/worker.js", tree = null, options = null, tmp = false } = {}) {
+export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/worker.js", network = null, netWorkerUrl = "/net-worker/worker.js", tree = null, options = null, tmp = false, cpus = null } = {}) {
   // tree: the read-only tree at / (src/ro-tree.js), one shared copy for every process.
   let sharedTree = null;
   if (tree) { sharedTree = new SharedArrayBuffer(tree.byteLength); new Uint8Array(sharedTree).set(new Uint8Array(tree)); }
@@ -113,6 +113,7 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
       else if (m.type === "wasm-module") wasmModules[m.key] = m.module;
       else if (m.type === "trace") traces.push(Math.round(performance.now()) + " [" + m.pid + "] " + m.text);
       else if (m.type === "listen") listen(netId, m, ctl);
+      else if (m.type === "crypto") webcrypto(m.calls).then((r) => answerCtl(ctl, r) || answerCtl(ctl, { error: { name: "NotSupportedError", message: "a WebCrypto result larger than ctl" } }));
       else if (m.type === "unlisten") { const p = listens.get(m.req); listens.delete(m.req); if (p !== undefined) netw?.postMessage({ type: "host-unlisten", id: netId, port: p }); }
       else if (typeof m.type === "string" && m.type.startsWith("unix-")) unix(w, m, ctl);
       else if (m.type === "thread") threads.set(m.tid, startNode({ argv: [EXEC, ...(m.execArgv ?? [])], env: m.env ?? {}, cwd: m.cwd, pid: spec.pid, ppid: spec.ppid, thread: m }, m.port, null));
@@ -132,7 +133,7 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
     const mount = { prefix: "/workspace", ...(await session()) };
     const mounts = [mount, ...(tmpServer ? [{ prefix: "/tmp", ...(await session(tmpServer)) }] : [])];
     const thread = spec.thread ? { thread: { tid: spec.thread.tid, name: spec.thread.name } } : {};
-    w.postMessage({ type: "boot", protocol: 1, mounts, ctl, pids, ...thread, ...(spec.ppid !== 1 || indexed ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), wasmModules: { ...wasmModules }, ...(options ? { options } : {}) }, [...mounts.map((x) => x.events), ...(net ? [net] : [])]);
+    w.postMessage({ type: "boot", protocol: 1, mounts, ctl, pids, ...(cpus ? { cpus } : {}), ...thread, ...(spec.ppid !== 1 || indexed ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), wasmModules: { ...wasmModules }, ...(options ? { options } : {}) }, [...mounts.map((x) => x.events), ...(net ? [net] : [])]);
     const t = spec.thread;
     const startThread = t ? { thread: { envPort: t.envPort, envBoxes: t.envBoxes, initial: t.initial, threadIds: t.threadIds, bcPrefix: t.bcPrefix, ...(t.shareEnv ? { shareEnv: t.shareEnv } : {}) } } : {};
     w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}), ...spec.shim, ...startThread }, [...(port ? [port] : []), ...(t ? [t.envPort, ...(t.initialTransfer ?? [])] : [])]);
@@ -141,11 +142,13 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
   // An answer a process waits for in its ctl (listen, unix-listen).
   const answerCtl = (ctl, res) => {
     const json = te.encode(JSON.stringify(res));
+    if (12 + json.length > ctl.byteLength) return false;
     new DataView(ctl).setUint32(8, json.length, true);
     new Uint8Array(ctl, 12).set(json);
     const flag = new Int32Array(ctl, 0, 2);
     Atomics.store(flag, 0, 1);
     Atomics.notify(flag, 0);
+    return true;
   };
   // Unix sockets between host processes (src/unix-socket.js), as the SDK's controller has them: listeners by key,
   // a MessageChannel between the two Workers per connection, the survivor told when a process goes.
@@ -195,6 +198,42 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
     };
     netw.addEventListener("message", h);
     netw.postMessage({ type: "host-listen", req, id, port: m.port });
+  };
+  // A host process's synchronous WebCrypto calls (impl-crypto.js webcryptoRun's, as the SDK's controller runs them).
+  const WEBCRYPTO_OPS = ["importKey", "exportKey", "generateKey", "sign", "verify", "encrypt", "decrypt", "deriveBits"];
+  const b64 = (buf) => { const u = new Uint8Array(buf); let s = ""; for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000)); return btoa(s); };
+  const importedKeys = new Map();
+  const importKey = async (args) => {
+    const [format, data, ...rest] = args;
+    let id = format + " " + JSON.stringify(rest) + " ";
+    if (format === "jwk") id += JSON.stringify(data);
+    else { const u = ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : new Uint8Array(data); for (let i = 0; i < u.length; i += 0x2000) id += String.fromCharCode.apply(null, u.subarray(i, i + 0x2000)); }
+    let k = importedKeys.get(id);
+    if (k) importedKeys.delete(id);
+    else k = await crypto.subtle.importKey(...args);
+    importedKeys.set(id, k);
+    if (importedKeys.size > 32) importedKeys.delete(importedKeys.keys().next().value);
+    return k;
+  };
+  const webcrypto = async (calls) => {
+    if (!globalThis.crypto?.subtle) return { error: { name: "NotSupportedError", message: "this page has no WebCrypto (crypto.subtle)" } };
+    try {
+      const out = [];
+      const arg = (a) => {
+        if (!a || typeof a !== "object" || ArrayBuffer.isView(a) || a instanceof ArrayBuffer || Array.isArray(a) || a instanceof CryptoKey) return a;
+        if ("ref" in a) {
+          if (a.part !== undefined && a.part !== "publicKey" && a.part !== "privateKey") throw new TypeError("not a key pair's half: " + a.part);
+          return a.part ? out[a.ref][a.part] : out[a.ref];
+        }
+        return Object.fromEntries(Object.entries(a).map(([k, v]) => [k, arg(v)]));
+      };
+      for (const c of calls) {
+        if (!WEBCRYPTO_OPS.includes(c.op)) throw new TypeError("not a WebCrypto call: " + c.op);
+        const args = c.args.map(arg);
+        out.push(await (c.op === "importKey" ? importKey(args) : crypto.subtle[c.op](...args)));
+      }
+      return { results: out.map((r) => (r instanceof ArrayBuffer ? { b64: b64(r) } : typeof r === "boolean" || (r && r.kty) ? r : null)) };
+    } catch (e) { return { error: { name: e?.name ?? "Error", message: String(e?.message ?? e) } }; }
   };
   /** A connection from the page to the net Worker (as pod.fetch and previews): a MessagePort, packages/net-worker. */
   const inbound = () => {

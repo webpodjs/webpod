@@ -1,7 +1,7 @@
 // A host node process: one dedicated (classic) Worker running Node's own lib on our bindings (design
 // §3). The controller (the SDK's HostExec) drives it with the messages of
 // protocol 1, README.md "Worker protocol":
-//   -> { type: "boot", protocol: 1, mounts, ctl, pids?, tree?, sources?, net?, options? }   <- { type: "booted" } | { type: "error" }
+//   -> { type: "boot", protocol: 1, mounts, ctl, pids?, cpus?, tree?, sources?, net?, options? }   <- { type: "booted" } | { type: "error" }
 //   -> { type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port?, tty?, size?, stdinDemand?, guest? }
 //   -> { type: "signal", signal } | { type: "resize", cols, rows } | { type: "out-closed", fd }   (after start)
 //   <- { type: "out", fd, data } ... { type: "exit", code, signal }  (on port when given, else here)
@@ -163,7 +163,7 @@ async function boot(m) {
     waitGC,
     argv: [EXEC_PATH], env: {}, cwd: "/", umask: 0o22, uid: 0, gid: 0, pid: 0, ppid: 0, execPath: EXEC_PATH,
     // The guest's: the image's libc (node-version.json), so that npm installs what the guest's node can load too.
-    os: { libc: NodeRef.libc ?? { family: "musl", version: "1.2.6" } },
+    os: { libc: NodeRef.libc ?? { family: "musl", version: "1.2.6" }, ...(m.cpus > 0 ? { cpus: m.cpus } : {}) },
     // debug: "post" sends the trace to the controller ({ type: "trace" }; consoles of Workers are not always visible).
     trace: opt.debug === "post" ? (kind, what) => hostPost({ type: "trace", pid: host.pid, text: kind + " " + String(what).slice(0, 300) })
       : opt.debug ? (kind, what) => console.debug("[host-exec " + host.pid + "] " + kind + " " + String(what).slice(0, 300)) : () => {},
@@ -198,6 +198,13 @@ async function boot(m) {
     return JSON.parse(td.decode(new Uint8Array(m.ctl, 12, n).slice()));
   };
   const listen = (address, port) => ctlCall({ type: "listen", address, port, uid: host.uid });
+  // WebCrypto calls run by the page while this process waits (impl-crypto.js: what node does synchronously in C++,
+  // createSign, generateKeyPairSync, ...): { results } (ArrayBuffers as { b64 }) or { error: { name, message } }.
+  host.webcrypto = (calls) => {
+    const r = ctlCall({ type: "crypto", calls });
+    if (r.results) r.results = r.results.map((x) => (x && typeof x.b64 === "string" ? Uint8Array.from(atob(x.b64), (c) => c.charCodeAt(0)).buffer : x));
+    return r;
+  };
   const unlisten = (req) => hostPost({ type: "unlisten", req });
   if (m.net) host.net = netClient(m.net, { warn: (why) => host.write(2, "webpod: " + why + "\n"), listen, unlisten });
   host.setTimeout = (f, ms) => hostSetTimeout(f, ms);
@@ -406,13 +413,14 @@ async function boot(m) {
   host.vfs.begin = function (op, ...a) { if ((op === "open" && writing(a[1])) || op === "mkdir" || op === "mkdirp" || op === "rename") host.effects = true; return begin.call(this, op, ...a); };
 
   // ---- ESM: every module of a graph becomes a blob: URL, dependencies first (design §6 serves them from a
-  // Service Worker instead; that loader replaces host.importModule / host.moduleUrl). Cycles are unsupported. ----
+  // Service Worker instead; that loader replaces host.importModule / host.moduleUrl). A cycle cannot be one (a blob's
+  // text names its dependencies' blobs): the error says so (esmCycle), and src/impl-esm.js runs that graph itself. ----
   let deps = null;
   const blobs = new Map();
   host.moduleUrl = (u) => { deps?.push(u); return u; };
   const blobOf = (u, source, path = []) => {
     if (blobs.has(u)) return blobs.get(u);
-    if (path.includes(u)) throw unsupported("an ES module cycle through " + u);
+    if (path.includes(u)) throw Object.assign(unsupported("an ES module cycle through " + u), { esmCycle: true });
     const mine = (deps = []);
     let text = source(u);
     deps = null;
@@ -655,6 +663,17 @@ async function boot(m) {
   host.fallback = (reason) => {
     drainAll();
     sink({ type: "fallback", reason, rerun: !host.effects });
+  };
+  // A binding stub reached (I1, src/bindings.js) before any side effect: the process falls back now, whatever catches the
+  // error it would throw, and this Worker's JS stops here (the owner reruns it in the guest and ends this Worker). Not
+  // in a worker thread (the process cannot rerun without it) nor with an IPC channel (a forked child cannot rerun in the
+  // guest): those throw, as after a side effect. WEBPOD_NODE_TRACE prints which stub, as the shim prints why.
+  host.forceFallback = (what) => {
+    if (host.effects || host.thread || host.ipc) return;
+    host.trace("forced-fallback", what);
+    if (host.env.WEBPOD_NODE_TRACE) sink({ type: "out", fd: 2, data: te.encode("webpod: node runs in the guest: " + what + " is not supported in host mode\n") });
+    host.fallback(what + " is not supported in host mode");
+    for (const stop = new Int32Array(new SharedArrayBuffer(4)); ; ) waitGC(stop, 0, 0);
   };
   // Signals with a handler (signal_wrap): the owner delivers those, and takes the default action for the others.
   host.onSignals = (signals) => sink({ type: "signals", signals });
