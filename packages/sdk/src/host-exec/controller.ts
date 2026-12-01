@@ -5,7 +5,7 @@ import { SIGNAL_NUMBERS } from "../types.js";
 import { PipeWriter, createPipe } from "./pipe.js";
 import { hostPreflight } from "./preflight.js";
 import { type ChildSpec, type HostIdentity, type HostSession, type ListenResult, PROTOCOL, type ProcessReport, SYNC_HEADER, type SyncResult, type WorkerToPage } from "./protocol.js";
-import { routeTopLevel } from "./route.js";
+import { type RouteContext, routeTopLevel } from "./route.js";
 import { ShimBridge, treeRoots } from "./shim.js";
 
 /** `Worker` subset the controller uses (node worker_threads in tests). */
@@ -58,7 +58,9 @@ export interface HostExecOptions {
   tree?: SharedArrayBuffer | ArrayBuffer | string;
   /**
    * Node's lib (the Worker's node-lib.json), fetched once and shared by every Worker instead of each
-   * fetching and holding its own copy. Default: node-lib.json next to `workerUrl`; false: each Worker fetches it.
+   * fetching and holding its own copy. Default: node-lib.json next to `workerUrl` (if the page cannot
+   * fetch it, each Worker tries itself); a URL: that one, and failing to fetch it fails the Workers'
+   * boot; false: each Worker fetches it.
    */
   sources?: string | false;
   /** Booted Workers kept ready for the next process. Default 1. */
@@ -116,6 +118,15 @@ export interface PodHostExec {
   on(event: "fallback", listener: (event: HostExecFallback) => void): () => void;
 }
 
+/** What a Pod drives: the controller itself, or its proxy for a pod in an execution origin. */
+export interface HostExecSide extends PodHostExec {
+  /** Starts `req` as a host process here, or null (the backend runs it: the guest, or the execution origin). */
+  spawn(req: BackendSpawnRequest): (BackendProcess & { runner: HostRunner }) | null;
+  /** Where the backend will run `req` when `spawn` returned null (default "guest"). */
+  runnerOf?(req: BackendSpawnRequest): HostRunner;
+  dispose(): Promise<void>;
+}
+
 const DEFAULT_EXEC_PATH = "/usr/local/bin/node";
 const NPM = "/usr/local/lib/node_modules/npm/bin";
 const DEFAULT_COMMANDS: Record<string, string[]> = { node: [], npm: [`${NPM}/npm-cli.js`], npx: [`${NPM}/npx-cli.js`] };
@@ -157,7 +168,7 @@ interface Entry {
   kill(signal: Signal): void;
 }
 
-export class HostExecController implements PodHostExec {
+export class HostExecController implements HostExecSide {
   readonly #backend: PodBackend;
   readonly #sessions: HostSessions | null;
   readonly #o: HostExecOptions;
@@ -235,6 +246,11 @@ export class HostExecController implements PodHostExec {
     const tree = node ? await this.#loadTree().catch(() => undefined) : undefined;
     const s = this.#sessions!;
     shim.update({ runners: node && this.#enabled ? ["node"] : [], mounts: [s.workspace, ...treeRoots(tree, this.#execPath)], excludes: (s.localPaths ?? []).map((p) => `${s.workspace}/${p}`) });
+  }
+
+  /** What routeTopLevel needs, to tell where a request runs without starting it (an execution origin's app side). */
+  get routeContext(): RouteContext | null {
+    return this.#sessions ? { execPath: this.#execPath, commands: this.#o.commands ?? DEFAULT_COMMANDS, workspace: this.#sessions.workspace } : null;
   }
 
   get status(): HostExecStatus {
@@ -509,7 +525,7 @@ export class HostExecController implements PodHostExec {
     return this.#tree;
   }
 
-  /** node-lib.json once for every Worker of the page; when that fails, each Worker fetches its own. */
+  /** node-lib.json once for every Worker of the page; when the default one fails, each Worker fetches its own. */
   #loadSources(): Promise<SharedArrayBuffer | undefined> {
     const s = this.#o.sources;
     if (s === false) return Promise.resolve(undefined);
@@ -526,6 +542,7 @@ export class HostExecController implements PodHostExec {
       SOURCES.set(url, p);
       p.catch(() => SOURCES.delete(url));
     }
+    if (s !== undefined) return p;
     return p.catch((e) => {
       this.#log("warn", `host-exec: ${(e as Error).message}; each Worker loads its own`);
       return undefined;

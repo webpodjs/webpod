@@ -37,7 +37,8 @@ done
 if [ -n "$new" ]; then
   is_version "$new" || { echo "not a version: $new" >&2; exit 1; }
   # The SDK's VERSION must be this version: its default relay URL names the directory.
-  grep -q "VERSION = \"$new\"" "$dist/index.js" || echo "warning: $dist/index.js is not VERSION $new" >&2
+  # (dist/version.js; before 0.1.4 dist/index.js)
+  grep -qs "VERSION = \"$new\"" "$dist/version.js" "$dist/index.js" || echo "warning: $dist/version.js is not VERSION $new" >&2
   put "$new" "$dist"
 fi
 cp "$here/_headers" "$out/_headers"

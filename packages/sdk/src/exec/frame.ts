@@ -19,6 +19,8 @@ import type { NetworkOptions, NetworkRoute } from "../net/options.js";
 import { type CallbackPath, engineFromSpecs } from "./options.js";
 import { Rpc, WithTransfer, portToWritable, readableToPort } from "./wire.js";
 import { EXEC_PROTOCOL } from "./protocol.js";
+import type { HostExecController, HostExecStatus } from "../host-exec/controller.js";
+import type { RouteContext } from "../host-exec/route.js";
 
 const here = new URL(location.href);
 const hosts: Promise<string[]> = fetch(new URL("./webpod-exec.json", here), { cache: "no-store" })
@@ -87,6 +89,8 @@ function serve(port: MessagePort, appOrigin: string): void {
       const options = bootOptions(k, spec as BootOptions, has);
       const p = await Pod.boot(options);
       pods.set(k, p);
+      const hx = p.hostExec as HostExecController;
+      hx.on("fallback", (event) => rpc.emit("fallback", { key: k, event }));
       const net = (options.engine as { net?: { caCertificate?(): Promise<string> } } | undefined)?.net;
       if (net) nets.set(k, net);
       const b = p.backend as Partial<EngineBackend>;
@@ -99,7 +103,13 @@ function serve(port: MessagePort, appOrigin: string): void {
         timeline: b.timeline ?? [],
         host: b.host ? { boot: b.host.boot, devices: b.host.devices, manifest: b.host.manifest } : null,
         has: { console: !!b.console, net: !!b.net, snapshots: !!b.snapshots, snapshotMemory: typeof b.snapshotMemory === "function" },
+        hostExec: hostExecState(p),
       };
+    },
+    "hostExec.enabled"([key, on]) {
+      const p = pod(key);
+      p.hostExec.enabled = on === true;
+      return hostExecState(p);
     },
     async dispose([key]) {
       const p = pods.get(String(key));
@@ -116,7 +126,10 @@ function serve(port: MessagePort, appOrigin: string): void {
     },
     spawn([key, request], ports) {
       const r = request as { command: string; args: string[]; cwd?: string; env?: Record<string, string>; pty?: PtySize; user?: string };
-      const p = pod(key).backend.spawn({ command: String(r.command), args: (r.args ?? []).map(String), cwd: r.cwd, env: r.env, pty: r.pty, user: r.user });
+      const req = { command: String(r.command), args: (r.args ?? []).map(String), cwd: r.cwd, env: r.env, pty: r.pty, user: r.user };
+      // The pod's hostExec controller routes it (host node, or the guest), as Pod.spawn does.
+      const pp = pod(key);
+      const p = (pp.hostExec as HostExecController).spawn(req) ?? pp.backend.spawn(req);
       const id = nextId++;
       procs.set(id, { proc: p, asked: 0 });
       portToWritable(ports[0], p.stdin);
@@ -190,6 +203,19 @@ function serve(port: MessagePort, appOrigin: string): void {
   // still carry the app's SameSite-less cookies on Firefox), unless the app routes it explicitly.
   function bootOptions(key: string, spec: BootOptions, has: Set<CallbackPath>): BootOptions {
     const log = (source: string) => (level: string, text: string) => rpc.emit("log", { key, source, level, text });
+    // Host processes run here, next to the pod (executionOrigin: false: not another frame). Their
+    // Workers may not fetch (connect-src 'none'): node-lib.json comes from this page, or nothing does.
+    let hostExec: BootOptions["hostExec"];
+    if (spec.hostExec) {
+      hostExec = { ...spec.hostExec, ...(has.has("hostExec.onLog") ? { onLog: (level: string, text: string) => rpc.emit("hostExecLog", { key, level, text }) } : {}) };
+      if (hostExec.node === true && hostExec.workerUrl && hostExec.sources === undefined) {
+        try {
+          hostExec.sources = new URL("node-lib.json", new URL(hostExec.workerUrl, location.href)).href;
+        } catch {
+          // a bad workerUrl fails the Workers' boot
+        }
+      }
+    }
     const e = { ...(spec.engine ?? { manifestUrl: "" }) } as Record<string, unknown>;
     if (has.has("engine.onLog")) e.onLog = log("engine");
     if (has.has("engine.onConsole")) e.onConsole = (bytes: Uint8Array) => rpc.emit("console", { key, bytes: new Uint8Array(bytes) });
@@ -201,8 +227,13 @@ function serve(port: MessagePort, appOrigin: string): void {
     const deny: NetworkRoute = { host: app.hostname.replace(/^\[|\]$/g, ""), ports: Number(app.port || (app.protocol === "https:" ? 443 : 80)), via: "deny" };
     const network: NetworkOptions = { ...spec.network, routes: [...(spec.network?.routes ?? []), deny] };
     if (spec.network?.relay && has.has("network.relay.getToken")) network.relay = { ...spec.network.relay, getToken: () => rpc.call<string>("getToken", [key]) };
-    return { ...spec, network, engine: engineFromSpecs(e as BootOptions["engine"] & object) };
+    return { ...spec, executionOrigin: false, network, ...(hostExec ? { hostExec } : {}), engine: engineFromSpecs(e as BootOptions["engine"] & object) };
   }
+}
+
+function hostExecState(p: Pod): { status: HostExecStatus; enabled: boolean; route: RouteContext | null } {
+  const hx = p.hostExec as HostExecController;
+  return { status: hx.status, enabled: hx.enabled, route: hx.routeContext };
 }
 
 function streamFrom(port: MessagePort): ReadableStream<Uint8Array> {

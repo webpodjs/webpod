@@ -398,6 +398,37 @@ test("a Worker that cannot boot: the process runs in the guest; a crash exits 70
   await c.pod.dispose();
 });
 
+test("node-lib.json: fetched once for the Workers; the default one may fail (each Worker fetches its own), a given one may not", async (t) => {
+  const real = globalThis.fetch;
+  const asked = [];
+  globalThis.fetch = async (url) => (asked.push(String(url)), String(url).endsWith("/ok/node-lib.json") ? new Response("{}") : new Response("", { status: 404 }));
+  t.after(() => (globalThis.fetch = real));
+  const info = async (pod) => {
+    const p = pod.spawn("node", js(["info"]), { stdin: "" });
+    const [out] = await Promise.all([new Response(p.stdout).text(), p.exit]);
+    return { runner: p.runner, ...(out ? JSON.parse(out) : {}) };
+  };
+  const a = await boot({ workerUrl: "https://x.example/ok/worker.js", pool: 0 });
+  assert.equal((await info(a.pod)).sources, true);
+  assert.equal((await info(a.pod)).sources, true);
+  assert.deepEqual(asked, ["https://x.example/ok/node-lib.json"]);
+  await a.pod.dispose();
+  const b = await boot({ workerUrl: "https://x.example/missing/worker.js", pool: 0 });
+  const without = await info(b.pod);
+  assert.equal(without.runner, "host");
+  assert.equal(without.sources, false);
+  await b.pod.dispose();
+  const c = await boot({ workerUrl: "https://x.example/ok/worker.js", sources: "https://x.example/missing/node-lib.json", pool: 0 });
+  const events = [];
+  c.pod.hostExec.on("fallback", (e) => events.push(e));
+  // Rerun in the guest (its node is cat here: no output), no Worker made.
+  assert.deepEqual(await info(c.pod), { runner: "host" });
+  assert.equal(c.workers.made.length, 0);
+  assert.equal(events[0].rerun, true);
+  assert.match(events[0].reason, /sources https:\/\/x\.example\/missing\/node-lib\.json: HTTP 404/);
+  await c.pod.dispose();
+});
+
 test("a session the FS Worker reports failed ends its process (exit 70) and nothing else", async () => {
   const { pod, be, workers } = await boot({ pool: 1 });
   await until(() => be.list.length === 1 && typeof be.list[0].onerror === "function");

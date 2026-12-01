@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { build, createServer } from "vite";
-import webpod, { parseRange } from "../dist/index.js";
+import webpod, { HOST_EXEC_CSP, executionHeaders, parseRange } from "../dist/index.js";
 
 // Inside the repo, so the app resolves @webpodjs/sdk from the workspace.
 const dir = fileURLToPath(new URL(`./.fixture-${process.pid}/`, import.meta.url));
@@ -21,6 +21,8 @@ function fixture() {
     engine: { "engine-manifest.json": '{"js":"q.js"}', "q.wasm": "\0asm" },
     fsw: { "worker.js": "// fs" },
     netw: { "worker.js": "// net" },
+    hostx: { "worker.js": "// host", "node-lib.json": "{}", "abi/index.js": "// abi" },
+    tree: { "npm.bin": "TREE" },
     "img/base": { "root.erofs": image, "root.erofs.wpim": "WPIM" },
     "img/node": { "root.erofs": image, "root.erofs.wpim": "WPIM", "boot/boot.json": '{"kind":"boot"}', "boot/ram.img": "R", "boot/ram.img.wpz": "Z", "boot/devstate.bin": "D" },
   })) {
@@ -273,6 +275,84 @@ describe("execution origin", () => {
     const assets = join(outDir, "assets");
     const bundle = readdirSync(assets).map((f) => readFileSync(join(assets, f), "utf8")).join("");
     assert.ok(bundle.includes("https://exec.example-sandbox.test/sdk/exec-frame.html"), "frame URL in the build");
+  });
+});
+
+describe("host processes", () => {
+  let server;
+  let app;
+  let origin;
+  const hostExec = () => ({ dir: join(dir, "hostx"), tree: join(dir, "tree/npm.bin") });
+  before(async () => {
+    fixture();
+    // No executionOrigin: with hostExec it is on by default.
+    server = await createServer({ configFile: false, root: join(dir, "app"), logLevel: "silent", plugins: [plugin({ hostExec: hostExec() })], server: { host: "127.0.0.1", port: 0 } });
+    await server.listen();
+    app = new URL(server.resolvedUrls.local[0]);
+    origin = `http://127.0.0.1:${Number(app.port) + 2}`;
+    for (let i = 0; i < 50; i++) {
+      if (await fetch(origin + "/sdk/webpod-exec.json").then(() => true, () => false)) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  });
+  after(async () => {
+    await server?.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("the node Worker and the tree, in the app and in the execution origin with its CSP", async () => {
+    assert.equal(HOST_EXEC_CSP, "default-src 'self'; script-src 'self' blob: 'unsafe-eval' 'wasm-unsafe-eval'; connect-src 'none'");
+    assert.equal(await (await fetch(app.href + "webpod/host-exec/worker.js")).text(), "// host");
+    assert.equal(await (await fetch(app.href + "webpod/host-exec/tree.bin")).text(), "TREE");
+    for (const p of ["worker.js", "node-lib.json", "abi/index.js", "tree.bin"]) {
+      const r = await fetch(origin + "/host-exec/" + p);
+      assert.equal(r.status, 200, p);
+      assert.equal(r.headers.get("content-security-policy"), HOST_EXEC_CSP, p);
+      assert.equal(r.headers.get("cross-origin-resource-policy"), "cross-origin", p);
+    }
+    // The other Workers keep theirs: the net Worker's fetch() is the guest's way out.
+    assert.equal((await fetch(origin + "/net-worker/worker.js")).headers.get("content-security-policy"), "script-src 'self' 'wasm-unsafe-eval'");
+  });
+
+  test("virtual:webpod boots host processes in the execution origin, with the plugin's Worker and tree", async () => {
+    const js = await (await fetch(app.href + "@id/__x00__virtual:webpod")).text();
+    assert.match(js, /export const executionOrigin = location\.protocol/);
+    assert.match(js, /hostExec: base \+ "host-exec\/worker\.js"/);
+    assert.match(js, /hostExecTree: base \+ "host-exec\/tree\.bin"/);
+    assert.match(js, /workerUrl: at\(urls\.hostExec\)/);
+    assert.match(js, /if \(hostExec\?\.node && !exec && options\.executionOrigin !== false && !false\)/);
+  });
+
+  test("a build writes them to both, with a CSP block of their own", async () => {
+    const outDir = join(dir, "out-host");
+    const execDir = join(dir, "exec-host");
+    const executionOrigin = { url: "https://exec.example-sandbox.test/", hosts: ["https://app.example.test"], outDir: execDir };
+    await build({ configFile: false, root: join(dir, "app"), logLevel: "silent", plugins: [plugin({ executionOrigin, hostExec: hostExec() })], build: { outDir, emptyOutDir: true } });
+    for (const f of ["host-exec/worker.js", "host-exec/node-lib.json", "host-exec/abi/index.js", "host-exec/tree.bin"]) {
+      assert.ok(existsSync(join(execDir, f)), f);
+      assert.ok(existsSync(join(outDir, "webpod", f)), f);
+    }
+    const headers = readFileSync(join(execDir, "_headers"), "utf8");
+    assert.ok(headers.includes(`\n/host-exec/*\n  Content-Security-Policy: ${HOST_EXEC_CSP}\n`), headers);
+    assert.match(headers, /\n\/net-worker\/\*\n  Content-Security-Policy: script-src 'self' 'wasm-unsafe-eval'\n/);
+    assert.equal(headers.match(/Content-Security-Policy/g).length, 5);
+  });
+
+  test("headers of a shared execution origin (any app): the frame may load the apps' own images", () => {
+    assert.equal(executionHeaders("/webpod/v1.2.3/sdk/exec-frame.html", ["*"])["Content-Security-Policy"], "frame-ancestors *; default-src 'self'; script-src 'self'; worker-src 'self'; connect-src 'self' https:");
+    assert.match(executionHeaders("/sdk/exec-frame.html", ["https://app.example.test"])["Content-Security-Policy"], /connect-src 'self'$/);
+    assert.equal(executionHeaders("/webpod/v1.2.3/host-exec/worker.js", ["*"])["Content-Security-Policy"], HOST_EXEC_CSP);
+    assert.equal(executionHeaders("/webpod/v1.2.3/net-worker/worker.js", ["*"])["Content-Security-Policy"], "script-src 'self' 'wasm-unsafe-eval'");
+  });
+
+  test("executionOrigin: false runs them in the app's page", async () => {
+    const outDir = join(dir, "out-page");
+    await build({ configFile: false, root: join(dir, "app"), logLevel: "silent", plugins: [plugin({ executionOrigin: false, hostExec: hostExec() })], build: { outDir, emptyOutDir: true } });
+    assert.ok(existsSync(join(outDir, "webpod/host-exec/worker.js")));
+    assert.ok(!existsSync(join(dir, "dist-exec")));
+    const assets = join(outDir, "assets");
+    const bundle = readdirSync(assets).map((f) => readFileSync(join(assets, f), "utf8")).join("");
+    assert.ok(!bundle.includes("exec-frame.html"), "no execution origin in the build");
   });
 });
 

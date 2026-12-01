@@ -181,7 +181,10 @@ export interface BootOptions {
    * it cannot read the app's OPFS, IndexedDB, cookies or DOM. Worker and engine URLs are resolved
    * against that page; only `engine.onLog`, `engine.onConsole`, the Workers' `options.onLog`
    * and `network.relay.getToken` may be functions. Pods with the same URL share one frame.
-   * `false` or unset: the pod runs in this page. docs/deploy.md, "Execution origin".
+   * Unset: the pod runs in this page, unless it has `hostExec.node`: then in
+   * `Pod.defaultExecutionOrigin`, so that the code npm installs runs apart from the app.
+   * `false`: in this page, host processes too (only for code you trust). docs/deploy.md,
+   * "Execution origin".
    */
   executionOrigin?: string | false;
   /** Guest networking (egress routes, CORS proxy, relay); needs `engine.net` (netWorker). */
@@ -189,6 +192,7 @@ export interface BootOptions {
   /**
    * Experimental: run node, npm and npx on the host instead of in the guest (needs cross-origin
    * isolation and a shared workspace). Off by default; `pod.hostExec.status` tells whether it is on.
+   * With `node`, the pod runs in an execution origin unless `executionOrigin` says otherwise.
    */
   hostExec?: import("./host-exec/controller.js").HostExecOptions;
   /** Custom backend; skips the engine. */
