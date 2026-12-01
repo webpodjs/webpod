@@ -162,3 +162,6 @@ Reserved for later steps: `fallback` (`{ type: "fallback", reason, rerun }`, des
 
 Besides those of e4-integration.md §3.3: on JSC (Safari) an uncaught error is printed with its stack turned into
 V8's shape (`Name: message` and `at` frames); errors printed by `console.log(err)` keep JSC's own stack.
+
+When a host process ends, its child processes end with it, detached ones too (no init adopts an orphan here: nobody
+could reap it or take its output): a CLI that starts a detached background service and exits loses the service.
