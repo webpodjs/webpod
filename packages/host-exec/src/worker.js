@@ -23,6 +23,8 @@ let onRejection = null;
 self.addEventListener("unhandledrejection", (e) => { if (onRejection) { e.preventDefault(); onRejection(0, e.promise, e.reason); } });
 self.addEventListener("rejectionhandled", (e) => onRejection?.(1, e.promise));
 const EXEC_PATH = "/usr/local/bin/node";
+// Signals whose default action is to do nothing: SIGCHLD, SIGCONT, SIGURG, SIGWINCH.
+const DEFAULT_IGNORED = new Set([17, 18, 23, 28]);
 
 let booting = null;
 self.onmessage = ({ data: m }) => {
@@ -290,6 +292,7 @@ async function boot(m) {
     const finish = (code, signal) => {
       if (exited) return;
       exited = true;
+      children.delete(pid);
       for (const fd of [1, 2]) if (o.stdio[fd] === "pipe") ev.onend(fd);
       ev.onexit(code, signal);
       chan.port1.close();
@@ -300,16 +303,20 @@ async function boot(m) {
       else if (x.type === "exit") finish(x.code ?? null, x.signal ?? null);
     };
     hostPost({ type: "spawn", ...spec(o, r, pid), stdin: sab, port: chan.port2 }, [chan.port2]);
+    const kill = (sig) => {
+      if (guest) chan.port1.postMessage({ type: "kill", signal: sigName(sig) });
+      else { hostPost({ type: "kill", pid, signal: sigName(sig) }); hostSetTimeout(() => finish(null, sigName(sig)), 0); }
+    };
+    children.set(pid, kill);
     return {
       pid,
       write: (fd, b) => { const copy = copyBytes(b); if (guest) chan.port1.postMessage({ type: "stdin", data: copy }, [copy.buffer]); else if (stdin) writes = writes.then(() => stdin.write(copy)); },
       end: () => { if (guest) chan.port1.postMessage({ type: "stdin-end" }); else if (stdin) writes = writes.then(() => stdin.close()); },
-      kill: (sig) => {
-        if (guest) chan.port1.postMessage({ type: "kill", signal: sigName(sig) });
-        else { hostPost({ type: "kill", pid, signal: sigName(sig) }); hostSetTimeout(() => finish(null, sigName(sig)), 0); }
-      },
+      kill,
     };
   };
+  /** pid -> kill of this process's running children (process.kill of their pid). */
+  const children = new Map();
   host.spawnSync = (o) => {
     host.effects = true;
     drainAll();
@@ -378,6 +385,22 @@ async function boot(m) {
   };
   // Signals with a handler (signal_wrap): the owner delivers those, and takes the default action for the others.
   host.onSignals = (signals) => sink({ type: "signals", signals });
+  // process.kill: another process's pid goes to the controller (its table has the children, host and guest); the
+  // process's own (or its group's) is delivered to a handler, else takes the default action, as the kernel does: npm
+  // run re-raises its script's SIGINT that way (exit 130 after ^C). Ending by a signal stops this Worker's JS here.
+  host.kill = (pid, signum) => {
+    if (pid !== host.pid && pid !== 0 && pid !== -host.pid) {
+      if (!signum) return 0;
+      if (children.has(pid)) children.get(pid)(signum);
+      else hostPost({ type: "kill", pid, signal: sigName(signum) });
+      return 0;
+    }
+    if (!signum || booted.ctx.deliverSignal?.(signum) || DEFAULT_IGNORED.has(signum)) return 0;
+    drainAll();
+    host.net?.bye?.();
+    sink({ type: "exit", code: null, signal: sigName(signum) });
+    for (const stop = new Int32Array(new SharedArrayBuffer(4)); ; ) Atomics.wait(stop, 0, 0);
+  };
 
   const unsupported = (what) => {
     const e = new Error("webpod: " + what + " is not supported in host mode (WEBPOD_NODE=guest runs it on regular node)");

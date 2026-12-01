@@ -65,7 +65,9 @@ async function boot(server, hostExec) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const out = document.getElementById("out");
 const only = new URLSearchParams(location.search).get("only")?.split(",");
-const list = (only ? cases.filter((c) => only.includes(c.name)) : cases);
+// The guest shim's cases (shim: tty, control messages) and the runtime fallbacks are the Worker's, not pod.spawn's.
+const sdkCases = cases.filter((c) => !c.shim && !c.fallback);
+const list = (only ? sdkCases.filter((c) => only.includes(c.name)) : sdkCases);
 
 async function main() {
   if (!crossOriginIsolated) throw new Error("the page is not cross-origin isolated");
