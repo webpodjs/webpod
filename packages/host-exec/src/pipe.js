@@ -14,6 +14,35 @@ const view = (sab) => {
 };
 const used = (i) => (Atomics.load(i, 0) - Atomics.load(i, 1)) >>> 0;
 
+// Atomics.wait for a host node Worker. JavaScriptCore (WebKit) keeps a thread's heap access while it blocks
+// in Atomics.wait, so a garbage collection of its heap cannot end meanwhile, and the page's GC helper threads (one
+// fewer than the cores, shared by every Worker) wait with it. With a few Workers blocked in the middle of a
+// collection none is left, and one that then waits for its own collection (a WebAssembly.Memory past JSC's 8 fast
+// memories, a Worker's heap shutting down) waits for ever: vite dev never listened. On WebKit a long wait goes in
+// slices of 100 ms with an ArrayBuffer in between: its extra memory report is where JSC lets this thread take its
+// collection to the end. The engine's threads do the same
+// in their futex waits (engines/qemu-wasm/webpod-pre.js).
+const SLICE_MS = 100;
+const ua = globalThis.navigator?.userAgent ?? "";
+const isWebKit = /AppleWebKit\//.test(ua) && !/(Chrome|Chromium|Edg)\//.test(ua);
+const litter = new Array(8);
+let litterAt = 0;
+/** Lets a garbage collection of this thread's heap that waits for the thread go on (WebKit; see waitGC). */
+export const letGCRun = () => { litter[litterAt++ & 7] = new ArrayBuffer(4096); };
+/** Atomics.wait; on WebKit in slices with letGCRun between them, "ok" when the value changed between two slices. */
+export function waitGC(ta, index, value, ms = Infinity) {
+  if (Number.isNaN(ms)) ms = Infinity;
+  if (!isWebKit || !(ms > SLICE_MS)) return Atomics.wait(ta, index, value, ms);
+  const end = performance.now() + ms;
+  let r = Atomics.wait(ta, index, value, SLICE_MS);
+  for (let left; r === "timed-out" && (left = end - performance.now()) > 0; ) {
+    letGCRun();
+    r = Atomics.wait(ta, index, value, Math.min(SLICE_MS, left));
+    if (r === "not-equal") r = "ok";
+  }
+  return r;
+}
+
 export class PipeReader {
   constructor(sab) { Object.assign(this, view(sab)); }
   available() { return used(this.i); }
@@ -22,7 +51,7 @@ export class PipeReader {
   wait(ms) {
     const w = Atomics.load(this.i, 0);
     if (this.available() > 0 || this.closed()) return true;
-    Atomics.wait(this.i, 0, w, ms);
+    waitGC(this.i, 0, w, ms);
     return this.available() > 0 || this.closed();
   }
   /** Reads into buf; blocks unless nonblock. Returns bytes read, 0 at EOF, -1 when it would block. */
@@ -38,7 +67,7 @@ export class PipeReader {
       }
       if (this.closed()) return 0;
       if (nonblock) return -1;
-      this.wait(Infinity);
+      if (this.onLongWait) { for (let s = 5; !this.wait(5000); s += 5) this.onLongWait(s); } else this.wait(Infinity);
     }
   }
 }

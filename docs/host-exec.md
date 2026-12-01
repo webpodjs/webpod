@@ -279,6 +279,15 @@ The task that closes one updates this list when it is merged:
 - Firefox delivers no `SharedArrayBuffer` over a `MessagePort` between Workers: there one crosses
   between threads only in `workerData` and the messages sent before the thread starts.
 
+## Diagnostics
+
+`WEBPOD_HOST_DIAG=1` in a host process's environment (`hostExec.env`, a spawn's `env`, or exported in the guest)
+makes the process post traces, which the SDK logs as warnings (`host-exec [pid] diag...`): its state every 2 s (its
+last file system operations, event loop, mounts, sockets and children), each blocking wait past 5 s (a 9P reply,
+`spawnSync`, the controller, stdin), and each wasm compilation and instantiation before and after. In its Worker,
+`self.__webpodDiag()` returns that state while the event loop is free. runs vite
+dev with it in a loop and asks every Worker when one gets stuck.
+
 ## Performance
 
 `npm install` of the fixture (vite 6 + react 19 + eslint, 154 packages, with

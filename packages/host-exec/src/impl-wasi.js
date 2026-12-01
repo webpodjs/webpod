@@ -12,7 +12,7 @@ Object.assign(impls, {
       const w = WasiPreview1.createWasi({
         args, env: envObj, cwd: ctx.host.cwd, fs: wasiFs(ctx.host.vfs),
         stdio: { read: () => 0, write: (fd, buf) => ctx.host.write(stdio[fd - 1] ?? fd, buf.slice()) },
-        sleep: (n) => Atomics.wait(wait, 0, 0, Number(n) / 1e6),
+        sleep: (n) => (ctx.host.waitGC ?? Atomics.wait)(wait, 0, 0, Number(n) / 1e6),
       });
       Object.assign(this, w.imports.wasi_snapshot_preview1);
       this._setMemory = (memory) => w.setMemory(memory);
