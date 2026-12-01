@@ -1,0 +1,8 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>webpod: Pod.boot under a CSP without 'unsafe-eval'</title>
+<pre id="out"></pre>
+<!-- Open as /csp/pod-csp/index.html: the static server then sends every response (this page, the
+     SDK, the engine and FS Workers) with script-src 'self' 'wasm-unsafe-eval', no 'unsafe-eval'
+     and no inline scripts. Same staged assets as pod-boot, all under /csp/. Result: window.__podCsp. -->
+<script type="module" src="main.js"></script>

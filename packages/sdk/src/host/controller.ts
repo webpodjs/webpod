@@ -651,7 +651,7 @@ const memoryArg = (bytes: number) => `${Math.floor(bytes / (1 << 20))}M`;
 
 /**
  * Accepts the host-engine.md manifest, or the flat asset map the QEMU-Wasm build emits
- * (`{ js, wasm, worker, data, dataLoader }`, engine Worker `engine-worker.js` next to it).
+ * (`{ js, wasm, worker, data, dataLoader, dataLoaderModule }`, engine Worker `engine-worker.js` next to it).
  */
 function normalizeManifest(m: EngineManifest | Record<string, unknown>): EngineManifest {
   if (typeof (m as EngineManifest).abi === "number") return m as EngineManifest;

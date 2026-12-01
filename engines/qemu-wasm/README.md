@@ -70,7 +70,8 @@ Outputs (`dist/`):
 |---|---|---|
 | `qemu-system-x86_64.js` / `.wasm` / `.worker.js` | 11.7 MB wasm | ES module factory, pthread worker |
 | `webpod-guest.data` + `webpod-guest-load.js` | 24 MB (6.7 MB gzip) | emscripten preload package mounted at `/pack`; serve it with HTTP compression |
-| `engine-manifest.json` | | asset names, keys as in the boot message (`js`, `wasm`, `worker`, `data`, `dataLoader`, `qemuArgs`); `build` (`commit`, wasm sha256) and `kernel` (`vmlinux`, `initramfs` sha256) bind snapshots to this build. String values are asset paths, objects are metadata |
+| `webpod-guest-load.mjs` | | the same loader as an ES module (`guest-load-module.sh`): the engine Worker imports it, so the CSP needs no `'unsafe-eval'`, only `'wasm-unsafe-eval'` |
+| `engine-manifest.json` | | asset names, keys as in the boot message (`js`, `wasm`, `worker`, `data`, `dataLoader`, `dataLoaderModule`, `qemuArgs`); `build` (`commit`, wasm sha256) and `kernel` (`vmlinux`, `initramfs` sha256) bind snapshots to this build. String values are asset paths, objects are metadata |
 | `engine-worker.js` | | the engine Worker |
 | `guest/vmlinux`, `guest/initramfs.cpio`, `agent/webpod-agent` | | guest artifacts |
 

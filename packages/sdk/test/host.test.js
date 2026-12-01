@@ -460,6 +460,7 @@ test("flat QEMU-Wasm manifest is accepted", { skip }, async () => {
       worker: "q.worker.js",
       data: "g.data",
       dataLoader: "g.js",
+      dataLoaderModule: "g.mjs",
       qemuArgs: "qemu-args.js",
       build: { commit: "47c4d94", wasm: "sha256:ab" },
       kernel: { bzImage: "sha256:cd", initramfs: "sha256:ef" },
@@ -472,7 +473,7 @@ test("flat QEMU-Wasm manifest is accepted", { skip }, async () => {
     assert.deepEqual(workerUrl, ["http://e/dist/engine-worker.js", "module"]);
     assert.equal(host.manifest.assets.wasm, "q.wasm");
     // Object values describe the build; only strings are files.
-    assert.deepEqual(Object.keys(host.manifest.assets).sort(), ["data", "dataLoader", "js", "qemuArgs", "wasm", "worker"]);
+    assert.deepEqual(Object.keys(host.manifest.assets).sort(), ["data", "dataLoader", "dataLoaderModule", "js", "qemuArgs", "wasm", "worker"]);
     assert.deepEqual(host.manifest.build, { commit: "47c4d94", wasm: "sha256:ab" });
     assert.equal(host.manifest.kernel.initramfs, "sha256:ef");
   } finally {
