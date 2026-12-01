@@ -8,7 +8,8 @@
 //
 // /sdk/* maps to packages/sdk/dist (build the SDK first), as do /coi-serviceworker.js and
 // /preview-serviceworker.js (root scope). Results posted to
-// /__report?id=<id> can be read back from /__report/<id>.
+// /__report?id=<id> can be read back from /__report/<id>; /__cookie?id=<id>&from=<f> records the
+// request's Cookie header, read back from /__report/cookie-<id>.
 
 import { readFile, stat } from 'node:fs/promises';
 import { extname, join, normalize, resolve, sep } from 'node:path';
@@ -96,6 +97,14 @@ export function createStaticHandler({ roots, sdkDist }) {
     try {
       const url = new URL(req.url ?? '/', 'http://localhost');
       if (url.pathname === '/__report' || url.pathname.startsWith('/__report/')) return await report(req, res, url);
+      // Records the Cookie header of requests (exec-security: what other origins' requests carry).
+      if (url.pathname === '/__cookie') {
+        const key = `cookie-${url.searchParams.get('id')}`;
+        const seen = JSON.parse(reports.get(key) ?? '[]');
+        seen.push({ from: url.searchParams.get('from'), cookie: req.headers.cookie ?? null });
+        reports.set(key, JSON.stringify(seen));
+        return send(res, 200, 'recorded\n', ISOLATION);
+      }
       if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, 'method not allowed\n');
 
       let path = decodeURIComponent(url.pathname);
@@ -105,6 +114,8 @@ export function createStaticHandler({ roots, sdkDist }) {
         path = path.slice(mode.length + 1) || '/';
         headers = MODES[mode];
       }
+      // exec-security/other.html is embedded by another origin's isolated page.
+      if (path.startsWith('/exec-security/')) headers = { ...headers, 'Cross-Origin-Resource-Policy': 'cross-origin' };
       const file = await find(path);
       if (!file) return send(res, 404, 'not found\n', headers);
       const type = TYPES[extname(file)] ?? 'application/octet-stream';

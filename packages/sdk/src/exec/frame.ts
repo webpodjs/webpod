@@ -54,7 +54,8 @@ window.addEventListener("message", (event) => {
 function serve(port: MessagePort, appOrigin: string): void {
   const pods = new Map<string, Pod>();
   const nets = new Map<string, { caCertificate?(): Promise<string> }>();
-  const procs = new Map<number, BackendProcess>();
+  // A process stays here until the app has asked for its pid and its exit (it does right after spawn).
+  const procs = new Map<number, { proc: BackendProcess; asked: number }>();
   const watchers = new Map<number, FsWatcher>();
   let nextId = 1;
   const pod = (key: unknown): Pod => {
@@ -63,10 +64,14 @@ function serve(port: MessagePort, appOrigin: string): void {
     return p;
   };
   const engine = (key: unknown): EngineBackend => pod(key).backend as EngineBackend;
-  const proc = (id: unknown): BackendProcess => {
-    const p = procs.get(Number(id));
-    if (!p) throw new WebPodError("EINVAL", `no process ${String(id)}`);
-    return p;
+  const settle = async <T>(id: unknown, get: (p: BackendProcess) => Promise<T>): Promise<T> => {
+    const e = procs.get(Number(id));
+    if (!e) throw new WebPodError("EINVAL", `no process ${String(id)}`);
+    try {
+      return await get(e.proc);
+    } finally {
+      if (++e.asked === 2) procs.delete(Number(id));
+    }
   };
   const fsOp =
     (name: keyof PodFs) =>
@@ -113,20 +118,16 @@ function serve(port: MessagePort, appOrigin: string): void {
       const r = request as { command: string; args: string[]; cwd?: string; env?: Record<string, string>; pty?: PtySize; user?: string };
       const p = pod(key).backend.spawn({ command: String(r.command), args: (r.args ?? []).map(String), cwd: r.cwd, env: r.env, pty: r.pty, user: r.user });
       const id = nextId++;
-      procs.set(id, p);
+      procs.set(id, { proc: p, asked: 0 });
       portToWritable(ports[0], p.stdin);
       readableToPort(p.stdout, ports[1]);
       readableToPort(p.stderr, ports[2]);
-      p.exit.then(
-        () => procs.delete(id),
-        () => procs.delete(id),
-      );
       return id;
     },
-    "proc.pid": ([id]) => proc(id).pid,
-    "proc.exit": ([id]) => proc(id).exit,
-    "proc.kill": ([id, signal]) => procs.get(Number(id))?.kill(signal as Signal),
-    "proc.resize": ([id, size]) => procs.get(Number(id))?.resize(size as PtySize),
+    "proc.pid": ([id]) => settle(id, (p) => p.pid),
+    "proc.exit": ([id]) => settle(id, (p) => p.exit),
+    "proc.kill": ([id, signal]) => procs.get(Number(id))?.proc.kill(signal as Signal),
+    "proc.resize": ([id, size]) => procs.get(Number(id))?.proc.resize(size as PtySize),
     async "fs.readFile"([key, path, encoding]) {
       const data = await pod(key).fs.readFile(String(path));
       if (encoding === "utf8") return new TextDecoder().decode(data);

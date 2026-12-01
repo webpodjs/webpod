@@ -1,0 +1,15 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>webpod: another origin</title>
+<script>
+  // Forges the execution frame's handshake (exec-security/index.html): posts "webpod-exec-loaded" to
+  // the app for two seconds and reports whether the app ever answered (it must not).
+  const app = new URLSearchParams(location.search).get("app");
+  const got = [];
+  addEventListener("message", (e) => got.push({ type: e.data?.type ?? null, ports: e.ports.length }));
+  const timer = setInterval(() => parent.postMessage({ type: "webpod-exec-loaded" }, "*"), 50);
+  setTimeout(() => {
+    clearInterval(timer);
+    parent.postMessage({ type: "other-report", report: { got } }, app);
+  }, 2000);
+</script>

@@ -357,10 +357,13 @@ function remoteBackend(
       const stdout = channel();
       const stderr = channel();
       const id = call<number>("spawn", [request], [stdin.port2, stdout.port2, stderr.port2]);
+      // Both asked for at once: the frame forgets the process once it answered both.
       const exit = id.then((i) => rpc.call<{ code: number | null; signal: never }>("proc.exit", [i]));
+      const pid = id.then((i) => rpc.call<number>("proc.pid", [i]));
       exit.catch(() => {});
+      pid.catch(() => {});
       return {
-        pid: id.then((i) => rpc.call<number>("proc.pid", [i])),
+        pid,
         stdin: writableToPort(stdin.port1, lifetime),
         stdout: readableFromPort(stdout.port1, lifetime),
         stderr: readableFromPort(stderr.port1, lifetime),
