@@ -537,6 +537,34 @@ test("children: host node and guest children, stdio over their ports", async () 
   await pod.dispose();
 });
 
+test("a guest child's signals go to its process group (agents with kill), else to it", async () => {
+  const run = async (errno) => {
+    const be = backend();
+    const procs = [];
+    const spawn = be.spawn;
+    be.spawn = (req) => {
+      const p = spawn(req);
+      procs.push(p);
+      return p;
+    };
+    const calls = [];
+    be.killPid = async (pid, signal, uid) => {
+      calls.push([pid, signal, uid]);
+      if (errno === 0) for (const p of procs) if ((await p.pid) === -pid) await p.kill("SIGTERM");
+      return errno;
+    };
+    await be.fs.mkdir("/workspace", { recursive: true });
+    const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "mock", createWorker: hostWorkers().create, preflight: ok } });
+    const r = JSON.parse((await pod.exec("node", js(["spawn", { runner: "guest", file: "sleep", argv: ["sleep", "10"], kill: 100 }]))).stdout.trim());
+    const pid = await procs.at(-1).pid;
+    await pod.dispose();
+    return [r.signal, calls.map(([p, sig, uid]) => [p === -pid, sig, uid])];
+  };
+  assert.deepEqual(await run(0), ["SIGTERM", [[true, 15, 0]]]);
+  // ESRCH (an agent that made no group): the process itself.
+  assert.deepEqual(await run(3), ["SIGTERM", [[true, 15, 0]]]);
+});
+
 test("spawnSync: input, pipes and inherit, maxBuffer, timeout, guest children", async () => {
   const { pod } = await boot();
   const r = await pod.exec("node", js(

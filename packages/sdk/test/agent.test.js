@@ -100,6 +100,26 @@ test("kill(signal)", { skip }, () =>
     assert.deepEqual(await p.exit, { code: null, signal: "SIGTERM" });
   }));
 
+test("killPid: kill(2) in the guest, a spawn's process group, another user's permission (kill)", { skip }, () =>
+  withPod(async (pod, backend) => {
+    assert.ok(backend.killPid);
+    // A shell and the child it waits for: one group, the spawn's.
+    const p = pod.spawn("sh", ["-c", "sleep 100 & echo $!; wait"]);
+    const reader = p.stdout.getReader();
+    let out = "";
+    while (!out.endsWith("\n")) out += new TextDecoder().decode((await reader.read()).value);
+    const [pid, child] = [await p.pid, Number(out.trim())];
+    assert.equal(await backend.killPid(pid, 0, 65534), 1); // EPERM
+    assert.equal(await backend.killPid(2147483647, 0, 0), 3); // ESRCH
+    assert.equal(await backend.killPid(child, 0, 0), 0);
+    assert.equal(await backend.killPid(-pid, 15, 0), 0);
+    assert.deepEqual(await p.exit, { code: null, signal: "SIGTERM" });
+    for (let i = 0; i < 100 && (await backend.killPid(child, 0, 0)) === 0; i++) await new Promise((r) => setTimeout(r, 20));
+    // Gone, or a zombie no one reaps here (kill(2) still finds those): its state says.
+    const st = await pod.exec("sh", ["-c", "cat /proc/" + child + "/stat 2>/dev/null | cut -d' ' -f3"]);
+    assert.ok(st.stdout.trim() === "" || st.stdout.trim() === "Z", st.stdout);
+  }));
+
 test("10 MiB piped stdin (RT-011)", { skip }, () =>
   withPod(async (pod) => {
     const size = 10 * 1024 * 1024;

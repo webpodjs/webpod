@@ -1011,14 +1011,20 @@ export class HostExecController implements HostExecSide {
     const stdin = p.stdin.getWriter();
     if (spec.stdio[0] !== "pipe") void stdin.close().catch(() => {});
     let stdinChain = Promise.resolve();
+    // Its signals go to its process group (the agent's spawn makes one; agents with `kill`): what it started ends with
+    // it too, as below a host process (a shell's children: `sh -c "cd x && node app.js"` does not exec its node).
+    let ended = false;
+    const signal = (sig: Signal) => {
+      if (!ended) void this.#signalGroup(p, sig);
+    };
     port.onmessage = ({ data }) => {
       const x = data as { type: string; data?: Uint8Array; signal?: string };
       if (x.type === "stdin" && x.data) stdinChain = stdinChain.then(() => stdin.write(x.data!)).catch(() => {});
       else if (x.type === "stdin-end") stdinChain = stdinChain.then(() => stdin.close()).catch(() => {});
-      else if (x.type === "kill") void p.kill(signalName(x.signal)).catch(() => {});
+      else if (x.type === "kill") signal(signalName(x.signal));
     };
-    this._register({ pid: spec.pid, ppid: spec.ppid, kill: (sig) => void p.kill(sig).catch(() => {}), ...(spec.detached ? { detached: true } : {}) });
-    if (this.#gone.delete(spec.pid)) void p.kill("SIGKILL").catch(() => {});
+    this._register({ pid: spec.pid, ppid: spec.ppid, kill: signal, ...(spec.detached ? { detached: true } : {}) });
+    if (this.#gone.delete(spec.pid)) signal("SIGKILL");
     const pump = async (s: ReadableStream<Uint8Array>, fd: 1 | 2) => {
       for (const reader = s.getReader(); ;) {
         const { done, value } = await reader.read();
@@ -1040,9 +1046,18 @@ export class HostExecController implements HostExecSide {
         },
       )
       .finally(() => {
+        ended = true;
         this._unregister(spec.pid);
         port.close();
       });
+  }
+
+  /** `signal` to a guest process's group (kill(2) of -pid, with the agent's permission), else to the process. */
+  async #signalGroup(p: BackendProcess, signal: Signal): Promise<void> {
+    const killPid = this.#backend.killPid;
+    const pid = killPid ? await p.pid.catch(() => 0) : 0;
+    if (killPid && pid > 0 && (await killPid(-pid, SIGNAL_NUMBERS[signal], 0).catch(() => -1)) === 0) return;
+    await p.kill(signal).catch(() => {});
   }
 
   /** A blocking child: this table owns it and writes the result into the parent's control SAB. */
