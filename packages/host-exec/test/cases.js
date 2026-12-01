@@ -797,6 +797,10 @@ export const cases = [
 
   // ---- what host mode does not support says so (host only: native node loads the addon or fails otherwise) ----
   { name: "unsupported-addon", hostOnly: true, files: { "x.node": "not an addon" }, args: ["-e", "try { require('./x.node') } catch (e) { console.log(e.code) }"], stdout: "ERR_WEBPOD_HOST_UNSUPPORTED\n" },
+  // A napi-rs platform package's addon is replaced by <name>-wasm32-wasi of its version: without it installed and
+  // without a network to fetch it, the error names it; after output, the lookup itself is no side effect (rerun).
+  { name: "napi-rs-rule", hostOnly: true, files: { "node_modules/@x/y-linux-x64-gnu/package.json": '{"name":"@x/y-linux-x64-gnu","version":"1.2.3"}', "node_modules/@x/y-linux-x64-gnu/y.linux-x64-gnu.node": "not an addon" }, args: ["-e", "try { require('@x/y-linux-x64-gnu/y.linux-x64-gnu.node') } catch (e) { console.log(e.code, /@x\\/y-wasm32-wasi@1\\.2\\.3/.test(e.message)) }"], stdout: "ERR_WEBPOD_HOST_UNSUPPORTED true\n" },
+  { name: "napi-rs-rule-not-platform", hostOnly: true, files: { "node_modules/z/package.json": '{"name":"z","version":"1.0.0"}', "node_modules/z/z.node": "not an addon" }, args: ["-e", "try { require('z/z.node') } catch (e) { console.log(e.code, /no wasm substitute/.test(e.message)) }"], stdout: "ERR_WEBPOD_HOST_UNSUPPORTED true\n" },
   // performance.timeOrigin (the milestones node's binding has; NaN broke emscripten's clock_time_get: sharp's wasm build)
   { name: "perf-time-origin", args: ["-p", "[performance.timeOrigin > 1.7e12, Math.abs(performance.timeOrigin + performance.now() - Date.now()) < 100]"], stdout: "[ true, true ]\n" },
 

@@ -630,11 +630,18 @@ async function boot(m) {
     if (packages.has(key)) return packages.get(key);
     let got;
     if (isFile(dir + "/package.json")) got = { dir };
+    else if (isFile(dir + ".none")) got = { reason: key + " is not in the registry" };
     else if (!host.net) got = { reason: key + " is not in " + CACHE + " and this process has no network to fetch it" };
     else {
       const registry = host.env.npm_config_registry || host.env.NPM_CONFIG_REGISTRY || "https://registry.npmjs.org";
+      // The fetch is not a side effect of the program's (its output is piped, it writes only the cache): an addon
+      // that then cannot load still falls back from the start.
+      const effects = host.effects;
       const r = host.spawnSync({ file: host.execPath, args: [host.execPath, "-e", FETCH, pkg, version, CACHE, registry], env: host.env, cwd: host.cwd, stdio: ["ignore", "pipe", "pipe"] });
-      got = r.status === 0 && isFile(dir + "/package.json") ? { dir } : { reason: "fetching " + key + " failed: " + (r.output?.[2] ? td.decode(r.output[2]).trim() : "exit " + r.status + (r.error ? " (" + r.error + ")" : "")) };
+      host.effects = effects;
+      got = r.status === 0 && isFile(dir + "/package.json") ? { dir }
+        : r.status === 2 ? { reason: key + " is not in the registry" }
+        : { reason: "fetching " + key + " failed: " + (r.output?.[2] ? td.decode(r.output[2]).trim() : "exit " + r.status + (r.error ? " (" + r.error + ")" : "")) };
     }
     host.trace("wasm-package", key + " " + (got.dir ?? got.reason));
     packages.set(key, got);
@@ -653,8 +660,10 @@ async function boot(m) {
     }
     return mod;
   };
-  // A Web Worker running an ES module source (the wasm threads of napi-rs addons, impl-napi.js).
+  // A Web Worker running an ES module source (the wasm threads of napi-rs addons, impl-napi.js), and the blob: URL of
+  // a module source it can import (the thread script's own imports, linked by impl-napi.js).
   host.threadWorker = (source) => new HostWorker(createObjectURL(new HostBlob([source], { type: "text/javascript" })), { type: "module" });
+  host.blobModule = (source) => createObjectURL(new HostBlob([source], { type: "text/javascript" }));
 
   host.exit = (code) => {
     drainAll(); // posted writes and clunks answered before the process is gone
