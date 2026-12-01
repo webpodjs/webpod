@@ -583,10 +583,11 @@ Object.assign(impls, {
           this.aes.crypt(this.j0, 0, tag, 0, false);
           for (let i = 0; i < 16; i++) tag[i] ^= s[i];
           if (!this.decrypt) { this.tag = tag.subarray(0, this.tagLength ?? 16); return out(new Uint8Array(0)); }
+          // In constant time, as the HMAC verify above: no early exit on the first differing byte.
           const want = this.expected;
-          let bad = !want || (this.tagLength !== undefined && want.length !== this.tagLength);
-          for (let i = 0; !bad && i < want.length; i++) bad = want[i] !== tag[i];
-          if (bad) throw new Error("Unsupported state or unable to authenticate data");
+          let d = !want || (this.tagLength !== undefined && want.length !== this.tagLength) ? 1 : 0;
+          for (let i = 0; want && i < want.length; i++) d |= want[i] ^ tag[i];
+          if (d) throw new Error("Unsupported state or unable to authenticate data");
           return out(new Uint8Array(0));
         }
         if (!this.decrypt) {
