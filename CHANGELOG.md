@@ -28,6 +28,21 @@ every commit.
   imports; `'wasm-unsafe-eval'` is enough. The new `engine-worker.js` needs that key: an engine
   dist built before is refused with an error naming the fix, `engines/qemu-wasm/guest-load-module.sh
   <dist>` (`build.sh` runs it; no engine rebuild).
+
+## v0.1.3 (2026-12-01)
+
+A performance release, above all for Safari and iOS. The engine's JIT settings apply now (since
+v0.1.0 they never had), and on JavaScriptCore the modules the JIT evicts are collected: `npm
+install` in a pod is 2.6x faster in Safari 27.2 (383-424 → 153 s), about 9% faster on iOS 26, and
+long builds no longer run Safari's Web process out of memory. node in the node image runs V8 with
+fewer tiers (`npm install` 0.80x the time, vite HMR 6.5 → 1.7 s), `/workspace` is faster for the
+guest, and Safari's fresh-origin EIO errors on `/workspace` and the data disk are gone. The
+front-end compatibility suite gives the same results as v0.1.2's, 1.3-1.5x faster. The engine
+wasm is `8e4cad01…`; as every release, memory snapshots are bound to the engine build, so
+v0.1.2's do not resume, and the images' boot snapshots are made for this one.
+
+### Changed
+
 - **node in the node image runs V8 with fewer tiers**: `node` is a wrapper
   that starts it with `--no-maglev --no-sparkplug --invocation-count-for-turbofan=30000
   --invocation-count-for-osr=8000`, so that the guest's JIT translates far less code. With this
