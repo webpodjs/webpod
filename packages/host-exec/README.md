@@ -39,6 +39,14 @@ go on; with `CI` or `WEBPOD_HOST_EXEC_STRICT=1` set it fails instead. It fails w
 image in `images/node/source`, the version in the source's `src/node_version.h` and the node that dumped
 `node-ref/bindings.json` must all be the one in `node-version.json`.
 
+zlib's inflate (zlib 1.3.1, its release tarball checked against a pinned sha256 and cached the same way, in
+`zlib-src/`) and SHA-512's compression function (`wasm/sha512.c`) are compiled to wasm with `clang --target=wasm32`
+(`scripts/wasm-codecs.mjs`, `wasm/`; the results cached in `host-exec-wasm/`) and embedded in `host-node.js`: an npm
+install's inflate and integrity checks then take about a third of pako's and the JS SHA-512's time. Without
+clang's wasm32 target (and `wasm-ld`) or the tarball the build goes on with the JS codecs and a warning;
+`WEBPOD_HOST_EXEC_STRICT=1` fails instead (a release build should have them). `WEBPOD_CLANG`, `ZLIB_SRC` override
+the compiler and the source.
+
 To move to another node: change `images/node/source`, then `node-version.json` (version, image, tarball URL
 and sha256 from nodejs.org's `SHASUMS256.txt`), then on exactly that node run `npm run gen-ref -w @webpodjs/host-exec`
 and compare the binding functions it lists with ours.

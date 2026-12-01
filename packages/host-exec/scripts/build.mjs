@@ -11,6 +11,7 @@ import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync,
 import { createRequire } from "node:module";
 import { join, relative } from "node:path";
 import { cacheDir, nodeSource, nodeVersion, SourceUnavailable } from "./node-source.mjs";
+import { wasmCodecs } from "./wasm-codecs.mjs";
 
 const here = new URL("..", import.meta.url).pathname;
 const dist = join(here, "dist");
@@ -65,8 +66,15 @@ for (const n of ["adler32", "crc32", "constants", "messages", "zstream", "gzhead
 vendor += "};\nconst cache = {};\nconst req = (id) => { if (!cache[id]) { const m = { exports: {} }; cache[id] = m; defs[id](m, m.exports, req); } return cache[id].exports; };\n";
 vendor += "return { inflate: req('./inflate'), deflate: req('./deflate'), ZStream: req('./zstream'), crc32: req('./crc32'), messages: req('./messages') };\n})();\n";
 vendor += "const llhttpWasmBase64 = " + JSON.stringify(readFileSync(join(src, "deps/undici/src/lib/llhttp/llhttp.wasm")).toString("base64")) + ";\n";
-// The optional wasm codecs of impl-zlib.js / impl-crypto.js are not built: they fall back to JS.
-vendor += "const zlibInflateWasm = undefined;\nconst sha512Wasm = undefined;\n";
+// zlib's inflate and SHA-512 as wasm (scripts/wasm-codecs.mjs): without them impl-zlib.js / impl-crypto.js use pako
+// and the JS SHA-512, about 0.5 s more of an npm install. WEBPOD_HOST_EXEC_STRICT=1 fails without them.
+const codecs = await wasmCodecs();
+if (codecs.reason) {
+  if (process.env.WEBPOD_HOST_EXEC_STRICT === "1") { console.error("@webpodjs/host-exec: the wasm codecs: " + codecs.reason); process.exit(1); }
+  console.warn("warning: @webpodjs/host-exec without the wasm codecs (" + codecs.reason + "): zlib's inflate and SHA-512 in JS");
+}
+const b64 = (x) => (x ? JSON.stringify(x.toString("base64")) : "undefined");
+vendor += "const zlibInflateWasm = " + b64(codecs.zlib) + ";\nconst sha512Wasm = " + b64(codecs.sha512) + ";\n";
 
 // 4. host-node.js: the binding sources in one classic script (their imports are the shared scope).
 const strip = (s) => s.replace(/^export /gm, "").replace(/^import .*$/gm, "");
