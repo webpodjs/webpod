@@ -8,7 +8,7 @@
 // - `previewOrigin`: previews on an origin of their own (the SDK's preview relay), served next to
 //   the dev and preview servers and written apart from the build.
 import { createHmac } from "node:crypto";
-import { copyFileSync, cpSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import type { ServerOptions as HttpsOptions } from "node:https";
@@ -158,6 +158,8 @@ const PREVIEW_FILES = ["preview-relay.html", "preview-relay.js", "preview-servic
 interface Layout {
   /** Images that have a boot snapshot (`<dir>/boot/boot.json`, `webpod-build snapshot`). */
   bootSnapshots: string[];
+  /** Host shares an image declares (build.json `shares`, `webpod-build build --share`): its FS Worker serves them. */
+  shares: Record<string, string[]>;
   /** Vite's base, ending in "/": the preview service worker's scope. */
   root: string;
   /** URL prefix, ending in "/". */
@@ -199,8 +201,19 @@ function layout(o: WebpodPluginOptions, config: ResolvedConfig): Layout {
   const bootSnapshots = Object.entries(o.images ?? {})
     .filter(([, dir]) => existsSync(join(resolve(config.root, dir), "boot", "boot.json")))
     .map(([name]) => name);
+  // build.json's shares: the 9P devices of the image's boot snapshot besides the workspace (webpod-home, webpod-tmp).
+  const shares: Record<string, string[]> = {};
+  for (const [name, dir] of Object.entries(o.images ?? {})) {
+    try {
+      const b = JSON.parse(readFileSync(join(resolve(config.root, dir), "build.json"), "utf8")) as { shares?: unknown };
+      if (Array.isArray(b.shares) && b.shares.length) shares[name] = b.shares.filter((x): x is string => typeof x === "string");
+    } catch {
+      // no build.json: no shares
+    }
+  }
   return {
     bootSnapshots,
+    shares,
     root,
     prefix,
     mounts,
@@ -433,6 +446,7 @@ function client(l: Layout): string {
         imageUrl: `${l.prefix}images/${n}/root.erofs`,
         manifestUrl: `${l.prefix}images/${n}/root.erofs.wpim`,
         ...(l.bootSnapshots.includes(n) ? { boot: `${l.prefix}images/${n}/boot/` } : {}),
+        ...(l.shares[n] ? { shares: l.shares[n] } : {}),
       },
     ]),
   );
@@ -504,7 +518,9 @@ export async function bootPod(options = {}) {
   const init = {
     podId: id, imageUrl: at(image.imageUrl), manifestUrl: at(image.manifestUrl),
     // The shared /workspace (9p) by default, as webpod-build's boot snapshots have it.
-    dataSize: options.dataSize ?? 2 ** 31, workspace: options.workspace === false ? false : {}, ...options.fs,
+    dataSize: options.dataSize ?? 2 ** 31, workspace: options.workspace === false ? false : {},
+    // The image's host shares (hostExec's $HOME and /tmp): their devices are in its boot snapshot's layout.
+    ...(image.shares ? { shares: image.shares } : {}), ...options.fs,
   };
   // A new pod of an image with a boot snapshot resumes it instead of booting Linux (the SDK boots
   // cold if anything does not match: engine, memory, cmdline, devices, image).

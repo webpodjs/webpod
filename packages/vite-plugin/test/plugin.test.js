@@ -22,7 +22,7 @@ function fixture() {
     fsw: { "worker.js": "// fs" },
     netw: { "worker.js": "// net" },
     "img/base": { "root.erofs": image, "root.erofs.wpim": "WPIM" },
-    "img/node": { "root.erofs": image, "root.erofs.wpim": "WPIM", "boot/boot.json": '{"kind":"boot"}', "boot/ram.img": "R", "boot/ram.img.wpz": "Z", "boot/devstate.bin": "D" },
+    "img/node": { "root.erofs": image, "root.erofs.wpim": "WPIM", "build.json": '{"shares":["webpod-home","webpod-tmp"]}', "boot/boot.json": '{"kind":"boot"}', "boot/ram.img": "R", "boot/ram.img.wpz": "Z", "boot/devstate.bin": "D" },
   })) {
     for (const [f, c] of Object.entries(files)) {
       mkdirSync(dirname(join(dir, d, f)), { recursive: true });
@@ -107,6 +107,10 @@ describe("dev server", () => {
     const images = JSON.parse(js.match(/export const images = (\{.*\});/)[1]);
     assert.equal(images.node.boot, "/webpod/images/node/boot/");
     assert.equal(images.base.boot, undefined);
+    // So are the host shares the image declares (build.json, webpod-build build --share), for its FS Worker.
+    assert.deepEqual(images.node.shares, ["webpod-home", "webpod-tmp"]);
+    assert.equal(images.base.shares, undefined);
+    assert.match(js, /image\.shares \? \{ shares: image\.shares \}/);
     assert.deepEqual(await (await fetch(url + "webpod/images/node/boot/boot.json")).json(), { kind: "boot" });
   });
 });

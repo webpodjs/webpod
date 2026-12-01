@@ -181,7 +181,10 @@ export class Pod {
     const release = claimLan(options, "page");
     try {
       if (source !== undefined) backend = typeof source === "function" ? await source(config) : source;
-      else if (options.engine) backend = await createEngineBackend(config, { network: options.network, ...engineFromSpecs(options.engine) });
+      else if (options.engine) {
+        // Host processes' $HOME and /tmp (the image's host shares) are mounted in the guest with hostExec only.
+        backend = await createEngineBackend(config, { network: options.network, ...engineFromSpecs(options.engine), ...(options.hostExec?.node === true ? { hostShares: true } : {}) });
+      }
       else throw new WebPodError("ENGINE_UNAVAILABLE", "no engine configured: pass options.engine (manifestUrl) or options.backend");
     } catch (e) {
       release?.();

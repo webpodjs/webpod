@@ -8,6 +8,7 @@ import { WebPodError } from "../errors.js";
 import { ramBytes, snapshotBinding } from "./binding.js";
 import { constrainedDevice } from "../features.js";
 import { hiddenNote, visibleDeadline, visibleTimeout } from "../timers.js";
+import type { HostIdentity } from "../host-exec/protocol.js";
 import { type WorkspaceFs, createWorkspaceFs } from "../fs/workspace.js";
 import type { NetworkOptions } from "../net/options.js";
 
@@ -90,6 +91,11 @@ export interface EngineOptions {
   prepared?: PreparedEngine | Promise<PreparedEngine>;
   /** Milliseconds from channels to the agent's hello (guest boot). Default 120000. */
   bootTimeoutMs?: number;
+  /**
+   * Mount the FS Worker's host shares (`fsAttachment.hostShares`: `$HOME`, `/tmp`) in the guest, for host processes
+   * (`Pod.boot` sets it with `hostExec.node`). Default false: their devices are attached, nothing is mounted.
+   */
+  hostShares?: boolean;
 }
 
 export interface EngineBackend extends AgentBackend {
@@ -131,13 +137,14 @@ const STATE_FILE = "/tmp/webpod-snapshot.state";
  * that still mounts it) is skipped by the agent or reported busy. Pod.boot resolves after this,
  * so nothing sees the mount point before. A failed mount leaves the guest without it (warned).
  */
-async function mountShares(agent: AgentBackend, shares: ShareAttachment[], host: PodHost, onLog: ((level: string, text: string) => void) | undefined, resumed: boolean): Promise<void> {
+async function mountShares(agent: AgentBackend, shares: ShareAttachment[], host: PodHost, onLog: ((level: string, text: string) => void) | undefined, resumed: boolean, resumedHost: boolean): Promise<void> {
   for (const s of shares) {
     if (!s.mountPoint) continue;
     // A guest resumed from a memory snapshot without its 9P session (taken before the FS Worker
     // saved sessions) may still have the share mounted on the snapshot's session, whose fids this
     // FS Worker does not know: detach that mount and mount it again; handles opened in it are lost.
-    if (resumed && (await detachMount(agent, s.mountPoint))) {
+    // Host shares never come back with their sessions (webpod-tmp is in memory).
+    if ((s.host ? resumedHost : resumed) && (await detachMount(agent, s.mountPoint))) {
       host.mark(`${s.mountPoint} remounted`);
       onLog?.("warn", `workspace remounted, open handles invalidated (${s.mountPoint})`);
     }
@@ -451,6 +458,7 @@ async function bootEngine(
   for (const s of fsAttachment?.shares ?? []) {
     for (const p of s.mountPoint ? (s.localPaths ?? []) : []) mounts[`${s.mountPoint}/${p}`] = null;
   }
+  const hostShares = options.hostShares === true ? (fsAttachment?.hostShares ?? []) : [];
   let caSettled: Promise<string[]> | null = null;
   try {
     // TLS interception: the net Worker's CA unless the caller brings one.
@@ -477,7 +485,14 @@ async function bootEngine(
     await Promise.all([
       gated ? null : ca,
       snapshot !== undefined ? a.reseed() : null,
-      mountShares(a, fsAttachment?.shares ?? [], host, options.onLog, snapshot !== undefined && snapshot !== BOOT_SNAPSHOT && !workspaceSession),
+      mountShares(
+        a,
+        (fsAttachment?.shares ?? []).filter((s) => !s.host || options.hostShares === true),
+        host,
+        options.onLog,
+        snapshot !== undefined && snapshot !== BOOT_SNAPSHOT && !workspaceSession,
+        snapshot !== undefined && snapshot !== BOOT_SNAPSHOT,
+      ),
     ]);
     caSettled = ca ? ca.then((r) => r.settled) : null;
     caSettled?.catch(() => {});
@@ -534,7 +549,12 @@ async function bootEngine(
     fs: ready.fs,
     spawn: (req) => ready.spawn(req),
     hostSessions: fs?.workspaceMount
-      ? { workspace: fs.workspaceMount, localPaths: fs.shares[0]?.localPaths ?? [], open: (client, identity) => fs.openHostSession(client, identity) }
+      ? {
+          workspace: fs.workspaceMount,
+          localPaths: fs.shares.find((s) => !s.host)?.localPaths ?? [],
+          open: (client, identity) => fs.openHostSession(client, identity),
+          shares: hostShares.map((h) => ({ prefix: h.mountPoint, open: (client: string, identity: HostIdentity) => fs.openHostSession(`${client}@${h.id}`, identity, h.id) })),
+        }
       : null,
     hostNet:
       options.net?.openHostSocket && options.net.closeHostSocket

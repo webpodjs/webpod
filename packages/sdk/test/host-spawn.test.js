@@ -263,7 +263,13 @@ test("HostExecInfo: runners while host processes can start, mounts with the read
     fs: agent.fs,
     spawn: (r) => agent.spawn(r),
     hostMode,
-    hostSessions: { workspace: "/workspace", localPaths: [], open: async () => { if (failOpen) throw new Error("the workspace is another tab's"); return { client: "x", memory: new SharedArrayBuffer(64), req: 0, rep: 0, close() {} }; } },
+    hostSessions: {
+      workspace: "/workspace",
+      localPaths: [],
+      open: async () => { if (failOpen) throw new Error("the workspace is another tab's"); return { client: "x", memory: new SharedArrayBuffer(64), req: 0, rep: 0, close() {} }; },
+      // The image's host shares: their mount points are fast paths too.
+      shares: ["/root", "/tmp"].map((prefix) => ({ prefix, open: async () => ({ client: "y", memory: new SharedArrayBuffer(64), req: 0, rep: 0, close() {} }) })),
+    },
     dispose: () => agent.dispose(),
   };
   const workers = hostWorkers();
@@ -271,12 +277,12 @@ test("HostExecInfo: runners while host processes can start, mounts with the read
   const pod = await Pod.boot({ backend, hostExec: { node: true, workerUrl: "mock", createWorker: workers.create, preflight: ok, pool: 0, tree } });
   try {
     await until(() => sent.length === 1);
-    assert.deepEqual(sent[0], { type: "hostExecInfo", runners: [], mounts: ["/workspace"], excludes: [] });
+    assert.deepEqual(sent[0], { type: "hostExecInfo", runners: [], mounts: ["/workspace", "/root", "/tmp"], excludes: [] });
     failOpen = false;
     // A host process that starts (the SDK's own entry here) shows the workspace is ours after all.
     await pod.exec("node", js(["out", 1, "x"]), { cwd: "/workspace" });
     await until(() => sent.length === 2);
-    assert.deepEqual(sent[1], { type: "hostExecInfo", runners: ["node"], mounts: ["/workspace", "/opt/tools", "/usr/local/lib/node_modules/npm"], excludes: [] });
+    assert.deepEqual(sent[1], { type: "hostExecInfo", runners: ["node"], mounts: ["/workspace", "/root", "/tmp", "/opt/tools", "/usr/local/lib/node_modules/npm"], excludes: [] });
     pod.hostExec.enabled = false;
     await until(() => sent.length === 3);
     assert.deepEqual(sent[2].runners, []);
