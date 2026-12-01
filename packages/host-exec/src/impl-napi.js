@@ -58,6 +58,18 @@ impls.process_methods = (ctx, b, ref) => {
   out.dlopen = (module, filename) => {
     const sub = substituteOf(filename);
     if (sub.reason) throw fail(filename, sub.reason);
+    // A project that declares swc wasm plugins, which @swc/wasm cannot run: to the guest now, before anything of the
+    // program's happened (vite's plugin-react-swc transforms after its server listens: a fallback then ends with 70),
+    // and not as an error @swc/core's loader would catch.
+    const plugins = sub.loader === "swc" && swcPluginsDeclared(ctx, readText);
+    if (plugins) {
+      if (ctx.host.fallback && !ctx.host.effects) {
+        ctx.loop.exiting = true;
+        ctx.host.fallback("@swc/core's wasm plugins (" + plugins + ") with @swc/wasm");
+        for (const stop = new Int32Array(new SharedArrayBuffer(4)); ; ) Atomics.wait(stop, 0, 0);
+      }
+      throw fail(filename, "the project's swc wasm plugins (" + plugins + ")");
+    }
     let dir = installed(sub.from, sub.pkg, sub.version);
     if (!dir) {
       const got = ctx.host.wasmPackage(sub.pkg, sub.version);
@@ -70,7 +82,10 @@ impls.process_methods = (ctx, b, ref) => {
     ctx.host.trace?.("napi", filename + " -> " + path);
     if (sub.loader === "napi-rs" && !/\.wasi\.cjs$/.test(path)) throw fail(filename, sub.pkg + "@" + sub.version + "'s main is not a napi-rs node loader (" + entry + ")");
     try {
-      module.exports = sub.loader === "napi-rs" ? loadNapiRs(ctx, Module(), path, readText, readJson, threadsOf(sub.pkg) === "node") : sub.loader === "lightningcss" ? loadLightningcss(ctx, Module(), path, readText) : Module()._load(path, null, false);
+      module.exports = sub.loader === "napi-rs" ? loadNapiRs(ctx, Module(), path, readText, readJson, threadsOf(sub.pkg) === "node")
+        : sub.loader === "lightningcss" ? loadLightningcss(ctx, Module(), path, readText)
+        : sub.loader === "swc" ? swcBinding(ctx, loadWasmBindgen(ctx, Module(), path, readText, "wasm_bg.wasm"))
+        : Module()._load(path, null, false);
     } catch (e) {
       // A loader that is not what loadNapiRs knows, or a thread script it cannot link: the program goes to regular
       // node (not a crash of the program's).
@@ -110,6 +125,74 @@ function loadLightningcss(ctx, Module, path, readText) {
   globalThis[key] = (read) => wasmModuleOf(ctx, path.slice(0, path.lastIndexOf("/")) + "/lightningcss_node.wasm", read);
   src = src.replace(read, (m, call) => "var wasmModule = globalThis[Symbol.for(\"webpod.napi.module\")](() => " + call + ");" + "\n".repeat(m.split("\n").length - 1));
   return compilePatched(ctx, Module, path, src);
+}
+
+// A wasm-bindgen node module (wasm-pack's nodejs target: wasm.js reads <name>_bg.wasm and instantiates it at load),
+// with its Module from the shared cache.
+function loadWasmBindgen(ctx, Module, path, readText, wasmFile) {
+  let src = readText(path);
+  const read = "const bytes = require('fs').readFileSync(path);\n\nconst wasmModule = new WebAssembly.Module(bytes);";
+  if (!src.includes(read)) return Module._load(path, null, false);
+  const dir = path.slice(0, path.lastIndexOf("/"));
+  globalThis[Symbol.for("webpod.napi.module")] = (read) => wasmModuleOf(ctx, dir + "/" + wasmFile, read);
+  src = src.replace(read, "const wasmModule = globalThis[Symbol.for(\"webpod.napi.module\")](() => require('fs').readFileSync(path));\n\n");
+  return compilePatched(ctx, Module, path, src);
+}
+
+// Where the project (the cwd and up) declares swc wasm plugins, or null: .swcrc's jsc.experimental.plugins, a vite
+// config or package.json naming a plugin package (@swc/plugin-*, swc-plugin-*: plugin-react-swc's plugins option).
+function swcPluginsDeclared(ctx, readText) {
+  const read = (p) => { try { return readText(p); } catch { return null; } };
+  const PKG = /@swc\/plugin-|swc-plugin-/;
+  for (let d = ctx.host.cwd; ; d = d.slice(0, d.lastIndexOf("/")) || "/") {
+    const at = d === "/" ? "" : d;
+    const rc = read(at + "/.swcrc");
+    if (rc && /"plugins"\s*:\s*\[\s*\[/.test(rc)) return at + "/.swcrc";
+    const pj = read(at + "/package.json");
+    if (pj) {
+      for (const n of ["vite.config.js", "vite.config.mjs", "vite.config.cjs", "vite.config.ts", "vite.config.mts", "vite.config.cts"]) if (PKG.test(read(at + "/" + n) ?? "")) return at + "/" + n;
+      try { const j = JSON.parse(pj); if (Object.keys({ ...j.dependencies, ...j.devDependencies }).some((k) => PKG.test(k))) return at + "/package.json"; } catch {}
+      return null;
+    }
+    if (d === "/") return null;
+  }
+}
+
+// @swc/core's binding (its binding.d.ts) on the same version of @swc/wasm: swc's own build for wasm, the same
+// compiler with its options as an object instead of JSON in a Buffer, and no file system (transformFile and parseFile
+// read the file here). What it does not have (bundle, analyze, wasm plugins) is HostUnsupported: a fallback.
+function swcBinding(ctx, wasm) {
+  const unsupported = (what) => { throw ctx.unsupported?.("@swc/core's " + what + " with @swc/wasm") ?? new Error("webpod: @swc/core's " + what + " is not supported in host mode"); };
+  const options = (buf) => {
+    const o = buf == null ? {} : JSON.parse(String(buf));
+    if (o?.jsc?.experimental?.plugins?.length) unsupported("wasm plugins (jsc.experimental.plugins)");
+    return o;
+  };
+  // A Program as stringifyProgram gives it: the Program, or { program, sourceContext }.
+  const program = (json) => { const p = JSON.parse(json); return p && typeof p === "object" && !p.type && p.program ? p.program : p; };
+  const input = (src, isModule) => (isModule ? program(src) : String(src));
+  const file = (path) => ctx.requireBuiltin("fs").readFileSync(path, "utf8");
+  return {
+    getTargetTriple: () => "wasm32-unknown-unknown",
+    initCustomTraceSubscriber: () => {},
+    newMangleNameCache: () => ({}),
+    transform: async (src, isModule, o) => wasm.transform(input(src, isModule), options(o)),
+    transformSync: (src, isModule, o) => wasm.transformSync(input(src, isModule), options(o)),
+    transformFile: async (path, isModule, o) => wasm.transform(file(path), options(o)),
+    transformFileSync: (path, isModule, o) => wasm.transformSync(file(path), options(o)),
+    parse: async (src, o) => JSON.stringify(await wasm.parse(String(src), options(o))),
+    parseSync: (src, o) => JSON.stringify(wasm.parseSync(String(src), options(o))),
+    parseFile: async (path, o) => JSON.stringify(await wasm.parse(file(path), options(o))),
+    parseFileSync: (path, o) => JSON.stringify(wasm.parseSync(file(path), options(o))),
+    print: async (json, o) => wasm.print(program(json), options(o)),
+    printSync: (json, o) => wasm.printSync(program(json), options(o)),
+    // extras.mangleNameCache (experimental): not kept between calls.
+    minify: async (code, o, isJson) => wasm.minify(isJson ? JSON.parse(String(code)) : String(code), options(o)),
+    minifySync: (code, o, isJson) => wasm.minifySync(isJson ? JSON.parse(String(code)) : String(code), options(o)),
+    bundle: async () => unsupported("bundle (spack)"),
+    analyze: async () => unsupported("experimental_analyze"),
+    Compiler: class Compiler {},
+  };
 }
 
 // napi-rs's generated loader for node (<name>.wasi.cjs) runs the addon on node:wasi (ours: impl-wasi.js) and

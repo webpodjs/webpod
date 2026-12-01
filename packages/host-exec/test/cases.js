@@ -807,6 +807,9 @@ export const cases = [
   // ---- what host mode does not support says so (host only: native node loads the addon or fails otherwise) ----
   // no global postMessage, in the process and in its threads, as in node (emscripten's pthreads look for one: sharp)
   { name: "no-global-postmessage", args: ["-e", "const { Worker } = require('worker_threads'); console.log(typeof postMessage, 'postMessage' in globalThis); const w = new Worker(\"require('worker_threads').parentPort.postMessage(typeof postMessage + ' ' + ('postMessage' in globalThis))\", { eval: true }); w.on('message', (m) => { console.log(m); w.terminate() })"], stdout: "undefined false\nundefined false\n" },
+  // @swc/core with swc wasm plugins in the project: to the guest at dlopen, before anything happened, and not as an
+  // error @swc/core's loader catches (it requires @swc/wasm instead)
+  { name: "swc-plugins-fallback", hostOnly: true, files: { "package.json": '{"name":"p","devDependencies":{"@swc/core":"1.0.0","@swc/plugin-styled-components":"1.0.0"}}', "node_modules/@swc/core-linux-x64-musl/package.json": '{"name":"@swc/core-linux-x64-musl","version":"1.0.0"}', "node_modules/@swc/core-linux-x64-musl/swc.linux-x64-musl.node": "not an addon" }, args: ["-e", "try { require('@swc/core-linux-x64-musl/swc.linux-x64-musl.node') } catch (e) { console.log('caught', e.code) }"], fallback: { rerun: true }, stdout: "" },
   { name: "unsupported-addon", hostOnly: true, files: { "x.node": "not an addon" }, args: ["-e", "try { require('./x.node') } catch (e) { console.log(e.code) }"], stdout: "ERR_WEBPOD_HOST_UNSUPPORTED\n" },
   // A napi-rs platform package's addon is replaced by <name>-wasm32-wasi of its version: without it installed and
   // without a network to fetch it, the error names it; after output, the lookup itself is no side effect (rerun).
