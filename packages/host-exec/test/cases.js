@@ -795,6 +795,7 @@ export const cases = [
   { name: "stub-caught", hostOnly: true, args: ["-e", "try { process.setegid(0) } catch (e) { console.log(e.code) }"], fallback: { rerun: true }, stdout: "" },
   { name: "stub-caught-after-output", hostOnly: true, args: ["-e", "console.log('first'); try { process.setegid(0) } catch (e) { console.log(e.code) }"], stdout: "first\nERR_WEBPOD_HOST_UNSUPPORTED\n" },
   { name: "stub-in-thread", hostOnly: true, args: ["-e", "const { Worker } = require('worker_threads'); new Worker(\"try { require('crypto').generateKeyPairSync('ed25519') } catch (e) { require('worker_threads').parentPort.postMessage(e.code) }\", { eval: true }).on('message', (m) => console.log('thread', m))"], stdout: "thread ERR_WEBPOD_HOST_UNSUPPORTED\n" },
+  { name: "inspector-url", args: ["-e", "console.log(require('inspector').url())"], stdout: "undefined\n" },
   { name: "stub-trace", hostOnly: true, env: { WEBPOD_NODE_TRACE: "1" }, args: ["-e", "process.setegid(0)"], fallback: { rerun: true }, stdout: "", stderr: /^webpod: node runs in the guest: node's internalBinding\('credentials'\)\.setegid is not supported in host mode\n$/ },
   { name: "dom-exception", args: ["-e", "const r = AbortSignal.abort().reason; console.log(r instanceof DOMException, r.name, r.code, r.message); const t = AbortSignal.timeout(1); setTimeout(() => console.log(t.reason instanceof DOMException, t.reason.name), 50)"], stdout: "true AbortError 20 This operation was aborted\ntrue TimeoutError\n" },
   // ---- fs.cpSync: node_file.cc's CpSync* in impl-fs.js ----

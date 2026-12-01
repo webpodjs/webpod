@@ -64,7 +64,8 @@ export const HARMLESS = new Set([
   "http2.setCallbackFunctions",
   "crypto.startLoadingCertificatesOffThread",
   // the inspector: none (config.hasInspector is the dump's, but nothing connects)
-  "inspector.setConsoleExtensionInstaller", "inspector.registerAsyncHook", "inspector.isEnabled",
+  // url(): undefined, the inspector is not open (inspector.url(), vitest's isInspectorOpen at startup: L2)
+  "inspector.setConsoleExtensionInstaller", "inspector.registerAsyncHook", "inspector.isEnabled", "inspector.url",
   "inspector.asyncTaskScheduled", "inspector.asyncTaskCanceled", "inspector.asyncTaskStarted", "inspector.asyncTaskFinished",
   "inspector.emitProtocolEvent", "inspector.setupNetworkTracking", "inspector.putNetworkResource",
   "builtins.getCacheUsage",
