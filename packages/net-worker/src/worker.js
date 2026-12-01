@@ -48,7 +48,13 @@ let nextGuestConnect = 0;
 function guestLocalhost(port) {
   const req = ++nextGuestConnect;
   post({ type: "host-connect-guest", req, port });
-  return new Promise((resolve, reject) => guestConnects.set(req, { resolve, reject }));
+  return new Promise((resolve, reject) => {
+    // No answer (a page whose SDK does not know the message): the agent's offer lasts 10 s, this a little longer.
+    const t = setTimeout(() => {
+      if (guestConnects.delete(req)) reject(new Error("connection timed out"));
+    }, 15000);
+    guestConnects.set(req, { resolve: (p) => (clearTimeout(t), resolve(p)), reject: (e) => (clearTimeout(t), reject(e)) });
+  });
 }
 
 /** A process listens on port (0: any free one): the port, or throws "EADDRINUSE". */
@@ -97,8 +103,13 @@ function openHostSocket({ id, port }) {
         };
         // The pod's localhost: a host process listening there, else the guest's localhost through the agent.
         if (m.address === "127.0.0.1" || m.address === "::1") {
-          if (hostListeners.has(m.port)) attach(pod.host_connect_local(m.port));
-          else
+          if (hostListeners.has(m.port)) {
+            try {
+              attach(pod.host_connect_local(m.port));
+            } catch (e) {
+              reply({ type: "reset", id: m.id, reason: String(e?.message ?? e) });
+            }
+          } else
             guestLocalhost(m.port).then(
               (via) => (hostSockets.get(id) === hs && pod ? attach(pod.host_connect_guest(via)) : undefined),
               (e) => reply({ type: "reset", id: m.id, reason: String(e?.message ?? e) }),

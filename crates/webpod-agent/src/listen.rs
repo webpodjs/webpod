@@ -98,14 +98,24 @@ pub fn connect(port: u16) -> (i32, u16) {
         Ok(a) => a.port(),
         Err(e) => return (e.raw_os_error().unwrap_or(libc::EIO), 0),
     };
+    // Nobody came within the time: accept fails (EAGAIN, Linux takes SO_RCVTIMEO for accept), the offer ends and
+    // the connection with it. No timer thread: vite's proxy opens a connection per request.
+    let tv = libc::timeval {
+        tv_sec: OFFER_TIMEOUT.as_secs() as libc::time_t,
+        tv_usec: 0,
+    };
+    // SAFETY: setsockopt with a valid timeval on a socket we own.
+    unsafe {
+        libc::setsockopt(
+            offer.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&raw const tv).cast(),
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        )
+    };
     let id = NEXT_CONN.fetch_add(1, Ordering::Relaxed) as u32 | 0x8000_0000;
     STATE.lock().unwrap().listeners.insert(id, offer.clone());
-    // Nobody came: the offer ends, and the connection with it.
-    let timer = offer.clone();
-    thread::spawn(move || {
-        thread::sleep(OFFER_TIMEOUT);
-        stop(&timer);
-    });
     thread::spawn(move || {
         let gw = gateway().map(IpAddr::V4);
         let accepted = loop {
@@ -114,6 +124,7 @@ pub fn connect(port: u16) -> (i32, u16) {
                 Ok((s, from)) if Some(from.ip()) == gw => break Some(s),
                 Ok((s, _)) => drop(s),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                // Timed out (WouldBlock), or shut down by a reset.
                 Err(_) => break None,
             }
         };

@@ -188,6 +188,8 @@ hold the same port in the guest, so both sides see one port space, and forward t
   net Worker dials it from the gateway; the first connection whose source is the default gateway is joined to
   the guest's (another pod of the page LAN may reach the address too), then the listener closes. Nobody
   within 10 s: the offer and the connection end. A Resume or the host's going ends them as the listeners.
+  HostConnect and HostListen both come with `host-listen`, from 0.1.4 on (development agents with HostListen
+  only end the session on the unknown tag; there is no compatibility for those).
 
 ## Image defaults
 

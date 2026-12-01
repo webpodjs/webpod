@@ -160,6 +160,29 @@ fn host_connect_reaches_the_guests_localhost() {
     assert_eq!(back, b"200");
     // The offer was for one connection.
     refused_on(via);
+    // An offer nobody takes ends after its 10 s, and the guest's connection with it.
+    let server2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    a.send(HostMsg::HostConnect {
+        req: 7,
+        port: server2.local_addr().unwrap().port(),
+    });
+    let via2 = match a.recv() {
+        GuestMsg::HostConnected {
+            req: 7,
+            errno: 0,
+            port,
+        } => port,
+        m => panic!("expected HostConnected, got {m:?}"),
+    };
+    let (mut waiting, _) = server2.accept().unwrap();
+    waiting
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    let t0 = Instant::now();
+    let mut b = [0u8; 1];
+    assert!(matches!(waiting.read(&mut b), Ok(0) | Err(_)));
+    assert!(t0.elapsed() >= Duration::from_secs(8), "{:?}", t0.elapsed());
+    refused_on(via2);
     // Nothing on that port in the guest: refused.
     drop(server);
     a.send(HostMsg::HostConnect { req: 6, port });
