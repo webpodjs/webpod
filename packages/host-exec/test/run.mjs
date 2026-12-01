@@ -4,6 +4,8 @@
 //   node test/run.mjs                      Chromium and WebKit (BROWSERS=chromium,webkit,firefox to choose)
 //   node test/run.mjs --native             the same cases on the local node, to check the expectations themselves
 //   node test/run.mjs --net [--no-internet] the host socket cases (net-cases.js) through a net Worker
+//   node test/run.mjs --npm [fixture dir]  npm install --ignore-scripts of a fixture (default: bench/webcontainers/
+//                                          fixture/vite-react) in host mode, node_modules compared with native npm's
 //   node test/run.mjs --serve [port]       only serve; open http://localhost:<port>/test/page.html (?only=a,b)
 // Needs dist/ (npm run build) and Playwright's browsers (npx playwright install chromium webkit); --net also
 // packages/net-worker/dist (sh packages/net-worker/build.sh).
@@ -54,11 +56,35 @@ if (args[0] === "--native") {
 
 const types = { ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".json": "application/json", ".wasm": "application/wasm" };
 const netDist = join(root, "../net-worker/dist");
+// --npm: the fixture and npm's tree, generated into a temporary directory served at /test/fixture/.
+const npmMode = args.includes("--npm");
+let fixtureDir = null, native = null;
+if (npmMode) {
+  const { execFileSync } = await import("node:child_process");
+  const { cpSync } = await import("node:fs");
+  const src = args[args.indexOf("--npm") + 1]?.startsWith("--") === false ? args[args.indexOf("--npm") + 1] : join(root, "../../bench/webcontainers/fixture/vite-react");
+  fixtureDir = mkdtempSync(join(tmpdir(), "host-exec-npm-"));
+  const npmDir = join(dirname(process.execPath), "../lib/node_modules/npm");
+  execFileSync(process.execPath, [join(root, "test/npm-tree.mjs"), npmDir, "/usr/local/lib/node_modules/npm", join(fixtureDir, "npm-tree.bin")], { stdio: "inherit" });
+  const fixture = { "package.json": readFileSync(join(src, "package.json"), "utf8"), "package-lock.json": readFileSync(join(src, "package-lock.json"), "utf8") };
+  writeFileSync(join(fixtureDir, "fixture.json"), JSON.stringify(fixture));
+  // Native npm on the same machine, empty cache, for the comparison.
+  const app = join(fixtureDir, "native");
+  mkdirSync(app);
+  for (const [p, t] of Object.entries(fixture)) writeFileSync(join(app, p), t);
+  const t0 = Date.now();
+  execFileSync(process.execPath, [join(npmDir, "bin/npm-cli.js"), "install", "--ignore-scripts", "--no-audit", "--no-fund"], { cwd: app, env: { ...process.env, npm_config_cache: join(fixtureDir, "native-cache"), npm_config_update_notifier: "false" }, stdio: "inherit" });
+  const ms = Date.now() - t0;
+  native = { ms, hash: JSON.parse(execFileSync(process.execPath, [join(root, "test/hash-tree.cjs")], { cwd: app, encoding: "utf8", maxBuffer: 1 << 28 }).trim().split("\n").pop()) };
+  console.log("native npm " + execFileSync(process.execPath, [join(npmDir, "bin/npm-cli.js"), "--version"], { encoding: "utf8" }).trim() + " (node " + process.version + "): " + ms + " ms, " + native.hash.n + " entries");
+}
 const server = createServer((req, res) => {
   const path = normalize(decodeURIComponent(new URL(req.url, "http://x").pathname));
-  const file = path.startsWith("/net-worker/") ? join(netDist, path.slice("/net-worker/".length)) : join(root, path);
+  const file = path.startsWith("/net-worker/") ? join(netDist, path.slice("/net-worker/".length))
+    : fixtureDir && path.startsWith("/test/fixture/") ? join(fixtureDir, path.slice("/test/fixture/".length))
+    : join(root, path);
   if (path.startsWith("/net-worker/") && !file.startsWith(netDist)) { res.writeHead(403).end(); return; }
-  if (!file.startsWith(root) && !file.startsWith(netDist)) { res.writeHead(403).end(); return; }
+  if (!file.startsWith(root) && !file.startsWith(netDist) && !(fixtureDir && file.startsWith(fixtureDir))) { res.writeHead(403).end(); return; }
   let body;
   try { if (statSync(file).isFile()) body = readFileSync(file); } catch {}
   if (!body) { res.writeHead(404).end(); return; }
@@ -93,7 +119,7 @@ if (netMode) {
   proxy = createResolverProxy({ "hx.test": "127.0.0.1" });
   await new Promise((r) => proxy.listen(0, "127.0.0.1", r));
 }
-const url = "http://localhost:" + server.address().port + "/test/page.html" + (netMode ? "?net=" + encodeURIComponent(origin) + (internet ? "" : "&internet=0") : "");
+const url = "http://localhost:" + server.address().port + (npmMode ? "/test/npm.html?runs=" + (process.env.RUNS ?? 2) : "/test/page.html" + (netMode ? "?net=" + encodeURIComponent(origin) + (internet ? "" : "&internet=0") : ""));
 const expected = netMode ? netCases(origin).filter((c) => internet || !c.internet) : cases;
 const launchOptions = (name) => !netMode ? {}
   : name === "chromium" ? { args: ["--host-resolver-rules=MAP hx.test 127.0.0.1"] }
@@ -112,9 +138,20 @@ if (args[0] === "--serve") {
       page.on("console", (m) => { if (process.env.DEBUG) console.log("[" + name + "] " + m.text()); });
       page.on("pageerror", (e) => console.log("[" + name + "] page error: " + e.message));
       await page.goto(url);
-      await page.waitForFunction(() => window.results !== null, null, { timeout: 10 * 60 * 1000 });
+      await page.waitForFunction(() => window.results !== null, null, { timeout: 30 * 60 * 1000 });
       const results = await page.evaluate(() => window.results);
       if (results.error) { console.log("FAIL " + name + ": " + results.error); failed++; continue; }
+      if (npmMode) {
+        for (const [i, r] of results.runs.entries()) console.log(name + " run " + (i + 1) + (i ? " (cache)" : " (empty cache)") + ": exit " + r.code + ", " + r.ms + " ms" + (r.code ? "\n" + r.stderr : ""));
+        const hh = results.hash, same = hh && hh.all === native.hash.all && hh.lock === native.hash.lock;
+        if (hh && !same && hh.out) {
+          const keys = new Set([...Object.keys(hh.out), ...Object.keys(native.hash.out)]);
+          for (const k of [...keys].sort()) if (hh.out[k] !== native.hash.out[k]) console.log("  differs " + k + ": host " + hh.out[k] + ", native " + native.hash.out[k]);
+        }
+        console.log((same ? "ok   " : "FAIL ") + name + " node_modules " + (hh?.n ?? "?") + " entries, " + (same ? "identical to native npm's (types, modes, nlink, sha1) and the same lockfile" : "differs from native npm's: " + JSON.stringify(hh?.error ?? "").slice(0, 300)));
+        if (!same || results.runs.some((r) => r.code !== 0)) failed++;
+        continue;
+      }
       failed += report(name, expected, results);
     } finally {
       await browser.close();

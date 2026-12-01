@@ -7,7 +7,10 @@ import { PipeWriter } from "../dist/pipe.js";
 const CAP = 1 << 20, REQ = 0, REP = 256 + CAP, GEN = 2 * (256 + CAP), CTL = 4 << 20;
 const te = new TextEncoder();
 
-export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/worker.js", network = null, netWorkerUrl = "/net-worker/worker.js" } = {}) {
+export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/worker.js", network = null, netWorkerUrl = "/net-worker/worker.js", tree = null } = {}) {
+  // tree: the read-only tree at / (src/ro-tree.js), one shared copy for every process.
+  let sharedTree = null;
+  if (tree) { sharedTree = new SharedArrayBuffer(tree.byteLength); new Uint8Array(sharedTree).set(new Uint8Array(tree)); }
   const fsw = new Worker(new URL("./p9-mem.js", import.meta.url), { type: "module" });
   const reply = (type) => new Promise((resolve, reject) => {
     const h = ({ data }) => { if (data.type === type || data.type === "error") { fsw.removeEventListener("message", h); data.type === "error" ? reject(new Error(data.message)) : resolve(data); } };
@@ -79,7 +82,7 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
       net = ch.port2;
       w.addEventListener("message", ({ data: m }) => { if (m.type === "exit") netw.postMessage({ type: "host-socket-close", id: spec.pid }); });
     }
-    w.postMessage({ type: "boot", protocol: 1, mounts: [{ prefix: "/workspace", session: await session() }], ctl, pids, ...(spec.ppid !== 1 ? { sources } : {}), ...(net ? { net } : {}) }, net ? [net] : []);
+    w.postMessage({ type: "boot", protocol: 1, mounts: [{ prefix: "/workspace", session: await session() }], ctl, pids, ...(spec.ppid !== 1 ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}) }, net ? [net] : []);
     w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port }, port ? [port] : []);
     return w;
   };
