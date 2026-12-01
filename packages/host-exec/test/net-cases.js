@@ -25,6 +25,10 @@ export const netCases = (origin) => [
   { name: "net-listen-eaddrinuse", args: ["-e", script(listenInUse)], stdout: "EADDRINUSE listen\n" },
   { name: "net-loopback-host", args: ["-e", script(loopbackHost)], stdout: "200 from the pod's localhost\n" },
   { name: "net-listen-any-port", args: ["-e", script(listenAnyPort)], stdout: "true\n" },
+  // Data the net Worker held while the socket was stopped (its buffer full, nobody reading) arrives inside read()'s
+  // _read (readStart delivers it): node runs no nextTick in the middle of that read, which it would corrupt (yarn's
+  // TypeError at howMuchToRead: state.length below what the buffer holds).
+  { name: "net-held-data-ticks", args: ["-e", "const port = " + new URL(origin).port + "; const s = require('net').connect(port, 'hx.test', () => s.write('GET /big HTTP/1.1\\r\\nhost: hx.test:' + port + '\\r\\nconnection: close\\r\\n\\r\\n')); setTimeout(() => { let inRead = true; process.nextTick(() => console.log('nextTick', inRead ? 'ran inside read()' : 'ran after it')); const got = s.read(); inRead = false; console.log('read', got !== null); s.destroy(); }, 300)"], stdout: "read true\nnextTick ran after it\n" },
 ];
 
 const script = (f) => "(" + f.toString() + ")()";
