@@ -25,7 +25,8 @@ bound to the engine of the same release (`docs/design/snapshot.md` §2).
    run locally, below):
    - `scripts/release/build-assets.sh <version> dist/release`: engine (Docker), FS/net Worker wasm,
      `scripts/release/version.mjs` (versions and the packages' references to each other), `npm
-     pack` of every package, the images with `ENGINE=` (boot snapshots with native QEMU 8.2),
+     pack` of every package, the images with `ENGINE=` (boot snapshots with native QEMU 8.2; `base`,
+     `node`, `node-fast`, `python`) and npm's tree from the node image (`webpod-npm-tree-<version>.bin`),
      `release.json` (fails if a boot snapshot is bound to another engine), `SHA256SUMS`;
    - `scripts/release/smoke.sh dist/release`: `docs/quickstart.md` in a fresh Vite + React app
      installing the tarballs, built and previewed; headless Chromium boots the node pod from its
