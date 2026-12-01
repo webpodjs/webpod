@@ -454,20 +454,36 @@ fn a_closed_reader_is_reported_once() {
     // node app.js | head -1: the reader is gone.
     drop(child.stdout.take());
     let stream = OutputStream::Stdout;
-    fx.send(HostMsg::HostOutput {
-        id,
-        stream,
-        data: b"one\n".to_vec(),
-    });
-    assert_eq!(fx.recv(), GuestMsg::HostOutputClosed { id, stream });
-    assert_eq!(
-        fx.recv(),
-        GuestMsg::HostOutputAck {
+    // The first write that finds no reader reports it (before its ack). A process another test forks
+    // meanwhile holds the pipe's read end until its exec, so a write may still go through: write until
+    // one fails.
+    let mut closed = 0;
+    for _ in 0..100 {
+        fx.send(HostMsg::HostOutput {
             id,
             stream,
-            bytes: 4
+            data: b"one\n".to_vec(),
+        });
+        loop {
+            match fx.recv() {
+                GuestMsg::HostOutputClosed { id: i, stream: s } if i == id && s == stream => {
+                    closed += 1
+                }
+                GuestMsg::HostOutputAck {
+                    id: i,
+                    stream: s,
+                    bytes: 4,
+                } if i == id && s == stream => break,
+                m => panic!("unexpected {m:?}"),
+            }
         }
-    );
+        if closed > 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(closed, 1);
+    // Reported once: the next write is only acknowledged.
     fx.send(HostMsg::HostOutput {
         id,
         stream,
