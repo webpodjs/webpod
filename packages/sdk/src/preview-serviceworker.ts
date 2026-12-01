@@ -117,6 +117,8 @@
   const owners = new Map<string, string>();
   /** client id of a preview document -> its base path (<prefix><podId>/<port>). */
   const previewClients = new Map<string, string>();
+  /** Client ids found not to be preview documents (looked up once per worker run, see `byClient`). */
+  const otherClients = new Set<string>();
 
   sw.addEventListener("install", () => void sw.skipWaiting());
   // Claim in the background, not in waitUntil: Firefox does not finish claim() while a Worker
@@ -127,6 +129,10 @@
 
   sw.addEventListener("message", (event) => {
     const d = event.data as { type?: string; podId?: string } | null;
+    // Sent every few seconds by pages serving previews: an event keeps the worker running, and with it
+    // the tables above (Firefox stops an idle worker after 30 s, and one whose fetch event outlasts
+    // its extended timeout, such as a guest's first, slow response).
+    if (d?.type === "webpod-keepalive") return;
     const source = event.source as Client | null;
     if (!d || typeof d.podId !== "string" || !source) return;
     if (d.type === "webpod-register") {
@@ -180,7 +186,16 @@
       target = url.pathname.slice(base.length) || "/";
     } else {
       base = previewClients.get(event.clientId) ?? baseFromReferrer(request.referrer);
-      if (!base) return;
+      if (!base) {
+        // A restarted worker has lost previewClients, and a module imported by another module has
+        // that module as its Referer (/@vite/client imports /node_modules/vite/dist/client/env.mjs):
+        // ask the client itself where it is, once per client and worker run.
+        const id = event.clientId;
+        if (request.mode === "navigate" || !id || otherClients.has(id) || [...owners.values()].includes(id)) return;
+        (event as FetchEvent & { webpodHandled?: boolean }).webpodHandled = true;
+        event.respondWith(byClient(request, id, url.pathname + url.search));
+        return;
+      }
       if (request.mode === "navigate") {
         // Keep preview documents under the prefix so reloads and relative URLs keep working.
         (event as FetchEvent & { webpodHandled?: boolean }).webpodHandled = true;
@@ -195,6 +210,24 @@
     if (event.resultingClientId) previewClients.set(event.resultingClientId, base);
     event.respondWith(serve(request, base, target));
   });
+
+  /** A request of client `id`, which no table names: served from its preview if it is one, else fetched. */
+  async function byClient(request: Request, id: string, target: string): Promise<Response> {
+    const client = await sw.clients.get(id).catch(() => undefined);
+    let base: string | null = null;
+    try {
+      base = client ? baseOf(new URL(client.url).pathname) : null;
+    } catch {
+      base = null;
+    }
+    if (!base) {
+      if (otherClients.size > 1000) otherClients.clear();
+      otherClients.add(id);
+      return fetch(request);
+    }
+    previewClients.set(id, base);
+    return serve(request, base, target);
+  }
 
   async function findOwner(podId: string): Promise<Client | null> {
     const id = owners.get(podId);
