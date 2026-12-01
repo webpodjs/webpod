@@ -235,6 +235,18 @@ Worker -> controller (worker_threads, `src/impl-worker.js`):
 - `{ type: "thread-end", tid }`: the thread ended (its exit, `terminate()`): retire its Worker. The process's own
   end ends its threads.
 
+Worker -> controller (what node's crypto does synchronously and WebCrypto only asynchronously, `src/impl-crypto.js`):
+
+- `{ type: "crypto", calls: [{ op, args }] }`: createSign / createVerify, `crypto.sign` / `verify` without a callback,
+  generateKeyPairSync, publicEncrypt / privateDecrypt, diffieHellman. The controller runs the calls in order on its
+  own `crypto.subtle` while the process blocks on `ctl` as for `listen`, until it writes `{ results }` or
+  `{ error: { name, message } }` (the failed call's). `op` is one of importKey, exportKey, generateKey, sign, verify,
+  encrypt, decrypt, deriveBits; an argument `{ ref: i, part? }` is call i's result (a CryptoKey, or a key pair's
+  `publicKey` / `privateKey`), so an import and its use are one round trip. Results: ArrayBuffers as `{ b64 }`, JWKs
+  and booleans as they are, CryptoKeys null (they stay with the controller, which may keep imported ones: the SDK's
+  keeps the last 32 by their bytes and parameters). The asynchronous paths (generateKeyPair, `crypto.subtle`) use the
+  Worker's own WebCrypto.
+
 Reserved for later steps: `fallback` (`{ type: "fallback", reason, rerun }`, design §11.3), `net-connect`,
 `wasm-module`.
 
