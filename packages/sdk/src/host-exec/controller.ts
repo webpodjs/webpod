@@ -79,7 +79,10 @@ export interface HostExecOptions {
   sources?: string | false;
   /** Booted Workers kept ready for the next process. Default 1. */
   pool?: number;
-  /** Host processes alive at once; more wait for one to exit. Default 8, 4 on constrained devices. */
+  /**
+   * Host processes alive at once; more wait for one to exit. Default 8, 6 on constrained devices (with 4, a vite dev
+   * server and vitest started next to it left vitest's forks no slot: they timed out).
+   */
   maxProcesses?: number;
   /**
    * worker_threads threads of host processes alive at once (each a Worker of its own); a thread past it fails to start
@@ -237,7 +240,7 @@ export class HostExecController implements HostExecSide {
     this.#o = options;
     this.#status = status;
     this.#enabled = status.node === "on";
-    this.#max = options.maxProcesses ?? (constrainedDevice() ? 4 : 8);
+    this.#max = options.maxProcesses ?? (constrainedDevice() ? 6 : 8);
     if (this.#pids) Atomics.store(new Int32Array(this.#pids), 0, 300);
   }
 

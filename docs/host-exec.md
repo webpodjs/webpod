@@ -147,7 +147,7 @@ const pod = await Pod.boot({
 | `tree` | npm's tree at `/`: a URL or an `ArrayBuffer` (default: `tree.bin` next to the Worker, if there is one) |
 | `sources` | Node's lib, fetched once and shared by the Workers (default: `node-lib.json` next to the Worker) |
 | `pool` | Workers booted ahead for the next processes (default 1) |
-| `maxProcesses` | host processes at once; more wait (default 8, 4 on phones and small devices) |
+| `maxProcesses` | host processes at once; more wait (default 8, 6 on phones and small devices) |
 | `maxThreads` | their `worker_threads` threads at once; one more fails to start (default twice `maxProcesses`) |
 | `env` | their environment, under each spawn's own `env` (`PATH` and `HOME=/root` by default) |
 | `uid`, `gid` | the identity of the app's host processes (default 0:0) |
