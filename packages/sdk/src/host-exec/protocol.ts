@@ -181,6 +181,11 @@ export type WorkerToPage =
    * for 0, the check) and its number, the process's uid (the guest's kill(2) checks it).
    */
   | { type: "kill-pid"; pid: number; signal: string | null; signum: number; uid: number }
+  /**
+   * A program the host has not got (spawn-route: not found on the host): which of the paths its PATH gives (in order)
+   * the guest has one it can run of, blocking on ctl for a WhichResult. None: the spawn is ENOENT, as node's.
+   */
+  | { type: "guest-which"; candidates: string[] }
   | { type: "error"; message: string }
   /** A Module a process compiled (napi-wasm substitutes): handed to the Workers booted later. */
   | { type: "wasm-module"; key: string; module: WebAssembly.Module }
@@ -255,6 +260,9 @@ export type ListenResult = { port: number; req: number } | { error: number };
 
 /** kill-pid's answer, as kill(2)'s: errno 0, or ESRCH (no such process), EPERM, EINVAL. */
 export type KillResult = { errno: number };
+
+/** guest-which's answer: whether the guest has one of the candidates (a file with an x bit). */
+export type WhichResult = { found: boolean };
 
 export interface SyncResult {
   pid: number;

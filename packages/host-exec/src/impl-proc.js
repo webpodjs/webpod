@@ -159,7 +159,8 @@ Object.assign(impls, {
     const host = () => ctx.host.spawn ? ctx.host : (() => { throw ctx.unsupported?.("child processes") ?? new Error("no child processes in host mode"); })();
     const env = (pairs) => { const o = {}; for (const p of pairs ?? []) { const i = p.indexOf("="); if (i > 0) o[p.slice(0, i)] = p.slice(i + 1); } return o; };
     class Process {
-      constructor() { this.pid = 0; this.refd = true; this.counted = false; this.closed = false; this.running = false; }
+      // No pid until it started (a spawn that failed has none, as process_wrap's).
+      constructor() { this.refd = true; this.counted = false; this.closed = false; this.running = false; }
       live() {
         const want = this.refd && this.running && !this.closed;
         if (want !== this.counted) { this.counted = want; if (want) ctx.loop.ref(); else ctx.loop.unref(); }
@@ -174,7 +175,11 @@ Object.assign(impls, {
           onend: (fd) => ctx.loop.callback(() => pipes[fd]?.deliver(-4095)),
           onexit: (code, signal) => ctx.loop.callback(() => { this.running = false; this.live(); this.onexit?.(code ?? 0, signal ?? null); }),
         });
-        if (child.error) return child.error;
+        if (child.error) {
+          // A spawn that failed (ENOENT): its output pipes end at once, as libuv's that never opened.
+          pipes.forEach((p, fd) => { if (p && fd > 0) ctx.loop.callback(() => p.deliver(-4095)); });
+          return child.error;
+        }
         this.child = child;
         this.pid = child.pid;
         this.running = true;

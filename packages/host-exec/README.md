@@ -192,6 +192,9 @@ Worker -> controller (child processes, design §8):
   output to write to the parent's own stdout / stderr), then stores 1 in Int32 [0] of `ctl` and notifies it.
 - `{ type: "reap", pid }` (a child the parent saw exit) and `{ type: "kill", pid, signal }` (a node child):
   terminate that Worker.
+- `{ type: "guest-which", candidates }` (a program the route did not find on the host, before it goes to the guest):
+  the process blocks until the controller writes `{ found }` into `ctl`, whether one of the paths (those its `PATH`
+  makes of the name, in order) is a file with an x bit in the guest; none: the spawn fails with ENOENT, as node's.
 - `{ type: "kill-pid", pid, signal, signum, uid }` (process.kill of a pid that is not the process's child; `signal` a
   name, null for 0 or a signal host processes do not take): the process blocks until the controller writes `{ errno }`
   into `ctl` (as for listen), kill(2)'s answer: a process of the controller's table gets the signal (a node child's

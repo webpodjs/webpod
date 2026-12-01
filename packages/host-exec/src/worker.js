@@ -499,11 +499,24 @@ async function boot(m) {
       receive: (m) => (peer ? take(m) : early.push(m)),
     };
   };
+  // A program that is not on the host: the guest's lookup (the controller stats what its PATH makes of the name there),
+  // so that one that is nowhere is ENOENT, as node's spawn has it, not what the guest says of it (the shell of
+  // `sh -c` is there: its own 127).
+  const nowhere = (o, r) => {
+    if (r.kind !== "guest" || r.reason !== "not found on the host") return false;
+    const cwd = absDir(o.cwd ?? host.cwd), at = (p) => absDir(p.startsWith("/") ? p : cwd + "/" + p);
+    const dirs = o.file.includes("/") ? [null] : (o.env?.PATH ?? "/bin:/usr/bin").split(":");
+    const candidates = dirs.map((d) => (d === null ? at(o.file) : at(d || ".") + "/" + o.file));
+    if (ctlCall({ type: "guest-which", candidates }).found) return false;
+    host.trace("spawn-enoent", o.file);
+    return true;
+  };
   host.spawn = (o, ev) => {
     drainAll(); // what this process wrote is on the server before a child (another session) looks
     const r = routeOf(o);
     host.trace("spawn", r.kind + " " + r.argv.join(" ") + (r.reason ? " (" + r.reason + ")" : ""));
     if (r.kind === "answer") return answered(o, r, ev);
+    if (nowhere(o, r)) return { error: -2 }; // UV_ENOENT
     let guest = r.kind === "guest";
     const ipcFd = o.stdio.indexOf("ipc");
     // The guest's processes have no channel to a host one: the whole tree goes to the guest instead (fallback; no
@@ -594,6 +607,7 @@ async function boot(m) {
     drainAll();
     const r = routeOf(o);
     host.trace("spawnSync", r.kind + " " + r.argv.join(" ") + (r.reason ? " (" + r.reason + ")" : ""));
+    if (nowhere(o, r)) return { pid: 0, status: null, signal: null, output: null, error: -2 };
     if (r.kind === "answer") {
       const out = te.encode(r.stdout ?? "");
       if (o.stdio[1] === "inherit") host.write(1, out);

@@ -4,7 +4,7 @@ import type { BackendProcess, BackendSpawnRequest, ExitStatus, PodBackend, Signa
 import { SIGNAL_NUMBERS } from "../types.js";
 import { PipeWriter, createPipe } from "./pipe.js";
 import { hostPreflight } from "./preflight.js";
-import { type ChildSpec, type CryptoResult, type HostIdentity, type HostSession, type KillResult, type ListenResult, PROTOCOL, type ProcessReport, SYNC_HEADER, type SyncResult, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WorkerToPage } from "./protocol.js";
+import { type ChildSpec, type CryptoResult, type HostIdentity, type HostSession, type KillResult, type ListenResult, PROTOCOL, type ProcessReport, SYNC_HEADER, type SyncResult, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
 import { type RouteContext, routeTopLevel } from "./route.js";
 import { ShimBridge, treeRoots } from "./shim.js";
 
@@ -728,6 +728,8 @@ export class HostExecController implements HostExecSide {
       }
       case "kill-pid":
         return void this.#killPid(m).then((errno) => writeCtl(rec.ctl, { errno }));
+      case "guest-which":
+        return void this.#guestWhich(m.candidates).then((found) => writeCtl(rec.ctl, { found }));
       case "wasm-module":
         this.#wasmModules[m.key] = m.module;
         return;
@@ -1093,6 +1095,22 @@ export class HostExecController implements HostExecSide {
     return killPid(m.pid, m.signum, m.uid).catch(() => ESRCH);
   }
 
+  /**
+   * Whether the guest has a program at one of `candidates` (a file with an x bit, as execvp looks). A stat that fails
+   * otherwise than ENOENT / ENOTDIR (EACCES, the agent) says yes: the guest's spawn tells then.
+   */
+  async #guestWhich(candidates: string[]): Promise<boolean> {
+    const found = await Promise.all(
+      candidates.map((c) =>
+        this.#backend.fs.stat(c).then(
+          (st) => st.type === "file" && (st.mode & 0o111) !== 0,
+          (e) => !["ENOENT", "ENOTDIR"].includes((e as { code?: string })?.code ?? ""),
+        ),
+      ),
+    );
+    return found.includes(true);
+  }
+
   /** `signal` to a guest process's group (kill(2) of -pid, with the agent's permission), else to the process. */
   async #signalGroup(p: BackendProcess, signal: Signal): Promise<void> {
     const killPid = this.#backend.killPid;
@@ -1249,7 +1267,7 @@ function base64(u: Uint8Array): string {
 }
 
 /** A listen's, unix-listen's or crypto's answer, for the Worker blocked on ctl; false when it does not fit. */
-function writeCtl(ctl: SharedArrayBuffer, res: ListenResult | UnixListenResult | CryptoResult | KillResult): boolean {
+function writeCtl(ctl: SharedArrayBuffer, res: ListenResult | UnixListenResult | CryptoResult | KillResult | WhichResult): boolean {
   const json = te.encode(JSON.stringify(res));
   if (SYNC_HEADER + 4 + json.length > ctl.byteLength) return false;
   new DataView(ctl).setUint32(SYNC_HEADER, json.length, true);

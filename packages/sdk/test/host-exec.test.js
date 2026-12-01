@@ -542,6 +542,22 @@ test("process.kill of another pid: the table's processes, none above the host pi
   await pod.dispose();
 });
 
+test("guest-which: whether the guest has a program at one of its PATH's paths (else the spawn is ENOENT)", async () => {
+  const be = backend();
+  await be.fs.mkdir("/usr/bin", { recursive: true });
+  await be.fs.writeFile("/usr/bin/tool", "#!/bin/sh\n");
+  await be.fs.chmod("/usr/bin/tool", 0o755);
+  await be.fs.writeFile("/usr/bin/data", "x");
+  await be.fs.chmod("/usr/bin/data", 0o644);
+  const stat = be.fs.stat.bind(be.fs);
+  be.fs.stat = (p) => (p === "/locked/x" ? Promise.reject(Object.assign(new Error("denied"), { code: "EACCES" })) : stat(p));
+  await be.fs.mkdir("/workspace", { recursive: true });
+  const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "mock", createWorker: hostWorkers().create, preflight: ok } });
+  const r = await pod.exec("node", js(["guestWhich", ["/usr/local/bin/tool", "/usr/bin/tool"]], ["guestWhich", ["/usr/bin/data", "/usr/bin/none", "/usr/bin/tool/x"]], ["guestWhich", ["/locked/x"]], ["guestWhich", []]));
+  assert.deepEqual(r.stdout.trim().split("\n").map((l) => JSON.parse(l).found), [true, false, true, false]);
+  await pod.dispose();
+});
+
 test("children: host node and guest children, stdio over their ports", async () => {
   const { pod, be } = await boot();
   const r = await pod.exec("node", js(
