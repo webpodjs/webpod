@@ -527,6 +527,7 @@ export async function bootPod(options = {}) {
         ...log,
         onConsole: options.onConsole,
       },
+      ...(options.hostExec ? { hostExec: options.hostExec } : {}),
     });
   }
   return Pod.boot({
@@ -546,6 +547,7 @@ export async function bootPod(options = {}) {
       ...log,
       onConsole: options.onConsole,
     },
+    ...(options.hostExec ? { hostExec: options.hostExec } : {}),
   });
 }
 `;

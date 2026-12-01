@@ -145,6 +145,7 @@ Object.assign(impls, {
         const r = net().listen?.(this.bound.address, this.bound.port, (peer, attach) => {
           const c = new TCP(0);
           c.peer = peer;
+          c.bound = { ...this.bound };
           c.stream = attach({
             ondata: (bytes) => ctx.loop.callback(() => c.target().deliver(bytes)),
             onend: () => ctx.loop.callback(() => c.target().deliver(UV_EOF)),

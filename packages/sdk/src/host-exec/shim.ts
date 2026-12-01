@@ -243,7 +243,8 @@ class ShimProcess {
         this.#out[x.fd - 1].push(x.data);
         return this.#pump();
       case "exit":
-        return this.#ended({ code: x.code ?? 0, signal: null });
+        // Killed by a signal of its own (process.kill(process.pid)): the shim dies by it too.
+        return this.#ended(x.signal ? { code: null, signal: SIGNAL_NUMBERS[x.signal as keyof typeof SIGNAL_NUMBERS] ?? 15 } : { code: x.code ?? 0, signal: null });
       case "stdin-want":
         return this.#want(x.bytes);
       case "tty":

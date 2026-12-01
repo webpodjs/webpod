@@ -378,8 +378,20 @@ impl NetPod {
         self.stack.host_ack(HostConnId(id as u64), bytes as usize);
     }
 
+    /// A host process listens on `port` (0: any free one): returns the port, or throws
+    /// "EADDRINUSE". Connections to it come as `[id, "accept", port]` host events.
+    pub fn host_listen(&mut self, port: u16) -> Result<u16, JsValue> {
+        self.stack
+            .host_listen(port)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn host_unlisten(&mut self, port: u16) {
+        self.stack.host_unlisten(port);
+    }
+
     /// What happened to host connections since the last call: `[[id, "data", Uint8Array] |
-    /// [id, "end"] | [id, "reset", reason], ...]`.
+    /// [id, "end"] | [id, "reset", reason] | [id, "accept", port], ...]`.
     pub fn take_host_events(&mut self) -> Array {
         let out = Array::new();
         for e in self.stack.host_events() {
@@ -392,6 +404,9 @@ impl NetPod {
                 HostEvent::End(id) => Array::of2(&(id.0 as f64).into(), &"end".into()),
                 HostEvent::Reset(id, why) => {
                     Array::of3(&(id.0 as f64).into(), &"reset".into(), &why.into())
+                }
+                HostEvent::Accept(id, port) => {
+                    Array::of3(&(id.0 as f64).into(), &"accept".into(), &port.into())
                 }
             };
             out.push(&row);

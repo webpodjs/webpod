@@ -46,6 +46,11 @@
 //! reads stdin, so the agent never takes bytes from fd 0 that the process did not ask for.
 //! A stream whose reader went away is reported once with [`GuestMsg::HostOutputClosed`].
 //! [`HostMsg::HostExited`] comes after all output of the process.
+//!
+//! Host listeners (agents with `host-listen`): a host process listening on a port has the agent hold
+//! that port in the guest ([`HostMsg::HostListen`], answered by [`GuestMsg::HostListening`]) and
+//! forward the guest's connections to it to the gateway on the same port, where the host takes
+//! them; [`HostMsg::HostUnlisten`] (same request id) ends that.
 
 use std::fmt;
 
@@ -354,6 +359,19 @@ pub enum HostMsg {
         id: u32,
         status: ExitStatus,
     },
+    /// A host process (identity `uid`) listens on addr:port (port 0: the guest picks): hold it in
+    /// the guest and forward connections to the gateway's port (agents with `host-listen`).
+    /// Answered by [`GuestMsg::HostListening`].
+    HostListen {
+        req: u32,
+        addr: String,
+        port: u16,
+        uid: u32,
+    },
+    /// Ends HostListen `req`; connections forwarded already go on. No answer.
+    HostUnlisten {
+        req: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -447,6 +465,13 @@ pub enum GuestMsg {
     HostOutputClosed {
         id: u32,
         stream: OutputStream,
+    },
+    /// Answers HostListen `req`: errno 0 and the port held (the one picked for port 0), or why not
+    /// (EADDRINUSE, EACCES, ...).
+    HostListening {
+        req: u32,
+        errno: i32,
+        port: u16,
     },
 }
 
@@ -669,7 +694,9 @@ mod tag {
     pub const H_HOST_STDIN_ACK: u8 = 0x15;
     pub const H_HOST_TTY: u8 = 0x16;
     pub const H_HOST_EXITED: u8 = 0x17;
-    // 0x18-0x1f: reserved for host mode (HostChildSpawn, HostListen, ...).
+    pub const H_HOST_LISTEN: u8 = 0x18;
+    pub const H_HOST_UNLISTEN: u8 = 0x19;
+    // 0x1a-0x1f: reserved for host mode (HostChildSpawn, ...).
 
     pub const G_HELLO: u8 = 0x81;
     pub const G_SPAWNED: u8 = 0x82;
@@ -691,6 +718,7 @@ mod tag {
     pub const G_HOST_OUTPUT_ACK: u8 = 0x92;
     pub const G_HOST_OUTPUT_CLOSED: u8 = 0x93;
     // 0x94: reserved (HostChildEvent).
+    pub const G_HOST_LISTENING: u8 = 0x95;
 }
 
 impl Message for HostMsg {
@@ -827,6 +855,21 @@ impl Message for HostMsg {
             HostMsg::HostExited { id, status } => {
                 w.u8(tag::H_HOST_EXITED).u32(*id).status(*status);
             }
+            HostMsg::HostListen {
+                req,
+                addr,
+                port,
+                uid,
+            } => {
+                w.u8(tag::H_HOST_LISTEN)
+                    .u32(*req)
+                    .str(addr)
+                    .u16(*port)
+                    .u32(*uid);
+            }
+            HostMsg::HostUnlisten { req } => {
+                w.u8(tag::H_HOST_UNLISTEN).u32(*req);
+            }
         }
     }
 
@@ -934,6 +977,13 @@ impl Message for HostMsg {
                 id: r.u32()?,
                 status: r.status()?,
             },
+            tag::H_HOST_LISTEN => HostMsg::HostListen {
+                req: r.u32()?,
+                addr: r.str()?,
+                port: r.u16()?,
+                uid: r.u32()?,
+            },
+            tag::H_HOST_UNLISTEN => HostMsg::HostUnlisten { req: r.u32()? },
             t => return Err(DecodeError::UnknownTag(t)),
         };
         r.finish(msg)
@@ -1228,6 +1278,9 @@ impl Message for GuestMsg {
             GuestMsg::HostOutputClosed { id, stream } => {
                 w.u8(tag::G_HOST_OUTPUT_CLOSED).u32(*id).u8(*stream as u8);
             }
+            GuestMsg::HostListening { req, errno, port } => {
+                w.u8(tag::G_HOST_LISTENING).u32(*req).i32(*errno).u16(*port);
+            }
         }
     }
 
@@ -1345,6 +1398,11 @@ impl Message for GuestMsg {
             tag::G_HOST_OUTPUT_CLOSED => GuestMsg::HostOutputClosed {
                 id: r.u32()?,
                 stream: r.stream()?,
+            },
+            tag::G_HOST_LISTENING => GuestMsg::HostListening {
+                req: r.u32()?,
+                errno: r.i32()?,
+                port: r.u16()?,
             },
             t => return Err(DecodeError::UnknownTag(t)),
         };
@@ -1647,6 +1705,19 @@ mod tests {
                 id: 5,
                 status: ExitStatus::Signal(15),
             },
+            HostMsg::HostListen {
+                req: 9,
+                addr: "127.0.0.1".into(),
+                port: 5173,
+                uid: 1000,
+            },
+            HostMsg::HostListen {
+                req: 10,
+                addr: "::".into(),
+                port: 0,
+                uid: 0,
+            },
+            HostMsg::HostUnlisten { req: 9 },
         ]
     }
 
@@ -1791,6 +1862,16 @@ mod tests {
             GuestMsg::HostOutputClosed {
                 id: 1,
                 stream: OutputStream::Stderr,
+            },
+            GuestMsg::HostListening {
+                req: 9,
+                errno: 0,
+                port: 5173,
+            },
+            GuestMsg::HostListening {
+                req: 10,
+                errno: 98,
+                port: 0,
             },
         ]
     }

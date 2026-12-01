@@ -95,7 +95,7 @@ export const impls = {
       uptime: () => (hostNow0() - t0) / 1000,
       cpuUsage: (a) => { a[0] = 0; a[1] = 0; },
       _getActiveRequests: () => [], _getActiveHandles: () => [], getActiveResourcesInfo: () => [],
-      _kill: () => 0,
+      _kill: (pid, sig) => ctx.host.kill?.(pid, sig) ?? 0,
       // Native addons (design §10): impl-napi.js wraps this with the napi-wasm substitutes.
       dlopen: (module, filename) => { throw ctx.unsupported("native addon " + filename); },
     };

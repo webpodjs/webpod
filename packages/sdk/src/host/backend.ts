@@ -21,6 +21,8 @@ export interface EngineOptions {
     caCertificate?(): Promise<string>;
     openHostSocket?(id: string, port: MessagePort): void;
     closeHostSocket?(id: string): void;
+    hostListen?(id: string, port: number): Promise<number>;
+    hostUnlisten?(id: string, port: number): void;
   };
   /** Guest networking options, applied to `net` before it attaches (`Pod.boot({ network })`). */
   network?: NetworkOptions;
@@ -536,8 +538,17 @@ async function bootEngine(
       : null,
     hostNet:
       options.net?.openHostSocket && options.net.closeHostSocket
-        ? { open: (id, port) => options.net!.openHostSocket!(id, port), close: (id) => options.net!.closeHostSocket!(id) }
+        ? {
+            open: (id, port) => options.net!.openHostSocket!(id, port),
+            close: (id) => options.net!.closeHostSocket!(id),
+            ...(options.net.hostListen && options.net.hostUnlisten
+              ? { listen: (id: string, port: number) => options.net!.hostListen!(id, port), unlisten: (id: string, port: number) => options.net!.hostUnlisten!(id, port) }
+              : {}),
+          }
         : null,
+    get hostListen() {
+      return ready.hostListen;
+    },
     hostMode: ready.hostMode,
     installCa: (pem) => ready.installCa(pem),
     notifyChanges: (changes) => ready.notifyChanges(changes),

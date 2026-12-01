@@ -19,10 +19,9 @@ off by default; nothing else in the repository uses this package unless `hostExe
 | `node-ref/bindings.json` | the data of that node's internal bindings (constants, option tables, error maps) |
 | `test/` | the browser tests: an in-memory 9P server, a small controller, the cases |
 
-Sockets go to the pod's net Worker (`src/net-client.js`, packages/net-worker/README.md "Host sockets"). Not in
-this step: the WASI runner and the napi-wasm
-substitutes (step 4: `node:wasi` and every `.node` throw `ERR_WEBPOD_HOST_UNSUPPORTED`) and listening ports
-(step 5). `fs.watch` takes the FS Worker's event stream of each mount (below); `fs.watchFile` polls stat over 9P. ES modules load from blob: URLs; the Service Worker loader of design §6 replaces
+Sockets go to the pod's net Worker (`src/net-client.js`, packages/net-worker/README.md "Host sockets"), servers
+too: the page's connections to a listening process (pod.fetch, previews, their WebSockets) and the guest's to
+`localhost:<port>` (through the agent) reach it (step 5, "Worker protocol" below). `fs.watch` takes the FS Worker's event stream of each mount (below); `fs.watchFile` polls stat over 9P. ES modules load from blob: URLs; the Service Worker loader of design §6 replaces
 `host.importModule` / `host.moduleUrl` in `src/worker.js` later. Module graphs with cycles are unsupported until then.
 
 ## Build
@@ -147,7 +146,17 @@ Worker -> controller (child processes, design §8):
 - `{ type: "reap", pid }` (a child the parent saw exit) and `{ type: "kill", pid, signal }` (a node child):
   terminate that Worker.
 
-Reserved for later steps: `listen` / `net-connect`.
+Worker -> controller (servers, design §7.2):
+
+- `{ type: "listen", address, port, uid }` (tcp_wrap's listen; port 0: any): the process blocks until the
+  controller writes `{ port, req }` or `{ error }` (a negative errno: EADDRINUSE, EACCES, ENOTSUP) into `ctl` as for
+  spawnSync (u32 length and the JSON from byte 8, then 1 in Int32 [0]). The controller registers the port on the
+  net Worker for the process's host socket and has the guest's agent hold it (docs/agent-protocol.md "Host
+  listen"); connections then arrive on `net` as `{ type: "accept", id, port }` (packages/net-worker/README.md).
+- `{ type: "unlisten", req }`: the server closed.
+
+Reserved for later steps: `fallback` (`{ type: "fallback", reason, rerun }`, design §11.3), `net-connect`,
+`wasm-module`.
 
 ## Known differences from node
 
