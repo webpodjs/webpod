@@ -45,6 +45,7 @@ export const impls = {
     arrayBufferViewHasBuffer: () => true,
     getCallerLocation: () => undefined,
     isArrayBufferDetached: (buf) => buf.detached === true,
+    parseEnv: (content) => parseDotenv(String(content)),
   }),
   errors: (ctx) => ({
     setPrepareStackTraceCallback: (f) => { ctx.prepareStackTrace = f; },
@@ -97,7 +98,69 @@ export const impls = {
       _getActiveRequests: () => [], _getActiveHandles: () => [], getActiveResourcesInfo: () => [],
       _kill: (pid, sig) => ctx.host.kill?.(pid, sig) ?? 0,
       // Native addons (design §10): impl-napi.js wraps this with the napi-wasm substitutes.
+      // process.loadEnvFile (node_process_methods.cc LoadEnvFile): what the environment does not have yet.
+      loadEnvFile: (path = ".env") => {
+        let text;
+        try { text = ctx.requireBuiltin("fs").readFileSync(path, "utf8"); } catch { throw new (ctx.requireBuiltin("internal/errors").UVException)({ errno: -2, code: "ENOENT", syscall: "open", path: String(path) }); }
+        const env = ctx.process.env;
+        for (const [k, v] of Object.entries(parseDotenv(text))) if (env[k] === undefined) env[k] = v;
+      },
       dlopen: (module, filename) => { throw ctx.unsupported("native addon " + filename); },
     };
   },
 };
+
+/** node_dotenv.cc Dotenv::ParseContent: KEY=value lines of a .env file (util.parseEnv, process.loadEnvFile, --env-file). */
+export function parseDotenv(input) {
+  const store = new Map();
+  const trim = (x) => x.replace(/^[ \t\n]+|[ \t\n]+$/g, "");
+  let content = trim(input.replaceAll("\r", ""));
+  while (content.length) {
+    if (content[0] === "\n" || content[0] === "#") {
+      const nl = content.indexOf("\n");
+      content = nl >= 0 ? content.slice(nl + 1) : "";
+      continue;
+    }
+    const at = content.search(/[=\n]/);
+    if (at < 0) break;
+    if (content[at] === "\n") { content = trim(content.slice(at + 1)); continue; }
+    let key = trim(content.slice(0, at));
+    content = content.slice(at + 1);
+    if (!content.length || content[0] === "\n") { store.set(key, ""); continue; }
+    content = trim(content);
+    if (!key) continue;
+    if (key.startsWith("export ")) key = trim(key.slice(7));
+    if (!content.length) { store.set(key, ""); break; }
+    const q = content[0];
+    const close = q === '"' || q === "'" || q === "`" ? content.indexOf(q, 1) : -1;
+    if (q === '"' && close >= 0) {
+      store.set(key, content.slice(1, close).replaceAll("\\n", "\n"));
+      const nl = content.indexOf("\n", close + 1);
+      content = nl >= 0 ? content.slice(nl + 1) : "";
+      continue;
+    }
+    if (q === "'" || q === '"' || q === "`") {
+      if (close < 0) {
+        const nl = content.indexOf("\n");
+        store.set(key, nl >= 0 ? content.slice(0, nl) : content);
+        if (nl < 0) break;
+        content = content.slice(nl + 1);
+      } else {
+        store.set(key, content.slice(1, close));
+        const nl = content.indexOf("\n", close + 1);
+        content = nl >= 0 ? content.slice(nl + 1) : "";
+        continue;
+      }
+    } else {
+      const nl = content.indexOf("\n");
+      let value = nl >= 0 ? content.slice(0, nl) : content;
+      const hash = value.indexOf("#");
+      if (hash >= 0) value = value.slice(0, hash);
+      store.set(key, trim(value));
+      content = nl >= 0 ? content.slice(nl + 1) : "";
+    }
+    content = trim(content);
+  }
+  // A std::map: in key order.
+  return Object.fromEntries([...store].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+}

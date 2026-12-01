@@ -68,7 +68,10 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
     ctx.host.execArgv = cli.execArgv;
     ctx.host.cli = { ...(ctx.host.cli ?? {}), ...cli.options };
     routeEsmLoader(ctx);
-    ctx.loop.callback(() => run(thread ? "internal/main/worker_thread" : cli.main ?? mainId));
+    ctx.loop.callback(() => {
+      if (!thread && !loadEnvFiles(ctx, cli.execArgv)) return;
+      run(thread ? "internal/main/worker_thread" : cli.main ?? mainId);
+    });
   };
   return { ctx, start };
 }
@@ -119,6 +122,42 @@ function routeEsmLoader(ctx) {
     if (!loader.__webpod) Object.assign(loader, { __webpod: true, import: (specifier, parentURL) => esm.importModule(specifier, parentURL), importSyncForRequire: esm.importSyncForRequire });
     return loader;
   };
+}
+
+/**
+ * --env-file / --env-file-if-exists (node.cc, before the environment exists: Dotenv::GetDataFromArgs, ParsePath, then
+ * SetEnvironment): the files in order, a later one's keys over an earlier one's, none over the environment's. False:
+ * a file is missing, the process exited.
+ * NODE_OPTIONS from a file would change node's options, which host mode took already: that process falls back.
+ */
+function loadEnvFiles(ctx, execArgv) {
+  const files = [];
+  for (let i = 0; i < execArgv.length; i++) {
+    const m = /^(--env-file(?:-if-exists)?)(?:=(.*))?$/s.exec(execArgv[i]);
+    if (m) files.push({ path: m[2] ?? execArgv[++i], optional: m[1] === "--env-file-if-exists" });
+  }
+  if (!files.length) return true;
+  const fs = ctx.requireBuiltin("fs"), { parseEnv } = ctx.internalBinding("util");
+  const store = {}, missing = [];
+  for (const f of files) {
+    let text;
+    try { text = fs.readFileSync(f.path, "utf8"); } catch {
+      if (f.optional) ctx.host.write(2, f.path + " not found. Continuing without it.\n");
+      else missing.push(f.path);
+      continue;
+    }
+    Object.assign(store, parseEnv(text));
+  }
+  if (missing.length) {
+    ctx.host.write(2, missing.map((p) => (ctx.host.argv[0] ?? "node") + ": " + p + ": not found\n").join(""));
+    ctx.loop.exiting = true;
+    ctx.host.exit(9);
+    return false;
+  }
+  if (store.NODE_OPTIONS !== undefined && store.NODE_OPTIONS !== ctx.process.env.NODE_OPTIONS) throw ctx.unsupported?.("NODE_OPTIONS in an --env-file") ?? new Error("NODE_OPTIONS in an --env-file is not supported in host mode");
+  const env = ctx.process.env;
+  for (const [k, v] of Object.entries(store)) if (env[k] === undefined) env[k] = v;
+  return true;
 }
 
 // node_options.h OptionType
