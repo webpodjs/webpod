@@ -35,9 +35,17 @@ function randomId(): string {
   return Math.random().toString(16).slice(2, 18);
 }
 import { createEngineBackend } from "./host/backend.js";
-import { HostExecController, type PodHostExec } from "./host-exec/controller.js";
+import { HostExecController, type HostExecSide, type PodHostExec } from "./host-exec/controller.js";
 import { engineFromSpecs } from "./exec/options.js";
 import { bootRemote } from "./exec/client.js";
+import { VERSION } from "./version.js";
+
+/**
+ * The SDK's own execution origin for this version (docs/deploy.md, "Execution origin"): where pods
+ * with host processes run by default (Pod.defaultExecutionOrigin). Its assets are under the same
+ * version: relative to this page, ../engine/, ../fs-worker/, ../net-worker/, ../host-exec/.
+ */
+export const DEFAULT_EXECUTION_ORIGIN = `https://webpodexec.top/webpod/v${VERSION}/sdk/exec-frame.html`;
 
 /** Where each LAN of this page lives: pods on one LAN must run in the same place. */
 const lanPlaces = new Map<string, { place: string; pods: number }>();
@@ -134,10 +142,17 @@ export class Pod {
   /** Identifies this pod in preview URLs. */
   readonly id = randomId();
   #backend: PodBackend;
-  #hostExec: HostExecController;
+  #hostExec: HostExecSide;
   #disposed = false;
 
-  private constructor(config: PodConfig, backend: PodBackend, hostExec: HostExecController) {
+  /**
+   * Where pods with host processes run unless they say otherwise (`hostExec.node` without
+   * `executionOrigin`): an execution origin of the SDK's own, so that code npm installs runs apart
+   * from the app. Set it to your own deployment, or to false to run them in the page by default.
+   */
+  static defaultExecutionOrigin: string | false = DEFAULT_EXECUTION_ORIGIN;
+
+  private constructor(config: PodConfig, backend: PodBackend, hostExec: HostExecSide) {
     this.config = config;
     this.#backend = backend;
     this.#hostExec = hostExec;
@@ -158,17 +173,24 @@ export class Pod {
   }
 
   static async boot(options: BootOptions = {}): Promise<Pod> {
-    if (typeof options.executionOrigin === "string") {
-      const execution = options.executionOrigin;
+    // Host processes run in an execution origin unless the app says where (false: this page).
+    const defaulted = options.executionOrigin === undefined && options.hostExec?.node === true && options.backend === undefined && Pod.defaultExecutionOrigin !== false;
+    const execution = defaulted ? Pod.defaultExecutionOrigin : options.executionOrigin;
+    if (typeof execution === "string") {
       const release = claimLan(options, new URL(execution, globalThis.location?.href).href);
       try {
         if (!options.engine) throw new WebPodError("ENGINE_UNAVAILABLE", "no engine configured: pass options.engine (manifestUrl)");
-        // Host processes in an execution origin come with its next step: not yet.
-        if (options.hostExec?.node === true) throw new WebPodError("UNSUPPORTED", "hostExec.node with executionOrigin: not supported yet; boot without one of them");
+        if (options.hostExec?.node === true && !options.hostExec.workerUrl) {
+          throw new WebPodError("EINVAL", "hostExec.node needs hostExec.workerUrl (@webpodjs/host-exec's dist/worker.js, on the execution origin)");
+        }
         const backend = await bootRemote({ ...options, executionOrigin: execution });
-        return new Pod(backend.config, withRelease(backend, release), await HostExecController.create(backend));
+        return new Pod(backend.config, withRelease(backend, release), backend.hostExec);
       } catch (e) {
         release?.();
+        if (defaulted && e instanceof WebPodError && e.code !== "DISPOSED") {
+          const why = e.message.slice(e.code.length + 2);
+          throw new WebPodError(e.code, `${why} (with hostExec.node the pod runs in an execution origin unless executionOrigin says otherwise: Pod.defaultExecutionOrigin, ${execution}; executionOrigin: false runs it in this page, for code you trust)`);
+        }
         throw e;
       }
     }
@@ -247,7 +269,7 @@ export class Pod {
     const req = { command, args, cwd: options.cwd, env: options.env, pty, user: options.user };
     const host = this.#hostExec.spawn(req);
     const proc: BackendProcess = host ?? this.#backend.spawn(req);
-    const runner = host ? "host" : "guest";
+    const runner = host ? "host" : (this.#hostExec.runnerOf?.(req) ?? "guest");
     if (proc.runner === undefined) Object.defineProperty(proc, "runner", { value: runner, enumerable: true });
     // `for await (const c of p.stdout)` must work on iOS too.
     withAsyncIterator(proc.stdout);

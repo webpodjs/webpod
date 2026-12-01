@@ -3,7 +3,7 @@
 // (packages/e2e/tests/exec-origin.spec.ts and the [execution origin] tests).
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { WebPodError } from "../dist/index.js";
+import { DEFAULT_EXECUTION_ORIGIN, Pod, VERSION, WebPodError } from "../dist/index.js";
 import { Rpc, WithTransfer, portToWritable, readableFromPort, readableToPort, writableToPort } from "../dist/exec/wire.js";
 import { engineFromSpecs, splitBootOptions } from "../dist/exec/options.js";
 import { checkSite } from "../dist/exec/client.js";
@@ -138,6 +138,60 @@ test("boot options: data crosses, the listed callbacks stay here, other function
   refused({ createWorker: () => ({}) }, /engine\.createWorker is a function in execution-origin mode \(the pod runs in https:\/\/exec\.example/);
   refused({ prepared: {} }, /engine\.prepared/);
   assert.throws(() => splitBootOptions({ backend: {} }, "https://exec.example"), (e) => e.code === "UNSUPPORTED" && /boot without executionOrigin/.test(e.message));
+});
+
+test("boot options: an object given twice is no cycle; a cycle is refused", () => {
+  const onLog = () => {};
+  const log = { onLog };
+  const { spec, callbacks } = splitBootOptions({ engine: { manifestUrl: "/m", fs: { url: "/fs.js", init: {}, options: log }, net: { url: "/net.js", options: log } } }, "https://exec.example");
+  assert.deepEqual(spec.engine, { manifestUrl: "/m", fs: { url: "/fs.js", init: {}, options: {} }, net: { url: "/net.js", options: {} } });
+  assert.deepEqual(Object.keys(callbacks).sort(), ["engine.fs.options.onLog", "engine.net.options.onLog"]);
+  const init = { podId: "a" };
+  init.self = init;
+  assert.throws(() => splitBootOptions({ engine: { manifestUrl: "/m", fs: { url: "/fs.js", init } } }, "https://exec.example"), (e) => e.code === "EINVAL" && /engine\.fs\.init\.self: circular/.test(e.message));
+});
+
+test("boot options: hostExec crosses as data, its onLog stays here, what cannot cross is refused with a hint", () => {
+  const onLog = () => {};
+  const tree = new ArrayBuffer(8);
+  const { spec, callbacks } = splitBootOptions({ engine: { manifestUrl: "/m" }, hostExec: { node: true, workerUrl: "../host-exec/worker.js", tree, pool: 2, onLog } }, "https://exec.example");
+  assert.deepEqual(spec.hostExec, { node: true, workerUrl: "../host-exec/worker.js", tree, pool: 2 });
+  assert.deepEqual(Object.keys(callbacks), ["hostExec.onLog"]);
+  assert.equal(splitBootOptions({ hostExec: { node: true, tree: "../host-exec/npm-tree.bin" } }, "https://exec.example").spec.hostExec.tree, "../host-exec/npm-tree.bin");
+  const refused = (hostExec, re) => assert.throws(() => splitBootOptions({ hostExec: { node: true, ...hostExec } }, "https://exec.example"), (e) => e.code === "UNSUPPORTED" && re.test(e.message));
+  refused({ createWorker: () => ({}) }, /hostExec\.createWorker is a function .*created in the execution origin/);
+  refused({ preflight: async () => null }, /hostExec\.preflight is a function .*checks itself/);
+  refused({ tree: new SharedArrayBuffer(8) }, /hostExec\.tree .*a SharedArrayBuffer cannot cross origins/);
+  refused({ sources: false }, /hostExec\.sources: false .*connect-src 'none'/);
+});
+
+test("hostExec.node runs the pod in the default execution origin unless executionOrigin says otherwise", async (t) => {
+  assert.equal(DEFAULT_EXECUTION_ORIGIN, `https://webpodexec.top/webpod/v${VERSION}/sdk/exec-frame.html`);
+  assert.equal(Pod.defaultExecutionOrigin, DEFAULT_EXECUTION_ORIGIN);
+  // A page without a document: the frame cannot be made, so the boot tells where it went. A
+  // function crosses no origin: loadManifest is refused there and runs here.
+  globalThis.location = { href: "https://app.example/", origin: "https://app.example" };
+  t.after(() => {
+    delete globalThis.location;
+    Pod.defaultExecutionOrigin = DEFAULT_EXECUTION_ORIGIN;
+  });
+  const here = new Error("booted in this page");
+  const engine = { manifestUrl: "../engine/engine-manifest.json" };
+  const local = { manifestUrl: "/engine/engine-manifest.json", loadManifest: async () => { throw here; } };
+  const hostExec = { node: true, workerUrl: "../host-exec/worker.js" };
+  await assert.rejects(Pod.boot({ engine, hostExec }), (e) => e.code === "UNSUPPORTED" && /needs a page/.test(e.message) && e.message.includes(`Pod.defaultExecutionOrigin, ${DEFAULT_EXECUTION_ORIGIN}`) && /executionOrigin: false runs it in this page/.test(e.message));
+  await assert.rejects(Pod.boot({ engine: local, hostExec }), (e) => e.code === "UNSUPPORTED" && /engine\.loadManifest is a function in execution-origin mode \(the pod runs in https:\/\/webpodexec\.top/.test(e.message));
+  // An execution origin the app names: no hint about the default.
+  await assert.rejects(Pod.boot({ engine, hostExec, executionOrigin: "https://exec.example/sdk/exec-frame.html" }), (e) => e.code === "UNSUPPORTED" && !/defaultExecutionOrigin/.test(e.message));
+  // In this page: executionOrigin false, no host node, or no default.
+  await assert.rejects(Pod.boot({ engine: local, hostExec, executionOrigin: false }), (e) => e === here);
+  await assert.rejects(Pod.boot({ engine: local, hostExec: { node: false } }), (e) => e === here);
+  await assert.rejects(Pod.boot({ engine: local }), (e) => e === here);
+  Pod.defaultExecutionOrigin = false;
+  await assert.rejects(Pod.boot({ engine: local, hostExec }), (e) => e === here);
+  // In execution-origin mode the Worker's URL is the execution origin's: it must be given.
+  Pod.defaultExecutionOrigin = DEFAULT_EXECUTION_ORIGIN;
+  await assert.rejects(Pod.boot({ engine, hostExec: { node: true } }), (e) => e.code === "EINVAL" && /needs hostExec\.workerUrl .*on the execution origin/.test(e.message));
 });
 
 test("fs and net specs become what createEngineBackend takes; attachments pass through", () => {

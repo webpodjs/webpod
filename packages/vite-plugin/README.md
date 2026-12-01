@@ -37,6 +37,7 @@ const url = await pod.net.expose(3000, preview);          // iframe.src = url
 | `virtual:webpod` | `urls`, `images`, `preview` (options for `pod.net.expose`) and `bootPod(options)`: FS Worker on the image, net Worker, `Pod.boot` with the engine, all through `@webpodjs/sdk`'s public API. |
 | Preview origin | With `previewOrigin`, previews run on an origin of their own (below): on the next port under `vite dev` and `vite preview`, in `dist-preview/` for a build. |
 | Execution origin | With `executionOrigin`, `bootPod` boots pods in an origin of their own (below): port + 2 of the other loopback name under `vite dev` and `vite preview`, in `dist-exec/` for a build. |
+| Host processes | With `hostExec` (experimental), @webpodjs/host-exec's node Worker and npm's tree are served too, and `bootPod({ hostExec: { node: true } })` runs node, npm and npx on the host, in the execution origin (below). |
 
 `bootPod` options: `image` (name, default the first), `id` (persistent pod id, default `"webpod"`),
 `memory` and `cpus` (default: the boot snapshot's, else `"1GiB"` and 1), `dataSize` (default 2 GiB;
@@ -44,7 +45,8 @@ quota follows what the guest writes), `cmdline` (extra kernel arguments; default
 snapshot's), `boot` (boot snapshot URL, default the image's; `false` for none), `workspace` (the
 shared `/workspace`, default true; `false` for none), `network` (`NetworkOptions`, or `false`),
 `fs` (extra FS Worker init fields, e.g. `restore`), `onLog`, `onConsole`, `executionOrigin`
-(`false`: in this page although the plugin has one).
+(`false`: in this page although the plugin has one), `hostExec` (`HostExecOptions`; the plugin's
+Worker and tree by default, and the whole `/workspace` shared).
 
 **Boot snapshots**: an image directory with `boot/boot.json` (`webpod-build snapshot <image>
 --engine <engine dist>`, made with bootPod's defaults: 1 GiB, 2 GiB data disk, `/workspace`,
@@ -57,7 +59,7 @@ copy `boot/` without the raw `ram.img` / `data.img` (sparse, only a fallback for
 
 Plugin options: `engine` (required), `images`, `path` (default `"webpod"`), `fsWorker` / `netWorker`
 (build directories; default the installed `@webpodjs/fs-worker` / `@webpodjs/net-worker`, `netWorker: false`
-for no guest networking), `isolation`, `copy`, `devRelay`, `previewOrigin` and `executionOrigin` (below).
+for no guest networking), `isolation`, `copy`, `devRelay`, `previewOrigin`, `executionOrigin` and `hostExec` (below).
 
 ## Guest networking
 
@@ -132,6 +134,24 @@ webpod({ engine, images, executionOrigin: {                      // vite build
   `exec-frame.html` and `webpod-exec.json` listing `hosts`), its own copy of the engine, Workers
   and images, and `_headers` (Netlify, Cloudflare Pages) with the headers of the table in
   `docs/deploy.md`; other hosts need them too. Host it on another site than the app, at `url`.
+
+## Host processes
+
+`hostExec` (experimental) serves @webpodjs/host-exec's node Worker under `<base>webpod/host-exec/`
+and, in the execution origin, under `host-exec/` with its CSP (`connect-src 'none'`: no request
+leaves it; `docs/deploy.md`, "Execution origin"). `tree` is npm's read-only tree, a file
+(host-exec's `test/npm-tree.mjs` packs one), served as `host-exec/tree.bin`. With it the plugin
+turns `executionOrigin` on unless it is `false`: the code npm installs then runs apart from the app.
+
+```js
+webpod({ engine, images, hostExec: { tree: "./npm-tree.bin" } })  // + executionOrigin: { url, hosts } for a build
+// in the app
+const pod = await bootPod({ hostExec: { node: true } });
+await pod.exec("npm", ["install"], { cwd: "/workspace/app" });   // pod.hostExec.status, runner "host"
+```
+
+`executionOrigin: false` (in the plugin's options or `bootPod`'s) runs host processes in the app's
+page: only for code you trust.
 
 ## Production hosting
 

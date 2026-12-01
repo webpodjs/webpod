@@ -14,8 +14,13 @@ bound to the engine of the same release (`docs/design/snapshot.md` §2).
    into `## vX.Y.Z (date)` with a summary; merge the branch into `main` (`--no-ff`) and tag `main`:
    `git tag -a vX.Y.Z && git push origin main vX.Y.Z` (`-rc.N` for a pre-release: npm dist-tag `next`,
    GitHub pre-release); merge the branch back into `develop` (its own entries under a new
-   `## Unreleased`). The final assets are built from the tag, then published (npm, GitHub release),
-   and the SDK version's preview relay files deployed (`deploy/webpodsandbox-top/deploy.sh X.Y.Z`).
+   `## Unreleased`). The final assets are built from the tag. Before anything is published, this
+   version's sites are deployed from them: its execution origin `https://webpodexec.top/webpod/vX.Y.Z/`
+   (`deploy/webpodexec-top`; the SDK's `Pod.defaultExecutionOrigin`, where pods with host processes
+   run by default) and its preview relay files (`deploy/webpodsandbox-top/deploy.sh X.Y.Z`). Then
+   npm and the GitHub release: an SDK published before its execution origin is up fails every pod
+   with `hostExec.node` and no `executionOrigin` (`ENGINE_UNAVAILABLE`, the frame does not answer),
+   safely but for everyone.
 4. `.github/workflows/release.yml` runs on the tag (when Actions can run; otherwise the same scripts
    run locally, below):
    - `scripts/release/build-assets.sh <version> dist/release`: engine (Docker), FS/net Worker wasm,
@@ -37,5 +42,5 @@ Locally: `scripts/release/build-assets.sh 0.1.0-rc.0 /tmp/assets && scripts/rele
 /tmp/assets` (needs what the workflow installs: Docker, Rust with the wasm32 and musl targets,
 wasm-bindgen-cli, clang, node 22, erofs-utils, qemu-system-x86 8.2, zstd, Playwright's Chromium).
 `STEPS` and `ENGINE_DIST` rerun single steps. `version.mjs` rewrites the packages' `package.json`
-and the SDK's `VERSION` constant (`packages/sdk/src/index.ts`): do not commit that (the repository
+and the SDK's `VERSION` constant (`packages/sdk/src/version.ts`): do not commit that (the repository
 stays at `0.0.0`). `index.mjs` and `SHA256SUMS` take only the given version's files from OUT.

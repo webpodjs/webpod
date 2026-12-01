@@ -1,5 +1,5 @@
 // @webpodjs/sdk: high-level JS API (Pod.boot / spawn / fs / net).
-export { Pod } from "./pod.js";
+export { DEFAULT_EXECUTION_ORIGIN, Pod } from "./pod.js";
 export type { PodNet } from "./pod.js";
 export type { PodSocket } from "./net/client.js";
 export type { ExposeOptions } from "./net/preview.js";
@@ -49,4 +49,4 @@ export type { AgentBackend, AgentBackendOptions, AgentTransport, CaInstallResult
 export { SIGNAL_NUMBERS } from "./types.js";
 export type * from "./types.js";
 
-export const VERSION = "0.0.0";
+export { VERSION } from "./version.js";

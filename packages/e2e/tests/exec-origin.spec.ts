@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import * as playwright from 'playwright';
 import { test, expect } from './fixtures';
 import { BASE, EXEC, ports } from './env';
@@ -124,6 +125,104 @@ test('execution origin: the guest cannot reach the app origin, other origins it 
     expect(r.cookies).toEqual([]);
   } finally {
     await browser.close();
+  }
+});
+
+// Host node processes in the execution origin: the hostExec controller and its Workers are
+// the frame's, the Workers served with connect-src 'none'. What npm's code could do there with the
+// Worker's own APIs reaches nothing, the app's storage is not there, ES modules (blob:) load. The
+// same probe in the app's page (executionOrigin: false) reaches the app: the contrast. (node's
+// bootstrap leaves no EventSource; the Worker's WebSocket and EventSource under this CSP:
+// /exec-security/host-worker.js, the first test.)
+const hostBuilt = existsSync(new URL('../../host-exec/dist/worker.js', import.meta.url));
+const HOST_PROBE = `
+const app = process.env.APP;
+const attempt = (f) => new Promise((resolve) => {
+  const t = setTimeout(() => resolve("timeout"), 3000);
+  const done = (v) => (clearTimeout(t), resolve(v));
+  try { f(() => done("allowed"), (e) => done("blocked: " + e)); } catch (e) { done("blocked: " + e); }
+});
+const probes = {
+  xhr: (ok, no) => { const x = new XMLHttpRequest(); x.open("GET", app + "/"); x.onload = ok; x.onerror = () => no("error"); x.send(); },
+  workerFetch: (ok, no) => Object.getPrototypeOf(globalThis).fetch.call(globalThis, app + "/").then(ok, no),
+  appIndexedDB: (ok, no) => indexedDB.databases().then((l) => (l.some((d) => d.name === "app-secret-db") ? ok() : no("not there")), no),
+};
+(async () => {
+  const r = {};
+  for (const [k, f] of Object.entries(probes)) r[k] = await attempt(f);
+  console.log(JSON.stringify(r));
+})();
+`;
+
+test('execution origin: host processes run there, apart from the app', async ({ page, browserName }) => {
+  test.skip(!process.env.WEBPOD_E2E_POD, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
+  test.skip(!hostBuilt, 'packages/host-exec/dist is not built (npm run build -w @webpodjs/host-exec)');
+  test.skip(browserName === 'firefox', 'host processes: Chromium and WebKit first (e4-integration.md §6)');
+  test.setTimeout(600_000);
+  const run = async (exec: boolean) => {
+    await page.goto(`/pod-live/index.html?host=1${exec ? '&exec=1' : ''}&pod=e2e-host-${exec ? 'exec' : 'page'}-${Date.now()}`);
+    const ready = await page.evaluate(() => (window as unknown as { __ready: Promise<{ error?: string; log?: string }> }).__ready);
+    expect(ready.error, ready.log).toBeUndefined();
+    return page.evaluate(async (probe) => {
+      // The app's own storage, which host processes in the execution origin must not see.
+      await new Promise((res) => {
+        const r = indexedDB.open('app-secret-db');
+        r.onsuccess = () => (r.result.close(), res(null));
+        r.onerror = () => res(null);
+      });
+      const pod = (window as any).__pod;
+      const node = async (args: string[], opts = {}) => {
+        const p = pod.spawn('node', args, { stdin: '', ...opts });
+        const [stdout, stderr, st] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exit]);
+        return { runner: p.runner as string, code: st.code as number, stdout: stdout as string, stderr: (stderr as string).slice(0, 500) };
+      };
+      await pod.fs.writeFile('/workspace/probe.mjs', "import { join } from 'node:path'; import x from './probe-dep.mjs'; console.log(join('esm', x));");
+      await pod.fs.writeFile('/workspace/probe-dep.mjs', "export default 'ok';");
+      const r = {
+        executionOrigin: pod.backend.executionOrigin ?? null,
+        status: pod.hostExec.status,
+        version: await node(['-p', 'process.version']),
+        probe: await node(['-e', probe], { env: { APP: location.origin } }),
+        esm: await node(['probe.mjs'], { cwd: '/workspace' }),
+        // pod.hostExec over the control channel: fallback events, enabled. (The guest may have no
+        // node: only where each runs is looked at.)
+        routed: {} as Record<string, unknown>,
+      };
+      const events: unknown[] = [];
+      pod.hostExec.on('fallback', (e: unknown) => events.push(e));
+      const where = async (args: string[]) => {
+        const p = pod.spawn('node', args, { stdin: '' });
+        await p.exit.catch(() => {});
+        return p.runner;
+      };
+      r.routed.inspect = await where(['--inspect', '-e', '0']);
+      pod.hostExec.enabled = false;
+      r.routed.disabled = await where(['-e', '0']);
+      pod.hostExec.enabled = true;
+      r.routed.enabled = await where(['-e', '0']);
+      r.routed.events = events;
+      await pod.dispose();
+      return r;
+    }, HOST_PROBE);
+  };
+  for (const exec of [true, false]) {
+    const r = await run(exec);
+    console.log(browserName, exec ? 'execution origin' : 'page', JSON.stringify(r));
+    expect(r.executionOrigin).toEqual(exec ? expect.stringContaining('/sdk/exec-frame.html') : null);
+    expect(r.status).toEqual({ node: 'on', runners: ['node'] });
+    for (const x of [r.version, r.probe, r.esm]) expect(x, x.stderr).toMatchObject({ runner: 'host', code: 0 });
+    expect(r.version.stdout).toMatch(/^v22\./);
+    expect(r.esm.stdout).toBe('esm/ok\n');
+    expect(r.routed).toEqual({ inspect: 'guest', disabled: 'guest', enabled: 'host', events: [{ pid: null, argv: ['node', '--inspect', '-e', '0'], reason: 'node option --inspect', rerun: false }] });
+    const p = JSON.parse(r.probe.stdout);
+    if (exec) {
+      for (const k of ['xhr', 'workerFetch'] as const) expect(p[k], k).toMatch(/^blocked/);
+      expect(p.appIndexedDB).toBe('blocked: not there');
+    } else {
+      expect(p.xhr).toBe('allowed');
+      expect(p.workerFetch).toBe('allowed');
+      expect(p.appIndexedDB).toBe('allowed');
+    }
   }
 });
 

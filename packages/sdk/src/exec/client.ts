@@ -10,6 +10,8 @@ import type { PodSnapshots } from "../host/backend.js";
 import { visibleTimeout } from "../timers.js";
 import { type CallbackPath, splitBootOptions } from "./options.js";
 import { EXEC_PROTOCOL } from "./protocol.js";
+import type { HostExecFallback, HostExecSide, HostExecStatus, HostRunner } from "../host-exec/controller.js";
+import { type RouteContext, routeTopLevel } from "../host-exec/route.js";
 import { type Lifetime, Rpc, readableFromPort, writableToPort } from "./wire.js";
 
 /** What `pod.backend` is for a pod in an execution origin. */
@@ -30,6 +32,79 @@ export interface RemoteBackend extends PodBackend {
   snapshotMemory(name: string, meta?: Record<string, unknown>): Promise<SnapshotInfo>;
   /** The pod CA certificate (PEM) of its net Worker, null without one. */
   caCertificate(): Promise<string | null>;
+  /** `pod.hostExec` of this pod: the execution origin's controller, over the control port. */
+  readonly hostExec: HostExecSide;
+}
+
+/** The boot reply's view of the execution origin's hostExec controller. */
+interface RemoteHostExecState {
+  status: HostExecStatus;
+  enabled: boolean;
+  route: RouteContext | null;
+}
+
+/**
+ * pod.hostExec for a pod in an execution origin: the controller runs there (host Workers, their
+ * sessions, the shared node lib and wasm Modules); this side mirrors its status, sets `enabled`
+ * over the control port and relays its fallback events. The backend's spawn runs a request there,
+ * where the controller routes it; `runnerOf` tells the same route here for PodProcess.runner.
+ */
+class RemoteHostExec implements HostExecSide {
+  readonly #listeners = new Set<(e: HostExecFallback) => void>();
+  #state: RemoteHostExecState;
+  readonly #setEnabled: (on: boolean) => Promise<RemoteHostExecState>;
+
+  constructor(state: RemoteHostExecState, setEnabled: (on: boolean) => Promise<RemoteHostExecState>) {
+    this.#state = state;
+    this.#setEnabled = setEnabled;
+  }
+
+  get status(): HostExecStatus {
+    return { ...this.#state.status, runners: [...this.#state.status.runners] };
+  }
+
+  get enabled(): boolean {
+    return this.#state.enabled;
+  }
+
+  set enabled(on: boolean) {
+    on = on === true && this.#state.status.node === "on";
+    if (on === this.#state.enabled) return;
+    // At once here (spawns after this follow it), then confirmed by the execution origin.
+    this.#state = { ...this.#state, enabled: on };
+    void this.#setEnabled(on).then((s) => (this.#state = s), () => {});
+  }
+
+  on(event: "fallback", listener: (event: HostExecFallback) => void): () => void {
+    if (event !== "fallback") throw new WebPodError("EINVAL", `unknown hostExec event: ${String(event)}`);
+    this.#listeners.add(listener);
+    return () => this.#listeners.delete(listener);
+  }
+
+  /** @internal A fallback event of the execution origin's controller. */
+  _fallback(e: HostExecFallback): void {
+    for (const l of this.#listeners) {
+      try {
+        l(e);
+      } catch {
+        // a listener's error is its own
+      }
+    }
+  }
+
+  spawn(): null {
+    return null;
+  }
+
+  runnerOf(req: BackendSpawnRequest): HostRunner {
+    const { route } = this.#state;
+    if (!this.#state.enabled || !route) return "guest";
+    return routeTopLevel(req, route)?.runner === "host" ? "host" : "guest";
+  }
+
+  async dispose(): Promise<void> {
+    this.#listeners.clear();
+  }
 }
 
 interface Frame {
@@ -46,6 +121,7 @@ interface Frame {
 interface PodLink {
   callbacks: Partial<Record<CallbackPath, (...a: never[]) => unknown>>;
   exited: (exit: EngineExit) => void;
+  fallback?: (e: HostExecFallback) => void;
 }
 
 const frames = new Map<string, Promise<Frame>>();
@@ -170,6 +246,8 @@ async function openFrame(url: string): Promise<Frame> {
           cb?.(String(event.level), String(event.text));
         } else if (event.ev === "console") (link.callbacks["engine.onConsole"] as ((b: Uint8Array) => void) | undefined)?.(event.bytes as Uint8Array);
         else if (event.ev === "exited") link.exited(event.exit as EngineExit);
+        else if (event.ev === "fallback") link.fallback?.(event.event as HostExecFallback);
+        else if (event.ev === "hostExecLog") (link.callbacks["hostExec.onLog"] as ((level: string, text: string) => void) | undefined)?.(String(event.level), String(event.text));
       },
     ),
   };
@@ -225,6 +303,7 @@ export async function bootRemote(options: BootOptions & { executionOrigin: strin
     timeline: BootEvent[];
     host: RemoteBackend["host"];
     has: { console: boolean; net: boolean; snapshots: boolean; snapshotMemory: boolean };
+    hostExec: RemoteHostExecState;
   };
   let reply: BootReply;
   try {
@@ -233,7 +312,9 @@ export async function bootRemote(options: BootOptions & { executionOrigin: strin
     release(frame, key);
     throw e;
   }
-  return remoteBackend(frame, key, reply, exitedP);
+  const backend = remoteBackend(frame, key, reply, exitedP);
+  frame.pods.get(key)!.fallback = (e) => (backend.hostExec as RemoteHostExec)._fallback(e);
+  return backend;
 }
 
 function release(frame: Frame, key: string): void {
@@ -256,6 +337,7 @@ function remoteBackend(
     timeline: BootEvent[];
     host: RemoteBackend["host"];
     has: { console: boolean; net: boolean; snapshots: boolean; snapshotMemory: boolean };
+    hostExec: RemoteHostExecState;
   },
   exited: Promise<EngineExit>,
 ): RemoteBackend {
@@ -320,8 +402,10 @@ function remoteBackend(
       }
     : null;
   let timeline = reply.timeline;
+  const hostExec = new RemoteHostExec(reply.hostExec, (on) => call<RemoteHostExecState>("hostExec.enabled", [on]));
   return {
     executionOrigin: frame.url,
+    hostExec,
     config: reply.config,
     agent: reply.agent,
     bootedFrom: reply.bootedFrom,

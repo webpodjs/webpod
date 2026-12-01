@@ -4,6 +4,7 @@
 // - Hosts the engine build, the FS and net Workers, pod images and the preview service worker
 //   under <base>webpod/ (Range requests, MIME types, CORP) and <base>webpod-sw.js, and copies
 //   them into the build.
+// - `hostExec`: @webpodjs/host-exec's node Worker and npm's read-only tree, for host processes.
 // - `virtual:webpod`: their URLs and bootPod(), built on @webpodjs/sdk's public API.
 // - `previewOrigin`: previews on an origin of their own (the SDK's preview relay), served next to
 //   the dev and preview servers and written apart from the build.
@@ -62,9 +63,27 @@ export interface WebpodPluginOptions {
    * its storage share the app's origin (docs/deploy.md, "Execution origin"). `vite dev` and `vite
    * preview` serve it on another port of the other loopback name (127.0.0.1 for an app on
    * localhost, and the other way round: another site); a build writes it to `outDir`, for a static
-   * host of its own at `url`. `bootPod` from `virtual:webpod` then boots there.
+   * host of its own at `url`. `bootPod` from `virtual:webpod` then boots there. Default true
+   * with `hostExec`; `false` then runs host processes in the app's page (only for code you trust).
    */
   executionOrigin?: boolean | ExecutionOriginOptions;
+  /**
+   * Host processes (experimental, `Pod.boot({ hostExec })`: node, npm and npx run in the browser
+   * next to the guest): @webpodjs/host-exec's node Worker under <base>webpod/host-exec/ and in the
+   * execution origin's host-exec/, where its CSP lets it send no request at all (its sockets go
+   * through the net Worker). `bootPod({ hostExec: { node: true } })` fills in its URLs.
+   */
+  hostExec?: boolean | HostExecPluginOptions;
+}
+
+export interface HostExecPluginOptions {
+  /** host-exec build (default: the `dist` of the installed `@webpodjs/host-exec`). */
+  dir?: string;
+  /**
+   * The read-only tree host processes see at "/" (npm and its dependencies, as host-exec's
+   * test/npm-tree.mjs packs it), a file, served as host-exec/tree.bin. Without it node runs, npm does not.
+   */
+  tree?: string;
 }
 
 export interface ExecutionOriginOptions {
@@ -177,6 +196,12 @@ interface Layout {
   previewOrigin: { options: PreviewOriginOptions; files: Record<string, string> } | null;
   /** `executionOrigin`: its options and the SDK's dist (served as `sdk/`). */
   executionOrigin: { options: ExecutionOriginOptions; sdk: string } | null;
+  /** `executionOrigin: false` given: host processes run in the app's page. */
+  hostInPage: boolean;
+  /** Single files under prefix: [path, file] (host-exec/tree.bin). */
+  files: [string, string][];
+  /** `hostExec`: whether there is a tree. */
+  hostExec: { tree: boolean } | null;
 }
 
 function layout(o: WebpodPluginOptions, config: ResolvedConfig): Layout {
@@ -191,11 +216,21 @@ function layout(o: WebpodPluginOptions, config: ResolvedConfig): Layout {
     ["fs-worker/", resolve(config.root, fsDir)],
   ];
   if (netDir) mounts.push(["net-worker/", resolve(config.root, netDir)]);
+  const hx = o.hostExec === true ? {} : o.hostExec || null;
+  const files: [string, string][] = [];
+  if (hx) {
+    const hostDir = hx.dir ?? packageDist("@webpodjs/host-exec", config.root);
+    if (!hostDir) throw new Error("@webpodjs/vite-plugin: set hostExec.dir or install @webpodjs/host-exec");
+    mounts.push(["host-exec/", resolve(config.root, hostDir)]);
+    if (hx.tree) files.push(["host-exec/tree.bin", resolve(config.root, hx.tree)]);
+  }
+  // Host processes run apart from the app unless it says otherwise.
+  const exec = o.executionOrigin ?? (hx ? true : undefined);
   for (const [name, dir] of Object.entries(o.images ?? {})) {
     if (!/^[A-Za-z0-9._-]+$/.test(name)) throw new Error(`@webpodjs/vite-plugin: bad image name ${name}`);
     mounts.push([`images/${name}/`, resolve(config.root, dir)]);
   }
-  for (const [, dir] of mounts) {
+  for (const [, dir] of [...mounts, ...files]) {
     if (!existsSync(dir)) config.logger.warn(`[webpod] ${dir} does not exist`);
   }
   const bootSnapshots = Object.entries(o.images ?? {})
@@ -231,21 +266,36 @@ function layout(o: WebpodPluginOptions, config: ResolvedConfig): Layout {
           files: Object.fromEntries(PREVIEW_FILES.map((f) => [f, sdkFile(f, config.root)])),
         }
       : null,
-    executionOrigin: o.executionOrigin
-      ? { options: o.executionOrigin === true ? {} : o.executionOrigin, sdk: dirname(sdkFile("exec-frame.html", config.root)) }
-      : null,
+    executionOrigin: exec ? { options: exec === true ? {} : exec, sdk: dirname(sdkFile("exec-frame.html", config.root)) } : null,
+    hostInPage: o.executionOrigin === false,
+    files,
+    hostExec: hx ? { tree: files.length > 0 } : null,
   };
 }
 
 /**
+ * Host process Workers: no request leaves them (connect-src 'none'; their sockets go through the
+ * net Worker); node's builtins and CommonJS modules are compiled with new Function, ES modules
+ * load from blob: URLs, napi-wasm substitutes are wasm.
+ */
+export const HOST_EXEC_CSP = "default-src 'self'; script-src 'self' blob: 'unsafe-eval' 'wasm-unsafe-eval'; connect-src 'none'";
+
+/**
  * Headers of an execution origin's files (docs/deploy.md, "Execution origin"): embedded by the
  * app's isolated page; the frame's page loads and connects to this origin only and evaluates
- * nothing; Workers compile wasm; the engine's Worker also evaluates its file packager's loader.
+ * nothing (a shared one, hosts ["*"], also connects to https: for the apps' own images); Workers
+ * compile wasm; the engine's Worker also evaluates its file packager's loader; host process
+ * Workers send no requests (HOST_EXEC_CSP).
  */
 export function executionHeaders(path: string, hosts: string[]): Record<string, string> {
   const h: Record<string, string> = { "Cross-Origin-Embedder-Policy": "require-corp", "Cross-Origin-Resource-Policy": "cross-origin" };
   if (path.endsWith("/exec-frame.html")) {
-    h["Content-Security-Policy"] = `frame-ancestors ${hosts.length ? hosts.join(" ") : "'none'"}; default-src 'self'; script-src 'self'; worker-src 'self'; connect-src 'self'`;
+    // A shared execution origin (any app) loads the apps' own images and boot snapshots (with
+    // CORS and CORP cross-origin) from their hosts.
+    const connect = hosts.includes("*") ? "'self' https:" : "'self'";
+    h["Content-Security-Policy"] = `frame-ancestors ${hosts.length ? hosts.join(" ") : "'none'"}; default-src 'self'; script-src 'self'; worker-src 'self'; connect-src ${connect}`;
+  } else if (/(^|\/)host-exec\//.test(path)) {
+    h["Content-Security-Policy"] = HOST_EXEC_CSP;
   } else if (/\.m?js$/.test(path)) {
     h["Content-Security-Policy"] = /(^|\/)engine\//.test(path) ? "script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval'" : "script-src 'self' 'wasm-unsafe-eval'";
   }
@@ -255,6 +305,8 @@ export function executionHeaders(path: string, hosts: string[]): Record<string, 
 /** The execution origin's files: `sdk/` (the SDK's dist, with exec-frame.html) and the asset mounts. */
 function executionFile(l: Layout, rel: string): string | null {
   if (rel.startsWith("sdk/")) return inside(l.executionOrigin!.sdk, rel.slice(4));
+  const single = l.files.find(([p]) => p === rel);
+  if (single) return single[1];
   const mount = l.mounts.find(([m]) => rel.startsWith(m));
   return mount ? inside(mount[1], rel.slice(mount[0].length)) : null;
 }
@@ -307,6 +359,7 @@ function writeExecutionOrigin(l: Layout, config: ResolvedConfig, images: boolean
     const filter = (src: string) => !(/[\\/]boot[\\/](ram|data)\.img$/.test(src) && existsSync(src + ".wpz"));
     if (existsSync(dir)) cpSync(dir, join(out, m), { recursive: true, dereference: true, filter });
   }
+  for (const [p, file] of l.files) if (existsSync(file)) cpSync(file, join(out, p), { dereference: true });
   writeFileSync(join(out, "sdk", "webpod-exec.json"), JSON.stringify({ hosts }, null, 2) + "\n");
   // Netlify and Cloudflare Pages; other hosts need the same headers configured. Paths that match
   // several blocks get every block's headers, and a second CSP would only narrow the first: so
@@ -319,7 +372,7 @@ function writeExecutionOrigin(l: Layout, config: ResolvedConfig, images: boolean
       block("/*", executionHeaders("/", hosts)),
       block("/sdk/exec-frame.html", csp("/sdk/exec-frame.html")),
       block("/engine/*", csp("/engine/x.js")),
-      ...l.mounts.filter(([m]) => m.endsWith("-worker/")).map(([m]) => block(`/${m}*`, csp(`/${m}x.js`))),
+      ...l.mounts.filter(([m]) => m.endsWith("-worker/") || m === "host-exec/").map(([m]) => block(`/${m}*`, csp(`/${m}x.js`))),
     ].join(""),
   );
 }
@@ -414,7 +467,7 @@ function middleware(l: Layout, dev = false) {
     if (dev && l.devRelay && path === `${l.prefix}relay-token`) return relayTokenResponse(l, res);
     const rel = path.slice(l.prefix.length);
     const mount = l.mounts.find(([m]) => rel.startsWith(m));
-    const file = mount && inside(mount[1], rel.slice(mount[0].length));
+    const file = l.files.find(([p]) => p === rel)?.[1] ?? (mount && inside(mount[1], rel.slice(mount[0].length)));
     if (file && sendFile(req, res, file)) return;
     res.writeHead(404, ASSET_HEADERS).end();
   };
@@ -461,6 +514,9 @@ export const urls = {
   engineManifest: base + "engine/engine-manifest.json",
   fsWorker: base + "fs-worker/worker.js",
   netWorker: ${l.net ? 'base + "net-worker/worker.js"' : "null"},
+  /** Host processes (plugin option hostExec): the node Worker and npm's read-only tree. */
+  hostExec: ${l.hostExec ? 'base + "host-exec/worker.js"' : "null"},
+  hostExecTree: ${l.hostExec?.tree ? 'base + "host-exec/tree.bin"' : "null"},
   serviceWorker: ${JSON.stringify(`${l.root}${SW}?coep=require-corp`)},
 };
 export const images = ${JSON.stringify(images)};
@@ -515,10 +571,21 @@ export async function bootPod(options = {}) {
   // assets, the Workers passed as data.
   const exec = options.executionOrigin === false ? null : execBase;
   const at = (url) => (exec ? exec + url.slice(base.length) : url);
+  // Host processes: the plugin's Worker and tree, where the pod runs. In this page only when the
+  // app says so (executionOrigin: false here or in the plugin's options): code npm installs would
+  // run with the app's privileges.
+  const hostExec = options.hostExec && {
+    ...(urls.hostExec ? { workerUrl: at(urls.hostExec), ...(urls.hostExecTree ? { tree: at(urls.hostExecTree) } : {}) } : {}),
+    ...options.hostExec,
+  };
+  if (hostExec?.node && !exec && options.executionOrigin !== false && !${l.hostInPage}) {
+    throw new Error("webpod: host processes run in an execution origin: set the Vite plugin's hostExec (or executionOrigin), or bootPod({ executionOrigin: false }) to run them in this page, only for code you trust");
+  }
   const init = {
     podId: id, imageUrl: at(image.imageUrl), manifestUrl: at(image.manifestUrl),
-    // The shared /workspace (9p) by default, as webpod-build's boot snapshots have it.
-    dataSize: options.dataSize ?? 2 ** 31, workspace: options.workspace === false ? false : {},
+    // The shared /workspace (9p) by default, as webpod-build's boot snapshots have it; host
+    // processes need all of it shared (node_modules too).
+    dataSize: options.dataSize ?? 2 ** 31, workspace: options.workspace === false ? false : hostExec?.node ? { localPaths: [] } : {},
     // The image's host shares (hostExec's $HOME and /tmp): their devices are in its boot snapshot's layout.
     ...(image.shares ? { shares: image.shares } : {}), ...options.fs,
   };
@@ -543,10 +610,11 @@ export async function bootPod(options = {}) {
         ...log,
         onConsole: options.onConsole,
       },
-      ...(options.hostExec ? { hostExec: options.hostExec } : {}),
+      hostExec,
     });
   }
   return Pod.boot({
+    executionOrigin: false,
     // Left unset with a boot snapshot: the SDK takes it from its boot.json (as the vCPUs and cmdline).
     memory: options.memory ?? (bootSnapshot ? undefined : "1GiB"),
     cpus: options.cpus,
@@ -563,7 +631,7 @@ export async function bootPod(options = {}) {
       ...log,
       onConsole: options.onConsole,
     },
-    ...(options.hostExec ? { hostExec: options.hostExec } : {}),
+    hostExec,
   });
 }
 `;
@@ -612,6 +680,7 @@ export default function webpod(options: WebpodPluginOptions): Plugin {
         const filter = (src: string) => !(/[\\/]boot[\\/](ram|data)\.img$/.test(src) && existsSync(src + ".wpz"));
         if (existsSync(dir)) cpSync(dir, join(out, m), { recursive: true, dereference: true, filter });
       }
+      for (const [p, file] of l.files) if (existsSync(file)) cpSync(file, join(out, p), { dereference: true });
       cpSync(l.serviceWorker, join(resolve(config.root, config.build.outDir), SW));
     },
   };
