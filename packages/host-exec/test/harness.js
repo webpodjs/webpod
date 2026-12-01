@@ -101,7 +101,7 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
       else if (m.type === "wasm-module") wasmModules[m.key] = m.module;
       else if (m.type === "trace") traces.push(Math.round(performance.now()) + " [" + m.pid + "] " + m.text);
       else if (m.type === "listen") listen(spec.pid, m, ctl);
-      else if (m.type === "crypto") webcrypto(m.calls).then((r) => answerCtl(ctl, r));
+      else if (m.type === "crypto") webcrypto(m.calls).then((r) => answerCtl(ctl, r) || answerCtl(ctl, { error: { name: "NotSupportedError", message: "a WebCrypto result larger than ctl" } }));
       else if (m.type === "unlisten") { const p = listens.get(m.req); listens.delete(m.req); if (p !== undefined) netw?.postMessage({ type: "host-unlisten", id: spec.pid, port: p }); }
       else if (typeof m.type === "string" && m.type.startsWith("unix-")) unix(w, m, ctl);
       else if (m.type === "thread") threads.set(m.tid, startNode({ argv: [EXEC, ...(m.execArgv ?? [])], env: m.env ?? {}, cwd: m.cwd, pid: spec.pid, ppid: spec.ppid, thread: m }, m.port, null));
@@ -129,11 +129,13 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
   // An answer a process waits for in its ctl (listen, unix-listen).
   const answerCtl = (ctl, res) => {
     const json = te.encode(JSON.stringify(res));
+    if (12 + json.length > ctl.byteLength) return false;
     new DataView(ctl).setUint32(8, json.length, true);
     new Uint8Array(ctl, 12).set(json);
     const flag = new Int32Array(ctl, 0, 2);
     Atomics.store(flag, 0, 1);
     Atomics.notify(flag, 0);
+    return true;
   };
   // Unix sockets between host processes (src/unix-socket.js), as the SDK's controller has them: listeners by key,
   // a MessageChannel between the two Workers per connection, the survivor told when a process goes.
@@ -201,9 +203,17 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
     return k;
   };
   const webcrypto = async (calls) => {
+    if (!globalThis.crypto?.subtle) return { error: { name: "NotSupportedError", message: "this page has no WebCrypto (crypto.subtle)" } };
     try {
       const out = [];
-      const arg = (a) => (a && typeof a === "object" && "ref" in a ? (a.part ? out[a.ref][a.part] : out[a.ref]) : a && typeof a === "object" && !ArrayBuffer.isView(a) && !(a instanceof ArrayBuffer) && !Array.isArray(a) ? Object.fromEntries(Object.entries(a).map(([k, v]) => [k, arg(v)])) : a);
+      const arg = (a) => {
+        if (!a || typeof a !== "object" || ArrayBuffer.isView(a) || a instanceof ArrayBuffer || Array.isArray(a) || a instanceof CryptoKey) return a;
+        if ("ref" in a) {
+          if (a.part !== undefined && a.part !== "publicKey" && a.part !== "privateKey") throw new TypeError("not a key pair's half: " + a.part);
+          return a.part ? out[a.ref][a.part] : out[a.ref];
+        }
+        return Object.fromEntries(Object.entries(a).map(([k, v]) => [k, arg(v)]));
+      };
       for (const c of calls) {
         if (!WEBCRYPTO_OPS.includes(c.op)) throw new TypeError("not a WebCrypto call: " + c.op);
         const args = c.args.map(arg);

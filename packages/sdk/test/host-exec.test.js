@@ -316,14 +316,22 @@ test("crypto: a process's WebCrypto calls run in order on the page, a call's res
     // The same key for verify only: imported keys are kept by their parameters too.
     ["crypto", [{ op: "importKey", args: ["raw", key, hmac, false, ["verify"]] }, { op: "sign", args: ["HMAC", { ref: 0 }, data] }]],
     ["crypto", [{ op: "digest", args: ["SHA-256", data] }]],
+    ["crypto", [{ op: "generateKey", args: [{ name: "ECDSA", namedCurve: "P-256" }, true, ["sign"]] }, { op: "exportKey", args: ["jwk", { ref: 0, part: "constructor" }] }]],
   ));
-  const [a, b, c, d] = r.stdout.trim().split("\n").map((l) => JSON.parse(l));
+  const [a, b, c, d, e] = r.stdout.trim().split("\n").map((l) => JSON.parse(l));
   assert.deepEqual(a, { results: [null, { b64: createHmac("sha256", "key").update("abc").digest("base64") }] });
   const [pair, sig, verified, jwk] = b.results;
   assert.deepEqual([pair, Buffer.from(sig.b64, "base64").length, verified, jwk.kty, jwk.crv, "d" in jwk], [null, 64, true, "EC", "P-256", false]);
   assert.equal(c.error.name, "InvalidAccessError");
   assert.deepEqual(d, { error: { name: "TypeError", message: "not a WebCrypto call: digest" } });
+  assert.deepEqual(e, { error: { name: "TypeError", message: "not a key pair's half: constructor" } });
   await pod.dispose();
+  // A result larger than ctl: NotSupportedError (the process falls back), not a process waiting for good.
+  const small = await boot({ pool: 0, syncBufferBytes: 128 });
+  const aes = { name: "AES-GCM", iv: { hex: "00".repeat(12) } };
+  const big = await small.pod.exec("node", js(["crypto", [{ op: "importKey", args: ["raw", { hex: "00".repeat(16) }, "AES-GCM", false, ["encrypt"]] }, { op: "encrypt", args: [aes, { ref: 0 }, { hex: "00".repeat(200) }] }]]));
+  assert.deepEqual(JSON.parse(big.stdout), { error: { name: "NotSupportedError", message: "a WebCrypto result larger than hostExec.syncBufferBytes" } });
+  await small.pod.dispose();
 });
 
 test("wasm Modules a process compiled go to the Workers booted later; a session's events port goes to its Worker", async () => {

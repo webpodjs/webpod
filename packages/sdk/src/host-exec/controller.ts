@@ -703,7 +703,7 @@ export class HostExecController implements HostExecSide {
       case "unlisten":
         return this.#unlisten(rec, m.req);
       case "unix-listen":
-        return writeCtl(rec.ctl, this.#unixListen(rec, m.key));
+        return void writeCtl(rec.ctl, this.#unixListen(rec, m.key));
       case "unix-unlisten":
         for (const [key, l] of this.#unixListeners) if (l.rec === rec && l.req === m.req) this.#unixListeners.delete(key);
         return;
@@ -721,7 +721,10 @@ export class HostExecController implements HostExecSide {
         return;
       }
       case "crypto":
-        return void this.#webcrypto(m.calls).then((r) => writeCtl(rec.ctl, r));
+        // A result that does not fit in ctl (an AES-GCM of megabytes) is NotSupportedError: the process falls back.
+        return void this.#webcrypto(m.calls)
+          .catch((e): CryptoResult => ({ error: { name: "OperationError", message: String((e as Error)?.message ?? e) } }))
+          .then((r) => writeCtl(rec.ctl, r) || writeCtl(rec.ctl, { error: { name: "NotSupportedError", message: "a WebCrypto result larger than hostExec.syncBufferBytes" } }));
       default:
         rec.report?.(m);
     }
@@ -828,13 +831,16 @@ export class HostExecController implements HostExecSide {
    * about half as much as a signature.
    */
   async #webcrypto(calls: WebCryptoCall[]): Promise<CryptoResult> {
+    // Without WebCrypto (not a secure context) the process falls back.
+    if (!globalThis.crypto?.subtle) return { error: { name: "NotSupportedError", message: "this page has no WebCrypto (crypto.subtle)" } };
     const subtle = crypto.subtle as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
     const out: unknown[] = [];
     const arg = (a: unknown): unknown => {
-      if (!a || typeof a !== "object" || ArrayBuffer.isView(a) || a instanceof ArrayBuffer || Array.isArray(a)) return a;
+      if (!a || typeof a !== "object" || ArrayBuffer.isView(a) || a instanceof ArrayBuffer || Array.isArray(a) || a instanceof CryptoKey) return a;
       if ("ref" in a) {
         const { ref, part } = a as { ref: number; part?: string };
-        return part ? (out[ref] as Record<string, unknown>)[part] : out[ref];
+        if (part !== undefined && part !== "publicKey" && part !== "privateKey") throw new TypeError(`not a key pair's half: ${part}`);
+        return part ? (out[ref] as CryptoKeyPair)[part] : out[ref];
       }
       return Object.fromEntries(Object.entries(a).map(([k, v]) => [k, arg(v)]));
     };
@@ -1154,15 +1160,17 @@ function base64(u: Uint8Array): string {
   return btoa(s);
 }
 
-/** A listen's, unix-listen's or crypto's answer, for the Worker blocked on ctl. */
-function writeCtl(ctl: SharedArrayBuffer, res: ListenResult | UnixListenResult | CryptoResult): void {
+/** A listen's, unix-listen's or crypto's answer, for the Worker blocked on ctl; false when it does not fit. */
+function writeCtl(ctl: SharedArrayBuffer, res: ListenResult | UnixListenResult | CryptoResult): boolean {
   const json = te.encode(JSON.stringify(res));
+  if (SYNC_HEADER + 4 + json.length > ctl.byteLength) return false;
   new DataView(ctl).setUint32(SYNC_HEADER, json.length, true);
   new Uint8Array(ctl, SYNC_HEADER + 4).set(json);
   const i = new Int32Array(ctl, 0, 2);
   Atomics.store(i, 1, 4 + json.length);
   Atomics.store(i, 0, 1);
   Atomics.notify(i, 0);
+  return true;
 }
 
 function writeSync(ctl: SharedArrayBuffer, res: SyncResult, segs: [number, Uint8Array][]): void {
