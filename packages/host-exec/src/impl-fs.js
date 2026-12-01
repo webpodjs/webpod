@@ -5,6 +5,8 @@ const te = new TextEncoder();
 const td = new TextDecoder();
 // uv_dirent_type_t
 const DT = { unknown: 0, file: 1, dir: 2, link: 3, fifo: 4, socket: 5, char: 6, block: 7 };
+const TEMP_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+const tempSuffix = () => Array.from(crypto.getRandomValues(new Uint8Array(6)), (x) => TEMP_CHARS[x % 62]).join("");
 const pathStr = (p) => (typeof p === "string" ? p : p instanceof Uint8Array ? td.decode(p) : String(p));
 
 // fs.cpSync's C++ parts (node_file.cc CpSyncCheckPaths, CpSyncCopyDir, CpSyncOverrideFile; lib/internal/fs/cp/cp-sync.js
@@ -257,7 +259,8 @@ Object.assign(impls, {
       // first, then the parents on ENOENT.
       mkdir: (path, mode, recursive, req) => !vfs.begin ? call(req, "mkdir", path, undefined, () => (recursive ? mkdirp(abs(path), mode) : vfs.mkdir(abs(path), mode)))
         : batched(req, "mkdir", path, undefined, () => (recursive ? vfs.begin("mkdirp", abs(path), mode, (p) => mkdirp(p, mode)) : vfs.begin("mkdir", abs(path), mode)), (x) => (recursive ? x : undefined)),
-      mkdtemp: (prefix, enc, req) => call(req, "mkdtemp", prefix, undefined, () => { for (;;) { const p = prefix + Math.random().toString(36).slice(2, 8); try { vfs.mkdir(p, 0o700); return p; } catch (e) { if (e.code !== "EEXIST") throw e; } } }),
+      // mkdtemp(3): the prefix and six random characters, relative to the cwd as given.
+      mkdtemp: (prefix, enc, req) => call(req, "mkdtemp", prefix, undefined, () => { for (;;) { const p = pathStr(prefix) + tempSuffix(); try { vfs.mkdir(abs(p), 0o700); return encName(p, enc); } catch (e) { if (e.code !== "EEXIST") throw e; } } }),
       rmdir: (path, req) => call(req, "rmdir", path, undefined, () => vfs.rmdir(abs(path))),
       unlink: (path, req) => call(req, "unlink", path, undefined, () => vfs.unlink(abs(path))),
       rename: (from, to, req) => !vfs.begin ? call(req, "rename", from, to, () => vfs.rename(abs(from), abs(to))) : batched(req, "rename", from, to, () => vfs.begin("rename", abs(from), abs(to))),
