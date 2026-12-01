@@ -260,14 +260,15 @@ async function run() {
     const memory = new SharedArrayBuffer(slot(2) + 64);
     initRing(memory, slot(0), CAP);
     initRing(memory, slot(1), CAP);
-    return { memory, fromEngine: slot(0), toEngine: slot(1), gen: slot(2), word: new Int32Array(memory, slot(2), 1) };
+    return { memory, fromEngine: slot(0), toEngine: slot(1), gen: slot(2), word: new Int32Array(memory, slot(2), 1), seqWord: new Int32Array(memory, slot(2) + 4, 1) };
   };
   const hostEvents = [];
+  const hostSeqs = [];
   const hev = new MessageChannel();
-  hev.port1.onmessage = ({ data }) => data.type === "events" && hostEvents.push(...data.events);
+  hev.port1.onmessage = ({ data }) => data.type === "events" && (hostEvents.push(...data.events), hostSeqs.push(data.seq));
   const h1 = hostRings();
   const ready = await wk.request({ type: "attach", id: "webpod-ws", client: "h1", memory: h1.memory, fromEngine: h1.fromEngine, toEngine: h1.toEngine,
-    gen: h1.gen, uid: 1000, gid: 1000, groups: [50], events: hev.port2 }, (m) => (m.type === "ready" && m.client === "h1") || m.type === "error", [hev.port2]);
+    gen: h1.gen, eventSeq: h1.gen + 4, uid: 1000, gid: 1000, groups: [50], events: hev.port2 }, (m) => (m.type === "ready" && m.client === "h1") || m.type === "error", [hev.port2]);
   check("host session attached", ready.type === "ready" && ready.client === "h1" && ready.id === "webpod-ws", ready);
   const hd = hostRings();
   const dup = await wk.request({ type: "attach", id: "webpod-ws", client: "h1", memory: hd.memory, fromEngine: hd.fromEngine, toEngine: hd.toEngine }, (m) => m.client === "h1");
@@ -382,6 +383,8 @@ async function run() {
     hostEvents.some((e) => e.origin === "guest" && e.type === "create" && e.path === "/workspace/fromguest.txt") &&
     hostEvents.some((e) => e.origin === "page" && e.path === "/workspace/frompage.txt") &&
     hostEvents.some((e) => e.origin === "host:h1" && e.type === "delete" && e.path === "/workspace/h2.txt"), [...origins]);
+  check("each events message carries the eventSeq word's new value", hostSeqs.length > 0 && hostSeqs.every((s, i) => s === i + 1) &&
+    Atomics.load(h1.seqWord, 0) >= hostSeqs.length, { seqs: hostSeqs.slice(-3), n: hostSeqs.length, word: Atomics.load(h1.seqWord, 0) });
   // detach: the session's fids are dropped, its pump stops; the name can be attached again.
   const det = await wk.request({ type: "detach", client: "h1" }, (m) => m.client === "h1");
   const det2 = await wk.request({ type: "detach", client: "h1" }, (m) => m.client === "h1");

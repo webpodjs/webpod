@@ -9,7 +9,7 @@
 // Host sessions: a host process (@webpodjs/sdk's
 // hostExec) speaks 9P to the workspace in its own session, on its own rings.
 //   attach { id: "webpod-ws", client, memory, fromEngine, toEngine, gen?, spinUs?, uid?, gid?,
-//            groups?, events? }  ->  ready { id: "webpod-ws", client }  |  error { client, message }
+//            groups?, events?, eventSeq? }  ->  ready { id: "webpod-ws", client }  |  error { client, message }
 //   detach { client }  ->  detached { client }  |  error { client, message }
 // - client: the session's name, unique in this tab; its changes have origin "host:<client>". To
 //   the guest they are the page's (flushEvents replays them); the page's watchers see them too.
@@ -22,6 +22,9 @@
 // - events: a MessagePort; gets { type: "events", events: [{ origin, type, path, dir? }] } for
 //   every change, the session's own included (origins: "guest", "page", "host:<client>",
 //   "page:<tab>", "guest:<tab>"), local paths too (fs.watch, with inotify's semantics).
+// - eventSeq: byte offset in `memory` of an Int32 the worker increments before it posts each events
+//   message, which then carries the new value as `seq`: a watch started after reading it skips the
+//   messages up to it (changes made before the watch, as inotify does).
 // - spinUs: after answering, the session's pump polls its ring this long before it sleeps
 //   (default HOST_SPIN_US; 0: no polling). A blocked client's next request usually follows at once.
 // Only the tab that holds the workspace serves host sessions. Without any, nothing changes.
@@ -56,7 +59,7 @@ let attached = 0;
 let stopping = false;
 const pumps = [];
 const broadcasts = [];
-/** Host sessions by client: { origin, view, gen, events, abort }. */
+/** Host sessions by client: { origin, view, gen, events, seq, abort }. */
 const hosts = new Map();
 /** 9P requests that reach paths by name (P9Server::paths): walk, lcreate, symlink, mknod, rename, link, mkdir, renameat, unlinkat, remove. */
 const BY_NAME = new Set([110, 14, 16, 18, 20, 70, 72, 74, 76, 122]);
@@ -155,7 +158,7 @@ function flushEvents() {
 function toHosts(events) {
   for (const h of hosts.values()) {
     if (h.gen && events.some((e) => e.origin !== h.origin)) Atomics.add(h.gen, 0, 1);
-    h.events?.postMessage({ type: "events", events });
+    if (h.events) h.events.postMessage({ type: "events", events, ...(h.seq ? { seq: Atomics.add(h.seq, 0, 1) + 1 } : {}) });
   }
 }
 
@@ -403,9 +406,11 @@ function attachHost(m) {
   const id = (v, d) => (Number.isInteger(v) && v >= 0 && v < 2 ** 32 ? v : d);
   const groups = Array.isArray(m.groups) ? m.groups.filter((g) => id(g, -1) >= 0) : [];
   const view = workspace.forHost(client, id(m.uid, wsOwner.uid), id(m.gid, wsOwner.gid), Uint32Array.from(groups));
-  const gen = Number.isInteger(m.gen) ? new Int32Array(m.memory, m.gen, 1) : null;
+  const word = (offset) => (Number.isInteger(offset) ? new Int32Array(m.memory, offset, 1) : null);
+  const gen = word(m.gen);
+  const seq = m.events ? word(m.eventSeq) : null;
   const abort = new AbortController();
-  const h = { origin: `host:${client}`, view, gen, events: m.events ?? null, abort };
+  const h = { origin: `host:${client}`, view, gen, events: m.events ?? null, seq, abort };
   hosts.set(client, h);
   const spinUs = typeof m.spinUs === "number" && m.spinUs >= 0 ? m.spinUs : HOST_SPIN_US;
   pumps.push(pump(client, m.memory, m.fromEngine, m.toEngine, async (batch) => {
