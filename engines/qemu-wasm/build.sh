@@ -37,6 +37,8 @@ docker buildx build $(cache webpod-guest) $ca_ctx --build-context "agent=$out/ag
 # shellcheck disable=SC2086
 docker buildx build $(cache webpod-engine) $ca_ctx ${EXTRA_LDFLAGS:+--build-arg "EXTRA_LDFLAGS=$EXTRA_LDFLAGS"} --build-arg "ENGINE_COROUTINES=${ENGINE_COROUTINES:-threads}" \
   ${TB_REGIONS:+--build-arg TB_REGIONS=$TB_REGIONS} --build-context "guest=$out/guest" --output "type=local,dest=$out" "$here"
+# The file packager output as an ES module: the engine Worker imports it instead of eval'ing it.
+sh "$here/guest-load-module.sh" "$out"
 # Bind the manifest to this build: snapshots record these and refuse to restore elsewhere.
 commit=$(git -C "$repo" rev-parse HEAD 2>/dev/null || echo unknown)
 dirty=$(git -C "$repo" status --porcelain -- engines crates/webpod-agent crates/webpod-agent-proto 2>/dev/null | head -c1)

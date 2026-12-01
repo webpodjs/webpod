@@ -103,6 +103,28 @@ function moduleFor(assets) {
   };
 }
 
+const REQUIRED_ASSETS = ["js", "wasm", "worker", "data", "dataLoaderModule"];
+
+function checkAssets(assets) {
+  for (const k of REQUIRED_ASSETS) {
+    if (assets?.[k]) continue;
+    if (k === "dataLoaderModule") {
+      throw new Error("missing asset dataLoaderModule: engine dist built from an older build, run engines/qemu-wasm/guest-load-module.sh on it");
+    }
+    throw new Error(`missing asset ${k}`);
+  }
+}
+
+/**
+ * Runs the emscripten file packager output on mod: the guest package (BIOS, kernel, initramfs at
+ * /pack) is fetched and mounted once the runtime starts. It is imported as an ES module
+ * (guest-load-module.sh) rather than eval'd, so the CSP needs no 'unsafe-eval'.
+ */
+async function loadGuestPackage(assets, mod) {
+  const { default: load } = await import(assets.dataLoaderModule);
+  load(mod);
+}
+
 /** The current wasm memory buffer (a new SharedArrayBuffer object after growth). */
 const memoryBuffer = () => module.wasmMemory?.buffer ?? module.HEAPU8.buffer;
 
@@ -113,15 +135,12 @@ const memoryBuffer = () => module.wasmMemory?.buffer ?? module.HEAPU8.buffer;
  */
 function prepare(assets, sizing) {
   prepared ??= (async () => {
-    for (const k of ["js", "wasm", "worker", "data", "dataLoader"]) {
-      if (!assets?.[k]) throw new Error(`missing asset ${k}`);
-    }
+    checkAssets(assets);
     const mod = moduleFor(assets);
     mod.noInitialRun = true;
     // prepare may carry the pod's memory / tbSize; boot grows the memory if it needs more.
     mod.INITIAL_MEMORY = initialMemory(sizing ?? {});
-    const loader = await (await fetch(assets.dataLoader)).text();
-    new Function("Module", loader)(mod);
+    await loadGuestPackage(assets, mod);
     const { default: factory } = await import(assets.js);
     await factory(mod);
     if (typeof mod.callMain !== "function") throw new Error("engine build does not export callMain");
@@ -180,9 +199,7 @@ function readStats(memory, offset) {
 async function boot(m) {
   const { args, chardevs, skipped } = buildArgs(m);
   const assets = m.assets ?? {};
-  for (const k of ["js", "wasm", "worker", "data", "dataLoader"]) {
-    if (!assets[k]) throw new Error(`missing asset ${k}`);
-  }
+  checkAssets(assets);
   const announced = new Map();
   const ram = [];
   let channelsSent = false;
@@ -285,9 +302,7 @@ async function boot(m) {
       };
     }
     module.preRun = [() => setEnv(module.ENV)];
-    // The emscripten file packager output expects a `Module` binding.
-    const loader = await (await fetch(assets.dataLoader)).text();
-    new Function("Module", loader)(module);
+    await loadGuestPackage(assets, module);
     const { default: factory } = await import(assets.js);
     await factory(module);
   }

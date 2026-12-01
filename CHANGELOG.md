@@ -8,6 +8,13 @@ every commit.
 
 ### Changed
 
+- **The engine needs no `'unsafe-eval'` in the CSP**: the engine Worker ran the
+  emscripten file packager output (`webpod-guest-load.js`) with `new Function`, so sites and apps
+  had to allow `'unsafe-eval'` for `/engine/`. The engine dist now also has it as an ES module,
+  `webpod-guest-load.mjs` (`engine-manifest.json` key `dataLoaderModule`), which the Worker
+  imports; `'wasm-unsafe-eval'` is enough. The new `engine-worker.js` needs that key: an engine
+  dist built before is refused with an error naming the fix, `engines/qemu-wasm/guest-load-module.sh
+  <dist>` (`build.sh` runs it; no engine rebuild).
 - **node in the node image runs V8 with fewer tiers**: `node` is a wrapper
   that starts it with `--no-maglev --no-sparkplug --invocation-count-for-turbofan=30000
   --invocation-count-for-osr=8000`, so that the guest's JIT translates far less code. With this
