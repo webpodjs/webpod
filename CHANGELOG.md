@@ -39,6 +39,13 @@ every commit.
   made were held without end. Now an OPFS failure in a full origin (by `navigator.storage.estimate()`)
   is `ENOSPC` at once, a create or write that finds no room gets it, syncs no longer pile up, and
   the workspace goes on working; a file that could not leave the inline store keeps its contents.
+- **WebKit counts new files at their size**: WebKit counts every OPFS file written
+  through a sync access handle as at least 1 MiB of quota for as long as the page lives. Where
+  it has `createWritable` (Safari 27, iOS 26; not iOS 18), the FS Worker now writes new files with
+  it: workspace files past 16 KiB once closed (or fsynced), image cache chunks and snapshot blobs.
+  In Playwright's WebKit, a host-mode `npm ci` of 154 packages after booting node-fast counts
+  190 MB instead of 880 MB, the boot 22.6 MB instead of 47 MB, and a cross-origin frame's 100 MB
+  takes 383 small files instead of 23 before `ENOSPC`. Other browsers are unchanged.
 
 ## v0.1.3 (2026-12-01)
 

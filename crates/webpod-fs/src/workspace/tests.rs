@@ -987,3 +987,79 @@ fn a_file_that_cannot_leave_inline_keeps_its_contents() {
         assert_eq!(block_on(ws.fsync(a.ino)), Ok(()));
     }
 }
+
+/// A content store that records the inodes [`ContentStore::released`] reports.
+#[derive(Default)]
+struct Releases {
+    inner: MemoryContent,
+    released: Vec<Ino>,
+}
+
+impl ContentStore for Releases {
+    async fn read(&mut self, ino: Ino, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
+        self.inner.read(ino, offset, buf).await
+    }
+    async fn write(&mut self, ino: Ino, offset: u64, data: &[u8]) -> crate::Result<()> {
+        self.inner.write(ino, offset, data).await
+    }
+    async fn truncate(&mut self, ino: Ino, size: u64) -> crate::Result<()> {
+        self.inner.truncate(ino, size).await
+    }
+    async fn remove(&mut self, ino: Ino) -> crate::Result<()> {
+        self.inner.remove(ino).await
+    }
+    async fn released(&mut self, ino: Ino) -> crate::Result<()> {
+        self.released.push(ino);
+        Ok(())
+    }
+    async fn flush(&mut self, ino: Ino) -> crate::Result<()> {
+        self.inner.flush(ino).await
+    }
+    async fn list(&mut self) -> crate::Result<Vec<Ino>> {
+        self.inner.list().await
+    }
+}
+
+#[test]
+fn the_last_unpin_of_a_linked_object_file_releases_it() {
+    let mut ws: Workspace<Releases, MemoryLogFile> = block_on(Workspace::open(
+        Releases::default(),
+        Default::default(),
+        opts(),
+    ))
+    .unwrap();
+    let big = block_on(ws.create(ROOT_INO, b"big", Kind::File, 0o644, 1000, 1000, 0))
+        .unwrap()
+        .ino;
+    let small = block_on(ws.create(ROOT_INO, b"small", Kind::File, 0o644, 1000, 1000, 0))
+        .unwrap()
+        .ino;
+    let gone = block_on(ws.create(ROOT_INO, b"gone", Kind::File, 0o644, 1000, 1000, 0))
+        .unwrap()
+        .ino;
+    for ino in [big, small, gone] {
+        ws.pin(ino).unwrap();
+        ws.pin(ino).unwrap();
+    }
+    block_on(ws.write(big, 0, &vec![1; 2 * INLINE_MAX as usize])).unwrap(); // an object
+    block_on(ws.write(small, 0, b"inline")).unwrap();
+    block_on(ws.write(gone, 0, &vec![2; 2 * INLINE_MAX as usize])).unwrap();
+    for ino in [big, small, gone] {
+        block_on(ws.unpin(ino)).unwrap(); // still open once
+    }
+    assert!(ws.content().released.is_empty());
+    block_on(ws.unlink(ROOT_INO, b"gone", false)).unwrap();
+    for ino in [big, small, gone] {
+        block_on(ws.unpin(ino)).unwrap();
+    }
+    // Only the linked file with an object: an inline file has none, an unlinked one is deleted.
+    assert_eq!(ws.content().released, vec![big]);
+    assert_eq!(read_all_of(&mut ws, big), vec![1; 2 * INLINE_MAX as usize]);
+}
+
+fn read_all_of<C: ContentStore>(ws: &mut Workspace<C, MemoryLogFile>, ino: Ino) -> Vec<u8> {
+    let mut buf = vec![0; 4 * INLINE_MAX as usize];
+    let n = block_on(ws.read(ino, 0, &mut buf)).unwrap();
+    buf.truncate(n);
+    buf
+}

@@ -42,7 +42,7 @@
 // The guest and host sessions only (no page port, no inotify replay of host changes, not in snapshots; a memory
 // snapshot's guest mounts them again). Host sessions attach with the share's id, as webpod-ws's, with their own
 // gen and events; detach { id, client }.
-import init, { BlockVolumes, SnapshotStore, WorkspaceFs, syncHandleRetries } from "./pkg/webpod_fs_wasm.js";
+import init, { BlockVolumes, SnapshotStore, WorkspaceFs, setWritableCreate, syncHandleRetries } from "./pkg/webpod_fs_wasm.js";
 import { RingConsumer, RingProducer, settleWaits, waitReadable, waitWritable } from "./abi/index.js";
 import { Replays } from "./replays.js";
 import { serveWorkspace } from "./rpc.js";
@@ -52,7 +52,14 @@ const COMPLETION_HEADER = 12;
 /** When this Worker started and its wasm was ready (init's timing log line). */
 const started = performance.now();
 let wasmReady = 0;
-const ready = init().then((v) => ((wasmReady = performance.now()), v));
+const ready = init().then((v) => {
+  wasmReady = performance.now();
+  // WebKit counts each OPFS file a sync access handle wrote as at least 1 MiB while the page lives
+  //; one written with createWritable at its size. New files (workspace objects, the image's
+  // chunk cache, snapshot blobs) are written that way where it exists (Safari 27, iOS 26; not iOS 18).
+  if (isWebKit() && typeof self.FileSystemFileHandle?.prototype?.createWritable === "function") setWritableCreate(true);
+  return v;
+});
 let volumes = null;
 /** WorkspaceFs, or a WorkspaceClient while another tab of the pod holds the workspace. */
 let workspace = null;
@@ -126,6 +133,11 @@ function syncWorkspace() {
   ).finally(() => (syncing = false));
 }
 
+function isWebKit() {
+  const ua = self.navigator?.userAgent ?? "";
+  return /AppleWebKit/.test(ua) && !/Chrome\/|Chromium\//.test(ua);
+}
+
 /**
  * New files' bytes held in memory while their OPFS objects are created (64 MiB by default): less
  * on phones, tablets and devices with at most 4 GB (the SDK's constrainedDevice), where it adds to
@@ -138,7 +150,7 @@ function limitBuffered(ws) {
   const constrained = constrainedHint ?? ((typeof nav.deviceMemory === "number" && nav.deviceMemory <= 4) || nav.userAgentData?.mobile === true ||
     /iPhone|iPad|iPod|Android|Mobile/.test(ua));
   if (constrained) ws?.setBufferedMax?.(32 << 20);
-  if (/AppleWebKit/.test(ua) && !/Chrome\/|Chromium\//.test(ua)) ws?.setCreatingMax?.(4);
+  if (isWebKit()) ws?.setCreatingMax?.(4);
 }
 
 /**
