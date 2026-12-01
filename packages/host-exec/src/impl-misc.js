@@ -60,8 +60,15 @@ Object.assign(impls, {
     return {
       compileFunctionForCJSLoader: (content, filename, isSeaMain, shouldDetect) => {
         try {
-          const code = IMPORT_CALL.test(content) ? ctx.internalBinding("webpod_esm").rewriteCJS(content) : content;
-          return { cachedDataRejected: false, sourceMapURL: undefined, function: compile(["exports", "require", "module", "__filename", "__dirname"], code, filename), canParseAsESM: false };
+          const esm = ctx.internalBinding("webpod_esm");
+          const code = IMPORT_CALL.test(content) ? esm.rewriteCJS(content) : content;
+          const fn = compile(["exports", "require", "module", "__filename", "__dirname"], code, filename);
+          // While the module runs, functions it makes with the Function constructor resolve import() against it.
+          const run = function (...args) {
+            esm.scripts.push(filename);
+            try { return Reflect.apply(fn, this, args); } finally { esm.scripts.pop(); }
+          };
+          return { cachedDataRejected: false, sourceMapURL: undefined, function: run, canParseAsESM: false };
         } catch (e) {
           if (shouldDetect && e instanceof SyntaxError && ESM_HINTS.some((r) => r.test(e.message))) return { cachedDataRejected: false, sourceMapURL: undefined, function: undefined, canParseAsESM: true };
           ctx.trace("compile-error", filename + ": " + e.message + " :: " + JSON.stringify(String(content).slice(0, 120)));
