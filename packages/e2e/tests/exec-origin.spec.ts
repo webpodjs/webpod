@@ -160,7 +160,6 @@ for (const exec of [false, true]) {
   test(`host shares: $HOME and /tmp of host processes, shared with the guest${exec ? ' [execution origin]' : ''}`, async ({ page, browserName }) => {
     test.skip(!process.env.WEBPOD_E2E_POD, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
     test.skip(!hostBuilt, 'packages/host-exec/dist is not built (npm run build -w @webpodjs/host-exec)');
-    test.skip(browserName === 'firefox', 'host processes: Chromium and WebKit first (e4-integration.md §6)');
     test.setTimeout(300_000);
     await page.goto(`/pod-live/index.html?host=1&shares=1${exec ? '&exec=1' : ''}&pod=e2e-shares-${exec ? 'exec' : 'page'}-${Date.now()}`);
     const ready = await page.evaluate(() => (window as unknown as { __ready: Promise<{ error?: string; log?: string }> }).__ready);
