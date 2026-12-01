@@ -88,6 +88,12 @@ test("preflight or a backend without host sessions: unavailable, commands run in
   assert.equal(pod.spawn("node", []).runner, "guest");
   assert.equal(workers.made.length, 0);
   await pod.dispose();
+  const lp = backend();
+  lp.hostSessions.localPaths = ["node_modules"];
+  const withLocal = await Pod.boot({ backend: lp, hostExec: { node: true, workerUrl: "mock", preflight: ok } });
+  assert.equal(withLocal.hostExec.status.node, "unavailable");
+  assert.match(withLocal.hostExec.status.reason, /node_modules.*localPaths: \[\]/);
+  await withLocal.dispose();
   const b = await boot({}, { sessions: false });
   assert.equal(b.pod.hostExec.status.node, "unavailable");
   assert.match(b.pod.hostExec.status.reason, /workspace/);

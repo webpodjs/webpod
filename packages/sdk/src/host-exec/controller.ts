@@ -19,6 +19,11 @@ export interface HostWorkerLike {
 export interface HostSessions {
   /** Mount point of the shared workspace. */
   readonly workspace: string;
+  /**
+   * Subtrees of the workspace the guest keeps on its data disk (the FS Worker's localPaths, e.g.
+   * node_modules): host processes would see a different tree there, so hostExec needs none.
+   */
+  readonly localPaths?: readonly string[];
   open(client: string, identity: { uid: number; gid: number }): Promise<HostSession>;
 }
 
@@ -172,6 +177,8 @@ export class HostExecController implements PodHostExec {
     if (options.node !== true) return off("off");
     if (!options.workerUrl) throw new WebPodError("EINVAL", "hostExec.node needs hostExec.workerUrl (@webpodjs/host-exec's dist/worker.js)");
     if (!backend.hostSessions) return off("unavailable", "no shared workspace (needs an engine with an FS Worker and a workspace)");
+    const local = backend.hostSessions.localPaths ?? [];
+    if (local.length > 0) return off("unavailable", `the workspace keeps ${local.join(", ")} on the guest's data disk (fsWorker workspace.localPaths: [] for hostExec)`);
     const reason = await (options.preflight ?? hostPreflight)();
     if (reason) return off("unavailable", reason);
     const c = new HostExecController(backend, options, { node: "on", runners: ["node"] });

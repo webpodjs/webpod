@@ -531,7 +531,9 @@ async function bootEngine(
     },
     fs: ready.fs,
     spawn: (req) => ready.spawn(req),
-    hostSessions: fs?.workspaceMount ? { workspace: fs.workspaceMount, open: (client, identity) => fs.openHostSession(client, identity) } : null,
+    hostSessions: fs?.workspaceMount
+      ? { workspace: fs.workspaceMount, localPaths: fs.shares[0]?.localPaths ?? [], open: (client, identity) => fs.openHostSession(client, identity) }
+      : null,
     hostNet:
       options.net?.openHostSocket && options.net.closeHostSocket
         ? { open: (id, port) => options.net!.openHostSocket!(id, port), close: (id) => options.net!.closeHostSocket!(id) }
