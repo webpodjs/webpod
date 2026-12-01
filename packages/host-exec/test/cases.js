@@ -84,6 +84,8 @@ export const cases = [
     stdout: "ff0f6f490a220466697665220161490222016222017822016361034900490249044906400203220564656e7365410354305f24000322016444000000000000000022016552220161032201663b49026f22017949047b013a02220167272201732c012201685c0102010222036275665c0a0268692201695a200000000000000000400000000000000022036e65675a11050000000000000022016a4e000000000000008022016b4e000000000000f83f22036269674e000000000000704222016c006304fc00ac2022016d72526d220172732201532e22016e5c0808000000000000e03f22037374727322017722026162420109220473656c665e007b16\ntrue 3 false 0 /a/gi 2 [ 's' ] [ 1, 2 ] hi true -5n true ü€ true r S 0.5 object 9 five\n",
   },
 
+  // Objects whose prototype is Object.prototype (or null) but are not plain: arguments, an error's; DataCloneErrors keep their stack
+  { name: "v8-serialize-unplain", args: ["-e", "const v8 = require('v8'); (function () { try { v8.serialize(arguments); console.log('cloned') } catch (e) { console.log(e.name, e.message) } })(1, 2); const e = new Error('x'); Object.setPrototypeOf(e, Object.prototype); const b = v8.deserialize(v8.serialize(e)); console.log(Object.prototype.toString.call(b), b.message); try { v8.serialize(new WeakMap()) } catch (x) { console.log(x.name, x.message, /\\n    at /.test(x.stack)) }"], stdout: "Error #<Object> could not be cloned.\n[object Error] x\nError #<WeakMap> could not be cloned. true\n" },
   // ---- exit codes ----
   { name: "exit-code", args: ["-e", "process.exit(3)"], code: 3 },
   { name: "exit-code-property", args: ["-e", "process.exitCode = 4; setTimeout(() => console.log('later'), 10)"], stdout: "later\n", code: 4 },

@@ -26,7 +26,14 @@ const REGEXP_FLAGS = "gimyuslvd".split("");
 const REGEXP_BITS = { g: 0, i: 1, m: 2, y: 3, u: 4, s: 5, l: 6, d: 7, v: 8 };
 
 const getter = (C, k) => Object.getOwnPropertyDescriptor(C.prototype, k).get;
-const brand = (f) => (v) => { try { f(v); return true; } catch { return false; } };
+// A brand check throws for every kind but its own: a TypeError, without a stack trace (most of its cost) when
+// Error.stackTraceLimit can be set.
+const brand = (f) => (v) => {
+  const limit = Error.stackTraceLimit;
+  let set = false;
+  try { Error.stackTraceLimit = 0; set = true; } catch {}
+  try { f(v); return true; } catch { return false; } finally { if (set) Error.stackTraceLimit = limit; }
+};
 const typedArrayTag = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Int8Array.prototype), Symbol.toStringTag).get;
 const abLength = getter(ArrayBuffer, "byteLength");
 const isArrayBuffer = brand((v) => abLength.call(v));
@@ -166,14 +173,12 @@ export function makeSerdes(toBuffer) {
       if (Array.isArray(v)) return this.#array(v);
       if (ArrayBuffer.isView(v)) return this.#view(v);
       // A plain object (the common case: a worker_threads message's envelope) without the brand checks below, each
-      // of which throws for it (napi-rs's / pnpm's wasm threads post one per system call: most of their time). An
-      // object of a kind with internal slots whose prototype was made Object.prototype is the one it gets wrong.
+      // of which throws for it (napi-rs's / pnpm's wasm threads post one per system call: most of their time).
+      // Arguments, module namespaces and errors have another tag; a Map or a Set whose prototype was made
+      // Object.prototype is what this gets wrong.
       const proto = Object.getPrototypeOf(v);
-      if ((proto === Object.prototype || proto === null) && !isError(v)) return this.#plain(v);
-      // The brand checks throw for every kind but the object's: without stack traces (most of their cost).
-      const limit = Error.stackTraceLimit;
-      Error.stackTraceLimit = 0;
-      try { return this.#branded(v); } finally { Error.stackTraceLimit = limit; }
+      if ((proto === Object.prototype || proto === null) && Object.prototype.toString.call(v) === "[object Object]") return this.#plain(v);
+      return this.#branded(v);
     }
     #branded(v) {
       // ArrayBuffer's byteLength getter throws for a SharedArrayBuffer (a message's usual one) with a message of its
