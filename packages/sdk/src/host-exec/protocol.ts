@@ -38,7 +38,7 @@ export interface BootMessage {
   mounts: { prefix: string; session: HostSessionRef; events?: MessagePort }[];
   /** Compiled wasm Modules other processes made (key: the Worker's), so this one does not compile them again. */
   wasmModules?: Record<string, WebAssembly.Module>;
-  /** spawnSync results (see SYNC_HEADER). */
+  /** spawnSync and listen results (see SYNC_HEADER). */
   ctl: SharedArrayBuffer;
   /** Int32 [0]: the next pid, shared by every process of the pod (children take theirs with Atomics.add). */
   pids: SharedArrayBuffer;
@@ -100,7 +100,14 @@ export type WorkerToPage =
   | { type: "error"; message: string }
   /** A Module a process compiled (napi-wasm substitutes): handed to the Workers booted later. */
   | { type: "wasm-module"; key: string; module: WebAssembly.Module }
-  | { type: "trace"; pid: number; text: string };
+  | { type: "trace"; pid: number; text: string }
+  /**
+   * The process listens (tcp_wrap's listen, blocking on ctl until the controller wrote a ListenResult):
+   * the guest's agent holds the port, the net Worker hands its connections over (`accept` on net).
+   */
+  | { type: "listen"; address: string; port: number; uid: number }
+  /** Ends the listen `req` of a ListenResult. */
+  | { type: "unlisten"; req: number };
 
 /** On a guest child's port, from its owner (a node child's stdin is its pipe; kill goes to the controller). */
 export type OwnerToGuestChild = { type: "stdin"; data: Uint8Array } | { type: "stdin-end" } | { type: "kill"; signal: string };
@@ -110,6 +117,9 @@ export type OwnerToGuestChild = { type: "stdin"; data: Uint8Array } | { type: "s
  * [u32 json length][json SyncResult][segments], each segment's bytes in order.
  */
 export const SYNC_HEADER = 8;
+
+/** listen's answer in ctl, in the layout of a SyncResult without segments. */
+export type ListenResult = { port: number; req: number } | { error: number };
 
 export interface SyncResult {
   pid: number;

@@ -27,6 +27,7 @@ function check(c, r) {
   const errs = [];
   if (r.code !== (c.code ?? 0)) errs.push("exit code " + r.code + (r.signal ? " (" + r.signal + ")" : "") + ", expected " + (c.code ?? 0));
   if (c.stdout !== undefined && r.stdout !== c.stdout) errs.push("stdout " + JSON.stringify(r.stdout) + ", expected " + JSON.stringify(c.stdout));
+  if (c.pageOut !== undefined && r.page !== c.pageOut) errs.push("page " + JSON.stringify(r.page) + ", expected " + JSON.stringify(c.pageOut));
   if (c.stderr ? !c.stderr.test(r.stderr) : (c.code ?? 0) === 0 && r.stderr !== "") errs.push("stderr " + JSON.stringify(r.stderr.slice(0, 600)) + (c.stderr ? ", expected " + c.stderr : ", expected none"));
   return errs;
 }

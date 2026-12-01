@@ -3,18 +3,33 @@
 // guest's connections (routes, mode, CORS proxy, relay, deny rules) and resolves names in the guest's fake-IP
 // table. TLS is not done here (design e4-host-node.md §7.1): after startTLS the connection carries plaintext,
 // which the net Worker treats as intercepted HTTPS; the browser checks the certificate.
+// Servers: listen goes through the controller (it asks the guest's agent about the port, then the net Worker,
+// README.md "Listening"): `listen(address, port)` -> { port, req } | { error: errno }, synchronous as in libuv.
+// The net Worker hands each connection to the port over as { type: "accept", id, port } (negative ids).
 const UV = { ECONNREFUSED: -111, ECONNRESET: -104 };
 const IPV4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
 
-export function netClient(port, { warn = () => {} } = {}) {
+export function netClient(port, { warn = () => {}, listen = null, unlisten = () => {} } = {}) {
   let next = 1;
   const conns = new Map(), lookups = new Map();
+  /** port -> [onconnection, ...] (a process may listen on one port at several addresses) */
+  const servers = new Map();
   const post = (m, transfer) => port.postMessage(m, transfer);
   port.onmessage = ({ data: m }) => {
     if (m.type === "lookup") {
       const cb = lookups.get(m.id);
       lookups.delete(m.id);
       cb?.(m.address ? [m.address] : []);
+      return;
+    }
+    if (m.type === "accept") {
+      const onconnection = servers.get(m.port)?.[0];
+      if (!onconnection) return post({ type: "close", id: m.id });
+      onconnection({ address: "127.0.0.1", port: 0, family: "IPv4" }, (ev) => {
+        const c = conn(m.id, "127.0.0.1", m.port, ev);
+        c.connected = true;
+        return c.stream;
+      });
       return;
     }
     const c = conns.get(m.id);
@@ -51,39 +66,69 @@ export function netClient(port, { warn = () => {} } = {}) {
     /** A connection: events onconnect(status), ondata(bytes), onend(), onerror(errno). */
     connect(address, portNo, ev) {
       const id = next++;
-      const c = {
-        address, port: portNo, ev, connected: false, paused: false, queue: [], tlsCb: null, alpn: false,
-        // Delivers what arrived while not paused, acknowledging data as the process takes it (the net Worker
-        // holds back what does not fit its window, so a paused reader throttles the download).
-        flush() {
-          while (!c.paused && c.queue.length && conns.get(id) === c) {
-            const m = c.queue.shift();
-            if (m.type === "end") { ev.onend(); continue; }
-            ev.ondata(m.data);
-            post({ type: "ack", id, bytes: m.data.length });
-          }
-        },
-      };
-      conns.set(id, c);
+      const c = conn(id, address, portNo, ev);
       post({ type: "connect", id, address, port: portNo });
+      return c.stream;
+    },
+    /**
+     * A server on address:port (0: any free port). onconnection(peer, attach): attach(events) gives the
+     * connection's stream, events as connect's but onconnect. Returns { port, close() } or { error: errno }.
+     */
+    listen(address, portNo, onconnection) {
+      if (!listen) return null;
+      const r = listen(address, portNo);
+      if (r.error) return { error: r.error };
+      const list = servers.get(r.port) ?? [];
+      list.push(onconnection);
+      servers.set(r.port, list);
+      let open = true;
       return {
-        write: (bytes) => { const data = Uint8Array.prototype.slice.call(bytes); post({ type: "data", id, data }, [data.buffer]); },
-        end: () => post({ type: "end", id }),
-        close: () => { if (conns.delete(id)) post({ type: "close", id }); },
-        pause: () => { c.paused = true; },
-        resume: () => { c.paused = false; c.flush(); },
-        // ALPN: the net Worker speaks HTTP/1.1 to the process.
-        startTLS: ({ servername, alpn = [] }, cb) => {
-          if (alpn.length && !alpn.includes("http/1.1")) {
-            const why = "unsupported: TLS with ALPN " + alpn.join(",") + " (no http/1.1) needs regular node";
-            warn(why);
-            return cb({ code: "ERR_WEBPOD_HOST_UNSUPPORTED", message: "webpod: " + why });
-          }
-          c.alpn = alpn.length ? "http/1.1" : false;
-          c.tlsCb = cb;
-          post({ type: "tls", id, servername: servername ?? null });
+        port: r.port,
+        close: () => {
+          if (!open) return;
+          open = false;
+          const l = servers.get(r.port) ?? [];
+          l.splice(l.indexOf(onconnection), 1);
+          if (!l.length) servers.delete(r.port);
+          unlisten(r.req);
         },
       };
     },
   };
+
+  function conn(id, address, portNo, ev) {
+    const c = {
+      address, port: portNo, ev, connected: false, paused: false, queue: [], tlsCb: null, alpn: false,
+      // Delivers what arrived while not paused, acknowledging data as the process takes it (the net Worker
+      // holds back what does not fit its window, so a paused reader throttles the download).
+      flush() {
+        while (!c.paused && c.queue.length && conns.get(id) === c) {
+          const m = c.queue.shift();
+          if (m.type === "end") { ev.onend(); continue; }
+          ev.ondata(m.data);
+          post({ type: "ack", id, bytes: m.data.length });
+        }
+      },
+    };
+    conns.set(id, c);
+    c.stream = {
+      write: (bytes) => { const data = Uint8Array.prototype.slice.call(bytes); post({ type: "data", id, data }, [data.buffer]); },
+      end: () => post({ type: "end", id }),
+      close: () => { if (conns.delete(id)) post({ type: "close", id }); },
+      pause: () => { c.paused = true; },
+      resume: () => { c.paused = false; c.flush(); },
+      // ALPN: the net Worker speaks HTTP/1.1 to the process.
+      startTLS: ({ servername, alpn = [] }, cb) => {
+        if (alpn.length && !alpn.includes("http/1.1")) {
+          const why = "unsupported: TLS with ALPN " + alpn.join(",") + " (no http/1.1) needs regular node";
+          warn(why);
+          return cb({ code: "ERR_WEBPOD_HOST_UNSUPPORTED", message: "webpod: " + why });
+        }
+        c.alpn = alpn.length ? "http/1.1" : false;
+        c.tlsCb = cb;
+        post({ type: "tls", id, servername: servername ?? null });
+      },
+    };
+    return c;
+  }
 }

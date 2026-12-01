@@ -50,7 +50,9 @@ strings are `u32 LE length` + bytes (strings UTF-8). Body at most 1 MiB; data ch
 | 0x15 | HostStdinAck | id, bytes u32 |
 | 0x16 | HostTty | id, fd u8, raw bool |
 | 0x17 | HostExited | id, kind u8 (0 code, 1 signal), code i32 or signal u8 |
-| 0x18–0x1f | reserved for host mode | |
+| 0x18 | HostListen | req u32, addr str, port u16, uid u32 (`host-listen`, below) |
+| 0x19 | HostUnlisten | req u32 |
+| 0x1a–0x1f | reserved for host mode | |
 
 | Tag | Guest -> host | Fields |
 |---|---|---|
@@ -73,7 +75,8 @@ strings are `u32 LE length` + bytes (strings UTF-8). Body at most 1 MiB; data ch
 | 0x91 | HostResize | id, cols u16, rows u16 |
 | 0x92 | HostOutputAck | id, stream u8, bytes u32 |
 | 0x93 | HostOutputClosed | id, stream u8 |
-| 0x94 | reserved for host mode | |
+| 0x94 | reserved for host mode (HostChildEvent) | |
+| 0x95 | HostListening | req u32, errno i32 (0 = ok), port u16 |
 
 `opt` = u8 0/1 then the value; `[T]` = u32 count then elements.
 
@@ -86,6 +89,7 @@ strings are `u32 LE length` + bytes (strings UTF-8). Body at most 1 MiB; data ch
   process still trusts the CA. `fs-replay` — FsReplay is understood. `fs-sync` — the Fs op Sync is
   understood. `mount-bind` — Mount takes fstype `bind`. `host-exec` — host mode (below): the host
   may send HostExecInfo and the other host-mode messages; a host never sends them otherwise.
+  `host-listen` — HostListen and HostUnlisten are understood (below).
 - Process ids are chosen by the host and unique within a connection.
 - With `pty`, the process gets a new session with the PTY as controlling terminal; stdout carries
   the terminal output, stderr is empty, Ctrl-C is just byte 0x03 on stdin, and CloseStdin sends
@@ -143,6 +147,35 @@ host mode, `/usr/local/bin/node` is this binary, which acts as a shim when calle
 - **Known difference.** Ctrl-Z (SIGTSTP) stops the shim, not the host process. To do later: the shim
   takes SIGTSTP, sends HostSignal SIGTSTP and stops itself (SIGSTOP), forwards SIGCONT; the host
   pauses the process's Worker between two turns of its event loop.
+
+## Host listen (`host-listen`)
+
+A host process (host mode, or any process the host runs in the page) that listens on a port has the agent
+hold the same port in the guest, so both sides see one port space, and forward the guest's connections to it.
+
+- **HostListen** `{ req, addr, port, uid }`: the agent binds and listens on `addr:port` (an IP literal;
+  SO_REUSEADDR as node does; `::` takes IPv4 too unless the guest's `bindv6only` says otherwise; port 0: the
+  guest's kernel picks) and answers **HostListening** `{ req, errno, port }` with the port held. A port the
+  guest's programs hold already is EADDRINUSE (98); then the host's listen fails the same way. Once held, a
+  guest program binding it gets EADDRINUSE from the guest's kernel. `uid` is the host process's identity: a
+  port below `/proc/sys/net/ipv4/ip_unprivileged_port_start` is EACCES (13) unless `uid` is 0 (the agent
+  binds as root). An address that is not an IP literal is EINVAL.
+- **Forwarding.** Each connection the agent accepts on it is connected to the default gateway
+  (`/proc/net/route`; `WEBPOD_GATEWAY` in tests) on the same port, and bytes are copied both ways (a
+  thread per direction; EOF is passed on as a half-close, an error resets both). The net Worker hands a
+  guest connection to the gateway on a port a host process listens on to that process
+  (packages/net-worker/README.md "Host sockets"). So `curl localhost:5173` in the guest reaches vite on the
+  host. The page's connections (pod.fetch, previews, pod.net.connect) do not pass through the guest: the
+  net Worker hands them to the host process directly.
+- **HostUnlisten** `{ req }` (no answer): closes that listener; connections forwarded already go on, as
+  with node's `server.close()`. Messages are handled in order, so listen → close → listen on one port (vite
+  8 probes its port that way) needs no wait.
+- **Order on the host.** For a fixed port the host registers it on the net Worker before HostListen (and
+  releases it again on an error), so a guest connection right after the listen is not reset; for port 0 it
+  needs the guest's pick first.
+- When the host goes or a Resume replaces it, every listener and forwarded connection is closed.
+- Without `host-listen` (an older agent) the host's listen only registers on the net Worker: the guest
+  neither sees the port taken nor reaches it.
 
 ## Image defaults
 

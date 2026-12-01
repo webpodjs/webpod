@@ -5,6 +5,7 @@ import { NETWORK, netCases } from "./net-cases.js";
 import { createHost } from "./harness.js";
 
 const out = document.getElementById("out");
+const td = new TextDecoder();
 const q = new URLSearchParams(location.search);
 const only = q.get("only")?.split(",");
 // ?net=<origin>: the host socket cases against that origin, with a net Worker; &internet=0 skips registry.npmjs.org.
@@ -23,8 +24,10 @@ try {
   const host = await createHost({ files, dirs, network: net ? NETWORK : null });
   const results = [];
   for (const c of list) {
-    const r = await host.run({ argv: ["/usr/local/bin/node", ...c.args], env: c.env, cwd: "/workspace/" + c.name, stdin: c.stdin ?? null });
-    results.push({ name: c.name, ...r });
+    const running = host.run({ argv: ["/usr/local/bin/node", ...c.args], env: c.env, cwd: "/workspace/" + c.name, stdin: c.stdin ?? null });
+    const page = c.page ? pageSteps(host, c.page) : null;
+    const r = await running;
+    results.push({ name: c.name, ...r, ...(page ? { page: await page } : {}) });
     out.textContent = results.map((x) => x.name + " " + x.code + " " + x.ms + " ms").join("\n");
   }
   host.close();
@@ -32,4 +35,61 @@ try {
 } catch (e) {
   window.results = { error: String(e?.stack ?? e) };
   out.textContent = window.results.error;
+}
+
+// The page's side of a server case: each step retried (nothing listening yet: no answer, or a reset) for 15 s.
+async function pageSteps(host, steps) {
+  const outs = [];
+  for (const s of steps) {
+    const until = performance.now() + 15000;
+    for (;;) {
+      try {
+        outs.push(await (s.ws ? wsOnce(host, s.ws) : httpOnce(host, s.http)));
+        break;
+      } catch (e) {
+        if (performance.now() > until) { outs.push("failed: " + e.message); break; }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    }
+  }
+  return outs.join("|");
+}
+
+function httpOnce(host, { port, target }) {
+  return new Promise((resolve, reject) => {
+    const p = host.inbound();
+    let status = 0, body = "";
+    const t = setTimeout(() => { p.close(); reject(new Error("timeout")); }, 500);
+    p.onmessage = ({ data: m }) => {
+      if (m.t === "head") status = m.status;
+      else if (m.t === "data") body += td.decode(m.chunk, { stream: true });
+      else if (m.t === "end" || m.t === "error") {
+        clearTimeout(t);
+        p.close();
+        if (m.t === "end") resolve(status + " " + body); else reject(new Error(m.message));
+      }
+    };
+    p.postMessage({ t: "http", port, method: "GET", target, headers: [], bodyLength: 0 });
+  });
+}
+
+function wsOnce(host, { port, target, send }) {
+  return new Promise((resolve, reject) => {
+    const p = host.inbound();
+    const seen = [];
+    const t = setTimeout(() => { p.close(); reject(new Error("timeout")); }, 2000);
+    p.onmessage = ({ data: m }) => {
+      if (m.t === "open") { seen.push("open"); }
+      else if (m.t === "message") {
+        seen.push(m.text ?? td.decode(m.chunk));
+        if (seen.length === 2) p.postMessage({ t: "send", text: send });
+        else p.postMessage({ t: "close", code: 1000 });
+      } else if (m.t === "closed" || m.t === "error") {
+        clearTimeout(t);
+        p.close();
+        if (m.t === "closed" && seen.length) resolve(seen.join(" ")); else reject(new Error(m.message ?? "closed"));
+      }
+    };
+    p.postMessage({ t: "ws", port, target, protocols: [], headers: [] });
+  });
 }

@@ -138,6 +138,80 @@ test("each host process gets a host socket port of the net Worker, closed when i
   await pod.dispose();
 });
 
+test("listen: the net Worker takes the port, the agent holds it in the guest; unlisten and the process's end release both", async () => {
+  const be = backend();
+  const log = [];
+  const netPorts = new Map();
+  be.hostNet = {
+    open: (id, port) => port.close(),
+    close: (id) => log.push(["net-close", id]),
+    listen: async (id, port) => {
+      if (port === 0) port = 40000;
+      if (netPorts.has(port) && netPorts.get(port) !== id) throw new Error("EADDRINUSE");
+      netPorts.set(port, id);
+      log.push(["net-listen", id, port]);
+      return port;
+    },
+    unlisten: (id, port) => (netPorts.delete(port), log.push(["net-unlisten", id, port])),
+  };
+  let nextReq = 0;
+  const guestTaken = new Set([8080]);
+  be.hostListen = {
+    listen: async (addr, port, uid) => {
+      log.push(["guest-listen", addr, port, uid]);
+      if (guestTaken.has(port)) return { errno: 98 };
+      if (port === 81 && uid !== 0) return { errno: 13 };
+      return { req: ++nextReq, port: port || 45000 };
+    },
+    unlisten: (req) => log.push(["guest-unlisten", req]),
+  };
+  await be.fs.mkdir("/workspace", { recursive: true });
+  const workers = hostWorkers();
+  const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "mock", createWorker: workers.create, preflight: ok, pool: 0, uid: 1000 } });
+  const r = await pod.exec("node", js(["listen", "127.0.0.1", 5173], ["unlisten", 1], ["listen", "127.0.0.1", 5173], ["listen", "0.0.0.0", 8080], ["listen", "::", 0], ["listen", "::", 81], ["exit", 0]));
+  const res = r.stdout.trim().split("\n").map((l) => JSON.parse(l));
+  assert.deepEqual(res, [{ port: 5173, req: 1 }, { port: 5173, req: 2 }, { error: -98 }, { port: 45000, req: 3 }, { error: -13 }]);
+  await until(() => log.some((e) => e[0] === "net-close"));
+  await until(() => log.filter((e) => e[0] === "guest-unlisten").length === 3);
+  assert.deepEqual(log, [
+    // A fixed port: the net Worker first, then the guest.
+    ["net-listen", "h1", 5173],
+    ["guest-listen", "127.0.0.1", 5173, 1000],
+    ["net-unlisten", "h1", 5173],
+    ["guest-unlisten", 1],
+    ["net-listen", "h1", 5173],
+    ["guest-listen", "127.0.0.1", 5173, 1000],
+    // Taken in the guest: released on the net Worker again.
+    ["net-listen", "h1", 8080],
+    ["guest-listen", "0.0.0.0", 8080, 1000],
+    ["net-unlisten", "h1", 8080],
+    // Port 0: the guest picks, then the net Worker.
+    ["guest-listen", "::", 0, 1000],
+    ["net-listen", "h1", 45000],
+    ["net-listen", "h1", 81],
+    ["guest-listen", "::", 81, 1000],
+    ["net-unlisten", "h1", 81],
+    // The process is gone: its host socket closes (the net Worker's listens with it), the guest's are released.
+    ["net-close", "h1"],
+    ["guest-unlisten", 2],
+    ["guest-unlisten", 3],
+  ]);
+  await pod.dispose();
+});
+
+test("listen without a net Worker that listens: ENOTSUP; without an agent that does: only the net Worker", async () => {
+  const { pod } = await boot({ pool: 0 });
+  assert.equal((await pod.exec("node", js(["listen", "0.0.0.0", 3000]))).stdout, JSON.stringify({ error: -95 }) + "\n");
+  await pod.dispose();
+  const be = backend();
+  be.hostNet = { open: (id, port) => port.close(), close: () => {}, listen: async (id, port) => port, unlisten: () => {} };
+  await be.fs.mkdir("/workspace", { recursive: true });
+  const workers = hostWorkers();
+  const p2 = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "mock", createWorker: workers.create, preflight: ok, pool: 0 } });
+  assert.equal((await p2.exec("node", js(["listen", "0.0.0.0", 3000]))).stdout, JSON.stringify({ port: 3000, req: 1 }) + "\n");
+  await p2.dispose();
+});
+
 test("wasm Modules a process compiled go to the Workers booted later; a session's events port goes to its Worker", async () => {
   const be = backend();
   const open = be.hostSessions.open;

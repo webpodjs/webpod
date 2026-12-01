@@ -285,6 +285,38 @@ test("mount, reseed via the SDK", { skip }, () =>
     await assert.rejects(backend.mount("x", `${target}/y`, "no-such-fs"), (e) => e instanceof WebPodError);
   }));
 
+test("hostListen: the agent holds the port and forwards to the gateway (host-listen)", { skip }, async () => {
+  const net = await import("node:net");
+  // 127.0.0.2 stands for the guest's address, the gateway is 127.0.0.1 on the same port.
+  const { pod, backend, child } = await bootAgentPod(undefined, { WEBPOD_GATEWAY: "127.0.0.1" });
+  const gw = net.createServer();
+  await new Promise((r) => gw.listen(0, "127.0.0.1", r));
+  const port = gw.address().port;
+  try {
+    assert.ok(backend.hostListen, backend.agent);
+    const held = await backend.hostListen.listen("127.0.0.2", port, 0);
+    assert.equal(held.port, port);
+    assert.deepEqual(await backend.hostListen.listen("127.0.0.2", port, 0), { errno: 98 });
+    const got = new Promise((resolve) => gw.once("connection", (s) => s.once("data", (d) => (s.end("pong"), resolve(String(d))))));
+    const c = net.connect(port, "127.0.0.2");
+    c.end("ping");
+    const reply = await new Promise((resolve) => { let s = ""; c.on("data", (d) => (s += d)).on("end", () => resolve(s)); });
+    assert.equal(await got, "ping");
+    assert.equal(reply, "pong");
+    backend.hostListen.unlisten(held.req);
+    for (let i = 0; ; i++) {
+      const refused = await new Promise((resolve) => net.connect(port, "127.0.0.2").on("connect", function () { this.destroy(); resolve(false); }).on("error", () => resolve(true)));
+      if (refused) break;
+      assert.ok(i < 100, "still listening");
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  } finally {
+    gw.close();
+    await pod.dispose();
+    child.kill();
+  }
+});
+
 test("codec rejects malformed frames", () => {
   const d = new FrameDecoder();
   d.push(new Uint8Array([0, 0, 0, 0]));

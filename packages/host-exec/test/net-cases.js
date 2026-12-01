@@ -15,7 +15,66 @@ export const netCases = (origin) => [
   { name: "net-raw-tcp", args: ["-e", "require('net').connect(5432, 'db.test').on('connect', function () { this.write('x') }).on('error', (e) => console.log(e.code))"], stdout: "ECONNRESET\n" },
   { name: "net-https-registry", internet: true, args: ["-e", "require('https').get('https://registry.npmjs.org/is-number', { headers: { accept: 'application/vnd.npm.install-v1+json' } }, (r) => { let s = ''; r.on('data', (d) => (s += d)).on('end', () => console.log(r.statusCode, JSON.parse(s).name)) }).on('error', (e) => console.log('error', e.code, e.message))"], stdout: "200 is-number\n" },
   { name: "net-fetch-registry", internet: true, args: ["-e", "fetch('https://registry.npmjs.org/is-number/7.0.0').then((r) => r.json()).then((j) => console.log(j.name, j.version, j.dist.integrity.slice(0, 7)))"], stdout: "is-number 7.0.0 sha512-\n" },
+  // Servers: the page's connections (as pod.fetch and previews) reach a listening host process. `page`
+  // is what the page does meanwhile, each step retried until the server answers; `pageOut` what it got.
+  { name: "net-listen-http", args: ["-e", script(listenHttp)], stdout: "listening 3000\nclosed\n", page: [{ http: { port: 3000, target: "/a" } }, { http: { port: 3000, target: "/b?x" } }], pageOut: "200 hi GET /a|200 hi GET /b?x" },
+  { name: "net-listen-localhost", args: ["-e", script(listenLocalhost)], stdout: "127.0.0.1 3004\n", page: [{ http: { port: 3004, target: "/" } }], pageOut: "200 local" },
+  { name: "net-listen-websocket", args: ["-e", script(listenWebSocket)], stdout: "ws up\nws closed\n", page: [{ ws: { port: 3002, target: "/hmr", send: "ping" } }], pageOut: "open hello echo:ping" },
+  { name: "net-listen-reopen", args: ["-e", script(listenReopen)], stdout: "again\n", page: [{ http: { port: 3003, target: "/" } }], pageOut: "200 second" },
+  { name: "net-listen-eaddrinuse", args: ["-e", script(listenInUse)], stdout: "EADDRINUSE listen\n" },
+  { name: "net-listen-any-port", args: ["-e", script(listenAnyPort)], stdout: "true\n" },
 ];
+
+const script = (f) => "(" + f.toString() + ")()";
+
+function listenHttp() {
+  let n = 0;
+  const s = require("http").createServer((q, r) => { r.end("hi " + q.method + " " + q.url); if (++n === 2) s.close(); });
+  s.on("close", () => console.log("closed"));
+  s.listen(3000, () => console.log("listening", s.address().port));
+}
+
+function listenLocalhost() {
+  const s = require("http").createServer((q, r) => { r.end("local"); s.close(); });
+  s.listen(3004, "localhost", () => console.log(s.address().address, s.address().port));
+}
+
+// A WebSocket by hand (what vite's HMR server does with ws): handshake, a text frame, an echo, the close.
+function listenWebSocket() {
+  const s = require("http").createServer();
+  const frame = (t) => { const b = Buffer.from(t); return Buffer.concat([Buffer.from([0x81, b.length]), b]); };
+  s.on("upgrade", (q, sock) => {
+    const key = require("crypto").createHash("sha1").update(q.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+    sock.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + key + "\r\n\r\n");
+    sock.write(frame("hello"));
+    sock.on("data", (d) => {
+      if ((d[0] & 15) === 8) { sock.end(Buffer.from([0x88, 0])); s.close(() => console.log("ws closed")); return; }
+      const len = d[1] & 127, mask = d.subarray(2, 6);
+      sock.write(frame("echo:" + Buffer.from(d.subarray(6, 6 + len).map((x, i) => x ^ mask[i % 4]))));
+    });
+  });
+  s.listen(3002, () => console.log("ws up"));
+}
+
+// vite 8's probe: listen, close, listen again on the same port; the page reaches the second server.
+function listenReopen() {
+  const http = require("http");
+  const a = http.createServer().listen(3003, () => a.close(() => {
+    const b = http.createServer((q, r) => { r.end("second"); b.close(); }).listen(3003, () => console.log("again"));
+  }));
+}
+
+// Another process holds the port: EADDRINUSE, as vite sees it before it tries the next port.
+function listenInUse() {
+  const a = require("net").createServer().listen(3005, () => {
+    const c = require("child_process").spawn(process.execPath, ["-e", "require('net').createServer().listen(3005).on('error', (e) => { console.log(e.code, e.syscall) })"], { stdio: "inherit" });
+    c.on("exit", () => a.close());
+  });
+}
+
+function listenAnyPort() {
+  const s = require("net").createServer().listen(0, () => { const p = s.address().port; console.log(p >= 32768 && p < 61000); s.close(); });
+}
 
 // The body of /big: 5e6 bytes of (i * 31) & 255.
 export function bigSum() {

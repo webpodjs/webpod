@@ -6,9 +6,10 @@
 //
 // host -> worker: attach { memory, toEngine, fromEngine, mac, network?, caKey?, logLevel? }, inbound { port },
 //                 ca, relay-token { id, token | error }, peer { id, hostname, index, port }, peer-gone { id },
-//                 host-socket { id, port }, host-socket-close { id }, stats, stop
+//                 host-socket { id, port }, host-socket-close { id }, host-listen { req, id, port },
+//                 host-unlisten { id, port }, stats, stop
 // worker -> host: ready, ca { pem }, relay-token-request { id }, peer-added { id }, stats { stats },
-//                 stopped, log, error
+//                 host-listen { req, port | error }, stopped, log, error
 import init, { NetPod, set_logger } from "./pkg/webpod_net_wasm.js";
 import { RingConsumer, RingProducer, settleWaits, waitReadable } from "./abi/index.js";
 
@@ -33,6 +34,30 @@ const hostSockets = new Map();
 const pendingHostSockets = [];
 /** stack connection id -> [host socket id, local id] */
 const hostConns = new Map();
+/** Ports host processes listen on: port -> { owner: host socket id, count } (a process may listen on several addresses). */
+const hostListeners = new Map();
+/** Local ids of accepted connections are this Worker's: negative, apart from the ids processes pick. */
+let nextAccepted = 0;
+
+/** A process listens on port (0: any free one): the port, or throws "EADDRINUSE". */
+function hostListen(id, port) {
+  const l = port ? hostListeners.get(port) : undefined;
+  if (l) {
+    if (l.owner !== id) throw new Error("EADDRINUSE");
+    l.count++;
+    return port;
+  }
+  const p = pod.host_listen(port);
+  hostListeners.set(p, { owner: id, count: 1 });
+  return p;
+}
+
+function hostUnlisten(id, port) {
+  const l = hostListeners.get(port);
+  if (!l || l.owner !== id || --l.count > 0) return;
+  hostListeners.delete(port);
+  pod?.host_unlisten(port);
+}
 
 function openHostSocket({ id, port }) {
   closeHostSocket(id);
@@ -89,6 +114,11 @@ function closeHostSocket(id) {
   const hs = hostSockets.get(id);
   if (!hs) return;
   hostSockets.delete(id);
+  for (const [p, l] of hostListeners) {
+    if (l.owner !== id) continue;
+    hostListeners.delete(p);
+    pod?.host_unlisten(p);
+  }
   for (const c of hs.conns.values()) {
     pod?.host_abort(c);
     hostConns.delete(c);
@@ -100,6 +130,19 @@ function closeHostSocket(id) {
 /** The stack's host connection events, to their processes. */
 function deliverHostEvents() {
   for (const [c, kind, payload] of pod.take_host_events()) {
+    if (kind === "accept") {
+      const owner = hostListeners.get(payload)?.owner;
+      const hs = owner === undefined ? undefined : hostSockets.get(owner);
+      if (!hs) {
+        pod.host_abort(c);
+        continue;
+      }
+      const local = --nextAccepted;
+      hs.conns.set(local, c);
+      hostConns.set(c, [owner, local]);
+      hs.port.postMessage({ type: "accept", id: local, port: payload });
+      continue;
+    }
     const owner = hostConns.get(c);
     if (!owner) continue;
     const hs = hostSockets.get(owner[0]);
@@ -203,7 +246,7 @@ async function pump(memory, fromEngine, toEngine) {
       for (const f of batch) pod.push(f);
       const now = performance.now();
       const active = pod.poll(now);
-      if (hostConns.size) deliverHostEvents();
+      if (hostConns.size || hostListeners.size) deliverHostEvents();
       const out = pod.take();
       for (const f of out) if (!tx.tryPush(f)) await tx.pushAsync(f);
       for (const [id, f] of pod.take_forwarded()) peers.get(id)?.postMessage(f, [f.buffer]);
@@ -271,6 +314,21 @@ self.onmessage = async ({ data: m }) => {
       case "host-socket":
         if (pod) openHostSocket(m);
         else pendingHostSockets.push(m);
+        break;
+      case "host-listen": {
+        let reply;
+        try {
+          if (!pod || !hostSockets.has(m.id)) throw new Error("no such host socket");
+          reply = { port: hostListen(m.id, m.port) };
+        } catch (e) {
+          reply = { error: String(e?.message ?? e) };
+        }
+        post({ type: "host-listen", req: m.req, ...reply });
+        wake?.();
+        break;
+      }
+      case "host-unlisten":
+        if (pod) hostUnlisten(m.id, m.port);
         break;
       case "host-socket-close": {
         const i = pendingHostSockets.findIndex((h) => h.id === m.id);

@@ -141,6 +141,9 @@ export type NetWorkerAttachment = NetAttachment &
     /** A host process's sockets (hostExec): `port` speaks the host socket protocol until closed. */
     openHostSocket(id: string, port: MessagePort): void;
     closeHostSocket(id: string): void;
+    /** Host socket `id` listens on `port` (0: any free one): the port, or rejects (EADDRINUSE). */
+    hostListen(id: string, port: number): Promise<number>;
+    hostUnlisten(id: string, port: number): void;
   };
 
 export interface NetWorkerOptions extends DeviceWorkerOptions {
@@ -193,6 +196,7 @@ export function netWorker(url: string, options: NetWorkerOptions = {}): NetWorke
   let network = options.network ?? {};
   let caKey = options.caKey ?? null;
   let worker: DeviceWorker;
+  let nextListen = 0;
   const onMessage = (m: { type: string; [k: string]: unknown }) => {
     options.onMessage?.(m);
     if (m.type !== "relay-token-request") return;
@@ -299,6 +303,15 @@ export function netWorker(url: string, options: NetWorkerOptions = {}): NetWorke
     },
     closeHostSocket(id) {
       worker.post({ type: "host-socket-close", id });
+    },
+    async hostListen(id, port) {
+      const req = ++nextListen;
+      const m = await worker.request({ type: "host-listen", req, id, port }, (r) => r.type === "host-listen" && r.req === req);
+      if (typeof m.error === "string") throw new Error(m.error);
+      return Number(m.port);
+    },
+    hostUnlisten(id, port) {
+      worker.post({ type: "host-unlisten", id, port });
     },
     detach() {
       stopped = true;
