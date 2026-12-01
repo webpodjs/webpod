@@ -955,6 +955,9 @@ export class HostExecController implements HostExecSide {
       clearTimeout(timer);
       ch.port1.close();
       writeSync(parent.ctl, { pid: m.pid, status: signal ? null : code, signal, ...(error !== undefined ? { error } : {}), segs: [] }, segs);
+      // A node child that exited goes with its Worker and its process slot: no parent reaps it as one does an async
+      // child.
+      if (m.runner !== "guest") this.#table.get(m.pid)?.kill("SIGKILL");
     };
     const kill = (signal: string) => {
       if (m.runner === "guest") return ch.port1.postMessage({ type: "kill", signal });

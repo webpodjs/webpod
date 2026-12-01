@@ -481,6 +481,28 @@ test("spawnSync: input, pipes and inherit, maxBuffer, timeout, guest children", 
   await pod.dispose();
 });
 
+test("spawnSync: a node child's Worker and process slot go when it exits", async () => {
+  const { pod, workers } = await boot({ maxProcesses: 2, pool: 0 });
+  try {
+    // With maxProcesses 2, the parent and one child at a time: the async child only starts if the spawnSync ones'
+    // slots came back.
+    const r = await Promise.race([
+      pod.exec("node", js(
+        ["spawnSync", { runner: "node", argv: ["node", ...js(["out", 1, "a"])] }],
+        ["spawnSync", { runner: "node", argv: ["node", ...js(["out", 1, "b"])] }],
+        ["spawn", { runner: "node", argv: ["node", ...js(["out", 1, "c"])] }],
+      )),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("the async child never started: a spawnSync child kept its slot")), 5000)),
+    ]);
+    assert.equal(r.code, 0);
+    assert.match(r.stdout, /c/);
+    // Parent, two spawnSync children and the async one: all terminated once they exited.
+    await until(() => workers.made.length >= 4 && workers.made.every((w) => w.terminated));
+  } finally {
+    await pod.dispose();
+  }
+});
+
 test("runtime fallback: rerun in the guest with stdin replayed, or exit 70", async () => {
   const { pod, be } = await boot();
   const events = [];
