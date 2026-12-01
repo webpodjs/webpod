@@ -23,7 +23,7 @@ async fn missing_chunks<S: BlobStore>(manifest: &Manifest, store: &mut S) -> Res
 }
 
 /// Runs `futs` concurrently (single-threaded: concurrent fetches in the browser).
-async fn join_all<F: Future>(futs: Vec<F>) -> Vec<F::Output> {
+pub(crate) async fn join_all<F: Future>(futs: Vec<F>) -> Vec<F::Output> {
     let mut futs: Vec<Pin<Box<F>>> = futs.into_iter().map(Box::pin).collect();
     let mut out: Vec<Option<F::Output>> = futs.iter().map(|_| None).collect();
     std::future::poll_fn(|cx| {

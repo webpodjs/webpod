@@ -1,6 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::Result;
+use crate::image::ZERO_HASH;
 
 /// A key -> bytes store (an OPFS directory tree in the browser). Keys are `/`-separated paths
 /// of `[A-Za-z0-9._-]` components.
@@ -12,6 +13,140 @@ pub trait BlobStore {
     async fn delete(&mut self, key: &str) -> Result<()>;
     /// Keys directly under `prefix` (`"chunks"` -> `["chunks/ab..", ...]`).
     async fn list(&mut self, prefix: &str) -> Result<Vec<String>>;
+    /// [`BlobStore::get`] of several keys, in order; a store that can read them at once does.
+    async fn get_many(&mut self, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
+        let mut out = Vec::with_capacity(keys.len());
+        for k in keys {
+            out.push(self.get(k).await?);
+        }
+        Ok(out)
+    }
+    /// Removes a blob found corrupt, wherever this store keeps it ([`WithSharedChunks`]: the
+    /// shared copy too), so that an import fetches it again.
+    async fn discard(&mut self, key: &str) -> Result<()> {
+        self.delete(key).await
+    }
+}
+
+/// A pod's snapshot store over an origin-wide chunk store: `chunks/<hash>` is written to
+/// `shared` and read from it, or from `pod` where pods kept their chunks before; every other key
+/// (the index, the manifests, exports) is the pod's. So the pods of an origin store each chunk
+/// once and a second pod's import of a boot snapshot downloads none. `delete` and `list` of
+/// chunks see only the pod's own old ones (its [`super::Snapshots::gc`]); the shared ones are
+/// collected by [`sweep_shared`] over every pod's snapshots.
+pub struct WithSharedChunks<P, S> {
+    pub pod: P,
+    pub shared: S,
+}
+
+fn is_chunk(key: &str) -> bool {
+    key.starts_with("chunks/")
+}
+
+impl<P: BlobStore, S: BlobStore> BlobStore for WithSharedChunks<P, S> {
+    async fn get(&mut self, key: &str) -> Result<Option<Vec<u8>>> {
+        if is_chunk(key)
+            && let Some(v) = self.shared.get(key).await?
+        {
+            return Ok(Some(v));
+        }
+        self.pod.get(key).await
+    }
+    async fn get_many(&mut self, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
+        let chunks: Vec<String> = keys.iter().filter(|k| is_chunk(k)).cloned().collect();
+        let mut shared = self.shared.get_many(&chunks).await?.into_iter();
+        let mut out = Vec::with_capacity(keys.len());
+        for k in keys {
+            let v = if is_chunk(k) {
+                shared.next().flatten()
+            } else {
+                None
+            };
+            out.push(match v {
+                Some(v) => Some(v),
+                None => self.pod.get(k).await?,
+            });
+        }
+        Ok(out)
+    }
+    async fn put(&mut self, key: &str, data: &[u8]) -> Result<()> {
+        if is_chunk(key) {
+            self.shared.put(key, data).await
+        } else {
+            self.pod.put(key, data).await
+        }
+    }
+    async fn contains(&mut self, key: &str) -> Result<bool> {
+        Ok(is_chunk(key) && self.shared.contains(key).await? || self.pod.contains(key).await?)
+    }
+    async fn delete(&mut self, key: &str) -> Result<()> {
+        self.pod.delete(key).await
+    }
+    async fn list(&mut self, prefix: &str) -> Result<Vec<String>> {
+        self.pod.list(prefix).await
+    }
+    async fn discard(&mut self, key: &str) -> Result<()> {
+        if is_chunk(key) {
+            self.shared.delete(key).await?;
+        }
+        self.pod.delete(key).await
+    }
+}
+
+impl<P: BlobStore, S: BlobStore> WithSharedChunks<P, S> {
+    /// Moves the chunks the pod keeps in its own store (pods before the shared store did) to the
+    /// shared one; returns how many. Run it after a snapshot is saved (its gc freed the unreferenced
+    /// ones), not on every open: pods with many old chunks would make the boot wait.
+    pub async fn migrate(&mut self) -> Result<usize> {
+        let mut n = 0;
+        for k in self.pod.list("chunks").await? {
+            if !self.shared.contains(&k).await?
+                && let Some(v) = self.pod.get(&k).await?
+            {
+                self.shared.put(&k, &v).await?;
+            }
+            self.pod.delete(&k).await?;
+            n += 1;
+        }
+        Ok(n)
+    }
+}
+
+/// Adds the chunk keys the snapshots in `snaps` reference to `live`.
+pub async fn referenced_chunks<P: BlobStore>(
+    snaps: &mut super::Snapshots<P>,
+    live: &mut BTreeSet<String>,
+) -> Result<()> {
+    for s in snaps.list().await? {
+        for id in s.volumes.values() {
+            let m = snaps.manifest(id).await?;
+            for i in 0..m.chunk_count() {
+                if *m.hash(i) != ZERO_HASH {
+                    live.insert(chunk_key(m.hash(i)));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Deletes the chunks among `keys` (some of `shared.list("chunks")`) that are not in `live` (every pod's
+/// [`referenced_chunks`], taken while nothing adds snapshots); returns (kept, deleted).
+pub async fn sweep_shared<S: BlobStore>(
+    shared: &mut S,
+    live: &BTreeSet<String>,
+    keys: &[String],
+) -> Result<(usize, usize)> {
+    let (mut kept, mut deleted) = (0, 0);
+    for k in keys {
+        if live.contains(k) {
+            kept += 1;
+        } else {
+            shared.delete(k).await?;
+            deleted += 1;
+        }
+    }
+    Ok((kept, deleted))
 }
 
 /// In-memory blob store.
@@ -99,11 +234,39 @@ pub(crate) async fn get_chunk<S: BlobStore>(
     let Some(stored) = store.get(&chunk_key(h)).await? else {
         return Ok(None);
     };
-    let data = decode_chunk(&stored)?;
-    if data.len() != len || crate::image::hash_chunk(&data) != *h {
-        return Err(crate::Error::Io(format!("chunk {} is corrupt", hex(h))));
+    match decode_chunk(&stored) {
+        Ok(data) if data.len() == len && crate::image::hash_chunk(&data) == *h => Ok(Some(data)),
+        _ => {
+            // Gone, so that an import fetches it again (a boot snapshot's) and no other pod reads it.
+            store.discard(&chunk_key(h)).await?;
+            Err(crate::Error::Io(format!("chunk {} is corrupt", hex(h))))
+        }
     }
-    Ok(Some(data))
+}
+
+/// [`get_chunk`] of several chunks (hash, length), read at once where the store can.
+pub(crate) async fn get_chunks<S: BlobStore>(
+    store: &mut S,
+    wanted: &[([u8; 32], usize)],
+) -> Result<Vec<Option<Vec<u8>>>> {
+    let keys: Vec<String> = wanted.iter().map(|(h, _)| chunk_key(h)).collect();
+    let mut out = Vec::with_capacity(wanted.len());
+    for ((h, len), stored) in wanted.iter().zip(store.get_many(&keys).await?) {
+        let Some(stored) = stored else {
+            out.push(None);
+            continue;
+        };
+        match decode_chunk(&stored) {
+            Ok(data) if data.len() == *len && crate::image::hash_chunk(&data) == *h => {
+                out.push(Some(data))
+            }
+            _ => {
+                store.discard(&chunk_key(h)).await?;
+                return Err(crate::Error::Io(format!("chunk {} is corrupt", hex(h))));
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub(crate) fn hex(h: &[u8]) -> String {

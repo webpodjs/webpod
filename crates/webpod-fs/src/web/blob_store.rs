@@ -7,7 +7,7 @@ use web_sys::{FileSystemDirectoryHandle, FileSystemReadWriteOptions, FileSystemS
 use super::chunk_cache::{file, subdir};
 use super::js::{await_promise, get, js_err, storage, writable_create, write_whole};
 use crate::error::{Error, Result};
-use crate::snapshot::BlobStore;
+use crate::snapshot::{BlobStore, Snapshots, WithSharedChunks, referenced_chunks, sweep_shared};
 
 /// A [`BlobStore`] in an OPFS directory: key `a/b/c` is file `c` in subdirectory `a/b`.
 /// Writes use sync access handles (dedicated worker), or `createWritable` where WebKit would count
@@ -45,6 +45,11 @@ impl OpfsBlobStore {
 
     pub fn root(&self) -> &FileSystemDirectoryHandle {
         &self.root
+    }
+
+    /// A store in directory `root`.
+    pub fn in_dir(root: FileSystemDirectoryHandle) -> Self {
+        Self { root }
     }
 
     async fn dir(&self, parts: &[&str], create: bool) -> Result<Option<FileSystemDirectoryHandle>> {
@@ -168,19 +173,240 @@ impl BlobStore for OpfsBlobStore {
     }
 }
 
+/// OPFS directory of the snapshot chunks shared by the origin's pods.
+pub const SHARED_CHUNKS_DIR: &str = "webpod-snapshot-chunks";
+/// OPFS directory of the pods' snapshot stores (`<pod>/index`, `<pod>/manifests/`, ...).
+pub const SNAPSHOTS_DIR: &str = "webpod-snapshots";
+
+/// The origin's snapshot chunks in OPFS, `webpod-snapshot-chunks/<hh>/<hash>` (as the image chunk
+/// cache, `webpod-chunks`), under the keys `chunks/<hash>`. A chunk is written whole or not at
+/// all: through `createWritable` (a swap file, in place at `close`) where there is one, so another
+/// tab never reads half of it; an empty file (a write that did not finish) is no chunk.
+pub struct OpfsSharedChunks {
+    root: FileSystemDirectoryHandle,
+}
+
+impl OpfsSharedChunks {
+    pub async fn open() -> Result<Self> {
+        let top: FileSystemDirectoryHandle = await_promise(storage()?.get_directory())
+            .await?
+            .unchecked_into();
+        Ok(Self {
+            root: subdir(&top, SHARED_CHUNKS_DIR, true)
+                .await?
+                .expect("created"),
+        })
+    }
+
+    /// (shard, file name) of `chunks/<hash>`.
+    fn names(key: &str) -> Result<(&str, &str)> {
+        let hex = key
+            .strip_prefix("chunks/")
+            .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| Error::Io(format!("bad chunk key {key:?}")))?;
+        Ok((&hex[..2], hex))
+    }
+
+    async fn handle(
+        &self,
+        key: &str,
+        create: bool,
+    ) -> Result<Option<web_sys::FileSystemFileHandle>> {
+        let (shard, name) = Self::names(key)?;
+        let Some(d) = subdir(&self.root, shard, create).await? else {
+            return Ok(None);
+        };
+        file(&d, name, create).await
+    }
+}
+
+/// A file's bytes, `None` when it is empty.
+async fn read_nonempty(fh: &web_sys::FileSystemFileHandle) -> Result<Option<Vec<u8>>> {
+    let f = await_promise(fh.get_file()).await?;
+    if get(&f, "size")?.as_f64().unwrap_or(0.0) == 0.0 {
+        return Ok(None);
+    }
+    let ab: js_sys::Function = get(&f, "arrayBuffer")?.unchecked_into();
+    let p: Promise = ab.call0(&f).map_err(js_err)?.unchecked_into();
+    Ok(Some(Uint8Array::new(&await_promise(p).await?).to_vec()))
+}
+
+impl BlobStore for OpfsSharedChunks {
+    async fn get(&mut self, key: &str) -> Result<Option<Vec<u8>>> {
+        match self.handle(key, false).await? {
+            Some(fh) => read_nonempty(&fh).await,
+            None => Ok(None),
+        }
+    }
+
+    /// The reads at once: each is the browser's I/O (a boot snapshot's RAM is hundreds of chunks).
+    async fn get_many(&mut self, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
+        let this = &*self;
+        let reads = keys
+            .iter()
+            .map(|k| async move {
+                match this.handle(k, false).await? {
+                    Some(fh) => read_nonempty(&fh).await,
+                    None => Ok(None),
+                }
+            })
+            .collect();
+        crate::snapshot::join_all(reads).await.into_iter().collect()
+    }
+
+    async fn put(&mut self, key: &str, data: &[u8]) -> Result<()> {
+        let fh = self.handle(key, true).await?.expect("created");
+        let atomic = get(&fh, "createWritable").is_ok_and(|f| f.is_function());
+        let r = if atomic {
+            write_whole(&fh, data).await
+        } else {
+            let (shard, name) = Self::names(key)?;
+            let d = subdir(&self.root, shard, true).await?.expect("created");
+            write_file(&d, name, data).await
+        };
+        match r {
+            // Another tab wrote it meanwhile (the same bytes: the key is their hash).
+            Err(_) if self.contains(key).await? => Ok(()),
+            r => r,
+        }
+    }
+
+    async fn contains(&mut self, key: &str) -> Result<bool> {
+        let Some(fh) = self.handle(key, false).await? else {
+            return Ok(false);
+        };
+        let f = await_promise(fh.get_file()).await?;
+        Ok(get(&f, "size")?.as_f64().unwrap_or(0.0) > 0.0)
+    }
+
+    async fn delete(&mut self, key: &str) -> Result<()> {
+        let (shard, name) = Self::names(key)?;
+        let Some(d) = subdir(&self.root, shard, false).await? else {
+            return Ok(());
+        };
+        match await_promise(d.remove_entry(name)).await {
+            Ok(_) => Ok(()),
+            Err(Error::Io(m)) if m.starts_with("NotFoundError") => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `chunks`: every chunk (each shard's files).
+    async fn list(&mut self, prefix: &str) -> Result<Vec<String>> {
+        if prefix != "chunks" {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for shard in entry_names(&self.root).await? {
+            let Ok(Some(d)) = subdir(&self.root, &shard, false).await else {
+                continue; // not a directory
+            };
+            for name in entry_names(&d).await? {
+                if name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    out.push(format!("chunks/{name}"));
+                }
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+}
+
+/// The names of a directory's entries.
+async fn entry_names(d: &FileSystemDirectoryHandle) -> Result<Vec<String>> {
+    let keys: AsyncIterator = d.keys().unchecked_into();
+    let mut out = Vec::new();
+    loop {
+        let next: Promise = keys.next().map_err(js_err)?.unchecked_into();
+        let r = await_promise(next).await?;
+        if Reflect::get(&r, &"done".into())
+            .map_err(js_err)?
+            .is_truthy()
+        {
+            break;
+        }
+        if let Some(name) = Reflect::get(&r, &"value".into())
+            .map_err(js_err)?
+            .as_string()
+        {
+            out.push(name);
+        }
+    }
+    Ok(out)
+}
+
+/// What [`gc_shared_chunks`] did: pods read, chunks kept and deleted, whether its gate stopped it.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SharedGc {
+    pub pods: usize,
+    pub kept: usize,
+    pub deleted: usize,
+    pub stopped: bool,
+}
+
+/// Chunks swept between two calls of [`gc_shared_chunks`]'s gate.
+const SWEEP_BATCH: usize = 64;
+
+/// Deletes the shared snapshot chunks that no pod's snapshot references: reads every pod's
+/// index and manifests under `webpod-snapshots/`, then sweeps `webpod-snapshot-chunks/`. Only while
+/// nothing adds snapshots (the FS Worker holds the Web Lock `webpod:snapshot-chunks` exclusively):
+/// chunks are stored before the index that refers to them. Fails, deleting nothing, when a pod's
+/// snapshots cannot be read. `gate` is awaited before each pod and each few chunks, so that the
+/// sweep runs when the pod is quiet; it stops the sweep when it resolves to false.
+pub async fn gc_shared_chunks(mut gate: impl AsyncFnMut() -> bool) -> Result<SharedGc> {
+    let top: FileSystemDirectoryHandle = await_promise(storage()?.get_directory())
+        .await?
+        .unchecked_into();
+    let mut gc = SharedGc::default();
+    if subdir(&top, SHARED_CHUNKS_DIR, false).await?.is_none() {
+        return Ok(gc);
+    }
+    let mut live = std::collections::BTreeSet::new();
+    if let Some(all) = subdir(&top, SNAPSHOTS_DIR, false).await? {
+        for name in entry_names(&all).await? {
+            if !gate().await {
+                gc.stopped = true;
+                return Ok(gc);
+            }
+            let Ok(Some(dir)) = subdir(&all, &name, false).await else {
+                continue; // not a directory
+            };
+            referenced_chunks(&mut Snapshots::new(OpfsBlobStore::in_dir(dir)), &mut live).await?;
+            gc.pods += 1;
+        }
+    }
+    let mut shared = OpfsSharedChunks::open().await?;
+    let keys = shared.list("chunks").await?;
+    for batch in keys.chunks(SWEEP_BATCH) {
+        if !gate().await {
+            gc.stopped = true;
+            break;
+        }
+        let (kept, deleted) = sweep_shared(&mut shared, &live, batch).await?;
+        gc.kept += kept;
+        gc.deleted += deleted;
+    }
+    Ok(gc)
+}
+
+/// A pod's snapshot store in OPFS: its own directory, the origin's shared chunks.
+pub type OpfsPodSnapshots = WithSharedChunks<OpfsBlobStore, OpfsSharedChunks>;
+
 /// The pod snapshot store: OPFS, or IndexedDB where OPFS sync handles do not work.
 pub enum AnyBlobStore {
-    Opfs(OpfsBlobStore),
+    Opfs(OpfsPodSnapshots),
     Idb(super::IdbBlobStore),
 }
 
 impl AnyBlobStore {
-    /// `webpod-snapshots/<pod>` in OPFS, else IndexedDB database `webpod-snapshots-<pod>`.
+    /// `webpod-snapshots/<pod>` in OPFS, with the chunks in `webpod-snapshot-chunks`, else
+    /// IndexedDB database `webpod-snapshots-<pod>` (chunks and all).
     pub async fn open_snapshots(pod: &str) -> Result<Self> {
         if super::probe_opfs_sync().await {
-            Ok(Self::Opfs(
-                OpfsBlobStore::open(&format!("webpod-snapshots/{pod}")).await?,
-            ))
+            Ok(Self::Opfs(WithSharedChunks {
+                pod: OpfsBlobStore::open(&format!("{SNAPSHOTS_DIR}/{pod}")).await?,
+                shared: OpfsSharedChunks::open().await?,
+            }))
         } else {
             Ok(Self::Idb(
                 super::IdbBlobStore::open(&format!("webpod-snapshots-{pod}")).await?,
@@ -213,6 +439,12 @@ impl BlobStore for AnyBlobStore {
     }
     async fn list(&mut self, prefix: &str) -> Result<Vec<String>> {
         any!(self, s => s.list(prefix).await)
+    }
+    async fn discard(&mut self, key: &str) -> Result<()> {
+        any!(self, s => s.discard(key).await)
+    }
+    async fn get_many(&mut self, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
+        any!(self, s => s.get_many(keys).await)
     }
 }
 

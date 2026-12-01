@@ -601,6 +601,61 @@ async function run() {
     (await fs3.stat("/workspace/after.txt").then(() => false, (e) => e.code === "ENOENT")));
   fs3.close();
 
+  // Snapshot chunks are the origin's, shared by its pods (OPFS webpod-snapshot-chunks): a second pod
+  // importing s1 stores no chunk of its own; deleting one pod's snapshot keeps what the other's refers to; the
+  // sweep frees the chunks no snapshot refers to.
+  if (wsPersistent) {
+    const opfs = await navigator.storage.getDirectory();
+    const sharedChunks = async () => {
+      const out = [];
+      const d = await opfs.getDirectoryHandle("webpod-snapshot-chunks").catch(() => null);
+      for await (const [, sh] of d?.entries() ?? []) {
+        if (sh.kind !== "directory") continue;
+        for await (const [n, f] of sh.entries()) if (f.kind === "file" && (await f.getFile()).size > 0) out.push(n);
+      }
+      return out.sort();
+    };
+    const podChunks = async (pod) => {
+      const d = await opfs.getDirectoryHandle("webpod-snapshots").then((s) => s.getDirectoryHandle(pod)).then((p) => p.getDirectoryHandle("chunks")).catch(() => null);
+      let n = 0;
+      for await (const _ of d?.keys() ?? []) n++;
+      return n;
+    };
+    const shared = await sharedChunks();
+    check("snapshot chunks are the origin's, not the pod's", shared.length > 0 && (await podChunks("e2e")) === 0, { shared: shared.length, pod: await podChunks("e2e") });
+    const exp2 = await wk.request({ type: "export-snapshot", name: "s1" }, (m) => m.type === "exported" || m.type === "error");
+    const other = await boot(image, { podId: "e2e-other", sweepChunksMs: 1e9 });
+    const imp2 = await other.wk.request({ type: "import-snapshot", file: exp2.file, name: "s1" }, (m) => m.type === "imported" || m.type === "error");
+    const afterImport = await sharedChunks();
+    check("another pod's import stores no new chunk", imp2.type === "imported" && afterImport.join() === shared.join() && (await podChunks("e2e-other")) === 0,
+      imp2.type === "error" ? imp2 : { shared: afterImport.length, pod: await podChunks("e2e-other") });
+    const sweep = () => wk.request({ type: "sweep-snapshot-chunks" }, (m) => m.type === "snapshot-chunks-swept").then((m) => m.result);
+    await wk.request({ type: "delete-snapshot", name: "s1" }, (m) => m.type === "snapshot-deleted");
+    const s1 = await sweep();
+    check("a pod's snapshot deleted: the chunks another pod's refers to stay", s1?.deleted === 0 && s1.kept === shared.length && (await sharedChunks()).length === shared.length, s1);
+    // The other pod's delete sweeps in the background, but not while something else holds the lock (an import).
+    let release;
+    await new Promise((held) => navigator.locks.request("webpod:snapshot-chunks", { mode: "shared" }, () => new Promise((r) => ((release = r), held()))));
+    await other.wk.request({ type: "delete-snapshot", name: "s1" }, (m) => m.type === "snapshot-deleted");
+    await new Promise((r) => setTimeout(r, 300));
+    const whileHeld = (await sharedChunks()).length;
+    release();
+    check("the background sweep leaves the lock to an import", whileHeld === shared.length, { whileHeld, shared: shared.length });
+    await other.wk.request({ type: "stop" }, (m) => m.type === "stopped");
+    other.wk.w.terminate();
+    // The next pod's init sweeps them (init.sweepChunksMs), once its devices are quiet.
+    const third = await boot(image, { podId: "e2e-third", sweepChunksMs: 0 });
+    let left = shared.length;
+    for (let i = 0; i < 150 && left > 0; i++) {
+      await new Promise((r) => setTimeout(r, 100));
+      left = (await sharedChunks()).length;
+    }
+    const s2 = await sweep();
+    check("no snapshot refers to them: the sweep after init frees them", left === 0 && s2?.kept === 0 && s2.deleted === 0, { left, s2 });
+    await third.wk.request({ type: "stop" }, (m) => m.type === "stopped");
+    third.wk.w.terminate();
+  }
+
   // Memory snapshot (route (c)): guest RAM lives in the engine's SharedArrayBuffer. Use the real
   // RAM image of a booted guest when the server has one, else a synthetic one.
   const ramOffset = 1 << 20;

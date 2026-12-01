@@ -1488,6 +1488,11 @@ impl SnapshotStore {
             };
             let refs: Vec<(&str, &Manifest)> = named.iter().map(|(k, m)| (k.as_str(), m)).collect();
             let info = s.save(info, &refs).await.map_err(err_js)?;
+            // The pod's chunks from before the origin's shared store go there now, with its next snapshot
+            //.
+            if let AnyBlobStore::Opfs(o) = s.store() {
+                o.migrate().await.map_err(err_js)?;
+            }
             Ok(info_js(&info))
         })
     }
@@ -1520,6 +1525,43 @@ impl SnapshotStore {
         })
     }
 
+    /// Deletes the snapshot chunks shared by the origin's pods (OPFS `webpod-snapshot-chunks`) that
+    /// no pod's snapshot references any more; resolves to `{ pods, kept, deleted, stopped }`, or
+    /// `null` without OPFS (each pod's store keeps its chunks then). Call it holding the Web Lock
+    /// `webpod:snapshot-chunks` exclusively: whatever stores chunks and then the snapshot that
+    /// refers to them holds it shared. `gate`: called before each pod and each few chunks, its
+    /// promise awaited (the FS Worker waits for its devices to be quiet); resolving to false stops
+    /// the sweep (`stopped`).
+    #[wasm_bindgen(js_name = gcShared)]
+    pub fn gc_shared(gate: Option<Function>) -> Promise {
+        future_to_promise(async move {
+            if !super::probe_opfs_sync().await {
+                return Ok(JsValue::NULL);
+            }
+            let g = super::gc_shared_chunks(async || {
+                let Some(f) = &gate else { return true };
+                match f.call0(&JsValue::NULL) {
+                    Ok(v) => match v.dyn_into::<Promise>() {
+                        Ok(p) => JsFuture::from(p)
+                            .await
+                            .map(|r| r.as_bool() != Some(false))
+                            .unwrap_or(false),
+                        Err(v) => v.as_bool() != Some(false),
+                    },
+                    Err(_) => false,
+                }
+            })
+            .await
+            .map_err(err_js)?;
+            let o = Object::new();
+            let _ = Reflect::set(&o, &"pods".into(), &JsValue::from(g.pods as f64));
+            let _ = Reflect::set(&o, &"kept".into(), &JsValue::from(g.kept as f64));
+            let _ = Reflect::set(&o, &"deleted".into(), &JsValue::from(g.deleted as f64));
+            let _ = Reflect::set(&o, &"stopped".into(), &JsValue::from_bool(g.stopped));
+            Ok(o.into())
+        })
+    }
+
     /// Forgets the RAM chunks `importBoot` kept unstored (its pod did not resume from them: a
     /// later import downloads what the store lacks).
     #[wasm_bindgen(js_name = discardUnpersisted)]
@@ -1537,7 +1579,7 @@ impl SnapshotStore {
             drain(&unpersisted, s.store()).await.map_err(err_js)?;
             match s.store() {
                 AnyBlobStore::Opfs(o) => {
-                    let exports = super::chunk_cache::subdir(o.root(), "exports", true)
+                    let exports = super::chunk_cache::subdir(o.pod.root(), "exports", true)
                         .await
                         .map_err(err_js)?
                         .expect("created");
@@ -1874,7 +1916,9 @@ impl SnapshotStore {
                     })
                     .await
                     .map_err(err_js)?;
-                if ram {
+                // All of it in the store already (another pod of the origin imported it): read later,
+                // by prefetch-memory while the engine starts, not on the import's path.
+                if ram && !known.is_empty() {
                     let loaded = LoadedRam::assemble(&m, &known, s.store())
                         .await
                         .map_err(err_js)?;

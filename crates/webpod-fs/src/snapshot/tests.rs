@@ -167,3 +167,181 @@ impl<F: core::future::Future<Output = crate::Result<T>>, T> AwaitSync<T> for F {
         block_on(self).unwrap()
     }
 }
+
+/// The origin's shared chunk store, one per test, seen by several pods' stores.
+#[derive(Clone, Default)]
+struct SharedMem(std::rc::Rc<std::cell::RefCell<MemoryBlobStore>>);
+
+impl BlobStore for SharedMem {
+    async fn get(&mut self, key: &str) -> crate::Result<Option<Vec<u8>>> {
+        let mut s = self.0.borrow().clone();
+        s.get(key).await
+    }
+    async fn put(&mut self, key: &str, data: &[u8]) -> crate::Result<()> {
+        self.0.borrow_mut().blobs.insert(key.into(), data.to_vec());
+        Ok(())
+    }
+    async fn contains(&mut self, key: &str) -> crate::Result<bool> {
+        Ok(self.0.borrow().blobs.contains_key(key))
+    }
+    async fn delete(&mut self, key: &str) -> crate::Result<()> {
+        self.0.borrow_mut().blobs.remove(key);
+        Ok(())
+    }
+    async fn list(&mut self, prefix: &str) -> crate::Result<Vec<String>> {
+        let mut s = self.0.borrow().clone();
+        s.list(prefix).await
+    }
+}
+
+type Pod = Snapshots<WithSharedChunks<MemoryBlobStore, SharedMem>>;
+
+fn pod(shared: &SharedMem) -> Pod {
+    Snapshots::new(WithSharedChunks {
+        pod: MemoryBlobStore::default(),
+        shared: shared.clone(),
+    })
+}
+
+fn live(pods: &mut [&mut Pod]) -> std::collections::BTreeSet<String> {
+    let mut live = Default::default();
+    for p in pods {
+        block_on(referenced_chunks(p, &mut live)).unwrap();
+    }
+    live
+}
+
+fn sweep(shared: &SharedMem, live: &std::collections::BTreeSet<String>) -> (usize, usize) {
+    let keys = block_on(shared.clone().list("chunks")).unwrap();
+    block_on(sweep_shared(&mut shared.clone(), live, &keys)).unwrap()
+}
+
+#[test]
+fn pods_share_chunks_and_the_sweep_keeps_what_any_pod_references() {
+    let shared = SharedMem::default();
+    let (mut a, mut b) = (pod(&shared), pod(&shared));
+    let ma = block_on(snapshot_volume(&mut disk(), a.store(), CS, None)).unwrap();
+    block_on(a.save(info("a1"), &[("data", &ma)])).unwrap();
+    let n = shared.0.borrow().blobs.len();
+    assert_eq!(n, 2, "the disk's two distinct chunks, in the shared store");
+    assert!(
+        a.store()
+            .pod
+            .blobs
+            .keys()
+            .all(|k| !k.starts_with("chunks/")),
+        "none in the pod's own store"
+    );
+    // Another pod with the same contents stores nothing new.
+    let mb = block_on(snapshot_volume(&mut disk(), b.store(), CS, None)).unwrap();
+    block_on(b.save(info("b1"), &[("data", &mb)])).unwrap();
+    assert_eq!(shared.0.borrow().blobs.len(), n);
+    // a1 deleted: b1 still references every chunk.
+    assert!(block_on(a.delete("a1")).unwrap());
+    let l = live(&mut [&mut a, &mut b]);
+    assert_eq!(sweep(&shared, &l), (n, 0));
+    let id = block_on(b.get("b1")).unwrap().unwrap().volumes["data"].clone();
+    let s = block_on(b.manifest(&id)).unwrap();
+    let mut back = MemoryBlockDevice::new(4096, 256);
+    block_on(restore_volume(&s, b.store(), &mut back)).unwrap();
+    assert_eq!(back.as_bytes(), disk().inner().as_bytes());
+    // b1 deleted too: nothing references them.
+    assert!(block_on(b.delete("b1")).unwrap());
+    let l = live(&mut [&mut a, &mut b]);
+    assert_eq!(sweep(&shared, &l), (0, n));
+    assert!(shared.0.borrow().blobs.is_empty());
+}
+
+#[test]
+fn a_pod_reads_its_own_old_chunks_and_its_gc_leaves_the_shared_ones() {
+    let shared = SharedMem::default();
+    // A pod from before the shared store: its chunks in its own store.
+    let mut old = Snapshots::new(MemoryBlobStore::default());
+    let m = block_on(snapshot_volume(&mut disk(), old.store(), CS, None)).unwrap();
+    block_on(old.save(info("s1"), &[("data", &m)])).unwrap();
+    let mut p = Snapshots::new(WithSharedChunks {
+        pod: old.store().clone(),
+        shared: shared.clone(),
+    });
+    let mut back = MemoryBlockDevice::new(4096, 256);
+    block_on(restore_volume(&m, p.store(), &mut back)).unwrap();
+    assert_eq!(back.as_bytes(), disk().inner().as_bytes());
+    // Its next snapshot moves them to the shared store.
+    let m2 = block_on(snapshot_volume(&mut disk(), p.store(), CS, None)).unwrap();
+    block_on(p.save(info("s2"), &[("data", &m2)])).unwrap();
+    assert_eq!(block_on(p.store().migrate()).unwrap(), 2);
+    assert!(
+        p.store()
+            .pod
+            .blobs
+            .keys()
+            .all(|k| !k.starts_with("chunks/"))
+    );
+    assert_eq!(shared.0.borrow().blobs.len(), 2);
+    let mut back = MemoryBlockDevice::new(4096, 256);
+    block_on(restore_volume(&m, p.store(), &mut back)).unwrap();
+    assert_eq!(back.as_bytes(), disk().inner().as_bytes());
+    assert!(block_on(p.delete("s2")).unwrap());
+    // A chunk another pod stored in the shared store is not the pod gc's to delete.
+    block_on(shared.clone().put("chunks/00ff", b"x")).unwrap();
+    assert!(block_on(p.delete("s1")).unwrap());
+    assert!(
+        p.store()
+            .pod
+            .blobs
+            .keys()
+            .all(|k| !k.starts_with("chunks/")),
+        "its own old chunks freed"
+    );
+    assert!(shared.0.borrow().blobs.contains_key("chunks/00ff"));
+}
+
+#[test]
+fn a_corrupt_shared_chunk_is_discarded() {
+    let shared = SharedMem::default();
+    let mut a = pod(&shared);
+    let m = block_on(snapshot_volume(&mut disk(), a.store(), CS, None)).unwrap();
+    block_on(a.save(info("a1"), &[("data", &m)])).unwrap();
+    let key = shared.0.borrow().blobs.keys().next().unwrap().clone();
+    shared
+        .0
+        .borrow_mut()
+        .blobs
+        .insert(key.clone(), encode_chunk(b"not it"));
+    let mut back = MemoryBlockDevice::new(4096, 256);
+    assert!(block_on(restore_volume(&m, a.store(), &mut back)).is_err());
+    assert!(
+        !shared.0.borrow().blobs.contains_key(&key),
+        "gone: an import stores it again"
+    );
+}
+
+#[test]
+fn a_snapshot_on_a_deleted_base_rereads_the_chunks_it_lost() {
+    let mut snaps = Snapshots::new(MemoryBlobStore::default());
+    let mut dev = disk();
+    let m1 = block_on(snapshot_volume(&mut dev, snaps.store(), CS, None)).unwrap();
+    let _ = dev.take_dirty();
+    block_on(snaps.save(info("s1"), &[("data", &m1)])).unwrap();
+    // s1 deleted: its chunks are freed, but the device's base is still its manifest.
+    assert!(block_on(snaps.delete("s1")).unwrap());
+    assert!(
+        snaps
+            .store()
+            .blobs
+            .keys()
+            .all(|k| !k.starts_with("chunks/"))
+    );
+    let dirty = dev.take_dirty();
+    let m2 = block_on(snapshot_volume(
+        &mut dev,
+        snaps.store(),
+        CS,
+        Some((&m1, &dirty)),
+    ))
+    .unwrap();
+    block_on(snaps.save(info("s2"), &[("data", &m2)])).unwrap();
+    let mut back = MemoryBlockDevice::new(4096, 256);
+    block_on(restore_volume(&m2, snaps.store(), &mut back)).unwrap();
+    assert_eq!(back.as_bytes(), dev.inner().as_bytes());
+}

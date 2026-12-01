@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use super::store::{BlobStore, get_chunk};
+use super::store::{BlobStore, get_chunk, get_chunks};
 use super::{DirtyMap, snapshot_volume};
 use crate::device::{BlockDevice, Geometry};
 use crate::error::{Error, Result};
@@ -123,6 +123,9 @@ pub async fn restore_ram<W: RamSink, S: BlobStore>(
     Ok(written)
 }
 
+/// Chunks [`LoadedRam::load`] asks the store for at once.
+const LOAD_BATCH: usize = 16;
+
 /// A snapshot's RAM read ahead of the restore (decompressed, non-zero chunks only), so that
 /// filling the guest RAM is only copies (`prefetch-memory`: the host loads it while the engine
 /// starts, before it announces its RAM).
@@ -133,19 +136,23 @@ pub struct LoadedRam {
 }
 
 impl LoadedRam {
-    /// Reads every non-zero chunk of `m` from `store`.
+    /// Reads every non-zero chunk of `m` from `store`, [`LOAD_BATCH`] at a time (at once where the
+    /// store can: OPFS reads are the browser's I/O).
     pub async fn load<S: BlobStore>(m: &Manifest, store: &mut S) -> Result<Self> {
         let cs = u64::from(m.chunk_size());
-        let mut chunks = Vec::new();
-        for i in 0..m.chunk_count() {
-            let h = *m.hash(i);
-            if h == ZERO_HASH {
-                continue;
+        let wanted: Vec<usize> = (0..m.chunk_count())
+            .filter(|&i| *m.hash(i) != ZERO_HASH)
+            .collect();
+        let mut chunks = Vec::with_capacity(wanted.len());
+        for batch in wanted.chunks(LOAD_BATCH) {
+            let want: Vec<_> = batch
+                .iter()
+                .map(|&i| (*m.hash(i), m.chunk_len(i)))
+                .collect();
+            for (&i, data) in batch.iter().zip(get_chunks(store, &want).await?) {
+                let data = data.ok_or_else(|| Error::Io(format!("RAM chunk {i} missing")))?;
+                chunks.push((i as u64 * cs, Rc::from(data)));
             }
-            let data = get_chunk(store, &h, m.chunk_len(i))
-                .await?
-                .ok_or_else(|| Error::Io(format!("RAM chunk {i} missing")))?;
-            chunks.push((i as u64 * cs, Rc::from(data)));
         }
         Ok(Self {
             manifest: m.clone(),

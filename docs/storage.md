@@ -49,6 +49,8 @@ engine ring ──blk requests──► BlkServer::handle_batch ──► BlockD
 | `webpod-pods/<pod_id>/data/<i>` | data disk: chunk `i` (4 MiB), created when first written |
 | `webpod-pods/<pod_id>/data.img` | data disk of pods created before chunked disks (one sparse file; kept as is) |
 | `webpod-chunks/<hh>/<sha256>` | base image chunks, shared by all images and pods |
+| `webpod-snapshots/<pod_id>/` | the pod's snapshots: `index`, `manifests/<id>` (and `chunks/<sha256>` of pods from before) |
+| `webpod-snapshot-chunks/<hh>/<sha256>` | snapshot chunks (data disk, workspace, RAM, device state), shared by all pods |
 
 Browsers count an OPFS file at its full length against the quota, whatever was written into it,
 and mkfs.ext4 writes up to the end of the disk: a disk in one sparse file costs its whole size as
@@ -124,8 +126,9 @@ transport compression costs it once in the FS Worker, natively fast, before the 
 ### Snapshots
 
 `webpod_fs::snapshot`. A pod snapshot is a named set of volume manifests in the pod's
-snapshot store, OPFS `webpod-snapshots/<pod>/` (`index`, `manifests/<id>`, `chunks/<sha256>`), or
-IndexedDB database `webpod-snapshots-<pod>` (same keys) where OPFS does not work:
+snapshot store, OPFS `webpod-snapshots/<pod>/` (`index`, `manifests/<id>`) with the chunks in
+`webpod-snapshot-chunks/<hh>/<sha256>`, or IndexedDB database `webpod-snapshots-<pod>` (`index`,
+`manifests/<id>`, `chunks/<sha256>`) where OPFS does not work:
 
 - **data**: the data disk, cut into 256 KiB chunks (the WPIM manifest format of base images).
   The FS Worker wraps the disk in `Tracked`, so a snapshot rereads only the chunks written since
@@ -142,6 +145,25 @@ overlay's upper layer. Deleting a snapshot frees chunks no other snapshot uses. 
 tar (`webpod-snapshot` record, manifests, distinct chunks) and returns a `File` (OPFS) or an
 in-memory `Blob` (IndexedDB); import verifies
 every manifest id and chunk hash before indexing. Messages: `packages/fs-worker/README.md`.
+
+With OPFS, the pods of an origin store each chunk once: a second
+pod booting from the same boot snapshot downloads only `boot.json`, the manifests and the device
+state (node image, Chromium: 0.4 MB instead of 27.4 MB, its import 0.4 s instead of 1.2 s, its boot
+2.1 s instead of 2.5-2.8 s, 40 MB of storage instead of 81 MB; WebKit 0.6 s instead of 1.4 s and
+2.6 s instead of 3.0-3.2 s). A chunk is written whole or not at all where `createWritable` exists
+(an empty file reads as absent), and verified on every read: a corrupt one is deleted, so the
+next import downloads it again. The pod's own `chunks/` of earlier versions stay readable and move
+to the shared store with the pod's next snapshot.
+
+A pod's snapshot deletion frees nothing in the shared store at once: a sweep
+(`SnapshotStore.gcShared`) deletes the chunks no pod's snapshot references, reading every pod's
+`index` and manifests (it deletes nothing if one cannot be read). It holds the Web Lock
+`webpod:snapshot-chunks` exclusively; whatever stores chunks and then the snapshot that refers to
+them holds it shared, so the sweep never sees chunks whose snapshot is not written yet. The FS
+Worker sweeps after `delete-snapshot`, a minute after `init` (`init.sweepChunksMs`) if no other
+pod holds the lock, and on `sweep-snapshot-chunks`; in the background it waits for its devices to
+be quiet before each pod and each 64 chunks, and stops when the pod stops or anything waits for the
+lock (a snapshot or import goes first; a later sweep finishes).
 
 ### Boot prefetch
 

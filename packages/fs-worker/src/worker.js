@@ -421,6 +421,62 @@ async function onInit(m) {
   log("info", `init ${ms(t0, performance.now())} ms (wasm ready ${ms(started, wasmReady)} ms after start): volumes ${ms(t0, tVolumes)} (${volumes.openTimings ?? ""}), workspace ${ms(tVolumes, tWorkspace)}, snapshots ${ms(tWorkspace, performance.now())}; sync handles retried ${retries} (${waited} ms), workspace opens retried ${openRetried}`);
   post({ type: "volumes", devices, ephemeral: { data: dataEphemeral, workspace: wsEphemeral }, dataFresh });
   if (m.prefetch !== false) prefetch(typeof m.prefetch === "string" ? m.prefetch : `${m.imageUrl}.prefetch.json`);
+  // Chunks left by snapshots deleted in another tab, or by a page that went away mid-import: after the boot
+  // (init.sweepChunksMs, default 60 s, after init), when the devices are quiet.
+  sweepChunks(typeof m.sweepChunksMs === "number" ? m.sweepChunksMs : 60000);
+}
+
+/**
+ * Snapshot chunks are the origin's, shared by its pods (OPFS webpod-snapshot-chunks): what stores chunks
+ * and then the snapshot that refers to them holds the Web Lock webpod:snapshot-chunks shared; the sweep of the
+ * chunks no pod's snapshot refers to takes it exclusively, when nothing else holds it (the next one sweeps
+ * otherwise). Without Web Locks nothing is swept.
+ */
+const CHUNK_LOCK = "webpod:snapshot-chunks";
+function addingChunks(fn) {
+  const locks = self.navigator?.locks;
+  return locks ? locks.request(CHUNK_LOCK, { mode: "shared" }, fn) : fn();
+}
+/**
+ * The background sweep's gate: true once the devices are quiet (as quiet()), false as soon as the Worker stops or
+ * anything waits for the chunk lock (this pod's snapshot, another tab's import: they go first, a later sweep
+ * finishes the job).
+ */
+async function sweepGate() {
+  const t0 = performance.now();
+  for (;;) {
+    if (stopping) return false;
+    const q = await self.navigator.locks.query().catch(() => null);
+    if (q?.pending?.some((l) => l.name === CHUNK_LOCK)) return false;
+    const now = performance.now();
+    if (now - lastActive >= QUIET_MS || now - t0 >= QUIET_MAX_MS) return true;
+    await new Promise((r) => setTimeout(r, 200));
+  }
+}
+/**
+ * Sweeps now: `{ pods, kept, deleted, stopped }`, or null (no Web Locks, no OPFS; in the background, another tab
+ * adds chunks or sweeps). In the background it reads each pod's snapshots and deletes each few chunks once the
+ * devices are quiet (the pod's own work first; iOS's first access of each OPFS file costs 0.3-0.4 ms), and stops
+ * when the Worker does or something waits for the lock.
+ */
+function sweepNow(background = true) {
+  const locks = self.navigator?.locks;
+  if (!locks || !snapshots) return Promise.resolve(null);
+  return locks.request(CHUNK_LOCK, { mode: "exclusive", ...(background ? { ifAvailable: true } : {}) }, async (lock) => {
+    if (!lock || stopping) return null;
+    const t = performance.now();
+    const r = await SnapshotStore.gcShared(background ? sweepGate : () => !stopping);
+    if (r?.deleted || r?.stopped) log("info", `snapshot chunks: ${r.deleted} no pod's snapshot refers to deleted, ${r.kept} kept (${r.pods} pods, ${Math.round(performance.now() - t)} ms)${r.stopped ? "; stopped" : ""}`);
+    return r;
+  });
+}
+let sweepTimer = null;
+function sweepChunks(delayMs) {
+  clearTimeout(sweepTimer);
+  sweepTimer = setTimeout(() => {
+    sweepTimer = null;
+    sweepNow().catch((e) => log("warn", `snapshot chunks sweep: ${e?.message ?? e}`));
+  }, delayMs);
 }
 
 /**
@@ -686,6 +742,7 @@ function onAttach(m) {
 
 async function onStop() {
   stopping = true;
+  clearTimeout(sweepTimer);
   // The ring waits have no timeout: wake the pumps now, and settle every wait before the host
   // terminates this Worker.
   await settleWaits();
@@ -726,11 +783,11 @@ self.onmessage = async ({ data: m }) => {
       case "stats":
         return post({ type: "stats", root: await volumes?.rootStats(), workspace: workspace?.contentStats?.() });
       case "snapshot":
-        return post({ type: "snapshot", info: await takeSnapshot(m.name, m.meta) });
+        return post({ type: "snapshot", info: await addingChunks(() => takeSnapshot(m.name, m.meta)) });
       case "restore":
         return post({ type: "restored", info: await restoreSnapshot(m.name, m.force === true) });
       case "snapshot-memory":
-        return post({ type: "snapshot-memory", info: await takeMemorySnapshot(m) });
+        return post({ type: "snapshot-memory", info: await addingChunks(() => takeMemorySnapshot(m)) });
       case "memory-snapshot-check": {
         const mismatches = await memoryMismatches(m.name, m.meta ?? {});
         return post({ type: "memory-snapshot-check", name: m.name, ok: mismatches.length === 0, mismatches });
@@ -748,20 +805,25 @@ self.onmessage = async ({ data: m }) => {
       }
       case "fetch-boot-snapshot": {
         needSnapshots();
-        const r = await snapshots.importBoot(m.url.endsWith("/") ? m.url : `${m.url}/`, m.name);
+        const r = await addingChunks(() => snapshots.importBoot(m.url.endsWith("/") ? m.url : `${m.url}/`, m.name));
         return post({ type: "boot-snapshot", ...r });
       }
       case "snapshots":
         return post({ type: "snapshots", list: snapshots ? await snapshots.list() : [] });
-      case "delete-snapshot":
+      case "delete-snapshot": {
         needSnapshots();
-        return post({ type: "snapshot-deleted", name: m.name, deleted: await snapshots.delete(m.name) });
+        const deleted = await snapshots.delete(m.name);
+        if (deleted) sweepChunks(0);
+        return post({ type: "snapshot-deleted", name: m.name, deleted });
+      }
+      case "sweep-snapshot-chunks":
+        return post({ type: "snapshot-chunks-swept", result: await sweepNow(false) });
       case "export-snapshot":
         needSnapshots();
         return post({ type: "exported", name: m.name, file: await snapshots.exportFile(m.name) });
       case "import-snapshot":
         needSnapshots();
-        return post({ type: "imported", info: await snapshots.importBlob(m.file, m.name ?? undefined) });
+        return post({ type: "imported", info: await addingChunks(() => snapshots.importBlob(m.file, m.name ?? undefined)) });
       case "trace":
         return post({ type: "trace", ...(await volumes?.rootTrace()) });
       case "flush":

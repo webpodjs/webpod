@@ -21,6 +21,17 @@ every commit.
 
 ### Changed
 
+- **Pods of an origin share their snapshot chunks**: with OPFS, the chunks of
+  snapshots (data disk, workspace, RAM, device state) go to one store per origin,
+  `webpod-snapshot-chunks`, instead of each pod's `webpod-snapshots/<pod>/chunks`. Another pod of
+  an image resumes from its boot snapshot without downloading it again: node image in Chromium,
+  0.4 MB fetched instead of 27.4 MB, the import 0.4 s instead of 1.2 s, the boot 2.1 s instead of
+  2.5-2.8 s, 40 MB more storage instead of 81 MB (WebKit: import 0.6 s instead of 1.4 s, boot
+  2.6 s instead of 3.0-3.2 s). A sweep under the Web Lock `webpod:snapshot-chunks` deletes the
+  chunks no pod's snapshot refers to: after `delete-snapshot`, a minute after the FS Worker starts
+  when the pod is quiet, and on `sweep-snapshot-chunks`. Existing pods' chunks stay readable and
+  move with their next snapshot.
+
 - **WebKit counts new files at their size**: WebKit counts every OPFS file written
   through a sync access handle as at least 1 MiB of quota for as long as the page lives. Where
   it has `createWritable` (Safari 27, iOS 26; not iOS 18), the FS Worker now writes new files with
@@ -43,6 +54,13 @@ every commit.
   imports; `'wasm-unsafe-eval'` is enough. The new `engine-worker.js` needs that key: an engine
   dist built before is refused with an error naming the fix, `engines/qemu-wasm/guest-load-module.sh
   <dist>` (`build.sh` runs it; no engine rebuild).
+
+### Fixed
+
+- **A snapshot taken after its base was deleted**: the data disk's next snapshot
+  after a restore reused the chunks of the restored snapshot that were not written since; when that
+  snapshot had been deleted (its chunks freed), restoring the new one failed. Those chunks are
+  read again now.
 
 ## v0.1.4 (2026-12-01)
 

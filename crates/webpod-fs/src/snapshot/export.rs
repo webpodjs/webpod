@@ -93,7 +93,10 @@ pub async fn import_snapshot<S: BlobStore, R: Read>(
             if hex(&hash_chunk(&decode_chunk(&data)?)) != h {
                 return Err(Error::Io(format!("chunk {h} is corrupt")));
             }
-            snaps.store().put(&path, &data).await?;
+            // Another snapshot (another pod's, the chunks being the origin's) may have it already.
+            if !snaps.store().contains(&path).await? {
+                snaps.store().put(&path, &data).await?;
+            }
         } else {
             return Err(Error::Io(format!("unexpected entry {path:?}")));
         }
