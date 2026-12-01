@@ -1023,13 +1023,25 @@ impl<C: ContentStore, L: LogFile> Workspace<C, L> {
     /// Moves an inline file's contents to the content store. The node is logged as
     /// non-inline at the next sync; a crash before that keeps the inline version and the
     /// object is collected on open.
+    /// One that cannot be moved (a full store) stays inline, its contents as they were.
     async fn spill(&mut self, ino: Ino) -> R<()> {
         let data = self.node_mut(ino)?.inline.take().unwrap_or_default();
-        self.inline_bytes -= data.len() as u64;
-        self.content.create(ino).await?;
-        if !data.is_empty() {
-            self.content.write(ino, 0, &data).await?;
+        let moved = match self.content.create(ino).await {
+            Ok(()) if data.is_empty() => Ok(()),
+            Ok(()) => match self.content.write(ino, 0, &data).await {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    let _ = self.content.remove(ino).await;
+                    Err(e)
+                }
+            },
+            Err(e) => Err(e),
+        };
+        if let Err(e) = moved {
+            self.node_mut(ino)?.inline = Some(data);
+            return Err(e.into());
         }
+        self.inline_bytes -= data.len() as u64;
         self.dirty.insert(ino);
         Ok(())
     }
