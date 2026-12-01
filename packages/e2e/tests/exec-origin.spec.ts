@@ -157,7 +157,6 @@ const probes = {
 test('execution origin: host processes run there, apart from the app', async ({ page, browserName }) => {
   test.skip(!process.env.WEBPOD_E2E_POD, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
   test.skip(!hostBuilt, 'packages/host-exec/dist is not built (npm run build -w @webpodjs/host-exec)');
-  test.skip(browserName === 'firefox', 'host processes: Chromium and WebKit first (e4-integration.md §6)');
   test.setTimeout(600_000);
   const run = async (exec: boolean) => {
     await page.goto(`/pod-live/index.html?host=1${exec ? '&exec=1' : ''}&pod=e2e-host-${exec ? 'exec' : 'page'}-${Date.now()}`);
