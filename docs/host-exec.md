@@ -1,8 +1,8 @@
 # Host processes (experimental)
 
 `node`, `npm` and `npx` can run in the browser's own JavaScript engine instead of in the pod's
-emulated Linux: a 154-package `npm install` takes about 7 s instead of 2 to 5 minutes, and
-`vite dev` answers in 2 s and updates in 50 ms (numbers below). The pod stays the same: host
+emulated Linux: a 154-package `npm install` takes 4 to 8 s (Firefox: 20 s) instead of 2 to 10
+minutes, and `vite dev` answers in 2 s and updates in 50 to 100 ms (numbers below). The pod stays the same: host
 processes use its files, its network and its ports, and every other program (a shell, `git`, a
 compiler) still runs in the guest. It is off by default; without `hostExec` nothing changes.
 
@@ -275,8 +275,6 @@ Being worked on; the task that closes one updates this list when it is merged:
   loaders such as tsx's).
 - Unix sockets between host processes.
 - `require()` of ES modules.
-- Firefox: host-exec's own tests pass there; the e2e tests and the numbers below are
-  Chromium's and WebKit's (Safari, iOS) so far.
 
 ## Performance
 
@@ -289,6 +287,7 @@ row is one machine on one day: compare within a row.
 | Chromium 159, Linux, 4 vCPUs | 290 s (272–308) | 6.9 s (6.7–8.4) | | 2.9 s (2.7–3.0) |
 | Chromium 159, Linux, 4 vCPUs | | 6.1 s | 6.4 s | |
 | WebKit 27.2 (Playwright), Linux | | 8.1 s (7.8–8.5) | | |
+| Firefox 159, Linux | 608, 612 s | 20.2, 20.1 s | 17.5, 16.7 s | |
 | Safari 27.2, Mac | 123.5 s | 7.8, 4.0 s | 6.3, 3.9 s | |
 | iOS 26.0 Simulator | 171.3 s | 7.0, 6.7 s | 6.3, 6.9 s | |
 | iOS 18.6 Simulator | 172.3 s | 7.1, 6.7 s | 6.5, 6.6 s | |
@@ -306,5 +305,10 @@ Chromium; HMR is the median of 3 edits per run):
 | spawn → the port answers | 47.2 s | 1.97 s | 2.29 s | 2.04 s |
 | preview → first React render | 54.0 s | 1.55 s | 1.65 s | 1.66 s |
 | HMR: write `App.jsx` → re-render | 1.19 s | 44 ms | 50 ms | 71 ms |
+
+Firefox 159: spawn → first render 4.95, 5.66 s on the host
+(guest: 174, 186 s), HMR 95, 106 ms (guest: 2.79, 2.87 s). There host processes' JavaScript runs
+about half as fast as in Chromium (SpiderMonkey on Node's lib and webpod's bindings; the registry
+requests and the 9P round trips are not slower), hence its `npm install`.
 
  has the conditions and the raw results.
