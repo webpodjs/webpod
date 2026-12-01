@@ -16,7 +16,10 @@ mod storage;
 mod volume;
 mod workspace;
 
-pub use blob_store::{AnyBlobStore, BlobReader, OpfsBlobStore, OpfsWriter};
+pub use blob_store::{
+    AnyBlobStore, BlobReader, OpfsBlobStore, OpfsPodSnapshots, OpfsSharedChunks, OpfsWriter,
+    SHARED_CHUNKS_DIR, SNAPSHOTS_DIR, SharedGc, gc_shared_chunks,
+};
 pub use chunk_cache::OpfsChunkCache;
 pub use fetch::{HttpRangeFetcher, ImageFetcher, fetch_bytes};
 pub use idb::IdbBlockDevice;

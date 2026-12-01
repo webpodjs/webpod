@@ -33,6 +33,7 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
   prefetch?: false | url, // default <imageUrl>.prefetch.json, fetched in the background if present
   packedUrl?: false | url, // default <imageUrl>.wpz: the packed image, read instead of the blob if present
   restore?: name, force?, // restore a snapshot before serving (refused if taken on another image)
+  sweepChunksMs?: 60000, // then the origin's snapshot chunks no pod refers to are swept, when quiet
   shares?: ["webpod-home", "webpod-tmp" | { id: "webpod-tmp", maxBytes }] } // host shares, below
 { type: "attach", serial: "webpod-root"|"webpod-data" | id: "webpod-ws"|<share>, memory, toEngine, fromEngine }
 { type: "attach", id: "webpod-ws"|<share>, client, memory, fromEngine, toEngine, gen?, eventSeq?, events?,
@@ -49,7 +50,10 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
 { type: "snapshot", name, meta? } // -> { type: "snapshot", info }: data disk + workspace
 { type: "restore", name, force? } // -> { type: "restored", info }: only before attach
 { type: "snapshots" } // -> { type: "snapshots", list: info[] }
-{ type: "delete-snapshot", name } // -> { type: "snapshot-deleted", name, deleted }
+{ type: "delete-snapshot", name } // -> { type: "snapshot-deleted", name, deleted }; then a sweep
+{ type: "sweep-snapshot-chunks" } // -> { type: "snapshot-chunks-swept", result: { pods, kept, deleted,
+                                         // stopped } | null }: deletes the shared chunks no pod's
+                                         // snapshot refers to now (null without OPFS or Web Locks)
 { type: "export-snapshot", name } // -> { type: "exported", name, file: Blob } (one tar; a File with OPFS)
 { type: "import-snapshot", file, name? } // -> { type: "imported", info }
 { type: "snapshot-memory", name, memory, ramOffset, ramSize, deviceState, meta }
@@ -70,7 +74,8 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
 { type: "fetch-boot-snapshot", url, name } // -> { type: "boot-snapshot", info, fetchedBytes }: imports a
                                          // published boot snapshot (`webpod-build snapshot` output at url)
                                          // as snapshot name; downloads only the chunks the store lacks
-                                         // (its RAM stays in memory for prefetch-memory and is stored
+                                         // (its RAM, downloaded or read back from the store, stays in
+                                         // memory for prefetch-memory; what was downloaded is stored
                                          // 3 s after restore-memory, or on stop)
 // info = { name, created (ms), volumes: { data, workspace?, p9?, ram?, devstate? } (manifest ids),
 // meta: { image, kind?, engine, machine, cpus, ram, devices, kernel, cmdline,... } }
@@ -92,6 +97,12 @@ writes to the engine memory given in `attach` (`docs/design/blk-indirect.md`).
 The workspace is synced every second and on `stop`; change events are pushed to every page port
 every 30 ms (`origin: "page"` events are what the SDK replays in the guest with `FsNotify`; the
 guest's replay events and `*.~wp` names are left out; `dir: true` marks a directory).
+
+With OPFS, snapshot chunks are the origin's, shared by its pods (`webpod-snapshot-chunks`,
+`docs/storage.md` "Snapshots"): a boot snapshot another pod imported downloads only its manifests
+and device state. `snapshot`, `snapshot-memory`, `fetch-boot-snapshot` and `import-snapshot` hold
+the Web Lock `webpod:snapshot-chunks` shared, the sweep of the chunks no pod refers to holds it
+exclusively.
 
 ### Host shares
 

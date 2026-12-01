@@ -35,8 +35,34 @@ writeFileSync(join(fixture, "root.img.prefetch.json"), JSON.stringify({ manifest
 // Optional: a real guest RAM image (e.g. from bench/snapshot/native_route_c.py) for memory
 // snapshot timings.
 if (process.env.RAM_IMAGE) writeFileSync(join(fixture, "ram.img"), readFileSync(process.env.RAM_IMAGE));
-// Optional: a published boot snapshot directory (webpod-build snapshot <image>/boot).
+// A published boot snapshot directory (webpod-build snapshot <image>/boot), or else a small one made
+// here the same way: 16 MiB of RAM, an 8 MiB data disk (an ext4 superblock's magic), their manifests
+// and packs, a device state, boot.json (with each volume's chunkSize, for the test page).
 if (process.env.BOOT_DIR) execFileSync("cp", ["-r", process.env.BOOT_DIR, join(fixture, "boot")]);
+else {
+  const boot = join(fixture, "boot");
+  mkdirSync(boot);
+  const ram = Buffer.alloc(16 << 20);
+  for (let i = 0; i < 2 << 20; i++) ram[i] = (i * 2246822519) >>> 25;
+  for (let i = 4 << 20; i < 5 << 20; i++) ram[i] = text[i % text.length];
+  const data = Buffer.alloc(8 << 20);
+  for (let i = 0; i < 1 << 20; i++) data[i] = (i * 3266489917) >>> 26;
+  data[1080] = 0x53;
+  data[1081] = 0xef;
+  const devstate = Buffer.from(Array.from({ length: 50000 }, (_, i) => (i * 40503) >>> 8));
+  const vols = { ram: [ram, 65536], data: [data, 262144] };
+  const hdr = { binding: { cmdline: "console=hvc0", cpu: "qemu64", cpus: "1", devices: "e2e", engine: "e2e", image: "0".repeat(64), kernel: "e2e", machine: "pc", ram: String(ram.length) } };
+  for (const [name, [blob, chunkSize]] of Object.entries(vols)) {
+    const file = join(boot, `${name}.img`);
+    writeFileSync(file, blob);
+    build("manifest", file, "--chunk-size", String(chunkSize));
+    build("pack", file);
+    hdr[name] = { file: `${name}.img`, manifest: createHash("sha256").update(readFileSync(`${file}.wpim`)).digest("hex"), packed: `${name}.img.wpz`, size: blob.length, chunkSize };
+  }
+  writeFileSync(join(boot, "devstate.bin"), devstate);
+  hdr.devstate = { file: "devstate.bin", sha256: createHash("sha256").update(devstate).digest("hex"), size: devstate.length };
+  writeFileSync(join(boot, "boot.json"), JSON.stringify(hdr));
+}
 
 const roots = { "/dist/": join(pkg, "dist"), "/sdk/": join(repo, "packages/sdk/dist"), "/fixture/": fixture, "/test/": here };
 const types = { ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".wasm": "application/wasm" };

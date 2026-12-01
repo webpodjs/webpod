@@ -234,8 +234,11 @@ Restoring a disk no longer writes its zero chunks: `BlockDevice::write_zeroes` c
 device first (OPFS truncates the file, IndexedDB deletes a key range, memory fills), so only the
 snapshot's non-zero chunks are written (data disk restore: 1.76 s -> 0.60 s in Chromium).
 
-Boot snapshots are imported per pod for now; a store shared by all pods of an image (like the
-root image chunk cache) would avoid downloading them once per pod.
+Boot snapshot chunks are stored once per origin (`webpod-snapshot-chunks`, docs/storage.md
+"Snapshots"): another pod of the same image downloads only `boot.json`, the manifests and the
+device state (node image: 0.4 MB instead of 27.4 MB), and its import reads the RAM back from
+storage (decompressed and verified, as a download is: 0.7 s in Chromium, 1.1 s in WebKit for
+104 MB) while it imports the rest.
 
 ## 6. Open questions
 
