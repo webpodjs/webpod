@@ -88,6 +88,19 @@ export const impls = {
       rss: () => 64e6,
       _rawDebug: (s) => ctx.host.write(2, s + "\n"),
       reallyExit: (code) => { ctx.loop.exiting = true; ctx.host.exit(code); },
+      // process.execve (node 22.15): the program in this process's place, as near as a host process gets: run as a
+      // child on this process's stdio (spawnSync, routed as any child: a native executable's substitute too), then
+      // this process ends as it ended, and nothing of its own runs after (TS 7's bin/tsc execs its executable).
+      execve: (file, args, envPairs) => {
+        const env = {};
+        for (const p of envPairs ?? []) { const i = p.indexOf("="); if (i > 0) env[p.slice(0, i)] = p.slice(i + 1); }
+        const r = ctx.host.spawnSync({ file, args, env, cwd: ctx.host.cwd, stdio: ["inherit", "inherit", "inherit"] });
+        if (r.error) throw new (ctx.requireBuiltin("internal/errors").ErrnoException)(r.error, "execve");
+        if (r.signal) ctx.host.kill(ctx.host.pid, ctx.requireBuiltin("os").constants.signals[r.signal] ?? 15);
+        ctx.loop.exiting = true;
+        ctx.host.exit(r.status ?? 1);
+        for (const stop = new Int32Array(new SharedArrayBuffer(4)); ; ) Atomics.wait(stop, 0, 0);
+      },
       patchProcessObject: (p) => {
         Object.assign(p, { title: "node", argv: [...ctx.host.argv], execArgv: [...(ctx.host.execArgv ?? [])], pid: ctx.host.pid, ppid: ctx.host.ppid, execPath: ctx.host.execPath, debugPort: 9229 });
       },
