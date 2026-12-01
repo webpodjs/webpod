@@ -216,8 +216,8 @@ async function boot(m) {
     },
     onWebpodChannel: (info) => {
       if (info.kind === "stats") {
-        post({ type: "stats", offset: info.offset, threshold: info.threshold });
-        post({ type: "jit", offset: info.offset, threshold: info.threshold });
+        post({ type: "stats", offset: info.offset });
+        post({ type: "jit", offset: info.offset });
         const every = Number(m.statsIntervalMs ?? 0);
         if (every > 0) {
           setInterval(() => {
