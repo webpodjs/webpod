@@ -54,7 +54,9 @@ export interface WebpodPluginOptions {
    * guest serves cannot reach the app's DOM, storage, OPFS or tokens (docs/deploy.md, "Previews
    * and isolation"). `vite dev` and `vite preview` serve it on the next port of the same host; a
    * build writes it to `outDir`, for a static host of its own at `url`. `preview` from
-   * `virtual:webpod` then points `pod.net.expose` at it.
+   * `virtual:webpod` then points `pod.net.expose` at it. Unset: the SDK's default
+   * (`Pod.defaultPreviewRelay`, its own preview origins); `false`: previews on the app's origin, through
+   * the preview service worker the plugin serves (only preview code you trust).
    */
   previewOrigin?: boolean | PreviewOriginOptions;
   /**
@@ -194,6 +196,8 @@ interface Layout {
   build: boolean;
   /** `previewOrigin`: its options and files (name -> path). */
   previewOrigin: { options: PreviewOriginOptions; files: Record<string, string> } | null;
+  /** `previewOrigin: false`: previews on the app's origin, whatever the SDK's default. */
+  previewOff: boolean;
   /** `executionOrigin`: its options and the SDK's dist (served as `sdk/`). */
   executionOrigin: { options: ExecutionOriginOptions; sdk: string } | null;
   /** `executionOrigin: false` given: host processes run in the app's page. */
@@ -260,6 +264,7 @@ function layout(o: WebpodPluginOptions, config: ResolvedConfig): Layout {
         ? { url: "ws://127.0.0.1:8790/v1/connect", secretEnv: "WEBPOD_RELAY_SECRET", ...o.devRelay }
         : null,
     build: config.command === "build",
+    previewOff: o.previewOrigin === false,
     previewOrigin: o.previewOrigin
       ? {
           options: o.previewOrigin === true ? {} : o.previewOrigin,
@@ -530,18 +535,22 @@ ${
     l.previewOrigin
       ? `/** Options for pod.net.expose(): previews on the plugin's preview origin (previewOrigin). */
 export const preview = { relay: ${previewRelay(l)} };`
-      : `/** Options for pod.net.expose(): the preview service worker served by the plugin, scoped to the app. */
-export const preview = { serviceWorker: urls.serviceWorker, scope: ${JSON.stringify(l.root)} };`
+      : `/**
+ * Options for pod.net.expose(): the SDK's default preview origin (Pod.defaultPreviewRelay), or with
+ * previewOrigin: false (or an SDK without one) the preview service worker the plugin serves, scoped to the app.
+ */
+export const preview = { serviceWorker: urls.serviceWorker, scope: ${JSON.stringify(l.root)}${l.previewOff ? ", relay: false" : ""} };`
   }
 
 /**
  * Registers the preview service worker and waits until it is active. bootPod does it first: a
  * worker activating while the pod's Workers run can stay "activating" in Firefox (clients.claim).
- * With previewOrigin the app's origin has none: the preview origin registers its own.
+ * With a preview origin (previewOrigin, or the SDK's default) the app's origin has none: the preview
+ * origin registers its own.
  */
 export async function registerPreview() {
   const c = globalThis.navigator?.serviceWorker;
-  if (!c || preview.relay) return null;
+  if (!c || (preview.relay ?? Pod.defaultPreviewRelay)) return null;
   const reg = (await c.getRegistration(preview.scope)) ?? (await c.register(urls.serviceWorker, { scope: preview.scope }));
   const w = reg.installing ?? reg.waiting ?? reg.active;
   if (w && w.state !== "activated") {

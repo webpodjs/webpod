@@ -14,7 +14,7 @@ import type {
 import { parseSize } from "./units.js";
 import { connectOverPort, fetchOverPort } from "./net/client.js";
 import type { PodSocket } from "./net/client.js";
-import { exposePort, unexposePod } from "./net/preview.js";
+import { DEFAULT_PREVIEW_RELAY, exposePort, unexposePod } from "./net/preview.js";
 import type { ExposeOptions } from "./net/preview.js";
 import type { NetPortSink } from "./net/protocol.js";
 
@@ -152,13 +152,21 @@ export class Pod {
    */
   static defaultExecutionOrigin: string | false = DEFAULT_EXECUTION_ORIGIN;
 
+  /**
+   * Where `pod.net.expose` shows previews when its options name no `relay`: the SDK's own preview
+   * origins, one per preview (`DEFAULT_PREVIEW_RELAY`), so that the guest's pages reach neither the
+   * app nor other previews. Set it to your own preview origin's relay, or to false to serve previews
+   * from the app's origin by default (only preview code you trust).
+   */
+  static defaultPreviewRelay: string | false = DEFAULT_PREVIEW_RELAY;
+
   private constructor(config: PodConfig, backend: PodBackend, hostExec: HostExecSide) {
     this.config = config;
     this.#backend = backend;
     this.#hostExec = hostExec;
     this.fs = this.#guardFs(backend.fs);
     this.net = {
-      expose: async (port, options) => exposePort(this.id, this.#netSink(), port, options),
+      expose: async (port, options) => exposePort(this.id, this.#netSink(), port, { ...options, relay: options?.relay ?? Pod.defaultPreviewRelay }),
       connect: async (port) => {
         const socket = await connectOverPort(this.#netSink(), port);
         withAsyncIterator(socket.readable);

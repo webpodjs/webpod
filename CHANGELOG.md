@@ -21,6 +21,13 @@ every commit.
 
 ### Changed
 
+- **Previews default to the SDK's own preview origins**: `pod.net.expose` (and
+  `<PodPreview>`, the vite plugin's `preview`) without `relay` show each preview on an origin of its own,
+  `https://{id}.webpodsandbox.top/v<version>/preview-relay.html` (`Pod.defaultPreviewRelay`, `DEFAULT_PREVIEW_RELAY`),
+  where the guest's pages reach neither the app nor other previews. Before, they ran on the app's
+  origin, as the app. `relay: false` (or `Pod.defaultPreviewRelay = false`, the plugin's `previewOrigin:
+  false`) keeps previews on the app's origin; unreleased builds (`VERSION` 0.0.0) default to it.
+
 - **The engine needs no `'unsafe-eval'` in the CSP**: the engine Worker ran the
   emscripten file packager output (`webpod-guest-load.js`) with `new Function`, so sites and apps
   had to allow `'unsafe-eval'` for `/engine/`. The engine dist now also has it as an ES module,
