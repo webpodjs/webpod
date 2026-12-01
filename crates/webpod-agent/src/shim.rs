@@ -91,7 +91,35 @@ pub enum Plan {
     Guest(String),
 }
 
-/// Checks the node options of \`args\` (argv without argv[0]) and NODE_OPTIONS.
+/// NODE_OPTIONS' words as node splits them (ParseNodeOptionsEnvVar): at spaces, a double-quoted
+/// part one word, a backslash in it escaping the next character.
+fn node_options_words(text: &str) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new();
+    let (mut quoted, mut fresh) = (false, true);
+    let mut chars = text.chars().peekable();
+    while let Some(mut c) = chars.next() {
+        if c == '\\' && quoted && chars.peek().is_some() {
+            c = chars.next().unwrap_or(c);
+        } else if c == ' ' && !quoted {
+            fresh = true;
+            continue;
+        } else if c == '"' {
+            quoted = !quoted;
+            continue;
+        }
+        if fresh {
+            words.push(String::new());
+            fresh = false;
+        }
+        if let Some(w) = words.last_mut() {
+            w.push(c);
+        }
+    }
+    words
+}
+
+/// Checks the node options of \`args\` (argv without argv[0]) and NODE_OPTIONS. In
+/// NODE_OPTIONS a word that is no option is passed over, as node does; in argv it is the script.
 pub fn plan(args: &[String], node_options: Option<&str>, stdin_tty: bool) -> Plan {
     let mut eval = false;
     let check = |opts: &[String], in_env: bool, eval: &mut bool| -> Result<Option<usize>, String> {
@@ -102,6 +130,10 @@ pub fn plan(args: &[String], node_options: Option<&str>, stdin_tty: bool) -> Pla
                 return Ok(Some(i + 1));
             }
             if !a.starts_with('-') || a == "-" {
+                if in_env {
+                    i += 1;
+                    continue;
+                }
                 return Ok(Some(i));
             }
             let (name, has_value) = match a.split_once('=') {
@@ -129,8 +161,7 @@ pub fn plan(args: &[String], node_options: Option<&str>, stdin_tty: bool) -> Pla
         Ok(None)
     };
     if let Some(env) = node_options {
-        let opts: Vec<String> = env.split_whitespace().map(str::to_string).collect();
-        if let Err(why) = check(&opts, true, &mut eval) {
+        if let Err(why) = check(&node_options_words(env), true, &mut eval) {
             return Plan::Guest(why);
         }
     }
@@ -423,6 +454,32 @@ mod tests {
             plan(
                 &s(&["app.js"]),
                 Some("--max-old-space-size=4096 -r ./x"),
+                false
+            ),
+            host(Some("app.js"))
+        );
+        // NODE_OPTIONS' words as node splits them (a quoted value is one), a word that is no option
+        // passed over.
+        assert_eq!(
+            node_options_words(r#" --require "a b.js"  -r "c\"d" x"#),
+            s(&["--require", "a b.js", "-r", r#"c"d"#, "x"])
+        );
+        assert_eq!(
+            plan(
+                &s(&["app.js"]),
+                Some(r#"--require "a b.js" --inspect"#),
+                false
+            ),
+            Plan::Guest("node option --inspect (NODE_OPTIONS)".into())
+        );
+        assert_eq!(
+            plan(&s(&["app.js"]), Some("word --inspect"), false),
+            Plan::Guest("node option --inspect (NODE_OPTIONS)".into())
+        );
+        assert_eq!(
+            plan(
+                &s(&["app.js"]),
+                Some(r#"--require "a b.js" --no-warnings"#),
                 false
             ),
             host(Some("app.js"))

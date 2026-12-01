@@ -418,6 +418,10 @@ test("routeTopLevel", () => {
   assert.equal(routeTopLevel({ command: "node", args: ["a.js"], env: { NODE_OPTIONS: "--max-old-space-size=4096 --inspect" } }, ctx).reason, "node option --inspect (NODE_OPTIONS)");
   assert.equal(routeTopLevel({ command: "npm", args: ["test"], env: { NODE_OPTIONS: "--watch" } }, ctx).reason, "node option --watch (NODE_OPTIONS)");
   assert.equal(routeTopLevel({ command: "node", args: ["a.js"], env: { NODE_OPTIONS: "-r ./x --enable-source-maps" } }, ctx).runner, "host");
+  // NODE_OPTIONS' words as node splits them (a quoted value is one), a word that is no option passed over.
+  assert.equal(routeTopLevel({ command: "node", args: ["a.js"], env: { NODE_OPTIONS: '--require "a b.js" --inspect' } }, ctx).reason, "node option --inspect (NODE_OPTIONS)");
+  assert.equal(routeTopLevel({ command: "node", args: ["a.js"], env: { NODE_OPTIONS: "word --inspect" } }, ctx).reason, "node option --inspect (NODE_OPTIONS)");
+  assert.equal(routeTopLevel({ command: "node", args: ["a.js"], env: { NODE_OPTIONS: '--require "a b.js" --no-warnings' } }, ctx).runner, "host");
 });
 
 test("the pool boots a Worker ahead; each process takes one and the pool refills", async () => {
