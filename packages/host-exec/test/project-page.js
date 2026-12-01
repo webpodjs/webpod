@@ -10,7 +10,9 @@ try {
   const bytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
   const files = Object.fromEntries(Object.entries(fixture.files).map(([p, v]) => ["/app/" + p, typeof v === "string" ? v : bytes(v.b64)]));
   for (const [p, v] of Object.entries(fixture.root ?? {})) files["/" + p] = typeof v === "string" ? v : bytes(v.b64);
-  const host = await createHost({ files, dirs: ["/app", "/home", "/tmp", ...fixture.dirs.map((d) => "/app/" + d)] });
+  // Sockets through a net Worker (packages/net-worker/dist) when run.mjs serves one: localhost servers, the registry.
+  const net = (await fetch("/net-worker/worker.js", { method: "HEAD" })).ok;
+  const host = await createHost({ files, dirs: ["/app", "/home", "/tmp", ...fixture.dirs.map((d) => "/app/" + d)], network: net ? {} : null, tree });
   const results = [];
   for (const c of cmds) {
     const env = { HOME: "/workspace/home", TMPDIR: "/workspace/tmp", ...c.env };
@@ -19,6 +21,7 @@ try {
     const stats = c.env?.WEBPOD_HOST_STATS ? host.traces.splice(0).filter((t) => / stats /.test(t)) : (host.traces.length = 0, undefined);
     results.push({ name: c.name, code: r.code, signal: r.signal, ms: r.ms, stdout: r.stdout, stderr: r.stderr.length > 12000 ? r.stderr.slice(0, 6000) + "\n[...]\n" + r.stderr.slice(-6000) : r.stderr, fallback: r.fallback, stats });
     out.textContent = results.map((x) => x.name + " " + x.code + " " + x.ms + " ms").join("\n");
+    console.log("[project] " + c.name + ": exit " + r.code + ", " + r.ms + " ms");
   }
   host.close();
   window.results = results;

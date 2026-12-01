@@ -158,18 +158,18 @@ if (projectMode) {
   }
   // --wasm-cache <dir>: the substitutes' packages (<pkg>@<version>/, src/substitutes.js CACHE), as if fetched before.
   const cache = args.includes("--wasm-cache") ? args[args.indexOf("--wasm-cache") + 1] : null;
-  const root = {};
+  const rootFiles = {};
   if (cache) {
     const walk = (rel) => {
       for (const n of readdirSync(join(cache, rel))) {
         const r = rel ? rel + "/" + n : n, st = lstatSync(join(cache, r));
         if (st.isDirectory()) walk(r);
-        else if (st.isFile()) { const b = readFileSync(join(cache, r)), t = b.toString("utf8"); root[".webpod/cache/npm-wasm/" + r] = Buffer.from(t, "utf8").equals(b) ? t : { b64: b.toString("base64") }; }
+        else if (st.isFile()) { const b = readFileSync(join(cache, r)), t = b.toString("utf8"); rootFiles[".webpod/cache/npm-wasm/" + r] = Buffer.from(t, "utf8").equals(b) ? t : { b64: b.toString("base64") }; }
       }
     };
     walk("");
   }
-  writeFileSync(join(fixtureDir, "fixture.json"), JSON.stringify({ files, dirs, root }));
+  writeFileSync(join(fixtureDir, "fixture.json"), JSON.stringify({ files, dirs, root: rootFiles }));
   writeFileSync(join(fixtureDir, "cmds.json"), JSON.stringify(projectCmds));
   // --with-npm: the local npm as the read-only tree at /usr/local/lib/node_modules/npm (as --npm); a command's nativeArgs,
   // when it has them, are what runs natively (npm's own path there).
@@ -177,9 +177,11 @@ if (projectMode) {
     const { execFileSync } = await import("node:child_process");
     execFileSync(process.execPath, [join(root, "test/npm-tree.mjs"), join(dirname(process.execPath), "../lib/node_modules/npm"), "/usr/local/lib/node_modules/npm", join(fixtureDir, "npm-tree.bin")], { stdio: "inherit" });
   }
+  // What native npm needs to reach the registry here (a TLS-inspecting egress: its CA; proxies).
+  const passEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => /^(NODE_EXTRA_CA_CERTS|SSL_CERT_FILE|https?_proxy|no_proxy|npm_config_.*)$/i.test(k)));
   projectNative = projectCmds.map((c) => {
     const t0 = Date.now();
-    const r = spawnSync(process.execPath, (c.nativeArgs ?? c.args).map((a) => a.replaceAll("$NPM", join(dirname(process.execPath), "../lib/node_modules/npm"))), { cwd: dir, env: { PATH: process.env.PATH, HOME: process.env.HOME, ...c.env }, encoding: "utf8" });
+    const r = spawnSync(process.execPath, (c.nativeArgs ?? c.args).map((a) => a.replaceAll("$NPM", join(dirname(process.execPath), "../lib/node_modules/npm"))), { cwd: dir, env: { PATH: process.env.PATH, HOME: process.env.HOME, ...passEnv, ...c.env }, encoding: "utf8" });
     return { name: c.name, code: r.status, stdout: r.stdout, stderr: r.stderr, ms: Date.now() - t0 };
   });
   console.log("project " + dir + ": " + Object.keys(files).length + " files; native " + process.version + ": " + projectNative.map((r) => r.name + " exit " + r.code + " " + r.ms + " ms").join(", "));
