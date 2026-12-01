@@ -313,6 +313,20 @@ test("routing: what the host cannot run goes to the guest with a fallback event"
   await pod.dispose();
 });
 
+test("docs/host-exec.md: the pod.hostExec example", async () => {
+  const { pod } = await boot();
+  const events = [];
+  assert.deepEqual(pod.hostExec.status, { node: "on", runners: ["node"] });
+  pod.hostExec.on("fallback", (e) => events.push(e));
+  const p = pod.spawn("node", ["--inspect", "server.js"], { cwd: "/workspace/app" });
+  assert.equal(p.runner, "guest");
+  assert.deepEqual(events, [{ pid: null, argv: ["node", "--inspect", "server.js"], reason: "node option --inspect", rerun: false }]);
+  pod.hostExec.enabled = false;
+  assert.equal(pod.spawn("node", ["server.js"], { cwd: "/workspace/app" }).runner, "guest");
+  assert.equal(events.length, 1);
+  await pod.dispose();
+});
+
 test("routeTopLevel", () => {
   const ctx = { execPath: "/usr/local/bin/node", commands: { node: [], npm: ["/npm-cli.js"] }, workspace: "/workspace" };
   assert.deepEqual(routeTopLevel({ command: "node", args: ["-e", "--inspect"] }, ctx), { runner: "host", argv: ["/usr/local/bin/node", "-e", "--inspect"], cwd: "/workspace" });

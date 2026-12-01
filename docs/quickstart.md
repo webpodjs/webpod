@@ -102,6 +102,8 @@ const url = await pod.net.expose(3000, preview);                              //
 - `examples/agent-sandbox`: an execution sandbox for AI agents (timeouts, network allowlist).
 - `packages/sdk/README.md`: the full API (`spawn` with a PTY, `fs`, `net`, snapshots, networking).
 - `docs/deploy.md`: headers, hosting images on a CDN, CORS proxy and relay.
+- `docs/host-exec.md`: host processes (experimental): `node`, `npm` and `npx` on the browser's own
+  engine, `npm install` in seconds instead of minutes.
 
 ## Known gaps
 

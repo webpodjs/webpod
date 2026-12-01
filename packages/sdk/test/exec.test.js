@@ -165,6 +165,27 @@ test("boot options: hostExec crosses as data, its onLog stays here, what cannot 
   refused({ sources: false }, /hostExec\.sources: false .*connect-src 'none'/);
 });
 
+test("docs/host-exec.md: the SDK example's options cross into the execution origin as data", () => {
+  const onLog = () => {};
+  const { spec, callbacks } = splitBootOptions(
+    {
+      engine: {
+        manifestUrl: "../engine/engine-manifest.json",
+        fs: {
+          url: "../fs-worker/worker.js",
+          init: { podId: "app", imageUrl: "../images/node/root.erofs", manifestUrl: "../images/node/root.erofs.wpim", workspace: { localPaths: [] } },
+        },
+        net: { url: "../net-worker/worker.js" },
+      },
+      hostExec: { node: true, workerUrl: "../host-exec/worker.js", tree: "https://cdn.example/webpod/npm-tree.bin", env: { npm_config_cache: "/workspace/.npm" }, onLog },
+    },
+    DEFAULT_EXECUTION_ORIGIN,
+  );
+  assert.deepEqual(spec.hostExec, { node: true, workerUrl: "../host-exec/worker.js", tree: "https://cdn.example/webpod/npm-tree.bin", env: { npm_config_cache: "/workspace/.npm" } });
+  assert.deepEqual(spec.engine.fs.init.workspace, { localPaths: [] });
+  assert.deepEqual(Object.keys(callbacks), ["hostExec.onLog"]);
+});
+
 test("hostExec.node runs the pod in the default execution origin unless executionOrigin says otherwise", async (t) => {
   assert.equal(DEFAULT_EXECUTION_ORIGIN, `https://webpodexec.top/webpod/v${VERSION}/sdk/exec-frame.html`);
   assert.equal(Pod.defaultExecutionOrigin, DEFAULT_EXECUTION_ORIGIN);
