@@ -277,10 +277,10 @@ impls.contextify = (ctx, b, ref) => {
       return own ? c.global : sandbox;
     },
     // In a parsing context, or with context extensions (more `with` scopes, the last innermost).
-    compileFunction: (code, filename, lineOffset, columnOffset, cachedData, produceCachedData, parsingContext, contextExtensions, params) => {
+    compileFunction: (code, filename, lineOffset, columnOffset, cachedData, produceCachedData, parsingContext, contextExtensions, params, hostDefinedOptionId) => {
       const c = parsingContext == null ? undefined : contextOf(parsingContext);
       const ext = contextExtensions ?? [];
-      if (!c && !ext.length) return base.compileFunction(code, filename, lineOffset, columnOffset, cachedData, produceCachedData, parsingContext, contextExtensions, params);
+      if (!c && !ext.length) return base.compileFunction(code, filename, lineOffset, columnOffset, cachedData, produceCachedData, parsingContext, contextExtensions, params, hostDefinedOptionId);
       const names = [...(c ? SCOPES : []), ...ext.map((_, i) => "__wp_vm_x" + i)];
       const scopes = names.filter((n) => n !== "__wp_vm_arm").map((n) => "with (" + n + ") ").join("");
       const make = (code) => {
@@ -288,7 +288,10 @@ impls.contextify = (ctx, b, ref) => {
         return new RealmFunction(...names, scopes + "return function (" + (params ?? []).join(", ") + ") {\n" + code + "\n};\n//# sourceURL=" + filename);
       };
       const made = ctx.acf ? ctx.acf.compile(code, { filename }, make) : make(code);
-      return { function: made(...(c ? c.scopes : []), ...ext), sourceMapURL: undefined, cachedDataRejected: false };
+      const fn = made(...(c ? c.scopes : []), ...ext);
+      // (As the base compileFunction: node's vm registers importModuleDynamically under it.)
+      if (hostDefinedOptionId !== undefined) Object.defineProperty(fn, ctx.privateSymbols.host_defined_option_symbol, { value: hostDefinedOptionId });
+      return { function: fn, sourceMapURL: undefined, cachedDataRejected: false };
     },
   };
 };

@@ -182,6 +182,8 @@ export const cases = [
   // vm.compileFunction with importModuleDynamically: node registers the callback under the function's host-defined
   // option (jest 30's ModuleExecutor.compile); without one, a WeakMap key error
   { name: "vm-compile-function-import", args: ["-e", "const vm = require('vm'); const f = vm.compileFunction('return a + 1', ['a'], { importModuleDynamically: async () => ({}) }); console.log(f(1))"], stdout: "2\n" },
+  // ... in a parsing context (jest's environment context)
+  { name: "vm-compile-function-import-context", args: ["-e", "const vm = require('vm'); const c = vm.createContext({ n: 1 }); const f = vm.compileFunction('return a + n', ['a'], { parsingContext: c, importModuleDynamically: async () => ({}) }); console.log(f(1))"], stdout: "2\n" },
   { name: "esm-throw", files: { "main.mjs": "throw new RangeError('esm boom')" }, args: ["main.mjs"], code: 1, stderr: /RangeError: esm boom/ },
   // ---- loader hooks (module.registerHooks, module.register): every module of an ESM graph goes through them ----
   // A minimal TypeScript loader (tsx's way since Node 22.22.3: module.registerHooks, in the thread): type annotations
