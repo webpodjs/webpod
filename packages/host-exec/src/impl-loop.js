@@ -20,14 +20,18 @@ export class Loop {
     const { tickInfo, tickCallback } = this.ctx;
     if (tickCallback && (tickInfo[0] || tickInfo[1])) tickCallback();
   }
-  /** Calls into JS from the host (a completion, a timer, data on a stream). */
+  /**
+   * Calls into JS from the host (a completion, a timer, data on a stream). As node's InternalCallbackScope, only
+   * the outermost one runs the tick queue: one made while JS runs (a socket's resume() delivering what it held,
+   * inside Readable.read's _read) must not run nextTicks in the middle of that JS.
+   */
   callback(fn, ...args) {
     let r;
     const outer = this.inCallback;
     this.inCallback = true;
     const t0 = outer ? 0 : hostNow();
     try { r = fn(...args); } catch (e) { this.ctx.fatal(e, false); }
-    try { this.tick(); } catch (e) { this.ctx.fatal(e, false); }
+    if (!outer) try { this.tick(); } catch (e) { this.ctx.fatal(e, false); }
     this.inCallback = outer;
     if (!outer && this.ctx.host?.stats) { this.ctx.host.stats.busyMs += hostNow() - t0; this.ctx.host.stats.callbacks++; }
     this.schedule();
