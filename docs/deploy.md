@@ -191,6 +191,13 @@ service. Nothing leaves the page for this traffic.
 Previews (`pod.net.expose`, `<PodPreview>`) are pages the guest serves, shown in an iframe. Where
 they run decides what they can reach.
 
+**By default** (from 0.2.0 on) they run on the SDK's own preview origins: `relay` defaults to
+`Pod.defaultPreviewRelay`, `https://{id}.webpodsandbox.top/v<version>/preview-relay.html`
+(`DEFAULT_PREVIEW_RELAY`, `deploy/webpodsandbox-top`), an origin per preview on a site of its own that any
+app may embed, as described next. Set `Pod.defaultPreviewRelay` (or `relay`) to a preview origin of your
+own, or to `false` for previews on the app's origin. Unreleased builds of the SDK (`VERSION` 0.0.0, which
+webpodsandbox.top does not serve) default to the app's origin.
+
 **On a preview origin of their own** (`pod.net.expose(port, { relay })`, or the vite plugin's
 `previewOrigin`). The app embeds that origin's relay page in a hidden iframe and hands it a
 `MessagePort`; the relay registers the preview origin's own service worker, which passes preview
@@ -241,7 +248,7 @@ for Netlify and Cloudflare Pages); the app then uses `relay: "<url>preview-relay
   guest's pages cannot reach the app's DOM or storage, but the same site: cookies are shared across
   ports.
 
-**On the app's origin** (without `relay`, the default): the preview service worker serves previews
+**On the app's origin** (`relay: false`; before 0.2.0 the default): the preview service worker serves previews
 under the app's own origin (`<scope>__webpod/<podId>/<port>/`), in an iframe without `sandbox`.
 Whatever the guest serves there, HTML and scripts included, runs as the app:
 

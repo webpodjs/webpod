@@ -18,11 +18,12 @@ export default defineConfig(({ command }) => ({
       // The preview runs the project's own code: on an origin of its own, apart from the IDE's
       // storage and pods (docs/deploy.md, "Previews and isolation"). vite dev and vite preview: the
       // next port. A build: WEBPOD_PREVIEW_URL, where dist-preview/ is hosted ({id}: an origin per
-      // preview), and WEBPOD_PREVIEW_HOSTS, the IDE's origins (comma-separated); without them it
-      // previews on the IDE's own origin.
+      // preview), and WEBPOD_PREVIEW_HOSTS, the IDE's origins (comma-separated); without them the
+      // SDK's default (Pod.defaultPreviewRelay: its own preview origins from 0.2.0 on, the IDE's
+      // origin with an unreleased SDK).
       previewOrigin:
         command === "build" && !process.env.WEBPOD_PREVIEW_URL
-          ? false
+          ? undefined
           : { url: process.env.WEBPOD_PREVIEW_URL, hosts: process.env.WEBPOD_PREVIEW_HOSTS?.split(",") },
     }),
   ],

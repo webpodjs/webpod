@@ -201,7 +201,8 @@ export class HostExecController implements HostExecSide {
   readonly #sessions: HostSessions | null;
   readonly #o: HostExecOptions;
   readonly #listeners = new Set<(e: HostExecFallback) => void>();
-  readonly #pids = new SharedArrayBuffer(4);
+  /** The pid counter host Workers share; none where there is no SharedArrayBuffer (host mode is unavailable there). */
+  readonly #pids = typeof SharedArrayBuffer === "function" ? new SharedArrayBuffer(4) : null;
   readonly #table = new Map<number, Entry>();
   /** pids reaped or killed before their Worker was up. */
   readonly #gone = new Set<number>();
@@ -237,7 +238,7 @@ export class HostExecController implements HostExecSide {
     this.#status = status;
     this.#enabled = status.node === "on";
     this.#max = options.maxProcesses ?? (constrainedDevice() ? 4 : 8);
-    Atomics.store(new Int32Array(this.#pids), 0, 300);
+    if (this.#pids) Atomics.store(new Int32Array(this.#pids), 0, 300);
   }
 
   /** Checks what host processes need; `status.node` tells the outcome. Never throws for a missing capability. */
@@ -391,7 +392,7 @@ export class HostExecController implements HostExecSide {
 
   /** @internal The next pid (the Workers take theirs from the same counter). */
   _pid(): number {
-    return Atomics.add(new Int32Array(this.#pids), 0, 1);
+    return Atomics.add(new Int32Array(this.#pids!), 0, 1);
   }
 
   /** @internal Waits for a process slot (`maxProcesses`); `force` takes one anyway (spawnSync: the parent is blocked). */
