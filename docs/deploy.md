@@ -450,7 +450,8 @@ does not evict it.
 iOS pays once per page load when the first pod opens its volumes: WebKit's first sync access
 handle operations after a page load take 0.3–0.55 s on the iOS 18.6 and 26.0 simulators, whatever
 the number of files in the origin's OPFS (none, or hundreds), but in the origin's very first page
-load; Safari on a Mac pays a few milliseconds. Pass `engine.fs` as a factory
+load; Safari on a Mac pays a few milliseconds, Playwright's WebKit
+on Linux about a second, also with 0 or 1000 files. Pass `engine.fs` as a factory
 (`fs: => fsWorker(url, spec)`, or as data in an execution origin) rather than an attachment
 awaited before `Pod.boot`: the engine then starts while the FS Worker opens the volumes, and a boot
 snapshot is imported while the engine starts.

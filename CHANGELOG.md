@@ -69,9 +69,9 @@ every commit.
   loads, and opens the volumes with the image manifest's fetch, the OPFS probe and the pod lock at
   once. A first visit from node-fast's boot snapshot reaches the agent about 0.45 s sooner in
   Playwright's Chromium (median 4.47 s before, 4.03 s after) and 0.5 s in its WebKit (5.55 s,
-  5.03 s). WebKit's one-time OPFS cost on a page's first pod (about a second in an origin that has
-  run pods for a while) stays: with `engine.fs` as a factory the engine starts meanwhile
-  (`docs/deploy.md`, "Storage").
+  5.03 s). WebKit's one-time OPFS cost on a page's first pod (0.3–0.55 s on the iOS simulators, about a
+  second in Playwright's WebKit, whatever the origin's OPFS holds) stays: with `engine.fs` as a
+  factory the engine starts meanwhile (`docs/deploy.md`, "Storage").
 
 - **Pods of an origin share their snapshot chunks**: with OPFS, the chunks of
   snapshots (data disk, workspace, RAM, device state) go to one store per origin,
