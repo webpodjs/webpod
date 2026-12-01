@@ -253,7 +253,20 @@ Object.assign(impls, {
     class GetAddrInfoReqWrap { getAsyncId() { return (this._id ??= asyncIds++); } }
     class GetNameInfoReqWrap { getAsyncId() { return (this._id ??= asyncIds++); } }
     class QueryReqWrap { getAsyncId() { return (this._id ??= asyncIds++); } }
-    const noQuery = () => UV_ENOTSUP;
+    // dns.resolve4 / resolve6 (and Resolver's): the addresses getaddrinfo finds, as c-ares would answer A and AAAA,
+    // asynchronously (none: ENOTFOUND); TTLs 0. Other record types need a DNS server: HostUnsupported.
+    const addressQuery = (v6) => function (req, name) {
+      ctx.loop.ref();
+      const done = (list) => {
+        ctx.loop.refs--;
+        const found = list.filter((a) => a.includes(":") === v6);
+        ctx.loop.callback(() => (found.length ? req.oncomplete(0, found, req.ttl ? found.map(() => 0) : undefined) : req.oncomplete("ENOTFOUND")));
+      };
+      if (!ctx.host.net) ctx.host.defer(() => done([]));
+      else ctx.host.net.lookup(name, v6 ? 6 : 4, done);
+      return 0;
+    };
+    const noQuery = (q) => () => { throw ctx.unsupported?.("dns " + q) ?? new Error("dns " + q + " is not supported in host mode"); };
     class ChannelWrap {
       constructor(timeout, tries) { this.servers = []; }
       getServers() { return this.servers; }
@@ -262,7 +275,9 @@ Object.assign(impls, {
       cancel() {}
       getAsyncId() { return (this._id ??= asyncIds++); }
     }
-    for (const q of ["getHostByAddr", "queryA", "queryAny", "queryAaaa", "queryCaa", "queryCname", "queryMx", "queryNaptr", "queryNs", "queryPtr", "querySrv", "querySoa", "queryTlsa", "queryTxt"]) ChannelWrap.prototype[q] = noQuery;
+    for (const q of ["getHostByAddr", "queryAny", "queryCaa", "queryCname", "queryMx", "queryNaptr", "queryNs", "queryPtr", "querySrv", "querySoa", "queryTlsa", "queryTxt"]) ChannelWrap.prototype[q] = noQuery(q);
+    ChannelWrap.prototype.queryA = addressQuery(false);
+    ChannelWrap.prototype.queryAaaa = addressQuery(true);
     return {
       ...b, GetAddrInfoReqWrap, GetNameInfoReqWrap, QueryReqWrap, ChannelWrap,
       getaddrinfo: (req, hostname, family, hints, order) => {

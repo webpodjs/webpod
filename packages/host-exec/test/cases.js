@@ -816,4 +816,7 @@ export const cases = [
   { name: "eval-module-types", files: { "dep.mjs": "export default 'typed'" }, args: ["-e", "import d from './dep.mjs'; const n: number = 1; console.log(d, n)"], stdout: "typed 1\n", stderr: /ExperimentalWarning|^$/ },
   { name: "eval-module-hooks", files: { "target.mjs": "export default 'not hooked'" }, args: ["--input-type=module", "-e", "import { registerHooks } from 'node:module'; registerHooks({ load(url, ctx, next) { if (url.endsWith('/target.mjs')) return { format: 'module', source: 'export default \"hooked\"', shortCircuit: true }; return next(url, ctx) } }); console.log((await import('./target.mjs')).default)"], stdout: "hooked\n" },
   { name: "eval-module-error", args: ["--input-type=module", "-e", "throw new RangeError('from eval')"], code: 1, stdout: "", stderr: /RangeError: from eval/ },
+  // ---- dns.resolve4 / resolve6: getaddrinfo's addresses, asynchronously; other record types fall back ----
+  { name: "dns-resolve", args: ["-e", "const dns = require('dns'); let sync = true; dns.resolve4('invalid.invalid', (err, a) => console.log('callback', sync ? 'sync' : 'async', err && err.code, err && err.syscall, err && err.hostname)); sync = false"], stdout: "callback async ENOTFOUND queryA invalid.invalid\n" },
+  { name: "dns-resolve-other", hostOnly: true, args: ["-e", "try { require('dns').resolveMx('example.com', () => {}) } catch (e) { console.log(e.code) }"], stdout: "ERR_WEBPOD_HOST_UNSUPPORTED\n" },
 ];
