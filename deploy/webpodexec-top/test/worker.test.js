@@ -73,6 +73,7 @@ test("_headers: one CSP per path, from each version's plugin", () => {
   assert.equal(rules["/webpod/v0.1.4/sdk/exec-frame.html"]["Content-Security-Policy"], "frame-ancestors *; v0.1.4");
   assert.equal(rules["/webpod/v0.1.5/host-exec/*"]["Content-Security-Policy"], "connect-src 'none'; v0.1.5");
   assert.equal(rules["/webpod/v0.1.5/engine/*"]["Content-Security-Policy"], "script-src 'self'; v0.1.5");
-  // No block other than /* carries COEP or CORP: a path matching two blocks would get them twice.
-  for (const [r, h] of Object.entries(rules)) if (r !== "/*") assert.deepEqual(Object.keys(h), ["Content-Security-Policy"], r);
+  assert.deepEqual(rules["/webpod/*"], { "Cache-Control": "public, max-age=31536000, immutable" });
+  // No other block carries COEP, CORP or Cache-Control: a path matching two blocks would get them twice.
+  for (const [r, h] of Object.entries(rules)) if (r !== "/*" && r !== "/webpod/*") assert.deepEqual(Object.keys(h), ["Content-Security-Policy"], r);
 });

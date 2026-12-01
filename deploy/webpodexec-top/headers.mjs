@@ -15,6 +15,8 @@ export function headersFile(versions, headersOf) {
     "# Headers of webpodexec.top's static assets (build.sh, from each version's @webpodjs/vite-plugin).\n",
     // Every file, as the plugin's root: cross-origin isolated, embeddable by any app.
     block("/*", headersOf(versions.at(-1))(`/`, HOSTS)),
+    // Under /webpod/ only versions' directories, whose files never change.
+    block("/webpod/*", { "Cache-Control": "public, max-age=31536000, immutable" }),
   ];
   for (const v of versions) {
     const h = headersOf(v);
