@@ -59,9 +59,16 @@ export interface HostGuestPorts {
 export interface HostExecOptions {
   /** Host node for `pod.spawn("node" | "npm" | "npx", ...)`. Default false. */
   node?: boolean;
-  /** The node Worker (@webpodjs/host-exec's dist/worker.js), a classic Worker. Required with `node`. */
+  /**
+   * The node Worker (@webpodjs/host-exec's dist/worker.js), a classic Worker. Required with `node`, except in an
+   * execution origin: there its own, `../host-exec/worker.js` from its exec-frame.html.
+   */
   workerUrl?: string;
-  /** Read-only tree mounted at "/" in host processes (npm and the like), or a URL to fetch it from. */
+  /**
+   * Read-only tree mounted at "/" in host processes (npm and the like), or a URL to fetch it from. Default: tree.bin
+   * next to `workerUrl`, when there is one (the vite plugin's host-exec/, webpodexec.top's). Without a tree node
+   * runs and npm does not.
+   */
   tree?: SharedArrayBuffer | ArrayBuffer | string;
   /**
    * Node's lib (the Worker's node-lib.json), fetched once and shared by every Worker instead of each
@@ -600,7 +607,21 @@ export class HostExecController implements HostExecSide {
 
   #loadTree(): Promise<SharedArrayBuffer | ArrayBuffer | undefined> {
     const t = this.#o.tree;
-    if (typeof t !== "string") return Promise.resolve(t);
+    if (t !== undefined && typeof t !== "string") return Promise.resolve(t);
+    if (t === undefined) {
+      // The default: tree.bin next to the Worker, if there is one.
+      let url: string;
+      try {
+        url = new URL("tree.bin", new URL(this.#o.workerUrl!, globalThis.location?.href)).href;
+      } catch {
+        return Promise.resolve(undefined);
+      }
+      this.#tree ??= fetchShared(url, "tree").catch((e) => {
+        this.#log("warn", `host-exec: no npm tree (${(e as Error).message}): npm and npx need one on the host (hostExec.tree)`);
+        return undefined;
+      });
+      return this.#tree;
+    }
     this.#tree ??= fetchShared(t, "tree");
     return this.#tree;
   }

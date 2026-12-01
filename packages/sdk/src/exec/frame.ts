@@ -16,7 +16,7 @@ import { WebPodError } from "../errors.js";
 import type { BackendProcess, BootOptions, FsWatcher, PodFs, PtySize, Signal } from "../types.js";
 import type { EngineBackend } from "../host/backend.js";
 import type { NetworkOptions, NetworkRoute } from "../net/options.js";
-import { type CallbackPath, engineFromSpecs } from "./options.js";
+import { type CallbackPath, engineFromSpecs, frameHostExec } from "./options.js";
 import { Rpc, WithTransfer, portToWritable, readableToPort } from "./wire.js";
 import { EXEC_PROTOCOL } from "./protocol.js";
 import type { HostExecController, HostExecStatus } from "../host-exec/controller.js";
@@ -203,19 +203,9 @@ function serve(port: MessagePort, appOrigin: string): void {
   // still carry the app's SameSite-less cookies on Firefox), unless the app routes it explicitly.
   function bootOptions(key: string, spec: BootOptions, has: Set<CallbackPath>): BootOptions {
     const log = (source: string) => (level: string, text: string) => rpc.emit("log", { key, source, level, text });
-    // Host processes run here, next to the pod (executionOrigin: false: not another frame). Their
-    // Workers may not fetch (connect-src 'none'): node-lib.json comes from this page, or nothing does.
-    let hostExec: BootOptions["hostExec"];
-    if (spec.hostExec) {
-      hostExec = { ...spec.hostExec, ...(has.has("hostExec.onLog") ? { onLog: (level: string, text: string) => rpc.emit("hostExecLog", { key, level, text }) } : {}) };
-      if (hostExec.node === true && hostExec.workerUrl && hostExec.sources === undefined) {
-        try {
-          hostExec.sources = new URL("node-lib.json", new URL(hostExec.workerUrl, location.href)).href;
-        } catch {
-          // a bad workerUrl fails the Workers' boot
-        }
-      }
-    }
+    // Host processes run here, next to the pod (executionOrigin: false: not another frame), on this
+    // origin's host-exec/ unless the app names another (frameHostExec).
+    const hostExec = spec.hostExec && frameHostExec({ ...spec.hostExec, ...(has.has("hostExec.onLog") ? { onLog: (level: string, text: string) => rpc.emit("hostExecLog", { key, level, text }) } : {}) }, location.href);
     const e = { ...(spec.engine ?? { manifestUrl: "" }) } as Record<string, unknown>;
     if (has.has("engine.onLog")) e.onLog = log("engine");
     if (has.has("engine.onConsole")) e.onConsole = (bytes: Uint8Array) => rpc.emit("console", { key, bytes: new Uint8Array(bytes) });

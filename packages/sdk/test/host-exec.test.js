@@ -353,6 +353,20 @@ test("routing: what the host cannot run goes to the guest with a fallback event"
   await pod.dispose();
 });
 
+test("docs/host-exec.md: the pod.hostExec example", async () => {
+  const { pod } = await boot();
+  const events = [];
+  assert.deepEqual(pod.hostExec.status, { node: "on", runners: ["node"] });
+  pod.hostExec.on("fallback", (e) => events.push(e));
+  const p = pod.spawn("node", ["--inspect", "server.js"], { cwd: "/workspace/app" });
+  assert.equal(p.runner, "guest");
+  assert.deepEqual(events, [{ pid: null, argv: ["node", "--inspect", "server.js"], reason: "node option --inspect", rerun: false }]);
+  pod.hostExec.enabled = false;
+  assert.equal(pod.spawn("node", ["server.js"], { cwd: "/workspace/app" }).runner, "guest");
+  assert.equal(events.length, 1);
+  await pod.dispose();
+});
+
 test("routeTopLevel", () => {
   const ctx = { execPath: "/usr/local/bin/node", commands: { node: [], npm: ["/npm-cli.js"] }, workspace: "/workspace" };
   assert.deepEqual(routeTopLevel({ command: "node", args: ["-e", "--inspect"] }, ctx), { runner: "host", argv: ["/usr/local/bin/node", "-e", "--inspect"], cwd: "/workspace" });
@@ -518,7 +532,7 @@ test("node-lib.json: fetched once for the Workers; the default one may fail (eac
   const a = await boot({ workerUrl: "https://x.example/ok/worker.js", pool: 0 });
   assert.equal((await info(a.pod)).sources, true);
   assert.equal((await info(a.pod)).sources, true);
-  assert.deepEqual(asked, ["https://x.example/ok/node-lib.json"]);
+  assert.deepEqual(asked.filter((u) => u.endsWith(".json")), ["https://x.example/ok/node-lib.json"]);
   await a.pod.dispose();
   const b = await boot({ workerUrl: "https://x.example/missing/worker.js", pool: 0 });
   const without = await info(b.pod);
@@ -565,6 +579,32 @@ test("unix sockets: listeners by key, a MessagePort between the two processes, E
   // Its listener went with it.
   assert.equal((await pod.exec("node", js(["unix-connect", "/workspace/s.sock"]))).stdout, '{"error":"ECONNREFUSED"}\n');
   await pod.dispose();
+});
+
+test("npm's tree: tree.bin next to the Worker by default, if there is one; a given one", async (t) => {
+  const real = globalThis.fetch;
+  const asked = [];
+  const bin = new Uint8Array([1, 2, 3]);
+  globalThis.fetch = async (url) => (asked.push(String(url)), String(url).includes("/ok/") ? new Response(bin) : new Response("", { status: 404 }));
+  t.after(() => (globalThis.fetch = real));
+  const info = async (pod) => JSON.parse((await pod.exec("node", js(["info"]))).stdout);
+  const a = await boot({ workerUrl: "https://x.example/ok/worker.js", sources: false, pool: 0 });
+  assert.equal((await info(a.pod)).tree, true);
+  assert.deepEqual(asked, ["https://x.example/ok/tree.bin"]);
+  await a.pod.dispose();
+  // None there: node still runs on the host, without a tree, and the log says so.
+  const logs = [];
+  const b = await boot({ workerUrl: "https://x.example/missing/worker.js", sources: false, pool: 0, onLog: (level, text) => logs.push([level, text]) });
+  const without = await info(b.pod);
+  assert.equal(without.tree, false);
+  assert.ok(logs.some(([level, text]) => level === "warn" && /no npm tree .*missing\/tree\.bin: HTTP 404/.test(text)), JSON.stringify(logs));
+  await b.pod.dispose();
+  // A given one is fetched instead.
+  asked.length = 0;
+  const c = await boot({ workerUrl: "https://x.example/missing/worker.js", tree: "https://cdn.example/ok/npm-tree.bin", sources: false, pool: 0 });
+  assert.equal((await info(c.pod)).tree, true);
+  assert.deepEqual(asked, ["https://cdn.example/ok/npm-tree.bin"]);
+  await c.pod.dispose();
 });
 
 test("a session the FS Worker reports failed ends its process (exit 70) and nothing else", async () => {

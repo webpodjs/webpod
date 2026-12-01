@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { DEFAULT_EXECUTION_ORIGIN, Pod, VERSION, WebPodError } from "../dist/index.js";
 import { Rpc, WithTransfer, portToWritable, readableFromPort, readableToPort, writableToPort } from "../dist/exec/wire.js";
-import { engineFromSpecs, splitBootOptions } from "../dist/exec/options.js";
+import { engineFromSpecs, frameHostExec, splitBootOptions } from "../dist/exec/options.js";
 import { checkSite } from "../dist/exec/client.js";
 
 const bytes = (n, v = 1) => new Uint8Array(n).fill(v);
@@ -165,6 +165,38 @@ test("boot options: hostExec crosses as data, its onLog stays here, what cannot 
   refused({ sources: false }, /hostExec\.sources: false .*connect-src 'none'/);
 });
 
+test("docs/host-exec.md: the SDK example's options cross into the execution origin as data, the Worker defaults there", () => {
+  const onLog = () => {};
+  const { spec, callbacks } = splitBootOptions(
+    {
+      engine: {
+        manifestUrl: "../engine/engine-manifest.json",
+        fs: {
+          url: "../fs-worker/worker.js",
+          init: {
+            podId: "app",
+            imageUrl: "../images/node-fast/root.erofs",
+            manifestUrl: "../images/node-fast/root.erofs.wpim",
+            dataSize: 2 ** 31,
+            workspace: { localPaths: [] },
+            shares: ["webpod-home", "webpod-tmp"],
+          },
+        },
+        net: { url: "../net-worker/worker.js" },
+        bootSnapshot: "../images/node-fast/boot/",
+      },
+      hostExec: { node: true, onLog },
+    },
+    DEFAULT_EXECUTION_ORIGIN,
+  );
+  assert.deepEqual(spec.hostExec, { node: true });
+  assert.deepEqual(spec.engine.fs.init.shares, ["webpod-home", "webpod-tmp"]);
+  assert.equal(spec.engine.bootSnapshot, "../images/node-fast/boot/");
+  assert.deepEqual(Object.keys(callbacks), ["hostExec.onLog"]);
+  const base = DEFAULT_EXECUTION_ORIGIN.replace(/sdk\/exec-frame\.html$/, "");
+  assert.deepEqual(frameHostExec(spec.hostExec, DEFAULT_EXECUTION_ORIGIN), { node: true, workerUrl: base + "host-exec/worker.js", sources: base + "host-exec/node-lib.json" });
+});
+
 test("hostExec.node runs the pod in the default execution origin unless executionOrigin says otherwise", async (t) => {
   assert.equal(DEFAULT_EXECUTION_ORIGIN, `https://webpodexec.top/webpod/v${VERSION}/sdk/exec-frame.html`);
   assert.equal(Pod.defaultExecutionOrigin, DEFAULT_EXECUTION_ORIGIN);
@@ -189,9 +221,26 @@ test("hostExec.node runs the pod in the default execution origin unless executio
   await assert.rejects(Pod.boot({ engine: local }), (e) => e === here);
   Pod.defaultExecutionOrigin = false;
   await assert.rejects(Pod.boot({ engine: local, hostExec }), (e) => e === here);
-  // In execution-origin mode the Worker's URL is the execution origin's: it must be given.
+  // In execution-origin mode hostExec.workerUrl defaults to the execution origin's own (frameHostExec).
   Pod.defaultExecutionOrigin = DEFAULT_EXECUTION_ORIGIN;
-  await assert.rejects(Pod.boot({ engine, hostExec: { node: true } }), (e) => e.code === "EINVAL" && /needs hostExec\.workerUrl .*on the execution origin/.test(e.message));
+  await assert.rejects(Pod.boot({ engine, hostExec: { node: true } }), (e) => e.code === "UNSUPPORTED" && /needs a page/.test(e.message));
+});
+
+test("hostExec in the frame: the Worker is the execution origin's host-exec/ unless given; node-lib.json from the page", () => {
+  const page = "https://webpodexec.top/webpod/v1.2.3/sdk/exec-frame.html";
+  assert.deepEqual(frameHostExec({ node: true }, page), {
+    node: true,
+    workerUrl: "https://webpodexec.top/webpod/v1.2.3/host-exec/worker.js",
+    sources: "https://webpodexec.top/webpod/v1.2.3/host-exec/node-lib.json",
+  });
+  assert.deepEqual(frameHostExec({ node: true, workerUrl: "/hx/worker.js", tree: "/t.bin" }, page), {
+    node: true,
+    workerUrl: "/hx/worker.js",
+    tree: "/t.bin",
+    sources: "https://webpodexec.top/hx/node-lib.json",
+  });
+  assert.equal(frameHostExec({ node: true, sources: "/lib.json" }, page).sources, "/lib.json");
+  assert.deepEqual(frameHostExec({ node: false }, page), { node: false });
 });
 
 test("fs and net specs become what createEngineBackend takes; attachments pass through", () => {
