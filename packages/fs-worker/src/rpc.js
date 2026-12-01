@@ -32,10 +32,11 @@ const paths = (op, args) => (op === "rename" ? [args[0], args[1]] : op === "syml
  * paths is being replayed; `pending(path)`: "create" or "delete" while that replay is pending;
  * `hidden(path)`: left out of directory listings (the workspace's local paths, which the guest
  * keeps on its data disk); `replayed(seq)`: the page says the guest has replayed the events
- * broadcast up to `seq` (`{ op: "replayed", args: [seq] }`, no answer). Returns a function that
- * broadcasts change events (and the seq they reach).
+ * broadcast up to `seq` (`{ op: "replayed", args: [seq] }`, no answer); `changed()`: after an op
+ * that may have changed the tree, before it is answered. Returns a function that broadcasts change
+ * events (and the seq they reach).
  */
-export function serveWorkspace(ws, port, { settle = async () => {}, clear = () => undefined, pending = () => undefined, hidden = () => false, replayed = () => {} } = {}) {
+export function serveWorkspace(ws, port, { settle = async () => {}, clear = () => undefined, pending = () => undefined, hidden = () => false, replayed = () => {}, changed = () => {} } = {}) {
   const running = new Set();
   const serve = async (data) => {
     const { id, op, args } = data ?? {};
@@ -59,10 +60,12 @@ export function serveWorkspace(ws, port, { settle = async () => {}, clear = () =
       if (gate) await gate;
       let value = await ws[op](...args);
       if (op === "readdir") value = listing(String(args[0]).replace(/\/+$/, ""), value, pending, hidden);
+      if (!READS.has(op)) changed();
       if (data.settle) await settle();
       const transfer = value instanceof Uint8Array ? [value.buffer] : [];
       port.postMessage({ id, ok: true, value }, transfer);
     } catch (e) {
+      if (!READS.has(op)) changed(); // it may have changed some of the tree
       port.postMessage({ id, ok: false, error: { code: e?.code ?? "EIO", errno: e?.errno ?? 5, message: String(e?.message ?? e) } });
     }
   };

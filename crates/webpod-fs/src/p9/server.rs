@@ -52,11 +52,38 @@ enum Fid {
     },
 }
 
-/// One 9P2000.L session (one guest mount).
+// Access a request needs (the `rwx` bits of a mode).
+const MAY_READ: u32 = 4;
+const MAY_WRITE: u32 = 2;
+const MAY_EXEC: u32 = 1;
+const S_ISGID: u32 = 0o2000;
+const S_ISVTX: u32 = 0o1000;
+
+/// The identity a session's requests are checked against, as the kernel checks a process's
+/// (`access=client` for a client that does not check them itself: a host process).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Creds {
+    pub uid: u32,
+    pub gid: u32,
+    /// Supplementary groups.
+    pub groups: Vec<u32>,
+}
+
+impl Creds {
+    fn in_group(&self, gid: u32) -> bool {
+        gid == self.gid || self.groups.contains(&gid)
+    }
+}
+
+/// One 9P2000.L session (one guest mount, or one host process).
 pub struct P9Server {
     fids: HashMap<u32, Fid>,
     msize: u32,
     max_msize: u32,
+    /// Checked sessions: every request is checked against these, whatever `Tattach` claims.
+    creds: Option<Creds>,
+    /// Checked sessions: the access each open fid was opened with.
+    access: HashMap<u32, u32>,
 }
 
 fn need<T>(v: Option<T>) -> R<T> {
@@ -77,6 +104,20 @@ fn owner<C: ContentStore, L: LogFile>(
     ))
 }
 
+/// The access `Tlopen` / `Tlcreate` flags ask for (`MAY_*` bits).
+fn open_access(flags: u32) -> u32 {
+    let rw = match flags & O_ACCMODE {
+        O_RDONLY => MAY_READ,
+        1 => MAY_WRITE,
+        _ => MAY_READ | MAY_WRITE,
+    };
+    if flags & O_TRUNC != 0 {
+        rw | MAY_WRITE
+    } else {
+        rw
+    }
+}
+
 fn makedev(major: u32, minor: u32) -> u64 {
     let (ma, mi) = (u64::from(major), u64::from(minor));
     ((ma & 0xffff_f000) << 32) | ((ma & 0xfff) << 8) | ((mi & 0xffff_ff00) << 12) | (mi & 0xff)
@@ -89,6 +130,18 @@ impl P9Server {
             fids: HashMap::new(),
             msize: max_msize,
             max_msize,
+            creds: None,
+            access: HashMap::new(),
+        }
+    }
+
+    /// A session whose requests are checked against `creds` (permissions, ownership, sticky
+    /// directories), for a client that does not check them itself. The guest's session is not
+    /// checked: its kernel does that (`access=client`).
+    pub fn with_creds(max_msize: u32, creds: Creds) -> Self {
+        Self {
+            creds: Some(creds),
+            ..Self::new(max_msize)
         }
     }
 
@@ -230,6 +283,8 @@ impl P9Server {
             fids,
             msize,
             max_msize,
+            creds: None,
+            access: HashMap::new(),
         })
     }
 
@@ -296,6 +351,7 @@ impl P9Server {
 
     /// Drops every fid (end of session), releasing pins.
     pub async fn reset<C: ContentStore, L: LogFile>(&mut self, ws: &mut Workspace<C, L>) {
+        self.access.clear();
         for (_, fid) in self.fids.drain() {
             if let Fid::Node {
                 ino, open: true, ..
@@ -311,6 +367,122 @@ impl P9Server {
             Some(Fid::Node { ino, uid, .. }) => Ok((*ino, *uid)),
             Some(_) => Err(Errno::EINVAL),
             None => Err(Errno::EBADF),
+        }
+    }
+
+    /// Checked sessions: whether `a` grants `want` (`MAY_*` bits) to the session's identity.
+    fn may(&self, a: &Attr, want: u32) -> R<()> {
+        let Some(c) = &self.creds else {
+            return Ok(());
+        };
+        if c.uid == 0 {
+            // Root may do anything but execute a file nobody may execute.
+            if want & MAY_EXEC == 0 || a.kind == Kind::Dir || a.perm & 0o111 != 0 {
+                return Ok(());
+            }
+            return Err(Errno::EACCES);
+        }
+        let bits = if a.uid == c.uid {
+            a.perm >> 6
+        } else if c.in_group(a.gid) {
+            a.perm >> 3
+        } else {
+            a.perm
+        } & 7;
+        if bits & want == want {
+            Ok(())
+        } else {
+            Err(Errno::EACCES)
+        }
+    }
+
+    fn may_ino<C: ContentStore, L: LogFile>(
+        &self,
+        ws: &Workspace<C, L>,
+        ino: Ino,
+        want: u32,
+    ) -> R<()> {
+        match self.creds {
+            None => Ok(()),
+            Some(_) => self.may(&ws.getattr(ino)?, want),
+        }
+    }
+
+    /// Unchecked, root, or the owner of `a`.
+    fn owns(&self, a: &Attr) -> bool {
+        self.creds
+            .as_ref()
+            .is_none_or(|c| c.uid == 0 || c.uid == a.uid)
+    }
+
+    /// Removing (or renaming away, or replacing) `name` in `dir`: write and search on the
+    /// directory, and in a sticky one, owning the entry or the directory.
+    fn may_delete<C: ContentStore, L: LogFile>(
+        &self,
+        ws: &Workspace<C, L>,
+        dir: Ino,
+        name: &[u8],
+    ) -> R<()> {
+        if self.creds.is_none() {
+            return Ok(());
+        }
+        let d = ws.getattr(dir)?;
+        self.may(&d, MAY_WRITE | MAY_EXEC)?;
+        let e = ws.lookup(dir, name)?;
+        if d.perm & S_ISVTX != 0 && !self.owns(&d) && !self.owns(&e) {
+            return Err(Errno::EPERM);
+        }
+        Ok(())
+    }
+
+    fn may_rename<C: ContentStore, L: LogFile>(
+        &self,
+        ws: &Workspace<C, L>,
+        (odir, oname): (Ino, &[u8]),
+        (ndir, nname): (Ino, &[u8]),
+    ) -> R<()> {
+        if self.creds.is_none() {
+            return Ok(());
+        }
+        self.may_delete(ws, odir, oname)?;
+        self.may_ino(ws, ndir, MAY_WRITE | MAY_EXEC)?;
+        match ws.lookup(ndir, nname) {
+            Ok(_) => self.may_delete(ws, ndir, nname),
+            Err(_) => Ok(()),
+        }
+    }
+
+    /// The owner of a new entry in `dir`: what the client asked for (`~0`: inherit), or in a
+    /// checked session, the session's uid and a group it is in (`~0`: the directory's when it
+    /// is set-group-ID, else the session's).
+    fn new_owner<C: ContentStore, L: LogFile>(
+        &self,
+        ws: &Workspace<C, L>,
+        dir: Ino,
+        uid: u32,
+        gid: u32,
+    ) -> R<(u32, u32)> {
+        let Some(c) = &self.creds else {
+            return owner(ws, dir, uid, gid);
+        };
+        let d = ws.getattr(dir)?;
+        self.may(&d, MAY_WRITE | MAY_EXEC)?;
+        let setgid = d.perm & S_ISGID != 0;
+        let gid = if gid == NONUNAME {
+            if setgid { d.gid } else { c.gid }
+        } else if c.uid == 0 || c.in_group(gid) || (setgid && gid == d.gid) {
+            gid
+        } else {
+            return Err(Errno::EPERM);
+        };
+        Ok((c.uid, gid))
+    }
+
+    /// Checked sessions: a read or write needs a fid opened for it.
+    fn opened_for(&self, fid: u32, want: u32) -> R<()> {
+        match self.creds {
+            Some(_) if self.access.get(&fid).is_none_or(|a| a & want != want) => Err(Errno::EBADF),
+            _ => Ok(()),
         }
     }
 
@@ -349,7 +521,7 @@ impl P9Server {
                 let fid = need(d.u32())?;
                 let (_afid, _uname, _aname) = (need(d.u32())?, need(d.str())?, need(d.str())?);
                 let n_uname = d.u32().unwrap_or(NONUNAME);
-                let uid = n_uname;
+                let uid = self.creds.as_ref().map_or(n_uname, |c| c.uid);
                 self.new_fid(
                     fid,
                     Fid::Node {
@@ -376,6 +548,9 @@ impl P9Server {
                 let mut qids = Vec::with_capacity(n);
                 for i in 0..n {
                     let name = need(d.str())?;
+                    // Checked sessions: searching a directory needs its x bit (an error even
+                    // past the first name: a partial walk would read as ENOENT).
+                    self.may_ino(ws, ino, MAY_EXEC)?;
                     match ws.lookup(ino, name) {
                         Ok(a) => {
                             qids.push(qid_of(&a));
@@ -408,6 +583,13 @@ impl P9Server {
                 let (fid, flags) = (need(d.u32())?, need(d.u32())?);
                 let (ino, _) = self.node(fid)?;
                 let a = ws.getattr(ino)?;
+                let want = open_access(flags);
+                if self.creds.is_some() {
+                    if a.kind == Kind::Dir && want & MAY_WRITE != 0 {
+                        return Err(Errno::EISDIR);
+                    }
+                    self.may(&a, want)?;
+                }
                 if a.kind == Kind::File && flags & O_TRUNC != 0 && flags & O_ACCMODE != O_RDONLY {
                     ws.setattr(
                         ino,
@@ -419,14 +601,17 @@ impl P9Server {
                     .await?;
                 }
                 self.open(ws, fid, ino)?;
+                if self.creds.is_some() {
+                    self.access.insert(fid, want);
+                }
                 r.raw(&qid_of(&ws.getattr(ino)?)).u32(0);
             }
             TLCREATE => {
                 let fid = need(d.u32())?;
                 let name = need(d.str())?;
-                let (_flags, mode, gid) = (need(d.u32())?, need(d.u32())?, need(d.u32())?);
+                let (flags, mode, gid) = (need(d.u32())?, need(d.u32())?, need(d.u32())?);
                 let (dir, uid) = self.node(fid)?;
-                let (uid, gid) = owner(ws, dir, uid, gid)?;
+                let (uid, gid) = self.new_owner(ws, dir, uid, gid)?;
                 let a = ws.create(dir, name, Kind::File, mode, uid, gid, 0).await?;
                 self.fids.insert(
                     fid,
@@ -438,13 +623,17 @@ impl P9Server {
                     },
                 );
                 self.open(ws, fid, a.ino)?;
+                if self.creds.is_some() {
+                    // The creator gets the access it asked for, whatever the new mode says.
+                    self.access.insert(fid, open_access(flags));
+                }
                 r.raw(&qid_of(&a)).u32(0);
             }
             TSYMLINK => {
                 let fid = need(d.u32())?;
                 let (name, target, gid) = (need(d.str())?, need(d.str())?, need(d.u32())?);
                 let (dir, uid) = self.node(fid)?;
-                let (uid, gid) = owner(ws, dir, uid, gid)?;
+                let (uid, gid) = self.new_owner(ws, dir, uid, gid)?;
                 r.raw(&qid_of(&ws.symlink(dir, name, target, uid, gid).await?));
             }
             TMKNOD => {
@@ -457,13 +646,13 @@ impl P9Server {
                     need(d.u32())?,
                 );
                 let (dir, uid) = self.node(fid)?;
-                let (uid, gid) = owner(ws, dir, uid, gid)?;
+                let (uid, gid) = self.new_owner(ws, dir, uid, gid)?;
                 let kind = Kind::from_mode(mode).ok_or(Errno::EINVAL)?;
-                let rdev = if matches!(kind, Kind::CharDev | Kind::BlockDev) {
-                    makedev(major, minor)
-                } else {
-                    0
-                };
+                let device = matches!(kind, Kind::CharDev | Kind::BlockDev);
+                if device && self.creds.as_ref().is_some_and(|c| c.uid != 0) {
+                    return Err(Errno::EPERM);
+                }
+                let rdev = if device { makedev(major, minor) } else { 0 };
                 r.raw(&qid_of(
                     &ws.create(dir, name, kind, mode, uid, gid, rdev).await?,
                 ));
@@ -473,7 +662,7 @@ impl P9Server {
                 let name = need(d.str())?;
                 let (mode, gid) = (need(d.u32())?, need(d.u32())?);
                 let (dir, uid) = self.node(fid)?;
-                let (uid, gid) = owner(ws, dir, uid, gid)?;
+                let (uid, gid) = self.new_owner(ws, dir, uid, gid)?;
                 r.raw(&qid_of(&ws.mkdir(dir, name, mode, uid, gid).await?));
             }
             TRENAME => {
@@ -482,6 +671,7 @@ impl P9Server {
                 let (ino, _) = self.node(fid)?;
                 let (ndir, _) = self.node(dfid)?;
                 let (odir, oname) = ws.primary_link(ino).ok_or(Errno::ENOENT)?;
+                self.may_rename(ws, (odir, &oname), (ndir, name))?;
                 ws.rename(odir, &oname, ndir, name).await?;
             }
             TRENAMEAT => {
@@ -491,6 +681,7 @@ impl P9Server {
                 let nname = need(d.str())?;
                 let (odir, _) = self.node(ofid)?;
                 let (ndir, _) = self.node(nfid)?;
+                self.may_rename(ws, (odir, oname), (ndir, nname))?;
                 ws.rename(odir, oname, ndir, nname).await?;
             }
             TUNLINKAT => {
@@ -498,6 +689,7 @@ impl P9Server {
                 let name = need(d.str())?;
                 let flags = need(d.u32())?;
                 let (dir, _) = self.node(fid)?;
+                self.may_delete(ws, dir, name)?;
                 ws.unlink(dir, name, flags & AT_REMOVEDIR != 0).await?;
             }
             TLINK => {
@@ -505,6 +697,15 @@ impl P9Server {
                 let name = need(d.str())?;
                 let (dir, _) = self.node(dfid)?;
                 let (ino, _) = self.node(fid)?;
+                if self.creds.is_some() {
+                    self.may_ino(ws, dir, MAY_WRITE | MAY_EXEC)?;
+                    // protected_hardlinks: own the file, or may read and write it.
+                    let a = ws.getattr(ino)?;
+                    if !self.owns(&a) {
+                        self.may(&a, MAY_READ | MAY_WRITE)
+                            .map_err(|_| Errno::EPERM)?;
+                    }
+                }
                 ws.link(ino, dir, name).await?;
             }
             TREADLINK => {
@@ -535,6 +736,42 @@ impl P9Server {
                     nsec: need(d.u64())? as u32,
                 };
                 let (ino, _) = self.node(fid)?;
+                let mut mode = mode;
+                if let Some(c) = &self.creds {
+                    let a = ws.getattr(ino)?;
+                    let owner = self.owns(&a);
+                    if valid & SA_MODE != 0 && !owner {
+                        return Err(Errno::EPERM);
+                    }
+                    if valid & SA_UID != 0 && uid != a.uid && c.uid != 0 {
+                        return Err(Errno::EPERM);
+                    }
+                    if valid & SA_GID != 0
+                        && gid != a.gid
+                        && !(c.uid == 0 || owner && c.in_group(gid))
+                    {
+                        return Err(Errno::EPERM);
+                    }
+                    if valid & SA_SIZE != 0 {
+                        if a.kind == Kind::Dir {
+                            return Err(Errno::EISDIR);
+                        }
+                        if self.opened_for(fid, MAY_WRITE).is_err() {
+                            self.may(&a, MAY_WRITE)?;
+                        }
+                    }
+                    if valid & (SA_ATIME_SET | SA_MTIME_SET) != 0 && !owner {
+                        return Err(Errno::EPERM);
+                    }
+                    if valid & (SA_ATIME | SA_MTIME) != 0 && !owner {
+                        self.may(&a, MAY_WRITE)?;
+                    }
+                    // chmod by a non-root caller outside the file's group drops set-group-ID.
+                    let group = if valid & SA_GID != 0 { gid } else { a.gid };
+                    if c.uid != 0 && !c.in_group(group) {
+                        mode &= !S_ISGID;
+                    }
+                }
                 let time = |set: u32, explicit: u32, t: Timespec| {
                     (valid & set != 0).then_some(if valid & explicit != 0 {
                         TimeSet::At(t)
@@ -556,6 +793,9 @@ impl P9Server {
                 let (fid, newfid) = (need(d.u32())?, need(d.u32())?);
                 let name = need(d.str())?;
                 let (ino, _) = self.node(fid)?;
+                if !name.is_empty() {
+                    self.may_xattr(ws, ino, name, false)?;
+                }
                 let data = if name.is_empty() {
                     let mut list = Vec::new();
                     for n in ws.listxattr(ino)? {
@@ -577,6 +817,7 @@ impl P9Server {
                 let name = need(d.str())?.to_vec();
                 let (size, flags) = (need(d.u64())?, need(d.u32())?);
                 let (ino, _) = self.node(fid)?;
+                self.may_xattr(ws, ino, &name, true)?;
                 if size > XATTR_SIZE_MAX {
                     return Err(Errno::ENOSPC);
                 }
@@ -660,6 +901,7 @@ impl P9Server {
                     Some(Fid::Node {
                         ino, open: true, ..
                     }) => {
+                        self.opened_for(fid, MAY_READ)?;
                         let mut buf = vec![0; count];
                         let n = ws.read(*ino, offset, &mut buf).await?;
                         buf.truncate(n);
@@ -677,6 +919,9 @@ impl P9Server {
                 let fid = need(d.u32())?;
                 let (offset, count) = (need(d.u64())?, need(d.u32())? as usize);
                 let data = need(d.bytes(count))?;
+                if matches!(self.fids.get(&fid), Some(Fid::Node { open: true, .. })) {
+                    self.opened_for(fid, MAY_WRITE)?;
+                }
                 let n = match self.fids.get_mut(&fid) {
                     Some(Fid::Node {
                         ino, open: true, ..
@@ -703,10 +948,13 @@ impl P9Server {
                 let fid = need(d.u32())?;
                 let (ino, _) = self.node(fid)?;
                 let res = match ws.primary_link(ino) {
-                    Some((dir, name)) => {
-                        let is_dir = ws.getattr(ino)?.kind == Kind::Dir;
-                        ws.unlink(dir, &name, is_dir).await
-                    }
+                    Some((dir, name)) => match self.may_delete(ws, dir, &name) {
+                        Ok(()) => {
+                            let is_dir = ws.getattr(ino)?.kind == Kind::Dir;
+                            ws.unlink(dir, &name, is_dir).await
+                        }
+                        Err(e) => Err(e),
+                    },
                     None => Err(Errno::ENOENT),
                 };
                 self.clunk(ws, fid).await?; // clunked even if the remove failed
@@ -748,11 +996,40 @@ impl P9Server {
         Ok(())
     }
 
+    /// Checked sessions: reading (`set` false) or setting an extended attribute `name` of `ino`.
+    /// `user.` ones follow the file's mode, `system.` ones (ACLs) need its owner to set them,
+    /// `trusted.` ones root; others (`security.`) may be read by anyone, set only by root.
+    fn may_xattr<C: ContentStore, L: LogFile>(
+        &self,
+        ws: &Workspace<C, L>,
+        ino: Ino,
+        name: &[u8],
+        set: bool,
+    ) -> R<()> {
+        let Some(c) = &self.creds else {
+            return Ok(());
+        };
+        if c.uid == 0 {
+            return Ok(());
+        }
+        let a = ws.getattr(ino)?;
+        if name.starts_with(b"user.") {
+            return self.may(&a, if set { MAY_WRITE } else { MAY_READ });
+        }
+        let root_only = name.starts_with(b"trusted.") || set && !name.starts_with(b"system.");
+        if root_only || set && !self.owns(&a) {
+            Err(Errno::EPERM)
+        } else {
+            Ok(())
+        }
+    }
+
     async fn clunk<C: ContentStore, L: LogFile>(
         &mut self,
         ws: &mut Workspace<C, L>,
         fid: u32,
     ) -> R<()> {
+        self.access.remove(&fid);
         match self.fids.remove(&fid) {
             Some(Fid::Node {
                 ino, open: true, ..

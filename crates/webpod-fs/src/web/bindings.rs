@@ -6,7 +6,9 @@
 //! changes must be forwarded to the agent (`FsNotify`), all of them to `pod.fs.watch()`.
 //! Other tabs of the pod are served through `forClient(id)`: a view with its own 9P session,
 //! whose changes are recorded as `"page:<id>"` and `"guest:<id>"` (docs/design/workspace-fs.md
-//! §4).
+//! §4). Host processes get `forHost(id, uid, gid, groups)`: a 9P session checked against that
+//! identity, whose changes are recorded as `"host:<id>"` (
+//! §2.3).
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -26,7 +28,7 @@ use super::{HttpRangeFetcher, ImageFetcher, VolumeLock};
 use crate::blk_server::BlkServer;
 use crate::device::BlockDevice;
 use crate::image::{LazyImage, PackedFetcher};
-use crate::p9::P9Server;
+use crate::p9::{Creds, P9Server};
 use crate::snapshot::{
     ChunkSink, ChunkSource, LoadedRam, Manifest, RamSink, RamSource, SnapshotInfo, Snapshots,
     Tracked, check_binding, export_snapshot, import_packed, import_snapshot, import_volume,
@@ -55,8 +57,12 @@ type R<T> = Result<T, Errno>;
 struct Inner {
     pod: String,
     ws: RefCell<Option<Ws>>,
-    /// The 9P sessions by client: `""` this tab's guest, else another tab's (`forClient`).
+    /// The 9P sessions by client: `""` this tab's guest, `"host:<id>"` a host process's
+    /// (`forHost`), else another tab's (`forClient`).
     p9: RefCell<HashMap<String, P9Server>>,
+    /// The identity a host process's session is checked against, by client (sessions are made
+    /// with it whenever they are made: after `p9Reset` too).
+    creds: RefCell<HashMap<String, Creds>>,
     /// The largest 9P message (what new sessions are made with).
     msize: u32,
     lock: RefCell<Option<VolumeLock>>,
@@ -118,6 +124,14 @@ impl Inner {
             lock: RefCell::new(lock),
             fifo: Fifo::default(),
             events: RefCell::new(Vec::new()),
+            creds: RefCell::new(HashMap::new()),
+        }
+    }
+
+    fn new_session(&self, client: &str) -> P9Server {
+        match self.creds.borrow().get(client) {
+            Some(c) => P9Server::with_creds(self.msize, c.clone()),
+            None => P9Server::new(self.msize),
         }
     }
 
@@ -138,7 +152,7 @@ impl Inner {
             .p9
             .borrow_mut()
             .remove(client)
-            .unwrap_or_else(|| P9Server::new(self.msize));
+            .unwrap_or_else(|| self.new_session(client));
         let (mut ws, p9, res) = f(ws, p9).await;
         let mut ev = self.events.borrow_mut();
         ev.extend(ws.take_events().into_iter().map(|e| (origin.clone(), e)));
@@ -155,12 +169,15 @@ pub struct WorkspaceFs {
     ephemeral: Ephemeral,
     /// Another tab served through this view (`forClient`), or None for this one.
     client: Option<String>,
+    /// A host process's view (`forHost`): `client` is `"host:<id>"`, its origin too.
+    host: bool,
 }
 
 impl WorkspaceFs {
     /// The origin of page changes made through this view.
     fn page(&self) -> String {
         match &self.client {
+            Some(c) if self.host => c.clone(),
             Some(c) => format!("page:{c}"),
             None => "page".into(),
         }
@@ -169,6 +186,7 @@ impl WorkspaceFs {
     /// The origin of guest changes made through this view's 9P session.
     fn guest(&self) -> String {
         match &self.client {
+            Some(c) if self.host => c.clone(),
             Some(c) => format!("guest:{c}"),
             None => "guest".into(),
         }
@@ -232,6 +250,7 @@ impl WorkspaceFs {
             inner: Rc::new(inner),
             ephemeral,
             client: None,
+            host: false,
         })
     }
 
@@ -288,6 +307,7 @@ impl WorkspaceFs {
             inner: Rc::new(inner),
             ephemeral: Ephemeral::No,
             client: None,
+            host: false,
         })
     }
 
@@ -299,6 +319,26 @@ impl WorkspaceFs {
             inner: self.inner.clone(),
             ephemeral: self.ephemeral,
             client: Some(client),
+            host: false,
+        }
+    }
+
+    /// The view serving host process `id` (its 9P session): every request is checked against
+    /// `uid`, `gid` and `groups` (supplementary), whatever its `Tattach` claims, as the
+    /// guest's kernel checks a guest process's; uid 0 is root. Its changes are recorded as
+    /// `"host:<id>"`. `p9Reset` ends the session.
+    #[wasm_bindgen(js_name = forHost)]
+    pub fn for_host(&self, id: String, uid: u32, gid: u32, groups: Vec<u32>) -> WorkspaceFs {
+        let client = format!("host:{id}");
+        self.inner
+            .creds
+            .borrow_mut()
+            .insert(client.clone(), Creds { uid, gid, groups });
+        WorkspaceFs {
+            inner: self.inner.clone(),
+            ephemeral: self.ephemeral,
+            client: Some(client),
+            host: true,
         }
     }
 

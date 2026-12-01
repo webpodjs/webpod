@@ -699,3 +699,197 @@ fn adopted_session_keeps_the_fids_of_what_exists() {
         .ok(TUNLINKAT);
     assert_eq!(r.read(1, 0, 100), b"synced");
 }
+
+/// A host process's session: checked against its identity (uid 1000, gid 1000, also in 50).
+fn checked_session(c: &mut Client, uid: u32) -> P9Server {
+    let creds = Creds {
+        uid,
+        gid: 1000,
+        groups: vec![50],
+    };
+    let mut b = P9Server::with_creds(65536, creds);
+    as_session(c, &mut b, |c| {
+        c.call(TVERSION, &body![u32b(1 << 20), s(b"9P2000.L")])
+            .ok(TVERSION);
+        // Claims root: ignored.
+        c.call(
+            TATTACH,
+            &body![u32b(0), u32b(NOFID), s(b"root"), s(b""), u32b(0)],
+        )
+        .ok(TATTACH);
+    });
+    b
+}
+
+/// chown and chmod through the (unchecked) guest session.
+fn set_owner(c: &mut Client, path: &[&[u8]], uid: u32, gid: u32, mode: u32) {
+    c.walk(0, 90, path).ok(TWALK);
+    let valid = 0x1 | 0x2 | 0x4;
+    c.call(
+        TSETATTR,
+        &body![
+            u32b(90),
+            u32b(valid),
+            u32b(mode),
+            u32b(uid),
+            u32b(gid),
+            u64b(0),
+            u64b(0),
+            u64b(0),
+            u64b(0),
+            u64b(0)
+        ],
+    )
+    .ok(TSETATTR);
+    c.clunk(90);
+}
+
+fn mkdir(c: &mut Client, name: &[u8]) {
+    c.call(TMKDIR, &body![u32b(0), s(name), u32b(0o755), u32b(1000)])
+        .ok(TMKDIR);
+}
+
+fn getattr_owner(c: &mut Client, path: &[&[u8]]) -> (u32, u32, u32) {
+    c.walk(0, 91, path).ok(TWALK);
+    let r = c.call(TGETATTR, &body![u32b(91), u64b(0x7ff)]).ok(TGETATTR);
+    c.clunk(91);
+    let at = |o: usize| u32::from_le_bytes(r[o..o + 4].try_into().unwrap());
+    // valid[8] qid[13] mode[4] uid[4] gid[4]
+    (at(21), at(25), at(29))
+}
+
+const EACCES: u32 = 13;
+const EPERM: u32 = 1;
+const EBADF: u32 = 9;
+
+#[test]
+fn host_sessions_are_checked_against_their_identity() {
+    let mut c = Client::new();
+    set_owner(&mut c, &[], 1000, 1000, 0o755);
+    c.create(0, 1, b"secret", b"root only");
+    c.clunk(1);
+    set_owner(&mut c, &[b"secret"], 0, 0, 0o600);
+    mkdir(&mut c, b"private");
+    set_owner(&mut c, &[b"private"], 0, 0, 0o700);
+    c.create(0, 1, b"group", b"for group 50");
+    c.clunk(1);
+    set_owner(&mut c, &[b"group"], 0, 50, 0o640);
+    mkdir(&mut c, b"tmp");
+    set_owner(&mut c, &[b"tmp"], 0, 0, 0o1777);
+    let mut host = checked_session(&mut c, 1000);
+    as_session(&mut c, &mut host, |c| {
+        // Reading a root file of mode 0600, searching a root directory of mode 0700: EACCES.
+        c.walk(0, 1, &[b"secret"]).ok(TWALK);
+        assert_eq!(c.call(TLOPEN, &body![u32b(1), u32b(0)]).err(), EACCES);
+        c.clunk(1);
+        assert_eq!(c.walk(0, 1, &[b"private", b"anything"]).err(), EACCES);
+        // Group 50 (supplementary) may read the group file, not write it.
+        c.walk(0, 1, &[b"group"]).ok(TWALK);
+        assert_eq!(c.call(TLOPEN, &body![u32b(1), u32b(2)]).err(), EACCES);
+        c.call(TLOPEN, &body![u32b(1), u32b(0)]).ok(TLOPEN);
+        assert_eq!(c.read(1, 0, 100), b"for group 50");
+        // Opened read-only: no writes through the fid.
+        let w = c.call(TWRITE, &body![u32b(1), u64b(0), u32b(1), [b'x']]);
+        assert_eq!(w.err(), EBADF);
+        // Not the owner: no chmod, no chown.
+        let setattr = |valid: u32, mode: u32, uid: u32| {
+            body![
+                u32b(1),
+                u32b(valid),
+                u32b(mode),
+                u32b(uid),
+                u32b(0),
+                u64b(0),
+                u64b(0),
+                u64b(0),
+                u64b(0),
+                u64b(0)
+            ]
+        };
+        assert_eq!(c.call(TSETATTR, &setattr(0x1, 0o666, 0)).err(), EPERM);
+        assert_eq!(c.call(TSETATTR, &setattr(0x2, 0, 1000)).err(), EPERM);
+        c.clunk(1);
+        // Creating in the root (0755, owned by 1000): owned by the
+        // session's uid whatever Tattach said, in its group; a group it is not in: EPERM.
+        c.create(0, 1, b"mine", b"host");
+        c.clunk(1);
+        c.walk(0, 1, &[]).ok(TWALK);
+        let other_group = c.call(
+            TLCREATE,
+            &body![u32b(1), s(b"theirs"), u32b(0o102), u32b(0o644), u32b(7)],
+        );
+        assert_eq!(other_group.err(), EPERM);
+        c.clunk(1);
+        // A sticky directory: its own files may be removed, others' not.
+        c.walk(0, 2, &[b"tmp"]).ok(TWALK);
+        c.walk(2, 1, &[]).ok(TWALK);
+        c.call(
+            TLCREATE,
+            &body![
+                u32b(1),
+                s(b"own"),
+                u32b(0o102),
+                u32b(0o644),
+                u32b(0xffff_ffff)
+            ],
+        )
+        .ok(TLCREATE);
+        c.clunk(1);
+        c.call(TUNLINKAT, &body![u32b(2), s(b"own"), u32b(0)])
+            .ok(TUNLINKAT);
+    });
+    assert_eq!(getattr_owner(&mut c, &[b"mine"]), (0o100644, 1000, 1000));
+    // Someone else's file in the sticky directory.
+    c.walk(0, 3, &[b"tmp"]).ok(TWALK);
+    c.walk(3, 4, &[]).ok(TWALK);
+    c.call(
+        TLCREATE,
+        &body![u32b(4), s(b"theirs"), u32b(0o102), u32b(0o666), u32b(0)],
+    )
+    .ok(TLCREATE);
+    c.clunk(4);
+    c.clunk(3);
+    set_owner(&mut c, &[b"tmp", b"theirs"], 2000, 2000, 0o666);
+    as_session(&mut c, &mut host, |c| {
+        assert_eq!(
+            c.call(TUNLINKAT, &body![u32b(2), s(b"theirs"), u32b(0)])
+                .err(),
+            EPERM
+        );
+        // Nor renamed away.
+        let r = c.call(
+            TRENAMEAT,
+            &body![u32b(2), s(b"theirs"), u32b(0), s(b"stolen")],
+        );
+        assert_eq!(r.err(), EPERM);
+        // A file it may not write: no truncation by path either.
+        c.walk(0, 1, &[b"secret"]).ok(TWALK);
+        let trunc = body![
+            u32b(1),
+            u32b(0x8),
+            u32b(0),
+            u32b(0),
+            u32b(0),
+            u64b(0),
+            u64b(0),
+            u64b(0),
+            u64b(0),
+            u64b(0)
+        ];
+        assert_eq!(c.call(TSETATTR, &trunc).err(), EACCES);
+        c.clunk(1);
+    });
+    // A root session reads what the user's may not; the guest's session is not checked.
+    let mut root = checked_session(&mut c, 0);
+    as_session(&mut c, &mut root, |c| {
+        c.walk(0, 1, &[b"secret"]).ok(TWALK);
+        c.call(TLOPEN, &body![u32b(1), u32b(0)]).ok(TLOPEN);
+        assert_eq!(c.read(1, 0, 100), b"root only");
+        c.clunk(1);
+        assert_eq!(c.walk(0, 1, &[b"private"]).ok(TWALK).len(), 2 + 13);
+        c.clunk(1);
+    });
+    c.walk(0, 1, &[b"secret"]).ok(TWALK);
+    c.call(TLOPEN, &body![u32b(1), u32b(2)]).ok(TLOPEN);
+    c.clunk(1);
+}
