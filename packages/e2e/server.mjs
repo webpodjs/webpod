@@ -42,6 +42,7 @@ const echo = createEchoHandler({ caPem: certs.ca });
 const staticHandler = createStaticHandler({
   roots: [here('./fixtures'), ...(process.env.WEBPOD_E2E_ROOTS ?? '').split(delimiter).filter(Boolean)],
   sdkDist,
+  prefixes: { '/host-exec': here('../host-exec') },
 });
 
 const addresses = host === 'localhost' ? ['127.0.0.1', '::1'] : [host];

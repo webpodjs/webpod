@@ -30,6 +30,11 @@ export interface HostExecOptions {
   workerUrl?: string;
   /** Read-only tree mounted at "/" in host processes (npm and the like), or a URL to fetch it from. */
   tree?: SharedArrayBuffer | ArrayBuffer | string;
+  /**
+   * Node's lib (the Worker's node-lib.json), fetched once and shared by every Worker instead of each
+   * fetching and holding its own copy. Default: node-lib.json next to `workerUrl`; false: each Worker fetches it.
+   */
+  sources?: string | false;
   /** Booted Workers kept ready for the next process. Default 1. */
   pool?: number;
   /** Host processes alive at once; more wait for one to exit. Default 8, 4 on constrained devices. */
@@ -315,7 +320,11 @@ export class HostExecController implements PodHostExec {
   async #boot(): Promise<HostWorker> {
     const sessions = this.#sessions!;
     const client = `h${++this.#clients}`;
-    const [session, tree] = await Promise.all([sessions.open(client, { uid: this.#o.uid ?? 0, gid: this.#o.gid ?? 0 }), this.#loadTree()]);
+    const [session, tree, sources] = await Promise.all([
+      sessions.open(client, { uid: this.#o.uid ?? 0, gid: this.#o.gid ?? 0 }),
+      this.#loadTree(),
+      this.#loadSources(),
+    ]);
     if (this.#disposed) {
       session.close();
       throw new WebPodError("DISPOSED", "pod has been disposed");
@@ -354,6 +363,7 @@ export class HostExecController implements PodHostExec {
       ctl: rec.ctl,
       pids: this.#pids,
       ...(tree ? { tree } : {}),
+      ...(sources ? { sources } : {}),
       ...(this.#o.workerOptions ? { options: this.#o.workerOptions } : {}),
     });
     try {
@@ -368,15 +378,31 @@ export class HostExecController implements PodHostExec {
   #loadTree(): Promise<SharedArrayBuffer | ArrayBuffer | undefined> {
     const t = this.#o.tree;
     if (typeof t !== "string") return Promise.resolve(t);
-    this.#tree ??= fetch(t).then(async (r) => {
-      if (!r.ok) throw new WebPodError("ENGINE_UNAVAILABLE", `host-exec tree ${t}: HTTP ${r.status}`);
-      // One copy shared by every process.
-      const bytes = new Uint8Array(await r.arrayBuffer());
-      const sab = new SharedArrayBuffer(bytes.length);
-      new Uint8Array(sab).set(bytes);
-      return sab;
-    });
+    this.#tree ??= fetchShared(t, "tree");
     return this.#tree;
+  }
+
+  /** node-lib.json once for every Worker of the page; when that fails, each Worker fetches its own. */
+  #loadSources(): Promise<SharedArrayBuffer | undefined> {
+    const s = this.#o.sources;
+    if (s === false) return Promise.resolve(undefined);
+    let url: string;
+    try {
+      url = s ?? new URL("node-lib.json", new URL(this.#o.workerUrl!, globalThis.location?.href)).href;
+    } catch {
+      return Promise.resolve(undefined);
+    }
+    // Every pod of the page shares one copy.
+    let p = SOURCES.get(url);
+    if (!p) {
+      p = fetchShared(url, "sources");
+      SOURCES.set(url, p);
+      p.catch(() => SOURCES.delete(url));
+    }
+    return p.catch((e) => {
+      this.#log("warn", `host-exec: ${(e as Error).message}; each Worker loads its own`);
+      return undefined;
+    });
   }
 
   #onWorker(rec: HostWorker, m: WorkerToPage): void {
@@ -389,7 +415,8 @@ export class HostExecController implements PodHostExec {
       case "kill": {
         const e = this.#table.get(m.pid);
         if (e) e.kill(signalName(m.type === "kill" ? m.signal : "SIGKILL"));
-        else this.#gone.add(m.pid);
+        // A kill can overtake the child's start; a reap comes after its exit.
+        else if (m.type === "kill") this.#gone.add(m.pid);
         return;
       }
       default:
@@ -556,6 +583,18 @@ export class HostExecController implements PodHostExec {
 }
 
 const pow2 = (n: number) => 2 ** Math.ceil(Math.log2(n));
+
+const SOURCES = new Map<string, Promise<SharedArrayBuffer>>();
+
+/** One copy of a resource that every process reads. */
+async function fetchShared(url: string, what: string): Promise<SharedArrayBuffer> {
+  const r = await fetch(url);
+  if (!r.ok) throw new WebPodError("ENGINE_UNAVAILABLE", `host-exec ${what} ${url}: HTTP ${r.status}`);
+  const bytes = new Uint8Array(await r.arrayBuffer());
+  const sab = new SharedArrayBuffer(bytes.length);
+  new Uint8Array(sab).set(bytes);
+  return sab;
+}
 
 function writeSync(ctl: SharedArrayBuffer, res: SyncResult, segs: [number, Uint8Array][]): void {
   let out = segs;
