@@ -5,6 +5,13 @@ import { impls } from "./impls.js";
 
 Object.assign(impls, {
   wasi: (ctx) => {
+    // A wasm file's compiled Module, shared by the page's processes (ctx.host.wasmModule, keyed by path, size and
+    // mtime): for the runners of substitutes.js (RUNNERS: TS 7's 54 MB tsc.wasm), which load node:wasi first.
+    globalThis[Symbol.for("webpod.wasm.module")] ??= (path) => {
+      const vfs = ctx.host.vfs, st = vfs.stat(path, true);
+      const compile = () => { const fd = vfs.open(path, 0, 0); try { return new WebAssembly.Module(vfs.readAll(fd)); } finally { vfs.close(fd); } };
+      return ctx.host.wasmModule ? ctx.host.wasmModule(path + ":" + st.size + ":" + st.mtimeMs, compile) : compile();
+    };
     function WASI(args, env, preopens, stdio) {
       const envObj = {};
       for (const kv of env) { const i = kv.indexOf("="); envObj[kv.slice(0, i)] = kv.slice(i + 1); }

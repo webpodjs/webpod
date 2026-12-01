@@ -18,8 +18,33 @@ export const EXEC = [
   // @pnpm/wasm's entries of the same version (SCRIPT below; none for an older pnpm: it runs in the guest).
   { test: /(?:^|\/)(?:@pnpm\/exe\.[^/]+|pnpm)\/(?:pnpm|pn)$/, pkg: (p) => p.replace(/\/[^/]+$/, "/package.json"), use: "@pnpm/wasm", bin: "dist/pnpm.mjs" },
   { test: /(?:^|\/)(?:@pnpm\/exe\.[^/]+|pnpm)\/(?:pnpx|pnx)$/, pkg: (p) => p.replace(/\/[^/]+$/, "/package.json"), use: "@pnpm/wasm", bin: "dist/pnpx.mjs" },
+  // TypeScript 7's tsc (Go): TypeScript's own wasip1 build of the same version, @typescript/typescript-wasip1-wasm
+  // (a lib/tsc.wasm, no runner: TSGO is). It exists for the 7.1 nightlies only: 7.0.x runs in the guest. Single
+  // threaded, no file watcher, stdin at EOF: --watch, --lsp and --api run in the guest.
+  { test: /(?:^|\/)@typescript\/typescript-linux-x64(?:-musl)?\/lib\/tsc$/, pkg: (p) => p.replace(/\/lib\/tsc$/, "/package.json"), use: "@typescript/typescript-wasip1-wasm", runner: "TSGO", guest: /^(?:--watch|-w|--lsp|--api)$/, versionText: (v) => "Version " + v },
 ];
 
+// Runners of an EXEC substitute that has no bin of its own: node -e <runner> <package dir> <args...>, a host node
+// child as a bin would be.
+function tsgo() {
+  const [dir, ...args] = process.argv.slice(1);
+  const fs = require("fs");
+  const emit = process.emitWarning;
+  process.emitWarning = () => {};
+  const { WASI } = require("wasi");
+  process.emitWarning = emit;
+  // Go's wasm has one thread (GOMAXPROCS > 1: "newosproc" at start); its GC is about a quarter of the run time
+  // (I12-tsgo-wasm.md); its cwd is $PWD.
+  const env = { ...process.env, PWD: process.cwd() };
+  delete env.GOMAXPROCS;
+  env.GOGC ??= "300";
+  const wasi = new WASI({ version: "preview1", args: ["tsc", ...args], env, preopens: { "/": "/" }, returnOnExit: true });
+  const file = dir + "/lib/tsc.wasm";
+  // The Module the page's processes share (impl-wasi.js), else compiled here.
+  const module = globalThis[Symbol.for("webpod.wasm.module")]?.(file) ?? new WebAssembly.Module(fs.readFileSync(file));
+  process.exitCode = wasi.start(new WebAssembly.Instance(module, wasi.getImportObject()));
+}
+export const RUNNERS = { TSGO: "(" + tsgo.toString() + ")()" };
 
 // [addon path, wasm package, entry inside it, loader]: the addon's own package.json gives the version.
 export const NAPI = [
@@ -67,16 +92,19 @@ export function scriptSubstitute(argv, cwd, fs) {
 }
 
 /**
- * The executable substitute for `path` (its realpath `real`): null when the table has none, else the package to
- * run ({ pkg, version, bin }) or why not ({ reason }).
+ * The executable substitute for `path` (its realpath `real`, run with `args`): null when the table has none, else
+ * the package to run ({ pkg, version, bin | runner, versionText: what --version prints }) or why not ({ reason }).
  */
-export function execSubstitute(path, real, fs) {
+export function execSubstitute(path, real, fs, args = []) {
   for (const t of EXEC) {
     const hit = t.test.test(path) ? path : t.test.test(real) ? real : null;
     if (!hit) continue;
     let version;
     try { version = JSON.parse(fs.text(t.pkg(hit)) ?? "null")?.version; } catch {}
-    return version ? { pkg: t.use, version, bin: t.bin } : { reason: "no version for " + hit };
+    if (!version) return { reason: "no version for " + hit };
+    const arg = t.guest && args.slice(1).find((a) => t.guest.test(a));
+    if (arg) return { reason: arg + " (" + t.use + ")" };
+    return { pkg: t.use, version, bin: t.bin, runner: t.runner && RUNNERS[t.runner], versionText: (t.versionText ?? String)(version) };
   }
   return null;
 }
