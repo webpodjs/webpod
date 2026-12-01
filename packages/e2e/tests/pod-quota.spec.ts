@@ -1,0 +1,50 @@
+import type { Frame } from '@playwright/test';
+import { test, expect, type Page } from './fixtures';
+
+// WebKit gives a cross-origin frame a tenth of the top origin's quota (Playwright's WPE: 100 MB,
+// Safari and iOS: GBs), so a pod there fills its origin. A full origin is ENOSPC, in the guest and
+// for the page, not EIO; many small files, as npm extracts them, end with ENOSPC instead of waiting
+// for good;
+// then the workspace still works. Staged like pod-boot (scripts/stage-pod.sh).
+const enabled = !!process.env.WEBPOD_E2E_POD;
+
+async function podFrame(page: Page, pod: string): Promise<Frame> {
+  await page.goto(`/pod-frame/index.html?pod=${pod}`);
+  let frame: Frame | undefined;
+  await expect.poll(() => (frame = page.frames().find((f) => f.url().includes('/cross-origin/pod-live/'))) !== undefined).toBe(true);
+  const ready = await frame!.evaluate(() => (window as unknown as { __ready: Promise<{ error?: string; log?: string }> }).__ready);
+  expect(ready.error, ready.log).toBeUndefined();
+  return frame!;
+}
+
+test('a full storage quota in a cross-origin frame is ENOSPC, many small files too (WebKit)', async ({ page, browserName }) => {
+  test.skip(!enabled, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
+  test.skip(browserName !== 'webkit', 'only WebKit has a quota small enough to fill here');
+  test.setTimeout(300_000);
+  const frame = await podFrame(page, `e2e-quota-${Date.now()}`);
+  const sh = (cmd: string, ms: number) =>
+    frame.evaluate(([cmd, ms]) => Promise.race([(window as any).__sh(cmd), new Promise((res) => setTimeout(() => res(`TIMEOUT after ${ms} ms`), ms as number))]) as Promise<string>, [cmd, ms] as const);
+  const guest = await sh('dd if=/dev/urandom of=/workspace/big bs=1M count=160 2>&1; echo exit=$?; ls -l /workspace/big; rm -f /workspace/big', 120_000);
+  console.log('guest dd:', guest);
+  expect(guest).toMatch(/No space left on device/);
+  const pageWrite = await frame.evaluate(async () => {
+    const pod = (window as any).__pod;
+    const chunk = new Uint8Array(1 << 20);
+    crypto.getRandomValues(chunk.subarray(0, 65536));
+    let n = 0;
+    const body = new ReadableStream({ pull: (c) => (++n > 160 ? c.close() : c.enqueue(chunk.slice())) });
+    return pod.fs.writeFile('/workspace/big2', body).then(() => 'written', (e: { code?: string; message?: string }) => `${e.code}: ${e.message}`);
+  });
+  console.log('page write:', pageWrite);
+  expect(pageWrite).toMatch(/^ENOSPC/);
+  const t0 = Date.now();
+  const loop = await sh('mkdir -p /workspace/g; i=0; while [ $i -lt 3000 ]; do dd if=/dev/zero of=/workspace/g/f$i bs=65536 count=1 2>/tmp/dd.err || { echo "failed at $i: $(grep -v records /tmp/dd.err)"; break; }; i=$((i+1)); done; echo "end $i"', 150_000);
+  console.log(`small files: ${loop} (${Date.now() - t0} ms)`);
+  expect(loop).toMatch(/failed at \d+: .*No space left on device/);
+  const rm = await sh('rm -rf /workspace/g /workspace/big2 && echo removed', 60_000);
+  expect(rm).toBe('removed');
+  const again = await sh('dd if=/dev/zero of=/workspace/after bs=65536 count=1 conv=fsync 2>&1 | grep -v records; ls -l /workspace/after | cut -c1-40', 60_000);
+  console.log('write after rm:', again);
+  expect(again).toMatch(/65536/);
+  await frame.evaluate(() => (window as any).__pod.dispose());
+});

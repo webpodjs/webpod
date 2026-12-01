@@ -1,0 +1,12 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>webpod: a pod in a cross-origin frame</title>
+<script type="module">
+  // pod-live (its query: ?pod=<id>) in a cross-origin, cross-origin isolated iframe: 127.0.0.1 for a
+  // page on localhost, another site. Its storage is partitioned by this page's site, and WebKit gives
+  // it a tenth of the quota (Playwright's WPE: 100 MB). The test drives the frame's window.__sh.
+  const frame = document.createElement("iframe");
+  frame.allow = "cross-origin-isolated";
+  frame.src = `http://127.0.0.1:${location.port}/cross-origin/pod-live/index.html${location.search}`;
+  document.body.append(frame);
+</script>
