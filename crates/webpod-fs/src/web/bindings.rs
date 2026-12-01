@@ -1207,8 +1207,9 @@ impl BlockVolumes {
 
     /// Manifest id of the root image (to match a prefetch list, and in snapshot bindings). Kept
     /// from `open`: the root's server is lent out while it serves a request (a prefetch too).
-    /// Where `open` spent its time, ms per step (`"manifest 12, probe 3, cache 1, lock 2, data 30,
-    /// blank 1"`): the FS Worker logs it with its init timings.
+    /// Where `open` spent its time, ms per step (`"manifest 12, probe 3, lock 2, first 12, cache 1,
+    /// data 30, blank 1"`; manifest, probe and lock run at once, first is their wall time): the FS
+    /// Worker logs it with its init timings.
     #[wasm_bindgen(getter, js_name = openTimings)]
     pub fn open_timings(&self) -> String {
         self.open_timings.clone()
