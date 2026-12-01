@@ -2,9 +2,10 @@
 
 `node`, `npm` and `npx` can run in the browser's own JavaScript engine instead of in the pod's
 emulated Linux: a 154-package `npm install` takes 4 to 8 s (Firefox: 20 s) instead of 2 to 10
-minutes, and `vite dev` answers in 2 s and updates in 50 to 100 ms (numbers below). The pod stays the same: host
-processes use its files, its network and its ports, and every other program (a shell, `git`, a
-compiler) still runs in the guest. It is off by default; without `hostExec` nothing changes.
+minutes, and `vite dev` answers in 2 s and updates in 50 to 100 ms (numbers below). The pod stays
+the same: host processes use its files, its network and its ports, and every other program (a
+shell, `git`, a compiler) still runs in the guest. It is off by default; without `hostExec` nothing
+changes.
 
 This is an experimental feature of 0.2.0 (`hostExec`). Its API may change, and some of node is not
 there yet ("Known gaps").
@@ -19,7 +20,7 @@ node (v22.23.5), on webpod's bindings (`@webpodjs/host-exec`):
 | Files | the guest's `/workspace`, through the FS Worker and live: what the guest writes there is visible at once, and the other way round. `$HOME` (`/root`) and `/tmp` are shared with the guest when the image declares host shares (`node-fast`, below), read-only otherwise. The rest of `/` is a read-only tree with npm's files |
 | Network | sockets go through the pod's net Worker: the guest's routes, deny rules, CORS proxy and relay |
 | Ports | the guest's port space: a host process listening on 5173 holds that port in the guest too (`curl localhost:5173` there reaches it), and previews and `pod.fetch` reach it; a host process's `localhost:<port>` reaches the guest's servers |
-| Children | a node child (a script whose shebang is node, `sh -c` of one simple command that runs one) is another host process, a `fork()` child too, with its IPC channel; esbuild, rollup, rolldown and lightningcss run as their wasm builds; anything else (shell scripts, `git`, native programs) runs in the guest, with its stdio, exit code and signals passed through |
+| Children | a node child (a script whose shebang is node, `sh -c` of one simple command that runs one) is another host process, a `fork()` child too, with its IPC channel, and a `worker_threads` thread a Worker of its own; esbuild, rollup, rolldown and lightningcss run as their wasm builds; anything else (shell scripts, `git`, native programs) runs in the guest, with its stdio, exit code and signals passed through |
 | Exit | exit codes and signals as node's; a process that meets something host mode cannot do runs again in the guest if nothing visible happened yet, else it exits with code 70 (below) |
 
 Host processes start in two ways:
@@ -147,6 +148,7 @@ const pod = await Pod.boot({
 | `sources` | Node's lib, fetched once and shared by the Workers (default: `node-lib.json` next to the Worker) |
 | `pool` | Workers booted ahead for the next processes (default 1) |
 | `maxProcesses` | host processes at once; more wait (default 8, 4 on phones and small devices) |
+| `maxThreads` | their `worker_threads` threads at once; one more fails to start (default twice `maxProcesses`) |
 | `env` | their environment, under each spawn's own `env` (`PATH` and `HOME=/root` by default) |
 | `uid`, `gid` | the identity of the app's host processes (default 0:0) |
 | `execPath`, `commands` | node's path in the image (`/usr/local/bin/node`) and the commands that run as host node (`node`, `npm`, `npx`) |
@@ -204,12 +206,13 @@ guest's `/root` and `/tmp` are as in `node` (`packages/fs-worker/README.md`, "Ho
 
 ### Fallback tables
 
-A node program that host mode runs wrongly can be sent to the guest by name. The shim reads three
-tables, each `{ "guest": [pattern,...] }`:
+A node program that host mode runs wrongly can be sent to the guest by name, in three tables, each
+`{ "guest": [pattern,...] }`. The shim reads them for node started in the guest, and host
+processes for the node children they start (`npm test`, `npx vitest`):
 
 | Table | Written by |
 |---|---|
-| `/etc/webpod/host-exec.json` | the image: `next` (`AsyncLocalStorage` does not follow `await`), `**/node-gyp/**` (native builds) |
+| `/etc/webpod/host-exec.json` | the image: `next` (`AsyncLocalStorage` does not follow `await`), `**/node-gyp/**` (native builds) and what host mode does not run yet, each with its reason in `images/README.md` |
 | `/workspace/.webpod/host-exec.json` | the project |
 | `$HOME/.cache/webpod/host-exec-fallback.json` | the SDK: a program the shim started that fell back at run time is added, and runs in the guest from then on |
 
@@ -222,9 +225,8 @@ a path segment, `**` across). For example:
 { "guest": ["prisma", "@my-org/codegen", "/workspace/scripts/**"] }
 ```
 
-The tables are the shim's: they apply to node started in the guest. `pod.spawn` and the node
-children of host processes do not read them; use `WEBPOD_NODE: "guest"` in the spawn's `env`, which
-its children inherit.
+`pod.spawn` of node itself does not read them: give it `WEBPOD_NODE: "guest"` in its `env` (its
+children inherit it).
 
 ## Security
 
@@ -253,7 +255,7 @@ privileges: its OPFS and IndexedDB, same-origin requests with its cookies. So:
 
 | | Host processes |
 |---|---|
-| Process tree | one the app started has no pid in the guest (`ps` does not list it); one the shim started has the shim's pid |
+| Process tree | one the app started has no pid in the guest (`ps` does not list it); one the shim started has the shim's pid; when a host process ends, its children end with it, detached ones too (no init adopts them) |
 | Signals | a process the shim started gets its signals (Ctrl-C, `kill` in the guest): its handlers run; the app's host processes (`p.kill()`) and the node children of host processes end at any signal, as by the signal's default action; SIGSTOP and SIGTSTP do not stop them |
 | Terminal | the app's host processes have no TTY (`pty` runs in the guest): start interactive CLIs (`npm init`) from a terminal in the guest |
 | Environment | the app's host processes get `PATH`, `HOME`, `hostExec.env` and the spawn's `env`, not the image's environment |
@@ -261,7 +263,9 @@ privileges: its OPFS and IndexedDB, same-origin requests with its cookies. So:
 | File system | the same files; `fs.watch` reports the FS Worker's change events (the guest's, the page's and other processes' changes too), not inotify's |
 | Locks | `flock` excludes between guest processes, not between the guest and host processes |
 | IPC | `fork()` and `stdio: "ipc"` between host processes, `json` and `advanced` serialization; no handles (`send(message, socket)`); a child with a channel that would run in the guest makes its parent fall back |
-| Unix sockets | not yet: `listen(path)` and `connect(path)` fail with ENOTSUP |
+| Unix sockets | between host processes, on any path; a guest's socket file is ECONNREFUSED to a host process, and the other way round |
+| Threads | `worker_threads`: each thread a Worker of its own (about 170 ms to start), with `workerData`, ports, `receiveMessageOnPort`, `SHARE_ENV` and shared memory; `resourceLimits` are ignored, heap snapshots unsupported |
+| ES modules | `import` of a graph with a cycle falls back to the guest; `require()` of an ES module as node 22's (top-level await: `ERR_REQUIRE_ASYNC_MODULE`) |
 | Timing | `process.nextTick` and Promise ordering is close to node's, not exact; `AsyncLocalStorage` does not follow `await` |
 | Stacks | as node's on V8 (Chromium); on JavaScriptCore (Safari) `Error.stack` is JSC's, and an uncaught error is printed in V8's shape |
 | Native addons | only those with a wasm build host mode knows (rollup, rolldown, lightningcss; esbuild's binary), fetched from the npm registry into `/workspace/.webpod/cache/npm-wasm`; others (node-gyp builds) fall back |
@@ -269,12 +273,11 @@ privileges: its OPFS and IndexedDB, same-origin requests with its cookies. So:
 
 ## Known gaps
 
-Being worked on; the task that closes one updates this list when it is merged:
+The task that closes one updates this list when it is merged:
 
-- `worker_threads`: no `new Worker` yet (pnpm, vitest's `threads` pool, `module.register`
-  loaders such as tsx's).
-- Unix sockets between host processes.
-- `require()` of ES modules.
+- ES module graphs with an import cycle do not load on the host yet (they run in the guest).
+- Firefox delivers no `SharedArrayBuffer` over a `MessagePort` between Workers: there one crosses
+  between threads only in `workerData` and the messages sent before the thread starts.
 
 ## Performance
 
