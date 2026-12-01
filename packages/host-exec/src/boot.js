@@ -151,6 +151,12 @@ export function fatal(ctx, err, fromPromise) {
   let handled = false;
   try { handled = process._fatalException(err, fromPromise); } catch (e) { ctx.host.write(2, String(e?.stack ?? e) + "\n"); ctx.host.exit(7); return; }
   if (handled) return;
+  // Something host mode cannot do: the owner falls back to regular node.
+  if (err?.code === "ERR_WEBPOD_HOST_UNSUPPORTED" && ctx.host.fallback) {
+    ctx.loop.exiting = true;
+    ctx.host.fallback(String(err.message).replace(/^webpod: /, "").replace(/ \(WEBPOD_NODE=guest.*$/, ""));
+    return;
+  }
   let text;
   try {
     const [before, after] = ctx.enhanceStack ?? [];
