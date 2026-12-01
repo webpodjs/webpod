@@ -819,4 +819,5 @@ export const cases = [
   // ---- dns.resolve4 / resolve6: getaddrinfo's addresses, asynchronously; other record types fall back ----
   { name: "dns-resolve", args: ["-e", "const dns = require('dns'); let sync = true; dns.resolve4('invalid.invalid', (err, a) => console.log('callback', sync ? 'sync' : 'async', err && err.code, err && err.syscall, err && err.hostname)); sync = false"], stdout: "callback async ENOTFOUND queryA invalid.invalid\n" },
   { name: "dns-resolve-other", hostOnly: true, args: ["-e", "try { require('dns').resolveMx('example.com', () => {}) } catch (e) { console.log(e.code) }"], stdout: "ERR_WEBPOD_HOST_UNSUPPORTED\n" },
+  { name: "missing-binding", hostOnly: true, args: ["-e", "require('node:sqlite')"], fallback: { rerun: true }, stdout: "" },
 ];

@@ -47,7 +47,8 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
   const bindings = makeBindings(ctx);
   const getInternalBinding = (name) => {
     const b = bindings[name];
-    if (!b) throw new Error("No such binding: " + name);
+    // A binding of node's that host mode does not have (sqlite: node:sqlite): a fallback, not a crash.
+    if (!b) throw ctx.unsupported?.("node's internalBinding('" + name + "')") ?? new Error("No such binding: " + name);
     return typeof b === "function" ? (bindings[name] = b()) : b;
   };
   const getLinkedBinding = (name) => { throw new Error("No such binding: " + name); };
