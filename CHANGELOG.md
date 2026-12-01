@@ -18,6 +18,13 @@ every commit.
 
 ### Fixed
 
+- **The engine's JIT options apply**: the engine read
+  `jitThreshold`, `jitMaxModules` and `tbRegions` when its runtime started, before the boot
+  message set them, so a pod that `Pod.boot()` had prepared ahead (the default) always ran with
+  the built-in values. They are now read when the machine is built: a TB is compiled after 4000
+  runs instead of 1500 (npm and vite a few percent faster, otter's A/B), Firefox keeps at most
+  5000 modules (with 15000 it ran out of memory) and WebKit 3000 (below). Memory snapshots taken
+  before are unaffected (the settings are not bound).
 - **Safari and iOS: long builds in a pod no longer run the Web process out of memory**. JavaScriptCore did not count the code of the wasm modules the JIT compiles
   toward its garbage collection, so the ones it evicts were not collected: about 0.7 MB each,
   until WebKit ended the Web process at its memory limit (Playwright WebKit on Linux: `npm install`
