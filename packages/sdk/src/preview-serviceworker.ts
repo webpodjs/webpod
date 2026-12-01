@@ -213,7 +213,11 @@
 
   /** A request of client `id`, which no table names: served from its preview if it is one, else fetched. */
   async function byClient(request: Request, id: string, target: string): Promise<Response> {
-    const client = await sw.clients.get(id).catch(() => undefined);
+    // Window clients only: a preview document is one. clients.get() of a module Worker that is
+    // still fetching its imports (this request) waits until the Worker runs, which never happens
+    // (Firefox: the pod's Workers, booted in a page this worker controls, hung).
+    const windows = await sw.clients.matchAll({ type: "window" }).catch(() => [] as readonly Client[]);
+    const client = windows.find((c) => c.id === id);
     let base: string | null = null;
     try {
       base = client ? baseOf(new URL(client.url).pathname) : null;
