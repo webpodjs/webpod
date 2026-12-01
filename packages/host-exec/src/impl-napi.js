@@ -63,14 +63,11 @@ impls.process_methods = (ctx, b, ref) => {
     if (sub.loader === "parcel-watcher") { module.exports = parcelWatcherBinding(ctx); return; }
     // A project that declares swc wasm plugins, which @swc/wasm cannot run: to the guest now, before anything of the
     // program's happened (vite's plugin-react-swc transforms after its server listens: a fallback then ends with 70),
-    // and not as an error @swc/core's loader would catch.
+    // and not as an error @swc/core's loader would catch (forceFallback; after a side effect, in a thread or a child
+    // with IPC, the error).
     const plugins = sub.loader === "swc" && swcPluginsDeclared(ctx, readText);
     if (plugins) {
-      if (ctx.host.fallback && !ctx.host.effects) {
-        ctx.loop.exiting = true;
-        ctx.host.fallback("@swc/core's wasm plugins (" + plugins + ") with @swc/wasm");
-        for (const stop = new Int32Array(new SharedArrayBuffer(4)); ; ) Atomics.wait(stop, 0, 0);
-      }
+      ctx.host.forceFallback?.("@swc/core's wasm plugins (" + plugins + ") with @swc/wasm");
       throw fail(filename, "the project's swc wasm plugins (" + plugins + ")");
     }
     let dir = installed(sub.from, sub.pkg, sub.version);
@@ -161,37 +158,96 @@ function swcPluginsDeclared(ctx, readText) {
   }
 }
 
+// Options of a .swcrc that the call's replace whole rather than merge into (swc's Option fields, enums among them):
+// the others are merged field by field, the call's over the .swcrc's.
+const SWCRC_LEAVES = new Set(["env", "module", "minify", "sourceMaps", "isModule", "jsc.parser", "jsc.minify", "jsc.paths", "jsc.transform.optimizer", "jsc.transform.constModules"]);
+const swcMerge = (base, over, at = "") => {
+  if (over == null) return base;
+  if (base == null || typeof base !== "object" || typeof over !== "object" || Array.isArray(base) || Array.isArray(over) || SWCRC_LEAVES.has(at)) return over;
+  const out = { ...base };
+  for (const [k, v] of Object.entries(over)) out[k] = swcMerge(base[k], v, at ? at + "." + k : k);
+  return out;
+};
+// JSON with comments and trailing commas, as swc reads a .swcrc.
+const jsonc = (text) => JSON.parse(text.replace(/("(?:[^"\\]|\\.)*")|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, (m, s) => s ?? "").replace(/("(?:[^"\\]|\\.)*")|,(\s*[}\]])/g, (m, s, close) => s ?? close));
+
 // @swc/core's binding (its binding.d.ts) on the same version of @swc/wasm: swc's own build for wasm, the same
 // compiler with its options as an object instead of JSON in a Buffer, and no file system (transformFile and parseFile
-// read the file here). What it does not have (bundle, analyze, wasm plugins) is HostUnsupported: a fallback.
+// read the file here, and the .swcrc). What it does not have (bundle, analyze, wasm plugins; jsc.baseUrl and jsc.paths,
+// which need the files they map to) is HostUnsupported: a fallback.
 function swcBinding(ctx, wasm) {
+  const fs = ctx.requireBuiltin("fs"), nodePath = ctx.requireBuiltin("path");
   const unsupported = (what) => { throw ctx.unsupported?.("@swc/core's " + what + " with @swc/wasm") ?? new Error("webpod: @swc/core's " + what + " is not supported in host mode"); };
-  const options = (buf) => {
-    const o = buf == null ? {} : JSON.parse(String(buf));
-    if (o?.jsc?.experimental?.plugins?.length) unsupported("wasm plugins (jsc.experimental.plugins)");
+  // A .swcrc's config for the file (swc's Rc::into_config): of an array the first entry whose test matches the name
+  // and whose exclude does not, without them.
+  const configFor = (rc, filename) => {
+    const matches = (c) => {
+      const re = (p) => [].concat(p ?? []).map((s) => new RegExp(s));
+      return (!re(c.test).length || re(c.test).some((r) => r.test(filename))) && !re(c.exclude).some((r) => r.test(filename));
+    };
+    const strip = ({ test, exclude, $schema, ...c }) => c;
+    if (Array.isArray(rc)) {
+      if (filename == null) return {};
+      const c = rc.find(matches);
+      if (!c) throw new Error(".swcrc exists but not matched");
+      return strip(c);
+    }
+    if (filename != null && !matches(rc)) throw new Error("cannot process file because it's ignored by .swcrc");
+    return strip(rc);
+  };
+  // The options @swc/core's binding goes by (swc's read_config), which @swc/wasm reads no file for: for a file that
+  // exists, unless swcrc is false, the first .swcrc from its directory up to root (the working directory; past it with
+  // rootMode "upward"), over configFile's; else configFile's; the call's options over them. Without cwd and swcrcRoots,
+  // which @swc/wasm does not take.
+  const json = (buf) => (buf == null ? {} : JSON.parse(String(buf)));
+  const options = (buf, filename) => {
+    let o = json(buf);
+    const { cwd, swcrcRoots, swcrc, configFile, ...call } = o ?? {};
+    const load = (file) => { try { return jsonc(fs.readFileSync(file, "utf8")); } catch (e) { throw new Error("failed to read .swcrc file for input file at `" + filename + "`: " + e.message); } };
+    let base = typeof configFile === "string" ? configFor(load(configFile), filename) : null;
+    if (filename != null && swcrc !== false) {
+      // From the file's real path, as swc does (a name that is no file has no .swcrc).
+      const real = (p) => { try { return fs.realpathSync(p); } catch { return null; } };
+      const file = real(filename), root = real(nodePath.resolve(call.root ?? "."));
+      for (let dir = file && nodePath.dirname(file); dir; ) {
+        const rc = nodePath.join(dir, ".swcrc");
+        if (fs.existsSync(rc)) {
+          base = swcMerge(base, configFor(load(rc), filename));
+          break;
+        }
+        const up = nodePath.dirname(dir);
+        if ((dir === root && call.rootMode !== "upward") || up === dir) break;
+        dir = up;
+      }
+    }
+    o = { ...swcMerge(base ?? {}, call), swcrc: false };
+    if (o.jsc?.experimental?.plugins?.length) unsupported("wasm plugins (jsc.experimental.plugins)");
+    if (o.jsc?.baseUrl || (o.jsc?.paths && Object.keys(o.jsc.paths).length)) unsupported("jsc.baseUrl and jsc.paths");
     return o;
   };
   // A Program as stringifyProgram gives it: the Program, or { program, sourceContext }.
   const program = (json) => { const p = JSON.parse(json); return p && typeof p === "object" && !p.type && p.program ? p.program : p; };
   const input = (src, isModule) => (isModule ? program(src) : String(src));
-  const file = (path) => ctx.requireBuiltin("fs").readFileSync(path, "utf8");
+  const file = (path) => fs.readFileSync(path, "utf8");
+  // The file name the .swcrc is looked for from: the options' (@swc/core sets transformFile's to its path).
+  const named = (o) => json(o)?.filename;
   return {
     getTargetTriple: () => "wasm32-unknown-unknown",
     initCustomTraceSubscriber: () => {},
     newMangleNameCache: () => ({}),
-    transform: async (src, isModule, o) => wasm.transform(input(src, isModule), options(o)),
-    transformSync: (src, isModule, o) => wasm.transformSync(input(src, isModule), options(o)),
-    transformFile: async (path, isModule, o) => wasm.transform(file(path), options(o)),
-    transformFileSync: (path, isModule, o) => wasm.transformSync(file(path), options(o)),
-    parse: async (src, o) => JSON.stringify(await wasm.parse(String(src), options(o))),
-    parseSync: (src, o) => JSON.stringify(wasm.parseSync(String(src), options(o))),
-    parseFile: async (path, o) => JSON.stringify(await wasm.parse(file(path), options(o))),
-    parseFileSync: (path, o) => JSON.stringify(wasm.parseSync(file(path), options(o))),
-    print: async (json, o) => wasm.print(program(json), options(o)),
-    printSync: (json, o) => wasm.printSync(program(json), options(o)),
+    transform: async (src, isModule, o) => wasm.transform(input(src, isModule), options(o, named(o))),
+    transformSync: (src, isModule, o) => wasm.transformSync(input(src, isModule), options(o, named(o))),
+    transformFile: async (path, isModule, o) => wasm.transform(file(path), options(o, named(o))),
+    transformFileSync: (path, isModule, o) => wasm.transformSync(file(path), options(o, named(o))),
+    parse: async (src, o) => JSON.stringify(await wasm.parse(String(src), json(o))),
+    parseSync: (src, o) => JSON.stringify(wasm.parseSync(String(src), json(o))),
+    parseFile: async (path, o) => JSON.stringify(await wasm.parse(file(path), json(o))),
+    parseFileSync: (path, o) => JSON.stringify(wasm.parseSync(file(path), json(o))),
+    print: async (ast, o) => wasm.print(program(ast), options(o)),
+    printSync: (ast, o) => wasm.printSync(program(ast), options(o)),
     // extras.mangleNameCache (experimental): not kept between calls.
-    minify: async (code, o, isJson) => wasm.minify(isJson ? JSON.parse(String(code)) : String(code), options(o)),
-    minifySync: (code, o, isJson) => wasm.minifySync(isJson ? JSON.parse(String(code)) : String(code), options(o)),
+    minify: async (code, o, isJson) => wasm.minify(isJson ? JSON.parse(String(code)) : String(code), json(o)),
+    minifySync: (code, o, isJson) => wasm.minifySync(isJson ? JSON.parse(String(code)) : String(code), json(o)),
     bundle: async () => unsupported("bundle (spack)"),
     analyze: async () => unsupported("experimental_analyze"),
     Compiler: class Compiler {},
@@ -205,9 +261,11 @@ function swcBinding(ctx, wasm) {
 function parcelWatcherBinding(ctx) {
   const fs = ctx.requireBuiltin("fs"), path = ctx.requireBuiltin("path");
   const BATCH_MS = 50;
-  const filter = (opts) => {
-    const paths = opts?.ignorePaths ?? [], globs = (opts?.ignoreGlobs ?? []).map((g) => new RegExp(g));
-    return (p) => paths.some((x) => p === x || p.startsWith(x + "/")) || globs.some((r) => r.test(p));
+  // ignorePaths are absolute; an ignoreGlobs regular expression matches a path under dir relative to it, whole (the
+  // native watcher's regex_match).
+  const filter = (dir, opts) => {
+    const paths = opts?.ignorePaths ?? [], globs = (opts?.ignoreGlobs ?? []).map((g) => new RegExp("^(?:" + g + ")$"));
+    return (p) => paths.some((x) => p === x || p.startsWith(x + "/")) || (p.startsWith(dir + "/") && globs.some((r) => r.test(p.slice(dir.length + 1))));
   };
   const walk = (dir, ignored, out = new Map()) => {
     let list;
@@ -223,7 +281,7 @@ function parcelWatcherBinding(ctx) {
   const subs = [];
   return {
     subscribe(dir, fn, opts) {
-      const ignored = filter(opts);
+      const ignored = filter(dir, opts);
       let pending = new Map(), timer = null;
       const flush = () => {
         timer = null;
@@ -256,12 +314,12 @@ function parcelWatcherBinding(ctx) {
       return Promise.resolve();
     },
     writeSnapshot(dir, snapshot, opts) {
-      const files = walk(dir, filter(opts));
+      const files = walk(dir, filter(dir, opts));
       fs.writeFileSync(snapshot, JSON.stringify({ webpod: 1, dir, files: [...files] }));
       return Promise.resolve(snapshot);
     },
     getEventsSince(dir, snapshot, opts) {
-      const before = new Map(JSON.parse(fs.readFileSync(snapshot, "utf8")).files), now = walk(dir, filter(opts)), events = [];
+      const before = new Map(JSON.parse(fs.readFileSync(snapshot, "utf8")).files), now = walk(dir, filter(dir, opts)), events = [];
       for (const [p, v] of now) if (!before.has(p)) events.push({ path: p, type: "create" }); else if (before.get(p) !== v) events.push({ path: p, type: "update" });
       for (const p of before.keys()) if (!now.has(p)) events.push({ path: p, type: "delete" });
       return Promise.resolve(events);
