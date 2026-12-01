@@ -659,6 +659,9 @@ export const cases = [
   },
 
   // ---- process ----
+  // navigator.language: ICU's default locale, from LC_ALL, LC_MESSAGES or LANG (emscripten reads navigator.languages: sharp)
+  { name: "default-locale", env: { LC_MESSAGES: "de_DE.UTF-8", LANG: "fr_FR.UTF-8" }, args: ["-p", "[navigator.language, navigator.languages.join()]"], stdout: "[ 'de-DE', 'de-DE' ]\n" },
+  { name: "default-locale-c", env: { LANG: "C.UTF-8" }, args: ["-p", "navigator.language"], stdout: "en-US\n" },
   { name: "process", args: ["-e", "console.log(process.platform, process.arch, process.version.startsWith('v22.'), typeof process.pid, process.cwd().endsWith('/process'), process.env.FOO, require('path').basename(process.execPath))"], env: { FOO: "bar" }, stdout: "linux x64 true number true bar node\n" },
   { name: "process-chdir", files: { "sub/.keep": "" }, args: ["-e", "process.chdir('sub'); console.log(process.cwd().endsWith('/process-chdir/sub')); try { process.chdir('nope') } catch (e) { console.log(e.code) }"], stdout: "true\nENOENT\n" },
   { name: "process-hrtime", args: ["-e", "const a = process.hrtime.bigint(); const t = Date.now(); while (Date.now() - t < 20); const d = Number(process.hrtime.bigint() - a) / 1e6; console.log(d >= 15 && d < 2000, typeof performance.now())"], stdout: "true number\n" },

@@ -23,6 +23,17 @@ Object.assign(impls, {
     getCppHeapStatistics: () => ({}),
     setHeapSnapshotNearHeapLimit: () => {},
   }),
+  // ICU's default locale (navigator.language), as node takes it at start from the first of LC_ALL, LC_MESSAGES and LANG
+  // that is set: de_DE.UTF-8 is de-DE, C or POSIX en-US, an empty one und, none en-US. emscripten's environment asks for
+  // it (navigator.languages: @img/sharp-wasm32).
+  config: (ctx) => ({
+    getDefaultLocale: () => {
+      const v = ["LC_ALL", "LC_MESSAGES", "LANG"].map((k) => ctx.host.env[k]).find((x) => x !== undefined);
+      if (v === undefined) return "en-US";
+      const base = v.split(/[.@]/)[0], m = /^([a-zA-Z]{2,3})(?:_([a-zA-Z]{2}|\d{3}))?$/.exec(base);
+      return base === "C" || base === "POSIX" ? "en-US" : m ? m[1].toLowerCase() + (m[2] ? "-" + m[2].toUpperCase() : "") : "und";
+    },
+  }),
   // process.report: a minimal report of the guest (tools read the libc family from it, e.g. npm's
   // platform checks for optional dependencies). host.os.libc: { family: "glibc"|"musl", version }.
   report: (ctx) => {
