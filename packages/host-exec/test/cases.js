@@ -139,6 +139,46 @@ export const cases = [
   { name: "esm-import-in-eval", files: { "x.mjs": "export default 'from -e';" }, args: ["-e", "import('./x.mjs').then((m) => console.log(m.default))"], stdout: "from -e\n" },
   { name: "esm-import-in-vm", files: { "x.mjs": "export const v = 'vm';" }, args: ["-e", "const vm = require('vm'); vm.runInThisContext(\"import('./x.mjs')\", { importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER }).then((m) => console.log(m.v))"], stdout: "vm\n", stderr: /^(|[\s\S]*ExperimentalWarning[\s\S]*)$/ },
   { name: "esm-throw", files: { "main.mjs": "throw new RangeError('esm boom')" }, args: ["main.mjs"], code: 1, stderr: /RangeError: esm boom/ },
+  // ---- loader hooks (module.registerHooks, module.register): every module of an ESM graph goes through them ----
+  // A minimal TypeScript loader (tsx's way since Node 22.22.3: module.registerHooks, in the thread): type annotations
+  // and type-only import specifiers dropped. The entry, its static imports, a CommonJS one and an import() of it.
+  {
+    name: "esm-hooks-load",
+    files: {
+      "package.json": "{ \"type\": \"module\" }",
+      "register.mjs": "import { registerHooks } from 'node:module'; import { readFileSync } from 'node:fs'; registerHooks({ load(url, context, nextLoad) { if (!url.endsWith('.ts')) return nextLoad(url, context); const source = readFileSync(new URL(url), 'utf8').replace(/, type \\w+/g, '').replace(/: string/g, ''); return { format: 'module', source, shortCircuit: true }; } });",
+      "main.ts": "import { greet, type Greeting } from './greet.ts'; import cjs, { named } from './legacy.cjs'; const who: string = 'a,b'; console.log(greet(who), cjs.n, named, import.meta.filename.endsWith('/main.ts')); const later = await import('./later.ts'); console.log(later.v);",
+      "greet.ts": "export const greet = (s: string) => 'hello ' + s;",
+      "later.ts": "export const v: string = 'later';",
+      "legacy.cjs": "exports.n = 7; exports.named = 'named';",
+    },
+    args: ["--import", "./register.mjs", "main.ts"],
+    stdout: "hello a,b 7 named true\nlater\n",
+  },
+  // A resolve hook that maps a specifier to another file, for imports and import.meta.resolve.
+  {
+    name: "esm-hooks-resolve",
+    files: {
+      "register.mjs": "import { registerHooks } from 'node:module'; registerHooks({ resolve(specifier, context, nextResolve) { if (specifier === 'greeter') return { url: new URL('./impl/real.mjs', import.meta.url).href, shortCircuit: true }; return nextResolve(specifier, context); } });",
+      "main.mjs": "import { greet } from 'greeter'; console.log(greet(), import.meta.resolve('greeter').split('/').slice(-2).join('/'));",
+      "impl/real.mjs": "export const greet = () => 'resolved by the hook';",
+    },
+    args: ["--import", "./register.mjs", "main.mjs"],
+    stdout: "resolved by the hook impl/real.mjs\n",
+  },
+  // module.register: asynchronous hooks on node's hooks thread (a worker_threads Worker), asked synchronously.
+  {
+    name: "esm-hooks-register",
+    files: {
+      "package.json": "{ \"type\": \"module\" }",
+      "register.mjs": "import { register } from 'node:module'; register('./hooks.mjs', import.meta.url);",
+      "hooks.mjs": "import { readFile } from 'node:fs/promises'; export async function resolve(specifier, context, nextResolve) { if (specifier === 'greeter') return { url: new URL('./greet.ts', import.meta.url).href, shortCircuit: true }; return nextResolve(specifier, context); } export async function load(url, context, nextLoad) { if (!url.endsWith('.ts')) return nextLoad(url, context); const source = (await readFile(new URL(url), 'utf8')).replace(/: string/g, ''); return { format: 'module', source, shortCircuit: true }; }",
+      "main.ts": "import { greet } from 'greeter'; const who: string = 'thread'; console.log(greet(who));",
+      "greet.ts": "export const greet = (s: string) => 'hello ' + s + ' hooks';",
+    },
+    args: ["--import", "./register.mjs", "main.ts"],
+    stdout: "hello thread hooks\n",
+  },
   // ---- require(esm) (Node 22.12+): a synchronous ES module graph loaded by require() ----
   {
     name: "require-esm-mjs",

@@ -96,6 +96,16 @@ function markStackFrames(fn, id, names) {
 function routeEsmLoader(ctx) {
   const esm = ctx.internalBinding("webpod_esm");
   const L = ctx.requireBuiltin("internal/modules/esm/loader");
+  // module.register (node:module's, taken from here when node:module loads) and --experimental-loader: hooks on
+  // node's hooks thread, which webpod_esm then asks for every module.
+  const nodeRegister = L.register;
+  L.register = function register(...args) {
+    esm.customize();
+    return nodeRegister.apply(this, args);
+  };
+  const { Module } = ctx.requireBuiltin("internal/modules/cjs/loader");
+  if (Module.register === nodeRegister) Module.register = L.register;
+  if (!ctx.requireBuiltin("internal/modules/esm/utils").forceDefaultLoader() && ctx.requireBuiltin("internal/options").getOptionValue("--experimental-loader").length > 0) esm.customize();
   const get = L.getOrInitializeCascadedLoader;
   L.getOrInitializeCascadedLoader = () => {
     const loader = get();
