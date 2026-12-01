@@ -26,7 +26,14 @@ const REGEXP_FLAGS = "gimyuslvd".split("");
 const REGEXP_BITS = { g: 0, i: 1, m: 2, y: 3, u: 4, s: 5, l: 6, d: 7, v: 8 };
 
 const getter = (C, k) => Object.getOwnPropertyDescriptor(C.prototype, k).get;
-const brand = (f) => (v) => { try { f(v); return true; } catch { return false; } };
+// A brand check throws for every kind but its own: a TypeError, without a stack trace (most of its cost) when
+// Error.stackTraceLimit can be set.
+const brand = (f) => (v) => {
+  const limit = Error.stackTraceLimit;
+  let set = false;
+  try { Error.stackTraceLimit = 0; set = true; } catch {}
+  try { f(v); return true; } catch { return false; } finally { if (set) Error.stackTraceLimit = limit; }
+};
 const typedArrayTag = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Int8Array.prototype), Symbol.toStringTag).get;
 const abLength = getter(ArrayBuffer, "byteLength");
 const isArrayBuffer = brand((v) => abLength.call(v));
@@ -165,7 +172,19 @@ export function makeSerdes(toBuffer) {
       this.#ids.set(v, this.#nextId++);
       if (Array.isArray(v)) return this.#array(v);
       if (ArrayBuffer.isView(v)) return this.#view(v);
-      if (isArrayBuffer(v)) return this.#arrayBuffer(v);
+      // A plain object (the common case: a worker_threads message's envelope) without the brand checks below, each
+      // of which throws for it (napi-rs's / pnpm's wasm threads post one per system call: most of their time).
+      // Arguments, module namespaces and errors have another tag; a Map or a Set whose prototype was made
+      // Object.prototype is what this gets wrong.
+      const proto = Object.getPrototypeOf(v);
+      if ((proto === Object.prototype || proto === null) && Object.prototype.toString.call(v) === "[object Object]") return this.#plain(v);
+      return this.#branded(v);
+    }
+    #branded(v) {
+      // ArrayBuffer's byteLength getter throws for a SharedArrayBuffer (a message's usual one) with a message of its
+      // receiver: the tag says which of the two to check.
+      const tag = Object.prototype.toString.call(v);
+      if (tag !== "[object SharedArrayBuffer]" && isArrayBuffer(v)) return this.#arrayBuffer(v);
       if (isShared(v)) {
         const f = this._getSharedArrayBufferId;
         if (typeof f !== "function") throw this.#cloneError(v);
@@ -204,6 +223,9 @@ export function makeSerdes(toBuffer) {
       }
       if (isError(v)) return this.#error(v);
       if (typeof v === "function" || unclonable.some((t) => t(v))) throw this.#cloneError(v);
+      this.#plain(v);
+    }
+    #plain(v) {
       this.#byte(TAG.object);
       const n = this.#properties(v, Object.keys(v));
       this.#byte(TAG.endObject);
