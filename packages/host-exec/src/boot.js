@@ -64,12 +64,18 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
   ctx.fatal = (err, fromPromise) => fatal(ctx, err, fromPromise);
   // node's SelectLoadMode: -e/-p run internal/main/eval_string, else the main module.
   const start = () => {
-    const cli = parseNodeArgv(ctx.host.argv, ctx.internalBinding("options").getCLIOptionsInfo());
+    const info = ctx.internalBinding("options").getCLIOptionsInfo();
+    const env = thread ? { options: {} } : parseNodeOptions(ctx.host.env.NODE_OPTIONS, info);
+    const cli = parseNodeArgv(ctx.host.argv, info);
     ctx.host.argv = cli.argv;
     ctx.host.execArgv = cli.execArgv;
-    ctx.host.cli = { ...(ctx.host.cli ?? {}), ...cli.options };
+    // NODE_OPTIONS' options come first: the command line's then replace them, or follow them in a list (--require).
+    const options = { ...env.options };
+    for (const [k, v] of Object.entries(cli.options)) options[k] = Array.isArray(v) && Array.isArray(options[k]) ? [...options[k], ...v] : v;
+    ctx.host.cli = { ...(ctx.host.cli ?? {}), ...options };
     routeEsmLoader(ctx);
     ctx.loop.callback(() => {
+      if (env.error) { ctx.host.write(2, (ctx.host.argv[0] ?? "node") + ": " + env.error + "\n"); ctx.loop.exiting = true; ctx.host.exit(9); return; }
       if (!thread && !loadEnvFiles(ctx, cli.execArgv)) return;
       run(thread ? "internal/main/worker_thread" : cli.main ?? mainId);
     });
@@ -181,6 +187,46 @@ function evalModules(ctx, esm) {
 const OPTION_NOOP = 0, OPTION_V8 = 1, OPTION_BOOLEAN = 2, OPTION_INTEGER = 3, OPTION_UINTEGER = 4, OPTION_STRING_LIST = 7;
 const EVAL_OPTIONS = new Set(["--eval", "--print", "-e", "-p"]);
 
+// A boolean option, and its --no- name as node's getCLIOptionsValues has it (process.noDeprecation reads --no-deprecation).
+const setBoolean = (options, key, value) => { options[key] = value; if (key.startsWith("--")) options["--no-" + key.slice(2)] = !value; };
+
+/**
+ * NODE_OPTIONS as node takes it (ParseNodeOptionsEnvVar, then its options): words at spaces, a double-quoted part one
+ * word (a backslash in it escapes the next character); they end at a word that is no option (node ignores the rest). An
+ * option node does not allow there (eval, envVarSettings, --) or without its value is an error. { options, error }: the
+ * options as parseNodeArgv's.
+ */
+export function parseNodeOptions(text, info) {
+  if (!text) return { options: {} };
+  const words = [];
+  let quoted = false, fresh = true;
+  for (let i = 0; i < text.length; i++) {
+    let c = text[i];
+    if (c === "\\" && quoted) { if (i + 1 === text.length) return { options: {}, error: "invalid value for NODE_OPTIONS (invalid escape)" }; c = text[++i]; }
+    else if (c === " " && !quoted) { fresh = true; continue; }
+    else if (c === '"') { quoted = !quoted; continue; }
+    if (fresh) { words.push(c); fresh = false; } else words[words.length - 1] += c;
+  }
+  if (quoted) return { options: {}, error: "invalid value for NODE_OPTIONS (unterminated string)" };
+  const options = {};
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (!w.startsWith("-") || w === "-") break;
+    const eq = w.startsWith("--") ? w.indexOf("=") : -1, raw = eq > 0 ? w.slice(0, eq) : w;
+    const name = info?.aliases.get(raw)?.[0] ?? raw;
+    const negated = !info?.options.has(name) && name.startsWith("--no-") && info?.options.get("--" + name.slice(5))?.type === OPTION_BOOLEAN;
+    const key = negated ? "--" + name.slice(5) : name, o = info?.options.get(key);
+    if (w === "--" || EVAL_OPTIONS.has(name) || o?.envVarSettings === 1) return { options: {}, error: raw + " is not allowed in NODE_OPTIONS" };
+    if (!o || o.type === OPTION_NOOP || o.type === OPTION_V8) continue;
+    if (o.type === OPTION_BOOLEAN) { setBoolean(options, key, !negated); continue; }
+    const value = eq > 0 ? w.slice(eq + 1) : words[++i];
+    if (!value || (eq < 0 && value.startsWith("-"))) return { options: {}, error: w + " requires an argument" };
+    if (o.type === OPTION_STRING_LIST) (options[key] ??= []).push(value);
+    else options[key] = o.type === OPTION_INTEGER || o.type === OPTION_UINTEGER ? Number(value) : value;
+  }
+  return { options };
+}
+
 /**
  * Splits a node command line as node's option parser does for what host mode supports:
  * node [options] [-e code | -p code | script] [args]. Unknown options before the script are kept in
@@ -207,7 +253,7 @@ export function parseNodeArgv(argv, info) {
       else options[name] = o.type === OPTION_INTEGER || o.type === OPTION_UINTEGER ? Number(value) : value;
       continue;
     }
-    if (o?.type === OPTION_BOOLEAN) { execArgv.push(a); options[negated ? "--" + name.slice(5) : name] = !negated; continue; }
+    if (o?.type === OPTION_BOOLEAN) { execArgv.push(a); setBoolean(options, negated ? "--" + name.slice(5) : name, !negated); continue; }
     if (a === "-e" || a === "--eval" || a === "-p" || a === "--print") {
       execArgv.push(a, rest[i + 1]);
       options["--eval"] = rest[++i] ?? "";
