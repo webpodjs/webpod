@@ -70,9 +70,13 @@ export function parseArgs(argv) {
 
 const VERSION = () => JSON.parse(fs.readFileSync(path.join(PYODIDE, "pyodide-lock.json"), "utf8")).info.python;
 
-// The directories Python sees as they are: the workspace, home, /tmp, this package and the working directory.
+// The directories Python sees as they are: the workspace, home, /tmp, this package and the working directory, and the
+// system's (/etc: CA bundles; /usr/share: zoneinfo; /opt, /srv, /mnt, /var, /usr/local) that there are, not
+// the ones Pyodide's own file system has (/lib: its standard library, /usr/lib: its shared libraries, /dev, /proc).
+const SYSTEM = ["/etc", "/opt", "/srv", "/mnt", "/var", "/media", "/usr/share", "/usr/local"];
 const mounts = (cwd, env) => {
   const out = new Set();
+  for (const d of SYSTEM) { try { if (fs.statSync(d).isDirectory()) out.add(d); } catch {} }
   for (const d of ["/workspace", process.env.HOME, "/tmp", PKG, cwd, env]) {
     // (one that is not there yet: its nearest directory that is, so that what Python makes there is a real file)
     for (let x = path.resolve(d ?? "/"); x !== "/"; x = path.dirname(x)) {
@@ -167,6 +171,8 @@ export async function run(argv, { command = "python3", exe = null, venv = null, 
   py.registerJsModule("webpod_js", { host: !!host, jspi: jspi(), pkg: PKG, cwd, pyodide_version: py.version, pid: process.pid, ppid: process.ppid, supervise: (req) => { reload = JSON.parse(req); } });
   // asyncio's sockets (lib/webpod_py/nodeloop.py) on node:net and node's resolver; the WSGI servers' (wsgi.py) on its
   // http server: each request, its body whole, to the app's handler, which answers with respond().
+  // blocking sockets (lib/webpod_py/sockets.py, tls.py) on node:net and node:tls
+  py.registerJsModule("webpod_sock", (await import("./sockets.mjs")).sockets);
   const wakers = new Set();
   const [net, dns, http] = await Promise.all([import("node:net"), import("node:dns"), import("node:http")]);
   py.registerJsModule("webpod_node", {

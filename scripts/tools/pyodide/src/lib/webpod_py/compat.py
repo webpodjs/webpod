@@ -4,7 +4,7 @@ whose locks fail when made (hypercorn and others import multiprocessing.synchron
 pwd and grp of one user, the process's (gunicorn's util),
 socket's SO_REUSEADDR and SO_REUSEPORT (set before bind()) and AF_UNIX (gunicorn's class attributes: no Unix sockets), os.getpid and getppid the process's, and anyio's worker threads run in the loop's thread
 (Starlette and FastAPI's sync endpoints, StaticFiles, UploadFile: they block the loop while they run), the WSGI
-servers' loops on node's http server (hooks.py)."""
+servers' loops on node's http server (hooks.py), blocking sockets and TLS clients on node's (sockets.py, tls.py)."""
 import errno
 import importlib.abc
 import importlib.machinery
@@ -155,6 +155,11 @@ def install():
     for name, value in (("SO_REUSEADDR", 2), ("SO_REUSEPORT", 15), ("AF_UNIX", 1)):
         if not hasattr(socket, name):
             setattr(socket, name, value)
+    from . import sockets, tls
+    sockets.install()
+    tls.install()
+    # (urllib3 on emscripten sends its requests by fetch: here its sockets are sockets.py's, as on CPython)
+    _AFTER["urllib3.contrib.emscripten"] = lambda m: setattr(m, "inject_into_urllib3", lambda: None)
     _AFTER["anyio.to_thread"] = _anyio_to_thread
     from . import hooks
     _AFTER.update(hooks.HOOKS)

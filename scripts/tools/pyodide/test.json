@@ -25,7 +25,19 @@
     "reloadcheck.py": "import asyncio, sys, time\n\n\nasync def get(port):\n    r, w = await asyncio.open_connection(\"127.0.0.1\", port)\n    w.write(b\"GET / HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n\")\n    await w.drain()\n    resp = await r.read()\n    w.close()\n    return resp.partition(b\"\\r\\n\\r\\n\")[2].decode().strip()\n\n\nasync def main():\n    port, path, old, new = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]\n    print(await get(port))\n    text = open(path).read()\n    await asyncio.sleep(1.2)  # (a stat reloader: a later mtime)\n    with open(path, \"w\") as f:\n        f.write(text.replace(old, new))\n    deadline = time.monotonic() + 60\n    while time.monotonic() < deadline:\n        try:\n            body = await get(port)\n        except OSError:\n            body = None  # (a reloader that lets go of the port meanwhile: werkzeug's, Django's)\n        if body and new in body:\n            print(body)\n            return\n        await asyncio.sleep(0.2)\n    print(\"no reload\")\n\n\nasyncio.run(main())\n",
     "rflask.py": "from flask import Flask\n\napp = Flask(__name__)\n\n\n@app.get(\"/\")\ndef index():\n    return \"flask version 1\"\n",
     "rfast.py": "from fastapi import FastAPI\nfrom fastapi.responses import PlainTextResponse\n\napp = FastAPI()\n\n\n@app.get(\"/\", response_class=PlainTextResponse)\ndef index():\n    return \"fastapi version 1\"\n",
-    "djurls.py": "p = \"mysite/urls.py\"\ns = open(p).read()\ns = s.replace(\"urlpatterns = [\", \"from django.http import HttpResponse\\n\\nurlpatterns = [\\n    path('', lambda r: HttpResponse('django version 1')),\")\nopen(p, \"w\").write(s)\n"
+    "djurls.py": "p = \"mysite/urls.py\"\ns = open(p).read()\ns = s.replace(\"urlpatterns = [\", \"from django.http import HttpResponse\\n\\nurlpatterns = [\\n    path('', lambda r: HttpResponse('django version 1')),\")\nopen(p, \"w\").write(s)\n",
+    "sockclient.py": "import http.client\nimport json\nimport socket\nimport sys\nimport urllib.request\n\nport = int(sys.argv[1])\ns = socket.create_connection((\"localhost\", port), timeout=10)\ns.sendall(b\"GET /a.txt HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n\")\ndata = b\"\"\nwhile chunk := s.recv(7):\n    data += chunk\ns.close()\nprint(data.split(b\"\\r\\n\")[0].decode(), data.endswith(b\"file a\\n\"))\nc = http.client.HTTPConnection(\"127.0.0.1\", port, timeout=10)\nc.request(\"GET\", \"/a.txt\")\nr = c.getresponse()\nprint(r.status, r.reason, r.getheader(\"Content-Length\"), r.read())\nc.close()\nwith urllib.request.urlopen(\"http://127.0.0.1:%d/\" % port, timeout=10) as r:\n    print(r.status, r.headers.get_content_type(), b\"a.txt\" in r.read())\ntry:\n    urllib.request.urlopen(\"http://127.0.0.1:%d/missing\" % port, timeout=10)\nexcept urllib.error.HTTPError as e:\n    print(\"HTTPError\", e.code)\ntry:\n    socket.create_connection((\"127.0.0.1\", 9), timeout=5)\nexcept ConnectionRefusedError as e:\n    print(\"refused\", e.errno == __import__(\"errno\").ECONNREFUSED)\nprint(sorted({a[4][0] for a in socket.getaddrinfo(\"localhost\", port, socket.AF_INET, socket.SOCK_STREAM)}))\n",
+    "sockpair.py": "import select\nimport selectors\nimport socket\n\nsrv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\nsrv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\nsrv.bind((\"127.0.0.1\", 0))\nsrv.listen()\nport = srv.getsockname()[1]\ncl = socket.create_connection((\"127.0.0.1\", port))\nprint(\"accept ready\", select.select([srv], [], [], 2)[0] == [srv])\nconn, addr = srv.accept()\nprint(\"peer\", addr[0] == \"127.0.0.1\", cl.getpeername()[1] == port)\nprint(\"nothing yet\", select.select([conn], [], [], 0.1)[0])\ncl.sendall(b\"ping\")\nsel = selectors.DefaultSelector()\nsel.register(conn, selectors.EVENT_READ, \"conn\")\nev = sel.select(2)\nprint(\"selector\", [k.data for k, m in ev])\nprint(conn.recv(100))\np = select.poll()\np.register(cl, select.POLLIN)\nconn.sendall(b\"pong\" * 3)\nprint(\"poll\", [m & select.POLLIN != 0 for fd, m in p.poll(2000)])\nf = cl.makefile(\"rb\")\nprint(f.read(12))\ncl.settimeout(0.2)\ntry:\n    cl.recv(1)\nexcept TimeoutError as e:\n    print(\"timeout:\", e)\ncl.setblocking(False)\ntry:\n    cl.recv(1)\nexcept BlockingIOError:\n    print(\"would block\")\nconn.shutdown(socket.SHUT_WR)\ncl.setblocking(True)\nprint(\"eof\", cl.recv(10))\nfor s in (f, cl, conn, srv):\n    s.close()\nprint(\"closed\", cl.fileno())\n",
+    "tcpserver.py": "import socketserver\n\n\nclass Upper(socketserver.StreamRequestHandler):\n    def handle(self):\n        # (until the client ends: its side closes first, so that no TIME_WAIT keeps this port)\n        for line in self.rfile:\n            self.wfile.write(b\"bye\\n\" if line.strip() == b\"bye\" else line.upper())\n\n\nwith socketserver.TCPServer((\"127.0.0.1\", 8791), Upper) as s:\n    s.serve_forever()\n",
+    "tcpclient.py": "import socket\n\nfor words in ([\"hello\", \"world\"], [\"again\"]):\n    with socket.create_connection((\"127.0.0.1\", 8791), timeout=10) as s:\n        f = s.makefile(\"rwb\")\n        for w in words + [\"bye\"]:\n            f.write(w.encode() + b\"\\n\")\n            f.flush()\n            print(f.readline().decode().strip())\n",
+    "rqlocal.py": "import sys\n\nimport requests\n\nport = int(sys.argv[1])\nbase = \"http://127.0.0.1:%d\" % port\nwith requests.Session() as s:\n    r = s.get(base + \"/a.txt\", timeout=10)\n    print(r.status_code, r.headers[\"Content-Type\"], r.text)\n    r = s.get(base + \"/data\", timeout=10)\n    print(r.status_code, [h.status_code for h in r.history], r.url, \"a.txt\" in r.text)\n    r = s.get(base + \"/a.txt\", stream=True, timeout=10)\n    print(list(r.iter_content(4)))\n    r = s.head(base + \"/nope\", timeout=10)\n    print(r.status_code, r.reason)\ntry:\n    requests.get(\"http://127.0.0.1:9/\", timeout=5)\nexcept requests.ConnectionError as e:\n    print(\"ConnectionError\", \"Connection refused\" in str(e))\n",
+    "tlsserver.mjs": "// A TLS server for the cases' clients (node's, in both modes): the tests' self-signed certificate for localhost.\nimport fs from \"node:fs\";\nimport https from \"node:https\";\nconst port = Number(process.argv[2]);\nhttps.createServer({ cert: fs.readFileSync(\"cert.pem\"), key: fs.readFileSync(\"key.pem\"), ALPNProtocols: [\"http/1.1\"] }, (req, res) => {\n  res.writeHead(200, { \"content-type\": \"text/plain\" }).end(\"tls \" + req.method + \" \" + req.url + \"\\n\");\n}).listen(port, \"127.0.0.1\");\n",
+    "tlsclient.py": "import socket\nimport ssl\nimport sys\nimport urllib.request\n\nport = int(sys.argv[1])\nctx = ssl.create_default_context(cafile=\"cert.pem\")\nwith socket.create_connection((\"localhost\", port), timeout=10) as raw:\n    with ctx.wrap_socket(raw, server_hostname=\"localhost\") as s:\n        cert = s.getpeercert()\n        print(s.version() in (\"TLSv1.2\", \"TLSv1.3\"), dict(x[0] for x in cert[\"subject\"]), cert[\"subjectAltName\"])\n        s.sendall(b\"GET /raw HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n\")\n        data = b\"\"\n        while chunk := s.recv(100):\n            data += chunk\n        print(data.split(b\"\\r\\n\")[0], data.split(b\"\\r\\n\\r\\n\")[1])\nprint(urllib.request.urlopen(\"https://localhost:%d/u\" % port, context=ctx, timeout=10).read())\ntry:\n    urllib.request.urlopen(\"https://localhost:%d/u\" % port, timeout=10)\nexcept urllib.error.URLError as e:\n    print(type(e.reason).__name__, e.reason.verify_message)\nbad = ssl.create_default_context(cafile=\"cert.pem\")\ntry:\n    with socket.create_connection((\"127.0.0.1\", port), timeout=10) as raw:\n        bad.wrap_socket(raw, server_hostname=\"example.com\")\nexcept ssl.SSLCertVerificationError as e:\n    print(\"hostname:\", e.verify_message)\noff = ssl.create_default_context()\noff.check_hostname = False\noff.verify_mode = ssl.CERT_NONE\nprint(urllib.request.urlopen(\"https://127.0.0.1:%d/off\" % port, context=off, timeout=10).read())\n",
+    "rqtls.py": "import sys\n\nimport requests\n\nport = int(sys.argv[1])\nprint(requests.get(\"https://localhost:%d/r\" % port, verify=\"cert.pem\", timeout=10).text)\ntry:\n    requests.get(\"https://localhost:%d/r\" % port, timeout=10)\nexcept requests.exceptions.SSLError as e:\n    print(\"SSLError\", \"CERTIFICATE_VERIFY_FAILED\" in str(e))\nprint(requests.get(\"https://localhost:%d/r\" % port, verify=False, timeout=10).status_code)\n",
+    "resp.mjs": "// A tiny RESP (Redis protocol) server for the cases' clients (node's, in both modes): strings, INCR / INCRBY, DEL, KEYS,\n// CLIENT and SELECT answered OK.\nimport net from \"node:net\";\nconst db = new Map();\nconst enc = (v) => v === null ? \"$-1\\r\\n\" : typeof v === \"number\" ? \":\" + v + \"\\r\\n\" : v instanceof Error ? \"-\" + v.message + \"\\r\\n\" : Array.isArray(v) ? \"*\" + v.length + \"\\r\\n\" + v.map(enc).join(\"\") : v.ok ? \"+\" + v.ok + \"\\r\\n\" : \"$\" + Buffer.byteLength(v) + \"\\r\\n\" + v + \"\\r\\n\";\nconst run = ([cmd, ...a]) => {\n  switch (cmd.toUpperCase()) {\n    case \"PING\": return a.length ? a[0] : { ok: \"PONG\" };\n    case \"SET\": db.set(a[0], a[1]); return { ok: \"OK\" };\n    case \"GET\": return db.has(a[0]) ? db.get(a[0]) : null;\n    case \"INCR\": case \"INCRBY\": { const n = Number(db.get(a[0]) ?? 0) + Number(a[1] ?? 1); db.set(a[0], String(n)); return n; }\n    case \"DEL\": return a.filter((k) => db.delete(k)).length;\n    case \"KEYS\": return [...db.keys()].sort();\n    case \"CLIENT\": case \"SELECT\": return { ok: \"OK\" };\n    default: return new Error(\"ERR unknown command '\" + cmd + \"'\");\n  }\n};\nnet.createServer((s) => {\n  let buf = Buffer.alloc(0);\n  s.on(\"data\", (d) => {\n    buf = Buffer.concat([buf, d]);\n    for (;;) {\n      const t = buf.toString(\"latin1\");\n      if (t[0] !== \"*\") return;\n      let i = t.indexOf(\"\\r\\n\"); if (i < 0) return;\n      const n = Number(t.slice(1, i)); let p = i + 2; const args = [];\n      for (let k = 0; k < n; k++) {\n        const j = t.indexOf(\"\\r\\n\", p); if (j < 0) return;\n        const len = Number(t.slice(p + 1, j)); if (t.length < j + 2 + len + 2) return;\n        args.push(t.slice(j + 2, j + 2 + len)); p = j + 2 + len + 2;\n      }\n      buf = buf.subarray(p);\n      s.write(enc(run(args)));\n    }\n  });\n}).listen(Number(process.argv[2]), \"127.0.0.1\");\n",
+    "redisclient.py": "import sys\n\nimport redis\n\nr = redis.Redis(host=\"localhost\", port=int(sys.argv[1]), decode_responses=True)\nprint(r.ping(), r.set(\"greeting\", \"hello\"), r.get(\"greeting\"), r.get(\"nothing\"))\nprint([r.incr(\"n\") for _ in range(3)])\np = r.pipeline(transaction=False)\np.set(\"a\", \"1\").set(\"b\", \"2\").get(\"a\").get(\"b\")\nprint(p.execute())\nprint(r.delete(\"a\", \"b\", \"zz\"), r.keys(\"*\"))\n",
+    "cert.pem": "-----BEGIN CERTIFICATE-----\nMIIDVTCCAj2gAwIBAgIUBjhp+V1UETjPcaF3n4uo/VRaZ7QwDQYJKoZIhvcNAQEL\nBQAwKzESMBAGA1UEAwwJbG9jYWxob3N0MRUwEwYDVQQKDAx3ZWJwb2QgdGVzdHMw\nIBcNMjYxMjAyMjI1NTA1WhgPMjEyNjExMDgyMjU1MDVaMCsxEjAQBgNVBAMMCWxv\nY2FsaG9zdDEVMBMGA1UECgwMd2VicG9kIHRlc3RzMIIBIjANBgkqhkiG9w0BAQEF\nAAOCAQ8AMIIBCgKCAQEAv4KaXaYd65pXImLMU8RM+NQPXhJGMfDBlV5hKU26sNYS\nrFJ1nLqtXRm5g8XD808kLJqI51Qvp4nHlCLmUYzdqbMm1DgbubGxf2W4U0skr7bZ\nP2O/enQP+JEnIxIHLeRXWHH6YCD3iFgV4qbwEwtnkw1PgfWGAvWUevTQ95w74CdA\npevRsbV7bahCqKYj6GVriFeZYii+SBUqicF0HDjUTaFA/NjjsFX7JaWopeJiuYfA\nwY9oTouWYG5AF8Oep/TczPSM1zhl9vR7xfO76Nzii+6uXRTLpZhHPcOVcCE/BH2q\n9I7Xbw4Iy/dCk+uMzgmOPu9u0MU7KqEUOaZ6sKRIIwIDAQABo28wbTAdBgNVHQ4E\nFgQU17aEEFU2c5EyOd0acyzTK/JRjZUwHwYDVR0jBBgwFoAU17aEEFU2c5EyOd0a\ncyzTK/JRjZUwDwYDVR0TAQH/BAUwAwEB/zAaBgNVHREEEzARgglsb2NhbGhvc3SH\nBH8AAAEwDQYJKoZIhvcNAQELBQADggEBAA6FigO+F97g+6TA30F/NhnAxJwO9GlC\nEbrBPBzBjbseSSBXYUhmCNR7+lt+RTYROA68032IuC1/ivS1Q34gLRLGOGJeJdih\nS0YA9BRRc7QBS/Bo5RjJTc5Cg0paU0PTAKkzko0+a8aTTyW6qjMy2cPq3o+JXYKb\ntU4J3j2fy7G9dB0wZgfI2Ix+cSnNd9VxOg7/hiuEuZuh238Ol32ML+MXG9ycZrJH\nzw5juf2oBwIJGYSZ7SpfkQ5aj+T+sHBodGVHCY4mcjkn7LsQYp5Hb+H/Say+Blgu\nMBcQFL0n0QeX60zr/JV5sU19GV5Sj1HBhaFA2Ule6YqJb4oeiiH8cRM=\n-----END CERTIFICATE-----\n",
+    "key.pem": "-----BEGIN PRIVATE KEY-----\nMIIEvwIBADANBgkqhkiG9w0BAQEFAASCBKkwggSlAgEAAoIBAQC/gppdph3rmlci\nYsxTxEz41A9eEkYx8MGVXmEpTbqw1hKsUnWcuq1dGbmDxcPzTyQsmojnVC+niceU\nIuZRjN2psybUOBu5sbF/ZbhTSySvttk/Y796dA/4kScjEgct5FdYcfpgIPeIWBXi\npvATC2eTDU+B9YYC9ZR69ND3nDvgJ0Cl69GxtXttqEKopiPoZWuIV5liKL5IFSqJ\nwXQcONRNoUD82OOwVfslpail4mK5h8DBj2hOi5ZgbkAXw56n9NzM9IzXOGX29HvF\n87vo3OKL7q5dFMulmEc9w5VwIT8Efar0jtdvDgjL90KT64zOCY4+727QxTsqoRQ5\npnqwpEgjAgMBAAECggEAJtxHG5qyNpU2ei1HHfZW0iUhyyp1IPwkI/2nRJzXtbty\nxZHj+L4uoJYwPUt7lBsqkXx4LEy6cMo1+9rLFqA5eI54YhbSlW83v8yxxwEX/Cnj\n0oeYmq4DcaJuqSCm4UqU6McUEb6OzBVnt3q9e3fUeBP63rmmDGKt0vdrkdsbkUO7\n0KCSKtSSrhu4sdY4QdILi5G/wSEWdg6juduSUpLssSJXZBjVjE3GNbEgAgY60hKi\nW3LhUW+qimPQEw6emhxmkRvTx1x73jgRgbRirnRwO6jI85P6g/azIb1XUlXsSunX\nEqRV+fXFuMWspN5tdhDY1yngiIQ9NS4DRkh7b/7qtQKBgQDpP0BTwKRWZr3+UPxx\n2L/21cdqykSOeNpX6/u/xlbW8yVKS63tKupYgK7Ni9G3xaPTq/JroUwDL4ee9Tqb\najO7vSUVFaDF0bv0zoa/P4b6zGxcJlNceOHAjJQrGUfgZfCpwdof8JdD1FTyhVyY\nrKNJgjUQviEK7fyxDBHt3LIyXQKBgQDSMRRLZG3pXesvZaFvdE9VJ1lcTjRLi97+\nTg0Uv21nn6Fxh4P2wldnK9g5jO1RTtHowGM7I0qbF5ll4BlFcrstaR/Ks7yU6ydN\nsQ7xHUcbmMvf10aHa+hVnVuh0yc0qCd1rBwRvkiTKAWKOvyY0Rw25WPaVeMTJriw\nDtoT8jW8fwKBgQDQQIscvDl+c0lbkc9zjoUGzCS6slG3qyu3qJkjxuCuFnXK+fsW\ncGTAFFT+bMIYhLwbN8DAXElT5tH+GRH0xUPfcad0RdVAClz43JTumLfZoT92nzl6\nrOtTUbDRMkc8kYfo6Y3pSpSkGSanSm88WZeJAFqE0l0KNyaQpSg06gGoeQKBgQCd\nNVohfW77oWQ7If9Zdhuz6+dZM6DHdEkH2WbNQtPYMju0xw+7auWmY9OoT7BcJOC4\n/dP6Mk4lq8Puv2sHV2WJ9Ftz53S/yRWvdSNg0W4SxPiPZdr5hIrUJgqYAW8MYkyJ\nJX4lAzYS4lcqaS3uOlCo+m7xqVVaSJbQD3uqeXkZjwKBgQCBp/SDMTsEfa2/DUbZ\n7ECuV/qgYGGNQgQJ+HQUNJ2Nju6bQjWSR0qcGT9lAI4p1x3fcwV5k5aL+HQDukty\n8j8N6VFaQvGcdT/6ykmZASd/jlswmuAAhOj9dNt1BohQvkISWcQebrAwPR5jXBmf\nazLk/m2n/ZMDdaq6PGh0lv1IVw==\n-----END PRIVATE KEY-----\n"
   },
   "cases": [
     {
@@ -1261,6 +1273,167 @@
         "client.py",
         "8790",
         "[[\"GET\",\"/\"],[\"GET\",\"/data/a.txt\"],[\"GET\",\"/data\",null,true],[\"GET\",\"/nope\",null,true]]"
+      ]
+    },
+    {
+      "name": "sockets-client",
+      "extra": {
+        "site/a.txt": "file a\n",
+        "site/data/b.txt": "file b\n"
+      },
+      "serve": {
+        "cmd": [
+          "python3",
+          "-m",
+          "http.server",
+          "8792",
+          "--bind",
+          "127.0.0.1",
+          "--directory",
+          "site"
+        ],
+        "port": 8792
+      },
+      "cmd": [
+        "python3",
+        "sockclient.py",
+        "8792"
+      ]
+    },
+    {
+      "name": "sockets-pair",
+      "cmd": [
+        "python3",
+        "sockpair.py"
+      ]
+    },
+    {
+      "name": "socketserver",
+      "serve": {
+        "cmd": [
+          "python3",
+          "tcpserver.py"
+        ],
+        "port": 8791
+      },
+      "cmd": [
+        "python3",
+        "tcpclient.py"
+      ]
+    },
+    {
+      "name": "requests-local",
+      "extra": {
+        "site/a.txt": "file a\n",
+        "site/data/b.txt": "file b\n"
+      },
+      "prepare": [
+        [
+          "python3",
+          "-m",
+          "venv",
+          ".venv"
+        ],
+        [
+          ".venv/bin/pip",
+          "install",
+          "-q",
+          "requests==2.33.1"
+        ]
+      ],
+      "serve": {
+        "cmd": [
+          "python3",
+          "-m",
+          "http.server",
+          "8793",
+          "--bind",
+          "127.0.0.1",
+          "--directory",
+          "site"
+        ],
+        "port": 8793
+      },
+      "cmd": [
+        ".venv/bin/python",
+        "rqlocal.py",
+        "8793"
+      ]
+    },
+    {
+      "name": "tls-client",
+      "serve": {
+        "cmd": [
+          "node",
+          "tlsserver.mjs",
+          "8794"
+        ],
+        "port": 8794
+      },
+      "cmd": [
+        "python3",
+        "tlsclient.py",
+        "8794"
+      ]
+    },
+    {
+      "name": "requests-tls",
+      "prepare": [
+        [
+          "python3",
+          "-m",
+          "venv",
+          ".venv"
+        ],
+        [
+          ".venv/bin/pip",
+          "install",
+          "-q",
+          "requests==2.33.1"
+        ]
+      ],
+      "serve": {
+        "cmd": [
+          "node",
+          "tlsserver.mjs",
+          "8795"
+        ],
+        "port": 8795
+      },
+      "cmd": [
+        ".venv/bin/python",
+        "rqtls.py",
+        "8795"
+      ]
+    },
+    {
+      "name": "redis-py",
+      "prepare": [
+        [
+          "python3",
+          "-m",
+          "venv",
+          ".venv"
+        ],
+        [
+          ".venv/bin/pip",
+          "install",
+          "-q",
+          "redis==6.4.0"
+        ]
+      ],
+      "serve": {
+        "cmd": [
+          "node",
+          "resp.mjs",
+          "8796"
+        ],
+        "port": 8796
+      },
+      "cmd": [
+        ".venv/bin/python",
+        "redisclient.py",
+        "8796"
       ]
     }
   ],
