@@ -238,9 +238,15 @@ Object.assign(impls, {
         // An asynchronous read of an empty stdin pipe waits without blocking the thread, as libuv's thread pool
         // read does: the process keeps running meanwhile (esbuild-wasm's Go runtime answers on stdout while its
         // stdin read is pending).
+        // So does one of a pipe at fd 3 and up that the parent gave this process.
         if (fd === 0 && req !== undefined && ctx.host.stdinBlocked?.()) {
           ctx.loop.ref();
           const later = new Promise((resolve) => ctx.host.whenStdin(() => { ctx.loop.refs--; resolve(call(req, "read", undefined, undefined, op)); }));
+          return req === kUsePromises ? later : undefined;
+        }
+        if (fd > 2 && req !== undefined && ctx.host.fdBlocked?.(fd)) {
+          ctx.loop.ref();
+          const later = new Promise((resolve) => ctx.host.whenFd(fd, () => { ctx.loop.refs--; resolve(call(req, "read", undefined, undefined, op)); }));
           return req === kUsePromises ? later : undefined;
         }
         return call(req, "read", undefined, undefined, op);

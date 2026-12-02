@@ -323,6 +323,22 @@ pub fn peer_cred(sock: libc::c_int) -> io::Result<(u32, u32, u32)> {
     Ok((cred.pid as u32, cred.uid, cred.gid))
 }
 
+/// The first fd above 2 that is a socket: at the start of a process, one it inherited (the agent's are close-on-exec),
+/// as libuv's stdio pipes above 2 are (spawn's stdio: socketpairs).
+pub fn inherited_socket() -> Option<libc::c_int> {
+    let mut fds: Vec<libc::c_int> = std::fs::read_dir("/proc/self/fd")
+        .ok()?
+        .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+        .filter(|&fd| fd > 2)
+        .collect();
+    fds.sort_unstable();
+    fds.into_iter().find(|&fd| {
+        // SAFETY: stat is plain old data; fstat fills it, or fails for an fd that is gone (read_dir's own).
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        (unsafe { libc::fstat(fd, &mut st) } == 0) && (st.st_mode & libc::S_IFMT) == libc::S_IFSOCK
+    })
+}
+
 pub fn isatty(fd: libc::c_int) -> bool {
     // SAFETY: plain syscall.
     unsafe { libc::isatty(fd) == 1 }
@@ -389,5 +405,34 @@ pub fn poll_any(fds: &[libc::c_int]) -> io::Result<Vec<bool>> {
             return Err(e);
         }
         return Ok(p.iter().map(|x| x.revents != 0).collect());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inherited_socket_finds_a_socket_above_2() {
+        let before = inherited_socket();
+        let mut fds = [-1; 2];
+        // SAFETY: fds is a valid out-array of two ints.
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) },
+            0
+        );
+        let found = inherited_socket();
+        assert!(found.is_some());
+        if before.is_none() {
+            assert_eq!(found, Some(fds[0].min(fds[1])));
+        }
+        // A pipe is none.
+        let (r, w) = pipe().unwrap();
+        for fd in fds {
+            // SAFETY: closing the fds socketpair made.
+            unsafe { libc::close(fd) };
+        }
+        assert_eq!(inherited_socket(), before);
+        drop((r, w));
     }
 }

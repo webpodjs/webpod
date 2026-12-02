@@ -1051,6 +1051,7 @@ export class HostExecController implements HostExecSide {
         port,
         guest: this.#guestTable,
         ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}),
+        ...(spec.fds ? { fds: spec.fds } : {}),
         ...(spec.detached ? { detached: true } : {}),
       },
       [port],

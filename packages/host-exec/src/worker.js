@@ -395,7 +395,31 @@ async function boot(m) {
   // guest shim's fds) is a TTY (impl-tty.js) instead.
   host.tty = [false, false, false];
   host.winsize = { cols: 0, rows: 0 };
-  host.handleType = (fd) => (fd <= 2 && host.tty[fd] ? "TTY" : fd === 1 || fd === 2 ? "PIPE" : undefined);
+  host.handleType = (fd) => (fd <= 2 && host.tty[fd] ? "TTY" : fd === 1 || fd === 2 || fdPipes.has(fd) ? "PIPE" : undefined);
+  // fds 3 and up a parent gave this process (spawn's stdio): each a pipe both ways, as libuv's socketpair: what the
+  // owner writes comes in a pipe of its own (fdPipes: fd -> PipeReader), what this process writes goes out as its out
+  // messages with that fd, and its end (a socket's shutdown, its close) is the owner's EOF (fd-end).
+  const fdPipes = new Map(), fdEnded = new Set();
+  host.fdIn = (fd) => fdPipes.get(fd)?.sab ?? null;
+  host.fdBlocked = (fd) => { const p = fdPipes.get(fd); return !!p && p.available() === 0 && !p.closed(); };
+  host.readFd = (fd, buf) => fdPipes.get(fd)?.read(buf, true) ?? 0;
+  host.whenFd = (fd, cb) => {
+    const p = fdPipes.get(fd);
+    if (!p) return cb();
+    const i = new Int32Array(p.sab, 0, 4);
+    let done = false;
+    const check = () => {
+      if (done) return;
+      if (!host.fdBlocked(fd)) { done = true; return cb(); }
+      const x = Atomics.waitAsync ? Atomics.waitAsync(i, 0, Atomics.load(i, 0), 1000) : null;
+      if (x?.async) x.value.then(check);
+      hostSetTimeout(check, x?.async ? 20 : 2);
+    };
+    check();
+  };
+  host.endFd = (fd) => { if (fdPipes.has(fd) && !fdEnded.has(fd)) { fdEnded.add(fd); sink({ type: "fd-end", fd }); } };
+  // A close is that and more: what the owner writes there goes nowhere now (its writes fail with EPIPE: fd-closed).
+  host.closeFd = (fd) => { if (!fdPipes.has(fd)) return; host.endFd(fd); fdPipes.delete(fd); sink({ type: "fd-closed", fd }); };
   // The owner's raw mode for a terminal fd (setRawMode).
   host.setRawMode = (fd, raw) => sink({ type: "tty", fd, raw: !!raw });
   // fd 1 / 2 with no reader any more (out-closed): writes fail with EPIPE.
@@ -433,16 +457,16 @@ async function boot(m) {
       return len;
     },
     // fd 0 reads the stdin pipe, blocking like a read of a pipe; no pipe is EOF.
-    read: (fd, buf, off, len) => (fd === 0 && stdinPipe ? readBlocking(buf.subarray(off, off + len)) : 0),
+    read: (fd, buf, off, len) => (fd === 0 && stdinPipe ? readBlocking(buf.subarray(off, off + len)) : fdPipes.has(fd) ? fdPipes.get(fd).read(buf.subarray(off, off + len)) : 0),
     readAll: (fd) => {
       const parts = [];
-      for (let n = 0; ;) { const b = new Uint8Array(65536); const k = fd === 0 && stdinPipe ? readBlocking(b) : 0; if (!k) break; parts.push(b.subarray(0, k)); n += k; }
+      for (let n = 0; ;) { const b = new Uint8Array(65536); const k = fd === 0 && stdinPipe ? readBlocking(b) : fdPipes.has(fd) ? fdPipes.get(fd).read(b) : 0; if (!k) break; parts.push(b.subarray(0, k)); n += k; }
       const out = new Uint8Array(parts.reduce((t, p) => t + p.length, 0));
       let o = 0;
       for (const p of parts) { out.set(p, o); o += p.length; }
       return out;
     },
-    close() {},
+    close(fd) { if (fd > 2) host.closeFd(fd); },
   };
   const readBlocking = (buf) => {
     if (host.stdinBlocked()) wantStdin(buf.length);
@@ -529,6 +553,23 @@ async function boot(m) {
     if (o.stdio[0] !== "pipe") new PipeWriter(sab).close();
     return sab;
   };
+  // A child's fds 3 and up: "pipe" (a pipe both ways: its input a pipe of its own, which this process writes) or
+  // { fd } (one of this process's own: its stdin's or its fd's pipe, what the child writes going out at that fd); others
+  // are not open in the child (ignore).
+  const extraFds = (o) => {
+    const out = [];
+    for (let i = 3; i < o.stdio.length; i++) {
+      const x = o.stdio[i];
+      if (x === "pipe") out.push({ fd: i, sab: PipeWriter.create() });
+      else if (x && typeof x === "object") {
+        const own = x.fd === 0 ? host.stdin : host.fdIn(x.fd);
+        let sab = own;
+        if (!sab) { sab = PipeWriter.create(16); new PipeWriter(sab).close(); }
+        out.push({ fd: i, sab, from: x.fd });
+      }
+    }
+    return out;
+  };
   // reason: why a guest child is not a host one (the route's), for the controller's diagnostics.
   const spec = (o, r, pid) => ({ pid, ppid: host.pid, runner: r.kind, argv: r.argv, file: o.file, env: o.env, cwd: o.cwd, stdio: o.stdio.slice(0, 3), ...(r.reason ? { reason: r.reason } : {}), ...(o.detached ? { detached: true } : {}) });
   // An IPC channel over a child's port (src/impl-proc.js): { type: "ipc", data } and { type: "ipc-end" } both ways.
@@ -571,18 +612,25 @@ async function boot(m) {
     // The guest's processes have no channel to a host one: the whole tree goes to the guest instead (fallback; no
     // side effect of the child's yet).
     if (ipcFd >= 0 && guest) throw unsupported("an IPC channel (fork, stdio 'ipc') to a child that runs in the guest (" + (r.reason ?? r.argv[0]) + ")");
+    // Nor fds above 2 (the agent's spawn has stdin, stdout and stderr): the same.
+    if (guest && o.stdio.some((x, i) => i > 2 && x !== "ignore" && x !== "ipc" && x != null)) throw unsupported("stdio fds 3 and up (spawn's stdio) to a child that runs in the guest (" + (r.reason ?? r.argv[0]) + ")");
     host.effects = true;
     const pid = newPid();
     let chan = new HostMessageChannel();
     const sab = guest ? null : stdinOf(o), stdin = sab && o.stdio[0] === "pipe" ? new PipeWriter(sab) : null;
     const ipc = ipcFd >= 0 ? ipcChannel((m, t) => chan.port1.postMessage(m, t)) : null;
+    const extra = guest ? [] : extraFds(o);
+    // This process's writes to the child's pipes at fds 3 and up, in order per fd; which of them ended.
+    const fdWriters = new Map(extra.filter((x) => x.from === undefined).map((x) => [x.fd, { w: new PipeWriter(x.sab), chain: Promise.resolve() }]));
+    const ended = new Set();
+    const endOf = (fd) => { if (!ended.has(fd)) { ended.add(fd); ev.onend(fd); } };
     let exited = false, killed = null, writes = Promise.resolve(), wroteStdin = false, endedStdin = false, handled = [];
     const finish = (code, signal) => {
       if (exited) return;
       exited = true;
       children.delete(pid);
       childEnds.delete(pid);
-      for (const fd of [1, 2]) if (o.stdio[fd] === "pipe") ev.onend(fd);
+      o.stdio.forEach((x, fd) => { if (fd > 0 && x === "pipe") endOf(fd); });
       // The channel closes with the process, after everything it sent (the same port).
       if (ipc) { ipc.receive({ type: "ipc-end" }); ipc.end(); }
       ev.onexit(code, signal);
@@ -591,10 +639,16 @@ async function boot(m) {
     };
     // Output after the end (a killed child's, still on the way: Firefox delivers what was queued on the closed port) is
     // no data of the stream any more.
-    const out = (fd, data) => { if (exited) return; if (o.stdio[fd] === "pipe") ev.ondata(fd, data); else if (o.stdio[fd] === "inherit") host.write(fd, data); };
+    const out = (fd, data) => {
+      if (exited) return;
+      const x = o.stdio[fd];
+      if (x === "pipe") { if (!ended.has(fd)) ev.ondata(fd, data); } else if (x === "inherit") host.write(fd, data); else if (fd > 2 && x && typeof x === "object") host.write(x.fd, data);
+    };
     const listen = () => {
       chan.port1.onmessage = ({ data: x }) => {
         if (x.type === "out") out(x.fd, x.data);
+        else if (x.type === "fd-end") { if (o.stdio[x.fd] === "pipe" && x.fd > 2) endOf(x.fd); }
+        else if (x.type === "fd-closed") { if (o.stdio[x.fd] === "pipe" && x.fd > 2) ev.onclosed?.(x.fd); }
         else if (x.type === "exit") finish(x.code ?? null, x.signal ?? null);
         else if ((x.type === "ipc" || x.type === "ipc-end") && ipc) ipc.receive(x);
         else if (x.type === "fallback") fellBack(x);
@@ -612,7 +666,7 @@ async function boot(m) {
       hostPost({ type: "reap", pid });
       host.trace("child-fallback", pid + " " + x.reason + (x.rerun ? " (rerun)" : ""));
       if (killed) return finish(null, killed);
-      if (x.rerun && !ipc && !wroteStdin) {
+      if (x.rerun && !ipc && !wroteStdin && !extra.length) {
         guest = true;
         chan.port1.close();
         chan = new HostMessageChannel();
@@ -625,7 +679,7 @@ async function boot(m) {
       finish(70, null);
     };
     listen();
-    hostPost({ type: "spawn", ...spec(o, r, pid), ...(ipc ? { ipc: ipcFd } : {}), stdin: sab, port: chan.port2 }, [chan.port2]);
+    hostPost({ type: "spawn", ...spec(o, r, pid), ...(ipc ? { ipc: ipcFd } : {}), ...(extra.length ? { fds: extra.map(({ fd, sab }) => ({ fd, sab })) } : {}), stdin: sab, port: chan.port2 }, [chan.port2]);
     // A host child with a handler for the signal (its "signals") takes it there (watch mode's SIGTERM, a server's
     // graceful stop); otherwise the controller ends its Worker: the signal's default action.
     const kill = (sig) => {
@@ -639,8 +693,19 @@ async function boot(m) {
     childEnds.set(pid, finish);
     return {
       pid,
-      write: (fd, b) => { wroteStdin = true; const copy = copyBytes(b); if (guest) chan.port1.postMessage({ type: "stdin", data: copy }, [copy.buffer]); else if (stdin) writes = writes.then(() => stdin.write(copy)); },
-      end: () => { endedStdin = true; if (guest) chan.port1.postMessage({ type: "stdin-end" }); else if (stdin) writes = writes.then(() => stdin.close()); },
+      write: (fd, b) => {
+        wroteStdin = true;
+        const copy = copyBytes(b);
+        if (fd > 2) { const p = fdWriters.get(fd); if (p) p.chain = p.chain.then(() => p.w.write(copy)); }
+        else if (guest) chan.port1.postMessage({ type: "stdin", data: copy }, [copy.buffer]); else if (stdin) writes = writes.then(() => stdin.write(copy));
+      },
+      end: (fd = 0) => {
+        if (fd > 2) { const p = fdWriters.get(fd); if (p) p.chain = p.chain.then(() => p.w.close()); return; }
+        endedStdin = true;
+        if (guest) chan.port1.postMessage({ type: "stdin-end" }); else if (stdin) writes = writes.then(() => stdin.close());
+      },
+      // This process closed its end of the child's pipe at fd 3 and up: the child's writes there fail with EPIPE.
+      closed: (fd) => { if (fd > 2 && fdWriters.has(fd)) chan.port1.postMessage({ type: "fd-closed", fd }); },
       kill,
       ...(ipc ? { ipc } : {}),
     };
@@ -653,7 +718,7 @@ async function boot(m) {
     const pid = newPid(), out = te.encode(r.stdout ?? "");
     hostSetTimeout(() => {
       if (out.length && o.stdio[1] === "pipe") ev.ondata(1, out); else if (out.length && o.stdio[1] === "inherit") host.write(1, out);
-      for (const fd of [1, 2]) if (o.stdio[fd] === "pipe") ev.onend(fd);
+      o.stdio.forEach((x, fd) => { if (fd > 0 && x === "pipe") ev.onend(fd); });
       ev.onexit(0, null);
     }, 0);
     return { pid, write: () => {}, end: () => {}, kill: () => {} };
@@ -872,11 +937,19 @@ async function boot(m) {
       s.port.onmessage = ({ data: x }) => {
         if ((x?.type === "ipc" || x?.type === "ipc-end") && channel) channel.receive(x);
         else if (x?.type === "signal") host.kill(host.pid, x.signal);
+        // The owner closed its end of a pipe at fd 3 and up: writes there fail with EPIPE (a socketpair's).
+        else if (x?.type === "fd-closed") host.outClosed[x.fd] = true;
       };
       if (channel) host.ipc = (fd) => (fd === s.ipc ? channel : null);
     }
     stdinPipe = host.stdin ? new PipeReader(host.stdin) : null;
     if (stdinPipe && host.env.WEBPOD_HOST_DIAG) stdinPipe.onLongWait = (s) => diag("waiting for stdin " + s + " s");
+    for (const { fd, sab } of Array.isArray(s.fds) ? s.fds : []) {
+      const p = new PipeReader(sab);
+      p.sab = sab;
+      fdPipes.set(fd, p);
+      host.vfs.fds.set(fd, { v: stdio, inner: fd });
+    }
     // The Worker's globals that are accessors on its prototypes become the global's own, as a global of its own would
     // be in node: a getter only (self, location, name, ...) an ordinary global the program may replace or delete
     // (vitest's jsdom environment assigns the window's self, location, ..., deletes them and puts the old ones back),
