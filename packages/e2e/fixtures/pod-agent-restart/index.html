@@ -1,0 +1,122 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>webpod: the pod goes on after the guest agent restarts</title>
+<pre id="out"></pre>
+<script type="module">
+  //: the guest agent killed (kill -9) while a command runs: the command ends with AGENT_RESTARTED,
+  // pod.on("agent-restart") tells it, the pod runs commands again with its CA (net=1) and a guest watch goes on;
+  // what the last agent ran is gone. Then &n=<count> times (default 20) the agent is killed while it streams a
+  // command's output, so that it dies in the middle of a frame now and then: each time the next command works.
+  // ?pod=<id>&net=1&exec=1 (in the fixture's execution origin). Result: window.__agentRestart.
+  import { Pod, fsWorker, netWorker } from "/sdk/index.js";
+  const q = new URLSearchParams(location.search);
+  const out = document.getElementById("out");
+  const logs = [];
+  const log = (s) => {
+    logs.push(s);
+    out.textContent += s + "\n";
+  };
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const exec = q.get("exec") === "1" ? `http://127.0.0.1:${Number(location.port) + 5}/sdk/exec-frame.html` : undefined;
+  window.__agentRestart = (async () => {
+    const result = {};
+    try {
+      const fsInit = { podId: q.get("pod") ?? "e2e-agent-restart", imageUrl: "/images/base/root.erofs", manifestUrl: "/images/base/root.erofs.wpim", dataSize: 256 << 20, workspace: false };
+      const fsOptions = { onLog: (l, t) => log(`[fs ${l}] ${t}`) };
+      const withNet = q.get("net") === "1";
+      const netOptions = { onLog: (l, t) => log(`[net ${l}] ${t}`) };
+      const pod = await Pod.boot({
+        executionOrigin: exec,
+        memory: "512MiB",
+        engine: {
+          manifestUrl: "/engine/engine-manifest.json",
+          fs: exec ? { url: "/fs-worker/worker.js", init: fsInit, options: fsOptions } : await fsWorker("/fs-worker/worker.js", fsInit, fsOptions),
+          net: !withNet ? undefined : exec ? { url: "/net-worker/worker.js", options: netOptions } : netWorker("/net-worker/worker.js", netOptions),
+          onLog: (l, t) => log(`[engine ${l}] ${t}`),
+          // The stress below restarts it more often than a pod normally takes.
+          agentRestarts: 1000,
+        },
+      });
+      log("booted");
+      const events = [];
+      pod.on("agent-restart", (e) => events.push({ ...e, at: performance.now() }));
+      const killAgent = () => pod.exec("sh", ["-c", "kill -9 $(pidof webpod-agent)"]).then((r) => ({ code: r.code }), (e) => ({ error: e.code }));
+      const restarted = async (n, ms = 60000) => {
+        const t = performance.now();
+        while (events.length < n) {
+          if (performance.now() - t > ms) throw new Error(`no agent-restart ${n} within ${ms} ms`);
+          await sleep(20);
+        }
+        return events[n - 1];
+      };
+
+      // A command running, a guest watch, then kill -9 of the agent.
+      await pod.exec("mkdir", ["-p", "/tmp/w"]);
+      const seen = [];
+      const watcher = await pod.fs.watch("/tmp/w", (evs) => seen.push(...evs.map((e) => `${e.type} ${e.path}`)));
+      const running = pod.exec("sh", ["-c", "sleep 300 & echo $! > /tmp/bg; wait"]).then((r) => ({ code: r.code }), (e) => ({ error: e.code }));
+      let bg = "";
+      while (!(bg = (await pod.exec("cat", ["/tmp/bg"])).stdout.trim())) await sleep(50);
+      result.kill = await killAgent();
+      const ev = await restarted(1);
+      result.event = { session: ev.session, ended: ev.ended, final: ev.final };
+      result.running = await running;
+      result.echo = (await pod.exec("echo", ["ok"])).stdout;
+      result.echoMs = Math.round(performance.now() - ev.at);
+      result.bg = (await pod.exec("sh", ["-c", `kill -0 ${bg} 2>/dev/null && echo running || echo gone`])).stdout.trim();
+      result.sslCertFile = (await pod.exec("sh", ["-c", "echo $SSL_CERT_FILE"])).stdout.trim();
+      await pod.exec("touch", ["/tmp/w/after"]);
+      for (let i = 0; i < 100 && !seen.includes("create /tmp/w/after"); i++) await sleep(50);
+      result.seen = seen;
+      await watcher.close();
+      log(`basics: ${JSON.stringify(result)}`);
+
+      // Killed while it streams output, and file reads (512 KiB frames: many writes each, so a kill often cuts one).
+      await pod.exec("sh", ["-c", "head -c 8000000 /dev/urandom > /tmp/big"]);
+      const n = Number(q.get("n") ?? 20);
+      result.stress = [];
+      for (let i = 0; i < n; i++) {
+        const reads = (async () => {
+          for (let k = 0; ; k++) {
+            try {
+              await pod.fs.readFile("/tmp/big");
+            } catch (e) {
+              return `${k} reads, then ${e.code}`;
+            }
+          }
+        })();
+        const p = pod.spawn("sh", ["-c", "yes | head -c 50000000"]);
+        let bytes = 0;
+        const reading = (async () => {
+          try {
+            for await (const c of p.stdout) bytes += c.length;
+          } catch {
+            // ends with the session
+          }
+        })();
+        const exit = p.exit.then((s) => `exit ${s.code}`, (e) => e.code);
+        while (bytes < 64 * 1024) await sleep(10);
+        await sleep(Math.random() * 400);
+        const before = events.length;
+        const t = performance.now();
+        await killAgent();
+        await restarted(before + 1);
+        const status = await exit;
+        await reading;
+        const read = await reads;
+        const ok = (await pod.exec("echo", ["ok"])).stdout === "ok\n";
+        result.stress.push({ bytes, status, read, ok, ms: Math.round(performance.now() - t) });
+        log(`stress ${i}: ${JSON.stringify(result.stress.at(-1))}`);
+      }
+      result.events = events.map((e) => [e.session, e.final]);
+      // Each restart after a dead agent process starts with its preamble; some kills cut a frame short.
+      result.resyncs = logs.filter((l) => /resynced/.test(l)).length;
+      result.cut = logs.filter((l) => /resynced: a frame the last agent process cut short/.test(l)).length;
+      await pod.dispose();
+    } catch (e) {
+      result.error = `${e?.name ?? "Error"}: ${e?.message ?? e}`;
+    }
+    result.log = logs.slice(-60).join("\n");
+    return result;
+  })();
+</script>

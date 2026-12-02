@@ -105,9 +105,14 @@ fn main() {
             eprintln!("webpod-agent: host-exec socket {path}: {e}");
         }
     }
+    let mut start = if leftovers::predecessor_died() {
+        session::Start::AfterDeadAgent
+    } else {
+        session::Start::First
+    };
     if let Transport::Stdio = transport {
         let stdin = io::stdin().lock();
-        if let Err(e) = session::run(stdin, io::stdout()) {
+        if let Err(e) = session::run(stdin, io::stdout(), start) {
             eprintln!("webpod-agent: {e}");
             std::process::exit(1);
         }
@@ -115,7 +120,11 @@ fn main() {
     }
     // Long-lived service: reconnect whenever the host goes away.
     loop {
-        match connect(&transport).and_then(|conn| session::run(conn.try_clone()?, conn)) {
+        let run_session = |conn: std::fs::File| {
+            let start = std::mem::replace(&mut start, session::Start::Again);
+            session::run(conn.try_clone()?, conn, start)
+        };
+        match connect(&transport).and_then(run_session) {
             Ok(()) => eprintln!("webpod-agent: host disconnected"),
             Err(e) => eprintln!("webpod-agent: {e}"),
         }

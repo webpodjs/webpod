@@ -37,6 +37,8 @@ export class ShimBridge {
     this.#ch = ch;
     ch.listen((m) => this.#on(m));
     void ch.closed.then(() => this.close());
+    // The agent's new session: the shims of the last are gone (its HostExecInfo goes to the new one).
+    ch.onSession?.(() => this.#endAll());
   }
 
   /** Sends HostExecInfo when it changed (and the first time). */
@@ -50,6 +52,10 @@ export class ShimBridge {
   /** The connection is over: host processes end (the agent ends their shims as by SIGHUP). */
   close(): void {
     this.#ch.listen(null);
+    this.#endAll();
+  }
+
+  #endAll(): void {
     for (const p of [...this.#procs.values()]) p.gone();
     this.#procs.clear();
   }

@@ -8,6 +8,16 @@ every commit.
 
 ### Added
 
+- **A pod goes on after its guest agent restarts**: when the agent in the guest is
+  killed or runs out of memory (pod-init starts it again a second later), or its stream breaks, the
+  pod connects to its new session: the commands that were running end with `AGENT_RESTARTED`, as
+  what else waited for the agent, and the pod runs commands again, with its pod CA, host mode and
+  the ports host processes hold in the guest.
+  `pod.on("agent-restart")` tells it (`final` when the pod does not go on: 4 restarts within a
+  minute). Both streams start over at a frame, even when the agent died in the middle of one
+  (`packages/sdk/README.md`; `docs/agent-protocol.md`, "Framing"). With this release's engine;
+  with an older agent the connection ends as before.
+
 - **Host processes: `node --test` and `node --watch`**: node:test's runner and watch mode
   run on the host instead of in the guest. `--test` with its options (`--test-reporter`, `--test-name-pattern`,
   `--test-only`, `--test-concurrency`, `--experimental-test-isolation`, `--experimental-test-coverage`,...)

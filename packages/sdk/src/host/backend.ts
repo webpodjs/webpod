@@ -96,6 +96,11 @@ export interface EngineOptions {
   /** Milliseconds from channels to the agent's hello (guest boot). Default 120000. */
   bootTimeoutMs?: number;
   /**
+   * Restarts of the guest agent within a minute that the pod goes on after (`pod.on("agent-restart")`); at one more
+   * every call fails with `AGENT_RESTARTED`. Default 3; 0: the first restart ends the pod.
+   */
+  agentRestarts?: number;
+  /**
    * Mount the FS Worker's host shares (`fsAttachment.hostShares`: `$HOME`, `/tmp`) in the guest, for host processes
    * (`Pod.boot` sets it with `hostExec.node`). Default false: their devices are attached, nothing is mounted.
    */
@@ -495,6 +500,8 @@ async function bootEngine(
       resume: snapshot !== undefined,
       // A guest process starts once the page's changes to the workspace are replayed in the guest.
       beforeSpawn: () => workspaceFs?.settle?.(),
+      onLog: options.onLog ? (level, text) => options.onLog!(level, `webpod-agent: ${text}`) : undefined,
+      maxRestarts: options.agentRestarts,
     });
     agent = a;
     host.mark("agent connected");
@@ -559,11 +566,23 @@ async function bootEngine(
   const snapshots: PodSnapshots | null = fs
     ? {
         async take(name, meta) {
-          if (freezePaths.length > 0) await ready.freeze(freezePaths, 10000);
+          // The agent restarting meanwhile: its next process thaws the data disk, the snapshot may be torn.
+          let restarted = false;
+          const off = ready.onAgentRestart(() => (restarted = true));
           try {
-            return await fs.snapshots.take(name, meta);
+            if (freezePaths.length > 0) await ready.freeze(freezePaths, 10000);
+            try {
+              const info = await fs.snapshots.take(name, meta);
+              if (freezePaths.length > 0 && restarted) {
+                await fs.snapshots.delete(name).catch(() => {});
+                throw new WebPodError("AGENT_RESTARTED", `the guest agent restarted while snapshot ${name} was taken: it is not kept`);
+              }
+              return info;
+            } finally {
+              if (freezePaths.length > 0) await ready.thaw().catch(() => {});
+            }
           } finally {
-            if (freezePaths.length > 0) await ready.thaw().catch(() => {});
+            off();
           }
         },
         list: () => fs.snapshots.list(),
@@ -576,6 +595,10 @@ async function bootEngine(
     get agent() {
       return ready.agent;
     },
+    get session() {
+      return ready.session;
+    },
+    onAgentRestart: (listener) => ready.onAgentRestart(listener),
     get caSettled() {
       return caSettled;
     },

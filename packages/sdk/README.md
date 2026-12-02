@@ -62,7 +62,27 @@ await pod.dispose(); // further calls fail with DISPOSED
 
 Errors are `WebPodError` with a `code` (`ENOENT`, `EEXIST`, `ENOTDIR`, `EISDIR`, `ENOTEMPTY`, `EINVAL`,
 `ENOSPC` (storage full), `ENGINE_UNAVAILABLE`, `UNSUPPORTED`, `DISPOSED`, `AGENT_RESTARTED`: the guest agent
-started a new session, the processes it ran ended, and the pod runs nothing more: boot it again).
+started a new session, below).
+
+**The guest agent restarting.** When the agent in the guest is killed or runs out of memory (pod-init starts it again
+a second later), or its stream breaks, it starts a new session. What it ran has ended: a process's `exit` rejects with
+`AGENT_RESTARTED` (its output streams error with it), and so do the `pod.fs` calls and the other requests that waited
+for it. Retry what you need: the pod goes on with the new session, which gets the pod CA, host mode and the ports host
+processes hold in the guest again; a `pod.fs.watch` of a guest path goes on after an `overflow` event (rescan). The
+shared workspace (`/workspace`, the FS Worker) is not affected.
+
+```js
+pod.on("agent-restart", ({ session, ended, final, reason }) => {
+  // session: 2 at the first restart; ended: processes that ended with the last session.
+  if (final) console.warn(`pod lost: ${reason}`); // every later call fails with AGENT_RESTARTED: boot it again
+});
+```
+
+`final` is true when the pod does not go on: the agent restarted more than `engine.agentRestarts` times within a
+minute (default 3; 0 ends the pod at the first restart), came back as another agent, or is from before 0.3 (without
+`rejoin`). A host process's guest child ends as killed by SIGKILL; host processes started
+by the guest's `node` shim end as by SIGHUP. A disk snapshot (`pod.snapshot`) the restart came in the middle of fails
+with `AGENT_RESTARTED` and is not kept. A restart while `Pod.boot` runs fails the boot.
 
 Isolation: `isolation: "auto"` (default) picks `iso` when `crossOriginIsolated` and `noiso` otherwise
 (`cpus > 1` requires `iso`); `"require"` fails without isolation. For hosts that cannot send

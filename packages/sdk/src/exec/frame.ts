@@ -91,6 +91,7 @@ function serve(port: MessagePort, appOrigin: string): void {
       pods.set(k, p);
       const hx = p.hostExec as HostExecController;
       hx.on("fallback", (event) => rpc.emit("fallback", { key: k, event }));
+      p.on("agent-restart", (event) => rpc.emit("agentRestart", { key: k, event }));
       const net = (options.engine as { net?: { caCertificate?(): Promise<string> } } | undefined)?.net;
       if (net) nets.set(k, net);
       const b = p.backend as Partial<EngineBackend>;

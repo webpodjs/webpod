@@ -312,6 +312,12 @@ pub enum HostMsg {
     /// A new host took over the channel (memory snapshot restored into a fresh engine): the agent
     /// drops the old session's processes and watches and answers with a new GuestMsg::Hello.
     Resume,
+    /// The host's Hello to a session whose Hello named `session=<hex>` (agents with `rejoin`). A session after the
+    /// boot's first may start in the middle of what the host sent the last one: it drops its input up to this frame.
+    Rejoin {
+        version: u16,
+        session: u64,
+    },
     /// mount(2); creates `target` if missing.
     Mount {
         req: u32,
@@ -726,6 +732,7 @@ mod tag {
     pub const H_HOST_CONNECT: u8 = 0x1a;
     // 0x1b-0x1f: reserved for host mode (HostChildSpawn, ...).
     pub const H_KILL: u8 = 0x20;
+    pub const H_REJOIN: u8 = 0x21;
 
     pub const G_HELLO: u8 = 0x81;
     pub const G_SPAWNED: u8 = 0x82;
@@ -833,6 +840,9 @@ impl Message for HostMsg {
             }
             HostMsg::Resume => {
                 w.u8(tag::H_RESUME);
+            }
+            HostMsg::Rejoin { version, session } => {
+                w.u8(tag::H_REJOIN).u16(*version).u64(*session);
             }
             HostMsg::Reseed {
                 req,
@@ -979,6 +989,10 @@ impl Message for HostMsg {
             },
             tag::H_THAW => HostMsg::Thaw { req: r.u32()? },
             tag::H_RESUME => HostMsg::Resume,
+            tag::H_REJOIN => HostMsg::Rejoin {
+                version: r.u16()?,
+                session: r.u64()?,
+            },
             tag::H_RESEED => HostMsg::Reseed {
                 req: r.u32()?,
                 unix_ms: r.u64()?,
@@ -1756,6 +1770,10 @@ mod tests {
             },
             HostMsg::Thaw { req: 21 },
             HostMsg::Resume,
+            HostMsg::Rejoin {
+                version: PROTOCOL_VERSION,
+                session: 0x0123_4567_89ab_cdef,
+            },
             HostMsg::Reseed {
                 req: 22,
                 unix_ms: 1_800_000_000_000,
