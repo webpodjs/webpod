@@ -12,6 +12,11 @@ produces frames into `toEngine`.
   HTTPS too after TLS interception with the pod CA, WebSocket upgrades through the browser's
   `WebSocket`; optionally a CORS proxy (docs/cors-proxy-protocol.md) and an L4 relay for raw TCP
   (docs/relay-protocol.md).
+  A body `fetch()` decoded (gzip, br, deflate) reaches the guest decoded, without `Content-Encoding`
+  and `Content-Length`, chunked (`X-Webpod-Content-Encoding` says the coding). A target that exposes
+  none of its response headers to the page shows its `Content-Length` but not its coding: its
+  responses lose `Content-Length` too, coded or not, so a direct download of such a target
+  shows no total size (curl's or npm's progress); a CORS proxy route keeps the length.
 - **Inbound**: page connections (`pod.fetch`, `pod.net.connect`, `pod.net.expose` previews)
   arrive as `inbound` MessagePorts and become TCP connections to the guest.
 
