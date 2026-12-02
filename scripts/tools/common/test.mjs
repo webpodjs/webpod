@@ -53,12 +53,23 @@ for (const c of spec.cases) {
     return { code: r.status, out: r.stdout, err: r.stderr, ms: Date.now() - t0 };
   };
   const n = run("native"), w = run("wasm");
+  // verify: commands of the native build run afterwards in each mode's work directory (git fsck of the repository the
+  // wasm wrote); they must succeed and print the same in both.
+  const verify = (mode) => (c.verify ?? []).map(([cmd, ...args]) => {
+    const wd = join(dir, "work-" + mode, c.name);
+    const venv = Object.fromEntries(Object.entries({ ...spec.env, ...c.env }).map(([k, v]) => [k, String(v).replaceAll("${dir}", wd)]));
+    const r = spawnSync(join(dir, "native", cmd), args, { argv0: cmd, cwd: join(wd, c.cwd ?? ""), env: { ...process.env, ...venv }, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 1 << 28 });
+    return { code: r.status, out: (r.stdout + r.stderr).split(wd).join("<dir>") };
+  });
+  const nv = verify("native"), wv = verify("wasm");
+  const vok = wv.every((v, i) => v.code === 0 && v.code === nv[i].code && v.out === nv[i].out);
   // The native build must exit as the case says (0 unless its code says otherwise: a case that fails natively tests
   // nothing), the wasm as the native build.
-  const ok = n.code === (c.code ?? 0) && n.code === w.code && (c.compare === "code" || n.out === w.out);
+  const ok = n.code === (c.code ?? 0) && n.code === w.code && (c.compare === "code" || n.out === w.out) && vok;
   if (!ok) failed++;
   console.log((ok ? "ok   " : "FAIL ") + tool + " " + c.name + ": exit " + w.code + " (native " + n.code + "), " + w.ms + " ms (native " + n.ms + " ms)"
-    + (ok ? "" : (n.code !== (c.code ?? 0) ? "\n  native exit " + n.code + ", the case says " + (c.code ?? 0) + ": " + n.err.slice(0, 800) : "") + "\n  wasm   " + JSON.stringify(w.out.slice(0, 1500)) + "\n  native " + JSON.stringify(n.out.slice(0, 1500)) + (w.err ? "\n  wasm stderr " + JSON.stringify(w.err.slice(0, 800)) : "")));
+    + (ok ? "" : (n.code !== (c.code ?? 0) ? "\n  native exit " + n.code + ", the case says " + (c.code ?? 0) + ": " + n.err.slice(0, 800) : "") + "\n  wasm   " + JSON.stringify(w.out.slice(0, 1500)) + "\n  native " + JSON.stringify(n.out.slice(0, 1500)) + (w.err ? "\n  wasm stderr " + JSON.stringify(w.err.slice(0, 800)) : ""))
+    + (vok ? "" : "\n  verify " + JSON.stringify(wv).slice(0, 1500) + "\n  native " + JSON.stringify(nv).slice(0, 1500)));
 }
 rmSync(dir, { recursive: true, force: true });
 console.log(tool + ": " + (spec.cases.length - failed) + "/" + spec.cases.length + " cases as native");

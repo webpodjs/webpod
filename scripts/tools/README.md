@@ -30,8 +30,12 @@ node scripts/tools/common/test.mjs <tool> <out>  # its test.json: the packed tar
   and their license texts, `common/rust-notice.mjs`). With `--native` it also builds the same source for this machine
   into `$NATIVE` (the tests' reference).
 - `*.patch`: what the WASI build needs that upstream does not have, each named in the tool's notes.
-- `test.json`: the cases (`common/case.mjs`): files, a command, its stdin, commands to run before it; each is run by the
-  wasm and by the native build and must give the same exit code and output.
+- `test.json`: the cases (`common/case.mjs`): files, a command, its stdin, commands to run before it, the environment
+  (`env`, the spec's and the case's; `${dir}` is the case's directory); each is run by the wasm and by the native build
+  and must give the same exit code and output. `verify`: commands of the native build run afterwards in both work
+  directories, which must succeed and print the same (git fsck of the repository the wasm wrote).
+- For GPL software, `build.sh` calls `source_offer` with the upstream tarballs it unpacked: the package's complete
+  source next to it (Releasing, below).
 
 `common/pack.mjs` writes the package.json, README.md and SOURCES.md (the sources, the recipe at webpod's commit, the
 toolchain, each wasm's sha256) and runs npm pack. Our packages have no npm dependencies.
@@ -45,7 +49,11 @@ toolchain, each wasm's sha256) and runs npm pack. Our packages have no npm depen
 - **`common/crt-cwd.c`**, linked into every program: WASI preview 1 has no working directory (wasi-libc starts in
   "/"), so the program changes to `$PWD`, which the runner sets, before `main` (manifest `cwd: "chdir"`).
 - **`common/webpod-posix.c`**: what wasi-libc lacks that the tools call, answered as a system that cannot do it
-  (`system()` fails with ENOSYS: a script must see that its command did not run).
+  (`system()` fails with ENOSYS: a script must see that its command did not run). A program that calls more of POSIX
+  (git) is built with `$WEBPOD_POSIX_CFLAGS`, the declarations of `common/include/` (webpod-posix.h, pwd.h, grp.h,
+  sys/wait.h, termios.h), and gets `webpod-posix-ext.c` from the same library: one user (root, `HOME`), temporary
+  files, its own signals; fork, exec, kill of others, timers and terminals fail; chdir to the real path (wasi-libc
+  keeps `..` in getcwd).
 - The build tree's paths are kept out of the output (`-ffile-prefix-map`, `--remap-path-prefix`): two builds of a
   recipe give the same wasm.
 
@@ -57,4 +65,15 @@ update a new version (`-wp.1`). `.github/workflows/tools.yml` builds and tests e
 `npm publish <tarball> --access public --tag latest` for each (`-wp.<n>` is a prerelease to npm, so the tag is needed).
 
 GPL software (git, pandoc, ...) is only ever a package of its own, downloaded at run time, with its complete source
-(SOURCES.md, `webpod.source`), never part of webpod's Apache-2.0 packages.
+(SOURCES.md, `webpod.source`), never part of webpod's Apache-2.0 packages. Its build.sh calls `source_offer`
+(common/toolchain.sh) with the upstream tarballs it unpacked: `<out>/sources/webpodjs-tool-<name>-<version>-source.tar`
+has them (as fetched, sha256-checked) and the recipe (scripts/tools' build.sh, common/ and the tool's directory, with
+its patches); `TOOLS_CACHE=<its upstream/> scripts/tools/build.sh <name> <out>` rebuilds the same wasm from it. The
+workflow keeps it in the run's artifact with the package, and publishing the package publishes it too: the tar is
+attached to a release of webpod's GitHub repository (`tools/<name>-<version>`), kept as long as that version is on npm.
+
+## Later
+
+- Processes for WASI programs: wasix-lite's `proc_spawn` and `fd_pipe` (R3-B §3.2) would let git's start_command run
+  what it cannot now (remotes, hooks, editors, credential helpers, stash, gc); until then those fail as git reports
+  them, and the commands that always need them go to the guest's own git (`guestRun: "path"`), when it has one.
