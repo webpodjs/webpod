@@ -14,6 +14,10 @@ export const netCases = (origin) => [
   { name: "net-loopback", args: ["-e", "require('http').get('http://127.0.0.1:9/', () => console.log('no')).on('error', (e) => console.log(e.code))"], stdout: "ECONNREFUSED\n" },
   { name: "net-raw-tcp", args: ["-e", "require('net').connect(5432, 'db.test').on('connect', function () { this.write('x') }).on('error', (e) => console.log(e.code))"], stdout: "ECONNRESET\n" },
   { name: "net-https-registry", internet: true, args: ["-e", "require('https').get('https://registry.npmjs.org/is-number', { headers: { accept: 'application/vnd.npm.install-v1+json' } }, (r) => { let s = ''; r.on('data', (d) => (s += d)).on('end', () => console.log(r.statusCode, JSON.parse(s).name)) }).on('error', (e) => console.log('error', e.code, e.message))"], stdout: "200 is-number\n" },
+  // fetch's body to its end, every way to read it (node's fetch is undici's: a web stream that ends releases its reader).
+  { name: "net-fetch-body", args: ["-e", "(async () => { const f = (p) => fetch('" + origin + "' + p); let n = 0; for await (const c of (await f('/big')).body) n += c.byteLength; console.log('for await', n); console.log('text', await (await f('/hello')).text()); console.log('json', JSON.stringify(await (await f('/json')).json())); console.log('arrayBuffer', (await (await f('/big')).arrayBuffer()).byteLength); const rd = (await f('/big')).body.getReader(); let m = 0; for (;;) { const { done, value } = await rd.read(); if (done) break; m += value.length } rd.releaseLock(); console.log('reader', m) })()"], stdout: "for await 5000000\ntext hello GET /hello\njson {\"ok\":true,\"n\":42}\narrayBuffer 5000000\nreader 5000000\n" },
+  // A thread's sockets are its own: the process's go on working once it has one (harness: one host socket per Worker).
+  { name: "net-thread-sockets", args: ["-e", "const { Worker } = require('worker_threads'); const get = (p) => new Promise((res) => require('http').get('" + origin + "' + p, { agent: false }, (r) => { r.resume(); r.on('end', () => res(r.statusCode)) }).on('error', (e) => res(e.code))); get('/hello').then((a) => { console.log('main', a); new Worker(\"require('http').get('" + origin + "/json', { agent: false }, (r) => { r.resume(); r.on('end', () => require('worker_threads').parentPort.postMessage(r.statusCode)) })\", { eval: true }).on('message', (m) => { console.log('thread', m); get('/hello').then((b) => console.log('main again', b)) }) })"], stdout: "main 200\nthread 200\nmain again 200\n" },
   { name: "net-fetch-registry", internet: true, args: ["-e", "fetch('https://registry.npmjs.org/is-number/7.0.0').then((r) => r.json()).then((j) => console.log(j.name, j.version, j.dist.integrity.slice(0, 7)))"], stdout: "is-number 7.0.0 sha512-\n" },
   // Servers: the page's connections (as pod.fetch and previews) reach a listening host process. `page`
   // is what the page does meanwhile, each step retried until the server answers; `pageOut` what it got.
@@ -25,10 +29,15 @@ export const netCases = (origin) => [
   { name: "net-listen-eaddrinuse", args: ["-e", script(listenInUse)], stdout: "EADDRINUSE listen\n" },
   { name: "net-loopback-host", args: ["-e", script(loopbackHost)], stdout: "200 from the pod's localhost\n" },
   { name: "net-listen-any-port", args: ["-e", script(listenAnyPort)], stdout: "true\n" },
-  // Data the net Worker held while the socket was stopped (its buffer full, nobody reading) arrives inside read()'s
-  // _read (readStart delivers it): node runs no nextTick in the middle of that read, which it would corrupt (yarn's
-  // TypeError at howMuchToRead: state.length below what the buffer holds).
+  // Data the net Worker held while the socket was stopped (its buffer full, nobody reading) comes after the read() that
+  // started the socket again (as uv_read_start, which reads nothing before it returns): node runs no nextTick in the
+  // middle of that read, which it would corrupt (yarn's TypeError at howMuchToRead: state.length below what the buffer
+  // holds), from a timer's callback or from a promise's (outside any callback;: undici's parser re-entered).
   { name: "net-held-data-ticks", args: ["-e", "const port = " + new URL(origin).port + "; const s = require('net').connect(port, 'hx.test', () => s.write('GET /big HTTP/1.1\\r\\nhost: hx.test:' + port + '\\r\\nconnection: close\\r\\n\\r\\n')); setTimeout(() => { let inRead = true; process.nextTick(() => console.log('nextTick', inRead ? 'ran inside read()' : 'ran after it')); const got = s.read(); inRead = false; console.log('read', got !== null); s.destroy(); }, 300)"], stdout: "read true\nnextTick ran after it\n" },
+  { name: "net-held-data-microtask", args: ["-e", "const port = " + new URL(origin).port + "; const s = require('net').connect(port, 'hx.test', () => s.write('GET /big HTTP/1.1\\r\\nhost: hx.test:' + port + '\\r\\nconnection: close\\r\\n\\r\\n')); setTimeout(() => Promise.resolve().then(() => { let inRead = true; process.nextTick(() => console.log('nextTick', inRead ? 'ran inside read()' : 'ran after it')); const got = s.read(); inRead = false; console.log('read', got !== null); s.destroy(); }), 300)"], stdout: "read true\nnextTick ran after it\n" },
+  // Fetches whose bodies are read one after another, the others' data held meanwhile: all of every one (undici's
+  // parser re-entered in a nextTick run inside read(), "terminated" with an AssertionError).
+  { name: "net-fetch-held-bodies", args: ["-e", "(async () => { const rs = await Promise.all(Array.from({ length: 8 }, () => fetch('" + origin + "/chunks'))); const out = []; for (const r of rs) { let n = 0; try { for await (const c of r.body) n += c.byteLength; out.push(n); } catch (e) { out.push(e.message + ' ' + (e.cause?.code ?? e.cause?.message ?? '')); } } console.log([...new Set(out)].join(', '), out.length) })()"], stdout: "2097152 8\n" },
 ];
 
 const script = (f) => "(" + f.toString() + ")()";

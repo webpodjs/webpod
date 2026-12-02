@@ -1,0 +1,1 @@
+{ "name": "fx-pnpm-wrap", "private": true, "devDependencies": { "pnpm": "12.25.1" } }

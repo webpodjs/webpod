@@ -1179,6 +1179,11 @@ impl BlockVolumes {
                     &"memoryHits".into(),
                     &JsValue::from(s.memory_hits as f64),
                 );
+                let _ = Reflect::set(
+                    &o,
+                    &"cacheFailures".into(),
+                    &JsValue::from(s.cache_failures as f64),
+                );
             }
             Ok(o.into())
         })

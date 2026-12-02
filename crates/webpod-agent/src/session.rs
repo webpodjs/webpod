@@ -152,9 +152,18 @@ fn write_loop<W: Write>(mut writer: W, rx: Receiver<Outgoing>) {
 const FEATURES: &str = "ca-gate fs-replay fs-sync mount-bind host-exec host-listen";
 
 fn hello() -> GuestMsg {
+    // The kernel's pid_max: the host numbers its own processes above it (docs/agent-protocol.md).
+    let pid_max = std::fs::read_to_string("/proc/sys/kernel/pid_max")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .map(|n| format!(" pid-max={n}"))
+        .unwrap_or_default();
     GuestMsg::Hello {
         version: PROTOCOL_VERSION,
-        agent: format!("webpod-agent {} {FEATURES}", env!("CARGO_PKG_VERSION")),
+        agent: format!(
+            "webpod-agent {} {FEATURES}{pid_max}",
+            env!("CARGO_PKG_VERSION")
+        ),
     }
 }
 

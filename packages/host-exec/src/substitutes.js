@@ -14,7 +14,40 @@ export const CACHE = "/workspace/.webpod/cache/npm-wasm";
 // platform package's binary after esbuild's postinstall, so both carry the version).
 export const EXEC = [
   { test: /(?:^|\/)(?:@esbuild\/linux-x64|esbuild)\/bin\/esbuild$/, pkg: (p) => p.replace(/\/bin\/esbuild$/, "/package.json"), use: "esbuild-wasm", bin: "bin/esbuild" },
+  // pnpm 12's native executable (@pnpm/exe.<target>, or linked over the pnpm wrapper's bins by its install script):
+  // @pnpm/wasm's entries of the same version (SCRIPT below; none for an older pnpm: it runs in the guest). Only with
+  // WEBPOD_HOST_PNPM_WASM=1 (optIn): @pnpm/wasm's wasm threads are worker_threads threads, 40 to 60 at once for an
+  // install, more than hostExec.maxThreads (16 by default) allows, each a host Worker of its own (about 55 MB), so
+  // pnpm 12 runs in the guest by default.
+  { test: /(?:^|\/)(?:@pnpm\/exe\.[^/]+|pnpm)\/(?:pnpm|pn)$/, pkg: (p) => p.replace(/\/[^/]+$/, "/package.json"), use: "@pnpm/wasm", bin: "dist/pnpm.mjs", optIn: "WEBPOD_HOST_PNPM_WASM" },
+  { test: /(?:^|\/)(?:@pnpm\/exe\.[^/]+|pnpm)\/(?:pnpx|pnx)$/, pkg: (p) => p.replace(/\/[^/]+$/, "/package.json"), use: "@pnpm/wasm", bin: "dist/pnpx.mjs", optIn: "WEBPOD_HOST_PNPM_WASM" },
+  // TypeScript 7's tsc (Go): TypeScript's own wasip1 build of the same version, @typescript/typescript-wasip1-wasm
+  // (a lib/tsc.wasm, no runner: TSGO is). It exists for the 7.1 nightlies only: 7.0.x runs in the guest. Single
+  // threaded, no file watcher, stdin at EOF: --watch, --lsp and --api run in the guest.
+  { test: /(?:^|\/)@typescript\/typescript-linux-x64(?:-musl)?\/lib\/tsc$/, pkg: (p) => p.replace(/\/lib\/tsc$/, "/package.json"), use: "@typescript/typescript-wasip1-wasm", runner: "TSGO", guest: /^(?:--watch|-w|--lsp|--api)$/, versionText: (v) => "Version " + v },
 ];
+
+// Runners of an EXEC substitute that has no bin of its own: node -e <runner> <package dir> <args...>, a host node
+// child as a bin would be.
+function tsgo() {
+  const [dir, ...args] = process.argv.slice(1);
+  const fs = require("fs");
+  const emit = process.emitWarning;
+  process.emitWarning = () => {};
+  const { WASI } = require("wasi");
+  process.emitWarning = emit;
+  // Go's wasm has one thread (GOMAXPROCS > 1: "newosproc" at start); its GC is about a quarter of the run time
+  // (I12-tsgo-wasm.md); its cwd is $PWD.
+  const env = { ...process.env, PWD: process.cwd() };
+  delete env.GOMAXPROCS;
+  env.GOGC ??= "300";
+  const wasi = new WASI({ version: "preview1", args: ["tsc", ...args], env, preopens: { "/": "/" }, returnOnExit: true });
+  const file = dir + "/lib/tsc.wasm";
+  // The Module the page's processes share (impl-wasi.js), else compiled here.
+  const module = globalThis[Symbol.for("webpod.wasm.module")]?.(file) ?? new WebAssembly.Module(fs.readFileSync(file));
+  process.exitCode = wasi.start(new WebAssembly.Instance(module, wasi.getImportObject()));
+}
+export const RUNNERS = { TSGO: "(" + tsgo.toString() + ")()" };
 
 // [addon path, wasm package, entry inside it, loader]: the addon's own package.json gives the version.
 export const NAPI = [
@@ -50,17 +83,64 @@ export const NAPI_THREADS_NODE = ["@tailwindcss/oxide-wasm32-wasi"];
 /** The napi-rs wasm build of a platform package (by its name), or null. */
 export const napiRsWasm = (name) => (PLATFORM.test(name) ? name.replace(PLATFORM, "-wasm32-wasi") : null);
 
+// Packages loaded as another package of the same version (boot.js redirectPackages: a bare specifier's resolution):
+// sass-embedded, whose compiler is a native executable (Dart Sass on the Dart VM, spoken to over stdio), as sass, the
+// same Dart Sass compiled to JS with the same JS API (its sass.js has no --embedded: no EXEC substitute).
+export const REDIRECT = [
+  { name: "sass-embedded", use: "sass" },
+];
+
+// Node programs run as another package's script (worker.js, when a host process starts): pnpm 12 is a native
+// executable (Rust) its npm package only wraps, and @pnpm/wasm, pnpm's own build for WebContainers, is the same
+// version as a node program (a wasm32-wasi pnpm on worker_threads). The wrapper's entry (bin/pnpm.mjs, which its
+// placeholder bins and corepack run) runs @pnpm/wasm's; its install script, which links the native executable over
+// the placeholder bins, does nothing, as with --ignore-scripts (so a shell's `pnpm` stays the placeholder, which a
+// node runs on the host), once @pnpm/wasm of that version is there. min: the first version @pnpm/wasm has.
+export const SCRIPT = [
+  { test: /\/pnpm\/bin\/(pnpm|pnpx)\.mjs$/, name: "pnpm", min: [12, 9, 1], use: "@pnpm/wasm", bin: (m) => "dist/" + m[1] + ".mjs", optIn: "WEBPOD_HOST_PNPM_WASM" },
+  { test: /\/pnpm\/install\.js$/, name: "pnpm", min: [12, 9, 1], use: "@pnpm/wasm", bin: () => null, optIn: "WEBPOD_HOST_PNPM_WASM" },
+];
+
 /**
- * The executable substitute for `path` (its realpath `real`): null when the table has none, else the package to
- * run ({ pkg, version, bin }) or why not ({ reason }).
+ * The script substitute for a node process's argv (its script, `node script ...`, resolved against cwd; env its
+ * environment): null when the table has none, else { pkg, version, bin, index } (bin null: nothing to run), index the
+ * script's in argv. An entry with optIn applies only when that variable is "1" in env.
  */
-export function execSubstitute(path, real, fs) {
+export function scriptSubstitute(argv, cwd, fs, env = {}) {
+  const index = 1, script = argv[index];
+  if (typeof script !== "string" || script.startsWith("-")) return null;
+  const path = script.startsWith("/") ? script : (cwd === "/" ? "" : cwd) + "/" + script;
+  const real = fs.realpath(path) ?? path;
+  for (const t of SCRIPT) {
+    if (t.optIn && env[t.optIn] !== "1") continue;
+    const m = t.test.exec(real) ?? t.test.exec(path);
+    if (!m) continue;
+    const dir = m.input.slice(0, m.index) + m[0].slice(0, m[0].indexOf("/" + t.name + "/") + t.name.length + 1);
+    let pj = null;
+    try { pj = JSON.parse(fs.text(dir + "/package.json") ?? "null"); } catch {}
+    const v = /^(\d+)\.(\d+)\.(\d+)/.exec(pj?.version ?? "")?.slice(1).map(Number);
+    if (pj?.name !== t.name || !v || v[0] !== t.min[0] || v[1] < t.min[1] || (v[1] === t.min[1] && v[2] < t.min[2])) return null;
+    return { pkg: t.use, version: pj.version, bin: t.bin(m), index };
+  }
+  return null;
+}
+
+/**
+ * The executable substitute for `path` (its realpath `real`, run with `args` in `env`): null when the table has
+ * none, else the package to run ({ pkg, version, bin | runner, versionText: what --version prints }) or why not
+ * ({ reason }). An entry with optIn applies only when that variable is "1" in env.
+ */
+export function execSubstitute(path, real, fs, args = [], env = {}) {
   for (const t of EXEC) {
+    if (t.optIn && env?.[t.optIn] !== "1") continue;
     const hit = t.test.test(path) ? path : t.test.test(real) ? real : null;
     if (!hit) continue;
     let version;
     try { version = JSON.parse(fs.text(t.pkg(hit)) ?? "null")?.version; } catch {}
-    return version ? { pkg: t.use, version, bin: t.bin } : { reason: "no version for " + hit };
+    if (!version) return { reason: "no version for " + hit };
+    const arg = t.guest && args.slice(1).find((a) => t.guest.test(a));
+    if (arg) return { reason: arg + " (" + t.use + ")" };
+    return { pkg: t.use, version, bin: t.bin, runner: t.runner && RUNNERS[t.runner], versionText: (t.versionText ?? String)(version) };
   }
   return null;
 }

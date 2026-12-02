@@ -6,6 +6,21 @@ every commit.
 
 ## Unreleased
 
+## v0.2.0 (2026-12-02)
+
+Host processes: `node`, `npm` and `npx` can run in the browser's own JavaScript engine instead of
+in the pod's emulated Linux (`hostExec`, experimental). A 154-package `npm install` takes 3 to 8 s
+(Firefox: about 20 s) instead of 2 to 10 minutes, and `vite dev` answers in 2 s and updates in 40
+to 150 ms, in Chromium, Safari and Firefox; host processes use the pod's files, network and ports,
+and every other program still runs in the guest (`docs/host-exec.md`). The new `node-fast` image
+runs a `node` started in the guest on the host too. A pod with host processes runs in an execution
+origin, a cross-origin frame on a site of its own (`webpodexec.top` by default), and previews now
+default to the SDK's own preview origins. Boots start sooner: a first boot imports the boot
+snapshot while the engine starts, and a second pod of an image downloads no boot snapshot again
+(the pods of an origin share their snapshot chunks). The engine is rebuilt with two fixes to
+emscripten's threads (WebKit's garbage collections, a race at boot); as every release, memory
+snapshots are bound to the engine build, so v0.1.4's do not resume.
+
 ### Added
 
 - **Execution origin**: `Pod.boot({ executionOrigin })` runs the pod (engine,
@@ -19,19 +34,19 @@ every commit.
   partitioned by the embedding site, and WebKit gives the frame a tenth of the quota
   (`docs/deploy.md`, "Execution origin").
 
-- **Host processes** (experimental;: meadow, cinder, flint, finch, amber, teal,
-  fennel, cobalt, aspen, sparrow, otter, garnet): `Pod.boot({ hostExec: { node: true } })` runs
-  the `node`, `npm` and `npx` of `pod.spawn` and `pod.exec` in Workers next to the pod (in its
-  execution origin by default), on Node's own library (v22.23.5, the image's node) and webpod's
-  bindings (`@webpodjs/host-exec`): a 154-package `npm install` takes 4 to 8 s instead of 2 to 10
-  minutes. Host processes see `/workspace` live through the FS Worker, connect through the net
-  Worker (its routes, deny rules and relay), listen in the guest's port space (previews,
+- **Host processes** (experimental;: meadow, cinder, flint, finch, amber, teal, fennel,
+  cobalt, aspen, sparrow, otter, garnet): `Pod.boot({ hostExec: { node: true } })` runs the `node`,
+  `npm` and `npx` of `pod.spawn` and `pod.exec` in Workers next to the pod (in its execution origin
+  by default), on Node's own library (v22.23.5, the image's node) and webpod's bindings
+  (`@webpodjs/host-exec`): a 154-package `npm install` takes 3 to 8 s (Firefox: about 20 s) instead
+  of 2 to 10 minutes. Host processes see `/workspace` live through the FS Worker, connect through
+  the net Worker (its routes, deny rules and relay), listen in the guest's port space (previews,
   `pod.fetch` and the guest's `localhost` reach them), and start node children, `fork()` children
   with IPC, `worker_threads` threads and unix sockets as host processes too; esbuild, rollup,
   rolldown and lightningcss run as their wasm builds, and any other program runs in the guest with
-  its stdio, exit code and signals. A process that meets something host mode cannot do runs again
-  in the guest when nothing visible happened yet, else exits with code 70 (`pod.hostExec`'s
-  `fallback` event); `pod.hostExec` has its `status` and an `enabled` switch. Release assets
+  its stdio, exit code and signals. A process that meets something host mode cannot do runs again in
+  the guest when nothing visible happened yet, else exits with code 70 (`pod.hostExec`'s `fallback`
+  event); `pod.hostExec` has its `status` and an `enabled` switch. Release assets
   `webpodjs-host-exec-<version>.tgz` and `webpod-npm-tree-<version>.bin` (`docs/host-exec.md`:
   options, differences from node, known gaps, numbers).
 
@@ -65,13 +80,13 @@ every commit.
 
 - **A first boot from a boot snapshot starts sooner**: the engine starts (QEMU up to
   its channels) while the FS Worker imports the image's boot snapshot and restores the data disk
-  from it, and attaches its devices once that is done; the FS Worker starts while `boot.json`
-  loads, and opens the volumes with the image manifest's fetch, the OPFS probe and the pod lock at
-  once. A first visit from node-fast's boot snapshot reaches the agent about 0.45 s sooner in
-  Playwright's Chromium (median 4.47 s before, 4.03 s after) and 0.5 s in its WebKit (5.55 s,
-  5.03 s). WebKit's one-time OPFS cost on a page's first pod (0.3–0.55 s on the iOS simulators, about a
-  second in Playwright's WebKit, whatever the origin's OPFS holds) stays: with `engine.fs` as a
-  factory the engine starts meanwhile (`docs/deploy.md`, "Storage").
+  from it, and attaches its devices once that is done; the FS Worker starts while `boot.json` loads,
+  and opens the volumes with the image manifest's fetch, the OPFS probe and the pod lock at once. A
+  first visit from node-fast's boot snapshot reaches the agent about 0.45 s sooner in Playwright's
+  Chromium (median 4.47 s before, 4.03 s after) and 0.5 s in its WebKit (5.55 s, 5.03 s). WebKit's
+  one-time OPFS cost on a page's first pod (0.3–0.55 s on the iOS simulators, about a second in
+  Playwright's WebKit, whatever the origin's OPFS holds) stays: with `engine.fs` as a factory the
+  engine starts meanwhile (`docs/deploy.md`, "Storage").
 
 - **Pods of an origin share their snapshot chunks**: with OPFS, the chunks of
   snapshots (data disk, workspace, RAM, device state) go to one store per origin,
@@ -132,15 +147,29 @@ every commit.
   or the app's own) WebKit refused a Worker started from it again ("Worker load was blocked by
   Cross-Origin-Embedder-Policy"; pnpm's threads in host mode). The plugin's dev and preview
   servers set them on every response.
+- **The engine could stop at boot with "Out of bounds memory access"**: a race in emscripten
+  3.1.50's synchronous proxied calls (the caller's context freed before the call was signalled done)
+  made WebKit's engine stop now and then under a full CPU (twice in 0.2.0-rc.0's e2e; the race is in
+  every engine so far); signalled before the unlock now, as emscripten does since PR (an
+  engine rebuild, `engines/qemu-wasm/emsdk-proxy-finish.patch`).
 
 ### Known issues
 
 - **Host processes: what runs in the guest's node instead** (`docs/host-exec.md`, "Known gaps"):
   node-fast's fallback table sends `next` (`AsyncLocalStorage` does not follow `await`), native
-  builds (`**/node-gyp/**`) and `oxlint` (no wasm build of its binding) to the guest; `vm`
-  contexts (jsdom, jest's environments), `AsyncLocalStorage` across `await` and ES module graphs
-  with an import cycle fall back to it too. Host processes and the guest's processes cannot connect
-  to each other's unix sockets.
+  builds (`**/node-gyp/**`), `oxlint` (no wasm build of its binding) and jest (`jest`,
+  `jest-worker`: its test files run in `vm` contexts) to the guest; `AsyncLocalStorage` across
+  `await` and ES module graphs with an import cycle fall back to it too. Host processes have no `vm`
+  contexts before 0.3.0, and a tool that catches the error does not fall back: vitest's `jsdom`
+  environment fails on the host (its `happy-dom` one works), so use `happy-dom`; listing `vitest` in
+  the project's `.webpod/host-exec.json` runs it in the guest, where a `jsdom` worker can take
+  longer to start than vitest's 60 s (`Timeout waiting for worker to respond`). Host processes and
+  the guest's processes cannot connect to each other's unix sockets.
+- **Host processes: sass-embedded runs its compiler in the guest**: its compiler is a native
+  program (Dart Sass on the Dart VM), which a host process starts in the guest, so sass-embedded
+  works more slowly than `sass` (Playwright's Chromium: a vite build with one SCSS file takes
+  7.7 s, 3.7 s with `sass`; each start of the compiler, as a `compileString` does, about 4.5 s).
+  0.3.0 loads `sass` in place of `sass-embedded` on the host.
 - **Host processes in Safari and Firefox: V8's stack trace API is emulated**:
   `Error.prepareStackTrace` gets CallSites and `Error.captureStackTrace` works there too (depd,
   callsites, source-map-support; pnpm), but the CallSites know no receiver (`getTypeName()` is

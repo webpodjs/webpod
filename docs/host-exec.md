@@ -20,7 +20,7 @@ node (v22.23.5), on webpod's bindings (`@webpodjs/host-exec`):
 | Files | the guest's `/workspace`, through the FS Worker and live: what the guest writes there is visible at once, and the other way round. `$HOME` (`/root`) and `/tmp` are shared with the guest when the image declares host shares (`node-fast`, below), read-only otherwise. The rest of `/` is a read-only tree with npm's files |
 | Network | sockets go through the pod's net Worker: the guest's routes, deny rules, CORS proxy and relay |
 | Ports | the guest's port space: a host process listening on 5173 holds that port in the guest too (`curl localhost:5173` there reaches it), and previews and `pod.fetch` reach it; a host process's `localhost:<port>` reaches the guest's servers |
-| Children | a node child (a script whose shebang is node, `sh -c` of one simple command that runs one) is another host process, a `fork()` child too, with its IPC channel, and a `worker_threads` thread a Worker of its own; esbuild, rollup, lightningcss and napi-rs addons (rolldown, @tailwindcss/oxide, oxc-*, unrs-resolver, @rspack/binding,...) run as their wasm builds; anything else (shell scripts, `git`, native programs) runs in the guest, with its stdio, exit code and signals passed through |
+| Children | a node child (a script whose shebang is node, `sh -c` of one simple command that runs one) is another host process, a `fork()` child too, with its IPC channel, and a `worker_threads` thread a Worker of its own; esbuild, rollup, lightningcss and napi-rs addons (rolldown, @tailwindcss/oxide, oxc-*, unrs-resolver, @rspack/binding,...) run as their wasm builds, TypeScript 7.1's tsc as @typescript/typescript-wasip1-wasm; anything else (shell scripts, `git`, native programs) runs in the guest, with its stdio, exit code and signals passed through |
 | Exit | exit codes and signals as node's; a process that meets something host mode cannot do runs again in the guest if nothing visible happened yet, else it exits with code 70 (below) |
 
 Host processes start in two ways:
@@ -169,9 +169,10 @@ lacks `SharedArrayBuffer` or Workers), the pod has no workspace, or the workspac
 `localPaths`; everything then runs in the guest. A `fallback` event says that a process meant for
 the host runs in the guest:
 
-- **At its start** (`pid: null`, `rerun: false`): a node option host mode does not run with
-  (`--inspect*`, `--prof`, `--cpu-prof`, `--jitless`,...), a `pty`, a `user`, a cwd outside
-  `/workspace` and the shares, or `WEBPOD_NODE: "guest"` in its `env`.
+- **At its start** (`pid: null`, `rerun: false`): a node option host mode does not run with, on
+  its command line or in `NODE_OPTIONS` (`--inspect*`, `--prof`, `--cpu-prof`, `--jitless`,
+...), a `pty`, a `user`, a cwd outside `/workspace` and the shares, or `WEBPOD_NODE: "guest"`
+  in its `env`.
 - **While it runs**, when it does what host mode cannot (a native addon without a wasm build, an
   API not there yet): with nothing visible done yet (no output, file change, child or socket) it
   runs again in the guest from the start, stdin replayed (`rerun: true`); otherwise it ends with
@@ -228,6 +229,32 @@ a path segment, `**` across). For example:
 `pod.spawn` of node itself does not read them: give it `WEBPOD_NODE: "guest"` in its `env` (its
 children inherit it).
 
+### Package redirects
+
+A package whose work is done by a native executable host mode cannot run, and that has a
+JavaScript twin of the same version with the same API, loads as that twin. The table is
+`REDIRECT` in `packages/host-exec/src/substitutes.js`, entries `{ name, use }`:
+
+| Package | Loads as | Why |
+|---|---|---|
+| `sass-embedded` | `sass` | its compiler is Dart Sass on the Dart VM, a native program it speaks to over stdio (in the guest, minutes); `sass` is the same Dart Sass compiled to JavaScript, with the same JS API and version numbers |
+
+A `require` or `import` of the bare name (`sass-embedded`), and a path another resolver found to
+one of its entry points (its `main` and `"."` export targets: vite resolves preprocessors itself),
+resolve to the twin's own entry instead (its `exports`, with node's conditions). The twin must be
+the version of the package installed: the one npm installed where node finds it from the package's
+directory (sass-embedded's lockfiles often have it), else the same version fetched from the npm
+registry with its dependencies into `/workspace/.webpod/cache/npm-wasm`. Without either, the
+package loads as it is (sass-embedded then runs its compiler in the guest). Other subpaths
+(`sass-embedded/package.json`) are not redirected; with module hooks registered (tsx), only the bare
+name is.
+
+An entry belongs here only when the twin is a drop-in replacement for what programs use of the
+package at every version (the same exports and behaviour, versions published together), and the
+package cannot run on the host otherwise. Add it with a case like `redirect-package` in
+`packages/host-exec/test/cases.js` and a project in `test/fixtures/redirect/` whose output is
+compared with native's.
+
 ## Security
 
 What host processes run is the code `npm install` brings, install scripts included: arbitrary
@@ -255,33 +282,37 @@ privileges: its OPFS and IndexedDB, same-origin requests with its cookies. So:
 
 | | Host processes |
 |---|---|
-| Process tree | one the app started has no pid in the guest (`ps` does not list it); one the shim started has the shim's pid; when a host process ends, its children end with it, detached ones too (no init adopts them) |
+| Process tree | one the app or another host process started has a pid of 32768 or more, which no guest process has (`ps` does not list it); one the shim started has the shim's pid; when a host process ends, its children end with it, detached ones too (no init adopts them) |
 | Signals | a process the shim started gets its signals (Ctrl-C, `kill` in the guest): its handlers run; the app's host processes (`p.kill()`) and the node children of host processes end at any signal, as by the signal's default action; SIGSTOP and SIGTSTP do not stop them |
 | Terminal | the app's host processes have no TTY (`pty` runs in the guest): start interactive CLIs (`npm init`) from a terminal in the guest |
 | Environment | the app's host processes get `PATH`, `HOME`, `hostExec.env` and the spawn's `env`, not the image's environment |
+| `NODE_OPTIONS` | read as node reads it (a double-quoted value with spaces is one word; it ends at a word that is no option, the rest ignored): its `--require` and `--import` preloads run before the command line's, its other options hold unless the command line sets them, and an option node does not allow there (`-e`, `-p`,...) exits 9 with node's message. One host mode does not run with (`--inspect`,...) runs the process in the guest, as on the command line |
 | `/proc`, `os` | no `/proc/self` of their own; `os.cpus()` and `os.availableParallelism()` are the device's cores, at most `maxProcesses` − 2 and half of `maxThreads` (worker pools sized by them, jest-worker's or piscina's, fit in the limits); memory figures are estimates |
 | File system | the same files; `fs.watch` reports the FS Worker's change events (the guest's, the page's and other processes' changes too), not inotify's |
 | Locks | `flock` excludes between guest processes, not between the guest and host processes |
 | IPC | `fork()` and `stdio: "ipc"` between host processes, `json` and `advanced` serialization; no handles (`send(message, socket)`); a child with a channel that would run in the guest makes its parent fall back |
 | Unix sockets | between host processes, on any path; a guest's socket file is ECONNREFUSED to a host process, and the other way round |
-| Threads | `worker_threads`: each thread a Worker of its own (about 170 ms to start), with `workerData`, ports, `receiveMessageOnPort`, `SHARE_ENV` and shared memory; `resourceLimits` are ignored, heap snapshots unsupported |
+| Threads | `worker_threads`: each thread a Worker of its own (about 170 ms to start), with `workerData`, ports, `receiveMessageOnPort`, `SHARE_ENV` and shared memory; `resourceLimits` are ignored, heap snapshots unsupported. On WebKit `Atomics.wait` (the program's too, and in a napi-rs substitute's Web Worker threads) waits in slices of 100 ms, so that JavaScriptCore's garbage collections of a blocked thread's heap end (`src/pipe.js`, `waitGC`); a notify between two slices that leaves the value as it was is missed (the wait ends at the next notify or its timeout), which the usual libraries do not do (they store, then notify) |
 | ES modules | a graph with a cycle (which the browser's module loader cannot link) is linked and run by host mode's own loader, the one `require()` of an ES module uses: the same order and live bindings, a top-level await waited for as node does; one with a top-level `for await` falls back to the guest. `require()` of an ES module as node 22's (top-level await: `ERR_REQUIRE_ASYNC_MODULE`) |
 | Timing | `process.nextTick` and Promise ordering is close to node's, not exact; `AsyncLocalStorage` does not follow `await` |
-| Stacks | V8's API on every engine: `Error.prepareStackTrace` gets CallSites, `Error.captureStackTrace(obj, fn)`, `Error.stackTraceLimit` (10); on JavaScriptCore (Safari) and SpiderMonkey (Firefox) the CallSites come from the engine's stack, so they know no receiver (`getTypeName()` is null, a method prints as `fn (file:line:col)`); on JavaScriptCore, frames of code under `node_modules` and of node's lib have no file or line, and an error the engine throws itself (`null.x`) keeps JSC's `Error.stack` (printed in V8's shape when uncaught) |
-| Native addons | rollup and lightningcss as their wasm packages, esbuild's binary as esbuild-wasm, @swc/core as @swc/wasm of the same version (its `.swcrc` and `configFile` read as @swc/core's binding reads them; `bundle`, `experimental_analyze`, wasm plugins, `jsc.baseUrl` and `jsc.paths` fall back; minify's `mangleNameCache` is not kept between calls), @parcel/watcher on host mode's fs.watch (a snapshot of `writeSnapshot` is in a format of its own: one the guest's native watcher wrote is not read), and any napi-rs platform package (`<name>-linux-x64-gnu`,...) as `<name>-wasm32-wasi` of the same version: from node_modules when npm installed it, else fetched from the npm registry with its dependencies into `/workspace/.webpod/cache/npm-wasm`; others (node-gyp builds, napi-rs packages without a wasm build) fall back. A napi-rs substitute's wasm threads are Web Workers, or `worker_threads` threads for `@tailwindcss/oxide`, whose synchronous calls wait for threads that read files (`WEBPOD_NAPI_THREADS=web` or `node`: the one or the other for every addon) |
+| Stacks | V8's API on every engine: `Error.prepareStackTrace` gets CallSites (`getFunctionName()` null for an anonymous function, as in V8), `Error.captureStackTrace(obj, fn)`, `Error.stackTraceLimit` (10), `util.getCallSites()`; on JavaScriptCore (Safari) and SpiderMonkey (Firefox) the CallSites come from the engine's stack, so they know no receiver (`getTypeName()` is null, a method prints as `fn (file:line:col)`); on JavaScriptCore, frames of code under `node_modules` and of node's lib have no file or line, and an error the engine throws itself (`null.x`) keeps JSC's `Error.stack` (printed in V8's shape when uncaught) |
+| Native addons | rollup and lightningcss as their wasm packages, esbuild's binary as esbuild-wasm, @swc/core as @swc/wasm of the same version (its `.swcrc` and `configFile` read as @swc/core's binding reads them; `bundle`, `experimental_analyze`, wasm plugins, `jsc.baseUrl` and `jsc.paths` fall back; minify's `mangleNameCache` is not kept between calls), @parcel/watcher on host mode's fs.watch (a snapshot of `writeSnapshot` is in a format of its own: one the guest's native watcher wrote is not read), and any napi-rs platform package (`<name>-linux-x64-gnu`,...) as `<name>-wasm32-wasi` of the same version: from node_modules when npm installed it, else fetched from the npm registry with its dependencies into `/workspace/.webpod/cache/npm-wasm`; others (node-gyp builds, napi-rs packages without a wasm build) fall back. A napi-rs substitute's wasm threads are Web Workers, or `worker_threads` threads for `@tailwindcss/oxide`, whose synchronous calls wait for threads that read files (`WEBPOD_NAPI_THREADS=web` or `node`: the one or the other for every addon); sass-embedded loads as sass ("Package redirects") |
+| Native executables | esbuild's and TypeScript 7's run as the same version's official wasm build, fetched there on first use: `@typescript/typescript-wasip1-wasm` for the 7.1 nightlies (7.0.x runs in the guest), whose `--watch`, `--lsp` and `--api` run in the guest (Go's wasip1 has no file watcher and one thread). pnpm 12 runs in the guest: its wasm build, `@pnpm/wasm`, starts 40 to 60 `worker_threads` threads for an install, more than `hostExec.maxThreads` allows (each a Worker of its own, about 55 MB), and would end with an error rather than fall back. `WEBPOD_HOST_PNPM_WASM=1` in a host process's environment uses it anyway (with `maxThreads` of 64 and memory to match); pnpm's install script then does nothing on the host, so its bins stay the placeholders that run its node entry; corepack's pnpm is not covered |
 | Synchronous calls | a process in `execSync` / `spawnSync` serves no connection meanwhile (as node) |
 
 ## Known gaps
 
 The task that closes one updates this list when it is merged:
 
+- `vm` contexts (`vm.createContext`, `runInNewContext`, `runInContext`) are not there before 0.3.0: the
+  call throws `ERR_WEBPOD_HOST_UNSUPPORTED`, and the process falls back to the guest only when nothing
+  catches it. Test runners catch it, so node-fast's table sends jest to the guest (`jest`, `jest-worker`;
+  jest runs every test file in a context), and vitest's `jsdom` environment fails on the host: use
+  its `happy-dom` environment (listing `vitest` in `/workspace/.webpod/host-exec.json` runs it in the
+  guest, where a `jsdom` worker can take longer to start than vitest's 60 s). Its node and `happy-dom`
+  environments need no context and run on the host.
 - Firefox delivers no `SharedArrayBuffer` over a `MessagePort` between Workers: there one crosses
   between threads only in `workerData` and the messages sent before the thread starts.
-- WebKit: a process with several napi-rs substitutes can stop in a garbage collection that waits for their idle
-  threads (JavaScriptCore's deadlock of `src/pipe.js`'s `waitGC`: these threads wait in wasm's
-  `memory.atomic.wait32` and in emnapi's `Atomics.wait`, not in waits that let a collection end). Five in one
-  process (oxc-parser, oxc-resolver, oxc-transform, unrs-resolver and astro's compiler: the `napi-misc` fixture) stop
-  every time; vite 8 with tailwind 4, and rsbuild, did not (6 of 6 runs each).
 
 ## Diagnostics
 

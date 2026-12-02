@@ -207,18 +207,23 @@ test('execution origin: host processes run there, apart from the app', async ({ 
       };
       await pod.fs.writeFile('/workspace/probe.mjs', "import { join } from 'node:path'; import x from './probe-dep.mjs'; console.log(join('esm', x));");
       await pod.fs.writeFile('/workspace/probe-dep.mjs', "export default 'ok';");
+      // Every fallback, a process's at run time too (node:sqlite without its wasm would be one).
+      const events: unknown[] = [];
+      pod.hostExec.on('fallback', (e: unknown) => events.push(e));
       const r = {
         executionOrigin: pod.backend.executionOrigin ?? null,
         status: pod.hostExec.status,
         version: await node(['-p', 'process.version']),
         probe: await node(['-e', probe], { env: { APP: location.origin } }),
         esm: await node(['probe.mjs'], { cwd: '/workspace' }),
+        // node:sqlite's sqlite3.wasm, which the Worker cannot fetch: the controller gives it (an asset).
+        sqlite: await node(['-e', "const { DatabaseSync } = require('node:sqlite'); console.log(new DatabaseSync(':memory:').prepare('SELECT sqlite_version() AS v').get().v)"]),
+        // zlib's brotli and zstd: their wasm too (assets).
+        codecs: await node(['-e', "const z = require('zlib'); console.log(z.brotliDecompressSync(z.brotliCompressSync('br')).toString(), z.zstdDecompressSync(z.zstdCompressSync('zstd')).toString())"]),
         // pod.hostExec over the control channel: fallback events, enabled. (The guest may have no
         // node: only where each runs is looked at.)
         routed: {} as Record<string, unknown>,
       };
-      const events: unknown[] = [];
-      pod.hostExec.on('fallback', (e: unknown) => events.push(e));
       const where = async (args: string[]) => {
         const p = pod.spawn('node', args, { stdin: '' });
         await p.exit.catch(() => {});
@@ -239,9 +244,11 @@ test('execution origin: host processes run there, apart from the app', async ({ 
     console.log(browserName, exec ? 'execution origin' : 'page', JSON.stringify(r));
     expect(r.executionOrigin).toEqual(exec ? expect.stringContaining('/sdk/exec-frame.html') : null);
     expect(r.status).toEqual({ node: 'on', runners: ['node'] });
-    for (const x of [r.version, r.probe, r.esm]) expect(x, x.stderr).toMatchObject({ runner: 'host', code: 0 });
+    for (const x of [r.version, r.probe, r.esm, r.sqlite, r.codecs]) expect(x, x.stderr).toMatchObject({ runner: 'host', code: 0 });
     expect(r.version.stdout).toMatch(/^v22\./);
     expect(r.esm.stdout).toBe('esm/ok\n');
+    expect(r.sqlite.stdout).toBe('3.54.1\n');
+    expect(r.codecs.stdout).toBe('br zstd\n');
     expect(r.routed).toEqual({ inspect: 'guest', disabled: 'guest', enabled: 'host', events: [{ pid: null, argv: ['node', '--inspect', '-e', '0'], reason: 'node option --inspect', rerun: false }] });
     const p = JSON.parse(r.probe.stdout);
     if (exec) {
@@ -253,6 +260,17 @@ test('execution origin: host processes run there, apart from the app', async ({ 
       expect(p.appIndexedDB).toBe('allowed');
     }
   }
+});
+
+// The execution origin here serves host-exec's files as webpodexec.top does (deploy/webpodexec-top/headers.mjs: the vite
+// plugin's executionHeaders), so the host processes above run under the CSP of a real deployment (connect-src 'none').
+const pluginDist = new URL('../../vite-plugin/dist/index.js', import.meta.url);
+test("execution origin: host-exec's files have the headers webpodexec.top gives them", async ({ request }) => {
+  test.skip(!existsSync(pluginDist), 'packages/vite-plugin/dist is not built (npm run build -w @webpodjs/vite-plugin)');
+  const { executionHeaders } = (await import(pluginDist.href)) as { executionHeaders: (path: string, hosts: string[]) => Record<string, string> };
+  const want = executionHeaders('/webpod/v0.0.0/host-exec/worker.js', ['*']);
+  const got = (await request.get(`${EXEC}/host-exec/package.json`)).headers();
+  for (const k of ['Content-Security-Policy', 'Cross-Origin-Embedder-Policy', 'Cross-Origin-Resource-Policy']) expect(got[k.toLowerCase()], k).toBe(want[k]);
 });
 
 // WebKit gives a cross-origin frame a tenth of the top origin's quota (Playwright's WPE: 100 MB,
@@ -293,5 +311,41 @@ test('execution origin: a full storage quota is ENOSPC (WebKit, 100 MB in a cros
   const again = await sh('dd if=/dev/zero of=/workspace/after bs=65536 count=1 conv=fsync 2>&1 | grep -v records; ls -l /workspace/after | cut -c1-40', 60_000);
   console.log('write after rm:', again);
   expect(again).toMatch(/65536/);
+  await page.evaluate(() => (window as any).__pod.dispose());
+});
+
+//: host processes in a full origin (the same 100 MB in Playwright's WPE). A write is ENOSPC, synchronous or not;
+// the next host process and the guest still answer; once files are removed, a host process writes again. (With
+// engines before 0.2.0-rc.0, WebKit's garbage collector could stop a host Worker for good here.)
+test('execution origin: host processes in a full storage quota get ENOSPC, then write again (WebKit)', async ({ page, browserName }) => {
+  test.skip(!process.env.WEBPOD_E2E_POD, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
+  test.skip(!hostBuilt, 'packages/host-exec/dist is not built (npm run build -w @webpodjs/host-exec)');
+  test.skip(browserName !== 'webkit', 'only WebKit has a quota small enough to fill here');
+  test.setTimeout(300_000);
+  await page.goto(`/pod-live/index.html?host=1&exec=1&pod=e2e-host-quota-${Date.now()}`);
+  const ready = await page.evaluate(() => (window as unknown as { __ready: Promise<{ error?: string; log?: string }> }).__ready);
+  expect(ready.error, ready.log).toBeUndefined();
+  const node = (code: string, ms: number) =>
+    page.evaluate(async ([code, ms]) => {
+      const p = (window as any).__pod.spawn('node', ['-e', code], { stdin: '' });
+      const done = Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exit]).then(([out, err, st]) => ({ runner: p.runner as string, code: st.code as number, out: (out as string).trim(), err: (err as string).slice(0, 300) }));
+      return Promise.race([done, new Promise((res) => setTimeout(() => res({ code: `TIMEOUT after ${ms} ms` }), ms as number))]);
+    }, [code, ms] as const) as Promise<{ runner?: string; code: number | string; out?: string; err?: string }>;
+  const t0 = Date.now();
+  const fill = await node("const fs = require('fs'); fs.mkdirSync('/workspace/fill', { recursive: true }); const b = Buffer.alloc(1 << 20, 7); let i = 0; try { for (; i < 400; i++) fs.writeFileSync('/workspace/fill/f' + i, b); console.log('no error'); } catch (e) { console.log(e.code, i); }", 150_000);
+  console.log(`fill: ${JSON.stringify(fill)} (${Date.now() - t0} ms)`);
+  expect(fill).toMatchObject({ runner: 'host', code: 0, out: expect.stringMatching(/^ENOSPC \d+$/) });
+  // Asynchronous writes (fs.promises, a write stream) end, not stuck on their callbacks: with ENOSPC, or written when
+  // the origin has room again meanwhile (the FS Worker's background work, another test's files removed).
+  const later = await node("const fs = require('fs'); const b = Buffer.alloc(2 << 20, 9); (async () => { const a = await fs.promises.writeFile('/workspace/fill/p', b).then(() => 'written', (e) => e.code); const s = await new Promise((res) => { const w = fs.createWriteStream('/workspace/fill/s'); w.on('error', (e) => res(e.code)); w.end(b, () => res('written')); }); console.log(a, s); })()", 60_000);
+  console.log('async writes:', JSON.stringify(later));
+  expect(later).toMatchObject({ code: 0, out: expect.stringMatching(/^(ENOSPC|written) (ENOSPC|written)$/) });
+  const guest = await page.evaluate(() => Promise.race([(window as any).__sh('ls /workspace/fill | wc -l'), new Promise((res) => setTimeout(() => res('TIMEOUT'), 60_000))]) as Promise<string>);
+  expect(Number(guest), guest).toBeGreaterThan(0);
+  const rm = await node("require('fs').rmSync('/workspace/fill', { recursive: true }); console.log('removed')", 60_000);
+  expect(rm).toMatchObject({ code: 0, out: 'removed' });
+  const again = await node("const fs = require('fs'); const fd = fs.openSync('/workspace/after', 'w'); fs.writeSync(fd, Buffer.alloc(1 << 20, 1)); fs.fsyncSync(fd); fs.closeSync(fd); console.log(fs.statSync('/workspace/after').size)", 60_000);
+  console.log('write after rm:', JSON.stringify(again));
+  expect(again).toMatchObject({ code: 0, out: String(1 << 20) });
   await page.evaluate(() => (window as any).__pod.dispose());
 });
