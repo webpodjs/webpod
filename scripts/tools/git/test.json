@@ -79,7 +79,6 @@
     },
     {
       "name": "init-bare",
-      "files": false,
       "cmd": [
         "git",
         "init",
@@ -970,6 +969,7 @@
     },
     {
       "name": "merge-conflict",
+      "code": 1,
       "before": [
         [
           "git",
@@ -1144,6 +1144,7 @@
     },
     {
       "name": "merge-local-overwritten",
+      "code": 2,
       "before": [
         [
           "git",
@@ -1555,6 +1556,7 @@
     },
     {
       "name": "grep-none",
+      "code": 1,
       "before": [
         [
           "git",
@@ -2220,10 +2222,6 @@
     },
     {
       "name": "config-global",
-      "files": false,
-      "extra": {
-        "home/.gitconfig": "[user]\n\tname = Test User\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n[alias]\n\tst = status --short --branch\n\tlg = log --oneline --graph --all\n[core]\n\tabbrev = 12\n"
-      },
       "cmd": [
         "git",
         "config",
@@ -2271,10 +2269,6 @@
     },
     {
       "name": "config-global-write",
-      "files": false,
-      "extra": {
-        "home/.gitconfig": "[user]\n\tname = Test User\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n[alias]\n\tst = status --short --branch\n\tlg = log --oneline --graph --all\n[core]\n\tabbrev = 12\n"
-      },
       "cmd": [
         "git",
         "config",
@@ -2675,10 +2669,6 @@
     },
     {
       "name": "many-add",
-      "files": false,
-      "extra": {
-        "home/.gitconfig": "[user]\n\tname = Test User\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n[alias]\n\tst = status --short --branch\n\tlg = log --oneline --graph --all\n[core]\n\tabbrev = 12\n"
-      },
       "many": {
         "dir": "m",
         "count": 2000
@@ -2711,13 +2701,11 @@
     },
     {
       "name": "many-status",
-      "files": false,
       "many": {
         "dir": "m",
         "count": 2000
       },
       "extra": {
-        "home/.gitconfig": "[user]\n\tname = Test User\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n[alias]\n\tst = status --short --branch\n\tlg = log --oneline --graph --all\n[core]\n\tabbrev = 12\n",
         "m/new.txt": "new\n"
       },
       "before": [
@@ -2747,10 +2735,6 @@
     },
     {
       "name": "many-commit",
-      "files": false,
-      "extra": {
-        "home/.gitconfig": "[user]\n\tname = Test User\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n[alias]\n\tst = status --short --branch\n\tlg = log --oneline --graph --all\n[core]\n\tabbrev = 12\n"
-      },
       "many": {
         "dir": "m",
         "count": 2000
@@ -2790,7 +2774,7 @@
     },
     {
       "name": "not-a-repository",
-      "files": false,
+      "code": 128,
       "stderr": true,
       "env": {
         "GIT_DISCOVERY_ACROSS_FILESYSTEM": "1"
@@ -2802,6 +2786,7 @@
     },
     {
       "name": "unknown-revision",
+      "code": 128,
       "before": [
         [
           "git",
@@ -2830,6 +2815,7 @@
     },
     {
       "name": "unknown-command",
+      "code": 1,
       "stderr": true,
       "cmd": [
         "git",
@@ -2838,6 +2824,7 @@
     },
     {
       "name": "nothing-to-commit",
+      "code": 1,
       "before": [
         [
           "git",
