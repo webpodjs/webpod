@@ -81,7 +81,7 @@ vendor += "const zlibInflateWasm = " + b64(codecs.zlib) + ";\nconst sha512Wasm =
 // 4. host-node.js: the binding sources in one classic script (their imports are the shared scope).
 const strip = (s) => s.replace(/^export /gm, "").replace(/^import .*$/gm, "");
 const part = (f, block) => (block ? "{\n" : "") + strip(readFileSync(join(here, "src", f), "utf8")) + (block ? "\n}" : "");
-const impls = ["buffer", "fs", "misc", "types", "url", "os", "esm", "encoding", "crypto", "net", "http", "zlib", "proc", "messaging", "serdes", "worker", "signal", "tty", "fsevent", "napi", "wasi", "sqlite"];
+const impls = ["buffer", "fs", "misc", "vm", "types", "url", "os", "esm", "encoding", "crypto", "net", "http", "zlib", "proc", "messaging", "serdes", "worker", "signal", "tty", "fsevent", "napi", "wasi", "sqlite"];
 // 's WASI preview1 runner (node:wasi, impl-wasi.js) on the process's VFS (wasi-vfs.js); the substitutes' table.
 const wasi = "const WasiPreview1 = (() => {\n" + part("wasi-preview1.js") + "\nreturn { createWasi, WasiExit };\n})();\n" + part("wasi-vfs.js") + "\n";
 writeFileSync(join(dist, "host-node.js"), "self.HostNode = (() => {\n'use strict';\n" + vendor + wasi + part("substitutes.js") + part("stack-trace.js") + part("boot.js") + part("bindings.js") + part("impls.js") + part("impl-loop.js")

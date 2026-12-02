@@ -62,7 +62,6 @@ const FLAGS: &[&str] = &[
     "--trace-uncaught",
     "--preserve-symlinks",
     "--preserve-symlinks-main",
-    "--experimental-vm-modules",
     "--experimental-require-module",
     "--no-experimental-require-module",
     "--experimental-detect-module",
@@ -441,6 +440,15 @@ mod tests {
         ));
         assert!(matches!(
             plan(&s(&["--jitless", "app.js"]), None, false),
+            Plan::Guest(_)
+        ));
+        // vm.SourceTextModule: host processes have no module records of node's (jest's ESM mode).
+        assert!(matches!(
+            plan(&s(&["--experimental-vm-modules", "app.js"]), None, false),
+            Plan::Guest(_)
+        ));
+        assert!(matches!(
+            plan(&s(&["app.js"]), Some("--experimental-vm-modules"), false),
             Plan::Guest(_)
         ));
         assert!(matches!(
