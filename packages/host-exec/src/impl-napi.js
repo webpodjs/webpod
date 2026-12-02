@@ -10,6 +10,11 @@ import { NAPI, NAPI_THREADS_NODE, napiRsWasm } from "./substitutes.js";
 import { linkModule } from "./esm-link.js";
 import { betterSqlite3Binding } from "./impl-better-sqlite3.js";
 import { extractZipBinding } from "./impl-extract-zip.js";
+import { lmdbBinding } from "./impl-lmdb.js";
+
+// lmdb's addon (substitutes.js NAPI), and a copy of one by its name (impl-lmdb.js): the versions its binding is.
+const LMDB_COPY = /\/node\.(?:napi|abi\d+)(?:\.(?:glibc|musl))?\.node$/;
+const LMDB_VERSIONS = /^2\.5\.[0-5]$/;
 
 const base = impls.process_methods;
 impls.process_methods = (ctx, b, ref) => {
@@ -42,10 +47,35 @@ impls.process_methods = (ctx, b, ref) => {
       if (d === "/") return null;
     }
   };
+  // A copy of lmdb's addon (gatsby's engines load .cache/query-engine/assets/node.abi83.glibc.node): the version of the
+  // @lmdb/lmdb-<platform> prebuild of the same name and bytes installed above it (node_modules/@lmdb, or lmdb's own).
+  const lmdbCopyOf = (filename) => {
+    const fs = ctx.requireBuiltin("fs"), name = filename.slice(filename.lastIndexOf("/") + 1);
+    let size, bytes = null;
+    try { size = fs.statSync(filename).size; } catch { return null; }
+    for (let d = dirOf(filename); ; d = dirOf(d)) {
+      const nm = (d === "/" ? "" : d) + "/node_modules";
+      for (const scope of [nm + "/@lmdb", nm + "/lmdb/node_modules/@lmdb"]) {
+        let pkgs = [];
+        try { pkgs = fs.readdirSync(scope); } catch {}
+        for (const p of pkgs) {
+          const f = scope + "/" + p + "/" + name;
+          try { if (fs.statSync(f).size !== size) continue; } catch { continue; }
+          bytes ??= fs.readFileSync(filename);
+          if (bytes.equals(fs.readFileSync(f))) return readJson(scope + "/" + p + "/package.json")?.version ?? null;
+        }
+      }
+      if (d === "/") return null;
+    }
+  };
   // What replaces the addon: { pkg, version, entry, loader } or { reason }.
   const substituteOf = (filename) => {
     const owner = ownerOf(filename);
     const hit = NAPI.find(([re]) => re.test(filename));
+    if (!hit && LMDB_COPY.test(filename) && !owner) {
+      const version = lmdbCopyOf(filename);
+      if (version) return { loader: "lmdb", version };
+    }
     if (hit) {
       const [, pkg, entry, loader] = hit;
       if (!pkg && loader) return { loader, version: owner?.pj.version };
@@ -97,6 +127,16 @@ impls.process_methods = (ctx, b, ref) => {
       return;
     }
     if (sub.loader === "extract-zip") { module.exports = extractZipBinding(ctx); return; }
+    // lmdb: the binding of 2.5.x (the versions whose JS gives it the same instructions); another one goes to the guest
+    // (parcel 2.12's lmdb 2.8 has another write instruction format).
+    if (sub.loader === "lmdb") {
+      if (!LMDB_VERSIONS.test(sub.version ?? "")) {
+        ctx.host.forceFallback?.("lmdb " + sub.version + "'s native addon");
+        throw fail(filename, "lmdb " + (sub.version ?? "of an unknown version") + ": host mode has the binding of lmdb 2.5.0-2.5.5");
+      }
+      module.exports = lmdbBinding(ctx, sub.version);
+      return;
+    }
     // A project that declares swc wasm plugins, which @swc/wasm cannot run: to the guest now, before anything of the
     // program's happened (vite's plugin-react-swc transforms after its server listens: a fallback then ends with 70),
     // and not as an error @swc/core's loader would catch (forceFallback; after a side effect, in a thread or a child

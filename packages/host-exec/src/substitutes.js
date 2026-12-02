@@ -76,6 +76,11 @@ export const NAPI = [
   // @electron-internal/extract-zip (napi-rs, all its prebuilds in the package, no wasm build): its binding on the
   // process's fs and zlib (impl-extract-zip.js), nothing to fetch. electron's postinstall extracts its download with it.
   [/\/@electron-internal\/extract-zip\/index\.[^/]+\.node$/, null, null, "extract-zip"],
+  // lmdb (node-gyp prebuilds of LMDB and lmdb-js's C++, no wasm build): its binding on a store of host mode's own
+  // (impl-lmdb.js), below the package's JS; impl-napi.js also takes a copy of such a prebuild (gatsby's engines) as it.
+  [/\/@lmdb\/lmdb-[^/]+\/node\.(?:napi|abi\d+)(?:\.(?:glibc|musl))?\.node$/, null, null, "lmdb"],
+  // msgpackr-extract: optional, msgpackr goes on in JS without it; null spares the registry lookup below.
+  [/\/@msgpackr-extract\/msgpackr-extract-[^/]+\/node\.(?:napi|abi\d+)(?:\.(?:glibc|musl))?\.node$/, null],
   // sharp: no substitute here, its own loader goes on to @img/sharp-wasm32 (emnapi; npm installs it on every
   // platform) when the native addon does not load; null spares the registry lookup of the napi-rs rule below.
   [/\/@img\/sharp-[^/]+\/lib\/sharp-[^/]+\.node$/, null],

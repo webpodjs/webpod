@@ -83,6 +83,8 @@ let unixMessage = null;
 
 /** SHARE_ENV's store: [i32 lock][i32 version][u32 length][the environment as JSON]. */
 const ENV_BYTES = 1 << 20;
+// host.threadIds: the process's next thread id, then a bit per thread id (65536 of them) for the threads that run.
+const THREAD_IDS_BYTES = 4 + 8192;
 function sharedEnv(sab, initial) {
   const hdr = new Int32Array(sab, 0, 3), bytes = new Uint8Array(sab, 12);
   let version = -1, cache = {};
@@ -513,6 +515,13 @@ async function boot(m) {
   host.thread = m.thread ? { tid: m.thread.tid, name: m.thread.name ?? "WorkerThread" } : null;
   host.RealmChannel = HostMessageChannel;
   host.newThreadId = () => Atomics.add(new Int32Array(host.threadIds), 0, 1) + 1;
+  // Which of them run (lmdb's write lock, impl-lmdb.js: a thread that held it may be gone): a thread's bit is set by
+  // its parent when it starts it and cleared once it ended (impl-worker.js). The main thread (0) runs while the
+  // process does; an id beyond the bits counts as running.
+  const threadBit = (tid) => { const ids = host.threadIds, word = 1 + (tid >> 5); return ids && tid > 0 && ids.byteLength >= (word + 1) * 4 ? [new Int32Array(ids), word, 1 << (tid & 31)] : null; };
+  host.threadStarted = (tid) => { const b = threadBit(tid); if (b) Atomics.or(b[0], b[1], b[2]); };
+  host.threadEnded = (tid) => { const b = threadBit(tid); if (b) Atomics.and(b[0], b[1], ~b[2]); };
+  host.threadAlive = (tid) => { const b = threadBit(tid); return !b || (Atomics.load(b[0], b[1]) & b[2]) !== 0; };
   host.startThread = (t) => {
     host.effects = true;
     drainAll();
@@ -906,11 +915,11 @@ async function boot(m) {
       host.thread.envBoxes = s.thread?.envBoxes ?? null;
       host.thread.initial = s.thread?.initial ?? [];
       host.thread.nodeOptions = s.thread?.nodeOptions;
-      host.threadIds = s.thread?.threadIds ?? new SharedArrayBuffer(4);
+      host.threadIds = s.thread?.threadIds ?? new SharedArrayBuffer(THREAD_IDS_BYTES);
       host.bcPrefix = s.thread?.bcPrefix ?? "webpod-bc:" + crypto.randomUUID() + ":";
       if (s.thread?.shareEnv) { host.shareEnv = s.thread.shareEnv; host.env = sharedEnv(host.shareEnv); }
     } else {
-      host.threadIds = new SharedArrayBuffer(4);
+      host.threadIds = new SharedArrayBuffer(THREAD_IDS_BYTES);
       host.bcPrefix = "webpod-bc:" + crypto.randomUUID() + ":";
     }
     if (s.uid !== undefined) host.uid = s.uid;
