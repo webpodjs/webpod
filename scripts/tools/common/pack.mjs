@@ -77,7 +77,7 @@ writeFileSync(join(pkg, "SOURCES.md"), [
   "# Sources of " + name + "@" + version,
   "",
   "- " + tool.title + " " + tool.version + ": " + src + ".",
-  ...(tool.bundles ?? []).map((b) => "- " + b.name + " " + b.version + " (" + b.license + "): " + b.source + (b.sha256 ? " (sha256 " + b.sha256 + ")" : "") + "."),
+  ...(tool.bundles ?? []).map((b) => "- " + b.name + " " + b.version + " (" + b.license + "): " + b.source + (b.sha256 ? " (sha256 " + b.sha256 + ")" : "") + (b.note ? "; " + b.note : "") + "."),
   "- The recipe: " + script + " (`build.sh`" + (patches.length ? ", the patches " + patches.map((f) => "`" + f + "`").join(", ") : "") + ")" + (common.length ? ", with webpod's" : "."),
   ...(common.length ? ["  `scripts/tools/common/` (" + common.join("; ") + ")."] : []),
   "  Rebuild: `scripts/tools/build.sh " + basename(toolDir) + " <out>` in webpod at commit " + commit + dirty + ".",
