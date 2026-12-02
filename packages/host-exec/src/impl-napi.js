@@ -12,6 +12,7 @@ import { betterSqlite3Binding } from "./impl-better-sqlite3.js";
 import { extractZipBinding } from "./impl-extract-zip.js";
 import { lmdbBinding } from "./impl-lmdb.js";
 import { parcelFsSearchBinding, parcelHashBinding, parcelSourceMapBinding } from "./impl-parcel.js";
+import { SHARP_WASM_VERSION, SHARP_WASM_RUNTIME, sharp032Binding } from "./impl-sharp.js";
 
 // lmdb's addon (substitutes.js NAPI), and a copy of one by its name (impl-lmdb.js): the versions its binding is.
 const LMDB_COPY = /\/node\.(?:napi|abi\d+)(?:\.(?:glibc|musl))?\.node$/;
@@ -66,6 +67,24 @@ impls.process_methods = (ctx, b, ref) => {
           if (bytes.equals(fs.readFileSync(f))) return readJson(scope + "/" + p + "/package.json")?.version ?? null;
         }
       }
+      if (d === "/") return null;
+    }
+  };
+  // A substitute's own modules (what they require as they load) with node's Module._load, not a program's hook of it.
+  const nodeLoader = (f) => {
+    const M = Module(), load = ctx.moduleLoad, hooked = M._load;
+    if (!load || hooked === load) return f();
+    M._load = load;
+    try { return f(); } finally { M._load = hooked; }
+  };
+  // The sharp (its package.json) an addon is of: the package it is in; for a copy (gatsby's engines), the project's
+  // (node_modules/sharp above it).
+  const sharpOf = (filename) => {
+    const owner = ownerOf(filename);
+    if (owner?.pj.name === "sharp") return owner.pj;
+    for (let d = dirOf(filename); ; d = dirOf(d)) {
+      const pj = readJson((d === "/" ? "" : d) + "/node_modules/sharp/package.json");
+      if (pj?.version) return pj;
       if (d === "/") return null;
     }
   };
@@ -128,6 +147,22 @@ impls.process_methods = (ctx, b, ref) => {
       return;
     }
     if (sub.loader === "extract-zip") { module.exports = extractZipBinding(ctx); return; }
+    // sharp 0.32 (gatsby-plugin-sharp's): @img/sharp-wasm32 0.33.5's binding below its JS (impl-sharp.js), fetched into
+    // the cache. That build needs emnapi 1.2's runtime (a later 1.x one's context breaks it, and ^1.2.0 is what npm and
+    // FETCH install): its loader requires that one; its wasm Module from the shared cache.
+    if (sub.loader === "sharp-0.32") {
+      const pj = sharpOf(filename), version = pj?.version;
+      if (!/^0\.32\.\d+$/.test(version ?? "")) throw fail(filename, "sharp " + (version ?? "of an unknown version") + ": host mode has sharp 0.32's binding on @img/sharp-wasm32 " + SHARP_WASM_VERSION + " (sharp 0.33 and later load their own wasm build)");
+      const wasmPkg = ctx.host.wasmPackage("@img/sharp-wasm32", SHARP_WASM_VERSION), runtime = ctx.host.wasmPackage("@emnapi/runtime", SHARP_WASM_RUNTIME);
+      if (!wasmPkg.dir || !runtime.dir) throw fail(filename, wasmPkg.reason ?? runtime.reason);
+      const path = wasmPkg.dir + "/lib/sharp-wasm32.node.js", require = 'require("@emnapi/runtime")', compile = "var binary=getBinarySync(file);module=new WebAssembly.Module(binary);";
+      const src = readText(path);
+      if (!src.includes(require) || !src.includes(compile)) throw fail(filename, "@img/sharp-wasm32 " + SHARP_WASM_VERSION + "'s loader is not the one host mode knows");
+      ctx.host.trace?.("napi", filename + " -> " + path);
+      globalThis[Symbol.for("webpod.napi.module")] = (read) => wasmModuleOf(ctx, wasmPkg.dir + "/lib/sharp-wasm32.node.wasm", read);
+      module.exports = sharp032Binding(ctx, pj.config?.libvips, nodeLoader(() => compilePatched(ctx, Module(), path, src.replace(require, "require(" + JSON.stringify(runtime.dir) + ")").replace(compile, 'module=globalThis[Symbol.for("webpod.napi.module")](()=>getBinarySync(file));'))));
+      return;
+    }
     if (sub.loader === "parcel-fs-search") { module.exports = parcelFsSearchBinding(ctx); return; }
     if (sub.loader === "parcel-hash") { module.exports = parcelHashBinding(ctx); return; }
     if (sub.loader === "parcel-source-map") {

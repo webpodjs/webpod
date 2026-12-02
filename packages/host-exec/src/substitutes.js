@@ -87,6 +87,10 @@ export const NAPI = [
   [/\/@lmdb\/lmdb-[^/]+\/node\.(?:napi|abi\d+)(?:\.(?:glibc|musl))?\.node$/, null, null, "lmdb"],
   // msgpackr-extract: optional, msgpackr goes on in JS without it; null spares the registry lookup below.
   [/\/@msgpackr-extract\/msgpackr-extract-[^/]+\/node\.(?:napi|abi\d+)(?:\.(?:glibc|musl))?\.node$/, null],
+  // sharp 0.32 (gatsby-plugin-sharp's; node-gyp on libvips 8.14, no wasm build): @img/sharp-wasm32 0.33.5's binding,
+  // sharp 0.32's options as it reads them (impl-sharp.js), installed or fetched; also a copy of the addon (gatsby's
+  // engines' assets/build/Release/).
+  [/\/build\/Release\/sharp-[^/]+\.node$/, null, null, "sharp-0.32"],
   // sharp: no substitute here, its own loader goes on to @img/sharp-wasm32 (emnapi; npm installs it on every
   // platform) when the native addon does not load; null spares the registry lookup of the napi-rs rule below.
   [/\/@img\/sharp-[^/]+\/lib\/sharp-[^/]+\.node$/, null],

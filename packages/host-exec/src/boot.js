@@ -299,6 +299,9 @@ function laterMains(ctx, own) {
 
 function redirectPackages(ctx) {
   const { Module } = ctx.requireBuiltin("internal/modules/cjs/loader");
+  // node's own Module._load, before the program's code (which may replace it): the substitutes' own modules load with
+  // it (impl-napi.js; gatsby's engines' validation allows only builtins and the engines' files).
+  ctx.moduleLoad = Module._load;
   const vfs = ctx.host.vfs;
   const td = new TextDecoder();
   const readJson = (p) => { try { const fd = vfs.open(p, 0, 0); try { return JSON.parse(td.decode(vfs.readAll(fd))); } finally { vfs.close(fd); } } catch { return null; } };
