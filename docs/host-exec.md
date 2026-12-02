@@ -491,11 +491,12 @@ node's lib as the SDK passes it; ms):
 
 An ES module of 64 KB and more is rewritten once (`src/impl-esm.js`, its rewrite cache): the next processes take its
 rewrite from the AsyncLocalStorage rewrite's cache directory (`e<fingerprint>-<size>-<hash>` files there, the hash of
-its path, size, mtime, ctime and inode) when its first and last 4 KB and what its imports resolve to are what they were. One that
-`require()` loads (require(esm), which makes it a function of its own after acorn's parse) is made once too: the next
-processes and threads take the function from there (`r<n>-<length>-<hash>` files, the hash of its URL and text, as the
-AsyncLocalStorage rewrite's own files are named; its imports resolve again each time). @emnapi/core's 340 KB, which every
-napi-rs wasm addon's runtime loads, took 60 ms in each process and each of its threads.
+its path, size, mtime, ctime and inode) when its first and last 4 KB and what its imports resolve to are what they were.
+One that `require()` loads (require(esm), which makes it a function of its own after acorn's parse) is made once too:
+the next processes and threads take the function from there (`r<fingerprint>-<length>-<hash>` files, the ES module
+rewrite's fingerprint, the hash of its URL and text, as the AsyncLocalStorage rewrite's own files are named; its imports
+resolve again each time). @emnapi/core's 340 KB, which every napi-rs wasm addon's runtime loads, took 60 ms in each
+process and each of its threads.
 
 oxlint and oxfmt (the test harness's processes, `run.mjs --project` with node's lib as the SDK passes it, ms, a
 project of 6 files and one of 250, each command after a first run; WebKit: medians of 3 runs). A run waited 1 s for a

@@ -250,6 +250,7 @@ Object.assign(impls, {
     // rewrite fingerprint: end
     const AMBIGUOUS = {};
 
+    // rewrite fingerprint: begin
     const hasTopLevelAwait = (ast) => {
       let found = false;
       const w = walk();
@@ -272,6 +273,7 @@ Object.assign(impls, {
       else if (d.type === "AssignmentPattern") bound(d.left, out);
       return out;
     };
+    // rewrite fingerprint: end
 
     // A module namespace object: sorted keys, live values, non-configurable writable data properties, not extensible.
     const namespaces = new WeakSet();
@@ -395,6 +397,7 @@ Object.assign(impls, {
       }
       return out.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
     };
+    // rewrite fingerprint: begin
     // An ES module as a function: (scope, meta, setExports, named) -> generator (instantiate, then evaluate).
     const syncModule = (url, src, ast, tla) => {
       const edits = [], requests = [], attributes = [], imports = [], locals = new Map(), indirect = new Map(), stars = [];
@@ -489,6 +492,7 @@ Object.assign(impls, {
       const head = "(function (__wp_scope, __wp_meta, __wp_exports, __wp_named, __wp_touch) { with (__wp_scope) return function* () { \"use strict\"; __wp_exports({ " + getters + " }); " + namedLater + "yield; ";
       return { requests, attributes, imports, locals, indirect, stars, code: head + body + "\n}; })", column: head.length, forAwait, edits };
     };
+    // rewrite fingerprint: end
     const named = (v) => {
       const d = (typeof v === "function") && Object.getOwnPropertyDescriptor(v, "name");
       if (d && d.value === "__wp_default" || d && d.value === "") Object.defineProperty(v, "name", { value: "default", configurable: true });
@@ -824,6 +828,25 @@ Object.assign(impls, {
     // (scripts/rewrite-fingerprint.mjs: the AsyncLocalStorage rewrite's, this file's parts between the "rewrite
     // fingerprint" markers, node's acorn-walk). ----
     const ESM_REWRITE_VERSION = "__ESM_FINGERPRINT__";
+    // The files in dir of versions other than version (named as other matches, its first group the version), but those of
+    // the most recently written other version (its newest file's mtime): the rewrite caches'.
+    const pruneVersions = (dir, other, version) => {
+      let entries;
+      try { entries = vfs.readdir(dir); } catch { return; }
+      const versions = new Map();
+      for (const [n, t] of entries) {
+        const m = t !== "dir" && other.exec(n);
+        if (!m || m[1] === version) continue;
+        let mtime = 0;
+        try { mtime = vfs.stat(dir + "/" + n, true).mtimeMs; } catch {}
+        const v = versions.get(m[1]) ?? { mtime: 0, files: [] };
+        v.mtime = Math.max(v.mtime, mtime);
+        v.files.push(n);
+        versions.set(m[1], v);
+      }
+      const kept = [...versions.values()].sort((a, b) => b.mtime - a.mtime)[0];
+      for (const v of versions.values()) if (v !== kept) for (const n of v.files) try { vfs.unlink(dir + "/" + n); } catch {}
+    };
     const rewriteCache = (() => {
       const MIN = 64 * 1024, PROBE = 4096, PREFIX = "e" + ESM_REWRITE_VERSION + "-";
       const loaded = new Map();
@@ -862,26 +885,10 @@ Object.assign(impls, {
       };
       // The other versions' files, once (only names of ours: e<version>-<size>-<16 hex digits>, the e1- of before), but
       // the most recently written version's: another release's on the same workspace.
-      const OTHER = /^\.?e([0-9a-f]+)-\d+-[0-9a-f]{16}(?:\.\d+){0,2}$/;
       const prune = () => {
         pruned = true;
         const dir = cache().dir();
-        if (!dir) return;
-        let entries;
-        try { entries = vfs.readdir(dir); } catch { return; }
-        const versions = new Map();
-        for (const [n, t] of entries) {
-          const m = t !== "dir" && OTHER.exec(n);
-          if (!m || "e" + m[1] + "-" === PREFIX) continue;
-          let mtime = 0;
-          try { mtime = vfs.stat(dir + "/" + n, true).mtimeMs; } catch {}
-          const v = versions.get(m[1]) ?? { mtime: 0, files: [] };
-          v.mtime = Math.max(v.mtime, mtime);
-          v.files.push(n);
-          versions.set(m[1], v);
-        }
-        const kept = [...versions.values()].sort((a, b) => b.mtime - a.mtime)[0];
-        for (const v of versions.values()) if (v !== kept) for (const n of v.files) try { vfs.unlink(dir + "/" + n); } catch {}
+        if (dir) pruneVersions(dir, /^\.?e([0-9a-f]+)-\d+-[0-9a-f]{16}(?:\.\d+){0,2}$/, ESM_REWRITE_VERSION);
       };
       /** url's module rewritten: from the cache, else rewritten (and kept when it is big enough). */
       const rewritten = (url) => {
@@ -905,15 +912,15 @@ Object.assign(impls, {
     })();
     // rewrite fingerprint: end
 
+    // rewrite fingerprint: begin
     // ---- require()'s function of a big ES module (syncModule, 64 KB and more), kept with the rewrite cache's files as
-    // r<SYNC_MODULE_VERSION>-<length>-<hash of its URL, whether AsyncLocalStorage is on and its text>: @emnapi/core's
+    // r<ESM_REWRITE_VERSION>-<length>-<hash of its URL, whether AsyncLocalStorage is on and its text>: @emnapi/core's
     // 340 KB took 60 ms to parse and rewrite in every process and thread that loads a napi-rs wasm addon. A hit is the
     // function's text and what its link and instantiation take; its requests resolve again at each link. Not while precise
-    // coverage is on (its instrumentation's edits). SYNC_MODULE_VERSION goes up with any change to what syncModule
-    // makes. ----
-    const SYNC_MODULE_VERSION = 1;
+    // coverage is on (its instrumentation's edits). Its version is the ES module rewrite's fingerprint, which syncModule
+    // (between its "rewrite fingerprint" markers) is part of. ----
     const syncCache = (() => {
-      const MIN = 64 * 1024, PREFIX = "r" + SYNC_MODULE_VERSION + "-";
+      const MIN = 64 * 1024, PREFIX = "r" + ESM_REWRITE_VERSION + "-";
       let pruned = false;
       const cache = () => ctx.acf?.cache;
       /** The cache file's name for url's module of text src, or null when it is not kept. */
@@ -927,11 +934,12 @@ Object.assign(impls, {
           return { ...head, attributes: head.attributes.map((a) => a ?? undefined), locals: new Map(head.locals), indirect: new Map(head.indirect), code: all.slice(nl + 1), edits: [] };
         } catch { return null; }
       };
-      // Another version's files, once (only names of ours: r<n>-<length>-<16 hex digits>).
+      // The other versions' files, once (only names of ours: r<version>-<length>-<16 hex digits>, the r1- of before), but
+      // the most recently written version's, as the ES module rewrite's.
       const prune = () => {
         pruned = true;
         const dir = cache().dir();
-        try { for (const [n, t] of vfs.readdir(dir)) if (t !== "dir" && /^\.?r\d+-\d+-[0-9a-f]{16}(?:\.\d+){0,2}$/.test(n) && !n.replace(/^\./, "").startsWith(PREFIX)) try { vfs.unlink(dir + "/" + n); } catch {} } catch {}
+        if (dir) pruneVersions(dir, /^\.?r([0-9a-f]+)-\d+-[0-9a-f]{16}(?:\.\d+){0,2}$/, ESM_REWRITE_VERSION);
       };
       const store = (key, fn) => {
         if (!key) return;
@@ -941,6 +949,7 @@ Object.assign(impls, {
       };
       return { keyOf, load, store };
     })();
+    // rewrite fingerprint: end
 
     const source = (url) => {
       if (url.startsWith("webpod-builtin:")) {
