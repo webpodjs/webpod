@@ -290,6 +290,19 @@ Object.assign(impls, {
       throw cycleError(fileURLToPath(url), parentFilename);
     };
 
+    // syncModule's edits as positionMap takes them (single-line ones, in order): one that replaces line breaks with
+    // line breaks (a blanked import over lines, a top-level await's head) is one edit per line, its text on the first.
+    const lineEdits = (code, edits) => {
+      const out = [];
+      for (const [s, e, t] of edits) {
+        const old = code.slice(s, e), nl = t.indexOf("\n");
+        if (nl < 0 && !old.includes("\n")) { out.push([s, e, t]); continue; }
+        if (t.slice(nl).replace(/\n/g, "") !== "" || t.split("\n").length !== old.split("\n").length) { out.push([s, e, t]); continue; }
+        let at = s;
+        for (const [i, part] of old.split("\n").entries()) { out.push([at, at + part.length, i ? "" : t.slice(0, nl)]); at += part.length + 1; }
+      }
+      return out.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    };
     // An ES module as a function: (scope, meta, setExports, named) -> generator (instantiate, then evaluate).
     const syncModule = (url, src, ast, tla) => {
       const edits = [], requests = [], imports = [], locals = new Map(), indirect = new Map(), stars = [];
@@ -371,7 +384,7 @@ Object.assign(impls, {
       if (body.startsWith("#!")) body = "//" + body.slice(2);
       const getters = [...locals].map(([e, l]) => JSON.stringify(e) + ": () => " + l).join(", ");
       const head = "(function (__wp_scope, __wp_meta, __wp_exports, __wp_named, __wp_touch) { with (__wp_scope) return function* () { \"use strict\"; __wp_exports({ " + getters + " }); " + namedLater + "yield; ";
-      return { requests, imports, locals, indirect, stars, code: head + body + "\n}; })", column: head.length, forAwait };
+      return { requests, imports, locals, indirect, stars, code: head + body + "\n}; })", column: head.length, forAwait, edits };
     };
     const named = (v) => {
       const d = (typeof v === "function") && Object.getOwnPropertyDescriptor(v, "name");
@@ -401,9 +414,13 @@ Object.assign(impls, {
           if ((m = nativeRecord(url))) return m;
           const src = given ?? textOf(url);
           cacheSourceMap(url, src);
-          const ast = parseModule(src);
+          // While precise coverage is on, the module is instrumented (src/coverage.js) before it becomes a function.
+          const cov = coverage.active ? coverage.instrument(src, "module", url, acorn().parse) : null;
+          const code = cov ? cov.code : src;
+          const ast = parseModule(code);
           const tla = hasTopLevelAwait(ast);
-          m = record(url, "esm", { ...syncModule(url, src, ast, tla), tla, getters: null, read: (n) => () => m.getters[n]() });
+          m = record(url, "esm", { ...syncModule(url, code, ast, tla), tla, getters: null, read: (n) => () => m.getters[n]() });
+          if (cov) m.covered = { src, edits: cov.edits, code };
         } else {
           throw ctx.unsupported?.("require() of a " + f + " module (" + url + ")") ?? new Error("unsupported " + f + " module " + url);
         }
@@ -434,7 +451,14 @@ Object.assign(impls, {
       }
       const filename = fileURLToPath(m.url);
       const meta = Object.assign(Object.create(null), { dirname: filename.slice(0, filename.lastIndexOf("/")) || "/", filename, resolve: (s, p) => metaResolve(s, p, m.url), url: m.url });
-      const gen = evaluateAs(m.code, filename, m.column)(scope, meta, (getters) => { m.getters = getters; }, named, touch)();
+      // Instrumented: positions of what runs -> the instrumented module's (its edits here) -> the file's.
+      let map;
+      if (m.covered) {
+        const outer = coverage.positionMap(m.covered.src, m.covered.edits), inner = coverage.positionMap(m.covered.code, lineEdits(m.covered.code, m.edits));
+        map = (l, c) => outer(...inner(l, c));
+      }
+      const gen = evaluateAs(m.code, filename, m.column, map)(scope, meta, (getters) => { m.getters = getters; }, named, touch)();
+      m.covered = m.edits = undefined;
       gen.next();
       // A top-level await is a yield of its operand (syncModule): the body runs up to the first one at once, as in the
       // engine, and on once each value settles (a promise of its end; none when it ended without awaiting).
