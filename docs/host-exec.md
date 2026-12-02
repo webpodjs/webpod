@@ -246,6 +246,16 @@ privileges: its OPFS and IndexedDB, same-origin requests with its cookies. So:
   under its routes and deny rules.
 - **`executionOrigin: false`** runs them in the app's page, with the app's privileges: only for
   code you trust (your own scripts, a locked set of dependencies).
+- **Where host mode does no TLS, the plaintext stays in the browser.** Host processes do no TLS
+  themselves. Their HTTPS to the network goes out through the browser's `fetch()`, which checks
+  the certificate, and TLS whose bytes would have to cross the network as they are (a relay route,
+  STARTTLS, TLS that does not carry HTTP) is refused. Their TLS servers take plaintext: every
+  connection a host process's listener gets comes from inside the browser (the page's previews
+  and `pod.fetch` over MessagePorts, the guest and the pods of its LAN, other host processes),
+  never from the network, so the page's own channel (HTTPS to the app or the preview origin) is
+  what protects it. A host client's TLS to the pod's localhost is plaintext only to a host
+  process's TLS server, the end of that TLS; to any other server there (a proxy, a port
+  forwarder, which would pass it on to the network) it is refused.
 - **Deploy the execution origin first.** `webpodexec.top` serves each SDK version under its own
   path; your own execution origin is deployed before the app whose SDK or build names it
   (`docs/deploy.md`, "Hosting it"; `docs/release.md`): until then its pods fail to boot with
@@ -263,7 +273,7 @@ privileges: its OPFS and IndexedDB, same-origin requests with its cookies. So:
 | File system | the same files; `fs.watch` reports the FS Worker's change events (the guest's, the page's and other processes' changes too), not inotify's |
 | Locks | `flock` excludes between guest processes, not between the guest and host processes |
 | IPC | `fork()` and `stdio: "ipc"` between host processes, `json` and `advanced` serialization; no handles (`send(message, socket)`); a child with a channel that would run in the guest makes its parent fall back |
-| TLS servers | `https`, `tls` and `http2`'s secure server (with `allowHTTP1`, as vite's) take their connections as they come, plaintext, as TLS sockets with the handshake done (`encrypted`, ALPN `http/1.1` when the server offers it): the page's (previews, pod.fetch, whose channel is what protects them) and host clients' of the pod's localhost, whose TLS is plaintext too. No HTTP/2 (an h2-only server answers HTTP/1.1 as node does), no SNI, no client certificates (`requestCert` authorizes every client); a client in the guest that does TLS itself gets a failed handshake (`tlsClientError`), and a host process cannot do TLS to a server in the guest's localhost |
+| TLS servers | `https`, `tls` and `http2`'s secure server (with `allowHTTP1`, as vite's) take their connections as they come, plaintext, as TLS sockets with the handshake done (`encrypted`, ALPN `http/1.1` when the server offers it): the page's (previews, pod.fetch, whose channel is what protects them) and host clients' of the pod's localhost, whose TLS is plaintext too and goes to such a server only ("Security"). Such a client checks the server's certificate as node does: `authorized`, `rejectUnauthorized` and `getPeerCertificate()` are the same as native node's for the chain the server was given (Known gaps). No HTTP/2 (an h2-only server answers HTTP/1.1 as node does), no SNI; no client has a certificate, so a server that requests one sees none (`authorized` false, `UNABLE_TO_GET_ISSUER_CERT`) and one that requires one fails each handshake (`tlsClientError`); a client in the guest that does TLS itself gets a failed handshake too, and a host process cannot do TLS to a server in the guest's localhost |
 | Unix sockets | between host processes, on any path; a guest's socket file is ECONNREFUSED to a host process, and the other way round |
 | Threads | `worker_threads`: each thread a Worker of its own (about 170 ms to start), with `workerData`, ports, `receiveMessageOnPort`, `SHARE_ENV` and shared memory; `resourceLimits` are ignored, heap snapshots unsupported |
 | ES modules | a graph with a cycle (which the browser's module loader cannot link) is linked and run by host mode's own loader, the one `require()` of an ES module uses: the same order and live bindings, a top-level await waited for as node does; one with a top-level `for await` falls back to the guest. `require()` of an ES module as node 22's (top-level await: `ERR_REQUIRE_ASYNC_MODULE`) |
@@ -288,6 +298,15 @@ The task that closes one updates this list when it is merged:
   and runs on the host.
 - Firefox delivers no `SharedArrayBuffer` over a `MessagePort` between Workers: there one crosses
   between threads only in `workerData` and the messages sent before the thread starts.
+- TLS between host processes (`https.get` of a host TLS server on the pod's localhost): the
+  client checks the chain the server was given (`cert`) by name and dates, not its signatures,
+  against its `ca`, else `NODE_EXTRA_CA_CERTS`; host mode has no public root certificates
+  (`tls.rootCertificates` is empty), so a server's certificate from a public CA is trusted only
+  through `ca`. Its servers' certificate is the default one (`addContext` and `SNICallback` are not
+  asked), one in `pfx` is unknown to their clients (`UNABLE_TO_VERIFY_LEAF_SIGNATURE`), and they
+  get no client certificates: mutual TLS does not work (a client that sends one is not seen with
+  it; a server that requires one refuses every client, as node does a client without one, and the
+  client sees the connection reset, not OpenSSL's alert).
 
 ## Diagnostics
 
