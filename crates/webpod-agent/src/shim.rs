@@ -401,6 +401,10 @@ pub fn main() -> ! {
     if std::env::var_os("NODE_CHANNEL_FD").is_some() {
         guest("an IPC channel (NODE_CHANNEL_FD)");
     }
+    // spawn's stdio pipes above 2 (socketpairs from a guest parent): the agent takes fds 0 to 2 only.
+    if let Some(fd) = sys::inherited_socket() {
+        guest(&format!("an inherited socket at fd {fd} (stdio above 2)"));
+    }
     let Ok(cwd) = std::env::current_dir() else {
         guest("no cwd")
     };

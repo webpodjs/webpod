@@ -129,7 +129,8 @@ acts as a shim when called as `node` or `webpod-hostexec`, and the guest's node 
   the agent has one with `node` (and again after a Resume, or when the host goes), every shim runs the
   guest's node.
 - **Shim.** It runs the guest's node (`execv`, argv, env and stdin untouched) when `WEBPOD_NODE=guest`,
-  `NODE_CHANNEL_FD` is set, a node option of argv or `NODE_OPTIONS` is not one host mode runs with
+  `NODE_CHANNEL_FD` is set, a socket is open above fd 2 (a guest parent's stdio pipes above 2: the agent takes
+  fds 0 to 2 only), a node option of argv or `NODE_OPTIONS` is not one host mode runs with
   (`--inspect*`, `--prof`, `--cpu-prof`, `--jitless`, `--check`, `-i`, unknown ones,...;
    `--no-maglev`, `--no-sparkplug`, `--invocation-count-for-*` are accepted and ignored by the host;
   node:test's runner, `--test` with the `--test-*` options it passes on to its children, and watch mode,
