@@ -9,6 +9,8 @@ const BuiltinFunction = Function;
 export function bootNode({ sources, functions, makeBindings, processInfo, env = {}, mainId = "internal/main/run_main_module", thread = false, trace = () => {} }) {
   // Before node's primordials take Promise.prototype.then (AsyncLocalStorage across await, impl-acf.js).
   const acfFrame = installAcfFrame();
+  // Before the primordials take Date and Date.parse.
+  v8DateStrings();
   const params = (id) =>
     id === "internal/bootstrap/realm" ? ["process", "getLinkedBinding", "getInternalBinding", "primordials"]
     : id.startsWith("internal/per_context/") ? ["exports", "primordials", "privateSymbols", "perIsolateSymbols"]
@@ -113,6 +115,32 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
     });
   };
   return { ctx, start };
+}
+
+// Date strings that V8 parses and JavaScriptCore (or SpiderMonkey) does not (NaN): an ISO date with a UTC designator
+// after it ("2019-05-28Z", "2019-05-28 GMT": docusaurus's blog post dates, from their file names, were null and its
+// blog archive page failed on WebKit), lowercase "t" and "z" in an ISO date-time, whitespace around, a month and a year
+// ("May 2019"). Where the realm's parse gives NaN, such a string is read as V8 reads it, by Date.parse and new Date(s)
+// (a Proxy of Date, Date.prototype.constructor too). Nothing changes where the realm parses them (V8).
+function v8DateStrings() {
+  const NativeDate = Date, parse = NativeDate.parse;
+  if (!["2019-05-28Z", "2019-05-28t10:00z", "May 2019", " 2019-05-28"].some((s) => Number.isNaN(parse(s)))) return;
+  const retry = (s) => {
+    const t = s.trim();
+    const utc = /^([+-]\d{6}|\d{4})(?:-(\d{2})(?:-(\d{2}))?)?\s*(?:Z|UTC|UT|GMT)$/i.exec(t);
+    if (utc) return parse(utc[1] + "-" + (utc[2] ?? "01") + "-" + (utc[3] ?? "01") + "T00:00:00Z");
+    if (/^(?:[+-]\d{6}|\d{4})-\d{2}-\d{2}t\d/i.test(t)) return parse(t.toUpperCase());
+    const monthYear = /^([a-z]{3,}\.?)\s+(\d{4})$/i.exec(t);
+    if (monthYear) return parse(monthYear[1] + " 1 " + monthYear[2]);
+    return t !== s ? parse(t) : NaN;
+  };
+  const v8Parse = { parse(s) { const str = String(s), t = parse(str); return Number.isNaN(t) ? retry(str) : t; } }.parse;
+  Object.defineProperty(NativeDate, "parse", { value: v8Parse, writable: true, configurable: true, enumerable: false });
+  const V8Date = new Proxy(NativeDate, {
+    construct: (target, args, newTarget) => Reflect.construct(target, args.length === 1 && typeof args[0] === "string" ? [v8Parse(args[0])] : args, newTarget),
+  });
+  Object.defineProperty(NativeDate.prototype, "constructor", { value: V8Date, writable: true, configurable: true, enumerable: false });
+  Object.defineProperty(globalThis, "Date", { value: V8Date, writable: true, configurable: true, enumerable: false });
 }
 
 // On WebKit WebAssembly.compile and instantiate are the synchronous constructors, in a microtask (the bytes copied as

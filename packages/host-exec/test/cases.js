@@ -285,6 +285,8 @@ export const cases = [
   { name: "esm-tla", files: { "main.mjs": "const v = await new Promise((r) => setTimeout(() => r('awaited'), 5)); console.log(v)" }, args: ["main.mjs"], stdout: "awaited\n" },
   { name: "esm-dynamic-from-cjs", files: { "main.js": "import('./m.mjs').then((m) => console.log(m.default, m.x))", "m.mjs": "export default 'dyn'; export const x = 42;" }, args: ["main.js"], stdout: "dyn 42\n" },
   { name: "esm-type-module", files: { "package.json": "{ \"type\": \"module\" }", "main.js": "import { x } from './dep.js'; console.log(x, typeof require)", "dep.js": "export const x = 'type-module';" }, args: ["main.js"], stdout: "type-module undefined\n" },
+  // Date strings V8 parses that JavaScriptCore does not
+  { name: "date-v8-strings", args: ["-p", "[Date.parse('2019-05-28Z'), Date.parse('2019-05-28 GMT'), Date.parse('2019-05-28 Z'), Date.parse(' 2019-05-28 '), Date.parse('2019-05-28t10:00:00z'), new Date('2019-05-28Z').toISOString(), new Date('2019-05-28Z') instanceof Date, new Date(0).constructor === Date, new (class extends Date {})('2019-05-28Z').getTime(), Date.parse('nonsense'), typeof Date(), Date.name, Date.UTC(2019, 4, 28)].join(' ')"], stdout: "1559001600000 1559001600000 1559001600000 1559001600000 1559037600000 2019-05-28T00:00:00.000Z true true 1559001600000 NaN string Date 1559001600000\n" },
   // TypeScript (type stripping, node 22.18+): .ts / .mts / .cts as node's get_format has them (a .ts outside a "type"
   // scope by its syntax once stripped), from import(), as the main module, through require(esm) and load hooks (
   // tsdown's config, node a.ts printed nothing).
