@@ -1378,3 +1378,128 @@ fn bad_frames_are_skipped() {
     assert_eq!(text(&run.stdout), "got it\n");
     assert_eq!(run.status, Some(ExitStatus::Code(0)));
 }
+
+/// A process running in the guest (a zombie is not).
+fn running(pid: u32) -> bool {
+    stat(pid).is_some_and(|s| s.1 != 'Z')
+}
+
+/// Polls for up to 2 s until `pid` no longer runs.
+fn ends(pid: u32) -> bool {
+    (0..100).any(|_| {
+        thread::sleep(Duration::from_millis(20));
+        !running(pid)
+    })
+}
+
+impl Host {
+    /// Spawns a shell that starts `sleep 100` in its group and waits for it: (the shell's pid, sleep's).
+    fn shell_with_child(&mut self) -> (u32, u32) {
+        let id = self.spawn("sh", &["-c", "sleep 100 & echo $!; wait"], |_| {});
+        let mut run = Run::default();
+        while run.pid.is_none() || !run.stdout.ends_with(b"\n") {
+            self.step(id, &mut run, true);
+        }
+        (run.pid.unwrap(), text(&run.stdout).trim().parse().unwrap())
+    }
+}
+
+/// A session's end kills the process groups it started: the shell and what it started (`npm run dev`'s node,
+/// which went on holding its port when only the shell was killed).
+#[test]
+fn a_sessions_end_kills_its_process_groups() {
+    use std::io::Write;
+    let mut host = Host::start();
+    let (shell, child) = host.shell_with_child();
+    assert!(running(shell) && running(child));
+    // A zero length ends the session.
+    host.tx.write_all(&[0; 4]).unwrap();
+    assert!(ends(shell), "the shell is still running");
+    assert!(ends(child), "the shell's child is still running");
+}
+
+/// An agent process that dies (kill -9, the OOM killer) cannot end its processes: the next one, which pod-init starts
+/// a second later, ends their groups.
+#[test]
+fn a_new_agent_process_ends_the_processes_the_last_left() {
+    let state = scratch("state");
+    let env = [("WEBPOD_AGENT_STATE", state.as_str())];
+    let mut host = Host::start_with(&env);
+    let (shell, child) = host.shell_with_child();
+    assert!(std::path::Path::new(&format!("{state}/procs/{shell}")).exists());
+    host.agent.kill().unwrap();
+    host.agent.wait().unwrap();
+    thread::sleep(Duration::from_millis(200));
+    assert!(
+        running(shell) && running(child),
+        "nothing ends them with the agent"
+    );
+    let mut next = Host::start_with(&env);
+    assert!(ends(shell), "the shell is still running");
+    assert!(ends(child), "the shell's child is still running");
+    assert_eq!(
+        std::fs::read_dir(format!("{state}/procs")).unwrap().count(),
+        0
+    );
+    // Its own processes are recorded until they end.
+    let r = next.run("true", &[], |_| {});
+    assert_eq!(r.status, Some(ExitStatus::Code(0)));
+    assert_eq!(
+        std::fs::read_dir(format!("{state}/procs")).unwrap().count(),
+        0
+    );
+    drop(next);
+    std::fs::remove_dir_all(&state).ok();
+}
+
+/// An agent process that dies while a file system is frozen (a snapshot being taken) took the timer that would have
+/// thawed it: the next one thaws it before its first session, else every write to it blocks for good.
+#[test]
+fn a_new_agent_process_thaws_what_the_last_froze() {
+    let tmp = scratch("refreeze");
+    let state = format!("{tmp}/state");
+    let img = format!("{tmp}/fs.img");
+    let mnt = format!("{tmp}/mnt");
+    std::fs::create_dir_all(&mnt).unwrap();
+    if !sh(&format!(
+        "truncate -s 32M {img} && mkfs.ext4 -q -F {img} && mount -o loop {img} {mnt}"
+    )) {
+        eprintln!("skipping: cannot loop-mount here");
+        std::fs::remove_dir_all(&tmp).ok();
+        return;
+    }
+    let env = [("WEBPOD_AGENT_STATE", state.as_str())];
+    let mut host = Host::start_with(&env);
+    let freeze = HostMsg::Freeze {
+        req: 1,
+        paths: vec![mnt.clone()],
+        timeout_ms: 60_000,
+    };
+    let (errno, msg) = host.result(freeze, 1);
+    assert_eq!(errno, 0, "{msg}");
+    host.agent.kill().unwrap();
+    host.agent.wait().unwrap();
+    // A write blocks while frozen...
+    let mut write = Command::new("sh")
+        .arg("-c")
+        .arg(format!("echo x > {mnt}/a && sync"))
+        .spawn()
+        .unwrap();
+    thread::sleep(Duration::from_millis(400));
+    assert!(
+        write.try_wait().unwrap().is_none(),
+        "write finished while frozen"
+    );
+    // ...until the next agent process starts.
+    let next = Host::start_with(&env);
+    let done = (0..100).any(|_| {
+        thread::sleep(Duration::from_millis(20));
+        write.try_wait().unwrap().is_some()
+    });
+    assert!(done, "still frozen");
+    assert!(write.wait().unwrap().success());
+    assert!(!std::path::Path::new(&format!("{state}/frozen")).exists());
+    drop(next);
+    assert!(sh(&format!("umount {mnt}")));
+    std::fs::remove_dir_all(&tmp).ok();
+}

@@ -117,6 +117,30 @@ pub fn kill(pid: u32, signal: u8) -> io::Result<()> {
     check(unsafe { libc::kill(pid as libc::pid_t, libc::c_int::from(signal)) }).map(drop)
 }
 
+/// `signal` to the process group `pid` leads (a spawn is one: what it starts in it too), and to `pid`
+/// itself should it have left it. Whether either was there.
+pub fn kill_group(pid: u32, signal: u8) -> bool {
+    // Not 0 or 1: kill(2) reads -1 as every process, 0 as the caller's group.
+    if pid <= 1 {
+        return false;
+    }
+    // SAFETY: plain syscall.
+    let group = unsafe { libc::kill(-(pid as libc::pid_t), libc::c_int::from(signal)) } == 0;
+    kill(pid, signal).is_ok() || group
+}
+
+/// /proc/<pid>/stat's starttime (clock ticks after boot), which tells a pid taken again from its last process.
+pub fn start_time(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // Field 22; the fields after the command's ")" start at the 3rd.
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
+}
+
 /// kill(2) of `pid` (a process group below -1) with the permission of user `uid`: a child that
 /// takes that identity makes the call, so the kernel's check is the one that user gets (0: the
 /// agent's own).

@@ -341,6 +341,7 @@ privileges: its OPFS and IndexedDB, same-origin requests with its cookies. So:
 | ES modules | a graph with a cycle (which the browser's module loader cannot link) is linked and run by host mode's own loader, the one `require()` of an ES module uses: the same order and live bindings, a top-level await waited for as node does; one with a top-level `for await` falls back to the guest. `require()` of an ES module as node 22's (top-level await: `ERR_REQUIRE_ASYNC_MODULE`) |
 | `AsyncLocalStorage` | follows `await`, `then()`, timers, `nextTick`, `queueMicrotask` and the callbacks of fs, net, dns and child processes, as node 24 does (`--experimental-async-context-frame` on node 22's lib), except in processes whose main script (its real path) is npm's, npx's, yarn's, pnpm's, corepack's or TypeScript's `tsc` / `tsserver` (`ACF_SKIP` in `packages/host-exec/src/acf-frame.js`: they need no store across `await` and would pay for it most; their children decide for themselves; `WEBPOD_ACF=1` turns it on there too); sources are rewritten for it as they load (`packages/host-exec/README.md`, "AsyncLocalStorage"), so an async function's `toString()` shows the rewrite (`__wp_acf`: its source run elsewhere, in a guest process or a page, throws a ReferenceError), a stack frame on a line with an `await` has another column than in node (the same line), and an async function of a string `eval` gets that is no literal loses the store after its awaits; `WEBPOD_ACF=0` turns it off (node's AsyncLocalStorage on async_hooks, which does not follow `await` here) |
 | Dates | the engine's: on WebKit and Firefox `Date.parse` and `new Date(string)` read the strings V8 reads and they refuse (NaN) as V8 does for an ISO date with a UTC designator (`2019-05-28Z`, `2019-05-28 GMT`: docusaurus's blog post dates), lowercase `t` and `z`, whitespace around (an ISO date then at local midnight, an ISO date-time NaN, as V8's legacy parser has them) and a month with a year (`May 2019`); V8's other lenient forms are the engine's (JavaScriptCore: `2019-02-30` is NaN, V8's March 2) |
+| `Intl` | the engine's ICU (or its own): `Intl.Segmenter`, `Collator`, `DateTimeFormat` and the other services follow the browser's data, not node's ICU: Chromium segments some text differently from node (docusaurus's reading time is 0.6 minutes there, 0.56 in node, and three of its chunks differ by a byte), WebKit and Firefox as node in that case |
 | Timing | the tick queue and the microtasks run after each callback, and between two timers or two immediates of a round, as node's `runNextTicks` runs them: the rest of the round goes on in a task of its own, a MessageChannel message (setTimeout's would be clamped to 4 ms), with the round's time (about 5 µs a callback: 10,000 timers due at once take 40 to 60 ms, node 6 to 8 ms), so a host callback that came meanwhile (an fs or socket completion) can run inside the round, which node runs after it. A `process.nextTick` that a microtask queues outside such a round runs once that microtask ends, in node once all of them did |
 | Stacks | V8's API on every engine: `Error.prepareStackTrace` gets CallSites (`getFunctionName()` null for an anonymous function, as in V8), `Error.captureStackTrace(obj, fn)`, `Error.stackTraceLimit` (10), `util.getCallSites()`; on JavaScriptCore (Safari) and SpiderMonkey (Firefox) the CallSites come from the engine's stack, so they know no receiver (`getTypeName()` is null, a method prints as `fn (file:line:col)`); on JavaScriptCore, frames of code under `node_modules` and of node's lib have no file or line (but those of the `bindings` package and of the modules that require it, which find a native addon from their own file), and an error the engine throws itself (`null.x`) keeps JSC's `Error.stack` (printed in V8's shape when uncaught) |
 | Native addons | rollup and lightningcss as their wasm packages, esbuild's binary as esbuild-wasm, @swc/core as @swc/wasm of the same version (its `.swcrc` and `configFile` read as @swc/core's binding reads them; `bundle`, `experimental_analyze`, wasm plugins, `jsc.baseUrl` and `jsc.paths` fall back; minify's `mangleNameCache` is not kept between calls), @swc/html as @swc/html-wasm of the same version (the same output; a diagnostic's `span` is `{}`), @parcel/watcher on the mounts' change events, as its inotify backend reports them (a file renamed over another, as by `sed -i`, is a create of its name; a snapshot of `writeSnapshot` is in a format of its own: one the guest's native watcher wrote is not read), better-sqlite3 (node-gyp, 11.x to 13.x) as its binding on host mode's SQLite, the official wasm build node:sqlite has, under drizzle-orm and prisma's `@prisma/adapter-better-sqlite3` too (user functions, aggregates, window functions, virtual tables, `backup`, `serialize`; `loadExtension` and 13.x's databases from file descriptors fall back; what the official build lacks, WAL and the locks: Known gaps), @electron-internal/extract-zip (electron 43 and later extract their download with it: `install-electron`, in electron-vite's `postinstall`) as its binding on the process's fs and zlib, as the native one extracts (modes, MS-DOS times, symlinks, its refusals and errors; no zip64), and any napi-rs platform package (`<name>-linux-x64-gnu`,...) as `<name>-wasm32-wasi` of the same version (oxlint's and oxfmt's bindings, `@oxlint/binding-*` and `@oxfmt/binding-*`, of which oxc publishes none, as ours: `@webpodjs/oxlint-binding-wasm32-wasi` and `@webpodjs/oxfmt-binding-wasm32-wasi`, built from oxc's tag with patches for WASI, `scripts/oxc-wasip1`; no JS plugins, no symbolic links followed): from node_modules when npm installed it, else fetched from the npm registry with its dependencies into `/workspace/.webpod/cache/npm-wasm`, and nx's (`@nx/nx-<platform>`, which has no such package) as the wasm32-wasi build in nx's own package, the one nx's loader falls back to, with two fixes (nx 24's loader registers an older build's classes, and the build's `std::process::id` panics on WASI: `NX_WASI` in `packages/host-exec/src/impl-napi.js`; both apply to nx 23.3 to 24.1, whose packages have the loader's `__napi_rs_initialize_modules` and the debug build's name section; an nx where either finds nothing to fix exits 1 on the host, with "Missing Platform Dependency" or the build's panic in `new WorkspaceContext()` ("unsupported"), not in the guest: nx copies its addon into its native file cache before it loads it, a write after which the process cannot rerun there; `WEBPOD_NODE=guest` runs it in the guest); nx then runs in its WebAssembly mode: no daemon (it says so on stderr unless `NX_DAEMON=false`), no pseudo terminal or TUI, its file cache instead of its SQLite database, and no performance summary after a run (that build has no `formatDuration`; in the guest, nx's native binding keeps its database in `.nx/workspace-data`, whose WAL needs shared memory maps the 9P mounts refuse, `SQLITE_IOERR_SHMMAP`: give it `NX_WORKSPACE_DATA_DIRECTORY=/dev/shm/nx-data` there); others (node-gyp builds, napi-rs packages without a wasm build) fall back. A napi-rs substitute's wasm threads are Web Workers, or `worker_threads` threads for `@tailwindcss/oxide` and nx, whose synchronous calls wait for threads that read files, oxlint and oxfmt, whose threads walk the project and write their output (and start one after the other: they are loaded with the addon, `NAPI_THREADS_AHEAD`), and `@rspack/binding`, whose threads list directories (its WASI's readdir stats every entry again at each call: N²/4 file system calls a Web Worker would make through the main thread) (`WEBPOD_NAPI_THREADS=web` or `node`: the one or the other for every addon); rspack's (`@rspack/binding-wasm32-wasi`, which finds no browserslist configuration itself) gets the project's as browserslist finds it (`BROWSERSLIST`, `BROWSERSLIST_CONFIG`, `browserslist`, `.browserslistrc` or package.json's `browserslist` from the context up, its `BROWSERSLIST_ENV` / `NODE_ENV` section); a Web Worker thread's WASI (@tybys/wasm-util's) lists a directory once for its `fd_readdir` calls and stats each entry once, its file system calls going through the process's thread; sass-embedded loads as sass ("Package redirects") |
@@ -434,7 +435,8 @@ dev with it in a loop and asks every Worker when one gets stuck. `WEBPOD_NAPI_DE
 napi-rs substitute and its Web Worker threads.
 
 `WEBPOD_HOST_STATS=1` posts one trace at the process's exit (`host-exec [pid] stats {...}`): its wall and busy time, its
-9P calls and waits, the AsyncLocalStorage rewrite's work (`acf`), the phases of its start (`marks`: ms from its
+9P calls and waits, its mounts' caches (`vfs`: stat hits and misses, directory listings read, lookups answered from
+them), the AsyncLocalStorage rewrite's work (`acf`), the phases of its start (`marks`: ms from its
 Worker's creation, `timeOrigin`, to host-node.js loaded, the boot message, node's lib, node's bootstrap, the start
 message, the main module, the exit) and what it compiled (`lib`: node's own modules, `cjs`, `esm`: count, length, ms;
 for ES modules acorn's part, reads, and the rewrite cache's hits and stores). `WEBPOD_HOST_PROFILE=1` makes the process
@@ -488,8 +490,8 @@ node's lib as the SDK passes it; ms):
 |... the rewrite from its cache (the next runs) | 1047 | 1373 | 1128 | |
 
 An ES module of 64 KB and more is rewritten once (`src/impl-esm.js`, its rewrite cache): the next processes take its
-rewrite from the AsyncLocalStorage rewrite's cache directory (`e<n>-<size>-<hash>` files there, the hash of its path,
-size, mtime, ctime and inode) when its first and last 4 KB and what its imports resolve to are what they were. One that
+rewrite from the AsyncLocalStorage rewrite's cache directory (`e<fingerprint>-<size>-<hash>` files there, the hash of
+its path, size, mtime, ctime and inode) when its first and last 4 KB and what its imports resolve to are what they were. One that
 `require()` loads (require(esm), which makes it a function of its own after acorn's parse) is made once too: the next
 processes and threads take the function from there (`r<n>-<length>-<hash>` files, the hash of its URL and text, as the
 AsyncLocalStorage rewrite's own files are named; its imports resolve again each time). @emnapi/core's 340 KB, which every
@@ -516,6 +518,25 @@ The wasm bindings are not what takes the time: their Module is compiled once for
 12.5 MB) and posted to the threads, and on wasm their rayon pool has one thread (`--threads` does not change that). What
 is left is mostly the threads' start (3 at once for oxlint, 5 for oxfmt, which compete for the cores and the 9P server)
 and the process's own. `oxlint --version` starts its two threads ahead too and gains nothing from them.
+
+A CommonJS app's start (the same machine and harness, the project's files on its 9P mount: `test/run.mjs
+--project`; ms, medians of 9 runs, 3 for jest's runs; before, after):
+
+| | Chromium | Firefox | WebKit | native node |
+|---|---|---|---|---|
+| an app of 200 modules (20 packages of 10 files) | 314, 257 | 469, 368 | 404, 331 | 48 |
+| jest 29 `--version` | 348, 309 | 462, 359 | 438, 359 | 69 |
+| jest 29, one test file, `--runInBand`: first run | 1747, 1365 | 2515, 1889 | 2057, 1788 | 382 |
+|... second run | 1298, 1044 | 2085, 1529 | 1839, 1530 | 382 |
+| `npm --version`, `npx --version` (unchanged) | 246, 245 | 308, 311 | 294, 305 | 67, 68 |
+
+A module's file is read in one round trip (`P9Vfs.readFile`: its Tgetattr and first Tread go with the open's Twalk and
+Tlopen) and to the size its stat gave, without a read for the end; the CJS loader's lookups (package.json in each
+directory up a module's path, a request's extensions and index files: `internalModuleStat`) are answered from the
+directory's listing, read whole at the second lookup there and kept as the stat cache is (`P9Vfs.entryType`; not for
+a directory with a symlink on its path). The app's 9P messages went from 3635 to 2144, jest's first run's from 20297 to
+13816. npm and npx load from the release tree, without 9P: what is left is JavaScript, node's own lib compiled as they
+require it (132 modules, 28–34 ms in Chromium) and theirs.
 
 Firefox 159: spawn → first render 4.95, 5.66 s on the host
 (guest: 174, 186 s), HMR 95, 106 ms (guest: 2.79, 2.87 s). There host processes' JavaScript runs
@@ -551,11 +572,13 @@ bookkeeping at run time.
 | vite dev: preview → first React render | 1.47 s | 1.44 s |
 | vite dev: HMR | 49 ms | 45 ms |
 
-The rewritten sources' cache (`/workspace/.webpod/cache/acf/v6`) keeps sources of 64 KB and more, one file each: a
-smaller one is rewritten in a few ms, less than writing its cache file costs in a cold pod (jest with jsdom wrote 68
-with 8 KB as the limit, about 300 ms). A directory per version of the rewrite: a process's first write there removes
-the other versions'. Nothing removes the files of package versions a workspace no longer has; deleting the cache is
-safe.
+The rewritten sources' cache (`/workspace/.webpod/cache/acf/v<fingerprint>`) keeps sources of 64 KB and more, one file
+each: a smaller one is rewritten in a few ms, less than writing its cache file costs in a cold pod (jest with jsdom wrote
+68 with 8 KB as the limit, about 300 ms). A directory per version of the rewrite, its fingerprint: a hash of what makes
+its output, the build's (`packages/host-exec/scripts/rewrite-fingerprint.mjs`; the ES module rewrite's files there have
+theirs, `e<fingerprint>-...`), so a release that does not change the rewrites keeps the cache. A process's first write
+there removes the other versions' but the most recently written one (another release's on the same workspace). Nothing
+removes the files of package versions a workspace no longer has; deleting the cache is safe.
 
 The guest's own commands on the shared workspace go through 9P under emulation, a few round trips per file: on
 the bench's Angular project, BusyBox `find node_modules -type f` over its 16,205

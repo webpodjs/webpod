@@ -20,6 +20,8 @@ mod hostexec;
 #[cfg(target_os = "linux")]
 mod image;
 #[cfg(target_os = "linux")]
+mod leftovers;
+#[cfg(target_os = "linux")]
 mod listen;
 #[cfg(target_os = "linux")]
 mod ops;
@@ -91,6 +93,10 @@ fn main() {
         eprintln!("{USAGE}");
         std::process::exit(2);
     };
+    // What the last agent process left (pod-init starts another when one dies), before any session; with --stdio
+    // (tests) only where WEBPOD_AGENT_STATE says.
+    leftovers::init(matches!(transport, Transport::Stdio));
+    leftovers::recover();
     // The shims' socket; with --stdio (tests) only where WEBPOD_HOSTEXEC_SOCK says.
     if !matches!(transport, Transport::Stdio) || std::env::var_os("WEBPOD_HOSTEXEC_SOCK").is_some()
     {

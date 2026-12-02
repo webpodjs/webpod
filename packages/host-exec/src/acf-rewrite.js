@@ -17,7 +17,9 @@
 // node. No microtask more than before: the order of execution stays the same. An eval("...") whose string has an
 // await is rewritten too (webpack's eval devtools put the modules there). Also used at build time on node's lib.
 export const ACF_HINT = /\bawait\b/;
-export const ACF_VERSION = 6;
+// The version of the rewrite's cache (impl-acf.js): its fingerprint, which scripts/build.mjs puts here
+// (scripts/rewrite-fingerprint.mjs: this file, acf-scan.js, acorn-scopes.js, impl-acf.js's marked parts, node's acorn).
+export const ACF_VERSION = "__ACF_FINGERPRINT__";
 // What the rewrite inserts (acf-scan.js inserts the same, at the same places).
 export const ACF_TEXT = {
   v: "__wp_acf.v(", vc: ", __wp_f = __wp_acf.k(__wp_f))", t: " __wp_acf.t((", tc: "), __wp_f = __wp_acf.c())", k: " __wp_f = __wp_acf.k(__wp_f);",

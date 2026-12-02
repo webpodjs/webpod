@@ -286,18 +286,28 @@ Object.assign(impls, {
       fsync: (fd, req) => call(req, "fsync", undefined, undefined, () => vfs.fsync(fd)),
       fdatasync: (fd, req) => call(req, "fdatasync", undefined, undefined, () => vfs.fsync(fd)),
       copyFile: (src, dest, mode, req) => call(req, "copyfile", src, dest, () => vfs.copyFile(abs(src), abs(dest), mode)),
+      // As node's: open's errors with the path, read's (EISDIR) without.
       readFileUtf8: (path, flags) => {
-        try {
-          if (typeof path === "number") return td.decode(vfs.readAll(path));
-          const fd = vfs.open(abs(path), flags, 0o666);
-          try { return td.decode(vfs.readAll(fd)); } finally { vfs.close(fd); }
-        } catch (e) { throw uvErr(e, "open", path); }
+        let fd = typeof path === "number" ? path : undefined;
+        if (fd === undefined) {
+          try {
+            const all = !(flags & 3) && vfs.readFile?.(abs(path));
+            if (all) return td.decode(all);
+            fd = vfs.open(abs(path), flags, 0o666);
+          } catch (e) { throw uvErr(e, "open", path); }
+        }
+        try { return td.decode(vfs.readAll(fd)); } catch (e) { throw uvErr(e, "read"); } finally { if (typeof path !== "number") vfs.close(fd); }
       },
       writeFileUtf8: (path, data, flag, mode) => {
         const fd = typeof path === "number" ? path : call(undefined, "open", path, undefined, () => vfs.open(abs(path), flag, mode));
         try { const bytes = te.encode(data); let off = 0; while (off < bytes.length) off += vfs.write(fd, bytes, off, bytes.length - off, -1); } catch (e) { throw uvErr(e, "write"); } finally { if (typeof path !== "number") vfs.close(fd); }
       },
-      internalModuleStat: (...a) => { const p = abs(a[a.length - 1]); try { return vfs.stat(p, true).isDir ? 1 : 0; } catch { return -2; } },
+      // From its directory's listing where the VFS has it (P9Vfs.entryType), else a stat.
+      internalModuleStat: (...a) => {
+        const p = abs(a[a.length - 1]), t = vfs.entryType?.(p);
+        if (t !== undefined) return t === "dir" ? 1 : t === "file" ? 0 : -2;
+        try { return vfs.stat(p, true).isDir ? 1 : 0; } catch { return -2; }
+      },
       // Index into esm/resolve.js legacyMainResolveExtensions of the first candidate that is a file.
       legacyMainResolve: (pkgPath, main, base) => {
         const isFile = (p) => { try { return !vfs.stat(p, true).isDir; } catch { return false; } };
@@ -342,7 +352,11 @@ Object.assign(impls, {
     const read = (path) => {
       if (cache.has(path)) return cache.get(path);
       let text;
-      try { const fd = vfs.open(path, 0, 0); try { text = td.decode(vfs.readAll(fd)); } finally { vfs.close(fd); } } catch { cache.set(path, undefined); return undefined; }
+      try {
+        const all = vfs.readFile?.(path);
+        if (all) text = td.decode(all);
+        else { const fd = vfs.open(path, 0, 0); try { text = td.decode(vfs.readAll(fd)); } finally { vfs.close(fd); } }
+      } catch { cache.set(path, undefined); return undefined; }
       let j;
       try { j = JSON.parse(text); } catch (e) { const err = new (ctx.requireBuiltin("internal/errors").codes.ERR_INVALID_PACKAGE_CONFIG)(path, undefined, e.message); throw err; }
       const s = (v) => (v === undefined ? undefined : typeof v === "string" ? v : JSON.stringify(v));

@@ -490,7 +490,10 @@ async function boot(m) {
   // text names its dependencies' blobs): the error says so (esmCycle), and src/impl-esm.js runs that graph itself. ----
   let deps = null;
   const blobs = new Map();
+  // What it gives is in the ES module rewrite's cached text (src/impl-esm.js, scripts/rewrite-fingerprint.mjs).
+  // rewrite fingerprint: begin
   host.moduleUrl = (u) => { deps?.push(u); return u; };
+  // rewrite fingerprint: end
   const blobOf = (u, source, path = []) => {
     if (blobs.has(u)) return blobs.get(u);
     if (path.includes(u)) throw Object.assign(unsupported("an ES module cycle through " + u), { esmCycle: true });

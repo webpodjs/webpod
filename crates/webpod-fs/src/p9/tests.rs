@@ -834,6 +834,39 @@ const EACCES: u32 = 13;
 const EPERM: u32 = 1;
 const EBADF: u32 = 9;
 
+/// A name below a file in a host process's walk: ENOTDIR, as Linux's path walk has it before any
+/// permission (a file nobody may execute was EACCES, for root too, which node's callers do not take
+/// for "not there"); a directory it may not search stays EACCES.
+#[test]
+fn host_sessions_walk_below_a_file_is_enotdir() {
+    let mut c = Client::new();
+    set_owner(&mut c, &[], 1000, 1000, 0o755);
+    c.create(0, 1, b"f", b"data");
+    c.clunk(1);
+    set_owner(&mut c, &[b"f"], 1000, 1000, 0o644);
+    mkdir(&mut c, b"private");
+    set_owner(&mut c, &[b"private"], 0, 0, 0o700);
+    for uid in [1000, 0] {
+        let mut host = checked_session(&mut c, uid);
+        as_session(&mut c, &mut host, |c| {
+            // Past the first name: a partial walk, the file's qid last.
+            let r = c.walk(0, 1, &[b"f", b"x", b"y"]).ok(TWALK);
+            assert_eq!(&r[..2], &1u16.to_le_bytes());
+            assert_eq!(c.call(TCLUNK, &u32b(1)).err(), Errno::EBADF.code());
+            // From the file itself: ENOTDIR.
+            c.walk(0, 2, &[b"f"]).ok(TWALK);
+            assert_eq!(c.walk(2, 3, &[b"x"]).err(), Errno::ENOTDIR.code());
+            c.clunk(2);
+            let private = c.walk(0, 1, &[b"private", b"x"]);
+            if uid == 0 {
+                assert_eq!(&private.ok(TWALK)[..2], &1u16.to_le_bytes());
+            } else {
+                assert_eq!(private.err(), EACCES);
+            }
+        });
+    }
+}
+
 #[test]
 fn host_sessions_are_checked_against_their_identity() {
     let mut c = Client::new();

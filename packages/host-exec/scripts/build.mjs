@@ -14,6 +14,7 @@ import { join, relative } from "node:path";
 import { cacheDir, nodeSource, nodeVersion, SourceUnavailable } from "./node-source.mjs";
 import { wasmCodecs } from "./wasm-codecs.mjs";
 import { ACF_HINT, acfEdits, applyEdits } from "../src/acf-rewrite.js";
+import { rewriteFingerprints } from "./rewrite-fingerprint.mjs";
 
 const here = new URL("..", import.meta.url).pathname;
 const dist = join(here, "dist");
@@ -135,8 +136,18 @@ const sqliteParts = "const sqliteWasm = (() => {\n" + part("sqlite-wasm.js") + "
   + "const betterSqlite3Binding = (() => {\n" + part("impl-better-sqlite3.js") + "\nreturn betterSqlite3Binding;\n})();\n";
 // @electron-internal/extract-zip's binding (impl-extract-zip.js, which process.dlopen loads), its names its own.
 const extractZip = "const extractZipBinding = (() => {\n" + part("impl-extract-zip.js") + "\nreturn extractZipBinding;\n})();\n";
-writeFileSync(join(dist, "host-node.js"), "self.HostNode = (() => {\n'use strict';\n" + vendor + wasi + sqliteParts + extractZip + part("substitutes.js") + part("esm-link.js") + part("acorn-scopes.js") + part("stack-trace.js") + part("coverage.js") + part("prisma-engine.js") + part("compat.js") + part("acf-rewrite.js") + acfScan + part("acf-frame.js") + part("boot.js") + part("bindings.js") + part("impls.js") + part("impl-loop.js")
-  + impls.map((n) => part("impl-" + n + ".js", true)).join("\n") + "\nreturn { bootNode, makeBindingsFactory, impls, Loop, stackSources };\n})();\n");
+// The rewrites' cache versions (scripts/rewrite-fingerprint.mjs): what makes their output, node's acorn as it comes.
+const fingerprints = rewriteFingerprints((f) => readFileSync(join(here, "src", f), "utf8"), { acorn: readFileSync(join(src, "deps/acorn/acorn/dist/acorn.js"), "utf8"), acornWalk: readFileSync(join(src, "deps/acorn/acorn-walk/dist/walk.js"), "utf8") });
+const fingerprinted = (text) => {
+  for (const [placeholder, value] of [['"__ACF_FINGERPRINT__"', fingerprints.acf], ['"__ESM_FINGERPRINT__"', fingerprints.esm]]) {
+    if (text.split(placeholder).length !== 2) throw new Error("host-node.js: " + placeholder + " is not there once (src/acf-rewrite.js, src/impl-esm.js)");
+    text = text.replace(placeholder, JSON.stringify(value));
+  }
+  return text;
+};
+writeFileSync(join(dist, "host-node.js"), fingerprinted("self.HostNode = (() => {\n'use strict';\n" + vendor + wasi + sqliteParts + extractZip + part("substitutes.js") + part("esm-link.js") + part("acorn-scopes.js") + part("stack-trace.js") + part("coverage.js") + part("prisma-engine.js") + part("compat.js") + part("acf-rewrite.js") + acfScan + part("acf-frame.js") + part("boot.js") + part("bindings.js") + part("impls.js") + part("impl-loop.js")
+  + impls.map((n) => part("impl-" + n + ".js", true)).join("\n") + "\nreturn { bootNode, makeBindingsFactory, impls, Loop, stackSources };\n})();\n"));
+console.log("rewrite cache versions: acf " + fingerprints.acf + ", esm " + fingerprints.esm);
 // The image's libc (process.report's header): npm installs the native optional dependencies of that one.
 writeFileSync(join(dist, "node-ref.js"), "self.NodeRef = " + JSON.stringify({ ...ref, libc: pin.libc }) + ";\n");
 

@@ -17,6 +17,7 @@ import { impls } from "./impls.js";
 import { fastParser } from "./acorn-scopes.js";
 // The realm's own decoder (node's TextDecoder replaces the global during bootstrap).
 const td = new TextDecoder();
+// rewrite fingerprint: begin
 const IMPORT_CALL = /\bimport\s*\(/;
 /**
  * Edits [start, end, text] applied as from the end, one after the other (insertions at one place: the last one first),
@@ -35,6 +36,7 @@ const applyFromEnd = (src, edits) => {
 const functionCallee = (n, parent, edits) => {
   if (parent && n.callee.type === "Identifier" && n.callee.name === "Function") edits.push([n.callee.start, n.callee.end, "(__wp_function(" + parent + "))"]);
 };
+// rewrite fingerprint: end
 
 Object.assign(impls, {
   // node's CommonJS loader takes createRequiredModuleFacade from here for require(esm) of a module with a default export.
@@ -56,7 +58,9 @@ Object.assign(impls, {
       try { fd = vfs.open(path, 0, 0); } catch { return req("fs").readFileSync(path, "utf8"); }
       try { return td.decode(vfs.readAll(fd)); } finally { vfs.close(fd); if (ctx.esmStats) ctx.esmStats.readMs += ctx.now() - t0; }
     };
+    // rewrite fingerprint: begin
     const moduleUrl = (u) => ctx.host.moduleUrl?.(u) ?? u;
+    // rewrite fingerprint: end
     const toParentURL = (p) => (p === undefined ? undefined : /^[a-z][a-z0-9+.-]*:/i.test(p) ? p : pathToFileURL(p).href);
 
     // TypeScript (--experimental-strip-types, on by default since node 22.18): a .ts, .mts or .cts module's format is
@@ -239,9 +243,11 @@ Object.assign(impls, {
     const sync = new Map();
     /** url -> the namespace of a native module once evaluated; nativeStarted: those whose evaluation began. */
     const native = new Map(), nativeStarted = new Set();
+    // rewrite fingerprint: begin
     const nameOf = (n) => (n.type === "Identifier" ? n.name : n.value);
     // An import or export declaration's with { ... } as an object (undefined without).
     const attributesOf = (n) => (n.attributes?.length ? Object.fromEntries(n.attributes.map((a) => [nameOf(a.key), a.value.value])) : undefined);
+    // rewrite fingerprint: end
     const AMBIGUOUS = {};
 
     const hasTopLevelAwait = (ast) => {
@@ -708,6 +714,7 @@ Object.assign(impls, {
       return namespaceOf(m);
     };
 
+    // rewrite fingerprint: begin
     const parseModule = (src) => fastParser(acorn()).parse(src, { ecmaVersion: "latest", sourceType: "module", allowHashBang: true, allowAwaitOutsideFunction: true });
     // A native module's AST, parsed for its wrapper and kept for its body.
     const asts = new Map();
@@ -813,8 +820,10 @@ Object.assign(impls, {
     // (a write keeps the size and an mtime set back, cp -p's, but not the ctime), and whether AsyncLocalStorage is on; a
     // hit is the rewritten text, whole (its length), once the file's first and last 4 KB are what they were and its
     // dependencies resolve to what they did (the URLs in it). Not with loader hooks (the source is theirs, not the
-    // file's) nor precise coverage. ESM_REWRITE_VERSION goes up with any change to what the rewrite makes. ----
-    const ESM_REWRITE_VERSION = 1;
+    // file's) nor precise coverage. ESM_REWRITE_VERSION is the rewrite's fingerprint, which scripts/build.mjs puts here
+    // (scripts/rewrite-fingerprint.mjs: the AsyncLocalStorage rewrite's, this file's parts between the "rewrite
+    // fingerprint" markers, node's acorn-walk). ----
+    const ESM_REWRITE_VERSION = "__ESM_FINGERPRINT__";
     const rewriteCache = (() => {
       const MIN = 64 * 1024, PROBE = 4096, PREFIX = "e" + ESM_REWRITE_VERSION + "-";
       const loaded = new Map();
@@ -851,12 +860,28 @@ Object.assign(impls, {
         loaded.set(url, hit);
         return hit;
       };
-      // Another version's files, once (only names of ours: e<n>-<size>-<16 hex digits>).
+      // The other versions' files, once (only names of ours: e<version>-<size>-<16 hex digits>, the e1- of before), but
+      // the most recently written version's: another release's on the same workspace.
+      const OTHER = /^\.?e([0-9a-f]+)-\d+-[0-9a-f]{16}(?:\.\d+){0,2}$/;
       const prune = () => {
         pruned = true;
         const dir = cache().dir();
         if (!dir) return;
-        try { for (const [n, t] of vfs.readdir(dir)) if (t !== "dir" && /^\.?e\d+-\d+-[0-9a-f]{16}(?:\.\d+){0,2}$/.test(n) && !n.replace(/^\./, "").startsWith(PREFIX)) try { vfs.unlink(dir + "/" + n); } catch {} } catch {}
+        let entries;
+        try { entries = vfs.readdir(dir); } catch { return; }
+        const versions = new Map();
+        for (const [n, t] of entries) {
+          const m = t !== "dir" && OTHER.exec(n);
+          if (!m || "e" + m[1] + "-" === PREFIX) continue;
+          let mtime = 0;
+          try { mtime = vfs.stat(dir + "/" + n, true).mtimeMs; } catch {}
+          const v = versions.get(m[1]) ?? { mtime: 0, files: [] };
+          v.mtime = Math.max(v.mtime, mtime);
+          v.files.push(n);
+          versions.set(m[1], v);
+        }
+        const kept = [...versions.values()].sort((a, b) => b.mtime - a.mtime)[0];
+        for (const v of versions.values()) if (v !== kept) for (const n of v.files) try { vfs.unlink(dir + "/" + n); } catch {}
       };
       /** url's module rewritten: from the cache, else rewritten (and kept when it is big enough). */
       const rewritten = (url) => {
@@ -878,6 +903,7 @@ Object.assign(impls, {
       };
       return { load, rewritten };
     })();
+    // rewrite fingerprint: end
 
     // ---- require()'s function of a big ES module (syncModule, 64 KB and more), kept with the rewrite cache's files as
     // r<SYNC_MODULE_VERSION>-<length>-<hash of its URL, whether AsyncLocalStorage is on and its text>: @emnapi/core's

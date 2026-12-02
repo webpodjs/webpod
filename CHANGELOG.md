@@ -17,6 +17,12 @@ every commit.
   has a handler for (watch mode's SIGTERM). Difference: what a test writes itself, and its warnings, can
   come at another place among the reporter's lines (`docs/host-exec.md`, "Known gaps").
 
+- **Host processes: CommonJS apps start faster**: an app of 200 modules took 314 ms in Chromium, 469
+  in Firefox, 404 in WebKit; 257, 368 and 331 ms now (native node: 48 ms); jest 29's first run of a test file 1.75,
+  2.52 and 2.06 s, now 1.37, 1.89 and 1.79 s. A module's file is read in one 9P round trip instead of three, and the
+  CJS loader's lookups (package.json up a module's path, extensions, index files) are answered from directory
+  listings (`docs/host-exec.md`, "Performance").
+
 - **Host processes: big ES modules load faster**: pnpm 11's `--version` (its 16 MB `dist/pnpm.mjs`)
   took 3.9 s in Chromium, 5.7 s in Firefox, 4.9 s in WebKit; 2.1, 3.1 and 2.4 s now, and 1.0, 1.4 and 1.1 s once its
   rewrite is cached (native node: 0.4 s). An ES module's dependencies become their blob: URLs in one pass over its
@@ -46,7 +52,7 @@ every commit.
   managers and tsc run without it (by their main script: npm, npx, yarn, pnpm, corepack, `tsc`,
   `tsserver`; `WEBPOD_ACF=1` turns it on there too), elsewhere it costs a few percent (jest with
   jsdom about 10 %); `WEBPOD_ACF=0` turns it off. Rewritten sources of 64 KB and more are cached in
-  `/workspace/.webpod/cache/acf/v<n>`. An async function's `toString()` shows the rewrite, and a stack
+  `/workspace/.webpod/cache/acf/v<version>`. An async function's `toString()` shows the rewrite, and a stack
   frame on a line with an `await` has another column than in node (`docs/host-exec.md`).
 
 - **Host processes: next**: next 16
@@ -209,6 +215,15 @@ every commit.
   build's `node.next/standalone/server.js` runs on the host (the bench's: 20 requests in 3.0 s; in
   the guest it had not answered in 15 minutes).
 
+- **Host processes: the rewrite caches' versions are the rewrites' fingerprints**: the
+  AsyncLocalStorage rewrite's cache directory (`/workspace/.webpod/cache/acf/v<version>`) and the ES
+  module rewrite's files in it (`e<version>-...`) are named by a hash of what makes each rewrite's
+  output, which the build computes (`packages/host-exec/scripts/rewrite-fingerprint.mjs`: the rewrites'
+  sources, node's acorn), instead of numbers raised by hand: a change to a rewrite cannot run on the
+  old one's cache, and a release that leaves the rewrites as they were keeps it (its processes do not
+  rewrite their big sources again). Of the other versions a process's first write there keeps the most
+  recently written one, another release's on the same workspace, and removes the rest.
+
 ### Fixed
 
 - **A guest agent that restarts no longer leaves the pod hanging**: when the agent's
@@ -259,6 +274,18 @@ every commit.
   own name: `fs.existsSync('link/f')` stayed false after `fs.writeFileSync('dir/f')`, a read of `link/f` failed
   with ENOENT. Those entries are dropped at the process's next change now.
 
+- **Host processes: a name below a file is ENOTDIR**: `fs.statSync('index.js/x')` failed
+  with EACCES, and `fs.openSync` and `fs.readFileSync` of such a path with ENOENT, when the file was not
+  executable (for root's processes too): the workspace's 9P server checked a host session's permission
+  to search the file before it found that the file is no directory. ENOTDIR comes first now, as in
+  Linux's path walk (resolve's `isFile` takes ENOENT and ENOTDIR for "not there" and threw the EACCES).
+  The fix is in the FS Worker.
+
+- **Host processes: EACCES in a directory they may not search**: a process of a user
+  other than root that opened or read a file in a directory it may not search (`fs.openSync`,
+  `fs.readFileSync` of `dir/file` with `dir` 0700 and another user's) got ENOENT instead of EACCES
+  (`fs.statSync` had it right): an open in one round trip took any error of its walk for "not there".
+
 - **Host processes: microtasks between timers**: the timers due
   in the same round, and the immediates of a round, ran in one task of the browser's event loop, so
   the microtasks and `process.nextTick`s a callback queued ran after the whole round, not before the
@@ -268,6 +295,28 @@ every commit.
   timers due at once: 40 to 60 ms, 6 ms natively), and a microtask that clears the next timer or
   immediate clears it in time. After an uncaught exception in a timer that an `uncaughtException`
   handler took, the other timers no longer stop: the round goes on at once, as in node.
+
+- **Host processes: napi-rs addons' threads list big directories at once** (cobalt; cinder): the WASI of a napi-rs wasm build's Web Worker threads (@tybys/wasm-util's) listed a directory
+  again for each few entries and stat'ed all the rest each time, every call through the process's
+  thread: rspack's build of a context module of 1000 files took 45 s in Chromium (3000: minutes, and
+  no end in Safari). It lists it once and stats each entry once now: 8 s for 1000 files, 21 s for
+  3000 (Safari 31 s, Firefox 41 s).
+
+- **The snapshot store after a boot in a Safari private window**: where the snapshot
+  store is in IndexedDB (Safari private windows, WebKit temporary profiles: no OPFS sync handles),
+  everything a FS Worker did with it after a boot snapshot's import failed with "The database
+  connection is closing": a second import (another boot of the image), storing the downloaded RAM
+  after the resume (a warning; the next boot downloaded it again), memory snapshots. Since v0.2.0 the import reads the RAM back on another handle of the store, and that handle closed the
+  connection they share when it went. The connection is closed when its last handle goes now.
+
+- **A guest command's own processes end with it when the agent's session ends**:
+  when the guest agent's session ended (a Resume after a memory snapshot, a broken stream), it
+  killed the processes it had started but not what they had started: behind the shell of
+  `npm run dev`, node went on, holding its port. Their process groups end too now. And an agent
+  process that died (killed, out of memory), which pod-init starts again a second later, left its
+  processes running, and the data disk frozen when it died during a snapshot's freeze (every write
+  to `/data` then waited for good): the next agent process ends those processes and thaws it
+  first. With this release's engine.
 
 ## v0.2.2 (2026-12-02)
 
@@ -298,12 +347,6 @@ snapshots are bound to the engine build, so v0.2.1's do not resume.
   `WEBPOD_NODE=guest`, @parcel/watcher in the guest), the host process's `rmdir` can get ENOTEMPTY,
   or the process exits 70 ("its file system session failed"). Stopping the watcher for the install
   avoids it. Not new: 0.2.1 ended the agent's session at the first such batch instead.
-
-- **Host processes: napi-rs addons' threads list big directories at once** (cobalt; cinder): the WASI of a napi-rs wasm build's Web Worker threads (@tybys/wasm-util's) listed a directory
-  again for each few entries and stat'ed all the rest each time, every call through the process's
-  thread: rspack's build of a context module of 1000 files took 45 s in Chromium (3000: minutes, and
-  no end in Safari). It lists it once and stats each entry once now: 8 s for 1000 files, 21 s for
-  3000 (Safari 31 s, Firefox 41 s).
 
 ## v0.2.1 (2026-12-02)
 

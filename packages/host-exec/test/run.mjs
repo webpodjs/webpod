@@ -26,7 +26,7 @@
 //     --with-npm                           npm and corepack at /usr/local/lib/node_modules, their bin links in /usr/local/bin
 //                                          ($NPM and $COREPACK in a command's args: their directories, natively too)
 //   node test/run.mjs --serve [port]       only serve; open http://localhost:<port>/test/page.html (?only=a,b)
-// Needs dist/ (npm run build) and Playwright's browsers (npx playwright install chromium webkit); --net also
+// Needs dist/ (npm run build) and Playwright's browsers (npx playwright install chromium webkit); --net and --npm also
 // packages/net-worker/dist (sh packages/net-worker/build.sh).
 import { execFile, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -124,6 +124,11 @@ const netDist = join(root, "../net-worker/dist");
 // --npm: the fixture and npm's tree, generated into a temporary directory served at /test/fixture/.
 const npmMode = args.includes("--npm"), scriptsMode = args.includes("--scripts"), buildMode = args.includes("--build");
 const installArgs = scriptsMode ? [] : ["--ignore-scripts"];
+// --npm's registry and --net's origin are reached through a net Worker: without its build the page would wait for it.
+if ((npmMode || args.includes("--net")) && !existsSync(join(netDist, "worker.js"))) {
+  console.error("run.mjs: --npm and --net need packages/net-worker/dist (sh packages/net-worker/build.sh)");
+  process.exit(2);
+}
 const BUILD = process.env.BUILD_ARGS ? JSON.parse(process.env.BUILD_ARGS) : ["node_modules/vite/bin/vite.js", "build", "--logLevel", "warn"];
 // sha1 of every file under dist/, sorted: the same script as npm-page.js's.
 const DIST_HASH = "const fs=require('fs'),c=require('crypto'),o=[];const w=(d)=>{for(const n of fs.readdirSync(d).sort()){const p=d+'/'+n;fs.statSync(p).isDirectory()?w(p):o.push(c.createHash('sha1').update(fs.readFileSync(p)).digest('hex')+' '+p)}};w('dist');console.log(o.join('\\n'))";
