@@ -1,12 +1,17 @@
 // Package-specific adjustments of a host process, made at its start (boot.js start): what a package needs to stay in
 // host mode that is no binding's business. Each entry: test(script) on the main script's real path, then
-// apply({ script, args, env, cwd, vfs, warn }) returns the arguments to run with (args: after the script). The process's
-// argv[1] stays as it was given (node_modules/.bin/next for npm and npx). WEBPOD_COMPAT=0 turns the table off.
+// apply({ script, args, cwd, env, vfs, builtin, warn }) returns the arguments to run with (args: after the script;
+// builtin(id): a node builtin). The process's argv[1] stays as it was given (node_modules/.bin/next for npm and npx).
+// WEBPOD_COMPAT=0 turns the table off.
 //   next (>= 16): next dev and next build (dev also as next's default command: next alone, or with a directory) get
 //     --webpack, unless a bundler was chosen (--webpack, --turbopack, --turbo, TURBOPACK, NEXT_RSPACK, ...): Turbopack
 //     has no WebAssembly build, and in 16 it is the default. SWC's wasm build, when installed (@next/swc-wasm-nodejs,
 //     next's own node_modules or the project's), is what next loads (NEXT_TEST_WASM_DIR): next's own fallback imports
-//     it by a path relative to the cwd, misses it and downloads it with npm instead, through sh, in the guest.
+//     it by a path relative to the cwd, misses it and downloads it with npm instead, through sh, in the guest. next dev
+//     --experimental-https without a certificate of its own gets a self-signed one for localhost (selfSignedLocalhost),
+//     made once where mkcert's would be (certificates/localhost-key.pem and localhost.pem; an existing pair is kept):
+//     next's own is mkcert's, which it downloads from GitHub (no CORS headers: the CORS proxy) and runs (in the guest),
+//     else it serves http.
 // next's commands (16); a first word that is none of them is dev's directory.
 const NEXT_COMMANDS = new Set(["build", "dev", "start", "export", "info", "lint", "telemetry", "typegen", "upgrade", "analyze", "experimental-analyze", "experimental-test", "experimental-request-insights", "internal", "help"]);
 const NEXT_BUNDLER_FLAGS = new Set(["--webpack", "--turbopack", "--turbo", "-h", "--help", "-v", "--version"]);
@@ -15,7 +20,7 @@ export const PACKAGE_COMPAT = [
   {
     name: "next",
     test: (script) => /\/node_modules\/next\/dist\/bin\/next$/.test(script),
-    apply({ script, args, env, cwd, vfs, warn }) {
+    apply({ script, args, cwd, env, vfs, builtin, warn }) {
       const dir = script.slice(0, -"/dist/bin/next".length);
       let version = 0;
       try { version = Number(/^(\d+)\./.exec(JSON.parse(vfs.text(dir + "/package.json")).version)?.[1] ?? 0); } catch {}
@@ -25,9 +30,21 @@ export const PACKAGE_COMPAT = [
         const wasm = dirs.map((m) => m + "/@next/swc-wasm-nodejs").find((w) => vfs.isFile(w + "/wasm.js"));
         if (wasm) env.NEXT_TEST_WASM_DIR = wasm;
       }
-      if (version < 16 || args.some((a) => NEXT_BUNDLER_FLAGS.has(a)) || NEXT_BUNDLER_ENV.some((k) => env[k])) return args;
       const first = args.findIndex((a) => !a.startsWith("-"));
       const command = first >= 0 && NEXT_COMMANDS.has(args[first]) ? args[first] : "dev";
+      const has = (o) => args.some((a) => a === o || a.startsWith(o + "="));
+      if (command === "dev" && has("--experimental-https") && !has("--experimental-https-key") && !has("--experimental-https-cert")) {
+        const dir = (cwd === "/" ? "" : cwd.replace(/\/$/, "")) + "/certificates", key = dir + "/localhost-key.pem", cert = dir + "/localhost.pem";
+        if (!vfs.isFile(key) || !vfs.isFile(cert)) {
+          const made = selfSignedLocalhost(builtin("crypto"));
+          builtin("fs").mkdirSync(dir, { recursive: true });
+          builtin("fs").writeFileSync(key, made.key, { mode: 0o600 });
+          builtin("fs").writeFileSync(cert, made.cert);
+        }
+        warn("webpod: next dev --experimental-https with a self-signed certificate for localhost (" + dir + "): mkcert's runs in the guest");
+        args = [...args, "--experimental-https-key", key, "--experimental-https-cert", cert];
+      }
+      if (version < 16 || args.some((a) => NEXT_BUNDLER_FLAGS.has(a)) || NEXT_BUNDLER_ENV.some((k) => env[k])) return args;
       if (command !== "dev" && command !== "build") return args;
       warn("webpod: next " + command + " runs with --webpack: Turbopack has no WebAssembly build for host mode (WEBPOD_NODE=guest runs next in the guest, with it)");
       const at = first >= 0 && args[first] === command ? first + 1 : 0;
@@ -36,8 +53,47 @@ export const PACKAGE_COMPAT = [
   },
 ];
 
+/**
+ * A self-signed certificate for localhost (127.0.0.1, ::1): EC P-256, ECDSA with SHA-256, a server's (not a CA's),
+ * valid 825 days (Apple's limit for a TLS server's), in PEM: { key (PKCS #8), cert }. crypto: node's.
+ */
+export function selfSignedLocalhost(crypto, days = 825) {
+  const te = new TextEncoder();
+  const cat = (a) => { const out = new Uint8Array(a.reduce((n, x) => n + x.length, 0)); let o = 0; for (const x of a) { out.set(x, o); o += x.length; } return out; };
+  const len = (n) => (n < 128 ? [n] : n < 256 ? [0x81, n] : [0x82, n >> 8, n & 255]);
+  const tlv = (tag, ...parts) => { const body = cat(parts); return cat([Uint8Array.from([tag, ...len(body.length)]), body]); };
+  const seq = (...p) => tlv(0x30, ...p);
+  const oid = (s) => {
+    const a = s.split(".").map(Number), out = [40 * a[0] + a[1]];
+    for (const v of a.slice(2)) { const b = []; let x = v; do { b.unshift(x & 127); x = Math.floor(x / 128); } while (x); for (let i = 0; i < b.length - 1; i++) b[i] |= 128; out.push(...b); }
+    return tlv(0x06, Uint8Array.from(out));
+  };
+  // UTCTime until 2049, GeneralizedTime after (RFC 5280 4.1.2.5).
+  const time = (d) => { const t = d.toISOString().replace(/[-:T]/g, "").slice(0, 14) + "Z"; return d.getUTCFullYear() < 2050 ? tlv(0x17, te.encode(t.slice(2))) : tlv(0x18, te.encode(t)); };
+  const ext = (id, value, critical) => seq(oid(id), ...(critical ? [tlv(0x01, Uint8Array.of(0xff))] : []), tlv(0x04, value));
+  const name = seq(tlv(0x31, seq(oid("2.5.4.3"), tlv(0x0c, te.encode("localhost")))));
+  const from = new Date(), until = new Date(from.getTime() + days * 864e5);
+  const serial = crypto.randomBytes(16);
+  serial[0] &= 0x7f;
+  const { publicKey, privateKey } = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const ecdsaSha256 = seq(oid("1.2.840.10045.4.3.2"));
+  // subjectAltName (DNS localhost, IP 127.0.0.1 and ::1), basicConstraints (not a CA), keyUsage (digitalSignature),
+  // extKeyUsage (serverAuth).
+  const san = seq(tlv(0x82, te.encode("localhost")), tlv(0x87, Uint8Array.of(127, 0, 0, 1)), tlv(0x87, Uint8Array.of(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1)));
+  const extensions = seq(ext("2.5.29.17", san), ext("2.5.29.19", seq(), true), ext("2.5.29.15", tlv(0x03, Uint8Array.of(7, 0x80)), true), ext("2.5.29.37", seq(oid("1.3.6.1.5.5.7.3.1"))));
+  const tbs = seq(tlv(0xa0, tlv(0x02, Uint8Array.of(2))), tlv(0x02, serial), ecdsaSha256, name, seq(time(from), time(until)), name, new Uint8Array(publicKey.export({ type: "spki", format: "der" })), tlv(0xa3, extensions));
+  const signature = new Uint8Array(crypto.sign("sha256", tbs, privateKey));
+  const der = seq(tbs, ecdsaSha256, tlv(0x03, Uint8Array.of(0), signature));
+  let bin = "";
+  for (let i = 0; i < der.length; i += 0x8000) bin += String.fromCharCode(...der.subarray(i, i + 0x8000));
+  const b64 = btoa(bin);
+  let lines = "";
+  for (let i = 0; i < b64.length; i += 64) lines += b64.slice(i, i + 64) + "\n";
+  return { key: privateKey.export({ type: "pkcs8", format: "pem" }), cert: "-----BEGIN CERTIFICATE-----\n" + lines + "-----END CERTIFICATE-----\n" };
+}
+
 /** argv ([node, script, ...args]) after the adjustments of PACKAGE_COMPAT; env is changed in place. */
-export function packageCompat(argv, { cwd, env, vfs, warn }) {
+export function packageCompat(argv, { cwd, env, vfs, builtin, warn }) {
   if (argv.length < 2 || env.WEBPOD_COMPAT === "0") return argv;
   const out = [];
   for (const c of (argv[1].startsWith("/") ? argv[1] : cwd.replace(/\/$/, "") + "/" + argv[1]).split("/")) { if (c === "..") out.pop(); else if (c && c !== ".") out.push(c); }
@@ -47,5 +103,5 @@ export function packageCompat(argv, { cwd, env, vfs, warn }) {
   if (!hit) return argv;
   const text = (p) => { const fd = vfs.open(p, 0, 0); try { return new TextDecoder().decode(vfs.readAll(fd)); } finally { vfs.close(fd); } };
   const isFile = (p) => { try { return !vfs.stat(p, true).isDir; } catch { return false; } };
-  return [argv[0], argv[1], ...hit.apply({ script, args: argv.slice(2), env, cwd, vfs: { text, isFile }, warn })];
+  return [argv[0], argv[1], ...hit.apply({ script, args: argv.slice(2), cwd, env, vfs: { text, isFile }, builtin, warn })];
 }
