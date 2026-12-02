@@ -4,6 +4,18 @@ All packages, the engine and the built-in images share one version (`docs/releas
 release's notes on GitHub are its section here (`scripts/release/changelog.mjs`); `git log` has
 every commit.
 
+## Unreleased
+
+### Fixed
+
+- **Host processes: `npm ci` while a guest process watches the project**: for its
+  watchers the guest replays a host process's deletes, each by making the deleted path again for a
+  moment. The removal of their directory (`npm ci` replacing `node_modules`) could then fail with
+  `ENOTEMPTY`, and a failed request whose file a later one of the same batch had closed ended the
+  process's file system session (exit 70, "its file system session failed"). A directory's removal
+  now waits for the replays under it, and a request that fails with `ENOTEMPTY` that way goes again
+  after the replay, as one that met a replayed path with `ENOENT` already did.
+
 ## v0.2.2 (2026-12-02)
 
 A fix release for one bug of host processes: a host process that writes thousands of files at once
