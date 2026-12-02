@@ -65,7 +65,9 @@ mkdir -p "$PKG/licenses"
 cp "$src/LICENSE" "$PKG/licenses/CPython-LICENSE"
 cp "$src/Modules/expat/COPYING" "$PKG/licenses/expat-COPYING"
 sed -n '1,/^\*\//p' "$src/Modules/_decimal/libmpdec/mpdecimal.h" > "$PKG/licenses/mpdecimal-LICENSE"
-cp "$src/Modules/_hacl/LICENSE" "$PKG/licenses/HACL-LICENSE" 2>/dev/null || true
+# HACL*'s (MIT) is the head of its sources; Doc/license.rst has the licenses of what else CPython incorporates.
+sed -n '1,/^ \*\//p' "$src/Modules/_hacl/Hacl_Hash_SHA2.h" > "$PKG/licenses/HACL-LICENSE"
+cp "$src/Doc/license.rst" "$PKG/licenses/CPython-license.rst"
 cp "$WORK/deps-wasm/src/zlib/LICENSE" "$PKG/licenses/zlib-LICENSE"
 cp "$WORK/deps-wasm/src/bzip2/LICENSE" "$PKG/licenses/bzip2-LICENSE"
 cp "$WORK/deps-wasm/src/xz/COPYING" "$PKG/licenses/xz-COPYING"

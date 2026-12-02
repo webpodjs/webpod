@@ -6,6 +6,7 @@
   "summary": "the Python language's reference interpreter, with its standard library",
   "license": "PSF-2.0 AND Zlib AND bzip2-1.0.6 AND 0BSD AND blessing AND MIT AND BSD-2-Clause",
   "homepage": "https://www.python.org",
+  "wasmtime": true,
   "source": {
     "git": "https://github.com/python/cpython",
     "tag": "v3.15.2",
@@ -41,10 +42,10 @@
       "sha256": "926ef8d3eab93fbf6e06011901273eec076b25594a4e1cdadd50c987f4f6d64e"
     },
     {
-      "name": "mpdecimal, expat, HACL*",
+      "name": "mpdecimal, expat, HACL*, mimalloc",
       "version": "CPython's copies",
-      "license": "BSD-2-Clause, MIT, MIT OR Apache-2.0",
-      "source": "CPython's Modules/"
+      "license": "BSD-2-Clause, MIT, MIT, MIT",
+      "source": "CPython's Modules/_decimal/libmpdec, Modules/expat, Modules/_hacl, Objects/mimalloc (their licenses: licenses/CPython-license.rst)"
     }
   ],
   "notes": [
