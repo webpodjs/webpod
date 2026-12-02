@@ -13,6 +13,7 @@ BUILD_ARGS='["node_modules/@tailwindcss/cli/dist/index.mjs","-i","src/in.css","-
 BUILD_ARGS='["run.cjs"]' node test/run.mjs --npm $F/jest30 --build # jest 30 (unrs-resolver; its test environment needs vm contexts)
 BUILD_ARGS='["node_modules/@rsbuild/core/bin/rsbuild.js","build"]' \
   node test/run.mjs --npm $F/rsbuild --build # rsbuild 2 (@rspack/binding)
+BUILD_ARGS='["run.cjs"]' node test/run.mjs --npm $F/rspack --build # rspack 1 (target "browserslist", a context module of 300 files) and @swc/html
 BUILD_ARGS='["run.cjs"]' node test/run.mjs --npm $F/napi-misc --build # oxc-parser, oxc-resolver, oxc-transform, unrs-resolver, astro's compiler
 BUILD_ARGS='["run.cjs"]' node test/run.mjs --npm $F/swc --build # @swc/core's API on @swc/wasm
 node test/run.mjs --npm $F/vite-react-swc --build # vite 7 + @vitejs/plugin-react-swc: build
