@@ -835,6 +835,40 @@ test("unix sockets: listeners by key, a MessagePort between the two processes, E
   await pod.dispose();
 });
 
+test("UDP between host processes: ports, EADDRINUSE, a datagram to the socket bound there, none after its process", async () => {
+  const { pod } = await boot();
+  const lines = (p) => {
+    const reader = p.stdout.pipeThrough(new TextDecoderStream()).getReader();
+    let buf = "";
+    return async () => {
+      for (;;) {
+        const i = buf.indexOf("\n");
+        if (i >= 0) { const l = buf.slice(0, i); buf = buf.slice(i + 1); return l; }
+        const { value, done } = await reader.read();
+        if (done) return buf;
+        buf += value;
+      }
+    };
+  };
+  const server = pod.spawn("node", js(["udp-bind", 4, "127.0.0.1", 0], ["udp-recv"], ["hang"]), { stdin: "" });
+  const next = lines(server);
+  const bound = JSON.parse(await next());
+  assert.ok(bound.port >= 32768 && bound.port <= 60999, JSON.stringify(bound));
+  // The same port again: EADDRINUSE; an address host processes do not have: EADDRNOTAVAIL.
+  assert.equal((await pod.exec("node", js(["udp-bind", 4, "0.0.0.0", bound.port]))).stdout, '{"error":-98}\n');
+  assert.equal((await pod.exec("node", js(["udp-bind", 4, "192.0.2.1", 0]))).stdout, '{"error":-99}\n');
+  // Another process's socket sends to it: the datagram, from its port on the loopback.
+  const r = await pod.exec("node", js(["udp-bind", 4, "0.0.0.0", 0], ["udp-send", bound.sid + 1, "127.0.0.1", bound.port, "hi"]));
+  const client = JSON.parse(r.stdout);
+  assert.deepEqual(JSON.parse(await next()), { sid: bound.sid, data: "hi", from: { address: "127.0.0.1", family: 4, port: client.port } });
+  // Its process killed: its port is free again.
+  server.kill("SIGKILL");
+  await server.exit;
+  const again = JSON.parse((await pod.exec("node", js(["udp-bind", 4, "127.0.0.1", bound.port]))).stdout);
+  assert.equal(again.port, bound.port);
+  await pod.dispose();
+});
+
 test("npm's tree: tree.bin next to the Worker by default, if there is one; a given one", async (t) => {
   const real = globalThis.fetch;
   const asked = [];

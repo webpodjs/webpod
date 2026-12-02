@@ -8,6 +8,12 @@ every commit.
 
 ### Added
 
+- **Host processes: `dgram` and `module.syncBuiltinESMExports()`**: UDP sockets between host processes
+  on the pod's loopback (bind, ephemeral ports, `EADDRINUSE`, `reuseAddr`, send, connect, IPv6 and dual-stack), where
+  `dgram.createSocket` sent the process to the guest; a datagram elsewhere fails with `ENETUNREACH` and says why
+  (a browser has no UDP). `syncBuiltinESMExports()` reaches `import { readFileSync } from 'fs'` after a patch of
+  `require('fs')` (mocks), as node's.
+
 - **A pod goes on after its guest agent restarts**: when the agent in the guest is
   killed or runs out of memory (pod-init starts it again a second later), or its stream breaks, the
   pod connects to its new session: the commands that were running end with `AGENT_RESTARTED`, as

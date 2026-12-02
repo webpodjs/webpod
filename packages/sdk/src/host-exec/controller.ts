@@ -4,7 +4,7 @@ import type { BackendProcess, BackendSpawnRequest, ExitStatus, PodBackend, Signa
 import { SIGNAL_NUMBERS } from "../types.js";
 import { PipeWriter, createPipe } from "./pipe.js";
 import { hostPreflight } from "./preflight.js";
-import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, type HostIdentity, type HostSession, type KillResult, type ListenResult, PROTOCOL, type ProcessReport, SYNC_HEADER, type SyncResult, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
+import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, type HostIdentity, type HostSession, type KillResult, type ListenResult, PROTOCOL, type ProcessReport, SYNC_HEADER, type SyncResult, type UdpBindResult, type UdpToWorker, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
 import { type RouteContext, routeTopLevel } from "./route.js";
 import { ShimBridge, treeRoots } from "./shim.js";
 
@@ -268,6 +268,8 @@ export class HostExecController implements HostExecSide {
   /** Unix sockets of host processes: listeners by key, connections by id with the two processes' Workers. */
   readonly #unixListeners = new Map<string, { rec: HostWorker; req: number }>();
   readonly #unixConns = new Map<number, [HostWorker, HostWorker]>();
+  /** UDP between host processes: the pod's host UDP ports. */
+  readonly #udp = new UdpPorts<HostWorker>();
   #unixIds = 0;
   #tree: Promise<SharedArrayBuffer | ArrayBuffer | undefined> | undefined;
   /** The guest's node shim (agents with host-exec), when host mode is on. */
@@ -582,6 +584,7 @@ export class HostExecController implements HostExecSide {
     for (const l of w.listens?.values() ?? []) if (l.guest !== null) this.#backend.hostListen?.unlisten(l.guest);
     w.listens?.clear();
     this.#unixGone(w);
+    this.#udp.gone(w);
     for (const t of w.threads?.values() ?? []) this.#retire(t);
     w.threads?.clear();
     w.onRetire?.();
@@ -798,6 +801,15 @@ export class HostExecController implements HostExecSide {
       case "unix-close":
         this.#unixConns.delete(m.cid);
         return;
+      case "udp-bind":
+        return void writeCtl(rec.ctl, this.#udp.bind(rec, m));
+      case "udp-close":
+        return this.#udp.close(m.sid);
+      case "udp-send": {
+        const r = this.#udp.route(m);
+        if (r && !r[0].dead) r[0].w.postMessage(r[1], [r[1].data.buffer]);
+        return;
+      }
       case "thread":
         return void this.#thread(rec, m).catch((e) => this.#log("warn", `host-exec: thread ${m.tid} of ${rec.pid}: ${(e as Error).message}`));
       case "thread-end": {
@@ -1333,7 +1345,7 @@ function base64(u: Uint8Array): string {
 }
 
 /** A listen's, unix-listen's or crypto's answer, for the Worker blocked on ctl; false when it does not fit. */
-function writeCtl(ctl: SharedArrayBuffer, res: ListenResult | UnixListenResult | CryptoResult | KillResult | WhichResult): boolean {
+function writeCtl(ctl: SharedArrayBuffer, res: ListenResult | UnixListenResult | CryptoResult | KillResult | WhichResult | UdpBindResult): boolean {
   const json = te.encode(JSON.stringify(res));
   if (SYNC_HEADER + 4 + json.length > ctl.byteLength) return false;
   new DataView(ctl).setUint32(SYNC_HEADER, json.length, true);
@@ -1574,3 +1586,67 @@ class HostProcess implements BackendProcess {
     // No tty on the host (pty requests run in the guest).
   }
 }
+
+/**
+ * The pod's host UDP ports (host-exec's src/udp-socket.js udpPorts, the same rules): a socket bound to the wildcard or
+ * the loopback of its family (else EADDRNOTAVAIL), port 0 an ephemeral one (Linux's 32768 to 60999), a port taken
+ * EADDRINUSE unless both have SO_REUSEADDR; a datagram goes to the socket bound to its address before one bound to the
+ * wildcard, the last bound of several, a dual-stack socket's IPv4 senders IPv4-mapped.
+ */
+class UdpPorts<O> {
+  readonly #sockets = new Map<number, { sid: number; owner: O; family: 4 | 6; address: string; port: number; reuse: boolean; v6only: boolean }>();
+  #next = 0;
+
+  bind(owner: O, m: { family: 4 | 6; address: string; port: number; reuse: boolean; v6only: boolean }): UdpBindResult {
+    const { family, address, reuse, v6only } = m;
+    const bindable = family === 4 ? address === "0.0.0.0" || /^127\.\d+\.\d+\.\d+$/.test(address) : address === "::" || address === "::1";
+    if (!bindable) return { error: -99 };
+    let port = m.port;
+    if (port === 0) {
+      for (let i = 0; i < 1000 && (port === 0 || this.#taken(family, address, port, v6only, false)); i++) port = 32768 + Math.floor(Math.random() * 28232);
+      if (this.#taken(family, address, port, v6only, false)) return { error: -98 };
+    } else if (this.#taken(family, address, port, v6only, reuse)) return { error: -98 };
+    const sid = ++this.#next;
+    this.#sockets.set(sid, { sid, owner, family, address, port, reuse: !!reuse, v6only: !!v6only });
+    return { sid, port };
+  }
+
+  close(sid: number): void {
+    this.#sockets.delete(sid);
+  }
+
+  gone(owner: O): void {
+    for (const [sid, s] of this.#sockets) if (s.owner === owner) this.#sockets.delete(sid);
+  }
+
+  route(m: { sid: number; address: string; port: number; data: Uint8Array }): [O, UdpToWorker] | null {
+    const from = this.#sockets.get(m.sid);
+    if (!from) return null;
+    const all = [...this.#sockets.values()].filter((s) => s.port === m.port && this.#takes(s, m.address));
+    const to = all.filter((s) => !wildcard(s.address)).at(-1) ?? all.at(-1);
+    if (!to) return null;
+    let src = wildcard(from.address) ? (isV4(m.address) ? "127.0.0.1" : v4Part(m.address) ? "::ffff:127.0.0.1" : "::1") : from.address;
+    if (to.family === 6 && isV4(src)) src = `::ffff:${src}`;
+    return [to.owner, { type: "udp-message", sid: to.sid, data: m.data, from: { address: src, family: to.family, port: from.port } }];
+  }
+
+  #taken(family: 4 | 6, address: string, port: number, v6only: boolean, reuse: boolean): boolean {
+    for (const s of this.#sockets.values()) {
+      if (s.port !== port || (reuse && s.reuse)) continue;
+      if (s.family === family ? s.address === address || wildcard(s.address) || wildcard(address) : s.family === 6 ? s.address === "::" && !s.v6only : address === "::" && !v6only) return true;
+    }
+    return false;
+  }
+
+  #takes(s: { family: 4 | 6; address: string; v6only: boolean }, dest: string): boolean {
+    const d4 = v4Part(dest);
+    if (s.family === 4) return d4 !== null && (s.address === d4 || s.address === "0.0.0.0");
+    if (d4 !== null && isV4(dest)) return s.address === "::" && !s.v6only;
+    return s.address === dest || s.address === "::";
+  }
+}
+
+const isV4 = (a: string) => !a.includes(":");
+const wildcard = (a: string) => a === "0.0.0.0" || a === "::";
+/** An address's IPv4 part (127.0.0.1 of ::ffff:127.0.0.1), or null for IPv6. */
+const v4Part = (a: string): string | null => (isV4(a) ? a : (/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(a)?.[1] ?? null));

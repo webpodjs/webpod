@@ -233,6 +233,14 @@ export type WorkerToPage =
   | { type: "unix-unlisten"; req: number }
   | { type: "unix-connect"; id: number; key: string }
   | { type: "unix-close"; cid: number }
+  /**
+   * UDP between host processes (host-exec's src/udp-socket.js): a socket bound where host processes reach it (the
+   * wildcard or the loopback; port 0: an ephemeral one), blocking on ctl for a UdpBindResult; its close; a datagram to
+   * the socket bound at address:port (the pod's loopback), handed over as a UdpToWorker.
+   */
+  | { type: "udp-bind"; family: 4 | 6; address: string; port: number; reuse: boolean; v6only: boolean }
+  | { type: "udp-close"; sid: number }
+  | { type: "udp-send"; sid: number; family: 4 | 6; address: string; port: number; data: Uint8Array }
   /** worker_threads: start a thread; it ended (its exit, terminate()). */
   | ({ type: "thread" } & ThreadSpec)
   | { type: "thread-end"; tid: number }
@@ -265,6 +273,12 @@ export interface WebCryptoCall {
 
 /** A crypto message's answer in ctl: each call's result (ArrayBuffers as { b64 }, JWKs, booleans; CryptoKeys null), or the first error. */
 export type CryptoResult = { results: unknown[] } | { error: { name: string; message: string } };
+
+/** A udp-bind's answer in ctl: the socket and its port, or an errno (EADDRINUSE, EADDRNOTAVAIL). */
+export type UdpBindResult = { sid: number; port: number } | { error: number };
+
+/** To a host process: a datagram for its socket sid, from a host process's socket. */
+export type UdpToWorker = { type: "udp-message"; sid: number; data: Uint8Array; from: { address: string; family: 4 | 6; port: number } };
 
 /** A unix-listen's answer in ctl. */
 export type UnixListenResult = { req: number } | { error: number };

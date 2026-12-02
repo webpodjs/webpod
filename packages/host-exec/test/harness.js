@@ -3,6 +3,7 @@
 // server; node children are host processes too, guest children fail as "not found" (exit 127).
 import { initRing } from "../dist/abi/index.js";
 import { PipeWriter } from "../dist/pipe.js";
+import { udpPorts } from "../dist/udp-socket.js";
 
 // 2 MiB rings: a write of msize (512 KiB) bytes fits (as the SDK's host sessions).
 const CAP = 2 << 20, REQ = 0, REP = 256 + CAP, GEN = 2 * (256 + CAP), CTL = 4 << 20;
@@ -134,6 +135,10 @@ let chain = Promise.resolve(), nextClient = 0;
       else if (m.type === "asset") asset(m.name).then((b) => answerCtl(ctl, { size: b.length }, b) || answerCtl(ctl, { error: "larger than ctl" }), (e) => answerCtl(ctl, { error: String(e?.message ?? e) }));
       else if (m.type === "unlisten") { const p = listens.get(m.req); listens.delete(m.req); if (p !== undefined) netw?.postMessage({ type: "host-unlisten", id: netId, port: p }); }
       else if (typeof m.type === "string" && m.type.startsWith("unix-")) unix(w, m, ctl);
+      // UDP between host processes (src/udp-socket.js), as the SDK's controller has it.
+      else if (m.type === "udp-bind") answerCtl(ctl, udp.bind(w, m));
+      else if (m.type === "udp-close") udp.close(m.sid);
+      else if (m.type === "udp-send") { const r = udp.route(m); if (r) r[0].postMessage(r[1], [r[1].data.buffer]); }
       else if (m.type === "thread") {
         if (liveThreads >= maxThreads) m.port.postMessage({ type: "exit", code: 1, error: "ERR_WORKER_INIT_FAILED", reason: "host mode runs at most " + maxThreads + " worker threads at once (hostExec.maxThreads)" });
         else { liveThreads++; threadsMax = Math.max(threadsMax, liveThreads); threads.set(m.tid, startNode({ argv: [EXEC, ...(m.execArgv ?? [])], env: m.env ?? {}, cwd: m.cwd, pid: spec.pid, ppid: spec.ppid, thread: m }, m.port, null)); }
@@ -161,7 +166,7 @@ let chain = Promise.resolve(), nextClient = 0;
     const detach = () => { if (!detached) { detached = true; fsw.postMessage({ type: "detach", client }); if (tmp) tmpServer.postMessage({ type: "detach", client: tmp.client }); } };
     w.addEventListener("message", ({ data: m }) => { if (m.type === "exit" || m.type === "fallback") detach(); });
     const terminate = w.terminate.bind(w);
-    w.terminate = () => { detach(); closeNet(); terminate(); };
+    w.terminate = () => { detach(); closeNet(); udp.gone(w); terminate(); };
     const mount = { prefix: "/workspace", ...s };
     const mounts = [mount, ...(tmp ? [{ prefix: "/tmp", session: tmp.session, events: tmp.events }] : [])];
     const thread = spec.thread ? { thread: { tid: spec.thread.tid, name: spec.thread.name } } : {};
@@ -206,8 +211,10 @@ let chain = Promise.resolve(), nextClient = 0;
     } else if (m.type === "unix-close") unixConns.delete(m.cid);
   };
   // A process's Worker ends: its listens with it, the other ends of its connections are told.
+  const udp = udpPorts();
   const stop = (w) => {
     if (!w) return;
+    udp.gone(w);
     for (const [k, l] of unixListeners) if (l.w === w) unixListeners.delete(k);
     for (const [cid, ends] of unixConns) {
       if (!ends.includes(w)) continue;
