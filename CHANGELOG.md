@@ -237,7 +237,18 @@ every commit.
   of a native build with the same sharp, but for the build time a page prints (and, in Firefox, the order
   of a page's `<meta>` tags: `docs/host-exec.md`, "Known gaps"); develop serves the page at 62 s in
   Chromium, 88 s in WebKit and 103 s in Firefox (23 to 28 s natively), and an edit of it is in the page's
-  chunk 2 to 3 s later. Another lmdb (parcel 2.12's 2.8) falls back.
+  chunk 2 to 3 s later. Another lmdb (2.6, 2.7, 2.9) falls back.
+
+- **Host processes: lmdb 2.8 and 3.x, Angular's persistent build cache**: lmdb 2.8.x
+  (@parcel/cache 2.12's) and 3.0 to 3.5 (@angular/build's, Angular 17 and later) load as the binding 2.5
+  has, on its store and locks, with what their JS asks besides: asynchronous gets, ranges' `exclusiveStart`
+  and `inclusiveEnd`, `ifVersion`'s `ifLessThan`, asynchronous transaction callbacks, and 3.x's
+  `getWriteTxnId`, `directWrite`, locks and user shared buffers (a thread's own: `docs/host-exec.md`, "Known
+  gaps"). Angular 21's `ng build` had no cache in host mode (lmdb did not load); now a second build of a new
+  project finds its 253 entries and takes 12 s instead of 16 in Chromium, 15 instead of 22 in WebKit, 15
+  instead of 22 in Firefox (2.6 s instead of 4.2 natively). Angular 22 used node:sqlite instead, and now
+  lmdb's file as natively: a second build takes 9 s instead of 10 in Chromium, 13 instead of 16 in WebKit,
+  13 in Firefox either way.
 
 ### Changed
 

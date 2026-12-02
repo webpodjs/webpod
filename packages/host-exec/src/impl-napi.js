@@ -18,7 +18,7 @@ import { SHARP_WASM_VERSION, SHARP_WASM_RUNTIME, sharp032Binding } from "./impl-
 
 // lmdb's addon (substitutes.js NAPI), and a copy of one by its name (impl-lmdb.js): the versions its binding is.
 const LMDB_COPY = /\/node\.(?:napi|abi\d+)(?:\.(?:glibc|musl))?\.node$/;
-const LMDB_VERSIONS = /^2\.5\.[0-5]$/;
+const LMDB_VERSIONS = /^(?:2\.5\.[0-5]|2\.8\.\d+|3\.[0-5]\.\d+)$/;
 
 const base = impls.process_methods;
 impls.process_methods = (ctx, b, ref) => {
@@ -198,12 +198,11 @@ impls.process_methods = (ctx, b, ref) => {
       module.exports = parcelSourceMapBinding(ctx, loadWasmBindgen(ctx, Module(), js, readText, "parcel_sourcemap_wasm_bg.wasm"));
       return;
     }
-    // lmdb: the binding of 2.5.x (the versions whose JS gives it the same instructions); another one goes to the guest
-    // (parcel 2.12's lmdb 2.8 has another write instruction format).
+    // lmdb: the binding of 2.5.x, 2.8.x and 3.0 to 3.5 (the versions whose JS it knows); another one goes to the guest.
     if (sub.loader === "lmdb") {
       if (!LMDB_VERSIONS.test(sub.version ?? "")) {
         ctx.host.forceFallback?.("lmdb " + sub.version + "'s native addon");
-        throw fail(filename, "lmdb " + (sub.version ?? "of an unknown version") + ": host mode has the binding of lmdb 2.5.0-2.5.5");
+        throw fail(filename, "lmdb " + (sub.version ?? "of an unknown version") + ": host mode has the binding of lmdb 2.5.0-2.5.5, 2.8.x and 3.0-3.5");
       }
       module.exports = lmdbBinding(ctx, sub.version);
       return;

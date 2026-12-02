@@ -1,1 +1,1 @@
-{ "name": "fx-lmdb", "private": true, "dependencies": { "lmdb": "2.5.3" } }
+{ "name": "fx-lmdb", "private": true, "dependencies": { "lmdb": "2.5.3", "lmdb28": "npm:lmdb@2.8.5", "lmdb3": "npm:lmdb@3.5.9" } }

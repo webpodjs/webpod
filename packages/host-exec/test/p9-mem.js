@@ -1,7 +1,8 @@
 // The 9P2000.L server of the browser tests: an in-memory tree, one session per attach, on the same rings and the
 // same generation word as the FS Worker's host sessions. It answers what
 // src/p9-vfs.js sends; permissions are not checked (the tests run as root).
-//   -> { type: "seed", files: { "/abs/path": "text" | Uint8Array }, dirs?: ["/abs/dir"] }   <- { type: "seeded" }
+//   -> { type: "seed", files: { "/abs/path": "text" | Uint8Array }, dirs?: ["/abs/dir"], modes?: { "/abs/path": 0o755 } }
+//                                                                                              <- { type: "seeded" }
 //   -> { type: "attach", memory, req, rep, gen?, client?, events?, eventSeq?, quiet? }          <- { type: "attached" }
 //   -> { type: "detach", client }: the session ends (its process did), as the FS Worker's detach: its generation word and
 //      event port are no longer served                                                        <- { type: "detached" }
@@ -39,10 +40,10 @@ function lookup(path, create = false) {
   }
   return n;
 }
-function seed(files = {}, dirs = []) {
+function seed(files = {}, dirs = [], modes = {}) {
   for (const d of dirs) lookup(d, true);
   for (const [p, text] of Object.entries(files)) {
-    const i = p.lastIndexOf("/"), dir = lookup(p.slice(0, i), true), f = inode(S_IFREG | 0o644);
+    const i = p.lastIndexOf("/"), dir = lookup(p.slice(0, i), true), f = inode(S_IFREG | (modes[p] ?? 0o644));
     f.data = typeof text === "string" ? te.encode(text) : new Uint8Array(text); f.size = f.data.length;
     dir.children.set(p.slice(i + 1), f);
   }
@@ -280,7 +281,7 @@ async function pump(m) {
 }
 
 self.onmessage = ({ data: m }) => {
-  if (m.type === "seed") { seed(m.files, m.dirs); self.postMessage({ type: "seeded" }); }
+  if (m.type === "seed") { seed(m.files, m.dirs, m.modes); self.postMessage({ type: "seeded" }); }
   else if (m.type === "attach") { pump(m).catch((e) => self.postMessage({ type: "error", message: String(e?.stack ?? e) })); self.postMessage({ type: "attached" }); }
   else if (m.type === "detach") { live.get(m.client)?.(); live.delete(m.client); self.postMessage({ type: "detached" }); }
   else if (m.type === "sessions") self.postMessage({ type: "sessions", n: live.size });

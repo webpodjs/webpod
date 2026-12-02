@@ -1,5 +1,6 @@
 // lmdb 2.5.3's API as gatsby uses it (and more), a line per result (natively the real addon): node api.cjs <dir>.
-const { open } = require("lmdb");
+// LMDB: the package (lmdb28, lmdb3: package.json's aliases of 2.8.5 and 3.5.9), lmdb (2.5.3) without it.
+const { open } = require(process.env.LMDB || "lmdb");
 const fs = require("fs");
 const dir = process.argv[2];
 fs.rmSync(dir, { recursive: true, force: true });
