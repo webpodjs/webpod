@@ -1,0 +1,71 @@
+name: oxc wasip1
+# oxlint's and oxfmt's napi bindings for wasm32-wasip1-threads, @webpodjs/oxlint-binding-wasm32-wasi and
+# @webpodjs/oxfmt-binding-wasm32-wasi (scripts/oxc-wasip1/build.sh): each oxlint_v* tag of oxc-project/oxc from 1.96.0
+# on that npm has no such version of ours yet, or the tag asked for, into npm tarballs kept as a workflow artifact.
+# Publishing is by hand: npm publish of the tarballs (no token here).
+on:
+  schedule:
+    - cron: "47 3 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Upstream tag to build (oxlint_vX.Y.Z of oxc-project/oxc); empty: the tags npm has not got"
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  tags:
+    runs-on: ubuntu-latest
+    outputs:
+      tags: ${{ steps.t.outputs.tags }}
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - id: t
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -eu
+          # Releases only (oxlint_v<major>.<minor>.<patch>), and nothing else gets into a command line below.
+          release='^oxlint_v[0-9]+\.[0-9]+\.[0-9]+$'
+          if [ -n "$TAG" ]; then
+            printf '%s\n' "$TAG" | grep -Eq "$release" || { echo "not an oxlint release tag: $TAG" >&2; exit 1; }
+            tags="$TAG"
+          else
+            tags=""
+            for t in $(git ls-remote --tags --refs https://github.com/oxc-project/oxc 'oxlint_v*' | sed 's|.*refs/tags/||' | grep -E "$release"); do
+              v=${t#oxlint_v}
+              # From 1.96.0 on (the first built with this recipe).
+              [ "$(printf '%s\n1.96.0\n' "$v" | sort -V | head -1)" = "1.96.0" ] || continue
+              [ -n "$(npm view "@webpodjs/oxlint-binding-wasm32-wasi@$v" version 2>/dev/null)" ] && continue
+              tags="$tags $t"
+            done
+          fi
+          echo "tags=$(node -e 'console.log(JSON.stringify(process.argv.slice(1)))' $tags)" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: tags
+    if: needs.tags.outputs.tags != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        tag: ${{ fromJSON(needs.tags.outputs.tags) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # rustup is on the runner; the checkout's rust-toolchain.toml picks the toolchain (build.sh adds the target).
+      - env:
+          TAG: ${{ matrix.tag }}
+        run: scripts/oxc-wasip1/build.sh "$TAG" out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: oxc-wasip1-${{ matrix.tag }}
+          path: out/
+          if-no-files-found: error
