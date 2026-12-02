@@ -83,11 +83,13 @@ request or handle calls back in the frame it was made in, and since an async fun
 evaluated again, and so do `catch` and `finally` after an await that threw and `for await` after each of its own
 awaits, as in node and without a microtask more (an async generator resumes in the frame of the `next()` that resumes
 it, as in node). CommonJS, ES modules, scripts, vm code, the Function constructor and `eval("...")` string literals
-(webpack's eval devtools) are rewritten as they load, node's own lib at build time. Rewritten
-sources of 8 KB and more are cached by path, size and a hash of the text under `$WEBPOD_ACF_CACHE` (default
-`/workspace/.webpod/cache/acf`). `WEBPOD_ACF=0` turns it all off. `WEBPOD_HOST_STATS` reports the rewrite (`acf`: sources
-parsed, from the cache, bytes, ms). `test/bench` (`run.mjs --project test/bench test/, after `node
-test/) measures it: a big module loaded cold and from the cache, await and then() throughput, vm lookups.
+(webpack's eval devtools) are rewritten as they load, node's own lib at build time. Rewritten sources of 8 KB and more
+are cached by path, size and a hash of the text under `$WEBPOD_ACF_CACHE/v5` (default `/workspace/.webpod/cache/acf`; a
+process's first write there removes the other versions' directories). `WEBPOD_ACF=0` turns it all off; a process whose
+main script (its real path) is npm's, npx's, yarn's, pnpm's, corepack's or tsc / tsserver (`ACF_SKIP`, `src/acf-frame.js`)
+runs without it, unless `WEBPOD_ACF=1`. `WEBPOD_HOST_STATS` reports the rewrite (`acf`: sources parsed, from the cache,
+bytes, ms). `test/bench` (`run.mjs --project test/bench test/, after `node test/)
+measures it: a big module loaded cold and from the cache, await and then() throughput, vm lookups.
 
 ## Build
 

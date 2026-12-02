@@ -11,8 +11,9 @@
 //     onread, ...) in the frame it was made in, as an AsyncWrap's MakeCallback; a callback from the host starts in
 //     the root frame (Loop.callback).
 // WEBPOD_ACF=0 turns all of it off (node's own AsyncLocalStorage on async_hooks, which does not follow awaits here).
-// Rewritten sources are cached (path, size, a hash of the text, the rewriter's version) under $WEBPOD_ACF_CACHE,
-// default /workspace/.webpod/cache/acf: a process that loads the same files skips the parse.
+// Rewritten sources are cached (path, size, a hash of the text) under $WEBPOD_ACF_CACHE/v<ACF_VERSION>, default
+// /workspace/.webpod/cache/acf/v5: a process that loads the same files skips the parse. A process's first write there
+// removes the other versions' directories (and the files of before they had them).
 import { impls } from "./impls.js";
 import { ACF_HINT, ACF_VERSION, acfEdits, applyEdits } from "./acf-rewrite.js";
 import "./acf-frame.js";
@@ -49,33 +50,51 @@ impls.webpod_acf = (ctx) => {
   });
   const callback = (o, k) => bound.get(o)?.[k] ?? o[k];
 
-  // The rewrite, cached. The cache: one file per source, named by its key.
-  let acorn, cacheDir, cacheOk;
+  // The rewrite, cached. The cache: a directory per version of the rewrite, in it one file per source, named by its key.
+  let acorn, cacheRoot, cacheDir, cacheOk;
   const parse = (code, module) => (acorn ??= ctx.requireBuiltin("internal/deps/acorn/acorn/dist/acorn")).parse(code, { ecmaVersion: "latest", sourceType: module ? "module" : "script", allowHashBang: true, allowReturnOutsideFunction: !module, allowAwaitOutsideFunction: module });
   const hash = (s) => { let h1 = 0x811c9dc5, h2 = 0x01000193; for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); h1 = Math.imul(h1 ^ c, 16777619); h2 = Math.imul(h2 ^ c, 2246822519); } return (h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0"); };
   const CACHE_MIN = 8192;
   const vfs = () => ctx.host.vfs;
   const cacheRead = (key) => {
     if (cacheOk === false) return undefined;
-    cacheDir ??= ctx.host.env?.WEBPOD_ACF_CACHE || "/workspace/.webpod/cache/acf";
+    cacheRoot ??= (ctx.host.env?.WEBPOD_ACF_CACHE || "/workspace/.webpod/cache/acf").replace(/\/+$/, "");
+    cacheDir ??= cacheRoot + "/v" + ACF_VERSION;
     try { const fd = vfs().open(cacheDir + "/" + key, 0, 0); try { return new TextDecoder().decode(vfs().readAll(fd)); } finally { vfs().close(fd); } } catch { return undefined; }
   };
   const cacheWrite = (key, text) => {
     if (cacheOk === false) return;
     try {
-      if (!cacheOk) { let p = ""; for (const c of cacheDir.split("/").filter(Boolean)) { p += "/" + c; try { vfs().mkdir(p, 0o755); } catch {} } cacheOk = true; }
+      if (!cacheOk) { let p = ""; for (const c of cacheDir.split("/").filter(Boolean)) { p += "/" + c; try { vfs().mkdir(p, 0o755); } catch {} } cacheOk = true; prune(); }
       const tmp = cacheDir + "/." + key + "." + (ctx.host.pid ?? 0);
       const fd = vfs().open(tmp, 0o1101, 0o644);
       try { const b = new TextEncoder().encode(text); vfs().write(fd, b, 0, b.length, 0); } finally { vfs().close(fd); }
       vfs().rename(tmp, cacheDir + "/" + key);
     } catch (e) { cacheOk = false; ctx.trace("acf-cache", String(e?.message ?? e)); }
   };
+  // Other versions' directories (v4, ...) and the files of before them (v4s-..., .v4m-....<pid>): only names of ours,
+  // whatever else $WEBPOD_ACF_CACHE holds stays.
+  const OLD = /^(?:v\d+|\.?v\d+[ms]-\d+-[0-9a-f]{16}(?:\.\d+)?)$/;
+  const removeTree = (p) => {
+    let entries;
+    try { entries = vfs().readdir(p); } catch { return; }
+    for (const [n, t] of entries) { if (t === "dir") removeTree(p + "/" + n); else try { vfs().unlink(p + "/" + n); } catch {} }
+    try { vfs().rmdir(p); } catch {}
+  };
+  const prune = () => {
+    let entries;
+    try { entries = vfs().readdir(cacheRoot); } catch { return; }
+    for (const [n, t] of entries) {
+      if (n === "v" + ACF_VERSION || !OLD.test(n)) continue;
+      if (t === "dir") removeTree(cacheRoot + "/" + n); else try { vfs().unlink(cacheRoot + "/" + n); } catch {}
+    }
+  };
   const stats = (ctx.host.acfStats = { parsed: 0, cached: 0, bytes: 0, ms: 0 });
   const now = () => globalThis.performance.now();
   /** src rewritten (unchanged when nothing needs it, or it does not parse). extra(ast): more edits on the same AST. */
   const rewrite = (src, { module = false, filename, extra } = {}) => {
     if (!on() || !ACF_HINT.test(src)) return extra ? withExtra(src, module, extra) : src;
-    const key = filename && src.length >= CACHE_MIN && !extra ? "v" + ACF_VERSION + (module ? "m" : "s") + "-" + src.length + "-" + hash(filename + "\0" + src) : undefined;
+    const key = filename && src.length >= CACHE_MIN && !extra ? (module ? "m" : "s") + "-" + src.length + "-" + hash(filename + "\0" + src) : undefined;
     if (key) { const hit = cacheRead(key); if (hit !== undefined) { stats.cached++; return hit; } }
     const t0 = now();
     let ast;

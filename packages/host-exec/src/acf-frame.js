@@ -6,7 +6,27 @@
 //     (none) and returns n, v(x) is x, t(x) is what an await awaits: a thenable that is not a promise has its then()
 //     called in the frame of the await (V8's PromiseResolveThenableJob carries it), as a thenable again (no tick
 //     more). Always there: node's lib is rewritten at build time.
-// The state is made before the process starts (a pre-warmed Worker); start() says whether it is on (WEBPOD_ACF=0: off).
+// The state is made before the process starts (a pre-warmed Worker); start() says whether it is on (acfOn): not with
+// WEBPOD_ACF=0, nor for a main script of ACF_SKIP unless WEBPOD_ACF=1.
+
+// Main scripts (their real paths) whose processes run without it: package managers and TypeScript's compiler need no
+// store across await, and pay for it most (npm 15-25 % slower, a first tsc 30 %). Each child decides for itself (npm
+// run dev's next has it).
+export const ACF_SKIP = [
+  /\/node_modules\/npm\/bin\/np[mx]-cli\.js$/,
+  /\/node_modules\/yarn\/bin\/yarn\.js$/,
+  /\/\.yarn\/releases\/yarn-[^/]+\.c?js$/,
+  /\/node_modules\/pnpm\/bin\/pnp[mx]\.c?js$/,
+  /\/node_modules\/corepack\/dist\/(?:corepack|npm|npx|pnpm|pnpx|yarn|yarnpkg)\.js$/,
+  /\/node_modules\/typescript\/bin\/(?:tsc|tsserver)$/,
+];
+
+/** Whether a process runs with AsyncLocalStorage across await: env's WEBPOD_ACF, else not for a script of ACF_SKIP. */
+export function acfOn(env, script) {
+  if (env?.WEBPOD_ACF === "1") return true;
+  if (env?.WEBPOD_ACF === "0") return false;
+  return !(script && ACF_SKIP.some((re) => re.test(script)));
+}
 export function installAcfFrame() {
   let frame;
   const state = { enabled: true, current: () => frame, set: (f) => { frame = f; }, bind: null };

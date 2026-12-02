@@ -70,7 +70,7 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
     ctx.host.argv = cli.argv;
     ctx.host.execArgv = cli.execArgv;
     ctx.host.cli = { ...(ctx.host.cli ?? {}), ...cli.options };
-    acfFrame.enabled = ctx.host.env?.WEBPOD_ACF !== "0";
+    acfFrame.enabled = acfOn(ctx.host.env, cli.main ? null : mainScript(ctx, cli.argv[1]));
     routeEsmLoader(ctx);
     ctx.loop.callback(() => {
       if (!thread && !loadEnvFiles(ctx, cli.execArgv)) return;
@@ -189,6 +189,15 @@ const EVAL_OPTIONS = new Set(["--eval", "--print", "-e", "-p"]);
  * node [options] [-e code | -p code | script] [args]. Unknown options before the script are kept in
  * execArgv (the shim's preflight, design §11.1, has already sent unsupported ones to guest node).
  */
+/** The main script's real path (symlinks resolved, as node runs it: npx's node_modules/.bin links), or null. */
+function mainScript(ctx, arg) {
+  if (typeof arg !== "string" || !arg) return null;
+  const out = [];
+  for (const c of (arg.startsWith("/") ? arg : String(ctx.host.cwd ?? "/").replace(/\/$/, "") + "/" + arg).split("/")) { if (c === "..") out.pop(); else if (c && c !== ".") out.push(c); }
+  const path = "/" + out.join("/");
+  try { return ctx.host.vfs.realpath(path); } catch { return path; }
+}
+
 export function parseNodeArgv(argv, info) {
   const [exec, ...rest] = argv;
   const execArgv = [], options = {};
