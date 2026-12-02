@@ -158,10 +158,17 @@ impls.process_methods = (ctx, b, ref) => {
 // controller keeps the Modules it is given and hands them to the processes it starts), keyed by path, size
 // and mtime. Without it, every process compiles the 13-16 MB addons again.
 function wasmModuleOf(ctx, path, read, tag = "") {
-  const compile = () => new WebAssembly.Module(read());
+  // On WebKit with its waits sliced (worker.js host.gcWaits; WEBPOD_WASM_GC=0: as it is).
+  const gc = ctx.host.env.WEBPOD_WASM_GC !== "0" ? ctx.host.gcWaits : null;
+  const compile = () => {
+    const bytes = read(), sliced = gc?.(bytes);
+    // A rewrite this engine does not take (a wasm-gc.js bug): the module as it is, as without the rewrite.
+    if (sliced) try { return new WebAssembly.Module(sliced); } catch (e) { ctx.host.trace?.("wasm-gc", path + ": " + e.message); }
+    return new WebAssembly.Module(bytes);
+  };
   if (!ctx.host.wasmModule) return compile();
   const st = ctx.host.vfs.stat(path, true);
-  return ctx.host.wasmModule(path + ":" + st.size + ":" + st.mtimeMs + tag, compile);
+  return ctx.host.wasmModule(path + ":" + st.size + ":" + st.mtimeMs + tag + (gc ? ":gc" : ""), compile);
 }
 
 // A CommonJS module compiled from patched source (line numbers kept), as Module._load would.

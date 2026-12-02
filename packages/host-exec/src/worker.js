@@ -133,10 +133,14 @@ async function boot(m) {
       if (!r.ok) throw new Error("node-lib.json: HTTP " + r.status);
       return r.json();
     })).then((x) => (mark("lib"), x));
-  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute }, { unixClient }] = await Promise.all(
-    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
+  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute }, { unixClient }, { gcWaits, patchWasmYield }] = await Promise.all(
+    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js", "./wasm-gc.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
   mark("modules");
+  // On WebKit the waits of a napi-rs substitute's wasm go in slices, and its sched_yield between them lets a garbage
+  // collection end (wasm-gc.js): the modules impl-napi.js compiles (host.gcWaits), instantiated here and in
+  // the substitute's threads (threadEnd). Before node's bootstrap, whose WebAssembly.instantiate takes this Instance.
+  if (isWebKit) patchWasmYield(letGCRun);
   const errmap = new Map(NodeRef.uv.errmap); // [-errno, [name, message]]
   // On WebKit every Atomics.wait of the process is pipe.js's waitGC, as host-exec's own are: the program's, and
   // emnapi's in a napi-rs substitute's threads (its async work threads wait on condition variables there).
@@ -813,9 +817,12 @@ async function boot(m) {
   // A Web Worker running an ES module source (the wasm threads of napi-rs addons, impl-napi.js), and the blob: URL of
   // a module source it can import (the thread script's own imports, linked by impl-napi.js).
   // On WebKit its Atomics.wait is waitGC too (appended: the script's lines keep their numbers; it waits in handlers only).
-  const threadEnd = isWebKit ? "\nimport { atomicsWaitGC as __webpodWaitGC } from " + JSON.stringify(new URL("./pipe.js", self.location.href).href) + "; Atomics.wait = __webpodWaitGC;\n" : "";
+  // Its wasm's waits too, in a module host.gcWaits rewrote (wasm-gc.js).
+  const threadEnd = isWebKit ? "\nimport { atomicsWaitGC as __webpodWaitGC, letGCRun as __webpodLetGC } from " + JSON.stringify(new URL("./pipe.js", self.location.href).href) + "; import { patchWasmYield as __webpodWasmYield } from " + JSON.stringify(new URL("./wasm-gc.js", self.location.href).href) + "; Atomics.wait = __webpodWaitGC; __webpodWasmYield(__webpodLetGC);\n" : "";
   host.threadWorker = (source) => new HostWorker(createObjectURL(new HostBlob([source, threadEnd], { type: "text/javascript" })), { type: "module" });
   host.blobModule = (source) => createObjectURL(new HostBlob([source], { type: "text/javascript" }));
+  // A substitute's wasm with its waits sliced, on WebKit (wasm-gc.js; null: as it is).
+  host.gcWaits = isWebKit ? gcWaits : null;
 
   host.exit = (code) => {
     drainAll(); // posted writes and clunks answered before the process is gone
