@@ -43,7 +43,21 @@ export const impls = {
     },
     // index into ['TCP', 'TTY', 'UDP', 'FILE', 'PIPE', 'UNKNOWN'] (internal/util.js)
     guessHandleType: (fd) => ["TCP", "TTY", "UDP", "FILE", "PIPE", "UNKNOWN"].indexOf(ctx.host.handleType?.(fd) ?? (fd <= 2 ? "FILE" : "UNKNOWN")),
-    isInsideNodeModules: () => false,
+    // node_util.cc IsInsideNodeModules: whether the first frame of a file (not node:, not ours: http(s) URLs) is in a
+    // node_modules (punycode's and Buffer()'s deprecation warnings are only for code outside them).
+    isInsideNodeModules: (frameLimit = 10, defaultValue = false) => {
+      const limit = Error.stackTraceLimit;
+      Error.stackTraceLimit = frameLimit + 1;
+      const stack = String(new Error().stack);
+      Error.stackTraceLimit = limit;
+      for (const line of stack.split("\n").slice(1)) {
+        const m = /(?:\(|@|at )(\/[^():]+):\d+:\d+\)?\s*$/.exec(line);
+        if (m) return m[1].includes("/node_modules/");
+      }
+      // JavaScriptCore's stacks have no //# sourceURL: the CommonJS module being run, if any (contextify's).
+      const scripts = ctx.internalBinding("webpod_esm").scripts, top = scripts[scripts.length - 1];
+      return top ? top.includes("/node_modules/") : defaultValue;
+    },
     getConstructorName: (o) => { for (let p = o; p; p = Object.getPrototypeOf(p)) { const c = Object.getOwnPropertyDescriptor(p, "constructor")?.value; if (typeof c === "function" && c.name) return c.name; } return ""; },
     getProxyDetails: () => undefined,
     previewEntries: (o, isIterator) => { try { const a = [...o]; return isIterator ? [a, false] : a; } catch { return []; } },
