@@ -79,6 +79,10 @@ export class Loop {
     if (!this.beforeExitDone) {
       this.callback(() => process.emit("beforeExit", code()));
       if (this.alive()) return;
+      // What its handlers started in promises runs first (node's test runner writes its summary so, through its
+      // reporter's streams): node drains the microtask queue before it looks at the loop again.
+      this.ctx.host.setTimeout(() => { if (!this.exiting && !this.alive()) this.exit(code()); }, 0);
+      return;
     }
     this.exit(code());
   }

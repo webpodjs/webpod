@@ -1,0 +1,12 @@
+{
+  "name": "ws-root",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": [
+    "packages/lib",
+    "packages/app"
+  ],
+  "devDependencies": {
+    "nx": "24.1.0"
+  }
+}

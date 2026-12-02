@@ -5,7 +5,7 @@
 #   webpodjs-<package>-<version>.tgz             the npm packages (npm pack), FS/net Worker wasm included,
 #                                                and the private ones (packed, never published: host-exec)
 #   webpod-npm-tree-<version>.bin                npm's read-only tree for host processes (hostExec.tree), the
-#                                                node image's own npm (with the images step, when it builds node)
+#                                                node image's own npm and corepack (with the images step, when it builds node)
 #   release.json                                 index: engine build id, images, boot snapshot bindings
 #   SHA256SUMS
 # Usage: scripts/release/build-assets.sh <version> [OUT]
@@ -66,10 +66,15 @@ if has images; then
     for f in "$dir"/boot/ram.img "$dir"/boot/data.img; do [ -f "$f.wpz" ] && rm -f "$f"; done
     pack "$dir" "$out/webpod-image-$name-$version.tar.zst"
   done
-  # npm's tree for host processes: the node image's npm, the guest's version.
+  # npm's tree for host processes: the node image's npm and corepack, the guest's versions, with
+  # their links in /usr/local/bin (corepack enable finds its install directory by them).
   if [ -f "$work/node/root.erofs" ]; then
     fsck.erofs --extract="$work/node-root" --preserve-perms --no-preserve-owner "$work/node/root.erofs" > /dev/null
-    node packages/host-exec/test/npm-tree.mjs "$work/node-root/usr/local/lib/node_modules/npm" /usr/local/lib/node_modules/npm "$out/webpod-npm-tree-$version.bin"
+    r="$work/node-root/usr/local"
+    node packages/host-exec/test/npm-tree.mjs "$r/lib/node_modules/npm" /usr/local/lib/node_modules/npm \
+      "$r/lib/node_modules/corepack" /usr/local/lib/node_modules/corepack \
+      "$r/bin/npm" /usr/local/bin/npm "$r/bin/npx" /usr/local/bin/npx "$r/bin/corepack" /usr/local/bin/corepack \
+      "$out/webpod-npm-tree-$version.bin"
   fi
   rm -rf "$work"
 fi

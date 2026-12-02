@@ -8,6 +8,15 @@ every commit.
 
 ### Added
 
+- **Host processes: `node --test` and `node --watch`**: node:test's runner and watch mode
+  run on the host instead of in the guest. `--test` with its options (`--test-reporter`, `--test-name-pattern`,
+  `--test-only`, `--test-concurrency`, `--experimental-test-isolation`, `--experimental-test-coverage`,...)
+  runs each test file as a host child; the reporters' output is node's (a failing test's location too).
+  `--watch`, `--watch-path` and `--watch-preserve-output` restart the program when a file it loaded changes
+  (its ES modules are reported as node's loader reports them), and a host child now takes a signal it
+  has a handler for (watch mode's SIGTERM). Difference: what a test writes itself, and its warnings, can
+  come at another place among the reporter's lines (`docs/host-exec.md`, "Known gaps").
+
 - **Host processes: big ES modules load faster**: pnpm 11's `--version` (its 16 MB `dist/pnpm.mjs`)
   took 3.9 s in Chromium, 5.7 s in Firefox, 4.9 s in WebKit; 2.1, 3.1 and 2.4 s now, and 1.0, 1.4 and 1.1 s once its
   rewrite is cached (native node: 0.4 s). An ES module's dependencies become their blob: URLs in one pass over its
@@ -77,6 +86,23 @@ every commit.
   instead). Other providers get an error saying so. The bench's project, generate and 7 commands on
   SQLite: 26 s in Chromium (53 minutes in the guest), the same files and rows.
 
+- **Host processes: yarn berry with PnP, corepack, workspaces**: yarn 4's node
+  processes run on the host with PnP too: `--experimental-loader` and `--loader` are host options
+  now (on the command line and in `NODE_OPTIONS`, where yarn puts `--require.pnp.cjs
+  --experimental-loader.pnp.loader.mjs`), worker threads take `NODE_OPTIONS` as node's do, a
+  `#!/bin/sh` script that only `exec`s node (yarn's `PATH` wrappers) starts that node on the host,
+  and `process.versions` takes yarn's `pnp`. corepack's downloads pass their hash check (a
+  `crypto.Hash` piped into gave a wrong digest). yarn install, node, run, dlx and workspaces
+  foreach, a vite build under PnP, corepack's pnpm 10 and `corepack use pnpm@11`, pnpm and npm
+  workspaces give native node's output (`packages/host-exec/test/fixtures/pm`). corepack runs on the
+  host: the release's read-only tree has it, with the image's links in `/usr/local/bin` (npm's too;
+  2,021 files and 11.7 MB, 57 and 0.6 MB more, which an earlier host-exec cannot read: a tree goes
+  with its release's host-exec), and its pnpm and yarn shims run there once `corepack enable` linked
+  them; that command, as any process that writes to the tree before anything visible happened, runs
+  in the guest. corepack's pnpm 12 is `@pnpm/wasm` with `WEBPOD_HOST_PNPM_WASM=1`, as pnpm 12
+  installed by npm. The `node-fast` image's fallback table has `nx` (its wasm build has no
+  `WorkspaceContext`).
+
 ### Changed
 
 - **Previews on an origin of their own are at its root**: with `{id}` in the relay's
@@ -89,6 +115,22 @@ every commit.
   it previews keep the prefix), and every path is the guest's but `/__webpod/` and the relay's
   own files. Previews on a preview origin that previews share, and on the app's origin, keep the
   prefix (`docs/deploy.md`, "Paths in a preview").
+
+- **Host processes: DNS records other than A and AAAA fail as in the guest**:
+  `dns.resolveSrv`, `resolveTxt`, `resolveMx` and the others threw `ERR_WEBPOD_HOST_UNSUPPORTED`
+  on the host, usually after the process had done something visible, so it exited 70 (a
+  `mongodb+srv://` connection string). The pod has no resolver for those records yet, the guest's
+  DNS answers them with no data: they fail with node's `ENODATA` error now (`dns.reverse` with
+  `ENOTFOUND`), as in the guest (`docs/host-exec.md`, "Known gaps").
+
+### Fixed
+
+- **Host processes: watchers see a file renamed over another**: `sed -i` and editors
+  that save through a temporary file rename it over the file. `fs.watch` of that file now reports it
+  as inotify does (the watch was the old file's: `change`, then `rename`), node's recursive watch
+  its change, and the @parcel/watcher substitute, now on the mount's events instead of node's
+  recursive watch, a create of the file's name, as its native inotify backend: Angular 22's
+  `ng serve` rebuilds after such an edit.
 
 ## v0.2.1 (2026-12-02)
 

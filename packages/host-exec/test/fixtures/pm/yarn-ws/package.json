@@ -1,0 +1,11 @@
+{
+  "name": "ws-root",
+  "private": true,
+  "packageManager": "yarn@4.19.0",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build:all": "yarn workspaces foreach -A --topological run build"
+  }
+}

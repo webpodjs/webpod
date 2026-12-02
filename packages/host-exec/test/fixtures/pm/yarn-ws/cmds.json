@@ -1,0 +1,66 @@
+[
+ {
+  "name": "install",
+  "args": [
+   ".yarn/releases/yarn-4.19.0.cjs",
+   "install"
+  ],
+  "compare": "code"
+ },
+ {
+  "name": "ws-list",
+  "args": [
+   ".yarn/releases/yarn-4.19.0.cjs",
+   "workspaces",
+   "list",
+   "--json"
+  ]
+ },
+ {
+  "name": "foreach-build",
+  "args": [
+   ".yarn/releases/yarn-4.19.0.cjs",
+   "workspaces",
+   "foreach",
+   "-A",
+   "--topological",
+   "run",
+   "build"
+  ]
+ },
+ {
+  "name": "ws-start",
+  "args": [
+   ".yarn/releases/yarn-4.19.0.cjs",
+   "workspace",
+   "@ws/app",
+   "start"
+  ]
+ },
+ {
+  "name": "build-all-script",
+  "args": [
+   ".yarn/releases/yarn-4.19.0.cjs",
+   "build:all"
+  ]
+ },
+ {
+  "name": "ws-node",
+  "args": [
+   ".yarn/releases/yarn-4.19.0.cjs",
+   "workspace",
+   "@ws/app",
+   "node",
+   "-p",
+   "require('@ws/lib').greet('x')"
+  ]
+ },
+ {
+  "name": "why",
+  "args": [
+   ".yarn/releases/yarn-4.19.0.cjs",
+   "why",
+   "left-pad"
+  ]
+ }
+]

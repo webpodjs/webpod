@@ -4,11 +4,18 @@
 # preview, then headless Chromium boots the pod (from the image's boot snapshot) and runs node.
 # Usage: scripts/release/smoke.sh <assets dir> (from build-assets.sh). Needs node 22 and Playwright's
 # Chromium (npx playwright install chromium).
+# SMOKE_PREVIEW: where the preview runs. relay (a release's default): the SDK's default preview
+# origin, https://{id}.webpodsandbox.top/v<version>/, which docs/release.md deploys before the
+# tag; app (a release candidate's default, whose relay is never deployed): the app's own origin
+# (the vite plugin's previewOrigin: false), which needs no site.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 assets=$(cd "${1:?usage: smoke.sh <assets dir>}" && pwd)
+version=$(basename "$(ls "$assets"/webpodjs-sdk-*.tgz)" .tgz); version=${version#webpodjs-sdk-}
+case $version in *-*) dflt=app ;; *) dflt=relay ;; esac
+export SMOKE_PREVIEW=${SMOKE_PREVIEW:-$dflt}
 app=$(mktemp -d)
-echo "== app in $app"
+echo "== app in $app (version $version, preview: $SMOKE_PREVIEW)"
 mkdir -p "$app/engine" "$app/images/node" "$app/src"
 zstd -q -dc "$assets"/webpod-engine-qemu-wasm-*.tar.zst | tar -x -C "$app/engine"
 zstd -q -dc "$assets"/webpod-image-node-*.tar.zst | tar -x -C "$app/images/node"
@@ -36,8 +43,10 @@ EOF
 cd "$app"
 npm install --no-audit --no-fund
 npx vite build
-npx vite preview --port 4180 --strictPort > preview.log 2>&1 &
+# vite itself, not npx: the trap's kill must end the server, or the next run's check finds this one.
+./node_modules/.bin/vite preview --port 4180 --strictPort > preview.log 2>&1 &
 preview=$!
 trap 'kill $preview 2>/dev/null || true' EXIT
 for _ in $(seq 50); do curl -sf -o /dev/null http://localhost:4180/ && break; sleep 0.2; done
+kill -0 $preview 2>/dev/null || { cat preview.log >&2; echo "smoke: vite preview did not start (port 4180 in use?)" >&2; exit 1; }
 node "$here/smoke/check.mjs" http://localhost:4180/

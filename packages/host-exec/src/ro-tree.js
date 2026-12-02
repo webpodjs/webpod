@@ -3,8 +3,12 @@
 // for all processes. Format: entries of [u32 path length][path, UTF-8][u32 mode][u32 data length][data],
 // little-endian; directories are implied by the paths. The execPath is always there: child processes resolve node
 // to it, and it is the header of an ELF executable whose interpreter is musl's (EXEC_ELF), the guest's node's, as
-// process.report says (sass-embedded tells its compiler package by the interpreter of process.execPath).
+// process.report says (sass-embedded tells its compiler package by the interpreter of process.execPath). A symlink's data
+// is its target (the image's bin links: /usr/local/bin/npm, corepack): followed through MountVfs (P9Escape), into a
+// mount too; a directory on the way is never one.
+import { P9Escape } from "./p9-vfs.js";
 const td = new TextDecoder();
+const S_IFMT = 0o170000, S_IFLNK = 0o120000;
 const E = (code, errno) => { throw { code, errno }; };
 // ELF64 little-endian x86-64, one program header: PT_INTERP, "/lib/ld-musl-x86_64.so.1".
 const INTERP = "/lib/ld-musl-x86_64.so.1\0";
@@ -20,7 +24,10 @@ const EXEC_ELF = (() => {
 })();
 const parents = (p, dirs) => { for (let d = p; (d = d.slice(0, d.lastIndexOf("/")) || "/") !== "/";) dirs.add(d); };
 
-export function roTree(buf, { execPath }) {
+// onWrite(path): a write here (the guest's root file system, which is writable there and of which this is a host
+// process's read-only copy) before it fails with EROFS: worker.js runs the process in the guest instead if nothing visible
+// happened yet (corepack enable's links in /usr/local/bin).
+export function roTree(buf, { execPath, onWrite }) {
   const tree = new Map(), dirs = new Set(["/"]), shared = typeof SharedArrayBuffer !== "undefined" && buf instanceof SharedArrayBuffer;
   if (buf) {
     const dv = new DataView(buf), u8 = new Uint8Array(buf);
@@ -37,16 +44,31 @@ export function roTree(buf, { execPath }) {
   if (!tree.has(execPath) || !tree.get(execPath).data.length) { tree.set(execPath, { mode: 0o100755, data: EXEC_ELF }); parents(execPath, dirs); }
   const now = Date.now();
   const base = { dev: 2, nlink: 1, uid: 0, gid: 0, rdev: 0, blksize: 4096, atimeMs: now, mtimeMs: now, ctimeMs: now, birthtimeMs: now };
-  const st = (p) => dirs.has(p) ? { ...base, mode: 0o40755, nlink: 2, ino: 1, size: 4096, blocks: 8, isDir: true }
+  const isLink = (p) => (tree.get(p)?.mode & S_IFMT) === S_IFLNK;
+  const linkTarget = (p) => td.decode(tree.get(p).data.slice());
+  // The path a link at p leads to (lexically: no directory here is a link): MountVfs starts over there.
+  const follow = (p) => {
+    const t = linkTarget(p), out = [];
+    for (const c of (t.startsWith("/") ? t : p.slice(0, p.lastIndexOf("/")) + "/" + t).split("/")) { if (c === "..") out.pop(); else if (c && c !== ".") out.push(c); }
+    throw new P9Escape("/" + out.join("/"));
+  };
+  const st = (p, through = true) => dirs.has(p) ? { ...base, mode: 0o40755, nlink: 2, ino: 1, size: 4096, blocks: 8, isDir: true }
+    : through && isLink(p) ? follow(p)
     : tree.has(p) ? { ...base, mode: tree.get(p).mode, ino: 2, size: tree.get(p).data.length, blocks: Math.ceil(tree.get(p).data.length / 512), isDir: false }
     : E("ENOENT", -2);
   const fds = new Map();
   let next = 10;
-  const rofs = () => E("EROFS", -30);
+  // A change: what Linux's lookup says first (EEXIST, ENOENT), else EROFS, onWrite(path) before it.
+  const exists = (p) => dirs.has(p) || tree.has(p), parentOf = (p) => p.slice(0, p.lastIndexOf("/")) || "/";
+  const rofs = (p) => { if (typeof p === "string") onWrite?.(p); E("EROFS", -30); };
+  const create = (p) => (exists(p) ? E("EEXIST", -17) : dirs.has(parentOf(p)) ? rofs(p) : E("ENOENT", -2));
+  const change = (p) => (exists(p) ? rofs(p) : E("ENOENT", -2));
   return {
-    stat: (p) => st(p), fstat: (fd) => st(fds.get(fd).path), access: (p) => void st(p),
+    stat: (p, through) => st(p, through === true), fstat: (fd) => st(fds.get(fd).path), access: (p) => void st(p),
     open: (p, flags) => {
-      if (flags & 3 || flags & 0o100) E("EROFS", -30);
+      if (isLink(p)) follow(p);
+      // O_WRONLY / O_RDWR, O_CREAT (O_EXCL)
+      if (flags & 3 || flags & 0o100) { if (exists(p)) (flags & 0o300) === 0o300 ? E("EEXIST", -17) : rofs(p); else flags & 0o100 ? create(p) : E("ENOENT", -2); }
       st(p);
       const fd = next++;
       fds.set(fd, { path: p, pos: 0 });
@@ -66,11 +88,12 @@ export function roTree(buf, { execPath }) {
     readdir: (p) => {
       if (!dirs.has(p)) E(tree.has(p) ? "ENOTDIR" : "ENOENT", tree.has(p) ? -20 : -2);
       const pre = p === "/" ? "/" : p + "/", out = new Map();
-      for (const k of [...tree.keys(), ...dirs]) if (k.startsWith(pre) && k !== p) { const n = k.slice(pre.length).split("/")[0]; out.set(n, dirs.has(pre + n) ? "dir" : "file"); }
+      for (const k of [...tree.keys(), ...dirs]) if (k.startsWith(pre) && k !== p) { const n = k.slice(pre.length).split("/")[0]; out.set(n, dirs.has(pre + n) ? "dir" : isLink(pre + n) ? "link" : "file"); }
       return [...out];
     },
-    realpath: (p) => (st(p), p), readlink: () => E("EINVAL", -22),
-    write: rofs, mkdir: rofs, mknod: rofs, unlink: rofs, rmdir: rofs, rename: rofs, chmod: rofs, fchmod: rofs, chown: rofs, fchown: rofs,
-    utimes: rofs, futimes: rofs, fsync() {}, ftruncate: rofs, symlink: rofs, link: rofs, copyFile: rofs,
+    realpath: (p) => (st(p), p), readlink: (p) => (isLink(p) ? linkTarget(p) : exists(p) ? E("EINVAL", -22) : E("ENOENT", -2)),
+    mkdir: create, mknod: create, symlink: (t, p) => create(p), link: (a, p) => create(p), copyFile: (a, p) => (exists(p) ? rofs(p) : create(p)),
+    unlink: change, rmdir: change, chmod: change, chown: change, utimes: change, rename: (a, b) => (exists(a) ? rofs(b) : E("ENOENT", -2)),
+    write: () => rofs(), fchmod: () => rofs(), fchown: () => rofs(), futimes: () => rofs(), ftruncate: () => rofs(), fsync() {},
   };
 }

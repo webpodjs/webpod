@@ -10,10 +10,10 @@
 //   <- spawn / spawnSync / reap / kill (child processes, always here); detached-exit (a detached child's end, here too)
 //   <- listen { address, port, uid } (blocks on ctl for { port, req } | { error }), unlisten { req }
 //   <-> unix-* (unix sockets between host processes, src/unix-socket.js)
-//   <- thread { tid, name, env, execArgv, cwd, envPort, envBoxes, initial, initialTransfer, port, threadIds, bcPrefix,
-//      shareEnv? } / thread-end { tid }
+//   <- thread { tid, name, env, execArgv, nodeOptions?, cwd, envPort, envBoxes, initial, initialTransfer, port, threadIds,
+//      bcPrefix, shareEnv? } / thread-end { tid }
 //      (worker_threads, src/impl-worker.js); a thread is booted with boot's thread { tid, name } and started with
-//      start's thread { envPort, envBoxes, initial, threadIds, bcPrefix, shareEnv? }, its out and exit on start's port (the parent's)
+//      start's thread { envPort, envBoxes, initial, threadIds, bcPrefix, shareEnv?, nodeOptions? }, its out and exit on start's port (the parent's)
 // A signal without a handler is the controller's terminate(). Sockets go to the net Worker over net
 // (src/net-client.js), listening through the controller; fs.watch takes each mount's event stream (mounts[i].events).
 "use strict";
@@ -233,7 +233,8 @@ async function boot(m) {
     if (bytes && res.size) res.bytes = new Uint8Array(m.ctl, 12 + n, res.size).slice();
     return res;
   };
-  const listen = (address, port) => ctlCall({ type: "listen", address, port, uid: host.uid });
+  // A listen is visible too (its port is taken): no rerun in the guest for a write to the read-only tree after one.
+  const listen = (address, port) => { host.listened = true; return ctlCall({ type: "listen", address, port, uid: host.uid }); };
   // WebCrypto calls run by the page while this process waits (impl-crypto.js: what node does synchronously in C++,
   // createSign, generateKeyPairSync, ...): { results } (ArrayBuffers as { b64 }) or { error: { name, message } }.
   host.webcrypto = (calls) => {
@@ -337,8 +338,10 @@ async function boot(m) {
   // ---- fs.watch (src/impl-fsevent.js): the mounts' event streams (the FS Worker's: every origin, this
   // process's own changes included) as inotify reports them to libuv. A watched file: "change" when it is
   // modified, "rename" when it is deleted or renamed, which ends the watch (an unlink is "change" first: the link
-  // count). A watched directory: the same for itself, and for each direct entry "rename" (created, deleted,
-  // renamed) or "change" (modified), with the entry's name. Recursive watching is node's own on Linux (internal/fs/recursive_watch.js), on these. ----
+  // count), or when another entry is renamed over it. A watched directory: the
+  // same for itself, and for each direct entry "rename" (created, deleted, renamed) or "change" (modified), with the
+  // entry's name. Recursive watching is node's own on Linux (internal/fs/recursive_watch.js), on these; a raw one
+  // ({ recursive, raw }) gets every event under its path as it is (type, path, dir). ----
   const watchers = new Set();
   const baseOf = (p) => p.slice(p.lastIndexOf("/") + 1);
   const onEvents = (events, seq) => {
@@ -347,14 +350,20 @@ async function boot(m) {
       const parent = e.path.slice(0, e.path.lastIndexOf("/")) || "/";
       // A rename is a delete and a create of the same kind of entry, one after the other.
       const renamed = e.type === "delete" && events[i + 1]?.type === "create" && !!events[i + 1].dir === !!e.dir;
+      // A raw recursive watch (the @parcel/watcher substitute's, impl-napi.js): every event under its path, as it is.
+      for (const w of live) if (w.raw && e.path.startsWith(w.path + "/") && watchers.has(w)) w.cb(e.type, e.path, !!e.dir);
       const self = () => {
         for (const w of live) {
-          if (e.path !== w.path || !watchers.has(w)) continue;
+          if (e.path !== w.path || w.raw || !watchers.has(w)) continue;
           if (e.type === "modify") w.cb("change", baseOf(w.path));
-          else if (e.type === "delete") { unwatch(w); if (!renamed && !w.dir) w.cb("change", baseOf(w.path)); w.cb("rename", baseOf(w.path)); }
+          // The watched entry deleted, or another renamed over it (a create of its path: sed -i's temporary file):
+          // inotify's watch is on the old one, which is gone: its link count (IN_ATTRIB), IN_DELETE_SELF, then
+          // IN_IGNORED as the watch goes. One renamed away has IN_MOVE_SELF.
+          else if (e.type === "delete" && renamed) { unwatch(w); w.cb("rename", baseOf(w.path)); }
+          else if (e.type === "delete" || e.type === "create") { unwatch(w); if (!w.dir) w.cb("change", baseOf(w.path)); w.cb("rename", baseOf(w.path)); w.cb("rename", baseOf(w.path)); }
         }
       };
-      const dir = () => { for (const w of live) if (w.dir && parent === w.path && watchers.has(w)) w.cb(e.type === "modify" ? "change" : "rename", baseOf(e.path)); };
+      const dir = () => { for (const w of live) if (w.dir && !w.raw && parent === w.path && watchers.has(w)) w.cb(e.type === "modify" ? "change" : "rename", baseOf(e.path)); };
       // inotify's order: a modification reaches the directory's watch first, a deletion the entry's own.
       if (e.type === "delete") { self(); dir(); } else { dir(); self(); }
     });
@@ -369,7 +378,7 @@ async function boot(m) {
     drainAll();
     // Events posted again before the seq is read: what comes after it reaches the watch.
     if (mount.prefix !== "/" && mount.watching++ === 0 && mount.quiet) Atomics.store(mount.quiet, 0, 0);
-    const w = { path: real, dir: st.isDir, cb, since: mount.seqNow?.() ?? null, mount };
+    const w = { path: real, dir: st.isDir, cb, since: mount.seqNow?.() ?? null, mount, raw: !!(opts?.recursive && opts.raw) };
     if (mount.prefix !== "/") watchers.add(w);
     return { close: () => unwatch(w) };
   };
@@ -439,15 +448,16 @@ async function boot(m) {
     if (host.stdinBlocked()) wantStdin(buf.length);
     return stdinPipe.read(buf, false);
   };
-  host.vfs = new MountVfs([...(m.mounts ?? []).map(p9mount), { prefix: "/", vfs: roTree(m.tree ?? null, { execPath: EXEC_PATH }) }], stdio);
-  // What changes a file system is a side effect (an open for writing or creating included).
+  host.vfs = new MountVfs([...(m.mounts ?? []).map(p9mount), { prefix: "/", vfs: roTree(m.tree ?? null, { execPath: EXEC_PATH, onWrite: (p) => host.listened || host.forceFallback?.("writing " + p + ", outside the host's shares,") }) }], stdio);
+  // What changes a file system is a side effect (an open for writing or creating included); what fails changed nothing
+  // (the read-only tree's onWrite comes before its EROFS).
   for (const k of ["write", "writeBehind", "mkdir", "mknod", "rmdir", "unlink", "symlink", "chmod", "chown", "utimes", "rename", "link", "copyFile", "fchmod", "fchown", "futimes", "ftruncate"]) {
     const f = host.vfs[k];
-    host.vfs[k] = function (...a) { if (!(k === "write" && a[0] <= 2)) host.effects = true; return f.apply(this, a); };
+    host.vfs[k] = function (...a) { const r = f.apply(this, a); if (!(k === "write" && a[0] <= 2)) host.effects = true; return r; };
   }
   const writing = (flags) => (flags & 3) !== 0 || (flags & 0o1100) !== 0;
   const open = host.vfs.open, begin = host.vfs.begin;
-  host.vfs.open = function (p, flags, mode) { if (writing(flags)) host.effects = true; return open.call(this, p, flags, mode); };
+  host.vfs.open = function (p, flags, mode) { const fd = open.call(this, p, flags, mode); if (writing(flags)) host.effects = true; return fd; };
   host.vfs.begin = function (op, ...a) { if ((op === "open" && writing(a[1])) || op === "mkdir" || op === "mkdirp" || op === "rename") host.effects = true; return begin.call(this, op, ...a); };
 
   // ---- ESM: every module of a graph becomes a blob: URL, dependencies first (design §6 serves them from a
@@ -481,7 +491,7 @@ async function boot(m) {
   host.startThread = (t) => {
     host.effects = true;
     drainAll();
-    hostPost({ type: "thread", tid: t.tid, name: t.name, env: t.env, execArgv: t.execArgv, cwd: host.cwd, envPort: t.envPort, envBoxes: t.envBoxes, initial: t.initial.messages,
+    hostPost({ type: "thread", tid: t.tid, name: t.name, env: t.env, execArgv: t.execArgv, ...(t.nodeOptions !== undefined ? { nodeOptions: t.nodeOptions } : {}), cwd: host.cwd, envPort: t.envPort, envBoxes: t.envBoxes, initial: t.initial.messages,
       initialTransfer: t.initial.transfer, port: t.port, threadIds: host.threadIds, bcPrefix: host.bcPrefix, ...(t.shareEnv ? { shareEnv: host.shareEnv } : {}) }, [t.envPort, t.port, ...t.initial.transfer]);
   };
   host.endThread = (tid) => hostPost({ type: "thread-end", tid });
@@ -566,7 +576,7 @@ async function boot(m) {
     let chan = new HostMessageChannel();
     const sab = guest ? null : stdinOf(o), stdin = sab && o.stdio[0] === "pipe" ? new PipeWriter(sab) : null;
     const ipc = ipcFd >= 0 ? ipcChannel((m, t) => chan.port1.postMessage(m, t)) : null;
-    let exited = false, killed = null, writes = Promise.resolve(), wroteStdin = false, endedStdin = false;
+    let exited = false, killed = null, writes = Promise.resolve(), wroteStdin = false, endedStdin = false, handled = [];
     const finish = (code, signal) => {
       if (exited) return;
       exited = true;
@@ -588,6 +598,7 @@ async function boot(m) {
         else if (x.type === "exit") finish(x.code ?? null, x.signal ?? null);
         else if ((x.type === "ipc" || x.type === "ipc-end") && ipc) ipc.receive(x);
         else if (x.type === "fallback") fellBack(x);
+        else if (x.type === "signals") handled = x.signals;
       };
     };
     // A host child that falls back: its Worker goes; with nothing visible done yet it runs again
@@ -615,7 +626,11 @@ async function boot(m) {
     };
     listen();
     hostPost({ type: "spawn", ...spec(o, r, pid), ...(ipc ? { ipc: ipcFd } : {}), stdin: sab, port: chan.port2 }, [chan.port2]);
+    // A host child with a handler for the signal (its "signals") takes it there (watch mode's SIGTERM, a server's
+    // graceful stop); otherwise the controller ends its Worker: the signal's default action.
     const kill = (sig) => {
+      const signum = typeof sig === "string" ? SIGNALS[sig] : sig;
+      if (!guest && handled.includes(signum)) return void chan.port1.postMessage({ type: "signal", signal: signum });
       killed ??= sigName(sig);
       if (guest) chan.port1.postMessage({ type: "kill", signal: sigName(sig) });
       else { hostPost({ type: "kill", pid, signal: sigName(sig) }); hostSetTimeout(() => finish(null, sigName(sig)), 0); }
@@ -757,7 +772,9 @@ async function boot(m) {
   host.forceFallback = (what) => {
     if (host.effects || host.thread || host.ipc) return;
     host.trace("forced-fallback", what);
-    if (host.env.WEBPOD_NODE_TRACE) sink({ type: "out", fd: 2, data: te.encode("webpod: node runs in the guest: " + what + " is not supported in host mode\n") });
+    // Not for the guest shim's processes: output would be a start (no rerun then, the shim's #fail); the guest's shim
+    // prints the reason itself when it runs the guest's node.
+    if (host.env.WEBPOD_NODE_TRACE && !stdinDemand) sink({ type: "out", fd: 2, data: te.encode("webpod: node runs in the guest: " + what + " is not supported in host mode\n") });
     host.fallback(what + " is not supported in host mode");
     for (const stop = new Int32Array(new SharedArrayBuffer(4)); ; ) waitGC(stop, 0, 0);
   };
@@ -822,6 +839,7 @@ async function boot(m) {
       host.thread.envPort = s.thread?.envPort ?? null;
       host.thread.envBoxes = s.thread?.envBoxes ?? null;
       host.thread.initial = s.thread?.initial ?? [];
+      host.thread.nodeOptions = s.thread?.nodeOptions;
       host.threadIds = s.thread?.threadIds ?? new SharedArrayBuffer(4);
       host.bcPrefix = s.thread?.bcPrefix ?? "webpod-bc:" + crypto.randomUUID() + ":";
       if (s.thread?.shareEnv) { host.shareEnv = s.thread.shareEnv; host.env = sharedEnv(host.shareEnv); }
@@ -847,10 +865,15 @@ async function boot(m) {
       sink = (msg, transfer) => { toOwner(msg, transfer); if (msg.type === "exit" || msg.type === "fallback") hostPost({ type: "detached-exit" }); };
     }
     // Started with an IPC channel (fork): node's bootstrap opens it at NODE_CHANNEL_FD (pre_execution's _forkChild).
-    if (s.port && Number.isInteger(s.ipc)) {
-      const channel = ipcChannel((m, t) => s.port.postMessage(m, t));
-      s.port.onmessage = ({ data: x }) => { if (x?.type === "ipc" || x?.type === "ipc-end") channel.receive(x); };
-      host.ipc = (fd) => (fd === s.ipc ? channel : null);
+    // From its owner: the IPC channel's messages, and a signal it has a handler for (the owner's kill), taken as
+    // kill(2) of itself.
+    if (s.port) {
+      const channel = Number.isInteger(s.ipc) ? ipcChannel((m, t) => s.port.postMessage(m, t)) : null;
+      s.port.onmessage = ({ data: x }) => {
+        if ((x?.type === "ipc" || x?.type === "ipc-end") && channel) channel.receive(x);
+        else if (x?.type === "signal") host.kill(host.pid, x.signal);
+      };
+      if (channel) host.ipc = (fd) => (fd === s.ipc ? channel : null);
     }
     stdinPipe = host.stdin ? new PipeReader(host.stdin) : null;
     if (stdinPipe && host.env.WEBPOD_HOST_DIAG) stdinPipe.onLongWait = (s) => diag("waiting for stdin " + s + " s");

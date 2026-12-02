@@ -38,6 +38,9 @@ const WITH_VALUE: &[&str] = &[
     "-r",
     "--require",
     "--import",
+    // module hooks, on node's hooks thread (host-exec's impl-esm.js): yarn berry's PnP loader (.pnp.loader.mjs).
+    "--experimental-loader",
+    "--loader",
     "--input-type",
     "-C",
     "--conditions",
@@ -50,6 +53,22 @@ const WITH_VALUE: &[&str] = &[
     // node.cc's.env files: boot.js reads them.
     "--env-file",
     "--env-file-if-exists",
+    // node:test's runner (--test) and what it passes on to its children; watch mode (--watch).
+    "--test-reporter",
+    "--test-reporter-destination",
+    "--test-name-pattern",
+    "--test-skip-pattern",
+    "--test-concurrency",
+    "--test-timeout",
+    "--test-shard",
+    "--test-coverage-include",
+    "--test-coverage-exclude",
+    "--test-coverage-branches",
+    "--test-coverage-functions",
+    "--test-coverage-lines",
+    "--experimental-test-isolation",
+    "--watch-path",
+    "--watch-kill-signal",
 ];
 const FLAGS: &[&str] = &[
     "--enable-source-maps",
@@ -70,6 +89,15 @@ const FLAGS: &[&str] = &[
     // tuning (the image's node wrapper adds them); nothing to do on the host.
     "--no-maglev",
     "--no-sparkplug",
+    "--test",
+    "--test-only",
+    "--test-force-exit",
+    "--test-update-snapshots",
+    "--experimental-test-coverage",
+    "--experimental-test-snapshots",
+    "--experimental-test-module-mocks",
+    "--watch",
+    "--watch-preserve-output",
 ];
 /// \`--opt=v\` only (V8 tuning the host ignores).
 const WITH_EQUALS: &[&str] = &[
@@ -128,10 +156,13 @@ pub fn plan(args: &[String], node_options: Option<&str>, stdin_tty: bool) -> Pla
     let mut eval = false;
     // --version and the like: nothing to run, no REPL nor stdin either.
     let mut info = false;
+    // --test: node:test's runner, whose arguments are the test files' patterns (no script, nor stdin).
+    let mut test = false;
     let check = |opts: &[String],
                  in_env: bool,
                  eval: &mut bool,
-                 info: &mut bool|
+                 info: &mut bool,
+                 test: &mut bool|
      -> Result<Option<usize>, String> {
         let mut i = 0;
         while i < opts.len() {
@@ -154,6 +185,9 @@ pub fn plan(args: &[String], node_options: Option<&str>, stdin_tty: bool) -> Pla
             if matches!(name, "-e" | "--eval" | "-p" | "--print") {
                 *eval = true;
             }
+            if name == "--test" && !has_value {
+                *test = true;
+            }
             if WITH_VALUE.contains(&name) {
                 if !has_value {
                     i += 1;
@@ -173,12 +207,19 @@ pub fn plan(args: &[String], node_options: Option<&str>, stdin_tty: bool) -> Pla
         Ok(None)
     };
     if let Some(env) = node_options {
-        if let Err(why) = check(&node_options_words(env), true, &mut eval, &mut info) {
+        if let Err(why) = check(
+            &node_options_words(env),
+            true,
+            &mut eval,
+            &mut info,
+            &mut test,
+        ) {
             return Plan::Guest(why);
         }
     }
-    match check(args, false, &mut eval, &mut info) {
+    match check(args, false, &mut eval, &mut info, &mut test) {
         Err(why) => Plan::Guest(why),
+        Ok(_) if test && !eval => Plan::Host { script: None },
         Ok(Some(i)) if !eval && args.get(i).is_some_and(|s| s != "-") => Plan::Host {
             script: Some(args[i].clone()),
         },
@@ -186,6 +227,49 @@ pub fn plan(args: &[String], node_options: Option<&str>, stdin_tty: bool) -> Pla
         Ok(_) if stdin_tty => Plan::Guest("the REPL".into()),
         Ok(_) => Plan::Guest("a script on stdin".into()),
     }
+}
+
+/// The runners of HostExecInfo a command line needs besides `node`: `node --test` for node:test's runner and
+/// the options it passes on (`--test*`, `--experimental-test*`), `node --watch` for watch mode's (`--watch*`), in
+/// argv's options or NODE_OPTIONS'. A host that does not announce one runs such a command line as plain node (an older
+/// SDK: `node --test` without a script fails, `--watch` runs the program once), so the agent leaves it to the guest.
+pub fn runners_needed(args: &[String], node_options: Option<&str>) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    let env = node_options.map(node_options_words).unwrap_or_default();
+    for (opts, in_env) in [(&env[..], true), (args, false)] {
+        let mut i = 0;
+        while i < opts.len() {
+            let a = opts[i].as_str();
+            if a == "--" {
+                break;
+            }
+            if !a.starts_with('-') || a == "-" {
+                if in_env {
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            let (name, has_value) = a.split_once('=').map_or((a, false), |(n, _)| (n, true));
+            let runner = if name.starts_with("--test") || name.starts_with("--experimental-test") {
+                Some("node --test")
+            } else if name.starts_with("--watch") {
+                Some("node --watch")
+            } else {
+                None
+            };
+            if let Some(r) = runner
+                && !out.contains(&r)
+            {
+                out.push(r);
+            }
+            if WITH_VALUE.contains(&name) && !has_value {
+                i += 1;
+            }
+            i += 1;
+        }
+    }
+    out
 }
 
 /// The package a path is in (\`node_modules/<name>\` or \`node_modules/@scope/name\`).
@@ -414,6 +498,38 @@ mod tests {
     }
 
     #[test]
+    fn runners_needed_by_test_and_watch() {
+        assert!(runners_needed(&s(&["app.js", "--watch"]), None).is_empty());
+        assert!(runners_needed(&s(&["-r", "x", "--no-warnings", "app.js"]), None).is_empty());
+        assert_eq!(runners_needed(&s(&["--test"]), None), ["node --test"]);
+        assert_eq!(
+            runners_needed(
+                &s(&["--test-reporter", "spec", "--test-name-pattern=x", "test/"]),
+                None
+            ),
+            ["node --test"]
+        );
+        assert_eq!(
+            runners_needed(&s(&["--experimental-test-coverage", "t.js"]), None),
+            ["node --test"]
+        );
+        assert_eq!(
+            runners_needed(&s(&["--watch", "--watch-path=src", "a.js"]), None),
+            ["node --watch"]
+        );
+        assert_eq!(
+            runners_needed(&s(&["a.js"]), Some("--test-only")),
+            ["node --test"]
+        );
+        assert_eq!(
+            runners_needed(&s(&["--watch", "a.js"]), Some("--test-only")),
+            ["node --test", "node --watch"]
+        );
+        // A --require's value is not an option.
+        assert!(runners_needed(&s(&["-r", "--watch", "a.js"]), None).is_empty());
+    }
+
+    #[test]
     fn plans() {
         let host = |p: Option<&str>| Plan::Host {
             script: p.map(str::to_string),
@@ -529,8 +645,69 @@ mod tests {
             ),
             host(Some("a.js"))
         );
+        // Module hooks: yarn berry's PnP sets NODE_OPTIONS for the node processes it runs.
+        assert_eq!(
+            plan(&s(&["--loader", "ts-node/esm", "a.js"]), None, false),
+            host(Some("a.js"))
+        );
+        assert_eq!(
+            plan(
+                &s(&["a.js"]),
+                Some("--require /w/.pnp.cjs --experimental-loader /w/.pnp.loader.mjs"),
+                false
+            ),
+            host(Some("a.js"))
+        );
+        // node:test's runner (its arguments are patterns) and watch mode.
+        assert_eq!(plan(&s(&["--test"]), None, false), host(None));
+        assert_eq!(
+            plan(
+                &s(&[
+                    "--test",
+                    "--test-reporter",
+                    "spec",
+                    "--test-name-pattern=x",
+                    "test/"
+                ]),
+                None,
+                true
+            ),
+            host(None)
+        );
+        assert_eq!(
+            plan(
+                &s(&["--experimental-test-coverage", "--test"]),
+                Some("--test-only"),
+                false
+            ),
+            host(None)
+        );
+        assert_eq!(
+            plan(
+                &s(&["--test-only", "--test-force-exit", "t.js"]),
+                None,
+                false
+            ),
+            host(Some("t.js"))
+        );
+        assert_eq!(
+            plan(&s(&["--watch", "--watch-path=src", "a.js"]), None, false),
+            host(Some("a.js"))
+        );
+        assert_eq!(
+            plan(
+                &s(&["--watch-preserve-output", "--watch", "a.js"]),
+                None,
+                false
+            ),
+            host(Some("a.js"))
+        );
         assert!(matches!(
-            plan(&s(&["--watch", "a.js"]), None, false),
+            plan(&s(&["--watch"]), None, false),
+            Plan::Guest(_)
+        ));
+        assert!(matches!(
+            plan(&s(&["--check", "a.js"]), None, false),
             Plan::Guest(_)
         ));
         assert!(matches!(plan(&s(&[]), None, true), Plan::Guest(_)));
