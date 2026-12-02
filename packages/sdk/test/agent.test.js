@@ -565,7 +565,17 @@ test("a zero-length frame is a broken stream unless it is the preamble of an age
   a.push(a.hello("0000000000000002"));
   await a.until(() => events.length > 0);
   assert.deepEqual(events.map((e) => [e.session, e.final]), [[2, false]]);
-  assert.ok(logs.some((t) => /resynced: a frame cut short \(65556 bytes\) and the preamble of the next agent process \(\d+ zero bytes\) skipped/.test(t)), logs.join("\n"));
+  // 65552 bytes of body, 4 there: 65548 zeros completed it.
+  assert.ok(logs.some((t) => t === "the agent's stream resynced: a frame the last agent process cut short (65548 zero bytes completed it; it did not decode), then the preamble of the next agent process (983036 zero bytes) skipped"), logs.join("\n"));
+  // One that decodes once completed (an Output of the last session's process), and none cut: the preamble alone.
+  for (const [cut, want] of [[[12, 0, 0, 0, 0x84, 1, 0, 0, 0, 1, 2, 0], /cut short \(4 zero bytes completed it; what it carried went to the last session\), then the preamble of the next agent process \(1048580 zero bytes\)/], [[], /resynced: the preamble of the next agent process \(1048584 zero bytes\) skipped/]]) {
+    const before = events.length;
+    a.push(new Uint8Array(cut));
+    a.push(zeros((1 << 20) + 8));
+    a.push(a.hello(`000000000000000${3 + before}`));
+    await a.until(() => events.length > before);
+    assert.ok(logs.some((t) => want.test(t)), logs.join("\n"));
+  }
   await backend.dispose();
 });
 
@@ -618,7 +628,7 @@ test("the pod goes on with the agent's next session after the agent is killed", 
   assert.deepEqual(seen, [{ type: "overflow", path: `${state}/w` }]);
   writeFileSync(`${state}/w/f`, "x");
   while (!seen.some((e) => e.path === `${state}/w/f`)) await sleep(10);
-  assert.ok(logs.some((t) => /resynced: a frame cut short/.test(t)), logs.join("\n"));
+  assert.ok(logs.some((t) => /resynced: a frame the last agent process cut short/.test(t)), logs.join("\n"));
   await watcher.close();
   await pod.dispose();
   child.kill();

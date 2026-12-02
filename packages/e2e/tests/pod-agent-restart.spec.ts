@@ -36,6 +36,7 @@ for (const m of MODES) {
     expect(r.stress).toHaveLength(n);
     for (const s of r.stress) {
       expect(s.status).toBe('AGENT_RESTARTED');
+      expect(s.read).toMatch(/ reads, then AGENT_RESTARTED$/);
       expect(s.ok).toBe(true);
     }
     expect(r.events).toEqual(Array.from({ length: n + 1 }, (_, i) => [i + 2, false]));

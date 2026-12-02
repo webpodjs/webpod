@@ -570,6 +570,7 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
   // broken stream, as before.
   type Resync = { cut: number; buf: Uint8Array; error: unknown; confirmed: boolean };
   let resync = null as Resync | null;
+  const PREAMBLE = MAX_FRAME + 8;
   const PREAMBLE_MAX = MAX_FRAME + 16;
   const takeResync = (): boolean => {
     const r = resync!;
@@ -590,8 +591,10 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
       return false;
     }
     if (zeros < start || start > PREAMBLE_MAX) throw new ProtocolError("a zero-length frame that is not the agent's preamble");
-    const preamble = `the preamble of the next agent process (${start} zero bytes)`;
-    log("warn", `the agent's stream resynced: ${r.cut > 0 ? `a frame cut short (${r.cut} bytes) and ${preamble}` : preamble} skipped`);
+    // The preamble is PREAMBLE zero bytes: those it lacks here completed a frame the dead agent process cut short.
+    const completed = PREAMBLE - start;
+    const cut = completed <= 0 ? "" : `a frame the last agent process cut short (${completed} zero bytes completed it; ${r.cut > 0 ? "it did not decode" : "what it carried went to the last session"}), then `;
+    log("warn", `the agent's stream resynced: ${cut}the preamble of the next agent process (${start} zero bytes) skipped`);
     decoder = new FrameDecoder();
     decoder.push(r.buf.subarray(start));
     resync = null;

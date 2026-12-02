@@ -71,10 +71,20 @@
       await watcher.close();
       log(`basics: ${JSON.stringify(result)}`);
 
-      // Killed while it streams output.
+      // Killed while it streams output, and file reads (512 KiB frames: many writes each, so a kill often cuts one).
+      await pod.exec("sh", ["-c", "head -c 8000000 /dev/urandom > /tmp/big"]);
       const n = Number(q.get("n") ?? 20);
       result.stress = [];
       for (let i = 0; i < n; i++) {
+        const reads = (async () => {
+          for (let k = 0; ; k++) {
+            try {
+              await pod.fs.readFile("/tmp/big");
+            } catch (e) {
+              return `${k} reads, then ${e.code}`;
+            }
+          }
+        })();
         const p = pod.spawn("sh", ["-c", "yes | head -c 50000000"]);
         let bytes = 0;
         const reading = (async () => {
@@ -93,14 +103,15 @@
         await restarted(before + 1);
         const status = await exit;
         await reading;
+        const read = await reads;
         const ok = (await pod.exec("echo", ["ok"])).stdout === "ok\n";
-        result.stress.push({ bytes, status, ok, ms: Math.round(performance.now() - t) });
+        result.stress.push({ bytes, status, read, ok, ms: Math.round(performance.now() - t) });
         log(`stress ${i}: ${JSON.stringify(result.stress.at(-1))}`);
       }
       result.events = events.map((e) => [e.session, e.final]);
       // Each restart after a dead agent process starts with its preamble; some kills cut a frame short.
       result.resyncs = logs.filter((l) => /resynced/.test(l)).length;
-      result.cut = logs.filter((l) => /resynced: a frame cut short/.test(l)).length;
+      result.cut = logs.filter((l) => /resynced: a frame the last agent process cut short/.test(l)).length;
       await pod.dispose();
     } catch (e) {
       result.error = `${e?.name ?? "Error"}: ${e?.message ?? e}`;
