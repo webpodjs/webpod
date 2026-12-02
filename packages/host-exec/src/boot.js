@@ -234,5 +234,7 @@ export function fatal(ctx, err, fromPromise) {
   } catch { text = String(err?.stack ?? err); }
   const source = ctx.errorSource?.(err) ?? "";
   ctx.host.write(2, source + (typeof text === "string" ? text : String(err)) + "\n\nNode.js " + process.version + "\n");
-  ctx.loop.exit(ctx.exitInfo[2] ? ctx.exitInfo[1] : 1);
+  // _fatalException emitted 'exit' (node then exits without it again: the listeners ran twice).
+  ctx.loop.exiting = true;
+  ctx.host.exit(ctx.exitInfo[2] ? ctx.exitInfo[1] : 1);
 }
