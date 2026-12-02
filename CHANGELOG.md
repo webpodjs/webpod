@@ -59,6 +59,12 @@ every commit.
   time out (`keepAliveTimeout`: 72 s with fastify 5, about 5 s with express, koa, hono and h3), as
   did the tests that close their server in `afterAll` (jest, vitest). It holds the server's
   connections as node's does now, and `headersTimeout` and `requestTimeout` apply as in node.
+- **Uncaught errors in host processes**: an uncaught exception or an unhandled
+  rejection ran the process's `exit` listeners twice. And on Firefox an unhandled rejection whose
+  reason is an Error printed as "UnhandledPromiseRejection: This error originated..." without its
+  stack and properties (node tells an error by its own `stack`, which SpiderMonkey's errors do not
+  have), and one host mode cannot run (a native addon required in an async function: argon2,
+  bcrypt) exited 1 instead of running the process in the guest.
 
 ## v0.2.0 (2026-12-02)
 
