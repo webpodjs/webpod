@@ -123,10 +123,11 @@ acts as a shim when called as `node` or `webpod-hostexec`, and the guest's node 
 (`WEBPOD_GUEST_NODE`).
 
 - **Negotiation.** The agent names `host-exec` in Hello. A host that can run node in the page sends
-  HostExecInfo: its `runners` (`node`), and the path prefixes its processes see (`mounts`, minus
-  `excludes`, e.g. a workspace's local paths kept on the data disk). It may send it again when that
-  changes. Until the agent has one with `node` (and again after a Resume, or when the host goes),
-  every shim runs the guest's node.
+  HostExecInfo: its `runners` (`node`; `node --test` and `node --watch` when it runs node:test's
+  runner and watch mode), and the path prefixes its processes see (`mounts`, minus `excludes`,
+  e.g. a workspace's local paths kept on the data disk). It may send it again when that changes. Until
+  the agent has one with `node` (and again after a Resume, or when the host goes), every shim runs the
+  guest's node.
 - **Shim.** It runs the guest's node (`execv`, argv, env and stdin untouched) when `WEBPOD_NODE=guest`,
   `NODE_CHANNEL_FD` is set, a node option of argv or `NODE_OPTIONS` is not one host mode runs with
   (`--inspect*`, `--prof`, `--cpu-prof`, `--jitless`, `--check`, `--loader`, `-i`, unknown ones,...;
@@ -142,9 +143,11 @@ acts as a shim when called as `node` or `webpod-hostexec`, and the guest's node 
   `/run/webpod/hostexec.sock` (`WEBPOD_HOSTEXEC_SOCK`; mode 0666, the agent takes the caller's identity
   from SO_PEERCRED) and hands over argv, env, cwd, the resolved entry and its fds 0/1/2 (SCM_RIGHTS).
 - **Agent.** It answers a shim with Fallback at once when there is no host, no HostExecInfo with
-  `node`, the cwd or the entry is not under `mounts` (or is under `excludes`), or HostSpawn would be
-  larger than a frame. Otherwise it sends HostSpawn with an id of its own (pid, ppid, uid, gid, groups
-  and umask of the shim, which fds are terminals and their size).
+  `node`, an option of argv or `NODE_OPTIONS` is node:test's (`--test*`, `--experimental-test*`) or
+  watch mode's (`--watch*`) and the runners have no `node --test` or `node --watch` (a host from
+  before ran them as plain node), the cwd or the entry is not under `mounts` (or is under
+  `excludes`), or HostSpawn would be larger than a frame. Otherwise it sends HostSpawn with an id of
+  its own (pid, ppid, uid, gid, groups and umask of the shim, which fds are terminals and their size).
 - **Start or fall back.** The host answers HostStarted, or HostFallback (only before HostStarted): the
   shim then runs the guest's node, which finds stdin as it was.
 - **Stdin on demand.** The stdin credit starts at 0: the host grants it with HostStdinAck while the

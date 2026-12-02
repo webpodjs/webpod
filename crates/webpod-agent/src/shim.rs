@@ -226,6 +226,49 @@ pub fn plan(args: &[String], node_options: Option<&str>, stdin_tty: bool) -> Pla
     }
 }
 
+/// The runners of HostExecInfo a command line needs besides `node`: `node --test` for node:test's runner and
+/// the options it passes on (`--test*`, `--experimental-test*`), `node --watch` for watch mode's (`--watch*`), in
+/// argv's options or NODE_OPTIONS'. A host that does not announce one runs such a command line as plain node (an older
+/// SDK: `node --test` without a script fails, `--watch` runs the program once), so the agent leaves it to the guest.
+pub fn runners_needed(args: &[String], node_options: Option<&str>) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    let env = node_options.map(node_options_words).unwrap_or_default();
+    for (opts, in_env) in [(&env[..], true), (args, false)] {
+        let mut i = 0;
+        while i < opts.len() {
+            let a = opts[i].as_str();
+            if a == "--" {
+                break;
+            }
+            if !a.starts_with('-') || a == "-" {
+                if in_env {
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            let (name, has_value) = a.split_once('=').map_or((a, false), |(n, _)| (n, true));
+            let runner = if name.starts_with("--test") || name.starts_with("--experimental-test") {
+                Some("node --test")
+            } else if name.starts_with("--watch") {
+                Some("node --watch")
+            } else {
+                None
+            };
+            if let Some(r) = runner
+                && !out.contains(&r)
+            {
+                out.push(r);
+            }
+            if WITH_VALUE.contains(&name) && !has_value {
+                i += 1;
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
 /// The package a path is in (\`node_modules/<name>\` or \`node_modules/@scope/name\`).
 fn package_of(path: &str) -> Option<String> {
     let rest = &path[path.rfind("/node_modules/")? + "/node_modules/".len()..];
@@ -449,6 +492,38 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn runners_needed_by_test_and_watch() {
+        assert!(runners_needed(&s(&["app.js", "--watch"]), None).is_empty());
+        assert!(runners_needed(&s(&["-r", "x", "--no-warnings", "app.js"]), None).is_empty());
+        assert_eq!(runners_needed(&s(&["--test"]), None), ["node --test"]);
+        assert_eq!(
+            runners_needed(
+                &s(&["--test-reporter", "spec", "--test-name-pattern=x", "test/"]),
+                None
+            ),
+            ["node --test"]
+        );
+        assert_eq!(
+            runners_needed(&s(&["--experimental-test-coverage", "t.js"]), None),
+            ["node --test"]
+        );
+        assert_eq!(
+            runners_needed(&s(&["--watch", "--watch-path=src", "a.js"]), None),
+            ["node --watch"]
+        );
+        assert_eq!(
+            runners_needed(&s(&["a.js"]), Some("--test-only")),
+            ["node --test"]
+        );
+        assert_eq!(
+            runners_needed(&s(&["--watch", "a.js"]), Some("--test-only")),
+            ["node --test", "node --watch"]
+        );
+        // A --require's value is not an option.
+        assert!(runners_needed(&s(&["-r", "--watch", "a.js"]), None).is_empty());
     }
 
     #[test]
