@@ -497,6 +497,8 @@ struct DnsTcp {
 
 /// A guest DNS over TCP connection without a query for this long is closed.
 const DNS_TCP_IDLE: Duration = Duration::from_secs(30);
+/// The guest's DNS over TCP connections at once; more are refused.
+const MAX_DNS_TCP: usize = 16;
 /// The forwarder's receive window on its relay stream (answers are taken as they come).
 const DNS_WINDOW: usize = 64 * 1024;
 /// Why a host process's query has no data without a forwarder.
@@ -514,7 +516,7 @@ pub struct NetStack {
     /// The DNS server and its fake-IP table.
     pub dns: DnsServer,
     /// The upstream resolver of the records the gateway does not answer itself, and the
-    /// relay to it.
+    /// relay the routes last sent it to.
     dns_fwd: Option<(DnsForwarder, String)>,
     /// Where the answers of forwarded guest queries go.
     dns_reply_to: HashMap<u64, DnsReplyTo>,
@@ -1342,10 +1344,40 @@ impl NetStack {
     }
 
     /// Forward the records the gateway does not answer itself (SRV, TXT, MX, ...:
-    /// [`DnsServer::is_upstream`]) to `upstream` over DNS over TCP through relay `relay`,
-    /// for the guest and host processes; None: they have no data.
-    pub fn set_dns_forward(&mut self, upstream: Option<Target>, relay: &str) {
-        self.dns_fwd = upstream.map(|t| (DnsForwarder::new(t), relay.to_string()));
+    /// [`DnsServer::is_upstream`]) to `upstream` over DNS over TCP, for the guest and host
+    /// processes, while the routes send TCP to `upstream` through a relay ([`Router::route`], at
+    /// each query); None, or otherwise: they have no data.
+    pub fn set_dns_forward(&mut self, upstream: Option<Target>) {
+        self.dns_fwd = upstream.map(|t| (DnsForwarder::new(t), String::new()));
+    }
+
+    /// The relay the routes send the upstream resolver's TCP to, or why there is none (no
+    /// forwarder, a deny rule, `mode: "none"` without a route for it, ...).
+    fn dns_route(&self) -> Result<String, String> {
+        let Some((f, _)) = &self.dns_fwd else {
+            return Err(NO_UPSTREAM.into());
+        };
+        let t = f.upstream();
+        match self.router.route(t, Protocol::Tcp) {
+            Route::Relay(name) => Ok(name),
+            Route::Deny => Err(format!("the routes deny {}:{}", t.host, t.port)),
+            _ => Err(format!(
+                "the routes do not send {}:{} to a relay",
+                t.host, t.port
+            )),
+        }
+    }
+
+    /// Whether guest queries go upstream now ([`Self::dns_route`]); the relay is noted for the
+    /// forwarder's next stream.
+    fn dns_forwarding(&mut self) -> bool {
+        match (self.dns_route(), &mut self.dns_fwd) {
+            (Ok(name), Some((_, relay))) => {
+                *relay = name;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// A host process's query for name's records of type qtype (a reverse lookup is a PTR
@@ -1373,16 +1405,20 @@ impl NetStack {
                 return;
             }
         }
+        if !self.dns_forwarding() {
+            let reason = self.dns_route().err();
+            self.host_dns.push(HostAnswer {
+                reason,
+                ..answer(Err("ENODATA"))
+            });
+            return;
+        }
         match &mut self.dns_fwd {
             Some((f, _)) if self.dns.is_upstream(&name, qtype) => {
                 let mut ids = stream_ids(&mut self.next_id);
                 f.query(self.now, &name, qtype, DnsOrigin::Host(id), &mut ids);
             }
-            Some(_) => self.host_dns.push(answer(Err("ENODATA"))),
-            None => self.host_dns.push(HostAnswer {
-                reason: Some(NO_UPSTREAM.into()),
-                ..answer(Err("ENODATA"))
-            }),
+            _ => self.host_dns.push(answer(Err("ENODATA"))),
         }
     }
 
@@ -1999,8 +2035,12 @@ impl NetStack {
         if dst.addr == IpAddress::Ipv4(self.config.gateway_ip)
             && dst.port == 53
             && !to_host
-            && self.dns_fwd.is_some()
+            && self.dns_route().is_ok()
         {
+            if self.dns_tcp.len() >= MAX_DNS_TCP {
+                log::debug!("dns: more than {MAX_DNS_TCP} TCP connections from the guest, refused");
+                return;
+            }
             let mut socket = tcp::Socket::new(
                 tcp::SocketBuffer::new(vec![0; 4096]),
                 tcp::SocketBuffer::new(vec![0; 64 * 1024]),
@@ -2102,8 +2142,8 @@ impl NetStack {
     }
 
     fn service_udp(&mut self) {
+        let forward = self.dns_forwarding();
         let socket = self.sockets.get_mut::<udp::Socket>(self.dns_handle);
-        let forward = self.dns_fwd.is_some();
         // The largest answer the link takes in one frame.
         let link = self.config.mtu.saturating_sub(28).max(512);
         while let Ok((data, meta)) = socket.recv() {
@@ -2224,6 +2264,7 @@ impl NetStack {
     /// forwarded.
     fn read_dns_tcp(&mut self) {
         let now = self.now;
+        let forward = self.dns_forwarding();
         let handles: Vec<SocketHandle> = self.dns_tcp.keys().copied().collect();
         for h in handles {
             let socket = self.sockets.get_mut::<tcp::Socket>(h);
@@ -2248,7 +2289,7 @@ impl NetStack {
                 }
                 let msg: Vec<u8> = conn.rx.drain(..2 + len).skip(2).collect();
                 conn.last = now;
-                match self.dns.handle_query(&msg, true) {
+                match self.dns.handle_query(&msg, forward) {
                     DnsAction::Reply(r) => {
                         conn.out.extend_from_slice(&(r.len() as u16).to_be_bytes());
                         conn.out.extend_from_slice(&r);

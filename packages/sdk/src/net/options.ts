@@ -37,7 +37,9 @@ export interface NetworkOptions {
    * which the relay resolves. A and AAAA records stay the gateway's (fake IPs, so connections go by name through the
    * routes): they are taken out of the answers. The relay's operator and the upstream see the names asked, the
    * upstream the relay's address (not the user's); the relay's destination policy must allow `upstream`
-   * (docs/relay-protocol.md). `false`, or no relay: there are none (ENODATA, as for a name without such records).
+   * (docs/relay-protocol.md). `false`, or no relay: there are none (ENODATA, as for a name without such records);
+   * none either while the `routes` do not send TCP to `upstream` through the relay (a deny rule for it, `mode:
+   * "none"` without a route).
    */
   dns?: { upstream?: string } | false;
   /**

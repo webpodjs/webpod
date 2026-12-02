@@ -34,6 +34,7 @@ try {
     relay: { ...NETWORK, relay: relay("token"), dns: { upstream: q.get("dns") } },
     "relay-dns-off": { ...NETWORK, relay: relay("token"), dns: false },
     "relay-refused": { ...NETWORK, relay: relay("token2"), dns: { upstream: q.get("dns") } },
+    "relay-routes-deny": { ...NETWORK, routes: [...NETWORK.routes, { host: "127.0.0.1", via: "deny" }], relay: relay("token"), dns: { upstream: q.get("dns") } },
   };
   const hosts = new Map([[undefined, host0]]);
   const results = [];

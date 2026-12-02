@@ -63,7 +63,7 @@ interception without flags.
 | `mode` | `"browser"` (default) or `"none"`: HTTP, HTTPS and WebSocket are denied unless a route allows them; no relay default |
 | `corsProxy` | URL or `{ url, token? }` of a webpod CORS proxy, for `via: "cors-proxy"` routes |
 | `relay` | `{ url, token?, getToken? }`: an L4 relay; raw TCP goes through it by default. `getToken()` runs in the page and is called for each relay connection (also after the relay rejects an expired token) |
-| `dns` | `{ upstream? }` or `false`: with a relay, the upstream resolver of the records other than A and AAAA ("DNS" below); `upstream`: `"host:port"` (default `"9.9.9.9:53"`), `"[ipv6]:port"`, or a name the relay resolves. `false`: none |
+| `dns` | `{ upstream? }` or `false`: with a relay, the upstream resolver of the records other than A and AAAA ("DNS" below); `upstream`: `"host:port"` (default `"9.9.9.9:53"`), `"[ipv6]:port"`, or a name the relay resolves. `false`: none; none either while the routes do not send TCP to the upstream through the relay (a deny rule for it, `mode: "none"` without a route) |
 | `routes` | `[{ host?, ports?, protocol?, via, stripHeaders? }]`, first match wins. `host`: `example.com`, `*.example.com`, `10.0.0.0/8` or `*`; `ports`: one port or `[lo, hi]`; `protocol`: `http`, `tls`, `websocket`, `tcp`, `udp`; `via`: `fetch`, `websocket`, `cors-proxy`, `relay`, `deny`. `stripHeaders: "non-safelisted"` (with `via: "fetch"`): only CORS-safelisted request headers, so no preflight (registry.npmjs.org refuses preflights); all others, `Authorization` too, are dropped |
 | `lan`, `hostname` | join the page LAN of that name (see below); `lan: { name, allow }` limits what this guest may open connections to |
 | `mtu` | link MTU, default 65520 like the QEMU-Wasm engine's virtio-net `host_mtu` (both must match; large frames are about 3x faster than 1500 under TCG) |
@@ -84,12 +84,17 @@ tunnels HTTPS end to end instead of intercepting it.
 ### DNS
 
 The gateway answers A queries with fake IPs and AAAA with no data, whatever the name. With a relay
-(and `dns` not `false`), the other record types (SRV, TXT, MX, NS, CNAME, CAA, NAPTR, SOA, TLSA, ANY,
+(and `dns` not `false`, and routes that send TCP to the upstream through the relay, as by default
+in `mode: "browser"`: a deny rule for it, or `mode: "none"` without a route, turns it off), the
+other record types (SRV, TXT, MX, NS, CNAME, CAA, NAPTR, SOA, TLSA, ANY,
 and PTR of addresses it did not give) come from `dns.upstream` (default `9.9.9.9:53`, Quad9:
 Cloudflare's resolvers are out of reach of a relay on Cloudflare Workers) over DNS over TCP (RFC
 7766): one relay stream, opened at the first query and closed after 30 s without one, its queries
-pipelined; a query without an answer after 5 s fails (SERVFAIL), one whose stream closes goes once
-more on a new one. A and AAAA records are taken out of every answer (CNAMEs stay): the program
+pipelined; a query without an answer after 5 s fails (SERVFAIL), one whose stream ends goes once
+more on a new one (1 s later when it failed: the relay reconnects first). HTTPS and SVCB records
+stay without data (their address hints and ECH keys would take clients past the fake IPs and the TLS
+interception). At most 64 queries are in flight and 1024 questions wait; the guest has at most 16
+DNS over TCP connections to the gateway. A and AAAA records are taken out of every answer (CNAMEs stay): the program
 asks the gateway for the A of a name next and gets its fake IP, so its connections go by name
 through the routes and deny rules. Answers are cached by name and type for their TTL (at most 300
 s; NXDOMAIN and no data for the SOA's minimum, at most 60 s; 512 answers or 256 KiB in all) and

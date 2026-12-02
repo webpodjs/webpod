@@ -41,6 +41,8 @@ pub const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 pub const IDLE: Duration = Duration::from_secs(30);
 /// Queries in flight at once; more wait.
 pub const MAX_IN_FLIGHT: usize = 64;
+/// Questions waiting for room; more fail at once.
+pub const MAX_WAITING: usize = 1024;
 pub const MAX_TTL: u32 = 300;
 pub const MAX_NEGATIVE_TTL: u32 = 60;
 pub const CACHE_ENTRIES: usize = 512;
@@ -146,6 +148,8 @@ fn read_name(m: &[u8], mut pos: usize) -> Option<(String, usize)> {
     let mut labels: Vec<String> = Vec::new();
     let mut end = None;
     let mut hops = 0;
+    // Its length in wire form (labels and their length bytes), at most 255.
+    let mut length = 1;
     loop {
         let len = *m.get(pos)? as usize;
         if len & 0xc0 == 0xc0 {
@@ -165,11 +169,14 @@ fn read_name(m: &[u8], mut pos: usize) -> Option<(String, usize)> {
         if len == 0 {
             break;
         }
+        length += 1 + len;
+        if length > 255 {
+            return None;
+        }
         labels.push(String::from_utf8_lossy(m.get(pos..pos + len)?).into_owned());
         pos += len;
     }
-    let name = labels.join(".");
-    (name.len() <= 255).then_some((name, end.unwrap_or(pos)))
+    Some((labels.join("."), end.unwrap_or(pos)))
 }
 
 fn write_name(out: &mut Vec<u8>, name: &str) {
@@ -744,7 +751,7 @@ pub struct DnsForwarder {
     conn: Option<Conn>,
     in_flight: HashMap<u16, Pending>,
     by_key: HashMap<(String, u16), u16>,
-    waiting: VecDeque<((String, u16), Origin)>,
+    waiting: VecDeque<((String, u16), Vec<Origin>)>,
     cache: HashMap<(String, u16), Cached>,
     cache_bytes: usize,
     uses: u64,
@@ -855,7 +862,14 @@ impl DnsForwarder {
             }
         }
         if self.in_flight.len() >= MAX_IN_FLIGHT {
-            self.waiting.push_back((key, origin));
+            if let Some((_, origins)) = self.waiting.iter_mut().find(|(k, _)| *k == key) {
+                origins.push(origin);
+            } else if self.waiting.len() >= MAX_WAITING {
+                let why = format!("more than {MAX_WAITING} DNS questions waiting");
+                self.fail(&origin, &key, "ESERVFAIL", Some(why));
+            } else {
+                self.waiting.push_back((key, vec![origin]));
+            }
             return;
         }
         self.send_new(now, key, vec![origin], new_stream);
@@ -1105,8 +1119,10 @@ impl DnsForwarder {
                 }
             }
             self.by_key.clear();
-            for (key, o) in std::mem::take(&mut self.waiting) {
-                self.fail(&o, &key, "ESERVFAIL", Some(why.clone()));
+            for (key, origins) in std::mem::take(&mut self.waiting) {
+                for o in &origins {
+                    self.fail(o, &key, "ESERVFAIL", Some(why.clone()));
+                }
             }
             return;
         }
@@ -1169,10 +1185,13 @@ impl DnsForwarder {
             }
         }
         while self.in_flight.len() < MAX_IN_FLIGHT {
-            let Some((key, origin)) = self.waiting.pop_front() else {
+            let Some((key, origins)) = self.waiting.pop_front() else {
                 break;
             };
-            self.query(now, &key.0, key.1, origin, new_stream);
+            // The first asks, the others join it.
+            for o in origins {
+                self.query(now, &key.0, key.1, o, new_stream);
+            }
         }
         if self.in_flight.is_empty() && self.waiting.is_empty() && now >= self.last_query + IDLE {
             if let Some(c) = self.conn.take() {
@@ -1503,6 +1522,22 @@ mod tests {
                 RData::Name(ZONE.into())
             )]
         );
+        // A name longer than 255 bytes.
+        let long = [
+            "x".repeat(63),
+            "x".repeat(63),
+            "x".repeat(63),
+            "x".repeat(63),
+            "x".repeat(63),
+        ]
+        .join(".");
+        let m3 = Message {
+            id: 1,
+            flags: 0x8180,
+            question: Some((long, TYPE_TXT, CLASS_IN)),
+            ..Message::default()
+        };
+        assert_eq!(parse(&encode(&m3, 0)), None);
         // A pointer loop, a truncated message.
         let mut bad = w.clone();
         bad[w.len() - 1] = (w.len() - 2) as u8;
@@ -1772,6 +1807,61 @@ mod tests {
         assert_eq!(got[0].result, Err("ECONNREFUSED"));
         assert_eq!(got[0].reason.as_deref(), Some("relay: unreachable"));
         assert!(up.f.take_commands().is_empty());
+    }
+
+    #[test]
+    fn waiting_questions_join_and_are_bounded() {
+        let mut up = Up::new();
+        for i in 0..MAX_IN_FLIGHT {
+            up.ask(&format!("n{i}.t200.test"), TYPE_TXT, Origin::Host(i as u64));
+        }
+        let sent = up.sent();
+        // The same question twice while waiting: one entry.
+        up.ask("w.t200.test", TYPE_TXT, Origin::Host(1000));
+        up.ask("W.t200.test", TYPE_TXT, guest(7, 8, 512));
+        for i in 1..MAX_WAITING {
+            up.ask(
+                &format!("w{i}.t200.test"),
+                TYPE_TXT,
+                Origin::Host(2000 + i as u64),
+            );
+        }
+        assert!(up.host().is_empty());
+        // Full: the next fails at once.
+        up.ask("over.t200.test", TYPE_TXT, Origin::Host(9999));
+        let got = up.host();
+        assert_eq!((got[0].id, got[0].result.clone()), (9999, Err("ESERVFAIL")));
+        assert!(got[0].reason.as_ref().unwrap().contains("waiting"));
+        // Room: the waiting question goes, once, for both.
+        up.f.on_data(
+            up.now,
+            &answer_to(
+                &sent[0],
+                0,
+                vec![txt("n0.t200.test", 120, &["x"])],
+                vec![],
+                vec![],
+            ),
+        );
+        up.host();
+        up.poll();
+        let more = up.sent();
+        assert_eq!(more.len(), 1);
+        up.f.on_data(
+            up.now,
+            &answer_to(
+                &more[0],
+                0,
+                vec![txt("w.t200.test", 120, &["w"])],
+                vec![],
+                vec![],
+            ),
+        );
+        assert_eq!(
+            up.host().iter().map(|a| a.id).collect::<Vec<_>>(),
+            vec![1000]
+        );
+        assert_eq!(up.guest().len(), 1);
     }
 
     #[test]

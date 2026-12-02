@@ -357,10 +357,11 @@ The task that closes one updates this list when it is merged:
   come from the pod's resolver, the guest's: with a relay, an upstream resolver through it
   (`network.dns`, docs/deploy.md; the names asked go to the relay's operator and the upstream), the
   results as node's. A and AAAA records never come from there (`resolveAny` has none, `resolve4`
-  gives the fake IPs `dns.lookup` does). Without a relay, or with `network.dns: false`, there are
-  none: `ENODATA` (`ENOTFOUND` for a reverse lookup), so a `mongodb+srv://` connection string does
-  not resolve. `dns.setServers` changes nothing. `WEBPOD_NODE_TRACE=1` says why a query failed
-  when the pod is the cause (no resolver, the relay refused the upstream, no answer in 5 s).
+  gives the fake IPs `dns.lookup` does). Without a relay, with `network.dns: false`, or with routes
+  that deny the upstream, there are none: `ENODATA` (`ENOTFOUND` for a reverse lookup), so a
+  `mongodb+srv://` connection string does not resolve. `dns.setServers` changes nothing.
+  `WEBPOD_NODE_TRACE=1` says why a query failed when the pod is the cause (no resolver, the routes
+  deny the upstream, the relay refused it, no answer in 5 s).
 - Firefox delivers no `SharedArrayBuffer` over a `MessagePort` between Workers: there one crosses
   between threads only in `workerData` and the messages sent before the thread starts.
 - TLS between host processes (`https.get` of a host TLS server on the pod's localhost): the

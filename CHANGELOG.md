@@ -88,9 +88,10 @@ every commit.
   connections still go by name through the routes. The guest's UDP answers fit its query's size
   (truncated, TC), and the gateway answers DNS over TCP. The relay's destination policy must allow the
   upstream (`docs/relay-protocol.md`, "The pod's DNS resolver"); if it refuses, queries fail at once
-  (ESERVFAIL, the reason under `WEBPOD_NODE_TRACE=1`). The names go to the relay's operator and the
-  upstream, which sees the relay's address; `network.dns: false` keeps them in the pod
-  (`docs/deploy.md`).
+  (ESERVFAIL, the reason under `WEBPOD_NODE_TRACE=1`). It follows the routes: a deny rule for the
+  upstream, or `mode: "none"` without a route to it, turns it off. The names go to the relay's
+  operator and the upstream, which sees the relay's address; `network.dns: false` keeps them in the
+  pod (`docs/deploy.md`).
 
 ### Changed
 

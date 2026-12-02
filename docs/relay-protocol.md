@@ -177,7 +177,8 @@ as a name is resolved by the relay, as every `OPEN.host`. What operators must al
 host:port, in the relay's port policy and in the `allow` list of tokens that have one. A refused
 `OPEN` (`RST` 4) is not retried: the pod's queries fail at once (SERVFAIL) for 30 s and host
 processes get the reason. A deployment that must not see the names (or must not reach a public
-resolver) issues tokens whose `allow` leaves it out, or the app sets `network.dns: false`.
+resolver) issues tokens whose `allow` leaves it out, or the app sets `network.dns: false` (or a route
+that denies the upstream: the pod forwards only while its routes send that TCP to the relay).
 
 ## 6. Limits and audit
 

@@ -73,13 +73,14 @@ function report(label, list, results) {
   return failed;
 }
 
-// What reached the mock DNS server: never an A or AAAA question (those are the gateway's), and a question once
-// while its answer is cached (net-dns-records and net-dns-srv-then-connect ask for _sip._tcp.t200.test's SRV 4 times).
+// What reached the mock DNS server: never an A or AAAA question (those are the gateway's), a question once while
+// its answer is cached (net-dns-records and net-dns-srv-then-connect ask for _sip._tcp.t200.test's SRV 4 times), and
+// nothing of net-dns-routes-deny's.
 function dnsChecks(label, results) {
   if (!results.some((r) => r.name.startsWith("net-dns-"))) return 0;
   const addresses = dnsServer.queries.filter((q) => q.type === "A" || q.type === "AAAA");
-  const srv = dnsServer.count("_sip._tcp.t200.test", "SRV");
-  const errs = [...(addresses.length ? ["A / AAAA questions upstream: " + JSON.stringify(addresses)] : []), ...(srv > 1 ? ["_sip._tcp.t200.test SRV asked " + srv + " times"] : [])];
+  const srv = dnsServer.count("_sip._tcp.t200.test", "SRV"), denied = dnsServer.count("denied.t200.test", "TXT");
+  const errs = [...(addresses.length ? ["A / AAAA questions upstream: " + JSON.stringify(addresses)] : []), ...(srv > 1 ? ["_sip._tcp.t200.test SRV asked " + srv + " times"] : []), ...(denied ? ["denied.t200.test reached the upstream"] : [])];
   console.log((errs.length ? "FAIL " : "ok   ") + label + " net-dns-upstream (" + dnsServer.queries.length + " questions)" + errs.map((e) => "\n       " + e).join(""));
   dnsServer.queries.length = 0;
   return errs.length ? 1 : 0;

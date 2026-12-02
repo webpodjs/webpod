@@ -6,7 +6,9 @@ use std::net::Ipv4Addr;
 
 use common::{Ev, Harness};
 use webpod_net::dns_forward::{Message, RData, Record, encode, parse};
-use webpod_net::{EgressError, EgressErrorKind, Route, Router, StreamId, Target};
+use webpod_net::{
+    EgressError, EgressErrorKind, HostMatch, Protocol, Route, Router, Rule, StreamId, Target,
+};
 
 const TYPE_A: u16 = 1;
 const TYPE_PTR: u16 = 12;
@@ -104,13 +106,10 @@ fn forwarding() -> Harness {
     };
     let mut h = Harness::new(router);
     h.egress.streams_supported = true;
-    h.stack.set_dns_forward(
-        Some(Target {
-            host: "9.9.9.9".into(),
-            port: 53,
-        }),
-        "edge",
-    );
+    h.stack.set_dns_forward(Some(Target {
+        host: "9.9.9.9".into(),
+        port: 53,
+    }));
     h
 }
 
@@ -364,4 +363,81 @@ fn queries_wait_for_the_relay_and_fail_with_why_when_it_refuses() {
         Some("the relay refused 9.9.9.9:53: relay: denied: port 53")
     );
     assert_eq!(h.stack.stream_capacity(id), 0);
+}
+
+#[test]
+fn the_routes_decide_whether_queries_go_upstream() {
+    let upstream = || {
+        Some(Target {
+            host: "9.9.9.9".into(),
+            port: 53,
+        })
+    };
+    // A deny rule that takes in the upstream (here every host): no forwarding, for the guest and
+    // host processes alike.
+    let mut router = Router {
+        default_tcp: Route::Relay("edge".into()),
+        ..Router::default()
+    };
+    router.rules.push(Rule {
+        host: HostMatch::Any,
+        ports: None,
+        protocol: None,
+        route: Route::Deny,
+    });
+    let mut h = Harness::new(router);
+    h.egress.streams_supported = true;
+    h.stack.set_dns_forward(upstream());
+    let s = h.udp_bind(40205);
+    h.udp_send(s, (GATEWAY, 53), &query(1, "t200.test", TYPE_TXT, None));
+    let m = guest_answer(&mut h, s);
+    assert_eq!((m.rcode(), m.answers.len()), (0, 0));
+    h.stack.host_query(1, "t200.test", TYPE_TXT);
+    let got = h.stack.take_host_dns();
+    assert_eq!(got[0].result, Err("ENODATA"));
+    assert_eq!(got[0].reason.as_deref(), Some("the routes deny 9.9.9.9:53"));
+    h.run(20);
+    assert!(opens(&h).is_empty(), "{:?}", h.egress.events);
+
+    // As mode "none": TCP denied by default; a route for the upstream opens it, through its relay.
+    let mut router = Router {
+        default_http: Route::Deny,
+        default_tls: Route::Deny,
+        ..Router::default()
+    };
+    let mut h = Harness::new(router.clone());
+    h.stack.set_dns_forward(upstream());
+    h.stack.host_query(1, "t200.test", TYPE_TXT);
+    assert_eq!(
+        h.stack.take_host_dns()[0].reason.as_deref(),
+        Some("the routes deny 9.9.9.9:53")
+    );
+    router.rules.push(Rule {
+        host: HostMatch::parse("9.9.9.9"),
+        ports: Some((53, 53)),
+        protocol: Some(Protocol::Tcp),
+        route: Route::Relay("dns".into()),
+    });
+    let mut h = Harness::new(router);
+    h.egress.streams_supported = true;
+    h.stack.set_dns_forward(upstream());
+    h.stack.host_query(1, "t200.test", TYPE_TXT);
+    h.run_until(|h| !opens(h).is_empty());
+    assert_eq!(opens(&h)[0].1, Route::Relay("dns".into()));
+}
+
+#[test]
+fn guest_dns_over_tcp_connections_are_bounded() {
+    let mut h = forwarding();
+    let conns: Vec<_> = (0..17).map(|_| h.connect_start(GATEWAY, 53)).collect();
+    h.run(40);
+    let open = conns
+        .iter()
+        .filter(|c| {
+            h.sockets
+                .get::<smoltcp::socket::tcp::Socket>(**c)
+                .may_send()
+        })
+        .count();
+    assert_eq!(open, 16);
 }

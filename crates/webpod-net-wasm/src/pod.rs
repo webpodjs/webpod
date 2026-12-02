@@ -187,10 +187,11 @@ impl NetPod {
         let cors_token = get_str(&cors, "token");
         let relay = get(&network, "relay");
         let relay_url = get_str(&relay, "url");
-        // { upstream? } | false: only through the relay.
+        // { upstream? } | false: only through the relay, while the routes send the upstream's TCP
+        // there (not with mode "none" unless a route does).
         let dns = get(&network, "dns");
         let dns_upstream = match (&relay_url, dns.as_bool()) {
-            (Some(_), None) if !none => Some(upstream_target(
+            (Some(_), None) => Some(upstream_target(
                 &get_str(&dns, "upstream").unwrap_or_else(|| DEFAULT_DNS_UPSTREAM.into()),
             )?),
             _ => None,
@@ -266,7 +267,7 @@ impl NetPod {
 
         let mut stack = NetStack::new(config, router);
         stack.set_tls_interceptor(Some(tls));
-        stack.set_dns_forward(dns_upstream, "relay");
+        stack.set_dns_forward(dns_upstream);
         stack.set_lan_allow(lan_allow.as_deref());
         Ok(NetPod {
             stack,
