@@ -50,6 +50,22 @@ const WITH_VALUE: &[&str] = &[
     // node.cc's.env files: boot.js reads them.
     "--env-file",
     "--env-file-if-exists",
+    // node:test's runner (--test) and what it passes on to its children; watch mode (--watch).
+    "--test-reporter",
+    "--test-reporter-destination",
+    "--test-name-pattern",
+    "--test-skip-pattern",
+    "--test-concurrency",
+    "--test-timeout",
+    "--test-shard",
+    "--test-coverage-include",
+    "--test-coverage-exclude",
+    "--test-coverage-branches",
+    "--test-coverage-functions",
+    "--test-coverage-lines",
+    "--experimental-test-isolation",
+    "--watch-path",
+    "--watch-kill-signal",
 ];
 const FLAGS: &[&str] = &[
     "--enable-source-maps",
@@ -70,6 +86,15 @@ const FLAGS: &[&str] = &[
     // tuning (the image's node wrapper adds them); nothing to do on the host.
     "--no-maglev",
     "--no-sparkplug",
+    "--test",
+    "--test-only",
+    "--test-force-exit",
+    "--test-update-snapshots",
+    "--experimental-test-coverage",
+    "--experimental-test-snapshots",
+    "--experimental-test-module-mocks",
+    "--watch",
+    "--watch-preserve-output",
 ];
 /// \`--opt=v\` only (V8 tuning the host ignores).
 const WITH_EQUALS: &[&str] = &[
@@ -128,10 +153,13 @@ pub fn plan(args: &[String], node_options: Option<&str>, stdin_tty: bool) -> Pla
     let mut eval = false;
     // --version and the like: nothing to run, no REPL nor stdin either.
     let mut info = false;
+    // --test: node:test's runner, whose arguments are the test files' patterns (no script, nor stdin).
+    let mut test = false;
     let check = |opts: &[String],
                  in_env: bool,
                  eval: &mut bool,
-                 info: &mut bool|
+                 info: &mut bool,
+                 test: &mut bool|
      -> Result<Option<usize>, String> {
         let mut i = 0;
         while i < opts.len() {
@@ -154,6 +182,9 @@ pub fn plan(args: &[String], node_options: Option<&str>, stdin_tty: bool) -> Pla
             if matches!(name, "-e" | "--eval" | "-p" | "--print") {
                 *eval = true;
             }
+            if name == "--test" && !has_value {
+                *test = true;
+            }
             if WITH_VALUE.contains(&name) {
                 if !has_value {
                     i += 1;
@@ -173,12 +204,19 @@ pub fn plan(args: &[String], node_options: Option<&str>, stdin_tty: bool) -> Pla
         Ok(None)
     };
     if let Some(env) = node_options {
-        if let Err(why) = check(&node_options_words(env), true, &mut eval, &mut info) {
+        if let Err(why) = check(
+            &node_options_words(env),
+            true,
+            &mut eval,
+            &mut info,
+            &mut test,
+        ) {
             return Plan::Guest(why);
         }
     }
-    match check(args, false, &mut eval, &mut info) {
+    match check(args, false, &mut eval, &mut info, &mut test) {
         Err(why) => Plan::Guest(why),
+        Ok(_) if test && !eval => Plan::Host { script: None },
         Ok(Some(i)) if !eval && args.get(i).is_some_and(|s| s != "-") => Plan::Host {
             script: Some(args[i].clone()),
         },
@@ -529,8 +567,56 @@ mod tests {
             ),
             host(Some("a.js"))
         );
+        // node:test's runner (its arguments are patterns) and watch mode.
+        assert_eq!(plan(&s(&["--test"]), None, false), host(None));
+        assert_eq!(
+            plan(
+                &s(&[
+                    "--test",
+                    "--test-reporter",
+                    "spec",
+                    "--test-name-pattern=x",
+                    "test/"
+                ]),
+                None,
+                true
+            ),
+            host(None)
+        );
+        assert_eq!(
+            plan(
+                &s(&["--experimental-test-coverage", "--test"]),
+                Some("--test-only"),
+                false
+            ),
+            host(None)
+        );
+        assert_eq!(
+            plan(
+                &s(&["--test-only", "--test-force-exit", "t.js"]),
+                None,
+                false
+            ),
+            host(Some("t.js"))
+        );
+        assert_eq!(
+            plan(&s(&["--watch", "--watch-path=src", "a.js"]), None, false),
+            host(Some("a.js"))
+        );
+        assert_eq!(
+            plan(
+                &s(&["--watch-preserve-output", "--watch", "a.js"]),
+                None,
+                false
+            ),
+            host(Some("a.js"))
+        );
         assert!(matches!(
-            plan(&s(&["--watch", "a.js"]), None, false),
+            plan(&s(&["--watch"]), None, false),
+            Plan::Guest(_)
+        ));
+        assert!(matches!(
+            plan(&s(&["--check", "a.js"]), None, false),
             Plan::Guest(_)
         ));
         assert!(matches!(plan(&s(&[]), None, true), Plan::Guest(_)));
