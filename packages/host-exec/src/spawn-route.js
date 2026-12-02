@@ -30,6 +30,9 @@ const SHELLS = new Set(["sh", "bash", "dash"]);
 export const NODE_OPTIONS_WITH_VALUE = new Set(["-e", "--eval", "-p", "--print", "-r", "--require", "--import", "--input-type", "-C", "--conditions", "--title", "--disable-warning", "--unhandled-rejections", "--dns-result-order", "--experimental-default-type", "--redirect-warnings", "--env-file", "--env-file-if-exists"]);
 export const NODE_OPTIONS_FLAGS = new Set(["--enable-source-maps", "--no-warnings", "--trace-warnings", "--no-deprecation", "--trace-deprecation", "--throw-deprecation", "--pending-deprecation", "--trace-uncaught", "--preserve-symlinks", "--preserve-symlinks-main", "--experimental-require-module", "--no-experimental-require-module", "--experimental-detect-module", "--no-experimental-detect-module", "--experimental-import-meta-resolve", "--no-maglev", "--no-sparkplug"]);
 export const NODE_OPTIONS_WITH_EQUALS = new Set(["--invocation-count-for-turbofan", "--invocation-count-for-osr", "--max-old-space-size", "--max-semi-space-size", "--stack-size"]);
+// Options that print and exit (boot.js prints them as node does), on the command line only: NODE_OPTIONS may not have
+// them (node says so, in the guest). --v8-options prints the engine's flags: the guest's V8.
+export const NODE_INFO_OPTIONS = new Set(["-v", "--version", "-h", "--help", "--completion-bash"]);
 
 /** NODE_OPTIONS' words as node splits them (ParseNodeOptionsEnvVar): at spaces, a double-quoted part one word, a
  * backslash in it escaping the next character. */
@@ -60,7 +63,7 @@ export function guestNodeOption(args, nodeOptions) {
       let name = eq > 0 ? a.slice(0, eq) : a;
       if (name === "-pe") name = "-e";
       if (NODE_OPTIONS_WITH_VALUE.has(name)) { if (eq < 0) i++; continue; }
-      if (eq < 0 ? NODE_OPTIONS_FLAGS.has(name) : NODE_OPTIONS_WITH_EQUALS.has(name)) continue;
+      if (eq < 0 ? NODE_OPTIONS_FLAGS.has(name) || (!inEnv && NODE_INFO_OPTIONS.has(name)) : NODE_OPTIONS_WITH_EQUALS.has(name)) continue;
       return "node option " + name + (inEnv ? " (NODE_OPTIONS)" : "");
     }
     return null;

@@ -9,6 +9,8 @@ import type { BackendSpawnRequest } from "../types.js";
 const WITH_VALUE = new Set(["-e", "--eval", "-p", "--print", "-r", "--require", "--import", "--input-type", "-C", "--conditions", "--title", "--disable-warning", "--unhandled-rejections", "--dns-result-order", "--experimental-default-type", "--redirect-warnings", "--env-file", "--env-file-if-exists"]);
 const FLAGS = new Set(["--enable-source-maps", "--no-warnings", "--trace-warnings", "--no-deprecation", "--trace-deprecation", "--throw-deprecation", "--pending-deprecation", "--trace-uncaught", "--preserve-symlinks", "--preserve-symlinks-main", "--experimental-require-module", "--no-experimental-require-module", "--experimental-detect-module", "--no-experimental-detect-module", "--experimental-import-meta-resolve", "--no-maglev", "--no-sparkplug"]);
 const WITH_EQUALS = new Set(["--invocation-count-for-turbofan", "--invocation-count-for-osr", "--max-old-space-size", "--max-semi-space-size", "--stack-size"]);
+/** Options that print and exit (host-exec's boot prints them as node does), on the command line only (not NODE_OPTIONS). */
+const INFO = new Set(["-v", "--version", "-h", "--help", "--completion-bash"]);
 
 /** NODE_OPTIONS' words as node splits them: at spaces, a double-quoted part one word, a backslash in it escaping the next character. */
 function nodeOptionsWords(text: string): string[] {
@@ -51,7 +53,7 @@ function guestNodeOption(args: string[], nodeOptions: string | undefined): strin
         if (eq < 0) i++;
         continue;
       }
-      if (eq < 0 ? FLAGS.has(name) : WITH_EQUALS.has(name)) continue;
+      if (eq < 0 ? FLAGS.has(name) || (!inEnv && INFO.has(name)) : WITH_EQUALS.has(name)) continue;
       return `node option ${name}${inEnv ? " (NODE_OPTIONS)" : ""}`;
     }
     return null;
