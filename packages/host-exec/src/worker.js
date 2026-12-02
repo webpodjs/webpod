@@ -408,7 +408,8 @@ async function boot(m) {
     check();
   };
   host.endFd = (fd) => { if (fdPipes.has(fd) && !fdEnded.has(fd)) { fdEnded.add(fd); sink({ type: "fd-end", fd }); } };
-  host.closeFd = (fd) => { host.endFd(fd); fdPipes.delete(fd); };
+  // A close is that and more: what the owner writes there goes nowhere now (its writes fail with EPIPE: fd-closed).
+  host.closeFd = (fd) => { if (!fdPipes.has(fd)) return; host.endFd(fd); fdPipes.delete(fd); sink({ type: "fd-closed", fd }); };
   // The owner's raw mode for a terminal fd (setRawMode).
   host.setRawMode = (fd, raw) => sink({ type: "tty", fd, raw: !!raw });
   // fd 1 / 2 with no reader any more (out-closed): writes fail with EPIPE.
@@ -635,6 +636,7 @@ async function boot(m) {
       chan.port1.onmessage = ({ data: x }) => {
         if (x.type === "out") out(x.fd, x.data);
         else if (x.type === "fd-end") { if (o.stdio[x.fd] === "pipe" && x.fd > 2) endOf(x.fd); }
+        else if (x.type === "fd-closed") { if (o.stdio[x.fd] === "pipe" && x.fd > 2) ev.onclosed?.(x.fd); }
         else if (x.type === "exit") finish(x.code ?? null, x.signal ?? null);
         else if ((x.type === "ipc" || x.type === "ipc-end") && ipc) ipc.receive(x);
         else if (x.type === "fallback") fellBack(x);
@@ -690,6 +692,8 @@ async function boot(m) {
         endedStdin = true;
         if (guest) chan.port1.postMessage({ type: "stdin-end" }); else if (stdin) writes = writes.then(() => stdin.close());
       },
+      // This process closed its end of the child's pipe at fd 3 and up: the child's writes there fail with EPIPE.
+      closed: (fd) => { if (fd > 2 && fdWriters.has(fd)) chan.port1.postMessage({ type: "fd-closed", fd }); },
       kill,
       ...(ipc ? { ipc } : {}),
     };
@@ -916,6 +920,8 @@ async function boot(m) {
       s.port.onmessage = ({ data: x }) => {
         if ((x?.type === "ipc" || x?.type === "ipc-end") && channel) channel.receive(x);
         else if (x?.type === "signal") host.kill(host.pid, x.signal);
+        // The owner closed its end of a pipe at fd 3 and up: writes there fail with EPIPE (a socketpair's).
+        else if (x?.type === "fd-closed") host.outClosed[x.fd] = true;
       };
       if (channel) host.ipc = (fd) => (fd === s.ipc ? channel : null);
     }

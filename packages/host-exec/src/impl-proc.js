@@ -59,7 +59,7 @@ Object.assign(impls, {
       // The parent's end of a child's fd: its stdin, or a pipe at fd 3 and up (both ways), takes writes.
       sinkClosed() {
         if (this.sock) return this.closed || this.sock.closed;
-        return this.closed || (this.ipc ? !!this.ipcEnded : this.stdio ? !!ctx.host.outClosed?.[this.fdNo] : !this.child || this.fdNo === 1 || this.fdNo === 2);
+        return this.closed || (this.ipc ? !!this.ipcEnded : this.stdio ? !!ctx.host.outClosed?.[this.fdNo] : !this.child || this.fdNo === 1 || this.fdNo === 2 || !!this.peerClosed);
       }
       sink(bytes, req) {
         if (this.sock) return this.sockWrite(bytes, req);
@@ -108,7 +108,8 @@ Object.assign(impls, {
         this.ipc?.end();
         // A pipe at fd 3 and up closed ends it for the other side too, as a socketpair end's close: the child's reads, or (in
         // the child) the parent's (fd-end).
-        if (this.fdNo > 2) { if (this.stdio) ctx.host.closeFd?.(this.fdNo); else if (!this.shut) this.child?.end(this.fdNo); }
+        // And its reads gone, the other side's writes fail with EPIPE from then on (a socketpair end's close, not a shutdown).
+        if (this.fdNo > 2) { if (this.stdio) ctx.host.closeFd?.(this.fdNo); else { if (!this.shut) this.child?.end(this.fdNo); this.child?.closed?.(this.fdNo); } }
         this.sock?.close();
         this.server?.close();
         // libuv removes the socket file of a pipe it bound.
@@ -200,6 +201,8 @@ Object.assign(impls, {
         const child = host().spawn({ file: options.file, args: options.args ?? [], cwd: options.cwd ?? ctx.host.cwd, env: env(options.envPairs), stdio, detached: !!options.detached }, {
           ondata: (fd, bytes) => ctx.loop.callback(() => pipes[fd]?.deliver(bytes)),
           onend: (fd) => ctx.loop.callback(() => pipes[fd]?.deliver(-4095)),
+          // The child closed its end of a pipe at fd 3 and up: this side's writes fail with EPIPE.
+          onclosed: (fd) => ctx.loop.callback(() => { if (pipes[fd]) pipes[fd].peerClosed = true; }),
           onexit: (code, signal) => ctx.loop.callback(() => { this.running = false; this.live(); this.onexit?.(code ?? 0, signal ?? null); }),
         });
         if (child.error) {
