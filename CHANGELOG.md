@@ -59,19 +59,21 @@ every commit.
   (`docs/host-exec.md`, "Known gaps"); a process's locks are removed when it ends, node:sqlite's too.
   The bench's drizzle-orm and prisma app: `npm ci` 5.3 s (380 s in the guest), its run 1.5 s (81 s).
 
-- **Host processes: yarn berry with PnP, corepack, workspaces**: yarn 4's node processes
-  run on the host with PnP too: `--experimental-loader` and `--loader` are host options now (on the
-  command line and in `NODE_OPTIONS`, where yarn puts `--require.pnp.cjs --experimental-loader
-.pnp.loader.mjs`), worker threads take `NODE_OPTIONS` as node's do, a `#!/bin/sh` script that only
-  `exec`s node (yarn's `PATH` wrappers) starts that node on the host, and `process.versions` takes
-  yarn's `pnp`. corepack's downloads pass their hash check (a `crypto.Hash` piped into gave a wrong
-  digest). yarn install, node, run, dlx and workspaces foreach, a vite build under PnP, corepack's pnpm
-  10 and `corepack use pnpm@11`, pnpm and npm workspaces give native node's output
-  (`packages/host-exec/test/fixtures/pm`). corepack runs on the host: the release's read-only tree has
-  it, with the image's links in `/usr/local/bin` (npm's too), and its pnpm and yarn shims run there once
-  `corepack enable` linked them; that command, as any process that writes to the tree before anything
-  visible happened, runs in the guest. corepack's pnpm 12 is `@pnpm/wasm` with `WEBPOD_HOST_PNPM_WASM=1`, as
-  pnpm 12 installed by npm. The `node-fast` image's fallback table has `nx` (its wasm build has no
+- **Host processes: yarn berry with PnP, corepack, workspaces**: yarn 4's node
+  processes run on the host with PnP too: `--experimental-loader` and `--loader` are host options
+  now (on the command line and in `NODE_OPTIONS`, where yarn puts `--require.pnp.cjs
+  --experimental-loader.pnp.loader.mjs`), worker threads take `NODE_OPTIONS` as node's do, a
+  `#!/bin/sh` script that only `exec`s node (yarn's `PATH` wrappers) starts that node on the host,
+  and `process.versions` takes yarn's `pnp`. corepack's downloads pass their hash check (a
+  `crypto.Hash` piped into gave a wrong digest). yarn install, node, run, dlx and workspaces
+  foreach, a vite build under PnP, corepack's pnpm 10 and `corepack use pnpm@11`, pnpm and npm
+  workspaces give native node's output (`packages/host-exec/test/fixtures/pm`). corepack runs on the
+  host: the release's read-only tree has it, with the image's links in `/usr/local/bin` (npm's too;
+  2,021 files and 11.7 MB, 57 and 0.6 MB more, which an earlier host-exec cannot read: a tree goes
+  with its release's host-exec), and its pnpm and yarn shims run there once `corepack enable` linked
+  them; that command, as any process that writes to the tree before anything visible happened, runs
+  in the guest. corepack's pnpm 12 is `@pnpm/wasm` with `WEBPOD_HOST_PNPM_WASM=1`, as pnpm 12
+  installed by npm. The `node-fast` image's fallback table has `nx` (its wasm build has no
   `WorkspaceContext`).
 
 ### Changed
