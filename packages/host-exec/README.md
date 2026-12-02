@@ -74,9 +74,11 @@ keeps its stores in an AsyncContextFrame that timers, nextTick, queueMicrotask a
 does there is done here: the frame is a variable (`internalBinding('async_context_frame')`), `Promise.prototype.then`
 binds its callbacks to the frame it was called in (`src/acf-frame.js`, before node's primordials take it), a binding's
 request or handle calls back in the frame it was made in, and since an async function resumed from an await calls no
-`then()`, sources are rewritten (`src/acf-rewrite.js`): each `await`, an async generator's `yield`, `catch`, `finally` and
-`for await` restore the frame, without a microtask more. CommonJS, ES modules, scripts, vm code, the Function constructor
-and `eval("...")` string literals (webpack's eval devtools) are rewritten as they load, node's own lib at build time. Rewritten
+`then()`, sources are rewritten (`src/acf-rewrite.js`): each `await` sets the frame it was in once its operand was
+evaluated again, and so do `catch` and `finally` after an await that threw and `for await` after each of its own
+awaits, as in node and without a microtask more (an async generator resumes in the frame of the `next()` that resumes
+it, as in node). CommonJS, ES modules, scripts, vm code, the Function constructor and `eval("...")` string literals
+(webpack's eval devtools) are rewritten as they load, node's own lib at build time. Rewritten
 sources of 8 KB and more are cached by path, size and a hash of the text under `$WEBPOD_ACF_CACHE` (default
 `/workspace/.webpod/cache/acf`). `WEBPOD_ACF=0` turns it all off. `WEBPOD_HOST_STATS` reports the rewrite (`acf`: sources
 parsed, from the cache, bytes, ms). `test/bench` (`run.mjs --project test/bench test/, after `node

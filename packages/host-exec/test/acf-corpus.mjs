@@ -49,6 +49,6 @@ const check = (p) => {
 };
 for (const d of process.argv.slice(2)) walk(d);
 const mb = (n) => (n / 1e6).toFixed(1) + " MB";
-console.log(stats.files + " files (" + mb(stats.bytes) + "), " + stats.candidates + " with await or yield, " + stats.rewritten + " rewritten, " + stats.unparsed + " not parsed by acorn (left as they are), growth " + mb(stats.growth) + ", " + Math.round(stats.ms) + " ms of rewriting");
+console.log(stats.files + " files (" + mb(stats.bytes) + "), " + stats.candidates + " with await, " + stats.rewritten + " rewritten, " + stats.unparsed + " not parsed by acorn (left as they are), growth " + mb(stats.growth) + ", " + Math.round(stats.ms) + " ms of rewriting");
 for (const b of stats.broken) console.log("BROKEN " + b);
 process.exit(stats.broken.length ? 1 : 0);

@@ -12,7 +12,8 @@ const nodeSrc = process.env.NODE_SRC || join(process.env.WEBPOD_CACHE_DIR || joi
 const acorn = await import(join(nodeSrc, 'deps/acorn/acorn/dist/acorn.mjs'));
 const require = createRequire(import.meta.url);
 const ACF = require('internal/async_context_frame');
-globalThis.__wp_acf = { c: () => ACF.current(), r: (f, v) => { ACF.set(f); return v; }, s: (f) => { ACF.set(f); }, t: (x) => x };
+const none = {};
+globalThis.__wp_acf = { c: () => ACF.current(), k: (f) => { if (f !== none) ACF.set(f); return none; }, v: (x) => x, t: (x) => x, n: none };
 let n = 0, failed = 0;
 const rewrite = (src, module) => {
   if (!ACF_HINT.test(src)) return src;

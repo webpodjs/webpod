@@ -365,8 +365,9 @@ Object.assign(impls, {
       } : { MetaProperty: meta, AssignmentExpression: assigned, UpdateExpression: assigned });
       // A top-level await: a yield of its operand, which instantiate's run awaits (after the edits above: its closing
       // parentheses come first where they end together). A top-level for await is not rewritten (forAwait).
-      // AsyncLocalStorage across await (impl-acf.js): the yield takes the frame before and sets it again after, as the
-      // rewrite does for an await (acf-rewrite.js, here without the module's top level, which is this one's).
+      // AsyncLocalStorage across await (impl-acf.js): the yield takes the frame once its operand is evaluated and sets
+      // it again after, as the rewrite does for an await (acf-rewrite.js, which leaves this module's top-level awaits
+      // to this one, and gives it its __wp_f and its top-level catch / finally).
       const acfOn = !!ctx.acf?.enabled;
       let forAwait = false;
       if (tla) {
@@ -375,14 +376,13 @@ Object.assign(impls, {
           Function() {},
           AwaitExpression(n, st, c) {
             // The keyword only: what is between it and the operand stays (await (x): the operand's parentheses).
-            edits.push([n.start, n.start + 5, (acfOn ? "__wp_acf.r(__wp_f = __wp_acf.c(), " : "") + "(yield ("], [n.end, n.end, acfOn ? ")))" : "))"]);
+            edits.push([n.start, n.start + 5, acfOn ? "__wp_acf.v((yield __wp_acf.v((" : "(yield ("], [n.end, n.end, acfOn ? "), __wp_f = __wp_acf.c())), __wp_f = __wp_acf.k(__wp_f))" : "))"]);
             c(n.argument, st);
           },
           ForOfStatement(n, st, c) { if (n.await) forAwait = true; w.base.ForOfStatement(n, st, c); },
         });
       }
       edits.push(...(ctx.acf?.edits(src, ast, { topLevel: false }) ?? []));
-      if (tla && acfOn) { const at = src.startsWith("#!") ? src.indexOf("\n") + 1 || src.length : 0; edits.push([at, at, "var __wp_f = __wp_acf.c();"]); }
       let body = applyFromEnd(src, edits);
       if (body.startsWith("#!")) body = "//" + body.slice(2);
       const getters = [...locals].map(([e, l]) => JSON.stringify(e) + ": () => " + l).join(", ");
