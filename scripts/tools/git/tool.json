@@ -21,7 +21,7 @@
   ],
   "notes": [
     "Built from the release tarball with zlib, without HTTP(S) (curl, expat), OpenSSL, Perl, Python, Tcl/Tk, translations, iconv, threads or mmap: git's local commands (init, add, commit, status, diff, log, branch, switch, checkout, merge, rebase, cherry-pick, revert, reset, tag, grep, blame, archive, ...) give what a native git of the same source does.",
-    "No processes in WASI preview 1: what git runs as another program fails, as git reports it: remotes (clone, fetch, push, pull, ls-remote on any transport), hooks, editors (commit without -m or -F), credential helpers, gpg signing, `!` aliases, `stash`, `gc`, `repack`, `worktree`, `submodule` and git's shell-script commands. The manifest's `guest` list sends the commands that always need them to the guest.",
+    "No processes in WASI preview 1: what git runs as another program fails, as git reports it: remotes (clone, fetch, push, pull, ls-remote on any transport), hooks, editors (commit without -m or -F), credential helpers, gpg signing, `!` aliases, `stash`, `gc`, `repack`, `worktree`, `submodule` and git's shell-script commands. The manifest sends the commands that always need them to the guest's own git (`guestRun: \"path\"`: `apk add git` there).",
     "What git would run as a child of its own runs in its process instead (`wasi.patch`): aliases of git's commands, and merge's saved state, not needed with one strategy that runs in git's process (ort, recursive, subtree). There is no auto maintenance, rebase copies notes only with `notes.rewriteRef`, and the output is never paged.",
     "No mode bits in WASI preview 1: the index's modes are kept, as with core.filemode=false (a new executable is added as 100644); `git init` writes core.filemode=true, as git on the pod's file system does. chmod has nothing to change.",
     "The templates (`share/git-core/templates`) and exec path are found from argv[0] (RUNTIME_PREFIX; the manifest gives `${pkg}/bin/git`); the system config (/etc/gitconfig) is not read (GIT_CONFIG_NOSYSTEM). Local time is UTC (wasi-libc has no time zones).",
@@ -42,34 +42,44 @@
     "needs": {
       "stdin": true
     },
-    "guest": [
-      "clone",
-      "fetch",
-      "pull",
-      "push",
-      "ls-remote",
-      "submodule",
-      "stash",
-      "gc",
-      "maintenance",
-      "repack",
-      "worktree",
-      "send-email",
-      "request-pull",
-      "difftool",
-      "mergetool",
-      "filter-branch",
-      "subtree",
-      "instaweb",
-      "help",
-      "--help",
-      "-S",
-      "--gpg-sign",
-      "-i",
-      "--interactive",
-      "--exec",
-      "-e",
-      "--edit"
-    ]
+    "guest": {
+      "subcommands": [
+        "clone",
+        "fetch",
+        "pull",
+        "push",
+        "ls-remote",
+        "submodule",
+        "stash",
+        "gc",
+        "maintenance",
+        "repack",
+        "worktree",
+        "credential",
+        "send-email",
+        "request-pull",
+        "difftool",
+        "mergetool",
+        "filter-branch",
+        "subtree",
+        "instaweb",
+        "help"
+      ],
+      "options": [
+        "-C",
+        "-c",
+        "--git-dir",
+        "--work-tree",
+        "--namespace",
+        "--exec-path",
+        "--config-env"
+      ],
+      "args": [
+        "--help",
+        "-S",
+        "--gpg-sign"
+      ]
+    },
+    "guestRun": "path"
   }
 }
