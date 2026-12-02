@@ -164,7 +164,7 @@ let chain = Promise.resolve(), nextClient = 0;
     w.postMessage({ type: "boot", protocol: 1, mounts, ctl, pids, ...(cpus ? { cpus } : {}), ...thread, ...(spec.ppid !== 1 || indexed ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), wasmModules: { ...wasmModules }, ...(options ? { options } : {}) }, [...mounts.map((x) => x.events), ...(net ? [net] : [])]);
     const t = spec.thread;
     const startThread = t ? { thread: { envPort: t.envPort, envBoxes: t.envBoxes, initial: t.initial, threadIds: t.threadIds, bcPrefix: t.bcPrefix, ...(t.shareEnv ? { shareEnv: t.shareEnv } : {}), ...(t.nodeOptions !== undefined ? { nodeOptions: t.nodeOptions } : {}) } } : {};
-    w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}), ...spec.shim, ...startThread }, [...(port ? [port] : []), ...(t ? [t.envPort, ...(t.initialTransfer ?? [])] : [])]);
+    w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}), ...(spec.fds ? { fds: spec.fds } : {}), ...spec.shim, ...startThread }, [...(port ? [port] : []), ...(t ? [t.envPort, ...(t.initialTransfer ?? [])] : [])]);
     return w;
   };
   // An answer a process waits for in its ctl (listen, unix-listen, an asset's with its bytes).

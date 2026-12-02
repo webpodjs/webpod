@@ -72,6 +72,16 @@ export interface BootMessage {
   thread?: { tid: number; name: string };
 }
 
+/**
+ * An fd of 3 and up a host process gives its child (spawn's stdio, both ways as libuv's socketpair): `sab` the pipe
+ * of what the child reads there (see pipe.ts); what it writes goes to its port as out messages with `fd`, its close as
+ * fd-end.
+ */
+export interface FdPipe {
+  fd: number;
+  sab: SharedArrayBuffer;
+}
+
 export interface StartMessage {
   type: "start";
   argv: string[];
@@ -90,6 +100,8 @@ export interface StartMessage {
   guest?: string[];
   /** A child with an IPC channel (fork): its fd (NODE_CHANNEL_FD), carried on `port` as ipc / ipc-end messages. */
   ipc?: number;
+  /** A child's fds 3 and up (spawn's stdio): what it writes there goes to `port` as out messages with that fd. */
+  fds?: FdPipe[];
   /** The guest shim's processes: which of fds 0-2 are terminals, and its size. */
   tty?: [boolean, boolean, boolean];
   size?: { cols: number; rows: number };
@@ -125,6 +137,8 @@ export interface ChildSpec {
   stdin?: SharedArrayBuffer | null;
   /** node children: the fd of an IPC channel to the parent (fork), on the child's port. */
   ipc?: number;
+  /** node children: fds 3 and up (spawn's stdio), each with the pipe of what comes in on it (see FdPipe). */
+  fds?: FdPipe[];
   /** Why a guest child is not a host one (the Worker's route). */
   reason?: string;
   /** spawn's detached: the child does not end with its parent (it is adopted, as by init). */

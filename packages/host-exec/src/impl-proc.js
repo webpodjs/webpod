@@ -56,13 +56,14 @@ Object.assign(impls, {
         // Nothing reaches a closed handle (libuv): after this side disconnected, the peer's end is not an EOF.
         channel.bind({ ondata: (bytes) => ctx.loop.callback(() => { if (!this.closed) this.deliver(bytes); }), onend: () => ctx.loop.callback(() => { this.ipcEnded = true; if (!this.closed) this.deliver(-4095); }) });
       }
+      // The parent's end of a child's fd: its stdin, or a pipe at fd 3 and up (both ways), takes writes.
       sinkClosed() {
         if (this.sock) return this.closed || this.sock.closed;
-        return this.closed || (this.ipc ? !!this.ipcEnded : this.stdio ? !!ctx.host.outClosed?.[this.fdNo] : !this.child || this.fdNo !== 0);
+        return this.closed || (this.ipc ? !!this.ipcEnded : this.stdio ? !!ctx.host.outClosed?.[this.fdNo] : !this.child || this.fdNo === 1 || this.fdNo === 2);
       }
       sink(bytes, req) {
         if (this.sock) return this.sockWrite(bytes, req);
-        if (this.ipc) this.ipc.write(bytes); else if (this.stdio) ctx.host.write(this.fdNo, bytes); else this.child.write(0, bytes);
+        if (this.ipc) this.ipc.write(bytes); else if (this.stdio) ctx.host.write(this.fdNo, bytes); else this.child.write(this.fdNo, bytes);
       }
       // A unix socket's write: done at once, or held for the window (an async write, in writeQueueSize meanwhile).
       sockWrite(bytes, req) {
@@ -77,11 +78,27 @@ Object.assign(impls, {
       }
       writeBuffer(req, buf, handle) { if (handle) throw noHandles(); return super.writeBuffer(req, buf); }
       writeUtf8String(req, s, handle) { if (handle) throw noHandles(); return super.writeUtf8String(req, s); }
-      readStart() { this.reading = true; this.live(); this.sock?.resume(); if (this.queue.length) later(() => this.flush()); return 0; }
+      readStart() { this.reading = true; this.live(); this.sock?.resume(); if (this.queue.length) later(() => this.flush()); if (this.stdio && this.fdNo > 2) this.pull(); return 0; }
+      // An fd of 3 and up the parent gave this process (open(fd)): what its pipe has, while reading; at EOF the stream's
+      // end. An empty pipe is waited for off the thread (as tty_wrap's stdin).
+      pull() {
+        if (this.waiting || !this.reading || this.closed || this.ended) return;
+        this.waiting = true;
+        ctx.host.defer(() => {
+          this.waiting = false;
+          if (!this.reading || this.closed || this.ended) return;
+          const buf = new Uint8Array(65536);
+          const n = ctx.host.readFd(this.fdNo, buf);
+          if (n > 0) { ctx.loop.callback(() => this.deliver(buf.slice(0, n))); this.pull(); }
+          else if (n === 0) { this.ended = true; ctx.loop.callback(() => this.deliver(UV_EOF)); }
+          else { this.waiting = true; ctx.host.whenFd(this.fdNo, () => { this.waiting = false; this.pull(); }); }
+        });
+      }
       readStop() { this.reading = false; this.live(); this.sock?.pause(); return 0; }
       shutdown(req) {
         this.pending++; this.live();
-        if (this.sock) this.sock.end(); else this.child?.end(this.fdNo);
+        if (this.sock) this.sock.end(); else if (this.stdio && this.fdNo > 2) ctx.host.endFd?.(this.fdNo); else this.child?.end(this.fdNo);
+        this.shut = true;
         later(() => { this.pending--; this.live(); req.oncomplete(0); });
         return 0;
       }
@@ -89,6 +106,9 @@ Object.assign(impls, {
         if (this.closed) return;
         this.closed = true; this.live();
         this.ipc?.end();
+        // A pipe at fd 3 and up closed ends it for the other side too, as a socketpair end's close: the child's reads, or (in
+        // the child) the parent's (fd-end).
+        if (this.fdNo > 2) { if (this.stdio) ctx.host.closeFd?.(this.fdNo); else if (!this.shut) this.child?.end(this.fdNo); }
         this.sock?.close();
         this.server?.close();
         // libuv removes the socket file of a pipe it bound.
@@ -103,7 +123,7 @@ Object.assign(impls, {
           this.attachIpc(channel);
           return 0;
         }
-        if (fd !== 1 && fd !== 2) return -22;
+        if (fd !== 1 && fd !== 2 && !(fd > 2 && ctx.host.handleType?.(fd) === "PIPE")) return -22;
         this.stdio = true; this.fdNo = fd; this.fd = fd;
         return 0;
       }
@@ -166,10 +186,17 @@ Object.assign(impls, {
         if (want !== this.counted) { this.counted = want; if (want) ctx.loop.ref(); else ctx.loop.unref(); }
       }
       spawn(options) {
-        const stdio = (options.stdio ?? []).map((s) => (s.ipc ? "ipc" : s.type === "pipe" || s.type === "overlapped" ? "pipe" : s.type === "ignore" ? "ignore" : s.type === "inherit" || (s.type === "fd" && s.fd <= 2) ? "inherit" : "ignore"));
+        // fds 3 and up: a pipe there is one both ways (libuv's socketpair); inherit, an fd number or a stream on
+        // one of this process's own fds ({ fd }: 0 to 2, or one its parent gave it) passes that fd on. Inherit of an fd
+        // this process has not got leaves it closed in the child (node's own fds are what it would get natively).
+        const own = (fd) => fd >= 0 && (fd <= 2 || ctx.host.handleType?.(fd) === "PIPE");
+        const fdOf = (s) => (s.type === "inherit" || s.type === "fd" ? s.fd : s.type === "wrap" && s.handle?.stdio ? s.handle.fdNo : -1);
+        const stdio = (options.stdio ?? []).map((s, i) => (s.ipc ? "ipc" : s.type === "pipe" || s.type === "overlapped" ? "pipe" : s.type === "ignore" ? "ignore"
+          : i > 2 ? (s.type === "inherit" && !own(i) ? "ignore" : own(fdOf(s)) ? { fd: fdOf(s) } : null)
+          : s.type === "inherit" || (s.type === "fd" && s.fd <= 2) ? "inherit" : null));
         const pipes = (options.stdio ?? []).map((s) => (s.type === "pipe" && !s.ipc ? s.handle : null));
         const ipc = (options.stdio ?? []).find((s) => s.ipc)?.handle ?? null;
-        if ((options.stdio ?? []).some((s) => s.type === "wrap" || (s.type === "fd" && s.fd > 2))) throw ctx.unsupported?.("child process stdio of this kind (wrap, fd > 2)") ?? new Error("unsupported child stdio");
+        if (stdio.includes(null)) throw ctx.unsupported?.("child process stdio of this kind (a stream or fd that is not this process's stdio)") ?? new Error("unsupported child stdio");
         const child = host().spawn({ file: options.file, args: options.args ?? [], cwd: options.cwd ?? ctx.host.cwd, env: env(options.envPairs), stdio, detached: !!options.detached }, {
           ondata: (fd, bytes) => ctx.loop.callback(() => pipes[fd]?.deliver(bytes)),
           onend: (fd) => ctx.loop.callback(() => pipes[fd]?.deliver(-4095)),
@@ -203,6 +230,7 @@ Object.assign(impls, {
       if (!ctx.host.spawnSync) throw ctx.unsupported?.("spawnSync") ?? new Error("no spawnSync in host mode");
       const env = {};
       for (const p of options.envPairs ?? []) { const i = p.indexOf("="); if (i > 0) env[p.slice(0, i)] = p.slice(i + 1); }
+      if ((options.stdio ?? []).some((s, i) => i > 2 && s.type !== "ignore")) throw ctx.unsupported?.("spawnSync with stdio fds 3 and up") ?? new Error("unsupported child stdio");
       const stdio = (options.stdio ?? []).map((s) => (s.type === "pipe" ? "pipe" : s.type === "ignore" ? "ignore" : "inherit"));
       const input = options.stdio?.[0]?.input;
       const r = ctx.host.spawnSync({ file: options.file, args: options.args ?? [], cwd: options.cwd ?? ctx.host.cwd, env, stdio, input, timeout: options.timeout, maxBuffer: options.maxBuffer, killSignal: options.killSignal });
