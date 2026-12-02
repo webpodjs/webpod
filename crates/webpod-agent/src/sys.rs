@@ -129,6 +129,20 @@ pub fn kill_group(pid: u32, signal: u8) -> bool {
     kill(pid, signal).is_ok() || group
 }
 
+/// /proc/<pid>/stat's state (R, S, Z, ...).
+pub fn state(pid: u32) -> Option<char> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?.1.trim_start().chars().next()
+}
+
+/// 64 random bits from the kernel.
+pub fn random_u64() -> u64 {
+    let mut b = [0u8; 8];
+    // SAFETY: getrandom writes at most 8 bytes into `b`.
+    unsafe { libc::getrandom(b.as_mut_ptr().cast(), b.len(), 0) };
+    u64::from_ne_bytes(b)
+}
+
 /// /proc/<pid>/stat's starttime (clock ticks after boot), which tells a pid taken again from its last process.
 pub fn start_time(pid: u32) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;

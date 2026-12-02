@@ -435,3 +435,192 @@ test("notifyChanges of more paths than a frame holds, the session going on", { s
     assert.equal(await backend.notifyChanges(many), true);
     assert.equal((await pod.exec("sh", ["-c", "echo still here"])).stdout, "still here\n");
   }));
+
+//: a fake agent with `rejoin`: its frames, and what the SDK sends it (by tag, with the body).
+function fakeAgent(features = "rejoin resync resume-hello host-exec host-listen fs-replay") {
+  const te = new TextEncoder();
+  const frame = (bytes) => { const f = new Uint8Array(4 + bytes.length); new DataView(f.buffer).setUint32(0, bytes.length, true); f.set(bytes, 4); return f; };
+  const hello = (session, extra = "") => { const name = te.encode(`webpod-agent 0.0.0 ${features} session=${session}${extra}`); const b = new Uint8Array(7 + name.length); const v = new DataView(b.buffer); v.setUint8(0, 0x81); v.setUint16(1, 1, true); v.setUint32(3, name.length, true); b.set(name, 7); return frame(b); };
+  const spawned = (id, pid) => { const b = new Uint8Array(9); const v = new DataView(b.buffer); v.setUint8(0, 0x82); v.setUint32(1, id, true); v.setUint32(5, pid, true); return frame(b); };
+  const caInstalled = (req) => { const bundle = te.encode("/etc/ssl/certs/ca-certificates.crt"); const b = new Uint8Array(1 + 4 + 1 + 4 + bundle.length + 4); const v = new DataView(b.buffer); v.setUint8(0, 0x8a); v.setUint32(1, req, true); v.setUint8(5, 1); v.setUint32(6, bundle.length, true); b.set(bundle, 10); v.setUint32(10 + bundle.length, 0, true); return frame(b); };
+  const listening = (req, port) => { const b = new Uint8Array(11); const v = new DataView(b.buffer); v.setUint8(0, 0x95); v.setUint32(1, req, true); v.setInt32(5, 0, true); v.setUint16(9, port, true); return frame(b); };
+  const fsUnit = (req) => { const b = new Uint8Array(6); const v = new DataView(b.buffer); v.setUint8(0, 0x88); v.setUint32(1, req, true); v.setUint8(5, 1); return frame(b); };
+  let toSdk;
+  const readable = new ReadableStream({ start: (c) => void (toSdk = c) });
+  const sent = [];
+  const decoder = new FrameDecoder();
+  const writable = new WritableStream({ write: (chunk) => { decoder.push(chunk); for (let b = decoder.next(); b; b = decoder.next()) sent.push(b.slice()); } });
+  const u32 = (b, at) => new DataView(b.buffer, b.byteOffset).getUint32(at, true);
+  const until = async (pred) => { for (let i = 0; i < 400 && !pred(); i++) await new Promise((r) => setTimeout(r, 5)); assert.ok(pred(), "timed out"); };
+  return { hello, spawned, caInstalled, listening, fsUnit, frame, sent, u32, until, transport: { readable, writable }, push: (f) => toSdk.enqueue(f) };
+}
+
+test("the agent's next session gets the pod CA, HostExecInfo, the held ports and the watches again", async () => {
+  const a = fakeAgent();
+  a.push(a.hello("00000000000000a1"));
+  const logs = [];
+  const booting = createAgentBackend({ transport: a.transport, caCertificate: "-----BEGIN CERTIFICATE-----\nX\n", onLog: (l, t) => logs.push(t) });
+  await a.until(() => a.sent.some((b) => b[0] === 0x09));
+  // The first answer is a Rejoin naming the session, then the CA.
+  const rejoin1 = a.sent.find((b) => b[0] === 0x21);
+  assert.equal(Buffer.from(rejoin1.subarray(3, 11)).readBigUInt64LE(0).toString(16), "a1");
+  a.push(a.caInstalled(a.u32(a.sent.find((b) => b[0] === 0x09), 1)));
+  const backend = await booting;
+  const events = [];
+  backend.onAgentRestart((e) => events.push(e));
+  let sessions = 0;
+  backend.hostMode.onSession(() => sessions++);
+  // A held port, host mode's info, a watch, and a process.
+  const listen = backend.hostListen.listen("0.0.0.0", 0, 1000);
+  await a.until(() => a.sent.some((b) => b[0] === 0x18));
+  const listenReq = a.u32(a.sent.find((b) => b[0] === 0x18), 1);
+  a.push(a.listening(listenReq, 5173));
+  assert.deepEqual(await listen, { req: listenReq, port: 5173 });
+  await backend.hostMode.send({ type: "hostExecInfo", runners: ["node"], mounts: ["/workspace"], excludes: [] });
+  const seen = [];
+  const watching = backend.fs.watch("/srv", (evs) => seen.push(...evs));
+  await a.until(() => a.sent.some((b) => b[0] === 0x08));
+  a.push(a.fsUnit(a.u32(a.sent.find((b) => b[0] === 0x08), 1)));
+  await watching;
+  const p = backend.spawn({ command: "sleep", args: ["60"] });
+  await a.until(() => a.sent.some((b) => b[0] === 0x02));
+  a.push(a.spawned(1, 42));
+  assert.equal(await p.pid, 42);
+  // The agent restarts.
+  const before = a.sent.length;
+  a.push(a.hello("00000000000000b2"));
+  await assert.rejects(p.exit, (e) => e instanceof WebPodError && e.code === "AGENT_RESTARTED");
+  await a.until(() => a.sent.length >= before + 5);
+  const again = a.sent.slice(before);
+  assert.deepEqual(again.map((b) => b[0]), [0x21, 0x09, 0x11, 0x18, 0x08]);
+  assert.equal(Buffer.from(again[0].subarray(3, 11)).readBigUInt64LE(0).toString(16), "b2");
+  // The port under its request, as held (5173, not 0).
+  assert.equal(a.u32(again[3], 1), listenReq);
+  assert.equal(new DataView(again[3].buffer, again[3].byteOffset).getUint16(again[3].length - 6, true), 5173);
+  assert.deepEqual(seen, [{ type: "overflow", path: "/srv" }]);
+  assert.deepEqual(events, [{ session: 2, ended: 1, final: false, reason: "the guest agent restarted: the processes it ran have ended" }]);
+  assert.equal(sessions, 1);
+  assert.equal(backend.session, 2);
+  assert.ok(logs.some((t) => /new session \(2\): 1 process/.test(t)), logs.join("\n"));
+  // The pod goes on: a spawn after it is sent.
+  backend.spawn({ command: "true", args: [] });
+  await a.until(() => a.sent.slice(before).some((b) => b[0] === 0x02));
+  await backend.dispose();
+});
+
+test("an agent that restarts 4 times within a minute, or as another agent, ends the connection", async () => {
+  for (const last of ["storm", "other"]) {
+    const a = fakeAgent();
+    a.push(a.hello("0000000000000001"));
+    const backend = await createAgentBackend({ transport: a.transport, onLog: () => {} });
+    const events = [];
+    backend.onAgentRestart((e) => events.push(e));
+    if (last === "storm") for (const s of ["2", "3", "4", "5"]) a.push(a.hello(`000000000000000${s}`));
+    else a.push(fakeAgent("rejoin other").hello("0000000000000002"));
+    await a.until(() => events.some((e) => e.final));
+    assert.equal(events.filter((e) => !e.final).length, last === "storm" ? 3 : 0);
+    assert.match(events.at(-1).reason, last === "storm" ? /keeps restarting \(4 times within a minute\)/ : /as another agent/);
+    await assert.rejects(backend.spawn({ command: "true", args: [] }).exit, (e) => e.code === "AGENT_RESTARTED");
+    await backend.dispose();
+  }
+});
+
+test("the agent's Hello answering a Resume says so: no restart, whenever it comes", async () => {
+  const a = fakeAgent();
+  // The agent's own new session first, output of the snapshot's session, then the answer to the Resume.
+  a.push(a.hello("0000000000000001"));
+  const backend = await createAgentBackend({ transport: a.transport, resume: true, onLog: () => {} });
+  const events = [];
+  backend.onAgentRestart((e) => events.push(e));
+  a.push(a.spawned(7, 70));
+  a.push(a.hello("0000000000000001", " resumed"));
+  a.push(a.hello("0000000000000002"));
+  await a.until(() => events.length > 0);
+  assert.deepEqual(events.map((e) => [e.session, e.final]), [[2, false]]);
+  await backend.dispose();
+});
+
+test("a zero-length frame is a broken stream unless it is the preamble of an agent after a dead one", async () => {
+  const zeros = (n) => new Uint8Array(n);
+  // Without `resync`, or zeros not up to a Hello: PROTOCOL, as before.
+  for (const [features, tail] of [["rejoin", (a) => a.hello("0000000000000002")], ["rejoin resync", () => new Uint8Array([9, 9, 9, 9, 9, 9])]]) {
+    const a = fakeAgent(features);
+    a.push(a.hello("0000000000000001"));
+    const backend = await createAgentBackend({ transport: a.transport, onLog: () => {} });
+    const p = backend.spawn({ command: "sleep", args: ["1"] });
+    a.push(zeros(8));
+    a.push(tail(a));
+    await assert.rejects(p.exit, (e) => e.code === "PROTOCOL");
+    await backend.dispose();
+  }
+  // The preamble after a frame cut short (its header and a few bytes), then the Hello: a new session.
+  const a = fakeAgent();
+  a.push(a.hello("0000000000000001"));
+  const logs = [];
+  const backend = await createAgentBackend({ transport: a.transport, onLog: (l, t) => logs.push(t) });
+  const events = [];
+  backend.onAgentRestart((e) => events.push(e));
+  a.push(new Uint8Array([0x10, 0x00, 0x01, 0x00, 0x84, 1, 0, 0]));
+  a.push(zeros((1 << 20) + 8));
+  a.push(a.hello("0000000000000002"));
+  await a.until(() => events.length > 0);
+  assert.deepEqual(events.map((e) => [e.session, e.final]), [[2, false]]);
+  assert.ok(logs.some((t) => /resynced: a frame cut short \(65556 bytes\) and the preamble of the next agent process \(\d+ zero bytes\) skipped/.test(t)), logs.join("\n"));
+  await backend.dispose();
+});
+
+test("the pod goes on with the agent's next session after the agent is killed", { skip }, async () => {
+  const { mkdirSync, writeFileSync, readFileSync, rmSync } = await import("node:fs");
+  const state = scratch("restart");
+  mkdirSync(`${state}/w`, { recursive: true });
+  const env = { ...process.env, WEBPOD_AGENT_STATE: state };
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  // pod-init's loop over one port: the next agent process gets the same streams.
+  let toSdk;
+  const readable = new ReadableStream({ start: (c) => void (toSdk = c) });
+  let child;
+  const start = () => {
+    const c = spawn(bin, ["--stdio"], { stdio: ["pipe", "pipe", "inherit"], env });
+    c.stdin.on("error", () => {});
+    c.stdout.on("data", (d) => c === child && toSdk.enqueue(new Uint8Array(d)));
+    child = c;
+  };
+  start();
+  const writable = new WritableStream({ write: (chunk) => new Promise((res) => child.stdin.write(chunk, () => res())) });
+  const logs = [];
+  const backend = await createAgentBackend({ transport: { readable, writable }, onLog: (l, t) => logs.push(t) });
+  const pod = await Pod.boot({ backend });
+  const events = [];
+  pod.on("agent-restart", (e) => events.push(e));
+  const seen = [];
+  const watcher = await pod.fs.watch(`${state}/w`, (evs) => seen.push(...evs));
+  const running = pod.exec("sh", ["-c", `sleep 100 & echo $! > ${state}/bg; wait`]);
+  let bg = 0;
+  while (!(bg = Number(readFileSync(`${state}/bg`, { encoding: "utf8", flag: "a+" }).trim()))) await sleep(10);
+  const a = child;
+  a.kill("SIGKILL");
+  await new Promise((r) => a.once("exit", r));
+  // What a dying agent may leave: a frame cut short.
+  toSdk.enqueue(new Uint8Array([0x10, 0x00, 0x01, 0x00, 0x84, 1, 0, 0]));
+  start();
+  await assert.rejects(running, (e) => e instanceof WebPodError && e.code === "AGENT_RESTARTED");
+  while (!events.length) await sleep(10);
+  assert.deepEqual(events.map((e) => [e.session, e.ended, e.final]), [[2, 1, false]]);
+  assert.equal((await pod.exec("echo", ["again"])).stdout, "again\n");
+  // The last agent's sh and its sleep: ended by the next agent process.
+  let gone = false;
+  for (let i = 0; i < 100 && !gone; i++) {
+    gone = !/^\d+ \([^)]*\) [^Z]/.test(readFileSync(`/proc/${bg}/stat`, { encoding: "utf8", flag: "a+" }));
+    if (!gone) await sleep(20);
+  }
+  assert.ok(gone, "the last session's sleep still runs");
+  // The watch goes on in the new session, after an overflow.
+  assert.deepEqual(seen, [{ type: "overflow", path: `${state}/w` }]);
+  writeFileSync(`${state}/w/f`, "x");
+  while (!seen.some((e) => e.path === `${state}/w/f`)) await sleep(10);
+  assert.ok(logs.some((t) => /resynced: a frame cut short/.test(t)), logs.join("\n"));
+  await watcher.close();
+  await pod.dispose();
+  child.kill();
+  rmSync(state, { recursive: true, force: true });
+});
