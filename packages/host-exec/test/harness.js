@@ -27,7 +27,7 @@ function indexSources(bytes) {
 // controller does (hostExec.maxThreads: 16 by default); unlimited by default.
 // memoryBudgetMB, memoryWaitMs: the reserves of tools that declare their memory, as the SDK's controller has
 // them (hostExec.memoryBudgetMB, memoryWaitMs); small here, for the tools-memory cases.
-export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/worker.js", network = null, netWorkerUrl = "/net-worker/worker.js", tree = null, options = null, tmp = false, cpus = null, maxThreads = Infinity, memoryBudgetMB = 300, memoryWaitMs = 1500 } = {}) {
+export async function createHost({ files = {}, dirs = [], modes = {}, workerUrl = "../dist/worker.js", network = null, netWorkerUrl = "/net-worker/worker.js", tree = null, options = null, tmp = false, cpus = null, maxThreads = Infinity, memoryBudgetMB = 300, memoryWaitMs = 1500 } = {}) {
   // tree: the read-only tree at / (src/ro-tree.js), one shared copy for every process.
   let sharedTree = null;
   if (tree) { sharedTree = new SharedArrayBuffer(tree.byteLength); new Uint8Array(sharedTree).set(new Uint8Array(tree)); }
@@ -54,7 +54,7 @@ let chain = Promise.resolve(), nextClient = 0;
     return p;
   };
   const seeded = reply("seeded");
-  fsw.postMessage({ type: "seed", files, dirs });
+  fsw.postMessage({ type: "seed", files, dirs, modes });
   await seeded;
   // tmp: a writable /tmp of its own (the node-fast image's webpod-tmp share), an empty in-memory server.
   let tmpServer = null;
@@ -187,8 +187,10 @@ let chain = Promise.resolve(), nextClient = 0;
     let detached = false;
     const detach = () => { if (!detached) { detached = true; fsw.postMessage({ type: "detach", client }); if (tmp) tmpServer.postMessage({ type: "detach", client: tmp.client }); } };
     w.addEventListener("message", ({ data: m }) => { if (m.type === "exit" || m.type === "fallback") { detach(); unreserve(w); } });
+    // Its threads end with it too, a child's as well (its exit goes to its parent's port, not here), as the SDK's controller
+    // retires a process's threads with it: an unref'd one left running kept what it had (a wasm Memory).
     const terminate = w.terminate.bind(w);
-    w.terminate = () => { detach(); closeNet(); unreserve(w); terminate(); };
+    w.terminate = () => { detach(); closeNet(); unreserve(w); terminate(); for (const t of threads.values()) t.then((x) => x.terminate()); };
     const mount = { prefix: "/workspace", ...s };
     const mounts = [mount, ...(tmp ? [{ prefix: "/tmp", session: tmp.session, events: tmp.events }] : [])];
     const thread = spec.thread ? { thread: { tid: spec.thread.tid, name: spec.thread.name } } : {};
@@ -324,7 +326,7 @@ let chain = Promise.resolve(), nextClient = 0;
     let ch = new MessageChannel();
     const segs = [], chunks = [];
     let stdin = m.stdin;
-    if (m.runner === "node" && !stdin) {
+    if (m.runner === "node" && !stdin && m.stdio[0] !== "ignore" && m.stdio[0] !== "inherit") {
       stdin = PipeWriter.create(Math.max(16, m.input?.length ?? 0));
       const pw = new PipeWriter(stdin);
       (m.input ? pw.write(m.input) : Promise.resolve()).then(() => pw.close());

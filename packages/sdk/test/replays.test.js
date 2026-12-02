@@ -189,17 +189,75 @@ test("host deletes start their replay when the guest makes the path again; other
   assert.equal(r.size, 0);
 });
 
-test("expected host replays are forgotten when the agent answers past them, or after a while", () => {
+test("clearChildren waits for the replays of a directory's entries, of any kind, and not deeper", async () => {
+  const { r } = clock();
+  r.record([host("delete", "/w/d/f"), host("create", "/w/d/g"), host("create", "/w/d/s/deep")], true);
+  // The guest makes /w/d/f again (its delete's replay begins; the agent replays in order).
+  r.record([guest("create", "/w/d/f")], true);
+  assert.equal(r.clearChildren(["/w/x"]), undefined);
+  assert.equal(r.clearChildren(["/w"]), undefined, "an entry's entry is not the directory's");
+  let d = false;
+  void r.clearChildren(["/w/d"]).then(() => (d = true));
+  await tick();
+  assert.equal(d, false);
+  r.record([guest("delete", "/w/d/f")], true);
+  await tick();
+  assert.equal(d, true);
+  // /w/d/g's create: linked back while its temporary name is there too, an entry more for a moment.
+  r.record([guest("delete", "/w/d/g"), guest("create", "/w/d/g.~wp"), guest("create", "/w/d/g")], true);
+  let g = false;
+  void r.clearChildren(["/w/d"]).then(() => (g = true));
+  await tick();
+  assert.equal(g, false);
+  r.record([guest("delete", "/w/d/g.~wp")], true);
+  await tick();
+  assert.equal(g, true);
+  // A replay deeper down (/w/d/s/deep) is not one of /w/d's entries.
+  r.record([guest("delete", "/w/d/s/deep"), guest("create", "/w/d/s/deep.~wp")], true);
+  assert.equal(r.clearChildren(["/w/d"]), undefined);
+  assert.ok(r.clearChildren(["/w/d/s"]));
+  r.record([guest("create", "/w/d/s/deep"), guest("delete", "/w/d/s/deep.~wp")], true);
+  assert.equal(r.size, 0);
+});
+
+test("expected host replays are forgotten when the agent answers past them, or the guest completes a later one", () => {
   const { r, advance } = clock();
   r.record([host("create", "/w/a")], true);
   r.replayed(r.seq);
   // The agent skipped it (nothing watches): a later guest rename of /w/a is the guest's own.
   assert.deepEqual(r.record([guest("create", "/w/a.~wp")], true), []);
   assert.equal(r.size, 0);
-  r.record([host("create", "/w/b")], true);
+  // Not answered yet: however long the guest's backlog, b's replay is known when the guest gets to it.
+  r.record([host("create", "/w/b"), host("create", "/w/c"), host("delete", "/w/d")], true);
+  advance(EXPECT_TIMEOUT_MS * 10);
+  r.tick();
+  assert.deepEqual(r.record([guest("delete", "/w/b"), guest("create", "/w/b.~wp")], true), []);
+  assert.equal(r.pendingType("/w/b"), "create");
+  r.record([guest("create", "/w/b"), guest("delete", "/w/b.~wp")], true);
+  // c skipped (its path changed again), d replayed: c is forgotten.
+  assert.deepEqual(r.record([guest("create", "/w/d"), guest("delete", "/w/d")], true), []);
+  assert.deepEqual(r.record([guest("delete", "/w/c")], true), [guest("delete", "/w/c")]);
+  assert.equal(r.size, 0);
+});
+
+test("without the agent's answers, expected host replays stay while the guest goes on replaying the ones before them", () => {
+  const { r, advance } = clock();
+  r.record([host("create", "/w/a"), host("create", "/w/b"), host("create", "/w/c")], true);
+  // The guest replays a, then b, slowly: c is still expected more than EXPECT_TIMEOUT_MS after it was made.
+  advance(EXPECT_TIMEOUT_MS - 1);
+  r.record([guest("delete", "/w/a"), guest("create", "/w/a.~wp"), guest("create", "/w/a"), guest("delete", "/w/a.~wp")], true);
+  advance(EXPECT_TIMEOUT_MS - 1);
+  r.record([guest("delete", "/w/b"), guest("create", "/w/b.~wp"), guest("create", "/w/b"), guest("delete", "/w/b.~wp")], true);
+  advance(EXPECT_TIMEOUT_MS - 1);
+  r.tick();
+  assert.deepEqual(r.record([guest("delete", "/w/c"), guest("create", "/w/c.~wp")], true), [], "c's replay is still known");
+  assert.equal(r.pendingType("/w/c"), "create");
+  r.record([guest("create", "/w/c"), guest("delete", "/w/c.~wp")], true);
+  // Without progress for that long, an expected one is given up.
+  r.record([host("create", "/w/d")], true);
   advance(EXPECT_TIMEOUT_MS + 1);
   r.tick();
-  assert.deepEqual(r.record([guest("delete", "/w/b")], true), [guest("delete", "/w/b")]);
+  assert.deepEqual(r.record([guest("delete", "/w/d")], true), [guest("delete", "/w/d")]);
   assert.equal(r.size, 0);
 });
 
