@@ -80,21 +80,22 @@ does there is done here: the frame is a variable (`internalBinding('async_contex
 binds its callbacks to the frame it was called in (`src/acf-frame.js`, before node's primordials take it), a binding's
 request or handle calls back in the frame it was made in, and since an async function resumed from an await calls no
 `then()`, sources are rewritten (`src/acf-rewrite.js`): each `await` sets the frame it was in once its operand was
-evaluated again, and so do `catch` and `finally` after an await that threw and `for await` after each of its own
-awaits, as in node and without a microtask more (an async generator resumes in the frame of the `next()` that resumes
-it, as in node). CommonJS, ES modules, scripts, vm code, the Function constructor and `eval("...")` string literals
-(webpack's eval devtools) are rewritten as they load, node's own lib at build time. What to rewrite is found by a scan
+evaluated again, and so do `catch` and `finally` after an await that threw and `for await` after each of its own awaits,
+as in node and without a microtask more (an async generator resumes in the frame of the `next()` that resumes it, as in
+node). CommonJS, ES modules, scripts, vm code, the Function constructor and `eval("...")` string literals (webpack's
+eval devtools) are rewritten as they load, node's own lib at build time. What to rewrite is found by a scan
 (`src/acf-scan.js`: tokens, brackets and the little of the grammar an await's operand needs, about seven times faster
 than acorn's parse; where it cannot tell, it gives up and acorn parses); an ES module's by a walk of the AST its loader
 has anyway. `test/acf-corpus.mjs` checks on a corpus that the scan's text is acorn's, to the byte. A source whose
-rewrite would not compile runs as it is. Rewritten sources of 8 KB and more are cached by path, size and a hash of the
-text under `$WEBPOD_ACF_CACHE/v6` (default `/workspace/.webpod/cache/acf`, `0`: no cache; a process's first write there
-removes the other versions' directories). `WEBPOD_ACF=0` turns it all off; a process whose main script (its real path)
-is npm's, npx's, yarn's, pnpm's, corepack's or tsc / tsserver (`ACF_SKIP`, `src/acf-frame.js`) runs without it, unless
-`WEBPOD_ACF=1`. `WEBPOD_ACF_SCAN=0` parses every source with acorn. `WEBPOD_HOST_STATS` reports the rewrite (`acf`:
-sources scanned, parsed, walked, from the cache; bytes, ms). `test/bench` (`run.mjs --project test/bench
-test/, after `node test/) measures it: a big module loaded cold and from the cache,
-await and then() throughput, vm lookups.
+rewrite would not compile runs as it is. Some packages' big files are not rewritten at all (`SKIP_FILES` in
+`src/impl-acf.js`, each with why: TypeScript's compiler). Rewritten sources of 8 KB and more are cached by path, size
+and a hash of the text under `$WEBPOD_ACF_CACHE/v6` (default `/workspace/.webpod/cache/acf`, `0`: no cache; a process's
+first write there removes the other versions' directories). `WEBPOD_ACF=0` turns it all off; a process whose main script
+(its real path) is npm's, npx's, yarn's, pnpm's, corepack's or tsc / tsserver (`ACF_SKIP`, `src/acf-frame.js`) runs
+without it, unless `WEBPOD_ACF=1`. `WEBPOD_ACF_SCAN=0` parses every source with acorn. `WEBPOD_HOST_STATS` reports the
+rewrite (`acf`: sources scanned, parsed, walked, from the cache, skipped; bytes, ms). `test/bench` (`run.mjs --project
+test/bench test/, after `node test/) measures it: a big module loaded cold and from the
+cache, await and then() throughput, vm lookups.
 
 ## Build
 

@@ -15,11 +15,20 @@
 // WEBPOD_ACF_SCAN=0 parses every source with acorn instead of the scan.
 // Rewritten sources are cached (path, size, a hash of the text) under $WEBPOD_ACF_CACHE/v<ACF_VERSION>, default
 // /workspace/.webpod/cache/acf (0: none): a process that loads the same files skips the scan. A process's first write
-// there removes the other versions' directories (and the files of before they had them).
+// there removes the other versions' directories (and the files of before they had them). Some packages' files are not
+// rewritten at all (SKIP_FILES).
 import { impls } from "./impls.js";
 import { ACF_HINT, ACF_VERSION, acfEdits, applyEdits } from "./acf-rewrite.js";
 import { acfScan } from "./acf-scan.js";
 import "./acf-frame.js";
+
+// Files left as they are (not even scanned): big ones where no await matters to an AsyncLocalStorage, each with why.
+const SKIP_FILES = [
+  // TypeScript's compiler (_tsc.js 6 MB, typescript.js 9 MB) runs synchronously: _tsc.js has no await in an async
+  // function, typescript.js's are tsserver's, loading its plugins (importServicePluginAsync, enableRequestedPlugins*).
+  // tsc itself runs without AsyncLocalStorage (ACF_SKIP); these are for what loads the compiler (eslint, vue-tsc, ...).
+  /\/node_modules\/typescript\/lib\/(?:_tsc|typescript)\.js$/,
+];
 
 const CALLBACKS = ["oncomplete", "onread", "onexit", "onchange", "onerror", "ondone", "onconnection", "onwrite", "onsignal", "onshutdown", "onmessage"];
 const WRAPPED = {
@@ -93,17 +102,18 @@ impls.webpod_acf = (ctx) => {
       if (t === "dir") removeTree(cacheRoot + "/" + n); else try { vfs().unlink(cacheRoot + "/" + n); } catch {}
     }
   };
-  // Files scanned, parsed (where the scan could not tell), walked (ES modules: their AST), cached; bytes and ms: of the
-  // first three.
-  const stats = (ctx.host.acfStats = { scanned: 0, parsed: 0, walked: 0, cached: 0, bytes: 0, ms: 0 });
+  // Files scanned, parsed (where the scan could not tell), walked (ES modules: their AST), cached, skipped; bytes and
+  // ms: of the first three.
+  const stats = (ctx.host.acfStats = { scanned: 0, parsed: 0, walked: 0, cached: 0, skipped: 0, bytes: 0, ms: 0 });
   const now = () => globalThis.performance.now();
   const scan = (src, options) => (ctx.host.env?.WEBPOD_ACF_SCAN === "0" ? null : acfScan(src, options));
+  const skipped = (filename) => { if (filename && SKIP_FILES.some((r) => r.test(filename))) { stats.skipped++; return true; } return false; };
   /**
    * src rewritten (unchanged when nothing needs it, or it does not parse). edits: an array the edits made go to (as
    * acfEdits makes them: by start, no line terminator), for a caller that maps positions (coverage); not cached then.
    */
   const rewrite = (src, { module = false, filename, edits: made } = {}) => {
-    if (!on() || !ACF_HINT.test(src)) return src;
+    if (!on() || !ACF_HINT.test(src) || skipped(filename)) return src;
     const key = filename && src.length >= CACHE_MIN && !made ? (module ? "m" : "s") + "-" + src.length + "-" + hash(filename + "\0" + src) : undefined;
     if (key) { const hit = cacheRead(key); if (hit !== undefined) { stats.cached++; return hit; } }
     const t0 = now();
@@ -120,8 +130,8 @@ impls.webpod_acf = (ctx) => {
     return out;
   };
   /** The acf edits for a module whose AST another rewrite has (webpod_esm). topLevel: false, not its top level's. */
-  const edits = (src, ast, { topLevel = true } = {}) => {
-    if (!on() || !ACF_HINT.test(src)) return [];
+  const edits = (src, ast, { filename, topLevel = true } = {}) => {
+    if (!on() || !ACF_HINT.test(src) || skipped(filename)) return [];
     // Its AST at hand: a walk of it (in V8 as fast as the scan, not yet optimized while the first modules load).
     const t0 = now();
     const e = acfEdits(src, ast, (c) => parse(c, false), { topLevel });

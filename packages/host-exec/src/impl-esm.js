@@ -382,7 +382,7 @@ Object.assign(impls, {
           ForOfStatement(n, st, c) { if (n.await) forAwait = true; w.base.ForOfStatement(n, st, c); },
         });
       }
-      edits.push(...(ctx.acf?.edits(src, ast, { topLevel: false }) ?? []));
+      edits.push(...(ctx.acf?.edits(src, ast, { filename: url, topLevel: false }) ?? []));
       let body = applyFromEnd(src, edits);
       if (body.startsWith("#!")) body = "//" + body.slice(2);
       const getters = [...locals].map(([e, l]) => JSON.stringify(e) + ": () => " + l).join(", ");
@@ -609,7 +609,7 @@ Object.assign(impls, {
         walk().simple(ast, { ImportExpression: (n) => { edits.push([n.start, n.source.start, "__wp_import("], [n.source.end, n.source.end, ", " + parent]); }, NewExpression: made, CallExpression: made });
       }
       // AsyncLocalStorage across await (impl-acf.js), after the edits above (an await's close goes before import()'s parent).
-      edits.push(...(ctx.acf?.edits(src, ast) ?? []));
+      edits.push(...(ctx.acf?.edits(src, ast, { filename: url }) ?? []));
       let out = applyFromEnd(src, edits);
       // On the first line, so line numbers stay as they are.
       let pre = "__wp_esm_started(" + JSON.stringify(url) + ");";
