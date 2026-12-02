@@ -12,10 +12,23 @@
 //     made once where mkcert's would be (certificates/localhost-key.pem and localhost.pem; an existing pair is kept):
 //     next's own is mkcert's, which it downloads from GitHub (no CORS headers: the CORS proxy) and runs (in the guest),
 //     else it serves http.
+//   prisma (the CLI): before generate, validate, format, migrate, db, version and init it makes sure the schema-engine
+//     binary is installed, else downloads it (binaries.prisma.sh, no CORS headers: it fails), though generate, validate
+//     and format never run it. Without one installed (schema-engine-* in @prisma/engines or prisma) and without
+//     PRISMA_SCHEMA_ENGINE_BINARY or PRISMA_MIGRATION_ENGINE_BINARY, the first names prisma-engine.js's script for the
+//     engines' version (@prisma/engines-version), written into the cache.
+import { CACHE } from "./substitutes.js";
+import { prismaEngineScript } from "./prisma-engine.js";
+
 // next's commands (16); a first word that is none of them is dev's directory.
 const NEXT_COMMANDS = new Set(["build", "dev", "start", "export", "info", "lint", "telemetry", "typegen", "upgrade", "analyze", "experimental-analyze", "experimental-test", "experimental-request-insights", "internal", "help"]);
 const NEXT_BUNDLER_FLAGS = new Set(["--webpack", "--turbopack", "--turbo", "-h", "--help", "-v", "--version"]);
 const NEXT_BUNDLER_ENV = ["TURBOPACK", "IS_TURBOPACK_TEST", "IS_WEBPACK_TEST", "NEXT_RSPACK", "NEXT_TEST_USE_RSPACK"];
+// node's lookup of package name from the directory dir: the package's real directory, or null.
+const lookup = (vfs, dir, name) => {
+  for (let d = dir; d; d = d.slice(0, d.lastIndexOf("/"))) if (!d.endsWith("/node_modules") && vfs.isFile(d + "/node_modules/" + name + "/package.json")) return vfs.realpath(d + "/node_modules/" + name);
+  return null;
+};
 export const PACKAGE_COMPAT = [
   {
     name: "next",
@@ -49,6 +62,35 @@ export const PACKAGE_COMPAT = [
       warn("webpod: next " + command + " runs with --webpack: Turbopack has no WebAssembly build for host mode (WEBPOD_NODE=guest runs next in the guest, with it)");
       const at = first >= 0 && args[first] === command ? first + 1 : 0;
       return [...args.slice(0, at), "--webpack", ...args.slice(at)];
+    },
+  },
+  {
+    name: "prisma",
+    test: (script) => /\/node_modules\/prisma\/build\/index\.js$/.test(script),
+    apply({ script, args, env, vfs, builtin, warn }) {
+      if (env.PRISMA_SCHEMA_ENGINE_BINARY || env.PRISMA_MIGRATION_ENGINE_BINARY) return args;
+      const prisma = script.slice(0, -"/build/index.js".length), engines = lookup(vfs, prisma, "@prisma/engines"), fs = builtin("fs");
+      const installed = (d) => { try { return fs.readdirSync(d).some((n) => n.startsWith("schema-engine-")); } catch { return false; } };
+      if (!engines || installed(engines) || installed(prisma)) return args;
+      let version, hash;
+      try { ({ version, prisma: { enginesVersion: hash } } = JSON.parse(vfs.text(lookup(vfs, engines, "@prisma/engines-version") + "/package.json"))); } catch {}
+      if (!version || !hash) return args;
+      const file = CACHE + "/prisma-schema-engine@" + version + ".cjs", text = prismaEngineScript({ version, hash });
+      try {
+        if (!vfs.isFile(file) || vfs.text(file) !== text) {
+          fs.mkdirSync(CACHE, { recursive: true });
+          try { fs.writeFileSync(CACHE.slice(0, CACHE.lastIndexOf("/")) + "/.gitignore", "*\n", { flag: "wx" }); } catch {}
+          const tmp = file + ".tmp-" + Math.random().toString(36).slice(2);
+          fs.writeFileSync(tmp, text, { mode: 0o755 });
+          fs.renameSync(tmp, file);
+        }
+      } catch (e) {
+        warn("webpod: prisma's schema engine: " + file + ": " + (e?.message ?? e));
+        return args;
+      }
+      env.PRISMA_SCHEMA_ENGINE_BINARY = file;
+      warn("webpod: prisma's schema engine is webpod's, " + file + " (PRISMA_SCHEMA_ENGINE_BINARY): no download of the native binary");
+      return args;
     },
   },
 ];
@@ -103,5 +145,6 @@ export function packageCompat(argv, { cwd, env, vfs, builtin, warn }) {
   if (!hit) return argv;
   const text = (p) => { const fd = vfs.open(p, 0, 0); try { return new TextDecoder().decode(vfs.readAll(fd)); } finally { vfs.close(fd); } };
   const isFile = (p) => { try { return !vfs.stat(p, true).isDir; } catch { return false; } };
-  return [argv[0], argv[1], ...hit.apply({ script, args: argv.slice(2), cwd, env, vfs: { text, isFile }, builtin, warn })];
+  const realpath = (p) => { try { return vfs.realpath(p) || p; } catch { return p; } };
+  return [argv[0], argv[1], ...hit.apply({ script, args: argv.slice(2), cwd, env, vfs: { text, isFile, realpath }, builtin, warn })];
 }
