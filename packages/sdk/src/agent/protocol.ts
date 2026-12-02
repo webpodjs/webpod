@@ -69,6 +69,8 @@ export type HostMsg =
   | { type: "freeze"; req: number; paths: string[]; timeoutMs: number }
   | { type: "thaw"; req: number }
   | { type: "resume" }
+  /** The host's Hello to a session whose Hello names it (agents with `rejoin`): `session` is its 16 hex digits. */
+  | { type: "rejoin"; version: number; session: string }
   | { type: "reseed"; req: number; unixMs: number; entropy: Uint8Array }
   | { type: "mount"; req: number; source: string; target: string; fstype: string; options: string }
   | { type: "hostListen"; req: number; addr: string; port: number; uid: number }
@@ -267,6 +269,10 @@ export function encodeHostMsg(msg: HostMsg): Uint8Array {
     case "resume":
       w.u8(0x0f);
       break;
+    case "rejoin":
+      if (!/^[0-9a-f]{16}$/.test(msg.session)) throw new ProtocolError(`invalid session ${msg.session}`);
+      w.u8(0x21).u16(msg.version).u32(parseInt(msg.session.slice(8), 16)).u32(parseInt(msg.session.slice(0, 8), 16));
+      break;
     case "reseed":
       w.u8(0x0d).u32(msg.req).u64(msg.unixMs).bytes(msg.entropy);
       break;
@@ -360,6 +366,13 @@ export class ProtocolError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "ProtocolError";
+  }
+}
+
+/** A frame of length 0 from the agent: a broken stream, or the preamble of an agent process after one that died. */
+export class ZeroLengthFrame extends ProtocolError {
+  constructor() {
+    super("bad frame length 0");
   }
 }
 
@@ -564,14 +577,22 @@ export class FrameDecoder {
     this.#buf = next;
   }
 
-  /** Next complete frame body, or null. Throws ProtocolError on a bad length. */
+  /** Next complete frame body, or null. Throws ProtocolError on a bad length (ZeroLengthFrame for 0, left in place). */
   next(): Uint8Array | null {
     if (this.#buf.length < 4) return null;
     const len = new DataView(this.#buf.buffer, this.#buf.byteOffset, 4).getUint32(0, true);
-    if (len === 0 || len > MAX_FRAME) throw new ProtocolError(`bad frame length ${len}`);
+    if (len === 0) throw new ZeroLengthFrame();
+    if (len > MAX_FRAME) throw new ProtocolError(`bad frame length ${len}`);
     if (this.#buf.length < 4 + len) return null;
     const body = this.#buf.subarray(4, 4 + len);
     this.#buf = this.#buf.subarray(4 + len);
     return body;
+  }
+
+  /** The bytes not taken as frames yet; the decoder is empty after. */
+  rest(): Uint8Array {
+    const rest = this.#buf;
+    this.#buf = new Uint8Array(0);
+    return rest;
   }
 }

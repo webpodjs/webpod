@@ -4,7 +4,7 @@ import { createRoot } from "react-dom/client";
 import "@xterm/xterm/css/xterm.css";
 import { Pod } from "@webpodjs/sdk";
 import { createMemoryBackend } from "@webpodjs/sdk/testing";
-import { PodFileTree, PodProvider, PodTerminal, useProcess, usePod } from "../../dist/index.js";
+import { PodFileTree, PodPreview, PodProvider, PodTerminal, useProcess, usePod } from "../../dist/index.js";
 
 window.__boots = 0;
 async function boot() {
@@ -37,6 +37,8 @@ function App() {
     h("p", { id: "selected" }, selected),
     h(Output),
     h("div", { id: "term", style: { width: 400, height: 120 } }, h(PodTerminal, { command: "echo", args: ["terminal", "works"] })),
+    // The memory backend has no networking: the wait fails at once (the test gives the pod a port, then Retry).
+    h("div", { id: "preview" }, h(PodPreview, { port: 3000, timeout: 200 })),
   );
 }
 

@@ -1103,8 +1103,10 @@ export class HostExecController implements HostExecSide {
           await outs;
           port.postMessage({ type: "exit", code: st.code, signal: st.signal });
         },
-        // It never started: its output may never end.
         (e) => {
+          // The agent restarted: the session that ran it killed it.
+          if (e instanceof WebPodError && e.code === "AGENT_RESTARTED") return void port.postMessage({ type: "exit", code: null, signal: "SIGKILL" });
+          // It never started: its output may never end.
           port.postMessage({ type: "out", fd: 2, data: te.encode(`webpod: ${spec.file}: ${(e as Error).message}\n`) });
           port.postMessage({ type: "exit", code: 127, signal: null });
         },

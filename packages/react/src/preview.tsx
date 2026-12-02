@@ -61,6 +61,8 @@ export function PodPreview({ port, path = "", waitForPort: wait = true, timeout,
   const { pod, preview } = usePod();
   const [url, setUrl] = useState<string | null>(null);
   const [error, setError] = useState<Error | null>(null);
+  // Bumped by the Retry button after a failure: the wait and the expose again.
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     if (!pod) return;
     const ac = new AbortController();
@@ -78,8 +80,17 @@ export function PodPreview({ port, path = "", waitForPort: wait = true, timeout,
     });
     return () => ac.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pod, port, path, wait]);
-  if (error) return <div className={className} style={style}>Preview of port {port} failed: {error.message}</div>;
+  }, [pod, port, path, wait, attempt]);
+  if (error) {
+    return (
+      <div className={className} style={style}>
+        Preview of port {port} failed: {error.message}{" "}
+        <button type="button" onClick={() => setAttempt((n) => n + 1)}>
+          Retry
+        </button>
+      </div>
+    );
+  }
   if (!url) return <>{fallback ?? <div className={className} style={style}>Waiting for port {port}…</div>}</>;
   const own = new URL(url, location.href).origin !== location.origin;
   return (

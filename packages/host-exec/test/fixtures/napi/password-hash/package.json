@@ -1,0 +1,1 @@
+{ "name": "fx-password-hash", "private": true, "dependencies": { "bcrypt": "6.0.0", "argon2": "0.45.2" } }

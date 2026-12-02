@@ -6,10 +6,12 @@
 // output was written, would otherwise end with 70). The user's node_modules and lockfile stay untouched, so regular
 // node still loads the native .node.
 import { impls } from "./impls.js";
-import { NAPI, NAPI_THREADS_NODE, napiRsWasm } from "./substitutes.js";
+import { NAPI, NAPI_THREADS_NODE, PASSWORD_HASH, napiRsWasm } from "./substitutes.js";
 import { linkModule } from "./esm-link.js";
 import { betterSqlite3Binding } from "./impl-better-sqlite3.js";
+import { nodeSqlite3Binding } from "./impl-node-sqlite3.js";
 import { extractZipBinding } from "./impl-extract-zip.js";
+import { argon2Binding, bcryptBinding } from "./impl-password-hash.js";
 
 const base = impls.process_methods;
 impls.process_methods = (ctx, b, ref) => {
@@ -87,6 +89,12 @@ impls.process_methods = (ctx, b, ref) => {
     // A binding written here, on host mode's own APIs (no package to fetch).
     if (sub.loader === "parcel-watcher") { module.exports = parcelWatcherBinding(ctx); return; }
     if (sub.loader === "better-sqlite3") { module.exports = betterSqlite3Binding(ctx, sub.version); return; }
+    if (sub.loader === "sqlite3") {
+      // 6.x is 5.1.7 with newer dependencies (the same lib/ and src/).
+      if (!/^[56]\./.test(sub.version ?? "")) throw fail(filename, "sqlite3 " + sub.version + "'s binding (5.x and 6.x only)");
+      module.exports = nodeSqlite3Binding(ctx);
+      return;
+    }
     // nx's own wasm32-wasi build.
     if (sub.loader === "nx") {
       const path = nxWasiOf(module, filename);
@@ -97,6 +105,26 @@ impls.process_methods = (ctx, b, ref) => {
       return;
     }
     if (sub.loader === "extract-zip") { module.exports = extractZipBinding(ctx); return; }
+    if (sub.loader === "bcrypt" || sub.loader === "argon2") {
+      const [major, minor] = String(sub.version).split(".").map(Number);
+      if (sub.loader === "argon2" && !(major > 0 || minor >= 40)) throw fail(filename, "argon2 " + sub.version + "'s binding (0.40 and up only)");
+      const use = PASSWORD_HASH[sub.loader];
+      let dir = installed(dirOf(filename), use.pkg, use.version);
+      if (!dir) {
+        const got = ctx.host.wasmPackage(use.pkg, use.version, use.pins);
+        if (!got.dir) throw fail(filename, got.reason);
+        dir = got.dir;
+      }
+      const entry = dir + "/" + (use.entry ?? readJson(dir + "/package.json")?.main);
+      ctx.host.trace?.("napi", filename + " -> " + entry);
+      try {
+        module.exports = sub.loader === "bcrypt" ? bcryptBinding(ctx, Module()._load(entry, null, false), readText(entry)) : argon2Binding(ctx, loadNapiRs(ctx, Module(), entry, readText, readJson, false));
+      } catch (e) {
+        if (e?.webpodSubstitute) throw fail(filename, e.message);
+        throw e;
+      }
+      return;
+    }
     // A project that declares swc wasm plugins, which @swc/wasm cannot run: to the guest now, before anything of the
     // program's happened (vite's plugin-react-swc transforms after its server listens: a fallback then ends with 70),
     // and not as an error @swc/core's loader would catch (forceFallback; after a side effect, in a thread or a child
@@ -137,10 +165,17 @@ impls.process_methods = (ctx, b, ref) => {
 // controller keeps the Modules it is given and hands them to the processes it starts), keyed by path, size
 // and mtime. Without it, every process compiles the 13-16 MB addons again.
 function wasmModuleOf(ctx, path, read, tag = "") {
-  const compile = () => new WebAssembly.Module(read());
+  // On WebKit with its waits sliced (worker.js host.gcWaits; WEBPOD_WASM_GC=0: as it is).
+  const gc = ctx.host.env.WEBPOD_WASM_GC !== "0" ? ctx.host.gcWaits : null;
+  const compile = () => {
+    const bytes = read(), sliced = gc?.(bytes);
+    // A rewrite this engine does not take (a wasm-gc.js bug): the module as it is, as without the rewrite.
+    if (sliced) try { return new WebAssembly.Module(sliced); } catch (e) { ctx.host.trace?.("wasm-gc", path + ": " + e.message); }
+    return new WebAssembly.Module(bytes);
+  };
   if (!ctx.host.wasmModule) return compile();
   const st = ctx.host.vfs.stat(path, true);
-  return ctx.host.wasmModule(path + ":" + st.size + ":" + st.mtimeMs + tag, compile);
+  return ctx.host.wasmModule(path + ":" + st.size + ":" + st.mtimeMs + tag + (gc ? ":gc" : ""), compile);
 }
 
 // A CommonJS module compiled from patched source (line numbers kept), as Module._load would.

@@ -1,0 +1,1 @@
+{ "name": "fx-oxc", "private": true, "devDependencies": { "oxlint": "1.96.0", "oxfmt": "0.81.0" } }

@@ -3,9 +3,22 @@
 // as WebKit's full origin does instead: writes through open handles go on, but no new sync
 // access handle is granted (InvalidStateError, not QuotaExceededError) and the estimate is at the quota.
 // Either way no createWritable stream is granted (QuotaExceededError): WebKit writes new files with
-// one where it has it.
+// one where it has it. With disk, as a full disk does in Chromium: besides the failing
+// writes, no new directory or file is made (NotFoundError, where an existing one opens as before).
 let armed = false;
 let webkit = false;
+let disk = false;
+for (const [proto, method] of [[FileSystemDirectoryHandle.prototype, "getDirectoryHandle"], [FileSystemDirectoryHandle.prototype, "getFileHandle"]]) {
+  const get = proto[method];
+  proto[method] = async function (name, options) {
+    if (!(armed && disk && options?.create)) return get.call(this, name, options);
+    try {
+      return await get.call(this, name, { create: false });
+    } catch {
+      throw new DOMException("A requested file or directory could not be found at the time an operation was processed.", "NotFoundError");
+    }
+  };
+}
 const write = FileSystemSyncAccessHandle.prototype.write;
 FileSystemSyncAccessHandle.prototype.write = function (...args) {
   if (armed && !webkit) throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
@@ -35,6 +48,7 @@ self.addEventListener("message", (e) => {
     e.stopImmediatePropagation();
     armed = e.data.armed;
     webkit = e.data.webkit === true;
+    disk = e.data.disk === true;
     self.postMessage({ type: "test-quota", armed });
   } else if (early && !e.__replayed) {
     e.stopImmediatePropagation();

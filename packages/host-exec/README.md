@@ -132,7 +132,7 @@ To move to another node: change `images/node/source`, then `node-version.json` (
 and sha256 from nodejs.org's `SHASUMS256.txt`), then on exactly that node run `npm run gen-ref -w @webpodjs/host-exec`
 and compare the binding functions it lists with ours.
 
-`dist/`: `worker.js` with its modules (`p9-vfs.js`, `pipe.js`, `spawn-route.js`, `ro-tree.js`, `abi/`),
+`dist/`: `worker.js` with its modules (`p9-vfs.js`, `pipe.js`, `spawn-route.js`, `ro-tree.js`, `wasm-gc.js`, `abi/`),
 `host-node.js` (the bindings, classic script), `node-lib.json` (Node's lib, 8.6 MB), `node-ref.js`, `sqlite3.wasm`,
 `brotli.wasm` and `zstd.wasm` (0.9, 0.8 and 0.5 MB, fetched for a process when it first uses one: `asset`s, below),
 `LICENSE.node` (Node's LICENSE as released) and `THIRD_PARTY_NOTICES.md`.
@@ -144,6 +144,7 @@ npx playwright install chromium webkit
 npm run test:browser -w @webpodjs/host-exec # BROWSERS=chromium,webkit,firefox to choose
 node packages/host-exec/test/run.mjs --native # the same cases on the local node: checks the expectations
 node packages/host-exec/test/serdes-native.mjs # src/impl-serdes.js against the local node's V8: same bytes, reads both ways
+node packages/host-exec/test/wasm-gc-native.mjs # src/wasm-gc.js's sliced wasm waits against the module as it was
 node packages/host-exec/test/run.mjs --serve 8124 # then open http://localhost:8124/test/page.html?only=eval,cjs
 sh packages/net-worker/build.sh # for the next two
 node packages/host-exec/test/run.mjs --net # host sockets through a net Worker (--no-internet: no registry cases)

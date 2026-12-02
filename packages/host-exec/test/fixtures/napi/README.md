@@ -21,6 +21,8 @@ BUILD_ARGS='["dev.cjs"]' node test/run.mjs --npm $F/vite-react-swc --build #... 
 BUILD_ARGS='["run.cjs"]' node test/run.mjs --npm $F/swc-jest --build # jest 30 + @swc/jest (its test environment needs vm contexts)
 BUILD_ARGS='["run.cjs"]' node test/run.mjs --npm $F/parcel-watcher --build # @parcel/watcher on fs.watch, tailwind --watch
 BUILD_ARGS='["run.cjs"]' node test/run.mjs --npm $F/sharp --build # sharp (its own @img/sharp-wasm32: emscripten pthreads on worker_threads)
+BUILD_ARGS='["run.cjs"]' node test/run.mjs --npm $F/password-hash --scripts --build # bcrypt and argon2 (node-gyp) on bcryptjs and @node-rs/argon2's wasm32-wasi build
+BUILD_ARGS='["run.cjs"]' node test/run.mjs --npm $F/oxc --build # oxlint and oxfmt on @webpodjs/<app>-binding-wasm32-wasi (scripts/oxc-wasip1; --wasm-cache <dir> until they are published)
 BUILD_ARGS='["run.cjs"]' BUILD_TIMEOUT=600000 \
   node test/run.mjs --npm $F/astro --build # astro 7 build beside a busy process (compiler, rolldown, satteri)
 ```
@@ -35,6 +37,18 @@ TypeScript stripped (node's module.stripTypeScriptTypes, imports of.ts as.js); p
 ```sh
 (cd $F/better-sqlite3 && npm ci)
 node test/run.mjs --project $F/better-sqlite3 $F/better-sqlite3/cmds.json
+```
+
+sqlite3 (node-sqlite3 5.x and 6.x: its binding on SQLite's wasm build, src/impl-node-sqlite3.js) runs with --project
+as well: its addon comes from prebuild-install's download at the native install (the host's leaves a placeholder,
+src/spawn-route.js sqlite3Install). cmds.json: the API (open, run, get, all, each, map, parameters, types, errors,
+statements, serialize, configure, a second process, close), the trace / profile / change events, knex 3 and sequelize 6
+(its dates), interrupt(), the queue with every kind of parameter (queue.cjs), two processes writing in transactions
+(multi.cjs).
+
+```sh
+(cd $F/node-sqlite3 && npm ci)
+node test/run.mjs --project $F/node-sqlite3 $F/node-sqlite3/cmds.json
 ```
 
 nx 24 runs with --project too: npm
