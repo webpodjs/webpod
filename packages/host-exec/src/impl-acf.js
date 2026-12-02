@@ -14,8 +14,10 @@
 // WEBPOD_ACF=0 turns all of it off (node's own AsyncLocalStorage on async_hooks, which does not follow awaits here);
 // WEBPOD_ACF_SCAN=0 parses every source with acorn instead of the scan.
 // Rewritten sources are cached (path, size, a hash of the text) under $WEBPOD_ACF_CACHE/v<ACF_VERSION>, default
-// /workspace/.webpod/cache/acf (0: none): a process that loads the same files skips the scan. A process's first write
-// there removes the other versions' directories (and the files of before they had them). Some packages' files are not
+// /workspace/.webpod/cache/acf (0: none): a process that loads the same files skips the scan. ACF_VERSION is the
+// rewrite's fingerprint (scripts/rewrite-fingerprint.mjs: what makes its output, the parts of this file between the
+// "rewrite fingerprint" markers among them). A process's first write there removes the other versions' directories but
+// the most recently written one (and the files of before they had them). Some packages' files are not
 // rewritten at all (SKIP_FILES).
 import { impls } from "./impls.js";
 import { ACF_HINT, ACF_VERSION, acfEdits, applyEdits } from "./acf-rewrite.js";
@@ -69,7 +71,9 @@ impls.webpod_acf = (ctx) => {
 
   // The rewrite, cached. The cache: a directory per version of the rewrite, in it one file per source, named by its key.
   let acorn, cacheRoot, cacheDir, cacheOk;
+  // rewrite fingerprint: begin
   const parse = (code, module) => fastParser(acorn ??= ctx.requireBuiltin("internal/deps/acorn/acorn/dist/acorn")).parse(code, { ecmaVersion: "latest", sourceType: module ? "module" : "script", allowHashBang: true, allowReturnOutsideFunction: !module, allowAwaitOutsideFunction: module });
+  // rewrite fingerprint: end
   const hash = (s) => { let h1 = 0x811c9dc5, h2 = 0x01000193; for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); h1 = Math.imul(h1 ^ c, 16777619); h2 = Math.imul(h2 ^ c, 2246822519); } return (h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0"); };
   // Sources of 64 KB and more (the size the scan warms up for, acf-scan.js): a smaller one is rewritten in a few ms,
   // less than its cache file's 9P round trips cost in a cold pod.
@@ -97,9 +101,10 @@ impls.webpod_acf = (ctx) => {
       vfs().rename(tmp, cacheDir + "/" + key);
     } catch (e) { cacheOk = false; ctx.trace("acf-cache", String(e?.message ?? e)); }
   };
-  // Other versions' directories (v4, ...) and the files of before them (v4s-..., .v4m-....<pid>): only names of ours,
-  // whatever else $WEBPOD_ACF_CACHE holds stays.
-  const OLD = /^(?:v\d+|\.?v\d+[ms]-\d+-[0-9a-f]{16}(?:\.\d+){0,2})$/;
+  // Other versions' directories (v<fingerprint>, the v4 to v6 of before) and the files of before them (v4s-...,
+  // .v4m-....<pid>): only names of ours, whatever else $WEBPOD_ACF_CACHE holds stays. Of the other directories the most
+  // recently written one stays too: another release's on the same workspace (an app and its preview of the next).
+  const OLD_DIR = /^v[0-9a-f]+$/, OLD_FILE = /^\.?v\d+[ms]-\d+-[0-9a-f]{16}(?:\.\d+){0,2}$/;
   const removeTree = (p) => {
     let entries;
     try { entries = vfs().readdir(p); } catch { return; }
@@ -109,15 +114,19 @@ impls.webpod_acf = (ctx) => {
   const prune = () => {
     let entries;
     try { entries = vfs().readdir(cacheRoot); } catch { return; }
+    const dirs = [];
     for (const [n, t] of entries) {
-      if (n === "v" + ACF_VERSION || !OLD.test(n)) continue;
-      if (t === "dir") removeTree(cacheRoot + "/" + n); else try { vfs().unlink(cacheRoot + "/" + n); } catch {}
+      if (n === "v" + ACF_VERSION) continue;
+      if (t === "dir" && OLD_DIR.test(n)) { let mtime = 0; try { mtime = vfs().stat(cacheRoot + "/" + n, true).mtimeMs; } catch {} dirs.push([mtime, n]); }
+      else if (t !== "dir" && OLD_FILE.test(n)) try { vfs().unlink(cacheRoot + "/" + n); } catch {}
     }
+    for (const [, n] of dirs.sort((a, b) => b[0] - a[0]).slice(1)) removeTree(cacheRoot + "/" + n);
   };
   // Files scanned, parsed (where the scan could not tell), walked (ES modules: their AST), cached, skipped; bytes and
   // ms: of the first three.
   const stats = (ctx.host.acfStats = { scanned: 0, parsed: 0, walked: 0, cached: 0, skipped: 0, bytes: 0, ms: 0 });
   const now = () => globalThis.performance.now();
+  // rewrite fingerprint: begin
   const scan = (src, options) => (ctx.host.env?.WEBPOD_ACF_SCAN === "0" ? null : acfScan(src, options));
   const skipped = (filename) => { if (filename && SKIP_FILES.some((r) => r.test(filename))) { stats.skipped++; return true; } return false; };
   /**
@@ -150,6 +159,7 @@ impls.webpod_acf = (ctx) => {
     stats.walked++; stats.bytes += src.length; stats.ms += now() - t0;
     return e;
   };
+  // rewrite fingerprint: end
   /**
    * make(src rewritten), or make(src) where that throws a SyntaxError: a source that does not parse is left as it is
    * (its own error), so is one whose rewrite would not compile (options.edits: none made, then).

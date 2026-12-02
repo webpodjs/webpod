@@ -27,6 +27,7 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "gen-ref": "node --expose-internals scripts/gen-ref.cjs",
+    "test": "node --test test/*.test.js",
     "test:browser": "node test/run.mjs"
   },
   "dependencies": {
