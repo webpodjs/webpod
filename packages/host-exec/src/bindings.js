@@ -60,7 +60,6 @@ export const HARMLESS = new Set([
   "async_context_frame.getContinuationPreservedEmbedderData", "async_context_frame.setContinuationPreservedEmbedderData",
   "module_wrap.setImportModuleDynamicallyCallback", "module_wrap.setInitializeImportMetaObjectCallback",
   "messaging.setDeserializerCreateObjectFunction",
-  "wasm_web_api.setImplementation",
   "http2.setCallbackFunctions",
   "crypto.startLoadingCertificatesOffThread",
   // the inspector: none (config.hasInspector is the dump's, but nothing connects)
