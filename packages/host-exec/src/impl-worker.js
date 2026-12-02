@@ -14,7 +14,7 @@
 // process, no node lib in it.
 import { impls } from "./impls.js";
 import { linkModule } from "./esm-link.js";
-import { lightThread } from "./substitutes.js";
+import { lightThread, threadEnv } from "./substitutes.js";
 
 const EXIT_TERMINATED = 1;
 const FENCE_MS = 2000;
@@ -77,6 +77,9 @@ Object.assign(impls, {
         // null: a copy of this thread's environment now; undefined: SHARE_ENV.
         this.#env = env === undefined ? null : env === null ? { ...ctx.process.env } : { ...env };
         if (env === undefined) host.shareEnvironment();
+        // What its script needs here (substitutes.js THREAD_ENV: piscina's worker).
+        const more = this.#env && href.startsWith("file:") ? threadEnvOf(href) : null;
+        for (const [k, v] of Object.entries(more ?? {})) this.#env[k] ??= v;
         this.#execArgv = Array.isArray(execArgv) ? execArgv.map(String) : [...(host.execArgv ?? [])];
         const { local, remote } = ctx.newRemoteChannel({ hold: true, far: this.#tid });
         this.messagePort = local;
@@ -132,6 +135,13 @@ Object.assign(impls, {
     const readText = (path) => { const fd = vfs.open(path, 0, 0); try { return td.decode(vfs.readAll(fd)); } finally { vfs.close(fd); } };
     const readJson = (path) => { try { return JSON.parse(readText(path)); } catch { return null; } };
     let shim = null;
+    function threadEnvOf(url) {
+      let path;
+      try { path = ctx.requireBuiltin("url").fileURLToPath(url); } catch { return null; }
+      const env = threadEnv(path, { text: (p) => { try { return readText(p); } catch { return null; } } });
+      if (env) host.trace("thread-env", path + ": " + Object.keys(env).join(" "));
+      return env;
+    }
     // The script's graph linked (its node:worker_threads this shim), or null: a thread of its own, as any other.
     function lightEntry(url) {
       if (host.env.WEBPOD_LIGHT_THREADS === "0") return null;
