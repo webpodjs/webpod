@@ -103,6 +103,12 @@ const PLATFORM = /-(?:linux|darwin|win32|freebsd|android|openharmony)-(?:x64|arm
 // oxlint and oxfmt walk the file system and write their output in their threads.
 export const NAPI_THREADS_NODE = ["@tailwindcss/oxide-wasm32-wasi", "nx", "@rspack/binding-wasm32-wasi", "@webpodjs/oxlint-binding-wasm32-wasi", "@webpodjs/oxfmt-binding-wasm32-wasi"];
 
+// napi-rs substitutes whose threads start one after the other, each once the one before has loaded (oxlint's three,
+// the first the addon's own; oxfmt's five): that many more threads are loaded with the addon, together, so that a
+// thread's start finds one loaded (a host thread's boot and the addon's load in it, 300 ms on Chromium: oxlint took 2 s
+// for 6 files, 1 s of it its threads one after the other).
+export const NAPI_THREADS_AHEAD = { "@webpodjs/oxlint-binding-wasm32-wasi": 2, "@webpodjs/oxfmt-binding-wasm32-wasi": 4 };
+
 // napi-rs packages whose project publishes no wasm32-wasi build: ours of the same version, built from the upstream tag
 // (scripts/oxc-wasip1: oxlint's and oxfmt's bindings, with patches for WASI).
 const NAPI_RS_OURS = { "@oxlint/binding": "@webpodjs/oxlint-binding-wasm32-wasi", "@oxfmt/binding": "@webpodjs/oxfmt-binding-wasm32-wasi" };

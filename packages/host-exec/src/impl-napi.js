@@ -6,7 +6,7 @@
 // output was written, would otherwise end with 70). The user's node_modules and lockfile stay untouched, so regular
 // node still loads the native .node.
 import { impls } from "./impls.js";
-import { NAPI, NAPI_THREADS_NODE, napiRsWasm } from "./substitutes.js";
+import { NAPI, NAPI_THREADS_AHEAD, NAPI_THREADS_NODE, napiRsWasm } from "./substitutes.js";
 import { linkModule } from "./esm-link.js";
 import { betterSqlite3Binding } from "./impl-better-sqlite3.js";
 import { extractZipBinding } from "./impl-extract-zip.js";
@@ -118,7 +118,7 @@ impls.process_methods = (ctx, b, ref) => {
     ctx.host.trace?.("napi", filename + " -> " + path);
     if (sub.loader === "napi-rs" && !/\.wasi\.cjs$/.test(path)) throw fail(filename, sub.pkg + "@" + sub.version + "'s main is not a napi-rs node loader (" + entry + ")");
     try {
-      module.exports = sub.loader === "napi-rs" ? rspackBrowserslist(sub.pkg, loadNapiRs(ctx, Module(), path, readText, readJson, threadsOf(sub.pkg) === "node"), ctx, readText)
+      module.exports = sub.loader === "napi-rs" ? rspackBrowserslist(sub.pkg, loadNapiRs(ctx, Module(), path, readText, readJson, threadsOf(sub.pkg) === "node", null, NAPI_THREADS_AHEAD[sub.pkg] ?? 0), ctx, readText)
         : sub.loader === "lightningcss" ? loadLightningcss(ctx, Module(), path, readText)
         : sub.loader === "swc" ? swcBinding(ctx, loadWasmBindgen(ctx, Module(), path, readText, "wasm_bg.wasm"))
         : sub.loader === "swc-html" ? swcHtmlBinding(loadWasmBindgen(ctx, Module(), path, readText, "wasm_bg.wasm"))
@@ -433,7 +433,7 @@ function parcelWatcherBinding(ctx) {
 // template are known: napi-rs 3.0-3.4's (@tailwindcss/oxide) and the later one with crash reporting (rolldown,
 // oxc-*, unrs-resolver, @rspack/binding); the runtime (@napi-rs/wasm-runtime, emnapi) is the package's own,
 // bundled or in its node_modules.
-function loadNapiRs(ctx, Module, path, readText, readJson, nodeThreads, fix = null) {
+function loadNapiRs(ctx, Module, path, readText, readJson, nodeThreads, fix = null, ahead = 0) {
   const dir = path.slice(0, path.lastIndexOf("/"));
   const unexpected = (what) => Object.assign(new Error("unexpected napi-rs loader " + path + " (" + what + ")"), { webpodSubstitute: true });
   let src = readText(path);
@@ -457,7 +457,7 @@ function loadNapiRs(ctx, Module, path, readText, readJson, nodeThreads, fix = nu
   try { wasi = ctx.requireBuiltin("wasi"); } finally { ctx.process.emitWarning = emitWarning; }
   const key = Symbol.for("webpod.napi-rs.threads");
   if (nodeThreads) {
-    globalThis[key] = { wasi, Worker: napiRsNodeWorker(ctx), module: moduleOf };
+    globalThis[key] = { wasi, Worker: napiRsNodeWorker(ctx), module: moduleOf, preload: (manager) => preloadThreads(manager, ahead) };
     return finish(src.replace(threadsReq, "__webpod_threads").replace(wasiReq, "__webpod_threads.wasi"));
   }
   src = src.replace(threadsReq, "__webpod_threads").replace(wasiReq, "__webpod_threads.wasi").replace(hook, (m) => "worker.__webpodFsProxy = __webpod_threads.fsProxy(__nodeFs);" + "\n".repeat(m.split("\n").length - 1));
@@ -473,11 +473,14 @@ function loadNapiRs(ctx, Module, path, readText, readJson, nodeThreads, fix = nu
   threads.wasi = wasi;
   globalThis[key] = threads;
   threads.module = moduleOf;
+  threads.preload = (manager) => preloadThreads(manager, ahead);
   return finish(src);
 
   function finish(src) {
     // The addon's Module from the shared cache (emnapi takes a Module as well as bytes).
     src = src.replaceAll("__nodeFs.readFileSync(__wasmFilePath)", "__webpod_threads.module(__wasmFilePath, () => __nodeFs.readFileSync(__wasmFilePath))");
+    // Threads loaded ahead (NAPI_THREADS_AHEAD), in the pool of its thread manager (emnapi's), once the addon is loaded.
+    if (ahead) src += "\n;try { __webpod_threads.preload(typeof __getWasiThreadManager === \"function\" ? __getWasiThreadManager() : __napiModule.PThread); } catch {}\n";
     src = "const __webpod_threads = globalThis[Symbol.for(\"webpod.napi-rs.threads\")];" + src;
     const exports = compilePatched(ctx, Module, path, src);
     // The loader stamps its target on the exports; the package's own loader stamps the native one it asked for.
@@ -619,6 +622,13 @@ function fastReaddir(text) {
   const end = text.indexOf(READDIR_END, at);
   if (end < 0 || text.indexOf(READDIR_AT, at + 1) >= 0) return text;
   return text.slice(0, at) + READDIR + text.slice(end);
+}
+
+// n more threads in the pool of an addon's thread manager (emnapi's ThreadManager), loading now (NAPI_THREADS_AHEAD): a
+// thread's start takes one of them (the last made first), loaded or still loading.
+function preloadThreads(manager, n) {
+  if (typeof manager?.allocateUnusedWorker !== "function" || typeof manager.loadWasmModuleToWorker !== "function") return;
+  for (let i = 0; i < n; i++) manager.loadWasmModuleToWorker(manager.allocateUnusedWorker()).catch(() => {});
 }
 
 // A thread given work before it has loaded keeps the process alive until it has: from emnapi's "start" message to a
