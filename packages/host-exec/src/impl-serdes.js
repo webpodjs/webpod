@@ -27,8 +27,9 @@ const REGEXP_BITS = { g: 0, i: 1, m: 2, y: 3, u: 4, s: 5, l: 6, d: 7, v: 8 };
 
 const getter = (C, k) => Object.getOwnPropertyDescriptor(C.prototype, k).get;
 // A brand check throws for every kind but its own: a TypeError, without a stack trace (most of its cost) when
-// Error.stackTraceLimit can be set.
+// Error.stackTraceLimit can be set. A primitive is none of them.
 const brand = (f) => (v) => {
+  if (v === null || (typeof v !== "object" && typeof v !== "function")) return false;
   const limit = Error.stackTraceLimit;
   let set = false;
   try { Error.stackTraceLimit = 0; set = true; } catch {}
@@ -37,7 +38,8 @@ const brand = (f) => (v) => {
 const typedArrayTag = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Int8Array.prototype), Symbol.toStringTag).get;
 const abLength = getter(ArrayBuffer, "byteLength");
 const isArrayBuffer = brand((v) => abLength.call(v));
-const isShared = typeof SharedArrayBuffer === "function" ? brand((v) => getter(SharedArrayBuffer, "byteLength").call(v)) : () => false;
+const sabLength = typeof SharedArrayBuffer === "function" ? getter(SharedArrayBuffer, "byteLength") : null;
+const isShared = sabLength ? brand((v) => sabLength.call(v)) : () => false;
 const isDate = brand((v) => Date.prototype.getTime.call(v));
 const isRegExp = brand((v) => getter(RegExp, "source").call(v));
 const isMap = brand((v) => Map.prototype.has.call(v));
@@ -380,9 +382,9 @@ export function makeSerdes(toBuffer) {
 
     #object() {
       let v = this.#inner();
-      if (v instanceof ArrayBuffer || isShared(v)) {
-        if (this.#peek() === TAG.view) { this.#consume(TAG.view); v = this.#view(v); }
-      }
+      // An ArrayBuffer (or a SharedArrayBuffer) may be followed by a view of it; the brand check, which throws for
+      // every other value, only then.
+      if (typeof v === "object" && v !== null && this.#peek() === TAG.view && (v instanceof ArrayBuffer || isShared(v))) { this.#consume(TAG.view); v = this.#view(v); }
       return v;
     }
     #stringOf(t) {
