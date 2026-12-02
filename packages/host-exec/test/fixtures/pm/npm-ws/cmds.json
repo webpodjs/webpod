@@ -1,0 +1,61 @@
+[
+ {
+  "name": "install",
+  "args": [
+   "$NPM/bin/npm-cli.js",
+   "install",
+   "--no-audit",
+   "--no-fund"
+  ],
+  "compare": "code"
+ },
+ {
+  "name": "links",
+  "args": [
+   "-p",
+   "const fs=require('fs');fs.readlinkSync('node_modules/@ws/lib')+' '+fs.readlinkSync('node_modules/@ws/app')+' '+require('left-pad')('x',3)"
+  ]
+ },
+ {
+  "name": "pkg-get",
+  "args": [
+   "$NPM/bin/npm-cli.js",
+   "pkg",
+   "get",
+   "name",
+   "version",
+   "-ws"
+  ]
+ },
+ {
+  "name": "ls",
+  "args": [
+   "$NPM/bin/npm-cli.js",
+   "ls",
+   "-ws",
+   "--parseable",
+   "--depth=0"
+  ],
+  "compare": "code"
+ },
+ {
+  "name": "query",
+  "args": [
+   "$NPM/bin/npm-cli.js",
+   "query",
+   ".workspace",
+   "--json"
+  ],
+  "compare": "code"
+ },
+ {
+  "name": "install-again",
+  "args": [
+   "$NPM/bin/npm-cli.js",
+   "install",
+   "--no-audit",
+   "--no-fund"
+  ],
+  "compare": "code"
+ }
+]

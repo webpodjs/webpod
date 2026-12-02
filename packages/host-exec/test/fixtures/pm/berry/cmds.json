@@ -1,0 +1,67 @@
+[
+ {
+  "name": "install",
+  "args": [
+   ".yarn/releases/yarn-4.19.0.cjs",
+   "install"
+  ],
+  "compare": "code"
+ },
+ {
+  "name": "yarn-node",
+  "args": [
+   ".yarn/releases/yarn-4.19.0.cjs",
+   "node",
+   "-e",
+   "console.log(require('react').version, require.resolve('react').includes('.zip/node_modules/react/'))"
+  ]
+ },
+ {
+  "name": "run-script",
+  "args": [
+   ".yarn/releases/yarn-4.19.0.cjs",
+   "hello"
+  ]
+ },
+ {
+  "name": "yarn-node-esm",
+  "args": [
+   ".yarn/releases/yarn-4.19.0.cjs",
+   "node",
+   "esm.mjs"
+  ]
+ },
+ {
+  "name": "build",
+  "args": [
+   ".yarn/releases/yarn-4.19.0.cjs",
+   "build"
+  ]
+ },
+ {
+  "name": "dist",
+  "args": [
+   ".yarn/releases/yarn-4.19.0.cjs",
+   "node",
+   "-e",
+   "const fs=require('fs'),c=require('crypto'),o=[];const w=(d)=>{for(const n of fs.readdirSync(d).sort()){const p=d+'/'+n;fs.statSync(p).isDirectory()?w(p):o.push(c.createHash('sha1').update(fs.readFileSync(p)).digest('hex')+' '+p)}};w('dist');console.log(o.join('\\n'))"
+  ]
+ },
+ {
+  "name": "both",
+  "args": [
+   ".yarn/releases/yarn-4.19.0.cjs",
+   "both"
+  ]
+ },
+ {
+  "name": "dlx",
+  "args": [
+   ".yarn/releases/yarn-4.19.0.cjs",
+   "dlx",
+   "-q",
+   "cowsay@1.6.0",
+   "hi"
+  ]
+ }
+]
