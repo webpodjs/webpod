@@ -1,0 +1,65 @@
+[
+ {
+  "name": "version",
+  "args": [
+   ".yarn1/bin/yarn.js",
+   "--version"
+  ]
+ },
+ {
+  "name": "install",
+  "args": [
+   ".yarn1/bin/yarn.js",
+   "install",
+   "--non-interactive",
+   "--no-progress"
+  ],
+  "compare": "code"
+ },
+ {
+  "name": "check",
+  "args": [
+   "check.js"
+  ]
+ },
+ {
+  "name": "add",
+  "args": [
+   ".yarn1/bin/yarn.js",
+   "add",
+   "is-odd@3.0.1",
+   "--non-interactive",
+   "--no-progress"
+  ],
+  "compare": "code"
+ },
+ {
+  "name": "run",
+  "args": [
+   ".yarn1/bin/yarn.js",
+   "run",
+   "--silent",
+   "hello"
+  ]
+ },
+ {
+  "name": "why",
+  "args": [
+   ".yarn1/bin/yarn.js",
+   "why",
+   "is-number",
+   "--silent"
+  ],
+  "compare": "code"
+ },
+ {
+  "name": "list",
+  "args": [
+   ".yarn1/bin/yarn.js",
+   "list",
+   "--depth=0",
+   "--json",
+   "--silent"
+  ]
+ }
+]
