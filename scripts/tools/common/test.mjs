@@ -39,10 +39,11 @@ for (const c of spec.cases) {
     return { code: r.status, out: r.stdout, err: r.stderr, ms: Date.now() - t0 };
   };
   const n = run("native"), w = run("wasm");
-  const ok = n.code === w.code && (c.compare === "code" || n.out === w.out);
+  // (100: the case's own failure, common/case.mjs)
+  const ok = n.code !== 100 && n.code === w.code && (c.compare === "code" || n.out === w.out);
   if (!ok) failed++;
   console.log((ok ? "ok   " : "FAIL ") + tool + " " + c.name + ": exit " + w.code + " (native " + n.code + "), " + w.ms + " ms (native " + n.ms + " ms)"
-    + (ok ? "" : "\n  wasm   " + JSON.stringify(w.out.slice(0, 1500)) + "\n  native " + JSON.stringify(n.out.slice(0, 1500)) + (w.err ? "\n  wasm stderr " + JSON.stringify(w.err.slice(0, 800)) : "")));
+    + (ok ? "" : (n.code === 100 ? "\n  case: " + n.err.slice(0, 800) : "") + "\n  wasm   " + JSON.stringify(w.out.slice(0, 1500)) + "\n  native " + JSON.stringify(n.out.slice(0, 1500)) + (w.err ? "\n  wasm stderr " + JSON.stringify(w.err.slice(0, 800)) : "")));
 }
 rmSync(dir, { recursive: true, force: true });
 console.log(tool + ": " + (spec.cases.length - failed) + "/" + spec.cases.length + " cases as native");
