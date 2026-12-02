@@ -86,6 +86,12 @@ every commit.
   own files. Previews on a preview origin that previews share, and on the app's origin, keep the
   prefix (`docs/deploy.md`, "Paths in a preview").
 
+- **node-fast: what runs from `.next` stays on the host**: the image's fallback table
+  sends only the node workers of a guest next's Turbopack to the guest (`**/.next/build/chunks/**`,
+  `**/.next/dev/build/chunks/**`), not all of `.next` (0.2.1's `**/.next/**`): a standalone
+  build's `node.next/standalone/server.js` runs on the host (the bench's: 20 requests in 3.0 s; in
+  the guest it had not answered in 15 minutes).
+
 ## v0.2.1 (2026-12-02)
 
 A fix release for host processes and the `node` images. In the guest, `next build` and `next dev`

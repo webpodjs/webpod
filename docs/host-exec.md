@@ -214,7 +214,7 @@ processes for the node children they start (`npm test`, `npx vitest`):
 
 | Table | Written by |
 |---|---|
-| `/etc/webpod/host-exec.json` | the image: `**/node-gyp/**` (native builds) and what host mode does not run yet, each with its reason in `images/README.md` |
+| `/etc/webpod/host-exec.json` | the image: `**/node-gyp/**` (native builds), the node workers of a guest next's turbopack (`**/.next/build/chunks/**`, `**/.next/dev/build/chunks/**`) and what host mode does not run yet, each with its reason in `images/README.md` |
 | `/workspace/.webpod/host-exec.json` | the project |
 | `$HOME/.cache/webpod/host-exec-fallback.json` | the SDK: a program the shim started that fell back at run time is added, and runs in the guest from then on |
 
