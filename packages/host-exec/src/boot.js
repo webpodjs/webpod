@@ -72,8 +72,9 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
   const start = () => {
     const info = ctx.internalBinding("options").getCLIOptionsInfo();
     // NODE_OPTIONS as the process started; a thread's are those its Worker took (impl-worker.js: as node's, from the
-    // Worker's env, else its process's, else its parent thread's own), in worker.js host.thread.nodeOptions.
-    ctx.host.nodeOptions = thread ? ctx.host.thread?.nodeOptions : ctx.host.env.NODE_OPTIONS;
+    // Worker's env, else its process's, else its parent thread's own), in worker.js host.thread.nodeOptions. An SDK
+    // from before them passes none: then the thread's env's (node's but for a NODE_OPTIONS changed since it started).
+    ctx.host.nodeOptions = thread ? (ctx.host.thread?.nodeOptions ?? ctx.host.env.NODE_OPTIONS) : ctx.host.env.NODE_OPTIONS;
     const env = parseNodeOptions(ctx.host.nodeOptions, info);
     const cli = parseNodeArgv(ctx.host.argv, info);
     // A package's own adjustments (compat.js): not for -e / -p, nor a worker thread.

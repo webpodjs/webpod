@@ -86,7 +86,8 @@ Object.assign(impls, {
         this.#execArgv = Array.isArray(execArgv) ? execArgv.map(String) : [...(host.execArgv ?? [])];
         // NODE_OPTIONS as node's Worker takes them: from the env it was given; else, with execArgv, from this process's
         // env now; else this thread's own (as they were when it started).
-        this.#nodeOptions = env != null ? env.NODE_OPTIONS : Array.isArray(execArgv) ? ctx.process.env.NODE_OPTIONS : host.nodeOptions;
+        // "" for none: an older controller (SDK) passes no nodeOptions at all, which the thread tells apart (boot.js).
+        this.#nodeOptions = (env != null ? env.NODE_OPTIONS : Array.isArray(execArgv) ? ctx.process.env.NODE_OPTIONS : host.nodeOptions) ?? "";
         const { local, remote } = ctx.newRemoteChannel({ hold: true, far: this.#tid });
         this.messagePort = local;
         this.#envPort = remote;
