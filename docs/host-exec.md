@@ -405,9 +405,12 @@ The task that closes one updates this list when it is merged:
   process too. A process's locks are removed when it ends (its exit, an uncaught error, a
   fallback); one whose owner is gone (a process killed, a `worker_threads` thread terminated, one of
   before the page reloaded) is taken over by the next connection that wants it, which rolls back
-  what the killed writer left unfinished, as after a crash. As lmdb's below, two tabs of a pod
-  (`shareTabs`) take each other's lock owners for gone: host processes of both using one database at
-  once are not excluded.
+  what the killed writer left unfinished, as after a crash. A `<db>.lock` that is a directory
+  (SQLite's own unix-dotfile lock: a WASI build's `sqlite3`, a host mode before 0.3.0) names no owner:
+  it is taken for gone once 10 s old (SQLite touches it only when it locks more), so such a program
+  that holds a transaction open longer can have its lock taken over. As lmdb's below, two tabs of a
+  pod (`shareTabs`) take each other's lock owners for gone: host processes of both using one database
+  at once are not excluded.
 - better-sqlite3 11.x and 12.x get their addon from their install script (prebuild-install downloads
   it from GitHub, in the guest's shell): without it (`--ignore-scripts`, pnpm without the build
   approved) `bindings` cannot find it, as natively; 13.x ships its prebuilds. Of a connection's
