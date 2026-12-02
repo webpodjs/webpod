@@ -711,21 +711,25 @@ Object.assign(impls, {
       }
       return undefined;
     };
-    const withReferrer = (args, referrer) => {
-      if (args.length) {
-        const body = (args[args.length - 1] = ctx.acf ? ctx.acf.rewrite(String(args[args.length - 1])) : String(args[args.length - 1]));
+    const construct = (args, referrer, newTarget) => {
+      if (!args.length) return Reflect.construct(NativeFunction, args, newTarget);
+      const make = (body) => {
+        const a = [...args];
         if (IMPORT_CALL.test(body)) {
           const file = typeof referrer === "function" ? referrer() : referrer;
-          args[args.length - 1] = rewriteScript(body, file ? JSON.stringify(file) : undefined);
+          body = rewriteScript(body, file ? JSON.stringify(file) : undefined);
         }
-      }
-      return args;
+        a[a.length - 1] = body;
+        return Reflect.construct(NativeFunction, a, newTarget);
+      };
+      const body = String(args[args.length - 1]);
+      return ctx.acf ? ctx.acf.compile(body, undefined, make) : make(body);
     };
     const HookedFunction = function Function(...args) {
-      return Reflect.construct(NativeFunction, withReferrer(args, () => callerFile() ?? scripts[scripts.length - 1]), new.target ?? NativeFunction);
+      return construct(args, () => callerFile() ?? scripts[scripts.length - 1], new.target ?? NativeFunction);
     };
     g.__wp_function = (parent) => function Function(...args) {
-      return Reflect.construct(NativeFunction, withReferrer(args, parent.startsWith("file:") ? fileURLToPath(parent) : parent));
+      return construct(args, parent.startsWith("file:") ? fileURLToPath(parent) : parent, NativeFunction);
     };
     Object.defineProperty(HookedFunction, "prototype", { value: NativeFunction.prototype });
     Object.defineProperty(g, "Function", { value: HookedFunction, writable: true, configurable: true, enumerable: false });

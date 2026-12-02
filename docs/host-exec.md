@@ -359,9 +359,9 @@ The others (a run before `ACF_SKIP`; it did not change them):
 | vite dev: preview → first React render | 1.54, 1.64 s | 1.46, 1.50 s |
 | vite dev: HMR | 55, 56 ms | 48, 44 ms |
 
-The rewritten sources' cache (`/workspace/.webpod/cache/acf/v5`, files of 8 KB and more, one per source) held 77 files,
-9.1 MB after the first run, npm and TypeScript rewritten too (vitest, jest with jsdom, tsx, vite, eslint), 0.1 MB for
-vite's build with `ACF_SKIP`. A directory per version of the rewrite: a process's first write there removes the other
+The rewritten sources' cache (`/workspace/.webpod/cache/acf/v<version>`, files of 8 KB and more, one per source) held
+77 files, 9.1 MB after the first run, npm and TypeScript rewritten too (vitest, jest with jsdom, tsx, vite, eslint), 0.1
+MB for vite's build with `ACF_SKIP`. A directory per version of the rewrite: a process's first write there removes the other
 versions'. Nothing removes the files of package versions a workspace no longer has; deleting the cache is safe.
 
  has the conditions and the raw results.

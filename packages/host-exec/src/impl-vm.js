@@ -279,12 +279,14 @@ impls.contextify = (ctx, b, ref) => {
       const c = parsingContext == null ? undefined : contextOf(parsingContext);
       const ext = contextExtensions ?? [];
       if (!c && !ext.length) return base.compileFunction(code, filename, lineOffset, columnOffset, cachedData, produceCachedData, parsingContext, contextExtensions, params);
-      code = ctx.acf?.rewrite(code, { filename }) ?? code;
-      if (c && DIRECT_EVAL.test(code)) { try { code = directEvals(code, parse(code, { allowReturnOutsideFunction: true })); } catch {} }
       const names = [...(c ? SCOPES : []), ...ext.map((_, i) => "__wp_vm_x" + i)];
       const scopes = names.filter((n) => n !== "__wp_vm_arm").map((n) => "with (" + n + ") ").join("");
-      const make = new RealmFunction(...names, scopes + "return function (" + (params ?? []).join(", ") + ") {\n" + code + "\n};\n//# sourceURL=" + filename);
-      return { function: make(...(c ? c.scopes : []), ...ext), sourceMapURL: undefined, cachedDataRejected: false };
+      const make = (code) => {
+        if (c && DIRECT_EVAL.test(code)) { try { code = directEvals(code, parse(code, { allowReturnOutsideFunction: true })); } catch {} }
+        return new RealmFunction(...names, scopes + "return function (" + (params ?? []).join(", ") + ") {\n" + code + "\n};\n//# sourceURL=" + filename);
+      };
+      const made = ctx.acf ? ctx.acf.compile(code, { filename }, make) : make(code);
+      return { function: made(...(c ? c.scopes : []), ...ext), sourceMapURL: undefined, cachedDataRejected: false };
     },
   };
 };

@@ -71,9 +71,9 @@ Object.assign(impls, {
     // As node's old Module.wrap: the source's lines keep their numbers in error stacks (the Function constructor's
     // would be two lines down), only the first line's columns are shifted.
     const compile = (params, code, filename) => {
-      code = acf(code, filename);
       const head = "(function (" + params.join(", ") + ") { ";
-      return evaluateAs(head + (code.startsWith("#!") ? "//" + code.slice(2) : code) + "\n})", filename, head.length);
+      const make = (c) => evaluateAs(head + (c.startsWith("#!") ? "//" + c.slice(2) : c) + "\n})", filename, head.length);
+      return ctx.acf ? ctx.acf.compile(code, { filename }, make) : make(code);
     };
     return {
       compileFunctionForCJSLoader: (content, filename, isSeaMain, shouldDetect) => {

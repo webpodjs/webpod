@@ -17,20 +17,57 @@
 // node. No microtask more than before: the order of execution stays the same. An eval("...") whose string has an
 // await is rewritten too (webpack's eval devtools put the modules there). Also used at build time on node's lib.
 export const ACF_HINT = /\bawait\b/;
-export const ACF_VERSION = 5;
+export const ACF_VERSION = 6;
+// What the rewrite inserts (acf-scan.js inserts the same, at the same places).
+export const ACF_TEXT = {
+  v: "__wp_acf.v(", vc: ", __wp_f = __wp_acf.k(__wp_f))", t: " __wp_acf.t((", tc: "), __wp_f = __wp_acf.c())", k: " __wp_f = __wp_acf.k(__wp_f);",
+  forOpen: "{ ", forClose: " __wp_f = __wp_acf.k(__wp_f); }", forRight: "__wp_acf.v((",
+  forBody: "{ __wp_f = __wp_acf.k(__wp_f); try ", forBodyClose: " finally { __wp_f = __wp_acf.c(); } }",
+  program: "var __wp_f = __wp_acf.n;", block: " var __wp_f = __wp_acf.n;", conciseOpen: " { var __wp_f = __wp_acf.n; return (", conciseClose: "); }",
+};
+const T = ACF_TEXT;
 
 /**
- * The edits ([start, end, text]: insertions, one per place, and replacements, none overlapping) for src, whose ESTree
- * (acorn) is ast. parse(code) parses an eval string (a script); without it eval strings are left as they are.
- * topLevel: false leaves a module's top-level awaits (and for await) alone: the caller rewrites them (webpod_esm's
- * synchronous graphs, yields), its __wp_f and top-level catch / finally are still these.
+ * Insertions, grouped into edits. open/close(at, text, outer): at one place, what closes comes before what opens; of
+ * what opens, the outer first (a function's), then in the order they were made (outer before inner); of what closes,
+ * the inner first (the later made). only: an insertion kept only where kept(only) says so (edits(kept)).
+ */
+export class AcfInsertions {
+  ins = [];
+  replaced = [];
+  open(at, t, outer = false, only) { this.ins.push({ at, t, open: true, outer, i: this.ins.length, only }); }
+  close(at, t, outer = false) { this.ins.push({ at, t, open: false, outer, i: this.ins.length }); }
+  replace(s, e, t) { this.replaced.push([s, e, t]); }
+  /** The edits, by start (an insertion before a replacement that starts where it is). */
+  edits(kept) {
+    const byPlace = new Map();
+    for (const x of this.ins) { if (x.only && !kept(x.only)) continue; const l = byPlace.get(x.at); if (l) l.push(x); else byPlace.set(x.at, [x]); }
+    const rank = (x) => (x.open ? 1e9 + (x.outer ? -1e8 : x.i) : x.outer ? 1e8 : -x.i);
+    const edits = [...this.replaced];
+    for (const [at, l] of byPlace) edits.push([at, at, l.sort((p, q) => rank(p) - rank(q)).map((x) => x.t).join("")]);
+    return edits.sort(byStart);
+  }
+}
+const byStart = (a, b) => a[0] - b[0] || a[1] - b[1];
+
+/** A function body's var __wp_f, after its directive prologue (a directive without its semicolon gets one). */
+export const acfBodyStart = (src, prologueEnd, bodyStart) => (prologueEnd >= 0 ? [prologueEnd, (src[prologueEnd - 1] !== ";" ? ";" : "") + T.block] : [bodyStart + 1, T.block]);
+
+/**
+ * An eval("...") string's replacement: code (rewritten) as a string literal, on one line as the one it replaces (no
+ * line terminator, U+2028 and U+2029 included); undefined for a literal over more than one line (a line continuation).
+ */
+export const acfEvalString = (literal, code) => (/[\n\r\u2028\u2029]/.test(literal) ? undefined : JSON.stringify(code).replace(/[\u2028\u2029]/g, (c) => "\\u" + c.charCodeAt(0).toString(16)));
+
+/**
+ * The edits ([start, end, text]: insertions, one per place, and replacements, none overlapping, by start) for src,
+ * whose ESTree (acorn) is ast; no text and no replaced range has a line terminator. parse(code) parses an eval string
+ * (a script); without it eval strings are left as they are. topLevel: false leaves a module's top-level awaits (and
+ * for await) alone: the caller rewrites them (webpod_esm's synchronous graphs, yields), its __wp_f and top-level
+ * catch / finally are still these.
  */
 export function acfEdits(src, ast, parse, { topLevel = true } = {}) {
-  // Insertions: { at, t, open, outer, i }. At one place, what closes comes before what opens; of what opens, the outer
-  // first (the function's, then in the order of the walk, outer before inner); of what closes, the inner first.
-  const ins = [], replaced = [];
-  const open = (at, t, outer = false, only) => ins.push({ at, t, open: true, outer, i: ins.length, only });
-  const close = (at, t, outer = false) => ins.push({ at, t, open: false, outer, i: ins.length });
+  const b = new AcfInsertions();
   const prologueEnd = (body) => { let at = -1; for (const s of body) { if (s.type === "ExpressionStatement" && s.directive !== undefined) at = s.end; else break; } return at; };
   const uses = new Set();
   // fn: the nearest function (or the Program, a module's top-level await); labeled: a for await under labels.
@@ -47,25 +84,25 @@ export function acfEdits(src, ast, parse, { topLevel = true } = {}) {
         if (asyncFn) {
           uses.add(fn);
           // What closes at one place goes inner first, the later pushed (the operand's before the await's).
-          if (!callers) { open(n.start, "__wp_acf.v("); close(n.end, ", __wp_f = __wp_acf.k(__wp_f))"); open(n.argument.start, " __wp_acf.t(("); close(n.argument.end, "), __wp_f = __wp_acf.c())"); }
+          if (!callers) { b.open(n.start, T.v); b.close(n.end, T.vc); b.open(n.argument.start, T.t); b.close(n.argument.end, T.tc); }
         }
         break;
       case "ForOfStatement":
         if (n.await && asyncFn && !callers) {
           uses.add(fn);
           const outer = parent?.type === "LabeledStatement" ? labeledRoot(parent) : n;
-          open(outer.start, "{ "); close(outer.end, " __wp_f = __wp_acf.k(__wp_f); }");
-          open(n.right.start, "__wp_acf.v(("); close(n.right.end, "), __wp_f = __wp_acf.c())");
+          b.open(outer.start, T.forOpen); b.close(outer.end, T.forClose);
+          b.open(n.right.start, T.forRight); b.close(n.right.end, T.tc);
           const block = n.body.type === "BlockStatement";
-          open(n.body.start, "{ __wp_f = __wp_acf.k(__wp_f); try " + (block ? "" : "{ ")); close(n.body.end, (block ? "" : " }") + " finally { __wp_f = __wp_acf.c(); } }");
+          b.open(n.body.start, T.forBody + (block ? "" : "{ ")); b.close(n.body.end, (block ? "" : " }") + T.forBodyClose);
         }
         break;
       // Only in a function with an await (uses, at the end).
       case "CatchClause":
-        if (asyncFn) open(n.body.start + 1, " __wp_f = __wp_acf.k(__wp_f);", false, fn);
+        if (asyncFn) b.open(n.body.start + 1, T.k, false, fn);
         break;
       case "TryStatement":
-        if (asyncFn && n.finalizer) open(n.finalizer.start + 1, " __wp_f = __wp_acf.k(__wp_f);", false, fn);
+        if (asyncFn && n.finalizer) b.open(n.finalizer.start + 1, T.k, false, fn);
         break;
       case "CallExpression":
         if (parse && n.callee.type === "Identifier" && n.callee.name === "eval" && n.arguments[0]?.type === "Literal" && typeof n.arguments[0].value === "string" && ACF_HINT.test(n.arguments[0].value)) {
@@ -73,7 +110,8 @@ export function acfEdits(src, ast, parse, { topLevel = true } = {}) {
           try {
             const code = a.value, sub = parse(code);
             const e = acfEdits(code, sub, parse);
-            if (e.length) replaced.push([a.start, a.end, JSON.stringify(applyEdits(code, e))]);
+            const text = e.length ? acfEvalString(src.slice(a.start, a.end), applyEdits(code, e)) : undefined;
+            if (text !== undefined) b.replace(a.start, a.end, text);
           } catch {}
           visit(n.callee, inner, n);
           for (const x of n.arguments.slice(1)) visit(x, inner, n);
@@ -100,23 +138,18 @@ export function acfEdits(src, ast, parse, { topLevel = true } = {}) {
   visit(ast.body, ast.sourceType === "module" ? ast : null, ast);
   for (const f of uses) {
     // A module: after its hashbang line.
-    if (f.type === "Program") { open(src.startsWith("#!") ? (src.indexOf("\n") + 1 || src.length) : 0, "var __wp_f = __wp_acf.n;", true); continue; }
+    if (f.type === "Program") { b.open(src.startsWith("#!") ? (src.indexOf("\n") + 1 || src.length) : 0, T.program, true); continue; }
     // An expression body: from after the arrow (its parentheses, outside the body's range, are inside the return).
-    if (f.body.type !== "BlockStatement") { open(src.lastIndexOf("=>", f.body.start) + 2, " { var __wp_f = __wp_acf.n; return (", true); close(f.end, "); }", true); continue; }
-    const p = prologueEnd(f.body.body);
-    open(p >= 0 ? p : f.body.start + 1, " var __wp_f = __wp_acf.n;", true);
+    if (f.body.type !== "BlockStatement") { b.open(src.lastIndexOf("=>", f.body.start) + 2, T.conciseOpen, true); b.close(f.end, T.conciseClose, true); continue; }
+    const [at, t] = acfBodyStart(src, prologueEnd(f.body.body), f.body.start);
+    b.open(at, t, true);
   }
-  const byPlace = new Map();
-  for (const x of ins) { if (x.only && !uses.has(x.only)) continue; const l = byPlace.get(x.at); if (l) l.push(x); else byPlace.set(x.at, [x]); }
-  const rank = (x) => (x.open ? 1e9 + (x.outer ? -1e8 : x.i) : x.outer ? 1e8 : -x.i);
-  const edits = [...replaced];
-  for (const [at, l] of byPlace) edits.push([at, at, l.sort((a, b) => rank(a) - rank(b)).map((x) => x.t).join("")]);
-  return edits;
+  return b.edits((fn) => uses.has(fn));
 }
 
 /** Applies edits that do not overlap (an insertion at the start of a replaced range goes before it), in one pass. */
 export function applyEdits(src, edits) {
-  const sorted = [...edits].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const sorted = [...edits].sort(byStart);
   const parts = [];
   let at = 0;
   for (const [s, e, t] of sorted) { parts.push(src.slice(at, s), t); at = e; }

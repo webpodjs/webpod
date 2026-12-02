@@ -6,16 +6,19 @@
 //     the frame then() was called in (acf-frame.js);
 //   an async function resumed from an await does not call then(): sources are rewritten (acf-rewrite.js), CommonJS
 //     (contextify's compileFunctionForCJSLoader), ES modules (webpod_esm), scripts and vm code, and node's own lib
-//     (at build time); __wp_acf is what the rewritten code calls;
+//     (at build time); __wp_acf is what the rewritten code calls. A scan (acf-scan.js) finds what to rewrite, acorn's
+//     parse where it cannot tell;
 //   a binding's request or handle (FSReqCallback, TCP, GetAddrInfoReqWrap, ...) runs its callbacks (oncomplete,
 //     onread, ...) in the frame it was made in, as an AsyncWrap's MakeCallback; a callback from the host starts in
 //     the root frame (Loop.callback).
-// WEBPOD_ACF=0 turns all of it off (node's own AsyncLocalStorage on async_hooks, which does not follow awaits here).
+// WEBPOD_ACF=0 turns all of it off (node's own AsyncLocalStorage on async_hooks, which does not follow awaits here);
+// WEBPOD_ACF_SCAN=0 parses every source with acorn instead of the scan.
 // Rewritten sources are cached (path, size, a hash of the text) under $WEBPOD_ACF_CACHE/v<ACF_VERSION>, default
-// /workspace/.webpod/cache/acf/v5: a process that loads the same files skips the parse. A process's first write there
-// removes the other versions' directories (and the files of before they had them).
+// /workspace/.webpod/cache/acf (0: none): a process that loads the same files skips the scan. A process's first write
+// there removes the other versions' directories (and the files of before they had them).
 import { impls } from "./impls.js";
 import { ACF_HINT, ACF_VERSION, acfEdits, applyEdits } from "./acf-rewrite.js";
+import { acfScan } from "./acf-scan.js";
 import "./acf-frame.js";
 
 const CALLBACKS = ["oncomplete", "onread", "onexit", "onchange", "onerror", "ondone", "onconnection", "onwrite", "onsignal", "onshutdown", "onmessage"];
@@ -59,6 +62,7 @@ impls.webpod_acf = (ctx) => {
   const cacheRead = (key) => {
     if (cacheOk === false) return undefined;
     cacheRoot ??= (ctx.host.env?.WEBPOD_ACF_CACHE || "/workspace/.webpod/cache/acf").replace(/\/+$/, "");
+    if (cacheRoot === "0") { cacheOk = false; return undefined; }
     cacheDir ??= cacheRoot + "/v" + ACF_VERSION;
     try { const fd = vfs().open(cacheDir + "/" + key, 0, 0); try { return new TextDecoder().decode(vfs().readAll(fd)); } finally { vfs().close(fd); } } catch { return undefined; }
   };
@@ -89,27 +93,57 @@ impls.webpod_acf = (ctx) => {
       if (t === "dir") removeTree(cacheRoot + "/" + n); else try { vfs().unlink(cacheRoot + "/" + n); } catch {}
     }
   };
-  const stats = (ctx.host.acfStats = { parsed: 0, cached: 0, bytes: 0, ms: 0 });
+  // Files scanned, parsed (where the scan could not tell), walked (ES modules: their AST), cached; bytes and ms: of the
+  // first three.
+  const stats = (ctx.host.acfStats = { scanned: 0, parsed: 0, walked: 0, cached: 0, bytes: 0, ms: 0 });
   const now = () => globalThis.performance.now();
-  /** src rewritten (unchanged when nothing needs it, or it does not parse). extra(ast): more edits on the same AST. */
-  const rewrite = (src, { module = false, filename, extra } = {}) => {
-    if (!on() || !ACF_HINT.test(src)) return extra ? withExtra(src, module, extra) : src;
-    const key = filename && src.length >= CACHE_MIN && !extra ? (module ? "m" : "s") + "-" + src.length + "-" + hash(filename + "\0" + src) : undefined;
+  const scan = (src, options) => (ctx.host.env?.WEBPOD_ACF_SCAN === "0" ? null : acfScan(src, options));
+  /**
+   * src rewritten (unchanged when nothing needs it, or it does not parse). edits: an array the edits made go to (as
+   * acfEdits makes them: by start, no line terminator), for a caller that maps positions (coverage); not cached then.
+   */
+  const rewrite = (src, { module = false, filename, edits: made } = {}) => {
+    if (!on() || !ACF_HINT.test(src)) return src;
+    const key = filename && src.length >= CACHE_MIN && !made ? (module ? "m" : "s") + "-" + src.length + "-" + hash(filename + "\0" + src) : undefined;
     if (key) { const hit = cacheRead(key); if (hit !== undefined) { stats.cached++; return hit; } }
     const t0 = now();
-    let ast;
-    try { ast = parse(src, module); } catch { return src; }
-    const edits = acfEdits(src, ast, (c) => parse(c, false));
-    if (extra) edits.push(...extra(ast));
+    let edits = scan(src, { module });
+    if (edits) stats.scanned++;
+    else {
+      try { edits = acfEdits(src, parse(src, module), (c) => parse(c, false)); } catch { return src; }
+      stats.parsed++;
+    }
     const out = edits.length ? applyEdits(src, edits) : src;
-    stats.parsed++; stats.bytes += src.length; stats.ms += now() - t0;
+    stats.bytes += src.length; stats.ms += now() - t0;
+    if (made) made.push(...edits);
     if (key) cacheWrite(key, out);
     return out;
   };
-  const withExtra = (src, module, extra) => { let ast; try { ast = parse(src, module); } catch { return src; } const e = extra(ast); return e.length ? applyEdits(src, e) : src; };
-  /** The acf edits for a module whose AST another rewrite has (webpod_esm). */
-  const edits = (src, ast, options) => (on() && ACF_HINT.test(src) ? acfEdits(src, ast, (c) => parse(c, false), options) : []);
-  ctx.acf = { get enabled() { return on(); }, current, set, bind, rewrite, edits, wrapClass, callback };
+  /** The acf edits for a module whose AST another rewrite has (webpod_esm). topLevel: false, not its top level's. */
+  const edits = (src, ast, { topLevel = true } = {}) => {
+    if (!on() || !ACF_HINT.test(src)) return [];
+    // Its AST at hand: a walk of it (in V8 as fast as the scan, not yet optimized while the first modules load).
+    const t0 = now();
+    const e = acfEdits(src, ast, (c) => parse(c, false), { topLevel });
+    stats.walked++; stats.bytes += src.length; stats.ms += now() - t0;
+    return e;
+  };
+  /**
+   * make(src rewritten), or make(src) where that throws a SyntaxError: a source that does not parse is left as it is
+   * (its own error), so is one whose rewrite would not compile (options.edits: none made, then).
+   */
+  const compile = (src, options, make) => {
+    const n = options?.edits?.length;
+    const out = rewrite(src, options);
+    if (out === src) return make(src);
+    try { return make(out); } catch (e) {
+      if (!(e instanceof SyntaxError)) throw e;
+      ctx.trace("acf", (options?.filename ?? "<source>") + ": rewritten, " + e.message + "; as it is");
+      if (n !== undefined) options.edits.length = n;
+      return make(src);
+    }
+  };
+  ctx.acf = { get enabled() { return on(); }, current, set, bind, rewrite, edits, compile, wrapClass, callback };
   return ctx.acf;
 };
 
