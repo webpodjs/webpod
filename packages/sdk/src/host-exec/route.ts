@@ -2,11 +2,11 @@ import type { BackendSpawnRequest } from "../types.js";
 
 /**
  * The node options host mode runs with: the shim's allowlist (crates/webpod-agent/src/shim.rs plan()), as
- * host-exec's spawn-route.js has it for a host process's children. Any other option (--watch, --test, --loader,
- * --inspect, ...) runs the process in the guest instead of being ignored on the host. With a value (`--opt v` or
+ * host-exec's spawn-route.js has it for a host process's children. Any other option (--watch, --test, --inspect, ...)
+ * runs the process in the guest instead of being ignored on the host. With a value (`--opt v` or
  * `--opt=v`), without, or `--opt=v` only.
  */
-const WITH_VALUE = new Set(["-e", "--eval", "-p", "--print", "-r", "--require", "--import", "--input-type", "-C", "--conditions", "--title", "--disable-warning", "--unhandled-rejections", "--dns-result-order", "--experimental-default-type", "--redirect-warnings", "--env-file", "--env-file-if-exists"]);
+const WITH_VALUE = new Set(["-e", "--eval", "-p", "--print", "-r", "--require", "--import", "--experimental-loader", "--loader", "--input-type", "-C", "--conditions", "--title", "--disable-warning", "--unhandled-rejections", "--dns-result-order", "--experimental-default-type", "--redirect-warnings", "--env-file", "--env-file-if-exists"]);
 const FLAGS = new Set(["--enable-source-maps", "--no-warnings", "--trace-warnings", "--no-deprecation", "--trace-deprecation", "--throw-deprecation", "--pending-deprecation", "--trace-uncaught", "--preserve-symlinks", "--preserve-symlinks-main", "--experimental-require-module", "--no-experimental-require-module", "--experimental-detect-module", "--no-experimental-detect-module", "--experimental-import-meta-resolve", "--no-maglev", "--no-sparkplug"]);
 const WITH_EQUALS = new Set(["--invocation-count-for-turbofan", "--invocation-count-for-osr", "--max-old-space-size", "--max-semi-space-size", "--stack-size"]);
 /** Options that print and exit (host-exec's boot prints them as node does), on the command line only (not NODE_OPTIONS). */

@@ -24,10 +24,10 @@ export const WASI_TABLE = [
 export const SIGNALS = { SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGKILL: 9, SIGUSR1: 10, SIGUSR2: 12, SIGPIPE: 13, SIGALRM: 14, SIGTERM: 15 };
 const SHELLS = new Set(["sh", "bash", "dash"]);
 // The node options host mode runs with, the shim's (crates/webpod-agent/src/shim.rs plan(), and the SDK's route.ts for
-// pod.spawn): an allowlist. Any other option (--watch, --test, --loader, --inspect, -i, ...) runs the process in the
-// guest, correct if slower, instead of being ignored on the host. With a value (`--opt v` or `--opt=v`), without, or
+// pod.spawn): an allowlist. Any other option (--watch, --test, --inspect, -i, ...) runs the process in the guest, correct
+// if slower, instead of being ignored on the host. With a value (`--opt v` or `--opt=v`), without, or
 // `--opt=v` only (V8 tuning the host ignores).
-export const NODE_OPTIONS_WITH_VALUE = new Set(["-e", "--eval", "-p", "--print", "-r", "--require", "--import", "--input-type", "-C", "--conditions", "--title", "--disable-warning", "--unhandled-rejections", "--dns-result-order", "--experimental-default-type", "--redirect-warnings", "--env-file", "--env-file-if-exists"]);
+export const NODE_OPTIONS_WITH_VALUE = new Set(["-e", "--eval", "-p", "--print", "-r", "--require", "--import", "--experimental-loader", "--loader", "--input-type", "-C", "--conditions", "--title", "--disable-warning", "--unhandled-rejections", "--dns-result-order", "--experimental-default-type", "--redirect-warnings", "--env-file", "--env-file-if-exists"]);
 export const NODE_OPTIONS_FLAGS = new Set(["--enable-source-maps", "--no-warnings", "--trace-warnings", "--no-deprecation", "--trace-deprecation", "--throw-deprecation", "--pending-deprecation", "--trace-uncaught", "--preserve-symlinks", "--preserve-symlinks-main", "--experimental-require-module", "--no-experimental-require-module", "--experimental-detect-module", "--no-experimental-detect-module", "--experimental-import-meta-resolve", "--no-maglev", "--no-sparkplug"]);
 export const NODE_OPTIONS_WITH_EQUALS = new Set(["--invocation-count-for-turbofan", "--invocation-count-for-osr", "--max-old-space-size", "--max-semi-space-size", "--stack-size"]);
 // Options that print and exit (boot.js prints them as node does), on the command line only: NODE_OPTIONS may not have

@@ -47,7 +47,13 @@ Object.assign(impls, {
     const Module = lazy(() => req("internal/modules/cjs/loader").Module);
     const { fileURLToPath, pathToFileURL } = req("internal/url");
     const vfs = ctx.host.vfs;
-    const readText = (path) => { const fd = vfs.open(path, 0, 0); try { return td.decode(vfs.readAll(fd)); } finally { vfs.close(fd); } };
+    // A file's text: from the VFS, else through node's fs, as node reads it (yarn's PnP patches fs to read in zip archives:
+    // a CommonJS package's re-exports in .yarn/cache/<pkg>.zip/node_modules/...).
+    const readText = (path) => {
+      let fd;
+      try { fd = vfs.open(path, 0, 0); } catch { return req("fs").readFileSync(path, "utf8"); }
+      try { return td.decode(vfs.readAll(fd)); } finally { vfs.close(fd); }
+    };
     const moduleUrl = (u) => ctx.host.moduleUrl?.(u) ?? u;
     const toParentURL = (p) => (p === undefined ? undefined : /^[a-z][a-z0-9+.-]*:/i.test(p) ? p : pathToFileURL(p).href);
 
@@ -77,8 +83,12 @@ Object.assign(impls, {
     // With any, the cascaded loader resolves every specifier and loads every module (its format and source, kept
     // here as text): the native path rewrites that source as it would a file's. Without, Node's defaults run here.
     const customization = lazy(() => req("internal/modules/customization_hooks"));
+    // Not on node's hooks thread, where they are registered (its loader is the default one: forceDefaultLoader, which
+    // node sets after the thread's process started, with the main thread's --experimental-loader in its options).
     let customized = false;
-    const hooked = () => customized || customization().resolveHooks.length > 0 || customization().loadHooks.length > 0;
+    const hooksThread = () => req("internal/modules/esm/utils").forceDefaultLoader();
+    const registered = () => customized && !hooksThread();
+    const hooked = () => registered() || customization().resolveHooks.length > 0 || customization().loadHooks.length > 0;
     const cascaded = () => req("internal/modules/esm/loader").getOrInitializeCascadedLoader();
     /** url -> the format its resolution suggested (a hint for its load); url -> { format, source } as loaded. */
     const resolvedFormats = new Map(), loaded = new Map();
@@ -89,7 +99,7 @@ Object.assign(impls, {
       const load = req("internal/modules/esm/load");
       // With registerHooks the loader's load is synchronous (and blocks on the hooks thread for register's hooks).
       const res = customization().loadHooks.length ? cascaded().load(url, context)
-        : customized ? req("internal/modules/esm/loader").getHooksProxy().makeSyncRequest("load", undefined, url, context)
+        : registered() ? req("internal/modules/esm/loader").getHooksProxy().makeSyncRequest("load", undefined, url, context)
         : load.defaultLoadSync(url, context);
       if (res?.format == null) load.throwUnknownModuleFormat(url, res?.format);
       const s = res.source;

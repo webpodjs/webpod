@@ -129,7 +129,7 @@ acts as a shim when called as `node` or `webpod-hostexec`, and the guest's node 
   every shim runs the guest's node.
 - **Shim.** It runs the guest's node (`execv`, argv, env and stdin untouched) when `WEBPOD_NODE=guest`,
   `NODE_CHANNEL_FD` is set, a node option of argv or `NODE_OPTIONS` is not one host mode runs with
-  (`--inspect*`, `--prof`, `--cpu-prof`, `--jitless`, `--watch`, `--test`, `--loader`, `-i`, unknown ones,...;
+  (`--inspect*`, `--prof`, `--cpu-prof`, `--jitless`, `--watch`, `--test`, `-i`, unknown ones,...;
    `--no-maglev`, `--no-sparkplug`, `--invocation-count-for-*` are accepted and ignored by the host;
   `--version`/`-v`, `--help`/`-h` and `--completion-bash` on the command line are printed by the host as node
   prints them; the SDK's `pod.spawn` and a host process's children check the same list), there is no script
