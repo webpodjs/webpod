@@ -117,6 +117,14 @@ every commit.
 
 ### Fixed
 
+- **A guest agent that restarts no longer leaves the pod hanging**: when the agent's
+  session ended (at a frame it could not read, as from an older SDK, or a crash), it killed the
+  processes it ran, and its next session could not open the agent's port while a thread of the last
+  one still held it: the pod answered no command again, silently. The agent now skips a frame it
+  cannot read (above the 1 MiB limit, or one that does not decode) with an error and goes on, and
+  closes the port when a session ends; the SDK takes a new session's hello for what it is: what
+  waits on the old one, and every call after, fails with `AGENT_RESTARTED` (a new `WebPodError`
+  code). The agent's part comes with this release's engine.
 - **Host processes: watchers see a file renamed over another**: `sed -i` and editors
   that save through a temporary file rename it over the file. `fs.watch` of that file now reports it
   as inotify does (the watch was the old file's: `change`, then `rename`), node's recursive watch
