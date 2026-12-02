@@ -205,14 +205,17 @@ async function boot(m) {
   host.onRejection = (f) => { onRejection = f; };
   // Sockets: the net Worker's host connections, when the controller gave this process a port to it. A listen
   // blocks until the controller answered (libuv's listen is synchronous: vite tries the next port on EADDRINUSE).
-  // A message the controller answers in ctl, while this process waits.
-  const ctlCall = (msg) => {
+  // A message the controller answers in ctl, while this process waits; with bytes, the answer's bytes after its JSON
+  // (an asset's, { size }) as its bytes.
+  const ctlCall = (msg, bytes) => {
     const ctl = new Int32Array(m.ctl, 0, 2);
     Atomics.store(ctl, 0, 0);
     hostPost(msg);
     for (let n = 0; Atomics.load(ctl, 0) === 0; n++) if (waitGC(ctl, 0, 0, 5000) === "timed-out") diag("waiting in " + msg.type + " " + (n + 1) * 5 + " s");
     const n = new DataView(m.ctl).getUint32(8, true);
-    return JSON.parse(td.decode(new Uint8Array(m.ctl, 12, n).slice()));
+    const res = JSON.parse(td.decode(new Uint8Array(m.ctl, 12, n).slice()));
+    if (bytes && res.size) res.bytes = new Uint8Array(m.ctl, 12 + n, res.size).slice();
+    return res;
   };
   const listen = (address, port) => ctlCall({ type: "listen", address, port, uid: host.uid });
   // WebCrypto calls run by the page while this process waits (impl-crypto.js: what node does synchronously in C++,
@@ -667,6 +670,18 @@ async function boot(m) {
       hostPost({ type: "wasm-module", key, module: mod });
     }
     return mod;
+  };
+  // A wasm build of host-exec's next to this Worker (the controller's HOST_ASSETS: sqlite3.wasm, brotli.wasm,
+  // zstd.wasm), compiled once for the
+  // page's processes; null without one (the build has no such file), and the binding that asked falls back. The page
+  // fetches it: this Worker fetches nothing (connect-src 'none').
+  host.codecWasm = (name) => {
+    const key = "codec-" + name;
+    const mod = host.wasmModule(key);
+    if (mod) return mod;
+    const r = ctlCall({ type: "asset", name: name + ".wasm" }, true);
+    if (!r.bytes) diag("asset " + name + ".wasm: " + r.error);
+    return r.bytes ? host.wasmModule(key, () => new WebAssembly.Module(r.bytes)) : null;
   };
   // A Web Worker running an ES module source (the wasm threads of napi-rs addons, impl-napi.js), and the blob: URL of
   // a module source it can import (the thread script's own imports, linked by impl-napi.js).

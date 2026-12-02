@@ -198,7 +198,19 @@ export type WorkerToPage =
    * WebCrypto calls the page runs while the process blocks on ctl for their CryptoResult (host-exec's impl-crypto.js:
    * what node does synchronously, createSign, crypto.sign, generateKeyPairSync, publicEncrypt, ...).
    */
-  | { type: "crypto"; calls: WebCryptoCall[] };
+  | { type: "crypto"; calls: WebCryptoCall[] }
+  /**
+   * One of host-exec's files next to the Worker (HOST_ASSETS) that a binding needs synchronously, which the Worker
+   * cannot fetch itself (its CSP is connect-src 'none'): the page fetches it while the process blocks on ctl for an
+   * AssetResult, the bytes after it.
+   */
+  | { type: "asset"; name: string };
+
+/** The files an asset message may ask for: wasm builds a process loads when it first needs one (node:sqlite's, zlib's brotli and zstd). */
+export const HOST_ASSETS: readonly string[] = ["sqlite3.wasm", "brotli.wasm", "zstd.wasm"];
+
+/** An asset message's answer in ctl, in the layout of a SyncResult: its bytes as the one segment, or why there are none. */
+export type AssetResult = { size: number } | { error: string };
 
 /**
  * A SubtleCrypto call (importKey, exportKey, generateKey, sign, verify, encrypt, decrypt, deriveBits); an argument
