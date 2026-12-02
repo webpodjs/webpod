@@ -9,6 +9,11 @@
 // TLS is not done here (design §7.1): after startTLS the stream carries plaintext and whoever serves
 // the stream (the net Worker: intercepted HTTPS -> fetch) speaks TLS or HTTPS on our behalf, and the
 // browser verifies the certificate. So TLSWrap only marks the switch and reports a synthetic peer.
+// A server's TLSWrap (https, tls, http2's secure server: M3) takes its connections as they come, plaintext:
+// the page's (previews, pod.fetch: the page's channel is what protects them) and a host client's of the pod's
+// localhost (whose startTLS the net Worker lets through to a TLS server only); the handshake is done with the
+// first bytes. Such a client checks the chain the server was given (its SecureContext's certificates, which the net
+// Worker passes on) as OpenSSL and node's lib would, against its ca (else NODE_EXTRA_CA_CERTS): x509 in impl-crypto.js.
 import { impls } from "./impls.js";
 
 let asyncIds = 1000;
@@ -143,6 +148,9 @@ Object.assign(impls, {
       bind6(address, port) { this.bound = { address, port, family: "IPv6" }; return 0; }
       listen(backlog) {
         if (!this.bound) this.bound = { address: "0.0.0.0", port: 0, family: "IPv4" };
+        // The net.Server it is for (node sets it before listening): a tls.Server takes plaintext as TLS (TLSWrap).
+        const server = this[ctx.requireBuiltin("internal/async_hooks").symbols.owner_symbol];
+        const tls = typeof server?.setSecureContext === "function" && server instanceof ctx.requireBuiltin("tls").Server ? { certs: server._sharedCreds?.context?.certs ?? null } : null;
         const r = net().listen?.(this.bound.address, this.bound.port, (peer, attach) => {
           const c = new TCP(0);
           c.peer = peer;
@@ -153,7 +161,7 @@ Object.assign(impls, {
             onerror: (errno) => ctx.loop.callback(() => c.target().deliver(errno)),
           });
           ctx.loop.callback(() => this.onconnection?.(0, c));
-        });
+        }, { tls });
         if (!r) return UV_ENOTSUP;
         if (r.error) return r.error;
         this.server = r;
@@ -169,10 +177,25 @@ Object.assign(impls, {
 
   tls_wrap: (ctx, b) => {
     const StreamBase = ctx.TCPStreamBase ?? (ctx.internalBinding("tcp_wrap"), ctx.TCPStreamBase);
+    const Buffer = () => ctx.requireBuiltin("buffer").Buffer;
+    const parsed = (ders) => (ders ?? []).flatMap((d) => { try { return [ctx.x509.parse(d)]; } catch { return []; } });
+    // What a client's SecureContext trusts: its ca, else the root store, which here is NODE_EXTRA_CA_CERTS's only.
+    let extraCAs = null;
+    const trustedBy = (sc) => {
+      if (sc?.ca) return (sc.caParsed ??= parsed(sc.ca));
+      if (!sc?.roots) return [];
+      if (!extraCAs) {
+        extraCAs = [];
+        const file = ctx.process?.env?.NODE_EXTRA_CA_CERTS;
+        if (file) try { extraCAs = parsed(ctx.x509.pemAll(ctx.requireBuiltin("fs").readFileSync(file))); } catch {}
+      }
+      return extraCAs;
+    };
     class TLSWrap extends StreamBase {
-      constructor(parent, isServer) {
+      constructor(parent, isServer, context) {
         super();
-        this.parent = parent; this.isServer = isServer; this.servername = undefined; this.alpnList = []; this.secure = false; this.pendingWrites = []; this.alpn = false;
+        this.parent = parent; this.isServer = isServer; this.context = context; this.servername = undefined; this.alpnList = []; this.secure = isServer; this.pendingWrites = []; this.alpn = false;
+        this.handshaken = !isServer;
         parent.tls = this;
         // Anything the parent had queued before the takeover is the TLS stream's now.
         this.queue.push(...parent.queue.splice(0));
@@ -182,8 +205,35 @@ Object.assign(impls, {
       sinkClosed() { return this.parent.sinkClosed(); }
       sink(bytes) { if (this.secure) this.parent.sink(bytes); else this.pendingWrites.push(bytes); }
       shutdown(req) { return this.parent.shutdown(req); }
+      // A server's first bytes: the handshake done (node's lib emits 'secure', then 'secureConnection'), then them.
+      // A TLS record instead is a client that does TLS itself (the guest's), which this server cannot answer: a
+      // failed handshake (tlsClientError), as a client of another protocol would get.
+      deliver(item) {
+        if (!this.handshaken && typeof item !== "number") {
+          this.handshaken = true;
+          if (item[0] === 0x16 && item[1] === 0x03) {
+            const why = "a TLS client (the guest's?) connected to a host mode TLS server, which takes plaintext only (WEBPOD_NODE=guest runs the server on regular node)";
+            ctx.host.write?.(2, "webpod: " + why + "\n");
+            const e = new Error("webpod: " + why);
+            e.code = "ERR_WEBPOD_HOST_UNSUPPORTED";
+            this.onerror?.(e);
+            return;
+          }
+          // No client has a certificate: a server that requires one fails the handshake (tlsClientError), as OpenSSL.
+          if (this.requestCert && this.rejectUnauthorized) {
+            this.onerror?.(Object.assign(new Error("peer did not return a certificate"), { code: "ERR_SSL_PEER_DID_NOT_RETURN_A_CERTIFICATE" }));
+            return;
+          }
+          // ALPN: the page and host clients speak HTTP/1.1.
+          if (this.alpnCb) this.alpn = this.ALPNCallback?.(ctx.requireBuiltin("buffer").Buffer.from("\x08http/1.1", "latin1")) === 0 ? "http/1.1" : false;
+          else this.alpn = this.alpnList.includes("http/1.1") ? "http/1.1" : false;
+          this.onhandshakestart?.(Date.now());
+          this.onhandshakedone?.();
+        }
+        super.deliver(item);
+      }
       start() {
-        if (this.isServer) throw ctx.unsupported?.("TLS servers") ?? new Error("TLS servers are not supported in host mode");
+        if (this.isServer) return;
         const stream = this.parent.stream;
         if (!stream) return;
         this.parent.live.pending++; this.parent.live.update();
@@ -197,6 +247,8 @@ Object.assign(impls, {
           }
           this.secure = true;
           this.alpn = info?.alpn || false;
+          // A host process's server on the pod's localhost: the chain it was given, which this client checks.
+          if (info?.local) this.local = { chain: parsed(info.certs) };
           for (const w of this.pendingWrites.splice(0)) this.parent.sink(w);
           this.onhandshakedone?.();
         }));
@@ -211,15 +263,29 @@ Object.assign(impls, {
         this.alpnList = list;
       }
       getALPNNegotiatedProtocol() { return this.alpn; }
-      setVerifyMode() {}
-      // The browser (or the serving side of the stream) verified the chain; nothing to report.
-      verifyError() { return null; }
-      getPeerCertificate() {
+      setVerifyMode(requestCert, rejectUnauthorized) { this.requestCert = !!requestCert; this.rejectUnauthorized = !!rejectUnauthorized; }
+      // Elsewhere the browser (or the serving side of the stream) verified the chain: nothing to report. A server of
+      // the pod's localhost: its chain against what this client trusts, as OpenSSL would (then node's lib checks the
+      // name). A server's clients never have a certificate: node's error for that when it asks for one.
+      verifyError() {
+        if (this.isServer) return this.requestCert ? Object.assign(new Error("unable to get issuer certificate"), { code: "UNABLE_TO_GET_ISSUER_CERT" }) : null;
+        return this.local ? ctx.x509.verify(this.local.chain, trustedBy(this.context), Date.now()) : null;
+      }
+      getPeerCertificate(detailed) {
+        if (this.isServer) return null;
+        if (this.local) {
+          const chain = this.local.chain;
+          if (!chain.length) return null;
+          const pool = [...chain, ...trustedBy(this.context)], infos = new Map();
+          const info = (c) => { if (!infos.has(c)) infos.set(c, ctx.x509.info(c, Buffer())); return infos.get(c); };
+          if (detailed) for (let c = chain[0]; c; ) { const i = ctx.x509.issuer(c, pool); if (!i) break; info(c).issuerCertificate = info(i); c = i === c || infos.has(i) && info(i).issuerCertificate ? null : i; }
+          return info(chain[0]);
+        }
         const cn = this.servername ?? "localhost";
         return { subject: { CN: cn }, issuer: { CN: "verified by the host browser" }, subjectaltname: "DNS:" + cn, valid_from: "", valid_to: "", fingerprint: "", fingerprint256: "", serialNumber: "", raw: undefined };
       }
       getPeerX509Certificate() { return undefined; }
-      getCertificate() { return null; }
+      getCertificate() { const c = parsed(this.context?.certs)[0]; return c ? ctx.x509.info(c, Buffer()) : null; }
       getX509Certificate() { return undefined; }
       getCipher() { return { name: "TLS_AES_128_GCM_SHA256", standardName: "TLS_AES_128_GCM_SHA256", version: "TLSv1.3" }; }
       getProtocol() { return "TLSv1.3"; }
@@ -241,12 +307,12 @@ Object.assign(impls, {
       setKeyCert() {}
       certCbDone() {}
       setMaxSendFragment() { return 1; }
-      enableCertCb() {} enableALPNCb() {} enableKeylogCallback() {} enableSessionCallbacks() {} enableTrace() {} enablePskCallback() {} setPskIdentityHint() {}
+      enableCertCb() {} enableALPNCb() { this.alpnCb = true; } enableKeylogCallback() {} enableSessionCallbacks() {} enableTrace() {} enablePskCallback() {} setPskIdentityHint() {}
       writesIssuedByPrevListenerDone() {}
       renegotiate() { throw ctx.unsupported?.("TLS renegotiation") ?? new Error("TLS renegotiation is not supported in host mode"); }
       exportKeyingMaterial() { throw ctx.unsupported?.("tls exportKeyingMaterial") ?? new Error("exportKeyingMaterial is not supported in host mode"); }
     }
-    return { TLSWrap, wrap: (handle, context, isServer) => new TLSWrap(handle, isServer), HAVE_SSL_TRACE: 0 };
+    return { TLSWrap, wrap: (handle, context, isServer) => new TLSWrap(handle, isServer, context), HAVE_SSL_TRACE: 0 };
   },
 
   // internalBinding('block_list') (node_sockaddr.cc): SocketAddress handles (inet_pton / uv_inet_ntop forms) and
@@ -384,7 +450,8 @@ Object.assign(impls, {
   },
 });
 
-// crypto.SecureContext: holds options only; TLS is done by whoever serves the stream (see above).
+// crypto.SecureContext: holds options only; TLS is done by whoever serves the stream (see above). Of the certificates:
+// a server's own chain (the one its host clients check) and what a client trusts (ca, else NODE_EXTRA_CA_CERTS).
 const cryptoBase = impls.crypto;
 impls.crypto = (ctx, b, ref) => {
   const base = cryptoBase(ctx, b, ref);
@@ -392,9 +459,12 @@ impls.crypto = (ctx, b, ref) => {
     init(secureProtocol, minVersion, maxVersion) { this.min = minVersion; this.max = maxVersion; }
     getMinProto() { return this.min ?? 0x0303; }
     getMaxProto() { return this.max ?? 0x0304; }
+    setCert(cert) { this.certs ??= ctx.x509.pemAll(cert); }
+    addCACert(ca) { (this.ca ??= []).push(...ctx.x509.pemAll(ca)); }
+    addRootCerts() { this.roots = true; }
     close() {}
   }
-  for (const m of ["setKey", "setCert", "addCACert", "setAllowPartialTrustChain", "addCRL", "addRootCerts", "setCipherSuites", "setCiphers", "setSigalgs", "setECDHCurve", "setDHParam", "setMaxProto", "setMinProto", "setOptions", "setSessionIdContext", "setSessionTimeout", "loadPKCS12", "setTicketKeys", "enableTicketKeyCallback", "setEngineKey", "setClientCertEngine"]) SecureContext.prototype[m] = function () {};
+  for (const m of ["setKey", "setAllowPartialTrustChain", "addCRL", "setCipherSuites", "setCiphers", "setSigalgs", "setECDHCurve", "setDHParam", "setMaxProto", "setMinProto", "setOptions", "setSessionIdContext", "setSessionTimeout", "loadPKCS12", "setTicketKeys", "enableTicketKeyCallback", "setEngineKey", "setClientCertEngine"]) SecureContext.prototype[m] = function () {};
   SecureContext.prototype.getTicketKeys = () => undefined;
   SecureContext.prototype.getCertificate = () => null;
   SecureContext.prototype.getIssuer = () => null;

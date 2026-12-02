@@ -363,6 +363,13 @@ host processes then have a writable `$HOME` and `/tmp`, which the guest mounts t
   release's `webpod-npm-tree-<version>.bin`; without one, node runs there and npm does not).
 - Their sockets go through the frame's net Worker, under its routes and the `deny` route for the
   app: npm reaches the registry, not the app.
+- They do no TLS themselves: their HTTPS goes out through the browser's `fetch()` (the browser
+  checks the certificate), and TLS that would cross the network as TLS bytes (a relay route) is
+  refused. Their TLS servers (`https`, vite's `--https`) take plaintext: what connects to them
+  comes from inside the browser (previews, `pod.fetch`, the guest, other host processes), never from
+  the network, so the app's and the preview origin's HTTPS is what protects it. A host process's TLS
+  to the pod's localhost is plaintext only to such a server; to any other server there (a proxy, a
+  tunnel) it is refused (`docs/host-exec.md`, "Security").
 - The default execution origin of a version answers only once that version is deployed
   (`docs/release.md`): before, a boot fails with `ENGINE_UNAVAILABLE` (the frame did not answer).
 

@@ -175,7 +175,7 @@ export class Pod {
     };
   }
 
-  /** `fetch()` against a guest service: `pod.fetch("http://localhost:8000/api")`. */
+  /** `fetch()` against a guest service: `pod.fetch("http://localhost:8000/api")` (`https://localhost`: a host TLS server's). */
   async fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
     return fetchOverPort(this.#netSink(), input, init);
   }

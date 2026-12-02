@@ -47,7 +47,7 @@ export function netClient(port, { warn = () => {}, listen = null, unlisten = () 
       const cb = c.tlsCb;
       c.tlsCb = null;
       if (m.error) warn(m.error);
-      cb?.(m.error ? { code: "ERR_WEBPOD_HOST_UNSUPPORTED", message: "webpod: " + m.error } : null, { alpn: c.alpn });
+      cb?.(m.error ? { code: "ERR_WEBPOD_HOST_UNSUPPORTED", message: "webpod: " + m.error } : null, { alpn: c.alpn, local: !!m.local, certs: m.certs ?? null });
     } else if (m.type === "data" || m.type === "end") {
       c.queue.push(m);
       c.flush();
@@ -84,11 +84,15 @@ export function netClient(port, { warn = () => {}, listen = null, unlisten = () 
     /**
      * A server on address:port (0: any free port). onconnection(peer, attach): attach(events) gives the
      * connection's stream, events as connect's but onconnect. Returns { port, close() } or { error: errno }.
+     * tls: { certs } of a TLS server (https, tls, http2's secure one), whose connections are plaintext: the net
+     * Worker lets a host client's TLS through to it, and to no other server of the pod's localhost, and gives the
+     * client its certificate chain (DER) to check.
      */
-    listen(address, portNo, onconnection) {
+    listen(address, portNo, onconnection, { tls = null } = {}) {
       if (!listen) return null;
       const r = listen(address, portNo);
       if (r.error) return { error: r.error };
+      if (tls) post({ type: "tls-listen", port: r.port, certs: tls.certs ?? null });
       const list = servers.get(r.port) ?? [];
       list.push(onconnection);
       servers.set(r.port, list);

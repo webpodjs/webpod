@@ -359,6 +359,123 @@ const b64u = (b) => { let s = ""; for (const x of b) s += String.fromCharCode(x)
 const unb64u = (s) => Uint8Array.from(atob(String(s).replace(/-/g, "+").replace(/_/g, "/") + "===".slice((String(s).length + 3) % 4)), (c) => c.charCodeAt(0));
 const pad = (b, n) => { if (b.length >= n) return b.subarray(b.length - n); const o = new Uint8Array(n); o.set(b, n - b.length); return o; };
 
+// ---- X.509: certificates as tls's getPeerCertificate reports them, and a chain checked as OpenSSL would ----
+// For TLS between host processes (impl-net.js): no signature is checked, the chain is the one the server was given.
+const NAME_KEYS = { "2.5.4.3": "CN", "2.5.4.6": "C", "2.5.4.7": "L", "2.5.4.8": "ST", "2.5.4.10": "O", "2.5.4.11": "OU", "2.5.4.5": "serialNumber", "2.5.4.4": "SN", "2.5.4.42": "GN", "2.5.4.12": "title", "2.5.4.9": "street", "2.5.4.17": "postalCode", "2.5.4.46": "dnQualifier", "1.2.840.113549.1.9.1": "emailAddress", "0.9.2342.19200300.100.1.25": "DC", "0.9.2342.19200300.100.1.1": "UID" };
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const bytesEq = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+const hexColons = (b) => Array.from(b, (x) => x.toString(16).padStart(2, "0").toUpperCase()).join(":");
+const x509 = {
+  /** The DER of each certificate in PEM text (a string or bytes), in order. */
+  pemAll(text) {
+    const s = typeof text === "string" ? text : new TextDecoder().decode(text);
+    const out = [];
+    for (const m of s.matchAll(/-----BEGIN (?:X509 |TRUSTED )?CERTIFICATE-----[\s\S]*?-----END (?:X509 |TRUSTED )?CERTIFICATE-----/g)) {
+      try { const d = pem.decode(m[0]); if (d) { DER.read(d.der); out.push(d.der); } } catch {}
+    }
+    return out;
+  },
+  /** { der, subject, issuer (their DER), notBefore, notAfter (ms), tbs, k (tbs's fields from serialNumber on) }. */
+  parse(der) {
+    const tbs = DER.read(der).kids[0], i = tbs.kids[0].tag === 0xa0 ? 1 : 0, k = tbs.kids.slice(i);
+    const time = (t) => {
+      const s = new TextDecoder().decode(t.body);
+      const m = (t.tag === 0x17 ? /^(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)?Z$/ : /^(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)?Z$/).exec(s);
+      if (!m) return NaN;
+      const y = t.tag === 0x17 ? Number(m[1]) + (Number(m[1]) < 50 ? 2000 : 1900) : Number(m[1]);
+      return Date.UTC(y, m[2] - 1, m[3], m[4], m[5], m[6] ?? 0);
+    };
+    return { der, v1: i === 0, subject: k[4].raw, issuer: k[2].raw, notBefore: time(k[3].kids[0]), notAfter: time(k[3].kids[1]), tbs, k };
+  },
+  /** getPeerCertificate()'s object for parsed certificate c (Buf: node's Buffer). */
+  info(c, Buf) {
+    const { k, tbs } = c;
+    const str = (n) => {
+      const b = n.body;
+      if (n.tag === 0x1e) { let s = ""; for (let i = 0; i + 1 < b.length; i += 2) s += String.fromCharCode((b[i] << 8) | b[i + 1]); return s; }
+      if (n.tag === 0x14) return String.fromCharCode(...b);
+      return new TextDecoder().decode(b);
+    };
+    const name = (n) => {
+      const o = Object.create(null);
+      for (const rdn of n.kids) for (const atv of rdn.kids) {
+        const oid = DER.oidOf(atv.kids[0]), key = NAME_KEYS[oid] ?? oid, v = str(atv.kids[1]);
+        o[key] = key in o ? [].concat(o[key], v) : v;
+      }
+      return o;
+    };
+    const exts = new Map();
+    for (const e of tbs.kids.find((x) => x.tag === 0xa3)?.kids[0].kids ?? []) {
+      try { exts.set(DER.oidOf(e.kids[0]), DER.read(e.kids[e.kids.length - 1].body)); } catch {}
+    }
+    const out = { subject: name(k[4]), issuer: name(k[2]) };
+    const san = exts.get("2.5.29.17");
+    if (san?.kids) {
+      out.subjectaltname = san.kids.map((g) => {
+        const t = g.tag & 0x1f, b = g.body, ascii = () => new TextDecoder().decode(b);
+        if (t === 2) return "DNS:" + ascii();
+        if (t === 1) return "email:" + ascii();
+        if (t === 6) return "URI:" + ascii();
+        if (t === 7) return "IP Address:" + (b.length === 4 ? [...b].join(".") : b.length === 16 ? Array.from({ length: 8 }, (_, j) => ((b[2 * j] << 8) | b[2 * j + 1]).toString(16).toUpperCase()).join(":") : "<invalid>");
+        return "othername:<unsupported>";
+      }).join(", ");
+    }
+    const bc = exts.get("2.5.29.19");
+    out.ca = bc ? !!(bc.kids?.[0]?.tag === 0x01 && bc.kids[0].body[0]) : c.v1 && bytesEq(c.subject, c.issuer);
+    const spki = k[5], alg = DER.oidOf(spki.kids[0].kids[0]), key = spki.kids[1].body.subarray(1);
+    if (alg === OID.rsa) {
+      const rsa = DER.read(key), n = DER.uint(rsa.kids[0]), e = DER.uint(rsa.kids[1]);
+      out.modulus = Array.from(n, (x) => x.toString(16).padStart(2, "0")).join("").toUpperCase();
+      out.bits = n.length * 8 - Math.clz32(n[0]) + 24;
+      out.exponent = "0x" + bytesBig(e).toString(16);
+      out.pubkey = Buf.from(spki.raw);
+    } else if (alg === OID.ec) {
+      const curve = curveByOid(DER.oidOf(spki.kids[0].kids[1]));
+      out.bits = curve === "secp521r1" ? 521 : (CURVES[curve]?.[2] ?? 0) * 8;
+      out.pubkey = Buf.from(key);
+      if (curve) out.asn1Curve = curve;
+      if (CURVES[curve]?.[1]) out.nistCurve = CURVES[curve][1];
+    }
+    const time = (ms) => { const d = new Date(ms); return MONTHS[d.getUTCMonth()] + " " + String(d.getUTCDate()).padStart(2, " ") + " " + [d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds()].map((x) => String(x).padStart(2, "0")).join(":") + " " + d.getUTCFullYear() + " GMT"; };
+    out.valid_from = time(c.notBefore);
+    out.valid_to = time(c.notAfter);
+    out.fingerprint = hexColons(ALGOS.sha1().update(c.der).digest());
+    out.fingerprint256 = hexColons(ALGOS.sha256().update(c.der).digest());
+    out.fingerprint512 = hexColons(ALGOS.sha512().update(c.der).digest());
+    const eku = exts.get("2.5.29.37");
+    if (eku?.kids) out.ext_key_usage = eku.kids.map((x) => DER.oidOf(x));
+    out.serialNumber = Array.from(DER.uint(k[0]), (x) => x.toString(16).padStart(2, "0")).join("").toUpperCase();
+    out.raw = Buf.from(c.der);
+    return out;
+  },
+  /** The certificate of `pool` (parsed) that issued c, by name; c itself when it is self-signed. */
+  issuer: (c, pool) => (bytesEq(c.subject, c.issuer) ? c : pool.find((x) => x !== c && bytesEq(x.subject, c.issuer))),
+  /**
+   * OpenSSL's verdict on the chain a server sent (parsed, leaf first) for a client trusting `trusted` (parsed):
+   * null, or the error tls's verifyError gives (code, message). The path ends at a trusted certificate or at one a
+   * trusted certificate issued (by name: signatures are not checked); each one on it within its dates.
+   */
+  verify(chain, trusted, now) {
+    const err = (code, message) => Object.assign(new Error(message), { code });
+    if (!chain.length) return err("UNABLE_TO_VERIFY_LEAF_SIGNATURE", "unable to verify the first certificate");
+    const path = [chain[0]];
+    for (let cur = chain[0]; !trusted.some((t) => bytesEq(t.der, cur.der)); ) {
+      const anchor = trusted.find((t) => bytesEq(t.subject, cur.issuer));
+      if (anchor) { path.push(anchor); break; }
+      if (bytesEq(cur.subject, cur.issuer)) return path.length === 1 ? err("DEPTH_ZERO_SELF_SIGNED_CERT", "self-signed certificate") : err("SELF_SIGNED_CERT_IN_CHAIN", "self-signed certificate in certificate chain");
+      const next = chain.find((c) => c !== cur && !path.includes(c) && bytesEq(c.subject, cur.issuer));
+      if (!next) return path.length === 1 ? err("UNABLE_TO_VERIFY_LEAF_SIGNATURE", "unable to verify the first certificate") : err("UNABLE_TO_GET_ISSUER_CERT_LOCALLY", "unable to get local issuer certificate");
+      path.push(next);
+      cur = next;
+    }
+    for (const c of path) {
+      if (now < c.notBefore) return err("CERT_NOT_YET_VALID", "certificate is not yet valid");
+      if (now > c.notAfter) return err("CERT_HAS_EXPIRED", "certificate has expired");
+    }
+    return null;
+  },
+};
+
 /**
  * An asymmetric key as host mode keeps it: { kind, private: der of PKCS#8 | null, public: der of SPKI | null, curve }.
  * From PKCS#8 / SPKI / PKCS#1 / SEC1 DER: what node's ParsePrivateKey / ParsePublicKeyOrCertificate accept.
@@ -528,6 +645,8 @@ function scrypt(password, salt, N, r, p, keylen) {
 Object.assign(impls, {
   crypto: (ctx, b) => {
     const { kCryptoJobSync, kSignJobModeSign } = b;
+    // For tls between host processes (impl-net.js: SecureContext, TLSWrap).
+    ctx.x509 = x509;
     sha512Off = ctx.host.wasmCodecs === false; // A/B switch
     const { Buffer } = ctx.requireBuiltin("buffer");
     const errors = () => ctx.requireBuiltin("internal/errors");
