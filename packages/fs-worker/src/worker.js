@@ -594,32 +594,51 @@ async function prefetch(url) {
   }
 }
 
-/** An Rlerror reply, and one with ENOENT. */
+/** An Rlerror reply, and its errno (0: none). */
 const isError = (reply) => reply instanceof Uint8Array && reply[4] === 7;
-const isEnoent = (reply) => isError(reply) && reply.length >= 11 && new DataView(reply.buffer, reply.byteOffset).getUint32(7, true) === 2;
+const errnoOf = (reply) => (isError(reply) && reply.length >= 11 ? new DataView(reply.buffer, reply.byteOffset).getUint32(7, true) : 0);
+const ENOENT = 2, ENOTEMPTY = 39;
+/** What a replay in the guest fails a by-name request with for a moment (retryReplayed). */
+const replayFailed = (msg, reply) => BY_NAME.has(msg[4]) && (errnoOf(reply) === ENOENT || errnoOf(reply) === ENOTEMPTY);
+/** How often one request goes again, each time after a replay it waited for (the guest replays one path at a time). */
+const REPLAY_RETRIES = 16;
+
+/** Tunlinkat with AT_REMOVEDIR: a directory's removal, which fails (ENOTEMPTY) while a deleted path under it is made again. */
+function removesDir(msg) {
+  if (msg[4] !== 76 || msg.length < 13) return false;
+  const dv = new DataView(msg.buffer, msg.byteOffset, msg.byteLength);
+  const at = 13 + dv.getUint16(11, true);
+  return msg.length >= at + 4 && (dv.getUint32(at, true) & 0x200) !== 0;
+}
 
 /**
  * A host batch's by-name request answered ENOENT because the guest had just begun to replay its path (its rename to
- * <path>.~wp was queued ahead of the request, or answered and not yet seen): once that replay is done, it goes again,
- * and so do the batch's requests after it that failed (on it, maybe); a failed request changed nothing, and a batch's
- * requests are concurrent anyway. Only an ENOENT costs anything here.
+ * <path>.~wp was queued ahead of the request, or answered and not yet seen), or ENOTEMPTY because the replay of a
+ * delete under the directory made the deleted path again for a moment (rmdir, a rename over the directory: npm ci's
+ * removal of node_modules while a guest process watches the project): once that replay is done (on the path, or under
+ * or above it), it goes again, and so do the batch's requests after it that failed (on it, maybe); a failed request
+ * changed nothing, and a batch's requests are concurrent anyway. Only these errors cost anything here.
  */
 async function retryReplayed(view, batch, replies) {
-  const first = replies.findIndex((r, i) => isEnoent(r) && BY_NAME.has(batch[i][4]));
+  const first = replies.findIndex((r, i) => replayFailed(batch[i], r));
   if (first < 0) return;
   flushEvents();
   if (!replays.busy) return;
   let retried = false;
   for (let i = first; i < batch.length; i++) {
     if (!isError(replies[i])) continue;
-    if (isEnoent(replies[i]) && BY_NAME.has(batch[i][4])) {
-      const gate = clearOf((await view.p9Paths(batch[i])).paths, true);
-      if (gate) {
-        await gate;
-        retried = true;
-      }
+    let again = retried;
+    for (let n = 0; n < REPLAY_RETRIES && replayFailed(batch[i], replies[i]); n++) {
+      // No paths: its fid is gone (clunked later in the batch, or by a request that failed): nothing to wait for.
+      const reach = await view.p9Paths(batch[i]);
+      const gate = reach && clearOf(reach.paths, errnoOf(replies[i]) === ENOENT);
+      if (!gate) break;
+      await gate;
+      retried = true;
+      again = false;
+      replies[i] = await view.p9Fast(batch[i]);
     }
-    if (retried) replies[i] = await view.p9Fast(batch[i]);
+    if (again) replies[i] = await view.p9Fast(batch[i]);
   }
 }
 
@@ -666,12 +685,13 @@ async function attachHost(m, sh) {
       // The guest replays page and host changes for its watchers (replays.js): a created file is
       // renamed away to <path>.~wp for a moment, where the host's lookups find it (P9Server), and a
       // deleted path is created again for a moment. One at a time, a request that changes a path
-      // being replayed by name, or looks up one whose delete is, waits for that replay (clearOf).
+      // being replayed by name, or looks up one whose delete is, waits for that replay (clearOf); a directory's
+      // removal, for one under it too (a deleted path made again there).
       replies = [];
       for (const msg of batch) {
         const reach = replays.busy && BY_NAME.has(msg[4]) ? await view.p9Paths(msg) : undefined;
         const wait = reach && (!reach.read || reach.paths.some((p) => replays.pendingType(p) === "delete"));
-        const gate = wait && clearOf(reach.paths, true);
+        const gate = wait && clearOf(reach.paths, !removesDir(msg));
         if (gate) await gate;
         replies.push(await view.p9Fast(msg));
       }
