@@ -335,33 +335,27 @@ with host mode, 8.3 GB with the guest's node (Chromium: 2.7 and 3.7 GB). An idle
 each decodes the modules its process compiles. Host processes give their memory back when they exit;
 on WebKit the guest's keeps growing with the processes it runs.
 
-AsyncLocalStorage across `await` (Chromium on the Linux machine above, 0.2.0-rc.0's engine and `node-fast`,
-host processes in an execution origin, one cold pod per run with the cases one after the other, two runs each way):
-the rewrite and the frames' bookkeeping cost 10–25 % in npm and jest and about 30 % in a `tsc` that parses
-TypeScript for the first time, little in vite. Package managers and tsc run without it (`ACF_SKIP`), as fast as with
-`WEBPOD_ACF=0`:
+AsyncLocalStorage across `await` (with the scan of; Chromium on the Linux machine above, 0.2.0-rc.0's
+engine and `node-fast`, host processes in an execution origin, one cold pod per run with the cases one after the
+other, medians of 5 runs each way, which varied by up to 15 % here): package managers and tsc run without it
+(`ACF_SKIP`), as fast as with `WEBPOD_ACF=0`; elsewhere it costs little in vite's build, about 10 % in vitest and
+vite dev's first render, 20–30 % in jest with jsdom.
 
 | | default (`ACF_SKIP`) | `WEBPOD_ACF=1` | `WEBPOD_ACF=0` |
 |---|---|---|---|
-| `npm ci`, 41 packages (the run's first npm) | 3.96, 4.00 s | 4.36, 4.31 s | 3.95, 3.87 s |
-| `tsc --noEmit` | 1.39, 1.46 s | 1.93, 1.81 s | 1.39, 1.48 s |
-| `npm ci` of the vite + React fixture, 154 packages | 3.83, 4.22 s | 4.42, 4.61 s | 3.94, 3.99 s |
-| `npm install` of the same, npm's cache warm | 3.16, 3.04 s | 3.36, 3.39 s | 3.20, 3.09 s |
+| `npm ci`, 41 packages (the run's first npm) | 3.60 s | 4.28 s | 3.71 s |
+| `npm install` of the vite + React fixture, npm's cache warm | 2.77 s | 3.34 s | 2.76 s |
+| `tsc --noEmit` | 1.32 s | 1.53 s | 1.33 s |
+| `vitest run` (forks) | 3.48 s | 4.08 s | 3.18 s |
+| jest 29, jsdom environment | 3.53 s | 3.34 s | 2.70 s |
+| `vite build` | 4.01 s | 4.20 s | 4.06 s |
+| vite dev: spawn → the port answers | 1.79 s | 1.68 s | 1.54 s |
+| vite dev: preview → first React render | 1.68 s | 1.71 s | 1.47 s |
+| vite dev: HMR | 55 ms | 48 ms | 50 ms |
 
-The others (a run before `ACF_SKIP`; it did not change them):
-
-| | on | `WEBPOD_ACF=0` |
-|---|---|---|
-| `vitest run` (forks) | 4.01, 3.82 s | 3.40, 3.58 s |
-| jest 29, jsdom environment | 3.32, 3.56 s | 3.04, 3.05 s |
-| `vite build` | 4.49, 4.25 s | 4.16, 4.68 s |
-| vite dev: spawn → the port answers | 1.54, 1.51 s | 1.52, 1.53 s |
-| vite dev: preview → first React render | 1.54, 1.64 s | 1.46, 1.50 s |
-| vite dev: HMR | 55, 56 ms | 48, 44 ms |
-
-The rewritten sources' cache (`/workspace/.webpod/cache/acf/v<version>`, files of 8 KB and more, one per source) held
-77 files, 9.1 MB after the first run, npm and TypeScript rewritten too (vitest, jest with jsdom, tsx, vite, eslint), 0.1
-MB for vite's build with `ACF_SKIP`. A directory per version of the rewrite: a process's first write there removes the other
-versions'. Nothing removes the files of package versions a workspace no longer has; deleting the cache is safe.
+The rewritten sources' cache (`/workspace/.webpod/cache/acf/v6`, files of 8 KB and more, one per source) held 1.9 MB
+after such a run (vitest, jest with jsdom, vite), 2.8 MB with `WEBPOD_ACF=1` (npm too). A directory per version of the
+rewrite: a process's first write there removes the other versions'. Nothing removes the files of package versions a
+workspace no longer has; deleting the cache is safe.
 
  has the conditions and the raw results.
