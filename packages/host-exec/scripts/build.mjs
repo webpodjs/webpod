@@ -87,6 +87,13 @@ for (const d of ["acorn/acorn/dist/acorn.js", "acorn/acorn-walk/dist/walk.js", "
     lib[id] = lib[id].replace(from, to);
   }
 }
+// module.syncBuiltinESMExports(): a builtin's ES module is src/impl-esm.js's facade, not the ModuleWrap node's
+// syncExports updates; the facades take the exports objects' values again too.
+{
+  const id = "internal/modules/cjs/loader", from = "      mod.syncExports();\n    }\n  }\n};";
+  if (!lib[id].includes(from)) throw new Error(id + ": syncBuiltinESMExports is not what scripts/build.mjs edits");
+  lib[id] = lib[id].replace(from, "      mod.syncExports();\n    }\n  }\n  globalThis[Symbol.for('webpod.esm.syncBuiltins')]?.();\n};");
+}
 // Node's own async functions (fs/promises, streams, undici's fetch, ...) rewritten for AsyncLocalStorage across await
 // (src/impl-acf.js), here rather than in each process.
 {
