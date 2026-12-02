@@ -169,8 +169,11 @@ pod.hostExec.enabled = false; // processes started from now on run in the guest;
 
 `status.node` is `"unavailable"`, with the reason, when the page is not cross-origin isolated (or
 lacks `SharedArrayBuffer` or Workers), the pod has no workspace, or the workspace keeps
-`localPaths`; everything then runs in the guest. A `fallback` event says that a process meant for
-the host runs in the guest:
+`localPaths`; everything then runs in the guest. So it is in a tab of a pod whose workspace another
+tab holds (`shareTabs`: that tab serves it, host sessions too, to none other) until this tab takes
+the workspace over, when that one closes: then `status.node` turns `"on"` (and `enabled` to what
+it was set to), and processes started from then on run on the host. A `fallback` event says that a
+process meant for the host runs in the guest:
 
 - **At its start** (`pid: null`, `rerun: false`): a node option host mode does not run with, on
   its command line or in `NODE_OPTIONS` (`--inspect*`, `--prof`, `--cpu-prof`, `--jitless`,
