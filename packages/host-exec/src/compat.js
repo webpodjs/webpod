@@ -1,7 +1,7 @@
 // Package-specific adjustments of a host process, made at its start (boot.js start): what a package needs to stay in
 // host mode that is no binding's business. Each entry: test(script) on the main script's real path, then
 // apply({ script, args, cwd, env, vfs, builtin, warn }) returns the arguments to run with (args: after the script;
-// builtin(id): a node builtin). The process's argv[1] stays as it was given (node_modules/.bin/next for npm and npx).
+// builtin(id): a node builtin), or { guest: why, args } for a program to run in the guest with them (guestRun). The process's argv[1] stays as it was given (node_modules/.bin/next for npm and npx).
 // WEBPOD_COMPAT=0 turns the table off.
 //   next (>= 16): next dev and next build (dev also as next's default command: next alone, or with a directory) get
 //     --webpack, unless a bundler was chosen (--webpack, --turbopack, --turbo, TURBOPACK, NEXT_RSPACK, ...): Turbopack
@@ -11,7 +11,13 @@
 //     --experimental-https without a certificate of its own gets a self-signed one for localhost (selfSignedLocalhost),
 //     made once where mkcert's would be (certificates/localhost-key.pem and localhost.pem; an existing pair is kept):
 //     next's own is mkcert's, which it downloads from GitHub (no CORS headers: the CORS proxy) and runs (in the guest),
-//     else it serves http.
+//     else it serves http. A project whose next.config gives Turbopack loaders (turbopack.rules, experimental.turbo.rules:
+//     create-next-app 16's tailwind, @tailwindcss/turbopack) builds with webpack without them, successfully, its CSS
+//     left as written: next dev and build run in the guest instead (WEBPOD_NODE=guest, a child of this process through
+//     guestRun's script), with Turbopack, unless webpack has what they do (tailwind: a PostCSS config; other loaders:
+//     next.config's webpack). @tailwindcss/turbopack without a PostCSS config counts too, and so do cacheComponents,
+// experimental.ppr and experimental.dynamicIO until (their prerendering fails on the host). turbopackOnly
+//     reads the text (next.config.ts is not run): a config it misjudges runs in the guest, slower; --webpack keeps it.
 //   prisma (the CLI): before generate, validate, format, migrate, db, version and init it makes sure the schema-engine
 //     binary is installed, else downloads it (binaries.prisma.sh, no CORS headers: it fails), though generate, validate
 //     and format never run it; @prisma/engines' postinstall downloads it too. In host mode prisma cannot tell the pod's
@@ -32,6 +38,116 @@ const lookup = (vfs, dir, name) => {
   for (let d = dir; d; d = d.slice(0, d.lastIndexOf("/"))) if (!d.endsWith("/node_modules") && vfs.isFile(d + "/node_modules/" + name + "/package.json")) return vfs.realpath(d + "/node_modules/" + name);
   return null;
 };
+// next's config files, and PostCSS's (as next looks for them: postcss-load-config's names, package.json's "postcss").
+const NEXT_CONFIGS = ["next.config.js", "next.config.mjs", "next.config.cjs", "next.config.ts", "next.config.mts", "next.config.cts"];
+const POSTCSS_CONFIGS = [".postcssrc", ".postcssrc.json", ".postcssrc.yaml", ".postcssrc.yml", ".postcssrc.js", ".postcssrc.cjs", ".postcssrc.mjs", ".postcssrc.ts", "postcss.config.js", "postcss.config.cjs", "postcss.config.mjs", "postcss.config.ts", "postcss.config.mts", "postcss.config.cts", "postcss.config.json"];
+const TAILWIND_TURBOPACK = "@tailwindcss/turbopack";
+// JavaScript or TypeScript without its comments (strings, template literals and regular expressions' slashes kept as
+// they are: a // in a string is not one).
+function uncommented(s) {
+  let out = "", q = null;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (q) {
+      out += c;
+      if (c === "\\") out += s[++i] ?? "";
+      else if (c === q) q = null;
+    } else if (c === '"' || c === "'" || c === "`") { q = c; out += c; }
+    else if (c === "/" && s[i + 1] === "/") { while (i < s.length && s[i] !== "\n") i++; out += "\n"; }
+    else if (c === "/" && s[i + 1] === "*") { const e = s.indexOf("*/", i + 2); i = e < 0 ? s.length : e + 1; out += " "; }
+    else out += c;
+  }
+  return out;
+}
+// The object literal whose { is at s[at]: its text, to the matching }.
+function objectAt(s, at) {
+  let depth = 0, q = null;
+  for (let i = at; i < s.length; i++) {
+    const c = s[i];
+    if (q) { if (c === "\\") i++; else if (c === q) q = null; }
+    else if (c === '"' || c === "'" || c === "`") q = c;
+    else if (c === "{") depth++;
+    else if (c === "}" && --depth === 0) return s.slice(at, i + 1);
+  }
+  return s.slice(at);
+}
+// What of next.config in dir host mode's next (webpack's) would not do, from its text: { text, fix } or null (fix: how
+// to keep next on the host). Its loader rules (turbopack: { rules }, experimental: { turbo: { rules } }): tailwind's
+// loader is webpack's too with a PostCSS config (@tailwindcss/postcss), others with next.config's webpack (a function
+// there is taken to add them); without rules, @tailwindcss/turbopack in package.json's dependencies and no PostCSS
+// config. And cacheComponents (experimental.ppr, experimental.dynamicIO), whose prerendering runs its stages in timers
+// that host mode's loop runs without the microtasks between them.
+function turbopackOnly(dir, vfs) {
+  const at = (n) => (dir === "/" ? "" : dir) + "/" + n;
+  let pkg = {};
+  try { pkg = JSON.parse(vfs.text(at("package.json"))); } catch {}
+  const postcss = pkg.postcss !== undefined || POSTCSS_CONFIGS.some((n) => vfs.isFile(at(n)));
+  const config = NEXT_CONFIGS.find((n) => vfs.isFile(at(n)));
+  let text = "";
+  try { if (config) text = uncommented(vfs.text(at(config))); } catch {}
+  const loaders = new Set();
+  let rules = false;
+  for (const m of text.matchAll(/\b(?:turbopack|turbo)\s*[:=]\s*\{/g)) {
+    const obj = objectAt(text, m.index + m[0].length - 1);
+    const r = /\brules\s*:\s*\{/.exec(obj);
+    if (!r) continue;
+    rules = true;
+    const body = objectAt(obj, r.index + r[0].length - 1);
+    // Loaders: the strings of its arrays (loaders: [...], or a glob's array itself) and of loader: "...".
+    for (const a of body.matchAll(/\[([^\]]*)\]/g)) for (const s of a[1].matchAll(/["'`]([^"'`]+)["'`]/g)) loaders.add(s[1]);
+    for (const s of body.matchAll(/\bloader\s*:\s*["'`]([^"'`]+)["'`]/g)) loaders.add(s[1]);
+  }
+  const why = [];
+  let fix = null;
+  if (rules) {
+    const tailwind = loaders.has(TAILWIND_TURBOPACK), others = [...loaders].filter((l) => l !== TAILWIND_TURBOPACK);
+    const webpack = /\bwebpack\s*[:(=]/.test(text);
+    if ((tailwind && !postcss) || ((others.length || !loaders.size) && !webpack)) {
+      why.push(config + "'s turbopack.rules (" + ([...loaders].join(", ") || "loaders") + "), which webpack leaves out");
+      fix = tailwind && !postcss ? "give tailwind a PostCSS config (postcss.config.mjs with @tailwindcss/postcss)" : "give next.config's webpack the same loaders";
+    }
+  } else if ({ ...pkg.dependencies, ...pkg.devDependencies }[TAILWIND_TURBOPACK] && !postcss) {
+    why.push(TAILWIND_TURBOPACK + " without a PostCSS config, which webpack leaves out");
+    fix = "give tailwind a PostCSS config (postcss.config.mjs with @tailwindcss/postcss)";
+  }
+  const prerender = [/\bcacheComponents\s*:\s*true\b/.test(text) && "cacheComponents", /\bppr\s*:\s*(?:true\b|["'`]incremental["'`])/.test(text) && "experimental.ppr", /\bdynamicIO\s*:\s*true\b/.test(text) && "experimental.dynamicIO"].filter(Boolean);
+  if (prerender.length) {
+    why.push((why.length && rules ? "its " : config + "'s ") + prerender.join(", ") + ", whose prerendering host mode does not run yet (docs/host-exec.md, Known gaps)");
+    fix = null;
+  }
+  return why.length ? { text: why.join(", and "), fix } : null;
+}
+// The script a process runs instead of its program when that is to run in the guest: node with the rest of the command
+// line, WEBPOD_NODE=guest, as its child, with its stdio (colours kept for a terminal), signals and exit status.
+const GUEST_RUN = `// webpod (host-exec's src/compat.js): node with the rest of the command line in the guest (WEBPOD_NODE=guest), as
+// this process's child, with its stdio, signals and exit status.
+const { spawn } = require("child_process");
+const env = { ...process.env, WEBPOD_NODE: "guest" };
+if (env.FORCE_COLOR === undefined && process.stdout.isTTY) env.FORCE_COLOR = "1";
+const child = spawn(process.execPath, [...process.execArgv, ...process.argv.slice(2)], { stdio: "inherit", env });
+for (const s of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(s, () => child.kill(s));
+child.on("error", (e) => { console.error("webpod: " + e.message); process.exit(127); });
+child.on("exit", (code, signal) => {
+  if (signal) { process.removeAllListeners(signal); process.kill(process.pid, signal); }
+  process.exit(code ?? 1);
+});
+`;
+// guestRun's script in the cache (rewritten when its content differs), or null.
+function guestRun(fs, vfs, warn) {
+  const file = CACHE + "/guest-run.cjs";
+  try {
+    if (!vfs.isFile(file) || vfs.text(file) !== GUEST_RUN) {
+      fs.mkdirSync(CACHE, { recursive: true });
+      const tmp = file + ".tmp-" + Math.random().toString(36).slice(2);
+      fs.writeFileSync(tmp, GUEST_RUN);
+      fs.renameSync(tmp, file);
+    }
+    return file;
+  } catch (e) {
+    warn("webpod: " + file + ": " + (e?.message ?? e));
+    return null;
+  }
+}
 // prisma's schema engine in host mode: PRISMA_SCHEMA_ENGINE_BINARY names prisma-engine.js's script for the engines'
 // version (@prisma/engines-version, from engines: @prisma/engines' directory) and the CLI's (cli), written into the cache.
 function prismaEngine(engines, cli, { args, env, vfs, builtin, warn }) {
@@ -86,6 +202,13 @@ export const PACKAGE_COMPAT = [
       }
       if (version < 16 || args.some((a) => NEXT_BUNDLER_FLAGS.has(a)) || NEXT_BUNDLER_ENV.some((k) => env[k])) return args;
       if (command !== "dev" && command !== "build") return args;
+      const rest = first >= 0 && args[first] === command ? args.slice(first + 1) : first >= 0 ? args.slice(first) : [];
+      const project = rest[0] && !rest[0].startsWith("-") ? (rest[0].startsWith("/") ? rest[0] : (cwd === "/" ? "" : cwd.replace(/\/$/, "")) + "/" + rest[0]) : cwd;
+      const why = turbopackOnly(project.replace(/\/$/, "") || "/", vfs);
+      // (WEBPOD_NODE=guest here: a host process all the same, which is not to start itself again.)
+      if (why && env.WEBPOD_NODE !== "guest") {
+        return { guest: "next " + command + " runs in the guest, with Turbopack: host mode's next is webpack's, and this project has " + why.text + (why.fix ? "; for the host, " + why.fix + ", or pass --webpack" : ""), args };
+      }
       warn("webpod: next " + command + " runs with --webpack: Turbopack has no WebAssembly build for host mode (WEBPOD_NODE=guest runs next in the guest, with it)");
       const at = first >= 0 && args[first] === command ? first + 1 : 0;
       return [...args.slice(0, at), "--webpack", ...args.slice(at)];
@@ -165,5 +288,11 @@ export function packageCompat(argv, { cwd, env, vfs, builtin, warn }) {
   const text = (p) => { const fd = vfs.open(p, 0, 0); try { return new TextDecoder().decode(vfs.readAll(fd)); } finally { vfs.close(fd); } };
   const isFile = (p) => { try { return !vfs.stat(p, true).isDir; } catch { return false; } };
   const realpath = (p) => { try { return vfs.realpath(p) || p; } catch { return p; } };
-  return [argv[0], argv[1], ...hit.apply({ script, args: argv.slice(2), cwd, env, vfs: { text, isFile, realpath }, builtin, warn })];
+  const res = hit.apply({ script, args: argv.slice(2), cwd, env, vfs: { text, isFile, realpath }, builtin, warn });
+  if (Array.isArray(res)) return [argv[0], argv[1], ...res];
+  // { guest: why, args }: the program runs in the guest, a child of this process (guestRun).
+  const run = guestRun(builtin("fs"), { text, isFile }, warn);
+  if (!run) return [argv[0], argv[1], ...res.args];
+  warn("webpod: " + res.guest);
+  return [argv[0], run, argv[1], ...res.args];
 }

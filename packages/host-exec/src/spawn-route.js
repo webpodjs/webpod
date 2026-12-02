@@ -163,6 +163,8 @@ export function route({ file, args, env, cwd }, { fs, execPath, wasm, substitute
   if (!path) return guest("not found on the host");
   const real = fs.realpath(path) ?? path;
   const node = (argv) => {
+    // As the shim and pod.spawn (the SDK's route.ts): WEBPOD_NODE=guest in the child's environment.
+    if (env.WEBPOD_NODE === "guest") return guest("WEBPOD_NODE=guest");
     const option = guestNodeOption(argv.slice(1), env.NODE_OPTIONS);
     if (option) return guest(option);
     const script = listed && scriptOf(argv);
