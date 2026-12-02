@@ -21,6 +21,7 @@ use crate::ca;
 use crate::fs::{self, Watches};
 use crate::hostexec;
 use crate::image;
+use crate::leftovers;
 use crate::listen;
 use crate::ops;
 use crate::sys;
@@ -138,7 +139,8 @@ pub fn run<R: Read, W: Write + Send + 'static>(mut reader: R, writer: W) -> io::
     listen::reset();
     watches.stop_all();
     for proc in procs.lock().unwrap().values() {
-        sys::kill(proc.pid, libc::SIGKILL as u8).ok();
+        // Its group: a shell's children too (`npm run dev`'s node, holding its port).
+        sys::kill_group(proc.pid, libc::SIGKILL as u8);
         proc.windows.iter().for_each(Window::close);
     }
     // The writer stops at Close, after what is queued, and closes the transport: a virtio port takes one open at a
@@ -214,12 +216,12 @@ fn wait_ca_installed(limit: std::time::Duration) {
     let _ = cond.wait_timeout_while(n, limit, |n| *n > 0).unwrap();
 }
 
-/// Ends everything the previous host started: its processes are killed, its watches stopped.
+/// Ends everything the previous host started: its processes (their groups) are killed, its watches stopped.
 fn reset(procs: &Procs, watches: &Watches) {
     watches.stop_all();
     for proc in procs.lock().unwrap().drain().map(|(_, p)| p) {
         proc.live.store(false, std::sync::atomic::Ordering::SeqCst);
-        sys::kill(proc.pid, libc::SIGKILL as u8).ok();
+        sys::kill_group(proc.pid, libc::SIGKILL as u8);
         proc.windows.iter().for_each(Window::close);
     }
 }
@@ -547,6 +549,7 @@ fn spawn(req: SpawnRequest, procs: &Procs, out: &Out) {
         pty_master,
     } = started;
     let pid = child.id();
+    leftovers::started(pid);
     let (stdin_tx, stdin_rx) = mpsc::channel();
     let proc = Arc::new(Proc {
         live: std::sync::atomic::AtomicBool::new(true),
@@ -577,6 +580,7 @@ fn spawn(req: SpawnRequest, procs: &Procs, out: &Out) {
     let out = out.clone();
     thread::spawn(move || {
         let status = child.wait();
+        leftovers::reaped(pid);
         for r in readers {
             r.join().ok();
         }

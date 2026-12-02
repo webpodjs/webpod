@@ -18,7 +18,11 @@ The protocol needs one reliable, ordered byte stream per guest. The agent finds 
 
 Explicit options: `--device PATH`, `--vsock-connect CID:PORT`, `--vsock-listen PORT`, and
 `--stdio` (native tests). Except with `--stdio`, the agent reconnects after the host goes away;
-on disconnect it SIGKILLs the processes it started.
+on disconnect (and at a Resume) it SIGKILLs the processes it started, each with its process group
+(what a shell started too). An agent process that dies (killed, out of memory) cannot: pod-init
+starts another a second later, which first ends the process groups the last one left running and
+thaws the file systems it froze (Freeze), as recorded in `/run/webpod/agent` (root only;
+`WEBPOD_AGENT_STATE`, which `--stdio` uses only when set).
 
 ## Framing
 

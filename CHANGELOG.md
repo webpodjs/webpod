@@ -274,6 +274,15 @@ every commit.
   after the resume (a warning; the next boot downloaded it again), memory snapshots. Since v0.2.0 the import reads the RAM back on another handle of the store, and that handle closed the
   connection they share when it went. The connection is closed when its last handle goes now.
 
+- **A guest command's own processes end with it when the agent's session ends**:
+  when the guest agent's session ended (a Resume after a memory snapshot, a broken stream), it
+  killed the processes it had started but not what they had started: behind the shell of
+  `npm run dev`, node went on, holding its port. Their process groups end too now. And an agent
+  process that died (killed, out of memory), which pod-init starts again a second later, left its
+  processes running, and the data disk frozen when it died during a snapshot's freeze (every write
+  to `/data` then waited for good): the next agent process ends those processes and thaws it
+  first. With this release's engine.
+
 ## v0.2.2 (2026-12-02)
 
 A fix release for one bug of host processes: a host process that writes thousands of files at once
