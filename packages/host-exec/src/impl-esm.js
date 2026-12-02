@@ -664,17 +664,19 @@ Object.assign(impls, {
     // Scripts: import(x) -> __wp_import(x, <parent>), so it follows Node's rules instead of resolving against the
     // Worker's URL. Only sources that seem to contain one are parsed; one that does not parse is left as it is.
     // parent: a JS expression (CommonJS: __filename), or none (the cwd, as for node's eval and Function code).
-    const rewriteScript = (src, parent) => {
+    // out: gets the edits ([start, end, text] of src, in order).
+    const rewriteScript = (src, parent, out) => {
       if (!IMPORT_CALL.test(src)) return src;
       let ast;
       try { ast = acorn().parse(src, { ecmaVersion: "latest", sourceType: "script", allowHashBang: true, allowReturnOutsideFunction: true, allowAwaitOutsideFunction: true }); } catch { return src; }
       const edits = [], made = (n) => functionCallee(n, parent, edits);
       walk().simple(ast, { ImportExpression: (n) => { edits.push([n.start, n.source.start, "__wp_import("]); if (parent) edits.push([n.source.end, n.source.end, ", " + parent]); }, NewExpression: made, CallExpression: made });
       edits.sort((a, b) => b[0] - a[0] || b[1] - a[1]);
+      out?.push(...[...edits].reverse());
       for (const [s, e, t] of edits) src = src.slice(0, s) + t + src.slice(e);
       return src;
     };
-    const rewriteCJS = (src) => rewriteScript(src, "__filename");
+    const rewriteCJS = (src, out) => rewriteScript(src, "__filename", out);
 
     // Code made at run time by the Function constructor (prettier's bin: new Function("m", "return import(m)")) has
     // the realm's import(), which would resolve against the Worker's URL: its body is rewritten too. The global

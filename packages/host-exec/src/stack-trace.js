@@ -12,8 +12,13 @@
 // Frames' files: blob: URLs (ES modules; on JavaScriptCore the project's CommonJS modules too, evaluateAs) are what
 // was loaded from them (stackSources).
 
-/** blob: URL or file name -> { name, column } (the name a frame shows, the columns its first line is shifted by). */
+/**
+ * blob: URL or file name -> { name, column, map } (the name a frame shows, the columns its first line is shifted by;
+ * map, of code that is not the file's text (instrumented for coverage, src/coverage.js): (line, column) -> the
+ * file's).
+ */
 export const stackSources = new Map();
+const mapOf = (s) => s.map ?? stackSources.get(s.name)?.map;
 
 // The realm's, before node's bootstrap (or a package) replaces the globals.
 const realmEval = eval;
@@ -29,13 +34,13 @@ let scriptsForStacks = !!(realmImportScripts && RealmBlob && realmObjectURL) && 
  * The value of the expression `expr` evaluated in the global scope as code named `name` (its frames' file), whose
  * first line's columns are shifted by `column` (a wrapper's). Syntax errors throw as eval's.
  */
-export function evaluateAs(expr, name, column = 0) {
+export function evaluateAs(expr, name, column = 0, map = undefined) {
   if (scriptsForStacks && !name.includes("/node_modules/")) {
     const head = "self.__webpodScript = ";
     const url = realmObjectURL[0](new RealmBlob([head + expr + ";"], { type: "text/javascript" }));
     try {
       realmImportScripts(url);
-      stackSources.set(url, { name, column: column + head.length });
+      stackSources.set(url, { name, column: column + head.length, map });
       const v = self.__webpodScript;
       self.__webpodScript = undefined;
       return v;
@@ -47,7 +52,7 @@ export function evaluateAs(expr, name, column = 0) {
       realmObjectURL[1](url);
     }
   }
-  if (column) stackSources.set(name, { name, column });
+  if (column || map) stackSources.set(name, { name, column, map });
   return realmEval(expr + "\n//# sourceURL=" + name);
 }
 
@@ -85,6 +90,8 @@ export function parseStack(stack) {
         const s = source(file);
         f.file = s.name;
         if (f.line === 1 && s.column) f.column = Math.max(1, f.column - s.column);
+        const map = mapOf(s);
+        if (map && f.line !== null) [f.line, f.column] = map(f.line, f.column);
       }
     }
     frames.push(f);
@@ -144,20 +151,30 @@ export function nameV8CallSites() {
     let file, src;
     try {
       file = c.getFileName();
-      src = typeof file === "string" && file.startsWith("blob:") ? stackSources.get(file) : c.isEval() ? stackSources.get(c.getScriptNameOrSourceURL()) : undefined;
+      src = typeof file === "string" && file.startsWith("blob:") ? stackSources.get(file) : c.isEval() ? stackSources.get(c.getScriptNameOrSourceURL()) : stackSources.get(file)?.map ? stackSources.get(file) : undefined;
     } catch {
       return c;
     }
     if (!src) return c;
     const line = c.getLineNumber();
+    const column = () => (line === 1 && src.column ? Math.max(1, c.getColumnNumber() - src.column) : c.getColumnNumber());
+    const blobName = (s) => (typeof file === "string" && file.startsWith("blob:") ? s.split(file).join(src.name) : s);
     const over = {
       getFileName: () => src.name,
       getScriptNameOrSourceURL: () => src.name,
       isEval: () => false,
       getEvalOrigin: () => undefined,
-      getColumnNumber: () => (line === 1 && src.column ? Math.max(1, c.getColumnNumber() - src.column) : c.getColumnNumber()),
-      toString: () => (typeof file === "string" && file.startsWith("blob:") ? c.toString().split(file).join(src.name) : c.toString()),
+      getColumnNumber: column,
+      toString: () => blobName(c.toString()),
     };
+    // Code instrumented for coverage: its positions are the file's.
+    const map = mapOf(src);
+    if (map && typeof line === "number") {
+      const raw = c.getColumnNumber(), [l, col] = map(line, column());
+      over.getLineNumber = () => l;
+      over.getColumnNumber = () => col;
+      over.toString = () => blobName(c.toString()).replace(new RegExp(":" + line + ":" + raw + "(\\)?)$"), ":" + l + ":" + col + "$1");
+    }
     return new Proxy(c, { get: (t, k) => (Object.hasOwn(over, k) ? over[k] : typeof t[k] === "function" ? t[k].bind(t) : t[k]) });
   };
   const wrappers = new WeakMap(), users = new WeakMap();
@@ -174,9 +191,10 @@ export function nameV8CallSites() {
     return w;
   };
   let user = d?.value;
+  // Without one of its own, V8's format, of CallSites with the file's positions, once code is instrumented for coverage.
   Object.defineProperty(NativeError, "prepareStackTrace", {
     enumerable: false, configurable: true,
-    get: () => wrap(user),
+    get: () => wrap(user ?? (coverage.instrumented ? v8Format : undefined)),
     set: (v) => { user = users.get(v) ?? v; },
   });
 }

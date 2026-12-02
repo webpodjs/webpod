@@ -69,16 +69,30 @@ Object.assign(impls, {
     // As node's old Module.wrap: the source's lines keep their numbers in error stacks (the Function constructor's
     // would be two lines down), only the first line's columns are shifted.
     const kContext = ctx.privateSymbols.contextify_context_private_symbol, INTERNAL = Symbol("internal context");
-    const compile = (params, code, filename) => {
+    const compile = (params, code, filename, map) => {
       const head = "(function (" + params.join(", ") + ") { ";
-      return evaluateAs(head + (code.startsWith("#!") ? "//" + code.slice(2) : code) + "\n})", filename, head.length);
+      return evaluateAs(head + (code.startsWith("#!") ? "//" + code.slice(2) : code) + "\n})", filename, head.length, map);
+    };
+    // While precise coverage is on (src/coverage.js), code compiled as kind is instrumented: { code, map } (map: the
+    // positions of what runs -> the source's), import() rewritten after (rewrite(code, edits)). Else the source.
+    const covered = (code, kind, filename, rewrite) => {
+      const url = typeof filename === "string" && filename.startsWith("/") ? ctx.requireBuiltin("internal/url").pathToFileURL(filename).href : filename;
+      const cov = coverage.active ? coverage.instrument(code, kind, url, ctx.requireBuiltin("internal/deps/acorn/acorn/dist/acorn").parse) : null;
+      if (!cov) return { code: rewrite && IMPORT_CALL.test(code) ? rewrite(code) : code, map: undefined };
+      let map = coverage.positionMap(code, cov.edits), out = cov.code;
+      if (rewrite && IMPORT_CALL.test(out)) {
+        const edits = [];
+        out = rewrite(out, edits);
+        if (edits.length) { const inner = coverage.positionMap(cov.code, edits), outer = map; map = (l, c) => outer(...inner(l, c)); }
+      }
+      return { code: out, map };
     };
     return {
       compileFunctionForCJSLoader: (content, filename, isSeaMain, shouldDetect) => {
         try {
           const esm = ctx.internalBinding("webpod_esm");
-          const code = IMPORT_CALL.test(content) ? esm.rewriteCJS(content) : content;
-          const fn = compile(["exports", "require", "module", "__filename", "__dirname"], code, filename);
+          const { code, map } = covered(content, "function", filename, esm.rewriteCJS);
+          const fn = compile(["exports", "require", "module", "__filename", "__dirname"], code, filename, map);
           // While the module runs, functions it makes with the Function constructor resolve import() against it.
           const run = function (...args) {
             esm.scripts.push(filename);
@@ -92,7 +106,8 @@ Object.assign(impls, {
         }
       },
       compileFunction: (code, filename, lineOffset, columnOffset, cachedData, produceCachedData, parsingContext, contextExtensions, params) => {
-        const fn = compile(params ?? [], code, filename);
+        const c = covered(code, "function", filename);
+        const fn = compile(params ?? [], c.code, filename, c.map);
         return { function: fn, sourceMapURL: undefined, cachedDataRejected: false };
       },
       containsModuleSyntax: (code) => { try { new RealmFunction(code.startsWith("#!") ? "//" + code.slice(2) : code); return false; } catch (e) { return e instanceof SyntaxError && esmSyntax(code, e); } },
@@ -102,12 +117,13 @@ Object.assign(impls, {
         // this method with a null context.
         constructor(code, filename, lineOffset, columnOffset, cachedData, produceCachedData, parsingContext, hostDefinedOptionId) {
           new RealmFunction(code);
+          this.internal = code === "this";
           // import() in it (node -e, vm with the main context's loader) goes to Node's loader, relative to the file
           // when the script has one, else to the cwd, as in node.
           const parent = typeof filename === "string" && filename.startsWith("/") ? JSON.stringify(filename) : undefined;
-          if (IMPORT_CALL.test(code)) code = ctx.internalBinding("webpod_esm").rewriteScript(code, parent);
-          this.code = code + "\n//# sourceURL=" + filename;
-          this.internal = code === "this";
+          const c = covered(code, "script", filename, (src, edits) => ctx.internalBinding("webpod_esm").rewriteScript(src, parent, edits));
+          if (c.map) stackSources.set(filename, { name: filename, column: 0, map: c.map });
+          this.code = c.code + "\n//# sourceURL=" + filename;
           // The key node's ESM loader registers dynamic import() callbacks under (esm/utils registerModule).
           if (hostDefinedOptionId !== undefined) this[ctx.privateSymbols.host_defined_option_symbol] = hostDefinedOptionId;
         }
