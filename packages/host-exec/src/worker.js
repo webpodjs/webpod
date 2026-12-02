@@ -59,12 +59,16 @@ self.addEventListener("message", ({ data: m }) => {
 // Node's globals are this Worker's: a program's globalThis.onmessage (an emscripten or napi-rs thread script run on
 // worker_threads sets it) is a property of its own, as in node, not this Worker's handler of the controller; and
 // there is no global postMessage, as in node (emscripten's pthreads on worker_threads hook parentPort only without
-// one: @img/sharp-wasm32). (The getter-only globals, self among them, become ordinary ones at start.)
+// one: @img/sharp-wasm32), nor importScripts (@tybys/wasm-util takes a realm with it and no require for a worker
+// thread, whose postMessage it then calls: @pnpm/wasm's file system). (The getter-only globals, self among them,
+// become ordinary ones at start.)
 {
   let onmessage = null;
   Object.defineProperty(self, "onmessage", { get: () => onmessage, set: (f) => { onmessage = f; }, configurable: true, enumerable: true });
   // (A [Global] interface's operations are the global object's own properties, as well as on its prototypes.)
-  for (let p = self; p && p !== Object.prototype; p = Object.getPrototypeOf(p)) if (Object.prototype.hasOwnProperty.call(p, "postMessage")) delete p.postMessage;
+  for (let p = self; p && p !== Object.prototype; p = Object.getPrototypeOf(p)) {
+    for (const k of ["postMessage", "importScripts"]) if (Object.prototype.hasOwnProperty.call(p, k)) delete p[k];
+  }
 }
 // The started process's handler of the controller's signal / resize / out-closed.
 let control = null;
