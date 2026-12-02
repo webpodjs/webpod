@@ -8,7 +8,8 @@
 // (wasm-run), which runs it on node:wasi (webpod's WASI in host mode) as the package's manifest says, or an abi "node"
 // command's main as a node program. This is only the tests' runner: webpod's own (wpm's launchers) comes with the
 // manifest. serve: { cmd, port } is a server the case's commands talk to: started first (after the case's prepare
-// commands), in the background, until its port takes connections, and ended after them.
+// commands), in the background, until its port takes connections, and ended after them (and started again for the
+// case's restart commands).
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
@@ -92,7 +93,7 @@ if (mode === "wasm-run" && plan(JSON.parse(arg), process.cwd()).node) {
     if (r.code !== 0) { console.error("prepare " + JSON.stringify(b) + ": exit " + r.code + "\n" + r.err); process.exit(100); }
   }
   // serve: the server, up once its port takes a connection (60 s at most).
-  if (c.serve) {
+  const start = async () => {
     const [file, argv, argv0] = command(c.serve.cmd);
     server = spawn(file, argv, { argv0, cwd, env, stdio: ["ignore", "pipe", "pipe"] });
     server.stdout.on("data", (d) => { serverOut += d; });
@@ -104,15 +105,22 @@ if (mode === "wasm-run" && plan(JSON.parse(arg), process.cwd()).node) {
       const gone = await Promise.race([exited, new Promise((ok) => setTimeout(() => ok(undefined), 100))]);
       if (gone !== undefined || t > 60000) { console.error("serve " + JSON.stringify(c.serve.cmd) + ": " + (gone !== undefined ? "exit " + gone : "no port " + c.serve.port) + "\n" + serverOut); process.exit(100); }
     }
-  }
+  };
+  if (c.serve) await start();
   const stop = async () => { if (server && server.exitCode === null) { const gone = new Promise((ok) => server.on("exit", ok)); server.kill("SIGTERM"); await gone; } };
   // before: commands run first (a database written by one process, read by the next), each to succeed.
   for (const b of c.before ?? []) {
     const r = run(b);
     if (r.code !== 0) { console.error("before " + JSON.stringify(b) + ": exit " + r.code + "\n" + r.err); await stop(); process.exit(100); }
   }
-  const { code, out, err } = run(c.cmd, c.stdin);
+  let { code, out, err } = run(c.cmd, c.stdin);
   await stop();
+  // restart: commands run with the server stopped (SIGTERM) and started again: what it kept.
+  if (c.restart) {
+    await start();
+    for (const b of c.restart) { const r = run(b); out += "--- restart " + b.join(" ") + "\n" + r.out; err += r.err; code ||= r.code; }
+    await stop();
+  }
   if (process.env.CASE_STDERR && server) process.stderr.write(serverOut);
   const norm = (s) => s.split(dir).join("<dir>");
   let text = norm(out);
