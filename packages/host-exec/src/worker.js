@@ -327,8 +327,10 @@ async function boot(m) {
   // ---- fs.watch (src/impl-fsevent.js): the mounts' event streams (the FS Worker's: every origin, this
   // process's own changes included) as inotify reports them to libuv. A watched file: "change" when it is
   // modified, "rename" when it is deleted or renamed, which ends the watch (an unlink is "change" first: the link
-  // count). A watched directory: the same for itself, and for each direct entry "rename" (created, deleted,
-  // renamed) or "change" (modified), with the entry's name. Recursive watching is node's own on Linux (internal/fs/recursive_watch.js), on these. ----
+  // count), or when another entry is renamed over it. A watched directory: the
+  // same for itself, and for each direct entry "rename" (created, deleted, renamed) or "change" (modified), with the
+  // entry's name. Recursive watching is node's own on Linux (internal/fs/recursive_watch.js), on these; a raw one
+  // ({ recursive, raw }) gets every event under its path as it is (type, path, dir). ----
   const watchers = new Set();
   const baseOf = (p) => p.slice(p.lastIndexOf("/") + 1);
   const onEvents = (events, seq) => {
@@ -337,14 +339,20 @@ async function boot(m) {
       const parent = e.path.slice(0, e.path.lastIndexOf("/")) || "/";
       // A rename is a delete and a create of the same kind of entry, one after the other.
       const renamed = e.type === "delete" && events[i + 1]?.type === "create" && !!events[i + 1].dir === !!e.dir;
+      // A raw recursive watch (the @parcel/watcher substitute's, impl-napi.js): every event under its path, as it is.
+      for (const w of live) if (w.raw && e.path.startsWith(w.path + "/") && watchers.has(w)) w.cb(e.type, e.path, !!e.dir);
       const self = () => {
         for (const w of live) {
-          if (e.path !== w.path || !watchers.has(w)) continue;
+          if (e.path !== w.path || w.raw || !watchers.has(w)) continue;
           if (e.type === "modify") w.cb("change", baseOf(w.path));
-          else if (e.type === "delete") { unwatch(w); if (!renamed && !w.dir) w.cb("change", baseOf(w.path)); w.cb("rename", baseOf(w.path)); }
+          // The watched entry deleted, or another renamed over it (a create of its path: sed -i's temporary file):
+          // inotify's watch is on the old one, which is gone: its link count (IN_ATTRIB), IN_DELETE_SELF, then
+          // IN_IGNORED as the watch goes. One renamed away has IN_MOVE_SELF.
+          else if (e.type === "delete" && renamed) { unwatch(w); w.cb("rename", baseOf(w.path)); }
+          else if (e.type === "delete" || e.type === "create") { unwatch(w); if (!w.dir) w.cb("change", baseOf(w.path)); w.cb("rename", baseOf(w.path)); w.cb("rename", baseOf(w.path)); }
         }
       };
-      const dir = () => { for (const w of live) if (w.dir && parent === w.path && watchers.has(w)) w.cb(e.type === "modify" ? "change" : "rename", baseOf(e.path)); };
+      const dir = () => { for (const w of live) if (w.dir && !w.raw && parent === w.path && watchers.has(w)) w.cb(e.type === "modify" ? "change" : "rename", baseOf(e.path)); };
       // inotify's order: a modification reaches the directory's watch first, a deletion the entry's own.
       if (e.type === "delete") { self(); dir(); } else { dir(); self(); }
     });
@@ -359,7 +367,7 @@ async function boot(m) {
     drainAll();
     // Events posted again before the seq is read: what comes after it reaches the watch.
     if (mount.prefix !== "/" && mount.watching++ === 0 && mount.quiet) Atomics.store(mount.quiet, 0, 0);
-    const w = { path: real, dir: st.isDir, cb, since: mount.seqNow?.() ?? null, mount };
+    const w = { path: real, dir: st.isDir, cb, since: mount.seqNow?.() ?? null, mount, raw: !!(opts?.recursive && opts.raw) };
     if (mount.prefix !== "/") watchers.add(w);
     return { close: () => unwatch(w) };
   };
