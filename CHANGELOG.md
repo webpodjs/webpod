@@ -95,6 +95,17 @@ every commit.
   installed by npm. The `node-fast` image's fallback table has `nx` (its wasm build has no
   `WorkspaceContext`).
 
+- **Host processes: stdio above fd 2**: `spawn`'s `stdio` entries at fds 3 and up
+  work between host processes: `'pipe'` is a pipe both ways, as libuv's socketpair (the child reads
+  and writes it with fs, `fs.createReadStream(null, { fd })` or a `net.Socket({ fd })`, the parent
+  with `child.stdio[n]`), `'ignore'` leaves it closed, and `'inherit'`, an fd or a stream of the
+  process's own stdio (or of such a pipe its parent gave it) pass that on. thread-loader's workers
+  talk to their pool that way: vue-cli 5's `build`, which stopped with `EPIPE`, gives native node's
+  files (18, 24 and 29 s in Chromium, WebKit and Firefox; 5 to 7 s natively). A child that would
+  run in the guest with any of them, and `spawnSync` with them, make the parent fall back; in the
+  guest, the node shim leaves a process with a socket above fd 2 there (`docs/host-exec.md`,
+  "Differences from node in the guest").
+
 ### Changed
 
 - **Previews on an origin of their own are at its root**: with `{id}` in the relay's
