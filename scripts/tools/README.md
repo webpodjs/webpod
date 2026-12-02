@@ -14,7 +14,7 @@ the manifest its runner reads, docs/host-exec.md). Each tool is a directory here
 
 ```sh
 scripts/tools/build.sh <tool> <out> [--native]   # <out>/webpodjs-tool-<name>-<version>.tgz, <out>/SHA256SUMS
-node scripts/tools/common/test.mjs <tool> <out>  # its test.json, the wasm against the native build (--native)
+node scripts/tools/common/test.mjs <tool> <out>  # its test.json: the packed tarball's wasm against the native build (--native)
 ```
 
 ## A tool's directory

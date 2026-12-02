@@ -21,7 +21,12 @@ rmSync(dir, { recursive: true, force: true });
 mkdirSync(dir, { recursive: true });
 cpSync(join(tools, "common/case.mjs"), join(dir, "case.mjs"));
 writeFileSync(join(dir, "cases.json"), JSON.stringify(spec, null, 1));
-cpSync(join(out, "pkg", tool), join(dir, "pkg"), { recursive: true });
+// The package as it is published: its tarball, unpacked (what is not in package.json's files is not there).
+const meta = JSON.parse(readFileSync(join(tools, tool, "tool.json"), "utf8"));
+const tgz = join(out, "webpodjs-tool-" + meta.name + "-" + meta.version + "-wp." + meta.revision + ".tgz");
+mkdirSync(join(dir, "pkg"));
+const untar = spawnSync("tar", ["-xzf", tgz, "-C", join(dir, "pkg"), "--strip-components=1"], { encoding: "utf8" });
+if (untar.status !== 0) { console.error("test " + tool + ": " + tgz + ": " + untar.stderr); process.exit(2); }
 cpSync(join(out, "native", tool), join(dir, "native"), { recursive: true, verbatimSymlinks: true });
 
 if (project) {
@@ -33,9 +38,8 @@ if (project) {
 
 // A tool whose tool.json says testRunner "wasmtime" runs its wasm natively on the toolchain's wasmtime
 // (common/toolchain.sh's, in $TOOLS_CACHE): node's own WASI crashes on some of CPython's work.
-const tool_ = JSON.parse(readFileSync(join(tools, tool, "tool.json"), "utf8"));
 const env = { ...process.env };
-if (tool_.testRunner === "wasmtime") {
+if (meta.testRunner === "wasmtime") {
   const cache = process.env.TOOLS_CACHE ?? join(process.env.XDG_CACHE_HOME ?? join(process.env.HOME, ".cache"), "webpod-tools");
   const v = readFileSync(join(tools, "common/toolchain.sh"), "utf8").match(/^WASMTIME_VERSION=(\S+)/m)[1];
   const arch = process.arch === "arm64" ? "aarch64" : "x86_64";
