@@ -156,6 +156,8 @@ Object.assign(impls, {
       idle() { return [...this.parsers].filter((p) => p.lastMessageStart === 0); }
       active() { return [...this.busy]; }
       expired(headersTimeout, requestTimeout) {
+        // As node's: a headersTimeout above requestTimeout is the request's deadline, and requestTimeout the headers'.
+        if (requestTimeout > 0 && headersTimeout > requestTimeout) [headersTimeout, requestTimeout] = [requestTimeout, headersTimeout];
         const now = performance.now(), out = [];
         const headersDeadline = headersTimeout > 0 ? now - headersTimeout : -Infinity, requestDeadline = requestTimeout > 0 ? now - requestTimeout : -Infinity;
         for (const p of this.busy) {
