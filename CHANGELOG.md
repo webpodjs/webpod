@@ -161,9 +161,7 @@ every commit.
   `expo start` runs without its mDNS announcement (host processes have no UDP: Known gaps), and on
   WebKit and Firefox `Date.parse` and `new Date(string)` read the strings V8 reads that the engine
   refuses (`2019-05-28Z`: docusaurus's blog archive failed on WebKit). A file another process
-  made after a lookup here found it missing opens (create-expo-app's template was ENOENT). The
-  `node-fast` image's fallback table has `gatsby` (lmdb, its datastore, has no wasm build; slow in
-  the guest: Known gaps).
+  made after a lookup here found it missing opens (create-expo-app's template was ENOENT).
 
 - **Host processes: gatsby 5**: `gatsby develop` and `gatsby build` run on the host
   (in the guest a build of the starter did not finish in 15 minutes). lmdb 2.5.x, gatsby's datastore and
