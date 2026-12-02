@@ -98,6 +98,15 @@ every commit.
   DNS answers them with no data: they fail with node's `ENODATA` error now (`dns.reverse` with
   `ENOTFOUND`), as in the guest (`docs/host-exec.md`, "Known gaps").
 
+### Fixed
+
+- **Host processes: watchers see a file renamed over another**: `sed -i` and editors
+  that save through a temporary file rename it over the file. `fs.watch` of that file now reports it
+  as inotify does (the watch was the old file's: `change`, then `rename`), node's recursive watch
+  its change, and the @parcel/watcher substitute, now on the mount's events instead of node's
+  recursive watch, a create of the file's name, as its native inotify backend: Angular 22's
+  `ng serve` rebuilds after such an edit.
+
 ## v0.2.1 (2026-12-02)
 
 A fix release for host processes and the `node` images. In the guest, `next build` and `next dev`
