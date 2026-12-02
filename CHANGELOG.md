@@ -219,7 +219,9 @@ every commit.
   process's now, a read waiting for data or the end as a pipe's, and `poll_oneoff` waiting for it. Its fds 0 to 2
   were character devices that seek, a terminal too (wasi-libc's `isatty` was false: no colors, no prompts) and a pipe
   too (rg, Go's `ModeCharDevice` took it for one); they are what uvwasi makes of them now, a terminal a character
-  device that does not seek and a pipe a socket.
+  device that does not seek and a pipe a socket. A file given as its stdin, stdout or stderr
+  (`new WASI({ stdout: fs.openSync('out.txt', 'w') })`) read as empty, and what was written to it was lost; it is
+  that file now.
 
 - **A guest agent that restarts no longer leaves the pod hanging**: when the agent's
   session ended (at a frame it could not read, as from an older SDK, or a crash), it killed the

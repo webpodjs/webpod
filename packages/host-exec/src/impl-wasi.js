@@ -21,9 +21,14 @@ Object.assign(impls, {
       // The preopens node's lib/wasi.js passes ([name, dir, ...]), and only those, as node does: napi-rs loaders
       // preopen "/" alone, and their addons resolve absolute paths against it (not against a "." of the cwd).
       const abs = (d) => { const out = []; for (const c of (d.startsWith("/") ? d : ctx.host.cwd + "/" + d).split("/")) { if (c === "..") out.pop(); else if (c && c !== ".") out.push(c); } return "/" + out.join("/"); };
-      const pre = [], vfs = ctx.host.vfs, inFd = stdio?.[0] ?? 0, write = (fd, buf) => ctx.host.write(stdio?.[fd] ?? fd, buf.slice());
-      // fds 0-2 as uvwasi has them: a terminal (the process's) a character device, a pipe a socket.
-      const types = { tty: [0, 1, 2].map((n) => { const fd = stdio?.[n] ?? n; return fd <= 2 && !!ctx.host.tty[fd]; }), pipe: "socket" };
+      // stdio as node's options gave it: the process's fds (its pipes, its terminal; a parent's), or files it opened, read
+      // and written at their positions. Their types as uvwasi has them: a terminal a character device, a pipe a
+      // socket, a file a file.
+      const pre = [], vfs = ctx.host.vfs, fdOf = (n) => stdio?.[n] ?? n, inFd = fdOf(0);
+      const write = (n, buf) => (vfs.fds.has(fdOf(n)) ? vfs.write(fdOf(n), buf, 0, buf.length, -1) : ctx.host.write(fdOf(n), buf));
+      const TYPES = { 0o100000: "file", 0o020000: "char", 0o040000: "dir" };
+      const typeOf = (fd) => { try { return fd > 2 ? TYPES[vfs.fstat(fd).mode & 0o170000] ?? "socket" : "socket"; } catch { return "socket"; } };
+      const types = { tty: [0, 1, 2].map((n) => fdOf(n) <= 2 && !!ctx.host.tty[fdOf(n)]), pipe: [0, 1, 2].map((n) => typeOf(fdOf(n))) };
       for (let i = 0; i + 1 < (preopens?.length ?? 0); i += 2) pre.push([preopens[i], abs(preopens[i + 1])]);
       const w = WasiPreview1.createWasi({
         args, env: envObj, cwd: ctx.host.cwd, fs: wasiFs(vfs), preopens: pre,
