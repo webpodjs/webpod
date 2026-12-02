@@ -1,6 +1,7 @@
 // rspack (@rspack/binding: its wasm32-wasi build in host mode) and @swc/html (@swc/html-wasm), into dist/.
 // ./src/many: 300 modules of a context module, whose directory listing is larger than the 10 KB in which
-// @napi-rs/wasm-runtime's fs proxy answers a wasm thread. The target is the package.json's
+// @napi-rs/wasm-runtime's fs proxy answers a wasm thread (docusaurus build; rspack's threads are worker_threads
+// threads since, WEBPOD_NAPI_THREADS=web has them as Web Workers on the proxy). The target is the package.json's
 // browserslist, which rspack's wasm build does not find itself.
 const fs = require("fs"), path = require("path");
 fs.mkdirSync("src/many", { recursive: true });

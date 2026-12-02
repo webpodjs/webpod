@@ -89,7 +89,10 @@ const PLATFORM = /-(?:linux|darwin|win32|freebsd|android|openharmony)-(?:x64|arm
 // parent is blocked). An addon whose synchronous calls block on threads that it starts then, or that read files,
 // would deadlock: these have their threads as worker_threads threads instead (its own node thread script, each a
 // host node thread with its own file system; slower to start). @tailwindcss/oxide: Scanner.scan() (rayon).
-export const NAPI_THREADS_NODE = ["@tailwindcss/oxide-wasm32-wasi"];
+// @rspack/binding: its threads read every module through their WASI, whose fd_readdir (@tybys/wasm-util's) reads the
+// whole directory and stats every entry after the cookie at each call: a directory of N files costs N²/4 stats, each a
+// round trip to the main thread from a Web Worker (a context module of 3,000 files: 239 s in Chromium, 14 s so).
+export const NAPI_THREADS_NODE = ["@tailwindcss/oxide-wasm32-wasi", "@rspack/binding-wasm32-wasi"];
 
 /** The napi-rs wasm build of a platform package (by its name), or null. */
 export const napiRsWasm = (name) => (PLATFORM.test(name) ? name.replace(PLATFORM, "-wasm32-wasi") : null);
