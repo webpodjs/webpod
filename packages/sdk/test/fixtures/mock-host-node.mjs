@@ -24,7 +24,7 @@ const unixMessage = (match) => new Promise((resolve) => {
 });
 
 parentPort.on("message", (m) => {
-  if (m.type === "signal" || m.type === "resize" || m.type === "out-closed") {
+  if (m.type === "signal" || m.type === "resize" || m.type === "out-closed" || m.type === "child-exit") {
     controls.push(m);
     onControl?.();
   } else if (m.type === "unix-accept") {
@@ -182,6 +182,19 @@ async function run(m) {
       }
     }
     else if (op === "sleep") await new Promise((r) => setTimeout(r, x[0]));
+    else if (op === "spawnKill") {
+      // A child killed at once, before its Worker is up: x[1] "own", its parent's kill, then process.kill(its pid, 0);
+      // "other", process.kill(its pid, SIGTERM) as another process's. Blocks on ctl for { errno }.
+      const pid = Atomics.add(new Int32Array(boot.pids), 0, 1), ch = new MessageChannel();
+      parentPort.postMessage({ type: "spawn", pid, ppid: m.pid, runner: "node", file: "node", argv: x[0], env: {}, cwd: m.cwd, stdio: ["pipe", "pipe", "pipe"], stdin: createPipe(1 << 12), port: ch.port2 }, [ch.port2]);
+      if (x[1] === "own") parentPort.postMessage({ type: "kill", pid, signal: "SIGTERM" });
+      const ctl = new Int32Array(boot.ctl, 0, 2);
+      Atomics.store(ctl, 0, 0);
+      parentPort.postMessage({ type: "kill-pid", pid, ...(x[1] === "own" ? { signal: null, signum: 0 } : { signal: "SIGTERM", signum: 15 }) });
+      while (Atomics.load(ctl, 0) === 0) Atomics.wait(ctl, 0, 0);
+      const n = new DataView(boot.ctl).getUint32(8, true);
+      out(1, td.decode(new Uint8Array(boot.ctl, 12, n).slice()) + "\n");
+    }
     else if (op === "spawnNoWait") {
       // A child left running (its parent exits without waiting for it): stdin never closed. x[1]: { detached }.
       const pid = Atomics.add(new Int32Array(boot.pids), 0, 1), ch = new MessageChannel();
