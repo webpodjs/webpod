@@ -101,6 +101,15 @@ Object.assign(impls, {
     const formatFor = (url, attributes) => (evals.has(url) ? "module" : hooked() ? hookedLoad(url, attributes).format : formatOf(url));
     /** A module's text: an eval's, what the load hooks gave, else the file's. */
     const textOf = (url) => evals.get(url) ?? (hooked() ? hookedLoad(url).source : null) ?? readText(fileURLToPath(url));
+    // node --watch's child (WATCH_REPORT_DEPENDENCIES, with an IPC channel): each ES module file it loads, as node's ESM
+    // loader reports them ('watch:import'); its CommonJS loader reports the others itself.
+    const reported = new Set();
+    const watched = (url) => {
+      const p = ctx.process;
+      if (!p.env.WATCH_REPORT_DEPENDENCIES || typeof p.send !== "function" || !url.startsWith("file:") || reported.has(url)) return;
+      reported.add(url);
+      p.send({ "watch:import": [url] });
+    };
     /** A CommonJS file's text, for its export names: the load hooks' source when they gave one. */
     const cjsText = (path) => (hooked() ? loaded.get(pathToFileURL(path).href)?.source : null) ?? readText(path);
     // import.meta.resolve (initialize_import_meta.js createImportMetaResolve): a module that is not there still has
@@ -462,6 +471,7 @@ Object.assign(impls, {
           });
         } else if (f === "module") {
           if ((m = nativeRecord(url))) return m;
+          watched(url);
           const src = given ?? textOf(url);
           cacheSourceMap(url, src);
           // While precise coverage is on, the module is instrumented (src/coverage.js) before it becomes a function.
@@ -749,6 +759,7 @@ Object.assign(impls, {
         return namespaceFacade("__wp_required(" + JSON.stringify(u) + ")", Object.keys(namespaceOf(sync.get(u))));
       }
       if (url.startsWith("webpod-esm:")) return wrapper(url.slice(11));
+      watched(url);
       return rewrite(url, textOf(url));
     };
 

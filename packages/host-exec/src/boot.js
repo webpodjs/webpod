@@ -101,7 +101,8 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
         ctx.host.exit(0);
         return;
       }
-      run(thread ? "internal/main/worker_thread" : cli.options["--help"] ? "internal/main/print_help" : cli.main ?? mainId);
+      // As node's SelectLoadMode: then --test (the test runner) and --watch (watch mode), before the main module.
+      run(thread ? "internal/main/worker_thread" : cli.options["--help"] ? "internal/main/print_help" : cli.main ?? (options["--test"] ? "internal/main/test_runner" : options["--watch"] ? "internal/main/watch_mode" : mainId));
     });
   };
   return { ctx, start };
