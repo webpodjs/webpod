@@ -3,7 +3,7 @@
   "version": "314.0.8",
   "revision": 1,
   "title": "Python (Pyodide)",
-  "summary": "CPython 3.14.2 for emscripten with its standard library",
+  "summary": "CPython 3.14.2 for emscripten with its standard library, venv and pip",
   "license": "MPL-2.0 AND PSF-2.0 AND MIT",
   "homepage": "https://pyodide.org",
   "upstream": "pyodide",
@@ -18,6 +18,7 @@
   "toolchain": "none",
   "notes": [
     "Pyodide's npm package as it is (pyodide/: CPython 3.14.2 and its standard library for emscripten), run as a node program: in webpod's host mode a host process, its files and sockets the pod's. CPython's own main runs the command line (-c, -m, a script, -, -i, the REPL: the line one), with the same tracebacks and exit codes. sys.platform is \"emscripten\"; errno numbers are emscripten's (ENOENT is 44).",
+    "python -m venv is CPython's venv (its pyvenv.cfg, bin/activate and directories) with node launchers for bin/python and bin/pip. pip (python -m pip) resolves with Pyodide's micropip and installs as pip does into the virtual environment it runs in, --target or --prefix, else into ~/.local (no system site-packages: Pyodide's is in memory): PyPI's pure-Python wheels and Pyodide's builds of binary packages (numpy, pydantic-core, ...: its lock's, from Pyodide's CDN for this version, sha256-checked), not sdists, projects or other platforms' wheels; console scripts are node launchers. Downloads are cached in ~/.cache/webpod-python by their sha256.",
     "No threads, processes or signals of its own: threading.Thread.start raises RuntimeError, subprocess and os.system fail; asyncio.run and time.sleep need WebAssembly stack switching (JSPI), which current Chromium, Firefox and Safari have (node 22 with --experimental-wasm-jspi, which the launcher adds)."
   ],
   "webpod": {
@@ -42,6 +43,27 @@
         "args": [
           "--webpod-as",
           "python3.14"
+        ]
+      },
+      "pip": {
+        "main": "bin/pip.mjs",
+        "args": [
+          "--webpod-as",
+          "pip"
+        ]
+      },
+      "pip3": {
+        "main": "bin/pip.mjs",
+        "args": [
+          "--webpod-as",
+          "pip3"
+        ]
+      },
+      "pip3.14": {
+        "main": "bin/pip.mjs",
+        "args": [
+          "--webpod-as",
+          "pip3.14"
         ]
       }
     }

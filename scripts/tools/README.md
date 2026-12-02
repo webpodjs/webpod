@@ -11,7 +11,7 @@ the manifest its runner reads, docs/host-exec.md). Each tool is a directory here
 | sqlite | `@webpodjs/tool-sqlite` | `sqlite3` | 3.54.1 (sqlite-autoconf) | public domain, Zlib |
 | coreutils | `@webpodjs/tool-coreutils` | `ls`, `cat`, `sort`, `sha256sum`, ... (uutils, multicall) | 0.13.0 (git tag) | MIT |
 | cpython | `@webpodjs/tool-cpython` | `python3.15`, `cpython` (CPython with zlib, bz2, lzma, sqlite3, decimal; `python3` and `pip` are the Pyodide package's) | 3.15.2 (git tag) | PSF-2.0 and the libraries' |
-| pyodide | `@webpodjs/tool-pyodide` | `python`, `python3`, `python3.14` (Pyodide: CPython for emscripten, a node program, abi `node`) | 314.0.8 (npm's tarball) | MPL-2.0, PSF-2.0, MIT |
+| pyodide | `@webpodjs/tool-pyodide` | `python`, `python3`, `python3.14`, `pip`, `pip3`, `pip3.14` (Pyodide: CPython for emscripten, a node program, abi `node`; venv, pip) | 314.0.8 (npm's tarball) | MPL-2.0, PSF-2.0, MIT |
 
 ```sh
 scripts/tools/build.sh <tool> <out> [--native]   # <out>/webpodjs-tool-<name>-<version>.tgz, <out>/SHA256SUMS

@@ -45,6 +45,9 @@ def main(o):
     o = dict(o)
     env = o.get("env")
     sys.dont_write_bytecode = not o.get("bytecode")
+    # (Pyodide's own "" first: CPython's main adds the program's sys.path[0] itself)
+    if sys.path and sys.path[0] == "":
+        del sys.path[0]
     # (the variables the launcher set for Pyodide, as the program's environment had them)
     for k, v in dict(o.get("environ") or {}).items():
         if not isinstance(v, str):
@@ -53,6 +56,10 @@ def main(o):
             os.environ[k] = v
     if env:
         sys.prefix = sys.exec_prefix = env
+        base = venv_cfg(env).get("executable")
+        if base:
+            sys._base_executable = base
+    dynlibs = []
     if not o.get("nosite"):
         import site
         if env:
@@ -60,9 +67,28 @@ def main(o):
         for d in site_dirs(env, o.get("nousersite")):
             if os.path.isdir(d):
                 site.addsitedir(d)
+                dynlibs += _dynlibs(d)
     if o.get("warn"):
         import warnings
         sys.warnoptions.extend(o["warn"])
         warnings._processoptions(o["warn"])
+    # CPython 3.14.2's modules Pyodide leaves out (lib/stdlib: venv)
+    sys.path.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "stdlib"))
+    script = o.get("script")
+    if isinstance(script, str):
+        # A console script: its path is argv[0], its directory sys.path[0] (it runs as -P -c).
+        sys.argv[0] = script
+        sys.path.insert(0, os.path.dirname(script))
     from . import compat
     compat.install()
+    return sorted(set(dynlibs))
+
+
+def _dynlibs(site):
+    """The shared libraries of Pyodide's that a site-packages' packages need (pip.py writes them down)."""
+    import json
+    try:
+        with open(os.path.join(site, ".webpod-pyodide.json")) as f:
+            return list(json.load(f).get("dynlibs", {}))
+    except (OSError, ValueError):
+        return []

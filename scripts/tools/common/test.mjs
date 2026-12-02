@@ -4,7 +4,7 @@
 //   node scripts/tools/common/test.mjs <tool> <out> --project <dir>  <dir> made for host mode's harness:
 //     node packages/host-exec/test/run.mjs --project <dir> <dir>/cmds.json  (PROJECT_SKIP='^/(native|work-)')
 // <out> is scripts/tools/build.sh's, with --native (<out>/pkg/<tool>, <out>/native/<tool>). Cases that read stdin are
-// left out of the project while host mode's WASI has none (TOOLS_STDIN=1 keeps them).
+// left out of the project while host mode's WASI has none (TOOLS_STDIN=1 keeps them). TOOLS_ONLY=<case>,<case>: those.
 import { spawnSync } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -15,6 +15,8 @@ const [tool, outArg, flag, projectArg] = process.argv.slice(2);
 if (!tool || !outArg) { console.error("usage: node test.mjs <tool> <out> [--project <dir>]"); process.exit(2); }
 const out = resolve(outArg);
 const spec = JSON.parse(readFileSync(join(tools, tool, "test.json"), "utf8"));
+// TOOLS_ONLY=a,b: only these cases.
+if (process.env.TOOLS_ONLY) spec.cases = spec.cases.filter((c) => process.env.TOOLS_ONLY.split(",").includes(c.name));
 const project = flag === "--project";
 const dir = project ? resolve(projectArg) : mkdtempSync(join(tmpdir(), "tool-test-"));
 rmSync(dir, { recursive: true, force: true });

@@ -430,6 +430,411 @@
         "print(1)",
         "-h"
       ]
+    },
+    {
+      "name": "venv-layout",
+      "before": [
+        [
+          "python3",
+          "-m",
+          "venv",
+          ".venv"
+        ]
+      ],
+      "cmd": [
+        ".venv/bin/python",
+        "-c",
+        "import sys, os\nprint(sys.prefix == sys.base_prefix, sys.prefix, sys.executable)\nprint(sorted(os.listdir(sys.prefix)), os.readlink(os.path.join(sys.prefix, \"lib64\")))\nprint([p for p in sys.path if \"site-packages\" in p])"
+      ]
+    },
+    {
+      "name": "venv-bin",
+      "before": [
+        [
+          "python3",
+          "-m",
+          "venv",
+          ".venv"
+        ]
+      ],
+      "cmd": [
+        "python3",
+        "-c",
+        "import os; print(sorted(os.listdir(\".venv/bin\")))"
+      ]
+    },
+    {
+      "name": "venv-cfg",
+      "before": [
+        [
+          "python3",
+          "-m",
+          "venv",
+          ".venv"
+        ]
+      ],
+      "cmd": [
+        "python3",
+        "-c",
+        "cfg = dict(l.split(\" = \", 1) for l in open(\".venv/pyvenv.cfg\").read().splitlines())\nprint(sorted(cfg), cfg[\"version\"], cfg[\"include-system-site-packages\"])"
+      ]
+    },
+    {
+      "name": "venv-python3-name",
+      "before": [
+        [
+          "python3",
+          "-m",
+          "venv",
+          ".venv"
+        ]
+      ],
+      "cmd": [
+        ".venv/bin/python3.14",
+        "-c",
+        "import sys; print(sys.prefix != sys.base_prefix, sys.version_info[:2])"
+      ]
+    },
+    {
+      "name": "pip-venv",
+      "before": [
+        [
+          "python3",
+          "-m",
+          "venv",
+          ".venv"
+        ],
+        [
+          ".venv/bin/pip",
+          "install",
+          "-q",
+          "six==1.17.0",
+          "attrs==25.4.0"
+        ]
+      ],
+      "cmd": [
+        ".venv/bin/python",
+        "-c",
+        "import six, attr; print(six.__version__, attr.__version__, six.__file__)"
+      ]
+    },
+    {
+      "name": "pip-freeze",
+      "before": [
+        [
+          "python3",
+          "-m",
+          "venv",
+          ".venv"
+        ],
+        [
+          ".venv/bin/pip",
+          "install",
+          "-q",
+          "six==1.17.0",
+          "attrs==25.4.0"
+        ]
+      ],
+      "cmd": [
+        ".venv/bin/pip",
+        "freeze"
+      ]
+    },
+    {
+      "name": "pip-uninstall",
+      "before": [
+        [
+          "python3",
+          "-m",
+          "venv",
+          ".venv"
+        ],
+        [
+          ".venv/bin/pip",
+          "install",
+          "-q",
+          "six==1.17.0"
+        ]
+      ],
+      "cmd": [
+        ".venv/bin/pip",
+        "uninstall",
+        "-y",
+        "six"
+      ]
+    },
+    {
+      "name": "pip-uninstall-files",
+      "before": [
+        [
+          "python3",
+          "-m",
+          "venv",
+          ".venv"
+        ],
+        [
+          ".venv/bin/pip",
+          "install",
+          "-q",
+          "six==1.17.0",
+          "attrs==25.4.0"
+        ],
+        [
+          ".venv/bin/pip",
+          "uninstall",
+          "-y",
+          "-q",
+          "attrs"
+        ]
+      ],
+      "cmd": [
+        "python3",
+        "-c",
+        "import os; print(sorted(x for x in os.listdir(\".venv/lib/python3.14/site-packages\") if not x.startswith((\"pip\", \"__pycache__\"))))"
+      ]
+    },
+    {
+      "name": "pip-show",
+      "before": [
+        [
+          "python3",
+          "-m",
+          "venv",
+          ".venv"
+        ],
+        [
+          ".venv/bin/pip",
+          "install",
+          "-q",
+          "six==1.17.0"
+        ]
+      ],
+      "cmd": [
+        ".venv/bin/pip",
+        "show",
+        "six"
+      ]
+    },
+    {
+      "name": "pip-replace",
+      "before": [
+        [
+          "python3",
+          "-m",
+          "venv",
+          ".venv"
+        ],
+        [
+          ".venv/bin/pip",
+          "install",
+          "-q",
+          "six==1.16.0"
+        ],
+        [
+          ".venv/bin/pip",
+          "install",
+          "-q",
+          "six==1.17.0"
+        ]
+      ],
+      "cmd": [
+        ".venv/bin/pip",
+        "freeze"
+      ]
+    },
+    {
+      "name": "pip-requirements-hash",
+      "extra": {
+        "requirements.txt": "# pinned\nsix==1.17.0 \\\n    --hash=sha256:4721f391ed90541fddacab5acf947aa0d3dc7d27b2e1e8eda2be8970586c3274\n"
+      },
+      "before": [
+        [
+          "python3",
+          "-m",
+          "venv",
+          ".venv"
+        ],
+        [
+          ".venv/bin/pip",
+          "install",
+          "-q",
+          "--require-hashes",
+          "-r",
+          "requirements.txt"
+        ]
+      ],
+      "cmd": [
+        ".venv/bin/python",
+        "-c",
+        "import six; print(six.__version__)"
+      ]
+    },
+    {
+      "name": "pip-bad-hash",
+      "code": 1,
+      "compare": "code",
+      "extra": {
+        "requirements.txt": "six==1.17.0 --hash=sha256:0000000000000000000000000000000000000000000000000000000000000000\n"
+      },
+      "before": [
+        [
+          "python3",
+          "-m",
+          "venv",
+          ".venv"
+        ]
+      ],
+      "cmd": [
+        ".venv/bin/pip",
+        "install",
+        "-q",
+        "-r",
+        "requirements.txt"
+      ]
+    },
+    {
+      "name": "pip-user",
+      "before": [
+        [
+          "pip",
+          "install",
+          "-q",
+          "--user",
+          "six==1.17.0"
+        ]
+      ],
+      "cmd": [
+        "python3",
+        "-c",
+        "import six; print(six.__file__)"
+      ]
+    },
+    {
+      "name": "pip-target",
+      "before": [
+        [
+          "pip",
+          "install",
+          "-q",
+          "--target",
+          "libs",
+          "six==1.17.0"
+        ]
+      ],
+      "cmd": [
+        "python3",
+        "-c",
+        "import sys; sys.path.insert(0, \"libs\")\nimport six, os; print(six.__file__, sorted(os.listdir(\"libs\")))"
+      ]
+    },
+    {
+      "name": "pip-binary",
+      "before": [
+        [
+          "python3",
+          "-m",
+          "venv",
+          ".venv"
+        ],
+        [
+          ".venv/bin/pip",
+          "install",
+          "-q",
+          "numpy==2.4.6"
+        ]
+      ],
+      "cmd": [
+        ".venv/bin/python",
+        "-c",
+        "import numpy as np\nprint(np.__version__, np.arange(10).reshape(2, 5).sum(axis=1), np.linalg.det(np.array([[1.0, 2.0], [3.0, 4.0]])).round(6))"
+      ]
+    },
+    {
+      "name": "pip-console-script",
+      "before": [
+        [
+          "python3",
+          "-m",
+          "venv",
+          ".venv"
+        ],
+        [
+          ".venv/bin/pip",
+          "install",
+          "-q",
+          "pygments==2.20.0"
+        ],
+        [
+          ".venv/bin/pygmentize",
+          "-l",
+          "python",
+          "-f",
+          "html",
+          "-O",
+          "nowrap",
+          "-o",
+          "out.html",
+          "hello.py"
+        ]
+      ],
+      "cmd": [
+        "python3",
+        "-c",
+        "print(open(\"out.html\").read())"
+      ]
+    },
+    {
+      "name": "pip-not-found",
+      "code": 1,
+      "compare": "code",
+      "before": [
+        [
+          "python3",
+          "-m",
+          "venv",
+          ".venv"
+        ]
+      ],
+      "cmd": [
+        ".venv/bin/pip",
+        "install",
+        "-q",
+        "nosuchpkg-webpod-test-xyz"
+      ]
+    },
+    {
+      "name": "pip-download",
+      "cmd": [
+        "pip",
+        "download",
+        "-q",
+        "-d",
+        "wheels",
+        "six==1.17.0"
+      ]
+    },
+    {
+      "name": "pip-module",
+      "before": [
+        [
+          "python3",
+          "-m",
+          "venv",
+          ".venv"
+        ]
+      ],
+      "cmd": [
+        ".venv/bin/python",
+        "-m",
+        "pip",
+        "install",
+        "-q",
+        "six==1.17.0"
+      ]
     }
-  ]
+  ],
+  "env": {
+    "HOME": "${dir}/home",
+    "XDG_CACHE_HOME": "${tests}/cache"
+  }
 }

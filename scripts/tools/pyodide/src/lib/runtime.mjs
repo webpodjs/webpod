@@ -59,21 +59,39 @@ export function parseArgs(argv) {
 const VERSION = () => JSON.parse(fs.readFileSync(path.join(PYODIDE, "pyodide-lock.json"), "utf8")).info.python;
 
 // The directories Python sees as they are: the workspace, home, /tmp, this package and the working directory.
-const mounts = (cwd) => {
+const mounts = (cwd, env) => {
   const out = new Set();
-  for (const d of ["/workspace", process.env.HOME, "/tmp", PKG, cwd, process.env.VIRTUAL_ENV]) {
-    if (!d) continue;
-    try { if (fs.statSync(d).isDirectory()) out.add(fs.realpathSync(d)); } catch {}
+  for (const d of ["/workspace", process.env.HOME, "/tmp", PKG, cwd, env]) {
+    // (one that is not there yet: its nearest directory that is, so that what Python makes there is a real file)
+    for (let x = path.resolve(d ?? "/"); x !== "/"; x = path.dirname(x)) {
+      try { if (fs.statSync(x).isDirectory()) { out.add(fs.realpathSync(x)); break; } } catch {}
+    }
   }
   // Inner ones are seen through the outer ones' mounts.
   return [...out].sort().filter((d, i, all) => !all.slice(0, i).some((o) => d === o || d.startsWith(o === "/" ? o : o + "/")));
 };
 
-/** The environment this run belongs to: a venv given (its launchers), VIRTUAL_ENV, else none (the user's site). */
-const envOf = (venv) => {
-  const v = venv ?? process.env.VIRTUAL_ENV;
-  return v && fs.existsSync(path.join(v, "pyvenv.cfg")) ? path.resolve(v) : null;
-};
+/**
+ * The command's path: wpm's launcher of it on PATH (its first line "#!/usr/bin/env node", then "// webpod:tool <this
+ * package's directory> <command>"), which stays when the package is updated; else this package's bin/python.mjs.
+ */
+function launcherOf(command) {
+  for (const dir of (process.env.PATH ?? "").split(":")) {
+    if (!dir) continue;
+    const p = path.join(dir, command);
+    try {
+      const head = fs.readFileSync(p, "utf8").slice(0, 4096);
+      if (head.includes("// webpod:tool " + PKG + " ") || head.includes("// webpod:tool " + fs.realpathSync(PKG) + " ")) return p;
+    } catch {}
+  }
+  return path.join(PKG, "bin", "python.mjs");
+}
+
+/**
+ * The environment this run belongs to: the venv whose launcher ran it (bin/python, bin/pip: activate puts them first
+ * on PATH), else none (the user's site). Not VIRTUAL_ENV, which CPython does not read either.
+ */
+const envOf = (venv) => (venv && fs.existsSync(path.join(venv, "pyvenv.cfg")) ? path.resolve(venv) : null);
 
 // pyodide.asm.wasm compiled once for the page (host mode: the processes' shared Modules), else here.
 async function withSharedModule(f) {
@@ -88,7 +106,7 @@ async function withSharedModule(f) {
   try { return await f(); } finally { W.instantiate = instantiate; }
 }
 
-export async function run(argv, { command = "python3", exe = null, venv = null } = {}) {
+export async function run(argv, { command = "python3", exe = null, venv = null, script = null } = {}) {
   let a;
   try { a = parseArgs(argv); } catch (e) {
     if (!e.usage) throw e;
@@ -114,13 +132,13 @@ export async function run(argv, { command = "python3", exe = null, venv = null }
       // PYTHONINSPECT empty: SystemExit ends the process as CPython's (Pyodide's default keeps the interpreter);
       // CPython's line REPL, PyREPL needs a terminal of its own. The warnings' options (-W, PYTHONWARNINGS) come after
       // Pyodide's bootstrap, which "error" would break (setup.py).
-      env: { PYTHONINSPECT: "", PYTHON_BASIC_REPL: "1", ...process.env, PYTHONWARNINGS: "", HOME: process.env.HOME ?? "/root", ...(env ? { VIRTUAL_ENV: env } : {}) },
-      _sysExecutable: exe ?? path.join(PKG, "bin", command),
+      env: { PYTHONINSPECT: "", PYTHON_BASIC_REPL: "1", ...process.env, PYTHONWARNINGS: "", HOME: process.env.HOME ?? "/root" },
+      _sysExecutable: exe ?? launcherOf(command),
       stdout: (s) => process.stdout.write(s + "\n"),
       stderr: (s) => process.stderr.write(s + "\n"),
       // The directories at their own paths, and the working directory before the interpreter starts (PYTHONPATH's
       // relative entries, sys.path[0]).
-      fsInit: async (FS) => { for (const d of mounts(cwd)) { FS.mkdirTree(d); FS.mount(FS.filesystems.NODEFS, { root: d }, d); } FS.chdir(cwd); },
+      fsInit: async (FS) => { for (const d of mounts(cwd, env)) { FS.mkdirTree(d); FS.mount(FS.filesystems.NODEFS, { root: d }, d); } FS.chdir(cwd); },
     }));
   } catch (e) {
     if (e?.constructor?.name === "ExitStatus") return e.status;
@@ -133,12 +151,28 @@ export async function run(argv, { command = "python3", exe = null, venv = null }
   py.setInterruptBuffer(interrupt);
   const onInt = () => { interrupt[0] = 2; };
   process.on("SIGINT", onInt);
-  py.registerJsModule("webpod_js", { host: !!host, jspi: jspi(), pkg: PKG, cwd });
+  py.registerJsModule("webpod_js", { host: !!host, jspi: jspi(), pkg: PKG, cwd, pyodide_version: py.version });
   // This package's setup (lib/webpod_py/setup.py: the environment's site-packages, what Pyodide lacks), then CPython's
   // main: -c, -m, the script, stdin, the REPL, as CPython runs them (Pyodide's run_main).
+  const quiet = { messageCallback: () => {}, errorCallback: (m) => process.stderr.write(m + "\n") };
+  // pip's micropip (pyodide/ has its wheel), into Pyodide's own site-packages: before setup makes sys.prefix the venv's.
+  if (own === "pip") {
+    // (Pyodide's own site-packages, in memory: not the environment's, which CPython took from pyvenv.cfg)
+    const mem = "/lib/python" + VERSION().split(".").slice(0, 2).join(".") + "/site-packages";
+    py.FS.mkdirTree(mem);
+    py.runPython("from pathlib import Path\nimport pyodide._package_loader as L\nL.SITE_PACKAGES = L.TARGETS['site'] = Path(" + JSON.stringify(mem) + ")");
+    // (its wheel from this package into Pyodide's package cache, where loadPackage looks first)
+    const whl = JSON.parse(fs.readFileSync(path.join(PYODIDE, "pyodide-lock.json"), "utf8")).packages.micropip.file_name;
+    const cached = path.join(cacheDir("pyodide-" + VERSION()), whl);
+    if (!fs.existsSync(cached)) fs.copyFileSync(path.join(PYODIDE, whl), cached);
+    await py.loadPackage("micropip", quiet);
+    py.runPython("import sys\nif " + JSON.stringify(mem) + " not in sys.path:\n    sys.path.append(" + JSON.stringify(mem) + ")");
+  }
   const lib = path.join(PKG, "lib");
   py.runPython("import sys\nsys.path.insert(0, " + JSON.stringify(lib) + ")\nimport webpod_py.setup\nsys.path.remove(" + JSON.stringify(lib) + ")");
-  py.pyimport("webpod_py.setup").main(py.toPy({ env, bytecode: !a.opts.includes("-B") && !process.env.PYTHONDONTWRITEBYTECODE, nosite: a.opts.includes("-S"), nousersite: a.opts.includes("-s") || a.opts.includes("-I") || !!process.env.PYTHONNOUSERSITE, environ: Object.fromEntries(["PYTHONINSPECT", "PYTHON_BASIC_REPL", "PYTHONWARNINGS"].map((k) => [k, process.env[k] ?? null])), warn: [...(a.opts.includes("-E") || a.opts.includes("-I") ? [] : (process.env.PYTHONWARNINGS ?? "").split(",").filter(Boolean)), ...a.warn], own: !!own }));
+  const dynlibs = py.pyimport("webpod_py.setup").main(py.toPy({ env, bytecode: !a.opts.includes("-B") && !process.env.PYTHONDONTWRITEBYTECODE, nosite: a.opts.includes("-S"), nousersite: a.opts.includes("-s") || a.opts.includes("-I") || !!process.env.PYTHONNOUSERSITE, environ: Object.fromEntries(["PYTHONINSPECT", "PYTHON_BASIC_REPL", "PYTHONWARNINGS"].map((k) => [k, process.env[k] ?? null])), warn: [...(a.opts.includes("-E") || a.opts.includes("-I") ? [] : (process.env.PYTHONWARNINGS ?? "").split(",").filter(Boolean)), ...a.warn], own: !!own, script })).toJs();
+  // Pyodide's shared libraries the installed packages need (scipy's libopenblas: pip.py notes them).
+  if (dynlibs.length) await py.loadPackage(dynlibs, quiet);
   let code;
   try {
     code = jspi() ? await py._module.promisingRunMain() : py._module._run_main();
