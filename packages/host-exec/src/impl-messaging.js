@@ -238,10 +238,12 @@ Object.assign(impls, {
     const remotePort = (w, boxes) => { const p = make(); attach(p, w, boxes); return p; };
     /** A channel to another thread: this thread's node port, and what goes to the other end. */
     // hold: what is sent goes nowhere until takeHeld (a thread's environment port, until the thread's start).
-    const newRemote = ({ hold = false } = {}) => {
+    // far: the thread that gets the other end (a thread's environment port), see portsEndedWith.
+    const newRemote = ({ hold = false, far } = {}) => {
       const ch = new RealmChannel();
       const a = Mailbox.create(), b = Mailbox.create(), id = crypto.randomUUID();
       const local = remotePort(ch.port1, { id, inbox: a, outbox: b });
+      if (far !== undefined) Object.assign(S.get(local), { far, env: true });
       if (hold) S.get(local).held = [];
       return { local, remote: { port: ch.port2, id, inbox: b, outbox: a } };
     };
@@ -278,7 +280,8 @@ Object.assign(impls, {
       return { data, ports };
     };
     /** Node port `t`, leaving for another thread: what to send in its place (its realm port in the transfer list). */
-    const exportPort = (t) => {
+    // far: the thread it goes to, when known (that of the port it is sent on).
+    const exportPort = (t, far) => {
       const st = S.get(t);
       if (st.closed) throw dataCloneError("A MessagePort was closed or transferred already");
       if (st.broadcast) throw dataCloneError("A BroadcastChannel cannot be transferred");
@@ -324,6 +327,7 @@ Object.assign(impls, {
           sl.remote = null;
           neuter(local);
           byId.set(su.id, u);
+          if (far !== undefined) su.far = far;
         } else {
           S.get(local).remote.postMessage({ k: 1, s: S.get(local).sseq });
           neuter(local);
@@ -375,7 +379,7 @@ Object.assign(impls, {
             try { s.remote.postMessage({ k: 0, v: value }); } catch (e) { throw dataCloneError(e?.message ?? String(e)); }
             return true;
           }
-          const marks = new Map(ports.map((t) => [t, exportPort(t)]));
+          const marks = new Map(ports.map((t) => [t, exportPort(t, s.far)]));
           const v = marks.size ? replaceIn(value, (x) => marks.get(x)) : value;
           try {
             send(this, v, [...rest, ...[...marks.values()].map((m) => m.__webpodPort)]);
@@ -421,6 +425,21 @@ Object.assign(impls, {
     // (fences), and the parent's ends are caught up when they got that many (or closed) or are not here.
     ctx.host.fences = () => [...byId.values()].map((p) => S.get(p)).filter((x) => x.webSent).map((x) => ({ id: x.id, s: x.sseq }));
     ctx.fencesMet = (fences) => (fences ?? []).every((f) => { const p = byId.get(f.id); if (!p) return true; const x = S.get(p); if (x.remote) pump(p); return x.closed || x.rseq >= f.s; });
+    // A thread's ports close as it ends (node closes the ports of a thread's environment): its exit lists those it
+    // still had (held, ids; null: terminated, so all those that went to it). Their ends here get their 'close', once
+    // what they received is delivered, and no longer keep this thread alive.
+    ctx.portsEndedWith = (tid, held) => {
+      const ids = held ? new Set(held) : null;
+      for (const [id, p] of byId) {
+        const x = S.get(p);
+        if (x.far !== tid || x.env || x.closed || (ids && !ids.has(id))) continue;
+        pump(p);
+        if (x.closed) continue;
+        if (x.queue.length && x.started) { x.peerClosed = true; flush(p); } else closeOne(p);
+      }
+    };
+    // The ids of this thread's ports to another thread (for its exit).
+    ctx.host.heldPorts = () => [...byId].filter(([, p]) => !S.get(p).closed).map(([id]) => id);
     const take = (p) => {
       const s = S.get(p);
       if (s.remote && !s.broadcast) pump(p);
