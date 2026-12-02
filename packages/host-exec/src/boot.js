@@ -37,9 +37,10 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
   // FunctionTemplate's: jest calls every constructor on process's prototype chain, which an ES class refuses.
   const process = new (function process() {})();
   const { versions, arch, platform, release } = processInfo;
-  for (const [k, v] of Object.entries({ version: "v" + versions.node, versions: Object.freeze({ ...versions }), arch, platform, release: { ...release } })) {
-    Object.defineProperty(process, k, { value: v, enumerable: true, writable: false, configurable: false });
-  }
+  // READONLY_PROPERTY's: not writable, but configurable; versions' and release's own too, in objects that stay
+  // extensible (yarn's PnP runtime adds process.versions.pnp).
+  const readOnly = (o, props) => { for (const [k, v] of Object.entries(props)) Object.defineProperty(o, k, { value: v, enumerable: true, writable: false, configurable: true }); return o; };
+  readOnly(process, { version: "v" + versions.node, versions: readOnly({}, versions), arch, platform, release: readOnly({}, release) });
   process.env = env;
   // kExiting, kExitCode, kHasExitCode (node_process_object.cc)
   const exitInfo = new Int32Array(3);
