@@ -157,8 +157,8 @@ export interface HostExecSide extends PodHostExec {
 const DEFAULT_EXEC_PATH = "/usr/local/bin/node";
 const NPM = "/usr/local/lib/node_modules/npm/bin";
 const DEFAULT_COMMANDS: Record<string, string[]> = { node: [], npm: [`${NPM}/npm-cli.js`], npx: [`${NPM}/npx-cli.js`] };
-// PATH: the node images' (images/<name>/env), with wpm's launchers ($HOME/.webpod/bin).
-const DEFAULT_ENV = { PATH: "/usr/local/sbin:/root/.webpod/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", HOME: "/root" };
+// PATH: the node images' (images/<name>/env), with wpm's launchers ($HOME/.webpod/bin and bin-low).
+const DEFAULT_ENV = { PATH: "/usr/local/sbin:/root/.webpod/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/root/.webpod/bin-low", HOME: "/root" };
 const ENOBUFS = -105;
 const ETIMEDOUT = -110;
 const ENOENT = -2;

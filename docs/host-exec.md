@@ -298,8 +298,8 @@ children find it on `PATH` as well. Without host mode the guest's node runs the 
 WASI, unless a native program of the same name comes later on `PATH` (the image's own `git`): that one
 runs instead. wpm is `@webpodjs/host-exec`'s `dist/wpm/` (`src/tools/`); the `node` and `node-fast`
 images carry it at `/usr/local/lib/node_modules/@webpodjs/wpm` (`/usr/local/bin/wpm`), npm's tree too,
-and their `PATH` has `/root/.webpod/bin` after the node shim, before the image's own programs
-(`images/<name>/env`), as host processes' default `PATH`. Images without node (`base`, `python`) have
+and their `PATH` has `/root/.webpod/bin` after the node shim, before the image's own programs, and
+`/root/.webpod/bin-low` after them (`images/<name>/env`), as host processes' default `PATH`. Images without node (`base`, `python`) have
 no tools.
 
 ```sh
