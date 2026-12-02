@@ -237,7 +237,9 @@ async function boot(m) {
   // Batches of asynchronous fs calls complete without blocking (whenDrained below) where Atomics.waitAsync wakes this
   // thread; without it a batch waits for its replies (options.asyncBatches: false, the same everywhere).
   const asyncBatches = opt.asyncBatches !== false && typeof Atomics.waitAsync === "function";
-  const p9mount = ({ prefix, session: s, events }) => {
+  // A mount's st_dev: the boot message's (dev), else one per mount in its order, 0x9f9 (major 9, minor 249: no guest's
+  // block device, nor an anonymous one, which the guest's own 9P mounts have) for the first (/workspace), up from there.
+  const p9mount = ({ prefix, session: s, events, dev }, index) => {
     const tx = new RingProducer(s.memory, s.req), rx = new RingConsumer(s.memory, s.rep);
     const st = host.stats.p9;
     // post() sends without waiting: the server answers in order, so the replies of posted requests come first and
@@ -304,7 +306,7 @@ async function boot(m) {
     drains.push(drain);
     const pipeline = opt.pipeline !== false;
     const vfs = new P9Vfs({
-      call, prefix, errname: (e) => errmap.get(-e)?.[0], creds: () => ({ uid: host.uid, gid: host.gid, umask: host.umask }),
+      call, prefix, errname: (e) => errmap.get(-e)?.[0], creds: () => ({ uid: host.uid, gid: host.gid, umask: host.umask }), dev: Number.isInteger(dev) ? dev : 0x9f9 + index,
       msize: opt.msize ?? 512 << 10, gen: typeof s.gen === "number" ? new Int32Array(s.memory, s.gen, 1) : null, serverAppend: s.append === true,
       ...(pipeline ? { post, drain, ...(asyncBatches ? { whenDrained } : {}) } : {}),
     });
