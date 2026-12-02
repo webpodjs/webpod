@@ -28,6 +28,11 @@ const MAX_STRING_SIZE = (1 << 29) - 24, MAX_BUFFER_SIZE = 2147483647;
 // SQLite's TRACE_SIZE_LIMIT of better-sqlite3's compile: a logged statement's long bound text and blobs are cut.
 const TRACE_SIZE_LIMIT = 32;
 const FLAT = 0, PLUCK = 1, EXPAND = 2, RAW = 3;
+// Prepared statements of a connection that keep their sqlite3_stmt (the least recently used others give theirs up, and
+// prepare it again when used): a Statement's is finalized when it is garbage collected, which in a synchronous loop that
+// prepares one statement per query (drizzle-orm's) only happens when the loop is over (a FinalizationRegistry's
+// callbacks are tasks), about 2.6 KB of the wasm's memory each meanwhile; native code frees them during the loop.
+const LIVE_STATEMENTS = 2048;
 // The result codes better-sqlite3 names (util/constants.cpp), "SQLITE_" + name.
 const CODES = {"0":"OK","1":"ERROR","2":"INTERNAL","3":"PERM","4":"ABORT","5":"BUSY","6":"LOCKED","7":"NOMEM","8":"READONLY","9":"INTERRUPT","10":"IOERR","11":"CORRUPT","12":"NOTFOUND","13":"FULL","14":"CANTOPEN","15":"PROTOCOL","16":"EMPTY","17":"SCHEMA","18":"TOOBIG","19":"CONSTRAINT","20":"MISMATCH","21":"MISUSE","22":"NOLFS","23":"AUTH","24":"FORMAT","25":"RANGE","26":"NOTADB","27":"NOTICE","28":"WARNING","100":"ROW","101":"DONE","256":"OK_LOAD_PERMANENTLY","257":"ERROR_MISSING_COLLSEQ","261":"BUSY_RECOVERY","262":"LOCKED_SHAREDCACHE","264":"READONLY_RECOVERY","266":"IOERR_READ","267":"CORRUPT_VTAB","270":"CANTOPEN_NOTEMPDIR","275":"CONSTRAINT_CHECK","279":"AUTH_USER","283":"NOTICE_RECOVER_WAL","284":"WARNING_AUTOINDEX","512":"OK_SYMLINK","513":"ERROR_RETRY","516":"ABORT_ROLLBACK","517":"BUSY_SNAPSHOT","518":"LOCKED_VTAB","520":"READONLY_CANTLOCK","522":"IOERR_SHORT_READ","523":"CORRUPT_SEQUENCE","526":"CANTOPEN_ISDIR","531":"CONSTRAINT_COMMITHOOK","539":"NOTICE_RECOVER_ROLLBACK","769":"ERROR_SNAPSHOT","776":"READONLY_ROLLBACK","778":"IOERR_WRITE","779":"CORRUPT_INDEX","782":"CANTOPEN_FULLPATH","787":"CONSTRAINT_FOREIGNKEY","795":"NOTICE_RBU","1032":"READONLY_DBMOVED","1034":"IOERR_FSYNC","1038":"CANTOPEN_CONVPATH","1043":"CONSTRAINT_FUNCTION","1288":"READONLY_CANTINIT","1290":"IOERR_DIR_FSYNC","1294":"CANTOPEN_DIRTYWAL","1299":"CONSTRAINT_NOTNULL","1544":"READONLY_DIRECTORY","1546":"IOERR_TRUNCATE","1550":"CANTOPEN_SYMLINK","1555":"CONSTRAINT_PRIMARYKEY","1802":"IOERR_FSTAT","1811":"CONSTRAINT_TRIGGER","2058":"IOERR_UNLOCK","2067":"CONSTRAINT_UNIQUE","2314":"IOERR_RDLOCK","2323":"CONSTRAINT_VTAB","2570":"IOERR_DELETE","2579":"CONSTRAINT_ROWID","2826":"IOERR_BLOCKED","2835":"CONSTRAINT_PINNED","3082":"IOERR_NOMEM","3091":"CONSTRAINT_DATATYPE","3338":"IOERR_ACCESS","3594":"IOERR_CHECKRESERVEDLOCK","3850":"IOERR_LOCK","4106":"IOERR_CLOSE","4362":"IOERR_DIR_CLOSE","4618":"IOERR_SHMOPEN","4874":"IOERR_SHMSIZE","5130":"IOERR_SHMLOCK","5386":"IOERR_SHMMAP","5642":"IOERR_SEEK","5898":"IOERR_DELETE_NOENT","6154":"IOERR_MMAP","6410":"IOERR_GETTEMPPATH","6666":"IOERR_CONVPATH","6922":"IOERR_VNODE","7178":"IOERR_AUTH","7434":"IOERR_BEGIN_ATOMIC","7690":"IOERR_COMMIT_ATOMIC","7946":"IOERR_ROLLBACK_ATOMIC","8202":"IOERR_DATA","8458":"IOERR_CORRUPTFS","8714":"IOERR_IN_PAGE"};
 const codeName = (code) => (CODES[code] ? "SQLITE_" + CODES[code] : "UNKNOWN_SQLITE_ERROR_" + code);
@@ -126,6 +131,7 @@ export function betterSqlite3Binding(ctx, version) {
   // A string sqlite frees (an error message it is given).
   const mallocStr = (s) => utf8(s)[0];
   const bytesOf = (v) => (v instanceof Uint8Array ? v : new Uint8Array(v.buffer, v.byteOffset, v.byteLength));
+  const copyOf = (v) => Uint8Array.prototype.slice.call(bytesOf(v));
   const blobIn = (v) => { const b = bytesOf(v), p = x.sqlite3_malloc(Math.max(b.length, 1)); if (!p) throw new Error("Out of memory"); H().set(b, p); return [p, b.length]; };
   // A copy with an ArrayBuffer of its own (node::Buffer::Copy's).
   const bufferOf = (p, n) => Buffer.from(H().slice(p, p + n).buffer);
@@ -289,8 +295,10 @@ export function betterSqlite3Binding(ctx, version) {
     }
     return r.bindMap;
   };
-  const bindArgs = (r, args) => {
+  // keep: the values bound, for a statement that bind() bound (prepared again: live), [index, value or a blob's copy].
+  const bindArgs = (r, args, keep) => {
     const s = r.handle, count0 = x.sqlite3_bind_parameter_count(s);
+    const kept = keep ? [] : null;
     let anon = 0, count = 0, boundObject = false;
     const nextAnon = () => { while (x.sqlite3_bind_parameter_name(s, ++anon) !== 0); return anon; };
     const fail = (e) => { x.sqlite3_clear_bindings(s); if (r.values) r.values = []; throw e; };
@@ -300,8 +308,9 @@ export function betterSqlite3Binding(ctx, version) {
       let rc;
       try { rc = bindValue(s, i, v); } catch (e) { fail(e); }
       if (rc !== OK) fail(bindError(rc));
+      if (kept) kept.push([i, ArrayBuffer.isView(v) ? copyOf(v) : v]);
       if (r.values && (typeof v === "string" || ArrayBuffer.isView(v))) {
-        const bytes = typeof v === "string" ? te.encode(v) : bytesOf(v).slice();
+        const bytes = typeof v === "string" ? te.encode(v) : copyOf(v);
         if (bytes.length > TRACE_SIZE_LIMIT) r.values[i] = { value: v, text: typeof v === "string", bytes, length: bytes.length };
       }
     };
@@ -335,12 +344,34 @@ export function betterSqlite3Binding(ctx, version) {
       }
       fail(new RangeError("Too many parameter values were provided"));
     }
+    return kept;
   };
 
   // ---- statements (objects/statement.cpp, util/query-macros.cpp) ----
   const stmts = new WeakMap(), iters = new WeakMap(), dbs = new WeakMap(), backups = new WeakMap();
   const of = (map, o) => { const r = map.get(o); if (!r) throw new TypeError("Illegal invocation"); return r; };
-  const stmtRegistry = new FinalizationRegistry((r) => { if (r.alive) { r.alive = false; r.st.stmts.delete(r); x.sqlite3_finalize(r.handle); } });
+  const stmtRegistry = new FinalizationRegistry((r) => { if (r.alive) { r.alive = false; r.st.stmts.delete(r); release(r); } });
+  const release = (r) => { if (r.handle) { r.st.live.delete(r); x.sqlite3_finalize(r.handle); r.handle = 0; } };
+  // A statement's sqlite3_stmt, prepared again if it gave it up (live), with what bind() bound; the most recent of live.
+  const prepareHandle = (st, source, flags) => {
+    const [p, n] = utf8(source), out = x.sqlite3_malloc(8);
+    try {
+      if (x.sqlite3_prepare_v3(st.handle, p, n + 1, flags, out, out + 4) !== OK) throw dbError(st);
+      return [u32(out), u32(out + 4)];
+    } finally { x.sqlite3_free(out); x.sqlite3_free(p); }
+  };
+  const live = (r) => {
+    const st = r.st;
+    if (!r.handle) {
+      r.handle = prepareHandle(st, r.source, r.flags)[0];
+      r.reprepare = -1;
+      r.bindMap = null;
+      for (const [i, v] of r.kept ?? []) bindValue(r.handle, i, v);
+    } else st.live.delete(r);
+    st.live.set(r, true);
+    if (st.live.size > LIVE_STATEMENTS) for (const o of st.live.keys()) { if (!o.locked && o !== r) { release(o); break; } }
+    return r;
+  };
   let prepareArgs = null, iterateArgs = null, backupArgs = null;
   // STATEMENT_START_LOGIC: the checks, then the parameters bound (unless bind() did).
   const begin = (self, args, returnsData, mutates, addsIterator) => {
@@ -351,6 +382,7 @@ export function betterSqlite3Binding(ctx, version) {
     if (r.locked) throw locked();
     if (mutates && !st.unsafe && st.iterators) throw busy();
     if (addsIterator && st.iterators === 65535) throw new RangeError("Too many active database iterators");
+    live(r);
     if (!r.bound) bindArgs(r, args);
     else if (args.length > 0) throw new TypeError("This statement already has bound parameters");
     return r;
@@ -405,9 +437,10 @@ export function betterSqlite3Binding(ctx, version) {
         if (!restIsEmpty(u32(out + 4))) { x.sqlite3_finalize(handle); throw new RangeError("The supplied SQL string contains more than one statement"); }
       } finally { x.sqlite3_free(out); x.sqlite3_free(p); }
       const returnsData = x.sqlite3_column_count(handle) >= 1 || pi.pragmaMode;
-      const r = { st, handle, alive: true, locked: false, bound: !!pi.explainMode, safeInts: st.safeInts, mode: FLAT, returnsData, bindMap: null, values: null, reprepare: -1, names: null, make: null };
+      const r = { st, handle, source: pi.source, flags, alive: true, locked: false, bound: !!pi.explainMode, kept: null, safeInts: st.safeInts, mode: FLAT, returnsData, bindMap: null, values: null, reprepare: -1, names: null, make: null };
       stmts.set(this, r);
       st.stmts.add(r);
+      live(r);
       stmtRegistry.register(this, r);
       if (!napi) Object.defineProperty(this, "busy", { value: false, writable: true, enumerable: true, configurable: true });
       frozen(this, "reader", returnsData);
@@ -455,7 +488,8 @@ export function betterSqlite3Binding(ctx, version) {
       if (!r.st.open) throw notOpen();
       if (r.st.busy) throw busy();
       if (r.locked) throw locked();
-      bindArgs(r, args);
+      live(r);
+      r.kept = bindArgs(r, args, true);
       r.bound = true;
       return this;
     }
@@ -474,7 +508,7 @@ export function betterSqlite3Binding(ctx, version) {
       if (!r.returnsData) throw new TypeError("The columns() method is only for statements that return data");
       if (!r.st.open) throw notOpen();
       if (r.st.busy) throw busy();
-      const s = r.handle, out = [];
+      const s = live(r).handle, out = [];
       for (let i = 0, n = x.sqlite3_column_count(s); i < n; i++) {
         out.push({ name: str(x.sqlite3_column_name(s, i)), column: str(x.sqlite3_column_origin_name(s, i)), table: str(x.sqlite3_column_table_name(s, i)), database: str(x.sqlite3_column_database_name(s, i)), type: str(x.sqlite3_column_decltype(s, i)) });
       }
@@ -482,7 +516,7 @@ export function betterSqlite3Binding(ctx, version) {
     }
     toString() {
       const r = of(stmts, this);
-      if (r.alive && r.bound) { const p = x.sqlite3_expanded_sql(r.handle); if (p) { const s = str(p); x.sqlite3_free(p); return s; } }
+      if (r.alive && r.bound) { const p = x.sqlite3_expanded_sql(live(r).handle); if (p) { const s = str(p); x.sqlite3_free(p); return s; } }
       return this.source;
     }
   }
@@ -755,9 +789,10 @@ export function betterSqlite3Binding(ctx, version) {
   const closeDb = (st) => {
     if (!st.open) return;
     st.open = false;
-    for (const r of st.stmts) if (r.alive) { r.alive = false; x.sqlite3_finalize(r.handle); }
+    for (const r of st.stmts) if (r.alive) { r.alive = false; release(r); }
     for (const b of st.backups) closeBackup(b);
     st.stmts.clear();
+    st.live.clear();
     st.backups.clear();
     x.sqlite3_close_v2(st.handle);
   };
@@ -811,7 +846,7 @@ export function betterSqlite3Binding(ctx, version) {
         const rc = withStr("main", (m) => x.sqlite3_deserialize(db, m, data, BigInt(b.length), BigInt(b.length), DESERIALIZE_FREEONCLOSE | DESERIALIZE_RESIZEABLE | (readonly ? DESERIALIZE_READONLY : 0)));
         if (rc !== OK) { const e = sqliteError(rc === ERROR ? "unable to deserialize database" : str(x.sqlite3_errstr(rc)), rc); x.sqlite3_close_v2(db); throw e; }
       }
-      const st = { handle: db, fresh: true, open: true, busy: false, safeInts: false, unsafe: false, jsErr: false, jsValue: undefined, logger: isFn(logger) ? logger : null, iterators: 0, stmts: new Set(), backups: new Set() };
+      const st = { handle: db, fresh: true, open: true, busy: false, safeInts: false, unsafe: false, jsErr: false, jsValue: undefined, logger: isFn(logger) ? logger : null, iterators: 0, stmts: new Set(), live: new Map(), backups: new Set() };
       dbs.set(this, st);
       dbRegistry.register(this, st);
       // open and inTransaction: native data properties first (11.x-12.x), getters after the frozen ones (13.x).
