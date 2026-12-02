@@ -336,6 +336,11 @@ function evalModules(ctx, esm) {
 // node_options.h OptionType
 const OPTION_NOOP = 0, OPTION_V8 = 1, OPTION_BOOLEAN = 2, OPTION_INTEGER = 3, OPTION_UINTEGER = 4, OPTION_STRING_LIST = 7;
 const EVAL_OPTIONS = new Set(["--eval", "--print", "-e", "-p"]);
+// The guest node's preload (the images' node wrapper): V8's tiers for an emulated CPU, nothing to the host's V8,
+// and not in what host processes see. A guest node's execArgv has it, which tools pass on in a child's NODE_OPTIONS or
+// command line: a child that runs on the host does not load it (node would throw MODULE_NOT_FOUND on the host).
+const GUEST_PRELOAD = "/usr/libexec/webpod/node-flags.cjs";
+const loads = (name, value) => name !== "--require" || value !== GUEST_PRELOAD;
 
 // A boolean option, and its --no- name as node's getCLIOptionsValues has it (process.noDeprecation reads --no-deprecation).
 const setBoolean = (options, key, value) => { options[key] = value; if (key.startsWith("--")) options["--no-" + key.slice(2)] = !value; };
@@ -371,7 +376,7 @@ export function parseNodeOptions(text, info) {
     if (o.type === OPTION_BOOLEAN) { setBoolean(options, key, !negated); continue; }
     const value = eq > 0 ? w.slice(eq + 1) : words[++i];
     if (!value || (eq < 0 && value.startsWith("-"))) return { options: {}, error: w + " requires an argument" };
-    if (o.type === OPTION_STRING_LIST) (options[key] ??= []).push(value);
+    if (o.type === OPTION_STRING_LIST) { if (loads(key, value)) (options[key] ??= []).push(value); }
     else options[key] = o.type === OPTION_INTEGER || o.type === OPTION_UINTEGER ? Number(value) : value;
   }
   return { options };
@@ -408,7 +413,7 @@ export function parseNodeArgv(argv, info) {
       const value = eq > 0 ? a.slice(eq + 1) : rest[++i];
       execArgv.push(...(eq > 0 ? [a] : [a, value]));
       if (value === undefined) break;
-      if (o.type === OPTION_STRING_LIST) (options[name] ??= []).push(value);
+      if (o.type === OPTION_STRING_LIST) { if (loads(name, value)) (options[name] ??= []).push(value); }
       else options[name] = o.type === OPTION_INTEGER || o.type === OPTION_UINTEGER ? Number(value) : value;
       continue;
     }
