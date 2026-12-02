@@ -46,6 +46,13 @@ every commit.
   sends the node workers that a guest next's turbopack starts from `.next` to the guest
   (`**/.next/**`): on the host they loaded tailwind's native `@tailwindcss/oxide`, which 0.2's host
   processes have no wasm build of (`next build`: "Cannot find native binding").
+- **`react-router dev` in Safari and Firefox**: a host process did not find
+  a path with repeated slashes or `.` components (`//workspace/app`, `/workspace/./app`), as it
+  chose the mount by the path as written, nor one whose `..` leaves a mount (`/workspace/../tmp/x`,
+  which it looked up at `/`). react-router 7's vite plugin imports `file:///` and an
+  absolute path, that is `file:////workspace/...`, whose path is `//workspace/...` in Safari and
+  Firefox (Chromium's URL drops the extra slash), and `react-router dev` failed with
+  ERR_MODULE_NOT_FOUND. Such paths now name what they name on Linux, for `fs` too.
 
 ## v0.2.0 (2026-12-02)
 
