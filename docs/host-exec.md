@@ -454,6 +454,9 @@ privileges: its OPFS and IndexedDB, same-origin requests with its cookies. So:
 
 The task that closes one updates this list when it is merged:
 
+- Tools (wpm): each pod downloads its own, into its `$HOME`; there is no cache across pods yet. A
+  tool's wasm reads stdin only once the host's WASI has it: until then a tool whose manifest
+  `needs` stdin runs in the guest, and the others read nothing from it on the host.
 - Precise coverage (above): the scripts compiled before `startPreciseCoverage` are not reported, and
   `NODE_V8_COVERAGE`'s files have the program's `file:` scripts outside `node_modules` only (node's
   also list `node:` modules and `node_modules`, which c8, jest and vitest leave out). A generator
