@@ -747,7 +747,9 @@ async function boot(m) {
   host.forceFallback = (what) => {
     if (host.effects || host.thread || host.ipc) return;
     host.trace("forced-fallback", what);
-    if (host.env.WEBPOD_NODE_TRACE) sink({ type: "out", fd: 2, data: te.encode("webpod: node runs in the guest: " + what + " is not supported in host mode\n") });
+    // Not for the guest shim's processes: output would be a start (no rerun then, the shim's #fail); the guest's shim
+    // prints the reason itself when it runs the guest's node.
+    if (host.env.WEBPOD_NODE_TRACE && !stdinDemand) sink({ type: "out", fd: 2, data: te.encode("webpod: node runs in the guest: " + what + " is not supported in host mode\n") });
     host.fallback(what + " is not supported in host mode");
     for (const stop = new Int32Array(new SharedArrayBuffer(4)); ; ) waitGC(stop, 0, 0);
   };
