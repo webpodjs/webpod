@@ -296,11 +296,15 @@ Object.assign(impls, {
     const sendHeld = (p) => {
       const s = S.get(p), held = s.held ?? [];
       takeHeld(p);
-      const ports = [];
+      // (a mark once: a port twice in a message is one port in the thread, as the realm's clone keeps it)
+      const ports = [], refd = new Map();
       const refs = (v) => replaceIn(v, (x) => {
         if (!isMark(x)) return undefined;
-        if (!ports.includes(x.__webpodPort)) ports.push(x.__webpodPort);
-        return { ...x, __webpodPort: null, __webpodPortRef: ports.indexOf(x.__webpodPort), later: (x.later ?? []).map((l) => ({ ...l, v: refs(l.v) })) };
+        if (!refd.has(x)) {
+          ports.push(x.__webpodPort);
+          refd.set(x, { ...x, __webpodPort: null, __webpodPortRef: ports.length - 1, later: (x.later ?? []).map((l) => ({ ...l, v: refs(l.v) })) });
+        }
+        return refd.get(x);
       });
       held.forEach(([v, t], i) => s.remote.postMessage({ k: 0, s: i, v: refs(v) }, t.filter((x) => !(x instanceof RealmPort))));
       return { messages: [{ __webpodHeld: held.length, ports }], transfer: ports };
@@ -315,9 +319,12 @@ Object.assign(impls, {
       else for (const v of initial) s.queue.push(incoming(v));
       return p;
     };
-    /** v with the realm ports sendHeld numbered (its marks' and their later messages'). */
-    const withPorts = (v, ports) => replaceIn(v, (x) => (x && typeof x === "object" && typeof x.__webpodPortRef === "number"
-      ? { ...x, __webpodPort: ports[x.__webpodPortRef], __webpodPortRef: undefined, later: (x.later ?? []).map((l) => ({ ...l, v: withPorts(l.v, ports) })) } : undefined));
+    /** v with the realm ports sendHeld numbered (its marks' and their later messages'), each mark once. */
+    const withPorts = (v, ports, done = new Map()) => replaceIn(v, (x) => {
+      if (!x || typeof x !== "object" || typeof x.__webpodPortRef !== "number") return undefined;
+      if (!done.has(x)) done.set(x, { ...x, __webpodPort: ports[x.__webpodPortRef], __webpodPortRef: undefined, later: (x.later ?? []).map((l) => ({ ...l, v: withPorts(l.v, ports, done) })) });
+      return done.get(x);
+    });
     const isMark = (x) => x && typeof x === "object" && RealmPort && x.__webpodPort instanceof RealmPort;
     // Ports in a received message become node ports (one each).
     const incoming = (v) => {
