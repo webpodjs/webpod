@@ -215,7 +215,8 @@ export function route({ file, args, env, cwd }, { fs, execPath, wasm, substitute
 // "gypfile": false only when its manifest came from the registry; a lockfile's entries do not keep the field, so an
 // install from one runs it (better-sqlite3 13, whose builds are in its package). node-gyp then needs Python and make,
 // which the guest has not: npm install and npm ci exited 1. That one command of such a package exits 0 here,
-// as npm's install without a lockfile skips it (WEBPOD_COMPAT=0 in its environment: not).
+// as npm's install without a lockfile skips it (WEBPOD_COMPAT=0 in its environment: not). npm's issue:
+// https://github.com/npm/cli/issues/9837.
 const NPM_GYP = "node-gyp rebuild";
 function npmGypfileFalse(command, env, cwd, fs) {
   if (command !== NPM_GYP || env.npm_lifecycle_event !== "install" || env.npm_lifecycle_script !== NPM_GYP || env.WEBPOD_COMPAT === "0" || !cwd) return false;

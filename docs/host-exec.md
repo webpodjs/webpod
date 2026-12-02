@@ -273,11 +273,12 @@ turns it off. The table is `PACKAGE_COMPAT` in `packages/host-exec/src/compat.js
 
 One is of a child's. npm 10 and 11 run npm's default install script of a node-gyp package, `node-gyp
 rebuild`, for one whose package.json says `"gypfile": false` when they install from a lockfile, whose
-entries do not keep the field (without a lockfile npm skips it): better-sqlite3 13, whose builds are in
-its package, is one. node-gyp needs Python and make, which the guest has not. A host process's
-`sh -c "node-gyp rebuild"` for npm's install event (`npm_lifecycle_event`, `npm_lifecycle_script`) in
-such a package's directory (a `binding.gyp`, no install or preinstall script) exits 0 at once instead
-(`route` in `packages/host-exec/src/spawn-route.js`; `WEBPOD_COMPAT=0` in its environment: not).
+entries do not keep the field (without a lockfile npm skips it;
+https://github.com/npm/cli/issues/9837): better-sqlite3 13, whose builds are in its package, is one.
+node-gyp needs Python and make, which the guest has not. A host process's `sh -c "node-gyp rebuild"`
+for npm's install event (`npm_lifecycle_event`, `npm_lifecycle_script`) in such a package's directory
+(a `binding.gyp`, no install or preinstall script) exits 0 at once instead (`route` in
+`packages/host-exec/src/spawn-route.js`; `WEBPOD_COMPAT=0` in its environment: not).
 
 ## Security
 
@@ -385,7 +386,7 @@ The task that closes one updates this list when it is merged:
   build moves that one to the client, so `build/client/assets/server-build-<hash>.css` is there too,
   an unreferenced copy of the root stylesheet. Natively the same happens with
   `NAPI_RS_FORCE_WASI=true`: it needs rolldown to make its paths absolute against its root or cwd
-  option, or to start in the process's directory.
+  option, or to start in the process's directory (https://github.com/rolldown/rolldown/issues/12054).
 
 ## Diagnostics
 
