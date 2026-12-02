@@ -226,13 +226,6 @@ every commit.
   own name: `fs.existsSync('link/f')` stayed false after `fs.writeFileSync('dir/f')`, a read of `link/f` failed
   with ENOENT. Those entries are dropped at the process's next change now.
 
-- **A host process writing thousands of files no longer ends the guest agent's session**:
-  the workspace's changes go to the guest's replay in batches, and the one of `npm ci` replacing a
-  large `node_modules` (16k paths, 1.6 MB) was above the agent's frame limit: the agent ended its
-  session and killed the guest processes it had started (the shell running the command: killed by
-  a signal), and the pod ran no command again, usually at a pod's second or third `npm ci` of such
-  a project. The SDK sends a batch in parts within a frame now, and no message above one.
-
 - **Host processes: microtasks between timers**: the timers due
   in the same round, and the immediates of a round, ran in one task of the browser's event loop, so
   the microtasks and `process.nextTick`s a callback queued ran after the whole round, not before the
@@ -242,6 +235,36 @@ every commit.
   timers due at once: 40 to 60 ms, 6 ms natively), and a microtask that clears the next timer or
   immediate clears it in time. After an uncaught exception in a timer that an `uncaughtException`
   handler took, the other timers no longer stop: the round goes on at once, as in node.
+
+## v0.2.2 (2026-12-02)
+
+A fix release for one bug of host processes: a host process that writes thousands of files at once
+(`npm ci` replacing a large `node_modules`) could end the guest agent's session, which killed the
+guest processes it ran (the shell running the command: killed by a signal), and the pod then ran no
+command again. Only the SDK changed. The engine is v0.2.1's, file for file, but its manifest's
+build commit, and every image's boot snapshot is bound to this engine; as every release, memory
+snapshots are bound to the engine build, so v0.2.1's do not resume.
+
+### Fixed
+
+- **A host process writing thousands of files no longer ends the guest agent's session**:
+  the workspace's changes go to the guest's replay in batches, and the one of `npm ci` replacing a
+  large `node_modules` (16k paths, 1.6 MB) was above the agent's frame limit: the agent ended its
+  session and killed the guest processes it had started (the shell running the command: killed by
+  a signal), and the pod ran no command again, usually at a pod's second or third `npm ci` of such
+  a project. The SDK sends a batch in parts within a frame now, and no message above one.
+
+### Known issues
+
+- **Host processes: a react-router 7 build with tailwind 4 fails**, as in 0.2.1: tailwind's
+  `@tailwindcss/oxide` scans in napi-rs threads, whose wasm 0.2's host processes do not start
+  ("Invalid wasm source" in a thread): `react-router build` exits 1 with an incomplete
+  `build/client`. 0.3.0 runs it; `WEBPOD_NODE=guest` runs the build in the guest.
+- **A host `npm ci` can fail while a guest process watches the project**: while
+  the guest replays the removal of a large `node_modules` for a watcher there (one started with
+  `WEBPOD_NODE=guest`, @parcel/watcher in the guest), the host process's `rmdir` can get ENOTEMPTY,
+  or the process exits 70 ("its file system session failed"). Stopping the watcher for the install
+  avoids it. Not new: 0.2.1 ended the agent's session at the first such batch instead.
 
 ## v0.2.1 (2026-12-02)
 
