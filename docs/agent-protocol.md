@@ -215,8 +215,10 @@ hold the same port in the guest, so both sides see one port space, and forward t
   binds as root). An address that is not an IP literal is EINVAL.
 - **Forwarding.** Each connection the agent accepts on it is connected to the default gateway
   (`/proc/net/route`; `WEBPOD_GATEWAY` in tests) on the same port, and bytes are copied both ways (a
-  thread per direction; EOF is passed on as a half-close, an error resets both). The net Worker hands a
-  guest connection to the gateway on a port a host process listens on to that process
+  thread per direction; EOF is passed on as a half-close, an error resets both). Without a default route
+  yet (the guest's DHCP lease, which boot does not wait for and a resumed snapshot gets within a second or
+  so) it waits for one up to 10 s, then resets the connection; agents before reset it at once. The net
+  Worker hands a guest connection to the gateway on a port a host process listens on to that process
   (packages/net-worker/README.md "Host sockets"). So `curl localhost:5173` in the guest reaches vite on the
   host. The page's connections (pod.fetch, previews, pod.net.connect) do not pass through the guest: the
   net Worker hands them to the host process directly.
@@ -233,7 +235,8 @@ hold the same port in the guest, so both sides see one port space, and forward t
   process listens there (the net Worker joins those itself), so it is the guest's. The agent connects to
   `127.0.0.1:port` in the guest (a server bound to the guest's loopback is reached as from the guest), then
   offers that connection on a one-time listener (`0.0.0.0`, a port the kernel picks) and answers
-  **HostConnected** `{ req, errno, port }` with that port, or the connect's errno (ECONNREFUSED 111). The
+  **HostConnected** `{ req, errno, port }` with that port, or the connect's errno (ECONNREFUSED 111); before
+  the guest's lease it waits for its default route up to 10 s first (ENETUNREACH 101 without one). The
   net Worker dials it from the gateway; the first connection whose source is the default gateway is joined to
   the guest's (another pod of the page LAN may reach the address too), then the listener closes. Nobody
   within 10 s: the offer and the connection end. A Resume or the host's going ends them as the listeners.

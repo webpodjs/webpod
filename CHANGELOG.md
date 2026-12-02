@@ -277,6 +277,23 @@ every commit.
 
 ### Fixed
 
+- **Host processes: a server's connections have the addresses node gives them**: every connection
+  a host process's server got came from `127.0.0.1` port 0, at the address it listened on (`0.0.0.0`, `::`), and a
+  host client's to the pod's localhost from `10.0.2.15`. As node has a loopback connection now: its local end the
+  address it came to (an unspecified one's loopback, `::ffff:127.0.0.1` on `::`), its peer that family's loopback on
+  a port of the ephemeral range (`req.socket.remoteAddress`, express's `req.ip`), a client's local end `127.0.0.1`
+  (else the guest's address). A pod e2e (`host-listen.spec.ts`) checks what servers listen on (`127.0.0.1`,
+  `0.0.0.0`, `::`, `::1`, `localhost`, none, port 0), `EADDRINUSE` against another host process, the same one and
+  the guest's programs, a port free again after its server or process ended, half-open connections, and that the
+  guest, host processes, `pod.fetch`, `pod.net.connect` and previews reach them, host processes a guest server
+  (`docs/host-exec.md`, "Servers"; what node does otherwise, in "Known gaps").
+
+- **Host processes: the guest reaches their servers before it has its lease**: a guest connection to a
+  host process's server in the guest's first seconds was reset (`wget` killed by SIGPIPE, curl's "Connection reset
+  by peer"), and so was a host process's connection to a guest server (ECONNRESET): the agent forwards them by the
+  guest's default route, which boot does not wait for (its DHCP lease; a resumed snapshot gets one within a second
+  or so). The agent waits for it now, up to 10 s. With this release's engine.
+
 - **Host processes: a pipe's last bytes before its end are no longer lost**: a host process
   reading its stdin, or a pipe at fd 3 and up from its parent, could get EOF with the writer's last bytes
   still unread, when they came in just as it looked (after its look at the data, before its look at the
