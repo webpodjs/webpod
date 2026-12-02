@@ -166,6 +166,14 @@ export const cases = [
     stdout: "init {\"transformed\":2}\nupdate a!\n",
   },
   {
+    // A port a thread got and did not listen on goes on (back to its parent): what it had received goes with it, and
+    // what is sent to it meanwhile follows (a relay in the thread).
+    name: "thread-port-onward",
+    files: { "main.js": "const { Worker, MessageChannel } = require('worker_threads');\nconst { port1, port2 } = new MessageChannel();\nconst w = new Worker(__dirname + '/w.js');\nw.postMessage({ port: port2 }, [port2]);\nport1.postMessage('m1'); port1.postMessage({ m: 'm2', sab: new SharedArrayBuffer(4) });\nconst got = [];\nw.on('message', ({ back }) => {\n  // The port the thread got, with what it had received and not taken, comes back; sent to it now too.\n  port1.postMessage('m3');\n  back.on('message', (m) => { got.push(typeof m === 'string' ? m : m.m); if (got.length === 3) { console.log(got.join(' ')); back.close(); w.terminate(); } });\n});\n", "w.js": "const { parentPort } = require('worker_threads');\nparentPort.once('message', ({ port }) => {\n  // Not listening on it: what comes stays queued; then it goes on, back to the parent.\n  setTimeout(() => parentPort.postMessage({ back: port }, [port]), 50);\n});\n" },
+    args: ["main.js"],
+    stdout: "m1 m2 m3\n",
+  },
+  {
     name: "thread-order",
     notIn: ["firefox"],
     why: "Firefox does not deliver a SharedArrayBuffer over a MessagePort between Workers (messageerror)",

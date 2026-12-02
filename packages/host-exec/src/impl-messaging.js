@@ -314,10 +314,12 @@ Object.assign(impls, {
       if (st.closed) throw dataCloneError("A MessagePort was closed or transferred already");
       if (st.broadcast) throw dataCloneError("A BroadcastChannel cannot be transferred");
       if (st.remote) pump(t);
-      if (st.remote && !st.queue.length && !st.web.size && st.closeAt < 0) {
-        // As it is: its realm port takes its undelivered realm messages along, its mailboxes the rest.
+      if (st.remote && !st.web.size && st.closeAt < 0 && st.queue.every((m) => !m.ports.length)) {
+        // As it is: its realm port takes its undelivered realm messages along, its mailboxes the rest, and what it
+        // received and nobody took goes in the mark (without ports in it: no relay here, which would need this thread
+        // to live on).
         flushFor(st.remote);
-        const mark = { __webpodPort: st.remote, id: st.id, inbox: st.inbox.sab, outbox: st.outbox.sab, sseq: st.sseq, rseq: st.rseq };
+        const mark = { __webpodPort: st.remote, id: st.id, inbox: st.inbox.sab, outbox: st.outbox.sab, sseq: st.sseq, rseq: st.rseq, queued: st.queue.map((m) => m.data) };
         st.remote.onmessage = null;
         neuter(t);
         return mark;
