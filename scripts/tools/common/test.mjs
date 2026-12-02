@@ -4,7 +4,8 @@
 //   node scripts/tools/common/test.mjs <tool> <out> --project <dir>  <dir> made for host mode's harness:
 //     node packages/host-exec/test/run.mjs --project <dir> <dir>/cmds.json  (PROJECT_SKIP='^/(native|work-)')
 // <out> is scripts/tools/build.sh's, with --native (<out>/pkg/<tool>, <out>/native/<tool>). Cases that read stdin are
-// left out of the project while host mode's WASI has none (TOOLS_STDIN=1 keeps them). TOOLS_ONLY=<case>,<case>: those.
+// left out of the project while host mode's WASI has none (TOOLS_STDIN=1 keeps them), and so are those whose commands
+// start the guest's programs (guest: true: sh, cat), which host mode's harness has not got. TOOLS_ONLY=<case>,<case>: those.
 import { spawnSync } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -32,7 +33,7 @@ if (untar.status !== 0) { console.error("test " + tool + ": " + tgz + ": " + unt
 cpSync(join(out, "native", tool), join(dir, "native"), { recursive: true, verbatimSymlinks: true });
 
 if (project) {
-  const cmds = spec.cases.filter((c) => !c.stdin || process.env.TOOLS_STDIN).map((c) => ({ name: c.name, args: ["case.mjs", "wasm", c.name], nativeArgs: ["case.mjs", "native", c.name], ...(c.compare ? { compare: c.compare } : {}) }));
+  const cmds = spec.cases.filter((c) => (!c.stdin || process.env.TOOLS_STDIN) && !c.guest).map((c) => ({ name: c.name, args: ["case.mjs", "wasm", c.name], nativeArgs: ["case.mjs", "native", c.name], ...(c.compare ? { compare: c.compare } : {}) }));
   writeFileSync(join(dir, "cmds.json"), JSON.stringify(cmds, null, 1));
   console.log(dir + ": " + cmds.length + " cases; node packages/host-exec/test/run.mjs --project " + dir + " " + join(dir, "cmds.json"));
   process.exit(0);

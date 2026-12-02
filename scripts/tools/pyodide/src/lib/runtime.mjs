@@ -71,9 +71,10 @@ export function parseArgs(argv) {
 const VERSION = () => JSON.parse(fs.readFileSync(path.join(PYODIDE, "pyodide-lock.json"), "utf8")).info.python;
 
 // The directories Python sees as they are: the workspace, home, /tmp, this package and the working directory, and the
-// system's (/etc: CA bundles; /usr/share: zoneinfo; /opt, /srv, /mnt, /var, /usr/local) that there are, not
+// system's (/etc: CA bundles; /usr/share: zoneinfo; /usr/bin and /bin: shutil.which's programs; /opt, /srv, /mnt, /var,
+// /usr/local) that there are, not
 // the ones Pyodide's own file system has (/lib: its standard library, /usr/lib: its shared libraries, /dev, /proc).
-const SYSTEM = ["/etc", "/opt", "/srv", "/mnt", "/var", "/media", "/usr/share", "/usr/local"];
+const SYSTEM = ["/etc", "/opt", "/srv", "/mnt", "/var", "/media", "/usr/share", "/usr/local", "/bin", "/sbin", "/usr/bin", "/usr/sbin"];
 const mounts = (cwd, env) => {
   const out = new Set();
   for (const d of SYSTEM) { try { if (fs.statSync(d).isDirectory()) out.add(d); } catch {} }
@@ -173,6 +174,8 @@ export async function run(argv, { command = "python3", exe = null, venv = null, 
   // http server: each request, its body whole, to the app's handler, which answers with respond().
   // blocking sockets (lib/webpod_py/sockets.py, tls.py) on node:net and node:tls
   py.registerJsModule("webpod_sock", (await import("./sockets.mjs")).sockets);
+  // subprocess (lib/webpod_py/procs.py) on node's child_process
+  py.registerJsModule("webpod_procs", (await import("./procs.mjs")).procsApi);
   const wakers = new Set();
   const [net, dns, http] = await Promise.all([import("node:net"), import("node:dns"), import("node:http")]);
   py.registerJsModule("webpod_node", {

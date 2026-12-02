@@ -155,9 +155,10 @@ def install():
     for name, value in (("SO_REUSEADDR", 2), ("SO_REUSEPORT", 15), ("AF_UNIX", 1)):
         if not hasattr(socket, name):
             setattr(socket, name, value)
-    from . import sockets, tls
+    from . import procs, sockets, tls
     sockets.install()
     tls.install()
+    procs.install()
     # (urllib3 on emscripten sends its requests by fetch: here its sockets are sockets.py's, as on CPython)
     _AFTER["urllib3.contrib.emscripten"] = lambda m: setattr(m, "inject_into_urllib3", lambda: None)
     _AFTER["anyio.to_thread"] = _anyio_to_thread
