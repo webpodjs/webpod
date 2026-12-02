@@ -39,7 +39,14 @@
     "cert.pem": "-----BEGIN CERTIFICATE-----\nMIIDVTCCAj2gAwIBAgIUBjhp+V1UETjPcaF3n4uo/VRaZ7QwDQYJKoZIhvcNAQEL\nBQAwKzESMBAGA1UEAwwJbG9jYWxob3N0MRUwEwYDVQQKDAx3ZWJwb2QgdGVzdHMw\nIBcNMjYxMjAyMjI1NTA1WhgPMjEyNjExMDgyMjU1MDVaMCsxEjAQBgNVBAMMCWxv\nY2FsaG9zdDEVMBMGA1UECgwMd2VicG9kIHRlc3RzMIIBIjANBgkqhkiG9w0BAQEF\nAAOCAQ8AMIIBCgKCAQEAv4KaXaYd65pXImLMU8RM+NQPXhJGMfDBlV5hKU26sNYS\nrFJ1nLqtXRm5g8XD808kLJqI51Qvp4nHlCLmUYzdqbMm1DgbubGxf2W4U0skr7bZ\nP2O/enQP+JEnIxIHLeRXWHH6YCD3iFgV4qbwEwtnkw1PgfWGAvWUevTQ95w74CdA\npevRsbV7bahCqKYj6GVriFeZYii+SBUqicF0HDjUTaFA/NjjsFX7JaWopeJiuYfA\nwY9oTouWYG5AF8Oep/TczPSM1zhl9vR7xfO76Nzii+6uXRTLpZhHPcOVcCE/BH2q\n9I7Xbw4Iy/dCk+uMzgmOPu9u0MU7KqEUOaZ6sKRIIwIDAQABo28wbTAdBgNVHQ4E\nFgQU17aEEFU2c5EyOd0acyzTK/JRjZUwHwYDVR0jBBgwFoAU17aEEFU2c5EyOd0a\ncyzTK/JRjZUwDwYDVR0TAQH/BAUwAwEB/zAaBgNVHREEEzARgglsb2NhbGhvc3SH\nBH8AAAEwDQYJKoZIhvcNAQELBQADggEBAA6FigO+F97g+6TA30F/NhnAxJwO9GlC\nEbrBPBzBjbseSSBXYUhmCNR7+lt+RTYROA68032IuC1/ivS1Q34gLRLGOGJeJdih\nS0YA9BRRc7QBS/Bo5RjJTc5Cg0paU0PTAKkzko0+a8aTTyW6qjMy2cPq3o+JXYKb\ntU4J3j2fy7G9dB0wZgfI2Ix+cSnNd9VxOg7/hiuEuZuh238Ol32ML+MXG9ycZrJH\nzw5juf2oBwIJGYSZ7SpfkQ5aj+T+sHBodGVHCY4mcjkn7LsQYp5Hb+H/Say+Blgu\nMBcQFL0n0QeX60zr/JV5sU19GV5Sj1HBhaFA2Ule6YqJb4oeiiH8cRM=\n-----END CERTIFICATE-----\n",
     "key.pem": "-----BEGIN PRIVATE KEY-----\nMIIEvwIBADANBgkqhkiG9w0BAQEFAASCBKkwggSlAgEAAoIBAQC/gppdph3rmlci\nYsxTxEz41A9eEkYx8MGVXmEpTbqw1hKsUnWcuq1dGbmDxcPzTyQsmojnVC+niceU\nIuZRjN2psybUOBu5sbF/ZbhTSySvttk/Y796dA/4kScjEgct5FdYcfpgIPeIWBXi\npvATC2eTDU+B9YYC9ZR69ND3nDvgJ0Cl69GxtXttqEKopiPoZWuIV5liKL5IFSqJ\nwXQcONRNoUD82OOwVfslpail4mK5h8DBj2hOi5ZgbkAXw56n9NzM9IzXOGX29HvF\n87vo3OKL7q5dFMulmEc9w5VwIT8Efar0jtdvDgjL90KT64zOCY4+727QxTsqoRQ5\npnqwpEgjAgMBAAECggEAJtxHG5qyNpU2ei1HHfZW0iUhyyp1IPwkI/2nRJzXtbty\nxZHj+L4uoJYwPUt7lBsqkXx4LEy6cMo1+9rLFqA5eI54YhbSlW83v8yxxwEX/Cnj\n0oeYmq4DcaJuqSCm4UqU6McUEb6OzBVnt3q9e3fUeBP63rmmDGKt0vdrkdsbkUO7\n0KCSKtSSrhu4sdY4QdILi5G/wSEWdg6juduSUpLssSJXZBjVjE3GNbEgAgY60hKi\nW3LhUW+qimPQEw6emhxmkRvTx1x73jgRgbRirnRwO6jI85P6g/azIb1XUlXsSunX\nEqRV+fXFuMWspN5tdhDY1yngiIQ9NS4DRkh7b/7qtQKBgQDpP0BTwKRWZr3+UPxx\n2L/21cdqykSOeNpX6/u/xlbW8yVKS63tKupYgK7Ni9G3xaPTq/JroUwDL4ee9Tqb\najO7vSUVFaDF0bv0zoa/P4b6zGxcJlNceOHAjJQrGUfgZfCpwdof8JdD1FTyhVyY\nrKNJgjUQviEK7fyxDBHt3LIyXQKBgQDSMRRLZG3pXesvZaFvdE9VJ1lcTjRLi97+\nTg0Uv21nn6Fxh4P2wldnK9g5jO1RTtHowGM7I0qbF5ll4BlFcrstaR/Ks7yU6ydN\nsQ7xHUcbmMvf10aHa+hVnVuh0yc0qCd1rBwRvkiTKAWKOvyY0Rw25WPaVeMTJriw\nDtoT8jW8fwKBgQDQQIscvDl+c0lbkc9zjoUGzCS6slG3qyu3qJkjxuCuFnXK+fsW\ncGTAFFT+bMIYhLwbN8DAXElT5tH+GRH0xUPfcad0RdVAClz43JTumLfZoT92nzl6\nrOtTUbDRMkc8kYfo6Y3pSpSkGSanSm88WZeJAFqE0l0KNyaQpSg06gGoeQKBgQCd\nNVohfW77oWQ7If9Zdhuz6+dZM6DHdEkH2WbNQtPYMju0xw+7auWmY9OoT7BcJOC4\n/dP6Mk4lq8Puv2sHV2WJ9Ftz53S/yRWvdSNg0W4SxPiPZdr5hIrUJgqYAW8MYkyJ\nJX4lAzYS4lcqaS3uOlCo+m7xqVVaSJbQD3uqeXkZjwKBgQCBp/SDMTsEfa2/DUbZ\n7ECuV/qgYGGNQgQJ+HQUNJ2Nju6bQjWSR0qcGT9lAI4p1x3fcwV5k5aL+HQDukty\n8j8N6VFaQvGcdT/6ykmZASd/jlswmuAAhOj9dNt1BohQvkISWcQebrAwPR5jXBmf\nazLk/m2n/ZMDdaq6PGh0lv1IVw==\n-----END PRIVATE KEY-----\n",
     "subproc.py": "import os\nimport shutil\nimport subprocess\nimport sys\n\nr = subprocess.run([\"echo\", \"hello\", \"world\"], capture_output=True, text=True)\nprint(repr(r.stdout), r.returncode)\nprint(subprocess.check_output(\"echo $((6*7)); echo err >&2\", shell=True, stderr=subprocess.STDOUT))\nprint(subprocess.run([\"sh\", \"-c\", \"exit 3\"]).returncode)\ntry:\n    subprocess.check_call([\"false\"])\nexcept subprocess.CalledProcessError as e:\n    print(\"CalledProcessError\", e.returncode, e.cmd)\np = subprocess.Popen([\"cat\"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)\nout, _ = p.communicate(b\"via cat\\n\")\nprint(out, p.returncode)\np = subprocess.Popen([\"sh\", \"-c\", \"for i in 1 2 3; do echo line $i; sleep 0.05; done\"], stdout=subprocess.PIPE, text=True)\nprint([l.strip() for l in p.stdout], p.wait())\ntry:\n    subprocess.run([\"no-such-command-xyz\"])\nexcept FileNotFoundError as e:\n    print(\"FileNotFoundError\", e.filename)\ntry:\n    subprocess.run([\"sleep\", \"5\"], timeout=0.3)\nexcept subprocess.TimeoutExpired as e:\n    print(\"TimeoutExpired\", e.timeout)\nsys.stdout.flush()\nprint(os.system(\"echo from system; exit 2\") >> 8)\nprint(shutil.which(\"sh\") is not None)\nwith open(\"out.txt\", \"w\") as f:\n    subprocess.run([\"echo\", \"into a file\"], stdout=f)\nprint(open(\"out.txt\").read().strip())\nprint(subprocess.getoutput(\"echo out; echo more\"))\nprint(subprocess.run(\"pwd\", shell=True, capture_output=True, text=True, cwd=\"sub\").stdout.strip().endswith(\"/sub\"))\nprint(subprocess.run([\"sh\", \"-c\", \"echo $GREETING\"], capture_output=True, text=True, env={**os.environ, \"GREETING\": \"hi there\"}).stdout.strip())\n",
-    "subpy.py": "import subprocess\nimport sys\n\nr = subprocess.run([sys.executable, \"-c\", \"import sys; print(sys.version_info[:2]); sys.exit(4)\"], capture_output=True, text=True)\nprint(r.stdout.strip(), r.returncode)\np = subprocess.Popen([sys.executable, \"-u\", \"-c\", \"import time\\nfor i in range(3):\\n    print('tick', i, flush=True)\\n    time.sleep(0.05)\"], stdout=subprocess.PIPE, text=True)\nprint([l.strip() for l in p.stdout], p.wait())\nout = subprocess.check_output([sys.executable, \"-c\", \"import sys; print(sys.stdin.read().upper(), end='')\"], input=b\"piped in\")\nprint(out)\ntry:\n    subprocess.run([sys.executable, \"-c\", \"import time; time.sleep(5)\"], timeout=3)\nexcept subprocess.TimeoutExpired as e:\n    print(\"TimeoutExpired\", e.timeout)\nprint(subprocess.run([\"node\", \"-e\", \"console.log(6 * 7)\"], capture_output=True, text=True).stdout.strip())\ne = subprocess.run([sys.executable, \"-c\", \"import sys; sys.stderr.write('oops\\\\n')\"], stderr=subprocess.PIPE)\nprint(e.stderr, e.returncode)\n"
+    "subpy.py": "import subprocess\nimport sys\n\nr = subprocess.run([sys.executable, \"-c\", \"import sys; print(sys.version_info[:2]); sys.exit(4)\"], capture_output=True, text=True)\nprint(r.stdout.strip(), r.returncode)\np = subprocess.Popen([sys.executable, \"-u\", \"-c\", \"import time\\nfor i in range(3):\\n    print('tick', i, flush=True)\\n    time.sleep(0.05)\"], stdout=subprocess.PIPE, text=True)\nprint([l.strip() for l in p.stdout], p.wait())\nout = subprocess.check_output([sys.executable, \"-c\", \"import sys; print(sys.stdin.read().upper(), end='')\"], input=b\"piped in\")\nprint(out)\ntry:\n    subprocess.run([sys.executable, \"-c\", \"import time; time.sleep(5)\"], timeout=3)\nexcept subprocess.TimeoutExpired as e:\n    print(\"TimeoutExpired\", e.timeout)\nprint(subprocess.run([\"node\", \"-e\", \"console.log(6 * 7)\"], capture_output=True, text=True).stdout.strip())\ne = subprocess.run([sys.executable, \"-c\", \"import sys; sys.stderr.write('oops\\\\n')\"], stderr=subprocess.PIPE)\nprint(e.stderr, e.returncode)\n",
+    "proj_st/pyproject.toml": "[build-system]\nrequires = [\"setuptools>=61\"]\nbuild-backend = \"setuptools.build_meta\"\n\n[project]\nname = \"stpkg\"\nversion = \"0.1\"\ndependencies = [\"six==1.17.0\"]\n\n[project.scripts]\nstpkg-hello = \"stpkg:main\"\n",
+    "proj_st/src/stpkg/__init__.py": "VALUE = 1\n\n\ndef main():\n    import six\n    print(\"hello from stpkg\", VALUE, six.__version__)\n",
+    "proj_hatch/pyproject.toml": "[build-system]\nrequires = [\"hatchling\"]\nbuild-backend = \"hatchling.build\"\n\n[project]\nname = \"hpkg\"\nversion = \"2.0\"\n",
+    "proj_hatch/src/hpkg/__init__.py": "def answer():\n    return 42\n",
+    "proj_flit/pyproject.toml": "[build-system]\nrequires = [\"flit_core>=3.4\"]\nbuild-backend = \"flit_core.buildapi\"\n\n[project]\nname = \"fpkg\"\nversion = \"0.3\"\ndescription = \"a flit project\"\n",
+    "proj_flit/fpkg.py": "\"\"\"A flit project.\"\"\"\nNAME = \"fpkg\"\n",
+    "bump.py": "p = \"proj_st/src/stpkg/__init__.py\"\ntext = open(p).read()\nopen(p, \"w\").write(text.replace(\"VALUE = 1\", \"VALUE = 2\"))\n"
   },
   "cases": [
     {
@@ -1454,6 +1461,125 @@
       "cmd": [
         "python3",
         "subpy.py"
+      ]
+    },
+    {
+      "name": "pip-project",
+      "before": [
+        [
+          "python3",
+          "-m",
+          "venv",
+          ".venv"
+        ],
+        [
+          ".venv/bin/pip",
+          "install",
+          "-q",
+          "./proj_st"
+        ],
+        [
+          ".venv/bin/stpkg-hello"
+        ]
+      ],
+      "cmd": [
+        ".venv/bin/pip",
+        "freeze"
+      ]
+    },
+    {
+      "name": "pip-project-backends",
+      "before": [
+        [
+          "python3",
+          "-m",
+          "venv",
+          ".venv"
+        ],
+        [
+          ".venv/bin/pip",
+          "install",
+          "-q",
+          "./proj_hatch",
+          "./proj_flit"
+        ]
+      ],
+      "cmd": [
+        ".venv/bin/python",
+        "-c",
+        "import hpkg, fpkg, importlib.metadata as m; print(hpkg.answer(), fpkg.NAME, m.version(\"hpkg\"), m.version(\"fpkg\"))"
+      ]
+    },
+    {
+      "name": "pip-editable",
+      "before": [
+        [
+          "python3",
+          "-m",
+          "venv",
+          ".venv"
+        ],
+        [
+          ".venv/bin/pip",
+          "install",
+          "-q",
+          "-e",
+          "./proj_st"
+        ],
+        [
+          ".venv/bin/stpkg-hello"
+        ],
+        [
+          "python3",
+          "bump.py"
+        ]
+      ],
+      "cmd": [
+        ".venv/bin/stpkg-hello"
+      ]
+    },
+    {
+      "name": "pip-editable-freeze",
+      "before": [
+        [
+          "python3",
+          "-m",
+          "venv",
+          ".venv"
+        ],
+        [
+          ".venv/bin/pip",
+          "install",
+          "-q",
+          "-e",
+          "./proj_st"
+        ]
+      ],
+      "cmd": [
+        ".venv/bin/pip",
+        "freeze"
+      ]
+    },
+    {
+      "name": "pip-sdist",
+      "before": [
+        [
+          "python3",
+          "-m",
+          "venv",
+          ".venv"
+        ],
+        [
+          ".venv/bin/pip",
+          "install",
+          "-q",
+          "docopt==0.6.2"
+        ]
+      ],
+      "cmd": [
+        ".venv/bin/python",
+        "-c",
+        "import docopt; print(docopt.__version__, docopt.docopt(\"usage: x <n>\", [\"7\"]))"
       ]
     }
   ],

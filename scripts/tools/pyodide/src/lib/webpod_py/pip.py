@@ -216,6 +216,7 @@ class Reqs:
         self.find_links = []
         self.pre = False
         self.top = set()  # canonical names asked for
+        self.builds = []  # (a project directory, an sdist's path or URL, editable): built by build.py
 
 
 def _req_name(r):
@@ -234,10 +235,17 @@ def add_requirement(reqs, text, base_dir, hashes=()):
         name = canonical(os.path.basename(text).split("-")[0])
         reqs.items.append("emfs:" + os.path.abspath(path))
         reqs.top.add(name)
+    elif " @ file://" in text or text.startswith("file://"):
+        add_requirement(reqs, text.split("file://", 1)[1], base_dir, hashes)
     elif "://" in text and " @ " not in text and not text.split("#")[0].endswith(".whl"):
-        raise PipError("Cannot install %s: webpod's pip installs wheels only (not source archives or VCS URLs)" % text)
-    elif text in (".", "..") or text.startswith(("./", "../", "/")) or os.path.isdir(path) or text.endswith((".tar.gz", ".zip", ".tar.bz2")):
-        raise PipError("Cannot install %s: building a project or a source distribution is not supported by webpod's pip yet (wheels only)" % text)
+        if text.startswith(("git+", "hg+", "svn+", "bzr+")):
+            raise PipError("Cannot install %s: webpod's pip does not install from version control yet (clone it, then pip install the directory)" % text)
+        reqs.builds.append((text, False))
+    elif "/" in text.split(";")[0] or text.startswith(".") or (text.endswith((".tar.gz", ".zip", ".tar.bz2")) and os.path.exists(path)):
+        # (as pip: a path has a separator or starts with a dot; a bare name is a project's, even if a directory has it)
+        if not os.path.exists(path):
+            raise PipError("ERROR: Invalid requirement: %r: It looks like a path. File %r does not exist." % (text, text))
+        reqs.builds.append((os.path.abspath(path), False))
     else:
         reqs.items.append(text)
         n = _req_name(text)
@@ -287,8 +295,9 @@ def read_requirements(reqs, file, constraint=False, seen=None):
         if parts[0] == "--pre":
             reqs.pre = True
             continue
-        if parts[0] in ("-e", "--editable"):
-            raise PipError("Cannot install %s: editable installs are not supported by webpod's pip yet" % " ".join(parts[1:]))
+        if parts[0] in ("-e", "--editable") and len(parts) > 1:
+            reqs.builds.append((os.path.abspath(os.path.join(base, parts[1])), True))
+            continue
         if parts[0].startswith("-"):
             continue  # (--no-binary, --only-binary, --prefer-binary, --trusted-host ...)
         hashes = [h.split(":", 1)[1] for h in re.findall(r"--hash[=\s]+(\S+)", line) if h.startswith("sha256:")]
@@ -306,25 +315,40 @@ def cache_dir():
     return os.path.join(base, "webpod-python", "wheels")
 
 
-def _patch_micropip(o, scheme, reqs):
-    """micropip's Transaction as pip resolves: the installed distributions of the scheme's paths (not Pyodide's own
-    site-packages in memory), Pyodide's lock packages as wheels from its CDN (installed as files, not loaded into this
-    process), find-links' wheels, downloads cached by sha256."""
+class _Ctx:
+    """What a transaction (resolve()'s) resolves for: pip's options, the scheme's installed distributions, the
+    requirements' hashes and find-links; its Pyodide shared libraries as it finds them."""
+
+    def __init__(self, o, scheme, reqs):
+        self.o, self.scheme, self.reqs = o, scheme, reqs
+        self.have = installed(scheme.paths)
+        self.upgrade = set(reqs.top) if o.upgrade else set()
+        self.dynlibs = {}
+
+
+_NO_CACHE = [False]
+_PATCHED = []
+
+
+def _patch_micropip():
+    """micropip's Transaction as pip resolves (each transaction's _Ctx is its _wp): the installed distributions of the
+    scheme's paths (not Pyodide's own site-packages in memory), Pyodide's lock packages as wheels from its CDN
+    (installed as files, not loaded into this process), find-links' wheels, an sdist built (build.py) when the index
+    has no wheel for the requirement, downloads cached by sha256."""
     from micropip import transaction as T
     from micropip import wheelinfo as W
     from micropip._compat import compatibility_layer as compat
-
-    have = installed(scheme.paths)
-    upgrade = set(reqs.top) if o.upgrade else set()
-    force = o.force_reinstall
+    if _PATCHED:
+        return T, compat
+    _PATCHED.append(1)
     lock = compat.lockfile_packages
     cdn = CDN % webpod_js.pyodide_version
-    o._dynlibs = {}
 
     def check_version_satisfied(self, req, *, allow_reinstall=False):
+        x = self._wp
         name = canonical(req.name)
         ver = None
-        d = have.get(name)
+        d = x.have.get(name)
         if d is not None:
             ver = d.version
         if name in self.locked:
@@ -333,31 +357,32 @@ def _patch_micropip(o, scheme, reqs):
             return False, ""
         if name in self.locked:
             return req.specifier.contains(ver, prereleases=True), ver
-        if force or name in upgrade:
+        if x.o.force_reinstall or name in x.upgrade:
             return False, ""
         if req.specifier.contains(ver, prereleases=True):
             return True, ver
         return False, ""
 
     async def from_lock(self, req):
+        x = self._wp
         p = lock.get(req.name) or lock.get(canonical(req.name))
         if not p or not req.specifier.contains(p["version"], prereleases=True) or p.get("package_type") != "package":
             return False
         # (a requirement with hashes takes its files from the index, whose hashes they are, unless the lock's matches)
-        allowed = reqs.hashes.get(canonical(req.name))
-        if (allowed or o.require_hashes) and p["sha256"] not in (allowed or ()):
+        allowed = x.reqs.hashes.get(canonical(req.name))
+        if (allowed or x.o.require_hashes) and p["sha256"] not in (allowed or ()):
             return False
         wheel = W.WheelInfo.from_url(cdn + p["file_name"])
         wheel.sha256 = p["sha256"]
-        libs = [x for x in p.get("depends", []) if lock.get(x, {}).get("package_type") == "shared_library"]
+        libs = [d for d in p.get("depends", []) if lock.get(d, {}).get("package_type") == "shared_library"]
         if libs:
-            o._dynlibs[canonical(wheel.name)] = libs
+            x.dynlibs[canonical(wheel.name)] = libs
         await self.add_wheel(wheel, req.extras, specifier=str(req.specifier))
         return True
 
     async def from_find_links(self, req):
         best = None
-        for d in reqs.find_links:
+        for d in self._wp.reqs.find_links:
             try:
                 names = os.listdir(d)
             except OSError:
@@ -380,11 +405,21 @@ def _patch_micropip(o, scheme, reqs):
     orig_index = T.Transaction._add_requirement_from_package_index
 
     async def from_index(self, req):
-        if reqs.find_links and await from_find_links(self, req):
+        x = self._wp
+        if x.reqs.find_links and await from_find_links(self, req):
             return
-        if o.no_index:
+        if x.o.no_index:
             raise ValueError("no index")
-        await orig_index(self, req)
+        try:
+            await orig_index(self, req)
+        except ValueError as e:
+            if "Can't find a pure Python 3 wheel" not in str(e):
+                raise
+            # Only an sdist (or other platforms' wheels): the newest sdist that satisfies it, built.
+            path = await _build_sdist(x, req, self.index_urls)
+            if path is None:
+                raise
+            await self.add_wheel(W.WheelInfo.from_url("emfs:" + path), req.extras, specifier=str(req.specifier))
 
     T.Transaction.check_version_satisfied = check_version_satisfied
     T.Transaction._add_requirement_from_pyodide_lock = from_lock
@@ -393,29 +428,111 @@ def _patch_micropip(o, scheme, reqs):
     orig_fetch = W.WheelInfo._fetch_bytes
 
     async def fetch(self, url, kwargs, compat_layer):
-        if url != self.url or not self.sha256 or o.no_cache_dir:
+        if url != self.url or not self.sha256 or _NO_CACHE[0]:
             return await orig_fetch(self, url, kwargs, compat_layer)
-        f = os.path.join(cache_dir(), self.sha256 + ".whl")
-        try:
-            with open(f, "rb") as fh:
-                data = fh.read()
-            if hashlib.sha256(data).hexdigest() == self.sha256:
-                return data
-        except OSError:
-            pass
-        data = await orig_fetch(self, url, kwargs, compat_layer)
-        if hashlib.sha256(data).hexdigest() == self.sha256:
-            try:
-                os.makedirs(os.path.dirname(f), exist_ok=True)
-                with open(f + ".tmp", "wb") as fh:
-                    fh.write(data)
-                os.replace(f + ".tmp", f)
-            except OSError:
-                pass
-        return data
+        return await _cached(self.sha256, ".whl", lambda: orig_fetch(self, url, kwargs, compat_layer))
 
     W.WheelInfo._fetch_bytes = fetch
-    return T, compat, have
+    return T, compat
+
+
+async def _cached(sha256, ext, get):
+    """A download by its sha256: from the cache, else get()'s (checked) into it."""
+    f = os.path.join(cache_dir(), sha256 + ext)
+    try:
+        with open(f, "rb") as fh:
+            data = fh.read()
+        if hashlib.sha256(data).hexdigest() == sha256:
+            return data
+    except OSError:
+        pass
+    data = await get()
+    if hashlib.sha256(data).hexdigest() != sha256:
+        raise PipError("ERROR: THESE PACKAGES DO NOT MATCH THE HASHES FROM THE INDEX: expected sha256 %s" % sha256)
+    try:
+        os.makedirs(os.path.dirname(f), exist_ok=True)
+        with open(f + ".tmp", "wb") as fh:
+            fh.write(data)
+        os.replace(f + ".tmp", f)
+    except OSError:
+        pass
+    return data
+
+
+# --- building (build.py) -------------------------------------------------------------------------------------------
+
+def _builder(x):
+    """build.py's install(requirements, target): a build environment's packages, by this pip."""
+    async def install(requirements, target):
+        o2 = argparse_namespace(x.o, target=target, reqs=list(requirements), requirement=None, constraint=None,
+                                editable=None, quiet=x.o.quiet + 2, upgrade=False, force_reinstall=False,
+                                no_deps=False, dry_run=False, no_warn_script_location=True, user=False, prefix=None)
+        await cmd_install(o2)
+    return install
+
+
+def argparse_namespace(o, **kw):
+    import argparse
+    n = argparse.Namespace(**vars(o))
+    for k, v in kw.items():
+        setattr(n, k, v)
+    return n
+
+
+async def _build_sdist(x, req, index_urls):
+    """The newest sdist of req's on the index (its simple JSON API: PyPI's), downloaded (sha256-checked, cached) and
+    built into a wheel: its path, or None when there is none."""
+    from micropip._vendored.packaging.src.packaging.version import InvalidVersion, Version
+    from pyodide.http import pyfetch
+    name = canonical(req.name)
+    found = []
+    for base in index_urls:
+        url = "https://pypi.org/simple/%s/" % name if "{package_name}" in base or "pypi.org/pypi" in base else base.rstrip("/") + "/" + name + "/"
+        try:
+            r = await pyfetch(url, headers={"Accept": "application/vnd.pypi.simple.v1+json"})
+            if not r.ok:
+                continue
+            files = (await r.json()).get("files", [])
+        except Exception:
+            continue
+        for f in files:
+            fn = f.get("filename", "")
+            m = re.match(r"(.+)-([^-]+)\.(tar\.gz|zip)$", fn)
+            if not m or canonical(m.group(1)) != name or f.get("yanked"):
+                continue
+            try:
+                v = Version(m.group(2))
+            except InvalidVersion:
+                continue
+            if req.specifier.contains(v, prereleases=x.o.pre or None):
+                found.append((v, f))
+        if found:
+            break
+    if not found:
+        return None
+    v, f = max(found, key=lambda t: t[0])
+    sha = (f.get("hashes") or {}).get("sha256")
+    say(x.o, "Collecting %s (an sdist: %s)" % (req, f["filename"]))
+
+    async def get():
+        r = await pyfetch(f["url"])
+        return await r.bytes()
+
+    data = await _cached(sha, "." + f["filename"].split(".", 1)[1], get) if sha else await get()
+    return await _build_path(x, data, f["filename"])
+
+
+async def _build_path(x, data, filename):
+    from . import build
+    tmp = build.tempdir()
+    archive = os.path.join(tmp, filename)
+    with open(archive, "wb") as fh:
+        fh.write(data)
+    src = build.unpack(archive, os.path.join(tmp, "src"))
+    try:
+        return await build.build(src, os.path.join(tmp, "dist"), _builder(x), say=lambda m: say(x.o, m))
+    except build.BuildError as e:
+        raise PipError("ERROR: cannot build %s: %s" % (filename, e))
 
 
 def _index_urls(o, reqs):
@@ -445,12 +562,16 @@ def _not_found(e, reqs):
 
 async def resolve(o, scheme, reqs):
     from micropip._vendored.packaging.src.packaging.markers import default_environment
-    T, compat, have = _patch_micropip(o, scheme, reqs)
+    T, compat = _patch_micropip()
+    x = _Ctx(o, scheme, reqs)
+    _NO_CACHE[0] = bool(o.no_cache_dir)
+    o._dynlibs = x.dynlibs
     tr = T.Transaction(
         _compat_layer=compat, ctx=default_environment(), ctx_extras=[], keep_going=False, deps=not o.no_deps,
         pre=o.pre or reqs.pre, fetch_kwargs={}, index_urls=_index_urls(o, reqs), verbose=None,
         constraints=reqs.constraints, reinstall=True,
     )
+    tr._wp = x
     try:
         await tr.gather_requirements(reqs.items)
     except ValueError as e:
@@ -459,7 +580,7 @@ async def resolve(o, scheme, reqs):
         raise PipError("ERROR: Could not download a package (%s): it needs the network" % e)
     for w in tr.wheels:
         w._data or await w.download({}, compat)
-    return tr.wheels, have
+    return tr.wheels, x.have
 
 
 def check_hashes(o, reqs, wheels):
@@ -481,7 +602,7 @@ def _record_hash(data):
     return "sha256=" + base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
 
 
-def install_wheel(w, scheme, requested):
+def install_wheel(w, scheme, requested, direct_url=None):
     """A wheel's files into the scheme (PEP 427: <name>.data/ by its scheme), its RECORD rewritten, its console
     scripts as node launchers."""
     site = scheme.site
@@ -523,6 +644,8 @@ def install_wheel(w, scheme, requested):
     extra = {"INSTALLER": b"pip\n"}
     if requested:
         extra["REQUESTED"] = b""
+    if direct_url:
+        extra["direct_url.json"] = json.dumps(direct_url, sort_keys=True).encode()
     for k, v in extra.items():
         with open(os.path.join(dist_info, k), "wb") as f:
             f.write(v)
@@ -545,6 +668,21 @@ def install_wheel(w, scheme, requested):
                         b = f.read()
                     record.append((rel(p), _record_hash(b), str(len(b))))
                     scripts.append(name)
+    # Bytecode, as pip compiles it (warnings of the compiler not shown: a module's SyntaxWarning at its first import)
+    import importlib.util
+    import py_compile
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for row in list(record):
+            p = os.path.join(site, row[0])
+            if p.endswith(".py") and os.path.normpath(p).startswith(os.path.normpath(site) + os.sep):
+                try:
+                    c = py_compile.compile(p, cfile=importlib.util.cache_from_source(p), doraise=True, quiet=2)
+                except (py_compile.PyCompileError, OSError, ValueError):
+                    continue
+                if c:
+                    record.append((rel(c), "", ""))
     record.append((rel(os.path.join(dist_info, "RECORD")), "", ""))
     with open(os.path.join(dist_info, "RECORD"), "w", newline="") as f:
         csv.writer(f, lineterminator="\n").writerows(record)
@@ -570,10 +708,11 @@ async def cmd_install(o):
         read_requirements(reqs, r)
     for c in o.constraint or []:
         read_requirements(reqs, c, constraint=True)
-    if o.editable:
-        raise PipError("Cannot install %s: editable installs are not supported by webpod's pip yet" % o.editable[0])
+    for e in o.editable or []:
+        reqs.builds.append((os.path.abspath(e) if "://" not in e else e, True))
     for r in o.reqs:
         add_requirement(reqs, r, os.getcwd())
+    direct = await _builds(o, scheme, reqs)
     if not reqs.items:
         raise PipError("ERROR: You must give at least one requirement to install (see \"pip help install\")")
     wheels, have = await resolve(o, scheme, reqs)
@@ -594,7 +733,7 @@ async def cmd_install(o):
             name, ver = remove_dist(old, scheme, o, quiet_found=False)
             o.quiet -= 1
             say(o, "    Found existing installation: %s %s" % (name, ver), "    Uninstalling %s-%s:" % (name, ver), "      Successfully uninstalled %s-%s" % (name, ver))
-        scripts = install_wheel(w, scheme, canonical(w.name) in reqs.top)
+        scripts = install_wheel(w, scheme, canonical(w.name) in reqs.top, direct.get(canonical(w.name)))
         libs = o._dynlibs.get(canonical(w.name))
         if libs:
             st = state_load(scheme.site)
@@ -614,6 +753,44 @@ async def cmd_install(o):
     if done:
         say(o, "Successfully installed " + " ".join(done))
     return 0
+
+
+async def _builds(o, scheme, reqs):
+    """The projects and sdists asked for, built into wheels that the transaction installs: {canonical name: their
+    direct_url.json (PEP 610: a directory, editable or not, or an archive)}."""
+    from . import build
+    direct = {}
+    x = _Ctx(o, scheme, reqs)
+    for where, editable in reqs.builds:
+        if "://" in where:
+            from pyodide.http import pyfetch
+            say(o, "Collecting %s" % where)
+            r = await pyfetch(where)
+            if not r.ok:
+                raise PipError("ERROR: Could not download %s: HTTP %d" % (where, r.status))
+            data = await r.bytes()
+            path = await _build_path(x, data, where.rsplit("/", 1)[-1].split("#")[0])
+            info = {"url": where, "archive_info": {"hashes": {"sha256": hashlib.sha256(data).hexdigest()}}}
+        elif os.path.isdir(where):
+            say(o, ("Obtaining file://%s" if editable else "Processing %s") % where)
+            try:
+                path = await build.build(where, os.path.join(build.tempdir(), "dist"), _builder(x), editable=editable, say=lambda m: say(o, m))
+            except build.BuildError as e:
+                raise PipError("ERROR: cannot build %s: %s" % (where, e))
+            info = {"url": "file://" + where, "dir_info": {"editable": True} if editable else {}}
+        else:
+            if editable:
+                raise PipError("ERROR: %s is not a directory: an editable install is of a project's directory" % where)
+            say(o, "Processing %s" % where)
+            with open(where, "rb") as fh:
+                data = fh.read()
+            path = await _build_path(x, data, os.path.basename(where))
+            info = {"url": "file://" + where, "archive_info": {"hashes": {"sha256": hashlib.sha256(data).hexdigest()}}}
+        name = canonical(os.path.basename(path).split("-")[0])
+        reqs.items.append("emfs:" + path)
+        reqs.top.add(name)
+        direct[name] = info
+    return direct
 
 
 async def cmd_download(o):
@@ -697,12 +874,26 @@ def cmd_list(o):
     return 0
 
 
+def _direct(d):
+    try:
+        return json.loads(d.read_text("direct_url.json") or "null")
+    except ValueError:
+        return None
+
+
 def cmd_freeze(o):
     for d in _listed(o):
         n = d.metadata["Name"]
-        if o.all or canonical(n) not in SKIP:
-            if canonical(n) not in set(map(canonical, o.exclude or [])):
-                print("%s==%s" % (n, d.version))
+        if not (o.all or canonical(n) not in SKIP) or canonical(n) in set(map(canonical, o.exclude or [])):
+            continue
+        u = _direct(d)
+        if u and u.get("dir_info", {}).get("editable"):
+            print("# Editable install with no version control (%s==%s)" % (n, d.version))
+            print("-e " + u["url"][len("file://"):] if u["url"].startswith("file://") else "-e " + u["url"])
+        elif u and u.get("url"):
+            print("%s @ %s" % (n, u["url"]))
+        else:
+            print("%s==%s" % (n, d.version))
     return 0
 
 
