@@ -3,6 +3,18 @@
 // against the local node); stderr is matched loosely. Nothing here needs the network.
 const lines = (...l) => l.join("\n") + "\n";
 
+// Large modules for esm-rewrite-large: webpod_esm rewrites an ES module, one that require() loads and a CommonJS module
+// with import()s; edits are applied in one pass.
+const largeModules = (() => {
+  let esm = "export let counter = 0;\n", sync = "export let total = 0;\n", cjs = "";
+  for (let i = 0; i < 1500; i++) {
+    esm += "export const f" + i + " = async (x = " + i + ") => { counter++; const m = await import('./dep.mjs'); return [m.v + x, import.meta.url.endsWith('/big.mjs')]; };\n";
+    sync += "export function g" + i + "(n) { total += n; total = total + " + i + "; return import.meta.url.length > 0 && total; }\n";
+    cjs += "exports.h" + i + " = (p) => import(p).then((m) => m.v + " + i + ");\n";
+  }
+  return { esm, sync, cjs };
+})();
+
 export const cases = [
   // ---- node -e / -p ----
   { name: "eval", args: ["-e", "console.log(1 + 1, 'two')"], stdout: "2 two\n" },
@@ -18,6 +30,9 @@ export const cases = [
   // The Worker's global self is a getter on WorkerGlobalScope.prototype: assigning it fails in strict code (vitest's jsdom
   // environment copies the window's keys onto globalThis, self among them). In node it is no global at all.
   { name: "self-assign", args: ["-e", "'use strict'; globalThis.self = 1; globalThis.location = 2; globalThis.name = 3; const l = location; delete globalThis.location; console.log(self, l, name, typeof location); globalThis.location = l; console.log(location)"], stdout: "1 2 3 undefined\n2\n" },
+
+  // The rewritten sources (Function.prototype.toString) of large modules, as the copy-per-edit rewrite made them
+  { name: "esm-rewrite-large", hostOnly: true, files: { "main.mjs": "import { createHash } from 'node:crypto';\nimport { createRequire } from 'node:module';\nimport * as big from './big.mjs';\nconst require = createRequire(import.meta.url);\nconst sync = require('./sync.mjs'), cjs = require('./big.cjs');\nconst sha = (o, p) => createHash('sha1').update(Object.keys(o).filter((k) => k.startsWith(p)).sort().map((k) => String(o[k])).join('\\n')).digest('hex').slice(0, 12);\nconsole.log(sha(big, 'f'), sha(sync, 'g'), sha(cjs, 'h'));\nconsole.log(JSON.stringify(await big.f7()), big.counter, sync.g3(2), await cjs.h5('./dep.mjs'));\n", "big.mjs": largeModules.esm, "sync.mjs": largeModules.sync, "big.cjs": largeModules.cjs, "dep.mjs": "export const v = 10;\n" }, args: ["main.mjs"], stdout: "4a7cb7d206ca e9ce79aa54c2 b555846e9daf\n[17,true] 1 5 15\n" },
 
   // ---- worker_threads (src/impl-worker.js): each thread is a host Worker of its own ----
   {
