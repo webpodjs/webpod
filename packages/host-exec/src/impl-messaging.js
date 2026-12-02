@@ -13,9 +13,16 @@
 // What the parent sends on a new thread's environment port before starting it (node's LOAD_SCRIPT, with the thread's
 // public port) goes with the start instead (held, then taken by impl-worker.js): the thread may be started while its
 // parent is blocked, and Firefox loses ports sent through a channel that is itself still in transit.
-// A port transferred to another thread leaves as { __webpodPort: realm port, id, inbox, outbox, sseq, rseq, queued? }
-// (queued: the messages it had received, which the other thread can take at once); a local pair is split by a new
-// realm channel first. BroadcastChannel is the realm's, its name under the process's prefix.
+// A port transferred to another thread leaves as { __webpodPort: realm port, id, inbox, outbox, sseq, rseq, queued?,
+// later? } (queued: the messages it had received, which the other thread can take at once; later: those sent to it
+// from here before the message that carries it went, below); a local pair is split by a new realm channel first.
+// BroadcastChannel is the realm's, its name under the process's prefix.
+// A realm message that carries a port whose other end stays here waits for the end of the turn (a microtask, an
+// Atomics.wait, the thread's exit): what that end sends meanwhile on the realm goes inside it (later), so the thread
+// that gets the port has it in the same event. WebKit and Firefox deliver what is posted to a port on its way only in
+// later events, which a thread that blocks in Atomics.wait right after it got the port never runs: piscina's worker
+// with atomics: 'sync' reads its first task with receiveMessageOnPort, and angular's parallel TypeScript hands it its
+// ports and an Atomics signal in that task.
 import { impls } from "./impls.js";
 // The realm's own (node's bootstrap replaces the globals with its own).
 const nativeClone = globalThis.structuredClone;
@@ -103,6 +110,24 @@ Object.assign(impls, {
     const S = new WeakMap();
     // Remote ports by their pair's id, for a thread's exit fences (the realm messages it sent before it ended).
     const byId = new Map();
+    // The node port here that sends to a port leaving in a mark (its peer), by mark.
+    const carriedBy = new WeakMap();
+    // Realm messages held for the end of the turn: { port, msg, transfer, carriers, posted } (carriers: the ports here
+    // whose sends go inside it meanwhile).
+    const batch = [];
+    let batchQueued = false;
+    const flushBatch = () => {
+      batchQueued = false;
+      while (batch.length) {
+        const e = batch.shift();
+        e.posted = true;
+        for (const c of e.carriers) { const x = S.get(c); if (x.carrier?.entry === e) x.carrier = null; }
+        e.port.postMessage(e.msg, e.transfer);
+      }
+    };
+    const flushFor = (realmPort) => { if (batch.some((e) => e.port === realmPort)) flushBatch(); };
+    // Before an Atomics.wait (worker.js): the thread may wait for what these bring.
+    ctx.host.beforeWait = () => { if (batch.length) flushBatch(); };
     const dataCloneError = (m) => new (ctx.perContextExports.DOMException ?? Error)(m, "DataCloneError");
     // Mailbox records: [u32 seq][v8.serialize of the message, ArrayBufferViews as structured clone has them].
     let codec = null;
@@ -171,7 +196,7 @@ Object.assign(impls, {
       if (s.closed) return;
       s.closed = true;
       s.queue.length = 0;
-      if (s.remote) { s.remote.onmessage = null; try { s.remote.close(); } catch {} }
+      if (s.remote) { flushFor(s.remote); s.remote.onmessage = null; try { s.remote.close(); } catch {} }
       if (s.id && !s.webSent) byId.delete(s.id);
       live(p);
       ctx.loop.ref();
@@ -252,6 +277,8 @@ Object.assign(impls, {
       const s = S.get(p);
       const held = s.held ?? [];
       s.held = null;
+      for (const e of s.heldEntries ?? []) { e.posted = true; for (const c of e.carriers) { const x = S.get(c); if (x.carrier?.entry === e) x.carrier = null; } }
+      s.heldEntries = null;
       s.sseq += held.length;
       return { messages: held.map(([v]) => v), transfer: held.flatMap(([, t]) => t) };
     };
@@ -272,6 +299,7 @@ Object.assign(impls, {
         if (!map.has(x)) {
           const p = remotePort(x.__webpodPort, x);
           for (const q of x.queued ?? []) S.get(p).queue.push(incoming(q));
+          for (const l of x.later ?? []) S.get(p).web.set(l.s, incoming(l.v));
           map.set(x, p);
           ports.push(p);
         }
@@ -288,6 +316,7 @@ Object.assign(impls, {
       if (st.remote) pump(t);
       if (st.remote && !st.queue.length && !st.web.size && st.closeAt < 0) {
         // As it is: its realm port takes its undelivered realm messages along, its mailboxes the rest.
+        flushFor(st.remote);
         const mark = { __webpodPort: st.remote, id: st.id, inbox: st.inbox.sab, outbox: st.outbox.sab, sseq: st.sseq, rseq: st.rseq };
         st.remote.onmessage = null;
         neuter(t);
@@ -302,8 +331,11 @@ Object.assign(impls, {
       if (n < 0) n = queued.length;
       const carried = queued.slice(0, n).map((m) => m.data);
       S.get(local).sseq = n;
+      // The port here that sends to it from now on.
+      let sender = null;
       if (st.remote) {
         // What it already received goes first, then this thread relays both ways.
+        sender = local;
         for (const m of queued.slice(n)) send(local, m.data, []);
         const peer = S.get(t);
         const old = make();
@@ -328,12 +360,15 @@ Object.assign(impls, {
           neuter(local);
           byId.set(su.id, u);
           if (far !== undefined) su.far = far;
+          sender = u;
         } else {
           S.get(local).remote.postMessage({ k: 1, s: S.get(local).sseq });
           neuter(local);
         }
       }
-      return { __webpodPort: remote.port, id: remote.id, inbox: remote.inbox, outbox: remote.outbox, sseq: 0, rseq: n, queued: carried };
+      const mark = { __webpodPort: remote.port, id: remote.id, inbox: remote.inbox, outbox: remote.outbox, sseq: 0, rseq: n, queued: carried, later: [] };
+      if (sender) carriedBy.set(mark, sender);
+      return mark;
     };
     /** Messages `from` gets go on to `to` (a port this thread no longer owns, relayed). */
     const relay = (from, to) => {
@@ -347,9 +382,16 @@ Object.assign(impls, {
       deliver();
     };
     /** Sends on remote port `p`: the mailbox when v8 can write it (no transfers), else the realm port. */
-    const send = (p, value, transfer) => {
+    // marks: the ports it carries (postMessage's), whose peers' sends go inside it until it is sent.
+    const send = (p, value, transfer, marks) => {
       const s = S.get(p);
-      if (s.held) return void s.held.push([value, transfer]);
+      const peers = marks ? [...marks.values()].map((x) => carriedBy.get(x)).filter((x) => x && !S.get(x).closed) : [];
+      if (s.held) {
+        const held = [value, transfer];
+        s.held.push(held);
+        if (peers.length) { const entry = { transfer, carriers: peers, posted: false }; (s.heldEntries ??= []).push(entry); carry(peers, marks, entry); }
+        return;
+      }
       const seq = s.sseq++;
       // Transferred ArrayBuffers are copied into the mailbox, then detached here: a receiver blocked in Atomics.wait
       // takes them too (sync-child-process's output chunks).
@@ -362,7 +404,25 @@ Object.assign(impls, {
         }
       }
       s.webSent = true;
-      s.remote.postMessage({ k: 0, s: seq, v: value }, transfer);
+      // Its other end is in a message that has not gone yet: this goes inside it.
+      const carrier = s.carrier && !s.carrier.entry.posted ? s.carrier : null;
+      if (!carrier && !peers.length) return void s.remote.postMessage({ k: 0, s: seq, v: value }, transfer);
+      // Thrown here, as postMessage throws, not when it goes.
+      nativeClone(replaceIn(value, (x) => (isMark(x) ? null : undefined)));
+      if (carrier) {
+        carrier.mark.later.push({ s: seq, v: value });
+        carrier.entry.transfer.push(...transfer);
+        if (peers.length) carry(peers, marks, carrier.entry);
+        return;
+      }
+      const entry = { port: s.remote, msg: { k: 0, s: seq, v: value }, transfer: [...transfer], carriers: peers, posted: false };
+      batch.push(entry);
+      carry(peers, marks, entry);
+      if (!batchQueued) { batchQueued = true; queueMicrotask(flushBatch); }
+    };
+    /** The peers of the ports in marks send into entry (inside their mark) until it goes. */
+    const carry = (peers, marks, entry) => {
+      for (const x of marks.values()) { const peer = carriedBy.get(x); if (peer && peers.includes(peer)) { S.get(peer).carrier = { entry, mark: x }; carriedBy.delete(x); } }
     };
     const transferList = (transfer) => (Array.isArray(transfer) ? transfer : transfer?.transfer ?? []);
     Object.assign(MessagePort.prototype, {
@@ -382,7 +442,7 @@ Object.assign(impls, {
           const marks = new Map(ports.map((t) => [t, exportPort(t, s.far)]));
           const v = marks.size ? replaceIn(value, (x) => marks.get(x)) : value;
           try {
-            send(this, v, [...rest, ...[...marks.values()].map((m) => m.__webpodPort)]);
+            send(this, v, [...rest, ...[...marks.values()].map((m) => m.__webpodPort)], marks);
           } catch (e) {
             throw dataCloneError(e?.message ?? String(e));
           }
@@ -423,7 +483,10 @@ Object.assign(impls, {
     ctx.envPort = envPort;
     // A thread's realm messages are on other channels than its exit: the exit says how many each port sent
     // (fences), and the parent's ends are caught up when they got that many (or closed) or are not here.
-    ctx.host.fences = () => [...byId.values()].map((p) => S.get(p)).filter((x) => x.webSent).map((x) => ({ id: x.id, s: x.sseq }));
+    ctx.host.fences = () => {
+      flushBatch();
+      return [...byId.values()].map((p) => S.get(p)).filter((x) => x.webSent).map((x) => ({ id: x.id, s: x.sseq }));
+    };
     ctx.fencesMet = (fences) => (fences ?? []).every((f) => { const p = byId.get(f.id); if (!p) return true; const x = S.get(p); if (x.remote) pump(p); return x.closed || x.rseq >= f.s; });
     // A thread's ports close as it ends (node closes the ports of a thread's environment): its exit lists those it
     // still had (held, ids; null: terminated, so all those that went to it). Their ends here get their 'close', once

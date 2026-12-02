@@ -157,6 +157,15 @@ export const cases = [
     stdout: "stdout hi\nexit 0\n",
   },
   {
+    // piscina's worker with atomics: 'sync' (angular's parallel TypeScript): the port to the thread, and at once a task
+    // on it with three more ports and a signal; the thread blocks before its event loop runs again and takes the task
+    // with receiveMessageOnPort, then waits on the signal for the answer on one of those ports.
+    name: "thread-ports-sync",
+    files: { "main.js": "const { Worker, MessageChannel } = require('worker_threads');\nconst shared = new Int32Array(new SharedArrayBuffer(4));\nconst sig = new Int32Array(new SharedArrayBuffer(4));\nconst { port1, port2 } = new MessageChannel();\nconst op = new MessageChannel(), ss = new MessageChannel();\nconst w = new Worker(__dirname + '/w.js');\n// As piscina (atomics: 'sync'): the port to the thread, then at once a task with three more ports and a signal.\nw.postMessage({ port: port2, shared }, [port2]);\nport1.postMessage({ task: { optionsPort: op.port2, optionsSignal: sig, stylesheetPort: ss.port2 } }, [op.port2, ss.port2]);\nAtomics.add(shared, 0, 1); Atomics.notify(shared, 0);\nop.port1.on('message', (m) => { op.port1.postMessage({ transformed: m.q + 1 }); Atomics.store(sig, 0, 1); Atomics.notify(sig, 0); });\nss.port1.on('message', (m) => ss.port1.postMessage(m + '!'));\nport1.on('message', (m) => { console.log(m); if (m.startsWith('update')) { port1.close(); op.port1.close(); ss.port1.close(); w.terminate(); } });\n", "w.js": "const { parentPort, receiveMessageOnPort } = require('worker_threads');\nparentPort.once('message', ({ port, shared }) => {\n  // The thread blocks before its event loop runs again: what came with the port is all it has.\n  Atomics.wait(shared, 0, 0);\n  const { task } = receiveMessageOnPort(port).message;\n  task.optionsPort.postMessage({ q: 1 });\n  Atomics.wait(task.optionsSignal, 0, 0);\n  port.postMessage('init ' + JSON.stringify(receiveMessageOnPort(task.optionsPort).message));\n  task.stylesheetPort.once('message', (m) => port.postMessage('update ' + m));\n  task.stylesheetPort.postMessage('a');\n});\n" },
+    args: ["main.js"],
+    stdout: "init {\"transformed\":2}\nupdate a!\n",
+  },
+  {
     name: "thread-order",
     notIn: ["firefox"],
     why: "Firefox does not deliver a SharedArrayBuffer over a MessagePort between Workers (messageerror)",
