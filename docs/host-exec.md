@@ -422,7 +422,9 @@ The task that closes one updates this list when it is merged:
   trips to the file server (a `putSync` of its own: 0.35 ms in Chromium, 0.02 ms natively); `get` and
   `getRange` take about twice node's time. A writer killed in a transaction, or a `worker_threads` thread
   terminated in one, leaves the lock to one of the next writers (natively, that thread's process then fails its
-  next write with EINVAL).
+  next write with EINVAL). Two tabs of a pod (the workspace served by one to the other: `shareTabs`) run their
+  host processes in two sessions, each of which takes the other's lock owners for gone: their host processes
+  writing the same database at once are not excluded.
 - A sort whose comparator is not consistent orders as the engine's sort does: gatsby's
   `reorderHeadComponents` (-1 when only the first is a `<meta>`, else 0) leaves a page's `<meta>` tags after
   its inline styles in Firefox (Chromium and WebKit move them first, as node does).
