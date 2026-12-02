@@ -64,13 +64,14 @@ printf 'The extension modules of this build are built into python.wasm.\n' > "$P
 mkdir -p "$PKG/licenses"
 cp "$src/LICENSE" "$PKG/licenses/CPython-LICENSE"
 cp "$src/Modules/expat/COPYING" "$PKG/licenses/expat-COPYING"
-sed -n '1,/^\*\//p' "$src/Modules/_decimal/libmpdec/mpdecimal.h" > "$PKG/licenses/mpdecimal-LICENSE"
+sed -n '1,/^ \*\//p' "$src/Modules/_decimal/libmpdec/mpdecimal.h" > "$PKG/licenses/mpdecimal-LICENSE"
 # HACL*'s (MIT) is the head of its sources; Doc/license.rst has the licenses of what else CPython incorporates.
 sed -n '1,/^ \*\//p' "$src/Modules/_hacl/Hacl_Hash_SHA2.h" > "$PKG/licenses/HACL-LICENSE"
 cp "$src/Doc/license.rst" "$PKG/licenses/CPython-license.rst"
 cp "$WORK/deps-wasm/src/zlib/LICENSE" "$PKG/licenses/zlib-LICENSE"
 cp "$WORK/deps-wasm/src/bzip2/LICENSE" "$PKG/licenses/bzip2-LICENSE"
 cp "$WORK/deps-wasm/src/xz/COPYING" "$PKG/licenses/xz-COPYING"
+cp "$WORK/deps-wasm/src/xz/COPYING.0BSD" "$PKG/licenses/xz-COPYING.0BSD"
 sed -n '/^\*\* The author disclaims copyright/,/^\*\*\*\*\*\*/{p;/^\*\*\*\*\*\*/q}' "$WORK/deps-wasm/src/sqlite/sqlite3.c" > "$PKG/licenses/SQLITE-BLESSING"
 if [ -n "$NATIVE" ]; then
   # The build Python, by its path in its build directory (where it finds the checkout's Lib: an argv[0] of "python3"
