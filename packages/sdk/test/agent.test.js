@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { Pod, WebPodError, createAgentBackend, createFsRouter } from "../dist/index.js";
 import { createMemoryBackend } from "../dist/testing/index.js";
 import { FrameDecoder, decodeGuestMsg, encodeHostMsg } from "../dist/agent/protocol.js";
+import { replayParts } from "../dist/agent/backend.js";
 
 const bin = process.env.WEBPOD_AGENT_BIN ?? fileURLToPath(new URL("../../../target/debug/webpod-agent", import.meta.url));
 const skip = existsSync(bin) ? false : `agent binary not built: ${bin}`;
@@ -349,4 +350,21 @@ test("codec rejects malformed frames", () => {
   assert.throws(() => decodeGuestMsg(new Uint8Array([0x85, 1, 0])), /truncated/);
   const frame = encodeHostMsg({ type: "closeStdin", id: 7 });
   assert.deepEqual([...frame], [5, 0, 0, 0, 4, 7, 0, 0, 0]);
+  // Nothing above a frame is sent: the agent would end the session.
+  const many = Array.from({ length: 20000 }, (_, i) => ({ kind: 3, path: `/workspace/node_modules/package-${i}/lib/a-rather-long-module-name-${i}.js` }));
+  assert.throws(() => encodeHostMsg({ type: "fsReplay", req: 1, changes: many }), /larger than a frame/);
+  // Page changes go in parts well within one, in order.
+  const parts = replayParts(many);
+  assert.ok(parts.length > 1);
+  assert.deepEqual(parts.flat(), many);
+  for (const [i, part] of parts.entries()) assert.ok(encodeHostMsg({ type: "fsReplay", req: i, changes: part }).length <= 256 * 1024 + 13);
 });
+
+test("notifyChanges of more paths than a frame holds, the session going on", { skip }, () =>
+  withPod(async (pod, backend) => {
+    // npm ci replacing node_modules on the host: 16k paths in one batch, 1.6 MB; the agent ended the session at it.
+    const root = scratch("notify-many");
+    const many = Array.from({ length: 20000 }, (_, i) => ({ type: "delete", path: `${root}/node_modules/package-${i}/lib/a-rather-long-module-name-${i}.js` }));
+    assert.equal(await backend.notifyChanges(many), true);
+    assert.equal((await pod.exec("sh", ["-c", "echo still here"])).stdout, "still here\n");
+  }));
