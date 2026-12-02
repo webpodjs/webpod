@@ -40,7 +40,8 @@ const out = [];
   const tw = spawn(process.execPath, ["node_modules/@tailwindcss/cli/dist/index.mjs", "-i", "src/in.css", "-o", "dist/out.css", "--watch"], { stdio: ["pipe", "pipe", "pipe"] });
   let log = "";
   tw.stderr.on("data", (d) => (log += d));
-  const until = async (f) => { for (let i = 0; i < 200 && !f(); i++) await sleep(50); return f(); };
+  // (Up to 2 minutes: regular node in the pod's guest takes a while to start tailwind.)
+  const until = async (f) => { for (let i = 0; i < 2400 && !f(); i++) await sleep(50); return f(); };
   await until(() => /Done/.test(log));
   const before = fs.readFileSync("dist/out.css", "utf8").includes(".underline");
   fs.writeFileSync("src/index.html", '<div class="flex underline"></div>\n');
