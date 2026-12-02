@@ -58,8 +58,10 @@ RUN wget -q https://mirrors.edge.kernel.org/pub/linux/kernel/people/tytso/e2fspr
 COPY init /rootfs/init
 COPY pod-init /rootfs/etc/webpod-pod-init
 COPY udhcpc /rootfs/etc/webpod-udhcpc
+# The agent is 755 whatever the build's umask (its context keeps the file's mode): /init copies it into the pod
+# root, where the node shim, which any user runs, links to it.
 COPY --from=agent / /rootfs/sbin/
-RUN if [ -f /rootfs/sbin/webpod-agent ]; then strip /rootfs/sbin/webpod-agent; fi && \
+RUN if [ -f /rootfs/sbin/webpod-agent ]; then strip /rootfs/sbin/webpod-agent && chmod 755 /rootfs/sbin/webpod-agent; fi && \
     rm -f /rootfs/sbin/mke2fs && mv /rootfs/sbin/mke2fs.e2fs /rootfs/sbin/mke2fs && \
     chmod 755 /rootfs/init /rootfs/etc/webpod-pod-init /rootfs/etc/webpod-udhcpc && \
     mkdir -p /rootfs/proc /rootfs/sys /rootfs/dev /rootfs/tmp /rootfs/run /rootfs/root /rootfs/etc /rootfs/mnt && \
