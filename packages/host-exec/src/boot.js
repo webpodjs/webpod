@@ -129,7 +129,10 @@ function v8DateStrings() {
     const t = s.trim();
     const utc = /^([+-]\d{6}|\d{4})(?:-(\d{2})(?:-(\d{2}))?)?\s*(?:Z|UTC|UT|GMT)$/i.exec(t);
     if (utc) return parse(utc[1] + "-" + (utc[2] ?? "01") + "-" + (utc[3] ?? "01") + "T00:00:00Z");
-    if (/^(?:[+-]\d{6}|\d{4})-\d{2}-\d{2}t\d/i.test(t)) return parse(t.toUpperCase());
+    // With whitespace around, V8's legacy parser reads an ISO date at local midnight (not UTC's), an ISO date-time not.
+    const date = t !== s && /^([+-]\d{6}|\d{4})(?:-(\d{2})(?:-(\d{2}))?)?$/.exec(t);
+    if (date) return parse(date[1] + "-" + (date[2] ?? "01") + "-" + (date[3] ?? "01") + "T00:00:00");
+    if (/^(?:[+-]\d{6}|\d{4})-\d{2}-\d{2}t\d/i.test(t)) return t !== s ? NaN : parse(t.toUpperCase());
     const monthYear = /^([a-z]{3,}\.?)\s+(\d{4})$/i.exec(t);
     if (monthYear) return parse(monthYear[1] + " 1 " + monthYear[2]);
     return t !== s ? parse(t) : NaN;
