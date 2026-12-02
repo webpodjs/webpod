@@ -462,7 +462,9 @@ async function boot(m) {
     const mine = (deps = []);
     let text = source(u);
     deps = null;
-    for (const d of new Set(mine)) text = text.split(JSON.stringify(d)).join(JSON.stringify(blobOf(d, source, [...path, u])));
+    // Its dependencies' URLs (as the rewrite wrote them, JSON strings) -> their blobs', in one pass over the text.
+    const to = new Map([...new Set(mine)].map((d) => [JSON.stringify(d), JSON.stringify(blobOf(d, source, [...path, u]))]));
+    if (to.size) text = text.replace(new RegExp([...to.keys()].map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "g"), (k) => to.get(k));
     const b = createObjectURL(new HostBlob([text + "\n//# sourceURL=" + u], { type: "text/javascript" }));
     blobs.set(u, b);
     // JavaScriptCore names a module's frames after the blob: URL (src/stack-trace.js: its CallSites, the module's).
