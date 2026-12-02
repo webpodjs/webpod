@@ -127,10 +127,15 @@ const PLATFORM = /-(?:linux|darwin|win32|freebsd|android|openharmony)-(?:x64|arm
 // @rspack/binding: its threads read every module through their WASI, whose fd_readdir (@tybys/wasm-util's) reads the
 // whole directory and stats every entry after the cookie at each call: a directory of N files costs N²/4 stats, each a
 // round trip to the main thread from a Web Worker (a context module of 3,000 files: 239 s in Chromium, 14 s so).
-export const NAPI_THREADS_NODE = ["@tailwindcss/oxide-wasm32-wasi", "nx", "@rspack/binding-wasm32-wasi"];
+// oxlint and oxfmt walk the file system and write their output in their threads.
+export const NAPI_THREADS_NODE = ["@tailwindcss/oxide-wasm32-wasi", "nx", "@rspack/binding-wasm32-wasi", "@webpodjs/oxlint-binding-wasm32-wasi", "@webpodjs/oxfmt-binding-wasm32-wasi"];
+
+// napi-rs packages whose project publishes no wasm32-wasi build: ours of the same version, built from the upstream tag
+// (scripts/oxc-wasip1: oxlint's and oxfmt's bindings, with patches for WASI).
+const NAPI_RS_OURS = { "@oxlint/binding": "@webpodjs/oxlint-binding-wasm32-wasi", "@oxfmt/binding": "@webpodjs/oxfmt-binding-wasm32-wasi" };
 
 /** The napi-rs wasm build of a platform package (by its name), or null. */
-export const napiRsWasm = (name) => (PLATFORM.test(name) ? name.replace(PLATFORM, "-wasm32-wasi") : null);
+export const napiRsWasm = (name) => (PLATFORM.test(name) ? NAPI_RS_OURS[name.replace(PLATFORM, "")] ?? name.replace(PLATFORM, "-wasm32-wasi") : null);
 
 // Packages loaded as another package of the same version (boot.js redirectPackages: a bare specifier's resolution):
 // sass-embedded, whose compiler is a native executable (Dart Sass on the Dart VM, spoken to over stdio), as sass, the

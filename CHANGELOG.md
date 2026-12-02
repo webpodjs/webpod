@@ -115,6 +115,16 @@ every commit.
   characters outside bcrypt's base64, argon2's `associatedData` and versions other than 0x10 and 0x13
   fall back (`docs/host-exec.md`, "Native addons").
 
+- **Host processes: oxlint and oxfmt**: oxc publishes their napi bindings for native platforms
+  only, so oxlint ran in the guest (node-fast's fallback table) and oxfmt with it. `scripts/oxc-wasip1/build.sh`
+  builds both from an oxc tag (`oxlint_vX.Y.Z`) for wasm32-wasip1-threads, with small patches for WASI (the library
+  only, the working directory from `PWD`, the ignore crate's directory entries on WASI, no symbolic links followed),
+  as `@webpodjs/oxlint-binding-wasm32-wasi` and `@webpodjs/oxfmt-binding-wasm32-wasi` of the same versions
+  (`.github/workflows/oxc-wasip1.yml` builds the tags npm has not got yet; publishing is by hand), which host mode
+  loads in place of `@oxlint/binding-*` and `@oxfmt/binding-*`, their threads as `worker_threads` threads. oxlint's
+  diagnostics and `--fix`, and oxfmt's formatted files, are native's on the three browsers; a run takes about 2 s,
+  mostly the 11 MB wasm's compile and the threads' start. No JS plugins (oxc has them on 64-bit platforms only).
+
 - **Host processes: prisma**: prisma 7's CLI runs on the host
   without its native schema engine. `generate`, `validate` and `format` no longer try to download
   it (binaries.prisma.sh has no CORS headers), nor does `@prisma/engines`' postinstall, and on
