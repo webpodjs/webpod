@@ -98,6 +98,14 @@ test("pod.fetch reaches guest services: methods, bodies, statuses, streaming (NE
 
   await assert.rejects(pod.fetch("http://localhost:1/"), (e) => e instanceof WebPodError && e.code === "ECONNREFUSED");
   await assert.rejects(pod.fetch("https://example.com/"), (e) => e.code === "EINVAL");
+
+  // https://localhost:PORT: the same plaintext request (a host process's TLS server takes it); 443 by default.
+  const tls = await pod.fetch("https://localhost:8000/echo?tls=1");
+  assert.equal(tls.status, 201);
+  assert.deepEqual(await tls.json(), { method: "GET", target: "/echo?tls=1", body: "" });
+  assert.equal(seen.at(-1).port, 8000);
+  await (await pod.fetch("https://localhost/echo")).text();
+  assert.equal(seen.at(-1).port, 443);
 });
 
 test("pod.net.connect: duplex stream, refused port (NET-504)", async () => {
