@@ -78,6 +78,20 @@ every commit.
   instead). Other providers get an error saying so. The bench's project, generate and 7 commands on
   SQLite: 26 s in Chromium (53 minutes in the guest), the same files and rows.
 
+- **DNS: SRV, TXT, MX and the other records through the relay**: with a relay, the
+  pod resolves the DNS records other than A and AAAA, for the guest (`dig`, `nslookup -type=srv`,
+  its node) and for host processes (`dns.resolveSrv`, `resolveTxt`,..., `resolveAny`, `reverse`;
+  their results as node's): the gateway asks `network.dns.upstream` (default `9.9.9.9:53`, Quad9)
+  over DNS over TCP through the relay, one stream with the queries pipelined, and caches the answers
+  for the guest and the host together (their TTL, at most 5 minutes). A `mongodb+srv://` connection
+  string resolves. A and AAAA records stay the pod's fake IPs, taken out of the answers, so
+  connections still go by name through the routes. The guest's UDP answers fit its query's size
+  (truncated, TC), and the gateway answers DNS over TCP. The relay's destination policy must allow the
+  upstream (`docs/relay-protocol.md`, "The pod's DNS resolver"); if it refuses, queries fail at once
+  (ESERVFAIL, the reason under `WEBPOD_NODE_TRACE=1`). The names go to the relay's operator and the
+  upstream, which sees the relay's address; `network.dns: false` keeps them in the pod
+  (`docs/deploy.md`).
+
 ### Changed
 
 - **Previews on an origin of their own are at its root**: with `{id}` in the relay's
@@ -94,9 +108,10 @@ every commit.
 - **Host processes: DNS records other than A and AAAA fail as in the guest**:
   `dns.resolveSrv`, `resolveTxt`, `resolveMx` and the others threw `ERR_WEBPOD_HOST_UNSUPPORTED`
   on the host, usually after the process had done something visible, so it exited 70 (a
-  `mongodb+srv://` connection string). The pod has no resolver for those records yet, the guest's
-  DNS answers them with no data: they fail with node's `ENODATA` error now (`dns.reverse` with
-  `ENOTFOUND`), as in the guest (`docs/host-exec.md`, "Known gaps").
+  `mongodb+srv://` connection string). Without a resolver for those records (without a relay, or with
+  `network.dns: false`; with one, above) the guest's DNS answers them with no data: they fail with
+  node's `ENODATA` error now (`dns.reverse` with `ENOTFOUND`), as in the guest (`docs/host-exec.md`,
+  "Known gaps").
 
 ## v0.2.1 (2026-12-02)
 

@@ -3,7 +3,10 @@
 // case of cases.js against its expected stdout, exit code and stderr.
 //   node test/run.mjs                      Chromium and WebKit (BROWSERS=chromium,webkit,firefox to choose)
 //   node test/run.mjs --native             the same cases on the local node, to check the expectations themselves
-//   node test/run.mjs --net [--no-internet] the host socket cases (net-cases.js) through a net Worker
+//   node test/run.mjs --net [--no-internet] the host socket cases (net-cases.js) through a net Worker; the DNS ones
+//                                          through webpod-relay (WEBPOD_RELAY=<binary>, else target/debug's, built if
+//                                          missing) to a mock DNS server (packages/e2e/lib/dns.mjs)
+//   node test/run.mjs --native --net       the DNS cases marked native on the local node, on that mock DNS server
 //   node test/run.mjs --npm [fixture dir]  npm install --ignore-scripts of a fixture (default: bench/webcontainers/
 //                                          fixture/vite-react) in host mode, node_modules compared with native npm's
 //     --scripts                            with the install scripts (esbuild's postinstall runs esbuild-wasm)
@@ -24,7 +27,7 @@
 //   node test/run.mjs --serve [port]       only serve; open http://localhost:<port>/test/page.html (?only=a,b)
 // Needs dist/ (npm run build) and Playwright's browsers (npx playwright install chromium webkit); --net also
 // packages/net-worker/dist (sh packages/net-worker/build.sh).
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -68,6 +71,36 @@ function report(label, list, results) {
   }
   console.log(label + ": " + (list.length - failed) + "/" + list.length + " passed");
   return failed;
+}
+
+// What reached the mock DNS server: never an A or AAAA question (those are the gateway's), and a question once
+// while its answer is cached (net-dns-records and net-dns-srv-then-connect ask for _sip._tcp.t200.test's SRV 4 times).
+function dnsChecks(label, results) {
+  if (!results.some((r) => r.name.startsWith("net-dns-"))) return 0;
+  const addresses = dnsServer.queries.filter((q) => q.type === "A" || q.type === "AAAA");
+  const srv = dnsServer.count("_sip._tcp.t200.test", "SRV");
+  const errs = [...(addresses.length ? ["A / AAAA questions upstream: " + JSON.stringify(addresses)] : []), ...(srv > 1 ? ["_sip._tcp.t200.test SRV asked " + srv + " times"] : [])];
+  console.log((errs.length ? "FAIL " : "ok   ") + label + " net-dns-upstream (" + dnsServer.queries.length + " questions)" + errs.map((e) => "\n       " + e).join(""));
+  dnsServer.queries.length = 0;
+  return errs.length ? 1 : 0;
+}
+
+if (args[0] === "--native" && args.includes("--net")) {
+  // The DNS cases marked native, with node's resolvers on the mock DNS server.
+  const { startDnsServer } = await import("../../e2e/lib/dns.mjs");
+  const dns = await startDnsServer();
+  const base = mkdtempSync(join(tmpdir(), "host-exec-native-"));
+  const preload = join(base, "dns-servers.cjs");
+  writeFileSync(preload, "const dns = require('dns'), s = ['127.0.0.1:" + dns.port + "']; dns.setServers(s); for (const o of [dns, dns.promises]) { const R = o.Resolver; o.Resolver = class extends R { constructor(x) { super(x); this.setServers(s); } }; }");
+  const list = netCases("http://hx.test").filter((c) => c.native);
+  const results = [];
+  for (const c of list) {
+    const r = await new Promise((res) => execFile(process.execPath, ["-r", preload, ...c.args], { cwd: base, env: { PATH: process.env.PATH, HOME: process.env.HOME, ...c.env } }, (e, stdout, stderr) => res({ code: e ? e.code : 0, stdout, stderr })));
+    results.push({ name: c.name, ...r });
+  }
+  dns.close();
+  rmSync(base, { recursive: true, force: true });
+  process.exit(report("native " + process.version, list, results) ? 1 : 0);
 }
 
 if (args[0] === "--native") {
@@ -218,7 +251,7 @@ await new Promise((r) => server.listen(port, "127.0.0.1", r));
 
 // --net: the origin host processes talk to, under a name only the browser maps to loopback (hx.test).
 const netMode = args.includes("--net"), internet = !args.includes("--no-internet");
-let origin = null, proxy = null;
+let origin = null, proxy = null, dnsServer = null, relay = null;
 if (netMode) {
   const big = Buffer.alloc(5e6);
   for (let i = 0; i < big.length; i++) big[i] = (i * 31) & 255;
@@ -247,11 +280,19 @@ if (netMode) {
   const { createResolverProxy } = await import("../../e2e/lib/proxy.mjs");
   proxy = createResolverProxy({ "hx.test": "127.0.0.1" });
   await new Promise((r) => proxy.listen(0, "127.0.0.1", r));
+  // DNS cases: the pod's relay is webpod-relay on loopback, its upstream resolver the mock DNS server; token2's
+  // allow list has no room for the mock, so the relay refuses it.
+  const { startDnsServer } = await import("../../e2e/lib/dns.mjs");
+  const { startRelay } = await import("../../e2e/lib/relay.mjs");
+  dnsServer = await startDnsServer();
+  const r = await startRelay();
+  relay = { url: r.url, token: r.token(), refused: r.token({ allow: ["127.0.0.1:9"] }), close: r.close };
 }
 // SOURCES=indexed: node-lib.json in the SDK's indexed form for every process (harness.js).
 const srcQ = process.env.SOURCES === "indexed" ? "sources=indexed" : "";
 const url0 = "http://localhost:" + server.address().port + (projectMode ? "/test/project.html" : npmMode ? "/test/npm.html?runs=" + (process.env.RUNS ?? 2) + "&args=" + encodeURIComponent(JSON.stringify(installArgs)) + (buildMode ? "&build=" + encodeURIComponent(JSON.stringify(BUILD)) + (process.env.BUILD_TIMEOUT ? "&buildTimeout=" + process.env.BUILD_TIMEOUT : "") : "") + (process.env.MAX_THREADS ? "&maxThreads=" + process.env.MAX_THREADS : "") : "/test/page.html" + (netMode ? "?net=" + encodeURIComponent(origin) + (internet ? "" : "&internet=0") : "") + (process.env.ONLY ? (netMode ? "&" : "?") + "only=" + process.env.ONLY : "") + (process.env.TRACE ? (netMode || process.env.ONLY ? "&" : "?") + "debug=post" : ""));
-const url = srcQ ? url0 + (url0.includes("?") ? "&" : "?") + srcQ : url0;
+const url1 = netMode ? url0 + "&relay=" + encodeURIComponent(relay.url) + "&token=" + relay.token + "&token2=" + relay.refused + "&dns=127.0.0.1:" + dnsServer.port : url0;
+const url = srcQ ? url1 + (url1.includes("?") ? "&" : "?") + srcQ : url1;
 // ONLY=a,b: those cases.
 const only = process.env.ONLY?.split(",");
 const expected = (netMode ? netCases(origin).filter((c) => internet || !c.internet) : cases).filter((c) => !only || only.includes(c.name));
@@ -308,6 +349,7 @@ if (args[0] === "--serve") {
         continue;
       }
       failed += report(name, expected, results);
+      if (dnsServer) failed += dnsChecks(name, results);
       // TRACE=<file>: the binding stubs each case called ("call"), the bindings' missing properties it read ("missing").
       if (process.env.TRACE) {
         const stubs = {};
@@ -324,5 +366,7 @@ if (args[0] === "--serve") {
     }
   }
   server.close();
+  relay?.close();
+  dnsServer?.close();
   process.exit(failed ? 1 : 0);
 }
