@@ -211,6 +211,15 @@ every commit.
 
 ### Fixed
 
+- **WebKit: napi-rs wasm addons no longer run out of memory after 13 runs in a page**: a
+  `worker_threads` thread's `workerData` went through the controller's realm (the page), which kept it until its
+  garbage collection: the view of a wasm Memory that napi-rs loaders put there kept every Memory of every process that
+  had run, and WebKit reserves a shared Memory's maximum (their 4 GiB) and refuses one more with 15 alive: oxlint and
+  oxfmt failed with "Cannot find native binding" from the 14th run in a page on (Chromium: from the 124th). It now goes
+  on the thread's environment port, its ports with the start; on Firefox (which delivers no message on a port on its
+  way while its sender is blocked) as before. WebKit's limit on Memories alive at once stays (`docs/host-exec.md`,
+  "Known gaps").
+
 - **A guest agent that restarts no longer leaves the pod hanging**: when the agent's
   session ended (at a frame it could not read, as from an older SDK, or a crash), it killed the
   processes it ran, and its next session could not open the agent's port while a thread of the last
