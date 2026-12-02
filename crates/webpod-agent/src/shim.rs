@@ -771,4 +771,33 @@ mod tests {
         }
         std::fs::remove_dir_all(root).ok();
     }
+
+    /// node-fast's table (images/node-fast): the node workers a guest next's turbopack starts for
+    /// its loaders (next build's and next dev's), not a standalone build's server or next itself.
+    #[test]
+    fn node_fast_table() {
+        let root = std::env::temp_dir().join(format!("webpod-shim-node-fast-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("etc/webpod")).unwrap();
+        std::fs::write(
+            root.join("etc/webpod/host-exec.json"),
+            include_str!("../../../images/node-fast/add/etc/webpod/host-exec.json"),
+        )
+        .unwrap();
+        let pool = "pool_entry-[turbopack-node]_transforms_webpack-loaders_ts_21971j8nic2qx._.js";
+        for hit in [
+            format!("/workspace/app/.next/build/chunks/{pool}"),
+            format!("/workspace/app/.next/dev/build/chunks/{pool}"),
+            "/workspace/app/node_modules/node-gyp/bin/node-gyp.js".into(),
+        ] {
+            assert!(listed(&hit, &root, None).is_some(), "{hit}");
+        }
+        for miss in [
+            "/workspace/app/.next/standalone/server.js",
+            "/workspace/app/node_modules/next/dist/bin/next",
+            "/workspace/app/.next/server/app/page.js",
+        ] {
+            assert!(listed(miss, &root, None).is_none(), "{miss}");
+        }
+        std::fs::remove_dir_all(root).ok();
+    }
 }

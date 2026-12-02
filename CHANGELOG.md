@@ -119,6 +119,12 @@ every commit.
   DNS answers them with no data: they fail with node's `ENODATA` error now (`dns.reverse` with
   `ENOTFOUND`), as in the guest (`docs/host-exec.md`, "Known gaps").
 
+- **node-fast: what runs from `.next` stays on the host**: the image's fallback table
+  sends only the node workers of a guest next's Turbopack to the guest (`**/.next/build/chunks/**`,
+  `**/.next/dev/build/chunks/**`), not all of `.next` (0.2.1's `**/.next/**`): a standalone
+  build's `node.next/standalone/server.js` runs on the host (the bench's: 20 requests in 3.0 s; in
+  the guest it had not answered in 15 minutes).
+
 ### Fixed
 
 - **Host processes: watchers see a file renamed over another**: `sed -i` and editors
