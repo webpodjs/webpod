@@ -276,12 +276,6 @@ privileges: its OPFS and IndexedDB, same-origin requests with its cookies. So:
 
 The task that closes one updates this list when it is merged:
 
-- `vm` contexts (`vm.createContext`, `runInNewContext`, `runInContext`) are not there before 0.3.0: the
-  call throws `ERR_WEBPOD_HOST_UNSUPPORTED`, and the process falls back to the guest only when nothing
-  catches it. Test runners catch it, so node-fast's table sends jest to the guest (`jest`, `jest-worker`;
-  jest runs every test file in a context), and vitest's `jsdom` environment fails on the host: use
-  its `happy-dom` environment, or list `vitest` in `/workspace/.webpod/host-exec.json` for such a
-  project. Its node and `happy-dom` environments need no context and run on the host.
 - sass-embedded's compiler, a native program (Dart Sass on the Dart VM), runs in the guest: its
   asynchronous API (`compileAsync`, `compileStringAsync`: vite, sass-loader) works, more slowly
   than `sass`, and its synchronous API (`compile`, `compileString`) hangs. `sass` has the same API
