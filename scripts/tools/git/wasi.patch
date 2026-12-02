@@ -162,7 +162,7 @@
  	 * After we redirect standard output, we won't be able to use an ioctl
 --- a/run-command.c
 +++ b/run-command.c
-@@ -685,6 +685,30 @@
+@@ -685,6 +685,32 @@
  	 * In case of errors we must keep the promise to close FDs
  	 * that have been passed in via ->in and ->out.
  	 */
@@ -185,6 +185,8 @@
 +		close(cmd->in);
 +	if (cmd->out > 0)
 +		close(cmd->out);
++	if (cmd->err > 0)
++		close(cmd->err);
 +	failed_errno = cmd->silent_exec_failure ? ENOENT : ENOSYS;
 +	child_process_clear(cmd);
 +	errno = failed_errno;
@@ -193,7 +195,7 @@
  
  	need_in = !cmd->no_stdin && cmd->in < 0;
  	if (need_in) {
-@@ -1987,6 +2011,10 @@
+@@ -1987,6 +2013,10 @@
  int run_auto_maintenance(struct repository *r, int quiet)
  {
  	struct child_process maint = CHILD_PROCESS_INIT;
