@@ -9,6 +9,7 @@ import { impls } from "./impls.js";
 import { NAPI, NAPI_THREADS_NODE, napiRsWasm } from "./substitutes.js";
 import { linkModule } from "./esm-link.js";
 import { betterSqlite3Binding } from "./impl-better-sqlite3.js";
+import { extractZipBinding } from "./impl-extract-zip.js";
 
 const base = impls.process_methods;
 impls.process_methods = (ctx, b, ref) => {
@@ -73,6 +74,7 @@ impls.process_methods = (ctx, b, ref) => {
     // A binding written here, on host mode's own APIs (no package to fetch).
     if (sub.loader === "parcel-watcher") { module.exports = parcelWatcherBinding(ctx); return; }
     if (sub.loader === "better-sqlite3") { module.exports = betterSqlite3Binding(ctx, sub.version); return; }
+    if (sub.loader === "extract-zip") { module.exports = extractZipBinding(ctx); return; }
     // A project that declares swc wasm plugins, which @swc/wasm cannot run: to the guest now, before anything of the
     // program's happened (vite's plugin-react-swc transforms after its server listens: a fallback then ends with 70),
     // and not as an error @swc/core's loader would catch (forceFallback; after a side effect, in a thread or a child

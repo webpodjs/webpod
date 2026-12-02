@@ -117,6 +117,17 @@ every commit.
 
 ### Fixed
 
+- **Host processes: electron's install**: electron 43 and later extract their
+  download with @electron-internal/extract-zip, a napi-rs addon without a wasm build, which ended the
+  install (`install-electron` in electron-vite's `postinstall`: "Cannot find native binding", npm
+  exit 1). Host mode has its binding on the process's fs and zlib now: the same files, modes and
+  links as the native one, its refusals (a name with `..`, a symlink out of the destination or
+  through one, a bad CRC-32 or size) and its errors. electron-vite's template installs and builds on
+  the host as natively (`npm ci` 42 s in Chromium, 18 s natively; the 297 MB of `dist` the same).
+  The download needs a mirror with CORS headers (`docs/host-exec.md`, "Known gaps"). And a package's
+  install script that loads a native addon without a substitute before anything visible happened
+  now runs in the guest at once, whatever its loader catches.
+
 - **Host processes: watchers see a file renamed over another**: `sed -i` and editors
   that save through a temporary file rename it over the file. `fs.watch` of that file now reports it
   as inotify does (the watch was the old file's: `change`, then `rename`), node's recursive watch

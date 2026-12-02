@@ -70,6 +70,9 @@ export const NAPI = [
   // (impl-better-sqlite3.js), below the package's own lib/; 11.x-12.x's build/Release/better_sqlite3.node (prebuild-install
   // or node-gyp at install), 13.x's prebuilds/<target>.node.
   [/\/better-sqlite3\/(?:build\/(?:Release|Debug)\/better_sqlite3|prebuilds\/[^/]+)\.node$/, null, null, "better-sqlite3"],
+  // @electron-internal/extract-zip (napi-rs, all its prebuilds in the package, no wasm build): its binding on the
+  // process's fs and zlib (impl-extract-zip.js), nothing to fetch. electron's postinstall extracts its download with it.
+  [/\/@electron-internal\/extract-zip\/index\.[^/]+\.node$/, null, null, "extract-zip"],
   // sharp: no substitute here, its own loader goes on to @img/sharp-wasm32 (emnapi; npm installs it on every
   // platform) when the native addon does not load; null spares the registry lookup of the napi-rs rule below.
   [/\/@img\/sharp-[^/]+\/lib\/sharp-[^/]+\.node$/, null],
