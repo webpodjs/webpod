@@ -20,6 +20,7 @@
 import { impls } from "./impls.js";
 import { ACF_HINT, ACF_VERSION, acfEdits, applyEdits } from "./acf-rewrite.js";
 import { acfScan } from "./acf-scan.js";
+import { fastParser } from "./acorn-scopes.js";
 import "./acf-frame.js";
 
 // Files left as they are (not even scanned): big ones where no await matters to an AsyncLocalStorage, each with why.
@@ -68,7 +69,7 @@ impls.webpod_acf = (ctx) => {
 
   // The rewrite, cached. The cache: a directory per version of the rewrite, in it one file per source, named by its key.
   let acorn, cacheRoot, cacheDir, cacheOk;
-  const parse = (code, module) => (acorn ??= ctx.requireBuiltin("internal/deps/acorn/acorn/dist/acorn")).parse(code, { ecmaVersion: "latest", sourceType: module ? "module" : "script", allowHashBang: true, allowReturnOutsideFunction: !module, allowAwaitOutsideFunction: module });
+  const parse = (code, module) => fastParser(acorn ??= ctx.requireBuiltin("internal/deps/acorn/acorn/dist/acorn")).parse(code, { ecmaVersion: "latest", sourceType: module ? "module" : "script", allowHashBang: true, allowReturnOutsideFunction: !module, allowAwaitOutsideFunction: module });
   const hash = (s) => { let h1 = 0x811c9dc5, h2 = 0x01000193; for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); h1 = Math.imul(h1 ^ c, 16777619); h2 = Math.imul(h2 ^ c, 2246822519); } return (h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0"); };
   // Sources of 64 KB and more (the size the scan warms up for, acf-scan.js): a smaller one is rewritten in a few ms,
   // less than its cache file's 9P round trips cost in a cold pod.

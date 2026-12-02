@@ -14,6 +14,7 @@
 // With loader hooks (module.registerHooks, module.register, --experimental-loader), every module of a graph is
 // resolved and loaded through them, synchronously, and its source is the one they give (hookedLoad).
 import { impls } from "./impls.js";
+import { fastParser } from "./acorn-scopes.js";
 // The realm's own decoder (node's TextDecoder replaces the global during bootstrap).
 const td = new TextDecoder();
 const IMPORT_CALL = /\bimport\s*\(/;
@@ -649,7 +650,7 @@ Object.assign(impls, {
       return namespaceOf(m);
     };
 
-    const parseModule = (src) => acorn().parse(src, { ecmaVersion: "latest", sourceType: "module", allowHashBang: true, allowAwaitOutsideFunction: true });
+    const parseModule = (src) => fastParser(acorn()).parse(src, { ecmaVersion: "latest", sourceType: "module", allowHashBang: true, allowAwaitOutsideFunction: true });
     // A native module's AST, parsed for its wrapper and kept for its body.
     const asts = new Map();
     const astOf = (url) => { let a = asts.get(url); if (!a) asts.set(url, (a = parseModule(textOf(url)))); return a; };
@@ -800,7 +801,7 @@ Object.assign(impls, {
     const rewriteScript = (src, parent, out) => {
       if (!IMPORT_CALL.test(src)) return src;
       let ast;
-      try { ast = acorn().parse(src, { ecmaVersion: "latest", sourceType: "script", allowHashBang: true, allowReturnOutsideFunction: true, allowAwaitOutsideFunction: true }); } catch { return src; }
+      try { ast = fastParser(acorn()).parse(src, { ecmaVersion: "latest", sourceType: "script", allowHashBang: true, allowReturnOutsideFunction: true, allowAwaitOutsideFunction: true }); } catch { return src; }
       const edits = [], made = (n) => functionCallee(n, parent, edits);
       // Without a parent, undefined in its place: import(x, options) keeps its options.
       walk().simple(ast, { ImportExpression: (n) => { edits.push([n.start, n.source.start, "__wp_import("], [n.source.end, n.source.end, ", " + (parent ?? "undefined")]); }, NewExpression: made, CallExpression: made });
