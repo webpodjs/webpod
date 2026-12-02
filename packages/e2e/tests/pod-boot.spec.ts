@@ -170,6 +170,7 @@ for (const m of MODES) {
         expect(n.curlHttps.out).toContain('echo.webpod.test:');
       }
       expect(n.wgetHttps.code, n.wgetHttps.out).toBe(0); // NET-223
+      expect(n.gzipNoExpose.out.trim().split(/\s+/), n.gzipNoExpose.out).toEqual(['100000', '100000']); // NET-053
       expect(n.caKeyInGuest.out).toBe('0'); // NET-228
       expect(n.fetch).toEqual({ status: 200, body: '<h1 id="t">served by the guest</h1>' }); // NET-501
       expect(n.preview.title, JSON.stringify(n.preview)).toBe('served by the guest'); // NET-500
