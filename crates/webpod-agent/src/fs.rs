@@ -546,15 +546,28 @@ fn replay_create(path: &Path, between: impl FnOnce()) -> io::Result<()> {
 }
 
 /// A delete: the path is created and unlinked again (`IN_CREATE`, `IN_DELETE`), as long as it is
-/// still the file made here (one made at the path meanwhile stays). `between` runs while it
-/// exists (tests).
+/// still the file made here, as it was made: one made at the path meanwhile stays, and so does this
+/// one once another process opened it to write (`O_TRUNC` changes its ctime) or wrote to it, as a
+/// host process that writes the path again finds it. `between` runs while it exists (tests).
 fn replay_delete(path: &Path, between: impl FnOnce()) -> io::Result<()> {
     // Held open until the check, so that its inode number cannot be reused by another file.
     let file = OpenOptions::new().write(true).create_new(true).open(path)?;
     let mine = file.metadata()?;
     between();
     let now = fs::symlink_metadata(path)?;
-    if (now.dev(), now.ino()) == (mine.dev(), mine.ino()) {
+    let stamp = |m: &Metadata| {
+        (
+            m.dev(),
+            m.ino(),
+            m.len(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+        )
+    };
+    // Empty when it was made: one written before that look is another's already.
+    if mine.len() == 0 && stamp(&now) == stamp(&mine) {
         fs::remove_file(path)?;
     }
     drop(file);
@@ -757,6 +770,26 @@ mod tests {
         assert_eq!(fs::read(&p).unwrap(), b"new");
         // Exists already: nothing to replay.
         assert!(replay_delete(&p, || panic!("not created")).is_err());
+        fs::remove_file(&p).unwrap();
+        // Written meanwhile through the replay's own file (another process opened the path, which it
+        // found): that process's file stays.
+        replay_delete(&p, || fs::write(&p, b"host").unwrap()).unwrap();
+        assert_eq!(fs::read(&p).unwrap(), b"host");
+        fs::remove_file(&p).unwrap();
+        // Opened to write, nothing written yet: O_TRUNC marks it, it stays too.
+        let mut kept = None;
+        replay_delete(&p, || {
+            kept = Some(
+                OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(&p)
+                    .unwrap(),
+            )
+        })
+        .unwrap();
+        assert!(p.exists());
+        drop(kept);
         fs::remove_dir_all(&d).unwrap();
     }
 

@@ -284,9 +284,10 @@ watchdog, inotifywait) fire: modify -> `utimensat` with the current times (IN_AT
 changes); create of a file -> rename to `<path>.~wp`, link back, unlink `<path>.~wp`
 (IN_MOVED_FROM, IN_CREATE; a version written meanwhile stays); create of an empty directory ->
 rmdir + mkdir with its mode and owner (IN_CREATE|IN_ISDIR), of one with entries -> `utimensat`;
-delete -> create-exclusive then unlink (IN_CREATE + IN_DELETE). Batches are replayed in order, one
-at a time (docs/design/workspace-fs.md §3). The host should suppress the echo of these on its
-side. FsReplay is the same, answered with Result once its batch is done; a batch is skipped
+delete -> create-exclusive then unlink (IN_CREATE + IN_DELETE; not once another process opened
+that file to write or wrote to it). Batches are replayed in order, one at a time
+(docs/design/workspace-fs.md §3). The host should suppress the echo of these on its side.
+FsReplay is the same, answered with Result once its batch is done; a batch is skipped
 (answered at once) while no process in the guest has an inotify mark on that file system
 (`/proc/*/fdinfo`, read again after 50 ms when there was none, 200 ms when there was one): a
 watcher that starts later reads the tree as it then is.

@@ -177,7 +177,8 @@ if (npmMode) {
     console.log("native vite build: " + native.buildMs + " ms, dist " + native.dist.split("\n").length + " files");
   }
 }
-// --project: the project (node_modules too, symlinks skipped) and its commands, served at /test/fixture/.
+// --project: the project (node_modules too, symlinks skipped; executable files keep their mode) and its commands,
+// served at /test/fixture/.
 const projectMode = args.includes("--project");
 let projectCmds = null, projectNative = null;
 if (projectMode) {
@@ -187,7 +188,8 @@ if (projectMode) {
   const { lstatSync } = await import("node:fs");
   // PROJECT_SKIP=<regex>: paths (from the project's root, /node_modules/...) not packed (source maps, other platforms').
   const skip = process.env.PROJECT_SKIP ? new RegExp(process.env.PROJECT_SKIP) : null;
-  const files = {}, dirs = [];
+  // modes: the executable files' (an ELF a substitute replaces, a bin script: spawn finds only executable ones).
+  const files = {}, dirs = [], modes = {};
   const pack = (rel) => {
     for (const n of readdirSync(join(dir, rel))) {
       const r = rel ? rel + "/" + n : n;
@@ -197,6 +199,7 @@ if (projectMode) {
       if (st.isDirectory()) { dirs.push(r); pack(r); continue; }
       const b = readFileSync(join(dir, r)); const t = b.toString("utf8");
       files[r] = Buffer.from(t, "utf8").equals(b) ? t : { b64: b.toString("base64") };
+      if (st.mode & 0o111) modes[r] = st.mode & 0o777;
     }
   };
   pack("");
@@ -223,7 +226,7 @@ if (projectMode) {
     };
     walk("");
   }
-  writeFileSync(join(fixtureDir, "fixture.json"), JSON.stringify({ files, dirs, root: rootFiles }));
+  writeFileSync(join(fixtureDir, "fixture.json"), JSON.stringify({ files, dirs, modes, root: rootFiles }));
   writeFileSync(join(fixtureDir, "cmds.json"), JSON.stringify(projectCmds));
   // --with-npm: the local npm and corepack as the read-only tree at /usr/local/lib/node_modules (as --npm), with their bin
   // links, as the image's (scripts/release/build-assets.sh); a command's nativeArgs, when it has them, are what runs
@@ -266,6 +269,8 @@ let origin = null, proxy = null, dnsServer = null, relay = null;
 if (netMode) {
   const big = Buffer.alloc(5e6);
   for (let i = 0; i < big.length; i++) big[i] = (i * 31) & 255;
+  //: a gzip body with its Content-Length (38,889 bytes of text, 9,282 coded), as PyPI's JSON API answers.
+  const text = Array.from({ length: 4000 }, (_, i) => "line " + i).join("\n"), gz = (await import("node:zlib")).gzipSync(text);
   const target = createServer((req, res) => {
     const cors = { "access-control-allow-origin": "*", "access-control-allow-headers": "*", "access-control-allow-methods": "*", "access-control-expose-headers": "*" };
     if (req.method === "OPTIONS") { res.writeHead(204, cors).end(); return; }
@@ -276,6 +281,10 @@ if (netMode) {
       else if (u.pathname === "/echo") res.writeHead(200, { ...cors, "content-type": "text/plain" }).end(Buffer.concat(chunks));
       else if (u.pathname === "/json") res.writeHead(200, { ...cors, "content-type": "application/json" }).end(JSON.stringify({ ok: true, n: 42 }));
       else if (u.pathname === "/big") res.writeHead(200, { ...cors, "content-type": "application/octet-stream", "content-length": big.length }).end(big);
+      // ... its coding not exposed to the page (no Access-Control-Expose-Headers: the browser's fetch hands over
+      // Content-Length, not Content-Encoding), or exposed; and a body without coding whose length is not exposed either.
+      else if (u.pathname === "/gzip-length" || u.pathname === "/gzip-length-exposed") res.writeHead(200, { ...(u.pathname.endsWith("exposed") ? cors : { "access-control-allow-origin": "*" }), "content-type": "application/json", "content-encoding": "gzip", "content-length": gz.length }).end(gz);
+      else if (u.pathname === "/plain-length") res.writeHead(200, { "access-control-allow-origin": "*", "content-type": "text/plain", "content-length": Buffer.byteLength(text) }).end(text);
       // 2 MiB in 16 KiB writes 1 ms apart: the net Worker gets it in as many chunks, as from a registry.
       else if (u.pathname === "/chunks") {
         res.writeHead(200, { ...cors, "content-type": "application/octet-stream", "content-length": 128 * 16384 });
