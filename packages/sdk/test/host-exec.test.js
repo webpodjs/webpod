@@ -469,6 +469,10 @@ test("routeTopLevel", () => {
   assert.equal(routeTopLevel({ command: "node", args: ["a.js"], env: { NODE_OPTIONS: '--require "a b.js" --inspect' } }, ctx).reason, "node option --inspect (NODE_OPTIONS)");
   assert.equal(routeTopLevel({ command: "node", args: ["a.js"], env: { NODE_OPTIONS: "word --inspect" } }, ctx).reason, "node option --inspect (NODE_OPTIONS)");
   assert.equal(routeTopLevel({ command: "node", args: ["a.js"], env: { NODE_OPTIONS: '--require "a b.js" --no-warnings' } }, ctx).runner, "host");
+  // Options that print and exit: the host prints them (boot.js), on the command line; NODE_OPTIONS may not have them.
+  for (const args of [["--version"], ["-v"], ["--help"], ["-h", "a.js"], ["--completion-bash"]]) assert.equal(routeTopLevel({ command: "node", args }, ctx).runner, "host", args.join(" "));
+  assert.equal(routeTopLevel({ command: "node", args: ["--v8-options"] }, ctx).reason, "node option --v8-options");
+  assert.equal(routeTopLevel({ command: "node", args: ["a.js"], env: { NODE_OPTIONS: "--version" } }, ctx).reason, "node option --version (NODE_OPTIONS)");
 });
 
 test("the pool boots a Worker ahead; each process takes one and the pool refills", async () => {

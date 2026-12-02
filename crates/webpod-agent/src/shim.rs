@@ -81,6 +81,10 @@ const WITH_EQUALS: &[&str] = &[
     "--stack-size",
 ];
 
+/// Options that print and exit (host-exec's boot prints them as node does): on the command line only,
+/// NODE_OPTIONS may not have them. `--v8-options` prints the engine's flags: the guest's V8.
+const INFO: &[&str] = &["-v", "--version", "-h", "--help", "--completion-bash"];
+
 /// Where host mode stands for this command line: the script, or why it cannot run on the host.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Plan {
@@ -123,7 +127,13 @@ fn node_options_words(text: &str) -> Vec<String> {
 /// rest; this passes over it and checks the rest, so that in doubt the process runs in the guest.
 pub fn plan(args: &[String], node_options: Option<&str>, stdin_tty: bool) -> Plan {
     let mut eval = false;
-    let check = |opts: &[String], in_env: bool, eval: &mut bool| -> Result<Option<usize>, String> {
+    // --version and the like: nothing to run, no REPL nor stdin either.
+    let mut info = false;
+    let check = |opts: &[String],
+                 in_env: bool,
+                 eval: &mut bool,
+                 info: &mut bool|
+     -> Result<Option<usize>, String> {
         let mut i = 0;
         while i < opts.len() {
             let a = opts[i].as_str();
@@ -149,6 +159,8 @@ pub fn plan(args: &[String], node_options: Option<&str>, stdin_tty: bool) -> Pla
                 if !has_value {
                     i += 1;
                 }
+            } else if !in_env && !has_value && INFO.contains(&name) {
+                *info = true;
             } else if !(FLAGS.contains(&name) && !has_value
                 || WITH_EQUALS.contains(&name) && has_value)
             {
@@ -162,16 +174,16 @@ pub fn plan(args: &[String], node_options: Option<&str>, stdin_tty: bool) -> Pla
         Ok(None)
     };
     if let Some(env) = node_options {
-        if let Err(why) = check(&node_options_words(env), true, &mut eval) {
+        if let Err(why) = check(&node_options_words(env), true, &mut eval, &mut info) {
             return Plan::Guest(why);
         }
     }
-    match check(args, false, &mut eval) {
+    match check(args, false, &mut eval, &mut info) {
         Err(why) => Plan::Guest(why),
         Ok(Some(i)) if !eval && args.get(i).is_some_and(|s| s != "-") => Plan::Host {
             script: Some(args[i].clone()),
         },
-        Ok(_) if eval => Plan::Host { script: None },
+        Ok(_) if eval || info => Plan::Host { script: None },
         Ok(_) if stdin_tty => Plan::Guest("the REPL".into()),
         Ok(_) => Plan::Guest("a script on stdin".into()),
     }
@@ -416,6 +428,22 @@ mod tests {
             host(Some("app.js"))
         );
         assert_eq!(plan(&s(&["-e", "1"]), None, false), host(None));
+        assert_eq!(plan(&s(&["--version"]), None, true), host(None));
+        assert_eq!(plan(&s(&["-v"]), None, false), host(None));
+        assert_eq!(plan(&s(&["--help"]), None, true), host(None));
+        assert_eq!(
+            plan(&s(&["-h", "app.js"]), None, false),
+            host(Some("app.js"))
+        );
+        assert_eq!(plan(&s(&["--completion-bash"]), None, false), host(None));
+        assert!(matches!(
+            plan(&s(&["app.js"]), Some("--version"), false),
+            Plan::Guest(_)
+        ));
+        assert!(matches!(
+            plan(&s(&["--v8-options"]), None, false),
+            Plan::Guest(_)
+        ));
         assert_eq!(plan(&s(&["-p", "1+1"]), None, false), host(None));
         assert_eq!(plan(&s(&["--eval=1", "a"]), None, false), host(None));
         assert_eq!(

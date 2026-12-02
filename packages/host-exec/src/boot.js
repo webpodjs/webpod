@@ -63,7 +63,7 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
   run(thread ? "internal/bootstrap/switches/is_not_main_thread" : "internal/bootstrap/switches/is_main_thread");
   run(thread ? "internal/bootstrap/switches/does_not_own_process_state" : "internal/bootstrap/switches/does_own_process_state");
   ctx.fatal = (err, fromPromise) => fatal(ctx, err, fromPromise);
-  // node's SelectLoadMode: -e/-p run internal/main/eval_string, else the main module.
+  // node's SelectLoadMode: --help runs internal/main/print_help, -e/-p internal/main/eval_string, else the main module.
   const start = () => {
     const info = ctx.internalBinding("options").getCLIOptionsInfo();
     const env = thread ? { options: {} } : parseNodeOptions(ctx.host.env.NODE_OPTIONS, info);
@@ -74,12 +74,20 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
     const options = { ...env.options };
     for (const [k, v] of Object.entries(cli.options)) options[k] = Array.isArray(v) && Array.isArray(options[k]) ? [...options[k], ...v] : v;
     ctx.host.cli = { ...(ctx.host.cli ?? {}), ...options };
+    // node.cc's InitializeOncePerProcess: --version and --completion-bash print and exit before anything runs.
+    const printed = thread ? null : cli.options["--version"] ? process.version + "\n" : cli.options["--completion-bash"] ? bashCompletion(info) : null;
+    if (printed !== null) {
+      ctx.host.write(1, printed);
+      ctx.loop.exiting = true;
+      ctx.host.exit(0);
+      return;
+    }
     routeEsmLoader(ctx);
     redirectPackages(ctx);
     ctx.loop.callback(() => {
       if (env.error) { ctx.host.write(2, (ctx.host.argv[0] ?? "node") + ": " + env.error + "\n"); ctx.loop.exiting = true; ctx.host.exit(9); return; }
       if (!thread && !loadEnvFiles(ctx, cli.execArgv)) return;
-      run(thread ? "internal/main/worker_thread" : cli.main ?? mainId);
+      run(thread ? "internal/main/worker_thread" : cli.options["--help"] ? "internal/main/print_help" : cli.main ?? mainId);
     });
   };
   return { ctx, start };
@@ -348,6 +356,14 @@ export function parseNodeArgv(argv, info) {
     else if (a === "--trace-require-module" && i + 1 < rest.length) { options["--trace-require-module"] = rest[++i]; execArgv.push(rest[i]); }
   }
   return { argv: [exec, ...rest.slice(i)], execArgv, options, main };
+}
+
+/** node_options.cc GetBashCompletion: `node --completion-bash`, of the options node knows. */
+function bashCompletion({ options, aliases }) {
+  const names = [...options.keys(), ...aliases.keys()].filter((k) => k[0] !== "[");
+  return "_node_complete() {\n  local cur_word options\n  cur_word=\"${COMP_WORDS[COMP_CWORD]}\"\n  if [[ \"${cur_word}\" == -* ]] ; then\n" +
+    "    COMPREPLY=( $(compgen -W '" + names.join(" ") + "' -- \"${cur_word}\") )\n    return 0\n  else\n    COMPREPLY=( $(compgen -f \"${cur_word}\") )\n" +
+    "    return 0\n  fi\n}\ncomplete -o filenames -o nospace -o bashdefault -F _node_complete node node_g\n";
 }
 
 /**
