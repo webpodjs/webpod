@@ -1,7 +1,6 @@
 // next dev --webpack (NEXT_MODE=start: next start, after a native next build --webpack), then N concurrent requests
 // with their own x-id header and cookie: each page must see its own (headers() and cookies() read the request's
-// AsyncLocalStorage store, across awaits and timers). NO_AGENT=1: a connection per request (host sockets drop a
-// kept-alive one). NEXT_NODE_ARGS: node options for next (test/acf-native.mjs, the rewrite on native node).
+// AsyncLocalStorage store, across awaits and timers). NO_AGENT=1: a connection per request. NEXT_NODE_ARGS: node options for next (test/acf-native.mjs, the rewrite on native node).
 // In host mode (run.mjs --project, see README.md "AsyncLocalStorage"): PROJECT_SKIP the 97 MB native swc and source
 // maps, PROJECT_OVERLAY a stand-in package of @next/swc-linux-x64-{gnu,musl} (its .node any text: dlopen fails, next
 // goes on to wasm), NEXT_TEST_WASM_DIR next's wasm build (next would download it with npm through sh otherwise).

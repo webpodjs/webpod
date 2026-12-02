@@ -6,7 +6,6 @@
    "20"
   ],
   "env": {
-   "NO_AGENT": "1",
    "NEXT_TEST_WASM_DIR": "/workspace/app/node_modules/@next/swc-wasm-nodejs"
   },
   "timeoutMs": 600000
@@ -18,8 +17,7 @@
    "40"
   ],
   "env": {
-   "NEXT_MODE": "start",
-   "NO_AGENT": "1"
+   "NEXT_MODE": "start"
   },
   "timeoutMs": 300000
  },
@@ -31,7 +29,6 @@
   ],
   "env": {
    "NEXT_MODE": "start",
-   "NO_AGENT": "1",
    "WEBPOD_ACF": "0"
   },
   "timeoutMs": 300000
