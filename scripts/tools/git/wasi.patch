@@ -43,6 +43,66 @@
  	if (save_state(&stash))
  		oidclr(&stash, the_repository->hash_algo);
  
+--- a/entry.c
++++ b/entry.c
+@@ -83,9 +83,18 @@
+ 		die_errno("cannot rmdir '%s'", path->buf);
+ }
+ 
++#ifdef __wasi__
++/* the file to write is a regular file there already (see checkout_entry_ca) */
++static int rewrite_in_place;
++#endif
++
+ static int create_file(const char *path, unsigned int mode)
+ {
+ 	mode = (mode & 0100) ? 0777 : 0666;
++#ifdef __wasi__
++	if (rewrite_in_place)
++		return open(path, O_WRONLY | O_CREAT | O_TRUNC, mode);
++#endif
+ 	return open(path, O_WRONLY | O_CREAT | O_EXCL, mode);
+ }
+ 
+@@ -574,7 +583,18 @@
+ 			if (state->clone && S_ISLNK(ce->ce_mode))
+ 				return 0;
+ 			remove_subtree(&path);
+-		} else if (unlink(path.buf))
++		}
++#ifdef __wasi__
++		/*
++		 * WASI p1 cannot set mode bits: a regular file that stays one
++		 * is written over, keeping its mode (an executable's x bits,
++		 * which a new file would not have).
++		 */
++		else if (S_ISREG(st.st_mode) && st.st_nlink == 1 &&
++			 S_ISREG(ce->ce_mode))
++			rewrite_in_place = 1;
++#endif
++		else if (unlink(path.buf))
+ 			return error_errno("unable to unlink old '%s'", path.buf);
+ 	} else if (state->not_new)
+ 		return 0;
+@@ -586,10 +606,18 @@
+ 		ca = &ca_buf;
+ 	}
+ 
++#ifdef __wasi__
++	{
++		int ret = enqueue_checkout(ce, ca, nr_checkouts) ? write_entry(ce, path.buf, ca, state, 0, nr_checkouts) : 0;
++		rewrite_in_place = 0;
++		return ret;
++	}
++#else
+ 	if (!enqueue_checkout(ce, ca, nr_checkouts))
+ 		return 0;
+ 
+ 	return write_entry(ce, path.buf, ca, state, 0, nr_checkouts);
++#endif
+ }
+ 
+ void unlink_entry(const struct cache_entry *ce, const char *super_prefix)
 --- a/environment.c
 +++ b/environment.c
 @@ -325,7 +325,12 @@
