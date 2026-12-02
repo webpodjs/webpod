@@ -550,10 +550,15 @@ export class P9Vfs {
     if (pos < 0) f.pos += k;
     return k;
   }
+  // As node's readFileSync: the size its stat gave (no read after it: a round trip per module), or up to the end
+  // of a file whose size it does not know (0) or that is shorter now.
   readAll(fd) {
     const f = this.fd(fd);
-    let size = this.getattr(f.fid).size, buf = new Uint8Array(size || 4096), n = 0;
-    for (;;) {
+    const size = this.getattr(f.fid).size;
+    return this.readOn(fd, new Uint8Array(size || 4096), 0, size);
+  }
+  readOn(fd, buf, n, size) {
+    while (!size || n < size) {
       if (n === buf.length) { const nb = new Uint8Array(buf.length * 2); nb.set(buf); buf = nb; }
       const k = this.read(fd, buf, n, buf.length - n, -1);
       if (!k) break;
