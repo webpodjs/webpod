@@ -1,0 +1,152 @@
+--- a/builtin/merge.c
++++ b/builtin/merge.c
+@@ -400,11 +400,20 @@
+ 		die(_("read-tree failed"));
+ }
+ 
++#ifdef __wasi__
++/* the strategy left the index and the working tree alone (see cmd_merge) */
++static int untouched_by_strategy;
++#endif
++
+ static void restore_state(const struct object_id *head,
+ 			  const struct object_id *stash)
+ {
+ 	struct child_process cmd = CHILD_PROCESS_INIT;
+ 
++#ifdef __wasi__
++	if (untouched_by_strategy)
++		goto refresh_cache;
++#endif
+ 	reset_hard(head);
+ 
+ 	if (is_null_oid(stash))
+@@ -1777,6 +1786,21 @@
+ 	 * and/or recover from merge strategies bailing while leaving the
+ 	 * index and working tree polluted.
+ 	 */
++#ifdef __wasi__
++	/*
++	 * "git stash create" cannot run here. The strategies that run in this
++	 * process (ort, recursive, subtree) leave the index and the working
++	 * tree as they were when they cannot merge: with one of them alone
++	 * there is nothing to restore.
++	 */
++	if (use_strategies_nr == 1 &&
++	    (!strcmp(use_strategies[0]->name, "ort") ||
++	     !strcmp(use_strategies[0]->name, "recursive") ||
++	     !strcmp(use_strategies[0]->name, "subtree"))) {
++		oidclr(&stash, the_repository->hash_algo);
++		untouched_by_strategy = 1;
++	} else
++#endif
+ 	if (save_state(&stash))
+ 		oidclr(&stash, the_repository->hash_algo);
+ 
+--- a/environment.c
++++ b/environment.c
+@@ -325,7 +325,12 @@
+ 
+ 	/* This needs a better name */
+ 	if (!strcmp(var, "core.filemode")) {
++#ifdef __wasi__
++		/* WASI p1 has no mode bits: the index's modes are kept (as core.filemode=false does) */
++		cfg->trust_executable_bit = 0;
++#else
+ 		cfg->trust_executable_bit = git_config_bool(var, value);
++#endif
+ 		return 0;
+ 	}
+ 	if (!strcmp(var, "core.trustctime")) {
+@@ -769,7 +774,11 @@
+ 	cfg->protect_hfs = PROTECT_HFS_DEFAULT;
+ 	cfg->protect_ntfs = PROTECT_NTFS_DEFAULT;
+ 	cfg->ignore_case = 0;
++#ifdef __wasi__
++	cfg->trust_executable_bit = 0;
++#else
+ 	cfg->trust_executable_bit = 1;
++#endif
+ 	cfg->has_symlinks = platform_has_symlinks();
+ 	cfg->max_ce_namelen = INT_MAX / 2 - 1024;
+ 	cfg->branch_track = BRANCH_TRACK_REMOTE;
+--- a/git.c
++++ b/git.c
+@@ -867,6 +867,14 @@
+ 		 */
+ 		if (!done_alias)
+ 			handle_builtin(args);
++#ifdef __wasi__
++		/*
++		 * No processes to spawn it in: an alias of a builtin runs here
++		 * (one without "!" changes no environment, see handle_alias).
++		 */
++		else if (get_builtin(args->v[0]))
++			handle_builtin(args);
++#endif
+ 		else if (get_builtin(args->v[0])) {
+ 			struct child_process cmd = CHILD_PROCESS_INIT;
+ 			int err;
+--- a/pager.c
++++ b/pager.c
+@@ -159,6 +159,10 @@
+ 
+ 	if (!pager)
+ 		return;
++#ifdef __wasi__
++	/* no processes to run a pager in: the output is not paged */
++	return;
++#endif
+ 
+ 	/*
+ 	 * After we redirect standard output, we won't be able to use an ioctl
+--- a/run-command.c
++++ b/run-command.c
+@@ -1987,6 +1987,10 @@
+ int run_auto_maintenance(struct repository *r, int quiet)
+ {
+ 	struct child_process maint = CHILD_PROCESS_INIT;
++#ifdef __wasi__
++	/* no processes to run it in (git in the pod's guest does it) */
++	return 0;
++#endif
+ 	if (!prepare_auto_maintenance(r, quiet, &maint))
+ 		return 0;
+ 	return run_command(&maint);
+--- a/sequencer.c
++++ b/sequencer.c
+@@ -5321,6 +5321,16 @@
+ 			strvec_push(&child.args, "copy");
+ 			strvec_push(&child.args, "--for-rewrite=rebase");
+ 			/* we don't care if this copying failed */
++#ifdef __wasi__
++			/*
++			 * Notes are copied only with notes.rewriteRef: without
++			 * it the child does nothing (and cannot run here).
++			 */
++			if (!getenv("GIT_NOTES_REWRITE_REF") &&
++			    repo_config_get(r, "notes.rewriteRef"))
++				close(child.in);
++			else
++#endif
+ 			run_command(&child);
+ 
+ 			hook_opt.path_to_stdin = rebase_path_rewritten_list();
+--- a/setup.c
++++ b/setup.c
+@@ -2614,7 +2614,15 @@
+ 	/* Check filemode trustability */
+ 	repo_git_path_replace(repo, &path, "config");
+ 	filemode = TEST_FILEMODE;
++#ifdef __wasi__
++	/*
++	 * WASI p1 has no mode bits, but the file system has (git in the pod's
++	 * guest uses the same repository): what git there writes.
++	 */
++	if (0) {
++#else
+ 	if (TEST_FILEMODE && !lstat(path.buf, &st1)) {
++#endif
+ 		struct stat st2;
+ 		filemode = (!chmod(path.buf, st1.st_mode ^ S_IXUSR) &&
+ 				!lstat(path.buf, &st2) &&

@@ -1,0 +1,2868 @@
+{
+  "env": {
+    "HOME": "${dir}/home",
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_AUTHOR_DATE": "1700000000 +0000",
+    "GIT_COMMITTER_DATE": "1700000000 +0000",
+    "TZ": "UTC",
+    "LC_ALL": "C"
+  },
+  "files": {
+    "README.md": "# demo\n\nA small project to try git on.\n\nIt has sources in src/ and documents in docs/.\n",
+    "src/main.c": "#include <stdio.h>\n#include \"util.h\"\n\nint main(void) {\n  /* TODO: read the arguments */\n  printf(\"%d\\n\", add(2, 3));\n  return 0;\n}\n",
+    "src/util.c": "#include \"util.h\"\n\nint add(int a, int b) { return a + b; }\nint sub(int a, int b) { return a - b; }\n",
+    "src/util.h": "int add(int a, int b);\nint sub(int a, int b);\n",
+    "docs/guide.md": "# Guide\n\nBuild with `cc src/*.c`.\n\nTodo: write more of this guide.\n",
+    "bin.dat": "\u0000\u0001\u0002GIT\u0000binary\u0000 data\n",
+    ".gitignore": "*.log\nbuild/\nhome/\n*.patch\n",
+    "app.log": "a log line\n",
+    "build/out.o": "object\n",
+    "home/.gitconfig": "[user]\n\tname = Test User\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n[alias]\n\tst = status --short --branch\n\tlg = log --oneline --graph --all\n[core]\n\tabbrev = 12\n",
+    "feat.patch": "diff --git a/src/main.c b/src/main.c\nindex 107a0a6..a882ebb 100644\n--- a/src/main.c\n+++ b/src/main.c\n@@ -2,7 +2,8 @@\n #include \"util.h\"\n \n int main(void) {\n-  /* TODO: read the arguments */\n+  /* the arguments are not read yet */\n+  puts(\"feature\");\n   printf(\"%d\\n\", add(2, 3));\n   return 0;\n }\n",
+    "conflict.patch": "diff --git a/src/main.c b/src/main.c\nindex 107a0a6..5dc067d 100644\n--- a/src/main.c\n+++ b/src/main.c\n@@ -2,7 +2,7 @@\n #include \"util.h\"\n \n int main(void) {\n-  /* TODO: read the arguments */\n+  /* arguments: none */\n   printf(\"%d\\n\", add(2, 3));\n   return 0;\n }\n",
+    "readme.patch": "diff --git a/README.md b/README.md\nindex d49cd4c..48f69b3 100644\n--- a/README.md\n+++ b/README.md\n@@ -1,5 +1,8 @@\n # demo\n \n-A small project to try git on.\n+A small project to try git on, now with a feature list.\n+\n+- adds numbers\n+- subtracts numbers\n \n It has sources in src/ and documents in docs/.\n",
+    "guide.patch": "diff --git a/docs/guide.md b/docs/guide.md\nindex b7bb822..5ab03d7 100644\n--- a/docs/guide.md\n+++ b/docs/guide.md\n@@ -2,4 +2,4 @@\n \n Build with `cc src/*.c`.\n \n-Todo: write more of this guide.\n+Todo: write more of this guide (soon).\n"
+  },
+  "cases": [
+    {
+      "name": "version",
+      "cmd": [
+        "git",
+        "version"
+      ]
+    },
+    {
+      "name": "init",
+      "cmd": [
+        "git",
+        "init"
+      ],
+      "verify": [
+        [
+          "git",
+          "config",
+          "--local",
+          "--list"
+        ],
+        [
+          "git",
+          "symbolic-ref",
+          "HEAD"
+        ],
+        [
+          "git",
+          "fsck",
+          "--strict",
+          "--no-dangling"
+        ]
+      ]
+    },
+    {
+      "name": "init-layout",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "rev-parse",
+        "--git-dir",
+        "--show-toplevel",
+        "--is-inside-work-tree",
+        "--is-bare-repository",
+        "--git-path",
+        "hooks/pre-commit.sample"
+      ]
+    },
+    {
+      "name": "init-bare",
+      "files": false,
+      "cmd": [
+        "git",
+        "init",
+        "--bare",
+        "-b",
+        "trunk",
+        "r.git"
+      ],
+      "verify": [
+        [
+          "git",
+          "-C",
+          "r.git",
+          "config",
+          "--list"
+        ],
+        [
+          "git",
+          "-C",
+          "r.git",
+          "rev-parse",
+          "--is-bare-repository"
+        ]
+      ]
+    },
+    {
+      "name": "add-commit",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ]
+      ],
+      "cmd": [
+        "git",
+        "commit",
+        "-m",
+        "initial"
+      ],
+      "verify": [
+        [
+          "git",
+          "fsck",
+          "--strict",
+          "--no-dangling"
+        ],
+        [
+          "git",
+          "log",
+          "--format=%H %T %an <%ae> %s"
+        ],
+        [
+          "git",
+          "ls-files",
+          "--stage"
+        ]
+      ]
+    },
+    {
+      "name": "log-stat",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "-c",
+          "feat"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "log",
+        "--stat",
+        "--format=fuller"
+      ]
+    },
+    {
+      "name": "log-formats",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "-c",
+          "feat"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "main"
+        ],
+        [
+          "git",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "log",
+        "--all",
+        "--format=%h %p %an <%ae> %ad %d %s",
+        "--date=iso-strict"
+      ]
+    },
+    {
+      "name": "log-graph-alias",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "-c",
+          "feat"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "main"
+        ],
+        [
+          "git",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "lg"
+      ]
+    },
+    {
+      "name": "status-clean",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "status"
+      ]
+    },
+    {
+      "name": "status-modified",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "rm",
+          "-q",
+          "--cached",
+          "src/util.h"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "status"
+      ]
+    },
+    {
+      "name": "status-porcelain",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "status",
+        "--porcelain=v2",
+        "--branch",
+        "--ignored",
+        "-uall"
+      ]
+    },
+    {
+      "name": "diff",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "apply",
+          "readme.patch"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "diff"
+      ]
+    },
+    {
+      "name": "diff-stat-word",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "apply",
+          "readme.patch"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "diff",
+        "--stat",
+        "--numstat",
+        "--word-diff"
+      ]
+    },
+    {
+      "name": "diff-cached-binary",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ]
+      ],
+      "cmd": [
+        "git",
+        "diff",
+        "--cached",
+        "--",
+        "bin.dat",
+        "README.md"
+      ]
+    },
+    {
+      "name": "diff-commits",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "-c",
+          "feat"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "main"
+        ],
+        [
+          "git",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "diff",
+        "main",
+        "feat"
+      ]
+    },
+    {
+      "name": "show-binary",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "cat-file",
+        "-p",
+        "HEAD:bin.dat"
+      ]
+    },
+    {
+      "name": "show",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "-c",
+          "feat"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "show",
+        "--format=raw",
+        "HEAD"
+      ]
+    },
+    {
+      "name": "branch",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "-c",
+          "feat"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "main"
+        ],
+        [
+          "git",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "branch",
+        "-avv"
+      ]
+    },
+    {
+      "name": "switch",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "-c",
+          "feat"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "checkout",
+        "main"
+      ],
+      "stderr": true,
+      "verify": [
+        [
+          "git",
+          "status",
+          "--short",
+          "--branch"
+        ],
+        [
+          "git",
+          "diff",
+          "--stat",
+          "feat"
+        ]
+      ]
+    },
+    {
+      "name": "checkout-file",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "checkout",
+        "--",
+        "src/main.c"
+      ],
+      "verify": [
+        [
+          "git",
+          "status",
+          "--short"
+        ]
+      ]
+    },
+    {
+      "name": "merge-ff",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "-c",
+          "feat"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "main"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "merge",
+        "feat"
+      ],
+      "verify": [
+        [
+          "git",
+          "log",
+          "--oneline",
+          "--graph"
+        ],
+        [
+          "git",
+          "fsck",
+          "--strict",
+          "--no-dangling"
+        ]
+      ]
+    },
+    {
+      "name": "merge-3way",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "-c",
+          "feat"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "main"
+        ],
+        [
+          "git",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "merge",
+        "--no-edit",
+        "feat"
+      ],
+      "verify": [
+        [
+          "git",
+          "log",
+          "--oneline",
+          "--graph",
+          "--format=%H %P %s"
+        ],
+        [
+          "git",
+          "status",
+          "--short"
+        ],
+        [
+          "git",
+          "fsck",
+          "--strict",
+          "--no-dangling"
+        ]
+      ]
+    },
+    {
+      "name": "merge-conflict",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "-c",
+          "feat"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "main"
+        ],
+        [
+          "git",
+          "apply",
+          "conflict.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "main: say there are no arguments"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "merge",
+        "feat"
+      ],
+      "stderr": true,
+      "verify": [
+        [
+          "git",
+          "status"
+        ],
+        [
+          "git",
+          "diff"
+        ],
+        [
+          "git",
+          "ls-files",
+          "--stage",
+          "--",
+          "src/main.c"
+        ]
+      ]
+    },
+    {
+      "name": "merge-local-changes",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "-c",
+          "feat"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "main"
+        ],
+        [
+          "git",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ],
+        [
+          "git",
+          "apply",
+          "guide.patch"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "merge",
+        "--no-edit",
+        "feat"
+      ],
+      "verify": [
+        [
+          "git",
+          "status",
+          "--short"
+        ],
+        [
+          "git",
+          "diff"
+        ],
+        [
+          "git",
+          "log",
+          "--format=%H %P %s"
+        ],
+        [
+          "git",
+          "fsck",
+          "--strict",
+          "--no-dangling"
+        ]
+      ]
+    },
+    {
+      "name": "merge-local-overwritten",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "-c",
+          "feat"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "main"
+        ],
+        [
+          "git",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ],
+        [
+          "git",
+          "apply",
+          "conflict.patch"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "merge",
+        "--no-edit",
+        "feat"
+      ],
+      "stderr": true,
+      "verify": [
+        [
+          "git",
+          "status",
+          "--short"
+        ],
+        [
+          "git",
+          "diff"
+        ],
+        [
+          "git",
+          "log",
+          "--format=%H %s"
+        ]
+      ]
+    },
+    {
+      "name": "symlink",
+      "extra": {
+        "link": {
+          "symlink": "src/main.c"
+        }
+      },
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "ls-files",
+        "-s",
+        "link"
+      ],
+      "verify": [
+        [
+          "git",
+          "cat-file",
+          "-p",
+          "HEAD:link"
+        ],
+        [
+          "git",
+          "status",
+          "--short"
+        ]
+      ]
+    },
+    {
+      "name": "rebase",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "-c",
+          "feat"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "main"
+        ],
+        [
+          "git",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "feat"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "rebase",
+        "main"
+      ],
+      "stderr": true,
+      "verify": [
+        [
+          "git",
+          "log",
+          "--format=%H %P %s"
+        ],
+        [
+          "git",
+          "status",
+          "--short",
+          "--branch"
+        ],
+        [
+          "git",
+          "fsck",
+          "--strict",
+          "--no-dangling"
+        ]
+      ]
+    },
+    {
+      "name": "cherry-pick",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "-c",
+          "feat"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "main"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "cherry-pick",
+        "feat"
+      ],
+      "verify": [
+        [
+          "git",
+          "log",
+          "--format=%H %s"
+        ],
+        [
+          "git",
+          "fsck",
+          "--strict",
+          "--no-dangling"
+        ]
+      ]
+    },
+    {
+      "name": "revert",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "-c",
+          "feat"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "revert",
+        "--no-edit",
+        "HEAD"
+      ],
+      "verify": [
+        [
+          "git",
+          "log",
+          "--format=%H %s%n%b"
+        ],
+        [
+          "git",
+          "diff",
+          "--stat",
+          "HEAD~2"
+        ]
+      ]
+    },
+    {
+      "name": "grep",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "grep",
+        "-n",
+        "-i",
+        "todo"
+      ]
+    },
+    {
+      "name": "grep-count",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "grep",
+        "-c",
+        "-e",
+        "int",
+        "--and",
+        "-e",
+        "b",
+        "--",
+        "src"
+      ]
+    },
+    {
+      "name": "grep-none",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "grep",
+        "nothing-matches-this"
+      ]
+    },
+    {
+      "name": "tag",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "-c",
+          "feat"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "tag",
+          "-a",
+          "v1.0",
+          "-m",
+          "release one",
+          "HEAD~1"
+        ],
+        [
+          "git",
+          "tag",
+          "light"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "tag",
+        "-n",
+        "--list"
+      ],
+      "verify": [
+        [
+          "git",
+          "describe",
+          "--tags",
+          "--long"
+        ],
+        [
+          "git",
+          "show-ref",
+          "--tags",
+          "-d"
+        ],
+        [
+          "git",
+          "fsck",
+          "--strict",
+          "--no-dangling"
+        ]
+      ]
+    },
+    {
+      "name": "describe",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "-c",
+          "feat"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "tag",
+          "-a",
+          "v1.0",
+          "-m",
+          "release one",
+          "HEAD~1"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "describe"
+      ]
+    },
+    {
+      "name": "reset-hard",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "-c",
+          "feat"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "reset",
+        "--hard",
+        "HEAD~1"
+      ],
+      "verify": [
+        [
+          "git",
+          "log",
+          "--oneline"
+        ],
+        [
+          "git",
+          "status",
+          "--short"
+        ]
+      ]
+    },
+    {
+      "name": "reset-soft",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "-c",
+          "feat"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "reset",
+        "--soft",
+        "HEAD~1"
+      ],
+      "verify": [
+        [
+          "git",
+          "status",
+          "--short"
+        ],
+        [
+          "git",
+          "diff",
+          "--cached",
+          "--stat"
+        ]
+      ]
+    },
+    {
+      "name": "reset-mixed",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "-c",
+          "feat"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "reset",
+        "HEAD~1"
+      ],
+      "verify": [
+        [
+          "git",
+          "status",
+          "--short"
+        ]
+      ]
+    },
+    {
+      "name": "mv-rm",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "mv",
+          "docs/guide.md",
+          "docs/manual.md"
+        ],
+        [
+          "git",
+          "rm",
+          "-q",
+          "src/util.h"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "status",
+        "--short"
+      ],
+      "verify": [
+        [
+          "git",
+          "diff",
+          "--cached",
+          "-M",
+          "--stat"
+        ]
+      ]
+    },
+    {
+      "name": "commit-amend",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "-c",
+          "feat"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "commit",
+        "--amend",
+        "-m",
+        "feature: print a line (amended)"
+      ],
+      "verify": [
+        [
+          "git",
+          "log",
+          "--format=%H %s"
+        ],
+        [
+          "git",
+          "fsck",
+          "--strict",
+          "--no-dangling"
+        ]
+      ]
+    },
+    {
+      "name": "subdir-status",
+      "cwd": "src",
+      "before": [
+        [
+          "git",
+          "-C",
+          "..",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "-C",
+          "..",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "-C",
+          "..",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "-C",
+          "..",
+          "apply",
+          "feat.patch",
+          "readme.patch"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "status",
+        "--short"
+      ]
+    },
+    {
+      "name": "subdir-add",
+      "cwd": "src",
+      "before": [
+        [
+          "git",
+          "-C",
+          "..",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "-C",
+          "..",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "-C",
+          "..",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "-C",
+          "..",
+          "apply",
+          "feat.patch",
+          "readme.patch"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "add",
+        "main.c"
+      ],
+      "verify": [
+        [
+          "git",
+          "status",
+          "--short"
+        ],
+        [
+          "git",
+          "rev-parse",
+          "--show-prefix",
+          "--show-cdup"
+        ]
+      ]
+    },
+    {
+      "name": "subdir-log-relative",
+      "cwd": "src",
+      "before": [
+        [
+          "git",
+          "-C",
+          "..",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "-C",
+          "..",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "-C",
+          "..",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "-C",
+          "..",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "feature"
+        ],
+        [
+          "git",
+          "-C",
+          "..",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "readme"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "log",
+        "--oneline",
+        "--name-status",
+        "--",
+        "main.c",
+        "../README.md"
+      ]
+    },
+    {
+      "name": "gitignore",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "check-ignore",
+        "-v",
+        "app.log",
+        "build/out.o",
+        "README.md",
+        "x.patch"
+      ]
+    },
+    {
+      "name": "status-ignored",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "status",
+        "--ignored",
+        "--short"
+      ]
+    },
+    {
+      "name": "config-global",
+      "files": false,
+      "extra": {
+        "home/.gitconfig": "[user]\n\tname = Test User\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n[alias]\n\tst = status --short --branch\n\tlg = log --oneline --graph --all\n[core]\n\tabbrev = 12\n"
+      },
+      "cmd": [
+        "git",
+        "config",
+        "--global",
+        "--list",
+        "--show-origin"
+      ]
+    },
+    {
+      "name": "config-write",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "config",
+          "test.key",
+          "one"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "config",
+        "test.key",
+        "two"
+      ],
+      "verify": [
+        [
+          "git",
+          "config",
+          "--local",
+          "--list"
+        ],
+        [
+          "git",
+          "config",
+          "--global",
+          "--get-regexp",
+          "alias"
+        ]
+      ]
+    },
+    {
+      "name": "config-global-write",
+      "files": false,
+      "extra": {
+        "home/.gitconfig": "[user]\n\tname = Test User\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n[alias]\n\tst = status --short --branch\n\tlg = log --oneline --graph --all\n[core]\n\tabbrev = 12\n"
+      },
+      "cmd": [
+        "git",
+        "config",
+        "--global",
+        "alias.co",
+        "checkout"
+      ],
+      "verify": [
+        [
+          "git",
+          "config",
+          "--global",
+          "--list",
+          "--show-origin"
+        ]
+      ]
+    },
+    {
+      "name": "config-env-identity",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ]
+      ],
+      "env": {
+        "GIT_AUTHOR_NAME": "Env Author",
+        "GIT_AUTHOR_EMAIL": "env@example.com",
+        "GIT_COMMITTER_NAME": "Env Committer",
+        "GIT_COMMITTER_EMAIL": "committer@example.com"
+      },
+      "cmd": [
+        "git",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "from the environment"
+      ],
+      "verify": [
+        [
+          "git",
+          "log",
+          "-1",
+          "--format=%an <%ae> / %cn <%ce> %H"
+        ]
+      ]
+    },
+    {
+      "name": "blame",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "-c",
+          "feat"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "main"
+        ],
+        [
+          "git",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "blame",
+        "-s",
+        "README.md"
+      ]
+    },
+    {
+      "name": "shortlog",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "-c",
+          "feat"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "main"
+        ],
+        [
+          "git",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "shortlog",
+        "-sne",
+        "--all"
+      ]
+    },
+    {
+      "name": "archive-tar",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "-c",
+          "feat"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "archive",
+        "--format=tar",
+        "--prefix=demo/",
+        "HEAD"
+      ]
+    },
+    {
+      "name": "archive-zip",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "-c",
+          "feat"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "archive",
+        "--format=zip",
+        "-o",
+        "demo.zip",
+        "HEAD"
+      ],
+      "verify": [
+        [
+          "git",
+          "hash-object",
+          "demo.zip"
+        ]
+      ]
+    },
+    {
+      "name": "hash-object-stdin",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ]
+      ],
+      "stdin": "hello from stdin\n",
+      "cmd": [
+        "git",
+        "hash-object",
+        "-w",
+        "--stdin"
+      ],
+      "verify": [
+        [
+          "git",
+          "cat-file",
+          "-p",
+          "f7cc0c2e3c3d7371e2e6539f99a084176133509a"
+        ]
+      ]
+    },
+    {
+      "name": "commit-message-stdin",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ]
+      ],
+      "stdin": "feature from stdin\n\nThe body of the message.\n",
+      "cmd": [
+        "git",
+        "commit",
+        "-a",
+        "-F",
+        "-"
+      ],
+      "verify": [
+        [
+          "git",
+          "log",
+          "-1",
+          "--format=%H%n%B"
+        ]
+      ]
+    },
+    {
+      "name": "apply-stdin",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ]
+      ],
+      "stdin": "diff --git a/src/main.c b/src/main.c\nindex 107a0a6..a882ebb 100644\n--- a/src/main.c\n+++ b/src/main.c\n@@ -2,7 +2,8 @@\n #include \"util.h\"\n \n int main(void) {\n-  /* TODO: read the arguments */\n+  /* the arguments are not read yet */\n+  puts(\"feature\");\n   printf(\"%d\\n\", add(2, 3));\n   return 0;\n }\n",
+      "cmd": [
+        "git",
+        "apply",
+        "-v"
+      ],
+      "stderr": true,
+      "verify": [
+        [
+          "git",
+          "diff",
+          "--stat"
+        ]
+      ]
+    },
+    {
+      "name": "many-add",
+      "files": false,
+      "extra": {
+        "home/.gitconfig": "[user]\n\tname = Test User\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n[alias]\n\tst = status --short --branch\n\tlg = log --oneline --graph --all\n[core]\n\tabbrev = 12\n"
+      },
+      "many": {
+        "dir": "m",
+        "count": 2000
+      },
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "add",
+        "."
+      ],
+      "verify": [
+        [
+          "git",
+          "write-tree"
+        ],
+        [
+          "git",
+          "ls-files",
+          "--stage",
+          "--",
+          "m/f1999.txt"
+        ]
+      ]
+    },
+    {
+      "name": "many-status",
+      "files": false,
+      "many": {
+        "dir": "m",
+        "count": 2000
+      },
+      "extra": {
+        "home/.gitconfig": "[user]\n\tname = Test User\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n[alias]\n\tst = status --short --branch\n\tlg = log --oneline --graph --all\n[core]\n\tabbrev = 12\n",
+        "m/new.txt": "new\n"
+      },
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "m/f*"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "2000 files"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "status",
+        "--short"
+      ]
+    },
+    {
+      "name": "many-commit",
+      "files": false,
+      "extra": {
+        "home/.gitconfig": "[user]\n\tname = Test User\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n[alias]\n\tst = status --short --branch\n\tlg = log --oneline --graph --all\n[core]\n\tabbrev = 12\n"
+      },
+      "many": {
+        "dir": "m",
+        "count": 2000
+      },
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ]
+      ],
+      "cmd": [
+        "git",
+        "commit",
+        "-q",
+        "-m",
+        "2000 files"
+      ],
+      "verify": [
+        [
+          "git",
+          "log",
+          "--format=%H %T"
+        ],
+        [
+          "git",
+          "fsck",
+          "--strict",
+          "--no-dangling"
+        ]
+      ]
+    },
+    {
+      "name": "not-a-repository",
+      "files": false,
+      "stderr": true,
+      "env": {
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM": "1"
+      },
+      "cmd": [
+        "git",
+        "status"
+      ]
+    },
+    {
+      "name": "unknown-revision",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ]
+      ],
+      "stderr": true,
+      "cmd": [
+        "git",
+        "show",
+        "no-such-rev"
+      ]
+    },
+    {
+      "name": "unknown-command",
+      "stderr": true,
+      "cmd": [
+        "git",
+        "nosuchcommand"
+      ]
+    },
+    {
+      "name": "nothing-to-commit",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "commit",
+        "-m",
+        "nothing"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,75 @@
+{
+  "name": "git",
+  "version": "2.56.1",
+  "revision": 1,
+  "title": "Git",
+  "summary": "the distributed version control system",
+  "license": "GPL-2.0-only AND LGPL-2.1-or-later AND BSD-3-Clause AND MIT AND Zlib",
+  "homepage": "https://git-scm.com",
+  "source": {
+    "url": "https://www.kernel.org/pub/software/scm/git/git-2.56.1.tar.gz",
+    "sha256": "fd0c0495427dc9ac445fdced8e36bb5eb6f233a14da5db3c6dfd8dcfa7f85761"
+  },
+  "bundles": [
+    {
+      "name": "zlib",
+      "version": "1.3.2",
+      "license": "Zlib",
+      "source": "https://github.com/madler/zlib/releases/download/v1.3.2/zlib-1.3.2.tar.gz",
+      "sha256": "bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16"
+    }
+  ],
+  "notes": [
+    "Built from the release tarball with zlib, without HTTP(S) (curl, expat), OpenSSL, Perl, Python, Tcl/Tk, translations, iconv, threads or mmap: git's local commands (init, add, commit, status, diff, log, branch, switch, checkout, merge, rebase, cherry-pick, revert, reset, tag, grep, blame, archive, ...) give what a native git of the same source does.",
+    "No processes in WASI preview 1: what git runs as another program fails, as git reports it: remotes (clone, fetch, push, pull, ls-remote on any transport), hooks, editors (commit without -m or -F), credential helpers, gpg signing, `!` aliases, `stash`, `gc`, `repack`, `worktree`, `submodule` and git's shell-script commands. The manifest's `guest` list sends the commands that always need them to the guest.",
+    "What git would run as a child of its own runs in its process instead (`wasi.patch`): aliases of git's commands, and merge's saved state, not needed with one strategy that runs in git's process (ort, recursive, subtree). There is no auto maintenance, rebase copies notes only with `notes.rewriteRef`, and the output is never paged.",
+    "No mode bits in WASI preview 1: the index's modes are kept, as with core.filemode=false (a new executable is added as 100644); `git init` writes core.filemode=true, as git on the pod's file system does. chmod has nothing to change.",
+    "The templates (`share/git-core/templates`) and exec path are found from argv[0] (RUNTIME_PREFIX; the manifest gives `${pkg}/bin/git`); the system config (/etc/gitconfig) is not read (GIT_CONFIG_NOSYSTEM). Local time is UTC (wasi-libc has no time zones).",
+    "GPL-2.0: the complete source (the release tarball, zlib's and the recipe) is `webpodjs-tool-git-<version>-source.tar`, made by the same build and published with the package."
+  ],
+  "webpod": {
+    "abi": "wasip1",
+    "commands": {
+      "git": {
+        "wasm": "bin/git.wasm",
+        "argv0": "${pkg}/bin/git",
+        "cwd": "chdir",
+        "env": {
+          "GIT_CONFIG_NOSYSTEM": "1"
+        }
+      }
+    },
+    "needs": {
+      "stdin": true
+    },
+    "guest": [
+      "clone",
+      "fetch",
+      "pull",
+      "push",
+      "ls-remote",
+      "submodule",
+      "stash",
+      "gc",
+      "maintenance",
+      "repack",
+      "worktree",
+      "send-email",
+      "request-pull",
+      "difftool",
+      "mergetool",
+      "filter-branch",
+      "subtree",
+      "instaweb",
+      "help",
+      "--help",
+      "-S",
+      "--gpg-sign",
+      "-i",
+      "--interactive",
+      "--exec",
+      "-e",
+      "--edit"
+    ]
+  }
+}
