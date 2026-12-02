@@ -40,3 +40,12 @@ patch(glue, "\t\t\t\tif (!listensock.server || !listensock.pending.length) {\n\t
 // connect() as the asyncify build has it wherever JSPI is too: its asynchronous one is for the JSPI build only (the
 // asyncify build cannot suspend in it: a connection in a browser's host process trapped, "unreachable").
 patch(glue, "\t\t */ if (!('Suspending' in WebAssembly)) {", "\t\t */ if (true) {");
+// A connection to php -S that closes before php-wasm's proxy has its WebSocket to PHP open (a port check, a browser's
+// preconnect) closed that WebSocket while connecting, whose "closed before the connection was established" error
+// nothing listened for: the server process died. Now the error ends the connection only.
+patch("@php-wasm/node/index.js", '    wsTarget.binaryType = "arraybuffer";\n', '    wsTarget.binaryType = "arraybuffer";\n    wsTarget.on("error", () => tcpSource.destroy());\n');
+// ... and php -S's accept() of such a connection, whose socket node has already destroyed (no remoteAddress), took
+// its peer's address as undefined (lookup_name: "Cannot read properties of undefined"): the server died. The address
+// is 0.0.0.0 then; PHP reads the connection's end.
+patch(glue, "\t\t\t\t\t\taddr = ws._socket.remoteAddress;\n\t\t\t\t\t\tport = ws._socket.remotePort;\n",
+  "\t\t\t\t\t\taddr = ws._socket.remoteAddress ?? '0.0.0.0';\n\t\t\t\t\t\tport = ws._socket.remotePort ?? 0;\n");

@@ -47,7 +47,8 @@
     "run.php": "<?php\nrequire __DIR__ . \"/vendor/autoload.php\";\necho \\Demo\\Greet\\Greeter::hello(\"app\"), \"\\n\", (new \\Demo\\App\\Kernel)->run(), \"\\n\";\n$installed = json_decode(file_get_contents(__DIR__ . \"/vendor/composer/installed.json\"), true);\nforeach ($installed[\"packages\"] as $p) echo $p[\"name\"], \" \", $p[\"version\"], \"\\n\";\necho class_exists(\"Composer\\\\InstalledVersions\") ? \\Composer\\InstalledVersions::getPrettyVersion(\"demo/greet\") : \"-\", \"\\n\";\n",
     "lock.php": "<?php\n$l = json_decode(file_get_contents(\"composer.lock\"), true);\necho $l[\"content-hash\"], \"\\n\";\nforeach ($l[\"packages\"] as $p) echo $p[\"name\"], \" \", $p[\"version\"], \" \", $p[\"dist\"][\"type\"] ?? \"-\", \"\\n\";\n",
     "psr.php": "<?php\nrequire \"vendor/autoload.php\";\necho interface_exists(\"Psr\\\\Log\\\\LoggerInterface\") ? \"psr/log loaded\" : \"no psr/log\", \"\\n\";\n$l = json_decode(file_get_contents(\"composer.lock\"), true);\nforeach ($l[\"packages\"] as $p) echo $p[\"name\"], \" \", $p[\"version\"], \" \", $p[\"dist\"][\"type\"], \"\\n\";\n",
-    "home/.keep": ""
+    "home/.keep": "",
+    "probe.cjs": "// connections to the server closed at once, as a port check's or a browser's preconnect, then a request\nconst net = require(\"net\"), http = require(\"http\");\nconst port = Number(process.argv[2]);\nconst probe = () => new Promise((ok) => { const s = net.connect(port, \"127.0.0.1\", () => { s.destroy(); ok(); }); s.on(\"error\", ok); });\n(async () => {\n  for (let i = 0; i < 5; i++) await probe();\n  await new Promise((r) => setTimeout(r, 300));\n  http.get({ host: \"127.0.0.1\", port, path: \"/api.php?n=2\" }, (res) => { let b = \"\"; res.on(\"data\", (d) => (b += d)); res.on(\"end\", () => console.log(res.statusCode, b)); }).on(\"error\", (e) => console.log(\"error\", e.code));\n})();\n"
   },
   "cases": [
     {
@@ -348,6 +349,24 @@
         "http://127.0.0.1:18182/user/ann",
         "http://127.0.0.1:18182/style.css",
         "http://127.0.0.1:18182/?via=index"
+      ]
+    },
+    {
+      "name": "server-probe",
+      "serve": {
+        "cmd": [
+          "php",
+          "-S",
+          "127.0.0.1:18184",
+          "-t",
+          "public"
+        ],
+        "port": 18184
+      },
+      "cmd": [
+        "node",
+        "probe.cjs",
+        "18184"
       ]
     },
     {
