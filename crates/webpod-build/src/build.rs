@@ -78,6 +78,12 @@ pub fn check_tools(v: &Value) -> Result<()> {
         else {
             return Err(format!("tools: {t}: needs name, version and integrity"));
         };
+        if !package_name(name) {
+            return Err(format!("tools: {name:?} is not a package name"));
+        }
+        if !version(s("version").unwrap_or_default()) {
+            return Err(format!("tools: {name}: {} is not a version", t["version"]));
+        }
         if !integrity.starts_with("sha512-") {
             return Err(format!("tools: {name}: integrity is not a sha512 one"));
         }
@@ -101,6 +107,42 @@ pub fn check_tools(v: &Value) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// npm's package names, as wpm takes them (resolve.js `NAME`): an optional `@scope/`, lower case letters, digits and
+/// `-._~`, not starting with `.` or `_`; at most 214 characters.
+fn package_name(n: &str) -> bool {
+    let part = |p: &str| {
+        p.bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"~-".contains(&b))
+            && p.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._~-".contains(&b))
+    };
+    n.len() <= 214
+        && match n.strip_prefix('@').map(|r| r.split_once('/')) {
+            Some(Some((scope, name))) => part(scope) && part(name),
+            Some(None) => false,
+            None => part(n),
+        }
+}
+
+/// A semver version, as wpm takes them (resolve.js `VERSION`): `1.2.3`, `-pre.release`, `+build`.
+fn version(v: &str) -> bool {
+    let (v, build) = v.split_once('+').map_or((v, None), |(a, b)| (a, Some(b)));
+    let (core, pre) = v.split_once('-').map_or((v, None), |(a, b)| (a, Some(b)));
+    let ids = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+    };
+    let nums: Vec<&str> = core.split('.').collect();
+    nums.len() == 3
+        && nums
+            .iter()
+            .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        && pre.is_none_or(ids)
+        && build.is_none_or(ids)
 }
 
 /// `env` over image.json's: a variable it has is replaced in place, a new one appended.
