@@ -361,6 +361,9 @@ The task that closes one updates this list when it is merged:
   such records: `ENODATA` (`ENOTFOUND` for a reverse lookup), node's error otherwise. A
   `mongodb+srv://` connection string does not resolve. `WEBPOD_NODE_TRACE=1` says so for each
   query. A resolver through the pod's relay comes later.
+- TLS over a stream that is no socket (`new tls.TLSSocket(duplex)`, `tls.connect({ socket: duplex })`) fails
+  as unsupported: host mode's TLS is the net Worker's, on its sockets. Such a stream itself works
+  (`JSStreamSocket`: http2-wrapper, got 11 and later).
 - Firefox delivers no `SharedArrayBuffer` over a `MessagePort` between Workers: there one crosses
   between threads only in `workerData` and the messages sent before the thread starts.
 - TLS between host processes (`https.get` of a host TLS server on the pod's localhost): the
