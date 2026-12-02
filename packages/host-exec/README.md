@@ -88,7 +88,7 @@ eval devtools) are rewritten as they load, node's own lib at build time. What to
 than acorn's parse; where it cannot tell, it gives up and acorn parses); an ES module's by a walk of the AST its loader
 has anyway. `test/acf-corpus.mjs` checks on a corpus that the scan's text is acorn's, to the byte. A source whose
 rewrite would not compile runs as it is. Some packages' big files are not rewritten at all (`SKIP_FILES` in
-`src/impl-acf.js`, each with why: TypeScript's compiler). Rewritten sources of 8 KB and more are cached by path, size
+`src/impl-acf.js`, each with why: TypeScript's compiler). Rewritten sources of 64 KB and more are cached by path, size
 and a hash of the text under `$WEBPOD_ACF_CACHE/v6` (default `/workspace/.webpod/cache/acf`, `0`: no cache; a process's
 first write there removes the other versions' directories). `WEBPOD_ACF=0` turns it all off; a process whose main script
 (its real path) is npm's, npx's, yarn's, pnpm's, corepack's or tsc / tsserver (`ACF_SKIP`, `src/acf-frame.js`) runs
