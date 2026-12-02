@@ -16,9 +16,16 @@
     "aio.py": "import asyncio, time\n\nasync def job(n, d):\n    await asyncio.sleep(d)\n    return n * n\n\nasync def main():\n    t0 = time.monotonic()\n    r = await asyncio.gather(*(job(n, 0.05 * (3 - n)) for n in range(3)))\n    q = asyncio.Queue()\n    async def prod():\n        for i in range(5):\n            await q.put(i)\n            await asyncio.sleep(0)\n        await q.put(None)\n    async def cons():\n        out = []\n        while (x := await q.get()) is not None:\n            out.append(x)\n        return out\n    _, got = await asyncio.gather(prod(), cons())\n    try:\n        await asyncio.wait_for(asyncio.sleep(1), 0.05)\n    except TimeoutError:\n        print(\"timeout\")\n    print(r, got, 0.1 <= time.monotonic() - t0 < 1)\n\nasyncio.run(main())\n",
     "chain.py": "class AppError(Exception):\n    pass\n\ndef load(conf, key):\n    try:\n        return conf[key]\n    except KeyError as e:\n        raise AppError(\"no setting \" + key) from e\n\nload({}, \"port\")\n",
     "lib/helper.py": "NAME = \"helper from PYTHONPATH\"\n",
-    "client.py": "import asyncio, json, sys\n\n\ndef dechunk(b):\n    out = b\"\"\n    while b:\n        n, _, b = b.partition(b\"\\r\\n\")\n        n = int(n, 16)\n        if n == 0:\n            break\n        out, b = out + b[:n], b[n + 2:]\n    return out\n\n\nasync def request(port, method, path, body=None):\n    r, w = await asyncio.open_connection(\"127.0.0.1\", port)\n    data = json.dumps(body).encode() if body is not None else b\"\"\n    head = \"%s %s HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\nContent-Type: application/json\\r\\nContent-Length: %d\\r\\n\\r\\n\" % (method, path, len(data))\n    w.write(head.encode() + data)\n    await w.drain()\n    resp = await r.read()\n    w.close()\n    head, _, body = resp.partition(b\"\\r\\n\\r\\n\")\n    lines = head.decode().split(\"\\r\\n\")\n    hdrs = {k.lower(): v for k, _, v in (l.partition(\": \") for l in lines[1:])}\n    if hdrs.get(\"transfer-encoding\") == \"chunked\":\n        body = dechunk(body)\n    print(lines[0], hdrs.get(\"content-type\"), body.decode())\n\n\nasync def main():\n    port = int(sys.argv[1])\n    for req in json.loads(sys.argv[2]):\n        await request(port, *req)\n\n\nasyncio.run(main())\n",
+    "client.py": "import asyncio, json, sys\n\n\ndef dechunk(b):\n    out = b\"\"\n    while b:\n        n, _, b = b.partition(b\"\\r\\n\")\n        n = int(n, 16)\n        if n == 0:\n            break\n        out, b = out + b[:n], b[n + 2:]\n    return out\n\n\nasync def request(port, method, path, body=None, only_head=False):\n    r, w = await asyncio.open_connection(\"127.0.0.1\", port)\n    data = json.dumps(body).encode() if body is not None else b\"\"\n    head = \"%s %s HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\nContent-Type: application/json\\r\\nContent-Length: %d\\r\\n\\r\\n\" % (method, path, len(data))\n    w.write(head.encode() + data)\n    await w.drain()\n    resp = await r.read()\n    w.close()\n    head, _, body = resp.partition(b\"\\r\\n\\r\\n\")\n    lines = head.decode().split(\"\\r\\n\")\n    status = lines[0].partition(\" \")[2]  # (not the protocol: wsgiref answers HTTP/1.0)\n    hdrs = {k.lower(): v for k, _, v in (l.partition(\": \") for l in lines[1:])}\n    if hdrs.get(\"transfer-encoding\") == \"chunked\":\n        body = dechunk(body)\n    if only_head:\n        print(status, hdrs.get(\"content-type\"), hdrs.get(\"location\"))\n    else:\n        print(status, hdrs.get(\"content-type\"), body.decode())\n\n\nasync def main():\n    port = int(sys.argv[1])\n    for req in json.loads(sys.argv[2]):\n        await request(port, *req)\n\n\nasyncio.run(main())\n",
     "aserver.py": "import asyncio\n\n\nasync def handle(r, w):\n    line = (await r.readline()).decode().strip()\n    while (await r.readline()) not in (b\"\\r\\n\", b\"\"):\n        pass\n    body = (\"you asked for \" + line.split()[1]).encode()\n    w.write(b\"HTTP/1.1 200 OK\\r\\nContent-Type: text/plain\\r\\nContent-Length: %d\\r\\n\\r\\n\" % len(body) + body)\n    await w.drain()\n    w.close()\n\n\nasync def main():\n    srv = await asyncio.start_server(handle, \"127.0.0.1\", 8771)\n    async with srv:\n        await srv.serve_forever()\n\n\nasyncio.run(main())\n",
-    "app.py": "from fastapi import FastAPI, HTTPException\nfrom pydantic import BaseModel\n\napp = FastAPI()\n\n\nclass Item(BaseModel):\n    name: str\n    price: float\n    tags: list[str] = []\n\n\n@app.get(\"/\")\ndef root():\n    return {\"hello\": \"world\"}\n\n\n@app.get(\"/items/{item_id}\")\nasync def item(item_id: int, q: str | None = None):\n    if item_id > 100:\n        raise HTTPException(status_code=404, detail=\"no such item\")\n    return {\"id\": item_id, \"q\": q}\n\n\n@app.post(\"/items\")\nasync def create(item: Item):\n    return {\"name\": item.name.upper(), \"total\": item.price * 2, \"tags\": sorted(item.tags)}\n"
+    "app.py": "from fastapi import FastAPI, HTTPException\nfrom pydantic import BaseModel\n\napp = FastAPI()\n\n\nclass Item(BaseModel):\n    name: str\n    price: float\n    tags: list[str] = []\n\n\n@app.get(\"/\")\ndef root():\n    return {\"hello\": \"world\"}\n\n\n@app.get(\"/items/{item_id}\")\nasync def item(item_id: int, q: str | None = None):\n    if item_id > 100:\n        raise HTTPException(status_code=404, detail=\"no such item\")\n    return {\"id\": item_id, \"q\": q}\n\n\n@app.post(\"/items\")\nasync def create(item: Item):\n    return {\"name\": item.name.upper(), \"total\": item.price * 2, \"tags\": sorted(item.tags)}\n",
+    "flapp.py": "from flask import Flask, jsonify, request\n\napp = Flask(__name__)\n\n\n@app.get(\"/\")\ndef index():\n    return \"<h1>hello flask</h1>\"\n\n\n@app.post(\"/echo\")\ndef echo():\n    return jsonify(got=request.get_json(), args=request.args)\n\n\n@app.get(\"/boom\")\ndef boom():\n    raise RuntimeError(\"boom\")\n\n\nif __name__ == \"__main__\":\n    app.run(port=8781)\n",
+    "wsgiapp.py": "def app(env, start):\n    body = (\"%s %s %s\" % (env[\"REQUEST_METHOD\"], env[\"PATH_INFO\"], env[\"QUERY_STRING\"])).encode()\n    start(\"200 OK\", [(\"Content-Type\", \"text/plain\"), (\"Content-Length\", str(len(body)))])\n    return [body]\n",
+    "wsgiref_server.py": "from wsgiref.simple_server import make_server\n\nfrom wsgiapp import app\n\nwith make_server(\"127.0.0.1\", 8784, app) as s:\n    s.serve_forever()\n",
+    "reloadcheck.py": "import asyncio, sys, time\n\n\nasync def get(port):\n    r, w = await asyncio.open_connection(\"127.0.0.1\", port)\n    w.write(b\"GET / HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n\")\n    await w.drain()\n    resp = await r.read()\n    w.close()\n    return resp.partition(b\"\\r\\n\\r\\n\")[2].decode().strip()\n\n\nasync def main():\n    port, path, old, new = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]\n    print(await get(port))\n    text = open(path).read()\n    await asyncio.sleep(1.2)  # (a stat reloader: a later mtime)\n    with open(path, \"w\") as f:\n        f.write(text.replace(old, new))\n    deadline = time.monotonic() + 60\n    while time.monotonic() < deadline:\n        try:\n            body = await get(port)\n        except OSError:\n            body = None  # (a reloader that lets go of the port meanwhile: werkzeug's, Django's)\n        if body and new in body:\n            print(body)\n            return\n        await asyncio.sleep(0.2)\n    print(\"no reload\")\n\n\nasyncio.run(main())\n",
+    "rflask.py": "from flask import Flask\n\napp = Flask(__name__)\n\n\n@app.get(\"/\")\ndef index():\n    return \"flask version 1\"\n",
+    "rfast.py": "from fastapi import FastAPI\nfrom fastapi.responses import PlainTextResponse\n\napp = FastAPI()\n\n\n@app.get(\"/\", response_class=PlainTextResponse)\ndef index():\n    return \"fastapi version 1\"\n",
+    "djurls.py": "p = \"mysite/urls.py\"\ns = open(p).read()\ns = s.replace(\"urlpatterns = [\", \"from django.http import HttpResponse\\n\\nurlpatterns = [\\n    path('', lambda r: HttpResponse('django version 1')),\")\nopen(p, \"w\").write(s)\n"
   },
   "cases": [
     {
@@ -919,6 +926,315 @@
         "client.py",
         "8773",
         "[[\"GET\",\"/items/3\"]]"
+      ]
+    },
+    {
+      "name": "flask-app-run",
+      "prepare": [
+        [
+          "python3",
+          "-m",
+          "venv",
+          ".venv"
+        ],
+        [
+          ".venv/bin/pip",
+          "install",
+          "-q",
+          "flask==3.1.3"
+        ]
+      ],
+      "serve": {
+        "cmd": [
+          ".venv/bin/python",
+          "flapp.py"
+        ],
+        "port": 8781
+      },
+      "cmd": [
+        "python3",
+        "client.py",
+        "8781",
+        "[[\"GET\",\"/\"],[\"POST\",\"/echo?x=1\",{\"a\":[1,2]}],[\"GET\",\"/boom\"],[\"GET\",\"/nothing\"]]"
+      ]
+    },
+    {
+      "name": "flask-run",
+      "env": {
+        "FLASK_APP": "flapp"
+      },
+      "prepare": [
+        [
+          "python3",
+          "-m",
+          "venv",
+          ".venv"
+        ],
+        [
+          ".venv/bin/pip",
+          "install",
+          "-q",
+          "flask==3.1.3"
+        ]
+      ],
+      "serve": {
+        "cmd": [
+          ".venv/bin/flask",
+          "run",
+          "--port",
+          "8782"
+        ],
+        "port": 8782
+      },
+      "cmd": [
+        "python3",
+        "client.py",
+        "8782",
+        "[[\"GET\",\"/\"],[\"POST\",\"/echo?x=1\",{\"a\":[1,2]}]]"
+      ]
+    },
+    {
+      "name": "django-runserver",
+      "prepare": [
+        [
+          "python3",
+          "-m",
+          "venv",
+          ".venv"
+        ],
+        [
+          ".venv/bin/pip",
+          "install",
+          "-q",
+          "django==6.1.4"
+        ],
+        [
+          ".venv/bin/django-admin",
+          "startproject",
+          "mysite",
+          "."
+        ],
+        [
+          ".venv/bin/python",
+          "manage.py",
+          "migrate",
+          "-v",
+          "0"
+        ]
+      ],
+      "serve": {
+        "cmd": [
+          ".venv/bin/python",
+          "manage.py",
+          "runserver",
+          "--noreload",
+          "8783"
+        ],
+        "port": 8783
+      },
+      "cmd": [
+        "python3",
+        "client.py",
+        "8783",
+        "[[\"GET\",\"/admin/\",null,true],[\"GET\",\"/admin/login/\",null,true],[\"GET\",\"/static/admin/css/base.css\",null,true],[\"GET\",\"/nothing\",null,true]]"
+      ]
+    },
+    {
+      "name": "wsgiref-server",
+      "serve": {
+        "cmd": [
+          "python3",
+          "wsgiref_server.py"
+        ],
+        "port": 8784
+      },
+      "cmd": [
+        "python3",
+        "client.py",
+        "8784",
+        "[[\"GET\",\"/a?b=1\"],[\"POST\",\"/c\",{\"d\":1}]]"
+      ]
+    },
+    {
+      "name": "waitress-serve",
+      "prepare": [
+        [
+          "python3",
+          "-m",
+          "venv",
+          ".venv"
+        ],
+        [
+          ".venv/bin/pip",
+          "install",
+          "-q",
+          "waitress==3.0.2"
+        ]
+      ],
+      "serve": {
+        "cmd": [
+          ".venv/bin/waitress-serve",
+          "--port",
+          "8785",
+          "wsgiapp:app"
+        ],
+        "port": 8785
+      },
+      "cmd": [
+        "python3",
+        "client.py",
+        "8785",
+        "[[\"GET\",\"/w\"]]"
+      ]
+    },
+    {
+      "name": "gunicorn",
+      "prepare": [
+        [
+          "python3",
+          "-m",
+          "venv",
+          ".venv"
+        ],
+        [
+          ".venv/bin/pip",
+          "install",
+          "-q",
+          "gunicorn==27.0.1"
+        ]
+      ],
+      "serve": {
+        "cmd": [
+          ".venv/bin/gunicorn",
+          "-b",
+          "127.0.0.1:8786",
+          "wsgiapp:app"
+        ],
+        "port": 8786
+      },
+      "cmd": [
+        "python3",
+        "client.py",
+        "8786",
+        "[[\"GET\",\"/g?x=y\"]]"
+      ]
+    },
+    {
+      "name": "flask-reload",
+      "env": {
+        "FLASK_APP": "rflask"
+      },
+      "prepare": [
+        [
+          "python3",
+          "-m",
+          "venv",
+          ".venv"
+        ],
+        [
+          ".venv/bin/pip",
+          "install",
+          "-q",
+          "flask==3.1.3"
+        ]
+      ],
+      "serve": {
+        "cmd": [
+          ".venv/bin/flask",
+          "run",
+          "--debug",
+          "--port",
+          "8787"
+        ],
+        "port": 8787
+      },
+      "cmd": [
+        "python3",
+        "reloadcheck.py",
+        "8787",
+        "rflask.py",
+        "version 1",
+        "version 2"
+      ]
+    },
+    {
+      "name": "uvicorn-reload",
+      "prepare": [
+        [
+          "python3",
+          "-m",
+          "venv",
+          ".venv"
+        ],
+        [
+          ".venv/bin/pip",
+          "install",
+          "-q",
+          "fastapi==0.136.1",
+          "uvicorn==0.55.0"
+        ]
+      ],
+      "serve": {
+        "cmd": [
+          ".venv/bin/uvicorn",
+          "rfast:app",
+          "--reload",
+          "--port",
+          "8788"
+        ],
+        "port": 8788
+      },
+      "cmd": [
+        "python3",
+        "reloadcheck.py",
+        "8788",
+        "rfast.py",
+        "version 1",
+        "version 2"
+      ]
+    },
+    {
+      "name": "django-reload",
+      "prepare": [
+        [
+          "python3",
+          "-m",
+          "venv",
+          ".venv"
+        ],
+        [
+          ".venv/bin/pip",
+          "install",
+          "-q",
+          "django==6.1.4"
+        ],
+        [
+          ".venv/bin/django-admin",
+          "startproject",
+          "mysite",
+          "."
+        ],
+        [
+          "python3",
+          "djurls.py"
+        ]
+      ],
+      "serve": {
+        "cmd": [
+          ".venv/bin/python",
+          "manage.py",
+          "runserver",
+          "8789"
+        ],
+        "port": 8789
+      },
+      "cmd": [
+        "python3",
+        "reloadcheck.py",
+        "8789",
+        "mysite/urls.py",
+        "version 1",
+        "version 2"
       ]
     }
   ],

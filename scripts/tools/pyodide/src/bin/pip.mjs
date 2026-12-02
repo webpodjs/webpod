@@ -9,9 +9,13 @@ const args = process.argv.slice(2);
 const o = {};
 while (args[0]?.startsWith("--webpod-")) { const [k] = args.splice(0, 1); o[k.slice(9)] = args.splice(0, 1)[0]; }
 // (this package's own failure: its message, not Pyodide's minified source around it)
+// The process ends with the program, as CPython's does: what is left of node's (a server's sockets, a timer) does not
+// keep it.
+let code;
 try {
-  process.exitCode = await run(["-m", "pip", ...args], { command: o.as ?? "pip3", exe: o.exe ?? null, venv: o.venv ?? null });
+  code = await run(["-m", "pip", ...args], { command: o.as ?? "pip3", exe: o.exe ?? null, venv: o.venv ?? null });
 } catch (e) {
   process.stderr.write("pip: " + (e?.message ?? e) + "\n");
-  process.exitCode = 1;
+  code = 1;
 }
+process.exit(code);

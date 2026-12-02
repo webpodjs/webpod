@@ -147,14 +147,33 @@ export async function run(argv, { command = "python3", exe = null, venv = null, 
   py.setStdout(write(1));
   py.setStderr(write(2));
   py.setStdin({ read: (buf) => { try { return fs.readSync(0, buf, 0, buf.length, null); } catch (e) { if (e.code === "EAGAIN" || e.code === "EOF") return 0; throw e; } }, isatty: fs.isatty?.(0) ?? false });
-  py.registerJsModule("webpod_js", { host: !!host, jspi: jspi(), pkg: PKG, cwd, pyodide_version: py.version, pid: process.pid, ppid: process.ppid });
-  // asyncio's sockets (lib/webpod_py/nodeloop.py) on node:net and node's resolver.
-  const [net, dns] = await Promise.all([import("node:net"), import("node:dns")]);
+  // reload.py's request: once Python has ended, this process is its reload supervisor (lib/reload.mjs).
+  let reload = null;
+  py.registerJsModule("webpod_js", { host: !!host, jspi: jspi(), pkg: PKG, cwd, pyodide_version: py.version, pid: process.pid, ppid: process.ppid, supervise: (req) => { reload = JSON.parse(req); } });
+  // asyncio's sockets (lib/webpod_py/nodeloop.py) on node:net and node's resolver; the WSGI servers' (wsgi.py) on its
+  // http server: each request, its body whole, to the app's handler, which answers with respond().
+  const wakers = new Set();
+  const [net, dns, http] = await Promise.all([import("node:net"), import("node:dns"), import("node:http")]);
   py.registerJsModule("webpod_node", {
     onData: (sock, cb) => sock.on("data", (b) => cb(new Uint8Array(b.buffer, b.byteOffset, b.byteLength))),
     createServer: (listener) => net.createServer({ allowHalfOpen: true }, listener),
     connect: (port, host) => net.connect({ port, host, allowHalfOpen: true }),
     lookup: (host, family, cb) => dns.lookup(host, { all: true, family }, (err, addrs) => cb(err, addrs)),
+    httpListen: (host, port, handler) => new Promise((ok) => {
+      const srv = http.createServer((req, res) => {
+        const parts = [];
+        req.on("data", (d) => parts.push(d)).on("end", () => {
+          const b = Buffer.concat(parts);
+          handler(req.method, req.url, req.httpVersion, req.rawHeaders, new Uint8Array(b.buffer, b.byteOffset, b.byteLength), req.socket.remoteAddress ?? "127.0.0.1", req.socket.remotePort ?? 0,
+            (code, reason, headers, body) => { res.writeHead(code, reason, headers); res.end(body); });
+        });
+      });
+      srv.once("error", (error) => ok({ error }));
+      srv.listen(port, host, () => ok({ server: srv, port: srv.address().port }));
+    }),
+    // (until the server closes: undefined, or a signal comes: its number, whose handler Python runs where it waits,
+    // in serve_forever)
+    closed: (srv) => new Promise((ok) => { srv.once("close", () => ok()); wakers.add(ok); }),
   });
   // This package's setup (lib/webpod_py/setup.py: the environment's site-packages, what Pyodide lacks), then CPython's
   // main: -c, -m, the script, stdin, the REPL, as CPython runs them (Pyodide's run_main).
@@ -177,34 +196,44 @@ export async function run(argv, { command = "python3", exe = null, venv = null, 
   const dynlibs = py.pyimport("webpod_py.setup").main(py.toPy({ env, bytecode: !a.opts.includes("-B") && !process.env.PYTHONDONTWRITEBYTECODE, nosite: a.opts.includes("-S"), nousersite: a.opts.includes("-s") || a.opts.includes("-I") || !!process.env.PYTHONNOUSERSITE, environ: Object.fromEntries(["PYTHONINSPECT", "PYTHON_BASIC_REPL", "PYTHONWARNINGS"].map((k) => [k, process.env[k] ?? null])), warn: [...(a.opts.includes("-E") || a.opts.includes("-I") ? [] : (process.env.PYTHONWARNINGS ?? "").split(",").filter(Boolean)), ...a.warn], own: !!own, script, unbuffered: a.opts.includes("-u") || (!a.opts.includes("-E") && !a.opts.includes("-I") && !!process.env.PYTHONUNBUFFERED) })).toJs();
   // Pyodide's shared libraries the installed packages need (scipy's libopenblas: pip.py notes them).
   if (dynlibs.length) await py.loadPackage(dynlibs, quiet);
-  const offSignals = signals(py);
+  const offSignals = signals(py, wakers);
   // sys.exit or signal.raise_signal in a callback of node's (a server's handler, after the main program's stack
   // switched away): emscripten's exit() thrown there ends the process with its code (128 + n: by signal n, as CPython).
-  process.on("uncaughtException", (e) => {
+  const onUncaught = (e) => {
     const st = e?.status ?? (e?.constructor?.name === "ExitStatus" ? e.status : undefined);
     if (typeof st !== "number") { process.stderr.write(String(e?.stack ?? e) + "\n"); process.exit(1); }
     const sig = { 129: "SIGHUP", 130: "SIGINT", 143: "SIGTERM" }[st];
     if (sig) { process.removeAllListeners(sig); process.kill(process.pid, sig); }
     process.exit(st);
-  });
+  };
+  process.on("uncaughtException", onUncaught);
   // (a program that waits on nothing of node's, an asyncio.Event, waits as CPython's does: node would end it)
   const alive = setInterval(() => {}, 1 << 30);
-  let code;
+  let code, exited = false;
   try {
     code = jspi() ? await py._module.promisingRunMain() : py._module._run_main();
   } catch (e) {
     // (sys.exit: CPython's Py_Exit, which finalizes and exits)
-    if (e?.constructor?.name === "ExitStatus") return e.status;
-    throw e;
+    if (e?.constructor?.name !== "ExitStatus") throw e;
+    code = e.status;
+    exited = true;
   } finally {
     offSignals();
     clearInterval(alive);
+    process.removeListener("uncaughtException", onUncaught);
   }
+  if (reload) {
+    const { supervise } = await import("./reload.mjs");
+    const [c, sig] = await supervise(reload, { file: path.join(PKG, "bin", "python.mjs"), args: process.argv.slice(2) });
+    if (sig) { process.removeAllListeners(sig); process.kill(process.pid, sig); }
+    return c ?? 1;
+  }
+  if (exited) return code;
   // An uncaught KeyboardInterrupt ends the process by SIGINT, as CPython's main does.
   if (code && py.runPython("import sys\nisinstance(getattr(sys, 'last_exc', None), KeyboardInterrupt)")) { process.kill(process.pid, "SIGINT"); return 130; }
   // What CPython's finalization does that a program sees: atexit's functions, the streams flushed. (Not
   // Py_FinalizeEx: after a stack switch it ends in a fatal error.)
-  try { py.runPython("import atexit, sys\natexit._run_exitfuncs()\nfor s in (sys.stdout, sys.stderr):\n    try:\n        s.flush()\n    except Exception:\n        pass"); } catch {}
+  try { py.runPython("import atexit, sys\nimport webpod_py.setup\nwebpod_py.setup.manual.append(1)\natexit._run_exitfuncs()\nfor s in (sys.stdout, sys.stderr):\n    try:\n        s.flush()\n    except Exception:\n        pass"); } catch {}
   return Number(code ?? 0);
 }
 
@@ -214,7 +243,7 @@ export async function run(argv, { command = "python3", exe = null, venv = null, 
  * checkInterrupt() runs when it waits (a server's loop, a JSPI sleep); else the end of the process by that signal, as
  * CPython's default action. Returns what removes the listeners.
  */
-function signals(py) {
+function signals(py, wakers) {
   const interrupt = new Int32Array(new SharedArrayBuffer(4));
   py.setInterruptBuffer(interrupt);
   const handled = py.pyimport("webpod_py.signals").handled;
@@ -223,8 +252,15 @@ function signals(py) {
   const die = (name) => { off(); process.kill(process.pid, name); };
   const on = Object.entries(nums).map(([name, num]) => [name, () => {
     if (!handled(num)) return die(name);
+    // (Python waiting in a server's loop runs the handler there; running, it reads the buffer itself; else it runs
+    // the handler here)
+    if (wakers.size) {
+      const all = [...wakers];
+      wakers.clear();
+      for (const w of all) w(num);
+      return;
+    }
     interrupt[0] = num;
-    // (Python running reads it itself; one that waits runs its handler here)
     setTimeout(() => {
       if (!interrupt[0]) return;
       try { py.checkInterrupt(); } catch (e) {

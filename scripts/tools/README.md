@@ -44,6 +44,27 @@ node scripts/tools/common/test.mjs <tool> <out>  # its test.json: the packed tar
 `common/pack.mjs` writes the package.json, README.md and SOURCES.md (the sources, the recipe at webpod's commit, the
 toolchain, each wasm's sha256) and runs npm pack. Our packages have no npm dependencies.
 
+## Python (Pyodide)
+
+`pyodide/` is the one package of a prebuilt runtime: Pyodide's npm release (CPython 3.14.2 for emscripten) as it is,
+with webpod's runtime in `src/`, run as a node program (abi `node`; in host mode a host process, whose files and
+ports are the pod's).
+
+- `bin/python.mjs` (`lib/runtime.mjs`): loads Pyodide with the files at their own paths (NODEFS) and runs CPython's own
+  main (Pyodide's `run_main`: -c, -m, scripts, stdin, -i, the REPL, its tracebacks and exit codes); node's signals to
+  the program's handlers; outside host mode node 22 runs it again with `--experimental-wasm-jspi` (stack switching:
+  asyncio.run, time.sleep, the servers' loops). `lib/webpod_py/setup.py` runs before the program: the environment's
+  site-packages, the streams' buffering, `compat.py` (what Pyodide lacks) and the import hooks.
+- `python -m venv` is CPython's venv module (`lib/stdlib/venv`, from the tag) with node launchers for `bin/python` and
+  `bin/pip`; `pip` (`lib/webpod_py/pip.py`) resolves with micropip and installs as pip does into the environment it
+  runs in, `--target`, `--prefix`, else `~/.local`: PyPI's wheels and the packages of Pyodide's lock as their wheels
+  from Pyodide's CDN (sha256 of the lock), console scripts as node launchers, a cache by sha256.
+- Servers: asyncio's on node:net (`nodeloop.py`: uvicorn, FastAPI, aiohttp, websockets), WSGI's on node's http server
+  (`wsgi.py`, `hooks.py`: werkzeug, Django's runserver, wsgiref, waitress, gunicorn), their reloaders a node
+  supervisor (`lib/reload.mjs`) that keeps the port while the program starts again.
+- `test.json` compares it with python-build-standalone's CPython 3.14.2 (`--native`), its pip included; a case's
+  `serve` runs a server, `prepare` its virtual environment.
+
 ## What every build shares
 
 - **wasi-sdk** (34.0, the release's linux tarball, sha256-pinned) for C, **Rust** (1.100.1 from rustup, target

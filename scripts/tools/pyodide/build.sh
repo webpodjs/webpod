@@ -14,6 +14,10 @@ cp "$(fetch https://cdn.jsdelivr.net/pyodide/v314.0.8/full/micropip-0.11.1-py3-n
 cp -r "$TOOLS/pyodide/src/bin/." "$PKG/bin/"
 cp -r "$TOOLS/pyodide/src/lib" "$PKG/lib"
 find "$PKG/lib" -name __pycache__ -prune -exec rm -rf {} +
+# zoneinfo's time zones (a system's /usr/share/zoneinfo, which Pyodide has not got): the tzdata package (its lock's
+# wheel), imported from the wheel itself (lib/stdlib/ is on sys.path, setup.py).
+mkdir -p "$PKG/lib/stdlib"
+cp "$(fetch https://cdn.jsdelivr.net/pyodide/v314.0.8/full/tzdata-2025.3-py2.py3-none-any.whl 9ce669f4f075843c7ff6a3f3dc306ebafa504717ec7beb6aa2233693722ddcfc tzdata-2025.3-py2.py3-none-any.whl)" "$PKG/lib/stdlib/"
 # CPython 3.14.2's venv module, which Pyodide's standard library leaves out (lib/webpod_py/venv.py builds on it).
 for f in __init__.py:7809e724064dffa5d9187a10684ac78ec009b1ff5e75154463e37e05fd8f31df __main__.py:ac861a02c7483fa4a67449a61b79d82723d94676860173b3580d9a9322807153 \
   scripts/common/activate:aba58c76034e4c5ddf9e2351070827d3082606c302d0174d387d2b7e97811b0b scripts/common/activate.fish:2bcbb64b5d7bb78f5ec87cbd134cc39e98186dd77627b6548261ae67f4fea6df \

@@ -1,8 +1,10 @@
 """What Pyodide lacks that programs reach for, answered as a system without it (no threads, processes or signals of
 its own), installed by setup.py before the program runs: asyncio's servers on node:net (nodeloop), a _multiprocessing
 whose locks fail when made (hypercorn and others import multiprocessing.synchronize for what they do not use here),
-socket's SO_REUSEADDR and SO_REUSEPORT (set before bind()), os.getpid and getppid the process's, and anyio's worker threads run in the loop's thread
-(Starlette and FastAPI's sync endpoints, StaticFiles, UploadFile: they block the loop while they run)."""
+pwd and grp of one user, the process's (gunicorn's util),
+socket's SO_REUSEADDR and SO_REUSEPORT (set before bind()) and AF_UNIX (gunicorn's class attributes: no Unix sockets), os.getpid and getppid the process's, and anyio's worker threads run in the loop's thread
+(Starlette and FastAPI's sync endpoints, StaticFiles, UploadFile: they block the loop while they run), the WSGI
+servers' loops on node's http server (hooks.py)."""
 import errno
 import importlib.abc
 import importlib.machinery
@@ -53,9 +55,72 @@ def _anyio_to_thread(m):
     m.run_sync = run_sync
 
 
-class _MultiprocessingFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
+def _pwd(m):
+    """pwd as a system with one user: this process's (os.getuid(), $USER or root, $HOME, $SHELL)."""
+    import collections
+    import os
+    fields = ("pw_name", "pw_passwd", "pw_uid", "pw_gid", "pw_gecos", "pw_dir", "pw_shell")
+    m.struct_passwd = collections.namedtuple("struct_passwd", fields)
+
+    def me():
+        uid = os.getuid()
+        name = os.environ.get("USER") or os.environ.get("LOGNAME") or ("root" if uid == 0 else "user")
+        return m.struct_passwd(name, "x", uid, os.getgid(), name, os.path.expanduser("~"), os.environ.get("SHELL", "/bin/sh"))
+
+    def getpwuid(uid):
+        if int(uid) != me().pw_uid:
+            raise KeyError("getpwuid(): uid not found: %d" % uid)
+        return me()
+
+    def getpwnam(name):
+        if name != me().pw_name:
+            raise KeyError("getpwnam(): name not found: %r" % name)
+        return me()
+
+    m.getpwuid, m.getpwnam, m.getpwall = getpwuid, getpwnam, lambda: [me()]
+
+
+def _grp(m):
+    import collections
+    import os
+    m.struct_group = collections.namedtuple("struct_group", ("gr_name", "gr_passwd", "gr_gid", "gr_mem"))
+
+    def me():
+        gid = os.getgid()
+        return m.struct_group("root" if gid == 0 else "users", "x", gid, [])
+
+    def getgrgid(gid):
+        if int(gid) != me().gr_gid:
+            raise KeyError("getgrgid(): gid not found: %d" % gid)
+        return me()
+
+    def getgrnam(name):
+        if name != me().gr_name:
+            raise KeyError("getgrnam(): name not found: %r" % name)
+        return me()
+
+    m.getgrgid, m.getgrnam, m.getgrall = getgrgid, getgrnam, lambda: [me()]
+
+
+def _multiprocessing(m):
+    class SemLock:
+        SEM_VALUE_MAX = 2**31 - 1
+
+        def __init__(self, *a, **k):
+            raise OSError(errno.ENOSYS, "no multiprocessing in Pyodide")
+
+    m.SemLock = SemLock
+    m.sem_unlink = lambda name: None
+    m.flags = {}
+
+
+# modules Pyodide has not got: what makes them (an empty module first)
+_MISSING = {"_multiprocessing": _multiprocessing, "pwd": _pwd, "grp": _grp}
+
+
+class _MissingFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     def find_spec(self, name, path=None, target=None):
-        if name != "_multiprocessing":
+        if name not in _MISSING:
             return None
         for f in sys.meta_path:
             if f is not self and hasattr(f, "find_spec") and f.find_spec(name, path, target) is not None:
@@ -63,17 +128,8 @@ class _MultiprocessingFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader)
         return importlib.machinery.ModuleSpec(name, self)
 
     def create_module(self, spec):
-        m = types.ModuleType("_multiprocessing")
-
-        class SemLock:
-            SEM_VALUE_MAX = 2**31 - 1
-
-            def __init__(self, *a, **k):
-                raise OSError(errno.ENOSYS, "no multiprocessing in Pyodide")
-
-        m.SemLock = SemLock
-        m.sem_unlink = lambda name: None
-        m.flags = {}
+        m = types.ModuleType(spec.name)
+        _MISSING[spec.name](m)
         return m
 
     def exec_module(self, module):
@@ -87,11 +143,16 @@ def install():
     pid, ppid = int(webpod_js.pid), int(webpod_js.ppid)
     os.getpid = lambda: pid
     os.getppid = lambda: ppid
+    for name, same in (("geteuid", "getuid"), ("getegid", "getgid")):
+        if not hasattr(os, name) and hasattr(os, same):
+            setattr(os, name, getattr(os, same))
     from . import nodeloop
     nodeloop.install()
-    for name, value in (("SO_REUSEADDR", 2), ("SO_REUSEPORT", 15)):
+    for name, value in (("SO_REUSEADDR", 2), ("SO_REUSEPORT", 15), ("AF_UNIX", 1)):
         if not hasattr(socket, name):
             setattr(socket, name, value)
     _AFTER["anyio.to_thread"] = _anyio_to_thread
+    from . import hooks
+    _AFTER.update(hooks.HOOKS)
     sys.meta_path.insert(0, _After())
-    sys.meta_path.append(_MultiprocessingFinder())
+    sys.meta_path.append(_MissingFinder())

@@ -62,6 +62,18 @@ class _SockInfo:
         pass
 
 
+def _in_loop(loop, fn):
+    """fn as node calls it (a socket's event): with the loop running, as CPython's protocols are called."""
+    def run(*a):
+        prev = asyncio.events._get_running_loop()
+        asyncio.events._set_running_loop(loop)
+        try:
+            return fn(*a)
+        finally:
+            asyncio.events._set_running_loop(prev)
+    return run
+
+
 def _addr(host, port):
     return (str(host), int(port)) if host is not None and port is not None else None
 
@@ -84,7 +96,7 @@ class NodeTransport(asyncio.Transport):
         self._protocol.connection_made(self)
         for ev, fn in (("data", self._on_data), ("end", self._on_end), ("close", self._on_close),
                        ("error", self._on_error), ("drain", self._on_drain)):
-            p = create_proxy(fn)
+            p = create_proxy(_in_loop(loop, fn))
             self._proxies.append(p)
             if ev == "data":
                 nodenet_glue.onData(sock, p)
@@ -330,7 +342,9 @@ async def create_server(self, protocol_factory, host=None, port=None, *, family=
             self.call_exception_handler({"message": "NodeServer: protocol_factory() failed", "exception": exc})
             s.destroy()
 
-    p_conn = create_proxy(on_connection)
+    p_conn = create_proxy(_in_loop(self, on_connection))
+    from . import ports
+    asked, port = port, ports.remap(port)
     try:
         for h in hosts:
             srv = nodenet_glue.createServer(p_conn)
@@ -338,6 +352,7 @@ async def create_server(self, protocol_factory, host=None, port=None, *, family=
             servers.append(srv)
             if port == 0:  # several hosts share the port the first one got
                 port = int(srv.address().port)
+        ports.report(asked, port)
     except BaseException:
         for s in servers:
             s.close()
@@ -435,11 +450,29 @@ async def getaddrinfo(self, host, port, *, family=0, type=0, proto=0, flags=0):
 def _make_run(prev):
     def run(main, *, debug=None, loop_factory=None):
         # One loop only, the JS one: a loop_factory (uvicorn's asyncio.SelectorEventLoop, uvloop's) is not honoured;
-        # run_until_complete blocks through JSPI (pyodide's enableRunUntilComplete).
-        loop = asyncio.events._get_running_loop()
-        if isinstance(loop, WebLoop):
-            return loop.run_until_complete(main)
-        return prev(main, debug=debug, loop_factory=loop_factory)
+        # run_until_complete waits through JSPI (pyodide's enableRunUntilComplete).
+        if asyncio.events._get_running_loop() is not None:
+            raise RuntimeError("asyncio.run() cannot be called from a running event loop")
+        loop = asyncio.get_event_loop()
+        if not isinstance(loop, WebLoop):
+            return prev(main, debug=debug, loop_factory=loop_factory)
+        # Until main ends, or a callback raises KeyboardInterrupt or SystemExit (a signal handler's, uvicorn's
+        # raise_signal): that then comes out of asyncio.run, as from CPython's loop.
+        task = loop.create_task(main)
+        stop = loop.create_future()
+        task.add_done_callback(lambda _: stop.done() or stop.set_result(None))
+        outer = loop.__dict__.get("_nl_stop")
+        loop._nl_stop = stop
+        try:
+            loop.run_until_complete(stop)
+        finally:
+            loop._nl_stop = outer
+            asyncio.events._set_running_loop(None)
+        exc = loop.__dict__.pop("_nl_exc", None)
+        if exc is not None:
+            task.cancel()
+            raise exc
+        return task.result()
     return run
 
 
@@ -464,18 +497,27 @@ def _batched_call_soon():
 
     def _drain(loop):
         loop._nl_pending = False
+        prev = asyncio.events._get_running_loop()
         loop._install_running_loop()
+        try:
+            _run_ready(loop)
+        finally:
+            # (outside its callbacks no loop runs, as in CPython: Django's async-unsafe checks)
+            asyncio.events._set_running_loop(prev)
+
+    def _run_ready(loop):
         q = loop._nl_ready
         for _ in range(len(q)):  # what was ready now; what these schedule runs in the next task
             h = q.popleft()
             if not h.cancelled():
                 try:
                     h._run()
-                except SystemExit as e:
-                    if loop._system_exit_handler:
-                        loop._system_exit_handler(e.code)
-                    else:
+                except (SystemExit, KeyboardInterrupt) as e:
+                    stop = loop.__dict__.get("_nl_stop")
+                    if stop is None or stop.done():
                         raise
+                    loop._nl_exc = e
+                    stop.set_result(None)
         if q and not loop._nl_pending:
             loop._nl_pending = True
             scheduleCallback(loop._nl_drain, 0)
@@ -486,6 +528,8 @@ def _batched_call_soon():
 def install(batched=True):
     if batched:
         _batched_call_soon()
+    # Pyodide's loop counts as running at the top level (its runPythonAsync's await); CPython's main runs none.
+    asyncio.events._set_running_loop(None)
     asyncio.run = _make_run(asyncio.run)
     WebLoop.create_server = create_server
     WebLoop.getaddrinfo = getaddrinfo

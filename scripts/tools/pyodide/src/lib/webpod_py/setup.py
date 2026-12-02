@@ -82,8 +82,13 @@ def main(o):
         import warnings
         sys.warnoptions.extend(o["warn"])
         warnings._processoptions(o["warn"])
-    # CPython 3.14.2's modules Pyodide leaves out (lib/stdlib: venv)
-    sys.path.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "stdlib"))
+    # CPython 3.14.2's modules Pyodide leaves out (lib/stdlib: venv), and the time zones (tzdata's wheel), after the
+    # environment's site-packages
+    std = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "stdlib")
+    sys.path.append(std)
+    for f in sorted(os.listdir(std)):
+        if f.endswith(".whl"):
+            sys.path.append(os.path.join(std, f))
     script = o.get("script")
     if isinstance(script, str):
         # A console script: its path is argv[0], its directory sys.path[0] (it runs as -P -c).
@@ -91,7 +96,51 @@ def main(o):
         sys.path.insert(0, os.path.dirname(script))
     from . import compat
     compat.install()
+    _exit_hooks()
     return sorted(set(dynlibs))
+
+
+# sys.exit's code, for the end of CPython's Py_Exit (below)
+_code = []
+manual = []
+
+
+def _exit_hooks():
+    """sys.exit ends in CPython's Py_Exit, whose finalization can end in a fatal error after a stack switch (a server's
+    loop): the last of atexit's functions (the first registered) flushes the streams and ends the process with
+    sys.exit's code there (os._exit), as Py_Exit would; a bare raise SystemExit, whose code nothing records, has its
+    finalization, the modules cleared and collected first (Pyodide's own CLI does the same; pyodide#6234). Not when
+    lib/runtime.mjs runs atexit's functions itself at the end of a program (manual)."""
+    import atexit
+    import gc
+    exit0 = sys.exit
+
+    def exit(code=None):
+        _code[:] = [code]
+        exit0(code)
+
+    exit.__doc__ = exit0.__doc__
+    sys.exit = exit
+
+    def last():
+        if manual:
+            return
+        for s in (sys.stdout, sys.stderr):
+            try:
+                s.flush()
+            except Exception:
+                pass
+        if _code:
+            c = _code[0]
+            if c is None:
+                os._exit(0)
+            if isinstance(c, int):
+                os._exit(c & 0xFF)
+            os._exit(1)  # (its message was printed: Py_Exit's caller did)
+        sys.modules.clear()
+        gc.collect()
+
+    atexit.register(last)
 
 
 def _dynlibs(site):

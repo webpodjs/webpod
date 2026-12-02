@@ -98,7 +98,9 @@ if (mode === "wasm-run" && plan(JSON.parse(arg), process.cwd()).node) {
     server.stdout.on("data", (d) => { serverOut += d; });
     server.stderr.on("data", (d) => { serverOut += d; });
     const exited = new Promise((ok) => server.on("exit", (code) => ok(code)));
-    const up = () => new Promise((ok) => { const s = connect(c.serve.port, "127.0.0.1", () => { s.end(); ok(true); }); s.on("error", () => ok(false)); });
+    // (up once the probe is closed: a server of one connection at a time, wsgiref's, would wait for it while the
+    // case's commands block this process)
+    const up = () => new Promise((ok) => { const s = connect(c.serve.port, "127.0.0.1", () => { s.end(); s.on("close", () => ok(true)); }); s.on("error", () => ok(false)); });
     for (let t = 0; ; t += 100) {
       if (await up()) break;
       const gone = await Promise.race([exited, new Promise((ok) => setTimeout(() => ok(undefined), 100))]);
