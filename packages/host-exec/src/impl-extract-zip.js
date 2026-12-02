@@ -3,7 +3,7 @@
 // native one (its README.md and SECURITY.md; the errors are its, GenericFailure): extract(zipPath, { dir }) ->
 // Promise. A name's leading "/" is dropped, one with ".." refused before anything is written; no existing symlink is
 // traversed; existing files are overwritten; the archive's mode bits (& 0o777) and MS-DOS times (as UTC) are kept;
-// symlinks are made last, none absolute or out of dir. An entry is read and inflated in chunks, never whole, its size
+// symlinks are made last, none absolute or leading out of dir (through the links already there too). An entry is read and inflated in chunks, never whole, its size
 // and CRC-32 checked against the archive's directory (a zip bomb stops at its declared size). No zip64: an archive that
 // needs it (4 GiB, 65535 entries) is refused.
 
@@ -28,8 +28,9 @@ export function extractZipBinding(ctx) {
     if (eocd < 0) throw bad("Could not find EOCD");
     const count = tail.readUInt16LE(eocd + 10), cdSize = tail.readUInt32LE(eocd + 12), cdOffset = tail.readUInt32LE(eocd + 16);
     if (count === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) throw failure("failed to read archive '" + zipPath + "': a zip64 archive, which host mode does not extract");
+    if (cdOffset + cdSize > size - tail.length + eocd) throw bad("Invalid CDFH offset in EOCD");
     const cd = Buffer.alloc(cdSize);
-    if (fs.readSync(fd, cd, 0, cdSize, cdOffset) !== cdSize) throw bad("Invalid central directory size or offset");
+    if (fs.readSync(fd, cd, 0, cdSize, cdOffset) !== cdSize) throw bad("Invalid CDFH offset in EOCD");
     const out = [];
     for (let p = 0, i = 0; i < count; i++) {
       if (p + 46 > cd.length || cd.readUInt32LE(p) !== 0x02014b50) throw bad("Invalid Central Directory header");
@@ -48,6 +49,24 @@ export function extractZipBinding(ctx) {
       p += 46 + n + m + k;
     }
     return out;
+  };
+
+  // Where target leads from the directory from, through the symlinks already there (as the kernel would: a ".." after a
+  // link is the parent of where the link leads), missing parts taken as they are; null for an absolute link on the way.
+  const leads = (from, target, hops = 0) => {
+    let at = from;
+    for (const part of target.split("/")) {
+      if (!part || part === ".") continue;
+      if (part === "..") { at = path.dirname(at); continue; }
+      const next = at + "/" + part;
+      let link = null;
+      try { if (fs.lstatSync(next).isSymbolicLink()) link = fs.readlinkSync(next); } catch {}
+      if (link === null) { at = next; continue; }
+      if (path.isAbsolute(link) || hops > 40) return null;
+      at = leads(at, link, hops + 1);
+      if (at === null) return null;
+    }
+    return at;
   };
 
   const extract = async (zipPath, opts) => {
@@ -136,9 +155,9 @@ export function extractZipBinding(ctx) {
         await run(p, [...stream(e, p), async function* (src) { for await (const c of src) chunks.push(c); }]);
         const target = Buffer.concat(chunks).toString("utf8");
         if (!target || path.isAbsolute(target) || target.includes("\0")) throw failure("refusing to create symlink '" + p + "' -> '" + target + "': target is absolute or empty");
-        const to = path.resolve(path.dirname(p), target);
-        if (to !== dir && !to.startsWith(dir + "/")) throw failure("refusing to create symlink '" + p + "' -> '" + target + "': target escapes destination");
         directories(path.dirname(p));
+        const to = leads(path.dirname(p), target);
+        if (to === null || (to !== dir && !to.startsWith(dir + "/"))) throw failure("refusing to create symlink '" + p + "' -> '" + target + "': target escapes destination");
         let st = null;
         try { st = fs.lstatSync(p); } catch {}
         if (st?.isDirectory()) throw failure("cannot create symlink '" + p + "': a directory already exists there");
