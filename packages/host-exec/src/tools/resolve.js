@@ -23,11 +23,25 @@ export const RECIPES = {
   "@yowasp/clang": { abi: "node", commands: { clang: { main: "lib/api.js" } } },
 };
 
-/** The package a name stands for: npm:<name> and @scope/name as they are, a recipe's name, else @webpodjs/tool-<name>. */
+// Commands of webpod's tool packages that are not their package's name: wpm install rg is @webpodjs/tool-ripgrep.
+export const ALIASES = { rg: "ripgrep", sqlite3: "sqlite" };
+
+/**
+ * The package a name stands for: npm:<name> and @scope/name as they are, a recipe's name, else
+ * @webpodjs/tool-<name> (or the package ALIASES names for that command).
+ */
 export function packageName(name) {
   if (name.startsWith("npm:")) return name.slice(4);
   if (name.startsWith("@") || Object.hasOwn(RECIPES, name)) return name;
-  return SCOPE + name;
+  return SCOPE + (Object.hasOwn(ALIASES, name) ? ALIASES[name] : name);
+}
+
+/**
+ * Whether command goes before the image's programs on PATH ($HOME/.webpod/bin), or after them ($HOME/.webpod/bin-low:
+ * "shadow": false, for what a system has of its own, coreutils' ls or cat).
+ */
+export function shadows(m, command) {
+  return (m?.commands?.[command]?.shadow ?? m?.shadow) !== false;
 }
 
 /** <name>[@<version or dist-tag>] -> { name (the package's), spec ("latest" by default), typed (the name as given) }. */
@@ -65,6 +79,7 @@ export function checkManifest(m) {
   if (!env(m.env)) errs.push("env: strings only");
   if (!needs(m.needs)) errs.push("needs: booleans of " + NEEDS.join(", "));
   if (m.guest !== undefined && !strings(m.guest)) errs.push("guest: a list of arguments");
+  if (m.shadow !== undefined && typeof m.shadow !== "boolean") errs.push("shadow: a boolean");
   for (const [name, c] of cmds) {
     const at = "command " + name + ": ";
     if (!COMMAND.test(name)) { errs.push(at + "not a command name (" + COMMAND + ")"); continue; }
@@ -80,6 +95,7 @@ export function checkManifest(m) {
     if (!env(c.env)) errs.push(at + "env: strings only");
     if (!needs(c.needs)) errs.push(at + "needs: booleans of " + NEEDS.join(", "));
     if (c.guest !== undefined && !strings(c.guest)) errs.push(at + "guest: a list of arguments");
+    if (c.shadow !== undefined && typeof c.shadow !== "boolean") errs.push(at + "shadow: a boolean");
   }
   return errs;
 }

@@ -2,7 +2,9 @@
 // wpm: webpod's tool packages. npm packages with a "webpod" manifest (resolve.js),
 // installed from the npm registry into $HOME/.webpod/pkgs/<name>@<version>, a launcher per command in $HOME/.webpod/bin.
 //   wpm install [<spec>...] [--save] [--force] [--integrity <sha512>]   no spec: what the nearest .webpod/tools.json pins
-//   wpm install --lazy <json>       launchers only, [{ name, version, integrity, commands }]: downloaded on first use
+//     [--commands a,b]              only these of its commands get launchers
+//     [--shadow]                    its "shadow": false commands too go before the image's programs on PATH
+//   wpm install --lazy <json>       launchers only, [{ name, version, integrity, commands, low? }]: downloaded on first use
 //   wpm list | wpm remove <name|command|name@version>... | wpm which <command>          --json: machine-readable output
 // spec: git (@webpodjs/tool-git), git@<version or dist-tag>, @scope/name[@...], npm:<name>[@...], ./file.tgz.
 // The registry is npm_config_registry's; every tarball's sha512 is checked; no package script runs.
@@ -13,7 +15,8 @@ const R = require("../lib/resolve.cjs");
 const npmLib = require("../lib/npm.cjs");
 
 const HOME = process.env.WPM_HOME || path.join(process.env.HOME || "/root", ".webpod");
-const PKGS = path.join(HOME, "pkgs"), BIN = path.join(HOME, "bin"), STATE = path.join(HOME, "state.json");
+// bin: before the image's programs on PATH; bin-low: after them (a manifest's "shadow": false commands).
+const PKGS = path.join(HOME, "pkgs"), BIN = path.join(HOME, "bin"), LOW = path.join(HOME, "bin-low"), STATE = path.join(HOME, "state.json");
 const RUNNER = path.join(__dirname, "..", "lib", "run.cjs");
 const REGISTRY = process.env.npm_config_registry || process.env.NPM_CONFIG_REGISTRY || "https://registry.npmjs.org";
 const MAX = Number(process.env.WPM_MAX_SIZE) || 2 ** 30;
@@ -42,26 +45,31 @@ function locked(f) {
 const state = () => { const s = readJson(STATE) ?? {}; return { version: 1, packages: s.packages ?? {}, commands: s.commands ?? {} }; };
 const keyOf = (name, version) => name + "@" + version;
 const dirOf = (key) => path.join(PKGS, key);
-const markerOf = (cmd) => { try { return R.readMarker(fs.readFileSync(path.join(BIN, cmd), "utf8").slice(0, 4096)); } catch { return null; } };
+const launcherOf = (cmd) => [BIN, LOW].map((d) => path.join(d, cmd)).find((p) => fs.existsSync(p)) ?? null;
+const markerOf = (cmd) => { try { return R.readMarker(fs.readFileSync(launcherOf(cmd), "utf8").slice(0, 4096)); } catch { return null; } };
 // The package (name) a launcher runs.
 const ownerOf = (cmd) => { const m = markerOf(cmd); if (!m) return null; const rel = m.dir.replace(/^\.\.\/pkgs\//, ""), at = rel.lastIndexOf("@"); return at > 0 ? rel.slice(0, at) : null; };
-const link = (cmd, key) => {
-  fs.mkdirSync(BIN, { recursive: true });
-  const p = path.join(BIN, cmd), t = p + ".tmp-" + process.pid;
+const link = (cmd, key, low) => {
+  const dir = low ? LOW : BIN;
+  fs.mkdirSync(dir, { recursive: true });
+  const p = path.join(dir, cmd), t = p + ".tmp-" + process.pid;
   fs.writeFileSync(t, R.launcherText("../pkgs/" + key, cmd, RUNNER), { mode: 0o755 });
   fs.renameSync(t, p);
+  fs.rmSync(path.join(low ? BIN : LOW, cmd), { force: true });
 };
+const unlink = (cmd) => { for (const d of [BIN, LOW]) fs.rmSync(path.join(d, cmd), { force: true }); };
+const isLow = (s, key, cmd) => (s.packages[key]?.low ?? []).includes(cmd);
 const du = (d) => { let n = 0; for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); n += e.isDirectory() ? du(p) : fs.lstatSync(p).size; } return n; };
 const info = (s, key) => { const p = s.packages[key]; return { ...p, default: Object.values(s.commands).includes(key) }; };
 
 // One package into pkgs/: from the registry (name, spec) or a tarball (file). Returns its state entry.
-async function fetchOne({ name, spec, file, integrity, force }, npm) {
+async function fetchOne({ name, spec, file, integrity, force, commands, shadow }, npm) {
   let meta, tgz;
   if (file) {
     tgz = fs.readFileSync(file);
     meta = { name: path.basename(file), dist: { tarball: file, integrity: npm.sha512(tgz) } };
   } else {
-    if (!force && /^\d/.test(spec) && fs.existsSync(path.join(dirOf(keyOf(name, spec)), "package.json")) && state().packages[keyOf(name, spec)] && !state().packages[keyOf(name, spec)].lazy) return state().packages[keyOf(name, spec)];
+    if (!force && !commands && !shadow && /^\d/.test(spec) && fs.existsSync(path.join(dirOf(keyOf(name, spec)), "package.json")) && state().packages[keyOf(name, spec)] && !state().packages[keyOf(name, spec)].lazy) return state().packages[keyOf(name, spec)];
     try { meta = await npm.metadata(name, spec); } catch (e) { fail(e instanceof npm.NotFound ? name + "@" + spec + ": not in the registry (" + REGISTRY + ")" : e.message); }
   }
   fs.mkdirSync(PKGS, { recursive: true });
@@ -80,7 +88,10 @@ async function fetchOne({ name, spec, file, integrity, force }, npm) {
     // Dependencies the tarball does not bundle (third-party packages; ours have none): FETCH's installer, no scripts.
     if (Object.keys(pj.dependencies ?? {}).length) await npm.install(tmp);
     const key = keyOf(pj.name, pj.version), dir = dirOf(key);
-    const entry = { name: pj.name, version: pj.version, integrity: meta.dist.integrity, abi: m.abi ?? null, commands: Object.keys(m.commands), size: du(tmp), ...(pj.license ? { license: pj.license } : {}), ...(m.source ? { source: m.source } : {}), installed: new Date().toISOString() };
+    const all = Object.keys(m.commands), unknown = (commands ?? []).filter((c) => !all.includes(c));
+    if (unknown.length) fail(pj.name + "@" + pj.version + " has no command " + unknown.join(", ") + " (it has " + all.join(", ") + ")");
+    const cmds = commands ?? all, low = shadow ? [] : cmds.filter((c) => !R.shadows(m, c));
+    const entry = { name: pj.name, version: pj.version, integrity: meta.dist.integrity, abi: m.abi ?? null, commands: cmds, ...(low.length ? { low } : {}), size: du(tmp), ...(pj.license ? { license: pj.license } : {}), ...(m.source ? { source: m.source } : {}), installed: new Date().toISOString() };
     fs.mkdirSync(path.dirname(dir), { recursive: true });
     fs.rmSync(dir, { recursive: true, force: true });
     fs.renameSync(tmp, dir);
@@ -98,11 +109,18 @@ function record(entry, { makeDefault, force }) {
       const owner = ownerOf(cmd) ?? (s.commands[cmd] ? s.packages[s.commands[cmd]]?.name : null);
       if (owner && owner !== entry.name && !force) fail("command " + cmd + " is " + owner + "'s; wpm install --force " + entry.name + " takes it");
     }
+    // A version installed again (--commands, --shadow) keeps the launchers it has.
+    const prev = s.packages[key], kept = prev && !prev.lazy ? prev.commands.filter((c) => s.commands[c] === key && !entry.commands.includes(c)) : [];
+    const linked = entry.commands;
+    if (kept.length) {
+      const low = [...(entry.low ?? []), ...kept.filter((c) => (prev.low ?? []).includes(c))];
+      entry = { ...entry, commands: [...kept, ...entry.commands], ...(low.length ? { low } : {}) };
+    }
     s.packages[key] = entry;
-    for (const cmd of entry.commands) {
-      if (!makeDefault && s.commands[cmd] && s.packages[s.commands[cmd]] && fs.existsSync(path.join(BIN, cmd))) continue;
+    for (const cmd of linked) {
+      if (!makeDefault && s.commands[cmd] && s.packages[s.commands[cmd]] && launcherOf(cmd)) continue;
       s.commands[cmd] = key;
-      link(cmd, key);
+      link(cmd, key, (entry.low ?? []).includes(cmd));
     }
     writeJson(STATE, s);
     return info(s, key);
@@ -130,7 +148,8 @@ async function install(specs, o) {
       if (typeof t?.name !== "string" || typeof t.version !== "string" || !/^sha512-/.test(t.integrity ?? "") || !Array.isArray(t.commands) || !t.commands.every((c) => R.COMMAND.test(c) && !R.RESERVED.includes(c))) fail("--lazy: each tool is { name, version, integrity (sha512-...), commands }");
       const key = keyOf(t.name, t.version), had = state().packages[key];
       if (had && fs.existsSync(path.join(dirOf(key), "package.json"))) { out.push(locked(() => info(state(), key))); continue; }
-      out.push(record({ name: t.name, version: t.version, integrity: t.integrity, abi: null, commands: t.commands, size: 0, lazy: t.integrity }, { makeDefault: false, force: o.force }));
+      const low = Array.isArray(t.low) ? t.low.filter((c) => t.commands.includes(c)) : [];
+      out.push(record({ name: t.name, version: t.version, integrity: t.integrity, abi: null, commands: t.commands, ...(low.length ? { low } : {}), size: 0, lazy: t.integrity }, { makeDefault: false, force: o.force }));
     }
     return out;
   }
@@ -141,7 +160,7 @@ async function install(specs, o) {
     todo = Object.entries(lock.tools).map(([k, v]) => ({ name: R.packageName(k), spec: typeof v === "string" ? v : v?.version, integrity: v?.integrity, typed: k }));
     for (const t of todo) if (typeof t.spec !== "string") fail(lock.path + ": " + t.typed + " has no version");
   } else {
-    if (o.integrity && specs.length !== 1) fail("--integrity is for one spec");
+    if ((o.integrity || o.commands) && specs.length !== 1) fail((o.integrity ? "--integrity" : "--commands") + " is for one spec");
     todo = specs.map((s) => {
       const file = /\.(tgz|tar\.gz)$/.test(s) && (s.includes("/") || fs.existsSync(s)) ? path.resolve(s) : null;
       if (file) return { file, typed: s, makeDefault: true };
@@ -153,7 +172,7 @@ async function install(specs, o) {
   }
   const out = [];
   for (const t of todo) {
-    const entry = await fetchOne({ ...t, force: o.force }, npm);
+    const entry = await fetchOne({ ...t, force: o.force, commands: o.commands, shadow: o.shadow }, npm);
     const key = keyOf(entry.name, entry.version), known = !!state().packages[key];
     let done;
     try { done = record(entry, { makeDefault: t.makeDefault ?? false, force: o.force }); }
@@ -180,8 +199,8 @@ function remove(names) {
       if (s.packages[key]) continue;
       const name = key.slice(0, key.lastIndexOf("@"));
       const next = Object.keys(s.packages).filter((k) => s.packages[k].name === name && s.packages[k].commands.includes(cmd)).sort((a, b) => String(s.packages[b].installed).localeCompare(String(s.packages[a].installed)))[0];
-      if (next) { s.commands[cmd] = next; link(cmd, next); }
-      else { delete s.commands[cmd]; if (ownerOf(cmd) === name) fs.rmSync(path.join(BIN, cmd), { force: true }); }
+      if (next) { s.commands[cmd] = next; link(cmd, next, isLow(s, next, cmd)); }
+      else { delete s.commands[cmd]; if (ownerOf(cmd) === name) unlink(cmd); }
     }
     writeJson(STATE, s);
     return gone;
@@ -189,7 +208,7 @@ function remove(names) {
 }
 
 function which(cmd) {
-  const launcher = path.join(BIN, cmd ?? "");
+  const launcher = cmd && launcherOf(cmd);
   if (!cmd || !markerOf(cmd)) fail((cmd ?? "wpm which <command>") + (cmd ? ": no tool command" : ""));
   const plan = R.resolveTool({ launcher, command: cmd, args: [], env: process.env, cwd: process.cwd() }, fsView);
   return { command: cmd, package: plan.pkg?.name ?? null, version: plan.pkg?.version ?? null, abi: plan.abi, file: plan.file, installed: !plan.missing, ...(plan.pinnedBy ? { pinnedBy: plan.pinnedBy } : {}), ...(plan.error && !plan.missing ? { error: plan.error.message } : {}) };
@@ -197,18 +216,18 @@ function which(cmd) {
 
 const human = {
   install: (r) => r.map((p) => (p.lazy ? "registered " : "installed ") + p.name + "@" + p.version + ": " + p.commands.join(", ")).join("\n"),
-  list: (r) => r.length ? r.map((p) => p.name + "@" + p.version + (p.lazy ? " (not downloaded yet)" : "") + "  " + p.commands.join(", ") + (p.default ? "" : "  (not the default)") + (p.license ? "  " + p.license : "") + (p.source ? "  source " + p.source : "")).join("\n") : "no tools in " + HOME + " (with hostExec, node-fast's $HOME is a host share: a pod booted without it has another $HOME)",
+  list: (r) => r.length ? r.map((p) => p.name + "@" + p.version + (p.lazy ? " (not downloaded yet)" : "") + "  " + p.commands.map((c) => ((p.low ?? []).includes(c) ? c + " (after the image's)" : c)).join(", ") + (p.default ? "" : "  (not the default)") + (p.license ? "  " + p.license : "") + (p.source ? "  source " + p.source : "")).join("\n") : "no tools in " + HOME + " (with hostExec, node-fast's $HOME is a host share: a pod booted without it has another $HOME)",
   remove: (r) => r.map((k) => "removed " + k).join("\n"),
   which: (r) => r.command + ": " + r.package + "@" + r.version + " (" + r.abi + ") " + (r.file ?? "") + (r.installed ? "" : " (not installed)") + (r.pinnedBy ? " (pinned by " + r.pinnedBy + ")" : "") + (r.error ? "\n" + r.error : ""),
 };
 
-const USAGE = "usage: wpm install [<spec>...] [--save] [--force] [--integrity <sha512>] | wpm install --lazy <json>\n" +
+const USAGE = "usage: wpm install [<spec>...] [--save] [--force] [--shadow] [--commands a,b] [--integrity <sha512>] | wpm install --lazy <json>\n" +
   "       wpm list | wpm remove <name|command|name@version>... | wpm which <command>    (--json: machine-readable)\n";
 
 async function main(argv) {
   if (argv[0] === "--version" || argv[0] === "-v" || argv[0] === "version") { process.stdout.write(readJson(path.join(__dirname, "..", "package.json"))?.version + "\n"); return; }
   if (!argv.length || argv[0] === "--help" || argv[0] === "-h" || argv[0] === "help") { process.stdout.write(USAGE); return; }
-  const o = { json: false, save: false, force: false, quiet: false, integrity: undefined, lazy: undefined };
+  const o = { json: false, save: false, force: false, quiet: false, shadow: false, integrity: undefined, lazy: undefined, commands: undefined };
   const rest = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -216,6 +235,8 @@ async function main(argv) {
     else if (a === "--save" || a === "-S") o.save = true;
     else if (a === "--force" || a === "-f") o.force = true;
     else if (a === "--quiet" || a === "-q") o.quiet = true;
+    else if (a === "--shadow") o.shadow = true;
+    else if (a === "--commands") { if (i + 1 >= argv.length) fail(a + " needs a value"); o.commands = argv[++i].split(",").filter(Boolean); }
     else if (a === "--integrity" || a === "--lazy") { if (i + 1 >= argv.length) fail(a + " needs a value"); o[a.slice(2)] = argv[++i]; }
     else if (a.startsWith("-") && a !== "-") fail("unknown option " + a);
     else rest.push(a);

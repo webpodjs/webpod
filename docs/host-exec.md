@@ -304,10 +304,12 @@ wpm install git@2.52.0-wp.1 rg # a version (or a dist-tag); @scope/name and npm:
 wpm install./tool.tgz # a tarball
 wpm install # what the nearest.webpod/tools.json pins
 wpm install --save jq # and pin it there
+wpm install coreutils --commands sha256sum,sort # only these commands get launchers
 wpm list | wpm which git | wpm remove git # --json: machine-readable output
 ```
 
-`git` stands for `@webpodjs/tool-git`, webpod's own build; a few packages without a manifest
+`git` stands for `@webpodjs/tool-git`, webpod's own build (`rg` for `@webpodjs/tool-ripgrep`, `sqlite3`
+for `@webpodjs/tool-sqlite`); a few packages without a manifest
 (`pandoc-wasm`, `@yowasp/clang`) are known to wpm by a recipe. Several versions of a package can be
 installed; the last one installed is each of its commands' default.
 
@@ -343,6 +345,7 @@ A command's fields override the package's:
 | `cwd` | WASI preview 1 has no working directory: `chdir` (default) sets `PWD` for a build that links webpod's `crt-cwd.o` (it changes to `$PWD` before `main`); `argv` makes the arguments that name existing files absolute (third-party builds); `none` |
 | `needs` | what the program needs of the host: `stdin`, `net`, `spawn`, `threads`; when the host cannot give one, the command runs in the guest from the start |
 | `guest` | arguments with which the command runs in the guest (an argument ending with `=` matches by its prefix) |
+| `shadow` | `false`: the command comes after the image's own programs on `PATH` (`$HOME/.webpod/bin-low`), for what a system has already (coreutils' `ls`, `cat`: the guest's see the guest's `/proc` and `/etc`); `wpm install --shadow` puts it before them anyway |
 | `source` | the program's source (GPL-licensed programs: required); `wpm list` shows it |
 
 A wasm program sees `/` (the process's files: the host's or the guest's) and nothing else. Commands
@@ -355,6 +358,7 @@ shells are not a tool's, and a command another package has is taken only with `-
 |---|---|
 | `$HOME/.webpod/pkgs/<name>@<version>/` | an installed package (`webpod.json`: a recipe's manifest) |
 | `$HOME/.webpod/bin/<command>` | its launcher: `#!/usr/bin/env node`, then `// webpod:tool <package dir> <command>` (spawn-route reads it) |
+| `$HOME/.webpod/bin-low/<command>` | the launcher of a `"shadow": false` command |
 | `$HOME/.webpod/state.json` | what is installed, and each command's default version |
 | `.webpod/tools.json` | a project's pins (below) |
 
