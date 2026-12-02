@@ -36,6 +36,7 @@ export const cases = [
 
   // The Worker's global self is a getter on WorkerGlobalScope.prototype: assigning it fails in strict code (vitest's jsdom
   // environment copies the window's keys onto globalThis, self among them). In node it is no global at all.
+  { name: "worker-globals-lifecycle", files: { "main.js": "// What would end this Worker is no global, as in node: a sloppy function's this.close() is a TypeError.\nfunction f() { try { this.close(); console.log('closed'); } catch (e) { console.log(e.constructor.name); } }\nf();\nconsole.log(['close', 'reportError', 'onerror', 'onunhandledrejection', 'onrejectionhandled', 'onmessageerror'].map((k) => typeof globalThis[k]).join(' '));\nonerror = () => true;\nconsole.log(typeof onerror, Object.getOwnPropertyDescriptor(globalThis, 'onerror').writable);\nsetTimeout(() => console.log('still running'), 10);\n" }, args: ["main.js"], stdout: "TypeError\nundefined undefined undefined undefined undefined undefined\nfunction true\nstill running\n" },
   { name: "self-assign", args: ["-e", "'use strict'; globalThis.self = 1; globalThis.location = 2; globalThis.name = 3; const l = location; delete globalThis.location; console.log(self, l, name, typeof location); globalThis.location = l; console.log(location)"], stdout: "1 2 3 undefined\n2\n" },
   // An object made from the global's prototype reads all of its properties, as in node (jest 30's environment global is
   // Object.create(Object.getPrototypeOf(globalThis)): the Worker's accessors there throw on another receiver).
