@@ -621,27 +621,24 @@ function fastReaddir(text) {
   return text.slice(0, at) + READDIR + text.slice(end);
 }
 
-// A new thread keeps the process alive while it starts: from emnapi's "load" message until the thread's first message
-// after its "loaded" (the thread it then runs has begun), at most 1 s after "loaded" (a pool thread may wait for work
-// and say nothing), or its error or exit. The loaders' workers are unref'd (as in node), and a Web Worker starts once
-// this thread has returned to its event loop, then loads the module (megabytes: rolldown's): seconds when the pod is
-// busy, while the addon waits for its new thread asynchronously and nothing else may be pending. The loop went idle
-// then and emitted beforeExit, on which emnapi destroys its contexts, every addon's env with them; all napi calls then
-// failed (astro build beside another busy process: the compiler's [UnknownCompilerError] unreachable, its napi-rs
-// asserting on a null env).
+// A thread given work before it has loaded keeps the process alive until it has: from emnapi's "start" message to a
+// thread that has not said "loaded" until its first message (its "loaded"), its error or exit. The loaders' workers are
+// unref'd (as in node), and a Web Worker starts once this thread has returned to its event loop, then loads the module
+// (megabytes: rolldown's): seconds when the pod is busy, while the addon waits for its new thread asynchronously and
+// nothing else may be pending. The loop went idle then and emitted beforeExit, on which emnapi destroys its contexts,
+// every addon's env with them; all napi calls then failed (astro build beside another busy process: the compiler's
+// [UnknownCompilerError] unreachable, its napi-rs asserting on a null env). A thread that says "loaded" runs the start
+// it was given next (emnapi's handler goes on to the messages that came during its load), as a loaded pool thread runs
+// one: from there on as in node, whose thread spawn returns with the thread running. A thread loaded ahead of any start
+// keeps nothing alive: a program that needs none of its threads does not wait for their load. (The hold lasted until
+// a thread's first message after its "loaded", 1 s at most: a thread parked in wasm kept each oxlint run 1 s longer,
+//.)
 function threadLoad(ctx) {
-  let held = false, timer = null;
-  const done = () => {
-    if (timer !== null) { ctx.host.clearTimeout(timer); timer = null; }
-    if (held) { held = false; ctx.loop.unref(); }
-  };
+  let loaded = false, held = false;
+  const done = () => { if (held) { held = false; ctx.loop.unref(); } };
   return {
-    sent(m) { if (m?.__emnapi__?.type === "load" && !held) { held = true; ctx.loop.ref(); } },
-    got(data) {
-      if (!held) return;
-      if (data?.__emnapi__?.type !== "loaded") done();
-      else if (timer === null) timer = ctx.host.setTimeout(() => { timer = null; done(); }, 1000);
-    },
+    sent(m) { if (m?.__emnapi__?.type === "start" && !loaded && !held) { held = true; ctx.loop.ref(); } },
+    got(data) { if (data?.__emnapi__?.type === "loaded") loaded = true; done(); },
     done,
   };
 }
