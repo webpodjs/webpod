@@ -171,8 +171,13 @@ export class P9Vfs {
   }
   namesOf(path) {
     if (path !== this.prefix && !path.startsWith(this.prefix + "/")) throw new P9Escape(path);
-    const out = [];
-    for (const c of split(path.slice(this.prefix.length))) { if (c === "..") { if (!out.length) throw new P9Escape(this.prefix.slice(0, this.prefix.lastIndexOf("/")) || "/"); out.pop(); } else out.push(c); }
+    const out = [], cs = split(path.slice(this.prefix.length));
+    for (let i = 0; i < cs.length; i++) {
+      if (cs[i] !== "..") out.push(cs[i]);
+      else if (out.length) out.pop();
+      // ".." at the mount's root: the rest of the path, from the parent of the mount point (/workspace/../tmp/x is /tmp/x)
+      else throw new P9Escape(this.prefix.slice(0, this.prefix.lastIndexOf("/")) + "/" + cs.slice(i + 1).join("/"));
+    }
     return out;
   }
   // Names after substituting a symlink at base/<link> -> target, then rest; escapes the mount if it leaves it.
@@ -872,7 +877,7 @@ export class MountVfs {
   /** stdio: the vfs that owns fds 0-2 (the process's inherited stdio). */
   constructor(mounts, stdio) { this.mounts = [...mounts].sort((a, b) => b.prefix.length - a.prefix.length); this.fds = new Map(); this.nextFd = 100; if (stdio) for (let i = 0; i < 3; i++) this.fds.set(i, { v: stdio, inner: i }); }
   find(path) { for (const m of this.mounts) if (m.prefix === "/" || path === m.prefix || path.startsWith(m.prefix + "/")) return m; throw { code: "ENOENT", errno: -2 }; }
-  on(path, f) { path = clean(path); for (let i = 0; i < 40; i++) { try { return f(this.find(path).vfs, path); } catch (e) { if (!(e instanceof P9Escape)) throw e; path = e.path; } } throw { code: "ELOOP", errno: -40 }; }
+  on(path, f) { path = clean(path); for (let i = 0; i < 40; i++) { try { return f(this.find(path).vfs, path); } catch (e) { if (!(e instanceof P9Escape)) throw e; path = clean(e.path); } } throw { code: "ELOOP", errno: -40 }; }
   fd(fd) { const f = this.fds.get(fd); if (!f) throw { code: "EBADF", errno: -9 }; return f; }
   stat(p, follow) { return this.on(p, (v, p) => v.stat(p, follow)); }
   /** P9Vfs.begin across the mounts: a P9Escape (at begin or at finish) restarts the call one-phase. */
