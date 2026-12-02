@@ -54,6 +54,15 @@ walk(join(src, "lib"), (p) => { if (p.endsWith(".js")) lib[relative(join(src, "l
 for (const d of ["acorn/acorn/dist/acorn.js", "acorn/acorn-walk/dist/walk.js", "minimatch/index.js", "cjs-module-lexer/lexer.js", "cjs-module-lexer/dist/lexer.js", "undici/undici.js", "amaro/dist/index.js"]) {
   lib["internal/deps/" + d.slice(0, -3)] = readFileSync(join(src, "deps", d), "utf8");
 }
+// SpiderMonkey keeps an error's stack on Error.prototype (an accessor, src/stack-trace.js), not on the error. node takes an
+// unhandled rejection's reason for an error by its own stack: on Firefox every rejected Error printed as
+// "UnhandledPromiseRejection: This error originated ..." without its stack and code, and a HostUnsupported one did not
+// fall back. A native error is one too.
+{
+  const id = "internal/process/promises", from = "ObjectPrototypeHasOwnProperty(obj, 'stack');";
+  if (!lib[id].includes(from)) throw new Error(id + ": isErrorLike is not what scripts/build.mjs edits");
+  lib[id] = lib[id].replace(from, "(ObjectPrototypeHasOwnProperty(obj, 'stack') || require('internal/util/types').isNativeError(obj));");
+}
 writeFileSync(join(dist, "node-lib.json"), JSON.stringify(lib));
 
 // 3. Third-party code the bindings use: pako's port of zlib (internalBinding('zlib')) and llhttp as wasm, the
