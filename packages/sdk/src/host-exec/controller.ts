@@ -4,7 +4,7 @@ import type { BackendProcess, BackendSpawnRequest, ExitStatus, PodBackend, Signa
 import { SIGNAL_NUMBERS } from "../types.js";
 import { PipeWriter, createPipe } from "./pipe.js";
 import { hostPreflight } from "./preflight.js";
-import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, type HostIdentity, type HostSession, type ListenResult, PROTOCOL, type ProcessReport, SYNC_HEADER, type SyncResult, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WorkerToPage } from "./protocol.js";
+import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, type HostIdentity, type HostSession, type KillResult, type ListenResult, PROTOCOL, type ProcessReport, SYNC_HEADER, type SyncResult, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
 import { type RouteContext, routeTopLevel } from "./route.js";
 import { ShimBridge, treeRoots } from "./shim.js";
 
@@ -161,6 +161,9 @@ const ETIMEDOUT = -110;
 const ENOENT = -2;
 const EADDRINUSE = 98;
 const ENOTSUP = 95;
+const EPERM = 1;
+const ESRCH = 3;
+const EINVAL = 22;
 const EXIT_FALLBACK = 70;
 const BOOT_TIMEOUT_MS = 30000;
 
@@ -198,7 +201,14 @@ export interface HostWorker {
 /** A process of the table: a node Worker or a guest child of a host process. */
 interface Entry {
   pid: number;
+  /** 1 once a detached child's parent is gone. */
   ppid: number;
+  /** spawn's detached: it does not end with its parent. */
+  detached?: boolean;
+  /** A detached child whose end its Worker reported (detached-exit) before its parent reaped it. */
+  exited?: boolean;
+  /** A node child's parent: told of its end (child-exit) when another process's kill ends it. */
+  owner?: HostWorker | null;
   kill(signal: Signal): void;
 }
 
@@ -230,6 +240,10 @@ export class HostExecController implements HostExecSide {
   readonly #table = new Map<number, Entry>();
   /** pids reaped or killed before their Worker was up. */
   readonly #gone = new Set<number>();
+  /** pids of the children being started (spawn received, not in the table yet). */
+  readonly #starting = new Set<number>();
+  /** The first host pid (hostPidBase): any pid below is the guest's. */
+  #pidBase = HOST_PID_BASE;
   readonly #queue: (() => void)[] = [];
   readonly #warm: Promise<HostWorker>[] = [];
   readonly #workers = new Set<HostWorker>();
@@ -273,7 +287,8 @@ export class HostExecController implements HostExecSide {
     // The device's cores, but only as many as the worker pools sized by them can start within the limits: jest-worker's
     // cpus - 1 child processes next to jest and npm, piscina's 1.5 x cpus threads.
     this.#cpus = Math.max(1, Math.min(globalThis.navigator?.hardwareConcurrency || 1, this.#max - 2, Math.floor(this.#maxThreads / 2)));
-    if (this.#pids) Atomics.store(new Int32Array(this.#pids), 0, hostPidBase(backend, (level, text) => this.#log(level, text)));
+    this.#pidBase = hostPidBase(backend, (level, text) => this.#log(level, text));
+    if (this.#pids) Atomics.store(new Int32Array(this.#pids), 0, this.#pidBase);
   }
 
   /** Checks what host processes need; `status.node` tells the outcome. Never throws for a missing capability. */
@@ -515,10 +530,18 @@ export class HostExecController implements HostExecSide {
     this.#table.delete(pid);
   }
 
-  /** @internal Kills the processes below `pid` (its own exit or kill ends the tree, as a process group). */
+  /**
+   * @internal Kills the processes below `pid` (its own exit or kill ends the tree, as a process group). A detached child
+   * (and what is below it) goes on, adopted as by init (ppid 1): it ends by itself, by a kill or with the pod. One that
+   * ended already (its parent had not reaped it yet) is reaped now, as init would.
+   */
   _killChildren(pid: number, signal: Signal): void {
     for (const e of [...this.#table.values()]) {
       if (e.ppid !== pid) continue;
+      if (e.detached && !e.exited) {
+        e.ppid = 1;
+        continue;
+      }
       this._killChildren(e.pid, signal);
       e.kill(signal);
     }
@@ -537,7 +560,13 @@ export class HostExecController implements HostExecSide {
     w.w.terminate();
     w.session.close();
     for (const s of w.shares) s.close();
-    if (w.netId) this.#backend.hostNet?.close(w.netId);
+    if (w.netId) {
+      // Its listens end now, as a process's death closes its sockets: the port is free for the next process (nodemon's
+      // restart), where the net Worker would keep them for its second's grace (closeHostSocketSoon) without the
+      // process's bye, which a killed Worker never sends. Its connections get that second for what it sent last.
+      for (const l of w.listens?.values() ?? []) this.#backend.hostNet?.unlisten?.(w.netId, l.port);
+      this.#backend.hostNet?.close(w.netId);
+    }
     for (const l of w.listens?.values() ?? []) if (l.guest !== null) this.#backend.hostListen?.unlisten(l.guest);
     w.listens?.clear();
     this.#unixGone(w);
@@ -712,7 +741,10 @@ export class HostExecController implements HostExecSide {
   #onWorker(rec: HostWorker, m: WorkerToPage): void {
     switch (m.type) {
       case "spawn":
-        return void this.#child(m, m.port, rec).catch((e) => this.#log("warn", `host-exec: spawn ${m.argv.join(" ")}: ${(e as Error).message}`));
+        this.#starting.add(m.pid);
+        return void this.#child(m, m.port, rec)
+          .catch((e) => this.#log("warn", `host-exec: spawn ${m.argv.join(" ")}: ${(e as Error).message}`))
+          .finally(() => this.#starting.delete(m.pid));
       case "spawnSync":
         return this.#spawnSync(m, rec);
       case "reap":
@@ -723,6 +755,10 @@ export class HostExecController implements HostExecSide {
         else if (m.type === "kill") this.#gone.add(m.pid);
         return;
       }
+      case "kill-pid":
+        return void this.#killPid(m, rec).then((errno) => writeCtl(rec.ctl, { errno }));
+      case "guest-which":
+        return void this.#guestWhich(m.candidates).then((found) => writeCtl(rec.ctl, { found }));
       case "wasm-module":
         this.#wasmModules[m.key] = m.module;
         return;
@@ -982,16 +1018,22 @@ export class HostExecController implements HostExecSide {
     };
     w.pid = spec.pid;
     w.ppid = spec.ppid;
-    // A child reports on its port; what reaches the Worker itself is its end (crash or error).
+    const entry: Entry = { pid: spec.pid, ppid: spec.ppid, kill: end, owner: parent, ...(spec.detached ? { detached: true } : {}) };
+    // A child reports on its port; what reaches the Worker itself is its end (crash or error), and a detached one's
+    // exit, which ends it here once its parent is gone (nobody else reaps it then).
     w.report = (m) => {
       if (m.type === "error") {
         port.postMessage({ type: "out", fd: 2, data: te.encode(`webpod: host process failed: ${m.message}\n`) });
         port.postMessage({ type: "exit", code: EXIT_FALLBACK, signal: null });
         end();
+      } else if (m.type === "detached-exit") {
+        entry.exited = true;
+        if (entry.ppid === 1) end();
       }
     };
-    this._register({ pid: spec.pid, ppid: spec.ppid, kill: end });
-    if (this.#gone.delete(spec.pid) || parent?.dead) return end();
+    this._register(entry);
+    if (this.#gone.delete(spec.pid) || (parent?.dead && !spec.detached)) return end();
+    if (parent?.dead) entry.ppid = 1;
     w.w.postMessage(
       {
         type: "start",
@@ -1006,6 +1048,7 @@ export class HostExecController implements HostExecSide {
         port,
         guest: this.#guestTable,
         ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}),
+        ...(spec.detached ? { detached: true } : {}),
       },
       [port],
     );
@@ -1025,14 +1068,20 @@ export class HostExecController implements HostExecSide {
     const stdin = p.stdin.getWriter();
     if (spec.stdio[0] !== "pipe") void stdin.close().catch(() => {});
     let stdinChain = Promise.resolve();
+    // Its signals go to its process group (the agent's spawn makes one; agents with `kill`): what it started ends with
+    // it too, as below a host process (a shell's children: `sh -c "cd x && node app.js"` does not exec its node).
+    let ended = false;
+    const signal = (sig: Signal) => {
+      if (!ended) void this.#signalGroup(p, sig);
+    };
     port.onmessage = ({ data }) => {
       const x = data as { type: string; data?: Uint8Array; signal?: string };
       if (x.type === "stdin" && x.data) stdinChain = stdinChain.then(() => stdin.write(x.data!)).catch(() => {});
       else if (x.type === "stdin-end") stdinChain = stdinChain.then(() => stdin.close()).catch(() => {});
-      else if (x.type === "kill") void p.kill(signalName(x.signal)).catch(() => {});
+      else if (x.type === "kill") signal(signalName(x.signal));
     };
-    this._register({ pid: spec.pid, ppid: spec.ppid, kill: (sig) => void p.kill(sig).catch(() => {}) });
-    if (this.#gone.delete(spec.pid)) void p.kill("SIGKILL").catch(() => {});
+    this._register({ pid: spec.pid, ppid: spec.ppid, kill: signal, ...(spec.detached ? { detached: true } : {}) });
+    if (this.#gone.delete(spec.pid)) signal("SIGKILL");
     const pump = async (s: ReadableStream<Uint8Array>, fd: 1 | 2) => {
       for (const reader = s.getReader(); ;) {
         const { done, value } = await reader.read();
@@ -1054,9 +1103,63 @@ export class HostExecController implements HostExecSide {
         },
       )
       .finally(() => {
+        ended = true;
         this._unregister(spec.pid);
         port.close();
       });
+  }
+
+  /**
+   * process.kill of a pid that is not the caller's child, answered as kill(2) (0 or an errno): one of this table (a host
+   * process, a guest child by its host pid: its group; -pid as pid), one being started (killed once it is, #gone), else
+   * the guest's below the host pids (kill(2) there with the caller's uid: its Worker's identity, not one the Worker
+   * could name; agents with `kill`, else 0 as before), or none (ESRCH). -1 (every process the caller may signal) would
+   * reach the pod's agent and shims: EPERM. A signal number Linux has not (above 64) is EINVAL, as kill(2)'s.
+   */
+  async #killPid(m: Extract<WorkerToPage, { type: "kill-pid" }>, caller: HostWorker): Promise<number> {
+    if (!Number.isInteger(m.signum) || m.signum < 0 || m.signum > 64) return EINVAL;
+    if (m.pid === -1) return EPERM;
+    const pid = Math.abs(m.pid);
+    const e = this.#table.get(pid);
+    if (e) {
+      if (m.signal) {
+        e.kill(signalName(m.signal));
+        if (e.owner && !e.owner.dead) e.owner.w.postMessage({ type: "child-exit", pid, signal: m.signal });
+      }
+      return 0;
+    }
+    if (this.#starting.has(pid)) {
+      if (m.signal) this.#gone.add(pid);
+      return 0;
+    }
+    const killPid = this.#backend.killPid;
+    if (pid >= this.#pidBase) return ESRCH;
+    if (!killPid) return 0;
+    return killPid(m.pid, m.signum, caller.identity?.uid ?? 0).catch(() => ESRCH);
+  }
+
+  /**
+   * Whether the guest has a program at one of `candidates` (a file with an x bit, as execvp looks). A stat that fails
+   * otherwise than ENOENT / ENOTDIR (EACCES, the agent) says yes: the guest's spawn tells then.
+   */
+  async #guestWhich(candidates: string[]): Promise<boolean> {
+    const found = await Promise.all(
+      candidates.map((c) =>
+        this.#backend.fs.stat(c).then(
+          (st) => st.type === "file" && (st.mode & 0o111) !== 0,
+          (e) => !["ENOENT", "ENOTDIR"].includes((e as { code?: string })?.code ?? ""),
+        ),
+      ),
+    );
+    return found.includes(true);
+  }
+
+  /** `signal` to a guest process's group (kill(2) of -pid, with the agent's permission), else to the process. */
+  async #signalGroup(p: BackendProcess, signal: Signal): Promise<void> {
+    const killPid = this.#backend.killPid;
+    const pid = killPid ? await p.pid.catch(() => 0) : 0;
+    if (killPid && pid > 0 && (await killPid(-pid, SIGNAL_NUMBERS[signal], 0).catch(() => -1)) === 0) return;
+    await p.kill(signal).catch(() => {});
   }
 
   /** A blocking child: this table owns it and writes the result into the parent's control SAB. */
@@ -1207,7 +1310,7 @@ function base64(u: Uint8Array): string {
 }
 
 /** A listen's, unix-listen's or crypto's answer, for the Worker blocked on ctl; false when it does not fit. */
-function writeCtl(ctl: SharedArrayBuffer, res: ListenResult | UnixListenResult | CryptoResult): boolean {
+function writeCtl(ctl: SharedArrayBuffer, res: ListenResult | UnixListenResult | CryptoResult | KillResult | WhichResult): boolean {
   const json = te.encode(JSON.stringify(res));
   if (SYNC_HEADER + 4 + json.length > ctl.byteLength) return false;
   new DataView(ctl).setUint32(SYNC_HEADER, json.length, true);

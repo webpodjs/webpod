@@ -101,6 +101,8 @@ export interface AgentBackend extends PodBackend {
   readonly hostListen: import("../host-exec/controller.js").HostGuestPorts | null;
   /** Host mode, when the agent has it (`host-exec`), else null. */
   readonly hostMode: HostModeChannel | null;
+  /** kill(2) in the guest with user `uid`'s permission (agents with `kill`): 0 or the errno; else null. */
+  readonly killPid: ((pid: number, signal: number, uid: number) => Promise<number>) | null;
 }
 
 const SIGNAL_NAMES = new Map<number, Signal>(Object.entries(SIGNAL_NUMBERS).map(([k, v]) => [v, k as Signal]));
@@ -269,6 +271,7 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
   const opRequests = new Map<number, Deferred<void>>();
   const listenRequests = new Map<number, Deferred<{ req: number; port: number } | { errno: number }>>();
   const connectRequests = new Map<number, Deferred<{ port: number } | { errno: number }>>();
+  const killRequests = new Map<number, Deferred<number>>();
   const watches = new Map<number, (events: FsEventMsg[]) => void>();
   let nextReq = 1;
   let nextWatch = 1;
@@ -302,6 +305,8 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
     listenRequests.clear();
     for (const r of connectRequests.values()) r.reject(error);
     connectRequests.clear();
+    for (const r of killRequests.values()) r.reject(error);
+    killRequests.clear();
     for (const r of caRequests.values()) {
       r.installed.reject(error);
       r.settled.reject(error);
@@ -340,6 +345,11 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
       opRequests.delete(msg.req);
       if (msg.errno === 0) pending?.resolve();
       else pending?.reject(errnoError(msg.errno, msg.message || `errno ${msg.errno}`));
+      return;
+    }
+    if (msg.type === "killed") {
+      killRequests.get(msg.req)?.resolve(msg.errno);
+      killRequests.delete(msg.req);
       return;
     }
     if (msg.type === "hostConnected") {
@@ -509,6 +519,19 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
       }
     : null;
 
+  const killPid = /(^|\s)kill(\s|$)/.test(agent)
+    ? (pid: number, signal: number, uid: number) => {
+        const req = nextReq++;
+        const pending = new Deferred<number>();
+        killRequests.set(req, pending);
+        send({ type: "kill", req, pid, signal, uid }).catch((e) => {
+          killRequests.delete(req);
+          pending.reject(e);
+        });
+        return pending.promise;
+      }
+    : null;
+
   const hostMode: HostModeChannel | null = /(^|\s)host-exec(\s|$)/.test(agent)
     ? {
         send: (msg) => send(msg),
@@ -521,6 +544,7 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
     agent,
     hostListen,
     hostMode,
+    killPid,
     installCa,
     caSettled,
     freeze: (paths, timeoutMs = 10000) => op((req) => ({ type: "freeze", req, paths, timeoutMs })),

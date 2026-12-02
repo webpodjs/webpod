@@ -95,12 +95,19 @@ export interface StartMessage {
   size?: { cols: number; rows: number };
   /** Each read of an empty stdin pipe reports stdin-want (stdin is handed over as it is read). */
   stdinDemand?: boolean;
+  /** A detached child: its exit (or fallback) is reported here too (detached-exit), for when its owner is gone. */
+  detached?: boolean;
   /** A thread: its environment port (node's internal port to the parent), the process's thread ids and prefix. */
   thread?: { envPort: MessagePort; envBoxes: ThreadBoxes; initial: unknown[]; threadIds: SharedArrayBuffer; bcPrefix: string; shareEnv?: SharedArrayBuffer };
 }
 
 /** After start (the guest shim's processes): a signal for its handlers, the terminal's size, a stream without reader. */
-export type ControlMessage = { type: "signal"; signal: number } | { type: "resize"; cols: number; rows: number } | { type: "out-closed"; fd: 1 | 2 };
+export type ControlMessage =
+  | { type: "signal"; signal: number }
+  | { type: "resize"; cols: number; rows: number }
+  | { type: "out-closed"; fd: 1 | 2 }
+  /** A node child of the process that another process's kill (kill-pid) ended: its exit by that signal. */
+  | { type: "child-exit"; pid: number; signal: string };
 
 export type PageToWorker = BootMessage | StartMessage | ControlMessage;
 
@@ -120,6 +127,8 @@ export interface ChildSpec {
   ipc?: number;
   /** Why a guest child is not a host one (the Worker's route). */
   reason?: string;
+  /** spawn's detached: the child does not end with its parent (it is adopted, as by init). */
+  detached?: boolean;
 }
 
 /** A cross-thread port's two mailboxes, as its thread's end sees them. */
@@ -164,7 +173,19 @@ export type WorkerToPage =
   /** guestArgv: the child's own command line (argv before the route expanded a shebang), for a rerun in the guest. */
   | ({ type: "spawnSync"; input?: Uint8Array | null; timeout?: number; maxBuffer?: number; killSignal?: string; guestArgv?: string[] } & ChildSpec)
   | { type: "reap"; pid: number }
+  /** A detached child ended (StartMessage.detached): what its owner got on its port, for when the owner is gone. */
+  | { type: "detached-exit" }
   | { type: "kill"; pid: number; signal?: string }
+  /**
+   * process.kill of a pid that is not the process's own child, blocking on ctl for a KillResult: signal (a name; null
+   * for 0, the check) and its number. The guest's kill(2) checks the uid the controller started the process with.
+   */
+  | { type: "kill-pid"; pid: number; signal: string | null; signum: number }
+  /**
+   * A program the host has not got (spawn-route: not found on the host): which of the paths its PATH gives (in order)
+   * the guest has one it can run of, blocking on ctl for a WhichResult. None: the spawn is ENOENT, as node's.
+   */
+  | { type: "guest-which"; candidates: string[] }
   | { type: "error"; message: string }
   /** A Module a process compiled (napi-wasm substitutes): handed to the Workers booted later. */
   | { type: "wasm-module"; key: string; module: WebAssembly.Module }
@@ -248,6 +269,12 @@ export const SYNC_HEADER = 8;
 
 /** listen's answer in ctl, in the layout of a SyncResult without segments. */
 export type ListenResult = { port: number; req: number } | { error: number };
+
+/** kill-pid's answer, as kill(2)'s: errno 0, or ESRCH (no such process), EPERM, EINVAL. */
+export type KillResult = { errno: number };
+
+/** guest-which's answer: whether the guest has one of the candidates (a file with an x bit). */
+export type WhichResult = { found: boolean };
 
 export interface SyncResult {
   pid: number;

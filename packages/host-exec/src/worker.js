@@ -2,11 +2,12 @@
 // §3). The controller (the SDK's HostExec) drives it with the messages of
 // protocol 1, README.md "Worker protocol":
 //   -> { type: "boot", protocol: 1, mounts, ctl, pids?, cpus?, tree?, sources?, net?, options? }   <- { type: "booted" } | { type: "error" }
-//   -> { type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port?, tty?, size?, stdinDemand?, guest? }
+//   -> { type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port?, tty?, size?, stdinDemand?, guest?, detached? }
 //   -> { type: "signal", signal } | { type: "resize", cols, rows } | { type: "out-closed", fd }   (after start)
+//   -> { type: "child-exit", pid, signal }   (a node child another process's kill ended)
 //   <- { type: "out", fd, data } ... { type: "exit", code, signal }  (on port when given, else here)
 //   <- { type: "fallback", reason, rerun } | { type: "signals", signals } | { type: "tty", fd, raw } | { type: "stdin-want", bytes }
-//   <- spawn / spawnSync / reap / kill (child processes, always here)
+//   <- spawn / spawnSync / reap / kill (child processes, always here); detached-exit (a detached child's end, here too)
 //   <- listen { address, port, uid } (blocks on ctl for { port, req } | { error }), unlisten { req }
 //   <-> unix-* (unix sockets between host processes, src/unix-socket.js)
 //   <- thread { tid, name, env, execArgv, cwd, envPort, envBoxes, initial, initialTransfer, port, threadIds, bcPrefix,
@@ -50,7 +51,7 @@ self.addEventListener("message", ({ data: m }) => {
   } else if (m?.type === "start") {
     if (!booting) return hostPost({ type: "error", message: "start before boot" });
     booting.then((start) => start(m), () => {});
-  } else if (m?.type === "signal" || m?.type === "resize" || m?.type === "out-closed") {
+  } else if (m?.type === "signal" || m?.type === "resize" || m?.type === "out-closed" || m?.type === "child-exit") {
     booting?.then(() => control?.(m), () => {});
   } else if (typeof m?.type === "string" && m.type.startsWith("unix-")) {
     booting?.then(() => unixMessage?.(m), () => {});
@@ -500,7 +501,7 @@ async function boot(m) {
     return sab;
   };
   // reason: why a guest child is not a host one (the route's), for the controller's diagnostics.
-  const spec = (o, r, pid) => ({ pid, ppid: host.pid, runner: r.kind, argv: r.argv, file: o.file, env: o.env, cwd: o.cwd, stdio: o.stdio.slice(0, 3), ...(r.reason ? { reason: r.reason } : {}) });
+  const spec = (o, r, pid) => ({ pid, ppid: host.pid, runner: r.kind, argv: r.argv, file: o.file, env: o.env, cwd: o.cwd, stdio: o.stdio.slice(0, 3), ...(r.reason ? { reason: r.reason } : {}), ...(o.detached ? { detached: true } : {}) });
   // An IPC channel over a child's port (src/impl-proc.js): { type: "ipc", data } and { type: "ipc-end" } both ways.
   // What arrives before node binds it waits; once either side ended it, writes are dropped.
   const ipcChannel = (post) => {
@@ -518,11 +519,24 @@ async function boot(m) {
       receive: (m) => (peer ? take(m) : early.push(m)),
     };
   };
+  // A program that is not on the host: the guest's lookup (the controller stats what its PATH makes of the name there),
+  // so that one that is nowhere is ENOENT, as node's spawn has it, not what the guest says of it (the shell of
+  // `sh -c` is there: its own 127).
+  const nowhere = (o, r) => {
+    if (r.kind !== "guest" || r.reason !== "not found on the host") return false;
+    const cwd = absDir(o.cwd ?? host.cwd), at = (p) => absDir(p.startsWith("/") ? p : cwd + "/" + p);
+    const dirs = o.file.includes("/") ? [null] : (o.env?.PATH ?? "/bin:/usr/bin").split(":");
+    const candidates = dirs.map((d) => (d === null ? at(o.file) : at(d || ".") + "/" + o.file));
+    if (ctlCall({ type: "guest-which", candidates }).found) return false;
+    host.trace("spawn-enoent", o.file);
+    return true;
+  };
   host.spawn = (o, ev) => {
     drainAll(); // what this process wrote is on the server before a child (another session) looks
     const r = routeOf(o);
     host.trace("spawn", r.kind + " " + r.argv.join(" ") + (r.reason ? " (" + r.reason + ")" : ""));
     if (r.kind === "answer") return answered(o, r, ev);
+    if (nowhere(o, r)) return { error: -2 }; // UV_ENOENT
     let guest = r.kind === "guest";
     const ipcFd = o.stdio.indexOf("ipc");
     // The guest's processes have no channel to a host one: the whole tree goes to the guest instead (fallback; no
@@ -538,6 +552,7 @@ async function boot(m) {
       if (exited) return;
       exited = true;
       children.delete(pid);
+      childEnds.delete(pid);
       for (const fd of [1, 2]) if (o.stdio[fd] === "pipe") ev.onend(fd);
       // The channel closes with the process, after everything it sent (the same port).
       if (ipc) { ipc.receive({ type: "ipc-end" }); ipc.end(); }
@@ -587,6 +602,7 @@ async function boot(m) {
       else { hostPost({ type: "kill", pid, signal: sigName(sig) }); hostSetTimeout(() => finish(null, sigName(sig)), 0); }
     };
     children.set(pid, kill);
+    childEnds.set(pid, finish);
     return {
       pid,
       write: (fd, b) => { wroteStdin = true; const copy = copyBytes(b); if (guest) chan.port1.postMessage({ type: "stdin", data: copy }, [copy.buffer]); else if (stdin) writes = writes.then(() => stdin.write(copy)); },
@@ -595,8 +611,8 @@ async function boot(m) {
       ...(ipc ? { ipc } : {}),
     };
   };
-  /** pid -> kill of this process's running children (process.kill of their pid). */
-  const children = new Map();
+  /** pid -> kill of this process's running children (process.kill of their pid); their ends, when another's kill. */
+  const children = new Map(), childEnds = new Map();
   // A child the route answers itself (kind "answer": its stdout, exit 0), on later turns as a child's events come.
   const answered = (o, r, ev) => {
     host.effects = true;
@@ -613,6 +629,7 @@ async function boot(m) {
     drainAll();
     const r = routeOf(o);
     host.trace("spawnSync", r.kind + " " + r.argv.join(" ") + (r.reason ? " (" + r.reason + ")" : ""));
+    if (nowhere(o, r)) return { pid: 0, status: null, signal: null, output: null, error: -2 };
     if (r.kind === "answer") {
       const out = te.encode(r.stdout ?? "");
       if (o.stdio[1] === "inherit") host.write(1, out);
@@ -722,15 +739,21 @@ async function boot(m) {
   };
   // Signals with a handler (signal_wrap): the owner delivers those, and takes the default action for the others.
   host.onSignals = (signals) => sink({ type: "signals", signals });
-  // process.kill: another process's pid goes to the controller (its table has the children, host and guest); the
-  // process's own (or its group's) is delivered to a handler, else takes the default action, as the kernel does: npm
-  // run re-raises its script's SIGINT that way (exit 130 after ^C). Ending by a signal stops this Worker's JS here.
+  // process.kill: a child's pid is its kill (0: the check, alive until reaped); another pid goes to the controller,
+  // which answers as kill(2) does, 0 or the errno (its table has the host processes and the guest children, the guest
+  // any other pid below the host ones: kill(2) there with this process's uid). The process's own (or its group's) is
+  // delivered to a handler, else takes the default action, as the kernel does: npm run re-raises its script's SIGINT
+  // that way (exit 130 after ^C). Ending by a signal stops this Worker's JS here.
   host.kill = (pid, signum) => {
     if (pid !== host.pid && pid !== 0 && pid !== -host.pid) {
-      if (!signum) return 0;
-      if (children.has(pid)) children.get(pid)(signum);
-      else hostPost({ type: "kill", pid, signal: sigName(signum) });
-      return 0;
+      if (children.has(pid)) {
+        if (signum) children.get(pid)(signum);
+        return 0;
+      }
+      // A signal host processes do not take (SIGWINCH, SIGCONT, ...) has no name here: only the guest's get it.
+      const name = Object.keys(SIGNALS).find((k) => SIGNALS[k] === signum) ?? null;
+      const r = ctlCall({ type: "kill-pid", pid, signal: name, signum });
+      return r.errno ? -r.errno : 0;
     }
     if (!signum || booted.ctx.deliverSignal?.(signum) || DEFAULT_IGNORED.has(signum)) return 0;
     drainAll();
@@ -759,6 +782,7 @@ async function boot(m) {
     stdinDemand = s.stdinDemand === true;
     control = (c) => {
       if (c.type === "signal") booted.ctx.deliverSignal?.(c.signal);
+      else if (c.type === "child-exit") childEnds.get(c.pid)?.(null, c.signal);
       else if (c.type === "out-closed") { if (c.fd === 1 || c.fd === 2) host.outClosed[c.fd] = true; }
       else if (c.type === "resize") {
         host.winsize = { cols: c.cols | 0, rows: c.rows | 0 };
@@ -781,6 +805,12 @@ async function boot(m) {
     if (s.umask !== undefined) host.umask = s.umask;
     booted.ctx.process.env = host.env;
     if (s.port) sink = (msg, transfer) => s.port.postMessage(msg, transfer);
+    // A detached child: its end goes to the controller too, which reaps it once its owner is gone (it is not ended
+    // with its owner).
+    if (s.port && s.detached) {
+      const toOwner = sink;
+      sink = (msg, transfer) => { toOwner(msg, transfer); if (msg.type === "exit" || msg.type === "fallback") hostPost({ type: "detached-exit" }); };
+    }
     // Started with an IPC channel (fork): node's bootstrap opens it at NODE_CHANNEL_FD (pre_execution's _forkChild).
     if (s.port && Number.isInteger(s.ipc)) {
       const channel = ipcChannel((m, t) => s.port.postMessage(m, t));

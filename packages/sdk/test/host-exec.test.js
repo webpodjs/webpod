@@ -305,7 +305,10 @@ test("listen: the net Worker takes the port, the agent holds it in the guest; un
     ["net-listen", "h1", 81],
     ["guest-listen", "::", 81, 1000],
     ["net-unlisten", "h1", 81],
-    // The process is gone: its host socket closes (the net Worker's listens with it), the guest's are released.
+    // The process is gone: its listens end at once on the net Worker (the port free for the next process), its host
+    // socket closes, the guest's are released.
+    ["net-unlisten", "h1", 5173],
+    ["net-unlisten", "h1", 45000],
     ["net-close", "h1"],
     ["guest-unlisten", 2],
     ["guest-unlisten", 3],
@@ -534,6 +537,31 @@ test("a child's children end with it: an orphan would hold its Worker and slot f
   await pod.dispose();
 });
 
+test("a detached child does not end with its parent; it is reaped when it exits", async () => {
+  const { pod, workers } = await boot({ pool: 0, sources: false });
+  // top -> mid -> a detached child that exits after a while, and one that waits for stdin; mid exits once both run.
+  const detached = ["spawnNoWait", ["node", "-e", JSON.stringify([["sleep", 1000], ["exit", 0]])], { detached: true }];
+  const mid = { runner: "node", argv: ["node", "-e", JSON.stringify([detached, ["spawnNoWait", ["node", "-e", JSON.stringify([["cat"]])]], ["sleep", 400], ["exit", 0]])] };
+  const r = await pod.exec("node", js(["spawn", mid]));
+  assert.equal(JSON.parse(r.stdout.trim()).code, 0);
+  // top, mid and the waiting child end; the detached one goes on, then its exit ends its Worker.
+  await until(() => workers.made.length === 4 && workers.made.filter((w) => w.terminated).length === 3);
+  assert.ok(!workers.made[2].terminated);
+  await until(() => workers.made.every((w) => w.terminated));
+  await pod.dispose();
+});
+
+test("a detached child that ended before its parent reaped it is reaped when its parent ends", async () => {
+  const { pod, workers } = await boot({ pool: 0, sources: false });
+  // mid starts a detached child that exits at once and does not reap it (spawnNoWait), then exits itself.
+  const detached = ["spawnNoWait", ["node", "-e", JSON.stringify([["exit", 0]])], { detached: true }];
+  const mid = { runner: "node", argv: ["node", "-e", JSON.stringify([detached, ["sleep", 400], ["exit", 0]])] };
+  const r = await pod.exec("node", js(["spawn", mid]));
+  assert.equal(JSON.parse(r.stdout.trim()).code, 0);
+  await until(() => workers.made.length === 3 && workers.made.every((w) => w.terminated));
+  await pod.dispose();
+});
+
 test("kill ends the process and its children, and frees its Worker and session", async () => {
   const { pod, be, workers } = await boot({ pool: 0 });
   const p = pod.spawn("node", js(["spawn", { runner: "node", argv: ["node", ...js(["hang"])] }]));
@@ -542,6 +570,42 @@ test("kill ends the process and its children, and frees its Worker and session",
   assert.deepEqual(await p.exit, { code: null, signal: "SIGINT" });
   await until(() => workers.made.every((w) => w.terminated));
   await until(() => be.closed.length === 2);
+  await pod.dispose();
+});
+
+test("process.kill of another pid: the table's processes, none above the host pids, the guest's below (kill)", async () => {
+  const be = backend();
+  const calls = [];
+  be.killPid = async (pid, signal, uid) => {
+    calls.push([pid, signal, uid]);
+    return pid === 100 ? 0 : 1;
+  };
+  await be.fs.mkdir("/workspace", { recursive: true });
+  const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "mock", createWorker: hostWorkers().create, preflight: ok, uid: 1000 } });
+  const p = pod.spawn("node", js(["hang"]));
+  const other = await p.pid;
+  // another host process (checked, then signalled), a pid above the host ones nobody has, guest pids (kill(2) there
+  // with the caller's uid: 0, EPERM), -1 (EPERM: it would reach the agent).
+  const r = await pod.exec("node", js(["killPid", other, 0], ["killPid", 40000, 0], ["killPid", 100, 15], ["killPid", 200, 0], ["killPid", -1, 9], ["killPid", other, 15]));
+  assert.deepEqual(r.stdout.trim().split("\n").map((l) => JSON.parse(l).errno), [0, 3, 0, 1, 1, 0]);
+  assert.deepEqual(calls, [[100, 15, 1000], [200, 0, 1000]]);
+  assert.deepEqual(await p.exit, { code: null, signal: "SIGTERM" });
+  await pod.dispose();
+});
+
+test("guest-which: whether the guest has a program at one of its PATH's paths (else the spawn is ENOENT)", async () => {
+  const be = backend();
+  await be.fs.mkdir("/usr/bin", { recursive: true });
+  await be.fs.writeFile("/usr/bin/tool", "#!/bin/sh\n");
+  await be.fs.chmod("/usr/bin/tool", 0o755);
+  await be.fs.writeFile("/usr/bin/data", "x");
+  await be.fs.chmod("/usr/bin/data", 0o644);
+  const stat = be.fs.stat.bind(be.fs);
+  be.fs.stat = (p) => (p === "/locked/x" ? Promise.reject(Object.assign(new Error("denied"), { code: "EACCES" })) : stat(p));
+  await be.fs.mkdir("/workspace", { recursive: true });
+  const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "mock", createWorker: hostWorkers().create, preflight: ok } });
+  const r = await pod.exec("node", js(["guestWhich", ["/usr/local/bin/tool", "/usr/bin/tool"]], ["guestWhich", ["/usr/bin/data", "/usr/bin/none", "/usr/bin/tool/x"]], ["guestWhich", ["/locked/x"]], ["guestWhich", []]));
+  assert.deepEqual(r.stdout.trim().split("\n").map((l) => JSON.parse(l).found), [true, false, true, false]);
   await pod.dispose();
 });
 
@@ -558,6 +622,34 @@ test("children: host node and guest children, stdio over their ports", async () 
   assert.deepEqual([cat.code, cat.stdout], [0, "guest stdin"]);
   assert.ok(be.spawned.some((s) => s.command === "echo" && s.args.join(" ") === "from guest"));
   await pod.dispose();
+});
+
+test("a guest child's signals go to its process group (agents with kill), else to it", async () => {
+  const run = async (errno) => {
+    const be = backend();
+    const procs = [];
+    const spawn = be.spawn;
+    be.spawn = (req) => {
+      const p = spawn(req);
+      procs.push(p);
+      return p;
+    };
+    const calls = [];
+    be.killPid = async (pid, signal, uid) => {
+      calls.push([pid, signal, uid]);
+      if (errno === 0) for (const p of procs) if ((await p.pid) === -pid) await p.kill("SIGTERM");
+      return errno;
+    };
+    await be.fs.mkdir("/workspace", { recursive: true });
+    const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "mock", createWorker: hostWorkers().create, preflight: ok } });
+    const r = JSON.parse((await pod.exec("node", js(["spawn", { runner: "guest", file: "sleep", argv: ["sleep", "10"], kill: 100 }]))).stdout.trim());
+    const pid = await procs.at(-1).pid;
+    await pod.dispose();
+    return [r.signal, calls.map(([p, sig, uid]) => [p === -pid, sig, uid])];
+  };
+  assert.deepEqual(await run(0), ["SIGTERM", [[true, 15, 0]]]);
+  // ESRCH (an agent that made no group): the process itself.
+  assert.deepEqual(await run(3), ["SIGTERM", [[true, 15, 0]]]);
 });
 
 test("spawnSync: input, pipes and inherit, maxBuffer, timeout, guest children", async () => {

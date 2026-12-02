@@ -117,6 +117,33 @@ pub fn kill(pid: u32, signal: u8) -> io::Result<()> {
     check(unsafe { libc::kill(pid as libc::pid_t, libc::c_int::from(signal)) }).map(drop)
 }
 
+/// kill(2) of `pid` (a process group below -1) with the permission of user `uid`: a child that
+/// takes that identity makes the call, so the kernel's check is the one that user gets (0: the
+/// agent's own).
+pub fn kill_as(pid: i32, signal: u8, uid: u32) -> io::Result<()> {
+    let signal = libc::c_int::from(signal);
+    if uid == 0 {
+        // SAFETY: plain syscall.
+        return check(unsafe { libc::kill(pid, signal) }).map(drop);
+    }
+    // SAFETY: the child makes only async-signal-safe calls (setuid, kill, _exit) before it exits.
+    let child = check(unsafe { libc::fork() })?;
+    if child == 0 {
+        // SAFETY: as above; the errno of the failed call is the exit code.
+        unsafe {
+            let failed = libc::setuid(uid) != 0 || libc::kill(pid, signal) != 0;
+            libc::_exit(if failed { *libc::__errno_location() } else { 0 });
+        }
+    }
+    let mut status = 0;
+    // SAFETY: waits for the child just forked.
+    check(unsafe { libc::waitpid(child, &mut status, 0) })?;
+    match libc::WEXITSTATUS(status) {
+        0 => Ok(()),
+        errno => Err(io::Error::from_raw_os_error(errno)),
+    }
+}
+
 /// Non-blocking, close-on-exec inotify instance.
 pub fn inotify_init() -> io::Result<OwnedFd> {
     // SAFETY: plain syscall; the returned fd is owned by the OwnedFd.

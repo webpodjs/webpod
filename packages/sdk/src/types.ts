@@ -149,6 +149,11 @@ export interface PodBackend {
   readonly hostListen?: import("./host-exec/controller.js").HostGuestPorts | null;
   /** The guest's node shim (agents with `host-exec`): HostSpawn and its stdio. */
   readonly hostMode?: import("./agent/backend.js").HostModeChannel | null;
+  /**
+   * kill(2) in the guest with user `uid`'s permission (0: the agent's; agents with `kill`): `signal` 0 only checks,
+   * a pid below -1 is a process group. 0 or the errno.
+   */
+  readonly killPid?: ((pid: number, signal: number, uid: number) => Promise<number>) | null;
   dispose(): Promise<void>;
 }
 

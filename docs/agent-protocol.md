@@ -54,6 +54,7 @@ strings are `u32 LE length` + bytes (strings UTF-8). Body at most 1 MiB; data ch
 | 0x19 | HostUnlisten | req u32 |
 | 0x1a | HostConnect | req u32, port u16 (`host-listen`, below) |
 | 0x1b–0x1f | reserved for host mode | |
+| 0x20 | Kill | req u32, pid i32, signal u8, uid u32 (`kill`, below) |
 
 | Tag | Guest -> host | Fields |
 |---|---|---|
@@ -79,6 +80,7 @@ strings are `u32 LE length` + bytes (strings UTF-8). Body at most 1 MiB; data ch
 | 0x94 | reserved for host mode (HostChildEvent) | |
 | 0x95 | HostListening | req u32, errno i32 (0 = ok), port u16 |
 | 0x96 | HostConnected | req u32, errno i32 (0 = ok), port u16 |
+| 0x97 | Killed | req u32, errno i32 (0 = ok) |
 
 `opt` = u8 0/1 then the value; `[T]` = u32 count then elements.
 
@@ -94,8 +96,16 @@ strings are `u32 LE length` + bytes (strings UTF-8). Body at most 1 MiB; data ch
   `host-listen` — HostListen and HostUnlisten are understood (below). `pid-max=N` — the guest
   kernel's pid_max (/proc/sys/kernel/pid_max): the host numbers the processes the guest does not
   (host mode's children) above it and above 32768, the most this guest's kernel can have, so that a
-  host pid is never a guest one.
+  host pid is never a guest one. `kill` — Kill is understood (below).
 - Process ids are chosen by the host and unique within a connection.
+- Without `pty`, a spawned process is a process group of its own (its pid is the group's id): a Kill
+  of -pid reaches what it starts too, and its `kill 0` does not reach the agent.
+- **Kill** `{ req, pid, signal, uid }` (`kill`): kill(2) in the guest, `signal` (0: only the check) to
+  `pid`, a process group when below -1, with the permission user `uid` has (the agent makes the
+  call in a child that takes that uid; 0: the agent's own). Answered by **Killed** `{ req, errno }`:
+  0, or kill(2)'s errno (ESRCH 3, EPERM 1, EINVAL 22). Host mode signals the group of a host
+  process's guest child with it, and the guest's pids a host process signals (process.kill, with
+  the process's uid).
 - With `pty`, the process gets a new session with the PTY as controlling terminal; stdout carries
   the terminal output, stderr is empty, Ctrl-C is just byte 0x03 on stdin, and CloseStdin sends
   EOT (a PTY cannot be half-closed).

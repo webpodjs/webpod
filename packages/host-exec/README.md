@@ -179,13 +179,16 @@ Controller -> Worker:
   - `net`: a MessagePort to the net Worker (transferred), whose other end the controller gave the net Worker as
     `{ type: "host-socket", id, port }`; without it sockets are unsupported.
   - `options`: `msize`, `pipeline` (default true), `clientSpinUs`, `batchTurns`, `debug`.
-- `{ type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port?, tty?, size?, stdinDemand? }`: `argv[0]` is
+- `{ type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port?, tty?, size?, stdinDemand?, detached? }`: `argv[0]` is
   node's path; `stdin` a pipe (`src/pipe.js`) or null (EOF). With `port` (a child process) stdio and the exit go to the
   port, otherwise to the controller. The guest shim's processes (the SDK's HostSpawn bridge) also pass `tty`, which of
   fds 0-2 are terminals (`[bool, bool, bool]`: node makes those `tty.ReadStream` / `tty.WriteStream`, `src/impl-tty.js`),
   `size` (`{ cols, rows }`, the terminal's) and `stdinDemand: true` (below). `ipc` (a child forked with a channel): the fd
-  of node's IPC channel (`NODE_CHANNEL_FD`, which node's bootstrap opens), carried on `port` (below).
+  of node's IPC channel (`NODE_CHANNEL_FD`, which node's bootstrap opens), carried on `port` (below). `detached` (a
+  child spawned with `detached: true`): its `exit` (or `fallback`) is followed by `{ type: "detached-exit" }` to the
+  controller, which reaps it so once its parent is gone (a detached child does not end with its parent).
 - After `start`: `{ type: "signal", signal }` (a number) runs the process's handlers of that signal (`process.on`);
+  `{ type: "child-exit", pid, signal }`: a node child of the process ended by another process's kill (kill-pid);
   `{ type: "resize", cols, rows }` changes the terminal's size and delivers SIGWINCH (`'resize'` on a TTY stdout);
   `{ type: "out-closed", fd }` (1 or 2): that stream has no reader any more, later writes fail with EPIPE.
 - A signal the process has no handler for is the controller's: `terminate()` (the default action of every signal
@@ -207,7 +210,7 @@ Worker -> its owner (the port, or the controller):
 
 Worker -> controller (child processes, design §8):
 
-- `{ type: "spawn", pid, ppid, runner: "node" | "guest", argv, file, env, cwd, stdio, stdin, port, ipc? }`: start it;
+- `{ type: "spawn", pid, ppid, runner: "node" | "guest", argv, file, env, cwd, stdio, stdin, port, ipc?, detached? }`: start it;
   `port` (transferred) is the parent's, and the child's `out` / `exit` go there. `ipc`: the child has an IPC channel
   at that fd (fork, stdio `'ipc'`), the controller passes it on in `start`. Its bytes go both ways on `port` as
   `{ type: "ipc", data }` (transferred), and `{ type: "ipc-end" }` when a side closes the channel; node's lib frames
@@ -222,6 +225,15 @@ Worker -> controller (child processes, design §8):
   output to write to the parent's own stdout / stderr), then stores 1 in Int32 [0] of `ctl` and notifies it.
 - `{ type: "reap", pid }` (a child the parent saw exit) and `{ type: "kill", pid, signal }` (a node child):
   terminate that Worker.
+- `{ type: "guest-which", candidates }` (a program the route did not find on the host, before it goes to the guest):
+  the process blocks until the controller writes `{ found }` into `ctl`, whether one of the paths (those its `PATH`
+  makes of the name, in order) is a file with an x bit in the guest; none: the spawn fails with ENOENT, as node's.
+- `{ type: "kill-pid", pid, signal, signum }` (process.kill of a pid that is not the process's child; `signal` a
+  name, null for 0 or a signal host processes do not take): the process blocks until the controller writes `{ errno }`
+  into `ctl` (as for listen), kill(2)'s answer: a process of the controller's table gets the signal (a node child's
+  parent then gets `{ type: "child-exit", pid, signal }` after `start`, its exit by that signal), a pid above the host
+  ones that none has is ESRCH, any other the guest's kill(2) with the uid the controller started the process with
+  (docs/agent-protocol.md, Kill).
 
 Worker -> controller (servers, design §7.2):
 
@@ -336,8 +348,8 @@ other's. IPC cannot send handles (`send(message, socket)`).
 Besides those of e4-integration.md §3.3: on JSC (Safari) an uncaught error is printed with its stack turned into
 V8's shape (`Name: message` and `at` frames); errors printed by `console.log(err)` keep JSC's own stack.
 
-When a host process ends, its child processes end with it, detached ones too (no init adopts an orphan here: nobody
-could reap it or take its output): a CLI that starts a detached background service and exits loses the service.
+When a host process ends, its child processes end with it, but for detached ones (`detached: true`): the controller
+adopts those, as init would (ppid 1), and reaps them when they end.
 
 require(esm): a module the realm has linked but not started evaluating (an `import` graph still on its way) is
 evaluated by node when something require()s it; here require() loads another instance of it. A module of a

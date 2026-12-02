@@ -245,6 +245,59 @@ fn signal_terminates() {
     assert_eq!(run.status, Some(ExitStatus::Signal(15)));
 }
 
+/// /proc/<pid>/stat's process group and state (None once the process is gone).
+fn stat(pid: u32) -> Option<(u32, char)> {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let mut f = s.rsplit_once(')')?.1.split_whitespace();
+    let state = f.next()?.chars().next()?;
+    Some((f.nth(1)?.parse().ok()?, state))
+}
+
+#[test]
+fn kill_with_a_users_permission_reaches_a_process_group() {
+    let mut host = Host::start();
+    // A shell with a child of its own, whose pid it prints: the spawn is a process group.
+    let id = host.spawn("sh", &["-c", "sleep 100 & echo $!; wait"], |_| {});
+    let mut run = Run::default();
+    while run.pid.is_none() || !run.stdout.ends_with(b"\n") {
+        host.step(id, &mut run, true);
+    }
+    let pid = run.pid.unwrap();
+    let child: u32 = text(&run.stdout).trim().parse().unwrap();
+    assert_eq!(stat(pid).map(|s| s.0), Some(pid));
+    assert_eq!(stat(child).map(|s| s.0), Some(pid));
+    let mut kill = |host: &mut Host, req: u32, pid: i32, signal: u8, uid: u32| -> i32 {
+        host.send(HostMsg::Kill {
+            req,
+            pid,
+            signal,
+            uid,
+        });
+        loop {
+            match host.recv() {
+                GuestMsg::Killed { req: r, errno } if r == req => return errno,
+                GuestMsg::Exited { id: i, status } if i == id => run.status = Some(status),
+                m => panic!("unexpected message {m:?}"),
+            }
+        }
+    };
+    // Another user may not signal it; no process has the largest pid.
+    assert_eq!(kill(&mut host, 1, pid as i32, 0, 65534), libc::EPERM);
+    assert_eq!(kill(&mut host, 2, i32::MAX, 0, 0), libc::ESRCH);
+    assert_eq!(kill(&mut host, 3, pid as i32, 0, 0), 0);
+    // The group: the shell and its child.
+    assert_eq!(kill(&mut host, 4, -(pid as i32), 15, 0), 0);
+    if run.status.is_none() {
+        host.collect(id, &mut run);
+    }
+    assert_eq!(run.status, Some(ExitStatus::Signal(15)));
+    let gone = (0..100).any(|_| {
+        thread::sleep(Duration::from_millis(20));
+        stat(child).is_none_or(|s| s.1 == 'Z')
+    });
+    assert!(gone, "the shell's child is still running");
+}
+
 #[test]
 fn children_get_default_signal_dispositions() {
     let mut host = Host::start_ignoring_int();

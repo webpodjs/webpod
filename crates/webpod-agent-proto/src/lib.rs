@@ -378,6 +378,15 @@ pub enum HostMsg {
         req: u32,
         port: u16,
     },
+    /// kill(2) in the guest: `signal` (0: only the check) to `pid`, a process group when below -1,
+    /// with the permission of user `uid` (0: the agent's). Answered by [`GuestMsg::Killed`]
+    /// (agents with `kill`).
+    Kill {
+        req: u32,
+        pid: i32,
+        signal: u8,
+        uid: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -485,6 +494,11 @@ pub enum GuestMsg {
         req: u32,
         errno: i32,
         port: u16,
+    },
+    /// Answers Kill `req`: 0, or kill(2)'s errno (ESRCH, EPERM, EINVAL).
+    Killed {
+        req: u32,
+        errno: i32,
     },
 }
 
@@ -711,6 +725,7 @@ mod tag {
     pub const H_HOST_UNLISTEN: u8 = 0x19;
     pub const H_HOST_CONNECT: u8 = 0x1a;
     // 0x1b-0x1f: reserved for host mode (HostChildSpawn, ...).
+    pub const H_KILL: u8 = 0x20;
 
     pub const G_HELLO: u8 = 0x81;
     pub const G_SPAWNED: u8 = 0x82;
@@ -734,6 +749,7 @@ mod tag {
     // 0x94: reserved (HostChildEvent).
     pub const G_HOST_LISTENING: u8 = 0x95;
     pub const G_HOST_CONNECTED: u8 = 0x96;
+    pub const G_KILLED: u8 = 0x97;
 }
 
 impl Message for HostMsg {
@@ -888,6 +904,14 @@ impl Message for HostMsg {
             HostMsg::HostConnect { req, port } => {
                 w.u8(tag::H_HOST_CONNECT).u32(*req).u16(*port);
             }
+            HostMsg::Kill {
+                req,
+                pid,
+                signal,
+                uid,
+            } => {
+                w.u8(tag::H_KILL).u32(*req).i32(*pid).u8(*signal).u32(*uid);
+            }
         }
     }
 
@@ -1005,6 +1029,12 @@ impl Message for HostMsg {
             tag::H_HOST_CONNECT => HostMsg::HostConnect {
                 req: r.u32()?,
                 port: r.u16()?,
+            },
+            tag::H_KILL => HostMsg::Kill {
+                req: r.u32()?,
+                pid: r.i32()?,
+                signal: r.u8()?,
+                uid: r.u32()?,
             },
             t => return Err(DecodeError::UnknownTag(t)),
         };
@@ -1306,6 +1336,9 @@ impl Message for GuestMsg {
             GuestMsg::HostConnected { req, errno, port } => {
                 w.u8(tag::G_HOST_CONNECTED).u32(*req).i32(*errno).u16(*port);
             }
+            GuestMsg::Killed { req, errno } => {
+                w.u8(tag::G_KILLED).u32(*req).i32(*errno);
+            }
         }
     }
 
@@ -1433,6 +1466,10 @@ impl Message for GuestMsg {
                 req: r.u32()?,
                 errno: r.i32()?,
                 port: r.u16()?,
+            },
+            tag::G_KILLED => GuestMsg::Killed {
+                req: r.u32()?,
+                errno: r.i32()?,
             },
             t => return Err(DecodeError::UnknownTag(t)),
         };
@@ -1752,6 +1789,12 @@ mod tests {
                 req: 11,
                 port: 3000,
             },
+            HostMsg::Kill {
+                req: 12,
+                pid: -321,
+                signal: 15,
+                uid: 1000,
+            },
         ]
     }
 
@@ -1912,6 +1955,7 @@ mod tests {
                 errno: 0,
                 port: 40123,
             },
+            GuestMsg::Killed { req: 12, errno: 3 },
         ]
     }
 
