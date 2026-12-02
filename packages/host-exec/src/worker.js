@@ -223,7 +223,8 @@ async function boot(m) {
     if (bytes && res.size) res.bytes = new Uint8Array(m.ctl, 12 + n, res.size).slice();
     return res;
   };
-  const listen = (address, port) => ctlCall({ type: "listen", address, port, uid: host.uid });
+  // A listen is visible too (its port is taken): no rerun in the guest for a write to the read-only tree after one.
+  const listen = (address, port) => { host.listened = true; return ctlCall({ type: "listen", address, port, uid: host.uid }); };
   // WebCrypto calls run by the page while this process waits (impl-crypto.js: what node does synchronously in C++,
   // createSign, generateKeyPairSync, ...): { results } (ArrayBuffers as { b64 }) or { error: { name, message } }.
   host.webcrypto = (calls) => {
@@ -429,7 +430,7 @@ async function boot(m) {
     if (host.stdinBlocked()) wantStdin(buf.length);
     return stdinPipe.read(buf, false);
   };
-  host.vfs = new MountVfs([...(m.mounts ?? []).map(p9mount), { prefix: "/", vfs: roTree(m.tree ?? null, { execPath: EXEC_PATH, onWrite: (p) => host.forceFallback?.("writing " + p + ", outside the host's shares,") }) }], stdio);
+  host.vfs = new MountVfs([...(m.mounts ?? []).map(p9mount), { prefix: "/", vfs: roTree(m.tree ?? null, { execPath: EXEC_PATH, onWrite: (p) => host.listened || host.forceFallback?.("writing " + p + ", outside the host's shares,") }) }], stdio);
   // What changes a file system is a side effect (an open for writing or creating included); what fails changed nothing
   // (the read-only tree's onWrite comes before its EROFS).
   for (const k of ["write", "writeBehind", "mkdir", "mknod", "rmdir", "unlink", "symlink", "chmod", "chown", "utimes", "rename", "link", "copyFile", "fchmod", "fchown", "futimes", "ftruncate"]) {

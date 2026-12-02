@@ -22,6 +22,8 @@ export const netCases = (origin) => [
   { name: "net-fetch-registry", internet: true, args: ["-e", "fetch('https://registry.npmjs.org/is-number/7.0.0').then((r) => r.json()).then((j) => console.log(j.name, j.version, j.dist.integrity.slice(0, 7)))"], stdout: "is-number 7.0.0 sha512-\n" },
   // Servers: the page's connections (as pod.fetch and previews) reach a listening host process. `page`
   // is what the page does meanwhile, each step retried until the server answers; `pageOut` what it got.
+  // A listen is visible: a write to the read-only tree after it is EROFS, not a rerun in the guest.
+  { name: "net-listen-then-ro-write", args: ["-e", "const s = require('net').createServer().listen(3011, () => { let r; try { require('fs').writeFileSync('/usr/local/x', ''); r = 'written'; } catch (e) { r = e.code; } console.log(r); s.close(); })"], stdout: "EROFS\n" },
   { name: "net-listen-http", args: ["-e", script(listenHttp)], stdout: "listening 3000\nclosed\n", page: [{ http: { port: 3000, target: "/a" } }, { http: { port: 3000, target: "/b?x" } }], pageOut: "200 hi GET /a|200 hi GET /b?x" },
   { name: "net-listen-big", args: ["-e", script(listenBig)], stdout: "", page: [{ http: { port: 3006, target: "/", size: true } }], pageOut: "200 3000000 " + bigSum(3e6) },
   { name: "net-listen-localhost", args: ["-e", script(listenLocalhost)], stdout: "127.0.0.1 3004\n", page: [{ http: { port: 3004, target: "/" } }], pageOut: "200 local" },
