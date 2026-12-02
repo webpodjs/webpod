@@ -4,7 +4,7 @@ import type { BackendProcess, BackendSpawnRequest, ExitStatus, PodBackend, Signa
 import { SIGNAL_NUMBERS } from "../types.js";
 import { PipeWriter, createPipe } from "./pipe.js";
 import { hostPreflight } from "./preflight.js";
-import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, type HostIdentity, type HostSession, type KillResult, type ListenResult, PROTOCOL, type ProcessReport, SYNC_HEADER, type SyncResult, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
+import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, type HostIdentity, type HostSession, type KillResult, type ListenResult, PROTOCOL, type ProcessReport, type ReserveResult, SYNC_HEADER, type SyncResult, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
 import { type RouteContext, routeTopLevel } from "./route.js";
 import { ShimBridge, treeRoots } from "./shim.js";
 
@@ -94,6 +94,14 @@ export interface HostExecOptions {
    * (its 'error' is ERR_WORKER_INIT_FAILED). Default twice maxProcesses.
    */
   maxThreads?: number;
+  /**
+   * Host memory, in MB, for the processes that declare theirs (a tool package's manifest `memoryMB`: Pyodide's 220;
+   * docs/host-exec.md, "Tools (wpm)"): one that would take more waits until enough is free, and one alone gets what
+   * it asks. A node process declares none: maxProcesses alone limits those. Default 2048, 768 on constrained devices.
+   */
+  memoryBudgetMB?: number;
+  /** How long a process waits for its memory before it fails with an error that says so (ms). Default 120000. */
+  memoryWaitMs?: number;
   /** node's path in the image. Default /usr/local/bin/node. */
   execPath?: string;
   /** Commands the SDK runs as host node, with the script before the arguments. Default node, npm, npx. */
@@ -198,6 +206,8 @@ export interface HostWorker {
   threads?: Map<number, HostWorker>;
   /** Called once when it is retired (a thread: its slot of maxThreads). */
   onRetire?: () => void;
+  /** MB it holds of hostExec.memoryBudgetMB (a reserve granted). */
+  memoryMB?: number;
   dead: boolean;
 }
 
@@ -252,6 +262,12 @@ export class HostExecController implements HostExecSide {
   readonly #workers = new Set<HostWorker>();
   readonly #max: number;
   readonly #maxThreads: number;
+  readonly #memBudget: number;
+  /** The processes holding memory (memoryMB, a reserve granted), and the MB they hold. */
+  readonly #memHeld = new Set<HostWorker>();
+  #memUsed = 0;
+  /** Reserves waiting, first come first served. */
+  readonly #memQueue: { rec: HostWorker; fits: () => boolean; grant: () => void; timer: ReturnType<typeof setTimeout> }[] = [];
   /** What host processes report as their CPUs (boot's cpus). */
   readonly #cpus: number;
   #status: HostExecStatus;
@@ -287,6 +303,7 @@ export class HostExecController implements HostExecSide {
     this.#enabled = status.node === "on";
     this.#max = options.maxProcesses ?? (constrainedDevice() ? 6 : 8);
     this.#maxThreads = options.maxThreads ?? 2 * this.#max;
+    this.#memBudget = options.memoryBudgetMB ?? (constrainedDevice() ? 768 : 2048);
     // The device's cores, but only as many as the worker pools sized by them can start within the limits: jest-worker's
     // cpus - 1 child processes next to jest and npm, piscina's 1.5 x cpus threads.
     this.#cpus = Math.max(1, Math.min(globalThis.navigator?.hardwareConcurrency || 1, this.#max - 2, Math.floor(this.#maxThreads / 2)));
@@ -578,7 +595,54 @@ export class HostExecController implements HostExecSide {
     this.#unixGone(w);
     for (const t of w.threads?.values() ?? []) this.#retire(t);
     w.threads?.clear();
+    this.#unreserve(w);
     w.onRetire?.();
+  }
+
+  // ---- memory: processes that declare theirs share memoryBudgetMB ----
+  #reserve(rec: HostWorker, asked: number, what: string): void {
+    if (rec.dead) return;
+    const mb = Math.max(0, Math.ceil(Number(asked) || 0));
+    this.#unreserve(rec, false);
+    const grant = () => {
+      const over = this.#memUsed + mb > this.#memBudget;
+      if (over) this.#log("warn", `host-exec: ${what} takes ${mb} MB, more than hostExec.memoryBudgetMB (${this.#memBudget}) leaves; nothing else holds any`);
+      rec.memoryMB = mb;
+      this.#memUsed += mb;
+      this.#memHeld.add(rec);
+      writeCtl(rec.ctl, over ? { granted: true, over: true } : { granted: true });
+    };
+    const fits = () => this.#memUsed + mb <= this.#memBudget || this.#memHeld.size === 0;
+    if (!this.#memQueue.length && fits()) return grant();
+    const wait = this.#o.memoryWaitMs ?? 120_000;
+    const timer = setTimeout(() => {
+      const i = this.#memQueue.findIndex((q) => q.rec === rec);
+      if (i < 0) return;
+      this.#memQueue.splice(i, 1);
+      writeCtl(rec.ctl, { error: `${what} needs ${mb} MB of host memory, and host processes' ${this.#memBudget} MB (hostExec.memoryBudgetMB) were taken for ${Math.round(wait / 1000)} s: ${this.#memUsed} MB by ${this.#memHeld.size} other process${this.#memHeld.size === 1 ? "" : "es"}` });
+      this.#pumpMemory();
+    }, wait);
+    this.#memQueue.push({ rec, fits, grant, timer });
+  }
+
+  #unreserve(w: HostWorker, pump = true): void {
+    const i = this.#memQueue.findIndex((q) => q.rec === w);
+    if (i >= 0) clearTimeout(this.#memQueue.splice(i, 1)[0].timer);
+    if (this.#memHeld.delete(w)) {
+      this.#memUsed -= w.memoryMB ?? 0;
+      w.memoryMB = 0;
+    }
+    if (pump) this.#pumpMemory();
+  }
+
+  #pumpMemory(): void {
+    while (this.#memQueue.length) {
+      const q = this.#memQueue[0];
+      if (!q.fits()) return;
+      this.#memQueue.shift();
+      clearTimeout(q.timer);
+      q.grant();
+    }
   }
 
   #fill(): void {
@@ -661,6 +725,8 @@ export class HostExecController implements HostExecSide {
         ctl: rec.ctl,
         pids: this.#pids,
         cpus: this.#cpus,
+        // It answers reserve.
+        memory: true,
         ...(this.#backend.hostNet?.guestInterface ? { ifaces: [this.#backend.hostNet.guestInterface()] } : {}),
         ...(tree ? { tree } : {}),
         ...(sources ? { sources } : {}),
@@ -766,6 +832,8 @@ export class HostExecController implements HostExecSide {
         return void this.#killPid(m, rec).then((errno) => writeCtl(rec.ctl, { errno }));
       case "guest-which":
         return void this.#guestWhich(m.candidates).then((found) => writeCtl(rec.ctl, { found }));
+      case "reserve":
+        return this.#reserve(rec, m.mb, m.what ?? "a host process");
       case "wasm-module":
         this.#wasmModules[m.key] = m.module;
         return;
@@ -1325,7 +1393,7 @@ function base64(u: Uint8Array): string {
 }
 
 /** A listen's, unix-listen's or crypto's answer, for the Worker blocked on ctl; false when it does not fit. */
-function writeCtl(ctl: SharedArrayBuffer, res: ListenResult | UnixListenResult | CryptoResult | KillResult | WhichResult): boolean {
+function writeCtl(ctl: SharedArrayBuffer, res: ListenResult | UnixListenResult | CryptoResult | KillResult | WhichResult | ReserveResult): boolean {
   const json = te.encode(JSON.stringify(res));
   if (SYNC_HEADER + 4 + json.length > ctl.byteLength) return false;
   new DataView(ctl).setUint32(SYNC_HEADER, json.length, true);

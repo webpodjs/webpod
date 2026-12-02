@@ -204,6 +204,12 @@ export type WorkerToPage =
    * the guest has one it can run of, blocking on ctl for a WhichResult. None: the spawn is ENOENT, as node's.
    */
   | { type: "guest-which"; candidates: string[] }
+  /**
+   * The process will hold mb MB more than a node process (a tool's manifest memoryMB: Pyodide's 220), blocking
+   * on ctl for a ReserveResult: granted within hostExec.memoryBudgetMB, or an error after hostExec.memoryWaitMs.
+   * `what` names it in that error. Only when the boot said `memory`.
+   */
+  | { type: "reserve"; mb: number; what?: string }
   | { type: "error"; message: string }
   /** A Module a process compiled (napi-wasm substitutes): handed to the Workers booted later. */
   | { type: "wasm-module"; key: string; module: WebAssembly.Module }
@@ -293,6 +299,9 @@ export type KillResult = { errno: number };
 
 /** guest-which's answer: whether the guest has one of the candidates (a file with an x bit). */
 export type WhichResult = { found: boolean };
+
+/** A reserve's answer: granted (over: alone above the budget), or why not. */
+export type ReserveResult = { granted: true; over?: boolean } | { error: string };
 
 export interface SyncResult {
   pid: number;

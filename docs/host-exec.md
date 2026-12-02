@@ -152,6 +152,8 @@ const pod = await Pod.boot({
 | `pool` | Workers booted ahead for the next processes (default 1) |
 | `maxProcesses` | host processes at once; more wait (default 8, 6 on phones and small devices) |
 | `maxThreads` | their `worker_threads` threads at once; one more fails to start (default twice `maxProcesses`) |
+| `memoryBudgetMB` | the memory of the processes that declare theirs (a tool's `memoryMB`): one that would take more than is left waits, first come first served, and one alone gets what it asks (default 2048, 768 on phones and small devices) |
+| `memoryWaitMs` | how long such a process waits; then it exits 75 with `webpod: <command> needs <n> MB of host memory, and host processes' <budget> MB (hostExec.memoryBudgetMB) were taken for <s> s:...` (default 120000) |
 | `env` | their environment, under each spawn's own `env` (`PATH` and `HOME=/root` by default) |
 | `uid`, `gid` | the identity of the app's host processes (default 0:0) |
 | `execPath`, `commands` | node's path in the image (`/usr/local/bin/node`) and the commands that run as host node (`node`, `npm`, `npx`) |
@@ -350,6 +352,7 @@ A command's fields override the package's:
 | `needs` | what the program needs of the host: `stdin`, `net`, `spawn`, `threads`, `jspi` (JS Promise Integration: Pyodide); when the host cannot give one, the command runs in the guest from the start (where `jspi` makes it exit 126: the guest's node has none) |
 | `guest` | when the command runs in the guest: a list of arguments (one ending with `=` matches by its prefix), or `{ args, subcommands, options }`: `subcommands` match the first argument that is no option, past the values of `options` (`{ "subcommands": ["clone", "push"], "options": ["-C", "-c"] }`: `git -C x push` runs in the guest, `git log push` does not) |
 | `guestRun` | what runs it in the guest: `wasm` (default: the guest's node runs the same wasm, unless a program of that name comes later on `PATH`), `path`: only such a program (the image's or apk's `git`), else it exits 127, for a program whose wasm the guest's WASI does no better than the host's; `none`: only such a program, else it exits 126 (CPython: the guest node's WASI crashes on it) |
+| `memoryMB` | the memory the program holds, in MB (Pyodide: 220): on the host it starts once `hostExec.memoryBudgetMB` has room for it (below); none: a node process's, which only `maxProcesses` counts |
 | `shadow` | `false`: the command comes after the image's own programs on `PATH` (`$HOME/.webpod/bin-low`), for what a system has already (coreutils' `ls`, `cat`: the guest's see the guest's `/proc` and `/etc`); `wpm install --shadow` puts it before them anyway |
 | `source` | the program's source (GPL-licensed programs: required); `wpm list` shows it |
 

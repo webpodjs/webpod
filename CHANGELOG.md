@@ -20,6 +20,11 @@ every commit.
   the SDK has `pod.tools` (`install`, `register`, `list`, `remove`, `which`) and `Pod.boot`'s `tools`, an image's
   build.json `tools` (`webpod-build build --tools`, `--env`): launchers for locked packages, downloaded on first use.
 
+- **Host processes: a memory budget**: a tool whose manifest declares its `memoryMB` (Pyodide's 220)
+  starts on the host once `hostExec.memoryBudgetMB` (2048 MB, 768 on phones) has room for it, first come first served,
+  alone whatever it asks; past `hostExec.memoryWaitMs` (120 s) it exits 75 and says why. Node processes declare
+  none: `maxProcesses` limits them as before.
+
 - **Host processes: `node --test` and `node --watch`**: node:test's runner and watch mode
   run on the host instead of in the guest. `--test` with its options (`--test-reporter`, `--test-name-pattern`,
   `--test-only`, `--test-concurrency`, `--experimental-test-isolation`, `--experimental-test-coverage`,...)
