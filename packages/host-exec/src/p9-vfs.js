@@ -846,9 +846,21 @@ export class P9Vfs {
     try {
       const data = this.readAll(src), st = this.fstat(src);
       const dst = this.open(to, 1 | O.CREAT | O.TRUNC | (mode & 1 ? O.EXCL : 0), st.mode & 0o7777);
+      if (mode & COPYFILE_FICLONE_FORCE) noClone(this, dst, to, { code: "ENOTSUP", errno: -95 });
       try { this.write(dst, data, 0, data.length, 0); } finally { this.close(dst); }
     } finally { this.close(src); }
   }
+}
+
+const COPYFILE_FICLONE_FORCE = 4;
+/**
+ * copyFile with COPYFILE_FICLONE_FORCE: no reflinks here, as on ext4 (its FICLONE is ENOTSUP; across file systems
+ * EXDEV), and as libuv does then, the destination it opened goes. COPYFILE_FICLONE copies.
+ */
+function noClone(vfs, fd, path, err) {
+  vfs.close(fd);
+  try { vfs.unlink(path); } catch {}
+  throw err;
 }
 
 /**
@@ -931,6 +943,7 @@ export class MountVfs {
     try {
       const data = this.readAll(src), st = this.fstat(src);
       const dst = this.open(b, 1 | O.CREAT | O.TRUNC | (mode & 1 ? O.EXCL : 0), st.mode & 0o7777);
+      if (mode & COPYFILE_FICLONE_FORCE) noClone(this, dst, b, { code: "EXDEV", errno: -18 });
       try { this.write(dst, data, 0, data.length, 0); } finally { this.close(dst); }
     } finally { this.close(src); }
   }
