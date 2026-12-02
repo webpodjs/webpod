@@ -56,6 +56,12 @@ export const NAPI = [
   // lightningcss: lightningcss-wasm's node entry instantiates synchronously; its exports are the wrapped API
   // (transform, bundle, ...), which lightningcss/node/index.js wraps once more (a no-op the second time).
   [/\/lightningcss-[^/]+\/lightningcss\.[^/]+\.node$/, "lightningcss-wasm", "wasm-node.cjs", "lightningcss"],
+  // @swc/core (napi-rs, but no wasm32-wasi build): @swc/wasm of the same version, swc's wasm-bindgen build of the same
+  // compiler, behind its binding's interface (impl-napi.js swcBinding).
+  [/\/@swc\/core-[^/]+\/swc\.[^/]+\.node$/, "@swc/wasm", "wasm.js", "swc"],
+  // @parcel/watcher: no wasm build of its binding (@parcel/watcher-wasm is the wrapped API on an fs of its own): the
+  // binding on host mode's fs.watch (impl-napi.js parcelWatcherBinding), nothing to fetch.
+  [/\/@parcel\/watcher-[^/]+\/watcher\.node$/, null, null, "parcel-watcher"],
   // sharp: no substitute here, its own loader goes on to @img/sharp-wasm32 (emnapi; npm installs it on every
   // platform) when the native addon does not load; null spares the registry lookup of the napi-rs rule below.
   [/\/@img\/sharp-[^/]+\/lib\/sharp-[^/]+\.node$/, null],

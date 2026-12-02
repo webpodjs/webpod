@@ -1,0 +1,1 @@
+{ "name": "fx-swc-jest", "private": true, "devDependencies": { "jest": "^30.0.0", "@swc/jest": "^0.2.39", "@swc/core": "1.16.22" }, "jest": { "transform": { "^.+\\.(t|j)sx?$": "@swc/jest" } } }

@@ -14,6 +14,11 @@ BUILD_ARGS='["run.cjs"]' node test/run.mjs --npm $F/jest30 --build # jest 30 (un
 BUILD_ARGS='["node_modules/@rsbuild/core/bin/rsbuild.js","build"]' \
   node test/run.mjs --npm $F/rsbuild --build # rsbuild 2 (@rspack/binding)
 BUILD_ARGS='["run.cjs"]' node test/run.mjs --npm $F/napi-misc --build # oxc-parser, oxc-resolver, oxc-transform, unrs-resolver, astro's compiler
+BUILD_ARGS='["run.cjs"]' node test/run.mjs --npm $F/swc --build # @swc/core's API on @swc/wasm
+node test/run.mjs --npm $F/vite-react-swc --build # vite 7 + @vitejs/plugin-react-swc: build
+BUILD_ARGS='["dev.cjs"]' node test/run.mjs --npm $F/vite-react-swc --build #... and the dev server's modules
+BUILD_ARGS='["run.cjs"]' node test/run.mjs --npm $F/swc-jest --build # jest 30 + @swc/jest (its test environment needs vm contexts)
+BUILD_ARGS='["run.cjs"]' node test/run.mjs --npm $F/parcel-watcher --build # @parcel/watcher on fs.watch, tailwind --watch
 BUILD_ARGS='["run.cjs"]' node test/run.mjs --npm $F/sharp --build # sharp (its own @img/sharp-wasm32: emscripten pthreads on worker_threads)
 ```
 
