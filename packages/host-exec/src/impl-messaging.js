@@ -11,8 +11,13 @@
 // reading the answer synchronously: esbuild-wasm's transformSync, node's hooks thread), for what is in the mailbox.
 // Realm messages: { k: 0, s, v } (a message), { k: 1, s } (the peer closed), { k: 2 } (look in the mailbox).
 // What the parent sends on a new thread's environment port before starting it (node's LOAD_SCRIPT, with the thread's
-// public port) goes with the start instead (held, then taken by impl-worker.js): the thread may be started while its
-// parent is blocked, and Firefox loses ports sent through a channel that is itself still in transit.
+// public port and workerData) is held, then sent at the start (impl-worker.js): the thread may be started while its
+// parent is blocked. sendHeld puts the messages on the environment port itself, as its first, the realm ports in them
+// by number (__webpodPortRef) with the start, through the controller (Firefox loses ports sent through a channel that
+// is itself still in transit): what else they carry (workerData's SharedArrayBuffers, views of a wasm Memory) is then
+// never in the controller's realm, which kept it until its garbage collection (WebKit reserves a shared Memory's
+// maximum, 4 GiB for napi-rs addons', and refused a new one with 15 alive). takeHeld gives them all to the start
+// (Firefox's: there a message posted to a port on its way goes once the sender's event loop runs).
 // A port transferred to another thread leaves as { __webpodPort: realm port, id, inbox, outbox, sseq, rseq, queued?,
 // later? } (queued: the messages it had received, which the other thread can take at once; later: those sent to it
 // from here before the message that carries it went, below); a local pair is split by a new realm channel first.
@@ -255,14 +260,18 @@ Object.assign(impls, {
         const d = e.data;
         if (s.broadcast) { const { data, ports } = incoming(d?.v); s.queue.push({ data, ports }); return flush(p); }
         if (d?.k === 1) s.closeAt = d.s;
-        else if (d?.k === 0) s.web.set(d.s, incoming(d.v));
+        else if (d?.k === 0) {
+          const refs = s.portRefs && d.s < s.portRefs.count ? s.portRefs : null;
+          s.web.set(d.s, incoming(refs ? withPorts(d.v, refs.ports) : d.v));
+          if (refs && d.s === refs.count - 1) s.portRefs = null;
+        }
         pump(p);
         flush(p);
       };
     };
     const remotePort = (w, boxes) => { const p = make(); attach(p, w, boxes); return p; };
     /** A channel to another thread: this thread's node port, and what goes to the other end. */
-    // hold: what is sent goes nowhere until takeHeld (a thread's environment port, until the thread's start).
+    // hold: what is sent goes nowhere until sendHeld or takeHeld (a thread's environment port, until the thread's start).
     // far: the thread that gets the other end (a thread's environment port), see portsEndedWith.
     const newRemote = ({ hold = false, far } = {}) => {
       const ch = new RealmChannel();
@@ -282,13 +291,33 @@ Object.assign(impls, {
       s.sseq += held.length;
       return { messages: held.map(([v]) => v), transfer: held.flatMap(([, t]) => t) };
     };
-    /** A thread's end of its environment port: what its parent held comes first (sequence 0, 1, ...). */
+    /** The messages held on `p` sent on its realm port (sequence 0, 1, ...), each realm port in them as its number in
+     * the list returned (for the start): { messages: [{ __webpodHeld: count, ports }], transfer: ports }. */
+    const sendHeld = (p) => {
+      const s = S.get(p), held = s.held ?? [];
+      takeHeld(p);
+      const ports = [];
+      const refs = (v) => replaceIn(v, (x) => {
+        if (!isMark(x)) return undefined;
+        if (!ports.includes(x.__webpodPort)) ports.push(x.__webpodPort);
+        return { ...x, __webpodPort: null, __webpodPortRef: ports.indexOf(x.__webpodPort), later: (x.later ?? []).map((l) => ({ ...l, v: refs(l.v) })) };
+      });
+      held.forEach(([v, t], i) => s.remote.postMessage({ k: 0, s: i, v: refs(v) }, t.filter((x) => !(x instanceof RealmPort))));
+      return { messages: [{ __webpodHeld: held.length, ports }], transfer: ports };
+    };
+    /** A thread's end of its environment port: what its parent held comes first (sequence 0, 1, ...), on the port with
+     * its realm ports in initial (sendHeld's), or (an older parent's) all in initial. */
     const envPort = (w, boxes, initial = []) => {
-      const p = remotePort(w, { ...boxes, rseq: initial.length });
+      const sent = initial.length === 1 && initial[0]?.__webpodHeld !== undefined ? initial[0] : null;
+      const p = remotePort(w, { ...boxes, rseq: sent ? 0 : initial.length });
       const s = S.get(p);
-      for (const v of initial) s.queue.push(incoming(v));
+      if (sent) s.portRefs = { ports: sent.ports, count: sent.__webpodHeld };
+      else for (const v of initial) s.queue.push(incoming(v));
       return p;
     };
+    /** v with the realm ports sendHeld numbered (its marks' and their later messages'). */
+    const withPorts = (v, ports) => replaceIn(v, (x) => (x && typeof x === "object" && typeof x.__webpodPortRef === "number"
+      ? { ...x, __webpodPort: ports[x.__webpodPortRef], __webpodPortRef: undefined, later: (x.later ?? []).map((l) => ({ ...l, v: withPorts(l.v, ports) })) } : undefined));
     const isMark = (x) => x && typeof x === "object" && RealmPort && x.__webpodPort instanceof RealmPort;
     // Ports in a received message become node ports (one each).
     const incoming = (v) => {
@@ -482,6 +511,7 @@ Object.assign(impls, {
     ctx.newRemoteChannel = newRemote;
     ctx.remotePort = remotePort;
     ctx.takeHeld = takeHeld;
+    ctx.sendHeld = sendHeld;
     ctx.envPort = envPort;
     // A thread's realm messages are on other channels than its exit: the exit says how many each port sent
     // (fences), and the parent's ends are caught up when they got that many (or closed) or are not here.
