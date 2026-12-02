@@ -3,7 +3,7 @@
 // forwards over the frame's control port. One frame per executionOrigin URL, shared by the pods
 // booted with it, removed with the last one.
 import { WebPodError } from "../errors.js";
-import type { BackendProcess, BackendSpawnRequest, BootOptions, DirEntry, FsEvent, FsWatcher, PodBackend, PodConfig, PodFs, Stat } from "../types.js";
+import type { AgentRestart, BackendProcess, BackendSpawnRequest, BootOptions, DirEntry, FsEvent, FsWatcher, PodBackend, PodConfig, PodFs, Stat } from "../types.js";
 import type { BootEvent, BootMessage, ChannelInfo, DeviceSpec, EngineExit, EngineManifest } from "../host/controller.js";
 import type { FsEphemeral, NetPortSink, SnapshotInfo } from "../host/devices.js";
 import type { PodSnapshots } from "../host/backend.js";
@@ -122,6 +122,7 @@ interface PodLink {
   callbacks: Partial<Record<CallbackPath, (...a: never[]) => unknown>>;
   exited: (exit: EngineExit) => void;
   fallback?: (e: HostExecFallback) => void;
+  agentRestart?: (e: AgentRestart) => void;
 }
 
 const frames = new Map<string, Promise<Frame>>();
@@ -247,6 +248,7 @@ async function openFrame(url: string): Promise<Frame> {
         } else if (event.ev === "console") (link.callbacks["engine.onConsole"] as ((b: Uint8Array) => void) | undefined)?.(event.bytes as Uint8Array);
         else if (event.ev === "exited") link.exited(event.exit as EngineExit);
         else if (event.ev === "fallback") link.fallback?.(event.event as HostExecFallback);
+        else if (event.ev === "agentRestart") link.agentRestart?.(event.event as AgentRestart);
         else if (event.ev === "hostExecLog") (link.callbacks["hostExec.onLog"] as ((level: string, text: string) => void) | undefined)?.(String(event.level), String(event.text));
       },
     ),
@@ -312,8 +314,11 @@ export async function bootRemote(options: BootOptions & { executionOrigin: strin
     release(frame, key);
     throw e;
   }
-  const backend = remoteBackend(frame, key, reply, exitedP);
-  frame.pods.get(key)!.fallback = (e) => (backend.hostExec as RemoteHostExec)._fallback(e);
+  const restartListeners = new Set<(e: AgentRestart) => void>();
+  const backend = remoteBackend(frame, key, reply, exitedP, restartListeners);
+  const link = frame.pods.get(key)!;
+  link.fallback = (e) => (backend.hostExec as RemoteHostExec)._fallback(e);
+  link.agentRestart = (e) => restartListeners.forEach((l) => l(e));
   return backend;
 }
 
@@ -340,6 +345,7 @@ function remoteBackend(
     hostExec: RemoteHostExecState;
   },
   exited: Promise<EngineExit>,
+  restartListeners: Set<(e: AgentRestart) => void>,
 ): RemoteBackend {
   const { rpc, lifetime } = frame;
   const call = <T>(op: string, args: unknown[] = [], transfer: Transferable[] = []) => rpc.call<T>(op, [key, ...args], transfer);
@@ -406,6 +412,10 @@ function remoteBackend(
   return {
     executionOrigin: frame.url,
     hostExec,
+    onAgentRestart(listener) {
+      restartListeners.add(listener);
+      return () => void restartListeners.delete(listener);
+    },
     config: reply.config,
     agent: reply.agent,
     bootedFrom: reply.bootedFrom,

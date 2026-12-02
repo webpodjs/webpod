@@ -1,11 +1,14 @@
 //! What an agent process that died (killed, out of memory) leaves to the next one, which pod-init starts a second
 //! later: the processes it was running and the file systems it froze. A session's end deals with both itself; a dead
 //! process cannot, so they are recorded in a directory on the guest's tmpfs (`/run/webpod/agent`, root only) and
-//! the next agent process ends those process groups and thaws those file systems before its first session.
+//! the next agent process ends those process groups and thaws those file systems before its first session. Its
+//! `agent.pid` tells that agent process that the last one died, in the middle of a frame maybe: its first session
+//! starts with the preamble and drops its input up to the host's Rejoin (session.rs, Start::AfterDeadAgent).
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ops;
 use crate::sys;
@@ -13,6 +16,7 @@ use crate::sys;
 const DEFAULT_DIR: &str = "/run/webpod/agent";
 
 static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+static PREDECESSOR_DIED: AtomicBool = AtomicBool::new(false);
 
 /// Where the records go: `WEBPOD_AGENT_STATE`, else /run/webpod/agent unless `stdio` (tests: none).
 pub fn init(stdio: bool) {
@@ -22,8 +26,27 @@ pub fn init(stdio: bool) {
     if let Some(d) = &dir {
         std::fs::create_dir_all(d.join("procs")).ok();
         std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).ok();
+        // agent.pid: the agent process before this one, which died unless it still runs.
+        let pid = d.join("agent.pid");
+        let died = std::fs::read_to_string(&pid)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .is_some_and(|p| p != std::process::id() && !is_agent(p));
+        PREDECESSOR_DIED.store(died, Ordering::SeqCst);
+        std::fs::write(pid, std::process::id().to_string()).ok();
     }
     DIR.set(dir).ok();
+}
+
+/// A running (not a zombie) webpod-agent process.
+fn is_agent(pid: u32) -> bool {
+    let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+    comm.trim() == "webpod-agent" && sys::state(pid).is_some_and(|s| s != 'Z')
+}
+
+/// The agent process before this one died (killed, out of memory): it may have stopped in the middle of a frame.
+pub fn predecessor_died() -> bool {
+    PREDECESSOR_DIED.load(Ordering::SeqCst)
 }
 
 fn dir() -> Option<&'static Path> {

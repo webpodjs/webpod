@@ -73,7 +73,11 @@ export class PipeReader extends PipeEnd {
         Atomics.notify(this.i, 1);
         return k;
       }
-      if (this.closed()) return 0;
+      // Closed: EOF unless the writer's last bytes came in after the look above (it writes before it closes).
+      if (this.closed()) {
+        if (this.available() > 0) continue;
+        return 0;
+      }
       if (!block) return -1;
       Atomics.wait(this.i, 0, w, 1000);
     }

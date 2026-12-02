@@ -237,8 +237,12 @@ export class HostExecController implements HostExecSide {
   readonly #sessions: HostSessions | null;
   readonly #o: HostExecOptions;
   readonly #listeners = new Set<(e: HostExecFallback) => void>();
-  /** The pid counter host Workers share; none where there is no SharedArrayBuffer (host mode is unavailable there). */
-  readonly #pids = typeof SharedArrayBuffer === "function" ? new SharedArrayBuffer(4) : null;
+  /**
+   * The pid counter host Workers share ([0]), and this controller's session ([1], a random number not 0: the owner
+   * of a host process's file lock is in another session after a reload, its pids counted again); none where there is
+   * no SharedArrayBuffer (host mode is unavailable there).
+   */
+  readonly #pids = typeof SharedArrayBuffer === "function" ? new SharedArrayBuffer(8) : null;
   readonly #table = new Map<number, Entry>();
   /** pids reaped or killed before their Worker was up. */
   readonly #gone = new Set<number>();
@@ -290,7 +294,10 @@ export class HostExecController implements HostExecSide {
     // cpus - 1 child processes next to jest and npm, piscina's 1.5 x cpus threads.
     this.#cpus = Math.max(1, Math.min(globalThis.navigator?.hardwareConcurrency || 1, this.#max - 2, Math.floor(this.#maxThreads / 2)));
     this.#pidBase = hostPidBase(backend, (level, text) => this.#log(level, text));
-    if (this.#pids) Atomics.store(new Int32Array(this.#pids), 0, this.#pidBase);
+    if (this.#pids) {
+      Atomics.store(new Int32Array(this.#pids), 0, this.#pidBase);
+      Atomics.store(new Int32Array(this.#pids), 1, (crypto.getRandomValues(new Uint32Array(1))[0] | 1) >> 0);
+    }
   }
 
   /** Checks what host processes need; `status.node` tells the outcome. Never throws for a missing capability. */
@@ -1103,8 +1110,10 @@ export class HostExecController implements HostExecSide {
           await outs;
           port.postMessage({ type: "exit", code: st.code, signal: st.signal });
         },
-        // It never started: its output may never end.
         (e) => {
+          // The agent restarted: the session that ran it killed it.
+          if (e instanceof WebPodError && e.code === "AGENT_RESTARTED") return void port.postMessage({ type: "exit", code: null, signal: "SIGKILL" });
+          // It never started: its output may never end.
           port.postMessage({ type: "out", fd: 2, data: te.encode(`webpod: ${spec.file}: ${(e as Error).message}\n`) });
           port.postMessage({ type: "exit", code: 127, signal: null });
         },

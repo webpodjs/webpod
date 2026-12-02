@@ -144,6 +144,15 @@ function v8DateStrings() {
     if (/^(?:[+-]\d{6}|\d{4})-\d{2}-\d{2}t\d/i.test(t)) return t !== s ? NaN : parse(t.toUpperCase());
     const monthYear = /^([a-z]{3,}\.?)\s+(\d{4})$/i.exec(t);
     if (monthYear) return parse(monthYear[1] + " 1 " + monthYear[2]);
+    // A date and a time with a space between (V8's legacy parser; with a "T", only the ISO form), then Z, UTC, GMT or an
+    // offset, after whitespace too (+h, +hh, +hhh, +hhmm, +h:mm, after UTC or GMT too): sequelize's SQLite dates,
+    // "2020-02-02 00:00:00.000 +00:00", which JavaScriptCore reads as NaN.
+    const dt = /^((?:[+-]\d{6}|\d{4})-\d{2}-\d{2}) +(\d{2}:\d{2})(?::(\d{2})(?:\.(\d+))?)?\s*(z|utc|ut|gmt|(?:utc|ut|gmt)?\s*([+-])(?:(\d{1,2})(?::(\d{2}))?|(\d)(\d{2})|(\d{2})(\d{2})))$/i.exec(t);
+    if (dt) {
+      const two = (n) => String(n).padStart(2, "0");
+      const zone = dt[6] ? dt[6] + two(dt[7] ?? dt[9] ?? dt[11]) + ":" + two(dt[8] ?? dt[10] ?? dt[12] ?? 0) : "Z";
+      return parse(dt[1] + "T" + dt[2] + ":" + (dt[3] ?? "00") + "." + (dt[4] ?? "").slice(0, 3).padEnd(3, "0") + zone);
+    }
     return t !== s ? parse(t) : NaN;
   };
   const v8Parse = { parse(s) { const str = String(s), t = parse(str); return Number.isNaN(t) ? retry(str) : t; } }.parse;
@@ -299,6 +308,9 @@ function laterMains(ctx, own) {
 
 function redirectPackages(ctx) {
   const { Module } = ctx.requireBuiltin("internal/modules/cjs/loader");
+  // node's own Module._load, before the program's code (which may replace it): the substitutes' own modules load with
+  // it (impl-napi.js; gatsby's engines' validation allows only builtins and the engines' files).
+  ctx.moduleLoad = Module._load;
   const vfs = ctx.host.vfs;
   const td = new TextDecoder();
   const readJson = (p) => { try { const fd = vfs.open(p, 0, 0); try { return JSON.parse(td.decode(vfs.readAll(fd))); } finally { vfs.close(fd); } } catch { return null; } };

@@ -69,6 +69,12 @@ export const NAPI = [
   // @parcel/watcher: no wasm build of its binding (@parcel/watcher-wasm is the wrapped API on an fs of its own): the
   // binding on host mode's fs.watch (impl-napi.js parcelWatcherBinding), nothing to fetch.
   [/\/@parcel\/watcher-[^/]+\/watcher\.node$/, null, null, "parcel-watcher"],
+  // parcel 2's other addons of gatsby's way (it compiles gatsby-config and gatsby-node with parcel 2.8): @parcel/fs-search
+  // and @parcel/hash (XXH3-64) on JS of host mode's, @parcel/source-map on the package's own wasm build
+  // (parcel_sourcemap_wasm), all behind their napi bindings' interfaces (impl-parcel.js); nothing to fetch.
+  [/\/@parcel\/fs-search\/fs-search\.[^/]+\.node$/, null, null, "parcel-fs-search"],
+  [/\/@parcel\/hash\/parcel-hash\.[^/]+\.node$/, null, null, "parcel-hash"],
+  [/\/@parcel\/source-map\/parcel_sourcemap_node\/artifacts\/index\.[^/]+\.node$/, null, null, "parcel-source-map"],
   // better-sqlite3 (node-gyp, no wasm build): its binding on SQLite's wasm build, the one node:sqlite has
   // (impl-better-sqlite3.js), below the package's own lib/; 11.x-12.x's build/Release/better_sqlite3.node (prebuild-install
   // or node-gyp at install), 13.x's prebuilds/<target>.node.
@@ -76,6 +82,25 @@ export const NAPI = [
   // @electron-internal/extract-zip (napi-rs, all its prebuilds in the package, no wasm build): its binding on the
   // process's fs and zlib (impl-extract-zip.js), nothing to fetch. electron's postinstall extracts its download with it.
   [/\/@electron-internal\/extract-zip\/index\.[^/]+\.node$/, null, null, "extract-zip"],
+  // bcrypt (node-gyp: 6.x's prebuilds/<target>/bcrypt[.<libc>].node, 5.x's lib/binding/napi-v3/bcrypt_lib.node, a source
+  // build's build/Release/bcrypt_lib.node) and argon2 (0.40 and up: prebuilds/<target>/argon2[.<tags>].node, a source
+  // build's build/Release/argon2.node): their bindings on PASSWORD_HASH's packages (impl-password-hash.js).
+  [/\/bcrypt\/(?:prebuilds\/[^/]+\/bcrypt(?:\.[a-z0-9]+)*|lib\/binding\/napi-v\d+\/bcrypt_lib|build\/(?:Release|Debug)\/bcrypt_lib)\.node$/, null, null, "bcrypt"],
+  [/\/argon2\/(?:prebuilds\/[^/]+\/argon2(?:\.[a-z0-9]+)*|build\/(?:Release|Debug)\/argon2)\.node$/, null, null, "argon2"],
+  // sqlite3 (node-sqlite3 5.x and 6.x, node-gyp: 5.1.7's and 6.x's build/Release/node_sqlite3.node from prebuild-install
+  // or node-gyp at install, 5.0's to 5.1.6's lib/binding/napi-v<n>-<platform>-<libc>-<arch>/node_sqlite3.node from
+  // node-pre-gyp; on the host a placeholder, spawn-route.js sqlite3Install): its binding on SQLite's wasm build too
+  // (impl-node-sqlite3.js).
+  [/\/sqlite3\/(?:build\/(?:Release|Debug)|lib\/binding\/napi-v\d+-[^/]+)\/node_sqlite3\.node$/, null, null, "sqlite3"],
+  // lmdb (node-gyp prebuilds of LMDB and lmdb-js's C++, no wasm build): its binding on a store of host mode's own
+  // (impl-lmdb.js), below the package's JS; impl-napi.js also takes a copy of such a prebuild (gatsby's engines) as it.
+  [/\/@lmdb\/lmdb-[^/]+\/node\.(?:napi|abi\d+)(?:\.(?:glibc|musl))?\.node$/, null, null, "lmdb"],
+  // msgpackr-extract: optional, msgpackr goes on in JS without it; null spares the registry lookup below.
+  [/\/@msgpackr-extract\/msgpackr-extract-[^/]+\/node\.(?:napi|abi\d+)(?:\.(?:glibc|musl))?\.node$/, null],
+  // sharp 0.32 (gatsby-plugin-sharp's; node-gyp on libvips 8.14, no wasm build): @img/sharp-wasm32 0.33.5's binding,
+  // sharp 0.32's options as it reads them (impl-sharp.js), installed or fetched; also a copy of the addon (gatsby's
+  // engines' assets/build/Release/).
+  [/\/build\/Release\/sharp-[^/]+\.node$/, null, null, "sharp-0.32"],
   // sharp: no substitute here, its own loader goes on to @img/sharp-wasm32 (emnapi; npm installs it on every
   // platform) when the native addon does not load; null spares the registry lookup of the napi-rs rule below.
   [/\/@img\/sharp-[^/]+\/lib\/sharp-[^/]+\.node$/, null],
@@ -84,6 +109,28 @@ export const NAPI = [
   // NX_WASI). The platform package's addon, or its copy in nx's native file cache (<version>-<hash>-nx.<target>.node).
   [/\/(?:[^/]*-)?nx\.(?:linux|darwin|win32|freebsd|android)-[^/]+\.node$/, null, null, "nx"],
 ];
+
+// What the bcrypt and argon2 bindings run on, from node_modules when the project has that version, else fetched into the
+// cache (host.wasmPackage): bcryptjs, bcrypt in JS (its CommonJS build); @node-rs/argon2's wasm32-wasi build. Code
+// that hashes passwords: every package of the fetch pinned to its version and sha512 (FETCH's pins).
+export const PASSWORD_HASH = {
+  bcrypt: {
+    pkg: "bcryptjs", version: "3.0.3", entry: "umd/index.js",
+    pins: { bcryptjs: ["3.0.3", "sha512-GlF5wPWnSa/X5LKM1o0wz0suXIINz1iHRLvTS+sLyi7XPbe5ycmYI3DlZqVGZZtDgl4DmasFg7gOB3JYbphV5g=="] },
+  },
+  argon2: {
+    pkg: "@node-rs/argon2-wasm32-wasi", version: "2.2.2",
+    pins: {
+      "@node-rs/argon2-wasm32-wasi": ["2.2.2", "sha512-XgOOIJz8cfJgsvlUSLszK4V12ugS5uwBb5MhNKdR+hjhVTXqUF5+479EbNXcZdfmVUgrc3DDr8KSluEI7ZHJQg=="],
+      "@emnapi/core": ["2.0.0-alpha.5", "sha512-DbeLFquQJyYGwM3LzPdjvb4IRmAAQuTzEmqUGtIAYxlAO4ArfUZ7WMytLWDSsCAYm6MZJNeojaawQQiFrFVehg=="],
+      "@emnapi/runtime": ["2.0.0-alpha.5", "sha512-SS4jUXRklsrPKTEtW92WHdneh9QBrZGmRyeYEac2ktLN3ie1wd/BrkBbk4DqPWKhjSFfrR8NClXwMlfZ73m60A=="],
+      "@emnapi/wasi-threads": ["2.1.0", "sha512-DM18NXgQ5coifswrwhFgrqeW/UiFRaLj0aLKU0cp0FoYjEfP/hj/yUeF+Hz754ViG+jQmG2HIeDCUeQsPnRwOA=="],
+      "@napi-rs/wasm-runtime": ["1.2.7", "sha512-zJccwplOAbgfZju95IUHazLnx9RAPtPN2YGJXI6UbrgeaR9QfPjGrQL6ERkSAtnVCA4Q+83ApGyaX5zdpCaKkQ=="],
+      "@tybys/wasm-util": ["0.10.5", "sha512-dOGOPxlaNV+G046mZzN+9C0dAcQZeSKcXiVaM0TYy/LM4ttTmgSBDxYfovcYI8Em3+eAbiAYpvWLOv8+ZVRJKA=="],
+      tslib: ["2.9.1", "sha512-a4Ux9VKuIMHsOS7ENbEq6hK2ZGYIT27Rtl0E4eD9KqwxhKiQeMZE/9xb3IdYwWaSOyIBQLExhQgXDTYoiCxnWA=="],
+    },
+  },
+};
 
 // Any other napi-rs addon: napi-rs publishes a package per platform, <name>-<platform>-<arch>[-<abi>], and
 // most projects also publish <name>-wasm32-wasi, the same version built for wasm32-wasip1-threads, whose main is the
@@ -100,10 +147,21 @@ const PLATFORM = /-(?:linux|darwin|win32|freebsd|android|openharmony)-(?:x64|arm
 // @rspack/binding: its threads read every module through their WASI, whose fd_readdir (@tybys/wasm-util's) reads the
 // whole directory and stats every entry after the cookie at each call: a directory of N files costs N²/4 stats, each a
 // round trip to the main thread from a Web Worker (a context module of 3,000 files: 239 s in Chromium, 14 s so).
-export const NAPI_THREADS_NODE = ["@tailwindcss/oxide-wasm32-wasi", "nx", "@rspack/binding-wasm32-wasi"];
+// oxlint and oxfmt walk the file system and write their output in their threads.
+export const NAPI_THREADS_NODE = ["@tailwindcss/oxide-wasm32-wasi", "nx", "@rspack/binding-wasm32-wasi", "@webpodjs/oxlint-binding-wasm32-wasi", "@webpodjs/oxfmt-binding-wasm32-wasi"];
+
+// napi-rs substitutes whose threads start one after the other, each once the one before has loaded (oxlint's three,
+// the first the addon's own; oxfmt's five): that many more threads are loaded with the addon, together, so that a
+// thread's start finds one loaded (a host thread's boot and the addon's load in it, 300 ms on Chromium: oxlint took 2 s
+// for 6 files, 1 s of it its threads one after the other).
+export const NAPI_THREADS_AHEAD = { "@webpodjs/oxlint-binding-wasm32-wasi": 2, "@webpodjs/oxfmt-binding-wasm32-wasi": 4 };
+
+// napi-rs packages whose project publishes no wasm32-wasi build: ours of the same version, built from the upstream tag
+// (scripts/oxc-wasip1: oxlint's and oxfmt's bindings, with patches for WASI).
+const NAPI_RS_OURS = { "@oxlint/binding": "@webpodjs/oxlint-binding-wasm32-wasi", "@oxfmt/binding": "@webpodjs/oxfmt-binding-wasm32-wasi" };
 
 /** The napi-rs wasm build of a platform package (by its name), or null. */
-export const napiRsWasm = (name) => (PLATFORM.test(name) ? name.replace(PLATFORM, "-wasm32-wasi") : null);
+export const napiRsWasm = (name) => (PLATFORM.test(name) ? NAPI_RS_OURS[name.replace(PLATFORM, "")] ?? name.replace(PLATFORM, "-wasm32-wasi") : null);
 
 // Packages loaded as another package of the same version (boot.js redirectPackages: a bare specifier's resolution):
 // sass-embedded, whose compiler is a native executable (Dart Sass on the Dart VM, spoken to over stdio), as sass, the
@@ -214,18 +272,21 @@ export function execSubstitute(path, real, fs, args = [], env = {}) {
   return null;
 }
 
-// Fetches <pkg>@<version> into <cache>/<pkg>@<version>: node -e FETCH <pkg> <version> <cache> <registry> [<skip>].
+// Fetches <pkg>@<version> into <cache>/<pkg>@<version>: node -e FETCH <pkg> <version> <cache> <registry> [<skip>]
+// [<pins>].
 // Runs as a host node child (its sockets go through the net Worker, the guest's egress rules); exits 0 when the
 // directory is there, 2 when the registry has no such package or version (then <cache>/<pkg>@<version>.none is
 // written), else 1 with the reason on stderr. The package's dependencies (and required peers) not bundled in its
 // tarball are installed into its node_modules as npm would lay them out (napi-rs wasm builds need @napi-rs/wasm-runtime
 // and emnapi), from the same registry, each tarball's sha512 integrity checked; skip: dependencies left out
-// (comma-separated names: what the caller provides itself). Unpacked into a temporary directory first, renamed at the
-// end: a process that finds the directory finds all of it.
+// (comma-separated names: what the caller provides itself); pins (JSON, { name: [version, integrity] }): every package
+// of the install, the package too, is that version with that sha512 (PASSWORD_HASH's), else the fetch fails.
+// Unpacked into a temporary directory first, renamed at the end: a process that finds the directory finds all of it.
 function fetchPackage(npmLib) {
-  const [pkg, version, cache, registry, skip = ""] = process.argv.slice(1);
+  const [pkg, version, cache, registry, skip = "", pinned = ""] = process.argv.slice(1);
+  const pins = pinned ? JSON.parse(pinned) : null;
   const fs = require("fs"), path = require("path");
-  const { NotFound, metadata, unpack, install } = npmLib(require, registry, skip);
+  const { NotFound, metadata, unpack, install } = npmLib(require, registry, skip, pins);
   (async () => {
     const dir = path.join(cache, pkg + "@" + version);
     if (fs.existsSync(path.join(dir, "package.json"))) return;
@@ -254,9 +315,9 @@ function fetchPackage(npmLib) {
 }
 
 // The registry client both FETCH and wpm (src/tools/) run: one function, so that each carries its source (FETCH
-// as node -e, wpm as lib/npm.cjs, scripts/build.mjs). npmLib(require, registry, skip) -> { NotFound, get, metadata,
-// unpack, install, satisfies, pick }; its sockets are the process's (on the host: the net Worker's).
-export function npmLib(require, registry, skip = "") {
+// as node -e, wpm as lib/npm.cjs, scripts/build.mjs). npmLib(require, registry, skip, pins) -> { NotFound, get,
+// metadata, unpack, install, satisfies, pick }; its sockets are the process's (on the host: the net Worker's).
+export function npmLib(require, registry, skip = "", pins = null) {
   const https = require("https"), http = require("http"), crypto = require("crypto"), zlib = require("zlib"), fs = require("fs"), path = require("path");
   class NotFound extends Error {}
   const get = (url, accept, n = 0) => new Promise((resolve, reject) => {
@@ -281,6 +342,7 @@ export function npmLib(require, registry, skip = "") {
     if (opt.integrity && opt.integrity !== integrity) throw new Error(meta.name + "@" + meta.version + ": the registry's integrity is " + integrity + ", not the expected " + opt.integrity);
     const tgz = opt.tgz ?? await get(tarball, "application/octet-stream");
     if (sha512(tgz) !== integrity) throw new Error(tarball + ": integrity mismatch");
+    if (pins && (pins[meta.name]?.[0] !== meta.version || pins[meta.name][1] !== integrity)) throw new Error(meta.name + "@" + meta.version + " (" + integrity + "): not the pinned " + (pins[meta.name]?.join(" ") ?? "package"));
     // At most the limit (2 GiB without one) and its headers: a small gzip can unpack to gigabytes.
     const limit = Math.min(opt.max ?? 2 ** 31, 2 ** 31), about = (meta.version ? meta.name + "@" + meta.version : meta.name);
     let tar;
@@ -365,6 +427,11 @@ export function npmLib(require, registry, skip = "") {
   // The version npm would pick: the latest tag when it satisfies the range, else the highest that does.
   const pick = async (name, range) => {
     const doc = await packument(name), latest = doc["dist-tags"]?.latest;
+    if (pins) {
+      const v = pins[name]?.[0];
+      if (!v || !doc.versions?.[v] || !satisfies(v, range)) throw new Error(name + "@" + range + ": not pinned" + (v ? " (" + v + ")" : ""));
+      return doc.versions[v];
+    }
     if (doc.versions?.[range]) return doc.versions[range];
     if (latest && satisfies(latest, range)) return doc.versions[latest];
     const best = Object.keys(doc.versions ?? {}).filter((v) => satisfies(v, range)).sort((a, b) => cmp(parse(b), parse(a)))[0];

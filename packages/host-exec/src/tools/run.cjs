@@ -68,7 +68,9 @@ module.exports = function run(launcher, command) {
     if (plan.guestRun === "none") die(126, command + ": " + plan.pkg.name + " runs on webpod's host only" + (plan.guest ? " (" + plan.guest + ")" : "") + ", and this is the guest (no host mode, or what the host cannot give it)");
     if (plan.guestRun === "path") die(127, command + ": this runs in the guest, which has no " + command + " of its own on PATH" + (plan.guest ? " (" + plan.guest + ")" : "") + "; install the guest's (apk add " + command + ")");
   } else {
-    const unmet = Object.keys(plan.needs).filter((k) => plan.needs[k] && !host.caps?.[k]);
+    // The caps are the WASI runner's (stdin, net, spawn, threads): a node program has node's own (process.stdin, node:net,
+    // child_process, worker_threads); JSPI is the engine's, for both.
+    const unmet = Object.keys(plan.needs).filter((k) => plan.needs[k] && (plan.abi !== "node" || k === "jspi") && !host.caps?.[k]);
     // JSPI: the guest's node has none either, so no fallback.
     if (unmet.includes("jspi")) die(126, command + ": needs WebAssembly JSPI (WebAssembly.Suspending), which this browser has not");
     const why = plan.guest ?? (plan.abi === "wasix-lite" && !host.caps?.wasixLite ? "the wasix-lite abi" : unmet.length ? command + "'s needs (" + unmet.join(", ") + ")" : null);

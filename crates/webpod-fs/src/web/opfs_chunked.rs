@@ -4,7 +4,7 @@ use js_sys::{AsyncIterator, Promise, Reflect};
 use wasm_bindgen::JsCast;
 use web_sys::{FileSystemDirectoryHandle, FileSystemReadWriteOptions, FileSystemSyncAccessHandle};
 
-use super::chunk_cache::{file, subdir};
+use super::chunk_cache::{file, made, make_file, make_subdir};
 use super::js::{await_promise, js_err, storage, sync_access_handle};
 use crate::device::{BlockDevice, Geometry, fill_zeroes};
 use crate::error::{Error, Result};
@@ -49,7 +49,7 @@ impl OpfsChunkedDevice {
             .await?
             .unchecked_into();
         for part in path.split('/').filter(|p| !p.is_empty()) {
-            dir = subdir(&dir, part, true).await?.expect("created");
+            dir = make_subdir(&dir, part).await?;
         }
         let geometry = Geometry {
             block_size,
@@ -112,9 +112,7 @@ impl OpfsChunkedDevice {
                 h.close();
             }
         }
-        let fh = file(&self.dir, &i.to_string(), true)
-            .await?
-            .expect("created");
+        let fh = make_file(&self.dir, &i.to_string()).await?;
         let h = sync_access_handle(&fh).await?;
         if !self.present[i as usize] {
             // A new chunk starts empty, even over a file whose removal failed (see remove).
@@ -231,7 +229,8 @@ impl BlockDevice for OpfsChunkedDevice {
         let offset = lba * u64::from(self.geometry.block_size);
         let spans: Vec<_> = self.spans(offset, buf.len()).collect();
         for (i, inner, pos, n) in spans {
-            let h = self.handle(i, true).await?.expect("created");
+            // A chunk that cannot be made (a full disk or origin) fails the write: an I/O error of the guest's disk.
+            let h = made(self.handle(i, true).await?, &i.to_string())?;
             write_at(&h, inner, &buf[pos..pos + n])?;
         }
         Ok(())
@@ -280,7 +279,7 @@ impl OpfsChunkedDevice {
                 self.remove(i).await?;
                 continue;
             }
-            let h = self.handle(i, false).await?.expect("present");
+            let h = made(self.handle(i, false).await?, &i.to_string())?;
             let size = h.get_size().map_err(js_err)? as u64;
             if inner >= size {
                 continue; // already past the end of the file

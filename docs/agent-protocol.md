@@ -31,8 +31,23 @@ strings are `u32 LE length` + bytes (strings UTF-8). Body at most 1 MiB; data ch
 The agent skips a frame above that, or one that does not decode (an unknown tag, a short body), reading
 its body by the length and answering Error (`skipped...`): the session and its processes go on, and
 what the frame asked for is not answered. A zero length ends the session (the stream is broken). A
-Hello after the first (but the one answering a Resume) is a new session of the agent: the processes of
-the last are gone (the SDK fails what waits for them with `AGENT_RESTARTED`).
+Hello after the first (but the one answering a Resume, which ends with `resumed`) is a new session of the
+agent: the processes of the last are gone. The SDK fails what waits for them with `AGENT_RESTARTED` and
+goes on with the new session (agents with `rejoin`; `pod.on("agent-restart")`), or ends the connection
+(older agents).
+
+**Sessions after the first** (`rejoin`, `resync`). Each Hello names its session (`session=<16 hex
+digits>`, random), and the host answers it with **Rejoin** `{ version, session }` instead of Hello. The
+boot's first session reads its input from the start. A later one (the last session ended, or the agent
+process died and pod-init started another) may begin in the middle of what the host sent the last: it
+drops its input up to the Rejoin that names it (13 bytes: length 11, tag 0x21, the version, the session)
+and logs how many bytes it dropped. What the host sent before that Rejoin is not done; the host fails
+it with the old session. An agent process that starts after one that died (`agent.pid` in
+`/run/webpod/agent` names a process that is gone) writes MAX_FRAME + 8 zero bytes before its Hello:
+they complete a frame the last one may have cut short, and the zero-length frames after it tell the
+host to look for the Hello. A host takes a zero-length frame from an agent with `resync` for that only
+when zeros run from it to the agent's Hello (MAX_FRAME + 16 at most), and a frame that does not decode
+for a frame cut short only when such a run follows it; anything else is a broken stream.
 
 | Tag | Host -> guest | Fields |
 |---|---|---|
@@ -64,6 +79,7 @@ the last are gone (the SDK fails what waits for them with `AGENT_RESTARTED`).
 | 0x1a | HostConnect | req u32, port u16 (`host-listen`, below) |
 | 0x1b–0x1f | reserved for host mode | |
 | 0x20 | Kill | req u32, pid i32, signal u8, uid u32 (`kill`, below) |
+| 0x21 | Rejoin | version u16, session u64 — the host's Hello to a Hello with `session=` (`rejoin`, above) |
 
 | Tag | Guest -> host | Fields |
 |---|---|---|
@@ -105,7 +121,10 @@ the last are gone (the SDK fails what waits for them with `AGENT_RESTARTED`).
   `host-listen` — HostListen and HostUnlisten are understood (below). `pid-max=N` — the guest
   kernel's pid_max (/proc/sys/kernel/pid_max): the host numbers the processes the guest does not
   (host mode's children) above it and above 32768, the most this guest's kernel can have, so that a
-  host pid is never a guest one. `kill` — Kill is understood (below).
+  host pid is never a guest one. `kill` — Kill is understood (below). `rejoin` — Hello names its
+  session (`session=<hex>`), answered with Rejoin; a session after the boot's first drops its input up
+  to it ("Framing"). `resync` — an agent process after one that died writes the zero preamble before
+  its Hello. `resume-hello` — the Hello answering a Resume ends with `resumed`.
 - Process ids are chosen by the host and unique within a connection.
 - Without `pty`, a spawned process is a process group of its own (its pid is the group's id): a Kill
   of -pid reaches what it starts too, and its `kill 0` does not reach the agent.
