@@ -201,6 +201,8 @@ class Writer {
     return this.bytes(encoder.encode(v));
   }
   frame(): Uint8Array {
+    // The agent ends the session at a frame above MAX_FRAME, and the guest processes it started with it: never sent.
+    if (this.#len - 4 > MAX_FRAME) throw new ProtocolError(`a message of ${this.#len - 4} bytes is larger than a frame (${MAX_FRAME})`);
     this.#view.setUint32(0, this.#len - 4, true);
     return this.#buf.slice(0, this.#len);
   }
