@@ -91,6 +91,8 @@ function serve(port: MessagePort, appOrigin: string): void {
       pods.set(k, p);
       const hx = p.hostExec as HostExecController;
       hx.on("fallback", (event) => rpc.emit("fallback", { key: k, event }));
+      // Its status changes once this tab takes over the workspace another tab held.
+      hx._onStatus(() => rpc.emit("hostExecState", { key: k, state: hostExecState(p) }));
       const net = (options.engine as { net?: { caCertificate?(): Promise<string> } } | undefined)?.net;
       if (net) nets.set(k, net);
       const b = p.backend as Partial<EngineBackend>;

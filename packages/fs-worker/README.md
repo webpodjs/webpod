@@ -87,6 +87,7 @@ Serve `dist/` and pass `dist/worker.js` to `fsWorker(url, spec)`.
 ...{ class: "9p", id: <share>, msize, mountPoint }],
   ephemeral: { data: ""|"locked"|"memory", workspace: ""|"locked"|"no-opfs"|"shared" }, dataFresh }
 { type: "ready", serial } | { type: "ready", id } | { type: "stopped" } | { type: "log", level, text } | { type: "error", message }
+{ type: "workspace-held" } // a "shared" workspace taken over: this tab holds it, serves host sessions
 ```
 
 Block rings carry `webpod_abi::blk` messages (`docs/abi.md`), the 9p rings raw 9P2000.L messages.

@@ -81,6 +81,11 @@ class RemoteHostExec implements HostExecSide {
     return () => this.#listeners.delete(listener);
   }
 
+  /** @internal The execution origin's controller changed its status (this tab took the workspace over). */
+  _state(s: RemoteHostExecState): void {
+    this.#state = s;
+  }
+
   /** @internal A fallback event of the execution origin's controller. */
   _fallback(e: HostExecFallback): void {
     for (const l of this.#listeners) {
@@ -122,6 +127,7 @@ interface PodLink {
   callbacks: Partial<Record<CallbackPath, (...a: never[]) => unknown>>;
   exited: (exit: EngineExit) => void;
   fallback?: (e: HostExecFallback) => void;
+  hostExecState?: (s: RemoteHostExecState) => void;
 }
 
 const frames = new Map<string, Promise<Frame>>();
@@ -247,6 +253,7 @@ async function openFrame(url: string): Promise<Frame> {
         } else if (event.ev === "console") (link.callbacks["engine.onConsole"] as ((b: Uint8Array) => void) | undefined)?.(event.bytes as Uint8Array);
         else if (event.ev === "exited") link.exited(event.exit as EngineExit);
         else if (event.ev === "fallback") link.fallback?.(event.event as HostExecFallback);
+        else if (event.ev === "hostExecState") link.hostExecState?.(event.state as RemoteHostExecState);
         else if (event.ev === "hostExecLog") (link.callbacks["hostExec.onLog"] as ((level: string, text: string) => void) | undefined)?.(String(event.level), String(event.text));
       },
     ),
@@ -314,6 +321,7 @@ export async function bootRemote(options: BootOptions & { executionOrigin: strin
   }
   const backend = remoteBackend(frame, key, reply, exitedP);
   frame.pods.get(key)!.fallback = (e) => (backend.hostExec as RemoteHostExec)._fallback(e);
+  frame.pods.get(key)!.hostExecState = (s) => (backend.hostExec as RemoteHostExec)._state(s);
   return backend;
 }
 
