@@ -38,7 +38,9 @@ export function netClient(port, { warn = () => {}, listen = null, unlisten = () 
     if (m.type === "accept") {
       const onconnection = servers.get(m.port)?.[0];
       if (!onconnection) return post({ type: "close", id: m.id });
-      onconnection({ address: "127.0.0.1", port: 0, family: "IPv4" }, (ev) => {
+      // The peer's port: one of the ephemeral range's, its own for each connection (the page's have none; the guest's
+      // come through the agent's socket, which is not the client's).
+      onconnection({ address: "127.0.0.1", port: 32768 + (Math.abs(m.id) % 28232), family: "IPv4" }, (ev) => {
         const c = conn(m.id, "127.0.0.1", m.port, ev);
         c.connected = true;
         return c.stream;

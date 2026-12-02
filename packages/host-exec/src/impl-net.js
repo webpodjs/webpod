@@ -136,7 +136,9 @@ Object.assign(impls, {
       reset(cb) { this.close(cb); return 0; }
       getsockname(out) {
         if (this.bound) { Object.assign(out, { address: this.bound.address, family: this.bound.family, port: this.bound.port }); return 0; }
-        out.address = this.peer?.family === "IPv6" ? "::1" : "10.0.2.15"; out.family = this.peer?.family ?? "IPv4"; out.port = (this._lport ??= 40000 + (asyncIds % 20000)); return 0;
+        // A client's end: loopback for the pod's localhost, else the guest's address (its NIC's, as os.networkInterfaces()).
+        const v6 = this.peer?.family === "IPv6", lo = /^127\./.test(this.peer?.address ?? "");
+        out.address = v6 ? "::1" : lo ? "127.0.0.1" : ctx.host.os?.ifaces?.[0]?.address ?? "10.0.2.15"; out.family = this.peer?.family ?? "IPv4"; out.port = (this._lport ??= 40000 + (asyncIds % 20000)); return 0;
       }
       getpeername(out) { if (!this.peer) return UV_EINVAL; Object.assign(out, this.peer); return 0; }
       setNoDelay() { return 0; }
@@ -155,8 +157,12 @@ Object.assign(impls, {
         const tls = typeof server?.setSecureContext === "function" && server instanceof ctx.requireBuiltin("tls").Server ? { certs: server._sharedCreds?.context?.certs ?? null } : null;
         const r = net().listen?.(this.bound.address, this.bound.port, (peer, attach) => {
           const c = new TCP(0);
-          c.peer = peer;
-          c.bound = { ...this.bound };
+          // As the kernel has a connection from the pod's localhost (the page's, the guest's, a host process's): its local
+          // end the address it came to (an unspecified one's loopback, IPv4-mapped on a dual-stack ::), its peer that
+          // family's loopback on a port of its own.
+          const { address, family } = this.bound, v6 = family === "IPv6";
+          c.peer = { address: v6 ? (address === "::1" ? "::1" : "::ffff:" + peer.address) : peer.address, port: peer.port, family };
+          c.bound = { address: address === "0.0.0.0" ? "127.0.0.1" : address === "::" ? "::ffff:127.0.0.1" : address, port: this.bound.port, family };
           c.stream = attach({
             ondata: (bytes) => ctx.loop.callback(() => c.target().deliver(bytes)),
             onend: () => ctx.loop.callback(() => c.target().deliver(UV_EOF)),

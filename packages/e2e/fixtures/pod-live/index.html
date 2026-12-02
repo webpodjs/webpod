@@ -34,7 +34,8 @@
       const hostExec = q.get("host") === "1" ? { node: true, workerUrl: "/host-exec/dist/worker.js", onLog: (l, t) => l !== "debug" && log(`[hostExec ${l}] ${t}`) } : undefined;
       const relay = q.get("relay");
       const netOptions = { onLog: (l, t) => log(`[net ${l}] ${t}`) };
-      const net = !relay ? undefined : exec ? { url: "/net-worker/worker.js", options: netOptions } : netWorker("/net-worker/worker.js", netOptions);
+      // &net=1: a net Worker without a relay (previews, pod.fetch and pod.net.connect reach the guest's and host processes' ports).
+      const net = !relay && q.get("net") !== "1" ? undefined : exec ? { url: "/net-worker/worker.js", options: netOptions } : netWorker("/net-worker/worker.js", netOptions);
       const network = relay ? { relay: { url: relay, token: new URLSearchParams(location.hash.slice(1)).get("token") }, dns: { upstream: q.get("dns") } } : undefined;
       const pod = await Pod.boot({
         // Unset with hostExec would be the SDK's own execution origin.

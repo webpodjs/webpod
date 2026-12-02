@@ -23,9 +23,14 @@ struct Agent {
 
 impl Agent {
     fn start() -> Self {
+        Self::start_with_gateway("127.0.0.1")
+    }
+
+    /// WEBPOD_GATEWAY: an address, or @<file> with one (none until the file is there).
+    fn start_with_gateway(gateway: &str) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_webpod-agent"))
             .arg("--stdio")
-            .env("WEBPOD_GATEWAY", "127.0.0.1")
+            .env("WEBPOD_GATEWAY", gateway)
             .env(
                 "WEBPOD_HOSTEXEC_SOCK",
                 std::env::temp_dir().join(format!(
@@ -200,6 +205,38 @@ fn refused_on(port: u16) {
             _ => thread::sleep(Duration::from_millis(20)),
         }
     }
+}
+
+#[test]
+fn a_guest_connection_before_the_lease_waits_for_the_gateway() {
+    // No gateway yet (the guest's DHCP lease comes after the host listens: boot does not wait for it), then one.
+    let lease = std::env::temp_dir().join(format!("webpod-hl-lease-{}", std::process::id()));
+    std::fs::remove_file(&lease).ok();
+    let mut a = Agent::start_with_gateway(&format!("@{}", lease.display()));
+    let (gw, port) = gateway();
+    assert_eq!(a.listen(1, GUEST, port, 0), (0, port));
+    let mut c = connect_guest(port);
+    c.write_all(b"early").unwrap();
+    thread::sleep(Duration::from_millis(300));
+    std::fs::write(&lease, "127.0.0.1").unwrap();
+    // (Reset at once without the wait: nothing would come.)
+    gw.set_nonblocking(true).unwrap();
+    let start = Instant::now();
+    let mut up = loop {
+        match gw.accept() {
+            Ok((s, _)) => break s,
+            Err(e) if e.kind() == ErrorKind::WouldBlock && start.elapsed() < TIMEOUT => {
+                thread::sleep(Duration::from_millis(20))
+            }
+            Err(e) => panic!("the guest's connection did not reach the gateway: {e}"),
+        }
+    };
+    up.set_nonblocking(false).unwrap();
+    up.set_read_timeout(Some(TIMEOUT)).unwrap();
+    assert_eq!(read_n(&mut up, 5), b"early");
+    up.write_all(b"in time").unwrap();
+    assert_eq!(read_n(&mut c, 7), b"in time");
+    std::fs::remove_file(&lease).ok();
 }
 
 #[test]
