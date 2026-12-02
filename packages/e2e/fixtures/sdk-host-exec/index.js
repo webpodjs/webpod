@@ -9,8 +9,8 @@ import { cases } from "/host-exec/test/cases.js";
 const CAP = 2 << 20, REQ = 0, REP = 256 + CAP, GEN = 2 * (256 + CAP);
 const workerUrl = "/host-exec/dist/worker.js";
 
-/** host-exec's 9P server, seeded with every case's files (its root is the mount's, /workspace). */
-async function memoryServer(list) {
+/** One of host-exec's in-memory 9P servers (test/p9-mem.js), seeded with files and dirs: { open(client), close }. */
+async function p9mem(files, dirs) {
   const fsw = new Worker("/host-exec/test/p9-mem.js", { type: "module" });
   const reply = (type) =>
     new Promise((resolve, reject) => {
@@ -21,37 +21,50 @@ async function memoryServer(list) {
       };
       fsw.addEventListener("message", h);
     });
+  const seeded = reply("seeded");
+  fsw.postMessage({ type: "seed", files, dirs });
+  await seeded;
+  let chain = Promise.resolve();
+  const open = (client) => {
+    const p = chain.then(async () => {
+      const memory = new SharedArrayBuffer(GEN + 64);
+      initRing(memory, REQ, CAP);
+      initRing(memory, REP, CAP);
+      const done = reply("attached");
+      // The change events (fs.watch), as the FS Worker's host sessions have them.
+      const events = new MessageChannel();
+      fsw.postMessage({ type: "attach", memory, req: REQ, rep: REP, gen: GEN, events: events.port1, eventSeq: GEN + 4 }, [events.port1]);
+      await done;
+      // p9-mem has no detach: the session stays until the page goes.
+      return { client, memory, req: REQ, rep: REP, gen: GEN, eventSeq: GEN + 4, events: events.port2, close() {} };
+    });
+    chain = p.then(() => {}, () => {});
+    return p;
+  };
+  return { open, close: () => fsw.terminate() };
+}
+
+/**
+ * The FS Worker's host sessions: /workspace, a server seeded with every case's files (its root is the mount's), and a
+ * /tmp share of its own (node-fast's webpod-tmp: the cases copy between the two, fs-cp-mounts).
+ */
+async function memoryServer(list) {
   const files = {}, dirs = [];
   for (const c of list) {
     dirs.push("/" + c.name);
     for (const [p, text] of Object.entries(c.files ?? {})) files["/" + c.name + "/" + p] = text;
   }
-  const seeded = reply("seeded");
-  fsw.postMessage({ type: "seed", files, dirs });
-  await seeded;
-  let chain = Promise.resolve();
+  const [workspace, tmp] = await Promise.all([p9mem(files, dirs), p9mem({}, [])]);
   const opened = [];
   const sessions = {
     workspace: "/workspace",
     open(client, identity) {
       opened.push({ client, identity });
-      const p = chain.then(async () => {
-        const memory = new SharedArrayBuffer(GEN + 64);
-        initRing(memory, REQ, CAP);
-        initRing(memory, REP, CAP);
-        const done = reply("attached");
-        // The change events (fs.watch), as the FS Worker's host sessions have them.
-        const events = new MessageChannel();
-        fsw.postMessage({ type: "attach", memory, req: REQ, rep: REP, gen: GEN, events: events.port1, eventSeq: GEN + 4 }, [events.port1]);
-        await done;
-        // p9-mem has no detach: the session stays until the page goes.
-        return { client, memory, req: REQ, rep: REP, gen: GEN, eventSeq: GEN + 4, events: events.port2, close() {} };
-      });
-      chain = p.then(() => {}, () => {});
-      return p;
+      return workspace.open(client);
     },
+    shares: [{ prefix: "/tmp", open: (client) => tmp.open(client) }],
   };
-  return { sessions, opened, close: () => fsw.terminate() };
+  return { sessions, opened, close: () => (workspace.close(), tmp.close()) };
 }
 
 async function boot(server, hostExec) {
