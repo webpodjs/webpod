@@ -123,9 +123,9 @@ versions node 22 has; their release sources as they are, pinned and cached the s
 uses `zlib.brotli*` / `zlib.zstd*` (about 0.8 and 0.5 MB, `asset`s, below); without them those fall back. `WEBPOD_CLANG`, `ZLIB_SRC`, `BROTLI_SRC`,
 `ZSTD_SRC` override the compiler and the sources.
 
-`node:sqlite` runs on SQLite's official wasm build as it is published: `sqlite3.wasm` of the devDependency
-@sqlite.org/sqlite-wasm (SQLite 3.54.1, node 22.23.5's), its sha256 pinned in `scripts/build.mjs` (`src/impl-sqlite.js`
-implements that build's imports), copied to `dist/sqlite3.wasm`; no compiler is involved.
+`node:sqlite` and better-sqlite3's binding run on SQLite's official wasm build as it is published: `sqlite3.wasm` of the
+devDependency @sqlite.org/sqlite-wasm (SQLite 3.54.1, node 22.23.5's), its sha256 pinned in `scripts/build.mjs`
+(`src/sqlite-wasm.js` implements that build's imports), copied to `dist/sqlite3.wasm`; no compiler is involved.
 
 To move to another node: change `images/node/source`, then `node-version.json` (version, image, tarball URL
 and sha256 from nodejs.org's `SHASUMS256.txt`), then on exactly that node run `npm run gen-ref -w @webpodjs/host-exec`
