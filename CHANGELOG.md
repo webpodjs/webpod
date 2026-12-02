@@ -124,6 +124,12 @@ every commit.
   recursive watch, a create of the file's name, as its native inotify backend: Angular 22's
   `ng serve` rebuilds after such an edit.
 
+- **Host processes: napi-rs addons' threads list big directories at once** (cobalt; cinder): the WASI of a napi-rs wasm build's Web Worker threads (@tybys/wasm-util's) listed a directory
+  again for each few entries and stat'ed all the rest each time, every call through the process's
+  thread: rspack's build of a context module of 1000 files took 45 s in Chromium (3000: minutes, and
+  no end in Safari). It lists it once and stats each entry once now: 8 s for 1000 files, 21 s for
+  3000 (Safari 31 s, Firefox 41 s).
+
 ## v0.2.1 (2026-12-02)
 
 A fix release for host processes and the `node` images. In the guest, `next build` and `next dev`
