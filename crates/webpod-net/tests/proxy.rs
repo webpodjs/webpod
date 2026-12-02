@@ -6,8 +6,8 @@ use common::{Ev, Harness, head, parse_response, read_response};
 use smoltcp::socket::{dns, tcp};
 use smoltcp::wire::{DnsQueryType, IpAddress};
 use webpod_net::{
-    EgressError, EgressErrorKind, HostMatch, Protocol, RESPONSE_HIGH_WATER, RequestBody, Route,
-    Router, Rule, Target,
+    EgressError, EgressErrorKind, HostMatch, HttpResponseHead, Protocol, RESPONSE_HIGH_WATER,
+    RequestBody, Route, Router, Rule, Target,
 };
 
 #[test]
@@ -123,8 +123,14 @@ fn keep_alive_and_pipelining() {
     assert_eq!(h.egress.starts().len(), 1);
     let (id1, r1) = h.egress.starts()[0].clone();
     assert_eq!(r1.url, "http://api.example.com:8080/1");
-    h.stack
-        .http_response_head(id1, head(200, &[("Content-Length", "3")]));
+    // As a CORS proxy hands it over (not decoded): its Content-Length frames the body.
+    h.stack.http_response_head(
+        id1,
+        HttpResponseHead {
+            body_decoded: false,
+            ..head(200, &[("Content-Length", "3")])
+        },
+    );
     h.stack.http_response_data(id1, b"one");
     h.stack.http_response_end(id1);
     h.run_until(|h| h.egress.starts().len() == 2);
@@ -241,6 +247,43 @@ fn decoded_body_is_rechunked_and_mid_body_error_resets() {
     h.stack
         .http_response_error(id, EgressError::new(EgressErrorKind::Network, "reset"));
     h.run_until(|h| h.tcp(s).state() == tcp::State::Closed);
+}
+
+///: a browser's fetch decodes the body and hands over Content-Length but not
+/// Content-Encoding (no CORS-safelisted header) unless the server exposes it: the length is the
+/// gzip body's, shorter than the decoded one, which the guest gets whole, chunked.
+#[test]
+fn decoded_body_with_a_hidden_coding_is_not_cut() {
+    let mut h = Harness::new(Router::default());
+    let ip = h.stack.dns.resolve("pypi.example.com");
+    let s = h.connect(ip, 80);
+    h.send(
+        s,
+        b"GET /pypi/six/json HTTP/1.1\r\nHost: pypi.example.com\r\n\r\n",
+    );
+    h.run_until(|h| !h.egress.starts().is_empty());
+    let (id, _) = h.egress.starts()[0].clone();
+    h.stack.http_response_head(
+        id,
+        head(
+            200,
+            &[
+                ("Content-Type", "application/json"),
+                ("Content-Length", "12"),
+            ],
+        ),
+    );
+    let body =
+        b"{\"info\":{\"name\":\"six\",\"summary\":\"Python 2 and 3 compatibility utilities\"}}";
+    h.stack.http_response_data(id, &body[..40]);
+    h.run(3);
+    h.stack.http_response_data(id, &body[40..]);
+    h.stack.http_response_end(id);
+    let r = read_response(&mut h, s);
+    assert_eq!(r.body, body);
+    assert_eq!(r.header("content-length"), None);
+    assert_eq!(r.header("transfer-encoding"), Some("chunked"));
+    assert_eq!(r.header("connection"), Some("keep-alive"));
 }
 
 #[test]

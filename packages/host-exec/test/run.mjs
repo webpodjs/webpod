@@ -269,6 +269,8 @@ let origin = null, proxy = null, dnsServer = null, relay = null;
 if (netMode) {
   const big = Buffer.alloc(5e6);
   for (let i = 0; i < big.length; i++) big[i] = (i * 31) & 255;
+  //: a gzip body with its Content-Length (38,889 bytes of text, 9,282 coded), as PyPI's JSON API answers.
+  const text = Array.from({ length: 4000 }, (_, i) => "line " + i).join("\n"), gz = (await import("node:zlib")).gzipSync(text);
   const target = createServer((req, res) => {
     const cors = { "access-control-allow-origin": "*", "access-control-allow-headers": "*", "access-control-allow-methods": "*", "access-control-expose-headers": "*" };
     if (req.method === "OPTIONS") { res.writeHead(204, cors).end(); return; }
@@ -279,6 +281,10 @@ if (netMode) {
       else if (u.pathname === "/echo") res.writeHead(200, { ...cors, "content-type": "text/plain" }).end(Buffer.concat(chunks));
       else if (u.pathname === "/json") res.writeHead(200, { ...cors, "content-type": "application/json" }).end(JSON.stringify({ ok: true, n: 42 }));
       else if (u.pathname === "/big") res.writeHead(200, { ...cors, "content-type": "application/octet-stream", "content-length": big.length }).end(big);
+      // ... its coding not exposed to the page (no Access-Control-Expose-Headers: the browser's fetch hands over
+      // Content-Length, not Content-Encoding), or exposed; and a body without coding whose length is not exposed either.
+      else if (u.pathname === "/gzip-length" || u.pathname === "/gzip-length-exposed") res.writeHead(200, { ...(u.pathname.endsWith("exposed") ? cors : { "access-control-allow-origin": "*" }), "content-type": "application/json", "content-encoding": "gzip", "content-length": gz.length }).end(gz);
+      else if (u.pathname === "/plain-length") res.writeHead(200, { "access-control-allow-origin": "*", "content-type": "text/plain", "content-length": Buffer.byteLength(text) }).end(text);
       // 2 MiB in 16 KiB writes 1 ms apart: the net Worker gets it in as many chunks, as from a registry.
       else if (u.pathname === "/chunks") {
         res.writeHead(200, { ...cors, "content-type": "application/octet-stream", "content-length": 128 * 16384 });
