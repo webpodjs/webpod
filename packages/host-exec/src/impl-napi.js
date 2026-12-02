@@ -385,9 +385,9 @@ function parcelWatcherBinding(ctx) {
 // napi-rs's generated loader for node (<name>.wasi.cjs) runs the addon on node:wasi (ours: impl-wasi.js) and
 // its threads on node:worker_threads, each thread a node Worker running wasi-worker.mjs with node's own WASI.
 // Here a thread is a Web Worker (ctx.host.threadWorker) running the package's browser thread script
-// (wasi-worker-browser.mjs, linked: linkModule), whose WASI proxies file system calls to this thread with the
-// emnapi fs-proxy protocol; they are served by this process's fs module. The loader source is patched in
-// two places (worker_threads, and the onCreateWorker message hook), line numbers kept. Both generations of the
+// (wasi-worker-browser.mjs, linked: linkModule), whose WASI proxies file system calls to this thread; they are served
+// by this process's fs module (threadFsProxy: @napi-rs/wasm-runtime's protocol, for results of any size). The loader
+// source is patched in two places (worker_threads, and the onCreateWorker message hook), line numbers kept. Both generations of the
 // template are known: napi-rs 3.0-3.4's (@tailwindcss/oxide) and the later one with crash reporting (rolldown,
 // oxc-*, unrs-resolver, @rspack/binding); the runtime (@napi-rs/wasm-runtime, emnapi) is the package's own,
 // bundled or in its node_modules.
@@ -411,10 +411,15 @@ function loadNapiRs(ctx, Module, path, readText, readJson, nodeThreads) {
     globalThis[key] = { wasi, Worker: napiRsNodeWorker(ctx), module: (p, read) => wasmModuleOf(ctx, p, read) };
     return finish(src.replace(threadsReq, "__webpod_threads").replace(wasiReq, "__webpod_threads.wasi"));
   }
-  src = src.replace(threadsReq, "__webpod_threads").replace(wasiReq, "__webpod_threads.wasi").replace(hook, (m) => "worker.__webpodFsProxy = __wasmCreateOnMessageForFsProxy(__webpod_threads.fs(__nodeFs));" + "\n".repeat(m.split("\n").length - 1));
+  src = src.replace(threadsReq, "__webpod_threads").replace(wasiReq, "__webpod_threads.wasi").replace(hook, (m) => "worker.__webpodFsProxy = __webpod_threads.fsProxy(__nodeFs);" + "\n".repeat(m.split("\n").length - 1));
   let threadScript;
   try { threadScript = linkModule(ctx, dir + "/wasi-worker-browser.mjs", readText, readJson, true); }
   catch (e) { throw Object.assign(new Error("its thread script: " + (e?.message ?? e)), { webpodSubstitute: true }); }
+  // Its fs, if its WASI has one: const fs = createFsProxy(<memfs>) (rolldown's script is one bundle:
+  // createFsProxy(import_lib); oxc-parser's and @astrojs/compiler-binding's threads have no file system).
+  const fsProxy = /\bfs = createFsProxy\(([\w$]+)\)/g;
+  if ((threadScript.match(fsProxy)?.length ?? 0) > 1) throw unexpected("more than one fs = createFsProxy(...) in its thread script");
+  threadScript = threadScript.replace(fsProxy, (m, memfs) => "fs = (" + threadFsProxy + ")(" + memfs + ")");
   const threads = napiRsThreads(ctx, threadScript);
   threads.wasi = wasi;
   globalThis[key] = threads;
@@ -510,26 +515,115 @@ function napiRsThreads(ctx, threadScript) {
     unref() { if (this.refd) { this.refd = false; ctx.loop.unref(); } }
     terminate() { this.unref(); this.load.done(); this.w.terminate(); ctx.loop.later?.(() => this.emit("exit", 1)); return Promise.resolve(1); }
   }
-  // fs for the threads' proxied calls. The protocol sends results as JSON and has the thread revive them
-  // with memfs's classes, chosen by which export of this fs object is their constructor: so stats and
-  // dirents go out as instances of the two classes exported here (memfs answers isFile() & co. from mode).
-  class Stats {}
-  class Dirent {}
+  // The threads' file system calls (threadFsProxy's), served by this process's fs module. A result goes back in the
+  // thread's buffer, as @napi-rs/wasm-runtime's createOnMessage writes it (status, type, size, then the payload: JSON
+  // for an object, its Stats and Dirent tagged for the thread to revive as memfs's, which answer isFile() & co. from
+  // mode); one larger than the buffer (10 KB: a readdir of a big directory, docusaurus build) is kept, its size
+  // and id in the buffer (status 2), for the thread to fetch with a buffer of that size ("__webpod_more__").
   const S_IFDIR = 0o040000, S_IFLNK = 0o120000, S_IFREG = 0o100000;
-  const fs = (nodeFs) => new Proxy(nodeFs, {
-    get(t, k) {
-      if (k === "Stats") return Stats;
-      if (k === "Dirent") return Dirent;
-      if (k === "statSync" || k === "lstatSync" || k === "fstatSync") return (...a) => { const r = t[k](...a); return r && Object.assign(Object.create(Stats.prototype), { ...r }); };
-      if (k === "readdirSync") {
-        return (p, opts) => {
-          const r = t.readdirSync(p, opts);
-          if (!opts?.withFileTypes) return r;
-          return r.map((d) => Object.assign(Object.create(Dirent.prototype), { name: d.name, path: d.parentPath ?? d.path, mode: d.isDirectory() ? S_IFDIR : d.isSymbolicLink() ? S_IFLNK : S_IFREG }));
-        };
+  const te = new TextEncoder();
+  const fsProxy = (nodeFs) => {
+    const pending = new Map();
+    let nextCall = 0;
+    const call = (type, args) => {
+      const r = Reflect.apply(nodeFs[type], nodeFs, args);
+      if (type === "statSync" || type === "lstatSync" || type === "fstatSync") return r && { ...r, __constructor__: "Stats" };
+      if (type === "readdirSync" && args[1]?.withFileTypes) return r.map((d) => ({ name: d.name, path: d.parentPath ?? d.path, mode: d.isDirectory() ? S_IFDIR : d.isSymbolicLink() ? S_IFLNK : S_IFREG, __constructor__: "Dirent" }));
+      return r;
+    };
+    const json = (v) => JSON.stringify(v, (_, x) => (typeof x === "bigint" ? "BigInt(" + x + ")" : x instanceof Error ? { ...x, message: x.message, stack: x.stack, __error__: x.constructor.name } : x));
+    // [type, payload] (napi_valuetype: 0 undefined, 1 null, 2 boolean, 3 number, 4 string, 6 JSON, 9 bigint)
+    const encode = (v) => {
+      if (v === undefined) return [0, new Uint8Array(0)];
+      if (v === null) return [1, new Uint8Array(0)];
+      if (typeof v === "boolean") return [2, new Uint8Array(Int32Array.of(v ? 1 : 0).buffer)];
+      if (typeof v === "number") return [3, new Uint8Array(Float64Array.of(v).buffer)];
+      if (typeof v === "string") return [4, te.encode(v)];
+      if (typeof v === "bigint") return [9, new Uint8Array(BigInt64Array.of(v).buffer)];
+      if (typeof v === "object") return [6, te.encode(json(v))];
+      throw new Error("unsupported data");
+    };
+    const answer = (sab, status, type, bytes) => {
+      Atomics.store(sab, 1, type);
+      Atomics.store(sab, 2, bytes.length);
+      if (bytes.length > sab.buffer.byteLength - 16) {
+        pending.set(++nextCall, { status, type, bytes });
+        Atomics.store(sab, 3, nextCall);
+        status = 2;
+      } else new Uint8Array(sab.buffer).set(bytes, 16);
+      Atomics.store(sab, 0, status);
+      Atomics.notify(sab, 0);
+    };
+    return (e) => {
+      const { sab, type, payload } = e.data.__fs__;
+      if (type === "__webpod_more__") {
+        const p = pending.get(payload[0]);
+        pending.delete(payload[0]);
+        return answer(sab, p.status, p.type, p.bytes);
       }
-      return t[k];
+      let r;
+      try { r = [0, ...encode(call(type, payload))]; }
+      catch (err) {
+        try { r = [1, ...encode(err)]; } catch { r = [1, ...encode(String(err))]; }
+      }
+      answer(sab, ...r);
+    };
+  };
+  return { Worker, fsProxy };
+}
+
+// The thread script's fs (its WASI's): @napi-rs/wasm-runtime's createFsProxy(memfs), whose results the thread revives
+// with memfs's classes, and a result larger than its buffer fetched with one of that size (napiRsThreads' fsProxy).
+// Source text for the thread: it uses nothing of this scope.
+function threadFsProxy(memfs) {
+  const td = new TextDecoder();
+  const revive = (obj, seen = new WeakSet()) => {
+    if (!obj || typeof obj !== "object" || seen.has(obj)) return;
+    seen.add(obj);
+    if (obj.__constructor__) {
+      Object.setPrototypeOf(obj, memfs[obj.__constructor__].prototype);
+      delete obj.__constructor__;
+    }
+    for (const v of Object.values(obj)) revive(v, seen);
+  };
+  const decode = (bytes, type) => {
+    if (type === 0) return undefined;
+    if (type === 1) return null;
+    if (type === 2) return new Int32Array(bytes.slice().buffer)[0] !== 0;
+    if (type === 3) return new Float64Array(bytes.slice().buffer)[0];
+    if (type === 4) return td.decode(bytes.slice());
+    if (type === 9) return new BigInt64Array(bytes.slice().buffer)[0];
+    const obj = JSON.parse(td.decode(bytes.slice()), (_, v) => {
+      const m = typeof v === "string" && /^BigInt\((-?\d+)\)$/.exec(v);
+      return m ? BigInt(m[1]) : v;
+    });
+    revive(obj);
+    if (!obj?.__error__) return obj;
+    const name = obj.__error__, err = new (globalThis[name] || Error)(obj.message);
+    Object.defineProperty(err, Symbol.toStringTag, { configurable: true, enumerable: false, writable: true, value: name });
+    for (const [k, v] of Object.entries(obj)) if (k !== "message" && k !== "stack" && k !== "__error__") err[k] = v;
+    return err;
+  };
+  const ask = (sab, type, payload) => {
+    Atomics.store(sab, 0, 21);
+    postMessage({ __fs__: { sab, type, payload } });
+    Atomics.wait(sab, 0, 21);
+    return Atomics.load(sab, 0);
+  };
+  return new Proxy({}, {
+    get(_target, type) {
+      return function (...args) {
+        let sab = new Int32Array(new SharedArrayBuffer(16 + 10240));
+        let status = ask(sab, type, args);
+        if (status === 2) {
+          const id = Atomics.load(sab, 3);
+          sab = new Int32Array(new SharedArrayBuffer(16 + Math.ceil(Atomics.load(sab, 2) / 4) * 4));
+          status = ask(sab, "__webpod_more__", [id]);
+        }
+        const value = decode(new Uint8Array(sab.buffer, 16, Atomics.load(sab, 2)), Atomics.load(sab, 1));
+        if (status === 1) throw value;
+        return value;
+      };
     },
   });
-  return { Worker, fs };
 }
