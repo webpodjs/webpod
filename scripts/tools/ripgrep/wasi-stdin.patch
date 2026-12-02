@@ -9,9 +9,9 @@ index 86d0a46..e1b643a 100644
 -    #[cfg(not(any(unix, windows)))]
 +    #[cfg(target_os = "wasi")]
 +    fn imp() -> bool {
-+        // WASI preview 1 has no FIFO file type: a pipe is "unknown" (0, as
-+        // wasmtime has it), a file a regular file (4), a socket a socket (5,
-+        // 6). Its fdstat says which, from the runner.
++        // WASI preview 1 has no FIFO file type: a pipe is "unknown" (0) to
++        // wasmtime, a stream socket (6) to uvwasi and webpod; a file is a
++        // regular file (4), a socket a socket (5, 6), from the runner's fdstat.
 +        #[link(wasm_import_module = "wasi_snapshot_preview1")]
 +        unsafe extern "C" {
 +            fn fd_fdstat_get(fd: u32, stat: *mut u64) -> u16;

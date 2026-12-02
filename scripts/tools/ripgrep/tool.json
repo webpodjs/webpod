@@ -22,7 +22,7 @@
   ],
   "notes": [
     "Built as upstream's release binaries are (cargo's release-lto profile, the pcre2 feature), but PCRE2 has no JIT on wasm: `-P` patterns run in its interpreter.",
-    "With no path given, stdin is searched when it is a pipe, a file or a socket, as on Unix: on WASI that is the file type the runner reports for it (a pipe is \"unknown\"). Upstream's WASI build never searches it (`wasi-stdin.patch`).",
+    "With no path given, stdin is searched when it is a pipe, a file or a socket, as on Unix: on WASI that is the file type the runner reports for it (a pipe is a stream socket to uvwasi and webpod, \"unknown\" to wasmtime). Upstream's WASI build never searches it (`wasi-stdin.patch`).",
     "Following symbolic links (`-L`) checks for loops by device and inode, as on Unix: the same-file crate has no WASI implementation upstream (`same-file-wasi.patch`, from WASI's filestat).",
     "No `--pre` preprocessors and no `-z`/`--search-zip` (both run other programs), no `--one-file-system` (WASI has no device numbers to compare across mounts). Errors give WASI's error numbers (\"os error 44\" for ENOENT)."
   ],
