@@ -6,7 +6,7 @@
 // output was written, would otherwise end with 70). The user's node_modules and lockfile stay untouched, so regular
 // node still loads the native .node.
 import { impls } from "./impls.js";
-import { NAPI, NAPI_THREADS_NODE, PASSWORD_HASH, napiRsWasm } from "./substitutes.js";
+import { NAPI, NAPI_THREADS_AHEAD, NAPI_THREADS_NODE, PASSWORD_HASH, napiRsWasm } from "./substitutes.js";
 import { linkModule } from "./esm-link.js";
 import { betterSqlite3Binding } from "./impl-better-sqlite3.js";
 import { nodeSqlite3Binding } from "./impl-node-sqlite3.js";
@@ -229,7 +229,7 @@ impls.process_methods = (ctx, b, ref) => {
     ctx.host.trace?.("napi", filename + " -> " + path);
     if (sub.loader === "napi-rs" && !/\.wasi\.cjs$/.test(path)) throw fail(filename, sub.pkg + "@" + sub.version + "'s main is not a napi-rs node loader (" + entry + ")");
     try {
-      module.exports = sub.loader === "napi-rs" ? rspackBrowserslist(sub.pkg, loadNapiRs(ctx, Module(), path, readText, readJson, threadsOf(sub.pkg) === "node"), ctx, readText)
+      module.exports = sub.loader === "napi-rs" ? rspackBrowserslist(sub.pkg, loadNapiRs(ctx, Module(), path, readText, readJson, threadsOf(sub.pkg) === "node", null, NAPI_THREADS_AHEAD[sub.pkg] ?? 0), ctx, readText)
         : sub.loader === "lightningcss" ? loadLightningcss(ctx, Module(), path, readText)
         : sub.loader === "swc" ? swcBinding(ctx, loadWasmBindgen(ctx, Module(), path, readText, "wasm_bg.wasm"))
         : sub.loader === "swc-html" ? swcHtmlBinding(loadWasmBindgen(ctx, Module(), path, readText, "wasm_bg.wasm"))
@@ -551,7 +551,7 @@ function parcelWatcherBinding(ctx) {
 // template are known: napi-rs 3.0-3.4's (@tailwindcss/oxide) and the later one with crash reporting (rolldown,
 // oxc-*, unrs-resolver, @rspack/binding); the runtime (@napi-rs/wasm-runtime, emnapi) is the package's own,
 // bundled or in its node_modules.
-function loadNapiRs(ctx, Module, path, readText, readJson, nodeThreads, fix = null) {
+function loadNapiRs(ctx, Module, path, readText, readJson, nodeThreads, fix = null, ahead = 0) {
   const dir = path.slice(0, path.lastIndexOf("/"));
   const unexpected = (what) => Object.assign(new Error("unexpected napi-rs loader " + path + " (" + what + ")"), { webpodSubstitute: true });
   let src = readText(path);
@@ -575,7 +575,7 @@ function loadNapiRs(ctx, Module, path, readText, readJson, nodeThreads, fix = nu
   try { wasi = ctx.requireBuiltin("wasi"); } finally { ctx.process.emitWarning = emitWarning; }
   const key = Symbol.for("webpod.napi-rs.threads");
   if (nodeThreads) {
-    globalThis[key] = { wasi, Worker: napiRsNodeWorker(ctx), module: moduleOf };
+    globalThis[key] = { wasi, Worker: napiRsNodeWorker(ctx), module: moduleOf, preload: (manager) => preloadThreads(manager, ahead) };
     return finish(src.replace(threadsReq, "__webpod_threads").replace(wasiReq, "__webpod_threads.wasi"));
   }
   src = src.replace(threadsReq, "__webpod_threads").replace(wasiReq, "__webpod_threads.wasi").replace(hook, (m) => "worker.__webpodFsProxy = __webpod_threads.fsProxy(__nodeFs);" + "\n".repeat(m.split("\n").length - 1));
@@ -591,11 +591,14 @@ function loadNapiRs(ctx, Module, path, readText, readJson, nodeThreads, fix = nu
   threads.wasi = wasi;
   globalThis[key] = threads;
   threads.module = moduleOf;
+  threads.preload = (manager) => preloadThreads(manager, ahead);
   return finish(src);
 
   function finish(src) {
     // The addon's Module from the shared cache (emnapi takes a Module as well as bytes).
     src = src.replaceAll("__nodeFs.readFileSync(__wasmFilePath)", "__webpod_threads.module(__wasmFilePath, () => __nodeFs.readFileSync(__wasmFilePath))");
+    // Threads loaded ahead (NAPI_THREADS_AHEAD), in the pool of its thread manager (emnapi's), once the addon is loaded.
+    if (ahead) src += "\n;try { __webpod_threads.preload(typeof __getWasiThreadManager === \"function\" ? __getWasiThreadManager() : __napiModule.PThread); } catch {}\n";
     src = "const __webpod_threads = globalThis[Symbol.for(\"webpod.napi-rs.threads\")];" + src;
     const exports = compilePatched(ctx, Module, path, src);
     // The loader stamps its target on the exports; the package's own loader stamps the native one it asked for.
@@ -739,27 +742,31 @@ function fastReaddir(text) {
   return text.slice(0, at) + READDIR + text.slice(end);
 }
 
-// A new thread keeps the process alive while it starts: from emnapi's "load" message until the thread's first message
-// after its "loaded" (the thread it then runs has begun), at most 1 s after "loaded" (a pool thread may wait for work
-// and say nothing), or its error or exit. The loaders' workers are unref'd (as in node), and a Web Worker starts once
-// this thread has returned to its event loop, then loads the module (megabytes: rolldown's): seconds when the pod is
-// busy, while the addon waits for its new thread asynchronously and nothing else may be pending. The loop went idle
-// then and emitted beforeExit, on which emnapi destroys its contexts, every addon's env with them; all napi calls then
-// failed (astro build beside another busy process: the compiler's [UnknownCompilerError] unreachable, its napi-rs
-// asserting on a null env).
+// n more threads in the pool of an addon's thread manager (emnapi's ThreadManager), loading now (NAPI_THREADS_AHEAD): a
+// thread's start takes one of them (the last made first), loaded or still loading.
+function preloadThreads(manager, n) {
+  if (typeof manager?.allocateUnusedWorker !== "function" || typeof manager.loadWasmModuleToWorker !== "function") return;
+  for (let i = 0; i < n; i++) manager.loadWasmModuleToWorker(manager.allocateUnusedWorker()).catch(() => {});
+}
+
+// A thread given work before it has loaded keeps the process alive until it has: from emnapi's "start" message to a
+// thread that has not said "loaded" until its first message (its "loaded"), its error or exit. The loaders' workers are
+// unref'd (as in node), and a Web Worker starts once this thread has returned to its event loop, then loads the module
+// (megabytes: rolldown's): seconds when the pod is busy, while the addon waits for its new thread asynchronously and
+// nothing else may be pending. The loop went idle then and emitted beforeExit, on which emnapi destroys its contexts,
+// every addon's env with them; all napi calls then failed (astro build beside another busy process: the compiler's
+// [UnknownCompilerError] unreachable, its napi-rs asserting on a null env). A thread that says "loaded" runs the start
+// it was given next (emnapi's handler goes on to the messages that came during its load), as a loaded pool thread runs
+// one: from there on as in node, whose thread spawn returns with the thread running. A thread loaded ahead of any start
+// keeps nothing alive: a program that needs none of its threads does not wait for their load. (The hold lasted until
+// a thread's first message after its "loaded", 1 s at most: a thread parked in wasm kept each oxlint run 1 s longer,
+//.)
 function threadLoad(ctx) {
-  let held = false, timer = null;
-  const done = () => {
-    if (timer !== null) { ctx.host.clearTimeout(timer); timer = null; }
-    if (held) { held = false; ctx.loop.unref(); }
-  };
+  let loaded = false, held = false;
+  const done = () => { if (held) { held = false; ctx.loop.unref(); } };
   return {
-    sent(m) { if (m?.__emnapi__?.type === "load" && !held) { held = true; ctx.loop.ref(); } },
-    got(data) {
-      if (!held) return;
-      if (data?.__emnapi__?.type !== "loaded") done();
-      else if (timer === null) timer = ctx.host.setTimeout(() => { timer = null; done(); }, 1000);
-    },
+    sent(m) { if (m?.__emnapi__?.type === "start" && !loaded && !held) { held = true; ctx.loop.ref(); } },
+    got(data) { if (data?.__emnapi__?.type === "loaded") loaded = true; done(); },
     done,
   };
 }
@@ -769,11 +776,16 @@ function threadLoad(ctx) {
 function napiRsNodeWorker(ctx) {
   const { Worker } = ctx.requireBuiltin("worker_threads");
   const { pathToFileURL } = ctx.requireBuiltin("url");
+  const { Module } = ctx.requireBuiltin("internal/modules/cjs/loader");
   return class extends Worker {
     #load = threadLoad(ctx);
     constructor(file, options) {
       const url = JSON.stringify(pathToFileURL(String(file)).href);
-      super("const w = process.emitWarning; process.emitWarning = () => {}; import(" + url + ").finally(() => { process.emitWarning = w; });", { ...options, eval: true });
+      // The require() resolutions this process made to files of the thread script's package (its runtime's, which the
+      // loader loaded), the thread's for the same requests from the same modules: each is a few 9P round trips.
+      const dir = String(file).slice(0, String(file).lastIndexOf("/") + 1);
+      const known = Object.fromEntries(Object.entries(Module._pathCache).filter(([, f]) => typeof f === "string" && f.startsWith(dir)));
+      super("Object.assign(require(\"module\")._pathCache, " + JSON.stringify(known) + "); const w = process.emitWarning; process.emitWarning = () => {}; import(" + url + ").finally(() => { process.emitWarning = w; });", { ...options, eval: true });
       this.on("message", (d) => this.#load.got(d));
       this.on("error", () => this.#load.done());
       this.on("exit", () => this.#load.done());

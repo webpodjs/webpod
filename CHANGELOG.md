@@ -122,8 +122,15 @@ every commit.
   as `@webpodjs/oxlint-binding-wasm32-wasi` and `@webpodjs/oxfmt-binding-wasm32-wasi` of the same versions
   (`.github/workflows/oxc-wasip1.yml` builds the tags npm has not got yet; publishing is by hand), which host mode
   loads in place of `@oxlint/binding-*` and `@oxfmt/binding-*`, their threads as `worker_threads` threads. oxlint's
-  diagnostics and `--fix`, and oxfmt's formatted files, are native's on the three browsers; a run takes about 2 s,
-  mostly the 11 MB wasm's compile and the threads' start. No JS plugins (oxc has them on 64-bit platforms only).
+  diagnostics and `--fix`, and oxfmt's formatted files, are native's on the three browsers; a run takes 0.8 to 1.5 s. No JS plugins (oxc has them on 64-bit platforms only).
+
+- **Host processes: napi-rs addons' threads start sooner**: a process no longer waits 1 s once the
+  last thread of a napi-rs wasm addon has loaded, oxlint's
+  and oxfmt's threads load with the addon, together, instead of one after the other (`NAPI_THREADS_AHEAD`), a thread
+  takes its process's resolutions of its runtime's modules, and `require()`'s function of an ES module of 64 KB and
+  more is cached as the ES module rewrite is (@emnapi/core's 340 KB: 60 ms in each process and thread). oxlint on 6
+  files took 1.9, 2.3 and 2.2 s in Chromium, Firefox and WebKit, 0.8, 1.0 and 0.9 s now; `oxfmt --check` 1.7, 2.1 and
+  2.1 s, 1.2, 1.4 and 1.1 s (`docs/host-exec.md`, "Performance").
 
 - **Host processes: sqlite3**: node-sqlite3 5.x and 6.x, a node-gyp addon, loads
   on the host as its binding on SQLite's official wasm build, the instance node:sqlite and better-sqlite3

@@ -46,7 +46,10 @@ test("what only the ES module rewrite makes changes its fingerprint only", () =>
     ["impl-esm.js", "const nameOf", "const  nameOf"],
     ["impl-esm.js", "const moduleUrl", "const  moduleUrl"],
     ["impl-esm.js", "const hasDefaultExport", "const  hasDefaultExport"],
-    ["impl-esm.js", "const MIN = 64 * 1024", "const MIN = 32 * 1024"],
+    ["impl-esm.js", "const MIN = 64 * 1024, PROBE", "const MIN = 32 * 1024, PROBE"],
+    ["impl-esm.js", "const syncModule", "const  syncModule"],
+    ["impl-esm.js", "const hasTopLevelAwait", "const  hasTopLevelAwait"],
+    ["impl-esm.js", "const MIN = 64 * 1024, PREFIX", "const MIN = 32 * 1024, PREFIX"],
     ["worker.js", "host.moduleUrl = (u)", "host.moduleUrl = (url)"],
   ]) {
     const f = fp(file, from, to);
