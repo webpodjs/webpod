@@ -1016,7 +1016,7 @@ export class MountVfs {
     }
     if (op === "mkdir") return two(a[0], (v, p) => (v.begin ? v.begin("mkdir", p, a[1]) : () => v.mkdir(p, a[1])), (p) => this.mkdir(p, a[1]));
     if (op === "mkdirp") return two(a[0], (v, p) => (v.begin ? v.begin("mkdirp", p, a[1], a[2]) : () => a[2](p)), (p) => a[2](p));
-    if (op === "readdir") return two(a[0], (v, p) => (v.begin ? v.begin("readdir", p) : () => v.readdir(p)), (p) => this.readdir(p));
+    if (op === "readdir") return two(a[0], (v, p) => { const fin = v.begin ? v.begin("readdir", p) : () => v.readdir(p); return () => this.withMounts(p, fin()); }, (p) => this.readdir(p));
     if (op === "rename") {
       const va = this.find(a[0]).vfs;
       if (va !== this.find(a[1]).vfs || !va.begin) return () => this.rename(a[0], a[1]);
@@ -1055,7 +1055,19 @@ export class MountVfs {
   futimes(fd, a, m) { const f = this.fd(fd); return f.v.futimes(f.inner, a, m); }
   ftruncate(fd, l) { const f = this.fd(fd); return f.v.ftruncate(f.inner, l); }
   fsync(fd) { const f = this.fd(fd); return f.v.fsync(f.inner); }
-  readdir(p) { return this.on(p, (v, p) => v.readdir(p)); }
+  readdir(p) { return this.on(p, (v, p) => this.withMounts(p, v.readdir(p))); }
+  // A listing of p with the mount points directly below it ("/" was the read-only tree's usr alone, and a program
+  // that walks the root, php-wasm's, found no workspace, tmp or dev).
+  withMounts(p, list) {
+    let names = null;
+    for (const m of this.mounts) {
+      const i = m.prefix.lastIndexOf("/"), name = m.prefix.slice(i + 1);
+      if (m.prefix === "/" || (m.prefix.slice(0, i) || "/") !== p) continue;
+      names ??= new Set(list.map((e) => e[0]));
+      if (!names.has(name)) { names.add(name); list = [...list, [name, "dir"]]; }
+    }
+    return list;
+  }
   mkdir(p, m) { return this.on(p, (v, p) => v.mkdir(p, m)); }
   mknod(p, m, d) { return this.on(p, (v, p) => v.mknod(p, m, d)); }
   rmdir(p) { return this.on(p, (v, p) => v.rmdir(p)); }

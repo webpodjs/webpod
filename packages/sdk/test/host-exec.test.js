@@ -105,6 +105,61 @@ test("preflight or a backend without host sessions: unavailable, commands run in
   await b.pod.dispose();
 });
 
+test("another tab holds the workspace (shareTabs): unavailable, node runs in the guest, then on the host once this tab holds it", async () => {
+  const be = backend();
+  let held = false;
+  const waiting = new Set();
+  be.hostSessions.held = () => held;
+  be.hostSessions.onHeld = (l) => {
+    waiting.add(l);
+    return () => waiting.delete(l);
+  };
+  await be.fs.mkdir("/workspace", { recursive: true });
+  const workers = hostWorkers();
+  const logs = [];
+  const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "mock", createWorker: workers.create, preflight: ok, onLog: (_l, t) => logs.push(t) } });
+  assert.equal(pod.hostExec.status.node, "unavailable");
+  assert.match(pod.hostExec.status.reason, /another tab of this pod holds its workspace/);
+  assert.equal(pod.hostExec.enabled, false);
+  // In the guest at once: no host Worker tried.
+  const r = await pod.exec("node", ["-e", "1"], { stdin: "via guest" });
+  assert.equal(r.stdout, "via guest");
+  assert.equal(pod.spawn("node", []).runner, "guest");
+  assert.equal(workers.made.length, 0);
+  assert.ok(logs.some((t) => /node runs in the guest until this tab takes it over/.test(t)), logs.join("\n"));
+  // This tab takes the workspace over: host processes from now on.
+  held = true;
+  for (const l of [...waiting]) l();
+  await until(() => pod.hostExec.status.node === "on");
+  assert.deepEqual(pod.hostExec.status, { node: "on", runners: ["node"] });
+  assert.equal(pod.hostExec.enabled, true);
+  assert.equal(waiting.size, 0);
+  const info = await pod.exec("node", js(["info"]));
+  assert.equal(JSON.parse(info.stdout.trim()).argv[0], "/usr/local/bin/node");
+  assert.equal(pod.spawn("node", js(["exit", 0])).runner, "host");
+  await pod.dispose();
+});
+
+test("another tab holds the workspace: enabled = false meanwhile is kept once this tab holds it", async () => {
+  const be = backend();
+  const waiting = new Set();
+  be.hostSessions.held = () => false;
+  be.hostSessions.onHeld = (l) => {
+    waiting.add(l);
+    return () => waiting.delete(l);
+  };
+  await be.fs.mkdir("/workspace", { recursive: true });
+  const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "mock", createWorker: hostWorkers().create, preflight: ok } });
+  pod.hostExec.enabled = false;
+  for (const l of [...waiting]) l();
+  await until(() => pod.hostExec.status.node === "on");
+  assert.equal(pod.hostExec.enabled, false);
+  assert.equal(pod.spawn("node", []).runner, "guest");
+  pod.hostExec.enabled = true;
+  assert.equal(pod.hostExec.enabled, true);
+  await pod.dispose();
+});
+
 test("host pids start above the guest's: at 32768, or past the pid_max its agent names", async () => {
   const first = async (agent) => {
     const be = backend();
@@ -176,9 +231,11 @@ test("maxThreads: a thread past it is refused as node reports one that could not
   const first = pod.spawn("node", js(["thread", "hang"], ["sleep", 400]));
   await until(() => workers.made.length === 2);
   const r = await pod.exec("node", js(["thread", "x"]));
-  const refused = JSON.parse(r.stdout.trim().split("\n")[0]).refused;
+  const { refused, envClosed } = JSON.parse(r.stdout.trim().split("\n")[0]);
   assert.deepEqual([refused.type, refused.code, refused.error], ["exit", 1, "ERR_WORKER_INIT_FAILED"]);
   assert.match(refused.reason, /at most 1 worker threads/);
+  // Its environment port is closed: what the parent sent on it (workerData) is not kept by the page.
+  assert.equal(envClosed, true);
   assert.equal(workers.made.length, 3);
   await first.exit;
   // Its slot is free again once the first thread went with its process.

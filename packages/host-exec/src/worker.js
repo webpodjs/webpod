@@ -136,8 +136,8 @@ async function boot(m) {
       if (!r.ok) throw new Error("node-lib.json: HTTP " + r.status);
       return r.json();
     })).then((x) => (mark("lib"), x));
-  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute }, { unixClient }, { gcWaits, patchWasmYield }] = await Promise.all(
-    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js", "./wasm-gc.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
+  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute }, { unixClient }, { gcWaits, patchWasmYield }, { devVfs }] = await Promise.all(
+    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js", "./wasm-gc.js", "./dev-vfs.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
   mark("modules");
   // On WebKit the waits of a napi-rs substitute's wasm go in slices, and its sched_yield between them lets a garbage
@@ -441,6 +441,9 @@ async function boot(m) {
   // Asynchronous reads of fd 0 wait for data or EOF without blocking (impl-fs.js).
   host.stdinBlocked = () => !!stdinPipe && stdinPipe.available() === 0 && !stdinPipe.closed();
   host.readStdin = (buf) => stdinPipe ? stdinPipe.read(buf, true) : 0;
+  // WASI's stdin (impl-wasi.js, wasi-vfs.js's wasiStdio): the pipe (null: none, at its end), and the ask for more.
+  host.stdinPipe = () => stdinPipe;
+  host.wantStdin = wantStdin;
   host.whenStdin = (cb, bytes = 65536) => {
     const i = new Int32Array(host.stdin, 0, 4);
     if (host.stdinBlocked()) wantStdin(bytes);
@@ -480,17 +483,25 @@ async function boot(m) {
     if (host.stdinBlocked()) wantStdin(buf.length);
     return stdinPipe.read(buf, false);
   };
-  host.vfs = new MountVfs([...(m.mounts ?? []).map(p9mount), { prefix: "/", vfs: roTree(m.tree ?? null, { execPath: EXEC_PATH, onWrite: (p) => host.listened || host.forceFallback?.("writing " + p + ", outside the host's shares,") }) }], stdio);
+  // The browser's (node's bootstrap puts its own on the global); through a private buffer: getRandomValues takes no view
+  // of shared memory (a wasm program's).
+  const hostCrypto = globalThis.crypto;
+  const outsideShares = (p) => host.listened || host.forceFallback?.("writing " + p + ", outside the host's shares,");
+  // /dev's devices (dev-vfs.js): its terminal is the process's (a read of it is one of stdin's).
+  const dev = devVfs({ host, readTty: (buf) => (host.tty[0] && stdinPipe ? readBlocking(buf) : 0), random: (buf) => { for (let i = 0; i < buf.length; i += 65536) { const b = new Uint8Array(Math.min(65536, buf.length - i)); hostCrypto.getRandomValues(b); buf.set(b, i); } }, onWrite: outsideShares });
+  host.vfs = new MountVfs([...(m.mounts ?? []).map(p9mount), { prefix: "/dev", vfs: dev }, { prefix: "/", vfs: roTree(m.tree ?? null, { execPath: EXEC_PATH, onWrite: outsideShares }) }], stdio);
   // What changes a file system is a side effect (an open for writing or creating included); what fails changed nothing
-  // (the read-only tree's onWrite comes before its EROFS).
+  // (the read-only tree's onWrite comes before its EROFS). /dev's devices change nothing (a write of /dev/tty is output,
+  // host.write's).
+  const devFd = (fd) => host.vfs.fds.get(fd)?.v === dev;
   for (const k of ["write", "writeBehind", "mkdir", "mknod", "rmdir", "unlink", "symlink", "chmod", "chown", "utimes", "rename", "link", "copyFile", "fchmod", "fchown", "futimes", "ftruncate"]) {
     const f = host.vfs[k];
-    host.vfs[k] = function (...a) { const r = f.apply(this, a); if (!(k === "write" && a[0] <= 2)) host.effects = true; return r; };
+    host.vfs[k] = function (...a) { const r = f.apply(this, a); if (!(k === "write" && (a[0] <= 2 || devFd(a[0])))) host.effects = true; return r; };
   }
   const writing = (flags) => (flags & 3) !== 0 || (flags & 0o1100) !== 0;
   const open = host.vfs.open, begin = host.vfs.begin;
-  host.vfs.open = function (p, flags, mode) { const fd = open.call(this, p, flags, mode); if (writing(flags)) host.effects = true; return fd; };
-  host.vfs.begin = function (op, ...a) { if ((op === "open" && writing(a[1])) || op === "mkdir" || op === "mkdirp" || op === "rename") host.effects = true; return begin.call(this, op, ...a); };
+  host.vfs.open = function (p, flags, mode) { const fd = open.call(this, p, flags, mode); if (writing(flags) && !devFd(fd)) host.effects = true; return fd; };
+  host.vfs.begin = function (op, ...a) { if ((op === "open" && writing(a[1]) && !/^\/dev\/[^/]+$/.test(a[0])) || op === "mkdir" || op === "mkdirp" || op === "rename") host.effects = true; return begin.call(this, op, ...a); };
 
   // ---- ESM: every module of a graph becomes a blob: URL, dependencies first (design §6 serves them from a
   // Service Worker instead; that loader replaces host.importModule / host.moduleUrl). A cycle cannot be one (a blob's
@@ -567,8 +578,11 @@ async function boot(m) {
     return p && "listed in a fallback table (" + p + ")";
   };
   const routeOf = (o) => { o.cwd = absDir(o.cwd ?? host.cwd); return route(o, { fs: vfsRouteFs(host.vfs), execPath: host.execPath, wasm: noWasm, substitute, listed }); };
+  // A child's stdin: this process's (inherit), a pipe this process writes, or none for "ignore" (as /dev/null, which
+  // a WASI program tells from an empty pipe; so is an inherited none); a closed pipe for anything else.
   const stdinOf = (o) => {
-    if (o.stdio[0] === "inherit" && host.stdin) return host.stdin;
+    if (o.stdio[0] === "inherit") return host.stdin ?? null;
+    if (o.stdio[0] === "ignore") return null;
     const sab = PipeWriter.create();
     if (o.stdio[0] !== "pipe") new PipeWriter(sab).close();
     return sab;
@@ -817,8 +831,9 @@ async function boot(m) {
   // What wpm's runner (src/tools/run.cjs) finds in a host process: the host's means for a tool's wasm (what it
   // cannot give, the tool's manifest sends to the guest) and the page's shared Modules.
   Object.defineProperty(globalThis, Symbol.for("webpod.host"), {
-    // jspi: this Worker's engine has JavaScript Promise Integration, the browser's.
-    value: Object.freeze({ caps: Object.freeze({ stdin: false, net: false, spawn: false, threads: false, wasixLite: false, jspi: typeof WebAssembly.Suspending === "function" && typeof WebAssembly.promising === "function" }), wasmModule: (key, compile) => host.wasmModule(key, compile) }),
+    // stdin: the host's WASI reads the process's. jspi: this Worker's engine has JavaScript Promise Integration
+    //, the browser's.
+    value: Object.freeze({ caps: Object.freeze({ stdin: true, net: false, spawn: false, threads: false, wasixLite: false, jspi: typeof WebAssembly.Suspending === "function" && typeof WebAssembly.promising === "function" }), wasmModule: (key, compile) => host.wasmModule(key, compile) }),
     configurable: true,
   });
   // A wasm build of host-exec's next to this Worker (the controller's HOST_ASSETS: sqlite3.wasm, brotli.wasm,

@@ -206,6 +206,51 @@ fn create_write_read_getattr() {
 }
 
 #[test]
+fn reads_get_what_the_file_has_whatever_the_count() {
+    // msize 65536: a Tread's count is capped at msize - IOHDR, its buffer at what the file has past offset.
+    let mut c = Client::new();
+    let big: Vec<u8> = (0..150_000u32).map(|i| (i * 7) as u8).collect();
+    c.create(0, 1, b"big", &[]);
+    for (i, part) in big.chunks(60_000).enumerate() {
+        c.call(
+            TWRITE,
+            &body![
+                u32b(1),
+                u64b(i as u64 * 60_000),
+                u32b(part.len() as u32),
+                part
+            ],
+        )
+        .ok(TWRITE);
+    }
+    c.clunk(1);
+    c.walk(0, 2, &[b"big"]).ok(TWALK);
+    c.call(TLOPEN, &body![u32b(2), u32b(0)]).ok(TLOPEN);
+    let mut got = Vec::new();
+    loop {
+        let r = c.read(2, got.len() as u64, u32::MAX);
+        if r.is_empty() {
+            break;
+        }
+        assert!(r.len() <= 65536 - 11, "{}", r.len());
+        got.extend(r);
+    }
+    assert_eq!(got, big);
+    assert_eq!(c.read(2, 149_990, u32::MAX), &big[149_990..]);
+    assert_eq!(c.read(2, 150_000, u32::MAX), b"");
+    assert_eq!(c.read(2, u64::MAX, u32::MAX), b"");
+    // A file that grows after its open: the next read sees the new size.
+    c.walk(0, 3, &[b"big"]).ok(TWALK);
+    c.call(TLOPEN, &body![u32b(3), u32b(2)]).ok(TLOPEN);
+    c.call(TWRITE, &body![u32b(3), u64b(150_000), u32b(3), b"end"])
+        .ok(TWRITE);
+    assert_eq!(
+        c.read(2, 149_998, u32::MAX),
+        [&big[149_998..], &b"end"[..]].concat()
+    );
+}
+
+#[test]
 fn append_writes_go_to_the_end() {
     let mut c = Client::new();
     c.create(0, 1, b"log", b"one\n");

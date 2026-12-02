@@ -20,6 +20,11 @@ every commit.
   the SDK has `pod.tools` (`install`, `register`, `list`, `remove`, `which`) and `Pod.boot`'s `tools`, an image's
   build.json `tools` (`webpod-build build --tools`, `--env`): launchers for locked packages, downloaded on first use.
 
+- **Host processes: `/dev` and the root's listing**: `/dev/null`, `zero`, `random`,
+  `urandom` and `tty` (the process's terminal, else ENXIO) for node's fs and WASI programs (the read-only tree had
+  no `/dev`), and `fs.readdirSync('/')` lists the mounts (`workspace`, `root`, `tmp`, `dev`) besides `usr`:
+  php-wasm walks the root and found none of them.
+
 - **A pod goes on after its guest agent restarts**: when the agent in the guest is
   killed or runs out of memory (pod-init starts it again a second later), or its stream breaks, the
   pod connects to its new session: the commands that were running end with `AGENT_RESTARTED`, as
@@ -249,7 +254,18 @@ every commit.
   of a native build with the same sharp, but for the build time a page prints (and, in Firefox, the order
   of a page's `<meta>` tags: `docs/host-exec.md`, "Known gaps"); develop serves the page at 62 s in
   Chromium, 88 s in WebKit and 103 s in Firefox (23 to 28 s natively), and an edit of it is in the page's
-  chunk 2 to 3 s later. Another lmdb (parcel 2.12's 2.8) falls back.
+  chunk 2 to 3 s later. Another lmdb (2.6, 2.7, 2.9) falls back.
+
+- **Host processes: lmdb 2.8 and 3.x, Angular's persistent build cache**: lmdb 2.8.x
+  (@parcel/cache 2.12's) and 3.0 to 3.5 (@angular/build's, Angular 17 and later) load as the binding 2.5
+  has, on its store and locks, with what their JS asks besides: asynchronous gets, ranges' `exclusiveStart`
+  and `inclusiveEnd`, `ifVersion`'s `ifLessThan`, asynchronous transaction callbacks, and 3.x's
+  `getWriteTxnId`, `directWrite`, locks and user shared buffers (a thread's own: `docs/host-exec.md`, "Known
+  gaps"). Angular 21's `ng build` had no cache in host mode (lmdb did not load); now a second build of a new
+  project finds its 253 entries and takes 12 s instead of 16 in Chromium, 15 instead of 22 in WebKit, 15
+  instead of 22 in Firefox (2.6 s instead of 4.2 natively). Angular 22 used node:sqlite instead, and now
+  lmdb's file as natively: a second build takes 9 s instead of 10 in Chromium, 13 instead of 16 in WebKit,
+  13 in Firefox either way.
 
 ### Changed
 
@@ -289,6 +305,29 @@ every commit.
 
 ### Fixed
 
+- **Host processes: a WASI program's stdin**: `node:wasi`'s stdin was always at its end:
+  `echo '{"a":1}' | jq.a` printed nothing, sqlite3's shell and CPython's `input()` read nothing. It is the
+  process's now, a read waiting for data or the end as a pipe's, and `poll_oneoff` waiting for it. Its fds 0 to 2
+  were character devices that seek, a terminal too (wasi-libc's `isatty` was false: no colors, no prompts) and a pipe
+  too (rg, Go's `ModeCharDevice` took it for one); they are what uvwasi makes of them now, a terminal a character
+  device that does not seek and a pipe a socket. A file given as its stdin, stdout or stderr
+  (`new WASI({ stdout: fs.openSync('out.txt', 'w') })`) read as empty, and what was written to it was lost; it is
+  that file now, its size too (`git hash-object --stdin` hashed an empty blob). No stdin (spawn's `'ignore'`) is
+  `/dev/null`'s, a character device, as in node: ripgrep searched an empty stdin instead of the cwd.
+
+- **A gzip response cut at its compressed length**: a host process's or the guest's HTTP(S) through the
+  browser's fetch got a body the browser had decoded, framed by the target's `Content-Length`, the coded body's,
+  when the target did not expose `Content-Encoding` to the page (only safelisted headers are readable; PyPI's JSON
+  API: 9,567 of 40,256 bytes, so pip failed). Such a response's `Content-Length` is dropped now and its body sent
+  chunked, as for one whose coding the page sees; only a visible `identity` keeps it. 0.2.x has the same bug.
+
+- **hostExec in a tab that does not hold the pod's workspace runs node in the guest**: of a
+  pod in several tabs (`shareTabs`), only the tab that holds the workspace serves host sessions. In
+  another one `pod.hostExec.status` said "on" and each node spawn first booted a host Worker the FS
+  Worker refused, then ran in the guest (exit 127 with "webpod: ENOENT" where the guest has no node).
+  There it is now "unavailable" with the reason, node runs in the guest at once, and once that tab takes
+  the workspace over (the other one closed) it turns "on" for the processes started from then on.
+
 - **Host processes: a pipe's last bytes before its end are no longer lost**: a host process
   reading its stdin, or a pipe at fd 3 and up from its parent, could get EOF with the writer's last bytes
   still unread, when they came in just as it looked (after its look at the data, before its look at the
@@ -304,6 +343,15 @@ every commit.
   locked` until it was removed by hand. The lock is now a symlink to its owner, taken over when the
   owner is gone, as lmdb's write lock (`docs/host-exec.md`, "Known gaps"); the next writer rolls the
   killed one's transaction back, as SQLite does after a crash.
+
+- **WebKit: napi-rs wasm addons no longer run out of memory after 13 runs in a page**: a
+  `worker_threads` thread's `workerData` went through the controller's realm (the page), which kept it until its
+  garbage collection: the view of a wasm Memory that napi-rs loaders put there kept every Memory of every process that
+  had run, and WebKit reserves a shared Memory's maximum (their 4 GiB) and refuses one more with 15 alive: oxlint and
+  oxfmt failed with "Cannot find native binding" from the 14th run in a page on (Chromium: from the 124th). It now goes
+  on the thread's environment port, its ports with the start; on Firefox (which delivers no message on a port on its
+  way while its sender is blocked) as before. WebKit's limit on Memories alive at once stays (`docs/host-exec.md`,
+  "Known gaps").
 
 - **A guest agent that restarts no longer leaves the pod hanging**: when the agent's
   session ended (at a frame it could not read, as from an older SDK, or a crash), it killed the
@@ -410,6 +458,18 @@ every commit.
   longer than (the guest mode on the iOS 26 Simulator: its server listened at 240 s). The IDE shows
   the preview once the server says it listens (its "listening on", vite's "Local:"), and
   `<PodPreview>` (`@webpodjs/react`) has a Retry button after a failure.
+
+- **Host processes: `npm ci` while a guest process watches the project, behind a backlog of its replays**: with the guest still replaying the removal of a big `node_modules` for a watcher there (@parcel/watcher
+  in the guest, one started with `WEBPOD_NODE=guest`), a host `npm ci` could still fail with `ENOTEMPTY` (v0.2.3's
+  known issue), or exit 0 with `node_modules` a file short: a host process writing a path again whose delete the guest
+  was replaying wrote into the replay's file, which the agent then removed. A host request that reaches a path by name
+  now waits for the guest's batch on its way and for the replay of the path's delete; a removal that fails with
+  `ENOTEMPTY` because of one of the directory's entries, or a create with `EEXIST`, goes again after it; a host
+  change's replay stays known as one while the guest goes on replaying those before it (it was given up after 60 s);
+  and the agent leaves the replay's file once another process opened it to write or wrote to it (its part comes with
+  this release's engine). Such an `npm ci` (Angular 22's 254 packages, Chromium) also takes 26–38 s instead of
+  43–61 s, about as long as without the watcher: the FS Worker no longer looks through all the replays it expects at
+  every change.
 
 ## v0.2.3 (2026-12-02)
 

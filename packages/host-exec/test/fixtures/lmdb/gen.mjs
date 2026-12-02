@@ -1,6 +1,6 @@
-// Writes packages.js: lmdb 2.5.3's JS as published on npm and the packages it loads (msgpackr, ordered-binary,
-// weak-lru-cache, node-gyp-build-optional-packages), its platform package with placeholder addons, for cases.js; and
-// LICENSE.md, their licenses.
+// Writes packages.js: lmdb 2.5.3's, 2.8.5's and 3.5.9's JS as published on npm and the packages they load (msgpackr,
+// ordered-binary, weak-lru-cache, node-gyp-build-optional-packages, detect-libc, @harperfast/extended-iterable), their
+// platform package with placeholder addons, for cases.js; and LICENSE.md, their licenses.
 //   node test/fixtures/lmdb/gen.mjs
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
@@ -9,24 +9,32 @@ import { join } from "node:path";
 
 const here = new URL(".", import.meta.url).pathname;
 const tmp = mkdtempSync(join(tmpdir(), "lmdb-"));
-const PACKAGES = [
-  ["lmdb@2.5.3", (r) => r === "package.json" || r === "dist/index.cjs" || r === "dict/dict.txt"],
-  ["msgpackr@1.12.1", (r) => r === "package.json" || r === "dist/node.cjs"],
-  ["ordered-binary@1.6.3", (r) => r === "package.json" || r === "dist/index.cjs"],
-  ["weak-lru-cache@1.2.3", (r) => r === "package.json" || r === "dist/index.cjs"],
-  ["node-gyp-build-optional-packages@5.0.3", (r) => r === "package.json" || r === "index.js"],
-  ["@lmdb/lmdb-linux-x64@2.5.3", (r) => r === "package.json" || r === "index.js"],
-];
-const unpack = (spec) => {
-  const dir = join(tmp, spec.replace(/[@/]/g, "_"));
-  execFileSync("mkdir", ["-p", dir]);
-  const tgz = execFileSync("npm", ["pack", spec, "--silent"], { cwd: dir, encoding: "utf8" }).trim().split("\n").pop();
-  execFileSync("tar", ["xzf", tgz], { cwd: dir });
-  return join(dir, "package");
+const lmdbFiles = (r) => r === "package.json" || r === "dist/index.cjs" || r === "dict/dict.txt";
+const cjs = (r) => r === "package.json" || r === "dist/index.cjs";
+const platform = (r) => r === "package.json" || r === "index.js";
+const detectLibc = ["detect-libc@2.1.2", (r) => r === "package.json" || /^lib\/[^/]+\.js$/.test(r)];
+// What every version loads, the same packages; then each version's own.
+const COMMON = [["msgpackr@1.12.1", (r) => r === "package.json" || r === "dist/node.cjs"], ["ordered-binary@1.6.3", cjs], ["weak-lru-cache@1.2.3", cjs]];
+const VERSIONS = {
+  "2.5.3": [["lmdb@2.5.3", lmdbFiles], ["node-gyp-build-optional-packages@5.0.3", platform], ["@lmdb/lmdb-linux-x64@2.5.3", platform]],
+  "2.8.5": [["lmdb@2.8.5", lmdbFiles], ["node-gyp-build-optional-packages@5.1.1", platform], detectLibc, ["@lmdb/lmdb-linux-x64@2.8.5", platform]],
+  "3.5.9": [["lmdb@3.5.9", lmdbFiles], ["node-gyp-build-optional-packages@5.2.2", (r) => r === "package.json" || r === "index.js" || r === "node-gyp-build.js"], detectLibc, ["@harperfast/extended-iterable@1.0.5", cjs], ["@lmdb/lmdb-linux-x64@3.5.9", platform]],
 };
-const out = {}, licenses = [];
-for (const [spec, keep] of PACKAGES) {
-  const name = spec.slice(0, spec.lastIndexOf("@")), dir = unpack(spec);
+const unpacked = new Map(), licenses = new Map();
+const files = (spec, keep) => {
+  const name = spec.slice(0, spec.lastIndexOf("@"));
+  let dir = unpacked.get(spec);
+  if (!dir) {
+    dir = join(tmp, spec.replace(/[@/]/g, "_"));
+    execFileSync("mkdir", ["-p", dir]);
+    const tgz = execFileSync("npm", ["pack", spec, "--silent"], { cwd: dir, encoding: "utf8" }).trim().split("\n").pop();
+    execFileSync("tar", ["xzf", tgz], { cwd: dir });
+    dir = join(dir, "package");
+    unpacked.set(spec, dir);
+    const license = readdirSync(dir).find((n) => /^licen[sc]e/i.test(n));
+    if (license) licenses.set(spec, "## " + spec + "\n\n" + readFileSync(join(dir, license), "utf8").replace(/\r\n/g, "\n").trim() + "\n");
+  }
+  const out = {};
   const walk = (rel) => {
     for (const n of readdirSync(join(dir, rel)).sort()) {
       const r = rel ? rel + "/" + n : n;
@@ -35,11 +43,16 @@ for (const [spec, keep] of PACKAGES) {
     }
   };
   walk("");
-  const license = readdirSync(dir).find((n) => /^licen[sc]e/i.test(n));
-  if (license) licenses.push("## " + spec + "\n\n" + readFileSync(join(dir, license), "utf8").replace(/\r\n/g, "\n").trim() + "\n");
+  return out;
+};
+const common = Object.assign({}, ...COMMON.map(([s, k]) => files(s, k)));
+const own = {};
+for (const [v, specs] of Object.entries(VERSIONS)) {
+  own[v] = Object.assign({}, ...specs.map(([s, k]) => files(s, k)));
+  // The native addons: placeholders (host mode's binding does not read them; a copy of one is told by its bytes).
+  for (const f of ["node.napi.glibc.node", "node.napi.musl.node", "node.abi83.glibc.node"]) own[v]["node_modules/@lmdb/lmdb-linux-x64/" + f] = "placeholder: lmdb's native addon " + f + " (host-exec's binding replaces it)";
 }
-// The native addons: placeholders (host mode's binding does not read them; a copy of one is told by its bytes).
-for (const f of ["node.napi.glibc.node", "node.napi.musl.node", "node.abi83.glibc.node"]) out["node_modules/@lmdb/lmdb-linux-x64/" + f] = "placeholder: lmdb's native addon " + f + " (host-exec's binding replaces it)";
-writeFileSync(join(here, "packages.js"), "// Generated by gen.mjs: lmdb 2.5.3's JS as published on npm, the packages it loads, placeholder addons. MIT\n// licensed: LICENSE.md.\nexport const lmdb = " + JSON.stringify({ "2.5.3": out }, null, 1) + ";\n");
-writeFileSync(join(here, "LICENSE.md"), "# Licenses of the packages in packages.js\n\n" + licenses.join("\n"));
-console.log(Object.keys(out).length + " files, " + Object.values(out).reduce((n, t) => n + t.length, 0) + " bytes");
+writeFileSync(join(here, "packages.js"), "// Generated by gen.mjs: lmdb 2.5.3's, 2.8.5's and 3.5.9's JS as published on npm, the packages they load,\n// placeholder addons. MIT and Apache-2.0 licensed: LICENSE.md.\nconst common = " + JSON.stringify(common, null, 1) + ";\nexport const lmdb = {\n" + Object.entries(own).map(([v, o]) => " " + JSON.stringify(v) + ": { ...common, ..." + JSON.stringify(o, null, 1) + " },\n").join("") + "};\n");
+writeFileSync(join(here, "LICENSE.md"), "# Licenses of the packages in packages.js\n\n" + [...licenses.values()].join("\n"));
+const all = [common, ...Object.values(own)];
+console.log(all.reduce((n, o) => n + Object.keys(o).length, 0) + " files, " + all.reduce((n, o) => n + Object.values(o).reduce((m, t) => m + t.length, 0), 0) + " bytes");

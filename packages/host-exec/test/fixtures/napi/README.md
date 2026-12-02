@@ -64,11 +64,14 @@ show-sorted compares them sorted.
 PROJECT_SKIP='^/node_modules/@nx/nx-linux-x64-gnu/|^/\.nx/' node test/run.mjs --project $F/nx $F/nx/cmds.json
 ```
 
-lmdb 2.5.3 runs with
---project, against the real addon natively: its API as gatsby uses it and more (api.cjs, compressed and not), two
-processes taking turns and racing (processes.cjs), a process killed in a write transaction (stale.cjs), and timings on
-stderr (perf.cjs: 100k entries; get, getRange, transactions, async batches, 20 KB values, reopening). The cases
-lmdb-* (test/cases.js) run lmdb's JS with placeholder addons (test/fixtures/lmdb).
+lmdb 2.5.3, and 2.8.5 and
+3.5.9 as the package's aliases lmdb28 and lmdb3 (@parcel/cache's, Angular's persistent build cache's; LMDB=lmdb28
+or lmdb3 in a command's env), run with --project, against the real addons natively: its API as gatsby uses it and more
+(api.cjs, compressed and not), what 2.8 and 3.x have beyond (api-new.cjs: asynchronous gets, exclusiveStart and
+inclusiveEnd, ifLessThan, asynchronous transaction callbacks, 3.x's getWriteTxnId, directWrite, locks, user shared
+buffers), two processes taking turns and racing (processes.cjs), a process killed in a write transaction (stale.cjs),
+and timings on stderr (perf.cjs: 100k entries; get, getRange, transactions, async batches, 20 KB values, reopening).
+The cases lmdb-*, lmdb28-* and lmdb3-* (test/cases.js) run lmdb's JS with placeholder addons (test/fixtures/lmdb).
 
 ```sh
 (cd $F/lmdb && npm ci)

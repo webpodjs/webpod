@@ -223,6 +223,10 @@ pub enum ResponseFraming {
 /// - If the browser already decoded the body (`body_decoded`), Content-Encoding and
 ///   Content-Length no longer describe the bytes we forward: they are removed (the original
 ///   coding is kept as `X-Webpod-Content-Encoding`) and the body is sent chunked.
+/// - So is a decoded body whose coding is not known: a browser's `fetch` hands over
+///   Content-Length (a CORS-safelisted response header) but not Content-Encoding unless the
+///   server exposes it, so the length may be the coded body's (a gzip one is shorter than what
+///   we forward: framed by it, the body was cut). Only a visible `identity` keeps the length.
 pub fn encode_response_head(
     head: &HttpResponseHead,
     request_method: &str,
@@ -233,11 +237,13 @@ pub fn encode_response_head(
         || head.status < 200
         || head.status == 204
         || head.status == 304;
-    let encoding = headers::get(&head.headers, "content-encoding")
-        .filter(|v| !v.trim().eq_ignore_ascii_case("identity"))
+    let coding = headers::get(&head.headers, "content-encoding").map(str::trim);
+    let encoding = coding
+        .filter(|v| !v.eq_ignore_ascii_case("identity"))
         .map(str::to_string);
     let decoded = head.body_decoded && encoding.is_some();
-    let length = if decoded {
+    let unknown = head.body_decoded && coding.is_none();
+    let length = if decoded || unknown {
         None
     } else {
         headers::get(&head.headers, "content-length").and_then(|v| v.trim().parse::<u64>().ok())
@@ -507,14 +513,18 @@ mod tests {
 
     #[test]
     fn response_framing() {
+        // Not decoded (a CORS proxy's bytes as the target sent them): its length frames the body.
         let (bytes, f, ka) = encode_response_head(
-            &head(
-                404,
-                &[
-                    ("Content-Type", "application/json"),
-                    ("Content-Length", "2"),
-                ],
-            ),
+            &HttpResponseHead {
+                body_decoded: false,
+                ..head(
+                    404,
+                    &[
+                        ("Content-Type", "application/json"),
+                        ("Content-Length", "2"),
+                    ],
+                )
+            },
             "GET",
             1,
             true,
@@ -524,6 +534,45 @@ mod tests {
         assert!(s.contains("Content-Length: 2\r\n"));
         assert_eq!(f, ResponseFraming::Length(2));
         assert!(ka);
+
+        // Decoded, its coding not known (a browser's fetch, Content-Encoding not exposed): the
+        // length may be the coded body's, so it goes, the body chunked (PyPI's gzip JSON,
+        // cut at its compressed length). A visible identity keeps it.
+        let (bytes, f, _) = encode_response_head(
+            &head(
+                200,
+                &[
+                    ("Content-Type", "application/json"),
+                    ("Content-Length", "9567"),
+                ],
+            ),
+            "GET",
+            1,
+            true,
+        );
+        let s = String::from_utf8(bytes).unwrap();
+        assert!(!s.contains("Content-Length") && !s.contains("X-Webpod-Content-Encoding"));
+        assert!(s.contains("Transfer-Encoding: chunked\r\n"));
+        assert_eq!(f, ResponseFraming::Chunked);
+        let (_, f, ka) =
+            encode_response_head(&head(200, &[("Content-Length", "9567")]), "GET", 0, true);
+        assert_eq!(f, ResponseFraming::Close);
+        assert!(!ka);
+        let (bytes, f, _) = encode_response_head(
+            &head(
+                200,
+                &[("Content-Encoding", "identity"), ("Content-Length", "7")],
+            ),
+            "GET",
+            1,
+            true,
+        );
+        assert!(
+            String::from_utf8(bytes)
+                .unwrap()
+                .contains("Content-Length: 7\r\n")
+        );
+        assert_eq!(f, ResponseFraming::Length(7));
 
         // Browser-decoded gzip: drop encoding + length, go chunked.
         let (bytes, f, _) = encode_response_head(

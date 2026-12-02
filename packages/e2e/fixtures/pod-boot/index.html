@@ -252,6 +252,9 @@
     // No -k: the agent installed the net Worker's pod CA in the guest's trust stores.
     n.curlHttps = n.hasCurl ? await root(`curl -sS -m 30 ${tls}/headers`) : null;
     n.wgetHttps = await root(`wget -qO- -T 30 ${tls}/headers`);
+    // NET-053: a gzip body whose Content-Encoding the page does not see (noexpose: its Content-Length,
+    // the coded one, it does): the guest gets it whole, decoded, over HTTP and HTTPS.
+    n.gzipNoExpose = await root(`${n.hasCurl ? "curl -sS -m 30" : "wget -qO- -T 30"} ${echo}/noexpose/gzip/100000 | wc -c; wget -qO- -T 30 ${tls}/noexpose/gzip/100000 | wc -c`);
     n.caKeyInGuest = await root("grep -rl 'PRIVATE KEY' /etc/ssl /usr/local/share/ca-certificates 2>/dev/null | wc -l");
     // A guest HTTP service for page connections: busybox nc as a persistent server, one shell
     // handler per connection (read the request head, answer with a page). /probe adds a script that
