@@ -215,3 +215,46 @@ index 1464776..8e93d8c 100644
  /* One non-blocking pass of the event loop. Returns the number of events
   * processed (0 means idle). */
  __attribute__((export_name("rk_step")))
+diff --git a/src/wasi/stubs.c b/src/wasi/stubs.c
+index ecdd403..a4af1e4 100644
+--- a/src/wasi/stubs.c
++++ b/src/wasi/stubs.c
+@@ -7,6 +7,7 @@
+ #include <stdint.h>
+ #include <stdarg.h>
+ #include <unistd.h>
++#include <stdlib.h>
+ 
+ /* ---- process / fork family (persistence + BGSAVE never run) ---- */
+ /* fork()/wait* are macro'd to failing constants in wasm_compat.h; provide the
+@@ -139,6 +140,7 @@ void  tzset(void) {}
+  * entry point directly: dlopen(NULL) returns a sentinel handle and dlsym returns
+  * the linked address of the Lua engine's OnLoad. Everything else fails cleanly. */
+ extern int ValkeyModule_OnLoad_lua(void *ctx, void **argv, int argc);
++extern int ValkeyModule_OnUnload_lua(void *ctx);
+ static char self_handle; /* sentinel object; its address is the "self" handle */
+ void *dlopen(const char *file, int mode) {
+     (void)mode;
+@@ -149,8 +151,22 @@ void *dlsym(void *handle, const char *name) {
+     (void)handle;
+     if (name && strcmp(name, "ValkeyModule_OnLoad_lua") == 0)
+         return (void *)&ValkeyModule_OnLoad_lua;
++    if (name && strcmp(name, "ValkeyModule_OnUnload_lua") == 0)
++        return (void *)&ValkeyModule_OnUnload_lua;
+     return 0;
+ }
++
++/* getpid: the host process's (WEBPOD_PID, from the bridge's environment), so that the
++ * log's pid and temp-<pid>.rdb tell two servers apart as they do natively
++ * (wasi-emulated-getpid's is always 42). */
++pid_t getpid(void) {
++    static pid_t pid;
++    if (!pid) {
++        const char *s = getenv("WEBPOD_PID");
++        pid = s && atoi(s) > 0 ? (pid_t)atoi(s) : 42;
++    }
++    return pid;
++}
+ int   dlclose(void *handle) { (void)handle; return 0; }
+ char *dlerror(void) { return "dynamic loading not supported"; }
+ 

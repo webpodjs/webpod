@@ -7,8 +7,9 @@
 src=$WORK/valkey-wasm
 fetch_git https://github.com/michaelkremenetsky/valkey-wasm v0.1.1 60e471dae1e5a37c58bc7a38352c7045c2f1ff3b "$src"
 git -C "$src" apply "$TOOLS/valkey/wasi.patch"
-sed -i -e 's#^  -O2 -fno-strict-aliasing#  -O2 -ffile-prefix-map=$ROOT=/build -fno-strict-aliasing#' -e 's#"\$OUT"/obj/\*\.o#$(LC_ALL=C ls "$OUT"/obj/*.o) "$CRT_CWD"#' "$src/scripts/build.sh"
-grep -q 'ffile-prefix-map' "$src/scripts/build.sh" && grep -q 'CRT_CWD' "$src/scripts/build.sh" || die "valkey: scripts/build.sh is not as expected"
+# (stubs.c has its getpid: the host's, wasi.patch)
+sed -i -e 's#^  -O2 -fno-strict-aliasing#  -O2 -ffile-prefix-map=$ROOT=/build -fno-strict-aliasing#' -e 's#"\$OUT"/obj/\*\.o#$(LC_ALL=C ls "$OUT"/obj/*.o) "$CRT_CWD"#' -e 's# -lwasi-emulated-getpid##' "$src/scripts/build.sh"
+grep -q 'ffile-prefix-map' "$src/scripts/build.sh" && grep -q 'CRT_CWD' "$src/scripts/build.sh" && ! grep -q 'emulated-getpid' "$src/scripts/build.sh" || die "valkey: scripts/build.sh is not as expected"
 (cd "$src" && WASI_SDK=$WASI_SDK bash scripts/build.sh > "$WORK/build.log" 2>&1) || { tail -40 "$WORK/build.log"; cat "$src/build/compile.err" "$src/build/link.err" | tail -40; exit 1; }
 cp "$src/build/valkey.wasm" "$PKG/bin/valkey.wasm"
 mkdir -p "$PKG/lib"

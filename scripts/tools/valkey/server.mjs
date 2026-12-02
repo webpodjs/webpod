@@ -62,16 +62,18 @@ const server = new ValkeyServer({
   port, host, wasmPath: new URL("../bin/valkey.wasm", import.meta.url).pathname,
   // (a configuration from stdin, read here: its directives as options)
   args: argv[0] === "-" ? [...opts.slice(0, fileOpts).flatMap(([n, v]) => ["--" + n, ...v]), ...argv.slice(1)] : argv,
-  env: { PWD: process.cwd() }, preopens: { "/": "/" },
+  env: { PWD: process.cwd(), WEBPOD_PID: String(process.pid) }, preopens: { "/": "/" },
   onExit: (code) => process.exit(code),
 });
 await server.start();
 
-let signaled = false;
+// As valkey-server's handler: a second SIGINT exits at once; a SIGTERM (again) goes on with the shutdown, its save.
+let shutting = false;
 const stop = (sig, n) => {
-  if (signaled) process.exit(1);
-  signaled = true;
-  process.stdout.write(process.pid + ":signal-handler Received " + sig + " scheduling shutdown...\n");
+  const say = (msg) => process.stdout.write(process.pid + ":signal-handler (" + Math.floor(Date.now() / 1000) + ") " + msg + "\n");
+  if (shutting && sig === "SIGINT") { say("You insist... exiting now."); process.exit(1); }
+  shutting = true;
+  say("Received " + sig + " scheduling shutdown...");
   server.signal(n);
 };
 process.on("SIGINT", () => stop("SIGINT", 2));
