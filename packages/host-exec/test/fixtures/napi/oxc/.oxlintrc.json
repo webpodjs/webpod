@@ -1,0 +1,12 @@
+{
+ "plugins": [
+  "react",
+  "typescript",
+  "import"
+ ],
+ "rules": {
+  "no-var": "error",
+  "eqeqeq": "warn",
+  "typescript/no-explicit-any": "warn"
+ }
+}
