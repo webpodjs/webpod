@@ -53,6 +53,12 @@ every commit.
   absolute path, that is `file:////workspace/...`, whose path is `//workspace/...` in Safari and
   Firefox (Chromium's URL drops the extra slash), and `react-router dev` failed with
   ERR_MODULE_NOT_FOUND. Such paths now name what they name on Linux, for `fs` too.
+- **`server.close()` of a host process's http server ends at once**: its
+  list of connections was always empty, so `server.close()`, `closeIdleConnections()` and
+  `closeAllConnections()` closed none of its keep-alive connections, and close waited for them to
+  time out (`keepAliveTimeout`: 72 s with fastify 5, about 5 s with express, koa, hono and h3), as
+  did the tests that close their server in `afterAll` (jest, vitest). It holds the server's
+  connections as node's does now, and `headersTimeout` and `requestTimeout` apply as in node.
 
 ## v0.2.0 (2026-12-02)
 
