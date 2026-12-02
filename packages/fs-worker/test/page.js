@@ -966,6 +966,30 @@ async function run() {
     check("with room again, the file accepted before is made, synced and reads back",
       ecode(rep[0]) === 0 && rep[0][4] === 51 && back[4] === 117 && sameBytes(back.subarray(11, 11 + new DataView(back.buffer, back.byteOffset).getUint32(7, true)), big), rep.map((m) => [m[4], ecode(m)]));
     for (let i = 0; i <= (full?.i ?? 19); i++) await exchange(qs, [p9(120, 40, u32(1000 + i))]);
+
+    // A full disk (Chromium): no new directory or file is made (NotFoundError). The root image's chunk cache
+    // cannot keep what it downloads: those reads are served all the same (the FS Worker panicked, unreachable, and
+    // answered nothing more). What has to be kept fails instead: a data disk write that needs a new chunk file (EIO
+    // to the guest's block device), a new workspace file past the inline limit (EIO or ENOSPC). Then, with room
+    // again, both work.
+    await wk.request({ type: "test-quota", armed: true, disk: true }, (m) => m.type === "test-quota");
+    const st1 = (await wk.request({ type: "stats" }, (m) => m.type === "stats")).root;
+    // Chunks of the image's pseudo-random half, read nowhere else (the text half repeats every 7 chunks).
+    c = (await exchange(r.dev(0), [blk(70, 0, 13 * 128, 4096), blk(71, 0, 21 * 128 + 8, 4096)])).map(completion);
+    const st2 = (await wk.request({ type: "stats" }, (m) => m.type === "stats")).root;
+    check("a full disk: root image reads are served though its chunk cache cannot keep them", c.every((x) => x.status === 0) &&
+      c[0].data.every((b, i) => b === image[13 * 65536 + i]) && c[1].data.every((b, i) => b === image[21 * 65536 + 4096 + i]) &&
+      st2.cacheFailures >= st1.cacheFailures + 2 && st2.fetchedBytes > st1.fetchedBytes, { status: c.map((x) => x.status), st1, st2 });
+    const dataBlock = new Uint8Array(4096).fill(0x5a);
+    c = (await exchange(r.dev(1), [blk(72, 1, (40 << 20) / 512, 4096, dataBlock), blk(73, 0, 16, 4096)])).map(completion);
+    check("a full disk: a data disk write needing a new chunk fails, the device answers on", c.length === 2 && c[0].status === 1 && c[1].status === 0, c.map((x) => x.status));
+    rep = (await exchange(qs, [p9(120, 49, u32(990)), ...create(50, "disk.bin")])).slice(1);
+    check("a full disk: a workspace file that cannot be made is EIO or ENOSPC", rep.length === 4 && rep.some((m) => [5, 28].includes(ecode(m))), rep.map((m) => [m[4], ecode(m)]));
+    await wk.request({ type: "test-quota", armed: false }, (m) => m.type === "test-quota");
+    c = (await exchange(r.dev(1), [blk(74, 1, (40 << 20) / 512, 4096, dataBlock), blk(75, 0, (40 << 20) / 512, 4096)])).map(completion);
+    rep = await exchange(qs, [p9(120, 54, u32(990)), ...create(55, "disk2.bin")]);
+    check("a full disk, then room again: the data disk write and a workspace file work", c.every((x) => x.status === 0) && c[1].data.every((b) => b === 0x5a) &&
+      rep.slice(1).every((m) => ecode(m) === 0), { blk: c.map((x) => x.status), p9: rep.map((m) => [m[4], ecode(m)]) });
   }
   await wk.request({ type: "stop" }, (m) => m.type === "stopped");
   wk.w.terminate();
