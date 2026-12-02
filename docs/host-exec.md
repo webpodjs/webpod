@@ -363,6 +363,10 @@ The task that closes one updates this list when it is merged:
   such records: `ENODATA` (`ENOTFOUND` for a reverse lookup), node's error otherwise. A
   `mongodb+srv://` connection string does not resolve. `WEBPOD_NODE_TRACE=1` says so for each
   query. A resolver through the pod's relay comes later.
+- UDP: `dgram` has no sockets in host processes. `dgram.createSocket` throws
+  `ERR_WEBPOD_HOST_UNSUPPORTED`: uncaught, the process falls back (to the guest before its side effects, else
+  exit 70); one that catches it goes on as it does without UDP (Expo's dev server exited 1 at its mDNS
+  announcement, which "Package adjustments" turns off).
 - TLS over a stream that is no socket (`new tls.TLSSocket(duplex)`, `tls.connect({ socket: duplex })`) fails
   as unsupported: host mode's TLS is the net Worker's, on its sockets. Such a stream itself works
   (`JSStreamSocket`: http2-wrapper, got 11 and later).
