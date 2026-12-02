@@ -101,6 +101,8 @@ Object.assign(impls, {
       }
       return { code: out, map };
     };
+    // For the vm contexts' compileFunction (impl-vm.js).
+    ctx.covered = covered;
     return {
       compileFunctionForCJSLoader: (content, filename, isSeaMain, shouldDetect) => {
         try {

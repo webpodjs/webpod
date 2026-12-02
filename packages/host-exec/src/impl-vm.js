@@ -164,11 +164,16 @@ impls.contextify = (ctx, b, ref) => {
   };
   // Direct evals: eval(...) -> (__wp_vm_arm(), eval(...)). Sources that do not say eval( are not parsed.
   const DIRECT_EVAL = /\beval\s*\(/;
-  const directEvals = (code, ast) => {
+  const directEvals = (code, ast, out) => {
     const edits = [];
     walk().simple(ast, { CallExpression: (n) => { if (n.callee.type === "Identifier" && n.callee.name === "eval" && !n.optional) edits.push([n.start, n.start, "(__wp_vm_arm(), "], [n.end, n.end, ")"]); } });
-    return edits.length ? apply(code, edits) : code;
+    if (!edits.length) return code;
+    code = apply(code, edits);
+    out?.push(...edits);
+    return code;
   };
+  // map (code instrumented for coverage), then edits made on what map's code is: what runs -> the source.
+  const after = (code, edits, map) => { if (!map || !edits?.length) return map; const inner = coverage.positionMap(code, edits); return (l, c) => map(...inner(l, c)); };
 
   // The names a script declares at its top level, and its source with those declarations turned into assignments.
   // var a = 1, b  ->  var __wp_vm_t = (a = 1)   (a var statement: its completion value stays empty)
@@ -283,11 +288,24 @@ impls.contextify = (ctx, b, ref) => {
       if (!c && !ext.length) return base.compileFunction(code, filename, lineOffset, columnOffset, cachedData, produceCachedData, parsingContext, contextExtensions, params, hostDefinedOptionId);
       const names = [...(c ? SCOPES : []), ...ext.map((_, i) => "__wp_vm_x" + i)];
       const scopes = names.filter((n) => n !== "__wp_vm_arm").map((n) => "with (" + n + ") ").join("");
-      const make = (code) => {
-        if (c && DIRECT_EVAL.test(code)) { try { code = directEvals(code, parse(code, { allowReturnOutsideFunction: true })); } catch {} }
-        return new RealmFunction(...names, scopes + "return function (" + (params ?? []).join(", ") + ") {\n" + code + "\n};\n//# sourceURL=" + filename);
+      // While precise coverage is on, instrumented as the base compileFunction's body (src/coverage.js); the await
+      // rewrite after, on the instrumented body, then the direct evals': map, what runs -> the source.
+      const cov = ctx.covered(code, "function", filename);
+      const acfEdits = cov.map ? [] : undefined;
+      // The body from the first line on, as the base compileFunction's (its line numbers are the source's).
+      const head = "(function (" + names.join(", ") + ") { " + scopes + "return function (" + (params ?? []).join(", ") + ") { ";
+      const make = (body) => {
+        let map = after(cov.code, acfEdits, cov.map);
+        if (c && DIRECT_EVAL.test(body)) {
+          try {
+            const edits = [], before = body;
+            body = directEvals(body, parse(body, { allowReturnOutsideFunction: true }), edits);
+            map = after(before, edits, map);
+          } catch {}
+        }
+        return evaluateAs(head + body + "\n}; })", filename, head.length, map);
       };
-      const made = ctx.acf ? ctx.acf.compile(code, { filename }, make) : make(code);
+      const made = ctx.acf ? ctx.acf.compile(cov.code, { filename, ...(acfEdits ? { edits: acfEdits } : {}) }, make) : make(cov.code);
       const fn = made(...(c ? c.scopes : []), ...ext);
       // (As the base compileFunction: node's vm registers importModuleDynamically under it.)
       if (hostDefinedOptionId !== undefined) Object.defineProperty(fn, ctx.privateSymbols.host_defined_option_symbol, { value: hostDefinedOptionId });
