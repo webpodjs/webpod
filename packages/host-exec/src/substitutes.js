@@ -222,8 +222,41 @@ export function execSubstitute(path, real, fs, args = [], env = {}) {
 // and emnapi), from the same registry, each tarball's sha512 integrity checked; skip: dependencies left out
 // (comma-separated names: what the caller provides itself). Unpacked into a temporary directory first, renamed at the
 // end: a process that finds the directory finds all of it.
-function fetchPackage() {
+function fetchPackage(npmLib) {
   const [pkg, version, cache, registry, skip = ""] = process.argv.slice(1);
+  const fs = require("fs"), path = require("path");
+  const { NotFound, metadata, unpack, install } = npmLib(require, registry, skip);
+  (async () => {
+    const dir = path.join(cache, pkg + "@" + version);
+    if (fs.existsSync(path.join(dir, "package.json"))) return;
+    // The cache is in the user's project: keep it out of git (.webpod/cache/.gitignore, once).
+    fs.mkdirSync(cache, { recursive: true });
+    try { fs.writeFileSync(path.join(path.dirname(cache), ".gitignore"), "*\n", { flag: "wx" }); } catch {}
+    let meta;
+    try {
+      meta = await metadata(pkg, version);
+    } catch (e) {
+      if (!(e instanceof NotFound)) throw e;
+      fs.mkdirSync(path.dirname(dir), { recursive: true });
+      fs.writeFileSync(dir + ".none", e.message + "\n");
+      process.stderr.write("webpod: " + e.message + "\n");
+      process.exitCode = 2;
+      return;
+    }
+    const tmp = dir + ".tmp-" + process.pid;
+    fs.rmSync(tmp, { recursive: true, force: true });
+    try {
+      await unpack(meta, tmp);
+      await install(tmp);
+    } catch (e) { fs.rmSync(tmp, { recursive: true, force: true }); throw e; }
+    try { fs.renameSync(tmp, dir); } catch (e) { fs.rmSync(tmp, { recursive: true, force: true }); if (!fs.existsSync(path.join(dir, "package.json"))) throw e; }
+  })().catch((e) => { process.stderr.write("webpod: " + (e && e.message || e) + "\n"); process.exitCode = 1; });
+}
+
+// The registry client both FETCH and wpm (src/tools/) run: one function, so that each carries its source (FETCH
+// as node -e, wpm as lib/npm.cjs, scripts/build.mjs). npmLib(require, registry, skip) -> { NotFound, get, metadata,
+// unpack, install, satisfies, pick }; its sockets are the process's (on the host: the net Worker's).
+export function npmLib(require, registry, skip = "") {
   const https = require("https"), http = require("http"), crypto = require("crypto"), zlib = require("zlib"), fs = require("fs"), path = require("path");
   class NotFound extends Error {}
   const get = (url, accept, n = 0) => new Promise((resolve, reject) => {
@@ -237,14 +270,19 @@ function fetchPackage() {
   const octal = (b, o, n) => parseInt(b.toString("latin1", o, o + n).replace(/\0.*$/, "").trim() || "0", 8);
   const str = (b, o, n) => b.toString("utf8", o, o + n).replace(/\0.*$/, "");
   const readJson = (p) => { try { return JSON.parse(fs.readFileSync(p, "utf8")); } catch { return null; } };
-  // A version's tarball, integrity checked, unpacked into dir.
-  const unpack = async (meta, dir) => {
+  const sha512 = (b) => "sha512-" + crypto.createHash("sha512").update(b).digest("base64");
+  // A version's metadata (<registry>/<name>/<version or dist-tag>).
+  const metadata = async (name, spec) => JSON.parse(await get(registry.replace(/\/$/, "") + "/" + name.replace("/", "%2f") + "/" + spec, "application/json"));
+  // A version's tarball (opt.tgz, else the registry's), integrity checked (and against opt.integrity when given), unpacked
+  // into dir: files and directories, nothing outside dir, at most opt.max bytes of files. Returns the bytes written.
+  const unpack = async (meta, dir, opt = {}) => {
     const { tarball, integrity } = meta.dist ?? {};
     if (!tarball || !/^sha512-/.test(integrity ?? "")) throw new Error(meta.name + "@" + meta.version + ": no tarball or sha512 integrity in the registry metadata");
-    const tgz = await get(tarball, "application/octet-stream");
-    if ("sha512-" + crypto.createHash("sha512").update(tgz).digest("base64") !== integrity) throw new Error(tarball + ": integrity mismatch");
+    if (opt.integrity && opt.integrity !== integrity) throw new Error(meta.name + "@" + meta.version + ": the registry's integrity is " + integrity + ", not the expected " + opt.integrity);
+    const tgz = opt.tgz ?? await get(tarball, "application/octet-stream");
+    if (sha512(tgz) !== integrity) throw new Error(tarball + ": integrity mismatch");
     const tar = zlib.gunzipSync(tgz);
-    let longName = null;
+    let longName = null, total = 0;
     for (let o = 0; o + 512 <= tar.length;) {
       const h = tar.subarray(o, o + 512);
       if (h.every((x) => x === 0)) break;
@@ -257,13 +295,15 @@ function fetchPackage() {
       longName = null;
       if (type !== "0" && type !== "5") continue; // links, devices: npm packages have none that matter
       const rel = name.replace(/^[^/]+\//, "");
-      if (!rel || rel.split("/").includes("..")) continue;
+      if (!rel || rel.startsWith("/") || rel.split("/").includes("..")) continue;
       const to = path.join(dir, rel);
       if (type === "5") { fs.mkdirSync(to, { recursive: true }); continue; }
+      if ((total += size) > (opt.max ?? Infinity)) throw new Error((meta.version ? meta.name + "@" + meta.version : meta.name) + " unpacks to more than " + opt.max + " bytes");
       fs.mkdirSync(path.dirname(to), { recursive: true });
       fs.writeFileSync(to, body, { mode: (octal(h, 100, 8) & 0o111) ? 0o755 : 0o644 });
     }
     if (!fs.existsSync(path.join(dir, "package.json"))) throw new Error(tarball + ": no package.json in the tarball");
+    return total;
   };
   // semver ranges as npm reads them (||, hyphen ranges, ^ ~ x and comparators); a prerelease only satisfies a set
   // with a comparator on the same major.minor.patch that has one too.
@@ -352,30 +392,6 @@ function fetchPackage() {
       }
     }
   };
-  (async () => {
-    const dir = path.join(cache, pkg + "@" + version);
-    if (fs.existsSync(path.join(dir, "package.json"))) return;
-    // The cache is in the user's project: keep it out of git (.webpod/cache/.gitignore, once).
-    fs.mkdirSync(cache, { recursive: true });
-    try { fs.writeFileSync(path.join(path.dirname(cache), ".gitignore"), "*\n", { flag: "wx" }); } catch {}
-    let meta;
-    try {
-      meta = JSON.parse(await get(registry.replace(/\/$/, "") + "/" + pkg.replace("/", "%2f") + "/" + version, "application/json"));
-    } catch (e) {
-      if (!(e instanceof NotFound)) throw e;
-      fs.mkdirSync(path.dirname(dir), { recursive: true });
-      fs.writeFileSync(dir + ".none", e.message + "\n");
-      process.stderr.write("webpod: " + e.message + "\n");
-      process.exitCode = 2;
-      return;
-    }
-    const tmp = dir + ".tmp-" + process.pid;
-    fs.rmSync(tmp, { recursive: true, force: true });
-    try {
-      await unpack(meta, tmp);
-      await install(tmp);
-    } catch (e) { fs.rmSync(tmp, { recursive: true, force: true }); throw e; }
-    try { fs.renameSync(tmp, dir); } catch (e) { fs.rmSync(tmp, { recursive: true, force: true }); if (!fs.existsSync(path.join(dir, "package.json"))) throw e; }
-  })().catch((e) => { process.stderr.write("webpod: " + (e && e.message || e) + "\n"); process.exitCode = 1; });
+  return { NotFound, get, sha512, metadata, unpack, install, satisfies, pick };
 }
-export const FETCH = "(" + fetchPackage.toString() + ")()";
+export const FETCH = "(" + fetchPackage.toString() + ")(" + npmLib.toString() + ")";

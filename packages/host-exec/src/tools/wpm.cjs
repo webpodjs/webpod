@@ -1,0 +1,236 @@
+#!/usr/bin/env node
+// wpm: webpod's tool packages. npm packages with a "webpod" manifest (resolve.js),
+// installed from the npm registry into $HOME/.webpod/pkgs/<name>@<version>, a launcher per command in $HOME/.webpod/bin.
+//   wpm install [<spec>...] [--save] [--force] [--integrity <sha512>]   no spec: what the nearest .webpod/tools.json pins
+//   wpm install --lazy <json>       launchers only, [{ name, version, integrity, commands }]: downloaded on first use
+//   wpm list | wpm remove <name|command|name@version>... | wpm which <command>          --json: machine-readable output
+// spec: git (@webpodjs/tool-git), git@<version or dist-tag>, @scope/name[@...], npm:<name>[@...], ./file.tgz.
+// The registry is npm_config_registry's; every tarball's sha512 is checked; no package script runs.
+"use strict";
+const fs = require("fs");
+const path = require("path");
+const R = require("../lib/resolve.cjs");
+const npmLib = require("../lib/npm.cjs");
+
+const HOME = process.env.WPM_HOME || path.join(process.env.HOME || "/root", ".webpod");
+const PKGS = path.join(HOME, "pkgs"), BIN = path.join(HOME, "bin"), STATE = path.join(HOME, "state.json");
+const RUNNER = path.join(__dirname, "..", "lib", "run.cjs");
+const REGISTRY = process.env.npm_config_registry || process.env.NPM_CONFIG_REGISTRY || "https://registry.npmjs.org";
+const MAX = Number(process.env.WPM_MAX_SIZE) || 2 ** 30;
+
+class Fail extends Error {}
+const fail = (m) => { throw new Fail(m); };
+const readJson = (p) => { try { return JSON.parse(fs.readFileSync(p, "utf8")); } catch { return null; } };
+const writeJson = (p, v) => { fs.mkdirSync(path.dirname(p), { recursive: true }); const t = p + ".tmp-" + process.pid; fs.writeFileSync(t, JSON.stringify(v, null, 2) + "\n"); fs.renameSync(t, p); };
+const fsView = { text: (p) => { try { return fs.readFileSync(p, "utf8"); } catch { return null; } }, exists: (p) => fs.existsSync(p) };
+const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+// bin/ and state.json change under a lock (a directory): installs of two processes do not interleave.
+function locked(f) {
+  const lock = path.join(HOME, ".lock");
+  fs.mkdirSync(HOME, { recursive: true });
+  for (let i = 0; ; i++) {
+    try { fs.mkdirSync(lock); break; } catch (e) {
+      if (e.code !== "EEXIST") throw e;
+      try { if (Date.now() - fs.statSync(lock).mtimeMs > 120e3) { fs.rmdirSync(lock); continue; } } catch {}
+      if (i > 1200) fail(lock + " is held by another wpm (remove it if none runs)");
+      sleep(50);
+    }
+  }
+  try { return f(); } finally { fs.rmdirSync(lock); }
+}
+const state = () => { const s = readJson(STATE) ?? {}; return { version: 1, packages: s.packages ?? {}, commands: s.commands ?? {} }; };
+const keyOf = (name, version) => name + "@" + version;
+const dirOf = (key) => path.join(PKGS, key);
+const markerOf = (cmd) => { try { return R.readMarker(fs.readFileSync(path.join(BIN, cmd), "utf8").slice(0, 4096)); } catch { return null; } };
+// The package (name) a launcher runs.
+const ownerOf = (cmd) => { const m = markerOf(cmd); if (!m) return null; const rel = m.dir.replace(/^\.\.\/pkgs\//, ""), at = rel.lastIndexOf("@"); return at > 0 ? rel.slice(0, at) : null; };
+const link = (cmd, key) => {
+  fs.mkdirSync(BIN, { recursive: true });
+  const p = path.join(BIN, cmd), t = p + ".tmp-" + process.pid;
+  fs.writeFileSync(t, R.launcherText("../pkgs/" + key, cmd, RUNNER), { mode: 0o755 });
+  fs.renameSync(t, p);
+};
+const du = (d) => { let n = 0; for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); n += e.isDirectory() ? du(p) : fs.lstatSync(p).size; } return n; };
+const info = (s, key) => { const p = s.packages[key]; return { ...p, default: Object.values(s.commands).includes(key) }; };
+
+// One package into pkgs/: from the registry (name, spec) or a tarball (file). Returns its state entry.
+async function fetchOne({ name, spec, file, integrity, force }, npm) {
+  let meta, tgz;
+  if (file) {
+    tgz = fs.readFileSync(file);
+    meta = { name: path.basename(file), dist: { tarball: file, integrity: npm.sha512(tgz) } };
+  } else {
+    if (!force && /^\d/.test(spec) && fs.existsSync(path.join(dirOf(keyOf(name, spec)), "package.json")) && state().packages[keyOf(name, spec)] && !state().packages[keyOf(name, spec)].lazy) return state().packages[keyOf(name, spec)];
+    try { meta = await npm.metadata(name, spec); } catch (e) { fail(e instanceof npm.NotFound ? name + "@" + spec + ": not in the registry (" + REGISTRY + ")" : e.message); }
+  }
+  fs.mkdirSync(PKGS, { recursive: true });
+  const tmp = path.join(PKGS, ".tmp-" + process.pid);
+  fs.rmSync(tmp, { recursive: true, force: true });
+  try {
+    await npm.unpack(meta, tmp, { integrity, tgz, max: MAX });
+    const pj = readJson(path.join(tmp, "package.json"));
+    if (!pj?.name || !pj.version) fail(meta.dist.tarball + ": its package.json has no name or version");
+    if (!file && (pj.name !== name || pj.version !== meta.version)) fail(meta.dist.tarball + " is " + pj.name + "@" + pj.version + ", not " + name + "@" + meta.version);
+    const m = R.manifestOf(pj);
+    if (!m) fail(pj.name + "@" + pj.version + " has no webpod manifest (its package.json's \"webpod\"), and wpm has no recipe for it");
+    const errs = R.checkManifest(m);
+    if (errs.length) fail(pj.name + "@" + pj.version + "'s webpod manifest: " + errs.join("; "));
+    if (!pj.webpod) writeJson(path.join(tmp, "webpod.json"), m);
+    // Dependencies the tarball does not bundle (third-party packages; ours have none): FETCH's installer, no scripts.
+    if (Object.keys(pj.dependencies ?? {}).length) await npm.install(tmp);
+    const key = keyOf(pj.name, pj.version), dir = dirOf(key);
+    const entry = { name: pj.name, version: pj.version, integrity: meta.dist.integrity, abi: m.abi ?? null, commands: Object.keys(m.commands), size: du(tmp), ...(pj.license ? { license: pj.license } : {}), ...(m.source ? { source: m.source } : {}), installed: new Date().toISOString() };
+    fs.mkdirSync(path.dirname(dir), { recursive: true });
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.renameSync(tmp, dir);
+    return entry;
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+// Records an installed (or lazy) package; links its commands when asked (an explicit install) or when none does yet.
+function record(entry, { makeDefault, force }) {
+  return locked(() => {
+    const s = state(), key = keyOf(entry.name, entry.version);
+    for (const cmd of entry.commands) {
+      const owner = ownerOf(cmd) ?? (s.commands[cmd] ? s.packages[s.commands[cmd]]?.name : null);
+      if (owner && owner !== entry.name && !force) fail("command " + cmd + " is " + owner + "'s; wpm install --force " + entry.name + " takes it");
+    }
+    s.packages[key] = entry;
+    for (const cmd of entry.commands) {
+      if (!makeDefault && s.commands[cmd] && s.packages[s.commands[cmd]] && fs.existsSync(path.join(BIN, cmd))) continue;
+      s.commands[cmd] = key;
+      link(cmd, key);
+    }
+    writeJson(STATE, s);
+    return info(s, key);
+  });
+}
+
+function save(entry, typed, cwd) {
+  const lock = R.projectLock(cwd, fsView);
+  const file = lock?.path ?? path.join(cwd, ".webpod", "tools.json");
+  const doc = readJson(file) ?? {};
+  doc.tools ??= {};
+  const key = Object.keys(doc.tools).find((k) => R.packageName(k) === entry.name) ?? (R.packageName(typed) === entry.name ? typed : entry.name);
+  doc.tools[key] = { version: entry.version, integrity: entry.integrity };
+  writeJson(file, doc);
+}
+
+async function install(specs, o) {
+  const npm = npmLib(require, REGISTRY);
+  const cwd = process.cwd();
+  if (o.lazy) {
+    let list;
+    try { list = JSON.parse(o.lazy); } catch { fail("--lazy: not JSON"); }
+    const out = [];
+    for (const t of Array.isArray(list) ? list : []) {
+      if (typeof t?.name !== "string" || typeof t.version !== "string" || !/^sha512-/.test(t.integrity ?? "") || !Array.isArray(t.commands) || !t.commands.every((c) => R.COMMAND.test(c) && !R.RESERVED.includes(c))) fail("--lazy: each tool is { name, version, integrity (sha512-...), commands }");
+      const key = keyOf(t.name, t.version), had = state().packages[key];
+      if (had && fs.existsSync(path.join(dirOf(key), "package.json"))) { out.push(locked(() => info(state(), key))); continue; }
+      out.push(record({ name: t.name, version: t.version, integrity: t.integrity, abi: null, commands: t.commands, size: 0, lazy: t.integrity }, { makeDefault: false, force: o.force }));
+    }
+    return out;
+  }
+  let todo;
+  if (!specs.length) {
+    const lock = R.projectLock(cwd, fsView);
+    if (!lock) fail("no spec, and no .webpod/tools.json from " + cwd + " up");
+    todo = Object.entries(lock.tools).map(([k, v]) => ({ name: R.packageName(k), spec: typeof v === "string" ? v : v?.version, integrity: v?.integrity, typed: k }));
+    for (const t of todo) if (typeof t.spec !== "string") fail(lock.path + ": " + t.typed + " has no version");
+  } else {
+    if (o.integrity && specs.length !== 1) fail("--integrity is for one spec");
+    todo = specs.map((s) => {
+      const file = /\.(tgz|tar\.gz)$/.test(s) && (s.includes("/") || fs.existsSync(s)) ? path.resolve(s) : null;
+      if (file) return { file, typed: s, makeDefault: true };
+      const { name, spec, typed } = R.parseSpec(s);
+      // A version the project pins (and its integrity), unless the spec names another.
+      const pin = R.pinOf(R.projectLock(cwd, fsView), name);
+      return { name, spec, typed, integrity: o.integrity ?? (pin && (spec === "latest" || spec === pin.version) ? pin.integrity : undefined), makeDefault: true };
+    });
+  }
+  const out = [];
+  for (const t of todo) {
+    const entry = await fetchOne({ ...t, force: o.force }, npm);
+    const key = keyOf(entry.name, entry.version), known = !!state().packages[key];
+    let done;
+    try { done = record(entry, { makeDefault: t.makeDefault ?? false, force: o.force }); }
+    catch (e) { if (!known) fs.rmSync(dirOf(key), { recursive: true, force: true }); throw e; }
+    if (o.save) save(entry, t.typed, cwd);
+    out.push(done);
+  }
+  return out;
+}
+
+function remove(names) {
+  if (!names.length) fail("wpm remove <name|command|name@version>...");
+  return locked(() => {
+    const s = state(), gone = [];
+    for (const n of names) {
+      let keys = Object.keys(s.packages).filter((k) => k === n);
+      if (!keys.length) keys = Object.keys(s.packages).filter((k) => s.packages[k].name === R.packageName(n) || s.packages[k].name === n);
+      if (!keys.length && s.commands[n]) keys = Object.keys(s.packages).filter((k) => s.packages[k].name === s.packages[s.commands[n]]?.name);
+      if (!keys.length) fail(n + " is not installed");
+      for (const k of keys) { fs.rmSync(dirOf(k), { recursive: true, force: true }); gone.push(k); delete s.packages[k]; }
+    }
+    // The commands of what went: another version of the same package, the latest installed, else no launcher.
+    for (const [cmd, key] of Object.entries(s.commands)) {
+      if (s.packages[key]) continue;
+      const name = key.slice(0, key.lastIndexOf("@"));
+      const next = Object.keys(s.packages).filter((k) => s.packages[k].name === name && s.packages[k].commands.includes(cmd)).sort((a, b) => String(s.packages[b].installed).localeCompare(String(s.packages[a].installed)))[0];
+      if (next) { s.commands[cmd] = next; link(cmd, next); }
+      else { delete s.commands[cmd]; if (ownerOf(cmd) === name) fs.rmSync(path.join(BIN, cmd), { force: true }); }
+    }
+    writeJson(STATE, s);
+    return gone;
+  });
+}
+
+function which(cmd) {
+  const launcher = path.join(BIN, cmd ?? "");
+  if (!cmd || !markerOf(cmd)) fail((cmd ?? "wpm which <command>") + (cmd ? ": no tool command" : ""));
+  const plan = R.resolveTool({ launcher, command: cmd, args: [], env: process.env, cwd: process.cwd() }, fsView);
+  return { command: cmd, package: plan.pkg?.name ?? null, version: plan.pkg?.version ?? null, abi: plan.abi, file: plan.file, installed: !plan.missing, ...(plan.pinnedBy ? { pinnedBy: plan.pinnedBy } : {}), ...(plan.error && !plan.missing ? { error: plan.error.message } : {}) };
+}
+
+const human = {
+  install: (r) => r.map((p) => (p.lazy ? "registered " : "installed ") + p.name + "@" + p.version + ": " + p.commands.join(", ")).join("\n"),
+  list: (r) => r.length ? r.map((p) => p.name + "@" + p.version + (p.lazy ? " (not downloaded yet)" : "") + "  " + p.commands.join(", ") + (p.default ? "" : "  (not the default)") + (p.license ? "  " + p.license : "") + (p.source ? "  source " + p.source : "")).join("\n") : "no tools in " + HOME + " (with hostExec, node-fast's $HOME is a host share: a pod booted without it has another $HOME)",
+  remove: (r) => r.map((k) => "removed " + k).join("\n"),
+  which: (r) => r.command + ": " + r.package + "@" + r.version + " (" + r.abi + ") " + (r.file ?? "") + (r.installed ? "" : " (not installed)") + (r.pinnedBy ? " (pinned by " + r.pinnedBy + ")" : "") + (r.error ? "\n" + r.error : ""),
+};
+
+async function main(argv) {
+  const o = { json: false, save: false, force: false, quiet: false, integrity: undefined, lazy: undefined };
+  const rest = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--json") o.json = true;
+    else if (a === "--save" || a === "-S") o.save = true;
+    else if (a === "--force" || a === "-f") o.force = true;
+    else if (a === "--quiet" || a === "-q") o.quiet = true;
+    else if (a === "--integrity" || a === "--lazy") { if (i + 1 >= argv.length) fail(a + " needs a value"); o[a.slice(2)] = argv[++i]; }
+    else if (a.startsWith("-") && a !== "-") fail("unknown option " + a);
+    else rest.push(a);
+  }
+  const [op, ...args] = rest;
+  let r;
+  if (op === "install" || op === "i" || op === "add") r = await install(args, o);
+  else if (op === "list" || op === "ls") { const s = state(); r = Object.keys(s.packages).sort().map((k) => info(s, k)); }
+  else if (op === "remove" || op === "rm" || op === "uninstall") r = remove(args);
+  else if (op === "which") r = which(args[0]);
+  else if (op === "--version" || op === "version") { process.stdout.write(readJson(path.join(__dirname, "..", "package.json"))?.version + "\n"); return; }
+  else { process.stderr.write("usage: wpm install [<spec>...] [--save] [--force] | wpm list | wpm remove <name>... | wpm which <command>  [--json]\n"); process.exitCode = 2; return; }
+  if (o.json) process.stdout.write(JSON.stringify({ [op === "i" || op === "add" ? "install" : op === "ls" ? "list" : op === "rm" || op === "uninstall" ? "remove" : op]: r }) + "\n");
+  else if (!o.quiet) { const k = op === "i" || op === "add" ? "install" : op === "ls" ? "list" : op === "rm" || op === "uninstall" ? "remove" : op; const t = human[k](r); if (t) process.stdout.write(t + "\n"); }
+}
+
+const json = process.argv.includes("--json");
+main(process.argv.slice(2)).catch((e) => {
+  const message = e instanceof Fail ? e.message : (e && e.message) || String(e);
+  if (json) process.stdout.write(JSON.stringify({ error: { message } }) + "\n");
+  process.stderr.write("wpm: " + message + "\n");
+  process.exitCode = 1;
+});

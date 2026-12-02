@@ -8,6 +8,14 @@ every commit.
 
 ### Added
 
+- **Tool packages: wpm**: command-line tools built for WebAssembly install as npm packages with a
+  `webpod` manifest in their package.json (`@webpodjs/tool-<name>`, R3): `wpm install git` puts the package in
+  `$HOME/.webpod/pkgs` and a launcher per command in `$HOME/.webpod/bin`, which runs the wasm on the host
+  (webpod's WASI, the compiled Module shared by the page's processes) and in the guest without host mode (its
+  node's WASI, or a native program of the same name further on `PATH`). `.webpod/tools.json` pins a project's
+  versions; every tarball's sha512 is checked and no package script runs. What the host cannot give a tool (its
+  manifest's `needs`, `guest` arguments) runs it in the guest (`docs/host-exec.md`, "Tools (wpm)").
+
 - **Host processes: `node --test` and `node --watch`**: node:test's runner and watch mode
   run on the host instead of in the guest. `--test` with its options (`--test-reporter`, `--test-name-pattern`,
   `--test-only`, `--test-concurrency`, `--experimental-test-isolation`, `--experimental-test-coverage`,...)

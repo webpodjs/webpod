@@ -1,0 +1,168 @@
+// Tool packages: npm packages whose package.json "webpod" field (the manifest) names
+// commands, installed by wpm into $HOME/.webpod/pkgs/<name>@<version> with a launcher per command in
+// $HOME/.webpod/bin. One module for what a command is, used by wpm and its runner (lib/resolve.cjs, built from this
+// file) and by spawn-route.js: no imports, no node APIs.
+//   resolveTool({ launcher, command, args, env, cwd }, fs) -> plan
+//     fs: { text(path) -> string | null (null: no such file), exists(path) -> boolean }
+//   plan: { pkg: { name, version, dir }, abi, file, argv, env, needs, guest, pinnedBy, missing, error }
+
+/** The scope of webpod's own tool packages: wpm install git is @webpodjs/tool-git. */
+export const SCOPE = "@webpodjs/tool-";
+export const ABIS = ["wasip1", "wasix-lite", "node"];
+export const NEEDS = ["stdin", "net", "spawn", "threads"];
+export const COMMAND = /^[a-z0-9][a-z0-9._+-]*$/;
+/** Commands no tool package may take. */
+export const RESERVED = ["node", "npm", "npx", "corepack", "pnpm", "pnpx", "yarn", "wpm", "sh", "bash", "dash", "ash", "env"];
+/** The second line of a launcher: MARKER <package dir, relative to the launcher's directory> <command>. */
+export const MARKER = "// webpod:tool ";
+
+// Packages without a manifest of their own: what wpm knows of them (homescoop's recipes; R3-B §4.1). The file is the
+// package's own; the recipe is saved as webpod.json next to its package.json when installed.
+export const RECIPES = {
+  "pandoc-wasm": { abi: "wasip1", commands: { pandoc: { wasm: "src/pandoc.wasm", cwd: "argv" } } },
+  "@yowasp/clang": { abi: "node", commands: { clang: { main: "lib/api.js" } } },
+};
+
+/** The package a name stands for: npm:<name> and @scope/name as they are, a recipe's name, else @webpodjs/tool-<name>. */
+export function packageName(name) {
+  if (name.startsWith("npm:")) return name.slice(4);
+  if (name.startsWith("@") || Object.hasOwn(RECIPES, name)) return name;
+  return SCOPE + name;
+}
+
+/** <name>[@<version or dist-tag>] -> { name (the package's), spec ("latest" by default), typed (the name as given) }. */
+export function parseSpec(s) {
+  const at = s.indexOf("@", s.startsWith("@") ? 1 : s.startsWith("npm:@") ? 5 : 0);
+  const typed = at < 0 ? s : s.slice(0, at), spec = at < 0 ? "" : s.slice(at + 1);
+  return { name: packageName(typed), spec: spec || "latest", typed };
+}
+
+/** A package's manifest: its "webpod" field, else wpm's recipe, else null. */
+export function manifestOf(pj) {
+  if (pj && typeof pj.webpod === "object" && pj.webpod) return pj.webpod;
+  return (pj && Object.hasOwn(RECIPES, pj.name) && RECIPES[pj.name]) || null;
+}
+
+const norm = (p) => {
+  const out = [];
+  for (const c of p.split("/")) { if (c === "..") out.pop(); else if (c && c !== ".") out.push(c); }
+  return "/" + out.join("/");
+};
+const join = (a, b) => norm(b.startsWith("/") ? b : a + "/" + b);
+const dirname = (p) => p.slice(0, p.lastIndexOf("/")) || "/";
+const inside = (dir, p) => p.startsWith(dir + "/");
+
+/** What is wrong with a manifest (strings; none: it is fine). */
+export function checkManifest(m) {
+  const errs = [];
+  if (!m || typeof m !== "object") return ["no webpod manifest"];
+  if (m.abi !== undefined && !ABIS.includes(m.abi)) errs.push("abi " + JSON.stringify(m.abi) + " is none of " + ABIS.join(", "));
+  const cmds = m.commands && typeof m.commands === "object" ? Object.entries(m.commands) : [];
+  if (!cmds.length) errs.push("no commands");
+  const strings = (x) => Array.isArray(x) && x.every((a) => typeof a === "string");
+  const env = (x) => x === undefined || (typeof x === "object" && x && Object.values(x).every((v) => typeof v === "string"));
+  const needs = (x) => x === undefined || (typeof x === "object" && x && Object.entries(x).every(([k, v]) => NEEDS.includes(k) && typeof v === "boolean"));
+  if (!env(m.env)) errs.push("env: strings only");
+  if (!needs(m.needs)) errs.push("needs: booleans of " + NEEDS.join(", "));
+  if (m.guest !== undefined && !strings(m.guest)) errs.push("guest: a list of arguments");
+  for (const [name, c] of cmds) {
+    const at = "command " + name + ": ";
+    if (!COMMAND.test(name)) { errs.push(at + "not a command name (" + COMMAND + ")"); continue; }
+    if (RESERVED.includes(name)) { errs.push(at + "reserved"); continue; }
+    if (!c || typeof c !== "object") { errs.push(at + "not an object"); continue; }
+    const abi = c.abi ?? m.abi;
+    if (!ABIS.includes(abi)) { errs.push(at + "abi " + JSON.stringify(abi) + " is none of " + ABIS.join(", ")); continue; }
+    const file = abi === "node" ? c.main : c.wasm;
+    if (typeof file !== "string" || !file || !inside("/p", join("/p", file))) errs.push(at + (abi === "node" ? "main" : "wasm") + ": a file inside the package");
+    if (c.args !== undefined && !strings(c.args)) errs.push(at + "args: a list of strings");
+    if (c.argv0 !== undefined && typeof c.argv0 !== "string") errs.push(at + "argv0: a string");
+    if (c.cwd !== undefined && !["chdir", "argv", "none"].includes(c.cwd)) errs.push(at + "cwd: chdir, argv or none");
+    if (!env(c.env)) errs.push(at + "env: strings only");
+    if (!needs(c.needs)) errs.push(at + "needs: booleans of " + NEEDS.join(", "));
+    if (c.guest !== undefined && !strings(c.guest)) errs.push(at + "guest: a list of arguments");
+  }
+  return errs;
+}
+
+/** A launcher's text: a node script (the guest's node runs it without host mode), runner the absolute path of run.cjs. */
+export function launcherText(rel, command, runner) {
+  return "#!/usr/bin/env node\n" + MARKER + rel + " " + command + "\nrequire(" + JSON.stringify(runner) + ")(__filename, " + JSON.stringify(command) + ");\n";
+}
+
+/** A launcher's marker (from the start of its text): { dir (relative to the launcher's directory), command } or null. */
+export function readMarker(head) {
+  const nl = head.indexOf("\n");
+  if (!head.startsWith("#!") || nl < 0 || !head.startsWith(MARKER, nl + 1)) return null;
+  const end = head.indexOf("\n", nl + 1);
+  const line = head.slice(nl + 1 + MARKER.length, end < 0 ? head.length : end).trim();
+  const sp = line.lastIndexOf(" ");
+  return sp > 0 ? { dir: line.slice(0, sp), command: line.slice(sp + 1) } : null;
+}
+
+const json = (fs, p) => { try { const t = fs.text(p); return t == null ? null : JSON.parse(t); } catch { return null; } };
+
+/** The nearest .webpod/tools.json from cwd up: { path, tools } or null. */
+export function projectLock(cwd, fs) {
+  for (let d = norm(cwd); ; d = dirname(d)) {
+    const p = (d === "/" ? "" : d) + "/.webpod/tools.json", t = json(fs, p);
+    if (t && typeof t.tools === "object" && t.tools) return { path: p, tools: t.tools };
+    if (d === "/") return null;
+  }
+}
+
+/** The version (and integrity) lock pins of package name: { version, integrity? } or null. */
+export function pinOf(lock, name) {
+  for (const [key, v] of Object.entries(lock?.tools ?? {})) {
+    if (packageName(key) !== name) continue;
+    const version = typeof v === "string" ? v : v?.version;
+    if (typeof version === "string") return { version, ...(typeof v?.integrity === "string" ? { integrity: v.integrity } : {}) };
+  }
+  return null;
+}
+
+/** What running command (args, env, cwd) through the launcher at path launcher (its real path) is. */
+export function resolveTool({ launcher, command, args = [], env = {}, cwd = "/" }, fs) {
+  const plan = { pkg: null, abi: null, file: null, argv: null, env: null, needs: {}, guest: null, pinnedBy: null, missing: null, error: null };
+  const fail = (code, message) => ((plan.error = { code, message }), plan);
+  const marker = readMarker(fs.text(launcher) ?? "");
+  if (!marker) return fail(126, launcher + " is not a tool launcher");
+  command ??= marker.command;
+  const home = dirname(dirname(launcher)), pkgs = home + "/pkgs";
+  let dir = join(dirname(launcher), marker.dir);
+  const rel = dir.startsWith(pkgs + "/") ? dir.slice(pkgs.length + 1) : "", at = rel.lastIndexOf("@");
+  if (at <= 0) return fail(126, launcher + ": " + marker.dir + " is not a package directory of " + pkgs);
+  const id = { name: rel.slice(0, at), version: rel.slice(at + 1) };
+  // The project's lock picks another version of the same package.
+  const lock = projectLock(cwd, fs), pin = pinOf(lock, id.name);
+  if (pin) {
+    plan.pinnedBy = lock.path;
+    if (pin.version !== id.version) { id.version = pin.version; dir = pkgs + "/" + id.name + "@" + pin.version; }
+    if (pin.integrity) id.integrity = pin.integrity;
+  }
+  plan.pkg = { name: id.name, version: id.version, dir };
+  const pj = json(fs, dir + "/package.json");
+  if (!pj) {
+    plan.missing = { name: id.name, version: id.version, ...(id.integrity ? { integrity: id.integrity } : {}) };
+    return fail(127, command + ": " + id.name + "@" + id.version + " is not installed" + (plan.pinnedBy ? " (" + plan.pinnedBy + " pins it); run wpm install" : "; run wpm install " + id.name + "@" + id.version));
+  }
+  const m = (typeof pj.webpod === "object" && pj.webpod) || json(fs, dir + "/webpod.json") || manifestOf(pj);
+  const c = m?.commands?.[command];
+  if (!c) return fail(127, command + ": " + id.name + "@" + id.version + " has no command " + command);
+  const abi = (plan.abi = c.abi ?? m.abi);
+  if (!ABIS.includes(abi)) return fail(126, command + ": abi " + abi + " is not supported");
+  const file = join(dir, (abi === "node" ? c.main : c.wasm) ?? "");
+  if (!inside(dir, file)) return fail(126, command + ": " + file + " is not a file of its package");
+  plan.file = file;
+  const sub = (s) => String(s).replaceAll("${pkg}", dir).replaceAll("${cwd}", cwd).replaceAll("${home}", env.HOME ?? "/root");
+  // cwd "argv": the arguments that are paths of existing files, relative to cwd, made absolute (a build without
+  // crt-cwd starts in "/"). The node abi has a cwd of its own.
+  const user = abi !== "node" && c.cwd === "argv" ? args.map((a) => (a && !a.startsWith("-") && !a.startsWith("/") && fs.exists(join(cwd, a)) ? join(cwd, a) : a)) : args;
+  plan.argv = [abi === "node" ? file : (c.argv0 ?? command), ...(c.args ?? []).map(sub), ...user];
+  plan.env = abi === "node" || c.cwd === "none" ? {} : { PWD: cwd };
+  for (const [k, v] of Object.entries({ ...m.env, ...c.env })) plan.env[k] = sub(v);
+  plan.needs = { ...m.needs, ...c.needs };
+  const guest = [...(m.guest ?? []), ...(c.guest ?? [])];
+  const hit = args.find((a) => guest.some((g) => a === g || (g.endsWith("=") && a.startsWith(g))));
+  if (hit !== undefined) plan.guest = "the argument " + hit + " runs in the guest (" + id.name + "'s manifest)";
+  return plan;
+}
