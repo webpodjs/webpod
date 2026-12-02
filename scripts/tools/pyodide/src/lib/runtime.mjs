@@ -1,0 +1,177 @@
+// The Python runtime of @webpodjs/tool-pyodide: Pyodide (CPython for emscripten) as a node program, which in
+// webpod's host mode is a host process (its files the pod's, its sockets the pod's ports through the net Worker).
+//   run(argv, { command, exe, venv })   python's command line (CPython's options, -c, -m, a script, -, the REPL)
+// Pyodide parses CPython's options itself (loadPyodide's args: -B, -O, -I, -s, -S, -u, -E, -X ...); this file finds
+// what to run, mounts the files (NODEFS at their own paths), sets up the environment's site-packages and runs the code
+// through lib/webpod_py/runner.py, which prints an uncaught exception as CPython does and gives the exit code.
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const here = path.dirname(new URL(import.meta.url).pathname);
+export const PKG = path.dirname(here);
+const PYODIDE = path.join(PKG, "pyodide");
+const host = globalThis[Symbol.for("webpod.host")];
+
+/** Whether this engine can suspend wasm on a promise (JSPI: asyncio.run, time.sleep): the current API or node 22's. */
+export const jspi = () => typeof WebAssembly.Suspending === "function" || typeof WebAssembly.Suspender === "function";
+
+// CPython's options that take a value (the next argument, or the rest of this one).
+const WITH_VALUE = new Set(["c", "m", "W", "X", "Q"]);
+/**
+ * python's argv: { opts: the interpreter's options (for Pyodide's args), mode: "c" | "m" | "file" | "stdin" | "repl",
+ * target, rest: the program's arguments, inspect, version, help }.
+ */
+export function parseArgs(argv) {
+  const out = { opts: [], mode: null, target: null, rest: [], inspect: false, quiet: false, version: 0, help: false, warn: [], xopts: [] };
+  let i = 0;
+  for (; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--") { i++; break; }
+    if (a === "--version") { out.version++; continue; }
+    if (a === "--help" || a === "--help-env" || a === "--help-xoptions" || a === "--help-all") { out.help ||= a; continue; }
+    if (a === "-" || !a.startsWith("-") || a.length === 1) break;
+    for (let j = 1; j < a.length; j++) {
+      const f = a[j];
+      if (WITH_VALUE.has(f)) {
+        const v = j + 1 < a.length ? a.slice(j + 1) : argv[++i];
+        if (v === undefined) throw Object.assign(new Error("Argument expected for the -" + f + " option"), { usage: true });
+        if (f === "c" || f === "m") { out.mode = f; out.target = v; out.rest = argv.slice(i + 1); return out; }
+        if (f === "W") out.warn.push(v);
+        else if (f === "X") out.xopts.push(v);
+        break;
+      }
+      if (f === "V") out.version++;
+      else if (f === "h" || f === "?") out.help ||= "-h";
+      else if (f === "i") { out.inspect = true; out.opts.push("-i"); }
+      else if (f === "q") out.quiet = true;
+      else if ("bBdEIOPRsSuv".includes(f)) out.opts.push("-" + f);
+      else throw Object.assign(new Error("Unknown option: -" + f), { usage: true });
+    }
+  }
+  const t = argv[i];
+  if (t === undefined) out.mode = "repl";
+  else if (t === "-") { out.mode = "stdin"; out.rest = argv.slice(i + 1); }
+  else { out.mode = "file"; out.target = t; out.rest = argv.slice(i + 1); }
+  return out;
+}
+
+const VERSION = () => JSON.parse(fs.readFileSync(path.join(PYODIDE, "pyodide-lock.json"), "utf8")).info.python;
+
+// The directories Python sees as they are: the workspace, home, /tmp, this package and the working directory.
+const mounts = (cwd) => {
+  const out = new Set();
+  for (const d of ["/workspace", process.env.HOME, "/tmp", PKG, cwd, process.env.VIRTUAL_ENV]) {
+    if (!d) continue;
+    try { if (fs.statSync(d).isDirectory()) out.add(fs.realpathSync(d)); } catch {}
+  }
+  // Inner ones are seen through the outer ones' mounts.
+  return [...out].sort().filter((d, i, all) => !all.slice(0, i).some((o) => d === o || d.startsWith(o === "/" ? o : o + "/")));
+};
+
+/** The environment this run belongs to: a venv given (its launchers), VIRTUAL_ENV, else none (the user's site). */
+const envOf = (venv) => {
+  const v = venv ?? process.env.VIRTUAL_ENV;
+  return v && fs.existsSync(path.join(v, "pyvenv.cfg")) ? path.resolve(v) : null;
+};
+
+// pyodide.asm.wasm compiled once for the page (host mode: the processes' shared Modules), else here.
+async function withSharedModule(f) {
+  if (!host?.wasmModule) return f();
+  const W = WebAssembly, instantiate = W.instantiate;
+  const file = path.join(PYODIDE, "pyodide.asm.wasm"), st = fs.statSync(file);
+  W.instantiate = function (bytes, imports) {
+    if (bytes instanceof WebAssembly.Module || !(bytes?.byteLength === st.size)) return instantiate.call(W, bytes, imports);
+    const mod = host.wasmModule(file + ":" + st.size + ":" + st.mtimeMs, () => new WebAssembly.Module(bytes));
+    return instantiate.call(W, mod, imports).then((instance) => ({ module: mod, instance }));
+  };
+  try { return await f(); } finally { W.instantiate = instantiate; }
+}
+
+export async function run(argv, { command = "python3", exe = null, venv = null } = {}) {
+  let a;
+  try { a = parseArgs(argv); } catch (e) {
+    if (!e.usage) throw e;
+    process.stderr.write(e.message + "\nusage: " + command + " [option] ... [-c cmd | -m mod | file | -] [arg] ...\nTry `python -h' for more information.\n");
+    return 2;
+  }
+  // (CPython 3.14.2's own help texts, lib/help/)
+  if (a.help) { process.stdout.write(fs.readFileSync(path.join(PKG, "lib", "help", (a.help === "-h" || a.help === "--help" ? "h" : a.help.slice(2)) + ".txt"), "utf8").replaceAll("${argv0}", command)); return 0; }
+  if (a.version === 1) { process.stdout.write("Python " + VERSION() + "\n"); return 0; }
+  const cwd = process.cwd();
+  const env = envOf(venv);
+  // python -m pip and -m venv are this package's (lib/webpod_py/pip.py, venv.py): CPython's main does not run them.
+  const own = a.mode === "m" && { pip: "pip", pip3: "pip", venv: "venv" }[a.target];
+  const pyArgs = a.version ? ["-VV"] : [...a.opts, ...a.xopts.flatMap((x) => ["-X", x]), ...(a.mode === "c" ? ["-c", a.target] : a.mode === "m" ? ["-m", own ? "webpod_py." + own : a.target] : a.mode === "file" ? [a.target] : a.mode === "stdin" ? ["-"] : []), ...a.rest];
+  const { loadPyodide } = await import(pathToFileURL(path.join(PYODIDE, "pyodide.mjs")).href);
+  const write = (fd) => ({ write: (b) => { fs.writeSync(fd, b); return b.length; }, isatty: fs.isatty?.(fd) ?? false });
+  let py;
+  try {
+    py = await withSharedModule(() => loadPyodide({
+      indexURL: PYODIDE + "/",
+      packageCacheDir: cacheDir("pyodide-" + VERSION()),
+      args: pyArgs,
+      // PYTHONINSPECT empty: SystemExit ends the process as CPython's (Pyodide's default keeps the interpreter);
+      // CPython's line REPL, PyREPL needs a terminal of its own. The warnings' options (-W, PYTHONWARNINGS) come after
+      // Pyodide's bootstrap, which "error" would break (setup.py).
+      env: { PYTHONINSPECT: "", PYTHON_BASIC_REPL: "1", ...process.env, PYTHONWARNINGS: "", HOME: process.env.HOME ?? "/root", ...(env ? { VIRTUAL_ENV: env } : {}) },
+      _sysExecutable: exe ?? path.join(PKG, "bin", command),
+      stdout: (s) => process.stdout.write(s + "\n"),
+      stderr: (s) => process.stderr.write(s + "\n"),
+      // The directories at their own paths, and the working directory before the interpreter starts (PYTHONPATH's
+      // relative entries, sys.path[0]).
+      fsInit: async (FS) => { for (const d of mounts(cwd)) { FS.mkdirTree(d); FS.mount(FS.filesystems.NODEFS, { root: d }, d); } FS.chdir(cwd); },
+    }));
+  } catch (e) {
+    if (e?.constructor?.name === "ExitStatus") return e.status;
+    throw e;
+  }
+  py.setStdout(write(1));
+  py.setStderr(write(2));
+  py.setStdin({ read: (buf) => { try { return fs.readSync(0, buf, 0, buf.length, null); } catch (e) { if (e.code === "EAGAIN" || e.code === "EOF") return 0; throw e; } }, isatty: fs.isatty?.(0) ?? false });
+  const interrupt = new Int32Array(new SharedArrayBuffer(4));
+  py.setInterruptBuffer(interrupt);
+  const onInt = () => { interrupt[0] = 2; };
+  process.on("SIGINT", onInt);
+  py.registerJsModule("webpod_js", { host: !!host, jspi: jspi(), pkg: PKG, cwd });
+  // This package's setup (lib/webpod_py/setup.py: the environment's site-packages, what Pyodide lacks), then CPython's
+  // main: -c, -m, the script, stdin, the REPL, as CPython runs them (Pyodide's run_main).
+  const lib = path.join(PKG, "lib");
+  py.runPython("import sys\nsys.path.insert(0, " + JSON.stringify(lib) + ")\nimport webpod_py.setup\nsys.path.remove(" + JSON.stringify(lib) + ")");
+  py.pyimport("webpod_py.setup").main(py.toPy({ env, bytecode: !a.opts.includes("-B") && !process.env.PYTHONDONTWRITEBYTECODE, nosite: a.opts.includes("-S"), nousersite: a.opts.includes("-s") || a.opts.includes("-I") || !!process.env.PYTHONNOUSERSITE, environ: Object.fromEntries(["PYTHONINSPECT", "PYTHON_BASIC_REPL", "PYTHONWARNINGS"].map((k) => [k, process.env[k] ?? null])), warn: [...(a.opts.includes("-E") || a.opts.includes("-I") ? [] : (process.env.PYTHONWARNINGS ?? "").split(",").filter(Boolean)), ...a.warn], own: !!own }));
+  let code;
+  try {
+    code = jspi() ? await py._module.promisingRunMain() : py._module._run_main();
+  } catch (e) {
+    // (sys.exit: CPython's Py_Exit, which finalizes and exits)
+    if (e?.constructor?.name === "ExitStatus") return e.status;
+    throw e;
+  }
+  process.off("SIGINT", onInt);
+  // An uncaught KeyboardInterrupt ends the process by SIGINT, as CPython's main does.
+  if (code && py.runPython("import sys\nisinstance(getattr(sys, 'last_exc', None), KeyboardInterrupt)")) { process.kill(process.pid, "SIGINT"); return 130; }
+  // What CPython's finalization does that a program sees: atexit's functions, the streams flushed. (Not
+  // Py_FinalizeEx: after a stack switch it ends in a fatal error.)
+  try { py.runPython("import atexit, sys\natexit._run_exitfuncs()\nfor s in (sys.stdout, sys.stderr):\n    try:\n        s.flush()\n    except Exception:\n        pass"); } catch {}
+  return Number(code ?? 0);
+}
+
+/**
+ * Outside host mode, a node without the current JSPI runs this program again with node 22's (--experimental-wasm-jspi:
+ * WebAssembly.Suspender, which Pyodide takes too): asyncio.run and time.sleep need it. Returns its exit code, or null
+ * when this node can run it itself.
+ */
+export async function withJspi(file) {
+  if (host || jspi() || process.execArgv.includes("--experimental-wasm-jspi") || Number(process.versions.node.split(".")[0]) < 22) return null;
+  const { spawnSync } = await import("node:child_process");
+  const r = spawnSync(process.execPath, ["--experimental-wasm-jspi", ...process.execArgv, file, ...process.argv.slice(2)], { stdio: "inherit" });
+  if (r.signal) process.kill(process.pid, r.signal);
+  return r.status ?? 1;
+}
+
+/** A cache directory of this package's under $HOME/.cache/webpod-python (wheels, Pyodide's packages). */
+export function cacheDir(name) {
+  const d = path.join(process.env.XDG_CACHE_HOME ?? path.join(process.env.HOME ?? "/root", ".cache"), "webpod-python", name);
+  try { fs.mkdirSync(d, { recursive: true }); } catch {}
+  return d;
+}

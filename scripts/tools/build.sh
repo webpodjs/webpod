@@ -18,8 +18,11 @@ rm -rf "$PKG" && mkdir -p "$WORK" "$PKG/bin"
 [ -z "$NATIVE" ] || { rm -rf "$NATIVE" && mkdir -p "$NATIVE"; }
 export TOOLS OUT WORK PKG NATIVE
 . "$TOOLS/common/toolchain.sh"
-setup_wasi_sdk
-setup_common
+# A package of upstream's build as it is (tool.json's toolchain "none": Pyodide's) builds nothing for wasm32-wasip1.
+if [ "$(node -p "require(process.argv[1]).toolchain" "$TOOLS/$tool/tool.json")" != none ]; then
+  setup_wasi_sdk
+  setup_common
+fi
 # The tool's build: its sources into $WORK, its files into $PKG (bin/*.wasm, licenses/), the native build into $NATIVE.
 . "$TOOLS/$tool/build.sh"
 node "$TOOLS/common/pack.mjs" "$TOOLS/$tool" "$PKG" "$OUT"

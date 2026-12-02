@@ -1,0 +1,49 @@
+{
+  "name": "pyodide",
+  "version": "314.0.8",
+  "revision": 1,
+  "title": "Python (Pyodide)",
+  "summary": "CPython 3.14.2 for emscripten with its standard library",
+  "license": "MPL-2.0 AND PSF-2.0 AND MIT",
+  "homepage": "https://pyodide.org",
+  "upstream": "pyodide",
+  "source": {
+    "npm": "pyodide@314.0.8",
+    "url": "https://registry.npmjs.org/pyodide/-/pyodide-314.0.8.tgz",
+    "sha256": "9a52704e0ae5b07aaacb8e4fed9f1658e8024694a078695ea45ac79dee4cefcb",
+    "integrity": "sha512-74Wq1kXOC+CCEzAfxuRAO701nAcCMLjf8NrwvWpu8S41dVMXwXmLQ05dYB+F4e46AdnGo0oq7YHSVUpHsoarLQ==",
+    "git": "https://github.com/pyodide/pyodide",
+    "tag": "314.0.8"
+  },
+  "toolchain": "none",
+  "notes": [
+    "Pyodide's npm package as it is (pyodide/: CPython 3.14.2 and its standard library for emscripten), run as a node program: in webpod's host mode a host process, its files and sockets the pod's. CPython's own main runs the command line (-c, -m, a script, -, -i, the REPL: the line one), with the same tracebacks and exit codes. sys.platform is \"emscripten\"; errno numbers are emscripten's (ENOENT is 44).",
+    "No threads, processes or signals of its own: threading.Thread.start raises RuntimeError, subprocess and os.system fail; asyncio.run and time.sleep need WebAssembly stack switching (JSPI), which current Chromium, Firefox and Safari have (node 22 with --experimental-wasm-jspi, which the launcher adds)."
+  ],
+  "webpod": {
+    "abi": "node",
+    "commands": {
+      "python": {
+        "main": "bin/python.mjs",
+        "args": [
+          "--webpod-as",
+          "python"
+        ]
+      },
+      "python3": {
+        "main": "bin/python.mjs",
+        "args": [
+          "--webpod-as",
+          "python3"
+        ]
+      },
+      "python3.14": {
+        "main": "bin/python.mjs",
+        "args": [
+          "--webpod-as",
+          "python3.14"
+        ]
+      }
+    }
+  }
+}

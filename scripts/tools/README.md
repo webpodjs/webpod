@@ -11,6 +11,7 @@ the manifest its runner reads, docs/host-exec.md). Each tool is a directory here
 | sqlite | `@webpodjs/tool-sqlite` | `sqlite3` | 3.54.1 (sqlite-autoconf) | public domain, Zlib |
 | coreutils | `@webpodjs/tool-coreutils` | `ls`, `cat`, `sort`, `sha256sum`, ... (uutils, multicall) | 0.13.0 (git tag) | MIT |
 | cpython | `@webpodjs/tool-cpython` | `python3.15`, `cpython` (CPython with zlib, bz2, lzma, sqlite3, decimal; `python3` and `pip` are the Pyodide package's) | 3.15.2 (git tag) | PSF-2.0 and the libraries' |
+| pyodide | `@webpodjs/tool-pyodide` | `python`, `python3`, `python3.14` (Pyodide: CPython for emscripten, a node program, abi `node`) | 314.0.8 (npm's tarball) | MPL-2.0, PSF-2.0, MIT |
 
 ```sh
 scripts/tools/build.sh <tool> <out> [--native]   # <out>/webpodjs-tool-<name>-<version>.tgz, <out>/SHA256SUMS
@@ -24,16 +25,19 @@ node scripts/tools/common/test.mjs <tool> <out>  # its test.json: the packed tar
   sha256), what it bundles, its license (SPDX), how it differs from upstream's builds (`notes`, into its README) and
   the manifest (`webpod`: abi, commands, needs, shadow; wpm's, docs/host-exec.md "Tools (wpm)"), and `testRunner:
   "wasmtime"` when node's own WASI cannot run the wasm (it crashes on some of CPython's work) for the native tests.
-- `build.sh`: sourced by `build.sh` with the toolchain set up (`common/toolchain.sh`): it fetches the source (checked
+- `build.sh`: sourced by `build.sh` with the toolchain set up (`common/toolchain.sh`; none for a package whose tool.json
+  says `"toolchain": "none"`: upstream's files as they are, with webpod's runtime from `src/`): it fetches the source (checked
   against the pinned commit or sha256), builds it and puts the package's files in `$PKG`: `bin/*.wasm` and
   `licenses/` (upstream's license files, the bundled libraries', and for Rust tools `THIRD-PARTY.md`, the linked crates
   and their license texts, `common/rust-notice.mjs`). With `--native` it also builds the same source for this machine
   into `$NATIVE` (the tests' reference).
 - `*.patch`: what the WASI build needs that upstream does not have, each named in the tool's notes.
 - `test.json`: the cases (`common/case.mjs`): files, a command, its stdin, commands to run before it, the environment
-  (`env`, the spec's and the case's; `${dir}` is the case's directory); each is run by the wasm and by the native build
-  and must give the same exit code and output. `verify`: commands of the native build run afterwards in both work
-  directories, which must succeed and print the same (git fsck of the repository the wasm wrote).
+  (`env`, the spec's and the case's; `${dir}` is the case's directory, `${tests}` the tests' own); each is run by the
+  wasm (a node program's main, as wpm's runner runs it) and by the native build and must give the same exit code and
+  output. A command with a `/` is a file a case made (a virtual environment's `bin/python`), run as it is in both.
+  `verify`: commands of the native build run afterwards in both work directories, which must succeed and print the
+  same (git fsck of the repository the wasm wrote).
 - For GPL software, `build.sh` calls `source_offer` with the upstream tarballs it unpacked: the package's complete
   source next to it (Releasing, below).
 
