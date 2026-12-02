@@ -70,11 +70,20 @@ export function acfEdits(src, ast, parse, { topLevel = true } = {}) {
   const b = new AcfInsertions();
   const prologueEnd = (body) => { let at = -1; for (const s of body) { if (s.type === "ExpressionStatement" && s.directive !== undefined) at = s.end; else break; } return at; };
   const uses = new Set();
+  // Where the words the walk acts on are (await, for await's too, catch, finally, eval: keywords have no escapes): a
+  // subtree with none of them has nothing to rewrite and is not walked, most of a big module's tree.
+  const words = [];
+  for (const m of src.matchAll(/\b(?:await|catch|finally|eval)\b/g)) words.push(m.index);
+  const any = (s, e) => {
+    let lo = 0, hi = words.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (words[mid] < s) lo = mid + 1; else hi = mid; }
+    return lo < words.length && words[lo] < e;
+  };
   // fn: the nearest function (or the Program, a module's top-level await); labeled: a for await under labels.
   const visit = (n, fn, parent) => {
     if (!n || typeof n !== "object") return;
     if (Array.isArray(n)) { for (const x of n) visit(x, fn, parent); return; }
-    if (typeof n.type !== "string") return;
+    if (typeof n.type !== "string" || !any(n.start, n.end)) return;
     const inner = n.type === "FunctionDeclaration" || n.type === "FunctionExpression" || n.type === "ArrowFunctionExpression" ? n : fn;
     const asyncFn = fn && (fn.async || fn.type === "Program");
     // A module's top level when the caller rewrites its awaits (topLevel: false).
