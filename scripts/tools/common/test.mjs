@@ -31,19 +31,30 @@ if (project) {
   process.exit(0);
 }
 
+// A tool whose tool.json says testRunner "wasmtime" runs its wasm natively on the toolchain's wasmtime
+// (common/toolchain.sh's, in $TOOLS_CACHE): node's own WASI crashes on some of CPython's work.
+const tool_ = JSON.parse(readFileSync(join(tools, tool, "tool.json"), "utf8"));
+const env = { ...process.env };
+if (tool_.testRunner === "wasmtime") {
+  const cache = process.env.TOOLS_CACHE ?? join(process.env.XDG_CACHE_HOME ?? join(process.env.HOME, ".cache"), "webpod-tools");
+  const v = readFileSync(join(tools, "common/toolchain.sh"), "utf8").match(/^WASMTIME_VERSION=(\S+)/m)[1];
+  const arch = process.arch === "arm64" ? "aarch64" : "x86_64";
+  env.CASE_WASMTIME = join(cache, "wasmtime-v" + v + "-" + arch + "-linux", "wasmtime");
+}
 let failed = 0;
 for (const c of spec.cases) {
   const run = (mode) => {
     const t0 = Date.now();
-    const r = spawnSync(process.execPath, ["case.mjs", mode, c.name], { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 1 << 28 });
+    const r = spawnSync(process.execPath, ["case.mjs", mode, c.name], { cwd: dir, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 1 << 28 });
     return { code: r.status, out: r.stdout, err: r.stderr, ms: Date.now() - t0 };
   };
   const n = run("native"), w = run("wasm");
-  // (100: the case's own failure, common/case.mjs)
-  const ok = n.code !== 100 && n.code === w.code && (c.compare === "code" || n.out === w.out);
+  // The native build must exit as the case says (0 unless its code says otherwise: a case that fails natively tests
+  // nothing), the wasm as the native build.
+  const ok = n.code === (c.code ?? 0) && n.code === w.code && (c.compare === "code" || n.out === w.out);
   if (!ok) failed++;
   console.log((ok ? "ok   " : "FAIL ") + tool + " " + c.name + ": exit " + w.code + " (native " + n.code + "), " + w.ms + " ms (native " + n.ms + " ms)"
-    + (ok ? "" : (n.code === 100 ? "\n  case: " + n.err.slice(0, 800) : "") + "\n  wasm   " + JSON.stringify(w.out.slice(0, 1500)) + "\n  native " + JSON.stringify(n.out.slice(0, 1500)) + (w.err ? "\n  wasm stderr " + JSON.stringify(w.err.slice(0, 800)) : "")));
+    + (ok ? "" : (n.code !== (c.code ?? 0) ? "\n  native exit " + n.code + ", the case says " + (c.code ?? 0) + ": " + n.err.slice(0, 800) : "") + "\n  wasm   " + JSON.stringify(w.out.slice(0, 1500)) + "\n  native " + JSON.stringify(n.out.slice(0, 1500)) + (w.err ? "\n  wasm stderr " + JSON.stringify(w.err.slice(0, 800)) : "")));
 }
 rmSync(dir, { recursive: true, force: true });
 console.log(tool + ": " + (spec.cases.length - failed) + "/" + spec.cases.length + " cases as native");

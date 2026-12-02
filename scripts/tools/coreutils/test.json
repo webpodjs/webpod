@@ -315,6 +315,7 @@
     },
     {
       "name": "check",
+      "code": 1,
       "extra": {
         "sums.txt": "1af681e563a0630e409d156c30c8820dcc937b82  a.txt\n0000000000000000000000000000000000000000  b.txt\n"
       },
@@ -482,6 +483,7 @@
     },
     {
       "name": "test-false",
+      "code": 1,
       "cmd": [
         "test",
         "-e",
@@ -497,6 +499,7 @@
     },
     {
       "name": "missing",
+      "code": 1,
       "stderr": true,
       "cmd": [
         "cat",
@@ -505,6 +508,7 @@
     },
     {
       "name": "rmdir-nonempty",
+      "code": 1,
       "stderr": true,
       "cmd": [
         "rmdir",

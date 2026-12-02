@@ -17,22 +17,25 @@ const { files = {}, cases } = JSON.parse(readFileSync(join(here, "cases.json"), 
 const c = cases.find((x) => x.name === name);
 if (!c || !["wasm", "native", "wasm-run"].includes(mode)) { console.error("usage: node case.mjs <wasm|native> <case>"); process.exit(2); }
 
-if (mode === "wasm-run") {
-  // The command (JSON) in this process, on its stdio, in its working directory.
-  const [cmd, ...args] = JSON.parse(arg);
+// What the manifest says of a command run in cwd: its wasm, argv (argv[0] first) and the variables it adds (PWD too).
+const plan = ([cmd, ...args], cwd) => {
   const pkg = join(here, "pkg");
   const def = JSON.parse(readFileSync(join(pkg, "package.json"), "utf8")).webpod.commands[cmd];
-  const cwd = process.cwd();
   const sub = (s) => String(s).replaceAll("${pkg}", pkg).replaceAll("${cwd}", cwd);
-  const env = { ...process.env, PWD: cwd };
+  const env = { PWD: cwd };
   for (const [k, v] of Object.entries(def.env ?? {})) env[k] = sub(v);
+  return { file: join(pkg, def.wasm), argv: [def.argv0 ?? cmd, ...(def.args ?? []).map(sub), ...args], env };
+};
+
+if (mode === "wasm-run") {
+  // The command (JSON) in this process, on its stdio, in its working directory.
+  const p = plan(JSON.parse(arg), process.cwd());
   const emit = process.emitWarning;
   process.emitWarning = () => {};
   const { WASI } = await import("node:wasi");
   process.emitWarning = emit;
-  const wasi = new WASI({ version: "preview1", args: [def.argv0 ?? cmd, ...(def.args ?? []).map(sub), ...args], env, preopens: { "/": "/" }, returnOnExit: true });
-  const file = join(pkg, def.wasm);
-  const mod = globalThis[Symbol.for("webpod.wasm.module")]?.(file) ?? new WebAssembly.Module(readFileSync(file));
+  const wasi = new WASI({ version: "preview1", args: p.argv, env: { ...process.env, ...p.env }, preopens: { "/": "/" }, returnOnExit: true });
+  const mod = globalThis[Symbol.for("webpod.wasm.module")]?.(p.file) ?? new WebAssembly.Module(readFileSync(p.file));
   process.exitCode = wasi.start(new WebAssembly.Instance(mod, wasi.getImportObject()));
 } else {
   // The harness's own failures (a case's files, a command that cannot start, a before that fails) exit 100.
@@ -55,8 +58,11 @@ if (mode === "wasm-run") {
   if (c.many) for (let i = 0; i < c.many.count; i++) put({ [c.many.dir + "/f" + i + ".txt"]: "file " + i + (i % 7 ? "" : " seven") + "\n" });
   const cwd = join(dir, c.cwd ?? "");
   // One command of the case, [cmd, ...args], its stdin the given text (or none): { code, out, err }.
+  // The wasm on node:wasi (this script's wasm-run), or on wasmtime when CASE_WASMTIME names it (node's own WASI crashes
+  // on some programs' work: CPython's).
+  const wasmtime = (c) => { const p = plan(c, cwd); return [process.env.CASE_WASMTIME, ["run", "-C", "cache=y", "-S", "inherit-env=y", "--dir", "/::/", ...Object.entries(p.env).flatMap(([k, v]) => ["--env", k + "=" + v]), "--argv0", p.argv[0], p.file, ...p.argv.slice(1)]]; };
   const run = ([cmd, ...args], input) => {
-    const [file, argv, argv0] = mode === "native" ? [join(here, "native", cmd), args, cmd] : [process.execPath, [join(here, "case.mjs"), "wasm-run", name, JSON.stringify([cmd, ...args])], undefined];
+    const [file, argv, argv0] = mode === "native" ? [join(here, "native", cmd), args, cmd] : process.env.CASE_WASMTIME ? [...wasmtime([cmd, ...args]), undefined] : [process.execPath, [join(here, "case.mjs"), "wasm-run", name, JSON.stringify([cmd, ...args])], undefined];
     const r = spawnSync(file, argv, { argv0, cwd, env: { ...process.env, PWD: cwd, ...c.env }, input, stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"], maxBuffer: 1 << 28 });
     if (r.error) throw r.error;
     return { code: r.status ?? 128 + 9, out: r.stdout.toString(), err: r.stderr.toString() };

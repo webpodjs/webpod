@@ -214,6 +214,7 @@
     },
     {
       "name": "syntax-error",
+      "code": 1,
       "stderr": true,
       "cmd": [
         "sqlite3",
@@ -223,6 +224,7 @@
     },
     {
       "name": "no-such-table",
+      "code": 1,
       "stderr": true,
       "cmd": [
         "sqlite3",
@@ -232,6 +234,7 @@
     },
     {
       "name": "cannot-open",
+      "code": 1,
       "stderr": true,
       "cmd": [
         "sqlite3",
@@ -241,6 +244,7 @@
     },
     {
       "name": "constraint",
+      "code": 1,
       "stderr": true,
       "before": [
         [

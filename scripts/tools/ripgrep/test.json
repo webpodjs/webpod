@@ -125,6 +125,7 @@
     },
     {
       "name": "no-match",
+      "code": 1,
       "cmd": [
         "rg",
         "nomatch"
@@ -132,6 +133,7 @@
     },
     {
       "name": "missing-file",
+      "code": 2,
       "cmd": [
         "rg",
         "x",
