@@ -5,6 +5,13 @@ import { impls } from "./impls.js";
 
 Object.assign(impls, {
   wasi: (ctx) => {
+    // A wasm file's compiled Module, shared by the page's processes (ctx.host.wasmModule, keyed by path, size and
+    // mtime): for the runners of substitutes.js (RUNNERS: TS 7's 54 MB tsc.wasm), which load node:wasi first.
+    globalThis[Symbol.for("webpod.wasm.module")] ??= (path) => {
+      const vfs = ctx.host.vfs, st = vfs.stat(path, true);
+      const compile = () => { const fd = vfs.open(path, 0, 0); try { return new WebAssembly.Module(vfs.readAll(fd)); } finally { vfs.close(fd); } };
+      return ctx.host.wasmModule ? ctx.host.wasmModule(path + ":" + st.size + ":" + st.mtimeMs, compile) : compile();
+    };
     function WASI(args, env, preopens, stdio) {
       const envObj = {};
       for (const kv of env) { const i = kv.indexOf("="); envObj[kv.slice(0, i)] = kv.slice(i + 1); }
@@ -16,7 +23,7 @@ Object.assign(impls, {
       for (let i = 0; i + 1 < (preopens?.length ?? 0); i += 2) pre.push([preopens[i], abs(preopens[i + 1])]);
       const w = WasiPreview1.createWasi({
         args, env: envObj, cwd: ctx.host.cwd, fs: wasiFs(ctx.host.vfs), preopens: pre,
-        stdio: { read: () => 0, write: (fd, buf) => ctx.host.write(stdio[fd - 1] ?? fd, buf.slice()) },
+        stdio: { read: () => 0, write: (fd, buf) => ctx.host.write(stdio[fd] ?? fd, buf.slice()) },
         sleep: (n) => (ctx.host.waitGC ?? Atomics.wait)(wait, 0, 0, Number(n) / 1e6),
       });
       Object.assign(this, w.imports.wasi_snapshot_preview1);

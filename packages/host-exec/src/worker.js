@@ -126,7 +126,7 @@ async function boot(m) {
       if (!r.ok) throw new Error("node-lib.json: HTTP " + r.status);
       return r.json();
     });
-  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH }, { unixClient }] = await Promise.all(
+  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute }, { unixClient }] = await Promise.all(
     ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
   const errmap = new Map(NodeRef.uv.errmap); // [-errno, [name, message]]
@@ -801,6 +801,14 @@ async function boot(m) {
         if (!Reflect.deleteProperty(p, k) || own) continue;
         Object.defineProperty(globalThis, k, d.set ? { get: d.get, set: d.set, enumerable: d.enumerable, configurable: true } : { value: v, writable: true, enumerable: d.enumerable, configurable: true });
       }
+    }
+    // A program run as another package's script (substitutes.js SCRIPT: pnpm 12's wrapper as @pnpm/wasm), that
+    // package fetched first if it has to be; without it, the program itself.
+    const sub = !host.thread && scriptSubstitute(host.argv, host.cwd, vfsRouteFs(host.vfs), host.env);
+    if (sub) {
+      const got = host.wasmPackage(sub.pkg, sub.version);
+      host.trace("script", host.argv[sub.index] + " -> " + (got.dir ? sub.pkg + "@" + sub.version + " " + (sub.bin ?? "(nothing)") : got.reason));
+      if (got.dir) host.argv = sub.bin ? [...host.argv.slice(0, sub.index), got.dir + "/" + sub.bin, ...host.argv.slice(sub.index + 1)] : [host.argv[0], "-e", ""];
     }
     booted.start();
   };

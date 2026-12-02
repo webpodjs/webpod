@@ -172,15 +172,15 @@ export function route({ file, args, env, cwd }, { fs, execPath, wasm, substitute
     return node([execPath, ...sb.slice(1), path, ...args.slice(1)]);
   }
   if (isElf(head)) {
-    const sub = substitute && execSubstitute(path, real, fs);
+    const sub = substitute && execSubstitute(path, real, fs, args, env);
     if (sub?.reason) return guest(sub.reason);
     if (sub) {
       // `--version` alone: the substitute is the same version's build, which prints just that. Nothing to fetch or run
       //.
-      if (args.length === 2 && args[1] === "--version") return { kind: "answer", file: path, argv: args, stdout: sub.version + "\n", via: sub.pkg + "@" + sub.version };
+      if (args.length === 2 && args[1] === "--version") return { kind: "answer", file: path, argv: args, stdout: sub.versionText + "\n", via: sub.pkg + "@" + sub.version };
       const got = substitute(sub);
       if (!got.dir) return guest(got.reason);
-      return { kind: "node", file: execPath, argv: [execPath, got.dir + "/" + sub.bin, ...args.slice(1)], via: sub.pkg + "@" + sub.version };
+      return { kind: "node", file: execPath, argv: sub.runner ? [execPath, "-e", sub.runner, got.dir, ...args.slice(1)] : [execPath, got.dir + "/" + sub.bin, ...args.slice(1)], via: sub.pkg + "@" + sub.version };
     }
     for (const t of WASI_TABLE) {
       if (!t.test.test(real) && !t.test.test(path)) continue;
