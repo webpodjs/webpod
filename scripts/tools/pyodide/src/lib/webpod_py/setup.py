@@ -45,6 +45,16 @@ def main(o):
     o = dict(o)
     env = o.get("env")
     sys.dont_write_bytecode = not o.get("bytecode")
+    # CPython's buffering: stderr by lines, stdout by lines on a terminal (else by blocks), neither with -u.
+    try:
+        if o.get("unbuffered"):
+            sys.stdout.reconfigure(write_through=True)
+            sys.stderr.reconfigure(write_through=True)
+        else:
+            sys.stdout.reconfigure(line_buffering=sys.stdout.isatty())
+            sys.stderr.reconfigure(line_buffering=True)
+    except (AttributeError, ValueError):
+        pass
     # (Pyodide's own "" first: CPython's main adds the program's sys.path[0] itself)
     if sys.path and sys.path[0] == "":
         del sys.path[0]

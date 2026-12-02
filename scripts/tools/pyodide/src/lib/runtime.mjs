@@ -147,11 +147,15 @@ export async function run(argv, { command = "python3", exe = null, venv = null, 
   py.setStdout(write(1));
   py.setStderr(write(2));
   py.setStdin({ read: (buf) => { try { return fs.readSync(0, buf, 0, buf.length, null); } catch (e) { if (e.code === "EAGAIN" || e.code === "EOF") return 0; throw e; } }, isatty: fs.isatty?.(0) ?? false });
-  const interrupt = new Int32Array(new SharedArrayBuffer(4));
-  py.setInterruptBuffer(interrupt);
-  const onInt = () => { interrupt[0] = 2; };
-  process.on("SIGINT", onInt);
-  py.registerJsModule("webpod_js", { host: !!host, jspi: jspi(), pkg: PKG, cwd, pyodide_version: py.version });
+  py.registerJsModule("webpod_js", { host: !!host, jspi: jspi(), pkg: PKG, cwd, pyodide_version: py.version, pid: process.pid, ppid: process.ppid });
+  // asyncio's sockets (lib/webpod_py/nodeloop.py) on node:net and node's resolver.
+  const [net, dns] = await Promise.all([import("node:net"), import("node:dns")]);
+  py.registerJsModule("webpod_node", {
+    onData: (sock, cb) => sock.on("data", (b) => cb(new Uint8Array(b.buffer, b.byteOffset, b.byteLength))),
+    createServer: (listener) => net.createServer({ allowHalfOpen: true }, listener),
+    connect: (port, host) => net.connect({ port, host, allowHalfOpen: true }),
+    lookup: (host, family, cb) => dns.lookup(host, { all: true, family }, (err, addrs) => cb(err, addrs)),
+  });
   // This package's setup (lib/webpod_py/setup.py: the environment's site-packages, what Pyodide lacks), then CPython's
   // main: -c, -m, the script, stdin, the REPL, as CPython runs them (Pyodide's run_main).
   const quiet = { messageCallback: () => {}, errorCallback: (m) => process.stderr.write(m + "\n") };
@@ -170,9 +174,21 @@ export async function run(argv, { command = "python3", exe = null, venv = null, 
   }
   const lib = path.join(PKG, "lib");
   py.runPython("import sys\nsys.path.insert(0, " + JSON.stringify(lib) + ")\nimport webpod_py.setup\nsys.path.remove(" + JSON.stringify(lib) + ")");
-  const dynlibs = py.pyimport("webpod_py.setup").main(py.toPy({ env, bytecode: !a.opts.includes("-B") && !process.env.PYTHONDONTWRITEBYTECODE, nosite: a.opts.includes("-S"), nousersite: a.opts.includes("-s") || a.opts.includes("-I") || !!process.env.PYTHONNOUSERSITE, environ: Object.fromEntries(["PYTHONINSPECT", "PYTHON_BASIC_REPL", "PYTHONWARNINGS"].map((k) => [k, process.env[k] ?? null])), warn: [...(a.opts.includes("-E") || a.opts.includes("-I") ? [] : (process.env.PYTHONWARNINGS ?? "").split(",").filter(Boolean)), ...a.warn], own: !!own, script })).toJs();
+  const dynlibs = py.pyimport("webpod_py.setup").main(py.toPy({ env, bytecode: !a.opts.includes("-B") && !process.env.PYTHONDONTWRITEBYTECODE, nosite: a.opts.includes("-S"), nousersite: a.opts.includes("-s") || a.opts.includes("-I") || !!process.env.PYTHONNOUSERSITE, environ: Object.fromEntries(["PYTHONINSPECT", "PYTHON_BASIC_REPL", "PYTHONWARNINGS"].map((k) => [k, process.env[k] ?? null])), warn: [...(a.opts.includes("-E") || a.opts.includes("-I") ? [] : (process.env.PYTHONWARNINGS ?? "").split(",").filter(Boolean)), ...a.warn], own: !!own, script, unbuffered: a.opts.includes("-u") || (!a.opts.includes("-E") && !a.opts.includes("-I") && !!process.env.PYTHONUNBUFFERED) })).toJs();
   // Pyodide's shared libraries the installed packages need (scipy's libopenblas: pip.py notes them).
   if (dynlibs.length) await py.loadPackage(dynlibs, quiet);
+  const offSignals = signals(py);
+  // sys.exit or signal.raise_signal in a callback of node's (a server's handler, after the main program's stack
+  // switched away): emscripten's exit() thrown there ends the process with its code (128 + n: by signal n, as CPython).
+  process.on("uncaughtException", (e) => {
+    const st = e?.status ?? (e?.constructor?.name === "ExitStatus" ? e.status : undefined);
+    if (typeof st !== "number") { process.stderr.write(String(e?.stack ?? e) + "\n"); process.exit(1); }
+    const sig = { 129: "SIGHUP", 130: "SIGINT", 143: "SIGTERM" }[st];
+    if (sig) { process.removeAllListeners(sig); process.kill(process.pid, sig); }
+    process.exit(st);
+  });
+  // (a program that waits on nothing of node's, an asyncio.Event, waits as CPython's does: node would end it)
+  const alive = setInterval(() => {}, 1 << 30);
   let code;
   try {
     code = jspi() ? await py._module.promisingRunMain() : py._module._run_main();
@@ -180,8 +196,10 @@ export async function run(argv, { command = "python3", exe = null, venv = null, 
     // (sys.exit: CPython's Py_Exit, which finalizes and exits)
     if (e?.constructor?.name === "ExitStatus") return e.status;
     throw e;
+  } finally {
+    offSignals();
+    clearInterval(alive);
   }
-  process.off("SIGINT", onInt);
   // An uncaught KeyboardInterrupt ends the process by SIGINT, as CPython's main does.
   if (code && py.runPython("import sys\nisinstance(getattr(sys, 'last_exc', None), KeyboardInterrupt)")) { process.kill(process.pid, "SIGINT"); return 130; }
   // What CPython's finalization does that a program sees: atexit's functions, the streams flushed. (Not
@@ -191,16 +209,50 @@ export async function run(argv, { command = "python3", exe = null, venv = null, 
 }
 
 /**
+ * node's SIGINT, SIGTERM and SIGHUP for the program: to its handler (signal.signal, a loop's add_signal_handler;
+ * SIGINT's default one raises KeyboardInterrupt) through Pyodide's interrupt buffer, which Python reads as it runs and
+ * checkInterrupt() runs when it waits (a server's loop, a JSPI sleep); else the end of the process by that signal, as
+ * CPython's default action. Returns what removes the listeners.
+ */
+function signals(py) {
+  const interrupt = new Int32Array(new SharedArrayBuffer(4));
+  py.setInterruptBuffer(interrupt);
+  const handled = py.pyimport("webpod_py.signals").handled;
+  const nums = { SIGINT: 2, SIGTERM: 15, SIGHUP: 1 };
+  const off = () => { for (const [name, fn] of on) process.off(name, fn); };
+  const die = (name) => { off(); process.kill(process.pid, name); };
+  const on = Object.entries(nums).map(([name, num]) => [name, () => {
+    if (!handled(num)) return die(name);
+    interrupt[0] = num;
+    // (Python running reads it itself; one that waits runs its handler here)
+    setTimeout(() => {
+      if (!interrupt[0]) return;
+      try { py.checkInterrupt(); } catch (e) {
+        if (e?.type !== "KeyboardInterrupt") throw e;
+        process.stderr.write("\nKeyboardInterrupt\n");
+        die("SIGINT");
+      }
+    }, 20);
+  }]);
+  for (const [name, fn] of on) process.on(name, fn);
+  return off;
+}
+
+/**
  * Outside host mode, a node without the current JSPI runs this program again with node 22's (--experimental-wasm-jspi:
  * WebAssembly.Suspender, which Pyodide takes too): asyncio.run and time.sleep need it. Returns its exit code, or null
  * when this node can run it itself.
  */
 export async function withJspi(file) {
   if (host || jspi() || process.execArgv.includes("--experimental-wasm-jspi") || Number(process.versions.node.split(".")[0]) < 22) return null;
-  const { spawnSync } = await import("node:child_process");
-  const r = spawnSync(process.execPath, ["--experimental-wasm-jspi", ...process.execArgv, file, ...process.argv.slice(2)], { stdio: "inherit" });
-  if (r.signal) process.kill(process.pid, r.signal);
-  return r.status ?? 1;
+  const { spawn } = await import("node:child_process");
+  const child = spawn(process.execPath, ["--experimental-wasm-jspi", ...process.execArgv, file, ...process.argv.slice(2)], { stdio: "inherit" });
+  // The signals to it (a terminal's SIGINT reaches both: the process group's).
+  const fwd = (sig) => () => { if (sig !== "SIGINT" || !process.stdin.isTTY) child.kill(sig); };
+  for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sig, fwd(sig));
+  const [code, signal] = await new Promise((ok) => child.on("exit", (c, s) => ok([c, s])));
+  if (signal) { process.removeAllListeners(signal); process.kill(process.pid, signal); }
+  return code ?? 1;
 }
 
 /** A cache directory of this package's under $HOME/.cache/webpod-python (wheels, Pyodide's packages). */

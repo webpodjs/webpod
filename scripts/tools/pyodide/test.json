@@ -15,7 +15,10 @@
     "err.py": "def f():\n    raise ValueError('boom')\n\nf()\n",
     "aio.py": "import asyncio, time\n\nasync def job(n, d):\n    await asyncio.sleep(d)\n    return n * n\n\nasync def main():\n    t0 = time.monotonic()\n    r = await asyncio.gather(*(job(n, 0.05 * (3 - n)) for n in range(3)))\n    q = asyncio.Queue()\n    async def prod():\n        for i in range(5):\n            await q.put(i)\n            await asyncio.sleep(0)\n        await q.put(None)\n    async def cons():\n        out = []\n        while (x := await q.get()) is not None:\n            out.append(x)\n        return out\n    _, got = await asyncio.gather(prod(), cons())\n    try:\n        await asyncio.wait_for(asyncio.sleep(1), 0.05)\n    except TimeoutError:\n        print(\"timeout\")\n    print(r, got, 0.1 <= time.monotonic() - t0 < 1)\n\nasyncio.run(main())\n",
     "chain.py": "class AppError(Exception):\n    pass\n\ndef load(conf, key):\n    try:\n        return conf[key]\n    except KeyError as e:\n        raise AppError(\"no setting \" + key) from e\n\nload({}, \"port\")\n",
-    "lib/helper.py": "NAME = \"helper from PYTHONPATH\"\n"
+    "lib/helper.py": "NAME = \"helper from PYTHONPATH\"\n",
+    "client.py": "import asyncio, json, sys\n\n\ndef dechunk(b):\n    out = b\"\"\n    while b:\n        n, _, b = b.partition(b\"\\r\\n\")\n        n = int(n, 16)\n        if n == 0:\n            break\n        out, b = out + b[:n], b[n + 2:]\n    return out\n\n\nasync def request(port, method, path, body=None):\n    r, w = await asyncio.open_connection(\"127.0.0.1\", port)\n    data = json.dumps(body).encode() if body is not None else b\"\"\n    head = \"%s %s HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\nContent-Type: application/json\\r\\nContent-Length: %d\\r\\n\\r\\n\" % (method, path, len(data))\n    w.write(head.encode() + data)\n    await w.drain()\n    resp = await r.read()\n    w.close()\n    head, _, body = resp.partition(b\"\\r\\n\\r\\n\")\n    lines = head.decode().split(\"\\r\\n\")\n    hdrs = {k.lower(): v for k, _, v in (l.partition(\": \") for l in lines[1:])}\n    if hdrs.get(\"transfer-encoding\") == \"chunked\":\n        body = dechunk(body)\n    print(lines[0], hdrs.get(\"content-type\"), body.decode())\n\n\nasync def main():\n    port = int(sys.argv[1])\n    for req in json.loads(sys.argv[2]):\n        await request(port, *req)\n\n\nasyncio.run(main())\n",
+    "aserver.py": "import asyncio\n\n\nasync def handle(r, w):\n    line = (await r.readline()).decode().strip()\n    while (await r.readline()) not in (b\"\\r\\n\", b\"\"):\n        pass\n    body = (\"you asked for \" + line.split()[1]).encode()\n    w.write(b\"HTTP/1.1 200 OK\\r\\nContent-Type: text/plain\\r\\nContent-Length: %d\\r\\n\\r\\n\" % len(body) + body)\n    await w.drain()\n    w.close()\n\n\nasync def main():\n    srv = await asyncio.start_server(handle, \"127.0.0.1\", 8771)\n    async with srv:\n        await srv.serve_forever()\n\n\nasyncio.run(main())\n",
+    "app.py": "from fastapi import FastAPI, HTTPException\nfrom pydantic import BaseModel\n\napp = FastAPI()\n\n\nclass Item(BaseModel):\n    name: str\n    price: float\n    tags: list[str] = []\n\n\n@app.get(\"/\")\ndef root():\n    return {\"hello\": \"world\"}\n\n\n@app.get(\"/items/{item_id}\")\nasync def item(item_id: int, q: str | None = None):\n    if item_id > 100:\n        raise HTTPException(status_code=404, detail=\"no such item\")\n    return {\"id\": item_id, \"q\": q}\n\n\n@app.post(\"/items\")\nasync def create(item: Item):\n    return {\"name\": item.name.upper(), \"total\": item.price * 2, \"tags\": sorted(item.tags)}\n"
   },
   "cases": [
     {
@@ -830,6 +833,92 @@
         "install",
         "-q",
         "six==1.17.0"
+      ]
+    },
+    {
+      "name": "asyncio-server",
+      "serve": {
+        "cmd": [
+          "python3",
+          "aserver.py"
+        ],
+        "port": 8771
+      },
+      "cmd": [
+        "python3",
+        "client.py",
+        "8771",
+        "[[\"GET\",\"/a\"],[\"GET\",\"/b/c\"]]"
+      ]
+    },
+    {
+      "name": "uvicorn-fastapi",
+      "prepare": [
+        [
+          "python3",
+          "-m",
+          "venv",
+          ".venv"
+        ],
+        [
+          ".venv/bin/pip",
+          "install",
+          "-q",
+          "fastapi==0.136.1",
+          "uvicorn==0.55.0"
+        ]
+      ],
+      "serve": {
+        "cmd": [
+          ".venv/bin/uvicorn",
+          "app:app",
+          "--port",
+          "8772"
+        ],
+        "port": 8772
+      },
+      "cmd": [
+        "python3",
+        "client.py",
+        "8772",
+        "[[\"GET\",\"/\"],[\"GET\",\"/items/7?q=x\"],[\"GET\",\"/items/700\"],[\"GET\",\"/items/abc\"],[\"POST\",\"/items\",{\"name\":\"pen\",\"price\":1.5,\"tags\":[\"b\",\"a\"]}],[\"POST\",\"/items\",{\"name\":\"pen\"}],[\"GET\",\"/nothing\"]]"
+      ]
+    },
+    {
+      "name": "uvicorn-module",
+      "prepare": [
+        [
+          "python3",
+          "-m",
+          "venv",
+          ".venv"
+        ],
+        [
+          ".venv/bin/pip",
+          "install",
+          "-q",
+          "fastapi==0.136.1",
+          "uvicorn==0.55.0"
+        ]
+      ],
+      "serve": {
+        "cmd": [
+          ".venv/bin/python",
+          "-m",
+          "uvicorn",
+          "app:app",
+          "--port",
+          "8773",
+          "--log-level",
+          "warning"
+        ],
+        "port": 8773
+      },
+      "cmd": [
+        "python3",
+        "client.py",
+        "8773",
+        "[[\"GET\",\"/items/3\"]]"
       ]
     }
   ],
