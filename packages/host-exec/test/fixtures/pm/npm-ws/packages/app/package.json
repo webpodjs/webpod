@@ -1,0 +1,11 @@
+{
+  "name": "@ws/app",
+  "version": "1.0.0",
+  "scripts": {
+    "build": "node build.js",
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "@ws/lib": "^1.0.0"
+  }
+}

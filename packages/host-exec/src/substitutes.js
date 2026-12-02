@@ -21,6 +21,9 @@ export const EXEC = [
   // pnpm 12 runs in the guest by default.
   { test: /(?:^|\/)(?:@pnpm\/exe\.[^/]+|pnpm)\/(?:pnpm|pn)$/, pkg: (p) => p.replace(/\/[^/]+$/, "/package.json"), use: "@pnpm/wasm", bin: "dist/pnpm.mjs", optIn: "WEBPOD_HOST_PNPM_WASM" },
   { test: /(?:^|\/)(?:@pnpm\/exe\.[^/]+|pnpm)\/(?:pnpx|pnx)$/, pkg: (p) => p.replace(/\/[^/]+$/, "/package.json"), use: "@pnpm/wasm", bin: "dist/pnpx.mjs", optIn: "WEBPOD_HOST_PNPM_WASM" },
+  // ... and the one the wrapper's bin/pnpm.mjs downloads next to itself when that package is not there (corepack's
+  // pnpm/<version>/, an install whose scripts did not run), which it execs through sh -c 'exec "$@"'.
+  { test: /\/pnpm(?:\/\d[^/]*)?\/pnpm-native$/, pkg: (p) => p.replace(/\/pnpm-native$/, "/package.json"), use: "@pnpm/wasm", bin: "dist/pnpm.mjs", optIn: "WEBPOD_HOST_PNPM_WASM" },
   // TypeScript 7's tsc (Go): TypeScript's own wasip1 build of the same version, @typescript/typescript-wasip1-wasm
   // (a lib/tsc.wasm, no runner: TSGO is), which it publishes from 7.1 on; for 7.0.x, which has none, ours,
   // @webpodjs/typescript-wasip1 (the upstream tag built unmodified, the same lib/tsc.wasm: scripts/typescript-wasip1).
@@ -102,8 +105,9 @@ export const REDIRECT = [
 // the placeholder bins, does nothing, as with --ignore-scripts (so a shell's `pnpm` stays the placeholder, which a
 // node runs on the host), once @pnpm/wasm of that version is there. min: the first version @pnpm/wasm has.
 export const SCRIPT = [
-  { test: /\/pnpm\/bin\/(pnpm|pnpx)\.mjs$/, name: "pnpm", min: [12, 9, 1], use: "@pnpm/wasm", bin: (m) => "dist/" + m[1] + ".mjs", optIn: "WEBPOD_HOST_PNPM_WASM" },
-  { test: /\/pnpm\/install\.js$/, name: "pnpm", min: [12, 9, 1], use: "@pnpm/wasm", bin: () => null, optIn: "WEBPOD_HOST_PNPM_WASM" },
+  // (corepack's copy is in pnpm/<version>/, whose bin/pnpm.mjs it runs as its own main module: boot.js laterMains)
+  { test: /\/pnpm(?:\/\d[^/]*)?\/bin\/(pnpm|pnpx)\.mjs$/, pkg: (p) => p.replace(/\/bin\/[^/]+$/, "/package.json"), name: "pnpm", min: [12, 9, 1], use: "@pnpm/wasm", bin: (m) => "dist/" + m[1] + ".mjs", optIn: "WEBPOD_HOST_PNPM_WASM" },
+  { test: /\/pnpm\/install\.js$/, pkg: (p) => p.replace(/\/install\.js$/, "/package.json"), name: "pnpm", min: [12, 9, 1], use: "@pnpm/wasm", bin: () => null, optIn: "WEBPOD_HOST_PNPM_WASM" },
 ];
 
 // worker_threads scripts that run as light threads (impl-worker.js): a module Web Worker of the process, the script's
@@ -165,9 +169,8 @@ export function scriptSubstitute(argv, cwd, fs, env = {}) {
     if (t.optIn && env[t.optIn] !== "1") continue;
     const m = t.test.exec(real) ?? t.test.exec(path);
     if (!m) continue;
-    const dir = m.input.slice(0, m.index) + m[0].slice(0, m[0].indexOf("/" + t.name + "/") + t.name.length + 1);
     let pj = null;
-    try { pj = JSON.parse(fs.text(dir + "/package.json") ?? "null"); } catch {}
+    try { pj = JSON.parse(fs.text(t.pkg(m.input)) ?? "null"); } catch {}
     const v = /^(\d+)\.(\d+)\.(\d+)/.exec(pj?.version ?? "")?.slice(1).map(Number);
     if (pj?.name !== t.name || !v || v[0] !== t.min[0] || v[1] < t.min[1] || (v[1] === t.min[1] && v[2] < t.min[2])) return null;
     return { pkg: t.use, version: pj.version, bin: t.bin(m), index };

@@ -17,6 +17,14 @@ every commit.
   has a handler for (watch mode's SIGTERM). Difference: what a test writes itself, and its warnings, can
   come at another place among the reporter's lines (`docs/host-exec.md`, "Known gaps").
 
+- **Host processes: big ES modules load faster**: pnpm 11's `--version` (its 16 MB `dist/pnpm.mjs`)
+  took 3.9 s in Chromium, 5.7 s in Firefox, 4.9 s in WebKit; 2.1, 3.1 and 2.4 s now, and 1.0, 1.4 and 1.1 s once its
+  rewrite is cached (native node: 0.4 s). An ES module's dependencies become their blob: URLs in one pass over its
+  text, acorn finds a scope's names in a Set (a bundle of tens of thousands of declarations parsed in quadratic time),
+  pnpm 11's ESM bin runs without AsyncLocalStorage across `await` as pnpm's others, and the rewrite of a module of 64
+  KB and more is cached next to the AsyncLocalStorage rewrite's (`docs/host-exec.md`, "Performance").
+  `WEBPOD_HOST_STATS` has a process's start phases and compile counts ("Diagnostics").
+
 - **Host processes: `vm` contexts**: `vm.createContext`, `runInContext`,
   `runInNewContext`, `vm.Script` and `compileFunction` with a parsing context work in host
   processes, without a realm of their own: a context's global is its sandbox behind a Proxy, and its
@@ -78,6 +86,23 @@ every commit.
   instead). Other providers get an error saying so. The bench's project, generate and 7 commands on
   SQLite: 26 s in Chromium (53 minutes in the guest), the same files and rows.
 
+- **Host processes: yarn berry with PnP, corepack, workspaces**: yarn 4's node
+  processes run on the host with PnP too: `--experimental-loader` and `--loader` are host options
+  now (on the command line and in `NODE_OPTIONS`, where yarn puts `--require.pnp.cjs
+  --experimental-loader.pnp.loader.mjs`), worker threads take `NODE_OPTIONS` as node's do, a
+  `#!/bin/sh` script that only `exec`s node (yarn's `PATH` wrappers) starts that node on the host,
+  and `process.versions` takes yarn's `pnp`. corepack's downloads pass their hash check (a
+  `crypto.Hash` piped into gave a wrong digest). yarn install, node, run, dlx and workspaces
+  foreach, a vite build under PnP, corepack's pnpm 10 and `corepack use pnpm@11`, pnpm and npm
+  workspaces give native node's output (`packages/host-exec/test/fixtures/pm`). corepack runs on the
+  host: the release's read-only tree has it, with the image's links in `/usr/local/bin` (npm's too;
+  2,021 files and 11.7 MB, 57 and 0.6 MB more, which an earlier host-exec cannot read: a tree goes
+  with its release's host-exec), and its pnpm and yarn shims run there once `corepack enable` linked
+  them; that command, as any process that writes to the tree before anything visible happened, runs
+  in the guest. corepack's pnpm 12 is `@pnpm/wasm` with `WEBPOD_HOST_PNPM_WASM=1`, as pnpm 12
+  installed by npm. The `node-fast` image's fallback table has `nx` (its wasm build has no
+  `WorkspaceContext`).
+
 - **DNS: SRV, TXT, MX and the other records through the relay**: with a relay, the
   pod resolves the DNS records other than A and AAAA, for the guest (`dig`, `nslookup -type=srv`,
   its node) and for host processes (`dns.resolveSrv`, `resolveTxt`,..., `resolveAny`, `reverse`;
@@ -113,6 +138,15 @@ every commit.
   `network.dns: false`; with one, above) the guest's DNS answers them with no data: they fail with
   node's `ENODATA` error now (`dns.reverse` with `ENOTFOUND`), as in the guest (`docs/host-exec.md`,
   "Known gaps").
+
+### Fixed
+
+- **Host processes: watchers see a file renamed over another**: `sed -i` and editors
+  that save through a temporary file rename it over the file. `fs.watch` of that file now reports it
+  as inotify does (the watch was the old file's: `change`, then `rename`), node's recursive watch
+  its change, and the @parcel/watcher substitute, now on the mount's events instead of node's
+  recursive watch, a create of the file's name, as its native inotify backend: Angular 22's
+  `ng serve` rebuilds after such an edit.
 
 ## v0.2.1 (2026-12-02)
 

@@ -14,6 +14,7 @@
 // With loader hooks (module.registerHooks, module.register, --experimental-loader), every module of a graph is
 // resolved and loaded through them, synchronously, and its source is the one they give (hookedLoad).
 import { impls } from "./impls.js";
+import { fastParser } from "./acorn-scopes.js";
 // The realm's own decoder (node's TextDecoder replaces the global during bootstrap).
 const td = new TextDecoder();
 const IMPORT_CALL = /\bimport\s*\(/;
@@ -47,7 +48,14 @@ Object.assign(impls, {
     const Module = lazy(() => req("internal/modules/cjs/loader").Module);
     const { fileURLToPath, pathToFileURL } = req("internal/url");
     const vfs = ctx.host.vfs;
-    const readText = (path) => { const fd = vfs.open(path, 0, 0); try { return td.decode(vfs.readAll(fd)); } finally { vfs.close(fd); } };
+    // A file's text: from the VFS, else through node's fs, as node reads it (yarn's PnP patches fs to read in zip archives:
+    // a CommonJS package's re-exports in .yarn/cache/<pkg>.zip/node_modules/...).
+    const readText = (path) => {
+      const t0 = ctx.now();
+      let fd;
+      try { fd = vfs.open(path, 0, 0); } catch { return req("fs").readFileSync(path, "utf8"); }
+      try { return td.decode(vfs.readAll(fd)); } finally { vfs.close(fd); if (ctx.esmStats) ctx.esmStats.readMs += ctx.now() - t0; }
+    };
     const moduleUrl = (u) => ctx.host.moduleUrl?.(u) ?? u;
     const toParentURL = (p) => (p === undefined ? undefined : /^[a-z][a-z0-9+.-]*:/i.test(p) ? p : pathToFileURL(p).href);
 
@@ -77,8 +85,12 @@ Object.assign(impls, {
     // With any, the cascaded loader resolves every specifier and loads every module (its format and source, kept
     // here as text): the native path rewrites that source as it would a file's. Without, Node's defaults run here.
     const customization = lazy(() => req("internal/modules/customization_hooks"));
+    // Not on node's hooks thread, where they are registered (its loader is the default one: forceDefaultLoader, which
+    // node sets after the thread's process started, with the main thread's --experimental-loader in its options).
     let customized = false;
-    const hooked = () => customized || customization().resolveHooks.length > 0 || customization().loadHooks.length > 0;
+    const hooksThread = () => req("internal/modules/esm/utils").forceDefaultLoader();
+    const registered = () => customized && !hooksThread();
+    const hooked = () => registered() || customization().resolveHooks.length > 0 || customization().loadHooks.length > 0;
     const cascaded = () => req("internal/modules/esm/loader").getOrInitializeCascadedLoader();
     /** url -> the format its resolution suggested (a hint for its load); url -> { format, source } as loaded. */
     const resolvedFormats = new Map(), loaded = new Map();
@@ -89,7 +101,7 @@ Object.assign(impls, {
       const load = req("internal/modules/esm/load");
       // With registerHooks the loader's load is synchronous (and blocks on the hooks thread for register's hooks).
       const res = customization().loadHooks.length ? cascaded().load(url, context)
-        : customized ? req("internal/modules/esm/loader").getHooksProxy().makeSyncRequest("load", undefined, url, context)
+        : registered() ? req("internal/modules/esm/loader").getHooksProxy().makeSyncRequest("load", undefined, url, context)
         : load.defaultLoadSync(url, context);
       if (res?.format == null) load.throwUnknownModuleFormat(url, res?.format);
       const s = res.source;
@@ -659,7 +671,7 @@ Object.assign(impls, {
       return namespaceOf(m);
     };
 
-    const parseModule = (src) => acorn().parse(src, { ecmaVersion: "latest", sourceType: "module", allowHashBang: true, allowAwaitOutsideFunction: true });
+    const parseModule = (src) => fastParser(acorn()).parse(src, { ecmaVersion: "latest", sourceType: "module", allowHashBang: true, allowAwaitOutsideFunction: true });
     // A native module's AST, parsed for its wrapper and kept for its body.
     const asts = new Map();
     const astOf = (url) => { let a = asts.get(url); if (!a) asts.set(url, (a = parseModule(textOf(url)))); return a; };
@@ -669,20 +681,33 @@ Object.assign(impls, {
     const sourceMapOwners = new Map();
     const cacheSourceMap = (url, src) => {
       const { sourceURL, sourceMapURL } = moduleSourceMaps(ctx, src, url, "module");
-      if (!sourceMapURL) return;
+      if (!sourceMapURL) return false;
       let owner = sourceMapOwners.get(url);
       if (!owner) sourceMapOwners.set(url, (owner = {}));
       ctx.requireBuiltin("internal/source_map/source_map_cache").maybeCacheSourceMap(url, src, owner, false, sourceURL, sourceMapURL);
+      return true;
     };
-    const rewrite = (url, src) => {
-      cacheSourceMap(url, src);
+    // WEBPOD_HOST_STATS: ES modules rewritten, their length, ms (parse: acorn's part).
+    const esmStats = (ctx.esmStats = { n: 0, bytes: 0, ms: 0, parseMs: 0, readMs: 0, cached: 0, stored: 0 });
+    // info (the rewrite cache's, below): gets its static dependencies ([specifier, attributes' JSON, URL]), whether it
+    // has a default export and a source map.
+    const rewrite = (url, src, info) => {
+      const t0 = ctx.now();
+      try { return rewriteTimed(url, src, t0, info); } finally { esmStats.n++; esmStats.bytes += src.length; esmStats.ms += ctx.now() - t0; }
+    };
+    const rewriteTimed = (url, src, t0, info) => {
+      const map = cacheSourceMap(url, src);
       const edits = [];
       const ast = asts.get(url) ?? parseModule(src);
+      esmStats.parseMs += ctx.now() - t0;
       asts.delete(url);
+      if (info) Object.assign(info, { deps: [], hasDefault: hasDefaultExport(ast), sourceMap: map });
       for (const n of ast.body) {
         if ((n.type === "ImportDeclaration" || n.type === "ExportAllDeclaration" || n.type === "ExportNamedDeclaration") && n.source) {
           const attributes = attributesOf(n);
-          edits.push([n.source.start, n.source.end, JSON.stringify(moduleUrl(canonical(resolve(n.source.value, url, attributes), attributes)))]);
+          const dep = canonical(resolve(n.source.value, url, attributes), attributes);
+          info?.deps.push([n.source.value, attributes ? JSON.stringify(attributes) : null, dep]);
+          edits.push([n.source.start, n.source.end, JSON.stringify(moduleUrl(dep))]);
           // The attributes are Node's (the format they asked for is checked by its resolve and load): what the realm
           // loads is our JavaScript (a JSON module's facade), which with { type: "json" } it would refuse. Removed text
           // keeps its line breaks.
@@ -741,9 +766,81 @@ Object.assign(impls, {
     // A native module: a wrapper that re-exports its body and records the body's namespace once evaluated (under the
     // wrapper's own URL: the body's is replaced in this text by the blob's, worker.js blobOf).
     const wrapper = (url) => {
-      const ast = astOf(url), body = JSON.stringify(moduleUrl(url));
-      return "import * as __wp_ns from " + body + ";\n__wp_esm_done(" + JSON.stringify("webpod-esm:" + url) + ", __wp_ns);\nexport * from " + body + ";\n" + (hasDefaultExport(ast) ? "export { default } from " + body + ";\n" : "");
+      const hit = rewriteCache.load(url), body = JSON.stringify(moduleUrl(url));
+      return "import * as __wp_ns from " + body + ";\n__wp_esm_done(" + JSON.stringify("webpod-esm:" + url) + ", __wp_ns);\nexport * from " + body + ";\n" + ((hit ? hit.hasDefault : hasDefaultExport(astOf(url))) ? "export { default } from " + body + ";\n" : "");
     };
+
+    // ---- the rewrite of a big ES module (64 KB and more), kept in the AsyncLocalStorage rewrite's cache (impl-acf.js:
+    // /workspace/.webpod/cache/acf/v<ACF_VERSION>, WEBPOD_ACF_CACHE) as e<ESM_REWRITE_VERSION>-<size>-<hash>:
+    // pnpm 11's dist/pnpm.mjs (16 MB) is parsed in about 0.9 s. The hash: of the file's URL, size, mtime, ctime and inode
+    // (a write keeps the size and an mtime set back, cp -p's, but not the ctime), and whether AsyncLocalStorage is on; a
+    // hit is the rewritten text, whole (its length), once the file's first and last 4 KB are what they were and its
+    // dependencies resolve to what they did (the URLs in it). Not with loader hooks (the source is theirs, not the
+    // file's) nor precise coverage. ESM_REWRITE_VERSION goes up with any change to what the rewrite makes. ----
+    const ESM_REWRITE_VERSION = 1;
+    const rewriteCache = (() => {
+      const MIN = 64 * 1024, PROBE = 4096, PREFIX = "e" + ESM_REWRITE_VERSION + "-";
+      const loaded = new Map();
+      let pruned = false;
+      const cache = () => ctx.acf?.cache;
+      const fileOf = (url) => {
+        if (!url.startsWith("file:") || !cache() || hooked() || coverage.active || evals.has(url)) return null;
+        const path = fileURLToPath(url);
+        let st;
+        try { st = vfs.stat(path, true); } catch { return null; }
+        if (st.isDir || st.size < MIN) return null;
+        return { path, size: st.size, key: PREFIX + st.size + "-" + cache().hash(url + "\0" + st.size + "\0" + st.mtimeMs + "\0" + st.ctimeMs + "\0" + (st.ino ?? "") + "\0" + (ctx.acf.enabled ? 1 : 0)) };
+      };
+      const probe = (f) => {
+        const fd = vfs.open(f.path, 0, 0);
+        try {
+          const b = new Uint8Array(2 * PROBE);
+          const n = vfs.read(fd, b, 0, PROBE, 0), m = vfs.read(fd, b, PROBE, PROBE, Math.max(0, f.size - PROBE));
+          return cache().hash(td.decode(b.subarray(0, n)) + "\0" + td.decode(b.subarray(PROBE, PROBE + m)));
+        } finally { vfs.close(fd); }
+      };
+      /** url's cached rewrite ({ text, deps, hasDefault, sourceMap }) when it holds, else null. */
+      const load = (url) => {
+        if (loaded.has(url)) return loaded.get(url);
+        const f = fileOf(url);
+        let hit = null;
+        const all = f ? cache().read(f.key) : undefined;
+        if (all !== undefined) {
+          try {
+            const nl = all.indexOf("\n"), head = JSON.parse(all.slice(0, nl));
+            if (head.length === all.length - nl - 1 && head.probe === probe(f) && head.deps.every(([spec, attrs, dep]) => { const a = attrs ? JSON.parse(attrs) : undefined; return canonical(resolve(spec, url, a), a) === dep; })) hit = { ...head, text: all.slice(nl + 1) };
+          } catch {}
+        }
+        loaded.set(url, hit);
+        return hit;
+      };
+      // Another version's files, once (only names of ours: e<n>-<size>-<16 hex digits>).
+      const prune = () => {
+        pruned = true;
+        const dir = cache().dir();
+        if (!dir) return;
+        try { for (const [n, t] of vfs.readdir(dir)) if (t !== "dir" && /^\.?e\d+-\d+-[0-9a-f]{16}(?:\.\d+){0,2}$/.test(n) && !n.replace(/^\./, "").startsWith(PREFIX)) try { vfs.unlink(dir + "/" + n); } catch {} } catch {}
+      };
+      /** url's module rewritten: from the cache, else rewritten (and kept when it is big enough). */
+      const rewritten = (url) => {
+        const f = fileOf(url);
+        if (!f) return rewrite(url, textOf(url));
+        const hit = load(url);
+        loaded.delete(url);
+        if (hit) {
+          for (const d of hit.deps) moduleUrl(d[2]);
+          if (hit.sourceMap) cacheSourceMap(url, textOf(url));
+          esmStats.cached++;
+          return hit.text;
+        }
+        const info = {}, text = rewrite(url, textOf(url), info);
+        cache().write(f.key, JSON.stringify({ ...info, probe: probe(f), length: text.length }) + "\n" + text);
+        if (!pruned) prune();
+        esmStats.stored++;
+        return text;
+      };
+      return { load, rewritten };
+    })();
 
     const source = (url) => {
       if (url.startsWith("webpod-builtin:")) {
@@ -760,7 +857,7 @@ Object.assign(impls, {
       }
       if (url.startsWith("webpod-esm:")) return wrapper(url.slice(11));
       watched(url);
-      return rewrite(url, textOf(url));
+      return rewriteCache.rewritten(url);
     };
 
     const g = globalThis;
@@ -804,7 +901,7 @@ Object.assign(impls, {
     const rewriteScript = (src, parent, out) => {
       if (!IMPORT_CALL.test(src)) return src;
       let ast;
-      try { ast = acorn().parse(src, { ecmaVersion: "latest", sourceType: "script", allowHashBang: true, allowReturnOutsideFunction: true, allowAwaitOutsideFunction: true }); } catch { return src; }
+      try { ast = fastParser(acorn()).parse(src, { ecmaVersion: "latest", sourceType: "script", allowHashBang: true, allowReturnOutsideFunction: true, allowAwaitOutsideFunction: true }); } catch { return src; }
       const edits = [], made = (n) => functionCallee(n, parent, edits);
       // Without a parent, undefined in its place: import(x, options) keeps its options.
       walk().simple(ast, { ImportExpression: (n) => { edits.push([n.start, n.source.start, "__wp_import("], [n.source.end, n.source.end, ", " + (parent ?? "undefined")]); }, NewExpression: made, CallExpression: made });

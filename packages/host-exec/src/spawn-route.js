@@ -25,10 +25,10 @@ export const WASI_TABLE = [
 export const SIGNALS = { SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGKILL: 9, SIGUSR1: 10, SIGUSR2: 12, SIGPIPE: 13, SIGALRM: 14, SIGTERM: 15 };
 const SHELLS = new Set(["sh", "bash", "dash"]);
 // The node options host mode runs with, the shim's (crates/webpod-agent/src/shim.rs plan(), and the SDK's route.ts for
-// pod.spawn): an allowlist. Any other option (--loader, --inspect, -i, --check, ...) runs the process in the
+// pod.spawn): an allowlist. Any other option (--inspect, -i, --check, ...) runs the process in the
 // guest, correct if slower, instead of being ignored on the host. With a value (`--opt v` or `--opt=v`), without, or
 // `--opt=v` only (V8 tuning the host ignores).
-export const NODE_OPTIONS_WITH_VALUE = new Set(["-e", "--eval", "-p", "--print", "-r", "--require", "--import", "--input-type", "-C", "--conditions", "--title", "--disable-warning", "--unhandled-rejections", "--dns-result-order", "--experimental-default-type", "--redirect-warnings", "--env-file", "--env-file-if-exists",
+export const NODE_OPTIONS_WITH_VALUE = new Set(["-e", "--eval", "-p", "--print", "-r", "--require", "--import", "--experimental-loader", "--loader", "--input-type", "-C", "--conditions", "--title", "--disable-warning", "--unhandled-rejections", "--dns-result-order", "--experimental-default-type", "--redirect-warnings", "--env-file", "--env-file-if-exists",
   // node:test's runner (--test) and its children (the options it passes on), watch mode (--watch)
   "--test-reporter", "--test-reporter-destination", "--test-name-pattern", "--test-skip-pattern", "--test-concurrency", "--test-timeout", "--test-shard", "--test-coverage-include", "--test-coverage-exclude", "--test-coverage-branches", "--test-coverage-functions", "--test-coverage-lines", "--experimental-test-isolation", "--watch-path", "--watch-kill-signal"]);
 export const NODE_OPTIONS_FLAGS = new Set(["--enable-source-maps", "--no-warnings", "--trace-warnings", "--no-deprecation", "--trace-deprecation", "--throw-deprecation", "--pending-deprecation", "--trace-uncaught", "--preserve-symlinks", "--preserve-symlinks-main", "--experimental-require-module", "--no-experimental-require-module", "--experimental-detect-module", "--no-experimental-detect-module", "--experimental-import-meta-resolve", "--no-maglev", "--no-sparkplug",
@@ -107,6 +107,15 @@ export function simpleCommand(s) {
   return words.length ? words : null;
 }
 
+// A shell script that only execs a command of fixed words with its own arguments: yarn berry's PATH wrappers (node,
+// yarn, run and its packages' bins: `#!/bin/sh` then `exec "<file>" '<word>'... "$@"`). Its command's words, else null.
+// sh would exec that command: run directly, it is the same process tree minus one guest sh.
+export function execWrapper(text) {
+  const lines = text.split("\n").slice(1).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+  const m = lines.length === 1 && /^exec[ \t]+(.+?)[ \t]+"\$@"$/.exec(lines[0]);
+  return m ? simpleCommand(m[1]) : null;
+}
+
 const dec = new TextDecoder();
 function shebang(head) {
   if (!head || head[0] !== 0x23 || head[1] !== 0x21) return null;
@@ -154,10 +163,12 @@ const isElf = (h) => h && h[0] === 0x7f && h[1] === 0x45 && h[2] === 0x4c && h[3
 export function route({ file, args, env, cwd }, { fs, execPath, wasm, substitute, listed }, depth = 0) {
   const guest = (reason) => ({ kind: "guest", file, argv: args, reason });
   if (depth > 4) return guest("nested too deep");
-  // The shell itself lives in the guest only: its name is enough.
-  if (SHELLS.has(base(file)) && args.length === 3 && args[1] === "-c") {
+  // The shell itself lives in the guest only: its name is enough. Its arguments after the script are $0, $1...: a simple
+  // command has no use for them, "$@" (or exec "$@") is them from $1 on (pnpm's bin/pnpm.mjs runs its native executable
+  // as sh -c 'exec "$@"' pnpm <file> <args...>).
+  if (SHELLS.has(base(file)) && args.length >= 3 && args[1] === "-c") {
     if (npmGypfileFalse(args[2], env, cwd, fs)) return { kind: "answer", file, argv: args, stdout: "", via: "npm's node-gyp rebuild of a gypfile: false package" };
-    const words = simpleCommand(args[2]);
+    const words = /^[ \t]*(?:exec[ \t]+)?"\$@"[ \t]*$/.test(args[2]) ? (args.length > 4 ? args.slice(4) : null) : simpleCommand(args[2]);
     if (!words) return guest("shell script");
     const r = route({ file: words[0], args: words, env, cwd }, { fs, execPath, wasm, substitute, listed }, depth + 1);
     return r.kind === "guest" ? guest(r.reason) : { ...r, via: "sh -c" };
@@ -176,6 +187,12 @@ export function route({ file, args, env, cwd }, { fs, execPath, wasm, substitute
   const head = fs.head(path, 256);
   const sb = shebang(head);
   if (sb) {
+    const text = SHELLS.has(base(sb[0])) && head.length < 256 ? dec.decode(head) : SHELLS.has(base(sb[0])) ? fs.text(path) : null;
+    const words = text && text.length < 4096 ? execWrapper(text) : null;
+    if (words) {
+      const r = route({ file: words[0], args: [...words, ...args.slice(1)], env, cwd }, { fs, execPath, wasm, substitute, listed }, depth + 1);
+      return r.kind === "guest" ? guest(r.reason) : { ...r, via: "exec wrapper" };
+    }
     if (base(sb[0]) !== "node") return guest("interpreter " + sb[0]);
     return node([execPath, ...sb.slice(1), path, ...args.slice(1)]);
   }

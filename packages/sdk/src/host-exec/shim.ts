@@ -346,7 +346,13 @@ class ShimProcess {
 }
 
 const NPM = "/usr/local/lib/node_modules/npm/bin";
-const DEFAULT_COMMANDS: Record<string, string[]> = { npm: [`${NPM}/npm-cli.js`], npx: [`${NPM}/npx-cli.js`] };
+const COREPACK = "/usr/local/lib/node_modules/corepack/dist";
+// corepack's shims as corepack enable links them (a node script there is one of corepack's: the image's yarn 1 is sh).
+const DEFAULT_COMMANDS: Record<string, string[]> = {
+  npm: [`${NPM}/npm-cli.js`],
+  npx: [`${NPM}/npx-cli.js`],
+  ...Object.fromEntries(["corepack", "pnpm", "pnpx", "yarn", "yarnpkg"].map((n) => [n, [`${COREPACK}/${n}.js`]])),
+};
 
 const inside = (path: string, dir: string) => path === dir || path.startsWith(dir.endsWith("/") ? dir : `${dir}/`);
 

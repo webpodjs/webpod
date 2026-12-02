@@ -288,7 +288,8 @@ function parcelWatcherBinding(ctx) {
       let pending = new Map(), timer = null;
       const flush = () => {
         timer = null;
-        const events = [...pending].filter(([, t]) => t).map(([p, type]) => ({ path: p, type }));
+        // By path, as the native watcher's event list (a std::map) has them.
+        const events = [...pending].filter(([, t]) => t).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([p, type]) => ({ path: p, type }));
         pending = new Map();
         if (events.length) fn(null, events);
       };
@@ -297,15 +298,19 @@ function parcelWatcherBinding(ctx) {
         pending.set(p, prev === "create" ? (type === "delete" ? null : "create") : prev === "delete" && type === "create" ? "update" : prev === null && type === "create" ? "create" : type);
         timer ??= setTimeout(flush, BATCH_MS);
       };
-      const w = fs.watch(dir, { recursive: true }, (kind, name) => {
-        if (name == null) return;
-        const p = path.join(dir, String(name));
-        if (ignored(p)) return;
-        merge(p, kind === "change" ? "update" : fs.existsSync(p) ? "create" : "delete");
-      });
-      // (The watcher keeps the process alive, as the native subscription does.)
-      w.on("error", (e) => fn(e, []));
-      subs.push({ dir, fn, w });
+      // The mount's events under dir as they are, as the native watcher's inotify ones (node's recursive fs.watch on
+      // Linux watches each file: after another file was renamed over one, it no longer saw it).
+      let real, w;
+      try {
+        real = fs.realpathSync(dir);
+        w = ctx.host.watch(real, { recursive: true, raw: true }, (type, p) => ctx.loop.callback(() => {
+          p = dir + p.slice(real.length);
+          if (!ignored(p)) merge(p, type === "modify" ? "update" : type);
+        }));
+      } catch (e) { return Promise.reject(e); }
+      // (The watch keeps the process alive, as the native subscription does.)
+      ctx.loop.ref();
+      subs.push({ dir, fn, w: { close: () => { w.close(); ctx.loop.unref(); } } });
       return Promise.resolve();
     },
     unsubscribe(dir, fn) {

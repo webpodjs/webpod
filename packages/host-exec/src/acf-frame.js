@@ -16,7 +16,8 @@ export const ACF_SKIP = [
   /\/node_modules\/npm\/bin\/np[mx]-cli\.js$/,
   /\/node_modules\/yarn\/bin\/yarn\.js$/,
   /\/\.yarn\/releases\/yarn-[^/]+\.c?js$/,
-  /\/node_modules\/pnpm\/bin\/pnp[mx]\.c?js$/,
+  // pnpm's bin (pnpm 11's is ESM; corepack's copy is in pnpm/<version>/)
+  /\/(?:node_modules\/pnpm|pnpm\/\d[^/]*)\/bin\/pnp[mx]\.[cm]?js$/,
   /\/node_modules\/corepack\/dist\/(?:corepack|npm|npx|pnpm|pnpx|yarn|yarnpkg)\.js$/,
   /\/node_modules\/typescript\/bin\/(?:tsc|tsserver)$/,
 ];

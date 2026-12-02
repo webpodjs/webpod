@@ -20,6 +20,7 @@
 import { impls } from "./impls.js";
 import { ACF_HINT, ACF_VERSION, acfEdits, applyEdits } from "./acf-rewrite.js";
 import { acfScan } from "./acf-scan.js";
+import { fastParser } from "./acorn-scopes.js";
 import "./acf-frame.js";
 
 // Files left as they are (not even scanned): big ones where no await matters to an AsyncLocalStorage, each with why.
@@ -68,24 +69,29 @@ impls.webpod_acf = (ctx) => {
 
   // The rewrite, cached. The cache: a directory per version of the rewrite, in it one file per source, named by its key.
   let acorn, cacheRoot, cacheDir, cacheOk;
-  const parse = (code, module) => (acorn ??= ctx.requireBuiltin("internal/deps/acorn/acorn/dist/acorn")).parse(code, { ecmaVersion: "latest", sourceType: module ? "module" : "script", allowHashBang: true, allowReturnOutsideFunction: !module, allowAwaitOutsideFunction: module });
+  const parse = (code, module) => fastParser(acorn ??= ctx.requireBuiltin("internal/deps/acorn/acorn/dist/acorn")).parse(code, { ecmaVersion: "latest", sourceType: module ? "module" : "script", allowHashBang: true, allowReturnOutsideFunction: !module, allowAwaitOutsideFunction: module });
   const hash = (s) => { let h1 = 0x811c9dc5, h2 = 0x01000193; for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); h1 = Math.imul(h1 ^ c, 16777619); h2 = Math.imul(h2 ^ c, 2246822519); } return (h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0"); };
   // Sources of 64 KB and more (the size the scan warms up for, acf-scan.js): a smaller one is rewritten in a few ms,
   // less than its cache file's 9P round trips cost in a cold pod.
   const CACHE_MIN = 64 * 1024;
   const vfs = () => ctx.host.vfs;
-  const cacheRead = (key) => {
-    if (cacheOk === false) return undefined;
+  const cacheInit = () => {
+    if (cacheOk === false) return false;
     cacheRoot ??= (ctx.host.env?.WEBPOD_ACF_CACHE || "/workspace/.webpod/cache/acf").replace(/\/+$/, "");
-    if (cacheRoot === "0") { cacheOk = false; return undefined; }
+    if (cacheRoot === "0") { cacheOk = false; return false; }
     cacheDir ??= cacheRoot + "/v" + ACF_VERSION;
+    return true;
+  };
+  const cacheRead = (key) => {
+    if (!cacheInit()) return undefined;
     try { const fd = vfs().open(cacheDir + "/" + key, 0, 0); try { return new TextDecoder().decode(vfs().readAll(fd)); } finally { vfs().close(fd); } } catch { return undefined; }
   };
   const cacheWrite = (key, text) => {
     if (cacheOk === false) return;
     try {
       if (!cacheOk) { let p = ""; for (const c of cacheDir.split("/").filter(Boolean)) { p += "/" + c; try { vfs().mkdir(p, 0o755); } catch {} } cacheOk = true; prune(); }
-      const tmp = cacheDir + "/." + key + "." + (ctx.host.pid ?? 0);
+      // Per writer: a process's threads may write the same file at once.
+      const tmp = cacheDir + "/." + key + "." + (ctx.host.pid ?? 0) + (ctx.host.thread ? "." + ctx.host.thread.tid : "");
       const fd = vfs().open(tmp, 0o1101, 0o644);
       try { const b = new TextEncoder().encode(text); vfs().write(fd, b, 0, b.length, 0); } finally { vfs().close(fd); }
       vfs().rename(tmp, cacheDir + "/" + key);
@@ -93,7 +99,7 @@ impls.webpod_acf = (ctx) => {
   };
   // Other versions' directories (v4, ...) and the files of before them (v4s-..., .v4m-....<pid>): only names of ours,
   // whatever else $WEBPOD_ACF_CACHE holds stays.
-  const OLD = /^(?:v\d+|\.?v\d+[ms]-\d+-[0-9a-f]{16}(?:\.\d+)?)$/;
+  const OLD = /^(?:v\d+|\.?v\d+[ms]-\d+-[0-9a-f]{16}(?:\.\d+){0,2})$/;
   const removeTree = (p) => {
     let entries;
     try { entries = vfs().readdir(p); } catch { return; }
@@ -159,7 +165,9 @@ impls.webpod_acf = (ctx) => {
       return make(src);
     }
   };
-  ctx.acf = { get enabled() { return on(); }, current, set, bind, rewrite, edits, compile, wrapClass, callback };
+  // The cache's files, for the ES module rewrite's (impl-esm.js: its names start with e<version>-), with the hash.
+  const cache = { read: cacheRead, write: cacheWrite, hash, dir: () => (cacheInit() ? cacheDir : null) };
+  ctx.acf = { get enabled() { return on(); }, current, set, bind, rewrite, edits, compile, wrapClass, callback, cache };
   return ctx.acf;
 };
 

@@ -163,7 +163,7 @@ let chain = Promise.resolve(), nextClient = 0;
     const thread = spec.thread ? { thread: { tid: spec.thread.tid, name: spec.thread.name } } : {};
     w.postMessage({ type: "boot", protocol: 1, mounts, ctl, pids, ...(cpus ? { cpus } : {}), ...thread, ...(spec.ppid !== 1 || indexed ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), wasmModules: { ...wasmModules }, ...(options ? { options } : {}) }, [...mounts.map((x) => x.events), ...(net ? [net] : [])]);
     const t = spec.thread;
-    const startThread = t ? { thread: { envPort: t.envPort, envBoxes: t.envBoxes, initial: t.initial, threadIds: t.threadIds, bcPrefix: t.bcPrefix, ...(t.shareEnv ? { shareEnv: t.shareEnv } : {}) } } : {};
+    const startThread = t ? { thread: { envPort: t.envPort, envBoxes: t.envBoxes, initial: t.initial, threadIds: t.threadIds, bcPrefix: t.bcPrefix, ...(t.shareEnv ? { shareEnv: t.shareEnv } : {}), ...(t.nodeOptions !== undefined ? { nodeOptions: t.nodeOptions } : {}) } } : {};
     w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}), ...spec.shim, ...startThread }, [...(port ? [port] : []), ...(t ? [t.envPort, ...(t.initialTransfer ?? [])] : [])]);
     return w;
   };
@@ -364,8 +364,11 @@ let chain = Promise.resolve(), nextClient = 0;
         else events.push(m);
       }).then((x) => { w = x; });
     });
+    const ms = Math.round(performance.now() - t0);
+    // WEBPOD_HOST_PROFILE: its console.profile reaches the DevTools client before the Worker ends.
+    if (env.WEBPOD_HOST_PROFILE) { console.log("[profile] exit " + pid); await new Promise((r) => setTimeout(r, 3000)); }
     stop(w);
-    return { ...result, stdout: text(out[1]), stderr: text(out[2]), ms: Math.round(performance.now() - t0), events };
+    return { ...result, stdout: text(out[1]), stderr: text(out[2]), ms, events };
   };
   const close = () => { for (const w of workers) w.terminate(); fsw.terminate(); netw?.terminate(); };
   // The 9P server's sessions not detached yet (the processes still running).

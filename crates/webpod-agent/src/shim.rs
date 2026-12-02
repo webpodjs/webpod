@@ -38,6 +38,9 @@ const WITH_VALUE: &[&str] = &[
     "-r",
     "--require",
     "--import",
+    // module hooks, on node's hooks thread (host-exec's impl-esm.js): yarn berry's PnP loader (.pnp.loader.mjs).
+    "--experimental-loader",
+    "--loader",
     "--input-type",
     "-C",
     "--conditions",
@@ -638,6 +641,19 @@ mod tests {
             plan(
                 &s(&["--env-file=.env", "--env-file-if-exists", "x.env", "a.js"]),
                 None,
+                false
+            ),
+            host(Some("a.js"))
+        );
+        // Module hooks: yarn berry's PnP sets NODE_OPTIONS for the node processes it runs.
+        assert_eq!(
+            plan(&s(&["--loader", "ts-node/esm", "a.js"]), None, false),
+            host(Some("a.js"))
+        );
+        assert_eq!(
+            plan(
+                &s(&["a.js"]),
+                Some("--require /w/.pnp.cjs --experimental-loader /w/.pnp.loader.mjs"),
                 false
             ),
             host(Some("a.js"))
