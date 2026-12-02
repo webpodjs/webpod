@@ -70,7 +70,9 @@ impls.webpod_acf = (ctx) => {
   let acorn, cacheRoot, cacheDir, cacheOk;
   const parse = (code, module) => (acorn ??= ctx.requireBuiltin("internal/deps/acorn/acorn/dist/acorn")).parse(code, { ecmaVersion: "latest", sourceType: module ? "module" : "script", allowHashBang: true, allowReturnOutsideFunction: !module, allowAwaitOutsideFunction: module });
   const hash = (s) => { let h1 = 0x811c9dc5, h2 = 0x01000193; for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); h1 = Math.imul(h1 ^ c, 16777619); h2 = Math.imul(h2 ^ c, 2246822519); } return (h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0"); };
-  const CACHE_MIN = 8192;
+  // Sources of 64 KB and more (the size the scan warms up for, acf-scan.js): a smaller one is rewritten in a few ms,
+  // less than its cache file's 9P round trips cost in a cold pod.
+  const CACHE_MIN = 64 * 1024;
   const vfs = () => ctx.host.vfs;
   const cacheRead = (key) => {
     if (cacheOk === false) return undefined;
