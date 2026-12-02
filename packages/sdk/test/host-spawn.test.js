@@ -282,7 +282,7 @@ test("HostExecInfo: runners while host processes can start, mounts with the read
     // A host process that starts (the SDK's own entry here) shows the workspace is ours after all.
     await pod.exec("node", js(["out", 1, "x"]), { cwd: "/workspace" });
     await until(() => sent.length === 2);
-    assert.deepEqual(sent[1], { type: "hostExecInfo", runners: ["node"], mounts: ["/workspace", "/root", "/tmp", "/opt/tools", "/usr/local/lib/node_modules/npm"], excludes: [] });
+    assert.deepEqual(sent[1], { type: "hostExecInfo", runners: ["node", "node --test", "node --watch"], mounts: ["/workspace", "/root", "/tmp", "/opt/tools", "/usr/local/lib/node_modules/npm"], excludes: [] });
     pod.hostExec.enabled = false;
     await until(() => sent.length === 3);
     assert.deepEqual(sent[2].runners, []);

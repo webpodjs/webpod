@@ -199,7 +199,8 @@ The shim runs the guest's node, in place of itself, when `WEBPOD_NODE=guest` is 
 (`WEBPOD_NODE=guest npm test`), when the process has an IPC channel (forked by the guest's node),
 a node option host mode does not know (on its command line or in `NODE_OPTIONS`), no script (the
 REPL, a script on stdin; `--version`, `--help` and `--completion-bash` print on the host, as node's
-do), a cwd or a script outside what host processes see, or a script a
+do; `node --test` runs node:test's runner there, its test files as host children), a cwd or a script
+outside what host processes see, or a script a
 fallback table lists, and when the pod has no host mode. `WEBPOD_NODE_TRACE=1` prints why.
 
 **Host shares.** `node-fast` declares `webpod-home` and `webpod-tmp` (`images/node-fast/shares`, its
@@ -275,11 +276,12 @@ turns it off. The table is `PACKAGE_COMPAT` in `packages/host-exec/src/compat.js
 
 One is of a child's. npm 10 and 11 run npm's default install script of a node-gyp package, `node-gyp
 rebuild`, for one whose package.json says `"gypfile": false` when they install from a lockfile, whose
-entries do not keep the field (without a lockfile npm skips it): better-sqlite3 13, whose builds are in
-its package, is one. node-gyp needs Python and make, which the guest has not. A host process's
-`sh -c "node-gyp rebuild"` for npm's install event (`npm_lifecycle_event`, `npm_lifecycle_script`) in
-such a package's directory (a `binding.gyp`, no install or preinstall script) exits 0 at once instead
-(`route` in `packages/host-exec/src/spawn-route.js`; `WEBPOD_COMPAT=0` in its environment: not).
+entries do not keep the field (without a lockfile npm skips it;
+https://github.com/npm/cli/issues/9837): better-sqlite3 13, whose builds are in its package, is one.
+node-gyp needs Python and make, which the guest has not. A host process's `sh -c "node-gyp rebuild"`
+for npm's install event (`npm_lifecycle_event`, `npm_lifecycle_script`) in such a package's directory
+(a `binding.gyp`, no install or preinstall script) exits 0 at once instead (`route` in
+`packages/host-exec/src/spawn-route.js`; `WEBPOD_COMPAT=0` in its environment: not).
 
 ## Security
 
@@ -319,7 +321,7 @@ privileges: its OPFS and IndexedDB, same-origin requests with its cookies. So:
 | | Host processes |
 |---|---|
 | Process tree | one the app or another host process started has a pid of 32768 or more, which no guest process has (`ps` does not list it); one the shim started has the shim's pid; when a host process ends, its children end with it, but for detached ones (`detached: true`), which go on until they exit, are killed or the pod ends; a guest child's signals (a kill, its parent's end) reach its process group, what it started too |
-| Signals | a process the shim started gets its signals (Ctrl-C, `kill` in the guest): its handlers run; the app's host processes (`p.kill()`) and the node children of host processes end at any signal, as by the signal's default action; SIGSTOP and SIGTSTP do not stop them; `process.kill` of another pid answers as kill(2) (ESRCH for none, `kill(pid, 0)` checks), and reaches the guest's processes with the process's uid |
+| Signals | a process the shim started gets its signals (Ctrl-C, `kill` in the guest): its handlers run; so does a host process's node child for a signal it has a handler for (`child.kill()`: watch mode's SIGTERM, a server's graceful stop); the app's host processes (`p.kill()`) and the other node children of host processes end at any signal, as by the signal's default action; SIGSTOP and SIGTSTP do not stop them; `process.kill` of another pid answers as kill(2) (ESRCH for none, `kill(pid, 0)` checks), and reaches the guest's processes with the process's uid |
 | Terminal | the app's host processes have no TTY (`pty` runs in the guest): start interactive CLIs (`npm init`) from a terminal in the guest |
 | Environment | the app's host processes get `PATH`, `HOME`, `hostExec.env` and the spawn's `env`, not the image's environment |
 | `NODE_OPTIONS` | read as node reads it (a double-quoted value with spaces is one word; it ends at a word that is no option, the rest ignored): its `--require` and `--import` preloads run before the command line's, its other options hold unless the command line sets them, and an option node does not allow there (`-e`, `-p`,...) exits 9 with node's message. One host mode does not run with (`--inspect`,...) runs the process in the guest, as on the command line. The guest node's preload (`--require=/usr/libexec/webpod/node-flags.cjs`, the images' V8 tiers), which tools pass on from a guest node's `process.execArgv`, is not loaded on the host, here or on the command line |
@@ -349,8 +351,11 @@ The task that closes one updates this list when it is merged:
   also list `node:` modules and `node_modules`, which c8, jest and vitest leave out). A generator
   with a rest or repeated parameter, a `"use strict"` body or `arguments` counts its calls at its
   first `next()`. Counts that depend on the engine differ (the calls of a sort's comparator:
-  Chromium 17 for node's 18). `node --test` runs in the guest, so `--experimental-test-coverage`
-  does not reach the host.
+  Chromium 17 for node's 18).
+- `node --test`: the reporter's stream advances between a test file's tests here, in node once they
+  have all run, so what a test or a hook writes itself (`console.log`) and a test file's warnings
+  (ExperimentalWarning) can come at another place among the reporter's lines (the tap reporter's `#`
+  lines, and with `--experimental-test-isolation=none`); the lines themselves are node's.
 - Firefox delivers no `SharedArrayBuffer` over a `MessagePort` between Workers: there one crosses
   between threads only in `workerData` and the messages sent before the thread starts.
 - TLS between host processes (`https.get` of a host TLS server on the pod's localhost): the
@@ -384,7 +389,7 @@ The task that closes one updates this list when it is merged:
   build moves that one to the client, so `build/client/assets/server-build-<hash>.css` is there too,
   an unreferenced copy of the root stylesheet. Natively the same happens with
   `NAPI_RS_FORCE_WASI=true`: it needs rolldown to make its paths absolute against its root or cwd
-  option, or to start in the process's directory.
+  option, or to start in the process's directory (https://github.com/rolldown/rolldown/issues/12054).
 
 ## Diagnostics
 

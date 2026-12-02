@@ -25,11 +25,14 @@ export const WASI_TABLE = [
 export const SIGNALS = { SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGKILL: 9, SIGUSR1: 10, SIGUSR2: 12, SIGPIPE: 13, SIGALRM: 14, SIGTERM: 15 };
 const SHELLS = new Set(["sh", "bash", "dash"]);
 // The node options host mode runs with, the shim's (crates/webpod-agent/src/shim.rs plan(), and the SDK's route.ts for
-// pod.spawn): an allowlist. Any other option (--watch, --test, --inspect, -i, ...) runs the process in the guest, correct
-// if slower, instead of being ignored on the host. With a value (`--opt v` or `--opt=v`), without, or
+// pod.spawn): an allowlist. Any other option (--inspect, -i, --check, ...) runs the process in the
+// guest, correct if slower, instead of being ignored on the host. With a value (`--opt v` or `--opt=v`), without, or
 // `--opt=v` only (V8 tuning the host ignores).
-export const NODE_OPTIONS_WITH_VALUE = new Set(["-e", "--eval", "-p", "--print", "-r", "--require", "--import", "--experimental-loader", "--loader", "--input-type", "-C", "--conditions", "--title", "--disable-warning", "--unhandled-rejections", "--dns-result-order", "--experimental-default-type", "--redirect-warnings", "--env-file", "--env-file-if-exists"]);
-export const NODE_OPTIONS_FLAGS = new Set(["--enable-source-maps", "--no-warnings", "--trace-warnings", "--no-deprecation", "--trace-deprecation", "--throw-deprecation", "--pending-deprecation", "--trace-uncaught", "--preserve-symlinks", "--preserve-symlinks-main", "--experimental-require-module", "--no-experimental-require-module", "--experimental-detect-module", "--no-experimental-detect-module", "--experimental-import-meta-resolve", "--no-maglev", "--no-sparkplug"]);
+export const NODE_OPTIONS_WITH_VALUE = new Set(["-e", "--eval", "-p", "--print", "-r", "--require", "--import", "--experimental-loader", "--loader", "--input-type", "-C", "--conditions", "--title", "--disable-warning", "--unhandled-rejections", "--dns-result-order", "--experimental-default-type", "--redirect-warnings", "--env-file", "--env-file-if-exists",
+  // node:test's runner (--test) and its children (the options it passes on), watch mode (--watch)
+  "--test-reporter", "--test-reporter-destination", "--test-name-pattern", "--test-skip-pattern", "--test-concurrency", "--test-timeout", "--test-shard", "--test-coverage-include", "--test-coverage-exclude", "--test-coverage-branches", "--test-coverage-functions", "--test-coverage-lines", "--experimental-test-isolation", "--watch-path", "--watch-kill-signal"]);
+export const NODE_OPTIONS_FLAGS = new Set(["--enable-source-maps", "--no-warnings", "--trace-warnings", "--no-deprecation", "--trace-deprecation", "--throw-deprecation", "--pending-deprecation", "--trace-uncaught", "--preserve-symlinks", "--preserve-symlinks-main", "--experimental-require-module", "--no-experimental-require-module", "--experimental-detect-module", "--no-experimental-detect-module", "--experimental-import-meta-resolve", "--no-maglev", "--no-sparkplug",
+  "--test", "--test-only", "--test-force-exit", "--test-update-snapshots", "--experimental-test-coverage", "--experimental-test-snapshots", "--experimental-test-module-mocks", "--watch", "--watch-preserve-output"]);
 export const NODE_OPTIONS_WITH_EQUALS = new Set(["--invocation-count-for-turbofan", "--invocation-count-for-osr", "--max-old-space-size", "--max-semi-space-size", "--stack-size"]);
 // Options that print and exit (boot.js prints them as node does), on the command line only: NODE_OPTIONS may not have
 // them (node says so, in the guest). --v8-options prints the engine's flags: the guest's V8.
@@ -229,7 +232,8 @@ export function route({ file, args, env, cwd }, { fs, execPath, wasm, substitute
 // "gypfile": false only when its manifest came from the registry; a lockfile's entries do not keep the field, so an
 // install from one runs it (better-sqlite3 13, whose builds are in its package). node-gyp then needs Python and make,
 // which the guest has not: npm install and npm ci exited 1. That one command of such a package exits 0 here,
-// as npm's install without a lockfile skips it (WEBPOD_COMPAT=0 in its environment: not).
+// as npm's install without a lockfile skips it (WEBPOD_COMPAT=0 in its environment: not). npm's issue:
+// https://github.com/npm/cli/issues/9837.
 const NPM_GYP = "node-gyp rebuild";
 function npmGypfileFalse(command, env, cwd, fs) {
   if (command !== NPM_GYP || env.npm_lifecycle_event !== "install" || env.npm_lifecycle_script !== NPM_GYP || env.WEBPOD_COMPAT === "0" || !cwd) return false;

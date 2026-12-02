@@ -8,6 +8,15 @@ every commit.
 
 ### Added
 
+- **Host processes: `node --test` and `node --watch`**: node:test's runner and watch mode
+  run on the host instead of in the guest. `--test` with its options (`--test-reporter`, `--test-name-pattern`,
+  `--test-only`, `--test-concurrency`, `--experimental-test-isolation`, `--experimental-test-coverage`,...)
+  runs each test file as a host child; the reporters' output is node's (a failing test's location too).
+  `--watch`, `--watch-path` and `--watch-preserve-output` restart the program when a file it loaded changes
+  (its ES modules are reported as node's loader reports them), and a host child now takes a signal it
+  has a handler for (watch mode's SIGTERM). Difference: what a test writes itself, and its warnings, can
+  come at another place among the reporter's lines (`docs/host-exec.md`, "Known gaps").
+
 - **Host processes: `vm` contexts**: `vm.createContext`, `runInContext`,
   `runInNewContext`, `vm.Script` and `compileFunction` with a parsing context work in host
   processes, without a realm of their own: a context's global is its sandbox behind a Proxy, and its

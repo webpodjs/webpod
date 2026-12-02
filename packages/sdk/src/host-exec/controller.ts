@@ -326,14 +326,17 @@ export class HostExecController implements HostExecSide {
     void this.#announce();
   }
 
-  /** HostExecInfo for the guest's node shim: node while host processes can start, the paths they see. */
+  /**
+   * HostExecInfo for the guest's node shim: node while host processes can start (and node:test's runner and watch
+   * mode, which an older host ran as plain node: the agent sends those to the guest without them), the paths they see.
+   */
   async #announce(): Promise<void> {
     const shim = this.#shim;
     if (!shim) return;
     const node = this.#enabled && !this.#disposed && this.#hostOk === true;
     const tree = node ? await this.#loadTree().catch(() => undefined) : undefined;
     const s = this.#sessions!;
-    shim.update({ runners: node && this.#enabled ? ["node"] : [], mounts: [s.workspace, ...this._sharePrefixes(), ...treeRoots(tree, this.#execPath)], excludes: (s.localPaths ?? []).map((p) => `${s.workspace}/${p}`) });
+    shim.update({ runners: node && this.#enabled ? ["node", "node --test", "node --watch"] : [], mounts: [s.workspace, ...this._sharePrefixes(), ...treeRoots(tree, this.#execPath)], excludes: (s.localPaths ?? []).map((p) => `${s.workspace}/${p}`) });
   }
 
   /** What routeTopLevel needs, to tell where a request runs without starting it (an execution origin's app side). */
