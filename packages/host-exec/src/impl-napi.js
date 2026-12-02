@@ -9,6 +9,7 @@ import { impls } from "./impls.js";
 import { NAPI, NAPI_THREADS_NODE, napiRsWasm } from "./substitutes.js";
 import { linkModule } from "./esm-link.js";
 import { betterSqlite3Binding } from "./impl-better-sqlite3.js";
+import { nodeSqlite3Binding } from "./impl-node-sqlite3.js";
 import { extractZipBinding } from "./impl-extract-zip.js";
 
 const base = impls.process_methods;
@@ -87,6 +88,11 @@ impls.process_methods = (ctx, b, ref) => {
     // A binding written here, on host mode's own APIs (no package to fetch).
     if (sub.loader === "parcel-watcher") { module.exports = parcelWatcherBinding(ctx); return; }
     if (sub.loader === "better-sqlite3") { module.exports = betterSqlite3Binding(ctx, sub.version); return; }
+    if (sub.loader === "sqlite3") {
+      if (!/^5\./.test(sub.version ?? "")) throw fail(filename, "sqlite3 " + sub.version + "'s binding (5.x only)");
+      module.exports = nodeSqlite3Binding(ctx);
+      return;
+    }
     // nx's own wasm32-wasi build.
     if (sub.loader === "nx") {
       const path = nxWasiOf(module, filename);

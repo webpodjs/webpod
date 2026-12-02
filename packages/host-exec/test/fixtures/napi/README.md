@@ -37,6 +37,16 @@ TypeScript stripped (node's module.stripTypeScriptTypes, imports of.ts as.js); p
 node test/run.mjs --project $F/better-sqlite3 $F/better-sqlite3/cmds.json
 ```
 
+sqlite3 (node-sqlite3 5.x: its binding on SQLite's wasm build, src/impl-node-sqlite3.js) runs with --project as well: its
+addon comes from prebuild-install's download at install. cmds.json: the API (open, run, get, all, each, map, parameters,
+types, errors, statements, serialize, configure, a second process, close), the trace / profile / change events, knex 3
+and sequelize 6, interrupt().
+
+```sh
+(cd $F/node-sqlite3 && npm ci)
+node test/run.mjs --project $F/node-sqlite3 $F/node-sqlite3/cmds.json
+```
+
 nx 24 runs with --project too: npm
 workspaces of two projects, whose build targets run node (nx:run-commands; nx:run-script's `npm run` needs npm on the
 PATH, which the harness has not), and nx's commands: show projects, run-many twice (the second from nx's cache), graph

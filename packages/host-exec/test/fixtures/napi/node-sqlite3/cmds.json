@@ -1,0 +1,26 @@
+[
+ {
+  "name": "api",
+  "args": [
+   "sq.cjs"
+  ]
+ },
+ {
+  "name": "events",
+  "args": [
+   "tr.cjs"
+  ]
+ },
+ {
+  "name": "orm",
+  "args": [
+   "orm.cjs"
+  ]
+ },
+ {
+  "name": "interrupt",
+  "args": [
+   "intr.cjs"
+  ]
+ }
+]
