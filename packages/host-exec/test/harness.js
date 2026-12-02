@@ -109,6 +109,26 @@ let chain = Promise.resolve(), nextClient = 0;
   const startNode = async (spec, port, sink) => {
     const w = new Worker(new URL(workerUrl, import.meta.url));
     workers.add(w);
+    w.spec = spec;
+    // Terminated, it is let go (with its handlers, what they hold: its ctl, its sessions' memory): the page keeps no
+    // ended process; and its children end with it unless detached, as the SDK's controller ends a process's tree
+    // (its _killChildren): one left running kept what it had (esbuild's service, its wasm heap). From the
+    // start: a process killed while it boots (its sessions not open yet) ends too.
+    let detach = () => {}, closeNet = () => {}, dead = false;
+    const threads = new Map();
+    w.threads = threads;
+    const terminate = w.terminate.bind(w);
+    w.terminate = () => {
+      if (dead) return;
+      dead = true;
+      workers.delete(w);
+      detach(); closeNet(); terminate(); w.onmessage = w.onerror = null;
+      for (const t of threads.values()) t.then((x) => x.terminate());
+      if (spec.thread) return;
+      if (kids.get(spec.pid) === w) kids.delete(spec.pid);
+      parents.delete(spec.pid);
+      for (const [pid, ppid] of [...parents]) if (ppid === spec.pid && !detachedKids.has(pid)) { stop(kids.get(pid)); kids.delete(pid); parents.delete(pid); }
+    };
     // Its host socket on the net Worker: one per Worker, a thread's its own (as the SDK's controller has them).
     const netId = spec.thread ? spec.pid + "/" + spec.thread.tid : String(spec.pid);
     const ctl = new SharedArrayBuffer(8 + CTL);
@@ -124,7 +144,7 @@ let chain = Promise.resolve(), nextClient = 0;
       // As the SDK's: a process here (a signal ends it, and its parent hears: child-exit), else none (no guest here).
       else if (m.type === "kill-pid") {
         const pid = Math.abs(m.pid), k = kids.get(pid);
-        if (k && m.signal) { stop(k); kids.delete(pid); kids.get(parents.get(pid))?.postMessage({ type: "child-exit", pid, signal: m.signal }); }
+        if (k && m.signal) { const ppid = parents.get(pid); stop(k); kids.delete(pid); kids.get(ppid)?.postMessage({ type: "child-exit", pid, signal: m.signal }); }
         answerCtl(ctl, { errno: k ? 0 : 3 });
       }
       else if (m.type === "wasm-module") wasmModules[m.key] = m.module;
@@ -141,13 +161,11 @@ let chain = Promise.resolve(), nextClient = 0;
       else if (m.type === "thread-end") { if (threads.has(m.tid)) liveThreads--; threads.get(m.tid)?.then((t) => t.terminate()); threads.delete(m.tid); }
     };
     // worker_threads: this process's threads (Workers of their own) end with it: its exit, or its Worker stopped (stop).
-    const threads = new Map();
-    w.threads = threads;
     w.addEventListener("message", ({ data: m }) => { if (m.type === "exit" && !spec.thread) for (const t of threads.values()) t.then((x) => x.terminate()); });
     w.onerror = (e) => { sink?.({ type: "out", fd: 2, data: te.encode("[worker onerror] " + (e.message ?? e) + "\n") }); sink?.({ type: "exit", code: 70, signal: null }); };
     // Its host socket ends at its exit, or when its Worker is terminated (killed), as the SDK's controller retires it.
     let net = null, netClosed = false;
-    const closeNet = () => { if (netw && !netClosed) { netClosed = true; netw.postMessage({ type: "host-socket-close", id: netId }); } };
+    closeNet = () => { if (netw && !netClosed) { netClosed = true; netw.postMessage({ type: "host-socket-close", id: netId }); } };
     if (netw) {
       const ch = new MessageChannel();
       netw.postMessage({ type: "host-socket", id: netId, port: ch.port1 }, [ch.port1]);
@@ -158,12 +176,11 @@ let chain = Promise.resolve(), nextClient = 0;
     const { client, ...s } = await session();
     const tmp = tmpServer ? await session(tmpServer) : null;
     let detached = false;
-    const detach = () => { if (!detached) { detached = true; fsw.postMessage({ type: "detach", client }); if (tmp) tmpServer.postMessage({ type: "detach", client: tmp.client }); } };
+    detach = () => { if (!detached) { detached = true; fsw.postMessage({ type: "detach", client }); if (tmp) tmpServer.postMessage({ type: "detach", client: tmp.client }); } };
+    if (dead) { detach(); return w; }
     w.addEventListener("message", ({ data: m }) => { if (m.type === "exit" || m.type === "fallback") detach(); });
     // Its threads end with it too, a child's as well (its exit goes to its parent's port, not here), as the SDK's controller
     // retires a process's threads with it: an unref'd one left running kept what it had (a wasm Memory).
-    const terminate = w.terminate.bind(w);
-    w.terminate = () => { detach(); closeNet(); terminate(); for (const t of threads.values()) t.then((x) => x.terminate()); };
     const mount = { prefix: "/workspace", ...s };
     const mounts = [mount, ...(tmp ? [{ prefix: "/tmp", session: tmp.session, events: tmp.events }] : [])];
     const thread = spec.thread ? { thread: { tid: spec.thread.tid, name: spec.thread.name } } : {};
@@ -293,7 +310,8 @@ let chain = Promise.resolve(), nextClient = 0;
     send({ type: "out", fd: 2, data: te.encode("sh: " + spec.file + ": not found" + (spec.reason ? " (host: " + spec.reason + ")" : "") + "\n") });
     send({ type: "exit", code: 127, signal: null });
   };
-  const spawn = (m, port) => (m.runner === "node" ? startNode(m, port, null) : guest(m, port));
+  const detachedKids = new Set();
+  const spawn = (m, port) => { if (m.detached) detachedKids.add(m.pid); return m.runner === "node" ? startNode(m, port, null) : guest(m, port); };
   // spawnSync: this side collects the child's output, then writes the result into the parent's ctl and wakes it.
   const spawnSync = (m, ctl) => {
     let ch = new MessageChannel();
@@ -383,5 +401,7 @@ let chain = Promise.resolve(), nextClient = 0;
   const close = () => { for (const w of workers) w.terminate(); fsw.terminate(); netw?.terminate(); };
   // The 9P server's sessions not detached yet (the processes still running).
   const sessions = () => { const r = reply("sessions"); fsw.postMessage({ type: "sessions" }); return r.then((x) => x.n); };
-  return { run, close, traces, inbound, sessions, threads: () => ({ max: threadsMax, limit: maxThreads }) };
+  // live: the Workers not terminated yet (processes and threads), the processes of the table, the threads running.
+  const live = () => ({ workers: workers.size, kids: kids.size, threads: liveThreads, running: [...workers].map((w) => w.spec.pid + (w.spec.thread ? "/" + w.spec.thread.tid : "") + " " + (w.spec.argv ?? []).slice(0, 3).join(" ")) });
+  return { run, close, traces, inbound, sessions, live, threads: () => ({ max: threadsMax, limit: maxThreads }) };
 }

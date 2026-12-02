@@ -47,7 +47,8 @@ try {
     const page = c.page ? pageSteps(host, c.page) : null;
     const t0 = host.traces.length;
     const r = await running;
-    results.push({ name: c.name, ...r, ...(page ? { page: await page } : {}), ...(debug ? { traces: host.traces.slice(t0) } : {}), ...(c.sessions !== undefined ? { sessions: (await host.sessions()) - open0 } : {}) });
+    // live: the Workers its processes left running (a child ends with its parent, a detached one does not).
+    results.push({ name: c.name, ...r, live: host.live(), ...(page ? { page: await page } : {}), ...(debug ? { traces: host.traces.slice(t0) } : {}), ...(c.sessions !== undefined ? { sessions: (await host.sessions()) - open0 } : {}) });
     out.textContent = results.map((x) => x.name + " " + x.code + " " + x.ms + " ms").join("\n");
   }
   for (const h of hosts.values()) h.close();

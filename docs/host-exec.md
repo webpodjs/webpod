@@ -403,6 +403,11 @@ The task that closes one updates this list when it is merged:
   they use is far below their maximum: oxlint's and oxfmt's bindings start at 250 MiB and grew to 298 and 367 MiB on
   TypeScript's lib (15 MB of JavaScript), rolldown's and tailwind's oxide start at 1 GiB, and stayed there for a vite
   build of 400 React modules. Safari on iOS has less address space: not measured.
+- A detached child (`detached: true`) whose stdin is a pipe from its parent does not read EOF when the
+  parent ends: it waits for input that does not come (natively the kernel closes the parent's end of the pipe,
+  and a child that reads its stdin to its end, as esbuild's service, exits then). Give such a child
+  `stdio: "ignore"` for its stdin, or end `child.stdin` before the parent exits. Children that are not detached
+  end with their parent.
 - TLS between host processes (`https.get` of a host TLS server on the pod's localhost): the
   client checks the chain the server was given (`cert`) by name and dates, not its signatures,
   against its `ca`, else `NODE_EXTRA_CA_CERTS`; host mode has no public root certificates
