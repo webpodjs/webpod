@@ -267,7 +267,8 @@ privileges: its OPFS and IndexedDB, same-origin requests with its cookies. So:
 | Threads | `worker_threads`: each thread a Worker of its own (about 170 ms to start), with `workerData`, ports, `receiveMessageOnPort`, `SHARE_ENV` and shared memory; `resourceLimits` are ignored, heap snapshots unsupported |
 | `vm` | contexts without a realm of their own (`packages/host-exec/README.md`, "vm contexts"): the built-ins are the process's, so `instanceof` across a context and a change to a built-in's prototype are not separate; a name nothing defines reads as undefined, and a strict script may assign to one; `timeout`, `microtaskMode: 'afterEvaluate'` and vm modules (`--experimental-vm-modules`) fall back to the guest |
 | ES modules | a graph with a cycle (which the browser's module loader cannot link) is linked and run by host mode's own loader, the one `require()` of an ES module uses: the same order and live bindings, a top-level await waited for as node does; one with a top-level `for await` falls back to the guest. `require()` of an ES module as node 22's (top-level await: `ERR_REQUIRE_ASYNC_MODULE`) |
-| Timing | `process.nextTick` and Promise ordering is close to node's, not exact; `AsyncLocalStorage` does not follow `await` |
+| `AsyncLocalStorage` | follows `await`, `then()`, timers, `nextTick`, `queueMicrotask` and the callbacks of fs, net, dns and child processes, as node 24 does (`--experimental-async-context-frame` on node 22's lib); sources are rewritten for it as they load (`packages/host-exec/README.md`, "AsyncLocalStorage"), so an async function's `toString()` shows the rewrite (`__wp_acf`: its source run elsewhere, in a guest process or a page, throws a ReferenceError), a stack frame on a line with an `await` has another column than in node (the same line), and an async function of a string `eval` gets that is no literal loses the store after its awaits; `WEBPOD_ACF=0` turns it off (node's AsyncLocalStorage on async_hooks, which does not follow `await` here) |
+| Timing | `process.nextTick` and Promise ordering is close to node's, not exact |
 | Stacks | V8's API on every engine: `Error.prepareStackTrace` gets CallSites, `Error.captureStackTrace(obj, fn)`, `Error.stackTraceLimit` (10); on JavaScriptCore (Safari) and SpiderMonkey (Firefox) the CallSites come from the engine's stack, so they know no receiver (`getTypeName()` is null, a method prints as `fn (file:line:col)`); on JavaScriptCore, frames of code under `node_modules` and of node's lib have no file or line, and an error the engine throws itself (`null.x`) keeps JSC's `Error.stack` (printed in V8's shape when uncaught) |
 | Native addons | only those with a wasm build host mode knows (rollup, rolldown, lightningcss; esbuild's binary), fetched from the npm registry into `/workspace/.webpod/cache/npm-wasm`; others (node-gyp builds) fall back |
 | Synchronous calls | a process in `execSync` / `spawnSync` serves no connection meanwhile (as node) |
@@ -333,5 +334,26 @@ with host mode, 8.3 GB with the guest's node (Chromium: 2.7 and 3.7 GB). An idle
 17–27 MB on WebKit, 10 MB on Chromium: the page's Workers share one indexed copy of Node's lib, and
 each decodes the modules its process compiles. Host processes give their memory back when they exit;
 on WebKit the guest's keeps growing with the processes it runs.
+
+AsyncLocalStorage across `await` (Chromium on the Linux machine above, 0.2.0-rc.0's engine and `node-fast`,
+host processes in an execution origin, one cold pod per run with the cases one after the other, two runs each way):
+the rewrite and the frames' bookkeeping cost 10–25 % in npm and jest, about 30 % in a `tsc` that parses
+TypeScript for the first time, little in vite.
+
+| | on (default) | `WEBPOD_ACF=0` |
+|---|---|---|
+| `npm ci`, 41 packages (the run's first npm) | 4.56, 4.37 s | 3.74, 4.05 s |
+| `npm install` of the vite + React fixture, npm's cache warm | 3.60, 3.53 s | 2.88, 2.85 s |
+| `tsc --noEmit` | 1.98, 1.78 s | 1.38, 1.49 s |
+| `vitest run` (forks) | 4.01, 3.82 s | 3.40, 3.58 s |
+| jest 29, jsdom environment | 3.32, 3.56 s | 3.04, 3.05 s |
+| `vite build` | 4.49, 4.25 s | 4.16, 4.68 s |
+| vite dev: spawn → the port answers | 1.54, 1.51 s | 1.52, 1.53 s |
+| vite dev: preview → first React render | 1.54, 1.64 s | 1.46, 1.50 s |
+| vite dev: HMR | 55, 56 ms | 48, 44 ms |
+
+The rewritten sources' cache (`/workspace/.webpod/cache/acf`, files of 8 KB and more) held 77 files, 9.1 MB after such
+a run (npm, TypeScript, vitest, jest with jsdom, tsx, vite, eslint): a file per source and version of the rewrite,
+never removed, so it grows with the versions of the packages and of host-exec a workspace sees; deleting it is safe.
 
  has the conditions and the raw results.
