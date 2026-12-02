@@ -50,6 +50,15 @@ every commit.
   about 125 s each in the guest); instrumented code runs slower (vitest on unjs's tests: 13.4 s with
   coverage, 10.9 s without). Other inspector methods fall back (`docs/host-exec.md`, "Coverage").
 
+- **Host processes: better-sqlite3**: better-sqlite3 11.x to 13.x, a
+  node-gyp addon, loads on the host as its binding on SQLite's official wasm build, the instance
+  node:sqlite has in that process: the addon's API (user functions, aggregates, window functions,
+  virtual tables, `backup`, `serialize`), under drizzle-orm and prisma's
+  `@prisma/adapter-better-sqlite3` too; `loadExtension` and 13.x's databases from file descriptors
+  fall back. It is the official build's SQLite, with no WAL and `<db>.lock` directories for locks
+  (`docs/host-exec.md`, "Known gaps"); a process's locks are removed when it ends, node:sqlite's too.
+  The bench's drizzle-orm and prisma app: `npm ci` 5.3 s (380 s in the guest), its run 1.5 s (81 s).
+
 ## v0.2.0 (2026-12-02)
 
 Host processes: `node`, `npm` and `npx` can run in the browser's own JavaScript engine instead of
