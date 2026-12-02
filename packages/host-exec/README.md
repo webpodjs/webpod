@@ -14,7 +14,7 @@ off by default; nothing else in the repository uses this package unless `hostExe
 | `src/impl-vm.js` | vm contexts without a new realm (below) |
 | `src/impl-napi.js`, `src/impl-better-sqlite3.js`, `src/impl-lmdb.js`, `src/impl-parcel.js`, `src/impl-sharp.js` | native addons (`process.dlopen`): their wasm builds, or bindings of our own (docs/host-exec.md, "Native addons") |
 | `src/acf-frame.js`, `src/acf-rewrite.js`, `src/acf-scan.js`, `src/impl-acf.js` | AsyncLocalStorage across await (below) |
-| `src/host-lock.js` | the file locks host processes take where every process of the pod sees them (lmdb's write lock): symlinks to their owner, taken over when the owner is gone |
+| `src/host-lock.js` | the file locks host processes take where every process of the pod sees them (SQLite's, lmdb's write lock): symlinks to their owner, taken over when the owner is gone |
 | `src/p9-vfs.js` | 9P2000.L client and the synchronous VFS over it; the mount table |
 | `src/spawn-route.js` | where a child process runs: another host node, or the guest |
 | `src/ro-tree.js` | the read-only tree mounted at `/` under the 9P mounts |

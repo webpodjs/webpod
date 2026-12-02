@@ -2,9 +2,11 @@
 // a process, its C API used directly: the wasm is instantiated here, synchronously, with its imports (emscripten's
 // syscalls) on node's own fs, so that SQLite's unix VFS reads and writes the process's files. One instance per process,
 // for node:sqlite (impl-sqlite.js) and better-sqlite3's binding (impl-better-sqlite3.js). Their databases open with the
-// "unix-dotfile" VFS: its locks are <db>.lock directories, which every process of the pod sees (fcntl locks would not
-// reach the others), and it has no shared memory, so journal_mode=WAL stays a rollback journal (no -shm mapping between
-// Workers that cannot share one).
+// "unix-dotfile" VFS: its locks are <db>.lock files, which every process of the pod sees (fcntl locks would not reach the
+// others): here symlinks to their owner, one whose owner is gone taken over (host-lock.js); and it has no shared
+// memory, so journal_mode=WAL stays a rollback journal (no -shm mapping between Workers that cannot share one).
+
+import { hostLocks } from "./host-lock.js";
 
 // emscripten's errno values (its musl: WASI's numbering), by libuv's code.
 const EM_ERRNO = { EPERM: 63, ENOENT: 44, EIO: 29, EBADF: 8, EAGAIN: 6, ENOMEM: 48, EACCES: 2, EBUSY: 10, EEXIST: 20, EXDEV: 75, ENOTDIR: 54, EISDIR: 31, EINVAL: 28, EMFILE: 33, ENOSPC: 51, EROFS: 69, ENAMETOOLONG: 37, ENOTEMPTY: 55, ELOOP: 32, ENOSYS: 52, ENOTTY: 59, ERANGE: 68 };
@@ -24,16 +26,15 @@ export function sqliteWasm(ctx, what = "node:sqlite") {
   const alloc = (bytes, nul) => { const p = x.sqlite3_malloc(bytes.length + (nul ? 1 : 0)); const m = u8(); m.set(bytes, p); if (nul) m[p + bytes.length] = 0; return p; };
   const withStr = (s, f) => { const p = alloc(te.encode(s), true); try { return f(p); } finally { x.sqlite3_free(p); } };
 
-  // The unix-dotfile locks (<db>.lock directories) this process holds, removed when it ends (ctx.host.exit, a fallback)
-  // as the kernel releases a process's fcntl locks: a process that exits in a transaction, or with a statement running,
-  // would otherwise leave the database locked for every other.
-  const held = new Set();
+  // The unix-dotfile locks: SQLite's mkdir of <db>.lock takes host-lock.js's lock there (EEXIST while another thread
+  // holds it), its rmdir lets it go; its access of one (CheckReservedLock) sees the lock in any form, and the touch
+  // of its own (utimes when it locks more) is not needed. A process's are released when it ends, as the kernel
+  // releases a process's fcntl locks: one that exits in a transaction, or with a statement running, would otherwise
+  // leave the database locked for every other; one killed leaves it to be taken over.
+  const locks = hostLocks(ctx);
   const abs = (p) => (p.startsWith("/") ? p : ctx.process.cwd().replace(/\/$/, "") + "/" + p);
-  const release = () => { for (const p of held) { try { fs().rmdirSync(p); } catch {} } held.clear(); };
-  for (const end of ["exit", "fallback"]) {
-    const f = ctx.host[end];
-    if (typeof f === "function") ctx.host[end] = (...a) => { try { release(); } catch {} return f.apply(ctx.host, a); };
-  }
+  const lockPath = (p) => p.endsWith(".lock");
+  const busy = () => Object.assign(new Error("EEXIST"), { code: "EEXIST" });
 
   // ---- the wasm's imports: emscripten's syscalls (library_syscall.js's conventions) on node's fs ----
   mem = new WebAssembly.Memory({ initial: 256, maximum: 32768 });
@@ -73,16 +74,16 @@ export function sqliteWasm(ctx, what = "node:sqlite") {
     __syscall_lstat64: sys((path, buf) => writeStat(buf, fs().lstatSync(cstr(path)))),
     __syscall_newfstatat: sys((dirfd, path, buf, flags) => writeStat(buf, (flags & 256 ? fs().lstatSync : fs().statSync)(at(dirfd, path)))),
     __syscall_ftruncate64: sys((fd, len) => { fs().ftruncateSync(file(fd).fd, Number(len)); return 0; }),
-    __syscall_faccessat: sys((dirfd, path, amode) => { fs().accessSync(at(dirfd, path), amode); return 0; }),
+    __syscall_faccessat: sys((dirfd, path, amode) => { const p = at(dirfd, path); if (lockPath(p) && !amode) fs().lstatSync(p); else fs().accessSync(p, amode); return 0; }),
     __syscall_getcwd: sys((buf, size) => { const c = te.encode(ctx.process.cwd()); if (c.length + 1 > size) return -EM_ERRNO.ERANGE; u8().set(c, buf); u8()[buf + c.length] = 0; return c.length + 1; }),
-    __syscall_mkdirat: sys((dirfd, path, mode) => { const p = at(dirfd, path); fs().mkdirSync(p, mode); if (p.endsWith(".lock")) held.add(abs(p)); return 0; }),
-    __syscall_rmdir: sys((path) => { const p = cstr(path); fs().rmdirSync(p); held.delete(abs(p)); return 0; }),
-    __syscall_unlinkat: sys((dirfd, path, flags) => { const p = at(dirfd, path); (flags === 512 ? fs().rmdirSync : fs().unlinkSync)(p); if (flags === 512) held.delete(abs(p)); return 0; }),
+    __syscall_mkdirat: sys((dirfd, path, mode) => { const p = at(dirfd, path); if (!lockPath(p)) fs().mkdirSync(p, mode); else if (!locks.take(abs(p))) throw busy(); return 0; }),
+    __syscall_rmdir: sys((path) => { const p = cstr(path); if (!lockPath(p) || !locks.release(abs(p))) fs().rmdirSync(p); return 0; }),
+    __syscall_unlinkat: sys((dirfd, path, flags) => { const p = at(dirfd, path); if (flags !== 512) fs().unlinkSync(p); else if (!lockPath(p) || !locks.release(abs(p))) fs().rmdirSync(p); return 0; }),
     __syscall_readlinkat: sys((dirfd, path, buf, size) => { const t = te.encode(fs().readlinkSync(at(dirfd, path))).subarray(0, size); u8().set(t, buf); return t.length; }),
     __syscall_fchmod: sys((fd, mode) => { fs().fchmodSync(file(fd).fd, mode); return 0; }),
     __syscall_chmod: sys((path, mode) => { fs().chmodSync(cstr(path), mode); return 0; }),
     __syscall_fchown32: () => 0,
-    __syscall_utimensat: sys((dirfd, path) => { const now = Date.now() / 1000; fs().utimesSync(at(dirfd, path), now, now); return 0; }),
+    __syscall_utimensat: sys((dirfd, path) => { const p = at(dirfd, path); if (lockPath(p) && locks.holds(abs(p))) return 0; const now = Date.now() / 1000; fs().utimesSync(p, now, now); return 0; }),
     _mmap_js: () => -EM_ERRNO.ENOSYS,
     _munmap_js: () => -EM_ERRNO.ENOSYS,
     _tzset_js: (timezone, daylight, std, dst) => {
