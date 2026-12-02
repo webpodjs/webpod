@@ -125,7 +125,8 @@ export function lightThread(path, fs) {
 }
 
 // worker_threads scripts that start with more environment (impl-worker.js), unless it is shared (SHARE_ENV) or already
-// has it. piscina's worker (3 to 5) with atomics, the default, waits for its tasks in Atomics.wait and takes them with
+// has it; the thread reads it but does not list it (not in Object.keys(process.env), nor in its children's).
+// piscina's worker (3 to 5) with atomics, the default, waits for its tasks in Atomics.wait and takes them with
 // receiveMessageOnPort, which here has only the messages that carry no port or SharedArrayBuffer (those are realm
 // messages, which a thread gets in an event): a task with ports sent while it waits never arrived (angular's parallel
 // TypeScript: its initialize at each rebuild of ng serve). PISCINA_DISABLE_ATOMICS=1: its tasks come in events,

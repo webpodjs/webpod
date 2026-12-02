@@ -77,9 +77,12 @@ Object.assign(impls, {
         // null: a copy of this thread's environment now; undefined: SHARE_ENV.
         this.#env = env === undefined ? null : env === null ? { ...ctx.process.env } : { ...env };
         if (env === undefined) host.shareEnvironment();
-        // What its script needs here (substitutes.js THREAD_ENV: piscina's worker).
+        // What its script needs here (substitutes.js THREAD_ENV: piscina's worker), unless its environment has it: there
+        // readable, not listed (worker.js), so that neither its program's view of the environment nor its children have it.
         const more = this.#env && href.startsWith("file:") ? threadEnvOf(href) : null;
-        for (const [k, v] of Object.entries(more ?? {})) this.#env[k] ??= v;
+        const added = Object.keys(more ?? {}).filter((k) => this.#env[k] === undefined);
+        for (const k of added) this.#env[k] = more[k];
+        if (added.length) this.#env.WEBPOD_THREAD_ENV = added.join(",");
         this.#execArgv = Array.isArray(execArgv) ? execArgv.map(String) : [...(host.execArgv ?? [])];
         const { local, remote } = ctx.newRemoteChannel({ hold: true, far: this.#tid });
         this.messagePort = local;
