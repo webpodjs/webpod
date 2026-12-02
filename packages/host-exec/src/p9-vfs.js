@@ -86,6 +86,9 @@ export class P9Vfs {
     // touch; anyone else's bump gen, which drops everything.
     this.gen = gen; this.seenGen = gen ? Atomics.load(gen, 0) : 0; this.maxDirs = maxDirs;
     this.dirs = new Map(); this.stats = new Map();
+    // The stat entries of paths a resolve answered (it may have followed a symlink: the entry is another path's too,
+    // which an own change does not name): dropped at this client's next change (touched).
+    this.linked = new Set();
     // Directories this client made, with every name made in them since: while nobody else changed the tree
     // (gen), any other name is not there. Extracting a tarball into new directories then looks up nothing.
     this.listed = new Map();
@@ -222,7 +225,7 @@ export class P9Vfs {
 
   // ---- caches ----
   fresh() { const g = Atomics.load(this.gen, 0); if (g !== this.seenGen) { this.seenGen = g; this.flush(); } }
-  flush() { this.cstats.flushes++; this.stats.clear(); this.listed.clear(); for (const m of this.making.values()) m.names.clear(); for (const d of this.dirs.values()) this.clunk(d.fid); this.dirs.clear(); this.mut = (this.mut ?? 0) + 1; }
+  flush() { this.cstats.flushes++; this.stats.clear(); this.linked.clear(); this.listed.clear(); for (const m of this.making.values()) m.names.clear(); for (const d of this.dirs.values()) this.clunk(d.fid); this.dirs.clear(); this.mut = (this.mut ?? 0) + 1; }
   /**
    * A directory made here (key: its names from the mount's root, no symlink): empty but for what is made in it next,
    * and for what the batch made in it while the call that made it was in flight (making).
@@ -261,6 +264,7 @@ export class P9Vfs {
   touched(path, tree = false) {
     this.mut = (this.mut ?? 0) + 1;
     if (!this.gen) return;
+    if (this.linked.size) { for (const k of this.linked) this.stats.delete(k); this.linked.clear(); }
     const key = this.keyOf(path);
     if (key === null) return;
     const parentKey = key.slice(0, Math.max(0, key.lastIndexOf("/")));
@@ -319,14 +323,18 @@ export class P9Vfs {
     const fast = this.post && key !== null ? this.statPipelined(key, follow) : null;
     // A change between begin and finish (another call of the batch) leaves the result uncached.
     const mut = this.mut;
+    // Not answered by the walk (statPipelined: no symlink on the way), by a resolve: a linked entry.
+    let resolved = false;
+    const keep = (v) => { this.stats.set(ck, v); if (resolved) this.linked.add(ck); };
     return () => {
       try {
-        const st = (fast && fast()) || this.withFid(path, follow, (fid) => this.getattr(fid));
+        let st = fast && fast();
+        if (!st) { resolved = true; st = this.withFid(path, follow, (fid) => this.getattr(fid)); }
         // Hard-linked files change behind other names: not cached.
-        if (key !== null && mut === this.mut && (st.isDir || st.nlink === 1)) this.stats.set(ck, { st });
+        if (key !== null && mut === this.mut && (st.isDir || st.nlink === 1)) keep({ st });
         return st;
       } catch (e) {
-        if (key !== null && mut === this.mut && (e?.code === "ENOENT" || e?.code === "ENOTDIR")) this.stats.set(ck, { err: e });
+        if (key !== null && mut === this.mut && (e?.code === "ENOENT" || e?.code === "ENOTDIR")) keep({ err: e });
         throw e;
       }
     };

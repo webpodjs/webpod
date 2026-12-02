@@ -98,6 +98,13 @@ every commit.
   DNS answers them with no data: they fail with node's `ENODATA` error now (`dns.reverse` with
   `ENOTFOUND`), as in the guest (`docs/host-exec.md`, "Known gaps").
 
+### Fixed
+
+- **A host process's stat through a symlink could be stale**: its stat cache kept what a path through
+  a symlink stat'ed as (missing, its size) after the process made, wrote or removed the file under its directory's
+  own name: `fs.existsSync('link/f')` stayed false after `fs.writeFileSync('dir/f')`, a read of `link/f` failed
+  with ENOENT. Those entries are dropped at the process's next change now.
+
 ## v0.2.1 (2026-12-02)
 
 A fix release for host processes and the `node` images. In the guest, `next build` and `next dev`
