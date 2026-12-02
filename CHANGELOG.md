@@ -252,6 +252,19 @@ every commit.
   immediate clears it in time. After an uncaught exception in a timer that an `uncaughtException`
   handler took, the other timers no longer stop: the round goes on at once, as in node.
 
+- **Host processes: napi-rs addons' threads list big directories at once** (cobalt; cinder): the WASI of a napi-rs wasm build's Web Worker threads (@tybys/wasm-util's) listed a directory
+  again for each few entries and stat'ed all the rest each time, every call through the process's
+  thread: rspack's build of a context module of 1000 files took 45 s in Chromium (3000: minutes, and
+  no end in Safari). It lists it once and stats each entry once now: 8 s for 1000 files, 21 s for
+  3000 (Safari 31 s, Firefox 41 s).
+
+- **The snapshot store after a boot in a Safari private window**: where the snapshot
+  store is in IndexedDB (Safari private windows, WebKit temporary profiles: no OPFS sync handles),
+  everything a FS Worker did with it after a boot snapshot's import failed with "The database
+  connection is closing": a second import (another boot of the image), storing the downloaded RAM
+  after the resume (a warning; the next boot downloaded it again), memory snapshots. Since v0.2.0 the import reads the RAM back on another handle of the store, and that handle closed the
+  connection they share when it went. The connection is closed when its last handle goes now.
+
 ## v0.2.2 (2026-12-02)
 
 A fix release for one bug of host processes: a host process that writes thousands of files at once
@@ -281,12 +294,6 @@ snapshots are bound to the engine build, so v0.2.1's do not resume.
   `WEBPOD_NODE=guest`, @parcel/watcher in the guest), the host process's `rmdir` can get ENOTEMPTY,
   or the process exits 70 ("its file system session failed"). Stopping the watcher for the install
   avoids it. Not new: 0.2.1 ended the agent's session at the first such batch instead.
-
-- **Host processes: napi-rs addons' threads list big directories at once** (cobalt; cinder): the WASI of a napi-rs wasm build's Web Worker threads (@tybys/wasm-util's) listed a directory
-  again for each few entries and stat'ed all the rest each time, every call through the process's
-  thread: rspack's build of a context module of 1000 files took 45 s in Chromium (3000: minutes, and
-  no end in Safari). It lists it once and stats each entry once now: 8 s for 1000 files, 21 s for
-  3000 (Safari 31 s, Firefox 41 s).
 
 ## v0.2.1 (2026-12-02)
 

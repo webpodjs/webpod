@@ -1,3 +1,5 @@
+use std::rc::Rc;
+
 use js_sys::{Array, Uint8Array};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
@@ -10,10 +12,20 @@ use crate::snapshot::BlobStore;
 const STORE: &str = "blobs";
 
 /// A [`BlobStore`] in IndexedDB (one object store, string keys): the snapshot store where OPFS
-/// does not work (Safari private windows, WebKit temporary profiles).
+/// does not work (Safari private windows, WebKit temporary profiles). A clone is another handle
+/// on the same connection.
 #[derive(Clone)]
 pub struct IdbBlobStore {
-    db: IdbDatabase,
+    db: Rc<Connection>,
+}
+
+/// The database connection, closed when the last handle on it goes.
+struct Connection(IdbDatabase);
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.0.close();
+    }
 }
 
 impl IdbBlobStore {
@@ -35,23 +47,18 @@ impl IdbBlobStore {
         req.set_onupgradeneeded(None);
         drop(on_upgrade);
         Ok(Self {
-            db: db?.unchecked_into(),
+            db: Rc::new(Connection(db?.unchecked_into())),
         })
     }
 
     fn store(&self, mode: IdbTransactionMode) -> Result<(web_sys::IdbTransaction, IdbObjectStore)> {
         let tx = self
             .db
+            .0
             .transaction_with_str_and_mode(STORE, mode)
             .map_err(js_err)?;
         let store = tx.object_store(STORE).map_err(js_err)?;
         Ok((tx, store))
-    }
-}
-
-impl Drop for IdbBlobStore {
-    fn drop(&mut self) {
-        self.db.close();
     }
 }
 
