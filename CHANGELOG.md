@@ -92,8 +92,10 @@ every commit.
   byte, `$2a$`'s key length wrapping at 255 bytes: compared with the native addons for each), compare
   in constant time; their install scripts (node-gyp-build's test load) stay on the host too. A process
   that required one ran in the guest (the bench's scripts: 25-34 s and 12-15 s; about 3 s on the host
-  now, 1.8 s native). bcrypt's asynchronous hashes run on the process's thread in slices of up to
-  100 ms (bcryptjs), not on a thread pool. A bcrypt password Buffer that is not UTF-8, a salt with
+  now, 1.8 s native). bcrypt's asynchronous hashes run on Web Workers, `UV_THREADPOOL_SIZE` of them
+  (4), as native's on libuv's thread pool (50 logins at once 1.1 s in Chromium and WebKit, native
+  1.3 s, the server's other requests answered meanwhile in under 50 ms; on the process's thread they
+  took 3.4 s and held those back as long). A bcrypt password Buffer that is not UTF-8, a salt with
   characters outside bcrypt's base64, argon2's `associatedData` and versions other than 0x10 and 0x13
   fall back (`docs/host-exec.md`, "Native addons").
 
