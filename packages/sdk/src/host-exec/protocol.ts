@@ -98,7 +98,7 @@ export interface StartMessage {
   /** A detached child: its exit (or fallback) is reported here too (detached-exit), for when its owner is gone. */
   detached?: boolean;
   /** A thread: its environment port (node's internal port to the parent), the process's thread ids and prefix. */
-  thread?: { envPort: MessagePort; envBoxes: ThreadBoxes; initial: unknown[]; threadIds: SharedArrayBuffer; bcPrefix: string; shareEnv?: SharedArrayBuffer };
+  thread?: { envPort: MessagePort; envBoxes: ThreadBoxes; initial: unknown[]; threadIds: SharedArrayBuffer; bcPrefix: string; shareEnv?: SharedArrayBuffer; nodeOptions?: string };
 }
 
 /** After start (the guest shim's processes): a signal for its handlers, the terminal's size, a stream without reader. */
@@ -148,6 +148,8 @@ export interface ThreadSpec {
   /** null: SHARE_ENV (shareEnv). */
   env: Record<string, string> | null;
   execArgv: string[];
+  /** The thread's NODE_OPTIONS, as node's Worker takes them (its env's, else its process's, else its parent's own). */
+  nodeOptions?: string;
   cwd: string;
   envPort: MessagePort;
   /** The environment port's mailboxes (receiveMessageOnPort while the thread cannot take realm messages). */

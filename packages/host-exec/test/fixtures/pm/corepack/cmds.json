@@ -1,0 +1,121 @@
+[
+ {
+  "name": "pnpm-version",
+  "args": [
+   "$COREPACK/dist/corepack.js",
+   "pnpm",
+   "--version"
+  ],
+  "env": {
+   "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0",
+   "COREPACK_HOME": "/workspace/home/.cache/node/corepack",
+   "npm_config_update_notifier": "false"
+  }
+ },
+ {
+  "name": "bin-links",
+  "args": [
+   "-e",
+   "const fs = require('fs'), p = require('path').resolve(process.argv[1]); console.log(fs.readlinkSync(p), fs.realpathSync(p).endsWith('/lib/node_modules/corepack/dist/corepack.js'), fs.lstatSync(p).isSymbolicLink(), fs.statSync(p).isFile(), fs.readdirSync(require('path').dirname(p), { withFileTypes: true }).filter((d) => d.name === 'corepack').map((d) => d.isSymbolicLink()))",
+   "$COREPACK/../../../bin/corepack"
+  ],
+  "env": {
+   "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0",
+   "COREPACK_HOME": "/workspace/home/.cache/node/corepack",
+   "npm_config_update_notifier": "false"
+  }
+ },
+ {
+  "name": "pnpm-install",
+  "args": [
+   "$COREPACK/dist/corepack.js",
+   "pnpm",
+   "install"
+  ],
+  "env": {
+   "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0",
+   "COREPACK_HOME": "/workspace/home/.cache/node/corepack",
+   "npm_config_update_notifier": "false"
+  },
+  "compare": "code"
+ },
+ {
+  "name": "require",
+  "args": [
+   "-p",
+   "require('left-pad')('x', 3)"
+  ],
+  "env": {
+   "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0",
+   "COREPACK_HOME": "/workspace/home/.cache/node/corepack",
+   "npm_config_update_notifier": "false"
+  }
+ },
+ {
+  "name": "use-pnpm11",
+  "args": [
+   "$COREPACK/dist/corepack.js",
+   "use",
+   "pnpm@11.29.0"
+  ],
+  "env": {
+   "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0",
+   "COREPACK_HOME": "/workspace/home/.cache/node/corepack",
+   "npm_config_update_notifier": "false"
+  },
+  "compare": "code"
+ },
+ {
+  "name": "pm-field",
+  "args": [
+   "-p",
+   "require('./package.json').packageManager.split('+')[0]"
+  ],
+  "env": {
+   "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0",
+   "COREPACK_HOME": "/workspace/home/.cache/node/corepack",
+   "npm_config_update_notifier": "false"
+  }
+ },
+ {
+  "name": "pnpm11-install",
+  "args": [
+   "$COREPACK/dist/corepack.js",
+   "pnpm",
+   "install",
+   "--frozen-lockfile"
+  ],
+  "env": {
+   "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0",
+   "COREPACK_HOME": "/workspace/home/.cache/node/corepack",
+   "npm_config_update_notifier": "false"
+  },
+  "compare": "code"
+ },
+ {
+  "name": "shim-pnpm",
+  "args": [
+   "$COREPACK/dist/pnpm.js",
+   "--version"
+  ],
+  "env": {
+   "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0",
+   "COREPACK_HOME": "/workspace/home/.cache/node/corepack",
+   "npm_config_update_notifier": "false"
+  }
+ },
+ {
+  "name": "yarn4-version",
+  "args": [
+   "$COREPACK/dist/corepack.js",
+   "yarn@4.19.0",
+   "--version"
+  ],
+  "env": {
+   "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0",
+   "COREPACK_HOME": "/workspace/home/.cache/node/corepack",
+   "npm_config_update_notifier": "false",
+   "COREPACK_ENABLE_STRICT": "0"
+  }
+ }
+]

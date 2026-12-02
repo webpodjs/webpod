@@ -10,10 +10,10 @@
 //   <- spawn / spawnSync / reap / kill (child processes, always here); detached-exit (a detached child's end, here too)
 //   <- listen { address, port, uid } (blocks on ctl for { port, req } | { error }), unlisten { req }
 //   <-> unix-* (unix sockets between host processes, src/unix-socket.js)
-//   <- thread { tid, name, env, execArgv, cwd, envPort, envBoxes, initial, initialTransfer, port, threadIds, bcPrefix,
-//      shareEnv? } / thread-end { tid }
+//   <- thread { tid, name, env, execArgv, nodeOptions?, cwd, envPort, envBoxes, initial, initialTransfer, port, threadIds,
+//      bcPrefix, shareEnv? } / thread-end { tid }
 //      (worker_threads, src/impl-worker.js); a thread is booted with boot's thread { tid, name } and started with
-//      start's thread { envPort, envBoxes, initial, threadIds, bcPrefix, shareEnv? }, its out and exit on start's port (the parent's)
+//      start's thread { envPort, envBoxes, initial, threadIds, bcPrefix, shareEnv?, nodeOptions? }, its out and exit on start's port (the parent's)
 // A signal without a handler is the controller's terminate(). Sockets go to the net Worker over net
 // (src/net-client.js), listening through the controller; fs.watch takes each mount's event stream (mounts[i].events).
 "use strict";
@@ -223,7 +223,8 @@ async function boot(m) {
     if (bytes && res.size) res.bytes = new Uint8Array(m.ctl, 12 + n, res.size).slice();
     return res;
   };
-  const listen = (address, port) => ctlCall({ type: "listen", address, port, uid: host.uid });
+  // A listen is visible too (its port is taken): no rerun in the guest for a write to the read-only tree after one.
+  const listen = (address, port) => { host.listened = true; return ctlCall({ type: "listen", address, port, uid: host.uid }); };
   // WebCrypto calls run by the page while this process waits (impl-crypto.js: what node does synchronously in C++,
   // createSign, generateKeyPairSync, ...): { results } (ArrayBuffers as { b64 }) or { error: { name, message } }.
   host.webcrypto = (calls) => {
@@ -437,15 +438,16 @@ async function boot(m) {
     if (host.stdinBlocked()) wantStdin(buf.length);
     return stdinPipe.read(buf, false);
   };
-  host.vfs = new MountVfs([...(m.mounts ?? []).map(p9mount), { prefix: "/", vfs: roTree(m.tree ?? null, { execPath: EXEC_PATH }) }], stdio);
-  // What changes a file system is a side effect (an open for writing or creating included).
+  host.vfs = new MountVfs([...(m.mounts ?? []).map(p9mount), { prefix: "/", vfs: roTree(m.tree ?? null, { execPath: EXEC_PATH, onWrite: (p) => host.listened || host.forceFallback?.("writing " + p + ", outside the host's shares,") }) }], stdio);
+  // What changes a file system is a side effect (an open for writing or creating included); what fails changed nothing
+  // (the read-only tree's onWrite comes before its EROFS).
   for (const k of ["write", "writeBehind", "mkdir", "mknod", "rmdir", "unlink", "symlink", "chmod", "chown", "utimes", "rename", "link", "copyFile", "fchmod", "fchown", "futimes", "ftruncate"]) {
     const f = host.vfs[k];
-    host.vfs[k] = function (...a) { if (!(k === "write" && a[0] <= 2)) host.effects = true; return f.apply(this, a); };
+    host.vfs[k] = function (...a) { const r = f.apply(this, a); if (!(k === "write" && a[0] <= 2)) host.effects = true; return r; };
   }
   const writing = (flags) => (flags & 3) !== 0 || (flags & 0o1100) !== 0;
   const open = host.vfs.open, begin = host.vfs.begin;
-  host.vfs.open = function (p, flags, mode) { if (writing(flags)) host.effects = true; return open.call(this, p, flags, mode); };
+  host.vfs.open = function (p, flags, mode) { const fd = open.call(this, p, flags, mode); if (writing(flags)) host.effects = true; return fd; };
   host.vfs.begin = function (op, ...a) { if ((op === "open" && writing(a[1])) || op === "mkdir" || op === "mkdirp" || op === "rename") host.effects = true; return begin.call(this, op, ...a); };
 
   // ---- ESM: every module of a graph becomes a blob: URL, dependencies first (design §6 serves them from a
@@ -477,7 +479,7 @@ async function boot(m) {
   host.startThread = (t) => {
     host.effects = true;
     drainAll();
-    hostPost({ type: "thread", tid: t.tid, name: t.name, env: t.env, execArgv: t.execArgv, cwd: host.cwd, envPort: t.envPort, envBoxes: t.envBoxes, initial: t.initial.messages,
+    hostPost({ type: "thread", tid: t.tid, name: t.name, env: t.env, execArgv: t.execArgv, ...(t.nodeOptions !== undefined ? { nodeOptions: t.nodeOptions } : {}), cwd: host.cwd, envPort: t.envPort, envBoxes: t.envBoxes, initial: t.initial.messages,
       initialTransfer: t.initial.transfer, port: t.port, threadIds: host.threadIds, bcPrefix: host.bcPrefix, ...(t.shareEnv ? { shareEnv: host.shareEnv } : {}) }, [t.envPort, t.port, ...t.initial.transfer]);
   };
   host.endThread = (tid) => hostPost({ type: "thread-end", tid });
@@ -758,7 +760,9 @@ async function boot(m) {
   host.forceFallback = (what) => {
     if (host.effects || host.thread || host.ipc) return;
     host.trace("forced-fallback", what);
-    if (host.env.WEBPOD_NODE_TRACE) sink({ type: "out", fd: 2, data: te.encode("webpod: node runs in the guest: " + what + " is not supported in host mode\n") });
+    // Not for the guest shim's processes: output would be a start (no rerun then, the shim's #fail); the guest's shim
+    // prints the reason itself when it runs the guest's node.
+    if (host.env.WEBPOD_NODE_TRACE && !stdinDemand) sink({ type: "out", fd: 2, data: te.encode("webpod: node runs in the guest: " + what + " is not supported in host mode\n") });
     host.fallback(what + " is not supported in host mode");
     for (const stop = new Int32Array(new SharedArrayBuffer(4)); ; ) waitGC(stop, 0, 0);
   };
@@ -818,6 +822,7 @@ async function boot(m) {
       host.thread.envPort = s.thread?.envPort ?? null;
       host.thread.envBoxes = s.thread?.envBoxes ?? null;
       host.thread.initial = s.thread?.initial ?? [];
+      host.thread.nodeOptions = s.thread?.nodeOptions;
       host.threadIds = s.thread?.threadIds ?? new SharedArrayBuffer(4);
       host.bcPrefix = s.thread?.bcPrefix ?? "webpod-bc:" + crypto.randomUUID() + ":";
       if (s.thread?.shareEnv) { host.shareEnv = s.thread.shareEnv; host.env = sharedEnv(host.shareEnv); }
