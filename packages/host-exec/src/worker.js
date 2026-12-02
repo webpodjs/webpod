@@ -707,7 +707,7 @@ async function boot(m) {
       }
       // A signal host processes do not take (SIGWINCH, SIGCONT, ...) has no name here: only the guest's get it.
       const name = Object.keys(SIGNALS).find((k) => SIGNALS[k] === signum) ?? null;
-      const r = ctlCall({ type: "kill-pid", pid, signal: name, signum, uid: host.uid ?? 0 });
+      const r = ctlCall({ type: "kill-pid", pid, signal: name, signum });
       return r.errno ? -r.errno : 0;
     }
     if (!signum || booted.ctx.deliverSignal?.(signum) || DEFAULT_IGNORED.has(signum)) return 0;

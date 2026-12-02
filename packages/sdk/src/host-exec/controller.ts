@@ -163,6 +163,7 @@ const EADDRINUSE = 98;
 const ENOTSUP = 95;
 const EPERM = 1;
 const ESRCH = 3;
+const EINVAL = 22;
 const EXIT_FALLBACK = 70;
 const BOOT_TIMEOUT_MS = 30000;
 
@@ -204,6 +205,8 @@ interface Entry {
   ppid: number;
   /** spawn's detached: it does not end with its parent. */
   detached?: boolean;
+  /** A detached child whose end its Worker reported (detached-exit) before its parent reaped it. */
+  exited?: boolean;
   /** A node child's parent: told of its end (child-exit) when another process's kill ends it. */
   owner?: HostWorker | null;
   kill(signal: Signal): void;
@@ -527,12 +530,13 @@ export class HostExecController implements HostExecSide {
 
   /**
    * @internal Kills the processes below `pid` (its own exit or kill ends the tree, as a process group). A detached child
-   * (and what is below it) goes on, adopted as by init (ppid 1): it ends by itself, by a kill or with the pod.
+   * (and what is below it) goes on, adopted as by init (ppid 1): it ends by itself, by a kill or with the pod. One that
+   * ended already (its parent had not reaped it yet) is reaped now, as init would.
    */
   _killChildren(pid: number, signal: Signal): void {
     for (const e of [...this.#table.values()]) {
       if (e.ppid !== pid) continue;
-      if (e.detached) {
+      if (e.detached && !e.exited) {
         e.ppid = 1;
         continue;
       }
@@ -727,7 +731,7 @@ export class HostExecController implements HostExecSide {
         return;
       }
       case "kill-pid":
-        return void this.#killPid(m).then((errno) => writeCtl(rec.ctl, { errno }));
+        return void this.#killPid(m, rec).then((errno) => writeCtl(rec.ctl, { errno }));
       case "guest-which":
         return void this.#guestWhich(m.candidates).then((found) => writeCtl(rec.ctl, { found }));
       case "wasm-module":
@@ -988,7 +992,10 @@ export class HostExecController implements HostExecSide {
         port.postMessage({ type: "out", fd: 2, data: te.encode(`webpod: host process failed: ${m.message}\n`) });
         port.postMessage({ type: "exit", code: EXIT_FALLBACK, signal: null });
         end();
-      } else if (m.type === "detached-exit" && entry.ppid === 1) end();
+      } else if (m.type === "detached-exit") {
+        entry.exited = true;
+        if (entry.ppid === 1) end();
+      }
     };
     this._register(entry);
     if (this.#gone.delete(spec.pid) || (parent?.dead && !spec.detached)) return end();
@@ -1071,10 +1078,12 @@ export class HostExecController implements HostExecSide {
   /**
    * process.kill of a pid that is not the caller's child, answered as kill(2) (0 or an errno): one of this table (a host
    * process, a guest child by its host pid: its group; -pid as pid), one being started (killed once it is, #gone), else
-   * the guest's below the host pids (kill(2) there with the caller's uid; agents with `kill`, else 0 as before), or
-   * none (ESRCH). -1 (every process the caller may signal) would reach the pod's agent and shims: EPERM.
+   * the guest's below the host pids (kill(2) there with the caller's uid: its Worker's identity, not one the Worker
+   * could name; agents with `kill`, else 0 as before), or none (ESRCH). -1 (every process the caller may signal) would
+   * reach the pod's agent and shims: EPERM. A signal number Linux has not (above 64) is EINVAL, as kill(2)'s.
    */
-  async #killPid(m: Extract<WorkerToPage, { type: "kill-pid" }>): Promise<number> {
+  async #killPid(m: Extract<WorkerToPage, { type: "kill-pid" }>, caller: HostWorker): Promise<number> {
+    if (!Number.isInteger(m.signum) || m.signum < 0 || m.signum > 64) return EINVAL;
     if (m.pid === -1) return EPERM;
     const pid = Math.abs(m.pid);
     const e = this.#table.get(pid);
@@ -1092,7 +1101,7 @@ export class HostExecController implements HostExecSide {
     const killPid = this.#backend.killPid;
     if (pid >= this.#pidBase) return ESRCH;
     if (!killPid) return 0;
-    return killPid(m.pid, m.signum, m.uid).catch(() => ESRCH);
+    return killPid(m.pid, m.signum, caller.identity?.uid ?? 0).catch(() => ESRCH);
   }
 
   /**

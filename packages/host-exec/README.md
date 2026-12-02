@@ -195,11 +195,12 @@ Worker -> controller (child processes, design §8):
 - `{ type: "guest-which", candidates }` (a program the route did not find on the host, before it goes to the guest):
   the process blocks until the controller writes `{ found }` into `ctl`, whether one of the paths (those its `PATH`
   makes of the name, in order) is a file with an x bit in the guest; none: the spawn fails with ENOENT, as node's.
-- `{ type: "kill-pid", pid, signal, signum, uid }` (process.kill of a pid that is not the process's child; `signal` a
+- `{ type: "kill-pid", pid, signal, signum }` (process.kill of a pid that is not the process's child; `signal` a
   name, null for 0 or a signal host processes do not take): the process blocks until the controller writes `{ errno }`
   into `ctl` (as for listen), kill(2)'s answer: a process of the controller's table gets the signal (a node child's
   parent then gets `{ type: "child-exit", pid, signal }` after `start`, its exit by that signal), a pid above the host
-  ones that none has is ESRCH, any other the guest's kill(2) with `uid` (docs/agent-protocol.md, Kill).
+  ones that none has is ESRCH, any other the guest's kill(2) with the uid the controller started the process with
+  (docs/agent-protocol.md, Kill).
 
 Worker -> controller (servers, design §7.2):
 
@@ -306,8 +307,8 @@ other's. IPC cannot send handles (`send(message, socket)`).
 Besides those of e4-integration.md §3.3: on JSC (Safari) an uncaught error is printed with its stack turned into
 V8's shape (`Name: message` and `at` frames); errors printed by `console.log(err)` keep JSC's own stack.
 
-When a host process ends, its child processes end with it, detached ones too (no init adopts an orphan here: nobody
-could reap it or take its output): a CLI that starts a detached background service and exits loses the service.
+When a host process ends, its child processes end with it, but for detached ones (`detached: true`): the controller
+adopts those, as init would (ppid 1), and reaps them when they end.
 
 require(esm): a module the realm has linked but not started evaluating (an `import` graph still on its way) is
 evaluated by node when something require()s it; here require() loads another instance of it. A module of a

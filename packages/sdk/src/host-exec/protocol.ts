@@ -178,9 +178,9 @@ export type WorkerToPage =
   | { type: "kill"; pid: number; signal?: string }
   /**
    * process.kill of a pid that is not the process's own child, blocking on ctl for a KillResult: signal (a name; null
-   * for 0, the check) and its number, the process's uid (the guest's kill(2) checks it).
+   * for 0, the check) and its number. The guest's kill(2) checks the uid the controller started the process with.
    */
-  | { type: "kill-pid"; pid: number; signal: string | null; signum: number; uid: number }
+  | { type: "kill-pid"; pid: number; signal: string | null; signum: number }
   /**
    * A program the host has not got (spawn-route: not found on the host): which of the paths its PATH gives (in order)
    * the guest has one it can run of, blocking on ctl for a WhichResult. None: the spawn is ENOENT, as node's.
