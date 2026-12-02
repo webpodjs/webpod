@@ -17,6 +17,8 @@ node $F/setup.mjs yarn-ws /tmp/pm-yarn-ws && node test/run.mjs --project /tmp/pm
   # yarn workspaces: foreach --topological run build, workspace <name> run / node, why
 node $F/setup.mjs corepack /tmp/pm-corepack && node test/run.mjs --project /tmp/pm-corepack $F/corepack/cmds.json --with-npm
   # corepack: pnpm 10 (packageManager), use pnpm 11 (download, hash check, install), its pnpm shim, yarn 4
+node $F/setup.mjs corepack-pnpm12 /tmp/pm-cp12 && node test/run.mjs --project /tmp/pm-cp12 $F/corepack-pnpm12/cmds.json --with-npm
+  # corepack's pnpm 12 as @pnpm/wasm (WEBPOD_HOST_PNPM_WASM=1): --version, install, its pnpm shim
 node $F/setup.mjs pnpm-ws /tmp/pm-pnpm-ws && node test/run.mjs --project /tmp/pm-pnpm-ws $F/pnpm-ws/cmds.json --with-npm
   # pnpm 10 workspaces (corepack): -r run, --filter, -r exec; scripts through pnpm's shell-emulator (.npmrc)
 node $F/setup.mjs npm-ws /tmp/pm-npm-ws && node test/run.mjs --project /tmp/pm-npm-ws $F/npm-ws/cmds.json --with-npm
@@ -37,7 +39,7 @@ Y="node.yarn/releases/yarn-4.19.0.cjs" P="corepack pnpm"
 cd berry && $Y install && $Y node esm.mjs && $Y build && $Y both && $Y dlx -q cowsay@1.6.0 hi
 cd yarn-ws && $Y install && $Y workspaces foreach -A --topological run build && $Y workspace @ws/app start
 cd corepack && corepack enable && pnpm --version && corepack use pnpm@11.29.0 && pnpm install --frozen-lockfile
-cd corepack && corepack pnpm@12.26.0 --pm-on-fail=ignore --version # pnpm 12: corepack downloads its native binary, run in the guest
+cd corepack-pnpm12 && corepack pnpm install # pnpm 12: its native binary in the guest; WEBPOD_HOST_PNPM_WASM=1: @pnpm/wasm on the host
 cd npm-ws && npm install && npm run build -ws && npm start -w @ws/app # npm's scripts: sh in the guest, their node on the host
 cd pnpm-ws && $P install && $P -r run build && $P -r --config.shell-emulator=false run build # the second: sh, as npm's
 cd turbo && npm install && npx turbo run build --dry=json && npx turbo run build && npx turbo run build # the second: cached

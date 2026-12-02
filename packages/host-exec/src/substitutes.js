@@ -102,8 +102,9 @@ export const REDIRECT = [
 // the placeholder bins, does nothing, as with --ignore-scripts (so a shell's `pnpm` stays the placeholder, which a
 // node runs on the host), once @pnpm/wasm of that version is there. min: the first version @pnpm/wasm has.
 export const SCRIPT = [
-  { test: /\/pnpm\/bin\/(pnpm|pnpx)\.mjs$/, name: "pnpm", min: [12, 9, 1], use: "@pnpm/wasm", bin: (m) => "dist/" + m[1] + ".mjs", optIn: "WEBPOD_HOST_PNPM_WASM" },
-  { test: /\/pnpm\/install\.js$/, name: "pnpm", min: [12, 9, 1], use: "@pnpm/wasm", bin: () => null, optIn: "WEBPOD_HOST_PNPM_WASM" },
+  // (corepack's copy is in pnpm/<version>/, whose bin/pnpm.mjs it runs as its own main module: boot.js laterMains)
+  { test: /\/pnpm(?:\/\d[^/]*)?\/bin\/(pnpm|pnpx)\.mjs$/, pkg: (p) => p.replace(/\/bin\/[^/]+$/, "/package.json"), name: "pnpm", min: [12, 9, 1], use: "@pnpm/wasm", bin: (m) => "dist/" + m[1] + ".mjs", optIn: "WEBPOD_HOST_PNPM_WASM" },
+  { test: /\/pnpm\/install\.js$/, pkg: (p) => p.replace(/\/install\.js$/, "/package.json"), name: "pnpm", min: [12, 9, 1], use: "@pnpm/wasm", bin: () => null, optIn: "WEBPOD_HOST_PNPM_WASM" },
 ];
 
 // worker_threads scripts that run as light threads (impl-worker.js): a module Web Worker of the process, the script's
@@ -165,9 +166,8 @@ export function scriptSubstitute(argv, cwd, fs, env = {}) {
     if (t.optIn && env[t.optIn] !== "1") continue;
     const m = t.test.exec(real) ?? t.test.exec(path);
     if (!m) continue;
-    const dir = m.input.slice(0, m.index) + m[0].slice(0, m[0].indexOf("/" + t.name + "/") + t.name.length + 1);
     let pj = null;
-    try { pj = JSON.parse(fs.text(dir + "/package.json") ?? "null"); } catch {}
+    try { pj = JSON.parse(fs.text(t.pkg(m.input)) ?? "null"); } catch {}
     const v = /^(\d+)\.(\d+)\.(\d+)/.exec(pj?.version ?? "")?.slice(1).map(Number);
     if (pj?.name !== t.name || !v || v[0] !== t.min[0] || v[1] < t.min[1] || (v[1] === t.min[1] && v[2] < t.min[2])) return null;
     return { pkg: t.use, version: pj.version, bin: t.bin(m), index };
