@@ -4,7 +4,7 @@
 // file) and by spawn-route.js: no imports, no node APIs.
 //   resolveTool({ launcher, command, args, env, cwd }, fs) -> plan
 //     fs: { text(path) -> string | null (null: no such file), exists(path) -> boolean }
-//   plan: { pkg: { name, version, dir }, abi, file, argv, env, needs, guest, pinnedBy, missing, error }
+//   plan: { pkg: { name, version, dir }, abi, file, argv, env, needs, guest, guestRun, pinnedBy, missing, error }
 
 /** The scope of webpod's own tool packages: wpm install git is @webpodjs/tool-git. */
 export const SCOPE = "@webpodjs/tool-";
@@ -91,7 +91,10 @@ export function checkManifest(m) {
   const needs = (x) => x === undefined || (typeof x === "object" && x && Object.entries(x).every(([k, v]) => NEEDS.includes(k) && typeof v === "boolean"));
   if (!env(m.env)) errs.push("env: strings only");
   if (!needs(m.needs)) errs.push("needs: booleans of " + NEEDS.join(", "));
-  if (m.guest !== undefined && !strings(m.guest)) errs.push("guest: a list of arguments");
+  const guestOk = (g) => g === undefined || strings(g) || (typeof g === "object" && g && !Array.isArray(g) && Object.entries(g).every(([k, v]) => ["args", "subcommands", "options"].includes(k) && strings(v)));
+  const guestMsg = "guest: a list of arguments, or { args, subcommands, options }";
+  if (!guestOk(m.guest)) errs.push(guestMsg);
+  if (m.guestRun !== undefined && !["wasm", "path"].includes(m.guestRun)) errs.push("guestRun: wasm or path");
   if (m.shadow !== undefined && typeof m.shadow !== "boolean") errs.push("shadow: a boolean");
   for (const [name, c] of cmds) {
     const at = "command " + name + ": ";
@@ -107,7 +110,8 @@ export function checkManifest(m) {
     if (c.cwd !== undefined && !["chdir", "argv", "none"].includes(c.cwd)) errs.push(at + "cwd: chdir, argv or none");
     if (!env(c.env)) errs.push(at + "env: strings only");
     if (!needs(c.needs)) errs.push(at + "needs: booleans of " + NEEDS.join(", "));
-    if (c.guest !== undefined && !strings(c.guest)) errs.push(at + "guest: a list of arguments");
+    if (!guestOk(c.guest)) errs.push(at + guestMsg);
+    if (c.guestRun !== undefined && !["wasm", "path"].includes(c.guestRun)) errs.push(at + "guestRun: wasm or path");
     if (c.shadow !== undefined && typeof c.shadow !== "boolean") errs.push(at + "shadow: a boolean");
   }
   return errs;
@@ -149,9 +153,32 @@ export function pinOf(lock, name) {
   return null;
 }
 
+// A manifest's guest field, as { args, subcommands, options }: an array is args.
+const guestOf = (g) => (Array.isArray(g) ? { args: g } : g && typeof g === "object" ? g : {});
+
+/**
+ * Why args run in the guest by the manifest's guest fields (null: they do not): an argument of args (one ending with
+ * "=" by its prefix), or a subcommand of subcommands, the first argument that is no option, past options' values
+ * (options: those that take the next argument, git's -C and -c).
+ */
+export function guestReason(fields, args) {
+  const g = fields.map(guestOf), list = (k) => g.flatMap((x) => (Array.isArray(x[k]) ? x[k] : []));
+  const flat = list("args"), subs = list("subcommands"), takes = list("options");
+  const hit = args.find((a) => flat.some((x) => a === x || (x.endsWith("=") && a.startsWith(x))));
+  if (hit !== undefined) return "the argument " + hit;
+  if (!subs.length) return null;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--") return subs.includes(args[i + 1]) ? "the subcommand " + args[i + 1] : null;
+    if (a.startsWith("-")) { if (takes.includes(a)) i++; continue; }
+    return subs.includes(a) ? "the subcommand " + a : null;
+  }
+  return null;
+}
+
 /** What running command (args, env, cwd) through the launcher at path launcher (its real path) is. */
 export function resolveTool({ launcher, command, args = [], env = {}, cwd = "/" }, fs) {
-  const plan = { pkg: null, abi: null, file: null, argv: null, env: null, needs: {}, guest: null, pinnedBy: null, missing: null, error: null };
+  const plan = { pkg: null, abi: null, file: null, argv: null, env: null, needs: {}, guest: null, guestRun: "wasm", pinnedBy: null, missing: null, error: null };
   const fail = (code, message) => ((plan.error = { code, message }), plan);
   const marker = readMarker(fs.text(launcher) ?? "");
   if (!marker) return fail(126, launcher + " is not a tool launcher");
@@ -187,12 +214,12 @@ export function resolveTool({ launcher, command, args = [], env = {}, cwd = "/" 
   // cwd "argv": the arguments that are paths of existing files, relative to cwd, made absolute (a build without
   // crt-cwd starts in "/"). The node abi has a cwd of its own.
   const user = abi !== "node" && c.cwd === "argv" ? args.map((a) => (a && !a.startsWith("-") && !a.startsWith("/") && fs.exists(join(cwd, a)) ? join(cwd, a) : a)) : args;
-  plan.argv = [abi === "node" ? file : (c.argv0 ?? command), ...(c.args ?? []).map(sub), ...user];
+  plan.argv = [abi === "node" ? file : sub(c.argv0 ?? command), ...(c.args ?? []).map(sub), ...user];
   plan.env = abi === "node" || c.cwd === "none" ? {} : { PWD: cwd };
   for (const [k, v] of Object.entries({ ...m.env, ...c.env })) plan.env[k] = sub(v);
   plan.needs = { ...m.needs, ...c.needs };
-  const guest = [...(m.guest ?? []), ...(c.guest ?? [])];
-  const hit = args.find((a) => guest.some((g) => a === g || (g.endsWith("=") && a.startsWith(g))));
-  if (hit !== undefined) plan.guest = "the argument " + hit + " runs in the guest (" + id.name + "'s manifest)";
+  plan.guestRun = c.guestRun ?? m.guestRun ?? "wasm";
+  const why = guestReason([m.guest, c.guest], args);
+  if (why) plan.guest = why + " runs in the guest (" + id.name + "'s manifest)";
   return plan;
 }

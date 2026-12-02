@@ -62,6 +62,8 @@ module.exports = function run(launcher, command) {
       if (r.signal) process.kill(process.pid, r.signal);
       process.exit(r.status ?? 1);
     }
+    // guestRun "path": the wasm is no help in the guest (git's subprocesses): the guest's own program or nothing.
+    if (plan.guestRun === "path") die(127, command + ": this runs in the guest, which has no " + command + " of its own on PATH" + (plan.guest ? " (" + plan.guest + ")" : "") + "; install the guest's (apk add " + command + ")");
   } else {
     const unmet = Object.keys(plan.needs).filter((k) => plan.needs[k] && !host.caps?.[k]);
     const why = plan.guest ?? (plan.abi === "wasix-lite" && !host.caps?.wasixLite ? "the wasix-lite abi" : unmet.length ? command + "'s needs (" + unmet.join(", ") + ")" : null);
