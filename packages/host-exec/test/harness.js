@@ -112,8 +112,9 @@ let chain = Promise.resolve(), nextClient = 0;
     w.spec = spec;
     // Terminated, it is let go (with its handlers, what they hold: its ctl, its sessions' memory): the page keeps no
     // ended process; and its children end with it unless detached, as the SDK's controller ends a process's tree
-    // (its _killChildren): one left running kept what it had (esbuild's service, its wasm heap). From the
-    // start: a process killed while it boots (its sessions not open yet) ends too.
+    // (its _killChildren): one left running kept what it had (esbuild's service, its wasm heap); its threads too,
+    // a child's as well (its exit goes to its parent's port, not here: an unref'd thread kept its wasm Memory).
+    // From the start: a process killed while it boots (its sessions not open yet) ends too.
     let detach = () => {}, closeNet = () => {}, dead = false;
     const threads = new Map();
     w.threads = threads;
@@ -179,8 +180,6 @@ let chain = Promise.resolve(), nextClient = 0;
     detach = () => { if (!detached) { detached = true; fsw.postMessage({ type: "detach", client }); if (tmp) tmpServer.postMessage({ type: "detach", client: tmp.client }); } };
     if (dead) { detach(); return w; }
     w.addEventListener("message", ({ data: m }) => { if (m.type === "exit" || m.type === "fallback") detach(); });
-    // Its threads end with it too, a child's as well (its exit goes to its parent's port, not here), as the SDK's controller
-    // retires a process's threads with it: an unref'd one left running kept what it had (a wasm Memory).
     const mount = { prefix: "/workspace", ...s };
     const mounts = [mount, ...(tmp ? [{ prefix: "/tmp", session: tmp.session, events: tmp.events }] : [])];
     const thread = spec.thread ? { thread: { tid: spec.thread.tid, name: spec.thread.name } } : {};
