@@ -189,6 +189,37 @@ test("host deletes start their replay when the guest makes the path again; other
   assert.equal(r.size, 0);
 });
 
+test("clearChildren waits for the replays of a directory's entries, of any kind, and not deeper", async () => {
+  const { r } = clock();
+  r.record([host("delete", "/w/d/f"), host("create", "/w/d/g"), host("create", "/w/d/s/deep")], true);
+  // The guest makes /w/d/f again (its delete's replay begins; the agent replays in order).
+  r.record([guest("create", "/w/d/f")], true);
+  assert.equal(r.clearChildren(["/w/x"]), undefined);
+  assert.equal(r.clearChildren(["/w"]), undefined, "an entry's entry is not the directory's");
+  let d = false;
+  void r.clearChildren(["/w/d"]).then(() => (d = true));
+  await tick();
+  assert.equal(d, false);
+  r.record([guest("delete", "/w/d/f")], true);
+  await tick();
+  assert.equal(d, true);
+  // /w/d/g's create: linked back while its temporary name is there too, an entry more for a moment.
+  r.record([guest("delete", "/w/d/g"), guest("create", "/w/d/g.~wp"), guest("create", "/w/d/g")], true);
+  let g = false;
+  void r.clearChildren(["/w/d"]).then(() => (g = true));
+  await tick();
+  assert.equal(g, false);
+  r.record([guest("delete", "/w/d/g.~wp")], true);
+  await tick();
+  assert.equal(g, true);
+  // A replay deeper down (/w/d/s/deep) is not one of /w/d's entries.
+  r.record([guest("delete", "/w/d/s/deep"), guest("create", "/w/d/s/deep.~wp")], true);
+  assert.equal(r.clearChildren(["/w/d"]), undefined);
+  assert.ok(r.clearChildren(["/w/d/s"]));
+  r.record([guest("create", "/w/d/s/deep"), guest("delete", "/w/d/s/deep.~wp")], true);
+  assert.equal(r.size, 0);
+});
+
 test("expected host replays are forgotten when the agent answers past them, or after a while", () => {
   const { r, advance } = clock();
   r.record([host("create", "/w/a")], true);

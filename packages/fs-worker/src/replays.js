@@ -48,7 +48,7 @@ export class Replays {
   #pending = new Map();
   /** path -> the same, for host changes whose replay has not started (see above) */
   #expected = new Map();
-  /** { paths, read, resolve } (clear) or { upTo, resolve } (settle) */
+  /** { paths, read, resolve } (clear), { paths, children, resolve } (clearChildren) or { upTo, resolve } (settle) */
   #waiters = [];
   #seq = 0;
   #progress = -Infinity;
@@ -148,6 +148,16 @@ export class Replays {
   }
 
   /**
+   * Resolves once no replay of an entry of the directories `dirs` is pending; undefined if none is.
+   * What can make a directory's removal ENOTEMPTY for a moment: a deleted path made again, a file
+   * linked back while its temporary name is there too, a directory made again.
+   */
+  clearChildren(dirs) {
+    if (!this.#blocksChildren(dirs)) return undefined;
+    return new Promise((resolve) => this.#waiters.push({ paths: dirs, children: true, resolve }));
+  }
+
+  /**
    * "create" or "delete" while the replay of that page change to `path` is pending (its entry may
    * be under `<path>.~wp`, or back for a moment), else undefined.
    */
@@ -171,6 +181,11 @@ export class Replays {
     return false;
   }
 
+  #blocksChildren(dirs) {
+    for (const p of this.#pending.keys()) if (dirs.includes(p.slice(0, p.lastIndexOf("/")))) return true;
+    return false;
+  }
+
   #update(now) {
     for (const [path, p] of this.#expected) if (now - p.at > EXPECT_TIMEOUT_MS) this.#expected.delete(path);
     let first = Infinity;
@@ -182,7 +197,7 @@ export class Replays {
     const waiting = this.#waiters;
     this.#waiters = [];
     for (const w of waiting) {
-      if (w.paths ? !this.#blocks(w.paths, w.read) : first > w.upTo) w.resolve();
+      if (w.children ? !this.#blocksChildren(w.paths) : w.paths ? !this.#blocks(w.paths, w.read) : first > w.upTo) w.resolve();
       else this.#waiters.push(w);
     }
   }
