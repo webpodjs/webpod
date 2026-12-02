@@ -8,7 +8,7 @@
 // (wasm-run), which runs it on node:wasi (webpod's WASI in host mode) as the package's manifest says. This is only the
 // tests' runner: webpod's own (wpm's launchers) comes with the manifest.
 import { spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 const here = dirname(new URL(import.meta.url).pathname);
@@ -49,6 +49,7 @@ if (mode === "wasm-run") {
       if (p.endsWith("/")) mkdirSync(f, { recursive: true }); // a directory
       else if (typeof v === "string") writeFileSync(f, v);
       else if (v.symlink !== undefined) symlinkSync(v.symlink, f);
+      else if (v.mode !== undefined) { writeFileSync(f, v.content ?? ""); chmodSync(f, v.mode); } // { content, mode }
     }
   };
   mkdirSync(dir, { recursive: true });
