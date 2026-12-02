@@ -150,10 +150,9 @@ every commit.
   the project's `.webpod/host-exec.json` to run such tests in the guest. Host processes and the
   guest's processes cannot connect to each other's unix sockets.
 - **Host processes: sass-embedded runs its compiler in the guest**: its compiler is a native
-  program (Dart Sass on the Dart VM), which a host process starts in the guest. Its asynchronous
-  API (`compileAsync`, `compileStringAsync`, which vite and sass-loader use) works, more slowly
-  (Playwright's Chromium: a vite build with one SCSS file takes 7.7 s, 3.7 s with `sass`); its
-  synchronous API (`compile`, `compileString`) hangs. Install `sass` for the synchronous API.
+  program (Dart Sass on the Dart VM), which a host process starts in the guest, so sass-embedded
+  works more slowly than `sass` (Playwright's Chromium: a vite build with one SCSS file takes
+  7.7 s, 3.7 s with `sass`; each start of the compiler, as a `compileString` does, about 4.5 s).
   0.3.0 loads `sass` in place of `sass-embedded` on the host.
 - **Host processes in Safari and Firefox: V8's stack trace API is emulated**:
   `Error.prepareStackTrace` gets CallSites and `Error.captureStackTrace` works there too (depd,
