@@ -49,7 +49,11 @@ every commit.
   `@next/swc-wasm-nodejs` is installed, and `next dev --experimental-https` gets a self-signed
   certificate for localhost instead of mkcert's. The bench's app in Playwright's Chromium: `next build`
   35 s (76 min in the guest), `next start` answering 20 requests at once in 3.1 s, `next dev` 17 s to
-  its pages, each request with its own headers and cookies.
+  its pages, each request with its own headers and cookies. A project that webpack would build
+  without what it asks for, its CSS unstyled and no error, runs `next dev` and `next build` in the
+  guest instead, with Turbopack, and `webpod:` says why: Turbopack loaders in `next.config`
+  (create-next-app 16's tailwind; with a PostCSS config tailwind stays on the host), and
+  `cacheComponents`, whose prerendering does not run on the host yet ("Known gaps").
 
 - **Host processes: V8 coverage**: `@vitest/coverage-v8`, jest's
   v8 provider and c8 run on the host. The code compiled while precise coverage is on (`node:inspector`'s
