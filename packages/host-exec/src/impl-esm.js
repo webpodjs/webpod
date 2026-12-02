@@ -125,13 +125,22 @@ Object.assign(impls, {
       if (r.format != null) resolvedFormats.set(r.url, r.format);
       return r.url;
     };
+    // An import's attributes, checked as node's default load checks them: a JSON module needs with { type: "json" },
+    // other attributes are refused (a builtin's too). With load hooks that load ends their chain (hookedLoad) and
+    // checks the attributes the hooks pass on (tsx's add type: "json", and its JSON module is an ES one), or is not
+    // reached (a hook short-circuits): nothing to check here then, as in node.
+    const checkAttributes = (url, format, attributes) => {
+      if (!hooked()) req("internal/modules/esm/assert").validateAttributes(url, format, attributes ?? { __proto__: null });
+    };
     // Node's resolution result -> the URL the module engine loads.
     const canonical = (url, attributes) => {
-      if (url.startsWith("node:")) return "webpod-builtin:" + url.slice(5);
+      if (url.startsWith("node:")) {
+        checkAttributes(url, "builtin", attributes);
+        return "webpod-builtin:" + url.slice(5);
+      }
       if (!url.startsWith("file:")) throw ctx.unsupported?.("import of " + url) ?? new Error("unsupported import of " + url);
       const f = formatFor(url, attributes);
-      // As node's loader: a JSON module needs with { type: "json" }, other attributes are refused.
-      req("internal/modules/esm/assert").validateAttributes(url, f, attributes ?? { __proto__: null });
+      checkAttributes(url, f, attributes);
       if (f === "module") return sync.get(url)?.kind === "esm" ? "webpod-required:" + url : "webpod-esm:" + url;
       if (f === "commonjs" || f === "json") return "webpod-cjs:" + url;
       throw ctx.unsupported?.("import of a " + f + " module (" + url + ")") ?? new Error("unsupported " + f + " module " + url);
@@ -178,6 +187,8 @@ Object.assign(impls, {
     /** url -> the namespace of a native module once evaluated; nativeStarted: those whose evaluation began. */
     const native = new Map(), nativeStarted = new Set();
     const nameOf = (n) => (n.type === "Identifier" ? n.name : n.value);
+    // An import or export declaration's with { ... } as an object (undefined without).
+    const attributesOf = (n) => (n.attributes?.length ? Object.fromEntries(n.attributes.map((a) => [nameOf(a.key), a.value.value])) : undefined);
     const AMBIGUOUS = {};
 
     const hasTopLevelAwait = (ast) => {
@@ -327,23 +338,30 @@ Object.assign(impls, {
     };
     // An ES module as a function: (scope, meta, setExports, named) -> generator (instantiate, then evaluate).
     const syncModule = (url, src, ast, tla) => {
-      const edits = [], requests = [], imports = [], locals = new Map(), indirect = new Map(), stars = [];
-      const request = (spec) => { const i = requests.indexOf(spec); return i < 0 ? requests.push(spec) - 1 : i; };
+      const edits = [], requests = [], attributes = [], imports = [], locals = new Map(), indirect = new Map(), stars = [];
+      // A module request: a specifier and its attributes (the same specifier with others is another request).
+      const request = (n) => {
+        const spec = n.source.value, a = attributesOf(n), key = JSON.stringify(a ?? {});
+        const i = requests.findIndex((s, j) => s === spec && JSON.stringify(attributes[j] ?? {}) === key);
+        if (i >= 0) return i;
+        attributes.push(a);
+        return requests.push(spec) - 1;
+      };
       // Removed text keeps its line breaks, so line numbers stay as they are.
       const blank = (s, e) => edits.push([s, e, src.slice(s, e).replace(/[^\n]/g, "")]);
       let namedLater = "";
       for (const n of ast.body) {
         if (n.type === "ImportDeclaration") {
-          const d = request(n.source.value);
+          const d = request(n);
           for (const s of n.specifiers) imports.push([s.local.name, d, s.type === "ImportNamespaceSpecifier" ? "*" : s.type === "ImportDefaultSpecifier" ? "default" : nameOf(s.imported)]);
           blank(n.start, n.end);
         } else if (n.type === "ExportAllDeclaration") {
-          const d = request(n.source.value);
+          const d = request(n);
           if (n.exported) indirect.set(nameOf(n.exported), [d, "*"]); else stars.push(d);
           blank(n.start, n.end);
         } else if (n.type === "ExportNamedDeclaration") {
           if (n.source) {
-            const d = request(n.source.value);
+            const d = request(n);
             for (const s of n.specifiers) indirect.set(nameOf(s.exported), [d, nameOf(s.local)]);
             blank(n.start, n.end);
           } else if (n.declaration) {
@@ -410,27 +428,33 @@ Object.assign(impls, {
       if (body.startsWith("#!")) body = "//" + body.slice(2);
       const getters = [...locals].map(([e, l]) => JSON.stringify(e) + ": () => " + l).join(", ");
       const head = "(function (__wp_scope, __wp_meta, __wp_exports, __wp_named, __wp_touch) { with (__wp_scope) return function* () { \"use strict\"; __wp_exports({ " + getters + " }); " + namedLater + "yield; ";
-      return { requests, imports, locals, indirect, stars, code: head + body + "\n}; })", column: head.length, forAwait, edits };
+      return { requests, attributes, imports, locals, indirect, stars, code: head + body + "\n}; })", column: head.length, forAwait, edits };
     };
     const named = (v) => {
       const d = (typeof v === "function") && Object.getOwnPropertyDescriptor(v, "name");
       if (d && d.value === "__wp_default" || d && d.value === "") Object.defineProperty(v, "name", { value: "default", configurable: true });
     };
 
-    // Links url (and its dependencies) into sync; the records it made go to created.
-    const link = (url, created, given) => {
+    // Links url (and its dependencies) into sync; the records it made go to created. attributes: those of the import
+    // that reached it, checked as canonical checks them (a module linked already too: each import's are).
+    const link = (url, created, given, attributes) => {
       let m = sync.get(url);
-      if (m) return m;
+      if (m) {
+        checkAttributes(url, m.format, attributes);
+        return m;
+      }
       if (url.startsWith("node:")) {
+        checkAttributes(url, "builtin", attributes);
         const exports = Module()._load(url, null, false);
-        m = record(url, "builtin", { status: MW().kEvaluated, names: ["default", ...Object.keys(exports)], read: (n) => (n === "default" ? () => exports : () => exports[n]) });
+        m = record(url, "builtin", { format: "builtin", status: MW().kEvaluated, names: ["default", ...Object.keys(exports)], read: (n) => (n === "default" ? () => exports : () => exports[n]) });
       } else {
-        const f = given === undefined ? formatFor(url) : "module";
+        const f = given === undefined ? formatFor(url, attributes) : "module";
+        checkAttributes(url, f, attributes);
         if (f === "commonjs" || f === "json") {
           const path = fileURLToPath(url), values = {};
           const names = f === "json" ? ["default"] : ["default", ...cjsNames(path).filter((n) => n !== "default")];
           m = record(url, "cjs", {
-            names, read: (n) => () => values[n],
+            format: f, names, read: (n) => () => values[n],
             run() {
               const exports = Module()._load(path, null, false);
               for (const n of names) values[n] = n === "default" ? exports : exports?.[n];
@@ -445,7 +469,7 @@ Object.assign(impls, {
           const code = cov ? cov.code : src;
           const ast = parseModule(code);
           const tla = hasTopLevelAwait(ast);
-          m = record(url, "esm", { ...syncModule(url, code, ast, tla), tla, getters: null, read: (n) => () => m.getters[n]() });
+          m = record(url, "esm", { format: f, ...syncModule(url, code, ast, tla), tla, getters: null, read: (n) => () => m.getters[n]() });
           if (cov) m.covered = { src, edits: cov.edits, code };
         } else {
           throw ctx.unsupported?.("require() of a " + f + " module (" + url + ")") ?? new Error("unsupported " + f + " module " + url);
@@ -453,7 +477,7 @@ Object.assign(impls, {
       }
       sync.set(url, m);
       created.push(m);
-      if (m.kind === "esm") m.deps = m.requests.map((spec) => link(resolve(spec, url), created));
+      if (m.kind === "esm") m.deps = m.requests.map((spec, i) => link(resolve(spec, url, m.attributes[i]), created, undefined, m.attributes[i]));
       return m;
     };
     // The import bindings of a linked module, compiled and instantiated.
@@ -647,7 +671,7 @@ Object.assign(impls, {
       asts.delete(url);
       for (const n of ast.body) {
         if ((n.type === "ImportDeclaration" || n.type === "ExportAllDeclaration" || n.type === "ExportNamedDeclaration") && n.source) {
-          const attributes = n.attributes?.length ? Object.fromEntries(n.attributes.map((a) => [nameOf(a.key), a.value.value])) : undefined;
+          const attributes = attributesOf(n);
           edits.push([n.source.start, n.source.end, JSON.stringify(moduleUrl(canonical(resolve(n.source.value, url, attributes), attributes)))]);
           // The attributes are Node's (the format they asked for is checked by its resolve and load): what the realm
           // loads is our JavaScript (a JSON module's facade), which with { type: "json" } it would refuse. Removed text
@@ -738,7 +762,8 @@ Object.assign(impls, {
     g.__wp_import = async (specifier, parent, options) => {
       ctx.loop.ref();
       try {
-        const attributes = options?.with ?? options?.assert;
+        // Only with: V8 ignores assert (removed with import assertions, node 22).
+        const attributes = options?.with;
         const url = canonical(resolve(String(specifier), toParentURL(parent), attributes), attributes);
         // The namespace require() returns too: that of a module it loaded, or the body's of a native one.
         if (url.startsWith("webpod-required:")) return g.__wp_required(url.slice(16));
@@ -770,7 +795,8 @@ Object.assign(impls, {
       let ast;
       try { ast = acorn().parse(src, { ecmaVersion: "latest", sourceType: "script", allowHashBang: true, allowReturnOutsideFunction: true, allowAwaitOutsideFunction: true }); } catch { return src; }
       const edits = [], made = (n) => functionCallee(n, parent, edits);
-      walk().simple(ast, { ImportExpression: (n) => { edits.push([n.start, n.source.start, "__wp_import("]); if (parent) edits.push([n.source.end, n.source.end, ", " + parent]); }, NewExpression: made, CallExpression: made });
+      // Without a parent, undefined in its place: import(x, options) keeps its options.
+      walk().simple(ast, { ImportExpression: (n) => { edits.push([n.start, n.source.start, "__wp_import("], [n.source.end, n.source.end, ", " + (parent ?? "undefined")]); }, NewExpression: made, CallExpression: made });
       // out: the edits in the order applyFromEnd makes them (by position; at one place, the last one first).
       out?.push(...edits.map((e, i) => [e, i]).sort((a, b) => a[0][0] - b[0][0] || a[0][1] - b[0][1] || b[1] - a[1]).map(([e]) => e));
       src = applyFromEnd(src, edits);
