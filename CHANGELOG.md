@@ -188,12 +188,12 @@ every commit.
   immediate clears it in time. After an uncaught exception in a timer that an `uncaughtException`
   handler took, the other timers no longer stop: the round goes on at once, as in node.
 
-- **A boot snapshot imported a second time in a Safari private window**: where the
-  snapshot store is in IndexedDB (Safari private windows, WebKit temporary profiles: no OPFS sync
-  handles), the second import of a boot snapshot in a FS Worker, as a pod's second boot of the same
-  image, failed with "The database connection is closing": since v0.2.0 the import reads the
-  RAM back on another handle of the store, and that handle closed the connection they share when it
-  went. The connection is closed when its last handle goes now.
+- **The snapshot store after a boot in a Safari private window**: where the snapshot
+  store is in IndexedDB (Safari private windows, WebKit temporary profiles: no OPFS sync handles),
+  everything a FS Worker did with it after a boot snapshot's import failed with "The database
+  connection is closing": a second import (another boot of the image), storing the downloaded RAM
+  after the resume (a warning; the next boot downloaded it again), memory snapshots. Since v0.2.0 the import reads the RAM back on another handle of the store, and that handle closed the
+  connection they share when it went. The connection is closed when its last handle goes now.
 
 ## v0.2.1 (2026-12-02)
 
