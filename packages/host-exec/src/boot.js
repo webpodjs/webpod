@@ -47,6 +47,7 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
   const ctx = { exitInfo, functions, sources, compile, params, privateSymbols, perIsolateSymbols, primordials, perContextExports, process, trace, acfFrame };
   realm = ctx;
   ctx.loop = new Loop(ctx);
+  syncWasmOnWebKit();
   streamWasm(ctx);
   holdWasmCompiles(ctx.loop);
   const bindings = makeBindings(ctx);
@@ -105,6 +106,32 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
     });
   };
   return { ctx, start };
+}
+
+// On WebKit WebAssembly.compile and instantiate are the synchronous constructors, in a microtask (the bytes copied as
+// they are called, as the asynchronous ones copy them). There an asynchronous instantiation could wait for ever: one
+// whose memory goes past JavaScriptCore's fast memories waits for a garbage collection, which threads blocked in a wasm
+// wait (a napi-rs substitute's idle threads, rolldown's: pipe.js's waitGC cannot slice those) can keep from ending.
+// react-router build stopped at es-module-lexer's instantiation, which never settled; the constructors went on.
+function syncWasmOnWebKit() {
+  const ua = globalThis.navigator?.userAgent ?? "";
+  if (!/AppleWebKit\//.test(ua) || /(Chrome|Chromium|Edg)\//.test(ua)) return;
+  const W = globalThis.WebAssembly, { Module, Instance } = W;
+  const copied = (b) => (ArrayBuffer.isView(b) ? new Uint8Array(b.buffer, b.byteOffset, b.byteLength).slice()
+    : b instanceof ArrayBuffer || (typeof SharedArrayBuffer === "function" && b instanceof SharedArrayBuffer) ? new Uint8Array(b).slice() : b);
+  const define = (k, f) => {
+    Object.defineProperty(f, "length", { value: W[k].length });
+    Object.defineProperty(W, k, { value: f, writable: true, enumerable: true, configurable: true });
+  };
+  define("compile", { compile(bytes) { const b = copied(bytes); return Promise.resolve().then(() => new Module(b)); } }.compile);
+  define("instantiate", { instantiate(source, imports) {
+    const b = source instanceof Module ? source : copied(source);
+    return Promise.resolve().then(() => {
+      if (b instanceof Module) return new Instance(b, imports);
+      const module = new Module(b);
+      return { module, instance: new Instance(module, imports) };
+    });
+  } }.instantiate);
 }
 
 // WebAssembly.compileStreaming and instantiateStreaming take node's Response (undici's), as in node, whose V8 hands the
