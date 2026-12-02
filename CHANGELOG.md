@@ -20,6 +20,13 @@ every commit.
   then failed with `ERR_FS_CP_EINVAL` (create-react-router, which unpacks its template in `/tmp`,
   exited 1), and tools that tell files apart by device and inode (tar, chokidar, webpack) could
   take one for another.
+- **A thread's MessagePorts close as it ends**: the ports a host process
+  gives a `worker_threads` thread (in `workerData`'s `transferList` or a message to it) now close
+  as the thread ends, as in node: their peers get `close` and no longer keep the process alive
+  once its work is done (`@angular/build` 21 compiles TypeScript in a piscina thread given such
+  ports). And an asynchronous WebAssembly compilation holds the process until it settles, as in
+  node: a process that only awaited one exited before it was done (`@angular/build` 22 awaits
+  xxhash-wasm's before it builds).
 
 ## v0.2.0 (2026-12-02)
 
