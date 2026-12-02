@@ -170,15 +170,16 @@ export function execSubstitute(path, real, fs, args = [], env = {}) {
   return null;
 }
 
-// Fetches <pkg>@<version> into <cache>/<pkg>@<version>: node -e FETCH <pkg> <version> <cache> <registry>. Runs as a
-// host node child (its sockets go through the net Worker, the guest's egress rules); exits 0 when the directory is
-// there, 2 when the registry has no such package or version (then <cache>/<pkg>@<version>.none is written), else 1
-// with the reason on stderr. The package's dependencies (and required peers) not bundled in its tarball are installed
-// into its node_modules as npm would lay them out (napi-rs wasm builds need @napi-rs/wasm-runtime and emnapi), from
-// the same registry, each tarball's sha512 integrity checked. Unpacked into a temporary directory first, renamed at
-// the end: a process that finds the directory finds all of it.
+// Fetches <pkg>@<version> into <cache>/<pkg>@<version>: node -e FETCH <pkg> <version> <cache> <registry> [<skip>].
+// Runs as a host node child (its sockets go through the net Worker, the guest's egress rules); exits 0 when the
+// directory is there, 2 when the registry has no such package or version (then <cache>/<pkg>@<version>.none is
+// written), else 1 with the reason on stderr. The package's dependencies (and required peers) not bundled in its
+// tarball are installed into its node_modules as npm would lay them out (napi-rs wasm builds need @napi-rs/wasm-runtime
+// and emnapi), from the same registry, each tarball's sha512 integrity checked; skip: dependencies left out
+// (comma-separated names: what the caller provides itself). Unpacked into a temporary directory first, renamed at the
+// end: a process that finds the directory finds all of it.
 function fetchPackage() {
-  const [pkg, version, cache, registry] = process.argv.slice(1);
+  const [pkg, version, cache, registry, skip = ""] = process.argv.slice(1);
   const https = require("https"), http = require("http"), crypto = require("crypto"), zlib = require("zlib"), fs = require("fs"), path = require("path");
   class NotFound extends Error {}
   const get = (url, accept, n = 0) => new Promise((resolve, reject) => {
@@ -295,7 +296,7 @@ function fetchPackage() {
       const optionalPeer = (n) => pj.peerDependenciesMeta?.[n]?.optional;
       const deps = { ...Object.fromEntries(Object.entries(pj.peerDependencies ?? {}).filter(([n]) => !optionalPeer(n))), ...pj.dependencies };
       for (const [name, range] of Object.entries(deps)) {
-        if (pj.optionalDependencies?.[name]) continue;
+        if (pj.optionalDependencies?.[name] || skip.split(",").includes(name)) continue;
         const there = lookup(at, name, root);
         // A peer is whatever the tree has (npm warns and goes on); a dependency must satisfy its range.
         if (there && (!pj.dependencies?.[name] || satisfies(there.version, range))) continue;

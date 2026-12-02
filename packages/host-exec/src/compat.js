@@ -16,7 +16,8 @@
 //     binary is installed, else downloads it (binaries.prisma.sh, no CORS headers: it fails), though generate, validate
 //     and format never run it. Without one installed (schema-engine-* in @prisma/engines or prisma) and without
 //     PRISMA_SCHEMA_ENGINE_BINARY or PRISMA_MIGRATION_ENGINE_BINARY, the first names prisma-engine.js's script for the
-//     engines' version (@prisma/engines-version), written into the cache.
+//     engines' version (@prisma/engines-version) and the CLI's, written into the cache: the engine's wasm build, for
+//     SQLite.
 import { CACHE } from "./substitutes.js";
 import { prismaEngineScript } from "./prisma-engine.js";
 
@@ -72,10 +73,11 @@ export const PACKAGE_COMPAT = [
       const prisma = script.slice(0, -"/build/index.js".length), engines = lookup(vfs, prisma, "@prisma/engines"), fs = builtin("fs");
       const installed = (d) => { try { return fs.readdirSync(d).some((n) => n.startsWith("schema-engine-")); } catch { return false; } };
       if (!engines || installed(engines) || installed(prisma)) return args;
-      let version, hash;
+      let version, hash, cli;
       try { ({ version, prisma: { enginesVersion: hash } } = JSON.parse(vfs.text(lookup(vfs, engines, "@prisma/engines-version") + "/package.json"))); } catch {}
-      if (!version || !hash) return args;
-      const file = CACHE + "/prisma-schema-engine@" + version + ".cjs", text = prismaEngineScript({ version, hash });
+      try { cli = JSON.parse(vfs.text(prisma + "/package.json")).version; } catch {}
+      if (!version || !hash || !cli) return args;
+      const file = CACHE + "/prisma-schema-engine@" + version + "-" + cli + ".cjs", text = prismaEngineScript({ version, hash }, cli);
       try {
         if (!vfs.isFile(file) || vfs.text(file) !== text) {
           fs.mkdirSync(CACHE, { recursive: true });
