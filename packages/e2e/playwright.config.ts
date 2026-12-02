@@ -23,7 +23,7 @@ export default defineConfig({
     { name: 'firefox', use: { ...devices['Desktop Firefox'], launchOptions: { firefoxUserPrefs: { 'network.dns.localDomains': 'echo.webpod.test' } } } },
     {
       name: 'webkit',
-      use: { ...devices['Desktop Safari'], proxy: { server: `http://127.0.0.1:${ports.proxy}`, bypass: 'localhost,127.0.0.1' } },
+      use: { ...devices['Desktop Safari'], proxy: { server: `http://127.0.0.1:${ports.proxy}`, bypass: 'localhost,127.0.0.1,.localhost' } },
     },
   ],
   webServer: {

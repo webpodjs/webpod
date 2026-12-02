@@ -15,7 +15,11 @@ Workers static assets serve, per SDK version (`build.sh`):
 | `/v<version>/webpod-preview.json` | `{ "hosts": ["*"] }`: any app may use it |
 
 with `Cross-Origin-Embedder-Policy: require-corp` and `Cross-Origin-Resource-Policy: cross-origin`
-(apps are cross-origin isolated and embed it), from `_headers`. Static assets are answered before
+(apps are cross-origin isolated and embed it), from `_headers`; each version's
+`preview-serviceworker.js` also gets `Service-Worker-Allowed: /`. From 0.3.0 the relay registers that
+worker for the whole origin, and the preview is the origin's root (`https://<id>.webpodsandbox.top/`);
+older versions' relays register it in their directory, with previews under
+`/v<version>/__webpod/<podId>/<port>/`. Static assets are answered before
 the Worker runs, so they cost no Worker request and need no R2. The Worker (`src/worker.js`)
 answers only the rest: 405 for methods other than GET and HEAD, and 404 pages. Preview content
 never reaches the domain: the preview service worker answers in the browser, from the app's pod

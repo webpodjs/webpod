@@ -4,7 +4,13 @@
 // net/protocol.ts). Query parameters: coep=require-corp|credentialless|none (header added to
 // preview responses so they can load inside cross-origin isolated pages; default require-corp),
 // corp=same-origin|cross-origin (Cross-Origin-Resource-Policy of responses without one; default
-// same-origin, cross-origin on a preview origin of its own, see preview-relay.ts).
+// same-origin, cross-origin on a preview origin of its own, see preview-relay.ts), root=<podId>:<port>
+// (an origin per preview, preview-relay.ts: its root is that guest port; the worker's scope is "/").
+//
+// - With a root, every request of the origin but <scope>__webpod/ and the relay's own files goes to
+//   that port, path and query as they are: the guest's pages see the paths the guest serves
+// (client-side routers). The relay's files are its four names in any directory: another
+//   SDK version's relay (/v<version>/) must load on an origin this worker serves, to register its own.
 //
 // - Absolute-path subresources and links from a preview document (`/assets/app.js`) are routed to
 //   the same pod/port by client id or Referer; navigations are redirected back under the prefix.
@@ -26,6 +32,12 @@
 
   const coep = new URL(sw.location.href).searchParams.get("coep") ?? "require-corp";
   const corp = new URL(sw.location.href).searchParams.get("corp") === "cross-origin" ? "cross-origin" : "same-origin";
+  // In the worker's URL, not in memory: a restarted worker still knows it.
+  const rootParam = new URL(sw.location.href).searchParams.get("root") ?? "";
+  const rootAt = rootParam.lastIndexOf(":");
+  const root = rootAt > 0 && /^\d+$/.test(rootParam.slice(rootAt + 1)) ? { podId: rootParam.slice(0, rootAt), port: rootParam.slice(rootAt + 1) } : null;
+  /** Names of the relay's own files, in any directory (any version's): never the guest's with a root. */
+  const OWN = new Set(["preview-relay.html", "preview-relay.js", "preview-serviceworker.js", "webpod-preview.json"]);
   const scopePath = () => new URL(sw.registration.scope).pathname;
   const prefix = () => scopePath() + "__webpod/";
   const SKIP_REQ = new Set(["host", "connection", "keep-alive", "transfer-encoding", "te", "upgrade", "content-length", "accept-encoding"]);
@@ -41,7 +53,7 @@
   if (!script || window.__webpodShim) return;
   window.__webpodShim = true;
   const pod = script.dataset.pod, previewPort = Number(script.dataset.port), base = script.dataset.base;
-  const prefix = base.slice(0, base.length - (pod.length + String(previewPort).length + 1));
+  const prefix = script.dataset.prefix ?? base.slice(0, base.length - (pod.length + String(previewPort).length + 1));
   const Native = window.WebSocket;
   const local = (h) => h === "localhost" || h === "127.0.0.1" || h === "[::1]";
   function route(u) {
@@ -184,6 +196,11 @@
     let target: string;
     if (base) {
       target = url.pathname.slice(base.length) || "/";
+    } else if (root) {
+      // The origin's root is the preview: everything but the relay's own files is the guest's.
+      if (OWN.has(url.pathname.slice(url.pathname.lastIndexOf("/") + 1))) return;
+      base = "";
+      target = url.pathname;
     } else {
       base = previewClients.get(event.clientId) ?? baseFromReferrer(request.referrer);
       if (!base) {
@@ -207,7 +224,7 @@
     target += url.search;
     (event as FetchEvent & { webpodHandled?: boolean }).webpodHandled = true;
     // Only navigations have a resulting client: remember which preview it belongs to.
-    if (event.resultingClientId) previewClients.set(event.resultingClientId, base);
+    if (event.resultingClientId && base) previewClients.set(event.resultingClientId, base);
     event.respondWith(serve(request, base, target));
   });
 
@@ -289,7 +306,7 @@
   function injectShim(podId: string, port: string, base: string): TransformStream<Uint8Array, Uint8Array> {
     const attr = (v: string) => v.replace(/[&"<]/g, (c) => `&#${c.charCodeAt(0)};`);
     const tag = new TextEncoder().encode(
-      `<script src="${attr(prefix())}__shim.js" data-pod="${attr(podId)}" data-port="${attr(port)}" data-base="${attr(base)}"></script>`,
+      `<script src="${attr(prefix())}__shim.js" data-pod="${attr(podId)}" data-port="${attr(port)}" data-base="${attr(base)}" data-prefix="${attr(prefix())}"></script>`,
     );
     let head: Uint8Array | null = new Uint8Array(0);
     const LIMIT = 8192;
@@ -326,8 +343,9 @@
     });
   }
 
+  /** base: <prefix><podId>/<port>, or "" for the root. */
   async function serve(request: Request, base: string, target: string): Promise<Response> {
-    const [podId, port] = base.slice(prefix().length).split("/");
+    const [podId, port] = base ? base.slice(prefix().length).split("/") : [root!.podId, root!.port];
     const owner = await findOwner(podId);
     if (!owner) {
       return page(503, "Pod not running", `No open page runs pod ${podId}: it was closed or reloaded. Start the pod again to restore the preview.`);

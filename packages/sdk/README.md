@@ -85,10 +85,12 @@ Needs a backend with `net` (a `NetPortSink` that hands MessagePorts to the net W
 webpod-net's `InboundBridge` serves them).
 
 ```ts
-const url = await pod.net.expose(5173); // https://app.example/__webpod/<pod.id>/5173/
+const url = await pod.net.expose(5173); // https://<id>.webpodsandbox.top/ (Pod.defaultPreviewRelay)
 iframe.src = url; // served by the preview service worker
-// On a preview origin of its own: the guest's pages cannot reach the app.
-const isolated = await pod.net.expose(5173, { relay: "https://{id}.preview.example-usercontent.com/preview-relay.html" });
+// On a preview origin of your own, one per preview: https://<id>.preview.example-usercontent.com/
+const own = await pod.net.expose(5173, { relay: "https://{id}.preview.example-usercontent.com/preview-relay.html" });
+// On the app's origin: https://app.example/__webpod/<pod.id>/5173/ (only preview code you trust)
+const here = await pod.net.expose(5173, { relay: false });
 const r = await pod.fetch("http://localhost:8000/api", { method: "POST", body: "{}" });
 const sock = await pod.net.connect(6379); // { readable, writable, abort() }; ECONNREFUSED if closed
 ```
@@ -102,12 +104,15 @@ rewritten; requests ask the guest for identity encoding (synthetic responses are
 `Set-Cookie` cannot be set on synthetic responses and is dropped; responses carry
 `Cross-Origin-Embedder-Policy` (`?coep=require-corp|credentialless|none`) so they load inside
 isolated pages. When the page that owns the pod is gone, previews answer 503 `Pod not running`.
-By default previews run on the app's origin, with the app's privileges: only preview code you
-trust there. With `relay` they run on a preview origin of its own, which serves
-`preview-relay.html`, `preview-relay.js` and `preview-serviceworker.js` from this package's `dist`
-and a `webpod-preview.json` listing the app's origins (`{ "hosts": [...] }`); the SDK embeds the
-relay in a hidden iframe and serves the previews' requests through it, and `{id}` in the URL
-gives each preview (pod and port) an origin of its own (`docs/deploy.md`, "Previews and isolation").
+With `relay: false` previews run on the app's origin, with the app's privileges: only preview code
+you trust there. With a `relay` (by default the SDK's own, `Pod.defaultPreviewRelay`) they run on a
+preview origin, which serves `preview-relay.html`, `preview-relay.js` and `preview-serviceworker.js`
+from this package's `dist` and a `webpod-preview.json` listing the app's origins
+(`{ "hosts": [...] }`); the SDK embeds the relay in a hidden iframe and serves the previews' requests
+through it. `{id}` in the relay's host name gives each preview (pod and port) an origin of its own,
+whose root it is: the guest's pages see the paths the guest serves, as client-side routers need.
+Otherwise previews are under `__webpod/<podId>/<port>/` and their pages see that prefix in
+`location` (`docs/deploy.md`, "Previews and isolation", "Paths in a preview").
 Only one service worker can control a scope: with `coi-sw`, register
 `coi-serviceworker.js?preview` instead of two workers, e.g.
 `navigator.serviceWorker.register("/coi-serviceworker.js?preview&coep=require-corp")`.

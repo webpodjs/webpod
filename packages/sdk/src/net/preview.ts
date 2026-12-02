@@ -25,7 +25,10 @@ export interface ExposeOptions {
    * the guest's pages cannot reach this app's DOM, storage, OPFS or tokens. `{id}` in it is
    * replaced by an id of the preview (random, one per pod and port, kept in this origin's
    * localStorage), for an origin per preview: `https://{id}.preview.example-usercontent.com/preview-relay.html`.
-   * Without `{id}`, previews of all pods share that origin
+   * With `{id}` in its host name, the preview is that origin's root (`https://<id>.preview.example-usercontent.com/`),
+   * so the guest's pages see the paths the guest serves (client-side routers); its preview worker
+   * then needs `Service-Worker-Allowed: /` when it is not at the root, else previews keep the prefix.
+   * Without `{id}` there, previews of all pods share that origin, under `__webpod/<podId>/<port>/`
    * (`http://localhost:5174/preview-relay.html` next to an app on `http://localhost:5173`).
    * That origin serves the relay, its preview service worker and a `webpod-preview.json` listing
    * the app origins that may use it (`{ "hosts": [...] }`). Default `Pod.defaultPreviewRelay`: the
@@ -102,8 +105,10 @@ function activated(reg: ServiceWorkerRegistration): Promise<void> {
 interface Relay {
   bridge: MessagePort;
   frame: HTMLIFrameElement;
-  /** The relay's directory: the preview worker's scope. */
+  /** The preview worker's scope: the relay's directory, or the origin's root (`root`). */
   scope: string;
+  /** Its worker serves the preview at the origin's root (root=<podId>:<port>, an origin per preview). */
+  root: boolean;
   /** Pods registered through it: the only ones it may open ports of. */
   pods: Map<string, NetPortSink>;
   /** Registrations the relay has not confirmed yet, by pod. */
@@ -161,6 +166,10 @@ function previewId(podId: string, port: number): string {
   return id;
 }
 
+/** `{id}` in the host name of a relay URL: an origin per preview, whose root the preview can be. */
+const perPreviewOrigin = (relay: string) => /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*\{id\}/i.test(relay);
+let warnedPrefix = false;
+
 function openRelay(url: string): Promise<Relay> {
   let r = relays.get(url);
   if (!r) {
@@ -202,7 +211,7 @@ function attachRelay(url: string): Promise<Relay> {
       if ((event.data as { type?: string } | null)?.type !== "webpod-relay-loaded") return;
       removeEventListener("message", onLoaded);
       const { port1, port2 } = new MessageChannel();
-      port1.onmessage = (e: MessageEvent<{ type: string; podId?: string; scope?: string; message?: string }>) => {
+      port1.onmessage = (e: MessageEvent<{ type: string; podId?: string; scope?: string; root?: boolean; message?: string }>) => {
         const m = e.data;
         if (m.type === "ready") {
           let scope: URL | null = null;
@@ -213,7 +222,7 @@ function attachRelay(url: string): Promise<Relay> {
           }
           if (scope?.origin !== target.origin) return fail(new WebPodError("EACCES", `preview relay ${target.href} answered for another origin`));
           clearTimeout(timer);
-          resolve({ bridge: port1, frame, scope: scope.href, pods, registering });
+          resolve({ bridge: port1, frame, scope: scope.href, root: m.root === true, pods, registering });
         } else if (m.type === "registered" && typeof m.podId === "string") {
           registering.get(m.podId)?.();
           registering.delete(m.podId);
@@ -239,7 +248,14 @@ function attachRelay(url: string): Promise<Relay> {
 export async function exposePort(podId: string, sink: NetPortSink, port: number, options: ExposeOptions = {}): Promise<string> {
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new WebPodError("EINVAL", `invalid port: ${port}`);
   if (options.relay) {
-    const url = options.relay.replaceAll("{id}", previewId(podId, port));
+    const rooted = perPreviewOrigin(options.relay);
+    let url = options.relay.replaceAll("{id}", previewId(podId, port));
+    if (rooted) {
+      // The origin is this preview's alone: its relay serves it at the root (preview-relay.ts).
+      const u = new URL(url, globalThis.location?.href);
+      u.searchParams.set("root", `${podId}:${port}`);
+      url = u.href;
+    }
     const generation = generations.get(podId) ?? 0;
     const relay = await openRelay(url);
     if ((generations.get(podId) ?? 0) !== generation) {
@@ -253,6 +269,12 @@ export async function exposePort(podId: string, sink: NetPortSink, port: number,
       relay.registering.set(podId, done);
       relay.bridge.postMessage({ type: "register", podId });
     }, 5000);
+    if (rooted && relay.root) return new URL("/", relay.scope).href;
+    if (rooted && !warnedPrefix) {
+      // An older relay, or its worker not allowed at the root (Service-Worker-Allowed: /).
+      warnedPrefix = true;
+      console.warn(`webpod: preview relay ${url} does not serve previews at its origin's root: they keep the ${PREVIEW_SEGMENT}/ prefix`);
+    }
     return new URL(`${PREVIEW_SEGMENT}/${encodeURIComponent(podId)}/${port}/`, relay.scope).href;
   }
   const c = container();

@@ -21,8 +21,10 @@ import type { NetPortSink } from "./net/protocol.js";
 /** Inbound networking: reach services running in the guest. */
 export interface PodNet {
   /**
-   * Serve guest port `port` to the page: returns a same-origin URL (`.../__webpod/<podId>/<port>/`)
-   * for iframes or links, served by the preview service worker.
+   * Serve guest port `port` to the page: returns a URL for iframes or links, served by the preview
+   * service worker: the root of the preview's own origin (`https://<id>.webpodsandbox.top/`, a relay
+   * with `{id}` in its host name), else `.../__webpod/<podId>/<port>/` (a preview origin that
+   * previews share, or this page's origin).
    */
   expose(port: number, options?: ExposeOptions): Promise<string>;
   /** Raw TCP connection to a guest port. Rejects with ECONNREFUSED if nothing listens. */

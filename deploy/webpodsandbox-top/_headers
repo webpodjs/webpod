@@ -5,3 +5,7 @@
   Cross-Origin-Resource-Policy: cross-origin
   X-Content-Type-Options: nosniff
   Cache-Control: public, max-age=86400
+# The preview worker serves its preview at the origin's root (preview-relay.ts with root=): it may
+# take the scope "/" from its version directory. Rules that match a path add up.
+/*/preview-serviceworker.js
+  Service-Worker-Allowed: /

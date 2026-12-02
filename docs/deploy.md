@@ -196,17 +196,20 @@ they run decides what they can reach.
 **By default** (from 0.2.0 on) they run on the SDK's own preview origins: `relay` defaults to
 `Pod.defaultPreviewRelay`, `https://{id}.webpodsandbox.top/v<version>/preview-relay.html`
 (`DEFAULT_PREVIEW_RELAY`, `deploy/webpodsandbox-top`), an origin per preview on a site of its own that any
-app may embed, as described next. Set `Pod.defaultPreviewRelay` (or `relay`) to a preview origin of your
-own, or to `false` for previews on the app's origin. Unreleased builds of the SDK (`VERSION` 0.0.0, which
-webpodsandbox.top does not serve) default to the app's origin.
+app may embed, as described next; from 0.3.0 the preview is that origin's root. Set
+`Pod.defaultPreviewRelay` (or `relay`) to a preview origin of your own, or to `false` for previews on
+the app's origin. Unreleased builds of the SDK (`VERSION` 0.0.0, which webpodsandbox.top does not
+serve) default to the app's origin.
 
 **On a preview origin of their own** (`pod.net.expose(port, { relay })`, or the vite plugin's
 `previewOrigin`). The app embeds that origin's relay page in a hidden iframe and hands it a
 `MessagePort`; the relay registers the preview origin's own service worker, which passes preview
-requests back to the app over the port, and the app's net Worker serves them from the pod. Preview
-URLs are `<preview origin>/__webpod/<podId>/<port>/`. The guest's pages run on the preview origin,
-so they cannot reach the app's DOM, pods or tokens, nor its storage (OPFS holds the pod disks and
-each pod's interception CA). The relay only accepts the app origins listed in its
+requests back to the app over the port, and the app's net Worker serves them from the pod. On an
+origin per preview (`{id}` in the relay's host name, as in the default) a preview is that origin's
+root, `https://<id>.webpodsandbox.top/`; on a preview origin that previews share, it is
+`<preview origin>/__webpod/<podId>/<port>/` ("Paths in a preview" below). The guest's pages run on
+the preview origin, so they cannot reach the app's DOM, pods or tokens, nor its storage (OPFS holds
+the pod disks and each pod's interception CA). The relay only accepts the app origins listed in its
 `webpod-preview.json`, and the app only opens ports of pods it registered with that relay.
 
 A preview origin is a static host serving one directory:
@@ -218,9 +221,13 @@ A preview origin is a static host serving one directory:
 
 with these headers on every file: `Cross-Origin-Embedder-Policy: require-corp` and
 `Cross-Origin-Resource-Policy: cross-origin` (a cross-origin isolated app embeds it), and
-`Content-Security-Policy: frame-ancestors https://app.example.com` (the same origins). `vite build`
-with `previewOrigin: { url, hosts }` writes that directory (`dist-preview/`, with a `_headers` file
-for Netlify and Cloudflare Pages); the app then uses `relay: "<url>preview-relay.html"`.
+`Content-Security-Policy: frame-ancestors https://app.example.com` (the same origins). When the files
+are not at the origin's root, `preview-serviceworker.js` also needs `Service-Worker-Allowed: /`: on an
+origin per preview the relay registers the worker for the whole origin, to serve the preview at its
+root (without the header the worker stays in the files' directory and previews keep the prefix, with
+a warning in the console). `vite build` with `previewOrigin: { url, hosts }` writes that directory
+(`dist-preview/`, with a `_headers` file for Netlify and Cloudflare Pages); the app then uses
+`relay: "<url>preview-relay.html"`.
 
 - **Use another site**, a host name under another registrable domain (`example-usercontent.com`
   for `app.example.com`), not a subdomain of the app's: subdomains share cookies set for the parent
@@ -248,7 +255,34 @@ for Netlify and Cloudflare Pages); the app then uses `relay: "<url>preview-relay
 - **Development**: `vite dev` and `vite preview` with `previewOrigin: true` serve it on the next
   port of the same host (`http://localhost:5174` for an app on `:5173`). Another origin, so the
   guest's pages cannot reach the app's DOM or storage, but the same site: cookies are shared across
-  ports.
+  ports. All previews share that origin, so they are under the prefix.
+
+### Paths in a preview
+
+The guest's server sees the paths it serves wherever the preview runs. What its pages see in
+`location` depends on where that is:
+
+- **The root of an origin per preview** (from 0.3.0; a relay with `{id}` in its host name, so the
+  default too): `location.pathname` is the guest's path, as when its server is opened directly.
+  Client-side routers (react-router, vue-router, Next.js, SvelteKit) match it, reloads and deep
+  links work, and a page's `Path=/` cookie covers that preview only. Every path is the guest's but
+  `/__webpod/` (`/__webpod/<podId>/<port>/` for the pod's other ports, and the WebSocket shim) and
+  the relay's four file names (`preview-relay.html`, `preview-relay.js`, `preview-serviceworker.js`,
+  `webpod-preview.json`) in any directory, so that another SDK version's relay loads there too.
+- **Under a prefix**: on a preview origin that previews share (no `{id}` in the host name, as
+  `previewOrigin: true` under `vite dev`) and on the app's origin (`relay: false`), a preview is
+  `<scope>__webpod/<podId>/<port>/`. The service worker strips the prefix before the guest sees the
+  path, but `location.pathname` keeps it, so a client-side router sees a path it has no route for
+  (the app's 404 page, or a hydration mismatch after server rendering) unless it is given the
+  prefix as its base: a single-page app's `createBrowserRouter(routes, { basename })` or
+  vue-router's `createWebHistory(base)`, with
+  `location.pathname.match(/^.*\/__webpod\/[^/]+\/\d+/)?.[0]`. Server-rendering frameworks
+  (react-router's framework mode, Next.js, Nuxt) render with a base of their own, which does not
+  know the prefix: show them on an origin per preview.
+- **Cookies**: previews on a preview origin are cross-site frames of the app, so their pages'
+  cookies follow the browser's third-party cookie policy (Firefox keeps them partitioned by the
+  app's site, Chromium only `Partitioned` ones, Safari none). A guest's `Set-Cookie` never reaches
+  the browser (a service worker's response cannot set cookies), nor the browser's cookies the guest.
 
 **On the app's origin** (`relay: false`; before 0.2.0 the default): the preview service worker serves previews
 under the app's own origin (`<scope>__webpod/<podId>/<port>/`), in an iframe without `sandbox`.

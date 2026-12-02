@@ -10,7 +10,10 @@
 // Content-Security-Policy: frame-ancestors with the same origins). "*" admits any app: for a
 // shared domain of origins per preview (ExposeOptions.relay with {id}), whose names nobody else
 // knows and whose service workers browsers partition by the embedding site. Query parameters of
-// the page: coep=require-corp|credentialless|none, passed to the preview worker.
+// the page: coep=require-corp|credentialless|none, passed to the preview worker; root=<podId>:<port>
+// (an origin per preview, net/preview.ts): the preview is the origin's root, the worker's scope "/"
+// (it needs Service-Worker-Allowed: / when it is not at the root; without, the scope stays this
+// directory and previews keep their prefix, which "ready" tells by its scope).
 (() => {
   type Bridge = { type: "register" | "unregister"; podId: string };
   const here = new URL(location.href);
@@ -18,6 +21,9 @@
   worker.searchParams.set("coep", here.searchParams.get("coep") ?? "require-corp");
   // Previews are embedded by another origin, which isolated (COEP) pages only allow with CORP.
   worker.searchParams.set("corp", "cross-origin");
+  const root = here.searchParams.get("root");
+  const rooted = new URL(worker);
+  if (root) rooted.searchParams.set("root", root);
 
   const hosts: Promise<string[]> = fetch(new URL("./webpod-preview.json", here), { cache: "no-store" })
     .then((r) => (r.ok ? r.json() : {}))
@@ -27,14 +33,21 @@
   let bridge: MessagePort | null = null;
 
   const sw = navigator.serviceWorker;
-  const active: Promise<ServiceWorker> = sw.register(worker.href, { scope: "./" }).then(
+  const registered: Promise<ServiceWorkerRegistration> = root
+    ? sw.register(rooted.href, { scope: "/" }).catch((e: unknown) => {
+        console.warn(`webpod preview relay: no preview worker at the root of ${here.origin} (${String((e as Error)?.message ?? e)}): previews keep their prefix`);
+        return sw.register(worker.href, { scope: "./" });
+      })
+    : sw.register(worker.href, { scope: "./" });
+  const active: Promise<ServiceWorker> = registered.then(
     (reg) =>
       new Promise<ServiceWorker>((resolve, reject) => {
-        if (reg.active) return resolve(reg.active);
+        // A worker installing over the active one (another version's, at the root): wait for it.
         const w = reg.installing ?? reg.waiting;
-        if (!w) return reject(new Error("preview service worker did not install"));
+        if (!w) return reg.active ? resolve(reg.active) : reject(new Error("preview service worker did not install"));
         const check = () => {
           if (w.state === "activated") resolve(w);
+          else if (w.state === "redundant" && reg.active) resolve(reg.active);
           else if (w.state === "redundant") reject(new Error("preview service worker failed to install"));
         };
         w.addEventListener("statechange", check);
@@ -94,7 +107,9 @@
             w.postMessage({ type: "webpod-unregister", podId: m.podId });
           }
         };
-        port.postMessage({ type: "ready", scope: new URL("./", here).href });
+        // The worker's scope; root: it serves the preview at the origin's root.
+        const { scope } = await registered;
+        port.postMessage({ type: "ready", scope, root: root !== null && scope === new URL("/", here).href });
       } catch (e) {
         port.postMessage({ type: "refused", message: String((e as Error)?.message ?? e) });
       }

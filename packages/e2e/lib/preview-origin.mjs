@@ -1,6 +1,9 @@
 // Preview origin (ExposeOptions.relay): the SDK's relay page and preview worker from
 // packages/sdk/dist, usable only by the static server's pages (webpod-preview.json and
-// frame-ancestors list them). pod-boot &relay= shows a preview through it.
+// frame-ancestors list them). pod-boot &relay= shows a preview through it. The same files under
+// /swa/ and /swa2/ (the worker with Service-Worker-Allowed: /, as webpodsandbox.top's v<version>/:
+// two versions) and /plain/ (without): a relay in a directory serves its previews at the root only
+// with the header.
 
 import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -21,7 +24,9 @@ export function createPreviewOriginHandler({ sdkDist, hosts }) {
     'Content-Security-Policy': `frame-ancestors ${hosts.join(' ')}`,
   };
   return async (req, res) => {
-    const path = new URL(req.url ?? '/', 'http://localhost').pathname;
+    const full = new URL(req.url ?? '/', 'http://localhost').pathname;
+    const dir = /^\/(swa2?|plain)\//.exec(full)?.[1];
+    const path = dir ? full.slice(dir.length + 1) : full;
     if (path === '/webpod-preview.json') {
       res.writeHead(200, { ...headers, 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify({ hosts }));
       return;
@@ -32,6 +37,7 @@ export function createPreviewOriginHandler({ sdkDist, hosts }) {
       res.writeHead(404, headers).end('not found\n');
       return;
     }
-    res.writeHead(200, { ...headers, 'Content-Type': type }).end(req.method === 'HEAD' ? '' : body);
+    const allowed = dir?.startsWith('swa') && path === '/preview-serviceworker.js' ? { 'Service-Worker-Allowed': '/' } : {};
+    res.writeHead(200, { ...headers, ...allowed, 'Content-Type': type }).end(req.method === 'HEAD' ? '' : body);
   };
 }

@@ -93,7 +93,9 @@ Without `previewOrigin`, previews go where the SDK puts them by default (`Pod.de
 isolation"). With `previewOrigin: false` (and with an unreleased SDK, whose default it is), `preview` points
 `pod.net.expose` at the preview service worker on the app's origin (`<base>webpod-sw.js`, scope `<base>`):
 previews live at `<base>__webpod/<pod>/<port>/` and run with the app's privileges, so only preview code
-you trust.
+you trust; their pages see that prefix in `location` (client-side routers need it as their base,
+`docs/deploy.md`, "Paths in a preview"). So do previews on the plugin's `previewOrigin` under `vite dev`,
+one origin for all previews; the SDK's default ones are each the root of an origin of its own.
 
 `previewOrigin` puts them on an origin of their own, where the guest's pages cannot reach the app's
 DOM, storage or tokens (`docs/deploy.md`, "Previews and isolation"); `preview` then holds the
