@@ -9,6 +9,8 @@
 //     --scripts                            with the install scripts (esbuild's postinstall runs esbuild-wasm)
 //     --build                              then vite build, twice; dist/'s sha1s compared with a native vite build's
 //                                          (the napi-wasm substitutes: rollup, rolldown, lightningcss)
+//     MAX_THREADS=<n>                      at most n worker_threads threads at once, as the SDK's hostExec.maxThreads
+//                                          (16 by default); unlimited without it
 //   node test/run.mjs --serve [port]       only serve; open http://localhost:<port>/test/page.html (?only=a,b)
 // Needs dist/ (npm run build) and Playwright's browsers (npx playwright install chromium webkit); --net also
 // packages/net-worker/dist (sh packages/net-worker/build.sh).
@@ -158,7 +160,7 @@ if (netMode) {
 }
 // SOURCES=indexed: node-lib.json in the SDK's indexed form for every process (harness.js).
 const srcQ = process.env.SOURCES === "indexed" ? "sources=indexed" : "";
-const url0 = "http://localhost:" + server.address().port + (npmMode ? "/test/npm.html?runs=" + (process.env.RUNS ?? 2) + "&args=" + encodeURIComponent(JSON.stringify(installArgs)) + (buildMode ? "&build=" + encodeURIComponent(JSON.stringify(BUILD)) + (process.env.BUILD_TIMEOUT ? "&buildTimeout=" + process.env.BUILD_TIMEOUT : "") : "") : "/test/page.html" + (netMode ? "?net=" + encodeURIComponent(origin) + (internet ? "" : "&internet=0") : "") + (process.env.ONLY ? (netMode ? "&" : "?") + "only=" + process.env.ONLY : "") + (process.env.TRACE ? (netMode || process.env.ONLY ? "&" : "?") + "debug=post" : ""));
+const url0 = "http://localhost:" + server.address().port + (npmMode ? "/test/npm.html?runs=" + (process.env.RUNS ?? 2) + "&args=" + encodeURIComponent(JSON.stringify(installArgs)) + (buildMode ? "&build=" + encodeURIComponent(JSON.stringify(BUILD)) + (process.env.BUILD_TIMEOUT ? "&buildTimeout=" + process.env.BUILD_TIMEOUT : "") : "") + (process.env.MAX_THREADS ? "&maxThreads=" + process.env.MAX_THREADS : "") : "/test/page.html" + (netMode ? "?net=" + encodeURIComponent(origin) + (internet ? "" : "&internet=0") : "") + (process.env.ONLY ? (netMode ? "&" : "?") + "only=" + process.env.ONLY : "") + (process.env.TRACE ? (netMode || process.env.ONLY ? "&" : "?") + "debug=post" : ""));
 const url = srcQ ? url0 + (url0.includes("?") ? "&" : "?") + srcQ : url0;
 // ONLY=a,b: those cases.
 const only = process.env.ONLY?.split(",");
@@ -198,6 +200,7 @@ if (args[0] === "--serve") {
           if (!ok && b.code === 0) console.log("  host:\n" + b.dist + "\n  native:\n" + native.dist);
           if (!ok) failed++;
         }
+        if (results.threads?.max) console.log(name + " worker_threads threads: at most " + results.threads.max + " at once" + (Number.isFinite(results.threads.limit) ? " (limit " + results.threads.limit + ")" : ""));
         continue;
       }
       failed += report(name, expected, results);
