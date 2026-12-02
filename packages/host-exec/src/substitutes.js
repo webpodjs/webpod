@@ -72,7 +72,7 @@ export const NAPI = [
 // most projects also publish <name>-wasm32-wasi, the same version built for wasm32-wasip1-threads, whose main is the
 // generated node loader (<binary>.wasi.cjs): rolldown, @tailwindcss/oxide, oxc-parser, oxc-resolver, oxc-transform,
 // unrs-resolver, @rspack/binding, @astrojs/compiler-binding, ... The rule is the name; whether the build exists is
-// the registry's answer (a package without one is remembered: <cache>/<pkg>@<version>.none).
+// the registry's answer (a package without one is remembered for a day: <cache>/<pkg>@<version>.none).
 const PLATFORM = /-(?:linux|darwin|win32|freebsd|android|openharmony)-(?:x64|arm64|arm|ia32|riscv64|s390x|ppc64|loong64)(?:-(?:gnu|musl|msvc|gnueabihf|musleabihf|eabi))?$/;
 // A napi-rs substitute's wasm threads are Web Workers of the process (impl-napi.js), whose file system calls its main
 // thread serves, and which start once it has returned to its event loop (a nested Worker does not start while its

@@ -655,12 +655,16 @@ async function boot(m) {
   // registry on first use by a host node child (FETCH; its sockets follow the guest's egress rules). ----
   const packages = new Map();
   const isFile = (p) => { try { return !host.vfs.stat(p, true).isDir; } catch { return false; } };
+  // A package the registry had not got (its .none) is asked for again after a day: ours, @webpodjs/typescript-wasip1,
+  // is published after TypeScript's release, and a project that ran its tsc in between would stay in the guest.
+  const NONE_FOR = 24 * 3600 * 1000;
+  const noneYet = (p) => { try { const st = host.vfs.stat(p, true); return !st.isDir && Date.now() - st.mtimeMs < NONE_FOR; } catch { return false; } };
   host.wasmPackage = (pkg, version) => {
     const key = pkg + "@" + version, dir = CACHE + "/" + key;
     if (packages.has(key)) return packages.get(key);
     let got;
     if (isFile(dir + "/package.json")) got = { dir };
-    else if (isFile(dir + ".none")) got = { reason: key + " is not in the registry" };
+    else if (noneYet(dir + ".none")) got = { reason: key + " is not in the registry" };
     else if (!host.net) got = { reason: key + " is not in " + CACHE + " and this process has no network to fetch it" };
     else {
       const registry = host.env.npm_config_registry || host.env.NPM_CONFIG_REGISTRY || "https://registry.npmjs.org";

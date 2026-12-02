@@ -30,11 +30,14 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: |
           set -eu
+          # Releases only (v7.0.<n>: no -beta, -rc), and nothing else gets into a command line below.
+          release='^v7\.0\.[0-9]+$'
           if [ -n "$TAG" ]; then
+            printf '%s\n' "$TAG" | grep -Eq "$release" || { echo "not a 7.0 release tag: $TAG" >&2; exit 1; }
             tags="$TAG"
           else
             tags=""
-            for t in $(git ls-remote --tags --refs https://github.com/microsoft/TypeScript 'v7.0.*' | sed 's|.*refs/tags/||'); do
+            for t in $(git ls-remote --tags --refs https://github.com/microsoft/TypeScript 'v7.0.*' | sed 's|.*refs/tags/||' | grep -E "$release"); do
               v=${t#v}
               # npm view prints nothing for a version a package has not got.
               [ -n "$(npm view "@webpodjs/typescript-wasip1@$v" version 2>/dev/null)" ] && continue
@@ -63,7 +66,10 @@ jobs:
         with:
           go-version: stable
           cache: false
-      - run: scripts/typescript-wasip1/build.sh "${{ matrix.tag }}" out
+      # The tag through the environment, not into the script's text.
+      - env:
+          TAG: ${{ matrix.tag }}
+        run: scripts/typescript-wasip1/build.sh "$TAG" out
       - uses: actions/upload-artifact@v4
         with:
           name: typescript-wasip1-${{ matrix.tag }}
