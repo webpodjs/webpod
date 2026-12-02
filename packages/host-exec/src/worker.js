@@ -620,7 +620,11 @@ async function boot(m) {
     else if (!host.net) got = { reason: key + " is not in " + CACHE + " and this process has no network to fetch it" };
     else {
       const registry = host.env.npm_config_registry || host.env.NPM_CONFIG_REGISTRY || "https://registry.npmjs.org";
+      // The fetch is none of the program's effects: it may still run again in the guest (which does not use the cache)
+      // when the package then does not load.
+      const effects = host.effects;
       const r = host.spawnSync({ file: host.execPath, args: [host.execPath, "-e", FETCH, pkg, version, CACHE, registry], env: host.env, cwd: host.cwd, stdio: ["ignore", "pipe", "pipe"] });
+      host.effects = effects;
       got = r.status === 0 && isFile(dir + "/package.json") ? { dir } : { reason: "fetching " + key + " failed: " + (r.output?.[2] ? td.decode(r.output[2]).trim() : "exit " + r.status + (r.error ? " (" + r.error + ")" : "")) };
     }
     host.trace("wasm-package", key + " " + (got.dir ?? got.reason));

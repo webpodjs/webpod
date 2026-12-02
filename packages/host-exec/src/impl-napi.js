@@ -25,7 +25,14 @@ impls.process_methods = (ctx, b, ref) => {
     const got = ctx.host.wasmPackage(pkg, version);
     if (!got.dir) throw fail(filename, got.reason);
     const path = got.dir + "/" + entry;
-    module.exports = loader === "napi-rs" ? loadNapiRs(ctx, Module(), path, readText) : loader === "lightningcss" ? loadLightningcss(ctx, Module(), path, readText) : Module()._load(path, null, false);
+    // A wasm build this host-exec cannot run (rolldown's before 1.3.4: its loader needs @napi-rs/wasm-runtime, which
+    // is not fetched with it) is no native addon either: the process runs in the guest when it may (fail's
+    // HostUnsupported, also as the cause the package's loader chains).
+    try {
+      module.exports = loader === "napi-rs" ? loadNapiRs(ctx, Module(), path, readText) : loader === "lightningcss" ? loadLightningcss(ctx, Module(), path, readText) : Module()._load(path, null, false);
+    } catch (e) {
+      throw fail(filename, "its wasm build " + pkg + "@" + version + " does not load here (" + String(e?.message ?? e).replace(/^webpod: /, "").split("\n")[0] + ")");
+    }
   };
   return out;
 };

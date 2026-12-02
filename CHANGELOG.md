@@ -20,6 +20,13 @@ every commit.
   then failed with `ERR_FS_CP_EINVAL` (create-react-router, which unpacks its template in `/tmp`,
   exited 1), and tools that tell files apart by device and inode (tar, chokidar, webpack) could
   take one for another.
+- **vite 8.0 to 8.3 in fast mode**: rolldown's wasm build before 1.3.4 (vite 8.0 to 8.3,
+  and lockfiles of vite 8.4 from before 1.3.4) has a loader host mode does not run (it needs
+  `@napi-rs/wasm-runtime`, which is not fetched with it), and `vite build` and `vite dev` failed with
+  "Cannot find native binding". Such a process now runs in the guest, as one with a native addon
+  does: vite 8.3's build of a small app takes about a minute there. To run vite on the host, update
+  to vite 8.4 with rolldown 1.3.4 or later (`npm update rolldown` for a vite 8.4 lockfile); 0.3.0
+  runs the older ones on the host too.
 
 ## v0.2.0 (2026-12-02)
 
