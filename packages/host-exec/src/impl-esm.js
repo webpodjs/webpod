@@ -594,14 +594,29 @@ Object.assign(impls, {
       }
       edits.sort((a, b) => b[0] - a[0] || b[1] - a[1]);
       let out = src;
-      for (const [s, e, t] of edits) out = out.slice(0, s) + t + out.slice(e);
+      // While precise coverage is on, the module is instrumented too (src/coverage.js): its additions and these edits,
+      // in order (its first where both edit at a position: none of its falls inside a replaced range).
+      const cov = coverage.active ? coverage.instrument(src, "module", url, acorn().parse) : null;
+      let merged;
+      if (cov) {
+        const ours = cov.edits, theirs = [...edits].reverse();
+        merged = [];
+        for (let i = 0, j = 0; i < ours.length || j < theirs.length; ) merged.push(j >= theirs.length || (i < ours.length && ours[i][0] <= theirs[j][0]) ? ours[i++] : theirs[j++]);
+        const parts = [];
+        let at = 0;
+        for (const [s, e, t] of merged) { parts.push(src.slice(at, s), t); at = e; }
+        parts.push(src.slice(at));
+        out = parts.join("");
+      } else for (const [s, e, t] of edits) out = out.slice(0, s) + t + out.slice(e);
       // On the first line, so line numbers stay as they are.
       let pre = "__wp_esm_started(" + JSON.stringify(url) + ");";
       if (out.includes("import.meta")) {
         const filename = fileURLToPath(url);
         pre += "import.meta.url=" + JSON.stringify(url) + ";import.meta.filename=" + JSON.stringify(filename) + ";import.meta.dirname=" + JSON.stringify(filename.slice(0, filename.lastIndexOf("/")) || "/") + ";import.meta.resolve=(s,p)=>__wp_resolve(s,p," + JSON.stringify(url) + ");";
       }
-      return out.startsWith("#!") ? pre + "//" + out.slice(2) : pre + out;
+      const bang = out.startsWith("#!");
+      if (cov) stackSources.set(url, { name: url, column: 0, map: coverage.positionMap(src, [[0, 0, pre], ...(bang ? [[0, 2, "//"]] : []), ...merged]) });
+      return bang ? pre + "//" + out.slice(2) : pre + out;
     };
     const hasDefaultExport = (ast) => ast.body.some((n) => n.type === "ExportDefaultDeclaration" || (n.type === "ExportNamedDeclaration" && n.specifiers.some((s) => nameOf(s.exported) === "default")));
     // A native module: a wrapper that re-exports its body and records the body's namespace once evaluated (under the
