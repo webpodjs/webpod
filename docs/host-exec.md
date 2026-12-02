@@ -422,6 +422,11 @@ The task that closes one updates this list when it is merged:
   an unreferenced copy of the root stylesheet. Natively the same happens with
   `NAPI_RS_FORCE_WASI=true`: it needs rolldown to make its paths absolute against its root or cwd
   option, or to start in the process's directory (https://github.com/rolldown/rolldown/issues/12054).
+- SolidStart 2's `vite dev`: after an edit the page sometimes shows the old module until another edit
+  or a reload. It is a race of vite's module runner (upstream): an SSR request that has not finished
+  when the full reload comes leaves the runner with the old module, and native node shows it too when
+  the file watcher is 8 to 12 ms late. On WebKit a host process's `fs.watch` and its SSR are slower,
+  which puts more edits in that window.
 
 ## Diagnostics
 
