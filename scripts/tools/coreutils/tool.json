@@ -15,11 +15,13 @@
   "notes": [
     "The utilities upstream builds for WASI (its `feat_wasm` set), as one program that runs the one its name says (`argv0`, or `coreutils <utility>`). Not in it: what needs users, permissions, processes or file system statistics (chmod, chown, id, du, df, stat, env, nice, timeout, kill, ...).",
     "Left out of the commands, though in the program: `arch`, `hostid`, `nproc`, `tty` and `uname`, which would describe the WASI runtime instead of the pod's system (`coreutils uname` still runs it), and `[`.",
+    "Its commands come after the image's own in PATH (`shadow: false`): the guest's ls, cat or sort stay the image's, and these run where the image has none (`wpm install --shadow` puts them first).",
     "WASI preview 1 has no file modes or owners: `ls -l` shows what the runtime reports, `cp -p` and `install`-like modes are not kept. Local time is UTC (wasi-libc has no time zones).",
     "Paths are the host process's view of the pod's files, as for webpod's host node processes."
   ],
   "webpod": {
     "abi": "wasip1",
+    "shadow": false,
     "commands": {
       "coreutils": {
         "wasm": "bin/coreutils.wasm",
