@@ -385,12 +385,44 @@ export class P9Vfs {
     if ((bits & mode) !== mode) throw this.err(13);
   }
   open(path, flags, mode = 0o666) { const finish = this.openBegin(path, flags, mode); this.drain?.(); return finish(); }
-  openBegin(path, flags, mode = 0o666) {
+  /**
+   * A file's bytes, as open() then readAll(), in one round trip for one of up to msize - IOHDR bytes (a module's
+   * load was three, open, getattr and read): its Tgetattr and first Tread go with open's walk and Tlopen, on its fid.
+   * Open's errors are open()'s.
+   */
+  readFile(path) {
+    let attr, data;
+    const want = this.msize - IOHDR;
+    const sent = { send: (fid) => {
+      this.post(new Enc(T.GETATTR).u32(fid).u64(0x3fff).done(), (r) => { attr = r; });
+      this.post(new Enc(T.READ).u32(fid).u64(0).u32(want).done(), (r) => { data = r; });
+    } };
+    const finish = this.openBegin(path, O.RDONLY, 0, sent);
+    this.drain?.();
+    const fd = finish();
+    // A directory: null, for open() and read()'s EISDIR (node's syscall is read).
+    if (this.fd(fd).dir) { this.close(fd); return null; }
+    try {
+      // Not sent with the open, or the open took its slow path (a symlink on the way: its fid, which may be the same
+      // number, was let go), or the read failed: the plain read.
+      if (!sent.took || this.lerror(attr) || this.lerror(data)) return this.readAll(fd);
+      const size = this.attrs(new Dec(attr)).size, d = new Dec(data), n = d.u32(), f = this.fd(fd);
+      const buf = new Uint8Array(Math.max(size, n, 4096));
+      buf.set(d.bytes(n), 0);
+      f.pos = n;
+      // A short read is the end (read()'s rule), else what is left of the size its stat gave.
+      return n < want ? buf.subarray(0, n) : this.readOn(fd, buf, n, size);
+    } finally { this.close(fd); }
+  }
+  openBegin(path, flags, mode = 0o666, after) {
     if (this.gen && (flags & (O.ACCMODE | O.TRUNC | O.CREAT))) this.touched(path);
     if (this.gen && !(flags & O.CREAT)) { const neg = this.stats.get(this.keyOf(path) + "\0" + (flags & O.NOFOLLOW ? 0 : 1)); if (neg?.err) { this.cstats.statHits++; return () => { throw neg.err; }; } }
-    const fast = this.post && this.gen ? this.openPipelined(path, flags, mode) : null;
+    const fast = this.post && this.gen ? this.openPipelined(path, flags, mode, after) : null;
     return () => {
-      const { fid, qid } = (fast && fast()) || this.openSlow(path, flags, mode);
+      const got = fast && fast();
+      // after (readFile): whether what it sent went with the fid the open took.
+      if (after) after.took = !!got;
+      const { fid, qid } = got || this.openSlow(path, flags, mode);
       const fd = this.nextFd++;
       this.fds.set(fd, { fid, pos: 0, append: !!(flags & O.APPEND), dir: !!(qid.type & QTDIR), path });
       return fd;
@@ -425,7 +457,7 @@ export class P9Vfs {
    * succeed. Anything it is not sure of (a symlink, an error other than the plain ones) undoes what it got
    * and returns null for the component-by-component path. Throws what that path would.
    */
-  openPipelined(path, flags, mode) {
+  openPipelined(path, flags, mode, after) {
     this.fresh();
     const names = this.namesOf(path);
     if (!names.length) return null;
@@ -465,6 +497,8 @@ export class P9Vfs {
     this.post(e.done(), (r) => { walk = r; });
     // With O_EXCL a file that is there is EEXIST: its Tlopen, sent ahead, must not truncate it (fs.openSync(f, "wx")).
     this.post(new Enc(T.LOPEN).u32(fid).u32(flags & (O.ACCMODE | O.TRUNC | O.APPEND | O.DIRECTORY) & ~(create && flags & O.EXCL ? O.TRUNC : 0)).done(), (r) => { lopen = r; });
+    // What the caller sends on the opened file with it (readFile): taken in order, it fails as the open did.
+    if (!create) after?.send(fid);
     if (create) {
       cfid = this.fid();
       const { gid, umask } = this.creds();
@@ -952,6 +986,8 @@ export class MountVfs {
   knownDir(p) { p = clean(p); try { return !!this.find(p).vfs.knownDir?.(p); } catch { return false; } }
   access(p, m) { return this.on(p, (v, p) => v.access(p, m)); }
   open(p, flags, mode) { return this.on(p, (v, p) => { const inner = v.open(p, flags, mode); const fd = this.nextFd++; this.fds.set(fd, { v, inner }); return fd; }); }
+  /** A file's bytes in one call where its mount can (P9Vfs.readFile), else null: open and readAll then. */
+  readFile(p) { return this.on(p, (v, p) => (v.readFile && v.post && v.gen ? v.readFile(p) : null)); }
   close(fd) { const f = this.fd(fd); this.fds.delete(fd); f.v.close(f.inner); }
   fstat(fd) { const f = this.fd(fd); return f.v.fstat(f.inner); }
   read(fd, ...a) { const f = this.fd(fd); return f.v.read(f.inner, ...a); }
