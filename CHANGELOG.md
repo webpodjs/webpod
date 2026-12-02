@@ -18,8 +18,9 @@ every commit.
   and lockfiles of vite 8.4 from before 1.3.4) has a loader host mode does not run (it needs
   `@napi-rs/wasm-runtime`, which is not fetched with it), and `vite build` and `vite dev` failed with
   "Cannot find native binding". Such a process now runs in the guest, as one with a native addon
-  does: vite 8.3's build of a small app takes about a minute there. Rolldown 1.3.4 and later (vite
-  8.4) still run on the host; 0.3.0 runs the older ones there too.
+  does: vite 8.3's build of a small app takes about a minute there. To run vite on the host, update
+  to vite 8.4 with rolldown 1.3.4 or later (`npm update rolldown` for a vite 8.4 lockfile); 0.3.0
+  runs the older ones on the host too.
 
 ## v0.2.0 (2026-12-02)
 
