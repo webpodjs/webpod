@@ -521,9 +521,14 @@ Object.assign(impls, {
           // While precise coverage is on, the module is instrumented (src/coverage.js) before it becomes a function.
           const cov = coverage.active ? coverage.instrument(src, "module", url, acorn().parse) : null;
           const code = cov ? cov.code : src;
-          const ast = parseModule(code);
-          const tla = hasTopLevelAwait(ast);
-          m = record(url, "esm", { format: f, ...syncModule(url, code, ast, tla), tla, getters: null, read: (n) => () => m.getters[n]() });
+          const key = cov ? null : syncCache.keyOf(url, src);
+          let fn = syncCache.load(key);
+          if (!fn) {
+            const ast = parseModule(code), tla = hasTopLevelAwait(ast);
+            fn = { ...syncModule(url, code, ast, tla), tla };
+            syncCache.store(key, fn);
+          }
+          m = record(url, "esm", { format: f, ...fn, getters: null, read: (n) => () => m.getters[n]() });
           if (cov) m.covered = { src, edits: cov.edits, code };
         } else {
           throw ctx.unsupported?.("require() of a " + f + " module (" + url + ")") ?? new Error("unsupported " + f + " module " + url);
@@ -872,6 +877,43 @@ Object.assign(impls, {
         return text;
       };
       return { load, rewritten };
+    })();
+
+    // ---- require()'s function of a big ES module (syncModule, 64 KB and more), kept with the rewrite cache's files as
+    // r<SYNC_MODULE_VERSION>-<length>-<hash of its URL, whether AsyncLocalStorage is on and its text>: @emnapi/core's
+    // 340 KB took 60 ms to parse and rewrite in every process and thread that loads a napi-rs wasm addon. A hit is the
+    // function's text and what its link and instantiation take; its requests resolve again at each link. Not while precise
+    // coverage is on (its instrumentation's edits). SYNC_MODULE_VERSION goes up with any change to what syncModule
+    // makes. ----
+    const SYNC_MODULE_VERSION = 1;
+    const syncCache = (() => {
+      const MIN = 64 * 1024, PREFIX = "r" + SYNC_MODULE_VERSION + "-";
+      let pruned = false;
+      const cache = () => ctx.acf?.cache;
+      /** The cache file's name for url's module of text src, or null when it is not kept. */
+      const keyOf = (url, src) => (src.length >= MIN && cache()?.dir() ? PREFIX + src.length + "-" + cache().hash(url + "\0" + (ctx.acf.enabled ? 1 : 0) + "\0" + src) : null);
+      const load = (key) => {
+        const all = key ? cache().read(key) : undefined;
+        if (all === undefined) return null;
+        try {
+          const nl = all.indexOf("\n"), head = JSON.parse(all.slice(0, nl));
+          if (head.length !== all.length - nl - 1) return null;
+          return { ...head, attributes: head.attributes.map((a) => a ?? undefined), locals: new Map(head.locals), indirect: new Map(head.indirect), code: all.slice(nl + 1), edits: [] };
+        } catch { return null; }
+      };
+      // Another version's files, once (only names of ours: r<n>-<length>-<16 hex digits>).
+      const prune = () => {
+        pruned = true;
+        const dir = cache().dir();
+        try { for (const [n, t] of vfs.readdir(dir)) if (t !== "dir" && /^\.?r\d+-\d+-[0-9a-f]{16}(?:\.\d+){0,2}$/.test(n) && !n.replace(/^\./, "").startsWith(PREFIX)) try { vfs.unlink(dir + "/" + n); } catch {} } catch {}
+      };
+      const store = (key, fn) => {
+        if (!key) return;
+        const { code, edits, locals, indirect, ...rest } = fn;
+        cache().write(key, JSON.stringify({ ...rest, locals: [...locals], indirect: [...indirect], length: code.length }) + "\n" + code);
+        if (!pruned) prune();
+      };
+      return { keyOf, load, store };
     })();
 
     const source = (url) => {
