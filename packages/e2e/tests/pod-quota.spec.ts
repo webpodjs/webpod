@@ -39,9 +39,11 @@ test('a full storage quota in a cross-origin frame is ENOSPC, many small files t
   expect(pageWrite).toMatch(/^ENOSPC/);
   // The origin full, the root image's chunk cache cannot keep what the guest reads of it for the first time: those
   // reads are served all the same, and the FS Worker answers on (it panicked where a new entry was refused).
-  const root = await sh('cat $(find /usr /lib /bin /sbin -xdev -type f -size +16k 2>/dev/null) | wc -c; echo exit=$?; dmesg | grep -ci "i/o error"', 120_000);
+  // I/O errors of the root image's disk (serial webpod-root) while it reads: the data disk's own write-backs of the full
+  // origin get theirs (what has to be kept fails), and are not counted.
+  const root = await sh('r=$(for d in /sys/block/vd*; do [ "$(cat $d/serial 2>/dev/null)" = webpod-root ] && echo ${d##*/}; done); n() { dmesg | grep -ci "i/o error, dev $r"; }; before=$(n); cat $(find /usr /lib /bin /sbin -xdev -type f -size +16k 2>/dev/null) | wc -c; echo exit=$?; echo "dev=$r new=$(($(n) - before))"', 120_000);
   console.log('root reads while full:', root.replace(/\n/g, ' '));
-  expect(root).toMatch(/^\d+\nexit=0\n0\n?$/);
+  expect(root).toMatch(/^\d+\nexit=0\ndev=vd[a-z] new=0$/);
   expect(Number(root.split('\n')[0])).toBeGreaterThan(1 << 20);
   const t0 = Date.now();
   const loop = await sh('mkdir -p /workspace/g; i=0; while [ $i -lt 3000 ]; do dd if=/dev/zero of=/workspace/g/f$i bs=65536 count=1 2>/tmp/dd.err || { echo "failed at $i: $(grep -v records /tmp/dd.err)"; break; }; i=$((i+1)); done; echo "end $i"', 150_000);
