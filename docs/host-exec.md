@@ -17,7 +17,7 @@ node (v22.23.5), on webpod's bindings (`@webpodjs/host-exec`):
 
 | | Host processes |
 |---|---|
-| Files | the guest's `/workspace`, through the FS Worker and live: what the guest writes there is visible at once, and the other way round. `$HOME` (`/root`) and `/tmp` are shared with the guest when the image declares host shares (`node-fast`, below), read-only otherwise. The rest of `/` is a read-only tree with npm's files; a process that writes there (`corepack enable`'s links in `/usr/local/bin`) runs in the guest instead when nothing visible happened yet, else it gets EROFS |
+| Files | the guest's `/workspace`, through the FS Worker and live: what the guest writes there is visible at once, and the other way round. `$HOME` (`/root`) and `/tmp` are shared with the guest when the image declares host shares (`node-fast`, below), read-only otherwise. The rest of `/` is a read-only tree with npm's and corepack's files; a process that writes there (`corepack enable`'s links in `/usr/local/bin`) runs in the guest instead when nothing visible happened yet, else it gets EROFS |
 | Network | sockets go through the pod's net Worker: the guest's routes, deny rules, CORS proxy and relay |
 | Ports | the guest's port space: a host process listening on 5173 holds that port in the guest too (`curl localhost:5173` there reaches it), and previews and `pod.fetch` reach it; a host process's `localhost:<port>` reaches the guest's servers |
 | Children | a node child (a script whose shebang is node, `sh -c` of one simple command that runs one, a `#!/bin/sh` script that only `exec`s one with its `"$@"`: yarn berry's `PATH` wrappers) is another host process, a `fork()` child too, with its IPC channel, and a `worker_threads` thread a Worker of its own; esbuild, rollup, lightningcss and napi-rs addons (rolldown, @tailwindcss/oxide, oxc-*, unrs-resolver, @rspack/binding,...) run as their wasm builds, TypeScript 7's tsc as @typescript/typescript-wasip1-wasm (7.1) or @webpodjs/typescript-wasip1 (7.0); anything else (shell scripts, `git`, native programs) runs in the guest, with its stdio, exit code and signals passed through; a program that is nowhere (not on the host, and none of its `PATH`'s paths in the guest) is ENOENT, as node's spawn reports it |
@@ -40,17 +40,20 @@ version's.
 | Release asset | |
 |---|---|
 | `webpodjs-host-exec-<version>.tgz` | `@webpodjs/host-exec`: the host process Worker (`dist/worker.js`, with Node's lib in `node-lib.json`). Packed, not published to npm: `npm install` the file |
-| `webpod-npm-tree-<version>.bin` | npm's tree: what host processes see at `/` besides the shares, the `node` image's own npm (`release.json`'s `npmTree`). Without it `node` runs and `npm` does not |
+| `webpod-npm-tree-<version>.bin` | npm's tree: what host processes see at `/` besides the shares, the `node` image's own npm and corepack with their links in `/usr/local/bin` (`release.json`'s `npmTree`; corepack from 0.3.0). Without it `node` runs and `npm` does not; without corepack in it, corepack and its pnpm and yarn run in the guest |
 | `webpod-image-node-fast-<version>.tar.zst` | the `node-fast` image (below): for node started in the guest, and a writable `$HOME` and `/tmp`. With the `node` image, `pod.spawn` of node, npm and npx runs on the host too |
 
 From this repository: `npm run build -w @webpodjs/host-exec` (it downloads Node's source once,
 `packages/host-exec/README.md`), `images/build.sh node-fast` (`ENGINE=<engine dist>` for its boot
-snapshot, `images/README.md`), and the tree packed from an npm of the image's node (10.9.x) by
-`packages/host-exec/test/npm-tree.mjs`:
+snapshot, `images/README.md`), and the tree packed from the npm and corepack of the image's node (10.9.x, 0.36.x)
+by `packages/host-exec/test/npm-tree.mjs` (`scripts/release/build-assets.sh` takes them from the `node` image):
 
 ```sh
-npm pack npm@10.9.9 && tar -xzf npm-10.9.9.tgz # package/: npm with its bundled dependencies
-node packages/host-exec/test/npm-tree.mjs package /usr/local/lib/node_modules/npm npm-tree.bin
+npm pack npm@10.9.9 corepack@0.36.0 && tar -xzf npm-10.9.9.tgz && mkdir -p cp && tar -xzf corepack-0.36.0.tgz -C cp
+ln -s../lib/node_modules/npm/bin/npm-cli.js npm && ln -s../lib/node_modules/npm/bin/npx-cli.js npx
+ln -s../lib/node_modules/corepack/dist/corepack.js corepack
+node packages/host-exec/test/npm-tree.mjs package /usr/local/lib/node_modules/npm cp/package /usr/local/lib/node_modules/corepack \
+  npm /usr/local/bin/npm npx /usr/local/bin/npx corepack /usr/local/bin/corepack npm-tree.bin
 ```
 
 ## Turning it on

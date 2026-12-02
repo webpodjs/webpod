@@ -2,7 +2,7 @@
  {
   "name": "install",
   "args": [
-   "corepack/dist/pnpm.js",
+   "$COREPACK/dist/pnpm.js",
    "install"
   ],
   "env": {
@@ -15,7 +15,7 @@
  {
   "name": "r-build",
   "args": [
-   "corepack/dist/pnpm.js",
+   "$COREPACK/dist/pnpm.js",
    "-r",
    "run",
    "build"
@@ -29,7 +29,7 @@
  {
   "name": "filter-start",
   "args": [
-   "corepack/dist/pnpm.js",
+   "$COREPACK/dist/pnpm.js",
    "-s",
    "--filter",
    "@ws/app",
@@ -44,7 +44,7 @@
  {
   "name": "r-exec",
   "args": [
-   "corepack/dist/pnpm.js",
+   "$COREPACK/dist/pnpm.js",
    "-r",
    "exec",
    "node",
@@ -60,7 +60,7 @@
  {
   "name": "filter-exec",
   "args": [
-   "corepack/dist/pnpm.js",
+   "$COREPACK/dist/pnpm.js",
    "--filter",
    "@ws/app",
    "exec",

@@ -3,7 +3,8 @@
 Package managers in host mode: each fixture's commands (`cmds.json`) run with run.mjs --project, natively first in the
 fixture's directory, then in host mode in each browser, their stdout compared (an install's exit code only: its timings
 and caches differ). They need the registry. setup.mjs makes a fresh copy (the native run changes it), with yarn's
-release (from `@yarnpkg/cli-dist`) or corepack (this node's) added, and prints the run.mjs command line.
+release (from `@yarnpkg/cli-dist`) added, and prints the run.mjs command line. corepack's commands run it from the
+read-only tree, as in a pod (`--with-npm`: this node's npm and corepack, with their bin links).
 
 ```sh
 cd packages/host-exec
@@ -14,9 +15,9 @@ node $F/setup.mjs berry /tmp/pm-berry --node-modules && node test/run.mjs --proj
   # the same with nodeLinker node-modules (yarn-node's and esm's ".zip" checks print false, natively too)
 node $F/setup.mjs yarn-ws /tmp/pm-yarn-ws && node test/run.mjs --project /tmp/pm-yarn-ws $F/yarn-ws/cmds.json
   # yarn workspaces: foreach --topological run build, workspace <name> run / node, why
-node $F/setup.mjs corepack /tmp/pm-corepack && node test/run.mjs --project /tmp/pm-corepack $F/corepack/cmds.json
+node $F/setup.mjs corepack /tmp/pm-corepack && node test/run.mjs --project /tmp/pm-corepack $F/corepack/cmds.json --with-npm
   # corepack: pnpm 10 (packageManager), use pnpm 11 (download, hash check, install), its pnpm shim, yarn 4
-node $F/setup.mjs pnpm-ws /tmp/pm-pnpm-ws && node test/run.mjs --project /tmp/pm-pnpm-ws $F/pnpm-ws/cmds.json
+node $F/setup.mjs pnpm-ws /tmp/pm-pnpm-ws && node test/run.mjs --project /tmp/pm-pnpm-ws $F/pnpm-ws/cmds.json --with-npm
   # pnpm 10 workspaces (corepack): -r run, --filter, -r exec; scripts through pnpm's shell-emulator (.npmrc)
 node $F/setup.mjs npm-ws /tmp/pm-npm-ws && node test/run.mjs --project /tmp/pm-npm-ws $F/npm-ws/cmds.json --with-npm
   # npm workspaces: install (links), pkg get -ws, ls -ws, query
@@ -32,7 +33,7 @@ the runners and `WEBPOD_NODE=guest` (or native node) for the control run:
 
 ```sh
 # copies made with setup.mjs (turbo and nx have no setup: copy them), each in /workspace/<name>; COREPACK_ENABLE_DOWNLOAD_PROMPT=0
-Y="node.yarn/releases/yarn-4.19.0.cjs" P="node corepack/dist/pnpm.js"
+Y="node.yarn/releases/yarn-4.19.0.cjs" P="corepack pnpm"
 cd berry && $Y install && $Y node esm.mjs && $Y build && $Y both && $Y dlx -q cowsay@1.6.0 hi
 cd yarn-ws && $Y install && $Y workspaces foreach -A --topological run build && $Y workspace @ws/app start
 cd corepack && corepack enable && pnpm --version && corepack use pnpm@11.29.0 && pnpm install --frozen-lockfile

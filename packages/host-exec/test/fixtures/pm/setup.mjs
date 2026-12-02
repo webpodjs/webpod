@@ -1,6 +1,6 @@
 // node test/fixtures/pm/setup.mjs <fixture> <dir> [--node-modules]: a fresh copy of a package-manager fixture in <dir>
-// (run.mjs --project runs its commands natively in place first), with what it needs and does not commit:
-//   yarn's release (.yarnrc.yml yarnPath, from @yarnpkg/cli-dist) and corepack (this node's, in <dir>/corepack).
+// (run.mjs --project runs its commands natively in place first), with what it needs and does not commit: yarn's release
+// (.yarnrc.yml yarnPath, from @yarnpkg/cli-dist). corepack's commands ($COREPACK) take run.mjs --with-npm.
 // --node-modules: yarn's nodeLinker node-modules instead of PnP.
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, appendFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -27,5 +27,4 @@ if (existsSync(yarnrc)) {
   if (!existsSync(join(dir, release[1]))) throw new Error("no bin/yarn.js in @yarnpkg/cli-dist " + release[2]);
   if (process.argv.includes("--node-modules")) appendFileSync(yarnrc, "nodeLinker: node-modules\n");
 }
-if (cmds.includes("corepack/dist/")) cpSync(join(dirname(process.execPath), "../lib/node_modules/corepack"), join(dir, "corepack"), { recursive: true });
-console.log(dir + ": " + name + "; node test/run.mjs --project " + dir + " " + join(src, "cmds.json") + (name === "npm-ws" ? " --with-npm" : ""));
+console.log(dir + ": " + name + "; node test/run.mjs --project " + dir + " " + join(src, "cmds.json") + (/\$NPM|\$COREPACK/.test(cmds) ? " --with-npm" : ""));
