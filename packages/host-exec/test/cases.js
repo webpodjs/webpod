@@ -16,6 +16,9 @@ const largeModules = (() => {
   return { esm, sync, cjs };
 })();
 
+// TypeScript modules of every format for the esm-typescript cases.
+const TS_FILES = {"a.ts":"const x: number = 41;\ninterface P { a: string }\nexport const p: P = { a: 'b' };\nconsole.log('ts ok', x + 1, p.a);\n","b.cts":"const y: string = 'cjs';\nmodule.exports = { y };\nconsole.log('cts ok', y);\n","c.mts":"import { p } from './a.ts';\nimport b from './b.cts';\nconst n: number = 1;\nconsole.log('mts', p.a, b.y, n);\n","d.ts":"const z: number = 5;\nmodule.exports = { z };\nconsole.log('d cjs', z);\n","mod/package.json":"{\"type\":\"module\"}\n","mod/e.ts":"import { y } from '../b.cts';\nexport const e: string = 'e';\nconsole.log('e', e, y);\n","main.mjs":"const m = await import('./a.ts');\nconsole.log('imported', m.p.a);\nconst { createRequire } = await import('node:module');\nconsole.log('required', createRequire(import.meta.url)('./b.cts').y);\nconst d = await import('./d.ts');\nconsole.log('d named', d.z, d.default.z);\nconst e = await import('./mod/e.ts');\nconsole.log('e named', e.e);\n","req.cjs":"const a = require('./a.ts');\nconsole.log('req esm', a.p.a);\nconst e = require('./mod/e.ts');\nconsole.log('req e', e.e);\n","hook.mjs":"import { registerHooks } from 'node:module';\nregisterHooks({ load(url, context, next) { const r = next(url, context); if (url.endsWith('.ts')) console.log('load', url.slice(url.lastIndexOf('/') + 1), r.format); return r; } });\nconst m = await import('./a.ts');\nconsole.log('hooked', m.p.a);\nconst e = await import('./mod/e.ts');\nconsole.log('hooked e', e.e);\n"};
+
 export const cases = [
   // ---- node -e / -p ----
   { name: "eval", args: ["-e", "console.log(1 + 1, 'two')"], stdout: "2 two\n" },
@@ -280,6 +283,14 @@ export const cases = [
   { name: "esm-tla", files: { "main.mjs": "const v = await new Promise((r) => setTimeout(() => r('awaited'), 5)); console.log(v)" }, args: ["main.mjs"], stdout: "awaited\n" },
   { name: "esm-dynamic-from-cjs", files: { "main.js": "import('./m.mjs').then((m) => console.log(m.default, m.x))", "m.mjs": "export default 'dyn'; export const x = 42;" }, args: ["main.js"], stdout: "dyn 42\n" },
   { name: "esm-type-module", files: { "package.json": "{ \"type\": \"module\" }", "main.js": "import { x } from './dep.js'; console.log(x, typeof require)", "dep.js": "export const x = 'type-module';" }, args: ["main.js"], stdout: "type-module undefined\n" },
+  // TypeScript (type stripping, node 22.18+): .ts / .mts / .cts as node's get_format has them (a .ts outside a "type"
+  // scope by its syntax once stripped), from import(), as the main module, through require(esm) and load hooks (
+  // tsdown's config, node a.ts printed nothing).
+  { name: "esm-typescript", files: TS_FILES, args: ["main.mjs"], stdout: lines("ts ok 42 b", "imported b", "cts ok cjs", "required cjs", "d cjs 5", "d named 5 5", "e e cjs", "e named e") },
+  { name: "esm-typescript-main", files: TS_FILES, args: ["a.ts"], stdout: "ts ok 42 b\n" },
+  { name: "esm-typescript-mts-main", files: TS_FILES, args: ["c.mts"], stdout: lines("ts ok 42 b", "cts ok cjs", "mts b cjs 1") },
+  { name: "esm-typescript-require-esm", files: TS_FILES, args: ["req.cjs"], stdout: lines("ts ok 42 b", "req esm b", "cts ok cjs", "e e cjs", "req e e") },
+  { name: "esm-typescript-hooks", files: TS_FILES, args: ["hook.mjs"], stdout: lines("load a.ts module-typescript", "ts ok 42 b", "hooked b", "load e.ts module-typescript", "cts ok cjs", "e e cjs", "hooked e e") },
   // import() in code that did not come from a module file: new Function (prettier's bin), -e, vm with the main loader.
   // ... relative to the script that made the function, not the cwd (prettier: bin/prettier.cjs imports ../internal/cli.mjs)
   { name: "esm-import-in-function-relative", files: { "bin/run.cjs": "const load = new Function('m', 'return import(m)'); load('../lib/x.mjs').then((m) => { console.log(m.default); setTimeout(() => load('../lib/x.mjs').then((m) => console.log('later', m.default)), 5) })", "lib/x.mjs": "export default 'lib';" }, args: ["bin/run.cjs"], stdout: "lib\nlater lib\n" },
