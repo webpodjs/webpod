@@ -596,8 +596,10 @@ export class P9Vfs {
     this.freeFids.push(fid);
     if (created) { this.named(key); return { fid: cfid, qid: new Dec(lcreate).qid() }; }
     if (create) { if (!this.lerror(clone)) this.clunk(cfid); else this.freeFids.push(cfid); }
-    // Not there, and not created: the plain errors when the walk stopped at a known directory or file.
-    if (!(flags & O.CREAT) && (this.lerror(walk)?.code === "ENOENT" || qids.length < rest.length)) {
+    // Not there, and not created: the plain errors when the walk stopped at a known directory or file. Another error of
+    // the walk (EACCES: a directory it may not search) is the component-by-component path's.
+    const werr = this.lerror(walk);
+    if (!(flags & O.CREAT) && (werr ? werr.code === "ENOENT" : qids.length < rest.length)) {
       const last = qids[qids.length - 1];
       throw this.err(qids.length && !(last.type & QTDIR) ? 20 : 2);
     }

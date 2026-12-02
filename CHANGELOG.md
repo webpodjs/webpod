@@ -184,6 +184,11 @@ every commit.
   Linux's path walk (resolve's `isFile` takes ENOENT and ENOTDIR for "not there" and threw the EACCES).
   The fix is in the FS Worker.
 
+- **Host processes: EACCES in a directory they may not search**: a process of a user
+  other than root that opened or read a file in a directory it may not search (`fs.openSync`,
+  `fs.readFileSync` of `dir/file` with `dir` 0700 and another user's) got ENOENT instead of EACCES
+  (`fs.statSync` had it right): an open in one round trip took any error of its walk for "not there".
+
 - **A host process writing thousands of files no longer ends the guest agent's session**:
   the workspace's changes go to the guest's replay in batches, and the one of `npm ci` replacing a
   large `node_modules` (16k paths, 1.6 MB) was above the agent's frame limit: the agent ended its
