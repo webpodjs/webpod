@@ -33,7 +33,8 @@ export const MARKER = "// webpod:tool ";
 // Packages without a manifest of their own: what wpm knows of them (homescoop's recipes; R3-B §4.1). The file is the
 // package's own; the recipe is saved as webpod.json next to its package.json when installed.
 export const RECIPES = {
-  "pandoc-wasm": { abi: "wasip1", commands: { pandoc: { wasm: "src/pandoc.wasm", cwd: "argv" } } },
+  // pandoc 3.10's wasm takes its working directory from PWD: cwd "chdir".
+  "pandoc-wasm": { abi: "wasip1", commands: { pandoc: { wasm: "src/pandoc.wasm" } } },
   "@yowasp/clang": { abi: "node", commands: { clang: { main: "lib/api.js" } } },
 };
 

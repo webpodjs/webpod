@@ -69,6 +69,8 @@ module.exports = function run(launcher, command) {
     if (plan.guestRun === "path") die(127, command + ": this runs in the guest, which has no " + command + " of its own on PATH" + (plan.guest ? " (" + plan.guest + ")" : "") + "; install the guest's (apk add " + command + ")");
   } else {
     const unmet = Object.keys(plan.needs).filter((k) => plan.needs[k] && !host.caps?.[k]);
+    // JSPI: the guest's node has none either, so no fallback.
+    if (unmet.includes("jspi")) die(126, command + ": needs WebAssembly JSPI (WebAssembly.Suspending), which this browser has not");
     const why = plan.guest ?? (plan.abi === "wasix-lite" && !host.caps?.wasixLite ? "the wasix-lite abi" : unmet.length ? command + "'s needs (" + unmet.join(", ") + ")" : null);
     if (why) {
       // Nothing happened yet: the controller runs it again from the start in the guest (boot.js's fallback).

@@ -800,7 +800,8 @@ async function boot(m) {
   // What wpm's runner (src/tools/run.cjs) finds in a host process: the host's means for a tool's wasm (what it
   // cannot give, the tool's manifest sends to the guest) and the page's shared Modules.
   Object.defineProperty(globalThis, Symbol.for("webpod.host"), {
-    value: Object.freeze({ caps: Object.freeze({ stdin: false, net: false, spawn: false, threads: false, wasixLite: false }), wasmModule: (key, compile) => host.wasmModule(key, compile) }),
+    // jspi: this Worker's engine has JavaScript Promise Integration, the browser's.
+    value: Object.freeze({ caps: Object.freeze({ stdin: false, net: false, spawn: false, threads: false, wasixLite: false, jspi: typeof WebAssembly.Suspending === "function" && typeof WebAssembly.promising === "function" }), wasmModule: (key, compile) => host.wasmModule(key, compile) }),
     configurable: true,
   });
   // A wasm build of host-exec's next to this Worker (the controller's HOST_ASSETS: sqlite3.wasm, brotli.wasm,
