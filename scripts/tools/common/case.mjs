@@ -10,7 +10,7 @@
 // manifest. serve: { cmd, port } is a server the case's commands talk to: started first (after the case's prepare
 // commands), in the background, until its port takes connections, and ended after them.
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -62,6 +62,7 @@ if (mode === "wasm-run" && plan(JSON.parse(arg), process.cwd()).node) {
       if (p.endsWith("/")) mkdirSync(f, { recursive: true }); // a directory
       else if (typeof v === "string") writeFileSync(f, v);
       else if (v.symlink !== undefined) symlinkSync(v.symlink, f);
+      else if (v.mode !== undefined) { writeFileSync(f, v.content ?? ""); chmodSync(f, v.mode); } // { content, mode }
     }
   };
   mkdirSync(dir, { recursive: true });
