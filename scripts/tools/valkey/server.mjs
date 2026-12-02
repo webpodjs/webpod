@@ -1,11 +1,15 @@
 #!/usr/bin/env node
 // valkey-server / redis-server of @webpodjs/tool-valkey: Valkey (its wasm, valkey-wasm's node:net bridge) with
-// redis-server's command line: [config file] [--option value ...]. The port and the addresses to bind are the
-// bridge's; the other options are given to the running server (CONFIG SET), and one it cannot take stops it, as a bad
-// configuration stops redis-server. No persistence: it has no fork (save and appendonly are off).
+// redis-server's command line: [config file] [--option value ...], which Valkey takes as valkey-server does (wasi.patch:
+// the bridge's port and address after them). Its files are the pod's, from this working directory (dir ./: dump.rdb,
+// saved at its save points, SAVE, BGSAVE and SHUTDOWN, in this process: no fork; loaded at the start); no AOF.
+// SIGTERM / SIGINT shut it down as valkey-server's (saving if it has save points), as SHUTDOWN does.
 import { readFileSync } from "node:fs";
-import net from "node:net";
-import { ValkeyServer } from "./valkey-bridge.mjs";
+
+// (node's warning that WASI is experimental is not the server's to say)
+const warn = process.emitWarning;
+process.emitWarning = (w, ...rest) => { if (!/\bWASI\b/.test(String(w?.message ?? w))) warn.call(process, w, ...rest); };
+const { ValkeyServer } = await import("./valkey-bridge.mjs");
 
 const VERSION = "9.1.1";
 const argv = process.argv.slice(2);
@@ -36,6 +40,7 @@ if (argv[0] && !argv[0].startsWith("--")) {
   }
   i = 1;
 }
+const fileOpts = opts.length;
 for (; i < argv.length; i++) {
   if (!argv[i].startsWith("--")) fatal("Invalid option '" + argv[i] + "'");
   const name = argv[i].slice(2).toLowerCase(), vals = [];
@@ -44,48 +49,30 @@ for (; i < argv.length; i++) {
 }
 
 let port = 6379, host = "127.0.0.1";
-const later = [];
-// What has no meaning here (no fork, no files, no threads) is taken and ignored, as the bridge's own configuration is.
-const IGNORED = new Set(["daemonize", "supervised", "pidfile", "logfile", "syslog-enabled", "io-threads", "save", "appendonly", "dir", "dbfilename", "appendfilename", "protected-mode", "always-show-logo", "include"]);
 for (const [name, vals] of opts) {
   if (name === "port") port = Number(vals[0]);
   else if (name === "bind") host = vals.map((v) => v.replace(/^-/, "")).find((v) => v !== "::1" && v !== "::") ?? "127.0.0.1";
   else if (name === "daemonize" && /^yes$/i.test(vals[0] ?? "")) fatal("daemonize yes: webpod runs the server in this process");
-  else if (!IGNORED.has(name)) later.push([name, vals]);
+  else if (name === "appendonly" && /^yes$/i.test(vals[0] ?? "")) process.stderr.write("WARNING: appendonly yes is not supported here (an AOF's rewrite forks): the data is saved as RDB snapshots\n");
 }
 if (!Number.isInteger(port) || port < 0 || port > 65535) fatal("Invalid port");
 if (host === "*") host = "0.0.0.0";
 
-const server = new ValkeyServer({ port, host, wasmPath: new URL("../bin/valkey.wasm", import.meta.url).pathname });
+const server = new ValkeyServer({
+  port, host, wasmPath: new URL("../bin/valkey.wasm", import.meta.url).pathname,
+  // (a configuration from stdin, read here: its directives as options)
+  args: argv[0] === "-" ? [...opts.slice(0, fileOpts).flatMap(([n, v]) => ["--" + n, ...v]), ...argv.slice(1)] : argv,
+  env: { PWD: process.cwd() }, preopens: { "/": "/" },
+  onExit: (code) => process.exit(code),
+});
 await server.start();
 
-// The other options, as CONFIG SET on a connection of its own.
-if (later.length) {
-  const sock = net.connect(port, host === "0.0.0.0" ? "127.0.0.1" : host);
-  let buf = Buffer.alloc(0);
-  const replies = [];
-  let wake = null;
-  sock.on("data", (d) => {
-    buf = Buffer.concat([buf, d]);
-    for (let nl; (nl = buf.indexOf("\r\n")) >= 0; ) { replies.push(buf.subarray(0, nl).toString()); buf = buf.subarray(nl + 2); }
-    wake?.();
-  });
-  await new Promise((ok, no) => { sock.once("connect", ok); sock.once("error", no); });
-  for (const [name, vals] of later) {
-    const args = ["CONFIG", "SET", name, vals.join(" ")];
-    sock.write("*" + args.length + "\r\n" + args.map((a) => "$" + Buffer.byteLength(a) + "\r\n" + a + "\r\n").join(""));
-    while (!replies.length) await new Promise((ok) => { wake = ok; });
-    const r = replies.shift();
-    if (r.startsWith("-")) { await server.stop(); fatal("'" + name + " " + vals.join(" ") + "': " + r.slice(1)); }
-  }
-  sock.end();
-}
-
-const stop = async (sig) => {
+let signaled = false;
+const stop = (sig, n) => {
+  if (signaled) process.exit(1);
+  signaled = true;
   process.stdout.write(process.pid + ":signal-handler Received " + sig + " scheduling shutdown...\n");
-  await server.stop();
-  process.stdout.write(process.pid + ":M Valkey is now ready to exit, bye bye...\n");
-  process.exit(0);
+  server.signal(n);
 };
-process.on("SIGINT", () => stop("SIGINT"));
-process.on("SIGTERM", () => stop("SIGTERM"));
+process.on("SIGINT", () => stop("SIGINT", 2));
+process.on("SIGTERM", () => stop("SIGTERM", 15));

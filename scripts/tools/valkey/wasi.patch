@@ -1,0 +1,217 @@
+diff --git a/bridge/valkey-server.ts b/bridge/valkey-server.ts
+index d6838c9..9689688 100644
+--- a/bridge/valkey-server.ts
++++ b/bridge/valkey-server.ts
+@@ -38,6 +38,13 @@ export interface ValkeyServerOptions {
+   host?: string;
+   /** Override the path to valkey.wasm. Defaults to the bundled build. */
+   wasmPath?: string;
++  /** valkey-server's own arguments (a config file, --option value ...), before the bridge's (reactor.c). */
++  args?: string[];
++  /** The WASI environment and preopened directories (where the RDB file is). */
++  env?: Record<string, string>;
++  preopens?: Record<string, string>;
++  /** Valkey exited (SHUTDOWN, a bad configuration): its exit code; the server is stopped. */
++  onExit?: (code: number) => void;
+ }
+ 
+ /** The reactor entry points exported by valkey.wasm (see src/wasi/reactor.c). */
+@@ -46,6 +53,7 @@ interface ValkeyExports extends WebAssembly.Exports {
+   rk_boot(port: number): number;
+   rk_step(): number;
+   rk_next_timeout_ms(): number;
++  rk_signal(sig: number): void;
+ }
+ 
+ /** Per-connection state: buffered inbound chunks + liveness/backpressure flags. */
+@@ -86,11 +94,26 @@ export class ValkeyServer {
+   private stepScheduled = false;
+   private closed = false;
+   private timer?: ReturnType<typeof setInterval>;
++  private options: ValkeyServerOptions;
++  private exitCode?: number;
+ 
+   constructor(options: ValkeyServerOptions = {}) {
+     this.port = options.port ?? 6379;
+     this.host = options.host ?? '127.0.0.1';
+     this.wasmPath = options.wasmPath ?? DEFAULT_WASM_PATH;
++    this.options = options;
++  }
++
++  /** A signal (SIGTERM 15, SIGINT 2) for Valkey: it shuts down as valkey-server does (saving if it has save points). */
++  signal(sig: number): void {
++    this.instance.exports.rk_signal(sig);
++    this.step();
++  }
++
++  // Valkey called exit (its proc_exit threw out of the call): the server stops, the owner hears the code.
++  private exited(): void {
++    void this.stop();
++    this.options.onExit?.(this.exitCode!);
+   }
+ 
+   private allocFd(): number {
+@@ -121,6 +144,7 @@ export class ValkeyServer {
+     try {
+       this.instance.exports.rk_step();
+     } catch (e) {
++      if (this.exitCode !== undefined) return this.exited();
+       console.error('[valkey-wasm] rk_step threw:', e);
+     }
+   }
+@@ -232,10 +256,21 @@ export class ValkeyServer {
+   /** Boot the wasm instance and start listening. Resolves once the server is live. */
+   async start(): Promise<this> {
+     const bytes = fs.readFileSync(this.wasmPath);
+-    const wasi = new WASI({ version: 'preview1', args: ['valkey-server'], env: {}, preopens: {} });
++    const wasi = new WASI({
++      version: 'preview1',
++      args: ['valkey-server', ...(this.options.args ?? [])],
++      env: this.options.env ?? {},
++      preopens: this.options.preopens ?? {},
++    });
++    const wasiImport = { ...(wasi.wasiImport as Record<string, (...a: number[]) => number>) };
++    const procExit = wasiImport.proc_exit;
++    wasiImport.proc_exit = (code: number) => {
++      this.exitCode = code;
++      return procExit(code);
++    };
+     const module = await WebAssembly.compile(bytes);
+     const imports: WebAssembly.Imports = {
+-      wasi_snapshot_preview1: wasi.wasiImport as unknown as WebAssembly.ModuleImports,
++      wasi_snapshot_preview1: wasiImport as unknown as WebAssembly.ModuleImports,
+       host: this.hostImports() as unknown as WebAssembly.ModuleImports,
+       // Lua is built with wasm setjmp/longjmp (-wasm-enable-sjlj); its longjmp
+       // throws the `__c_longjmp` exception tag, which — as in Emscripten — is an
+@@ -247,7 +282,13 @@ export class ValkeyServer {
+       exports: ValkeyExports;
+     };
+     wasi.initialize(this.instance); // reactor: runs _initialize (ctors)
+-    this.instance.exports.rk_boot(this.port); // full Valkey init, returns (no aeMain)
++    try {
++      this.instance.exports.rk_boot(this.port); // full Valkey init, returns (no aeMain)
++    } catch (e) {
++      if (this.exitCode === undefined) throw e;
++      this.exited();
++      return this;
++    }
+ 
+     // Periodic pass for serverCron / client + blocked-client timeouts.
+     let hzMs = 100;
+diff --git a/src/src/rdb.c b/src/src/rdb.c
+index b2b7866..a1e4bf7 100644
+--- a/src/src/rdb.c
++++ b/src/src/rdb.c
+@@ -1674,6 +1674,16 @@ int rdbSaveBackground(int req, char *filename, rdbSaveInfo *rsi, int rdbflags) {
+     server.dirty_before_bgsave = server.dirty;
+     server.lastbgsave_try = time(NULL);
+ 
++#ifdef VALKEY_WASM
++    /* No fork: the save is made in this process, now, as SAVE's is. */
++    UNUSED(childpid);
++    if (rdbSave(req, filename, rsi, rdbflags) != C_OK) {
++        server.lastbgsave_status = C_ERR;
++        return C_ERR;
++    }
++    return C_OK;
++#endif
++
+     if ((childpid = serverFork(CHILD_TYPE_RDB)) == 0) {
+         int retval;
+ 
+diff --git a/src/src/server.c b/src/src/server.c
+index 705c27e..aea811c 100644
+--- a/src/src/server.c
++++ b/src/src/server.c
+@@ -3065,10 +3065,16 @@ void initServer(void) {
+      * at 3 GB using maxmemory with 'noeviction' policy'. This avoids
+      * useless crashes of the instance for out of memory. */
+     if (server.arch_bits == 32 && server.maxmemory == 0) {
++#ifdef VALKEY_WASM
++        /* wasm32: the 3 GB limit, with the policy configured (the server is a 32-bit build, not a 32-bit host's). */
++        serverLog(LL_NOTICE, "wasm32: no memory limit set, setting a 3 GB maxmemory limit.");
++        server.maxmemory = 3072LL * (1024 * 1024); /* 3 GB */
++#else
+         serverLog(LL_WARNING, "Warning: 32 bit instance detected but no memory limit set. Setting 3 GB maxmemory limit "
+                               "with 'noeviction' policy now.");
+         server.maxmemory = 3072LL * (1024 * 1024); /* 3 GB */
+         server.maxmemory_policy = MAXMEMORY_NO_EVICTION;
++#endif
+     }
+ 
+     if (scriptingEngineManagerInit() == C_ERR) {
+diff --git a/src/src/util.c b/src/src/util.c
+index 5c7cd5a..1b81b1e 100644
+--- a/src/src/util.c
++++ b/src/src/util.c
+@@ -1256,6 +1256,8 @@ sds getAbsolutePath(char *filename) {
+ long getTimeZone(void) {
+ #if defined(__linux__) || defined(__sun)
+     return timezone;
++#elif defined(__wasi__)
++    return 0; /* (UTC: WASI has no time zone, and gettimeofday leaves tz as it was) */
+ #else
+     struct timezone tz;
+ 
+diff --git a/src/wasi/reactor.c b/src/wasi/reactor.c
+index 1464776..8e93d8c 100644
+--- a/src/wasi/reactor.c
++++ b/src/wasi/reactor.c
+@@ -11,6 +11,7 @@
+ #include "ae.h"
+ #include <stdio.h>
+ #include <string.h>
++#include <wasi/api.h>
+ 
+ extern int main(int argc, char **argv);
+ 
+@@ -18,24 +19,42 @@ __attribute__((export_name("rk_boot")))
+ int rk_boot(int port) {
+     static char portbuf[16];
+     snprintf(portbuf, sizeof portbuf, "%d", port);
+-    /* Dev-server config: no persistence (no fork), no threads, no
+-     * daemonize/pidfile, listen only on loopback via the host bridge. */
+-    char *argv[] = {
+-        "valkey-server",
++    /* valkey-server's own arguments (a config file, --option value ...: the WASI
++     * argv after argv[0]), then the bridge's, which win: the port and address it
++     * listens on, and what this build has not (AOF, whose rewrite forks; threads;
++     * daemonize; a log file: the log is stdout). RDB saves run in-process (rdb.c). */
++    char *fixed[] = {
+         "--port", portbuf,
+         "--bind", "127.0.0.1",
+-        "--save", "",
+         "--appendonly", "no",
+         "--protected-mode", "no",
+         "--daemonize", "no",
+         "--io-threads", "1",
+         "--logfile", "",
+-        NULL
+     };
+-    int argc = (int)(sizeof(argv) / sizeof(argv[0])) - 1;
++    size_t nfixed = sizeof(fixed) / sizeof(fixed[0]);
++    __wasi_size_t n = 0, size = 0;
++    if (__wasi_args_sizes_get(&n, &size) != 0) n = 0;
++    char **wargv = calloc(n + 1, sizeof(char *));
++    char *wbuf = malloc(size + 1);
++    if (n && __wasi_args_get((uint8_t **)wargv, (uint8_t *)wbuf) != 0) n = 0;
++    char **argv = calloc(n + nfixed + 2, sizeof(char *));
++    int argc = 0;
++    argv[argc++] = "valkey-server";
++    for (size_t i = 1; i < n; i++) argv[argc++] = wargv[i];
++    for (size_t i = 0; i < nfixed; i++) argv[argc++] = fixed[i];
++    argv[argc] = NULL;
+     return main(argc, argv);
+ }
+ 
++/* A signal of the host's (SIGTERM, SIGINT), taken as valkey-server's handler
++ * takes it: a shutdown at the next serverCron. */
++__attribute__((export_name("rk_signal")))
++void rk_signal(int sig) {
++    server.shutdown_asap = 1;
++    server.last_sig_received = sig;
++}
++
+ /* One non-blocking pass of the event loop. Returns the number of events
+  * processed (0 means idle). */
+ __attribute__((export_name("rk_step")))

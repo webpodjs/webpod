@@ -617,6 +617,200 @@
         "SET",
         "k"
       ]
+    },
+    {
+      "name": "save-on-sigterm",
+      "serve": {
+        "cmd": [
+          "valkey-server",
+          "--port",
+          "16430"
+        ],
+        "port": 16430
+      },
+      "before": [
+        [
+          "valkey-cli",
+          "-p",
+          "16430",
+          "SET",
+          "k",
+          "persisted"
+        ],
+        [
+          "valkey-cli",
+          "-p",
+          "16430",
+          "RPUSH",
+          "l",
+          "a",
+          "b",
+          "c"
+        ]
+      ],
+      "cmd": [
+        "valkey-cli",
+        "-p",
+        "16430",
+        "DBSIZE"
+      ],
+      "restart": [
+        [
+          "valkey-cli",
+          "-p",
+          "16430",
+          "GET",
+          "k"
+        ],
+        [
+          "valkey-cli",
+          "-p",
+          "16430",
+          "LRANGE",
+          "l",
+          "0",
+          "-1"
+        ]
+      ]
+    },
+    {
+      "name": "shutdown",
+      "serve": {
+        "cmd": [
+          "valkey-server",
+          "--port",
+          "16431"
+        ],
+        "port": 16431
+      },
+      "before": [
+        [
+          "valkey-cli",
+          "-p",
+          "16431",
+          "SET",
+          "k",
+          "v"
+        ]
+      ],
+      "cmd": [
+        "valkey-cli",
+        "-p",
+        "16431",
+        "SHUTDOWN"
+      ],
+      "restart": [
+        [
+          "valkey-cli",
+          "-p",
+          "16431",
+          "GET",
+          "k"
+        ]
+      ]
+    },
+    {
+      "name": "dir-dbfilename-bgsave",
+      "extra": {
+        "data/": ""
+      },
+      "serve": {
+        "cmd": [
+          "valkey-server",
+          "--port",
+          "16432",
+          "--dir",
+          "data",
+          "--dbfilename",
+          "my.rdb",
+          "--save",
+          ""
+        ],
+        "port": 16432
+      },
+      "before": [
+        [
+          "valkey-cli",
+          "-p",
+          "16432",
+          "SET",
+          "k",
+          "saved"
+        ]
+      ],
+      "cmd": [
+        "valkey-cli",
+        "-p",
+        "16432",
+        "BGSAVE"
+      ],
+      "restart": [
+        [
+          "valkey-cli",
+          "-p",
+          "16432",
+          "CONFIG",
+          "GET",
+          "dbfilename"
+        ],
+        [
+          "valkey-cli",
+          "-p",
+          "16432",
+          "GET",
+          "k"
+        ]
+      ]
+    },
+    {
+      "name": "no-save",
+      "serve": {
+        "cmd": [
+          "valkey-server",
+          "--port",
+          "16434",
+          "--save",
+          ""
+        ],
+        "port": 16434
+      },
+      "before": [
+        [
+          "valkey-cli",
+          "-p",
+          "16434",
+          "SET",
+          "k",
+          "gone"
+        ]
+      ],
+      "cmd": [
+        "valkey-cli",
+        "-p",
+        "16434",
+        "DBSIZE"
+      ],
+      "restart": [
+        [
+          "valkey-cli",
+          "-p",
+          "16434",
+          "GET",
+          "k"
+        ]
+      ]
+    },
+    {
+      "name": "bad-option",
+      "code": 1,
+      "stderr": true,
+      "cmd": [
+        "valkey-server",
+        "--port",
+        "16435",
+        "--nosuch",
+        "1"
+      ]
     }
   ]
 }

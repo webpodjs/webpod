@@ -1,12 +1,14 @@
-# Valkey (scripts/tools/build.sh valkey <out>): valkey-wasm's tag (Valkey 9.1.1's source with its event loop and
-# sockets bridged to the host) built by its own scripts/build.sh with our wasi-sdk (the build tree's paths out of the
-# output, the objects linked in name order), its bridge (bridge/valkey-server.ts) as JavaScript (node's type
-# stripping), and our valkey-server and valkey-cli (server.mjs, cli.mjs). --native: Valkey's own valkey-server and
-# valkey-cli of the same source, for this machine.
+# Valkey (scripts/tools/build.sh valkey <out>): valkey-wasm's tag (Valkey 9.1.1's source with its event loop and sockets
+# bridged to the host) with wasi.patch (RDB saves in the process, valkey-server's arguments and files, exit and signals
+# for the bridge, UTC), built by its own scripts/build.sh with our wasi-sdk (the build tree's paths out of the output,
+# the objects linked in name order, with the crt's working directory), its bridge (bridge/valkey-server.ts) as
+# JavaScript (node's type stripping), and our valkey-server and valkey-cli (server.mjs, cli.mjs). --native: Valkey's own
+# valkey-server and valkey-cli of the same source, for this machine.
 src=$WORK/valkey-wasm
 fetch_git https://github.com/michaelkremenetsky/valkey-wasm v0.1.1 60e471dae1e5a37c58bc7a38352c7045c2f1ff3b "$src"
-sed -i -e 's#^  -O2 -fno-strict-aliasing#  -O2 -ffile-prefix-map=$ROOT=/build -fno-strict-aliasing#' -e 's#"\$OUT"/obj/\*\.o#$(LC_ALL=C ls "$OUT"/obj/*.o)#' "$src/scripts/build.sh"
-grep -q 'ffile-prefix-map' "$src/scripts/build.sh" || die "valkey: scripts/build.sh is not as expected"
+git -C "$src" apply "$TOOLS/valkey/wasi.patch"
+sed -i -e 's#^  -O2 -fno-strict-aliasing#  -O2 -ffile-prefix-map=$ROOT=/build -fno-strict-aliasing#' -e 's#"\$OUT"/obj/\*\.o#$(LC_ALL=C ls "$OUT"/obj/*.o) "$CRT_CWD"#' "$src/scripts/build.sh"
+grep -q 'ffile-prefix-map' "$src/scripts/build.sh" && grep -q 'CRT_CWD' "$src/scripts/build.sh" || die "valkey: scripts/build.sh is not as expected"
 (cd "$src" && WASI_SDK=$WASI_SDK bash scripts/build.sh > "$WORK/build.log" 2>&1) || { tail -40 "$WORK/build.log"; cat "$src/build/compile.err" "$src/build/link.err" | tail -40; exit 1; }
 cp "$src/build/valkey.wasm" "$PKG/bin/valkey.wasm"
 mkdir -p "$PKG/lib"
