@@ -17,6 +17,12 @@ every commit.
   has a handler for (watch mode's SIGTERM). Difference: what a test writes itself, and its warnings, can
   come at another place among the reporter's lines (`docs/host-exec.md`, "Known gaps").
 
+- **Host processes: CommonJS apps start faster**: an app of 200 modules took 314 ms in Chromium, 469
+  in Firefox, 404 in WebKit; 257, 368 and 331 ms now (native node: 48 ms); jest 29's first run of a test file 1.75,
+  2.52 and 2.06 s, now 1.37, 1.89 and 1.79 s. A module's file is read in one 9P round trip instead of three, and the
+  CJS loader's lookups (package.json up a module's path, extensions, index files) are answered from directory
+  listings (`docs/host-exec.md`, "Performance").
+
 - **Host processes: big ES modules load faster**: pnpm 11's `--version` (its 16 MB `dist/pnpm.mjs`)
   took 3.9 s in Chromium, 5.7 s in Firefox, 4.9 s in WebKit; 2.1, 3.1 and 2.4 s now, and 1.0, 1.4 and 1.1 s once its
   rewrite is cached (native node: 0.4 s). An ES module's dependencies become their blob: URLs in one pass over its
