@@ -181,6 +181,8 @@ interface Layout {
   bootSnapshots: string[];
   /** Host shares an image declares (build.json `shares`, `webpod-build build --share`): its FS Worker serves them. */
   shares: Record<string, string[]>;
+  /** Tool packages an image's pods get launchers for (build.json `tools`, `webpod-build build --tools`). */
+  tools: Record<string, unknown[]>;
   /** Vite's base, ending in "/": the preview service worker's scope. */
   root: string;
   /** URL prefix, ending in "/". */
@@ -241,11 +243,13 @@ function layout(o: WebpodPluginOptions, config: ResolvedConfig): Layout {
     .filter(([, dir]) => existsSync(join(resolve(config.root, dir), "boot", "boot.json")))
     .map(([name]) => name);
   // build.json's shares: the 9P devices of the image's boot snapshot besides the workspace (webpod-home, webpod-tmp).
-  const shares: Record<string, string[]> = {};
+  // build.json's tools: wpm's launchers for its pods (bootPod's tools).
+  const shares: Record<string, string[]> = {}, tools: Record<string, unknown[]> = {};
   for (const [name, dir] of Object.entries(o.images ?? {})) {
     try {
-      const b = JSON.parse(readFileSync(join(resolve(config.root, dir), "build.json"), "utf8")) as { shares?: unknown };
+      const b = JSON.parse(readFileSync(join(resolve(config.root, dir), "build.json"), "utf8")) as { shares?: unknown; tools?: unknown };
       if (Array.isArray(b.shares) && b.shares.length) shares[name] = b.shares.filter((x): x is string => typeof x === "string");
+      if (Array.isArray(b.tools) && b.tools.length) tools[name] = b.tools;
     } catch {
       // no build.json: no shares
     }
@@ -253,6 +257,7 @@ function layout(o: WebpodPluginOptions, config: ResolvedConfig): Layout {
   return {
     bootSnapshots,
     shares,
+    tools,
     root,
     prefix,
     mounts,
@@ -505,6 +510,7 @@ function client(l: Layout): string {
         manifestUrl: `${l.prefix}images/${n}/root.erofs.wpim`,
         ...(l.bootSnapshots.includes(n) ? { boot: `${l.prefix}images/${n}/boot/` } : {}),
         ...(l.shares[n] ? { shares: l.shares[n] } : {}),
+        ...(l.tools[n] ? { tools: l.tools[n] } : {}),
       },
     ]),
   );
@@ -602,6 +608,8 @@ export async function bootPod(options = {}) {
   // cold if anything does not match: engine, memory, cmdline, devices, image).
   const bootSnapshot = (options.boot ?? (image.boot && at(image.boot))) || undefined;
   const noNet = options.network === false || !urls.netWorker;
+  // The image's tools (build.json): their launchers, downloaded on first use; options.tools replaces them.
+  const tools = options.tools ?? image.tools;
   if (exec) {
     return Pod.boot({
       executionOrigin,
@@ -620,6 +628,7 @@ export async function bootPod(options = {}) {
         onConsole: options.onConsole,
       },
       hostExec,
+      tools,
     });
   }
   return Pod.boot({
@@ -641,6 +650,7 @@ export async function bootPod(options = {}) {
       onConsole: options.onConsole,
     },
     hostExec,
+    tools,
   });
 }
 `;

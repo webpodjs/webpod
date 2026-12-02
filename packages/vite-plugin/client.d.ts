@@ -53,6 +53,8 @@ declare module "virtual:webpod" {
     onConsole?: (bytes: Uint8Array) => void;
     /** Pod.boot's `hostExec` (experimental: node on the host; needs `fs: { workspace: { localPaths: [] } }`). */
     hostExec?: import("@webpodjs/sdk").HostExecOptions;
+    /** Pod.boot's `tools`: launchers for these tool packages, downloaded on first use (default: the image's build.json `tools`). */
+    tools?: import("@webpodjs/sdk").ToolLock[];
   }
 
   export function bootPod(options?: BootPodOptions): Promise<Pod>;

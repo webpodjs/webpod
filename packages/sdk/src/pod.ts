@@ -41,6 +41,7 @@ import { HostExecController, type HostExecSide, type PodHostExec } from "./host-
 import { engineFromSpecs } from "./exec/options.js";
 import { bootRemote } from "./exec/client.js";
 import { VERSION } from "./version.js";
+import { podTools, type PodTools } from "./tools.js";
 
 /**
  * The SDK's own execution origin for this version (docs/deploy.md, "Execution origin"): where pods
@@ -145,6 +146,7 @@ export class Pod {
   readonly id = randomId();
   #backend: PodBackend;
   #hostExec: HostExecSide;
+  #tools: PodTools | null = null;
   #disposed = false;
 
   /**
@@ -183,6 +185,20 @@ export class Pod {
   }
 
   static async boot(options: BootOptions = {}): Promise<Pod> {
+    const pod = await Pod.#boot(options);
+    // Launchers for the tools the app (or its image's build.json) names, downloaded on first use.
+    if (options.tools?.length) {
+      try {
+        await pod.tools.register(options.tools);
+      } catch (e) {
+        await pod.dispose().catch(() => {});
+        throw e;
+      }
+    }
+    return pod;
+  }
+
+  static async #boot(options: BootOptions): Promise<Pod> {
     // Host processes run in an execution origin unless the app says where (false: this page).
     const defaulted = options.executionOrigin === undefined && options.hostExec?.node === true && options.backend === undefined && Pod.defaultExecutionOrigin !== false;
     const execution = defaulted ? Pod.defaultExecutionOrigin : options.executionOrigin;
@@ -229,6 +245,12 @@ export class Pod {
       throw e;
     }
     return new Pod(config, backend, hostExec);
+  }
+
+  /** Tool packages (wpm): command-line tools built for WebAssembly, run on the host with hostExec. */
+  get tools(): PodTools {
+    this.#check();
+    return (this.#tools ??= podTools((command, args, options) => this.exec(command, args, options)));
   }
 
   /** Host node processes (experimental; `Pod.boot({ hostExec: { node: true } })`). */
