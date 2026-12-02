@@ -41,13 +41,13 @@ every commit.
   `@next/swc-wasm-nodejs` is installed, and `next dev --experimental-https` gets a self-signed
   certificate for localhost instead of mkcert's. The bench's app in Playwright's Chromium: `next build`
   35 s (76 min in the guest), `next start` answering 20 requests at once in 3.1 s, `next dev` 17 s to
-  its pages, each request with its own headers and cookies. Tailwind as create-next-app 16 sets it
-  up works on the host too: Turbopack loaders in `next.config` (`turbopack.rules`), which webpack
-  would leave out (its CSS unstyled, no error), become webpack rules of their own (its project
-  without `cacheComponents`: `next build` 45 s with its styles, 40 minutes in the guest). Rules
-  webpack cannot have (a `condition`, `as` another type of file) run `next dev` and `next build` in
-  the guest instead, with Turbopack, and `webpod:` says why, as `cacheComponents` does, whose
-  prerendering does not run on the host yet ("Known gaps").
+  its pages, each request with its own headers and cookies. create-next-app 16's default project
+  (tailwind, `cacheComponents`) builds and runs on the host: `next build` 44 s with its styles (40
+  minutes in the guest), `next dev` 19 s to its page. Its tailwind comes through Turbopack loaders
+  in `next.config` (`turbopack.rules`), which webpack would leave out (its CSS unstyled, no error):
+  host mode gives them to webpack as rules of its own. Rules webpack cannot have (a `condition`,
+  `as` another type of file) run `next dev` and `next build` in the guest instead, with Turbopack,
+  and `webpod:` says why.
 
 - **Host processes: V8 coverage**: `@vitest/coverage-v8`, jest's
   v8 provider and c8 run on the host. The code compiled while precise coverage is on (`node:inspector`'s

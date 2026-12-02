@@ -18,8 +18,7 @@
 // loader is a webpack loader), where they are a glob and loaders. Where they are not (a condition, as
 //     another type of file), next dev and build run in the guest instead (WEBPOD_NODE=guest, a child of this process
 //     through guestRun's script), with Turbopack, unless webpack has what they do (tailwind: a PostCSS config; other
-//     loaders: next.config's webpack). @tailwindcss/turbopack without a PostCSS config or rules counts too, and so do
-// cacheComponents, experimental.ppr and experimental.dynamicIO until (their prerendering fails on the host).
+//     loaders: next.config's webpack). @tailwindcss/turbopack without a PostCSS config or rules counts too.
 //     nextProject reads the text (next.config.ts is not run): a config it misjudges runs in the guest, slower;
 //     --webpack keeps next on the host without the rules.
 //   prisma (the CLI): before generate, validate, format, migrate, db, version and init it makes sure the schema-engine
@@ -97,9 +96,7 @@ function ruleEntries(body) {
 // config.js has the place it hooks into (hookable). The loaders webpack would leave out: tailwind's without a PostCSS
 // config (@tailwindcss/postcss is webpack's then), the others without next.config's own webpack (a function there is
 // taken to add them). Without rules, @tailwindcss/turbopack in package.json's dependencies and no PostCSS config
-// sends next to the guest; and so do cacheComponents (experimental.ppr, experimental.dynamicIO), whose prerendering
-// runs its stages in timers that host mode's loop runs without the microtasks between them (drop these three
-// when it is merged).
+// sends next to the guest.
 function nextProject(dir, vfs, hookable) {
   const at = (n) => (dir === "/" ? "" : dir) + "/" + n;
   let pkg = {};
@@ -138,11 +135,6 @@ function nextProject(dir, vfs, hookable) {
   } else if (!rules && { ...pkg.dependencies, ...pkg.devDependencies }[TAILWIND_TURBOPACK] && !postcss) {
     why.push(TAILWIND_TURBOPACK + " without a PostCSS config, which webpack leaves out");
     fix = "give tailwind a PostCSS config (postcss.config.mjs with @tailwindcss/postcss)";
-  }
-  const prerender = [/\bcacheComponents\s*:\s*true\b/.test(text) && "cacheComponents", /\bppr\s*:\s*(?:true\b|["'`]incremental["'`])/.test(text) && "experimental.ppr", /\bdynamicIO\s*:\s*true\b/.test(text) && "experimental.dynamicIO"].filter(Boolean);
-  if (prerender.length) {
-    why.push((why.length && rules ? "its " : config + "'s ") + prerender.join(", ") + ", whose prerendering host mode does not run yet (docs/host-exec.md, Known gaps)");
-    fix = null;
   }
   return { guest: why.length ? { text: why.join(", and "), fix } : null, rules: !why.length && translated.size ? [...translated] : null };
 }
