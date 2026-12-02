@@ -103,6 +103,15 @@ export function simpleCommand(s) {
   return words.length ? words : null;
 }
 
+// A shell script that only execs a command of fixed words with its own arguments: yarn berry's PATH wrappers (node,
+// yarn, run and its packages' bins: `#!/bin/sh` then `exec "<file>" '<word>'... "$@"`). Its command's words, else null.
+// sh would exec that command: run directly, it is the same process tree minus one guest sh.
+export function execWrapper(text) {
+  const lines = text.split("\n").slice(1).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+  const m = lines.length === 1 && /^exec[ \t]+(.+?)[ \t]+"\$@"$/.exec(lines[0]);
+  return m ? simpleCommand(m[1]) : null;
+}
+
 const dec = new TextDecoder();
 function shebang(head) {
   if (!head || head[0] !== 0x23 || head[1] !== 0x21) return null;
@@ -171,6 +180,12 @@ export function route({ file, args, env, cwd }, { fs, execPath, wasm, substitute
   const head = fs.head(path, 256);
   const sb = shebang(head);
   if (sb) {
+    const text = SHELLS.has(base(sb[0])) && head.length < 256 ? dec.decode(head) : SHELLS.has(base(sb[0])) ? fs.text(path) : null;
+    const words = text && text.length < 4096 ? execWrapper(text) : null;
+    if (words) {
+      const r = route({ file: words[0], args: [...words, ...args.slice(1)], env, cwd }, { fs, execPath, wasm, substitute, listed }, depth + 1);
+      return r.kind === "guest" ? guest(r.reason) : { ...r, via: "exec wrapper" };
+    }
     if (base(sb[0]) !== "node") return guest("interpreter " + sb[0]);
     return node([execPath, ...sb.slice(1), path, ...args.slice(1)]);
   }
