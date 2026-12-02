@@ -125,7 +125,7 @@ impls.contextify = (ctx, b, ref) => {
       const params = args.slice(0, -1).map(String), body = args.length ? String(args[args.length - 1]) : "";
       // Its syntax errors as Function's.
       new RealmFunction(...params, body);
-      let code = body;
+      let code = ctx.acf?.rewrite(body) ?? body;
       if (DIRECT_EVAL.test(code)) { try { code = directEvals(code, parse(code, { allowReturnOutsideFunction: true })); } catch {} }
       const make = new RealmFunction(...SCOPES, "with (__wp_vm_free) with (__wp_vm_global) with (__wp_vm_lex) return function anonymous(" + params.join(",") + "\n) {\n" + code + "\n}");
       const fn = make(...this.scopes);
