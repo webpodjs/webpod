@@ -16,6 +16,13 @@ every commit.
   now waits for the replays under it, and a request that fails with `ENOTEMPTY` that way goes again
   after the replay, as one that met a replayed path with `ENOENT` already did.
 
+- **The snapshot store after a boot in a Safari private window**: where the snapshot
+  store is in IndexedDB (Safari private windows, WebKit temporary profiles: no OPFS sync handles),
+  everything a FS Worker did with it after a boot snapshot's import failed with "The database
+  connection is closing": a second import (another boot of the image), storing the downloaded RAM
+  after the resume (a warning; the next boot downloaded it again), memory snapshots. Since v0.2.0 the import reads the RAM back on another handle of the store, and that handle closed the
+  connection they share when it went. The connection is closed when its last handle goes now.
+
 ## v0.2.2 (2026-12-02)
 
 A fix release for one bug of host processes: a host process that writes thousands of files at once

@@ -799,7 +799,7 @@ async function run() {
     const importMs = performance.now() - t;
     check("boot snapshot imported", imp.type === "boot-snapshot" && imp.info.meta.kind === "boot" && imp.fetchedBytes > 0, imp.type === "error" ? imp : { fetched: imp.fetchedBytes });
     const again = await wk.request({ type: "fetch-boot-snapshot", url: "/fixture/boot/", name: "boot1" }, (m) => m.type === "boot-snapshot" || m.type === "error");
-    check("re-import only refetches the device state", again.type === "boot-snapshot" && again.fetchedBytes === hdr.devstate.size, again.fetchedBytes);
+    check("re-import only refetches the device state", again.type === "boot-snapshot" && again.fetchedBytes === hdr.devstate.size, again.type === "boot-snapshot" ? { fetched: again.fetchedBytes, devstate: hdr.devstate.size } : again);
     const bmeta = { ...hdr.binding };
     delete bmeta.image; // the worker adds the root image it serves
     const bcheck = await wk.request({ type: "memory-snapshot-check", name: "boot1", meta: bmeta }, (m) => m.type === "memory-snapshot-check");
