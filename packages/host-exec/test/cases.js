@@ -628,6 +628,7 @@ export const cases = [
   { name: "esm-detect-hashbang-cjs", files: { "main.mjs": "import t from './bin/tool'; import u from './lib/u.js'; console.log(t, u)", "bin/tool": "#!/usr/bin/env node\nmodule.exports = 'cjs tool';", "lib/u.js": "#!/usr/bin/env node\nmodule.exports = 'cjs u';" }, args: ["main.mjs"], stdout: "cjs tool cjs u\n" },
 
   // ---- fs over 9P ----
+  { name: "fs-open-after-child-create", files: { "t.js": "const fs = require('fs'), cp = require('child_process');\n// a lookup that found nothing, then a child makes the file: the parent opens it (create-expo-app's template)\nfs.mkdirSync('d');\nconsole.log('before', fs.existsSync('d/f.txt'), fs.existsSync('g.txt'));\ncp.execFileSync(process.execPath, ['-e', \"require('fs').writeFileSync('d/f.txt', 'from the child'); require('fs').writeFileSync('g.txt', 'g')\"]);\nconsole.log('sync', fs.readFileSync('d/f.txt', 'utf8'), fs.readFileSync('g.txt', 'utf8'));\nfs.promises.readFile('d/f.txt', 'utf8').then((s) => { console.log('async', s); fs.createReadStream('g.txt', 'utf8').on('data', (x) => console.log('stream', x)); });\n" }, args: ["t.js"], stdout: "before false false\nsync from the child g\nasync from the child\nstream g\n" },
   {
     name: "fs-sync",
     files: { "in.txt": "seed" },
