@@ -64,7 +64,7 @@ writeFileSync(join(pkg, "README.md"), [
   "",
   "Commands: " + cmds.map((c) => "`" + c + "`").join(", ") + ".",
   "",
-  "How it differs from upstream's own builds (WASI preview 1 has no processes, signals or sockets):",
+  "How it differs from upstream's own builds" + (wasip1 ? " (WASI preview 1 has no processes, signals or sockets):" : ":"),
   "",
   ...tool.notes.map((n) => "- " + n),
   "",

@@ -45,7 +45,10 @@ unpack https://www.php.net/distributions/php-8.4.28.tar.gz deffc88c60fcfb99f683a
 cp "$php_src/LICENSE" "$PKG/licenses/PHP-LICENSE"
 # GPL-2.0-or-later (php-wasm): the complete source next to the package (scripts/tools/README.md, "GPL software")
 fetch https://codeload.github.com/WordPress/wordpress-playground/tar.gz/refs/tags/v3.1.67 297d0c1a0b500404d08092f5bed417f1e7610ee948f14ec1d5eacefe23e37724 wordpress-playground-3.1.67.tar.gz > /dev/null
-source_offer wordpress-playground-3.1.67.tar.gz php-8.4.28.tar.gz
+# (the npm tarballs as fetched, Composer's phar, WordPress Playground's tag with php-wasm's build, PHP's release)
+source_offer @php-wasm-node-3.1.67.tgz @php-wasm-universal-3.1.67.tgz @php-wasm-util-3.1.67.tgz @php-wasm-logger-3.1.67.tgz \
+  @php-wasm-stream-compression-3.1.67.tgz @php-wasm-node-8-4-3.1.67.tgz ws-8.21.0.tgz ini-4.1.2.tgz wasm-feature-detect-1.8.0.tgz \
+  composer-2.11.3.phar composer-2.11.3-LICENSE wordpress-playground-3.1.67.tar.gz php-8.4.28.tar.gz
 if [ -n "$NATIVE" ]; then
   case $(uname -m) in x86_64) a=x86_64 s=1aeed5bc7967977ca5b1da7163acd91bf9ba3ac56037045d4e91ee2ff2712bb7 ;; aarch64 | arm64) a=aarch64 s=0978d89157292bcc9268a34a73a4d5d2793f8dff1403b5138a94d2af6b7a09b0 ;; *) die "php: no static-php-cli build for $(uname -m)" ;; esac
   unpack_file() { t=$(fetch "$1" "$2" "$3"); mkdir -p "$4" && tar -xzf "$t" -C "$4"; }
