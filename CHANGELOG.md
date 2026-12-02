@@ -95,6 +95,23 @@ every commit.
   installed by npm. The `node-fast` image's fallback table has `nx` (its wasm build has no
   `WorkspaceContext`).
 
+- **Host processes: TypeScript type stripping, got, docusaurus, expo**:
+  `.ts`, `.mts` and `.cts` modules run with their types stripped, as node 22's default type
+  stripping runs them (from `import()`, as the main module, through `require()` and load hooks;
+  `node a.ts` printed nothing), and what it refuses (`enum`, `namespace`, parameter properties,
+  TypeScript under `node_modules`) fails with node's errors. got 11 and later and http2-wrapper
+  load (`internalBinding('js_stream')`: every process requiring got fell back) and their HTTPS
+  requests work; TLS over a stream that is no socket is not supported (Known gaps). rspack's wasm
+  build gets the project's browserslist configuration and its threads are `worker_threads` threads
+  (a context module of 2,000 files: 8 s, 106 s as Web Workers), napi-rs wasm threads get file system
+  results of any size (docusaurus 3.10's start and build), `@swc/html` runs as `@swc/html-wasm`,
+  `expo start` runs without its mDNS announcement (host processes have no UDP: Known gaps), and on
+  WebKit and Firefox `Date.parse` and `new Date(string)` read the strings V8 reads that the engine
+  refuses (`2019-05-28Z`: docusaurus's blog archive failed on WebKit). A file another process
+  made after a lookup here found it missing opens (create-expo-app's template was ENOENT). The
+  `node-fast` image's fallback table has `gatsby` (lmdb, its datastore, has no wasm build; slow in
+  the guest: Known gaps).
+
 ### Changed
 
 - **Previews on an origin of their own are at its root**: with `{id}` in the relay's

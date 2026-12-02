@@ -367,6 +367,10 @@ The task that closes one updates this list when it is merged:
   `ERR_WEBPOD_HOST_UNSUPPORTED`: uncaught, the process falls back (to the guest before its side effects, else
   exit 70); one that catches it goes on as it does without UDP (Expo's dev server exited 1 at its mDNS
   announcement, which "Package adjustments" turns off).
+- gatsby runs in the guest, all of it (the `node-fast` image's fallback table): its datastore is lmdb, a native
+  addon with no wasm build, whose failed load its CLI catches itself ("Gatsby may not be installed", exit 1), so
+  no fallback could start from the host. In the guest `gatsby develop` and `gatsby build` take many minutes: a
+  starter's develop had no page after 300 s, its build had not ended after 900 s (native: 21 s and 51 s).
 - TLS over a stream that is no socket (`new tls.TLSSocket(duplex)`, `tls.connect({ socket: duplex })`) fails
   as unsupported: host mode's TLS is the net Worker's, on its sockets. Such a stream itself works
   (`JSStreamSocket`: http2-wrapper, got 11 and later).
