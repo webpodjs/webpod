@@ -7,8 +7,8 @@
 // Each command is a child process with pipes for its stdio, as a shell's would be; the wasm's is this script again
 // (wasm-run), which runs it on node:wasi (webpod's WASI in host mode) as the package's manifest says, or an abi "node"
 // command's main as a node program. This is only the tests' runner: webpod's own (wpm's launchers) comes with the
-// manifest. serve: { cmd, port } is a server the case's commands talk to: started first, in the background, until its
-// port takes connections, and ended after them.
+// manifest. serve: { cmd, port } is a server the case's commands talk to: started first (after the case's prepare
+// commands), in the background, until its port takes connections, and ended after them.
 import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
@@ -84,6 +84,11 @@ if (mode === "wasm-run" && plan(JSON.parse(arg), process.cwd()).node) {
     if (r.error) throw r.error;
     return { code: r.status ?? 128 + 9, out: r.stdout.toString(), err: r.stderr.toString() };
   };
+  // prepare: commands run before the server (its data directory's initialization), each to succeed.
+  for (const b of c.prepare ?? []) {
+    const r = run(b);
+    if (r.code !== 0) { console.error("prepare " + JSON.stringify(b) + ": exit " + r.code + "\n" + r.err); process.exit(100); }
+  }
   // serve: the server, up once its port takes a connection (60 s at most).
   if (c.serve) {
     const [file, argv, argv0] = command(c.serve.cmd);
