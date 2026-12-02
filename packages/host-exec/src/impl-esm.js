@@ -751,10 +751,11 @@ Object.assign(impls, {
 
     // ---- the rewrite of a big ES module (64 KB and more), kept in the AsyncLocalStorage rewrite's cache (impl-acf.js:
     // /workspace/.webpod/cache/acf/v<ACF_VERSION>, WEBPOD_ACF_CACHE) as e<ESM_REWRITE_VERSION>-<size>-<hash>:
-    // pnpm 11's dist/pnpm.mjs (16 MB) is parsed in about 0.9 s. The hash: of the file's URL, size, mtime and inode, and
-    // whether AsyncLocalStorage is on; a hit is the rewritten text, once the file's first and last 4 KB are what they were
-    // and its dependencies resolve to what they did (the URLs in it). Not with loader hooks (the source is theirs, not
-    // the file's) nor precise coverage. ESM_REWRITE_VERSION goes up with any change to what the rewrite makes. ----
+    // pnpm 11's dist/pnpm.mjs (16 MB) is parsed in about 0.9 s. The hash: of the file's URL, size, mtime, ctime and inode
+    // (a write keeps the size and an mtime set back, cp -p's, but not the ctime), and whether AsyncLocalStorage is on; a
+    // hit is the rewritten text, whole (its length), once the file's first and last 4 KB are what they were and its
+    // dependencies resolve to what they did (the URLs in it). Not with loader hooks (the source is theirs, not the
+    // file's) nor precise coverage. ESM_REWRITE_VERSION goes up with any change to what the rewrite makes. ----
     const ESM_REWRITE_VERSION = 1;
     const rewriteCache = (() => {
       const MIN = 64 * 1024, PROBE = 4096, PREFIX = "e" + ESM_REWRITE_VERSION + "-";
@@ -767,7 +768,7 @@ Object.assign(impls, {
         let st;
         try { st = vfs.stat(path, true); } catch { return null; }
         if (st.isDir || st.size < MIN) return null;
-        return { path, size: st.size, key: PREFIX + st.size + "-" + cache().hash(url + "\0" + st.size + "\0" + st.mtimeMs + "\0" + (st.ino ?? "") + "\0" + (ctx.acf.enabled ? 1 : 0)) };
+        return { path, size: st.size, key: PREFIX + st.size + "-" + cache().hash(url + "\0" + st.size + "\0" + st.mtimeMs + "\0" + st.ctimeMs + "\0" + (st.ino ?? "") + "\0" + (ctx.acf.enabled ? 1 : 0)) };
       };
       const probe = (f) => {
         const fd = vfs.open(f.path, 0, 0);
@@ -786,7 +787,7 @@ Object.assign(impls, {
         if (all !== undefined) {
           try {
             const nl = all.indexOf("\n"), head = JSON.parse(all.slice(0, nl));
-            if (head.probe === probe(f) && head.deps.every(([spec, attrs, dep]) => { const a = attrs ? JSON.parse(attrs) : undefined; return canonical(resolve(spec, url, a), a) === dep; })) hit = { ...head, text: all.slice(nl + 1) };
+            if (head.length === all.length - nl - 1 && head.probe === probe(f) && head.deps.every(([spec, attrs, dep]) => { const a = attrs ? JSON.parse(attrs) : undefined; return canonical(resolve(spec, url, a), a) === dep; })) hit = { ...head, text: all.slice(nl + 1) };
           } catch {}
         }
         loaded.set(url, hit);
@@ -797,7 +798,7 @@ Object.assign(impls, {
         pruned = true;
         const dir = cache().dir();
         if (!dir) return;
-        try { for (const [n, t] of vfs.readdir(dir)) if (t !== "dir" && /^\.?e\d+-\d+-[0-9a-f]{16}(?:\.\d+)?$/.test(n) && !n.replace(/^\./, "").startsWith(PREFIX)) try { vfs.unlink(dir + "/" + n); } catch {} } catch {}
+        try { for (const [n, t] of vfs.readdir(dir)) if (t !== "dir" && /^\.?e\d+-\d+-[0-9a-f]{16}(?:\.\d+){0,2}$/.test(n) && !n.replace(/^\./, "").startsWith(PREFIX)) try { vfs.unlink(dir + "/" + n); } catch {} } catch {}
       };
       /** url's module rewritten: from the cache, else rewritten (and kept when it is big enough). */
       const rewritten = (url) => {
@@ -812,7 +813,7 @@ Object.assign(impls, {
           return hit.text;
         }
         const info = {}, text = rewrite(url, textOf(url), info);
-        cache().write(f.key, JSON.stringify({ ...info, probe: probe(f) }) + "\n" + text);
+        cache().write(f.key, JSON.stringify({ ...info, probe: probe(f), length: text.length }) + "\n" + text);
         if (!pruned) prune();
         esmStats.stored++;
         return text;

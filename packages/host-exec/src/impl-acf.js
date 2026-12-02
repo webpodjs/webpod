@@ -90,7 +90,8 @@ impls.webpod_acf = (ctx) => {
     if (cacheOk === false) return;
     try {
       if (!cacheOk) { let p = ""; for (const c of cacheDir.split("/").filter(Boolean)) { p += "/" + c; try { vfs().mkdir(p, 0o755); } catch {} } cacheOk = true; prune(); }
-      const tmp = cacheDir + "/." + key + "." + (ctx.host.pid ?? 0);
+      // Per writer: a process's threads may write the same file at once.
+      const tmp = cacheDir + "/." + key + "." + (ctx.host.pid ?? 0) + (ctx.host.thread ? "." + ctx.host.thread.tid : "");
       const fd = vfs().open(tmp, 0o1101, 0o644);
       try { const b = new TextEncoder().encode(text); vfs().write(fd, b, 0, b.length, 0); } finally { vfs().close(fd); }
       vfs().rename(tmp, cacheDir + "/" + key);
@@ -98,7 +99,7 @@ impls.webpod_acf = (ctx) => {
   };
   // Other versions' directories (v4, ...) and the files of before them (v4s-..., .v4m-....<pid>): only names of ours,
   // whatever else $WEBPOD_ACF_CACHE holds stays.
-  const OLD = /^(?:v\d+|\.?v\d+[ms]-\d+-[0-9a-f]{16}(?:\.\d+)?)$/;
+  const OLD = /^(?:v\d+|\.?v\d+[ms]-\d+-[0-9a-f]{16}(?:\.\d+){0,2})$/;
   const removeTree = (p) => {
     let entries;
     try { entries = vfs().readdir(p); } catch { return; }

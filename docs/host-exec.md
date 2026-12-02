@@ -449,7 +449,7 @@ node's lib as the SDK passes it; ms):
 
 An ES module of 64 KB and more is rewritten once (`src/impl-esm.js`, its rewrite cache): the next processes take its
 rewrite from the AsyncLocalStorage rewrite's cache directory (`e<n>-<size>-<hash>` files there, the hash of its path,
-size, mtime and inode) when its first and last 4 KB and what its imports resolve to are what they were.
+size, mtime, ctime and inode) when its first and last 4 KB and what its imports resolve to are what they were.
 
 Firefox 159: spawn → first render 4.95, 5.66 s on the host
 (guest: 174, 186 s), HMR 95, 106 ms (guest: 2.79, 2.87 s). There host processes' JavaScript runs
