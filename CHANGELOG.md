@@ -4,7 +4,15 @@ All packages, the engine and the built-in images share one version (`docs/releas
 release's notes on GitHub are its section here (`scripts/release/changelog.mjs`); `git log` has
 every commit.
 
-## Unreleased
+## v0.2.3 (2026-12-02)
+
+A fix release for four bugs 0.2.0 has: with a process in the guest watching the project, a host
+`npm ci` could fail (ENOTEMPTY, or exit 70 when its file system session failed); in Safari private
+windows the snapshot store stopped working after the first boot snapshot's import; and a host
+process's stat cache could keep a file another process made missing, or one through a symlink
+stale. The FS Worker (its wasm too) and host-exec change. The engine is v0.2.2's, file for file,
+but its manifest's build commit, and every image's boot snapshot is bound to this engine; as every
+release, memory snapshots are bound to the engine build, so v0.2.2's do not resume.
 
 ### Fixed
 
@@ -31,6 +39,18 @@ every commit.
   process made, wrote or removed the file under its directory's own name:
   `fs.existsSync('link/f')` stayed false after `fs.writeFileSync('dir/f')`, a read of `link/f`
   failed with `ENOENT` (pnpm's `node_modules` are links). Both follow those changes now.
+
+### Known issues
+
+- **Host processes: a react-router 7 build with tailwind 4 fails**, as in 0.2.2: tailwind's
+  `@tailwindcss/oxide` scans in napi-rs threads, whose wasm 0.2's host processes do not start
+  ("Invalid wasm source" in a thread): `react-router build` exits 1 with an incomplete
+  `build/client`. 0.3.0 runs it; `WEBPOD_NODE=guest` runs the build in the guest.
+- **A host `npm ci` can still fail while a guest process watches the project**: with a large
+  backlog of the guest's replays (the removal of a big `node_modules` replayed for a watcher there,
+  one started with `WEBPOD_NODE=guest`, @parcel/watcher in the guest), one host `npm ci` in several
+  can fail with ENOTEMPTY (5 of 6 passed; 0.2.2: 1 of 6). Stopping the watcher for the install avoids
+  it.
 
 ## v0.2.2 (2026-12-02)
 
