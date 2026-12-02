@@ -133,7 +133,7 @@ export function createWasi(o) {
     fd_fdstat_get: wrap((fd, p) => {
       const f = get(fd); if (!f) return E.BADF;
       const d = dv();
-      d.setUint8(p, f.kind === "dir" ? FT.dir : f.kind === "file" ? FT.file : FT.char);
+      d.setUint8(p, f.kind === "dir" ? FT.dir : f.kind === "file" && !f.char ? FT.file : FT.char);
       d.setUint16(p + 2, (f.append ? 1 : 0) | (f.nonblock ? 4 : 0), true);
       d.setBigUint64(p + 8, ALL_RIGHTS, true); d.setBigUint64(p + 16, ALL_RIGHTS, true);
     }),
@@ -194,7 +194,7 @@ export function createWasi(o) {
       const write = (rights & 0x40n) !== 0n || (oflags & 9) !== 0; // fd_write right, creat/trunc
       const h = o.fs.open(path, { read: true, write, create: !!(oflags & 1), excl: !!(oflags & 4), trunc: !!(oflags & 8), follow });
       const nfd = nextFd++;
-      fds.set(nfd, { kind: "file", h, pos: 0, append: !!(fdflags & 1), path });
+      fds.set(nfd, { kind: "file", h, pos: 0, append: !!(fdflags & 1), path, char: st?.type === "char" });
       dv().setUint32(out, nfd, true);
     }),
     path_readlink: wrap((fd, p, n, buf, len, usedPtr) => { const t = enc.encode(o.fs.readlink(join(dirPath(fd), str(p, n)))); const k = Math.min(t.length, len); u8().set(t.subarray(0, k), buf); dv().setUint32(usedPtr, k, true); }),

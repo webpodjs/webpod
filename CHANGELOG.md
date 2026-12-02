@@ -8,6 +8,11 @@ every commit.
 
 ### Added
 
+- **Host processes: `/dev` and the root's listing**: `/dev/null`, `zero`, `random`,
+  `urandom` and `tty` (the process's terminal, else ENXIO) for node's fs and WASI programs (the read-only tree had
+  no `/dev`), and `fs.readdirSync('/')` lists the mounts (`workspace`, `root`, `tmp`, `dev`) besides `usr`:
+  php-wasm walks the root and found none of them.
+
 - **Host processes: `node --test` and `node --watch`**: node:test's runner and watch mode
   run on the host instead of in the guest. `--test` with its options (`--test-reporter`, `--test-name-pattern`,
   `--test-only`, `--test-concurrency`, `--experimental-test-isolation`, `--experimental-test-coverage`,...)

@@ -133,8 +133,8 @@ async function boot(m) {
       if (!r.ok) throw new Error("node-lib.json: HTTP " + r.status);
       return r.json();
     })).then((x) => (mark("lib"), x));
-  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute }, { unixClient }] = await Promise.all(
-    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
+  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute }, { unixClient }, { devVfs }] = await Promise.all(
+    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js", "./dev-vfs.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
   mark("modules");
   const errmap = new Map(NodeRef.uv.errmap); // [-errno, [name, message]]
@@ -473,17 +473,25 @@ async function boot(m) {
     if (host.stdinBlocked()) wantStdin(buf.length);
     return stdinPipe.read(buf, false);
   };
-  host.vfs = new MountVfs([...(m.mounts ?? []).map(p9mount), { prefix: "/", vfs: roTree(m.tree ?? null, { execPath: EXEC_PATH, onWrite: (p) => host.listened || host.forceFallback?.("writing " + p + ", outside the host's shares,") }) }], stdio);
+  // The browser's (node's bootstrap puts its own on the global); through a private buffer: getRandomValues takes no view
+  // of shared memory (a wasm program's).
+  const hostCrypto = globalThis.crypto;
+  const outsideShares = (p) => host.listened || host.forceFallback?.("writing " + p + ", outside the host's shares,");
+  // /dev's devices (dev-vfs.js): its terminal is the process's (a read of it is one of stdin's).
+  const dev = devVfs({ host, readTty: (buf) => (host.tty[0] && stdinPipe ? readBlocking(buf) : 0), random: (buf) => { for (let i = 0; i < buf.length; i += 65536) { const b = new Uint8Array(Math.min(65536, buf.length - i)); hostCrypto.getRandomValues(b); buf.set(b, i); } }, onWrite: outsideShares });
+  host.vfs = new MountVfs([...(m.mounts ?? []).map(p9mount), { prefix: "/dev", vfs: dev }, { prefix: "/", vfs: roTree(m.tree ?? null, { execPath: EXEC_PATH, onWrite: outsideShares }) }], stdio);
   // What changes a file system is a side effect (an open for writing or creating included); what fails changed nothing
-  // (the read-only tree's onWrite comes before its EROFS).
+  // (the read-only tree's onWrite comes before its EROFS). /dev's devices change nothing (a write of /dev/tty is output,
+  // host.write's).
+  const devFd = (fd) => host.vfs.fds.get(fd)?.v === dev;
   for (const k of ["write", "writeBehind", "mkdir", "mknod", "rmdir", "unlink", "symlink", "chmod", "chown", "utimes", "rename", "link", "copyFile", "fchmod", "fchown", "futimes", "ftruncate"]) {
     const f = host.vfs[k];
-    host.vfs[k] = function (...a) { const r = f.apply(this, a); if (!(k === "write" && a[0] <= 2)) host.effects = true; return r; };
+    host.vfs[k] = function (...a) { const r = f.apply(this, a); if (!(k === "write" && (a[0] <= 2 || devFd(a[0])))) host.effects = true; return r; };
   }
   const writing = (flags) => (flags & 3) !== 0 || (flags & 0o1100) !== 0;
   const open = host.vfs.open, begin = host.vfs.begin;
-  host.vfs.open = function (p, flags, mode) { const fd = open.call(this, p, flags, mode); if (writing(flags)) host.effects = true; return fd; };
-  host.vfs.begin = function (op, ...a) { if ((op === "open" && writing(a[1])) || op === "mkdir" || op === "mkdirp" || op === "rename") host.effects = true; return begin.call(this, op, ...a); };
+  host.vfs.open = function (p, flags, mode) { const fd = open.call(this, p, flags, mode); if (writing(flags) && !devFd(fd)) host.effects = true; return fd; };
+  host.vfs.begin = function (op, ...a) { if ((op === "open" && writing(a[1]) && !/^\/dev\/[^/]+$/.test(a[0])) || op === "mkdir" || op === "mkdirp" || op === "rename") host.effects = true; return begin.call(this, op, ...a); };
 
   // ---- ESM: every module of a graph becomes a blob: URL, dependencies first (design §6 serves them from a
   // Service Worker instead; that loader replaces host.importModule / host.moduleUrl). A cycle cannot be one (a blob's
