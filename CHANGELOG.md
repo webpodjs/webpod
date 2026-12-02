@@ -32,6 +32,14 @@ every commit.
   `/workspace/.webpod/cache/acf/v<n>`. An async function's `toString()` shows the rewrite, and a stack
   frame on a line with an `await` has another column than in node (`docs/host-exec.md`).
 
+- **Host processes: V8 coverage**: `@vitest/coverage-v8`, jest's
+  v8 provider and c8 run on the host. The code compiled while precise coverage is on (`node:inspector`'s
+  `Profiler`, or `NODE_V8_COVERAGE` from the start) is instrumented to count what V8 counts, at
+  V8's ranges and with its function names, and reported as V8 does; stacks and `toString()` show the
+  file's code. The bench's vitest and jest coverage reports are the guest's (4 s and 2 s on the host,
+  about 125 s each in the guest); instrumented code runs slower (vitest on unjs's tests: 13.4 s with
+  coverage, 10.9 s without). Other inspector methods fall back (`docs/host-exec.md`, "Coverage").
+
 ## v0.2.0 (2026-12-02)
 
 Host processes: `node`, `npm` and `npx` can run in the browser's own JavaScript engine instead of
