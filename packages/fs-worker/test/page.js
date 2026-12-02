@@ -597,7 +597,7 @@ async function run() {
   await bfs.rename("/workspace/big/m0.bin", "/workspace/big/renamed.bin");
   check("large files written in parallel read back", sameBytes(await bfs.readFile("/workspace/big/m39.bin"), pattern(20039, 39)) &&
     sameBytes(await bfs.readFile("/workspace/big/renamed.bin"), pattern(20000, 0)));
-  const held = (await wk.request({ type: "stats" }, (m) => m.type === "stats")).workspace;
+  const held = await workspaceStats(wk);
   check("the worker reports what it holds for objects being created, and failed OPFS calls", !wsPersistent ||
     (held?.bufferedPeak > 0 && held.bufferedMax >= 32 << 20 && held.failures?.remove >= 0 && typeof held.failures.openLast === "string"), held);
   bfs.close();
@@ -632,7 +632,7 @@ async function run() {
   // Other browsers (and WebKit without createWritable) create objects with sync access handles.
   const wcUa = navigator.userAgent;
   const wcWritable = wsPersistent && /AppleWebKit/.test(wcUa) && !/Chrome\/|Chromium\//.test(wcUa) && typeof FileSystemFileHandle.prototype.createWritable === "function";
-  const wcStats = async () => (await wk.request({ type: "stats" }, (m) => m.type === "stats")).workspace;
+  const wcStats = () => workspaceStats(wk);
   const wcUsage = async () => (await navigator.storage.estimate()).usage;
   const NWC = 20, wbytes = 40000;
   const wcFs = createWorkspaceFs((() => { const ch = new MessageChannel(); wk.w.postMessage({ type: "fs-port", port: ch.port2 }, [ch.port2]); return ch.port1; })(), { onPageChanges: () => {} });
@@ -744,12 +744,19 @@ async function run() {
   // sweep frees the chunks no snapshot refers to.
   if (wsPersistent) {
     const opfs = await navigator.storage.getDirectory();
+    // A pod's sweep may delete chunks while this lists them (the third pod's, below): an entry gone meanwhile is not
+    // there (Firefox's iteration hands out entries a removeEntry took since; their getFile is a NotFoundError).
+    const gone = (e) => (e?.name === "NotFoundError" ? null : Promise.reject(e));
     const sharedChunks = async () => {
       const out = [];
       const d = await opfs.getDirectoryHandle("webpod-snapshot-chunks").catch(() => null);
       for await (const [, sh] of d?.entries() ?? []) {
         if (sh.kind !== "directory") continue;
-        for await (const [n, f] of sh.entries()) if (f.kind === "file" && (await f.getFile()).size > 0) out.push(n);
+        try {
+          for await (const [n, f] of sh.entries()) if (f.kind === "file" && ((await f.getFile().catch(gone))?.size ?? 0) > 0) out.push(n);
+        } catch (e) {
+          await gone(e);
+        }
       }
       return out.sort();
     };
@@ -1169,3 +1176,14 @@ async function hostShares(image, opfs) {
 // JavaScriptCore's DOMExceptions have an empty stack: their message then.
 window.result = run().catch((e) => ({ ok: false, error: String(e?.stack || e?.message || e), checks }));
 window.result.then((r) => (document.getElementById("out").textContent = JSON.stringify(r, null, 2)));
+
+// The FS Worker's workspace stats: undefined while a request holds the workspace (its content store's background
+// work, WorkspaceFs.contentStats), so asked again until they come.
+async function workspaceStats(wk) {
+  for (let i = 0; i < 250; i++) {
+    const s = (await wk.request({ type: "stats" }, (m) => m.type === "stats")).workspace;
+    if (s) return s;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  return undefined;
+}
