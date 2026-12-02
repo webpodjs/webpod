@@ -59,6 +59,14 @@ const runA = async (label, f) => { try { log(label, await f()); } catch (e) { lo
   for (const s of ["$2b$ 4$abcdefghijklmnopqrstuu", "$2b$+4$abcdefghijklmnopqrstuu", "$2b$4x$abcdefghijklmnopqrstuu", "$1$04$abcdefghijklmnopqrstuu", "$2b$-4$abcdefghijklmnopqrstuu"]) run("bcrypt salt " + JSON.stringify(s), () => b.hashSync("x", s));
   run("bcrypt getRounds loose", () => ["$2b$05", "$2b$5$x", "$3b$05$", "$2b$+5$", "$2b$-4$x", "$$"].map((h) => { try { return b.getRounds(h); } catch (e) { return e.message; } }));
 
+  //: asynchronous hashes at once (a Worker pool on the host): each callback gets its own.
+  await runA("bcrypt concurrent", async () => {
+    const hs = await Promise.all(Array.from({ length: 12 }, (_, i) => b.hash("pw" + i, "$2b$05$abcdefghijklmnopqrstuu")));
+    const cs = await Promise.all(hs.map((h, i) => b.compare("pw" + (i % 3 ? i : i + 1), h)));
+    const cb = await new Promise((res) => { let n = 0; const out = []; for (let i = 0; i < 6; i++) b.compare("pw" + i, hs[i], (err, ok) => { out[i] = String(err) + ok; if (++n === 6) res(out.join(",")); }); });
+    return [hs.map((h) => h.slice(29, 35)).join(","), cs.join(","), cb, b.compareSync("pw3", hs[3])];
+  });
+
   const a = require("argon2");
   const s16 = Buffer.from("0123456789abcdef");
   const hex = async (o) => (await a.hash("hunter2", { raw: true, salt: s16, ...o })).toString("hex");

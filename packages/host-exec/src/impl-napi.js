@@ -111,7 +111,7 @@ impls.process_methods = (ctx, b, ref) => {
       const entry = dir + "/" + (use.entry ?? readJson(dir + "/package.json")?.main);
       ctx.host.trace?.("napi", filename + " -> " + entry);
       try {
-        module.exports = sub.loader === "bcrypt" ? bcryptBinding(ctx, Module()._load(entry, null, false)) : argon2Binding(ctx, loadNapiRs(ctx, Module(), entry, readText, readJson, false));
+        module.exports = sub.loader === "bcrypt" ? bcryptBinding(ctx, Module()._load(entry, null, false), readText(entry)) : argon2Binding(ctx, loadNapiRs(ctx, Module(), entry, readText, readJson, false));
       } catch (e) {
         if (e?.webpodSubstitute) throw fail(filename, e.message);
         throw e;

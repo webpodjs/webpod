@@ -11,6 +11,62 @@ const fallback = (ctx, what) => {
   return ctx.unsupported?.(what) ?? new Error("webpod: " + what + " is not supported in host mode");
 };
 
+// bcrypt's asynchronous hashes on Web Workers, as native's run on libuv's thread pool: UV_THREADPOOL_SIZE of
+// them (4), started as the work needs them, each running bcryptjs's hashSync on what the binding gives it. The process
+// waits for the hashes it asked for, not for the Workers (idle ones keep nothing alive). hash(pw, salt, cb) is false
+// without Workers (no bcryptjs source, a thread that cannot start one): the caller hashes on the process's thread then.
+function hashPool(ctx, source) {
+  const size = Math.max(1, Math.min(Number(ctx.host?.env?.UV_THREADPOOL_SIZE) | 0 || 4, 1024));
+  const script = source + "\n;self.onmessage = (e) => { const { id, pw, salt } = e.data; let r; try { r = { id, h: globalThis.bcrypt.hashSync(pw, salt) }; } catch (err) { r = { id, err: String((err && err.message) || err) }; } self.postMessage(r); };\n";
+  const idle = [], queue = [];
+  let started = 0, nextId = 1, broken = !source || !ctx.host?.threadWorker;
+  const done = (job, err, h) => ctx.loop.callback(() => { ctx.loop.unref(); job.cb(err, h); });
+  // A Worker that failed (it did not start): its job, and the queued ones, on the process's thread.
+  const onThread = (job) => ctx.loop.callback(() => { ctx.loop.unref(); job.thread(); });
+  const start = () => {
+    let w;
+    try { w = ctx.host.threadWorker(script); } catch { broken = true; return null; }
+    started++;
+    ctx.host.trace?.("bcrypt", "hash pool: Worker " + started + " of " + size);
+    w.onmessage = (e) => {
+      const job = w.job;
+      w.job = null;
+      idle.push(w);
+      next();
+      if (job && e.data.id === job.id) done(job, e.data.err === undefined ? undefined : new Error(e.data.err), e.data.h);
+    };
+    w.onerror = (e) => {
+      e.preventDefault?.();
+      broken = true;
+      const job = w.job;
+      w.job = null;
+      if (job) onThread(job);
+      for (const q of queue.splice(0)) onThread(q);
+    };
+    return w;
+  };
+  const next = () => {
+    while (queue.length && !broken) {
+      const w = idle.pop() ?? (started < size ? start() : null);
+      if (!w) break;
+      const job = queue.shift();
+      w.job = job;
+      w.postMessage({ id: job.id, pw: job.pw, salt: job.salt });
+    }
+    if (broken) for (const q of queue.splice(0)) onThread(q);
+  };
+  return {
+    get workers() { return started; },
+    hash(pw, salt, cb, thread) {
+      if (broken) return false;
+      ctx.loop.ref();
+      queue.push({ id: nextId++, pw, salt, cb, thread });
+      next();
+      return true;
+    },
+  };
+}
+
 // bcrypt 5.x/6.x's binding (src/bcrypt_node.cc, src/bcrypt.cc): gen_salt_sync, encrypt_sync, compare_sync,
 // get_rounds and their callback forms on bcryptjs, reading their arguments as the native code does: a salt or a
 // hash is the C string of its UTF-8 (up to a NUL); ValidateSalt's checks (a version character up to '2', minor a, b or
@@ -19,11 +75,11 @@ const fallback = (ctx, what) => {
 // a lone surrogate U+FFFD, as napi's), $2b$'s at most 72 and its NUL, $2a$'s and $2$'s length a u_int8_t (the $2a$
 // wraparound: a password of 255 bytes and more is its first (length mod 256) bytes, or its first byte again and again).
 // compare is constant-time (bcryptjs's safeStringCompare) and false for a hash it cannot take, as native's.
-// The async forms are bcryptjs's, which compute in slices between event loop turns, as native's run on the thread
-// pool. What bcryptjs cannot take, as it hashes a string's UTF-8, is HostUnsupported: a password Buffer that is not
+// The async forms run on Web Workers, as native's on the thread pool (hashPool; without them bcryptjs's slices between
+// event loop turns, on the process's thread). What bcryptjs cannot take, as it hashes a string's UTF-8, is HostUnsupported: a password Buffer that is not
 // UTF-8, a wrapped key cut in a character, a salt with characters outside bcrypt's base64 (native's hash of it reads
 // uninitialized bytes).
-export function bcryptBinding(ctx, bc) {
+export function bcryptBinding(ctx, bc, source) {
   const unsupported = (what) => fallback(ctx, "bcrypt's " + what);
   const te = new TextEncoder(), td = new TextDecoder("utf-8", { fatal: true });
   const INVALID_SALT = "Invalid salt. Salt must be in the form of: $Vers$log2(NumRounds)$saltvalue";
@@ -72,6 +128,7 @@ export function bcryptBinding(ctx, bc) {
     return [text(key.subarray(0, k || 1), "$2" + minor + "$ key of " + L + " bytes cut in a character"), "$2" + rounds, "$2" + minor];
   };
   const named = (h, prefix) => (prefix ? prefix + h.slice(2) : h);
+  const pool = hashPool(ctx, source);
   const encryptSync = (data, s) => {
     const chars = saltText(s);
     if (!chars) throw unsupported("salt with characters outside its base64");
@@ -82,7 +139,9 @@ export function bcryptBinding(ctx, bc) {
     const chars = saltText(s);
     if (!chars) throw unsupported("salt with characters outside its base64");
     const [pw, salt, prefix] = keyed(data, s, chars);
-    bc.hash(pw, salt, (err, h) => cb(err ?? undefined, err ? undefined : named(h, prefix)));
+    const got = (err, h) => cb(err ?? undefined, err ? undefined : named(h, prefix));
+    const thread = () => bc.hash(pw, salt, got);
+    if (!pool.hash(pw, salt, got, thread)) thread();
   };
   // bcryptjs's safeStringCompare, on bytes: the hash computed (ASCII) and the one given (its c_str()).
   const same = (h, given) => {
