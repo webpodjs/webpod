@@ -13,7 +13,8 @@ use std::thread;
 
 use webpod_agent_proto::{
     DEFAULT_WINDOW, ExitStatus, GuestMsg, HostMsg, MAX_CHUNK, OUTPUT_FRAME_HEADER, OutputStream,
-    PROTOCOL_VERSION, SpawnRequest, finish_output_frame, read_message, write_message,
+    PROTOCOL_VERSION, ReadFrame, SpawnRequest, finish_output_frame, read_message_or_skip,
+    write_message,
 };
 
 use crate::ca;
@@ -85,6 +86,8 @@ type Procs = Arc<Mutex<HashMap<u32, Arc<Proc>>>>;
 enum Outgoing {
     Msg(GuestMsg),
     Frame(Vec<u8>),
+    /// The session is over: the writer stops after what was queued before, and closes the transport.
+    Close,
 }
 
 /// The host has gone: nothing more can be sent.
@@ -116,8 +119,16 @@ pub fn run<R: Read, W: Write + Send + 'static>(mut reader: R, writer: W) -> io::
     let procs: Procs = Arc::default();
     let watches = Watches::default();
     let result = loop {
-        match read_message::<HostMsg, _>(&mut reader) {
-            Ok(Some(msg)) => handle(msg, &procs, &watches, &out),
+        match read_message_or_skip::<HostMsg, _>(&mut reader) {
+            Ok(Some(ReadFrame::Message(msg))) => handle(msg, &procs, &watches, &out),
+            // The session goes on (its processes too): what the frame asked for goes unanswered.
+            Ok(Some(ReadFrame::Skipped(why))) => {
+                eprintln!("webpod-agent: skipped {why}");
+                out.send(GuestMsg::Error {
+                    message: format!("skipped {why}"),
+                })
+                .ok();
+            }
             Ok(None) => break Ok(()),
             Err(e) => break Err(e),
         }
@@ -130,8 +141,11 @@ pub fn run<R: Read, W: Write + Send + 'static>(mut reader: R, writer: W) -> io::
         sys::kill(proc.pid, libc::SIGKILL as u8).ok();
         proc.windows.iter().for_each(Window::close);
     }
-    // Not joining the writer: a grandchild holding a pipe open could keep it alive indefinitely,
-    // and the host is gone anyway.
+    // The writer stops at Close, after what is queued, and closes the transport: a virtio port takes one open at a
+    // time, so the next session's open failed (EBUSY) while an output thread of a killed process still held an Out
+    // (a grandchild keeping its pipe open), and no new session said hello. Not joined: such a thread can keep
+    // writing into the channel for a long time, and the host is gone anyway.
+    out.0.send(Outgoing::Close).ok();
     drop(writer_thread);
     result
 }
@@ -141,6 +155,7 @@ fn write_loop<W: Write>(mut writer: W, rx: Receiver<Outgoing>) {
         let written = match &item {
             Outgoing::Msg(msg) => write_message(&mut writer, msg),
             Outgoing::Frame(frame) => writer.write_all(frame),
+            Outgoing::Close => return,
         };
         if written.and_then(|()| writer.flush()).is_err() {
             return;
@@ -646,5 +661,67 @@ fn output_loop(id: u32, stream: OutputStream, mut src: File, proc: &Proc, out: &
         frame.truncate(OUTPUT_FRAME_HEADER + n);
         finish_output_frame(&mut frame, id, stream);
         out.frame(frame);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// A transport's write half that says when it is dropped.
+    struct Tracked(Arc<AtomicBool>);
+    impl Write for Tracked {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Drop for Tracked {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Its frames, then the end of the stream a while later (the process has started its grandchild by then).
+    struct Then(io::Cursor<Vec<u8>>);
+    impl Read for Then {
+        fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+            let n = self.0.read(b)?;
+            if n == 0 {
+                thread::sleep(Duration::from_millis(500));
+            }
+            Ok(n)
+        }
+    }
+
+    /// A session that ends closes its transport at once, though the output thread of a process it killed still
+    /// holds an Out (a grandchild keeps the pipe open): a virtio port opens again only once closed.
+    #[test]
+    fn an_ended_session_closes_its_transport() {
+        let mut frames = Vec::new();
+        let spawn = HostMsg::Spawn(SpawnRequest {
+            id: 1,
+            command: "sh".into(),
+            args: vec!["-c".into(), "sleep 5 & echo started".into()],
+            env: vec![],
+            cwd: None,
+            pty: None,
+            user: None,
+        });
+        write_message(&mut frames, &spawn).unwrap();
+        let dropped = Arc::new(AtomicBool::new(false));
+        run(Then(io::Cursor::new(frames)), Tracked(dropped.clone())).unwrap();
+        let t = Instant::now();
+        while !dropped.load(Ordering::SeqCst) && t.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the transport is still open"
+        );
     }
 }

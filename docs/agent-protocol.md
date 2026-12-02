@@ -24,6 +24,11 @@ on disconnect it SIGKILLs the processes it started.
 
 `u32 LE length` + body; body = one tag byte + fields. Integers little-endian; strings and byte
 strings are `u32 LE length` + bytes (strings UTF-8). Body at most 1 MiB; data chunks at most 64 KiB.
+The agent skips a frame above that, or one that does not decode (an unknown tag, a short body), reading
+its body by the length and answering Error (`skipped...`): the session and its processes go on, and
+what the frame asked for is not answered. A zero length ends the session (the stream is broken). A
+Hello after the first (but the one answering a Resume) is a new session of the agent: the processes of
+the last are gone (the SDK fails what waits for them with `AGENT_RESTARTED`).
 
 | Tag | Host -> guest | Fields |
 |---|---|---|

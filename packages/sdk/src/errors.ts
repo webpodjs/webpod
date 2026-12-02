@@ -18,7 +18,8 @@ export type WebPodErrorCode =
   | "PROTOCOL"
   | "ENGINE_UNAVAILABLE"
   | "UNSUPPORTED"
-  | "DISPOSED";
+  | "DISPOSED"
+  | "AGENT_RESTARTED";
 
 export class WebPodError extends Error {
   readonly code: WebPodErrorCode;

@@ -1343,3 +1343,38 @@ fn spawn_waits_for_a_ca_install_in_progress() {
     assert_eq!(text(&run.stdout), "/etc/ssl/certs/ca-certificates.crt\n");
     std::fs::remove_dir_all(&root).ok();
 }
+
+/// A frame the agent cannot take (above MAX_FRAME; an unknown tag) is skipped with an Error: the session, and a
+/// process it runs, go on.
+#[test]
+fn bad_frames_are_skipped() {
+    use std::io::Write;
+    let mut host = Host::start();
+    let id = host.spawn("sh", &["-c", "read x; echo got $x"], |_| {});
+    let mut run = Run::default();
+    while run.pid.is_none() {
+        host.step(id, &mut run, true);
+    }
+    let big = webpod_agent_proto::MAX_FRAME + 100;
+    let mut raw = (big as u32).to_le_bytes().to_vec();
+    raw.resize(4 + big, 0x10);
+    raw.extend_from_slice(&2u32.to_le_bytes());
+    raw.extend_from_slice(&[0x7f, 0]);
+    host.tx.write_all(&raw).unwrap();
+    for want in ["above", "does not decode"] {
+        match host.recv() {
+            GuestMsg::Error { message } => assert!(
+                message.starts_with("skipped") && message.contains(want),
+                "{message}"
+            ),
+            m => panic!("expected an Error, got {m:?}"),
+        }
+    }
+    host.send(HostMsg::Stdin {
+        id,
+        data: b"it\n".to_vec(),
+    });
+    host.collect(id, &mut run);
+    assert_eq!(text(&run.stdout), "got it\n");
+    assert_eq!(run.status, Some(ExitStatus::Code(0)));
+}

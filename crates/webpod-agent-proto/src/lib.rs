@@ -1535,6 +1535,58 @@ pub fn read_message<M: Message, R: std::io::Read>(reader: &mut R) -> std::io::Re
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
+/// What [`read_message_or_skip`] read: a message, or a frame it passed over (`why`), its bytes read so that the
+/// stream stays in step.
+#[derive(Debug)]
+pub enum ReadFrame<M> {
+    Message(M),
+    Skipped(String),
+}
+
+/// As [`read_message`], but a frame above [`MAX_FRAME`] (its body read and dropped, a chunk at a time) or one that
+/// does not decode (an unknown tag, a short body) is [`ReadFrame::Skipped`] instead of an error: the length prefix
+/// is the sender's on a reliable stream, so the next frame starts after it. A zero length is still an error.
+pub fn read_message_or_skip<M: Message, R: std::io::Read>(
+    reader: &mut R,
+) -> std::io::Result<Option<ReadFrame<M>>> {
+    let mut head = [0u8; 4];
+    let mut got = 0;
+    while got < 4 {
+        match reader.read(&mut head[got..])? {
+            0 if got == 0 => return Ok(None),
+            0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            n => got += n,
+        }
+    }
+    let len = u32::from_le_bytes(head) as usize;
+    if len == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            DecodeError::BadLength(len),
+        ));
+    }
+    if len > MAX_FRAME {
+        let mut chunk = vec![0; MAX_CHUNK];
+        let mut left = len;
+        while left > 0 {
+            let n = reader.read(&mut chunk[..left.min(MAX_CHUNK)])?;
+            if n == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            left -= n;
+        }
+        return Ok(Some(ReadFrame::Skipped(format!(
+            "a frame of {len} bytes, above {MAX_FRAME}"
+        ))));
+    }
+    let mut body = vec![0; len];
+    reader.read_exact(&mut body)?;
+    Ok(Some(match M::decode_body(&body) {
+        Ok(m) => ReadFrame::Message(m),
+        Err(e) => ReadFrame::Skipped(format!("a frame of {len} bytes that does not decode ({e})")),
+    }))
+}
+
 /// Bytes of an Output frame before its data: length prefix, tag, id, stream, data length.
 pub const OUTPUT_FRAME_HEADER: usize = 4 + 1 + 4 + 1 + 4;
 
@@ -2042,6 +2094,28 @@ mod tests {
             };
             assert_eq!(frame, msg.to_frame());
         }
+    }
+
+    #[test]
+    fn frames_above_max_or_not_decoding_are_skipped() {
+        // A frame above MAX_FRAME (its body read), one with an unknown tag, then a message: the stream stays in step.
+        let mut bytes = ((MAX_FRAME + 10) as u32).to_le_bytes().to_vec();
+        bytes.extend(std::iter::repeat_n(7u8, MAX_FRAME + 10));
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        bytes.extend_from_slice(&[0x7f, 0]);
+        bytes.extend(HostMsg::CloseStdin { id: 9 }.to_frame());
+        let mut r = std::io::Cursor::new(bytes);
+        let mut next = || read_message_or_skip::<HostMsg, _>(&mut r).unwrap();
+        assert!(matches!(next(), Some(ReadFrame::Skipped(why)) if why.contains("above")));
+        assert!(matches!(next(), Some(ReadFrame::Skipped(why)) if why.contains("does not decode")));
+        assert!(matches!(
+            next(),
+            Some(ReadFrame::Message(HostMsg::CloseStdin { id: 9 }))
+        ));
+        assert!(next().is_none());
+        // A zero length is no frame: the stream is broken.
+        let mut zero = std::io::Cursor::new(vec![0, 0, 0, 0]);
+        assert!(read_message_or_skip::<HostMsg, _>(&mut zero).is_err());
     }
 
     #[test]

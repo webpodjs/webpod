@@ -347,15 +347,30 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
     watches.clear();
   };
 
+  // A hello after the first is a new session of the agent: its last one ended (a frame it could not read from an older
+  // agent, a crash) and took the processes it ran with it, and its host-mode state. That connection is over: what is
+  // pending, and what comes after, fails with AGENT_RESTARTED instead of waiting for answers that never come.
+  // But after a Resume one more may be its answer to it, before anything else (the agent's own new session said the
+  // first).
+  let greeted = false;
+  let resumeHello = options.resume === true;
   const dispatch = (msg: GuestMsg) => {
     if (msg.type === "hello") {
       if (msg.version !== PROTOCOL_VERSION) {
         shutdown(new WebPodError("UNSUPPORTED", `agent speaks protocol ${msg.version}, SDK ${PROTOCOL_VERSION}`));
         return;
       }
-      hello.resolve(msg.agent);
+      if (!greeted) {
+        greeted = true;
+        hello.resolve(msg.agent);
+      } else if (resumeHello) resumeHello = false;
+      else {
+        console.warn("webpod-agent: the guest agent started a new session: its processes ended");
+        shutdown(new WebPodError("AGENT_RESTARTED", "the guest agent restarted: the processes it ran have ended"));
+      }
       return;
     }
+    resumeHello = false;
     if (msg.type === "fsResult") {
       const pending = fsRequests.get(msg.req);
       fsRequests.delete(msg.req);
