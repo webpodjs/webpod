@@ -21,7 +21,7 @@ jobs:
     outputs:
       tags: ${{ steps.t.outputs.tags }}
     steps:
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
       - id: t
@@ -56,15 +56,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
       # rustup is on the runner; the checkout's rust-toolchain.toml picks the toolchain (build.sh adds the target).
       - env:
           TAG: ${{ matrix.tag }}
         run: scripts/oxc-wasip1/build.sh "$TAG" out
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: oxc-wasip1-${{ matrix.tag }}
           path: out/

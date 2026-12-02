@@ -14,6 +14,8 @@ tag=$1
 out=$(mkdir -p "$2" && cd "$2" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
 webpod=$(git -C "$here" rev-parse HEAD 2>/dev/null || echo unknown)
+# The packages name that commit (package.json's webpod, the README's links): this directory has to be as it has it.
+[ "$webpod" != unknown ] && [ -z "$(git -C "$here" status --porcelain -- .)" ] || { echo "$here: not as a commit has it (the packages name the commit): commit it first" >&2; exit 1; }
 case "$tag" in oxlint_v[0-9]*.[0-9]*.[0-9]*) ;; *) echo "not an oxlint release tag: $tag" >&2; exit 1 ;; esac
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -45,7 +47,9 @@ reg=$(ls -d "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/ignore-"$ignore" | head
 mkdir -p vendor && cp -R "$reg" vendor/ignore
 (cd vendor/ignore && patch -s -p1 < "$here/ignore.patch")
 git apply "$here/oxc.patch"
-export RUSTFLAGS="--cfg tokio_unstable -C target-feature=+simd128"
+# The registry's sources are in the wasm by their paths (panic locations): as /cargo/..., the same bytes whatever
+# $CARGO_HOME is (a CI runner's /home/runner/.cargo).
+export RUSTFLAGS="--cfg tokio_unstable -C target-feature=+simd128 --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
 napi=$work/tools/node_modules/.bin/napi
 for app in oxlint oxfmt; do
   (cd "apps/$app" && "$napi" build --esm --platform --release --target wasm32-wasip1-threads --js ./bindings.js --dts ./bindings.d.ts --output-dir "$work/$app")
@@ -58,7 +62,7 @@ for app in oxlint oxfmt; do
   pkg=$work/package-$app
   mkdir -p "$pkg"
   for f in "$app.wasi.cjs" "$app.wasi-browser.js" "$app.wasm32-wasi.wasm" wasi-worker.mjs wasi-worker-browser.mjs; do cp "$work/$app/$f" "$pkg/"; done
-  cp LICENSE "$pkg/"
+  cp LICENSE THIRD-PARTY-LICENSE "$pkg/"
   node "$here/package.mjs" "$app" "$pkg" "$v" "$tag" "$commit" "$rustc" "$deps" "$webpod"
   (cd "$out" && npm pack --silent "$pkg" > /dev/null)
   (cd "$out" && sha256sum "webpodjs-$app-binding-wasm32-wasi-$v.tgz" >> SHA256SUMS)
