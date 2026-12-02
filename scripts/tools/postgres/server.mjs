@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // postgres and initdb of @webpodjs/tool-postgres: PostgreSQL 19 as PGlite (its wasm build, one backend), its data
-// directory a real directory, served on a TCP port by pglite-socket for any PostgreSQL client (psql, pg, Prisma, ...).
+// directory a real directory, served on a TCP port (pgserve.mjs) for any PostgreSQL client (psql, pg, Prisma, ...).
 //   postgres [-D datadir] [-p port] [-h addresses] [-c name=value | --name=value] ...      (PGDATA, PGPORT)
 //   initdb [-D] datadir [-U user] ...
 // postgres initializes a missing or empty data directory itself (initdb's work); it logs as postgres does, and a
@@ -8,7 +8,7 @@
 import { existsSync, mkdirSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { PGlite } from "./pglite/index.js";
-import { PGLiteSocketServer } from "./pglite-socket/index.js";
+import { serve } from "./pgserve.mjs";
 
 const PG_VERSION = "19.0";
 const [tool, ...argv] = process.argv.slice(2);
@@ -72,10 +72,11 @@ for (const [k, v] of settings) {
   try { await db.query("SET " + k + " = " + "'" + String(v).replaceAll("'", "''") + "'"); }
   catch (e) { log("WARNING", "parameter \"" + k + "\" not set: " + e.message); }
 }
-const server = new PGLiteSocketServer({ db, port, host, maxConnections: 100 });
-try { await server.start(); }
+let server;
+try { server = await serve(db, { port, host, maxConnections: 100, log }); }
 catch (e) { log("FATAL", e.code === "EADDRINUSE" ? "could not bind IPv4 address \"" + host + "\": Address already in use" : e.message); process.exit(1); }
 log("LOG", "listening on IPv4 address \"" + host + "\", port " + port);
+log("WARNING", "this postgres is PGlite: one backend for all connections. A transaction's connection is served alone until it ends (the others wait); the session's settings (SET), temporary tables and LISTEN are every connection's.");
 log("LOG", "database system is ready to accept connections");
 
 let stopping = false;
@@ -83,7 +84,7 @@ const stop = async (kind) => {
   if (stopping) return;
   stopping = true;
   log("LOG", "received " + kind + " shutdown request");
-  await server.stop();
+  await server.close();
   await db.close();
   log("LOG", "database system is shut down");
   process.exit(0);

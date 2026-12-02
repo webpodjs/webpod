@@ -76,7 +76,8 @@ if (mode === "wasm-run" && plan(JSON.parse(arg), process.cwd()).node) {
   // The wasm on node:wasi (this script's wasm-run), or on wasmtime when CASE_WASMTIME names it (node's own WASI crashes
   // on some programs' work: CPython's).
   const wasmtime = (c) => { const p = plan(c, cwd); return [process.env.CASE_WASMTIME, ["run", "-C", "cache=y", "-S", "inherit-env=y", "--dir", "/::/", ...Object.entries(p.env).flatMap(([k, v]) => ["--env", k + "=" + v]), "--argv0", p.argv[0], p.file, ...p.argv.slice(1)]]; };
-  const command = ([cmd, ...args]) => mode === "native" ? [join(here, "native", cmd), args, cmd] : process.env.CASE_WASMTIME && !plan([cmd, ...args], cwd).node ? [...wasmtime([cmd, ...args]), undefined] : [process.execPath, [join(here, "case.mjs"), "wasm-run", name, JSON.stringify([cmd, ...args])], undefined];
+  // ("node": a script of the case's, on this node, in both modes: a client of the tool's server)
+  const command = ([cmd, ...args]) => cmd === "node" ? [process.execPath, args, undefined] : mode === "native" ? [join(here, "native", cmd), args, cmd] : process.env.CASE_WASMTIME && !plan([cmd, ...args], cwd).node ? [...wasmtime([cmd, ...args]), undefined] : [process.execPath, [join(here, "case.mjs"), "wasm-run", name, JSON.stringify([cmd, ...args])], undefined];
   const env = { ...process.env, PWD: cwd, ...caseEnv };
   const run = (cmdline, input) => {
     const [file, argv, argv0] = command(cmdline);
