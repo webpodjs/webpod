@@ -17,6 +17,8 @@ export const WINDOW = 256 << 10;
 const GONE_AFTER_MS = 50;
 /** Said with an ECONNREFUSED from a socket file no host process listens on. */
 const NOT_HOST = " (no host process listens on it: host processes cannot connect to the guest's unix sockets)";
+// The realm's: node replaces globalThis.queueMicrotask with its own.
+const hostQueueMicrotask = globalThis.queueMicrotask;
 
 export function unixClient({ post, call, vfs, abs, setTimeout = globalThis.setTimeout }) {
   let next = 1;
@@ -114,7 +116,8 @@ export function unixClient({ post, call, vfs, abs, setTimeout = globalThis.setTi
           post({ type: "unix-close", cid });
         },
         pause: () => { paused = true; },
-        resume: () => { paused = false; flush(); },
+        // As net-client.js's: what was held goes to the process from a microtask of its own, not inside the read().
+        resume: () => { paused = false; if (queue.length) hostQueueMicrotask(flush); },
         get closed() { return closed; },
         /** Bytes of writes waiting for the window. */
         get waiting() { return held.reduce((n, [d]) => n + (d ? d.length : 0), 0); },

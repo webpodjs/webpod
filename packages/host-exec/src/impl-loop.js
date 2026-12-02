@@ -22,8 +22,9 @@ export class Loop {
   }
   /**
    * Calls into JS from the host (a completion, a timer, data on a stream). As node's InternalCallbackScope, only
-   * the outermost one runs the tick queue: one made while JS runs (a socket's resume() delivering what it held,
-   * inside Readable.read's _read) must not run nextTicks in the middle of that JS.
+   * the outermost one runs the tick queue: one made while JS runs (a binding that calls back before it returns) must
+   * not run nextTicks in the middle of that JS. JS in a microtask runs outside any callback, where such a call would
+   * be the outermost: what a binding hands over there comes from a microtask of its own (net-client.js's resume()).
    */
   callback(fn, ...args) {
     let r;
