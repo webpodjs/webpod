@@ -36,6 +36,12 @@ export function installAcfFrame() {
     try { return Reflect.apply(fn, this, args); } finally { frame = prior; }
   });
   state.bind = bind;
+  // A promise reaction's: one argument, no this (the most frequent, so the cheapest).
+  const reaction = (fn, f) => (typeof fn !== "function" ? fn : (v) => {
+    const prior = frame;
+    frame = f;
+    try { return fn(v); } finally { frame = prior; }
+  });
   const NativePromise = Promise;
   const thenable = (x) => {
     if (x === null || (typeof x !== "object" && typeof x !== "function") || x instanceof NativePromise || !state.enabled) return x;
@@ -46,9 +52,9 @@ export function installAcfFrame() {
   };
   const none = Object.freeze({});
   Object.defineProperty(globalThis, "__wp_acf", { value: Object.freeze({ c: () => frame, k: (f) => { if (f !== none) frame = f; return none; }, v: (x) => x, t: thenable, n: none }), configurable: true });
-  const then = Promise.prototype.then;
+  const then = Function.prototype.call.bind(Promise.prototype.then);
   Object.defineProperty(Promise.prototype, "then", {
-    value: { then(onFulfilled, onRejected) { if (!state.enabled) return Reflect.apply(then, this, [onFulfilled, onRejected]); const f = frame; return Reflect.apply(then, this, [bind(onFulfilled, f), bind(onRejected, f)]); } }.then,
+    value: { then(onFulfilled, onRejected) { if (!state.enabled) return then(this, onFulfilled, onRejected); const f = frame; return then(this, reaction(onFulfilled, f), reaction(onRejected, f)); } }.then,
     writable: true, configurable: true, enumerable: false,
   });
   return state;
