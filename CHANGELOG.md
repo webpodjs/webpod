@@ -4,7 +4,29 @@ All packages, the engine and the built-in images share one version (`docs/releas
 release's notes on GitHub are its section here (`scripts/release/changelog.mjs`); `git log` has
 every commit.
 
-## Unreleased
+## v0.2.1 (2026-12-02)
+
+A fix release for host processes and the `node` images. In the guest, `next build` and `next dev`
+no longer exit with code 9: the node wrapper's V8 flags stay out of `process.execArgv`, which tools
+pass on in their children's `NODE_OPTIONS`. Several fast-mode fixes come with it:
+
+- dev servers that restart by killing their old process (nodemon, `nest start --watch`) get their
+  port back at once;
+- `server.close()` of an http server ends at once instead of after the keep-alive timeout (a
+  test's `afterAll(() => server.close())`);
+- a copy from `/tmp` into the project works (create-react-router);
+- vite 8.0 to 8.3 builds run in the guest instead of failing;
+- a thread's ports close with it (Angular 21's `ng build` exits);
+- an awaited WebAssembly compilation keeps its process alive (Angular 22 and vitepress exited 0
+  without building), and in Safari it no longer waits for ever;
+- paths with `//`, `.` or a `..` that leaves a mount name what they name on Linux
+  (`react-router dev` in Safari and Firefox);
+- an uncaught error ends a process as in node.
+
+The engine is v0.2.0's, file for file, but its manifest's build commit (wasm `f697c3cf…`, the same
+kernel and initramfs). The `node` and `node-fast` images are rebuilt with the new wrapper, and
+every image's boot snapshot is bound to this engine; as every release, memory snapshots are bound
+to the engine build, so v0.2.0's do not resume.
 
 ### Fixed
 
@@ -67,6 +89,14 @@ every commit.
   stack and properties (node tells an error by its own `stack`, which SpiderMonkey's errors do not
   have), and one host mode cannot run (a native addon required in an async function: argon2,
   bcrypt) exited 1 instead of running the process in the guest.
+
+### Known issues
+
+- **Host processes: a react-router 7 build with tailwind 4 fails**: tailwind's
+  `@tailwindcss/oxide` scans in napi-rs threads, whose wasm 0.2's host processes do not start
+  ("Invalid wasm source" in a thread), in Chromium, Firefox and Safari: `react-router build` exits
+  1 with an incomplete `build/client` (0.2.0's exited 0, its CSS without the utility classes).
+  0.3.0 runs it; `WEBPOD_NODE=guest` runs the build in the guest.
 
 ## v0.2.0 (2026-12-02)
 
