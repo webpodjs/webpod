@@ -9,9 +9,14 @@ export function wasiFs(vfs) {
   // WASI times are ns (bigint) or null (keep): the VFS takes seconds.
   const sec = (t, keep) => (t === null ? keep : Number(t) / 1e9);
   return {
-    stat: (p, follow) => st(vfs.stat(p, follow)),
+    // (list: a WASI program walks directories, its stats may list one: P9Vfs.prefetchAt)
+    stat: (p, follow) => st(vfs.stat(p, follow, true)),
     fstat: (h) => st(vfs.fstat(h)),
-    open: (p, f) => vfs.open(p, (f.write ? O.RDWR : O.RDONLY) | (f.create ? O.CREAT : 0) | (f.excl ? O.EXCL : 0) | (f.trunc ? O.TRUNC : 0) | (f.follow ? 0 : O.NOFOLLOW), 0o666),
+    // For reading, its first bytes and attributes with the open where the mount can.
+    open: (p, f) => {
+      const flags = (f.write ? O.RDWR : O.RDONLY) | (f.create ? O.CREAT : 0) | (f.excl ? O.EXCL : 0) | (f.trunc ? O.TRUNC : 0) | (f.follow ? 0 : O.NOFOLLOW);
+      return !f.write && !f.create && !f.trunc && vfs.openAhead ? vfs.openAhead(p, flags) : vfs.open(p, flags, 0o666);
+    },
     read: (h, buf, pos) => vfs.read(h, buf, 0, buf.length, pos),
     write: (h, buf, pos) => vfs.write(h, buf, 0, buf.length, pos),
     ftruncate: (h, n) => vfs.ftruncate(h, Number(n)),

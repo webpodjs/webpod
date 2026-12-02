@@ -8,6 +8,14 @@ every commit.
 
 ### Added
 
+- **Host processes: directory walks and WASI programs make fewer 9P round trips**: a stat in a
+  directory the process listed, right after the one before it there, brings the next entries' stats in the same round
+  trip (node's readdir and stat of each entry; a WASI program's `fd_readdir` and `path_filestat_get`), a WASI program's stats
+  list a directory after 4 misses in a row there (git's index refresh), its read-only `path_open` brings the file's attributes
+  and first 64 KB, and its readdir is one round trip. rg over 2000 files took 1358 ms in Chromium, 1718 in Firefox,
+  1560 in WebKit, 938, 1124 and 988 now; git status 742, 869, 822, now 640, 711, 653 (native: 125 and 91 ms;
+  `docs/host-exec.md`, "Performance").
+
 - **Host processes: `/dev` and the root's listing**: `/dev/null`, `zero`, `random`,
   `urandom` and `tty` (the process's terminal, else ENXIO) for node's fs and WASI programs (the read-only tree had
   no `/dev`), and `fs.readdirSync('/')` lists the mounts (`workspace`, `root`, `tmp`, `dev`) besides `usr`:
