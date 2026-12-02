@@ -296,7 +296,12 @@ Object.assign(impls, {
         const fd = typeof path === "number" ? path : call(undefined, "open", path, undefined, () => vfs.open(abs(path), flag, mode));
         try { const bytes = te.encode(data); let off = 0; while (off < bytes.length) off += vfs.write(fd, bytes, off, bytes.length - off, -1); } catch (e) { throw uvErr(e, "write"); } finally { if (typeof path !== "number") vfs.close(fd); }
       },
-      internalModuleStat: (...a) => { const p = abs(a[a.length - 1]); try { return vfs.stat(p, true).isDir ? 1 : 0; } catch { return -2; } },
+      // From its directory's listing where the VFS has it (P9Vfs.entryType), else a stat.
+      internalModuleStat: (...a) => {
+        const p = abs(a[a.length - 1]), t = vfs.entryType?.(p);
+        if (t !== undefined) return t === "dir" ? 1 : t === "file" ? 0 : -2;
+        try { return vfs.stat(p, true).isDir ? 1 : 0; } catch { return -2; }
+      },
       // Index into esm/resolve.js legacyMainResolveExtensions of the first candidate that is a file.
       legacyMainResolve: (pkgPath, main, base) => {
         const isFile = (p) => { try { return !vfs.stat(p, true).isDir; } catch { return false; } };
