@@ -29,8 +29,12 @@ In `node`, `node` is a wrapper (`add/usr/local/sbin/node`, first in the image's 
 `/usr/local/bin/node` with V8's tiers set for an emulated CPU: `--no-maglev --no-sparkplug
 --invocation-count-for-turbofan=30000 --invocation-count-for-osr=8000`, so that the guest's JIT
 translates far less code (`npm install` about 0.8x, vite HMR
-6.8 → 1.6 s, CPU-bound code unchanged). npm, npx and scripts reach it through `PATH`, `fork()` passes
-the flags on (`process.execArgv`; `process.execPath` is the binary). `WEBPOD_NODE_FLAGS` replaces
+6.8 → 1.6 s, CPU-bound code unchanged). npm, npx and scripts reach it through `PATH`. The flags
+are on node's command line, and a preload (`add/usr/libexec/webpod/node-flags.cjs`) takes them out of
+`process.execArgv`: tools pass execArgv on in their children's `NODE_OPTIONS` (`next build`'s workers,
+`next dev`'s server), where node refuses V8 flags (exit 9). `process.execArgv` keeps the preload, and
+a child of `process.execPath` that preloads it (`fork()` passes execArgv on, or such a `NODE_OPTIONS`)
+gets the flags from it (`v8.setFlagsFromString`, once node has started). `WEBPOD_NODE_FLAGS` replaces
 the flags, set and empty it turns them off (`pod.spawn("node", args, { env: { WEBPOD_NODE_FLAGS: "" } })`).
 
 `node-fast` is `node` (the same digest) with host mode (
@@ -41,9 +45,9 @@ the guest otherwise. With a default pod it behaves as `node`.
 | Path | What |
 |---|---|
 | `/usr/local/sbin/node` | the node shim: a symlink to the agent (`/.webpod/bin/webpod-agent`, its `node` entry, docs/agent-protocol.md "Host mode"), first in `PATH` where `node` has wrapper |
-| `/usr/libexec/webpod/node` | the guest's node, which the shim runs for what stays in the guest (`WEBPOD_NODE=guest`, fallbacks, no host): wrapper, with the same flags and `WEBPOD_NODE_FLAGS` |
+| `/usr/libexec/webpod/node` | the guest's node, which the shim runs for what stays in the guest (`WEBPOD_NODE=guest`, fallbacks, no host): wrapper, with the same flags, preload and `WEBPOD_NODE_FLAGS` |
 | `/usr/local/bin/node` | the binary, where it is in `node`: `process.execPath` of the guest's node, so its `fork()` stays there |
-| `/etc/webpod/host-exec.json` | the image's fallback table (`{ "guest": [pattern] }`, also for the node children of host processes, `npx vitest`, `npm test`): `**/node-gyp/**` (native builds) and `oxlint` (a native binding, `@oxlint/binding-*`, with no wasm32-wasi build). next (with `--webpack` and SWC's wasm build: `docs/host-exec.md`, "Package adjustments"), vitest (both pools: `fork()`'s IPC, and `worker_threads`), jest (its test files in `vm` contexts), pnpm and yarn (a writable `$HOME` and `/tmp`; pnpm's worker pool) run on the host |
+| `/etc/webpod/host-exec.json` | the image's fallback table (`{ "guest": [pattern] }`, also for the node children of host processes, `npx vitest`, `npm test`): `**/.next/**` (the node workers a guest next's turbopack starts from `PATH`, `WEBPOD_NODE=guest`: they stay in the guest with it), `**/node-gyp/**` (native builds) and `oxlint` (a native binding, `@oxlint/binding-*`, with no wasm32-wasi build). next (with `--webpack` and SWC's wasm build: `docs/host-exec.md`, "Package adjustments"), vitest (both pools: `fork()`'s IPC, and `worker_threads`), jest (its test files in `vm` contexts), pnpm and yarn (a writable `$HOME` and `/tmp`; pnpm's worker pool) run on the host |
 
 `images/node-fast/shares` declares the host shares `webpod-home` and `webpod-tmp` (`webpod-build build --share`,
 build.json `shares`): host processes' `$HOME` and `/tmp`, 9P shares of the FS Worker that the SDK mounts at `/root`

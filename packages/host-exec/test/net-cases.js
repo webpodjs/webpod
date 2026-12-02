@@ -28,6 +28,7 @@ export const netCases = (origin) => [
   { name: "net-listen-websocket", args: ["-e", script(listenWebSocket)], stdout: "ws up\nws closed\n", page: [{ ws: { port: 3002, target: "/hmr", send: "ping" } }], pageOut: "open hello echo:ping" },
   { name: "net-listen-reopen", args: ["-e", script(listenReopen)], stdout: "again\n", page: [{ http: { port: 3003, target: "/" } }], pageOut: "200 second" },
   { name: "net-listen-eaddrinuse", args: ["-e", script(listenInUse)], stdout: "EADDRINUSE listen\n" },
+  { name: "net-listen-after-kill", args: ["-e", script(listenAfterKill)], stdout: "first listening\nfirst killed SIGTERM\nsecond listening\nsecond exited 0\n" },
   { name: "net-loopback-host", args: ["-e", script(loopbackHost)], stdout: "200 from the pod's localhost\n" },
   // A kept-alive socket reused by the next request: node's agent guards a free socket's onread (freeSocketOnReadGuard)
   // and takes the guard off by identity when it hands the socket out.
@@ -148,6 +149,22 @@ function keepAliveReuse() {
     agent.destroy(); s.close();
   });
 }
+// A dev server's restart (nest start --watch): the old server killed, a new one started at its exit listens on the same
+// port at once (a killed process's listens end with it, as its sockets do in the kernel).
+function listenAfterKill() {
+  const { spawn } = require("child_process");
+  const server = "require('net').createServer().listen(3007, () => console.log('listening')).on('error', (e) => { console.log(e.code); process.exit(1) })";
+  const start = (name, then) => {
+    const c = spawn(process.execPath, ["-e", server + (name === "second" ? ".on('listening', function () { this.close() })" : "")], { stdio: ["ignore", "pipe", "inherit"] });
+    c.stdout.setEncoding("utf8").on("data", (d) => { console.log(name, d.trim()); if (d.includes("listening")) then?.(c); });
+    return c;
+  };
+  start("first", (c) => {
+    c.on("exit", (code, signal) => { console.log("first killed", signal); start("second").on("exit", (code) => console.log("second exited", code)); });
+    c.kill();
+  });
+}
+
 // A host process connects to the pod's localhost where a host process listens (here, itself): joined in the net Worker.
 function loopbackHost() {
   const http = require("http");

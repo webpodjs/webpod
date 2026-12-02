@@ -82,6 +82,100 @@ every commit.
   own files. Previews on a preview origin that previews share, and on the app's origin, keep the
   prefix (`docs/deploy.md`, "Paths in a preview").
 
+## v0.2.1 (2026-12-02)
+
+A fix release for host processes and the `node` images. In the guest, `next build` and `next dev`
+no longer exit with code 9: the node wrapper's V8 flags stay out of `process.execArgv`, which tools
+pass on in their children's `NODE_OPTIONS`. Several fast-mode fixes come with it:
+
+- dev servers that restart by killing their old process (nodemon, `nest start --watch`) get their
+  port back at once;
+- `server.close()` of an http server ends at once instead of after the keep-alive timeout (a
+  test's `afterAll(() => server.close())`);
+- a copy from `/tmp` into the project works (create-react-router);
+- vite 8.0 to 8.3 builds run in the guest instead of failing;
+- a thread's ports close with it (Angular 21's `ng build` exits);
+- an awaited WebAssembly compilation keeps its process alive (Angular 22 and vitepress exited 0
+  without building), and in Safari it no longer waits for ever;
+- paths with `//`, `.` or a `..` that leaves a mount name what they name on Linux
+  (`react-router dev` in Safari and Firefox);
+- an uncaught error ends a process as in node.
+
+The engine is v0.2.0's, file for file, but its manifest's build commit (wasm `f697c3cf…`, the same
+kernel and initramfs). The `node` and `node-fast` images are rebuilt with the new wrapper, and
+every image's boot snapshot is bound to this engine; as every release, memory snapshots are bound
+to the engine build, so v0.2.0's do not resume.
+
+### Fixed
+
+- **A killed host process's ports are free at once**: a dev server that
+  restarts by killing its old process and starting a new one at its exit (`nest start --watch`,
+  nodemon) got EADDRINUSE in fast mode, as the net Worker kept a killed process's listens until
+  its last data came (its `bye`, which a killed process never sends) or a second. A process's
+  listens now end with its host socket, as an exit closes a listening socket; the connections it
+  accepted still get that second.
+- **Each mount of a host process has an `st_dev` of its own**: `/workspace`,
+  `/root` and `/tmp` all had one, while each numbers its inodes from 1, so a directory of `/tmp`
+  could have the device and inode of one of the project's. `fs.cp` from `/tmp` into the project
+  then failed with `ERR_FS_CP_EINVAL` (create-react-router, which unpacks its template in `/tmp`,
+  exited 1), and tools that tell files apart by device and inode (tar, chokidar, webpack) could
+  take one for another.
+- **vite 8.0 to 8.3 in fast mode**: rolldown's wasm build before 1.3.4 (vite 8.0 to 8.3,
+  and lockfiles of vite 8.4 from before 1.3.4) has a loader host mode does not run (it needs
+  `@napi-rs/wasm-runtime`, which is not fetched with it), and `vite build` and `vite dev` failed with
+  "Cannot find native binding". Such a process now runs in the guest, as one with a native addon
+  does: vite 8.3's build of a small app takes about a minute there. To run vite on the host, update
+  to vite 8.4 with rolldown 1.3.4 or later (`npm update rolldown` for a vite 8.4 lockfile); 0.3.0
+  runs the older ones on the host too.
+- **A thread's MessagePorts close as it ends**: the ports a host process
+  gives a `worker_threads` thread (in `workerData`'s `transferList` or a message to it) now close
+  as the thread ends, as in node: their peers get `close` and no longer keep the process alive
+  once its work is done (`@angular/build` 21 compiles TypeScript in a piscina thread given such
+  ports). And an asynchronous WebAssembly compilation holds the process until it settles, as in
+  node: a process that only awaited one exited before it was done (`@angular/build` 22 awaits
+  xxhash-wasm's before it builds). On WebKit `WebAssembly.compile` and `instantiate` run the
+  synchronous constructors (in a microtask): an asynchronous instantiation could wait there for
+  ever once a napi-rs substitute's threads were waiting (vite 8's es-module-lexer under rolldown's).
+- **next build and next dev in the guest**: the `node` image's node wrapper, which
+  is node-fast's guest node too, put V8's tier flags (`--no-maglev`,...; 0.1.3) in
+  `process.execArgv`, and tools pass execArgv on in their children's `NODE_OPTIONS`, where node
+  refuses V8 flags: next's build workers and dev server exited with code 9 (`--no-maglev is not
+  allowed in NODE_OPTIONS`) in the guest, and in node-fast's fast mode, whose fallback table sends
+  next there. The flags stay on node's command line, and a preload
+  (`/usr/libexec/webpod/node-flags.cjs`) takes them out of `process.execArgv`, which keeps the
+  preload: a child of `process.execPath` that preloads it (`fork()`, or such a `NODE_OPTIONS`)
+  gets the flags from it. `WEBPOD_NODE_FLAGS` works as before. node-fast's fallback table also
+  sends the node workers that a guest next's turbopack starts from `.next` to the guest
+  (`**/.next/**`): on the host they loaded tailwind's native `@tailwindcss/oxide`, which 0.2's host
+  processes have no wasm build of (`next build`: "Cannot find native binding").
+- **`react-router dev` in Safari and Firefox**: a host process did not find
+  a path with repeated slashes or `.` components (`//workspace/app`, `/workspace/./app`), as it
+  chose the mount by the path as written, nor one whose `..` leaves a mount (`/workspace/../tmp/x`,
+  which it looked up at `/`). react-router 7's vite plugin imports `file:///` and an
+  absolute path, that is `file:////workspace/...`, whose path is `//workspace/...` in Safari and
+  Firefox (Chromium's URL drops the extra slash), and `react-router dev` failed with
+  ERR_MODULE_NOT_FOUND. Such paths now name what they name on Linux, for `fs` too.
+- **`server.close()` of a host process's http server ends at once**: its
+  list of connections was always empty, so `server.close()`, `closeIdleConnections()` and
+  `closeAllConnections()` closed none of its keep-alive connections, and close waited for them to
+  time out (`keepAliveTimeout`: 72 s with fastify 5, about 5 s with express, koa, hono and h3), as
+  did the tests that close their server in `afterAll` (jest, vitest). It holds the server's
+  connections as node's does now, and `headersTimeout` and `requestTimeout` apply as in node.
+- **Uncaught errors in host processes**: an uncaught exception or an unhandled
+  rejection ran the process's `exit` listeners twice. And on Firefox an unhandled rejection whose
+  reason is an Error printed as "UnhandledPromiseRejection: This error originated..." without its
+  stack and properties (node tells an error by its own `stack`, which SpiderMonkey's errors do not
+  have), and one host mode cannot run (a native addon required in an async function: argon2,
+  bcrypt) exited 1 instead of running the process in the guest.
+
+### Known issues
+
+- **Host processes: a react-router 7 build with tailwind 4 fails**: tailwind's
+  `@tailwindcss/oxide` scans in napi-rs threads, whose wasm 0.2's host processes do not start
+  ("Invalid wasm source" in a thread), in Chromium, Firefox and Safari: `react-router build` exits
+  1 with an incomplete `build/client` (0.2.0's exited 0, its CSS without the utility classes).
+  0.3.0 runs it; `WEBPOD_NODE=guest` runs the build in the guest.
+
 ## v0.2.0 (2026-12-02)
 
 Host processes: `node`, `npm` and `npx` can run in the browser's own JavaScript engine instead of
