@@ -188,7 +188,8 @@
       await new Promise((ok) => setTimeout(ok, 1500)); // the agent rereads inotify marks every 200 ms
       // Does inotify on the share see the guest's own changes? (Not before the guest kernel's 9p
       // inode reuse fix, fix/guest-9p-inotify: then no replay can reach a watcher either.)
-      r.guestInotify = (await sh("touch /workspace/w/probe; sleep 0.5; grep -c '^n probe$' /tmp/seen")) === "1";
+      // (Its handler is a process per event, slow under TCG: up to 5 s for it.)
+      r.guestInotify = (await sh("touch /workspace/w/probe; for i in $(seq 20); do grep -q '^n probe$' /tmp/seen && break; sleep 0.25; done; grep -c '^n probe$' /tmp/seen")) === "1";
       const events = [];
       const pageWatch = await pod.fs.watch("/workspace/w", (e) => events.push(...e.filter((x) => /\/g\d+(\.~wp)?$/.test(x.path))), { recursive: true });
       t0 = t();
@@ -200,6 +201,12 @@
       r.watched.count = await sh("ls /workspace/w | grep -c '^g'");
       r.watched.execMs = Math.round(t() - t0);
       r.watched.g0 = await sh("cat /workspace/w/g0");
+      // Until the watcher has seen every create (15 s at most), then a second for any replay echo to reach the page's
+      // watch. Each replayed create is four events (moved out, moved in, created, deleted: a rename away, a link back),
+      // each a run of the handler, a process: some seconds under TCG, so a fixed second after the writes ended short of
+      // the last one now and then.
+      const seenNow = async () => new Set((await sh("cat /tmp/seen")).split("\n").filter((l) => /^[ny] g\d+$/.test(l)).map((l) => l.slice(2))).size;
+      for (const end = t() + 15000; (await seenNow()) < 20 && t() < end; ) await new Promise((ok) => setTimeout(ok, 250));
       await new Promise((ok) => setTimeout(ok, 1000));
       await pageWatch.close();
       await watcher.kill();
