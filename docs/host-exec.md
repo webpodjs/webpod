@@ -269,6 +269,14 @@ turns it off. The table is `PACKAGE_COMPAT` in `packages/host-exec/src/compat.js
 | `next` | with `@next/swc-wasm-nodejs` installed (in next's `node_modules` or the project's), `NEXT_TEST_WASM_DIR` names it: next's own fallback to SWC's wasm build looks for it relative to the cwd, misses it and downloads it with npm, in the guest |
 | `next` | `next dev --experimental-https` without `--experimental-https-key` and `-cert` gets a self-signed certificate for `localhost`, `127.0.0.1` and `::1` (EC P-256, valid 825 days), made once where mkcert's would be (`certificates/localhost-key.pem`, `localhost.pem`; a pair already there is used): next's own is mkcert's, which it downloads from GitHub (through the CORS proxy only) and runs in the guest, else it serves http. Previews reach it as any host TLS server; a client in the pod trusts it with `ca` or `NODE_EXTRA_CA_CERTS`, as mkcert's |
 
+One is of a child's. npm 10 and 11 run npm's default install script of a node-gyp package, `node-gyp
+rebuild`, for one whose package.json says `"gypfile": false` when they install from a lockfile, whose
+entries do not keep the field (without a lockfile npm skips it): better-sqlite3 13, whose builds are in
+its package, is one. node-gyp needs Python and make, which the guest has not. A host process's
+`sh -c "node-gyp rebuild"` for npm's install event (`npm_lifecycle_event`, `npm_lifecycle_script`) in
+such a package's directory (a `binding.gyp`, no install or preinstall script) exits 0 at once instead
+(`route` in `packages/host-exec/src/spawn-route.js`; `WEBPOD_COMPAT=0` in its environment: not).
+
 ## Security
 
 What host processes run is the code `npm install` brings, install scripts included: arbitrary
