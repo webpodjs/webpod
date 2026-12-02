@@ -7,6 +7,8 @@
 // README.md "Listening"): `listen(address, port)` -> { port, req } | { error: errno }, synchronous as in libuv.
 // The net Worker hands each connection to the port over as { type: "accept", id, port } (negative ids).
 const UV = { ECONNREFUSED: -111, ECONNRESET: -104 };
+// The realm's: node replaces globalThis.queueMicrotask with its own.
+const hostQueueMicrotask = globalThis.queueMicrotask;
 const IPV4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
 
 export function netClient(port, { warn = () => {}, listen = null, unlisten = () => {} } = {}) {
@@ -137,7 +139,10 @@ export function netClient(port, { warn = () => {}, listen = null, unlisten = () 
         post({ type: "close", id });
       },
       pause: () => { c.paused = true; },
-      resume: () => { c.paused = false; c.flush(); },
+      // As uv_read_start, nothing is read before resume() returns: what was held goes to the process from a microtask
+      // of its own. Handed over at once, it reached JS in the middle of the read() that resumed the socket, and the
+      // tick queue ran there too when that JS was a microtask's (outside any callback:, undici's parser re-entered).
+      resume: () => { c.paused = false; if (c.queue.length) hostQueueMicrotask(() => c.flush()); },
       // ALPN: the net Worker speaks HTTP/1.1 to the process.
       startTLS: ({ servername, alpn = [] }, cb) => {
         if (alpn.length && !alpn.includes("http/1.1")) {

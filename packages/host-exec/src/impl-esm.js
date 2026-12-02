@@ -17,6 +17,18 @@ import { impls } from "./impls.js";
 // The realm's own decoder (node's TextDecoder replaces the global during bootstrap).
 const td = new TextDecoder();
 const IMPORT_CALL = /\bimport\s*\(/;
+/**
+ * Edits [start, end, text] applied as from the end, one after the other (insertions at one place: the last one first),
+ * in one pass: a module with many edits is not copied once per edit (pnpm 11's bundle: 26.5 s to load).
+ */
+const applyFromEnd = (src, edits) => {
+  const sorted = edits.map((e, i) => [e[0], e[1], e[2], i]).sort((a, b) => a[0] - b[0] || a[1] - b[1] || b[3] - a[3]);
+  const parts = [];
+  let at = 0;
+  for (const [s, e, t] of sorted) { parts.push(src.slice(at, s), t); at = e; }
+  parts.push(src.slice(at));
+  return parts.join("");
+};
 /** A module's `Function(` / `new Function(`: its callee becomes (__wp_function(<parent>)) (webpod_esm's Function). */
 const functionCallee = (n, parent, edits) => {
   if (parent && n.callee.type === "Identifier" && n.callee.name === "Function") edits.push([n.callee.start, n.callee.end, "(__wp_function(" + parent + "))"]);
@@ -372,9 +384,7 @@ Object.assign(impls, {
           ForOfStatement(n, st, c) { if (n.await) forAwait = true; w.base.ForOfStatement(n, st, c); },
         });
       }
-      edits.sort((a, b) => b[0] - a[0] || b[1] - a[1]);
-      let body = src;
-      for (const [s, e, t] of edits) body = body.slice(0, s) + t + body.slice(e);
+      let body = applyFromEnd(src, edits);
       if (body.startsWith("#!")) body = "//" + body.slice(2);
       const getters = [...locals].map(([e, l]) => JSON.stringify(e) + ": () => " + l).join(", ");
       const head = "(function (__wp_scope, __wp_meta, __wp_exports, __wp_named, __wp_touch) { with (__wp_scope) return function* () { \"use strict\"; __wp_exports({ " + getters + " }); " + namedLater + "yield; ";
@@ -593,15 +603,20 @@ Object.assign(impls, {
         if ((n.type === "ImportDeclaration" || n.type === "ExportAllDeclaration" || n.type === "ExportNamedDeclaration") && n.source) {
           const attributes = n.attributes?.length ? Object.fromEntries(n.attributes.map((a) => [nameOf(a.key), a.value.value])) : undefined;
           edits.push([n.source.start, n.source.end, JSON.stringify(moduleUrl(canonical(resolve(n.source.value, url, attributes), attributes)))]);
+          // The attributes are Node's (the format they asked for is checked by its resolve and load): what the realm
+          // loads is our JavaScript (a JSON module's facade), which with { type: "json" } it would refuse. Removed text
+          // keeps its line breaks.
+          if (attributes) {
+            const close = src.indexOf("}", n.attributes[n.attributes.length - 1].end) + 1;
+            edits.push([n.source.end, close, src.slice(n.source.end, close).replace(/[^\n]/g, "")]);
+          }
         }
       }
       if (IMPORT_CALL.test(src)) {
         const parent = JSON.stringify(url), made = (n) => functionCallee(n, parent, edits);
         walk().simple(ast, { ImportExpression: (n) => { edits.push([n.start, n.source.start, "__wp_import("], [n.source.end, n.source.end, ", " + parent]); }, NewExpression: made, CallExpression: made });
       }
-      edits.sort((a, b) => b[0] - a[0] || b[1] - a[1]);
-      let out = src;
-      for (const [s, e, t] of edits) out = out.slice(0, s) + t + out.slice(e);
+      let out = applyFromEnd(src, edits);
       // On the first line, so line numbers stay as they are.
       let pre = "__wp_esm_started(" + JSON.stringify(url) + ");";
       if (out.includes("import.meta")) {
@@ -677,8 +692,7 @@ Object.assign(impls, {
       try { ast = acorn().parse(src, { ecmaVersion: "latest", sourceType: "script", allowHashBang: true, allowReturnOutsideFunction: true, allowAwaitOutsideFunction: true }); } catch { return src; }
       const edits = [], made = (n) => functionCallee(n, parent, edits);
       walk().simple(ast, { ImportExpression: (n) => { edits.push([n.start, n.source.start, "__wp_import("]); if (parent) edits.push([n.source.end, n.source.end, ", " + parent]); }, NewExpression: made, CallExpression: made });
-      edits.sort((a, b) => b[0] - a[0] || b[1] - a[1]);
-      for (const [s, e, t] of edits) src = src.slice(0, s) + t + src.slice(e);
+      src = applyFromEnd(src, edits);
       return src;
     };
     const rewriteCJS = (src) => rewriteScript(src, "__filename");

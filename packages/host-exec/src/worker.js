@@ -545,7 +545,9 @@ async function boot(m) {
       chan.port1.close();
       hostPost({ type: "reap", pid });
     };
-    const out = (fd, data) => { if (o.stdio[fd] === "pipe") ev.ondata(fd, data); else if (o.stdio[fd] === "inherit") host.write(fd, data); };
+    // Output after the end (a killed child's, still on the way: Firefox delivers what was queued on the closed port) is
+    // no data of the stream any more.
+    const out = (fd, data) => { if (exited) return; if (o.stdio[fd] === "pipe") ev.ondata(fd, data); else if (o.stdio[fd] === "inherit") host.write(fd, data); };
     const listen = () => {
       chan.port1.onmessage = ({ data: x }) => {
         if (x.type === "out") out(x.fd, x.data);

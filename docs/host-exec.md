@@ -308,8 +308,9 @@ The task that closes one updates this list when it is merged:
   call throws `ERR_WEBPOD_HOST_UNSUPPORTED`, and the process falls back to the guest only when nothing
   catches it. Test runners catch it, so node-fast's table sends jest to the guest (`jest`, `jest-worker`;
   jest runs every test file in a context), and vitest's `jsdom` environment fails on the host: use
-  its `happy-dom` environment, or list `vitest` in `/workspace/.webpod/host-exec.json` for such a
-  project. Its node and `happy-dom` environments need no context and run on the host.
+  its `happy-dom` environment (listing `vitest` in `/workspace/.webpod/host-exec.json` runs it in the
+  guest, where a `jsdom` worker can take longer to start than vitest's 60 s). Its node and `happy-dom`
+  environments need no context and run on the host.
 - Firefox delivers no `SharedArrayBuffer` over a `MessagePort` between Workers: there one crosses
   between threads only in `workerData` and the messages sent before the thread starts.
 

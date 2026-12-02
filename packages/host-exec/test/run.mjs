@@ -148,6 +148,13 @@ if (netMode) {
       else if (u.pathname === "/echo") res.writeHead(200, { ...cors, "content-type": "text/plain" }).end(Buffer.concat(chunks));
       else if (u.pathname === "/json") res.writeHead(200, { ...cors, "content-type": "application/json" }).end(JSON.stringify({ ok: true, n: 42 }));
       else if (u.pathname === "/big") res.writeHead(200, { ...cors, "content-type": "application/octet-stream", "content-length": big.length }).end(big);
+      // 2 MiB in 16 KiB writes 1 ms apart: the net Worker gets it in as many chunks, as from a registry.
+      else if (u.pathname === "/chunks") {
+        res.writeHead(200, { ...cors, "content-type": "application/octet-stream", "content-length": 128 * 16384 });
+        let i = 0;
+        const more = () => { if (i++ === 128) return res.end(); res.write(big.subarray(0, 16384)); setTimeout(more, 1); };
+        more();
+      }
       else res.writeHead(404, cors).end("not found");
     });
   });
