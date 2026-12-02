@@ -11,11 +11,11 @@
 // does; integer keys and values by their number), sorted, with each value's place in the file (values up to 64 bytes
 // and duplicates in memory); a value is read from the file when it is got (in blocks of 64 KB, 16 MB of them cached). Each read transaction
 // lmdb renews (its first read after a turn) reads the header and applies what other processes committed since. A write
-// transaction takes the lock (<file>.lock, a lock of host-lock.js's: its owner in it, one whose owner is gone taken
-// over), applies what others committed, then its own operations, and commits by appending them and then the header's
-// committed length (a writer killed in between leaves a header that does not count its records). A file twice the
-// size of its live data is rewritten whole and renamed over (its readers' old one marked superseded): readers load it
-// again.
+// transaction takes the lock (<file>.lock, a lock of host-lock.js's: a symlink to its owner, one whose owner is gone
+// taken over), applies what others committed, then its own operations, and commits by appending them and then the
+// header's committed length (a writer killed in between leaves a header that does not count its records). A file
+// twice the size of its live data is rewritten whole and renamed over (its readers' old one marked superseded):
+// readers load it again.
 //   Addresses: the binding takes buffers by their address (getAddress: keys, values and instructions in shared
 // buffers, pointers between them); here an address is a buffer's id times 2^32 plus the offset in it, so lmdb's own
 // arithmetic on them holds. Not mirrored: compression (values are stored as they are given: nothing reads the file but
@@ -114,7 +114,7 @@ function stateOf(ctx) {
   return st;
 }
 
-// ---- the writer lock: <file>.lock, a lock of host-lock.js's (its owner in it; one whose owner is gone taken over) ----
+// ---- the writer lock: <file>.lock, a lock of host-lock.js's (a symlink to its owner, taken over once it is gone) ----
 const sleepArr = new Int32Array(new SharedArrayBuffer(4));
 const sleep = (ms) => Atomics.wait(sleepArr, 0, 0, ms);
 // A thread its parent saw end (terminate()) while it still runs: it does not commit (its lock may be another's).
