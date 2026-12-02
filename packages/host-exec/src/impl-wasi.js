@@ -22,10 +22,12 @@ Object.assign(impls, {
       // preopen "/" alone, and their addons resolve absolute paths against it (not against a "." of the cwd).
       const abs = (d) => { const out = []; for (const c of (d.startsWith("/") ? d : ctx.host.cwd + "/" + d).split("/")) { if (c === "..") out.pop(); else if (c && c !== ".") out.push(c); } return "/" + out.join("/"); };
       const pre = [], vfs = ctx.host.vfs, inFd = stdio?.[0] ?? 0, write = (fd, buf) => ctx.host.write(stdio?.[fd] ?? fd, buf.slice());
+      // fds 0-2 as uvwasi has them: a terminal (the process's) a character device, a pipe a socket.
+      const types = { tty: [0, 1, 2].map((n) => { const fd = stdio?.[n] ?? n; return fd <= 2 && !!ctx.host.tty[fd]; }), pipe: "socket" };
       for (let i = 0; i + 1 < (preopens?.length ?? 0); i += 2) pre.push([preopens[i], abs(preopens[i + 1])]);
       const w = WasiPreview1.createWasi({
         args, env: envObj, cwd: ctx.host.cwd, fs: wasiFs(vfs), preopens: pre,
-        stdio: inFd === 0 ? wasiStdio({ stdin: ctx.host.stdinPipe(), want: ctx.host.wantStdin, write }) : { read: (buf) => vfs.read(inFd, buf, 0, buf.length, -1), write },
+        stdio: inFd === 0 ? wasiStdio({ stdin: ctx.host.stdinPipe(), want: ctx.host.wantStdin, write, ...types }) : { read: (buf) => vfs.read(inFd, buf, 0, buf.length, -1), write, ...types },
         sleep: (n) => (ctx.host.waitGC ?? Atomics.wait)(wait, 0, 0, Number(n) / 1e6),
       });
       Object.assign(this, w.imports.wasi_snapshot_preview1);
