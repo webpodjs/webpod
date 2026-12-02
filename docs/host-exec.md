@@ -256,6 +256,20 @@ package cannot run on the host otherwise. Add it with a case like `redirect-pack
 `packages/host-exec/test/cases.js` and a project in `test/fixtures/redirect/` whose output is
 compared with native's.
 
+### Package adjustments
+
+A few packages need to be started a little differently to stay on the host. Host mode does it when a
+process's main script is the package's, by its real path (so `npm run dev`, `npx next` and
+`node_modules/.bin/next` too), and says so on stderr; `WEBPOD_COMPAT=0` in the process's environment
+turns it off. The table is `PACKAGE_COMPAT` in `packages/host-exec/src/compat.js`:
+
+| Package | What host mode does |
+|---|---|
+| `next` 16 and later | `next dev` and `next build` (and `next` alone or with a directory, which is dev) get `--webpack`, unless a bundler was chosen (`--turbopack`, `--turbo`, `--webpack`, `TURBOPACK`, `NEXT_RSPACK`): Turbopack, 16's default, has no WebAssembly build. For Turbopack, run next in the guest (`WEBPOD_NODE=guest`) |
+| `next` | with `@next/swc-wasm-nodejs` installed (in next's `node_modules` or the project's), `NEXT_TEST_WASM_DIR` names it: next's own fallback to SWC's wasm build looks for it relative to the cwd, misses it and downloads it with npm, in the guest |
+
+With `node-fast`, next itself runs in the guest for now (its fallback table, above).
+
 ## Security
 
 What host processes run is the code `npm install` brings, install scripts included: arbitrary
