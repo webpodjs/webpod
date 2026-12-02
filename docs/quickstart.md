@@ -111,4 +111,7 @@ const url = await pod.net.expose(3000, preview);                              //
   build it was made with (otherwise the first boot is a cold one). Engine builds before `016c799`
   lack the virtio-blk block size the FS Worker needs and DHCP in the guest.
 - Safari / WebKit run the guest much slower than Chromium and Firefox.
+- The images have no `git`: what needs it fails as natively without git (npm, pnpm and yarn's git
+  dependencies such as `github:user/repo`; changesets, husky, lint-staged; turbo's and nx's cache
+  inputs, which they hash with git by default).
 - More in `CHANGELOG.md`, "Known issues".
