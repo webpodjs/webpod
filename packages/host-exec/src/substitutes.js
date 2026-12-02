@@ -69,6 +69,12 @@ export const NAPI = [
   // @parcel/watcher: no wasm build of its binding (@parcel/watcher-wasm is the wrapped API on an fs of its own): the
   // binding on host mode's fs.watch (impl-napi.js parcelWatcherBinding), nothing to fetch.
   [/\/@parcel\/watcher-[^/]+\/watcher\.node$/, null, null, "parcel-watcher"],
+  // parcel 2's other addons of gatsby's way (it compiles gatsby-config and gatsby-node with parcel 2.8): @parcel/fs-search
+  // and @parcel/hash (XXH3-64) on JS of host mode's, @parcel/source-map on the package's own wasm build
+  // (parcel_sourcemap_wasm), all behind their napi bindings' interfaces (impl-parcel.js); nothing to fetch.
+  [/\/@parcel\/fs-search\/fs-search\.[^/]+\.node$/, null, null, "parcel-fs-search"],
+  [/\/@parcel\/hash\/parcel-hash\.[^/]+\.node$/, null, null, "parcel-hash"],
+  [/\/@parcel\/source-map\/parcel_sourcemap_node\/artifacts\/index\.[^/]+\.node$/, null, null, "parcel-source-map"],
   // better-sqlite3 (node-gyp, no wasm build): its binding on SQLite's wasm build, the one node:sqlite has
   // (impl-better-sqlite3.js), below the package's own lib/; 11.x-12.x's build/Release/better_sqlite3.node (prebuild-install
   // or node-gyp at install), 13.x's prebuilds/<target>.node.
@@ -86,6 +92,15 @@ export const NAPI = [
   // node-pre-gyp; on the host a placeholder, spawn-route.js sqlite3Install): its binding on SQLite's wasm build too
   // (impl-node-sqlite3.js).
   [/\/sqlite3\/(?:build\/(?:Release|Debug)|lib\/binding\/napi-v\d+-[^/]+)\/node_sqlite3\.node$/, null, null, "sqlite3"],
+  // lmdb (node-gyp prebuilds of LMDB and lmdb-js's C++, no wasm build): its binding on a store of host mode's own
+  // (impl-lmdb.js), below the package's JS; impl-napi.js also takes a copy of such a prebuild (gatsby's engines) as it.
+  [/\/@lmdb\/lmdb-[^/]+\/node\.(?:napi|abi\d+)(?:\.(?:glibc|musl))?\.node$/, null, null, "lmdb"],
+  // msgpackr-extract: optional, msgpackr goes on in JS without it; null spares the registry lookup below.
+  [/\/@msgpackr-extract\/msgpackr-extract-[^/]+\/node\.(?:napi|abi\d+)(?:\.(?:glibc|musl))?\.node$/, null],
+  // sharp 0.32 (gatsby-plugin-sharp's; node-gyp on libvips 8.14, no wasm build): @img/sharp-wasm32 0.33.5's binding,
+  // sharp 0.32's options as it reads them (impl-sharp.js), installed or fetched; also a copy of the addon (gatsby's
+  // engines' assets/build/Release/).
+  [/\/build\/Release\/sharp-[^/]+\.node$/, null, null, "sharp-0.32"],
   // sharp: no substitute here, its own loader goes on to @img/sharp-wasm32 (emnapi; npm installs it on every
   // platform) when the native addon does not load; null spares the registry lookup of the napi-rs rule below.
   [/\/@img\/sharp-[^/]+\/lib\/sharp-[^/]+\.node$/, null],

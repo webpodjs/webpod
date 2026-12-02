@@ -12,7 +12,9 @@ off by default; nothing else in the repository uses this package unless `hostExe
 | `src/boot.js`, `src/bindings.js`, `src/impls.js`, `src/impl-*.js` | Node's bootstrap on our bindings; each binding function we have not written is a traced stub |
 | `src/stack-trace.js` | V8's stack trace API (CallSites, `Error.prepareStackTrace`, `Error.captureStackTrace`) on JavaScriptCore and SpiderMonkey; how modules are evaluated so their frames name them |
 | `src/impl-vm.js` | vm contexts without a new realm (below) |
+| `src/impl-napi.js`, `src/impl-better-sqlite3.js`, `src/impl-lmdb.js`, `src/impl-parcel.js`, `src/impl-sharp.js` | native addons (`process.dlopen`): their wasm builds, or bindings of our own (docs/host-exec.md, "Native addons") |
 | `src/acf-frame.js`, `src/acf-rewrite.js`, `src/acf-scan.js`, `src/impl-acf.js` | AsyncLocalStorage across await (below) |
+| `src/host-lock.js` | the file locks host processes take where every process of the pod sees them (lmdb's write lock): symlinks to their owner, taken over when the owner is gone |
 | `src/p9-vfs.js` | 9P2000.L client and the synchronous VFS over it; the mount table |
 | `src/spawn-route.js` | where a child process runs: another host node, or the guest |
 | `src/ro-tree.js` | the read-only tree mounted at `/` under the 9P mounts |
@@ -197,7 +199,9 @@ Controller -> Worker:
     message's `seq`; a watch then skips the changes made before it started (without it, those still in flight reach
     it).
   - `ctl`: a SharedArrayBuffer of 8 bytes plus the largest spawnSync result (spawnSync below).
-  - `pids`: a SharedArrayBuffer whose Int32 [0] is the next pid; children take theirs with `Atomics.add`.
+  - `pids`: a SharedArrayBuffer whose Int32 [0] is the next pid; children take theirs with `Atomics.add`. Its Int32 [1],
+    when there (8 bytes), is the controller's session, a random number not 0: a file lock's owner of another session
+    (the page reloaded, its pids counted again) is gone (src/host-lock.js).
   - `cpus`: what `os.cpus()`, `os.availableParallelism()` and `navigator.hardwareConcurrency` report (the SDK's: the
     device's cores within its process and thread limits); without it the Worker's `navigator.hardwareConcurrency`.
   - `tree`: the read-only tree at `/` (format in `src/ro-tree.js`); without it `/` has only

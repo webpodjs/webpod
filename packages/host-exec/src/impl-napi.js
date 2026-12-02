@@ -12,6 +12,13 @@ import { betterSqlite3Binding } from "./impl-better-sqlite3.js";
 import { nodeSqlite3Binding } from "./impl-node-sqlite3.js";
 import { extractZipBinding } from "./impl-extract-zip.js";
 import { argon2Binding, bcryptBinding } from "./impl-password-hash.js";
+import { lmdbBinding } from "./impl-lmdb.js";
+import { parcelFsSearchBinding, parcelHashBinding, parcelSourceMapBinding } from "./impl-parcel.js";
+import { SHARP_WASM_VERSION, SHARP_WASM_RUNTIME, sharp032Binding } from "./impl-sharp.js";
+
+// lmdb's addon (substitutes.js NAPI), and a copy of one by its name (impl-lmdb.js): the versions its binding is.
+const LMDB_COPY = /\/node\.(?:napi|abi\d+)(?:\.(?:glibc|musl))?\.node$/;
+const LMDB_VERSIONS = /^2\.5\.[0-5]$/;
 
 const base = impls.process_methods;
 impls.process_methods = (ctx, b, ref) => {
@@ -44,10 +51,53 @@ impls.process_methods = (ctx, b, ref) => {
       if (d === "/") return null;
     }
   };
+  // A copy of lmdb's addon (gatsby's engines load .cache/query-engine/assets/node.abi83.glibc.node): the version of the
+  // @lmdb/lmdb-<platform> prebuild of the same name and bytes installed above it (node_modules/@lmdb, or lmdb's own).
+  const lmdbCopyOf = (filename) => {
+    const fs = ctx.requireBuiltin("fs"), name = filename.slice(filename.lastIndexOf("/") + 1);
+    let size, bytes = null;
+    try { size = fs.statSync(filename).size; } catch { return null; }
+    for (let d = dirOf(filename); ; d = dirOf(d)) {
+      const nm = (d === "/" ? "" : d) + "/node_modules";
+      for (const scope of [nm + "/@lmdb", nm + "/lmdb/node_modules/@lmdb"]) {
+        let pkgs = [];
+        try { pkgs = fs.readdirSync(scope); } catch {}
+        for (const p of pkgs) {
+          const f = scope + "/" + p + "/" + name;
+          try { if (fs.statSync(f).size !== size) continue; } catch { continue; }
+          bytes ??= fs.readFileSync(filename);
+          if (bytes.equals(fs.readFileSync(f))) return readJson(scope + "/" + p + "/package.json")?.version ?? null;
+        }
+      }
+      if (d === "/") return null;
+    }
+  };
+  // A substitute's own modules (what they require as they load) with node's Module._load, not a program's hook of it.
+  const nodeLoader = (f) => {
+    const M = Module(), load = ctx.moduleLoad, hooked = M._load;
+    if (!load || hooked === load) return f();
+    M._load = load;
+    try { return f(); } finally { M._load = hooked; }
+  };
+  // The sharp (its package.json) an addon is of: the package it is in; for a copy (gatsby's engines), the project's
+  // (node_modules/sharp above it).
+  const sharpOf = (filename) => {
+    const owner = ownerOf(filename);
+    if (owner?.pj.name === "sharp") return owner.pj;
+    for (let d = dirOf(filename); ; d = dirOf(d)) {
+      const pj = readJson((d === "/" ? "" : d) + "/node_modules/sharp/package.json");
+      if (pj?.version) return pj;
+      if (d === "/") return null;
+    }
+  };
   // What replaces the addon: { pkg, version, entry, loader } or { reason }.
   const substituteOf = (filename) => {
     const owner = ownerOf(filename);
     const hit = NAPI.find(([re]) => re.test(filename));
+    if (!hit && LMDB_COPY.test(filename) && !owner) {
+      const version = lmdbCopyOf(filename);
+      if (version) return { loader: "lmdb", version };
+    }
     if (hit) {
       const [, pkg, entry, loader] = hit;
       if (!pkg && loader) return { loader, version: owner?.pj.version };
@@ -123,6 +173,39 @@ impls.process_methods = (ctx, b, ref) => {
         if (e?.webpodSubstitute) throw fail(filename, e.message);
         throw e;
       }
+      return;
+    }
+    // sharp 0.32 (gatsby-plugin-sharp's): @img/sharp-wasm32 0.33.5's binding below its JS (impl-sharp.js), fetched into
+    // the cache. That build needs emnapi 1.2's runtime (a later 1.x one's context breaks it, and ^1.2.0 is what npm and
+    // FETCH install): its loader requires that one; its wasm Module from the shared cache.
+    if (sub.loader === "sharp-0.32") {
+      const pj = sharpOf(filename), version = pj?.version;
+      if (!/^0\.32\.\d+$/.test(version ?? "")) throw fail(filename, "sharp " + (version ?? "of an unknown version") + ": host mode has sharp 0.32's binding on @img/sharp-wasm32 " + SHARP_WASM_VERSION + " (sharp 0.33 and later load their own wasm build)");
+      const wasmPkg = ctx.host.wasmPackage("@img/sharp-wasm32", SHARP_WASM_VERSION), runtime = ctx.host.wasmPackage("@emnapi/runtime", SHARP_WASM_RUNTIME);
+      if (!wasmPkg.dir || !runtime.dir) throw fail(filename, wasmPkg.reason ?? runtime.reason);
+      const path = wasmPkg.dir + "/lib/sharp-wasm32.node.js", require = 'require("@emnapi/runtime")', compile = "var binary=getBinarySync(file);module=new WebAssembly.Module(binary);";
+      const src = readText(path);
+      if (!src.includes(require) || !src.includes(compile)) throw fail(filename, "@img/sharp-wasm32 " + SHARP_WASM_VERSION + "'s loader is not the one host mode knows");
+      ctx.host.trace?.("napi", filename + " -> " + path);
+      globalThis[Symbol.for("webpod.napi.module")] = (read) => wasmModuleOf(ctx, wasmPkg.dir + "/lib/sharp-wasm32.node.wasm", read);
+      module.exports = sharp032Binding(ctx, pj.config?.libvips, nodeLoader(() => compilePatched(ctx, Module(), path, src.replace(require, "require(" + JSON.stringify(runtime.dir) + ")").replace(compile, 'module=globalThis[Symbol.for("webpod.napi.module")](()=>getBinarySync(file));'))));
+      return;
+    }
+    if (sub.loader === "parcel-fs-search") { module.exports = parcelFsSearchBinding(ctx); return; }
+    if (sub.loader === "parcel-hash") { module.exports = parcelHashBinding(ctx); return; }
+    if (sub.loader === "parcel-source-map") {
+      const js = filename.replace(/\/parcel_sourcemap_node\/artifacts\/[^/]+$/, "/parcel_sourcemap_wasm/dist-node/parcel_sourcemap_wasm.js");
+      module.exports = parcelSourceMapBinding(ctx, loadWasmBindgen(ctx, Module(), js, readText, "parcel_sourcemap_wasm_bg.wasm"));
+      return;
+    }
+    // lmdb: the binding of 2.5.x (the versions whose JS gives it the same instructions); another one goes to the guest
+    // (parcel 2.12's lmdb 2.8 has another write instruction format).
+    if (sub.loader === "lmdb") {
+      if (!LMDB_VERSIONS.test(sub.version ?? "")) {
+        ctx.host.forceFallback?.("lmdb " + sub.version + "'s native addon");
+        throw fail(filename, "lmdb " + (sub.version ?? "of an unknown version") + ": host mode has the binding of lmdb 2.5.0-2.5.5");
+      }
+      module.exports = lmdbBinding(ctx, sub.version);
       return;
     }
     // A project that declares swc wasm plugins, which @swc/wasm cannot run: to the guest now, before anything of the

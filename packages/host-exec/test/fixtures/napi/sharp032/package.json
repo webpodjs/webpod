@@ -1,0 +1,1 @@
+{ "name": "fx-sharp032", "private": true, "dependencies": { "sharp": "0.32.6" } }

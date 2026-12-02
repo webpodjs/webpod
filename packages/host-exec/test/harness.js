@@ -91,9 +91,10 @@ let chain = Promise.resolve(), nextClient = 0;
     netw.postMessage({ type: "attach", memory, toEngine: 0, fromEngine: 256 + 65536, mac: [2, 0, 0, 0, 0, 2], network, logLevel: "info" });
     await ready;
   }
-  const pids = new SharedArrayBuffer(4);
-  // As the SDK's (HOST_PID_BASE): above every pid the guest's kernel hands out.
+  const pids = new SharedArrayBuffer(8);
+  // As the SDK's (HOST_PID_BASE): above every pid the guest's kernel hands out; [1] the session, as the SDK's.
   Atomics.store(new Int32Array(pids), 0, 32768);
+  Atomics.store(new Int32Array(pids), 1, (crypto.getRandomValues(new Uint32Array(1))[0] | 1) >> 0);
   const kids = new Map();
   // pid -> its parent's (kill-pid tells the parent of a child another process ended).
   const parents = new Map();
