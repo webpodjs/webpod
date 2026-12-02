@@ -176,9 +176,11 @@ test("maxThreads: a thread past it is refused as node reports one that could not
   const first = pod.spawn("node", js(["thread", "hang"], ["sleep", 400]));
   await until(() => workers.made.length === 2);
   const r = await pod.exec("node", js(["thread", "x"]));
-  const refused = JSON.parse(r.stdout.trim().split("\n")[0]).refused;
+  const { refused, envClosed } = JSON.parse(r.stdout.trim().split("\n")[0]);
   assert.deepEqual([refused.type, refused.code, refused.error], ["exit", 1, "ERR_WORKER_INIT_FAILED"]);
   assert.match(refused.reason, /at most 1 worker threads/);
+  // Its environment port is closed: what the parent sent on it (workerData) is not kept by the page.
+  assert.equal(envClosed, true);
   assert.equal(workers.made.length, 3);
   await first.exit;
   // Its slot is free again once the first thread went with its process.
