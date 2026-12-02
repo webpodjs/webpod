@@ -283,6 +283,10 @@ every commit.
 
 ### Fixed
 
+- **Host processes: no Worker `close()` on the global**: a sloppy function's `this.close()` closed the
+  process's Worker (gone, no exit) where node throws a TypeError; `reportError()` failed the process, `onerror` and the
+  rejection handlers were the Worker's. They are not globals now, as in node.
+
 - **Host processes: a pipe's last bytes before its end are no longer lost**: a host process
   reading its stdin, or a pipe at fd 3 and up from its parent, could get EOF with the writer's last bytes
   still unread, when they came in just as it looked (after its look at the data, before its look at the
