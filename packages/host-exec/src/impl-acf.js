@@ -44,23 +44,27 @@ impls.webpod_acf = (ctx) => {
   // reads as the callback bound to that frame, which is what the bindings call. Except onread, which reads as what was
   // assigned (node's http agent takes its free-socket guard off by identity, handle.onread === freeSocketOnReadGuard: a
   // wrapper left it on a reused keep-alive socket, which it then destroyed at the response); callback(o, "onread") is
-  // the bound one, which StreamBase calls (impl-net.js).
-  const bound = new WeakMap();
-  const wrapClass = (C) => new Proxy(C, {
-    construct(t, args, nt) {
-      const o = Reflect.construct(t, args, nt), f = current();
-      if (!on()) return o;
-      const mine = {};
-      bound.set(o, mine);
-      for (const k of CALLBACKS) {
-        if (k in o) continue;
-        let v;
-        Object.defineProperty(o, k, { get: k === "onread" ? () => v : () => mine[k], set: (fn) => { v = fn; mine[k] = bind(fn, f); }, configurable: true, enumerable: false });
-      }
-      return o;
-    },
-  });
-  const callback = (o, k) => bound.get(o)?.[k] ?? o[k];
+  // the bound one, which StreamBase calls (impl-net.js). A subclass, its accessors on its prototype (an fs request is
+  // made for each call: no more than a property more per instance).
+  const FRAME = Symbol("acf frame"), OFF = Symbol("acf off");
+  const slots = Object.fromEntries(CALLBACKS.map((k) => [k, { fn: Symbol(k), bound: Symbol(k + " bound") }]));
+  const wrapClass = (C) => {
+    const Wrapped = class extends C {
+      constructor(...args) { super(...args); this[FRAME] = on() ? current() : OFF; }
+    };
+    Object.defineProperty(Wrapped, "name", { value: C.name });
+    for (const k of CALLBACKS) {
+      if (k in C.prototype) continue;
+      const { fn, bound } = slots[k];
+      Object.defineProperty(Wrapped.prototype, k, {
+        get: k === "onread" ? function () { return this[fn]; } : function () { return this[bound]; },
+        set(v) { const f = this[FRAME]; this[fn] = v; this[bound] = f === OFF ? v : bind(v, f); },
+        configurable: true, enumerable: false,
+      });
+    }
+    return Wrapped;
+  };
+  const callback = (o, k) => o[slots[k].bound] ?? o[k];
 
   // The rewrite, cached. The cache: a directory per version of the rewrite, in it one file per source, named by its key.
   let acorn, cacheRoot, cacheDir, cacheOk;
