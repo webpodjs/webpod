@@ -61,6 +61,8 @@ export interface BootMessage {
   pids: SharedArrayBuffer;
   /** The CPUs the process reports (os.cpus(), os.availableParallelism(), navigator.hardwareConcurrency). */
   cpus?: number;
+  /** The guest's network interfaces besides loopback (IPv4), as the process reports them (os.networkInterfaces()). */
+  ifaces?: { name: string; address: string; netmask: string; mac: string }[];
   /** Read-only tree mounted at "/" (npm-tree.bin format). */
   tree?: SharedArrayBuffer | ArrayBuffer;
   /** node-lib.json's UTF-8 bytes, one copy for every Worker (else the Worker fetches it). */

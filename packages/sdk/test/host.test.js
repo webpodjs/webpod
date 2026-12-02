@@ -297,6 +297,8 @@ test("Pod.boot({ network }) configures the net Worker; relay tokens come from th
       ],
     });
     assert.match(config, / caKey=net-test$/);
+    // The guest's NIC as its DHCP lease has it (host processes report it).
+    assert.deepEqual(net.guestInterface(), { name: "eth0", address: "192.168.127.2", netmask: "255.255.255.0", mac: "52:54:00:12:34:56" });
     assert.match(await waitLog(/^relay token /), /relay token id=7 token=tok-1 error=undefined/);
     assert.equal(asked, 1);
   } finally {
@@ -331,6 +333,8 @@ test("netWorker: pods on a page LAN get stable links and Worker-to-Worker channe
     const pa = await wait(logs.a, /^peer \d+ pod-b /);
     const pb = await wait(logs.b, /^peer \d+ pod-a /);
     assert.ok(pa.endsWith(" " + lanIndex("pod-b")) && pb.endsWith(" " + lanIndex("pod-a")), pa + " / " + pb);
+    // Each guest's NIC:.2 of its /26 (pod-a's link 310, pod-b's 931).
+    assert.deepEqual([a.guestInterface(), b.guestInterface()].map((i) => i.address + "/" + i.netmask), ["198.19.77.130/255.255.255.192", "198.19.232.194/255.255.255.192"]);
     // Frames go from Worker to Worker.
     a.worker.post({ type: "send-peer", id: Number(pa.split(" ")[1]), len: 1514 });
     assert.ok(await wait(logs.b, /^frame from peer 1514$/));

@@ -155,7 +155,17 @@ export type NetWorkerAttachment = NetAttachment &
     hostUnlisten(id: string, port: number): void;
     /** How host processes reach the guest's localhost (the agent's HostConnect): resolves with the port to dial. */
     setHostConnector(connect: ((port: number) => Promise<number>) | null): void;
+    /** The guest's NIC as the net Worker's DHCP sets it up: what host processes report besides loopback (os.networkInterfaces()). */
+    guestInterface(): GuestInterface;
   };
+
+/** A network interface of the guest (eth0), IPv4. */
+export interface GuestInterface {
+  name: string;
+  address: string;
+  netmask: string;
+  mac: string;
+}
 
 export interface NetWorkerOptions extends DeviceWorkerOptions {
   /**
@@ -247,6 +257,8 @@ export function netWorker(url: string, options: NetWorkerOptions = {}): NetWorke
   };
   start();
   const mac = options.mac ?? "52:54:00:12:34:56";
+  // The page LAN link this pod got (its index), if any.
+  let lanLink: number | null = null;
   let attached = false;
   let member: { lan: Map<number, LanMember>; me: LanMember } | null = null;
   const leave = () => {
@@ -280,6 +292,7 @@ export function netWorker(url: string, options: NetWorkerOptions = {}): NetWorke
         const allow = typeof network.lan === "object" ? network.lan.allow : undefined;
         config.lan = { index: me.index, hostname, ...(allow ? { allow } : {}) };
       }
+      lanLink = me?.index ?? null;
       const init = { ...options.init, network: config, caKey };
       await worker.request({ type: "attach", ...init, ...rings, mac }, (m) => m.type === "ready");
       attached = true;
@@ -298,6 +311,12 @@ export function netWorker(url: string, options: NetWorkerOptions = {}): NetWorke
         await Promise.all(acks);
         member = { lan, me };
       }
+    },
+    guestInterface() {
+      // The gateway's DHCP lease (crates/webpod-net-wasm's pod.rs): 192.168.127.2/24, on a page LAN .2 of the pod's /26 of
+      // 198.19.0.0/16.
+      if (lanLink === null) return { name: "eth0", address: "192.168.127.2", netmask: "255.255.255.0", mac };
+      return { name: "eth0", address: `198.19.${lanLink >> 2}.${((lanLink & 3) << 6) | 2}`, netmask: "255.255.255.192", mac };
     },
     async caCertificate() {
       // Only an attached net Worker has a CA; one that cannot answer means no TLS interception.
