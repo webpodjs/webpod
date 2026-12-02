@@ -125,6 +125,18 @@ every commit.
   diagnostics and `--fix`, and oxfmt's formatted files, are native's on the three browsers; a run takes about 2 s,
   mostly the 11 MB wasm's compile and the threads' start. No JS plugins (oxc has them on 64-bit platforms only).
 
+- **Host processes: sqlite3**: node-sqlite3 5.x and 6.x, a node-gyp addon, loads
+  on the host as its binding on SQLite's official wasm build, the instance node:sqlite and better-sqlite3
+  have: Database, Statement, their queues (serialize, parallelize, exclusive close and exec), parameters (an
+  ArrayBuffer view as a blob, as napi's IsBuffer), rows, errors and the trace, profile and change events, as
+  the addon gives them; under knex and sequelize too. Its work runs in a task of its own instead of libuv's
+  thread pool, so callbacks come in the addon's order, and `interrupt()` finds no statement in flight
+  (natively too when it follows the call at once). `Backup` and `loadExtension` fall back.
+  `npm install sqlite3` succeeds on the host: its install script (prebuild-install's download from GitHub's
+  releases, which have no CORS headers, or node-pre-gyp's, else a node-gyp build the guest cannot make) writes
+  a placeholder where the package's loader looks for the addon instead, which host processes load as the
+  binding (regular node cannot: `npm rebuild sqlite3` builds the addon in the guest).
+
 - **Host processes: prisma**: prisma 7's CLI runs on the host
   without its native schema engine. `generate`, `validate` and `format` no longer try to download
   it (binaries.prisma.sh has no CORS headers), nor does `@prisma/engines`' postinstall, and on
@@ -244,6 +256,11 @@ every commit.
   recently written one, another release's on the same workspace, and removes the rest.
 
 ### Fixed
+
+- **Host processes: sequelize's SQLite dates on WebKit**: a date and time with a space before
+  its zone, as sequelize stores its `DATE`s in SQLite ("2020-02-02 00:00:00.000 +00:00"; `createdAt`,
+  `updatedAt`), and the like (`Z`, `UTC`, `GMT+0100`, `+0530`), were Invalid Dates on WebKit: V8 reads them
+  (its legacy parser), JavaScriptCore does not. Host processes on WebKit read them as V8 does now.
 
 - **A guest agent that restarts no longer leaves the pod hanging**: when the agent's
   session ended (at a frame it could not read, as from an older SDK, or a crash), it killed the

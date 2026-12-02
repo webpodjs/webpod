@@ -135,7 +135,9 @@ const acfScan = "const acfScan = (() => {\n" + part("acf-scan.js") + "\nreturn a
 const sqliteParts = "const sqliteWasm = (() => {\n" + part("sqlite-wasm.js") + "\nreturn sqliteWasm;\n})();\n"
   + "const betterSqlite3Binding = (() => {\n" + part("impl-better-sqlite3.js") + "\nreturn betterSqlite3Binding;\n})();\n"
   // bcrypt's and argon2's bindings (impl-password-hash.js), which process.dlopen loads too.
-  + "const { bcryptBinding, argon2Binding } = (() => {\n" + part("impl-password-hash.js") + "\nreturn { bcryptBinding, argon2Binding };\n})();\n";
+  + "const { bcryptBinding, argon2Binding } = (() => {\n" + part("impl-password-hash.js") + "\nreturn { bcryptBinding, argon2Binding };\n})();\n"
+  // node-sqlite3's binding (impl-node-sqlite3.js), on the same instance.
+  + "const nodeSqlite3Binding = (() => {\n" + part("impl-node-sqlite3.js") + "\nreturn nodeSqlite3Binding;\n})();\n";
 // @electron-internal/extract-zip's binding (impl-extract-zip.js, which process.dlopen loads), its names its own.
 const extractZip = "const extractZipBinding = (() => {\n" + part("impl-extract-zip.js") + "\nreturn extractZipBinding;\n})();\n";
 // The rewrites' cache versions (scripts/rewrite-fingerprint.mjs): what makes their output, node's acorn as it comes.

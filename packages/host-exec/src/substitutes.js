@@ -81,6 +81,11 @@ export const NAPI = [
   // build's build/Release/argon2.node): their bindings on PASSWORD_HASH's packages (impl-password-hash.js).
   [/\/bcrypt\/(?:prebuilds\/[^/]+\/bcrypt(?:\.[a-z0-9]+)*|lib\/binding\/napi-v\d+\/bcrypt_lib|build\/(?:Release|Debug)\/bcrypt_lib)\.node$/, null, null, "bcrypt"],
   [/\/argon2\/(?:prebuilds\/[^/]+\/argon2(?:\.[a-z0-9]+)*|build\/(?:Release|Debug)\/argon2)\.node$/, null, null, "argon2"],
+  // sqlite3 (node-sqlite3 5.x and 6.x, node-gyp: 5.1.7's and 6.x's build/Release/node_sqlite3.node from prebuild-install
+  // or node-gyp at install, 5.0's to 5.1.6's lib/binding/napi-v<n>-<platform>-<libc>-<arch>/node_sqlite3.node from
+  // node-pre-gyp; on the host a placeholder, spawn-route.js sqlite3Install): its binding on SQLite's wasm build too
+  // (impl-node-sqlite3.js).
+  [/\/sqlite3\/(?:build\/(?:Release|Debug)|lib\/binding\/napi-v\d+-[^/]+)\/node_sqlite3\.node$/, null, null, "sqlite3"],
   // sharp: no substitute here, its own loader goes on to @img/sharp-wasm32 (emnapi; npm installs it on every
   // platform) when the native addon does not load; null spares the registry lookup of the napi-rs rule below.
   [/\/@img\/sharp-[^/]+\/lib\/sharp-[^/]+\.node$/, null],
