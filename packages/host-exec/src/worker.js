@@ -759,7 +759,8 @@ async function boot(m) {
   // is published after TypeScript's release, and a project that ran its tsc in between would stay in the guest.
   const NONE_FOR = 24 * 3600 * 1000;
   const noneYet = (p) => { try { const st = host.vfs.stat(p, true); return !st.isDir && Date.now() - st.mtimeMs < NONE_FOR; } catch { return false; } };
-  host.wasmPackage = (pkg, version) => {
+  // pins: FETCH's (each package of the install, version and sha512).
+  host.wasmPackage = (pkg, version, pins) => {
     const key = pkg + "@" + version, dir = CACHE + "/" + key;
     if (packages.has(key)) return packages.get(key);
     let got;
@@ -771,7 +772,7 @@ async function boot(m) {
       // The fetch is not a side effect of the program's (its output is piped, it writes only the cache): an addon
       // that then cannot load still falls back from the start.
       const effects = host.effects;
-      const r = host.spawnSync({ file: host.execPath, args: [host.execPath, "-e", FETCH, pkg, version, CACHE, registry], env: host.env, cwd: host.cwd, stdio: ["ignore", "pipe", "pipe"] });
+      const r = host.spawnSync({ file: host.execPath, args: [host.execPath, "-e", FETCH, pkg, version, CACHE, registry, ...(pins ? ["", JSON.stringify(pins)] : [])], env: host.env, cwd: host.cwd, stdio: ["ignore", "pipe", "pipe"] });
       host.effects = effects;
       got = r.status === 0 && isFile(dir + "/package.json") ? { dir }
         : r.status === 2 ? { reason: key + " is not in the registry" }

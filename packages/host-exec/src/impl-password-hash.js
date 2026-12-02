@@ -3,38 +3,100 @@
 // bcryptjs, the same algorithm in JS; argon2's (argon2.cpp, 0.40 and up) on @node-rs/argon2's wasm32-wasi build, the
 // RustCrypto argon2 crate (the same hashes as the reference C code).
 
-// bcrypt 5.x/6.x's binding: gen_salt_sync, encrypt_sync, compare_sync, get_rounds and their callback forms, with the
-// native code's checks and errors (ValidateSalt: version 2, minor a or b, rounds 4 to 31, a 22 character salt).
-// Its async forms are bcryptjs's, which compute in slices between event loop turns, as native's run on the thread pool.
-// A Buffer password is its UTF-8 text (bcryptjs takes strings); one that is not UTF-8 is HostUnsupported.
+// What host mode cannot do: before the program's first side effect, the process falls back to the guest now, whatever
+// catches the error (a server's request handler; argon2's is a promise's rejection); after it, the error, which ends
+// the process unless the program catches it.
+const fallback = (ctx, what) => {
+  ctx.host?.forceFallback?.(what);
+  return ctx.unsupported?.(what) ?? new Error("webpod: " + what + " is not supported in host mode");
+};
+
+// bcrypt 5.x/6.x's binding (src/bcrypt_node.cc, src/bcrypt.cc): gen_salt_sync, encrypt_sync, compare_sync,
+// get_rounds and their callback forms on bcryptjs, reading their arguments as the native code does: a salt or a
+// hash is the C string of its UTF-8 (up to a NUL); ValidateSalt's checks (a version character up to '2', minor a, b or
+// none, atoi's rounds from 4 to 30, as (uint8_t)1 << 31 is negative there, 16 bytes of salt); gen_salt's rounds a
+// u_int8_t then 4 to 31; bcrypt_get_rounds' parse; and the key bcrypt() takes: the password's bytes (a string's UTF-8,
+// a lone surrogate U+FFFD, as napi's), $2b$'s at most 72 and its NUL, $2a$'s and $2$'s length a u_int8_t (the $2a$
+// wraparound: a password of 255 bytes and more is its first (length mod 256) bytes, or its first byte again and again).
+// compare is constant-time (bcryptjs's safeStringCompare) and false for a hash it cannot take, as native's.
+// The async forms are bcryptjs's, which compute in slices between event loop turns, as native's run on the thread
+// pool. What bcryptjs cannot take, as it hashes a string's UTF-8, is HostUnsupported: a password Buffer that is not
+// UTF-8, a wrapped key cut in a character, a salt with characters outside bcrypt's base64 (native's hash of it reads
+// uninitialized bytes).
 export function bcryptBinding(ctx, bc) {
-  const unsupported = (what) => ctx.unsupported?.("bcrypt's " + what) ?? new Error("webpod: bcrypt's " + what + " is not supported in host mode");
-  const td = new TextDecoder("utf-8", { fatal: true });
-  const text = (v) => {
-    if (typeof v === "string") return v;
-    if (ArrayBuffer.isView(v)) {
-      try { return td.decode(v); } catch { throw unsupported("a password Buffer that is not UTF-8"); }
-    }
-    return String(v);
-  };
-  const SALT = /^\$2[ab]?\$(\d\d)\$/;
-  const validSalt = (s) => {
-    const m = typeof s === "string" && SALT.exec(s);
-    if (!m) return false;
-    const n = Number(m[1]);
-    return n >= 4 && n <= 31 && Math.floor((s.length - m[0].length) * 3 / 4) >= 16;
-  };
+  const unsupported = (what) => fallback(ctx, "bcrypt's " + what);
+  const te = new TextEncoder(), td = new TextDecoder("utf-8", { fatal: true });
   const INVALID_SALT = "Invalid salt. Salt must be in the form of: $Vers$log2(NumRounds)$saltvalue";
   const args = (n, got) => { if (got < n) throw new TypeError(n + " argument" + (n > 1 ? "s" : "") + " expected"); };
+  // The password's bytes (the binding's std::string data): a Buffer's own, a string's UTF-8.
+  const bytesOf = (v) => (ArrayBuffer.isView(v) ? new Uint8Array(v.buffer, v.byteOffset, v.byteLength) : te.encode(String(v)));
+  const text = (b, what) => { try { return td.decode(b); } catch { throw unsupported(what); } };
+  // A salt's or a hash's c_str(): its UTF-8 up to the first NUL.
+  const cstr = (v) => { const b = te.encode(String(v)), i = b.indexOf(0); return i < 0 ? b : b.subarray(0, i); };
+  const atoi = (b, i) => {
+    while (b[i] === 32 || (b[i] >= 9 && b[i] <= 13)) i++;
+    const neg = b[i] === 45;
+    if (neg || b[i] === 43) i++;
+    let n = 0;
+    while (b[i] >= 48 && b[i] <= 57) n = (n * 10 + b[i++] - 48) | 0;
+    return neg ? -n | 0 : n;
+  };
+  // ValidateSalt: { minor (a character code, 0 for none), rounds, rest: the bytes after the rounds' "$" }, or null.
+  const parse = (salt) => {
+    const b = cstr(salt);
+    if (b[0] !== 36 || b[1] === undefined || b[1] > 0x32) return null;
+    let p = 1, minor = 0;
+    if (b[2] !== 36) {
+      if (b[2] !== 97 && b[2] !== 98) return null;
+      minor = b[2];
+      p = 2;
+    }
+    p += 2;
+    if (b[p + 2] !== 36) return null;
+    const rounds = atoi(b, p);
+    if (rounds > 31 || rounds < 0 || (1 << rounds) < 16) return null;
+    const rest = b.subarray(p + 3);
+    return Math.floor((rest.length * 3) / 4) < 16 ? null : { minor, rounds, rest };
+  };
+  const B64 = /^[./A-Za-z0-9]{22}/;
+  const saltText = (s) => B64.exec(String.fromCharCode(...s.rest.subarray(0, 22)))?.[0];
+  // bcrypt()'s key and bcryptjs's salt for it: [password, salt, the hash's prefix when bcryptjs's is another's].
+  const keyed = (data, s, chars) => {
+    const key = bytesOf(data), L = key.length, minor = s.minor ? String.fromCharCode(s.minor) : "";
+    const rounds = "$" + String(s.rounds).padStart(2, "0") + "$" + chars;
+    // The key stream is 72 bytes of the key, cycled: a wrapped length of 72 or more is the same as bcryptjs's.
+    const k = (L + (s.minor ? 1 : 0)) & 0xff;
+    const wrapped = (s.minor === 97 ? L >= 255 : s.minor === 0 && L >= 256) && k < 72;
+    if (!wrapped) return [text(key, "a password Buffer that is not UTF-8"), "$2" + minor + rounds, null];
+    // The wrapped key, without the NUL bcryptjs adds for $2a$: hashed as $2$'s, then named $2a$ again.
+    return [text(key.subarray(0, k || 1), "$2" + minor + "$ key of " + L + " bytes cut in a character"), "$2" + rounds, "$2" + minor];
+  };
+  const named = (h, prefix) => (prefix ? prefix + h.slice(2) : h);
+  const encryptSync = (data, s) => {
+    const chars = saltText(s);
+    if (!chars) throw unsupported("salt with characters outside its base64");
+    const [pw, salt, prefix] = keyed(data, s, chars);
+    return named(bc.hashSync(pw, salt), prefix);
+  };
+  const encryptAsync = (data, s, cb) => {
+    const chars = saltText(s);
+    if (!chars) throw unsupported("salt with characters outside its base64");
+    const [pw, salt, prefix] = keyed(data, s, chars);
+    bc.hash(pw, salt, (err, h) => cb(err ?? undefined, err ? undefined : named(h, prefix)));
+  };
+  // bcryptjs's safeStringCompare, on bytes: the hash computed (ASCII) and the one given (its c_str()).
+  const same = (h, given) => {
+    let diff = h.length ^ given.length;
+    for (let i = 0; i < h.length; i++) diff |= h.charCodeAt(i) ^ (given[i] ?? 0);
+    return diff === 0;
+  };
   const genSalt = (minor, rounds, seed, which) => {
     if (typeof minor !== "string") throw new TypeError("First argument must be a string");
     if (!ArrayBuffer.isView(seed) || seed.length !== 16) throw new TypeError(which + " argument must be a 16 byte Buffer");
-    let r = Math.trunc(Number(rounds)) | 0;
-    r = r < 4 ? 4 : r > 31 ? 31 : r;
-    return "$2" + minor[0] + "$" + String(r).padStart(2, "0") + "$" + bc.encodeBase64(Array.from(seed), 16);
+    // An int32_t, then bcrypt_gensalt's u_int8_t log_rounds, clamped.
+    const r = (Number(rounds) | 0) & 0xff;
+    return "$2" + minor[0] + "$" + String(r < 4 ? 4 : r > 31 ? 31 : r).padStart(2, "0") + "$" + bc.encodeBase64(Array.from(seed), 16);
   };
-  const hashSync = (pw, salt) => bc.hashSync(pw, salt.slice(0, 29));
-  const compareSync = (pw, hash) => validSalt(hash) && hashSync(pw, hash) === hash;
   return {
     gen_salt_sync(minor, rounds, seed) { args(3, arguments.length); return genSalt(minor, rounds, seed, "Third"); },
     gen_salt(minor, rounds, seed, cb) {
@@ -44,29 +106,39 @@ export function bcryptBinding(ctx, bc) {
     },
     encrypt_sync(data, salt) {
       args(2, arguments.length);
-      const pw = text(data);
-      if (!validSalt(String(salt))) throw new Error(INVALID_SALT);
-      return hashSync(pw, String(salt));
+      const s = parse(salt);
+      if (!s) throw new Error(INVALID_SALT);
+      return encryptSync(data, s);
     },
     encrypt(data, salt, cb) {
       args(3, arguments.length);
-      const pw = text(data);
-      salt = String(salt);
-      if (!validSalt(salt)) { setImmediate(() => cb(new Error(INVALID_SALT))); return; }
-      bc.hash(pw, salt.slice(0, 29), (err, h) => cb(err ?? undefined, err ? undefined : h));
+      const s = parse(salt);
+      if (!s) { setImmediate(() => cb(new Error(INVALID_SALT))); return; }
+      encryptAsync(data, s, cb);
     },
-    compare_sync(data, hash) { args(2, arguments.length); return compareSync(text(data), String(hash)); },
+    compare_sync(data, hash) {
+      args(2, arguments.length);
+      const s = parse(hash);
+      // Characters outside the base64 (native hashes uninitialized bytes): the hash computed has none, so not the same.
+      if (!s || !saltText(s)) return false;
+      return same(encryptSync(data, s), cstr(hash));
+    },
     compare(data, hash, cb) {
       args(3, arguments.length);
-      const pw = text(data);
-      hash = String(hash);
-      if (!validSalt(hash)) { setImmediate(() => cb(undefined, false)); return; }
-      bc.hash(pw, hash.slice(0, 29), (err, h) => cb(err ?? undefined, err ? undefined : h === hash));
+      const s = parse(hash);
+      if (!s || !saltText(s)) { setImmediate(() => cb(undefined, false)); return; }
+      const given = cstr(hash);
+      encryptAsync(data, s, (err, h) => cb(err, err ? undefined : same(h, given)));
     },
     get_rounds(hash) {
       args(1, arguments.length);
-      const m = SALT.exec(String(hash));
-      const n = m ? Number(m[1]) : 0;
+      // bcrypt_get_rounds: "$", a version character, maybe a minor one, "$", then atoi (a u_int32_t).
+      const b = cstr(hash);
+      let i = 0, n = 0;
+      if (b[i++] === 36 && b[i++] !== undefined) {
+        if (b[i] !== undefined && b[i] !== 36) i++;
+        if (b[i++] === 36) n = atoi(b, i) >>> 0;
+      }
       if (!n) throw new Error("invalid hash provided");
       return n;
     },
@@ -77,17 +149,23 @@ export function bcryptBinding(ctx, bc) {
 // raw hash (the package's JS makes the PHC string). @node-rs/argon2's hashRaw takes the same parameters, but no
 // associated data: a hash with some (associatedData, rare) is HostUnsupported.
 export function argon2Binding(ctx, rs) {
-  const unsupported = (what) => ctx.unsupported?.("argon2's " + what) ?? new Error("webpod: argon2's " + what + " is not supported in host mode");
+  const unsupported = (what) => fallback(ctx, "argon2's " + what);
   const { Buffer } = ctx.requireBuiltin("buffer");
   return {
     hash(o) {
       if (arguments.length !== 1) throw new TypeError("Hash: expected 1 argument");
       return (async () => {
         if (o.data?.length) throw unsupported("associated data (@node-rs/argon2 has none)");
+        // argon2_ctx's errors where @node-rs/argon2's are its own; a version other than 0x10 and 0x13, which the
+        // reference code takes (into its first hash, filling blocks as 0x13's), is not @node-rs/argon2's.
+        const type = Number(o.type), version = Number(o.version);
+        if (Number(o.hashLength) === 0) throw new Error("Output pointer is NULL");
+        if (type !== 0 && type !== 1 && type !== 2) throw new Error("There is no such version of Argon2");
+        if (version !== 0x10 && version !== 0x13) throw unsupported("version " + version + " (@node-rs/argon2 has 0x10 and 0x13)");
         const raw = await rs.hashRaw(o.password, {
           salt: o.salt, secret: o.secret?.length ? o.secret : undefined, outputLen: Number(o.hashLength),
           memoryCost: Number(o.m), timeCost: Number(o.t), parallelism: Number(o.p),
-          algorithm: Number(o.type), version: Number(o.version) === 0x10 ? 0 : 1,
+          algorithm: type, version: version === 0x10 ? 0 : 1,
         });
         return Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
       })();

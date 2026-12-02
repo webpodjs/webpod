@@ -91,10 +91,25 @@ export const NAPI = [
 ];
 
 // What the bcrypt and argon2 bindings run on, from node_modules when the project has that version, else fetched into the
-// cache (host.wasmPackage): bcryptjs, bcrypt in JS (its CommonJS build); @node-rs/argon2's wasm32-wasi build.
+// cache (host.wasmPackage): bcryptjs, bcrypt in JS (its CommonJS build); @node-rs/argon2's wasm32-wasi build. Code
+// that hashes passwords: every package of the fetch pinned to its version and sha512 (FETCH's pins).
 export const PASSWORD_HASH = {
-  bcrypt: { pkg: "bcryptjs", version: "3.0.3", entry: "umd/index.js" },
-  argon2: { pkg: "@node-rs/argon2-wasm32-wasi", version: "2.2.2" },
+  bcrypt: {
+    pkg: "bcryptjs", version: "3.0.3", entry: "umd/index.js",
+    pins: { bcryptjs: ["3.0.3", "sha512-GlF5wPWnSa/X5LKM1o0wz0suXIINz1iHRLvTS+sLyi7XPbe5ycmYI3DlZqVGZZtDgl4DmasFg7gOB3JYbphV5g=="] },
+  },
+  argon2: {
+    pkg: "@node-rs/argon2-wasm32-wasi", version: "2.2.2",
+    pins: {
+      "@node-rs/argon2-wasm32-wasi": ["2.2.2", "sha512-XgOOIJz8cfJgsvlUSLszK4V12ugS5uwBb5MhNKdR+hjhVTXqUF5+479EbNXcZdfmVUgrc3DDr8KSluEI7ZHJQg=="],
+      "@emnapi/core": ["2.0.0-alpha.5", "sha512-DbeLFquQJyYGwM3LzPdjvb4IRmAAQuTzEmqUGtIAYxlAO4ArfUZ7WMytLWDSsCAYm6MZJNeojaawQQiFrFVehg=="],
+      "@emnapi/runtime": ["2.0.0-alpha.5", "sha512-SS4jUXRklsrPKTEtW92WHdneh9QBrZGmRyeYEac2ktLN3ie1wd/BrkBbk4DqPWKhjSFfrR8NClXwMlfZ73m60A=="],
+      "@emnapi/wasi-threads": ["2.1.0", "sha512-DM18NXgQ5coifswrwhFgrqeW/UiFRaLj0aLKU0cp0FoYjEfP/hj/yUeF+Hz754ViG+jQmG2HIeDCUeQsPnRwOA=="],
+      "@napi-rs/wasm-runtime": ["1.2.7", "sha512-zJccwplOAbgfZju95IUHazLnx9RAPtPN2YGJXI6UbrgeaR9QfPjGrQL6ERkSAtnVCA4Q+83ApGyaX5zdpCaKkQ=="],
+      "@tybys/wasm-util": ["0.10.5", "sha512-dOGOPxlaNV+G046mZzN+9C0dAcQZeSKcXiVaM0TYy/LM4ttTmgSBDxYfovcYI8Em3+eAbiAYpvWLOv8+ZVRJKA=="],
+      tslib: ["2.9.1", "sha512-a4Ux9VKuIMHsOS7ENbEq6hK2ZGYIT27Rtl0E4eD9KqwxhKiQeMZE/9xb3IdYwWaSOyIBQLExhQgXDTYoiCxnWA=="],
+    },
+  },
 };
 
 // Any other napi-rs addon: napi-rs publishes a package per platform, <name>-<platform>-<arch>[-<abi>], and
@@ -226,16 +241,19 @@ export function execSubstitute(path, real, fs, args = [], env = {}) {
   return null;
 }
 
-// Fetches <pkg>@<version> into <cache>/<pkg>@<version>: node -e FETCH <pkg> <version> <cache> <registry> [<skip>].
+// Fetches <pkg>@<version> into <cache>/<pkg>@<version>: node -e FETCH <pkg> <version> <cache> <registry> [<skip>]
+// [<pins>].
 // Runs as a host node child (its sockets go through the net Worker, the guest's egress rules); exits 0 when the
 // directory is there, 2 when the registry has no such package or version (then <cache>/<pkg>@<version>.none is
 // written), else 1 with the reason on stderr. The package's dependencies (and required peers) not bundled in its
 // tarball are installed into its node_modules as npm would lay them out (napi-rs wasm builds need @napi-rs/wasm-runtime
 // and emnapi), from the same registry, each tarball's sha512 integrity checked; skip: dependencies left out
-// (comma-separated names: what the caller provides itself). Unpacked into a temporary directory first, renamed at the
-// end: a process that finds the directory finds all of it.
+// (comma-separated names: what the caller provides itself); pins (JSON, { name: [version, integrity] }): every package
+// of the install, the package too, is that version with that sha512 (PASSWORD_HASH's), else the fetch fails.
+// Unpacked into a temporary directory first, renamed at the end: a process that finds the directory finds all of it.
 function fetchPackage() {
-  const [pkg, version, cache, registry, skip = ""] = process.argv.slice(1);
+  const [pkg, version, cache, registry, skip = "", pinned = ""] = process.argv.slice(1);
+  const pins = pinned ? JSON.parse(pinned) : null;
   const https = require("https"), http = require("http"), crypto = require("crypto"), zlib = require("zlib"), fs = require("fs"), path = require("path");
   class NotFound extends Error {}
   const get = (url, accept, n = 0) => new Promise((resolve, reject) => {
@@ -255,6 +273,7 @@ function fetchPackage() {
     if (!tarball || !/^sha512-/.test(integrity ?? "")) throw new Error(meta.name + "@" + meta.version + ": no tarball or sha512 integrity in the registry metadata");
     const tgz = await get(tarball, "application/octet-stream");
     if ("sha512-" + crypto.createHash("sha512").update(tgz).digest("base64") !== integrity) throw new Error(tarball + ": integrity mismatch");
+    if (pins && (pins[meta.name]?.[0] !== meta.version || pins[meta.name][1] !== integrity)) throw new Error(meta.name + "@" + meta.version + " (" + integrity + "): not the pinned " + (pins[meta.name]?.join(" ") ?? "package"));
     const tar = zlib.gunzipSync(tgz);
     let longName = null;
     for (let o = 0; o + 512 <= tar.length;) {
@@ -331,6 +350,11 @@ function fetchPackage() {
   // The version npm would pick: the latest tag when it satisfies the range, else the highest that does.
   const pick = async (name, range) => {
     const doc = await packument(name), latest = doc["dist-tags"]?.latest;
+    if (pins) {
+      const v = pins[name]?.[0];
+      if (!v || !doc.versions?.[v] || !satisfies(v, range)) throw new Error(name + "@" + range + ": not pinned" + (v ? " (" + v + ")" : ""));
+      return doc.versions[v];
+    }
     if (doc.versions?.[range]) return doc.versions[range];
     if (latest && satisfies(latest, range)) return doc.versions[latest];
     const best = Object.keys(doc.versions ?? {}).filter((v) => satisfies(v, range)).sort((a, b) => cmp(parse(b), parse(a)))[0];

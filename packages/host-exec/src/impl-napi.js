@@ -104,7 +104,7 @@ impls.process_methods = (ctx, b, ref) => {
       const use = PASSWORD_HASH[sub.loader];
       let dir = installed(dirOf(filename), use.pkg, use.version);
       if (!dir) {
-        const got = ctx.host.wasmPackage(use.pkg, use.version);
+        const got = ctx.host.wasmPackage(use.pkg, use.version, use.pins);
         if (!got.dir) throw fail(filename, got.reason);
         dir = got.dir;
       }
