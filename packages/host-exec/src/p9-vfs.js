@@ -95,6 +95,11 @@ export class P9Vfs {
     // Directories a batch's mkdir is making (key -> { names made in them meanwhile, calls in flight }): the call that
     // made one may finish after others of the batch made things in it (a one-phase mkdir a call fell back to).
     this.making = new Map();
+    // What is in a directory read whole (entryType: node's module resolution looks up package.json in each
+    // directory up a module's path, and its extensions one by one): its names go into listed, their kinds (file, dir)
+    // here; lookups: per directory, the entryType calls before its listing is read (false: not to be read, a symlink
+    // on its path).
+    this.kinds = new Map(); this.lookups = new Map();
     this.cstats = { statHits: 0, statMisses: 0, dirHits: 0, flushes: 0 };
     const r = this.rpc(new Enc(T.VERSION).u32(msize).str("9P2000.L").done());
     this.msize = r.u32();
@@ -225,7 +230,7 @@ export class P9Vfs {
 
   // ---- caches ----
   fresh() { const g = Atomics.load(this.gen, 0); if (g !== this.seenGen) { this.seenGen = g; this.flush(); } }
-  flush() { this.cstats.flushes++; this.stats.clear(); this.linked.clear(); this.listed.clear(); for (const m of this.making.values()) m.names.clear(); for (const d of this.dirs.values()) this.clunk(d.fid); this.dirs.clear(); this.mut = (this.mut ?? 0) + 1; }
+  flush() { this.cstats.flushes++; this.stats.clear(); this.linked.clear(); this.listed.clear(); this.kinds.clear(); this.lookups.clear(); for (const m of this.making.values()) m.names.clear(); for (const d of this.dirs.values()) this.clunk(d.fid); this.dirs.clear(); this.mut = (this.mut ?? 0) + 1; }
   /**
    * A directory made here (key: its names from the mount's root, no symlink): empty but for what is made in it next,
    * and for what the batch made in it while the call that made it was in flight (making).
@@ -238,12 +243,15 @@ export class P9Vfs {
   named(key) {
     const i = key.lastIndexOf("/"), dir = i < 0 ? "" : key.slice(0, i), name = key.slice(i + 1);
     this.listed.get(dir)?.add(name);
+    this.kinds.get(dir)?.delete(name);
     this.making.get(dir)?.names.add(name);
   }
   /** `key` names nothing any more; tree: nor anything below it (a directory removed or moved). */
   unnamed(key, tree = false) {
     const i = key.lastIndexOf("/"), dir = i < 0 ? "" : key.slice(0, i), name = key.slice(i + 1);
     this.listed.get(dir)?.delete(name);
+    this.kinds.get(dir)?.delete(name);
+    if (tree) for (const k of [...this.kinds.keys()]) if (k === key || k.startsWith(key + "/")) { this.kinds.delete(k); this.listed.delete(k); }
     this.making.get(dir)?.names.delete(name);
     if (tree) {
       for (const k of [...this.listed.keys()]) if (k === key || k.startsWith(key + "/")) this.listed.delete(k);
@@ -251,9 +259,10 @@ export class P9Vfs {
     }
   }
   /**
-   * Not there, for sure: its directory was made here and nothing made it since (call after fresh()). A batch's call
-   * that may make a name names it when it begins (mkdirBegin, mkdirpBegin, openPipelined, renameBegin): the calls of
-   * the batch after it are then sent to the server, which takes them in order, instead of answered "absent" here.
+   * Not there, for sure: its directory was made here, or read whole (listingOf), and nothing made it since (call
+   * after fresh()). A batch's call that may make a name names it when it begins (mkdirBegin, mkdirpBegin,
+   * openPipelined, renameBegin): the calls of the batch after it are then sent to the server, which takes them in
+   * order, instead of answered "absent" here.
    */
   knownAbsent(key) { if (!key) return false; const i = key.lastIndexOf("/"), names = this.listed.get(i < 0 ? "" : key.slice(0, i)); return !!names && !names.has(key.slice(i + 1)); }
   cacheDir(key, fid, qid) {
@@ -377,6 +386,45 @@ export class P9Vfs {
     return this.attrs(new Dec(attr));
   }
   fstat(fd) { return this.getattr(this.fd(fd).fid); }
+  /**
+   * What path is, from its directory's listing: "file", "dir", null (nothing there), or undefined (not known here: a
+   * symlink, another kind, no listing; stat it). The listing is read at the second lookup in a directory (one
+   * round trip, as a stat's), and kept as the stat cache is (others' changes drop it: gen; ours update it).
+   */
+  entryType(path) {
+    if (!this.gen || !this.post) return undefined;
+    this.fresh();
+    const key = this.keyOf(path);
+    if (!key) return undefined;
+    const i = key.lastIndexOf("/"), dir = i < 0 ? "" : key.slice(0, i), name = key.slice(i + 1);
+    const names = this.listingOf(dir);
+    if (!names) return undefined;
+    if (!names.has(name)) { this.cstats.absent = (this.cstats.absent ?? 0) + 1; return null; }
+    const k = this.kinds.get(dir)?.get(name);
+    if (k) this.cstats.kinds = (this.cstats.kinds ?? 0) + 1;
+    return k;
+  }
+  /** The names in directory dir (its key), read whole at its second lookup here (entryType), else null. */
+  listingOf(dir) {
+    const have = this.listed.get(dir);
+    if (have) return have;
+    const seen = this.lookups.get(dir);
+    if (seen === false) return null;
+    this.lookups.set(dir, (seen ?? 0) + 1);
+    if (!seen) return null;
+    const g = this.seenGen;
+    let entries;
+    try { const fin = this.readdirBegin(this.prefix + (dir ? "/" + dir : ""), true); this.drain?.(); entries = fin(); } catch { entries = null; }
+    // A symlink on its path (its names would be another directory's too), an error: not read again.
+    if (!entries) { this.lookups.set(dir, false); return null; }
+    // Anyone's change meanwhile: not kept.
+    if (Atomics.load(this.gen, 0) !== g || this.seenGen !== g || this.listed.has(dir)) return null;
+    const names = new Set(entries.map((e) => e[0]));
+    this.listed.set(dir, names);
+    this.kinds.set(dir, new Map(entries.filter((e) => e[1] === "file" || e[1] === "dir")));
+    this.cstats.listings = (this.cstats.listings ?? 0) + 1;
+    return names;
+  }
   access(path, mode) {
     const st = this.stat(path, true), { uid, gid } = this.creds();
     if (!mode) return;
@@ -385,14 +433,46 @@ export class P9Vfs {
     if ((bits & mode) !== mode) throw this.err(13);
   }
   open(path, flags, mode = 0o666) { const finish = this.openBegin(path, flags, mode); this.drain?.(); return finish(); }
-  openBegin(path, flags, mode = 0o666) {
+  /**
+   * A file's bytes, as open() then readAll(), in one round trip for one of up to msize - IOHDR bytes (a module's
+   * load was three, open, getattr and read): its Tgetattr and first Tread go with open's walk and Tlopen, on its fid.
+   * Open's errors are open()'s.
+   */
+  readFile(path) {
+    let attr, data;
+    const want = this.msize - IOHDR;
+    const sent = { send: (fid) => {
+      this.post(new Enc(T.GETATTR).u32(fid).u64(0x3fff).done(), (r) => { attr = r; });
+      this.post(new Enc(T.READ).u32(fid).u64(0).u32(want).done(), (r) => { data = r; });
+    } };
+    const finish = this.openBegin(path, O.RDONLY, 0, sent);
+    this.drain?.();
+    const fd = finish();
+    // A directory: null, for open() and read()'s EISDIR (node's syscall is read).
+    if (this.fd(fd).dir) { this.close(fd); return null; }
+    try {
+      // Not sent with the open, or the open took its slow path (a symlink on the way: its fid, which may be the same
+      // number, was let go), or the read failed: the plain read.
+      if (!sent.took || this.lerror(attr) || this.lerror(data)) return this.readAll(fd);
+      const size = this.attrs(new Dec(attr)).size, d = new Dec(data), n = d.u32(), f = this.fd(fd);
+      const buf = new Uint8Array(Math.max(size, n, 4096));
+      buf.set(d.bytes(n), 0);
+      f.pos = n;
+      // A short read is the end (read()'s rule), else what is left of the size its stat gave.
+      return n < want ? buf.subarray(0, n) : this.readOn(fd, buf, n, size);
+    } finally { this.close(fd); }
+  }
+  openBegin(path, flags, mode = 0o666, after) {
     // What another client did since (a child made the file a lookup here found missing: create-expo-app's template) first.
     if (this.gen) this.fresh();
     if (this.gen && (flags & (O.ACCMODE | O.TRUNC | O.CREAT))) this.touched(path);
     if (this.gen && !(flags & O.CREAT)) { const neg = this.stats.get(this.keyOf(path) + "\0" + (flags & O.NOFOLLOW ? 0 : 1)); if (neg?.err) { this.cstats.statHits++; return () => { throw neg.err; }; } }
-    const fast = this.post && this.gen ? this.openPipelined(path, flags, mode) : null;
+    const fast = this.post && this.gen ? this.openPipelined(path, flags, mode, after) : null;
     return () => {
-      const { fid, qid } = (fast && fast()) || this.openSlow(path, flags, mode);
+      const got = fast && fast();
+      // after (readFile): whether what it sent went with the fid the open took.
+      if (after) after.took = !!got;
+      const { fid, qid } = got || this.openSlow(path, flags, mode);
       const fd = this.nextFd++;
       this.fds.set(fd, { fid, pos: 0, append: !!(flags & O.APPEND), dir: !!(qid.type & QTDIR), path });
       return fd;
@@ -427,7 +507,7 @@ export class P9Vfs {
    * succeed. Anything it is not sure of (a symlink, an error other than the plain ones) undoes what it got
    * and returns null for the component-by-component path. Throws what that path would.
    */
-  openPipelined(path, flags, mode) {
+  openPipelined(path, flags, mode, after) {
     this.fresh();
     const names = this.namesOf(path);
     if (!names.length) return null;
@@ -467,6 +547,8 @@ export class P9Vfs {
     this.post(e.done(), (r) => { walk = r; });
     // With O_EXCL a file that is there is EEXIST: its Tlopen, sent ahead, must not truncate it (fs.openSync(f, "wx")).
     this.post(new Enc(T.LOPEN).u32(fid).u32(flags & (O.ACCMODE | O.TRUNC | O.APPEND | O.DIRECTORY) & ~(create && flags & O.EXCL ? O.TRUNC : 0)).done(), (r) => { lopen = r; });
+    // What the caller sends on the opened file with it (readFile): taken in order, it fails as the open did.
+    if (!create) after?.send(fid);
     if (create) {
       cfid = this.fid();
       const { gid, umask } = this.creds();
@@ -516,8 +598,10 @@ export class P9Vfs {
     this.freeFids.push(fid);
     if (created) { this.named(key); return { fid: cfid, qid: new Dec(lcreate).qid() }; }
     if (create) { if (!this.lerror(clone)) this.clunk(cfid); else this.freeFids.push(cfid); }
-    // Not there, and not created: the plain errors when the walk stopped at a known directory or file.
-    if (!(flags & O.CREAT) && (this.lerror(walk)?.code === "ENOENT" || qids.length < rest.length)) {
+    // Not there, and not created: the plain errors when the walk stopped at a known directory or file. Another error of
+    // the walk (EACCES: a directory it may not search) is the component-by-component path's.
+    const werr = this.lerror(walk);
+    if (!(flags & O.CREAT) && (werr ? werr.code === "ENOENT" : qids.length < rest.length)) {
       const last = qids[qids.length - 1];
       throw this.err(qids.length && !(last.type & QTDIR) ? 20 : 2);
     }
@@ -552,10 +636,15 @@ export class P9Vfs {
     if (pos < 0) f.pos += k;
     return k;
   }
+  // As node's readFileSync: the size its stat gave (no read after it: a round trip per module), or up to the end
+  // of a file whose size it does not know (0) or that is shorter now.
   readAll(fd) {
     const f = this.fd(fd);
-    let size = this.getattr(f.fid).size, buf = new Uint8Array(size || 4096), n = 0;
-    for (;;) {
+    const size = this.getattr(f.fid).size;
+    return this.readOn(fd, new Uint8Array(size || 4096), 0, size);
+  }
+  readOn(fd, buf, n, size) {
+    while (!size || n < size) {
       if (n === buf.length) { const nb = new Uint8Array(buf.length * 2); nb.set(buf); buf = nb; }
       const k = this.read(fd, buf, n, buf.length - n, -1);
       if (!k) break;
@@ -612,16 +701,17 @@ export class P9Vfs {
   /**
    * readdir() in one round trip: Twalk from the deepest cached directory, Tlopen, a first Treaddir; a short
    * reply is the whole listing (the server stops only when the next entry would not fit), else the rest is read on.
-   * A walk that does not end at the path (missing, a symlink) or a failure: the one-phase readdir, with its errors.
+   * A walk that does not end at the path (missing, a symlink) or a failure: the one-phase readdir, with its errors;
+   * plain (listingOf): null then.
    */
-  readdirBegin(path) {
-    if (!this.post || !this.gen) return () => this.readdir(path);
+  readdirBegin(path, plain = false) {
+    if (!this.post || !this.gen) return () => (plain ? null : this.readdir(path));
     this.fresh();
     const names = this.namesOf(path);
     let from = this.root, base = 0;
     for (let k = names.length; k > 0; k--) { const d = this.dirs.get(names.slice(0, k).join("/")); if (d) { from = d.fid; base = k; break; } }
     const rest = names.slice(base);
-    if (rest.length > MAX_WALK) return () => this.readdir(path);
+    if (rest.length > MAX_WALK) return () => (plain ? null : this.readdir(path));
     const fid = this.fid(), count = this.msize - IOHDR, e = new Enc(T.WALK).u32(from).u32(fid).u16(rest.length);
     for (const n of rest) e.str(n);
     let walk, lopen, rd;
@@ -634,6 +724,7 @@ export class P9Vfs {
       const walked = !this.lerror(walk) && qids.length === rest.length;
       if (!walked || qids.some((q) => q.type & QTSYMLINK) || this.lerror(lopen) || this.lerror(rd)) {
         if (walked) this.clunk(fid); else this.freeFids.push(fid);
+        if (plain) return null;
         this.cstats.pipeFallback = (this.cstats.pipeFallback ?? 0) + 1;
         return this.readdir(path);
       }
@@ -949,6 +1040,10 @@ export class MountVfs {
   knownDir(p) { p = clean(p); try { return !!this.find(p).vfs.knownDir?.(p); } catch { return false; } }
   access(p, m) { return this.on(p, (v, p) => v.access(p, m)); }
   open(p, flags, mode) { return this.on(p, (v, p) => { const inner = v.open(p, flags, mode); const fd = this.nextFd++; this.fds.set(fd, { v, inner }); return fd; }); }
+  /** What p is, where its mount knows (P9Vfs.entryType): "file", "dir", null (nothing), else undefined. */
+  entryType(p) { return this.on(p, (v, p) => v.entryType?.(p)); }
+  /** A file's bytes in one call where its mount can (P9Vfs.readFile), else null: open and readAll then. */
+  readFile(p) { return this.on(p, (v, p) => (v.readFile && v.post && v.gen ? v.readFile(p) : null)); }
   close(fd) { const f = this.fd(fd); this.fds.delete(fd); f.v.close(f.inner); }
   fstat(fd) { const f = this.fd(fd); return f.v.fstat(f.inner); }
   read(fd, ...a) { const f = this.fd(fd); return f.v.read(f.inner, ...a); }

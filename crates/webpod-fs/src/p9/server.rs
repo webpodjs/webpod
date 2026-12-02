@@ -632,8 +632,20 @@ impl P9Server {
                 for i in 0..n {
                     let name = need(d.str())?;
                     // Checked sessions: searching a directory needs its x bit (an error even
-                    // past the first name: a partial walk would read as ENOENT).
-                    self.may_ino(ws, ino, MAY_EXEC)?;
+                    // past the first name: a partial walk would read as ENOENT). A name below
+                    // something else is ENOTDIR before that, as in Linux's path walk: a partial
+                    // walk past the first name, whose last qid (a file's) reads as ENOTDIR (a
+                    // file nobody may execute was EACCES, for root too).
+                    if self.creds.is_some() {
+                        let a = ws.getattr(ino)?;
+                        if a.kind != Kind::Dir {
+                            if i == 0 {
+                                return Err(Errno::ENOTDIR);
+                            }
+                            break;
+                        }
+                        self.may(&a, MAY_EXEC)?;
+                    }
                     match self.lookup(ws, ino, name) {
                         Ok(a) => {
                             qids.push(qid_of(&a));

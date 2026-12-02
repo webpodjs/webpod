@@ -434,7 +434,8 @@ dev with it in a loop and asks every Worker when one gets stuck. `WEBPOD_NAPI_DE
 napi-rs substitute and its Web Worker threads.
 
 `WEBPOD_HOST_STATS=1` posts one trace at the process's exit (`host-exec [pid] stats {...}`): its wall and busy time, its
-9P calls and waits, the AsyncLocalStorage rewrite's work (`acf`), the phases of its start (`marks`: ms from its
+9P calls and waits, its mounts' caches (`vfs`: stat hits and misses, directory listings read, lookups answered from
+them), the AsyncLocalStorage rewrite's work (`acf`), the phases of its start (`marks`: ms from its
 Worker's creation, `timeOrigin`, to host-node.js loaded, the boot message, node's lib, node's bootstrap, the start
 message, the main module, the exit) and what it compiled (`lib`: node's own modules, `cjs`, `esm`: count, length, ms;
 for ES modules acorn's part, reads, and the rewrite cache's hits and stores). `WEBPOD_HOST_PROFILE=1` makes the process
@@ -490,6 +491,25 @@ node's lib as the SDK passes it; ms):
 An ES module of 64 KB and more is rewritten once (`src/impl-esm.js`, its rewrite cache): the next processes take its
 rewrite from the AsyncLocalStorage rewrite's cache directory (`e<fingerprint>-<size>-<hash>` files there, the hash of
 its path, size, mtime, ctime and inode) when its first and last 4 KB and what its imports resolve to are what they were.
+
+A CommonJS app's start (the same machine and harness, the project's files on its 9P mount: `test/run.mjs
+--project`; ms, medians of 9 runs, 3 for jest's runs; before, after):
+
+| | Chromium | Firefox | WebKit | native node |
+|---|---|---|---|---|
+| an app of 200 modules (20 packages of 10 files) | 314, 257 | 469, 368 | 404, 331 | 48 |
+| jest 29 `--version` | 348, 309 | 462, 359 | 438, 359 | 69 |
+| jest 29, one test file, `--runInBand`: first run | 1747, 1365 | 2515, 1889 | 2057, 1788 | 382 |
+|... second run | 1298, 1044 | 2085, 1529 | 1839, 1530 | 382 |
+| `npm --version`, `npx --version` (unchanged) | 246, 245 | 308, 311 | 294, 305 | 67, 68 |
+
+A module's file is read in one round trip (`P9Vfs.readFile`: its Tgetattr and first Tread go with the open's Twalk and
+Tlopen) and to the size its stat gave, without a read for the end; the CJS loader's lookups (package.json in each
+directory up a module's path, a request's extensions and index files: `internalModuleStat`) are answered from the
+directory's listing, read whole at the second lookup there and kept as the stat cache is (`P9Vfs.entryType`; not for
+a directory with a symlink on its path). The app's 9P messages went from 3635 to 2144, jest's first run's from 20297 to
+13816. npm and npx load from the release tree, without 9P: what is left is JavaScript, node's own lib compiled as they
+require it (132 modules, 28–34 ms in Chromium) and theirs.
 
 Firefox 159: spawn → first render 4.95, 5.66 s on the host
 (guest: 174, 186 s), HMR 95, 106 ms (guest: 2.79, 2.87 s). There host processes' JavaScript runs

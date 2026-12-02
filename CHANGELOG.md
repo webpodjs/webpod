@@ -17,6 +17,12 @@ every commit.
   has a handler for (watch mode's SIGTERM). Difference: what a test writes itself, and its warnings, can
   come at another place among the reporter's lines (`docs/host-exec.md`, "Known gaps").
 
+- **Host processes: CommonJS apps start faster**: an app of 200 modules took 314 ms in Chromium, 469
+  in Firefox, 404 in WebKit; 257, 368 and 331 ms now (native node: 48 ms); jest 29's first run of a test file 1.75,
+  2.52 and 2.06 s, now 1.37, 1.89 and 1.79 s. A module's file is read in one 9P round trip instead of three, and the
+  CJS loader's lookups (package.json up a module's path, extensions, index files) are answered from directory
+  listings (`docs/host-exec.md`, "Performance").
+
 - **Host processes: big ES modules load faster**: pnpm 11's `--version` (its 16 MB `dist/pnpm.mjs`)
   took 3.9 s in Chromium, 5.7 s in Firefox, 4.9 s in WebKit; 2.1, 3.1 and 2.4 s now, and 1.0, 1.4 and 1.1 s once its
   rewrite is cached (native node: 0.4 s). An ES module's dependencies become their blob: URLs in one pass over its
@@ -250,6 +256,18 @@ every commit.
   a symlink stat'ed as (missing, its size) after the process made, wrote or removed the file under its directory's
   own name: `fs.existsSync('link/f')` stayed false after `fs.writeFileSync('dir/f')`, a read of `link/f` failed
   with ENOENT. Those entries are dropped at the process's next change now.
+
+- **Host processes: a name below a file is ENOTDIR**: `fs.statSync('index.js/x')` failed
+  with EACCES, and `fs.openSync` and `fs.readFileSync` of such a path with ENOENT, when the file was not
+  executable (for root's processes too): the workspace's 9P server checked a host session's permission
+  to search the file before it found that the file is no directory. ENOTDIR comes first now, as in
+  Linux's path walk (resolve's `isFile` takes ENOENT and ENOTDIR for "not there" and threw the EACCES).
+  The fix is in the FS Worker.
+
+- **Host processes: EACCES in a directory they may not search**: a process of a user
+  other than root that opened or read a file in a directory it may not search (`fs.openSync`,
+  `fs.readFileSync` of `dir/file` with `dir` 0700 and another user's) got ENOENT instead of EACCES
+  (`fs.statSync` had it right): an open in one round trip took any error of its walk for "not there".
 
 - **Host processes: microtasks between timers**: the timers due
   in the same round, and the immediates of a round, ran in one task of the browser's event loop, so
