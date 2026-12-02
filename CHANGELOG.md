@@ -59,6 +59,16 @@ every commit.
   (`docs/host-exec.md`, "Known gaps"); a process's locks are removed when it ends, node:sqlite's too.
   The bench's drizzle-orm and prisma app: `npm ci` 5.3 s (380 s in the guest), its run 1.5 s (81 s).
 
+- **Host processes: prisma**: prisma 7's CLI runs on the host
+  without its native schema engine. `generate`, `validate` and `format` no longer try to download
+  it (binaries.prisma.sh has no CORS headers), nor does `@prisma/engines`' postinstall, and on
+  SQLite `db push`, `db pull`, `db execute` and `migrate` (`dev`, `deploy`, `reset`, `status`,
+  `diff`, `resolve`) run on webpod's: the engine's official wasm build with prisma's SQLite driver
+  adapter on `node:sqlite`, both fetched into `/workspace/.webpod/cache/npm-wasm` on first use
+  (`docs/host-exec.md`, "Package adjustments"; a `PRISMA_SCHEMA_ENGINE_BINARY` of your own is used
+  instead). Other providers get an error saying so. The bench's project, generate and 7 commands on
+  SQLite: 26 s in Chromium (53 minutes in the guest), the same files and rows.
+
 ### Changed
 
 - **Previews on an origin of their own are at its root**: with `{id}` in the relay's
