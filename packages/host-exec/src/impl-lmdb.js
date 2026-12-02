@@ -456,8 +456,11 @@ class Store {
       flush();
       this.writeHeader(fd, base, generation);
       this.fs.closeSync(fd);
-      this.fs.renameSync(tmp, this.file);
+      // The old file marked superseded before the new one takes its name: killed in between, it stays the store (a
+      // writer's next commit unmarks it); the other way round, a process that has it open would go on with it, and
+      // commit to a file that is no longer the store.
       this.writeHeader(this.fd, this.applied, this.generation, 1);
+      this.fs.renameSync(tmp, this.file);
       this.fs.closeSync(this.fd);
       this.fd = this.fs.openSync(this.file, "r+");
       this.generation = generation; this.applied = base;
