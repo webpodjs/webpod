@@ -4,7 +4,20 @@ All packages, the engine and the built-in images share one version (`docs/releas
 release's notes on GitHub are its section here (`scripts/release/changelog.mjs`); `git log` has
 every commit.
 
-## Unreleased
+## v0.2.0 (2026-12-02)
+
+Host processes: `node`, `npm` and `npx` can run in the browser's own JavaScript engine instead of
+in the pod's emulated Linux (`hostExec`, experimental). A 154-package `npm install` takes 3 to 8 s
+(Firefox: about 20 s) instead of 2 to 10 minutes, and `vite dev` answers in 2 s and updates in 40
+to 150 ms, in Chromium, Safari and Firefox; host processes use the pod's files, network and ports,
+and every other program still runs in the guest (`docs/host-exec.md`). The new `node-fast` image
+runs a `node` started in the guest on the host too. A pod with host processes runs in an execution
+origin, a cross-origin frame on a site of its own (`webpodexec.top` by default), and previews now
+default to the SDK's own preview origins. Boots start sooner: a first boot imports the boot
+snapshot while the engine starts, and a second pod of an image downloads no boot snapshot again
+(the pods of an origin share their snapshot chunks). The engine is rebuilt with two fixes to
+emscripten's threads (WebKit's garbage collections, a race at boot); as every release, memory
+snapshots are bound to the engine build, so v0.1.4's do not resume.
 
 ### Added
 
@@ -19,19 +32,19 @@ every commit.
   partitioned by the embedding site, and WebKit gives the frame a tenth of the quota
   (`docs/deploy.md`, "Execution origin").
 
-- **Host processes** (experimental;: meadow, cinder, flint, finch, amber, teal,
-  fennel, cobalt, aspen, sparrow, otter, garnet): `Pod.boot({ hostExec: { node: true } })` runs
-  the `node`, `npm` and `npx` of `pod.spawn` and `pod.exec` in Workers next to the pod (in its
-  execution origin by default), on Node's own library (v22.23.5, the image's node) and webpod's
-  bindings (`@webpodjs/host-exec`): a 154-package `npm install` takes 4 to 8 s instead of 2 to 10
-  minutes. Host processes see `/workspace` live through the FS Worker, connect through the net
-  Worker (its routes, deny rules and relay), listen in the guest's port space (previews,
+- **Host processes** (experimental;: meadow, cinder, flint, finch, amber, teal, fennel,
+  cobalt, aspen, sparrow, otter, garnet): `Pod.boot({ hostExec: { node: true } })` runs the `node`,
+  `npm` and `npx` of `pod.spawn` and `pod.exec` in Workers next to the pod (in its execution origin
+  by default), on Node's own library (v22.23.5, the image's node) and webpod's bindings
+  (`@webpodjs/host-exec`): a 154-package `npm install` takes 3 to 8 s (Firefox: about 20 s) instead
+  of 2 to 10 minutes. Host processes see `/workspace` live through the FS Worker, connect through
+  the net Worker (its routes, deny rules and relay), listen in the guest's port space (previews,
   `pod.fetch` and the guest's `localhost` reach them), and start node children, `fork()` children
   with IPC, `worker_threads` threads and unix sockets as host processes too; esbuild, rollup,
   rolldown and lightningcss run as their wasm builds, and any other program runs in the guest with
-  its stdio, exit code and signals. A process that meets something host mode cannot do runs again
-  in the guest when nothing visible happened yet, else exits with code 70 (`pod.hostExec`'s
-  `fallback` event); `pod.hostExec` has its `status` and an `enabled` switch. Release assets
+  its stdio, exit code and signals. A process that meets something host mode cannot do runs again in
+  the guest when nothing visible happened yet, else exits with code 70 (`pod.hostExec`'s `fallback`
+  event); `pod.hostExec` has its `status` and an `enabled` switch. Release assets
   `webpodjs-host-exec-<version>.tgz` and `webpod-npm-tree-<version>.bin` (`docs/host-exec.md`:
   options, differences from node, known gaps, numbers).
 
