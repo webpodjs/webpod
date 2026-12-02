@@ -137,8 +137,9 @@ let chain = Promise.resolve(), nextClient = 0;
       }
       else if (m.type === "thread-end") { if (threads.has(m.tid)) liveThreads--; threads.get(m.tid)?.then((t) => t.terminate()); threads.delete(m.tid); }
     };
-    // worker_threads: this process's threads (Workers of their own) end with it.
+    // worker_threads: this process's threads (Workers of their own) end with it: its exit, or its Worker stopped (stop).
     const threads = new Map();
+    w.threads = threads;
     w.addEventListener("message", ({ data: m }) => { if (m.type === "exit" && !spec.thread) for (const t of threads.values()) t.then((x) => x.terminate()); });
     w.onerror = (e) => { sink?.({ type: "out", fd: 2, data: te.encode("[worker onerror] " + (e.message ?? e) + "\n") }); sink?.({ type: "exit", code: 70, signal: null }); };
     // Its host socket ends at its exit, or when its Worker is terminated (killed), as the SDK's controller retires it.
@@ -210,6 +211,9 @@ let chain = Promise.resolve(), nextClient = 0;
       unixConns.delete(cid);
       ends.find((x) => x !== w)?.postMessage({ type: "unix-gone", cid });
     }
+    // Its threads with it, as the SDK's controller retires them with their process (a kill, a reap).
+    for (const t of w.threads?.values() ?? []) { liveThreads--; t.then((x) => x.terminate()); }
+    w.threads?.clear();
     w.terminate();
   };
   // listen: only the net Worker here (no guest, no agent); the answer goes into the process's ctl.
