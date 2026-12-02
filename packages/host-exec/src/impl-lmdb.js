@@ -11,19 +11,18 @@
 // does; integer keys and values by their number), sorted, with each value's place in the file (values up to 64 bytes
 // and duplicates in memory); a value is read from the file when it is got (in blocks of 64 KB, 16 MB of them cached). Each read transaction
 // lmdb renews (its first read after a turn) reads the header and applies what other processes committed since. A write
-// transaction takes the lock (a symlink to its owner: pid, thread id, the guest's boot; one whose owner is gone, or of
-// an earlier boot, is taken over), applies what others committed, then its own operations, and commits by appending
-// them and then the header's committed length (a writer killed in between leaves a header that does not count its
-// records). A file twice the size of its live data is rewritten whole and renamed over (its readers' old one marked
-// superseded): readers load it again.
+// transaction takes the lock (<file>.lock, a lock of host-lock.js's: its owner in it, one whose owner is gone taken
+// over), applies what others committed, then its own operations, and commits by appending them and then the header's
+// committed length (a writer killed in between leaves a header that does not count its records). A file twice the
+// size of its live data is rewritten whole and renamed over (its readers' old one marked superseded): readers load it
+// again.
 //   Addresses: the binding takes buffers by their address (getAddress: keys, values and instructions in shared
 // buffers, pointers between them); here an address is a buffer's id times 2^32 plus the offset in it, so lmdb's own
 // arithmetic on them holds. Not mirrored: compression (values are stored as they are given: nothing reads the file but
 // this binding), the read transaction's snapshot (a read sees what the process has applied, and its own write
 // transaction's operations), the data.mdb file and its free pages (stat's page counts are 0), encryption, mapSize.
-//   A lock taken over from a gone owner is renamed away and checked to be that owner's (put back if not): with three
-// writers waiting on a killed one, a fourth could take the lock while one of them puts it back, and two hold it (not
-// checked at each commit: a readlink is three round trips to the file server).
+
+import { hostLocks } from "./host-lock.js";
 
 const SPAN = 2 ** 32;
 const MDB_KEYEXIST = -30799, MDB_NOTFOUND = -30798, MDB_BAD_VALSIZE = -30781;
@@ -110,73 +109,24 @@ function stateOf(ctx) {
     drop(a) { objects.delete(a); },
     stores: new Map(), // file -> Store
     target: null, // setGlobalBuffer's
-    held: new Map(), // lock path -> its tag: the locks this thread holds
-    boot: null,
   };
   states.set(ctx, st);
-  // The locks this thread holds go when its process ends (its exit, a fallback), as a kernel's do.
-  for (const end of ["exit", "fallback"]) {
-    const f = ctx.host[end];
-    if (typeof f === "function") ctx.host[end] = (...a) => { try { for (const p of [...st.held.keys()]) releaseLock(ctx, p); } catch {} return f.apply(ctx.host, a); };
-  }
   return st;
 }
 
-// ---- the writer lock: a symlink to its owner, "<pid>.<thread id>.<boot>.<time>.<random>" ----
+// ---- the writer lock: <file>.lock, a lock of host-lock.js's (its owner in it; one whose owner is gone taken over) ----
 const sleepArr = new Int32Array(new SharedArrayBuffer(4));
 const sleep = (ms) => Atomics.wait(sleepArr, 0, 0, ms);
-// The guest's boot (its boot_id): a lock of an earlier one (the page reloaded, its pids counted again) is nobody's.
-function bootOf(ctx) {
-  const st = stateOf(ctx);
-  if (st.boot === null) {
-    try { st.boot = ctx.requireBuiltin("fs").readFileSync("/proc/sys/kernel/random/boot_id", "latin1").replace(/[^0-9a-f]/g, "").slice(0, 12); } catch { st.boot = ""; }
-  }
-  return st.boot;
-}
-const self = (ctx) => ({ pid: ctx.process.pid, tid: ctx.host.thread?.tid ?? 0 });
-const tagOf = (ctx) => { const o = self(ctx); return o.pid + "." + o.tid + "." + (bootOf(ctx) || "-") + "." + Date.now().toString(36) + "." + Math.floor(Math.random() * 2 ** 32).toString(36); };
-const ownerOf = (tag) => { const m = /^(\d+)\.(\d+)\.([0-9a-f]+|-)\.[0-9a-z]+\.[0-9a-z]+$/.exec(tag ?? ""); return m ? { pid: +m[1], tid: +m[2], boot: m[3] } : null; };
-// Whether a lock's owner runs: another process (kill(pid, 0); a guest never takes this lock: its native lmdb has its
-// own, and the host's pids are above the guest's pid_max), another thread of this one (host.threadAlive); not this
-// thread (its transactions are not nested: one left is an earlier one's), nor one of an earlier boot.
-function alive(ctx, owner) {
-  const boot = bootOf(ctx);
-  if (boot && owner.boot !== boot) return false;
-  const o = self(ctx);
-  if (owner.pid === o.pid) return owner.tid !== o.tid && (owner.tid === 0 || (ctx.host.threadAlive?.(owner.tid) ?? true));
-  try { ctx.process.kill(owner.pid, 0); return true; } catch (e) { return e?.code === "EPERM"; }
-}
 // A thread its parent saw end (terminate()) while it still runs: it does not commit (its lock may be another's).
 const ended = (ctx) => !!(ctx.host.thread && ctx.host.threadAlive && !ctx.host.threadAlive(ctx.host.thread.tid));
 function takeLock(ctx, path) {
-  const fs = ctx.requireBuiltin("fs"), st = stateOf(ctx), tag = tagOf(ctx), started = Date.now();
-  for (let wait = 1; ; ) {
-    try { fs.symlinkSync(tag, path); st.held.set(path, tag); return; } catch (e) { if (e?.code !== "EEXIST") throw e; }
-    let held = null;
-    try { held = fs.readlinkSync(path); } catch (e) { if (e?.code === "ENOENT") continue; if (e?.code !== "EINVAL") throw e; }
-    const owner = ownerOf(held);
-    // What is not this binding's lock (EINVAL: not a symlink) is nobody's either.
-    if (!owner || !alive(ctx, owner)) { steal(fs, path, held); continue; }
-    if (Date.now() - started > LOCK_WAIT) throw new Error("lmdb (host mode): " + path + " has been locked for " + LOCK_WAIT / 1000 + " s by process " + owner.pid + (owner.tid ? " (thread " + owner.tid + ")" : ""));
+  const locks = hostLocks(ctx), started = Date.now();
+  for (let wait = 1; !locks.take(path); wait = Math.min(wait * 2, 32)) {
+    if (Date.now() - started > LOCK_WAIT) throw new Error("lmdb (host mode): " + path + " has been locked for " + LOCK_WAIT / 1000 + " s");
     sleep(wait);
-    wait = Math.min(wait * 2, 32);
   }
 }
-// A gone owner's lock: renamed away (only one of those who found it gone gets it), then dropped; what was renamed is
-// put back when it is not that owner's (taken over meanwhile).
-function steal(fs, path, held) {
-  const away = path + ".s" + Math.floor(Math.random() * 2 ** 32).toString(36);
-  try { fs.renameSync(path, away); } catch { return; }
-  let now = null;
-  try { now = fs.readlinkSync(away); } catch {}
-  if (now !== held && now !== null) { try { fs.symlinkSync(now, path); } catch {} }
-  try { fs.rmSync(away, { recursive: true, force: true }); } catch {}
-}
-function releaseLock(ctx, path) {
-  const st = stateOf(ctx);
-  if (!st.held.delete(path)) return;
-  try { ctx.requireBuiltin("fs").unlinkSync(path); } catch {}
-}
+const releaseLock = (ctx, path) => { try { hostLocks(ctx).release(path); } catch {} };
 
 // ---- the store ----
 let versions = 0;

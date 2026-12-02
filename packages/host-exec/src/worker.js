@@ -541,6 +541,8 @@ async function boot(m) {
   // ---- child processes (design §8): src/spawn-route.js picks node (another host node Worker) or the guest; the
   // controller starts them. A child talks to its owner over a MessagePort; spawnSync blocks on ctl. ----
   const pids = m.pids ? new Int32Array(m.pids) : null;
+  // The controller's session (host-lock.js: a lock's owner in another one is gone), where it has one.
+  host.session = pids && pids.length > 1 && Atomics.load(pids, 1) ? (Atomics.load(pids, 1) >>> 0).toString(16) : "";
   let nextChild = 0;
   const newPid = () => (pids ? Atomics.add(pids, 0, 1) : host.pid * 100 + ++nextChild);
   const sigName = (s) => (typeof s === "string" ? s : Object.keys(SIGNALS).find((k) => SIGNALS[k] === s) ?? "SIGTERM");

@@ -129,9 +129,11 @@ const impls = ["buffer", "fs", "misc", "vm", "types", "url", "os", "esm", "encod
 const wasi = "const WasiPreview1 = (() => {\n" + part("wasi-preview1.js") + "\nreturn { createWasi, WasiExit };\n})();\n" + part("wasi-vfs.js") + "\n";
 // The await rewrite's scan (acf-scan.js), its state its own.
 const acfScan = "const acfScan = (() => {\n" + part("acf-scan.js") + "\nreturn acfScan;\n})();\n";
-// SQLite's wasm instance of a process (sqlite-wasm.js: node:sqlite's, impl-sqlite.js, and better-sqlite3's binding,
-// impl-better-sqlite3.js, which process.dlopen loads: impl-napi.js), their names their own.
-const sqliteParts = "const sqliteWasm = (() => {\n" + part("sqlite-wasm.js") + "\nreturn sqliteWasm;\n})();\n"
+// The file locks of host processes (host-lock.js: lmdb's write lock); SQLite's wasm instance of a process
+// (sqlite-wasm.js: node:sqlite's, impl-sqlite.js, and better-sqlite3's binding, impl-better-sqlite3.js, which
+// process.dlopen loads: impl-napi.js), their names their own.
+const sqliteParts = "const hostLocks = (() => {\n" + part("host-lock.js") + "\nreturn hostLocks;\n})();\n"
+  + "const sqliteWasm = (() => {\n" + part("sqlite-wasm.js") + "\nreturn sqliteWasm;\n})();\n"
   + "const betterSqlite3Binding = (() => {\n" + part("impl-better-sqlite3.js") + "\nreturn betterSqlite3Binding;\n})();\n"
   // lmdb's binding (impl-lmdb.js), which process.dlopen loads too.
   + "const lmdbBinding = (() => {\n" + part("impl-lmdb.js") + "\nreturn lmdbBinding;\n})();\n"
