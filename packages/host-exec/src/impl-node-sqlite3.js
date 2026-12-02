@@ -303,7 +303,8 @@ export function nodeSqlite3Binding(ctx) {
     if (typeof v === "number") return isInt(v) ? [INTEGER, v, pos] : [FLOAT, v, pos];
     if (typeof v === "boolean") return [INTEGER, v ? 1 : 0, pos];
     if (v === null) return [NULL, null, pos];
-    if (Buffer.isBuffer(v)) return [BLOB, v, pos];
+    // napi's IsBuffer: any ArrayBuffer view (node::Buffer::HasInstance), its bytes.
+    if (ArrayBuffer.isView(v)) return [BLOB, new Uint8Array(v.buffer, v.byteOffset, v.byteLength), pos];
     if (v instanceof Date) return [FLOAT, Number(v), pos];
     if (typeof v === "object") return [TEXT, "[object Object]", pos];
     return null;
@@ -316,7 +317,7 @@ export function nodeSqlite3Binding(ctx) {
     if (start < last) {
       const a = args[start];
       if (Array.isArray(a)) a.forEach((v, i) => params.push(parameter(v, i + 1)));
-      else if (typeof a !== "object" || a === null || a instanceof RegExp || a instanceof Date || Buffer.isBuffer(a)) {
+      else if (typeof a !== "object" || a === null || a instanceof RegExp || a instanceof Date || ArrayBuffer.isView(a)) {
         for (let i = start, pos = 1; i < last; i++, pos++) params.push(parameter(args[i], pos));
       } else {
         for (const k of Object.keys(a)) {

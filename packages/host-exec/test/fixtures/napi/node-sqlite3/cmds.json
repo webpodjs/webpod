@@ -22,5 +22,17 @@
   "args": [
    "intr.cjs"
   ]
+ },
+ {
+  "name": "queue",
+  "args": [
+   "queue.cjs"
+  ]
+ },
+ {
+  "name": "multi",
+  "args": [
+   "multi.cjs"
+  ]
  }
 ]

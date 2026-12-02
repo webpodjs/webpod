@@ -83,13 +83,14 @@ every commit.
   (`docs/host-exec.md`, "Known gaps"); a process's locks are removed when it ends, node:sqlite's too.
   The bench's drizzle-orm and prisma app: `npm ci` 5.3 s (380 s in the guest), its run 1.5 s (81 s).
 
-- **Host processes: sqlite3**: node-sqlite3 5.x, a node-gyp addon, loads on the host as
-  its binding on SQLite's official wasm build, the instance node:sqlite and better-sqlite3 have: Database,
-  Statement, their queues (serialize, parallelize, exclusive close and exec), parameters, rows, errors and the
-  trace, profile and change events, as the addon gives them; under knex and sequelize too. Its work runs in a task
-  of its own instead of libuv's thread pool, so callbacks come in the addon's order, and `interrupt()` finds no
-  statement in flight (natively too when it follows the call at once). `Backup` and `loadExtension` fall back.
-  The install still needs the addon (prebuild-install's download, which needs the CORS proxy, or a build).
+- **Host processes: sqlite3**: node-sqlite3 5.x and 6.x, a node-gyp addon, loads
+  on the host as its binding on SQLite's official wasm build, the instance node:sqlite and better-sqlite3
+  have: Database, Statement, their queues (serialize, parallelize, exclusive close and exec), parameters (an
+  ArrayBuffer view as a blob, as napi's IsBuffer), rows, errors and the trace, profile and change events, as
+  the addon gives them; under knex and sequelize too. Its work runs in a task of its own instead of libuv's
+  thread pool, so callbacks come in the addon's order, and `interrupt()` finds no statement in flight
+  (natively too when it follows the call at once). `Backup` and `loadExtension` fall back. The install still
+  needs the addon (prebuild-install's download, which needs the CORS proxy, or a build).
 
 - **Host processes: prisma**: prisma 7's CLI runs on the host
   without its native schema engine. `generate`, `validate` and `format` no longer try to download

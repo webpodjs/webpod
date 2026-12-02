@@ -89,7 +89,8 @@ impls.process_methods = (ctx, b, ref) => {
     if (sub.loader === "parcel-watcher") { module.exports = parcelWatcherBinding(ctx); return; }
     if (sub.loader === "better-sqlite3") { module.exports = betterSqlite3Binding(ctx, sub.version); return; }
     if (sub.loader === "sqlite3") {
-      if (!/^5\./.test(sub.version ?? "")) throw fail(filename, "sqlite3 " + sub.version + "'s binding (5.x only)");
+      // 6.x is 5.1.7 with newer dependencies (the same lib/ and src/).
+      if (!/^[56]\./.test(sub.version ?? "")) throw fail(filename, "sqlite3 " + sub.version + "'s binding (5.x and 6.x only)");
       module.exports = nodeSqlite3Binding(ctx);
       return;
     }
