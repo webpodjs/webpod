@@ -12,6 +12,7 @@ off by default; nothing else in the repository uses this package unless `hostExe
 | `src/boot.js`, `src/bindings.js`, `src/impls.js`, `src/impl-*.js` | Node's bootstrap on our bindings; each binding function we have not written is a traced stub |
 | `src/stack-trace.js` | V8's stack trace API (CallSites, `Error.prepareStackTrace`, `Error.captureStackTrace`) on JavaScriptCore and SpiderMonkey; how modules are evaluated so their frames name them |
 | `src/impl-vm.js` | vm contexts without a new realm (below) |
+| `src/impl-napi.js`, `src/impl-better-sqlite3.js`, `src/impl-lmdb.js`, `src/impl-parcel.js`, `src/impl-sharp.js` | native addons (`process.dlopen`): their wasm builds, or bindings of our own (docs/host-exec.md, "Native addons") |
 | `src/acf-frame.js`, `src/acf-rewrite.js`, `src/acf-scan.js`, `src/impl-acf.js` | AsyncLocalStorage across await (below) |
 | `src/p9-vfs.js` | 9P2000.L client and the synchronous VFS over it; the mount table |
 | `src/spawn-route.js` | where a child process runs: another host node, or the guest |

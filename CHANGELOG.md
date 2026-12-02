@@ -165,6 +165,21 @@ every commit.
   `node-fast` image's fallback table has `gatsby` (lmdb, its datastore, has no wasm build; slow in
   the guest: Known gaps).
 
+- **Host processes: gatsby 5**: `gatsby develop` and `gatsby build` run on the host
+  (in the guest a build of the starter did not finish in 15 minutes). lmdb 2.5.x, gatsby's datastore and
+  a native addon with no wasm build, loads as its binding on a store of host mode's own: lmdb's JS runs
+  as it is, and gatsby's workers and its engines (lmdb's JS bundled, its addon copied) read what the
+  main process wrote (`docs/host-exec.md`, "Known gaps": a file of its own beside `data.mdb`, read
+  transactions are not snapshots, memory and times). sharp 0.32 (gatsby-plugin-sharp's) loads as
+  `@img/sharp-wasm32` 0.33.5's binding, fetched into the cache: its images are libvips 8.15's, not the
+  native build's bytes. parcel 2's `@parcel/fs-search`, `@parcel/hash` and `@parcel/source-map`, with
+  which gatsby compiles its config, have bindings of their own (XXH3-64 for the hash). gatsby-starter-default's
+  build takes 135 s in Chromium, 205 s in WebKit and 238 s in Firefox (54 s natively) and gives the files
+  of a native build with the same sharp, but for the build time a page prints (and, in Firefox, the order
+  of a page's `<meta>` tags: `docs/host-exec.md`, "Known gaps"); develop serves the page at 62 s in
+  Chromium, 88 s in WebKit and 103 s in Firefox (23 to 28 s natively), and an edit of it is in the page's
+  chunk 2 to 3 s later. Another lmdb (parcel 2.12's 2.8) falls back.
+
 ### Changed
 
 - **Previews on an origin of their own are at its root**: with `{id}` in the relay's
@@ -213,6 +228,16 @@ every commit.
   The download needs a mirror with CORS headers (`docs/host-exec.md`, "Known gaps"). And a package's
   install script that loads a native addon without a substitute before anything visible happened
   now runs in the guest at once, whatever its loader catches.
+
+- **Host processes: axios requests keep the process running**: a host process had the
+  Worker's `XMLHttpRequest` as a global, which node has not: axios 1.x took its xhr adapter, whose
+  requests kept nothing running, and a process waiting for one ended with exit 0 (gatsby build, after
+  loading its config). There is no `XMLHttpRequest` now, as in node.
+
+- **Host processes: a fallback after a large module runs the program again**: writing
+  a rewritten module to the async context frames' cache counted as the program's side effect, so an
+  unsupported addon required after one (lmdb's after msgpackr's) ended the process with exit 70 instead
+  of running it again in the guest.
 
 - **Host processes: watchers see a file renamed over another**: `sed -i` and editors
   that save through a temporary file rename it over the file. `fs.watch` of that file now reports it
