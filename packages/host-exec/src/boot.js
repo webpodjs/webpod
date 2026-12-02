@@ -78,14 +78,16 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
   // node's SelectLoadMode: --help runs internal/main/print_help, -e/-p internal/main/eval_string, else the main module.
   const start = () => {
     const info = ctx.internalBinding("options").getCLIOptionsInfo();
-    // NODE_OPTIONS as the process started; a thread's are those its Worker took (impl-worker.js: as node's, from the
-    // Worker's env, else its process's, else its parent thread's own), in worker.js host.thread.nodeOptions. An SDK
-    // from before them passes none: then the thread's env's (node's but for a NODE_OPTIONS changed since it started).
+    const cli = parseNodeArgv(ctx.host.argv, info);
+    // A package's own adjustments (compat.js): not for -e / -p, nor a worker thread. Before NODE_OPTIONS is read: an
+    // adjustment may add a preload there (next's turbopack.rules), for this process as for its children.
+    if (!cli.main && !thread) cli.argv = packageCompat(cli.argv, { cwd: ctx.host.cwd, env: ctx.host.env, vfs: ctx.host.vfs, builtin: (id) => ctx.requireBuiltin(id), warn: (m) => ctx.host.write(2, m + "\n") });
+    // NODE_OPTIONS as the process started, with its adjustments; a thread's are those its Worker took (impl-worker.js:
+    // as node's, from the Worker's env, else its process's, else its parent thread's own), in worker.js
+    // host.thread.nodeOptions. An SDK from before them passes none: then the thread's env's (node's but for a
+    // NODE_OPTIONS changed since it started).
     ctx.host.nodeOptions = thread ? (ctx.host.thread?.nodeOptions ?? ctx.host.env.NODE_OPTIONS) : ctx.host.env.NODE_OPTIONS;
     const env = parseNodeOptions(ctx.host.nodeOptions, info);
-    const cli = parseNodeArgv(ctx.host.argv, info);
-    // A package's own adjustments (compat.js): not for -e / -p, nor a worker thread.
-    if (!cli.main && !thread) cli.argv = packageCompat(cli.argv, { cwd: ctx.host.cwd, env: ctx.host.env, vfs: ctx.host.vfs, builtin: (id) => ctx.requireBuiltin(id), warn: (m) => ctx.host.write(2, m + "\n") });
     ctx.host.argv = cli.argv;
     ctx.host.execArgv = cli.execArgv;
     // NODE_OPTIONS' options come first: the command line's then replace them, or follow them in a list (--require).
