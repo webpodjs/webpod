@@ -10,6 +10,8 @@ set -eu
 tag=$1
 out=$(mkdir -p "$2" && cd "$2" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
+# This script's commit (the package says what made it).
+webpod=$(git -C "$here" rev-parse HEAD 2>/dev/null || echo unknown)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 src=${3:-}
@@ -36,9 +38,9 @@ pkg=$work/package
 mkdir -p "$pkg/lib"
 cp "$work/tsc1.wasm" "$pkg/lib/tsc.wasm"
 cp LICENSE NOTICE.txt "$pkg/"
-node "$here/package.mjs" "$pkg" "$version" "$tag" "$commit" "$gover" "$a"
+node "$here/package.mjs" "$pkg" "$version" "$tag" "$commit" "$gover" "$a" "$webpod"
 (cd "$out" && npm pack --silent "$pkg" > /dev/null)
 tgz=webpodjs-typescript-wasip1-$version.tgz
 (cd "$out" && sha256sum "$tgz" > SHA256SUMS && sha256sum "$pkg/lib/tsc.wasm" | sed "s|$pkg/||" >> SHA256SUMS)
-node -e 'console.log(JSON.stringify({ package: "@webpodjs/typescript-wasip1", version: process.argv[1], tag: process.argv[2], commit: process.argv[3], go: process.argv[4], wasmSha256: process.argv[5] }, null, 2))' "$version" "$tag" "$commit" "$gover" "$a" > "$out/build-info.json"
+node -e 'console.log(JSON.stringify({ package: "@webpodjs/typescript-wasip1", version: process.argv[1], tag: process.argv[2], commit: process.argv[3], go: process.argv[4], wasmSha256: process.argv[5], webpod: process.argv[6] }, null, 2))' "$version" "$tag" "$commit" "$gover" "$a" "$webpod" > "$out/build-info.json"
 echo "$out/$tgz: TypeScript $version ($tag $commit), $gover, lib/tsc.wasm $a"
