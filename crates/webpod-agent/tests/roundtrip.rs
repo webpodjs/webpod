@@ -3,13 +3,15 @@
 
 use std::io::BufReader;
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
 
 use webpod_agent_proto::{
     DEFAULT_WINDOW, ExitStatus, FileType, FsError, FsEvent, FsEventKind, FsOp, FsReply, GuestMsg,
-    HostMsg, MAX_CHUNK, OutputStream, PROTOCOL_VERSION, PtySize, SpawnRequest, read_message,
+    HostMsg, MAX_CHUNK, MAX_FRAME, OutputStream, PROTOCOL_VERSION, PtySize, SpawnRequest,
     write_message,
 };
 
@@ -20,6 +22,10 @@ struct Host {
     tx: ChildStdin,
     rx: Receiver<GuestMsg>,
     next_id: u32,
+    /// Zero bytes before the agent's Hello: the preamble of an agent process after one that died.
+    preamble: Arc<AtomicUsize>,
+    /// Hello's `session=`, which the host's Rejoin names.
+    session: u64,
 }
 
 #[derive(Default, Debug)]
@@ -53,7 +59,18 @@ impl Host {
         Self::start_cmd(cmd)
     }
 
-    fn start_cmd(mut cmd: Command) -> Self {
+    fn start_cmd(cmd: Command) -> Self {
+        let mut host = Self::start_unanswered(cmd);
+        // As the SDK: Rejoin to an agent with `rejoin` (a session that drops its input up to it waits for it).
+        host.send(HostMsg::Rejoin {
+            version: PROTOCOL_VERSION,
+            session: host.session,
+        });
+        host
+    }
+
+    /// The agent's Hello read, not answered.
+    fn start_unanswered(mut cmd: Command) -> Self {
         let mut agent = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -62,8 +79,26 @@ impl Host {
         let tx = agent.stdin.take().unwrap();
         let mut out = BufReader::new(agent.stdout.take().unwrap());
         let (msg_tx, rx) = mpsc::channel();
+        let preamble = Arc::new(AtomicUsize::new(0));
+        let zeros = preamble.clone();
         thread::spawn(move || {
-            while let Ok(Some(m)) = read_message::<GuestMsg, _>(&mut out) {
+            use std::io::Read;
+            use webpod_agent_proto::Message;
+            loop {
+                let mut head = [0u8; 4];
+                if out.read_exact(&mut head).is_err() {
+                    return;
+                }
+                let len = u32::from_le_bytes(head) as usize;
+                if len == 0 {
+                    zeros.fetch_add(4, Ordering::SeqCst);
+                    continue;
+                }
+                let mut body = vec![0; len];
+                if out.read_exact(&mut body).is_err() {
+                    return;
+                }
+                let m = GuestMsg::decode_body(&body).expect("a frame that decodes");
                 if msg_tx.send(m).is_err() {
                     return;
                 }
@@ -74,6 +109,8 @@ impl Host {
             tx,
             rx,
             next_id: 1,
+            preamble,
+            session: 0,
         };
         match host.recv() {
             GuestMsg::Hello { version, agent } => {
@@ -83,12 +120,11 @@ impl Host {
                 let pid_max = std::fs::read_to_string("/proc/sys/kernel/pid_max").unwrap();
                 let word = format!("pid-max={}", pid_max.trim());
                 assert!(agent.split(' ').any(|w| w == word), "{agent}");
+                assert!(agent.split(' ').any(|w| w == "rejoin"), "{agent}");
+                host.session = session_of(&agent);
             }
             m => panic!("expected hello, got {m:?}"),
         }
-        host.send(HostMsg::Hello {
-            version: PROTOCOL_VERSION,
-        });
         host
     }
 
@@ -175,6 +211,15 @@ impl Host {
     fn ok(&mut self, op: FsOp) -> FsReply {
         self.fs(op).unwrap()
     }
+}
+
+/// Hello's `session=<hex>`.
+fn session_of(agent: &str) -> u64 {
+    let hex = agent
+        .split(' ')
+        .find_map(|w| w.strip_prefix("session="))
+        .unwrap_or_else(|| panic!("no session in {agent}"));
+    u64::from_str_radix(hex, 16).unwrap()
 }
 
 fn scratch(tag: &str) -> String {
@@ -1289,10 +1334,14 @@ fn resume_starts_a_new_session() {
         host.step(old, &mut run, true);
     }
     let pid = run.pid.unwrap();
-    // A new host after a snapshot restore: the agent answers with a fresh Hello.
+    // A new host after a snapshot restore: the agent answers with a fresh Hello, which says so (`resumed`).
     host.send(HostMsg::Resume);
     match host.recv() {
-        GuestMsg::Hello { version, .. } => assert_eq!(version, PROTOCOL_VERSION),
+        GuestMsg::Hello { version, agent } => {
+            assert_eq!(version, PROTOCOL_VERSION);
+            assert!(agent.ends_with(" resumed"), "{agent}");
+            assert_eq!(session_of(&agent), host.session);
+        }
         m => panic!("expected hello, got {m:?}"),
     }
     // The old session's process is gone and never reported; ids start over without collisions.
@@ -1435,6 +1484,8 @@ fn a_new_agent_process_ends_the_processes_the_last_left() {
         "nothing ends them with the agent"
     );
     let mut next = Host::start_with(&env);
+    // The last one may have died in the middle of a frame: zeros complete it, then Hello.
+    assert_eq!(next.preamble.load(Ordering::SeqCst), MAX_FRAME + 8);
     assert!(ends(shell), "the shell is still running");
     assert!(ends(child), "the shell's child is still running");
     assert_eq!(
@@ -1502,4 +1553,65 @@ fn a_new_agent_process_thaws_what_the_last_froze() {
     drop(next);
     assert!(sh(&format!("umount {mnt}")));
     std::fs::remove_dir_all(&tmp).ok();
+}
+
+/// The first session of an agent process after one that died starts with the preamble, then drops its input up to the
+/// host's Rejoin: what the host sent the dead one, from wherever it stopped reading.
+#[test]
+fn after_a_dead_agent_the_input_is_dropped_up_to_the_rejoin() {
+    use std::io::Write;
+    use webpod_agent_proto::Message;
+    let state = scratch("rejoin");
+    std::fs::create_dir_all(&state).unwrap();
+    // agent.pid names a process that is gone.
+    let mut gone = Command::new("true").spawn().unwrap();
+    gone.wait().unwrap();
+    std::fs::write(format!("{state}/agent.pid"), gone.id().to_string()).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_webpod-agent"));
+    cmd.arg("--stdio").env("WEBPOD_AGENT_STATE", &state);
+    let mut host = Host::start_unanswered(cmd);
+    assert_eq!(host.preamble.load(Ordering::SeqCst), MAX_FRAME + 8);
+    // The rest of a frame the last agent was reading, a Spawn sent to it, then the Rejoin and a Spawn for this one.
+    let early = format!("{state}/early");
+    let mut raw = vec![0x41; 37];
+    raw.extend(
+        HostMsg::Spawn(SpawnRequest {
+            id: 1,
+            command: "touch".into(),
+            args: vec![early.clone()],
+            env: vec![],
+            cwd: None,
+            pty: None,
+            user: None,
+        })
+        .to_frame(),
+    );
+    // A Rejoin for another session is dropped too.
+    raw.extend(
+        HostMsg::Rejoin {
+            version: PROTOCOL_VERSION,
+            session: host.session ^ 1,
+        }
+        .to_frame(),
+    );
+    raw.extend(
+        HostMsg::Rejoin {
+            version: PROTOCOL_VERSION,
+            session: host.session,
+        }
+        .to_frame(),
+    );
+    host.tx.write_all(&raw).unwrap();
+    host.next_id = 2;
+    let r = host.run("echo", &["rejoined"], |_| {});
+    assert_eq!(text(&r.stdout), "rejoined\n");
+    assert!(
+        !std::path::Path::new(&early).exists(),
+        "a Spawn before the Rejoin ran"
+    );
+    // agent.pid is this agent's now.
+    let pid = std::fs::read_to_string(format!("{state}/agent.pid")).unwrap();
+    assert_eq!(pid.trim(), host.agent.id().to_string());
+    drop(host);
+    std::fs::remove_dir_all(&state).ok();
 }

@@ -1,0 +1,1 @@
+[{"name":"api","args":["api.cjs","db-api"]},{"name":"api-uncompressed","args":["api.cjs","db-api2"],"env":{"COMPRESSION":"0"}},{"name":"processes","args":["processes.cjs","db-processes"]},{"name":"stale","args":["stale.cjs","db-stale"]},{"name":"perf","args":["perf.cjs","db-perf"],"compare":"code","verbose":true,"timeoutMs":600000}]

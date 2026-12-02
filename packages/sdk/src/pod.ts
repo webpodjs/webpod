@@ -1,6 +1,7 @@
 import { withAsyncIterator } from "./streams.js";
 import { WebPodError } from "./errors.js";
 import type {
+  AgentRestart,
   BackendProcess,
   BootOptions,
   ExecResult,
@@ -251,6 +252,16 @@ export class Pod {
   get tools(): PodTools {
     this.#check();
     return (this.#tools ??= podTools((command, args, options) => this.exec(command, args, options)));
+  }
+
+  /**
+   * `agent-restart`: the guest agent started a new session (killed, out of memory, its stream broken). The processes it
+   * ran have ended (their `exit` rejected with `AGENT_RESTARTED`, as what else waited for it); the pod goes on with
+   * the new session unless `event.final`. Returns a function that unsubscribes.
+   */
+  on(event: "agent-restart", listener: (event: AgentRestart) => void): () => void {
+    if (event !== "agent-restart") throw new WebPodError("EINVAL", `unknown pod event: ${String(event)}`);
+    return this.#backend.onAgentRestart?.(listener) ?? (() => {});
   }
 
   /** Host node processes (experimental; `Pod.boot({ hostExec: { node: true } })`). */

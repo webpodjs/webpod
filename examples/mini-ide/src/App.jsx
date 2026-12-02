@@ -97,13 +97,29 @@ function Editor({ path }) {
 
 const state = (p) => (p.error ? `failed: ${p.error.message}` : p.running ? "running" : p.exit ? `exited (${p.exit.code ?? p.exit.signal})` : "starting");
 const last = (p) => p.output.trim().split("\n").pop();
+// Whether the server said it listens (the template server's "listening on", vite's "Local:"), and from then on (its
+// output is the last 100,000 characters): the preview is shown once it did, so that a server slower to start than
+// PodPreview's wait for its port (120 s: a first visit on a slow network, the image still downloading) gets its
+// preview all the same.
+function useListening(p) {
+  const now = /listening on|Local:/.test(p.output.replace(/\x1b\[[0-9;]*m/g, ""));
+  const [said, setSaid] = useState(false);
+  useEffect(() => void (now && setSaid(true)), [now]);
+  return said || now;
+}
 
-function Server() {
+// Guest mode: the template's Node server on port 3000.
+function GuestPreview() {
   const p = useProcess("node", [`${ROOT}/server.js`], { cwd: ROOT });
+  const listening = useListening(p);
+  const starting = <div className="empty">Starting the server…</div>;
   return (
-    <div className="bar">
-      server: {state(p)} <span className="log">{last(p)}</span>
-    </div>
+    <>
+      <div className="bar">
+        server: {state(p)} <span className="log">{last(p)}</span>
+      </div>
+      {listening ? <PodPreview port={3000} fallback={starting} /> : starting}
+    </>
   );
 }
 
@@ -114,13 +130,15 @@ function FastPreview() {
   const ok = install.exit?.code === 0;
   const dev = useProcess(ok ? "npm" : null, ["run", "dev"], { cwd: FAST_ROOT }, [ok]);
   const p = ok ? dev : install;
+  const listening = useListening(dev);
   const log = p.output.trim().split("\n").slice(-30).join("\n");
+  const pending = <pre className="empty">{ok ? "Starting vite…" : "npm install…"}{"\n"}{log}</pre>;
   return (
     <>
       <div className="bar">
         {ok ? "vite dev" : "npm install"}: {state(p)} <span className="log">{last(p)}</span>
       </div>
-      <PodPreview port={3000} fallback={<pre className="empty">{ok ? "Starting vite…" : "npm install…"}{"\n"}{log}</pre>} />
+      {ok && listening ? <PodPreview port={3000} fallback={pending} /> : pending}
     </>
   );
 }
@@ -140,14 +158,7 @@ function Ide() {
         </div>
       </main>
       <section className="preview">
-        {mode === "fast" ? (
-          <FastPreview />
-        ) : (
-          <>
-            <Server />
-            <PodPreview port={3000} fallback={<div className="empty">Starting the server…</div>} />
-          </>
-        )}
+        {mode === "fast" ? <FastPreview /> : <GuestPreview />}
       </section>
     </div>
   );

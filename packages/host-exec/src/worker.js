@@ -66,14 +66,15 @@ self.addEventListener("message", ({ data: m }) => {
 // worker_threads sets it) is a property of its own, as in node, not this Worker's handler of the controller; and
 // there is no global postMessage, as in node (emscripten's pthreads on worker_threads hook parentPort only without
 // one: @img/sharp-wasm32), nor importScripts (@tybys/wasm-util takes a realm with it and no require for a worker
-// thread, whose postMessage it then calls: @pnpm/wasm's file system). (The getter-only globals, self among them,
-// become ordinary ones at start.)
+// thread, whose postMessage it then calls: @pnpm/wasm's file system), nor XMLHttpRequest (axios takes its xhr adapter
+// when there is one, whose requests keep no process alive: gatsby build's adapters request ended it, exit 0). (The
+// getter-only globals, self among them, become ordinary ones at start.)
 {
   let onmessage = null;
   Object.defineProperty(self, "onmessage", { get: () => onmessage, set: (f) => { onmessage = f; }, configurable: true, enumerable: true });
   // (A [Global] interface's operations are the global object's own properties, as well as on its prototypes.)
   for (let p = self; p && p !== Object.prototype; p = Object.getPrototypeOf(p)) {
-    for (const k of ["postMessage", "importScripts"]) if (Object.prototype.hasOwnProperty.call(p, k)) delete p[k];
+    for (const k of ["postMessage", "importScripts", "XMLHttpRequest", "XMLHttpRequestEventTarget", "XMLHttpRequestUpload"]) if (Object.prototype.hasOwnProperty.call(p, k)) delete p[k];
   }
 }
 // The started process's handler of the controller's signal / resize / out-closed.
@@ -83,6 +84,8 @@ let unixMessage = null;
 
 /** SHARE_ENV's store: [i32 lock][i32 version][u32 length][the environment as JSON]. */
 const ENV_BYTES = 1 << 20;
+// host.threadIds: the process's next thread id, then a bit per thread id (65536 of them) for the threads that run.
+const THREAD_IDS_BYTES = 4 + 8192;
 function sharedEnv(sab, initial) {
   const hdr = new Int32Array(sab, 0, 3), bytes = new Uint8Array(sab, 12);
   let version = -1, cache = {};
@@ -133,10 +136,14 @@ async function boot(m) {
       if (!r.ok) throw new Error("node-lib.json: HTTP " + r.status);
       return r.json();
     })).then((x) => (mark("lib"), x));
-  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute }, { unixClient }] = await Promise.all(
-    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
+  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute }, { unixClient }, { gcWaits, patchWasmYield }] = await Promise.all(
+    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js", "./wasm-gc.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
   mark("modules");
+  // On WebKit the waits of a napi-rs substitute's wasm go in slices, and its sched_yield between them lets a garbage
+  // collection end (wasm-gc.js): the modules impl-napi.js compiles (host.gcWaits), instantiated here and in
+  // the substitute's threads (threadEnd). Before node's bootstrap, whose WebAssembly.instantiate takes this Instance.
+  if (isWebKit) patchWasmYield(letGCRun);
   const errmap = new Map(NodeRef.uv.errmap); // [-errno, [name, message]]
   // On WebKit every Atomics.wait of the process is pipe.js's waitGC, as host-exec's own are: the program's, and
   // emnapi's in a napi-rs substitute's threads (its async work threads wait on condition variables there).
@@ -516,6 +523,13 @@ async function boot(m) {
   host.thread = m.thread ? { tid: m.thread.tid, name: m.thread.name ?? "WorkerThread" } : null;
   host.RealmChannel = HostMessageChannel;
   host.newThreadId = () => Atomics.add(new Int32Array(host.threadIds), 0, 1) + 1;
+  // Which of them run (lmdb's write lock, impl-lmdb.js: a thread that held it may be gone): a thread's bit is set by
+  // its parent when it starts it and cleared once it ended (impl-worker.js). The main thread (0) runs while the
+  // process does; an id beyond the bits counts as running.
+  const threadBit = (tid) => { const ids = host.threadIds, word = 1 + (tid >> 5); return ids && tid > 0 && ids.byteLength >= (word + 1) * 4 ? [new Int32Array(ids), word, 1 << (tid & 31)] : null; };
+  host.threadStarted = (tid) => { const b = threadBit(tid); if (b) Atomics.or(b[0], b[1], b[2]); };
+  host.threadEnded = (tid) => { const b = threadBit(tid); if (b) Atomics.and(b[0], b[1], ~b[2]); };
+  host.threadAlive = (tid) => { const b = threadBit(tid); return !b || (Atomics.load(b[0], b[1]) & b[2]) !== 0; };
   host.startThread = (t) => {
     host.effects = true;
     drainAll();
@@ -534,6 +548,8 @@ async function boot(m) {
   // ---- child processes (design §8): src/spawn-route.js picks node (another host node Worker) or the guest; the
   // controller starts them. A child talks to its owner over a MessagePort; spawnSync blocks on ctl. ----
   const pids = m.pids ? new Int32Array(m.pids) : null;
+  // The controller's session (host-lock.js: a lock's owner in another one is gone), where it has one.
+  host.session = pids && pids.length > 1 && Atomics.load(pids, 1) ? (Atomics.load(pids, 1) >>> 0).toString(16) : "";
   let nextChild = 0;
   const newPid = () => (pids ? Atomics.add(pids, 0, 1) : host.pid * 100 + ++nextChild);
   const sigName = (s) => (typeof s === "string" ? s : Object.keys(SIGNALS).find((k) => SIGNALS[k] === s) ?? "SIGTERM");
@@ -762,7 +778,8 @@ async function boot(m) {
   // is published after TypeScript's release, and a project that ran its tsc in between would stay in the guest.
   const NONE_FOR = 24 * 3600 * 1000;
   const noneYet = (p) => { try { const st = host.vfs.stat(p, true); return !st.isDir && Date.now() - st.mtimeMs < NONE_FOR; } catch { return false; } };
-  host.wasmPackage = (pkg, version) => {
+  // pins: FETCH's (each package of the install, version and sha512).
+  host.wasmPackage = (pkg, version, pins) => {
     const key = pkg + "@" + version, dir = CACHE + "/" + key;
     if (packages.has(key)) return packages.get(key);
     let got;
@@ -774,7 +791,7 @@ async function boot(m) {
       // The fetch is not a side effect of the program's (its output is piped, it writes only the cache): an addon
       // that then cannot load still falls back from the start.
       const effects = host.effects;
-      const r = host.spawnSync({ file: host.execPath, args: [host.execPath, "-e", FETCH, pkg, version, CACHE, registry], env: host.env, cwd: host.cwd, stdio: ["ignore", "pipe", "pipe"] });
+      const r = host.spawnSync({ file: host.execPath, args: [host.execPath, "-e", FETCH, pkg, version, CACHE, registry, ...(pins ? ["", JSON.stringify(pins)] : [])], env: host.env, cwd: host.cwd, stdio: ["ignore", "pipe", "pipe"] });
       host.effects = effects;
       got = r.status === 0 && isFile(dir + "/package.json") ? { dir }
         : r.status === 2 ? { reason: key + " is not in the registry" }
@@ -825,9 +842,12 @@ async function boot(m) {
   // A Web Worker running an ES module source (the wasm threads of napi-rs addons, impl-napi.js), and the blob: URL of
   // a module source it can import (the thread script's own imports, linked by impl-napi.js).
   // On WebKit its Atomics.wait is waitGC too (appended: the script's lines keep their numbers; it waits in handlers only).
-  const threadEnd = isWebKit ? "\nimport { atomicsWaitGC as __webpodWaitGC } from " + JSON.stringify(new URL("./pipe.js", self.location.href).href) + "; Atomics.wait = __webpodWaitGC;\n" : "";
+  // Its wasm's waits too, in a module host.gcWaits rewrote (wasm-gc.js).
+  const threadEnd = isWebKit ? "\nimport { atomicsWaitGC as __webpodWaitGC, letGCRun as __webpodLetGC } from " + JSON.stringify(new URL("./pipe.js", self.location.href).href) + "; import { patchWasmYield as __webpodWasmYield } from " + JSON.stringify(new URL("./wasm-gc.js", self.location.href).href) + "; Atomics.wait = __webpodWaitGC; __webpodWasmYield(__webpodLetGC);\n" : "";
   host.threadWorker = (source) => new HostWorker(createObjectURL(new HostBlob([source, threadEnd], { type: "text/javascript" })), { type: "module" });
   host.blobModule = (source) => createObjectURL(new HostBlob([source], { type: "text/javascript" }));
+  // A substitute's wasm with its waits sliced, on WebKit (wasm-gc.js; null: as it is).
+  host.gcWaits = isWebKit ? gcWaits : null;
 
   host.exit = (code) => {
     drainAll(); // posted writes and clunks answered before the process is gone
@@ -922,11 +942,11 @@ async function boot(m) {
       host.thread.envBoxes = s.thread?.envBoxes ?? null;
       host.thread.initial = s.thread?.initial ?? [];
       host.thread.nodeOptions = s.thread?.nodeOptions;
-      host.threadIds = s.thread?.threadIds ?? new SharedArrayBuffer(4);
+      host.threadIds = s.thread?.threadIds ?? new SharedArrayBuffer(THREAD_IDS_BYTES);
       host.bcPrefix = s.thread?.bcPrefix ?? "webpod-bc:" + crypto.randomUUID() + ":";
       if (s.thread?.shareEnv) { host.shareEnv = s.thread.shareEnv; host.env = sharedEnv(host.shareEnv); }
     } else {
-      host.threadIds = new SharedArrayBuffer(4);
+      host.threadIds = new SharedArrayBuffer(THREAD_IDS_BYTES);
       host.bcPrefix = "webpod-bc:" + crypto.randomUUID() + ":";
     }
     if (s.uid !== undefined) host.uid = s.uid;

@@ -57,7 +57,10 @@ export interface BootMessage {
   wasmModules?: Record<string, WebAssembly.Module>;
   /** spawnSync and listen results (see SYNC_HEADER). */
   ctl: SharedArrayBuffer;
-  /** Int32 [0]: the next pid, shared by every process of the pod (children take theirs with Atomics.add). */
+  /**
+   * Int32 [0]: the next pid, shared by every process of the pod (children take theirs with Atomics.add); [1]: the
+   * controller's session, a random number not 0 (host-exec's file locks: an owner of another session is gone).
+   */
   pids: SharedArrayBuffer;
   /** The CPUs the process reports (os.cpus(), os.availableParallelism(), navigator.hardwareConcurrency). */
   cpus?: number;

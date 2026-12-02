@@ -98,8 +98,9 @@ export function checkManifest(m) {
   const needs = (x) => x === undefined || (typeof x === "object" && x && Object.entries(x).every(([k, v]) => NEEDS.includes(k) && typeof v === "boolean"));
   if (!env(m.env)) errs.push("env: strings only");
   if (!needs(m.needs)) errs.push("needs: booleans of " + NEEDS.join(", "));
-  const guestOk = (g) => g === undefined || strings(g) || (typeof g === "object" && g && !Array.isArray(g) && Object.entries(g).every(([k, v]) => ["args", "subcommands", "options"].includes(k) && strings(v)));
-  const guestMsg = "guest: a list of arguments, or { args, subcommands, options }";
+  const argsOf = (v) => typeof v === "object" && v && !Array.isArray(v) && Object.values(v).every(strings);
+  const guestOk = (g) => g === undefined || strings(g) || (typeof g === "object" && g && !Array.isArray(g) && Object.entries(g).every(([k, v]) => (["args", "subcommands", "options"].includes(k) && strings(v)) || (k === "subcommandArgs" && argsOf(v))));
+  const guestMsg = "guest: a list of arguments, or { args, subcommands, options, subcommandArgs }";
   if (!guestOk(m.guest)) errs.push(guestMsg);
   if (m.guestRun !== undefined && !GUEST_RUNS.includes(m.guestRun)) errs.push("guestRun: " + GUEST_RUNS.join(", "));
   if (m.shadow !== undefined && typeof m.shadow !== "boolean") errs.push("shadow: a boolean");
@@ -168,22 +169,30 @@ const guestOf = (g) => (Array.isArray(g) ? { args: g } : g && typeof g === "obje
 
 /**
  * Why args run in the guest by the manifest's guest fields (null: they do not): an argument of args (one ending with
- * "=" by its prefix), or a subcommand of subcommands, the first argument that is no option, past options' values
- * (options: those that take the next argument, git's -C and -c).
+ * "=" by its prefix), a subcommand of subcommands (the first argument that is no option, past options' values; options:
+ * those that take the next argument, git's -C and -c), or an argument after a subcommand of those subcommandArgs lists
+ * for it ({ "commit": ["-S", "--gpg-sign="] }: git commit -S, not git log -S).
  */
 export function guestReason(fields, args) {
   const g = fields.map(guestOf), list = (k) => g.flatMap((x) => (Array.isArray(x[k]) ? x[k] : []));
   const flat = list("args"), subs = list("subcommands"), takes = list("options");
-  const hit = args.find((a) => flat.some((x) => a === x || (x.endsWith("=") && a.startsWith(x))));
+  const matches = (a, x) => a === x || (x.endsWith("=") && a.startsWith(x));
+  const hit = args.find((a) => flat.some((x) => matches(a, x)));
   if (hit !== undefined) return "the argument " + hit;
-  if (!subs.length) return null;
+  let at = -1;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    if (a === "--") return subs.includes(args[i + 1]) ? "the subcommand " + args[i + 1] : null;
+    if (a === "--") { at = i + 1 < args.length ? i + 1 : -1; break; }
     if (a.startsWith("-")) { if (takes.includes(a)) i++; continue; }
-    return subs.includes(a) ? "the subcommand " + a : null;
+    at = i;
+    break;
   }
-  return null;
+  if (at < 0) return null;
+  const sub = args[at];
+  if (subs.includes(sub)) return "the subcommand " + sub;
+  const own = g.flatMap((x) => (x.subcommandArgs && Array.isArray(x.subcommandArgs[sub]) ? x.subcommandArgs[sub] : []));
+  const arg = own.length ? args.slice(at + 1).find((a) => own.some((x) => matches(a, x))) : undefined;
+  return arg !== undefined ? "the argument " + arg + " of " + sub : null;
 }
 
 /** What running command (args, env, cwd) through the launcher at path launcher (its real path) is. */
