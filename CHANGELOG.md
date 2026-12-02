@@ -277,6 +277,11 @@ every commit.
 
 ### Fixed
 
+- **Host processes: a pipe's last bytes before its end are no longer lost**: a host process
+  reading its stdin, or a pipe at fd 3 and up from its parent, could get EOF with the writer's last bytes
+  still unread, when they came in just as it looked (after its look at the data, before its look at the
+  end). The e2e caught it once: a child at a socket on fd 3 got its parent's "a", then EOF, not "ab".
+
 - **Host processes: sequelize's SQLite dates on WebKit**: a date and time with a space before
   its zone, as sequelize stores its `DATE`s in SQLite ("2020-02-02 00:00:00.000 +00:00"; `createdAt`,
   `updatedAt`), and the like (`Z`, `UTC`, `GMT+0100`, `+0530`), were Invalid Dates on WebKit: V8 reads them
