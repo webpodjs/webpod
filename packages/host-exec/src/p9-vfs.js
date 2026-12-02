@@ -378,6 +378,8 @@ export class P9Vfs {
   }
   open(path, flags, mode = 0o666) { const finish = this.openBegin(path, flags, mode); this.drain?.(); return finish(); }
   openBegin(path, flags, mode = 0o666) {
+    // What another client did since (a child made the file a lookup here found missing: create-expo-app's template) first.
+    if (this.gen) this.fresh();
     if (this.gen && (flags & (O.ACCMODE | O.TRUNC | O.CREAT))) this.touched(path);
     if (this.gen && !(flags & O.CREAT)) { const neg = this.stats.get(this.keyOf(path) + "\0" + (flags & O.NOFOLLOW ? 0 : 1)); if (neg?.err) { this.cstats.statHits++; return () => { throw neg.err; }; } }
     const fast = this.post && this.gen ? this.openPipelined(path, flags, mode) : null;
