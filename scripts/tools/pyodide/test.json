@@ -1236,6 +1236,32 @@
         "version 1",
         "version 2"
       ]
+    },
+    {
+      "name": "http-server",
+      "extra": {
+        "site/index.html": "<h1>hello</h1>\n",
+        "site/data/a.txt": "file a\n"
+      },
+      "serve": {
+        "cmd": [
+          "python3",
+          "-m",
+          "http.server",
+          "8790",
+          "--bind",
+          "127.0.0.1",
+          "--directory",
+          "site"
+        ],
+        "port": 8790
+      },
+      "cmd": [
+        "python3",
+        "client.py",
+        "8790",
+        "[[\"GET\",\"/\"],[\"GET\",\"/data/a.txt\"],[\"GET\",\"/data\",null,true],[\"GET\",\"/nope\",null,true]]"
+      ]
     }
   ],
   "env": {

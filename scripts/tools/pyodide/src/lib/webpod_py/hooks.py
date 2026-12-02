@@ -1,7 +1,7 @@
 """The WSGI servers' blocking loops (threads, forks, select() on sockets: none of which Pyodide has) replaced, as their
 modules are imported (compat's _AFTER), by wsgi.py's bridge: werkzeug's run_simple (flask run, app.run()), Django's
 runserver (django.core.servers.basehttp.run; its autoreloader, which starts the program again as a subprocess, is
-reload.py's), wsgiref.simple_server's make_server, waitress.serve and gunicorn's Arbiter. What they print as they start
+reload.py's), wsgiref.simple_server's make_server, waitress.serve, gunicorn's Arbiter and python -m http.server. What they print as they start
 and for each request is theirs (werkzeug's banner and access lines, Django's, gunicorn's)."""
 import logging
 import os
@@ -238,7 +238,41 @@ def uvicorn_main(m):
     m.run = run
 
 
+def http_server(m):
+    """python -m http.server (http.server.test): its handlers on wsgi.RawServer, one request at a time."""
+    def test(HandlerClass=m.BaseHTTPRequestHandler, ServerClass=m.ThreadingHTTPServer, protocol="HTTP/1.0", port=8000,
+             bind=None, tls_cert=None, tls_key=None, tls_password=None):
+        if tls_cert:
+            raise NotImplementedError("webpod's Python has no TLS servers: http.server --tls-cert")
+        HandlerClass.protocol_version = protocol
+        host = bind if bind is not None else "::"
+        # The server object as its handlers see it (finish_request, server_address), not bound: node's is.
+        httpd = ServerClass.__new__(ServerClass)
+        httpd.RequestHandlerClass = HandlerClass
+        srv = wsgi.RawServer(httpd, host, port)
+        try:
+            srv.listen()
+        except OSError:
+            if host != "::":
+                raise
+            host = "0.0.0.0"  # (a host without IPv6)
+            srv = wsgi.RawServer(httpd, host, port)
+            srv.listen()
+        httpd.server_address = (host, srv.port)
+        httpd.server_name, httpd.server_port = host, srv.port
+        url_host = "[%s]" % host if ":" in host else host
+        print("Serving HTTP on %s port %d (http://%s:%d/) ..." % (host, srv.port, url_host, srv.port))
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            print("\nKeyboard interrupt received, exiting.")
+            sys.exit(0)
+
+    m.test = test
+
+
 HOOKS = {
+    "http.server": http_server,
     "uvicorn.main": uvicorn_main,
     "werkzeug.debug": werkzeug_debug,
     "werkzeug.serving": werkzeug_serving,

@@ -44,6 +44,10 @@ class _After(importlib.abc.MetaPathFinder):
                 run(module)
                 after(module)
 
+            def __getattr__(self, name):
+                # (the rest is the module's loader's: runpy's get_code, importlib.resources' readers)
+                return getattr(loader, name)
+
         spec.loader = Loader()
         return spec
 

@@ -118,6 +118,9 @@ async function withSharedModule(f) {
   try { return await f(); } finally { W.instantiate = instantiate; }
 }
 
+// python -m of a module whose main block calls what lib/webpod_py/hooks.py replaces (webpod_py/runmain.py)
+const HOOKED_MAIN = new Set(["http.server"]);
+
 export async function run(argv, { command = "python3", exe = null, venv = null, script = null } = {}) {
   let a;
   try { a = parseArgs(argv); } catch (e) {
@@ -132,7 +135,7 @@ export async function run(argv, { command = "python3", exe = null, venv = null, 
   const env = envOf(venv);
   // python -m pip and -m venv are this package's (lib/webpod_py/pip.py, venv.py): CPython's main does not run them.
   const own = a.mode === "m" && { pip: "pip", pip3: "pip", venv: "venv" }[a.target];
-  const pyArgs = a.version ? ["-VV"] : [...a.opts, ...a.xopts.flatMap((x) => ["-X", x]), ...(a.mode === "c" ? ["-c", a.target] : a.mode === "m" ? ["-m", own ? "webpod_py." + own : a.target] : a.mode === "file" ? [a.target] : a.mode === "stdin" ? ["-"] : []), ...a.rest];
+  const pyArgs = a.version ? ["-VV"] : [...a.opts, ...a.xopts.flatMap((x) => ["-X", x]), ...(a.mode === "c" ? ["-c", a.target] : a.mode === "m" ? ["-m", ...(own ? ["webpod_py." + own] : HOOKED_MAIN.has(a.target) ? ["webpod_py.runmain", a.target] : [a.target])] : a.mode === "file" ? [a.target] : a.mode === "stdin" ? ["-"] : []), ...a.rest];
   const { loadPyodide } = await import(pathToFileURL(path.join(PYODIDE, "pyodide.mjs")).href);
   const write = (fd) => ({ write: (b) => { fs.writeSync(fd, b); return b.length; }, isatty: fs.isatty?.(fd) ?? false });
   let py;
@@ -179,6 +182,26 @@ export async function run(argv, { command = "python3", exe = null, venv = null, 
           handler(req.method, req.url, req.httpVersion, req.rawHeaders, new Uint8Array(b.buffer, b.byteOffset, b.byteLength), req.socket.remoteAddress ?? "127.0.0.1", req.socket.remotePort ?? 0,
             (code, reason, headers, body) => { res.writeHead(code, reason, headers); res.end(body); });
         });
+      });
+      srv.once("error", (error) => ok({ error }));
+      srv.listen(port, host, () => ok({ server: srv, port: srv.address().port }));
+    }),
+    // socketserver's handlers (wsgi.py's RawServer): a connection's request whole (its head, and its body by its
+    // Content-Length), the handler's answer written back and the connection ended.
+    rawListen: (host, port, handler) => new Promise((ok) => {
+      const srv = net.createServer((sock) => {
+        let buf = Buffer.alloc(0), done = false;
+        sock.on("data", (d) => {
+          if (done) return;
+          buf = Buffer.concat([buf, d]);
+          const end = buf.indexOf("\r\n\r\n");
+          if (end < 0) return;
+          const len = Number(/\r\ncontent-length:\s*(\d+)/i.exec(buf.subarray(0, end).toString("latin1"))?.[1] ?? 0);
+          if (buf.length < end + 4 + len) return;
+          done = true;
+          handler(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength), sock.remoteAddress ?? "127.0.0.1", sock.remotePort ?? 0, (out) => sock.end(out));
+        });
+        sock.on("error", () => {});
       });
       srv.once("error", (error) => ok({ error }));
       srv.listen(port, host, () => ok({ server: srv, port: srv.address().port }));

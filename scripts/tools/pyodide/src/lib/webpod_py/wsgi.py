@@ -147,6 +147,80 @@ class Server:
             self._srv.close()
 
 
+class _Conn:
+    """A request's connection as socketserver's handlers see it: its bytes to read, what they write kept."""
+
+    def __init__(self, data, peer, local):
+        self._in, self._out, self._peer, self._local = io.BytesIO(data), io.BytesIO(), peer, local
+
+    def makefile(self, mode="r", buffering=None, **kw):
+        return self._in if "r" in mode else self._out
+
+    def sendall(self, b):
+        self._out.write(bytes(b))
+
+    send = sendall
+
+    def getpeername(self):
+        return self._peer
+
+    def getsockname(self):
+        return self._local
+
+    def settimeout(self, t):
+        pass
+
+    def setsockopt(self, *a):
+        pass
+
+    def shutdown(self, how):
+        pass
+
+    def close(self):
+        pass
+
+    def fileno(self):
+        return -1
+
+
+class RawServer:
+    """socketserver's request handlers (http.server's BaseHTTPRequestHandler and those built on it) on node's net: each
+    connection's request, read whole, handled by server.finish_request(), its output written back and the
+    connection closed (HTTP/1.0's way, http.server's default)."""
+
+    def __init__(self, server, host, port):
+        self.server, self.host, self.port = server, host or "0.0.0.0", int(port)
+        self._srv = None
+
+    def _handle(self, data, raddr, rport, respond):
+        conn = _Conn(data.to_bytes(), (str(raddr), int(rport)), (self.host, self.port))
+        try:
+            self.server.finish_request(conn, conn.getpeername())
+        except Exception:
+            self.server.handle_error(conn, conn.getpeername())
+        respond(to_js(conn._out.getvalue()))
+
+    def listen(self):
+        want = ports.remap(self.port)
+        p = create_proxy(self._handle)
+        res = run_sync(webpod_node.rawListen(self.host, want, p))
+        err = getattr(res, "error", None)
+        if err is not None:
+            p.destroy()
+            raise ports.oserror(err)
+        self._srv, self._proxy = res.server, p
+        ports.report(self.port, int(res.port))
+        if self.port == 0:
+            self.port = int(res.port)
+        return self.port
+
+    serve_forever = Server.serve_forever
+
+    def close(self):
+        if self._srv is not None:
+            self._srv.close()
+
+
 def serve(app, host, port, **kw):
     s = Server(app, host, port, **kw)
     s.listen()
