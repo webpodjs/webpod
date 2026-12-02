@@ -127,8 +127,15 @@ every commit.
   as `@webpodjs/oxlint-binding-wasm32-wasi` and `@webpodjs/oxfmt-binding-wasm32-wasi` of the same versions
   (`.github/workflows/oxc-wasip1.yml` builds the tags npm has not got yet; publishing is by hand), which host mode
   loads in place of `@oxlint/binding-*` and `@oxfmt/binding-*`, their threads as `worker_threads` threads. oxlint's
-  diagnostics and `--fix`, and oxfmt's formatted files, are native's on the three browsers; a run takes about 2 s,
-  mostly the 11 MB wasm's compile and the threads' start. No JS plugins (oxc has them on 64-bit platforms only).
+  diagnostics and `--fix`, and oxfmt's formatted files, are native's on the three browsers; a run takes 0.8 to 1.5 s. No JS plugins (oxc has them on 64-bit platforms only).
+
+- **Host processes: napi-rs addons' threads start sooner**: a process no longer waits 1 s once the
+  last thread of a napi-rs wasm addon has loaded, oxlint's
+  and oxfmt's threads load with the addon, together, instead of one after the other (`NAPI_THREADS_AHEAD`), a thread
+  takes its process's resolutions of its runtime's modules, and `require()`'s function of an ES module of 64 KB and
+  more is cached as the ES module rewrite is (@emnapi/core's 340 KB: 60 ms in each process and thread). oxlint on 6
+  files took 1.9, 2.3 and 2.2 s in Chromium, Firefox and WebKit, 0.8, 1.0 and 0.9 s now; `oxfmt --check` 1.7, 2.1 and
+  2.1 s, 1.2, 1.4 and 1.1 s (`docs/host-exec.md`, "Performance").
 
 - **Host processes: sqlite3**: node-sqlite3 5.x and 6.x, a node-gyp addon, loads
   on the host as its binding on SQLite's official wasm build, the instance node:sqlite and better-sqlite3
@@ -220,9 +227,22 @@ every commit.
   `expo start` runs without its mDNS announcement (host processes have no UDP: Known gaps), and on
   WebKit and Firefox `Date.parse` and `new Date(string)` read the strings V8 reads that the engine
   refuses (`2019-05-28Z`: docusaurus's blog archive failed on WebKit). A file another process
-  made after a lookup here found it missing opens (create-expo-app's template was ENOENT). The
-  `node-fast` image's fallback table has `gatsby` (lmdb, its datastore, has no wasm build; slow in
-  the guest: Known gaps).
+  made after a lookup here found it missing opens (create-expo-app's template was ENOENT).
+
+- **Host processes: gatsby 5**: `gatsby develop` and `gatsby build` run on the host
+  (in the guest a build of the starter did not finish in 15 minutes). lmdb 2.5.x, gatsby's datastore and
+  a native addon with no wasm build, loads as its binding on a store of host mode's own: lmdb's JS runs
+  as it is, and gatsby's workers and its engines (lmdb's JS bundled, its addon copied) read what the
+  main process wrote (`docs/host-exec.md`, "Known gaps": a file of its own beside `data.mdb`, read
+  transactions are not snapshots, memory and times). sharp 0.32 (gatsby-plugin-sharp's) loads as
+  `@img/sharp-wasm32` 0.33.5's binding, fetched into the cache: its images are libvips 8.15's, not the
+  native build's bytes. parcel 2's `@parcel/fs-search`, `@parcel/hash` and `@parcel/source-map`, with
+  which gatsby compiles its config, have bindings of their own (XXH3-64 for the hash). gatsby-starter-default's
+  build takes 135 s in Chromium, 205 s in WebKit and 238 s in Firefox (54 s natively) and gives the files
+  of a native build with the same sharp, but for the build time a page prints (and, in Firefox, the order
+  of a page's `<meta>` tags: `docs/host-exec.md`, "Known gaps"); develop serves the page at 62 s in
+  Chromium, 88 s in WebKit and 103 s in Firefox (23 to 28 s natively), and an edit of it is in the page's
+  chunk 2 to 3 s later. Another lmdb (parcel 2.12's 2.8) falls back.
 
 ### Changed
 
@@ -272,10 +292,21 @@ every commit.
   that file now, its size too (`git hash-object --stdin` hashed an empty blob). No stdin (spawn's `'ignore'`) is
   `/dev/null`'s, a character device, as in node: ripgrep searched an empty stdin instead of the cwd.
 
+- **Host processes: a pipe's last bytes before its end are no longer lost**: a host process
+  reading its stdin, or a pipe at fd 3 and up from its parent, could get EOF with the writer's last bytes
+  still unread, when they came in just as it looked (after its look at the data, before its look at the
+  end). The e2e caught it once: a child at a socket on fd 3 got its parent's "a", then EOF, not "ab".
+
 - **Host processes: sequelize's SQLite dates on WebKit**: a date and time with a space before
   its zone, as sequelize stores its `DATE`s in SQLite ("2020-02-02 00:00:00.000 +00:00"; `createdAt`,
   `updatedAt`), and the like (`Z`, `UTC`, `GMT+0100`, `+0530`), were Invalid Dates on WebKit: V8 reads them
   (its legacy parser), JavaScriptCore does not. Host processes on WebKit read them as V8 does now.
+
+- **Host processes: a SQLite database is no longer locked for good by a killed writer**: a host process killed (SIGKILL, SIGTERM) or a `worker_threads` thread terminated in a
+  transaction left its `<db>.lock` directory, and every connection then failed with `database is
+  locked` until it was removed by hand. The lock is now a symlink to its owner, taken over when the
+  owner is gone, as lmdb's write lock (`docs/host-exec.md`, "Known gaps"); the next writer rolls the
+  killed one's transaction back, as SQLite does after a crash.
 
 - **A guest agent that restarts no longer leaves the pod hanging**: when the agent's
   session ended (at a frame it could not read, as from an older SDK, or a crash), it killed the
@@ -296,6 +327,16 @@ every commit.
   The download needs a mirror with CORS headers (`docs/host-exec.md`, "Known gaps"). And a package's
   install script that loads a native addon without a substitute before anything visible happened
   now runs in the guest at once, whatever its loader catches.
+
+- **Host processes: axios requests keep the process running**: a host process had the
+  Worker's `XMLHttpRequest` as a global, which node has not: axios 1.x took its xhr adapter, whose
+  requests kept nothing running, and a process waiting for one ended with exit 0 (gatsby build, after
+  loading its config). There is no `XMLHttpRequest` now, as in node.
+
+- **Host processes: a fallback after a large module runs the program again**: writing
+  a rewritten module to the async context frames' cache counted as the program's side effect, so an
+  unsupported addon required after one (lmdb's after msgpackr's) ended the process with exit 70 instead
+  of running it again in the guest.
 
 - **Host processes: watchers see a file renamed over another**: `sed -i` and editors
   that save through a temporary file rename it over the file. `fs.watch` of that file now reports it

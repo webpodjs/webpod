@@ -255,7 +255,8 @@ test('execution origin: host processes run there, apart from the app', async ({ 
       for (const k of ['xhr', 'workerFetch'] as const) expect(p[k], k).toMatch(/^blocked/);
       expect(p.appIndexedDB).toBe('blocked: not there');
     } else {
-      expect(p.xhr).toBe('allowed');
+      // Host processes have no XMLHttpRequest, as in node.
+      expect(p.xhr).toMatch(/^blocked: ReferenceError/);
       expect(p.workerFetch).toBe('allowed');
       expect(p.appIndexedDB).toBe('allowed');
     }

@@ -102,6 +102,7 @@ Object.assign(impls, {
           else if (m?.type === "exit") this.#exited(m.code ?? 0, m.fences, m.error, m.reason, m.held ?? []);
         };
         this.ctl = ctl.port1;
+        host.threadStarted?.(this.#tid);
         const e = this.#envPort;
         // node's LOAD_SCRIPT (and what else was sent so far) goes with the start.
         const initial = ctx.takeHeld(this.messagePort);
@@ -118,6 +119,7 @@ Object.assign(impls, {
         this.#done = true;
         if (this.#running && this.#refd) ctx.loop.unref();
         this.ctl?.close();
+        if (this.#running) host.threadEnded?.(this.#tid);
         host.endThread(this.#tid);
         ctx.loop.ref();
         // After what the thread posted before it ended (its last messages, its error) reached this thread's ports:
