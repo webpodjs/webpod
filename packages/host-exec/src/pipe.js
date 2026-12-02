@@ -23,7 +23,9 @@ const used = (i) => (Atomics.load(i, 0) - Atomics.load(i, 1)) >>> 0;
 // collection to the end (bench/webcontainers/jsc-gc-repro/). The engine's threads do the same
 // in their futex waits (engines/qemu-wasm/webpod-pre.js). On WebKit a host process's Atomics.wait is this as well, the
 // program's and in a napi-rs substitute's Web Worker threads (worker.js): emnapi's async work threads idle in a
-// condition variable's Atomics.wait, and five substitutes in one process stopped every time.
+// condition variable's Atomics.wait, and five substitutes in one process stopped every time. A notify between
+// two slices finds no waiter (it returns 0): one that leaves the value as it was wakes the wait only at the next notify
+// or its timeout. Libraries change the value before they notify (emnapi, synckit, sync-message-port).
 const SLICE_MS = 100;
 const ua = globalThis.navigator?.userAgent ?? "";
 export const isWebKit = /AppleWebKit\//.test(ua) && !/(Chrome|Chromium|Edg)\//.test(ua);
