@@ -78,6 +78,8 @@ let chain = Promise.resolve(), nextClient = 0;
     initRing(memory, 0, 65536);
     initRing(memory, 256 + 65536, 65536);
     const ready = new Promise((resolve, reject) => {
+      // One that does not load (a 404: packages/net-worker/dist not built) has an error event only, never its ready.
+      netw.addEventListener("error", (e) => reject(new Error("net Worker " + netWorkerUrl + ": " + (e.message || "it did not load") + " (sh packages/net-worker/build.sh)")));
       netw.addEventListener("message", ({ data }) => {
         if (data.type === "ready") resolve();
         else if (data.type === "error") reject(new Error(data.message));
