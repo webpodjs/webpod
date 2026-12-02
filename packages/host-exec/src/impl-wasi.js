@@ -21,15 +21,11 @@ Object.assign(impls, {
       // The preopens node's lib/wasi.js passes ([name, dir, ...]), and only those, as node does: napi-rs loaders
       // preopen "/" alone, and their addons resolve absolute paths against it (not against a "." of the cwd).
       const abs = (d) => { const out = []; for (const c of (d.startsWith("/") ? d : ctx.host.cwd + "/" + d).split("/")) { if (c === "..") out.pop(); else if (c && c !== ".") out.push(c); } return "/" + out.join("/"); };
-      const pre = [], vfs = ctx.host.vfs, inFd = stdio?.[0] ?? 0;
+      const pre = [], vfs = ctx.host.vfs, inFd = stdio?.[0] ?? 0, write = (fd, buf) => ctx.host.write(stdio?.[fd] ?? fd, buf.slice());
       for (let i = 0; i + 1 < (preopens?.length ?? 0); i += 2) pre.push([preopens[i], abs(preopens[i + 1])]);
       const w = WasiPreview1.createWasi({
         args, env: envObj, cwd: ctx.host.cwd, fs: wasiFs(vfs), preopens: pre,
-        stdio: {
-          read: (buf, nonblock) => (inFd === 0 && nonblock ? ctx.host.readStdin(buf) : vfs.read(inFd, buf, 0, buf.length, -1)),
-          ...(inFd === 0 ? { wait: (ms) => ctx.host.waitStdin(ms), available: () => ctx.host.stdinAvailable(), closed: () => ctx.host.stdinClosed() } : {}),
-          write: (fd, buf) => ctx.host.write(stdio[fd] ?? fd, buf.slice()),
-        },
+        stdio: inFd === 0 ? wasiStdio({ stdin: ctx.host.stdinPipe(), want: ctx.host.wantStdin, write }) : { read: (buf) => vfs.read(inFd, buf, 0, buf.length, -1), write },
         sleep: (n) => (ctx.host.waitGC ?? Atomics.wait)(wait, 0, 0, Number(n) / 1e6),
       });
       Object.assign(this, w.imports.wasi_snapshot_preview1);
