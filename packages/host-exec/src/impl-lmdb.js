@@ -1,6 +1,8 @@
 // lmdb-js 2.5.x's native addon (the @lmdb/lmdb-<platform> prebuilds, node.napi.*.node and node.abi*.*.node, and copies of
 // one: gatsby's engines bundle lmdb's JS and load a copy of its addon from .cache/query-engine/assets) in host mode
-//: LMDB's C++ needs a memory map of its file shared by every process, which no host process has. The binding
+//, and 2.8.x's and 3.0's to 3.5's (@parcel/cache's, Angular's persistent build cache's; what their JS
+// asks besides is marked 2.8 and 3.x below): LMDB's C++ needs a memory map of its file shared by every process, which
+// no host process has. The binding
 // below the package's JS (its src/*.cpp: Env, Txn, Dbi, Cursor, Compression, the write instructions its JS puts in
 // shared buffers for a writer thread, the cursor's positioning) is mirrored here on a store of its own, so that lmdb's
 // JS (its encodings, caching, write batching and transactions) runs as it is, in node_modules and in a bundle alike.
@@ -42,11 +44,13 @@ const MDB_NOOVERWRITE = 0x10, MDB_NODUPDATA = 0x20;
 const TXN_ABORTABLE = 1, DELETE_ON_CLOSE = 2;
 const PUT = 15, DEL = 13, DEL_VALUE = 14, START_BLOCK = 1, START_CONDITION_BLOCK = 4, BLOCK_END = 2, POINTER_NEXT = 3, USER_CALLBACK = 8, DROP_DB = 12;
 const HAS_KEY = 4, HAS_VALUE = 2, CONDITIONAL = 8, CONDITIONAL_VERSION = 0x100, SET_VERSION = 0x200, COMPRESSIBLE = 0x100000, DELETE_DATABASE = 0x400, USER_CALLBACK_STRICT_ORDER = 0x100000;
+// (2.8, 3.x) ifVersion's ifLessThan (and allowNotFound, which their JS gives the same flag), 3.x's instructedWrite.
+const CONDITIONAL_VERSION_LESS_THAN = 0x800, CONDITIONAL_ALLOW_NOTFOUND = 0x1000, ASSIGN_TIMESTAMP = 0x2000;
 const IF_NO_EXISTS = MDB_NOOVERWRITE;
 const TXN_HAD_ERROR = 0x40000000, TXN_DELIMITER = 0x8000000, TXN_COMMITTED = 0x10000000, WAITING_OPERATION = 0x2000000, FAILED_CONDITION = 0x4000000, FINISHED_OPERATION = 0x1000000;
 const ANY_VERSION = 3.542694326329068e-103;
 // The cursor's position flags (cursor.cpp doPosition).
-const C_VALUES = 0x100, C_REVERSE = 0x400, C_VALUES_FOR_KEY = 0x800, C_ONLY_COUNT = 0x1000, C_EXACT = 0x4000;
+const C_VALUES = 0x100, C_REVERSE = 0x400, C_VALUES_FOR_KEY = 0x800, C_ONLY_COUNT = 0x1000, C_EXACT = 0x4000, C_INCLUSIVE_END = 0x8000, C_EXCLUSIVE_START = 0x10000;
 const START_ADDRESS_POSITION = 4064;
 const MAX_KEY_SIZE = 1978;
 // The store: its header, records, what stays in memory.
@@ -513,10 +517,14 @@ class Store {
     this.record(R_DROP, [db.id]);
   }
 }
+const COMMITTED_KEY = "__committed__";
 const lmdbErr = (rc) => { const e = new Error(MESSAGES[rc] ?? MESSAGES[-rc] ?? "lmdb error " + rc); e.code = rc; return e; };
 
 export function lmdbBinding(ctx, version) {
   const st = stateOf(ctx);
+  // lmdb 2.8's and 3.x's JS ask more of their addon than 2.5's (below where they do).
+  const [major, minor] = String(version ?? "").split(".").map(Number);
+  const v28 = major > 2 || (major === 2 && minor >= 8), v3 = major >= 3;
   const fs = ctx.requireBuiltin("fs"), path = ctx.requireBuiltin("path"), { Buffer } = ctx.requireBuiltin("buffer");
   const later = (f) => { ctx.loop.ref(); ctx.host.defer(() => { ctx.loop.unref(); ctx.loop.callback(f); }); };
 
@@ -526,12 +534,16 @@ export function lmdbBinding(ctx, version) {
       this.target = null; this.targetSize = 0;
       this.address = st.put(this);
     }
-    setBuffer(target, size) { this.target = target; this.targetSize = size; }
+    // (2.8 and 3.x: the target's ArrayBuffer, its offset, its size; 2.5: the target, its size)
+    setBuffer(target, a, b) {
+      if (v28) { this.target = new Uint8Array(target, a); this.targetSize = b; } else { this.target = target; this.targetSize = a; }
+    }
   }
 
   // An environment: its store (one per file in the process: lmdb's copies in a process share it, as LMDB's envs do).
   class Env {
-    constructor() { this.address = st.put(this); this.store = null; this.writeTxn = null; this.renewed = false; this.writer = null; this.flags = 0; this.jsFlags = 0; }
+    // $txn: this binding's write transaction (its nesting, a writer's); lmdb's JS has an env.writeTxn of its own.
+    constructor() { this.address = st.put(this); this.store = null; this.$txn = null; this.renewed = false; this.writer = null; this.flags = 0; this.jsFlags = 0; }
     open(options, flags, jsFlags) {
       const p = path.resolve(String(options.path));
       const file = flags & MDB_NOSUBDIR ? p + ".webpod-lmdb" : p + "/.webpod-lmdb";
@@ -555,30 +567,34 @@ export function lmdbBinding(ctx, version) {
       }
     }
     // Reads: what other processes committed, at the first read of a renewed read transaction.
-    read() { if (!this.writeTxn && !this.renewed) { this.store.refresh(); this.renewed = true; } }
+    read() { if (!this.$txn && !this.renewed) { this.store.refresh(); this.renewed = true; } }
     beginTxn(flags) {
-      if (this.writeTxn) {
-        if (flags & TXN_ABORTABLE) { this.store.mark(); this.writeTxn = { flags, parent: this.writeTxn, child: true }; }
-        else this.writeTxn = { flags, parent: this.writeTxn, joined: true };
+      if (this.$txn) {
+        if (flags & TXN_ABORTABLE) { this.store.mark(); this.$txn = { flags, parent: this.$txn, child: true }; }
+        else this.$txn = { flags, parent: this.$txn, joined: true };
         return;
       }
       this.store.begin();
-      this.writeTxn = { flags: flags | TXN_ABORTABLE, parent: null };
+      this.$txn = { flags: flags | TXN_ABORTABLE, parent: null };
     }
     commitTxn() {
-      const t = this.writeTxn;
-      this.writeTxn = t.parent;
+      const t = this.$txn;
+      this.$txn = t.parent;
       if (t.child) this.store.release();
       else if (!t.joined) { this.renewed = false; this.store.commit(); }
     }
     abortTxn() {
-      const t = this.writeTxn;
+      const t = this.$txn;
       if (t.joined) throw new Error("Can not abort this transaction");
-      this.writeTxn = t.parent;
+      this.$txn = t.parent;
       if (t.child) this.store.rollback();
       else { this.renewed = false; this.store.abort(); }
     }
     sync(callback) { if (typeof callback === "function") later(() => callback()); }
+    // (2.8, 3.x) The asynchronous transaction callbacks of a writer's transaction are done: it goes on.
+    resumeWriting() { this.writer?.resumeWriting(); }
+    // (3.x) The id the write transaction open now commits with.
+    getWriteTxnId() { if (!this.$txn) throw new Error("There is no active write transaction."); return this.store.txnId + 1; }
     startWriting(address, callback) {
       if (!this.store) throw new Error("The environment is already closed.");
       const w = new Writer(this, address, callback);
@@ -617,16 +633,18 @@ export function lmdbBinding(ctx, version) {
   class Dbi {
     constructor(env, flags, name, keyType, compression) {
       this.env = env; this.address = st.put(this); this.keyType = keyType; this.compression = compression ?? null;
-      this.hasVersions = !!(flags & HAS_VERSIONS);
+      // (useVersions: 0x1000 in 2.5, 0x100 in 2.8 and 3.x)
+      const versions = v28 ? 0x100 : HAS_VERSIONS;
+      this.hasVersions = !!(flags & versions);
       env.read();
-      const db = env.store.openDb(typeof name === "string" ? name : null, flags & ~HAS_VERSIONS, !!(flags & MDB_CREATE));
+      const db = env.store.openDb(typeof name === "string" ? name : null, flags & ~versions, !!(flags & MDB_CREATE));
       this.dbi = db ? db.id : 0xffffffff;
     }
     get db() { return this.env.store?.dbis.get(this.dbi) ?? null; }
     close() { st.drop(this.address); }
     drop(options) {
       const del = options && typeof options.justFreePages === "boolean" ? !options.justFreePages : true;
-      if (!this.env.writeTxn) throw lmdbErr(22);
+      if (!this.env.$txn) throw lmdbErr(22);
       const db = this.db;
       if (!db) return;
       if (del) this.env.store.drop(db); else this.env.store.clear(db);
@@ -741,7 +759,7 @@ export function lmdbBinding(ctx, version) {
       const [s, v] = kv, db = this.dbi.db, kb = this.dbi.env.keyBuffer;
       if (this.endKey !== null) {
         const c = this.flags & C_VALUES_FOR_KEY ? db.dcmp(this.endKey, typeof v === "string" ? v : str(v)) : db.cmp(this.endKey, s);
-        if (this.flags & C_REVERSE ? c >= 0 : c <= 0) return 0;
+        if ((this.flags & C_REVERSE ? c >= 0 : c <= 0) && !(this.flags & C_INCLUSIVE_END && c === 0)) return 0;
       }
       if (this.flags & C_VALUES) {
         const data = deliver(this.dbi, typeof v === "string" ? bytesOf(v) : v);
@@ -764,7 +782,8 @@ export function lmdbBinding(ctx, version) {
       const flags = dv.getUint32(p, true);
       p += 4;
       let dbi = 0, key = null, value = null, validated = worker ? worker.conditionDepth === worker.validatedDepth : true, setVersion = 0;
-      if (flags & 0xf0c0) { const e = new Error("Unknown flags " + flags); if (worker) { worker.error = e; return 0; } throw e; }
+      if (flags & (v3 ? 0xc0c0 : 0xf0c0)) { const e = new Error("Unknown flags " + flags); if (worker) { worker.error = e; return 0; } throw e; }
+      if (v3 && flags & ASSIGN_TIMESTAMP) { const e = new Error("lmdb (host mode): instructedWrite (timestamps, direct writes in instructions) is not supported"); if (worker) { worker.error = e; return 0; } throw e; }
       if (flags & HAS_KEY) {
         dbi = dv.getUint32(p, true); p += 4;
         const keySize = dv.getUint32(p, true); p += 4;
@@ -779,8 +798,11 @@ export function lmdbBinding(ctx, version) {
         if (flags & CONDITIONAL_VERSION) {
           const want = dv.getFloat64(p, true); p += 8;
           const e = db?.map.get(str(key));
-          if (!e) validated = false;
-          else if (want !== ANY_VERSION) { const v = db.dup ? bytesOf(e.vals[0]) : store.value(e); validated = validated && v.length >= 8 && new DataView(v.buffer, v.byteOffset, 8).getFloat64(0, true) === want; }
+          if (!e) validated = v28 && !!(flags & CONDITIONAL_ALLOW_NOTFOUND);
+          else if (want !== ANY_VERSION) {
+            const v = db.dup ? bytesOf(e.vals[0]) : store.value(e), have = v.length >= 8 ? new DataView(v.buffer, v.byteOffset, 8).getFloat64(0, true) : NaN;
+            validated = validated && (v28 && flags & CONDITIONAL_VERSION_LESS_THAN ? have <= want : have === want);
+          }
         }
         if (flags & SET_VERSION) { setVersion = dv.getFloat64(p, true); p += 8; }
         if (flags & IF_NO_EXISTS && flags & START_CONDITION_BLOCK) validated = validated && !db?.map.has(str(key));
@@ -835,44 +857,62 @@ export function lmdbBinding(ctx, version) {
 
   // A batch of asynchronous writes (writer.cpp's AsyncWriteWorker), run on a later turn: its own transaction, committed
   // when it reaches an instruction not written yet (marked the delimiter), or before it waits for one (in a block, or
-  // while the JS runs its transaction callbacks): the lock is never held across turns.
+  // while the JS runs its transaction callbacks): the lock is not held across turns, but while 2.8's and 3.x's
+  // asynchronous transaction callbacks run (their transaction waits for env.resumeWriting()).
   class Writer {
     constructor(env, address, callback) {
       this.env = env; this.address = address; this.callback = callback;
       this.conditionDepth = 0; this.validatedDepth = 0; this.finished = true; this.error = null; this.end = null;
-      this.scheduled = false; this.waiting = false; this.done = false;
+      this.scheduled = false; this.waiting = false; this.done = false; this.frame = null; this.paused = false;
     }
     schedule() { if (this.scheduled || this.done) return; this.scheduled = true; ctx.loop.ref(); ctx.host.defer(() => { this.scheduled = false; ctx.loop.unref(); this.run(); }); }
     resume() { if (this.waiting) { this.waiting = false; this.schedule(); } }
+    // The JS's transaction callbacks, in this transaction (writer.cpp OnProgress, callback(2)): true when one of them
+    // is asynchronous (2.8, 3.x), and the transaction stays open, in a turn of its own, until it says it is done.
     progress() {
-      // The JS's transaction callbacks, in this transaction (writer.cpp OnProgress, callback(2)).
-      const env = this.env, saved = env.writeTxn;
-      env.writeTxn = { flags: 0, parent: null, joined: true, writer: true };
-      try { ctx.loop.callback(() => this.callback(2)); } finally { env.writeTxn = saved; this.finished = true; }
+      const env = this.env;
+      env.$txn = { flags: 0, parent: this.frame, joined: true, writer: true };
+      let more = false;
+      try { ctx.loop.callback(() => { more = this.callback(2) === true && v28; }); } finally { if (!more) { env.$txn = this.frame; this.finished = true; } }
+      if (more) { this.paused = true; ctx.loop.ref(); }
+      return more;
+    }
+    resumeWriting() {
+      if (!this.paused) return;
+      this.paused = false; ctx.loop.unref();
+      this.env.$txn = this.frame; this.finished = true;
+      this.schedule();
     }
     finish(e) {
       this.done = true;
       this.env.store?.writers.delete(this);
       if (this.env.writer === this) this.env.writer = null;
-      ctx.loop.callback(() => this.callback(e));
+      // (2.8, 3.x: an LMDB error's code, else the error, which their JS throws with lmdbError)
+      ctx.loop.callback(() => this.callback(v28 && e ? (typeof e.code === "number" ? e.code : e) : e));
     }
     run() {
-      if (this.done) return;
+      if (this.done || this.paused) return;
       const env = this.env, store = env.store;
       if (!store) return;
-      // A synchronous transaction is open (this environment's, or another copy of lmdb's on the store): after it.
-      if (env.writeTxn || store.txn) { this.waiting = true; return; }
-      try { store.begin(); } catch (e) { this.error = e; return this.failed(); }
-      env.writeTxn = { flags: TXN_ABORTABLE, parent: null, writer: true };
+      if (!this.frame) {
+        // A synchronous transaction is open (this environment's, or another copy of lmdb's on the store): after it.
+        if (env.$txn || store.txn) { this.waiting = true; return; }
+        try { store.begin(); } catch (e) { this.error = e; return this.failed(); }
+        env.$txn = this.frame = { flags: TXN_ABORTABLE, parent: null, writer: true };
+      }
       let r;
       try {
         for (;;) {
           r = doWrites(env, this.address, this);
-          if (r?.wait !== undefined && !this.finished) { this.address = st.base(r.ab) + r.wait; this.progress(); continue; }
+          if (r?.wait !== undefined && !this.finished) {
+            this.address = st.base(r.ab) + r.wait;
+            if (this.progress()) return;
+            continue;
+          }
           break;
         }
       } catch (e) { this.error = e; r = 0; }
-      env.writeTxn = null;
+      env.$txn = null; this.frame = null;
       env.renewed = false;
       if (this.error) { try { if (store.txn) store.abort(); } catch {} return this.failed(); }
       try { store.commit(); } catch (e) { this.error = e; return this.failed(); }
@@ -884,7 +924,13 @@ export function lmdbBinding(ctx, version) {
         return;
       }
       const end = this.end;
-      if (end) { const dv = new DataView(end.ab); dv.setUint32(end.off, dv.getUint32(end.off, true) | TXN_COMMITTED, true); }
+      if (end) {
+        const dv = new DataView(end.ab);
+        // (2.8, 3.x: the transaction's id in the word before its delimiter, which their JS's aftercommit reads)
+        if (v28 && end.off >= 4) dv.setUint32(end.off - 4, store.txnId, true);
+        dv.setUint32(end.off, dv.getUint32(end.off, true) | TXN_COMMITTED, true);
+      }
+      if (v3) userNotify(env, COMMITTED_KEY);
       this.finish(0);
     }
     failed() {
@@ -895,14 +941,47 @@ export function lmdbBinding(ctx, version) {
     }
   }
 
+  // (2.8, 3.x) Asynchronous gets (getAsync): a read instruction (read.js recordReadInstruction: the read transaction's
+  // address, the dbi, the key's size, the key) done on a later turn, its value copied into a results buffer of this
+  // thread's (getSharedBuffer's, by its id: rc, the buffer's id, the offset, the size over the instruction), then
+  // setReadCallback's function called with its id.
+  let readCallback = null, results = null, resultsOff = 0;
+  const resultBuffers = new Map();
+  const RESULTS = 0x40000;
+  const startRead = (address, callbackId) => later(() => {
+    const { ab, off } = st.at(address), dv = new DataView(ab);
+    const txn = st.get(dv.getFloat64(off, true)), env = txn.env, keySize = dv.getUint32(off + 12, true);
+    env.read();
+    const db = env.store?.dbis.get(dv.getUint32(off + 8, true) & 0xffff), e = db?.map.get(str(new Uint8Array(ab, off + 16, keySize)));
+    if (!e) dv.setUint32(off, MDB_NOTFOUND >>> 0, true);
+    else {
+      const v = db.dup ? bytesOf(e.vals[0]) : env.store.value(e);
+      if (!results || RESULTS - resultsOff < v.length) { results = { id: resultBuffers.size + 1, ab: new ArrayBuffer(Math.max(RESULTS, v.length)) }; resultBuffers.set(results.id, results.ab); resultsOff = 0; }
+      new Uint8Array(results.ab, resultsOff, v.length).set(v);
+      dv.setUint32(off, 1, true); dv.setUint32(off + 4, results.id, true); dv.setUint32(off + 8, resultsOff, true); dv.setUint32(off + 12, v.length, true);
+      resultsOff = (resultsOff + v.length + 7) & ~7;
+    }
+    readCallback?.(callbackId);
+  });
+  // (3.x) User shared buffers (getUserSharedBuffer: what the callbacks registered with one are told of, the
+  // 'committed' event's) and locks (attemptLock, unlock), by key, of the environment's store in this thread.
+  const userOf = (env) => (env.store.user ??= { buffers: new Map(), locks: new Map() });
+  const userKey = (env, keySize) => str(env.keyBuffer.subarray(0, keySize));
+  const userNotify = (env, key) => {
+    const u = env.store?.user?.buffers.get(key);
+    for (const f of u?.callbacks ?? []) later(() => f());
+    return !!u;
+  };
   const exports = {
     version: { versionString: "LMDB 0.9.90: (May 1, 2017)", major: 0, minor: 9, patch: 90 },
     Env, Txn, Dbi, Cursor, Compression,
     setGlobalBuffer(buffer) { st.target = buffer; },
-    lmdbError(rc) { throw lmdbErr(rc); },
+    // (2.8, 3.x: their writer's callback gets an error's code, or this binding's error)
+    lmdbError(rc) { throw rc instanceof Error ? rc : lmdbErr(rc | 0); },
     enableDirectV8() {},
     createBufferForAddress(address, length) { const { ab, off } = st.at(address); return Buffer.from(ab, off, length); },
-    getAddress(view) { return st.address(view); },
+    // (2.8 and 3.x: an ArrayBuffer's, getBufferAddress a view's)
+    getAddress(x) { return ArrayBuffer.isView(x) ? st.address(x) : st.base(x); },
     detachBuffer() {},
     getEnvFlags(address) { return st.get(address).flags; },
     setJSFlags(address, flags) { st.get(address).jsFlags = flags; },
@@ -914,7 +993,7 @@ export function lmdbBinding(ctx, version) {
       const env = st.get(envAddress);
       if (!env.store) throw new Error("The environment is already closed.");
       if (!instructionAddress) { env.writer?.resume(); return 0; }
-      if (!env.writeTxn) throw new Error("lmdb (host mode): a synchronous write outside a transaction");
+      if (!env.$txn) throw new Error("lmdb (host mode): a synchronous write outside a transaction");
       const rc = doWrites(env, instructionAddress, null);
       if (rc && rc !== MDB_KEYEXIST && rc !== MDB_NOTFOUND) throw lmdbErr(rc);
       return 0;
@@ -959,11 +1038,18 @@ export function lmdbBinding(ctx, version) {
         } else found = start !== null ? c.move(flags & C_EXACT ? "getBoth" : "getBothRange", key, start) : c.move("setKey", key);
         if (!found) return 0;
         if (flags & C_ONLY_COUNT && (!endKeyAddress || flags & C_EXACT)) return c.count(c.current());
-      } else if (reverse) {
-        found = c.move("setRange", key);
-        if (!found) found = c.move("last");
-        else if (db.cmp(key, c.keyVal()[0]) !== 0) found = c.move("prev");
-      } else found = c.move(flags & C_EXACT ? "setKey" : "setRange", key);
+        // (2.8, 3.x: exclusiveStart, past the start's value)
+        if (flags & C_EXCLUSIVE_START) while (found && start !== null) { const v = c.keyVal()[1]; if (db.dcmp(start, typeof v === "string" ? v : str(v)) !== 0) break; found = c.move(c.op); }
+      } else {
+        if (reverse) {
+          found = c.move("setRange", key);
+          if (!found) found = c.move("last");
+          else if (db.cmp(key, c.keyVal()[0]) !== 0) found = c.move("prev");
+          // (2.8, 3.x: the key's last value)
+          else if (v28 && db.dup) found = c.move("lastDup");
+        } else found = c.move(flags & C_EXACT ? "setKey" : "setRange", key);
+        if (flags & C_EXCLUSIVE_START) while (found && db.cmp(key, c.keyVal()[0]) === 0) found = c.move(c.op);
+      }
       while (offset-- > 0 && found) found = c.move(c.op);
       if (flags & C_ONLY_COUNT) {
         let count = 0, op = c.op, perKey = false;
@@ -972,7 +1058,7 @@ export function lmdbBinding(ctx, version) {
           if (c.endKey !== null) {
             const [s, v] = c.keyVal();
             const cmp = flags & C_VALUES_FOR_KEY ? db.dcmp(c.endKey, typeof v === "string" ? v : str(v)) : db.cmp(c.endKey, s);
-            if (reverse ? cmp >= 0 : cmp <= 0) return count;
+            if ((reverse ? cmp >= 0 : cmp <= 0) && !(flags & C_INCLUSIVE_END && cmp === 0)) return count;
           }
           count += perKey ? c.count(c.current()) : 1;
           found = c.move(op);
@@ -991,5 +1077,57 @@ export function lmdbBinding(ctx, version) {
     renew(address) { st.get(address).dbi.env.read(); },
   };
   for (const name of ["getByBinaryPtr", "iteratePtr", "positionPtr", "resetTxnPtr", "writePtr"]) exports[name] = 0;
+  if (v28) {
+    // The buffer gets copy values to until the JS gives another (setGlobalBuffer).
+    exports.globalBuffer = st.target = Buffer.alloc(0x10000);
+    exports.getBufferAddress = (view) => st.address(view);
+    exports.enableThreadSafeCalls = () => {};
+    exports.startRead = startRead;
+    exports.setReadCallback = (f) => { readCallback = f; };
+    exports.getSharedBuffer = (id) => resultBuffers.get(id);
+  }
+  if (v3) {
+    // A value's bytes from offset on replaced (in the write transaction open, else in one of its own).
+    exports.directWrite = (address, keySize, offset, size) => {
+      const dbi = st.get(address), env = dbi.env, kb = env.keyBuffer, key = kb.slice(0, keySize);
+      const bytes = kb.slice(((keySize >> 3) + 1) << 3, (((keySize >> 3) + 1) << 3) + size);
+      const own = !env.$txn;
+      // (another copy of lmdb's has a write transaction open on the store in this thread: MDB_BAD_TXN)
+      if (own) { if (env.store.txn) return -30782; env.store.begin(); }
+      let rc = 0;
+      try {
+        const db = dbi.db, e = db?.map.get(str(key));
+        if (!e) rc = MDB_NOTFOUND;
+        else {
+          const v = (db.dup ? bytesOf(e.vals[0]) : env.store.value(e)).slice(), at = offset + (dbi.hasVersions ? 8 : 0);
+          if (at + size > v.length) rc = -22;
+          else { v.set(bytes, at); rc = env.store.put(db, key, v, 0); }
+        }
+      } catch (e) { if (own) { env.store.abort(); } throw e; }
+      if (own) { if (rc) env.store.abort(); else { env.store.commit(); env.renewed = false; } }
+      return rc;
+    };
+    exports.getUserSharedBuffer = (envAddress, keySize, defaultBuffer, callback) => {
+      const env = st.get(envAddress), key = userKey(env, keySize), u = userOf(env).buffers;
+      if (!(defaultBuffer instanceof ArrayBuffer)) throw new Error("The default buffer must be an ArrayBuffer");
+      let b = u.get(key);
+      if (!b) u.set(key, (b = { ab: defaultBuffer.slice(0), callbacks: [] }));
+      if (callback) b.callbacks.push(callback);
+      return b.ab;
+    };
+    exports.notifyUserCallbacks = (envAddress, keySize) => { const env = st.get(envAddress); return userNotify(env, userKey(env, keySize)); };
+    exports.attemptLock = (envAddress, keySize, callback) => {
+      const env = st.get(envAddress), key = userKey(env, keySize), locks = userOf(env).locks;
+      if (!locks.has(key)) { locks.set(key, []); return true; }
+      if (callback) locks.get(key).push(callback);
+      return false;
+    };
+    exports.unlock = (envAddress, keySize, onlyCheck) => {
+      const env = st.get(envAddress), key = userKey(env, keySize), locks = userOf(env).locks, waiting = locks.get(key);
+      if (!waiting) return false;
+      if (!onlyCheck) { locks.delete(key); for (const f of waiting) later(() => f()); }
+      return true;
+    };
+  }
   return exports;
 }

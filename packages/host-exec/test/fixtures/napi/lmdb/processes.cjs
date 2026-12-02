@@ -1,5 +1,6 @@
 // Two processes on one environment, taking turns and racing (transactions, async writes): node processes.cjs <dir>.
-const { open } = require("lmdb");
+// LMDB: the package (lmdb28, lmdb3: package.json's aliases of 2.8.5 and 3.5.9), lmdb (2.5.3) without it.
+const { open } = require(process.env.LMDB || "lmdb");
 const { fork } = require("child_process");
 const fs = require("fs");
 const [dir, role = "parent"] = process.argv.slice(2);
