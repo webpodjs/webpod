@@ -64,7 +64,7 @@ Object.assign(impls, {
     const self = host.thread ?? null;
     ctx.internalBinding("messaging");
     class Worker {
-      #tid; #env; #envPort; #refd = true; #running = false; #done = false; #name; #execArgv;
+      #tid; #env; #envPort; #refd = true; #running = false; #done = false; #name; #execArgv; #nodeOptions;
       constructor(url, env, execArgv, limits, trackFds, isInternal, name) {
         // (url: a URL, a script's; null for eval)
         const href = url == null || isInternal ? "" : String(url.href ?? url);
@@ -84,6 +84,9 @@ Object.assign(impls, {
         for (const k of added) this.#env[k] = more[k];
         if (added.length) this.#env.WEBPOD_THREAD_ENV = added.join(",");
         this.#execArgv = Array.isArray(execArgv) ? execArgv.map(String) : [...(host.execArgv ?? [])];
+        // NODE_OPTIONS as node's Worker takes them: from the env it was given; else, with execArgv, from this process's
+        // env now; else this thread's own (as they were when it started).
+        this.#nodeOptions = env != null ? env.NODE_OPTIONS : Array.isArray(execArgv) ? ctx.process.env.NODE_OPTIONS : host.nodeOptions;
         const { local, remote } = ctx.newRemoteChannel({ hold: true, far: this.#tid });
         this.messagePort = local;
         this.#envPort = remote;
@@ -101,7 +104,7 @@ Object.assign(impls, {
         const e = this.#envPort;
         // node's LOAD_SCRIPT (and what else was sent so far) goes with the start.
         const initial = ctx.takeHeld(this.messagePort);
-        host.startThread({ tid: this.#tid, name: this.#name, env: this.#env, shareEnv: this.#env === null, execArgv: this.#execArgv, envPort: e.port, envBoxes: { id: e.id, inbox: e.inbox, outbox: e.outbox }, initial, port: ctl.port2 });
+        host.startThread({ tid: this.#tid, name: this.#name, env: this.#env, shareEnv: this.#env === null, execArgv: this.#execArgv, nodeOptions: this.#nodeOptions, envPort: e.port, envBoxes: { id: e.id, inbox: e.inbox, outbox: e.outbox }, initial, port: ctl.port2 });
       }
       stopThread() {
         if (!this.#running || this.#done) return;

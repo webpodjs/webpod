@@ -71,7 +71,10 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
   // node's SelectLoadMode: --help runs internal/main/print_help, -e/-p internal/main/eval_string, else the main module.
   const start = () => {
     const info = ctx.internalBinding("options").getCLIOptionsInfo();
-    const env = thread ? { options: {} } : parseNodeOptions(ctx.host.env.NODE_OPTIONS, info);
+    // NODE_OPTIONS as the process started; a thread's are those its Worker took (impl-worker.js: as node's, from the
+    // Worker's env, else its process's, else its parent thread's own), in worker.js host.thread.nodeOptions.
+    ctx.host.nodeOptions = thread ? ctx.host.thread?.nodeOptions : ctx.host.env.NODE_OPTIONS;
+    const env = parseNodeOptions(ctx.host.nodeOptions, info);
     const cli = parseNodeArgv(ctx.host.argv, info);
     // A package's own adjustments (compat.js): not for -e / -p, nor a worker thread.
     if (!cli.main && !thread) cli.argv = packageCompat(cli.argv, { cwd: ctx.host.cwd, env: ctx.host.env, vfs: ctx.host.vfs, builtin: (id) => ctx.requireBuiltin(id), warn: (m) => ctx.host.write(2, m + "\n") });
