@@ -1260,7 +1260,8 @@ export class HostExecController implements HostExecSide {
     if (m.runner === "guest") {
       if (m.input) ch.port1.postMessage({ type: "stdin", data: m.input });
       ch.port1.postMessage({ type: "stdin-end" });
-    } else if (!stdin) {
+    } else if (!stdin && m.stdio[0] !== "ignore" && m.stdio[0] !== "inherit") {
+      // No stdin for "ignore", nor for an inherited none: /dev/null's to a WASI program.
       stdin = createPipe(pow2(Math.max(1 << 16, (m.input?.length ?? 0) + 1)));
       const w = new PipeWriter(stdin);
       void (m.input ? w.write(m.input) : Promise.resolve()).then(

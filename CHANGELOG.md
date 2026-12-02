@@ -8,6 +8,11 @@ every commit.
 
 ### Added
 
+- **Host processes: `/dev` and the root's listing**: `/dev/null`, `zero`, `random`,
+  `urandom` and `tty` (the process's terminal, else ENXIO) for node's fs and WASI programs (the read-only tree had
+  no `/dev`), and `fs.readdirSync('/')` lists the mounts (`workspace`, `root`, `tmp`, `dev`) besides `usr`:
+  php-wasm walks the root and found none of them.
+
 - **A pod goes on after its guest agent restarts**: when the agent in the guest is
   killed or runs out of memory (pod-init starts it again a second later), or its stream breaks, the
   pod connects to its new session: the commands that were running end with `AGENT_RESTARTED`, as
@@ -287,6 +292,16 @@ every commit.
   recently written one, another release's on the same workspace, and removes the rest.
 
 ### Fixed
+
+- **Host processes: a WASI program's stdin**: `node:wasi`'s stdin was always at its end:
+  `echo '{"a":1}' | jq.a` printed nothing, sqlite3's shell and CPython's `input()` read nothing. It is the
+  process's now, a read waiting for data or the end as a pipe's, and `poll_oneoff` waiting for it. Its fds 0 to 2
+  were character devices that seek, a terminal too (wasi-libc's `isatty` was false: no colors, no prompts) and a pipe
+  too (rg, Go's `ModeCharDevice` took it for one); they are what uvwasi makes of them now, a terminal a character
+  device that does not seek and a pipe a socket. A file given as its stdin, stdout or stderr
+  (`new WASI({ stdout: fs.openSync('out.txt', 'w') })`) read as empty, and what was written to it was lost; it is
+  that file now, its size too (`git hash-object --stdin` hashed an empty blob). No stdin (spawn's `'ignore'`) is
+  `/dev/null`'s, a character device, as in node: ripgrep searched an empty stdin instead of the cwd.
 
 - **Host processes: a pipe's last bytes before its end are no longer lost**: a host process
   reading its stdin, or a pipe at fd 3 and up from its parent, could get EOF with the writer's last bytes

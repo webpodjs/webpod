@@ -5,14 +5,16 @@
 
 const E = { SUCCESS: 0, ACCES: 2, AGAIN: 6, BADF: 8, BUSY: 10, EXIST: 20, FBIG: 22, INVAL: 28, IO: 29,
   ISDIR: 31, LOOP: 32, MFILE: 33, MLINK: 34, NAMETOOLONG: 37, NOENT: 44, NOMEM: 48, NOSPC: 51, NOSYS: 52,
-  NOTDIR: 54, NOTEMPTY: 55, NOTSUP: 58, NOTTY: 59, PERM: 63, PIPE: 64, RANGE: 68, ROFS: 69, SPIPE: 70, XDEV: 75 };
+  NOTDIR: 54, NOTEMPTY: 55, NOTSUP: 58, NOTTY: 59, NXIO: 60, PERM: 63, PIPE: 64, RANGE: 68, ROFS: 69, SPIPE: 70, XDEV: 75 };
 const CODES = { EACCES: E.ACCES, EAGAIN: E.AGAIN, EBADF: E.BADF, EBUSY: E.BUSY, EEXIST: E.EXIST, EFBIG: E.FBIG,
   EINVAL: E.INVAL, EIO: E.IO, EISDIR: E.ISDIR, ELOOP: E.LOOP, EMFILE: E.MFILE, EMLINK: E.MLINK,
   ENAMETOOLONG: E.NAMETOOLONG, ENOENT: E.NOENT, ENOMEM: E.NOMEM, ENOSPC: E.NOSPC, ENOSYS: E.NOSYS,
-  ENOTDIR: E.NOTDIR, ENOTEMPTY: E.NOTEMPTY, ENOTSUP: E.NOTSUP, EOPNOTSUPP: E.NOTSUP, ENOTTY: E.NOTTY,
+  ENOTDIR: E.NOTDIR, ENOTEMPTY: E.NOTEMPTY, ENOTSUP: E.NOTSUP, EOPNOTSUPP: E.NOTSUP, ENOTTY: E.NOTTY, ENXIO: E.NXIO,
   EPERM: E.PERM, EPIPE: E.PIPE, ERANGE: E.RANGE, EROFS: E.ROFS, ESPIPE: E.SPIPE, EXDEV: E.XDEV };
 const FT = { unknown: 0, block: 1, char: 2, dir: 3, file: 4, socket: 6, symlink: 7, fifo: 0 };
 const ALL_RIGHTS = 0x1fffffffn;
+// A terminal's or a pipe's: without FD_SEEK and FD_TELL (wasi-libc's isatty: a character device that does not seek).
+const STREAM_RIGHTS = ALL_RIGHTS & ~0x24n;
 
 export class WasiExit extends Error {
   constructor(code) { super("exit " + code); this.code = code; }
@@ -45,9 +47,13 @@ function join(dir, p) {
  * @param {object} o.fs sync backend: stat, open, fstat, read, write, ftruncate, fsync, close, readdir,
  *   mkdir, rmdir, unlink, rename, symlink, readlink, link, utimes, futimes. Errors carry .code (ENOENT ...).
  * @param {object} o.stdio { read(u8, nonblock) -> n (0 at EOF, -1 would block), wait(ms) -> stdin readable,
- *   write(fd, u8) }. wait is optional (stdin then always counts as readable).
+ *   write(fd, u8), tty: [fds 0-2 are terminals], pipe: the file type of the others, or one for each, fstat(fd): the stat
+ *   of one that is a file (as o.fs.fstat's; null: none) }. wait is optional (stdin then always counts as readable); pipe
+ * is "unknown" by default (wasmtime's: p1 has no FIFO; node's uvwasi says "socket").
  * @param {(ns: bigint) => void} [o.sleep] blocks the thread (Atomics.wait in a Worker)
- * @param {[string, string][]} [o.preopens] the preopened directories, [guest name, absolute path] (default "/" and ".")
+ * @param {[string, string][]} [o.preopens] the preopened directories, [guest name, absolute path] (default "/" alone, and
+ * o.cwd as $PWD: p1 has no current directory, wasi-libc starts at "/"; with "." preopened too it takes an absolute path
+ * for one below "." (both are "" to it))
  */
 export function createWasi(o) {
   let mem;
@@ -59,10 +65,15 @@ export function createWasi(o) {
   fds.set(0, { kind: "stdio", n: 0 });
   fds.set(1, { kind: "stdio", n: 1 });
   fds.set(2, { kind: "stdio", n: 2 });
-  // fd 3 = "/", fd 4 = "." (the cwd), so both Go (absolute paths) and wasi-libc (relative paths
-  // against a "." preopen) resolve the way a Linux process would. o.preopens instead: node:wasi's, [name, dir] pairs.
+  // fd 3 = "/", and the cwd as $PWD (a program linked with webpod's crt-cwd.o, or Go's runtime, starts there). o.preopens
+  // instead: node:wasi's, [name, dir] pairs, and its environment as given.
   let nextFd = 3;
-  for (const [pre, path] of o.preopens ?? [["/", "/"], [".", o.cwd]]) fds.set(nextFd++, { kind: "dir", path, pre });
+  for (const [pre, path] of o.preopens ?? [["/", "/"]]) fds.set(nextFd++, { kind: "dir", path, pre });
+  if (!o.preopens && o.cwd && o.env.PWD === undefined) o.env = { ...o.env, PWD: o.cwd };
+  // fds 0-2 as a program tells them apart: a terminal is a character device that does not seek, anything else is
+  // o.stdio.pipe's, which seeks if a file or a device (/dev/null); so is a file opened at /dev/tty a terminal.
+  const stdioType = (n) => (o.stdio.tty?.[n] ? "char" : (Array.isArray(o.stdio.pipe) ? o.stdio.pipe[n] : o.stdio.pipe) ?? "unknown");
+  const streams = (f) => (f.kind === "stdio" ? !!o.stdio.tty?.[f.n] || !["file", "char"].includes(stdioType(f.n)) : !!f.tty);
   const sleep = o.sleep ?? ((ns) => { const end = performance.now() + Number(ns) / 1e6; while (performance.now() < end); });
 
   const get = (fd) => fds.get(fd);
@@ -127,15 +138,16 @@ export function createWasi(o) {
       dv().setBigUint64(p, ns, true);
     },
     fd_advise: () => {}, fd_allocate: () => E.NOTSUP,
-    fd_close: wrap((fd) => { const f = get(fd); if (!f) return E.BADF; if (f.kind === "file") o.fs.close(f.h); if (fd > 4) fds.delete(fd); }),
+    fd_close: wrap((fd) => { const f = get(fd); if (!f) return E.BADF; if (f.kind === "file") o.fs.close(f.h); if (fd > 2 && !f.pre) fds.delete(fd); }),
     fd_datasync: wrap((fd) => { const f = get(fd); if (f?.kind === "file") o.fs.fsync(f.h); }),
     fd_sync: wrap((fd) => { const f = get(fd); if (f?.kind === "file") o.fs.fsync(f.h); }),
     fd_fdstat_get: wrap((fd, p) => {
       const f = get(fd); if (!f) return E.BADF;
       const d = dv();
-      d.setUint8(p, f.kind === "dir" ? FT.dir : f.kind === "file" ? FT.file : FT.char);
+      d.setUint8(p, FT[f.kind === "dir" ? "dir" : f.kind === "stdio" ? stdioType(f.n) : f.char ? "char" : "file"]);
       d.setUint16(p + 2, (f.append ? 1 : 0) | (f.nonblock ? 4 : 0), true);
-      d.setBigUint64(p + 8, ALL_RIGHTS, true); d.setBigUint64(p + 16, ALL_RIGHTS, true);
+      const rights = streams(f) ? STREAM_RIGHTS : ALL_RIGHTS;
+      d.setBigUint64(p + 8, rights, true); d.setBigUint64(p + 16, rights, true);
     }),
     fd_fdstat_set_flags: wrap((fd, fl) => { const f = get(fd); if (!f) return E.BADF; f.append = !!(fl & 1); f.nonblock = !!(fl & 4); }),
     fd_fdstat_set_rights: () => {},
@@ -143,7 +155,7 @@ export function createWasi(o) {
       const f = get(fd); if (!f) return E.BADF;
       if (f.kind === "file") putStat(p, o.fs.fstat(f.h));
       else if (f.kind === "dir") putStat(p, o.fs.stat(f.path, true));
-      else putStat(p, { type: "char" });
+      else putStat(p, o.stdio.fstat?.(f.n) ?? { type: stdioType(f.n) });
     }),
     fd_filestat_set_size: wrap((fd, size) => { const f = get(fd); if (f?.kind !== "file") return E.BADF; o.fs.ftruncate(f.h, Number(size)); }),
     fd_filestat_set_times: wrap((fd, a, m, fst) => { const f = get(fd); if (!f) return E.BADF; const [at, mt] = times(fst, a, m); f.kind === "file" ? o.fs.futimes(f.h, at, mt) : o.fs.utimes(f.path, true, at, mt); }),
@@ -194,7 +206,7 @@ export function createWasi(o) {
       const write = (rights & 0x40n) !== 0n || (oflags & 9) !== 0; // fd_write right, creat/trunc
       const h = o.fs.open(path, { read: true, write, create: !!(oflags & 1), excl: !!(oflags & 4), trunc: !!(oflags & 8), follow });
       const nfd = nextFd++;
-      fds.set(nfd, { kind: "file", h, pos: 0, append: !!(fdflags & 1), path });
+      fds.set(nfd, { kind: "file", h, pos: 0, append: !!(fdflags & 1), path, char: st?.type === "char", tty: st?.type === "char" && path === "/dev/tty" });
       dv().setUint32(out, nfd, true);
     }),
     path_readlink: wrap((fd, p, n, buf, len, usedPtr) => { const t = enc.encode(o.fs.readlink(join(dirPath(fd), str(p, n)))); const k = Math.min(t.length, len); u8().set(t.subarray(0, k), buf); dv().setUint32(usedPtr, k, true); }),

@@ -299,7 +299,7 @@ let chain = Promise.resolve(), nextClient = 0;
     let ch = new MessageChannel();
     const segs = [], chunks = [];
     let stdin = m.stdin;
-    if (m.runner === "node" && !stdin) {
+    if (m.runner === "node" && !stdin && m.stdio[0] !== "ignore" && m.stdio[0] !== "inherit") {
       stdin = PipeWriter.create(Math.max(16, m.input?.length ?? 0));
       const pw = new PipeWriter(stdin);
       (m.input ? pw.write(m.input) : Promise.resolve()).then(() => pw.close());
