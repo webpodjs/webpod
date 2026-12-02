@@ -56,11 +56,20 @@ impls.process_methods = (ctx, b, ref) => {
     if (!pkg) return { reason: "no wasm substitute" };
     return { pkg, version: owner.pj.version, loader: "napi-rs", from: owner.dir };
   };
+  // An addon with no substitute, in a package's install script (npm_lifecycle_event): the script to the guest now,
+  // before it did anything visible (forceFallback), not as an error its loader would catch and turn into its own
+  // (electron's postinstall loads @electron-internal/extract-zip, a napi-rs binding with no wasm build: "Cannot find
+  // native binding", npm install exit 1). A program's own require of such an addon keeps the error (ws, piscina and
+  // others load optional addons that way and carry on without them).
+  const unavailable = (filename, why) => {
+    if (/^(?:pre|post)?install$/.test(ctx.host.env?.npm_lifecycle_event ?? "")) ctx.host.forceFallback?.("native addon " + filename + " (" + why + ") in an install script");
+    return fail(filename, why);
+  };
   // How a napi-rs substitute runs its wasm threads (NAPI_THREADS): WEBPOD_NAPI_THREADS=web|node for all of them.
   const threadsOf = (pkg) => ctx.host.env.WEBPOD_NAPI_THREADS || (NAPI_THREADS_NODE.includes(pkg) ? "node" : "web");
   out.dlopen = (module, filename) => {
     const sub = substituteOf(filename);
-    if (sub.reason) throw fail(filename, sub.reason);
+    if (sub.reason) throw unavailable(filename, sub.reason);
     // A binding written here, on host mode's own APIs (no package to fetch).
     if (sub.loader === "parcel-watcher") { module.exports = parcelWatcherBinding(ctx); return; }
     if (sub.loader === "better-sqlite3") { module.exports = betterSqlite3Binding(ctx, sub.version); return; }
@@ -76,7 +85,7 @@ impls.process_methods = (ctx, b, ref) => {
     let dir = installed(sub.from, sub.pkg, sub.version);
     if (!dir) {
       const got = ctx.host.wasmPackage(sub.pkg, sub.version);
-      if (!got.dir) throw fail(filename, got.reason);
+      if (!got.dir) throw unavailable(filename, got.reason);
       dir = got.dir;
     }
     const entry = sub.entry ?? readJson(dir + "/package.json")?.main;
