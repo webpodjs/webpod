@@ -296,6 +296,17 @@ Worker <-> controller (unix sockets between the pod's host processes, `src/unix-
   closes its socket: ECONNRESET when it had not taken what was sent to it or had bytes waiting to send, else EOF after
   what it sent.
 
+Worker <-> controller (UDP between the pod's host processes, `src/udp-socket.js` and `src/impl-udp.js`):
+
+- `{ type: "udp-bind", family, address, port, reuse, v6only }`: a socket bound, blocking on `ctl` for `{ sid, port }`
+  (port 0: the controller's pick, 32768 to 60999) or `{ error }` (EADDRINUSE: the port is another socket's on an
+  overlapping address and not both `reuse`; EADDRNOTAVAIL: an address other than the wildcard or the loopback).
+  `{ type: "udp-close", sid }`: closed (a process closes its sockets as it exits; a retired Worker's go with it).
+- `{ type: "udp-send", sid, family, address, port, data }` (`data` transferred; the pod's loopback only, the Worker
+  fails others itself): the controller hands it to the socket bound there, `{ type: "udp-message", sid, data, from:
+  { address, family, port } }` (one bound to the address before one bound to the wildcard; the last bound of several;
+  a dual-stack socket's IPv4 senders as `::ffff:` addresses), or drops it when there is none, as UDP does.
+
 A process blocked in a synchronous call (execSync, spawnSync) takes no connection meanwhile: a child that connects to
 its parent's socket waits for the parent, as with node.
 

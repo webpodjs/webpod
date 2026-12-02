@@ -60,6 +60,8 @@ self.addEventListener("message", ({ data: m }) => {
     booting?.then(() => control?.(m), () => {});
   } else if (typeof m?.type === "string" && m.type.startsWith("unix-")) {
     booting?.then(() => unixMessage?.(m), () => {});
+  } else if (m?.type === "udp-message") {
+    booting?.then(() => udpMessage?.(m), () => {});
   }
 });
 // Node's globals are this Worker's: a program's globalThis.onmessage (an emscripten or napi-rs thread script run on
@@ -67,20 +69,26 @@ self.addEventListener("message", ({ data: m }) => {
 // there is no global postMessage, as in node (emscripten's pthreads on worker_threads hook parentPort only without
 // one: @img/sharp-wasm32), nor importScripts (@tybys/wasm-util takes a realm with it and no require for a worker
 // thread, whose postMessage it then calls: @pnpm/wasm's file system), nor XMLHttpRequest (axios takes its xhr adapter
-// when there is one, whose requests keep no process alive: gatsby build's adapters request ended it, exit 0). (The
-// getter-only globals, self among them, become ordinary ones at start.)
+// when there is one, whose requests keep no process alive: gatsby build's adapters request ended it, exit 0), nor what
+// would end or stop this Worker where node has nothing: close() (a sloppy function's this.close() closed it,
+// the process gone without an exit), reportError() (an error event of the Worker: the owner took the process for
+// failed), and the error and rejection event handlers onerror, onunhandledrejection, onrejectionhandled and
+// onmessageerror (one returning true kept an error from the owner): there they are ordinary globals a program may
+// set. (The getter-only globals, self among them, become ordinary ones at start.)
 {
   let onmessage = null;
   Object.defineProperty(self, "onmessage", { get: () => onmessage, set: (f) => { onmessage = f; }, configurable: true, enumerable: true });
   // (A [Global] interface's operations are the global object's own properties, as well as on its prototypes.)
   for (let p = self; p && p !== Object.prototype; p = Object.getPrototypeOf(p)) {
-    for (const k of ["postMessage", "importScripts", "XMLHttpRequest", "XMLHttpRequestEventTarget", "XMLHttpRequestUpload"]) if (Object.prototype.hasOwnProperty.call(p, k)) delete p[k];
+    for (const k of ["postMessage", "importScripts", "XMLHttpRequest", "XMLHttpRequestEventTarget", "XMLHttpRequestUpload", "close", "reportError", "onerror", "onunhandledrejection", "onrejectionhandled", "onmessageerror"]) if (Object.prototype.hasOwnProperty.call(p, k)) delete p[k];
   }
 }
 // The started process's handler of the controller's signal / resize / out-closed.
 let control = null;
 // Its unix sockets' messages from the controller (unix-accept, unix-connected, unix-gone).
 let unixMessage = null;
+// Its UDP sockets' datagrams from the controller (udp-message).
+let udpMessage = null;
 
 /** SHARE_ENV's store: [i32 lock][i32 version][u32 length][the environment as JSON]. */
 const ENV_BYTES = 1 << 20;
@@ -136,8 +144,8 @@ async function boot(m) {
       if (!r.ok) throw new Error("node-lib.json: HTTP " + r.status);
       return r.json();
     })).then((x) => (mark("lib"), x));
-  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute }, { unixClient }, { gcWaits, patchWasmYield }, { devVfs }] = await Promise.all(
-    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js", "./wasm-gc.js", "./dev-vfs.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
+  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute }, { unixClient }, { gcWaits, patchWasmYield }, { devVfs }, { udpClient }] = await Promise.all(
+    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js", "./wasm-gc.js", "./dev-vfs.js", "./udp-socket.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
   mark("modules");
   // On WebKit the waits of a napi-rs substitute's wasm go in slices, and its sched_yield between them lets a garbage
@@ -568,6 +576,10 @@ async function boot(m) {
   // Unix sockets with the pod's other host processes (src/unix-socket.js), registered with the controller.
   host.unix = unixClient({ post: hostPost, call: ctlCall, vfs: host.vfs, abs: absDir, setTimeout: hostSetTimeout });
   unixMessage = (msg) => host.unix.onMessage(msg);
+  // UDP with the pod's other host processes (src/udp-socket.js): a bound socket is a side effect (others reach it).
+  host.udp = udpClient({ post: hostPost, call: ctlCall, warn: (why) => host.write(2, "webpod: " + why + "\n") });
+  for (const k of ["bind", "send"]) { const f = host.udp[k]; host.udp[k] = (...a) => { host.effects = true; return f(...a); }; }
+  udpMessage = (msg) => host.udp.onMessage(msg);
   const noWasm = { has: () => false };
   const substitute = ({ pkg, version }) => host.wasmPackage(pkg, version);
   // The fallback tables for this process's node children: the image's and the learned one (start's guest, from the
@@ -856,6 +868,7 @@ async function boot(m) {
     reportStats(code);
     host.net?.bye(); // its sockets' last data reaches the net Worker before it closes them
     host.unix.bye();
+    host.udp.bye();
     // A thread's realm messages on its ports, which its parent waits for (impl-messaging.js).
     const fences = host.thread ? host.fences?.() : undefined;
     const held = host.thread ? host.heldPorts?.() : undefined;
@@ -903,6 +916,7 @@ async function boot(m) {
     drainAll();
     host.net?.bye?.();
     host.unix.bye();
+    host.udp.bye();
     sink({ type: "exit", code: null, signal: sigName(signum) });
     for (const stop = new Int32Array(new SharedArrayBuffer(4)); ; ) waitGC(stop, 0, 0);
   };

@@ -213,6 +213,23 @@ Object.assign(impls, {
       }
       return s;
     };
+    // A builtin's (node's BuiltinModule.getESMFacade): its named exports are the exports object's own values when it is
+    // first imported, and again at each module.syncBuiltinESMExports() (node's syncExports; a name it had not got
+    // then stays out, one it lost is the exports object itself, as getOwn has it).
+    const builtinSyncs = [];
+    globalThis[Symbol.for("webpod.esm.syncBuiltins")] = () => { for (const f of builtinSyncs) f(); };
+    const ownValue = (m, n) => (Object.hasOwn(m, n) ? m[n] : m);
+    const builtinFacade = (id, names) => {
+      const list = [...new Set(names)].filter((n) => n !== "default");
+      let s = "const __m = __wp_builtin(" + JSON.stringify(id) + "), __own = __wp_builtin_own;\nexport default __m;\n";
+      if (list.length) {
+        const set = list.map((n, i) => "__e" + i + " = __own(__m, " + JSON.stringify(n) + ")").join(", ");
+        s += "let " + set + ";\n";
+        s += "export { " + list.map((n, i) => "__e" + i + " as " + JSON.stringify(n)).join(", ") + " };\n";
+        s += "__wp_builtin_synced(() => { " + set + "; });\n";
+      }
+      return s;
+    };
     // Named exports of a CommonJS module as Node finds them: cjs-module-lexer, reexports followed.
     const cjsNames = (path, seen = new Set()) => {
       if (seen.has(path)) return [];
@@ -508,8 +525,11 @@ Object.assign(impls, {
       }
       if (url.startsWith("node:")) {
         checkAttributes(url, "builtin", attributes);
-        const exports = Module()._load(url, null, false);
-        m = record(url, "builtin", { format: "builtin", status: MW().kEvaluated, names: ["default", ...Object.keys(exports)], read: (n) => (n === "default" ? () => exports : () => exports[n]) });
+        const exports = Module()._load(url, null, false), keys = Object.keys(exports), values = {};
+        const take = () => { for (const k of keys) values[k] = ownValue(exports, k); };
+        take();
+        builtinSyncs.push(take);
+        m = record(url, "builtin", { format: "builtin", status: MW().kEvaluated, names: ["default", ...keys], read: (n) => (n === "default" ? () => exports : () => values[n]) });
       } else {
         const f = given === undefined ? formatFor(url, attributes) : "module";
         checkAttributes(url, f, attributes);
@@ -954,7 +974,7 @@ Object.assign(impls, {
     const source = (url) => {
       if (url.startsWith("webpod-builtin:")) {
         const id = url.slice(15);
-        return facade("__wp_builtin(" + JSON.stringify(id) + ")", Object.keys(Module()._load("node:" + id, null, false)));
+        return builtinFacade(id, Object.keys(Module()._load("node:" + id, null, false)));
       }
       if (url.startsWith("webpod-cjs:")) {
         const path = fileURLToPath(url.slice(11));
@@ -971,6 +991,8 @@ Object.assign(impls, {
 
     const g = globalThis;
     g.__wp_builtin = (id) => Module()._load("node:" + id, null, false);
+    g.__wp_builtin_own = ownValue;
+    g.__wp_builtin_synced = (f) => { builtinSyncs.push(f); };
     g.__wp_require = (path) => Module()._load(path, null, false);
     g.__wp_resolve = (specifier, parentURL, base) => metaResolve(specifier, parentURL, base);
     g.__wp_required = (url) => { const m = sync.get(url); evaluate(m); return namespaceOf(m); };

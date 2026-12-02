@@ -13,6 +13,12 @@ every commit.
   no `/dev`), and `fs.readdirSync('/')` lists the mounts (`workspace`, `root`, `tmp`, `dev`) besides `usr`:
   php-wasm walks the root and found none of them.
 
+- **Host processes: `dgram` and `module.syncBuiltinESMExports()`**: UDP sockets between host processes
+  on the pod's loopback (bind, ephemeral ports, `EADDRINUSE`, `reuseAddr`, send, connect, IPv6 and dual-stack), where
+  `dgram.createSocket` sent the process to the guest; a datagram elsewhere fails with `ENETUNREACH` and says why
+  (a browser has no UDP). `syncBuiltinESMExports()` reaches `import { readFileSync } from 'fs'` after a patch of
+  `require('fs')` (mocks), as node's.
+
 - **A pod goes on after its guest agent restarts**: when the agent in the guest is
   killed or runs out of memory (pod-init starts it again a second later), or its stream breaks, the
   pod connects to its new session: the commands that were running end with `AGENT_RESTARTED`, as
@@ -315,6 +321,10 @@ every commit.
   Worker refused, then ran in the guest (exit 127 with "webpod: ENOENT" where the guest has no node).
   There it is now "unavailable" with the reason, node runs in the guest at once, and once that tab takes
   the workspace over (the other one closed) it turns "on" for the processes started from then on.
+
+- **Host processes: no Worker `close()` on the global**: a sloppy function's `this.close()` closed the
+  process's Worker (gone, no exit) where node throws a TypeError; `reportError()` failed the process, `onerror` and the
+  rejection handlers were the Worker's. They are not globals now, as in node.
 
 - **Host processes: a pipe's last bytes before its end are no longer lost**: a host process
   reading its stdin, or a pipe at fd 3 and up from its parent, could get EOF with the writer's last bytes

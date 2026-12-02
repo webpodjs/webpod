@@ -87,6 +87,13 @@ for (const d of ["acorn/acorn/dist/acorn.js", "acorn/acorn-walk/dist/walk.js", "
     lib[id] = lib[id].replace(from, to);
   }
 }
+// module.syncBuiltinESMExports(): a builtin's ES module is src/impl-esm.js's facade, not the ModuleWrap node's
+// syncExports updates; the facades take the exports objects' values again too.
+{
+  const id = "internal/modules/cjs/loader", from = "      mod.syncExports();\n    }\n  }\n};";
+  if (!lib[id].includes(from)) throw new Error(id + ": syncBuiltinESMExports is not what scripts/build.mjs edits");
+  lib[id] = lib[id].replace(from, "      mod.syncExports();\n    }\n  }\n  globalThis[Symbol.for('webpod.esm.syncBuiltins')]?.();\n};");
+}
 // Node's own async functions (fs/promises, streams, undici's fetch, ...) rewritten for AsyncLocalStorage across await
 // (src/impl-acf.js), here rather than in each process.
 {
@@ -125,7 +132,7 @@ vendor += "const zlibInflateWasm = " + b64(codecs.zlib) + ";\nconst sha512Wasm =
 // 4. host-node.js: the binding sources in one classic script (their imports are the shared scope).
 const strip = (s) => s.replace(/^export /gm, "").replace(/^import .*$/gm, "");
 const part = (f, block) => (block ? "{\n" : "") + strip(readFileSync(join(here, "src", f), "utf8")) + (block ? "\n}" : "");
-const impls = ["buffer", "fs", "misc", "vm", "types", "url", "os", "esm", "encoding", "crypto", "net", "http", "zlib", "proc", "messaging", "serdes", "worker", "signal", "tty", "fsevent", "napi", "wasi", "sqlite", "inspector", "acf"];
+const impls = ["buffer", "fs", "misc", "vm", "types", "url", "os", "esm", "encoding", "crypto", "net", "http", "zlib", "proc", "messaging", "serdes", "worker", "signal", "tty", "fsevent", "napi", "wasi", "sqlite", "inspector", "acf", "udp"];
 // 's WASI preview1 runner (node:wasi, impl-wasi.js) on the process's VFS (wasi-vfs.js); the substitutes' table.
 const wasi = "const WasiPreview1 = (() => {\n" + part("wasi-preview1.js") + "\nreturn { createWasi, WasiExit };\n})();\n" + part("wasi-vfs.js") + "\n";
 // The await rewrite's scan (acf-scan.js), its state its own.
@@ -175,7 +182,7 @@ writeFileSync(join(dist, "sqlite3.wasm"), sqlite);
 // brotli and zstd (about 0.8 and 0.5 MB): files of their own too, which the controller fetches for a process when it
 // first uses one (assets).
 for (const n of ["brotli", "zstd"]) if (codecs[n]) writeFileSync(join(dist, n + ".wasm"), codecs[n]);
-for (const f of ["worker.js", "p9-vfs.js", "pipe.js", "pipe.d.ts", "spawn-route.js", "substitutes.js", "ro-tree.js", "net-client.js", "unix-socket.js", "wasm-gc.js", "dev-vfs.js"]) copyFileSync(join(here, "src", f), join(dist, f));
+for (const f of ["worker.js", "p9-vfs.js", "pipe.js", "pipe.d.ts", "spawn-route.js", "substitutes.js", "ro-tree.js", "net-client.js", "unix-socket.js", "udp-socket.js", "wasm-gc.js", "dev-vfs.js"]) copyFileSync(join(here, "src", f), join(dist, f));
 const abi = join(here, "../abi/dist");
 if (!existsSync(join(abi, "index.js"))) throw new Error("@webpodjs/abi is not built (npm run build -w @webpodjs/abi)");
 for (const f of readdirSync(abi)) if (f.endsWith(".js")) copyFileSync(join(abi, f), join(dist, "abi", f));

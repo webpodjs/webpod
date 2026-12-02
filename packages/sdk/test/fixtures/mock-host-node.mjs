@@ -23,8 +23,15 @@ const unixMessage = (match) => new Promise((resolve) => {
   if (!look()) onUnix = () => { if (look()) onUnix = null; };
 });
 
+// UDP: the datagrams the controller hands over, for run()'s udp-recv.
+const datagrams = [];
+let onDatagram = null;
+
 parentPort.on("message", (m) => {
-  if (m.type === "signal" || m.type === "resize" || m.type === "out-closed" || m.type === "child-exit") {
+  if (m.type === "udp-message") {
+    datagrams.push(m);
+    onDatagram?.();
+  } else if (m.type === "signal" || m.type === "resize" || m.type === "out-closed" || m.type === "child-exit") {
     controls.push(m);
     onControl?.();
   } else if (m.type === "unix-accept") {
@@ -143,6 +150,23 @@ async function run(m) {
       const n = new DataView(boot.ctl).getUint32(8, true);
       out(1, td.decode(new Uint8Array(boot.ctl, 12, n).slice()) + "\n");
     } else if (op === "unix-unlisten") parentPort.postMessage({ type: "unix-unlisten", req: x[0] });
+    // UDP: bind (blocks on ctl), send, and the next datagram that comes.
+    else if (op === "udp-bind") {
+      const ctl = new Int32Array(boot.ctl, 0, 2);
+      Atomics.store(ctl, 0, 0);
+      parentPort.postMessage({ type: "udp-bind", family: x[0], address: x[1], port: x[2], reuse: !!x[3], v6only: false });
+      while (Atomics.load(ctl, 0) === 0) Atomics.wait(ctl, 0, 0);
+      const n = new DataView(boot.ctl).getUint32(8, true);
+      out(1, td.decode(new Uint8Array(boot.ctl, 12, n).slice()) + "\n");
+    } else if (op === "udp-send") {
+      const data = te.encode(x[3]);
+      parentPort.postMessage({ type: "udp-send", sid: x[0], family: 4, address: x[1], port: x[2], data }, [data.buffer]);
+    } else if (op === "udp-close") parentPort.postMessage({ type: "udp-close", sid: x[0] });
+    else if (op === "udp-recv") {
+      if (!datagrams.length) await new Promise((r) => (onDatagram = () => { onDatagram = null; r(); }));
+      const d = datagrams.shift();
+      out(1, JSON.stringify({ sid: d.sid, data: td.decode(d.data), from: d.from }) + "\n");
+    }
     else if (op === "crypto") {
       // impl-crypto.js's synchronous WebCrypto calls ({ hex } is bytes): blocks on ctl for the controller's answer.
       const bytes = (a) => (Array.isArray(a) ? a.map(bytes) : a && typeof a === "object" ? (typeof a.hex === "string" ? Uint8Array.from(a.hex.match(/../g) ?? [], (h) => parseInt(h, 16)) : Object.fromEntries(Object.entries(a).map(([k, v]) => [k, bytes(v)]))) : a);
