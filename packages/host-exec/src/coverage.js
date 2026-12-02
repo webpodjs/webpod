@@ -40,6 +40,32 @@ export const coverage = (() => {
     const afterSemicolon = (end) => { const t = tokens[tokIdx(end)]; return label(t) === ";" ? t.end : end; };
 
     const noGroup = (x) => { if (x) x.$noGroup = true; };
+    // The "(" that do not group (arguments, parameters, statements' heads): V8 parses only a grouping one as a primary
+    // expression.
+    const syntaxParens = new Set();
+    {
+      const at = (pos) => { const t = findTok(pos, "("); if (t) syntaxParens.add(t.start); };
+      const walk = (n) => {
+        if (!n || typeof n !== "object") return;
+        if (Array.isArray(n)) { for (const x of n) walk(x); return; }
+        if (typeof n.type !== "string") return;
+        switch (n.type) {
+          case "CallExpression": at(n.callee.end); break;
+          case "NewExpression": { const t = tokens[tokIdx(n.callee.end)]; let i = tokIdx(n.callee.end); while (label(tokens[i]) === ")") i++; if (n.arguments.length || label(tokens[i]) === "(") syntaxParens.add(tokens[i].start); break; }
+          case "ImportExpression": at(n.start); break;
+          case "FunctionDeclaration": case "FunctionExpression": at(n.id ? n.id.end : n.start); break;
+          case "ArrowFunctionExpression": { const i = tokIdx(n.start) + (n.async ? 1 : 0); if (label(tokens[i]) === "(") syntaxParens.add(tokens[i].start); break; }
+          case "IfStatement": case "WhileStatement": case "SwitchStatement": case "WithStatement": case "ForStatement": case "ForInStatement": case "ForOfStatement": at(n.start); break;
+          case "DoWhileStatement": at(n.body.end); break;
+          case "CatchClause": if (n.param) at(n.start); break;
+        }
+        for (const k of Object.keys(n)) if (k !== "type" && k[0] !== "$" && typeof n[k] === "object") walk(n[k]);
+      };
+      walk(ast);
+    }
+    const groupParen = (t) => label(t) === "(" && !syntaxParens.has(t.start);
+    // V8's PIFE heuristic: "(function" (a grouping parenthesis) is parsed and compiled with the code around it.
+    const pife = (n) => n.type === "FunctionExpression" && groupParen(tokens[tokIdx(n.start) - 1]) && (tokens[tokIdx(n.start)].value === "function" || (n.async && tokens[tokIdx(n.start) + 1]?.value === "function"));
     const STMT = (k) => V + "[" + k + "]++;";
     const AFTER = (k) => ";++" + V + "[" + k + "];";
     const OPEN = "{/*__wpc$*/", CLOSE = "/*__wpc$*/}", ECLOSE = "/*__wpc$*/)";
@@ -229,7 +255,7 @@ export const coverage = (() => {
     const hoist = (list, f, d) => {
       for (const s of list) {
         const decl = s.type === "ExportNamedDeclaration" || s.type === "ExportDefaultDeclaration" ? s.declaration : s;
-        if (decl?.type === "FunctionDeclaration") F(decl, f, d, decl.start, decl.id?.name ?? "default");
+        if (decl?.type === "FunctionDeclaration") F(decl, f, d, decl.start);
       }
     };
     const L = (list, f, d) => {
@@ -246,7 +272,7 @@ export const coverage = (() => {
     // tail: what is counted when it completes, inside the loop (a desugared loop's continuation)
     const branch = (s, f, d, k, tail) => {
       let dead;
-      if (s.type === "FunctionDeclaration") { F(s, f, d, s.start, s.id.name); dead = false; } else dead = S(s, f, d);
+      if (s.type === "FunctionDeclaration") { F(s, f, d, s.start); dead = false; } else dead = S(s, f, d);
       const afters = s.$after;
       s.$after = null;
       if (s.type === "BlockStatement" && !afters?.length) {
@@ -296,7 +322,7 @@ export const coverage = (() => {
           let dead;
           if (/^(For|ForIn|ForOf|While|DoWhile|Switch)Statement$/.test(b.type)) { b.$labels = labels; dead = S(b, f, d + 1); }
           else if (b.type === "BlockStatement") dead = B(b, f, d + 1, labels);
-          else if (b.type === "FunctionDeclaration") { F(b, f, d + 1, b.start, b.id.name); dead = false; }
+          else if (b.type === "FunctionDeclaration") { F(b, f, d + 1, b.start); dead = false; }
           else { const t = pushT(f, labels, false, false); dead = S(b, f, d + 1); f.targets.pop(); if (t.break) dead = false; }
           if (b.$after) { after(n).push(...b.$after); b.$after = null; }
           return dead;
@@ -430,7 +456,7 @@ export const coverage = (() => {
       }
       throw new Error("coverage: statement " + n.type);
     };
-    const D = (n, f, d) => { for (const x of n.declarations) { P(x.id, f, d + 1); if (x.init) E(x.init, f, d + 1, x.id.type === "Identifier" ? x.id.name : undefined); } };
+    const D = (n, f, d) => { for (const x of n.declarations) { P(x.id, f, d + 1); if (x.init) E(x.init, f, d + 1); } };
     // binding and assignment patterns: their defaults and computed keys
     const P = (n, f, d) => {
       if (!n) return;
@@ -444,7 +470,7 @@ export const coverage = (() => {
       }
       E(n, f, d);
     };
-    const E = (n, f, d, name) => {
+    const E = (n, f, d) => {
       if (!n) return;
       switch (n.type) {
         case "Literal": case "Identifier": case "ThisExpression": case "Super": case "MetaProperty": case "PrivateIdentifier": return;
@@ -453,11 +479,11 @@ export const coverage = (() => {
           for (const p of n.properties) {
             if (p.type === "SpreadElement") { E(p.argument, f, d + 1); continue; }
             if (p.computed) E(p.key, f, d + 1);
-            if (p.method || p.kind !== "init") F(p.value, f, d + 1, p.start, propName(p));
-            else E(p.value, f, d + 1, propName(p));
+            if (p.method || p.kind !== "init") F(p.value, f, d + 1, p.start);
+            else E(p.value, f, d + 1);
           }
           return;
-        case "FunctionExpression": case "ArrowFunctionExpression": F(n, f, d, n.start, n.id?.name ?? name ?? ""); return;
+        case "FunctionExpression": case "ArrowFunctionExpression": F(n, f, d, n.start); return;
         case "ClassExpression": C(n, f, d); return;
         case "UnaryExpression": case "UpdateExpression": case "SpreadElement": E(n.argument, f, d + 1); return;
         case "BinaryExpression": E(n.left, f, d + 1); E(n.right, f, d + 1); return;
@@ -490,7 +516,7 @@ export const coverage = (() => {
           if (t !== true) { wrapExpr(n.alternate, d + 1, "(" + V + "[" + elseK + "]++,"); E(n.alternate, f, d + 2); }
           return;
         }
-        case "AssignmentExpression": P(n.left, f, d + 1); E(n.right, f, d + 1, n.left.type === "Identifier" ? n.left.name : memberName(n.left)); return;
+        case "AssignmentExpression": P(n.left, f, d + 1); E(n.right, f, d + 1); return;
         case "SequenceExpression": for (const e of n.expressions) E(e, f, d + 1); return;
         case "TemplateLiteral": for (const e of n.expressions) E(e, f, d + 1); return;
         case "TaggedTemplateExpression": E(n.tag, f, d + 1); E(n.quasi, f, d + 1); return;
@@ -529,15 +555,13 @@ export const coverage = (() => {
       }
       throw new Error("coverage: expression " + n.type);
     };
-    const keyName = (k, computed) => (computed ? "" : k.type === "Identifier" ? k.name : k.type === "PrivateIdentifier" ? "#" + k.name : String(k.value));
-    const propName = (p) => { const k = keyName(p.key, p.computed); return p.kind === "get" ? "get " + k : p.kind === "set" ? "set " + k : k; };
-    const memberName = (m) => (m.type === "MemberExpression" && !m.computed ? (m.object.type === "Identifier" ? m.object.name + "." : m.object.type === "ThisExpression" ? "" : "") + keyName(m.property, false) : "");
 
     // a function literal the code of f makes; start: its V8 start position
-    const F = (n, f, d, start, name) => {
-      const idx = newFn(start, n.end, name, f.fn);
-      // "(function": V8 compiles it with the function that makes it (the PIFE heuristic)
-      if (n.$eager || (n.type === "FunctionExpression" && !n.$noGroup && label(tokens[tokIdx(n.start) - 1]) === "(" && tokens[tokIdx(n.start)].value === "function")) fns[idx].eager = true;
+    const F = (n, f, d, start) => {
+      const idx = newFn(start, n.end, undefined, f.fn);
+      fns[idx].node = n;
+      // compiled with the function that makes it: a PIFE, a function literal called at once
+      if (n.$eager || pife(n)) fns[idx].eager = true;
       const k = fns[idx].slot;
       const fc = { fn: idx, targets: [] };
       for (const p of n.params) P(p, fc, d + 1);
@@ -580,10 +604,9 @@ export const coverage = (() => {
         if (e.computed) E(e.key, f, d + 1);
         if (e.type === "MethodDefinition") {
           const start = e.static ? tokens[tokIdx(e.start) + 1].start : e.start;
-          const kn = keyName(e.key, e.computed);
-          F(e.value, f, d + 1, start, e.kind === "constructor" ? (n.id?.name ?? "") : e.kind === "get" ? "get " + kn : e.kind === "set" ? "set " + kn : kn);
+          F(e.value, f, d + 1, start);
         } else if (e.type === "PropertyDefinition") {
-          if (e.value) E(e.value, e.static ? sc : ic, d + 1, keyName(e.key, e.computed));
+          if (e.value) E(e.value, e.static ? sc : ic, d + 1);
         } else if (e.type === "StaticBlock") {
           const dead = L(e.body, sc, d + 2);
           if (e.$c >= 0) put(e.end - 1, d + 0.5, true, AFTER(slot(sc, e.$c, -1)));
@@ -604,6 +627,261 @@ export const coverage = (() => {
       else put(body.length ? body[0].start : source.length, 0.6, true, STMT(k));
       L(body, f, 1);
     }
+
+    // --- function names, as V8 reports them (SharedFunctionInfo::DebugName): a function's own name (its id, or what
+    // SetFunctionName gives it: x = function () {}, { k: () => {} }, methods, "default"), else the one V8's
+    // FuncNameInferrer (src/parsing/func-name-inferrer.cc) inferred while parsing: names collected in parse order
+    // (identifiers, property names), given to the anonymous functions pending at an assignment, a declaration or an
+    // object literal property. V8 parses a function lazily on its own when it is first compiled (a fresh inferrer,
+    // its name as the enclosing one when capitalized), the eager ones (IIFEs, PIFEs, class members' initializers)
+    // with the code around them. Dead code is parsed too.
+    const UPPER = /^\p{Lu}/u;
+    const later = [];
+    let I = null; // the inferrer of the parse being emulated: { stack: [[name, type]], depth, pending }
+    const open = (body) => { const top = I.stack.length; I.depth++; body(); I.stack.length = top; I.depth--; };
+    const pushVar = (name) => { if (I.depth > 0 && name !== ".result") I.stack.push([name, 2]); };
+    const pushLit = (name) => { if (I.depth > 0 && name !== "prototype") I.stack.push([name, 1]); };
+    const addFn = (node) => { if (I.depth > 0) I.pending.push(node); };
+    const dropLast = () => { if (I.depth > 0 && I.pending.length) I.pending.pop(); };
+    const inferNow = () => {
+      if (!I.pending.length) return;
+      const st = I.stack;
+      let s = "";
+      for (let i = 0; i < st.length; i++) { if (i + 1 < st.length && st[i][1] === 2 && st[i + 1][1] === 2) continue; s += (s ? "." : "") + st[i][0]; }
+      for (const f of I.pending) f.$inferred = s;
+      I.pending.length = 0;
+    };
+    const arrayIndex = (s) => /^(0|[1-9]\d*)$/.test(s) && Number(s) < 4294967295;
+    const literalKey = (k) => (k.type === "Identifier" ? k.name : k.type === "PrivateIdentifier" ? "#" + k.name : typeof k.value === "number" ? String(k.value) : k.bigint !== undefined ? k.bigint : String(k.value));
+    const ctorOf = (cls) => cls.body.body.find((e) => e.type === "MethodDefinition" && e.kind === "constructor")?.value ?? (cls.$ctor ??= {});
+    const isAnon = (v) => !!v && ((v.type === "FunctionExpression" && !v.id) || v.type === "ArrowFunctionExpression" || (v.type === "ClassExpression" && !v.id));
+    // SetFunctionName(value, name) of an anonymous function or class (a class: its constructor's); methods and
+    // accessors get theirs where they are parsed
+    const setName = (v, name) => {
+      if (isAnon(v)) (v.type === "ClassExpression" ? ctorOf(v) : v).$name = name;
+    };
+    const isCall = (v) => v.type === "CallExpression" || v.type === "NewExpression";
+    const grouped = (n) => groupParen(tokens[tokIdx(n.start) - 1]) && label(tokens[tokIdx(n.end)]) === ")";
+    // A function literal: its parameters and body now (a PIFE: parsed eagerly; one called at once is only compiled
+    // eagerly, after its preparse) or in a parse of its own; then, anonymous, pending.
+    const fnLit = (n, infer) => {
+      if (pife(n)) fnBody(n); else later.push(n);
+      if (infer) addFn(n);
+    };
+    const fnBody = (n) => {
+      for (const p of n.params) param(p);
+      if (n.body.type === "BlockStatement") SL(n.body.body); else AE(n.body);
+    };
+    const param = (p) => open(() => {
+      if (p.type === "AssignmentPattern") { BP(p.left); AE(p.right); if (p.left.type === "Identifier") setName(p.right, p.left.name); }
+      else BP(p);
+    });
+    // binding patterns (declarations, parameters): parsed as object / array literals
+    const BP = (p) => {
+      switch (p.type) {
+        case "Identifier": pushVar(p.name); return;
+        case "ObjectPattern":
+          for (const q of p.properties) open(() => {
+            if (q.type === "RestElement") BP(q.argument);
+            else {
+              if (q.computed) AE(q.key); else pushLit(literalKey(q.key));
+              if (q.shorthand) {
+                const v = q.value;
+                if (v.type === "AssignmentPattern") { pushVar(v.left.name); AE(v.right); setName(v.right, v.left.name); } else pushVar(v.name);
+              } else open(() => { if (q.value.type === "AssignmentPattern") assignPattern(q.value); else BP(q.value); });
+            }
+            inferNow();
+          });
+          return;
+        case "ArrayPattern": for (const e of p.elements) if (e) open(() => (e.type === "AssignmentPattern" ? assignPattern(e) : BP(e))); return;
+        case "RestElement": BP(p.argument); return;
+        case "AssignmentPattern": assignPattern(p); return;
+        case "MemberExpression": X(p); return;
+      }
+    };
+    // a default in a pattern: an assignment (x = value)
+    const assignPattern = (p) => {
+      BP(p.left);
+      AE(p.right);
+      if (isCall(p.right)) dropLast(); else inferNow();
+      if (p.left.type === "Identifier") setName(p.right, p.left.name);
+    };
+    // ParseExpression: each of a comma list as an assignment expression
+    const EX = (n) => { if (n.type === "SequenceExpression") for (const e of n.expressions) AE(e); else AE(n); };
+    // ParseAssignmentExpression (a yield comes before its inferrer state)
+    const AE = (n) => { if (n.type === "YieldExpression") { if (n.argument) AE(n.argument); } else open(() => assign(n)); };
+    const assign = (n) => {
+      switch (n.type) {
+        case "AssignmentExpression": {
+          X(n.left);
+          AE(n.right);
+          if (n.operator === "=" || n.operator === "||=" || n.operator === "&&=" || n.operator === "??=") {
+            if (isCall(n.right)) dropLast(); else inferNow();
+            if (n.left.type === "Identifier" && !grouped(n.left)) setName(n.right, n.left.name);
+          } else dropLast();
+          return;
+        }
+        case "ArrowFunctionExpression": {
+          // its head first, as a parenthesized expression (a lone identifier is not collected)
+          const lone = n.params.length === 1 && n.params[0].type === "Identifier" && !grouped(n.params[0]);
+          if (!lone) open(() => { for (const p of n.params) open(() => (p.type === "AssignmentPattern" ? assignPattern(p) : X(p))); });
+          fnLit(n, true);
+          return;
+        }
+        case "ConditionalExpression": X(n.test); AE(n.consequent); AE(n.alternate); return;
+      }
+      X(n);
+    };
+    const X = (n) => {
+      if (!n) return;
+      if (grouped(n) && !n.$paren) { n.$paren = true; open(() => EX(n)); n.$paren = false; return; }
+      switch (n.type) {
+        case "Identifier": pushVar(n.name); return;
+        case "Literal": case "ThisExpression": case "Super": case "MetaProperty": case "PrivateIdentifier": return;
+        case "TemplateLiteral": for (const e of n.expressions) EX(e); return;
+        case "TaggedTemplateExpression": X(n.tag); X(n.quasi); return;
+        case "MemberExpression":
+          X(n.object);
+          if (n.computed) {
+            EX(n.property);
+            const p = n.property;
+            pushLit((p.type === "Literal" && typeof p.value === "string" && !p.regex && !arrayIndex(p.value)) || (p.type === "TemplateLiteral" && !p.expressions.length && !arrayIndex(p.quasis[0].value.cooked)) ? (p.type === "Literal" ? p.value : p.quasis[0].value.cooked) : "<computed>");
+          } else pushLit(literalKey(n.property));
+          return;
+        case "ChainExpression": X(n.expression); return;
+        case "CallExpression": {
+          X(n.callee);
+          if (n.arguments[0]) n.arguments[0].$noGroup = true;
+          for (const a of n.arguments) AE(a.type === "SpreadElement" ? a.argument : a);
+          // async (...) => : the arguments were the head of an arrow (assign handles those)
+          dropLast();
+          return;
+        }
+        case "NewExpression":
+          X(n.callee);
+          if (n.arguments[0]) n.arguments[0].$noGroup = true;
+          for (const a of n.arguments) AE(a.type === "SpreadElement" ? a.argument : a);
+          return;
+        case "ArrayExpression": case "ArrayPattern":
+          for (const e of n.elements) if (e) { if (e.type === "SpreadElement" || e.type === "RestElement") AE(e.argument); else if (e.type === "AssignmentPattern") open(() => assignPattern(e)); else AE(e); }
+          return;
+        case "ObjectExpression": case "ObjectPattern":
+          for (const p of n.properties) open(() => { prop(p); inferNow(); });
+          return;
+        case "FunctionExpression":
+          if (n.id) n.$name = n.id.name;
+          fnLit(n, !n.id);
+          return;
+        case "ClassExpression": cls(n); return;
+        case "UnaryExpression": case "UpdateExpression": case "AwaitExpression": case "SpreadElement": case "RestElement": X(n.argument); return;
+        case "BinaryExpression": case "LogicalExpression": X(n.left); X(n.right); return;
+        case "ImportExpression": n.source.$noGroup = true; AE(n.source); if (n.options) AE(n.options); return;
+        case "AssignmentPattern": open(() => assignPattern(n)); return;
+        case "AssignmentExpression": case "ConditionalExpression": case "ArrowFunctionExpression": case "YieldExpression": case "SequenceExpression": EX(n); return;
+      }
+    };
+    // an object literal's property (or an object pattern's, in an assignment)
+    const prop = (p) => {
+      if (p.type === "SpreadElement" || p.type === "RestElement") { AE(p.argument); return; }
+      const key = p.computed ? null : literalKey(p.key);
+      if (p.computed) AE(p.key); else pushLit(key);
+      const proto = !p.computed && key === "__proto__" && p.kind === "init" && !p.method && !p.shorthand;
+      if (p.method || p.kind !== "init") {
+        const v = p.value;
+        fnLit(v, p.computed);
+        if (!p.computed) v.$name = (p.kind === "get" ? "get " : p.kind === "set" ? "set " : "") + key;
+        return;
+      }
+      if (p.shorthand) {
+        const v = p.value;
+        if (v.type === "AssignmentPattern") { pushVar(v.left.name); AE(v.right); setName(v.right, v.left.name); } else pushVar(v.name);
+        return;
+      }
+      AE(p.value);
+      if (!proto) setName(p.value, p.computed ? undefined : key);
+    };
+    const cls = (n, name = n.id?.name) => {
+      if (n.superClass) open(() => X(n.superClass));
+      const ctor = ctorOf(n);
+      for (const e of n.body.body) {
+        if (e.type === "StaticBlock") { SL(e.body); continue; }
+        open(() => {
+          if (e.computed) AE(e.key); else pushLit(literalKey(e.key));
+          const key = e.computed ? undefined : literalKey(e.key);
+          if (e.type === "MethodDefinition") {
+            fnLit(e.value, e.computed);
+            if (e.kind !== "constructor" && !e.computed) e.value.$name = (e.kind === "get" ? "get " : e.kind === "set" ? "set " : "") + key;
+          } else if (e.value) {
+            AE(e.value);
+            setName(e.value, key);
+          }
+          inferNow();
+        });
+      }
+      ctor.$name = name;
+      addFn(ctor);
+    };
+    // statements (V8 parses dead code too)
+    const SL = (list) => { for (const s of list) ST(s); };
+    const ST = (n) => {
+      switch (n.type) {
+        case "ExpressionStatement": EX(n.expression); return;
+        case "VariableDeclaration": decl(n); return;
+        case "FunctionDeclaration": open(() => { const name = n.id?.name ?? "default"; if (UPPER.test(name)) I.stack.push([name, 0]); n.$name = name; fnLit(n, false); }); return;
+        case "ClassDeclaration": cls(n, n.id?.name ?? "default"); return;
+        case "ReturnStatement": case "ThrowStatement": if (n.argument) EX(n.argument); return;
+        case "BlockStatement": SL(n.body); return;
+        case "StaticBlock": SL(n.body); return;
+        case "IfStatement": EX(n.test); ST(n.consequent); if (n.alternate) ST(n.alternate); return;
+        case "WhileStatement": EX(n.test); ST(n.body); return;
+        case "DoWhileStatement": ST(n.body); EX(n.test); return;
+        case "ForStatement":
+          if (n.init) { if (n.init.type === "VariableDeclaration") decl(n.init, true); else EX(n.init); }
+          if (n.test) EX(n.test);
+          if (n.update) EX(n.update);
+          ST(n.body);
+          return;
+        case "ForInStatement": case "ForOfStatement":
+          if (n.left.type === "VariableDeclaration") decl(n.left, true); else open(() => X(n.left));
+          if (n.type === "ForOfStatement") AE(n.right); else EX(n.right);
+          ST(n.body);
+          return;
+        case "SwitchStatement": EX(n.discriminant); for (const c of n.cases) { if (c.test) EX(c.test); SL(c.consequent); } return;
+        case "TryStatement": ST(n.block); if (n.handler) { if (n.handler.param) open(() => BP(n.handler.param)); ST(n.handler.body); } if (n.finalizer) ST(n.finalizer); return;
+        case "LabeledStatement": ST(n.body); return;
+        case "WithStatement": EX(n.object); ST(n.body); return;
+        case "ExportNamedDeclaration": if (n.declaration) ST(n.declaration); return;
+        case "ExportDefaultDeclaration": {
+          const d = n.declaration;
+          if (d.type === "FunctionDeclaration") { if (!d.id) open(() => { d.$name = "default"; fnLit(d, false); }); else ST(d); }
+          else if (d.type === "ClassDeclaration") cls(d, d.id?.name ?? "default");
+          else { AE(d); setName(d, "default"); }
+          return;
+        }
+      }
+    };
+    const decl = (n, inFor) => {
+      for (const x of n.declarations) open(() => {
+        const id = x.id;
+        if (id.type === "Identifier") { if (x.init || inFor || n.kind === "let") pushVar(id.name); }
+        else BP(id);
+        if (x.init) {
+          AE(x.init);
+          if (id.type === "Identifier") { if (isCall(x.init)) dropLast(); else inferNow(); setName(x.init, id.name); }
+        }
+      });
+    };
+    const session = (name, body) => {
+      I = { stack: name && UPPER.test(name) ? [[name, 0]] : [], depth: 0, pending: [] };
+      body();
+    };
+    session("", () => SL(ast.body));
+    while (later.length) {
+      const n = later.shift();
+      session(n.$name ?? "", () => fnBody(n));
+    }
+    // (an eagerly compiled function keeps no inferred name: V8 records it in the UncompiledData of a lazy one)
+    for (const fn of fns) if (fn.node) { if (fn.name === undefined) fn.name = fn.node.$name || (fn.eager ? "" : fn.node.$inferred) || ""; delete fn.node; }
 
     // --- the code
     ins.sort((a, b) => a[0] - b[0] || a[2] - b[2] || (a[2] ? a[1] - b[1] : b[1] - a[1]));
