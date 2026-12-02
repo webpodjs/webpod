@@ -14,6 +14,12 @@ every commit.
   its last data came (its `bye`, which a killed process never sends) or a second. A process's
   listens now end with its host socket, as an exit closes a listening socket; the connections it
   accepted still get that second.
+- **vite 8.0 to 8.3 in fast mode**: rolldown's wasm build before 1.3.4 (vite 8.0 to 8.3,
+  and lockfiles of vite 8.4 from before 1.3.4) has a loader host mode does not run (it needs
+  `@napi-rs/wasm-runtime`, which is not fetched with it), and `vite build` and `vite dev` failed with
+  "Cannot find native binding". Such a process now runs in the guest, as one with a native addon
+  does: vite 8.3's build of a small app takes about a minute there. Rolldown 1.3.4 and later (vite
+  8.4) still run on the host; 0.3.0 runs the older ones there too.
 
 ## v0.2.0 (2026-12-02)
 
