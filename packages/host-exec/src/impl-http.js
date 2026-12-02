@@ -30,7 +30,7 @@ Object.assign(impls, {
 
     class HTTPParser {
       constructor() { this.ptr = 0; this._id = 0; }
-      initialize(type, resource, maxHeaderSize, lenient) {
+      initialize(type, resource, maxHeaderSize, lenient, connections) {
         const l = llhttp();
         if (this.ptr) l.llhttp_free(this.ptr);
         this.ptr = l.llhttp_alloc(type === HTTPParser.REQUEST ? 1 : 2);
@@ -41,9 +41,20 @@ Object.assign(impls, {
         if (lenient & 8) l.llhttp_set_lenient_transfer_encoding(this.ptr, 1);
         this.resetMessage();
         this.paused = false;
+        this.list?.remove(this);
+        this.list = connections instanceof ConnectionsList ? connections : null;
+        this.headersCompleted = false;
+        this.lastMessageStart = performance.now();
+        this.list?.add(this, true);
       }
       resetMessage() { this.url = ""; this.statusMessage = ""; this.fields = []; this.field = ""; this.value = ""; this.inField = false; }
-      onMessageBegin() { this.resetMessage(); const f = this[HTTPParser.kOnMessageBegin]; if (typeof f === "function") f.call(this); return 0; }
+      onMessageBegin() {
+        this.list?.remove(this);
+        this.headersCompleted = false;
+        this.lastMessageStart = performance.now();
+        this.list?.add(this, true);
+        this.resetMessage();
+        const f = this[HTTPParser.kOnMessageBegin]; if (typeof f === "function") f.call(this); return 0; }
       onField(s) {
         if (!this.inField && this.field) { this.fields.push(this.field, this.value); this.field = ""; this.value = ""; }
         this.inField = true;
@@ -52,6 +63,7 @@ Object.assign(impls, {
       }
       onHeadersComplete(status, upgrade, keepAlive) {
         if (this.field) { this.fields.push(this.field, this.value); this.field = ""; this.value = ""; }
+        this.headersCompleted = true;
         const l = llhttp();
         const major = l.llhttp_get_http_major(this.ptr), minor = l.llhttp_get_http_minor(this.ptr);
         let method, url, statusCode, statusMessage;
@@ -77,6 +89,9 @@ Object.assign(impls, {
         return 0;
       }
       onMessageComplete() {
+        this.list?.remove(this);
+        this.lastMessageStart = 0;
+        this.list?.add(this, false);
         const f = this[HTTPParser.kOnMessageComplete];
         if (typeof f === "function") f.call(this);
         return 0;
@@ -119,9 +134,9 @@ Object.assign(impls, {
       consume() {}
       unconsume() {}
       getCurrentBuffer() { return this.chunk; }
-      remove() {}
+      remove() { this.list?.remove(this); }
       close() { this.free(); }
-      free() { if (this.ptr) { llhttp().llhttp_free(this.ptr); this.ptr = 0; } }
+      free() { this.remove(); if (this.ptr) { llhttp().llhttp_free(this.ptr); this.ptr = 0; } }
       getAsyncId() { return (this._id ||= ++HTTPParser.ids); }
       asyncReset() {}
       getProviderType() { return 0; }
@@ -129,7 +144,26 @@ Object.assign(impls, {
     HTTPParser.ids = 5000;
     Object.assign(HTTPParser, { REQUEST: 1, RESPONSE: 2, kOnMessageBegin: 0, kOnHeaders: 1, kOnHeadersComplete: 2, kOnBody: 3, kOnMessageComplete: 4, kOnExecute: 5, kOnTimeout: 6,
       kLenientNone: 0, kLenientHeaders: 1, kLenientChunkedLength: 2, kLenientKeepAlive: 4, kLenientTransferEncoding: 8, kLenientVersion: 16, kLenientDataAfterClose: 32, kLenientOptionalLFAfterCR: 64, kLenientOptionalCRLFAfterChunk: 128, kLenientOptionalCRBeforeLF: 256, kLenientSpacesAfterChunkSize: 512, kLenientAll: 1023 });
-    class ConnectionsList { all() { return []; } idle() { return []; } active() { return []; } expired() { return []; } push() {} pop() {} }
+    // A server's connections, as node_http_parser.cc's: its parsers, those with a message under way active, the others idle
+    // (a keep-alive connection between requests). server.close() and closeIdleConnections() destroy the idle ones (else
+    // close waited for keepAliveTimeout: fastify's 72 s), closeAllConnections() all, and the server's check every
+    // connectionsCheckingInterval times out the active ones past headersTimeout or requestTimeout.
+    class ConnectionsList {
+      constructor() { this.parsers = new Set(); this.busy = new Set(); }
+      add(p, active) { this.parsers.add(p); if (active) this.busy.add(p); }
+      remove(p) { this.parsers.delete(p); this.busy.delete(p); }
+      all() { return [...this.parsers]; }
+      idle() { return [...this.parsers].filter((p) => p.lastMessageStart === 0); }
+      active() { return [...this.busy]; }
+      expired(headersTimeout, requestTimeout) {
+        const now = performance.now(), out = [];
+        const headersDeadline = headersTimeout > 0 ? now - headersTimeout : -Infinity, requestDeadline = requestTimeout > 0 ? now - requestTimeout : -Infinity;
+        for (const p of this.busy) {
+          if ((!p.headersCompleted && p.lastMessageStart < headersDeadline) || p.lastMessageStart < requestDeadline) { out.push(p); this.busy.delete(p); }
+        }
+        return out;
+      }
+    }
     return { HTTPParser, ConnectionsList, methods, allMethods };
   },
 });
