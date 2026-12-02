@@ -58,12 +58,34 @@ impls.process_methods = (ctx, b, ref) => {
   };
   // How a napi-rs substitute runs its wasm threads (NAPI_THREADS): WEBPOD_NAPI_THREADS=web|node for all of them.
   const threadsOf = (pkg) => ctx.host.env.WEBPOD_NAPI_THREADS || (NAPI_THREADS_NODE.includes(pkg) ? "node" : "web");
+  // nx's wasm32-wasi loader for its addon: in the nx package whose loader requires it (nx/dist/src/native/, the
+  // requiring module: the addon's copy in nx's native file cache has no package), else in the nx of the platform
+  // package's version beside it; null without one.
+  const nxWasiOf = (module, filename) => {
+    const wasi = (dir) => {
+      if (readJson(dir + "/package.json")?.name !== "nx") return null;
+      try { ctx.host.vfs.stat(dir + "/dist/src/native/nx.wasi.cjs", true); return dir + "/dist/src/native/nx.wasi.cjs"; } catch { return null; }
+    };
+    const from = Object.values(Module()._cache).find((m) => m?.children?.includes(module))?.filename ?? "";
+    const i = from.lastIndexOf("/dist/src/native/");
+    const owner = ownerOf(filename), beside = owner && installed(owner.dir, "nx", owner.pj.version);
+    return (i > 0 && wasi(from.slice(0, i))) || (beside && wasi(beside)) || null;
+  };
   out.dlopen = (module, filename) => {
     const sub = substituteOf(filename);
     if (sub.reason) throw fail(filename, sub.reason);
     // A binding written here, on host mode's own APIs (no package to fetch).
     if (sub.loader === "parcel-watcher") { module.exports = parcelWatcherBinding(ctx); return; }
     if (sub.loader === "better-sqlite3") { module.exports = betterSqlite3Binding(ctx, sub.version); return; }
+    // nx's own wasm32-wasi build.
+    if (sub.loader === "nx") {
+      const path = nxWasiOf(module, filename);
+      if (!path) throw fail(filename, "no nx package with its wasm32-wasi build (dist/src/native/nx.wasi.cjs) for it");
+      ctx.host.trace?.("napi", filename + " -> " + path);
+      try { module.exports = loadNapiRs(ctx, Module(), path, readText, readJson, threadsOf("nx") === "node", NX_WASI); }
+      catch (e) { if (e?.webpodSubstitute) throw fail(filename, e.message); throw e; }
+      return;
+    }
     // A project that declares swc wasm plugins, which @swc/wasm cannot run: to the guest now, before anything of the
     // program's happened (vite's plugin-react-swc transforms after its server listens: a fallback then ends with 70),
     // and not as an error @swc/core's loader would catch (forceFallback; after a side effect, in a thread or a child
@@ -102,11 +124,11 @@ impls.process_methods = (ctx, b, ref) => {
 // A compiled WebAssembly.Module for a file, shared by the processes of the page (ctx.host.wasmModule: the
 // controller keeps the Modules it is given and hands them to the processes it starts), keyed by path, size
 // and mtime. Without it, every process compiles the 13-16 MB addons again.
-function wasmModuleOf(ctx, path, read) {
+function wasmModuleOf(ctx, path, read, tag = "") {
   const compile = () => new WebAssembly.Module(read());
   if (!ctx.host.wasmModule) return compile();
   const st = ctx.host.vfs.stat(path, true);
-  return ctx.host.wasmModule(path + ":" + st.size + ":" + st.mtimeMs, compile);
+  return ctx.host.wasmModule(path + ":" + st.size + ":" + st.mtimeMs + tag, compile);
 }
 
 // A CommonJS module compiled from patched source (line numbers kept), as Module._load would.
@@ -339,10 +361,17 @@ function parcelWatcherBinding(ctx) {
 // template are known: napi-rs 3.0-3.4's (@tailwindcss/oxide) and the later one with crash reporting (rolldown,
 // oxc-*, unrs-resolver, @rspack/binding); the runtime (@napi-rs/wasm-runtime, emnapi) is the package's own,
 // bundled or in its node_modules.
-function loadNapiRs(ctx, Module, path, readText, readJson, nodeThreads) {
+function loadNapiRs(ctx, Module, path, readText, readJson, nodeThreads, fix = null) {
   const dir = path.slice(0, path.lastIndexOf("/"));
   const unexpected = (what) => Object.assign(new Error("unexpected napi-rs loader " + path + " (" + what + ")"), { webpodSubstitute: true });
   let src = readText(path);
+  if (fix?.registerAll) {
+    const init = /(function __napi_rs_initialize_modules\(__napiInstance\) \{)([\s\S]*?)(\n\})/;
+    if (!init.test(src)) throw unexpected("no __napi_rs_initialize_modules");
+    src = src.replace(init, (m, head, body, end) => head + " for (const n of Object.keys(__napiInstance.exports).filter((n) => n.startsWith(\"__napi_register__\")).sort((a, b) => a.slice(a.lastIndexOf(\"_\") + 1) - b.slice(b.lastIndexOf(\"_\") + 1))) __napiInstance.exports[n]();" + "\n".repeat(body.split("\n").length - 1) + end);
+    src += "\nObject.assign(module.exports, __napiModule.exports);\n";
+  }
+  const moduleOf = (p, read) => (fix?.wasm ? wasmModuleOf(ctx, p, () => fix.wasm(read()), fix.tag) : wasmModuleOf(ctx, p, read));
   const threadsReq = /require\((["'])node:worker_threads\1\)/, wasiReq = /require\((["'])node:wasi\1\)/;
   const hook = /worker\.onmessage = \(\{ data \}\) => \{\s*__wasmCreateOnMessageForFsProxy\(__nodeFs\)\(data\);?\s*\};?/;
   if (!threadsReq.test(src)) throw unexpected("no node:worker_threads");
@@ -356,7 +385,7 @@ function loadNapiRs(ctx, Module, path, readText, readJson, nodeThreads) {
   try { wasi = ctx.requireBuiltin("wasi"); } finally { ctx.process.emitWarning = emitWarning; }
   const key = Symbol.for("webpod.napi-rs.threads");
   if (nodeThreads) {
-    globalThis[key] = { wasi, Worker: napiRsNodeWorker(ctx), module: (p, read) => wasmModuleOf(ctx, p, read) };
+    globalThis[key] = { wasi, Worker: napiRsNodeWorker(ctx), module: moduleOf };
     return finish(src.replace(threadsReq, "__webpod_threads").replace(wasiReq, "__webpod_threads.wasi"));
   }
   src = src.replace(threadsReq, "__webpod_threads").replace(wasiReq, "__webpod_threads.wasi").replace(hook, (m) => "worker.__webpodFsProxy = __wasmCreateOnMessageForFsProxy(__webpod_threads.fs(__nodeFs));" + "\n".repeat(m.split("\n").length - 1));
@@ -366,7 +395,7 @@ function loadNapiRs(ctx, Module, path, readText, readJson, nodeThreads) {
   const threads = napiRsThreads(ctx, threadScript);
   threads.wasi = wasi;
   globalThis[key] = threads;
-  threads.module = (p, read) => wasmModuleOf(ctx, p, read);
+  threads.module = moduleOf;
   return finish(src);
 
   function finish(src) {
@@ -378,6 +407,84 @@ function loadNapiRs(ctx, Module, path, readText, readJson, nodeThreads) {
     if (exports.__napiBindingTarget === "wasm32-wasi") delete exports.__napiBindingTarget;
     return exports;
   }
+}
+
+// nx's wasm32-wasi build (nx 24: nx.wasi.cjs, nx.wasm32-wasi.debug.wasm and nx.wasm32-wasi.wasm in dist/src/native),
+// which nx's loader falls back to when no native binding loads (nx then runs its WebAssembly mode: no daemon, no
+// pseudo terminal, its file cache instead of its database), loaded as napi-rs's generated loader with two fixes.
+// Its __napi_rs_initialize_modules lists an older build's registrations (WorkspaceContext_struct_56 where the build has
+// _107): most classes went unregistered and nx stopped with "WorkspaceContext is not a constructor"; every
+// __napi_register__ export of the instance is called instead, in the order of their numbers, and all the exports
+// re-exported. Its WorkspaceContext names the files archive's staging file with std::process::id(), which panics on
+// wasip1 ("unsupported", a RuntimeError: unreachable): that function answers 1 (wasi has no pid; the name has a random
+// part too), found by name in the debug build's name section (the build nx loads when it is there; the stripped one
+// has none and stays as it is).
+const NX_WASI = {
+  registerAll: true,
+  wasm: (bytes) => withBodies(bytes, (name) => (/^std(?:\[[0-9a-f]+\])?::process::id$/.test(name) ? { type: [[], [0x7f]], body: [0x00, 0x41, 0x01, 0x0b] } : null)),
+  tag: ":nx-wasi",
+};
+
+// A wasm binary with some functions' bodies replaced, the functions found by name in its "name" section (a binary
+// without one is returned as it is). replace(name) -> null, or { type: [params, results] (value type bytes) the
+// function must have, body: its new body (locals, code, end) }.
+function withBodies(bytes, replace) {
+  const td = new TextDecoder();
+  const u32 = (p) => { let r = 0, s = 0, b; do { b = bytes[p++]; r += (b & 0x7f) * 2 ** s; s += 7; } while (b & 0x80); return [r, p]; };
+  const leb = (n) => { const o = []; do { let b = n % 128; n = Math.floor(n / 128); if (n) b |= 0x80; o.push(b); } while (n); return o; };
+  const sections = [];
+  for (let p = 8; p < bytes.length; ) { const [size, q] = u32(p + 1); sections.push({ id: bytes[p], start: p, at: q, end: q + size }); p = q + size; }
+  const section = (id) => sections.find((x) => x.id === id);
+  const wanted = new Map();
+  for (const x of sections.filter((x) => x.id === 0)) {
+    let [n, p] = u32(x.at);
+    if (td.decode(bytes.subarray(p, p + n)) !== "name") continue;
+    for (p += n; p < x.end; ) {
+      const [size, q] = u32(p + 1);
+      if (bytes[p] === 1) {
+        let [count, r] = u32(q);
+        for (let i = 0, index, len; i < count; i++) { [index, r] = u32(r); [len, r] = u32(r); const w = replace(td.decode(bytes.subarray(r, r + len))); if (w) wanted.set(index, w); r += len; }
+      }
+      p = q + size;
+    }
+  }
+  if (!wanted.size) return bytes;
+  // The function index space: the imported functions, then the code section's.
+  let imported = 0;
+  if (section(2)) {
+    let [count, p] = u32(section(2).at), len;
+    const limits = (p) => { const flags = bytes[p]; p = u32(p + 1)[1]; return flags & 1 ? u32(p)[1] : p; };
+    for (let i = 0; i < count; i++) {
+      [len, p] = u32(p); p += len; [len, p] = u32(p); p += len;
+      const kind = bytes[p++];
+      if (kind === 0) { p = u32(p)[1]; imported++; } else if (kind === 1) p = limits(p + 1); else if (kind === 2) p = limits(p); else if (kind === 3) p += 2; else p = u32(p + 1)[1];
+    }
+  }
+  const types = [];
+  if (section(1)) {
+    let [count, p] = u32(section(1).at), n;
+    for (let i = 0; i < count; i++) { if (bytes[p++] !== 0x60) return bytes; [n, p] = u32(p); const params = [...bytes.subarray(p, p + n)]; p += n; [n, p] = u32(p); types.push([params, [...bytes.subarray(p, p + n)]]); p += n; }
+  }
+  const funcTypes = [];
+  if (section(3)) { let [count, p] = u32(section(3).at), t; for (let i = 0; i < count; i++) { [t, p] = u32(p); funcTypes.push(t); } }
+  const code = section(10);
+  let [count, p] = u32(code.at);
+  const parts = [leb(count)];
+  for (let i = 0; i < count; i++) {
+    const [size, q] = u32(p);
+    const w = wanted.get(imported + i), t = w && types[funcTypes[i]];
+    if (w && t && String(t[0]) === String(w.type[0]) && String(t[1]) === String(w.type[1])) parts.push(leb(w.body.length), w.body);
+    else parts.push(bytes.subarray(p, q + size));
+    p = q + size;
+  }
+  const content = parts.reduce((n, x) => n + x.length, 0), head = [10, ...leb(content)];
+  const out = new Uint8Array(code.start + head.length + content + bytes.length - code.end);
+  out.set(bytes.subarray(0, code.start));
+  let o = code.start;
+  out.set(head, o); o += head.length;
+  for (const x of parts) { out.set(x, o); o += x.length; }
+  out.set(bytes.subarray(code.end), o);
+  return out;
 }
 
 // A new thread keeps the process alive while it starts: from emnapi's "load" message until the thread's first message
