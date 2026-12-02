@@ -62,7 +62,10 @@ module.exports = function run(launcher, command) {
       if (r.signal) process.kill(process.pid, r.signal);
       process.exit(r.status ?? 1);
     }
+    // The guest's node is the image's: JSPI only behind a flag (node 22).
+    if (plan.needs.jspi && (typeof WebAssembly.Suspending !== "function" || typeof WebAssembly.promising !== "function")) die(126, command + ": " + plan.pkg.name + " needs JS Promise Integration (WebAssembly.Suspending), which this node has not: it runs on webpod's host");
     // guestRun "path": the wasm is no help in the guest (git's subprocesses): the guest's own program or nothing.
+    if (plan.guestRun === "none") die(126, command + ": " + plan.pkg.name + " runs on webpod's host only" + (plan.guest ? " (" + plan.guest + ")" : "") + ", and this is the guest (no host mode, or what the host cannot give it)");
     if (plan.guestRun === "path") die(127, command + ": this runs in the guest, which has no " + command + " of its own on PATH" + (plan.guest ? " (" + plan.guest + ")" : "") + "; install the guest's (apk add " + command + ")");
   } else {
     const unmet = Object.keys(plan.needs).filter((k) => plan.needs[k] && !host.caps?.[k]);

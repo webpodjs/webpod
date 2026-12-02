@@ -9,7 +9,13 @@
 /** The scope of webpod's own tool packages: wpm install git is @webpodjs/tool-git. */
 export const SCOPE = "@webpodjs/tool-";
 export const ABIS = ["wasip1", "wasix-lite", "node"];
-export const NEEDS = ["stdin", "net", "spawn", "threads"];
+/** What a manifest's needs may name: the host gives one when its caps say so (worker.js); jspi: JS Promise Integration. */
+export const NEEDS = ["stdin", "net", "spawn", "threads", "jspi"];
+/**
+ * What runs a command in the guest (no host mode, a fallback; a program of its name later on PATH first in each case):
+ * wasm, the guest's node on the same wasm; path, nothing else (exit 127); none, nothing else (exit 126: it needs the host).
+ */
+export const GUEST_RUNS = ["wasm", "path", "none"];
 export const COMMAND = /^[a-z0-9][a-z0-9._+-]*$/;
 /** npm's package names (lower case, an optional scope; not starting with . or _), at most 214 characters. */
 export const NAME = /^(?:@[a-z0-9~-][a-z0-9._~-]*\/)?[a-z0-9~-][a-z0-9._~-]*$/;
@@ -94,7 +100,7 @@ export function checkManifest(m) {
   const guestOk = (g) => g === undefined || strings(g) || (typeof g === "object" && g && !Array.isArray(g) && Object.entries(g).every(([k, v]) => ["args", "subcommands", "options"].includes(k) && strings(v)));
   const guestMsg = "guest: a list of arguments, or { args, subcommands, options }";
   if (!guestOk(m.guest)) errs.push(guestMsg);
-  if (m.guestRun !== undefined && !["wasm", "path"].includes(m.guestRun)) errs.push("guestRun: wasm or path");
+  if (m.guestRun !== undefined && !GUEST_RUNS.includes(m.guestRun)) errs.push("guestRun: " + GUEST_RUNS.join(", "));
   if (m.shadow !== undefined && typeof m.shadow !== "boolean") errs.push("shadow: a boolean");
   for (const [name, c] of cmds) {
     const at = "command " + name + ": ";
@@ -111,7 +117,7 @@ export function checkManifest(m) {
     if (!env(c.env)) errs.push(at + "env: strings only");
     if (!needs(c.needs)) errs.push(at + "needs: booleans of " + NEEDS.join(", "));
     if (!guestOk(c.guest)) errs.push(at + guestMsg);
-    if (c.guestRun !== undefined && !["wasm", "path"].includes(c.guestRun)) errs.push(at + "guestRun: wasm or path");
+    if (c.guestRun !== undefined && !GUEST_RUNS.includes(c.guestRun)) errs.push(at + "guestRun: " + GUEST_RUNS.join(", "));
     if (c.shadow !== undefined && typeof c.shadow !== "boolean") errs.push(at + "shadow: a boolean");
   }
   return errs;
