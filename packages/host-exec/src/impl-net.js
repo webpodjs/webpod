@@ -236,6 +236,11 @@ Object.assign(impls, {
       }
       start() {
         if (this.isServer) return;
+        if (this.parent.jsStream) {
+          const e = ctx.unsupported?.("TLS over a JavaScript stream (tls.connect's socket option of a stream that is no socket)") ?? new Error("TLS over a JavaScript stream is not supported in host mode");
+          ctx.loop.later(() => this.onerror?.(e));
+          return;
+        }
         const stream = this.parent.stream;
         if (!stream) return;
         this.parent.live.pending++; this.parent.live.update();
@@ -315,6 +320,38 @@ Object.assign(impls, {
       exportKeyingMaterial() { throw ctx.unsupported?.("tls exportKeyingMaterial") ?? new Error("exportKeyingMaterial is not supported in host mode"); }
     }
     return { TLSWrap, wrap: (handle, context, isServer) => new TLSWrap(handle, isServer, context), HAVE_SSL_TRACE: 0 };
+  },
+
+  // A StreamBase whose other end is JavaScript, node's js_stream.cc: internal/js_stream_socket's JSStreamSocket makes
+  // one for a stream that is no socket of a handle's. What the stream reads comes in through readBuffer and emitEOF;
+  // what is written goes out through onwrite (finishWrite completes it), shutdown through onshutdown (finishShutdown),
+  // and reading starts and stops through onreadstart and onreadstop. tls.TLSSocket over such a stream makes one:
+  // http2-wrapper (got 11 and later) takes the JSStreamSocket class that way when it loads, which was a fallback (or
+  // exit 70) of every process requiring it (docusaurus start). Host mode does no TLS itself (tls_wrap above),
+  // so a TLS handshake over one fails, saying so.
+  js_stream: (ctx) => {
+    const StreamBase = ctx.TCPStreamBase ?? (ctx.internalBinding("tcp_wrap"), ctx.TCPStreamBase);
+    class JSStream extends StreamBase {
+      constructor() { super(); this.tls = null; this.closed = false; }
+      get jsStream() { return true; }
+      // Where what the stream reads goes: this handle, or the TLSWrap over it.
+      target() { return this.tls ?? this; }
+      readBuffer(chunk) { this.target().deliver(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength).slice()); }
+      emitEOF() { this.target().deliver(UV_EOF); }
+      readStart() { this.reading = true; if (this.queue.length) ctx.loop.later(() => this.flush()); return this.onreadstart?.() ?? 0; }
+      readStop() { this.reading = false; return this.onreadstop?.() ?? 0; }
+      sinkClosed() { return this.closed; }
+      // Asynchronous, as the stream's write: finishWrite completes req.
+      sink(bytes, req) { this.onwrite?.(req, [ctx.requireBuiltin("buffer").Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)]); return true; }
+      finishWrite(req, status) { req?.oncomplete?.(status); }
+      shutdown(req) { return this.onshutdown?.(req) ?? 0; }
+      finishShutdown(req, status) { req?.oncomplete?.(status); }
+      close(cb) { this.closed = true; if (typeof cb === "function") ctx.loop.later(cb); }
+      ref() {}
+      unref() {}
+      hasRef() { return false; }
+    }
+    return { JSStream };
   },
 
   // internalBinding('block_list') (node_sockaddr.cc): SocketAddress handles (inet_pton / uv_inet_ntop forms) and

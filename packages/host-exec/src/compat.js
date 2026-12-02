@@ -29,6 +29,9 @@
 //     works. So for both, without PRISMA_SCHEMA_ENGINE_BINARY or PRISMA_MIGRATION_ENGINE_BINARY, the first names
 //     prisma-engine.js's script for the engines' version (@prisma/engines-version) and the CLI's, written into the
 //     cache: the engine's wasm build, for SQLite. A binary installed in @prisma/engines is not used.
+//   expo (the CLI): expo start announces its dev server on the LAN over mDNS (Bonjour: dnssd-advertise), with a UDP
+//     socket, which a host process does not have (udp_wrap): the process failed. Without EXPO_UNSTABLE_BONJOUR (or CI,
+//     which turns it off too), it gets EXPO_UNSTABLE_BONJOUR=0.
 import { CACHE } from "./substitutes.js";
 import { prismaEngineScript } from "./prisma-engine.js";
 
@@ -322,6 +325,17 @@ export const PACKAGE_COMPAT = [
       let cli;
       try { cli = JSON.parse(o.vfs.text(prisma + "/package.json")).version; } catch {}
       return prismaEngine(lookup(o.vfs, prisma, "@prisma/engines"), cli, o);
+    },
+  },
+  {
+    name: "expo",
+    test: (script) => /\/node_modules\/(?:expo\/bin\/cli|@expo\/cli\/build\/bin\/cli)$/.test(script),
+    apply({ args, env, warn }) {
+      // expo alone is expo start
+      if ((args.find((a) => !a.startsWith("-")) ?? "start") !== "start" || env.EXPO_UNSTABLE_BONJOUR !== undefined || env.CI) return args;
+      env.EXPO_UNSTABLE_BONJOUR = "0";
+      warn("webpod: expo start without its Bonjour (mDNS) announcement (EXPO_UNSTABLE_BONJOUR=0): host mode has no UDP sockets");
+      return args;
     },
   },
   {

@@ -63,6 +63,9 @@ export const NAPI = [
   // @swc/core (napi-rs, but no wasm32-wasi build): @swc/wasm of the same version, swc's wasm-bindgen build of the same
   // compiler, behind its binding's interface (impl-napi.js swcBinding).
   [/\/@swc\/core-[^/]+\/swc\.[^/]+\.node$/, "@swc/wasm", "wasm.js", "swc"],
+  // @swc/html (the HTML minifier of docusaurus build with @docusaurus/faster; no wasm32-wasi build): @swc/html-wasm of the
+  // same version, its wasm-bindgen build (impl-napi.js swcHtmlBinding).
+  [/\/@swc\/html-[^/]+\/swc-html\.[^/]+\.node$/, "@swc/html-wasm", "wasm.js", "swc-html"],
   // @parcel/watcher: no wasm build of its binding (@parcel/watcher-wasm is the wrapped API on an fs of its own): the
   // binding on host mode's fs.watch (impl-napi.js parcelWatcherBinding), nothing to fetch.
   [/\/@parcel\/watcher-[^/]+\/watcher\.node$/, null, null, "parcel-watcher"],
@@ -94,7 +97,10 @@ const PLATFORM = /-(?:linux|darwin|win32|freebsd|android|openharmony)-(?:x64|arm
 // would deadlock: these have their threads as worker_threads threads instead (its own node thread script, each a
 // host node thread with its own file system; slower to start). @tailwindcss/oxide: Scanner.scan() (rayon); nx (its own
 // build, NAPI above): new WorkspaceContext(), which hashes the workspace's files (rayon).
-export const NAPI_THREADS_NODE = ["@tailwindcss/oxide-wasm32-wasi", "nx"];
+// @rspack/binding: its threads read every module through their WASI, whose fd_readdir (@tybys/wasm-util's) reads the
+// whole directory and stats every entry after the cookie at each call: a directory of N files costs N²/4 stats, each a
+// round trip to the main thread from a Web Worker (a context module of 3,000 files: 239 s in Chromium, 14 s so).
+export const NAPI_THREADS_NODE = ["@tailwindcss/oxide-wasm32-wasi", "nx", "@rspack/binding-wasm32-wasi"];
 
 /** The napi-rs wasm build of a platform package (by its name), or null. */
 export const napiRsWasm = (name) => (PLATFORM.test(name) ? name.replace(PLATFORM, "-wasm32-wasi") : null);

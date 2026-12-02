@@ -1,0 +1,17 @@
+{
+  "name": "rspack-fx",
+  "version": "1.0.0",
+  "private": true,
+  "browserslist": {
+    "production": [
+      "ie 11"
+    ],
+    "development": [
+      "last 1 chrome version"
+    ]
+  },
+  "devDependencies": {
+    "@rspack/core": "1.7.12",
+    "@swc/html": "1.16.22"
+  }
+}

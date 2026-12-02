@@ -59,11 +59,32 @@ Object.assign(impls, {
     const moduleUrl = (u) => ctx.host.moduleUrl?.(u) ?? u;
     const toParentURL = (p) => (p === undefined ? undefined : /^[a-z][a-z0-9+.-]*:/i.test(p) ? p : pathToFileURL(p).href);
 
-    // 'module' | 'commonjs' | 'json' | 'wasm' | 'addon', as Node's get_format decides (including
-    // syntax detection for .js outside a "type" scope, Node 22.12+).
+    // TypeScript (--experimental-strip-types, on by default since node 22.18): a .ts, .mts or .cts module's format is
+    // module-typescript or commonjs-typescript, and what runs is its source with the types stripped, as node's
+    // translators of those formats strip it (with the module's URL; the CommonJS loader strips what it loads itself).
+    const stripTypes = lazy(() => req("internal/options").getOptionValue("--experimental-strip-types"));
+    const TS_FORMATS = new Set(["module-typescript", "commonjs-typescript"]);
+    const isTsPath = (path) => /\.[cm]?ts$/.test(path);
+    /** url -> a TypeScript module's source, its types stripped (once: amaro is no quick parse). */
+    const strippedText = new Map();
+    const stripped = (url, src) => {
+      let s = strippedText.get(url);
+      if (s === undefined) strippedText.set(url, (s = req("internal/modules/typescript").stripTypeScriptModuleTypes(src, url)));
+      return s;
+    };
+    // 'module' | 'commonjs' | 'json' | 'wasm' | 'addon' | 'module-typescript' | 'commonjs-typescript', as Node's
+    // get_format decides (including syntax detection for .js and .ts outside a "type" scope, Node 22.12+; a .ts's on
+    // its source with the types stripped).
     const formatOf = (url) => {
       const path = fileURLToPath(url);
       const ext = path.slice(path.lastIndexOf(".") + 1);
+      if (isTsPath(path) && stripTypes()) {
+        if (ext === "mts") return "module-typescript";
+        if (ext === "cts") return "commonjs-typescript";
+        const type = ctx.internalBinding("modules").getPackageType(url);
+        if (type === "module" || type === "commonjs") return type + "-typescript";
+        return ctx.internalBinding("contextify").containsModuleSyntax(stripped(url, readText(path)), path, url) ? "module-typescript" : "commonjs-typescript";
+      }
       if (path.lastIndexOf(".") <= path.lastIndexOf("/")) {
         // Extensionless (bin/oxlint): the package's type, else syntax detection.
         const type = ctx.internalBinding("modules").getPackageType(url);
@@ -111,8 +132,14 @@ Object.assign(impls, {
     /** Module sources given as text (node --input-type=module -e, the loader's eval): no file, no load hooks. */
     const evals = new Map();
     const formatFor = (url, attributes) => (evals.has(url) ? "module" : hooked() ? hookedLoad(url, attributes).format : formatOf(url));
-    /** A module's text: an eval's, what the load hooks gave, else the file's. */
-    const textOf = (url) => evals.get(url) ?? (hooked() ? hookedLoad(url).source : null) ?? readText(fileURLToPath(url));
+    /** A module's text: an eval's, what the load hooks gave, else the file's; a TypeScript one's with its types stripped. */
+    const textOf = (url) => {
+      if (evals.has(url)) return evals.get(url);
+      const r = hooked() ? hookedLoad(url) : null;
+      if (r?.source != null) return TS_FORMATS.has(r.format) ? stripped(url, r.source) : r.source;
+      const path = fileURLToPath(url), src = readText(path);
+      return isTsPath(path) && TS_FORMATS.has(r?.format ?? formatOf(url)) ? stripped(url, src) : src;
+    };
     // node --watch's child (WATCH_REPORT_DEPENDENCIES, with an IPC channel): each ES module file it loads, as node's ESM
     // loader reports them ('watch:import'); its CommonJS loader reports the others itself.
     const reported = new Set();
@@ -122,8 +149,13 @@ Object.assign(impls, {
       reported.add(url);
       p.send({ "watch:import": [url] });
     };
-    /** A CommonJS file's text, for its export names: the load hooks' source when they gave one. */
-    const cjsText = (path) => (hooked() ? loaded.get(pathToFileURL(path).href)?.source : null) ?? readText(path);
+    /** A CommonJS file's text, for its export names: the load hooks' source when they gave one; a .cts's stripped. */
+    const cjsText = (path) => {
+      const url = pathToFileURL(path).href, r = hooked() ? loaded.get(url) : null;
+      if (r?.source != null) return TS_FORMATS.has(r.format) ? stripped(url, r.source) : r.source;
+      const src = readText(path);
+      return isTsPath(path) && TS_FORMATS.has(r?.format ?? formatOf(url)) ? stripped(url, src) : src;
+    };
     // import.meta.resolve (initialize_import_meta.js createImportMetaResolve): a module that is not there still has
     // a URL, the one its ERR_MODULE_NOT_FOUND carries; a second argument only with --experimental-import-meta-resolve.
     const metaResolve = (specifier, parentURL, base) => {
@@ -162,8 +194,8 @@ Object.assign(impls, {
       if (!url.startsWith("file:")) throw ctx.unsupported?.("import of " + url) ?? new Error("unsupported import of " + url);
       const f = formatFor(url, attributes);
       checkAttributes(url, f, attributes);
-      if (f === "module") return sync.get(url)?.kind === "esm" ? "webpod-required:" + url : "webpod-esm:" + url;
-      if (f === "commonjs" || f === "json") return "webpod-cjs:" + url;
+      if (f === "module" || f === "module-typescript") return sync.get(url)?.kind === "esm" ? "webpod-required:" + url : "webpod-esm:" + url;
+      if (f === "commonjs" || f === "commonjs-typescript" || f === "json") return "webpod-cjs:" + url;
       throw ctx.unsupported?.("import of a " + f + " module (" + url + ")") ?? new Error("unsupported " + f + " module " + url);
     };
 
@@ -471,7 +503,7 @@ Object.assign(impls, {
       } else {
         const f = given === undefined ? formatFor(url, attributes) : "module";
         checkAttributes(url, f, attributes);
-        if (f === "commonjs" || f === "json") {
+        if (f === "commonjs" || f === "commonjs-typescript" || f === "json") {
           const path = fileURLToPath(url), values = {};
           const names = f === "json" ? ["default"] : ["default", ...cjsNames(path).filter((n) => n !== "default")];
           m = record(url, "cjs", {
@@ -481,7 +513,7 @@ Object.assign(impls, {
               for (const n of names) values[n] = n === "default" ? exports : exports?.[n];
             },
           });
-        } else if (f === "module") {
+        } else if (f === "module" || f === "module-typescript") {
           if ((m = nativeRecord(url))) return m;
           watched(url);
           const src = given ?? textOf(url);
