@@ -318,6 +318,8 @@ async function joinTabs(podId, args) {
       workspace = ws;
       startHost(podId, channel);
       log("info", "workspace: taken over from the tab that held it");
+      // Host sessions open here now (the page's hostExec runs node on the host from now on).
+      post({ type: "workspace-held" });
     },
     (e) => log("warn", `workspace takeover: ${e?.message ?? e}`),
   );
