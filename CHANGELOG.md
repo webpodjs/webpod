@@ -6,6 +6,21 @@ every commit.
 
 ## Unreleased
 
+## v0.2.0 (2026-12-02)
+
+Host processes: `node`, `npm` and `npx` can run in the browser's own JavaScript engine instead of
+in the pod's emulated Linux (`hostExec`, experimental). A 154-package `npm install` takes 3 to 8 s
+(Firefox: about 20 s) instead of 2 to 10 minutes, and `vite dev` answers in 2 s and updates in 40
+to 150 ms, in Chromium, Safari and Firefox; host processes use the pod's files, network and ports,
+and every other program still runs in the guest (`docs/host-exec.md`). The new `node-fast` image
+runs a `node` started in the guest on the host too. A pod with host processes runs in an execution
+origin, a cross-origin frame on a site of its own (`webpodexec.top` by default), and previews now
+default to the SDK's own preview origins. Boots start sooner: a first boot imports the boot
+snapshot while the engine starts, and a second pod of an image downloads no boot snapshot again
+(the pods of an origin share their snapshot chunks). The engine is rebuilt with two fixes to
+emscripten's threads (WebKit's garbage collections, a race at boot); as every release, memory
+snapshots are bound to the engine build, so v0.1.4's do not resume.
+
 ### Added
 
 - **Execution origin**: `Pod.boot({ executionOrigin })` runs the pod (engine,
@@ -19,19 +34,19 @@ every commit.
   partitioned by the embedding site, and WebKit gives the frame a tenth of the quota
   (`docs/deploy.md`, "Execution origin").
 
-- **Host processes** (experimental;: meadow, cinder, flint, finch, amber, teal,
-  fennel, cobalt, aspen, sparrow, otter, garnet): `Pod.boot({ hostExec: { node: true } })` runs
-  the `node`, `npm` and `npx` of `pod.spawn` and `pod.exec` in Workers next to the pod (in its
-  execution origin by default), on Node's own library (v22.23.5, the image's node) and webpod's
-  bindings (`@webpodjs/host-exec`): a 154-package `npm install` takes 4 to 8 s instead of 2 to 10
-  minutes. Host processes see `/workspace` live through the FS Worker, connect through the net
-  Worker (its routes, deny rules and relay), listen in the guest's port space (previews,
+- **Host processes** (experimental;: meadow, cinder, flint, finch, amber, teal, fennel,
+  cobalt, aspen, sparrow, otter, garnet): `Pod.boot({ hostExec: { node: true } })` runs the `node`,
+  `npm` and `npx` of `pod.spawn` and `pod.exec` in Workers next to the pod (in its execution origin
+  by default), on Node's own library (v22.23.5, the image's node) and webpod's bindings
+  (`@webpodjs/host-exec`): a 154-package `npm install` takes 3 to 8 s (Firefox: about 20 s) instead
+  of 2 to 10 minutes. Host processes see `/workspace` live through the FS Worker, connect through
+  the net Worker (its routes, deny rules and relay), listen in the guest's port space (previews,
   `pod.fetch` and the guest's `localhost` reach them), and start node children, `fork()` children
   with IPC, `worker_threads` threads and unix sockets as host processes too; esbuild, rollup,
   rolldown and lightningcss run as their wasm builds, and any other program runs in the guest with
-  its stdio, exit code and signals. A process that meets something host mode cannot do runs again
-  in the guest when nothing visible happened yet, else exits with code 70 (`pod.hostExec`'s
-  `fallback` event); `pod.hostExec` has its `status` and an `enabled` switch. Release assets
+  its stdio, exit code and signals. A process that meets something host mode cannot do runs again in
+  the guest when nothing visible happened yet, else exits with code 70 (`pod.hostExec`'s `fallback`
+  event); `pod.hostExec` has its `status` and an `enabled` switch. Release assets
   `webpodjs-host-exec-<version>.tgz` and `webpod-npm-tree-<version>.bin` (`docs/host-exec.md`:
   options, differences from node, known gaps, numbers).
 
@@ -146,14 +161,14 @@ every commit.
   `jest-worker`: its test files run in `vm` contexts) to the guest; `AsyncLocalStorage` across
   `await` and ES module graphs with an import cycle fall back to it too. Host processes have no `vm`
   contexts before 0.3.0, and a tool that catches the error does not fall back: vitest's `jsdom`
-  environment fails on the host (its `happy-dom` one works), so use `happy-dom` or list `vitest` in
-  the project's `.webpod/host-exec.json` to run such tests in the guest. Host processes and the
-  guest's processes cannot connect to each other's unix sockets.
+  environment fails on the host (its `happy-dom` one works), so use `happy-dom`; listing `vitest` in
+  the project's `.webpod/host-exec.json` runs it in the guest, where a `jsdom` worker can take
+  longer to start than vitest's 60 s (`Timeout waiting for worker to respond`). Host processes and
+  the guest's processes cannot connect to each other's unix sockets.
 - **Host processes: sass-embedded runs its compiler in the guest**: its compiler is a native
-  program (Dart Sass on the Dart VM), which a host process starts in the guest. Its asynchronous
-  API (`compileAsync`, `compileStringAsync`, which vite and sass-loader use) works, more slowly
-  (Playwright's Chromium: a vite build with one SCSS file takes 7.7 s, 3.7 s with `sass`); its
-  synchronous API (`compile`, `compileString`) hangs. Install `sass` for the synchronous API.
+  program (Dart Sass on the Dart VM), which a host process starts in the guest, so sass-embedded
+  works more slowly than `sass` (Playwright's Chromium: a vite build with one SCSS file takes
+  7.7 s, 3.7 s with `sass`; each start of the compiler, as a `compileString` does, about 4.5 s).
   0.3.0 loads `sass` in place of `sass-embedded` on the host.
 - **Host processes in Safari and Firefox: V8's stack trace API is emulated**:
   `Error.prepareStackTrace` gets CallSites and `Error.captureStackTrace` works there too (depd,

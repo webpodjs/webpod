@@ -153,6 +153,16 @@ async function run(m) {
       const n = new DataView(boot.ctl).getUint32(8, true);
       out(1, td.decode(new Uint8Array(boot.ctl, 12, n).slice()) + "\n");
     }
+    else if (op === "asset") {
+      // worker.js host.codecWasm: a file next to the Worker, fetched by the controller; its JSON and the bytes' hex.
+      const ctl = new Int32Array(boot.ctl, 0, 2);
+      Atomics.store(ctl, 0, 0);
+      parentPort.postMessage({ type: "asset", name: x[0] });
+      while (Atomics.load(ctl, 0) === 0) Atomics.wait(ctl, 0, 0);
+      const n = new DataView(boot.ctl).getUint32(8, true);
+      const r = JSON.parse(td.decode(new Uint8Array(boot.ctl, 12, n).slice()));
+      out(1, JSON.stringify(r) + (r.size ? " " + Buffer.from(new Uint8Array(boot.ctl, 12 + n, r.size)).toString("hex") : "") + "\n");
+    }
     else if (op === "unix-connect") {
       // ["unix-connect", key, "hold"?]: what the listener sends until its FIN; held: then until it is gone.
       const id = Math.random();

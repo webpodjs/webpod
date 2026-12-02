@@ -23,27 +23,28 @@ function indexSources(bytes) {
   return sab;
 }
 
-export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/worker.js", network = null, netWorkerUrl = "/net-worker/worker.js", tree = null, options = null, cpus = null } = {}) {
+export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/worker.js", network = null, netWorkerUrl = "/net-worker/worker.js", tree = null, options = null, tmp = false, cpus = null } = {}) {
   // tree: the read-only tree at / (src/ro-tree.js), one shared copy for every process.
   let sharedTree = null;
   if (tree) { sharedTree = new SharedArrayBuffer(tree.byteLength); new Uint8Array(sharedTree).set(new Uint8Array(tree)); }
   const fsw = new Worker(new URL("./p9-mem.js", import.meta.url), { type: "module" });
-  const reply = (type) => new Promise((resolve, reject) => {
-    const h = ({ data }) => { if (data.type === type || data.type === "error") { fsw.removeEventListener("message", h); data.type === "error" ? reject(new Error(data.message)) : resolve(data); } };
-    fsw.addEventListener("message", h);
+  const reply = (type, server = fsw) => new Promise((resolve, reject) => {
+    const h = ({ data }) => { if (data.type === type || data.type === "error") { server.removeEventListener("message", h); data.type === "error" ? reject(new Error(data.message)) : resolve(data); } };
+    server.addEventListener("message", h);
   });
-  let chain = Promise.resolve();
-  const session = () => {
+let chain = Promise.resolve(), nextClient = 0;
+  const session = (server = fsw) => {
+    const client = "s" + ++nextClient;
     const p = chain.then(async () => {
       const memory = new SharedArrayBuffer(GEN + 64);
       initRing(memory, REQ, CAP);
       initRing(memory, REP, CAP);
       // The session's event stream (fs.watch): one end to the server, the other to the process's mount.
       const events = new MessageChannel();
-      const done = reply("attached");
-      fsw.postMessage({ type: "attach", memory, req: REQ, rep: REP, gen: GEN, events: events.port1, eventSeq: GEN + 4, quiet: GEN + 8 }, [events.port1]);
+      const done = reply("attached", server);
+      server.postMessage({ type: "attach", memory, req: REQ, rep: REP, gen: GEN, client, events: events.port1, eventSeq: GEN + 4, quiet: GEN + 8 }, [events.port1]);
       await done;
-      return { session: { memory, req: REQ, rep: REP, gen: GEN, eventSeq: GEN + 4, quiet: GEN + 8, append: true }, events: events.port2 };
+      return { client, session: { memory, req: REQ, rep: REP, gen: GEN, eventSeq: GEN + 4, quiet: GEN + 8, append: true }, events: events.port2 };
     });
     chain = p.then(() => {}, () => {});
     return p;
@@ -51,6 +52,14 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
   const seeded = reply("seeded");
   fsw.postMessage({ type: "seed", files, dirs });
   await seeded;
+  // tmp: a writable /tmp of its own (the node-fast image's webpod-tmp share), an empty in-memory server.
+  let tmpServer = null;
+  if (tmp) {
+    tmpServer = new Worker(new URL("./p9-mem.js", import.meta.url), { type: "module" });
+    const done = reply("seeded", tmpServer);
+    tmpServer.postMessage({ type: "seed", files: {}, dirs: [] });
+    await done;
+  }
 
   // node-lib.json once for the page, shared with child processes (top-level ones fetch it themselves: both
   // ways of the boot message are used).
@@ -115,6 +124,7 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
       else if (m.type === "trace") traces.push(Math.round(performance.now()) + " [" + m.pid + "] " + m.text);
       else if (m.type === "listen") listen(netId, m, ctl);
       else if (m.type === "crypto") webcrypto(m.calls).then((r) => answerCtl(ctl, r) || answerCtl(ctl, { error: { name: "NotSupportedError", message: "a WebCrypto result larger than ctl" } }));
+      else if (m.type === "asset") asset(m.name).then((b) => answerCtl(ctl, { size: b.length }, b) || answerCtl(ctl, { error: "larger than ctl" }), (e) => answerCtl(ctl, { error: String(e?.message ?? e) }));
       else if (m.type === "unlisten") { const p = listens.get(m.req); listens.delete(m.req); if (p !== undefined) netw?.postMessage({ type: "host-unlisten", id: netId, port: p }); }
       else if (typeof m.type === "string" && m.type.startsWith("unix-")) unix(w, m, ctl);
       else if (m.type === "thread") threads.set(m.tid, startNode({ argv: [EXEC, ...(m.execArgv ?? [])], env: m.env ?? {}, cwd: m.cwd, pid: spec.pid, ppid: spec.ppid, thread: m }, m.port, null));
@@ -131,20 +141,30 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
       net = ch.port2;
       w.addEventListener("message", ({ data: m }) => { if (m.type === "exit") netw.postMessage({ type: "host-socket-close", id: netId }); });
     }
-    const mount = { prefix: "/workspace", ...(await session()) };
+    // Its sessions end with it (exit, fallback or its Worker ended), as the SDK's controller detaches a retired Worker's.
+    const { client, ...s } = await session();
+    const tmp = tmpServer ? await session(tmpServer) : null;
+    let detached = false;
+    const detach = () => { if (!detached) { detached = true; fsw.postMessage({ type: "detach", client }); if (tmp) tmpServer.postMessage({ type: "detach", client: tmp.client }); } };
+    w.addEventListener("message", ({ data: m }) => { if (m.type === "exit" || m.type === "fallback") detach(); });
+    const terminate = w.terminate.bind(w);
+    w.terminate = () => { detach(); terminate(); };
+    const mount = { prefix: "/workspace", ...s };
+    const mounts = [mount, ...(tmp ? [{ prefix: "/tmp", session: tmp.session, events: tmp.events }] : [])];
     const thread = spec.thread ? { thread: { tid: spec.thread.tid, name: spec.thread.name } } : {};
-    w.postMessage({ type: "boot", protocol: 1, mounts: [mount], ctl, pids, ...(cpus ? { cpus } : {}), ...thread, ...(spec.ppid !== 1 || indexed ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), wasmModules: { ...wasmModules }, ...(options ? { options } : {}) }, [mount.events, ...(net ? [net] : [])]);
+    w.postMessage({ type: "boot", protocol: 1, mounts, ctl, pids, ...(cpus ? { cpus } : {}), ...thread, ...(spec.ppid !== 1 || indexed ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), wasmModules: { ...wasmModules }, ...(options ? { options } : {}) }, [...mounts.map((x) => x.events), ...(net ? [net] : [])]);
     const t = spec.thread;
     const startThread = t ? { thread: { envPort: t.envPort, envBoxes: t.envBoxes, initial: t.initial, threadIds: t.threadIds, bcPrefix: t.bcPrefix, ...(t.shareEnv ? { shareEnv: t.shareEnv } : {}) } } : {};
     w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}), ...spec.shim, ...startThread }, [...(port ? [port] : []), ...(t ? [t.envPort, ...(t.initialTransfer ?? [])] : [])]);
     return w;
   };
-  // An answer a process waits for in its ctl (listen, unix-listen).
-  const answerCtl = (ctl, res) => {
+  // An answer a process waits for in its ctl (listen, unix-listen, an asset's with its bytes).
+  const answerCtl = (ctl, res, bytes) => {
     const json = te.encode(JSON.stringify(res));
-    if (12 + json.length > ctl.byteLength) return false;
+    if (12 + json.length + (bytes?.length ?? 0) > ctl.byteLength) return false;
     new DataView(ctl).setUint32(8, json.length, true);
     new Uint8Array(ctl, 12).set(json);
+    if (bytes) new Uint8Array(ctl, 12 + json.length).set(bytes);
     const flag = new Int32Array(ctl, 0, 2);
     Atomics.store(flag, 0, 1);
     Atomics.notify(flag, 0);
@@ -198,6 +218,13 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
     };
     netw.addEventListener("message", h);
     netw.postMessage({ type: "host-listen", req, id, port: m.port });
+  };
+  // An asset file next to the Worker a process asks for (worker.js host.codecWasm), as the SDK's controller fetches it.
+  const assets = new Map();
+  const asset = (name) => {
+    if (!["sqlite3.wasm", "brotli.wasm", "zstd.wasm"].includes(name)) return Promise.reject(new Error("not an asset of host-exec's"));
+    if (!assets.has(name)) assets.set(name, fetch(new URL(name, new URL(workerUrl, import.meta.url))).then(async (r) => { if (!r.ok) throw new Error("HTTP " + r.status); return new Uint8Array(await r.arrayBuffer()); }));
+    return assets.get(name);
   };
   // A host process's synchronous WebCrypto calls (impl-crypto.js webcryptoRun's, as the SDK's controller runs them).
   const WEBCRYPTO_OPS = ["importKey", "exportKey", "generateKey", "sign", "verify", "encrypt", "decrypt", "deriveBits"];
@@ -332,5 +359,7 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
     return { ...result, stdout: text(out[1]), stderr: text(out[2]), ms: Math.round(performance.now() - t0), events };
   };
   const close = () => { for (const w of workers) w.terminate(); fsw.terminate(); netw?.terminate(); };
-  return { run, close, traces, inbound };
+  // The 9P server's sessions not detached yet (the processes still running).
+  const sessions = () => { const r = reply("sessions"); fsw.postMessage({ type: "sessions" }); return r.then((x) => x.n); };
+  return { run, close, traces, inbound, sessions };
 }

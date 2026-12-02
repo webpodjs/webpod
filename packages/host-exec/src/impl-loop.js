@@ -22,8 +22,9 @@ export class Loop {
   }
   /**
    * Calls into JS from the host (a completion, a timer, data on a stream). As node's InternalCallbackScope, only
-   * the outermost one runs the tick queue: one made while JS runs (a socket's resume() delivering what it held,
-   * inside Readable.read's _read) must not run nextTicks in the middle of that JS.
+   * the outermost one runs the tick queue: one made while JS runs (a binding that calls back before it returns) must
+   * not run nextTicks in the middle of that JS. JS in a microtask runs outside any callback, where such a call would
+   * be the outermost: what a binding hands over there comes from a microtask of its own (net-client.js's resume()).
    */
   callback(fn, ...args) {
     let r;
@@ -200,6 +201,10 @@ Object.assign(impls, {
       setPromiseRejectCallback: (f) => { ctx.promiseRejectCallback = f; },
     };
   },
+  // The milestones' constants are not enumerable in node's binding (so not in node-ref): lib/internal/perf/utils.js
+  // reads performance.timeOrigin from milestones[TIME_ORIGIN_TIMESTAMP] (µs since the epoch), NaN without them
+  // (emscripten's clock_time_get then throws: @img/sharp-wasm32). Times are on now()'s clock (ms since the loop
+  // started): the origin is 0, the milestones node does not have here -1.
   performance: (ctx, b) => ({
     Histogram: HistogramHandle,
     // monitorEventLoopDelay: a timer every resolution ms that does not keep the loop alive, each tick a recordDelta.
@@ -211,6 +216,8 @@ Object.assign(impls, {
         stop: () => { if (!timer) return false; ctx.requireBuiltin("timers").clearInterval(timer); timer = null; return true; },
       });
     },
+    constants: { ...b.constants, NODE_PERFORMANCE_MILESTONE_TIME_ORIGIN_TIMESTAMP: 0, NODE_PERFORMANCE_MILESTONE_TIME_ORIGIN: 1, NODE_PERFORMANCE_MILESTONE_ENVIRONMENT: 2, NODE_PERFORMANCE_MILESTONE_NODE_START: 3, NODE_PERFORMANCE_MILESTONE_V8_START: 4, NODE_PERFORMANCE_MILESTONE_LOOP_START: 5, NODE_PERFORMANCE_MILESTONE_LOOP_EXIT: 6, NODE_PERFORMANCE_MILESTONE_BOOTSTRAP_COMPLETE: 7 },
+    milestones: Float64Array.of((hostOrigin + ctx.loop.start) * 1000, 0, -1, -1, -1, -1, -1, -1),
     now: () => ctx.loop.now(),
     getTimeOrigin: () => 0, getTimeOriginTimestamp: () => (hostOrigin + ctx.loop.start) * 1000,
     loopIdleTime: () => 0, markBootstrapComplete: () => {}, setupObservers: () => {}, installGarbageCollectionTracking: () => {}, removeGarbageCollectionTracking: () => {}, notify: () => {}, markMilestone: () => {},
