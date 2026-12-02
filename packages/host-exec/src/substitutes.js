@@ -21,6 +21,9 @@ export const EXEC = [
   // pnpm 12 runs in the guest by default.
   { test: /(?:^|\/)(?:@pnpm\/exe\.[^/]+|pnpm)\/(?:pnpm|pn)$/, pkg: (p) => p.replace(/\/[^/]+$/, "/package.json"), use: "@pnpm/wasm", bin: "dist/pnpm.mjs", optIn: "WEBPOD_HOST_PNPM_WASM" },
   { test: /(?:^|\/)(?:@pnpm\/exe\.[^/]+|pnpm)\/(?:pnpx|pnx)$/, pkg: (p) => p.replace(/\/[^/]+$/, "/package.json"), use: "@pnpm/wasm", bin: "dist/pnpx.mjs", optIn: "WEBPOD_HOST_PNPM_WASM" },
+  // ... and the one the wrapper's bin/pnpm.mjs downloads next to itself when that package is not there (corepack's
+  // pnpm/<version>/, an install whose scripts did not run), which it execs through sh -c 'exec "$@"'.
+  { test: /\/pnpm(?:\/\d[^/]*)?\/pnpm-native$/, pkg: (p) => p.replace(/\/pnpm-native$/, "/package.json"), use: "@pnpm/wasm", bin: "dist/pnpm.mjs", optIn: "WEBPOD_HOST_PNPM_WASM" },
   // TypeScript 7's tsc (Go): TypeScript's own wasip1 build of the same version, @typescript/typescript-wasip1-wasm
   // (a lib/tsc.wasm, no runner: TSGO is), which it publishes from 7.1 on; for 7.0.x, which has none, ours,
   // @webpodjs/typescript-wasip1 (the upstream tag built unmodified, the same lib/tsc.wasm: scripts/typescript-wasip1).

@@ -159,9 +159,11 @@ const isElf = (h) => h && h[0] === 0x7f && h[1] === 0x45 && h[2] === 0x4c && h[3
 export function route({ file, args, env, cwd }, { fs, execPath, wasm, substitute, listed }, depth = 0) {
   const guest = (reason) => ({ kind: "guest", file, argv: args, reason });
   if (depth > 4) return guest("nested too deep");
-  // The shell itself lives in the guest only: its name is enough.
-  if (SHELLS.has(base(file)) && args.length === 3 && args[1] === "-c") {
-    const words = simpleCommand(args[2]);
+  // The shell itself lives in the guest only: its name is enough. Its arguments after the script are $0, $1...: a simple
+  // command has no use for them, "$@" (or exec "$@") is them from $1 on (pnpm's bin/pnpm.mjs runs its native executable
+  // as sh -c 'exec "$@"' pnpm <file> <args...>).
+  if (SHELLS.has(base(file)) && args.length >= 3 && args[1] === "-c") {
+    const words = /^[ \t]*(?:exec[ \t]+)?"\$@"[ \t]*$/.test(args[2]) ? (args.length > 4 ? args.slice(4) : null) : simpleCommand(args[2]);
     if (!words) return guest("shell script");
     const r = route({ file: words[0], args: words, env, cwd }, { fs, execPath, wasm, substitute, listed }, depth + 1);
     return r.kind === "guest" ? guest(r.reason) : { ...r, via: "sh -c" };
