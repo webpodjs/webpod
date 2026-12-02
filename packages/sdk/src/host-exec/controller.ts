@@ -859,9 +859,9 @@ export class HostExecController implements HostExecSide {
       case "udp-bind":
         return void writeCtl(rec.ctl, this.#udp.bind(rec, m));
       case "udp-close":
-        return this.#udp.close(m.sid);
+        return this.#udp.close(rec, m.sid);
       case "udp-send": {
-        const r = this.#udp.route(m);
+        const r = this.#udp.route(rec, m);
         if (r && !r[0].dead) r[0].w.postMessage(r[1], [r[1].data.buffer]);
         return;
       }
@@ -1654,7 +1654,8 @@ class HostProcess implements BackendProcess {
  * The pod's host UDP ports (host-exec's src/udp-socket.js udpPorts, the same rules): a socket bound to the wildcard or
  * the loopback of its family (else EADDRNOTAVAIL), port 0 an ephemeral one (Linux's 32768 to 60999), a port taken
  * EADDRINUSE unless both have SO_REUSEADDR; a datagram goes to the socket bound to its address before one bound to the
- * wildcard, the last bound of several, a dual-stack socket's IPv4 senders IPv4-mapped.
+ * wildcard, the last bound of several, a dual-stack socket's IPv4 senders IPv4-mapped. A sid is its owner's only (another
+ * Worker's close or send of it does nothing), and only the loopback is delivered to, whatever a Worker sends.
  */
 class UdpPorts<O> {
   readonly #sockets = new Map<number, { sid: number; owner: O; family: 4 | 6; address: string; port: number; reuse: boolean; v6only: boolean }>();
@@ -1674,17 +1675,17 @@ class UdpPorts<O> {
     return { sid, port };
   }
 
-  close(sid: number): void {
-    this.#sockets.delete(sid);
+  close(owner: O, sid: number): void {
+    if (this.#sockets.get(sid)?.owner === owner) this.#sockets.delete(sid);
   }
 
   gone(owner: O): void {
     for (const [sid, s] of this.#sockets) if (s.owner === owner) this.#sockets.delete(sid);
   }
 
-  route(m: { sid: number; address: string; port: number; data: Uint8Array }): [O, UdpToWorker] | null {
+  route(owner: O, m: { sid: number; address: string; port: number; data: Uint8Array }): [O, UdpToWorker] | null {
     const from = this.#sockets.get(m.sid);
-    if (!from) return null;
+    if (from?.owner !== owner || !loopback(m.address)) return null;
     const all = [...this.#sockets.values()].filter((s) => s.port === m.port && this.#takes(s, m.address));
     const to = all.filter((s) => !wildcard(s.address)).at(-1) ?? all.at(-1);
     if (!to) return null;
@@ -1710,6 +1711,8 @@ class UdpPorts<O> {
 }
 
 const isV4 = (a: string) => !a.includes(":");
+/** The pod's loopback, where host processes' UDP goes (host-exec's udp-socket.js loopback). */
+const loopback = (a: string) => /^127\.\d+\.\d+\.\d+$/.test(a) || a === "::1" || /^::ffff:127\.\d+\.\d+\.\d+$/i.test(a);
 const wildcard = (a: string) => a === "0.0.0.0" || a === "::";
 /** An address's IPv4 part (127.0.0.1 of ::ffff:127.0.0.1), or null for IPv6. */
 const v4Part = (a: string): string | null => (isV4(a) ? a : (/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(a)?.[1] ?? null));

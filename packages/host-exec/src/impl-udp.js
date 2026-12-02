@@ -6,7 +6,9 @@
 import { impls } from "./impls.js";
 
 let udpAsyncIds = 1 << 20;
-const UV_EBADF = -9, UV_EINVAL = -22, UV_ENOSYS = -38, UV_EDESTADDRREQ = -89, UV_EISCONN = -106, UV_ENOTCONN = -107;
+const UV_EBADF = -9, UV_EINVAL = -22, UV_ENOSYS = -38, UV_EDESTADDRREQ = -89, UV_EMSGSIZE = -90, UV_EISCONN = -106, UV_ENOTCONN = -107;
+/** The largest UDP payloads: 65,535 less the IP and UDP headers (IPv6's header is not counted in its length). */
+const MAX_PAYLOAD = { 4: 65507, 6: 65527 };
 /** Linux's net.core.rmem_default / wmem_default. */
 const BUFFER = 212992;
 
@@ -69,7 +71,9 @@ Object.assign(impls, {
         else return UV_EDESTADDRREQ;
         if (this._sid === null) { const e = this._bind(family, family === 4 ? "0.0.0.0" : "::", 0, 0); if (e) return e; }
         const parts = Array.prototype.slice.call(list, 0, count);
-        const data = new Uint8Array(parts.reduce((n, p) => n + p.byteLength, 0));
+        const size = parts.reduce((n, p) => n + p.byteLength, 0);
+        if (size > MAX_PAYLOAD[family]) return UV_EMSGSIZE;
+        const data = new Uint8Array(size);
         let at = 0;
         for (const p of parts) { data.set(new Uint8Array(p.buffer, p.byteOffset, p.byteLength), at); at += p.byteLength; }
         const n = data.length, err = ctx.host.udp.send(this._sid, family, ip, port, data);

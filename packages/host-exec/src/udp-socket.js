@@ -50,9 +50,11 @@ export function udpClient({ post, call, warn }) {
 
 /**
  * The pod's host UDP ports, as its controller keeps them (the SDK's controller has the same in TypeScript; the test
- * harness uses this): bind(owner, m) -> { sid, port } | { error }, close(sid), gone(owner) (its sockets), and
- * route(m) -> [owner, udp-message] | null for a udp-send: the socket bound where it goes (one bound to that address
- * before one bound to the wildcard; of several with SO_REUSEADDR, the last bound, as Linux has it for unicast).
+ * harness uses this): bind(owner, m) -> { sid, port } | { error }, close(owner, sid), gone(owner) (its sockets), and
+ * route(owner, m) -> [owner, udp-message] | null for a udp-send: the socket bound where it goes (one bound to that
+ * address before one bound to the wildcard; of several with SO_REUSEADDR, the last bound, as Linux has it for unicast).
+ * A sid is its owner's only (another process's close or send of it does nothing), and only the loopback is delivered
+ * to, whatever a process sends (its Worker fails the rest itself).
  * A dual-stack socket (:: without IPV6ONLY) takes IPv4 too, its senders' addresses as IPv4-mapped ones.
  */
 export function udpPorts({ random = Math.random } = {}) {
@@ -90,11 +92,11 @@ export function udpPorts({ random = Math.random } = {}) {
       sockets.set(sid, { sid, owner, family, address, port, reuse: !!reuse, v6only: !!v6only });
       return { sid, port };
     },
-    close(sid) { sockets.delete(sid); },
+    close(owner, sid) { if (sockets.get(sid)?.owner === owner) sockets.delete(sid); },
     gone(owner) { for (const [sid, s] of sockets) if (s.owner === owner) sockets.delete(sid); },
-    route({ sid, address, port, data }) {
+    route(owner, { sid, address, port, data }) {
       const from = sockets.get(sid);
-      if (!from) return null;
+      if (from?.owner !== owner || !loopback(address)) return null;
       const all = [...sockets.values()].filter((s) => s.port === port && takes(s, address));
       const to = all.filter((s) => !wildcard(s.address)).at(-1) ?? all.at(-1);
       if (!to) return null;

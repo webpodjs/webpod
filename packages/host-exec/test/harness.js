@@ -158,8 +158,8 @@ let chain = Promise.resolve(), nextClient = 0;
       else if (typeof m.type === "string" && m.type.startsWith("unix-")) unix(w, m, ctl);
       // UDP between host processes (src/udp-socket.js), as the SDK's controller has it.
       else if (m.type === "udp-bind") answerCtl(ctl, udp.bind(w, m));
-      else if (m.type === "udp-close") udp.close(m.sid);
-      else if (m.type === "udp-send") { const r = udp.route(m); if (r) r[0].postMessage(r[1], [r[1].data.buffer]); }
+      else if (m.type === "udp-close") udp.close(w, m.sid);
+      else if (m.type === "udp-send") { const r = udp.route(w, m); if (r) r[0].postMessage(r[1], [r[1].data.buffer]); }
       else if (m.type === "thread") {
         if (liveThreads >= maxThreads) m.port.postMessage({ type: "exit", code: 1, error: "ERR_WORKER_INIT_FAILED", reason: "host mode runs at most " + maxThreads + " worker threads at once (hostExec.maxThreads)" });
         else { liveThreads++; threadsMax = Math.max(threadsMax, liveThreads); threads.set(m.tid, startNode({ argv: [EXEC, ...(m.execArgv ?? [])], env: m.env ?? {}, cwd: m.cwd, pid: spec.pid, ppid: spec.ppid, thread: m }, m.port, null)); }

@@ -907,7 +907,7 @@ test("UDP between host processes: ports, EADDRINUSE, a datagram to the socket bo
       }
     };
   };
-  const server = pod.spawn("node", js(["udp-bind", 4, "127.0.0.1", 0], ["udp-recv"], ["hang"]), { stdin: "" });
+  const server = pod.spawn("node", js(["udp-bind", 4, "127.0.0.1", 0], ["udp-recv"], ["udp-recv"], ["hang"]), { stdin: "" });
   const next = lines(server);
   const bound = JSON.parse(await next());
   assert.ok(bound.port >= 32768 && bound.port <= 60999, JSON.stringify(bound));
@@ -918,6 +918,17 @@ test("UDP between host processes: ports, EADDRINUSE, a datagram to the socket bo
   const r = await pod.exec("node", js(["udp-bind", 4, "0.0.0.0", 0], ["udp-send", bound.sid + 1, "127.0.0.1", bound.port, "hi"]));
   const client = JSON.parse(r.stdout);
   assert.deepEqual(JSON.parse(await next()), { sid: bound.sid, data: "hi", from: { address: "127.0.0.1", family: 4, port: client.port } });
+  // Another process's sid (the server's own): its send is dropped, its close does nothing; a datagram for another
+  // address is not handed to a socket bound to the wildcard (any), whatever a Worker sends.
+  const wild = pod.spawn("node", js(["udp-bind", 4, "0.0.0.0", 0], ["udp-recv"], ["hang"]), { stdin: "" });
+  const nextWild = lines(wild);
+  const any = JSON.parse(await nextWild());
+  const sender = JSON.parse((await pod.exec("node", js(["udp-bind", 4, "0.0.0.0", 0], ["udp-send", bound.sid, "127.0.0.1", bound.port, "spoofed"], ["udp-close", bound.sid], ["udp-send", any.sid + 1, "10.0.0.1", any.port, "outside"]))).stdout);
+  assert.equal(sender.sid, any.sid + 1);
+  await pod.exec("node", js(["udp-bind", 4, "0.0.0.0", 0], ["udp-send", any.sid + 2, "127.0.0.1", bound.port, "after"], ["udp-send", any.sid + 2, "127.0.0.1", any.port, "inside"]));
+  assert.equal(JSON.parse(await next()).data, "after");
+  assert.equal(JSON.parse(await nextWild()).data, "inside");
+  wild.kill("SIGKILL");
   // Its process killed: its port is free again.
   server.kill("SIGKILL");
   await server.exit;
