@@ -1,12 +1,13 @@
 // The pod's port of PGlite (postgres of @webpodjs/tool-postgres): PostgreSQL's protocol for many connections on
 // PGlite's one backend. A connection's messages go to PGlite in batches (to a Sync, a Flush, a simple Query), one batch
-// at a time for all connections, so that no other connection's message comes between a Parse and its Bind; a
-// connection in a transaction, or with an extended query flushed and not yet synced, is served alone until it ends,
-// the others' batches waiting (a warning in the log when they have waited 5 s). Each connection's prepared statements
-// and portals have names of its own (the backend's are everyone's: two connections' "s1" collided; its unnamed
-// statement too, which lives on from one Sync to the next), closed when it goes, as is its transaction (ROLLBACK). A COPY ... FROM STDIN goes to PGlite whole, its data with it: PGlite's
-// backend reads the data from the batch it runs, and without it there it exits (the server with it). What is still
-// every connection's: the session's settings (SET), temporary tables, LISTEN, SQL's PREPARE / DEALLOCATE (ALL).
+// at a time for all connections, so that no other connection's message comes between a Parse and its Bind; a connection
+// in a transaction, or with an extended query flushed and not yet synced, is served alone until it ends, the others'
+// batches waiting (a warning in the log when they have waited 5 s; a new connection's startup does not). Each
+// connection's prepared statements and portals have names of its own (the backend's are everyone's: two connections'
+// "s1" collided; its unnamed statement too, which lives on from one Sync to the next), closed when it goes, as is its
+// transaction (ROLLBACK). A COPY ... FROM STDIN goes to PGlite whole, its data with it: PGlite's backend reads the data
+// from the batch it runs, and without it there it exits (the server with it). What is still every connection's: the
+// session's settings (SET), temporary tables, LISTEN, SQL's PREPARE / DEALLOCATE (ALL).
 import net from "node:net";
 
 const SSL = 80877103, GSSENC = 80877104, CANCEL = 80877102, V3 = 196608;
@@ -38,7 +39,8 @@ export function serve(db, { port, host, maxConnections = 100, log = () => {} }) 
     busy = true;
     try {
       for (;;) {
-        const owner = holder(), may = (q) => !owner || (q.conn ?? q.of) === owner;
+        // (a startup, which PGlite answers with the session's parameters only, may come into another's transaction)
+        const owner = holder(), may = (q) => !owner || (q.conn ?? q.of) === owner || (q.last === "startup" && owner !== openConn);
         let i = queue.findIndex((q) => q.of && may(q));
         if (i < 0) i = queue.findIndex(may);
         if (i < 0) break;
@@ -54,14 +56,21 @@ export function serve(db, { port, host, maxConnections = 100, log = () => {} }) 
             }
           });
         } catch (e) { write(errorMessage("XX000", String(e?.message ?? e))); }
-        // A whole COPY's answer, without its CopyInResponse (the connection had ours).
+        // A whole COPY's answer, without its CopyInResponse (the connection had ours); a startup's, its ReadyForQuery
+        // in no transaction.
         if (job.whole) {
           const a = Buffer.concat(out);
-          for (let o = 0, n; o + 5 <= a.length; o += n) { n = 1 + a.readInt32BE(o + 1); if (a[o] !== 0x47) write(a.subarray(o, o + n)); }
+          for (let o = 0, n; o + 5 <= a.length; o += n) {
+            n = 1 + a.readInt32BE(o + 1);
+            if (a[o] === 0x5a && job.last === "startup") write(Buffer.from([0x5a, 0, 0, 0, 5, 0x49]));
+            else if (a[o] !== 0x47) write(a.subarray(o, o + n));
+          }
         }
-        if (job.last === "H") openConn = c;
-        else if (job.of || job.last === "S" || job.last === "Q") { if (openConn === c) openConn = null; }
-        txConn = db.isInTransaction() ? c : null;
+        if (job.last !== "startup") {
+          if (job.last === "H") openConn = c;
+          else if (job.of || job.last === "S" || job.last === "Q") { if (openConn === c) openConn = null; }
+          txConn = db.isInTransaction() ? c : null;
+        }
         job.done?.();
       }
     } finally { busy = false; }
@@ -117,7 +126,7 @@ export function serve(db, { port, host, maxConnections = 100, log = () => {} }) 
           if (code === CANCEL) { sock.end(); return; }
           if (code !== V3) { sock.end(errorMessage("08P01", "unsupported frontend protocol " + (code >> 16) + "." + (code & 0xffff))); return; }
           conn.started = true;
-          send([{ bytes: m }], "startup");
+          send([{ bytes: m }], "startup", true);
           continue;
         }
         if (conn.buf.length < 5) return;
