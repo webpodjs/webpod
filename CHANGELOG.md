@@ -309,6 +309,13 @@ every commit.
   API: 9,567 of 40,256 bytes, so pip failed). Such a response's `Content-Length` is dropped now and its body sent
   chunked, as for one whose coding the page sees; only a visible `identity` keeps it. 0.2.x has the same bug.
 
+- **hostExec in a tab that does not hold the pod's workspace runs node in the guest**: of a
+  pod in several tabs (`shareTabs`), only the tab that holds the workspace serves host sessions. In
+  another one `pod.hostExec.status` said "on" and each node spawn first booted a host Worker the FS
+  Worker refused, then ran in the guest (exit 127 with "webpod: ENOENT" where the guest has no node).
+  There it is now "unavailable" with the reason, node runs in the guest at once, and once that tab takes
+  the workspace over (the other one closed) it turns "on" for the processes started from then on.
+
 - **Host processes: a pipe's last bytes before its end are no longer lost**: a host process
   reading its stdin, or a pipe at fd 3 and up from its parent, could get EOF with the writer's last bytes
   still unread, when they came in just as it looked (after its look at the data, before its look at the

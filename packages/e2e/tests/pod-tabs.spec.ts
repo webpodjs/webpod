@@ -128,3 +128,38 @@ test('host processes of two tabs: a lock the holder\'s process left when it clos
   expect(await b.evaluate(() => (window as any).__sh('ls /workspace | grep t262'))).toBe('t262.db');
   await b.evaluate(() => (window as any).__pod.dispose());
 });
+
+// hostExec in a tab that does not hold the workspace: unavailable (another tab holds it), node in the guest at
+// once (no host Worker tried); once this tab has taken the workspace over, node on the host. The guest has node.
+test('hostExec in a tab that does not hold the workspace: node in the guest, on the host once it holds it', async ({ context, browserName }) => {
+  test.skip(!enabled, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
+  test.setTimeout(300_000);
+  const pod = `e2e-tabs-hx-${browserName}-${Date.now()}`;
+  const a = await context.newPage();
+  const ta = await open(a, pod, '&host=1');
+  expect(ta.error, ta.log).toBeUndefined();
+  const b = await context.newPage();
+  const tb = await open(b, pod, '&host=1');
+  expect(tb.error, tb.log).toBeUndefined();
+  expect(tb.storage?.workspace).toBe('shared');
+  const status = (page: Page) => page.evaluate(() => (window as any).__pod.hostExec.status as { node: string; reason?: string });
+  expect((await status(a)).node).toBe('on');
+  const sb = await status(b);
+  expect(sb.node).toBe('unavailable');
+  expect(sb.reason).toMatch(/another tab of this pod holds its workspace/);
+  const run = (page: Page) => page.evaluate(async () => {
+    const p = (window as any).__pod.spawn('node', ['-p', "require('fs').readFileSync('/workspace/hx.txt', 'utf8') + ' ' + process.version"], { stdin: '' });
+    const [stdout, st] = await Promise.all([new Response(p.stdout).text(), p.exit]);
+    return { runner: p.runner as string, code: st.code as number | null, stdout: (stdout as string).trim() };
+  });
+  await write(a, '/workspace/hx.txt', 'from a');
+  expect(await run(a)).toMatchObject({ runner: 'host', code: 0, stdout: expect.stringMatching(/^from a v\d+/) });
+  expect(await run(b)).toMatchObject({ runner: 'guest', code: 0, stdout: expect.stringMatching(/^from a v\d+/) });
+
+  // A closes: B holds the workspace, its hostExec turns on.
+  await a.close();
+  await expect.poll(async () => (await status(b)).node, { timeout: 30_000 }).toBe('on');
+  expect(await b.evaluate(() => (window as any).__pod.hostExec.enabled)).toBe(true);
+  expect(await run(b)).toMatchObject({ runner: 'host', code: 0, stdout: expect.stringMatching(/^from a v\d+/) });
+  await b.evaluate(() => (window as any).__pod.dispose());
+});
