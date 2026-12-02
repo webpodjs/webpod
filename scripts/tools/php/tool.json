@@ -1,0 +1,104 @@
+{
+  "name": "php",
+  "version": "8.4.28",
+  "revision": 1,
+  "title": "PHP",
+  "summary": "the PHP command line (php, php -S) and Composer, as php-wasm, PHP's WebAssembly build",
+  "license": "GPL-2.0-or-later AND PHP-3.01 AND MIT AND ISC AND Apache-2.0",
+  "homepage": "https://www.php.net",
+  "upstream": "php-wasm 3.1.67 (PHP 8.4.28)",
+  "source": {
+    "url": "https://registry.npmjs.org/@php-wasm/node-8-4/-/node-8-4-3.1.67.tgz",
+    "sha256": "caee787fa7993d58737b7dc486cd5b6779ac1435d919e53077bda876437831f7",
+    "integrity": "sha512-EUHI92cMrjJZPFqdaX+60dF8OG+9uczzyo1w5AhwbMxgkoa6Y+aSzTXgLTyCstk+/D1bzt5ySJf0gdrA3+xCyQ=="
+  },
+  "bundles": [
+    {
+      "name": "@php-wasm/node",
+      "version": "3.1.67",
+      "license": "GPL-2.0-or-later",
+      "source": "https://registry.npmjs.org/@php-wasm/node/-/node-3.1.67.tgz",
+      "sha256": "5a43a2b000619f4339593bf1fe7543f13c57a6ad9bf3f3bcdd32c5ada6bfc01a"
+    },
+    {
+      "name": "@php-wasm/universal",
+      "version": "3.1.67",
+      "license": "GPL-2.0-or-later",
+      "source": "https://registry.npmjs.org/@php-wasm/universal/-/universal-3.1.67.tgz",
+      "sha256": "685dd33abbe94f91a7a88318e23338a9131c9f4a153fea769c3235e9a0be20f8"
+    },
+    {
+      "name": "@php-wasm/util",
+      "version": "3.1.67",
+      "license": "GPL-2.0-or-later",
+      "source": "https://registry.npmjs.org/@php-wasm/util/-/util-3.1.67.tgz",
+      "sha256": "6be6921cbe6bb2f8e7fe0b08f31cbe1af2e8a4a62cb5b5305270648dc4d7c31e"
+    },
+    {
+      "name": "@php-wasm/logger",
+      "version": "3.1.67",
+      "license": "GPL-2.0-or-later",
+      "source": "https://registry.npmjs.org/@php-wasm/logger/-/logger-3.1.67.tgz",
+      "sha256": "5504d179ff6b64c81daf5a4236c8679ce63d035c2a5dfd114dff6488f8856611"
+    },
+    {
+      "name": "@php-wasm/stream-compression",
+      "version": "3.1.67",
+      "license": "GPL-2.0-or-later",
+      "source": "https://registry.npmjs.org/@php-wasm/stream-compression/-/stream-compression-3.1.67.tgz",
+      "sha256": "e4550a9ced711274dbae8dad595863083a77f7e48f6efb8c630fffe072a3dd3b"
+    },
+    {
+      "name": "ws",
+      "version": "8.21.0",
+      "license": "MIT",
+      "source": "https://registry.npmjs.org/ws/-/ws-8.21.0.tgz",
+      "sha256": "d08b726b3aae3a0fed5218a0d9a4b2ac8d75d4ad453a9271db55fe38e94eb4cf"
+    },
+    {
+      "name": "ini",
+      "version": "4.1.2",
+      "license": "ISC",
+      "source": "https://registry.npmjs.org/ini/-/ini-4.1.2.tgz",
+      "sha256": "f4177e3508b981ce89cc0d5ca1f16b68afec2d5751507ef9e4676aa899e5f946"
+    },
+    {
+      "name": "wasm-feature-detect",
+      "version": "1.8.0",
+      "license": "Apache-2.0",
+      "source": "https://registry.npmjs.org/wasm-feature-detect/-/wasm-feature-detect-1.8.0.tgz",
+      "sha256": "38f4cfa553680956123a8c0e5a586d54087e932d65a9c649953a0b1b83026bbc"
+    },
+    {
+      "name": "Composer",
+      "version": "2.11.3",
+      "license": "MIT",
+      "source": "https://getcomposer.org/download/2.11.3/composer.phar",
+      "sha256": "04f8b003da4e3a2459056591fbfebd02b4dc3e5adeb158616b90cf55a65113ec"
+    }
+  ],
+  "notes": [
+    "PHP 8.4.28 as php-wasm 3.1.67 (WordPress Playground's emscripten build of PHP; their npm release for node as it is, its asyncify variant), run as a node program (abi \"node\"): PHP's CLI with the real file system (each top-level directory mounted at its path), the environment, stdio and exit code of the process. Extensions: bcmath, calendar, ctype, curl, date, dom, exif, fileinfo, filter, gd, hash, iconv, imagick, json, libxml, mbstring, mysqli, mysqlnd, openssl, pcre, PDO, pdo_mysql, pdo_sqlite, Phar, random, Reflection, session, SimpleXML, soap, SPL, sqlite3, standard, tokenizer, xml, xmlreader, xmlwriter, zip, zlib and OPcache; not intl (its ICU data is 38 MB), xdebug, redis or memcached (JSPI only), pcntl, posix, sockets, sodium, gmp, bz2 or ftp.",
+    "PHP's own ini defaults, as a php without a php.ini (php-wasm's web-server settings are not used); -c, -d and PHP_INI_SCAN_DIR work. OPcache compiles to a file cache in $TMPDIR/webpod-php-opcache, which later processes reuse.",
+    "Processes (proc_open, exec, system, passthru, shell_exec, popen for reading) are node's child processes through a shell: on webpod's host they run where they can (host or guest). PHP_BINARY is the package's bin/php, so what PHP runs as itself (`PHP_BINARY -S ...`, Laravel's artisan serve, Composer's scripts) is this php. php -S and stream_socket_server listen on real ports, and connections (curl, http(s) streams, PDO mysql) are node:net's, TLS with the CAs a native PHP would trust (SSL_CERT_FILE or the system's bundle, else node's) and NODE_EXTRA_CA_CERTS'.",
+    "Not as a native PHP: no Fibers (the asyncify build has no stack switching: a script that starts one stops with a runtime error, exit 255); a server and a client of it in one PHP process do not reach each other (one thread); popen() only for reading (php-wasm runs the command to its end first; `vendor.mjs` makes pclose(), exec(), system() and passthru() return its exit code, which php-wasm lost); putenv() is not seen by child processes; file locks (flock, SQLite's) are kept only within the process, so two PHP processes writing one SQLite database are not kept apart; PHP_OS_FAMILY is \"Unknown\" (PHP_OS is Linux).",
+    "The libraries are php-wasm's, some old: OpenSSL 1.1.1t (out of support since 2023) under curl 7.69.1 and PHP's openssl, libxml2 2.9.10, zlib 1.2.13, libzip 1.9.2, SQLite 3.51.0, GD 2.3.3, Oniguruma 6.9.10, PCRE2 10.44: a newer php-wasm release brings newer ones (a new version of this package).",
+    "composer is Composer 2.11.3's phar on this php: install, update and require from Packagist (over the network) and from path repositories; vcs repositories and dist zips need git and unzip, which run in the guest when it has them.",
+    "GPL-2.0-or-later (php-wasm): the complete source is `webpodjs-tool-php-<version>-source.tar` (WordPress Playground's tag v3.1.67, whose packages/php-wasm/compile builds the wasm, PHP 8.4.28's release tarball and this recipe), made by the same build and published with the package."
+  ],
+  "webpod": {
+    "abi": "node",
+    "commands": {
+      "php": {
+        "main": "lib/php.mjs"
+      },
+      "composer": {
+        "main": "lib/composer.mjs"
+      }
+    },
+    "needs": {
+      "stdin": true,
+      "net": true
+    }
+  }
+}
