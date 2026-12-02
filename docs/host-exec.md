@@ -464,7 +464,11 @@ The task that closes one updates this list when it is merged:
   processes on it (SQLite's, above): the lock its processes left when it closed goes to the next holder's.
   3.x's locks (`attemptLock`, `unlock`) and user shared buffers (`getUserSharedBuffer`, the `committed` event) are
   a thread's own (natively its process's, across its threads), and its `instructedWrite` (timestamps) is not
-  supported; `getAsync` reads on a later turn of the thread (natively in a thread of lmdb's).
+  supported; `getAsync` reads on a later turn of the thread (natively in a thread of lmdb's), and its value is a
+  copy of its own (natively a view of a 256 KB buffer, a new one for every 256 KB of values read, kept until the
+  process ends: memory that grows with the reads). A `getAsync` of a key that is not there throws an uncaught
+  MDB_NOTFOUND (natively a segfault: lmdb's JS has no branch for it, its callback's `lmdbError` throws); for keys
+  that may be missing use `get` or `getMany`.
 - A sort whose comparator is not consistent orders as the engine's sort does: gatsby's
   `reorderHeadComponents` (-1 when only the first is a `<meta>`, else 0) leaves a page's `<meta>` tags after
   its inline styles in Firefox (Chromium and WebKit move them first, as node does).
