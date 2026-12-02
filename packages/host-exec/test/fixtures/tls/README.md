@@ -23,6 +23,6 @@ the binary runs in the guest (execSync), and the download needs the CORS proxy (
 headers); when it fails next serves http (driver.js mkcert).
 
 The page's side (previews: plaintext HTTP/1.1 from the net Worker) is in test/net-cases.js (net-listen-https,
-net-listen-http2-http1, net-listen-tls). vite-basic-ssl/verify.cjs has clients in the pod that check the server's
-certificate (none, or the plugin's as their ca) print what they got, as native node does: compat
-case https-verify runs it in a pod.
+net-listen-http2-http1, net-listen-tls). vite-basic-ssl/verify.cjs: clients in the pod that check the server's
+certificate (none, or the plugin's as their ca) and print what they got, as native node does;
+compat case https-verify runs it in a pod.
