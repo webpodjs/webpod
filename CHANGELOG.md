@@ -82,6 +82,13 @@ every commit.
   own files. Previews on a preview origin that previews share, and on the app's origin, keep the
   prefix (`docs/deploy.md`, "Paths in a preview").
 
+- **Host processes: DNS records other than A and AAAA fail as in the guest**:
+  `dns.resolveSrv`, `resolveTxt`, `resolveMx` and the others threw `ERR_WEBPOD_HOST_UNSUPPORTED`
+  on the host, usually after the process had done something visible, so it exited 70 (a
+  `mongodb+srv://` connection string). The pod has no resolver for those records yet, the guest's
+  DNS answers them with no data: they fail with node's `ENODATA` error now (`dns.reverse` with
+  `ENOTFOUND`), as in the guest (`docs/host-exec.md`, "Known gaps").
+
 ## v0.2.1 (2026-12-02)
 
 A fix release for host processes and the `node` images. In the guest, `next build` and `next dev`
