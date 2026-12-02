@@ -1,5 +1,6 @@
 // A process killed in a write transaction: the next writer gets the lock, the transaction is not there.
-const { open } = require("lmdb");
+// LMDB: the package (lmdb28, lmdb3: package.json's aliases of 2.8.5 and 3.5.9), lmdb (2.5.3) without it.
+const { open } = require(process.env.LMDB || "lmdb");
 const { fork } = require("child_process");
 const fs = require("fs");
 const [dir, role = "parent"] = process.argv.slice(2);

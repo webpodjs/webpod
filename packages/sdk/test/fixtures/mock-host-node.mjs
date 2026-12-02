@@ -210,7 +210,14 @@ async function run(m) {
       let wake = null;
       ctl.port1.on("message", (e) => { ctlMsgs.push(e); wake?.(); });
       const nextCtl = () => (ctlMsgs.length ? Promise.resolve(ctlMsgs.shift()) : new Promise((r) => (wake = () => { wake = null; r(ctlMsgs.shift()); })));
+      // (a refused thread's environment port is closed by the controller: envClosed)
+      let envClosed = false;
+      env.port1.once("close", () => { envClosed = true; });
       const answer = await Promise.race([new Promise((r) => env.port1.once("message", r)), nextCtl().then((e) => ({ refused: e }))]);
+      if (answer.refused) {
+        for (let i = 0; i < 100 && !envClosed; i++) await new Promise((r) => setTimeout(r, 10));
+        answer.envClosed = envClosed;
+      }
       out(1, JSON.stringify(answer) + "\n");
       if (!answer.refused && x[0] !== "hang") {
         out(1, JSON.stringify(await nextCtl()) + "\n");

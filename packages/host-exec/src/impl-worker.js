@@ -17,6 +17,8 @@ import { linkModule } from "./esm-link.js";
 import { lightThread, threadEnv } from "./substitutes.js";
 
 const EXIT_TERMINATED = 1;
+// The realm's (node's bootstrap replaces navigator).
+const FIREFOX = /\bFirefox\//.test(globalThis.navigator?.userAgent ?? "");
 const FENCE_MS = 2000;
 
 // A light thread's node:worker_threads (what LIGHT_BOOT set up for it). (No line of this file starts with export:
@@ -104,8 +106,11 @@ Object.assign(impls, {
         this.ctl = ctl.port1;
         host.threadStarted?.(this.#tid);
         const e = this.#envPort;
-        // node's LOAD_SCRIPT (and what else was sent so far) goes with the start.
-        const initial = ctx.takeHeld(this.messagePort);
+        // node's LOAD_SCRIPT (and what else was sent so far): on the environment port now, its ports with the start
+        // (impl-messaging.js sendHeld), so that workerData's SharedArrayBuffers do not go through the controller's realm
+        //; on Firefox all with the start (takeHeld): a message posted there to a port on its way goes once this
+        // thread's event loop runs, which a parent blocked in Atomics.wait until its thread answers does not get to.
+        const initial = FIREFOX ? ctx.takeHeld(this.messagePort) : ctx.sendHeld(this.messagePort);
         host.startThread({ tid: this.#tid, name: this.#name, env: this.#env, shareEnv: this.#env === null, execArgv: this.#execArgv, nodeOptions: this.#nodeOptions, envPort: e.port, envBoxes: { id: e.id, inbox: e.inbox, outbox: e.outbox }, initial, port: ctl.port2 });
       }
       stopThread() {

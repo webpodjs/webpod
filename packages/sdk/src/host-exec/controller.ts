@@ -31,6 +31,13 @@ export interface HostSessions {
    * a session of each per process. None: those paths are the read-only tree's.
    */
   readonly shares?: readonly { prefix: string; open(client: string, identity: HostIdentity): Promise<HostSession> }[];
+  /**
+   * false while another tab of the pod holds the workspace (shareTabs): sessions open only in the tab that holds it,
+   * which this one becomes when that tab goes (onHeld). Absent: always held.
+   */
+  held?(): boolean;
+  /** Called once this tab holds the workspace (it took it over); returns the unsubscribe. */
+  onHeld?(listener: () => void): () => void;
 }
 
 /** Host processes' sockets, on the net Worker (same routes and deny rules as the guest's). */
@@ -168,6 +175,8 @@ const ESRCH = 3;
 const EINVAL = 22;
 const EXIT_FALLBACK = 70;
 const BOOT_TIMEOUT_MS = 30000;
+/** HostExecStatus.reason in a tab of a pod whose workspace another tab holds. */
+const HELD_BY_ANOTHER_TAB = "another tab of this pod holds its workspace (shareTabs), whose host sessions only that tab serves";
 
 const te = new TextEncoder();
 
@@ -281,6 +290,12 @@ export class HostExecController implements HostExecSide {
   /** The asset files the processes asked for (HOST_ASSETS), fetched once for the page. */
   readonly #assets = new Map<string, Promise<Uint8Array>>();
   #disposed = false;
+  /** What `enabled` was set to (applied when host processes can start: this tab took the workspace over). */
+  #wanted = true;
+  /** Waiting for this tab to hold the workspace (its unsubscribe). */
+  #offHeld: (() => void) | null = null;
+  /** Told when `status` changes (an execution origin's mirror of it). */
+  readonly #statusListeners = new Set<(s: HostExecStatus) => void>();
 
   private constructor(backend: PodBackend, options: HostExecOptions, status: HostExecStatus) {
     this.#backend = backend;
@@ -310,23 +325,54 @@ export class HostExecController implements HostExecSide {
     if (local.length > 0) return off("unavailable", `the workspace keeps ${local.join(", ")} on the guest's data disk (fsWorker workspace.localPaths: [] for hostExec)`);
     const reason = await (options.preflight ?? hostPreflight)();
     if (reason) return off("unavailable", reason);
+    const sessions = backend.hostSessions;
+    if (sessions.held?.() === false) {
+      // Another tab of the pod holds the workspace (shareTabs), which serves host sessions to none other: node runs in
+      // the guest here until this tab takes it over.
+      const c = new HostExecController(backend, options, { node: "unavailable", reason: HELD_BY_ANOTHER_TAB, runners: [] });
+      c.#log("info", `host-exec: ${HELD_BY_ANOTHER_TAB}: node runs in the guest until this tab takes it over`);
+      if (backend.hostMode) {
+        c.#shim = new ShimBridge(c, backend.hostMode);
+        void c.#announce();
+      }
+      c.#offHeld =
+        sessions.onHeld?.(() => {
+          c.#offHeld?.();
+          c.#offHeld = null;
+          void c.#start().catch((e) => c.#log("warn", `host-exec: ${(e as Error).message}`));
+        }) ?? null;
+      return c;
+    }
     const c = new HostExecController(backend, options, { node: "on", runners: ["node"] });
-    if (!backend.hostSessions.shares?.length) c.#log("info", "host-exec: the image declares no host shares (webpod-home, webpod-tmp): $HOME and /tmp are read-only to host processes");
-    await c._reloadTables();
-    c.#fill();
-    if (backend.hostMode) {
-      c.#shim = new ShimBridge(c, backend.hostMode);
+    await c.#start();
+    return c;
+  }
+
+  /** Host processes start from now on (at create, or once this tab holds the workspace another tab held). */
+  async #start(): Promise<void> {
+    if (this.#disposed) return;
+    if (this.#status.node !== "on") {
+      this.#status = { node: "on", runners: ["node"] };
+      this.#enabled = this.#wanted;
+      this.#log("info", "host-exec: this tab holds the workspace now: node runs on the host");
+      this.#statusListeners.forEach((l) => l(this.status));
+    }
+    if (!this.#sessions!.shares?.length) this.#log("info", "host-exec: the image declares no host shares (webpod-home, webpod-tmp): $HOME and /tmp are read-only to host processes");
+    await this._reloadTables();
+    this.#fill();
+    const hostMode = this.#backend.hostMode;
+    if (hostMode) {
+      this.#shim ??= new ShimBridge(this, hostMode);
       // Until a Worker has booted with its session (the workspace may be another tab's), the shim runs guest node.
-      const first = c.#warm[0] ?? c.#sessions!.open("probe", c._identity()).then((s) => s.close());
+      const first = this.#warm[0] ?? this.#sessions!.open("probe", this._identity()).then((s) => s.close());
       void Promise.resolve(first).then(
-        () => c.#setHostOk(true),
+        () => this.#setHostOk(true),
         (e) => {
-          c.#log("warn", `host-exec: the guest's node shim runs regular node: ${(e as Error).message}`);
-          c.#setHostOk(false);
+          this.#log("warn", `host-exec: the guest's node shim runs regular node: ${(e as Error).message}`);
+          this.#setHostOk(false);
         },
       );
     }
-    return c;
   }
 
   #setHostOk(ok: boolean): void {
@@ -362,6 +408,7 @@ export class HostExecController implements HostExecSide {
   }
 
   set enabled(on: boolean) {
+    this.#wanted = on === true;
     on = on === true && this.#status.node === "on";
     if (on === this.#enabled) return;
     this.#enabled = on;
@@ -393,10 +440,18 @@ export class HostExecController implements HostExecSide {
     return new HostProcess(this, req, route.argv, route.cwd);
   }
 
+  /** @internal `status` changed (an execution origin's mirror); returns the unsubscribe. */
+  _onStatus(listener: (s: HostExecStatus) => void): () => void {
+    this.#statusListeners.add(listener);
+    return () => this.#statusListeners.delete(listener);
+  }
+
   async dispose(): Promise<void> {
     if (this.#disposed) return;
     this.#disposed = true;
     this.#enabled = false;
+    this.#offHeld?.();
+    this.#statusListeners.clear();
     await this.#announce();
     this.#shim?.close();
     for (const q of this.#queue.splice(0)) q();
@@ -972,8 +1027,12 @@ export class HostExecController implements HostExecSide {
    * sessions; it ends with the process (#retire). Threads do not count against maxProcesses.
    */
   async #thread(parent: HostWorker, m: Extract<WorkerToPage, { type: "thread" }>): Promise<void> {
-    // As node reports a thread that could not start: 'error' (ERR_WORKER_INIT_FAILED), then 'exit' 1.
-    const refuse = (reason: string) => m.port.postMessage({ type: "exit", code: 1, error: "ERR_WORKER_INIT_FAILED", reason });
+    // As node reports a thread that could not start: 'error' (ERR_WORKER_INIT_FAILED), then 'exit' 1. Its environment
+    // port is closed, and what its parent sent on it before the start (workerData) goes now, not at a collection.
+    const refuse = (reason: string) => {
+      m.envPort.close();
+      m.port.postMessage({ type: "exit", code: 1, error: "ERR_WORKER_INIT_FAILED", reason });
+    };
     const max = this.#maxThreads;
     if (this.#threads >= max) return refuse(`host mode runs at most ${max} worker threads at once (hostExec.maxThreads)`);
     this.#threads++;
@@ -986,7 +1045,10 @@ export class HostExecController implements HostExecSide {
       throw e;
     }
     w.onRetire = () => this.#threads--;
-    if (parent.dead) return this.#retire(w);
+    if (parent.dead) {
+      m.envPort.close();
+      return this.#retire(w);
+    }
     (parent.threads ??= new Map()).set(m.tid, w);
     w.pid = parent.pid;
     w.ppid = parent.ppid;
@@ -1253,7 +1315,8 @@ export class HostExecController implements HostExecSide {
     if (m.runner === "guest") {
       if (m.input) ch.port1.postMessage({ type: "stdin", data: m.input });
       ch.port1.postMessage({ type: "stdin-end" });
-    } else if (!stdin) {
+    } else if (!stdin && m.stdio[0] !== "ignore" && m.stdio[0] !== "inherit") {
+      // No stdin for "ignore", nor for an inherited none: /dev/null's to a WASI program.
       stdin = createPipe(pow2(Math.max(1 << 16, (m.input?.length ?? 0) + 1)));
       const w = new PipeWriter(stdin);
       void (m.input ? w.write(m.input) : Promise.resolve()).then(

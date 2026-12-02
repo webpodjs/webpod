@@ -364,6 +364,33 @@ test("netWorker: the CA certificate comes from the attached Worker", async () =>
   }
 });
 
+test("fsWorker: a workspace another tab shared, then took over (workspace-held): ephemeral and onWorkspaceHeld", async () => {
+  let w = null;
+  const createWorker = () => {
+    w = {
+      onmessage: null,
+      onerror: null,
+      terminate() {},
+      postMessage(m) {
+        if (m.type === "init") queueMicrotask(() => w.onmessage({ data: { type: "volumes", devices: [{ class: "9p", id: "webpod-ws", msize: 65536, localPaths: [] }], ephemeral: { data: "locked", workspace: "shared" }, dataFresh: false } }));
+      },
+    };
+    return w;
+  };
+  const seen = [];
+  const fs = await fsWorker("mock", { podId: "p-tabs", workspace: { mountPoint: "/workspace" } }, { createWorker, onMessage: (m) => seen.push(m.type) });
+  assert.deepEqual(fs.ephemeral, { data: "locked", workspace: "shared" });
+  let held = 0;
+  const off = fs.onWorkspaceHeld(() => held++);
+  w.onmessage({ data: { type: "workspace-held" } });
+  assert.equal(held, 1);
+  assert.deepEqual(fs.ephemeral, { data: "locked", workspace: "" });
+  assert.ok(seen.includes("workspace-held"));
+  off();
+  w.onmessage({ data: { type: "workspace-held" } });
+  assert.equal(held, 1);
+});
+
 test("shared workspace: 9p device, page fs port, page changes reach the guest", { skip }, async () => {
   const { mkdirSync, writeFileSync, rmSync } = await import("node:fs");
   const other = `/tmp/webpod-host-ws-${process.pid}`;

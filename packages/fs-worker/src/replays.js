@@ -15,12 +15,14 @@
 // replays while nothing watches), and a host process must not wait for the agent's answer, a guest round trip,
 // for every file it writes (npm install). It is expected instead, and becomes pending only when the guest starts
 // to replay it (its first replay event: the file renamed to <path>.~wp, a deleted path made again); from then on
-// host operations on the path wait as the page's do. Expected replays are given up after EXPECT_TIMEOUT_MS or
-// when the agent answers past them (replayed). settle does not wait for them.
+// host operations on the path wait as the page's do. Expected replays are given up when the agent answers past them
+// (replayed) or the guest completes a later one, however long its backlog (the guest gets to them in order, and
+// skips those whose path changed again without an event); with an agent that does not answer (FsNotify), after
+// EXPECT_TIMEOUT_MS without progress. settle does not wait for them.
 
 /** Pending replays are given up after this long without progress (no agent replaying them). */
 export const REPLAY_TIMEOUT_MS = 2000;
-/** Expected (not started) replays of host changes are forgotten after this long. */
+/** Expected (not started) replays of host changes are forgotten after this long without progress, if the agent does not answer. */
 export const EXPECT_TIMEOUT_MS = 60000;
 
 /** The agent's temporary names (`<path>.~wp`): never reported. */
@@ -48,10 +50,12 @@ export class Replays {
   #pending = new Map();
   /** path -> the same, for host changes whose replay has not started (see above) */
   #expected = new Map();
-  /** { paths, read, resolve } (clear) or { upTo, resolve } (settle) */
+  /** { paths, read, resolve } (clear), { paths, children, resolve } (clearChildren) or { upTo, resolve } (settle) */
   #waiters = [];
   #seq = 0;
   #progress = -Infinity;
+  /** The agent answers its replays (replayed): expected ones wait for its answer. */
+  #answers = false;
 
   constructor(now = () => performance.now()) {
     this.now = now;
@@ -75,6 +79,7 @@ export class Replays {
     for (const [path, p] of this.#pending) if (p.seq <= seq) this.#pending.delete(path);
     for (const [path, p] of this.#expected) if (p.seq <= seq) this.#expected.delete(path);
     this.#progress = now;
+    this.#answers = true;
     this.#update(now);
   }
 
@@ -148,6 +153,16 @@ export class Replays {
   }
 
   /**
+   * Resolves once no replay of an entry of the directories `dirs` is pending; undefined if none is.
+   * What can make a directory's removal ENOTEMPTY for a moment: a deleted path made again, a file
+   * linked back while its temporary name is there too, a directory made again.
+   */
+  clearChildren(dirs) {
+    if (!this.#blocksChildren(dirs)) return undefined;
+    return new Promise((resolve) => this.#waiters.push({ paths: dirs, children: true, resolve }));
+  }
+
+  /**
    * "create" or "delete" while the replay of that page change to `path` is pending (its entry may
    * be under `<path>.~wp`, or back for a moment), else undefined.
    */
@@ -171,8 +186,15 @@ export class Replays {
     return false;
   }
 
+  #blocksChildren(dirs) {
+    for (const p of this.#pending.keys()) if (dirs.includes(p.slice(0, p.lastIndexOf("/")))) return true;
+    return false;
+  }
+
   #update(now) {
-    for (const [path, p] of this.#expected) if (now - p.at > EXPECT_TIMEOUT_MS) this.#expected.delete(path);
+    if (!this.#answers) {
+      for (const [path, p] of this.#expected) if (now - Math.max(p.at, this.#progress) > EXPECT_TIMEOUT_MS) this.#expected.delete(path);
+    }
     let first = Infinity;
     for (const [path, p] of this.#pending) {
       if (now - Math.max(p.at, this.#progress) > REPLAY_TIMEOUT_MS) this.#pending.delete(path);
@@ -182,7 +204,7 @@ export class Replays {
     const waiting = this.#waiters;
     this.#waiters = [];
     for (const w of waiting) {
-      if (w.paths ? !this.#blocks(w.paths, w.read) : first > w.upTo) w.resolve();
+      if (w.children ? !this.#blocksChildren(w.paths) : w.paths ? !this.#blocks(w.paths, w.read) : first > w.upTo) w.resolve();
       else this.#waiters.push(w);
     }
   }

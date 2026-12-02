@@ -408,7 +408,10 @@ export interface FsWorkerAttachment {
   readonly snapshots: FsSnapshots;
   readonly blocks: BlockAttachment[];
   readonly shares: ShareAttachment[];
+  /** Why storage is not persistent; its workspace becomes "" once this tab takes over the workspace it shared. */
   readonly ephemeral: FsEphemeral | null;
+  /** Called once this tab holds the workspace it shared (`ephemeral.workspace` was "shared"): it took it over. */
+  onWorkspaceHeld?(listener: () => void): () => void;
   /** Mount point of the shared workspace (9p share), if any. */
   readonly workspaceMount: string | null;
   /**
@@ -437,11 +440,22 @@ export interface FsWorkerAttachment {
 export async function fsWorker(url: string, init: Record<string, unknown>, options: DeviceWorkerOptions = {}): Promise<FsWorkerAttachment> {
   // A host session that fails after its attach (its pump) ends that session's process only.
   const sessionErrors = new Map<string, (message: string) => void>();
+  // What the init reported (its workspace "shared": another tab holds it), and who waits for this tab to hold it.
+  let ephemeral: FsEphemeral | null = null;
+  const heldListeners = new Set<() => void>();
   const worker = new DeviceWorker(url, {
     ...options,
     onClientError: (client, message) => {
       sessionErrors.get(client)?.(message);
       options.onClientError?.(client, message);
+    },
+    onMessage: (m) => {
+      // This tab took the workspace over from the one that held it.
+      if (m.type === "workspace-held") {
+        if (ephemeral) ephemeral.workspace = "";
+        for (const l of [...heldListeners]) l();
+      }
+      options.onMessage?.(m);
     },
   });
   let reply: Awaited<ReturnType<DeviceWorker["request"]>>;
@@ -453,6 +467,7 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
     throw e;
   }
   const volumes = reply.devices as FsVolume[];
+  ephemeral = (reply.ephemeral as FsEphemeral | undefined) ?? null;
   // One Worker serves every volume: stop it once no attached volume remains (detach is per volume,
   // idempotent; volumes the engine skipped detach without ever attaching).
   const live = new Set<string>();
@@ -502,7 +517,11 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
     worker,
     blocks,
     shares,
-    ephemeral: (reply.ephemeral as FsEphemeral | undefined) ?? null,
+    ephemeral,
+    onWorkspaceHeld(listener) {
+      heldListeners.add(listener);
+      return () => heldListeners.delete(listener);
+    },
     dataFresh: reply.dataFresh === true,
     workspaceMount: shares.some((s) => s.id === WORKSPACE_SHARE) ? (ws?.mountPoint ?? "/workspace") : null,
     hostShares,

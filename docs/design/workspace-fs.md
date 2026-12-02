@@ -100,7 +100,9 @@ OPFS tree would make `mv dir`, `ln` and `chmod` slow or impossible. Proposed ins
     `IN_MOVED_TO` do not watch its tree. So the SDK's `mkdir(p, { recursive: true })` makes one
     level at a time when there is a replay consumer, each replayed while still empty;
   - delete: `open(p, O_CREAT|O_EXCL)` + `unlink(p)` -> `IN_CREATE` + `IN_DELETE`; only the file
-    the replay made is unlinked (one made at `p` meanwhile stays).
+    the replay made is unlinked, still as it was made (one made at `p` meanwhile stays, and so does
+    this one once another process opened it to write or wrote to it: a host process writing `p`
+    again, which the FS Worker holds back while the replay is on).
   The agent replays the batches in order, on one thread: replays of related paths (a directory and
   a file in it, a create and a later delete) neither overlap nor swap. Agent message (@kite):
   `FsNotify { changes: [(kind u8, path str)] }`, host -> guest, no reply.
