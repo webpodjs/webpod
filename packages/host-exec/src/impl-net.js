@@ -52,12 +52,14 @@ Object.assign(impls, {
       deliver(item) { if (this.reading && this.queue.length === 0) this.emitRead(item); else this.queue.push(item); }
       emitRead(item) {
         const s = state();
-        if (typeof item === "number") { s[0] = item; this.onread?.(undefined); return; }
+        // onread in the frame the handle was made in (impl-acf.js), when it is a handle of tcp_wrap's.
+        const onread = ctx.acf ? ctx.acf.callback(this, "onread") : this.onread;
+        if (typeof item === "number") { s[0] = item; onread?.call(this, undefined); return; }
         const ab = new ArrayBuffer(item.length);
         new Uint8Array(ab).set(item);
         this.bytesRead += item.length;
         s[0] = item.length; s[1] = 0;
-        this.onread?.(ab);
+        onread?.call(this, ab);
       }
       flush() { while (this.reading && this.queue.length) this.emitRead(this.queue.shift()); }
       writeBytes(req, bytes) {

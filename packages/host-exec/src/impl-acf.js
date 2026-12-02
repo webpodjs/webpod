@@ -27,19 +27,27 @@ const WRAPPED = {
 impls.webpod_acf = (ctx) => {
   const { current, set, bind } = ctx.acfFrame;
   const on = () => ctx.acfFrame.enabled;
-  // A binding's class whose instances call back into JS: made in a frame, their callbacks run in it.
+  // A binding's class whose instances call back into JS: made in a frame, their callbacks run in it: the property
+  // reads as the callback bound to that frame, which is what the bindings call. Except onread, which reads as what was
+  // assigned (node's http agent takes its free-socket guard off by identity, handle.onread === freeSocketOnReadGuard: a
+  // wrapper left it on a reused keep-alive socket, which it then destroyed at the response); callback(o, "onread") is
+  // the bound one, which StreamBase calls (impl-net.js).
+  const bound = new WeakMap();
   const wrapClass = (C) => new Proxy(C, {
     construct(t, args, nt) {
       const o = Reflect.construct(t, args, nt), f = current();
       if (!on()) return o;
+      const mine = {};
+      bound.set(o, mine);
       for (const k of CALLBACKS) {
         if (k in o) continue;
         let v;
-        Object.defineProperty(o, k, { get: () => v, set: (fn) => { v = bind(fn, f); }, configurable: true, enumerable: false });
+        Object.defineProperty(o, k, { get: k === "onread" ? () => v : () => mine[k], set: (fn) => { v = fn; mine[k] = bind(fn, f); }, configurable: true, enumerable: false });
       }
       return o;
     },
   });
+  const callback = (o, k) => bound.get(o)?.[k] ?? o[k];
 
   // The rewrite, cached. The cache: one file per source, named by its key.
   let acorn, cacheDir, cacheOk;
@@ -82,7 +90,7 @@ impls.webpod_acf = (ctx) => {
   const withExtra = (src, module, extra) => { let ast; try { ast = parse(src, module); } catch { return src; } const e = extra(ast); return e.length ? applyEdits(src, e) : src; };
   /** The acf edits for a module whose AST another rewrite has (webpod_esm). */
   const edits = (src, ast, options) => (on() && ACF_HINT.test(src) ? acfEdits(src, ast, (c) => parse(c, false), options) : []);
-  ctx.acf = { get enabled() { return on(); }, current, set, bind, rewrite, edits, wrapClass };
+  ctx.acf = { get enabled() { return on(); }, current, set, bind, rewrite, edits, wrapClass, callback };
   return ctx.acf;
 };
 

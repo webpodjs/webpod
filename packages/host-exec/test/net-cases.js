@@ -24,6 +24,12 @@ export const netCases = (origin) => [
   { name: "net-listen-reopen", args: ["-e", script(listenReopen)], stdout: "again\n", page: [{ http: { port: 3003, target: "/" } }], pageOut: "200 second" },
   { name: "net-listen-eaddrinuse", args: ["-e", script(listenInUse)], stdout: "EADDRINUSE listen\n" },
   { name: "net-loopback-host", args: ["-e", script(loopbackHost)], stdout: "200 from the pod's localhost\n" },
+  // A kept-alive socket reused by the next request: node's agent guards a free socket's onread (freeSocketOnReadGuard)
+  // and takes the guard off by identity when it hands the socket out.
+  { name: "net-keepalive-reuse", args: ["-e", script(keepAliveReuse)], stdout: "a:200 b:200 c:200 d:200 e:200 sockets 1\n" },
+  // AsyncLocalStorage across a socket's callbacks: the client's response in the frame of the request, the server's
+  // request handler in the root frame (impl-acf.js: a handle calls back in the frame it was made in).
+  { name: "net-als-http", args: ["-e", script(alsHttp)], stdout: "server: - client: R1,R2 data: R1,R2\n" },
   { name: "net-listen-any-port", args: ["-e", script(listenAnyPort)], stdout: "true\n" },
   // Data the net Worker held while the socket was stopped (its buffer full, nobody reading) arrives inside read()'s
   // _read (readStart delivers it): node runs no nextTick in the middle of that read, which it would corrupt (yarn's
@@ -86,6 +92,33 @@ function listenInUse() {
   });
 }
 
+function alsHttp() {
+  const http = require("http"), { AsyncLocalStorage } = require("async_hooks");
+  const als = new AsyncLocalStorage(), seen = { server: [], client: [], data: [] };
+  const s = http.createServer((q, r) => { seen.server.push(als.getStore() ?? "-"); setTimeout(() => r.end("ok"), 5); }).listen(0, "127.0.0.1", async () => {
+    const port = s.address().port;
+    const get = (id) => als.run(id, () => new Promise((res) => http.get({ host: "127.0.0.1", port, path: "/", agent: false }, (r) => {
+      seen.client.push(als.getStore());
+      r.on("data", () => seen.data.push(als.getStore())).on("end", res);
+    })));
+    await Promise.all([get("R1"), get("R2")]);
+    console.log("server:", [...new Set(seen.server)].join(","), "client:", seen.client.sort().join(","), "data:", seen.data.sort().join(","));
+    s.close();
+  });
+}
+function keepAliveReuse() {
+  const http = require("http");
+  let sockets = 0;
+  const s = http.createServer((q, r) => r.end("ok")).on("connection", () => sockets++).listen(0, "127.0.0.1", async () => {
+    const agent = new http.Agent({ keepAlive: true, maxSockets: 1 }), port = s.address().port, out = [];
+    const get = (id) => new Promise((res, rej) => http.get({ host: "127.0.0.1", port, path: "/", agent }, (r) => { r.resume(); r.on("end", () => res(id + ":" + r.statusCode)); }).on("error", rej));
+    out.push(await get("a"));
+    await new Promise((r) => setTimeout(r, 20));
+    out.push(...(await Promise.all(["b", "c", "d", "e"].map(get))));
+    console.log(out.join(" "), "sockets", sockets);
+    agent.destroy(); s.close();
+  });
+}
 // A host process connects to the pod's localhost where a host process listens (here, itself): joined in the net Worker.
 function loopbackHost() {
   const http = require("http");
