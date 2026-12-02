@@ -952,8 +952,11 @@ export function lmdbBinding(ctx, version) {
   // new Uint8Array(buffer, offset, size) copies whole (offset and size are an ArrayBuffer's): each value its own, the
   // reads keeping no memory. Without the value's version (useVersions), as getAsync's offset past it is not applied;
   // a value larger than the buffer can be, in a new one (by a new id).
-  let readCallback = null, results = null, resultsId = 0;
+  let readCallback = null, results = null, resultsId = 0, resultsOff = 0;
   const RESULTS = 0x40000;
+  // (an engine without resizable ArrayBuffers: as natively, results buffers of 256 KB, a new one when one is full, kept,
+  // each value in one with its version, which getAsync's offset steps over)
+  const resizable = typeof ArrayBuffer.prototype.resize === "function", resultBuffers = new Map();
   const startRead = (address, callbackId) => later(() => {
     const { ab, off } = st.at(address), dv = new DataView(ab);
     const txn = st.get(dv.getFloat64(off, true)), env = txn.env, keySize = dv.getUint32(off + 12, true);
@@ -962,6 +965,13 @@ export function lmdbBinding(ctx, version) {
     if (!e) dv.setUint32(off, MDB_NOTFOUND >>> 0, true);
     else {
       const v = db.dup ? bytesOf(e.vals[0]) : env.store.value(e), data = env.versioned?.has(id) ? v.subarray(8) : v;
+      if (!resizable) {
+        if (!results || RESULTS - resultsOff < v.length) { results = new ArrayBuffer(Math.max(RESULTS, v.length)); resultBuffers.set(++resultsId, results); resultsOff = 0; }
+        new Uint8Array(results, resultsOff, v.length).set(v);
+        dv.setUint32(off, 1, true); dv.setUint32(off + 4, resultsId, true); dv.setUint32(off + 8, resultsOff, true); dv.setUint32(off + 12, v.length, true);
+        resultsOff = (resultsOff + v.length + 7) & ~7;
+        return readCallback?.(callbackId);
+      }
       if (!results || results.buffer.maxByteLength < data.length) {
         results?.buffer.resize(0);
         results = new Uint8Array(new ArrayBuffer(0, { maxByteLength: Math.max(RESULTS, 2 ** Math.ceil(Math.log2(data.length))) }));
@@ -1094,7 +1104,7 @@ export function lmdbBinding(ctx, version) {
     exports.enableThreadSafeCalls = () => {};
     exports.startRead = startRead;
     exports.setReadCallback = (f) => { readCallback = f; };
-    exports.getSharedBuffer = (id) => (id === resultsId ? results : undefined);
+    exports.getSharedBuffer = (id) => (!resizable ? resultBuffers.get(id) : id === resultsId ? results : undefined);
   }
   if (v3) {
     // A value's bytes from offset on replaced (in the write transaction open, else in one of its own).
