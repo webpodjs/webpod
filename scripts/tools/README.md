@@ -10,7 +10,7 @@ the manifest its runner reads, docs/host-exec.md). Each tool is a directory here
 | jq | `@webpodjs/tool-jq` | `jq` | 1.8.2 (release tarball) | MIT, ICU, BSD-2-Clause |
 | sqlite | `@webpodjs/tool-sqlite` | `sqlite3` | 3.54.1 (sqlite-autoconf) | public domain, Zlib |
 | coreutils | `@webpodjs/tool-coreutils` | `ls`, `cat`, `sort`, `sha256sum`, ... (uutils, multicall) | 0.13.0 (git tag) | MIT |
-| python | `@webpodjs/tool-python` | `python3`, `python` (CPython with zlib, bz2, lzma, sqlite3, decimal) | 3.15.2 (git tag) | PSF-2.0 and the libraries' |
+| cpython | `@webpodjs/tool-cpython` | `python3.15`, `cpython` (CPython with zlib, bz2, lzma, sqlite3, decimal; `python3` and `pip` are the Pyodide package's) | 3.15.2 (git tag) | PSF-2.0 and the libraries' |
 
 ```sh
 scripts/tools/build.sh <tool> <out> [--native]   # <out>/webpodjs-tool-<name>-<version>.tgz, <out>/SHA256SUMS

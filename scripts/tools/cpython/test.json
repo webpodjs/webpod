@@ -18,14 +18,14 @@
     {
       "name": "version",
       "cmd": [
-        "python3",
+        "python3.15",
         "--version"
       ]
     },
     {
       "name": "c",
       "cmd": [
-        "python3",
+        "python3.15",
         "-c",
         "print(sum(range(10)), 2 ** 100, [x * x for x in range(5)])"
       ]
@@ -33,7 +33,7 @@
     {
       "name": "script-args",
       "cmd": [
-        "python3",
+        "python3.15",
         "hello.py",
         "a",
         "b c",
@@ -47,7 +47,7 @@
         "sub/": ""
       },
       "cmd": [
-        "python3",
+        "python3.15",
         "../hello.py",
         "x"
       ]
@@ -55,14 +55,14 @@
     {
       "name": "package-import",
       "cmd": [
-        "python3",
+        "python3.15",
         "main.py"
       ]
     },
     {
       "name": "module-json-tool",
       "cmd": [
-        "python3",
+        "python3.15",
         "-m",
         "json.tool",
         "--sort-keys",
@@ -72,14 +72,14 @@
     {
       "name": "archives",
       "cmd": [
-        "python3",
+        "python3.15",
         "arch.py"
       ]
     },
     {
       "name": "sqlite",
       "cmd": [
-        "python3",
+        "python3.15",
         "db.py"
       ]
     },
@@ -87,12 +87,12 @@
       "name": "sqlite-reopen",
       "before": [
         [
-          "python3",
+          "python3.15",
           "db.py"
         ]
       ],
       "cmd": [
-        "python3",
+        "python3.15",
         "-c",
         "import sqlite3; print(sqlite3.connect('t.db').execute('select count(*) from t').fetchone())"
       ]
@@ -100,7 +100,7 @@
     {
       "name": "numbers",
       "cmd": [
-        "python3",
+        "python3.15",
         "nums.py"
       ]
     },
@@ -110,14 +110,14 @@
         "TZ": "UTC"
       },
       "cmd": [
-        "python3",
+        "python3.15",
         "text.py"
       ]
     },
     {
       "name": "hashes",
       "cmd": [
-        "python3",
+        "python3.15",
         "hashes.py"
       ]
     },
@@ -128,14 +128,14 @@
         "files/": ""
       },
       "cmd": [
-        "python3",
+        "python3.15",
         "../files.py"
       ]
     },
     {
       "name": "xml-email-config",
       "cmd": [
-        "python3",
+        "python3.15",
         "xmlmail.py"
       ]
     },
@@ -143,7 +143,7 @@
       "name": "exit-code",
       "code": 3,
       "cmd": [
-        "python3",
+        "python3.15",
         "-c",
         "import sys; print('out'); sys.exit(3)"
       ]
@@ -153,7 +153,7 @@
       "code": 1,
       "stderr": true,
       "cmd": [
-        "python3",
+        "python3.15",
         "err.py"
       ]
     },
@@ -162,7 +162,7 @@
       "code": 1,
       "stderr": true,
       "cmd": [
-        "python3",
+        "python3.15",
         "-c",
         "def f(:\n  pass"
       ]
@@ -171,22 +171,22 @@
       "name": "missing-script",
       "code": 2,
       "cmd": [
-        "python3",
+        "python3.15",
         "nope.py"
       ]
     },
     {
       "name": "stdlib-error",
       "cmd": [
-        "python3",
+        "python3.15",
         "-c",
         "import json\ntry:\n    json.loads('{')\nexcept json.JSONDecodeError as e:\n    print(type(e).__name__, e)"
       ]
     },
     {
-      "name": "python-alias",
+      "name": "cpython-command",
       "cmd": [
-        "python",
+        "cpython",
         "-c",
         "import sys; print(sys.version_info[:2])"
       ]
@@ -195,7 +195,7 @@
       "name": "stdin",
       "stdin": "hello\nworld\n",
       "cmd": [
-        "python3",
+        "python3.15",
         "-c",
         "import sys; print(sys.stdin.read().upper(), end='')"
       ]
@@ -204,7 +204,7 @@
       "name": "stdin-script",
       "stdin": "print(6 * 7)\n",
       "cmd": [
-        "python3",
+        "python3.15",
         "-"
       ]
     }

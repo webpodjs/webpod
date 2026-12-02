@@ -1,10 +1,10 @@
-# CPython (scripts/tools/build.sh python <out>): upstream's tag built for wasm32-wasip1 by its own Platforms/WASI
+# CPython (scripts/tools/build.sh cpython <out>): upstream's tag built for wasm32-wasip1 by its own Platforms/WASI
 # (needs a python3 >= 3.11 here, and wasmtime, which runs the build's python.wasm while it builds), with the libraries
 # the official WASI build leaves out linked in statically (zlib, bzip2, xz's liblzma, SQLite; the bundled mpdecimal
 # and expat), and the crt. Its build Python, for this machine, is built with the same libraries: it compiles the
-# standard library's bytecode and is the tests' native python3 (--native).
+# standard library's bytecode and is the tests' native python3.15 (--native).
 setup_wasmtime
-command -v python3 > /dev/null && python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' || die "python: building CPython for WASI needs a python3 >= 3.11"
+command -v python3 > /dev/null && python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' || die "cpython: building CPython for WASI needs a python3 >= 3.11"
 src=$WORK/cpython
 fetch_git https://github.com/python/cpython v3.15.2 5e58eaad7c58df58dfa8ea549c87996e01dd1077 "$src"
 
@@ -58,7 +58,7 @@ lib=$stage/lib/python3.15
 # (the configuration's paths, which sysconfig reports, without this machine's)
 grep -rlI -e "$WORK" -e "$TOOLS_CACHE" "$lib" | xargs -r sed -i -e "s#$WORK#/build#g" -e "s#$TOOLS_CACHE#/toolchain#g"
 mkdir -p "$PKG/lib/python3.15/site-packages" "$PKG/lib/python3.15/lib-dynload"
-"$build_py" "$TOOLS/python/stdlib-zip.py" "$lib" "$PKG/lib/python315.zip"
+"$build_py" "$TOOLS/cpython/stdlib-zip.py" "$lib" "$PKG/lib/python315.zip"
 cp "$lib/site-packages/README.txt" "$PKG/lib/python3.15/site-packages/README.txt"
 printf 'The extension modules of this build are built into python.wasm.\n' > "$PKG/lib/python3.15/lib-dynload/README.txt"
 mkdir -p "$PKG/licenses"
@@ -75,5 +75,5 @@ sed -n '/^\*\* The author disclaims copyright/,/^\*\*\*\*\*\*/{p;/^\*\*\*\*\*\*/
 if [ -n "$NATIVE" ]; then
   # The build Python, by its path in its build directory (where it finds the checkout's Lib: an argv[0] of "python3"
   # would have it search PATH for itself).
-  for c in python3 python; do printf '#!/bin/sh\nexec %s "$@"\n' "$build_py" > "$NATIVE/$c" && chmod +x "$NATIVE/$c"; done
+  for c in python3.15 cpython; do printf '#!/bin/sh\nexec %s "$@"\n' "$build_py" > "$NATIVE/$c" && chmod +x "$NATIVE/$c"; done
 fi
