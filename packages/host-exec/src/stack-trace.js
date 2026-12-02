@@ -29,13 +29,16 @@ const realmObjectURL = typeof URL === "function" && URL.createObjectURL ? [URL.c
 // script's frames have its URL. There, the project's own modules (not under node_modules) are loaded as blob: scripts,
 // which costs about 0.6 ms more per module: all of an npm install's would add 0.5 s in Playwright's WebKit.
 let scriptsForStacks = !!(realmImportScripts && RealmBlob && realmObjectURL) && !String(realmEval("new Error().stack\n//# sourceURL=webpod:probe")).includes("webpod:probe");
+// What finds its own file from its frames gets them there too: the bindings package (its getFileName, a native
+// addon's loader: better-sqlite3 before 13.x, its substitute impl-better-sqlite3.js) and the modules that call it.
+const framesFor = (expr, name) => name.endsWith("/node_modules/bindings/bindings.js") || (expr.includes("bindings") && /\brequire\(\s*["']bindings["']\s*\)/.test(expr));
 
 /**
  * The value of the expression `expr` evaluated in the global scope as code named `name` (its frames' file), whose
  * first line's columns are shifted by `column` (a wrapper's). Syntax errors throw as eval's.
  */
 export function evaluateAs(expr, name, column = 0, map = undefined) {
-  if (scriptsForStacks && !name.includes("/node_modules/")) {
+  if (scriptsForStacks && (!name.includes("/node_modules/") || framesFor(expr, name))) {
     const head = "self.__webpodScript = ";
     const url = realmObjectURL[0](new RealmBlob([head + expr + ";"], { type: "text/javascript" }));
     try {
