@@ -4,6 +4,17 @@ All packages, the engine and the built-in images share one version (`docs/releas
 release's notes on GitHub are its section here (`scripts/release/changelog.mjs`); `git log` has
 every commit.
 
+## Unreleased
+
+### Fixed
+
+- **A killed host process's ports are free at once**: a dev server that
+  restarts by killing its old process and starting a new one at its exit (`nest start --watch`,
+  nodemon) got EADDRINUSE in fast mode, as the net Worker kept a killed process's listens until
+  its last data came (its `bye`, which a killed process never sends) or a second. A process's
+  listens now end with its host socket, as an exit closes a listening socket; the connections it
+  accepted still get that second.
+
 ## v0.2.0 (2026-12-02)
 
 Host processes: `node`, `npm` and `npx` can run in the browser's own JavaScript engine instead of
