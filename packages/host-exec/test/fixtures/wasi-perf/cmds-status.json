@@ -1,0 +1,182 @@
+[
+ {
+  "name": "gen",
+  "args": [
+   "gen.cjs"
+  ]
+ },
+ {
+  "name": "git-init",
+  "args": [
+   "g.cjs",
+   "init",
+   "-q",
+   "-b",
+   "main"
+  ]
+ },
+ {
+  "name": "git-add",
+  "args": [
+   "g.cjs",
+   "add",
+   "."
+  ],
+  "timeoutMs": 300000
+ },
+ {
+  "name": "git-commit",
+  "args": [
+   "g.cjs",
+   "commit",
+   "-q",
+   "-m",
+   "first"
+  ],
+  "timeoutMs": 300000
+ },
+ {
+  "name": "status#1",
+  "args": [
+   "g.cjs",
+   "status",
+   "--short"
+  ]
+ },
+ {
+  "name": "rg#1",
+  "args": [
+   "rg.cjs",
+   "-c",
+   "needle"
+  ]
+ },
+ {
+  "name": "status#2",
+  "args": [
+   "g.cjs",
+   "status",
+   "--short"
+  ]
+ },
+ {
+  "name": "rg#2",
+  "args": [
+   "rg.cjs",
+   "-c",
+   "needle"
+  ]
+ },
+ {
+  "name": "status#3",
+  "args": [
+   "g.cjs",
+   "status",
+   "--short"
+  ]
+ },
+ {
+  "name": "rg#3",
+  "args": [
+   "rg.cjs",
+   "-c",
+   "needle"
+  ]
+ },
+ {
+  "name": "status#4",
+  "args": [
+   "g.cjs",
+   "status",
+   "--short"
+  ]
+ },
+ {
+  "name": "rg#4",
+  "args": [
+   "rg.cjs",
+   "-c",
+   "needle"
+  ]
+ },
+ {
+  "name": "status#5",
+  "args": [
+   "g.cjs",
+   "status",
+   "--short"
+  ]
+ },
+ {
+  "name": "rg#5",
+  "args": [
+   "rg.cjs",
+   "-c",
+   "needle"
+  ]
+ },
+ {
+  "name": "status#6",
+  "args": [
+   "g.cjs",
+   "status",
+   "--short"
+  ]
+ },
+ {
+  "name": "rg#6",
+  "args": [
+   "rg.cjs",
+   "-c",
+   "needle"
+  ]
+ },
+ {
+  "name": "status#7",
+  "args": [
+   "g.cjs",
+   "status",
+   "--short"
+  ]
+ },
+ {
+  "name": "rg#7",
+  "args": [
+   "rg.cjs",
+   "-c",
+   "needle"
+  ]
+ },
+ {
+  "name": "status#8",
+  "args": [
+   "g.cjs",
+   "status",
+   "--short"
+  ]
+ },
+ {
+  "name": "rg#8",
+  "args": [
+   "rg.cjs",
+   "-c",
+   "needle"
+  ]
+ },
+ {
+  "name": "status#9",
+  "args": [
+   "g.cjs",
+   "status",
+   "--short"
+  ]
+ },
+ {
+  "name": "rg#9",
+  "args": [
+   "rg.cjs",
+   "-c",
+   "needle"
+  ]
+ }
+]
