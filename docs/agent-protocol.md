@@ -129,11 +129,13 @@ acts as a shim when called as `node` or `webpod-hostexec`, and the guest's node 
   every shim runs the guest's node.
 - **Shim.** It runs the guest's node (`execv`, argv, env and stdin untouched) when `WEBPOD_NODE=guest`,
   `NODE_CHANNEL_FD` is set, a node option of argv or `NODE_OPTIONS` is not one host mode runs with
-  (`--inspect*`, `--prof`, `--cpu-prof`, `--jitless`, `--watch`, `--test`, `--loader`, `-i`, unknown ones,...;
+  (`--inspect*`, `--prof`, `--cpu-prof`, `--jitless`, `--check`, `--loader`, `-i`, unknown ones,...;
    `--no-maglev`, `--no-sparkplug`, `--invocation-count-for-*` are accepted and ignored by the host;
+  node:test's runner, `--test` with the `--test-*` options it passes on to its children, and watch mode,
+  `--watch` with `--watch-path` and `--watch-preserve-output`, run on the host;
   `--version`/`-v`, `--help`/`-h` and `--completion-bash` on the command line are printed by the host as node
   prints them; the SDK's `pod.spawn` and a host process's children check the same list), there is no script
-  and no `-e`/`-p` nor one of those (REPL, script on stdin), or the entry is in a fallback table
+  and no `-e`/`-p`, `--test` nor one of those (REPL, script on stdin), or the entry is in a fallback table
   (`/etc/webpod/host-exec.json`, `/workspace/.webpod/host-exec.json`,
   `$HOME/.cache/webpod/host-exec-fallback.json`: `{ "guest": [pattern] }`, a pattern with `/` a glob on
   the entry's real path, one without a package or file name). Otherwise it connects to
