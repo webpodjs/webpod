@@ -4,6 +4,19 @@ All packages, the engine and the built-in images share one version (`docs/releas
 release's notes on GitHub are its section here (`scripts/release/changelog.mjs`); `git log` has
 every commit.
 
+## Unreleased
+
+### Fixed
+
+- **Host processes: a file another process made, or one seen through a symlink, could stay missing**: a host process's stat cache answered from what it had looked up
+  before. A file a lookup had found missing stayed `ENOENT` for `open()`, `readFile` and streams
+  after another process (a child) made it, until the process changed something itself
+  (create-expo-app: "Something went wrong in downloading and extracting the project files:
+  ENOENT"); and a path through a symlink kept what it stat'ed as (missing, its size) after the
+  process made, wrote or removed the file under its directory's own name:
+  `fs.existsSync('link/f')` stayed false after `fs.writeFileSync('dir/f')`, a read of `link/f`
+  failed with `ENOENT` (pnpm's `node_modules` are links). Both follow those changes now.
+
 ## v0.2.2 (2026-12-02)
 
 A fix release for one bug of host processes: a host process that writes thousands of files at once
