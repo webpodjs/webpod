@@ -392,7 +392,9 @@ Object.assign(impls, {
     class GetNameInfoReqWrap { getAsyncId() { return (this._id ??= asyncIds++); } }
     class QueryReqWrap { getAsyncId() { return (this._id ??= asyncIds++); } }
     // dns.resolve4 / resolve6 (and Resolver's): the addresses getaddrinfo finds, as c-ares would answer A and AAAA,
-    // asynchronously (none: ENOTFOUND); TTLs 0. Other record types need a DNS server: HostUnsupported.
+    // asynchronously (none: ENOTFOUND); TTLs 0. Other record types (SRV, TXT, MX, ...): the pod has no resolver for them
+    // (the guest's DNS answers them with no data), so ENODATA, as c-ares says for a name without such records; a reverse
+    // lookup ENOTFOUND. WEBPOD_NODE_TRACE says why.
     const addressQuery = (v6) => function (req, name) {
       ctx.loop.ref();
       const done = (list) => {
@@ -404,7 +406,12 @@ Object.assign(impls, {
       else ctx.host.net.lookup(name, v6 ? 6 : 4, done);
       return 0;
     };
-    const noQuery = (q) => () => { throw ctx.unsupported?.("dns " + q) ?? new Error("dns " + q + " is not supported in host mode"); };
+    const noRecords = (q, code) => function (req, name) {
+      if (ctx.host.env?.WEBPOD_NODE_TRACE) ctx.host.write(2, "webpod: " + q + " " + name + ": " + code + ", the pod resolves A and AAAA records only\n");
+      ctx.loop.ref();
+      ctx.host.defer(() => { ctx.loop.refs--; ctx.loop.callback(() => req.oncomplete(code)); });
+      return 0;
+    };
     class ChannelWrap {
       constructor(timeout, tries) { this.servers = []; }
       getServers() { return this.servers; }
@@ -413,7 +420,8 @@ Object.assign(impls, {
       cancel() {}
       getAsyncId() { return (this._id ??= asyncIds++); }
     }
-    for (const q of ["getHostByAddr", "queryAny", "queryCaa", "queryCname", "queryMx", "queryNaptr", "queryNs", "queryPtr", "querySrv", "querySoa", "queryTlsa", "queryTxt"]) ChannelWrap.prototype[q] = noQuery(q);
+    for (const q of ["queryAny", "queryCaa", "queryCname", "queryMx", "queryNaptr", "queryNs", "queryPtr", "querySrv", "querySoa", "queryTlsa", "queryTxt"]) ChannelWrap.prototype[q] = noRecords(q, "ENODATA");
+    ChannelWrap.prototype.getHostByAddr = noRecords("getHostByAddr", "ENOTFOUND");
     ChannelWrap.prototype.queryA = addressQuery(false);
     ChannelWrap.prototype.queryAaaa = addressQuery(true);
     return {
