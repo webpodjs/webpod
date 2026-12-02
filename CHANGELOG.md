@@ -107,8 +107,20 @@ every commit.
   with its release's host-exec), and its pnpm and yarn shims run there once `corepack enable` linked
   them; that command, as any process that writes to the tree before anything visible happened, runs
   in the guest. corepack's pnpm 12 is `@pnpm/wasm` with `WEBPOD_HOST_PNPM_WASM=1`, as pnpm 12
-  installed by npm. The `node-fast` image's fallback table has `nx` (its wasm build has no
-  `WorkspaceContext`).
+  installed by npm.
+
+- **Host processes: nx**: nx 24 runs on the host, on the wasm32-wasi build in nx's
+  own package, the one its loader falls back to when no native binding loads, with two fixes: nx
+  24.1's loader registers an older build's classes ("WorkspaceContext is not a constructor"), and
+  the build's `std::process::id()` panics on WASI. nx then runs in its WebAssembly mode: no daemon
+  (a warning on stderr), no pseudo terminal or TUI, its file cache instead of its SQLite database
+  (in the guest, its database's WAL needs shared memory maps, which the 9P mounts refuse:
+  `SQLITE_IOERR_SHMMAP`), and no performance summary after a run (`docs/host-exec.md`, "Native
+  addons"). Two projects in npm workspaces, in Playwright's Chromium, WebKit and Firefox:
+  `nx show projects` 2.0, 2.7 and 2.9 s, `nx run-many -t build` 3.0, 4.4 and 4.3 s (849 s in the
+  guest, with the database in `/dev/shm`), again from nx's cache 2.4, 3.2 and 3.4 s, `nx graph
+  --file` 1.8, 2.6 and 2.6 s. The `node-fast` image's fallback table no longer sends `nx` to the
+  guest.
 
 - **DNS: SRV, TXT, MX and the other records through the relay**: with a relay, the
   pod resolves the DNS records other than A and AAAA, for the guest (`dig`, `nslookup -type=srv`,

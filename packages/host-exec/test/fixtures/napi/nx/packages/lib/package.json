@@ -1,0 +1,8 @@
+{
+  "name": "@ws/lib",
+  "version": "1.0.0",
+  "main": "dist/index.js",
+  "dependencies": {
+    "left-pad": "1.3.0"
+  }
+}

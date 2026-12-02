@@ -1,0 +1,111 @@
+[
+ {
+  "name": "links",
+  "args": [
+   "-e",
+   "const fs=require('fs');fs.mkdirSync('node_modules/@ws',{recursive:true});for(const p of ['lib','app']){try{fs.lstatSync('node_modules/@ws/'+p)}catch{fs.symlinkSync('../../packages/'+p,'node_modules/@ws/'+p)}}console.log(fs.realpathSync('node_modules/@ws/lib').endsWith('/packages/lib'))"
+  ]
+ },
+ {
+  "name": "show",
+  "args": [
+   "node_modules/nx/dist/bin/nx.js",
+   "show",
+   "projects"
+  ],
+  "env": {
+   "NX_DAEMON": "false"
+  },
+  "timeoutMs": 300000,
+  "compare": "code",
+  "verbose": true
+ },
+ {
+  "name": "run-many",
+  "args": [
+   "node_modules/nx/dist/bin/nx.js",
+   "run-many",
+   "-t",
+   "build",
+   "--output-style=static"
+  ],
+  "env": {
+   "NX_DAEMON": "false"
+  },
+  "timeoutMs": 300000,
+  "compare": "code",
+  "verbose": true
+ },
+ {
+  "name": "outputs",
+  "args": [
+   "-e",
+   "const fs=require('fs');console.log(fs.readFileSync('packages/app/out.txt','utf8').trim(), fs.readdirSync('packages/lib/dist').join(','))"
+  ]
+ },
+ {
+  "name": "run-many-cached",
+  "args": [
+   "node_modules/nx/dist/bin/nx.js",
+   "run-many",
+   "-t",
+   "build",
+   "--output-style=static"
+  ],
+  "env": {
+   "NX_DAEMON": "false"
+  },
+  "timeoutMs": 300000,
+  "compare": "code",
+  "verbose": true
+ },
+ {
+  "name": "cached",
+  "args": [
+   "-e",
+   "const r=require('child_process').spawnSync(process.execPath,['node_modules/nx/dist/bin/nx.js','run-many','-t','build','--output-style=static'],{encoding:'utf8',env:{...process.env,NX_DAEMON:'false'}});console.log(r.status, r.stdout.split('\\n').map((l)=>l.trim()).filter((l)=>/^> nx run|from the cache|Successfully ran/.test(l)).sort().join('\\n'))"
+  ],
+  "timeoutMs": 300000
+ },
+ {
+  "name": "graph",
+  "args": [
+   "node_modules/nx/dist/bin/nx.js",
+   "graph",
+   "--file=graph.json"
+  ],
+  "env": {
+   "NX_DAEMON": "false"
+  },
+  "timeoutMs": 300000,
+  "compare": "code",
+  "verbose": true
+ },
+ {
+  "name": "graph-nodes",
+  "args": [
+   "-e",
+   "const g=require('./graph.json').graph;console.log(Object.keys(g.nodes).sort().join(' '), JSON.stringify(g.dependencies['@ws/app'].map(d=>d.target)))"
+  ]
+ },
+ {
+  "name": "show-sorted",
+  "args": [
+   "-e",
+   "const r=require('child_process').spawnSync(process.execPath,['node_modules/nx/dist/bin/nx.js','show','projects'],{encoding:'utf8',env:{...process.env,NX_DAEMON:'false'}});console.log(r.status, r.stdout.split('\\n').map((l)=>l.trim()).filter((l)=>/^@ws\\//.test(l)).sort().join('\\n'))"
+  ],
+  "timeoutMs": 300000
+ },
+ {
+  "name": "show-daemon",
+  "args": [
+   "node_modules/nx/dist/bin/nx.js",
+   "show",
+   "projects"
+  ],
+  "env": {},
+  "timeoutMs": 300000,
+  "compare": "code",
+  "verbose": true
+ }
+]

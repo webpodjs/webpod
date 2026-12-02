@@ -73,6 +73,10 @@ export const NAPI = [
   // sharp: no substitute here, its own loader goes on to @img/sharp-wasm32 (emnapi; npm installs it on every
   // platform) when the native addon does not load; null spares the registry lookup of the napi-rs rule below.
   [/\/@img\/sharp-[^/]+\/lib\/sharp-[^/]+\.node$/, null],
+  // nx (napi-rs, no @nx/nx-wasm32-wasi): the wasm32-wasi build in nx's own package (dist/src/native/nx.wasi.cjs), which
+  // nx's loader falls back to, as on StackBlitz, here with its registrations and std::process::id fixed (impl-napi.js
+  // NX_WASI). The platform package's addon, or its copy in nx's native file cache (<version>-<hash>-nx.<target>.node).
+  [/\/(?:[^/]*-)?nx\.(?:linux|darwin|win32|freebsd|android)-[^/]+\.node$/, null, null, "nx"],
 ];
 
 // Any other napi-rs addon: napi-rs publishes a package per platform, <name>-<platform>-<arch>[-<abi>], and
@@ -85,8 +89,9 @@ const PLATFORM = /-(?:linux|darwin|win32|freebsd|android|openharmony)-(?:x64|arm
 // thread serves, and which start once it has returned to its event loop (a nested Worker does not start while its
 // parent is blocked). An addon whose synchronous calls block on threads that it starts then, or that read files,
 // would deadlock: these have their threads as worker_threads threads instead (its own node thread script, each a
-// host node thread with its own file system; slower to start). @tailwindcss/oxide: Scanner.scan() (rayon).
-export const NAPI_THREADS_NODE = ["@tailwindcss/oxide-wasm32-wasi"];
+// host node thread with its own file system; slower to start). @tailwindcss/oxide: Scanner.scan() (rayon); nx (its own
+// build, NAPI above): new WorkspaceContext(), which hashes the workspace's files (rayon).
+export const NAPI_THREADS_NODE = ["@tailwindcss/oxide-wasm32-wasi", "nx"];
 
 /** The napi-rs wasm build of a platform package (by its name), or null. */
 export const napiRsWasm = (name) => (PLATFORM.test(name) ? name.replace(PLATFORM, "-wasm32-wasi") : null);
