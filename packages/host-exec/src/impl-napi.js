@@ -658,11 +658,16 @@ function threadLoad(ctx) {
 function napiRsNodeWorker(ctx) {
   const { Worker } = ctx.requireBuiltin("worker_threads");
   const { pathToFileURL } = ctx.requireBuiltin("url");
+  const { Module } = ctx.requireBuiltin("internal/modules/cjs/loader");
   return class extends Worker {
     #load = threadLoad(ctx);
     constructor(file, options) {
       const url = JSON.stringify(pathToFileURL(String(file)).href);
-      super("const w = process.emitWarning; process.emitWarning = () => {}; import(" + url + ").finally(() => { process.emitWarning = w; });", { ...options, eval: true });
+      // The require() resolutions this process made to files of the thread script's package (its runtime's, which the
+      // loader loaded), the thread's for the same requests from the same modules: each is a few 9P round trips.
+      const dir = String(file).slice(0, String(file).lastIndexOf("/") + 1);
+      const known = Object.fromEntries(Object.entries(Module._pathCache).filter(([, f]) => typeof f === "string" && f.startsWith(dir)));
+      super("Object.assign(require(\"module\")._pathCache, " + JSON.stringify(known) + "); const w = process.emitWarning; process.emitWarning = () => {}; import(" + url + ").finally(() => { process.emitWarning = w; });", { ...options, eval: true });
       this.on("message", (d) => this.#load.got(d));
       this.on("error", () => this.#load.done());
       this.on("exit", () => this.#load.done());
