@@ -162,7 +162,38 @@
  	 * After we redirect standard output, we won't be able to use an ioctl
 --- a/run-command.c
 +++ b/run-command.c
-@@ -1987,6 +1987,10 @@
+@@ -685,6 +685,30 @@
+ 	 * In case of errors we must keep the promise to close FDs
+ 	 * that have been passed in via ->in and ->out.
+ 	 */
++#ifdef __wasi__
++	/*
++	 * No processes in WASI preview 1: say so once, and what to do instead
++	 * (a command that may be missing, an external git-<name>, is as one
++	 * that is not there).
++	 */
++	if (!cmd->silent_exec_failure) {
++		if (cmd->trace2_hook_name)
++			error("cannot run the %s hook (%s): git on webpod's host cannot start processes; "
++			      "skip hooks with --no-verify, or use the guest's git (WEBPOD_NODE=guest git ...)",
++			      cmd->trace2_hook_name, cmd->args.v[0]);
++		else
++			error("cannot run %s: git on webpod's host cannot start processes; "
++			      "use the guest's git (WEBPOD_NODE=guest git ...)", cmd->args.v[0]);
++	}
++	if (cmd->in > 0)
++		close(cmd->in);
++	if (cmd->out > 0)
++		close(cmd->out);
++	failed_errno = cmd->silent_exec_failure ? ENOENT : ENOSYS;
++	child_process_clear(cmd);
++	errno = failed_errno;
++	return -1;
++#endif
+ 
+ 	need_in = !cmd->no_stdin && cmd->in < 0;
+ 	if (need_in) {
+@@ -1987,6 +2011,10 @@
  int run_auto_maintenance(struct repository *r, int quiet)
  {
  	struct child_process maint = CHILD_PROCESS_INIT;
