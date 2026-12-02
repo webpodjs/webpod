@@ -1,7 +1,8 @@
 import { test, expect } from './fixtures';
 
 //: the pod goes on after its guest agent restarts (stage with scripts/stage-pod.sh, an engine with this
-// tree's agent, WEBPOD_E2E_POD=1). WEBPOD_E2E_RESTARTS: how many kills while the agent streams output (default 20).
+// tree's agent, WEBPOD_E2E_POD=1; skipped when the engine's agent has no `rejoin`, as before: a restart then ends
+// the pod by design). WEBPOD_E2E_RESTARTS: how many kills while the agent streams output (default 20).
 const enabled = !!process.env.WEBPOD_E2E_POD;
 test.describe.configure({ mode: 'serial' });
 
@@ -17,6 +18,7 @@ for (const m of MODES) {
     const n = Number(process.env.WEBPOD_E2E_RESTARTS ?? 20);
     await page.goto(`/pod-agent-restart/index.html?${m.query}pod=e2e-restart-${browserName}-${Date.now()}&net=1&n=${n}`);
     const r = await page.evaluate(() => (window as unknown as { __agentRestart: Promise<Record<string, any>> }).__agentRestart);
+    test.skip(!!r.skip, r.skip);
     console.log(browserName, m.title, JSON.stringify({ event: r.event, echoMs: r.echoMs, resyncs: r.resyncs, cut: r.cut, stress: r.stress }));
     expect(r.error, r.log).toBeUndefined();
     // The running command and the kill itself ended with the agent; the pod goes on.
