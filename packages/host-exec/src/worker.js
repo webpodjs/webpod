@@ -66,14 +66,15 @@ self.addEventListener("message", ({ data: m }) => {
 // worker_threads sets it) is a property of its own, as in node, not this Worker's handler of the controller; and
 // there is no global postMessage, as in node (emscripten's pthreads on worker_threads hook parentPort only without
 // one: @img/sharp-wasm32), nor importScripts (@tybys/wasm-util takes a realm with it and no require for a worker
-// thread, whose postMessage it then calls: @pnpm/wasm's file system). (The getter-only globals, self among them,
-// become ordinary ones at start.)
+// thread, whose postMessage it then calls: @pnpm/wasm's file system), nor XMLHttpRequest (axios takes its xhr adapter
+// when there is one, whose requests keep no process alive: gatsby build's adapters request ended it, exit 0). (The
+// getter-only globals, self among them, become ordinary ones at start.)
 {
   let onmessage = null;
   Object.defineProperty(self, "onmessage", { get: () => onmessage, set: (f) => { onmessage = f; }, configurable: true, enumerable: true });
   // (A [Global] interface's operations are the global object's own properties, as well as on its prototypes.)
   for (let p = self; p && p !== Object.prototype; p = Object.getPrototypeOf(p)) {
-    for (const k of ["postMessage", "importScripts"]) if (Object.prototype.hasOwnProperty.call(p, k)) delete p[k];
+    for (const k of ["postMessage", "importScripts", "XMLHttpRequest", "XMLHttpRequestEventTarget", "XMLHttpRequestUpload"]) if (Object.prototype.hasOwnProperty.call(p, k)) delete p[k];
   }
 }
 // The started process's handler of the controller's signal / resize / out-closed.
