@@ -393,6 +393,14 @@ last file system operations, event loop, mounts, sockets and children), each blo
 dev with it in a loop and asks every Worker when one gets stuck. `WEBPOD_NAPI_DEBUG=1` prints the messages between a
 napi-rs substitute and its Web Worker threads.
 
+`WEBPOD_HOST_STATS=1` posts one trace at the process's exit (`host-exec [pid] stats {...}`): its wall and busy time, its
+9P calls and waits, the AsyncLocalStorage rewrite's work (`acf`), the phases of its start (`marks`: ms from its
+Worker's creation, `timeOrigin`, to host-node.js loaded, the boot message, node's lib, node's bootstrap, the start
+message, the main module, the exit) and what it compiled (`lib`: node's own modules, `cjs`, `esm`: count, length, ms;
+for ES modules acorn's part, reads, and the rewrite cache's hits and stores). `WEBPOD_HOST_PROFILE=1` makes the process
+`console.profile` from its start to its exit, for a DevTools client attached to its Worker
+.
+
 ## Performance
 
 `npm install` of the fixture (vite 6 + react 19 + eslint, 154 packages, with
@@ -426,6 +434,22 @@ Chromium; HMR is the median of 3 edits per run):
 | spawn → the port answers | 47.2 s | 1.97 s | 2.29 s | 2.04 s |
 | preview → first React render | 54.0 s | 1.55 s | 1.65 s | 1.66 s |
 | HMR: write `App.jsx` → re-render | 1.19 s | 44 ms | 50 ms | 71 ms |
+
+A host process's start (Playwright on the Linux machine above, the test harness's processes: a new Worker each,
+node's lib as the SDK passes it; ms):
+
+| | Chromium | Firefox | WebKit | native node |
+|---|---|---|---|---|
+| `node -e ""`: a new Worker | 126–130 | 165–175 | 102–118 | 23–31 |
+|... of it, host-node.js (`importScripts`), the bindings and node's bootstrap | 55–60, 33–36 | 54–73, 44–60 | 22–31, 43 | |
+|... from the start message, a Worker the SDK's pool booted already (`hostExec.pool`, 1) | 10–15 | 10–15 | 12–15 | |
+| `npm --version` | 207–240 | 287–321 | 267–296 | 65 |
+| pnpm 11 `--version` (a 16 MB ES module; changes in order: before, one-pass blob URLs, no AsyncLocalStorage for pnpm, acorn's scopes) | 3864, 2878, 2620, 2112 | 5710, 3787, 3273, 3109 | 4945, 3629, 3597, 2423 | 421 |
+|... the rewrite from its cache (the next runs) | 1047 | 1373 | 1128 | |
+
+An ES module of 64 KB and more is rewritten once (`src/impl-esm.js`, its rewrite cache): the next processes take its
+rewrite from the AsyncLocalStorage rewrite's cache directory (`e<n>-<size>-<hash>` files there, the hash of its path,
+size, mtime and inode) when its first and last 4 KB and what its imports resolve to are what they were.
 
 Firefox 159: spawn → first render 4.95, 5.66 s on the host
 (guest: 174, 186 s), HMR 95, 106 ms (guest: 2.79, 2.87 s). There host processes' JavaScript runs

@@ -8,6 +8,14 @@ every commit.
 
 ### Added
 
+- **Host processes: big ES modules load faster**: pnpm 11's `--version` (its 16 MB `dist/pnpm.mjs`)
+  took 3.9 s in Chromium, 5.7 s in Firefox, 4.9 s in WebKit; 2.1, 3.1 and 2.4 s now, and 1.0, 1.4 and 1.1 s once its
+  rewrite is cached (native node: 0.4 s). An ES module's dependencies become their blob: URLs in one pass over its
+  text, acorn finds a scope's names in a Set (a bundle of tens of thousands of declarations parsed in quadratic time),
+  pnpm 11's ESM bin runs without AsyncLocalStorage across `await` as pnpm's others, and the rewrite of a module of 64
+  KB and more is cached next to the AsyncLocalStorage rewrite's (`docs/host-exec.md`, "Performance").
+  `WEBPOD_HOST_STATS` has a process's start phases and compile counts ("Diagnostics").
+
 - **Host processes: `vm` contexts**: `vm.createContext`, `runInContext`,
   `runInNewContext`, `vm.Script` and `compileFunction` with a parsing context work in host
   processes, without a realm of their own: a context's global is its sandbox behind a Proxy, and its
