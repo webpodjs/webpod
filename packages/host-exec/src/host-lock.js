@@ -1,13 +1,14 @@
-// Locks host processes take on files that every process of the pod sees: lmdb's write lock
-// (impl-lmdb.js). A lock is a symlink to its owner, "<pid>.<thread id>.<session>.<time>.<random>", made in one step
-// (symlink: one thread makes it, the others get EEXIST) and removed by its owner (unlink): one round trip each. One
-// whose owner is gone is taken over, as the kernel drops a dead process's fcntl locks: removed, under the lock's
-// takeover lock, by the thread that finds it still the gone owner's, then made again (whoever makes it first holds
-// it). Gone: an owner of another page session (the controller's, in the pids SharedArrayBuffer: a reload counts the
-// pids again), of another process that is not running (kill(pid, 0); a guest's process never takes these locks), of
-// another thread of this process that ended (host.threadAlive), of this thread when it does not hold the lock (one
-// left from before); what is not a lock of this form is nobody's (a directory once OWNERLESS_MS old: another form's).
-// A process's locks are released when it ends (its exit, a fallback), as the kernel does with its fcntl locks.
+// Locks host processes take on files that every process of the pod sees: SQLite's unix-dotfile locks
+// (sqlite-wasm.js: node:sqlite, better-sqlite3's binding) and lmdb's write lock (impl-lmdb.js). A lock is a symlink
+// to its owner, "<pid>.<thread id>.<session>.<time>.<random>", made in one step (symlink: one thread makes it, the
+// others get EEXIST) and removed by its owner (unlink): one round trip each. One whose owner is gone is taken over, as
+// the kernel drops a dead process's fcntl locks: removed, under the lock's takeover lock, by the thread that finds it
+// still the gone owner's, then made again (whoever makes it first holds it). Gone: an owner of another page session
+// (the controller's, in the pids SharedArrayBuffer: a reload counts the pids again), of another process that is not
+// running (kill(pid, 0); a guest's process never takes these locks), of another thread of this process that ended
+// (host.threadAlive), of this thread when it does not hold the lock (one left from before); what is not a lock of this
+// form is nobody's (a directory once OWNERLESS_MS old: SQLite's own dotfile lock, an older host mode's). A process's
+// locks are released when it ends (its exit, a fallback), as the kernel does with its fcntl locks.
 //   The takeover lock (<lock>.takeover, taken only to take a lock over) is a directory with its owners in it,
 // directories named as above. A thread comes in by making it (mkdir, then its owner in it), by renaming a gone owner
 // to its own (only one of those who found it gone does), or by putting its owner in one that has had none for

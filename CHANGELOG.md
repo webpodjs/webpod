@@ -282,6 +282,12 @@ every commit.
   `updatedAt`), and the like (`Z`, `UTC`, `GMT+0100`, `+0530`), were Invalid Dates on WebKit: V8 reads them
   (its legacy parser), JavaScriptCore does not. Host processes on WebKit read them as V8 does now.
 
+- **Host processes: a SQLite database is no longer locked for good by a killed writer**: a host process killed (SIGKILL, SIGTERM) or a `worker_threads` thread terminated in a
+  transaction left its `<db>.lock` directory, and every connection then failed with `database is
+  locked` until it was removed by hand. The lock is now a symlink to its owner, taken over when the
+  owner is gone, as lmdb's write lock (`docs/host-exec.md`, "Known gaps"); the next writer rolls the
+  killed one's transaction back, as SQLite does after a crash.
+
 - **A guest agent that restarts no longer leaves the pod hanging**: when the agent's
   session ended (at a frame it could not read, as from an older SDK, or a crash), it killed the
   processes it ran, and its next session could not open the agent's port while a thread of the last
