@@ -30,7 +30,10 @@ bound to the engine of the same release (`docs/design/snapshot.md` §2).
      `release.json` (fails if a boot snapshot is bound to another engine), `SHA256SUMS`;
    - `scripts/release/smoke.sh dist/release`: `docs/quickstart.md` in a fresh Vite + React app
      installing the tarballs, built and previewed; headless Chromium boots the node pod from its
-     boot snapshot, runs node and sees the preview;
+     boot snapshot, runs node and sees the preview: for a release on the SDK's default preview
+     origin (`https://{id}.webpodsandbox.top/vX.Y.Z/`, deployed in step 3), for a release candidate,
+     whose relay is never deployed, on the app's own origin (`SMOKE_PREVIEW=relay` or `app` to
+     choose);
    - `scripts/release/changelog.mjs <tag>`: the release notes, the tag's section of `CHANGELOG.md`
      (`## vX.Y.Z`), or without one the `feat`, `fix`, `perf` commit subjects since the previous tag;
    - npm: `npm publish --dry-run` unless the repository variable `NPM_PUBLISH` is `true` (then it
