@@ -10,6 +10,8 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
+use crate::leftovers;
+
 // <linux/fs.h>: _IOWR('X', 119, int) / _IOWR('X', 120, int); <linux/random.h>: _IOW('R', 3, int[2]).
 const FIFREEZE: libc::c_ulong = 0xC004_5877;
 const FITHAW: libc::c_ulong = 0xC004_5878;
@@ -41,10 +43,14 @@ pub fn freeze(paths: &[String], timeout: Duration) -> io::Result<()> {
     unsafe { libc::sync() };
     let mut frozen = FROZEN.lock().unwrap();
     let mut new = Vec::new();
+    let mut new_paths = Vec::new();
     for path in paths {
         let file = File::open(path)?;
         match ioctl(file.as_raw_fd(), FIFREEZE) {
-            Ok(()) => new.push(file),
+            Ok(()) => {
+                new.push(file);
+                new_paths.push(path.clone());
+            }
             Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {}
             Err(e) => {
                 for f in &new {
@@ -54,6 +60,8 @@ pub fn freeze(paths: &[String], timeout: Duration) -> io::Result<()> {
             }
         }
     }
+    // For the next agent process, should this one die before it thaws them.
+    leftovers::frozen(&new_paths);
     frozen.files.extend(new);
     frozen.generation += 1;
     let generation = frozen.generation;
@@ -73,7 +81,13 @@ fn thaw_locked(frozen: &mut Frozen) {
         // EINVAL: not frozen (e.g. thawed by someone else); nothing to do.
         ioctl(f.as_raw_fd(), FITHAW).ok();
     }
+    leftovers::thawed();
     frozen.generation += 1;
+}
+
+/// Thaws the file system of `path`, which another agent process froze (EINVAL: it is not frozen).
+pub fn thaw_path(path: &str) -> io::Result<()> {
+    ioctl(File::open(path)?.as_raw_fd(), FITHAW)
 }
 
 pub fn thaw() {
