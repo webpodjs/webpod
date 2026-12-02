@@ -81,13 +81,14 @@ export class Loop {
   /**
    * The timers binding's, between two timers or two immediates of a round: node runs the tick queue and the microtasks
    * there (runNextTicks), the realm runs its microtasks once this task ends. So the round goes on in a turn of its own
-   * (MessageChannel: no 4 ms clamp), the timers with the same time; none of them fires meanwhile. After an exit: none.
+   * (MessageChannel: no 4 ms clamp), the timers with the same time; no timer fires meanwhile. After an exit: none.
    */
   yieldTurn() {
     if (this.exiting) return true;
     if (this.phase === null) return false;
     this.resume = this.phase;
-    if (this.timer !== null) { this.ctx.host.clearTimeout(this.timer); this.timer = null; }
+    // The timers' round schedules the next one at its end; a timer due meanwhile in a round of immediates runs after it.
+    if (this.phase === "timers" && this.timer !== null) { this.ctx.host.clearTimeout(this.timer); this.timer = null; }
     this.schedule();
     return true;
   }

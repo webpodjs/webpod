@@ -159,7 +159,7 @@ async function boot(m) {
       const l = host.ctx?.loop;
       return {
         pid: host.pid, argv: host.argv.slice(1, 4).join(" ").slice(0, 160), fsOp: host.fsOp ?? null, ops: host.diagOps.slice(-12), exitPosted: host.exitPosted ?? 0,
-        loop: l ? { refs: l.refs, timer: l.timer !== null, timerRef: l.timerRef, inCallback: !!l.inCallback, exiting: l.exiting, checkPosted: l.checkPosted } : null,
+        loop: l ? { refs: l.refs, timer: l.timer !== null, timerRef: l.timerRef, inCallback: !!l.inCallback, exiting: l.exiting, checkPosted: l.checkPosted, phase: l.phase, resume: l.resume, timersDue: l.timersDue, immediates: Array.from(l.ctx.immediateInfo ?? []), ticks: [l.ctx.tickInfo?.[0], l.ctx.tickInfo?.[1]] } : null,
         jobs: jobs.length, mounts: (host.vfs?.mounts ?? []).filter((x) => x.diag).map((x) => ({ prefix: x.prefix, ...x.diag() })), net: host.net?.diag?.() ?? null, children: [...children.keys()],
       };
     };
