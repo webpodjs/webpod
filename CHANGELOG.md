@@ -252,6 +252,15 @@ every commit.
   immediate clears it in time. After an uncaught exception in a timer that an `uncaughtException`
   handler took, the other timers no longer stop: the round goes on at once, as in node.
 
+- **SolidStart dev and other rolldown users on WebKit could stop for good**: the idle threads of
+  a napi-rs substitute's wasm (rolldown's, oxc's) wait in `memory.atomic.wait32`, where JavaScriptCore keeps the
+  thread's heap: a collection of it cannot end, the page's GC helper threads wait in it, and another heap's
+  synchronous collection (a WebAssembly memory past JavaScriptCore's fast memories) then waits for ever. SolidStart
+  2's `vite dev` never answered its first request in about half of the runs, its host process at 0 CPU. On WebKit
+  such a module is rewritten when it is compiled: each wait goes in 100 ms slices with the module's `sched_yield`
+  between them, which lets the collection end, as host-exec's own waits do since (`docs/host-exec.md`, "Known
+  gaps").
+
 ## v0.2.2 (2026-12-02)
 
 A fix release for one bug of host processes: a host process that writes thousands of files at once

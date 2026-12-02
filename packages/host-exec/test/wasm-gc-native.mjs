@@ -1,0 +1,97 @@
+// node test/wasm-gc-native.mjs: src/wasm-gc.js on hand-made modules, natively: what a rewritten
+// memory.atomic.wait32 / wait64 returns (not equal, timed out after its timeout, woken by another thread), with an offset,
+// in a function with locals of its own, and its sched_yield calls; modules it leaves as they are. The module, as WAT:
+//   (import "wasi_snapshot_preview1" "sched_yield" (func (result i32)))  (import "env" "memory" (memory 1 1 shared))
+//   (func (export "wait32") (param i32 i32 i64) (result i32) local.get 0 local.get 1 local.get 2 memory.atomic.wait32)
+//   (func (export "wait32o") ... memory.atomic.wait32 offset=8)  (func (export "wait64") (param i32 i64 i64) ... wait64)
+//   (func (export "nested") (param i32 i32 i64) (result i32) (local i32 i64) i32.const 1000 local.set 3 i64.const 7
+//     local.set 4 (block (result i32) (loop (result i32) ... memory.atomic.wait32)) local.get 3 i32.mul local.get 4
+//     i32.wrap_i64 i32.add)
+import { gcWaits, MARK } from "../src/wasm-gc.js";
+import { Worker } from "node:worker_threads";
+import assert from "node:assert/strict";
+
+const uleb = (n) => { const o = []; do { let x = n & 0x7f; n >>>= 7; if (n) x |= 0x80; o.push(x); } while (n); return o; };
+const str = (s) => [...uleb(s.length), ...Buffer.from(s)];
+const vec = (items) => [...uleb(items.length), ...items.flat()];
+const section = (id, body) => [id, ...uleb(body.length), ...body];
+const I32 = 0x7f, I64 = 0x7e;
+// funcs: [{ name, params, results, locals: [[n, type]], code: [bytes without end] }]; imports sched_yield unless noYield.
+function module({ funcs, noYield = false }) {
+  const types = funcs.map((f) => [0x60, ...vec(f.params.map((t) => [t])), ...vec(f.results.map((t) => [t]))]);
+  types.push([0x60, 0x00, 0x01, I32]);
+  const yieldType = types.length - 1;
+  const imports = [];
+  if (!noYield) imports.push([...str("wasi_snapshot_preview1"), ...str("sched_yield"), 0x00, ...uleb(yieldType)]);
+  imports.push([...str("env"), ...str("memory"), 0x02, 0x03, 0x01, 0x01]);
+  const nImp = noYield ? 0 : 1;
+  const bodies = funcs.map((f) => { const b = [...vec((f.locals ?? []).map(([n, t]) => [...uleb(n), t])), ...f.code, 0x0b]; return [...uleb(b.length), ...b]; });
+  return Uint8Array.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    ...section(1, vec(types)), ...section(2, vec(imports)), ...section(3, vec(funcs.map((_, i) => uleb(i)))),
+    ...section(7, vec(funcs.map((f, i) => [...str(f.name), 0x00, ...uleb(i + nImp)]))), ...section(10, vec(bodies))]);
+}
+const get = (i) => [0x20, ...uleb(i)];
+const wait32 = (offset = 0) => [0xfe, 0x01, 0x02, ...uleb(offset)], wait64 = (offset = 0) => [0xfe, 0x02, 0x03, ...uleb(offset)];
+const funcs = [
+  { name: "wait32", params: [I32, I32, I64], results: [I32], code: [...get(0), ...get(1), ...get(2), ...wait32()] },
+  { name: "wait32o", params: [I32, I32, I64], results: [I32], code: [...get(0), ...get(1), ...get(2), ...wait32(8)] },
+  { name: "wait64", params: [I32, I64, I64], results: [I32], code: [...get(0), ...get(1), ...get(2), ...wait64()] },
+  // locals of its own around a wait in a block in a loop: (a + 1000 * result), the locals intact after it
+  { name: "nested", params: [I32, I32, I64], results: [I32], locals: [[1, I32], [1, I64]],
+    code: [0x41, 0xe8, 0x07, 0x21, 0x03, 0x42, 0x07, 0x21, 0x04, // l3 = 1000, l4 = 7
+      0x02, 0x7f, 0x03, 0x7f, ...get(0), ...get(1), ...get(2), ...wait32(), 0x0b, 0x0b, // block (loop (wait))
+      ...get(3), 0x6c, ...get(4), 0xa7, 0x6a] }, // result * l3 + i32(l4)
+];
+const plain = module({ funcs }), rewritten = gcWaits(plain);
+assert.ok(rewritten, "rewritten");
+assert.ok(WebAssembly.validate(rewritten), "valid");
+assert.equal(WebAssembly.Module.customSections(new WebAssembly.Module(rewritten), MARK).length, 1);
+assert.equal(gcWaits(module({ funcs, noYield: true })), null, "no sched_yield: kept");
+assert.equal(gcWaits(module({ funcs: [{ name: "f", params: [], results: [I32], code: [0x41, 0x01] }] })), null, "no wait: kept");
+assert.equal(gcWaits(new Uint8Array([1, 2, 3])), null, "not wasm: kept");
+
+const memory = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
+const i32 = new Int32Array(memory.buffer), i64 = new BigInt64Array(memory.buffer);
+let yields = 0;
+const inst = (bytes) => new WebAssembly.Instance(new WebAssembly.Module(bytes), { wasi_snapshot_preview1: { sched_yield: () => { yields++; return 0; } }, env: { memory } }).exports;
+const P = inst(plain), R = inst(rewritten);
+const timed = (f) => { const t0 = performance.now(); const r = f(); return [r, performance.now() - t0]; };
+// a thread that stores v at index i (of 32 or 64 bits) and notifies after ms
+const later = (ms, i, v, wide) => new Worker("const { workerData: { sab, ms, i, v, wide } } = require('worker_threads'); setTimeout(() => { if (wide) Atomics.store(new BigInt64Array(sab), i, BigInt(v)); else Atomics.store(new Int32Array(sab), i, v); Atomics.notify(new Int32Array(sab), wide ? i * 2 : i); }, ms);", { eval: true, workerData: { sab: memory.buffer, ms, i, v, wide } });
+const out = [];
+for (const [name, E] of [["plain", P], ["rewritten", R]]) {
+  i32[0] = 5; i32[2] = 9; i64[2] = 11n;
+  out.push(name + " not-equal " + E.wait32(0, 4, -1n) + " " + E.wait32o(0, 8, -1n) + " " + E.wait64(16, 10n, -1n));
+  let [r, ms] = timed(() => E.wait32(0, 5, 0n));
+  out.push(name + " timeout 0: " + r + " " + (ms < 50));
+  [r, ms] = timed(() => E.wait32(0, 5, 250_000_000n));
+  out.push(name + " timeout 250 ms: " + r + " " + (ms >= 245 && ms < 1000));
+  [r, ms] = timed(() => E.wait64(16, 11n, 120_000_000n));
+  out.push(name + " wait64 timeout 120 ms: " + r + " " + (ms >= 115 && ms < 1000));
+  yields = 0;
+  const w = later(350, 0, 6, false);
+  [r, ms] = timed(() => E.wait32(0, 5, -1n));
+  out.push(name + " woken after 350 ms: " + r + " " + (ms >= 300 && ms < 2000) + (name === "rewritten" ? " sched_yield " + (yields >= 3) : ""));
+  await w.terminate();
+  i32[0] = 5;
+  const w1 = later(40, 0, 6, false);
+  [r, ms] = timed(() => E.wait32(0, 5, -1n));
+  out.push(name + " woken in the first slice: " + r + " " + (ms >= 30));
+  await w1.terminate();
+  i32[2] = 9;
+  const w8 = later(150, 2, 10, false);
+  [r, ms] = timed(() => E.wait32o(0, 9, -1n));
+  out.push(name + " offset 8 woken: " + r + " " + (ms >= 120));
+  await w8.terminate();
+  const w64 = later(150, 2, 12, true);
+  [r, ms] = timed(() => E.wait64(16, 11n, -1n));
+  out.push(name + " wait64 woken: " + r + " " + (ms >= 120));
+  await w64.terminate();
+  i32[0] = 5;
+  out.push(name + " nested " + E.nested(0, 4, -1n) + " " + E.nested(0, 5, 1_000_000n));
+}
+console.log(out.join("\n"));
+const exp = ["not-equal 1 1 1", "timeout 0: 2 true", "timeout 250 ms: 2 true", "wait64 timeout 120 ms: 2 true", "woken after 350 ms: 0 true", "woken in the first slice: 0 true", "offset 8 woken: 0 true", "wait64 woken: 0 true", "nested 1007 2007"];
+for (const [i, e] of exp.entries()) { assert.equal(out[i], "plain " + e); assert.equal(out[i + exp.length].replace(" sched_yield true", ""), "rewritten " + e); }
+assert.ok(out.some((l) => l.endsWith("sched_yield true")));
+console.log("wasm-gc: ok");
