@@ -965,8 +965,12 @@ export class HostExecController implements HostExecSide {
    * sessions; it ends with the process (#retire). Threads do not count against maxProcesses.
    */
   async #thread(parent: HostWorker, m: Extract<WorkerToPage, { type: "thread" }>): Promise<void> {
-    // As node reports a thread that could not start: 'error' (ERR_WORKER_INIT_FAILED), then 'exit' 1.
-    const refuse = (reason: string) => m.port.postMessage({ type: "exit", code: 1, error: "ERR_WORKER_INIT_FAILED", reason });
+    // As node reports a thread that could not start: 'error' (ERR_WORKER_INIT_FAILED), then 'exit' 1. Its environment
+    // port is closed, and what its parent sent on it before the start (workerData) goes now, not at a collection.
+    const refuse = (reason: string) => {
+      m.envPort.close();
+      m.port.postMessage({ type: "exit", code: 1, error: "ERR_WORKER_INIT_FAILED", reason });
+    };
     const max = this.#maxThreads;
     if (this.#threads >= max) return refuse(`host mode runs at most ${max} worker threads at once (hostExec.maxThreads)`);
     this.#threads++;
@@ -979,7 +983,10 @@ export class HostExecController implements HostExecSide {
       throw e;
     }
     w.onRetire = () => this.#threads--;
-    if (parent.dead) return this.#retire(w);
+    if (parent.dead) {
+      m.envPort.close();
+      return this.#retire(w);
+    }
     (parent.threads ??= new Map()).set(m.tid, w);
     w.pid = parent.pid;
     w.ppid = parent.ppid;
