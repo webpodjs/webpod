@@ -99,6 +99,20 @@ every commit.
   (`docs/host-exec.md`, "Known gaps"); a process's locks are removed when it ends, node:sqlite's too.
   The bench's drizzle-orm and prisma app: `npm ci` 5.3 s (380 s in the guest), its run 1.5 s (81 s).
 
+- **Host processes: bcrypt and argon2**: bcrypt 5.x and 6.x and argon2 0.40
+  and up, node-gyp addons, load on the host as their bindings on mature implementations fetched on first
+  use as the wasm substitutes are: bcrypt's on bcryptjs 3.0.3 (bcrypt in JS), argon2's on @node-rs/argon2's
+  wasm32-wasi build 2.2.2, every package of the fetch pinned to its version and sha512. The hashes are the
+  native addons', with their checks and errors, the arguments read as the native code reads them (a salt
+  or hash as a C string, a lone surrogate in a password as U+FFFD, rounds 4 to 30 and gen_salt's as a
+  byte, `$2a$`'s key length wrapping at 255 bytes: compared with the native addons for each), compare
+  in constant time; their install scripts (node-gyp-build's test load) stay on the host too. A process
+  that required one ran in the guest (the bench's scripts: 25-34 s and 12-15 s; about 3 s on the host
+  now, 1.8 s native). bcrypt's asynchronous hashes run on the process's thread in slices of up to
+  100 ms (bcryptjs), not on a thread pool. A bcrypt password Buffer that is not UTF-8, a salt with
+  characters outside bcrypt's base64, argon2's `associatedData` and versions other than 0x10 and 0x13
+  fall back (`docs/host-exec.md`, "Native addons").
+
 - **Host processes: prisma**: prisma 7's CLI runs on the host
   without its native schema engine. `generate`, `validate` and `format` no longer try to download
   it (binaries.prisma.sh has no CORS headers), nor does `@prisma/engines`' postinstall, and on
