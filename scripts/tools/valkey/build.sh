@@ -20,9 +20,11 @@ mkdir -p "$PKG/licenses"
 cp "$src/LICENSE" "$PKG/licenses/valkey-wasm-LICENSE"
 cp "$src/src/COPYING" "$PKG/licenses/Valkey-COPYING"
 sed -n '/Copyright/,/SOFTWARE\./p' "$src/src/deps/lua/COPYRIGHT" > "$PKG/licenses/Lua-COPYRIGHT" 2>/dev/null || cp "$src/src/deps/lua/COPYRIGHT" "$PKG/licenses/Lua-COPYRIGHT"
-for f in hdr_histogram/LICENSE.txt hdr_histogram/COPYING.txt fpconv/LICENSE.txt fast_float/LICENSE; do
-  [ -f "$src/src/deps/$f" ] && cp "$src/src/deps/$f" "$PKG/licenses/$(dirname "$f")-$(basename "$f")"
+for f in hdr_histogram/LICENSE.txt hdr_histogram/COPYING.txt fpconv/LICENSE.txt; do
+  cp "$src/src/deps/$f" "$PKG/licenses/$(dirname "$f")-$(basename "$f")" || die "valkey: no $f"
 done
+# The notices COPYING does not have: other authors' and other licenses' in the sources linked in, fast_float's (ffc.h).
+node "$TOOLS/valkey/notices.cjs" "$src" "$PKG/licenses/NOTICES" || die "valkey: licenses/NOTICES"
 if [ -n "$NATIVE" ]; then
   nsrc=$WORK/valkey-native
   rm -rf "$nsrc" && cp -r "$src/src" "$nsrc"
