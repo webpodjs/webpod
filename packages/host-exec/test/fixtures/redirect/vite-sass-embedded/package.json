@@ -1,0 +1,1 @@
+{ "name": "fx-vite-sass", "private": true, "type": "module", "devDependencies": { "vite": "^8.0.0", "sass-embedded": "1.108.2" } }

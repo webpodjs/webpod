@@ -100,7 +100,14 @@ Object.assign(impls, {
       }
     };
     const resolve = (specifier, parentURL, attributes) => {
-      if (!hooked()) return req("internal/modules/esm/resolve").defaultResolve(specifier, { parentURL }).url;
+      // A package substitutes.js REDIRECT names: the target's self-reference (boot.js redirectPackages).
+      const to = ctx.redirect?.(specifier, parentURL?.startsWith("file:") ? fileURLToPath(parentURL) : ctx.host.cwd + "/");
+      if (to) { specifier = to.specifier; parentURL = pathToFileURL(to.parent).href; }
+      if (!hooked()) {
+        const url = req("internal/modules/esm/resolve").defaultResolve(specifier, { parentURL }).url;
+        const by = url.startsWith("file:") && url.includes("/node_modules/") ? ctx.redirectPath?.(fileURLToPath(url)) : null;
+        return by ? req("internal/modules/esm/resolve").defaultResolve(by.specifier, { parentURL: pathToFileURL(by.parent).href }).url : url;
+      }
       const r = cascaded().resolveSync(specifier, parentURL, attributes ?? { __proto__: null });
       if (r.format != null) resolvedFormats.set(r.url, r.format);
       return r.url;

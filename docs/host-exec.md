@@ -229,6 +229,32 @@ a path segment, `**` across). For example:
 `pod.spawn` of node itself does not read them: give it `WEBPOD_NODE: "guest"` in its `env` (its
 children inherit it).
 
+### Package redirects
+
+A package whose work is done by a native executable host mode cannot run, and that has a
+JavaScript twin of the same version with the same API, loads as that twin. The table is
+`REDIRECT` in `packages/host-exec/src/substitutes.js`, entries `{ name, use }`:
+
+| Package | Loads as | Why |
+|---|---|---|
+| `sass-embedded` | `sass` | its compiler is Dart Sass on the Dart VM, a native program it speaks to over stdio (in the guest, minutes); `sass` is the same Dart Sass compiled to JavaScript, with the same JS API and version numbers |
+
+A `require` or `import` of the bare name (`sass-embedded`), and a path another resolver found to
+one of its entry points (its `main` and `"."` export targets: vite resolves preprocessors itself),
+resolve to the twin's own entry instead (its `exports`, with node's conditions). The twin must be
+the version of the package installed: the one npm installed where node finds it from the package's
+directory (sass-embedded's lockfiles often have it), else the same version fetched from the npm
+registry with its dependencies into `/workspace/.webpod/cache/npm-wasm`. Without either, the
+package loads as it is (sass-embedded then runs its compiler in the guest). Other subpaths
+(`sass-embedded/package.json`) are not redirected; with module hooks registered (tsx), only the bare
+name is.
+
+An entry belongs here only when the twin is a drop-in replacement for what programs use of the
+package at every version (the same exports and behaviour, versions published together), and the
+package cannot run on the host otherwise. Add it with a case like `redirect-package` in
+`packages/host-exec/test/cases.js` and a project in `test/fixtures/redirect/` whose output is
+compared with native's.
+
 ## Security
 
 What host processes run is the code `npm install` brings, install scripts included: arbitrary
@@ -270,7 +296,7 @@ privileges: its OPFS and IndexedDB, same-origin requests with its cookies. So:
 | ES modules | a graph with a cycle (which the browser's module loader cannot link) is linked and run by host mode's own loader, the one `require()` of an ES module uses: the same order and live bindings, a top-level await waited for as node does; one with a top-level `for await` falls back to the guest. `require()` of an ES module as node 22's (top-level await: `ERR_REQUIRE_ASYNC_MODULE`) |
 | Timing | `process.nextTick` and Promise ordering is close to node's, not exact; `AsyncLocalStorage` does not follow `await` |
 | Stacks | V8's API on every engine: `Error.prepareStackTrace` gets CallSites (`getFunctionName()` null for an anonymous function, as in V8), `Error.captureStackTrace(obj, fn)`, `Error.stackTraceLimit` (10), `util.getCallSites()`; on JavaScriptCore (Safari) and SpiderMonkey (Firefox) the CallSites come from the engine's stack, so they know no receiver (`getTypeName()` is null, a method prints as `fn (file:line:col)`); on JavaScriptCore, frames of code under `node_modules` and of node's lib have no file or line, and an error the engine throws itself (`null.x`) keeps JSC's `Error.stack` (printed in V8's shape when uncaught) |
-| Native addons | rollup and lightningcss as their wasm packages, esbuild's binary as esbuild-wasm, and any napi-rs platform package (`<name>-linux-x64-gnu`,...) as `<name>-wasm32-wasi` of the same version: from node_modules when npm installed it, else fetched from the npm registry with its dependencies into `/workspace/.webpod/cache/npm-wasm`; others (node-gyp builds, napi-rs packages without a wasm build) fall back. A napi-rs substitute's wasm threads are Web Workers, or `worker_threads` threads for `@tailwindcss/oxide`, whose synchronous calls wait for threads that read files (`WEBPOD_NAPI_THREADS=web` or `node`: the one or the other for every addon) |
+| Native addons | rollup and lightningcss as their wasm packages, esbuild's binary as esbuild-wasm, and any napi-rs platform package (`<name>-linux-x64-gnu`,...) as `<name>-wasm32-wasi` of the same version: from node_modules when npm installed it, else fetched from the npm registry with its dependencies into `/workspace/.webpod/cache/npm-wasm`; others (node-gyp builds, napi-rs packages without a wasm build) fall back. A napi-rs substitute's wasm threads are Web Workers, or `worker_threads` threads for `@tailwindcss/oxide`, whose synchronous calls wait for threads that read files (`WEBPOD_NAPI_THREADS=web` or `node`: the one or the other for every addon); sass-embedded loads as sass ("Package redirects") |
 | Synchronous calls | a process in `execSync` / `spawnSync` serves no connection meanwhile (as node) |
 
 ## Known gaps
@@ -283,10 +309,6 @@ The task that closes one updates this list when it is merged:
   jest runs every test file in a context), and vitest's `jsdom` environment fails on the host: use
   its `happy-dom` environment, or list `vitest` in `/workspace/.webpod/host-exec.json` for such a
   project. Its node and `happy-dom` environments need no context and run on the host.
-- sass-embedded's compiler, a native program (Dart Sass on the Dart VM), runs in the guest: its
-  asynchronous API (`compileAsync`, `compileStringAsync`: vite, sass-loader) works, more slowly
-  than `sass`, and its synchronous API (`compile`, `compileString`) hangs. `sass` has the same API
-  and runs on the host.
 - Firefox delivers no `SharedArrayBuffer` over a `MessagePort` between Workers: there one crosses
   between threads only in `workerData` and the messages sent before the thread starts.
 
