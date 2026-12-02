@@ -248,7 +248,8 @@ every commit.
   project finds its 253 entries and takes 12 s instead of 16 in Chromium, 15 instead of 22 in WebKit, 15
   instead of 22 in Firefox (2.6 s instead of 4.2 natively). Angular 22 used node:sqlite instead, and now
   lmdb's file as natively: a second build takes 9 s instead of 10 in Chromium, 13 instead of 16 in WebKit,
-  13 in Firefox either way.
+  13 in Firefox either way. A process's asynchronous gets keep no memory (native lmdb keeps every 256 KB
+  of values read until the process ends).
 
 ### Changed
 
