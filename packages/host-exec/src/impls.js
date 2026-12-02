@@ -32,7 +32,28 @@ export const impls = {
       hasCachedBuiltins: () => true,
     };
   },
-  util: (ctx, b) => ({
+  util: (ctx, b) => {
+    // JavaScriptCore and SpiderMonkey put a call's column at its "(", V8 at the callee's name (test(), it(): node:test's
+    // locations): the name's, from the file's line.
+    let lines = null;
+    const calleeColumn = (file, line, column) => {
+      try {
+        const path = file.startsWith("file:") ? decodeURIComponent(new URL(file).pathname) : file;
+        if (!path.startsWith("/")) return column;
+        if (lines?.path !== path) {
+          const fd = ctx.host.vfs.open(path, 0, 0);
+          try { lines = { path, text: new TextDecoder().decode(ctx.host.vfs.readAll(fd)).split("\n") }; } finally { ctx.host.vfs.close(fd); }
+        }
+        const s = lines.text[line - 1];
+        if (s?.[column - 1] !== "(") return column;
+        let i = column - 2;
+        while (i >= 0 && /\s/.test(s[i])) i--;
+        const end = i;
+        while (i >= 0 && /[\w$]/.test(s[i])) i--;
+        return end > i ? i + 2 : column;
+      } catch { return column; }
+    };
+    return {
     privateSymbols: ctx.privateSymbols,
     shouldAbortOnUncaughtToggle: new Uint32Array(1),
     getOwnNonIndexProperties: (obj, filter) => {
@@ -101,10 +122,29 @@ export const impls = {
     WeakReference: class WeakReference { #r; #s = 0; #v; constructor(o) { this.#r = new WeakRef(o); } get() { return this.#r.deref(); } incRef() { if (this.#s++ === 0) this.#v = this.#r.deref(); } decRef() { if (--this.#s === 0) this.#v = undefined; } },
     sleep: (ms) => { (ctx.host?.waitGC ?? Atomics.wait)(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); },
     arrayBufferViewHasBuffer: () => true,
-    getCallerLocation: () => undefined,
+    // node:test's (test(), describe(), it(), ...): where its caller was called, as V8's CurrentStackTrace(2) has it in the
+    // binding, [line, column, script name]; undefined without such a frame. This function's frame, its caller's, then that.
+    getCallerLocation: () => {
+      const prep = RealmError.prepareStackTrace, limit = RealmError.stackTraceLimit, o = {};
+      let sites;
+      try {
+        RealmError.prepareStackTrace = (e, s) => s;
+        RealmError.stackTraceLimit = 3;
+        RealmError.captureStackTrace(o);
+        sites = o.stack;
+      } finally {
+        RealmError.prepareStackTrace = prep;
+        RealmError.stackTraceLimit = limit;
+      }
+      const c = Array.isArray(sites) ? sites[2] : undefined;
+      if (!c) return undefined;
+      const line = c.getLineNumber() ?? 0, column = c.getColumnNumber() ?? 0, file = c.getScriptNameOrSourceURL?.() ?? c.getFileName() ?? "";
+      return [line, calleeColumn(file, line, column), file];
+    },
     isArrayBufferDetached: (buf) => buf.detached === true,
     parseEnv: (content) => parseDotenv(String(content)),
-  }),
+    };
+  },
   errors: (ctx) => ({
     setPrepareStackTraceCallback: (f) => { ctx.prepareStackTrace = f; },
     setGetSourceMapErrorSource: () => {},
