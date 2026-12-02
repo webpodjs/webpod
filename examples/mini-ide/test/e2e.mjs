@@ -22,7 +22,8 @@ page.on("close", () => step("the page closed"));
 context.browser()?.on("disconnected", () => step("the browser went away"));
 let viteConnected = false;
 page.on("console", (m) => {
-  if (m.text().includes("[vite] connected.")) viteConnected = true;
+  // The preview's vite client (under vite dev the IDE's own says so too): its HMR socket is up, a save reloads it.
+  if (m.text().includes("[vite] connected.") && new URL(m.location().url || url, url).origin !== new URL(url).origin) viteConnected = true;
   if (process.env.VERBOSE) console.log("[page]", m.text().slice(0, 200));
 });
 const t0 = Date.now();

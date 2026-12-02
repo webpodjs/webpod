@@ -371,6 +371,13 @@ every commit.
   between them, which lets the collection end, as host-exec's own waits do since (`docs/host-exec.md`, "Known
   gaps").
 
+- **mini-ide (webpod.top): a server slower than two minutes to start gets its preview**:
+  the preview pane waited 120 s for port 3000 from the IDE's start and then showed "Preview of port
+  3000 failed: nothing listens on port 3000" for good, which a first visit on a slow network takes
+  longer than (the guest mode on the iOS 26 Simulator: its server listened at 240 s). The IDE shows
+  the preview once the server says it listens (its "listening on", vite's "Local:"), and
+  `<PodPreview>` (`@webpodjs/react`) has a Retry button after a failure.
+
 ## v0.2.2 (2026-12-02)
 
 A fix release for one bug of host processes: a host process that writes thousands of files at once
