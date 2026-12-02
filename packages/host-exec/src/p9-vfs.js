@@ -844,11 +844,30 @@ export class P9Vfs {
   copyFile(from, to, mode) {
     const src = this.open(from, 0);
     try {
-      const data = this.readAll(src), st = this.fstat(src);
+      const st = this.fstat(src);
+      if (mode & COPYFILE_FICLONE_FORCE) {
+        // libuv opens the destination without truncating it: one that is the source itself (without COPYFILE_EXCL)
+        // is a copy done, before the clone is tried.
+        const dst = this.open(to, 1 | O.CREAT | (mode & 1 ? O.EXCL : 0), st.mode & 0o7777);
+        if (!(mode & 1) && this.fstat(dst).ino === st.ino) return this.close(dst);
+        noClone(this, dst, to, { code: "ENOTSUP", errno: -95 });
+      }
+      const data = this.readAll(src);
       const dst = this.open(to, 1 | O.CREAT | O.TRUNC | (mode & 1 ? O.EXCL : 0), st.mode & 0o7777);
       try { this.write(dst, data, 0, data.length, 0); } finally { this.close(dst); }
     } finally { this.close(src); }
   }
+}
+
+const COPYFILE_FICLONE_FORCE = 4;
+/**
+ * copyFile with COPYFILE_FICLONE_FORCE: no reflinks here, as on ext4 (its FICLONE is ENOTSUP; across file systems
+ * EXDEV), and as libuv does then, the destination it opened goes. COPYFILE_FICLONE copies.
+ */
+function noClone(vfs, fd, path, err) {
+  vfs.close(fd);
+  try { vfs.unlink(path); } catch {}
+  throw err;
 }
 
 /**
@@ -929,8 +948,11 @@ export class MountVfs {
     if (va === this.find(b).vfs) return va.copyFile(a, b, mode);
     const src = this.open(a, 0);
     try {
-      const data = this.readAll(src), st = this.fstat(src);
-      const dst = this.open(b, 1 | O.CREAT | O.TRUNC | (mode & 1 ? O.EXCL : 0), st.mode & 0o7777);
+      const st = this.fstat(src);
+      const flags = 1 | O.CREAT | O.TRUNC | (mode & 1 ? O.EXCL : 0);
+      if (mode & COPYFILE_FICLONE_FORCE) noClone(this, this.open(b, flags, st.mode & 0o7777), b, { code: "EXDEV", errno: -18 });
+      const data = this.readAll(src);
+      const dst = this.open(b, flags, st.mode & 0o7777);
       try { this.write(dst, data, 0, data.length, 0); } finally { this.close(dst); }
     } finally { this.close(src); }
   }
