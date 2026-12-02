@@ -357,11 +357,15 @@ The task that closes one updates this list when it is merged:
   have all run, so what a test or a hook writes itself (`console.log`) and a test file's warnings
   (ExperimentalWarning) can come at another place among the reporter's lines (the tap reporter's `#`
   lines, and with `--experimental-test-isolation=none`); the lines themselves are node's.
-- DNS records other than A and AAAA (`dns.resolveSrv`, `resolveTxt`, `resolveMx`,..., `dns.reverse`):
-  the pod has no resolver for them, in the guest as on the host, so they fail as for a name without
-  such records: `ENODATA` (`ENOTFOUND` for a reverse lookup), node's error otherwise. A
-  `mongodb+srv://` connection string does not resolve. `WEBPOD_NODE_TRACE=1` says so for each
-  query. A resolver through the pod's relay comes later.
+- DNS records other than A and AAAA (`dns.resolveSrv`, `resolveTxt`, `resolveMx`,..., `dns.reverse`)
+  come from the pod's resolver, the guest's: with a relay, an upstream resolver through it
+  (`network.dns`, docs/deploy.md; the names asked go to the relay's operator and the upstream), the
+  results as node's. A and AAAA records never come from there (`resolveAny` has none, `resolve4`
+  gives the fake IPs `dns.lookup` does). Without a relay, with `network.dns: false`, or with routes
+  that deny the upstream, there are none: `ENODATA` (`ENOTFOUND` for a reverse lookup), so a
+  `mongodb+srv://` connection string does not resolve. `dns.setServers` changes nothing.
+  `WEBPOD_NODE_TRACE=1` says why a query failed when the pod is the cause (no resolver, the routes
+  deny the upstream, the relay refused it, no answer in 5 s).
 - Firefox delivers no `SharedArrayBuffer` over a `MessagePort` between Workers: there one crosses
   between threads only in `workerData` and the messages sent before the thread starts.
 - TLS between host processes (`https.get` of a host TLS server on the pod's localhost): the

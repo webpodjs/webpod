@@ -392,9 +392,7 @@ Object.assign(impls, {
     class GetNameInfoReqWrap { getAsyncId() { return (this._id ??= asyncIds++); } }
     class QueryReqWrap { getAsyncId() { return (this._id ??= asyncIds++); } }
     // dns.resolve4 / resolve6 (and Resolver's): the addresses getaddrinfo finds, as c-ares would answer A and AAAA,
-    // asynchronously (none: ENOTFOUND); TTLs 0. Other record types (SRV, TXT, MX, ...): the pod has no resolver for them
-    // (the guest's DNS answers them with no data), so ENODATA, as c-ares says for a name without such records; a reverse
-    // lookup ENOTFOUND. WEBPOD_NODE_TRACE says why.
+    // asynchronously (none: ENOTFOUND); TTLs 0.
     const addressQuery = (v6) => function (req, name) {
       ctx.loop.ref();
       const done = (list) => {
@@ -406,10 +404,30 @@ Object.assign(impls, {
       else ctx.host.net.lookup(name, v6 ? 6 : 4, done);
       return 0;
     };
-    const noRecords = (q, code) => function (req, name) {
-      if (ctx.host.env?.WEBPOD_NODE_TRACE) ctx.host.write(2, "webpod: " + q + " " + name + ": " + code + ", the pod resolves A and AAAA records only\n");
+    // Other record types (SRV, TXT, MX,...; dns.reverse's PTR): the pod's resolver, upstream through its relay,
+    // the net Worker's query, whose records come as node has them (resolveSrv's objects, ...). Without one (no relay,
+    // network.dns false, no network) ENODATA, as c-ares says for a name without such records; ENOTFOUND for a reverse
+    // lookup. WEBPOD_NODE_TRACE says why when the pod is the cause (no resolver, the relay refused, no answer).
+    const QTYPES = { queryAny: 255, queryCaa: 257, queryCname: 5, queryMx: 15, queryNaptr: 35, queryNs: 2, queryPtr: 12, querySrv: 33, querySoa: 6, queryTlsa: 52, queryTxt: 16, getHostByAddr: 12 };
+    const NO_RESOLVER = "the pod has no DNS resolver for records other than A and AAAA (it needs a relay: network.relay, and network.dns not false)";
+    // dns.reverse's name: d.c.b.a.in-addr.arpa, IPv6's nibbles under ip6.arpa.
+    const reverseName = (ip) => {
+      const s = String(ip);
+      if (!s.includes(":")) return s.split(".").reverse().join(".") + ".in-addr.arpa";
+      const bytes = cares.convertIpv6StringToBuffer(s);
+      return bytes && [...bytes].reverse().flatMap((x) => [(x & 15).toString(16), (x >> 4).toString(16)]).join(".") + ".ip6.arpa";
+    };
+    const recordQuery = (q) => function (req, name) {
+      const reverse = q === "getHostByAddr";
       ctx.loop.ref();
-      ctx.host.defer(() => { ctx.loop.refs--; ctx.loop.callback(() => req.oncomplete(code)); });
+      const done = ({ code, reason, result }) => {
+        if (reverse && code === "ENODATA") code = "ENOTFOUND";
+        if (code && reason && ctx.host.env?.WEBPOD_NODE_TRACE) ctx.host.write(2, "webpod: " + q + " " + name + ": " + code + ", " + reason + "\n");
+        ctx.loop.refs--;
+        ctx.loop.callback(() => (code ? req.oncomplete(code) : req.oncomplete(0, result)));
+      };
+      if (ctx.host.net?.query) ctx.host.net.query(reverse ? reverseName(name) : name, QTYPES[q], done);
+      else ctx.host.defer(() => done({ code: "ENODATA", reason: NO_RESOLVER }));
       return 0;
     };
     class ChannelWrap {
@@ -420,11 +438,10 @@ Object.assign(impls, {
       cancel() {}
       getAsyncId() { return (this._id ??= asyncIds++); }
     }
-    for (const q of ["queryAny", "queryCaa", "queryCname", "queryMx", "queryNaptr", "queryNs", "queryPtr", "querySrv", "querySoa", "queryTlsa", "queryTxt"]) ChannelWrap.prototype[q] = noRecords(q, "ENODATA");
-    ChannelWrap.prototype.getHostByAddr = noRecords("getHostByAddr", "ENOTFOUND");
+    for (const q of Object.keys(QTYPES)) ChannelWrap.prototype[q] = recordQuery(q);
     ChannelWrap.prototype.queryA = addressQuery(false);
     ChannelWrap.prototype.queryAaaa = addressQuery(true);
-    return {
+    const cares = {
       ...b, GetAddrInfoReqWrap, GetNameInfoReqWrap, QueryReqWrap, ChannelWrap,
       getaddrinfo: (req, hostname, family, hints, order) => {
         ctx.loop.ref();
@@ -457,6 +474,7 @@ Object.assign(impls, {
       },
       strerror: (code) => ctx.internalBinding("uv").getErrorMessage?.(code) ?? "DNS error " + code,
     };
+    return cares;
   },
 });
 

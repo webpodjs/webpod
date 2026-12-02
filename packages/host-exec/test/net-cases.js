@@ -67,9 +67,60 @@ export const netCases = (origin) => [
   // Fetches whose bodies are read one after another, the others' data held meanwhile: all of every one (undici's
   // parser re-entered in a nextTick run inside read(), "terminated" with an AssertionError).
   { name: "net-fetch-held-bodies", args: ["-e", "(async () => { const rs = await Promise.all(Array.from({ length: 8 }, () => fetch('" + origin + "/chunks'))); const out = []; for (const r of rs) { let n = 0; try { for await (const c of r.body) n += c.byteLength; out.push(n); } catch (e) { out.push(e.message + ' ' + (e.cause?.code ?? e.cause?.message ?? '')); } } console.log([...new Set(out)].join(', '), out.length) })()"], stdout: "2097152 8\n" },
+  // DNS records other than A and AAAA: `network` "relay" is a pod whose relay (run.mjs: webpod-relay on loopback)
+  // reaches the mock DNS server (packages/e2e/lib/dns.mjs) as its upstream resolver. `native`: the output is node's with
+  // its resolvers on that server (run.mjs --native --net).
+  { name: "net-dns-records", network: "relay", native: true, args: ["-e", script(dnsRecords)], stdout: lines(
+    'srv [{"name":"sip1.t200.test","port":5060,"priority":10,"weight":60},{"name":"sip2.t200.test","port":5061,"priority":20,"weight":40}]',
+    'srv-cname [{"name":"sip1.t200.test","port":5060,"priority":10,"weight":60},{"name":"sip2.t200.test","port":5061,"priority":20,"weight":40}]',
+    'txt [["v=spf1 -all"],["chunk one","chunk two"]]',
+    'mx [{"exchange":"mx1.t200.test","priority":10},{"exchange":"mx2.t200.test","priority":20}]',
+    'ns ["ns1.t200.test","ns2.t200.test"]',
+    'cname ["t200.test"]',
+    'caa [{"critical":0,"issue":"letsencrypt.org"},{"critical":128,"iodef":"mailto:security@t200.test"}]',
+    'naptr [{"flags":"S","service":"SIP+D2U","regexp":"","replacement":"_sip._udp.t200.test","order":100,"preference":10}]',
+    'soa {"nsname":"ns1.t200.test","hostmaster":"hostmaster.t200.test","serial":2026120201,"refresh":7200,"retry":900,"expire":1209600,"minttl":30}',
+    'tlsa [{"certUsage":3,"selector":1,"match":1,"data":"abababab"}]',
+    'ptr ["t200.test"]',
+    'any [{"exchange":"mx1.t200.test","priority":5,"type":"MX"},{"entries":["any"],"type":"TXT"},{"name":"sip1.t200.test","port":3,"priority":1,"weight":2,"type":"SRV"},{"critical":0,"issue":"ca.test","type":"CAA"}]',
+    "any-rfc8482 []",
+    'reverse ["t200.test"]',
+    "nxdomain ENOTFOUND queryTxt nxdomain.t200.test",
+    "nodata ENODATA querySrv t200.test",
+    "servfail ESERVFAIL queryTxt servfail.t200.test",
+    'resolve [{"exchange":"mx1.t200.test","priority":10},{"exchange":"mx2.t200.test","priority":20}]',
+    "callback null 12 record 11",
+    "Resolver null sip1.t200.test:5060,sip2.t200.test:5061") },
+  // A mongodb+srv:// client's lookups: the SRV targets resolve to the pod's fake IPs (connections go by name, through
+  // the routes), and the SRV comes from the cache the second time (run.mjs checks the mock's count).
+  { name: "net-dns-srv-then-connect", network: "relay", args: ["-e", "const dns = require('dns'); dns.resolveSrv('_sip._tcp.t200.test', (e, srv) => dns.lookup(srv[0].name, (e2, a) => dns.promises.resolveSrv('_sip._tcp.t200.test').then((again) => console.log(srv[0].name, /^198\\.18\\./.test(a), again.length))))"], stdout: "sip1.t200.test true 2\n" },
+  // Without a resolver: no relay, or network.dns false. WEBPOD_NODE_TRACE says why.
+  { name: "net-dns-no-relay", env: { WEBPOD_NODE_TRACE: "1" }, args: ["-e", "require('dns').resolveSrv('_sip._tcp.t200.test', (e) => require('dns').reverse('192.0.2.10', (e2) => console.log(e.code, e2.code)))"], stdout: "ENODATA ENOTFOUND\n", stderr: /^webpod: querySrv _sip\._tcp\.t200\.test: ENODATA, the pod has no DNS resolver for records other than A and AAAA \(it needs a relay: network\.relay, and network\.dns not false\)\nwebpod: getHostByAddr 192\.0\.2\.10: ENOTFOUND, the pod has no DNS resolver/ },
+  { name: "net-dns-off", network: "relay-dns-off", env: { WEBPOD_NODE_TRACE: "1" }, args: ["-e", "require('dns').resolveTxt('t200.test', (e) => console.log(e.code))"], stdout: "ENODATA\n", stderr: /^webpod: queryTxt t200\.test: ENODATA, the pod has no DNS resolver/ },
+  // The routes deny the upstream: no forwarding, as without a relay (nothing reaches it: run.mjs checks).
+  { name: "net-dns-routes-deny", network: "relay-routes-deny", env: { WEBPOD_NODE_TRACE: "1" }, args: ["-e", "require('dns').resolveTxt('denied.t200.test', (e) => console.log(e.code))"], stdout: "ENODATA\n", stderr: /^webpod: queryTxt denied\.t200\.test: ENODATA, the routes deny 127\.0\.0\.1:\d+\n$/ },
+  // The relay refuses the upstream (its token's allow list): ESERVFAIL at once, and why.
+  { name: "net-dns-refused", network: "relay-refused", env: { WEBPOD_NODE_TRACE: "1" }, args: ["-e", "const t0 = Date.now(); require('dns').resolveTxt('t200.test', (e) => require('dns').resolveMx('t200.test', (e2) => console.log(e.code, e2.code, Date.now() - t0 < 4000)))"], stdout: "ESERVFAIL ESERVFAIL true\n", stderr: /^webpod: queryTxt t200\.test: ESERVFAIL, the relay refused 127\.0\.0\.1:\d+: relay: denied/ },
 ];
 
 const script = (f) => "(" + f.toString() + ")()";
+
+function dnsRecords() {
+  const dns = require("dns"), p = dns.promises;
+  const show = (what, v) => console.log(what, JSON.stringify(v, (k, x) => (x instanceof ArrayBuffer ? Buffer.from(x).toString("hex").slice(0, 8) : x)));
+  const queries = [["srv", "resolveSrv", "_sip._tcp.t200.test"], ["srv-cname", "resolveSrv", "_sip._tcp.alias.t200.test"], ["txt", "resolveTxt", "t200.test"], ["mx", "resolveMx", "t200.test"], ["ns", "resolveNs", "t200.test"], ["cname", "resolveCname", "alias.t200.test"], ["caa", "resolveCaa", "t200.test"], ["naptr", "resolveNaptr", "t200.test"], ["soa", "resolveSoa", "t200.test"], ["tlsa", "resolveTlsa", "_443._tcp.t200.test"], ["ptr", "resolvePtr", "10.2.0.192.in-addr.arpa"], ["any", "resolveAny", "any.t200.test"], ["any-rfc8482", "resolveAny", "rfc8482.t200.test"], ["reverse", "reverse", "192.0.2.10"], ["nxdomain", "resolveTxt", "nxdomain.t200.test"], ["nodata", "resolveSrv", "t200.test"], ["servfail", "resolveTxt", "servfail.t200.test"]];
+  (async () => {
+    for (const [what, f, name] of queries) {
+      try { show(what, await p[f](name)); } catch (e) { console.log(what, e.code, e.syscall, e.hostname); }
+    }
+    show("resolve", await p.resolve("t200.test", "MX"));
+    // Larger than a UDP answer: whole all the same.
+    dns.resolveTxt("big.t200.test", (e, r) => {
+      console.log("callback", e, r.length, r[11][0].slice(0, 9));
+      new dns.Resolver().resolveSrv("_sip._tcp.t200.test", (e2, s) => console.log("Resolver", e2, s.map((x) => x.name + ":" + x.port).join()));
+    });
+  })();
+}
 
 function listenHttp() {
   let n = 0;

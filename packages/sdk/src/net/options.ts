@@ -31,6 +31,18 @@ export interface NetworkOptions {
    */
   relay?: { url: string; token?: string; getToken?: () => string | Promise<string> };
   /**
+   * DNS records other than A and AAAA (SRV, TXT, MX, CAA, ...: `mongodb+srv://`, `dig`, `dns.resolveSrv`), for the
+   * guest and host processes alike. With a `relay` the gateway asks `upstream` for them, over DNS over TCP through
+   * the relay, and caches the answers: `"host:port"` (default `"9.9.9.9:53"`, Quad9), `"[ipv6]:port"`, or a name,
+   * which the relay resolves. A and AAAA records stay the gateway's (fake IPs, so connections go by name through the
+   * routes): they are taken out of the answers. The relay's operator and the upstream see the names asked, the
+   * upstream the relay's address (not the user's); the relay's destination policy must allow `upstream`
+   * (docs/relay-protocol.md). `false`, or no relay: there are none (ENODATA, as for a name without such records);
+   * none either while the `routes` do not send TCP to `upstream` through the relay (a deny rule for it, `mode:
+   * "none"` without a route).
+   */
+  dns?: { upstream?: string } | false;
+  /**
    * First match wins; then the public npm and PyPI registries -> fetch with `stripHeaders:
    * "non-safelisted"` (route them through the CORS proxy for private packages), HTTP/TLS -> fetch,
    * WebSocket -> websocket, TCP and UDP -> relay or deny (DNS stays local unless a rule routes
@@ -59,5 +71,5 @@ export function workerNetworkConfig(n: NetworkOptions): Record<string, unknown> 
   const routes = n.routes?.map((r) => ({ ...r, ports: typeof r.ports === "number" ? [r.ports, r.ports] : r.ports }));
   const relay = n.relay ? { url: n.relay.url, ...(n.relay.token ? { token: n.relay.token } : {}) } : undefined;
   const corsProxy = typeof n.corsProxy === "string" ? { url: n.corsProxy } : n.corsProxy;
-  return { mode: n.mode, corsProxy, relay, routes, mtu: n.mtu };
+  return { mode: n.mode, corsProxy, relay, routes, mtu: n.mtu, dns: n.dns };
 }

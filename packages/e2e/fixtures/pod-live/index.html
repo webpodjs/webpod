@@ -9,8 +9,9 @@
   // (root shell, stdout + stderr) and window.__log(). &exec=1: in the fixture's execution origin
   // (another site, http://127.0.0.1:4178), the FS Worker passed as data. &host=1: host node
   // processes (hostExec, packages/host-exec/dist; in this page unless &exec=1). &shares=1: with the FS
-  // Worker's host shares (their $HOME and /tmp).
-  import { Pod, fsWorker } from "/sdk/index.js";
+  // Worker's host shares (their $HOME and /tmp). &relay=<ws url>&dns=<host:port>, the relay's token in the
+  // fragment (#token=): a net Worker (/net-worker/) with that relay, the DNS resolver upstream through it.
+  import { Pod, fsWorker, netWorker } from "/sdk/index.js";
   const q = new URLSearchParams(location.search);
   const out = document.getElementById("out");
   const log = (s) => (out.textContent += s + "\n");
@@ -31,11 +32,16 @@
       const options = { onLog: (l, t) => log(`[fs ${l}] ${t}`) };
       const fs = exec ? { url: "/fs-worker/worker.js", init, options } : await fsWorker("/fs-worker/worker.js", init, options);
       const hostExec = q.get("host") === "1" ? { node: true, workerUrl: "/host-exec/dist/worker.js", onLog: (l, t) => l !== "debug" && log(`[hostExec ${l}] ${t}`) } : undefined;
+      const relay = q.get("relay");
+      const netOptions = { onLog: (l, t) => log(`[net ${l}] ${t}`) };
+      const net = !relay ? undefined : exec ? { url: "/net-worker/worker.js", options: netOptions } : netWorker("/net-worker/worker.js", netOptions);
+      const network = relay ? { relay: { url: relay, token: new URLSearchParams(location.hash.slice(1)).get("token") }, dns: { upstream: q.get("dns") } } : undefined;
       const pod = await Pod.boot({
         // Unset with hostExec would be the SDK's own execution origin.
         executionOrigin: exec ?? false,
         memory: "512MiB",
-        engine: { manifestUrl: "/engine/engine-manifest.json", fs, onLog: (l, t) => log(`[engine ${l}] ${t}`) },
+        network,
+        engine: { manifestUrl: "/engine/engine-manifest.json", fs, net, onLog: (l, t) => log(`[engine ${l}] ${t}`) },
         hostExec,
       });
       window.__pod = pod;

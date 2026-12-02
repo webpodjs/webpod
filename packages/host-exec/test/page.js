@@ -25,9 +25,22 @@ try {
   const debug = q.get("debug");
   // cpus: as the SDK's controller sends its own (the case os-cpus checks that it arrives). tmp: a /tmp of its own, as
   // node-fast's webpod-tmp share (fs-cp-mounts).
-  const host = await createHost({ files, dirs, network: net ? NETWORK : null, options: debug ? { debug } : null, cpus: 3, tmp: true });
+  const create = (network) => createHost({ files, dirs, network, options: debug ? { debug } : null, cpus: 3, tmp: true });
+  const host0 = await create(net ? NETWORK : null);
+  // A case's `network`: a pod of its own, with the relay run.mjs started (&relay, &token: one whose
+  // allow list has no room for the upstream, &token2) and its mock DNS server as the upstream resolver (&dns).
+  const relay = (token) => ({ url: q.get("relay"), token: q.get(token) });
+  const networks = {
+    relay: { ...NETWORK, relay: relay("token"), dns: { upstream: q.get("dns") } },
+    "relay-dns-off": { ...NETWORK, relay: relay("token"), dns: false },
+    "relay-refused": { ...NETWORK, relay: relay("token2"), dns: { upstream: q.get("dns") } },
+    "relay-routes-deny": { ...NETWORK, routes: [...NETWORK.routes, { host: "127.0.0.1", via: "deny" }], relay: relay("token"), dns: { upstream: q.get("dns") } },
+  };
+  const hosts = new Map([[undefined, host0]]);
   const results = [];
   for (const c of list) {
+    if (!hosts.has(c.network)) hosts.set(c.network, await create(networks[c.network]));
+    const host = hosts.get(c.network);
     // sessions: the 9P sessions its processes left open (each ends with its process).
     const open0 = c.sessions !== undefined ? await host.sessions() : 0;
     const running = host.run({ argv: ["/usr/local/bin/node", ...c.args], env: c.env, cwd: "/workspace/" + c.name, stdin: c.stdin ?? null, shim: c.shim ?? null });
@@ -37,7 +50,7 @@ try {
     results.push({ name: c.name, ...r, ...(page ? { page: await page } : {}), ...(debug ? { traces: host.traces.slice(t0) } : {}), ...(c.sessions !== undefined ? { sessions: (await host.sessions()) - open0 } : {}) });
     out.textContent = results.map((x) => x.name + " " + x.code + " " + x.ms + " ms").join("\n");
   }
-  host.close();
+  for (const h of hosts.values()) h.close();
   window.results = results;
 } catch (e) {
   window.results = { error: String(e?.stack ?? e) };

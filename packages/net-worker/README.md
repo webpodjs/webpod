@@ -6,7 +6,8 @@ produces frames into `toEngine`.
 
 - **Gateway** 192.168.127.1/24: DHCP (the guest gets 192.168.127.2, router and DNS = gateway, MTU
   option 26), DNS answering fake IPs (198.18.0.0/16, stable per name for the pod's lifetime; AAAA
-  gets an empty answer).
+  gets an empty answer); with a relay, the other record types (SRV, TXT, MX,...) from an upstream
+  resolver through it ("DNS" below).
 - **Egress** (no proxy variables needed): HTTP/1.1 is proxied transparently through `fetch()`,
   HTTPS too after TLS interception with the pod CA, WebSocket upgrades through the browser's
   `WebSocket`; optionally a CORS proxy (docs/cors-proxy-protocol.md) and an L4 relay for raw TCP
@@ -62,6 +63,7 @@ interception without flags.
 | `mode` | `"browser"` (default) or `"none"`: HTTP, HTTPS and WebSocket are denied unless a route allows them; no relay default |
 | `corsProxy` | URL or `{ url, token? }` of a webpod CORS proxy, for `via: "cors-proxy"` routes |
 | `relay` | `{ url, token?, getToken? }`: an L4 relay; raw TCP goes through it by default. `getToken()` runs in the page and is called for each relay connection (also after the relay rejects an expired token) |
+| `dns` | `{ upstream? }` or `false`: with a relay, the upstream resolver of the records other than A and AAAA ("DNS" below); `upstream`: `"host:port"` (default `"9.9.9.9:53"`), `"[ipv6]:port"`, or a name the relay resolves. `false`: none; none either while the routes do not send TCP to the upstream through the relay (a deny rule for it, `mode: "none"` without a route) |
 | `routes` | `[{ host?, ports?, protocol?, via, stripHeaders? }]`, first match wins. `host`: `example.com`, `*.example.com`, `10.0.0.0/8` or `*`; `ports`: one port or `[lo, hi]`; `protocol`: `http`, `tls`, `websocket`, `tcp`, `udp`; `via`: `fetch`, `websocket`, `cors-proxy`, `relay`, `deny`. `stripHeaders: "non-safelisted"` (with `via: "fetch"`): only CORS-safelisted request headers, so no preflight (registry.npmjs.org refuses preflights); all others, `Authorization` too, are dropped |
 | `lan`, `hostname` | join the page LAN of that name (see below); `lan: { name, allow }` limits what this guest may open connections to |
 | `mtu` | link MTU, default 65520 like the QEMU-Wasm engine's virtio-net `host_mtu` (both must match; large frames are about 3x faster than 1500 under TCG) |
@@ -78,6 +80,34 @@ any server on port 53 get fake IPs unless a rule routes them (`{ host: "8.8.8.8"
 protocol: "udp", via: "relay" }`). Relayed UDP is one relay stream per guest 4-tuple, one DATA frame
 per datagram, closed after 60 s idle; the Cloudflare relay refuses UDP. A `tls` route to the relay
 tunnels HTTPS end to end instead of intercepting it.
+
+### DNS
+
+The gateway answers A queries with fake IPs and AAAA with no data, whatever the name. With a relay
+(and `dns` not `false`, and routes that send TCP to the upstream through the relay, as by default
+in `mode: "browser"`: a deny rule for it, or `mode: "none"` without a route, turns it off), the
+other record types (SRV, TXT, MX, NS, CNAME, CAA, NAPTR, SOA, TLSA, ANY,
+and PTR of addresses it did not give) come from `dns.upstream` (default `9.9.9.9:53`, Quad9:
+Cloudflare's resolvers are out of reach of a relay on Cloudflare Workers) over DNS over TCP (RFC
+7766): one relay stream, opened at the first query and closed after 30 s without one, its queries
+pipelined; a query without an answer after 5 s fails (SERVFAIL), one whose stream ends goes once
+more on a new one (1 s later when it failed: the relay reconnects first). HTTPS and SVCB records
+stay without data (their address hints and ECH keys would take clients past the fake IPs and the TLS
+interception). At most 64 queries are in flight and 1024 questions wait; the guest has at most 16
+DNS over TCP connections to the gateway. A and AAAA records are taken out of every answer (CNAMEs stay): the program
+asks the gateway for the A of a name next and gets its fake IP, so its connections go by name
+through the routes and deny rules. Answers are cached by name and type for their TTL (at most 300
+s; NXDOMAIN and no data for the SOA's minimum, at most 60 s; 512 answers or 256 KiB in all) and
+shared with host processes (`query` below). A guest's UDP answer fits the size its query offers
+(EDNS0, at most 4096; else 512 bytes), truncated with TC otherwise; the gateway answers DNS over TCP
+too (c-ares asks again there). The gateway's own names (`host.webpod.internal`, LAN peers,
+`localhost`) never go upstream. When the relay refuses the upstream (its destination policy, a
+token's `allow`: RST 4), queries fail at once for 30 s (SERVFAIL; ESERVFAIL with the reason for host
+processes) instead of timing out. Without a relay, or with `dns: false`, they have no data, as
+before.
+
+Privacy: the names go to the relay's operator and to the upstream resolver, which sees the relay's
+address, not the user's. `dns: false` keeps them in the pod.
 
 ## Messages
 
@@ -162,6 +192,9 @@ same address: the same router (routes, `mode`, CORS proxy, relay, deny), sniffin
 resolve in the guest's DNS (fake IPs). Loopback is refused (localhost is not the browser's).
 
 On the port, the process sends `{ type: "lookup", id, host }` (answered `{ type: "lookup", id, address }`, IPv4),
+`{ type: "query", id, name, qtype }` (a record type other than A and AAAA, the DNS type's number; "DNS" above:
+answered `{ type: "query", id, result }`, `result` what node's `dns.resolve*` gives, or `{ type: "query", id, code,
+reason? }`, c-ares's code, `reason` when the pod is the cause: no resolver, the relay refused, no answer),
 `{ type: "connect", id, address, port }` (answered `connected`, or `reset` with a reason), `{ type: "tls", id,
 servername }` before any data (answered `{ type: "tls", id, error? }`, below), `{ type: "data", id, data }`, `{ type: "end", id }`
 (FIN) and `{ type: "close", id }` (destroy); it acknowledges what it took with `{ type: "ack", id, bytes }` (at most
@@ -177,8 +210,8 @@ previews, pod.net.connect, a preview's WebSocket) and the guest's TCP connection
 (the agent's forwarder) go to the process instead of the guest: `{ type: "accept", id, port }` on its port, with an id
 this Worker picks (negative), then the same `data` / `end` / `reset` and `ack` / `close` as a connection of its own.
 Registrations are by the current listener: after an unlisten, new connections go to the guest again (vite 8 listens,
-closes and listens again on its port); accepted ones go on. The gateway serves only UDP itself (DNS 53, DHCP 67), so
-no port of its own is taken by a host listener. `host-socket-close` ends the process's listens too.
+closes and listens again on its port); accepted ones go on. The gateway serves only UDP itself (DNS 53, DHCP 67), and
+TCP 53 when it forwards DNS, which a host listener on 53 takes over. `host-socket-close` ends the process's listens too.
 
 **The pod's localhost.** A process's `connect` to `127.0.0.1` or `::1`: where a host process listens on that
 port, the two connections are joined here (the listener gets `accept`); otherwise this Worker asks the host for the

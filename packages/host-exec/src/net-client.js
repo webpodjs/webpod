@@ -7,13 +7,16 @@
 // README.md "Listening"): `listen(address, port)` -> { port, req } | { error: errno }, synchronous as in libuv.
 // The net Worker hands each connection to the port over as { type: "accept", id, port } (negative ids).
 const UV = { ECONNREFUSED: -111, ECONNRESET: -104 };
-// The realm's: node replaces globalThis.queueMicrotask with its own.
+// The realm's: node replaces globalThis.queueMicrotask with its own (and its timers).
 const hostQueueMicrotask = globalThis.queueMicrotask;
+const hostSetTimeout = globalThis.setTimeout, hostClearTimeout = globalThis.clearTimeout;
 const IPV4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+// A query the net Worker never answers (one older than) fails after this.
+const QUERY_GIVE_UP_MS = 15000;
 
 export function netClient(port, { warn = () => {}, listen = null, unlisten = () => {} } = {}) {
   let next = 1;
-  const conns = new Map(), lookups = new Map();
+  const conns = new Map(), lookups = new Map(), queries = new Map();
   /** port -> [onconnection, ...] (a process may listen on one port at several addresses) */
   const servers = new Map();
   const post = (m, transfer) => port.postMessage(m, transfer);
@@ -26,6 +29,10 @@ export function netClient(port, { warn = () => {}, listen = null, unlisten = () 
       const cb = lookups.get(m.id);
       lookups.delete(m.id);
       cb?.(m.address ? [m.address] : []);
+      return;
+    }
+    if (m.type === "query") {
+      queries.get(m.id)?.(m);
       return;
     }
     if (m.type === "accept") {
@@ -73,6 +80,18 @@ export function netClient(port, { warn = () => {}, listen = null, unlisten = () 
       const id = next++;
       lookups.set(id, cb);
       post({ type: "lookup", id, host: name });
+    },
+    /**
+     * DNS records other than A and AAAA, from the pod's upstream resolver through its relay: qtype is the DNS
+     * type (33: SRV, ...). cb({ result }) with node's result (resolveSrv's list, ...) or cb({ code, reason? }), c-ares's
+     * code (ENODATA without a resolver).
+     */
+    query(name, qtype, cb) {
+      const id = next++;
+      const t = hostSetTimeout(() => done({ code: "ETIMEOUT", reason: "no answer from the net Worker" }), QUERY_GIVE_UP_MS);
+      const done = (m) => { if (!queries.delete(id)) return; hostClearTimeout(t); cb(m); };
+      queries.set(id, done);
+      post({ type: "query", id, name: String(name), qtype });
     },
     /** A connection: events onconnect(status), ondata(bytes), onend(), onerror(errno). */
     connect(address, portNo, ev) {

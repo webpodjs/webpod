@@ -168,6 +168,20 @@ With a relay, raw TCP and UDP use it by default (`ssh`, `psql`, `nc`); DNS stays
 IPs, so HTTP routes keep working) unless a route sends port 53 elsewhere. `mode: "none"` turns the
 defaults off: only the routes' hosts are reachable, which suits sandboxes for untrusted code.
 
+With a relay the pod also has the DNS records other than A and AAAA (SRV, TXT, MX, CAA,...: a
+`mongodb+srv://` connection string, `dig -t txt`, `dns.resolveSrv` in host processes): the gateway
+asks `network.dns.upstream` (default `9.9.9.9:53`, Quad9) for them over DNS over TCP through the
+relay and caches the answers (their TTL, at most 5 minutes; no data at most 1 minute). A and AAAA
+records stay the pod's own (fake IPs), taken out of the answers. The relay's destination policy must
+allow the upstream on port 53 (`webpod-relay` and the Cloudflare relay do by default; a token's
+`allow` list must include it, `docs/relay-protocol.md` §5); if it refuses, the queries fail at once
+(SERVFAIL; ESERVFAIL in host processes, with the reason under `WEBPOD_NODE_TRACE=1`). It follows the
+routes, as the TCP connection to the upstream it is: a rule that denies it (`{ host: "9.9.9.9", via:
+"deny" }`, a `*` one), or `mode: "none"` without a route that sends it to the relay, turns it off.
+Privacy: the
+names asked go to the relay's operator and to the upstream resolver, which sees the relay's address,
+not the user's. `network.dns: false` keeps them in the pod (no such records, as without a relay).
+
 TLS tunnelled end to end (`protocol: "tls", via: "relay"`) is verified against the guest's public
 roots, not the pod CA. OpenSSL clients find them in `/etc/webpod/certs` through `SSL_CERT_DIR`,
 which the agent sets once it has indexed the system bundle (`SSL_CERT_FILE` names only the pod CA, so
