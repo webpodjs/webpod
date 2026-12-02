@@ -22,9 +22,10 @@ export const EXEC = [
   { test: /(?:^|\/)(?:@pnpm\/exe\.[^/]+|pnpm)\/(?:pnpm|pn)$/, pkg: (p) => p.replace(/\/[^/]+$/, "/package.json"), use: "@pnpm/wasm", bin: "dist/pnpm.mjs", optIn: "WEBPOD_HOST_PNPM_WASM" },
   { test: /(?:^|\/)(?:@pnpm\/exe\.[^/]+|pnpm)\/(?:pnpx|pnx)$/, pkg: (p) => p.replace(/\/[^/]+$/, "/package.json"), use: "@pnpm/wasm", bin: "dist/pnpx.mjs", optIn: "WEBPOD_HOST_PNPM_WASM" },
   // TypeScript 7's tsc (Go): TypeScript's own wasip1 build of the same version, @typescript/typescript-wasip1-wasm
-  // (a lib/tsc.wasm, no runner: TSGO is). It exists for the 7.1 nightlies only: 7.0.x runs in the guest. Single
-  // threaded, no file watcher, stdin at EOF: --watch, --lsp and --api run in the guest.
-  { test: /(?:^|\/)@typescript\/typescript-linux-x64(?:-musl)?\/lib\/tsc$/, pkg: (p) => p.replace(/\/lib\/tsc$/, "/package.json"), use: "@typescript/typescript-wasip1-wasm", runner: "TSGO", guest: /^(?:--watch|-w|--lsp|--api)$/, versionText: (v) => "Version " + v },
+  // (a lib/tsc.wasm, no runner: TSGO is), which it publishes from 7.1 on; for 7.0.x, which has none, ours,
+  // @webpodjs/typescript-wasip1 (the upstream tag built unmodified, the same lib/tsc.wasm: scripts/typescript-wasip1).
+  // Single threaded, no file watcher, stdin at EOF: --watch, --lsp and --api run in the guest.
+  { test: /(?:^|\/)@typescript\/typescript-linux-x64(?:-musl)?\/lib\/tsc$/, pkg: (p) => p.replace(/\/lib\/tsc$/, "/package.json"), use: ["@typescript/typescript-wasip1-wasm", "@webpodjs/typescript-wasip1"], runner: "TSGO", guest: /^(?:--watch|-w|--lsp|--api)$/, versionText: (v) => "Version " + v },
 ];
 
 // Runners of an EXEC substitute that has no bin of its own: node -e <runner> <package dir> <args...>, a host node
@@ -149,8 +150,9 @@ export function scriptSubstitute(argv, cwd, fs, env = {}) {
 
 /**
  * The executable substitute for `path` (its realpath `real`, run with `args` in `env`): null when the table has
- * none, else the package to run ({ pkg, version, bin | runner, versionText: what --version prints }) or why not
- * ({ reason }). An entry with optIn applies only when that variable is "1" in env.
+ * none, else the package to run ({ pkg, version, bin | runner, versionText: what --version prints; pkgs: the packages
+ * to try in order, an entry's use when it names more than one, pkg the first }) or why not ({ reason }). An entry
+ * with optIn applies only when that variable is "1" in env.
  */
 export function execSubstitute(path, real, fs, args = [], env = {}) {
   for (const t of EXEC) {
@@ -160,9 +162,10 @@ export function execSubstitute(path, real, fs, args = [], env = {}) {
     let version;
     try { version = JSON.parse(fs.text(t.pkg(hit)) ?? "null")?.version; } catch {}
     if (!version) return { reason: "no version for " + hit };
+    const pkgs = [].concat(t.use);
     const arg = t.guest && args.slice(1).find((a) => t.guest.test(a));
-    if (arg) return { reason: arg + " (" + t.use + ")" };
-    return { pkg: t.use, version, bin: t.bin, runner: t.runner && RUNNERS[t.runner], versionText: (t.versionText ?? String)(version) };
+    if (arg) return { reason: arg + " (" + pkgs.join(", ") + ")" };
+    return { pkg: pkgs[0], pkgs, version, bin: t.bin, runner: t.runner && RUNNERS[t.runner], versionText: (t.versionText ?? String)(version) };
   }
   return null;
 }

@@ -9,6 +9,8 @@
 //     --scripts                            with the install scripts (esbuild's postinstall runs esbuild-wasm)
 //     --build                              then vite build, twice; dist/'s sha1s compared with a native vite build's
 //                                          (the napi-wasm substitutes: rollup, rolldown, lightningcss)
+//     --wasm-cache <dir>                   its packages (<name>@<version> directories) in the substitutes' cache
+//                                          (/workspace/.webpod/cache/npm-wasm): ones the registry has not got yet
 //     MAX_THREADS=<n>                      at most n worker_threads threads at once, as the SDK's hostExec.maxThreads
 //                                          (16 by default); unlimited without it
 //   node test/run.mjs --project <dir> <cmds.json>  commands of a project with its node_modules (npm install it natively
@@ -110,6 +112,15 @@ if (npmMode) {
   };
   pack(src);
   writeFileSync(join(fixtureDir, "fixture.json"), JSON.stringify(fixture));
+  // --wasm-cache: served as they are (wasm-cache/), listed in wasm-cache.json.
+  if (args.includes("--wasm-cache")) {
+    const cache = args[args.indexOf("--wasm-cache") + 1], list = [];
+    const walk = (rel) => { for (const n of readdirSync(join(cache, rel))) { const r = rel ? rel + "/" + n : n; if (statSync(join(cache, r)).isDirectory()) walk(r); else list.push(r); } };
+    walk("");
+    cpSync(cache, join(fixtureDir, "wasm-cache"), { recursive: true });
+    writeFileSync(join(fixtureDir, "wasm-cache.json"), JSON.stringify(list));
+    console.log("wasm cache: " + list.length + " files of " + cache);
+  }
   // Native npm on the same machine, empty cache, for the comparison.
   const app = join(fixtureDir, "native");
   cpSync(src, app, { recursive: true, filter: (p) => !/\/(node_modules|dist)(\/|$)/.test(p.slice(src.length)) });
