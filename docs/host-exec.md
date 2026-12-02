@@ -477,4 +477,10 @@ with 8 KB as the limit, about 300 ms). A directory per version of the rewrite: a
 the other versions'. Nothing removes the files of package versions a workspace no longer has; deleting the cache is
 safe.
 
+The guest's own commands on the shared workspace go through 9P under emulation, a few round trips per file: on
+the bench's Angular project, BusyBox `find node_modules -type f` over its 16,205
+files took 73 s and `rm -rf node_modules` 149 s, where `node -e "fs.rmSync('node_modules', { recursive: true })"` from
+the same shell (a host process) took 4.9 s, and `npm ci` removes it on the host as part of its 29 s. Large trees are
+better removed or walked by a host process.
+
  has the conditions and the raw results.
