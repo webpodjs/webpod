@@ -378,16 +378,46 @@ function loadNapiRs(ctx, Module, path, readText, readJson, nodeThreads) {
   }
 }
 
+// A new thread keeps the process alive while it starts: from emnapi's "load" message until the thread's first message
+// after its "loaded" (the thread it then runs has begun), at most 1 s after "loaded" (a pool thread may wait for work
+// and say nothing), or its error or exit. The loaders' workers are unref'd (as in node), and a Web Worker starts once
+// this thread has returned to its event loop, then loads the module (megabytes: rolldown's): seconds when the pod is
+// busy, while the addon waits for its new thread asynchronously and nothing else may be pending. The loop went idle
+// then and emitted beforeExit, on which emnapi destroys its contexts, every addon's env with them; all napi calls then
+// failed (astro build beside another busy process: the compiler's [UnknownCompilerError] unreachable, its napi-rs
+// asserting on a null env).
+function threadLoad(ctx) {
+  let held = false, timer = null;
+  const done = () => {
+    if (timer !== null) { ctx.host.clearTimeout(timer); timer = null; }
+    if (held) { held = false; ctx.loop.unref(); }
+  };
+  return {
+    sent(m) { if (m?.__emnapi__?.type === "load" && !held) { held = true; ctx.loop.ref(); } },
+    got(data) {
+      if (!held) return;
+      if (data?.__emnapi__?.type !== "loaded") done();
+      else if (timer === null) timer = ctx.host.setTimeout(() => { timer = null; done(); }, 1000);
+    },
+    done,
+  };
+}
+
 // worker_threads' Worker for napiRsThreads "node": the thread script (wasi-worker.mjs) as node runs it, its
 // node:wasi's ExperimentalWarning silenced (the native addon prints nothing).
 function napiRsNodeWorker(ctx) {
   const { Worker } = ctx.requireBuiltin("worker_threads");
   const { pathToFileURL } = ctx.requireBuiltin("url");
   return class extends Worker {
+    #load = threadLoad(ctx);
     constructor(file, options) {
       const url = JSON.stringify(pathToFileURL(String(file)).href);
       super("const w = process.emitWarning; process.emitWarning = () => {}; import(" + url + ").finally(() => { process.emitWarning = w; });", { ...options, eval: true });
+      this.on("message", (d) => this.#load.got(d));
+      this.on("error", () => this.#load.done());
+      this.on("exit", () => this.#load.done());
     }
+    postMessage(m, transfer) { this.#load.sent(m); return super.postMessage(m, transfer); }
   };
 }
 
@@ -399,6 +429,7 @@ function napiRsThreads(ctx, threadScript) {
       this.threadId = ++nextId;
       this.listeners = new Map();
       this.refd = false;
+      this.load = threadLoad(ctx);
       this.w = ctx.host.threadWorker(threadScript);
       const dbg = ctx.host.env.WEBPOD_NAPI_DEBUG ? (...a) => ctx.host.write(2, "[napi thread " + this.threadId + "] " + a.join(" ") + "\n") : null;
       this.dbg = dbg;
@@ -407,9 +438,9 @@ function napiRsThreads(ctx, threadScript) {
       this.w.onmessage = (e) => {
         this.dbg?.("message", JSON.stringify(e.data?.__emnapi__?.type ?? (e.data?.__fs__ ? "fs " + e.data.__fs__.type : Object.keys(e.data ?? {}))));
         if (e.data && e.data.__fs__) { this.__webpodFsProxy?.(e); return; }
-        ctx.loop.callback(() => this.emit("message", e.data));
+        ctx.loop.callback(() => { this.emit("message", e.data); this.load.got(e.data); });
       };
-      this.w.onerror = (e) => { e.preventDefault?.(); ctx.loop.callback(() => this.emit("error", e.error ?? new Error(e.message ?? "worker error"))); };
+      this.w.onerror = (e) => { e.preventDefault?.(); ctx.loop.callback(() => { this.emit("error", e.error ?? new Error(e.message ?? "worker error")); this.load.done(); }); };
       this.w.onmessageerror = (e) => ctx.loop.callback(() => this.emit("messageerror", e));
     }
     on(type, f) { const l = this.listeners.get(type) ?? []; l.push(f); this.listeners.set(type, l); return this; }
@@ -418,12 +449,12 @@ function napiRsThreads(ctx, threadScript) {
     off(type, f) { const l = this.listeners.get(type); if (l) { const i = l.indexOf(f); if (i >= 0) l.splice(i, 1); } return this; }
     removeListener(type, f) { return this.off(type, f); }
     emit(type, ...a) { for (const f of [...(this.listeners.get(type) ?? [])]) f(...a); }
-    postMessage(m, transfer) { this.dbg?.("post", JSON.stringify(m?.__emnapi__?.type ?? Object.keys(m ?? {}))); this.w.postMessage(m, transfer); }
+    postMessage(m, transfer) { this.dbg?.("post", JSON.stringify(m?.__emnapi__?.type ?? Object.keys(m ?? {}))); this.load.sent(m); this.w.postMessage(m, transfer); }
     // A pool thread does not keep the process alive (node: unref'd workers); a busy one is waited for by the
     // addon's own promise / threadsafe-function refs.
     ref() { if (!this.refd) { this.refd = true; ctx.loop.ref(); } }
     unref() { if (this.refd) { this.refd = false; ctx.loop.unref(); } }
-    terminate() { this.unref(); this.w.terminate(); ctx.loop.later?.(() => this.emit("exit", 1)); return Promise.resolve(1); }
+    terminate() { this.unref(); this.load.done(); this.w.terminate(); ctx.loop.later?.(() => this.emit("exit", 1)); return Promise.resolve(1); }
   }
   // fs for the threads' proxied calls. The protocol sends results as JSON and has the thread revive them
   // with memfs's classes, chosen by which export of this fs object is their constructor: so stats and
