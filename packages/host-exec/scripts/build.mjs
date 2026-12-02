@@ -65,6 +65,27 @@ for (const d of ["acorn/acorn/dist/acorn.js", "acorn/acorn-walk/dist/walk.js", "
   if (!lib[id].includes(from)) throw new Error(id + ": isErrorLike is not what scripts/build.mjs edits");
   lib[id] = lib[id].replace(from, "(ObjectPrototypeHasOwnProperty(obj, 'stack') || require('internal/util/types').isNativeError(obj));");
 }
+// Between two timers, two lists of timers and two immediates node runs the tick queue and the microtasks
+// (runNextTicks); its runMicrotasks() cannot run the realm's microtasks here, the realm runs them when the loop is
+// back in its event loop. So processTimers and processImmediate return there when the timers binding's yieldTurn()
+// says the loop goes on with them in a turn of its own (src/impl-loop.js): the list at the top of the queue,
+// the outstanding immediates and the one that ran last (whose _idleNext is the next one's, after a clearImmediate
+// too) are where they were.
+{
+  const id = "internal/timers";
+  const edits = [
+    ["  const outstandingQueue = new ImmediateList();\n", "  const outstandingQueue = new ImmediateList();\n  let yieldedAfter, timersYielded = false;\n"],
+    ["    let prevImmediate;\n    let ranAtLeastOneImmediate = false;\n    while (immediate !== null) {\n      if (ranAtLeastOneImmediate)\n        runNextTicks();\n",
+      "    let prevImmediate = yieldedAfter;\n    yieldedAfter = undefined;\n    let ranAtLeastOneImmediate = false;\n    while (immediate !== null) {\n      if (ranAtLeastOneImmediate) {\n        if (binding.yieldTurn()) { yieldedAfter = prevImmediate; return; }\n        runNextTicks();\n      }\n"],
+    ["      if (ranAtLeastOneList)\n        runNextTicks();\n      else\n        ranAtLeastOneList = true;\n      listOnTimeout(list, now);\n",
+      "      if (ranAtLeastOneList) {\n        if (binding.yieldTurn()) return 0;\n        runNextTicks();\n      } else\n        ranAtLeastOneList = true;\n      listOnTimeout(list, now);\n      if (timersYielded) { timersYielded = false; return 0; }\n"],
+    ["      if (ranAtLeastOneTimer)\n        runNextTicks();\n", "      if (ranAtLeastOneTimer) {\n        if (binding.yieldTurn()) { timersYielded = true; return; }\n        runNextTicks();\n      }\n"],
+  ];
+  for (const [from, to] of edits) {
+    if (lib[id].split(from).length !== 2) throw new Error(id + ": the timers' loops are not what scripts/build.mjs edits");
+    lib[id] = lib[id].replace(from, to);
+  }
+}
 // Node's own async functions (fs/promises, streams, undici's fetch, ...) rewritten for AsyncLocalStorage across await
 // (src/impl-acf.js), here rather than in each process.
 {

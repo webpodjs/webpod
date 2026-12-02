@@ -12,8 +12,10 @@ export class Loop {
   constructor(ctx) {
     this.ctx = ctx; this.start = hostNow(); this.refs = 0; this.timerRef = false; this.timer = null; this.timerDue = 0;
     this.immediatePosted = false; this.exiting = false; this.checkPosted = false;
+    // The round of timers or immediates running (phase), one that goes on in the next turn (resume), the timers' time.
+    this.phase = null; this.resume = null; this.timersNow = 0; this.timersDue = false;
     const ch = new MessageChannel(); this.port = ch.port2; ch.port1.onmessage = () => this.turn(); this.post = () => ch.port2.postMessage(0);
-    // Each MessageChannel task is one loop iteration (immediates, then the idle check).
+    // Each MessageChannel task is one loop iteration (a round of timers that goes on, immediates, then the idle check).
   }
   now() { return hostNow() - this.start; }
   tick() {
@@ -26,7 +28,12 @@ export class Loop {
    * not run nextTicks in the middle of that JS. JS in a microtask runs outside any callback, where such a call would
    * be the outermost: what a binding hands over there comes from a microtask of its own (net-client.js's resume()).
    */
-  callback(fn, ...args) {
+  callback(fn, ...args) { return this.call(fn, args); }
+  /**
+   * callback(fn, ...args); when fn threw (an uncaught exception, handled) and again() says so, fn again at once, before
+   * the tick queue: node's RunTimers and CheckImmediate go on with the round so.
+   */
+  call(fn, args, again) {
     let r;
     const outer = this.inCallback;
     this.inCallback = true;
@@ -34,7 +41,11 @@ export class Loop {
     // A callback from the host starts in the root async context frame and leaves it so (impl-acf.js), as
     // InternalCallbackScope; a binding's request or handle sets its own around its callback.
     if (!outer) this.ctx.acfFrame?.set(undefined);
-    try { r = fn(...args); } catch (e) { this.ctx.fatal(e, false); }
+    for (;;) {
+      try { r = fn(...args); break; } catch (e) { this.ctx.fatal(e, false); }
+      if (this.exiting || !again?.()) break;
+      if (!outer) this.ctx.acfFrame?.set(undefined);
+    }
     if (!outer) try { this.tick(); } catch (e) { this.ctx.fatal(e, false); }
     if (!outer) this.ctx.acfFrame?.set(undefined);
     this.inCallback = outer;
@@ -43,12 +54,43 @@ export class Loop {
     return r;
   }
   schedule() { if (!this.checkPosted) { this.checkPosted = true; this.post(); } }
+  // A loop iteration: the rest of a round of timers, then the immediates (node's check phase).
   turn() {
     this.checkPosted = false;
-    const info = this.ctx.immediateInfo;
-    if (info && info[0] > 0 && this.ctx.processImmediate) this.callback(this.ctx.processImmediate);
     if (this.exiting) return;
+    // Between two callbacks of a round, the ticks the microtasks queued run after all of them, then their own
+    // microtasks, before the round goes on (node's processTicksAndRejections).
+    if (this.resume !== null && (this.ctx.tickInfo?.[0] || this.ctx.tickInfo?.[1])) { this.callback(() => {}); return; }
+    if (this.resume === "timers") {
+      this.resume = null;
+      this.runTimers(this.timersNow);
+      if (this.resume !== null || this.exiting) return;
+    }
+    const info = this.ctx.immediateInfo, resumed = this.resume === "check";
+    if (info && (info[0] > 0 || resumed) && this.ctx.processImmediate) {
+      this.resume = null;
+      this.phase = "check";
+      this.call(this.ctx.processImmediate, [], () => info[2] === 1);
+      this.phase = null;
+      if (this.resume !== null) return;
+    }
+    if (this.timersDue && !this.exiting) { this.timersDue = false; this.runTimers(this.now()); }
+    if (this.exiting || this.resume !== null) return;
     if (!this.alive()) this.settle();
+  }
+  /**
+   * The timers binding's, between two timers or two immediates of a round: node runs the tick queue and the microtasks
+   * there (runNextTicks), the realm runs its microtasks once this task ends. So the round goes on in a turn of its own
+   * (MessageChannel: no 4 ms clamp), the timers with the same time; no timer fires meanwhile. After an exit: none.
+   */
+  yieldTurn() {
+    if (this.exiting) return true;
+    if (this.phase === null) return false;
+    this.resume = this.phase;
+    // The timers' round schedules the next one at its end; a timer due meanwhile in a round of immediates runs after it.
+    if (this.phase === "timers" && this.timer !== null) { this.ctx.host.clearTimeout(this.timer); this.timer = null; }
+    this.schedule();
+    return true;
   }
   // The realm reports an unhandled rejection in a task of its own, after the one that rejected: one more turn
   // of the realm's loop before deciding the process is idle, so it is seen (and exits 1) as in node.
@@ -57,19 +99,32 @@ export class Loop {
     this.settling = true;
     this.ctx.host.setTimeout(() => { this.settling = false; if (!this.exiting && !this.alive()) this.idle(); }, 0);
   }
-  alive() { return this.refs > 0 || (this.timer !== null && this.timerRef) || (this.ctx.immediateInfo?.[1] ?? 0) > 0 || (this.ctx.immediateInfo?.[0] ?? 0) > 0; }
+  alive() { return this.resume !== null || this.refs > 0 || (this.timer !== null && this.timerRef) || (this.ctx.immediateInfo?.[1] ?? 0) > 0 || (this.ctx.immediateInfo?.[0] ?? 0) > 0; }
   ref() { this.refs++; }
   unref() { this.refs--; this.schedule(); }
   scheduleTimer(ms) {
-    if (this.timer !== null) this.ctx.host.clearTimeout(this.timer);
+    if (this.timer !== null) { this.ctx.host.clearTimeout(this.timer); this.timer = null; }
+    // A round of timers that goes on: its end schedules the next one.
+    if (this.resume === "timers") return;
     this.timerDue = this.now() + Math.max(1, ms);
     this.timer = this.ctx.host.setTimeout(() => this.fire(), Math.max(1, ms));
   }
   fire() {
     this.timer = null;
-    const next = this.callback(this.ctx.processTimers, this.now());
-    if (next) { this.timerRef = next > 0; this.scheduleTimer(Math.abs(next) - this.now()); }
+    // Not between two immediates of a round: after them (node's next iteration).
+    if (this.resume === "check") { this.timersDue = true; return; }
+    this.runTimers(this.now());
     this.schedule();
+  }
+  // node's RunTimers: processTimers with the loop's time, again after an uncaught exception that was handled; its
+  // result the next expiry (negative: unref'd), when the round did not yield.
+  runTimers(now) {
+    this.phase = "timers";
+    this.timersNow = now;
+    const next = this.call(this.ctx.processTimers, [now], () => true);
+    this.phase = null;
+    if (this.resume === "timers" || this.exiting) return;
+    if (next) { this.timerRef = next > 0; this.scheduleTimer(Math.abs(next) - this.now()); }
   }
   /** Nothing keeps the loop alive: beforeExit, then exit (node's SpinEventLoop / EmitProcessExit). */
   idle() {
@@ -185,14 +240,15 @@ Object.assign(impls, {
   task_queue: (ctx, b) => {
     // runMicrotasks() cannot drain the realm's microtask queue, so a nextTick scheduled from a
     // microtask (after a callback's tick already ran) would wait for the next callback. Node runs
-    // it in the same callback scope; here a microtask runs the tick queue as soon as one is scheduled.
+    // it in the same callback scope; here a microtask runs the tick queue as soon as one is scheduled
+    // (between two callbacks of a round of timers or immediates, the next turn does: Loop.turn).
     const raw = b.tickInfo;
     let posted = false;
     const tickInfo = new Proxy(raw, {
       get: (t, k) => t[k],
       set: (t, k, v) => {
         t[k] = v;
-        if (k === "0" && v === 1 && !ctx.loop.inCallback && !posted) {
+        if (k === "0" && v === 1 && !ctx.loop.inCallback && !posted && ctx.loop.resume === null) {
           posted = true;
           hostQueueMicrotask(() => { posted = false; if (raw[0]) ctx.loop.callback(() => {}); });
         }
@@ -239,6 +295,7 @@ Object.assign(impls, {
       scheduleTimer: (ms) => { ctx.trace("scheduleTimer", String(ms)); ctx.loop.scheduleTimer(ms); },
       toggleTimerRef: (v) => { ctx.loop.timerRef = v; ctx.loop.schedule(); },
       toggleImmediateRef: () => ctx.loop.schedule(),
+      yieldTurn: () => ctx.loop.yieldTurn(),
     };
   },
 });
