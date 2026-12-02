@@ -124,6 +124,29 @@ export function lightThread(path, fs) {
   return null;
 }
 
+// worker_threads scripts that start with more environment (impl-worker.js), unless it is shared (SHARE_ENV) or already
+// has it; the thread reads it but does not list it (not in Object.keys(process.env), nor in its children's).
+// piscina's worker (3 to 5) with atomics, the default, waits for its tasks in Atomics.wait and takes them with
+// receiveMessageOnPort, which here has only the messages that carry no port or SharedArrayBuffer (those are realm
+// messages, which a thread gets in an event): a task with ports sent while it waits never arrived (angular's parallel
+// TypeScript: its initialize at each rebuild of ng serve). PISCINA_DISABLE_ATOMICS=1: its tasks come in events,
+// as angular has them in WebContainers (where receiveMessageOnPort takes no transfers either).
+export const THREAD_ENV = [
+  { name: "piscina", scripts: ["dist/worker.js", "dist/src/worker.js"], env: { PISCINA_DISABLE_ATOMICS: "1" } },
+];
+
+/** The THREAD_ENV variables for a thread script (its path; fs as scriptSubstitute's), or null. */
+export function threadEnv(path, fs) {
+  for (const t of THREAD_ENV) {
+    const script = t.scripts.find((s) => path.endsWith("/" + s));
+    if (!script) continue;
+    let pj = null;
+    try { pj = JSON.parse(fs.text(path.slice(0, -script.length) + "package.json") ?? "null"); } catch {}
+    if (pj?.name === t.name) return t.env;
+  }
+  return null;
+}
+
 /**
  * The script substitute for a node process's argv (its script, `node script ...`, resolved against cwd; env its
  * environment): null when the table has none, else { pkg, version, bin, index } (bin null: nothing to run), index the

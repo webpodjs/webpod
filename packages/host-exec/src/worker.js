@@ -815,6 +815,12 @@ async function boot(m) {
     if (s.uid !== undefined) host.uid = s.uid;
     if (s.gid !== undefined) host.gid = s.gid;
     if (s.umask !== undefined) host.umask = s.umask;
+    // Variables a thread's parent added for its script (impl-worker.js, substitutes.js THREAD_ENV): readable, not listed.
+    const added = host.thread && !host.shareEnv ? host.env.WEBPOD_THREAD_ENV : undefined;
+    if (added !== undefined) {
+      delete host.env.WEBPOD_THREAD_ENV;
+      for (const name of added.split(",")) if (Object.hasOwn(host.env, name)) Object.defineProperty(host.env, name, { enumerable: false });
+    }
     booted.ctx.process.env = host.env;
     if (s.port) sink = (msg, transfer) => s.port.postMessage(msg, transfer);
     // A detached child: its end goes to the controller too, which reaps it once its owner is gone (it is not ended
