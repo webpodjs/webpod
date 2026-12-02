@@ -386,7 +386,8 @@ routes and deny rules) or the guest's, to `npm_config_registry` (npm's registry 
 tarball's sha512 `integrity` is checked against the registry's, and against the pin's when there is
 one; no package script runs (a third-party package's dependencies are installed without theirs); a
 package unpacks to files and directories under its own directory, at most `WPM_MAX_SIZE` bytes (1
-GiB). A tool's wasm has the files and stdio of its process, no more.
+GiB, its gzip stream too). A package's name and version (a tarball's, a pin's, a lazy tool's) must be
+npm's and semver's, or wpm refuses it: none names a directory outside `pkgs/`. A tool's wasm has the files and stdio of its process, no more.
 
 ## Security
 

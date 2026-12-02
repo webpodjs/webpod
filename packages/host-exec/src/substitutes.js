@@ -281,7 +281,13 @@ export function npmLib(require, registry, skip = "") {
     if (opt.integrity && opt.integrity !== integrity) throw new Error(meta.name + "@" + meta.version + ": the registry's integrity is " + integrity + ", not the expected " + opt.integrity);
     const tgz = opt.tgz ?? await get(tarball, "application/octet-stream");
     if (sha512(tgz) !== integrity) throw new Error(tarball + ": integrity mismatch");
-    const tar = zlib.gunzipSync(tgz);
+    // At most the limit (2 GiB without one) and its headers: a small gzip can unpack to gigabytes.
+    const limit = Math.min(opt.max ?? 2 ** 31, 2 ** 31), about = (meta.version ? meta.name + "@" + meta.version : meta.name);
+    let tar;
+    try { tar = zlib.gunzipSync(tgz, { maxOutputLength: limit + 2 ** 24 }); } catch (e) {
+      if (e && (e.code === "ERR_BUFFER_TOO_LARGE" || e instanceof RangeError)) throw new Error(about + " unpacks to more than " + limit + " bytes");
+      throw e;
+    }
     let longName = null, total = 0;
     for (let o = 0; o + 512 <= tar.length;) {
       const h = tar.subarray(o, o + 512);
@@ -298,7 +304,7 @@ export function npmLib(require, registry, skip = "") {
       if (!rel || rel.startsWith("/") || rel.split("/").includes("..")) continue;
       const to = path.join(dir, rel);
       if (type === "5") { fs.mkdirSync(to, { recursive: true }); continue; }
-      if ((total += size) > (opt.max ?? Infinity)) throw new Error((meta.version ? meta.name + "@" + meta.version : meta.name) + " unpacks to more than " + opt.max + " bytes");
+      if ((total += size) > limit) throw new Error(about + " unpacks to more than " + limit + " bytes");
       fs.mkdirSync(path.dirname(to), { recursive: true });
       fs.writeFileSync(to, body, { mode: (octal(h, 100, 8) & 0o111) ? 0o755 : 0o644 });
     }

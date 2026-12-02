@@ -11,6 +11,14 @@ export const SCOPE = "@webpodjs/tool-";
 export const ABIS = ["wasip1", "wasix-lite", "node"];
 export const NEEDS = ["stdin", "net", "spawn", "threads"];
 export const COMMAND = /^[a-z0-9][a-z0-9._+-]*$/;
+/** npm's package names (lower case, an optional scope; not starting with . or _), at most 214 characters. */
+export const NAME = /^(?:@[a-z0-9~-][a-z0-9._~-]*\/)?[a-z0-9~-][a-z0-9._~-]*$/;
+/** A version (semver's characters): what a package directory, a launcher and a registry URL are made of. */
+export const VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+/** A dist-tag a spec may name instead of a version. */
+export const TAG = /^[A-Za-z][A-Za-z0-9._-]*$/;
+export const validName = (n) => typeof n === "string" && n.length <= 214 && NAME.test(n);
+export const validVersion = (v) => typeof v === "string" && v.length <= 256 && VERSION.test(v);
 /** Commands no tool package may take. */
 export const RESERVED = ["node", "npm", "npx", "corepack", "pnpm", "pnpx", "yarn", "wpm", "sh", "bash", "dash", "ash", "env"];
 /** The second line of a launcher: MARKER <package dir, relative to the launcher's directory> <command>. */
@@ -44,11 +52,16 @@ export function shadows(m, command) {
   return (m?.commands?.[command]?.shadow ?? m?.shadow) !== false;
 }
 
-/** <name>[@<version or dist-tag>] -> { name (the package's), spec ("latest" by default), typed (the name as given) }. */
+/**
+ * <name>[@<version or dist-tag>] -> { name (the package's), spec ("latest" by default), typed (the name as given) }, or
+ * { error } for what is no package name, version or dist-tag.
+ */
 export function parseSpec(s) {
   const at = s.indexOf("@", s.startsWith("@") ? 1 : s.startsWith("npm:@") ? 5 : 0);
-  const typed = at < 0 ? s : s.slice(0, at), spec = at < 0 ? "" : s.slice(at + 1);
-  return { name: packageName(typed), spec: spec || "latest", typed };
+  const typed = at < 0 ? s : s.slice(0, at), spec = (at < 0 ? "" : s.slice(at + 1)) || "latest", name = packageName(typed);
+  if (!validName(name)) return { error: JSON.stringify(s) + ": " + JSON.stringify(name) + " is not a package name" };
+  if (!validVersion(spec) && !TAG.test(spec)) return { error: JSON.stringify(s) + ": " + JSON.stringify(spec) + " is neither a version nor a dist-tag" };
+  return { name, spec, typed };
 }
 
 /** A package's manifest: its "webpod" field, else wpm's recipe, else null. */
@@ -126,12 +139,12 @@ export function projectLock(cwd, fs) {
   }
 }
 
-/** The version (and integrity) lock pins of package name: { version, integrity? } or null. */
+/** The version (and integrity) lock pins of package name: { version, integrity? } or null; an entry that names no valid package or version is none. */
 export function pinOf(lock, name) {
   for (const [key, v] of Object.entries(lock?.tools ?? {})) {
-    if (packageName(key) !== name) continue;
+    if (packageName(key) !== name || !validName(name)) continue;
     const version = typeof v === "string" ? v : v?.version;
-    if (typeof version === "string") return { version, ...(typeof v?.integrity === "string" ? { integrity: v.integrity } : {}) };
+    if (validVersion(version)) return { version, ...(typeof v?.integrity === "string" && /^sha512-[A-Za-z0-9+/=]+$/.test(v.integrity) ? { integrity: v.integrity } : {}) };
   }
   return null;
 }
@@ -148,6 +161,7 @@ export function resolveTool({ launcher, command, args = [], env = {}, cwd = "/" 
   const rel = dir.startsWith(pkgs + "/") ? dir.slice(pkgs.length + 1) : "", at = rel.lastIndexOf("@");
   if (at <= 0) return fail(126, launcher + ": " + marker.dir + " is not a package directory of " + pkgs);
   const id = { name: rel.slice(0, at), version: rel.slice(at + 1) };
+  if (!validName(id.name) || !validVersion(id.version)) return fail(126, launcher + ": " + marker.dir + " is not a package directory of " + pkgs);
   // The project's lock picks another version of the same package.
   const lock = projectLock(cwd, fs), pin = pinOf(lock, id.name);
   if (pin) {

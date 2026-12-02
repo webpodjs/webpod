@@ -43,8 +43,14 @@ function locked(f) {
   try { return f(); } finally { fs.rmdirSync(lock); }
 }
 const state = () => { const s = readJson(STATE) ?? {}; return { version: 1, packages: s.packages ?? {}, commands: s.commands ?? {} }; };
-const keyOf = (name, version) => name + "@" + version;
-const dirOf = (key) => path.join(PKGS, key);
+// A package's key and directory: only of a valid name and version (a tarball's, a lock's, --lazy's: none of them is
+// trusted to stay inside pkgs/ or on one line of a launcher).
+const checkId = (name, version, what) => {
+  if (!R.validName(name)) fail(what + ": " + JSON.stringify(name) + " is not a package name");
+  if (!R.validVersion(version)) fail(what + ": " + JSON.stringify(version) + " is not a version");
+};
+const keyOf = (name, version) => { checkId(name, version, name + "@" + version); return name + "@" + version; };
+const dirOf = (key) => { const at = key.lastIndexOf("@"); checkId(key.slice(0, at), key.slice(at + 1), key); return path.join(PKGS, key); };
 const launcherOf = (cmd) => [BIN, LOW].map((d) => path.join(d, cmd)).find((p) => fs.existsSync(p)) ?? null;
 const markerOf = (cmd) => { try { return R.readMarker(fs.readFileSync(launcherOf(cmd), "utf8").slice(0, 4096)); } catch { return null; } };
 // The package (name) a launcher runs.
@@ -79,6 +85,7 @@ async function fetchOne({ name, spec, file, integrity, force, commands, shadow }
     await npm.unpack(meta, tmp, { integrity, tgz, max: MAX });
     const pj = readJson(path.join(tmp, "package.json"));
     if (!pj?.name || !pj.version) fail(meta.dist.tarball + ": its package.json has no name or version");
+    checkId(pj.name, pj.version, meta.dist.tarball);
     if (!file && (pj.name !== name || pj.version !== meta.version)) fail(meta.dist.tarball + " is " + pj.name + "@" + pj.version + ", not " + name + "@" + meta.version);
     const m = R.manifestOf(pj);
     if (!m) fail(pj.name + "@" + pj.version + " has no webpod manifest (its package.json's \"webpod\"), and wpm has no recipe for it");
@@ -145,7 +152,7 @@ async function install(specs, o) {
     try { list = JSON.parse(o.lazy); } catch { fail("--lazy: not JSON"); }
     const out = [];
     for (const t of Array.isArray(list) ? list : []) {
-      if (typeof t?.name !== "string" || typeof t.version !== "string" || !/^sha512-/.test(t.integrity ?? "") || !Array.isArray(t.commands) || !t.commands.every((c) => R.COMMAND.test(c) && !R.RESERVED.includes(c))) fail("--lazy: each tool is { name, version, integrity (sha512-...), commands }");
+      if (!R.validName(t?.name) || !R.validVersion(t.version) || !/^sha512-[A-Za-z0-9+/=]+$/.test(t.integrity ?? "") || !Array.isArray(t.commands) || !t.commands.every((c) => R.COMMAND.test(c) && !R.RESERVED.includes(c))) fail("--lazy: each tool is { name, version, integrity (sha512-...), commands }");
       const key = keyOf(t.name, t.version), had = state().packages[key];
       if (had && fs.existsSync(path.join(dirOf(key), "package.json"))) { out.push(locked(() => info(state(), key))); continue; }
       const low = Array.isArray(t.low) ? t.low.filter((c) => t.commands.includes(c)) : [];
@@ -158,13 +165,14 @@ async function install(specs, o) {
     const lock = R.projectLock(cwd, fsView);
     if (!lock) fail("no spec, and no .webpod/tools.json from " + cwd + " up");
     todo = Object.entries(lock.tools).map(([k, v]) => ({ name: R.packageName(k), spec: typeof v === "string" ? v : v?.version, integrity: v?.integrity, typed: k }));
-    for (const t of todo) if (typeof t.spec !== "string") fail(lock.path + ": " + t.typed + " has no version");
+    for (const t of todo) if (!R.validName(t.name) || !R.validVersion(t.spec)) fail(lock.path + ": " + JSON.stringify(t.typed) + " is not a package name with a version");
   } else {
     if ((o.integrity || o.commands) && specs.length !== 1) fail((o.integrity ? "--integrity" : "--commands") + " is for one spec");
     todo = specs.map((s) => {
       const file = /\.(tgz|tar\.gz)$/.test(s) && (s.includes("/") || fs.existsSync(s)) ? path.resolve(s) : null;
       if (file) return { file, typed: s, makeDefault: true };
-      const { name, spec, typed } = R.parseSpec(s);
+      const { name, spec, typed, error } = R.parseSpec(s);
+      if (error) fail(error);
       // A version the project pins (and its integrity), unless the spec names another.
       const pin = R.pinOf(R.projectLock(cwd, fsView), name);
       return { name, spec, typed, integrity: o.integrity ?? (pin && (spec === "latest" || spec === pin.version) ? pin.integrity : undefined), makeDefault: true };
