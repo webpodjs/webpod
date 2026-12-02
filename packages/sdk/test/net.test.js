@@ -304,12 +304,15 @@ test("preview worker with a root: the origin's root is the guest port, paths as 
   // Another port of the pod, under the prefix.
   await (await fetchEvent("https://p1.preview.test/__webpod/pod1/3000/echo/x")).text();
   assert.deepEqual([seen.at(-1).port, seen.at(-1).target], [3000, "/echo/x"]);
-  // The relay's own files, next to the worker, stay with the network; the same names elsewhere are the guest's.
+  // The relay's own files stay with the network, in any directory: another version's relay loads too.
   const n = seen.length;
-  for (const f of ["preview-relay.html", "preview-relay.js", "preview-serviceworker.js", "webpod-preview.json"]) assert.equal(fetchEvent("https://p1.preview.test/v0.3.0/" + f), undefined);
+  for (const f of ["preview-relay.html", "preview-relay.js", "preview-serviceworker.js", "webpod-preview.json"]) {
+    for (const dir of ["/v0.3.0/", "/v0.4.0/", "/"]) assert.equal(fetchEvent("https://p1.preview.test" + dir + f + "?root=pod1%3A8000", { headers: { accept: "text/html" } }), undefined, dir + f);
+  }
   assert.equal(seen.length, n);
-  await (await fetchEvent("https://p1.preview.test/preview-relay.js")).text();
-  assert.equal(seen.at(-1).target, "/preview-relay.js");
+  // Names like them are the guest's.
+  await (await fetchEvent("https://p1.preview.test/preview-relay.html.bak")).text();
+  assert.equal(seen.at(-1).target, "/preview-relay.html.bak");
   // Another origin: the network.
   assert.equal(fetchEvent("https://cdn.test/lib.js"), undefined);
 });

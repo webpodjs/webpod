@@ -267,8 +267,8 @@ The guest's server sees the paths it serves wherever the preview runs. What its 
   Client-side routers (react-router, vue-router, Next.js, SvelteKit) match it, reloads and deep
   links work, and a page's `Path=/` cookie covers that preview only. Every path is the guest's but
   `/__webpod/` (`/__webpod/<podId>/<port>/` for the pod's other ports, and the WebSocket shim) and
-  the relay's own four files in their directory (`/v<version>/preview-relay.html` and the others on
-  webpodsandbox.top).
+  the relay's four file names (`preview-relay.html`, `preview-relay.js`, `preview-serviceworker.js`,
+  `webpod-preview.json`) in any directory, so that another SDK version's relay loads there too.
 - **Under a prefix**: on a preview origin that previews share (no `{id}` in the host name, as
   `previewOrigin: true` under `vite dev`) and on the app's origin (`relay: false`), a preview is
   `<scope>__webpod/<podId>/<port>/`. The service worker strips the prefix before the guest sees the

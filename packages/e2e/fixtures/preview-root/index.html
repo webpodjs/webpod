@@ -7,7 +7,8 @@
 <script type="module">
   // A preview through a relay (?relay=<url of preview-relay.html>, {id} allowed) of a pod whose guest is simulated
   // (the memory backend's net: the InboundBridge port protocol, as in packages/sdk/test/net.test.js): a single-page
-  // app on port 8000 that serves its page for every path and tells this page what it sees. No engine needed.
+  // app on port 8000 that serves its page for every path and tells this page what it sees: its path, and the
+  // service worker that serves it. No engine needed.
   import { Pod } from "/sdk/index.js";
   import { createMemoryBackend } from "/sdk/testing/index.js";
 
@@ -17,7 +18,8 @@
   const seen = [];
   const SPA = '<!doctype html><html><head><title>spa</title></head><body><h1 id="t">spa</h1><script>' +
     'const post = (m) => parent.postMessage({ spa: m }, "*");' +
-    'post({ type: "load", path: location.pathname, search: location.search });' +
+    'const sw = navigator.serviceWorker && navigator.serviceWorker.controller;' +
+    'post({ type: "load", path: location.pathname, search: location.search, worker: sw ? new URL(sw.scriptURL).pathname : null });' +
     'addEventListener("message", async (e) => {' +
     '  const c = e.data && e.data.cmd;' +
     '  if (c === "nav") { history.pushState({}, "", "about?x=1"); location.reload(); }' +
@@ -103,6 +105,13 @@
       r.cookie = await next("cookie");
       cmd("nav");
       r.loads.push(await next("load", 30000));
+      // ?relay2=: the same preview through a relay in another directory of its origin (another SDK version's):
+      // it must load where the first relay's worker serves the root, and its worker take over.
+      if (q.get("relay2")) {
+        r.url2 = await within(pod.net.expose(8000, { relay: q.get("relay2") }), 30000, "expose through the second relay");
+        frame.src = r.url2 + "again";
+        r.loads.push(await next("load", 30000));
+      }
     } catch (e) {
       r.error = String(e?.message ?? e);
     }

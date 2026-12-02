@@ -42,11 +42,12 @@
   const active: Promise<ServiceWorker> = registered.then(
     (reg) =>
       new Promise<ServiceWorker>((resolve, reject) => {
-        if (reg.active) return resolve(reg.active);
+        // A worker installing over the active one (another version's, at the root): wait for it.
         const w = reg.installing ?? reg.waiting;
-        if (!w) return reject(new Error("preview service worker did not install"));
+        if (!w) return reg.active ? resolve(reg.active) : reject(new Error("preview service worker did not install"));
         const check = () => {
           if (w.state === "activated") resolve(w);
+          else if (w.state === "redundant" && reg.active) resolve(reg.active);
           else if (w.state === "redundant") reject(new Error("preview service worker failed to install"));
         };
         w.addEventListener("statechange", check);

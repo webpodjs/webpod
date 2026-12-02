@@ -7,9 +7,10 @@
 // same-origin, cross-origin on a preview origin of its own, see preview-relay.ts), root=<podId>:<port>
 // (an origin per preview, preview-relay.ts: its root is that guest port; the worker's scope is "/").
 //
-// - With a root, every request of the origin but the relay's own files (next to this worker) and
-//   <scope>__webpod/ goes to that port, path and query as they are: the guest's pages see the paths
-// the guest serves (client-side routers).
+// - With a root, every request of the origin but <scope>__webpod/ and the relay's own files goes to
+//   that port, path and query as they are: the guest's pages see the paths the guest serves
+// (client-side routers). The relay's files are its four names in any directory: another
+//   SDK version's relay (/v<version>/) must load on an origin this worker serves, to register its own.
 //
 // - Absolute-path subresources and links from a preview document (`/assets/app.js`) are routed to
 //   the same pod/port by client id or Referer; navigations are redirected back under the prefix.
@@ -35,9 +36,8 @@
   const rootParam = new URL(sw.location.href).searchParams.get("root") ?? "";
   const rootAt = rootParam.lastIndexOf(":");
   const root = rootAt > 0 && /^\d+$/.test(rootParam.slice(rootAt + 1)) ? { podId: rootParam.slice(0, rootAt), port: rootParam.slice(rootAt + 1) } : null;
-  /** The relay's own files, next to this worker: never the guest's. */
-  const ownDir = new URL("./", sw.location.href).pathname;
-  const OWN = new Set(["preview-relay.html", "preview-relay.js", "preview-serviceworker.js", "webpod-preview.json"].map((f) => ownDir + f));
+  /** Names of the relay's own files, in any directory (any version's): never the guest's with a root. */
+  const OWN = new Set(["preview-relay.html", "preview-relay.js", "preview-serviceworker.js", "webpod-preview.json"]);
   const scopePath = () => new URL(sw.registration.scope).pathname;
   const prefix = () => scopePath() + "__webpod/";
   const SKIP_REQ = new Set(["host", "connection", "keep-alive", "transfer-encoding", "te", "upgrade", "content-length", "accept-encoding"]);
@@ -198,7 +198,7 @@
       target = url.pathname.slice(base.length) || "/";
     } else if (root) {
       // The origin's root is the preview: everything but the relay's own files is the guest's.
-      if (OWN.has(url.pathname)) return;
+      if (OWN.has(url.pathname.slice(url.pathname.lastIndexOf("/") + 1))) return;
       base = "";
       target = url.pathname;
     } else {

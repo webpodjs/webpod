@@ -7,8 +7,8 @@ import { ports } from './env';
 // origin that previews share ({id} only in the query) it stays under __webpod/<podId>/<port>/. Both: the relay's own
 // files stay its own, a WebSocket (vite's HMR) reaches the guest port, a reload after pushState (relative to the
 // page, as a router with the right basename does under the prefix) comes back to the same path.
-type Load = { path: string; search: string };
-type Result = { error?: string; url: string; ownPath: string; seen: string[]; loads: Load[]; own: { contentType: string }; ws: Record<string, unknown>; cookie: Record<string, string> };
+type Load = { path: string; search: string; worker: string | null };
+type Result = { error?: string; url: string; url2?: string; ownPath: string; seen: string[]; loads: Load[]; own: { contentType: string }; ws: Record<string, unknown>; cookie: Record<string, string> };
 
 const cases = [
   { title: 'an origin per preview: at its root', relay: `http://{id}.localhost:${ports.preview}/preview-relay.html`, root: true },
@@ -48,3 +48,18 @@ for (const c of cases) {
     expect(r.cookie.server).toBe('(none)');
   });
 }
+
+// An SDK upgrade: the same preview (the same {id}, kept in the app's localStorage) through another version's relay
+// directory. The first relay's worker serves the origin's root, so it must let the second relay load (the relay's files
+// in any directory are not the guest's); the second registers its own worker for "/", which takes over.
+test('preview through a relay, an origin per preview: the relay of another directory takes over its root (an upgrade)', async ({ page }) => {
+  const relay = `http://{id}.localhost:${ports.preview}/swa/preview-relay.html`;
+  const relay2 = `http://{id}.localhost:${ports.preview}/swa2/preview-relay.html`;
+  await page.goto('/preview-root/index.html?relay=' + encodeURIComponent(relay) + '&relay2=' + encodeURIComponent(relay2));
+  const r = await page.evaluate(() => (window as unknown as { __previewRoot: Promise<Result> }).__previewRoot);
+  expect(r.error, JSON.stringify(r)).toBeUndefined();
+  expect(r.url2).toBe(r.url);
+  expect(r.loads[0]).toMatchObject({ path: '/', worker: '/swa/preview-serviceworker.js' });
+  expect(r.loads[2]).toMatchObject({ path: '/again', worker: '/swa2/preview-serviceworker.js' });
+  expect(r.seen.at(-1)).toBe('/again');
+});
