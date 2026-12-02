@@ -5,11 +5,15 @@
 // work-<mode>/<case>/, which is the program's working directory; its output is printed (stdout, then stderr after a
 // line "--- stderr" when the case compares it) with that directory's path as <dir>, and its exit code is this one's.
 // Each command is a child process with pipes for its stdio, as a shell's would be; the wasm's is this script again
-// (wasm-run), which runs it on node:wasi (webpod's WASI in host mode) as the package's manifest says. This is only the
-// tests' runner: webpod's own (wpm's launchers) comes with the manifest.
-import { spawnSync } from "node:child_process";
+// (wasm-run), which runs it on node:wasi (webpod's WASI in host mode) as the package's manifest says, or an abi "node"
+// command's main as a node program. This is only the tests' runner: webpod's own (wpm's launchers) comes with the
+// manifest. serve: { cmd, port } is a server the case's commands talk to: started first, in the background, until its
+// port takes connections, and ended after them.
+import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { connect } from "node:net";
 import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 
 const here = dirname(new URL(import.meta.url).pathname);
 const [mode, name, arg] = process.argv.slice(2);
@@ -17,17 +21,25 @@ const { files = {}, env: specEnv = {}, cases } = JSON.parse(readFileSync(join(he
 const c = cases.find((x) => x.name === name);
 if (!c || !["wasm", "native", "wasm-run"].includes(mode)) { console.error("usage: node case.mjs <wasm|native> <case>"); process.exit(2); }
 
-// What the manifest says of a command run in cwd: its wasm, argv (argv[0] first) and the variables it adds (PWD too).
+// What the manifest says of a command run in cwd: its wasm (or an abi "node" command's main: node), argv (argv[0]
+// first) and the variables it adds (PWD too).
 const plan = ([cmd, ...args], cwd) => {
   const pkg = join(here, "pkg");
-  const def = JSON.parse(readFileSync(join(pkg, "package.json"), "utf8")).webpod.commands[cmd];
+  const m = JSON.parse(readFileSync(join(pkg, "package.json"), "utf8")).webpod, def = m.commands[cmd];
   const sub = (s) => String(s).replaceAll("${pkg}", pkg).replaceAll("${cwd}", cwd);
   const env = { PWD: cwd };
   for (const [k, v] of Object.entries(def.env ?? {})) env[k] = sub(v);
-  return { file: join(pkg, def.wasm), argv: [sub(def.argv0 ?? cmd), ...(def.args ?? []).map(sub), ...args], env };
+  const node = (def.abi ?? m.abi) === "node";
+  return { node, file: join(pkg, node ? def.main : def.wasm), argv: [sub(def.argv0 ?? cmd), ...(def.args ?? []).map(sub), ...args], env };
 };
 
-if (mode === "wasm-run") {
+if (mode === "wasm-run" && plan(JSON.parse(arg), process.cwd()).node) {
+  // An abi "node" command: its main, as node runs a program.
+  const p = plan(JSON.parse(arg), process.cwd());
+  Object.assign(process.env, p.env);
+  process.argv = [process.argv[0], p.file, ...p.argv.slice(1)];
+  await import(pathToFileURL(p.file).href);
+} else if (mode === "wasm-run") {
   // The command (JSON) in this process, on its stdio, in its working directory.
   const p = plan(JSON.parse(arg), process.cwd());
   const emit = process.emitWarning;
@@ -39,7 +51,8 @@ if (mode === "wasm-run") {
   process.exitCode = wasi.start(new WebAssembly.Instance(mod, wasi.getImportObject()));
 } else {
   // The harness's own failures (a case's files, a command that cannot start, a before that fails) exit 100.
-  process.on("uncaughtException", (e) => { console.error("case.mjs: " + (e?.stack ?? e)); process.exit(100); });
+  let server = null, serverOut = "";
+  process.on("uncaughtException", (e) => { console.error("case.mjs: " + (e?.stack ?? e)); server?.kill("SIGKILL"); process.exit(100); });
   const dir = join(here, "work-" + mode, name);
   rmSync(dir, { recursive: true, force: true });
   const put = (all) => {
@@ -63,18 +76,37 @@ if (mode === "wasm-run") {
   // The wasm on node:wasi (this script's wasm-run), or on wasmtime when CASE_WASMTIME names it (node's own WASI crashes
   // on some programs' work: CPython's).
   const wasmtime = (c) => { const p = plan(c, cwd); return [process.env.CASE_WASMTIME, ["run", "-C", "cache=y", "-S", "inherit-env=y", "--dir", "/::/", ...Object.entries(p.env).flatMap(([k, v]) => ["--env", k + "=" + v]), "--argv0", p.argv[0], p.file, ...p.argv.slice(1)]]; };
-  const run = ([cmd, ...args], input) => {
-    const [file, argv, argv0] = mode === "native" ? [join(here, "native", cmd), args, cmd] : process.env.CASE_WASMTIME ? [...wasmtime([cmd, ...args]), undefined] : [process.execPath, [join(here, "case.mjs"), "wasm-run", name, JSON.stringify([cmd, ...args])], undefined];
-    const r = spawnSync(file, argv, { argv0, cwd, env: { ...process.env, PWD: cwd, ...caseEnv }, input, stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"], maxBuffer: 1 << 28 });
+  const command = ([cmd, ...args]) => mode === "native" ? [join(here, "native", cmd), args, cmd] : process.env.CASE_WASMTIME && !plan([cmd, ...args], cwd).node ? [...wasmtime([cmd, ...args]), undefined] : [process.execPath, [join(here, "case.mjs"), "wasm-run", name, JSON.stringify([cmd, ...args])], undefined];
+  const env = { ...process.env, PWD: cwd, ...caseEnv };
+  const run = (cmdline, input) => {
+    const [file, argv, argv0] = command(cmdline);
+    const r = spawnSync(file, argv, { argv0, cwd, env, input, stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"], maxBuffer: 1 << 28 });
     if (r.error) throw r.error;
     return { code: r.status ?? 128 + 9, out: r.stdout.toString(), err: r.stderr.toString() };
   };
+  // serve: the server, up once its port takes a connection (60 s at most).
+  if (c.serve) {
+    const [file, argv, argv0] = command(c.serve.cmd);
+    server = spawn(file, argv, { argv0, cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+    server.stdout.on("data", (d) => { serverOut += d; });
+    server.stderr.on("data", (d) => { serverOut += d; });
+    const exited = new Promise((ok) => server.on("exit", (code) => ok(code)));
+    const up = () => new Promise((ok) => { const s = connect(c.serve.port, "127.0.0.1", () => { s.end(); ok(true); }); s.on("error", () => ok(false)); });
+    for (let t = 0; ; t += 100) {
+      if (await up()) break;
+      const gone = await Promise.race([exited, new Promise((ok) => setTimeout(() => ok(undefined), 100))]);
+      if (gone !== undefined || t > 60000) { console.error("serve " + JSON.stringify(c.serve.cmd) + ": " + (gone !== undefined ? "exit " + gone : "no port " + c.serve.port) + "\n" + serverOut); process.exit(100); }
+    }
+  }
+  const stop = async () => { if (server && server.exitCode === null) { const gone = new Promise((ok) => server.on("exit", ok)); server.kill("SIGTERM"); await gone; } };
   // before: commands run first (a database written by one process, read by the next), each to succeed.
   for (const b of c.before ?? []) {
     const r = run(b);
-    if (r.code !== 0) { console.error("before " + JSON.stringify(b) + ": exit " + r.code + "\n" + r.err); process.exit(100); }
+    if (r.code !== 0) { console.error("before " + JSON.stringify(b) + ": exit " + r.code + "\n" + r.err); await stop(); process.exit(100); }
   }
   const { code, out, err } = run(c.cmd, c.stdin);
+  await stop();
+  if (process.env.CASE_STDERR && server) process.stderr.write(serverOut);
   const norm = (s) => s.split(dir).join("<dir>");
   let text = norm(out);
   if (c.sort) text = text.split("\n").filter(Boolean).sort().map((l) => l + "\n").join("");
