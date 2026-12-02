@@ -8,8 +8,8 @@ const enabled = !!process.env.WEBPOD_E2E_POD;
 
 type Tab = { storage?: { data: string; workspace: string }; error?: string; log?: string };
 
-async function open(page: Page, pod: string): Promise<Tab> {
-  await page.goto(`/pod-tabs/index.html?pod=${pod}`);
+async function open(page: Page, pod: string, extra = ''): Promise<Tab> {
+  await page.goto(`/pod-tabs/index.html?pod=${pod}${extra}`);
   return page.evaluate(() => (window as unknown as { __tab: Promise<Tab> }).__tab);
 }
 
@@ -74,4 +74,57 @@ test('a pod in two tabs: one /workspace for both pages and both guests, taken ov
   expect(await read(c, '/workspace/c.txt')).toBe('after\n');
   expect(await sh(c, 'cat /workspace/d/b.txt')).toBe('from guest b');
   await c.evaluate(() => (window as any).__pod.dispose());
+});
+
+// Host processes of a pod in two tabs: only the tab that holds the workspace serves host sessions, so only its
+// host processes use it. One of them in a SQLite transaction when that tab closes leaves its lock and journal: the
+// next holder's host processes take the lock over (its session is gone, as after a reload) and roll the journal back.
+const holder = "const { DatabaseSync } = require('node:sqlite'); const db = new DatabaseSync('/workspace/t262.db'); db.exec('CREATE TABLE IF NOT EXISTS t (a); DELETE FROM t; INSERT INTO t VALUES (1)'); db.exec('BEGIN IMMEDIATE'); db.exec('INSERT INTO t VALUES (2)'); console.log('holding ' + require('fs').readlinkSync('/workspace/t262.db.lock')); setInterval(() => {}, 1000);";
+const writer = "const { DatabaseSync } = require('node:sqlite'); const t0 = Date.now(); const d = new DatabaseSync('/workspace/t262.db', { timeout: Number(process.argv[1]) }); try { d.exec('INSERT INTO t VALUES (3)'); console.log('write ok ' + d.prepare('SELECT group_concat(a) v FROM t').get().v + ' ' + (Date.now() - t0)); } catch (e) { console.log('write error ' + e.message + ' ' + (Date.now() - t0)); } d.close();";
+
+test('host processes of two tabs: a lock the holder\'s process left when it closed is taken over by the next holder\'s', async ({ context, browserName }) => {
+  test.skip(!enabled, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
+  test.setTimeout(300_000);
+  const pod = `e2e-tabs-locks-${browserName}-${Date.now()}`;
+  const a = await context.newPage();
+  const ta = await open(a, pod, '&host=1');
+  expect(ta.error, ta.log).toBeUndefined();
+  const b = await context.newPage();
+  const tb = await open(b, pod, '&host=1');
+  expect(tb.error, tb.log).toBeUndefined();
+  expect(tb.storage?.workspace).toBe('shared');
+  // A host process of A in a write transaction (BEGIN IMMEDIATE, a row not committed), running on.
+  const held = await a.evaluate(async (code) => {
+    const p = (window as any).__pod.spawn('node', ['-e', code], { stdin: '' });
+    const reader = p.stdout.getReader();
+    let text = '';
+    while (!text.includes('\n')) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      text += new TextDecoder().decode(value);
+    }
+    return { runner: p.runner as string, text: text.trim() };
+  }, holder);
+  expect(held.runner).toBe('host');
+  expect(held.text).toMatch(/^holding \d+\.0\.[0-9a-f]+\./);
+  await b.waitForTimeout(1500); // synced by A (every second)
+
+  // A closes: B takes the workspace over, then the lock A's process left.
+  const closed = Date.now();
+  await a.close();
+  const bLog = () => b.evaluate(() => (window as any).__log() as string);
+  await expect.poll(async () => (await bLog()).includes('taken over'), { timeout: 30_000 }).toBe(true);
+  const after = await b.evaluate(async (code) => {
+    const p = (window as any).__pod.spawn('node', ['-e', code, '10000'], { stdin: '' });
+    const [stdout, st] = await Promise.all([new Response(p.stdout).text(), p.exit]);
+    return { runner: p.runner as string, code: st.code as number | null, stdout: (stdout as string).trim() };
+  }, writer);
+  console.log(`[${browserName}] B's write after A closed: ${JSON.stringify(after)}, ${Date.now() - closed} ms after the close`);
+  expect(after.runner).toBe('host');
+  // A's row 2 rolled back, B's 3 written, within 5 s of its start.
+  const m = /^write ok 1,3 (\d+)$/.exec(after.stdout);
+  expect(m, after.stdout).not.toBeNull();
+  expect(Number(m![1])).toBeLessThanOrEqual(5000);
+  expect(await b.evaluate(() => (window as any).__sh('ls /workspace | grep t262'))).toBe('t262.db');
+  await b.evaluate(() => (window as any).__pod.dispose());
 });
