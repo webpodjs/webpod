@@ -25,7 +25,7 @@ function indexSources(bytes) {
 
 // maxThreads: at most so many worker_threads threads at once (Workers of their own), others refused as the SDK's
 // controller does (hostExec.maxThreads: 16 by default); unlimited by default.
-export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/worker.js", network = null, netWorkerUrl = "/net-worker/worker.js", tree = null, options = null, tmp = false, cpus = null, maxThreads = Infinity } = {}) {
+export async function createHost({ files = {}, dirs = [], modes = {}, workerUrl = "../dist/worker.js", network = null, netWorkerUrl = "/net-worker/worker.js", tree = null, options = null, tmp = false, cpus = null, maxThreads = Infinity } = {}) {
   // tree: the read-only tree at / (src/ro-tree.js), one shared copy for every process.
   let sharedTree = null;
   if (tree) { sharedTree = new SharedArrayBuffer(tree.byteLength); new Uint8Array(sharedTree).set(new Uint8Array(tree)); }
@@ -52,7 +52,7 @@ let chain = Promise.resolve(), nextClient = 0;
     return p;
   };
   const seeded = reply("seeded");
-  fsw.postMessage({ type: "seed", files, dirs });
+  fsw.postMessage({ type: "seed", files, dirs, modes });
   await seeded;
   // tmp: a writable /tmp of its own (the node-fast image's webpod-tmp share), an empty in-memory server.
   let tmpServer = null;

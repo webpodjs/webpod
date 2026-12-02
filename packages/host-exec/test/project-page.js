@@ -13,7 +13,8 @@ try {
   // Sockets through a net Worker (packages/net-worker/dist) when run.mjs serves one: localhost servers, the registry.
   const net = (await fetch("/net-worker/worker.js", { method: "HEAD" })).ok;
   // tmp: a /tmp of its own, as node-fast's webpod-tmp share (pnpm 12's store operation locks are there).
-  const host = await createHost({ files, dirs: ["/app", "/home", "/tmp", ...fixture.dirs.map((d) => "/app/" + d)], network: net ? {} : null, tree, tmp: true });
+  const modes = Object.fromEntries(Object.entries(fixture.modes ?? {}).map(([p, m]) => ["/app/" + p, m]));
+  const host = await createHost({ files, dirs: ["/app", "/home", "/tmp", ...fixture.dirs.map((d) => "/app/" + d)], modes, network: net ? {} : null, tree, tmp: true });
   const results = [];
   for (const c of cmds) {
     const env = { HOME: "/workspace/home", TMPDIR: "/workspace/tmp", ...c.env };

@@ -177,7 +177,8 @@ if (npmMode) {
     console.log("native vite build: " + native.buildMs + " ms, dist " + native.dist.split("\n").length + " files");
   }
 }
-// --project: the project (node_modules too, symlinks skipped) and its commands, served at /test/fixture/.
+// --project: the project (node_modules too, symlinks skipped; executable files keep their mode) and its commands,
+// served at /test/fixture/.
 const projectMode = args.includes("--project");
 let projectCmds = null, projectNative = null;
 if (projectMode) {
@@ -187,7 +188,8 @@ if (projectMode) {
   const { lstatSync } = await import("node:fs");
   // PROJECT_SKIP=<regex>: paths (from the project's root, /node_modules/...) not packed (source maps, other platforms').
   const skip = process.env.PROJECT_SKIP ? new RegExp(process.env.PROJECT_SKIP) : null;
-  const files = {}, dirs = [];
+  // modes: the executable files' (an ELF a substitute replaces, a bin script: spawn finds only executable ones).
+  const files = {}, dirs = [], modes = {};
   const pack = (rel) => {
     for (const n of readdirSync(join(dir, rel))) {
       const r = rel ? rel + "/" + n : n;
@@ -197,6 +199,7 @@ if (projectMode) {
       if (st.isDirectory()) { dirs.push(r); pack(r); continue; }
       const b = readFileSync(join(dir, r)); const t = b.toString("utf8");
       files[r] = Buffer.from(t, "utf8").equals(b) ? t : { b64: b.toString("base64") };
+      if (st.mode & 0o111) modes[r] = st.mode & 0o777;
     }
   };
   pack("");
@@ -223,7 +226,7 @@ if (projectMode) {
     };
     walk("");
   }
-  writeFileSync(join(fixtureDir, "fixture.json"), JSON.stringify({ files, dirs, root: rootFiles }));
+  writeFileSync(join(fixtureDir, "fixture.json"), JSON.stringify({ files, dirs, modes, root: rootFiles }));
   writeFileSync(join(fixtureDir, "cmds.json"), JSON.stringify(projectCmds));
   // --with-npm: the local npm and corepack as the read-only tree at /usr/local/lib/node_modules (as --npm), with their bin
   // links, as the image's (scripts/release/build-assets.sh); a command's nativeArgs, when it has them, are what runs
