@@ -36,4 +36,17 @@ TypeScript stripped (node's module.stripTypeScriptTypes, imports of.ts as.js); p
 node test/run.mjs --project $F/better-sqlite3 $F/better-sqlite3/cmds.json
 ```
 
+nx 24 runs with --project too: npm
+workspaces of two projects, whose build targets run node (nx:run-commands; nx:run-script's `npm run` needs npm on the
+PATH, which the harness has not), and nx's commands: show projects, run-many twice (the second from nx's cache), graph
+--file. Host mode is musl, so nx's musl addon is installed beside the native one; the harness packs no symlinks, so
+cmds.json's first command makes npm's workspace links. On Firefox `nx show projects` lists the two in the other order
+(nx sorts by the roots' length with a comparator that never returns 0, which SpiderMonkey's sort orders otherwise):
+show-sorted compares them sorted.
+
+```sh
+(cd $F/nx && npm ci && npm install --no-save --force @nx/nx-linux-x64-musl@24.1.0)
+PROJECT_SKIP='^/node_modules/@nx/nx-linux-x64-gnu/|^/\.nx/' node test/run.mjs --project $F/nx $F/nx/cmds.json
+```
+
 Behind a TLS-inspecting egress gateway add PW_IGNORE_HTTPS_ERRORS=1; BROWSERS=chromium for one browser.
