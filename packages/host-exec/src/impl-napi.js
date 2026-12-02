@@ -85,7 +85,7 @@ impls.process_methods = (ctx, b, ref) => {
     ctx.host.trace?.("napi", filename + " -> " + path);
     if (sub.loader === "napi-rs" && !/\.wasi\.cjs$/.test(path)) throw fail(filename, sub.pkg + "@" + sub.version + "'s main is not a napi-rs node loader (" + entry + ")");
     try {
-      module.exports = sub.loader === "napi-rs" ? loadNapiRs(ctx, Module(), path, readText, readJson, threadsOf(sub.pkg) === "node")
+      module.exports = sub.loader === "napi-rs" ? rspackBrowserslist(sub.pkg, loadNapiRs(ctx, Module(), path, readText, readJson, threadsOf(sub.pkg) === "node"), ctx, readText)
         : sub.loader === "lightningcss" ? loadLightningcss(ctx, Module(), path, readText)
         : sub.loader === "swc" ? swcBinding(ctx, loadWasmBindgen(ctx, Module(), path, readText, "wasm_bg.wasm"))
         : Module()._load(path, null, false);
@@ -173,6 +173,53 @@ const swcMerge = (base, over, at = "") => {
 };
 // JSON with comments and trailing commas, as swc reads a .swcrc.
 const jsonc = (text) => JSON.parse(text.replace(/("(?:[^"\\]|\\.)*")|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, (m, s) => s ?? "").replace(/("(?:[^"\\]|\\.)*")|,(\s*[}\]])/g, (m, s, close) => s ?? close));
+
+// @rspack/binding-wasm32-wasi's loadBrowserslist finds no configuration: its wasm build has no lookup of the project's
+// files or environment, so it answers [] for a package.json "browserslist", a .browserslistrc or BROWSERSLIST (natively
+// too, with that build), and rspack then throws "Rspack cannot parse the browserslist query" for its target
+// "browserslist" (docusaurus 3.10's start and build). Asked without a query, it gets the configuration's as
+// browserslist finds it (node.js: BROWSERSLIST, BROWSERSLIST_CONFIG, else from the context up: browserslist,
+// .browserslistrc or package.json; its environment's section, BROWSERSLIST_ENV, NODE_ENV or production, else defaults).
+function rspackBrowserslist(pkg, binding, ctx, readText) {
+  if (pkg !== "@rspack/binding-wasm32-wasi" || typeof binding?.loadBrowserslist !== "function") return binding;
+  const load = binding.loadBrowserslist;
+  const text = (p) => { try { return readText(p); } catch { return null; } };
+  const parse = (src) => {
+    const out = { defaults: [] };
+    let sections = ["defaults"];
+    for (const raw of src.split(/\r?\n/)) {
+      const line = raw.replace(/#.*$/, "").trim();
+      if (!line) continue;
+      const m = /^\[(.+)\]$/.exec(line);
+      if (m) { sections = m[1].trim().split(/\s+/); for (const n of sections) out[n] ??= []; continue; }
+      for (const n of sections) out[n].push(line);
+    }
+    return out;
+  };
+  const config = (from) => {
+    const env = ctx.process.env;
+    if (env.BROWSERSLIST) return { defaults: [env.BROWSERSLIST] };
+    if (env.BROWSERSLIST_CONFIG) { const t = text(env.BROWSERSLIST_CONFIG); if (t !== null) return parse(t); }
+    for (let d = String(from).replace(/\/+$/, "") || "/"; ; d = d.slice(0, d.lastIndexOf("/")) || "/") {
+      const file = text(d.replace(/\/$/, "") + "/browserslist") ?? text(d.replace(/\/$/, "") + "/.browserslistrc");
+      if (file !== null) return parse(file);
+      let pj = null;
+      try { pj = JSON.parse(text(d.replace(/\/$/, "") + "/package.json") ?? "null"); } catch {}
+      const b = pj?.browserslist;
+      if (b) return typeof b === "string" || Array.isArray(b) ? { defaults: [].concat(b) } : b;
+      if (d === "/") return null;
+    }
+  };
+  binding.loadBrowserslist = function loadBrowserslist(input, context) {
+    if (input != null) return load.call(this, input, context);
+    const c = config(context);
+    if (!c) return load.call(this, input, context);
+    const env = ctx.process.env, name = env.BROWSERSLIST_ENV || env.NODE_ENV || "production";
+    const queries = [].concat(c[name] ?? c.defaults ?? []);
+    return load.call(this, queries.length ? queries.join(", ") : "defaults", context);
+  };
+  return binding;
+}
 
 // @swc/core's binding (its binding.d.ts) on the same version of @swc/wasm: swc's own build for wasm, the same
 // compiler with its options as an object instead of JSON in a Buffer, and no file system (transformFile and parseFile
