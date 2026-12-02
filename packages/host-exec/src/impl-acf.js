@@ -88,6 +88,9 @@ impls.webpod_acf = (ctx) => {
   };
   const cacheWrite = (key, text) => {
     if (cacheOk === false) return;
+    // Not a side effect of the program's: a fallback still runs it again from the start (an unsupported addon
+    // required after a large module, lmdb's after msgpackr).
+    const effects = ctx.host.effects;
     try {
       if (!cacheOk) { let p = ""; for (const c of cacheDir.split("/").filter(Boolean)) { p += "/" + c; try { vfs().mkdir(p, 0o755); } catch {} } cacheOk = true; prune(); }
       // Per writer: a process's threads may write the same file at once.
@@ -95,7 +98,7 @@ impls.webpod_acf = (ctx) => {
       const fd = vfs().open(tmp, 0o1101, 0o644);
       try { const b = new TextEncoder().encode(text); vfs().write(fd, b, 0, b.length, 0); } finally { vfs().close(fd); }
       vfs().rename(tmp, cacheDir + "/" + key);
-    } catch (e) { cacheOk = false; ctx.trace("acf-cache", String(e?.message ?? e)); }
+    } catch (e) { cacheOk = false; ctx.trace("acf-cache", String(e?.message ?? e)); } finally { ctx.host.effects = effects; }
   };
   // Other versions' directories (v4, ...) and the files of before them (v4s-..., .v4m-....<pid>): only names of ours,
   // whatever else $WEBPOD_ACF_CACHE holds stays.
