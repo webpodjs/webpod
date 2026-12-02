@@ -118,6 +118,9 @@ Object.assign(impls, {
     ctx.covered = covered;
     return {
       compileFunctionForCJSLoader: (content, filename, isSeaMain, shouldDetect) => {
+        // WEBPOD_HOST_STATS: CommonJS modules compiled, their length, ms.
+        const st = (ctx.cjsStats ??= { n: 0, bytes: 0, ms: 0 }), t0 = ctx.now();
+        st.n++; st.bytes += content.length;
         try {
           const esm = ctx.internalBinding("webpod_esm");
           const { code, map } = covered(content, "function", filename, esm.rewriteCJS);
@@ -133,6 +136,8 @@ Object.assign(impls, {
           if (shouldDetect && e instanceof SyntaxError && esmSyntax(content, e)) return { cachedDataRejected: false, sourceMapURL: undefined, function: undefined, canParseAsESM: true };
           ctx.trace("compile-error", filename + ": " + e.message + " :: " + JSON.stringify(String(content).slice(0, 120)));
           throw e;
+        } finally {
+          st.ms += ctx.now() - t0;
         }
       },
       compileFunction: (code, filename, lineOffset, columnOffset, cachedData, produceCachedData, parsingContext, contextExtensions, params, hostDefinedOptionId) => {

@@ -17,10 +17,15 @@
 // A signal without a handler is the controller's terminate(). Sockets go to the net Worker over net
 // (src/net-client.js), listening through the controller; fs.watch takes each mount's event stream (mounts[i].events).
 "use strict";
+// WEBPOD_HOST_STATS' phases: [name, ms] from this Worker's start (performance.timeOrigin: its creation).
+const workerNow = performance.now.bind(performance), workerOrigin = performance.timeOrigin;
+const MARKS = [["script", workerNow()]];
+const mark = (name) => MARKS.push([name, workerNow()]);
 // Node's bootstrap replaces these globals with its own; the realm's are needed later.
 const HostBlob = Blob, HostWorker = Worker, HostMessageChannel = MessageChannel, hostSetTimeout = setTimeout, hostClearTimeout = clearTimeout;
 const createObjectURL = URL.createObjectURL.bind(URL), hostImport = (u) => import(u), hostPost = self.postMessage.bind(self), hostConsole = console;
 importScripts("./host-node.js", "./node-ref.js");
+mark("importScripts");
 const PROTOCOL = 1;
 const td = new TextDecoder(), te = new TextEncoder();
 const copyBytes = (b) => Uint8Array.prototype.slice.call(b);
@@ -117,19 +122,21 @@ function sharedEnv(sab, initial) {
 }
 
 async function boot(m) {
+  mark("boot");
   if (m.protocol !== PROTOCOL) throw new Error("host-exec worker speaks protocol " + PROTOCOL + ", got " + m.protocol);
   const opt = m.options ?? {};
   // Node's lib: the controller's shared copy of node-lib.json (one fetch for the page), else our own fetch.
   // A shared view cannot be decoded: copied first.
-  const libSources = m.sources
+  const libSources = (m.sources
     ? Promise.resolve().then(() => (isIndexed(m.sources) ? indexedSources(m.sources) : JSON.parse(td.decode(new Uint8Array(m.sources).slice()))))
     : fetch(new URL("./node-lib.json", self.location.href)).then((r) => {
       if (!r.ok) throw new Error("node-lib.json: HTTP " + r.status);
       return r.json();
-    });
+    })).then((x) => (mark("lib"), x));
   const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute }, { unixClient }] = await Promise.all(
     ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
+  mark("modules");
   const errmap = new Map(NodeRef.uv.errmap); // [-errno, [name, message]]
   // On WebKit every Atomics.wait of the process is pipe.js's waitGC, as host-exec's own are: the program's, and
   // emnapi's in a napi-rs substitute's threads (its async work threads wait on condition variables there).
@@ -145,7 +152,10 @@ async function boot(m) {
     const r = (x) => Math.round(x);
     const n = host.net?.stats?.();
     const vfs = Object.fromEntries((host.vfs?.mounts ?? []).filter((x) => x.vfs.cstats).map((x) => [x.prefix, x.vfs.cstats]));
-    const out = { pid: host.pid, argv: host.argv.slice(1, 3).join(" ").slice(0, 80), code, wallMs: r(performance.now() - stats.t0), busyMs: r(stats.busyMs), callbacks: stats.callbacks, p9: { ...stats.p9, waitMs: r(stats.p9.waitMs) }, ...(n ? { net: n } : {}), vfs, batches: host.batchSizes ?? {}, ...(host.acfStats ? { acf: { ...host.acfStats, ms: r(host.acfStats.ms) } } : {}) };
+    mark("exit");
+    const c = host.ctx ?? {}, ms = (o) => (o ? { ...o, ms: r(o.ms) } : undefined);
+    const out = { pid: host.pid, argv: host.argv.slice(1, 3).join(" ").slice(0, 80), code, wallMs: r(performance.now() - stats.t0), busyMs: r(stats.busyMs), callbacks: stats.callbacks, p9: { ...stats.p9, waitMs: r(stats.p9.waitMs) }, ...(n ? { net: n } : {}), vfs, batches: host.batchSizes ?? {}, ...(host.acfStats ? { acf: { ...host.acfStats, ms: r(host.acfStats.ms) } } : {}),
+      timeOrigin: r(workerOrigin), marks: MARKS.map(([k, t]) => [k, r(t)]), lib: ms(c.libCompile), cjs: ms(c.cjsStats), esm: ms(c.esmStats) };
     hostPost({ type: "trace", pid: host.pid, text: "stats " + JSON.stringify(out) });
   };
   // WEBPOD_HOST_DIAG: traces ("diag...", the controller logs them as warnings) of what the process waits for:
@@ -462,7 +472,9 @@ async function boot(m) {
     const mine = (deps = []);
     let text = source(u);
     deps = null;
-    for (const d of new Set(mine)) text = text.split(JSON.stringify(d)).join(JSON.stringify(blobOf(d, source, [...path, u])));
+    // Its dependencies' URLs (as the rewrite wrote them, JSON strings) -> their blobs', in one pass over the text.
+    const to = new Map([...new Set(mine)].map((d) => [JSON.stringify(d), JSON.stringify(blobOf(d, source, [...path, u]))]));
+    if (to.size) text = text.replace(new RegExp([...to.keys()].map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "g"), (k) => to.get(k));
     const b = createObjectURL(new HostBlob([text + "\n//# sourceURL=" + u], { type: "text/javascript" }));
     blobs.set(u, b);
     // JavaScriptCore names a module's frames after the blob: URL (src/stack-trace.js: its CallSites, the module's).
@@ -797,11 +809,16 @@ async function boot(m) {
     e.code = "ERR_WEBPOD_HOST_UNSUPPORTED";
     return e;
   };
+  const sources = await libSources;
+  mark("bootNode");
   const booted = HostNode.bootNode({
-    sources: await libSources, processInfo: NodeRef.process, env: host.env, thread: !!host.thread,
+    sources, processInfo: NodeRef.process, env: host.env, thread: !!host.thread,
     makeBindings: (ctx) => { ctx.host = host; host.ctx = ctx; ctx.trace = (k, w) => host.trace(k, w); ctx.unsupported = unsupported; return HostNode.makeBindingsFactory(NodeRef, HostNode.impls)(ctx); },
   });
+  mark("booted");
+  host.mark = mark;
   return (s) => {
+    mark("start");
     Object.assign(host, { argv: s.argv, env: s.env ?? {}, cwd: s.cwd ?? "/", pid: s.pid, ppid: s.ppid ?? 0, stdin: s.stdin ?? null, guestPatterns: s.guest ?? [] });
     stats.t0 = performance.now();
     if (host.env.WEBPOD_HOST_PROFILE) hostConsole.profile(profileTitle());
@@ -883,6 +900,7 @@ async function boot(m) {
       host.trace("script", host.argv[sub.index] + " -> " + (got.dir ? sub.pkg + "@" + sub.version + " " + (sub.bin ?? "(nothing)") : got.reason));
       if (got.dir) host.argv = sub.bin ? [...host.argv.slice(0, sub.index), got.dir + "/" + sub.bin, ...host.argv.slice(sub.index + 1)] : [host.argv[0], "-e", ""];
     }
+    mark("node");
     booted.start();
   };
 }

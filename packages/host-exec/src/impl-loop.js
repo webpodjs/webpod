@@ -284,7 +284,7 @@ Object.assign(impls, {
     milestones: Float64Array.of((hostOrigin + ctx.loop.start) * 1000, 0, -1, -1, -1, -1, -1, -1),
     now: () => ctx.loop.now(),
     getTimeOrigin: () => 0, getTimeOriginTimestamp: () => (hostOrigin + ctx.loop.start) * 1000,
-    loopIdleTime: () => 0, markBootstrapComplete: () => {}, setupObservers: () => {}, installGarbageCollectionTracking: () => {}, removeGarbageCollectionTracking: () => {}, notify: () => {}, markMilestone: () => {},
+    loopIdleTime: () => 0, markBootstrapComplete: () => ctx.host.mark?.("bootstrapped"), setupObservers: () => {}, installGarbageCollectionTracking: () => {}, removeGarbageCollectionTracking: () => {}, notify: () => {}, markMilestone: () => {},
   }),
   timers: (ctx, b) => {
     ctx.immediateInfo = b.immediateInfo;

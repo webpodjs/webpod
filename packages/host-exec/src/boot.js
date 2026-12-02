@@ -3,6 +3,8 @@
 import { REDIRECT, scriptSubstitute } from "./substitutes.js";
 // The realm's Function, taken before webpod_esm wraps the global one for user code.
 const BuiltinFunction = Function;
+// The realm's clock, before node's bootstrap replaces the global performance (WEBPOD_HOST_STATS' timings, ctx.now).
+const realmNow = performance.now.bind(performance);
 
 // thread: a worker_threads thread (impl-worker.js): node's switches for a thread that does not own the process state,
 // and internal/main/worker_thread, which runs what the parent's LOAD_SCRIPT message says.
@@ -14,11 +16,15 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
     : id.startsWith("internal/per_context/") ? ["exports", "primordials", "privateSymbols", "perIsolateSymbols"]
     : id.startsWith("internal/main/") || id.startsWith("internal/bootstrap/") ? ["process", "require", "internalBinding", "primordials"]
     : ["exports", "require", "module", "process", "internalBinding", "primordials"];
+  // Node's lib compiled here (WEBPOD_HOST_STATS): modules, their source's length, ms in the Function constructor.
+  const libCompile = { n: 0, bytes: 0, ms: 0 };
   const compile = (id) => {
     if (functions?.[id]) return functions[id];
     const src = sources[id];
     if (src === undefined) throw new Error("no builtin " + id);
+    const t0 = realmNow();
     const fn = new BuiltinFunction(...params(id), src + "\n//# sourceURL=node:" + id);
+    libCompile.n++; libCompile.bytes += src.length; libCompile.ms += realmNow() - t0;
     return jscStacks && jscStackMarks[id] ? markStackFrames(fn, id, jscStackMarks[id]) : fn;
   };
   // V8's stack trace API on JavaScriptCore and SpiderMonkey (src/stack-trace.js), before the primordials take Error's
@@ -45,7 +51,7 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
   // kExiting, kExitCode, kHasExitCode (node_process_object.cc)
   const exitInfo = new Int32Array(3);
   Object.defineProperty(process, privateSymbols.exit_info_private_symbol, { value: exitInfo });
-  const ctx = { exitInfo, functions, sources, compile, params, privateSymbols, perIsolateSymbols, primordials, perContextExports, process, trace, acfFrame };
+  const ctx = { exitInfo, functions, sources, compile, params, privateSymbols, perIsolateSymbols, primordials, perContextExports, process, trace, acfFrame, libCompile, now: realmNow };
   realm = ctx;
   ctx.loop = new Loop(ctx);
   syncWasmOnWebKit();
@@ -108,6 +114,7 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
         ctx.host.exit(0);
         return;
       }
+      ctx.host.mark?.("run");
       // As node's SelectLoadMode: then --test (the test runner) and --watch (watch mode), before the main module.
       run(thread ? "internal/main/worker_thread" : cli.options["--help"] ? "internal/main/print_help" : cli.main ?? (options["--test"] ? "internal/main/test_runner" : options["--watch"] ? "internal/main/watch_mode" : mainId));
     });

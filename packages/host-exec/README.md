@@ -25,7 +25,7 @@ off by default; nothing else in the repository uses this package unless `hostExe
 Sockets go to the pod's net Worker (`src/net-client.js`, packages/net-worker/README.md "Host sockets"), servers
 too: the page's connections to a listening process (pod.fetch, previews, their WebSockets) and the guest's to
 `localhost:<port>` (through the agent) reach it (step 5, "Worker protocol" below). Unix sockets connect host
-processes with each other (`src/unix-socket.js`), not with the guest's. `fs.watch` takes the FS Worker's event stream of each mount (below); `fs.watchFile` polls stat over 9P. ES modules load from blob: URLs; the Service Worker loader of design §6 replaces
+processes with each other (`src/unix-socket.js`), not with the guest's. `fs.watch` takes the FS Worker's event stream of each mount (below); `fs.watchFile` polls stat over 9P. ES modules load from blob: URLs (one of 64 KB and more rewritten once: its rewrite is kept in the ACF cache's directory as `e<n>-...`, `src/impl-esm.js`); the Service Worker loader of design §6 replaces
 `host.importModule` / `host.moduleUrl` in `src/worker.js` later. Module graphs with cycles are unsupported until then.
 
 Stacks follow V8's API on every engine (`src/stack-trace.js`). A CommonJS module is evaluated as
