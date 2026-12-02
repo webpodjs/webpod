@@ -133,7 +133,11 @@ async function boot(m) {
   const errmap = new Map(NodeRef.uv.errmap); // [-errno, [name, message]]
   // On WebKit every Atomics.wait of the process is pipe.js's waitGC, as host-exec's own are: the program's, and
   // emnapi's in a napi-rs substitute's threads (its async work threads wait on condition variables there).
-  if (isWebKit) Atomics.wait = atomicsWaitGC;
+  // Before each, host.beforeWait (impl-messaging.js: the realm messages it holds for the end of the turn go, which
+  // the thread may be about to wait for).
+  const baseWait = isWebKit ? atomicsWaitGC : Atomics.wait;
+  let waitHooks = null;
+  Atomics.wait = function wait(typedArray, index, value, timeout) { waitHooks?.beforeWait?.(); return baseWait(typedArray, index, value, timeout); };
   // WEBPOD_HOST_STATS: where the process's time went, posted as a trace at its exit.
   const stats = { t0: performance.now(), busyMs: 0, callbacks: 0, p9: { calls: 0, posts: 0, waits: 0, waitMs: 0, bytesOut: 0 } };
   const reportStats = (code) => {
@@ -186,6 +190,7 @@ async function boot(m) {
     trace: opt.debug === "post" ? (kind, what) => hostPost({ type: "trace", pid: host.pid, text: kind + " " + String(what).slice(0, 300) })
       : opt.debug ? (kind, what) => console.debug("[host-exec " + host.pid + "] " + kind + " " + String(what).slice(0, 300)) : () => {},
   };
+  waitHooks = host;
   // Where stdio and the exit go: the owner's port (a child process) or the controller.
   let sink = hostPost;
   host.write = (fd, s) => {
