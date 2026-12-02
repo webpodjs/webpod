@@ -129,13 +129,13 @@ test("no net backend: UNSUPPORTED", async () => {
 
 // ---- preview service worker, run in a fake ServiceWorkerGlobalScope ----
 
-async function loadWorker({ owners = [], others = [] } = {}) {
+async function loadWorker({ owners = [], others = [], href = "https://app.test/preview-serviceworker.js?coep=credentialless", scope = "https://app.test/" } = {}) {
   const listeners = {};
   const clients = new Map([...owners, ...others].map((c) => [c.id, c]));
   const fetched = [];
   const self = {
-    location: { href: "https://app.test/preview-serviceworker.js?coep=credentialless", origin: "https://app.test" },
-    registration: { scope: "https://app.test/" },
+    location: { href, origin: new URL(href).origin },
+    registration: { scope },
     clients: { get: async (id) => clients.get(id), matchAll: async () => [...clients.values()], claim: async () => {} },
     skipWaiting: async () => {},
     addEventListener: (type, fn) => (listeners[type] = fn),
@@ -261,7 +261,7 @@ test("preview worker injects the WebSocket shim into documents and relays shim p
   const doc = await fetchEvent("https://app.test/__webpod/pod3/8000/doc", { headers: { accept: "text/html" } }, { request: Object.assign(new Request("https://app.test/__webpod/pod3/8000/doc"), {}) });
   const html = await doc.text();
   assert.equal(doc.headers.get("content-length"), null);
-  assert.match(html, /^<!doctype html><html><HEAD lang=x><script src="\/__webpod\/__shim\.js" data-pod="pod3" data-port="8000" data-base="\/__webpod\/pod3\/8000"><\/script><title>/);
+  assert.match(html, /^<!doctype html><html><HEAD lang=x><script src="\/__webpod\/__shim\.js" data-pod="pod3" data-port="8000" data-base="\/__webpod\/pod3\/8000" data-prefix="\/__webpod\/"><\/script><title>/);
 
   const shim = await fetchEvent("https://app.test/__webpod/__shim.js");
   assert.equal(shim.headers.get("content-type"), "text/javascript");
@@ -274,4 +274,52 @@ test("preview worker injects the WebSocket shim into documents and relays shim p
   await waited;
   assert.equal(opened.at(-1).msg.podId, "pod3");
   ch.port1.close();
+});
+
+// An origin per preview: the relay registers the worker at "/" with root=<podId>:<port>.
+const ROOTED = { href: "https://p1.preview.test/v0.3.0/preview-serviceworker.js?coep=require-corp&corp=cross-origin&root=pod1%3A8000", scope: "https://p1.preview.test/" };
+
+test("preview worker with a root: the origin's root is the guest port, paths as they are", async () => {
+  const { sink, seen } = mockNet();
+  const owner = ownerClient("relay1", sink, "pod1");
+  const { listeners, fetchEvent } = await loadWorker({ owners: [owner], ...ROOTED });
+  listeners.message({ data: { type: "webpod-register", podId: "pod1" }, source: owner });
+
+  const doc = await fetchEvent("https://p1.preview.test/", { headers: { accept: "text/html" } }, { resultingClientId: "doc1" });
+  assert.equal(doc.status, 200);
+  assert.equal(doc.headers.get("cross-origin-resource-policy"), "cross-origin");
+  assert.match(await doc.text(), /^<script src="\/__webpod\/__shim\.js" data-pod="pod1" data-port="8000" data-base="" data-prefix="\/__webpod\/"><\/script><h1>hello<\/h1><p>later<\/p>$/);
+  assert.deepEqual([seen.at(-1).port, seen.at(-1).target], [8000, "/"]);
+  // A navigation to another path is the guest's too: not redirected under a prefix.
+  const about = await fetchEvent("https://p1.preview.test/about?x=1", { headers: { accept: "text/html" } }, { clientId: "doc1" });
+  assert.equal(about.status, 200);
+  assert.equal(seen.at(-1).target, "/about?x=1");
+  // Subresources, whatever their client or Referer.
+  const sub = await fetchEvent("https://p1.preview.test/echo/app.js", {}, { clientId: "unknown" });
+  assert.equal(sub.status, 201);
+  assert.equal(seen.at(-1).target, "/echo/app.js");
+  // Location at the guest: the origin's own path.
+  const red = await fetchEvent("https://p1.preview.test/redirect");
+  assert.equal(red.headers.get("location"), "/next?a=1");
+  // Another port of the pod, under the prefix.
+  await (await fetchEvent("https://p1.preview.test/__webpod/pod1/3000/echo/x")).text();
+  assert.deepEqual([seen.at(-1).port, seen.at(-1).target], [3000, "/echo/x"]);
+  // The relay's own files, next to the worker, stay with the network; the same names elsewhere are the guest's.
+  const n = seen.length;
+  for (const f of ["preview-relay.html", "preview-relay.js", "preview-serviceworker.js", "webpod-preview.json"]) assert.equal(fetchEvent("https://p1.preview.test/v0.3.0/" + f), undefined);
+  assert.equal(seen.length, n);
+  await (await fetchEvent("https://p1.preview.test/preview-relay.js")).text();
+  assert.equal(seen.at(-1).target, "/preview-relay.js");
+  // Another origin: the network.
+  assert.equal(fetchEvent("https://cdn.test/lib.js"), undefined);
+});
+
+test("preview worker with a root: a restarted worker still serves it, its owner found by ping", async () => {
+  const { sink, seen } = mockNet();
+  const owner = ownerClient("relay1", sink, "pod1");
+  // Never told by a register message: the root is in its URL, the owner answers the ping.
+  const { fetchEvent } = await loadWorker({ owners: [owner], ...ROOTED });
+  const r = await fetchEvent("https://p1.preview.test/deep/link", { headers: { accept: "text/html" } });
+  assert.equal(r.status, 200);
+  assert.deepEqual([seen.at(-1).port, seen.at(-1).target], [8000, "/deep/link"]);
 });

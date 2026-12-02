@@ -1,0 +1,111 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>preview root</title>
+<!-- Sandboxed as @webpodjs/react's PodPreview does previews on an origin of their own (PREVIEW_SANDBOX). -->
+<iframe id="preview" style="width: 600px; height: 160px" sandbox="allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads"></iframe>
+<pre id="log"></pre>
+<script type="module">
+  // A preview through a relay (?relay=<url of preview-relay.html>, {id} allowed) of a pod whose guest is simulated
+  // (the memory backend's net: the InboundBridge port protocol, as in packages/sdk/test/net.test.js): a single-page
+  // app on port 8000 that serves its page for every path and tells this page what it sees. No engine needed.
+  import { Pod } from "/sdk/index.js";
+  import { createMemoryBackend } from "/sdk/testing/index.js";
+
+  const q = new URLSearchParams(location.search);
+  const logEl = document.getElementById("log");
+  const log = (s) => (logEl.textContent += s + "\n");
+  const seen = [];
+  const SPA = '<!doctype html><html><head><title>spa</title></head><body><h1 id="t">spa</h1><script>' +
+    'const post = (m) => parent.postMessage({ spa: m }, "*");' +
+    'post({ type: "load", path: location.pathname, search: location.search });' +
+    'addEventListener("message", async (e) => {' +
+    '  const c = e.data && e.data.cmd;' +
+    '  if (c === "nav") { history.pushState({}, "", "about?x=1"); location.reload(); }' +
+    '  if (c === "own") { const r = await fetch(e.data.path); post({ type: "own", contentType: r.headers.get("content-type") }); }' +
+    '  if (c === "ws") {' +
+    '    const ws = new WebSocket("ws://" + location.host + "/?token=t1", "vite-hmr");' +
+    '    ws.onopen = () => ws.send("ping");' +
+    '    ws.onmessage = (m) => { post({ type: "ws", data: m.data, protocol: ws.protocol }); ws.close(); };' +
+    '    ws.onerror = () => post({ type: "ws", error: true });' +
+    '  }' +
+    '  if (c === "cookie") {' +
+    '    try { document.cookie = "c1=v1; path=/"; document.cookie = "c2=v2; path=/; Secure; SameSite=None; Partitioned"; } catch (err) { }' +
+    '    const set = await fetch("/api/set-cookie").then((r) => r.text());' +
+    '    const server = await fetch("/api/cookie").then((r) => r.text());' +
+    '    post({ type: "cookie", doc: document.cookie, server, set });' +
+    '  }' +
+    '});' +
+    '<\/script></body></html>';
+  const enc = (s) => new TextEncoder().encode(s).buffer;
+  const sink = {
+    openPort(port) {
+      let req = null;
+      let ws = null;
+      const reply = (m, t) => port.postMessage(m, t ?? []);
+      const send = (status, headers, body) => {
+        reply({ t: "head", status, statusText: "OK", headers });
+        const b = enc(body);
+        reply({ t: "data", chunk: b }, [b]);
+        reply({ t: "end" });
+      };
+      port.onmessage = ({ data: m }) => {
+        if (m.t === "http") req = m;
+        else if (m.t === "end" && req) {
+          seen.push(req.target);
+          const cookie = req.headers.find(([n]) => n.toLowerCase() === "cookie")?.[1] ?? "";
+          if (req.target === "/api/set-cookie") send(200, [["content-type", "text/plain"], ["set-cookie", "s1=v2; Path=/"]], "set");
+          else if (req.target === "/api/cookie") send(200, [["content-type", "text/plain"]], cookie || "(none)");
+          else send(200, [["content-type", "text/html; charset=utf-8"]], SPA);
+        } else if (m.t === "ws") {
+          ws = m;
+          seen.push("ws " + m.target);
+          reply({ t: "open", protocol: m.protocols[0] ?? "" });
+        } else if (m.t === "send" && ws) reply({ t: "message", text: "pong " + ws.target });
+        else if (m.t === "close" && ws) reply({ t: "closed", code: 1000, reason: "" });
+      };
+      port.start();
+    },
+  };
+
+  const within = (p, ms, what) => Promise.race([p, new Promise((_, reject) => setTimeout(() => reject(new Error(what + ": timeout")), ms))]);
+  window.__previewRoot = (async () => {
+    const r = { seen };
+    try {
+      const pod = await Pod.boot({ backend: createMemoryBackend({ net: sink }) });
+      r.url = await within(pod.net.expose(8000, { relay: q.get("relay") }), 30000, "expose");
+      log("preview " + r.url);
+      const frame = document.getElementById("preview");
+      const messages = [];
+      const waiters = [];
+      addEventListener("message", (e) => {
+        if (e.source !== frame.contentWindow || !e.data?.spa) return;
+        messages.push(e.data.spa);
+        log(JSON.stringify(e.data.spa));
+        for (const w of waiters.splice(0)) w();
+      });
+      const next = (type, ms = 20000) => within((async () => {
+        for (;;) {
+          const i = messages.findIndex((m) => m.type === type);
+          if (i >= 0) return messages.splice(i, 1)[0];
+          await new Promise((ok) => waiters.push(ok));
+        }
+      })(), ms, type);
+      const cmd = (c, extra) => frame.contentWindow.postMessage({ cmd: c, ...extra }, "*");
+      frame.src = r.url;
+      r.loads = [await next("load", 30000)];
+      // The relay's script, next to its page.
+      r.ownPath = new URL("preview-relay.js", q.get("relay").replaceAll("{id}", "x")).pathname;
+      cmd("own", { path: r.ownPath });
+      r.own = await next("own");
+      cmd("ws");
+      r.ws = await next("ws");
+      cmd("cookie");
+      r.cookie = await next("cookie");
+      cmd("nav");
+      r.loads.push(await next("load", 30000));
+    } catch (e) {
+      r.error = String(e?.message ?? e);
+    }
+    return r;
+  })();
+</script>

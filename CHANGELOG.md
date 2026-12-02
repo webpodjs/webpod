@@ -50,6 +50,19 @@ every commit.
   about 125 s each in the guest); instrumented code runs slower (vitest on unjs's tests: 13.4 s with
   coverage, 10.9 s without). Other inspector methods fall back (`docs/host-exec.md`, "Coverage").
 
+### Changed
+
+- **Previews on an origin of their own are at its root**: with `{id}` in the relay's
+  host name, as in the default `https://{id}.webpodsandbox.top/v<version>/preview-relay.html`, the
+  preview of a port is the root of its own origin, `https://<id>.webpodsandbox.top/`, instead of
+  `.../v<version>/__webpod/<podId>/<port>/`: its pages see the paths the guest serves, so
+  client-side routers match them (react-router 7 dev showed its 404 page after hydrating) and a
+  reload comes back to the same page. The relay registers its preview worker for the whole origin
+  (`Service-Worker-Allowed: /` on `preview-serviceworker.js` when it is not at the root; without
+  it previews keep the prefix), and every path is the guest's but `/__webpod/` and the relay's
+  own files. Previews on a preview origin that previews share, and on the app's origin, keep the
+  prefix (`docs/deploy.md`, "Paths in a preview").
+
 ## v0.2.0 (2026-12-02)
 
 Host processes: `node`, `npm` and `npx` can run in the browser's own JavaScript engine instead of

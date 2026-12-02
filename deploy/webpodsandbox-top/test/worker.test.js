@@ -39,12 +39,34 @@ test("what the static assets do not have: 404 pages, embeddable; 405 for other m
   assert.equal((await get(`${id}.webpodsandbox.top`, "/v0.2.0/preview-relay.html", "POST")).status, 405);
 });
 
+// _headers as rules: a path pattern, then its indented headers.
+const headerRules = () => {
+  const rules = [];
+  for (const l of readFileSync(new URL("../_headers", import.meta.url), "utf8").split("\n")) {
+    if (!l || l.startsWith("#")) continue;
+    if (!/^\s/.test(l)) rules.push({ path: l, headers: {} });
+    else {
+      const [k, v] = l.trim().split(/:\s*/, 2);
+      rules.at(-1).headers[k] = v;
+    }
+  }
+  return rules;
+};
+
 test("_headers gives the static assets the Worker's headers and a day of cache", () => {
-  const rules = readFileSync(new URL("../_headers", import.meta.url), "utf8").split("\n").filter((l) => l && !l.startsWith("#"));
-  assert.equal(rules[0], "/*");
-  const headers = Object.fromEntries(rules.slice(1).map((l) => l.trim().split(/:\s*/, 2)));
-  assert.equal(headers["Cross-Origin-Embedder-Policy"], "require-corp");
-  assert.equal(headers["Cross-Origin-Resource-Policy"], "cross-origin");
-  assert.equal(headers["X-Content-Type-Options"], "nosniff");
-  assert.equal(headers["Cache-Control"], "public, max-age=86400");
+  const [all] = headerRules();
+  assert.equal(all.path, "/*");
+  assert.equal(all.headers["Cross-Origin-Embedder-Policy"], "require-corp");
+  assert.equal(all.headers["Cross-Origin-Resource-Policy"], "cross-origin");
+  assert.equal(all.headers["X-Content-Type-Options"], "nosniff");
+  assert.equal(all.headers["Cache-Control"], "public, max-age=86400");
+});
+
+test("_headers lets each version's preview worker take the scope / (previews at the origin's root)", () => {
+  const sw = headerRules().filter((r) => r.headers["Service-Worker-Allowed"]);
+  assert.deepEqual(sw, [{ path: "/*/preview-serviceworker.js", headers: { "Service-Worker-Allowed": "/" } }]);
+  // The pattern (a splat: any characters) matches the worker of every version directory, and nothing else.
+  const re = new RegExp("^" + sw[0].path.replace(/[.]/g, "\\.").replace("*", ".*") + "$");
+  for (const p of ["/v0.3.0/preview-serviceworker.js", "/v0.3.0-rc.1/preview-serviceworker.js"]) assert.ok(re.test(p), p);
+  for (const p of ["/v0.3.0/preview-relay.js", "/v0.3.0/preview-relay.html", "/preview-serviceworker.js"]) assert.ok(!re.test(p), p);
 });
