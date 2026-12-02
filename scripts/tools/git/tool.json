@@ -77,10 +77,33 @@
         "--config-env"
       ],
       "args": [
-        "--help",
-        "--gpg-sign",
-        "--gpg-sign="
-      ]
+        "--help"
+      ],
+      "subcommandArgs": {
+        "commit": [
+          "-S",
+          "--gpg-sign",
+          "--gpg-sign="
+        ],
+        "merge": [
+          "-S",
+          "--gpg-sign",
+          "--gpg-sign="
+        ],
+        "tag": [
+          "-s",
+          "--sign",
+          "-u",
+          "--local-user="
+        ],
+        "rebase": [
+          "-i",
+          "--interactive",
+          "-x",
+          "--exec",
+          "--exec="
+        ]
+      }
     },
     "guestRun": "path"
   }
