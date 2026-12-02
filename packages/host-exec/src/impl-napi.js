@@ -88,6 +88,7 @@ impls.process_methods = (ctx, b, ref) => {
       module.exports = sub.loader === "napi-rs" ? rspackBrowserslist(sub.pkg, loadNapiRs(ctx, Module(), path, readText, readJson, threadsOf(sub.pkg) === "node"), ctx, readText)
         : sub.loader === "lightningcss" ? loadLightningcss(ctx, Module(), path, readText)
         : sub.loader === "swc" ? swcBinding(ctx, loadWasmBindgen(ctx, Module(), path, readText, "wasm_bg.wasm"))
+        : sub.loader === "swc-html" ? swcHtmlBinding(loadWasmBindgen(ctx, Module(), path, readText, "wasm_bg.wasm"))
         : Module()._load(path, null, false);
     } catch (e) {
       // A loader that is not what loadNapiRs knows, or a thread script it cannot link: the program goes to regular
@@ -219,6 +220,14 @@ function rspackBrowserslist(pkg, binding, ctx, readText) {
     return load.call(this, queries.length ? queries.join(", ") : "defaults", context);
   };
   return binding;
+}
+
+// @swc/html's binding on the same version of @swc/html-wasm, swc's wasm-bindgen build of the same minifier: the content
+// as a string instead of a Buffer, the options as an object instead of JSON in a Buffer. The output is the same; its
+// diagnostics' spans are {} (no primary_spans).
+function swcHtmlBinding(wasm) {
+  const call = (f) => (content, options) => wasm[f](String(content), JSON.parse(String(options)));
+  return { minify: call("minify"), minifySync: call("minifySync"), minifyFragment: call("minifyFragment"), minifyFragmentSync: call("minifyFragmentSync") };
 }
 
 // @swc/core's binding (its binding.d.ts) on the same version of @swc/wasm: swc's own build for wasm, the same
