@@ -15,12 +15,14 @@
 // replays while nothing watches), and a host process must not wait for the agent's answer, a guest round trip,
 // for every file it writes (npm install). It is expected instead, and becomes pending only when the guest starts
 // to replay it (its first replay event: the file renamed to <path>.~wp, a deleted path made again); from then on
-// host operations on the path wait as the page's do. Expected replays are given up after EXPECT_TIMEOUT_MS or
-// when the agent answers past them (replayed). settle does not wait for them.
+// host operations on the path wait as the page's do. Expected replays are given up when the agent answers past them
+// (replayed) or the guest completes a later one, however long its backlog (the guest gets to them in order, and
+// skips those whose path changed again without an event); with an agent that does not answer (FsNotify), after
+// EXPECT_TIMEOUT_MS without progress. settle does not wait for them.
 
 /** Pending replays are given up after this long without progress (no agent replaying them). */
 export const REPLAY_TIMEOUT_MS = 2000;
-/** Expected (not started) replays of host changes are forgotten after this long. */
+/** Expected (not started) replays of host changes are forgotten after this long without progress, if the agent does not answer. */
 export const EXPECT_TIMEOUT_MS = 60000;
 
 /** The agent's temporary names (`<path>.~wp`): never reported. */
@@ -52,6 +54,8 @@ export class Replays {
   #waiters = [];
   #seq = 0;
   #progress = -Infinity;
+  /** The agent answers its replays (replayed): expected ones wait for its answer. */
+  #answers = false;
 
   constructor(now = () => performance.now()) {
     this.now = now;
@@ -75,6 +79,7 @@ export class Replays {
     for (const [path, p] of this.#pending) if (p.seq <= seq) this.#pending.delete(path);
     for (const [path, p] of this.#expected) if (p.seq <= seq) this.#expected.delete(path);
     this.#progress = now;
+    this.#answers = true;
     this.#update(now);
   }
 
@@ -187,7 +192,9 @@ export class Replays {
   }
 
   #update(now) {
-    for (const [path, p] of this.#expected) if (now - p.at > EXPECT_TIMEOUT_MS) this.#expected.delete(path);
+    if (!this.#answers) {
+      for (const [path, p] of this.#expected) if (now - Math.max(p.at, this.#progress) > EXPECT_TIMEOUT_MS) this.#expected.delete(path);
+    }
     let first = Infinity;
     for (const [path, p] of this.#pending) {
       if (now - Math.max(p.at, this.#progress) > REPLAY_TIMEOUT_MS) this.#pending.delete(path);
