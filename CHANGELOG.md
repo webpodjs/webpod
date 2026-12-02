@@ -6,6 +6,19 @@ every commit.
 
 ## Unreleased
 
+### Added
+
+- **Host processes: `vm` contexts**: `vm.createContext`, `runInContext`,
+  `runInNewContext`, `vm.Script` and `compileFunction` with a parsing context work in host
+  processes, without a realm of their own: a context's global is its sandbox behind a Proxy, and its
+  code runs inside `with` (`packages/host-exec/README.md`, "vm contexts"; the differences from node in
+  `docs/host-exec.md`: the built-ins are the process's, a name nothing defines reads as undefined).
+  jest, in its node and jsdom environments, and vitest's `jsdom` environment run on the host: the
+  `node-fast` image's fallback table no longer has `jest` and `jest-worker` (the bench's jsdom test
+  file: 2.4 s, 615 s in the guest). What a host process cannot do there falls back to the guest: a
+  `timeout`, `microtaskMode: 'afterEvaluate'`, and vm modules (`--experimental-vm-modules`, on the
+  command line or in `NODE_OPTIONS`, runs the process in the guest from its start).
+
 ## v0.2.0 (2026-12-02)
 
 Host processes: `node`, `npm` and `npx` can run in the browser's own JavaScript engine instead of
