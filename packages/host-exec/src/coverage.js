@@ -19,12 +19,13 @@ export const coverage = (() => {
    *    function whose compilation makes them (-1: the top level); slot: their own counter
    *  - slots: [start, end] per counter (end -1: a continuation, rewritten to a range after; -2/-2: a function's own)
    *  - slotFn: the function each counter is of; inserts: [position, text] added, in order
-   * The code counts into the global __wpc$<id> (counters()).
+   * The code counts into the global __wp_c$<id> (counters()): a name of ours (__wp_), which a vm context's scopes leave
+   * to this realm's global.
    */
   function instrument(source, { parse, id, kind = "script" }) {
     const tokens = [];
     const ast = parse(source, { ecmaVersion: "latest", sourceType: kind === "function" ? "commonjs" : kind, allowHashBang: true, onToken: tokens });
-    const V = "__wpc$" + id;
+    const V = "__wp_c$" + id;
     const ins = []; // [pos, level, before, text]
     const fns = [];
     const slots = [];
@@ -893,7 +894,7 @@ export const coverage = (() => {
   }
 
   const EMPTY = Object.freeze([]);
-  /** The counters of a script, as the global its code increments (__wpc$<id>). */
+  /** The counters of a script, as the global its code increments (__wp_c$<id>). */
   function counters(n) {
     const c = new Uint32Array(n);
     c.i = (k, v) => (c[k]++, v);
@@ -1024,8 +1025,8 @@ export const coverage = (() => {
     };
   };
   // What instrument() adds, removed again (the whole code, or a function's source text).
-  const STRIP = /static #__wpc\$s=__wpc\$\d+\[\d+\]\+\+;|#__wpc\$i=__wpc\$\d+\[\d+\]\+\+;|,?__wpc\$_=__wpc\$\d+\[\d+\]\+\+|\{\/\*__wpc\$t\*\/try |\{\/\*__wpc\$\*\/|\/\*__wpc\$\*\/[})]|;\+\+__wpc\$\d+\[\d+\];|__wpc\$\d+\[\d+\]\+\+;|\(__wpc\$\d+\[\d+\]\+\+,|__wpc\$\d+\.[ip]\(\d+,|\.\.\.__wpc\$\d+\.a\(\d+\),?/g;
-  const strip = (s) => (typeof s === "string" && s.includes("__wpc$") ? s.replace(STRIP, "") : s);
+  const STRIP = /static #__wpc\$s=__wp_c\$\d+\[\d+\]\+\+;|#__wpc\$i=__wp_c\$\d+\[\d+\]\+\+;|,?__wpc\$_=__wp_c\$\d+\[\d+\]\+\+|\{\/\*__wpc\$t\*\/try |\{\/\*__wpc\$\*\/|\/\*__wpc\$\*\/[})]|;\+\+__wp_c\$\d+\[\d+\];|__wp_c\$\d+\[\d+\]\+\+;|\(__wp_c\$\d+\[\d+\]\+\+,|__wp_c\$\d+\.[ip]\(\d+,|\.\.\.__wp_c\$\d+\.a\(\d+\),?/g;
+  const strip = (s) => (typeof s === "string" && (s.includes("__wpc$") || s.includes("__wp_c$")) ? s.replace(STRIP, "") : s);
   // Function.prototype.toString of an instrumented function: its original text (code that sends functions elsewhere
   // as text, a Worker's or a page's, must not get counters it cannot reach).
   let toStringPatched = false;
@@ -1038,7 +1039,7 @@ export const coverage = (() => {
   };
 
   // The realm's coverage: the scripts instrumented since precise coverage started, their counters as globals
-  // (__wpc$<id>, for the code of any scope to reach).
+  // (__wp_c$<id>, for the code of any scope to reach).
   const state = { precise: null, scripts: [], nextId: 1, instrumented: false };
   const now = () => (globalThis.performance?.now() ?? 0) / 1000;
   return {
@@ -1056,7 +1057,7 @@ export const coverage = (() => {
       let r;
       try { r = instrument(code, { parse, id, kind }); } catch { return null; }
       const c = counters(r.slotFn.length);
-      Object.defineProperty(globalThis, "__wpc$" + id, { value: c, writable: false, enumerable: false, configurable: true });
+      Object.defineProperty(globalThis, "__wp_c$" + id, { value: c, writable: false, enumerable: false, configurable: true });
       state.scripts.push({ id, url, fns: r.fns, slots: r.slots, slotFn: r.slotFn, c, compiled: null });
       patchToString();
       state.instrumented = true;
