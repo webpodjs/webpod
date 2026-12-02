@@ -10,6 +10,7 @@
 
 pub mod config;
 pub mod dns;
+pub mod dns_forward;
 pub mod egress;
 pub mod headers;
 pub mod http;

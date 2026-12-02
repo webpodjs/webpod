@@ -34,6 +34,9 @@ const hostSockets = new Map();
 const pendingHostSockets = [];
 /** stack connection id -> [host socket id, local id] */
 const hostConns = new Map();
+/** Host processes' DNS queries: stack query id -> [host socket id, the process's id]. */
+const hostQueries = new Map();
+let nextQuery = 0;
 /**
  * Host connections to the pod's localhost: stack id -> { kind: "local", port, owner } (joined to a host process's
  * listener) or { kind: "guest" } (the guest's localhost). TLS on a local one is plaintext at both ends (host mode
@@ -103,6 +106,10 @@ function openHostSocket({ id, port }) {
         break;
       case "lookup":
         reply({ type: "lookup", id: m.id, address: pod.host_lookup(String(m.host)) });
+        break;
+      case "query":
+        hostQueries.set(++nextQuery, [id, m.id]);
+        pod.host_query(nextQuery, String(m.name), m.qtype);
         break;
       case "connect": {
         const attach = (c, loopback) => {
@@ -251,6 +258,16 @@ function deliverHostEvents() {
   }
 }
 
+/** Answers to host processes' DNS queries, to their processes. */
+function deliverHostDns() {
+  for (const [q, code, result, reason] of pod.take_host_dns()) {
+    const owner = hostQueries.get(q);
+    hostQueries.delete(q);
+    const hs = owner && hostSockets.get(owner[0]);
+    hs?.port.postMessage(code ? { type: "query", id: owner[1], code, ...(reason ? { reason } : {}) } : { type: "query", id: owner[1], result });
+  }
+}
+
 /** Relay tokens come from the page (getToken() cannot cross to the Worker). */
 function requestToken() {
   const id = ++nextToken;
@@ -342,6 +359,7 @@ async function pump(memory, fromEngine, toEngine) {
       const now = performance.now();
       const active = pod.poll(now);
       if (hostConns.size || hostListeners.size) deliverHostEvents();
+      if (hostQueries.size) deliverHostDns();
       const out = pod.take();
       for (const f of out) if (!tx.tryPush(f)) await tx.pushAsync(f);
       for (const [id, f] of pod.take_forwarded()) peers.get(id)?.postMessage(f, [f.buffer]);

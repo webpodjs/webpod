@@ -224,6 +224,7 @@ const pod = await Pod.boot({
     mode: "browser", // or "none": no egress unless a route allows it
     corsProxy: "https://cors.example/", // or { url, token } (docs/cors-proxy-protocol.md)
     relay: { url: "wss://relay.example/v1/connect", getToken: => myBackend.relayToken() },
+    dns: { upstream: "9.9.9.9:53" }, // the default with a relay: SRV, TXT,... through it; false: none
     routes: [{ host: "*.pypi.org", via: "cors-proxy" }, { host: "10.0.0.0/8", via: "deny" }],
   },
 });

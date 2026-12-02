@@ -167,6 +167,18 @@ gateway maps a fake IP back to the name the guest asked for, and `OPEN.host` car
   literal as `OPEN.host`; the same policy applies to it, so private literals are refused.
 - TLS connections routed to a relay keep the SNI name as host when there is one.
 
+### The pod's DNS resolver
+
+With a relay the gateway resolves the DNS records other than A and AAAA (SRV, TXT, MX,...) through
+it (`network.dns`): one TCP stream to the upstream resolver, `9.9.9.9:53` (Quad9) unless
+`network.dns.upstream` names another, carrying DNS over TCP (RFC 7766: 2-byte length prefixes,
+queries pipelined), opened at the first query and closed after 30 s without one. An upstream given
+as a name is resolved by the relay, as every `OPEN.host`. What operators must allow: that
+host:port, in the relay's port policy and in the `allow` list of tokens that have one. A refused
+`OPEN` (`RST` 4) is not retried: the pod's queries fail at once (SERVFAIL) for 30 s and host
+processes get the reason. A deployment that must not see the names (or must not reach a public
+resolver) issues tokens whose `allow` leaves it out, or the app sets `network.dns: false`.
+
 ## 6. Limits and audit
 
 Per tenant (`sub`) and per session: max concurrent streams, token-bucket rate limit, total byte

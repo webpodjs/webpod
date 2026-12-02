@@ -5,11 +5,63 @@ use std::net::Ipv4Addr;
 use js_sys::{Array, Function, Reflect, Uint8Array};
 use wasm_bindgen::prelude::*;
 use web_sys::MessagePort;
+use webpod_net::dns_forward::{NodeValue, node_result};
 use webpod_net::tls::{Clock, PodCa, TlsInterceptor};
 use webpod_net::web::{InboundBridge, RelayConfig, TokenSource, WebEgress, WebEgressConfig};
 use webpod_net::{
-    FramePort, HostConnId, HostEvent, HostMatch, NetConfig, NetStack, Protocol, Route, Router, Rule,
+    FramePort, HostConnId, HostEvent, HostMatch, NetConfig, NetStack, Protocol, Route, Router,
+    Rule, Target,
 };
+
+/// The upstream resolver of the records the gateway does not answer itself, when a relay is
+/// configured and `network.dns.upstream` does not say otherwise: Quad9 (Cloudflare's 1.1.1.1
+/// is out of reach of a relay on Cloudflare Workers, whose connect() refuses Cloudflare's own
+/// addresses).
+const DEFAULT_DNS_UPSTREAM: &str = "9.9.9.9:53";
+
+/// `host:port`, `[ipv6]:port` or a bare host (port 53). A name is resolved by the relay, not here.
+fn upstream_target(s: &str) -> Result<Target, JsValue> {
+    let bad = || {
+        JsValue::from_str(&format!(
+            "network.dns.upstream {s:?}: expected \"host:port\""
+        ))
+    };
+    let (host, port) = if let Some(rest) = s.strip_prefix('[') {
+        let (h, p) = rest.split_once(']').ok_or_else(bad)?;
+        (h, p.strip_prefix(':'))
+    } else {
+        match s.rsplit_once(':') {
+            Some((h, p)) if !h.contains(':') => (h, Some(p)),
+            _ => (s, None),
+        }
+    };
+    let port = port.map_or(Ok(53), |p| {
+        p.parse::<u16>().ok().filter(|p| *p != 0).ok_or_else(bad)
+    })?;
+    if host.is_empty() {
+        return Err(bad());
+    }
+    Ok(Target {
+        host: host.to_string(),
+        port,
+    })
+}
+
+fn to_js(v: &NodeValue) -> JsValue {
+    match v {
+        NodeValue::Str(s) => JsValue::from_str(s),
+        NodeValue::Num(n) => JsValue::from_f64(*n),
+        NodeValue::Bytes(b) => Uint8Array::from(&b[..]).buffer().into(),
+        NodeValue::List(l) => l.iter().map(to_js).collect::<Array>().into(),
+        NodeValue::Obj(fields) => {
+            let o = js_sys::Object::new();
+            for (k, v) in fields {
+                let _ = Reflect::set(&o, &JsValue::from_str(k), &to_js(v));
+            }
+            o.into()
+        }
+    }
+}
 
 /// Link MTU unless `network.mtu` says otherwise: the QEMU-Wasm engine's virtio-net `host_mtu`
 /// default. Every frame costs guest CPU under TCG, so 64 KiB frames download about 3x faster than
@@ -94,10 +146,11 @@ pub struct NetPod {
 #[wasm_bindgen]
 impl NetPod {
     /// `network`: `{ mode?: "browser" | "none", mtu?, corsProxy?: { url, token? }, relay?: { url,
-    /// token? }, routes?: [{ host?, ports?: [lo, hi], protocol?, via, stripHeaders? }] }` (see
-    /// packages/net-worker/README.md). `ca_bundle`: a previously exported CA (PEM, certificate and
-    /// key) or empty to generate one. `get_token`: called for relay tokens when `relay.token` is
-    /// absent (returns a string or a Promise). `unix_secs`: wall clock (wasm has none).
+    /// token? }, dns?: { upstream? } | false, routes?: [{ host?, ports?: [lo, hi], protocol?, via,
+    /// stripHeaders? }] }` (see packages/net-worker/README.md). `ca_bundle`: a previously exported
+    /// CA (PEM, certificate and key) or empty to generate one. `get_token`: called for relay tokens
+    /// when `relay.token` is absent (returns a string or a Promise). `unix_secs`: wall clock (wasm has
+    /// none).
     #[wasm_bindgen(constructor)]
     pub fn new(
         network: JsValue,
@@ -134,6 +187,14 @@ impl NetPod {
         let cors_token = get_str(&cors, "token");
         let relay = get(&network, "relay");
         let relay_url = get_str(&relay, "url");
+        // { upstream? } | false: only through the relay.
+        let dns = get(&network, "dns");
+        let dns_upstream = match (&relay_url, dns.as_bool()) {
+            (Some(_), None) if !none => Some(upstream_target(
+                &get_str(&dns, "upstream").unwrap_or_else(|| DEFAULT_DNS_UPSTREAM.into()),
+            )?),
+            _ => None,
+        };
 
         let mut router = Router::default();
         if none {
@@ -205,6 +266,7 @@ impl NetPod {
 
         let mut stack = NetStack::new(config, router);
         stack.set_tls_interceptor(Some(tls));
+        stack.set_dns_forward(dns_upstream, "relay");
         stack.set_lan_allow(lan_allow.as_deref());
         Ok(NetPod {
             stack,
@@ -341,6 +403,40 @@ impl NetPod {
     /// The IPv4 address a host process gets for `name` (the guest's DNS answer).
     pub fn host_lookup(&mut self, name: &str) -> String {
         self.stack.host_lookup(name).to_string()
+    }
+
+    /// A host process's query (dns.resolveSrv,...) for name's records of DNS type `qtype`
+    /// (33: SRV, ...; a reverse lookup is a PTR query of its in-addr.arpa name). The answer comes
+    /// from [`Self::take_host_dns`].
+    pub fn host_query(&mut self, id: f64, name: &str, qtype: u16) {
+        self.stack.host_query(id as u64, name, qtype);
+    }
+
+    /// Host processes' answers: `[[id, code, null, reason?] | [id, null, result], ...]`, `code`
+    /// c-ares's (ENODATA, ENOTFOUND, ESERVFAIL, ETIMEOUT, ...), `result` what node's resolve* gives
+    /// (resolveSoa's object, the others' lists), `reason` why it failed when the relay is the
+    /// cause.
+    pub fn take_host_dns(&mut self) -> Array {
+        let out = Array::new();
+        for a in self.stack.take_host_dns() {
+            let id = JsValue::from_f64(a.id as f64);
+            let row = match &a.result {
+                Ok(records) => Array::of3(
+                    &id,
+                    &JsValue::NULL,
+                    &to_js(&node_result(&a.name, a.qtype, records)),
+                ),
+                Err(code) => {
+                    let row = Array::of3(&id, &JsValue::from_str(code), &JsValue::NULL);
+                    if let Some(r) = &a.reason {
+                        row.push(&JsValue::from_str(r));
+                    }
+                    row
+                }
+            };
+            out.push(&row);
+        }
+        out
     }
 
     /// Opens a host connection to an IPv4 address; returns its id, or throws the reason it is

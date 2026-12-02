@@ -17,7 +17,10 @@ use smoltcp::wire::{
 };
 
 use crate::config::NetConfig;
-use crate::dns::DnsServer;
+use crate::dns::{DnsAction, DnsServer};
+use crate::dns_forward::{
+    Command as DnsCommand, DnsForwarder, HostAnswer, Origin as DnsOrigin, RData, Record,
+};
 use crate::egress::{
     Egress, EgressError, EgressErrorKind, ExchangeId, HttpRequest, HttpResponseHead, RequestBody,
     StreamId, Target, WebSocketId, WebSocketRequest,
@@ -475,6 +478,31 @@ struct StreamConn {
     sent_close: bool,
 }
 
+/// Where a forwarded guest query's answer goes.
+enum DnsReplyTo {
+    Udp(udp::UdpMetadata),
+    Tcp(SocketHandle),
+}
+
+/// A guest's DNS over TCP connection to the gateway (c-ares asks again over TCP when an answer is
+/// truncated).
+struct DnsTcp {
+    tuple: (IpEndpoint, IpEndpoint),
+    rx: Vec<u8>,
+    out: Vec<u8>,
+    /// Queries waiting for the forwarder.
+    pending: usize,
+    last: Instant,
+}
+
+/// A guest DNS over TCP connection without a query for this long is closed.
+const DNS_TCP_IDLE: Duration = Duration::from_secs(30);
+/// The forwarder's receive window on its relay stream (answers are taken as they come).
+const DNS_WINDOW: usize = 64 * 1024;
+/// Why a host process's query has no data without a forwarder.
+const NO_UPSTREAM: &str = "the pod has no DNS resolver for records other than A and AAAA \
+    (it needs a relay: network.relay, and network.dns not false)";
+
 /// The pod's network gateway.
 pub struct NetStack {
     config: NetConfig,
@@ -485,6 +513,17 @@ pub struct NetStack {
     dhcp_handle: SocketHandle,
     /// The DNS server and its fake-IP table.
     pub dns: DnsServer,
+    /// The upstream resolver of the records the gateway does not answer itself, and the
+    /// relay to it.
+    dns_fwd: Option<(DnsForwarder, String)>,
+    /// Where the answers of forwarded guest queries go.
+    dns_reply_to: HashMap<u64, DnsReplyTo>,
+    /// The guest's DNS over TCP connections to the gateway.
+    dns_tcp: HashMap<SocketHandle, DnsTcp>,
+    /// Bytes for the forwarder's relay stream the egress has not taken yet.
+    dns_tx: VecDeque<(StreamId, Vec<u8>)>,
+    /// Host processes' answers not from the forwarder (no upstream, the gateway's own names).
+    host_dns: Vec<HostAnswer>,
     /// Egress policy; may be changed at any time.
     pub router: Router,
     tls: Option<TlsInterceptor>,
@@ -555,6 +594,11 @@ impl NetStack {
         let dhcp_handle = sockets.add(udp_socket(67));
         Self {
             dns: DnsServer::new(&config),
+            dns_fwd: None,
+            dns_reply_to: HashMap::new(),
+            dns_tcp: HashMap::new(),
+            dns_tx: VecDeque::new(),
+            host_dns: Vec::new(),
             config,
             iface,
             device,
@@ -756,6 +800,7 @@ impl NetStack {
         self.relay_datagrams(egress);
         self.iface.poll(now, &mut self.device, &mut self.sockets);
         self.service_udp();
+        self.service_dns(egress);
         self.service_flows(egress);
         self.service_splices();
         self.service_local_pairs();
@@ -781,6 +826,12 @@ impl NetStack {
                 let due = due.max(0) as u64;
                 delay = Some(delay.map_or(due, |d| d.min(due)));
             }
+        }
+        let dns_due = self.dns_fwd.as_ref().and_then(|(f, _)| f.next_deadline());
+        let tcp_due = self.dns_tcp.values().map(|c| c.last + DNS_TCP_IDLE).min();
+        for at in [dns_due, tcp_due].into_iter().flatten() {
+            let due = (at.total_millis() - now.total_millis()).max(0) as u64;
+            delay = Some(delay.map_or(due, |d| d.min(due)));
         }
         delay
     }
@@ -1290,6 +1341,60 @@ impl NetStack {
         self.dns.resolve(name)
     }
 
+    /// Forward the records the gateway does not answer itself (SRV, TXT, MX, ...:
+    /// [`DnsServer::is_upstream`]) to `upstream` over DNS over TCP through relay `relay`,
+    /// for the guest and host processes; None: they have no data.
+    pub fn set_dns_forward(&mut self, upstream: Option<Target>, relay: &str) {
+        self.dns_fwd = upstream.map(|t| (DnsForwarder::new(t), relay.to_string()));
+    }
+
+    /// A host process's query for name's records of type qtype (a reverse lookup is a PTR
+    /// query): its answer comes from [`Self::take_host_dns`] after a later poll (or this one's).
+    pub fn host_query(&mut self, id: u64, name: &str, qtype: u16) {
+        let name = name.trim_end_matches('.').to_ascii_lowercase();
+        let answer = |result| HostAnswer {
+            id,
+            name: name.clone(),
+            qtype,
+            result,
+            reason: None,
+        };
+        if qtype == crate::dns_forward::TYPE_PTR {
+            if let Some(n) = self.dns.ptr(&name) {
+                let ttl = self.config.dns_ttl;
+                let record = Record {
+                    name: name.clone(),
+                    rtype: qtype,
+                    class: 1,
+                    ttl,
+                    data: RData::Name(n),
+                };
+                self.host_dns.push(answer(Ok(vec![record])));
+                return;
+            }
+        }
+        match &mut self.dns_fwd {
+            Some((f, _)) if self.dns.is_upstream(&name, qtype) => {
+                let mut ids = stream_ids(&mut self.next_id);
+                f.query(self.now, &name, qtype, DnsOrigin::Host(id), &mut ids);
+            }
+            Some(_) => self.host_dns.push(answer(Err("ENODATA"))),
+            None => self.host_dns.push(HostAnswer {
+                reason: Some(NO_UPSTREAM.into()),
+                ..answer(Err("ENODATA"))
+            }),
+        }
+    }
+
+    /// Host processes' answers since the last call ([`Self::host_query`]).
+    pub fn take_host_dns(&mut self) -> Vec<HostAnswer> {
+        let mut out = std::mem::take(&mut self.host_dns);
+        if let Some((f, _)) = &mut self.dns_fwd {
+            out.extend(f.take_host_answers());
+        }
+        out
+    }
+
     /// A host process connects to ip:port; the connection is routed as a guest connection to
     /// that address would be. Loopback is neither the browser's nor (yet) the guest's: refused
     /// (Err with the reason). Progress comes as [`HostEvent`]s.
@@ -1507,6 +1612,10 @@ impl NetStack {
 
     /// Data from the upstream end of a raw stream.
     pub fn stream_data(&mut self, id: StreamId, data: &[u8]) {
+        if let Some((f, _)) = self.dns_fwd.as_mut().filter(|(f, _)| f.owns(id)) {
+            f.on_data(self.now, data);
+            return;
+        }
         if let Some(key) = self.udp_streams.get(&id).copied() {
             self.deliver_datagram(key, data);
             return;
@@ -1521,6 +1630,9 @@ impl NetStack {
         if self.udp_streams.contains_key(&id) {
             return UDP_WINDOW;
         }
+        if self.dns_fwd.as_ref().is_some_and(|(f, _)| f.owns(id)) {
+            return DNS_WINDOW;
+        }
         self.streams
             .get(&id)
             .and_then(|h| self.flows.get(h))
@@ -1529,6 +1641,9 @@ impl NetStack {
 
     /// The upstream closed its sending side.
     pub fn stream_closed(&mut self, id: StreamId) {
+        if self.dns_stream_ended(id, None) {
+            return;
+        }
         if let Some(key) = self.udp_streams.remove(&id) {
             self.udp_flows.remove(&key);
             return;
@@ -1541,6 +1656,9 @@ impl NetStack {
     /// The upstream failed; the guest connection is reset.
     pub fn stream_error(&mut self, id: StreamId, error: EgressError) {
         log::debug!("stream {id:?}: {}: {}", error.kind.as_str(), error.message);
+        if self.dns_stream_ended(id, Some(&error)) {
+            return;
+        }
         if let Some(key) = self.udp_streams.remove(&id) {
             self.udp_flows.remove(&key);
             return;
@@ -1873,8 +1991,42 @@ impl NetStack {
         {
             return;
         }
+        if self.dns_tcp.values().any(|c| c.tuple == (guest, dst)) {
+            return;
+        }
         let to_host = dst.addr == IpAddress::Ipv4(self.config.gateway_ip)
             && self.host_listeners.contains(&dst.port);
+        if dst.addr == IpAddress::Ipv4(self.config.gateway_ip)
+            && dst.port == 53
+            && !to_host
+            && self.dns_fwd.is_some()
+        {
+            let mut socket = tcp::Socket::new(
+                tcp::SocketBuffer::new(vec![0; 4096]),
+                tcp::SocketBuffer::new(vec![0; 64 * 1024]),
+            );
+            socket.set_nagle_enabled(false);
+            if socket
+                .listen(IpListenEndpoint {
+                    addr: Some(dst.addr),
+                    port: 53,
+                })
+                .is_ok()
+            {
+                let handle = self.sockets.add(socket);
+                self.dns_tcp.insert(
+                    handle,
+                    DnsTcp {
+                        tuple: (guest, dst),
+                        rx: Vec::new(),
+                        out: Vec::new(),
+                        pending: 0,
+                        last: self.now,
+                    },
+                );
+            }
+            return;
+        }
         let IpAddress::Ipv4(dst_ip) = dst.addr;
         let mut socket = tcp::Socket::new(
             tcp::SocketBuffer::new(vec![0; self.config.tcp_rx_buffer]),
@@ -1951,14 +2103,36 @@ impl NetStack {
 
     fn service_udp(&mut self) {
         let socket = self.sockets.get_mut::<udp::Socket>(self.dns_handle);
+        let forward = self.dns_fwd.is_some();
+        // The largest answer the link takes in one frame.
+        let link = self.config.mtu.saturating_sub(28).max(512);
         while let Ok((data, meta)) = socket.recv() {
             let data = data.to_vec();
-            if let Some(resp) = self.dns.handle(&data) {
-                let mut reply = udp::UdpMetadata::from(meta.endpoint);
-                reply.local_address = meta.local_address;
-                if socket.send_slice(&resp, reply).is_err() {
-                    log::debug!("dns: reply dropped (buffer full)");
+            let mut reply = udp::UdpMetadata::from(meta.endpoint);
+            reply.local_address = meta.local_address;
+            match self.dns.handle_query(&data, forward) {
+                DnsAction::Reply(resp) => {
+                    if socket.send_slice(&resp, reply).is_err() {
+                        log::debug!("dns: reply dropped (buffer full)");
+                    }
                 }
+                DnsAction::Forward(q) => {
+                    let token = self.next_id;
+                    self.next_id += 1;
+                    self.dns_reply_to.insert(token, DnsReplyTo::Udp(reply));
+                    let origin = DnsOrigin::Guest {
+                        id: q.id,
+                        flags: q.flags,
+                        qname: q.name.clone(),
+                        reply_to: token,
+                        limit: q.limit.min(link),
+                    };
+                    if let Some((f, _)) = &mut self.dns_fwd {
+                        let mut ids = stream_ids(&mut self.next_id);
+                        f.query(self.now, &q.name, q.qtype, origin, &mut ids);
+                    }
+                }
+                DnsAction::Drop => {}
             }
         }
         let socket = self.sockets.get_mut::<udp::Socket>(self.dhcp_handle);
@@ -1975,6 +2149,175 @@ impl NetStack {
                 }
             }
         }
+    }
+
+    /// The forwarder: the guest's DNS over TCP queries, its timers and relay stream, the
+    /// guest's answers.
+    fn service_dns(&mut self, egress: &mut impl Egress) {
+        if self.dns_fwd.is_none() {
+            return;
+        }
+        let now = self.now;
+        self.read_dns_tcp();
+        let Some((f, relay)) = &mut self.dns_fwd else {
+            return;
+        };
+        let mut ids = stream_ids(&mut self.next_id);
+        f.poll(now, &mut ids);
+        loop {
+            let commands = f.take_commands();
+            if commands.is_empty() {
+                break;
+            }
+            for c in commands {
+                match c {
+                    DnsCommand::Open(id, target) => {
+                        if !egress.stream_open(id, &Route::Relay(relay.clone()), &target) {
+                            let e = EgressError::new(
+                                EgressErrorKind::Unsupported,
+                                format!("no relay {relay:?}"),
+                            );
+                            f.on_closed(now, Some(&e), &mut ids);
+                        }
+                    }
+                    DnsCommand::Send(id, bytes) => self.dns_tx.push_back((id, bytes)),
+                    DnsCommand::Close(id) => {
+                        self.dns_tx.retain(|(s, _)| *s != id);
+                        egress.stream_close(id);
+                    }
+                }
+            }
+        }
+        drop(ids);
+        // What the egress does not take now (no credit, the relay not connected yet) waits for the
+        // next poll.
+        while let Some((id, mut bytes)) = self.dns_tx.pop_front() {
+            let n = egress.stream_send(id, &bytes);
+            if n < bytes.len() {
+                bytes.drain(..n);
+                self.dns_tx.push_front((id, bytes));
+                break;
+            }
+        }
+        let socket = self.sockets.get_mut::<udp::Socket>(self.dns_handle);
+        for (token, msg) in f.take_guest_replies() {
+            match self.dns_reply_to.remove(&token) {
+                Some(DnsReplyTo::Udp(to)) => {
+                    if socket.send_slice(&msg, to).is_err() {
+                        log::debug!("dns: reply dropped (buffer full)");
+                    }
+                }
+                Some(DnsReplyTo::Tcp(h)) => {
+                    if let Some(c) = self.dns_tcp.get_mut(&h) {
+                        c.pending = c.pending.saturating_sub(1);
+                        c.out.extend_from_slice(&(msg.len() as u16).to_be_bytes());
+                        c.out.extend_from_slice(&msg);
+                    }
+                }
+                None => {}
+            }
+        }
+        self.write_dns_tcp();
+    }
+
+    /// Queries on the guest's DNS over TCP connections (2-byte length prefixes): answered here, or
+    /// forwarded.
+    fn read_dns_tcp(&mut self) {
+        let now = self.now;
+        let handles: Vec<SocketHandle> = self.dns_tcp.keys().copied().collect();
+        for h in handles {
+            let socket = self.sockets.get_mut::<tcp::Socket>(h);
+            let Some(conn) = self.dns_tcp.get_mut(&h) else {
+                continue;
+            };
+            while socket.can_recv() {
+                if socket
+                    .recv(|b| {
+                        conn.rx.extend_from_slice(b);
+                        (b.len(), ())
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            while conn.rx.len() >= 2 {
+                let len = usize::from(u16::from_be_bytes([conn.rx[0], conn.rx[1]]));
+                if conn.rx.len() < 2 + len {
+                    break;
+                }
+                let msg: Vec<u8> = conn.rx.drain(..2 + len).skip(2).collect();
+                conn.last = now;
+                match self.dns.handle_query(&msg, true) {
+                    DnsAction::Reply(r) => {
+                        conn.out.extend_from_slice(&(r.len() as u16).to_be_bytes());
+                        conn.out.extend_from_slice(&r);
+                    }
+                    DnsAction::Forward(q) => {
+                        let token = self.next_id;
+                        self.next_id += 1;
+                        self.dns_reply_to.insert(token, DnsReplyTo::Tcp(h));
+                        conn.pending += 1;
+                        let origin = DnsOrigin::Guest {
+                            id: q.id,
+                            flags: q.flags,
+                            qname: q.name.clone(),
+                            reply_to: token,
+                            limit: usize::from(u16::MAX),
+                        };
+                        if let Some((f, _)) = &mut self.dns_fwd {
+                            f.query(
+                                now,
+                                &q.name,
+                                q.qtype,
+                                origin,
+                                &mut stream_ids(&mut self.next_id),
+                            );
+                        }
+                    }
+                    DnsAction::Drop => {}
+                }
+            }
+        }
+    }
+
+    /// Answers out on the guest's DNS over TCP connections; a connection the guest is done with (or
+    /// idle) is closed, a closed one forgotten.
+    fn write_dns_tcp(&mut self) {
+        let now = self.now;
+        let mut gone = Vec::new();
+        for (h, conn) in &mut self.dns_tcp {
+            let socket = self.sockets.get_mut::<tcp::Socket>(*h);
+            if !conn.out.is_empty() && socket.can_send() {
+                if let Ok(n) = socket.send_slice(&conn.out) {
+                    conn.out.drain(..n);
+                }
+            }
+            let done = socket.state() == tcp::State::CloseWait || now >= conn.last + DNS_TCP_IDLE;
+            if done && conn.pending == 0 && conn.out.is_empty() {
+                socket.close();
+            }
+            if !socket.is_open() {
+                gone.push(*h);
+            }
+        }
+        for h in gone {
+            self.dns_tcp.remove(&h);
+            self.sockets.remove(h);
+            self.dns_reply_to
+                .retain(|_, to| !matches!(to, DnsReplyTo::Tcp(x) if *x == h));
+        }
+    }
+
+    /// The forwarder's relay stream ended (closed, or failed): its queries go again on a new one,
+    /// or fail.
+    fn dns_stream_ended(&mut self, id: StreamId, error: Option<&EgressError>) -> bool {
+        let Some((f, _)) = self.dns_fwd.as_mut().filter(|(f, _)| f.owns(id)) else {
+            return false;
+        };
+        self.dns_tx.retain(|(s, _)| *s != id);
+        f.on_closed(self.now, error, &mut stream_ids(&mut self.next_id));
+        true
     }
 
     fn service_flows(&mut self, egress: &mut impl Egress) {
@@ -2037,6 +2380,14 @@ impl NetStack {
                 }
             }
         }
+    }
+}
+
+/// New stream ids for the forwarder, from the stack's counter.
+fn stream_ids(next: &mut u64) -> impl FnMut() -> StreamId + '_ {
+    move || {
+        *next += 1;
+        StreamId(*next - 1)
     }
 }
 

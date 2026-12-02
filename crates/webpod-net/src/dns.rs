@@ -8,7 +8,32 @@ use crate::config::{NetConfig, prefix_mask};
 
 const TYPE_A: u16 = 1;
 const TYPE_PTR: u16 = 12;
+const TYPE_AAAA: u16 = 28;
+const TYPE_SVCB: u16 = 64;
+const TYPE_HTTPS: u16 = 65;
 const CLASS_IN: u16 = 1;
+
+/// What to do with a guest's query.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DnsAction {
+    /// Send this answer.
+    Reply(Vec<u8>),
+    /// Ask the upstream resolver: a type the gateway does not answer itself.
+    Forward(ForwardQuery),
+    /// Not a query to answer.
+    Drop,
+}
+
+/// A guest query for the upstream resolver.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ForwardQuery {
+    pub id: u16,
+    pub flags: u16,
+    pub name: String,
+    pub qtype: u16,
+    /// The answer's size limit: the query's EDNS0 UDP size (at most 4096), else 512.
+    pub limit: usize,
+}
 
 const RCODE_NOERROR: u8 = 0;
 const RCODE_FORMERR: u8 = 1;
@@ -139,6 +164,43 @@ impl DnsServer {
     /// Handle one DNS query message and build the response. Returns `None` for messages that
     /// must not be answered (responses, truncated garbage).
     pub fn handle(&mut self, msg: &[u8]) -> Option<Vec<u8>> {
+        match self.handle_query(msg, false) {
+            DnsAction::Reply(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    /// As [`Self::handle`]; with `forward`, the queries [`Self::is_upstream`] says are the upstream
+    /// resolver's are [`DnsAction::Forward`].
+    pub fn handle_query(&mut self, msg: &[u8], forward: bool) -> DnsAction {
+        self.answer(msg, forward).unwrap_or(DnsAction::Drop)
+    }
+
+    /// Whether a query is for the upstream resolver: every type but A and AAAA, and SVCB and
+    /// HTTPS (their address hints and ECH keys would take clients past the fake IPs and the TLS
+    /// interception), of a name that is not the gateway's own (a host entry, localhost, an
+    /// address); a PTR of an address that is neither one the gateway gave nor a local one (RFC
+    /// 6303: private, loopback, ...).
+    pub fn is_upstream(&self, name: &str, qtype: u16) -> bool {
+        let name = normalize(name);
+        if self.hosts.contains_key(&name)
+            || name == "localhost"
+            || name.ends_with(".localhost")
+            || name.parse::<Ipv4Addr>().is_ok()
+        {
+            return false;
+        }
+        match qtype {
+            TYPE_A | TYPE_AAAA | TYPE_SVCB | TYPE_HTTPS => false,
+            TYPE_PTR => {
+                reverse_ip(&name).is_none_or(|ip| !local_address(ip) && self.ptr(&name).is_none())
+            }
+            _ => true,
+        }
+    }
+
+    fn answer(&mut self, msg: &[u8], forward: bool) -> Option<DnsAction> {
+        let reply = |r: Vec<u8>| Some(DnsAction::Reply(r));
         if msg.len() < 12 {
             return None;
         }
@@ -149,17 +211,33 @@ impl DnsServer {
         let opcode = ((flags >> 11) & 0xf) as u8;
         let qdcount = u16::from_be_bytes([msg[4], msg[5]]);
         if opcode != 0 {
-            return Some(reply(msg, flags, RCODE_NOTIMP, None, &[]));
+            return reply(build(msg, flags, RCODE_NOTIMP, None, &[]));
         }
         if qdcount != 1 {
-            return Some(reply(msg, flags, RCODE_FORMERR, None, &[]));
+            return reply(build(msg, flags, RCODE_FORMERR, None, &[]));
         }
         let Some(q) = parse_question(msg) else {
-            return Some(reply(msg, flags, RCODE_FORMERR, None, &[]));
+            return reply(build(msg, flags, RCODE_FORMERR, None, &[]));
         };
         let question = &msg[12..q.end];
         if q.qclass != CLASS_IN {
-            return Some(reply(msg, flags, RCODE_NOERROR, Some(question), &[]));
+            return reply(build(msg, flags, RCODE_NOERROR, Some(question), &[]));
+        }
+        if forward && self.is_upstream(&q.name, q.qtype) {
+            // The query's EDNS0 OPT record (its class: the UDP size it takes).
+            let edns = crate::dns_forward::parse(msg).and_then(|m| {
+                m.additional
+                    .iter()
+                    .find(|r| r.rtype == crate::dns_forward::TYPE_OPT)
+                    .map(|r| usize::from(r.class))
+            });
+            return Some(DnsAction::Forward(ForwardQuery {
+                id: u16::from_be_bytes([msg[0], msg[1]]),
+                flags,
+                name: q.name,
+                qtype: q.qtype,
+                limit: edns.map_or(512, |n| n.clamp(512, 4096)),
+            }));
         }
         let answers: Vec<Answer> = match q.qtype {
             TYPE_A => {
@@ -174,7 +252,7 @@ impl DnsServer {
                     rtype: TYPE_PTR,
                     data: encode_name(&name)?,
                 }],
-                None => return Some(reply(msg, flags, RCODE_NXDOMAIN, Some(question), &[])),
+                None => return reply(build(msg, flags, RCODE_NXDOMAIN, Some(question), &[])),
             },
             // AAAA, HTTPS, MX, ...: no data (the guest falls back to IPv4 / A records).
             _ => Vec::new(),
@@ -183,21 +261,13 @@ impl DnsServer {
             .iter()
             .map(|a| (a.rtype, self.ttl, a.data.as_slice()))
             .collect();
-        Some(reply(msg, flags, RCODE_NOERROR, Some(question), &answers))
+        reply(build(msg, flags, RCODE_NOERROR, Some(question), &answers))
     }
 
-    fn ptr(&self, name: &str) -> Option<String> {
-        let name = normalize(name);
-        let rev = name.strip_suffix(".in-addr.arpa")?;
-        let mut octets = [0u8; 4];
-        let parts: Vec<&str> = rev.split('.').collect();
-        if parts.len() != 4 {
-            return None;
-        }
-        for (i, p) in parts.iter().rev().enumerate() {
-            octets[i] = p.parse().ok()?;
-        }
-        let ip = Ipv4Addr::from(octets);
+    /// The name of a reverse name (`d.c.b.a.in-addr.arpa`) when the address is one the gateway gave
+    /// (a fake IP, a host entry).
+    pub fn ptr(&self, name: &str) -> Option<String> {
+        let ip = reverse_ip(&normalize(name))?;
         if let Some(n) = self.pool.name_of(ip) {
             return Some(n.to_string());
         }
@@ -206,6 +276,32 @@ impl DnsServer {
             .find(|(_, a)| **a == ip)
             .map(|(n, _)| n.clone())
     }
+}
+
+/// The address of a reverse name (`d.c.b.a.in-addr.arpa`).
+fn reverse_ip(name: &str) -> Option<Ipv4Addr> {
+    let rev = name.strip_suffix(".in-addr.arpa")?;
+    let parts: Vec<&str> = rev.split('.').collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    let mut octets = [0u8; 4];
+    for (i, p) in parts.iter().rev().enumerate() {
+        octets[i] = p.parse().ok()?;
+    }
+    Some(Ipv4Addr::from(octets))
+}
+
+/// Addresses no public resolver has reverse names for (RFC 6303): private, loopback, link-local,
+/// shared (100.64/10), benchmarking (198.18/15: the fake IPs, the page LAN).
+fn local_address(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || (o[0] == 100 && o[1] & 0xc0 == 64)
+        || (o[0] == 198 && o[1] & 0xfe == 18)
 }
 
 struct Answer {
@@ -256,7 +352,7 @@ fn encode_name(name: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn reply(
+fn build(
     query: &[u8],
     qflags: u16,
     rcode: u8,
