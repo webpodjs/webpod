@@ -267,6 +267,7 @@ turns it off. The table is `PACKAGE_COMPAT` in `packages/host-exec/src/compat.js
 |---|---|
 | `next` 16 and later | `next dev` and `next build` (and `next` alone or with a directory, which is dev) get `--webpack`, unless a bundler was chosen (`--turbopack`, `--turbo`, `--webpack`, `TURBOPACK`, `NEXT_RSPACK`): Turbopack, 16's default, has no WebAssembly build. For Turbopack, run next in the guest (`WEBPOD_NODE=guest`) |
 | `next` | with `@next/swc-wasm-nodejs` installed (in next's `node_modules` or the project's), `NEXT_TEST_WASM_DIR` names it: next's own fallback to SWC's wasm build looks for it relative to the cwd, misses it and downloads it with npm, in the guest |
+| `next` | `next dev --experimental-https` without `--experimental-https-key` and `-cert` gets a self-signed certificate for `localhost`, `127.0.0.1` and `::1` (EC P-256, valid 825 days), made once where mkcert's would be (`certificates/localhost-key.pem`, `localhost.pem`; a pair already there is used): next's own is mkcert's, which it downloads from GitHub (through the CORS proxy only) and runs in the guest, else it serves http. Previews reach it as any host TLS server; a client in the pod trusts it with `ca` or `NODE_EXTRA_CA_CERTS`, as mkcert's |
 
 With `node-fast`, next itself runs in the guest for now (its fallback table, above).
 
