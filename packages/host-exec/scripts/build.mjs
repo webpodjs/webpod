@@ -56,6 +56,15 @@ walk(join(src, "lib"), (p) => { if (p.endsWith(".js")) lib[relative(join(src, "l
 for (const d of ["acorn/acorn/dist/acorn.js", "acorn/acorn-walk/dist/walk.js", "minimatch/index.js", "cjs-module-lexer/lexer.js", "cjs-module-lexer/dist/lexer.js", "undici/undici.js", "amaro/dist/index.js"]) {
   lib["internal/deps/" + d.slice(0, -3)] = readFileSync(join(src, "deps", d), "utf8");
 }
+// SpiderMonkey keeps an error's stack on Error.prototype (an accessor, src/stack-trace.js), not on the error. node takes an
+// unhandled rejection's reason for an error by its own stack: on Firefox every rejected Error printed as
+// "UnhandledPromiseRejection: This error originated ..." without its stack and code, and a HostUnsupported one did not
+// fall back. A native error is one too.
+{
+  const id = "internal/process/promises", from = "ObjectPrototypeHasOwnProperty(obj, 'stack');";
+  if (!lib[id].includes(from)) throw new Error(id + ": isErrorLike is not what scripts/build.mjs edits");
+  lib[id] = lib[id].replace(from, "(ObjectPrototypeHasOwnProperty(obj, 'stack') || require('internal/util/types').isNativeError(obj));");
+}
 // Node's own async functions (fs/promises, streams, undici's fetch, ...) rewritten for AsyncLocalStorage across await
 // (src/impl-acf.js), here rather than in each process.
 {
@@ -103,7 +112,7 @@ const acfScan = "const acfScan = (() => {\n" + part("acf-scan.js") + "\nreturn a
 // impl-better-sqlite3.js, which process.dlopen loads: impl-napi.js), their names their own.
 const sqliteParts = "const sqliteWasm = (() => {\n" + part("sqlite-wasm.js") + "\nreturn sqliteWasm;\n})();\n"
   + "const betterSqlite3Binding = (() => {\n" + part("impl-better-sqlite3.js") + "\nreturn betterSqlite3Binding;\n})();\n";
-writeFileSync(join(dist, "host-node.js"), "self.HostNode = (() => {\n'use strict';\n" + vendor + wasi + sqliteParts + part("substitutes.js") + part("esm-link.js") + part("stack-trace.js") + part("coverage.js") + part("compat.js") + part("acf-rewrite.js") + acfScan + part("acf-frame.js") + part("boot.js") + part("bindings.js") + part("impls.js") + part("impl-loop.js")
+writeFileSync(join(dist, "host-node.js"), "self.HostNode = (() => {\n'use strict';\n" + vendor + wasi + sqliteParts + part("substitutes.js") + part("esm-link.js") + part("stack-trace.js") + part("coverage.js") + part("prisma-engine.js") + part("compat.js") + part("acf-rewrite.js") + acfScan + part("acf-frame.js") + part("boot.js") + part("bindings.js") + part("impls.js") + part("impl-loop.js")
   + impls.map((n) => part("impl-" + n + ".js", true)).join("\n") + "\nreturn { bootNode, makeBindingsFactory, impls, Loop, stackSources };\n})();\n");
 // The image's libc (process.report's header): npm installs the native optional dependencies of that one.
 writeFileSync(join(dist, "node-ref.js"), "self.NodeRef = " + JSON.stringify({ ...ref, libc: pin.libc }) + ";\n");

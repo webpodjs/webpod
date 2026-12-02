@@ -271,6 +271,15 @@ turns it off. The table is `PACKAGE_COMPAT` in `packages/host-exec/src/compat.js
 | `next` 16 and later | `next dev` and `next build` (and `next` alone or with a directory, which is dev) get `--webpack`, unless a bundler was chosen (`--turbopack`, `--turbo`, `--webpack`, `TURBOPACK`, `NEXT_RSPACK`): Turbopack, 16's default, has no WebAssembly build. For Turbopack, run next in the guest (`WEBPOD_NODE=guest`) |
 | `next` | with `@next/swc-wasm-nodejs` installed (in next's `node_modules` or the project's), `NEXT_TEST_WASM_DIR` names it: next's own fallback to SWC's wasm build looks for it relative to the cwd, misses it and downloads it with npm, in the guest |
 | `next` | `next dev --experimental-https` without `--experimental-https-key` and `-cert` gets a self-signed certificate for `localhost`, `127.0.0.1` and `::1` (EC P-256, valid 825 days), made once where mkcert's would be (`certificates/localhost-key.pem`, `localhost.pem`; a pair already there is used): next's own is mkcert's, which it downloads from GitHub (through the CORS proxy only) and runs in the guest, else it serves http. Previews reach it as any host TLS server; a client in the pod trusts it with `ca` or `NODE_EXTRA_CA_CERTS`, as mkcert's |
+| `prisma` (the CLI) and `@prisma/engines`' postinstall | without `PRISMA_SCHEMA_ENGINE_BINARY` (or the deprecated `PRISMA_MIGRATION_ENGINE_BINARY`), that variable names webpod's schema engine, a node script in `/workspace/.webpod/cache/npm-wasm`, and a binary installed in `@prisma/engines` is not used: before `generate`, `validate`, `format`, `db`, `migrate`, `version` and `init`, prisma makes sure the binary is there, else downloads it from binaries.prisma.sh (no CORS headers: it fails), and so does the postinstall (it then downloads nothing). Host mode does not have the image's `/etc/os-release`, so prisma takes the pod for Debian (`debian-openssl-1.1.x`, with a warning that it found no libssl): where the network lets the download through, that binary does not run in the guest (Alpine). The script is the binary's command line and JSON-RPC on the engine's official wasm build (`@prisma/schema-engine-wasm`, the engines' version) and prisma's SQLite driver adapter (`@prisma/adapter-better-sqlite3`, the CLI's), better-sqlite3's part of it on `node:sqlite`, both fetched into the cache on first use: on SQLite, `db push`, `db pull`, `db execute` and `migrate` (`dev`, `deploy`, `reset`, `status`, `diff`, `resolve`) do what they do with the binary, except that the engine does not keep the database locked while it runs. Other providers get an error saying so (no driver for them here). The client at run time uses the app's driver adapter: `@prisma/adapter-better-sqlite3` loads better-sqlite3, a node-gyp addon, which falls back (Native addons, below) |
+
+One is of a child's. npm 10 and 11 run npm's default install script of a node-gyp package, `node-gyp
+rebuild`, for one whose package.json says `"gypfile": false` when they install from a lockfile, whose
+entries do not keep the field (without a lockfile npm skips it): better-sqlite3 13, whose builds are in
+its package, is one. node-gyp needs Python and make, which the guest has not. A host process's
+`sh -c "node-gyp rebuild"` for npm's install event (`npm_lifecycle_event`, `npm_lifecycle_script`) in
+such a package's directory (a `binding.gyp`, no install or preinstall script) exits 0 at once instead
+(`route` in `packages/host-exec/src/spawn-route.js`; `WEBPOD_COMPAT=0` in its environment: not).
 
 ## Security
 
@@ -313,7 +322,7 @@ privileges: its OPFS and IndexedDB, same-origin requests with its cookies. So:
 | Signals | a process the shim started gets its signals (Ctrl-C, `kill` in the guest): its handlers run; the app's host processes (`p.kill()`) and the node children of host processes end at any signal, as by the signal's default action; SIGSTOP and SIGTSTP do not stop them; `process.kill` of another pid answers as kill(2) (ESRCH for none, `kill(pid, 0)` checks), and reaches the guest's processes with the process's uid |
 | Terminal | the app's host processes have no TTY (`pty` runs in the guest): start interactive CLIs (`npm init`) from a terminal in the guest |
 | Environment | the app's host processes get `PATH`, `HOME`, `hostExec.env` and the spawn's `env`, not the image's environment |
-| `NODE_OPTIONS` | read as node reads it (a double-quoted value with spaces is one word; it ends at a word that is no option, the rest ignored): its `--require` and `--import` preloads run before the command line's, its other options hold unless the command line sets them, and an option node does not allow there (`-e`, `-p`,...) exits 9 with node's message. One host mode does not run with (`--inspect`,...) runs the process in the guest, as on the command line |
+| `NODE_OPTIONS` | read as node reads it (a double-quoted value with spaces is one word; it ends at a word that is no option, the rest ignored): its `--require` and `--import` preloads run before the command line's, its other options hold unless the command line sets them, and an option node does not allow there (`-e`, `-p`,...) exits 9 with node's message. One host mode does not run with (`--inspect`,...) runs the process in the guest, as on the command line. The guest node's preload (`--require=/usr/libexec/webpod/node-flags.cjs`, the images' V8 tiers), which tools pass on from a guest node's `process.execArgv`, is not loaded on the host, here or on the command line |
 | `/proc`, `os` | no `/proc/self` of their own; `os.cpus()` and `os.availableParallelism()` are the device's cores, at most `maxProcesses` − 2 and half of `maxThreads` (worker pools sized by them, jest-worker's or piscina's, fit in the limits); memory figures are estimates |
 | File system | the same files; `fs.watch` reports the FS Worker's change events (the guest's, the page's and other processes' changes too), not inotify's; each mount (`/workspace`, `/root`, `/tmp`) has an `st_dev` of its own, as in the guest, but not the guest's number (0x9f9, 0x9fa,... in the mounts' order; the inode numbers are the guest's) |
 | Locks | `flock` excludes between guest processes, not between the guest and host processes; SQLite's locks (node:sqlite, better-sqlite3) are `<db>.lock` directories on the host (Known gaps), which the guest's SQLite (fcntl locks) neither takes nor sees: a database written from guest and host processes at once is not protected |
@@ -369,6 +378,13 @@ The task that closes one updates this list when it is merged:
   approved) `bindings` cannot find it, as natively; 13.x ships its prebuilds. Of a connection's
   statements, the least recently used beyond 2048 are prepared again when used: one whose table was
   dropped meanwhile throws before the `verbose` logger sees it (natively after).
+- The Vite manifest of rolldown's wasm build (vite 8) keys a virtual module's chunk relative to
+  `/`: in its WASI the current directory is always `/` (wasi-libc's), not the process's. A virtual
+  entry's CSS then gets an entry of its own, under the key relative to the project: React Router 7's
+  build moves that one to the client, so `build/client/assets/server-build-<hash>.css` is there too,
+  an unreferenced copy of the root stylesheet. Natively the same happens with
+  `NAPI_RS_FORCE_WASI=true`: it needs rolldown to make its paths absolute against its root or cwd
+  option, or to start in the process's directory.
 
 ## Diagnostics
 

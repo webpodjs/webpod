@@ -1,0 +1,1 @@
+{ "name": "fx-prisma-sqlite", "private": true, "type": "module", "devDependencies": { "prisma": "7.10.1" }, "dependencies": { "@prisma/client": "7.10.1" } }

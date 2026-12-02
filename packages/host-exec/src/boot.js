@@ -48,6 +48,7 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
   const ctx = { exitInfo, functions, sources, compile, params, privateSymbols, perIsolateSymbols, primordials, perContextExports, process, trace, acfFrame };
   realm = ctx;
   ctx.loop = new Loop(ctx);
+  syncWasmOnWebKit();
   streamWasm(ctx);
   holdWasmCompiles(ctx.loop);
   const bindings = makeBindings(ctx);
@@ -111,6 +112,32 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
     });
   };
   return { ctx, start };
+}
+
+// On WebKit WebAssembly.compile and instantiate are the synchronous constructors, in a microtask (the bytes copied as
+// they are called, as the asynchronous ones copy them). There an asynchronous instantiation could wait for ever: one
+// whose memory goes past JavaScriptCore's fast memories waits for a garbage collection, which threads blocked in a wasm
+// wait (a napi-rs substitute's idle threads, rolldown's: pipe.js's waitGC cannot slice those) can keep from ending.
+// react-router build stopped at es-module-lexer's instantiation, which never settled; the constructors went on.
+function syncWasmOnWebKit() {
+  const ua = globalThis.navigator?.userAgent ?? "";
+  if (!/AppleWebKit\//.test(ua) || /(Chrome|Chromium|Edg)\//.test(ua)) return;
+  const W = globalThis.WebAssembly, { Module, Instance } = W;
+  const copied = (b) => (ArrayBuffer.isView(b) ? new Uint8Array(b.buffer, b.byteOffset, b.byteLength).slice()
+    : b instanceof ArrayBuffer || (typeof SharedArrayBuffer === "function" && b instanceof SharedArrayBuffer) ? new Uint8Array(b).slice() : b);
+  const define = (k, f) => {
+    Object.defineProperty(f, "length", { value: W[k].length });
+    Object.defineProperty(W, k, { value: f, writable: true, enumerable: true, configurable: true });
+  };
+  define("compile", { compile(bytes) { const b = copied(bytes); return Promise.resolve().then(() => new Module(b)); } }.compile);
+  define("instantiate", { instantiate(source, imports) {
+    const b = source instanceof Module ? source : copied(source);
+    return Promise.resolve().then(() => {
+      if (b instanceof Module) return new Instance(b, imports);
+      const module = new Module(b);
+      return { module, instance: new Instance(module, imports) };
+    });
+  } }.instantiate);
 }
 
 // WebAssembly.compileStreaming and instantiateStreaming take node's Response (undici's), as in node, whose V8 hands the
@@ -372,6 +399,11 @@ function evalModules(ctx, esm) {
 // node_options.h OptionType
 const OPTION_NOOP = 0, OPTION_V8 = 1, OPTION_BOOLEAN = 2, OPTION_INTEGER = 3, OPTION_UINTEGER = 4, OPTION_STRING_LIST = 7;
 const EVAL_OPTIONS = new Set(["--eval", "--print", "-e", "-p"]);
+// The guest node's preload (the images' node wrapper): V8's tiers for an emulated CPU, nothing to the host's V8,
+// and not in what host processes see. A guest node's execArgv has it, which tools pass on in a child's NODE_OPTIONS or
+// command line: a child that runs on the host does not load it (node would throw MODULE_NOT_FOUND on the host).
+const GUEST_PRELOAD = "/usr/libexec/webpod/node-flags.cjs";
+const loads = (name, value) => name !== "--require" || value !== GUEST_PRELOAD;
 
 // A boolean option, and its --no- name as node's getCLIOptionsValues has it (process.noDeprecation reads --no-deprecation).
 const setBoolean = (options, key, value) => { options[key] = value; if (key.startsWith("--")) options["--no-" + key.slice(2)] = !value; };
@@ -407,7 +439,7 @@ export function parseNodeOptions(text, info) {
     if (o.type === OPTION_BOOLEAN) { setBoolean(options, key, !negated); continue; }
     const value = eq > 0 ? w.slice(eq + 1) : words[++i];
     if (!value || (eq < 0 && value.startsWith("-"))) return { options: {}, error: w + " requires an argument" };
-    if (o.type === OPTION_STRING_LIST) (options[key] ??= []).push(value);
+    if (o.type === OPTION_STRING_LIST) { if (loads(key, value)) (options[key] ??= []).push(value); }
     else options[key] = o.type === OPTION_INTEGER || o.type === OPTION_UINTEGER ? Number(value) : value;
   }
   return { options };
@@ -444,7 +476,7 @@ export function parseNodeArgv(argv, info) {
       const value = eq > 0 ? a.slice(eq + 1) : rest[++i];
       execArgv.push(...(eq > 0 ? [a] : [a, value]));
       if (value === undefined) break;
-      if (o.type === OPTION_STRING_LIST) (options[name] ??= []).push(value);
+      if (o.type === OPTION_STRING_LIST) { if (loads(name, value)) (options[name] ??= []).push(value); }
       else options[name] = o.type === OPTION_INTEGER || o.type === OPTION_UINTEGER ? Number(value) : value;
       continue;
     }
@@ -525,5 +557,7 @@ export function fatal(ctx, err, fromPromise) {
   } catch { text = String(err?.stack ?? err); }
   const source = ctx.errorSource?.(err) ?? "";
   ctx.host.write(2, source + (typeof text === "string" ? text : String(err)) + "\n\nNode.js " + process.version + "\n");
-  ctx.loop.exit(ctx.exitInfo[2] ? ctx.exitInfo[1] : 1);
+  // _fatalException emitted 'exit' (node then exits without it again: the listeners ran twice).
+  ctx.loop.exiting = true;
+  ctx.host.exit(ctx.exitInfo[2] ? ctx.exitInfo[1] : 1);
 }

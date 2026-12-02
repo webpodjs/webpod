@@ -4,7 +4,8 @@
 //   guest everything else: the guest runs it (the agent's spawn), stdio / exit / signals passed through
 // Shared by the page Workers (fs: the 9P mount table) and the vm spike (fs: node:fs).
 //   route({ file, args, env, cwd }, { fs, execPath, wasm, substitute? }) -> { kind: "node" | "wasi" | "guest" | "answer", argv, file, wasm?, reason?, stdout? }
-//   answer: nothing to run, the process prints stdout and exits 0 (an executable substitute asked only its --version)
+//   answer: nothing to run, the process prints stdout and exits 0 (an executable substitute asked only its --version,
+//         npm's node-gyp rebuild of a "gypfile": false package)
 //   fs: { kind(path) -> "file" | "dir" | null (follows links, needs x for file), head(path, n) -> Uint8Array | null,
 //         text(path) -> string | null, realpath(path) -> string | null }
 //   wasm: has(name) for the wasm builds the page can run ("esbuild-wasip1@0.25.12")
@@ -163,6 +164,7 @@ export function route({ file, args, env, cwd }, { fs, execPath, wasm, substitute
   // command has no use for them, "$@" (or exec "$@") is them from $1 on (pnpm's bin/pnpm.mjs runs its native executable
   // as sh -c 'exec "$@"' pnpm <file> <args...>).
   if (SHELLS.has(base(file)) && args.length >= 3 && args[1] === "-c") {
+    if (npmGypfileFalse(args[2], env, cwd, fs)) return { kind: "answer", file, argv: args, stdout: "", via: "npm's node-gyp rebuild of a gypfile: false package" };
     const words = /^[ \t]*(?:exec[ \t]+)?"\$@"[ \t]*$/.test(args[2]) ? (args.length > 4 ? args.slice(4) : null) : simpleCommand(args[2]);
     if (!words) return guest("shell script");
     const r = route({ file: words[0], args: words, env, cwd }, { fs, execPath, wasm, substitute, listed }, depth + 1);
@@ -220,6 +222,21 @@ export function route({ file, args, env, cwd }, { fs, execPath, wasm, substitute
     return guest("native executable");
   }
   return guest("not a host program");
+}
+
+// npm's default install script of a node-gyp package (@npmcli/run-script: a binding.gyp, no install or preinstall
+// script) is `node-gyp rebuild`, through sh. npm 10 and 11 leave it out for a package whose package.json says
+// "gypfile": false only when its manifest came from the registry; a lockfile's entries do not keep the field, so an
+// install from one runs it (better-sqlite3 13, whose builds are in its package). node-gyp then needs Python and make,
+// which the guest has not: npm install and npm ci exited 1. That one command of such a package exits 0 here,
+// as npm's install without a lockfile skips it (WEBPOD_COMPAT=0 in its environment: not).
+const NPM_GYP = "node-gyp rebuild";
+function npmGypfileFalse(command, env, cwd, fs) {
+  if (command !== NPM_GYP || env.npm_lifecycle_event !== "install" || env.npm_lifecycle_script !== NPM_GYP || env.WEBPOD_COMPAT === "0" || !cwd) return false;
+  const dir = cwd.replace(/\/$/, "");
+  let pkg = null;
+  try { pkg = JSON.parse(fs.text(dir + "/package.json") ?? "null"); } catch {}
+  return pkg?.gypfile === false && !pkg.scripts?.install && !pkg.scripts?.preinstall && fs.head(dir + "/binding.gyp", 1) !== null;
 }
 
 // The route fs on a VFS of impl-fs.js (MountVfs / P9Vfs).

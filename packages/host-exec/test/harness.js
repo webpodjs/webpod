@@ -141,12 +141,14 @@ let chain = Promise.resolve(), nextClient = 0;
     const threads = new Map();
     w.addEventListener("message", ({ data: m }) => { if (m.type === "exit" && !spec.thread) for (const t of threads.values()) t.then((x) => x.terminate()); });
     w.onerror = (e) => { sink?.({ type: "out", fd: 2, data: te.encode("[worker onerror] " + (e.message ?? e) + "\n") }); sink?.({ type: "exit", code: 70, signal: null }); };
-    let net = null;
+    // Its host socket ends at its exit, or when its Worker is terminated (killed), as the SDK's controller retires it.
+    let net = null, netClosed = false;
+    const closeNet = () => { if (netw && !netClosed) { netClosed = true; netw.postMessage({ type: "host-socket-close", id: netId }); } };
     if (netw) {
       const ch = new MessageChannel();
       netw.postMessage({ type: "host-socket", id: netId, port: ch.port1 }, [ch.port1]);
       net = ch.port2;
-      w.addEventListener("message", ({ data: m }) => { if (m.type === "exit") netw.postMessage({ type: "host-socket-close", id: netId }); });
+      w.addEventListener("message", ({ data: m }) => { if (m.type === "exit") closeNet(); });
     }
     // Its sessions end with it (exit, fallback or its Worker ended), as the SDK's controller detaches a retired Worker's.
     const { client, ...s } = await session();
@@ -155,7 +157,7 @@ let chain = Promise.resolve(), nextClient = 0;
     const detach = () => { if (!detached) { detached = true; fsw.postMessage({ type: "detach", client }); if (tmp) tmpServer.postMessage({ type: "detach", client: tmp.client }); } };
     w.addEventListener("message", ({ data: m }) => { if (m.type === "exit" || m.type === "fallback") detach(); });
     const terminate = w.terminate.bind(w);
-    w.terminate = () => { detach(); terminate(); };
+    w.terminate = () => { detach(); closeNet(); terminate(); };
     const mount = { prefix: "/workspace", ...s };
     const mounts = [mount, ...(tmp ? [{ prefix: "/tmp", session: tmp.session, events: tmp.events }] : [])];
     const thread = spec.thread ? { thread: { tid: spec.thread.tid, name: spec.thread.name } } : {};
