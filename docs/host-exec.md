@@ -264,7 +264,7 @@ privileges: its OPFS and IndexedDB, same-origin requests with its cookies. So:
 | Locks | `flock` excludes between guest processes, not between the guest and host processes |
 | IPC | `fork()` and `stdio: "ipc"` between host processes, `json` and `advanced` serialization; no handles (`send(message, socket)`); a child with a channel that would run in the guest makes its parent fall back |
 | Unix sockets | between host processes, on any path; a guest's socket file is ECONNREFUSED to a host process, and the other way round |
-| Threads | `worker_threads`: each thread a Worker of its own (about 170 ms to start), with `workerData`, ports, `receiveMessageOnPort`, `SHARE_ENV` and shared memory; `resourceLimits` are ignored, heap snapshots unsupported |
+| Threads | `worker_threads`: each thread a Worker of its own (about 170 ms to start), with `workerData`, ports, `receiveMessageOnPort`, `SHARE_ENV` and shared memory; `resourceLimits` are ignored, heap snapshots unsupported. On WebKit `Atomics.wait` (the program's too, and in a napi-rs substitute's Web Worker threads) waits in slices of 100 ms, so that JavaScriptCore's garbage collections of a blocked thread's heap end (`src/pipe.js`, `waitGC`); a notify between two slices that leaves the value as it was is missed (the wait ends at the next notify or its timeout), which the usual libraries do not do (they store, then notify) |
 | ES modules | a graph with a cycle (which the browser's module loader cannot link) is linked and run by host mode's own loader, the one `require()` of an ES module uses: the same order and live bindings, a top-level await waited for as node does; one with a top-level `for await` falls back to the guest. `require()` of an ES module as node 22's (top-level await: `ERR_REQUIRE_ASYNC_MODULE`) |
 | Timing | `process.nextTick` and Promise ordering is close to node's, not exact; `AsyncLocalStorage` does not follow `await` |
 | Stacks | V8's API on every engine: `Error.prepareStackTrace` gets CallSites, `Error.captureStackTrace(obj, fn)`, `Error.stackTraceLimit` (10); on JavaScriptCore (Safari) and SpiderMonkey (Firefox) the CallSites come from the engine's stack, so they know no receiver (`getTypeName()` is null, a method prints as `fn (file:line:col)`); on JavaScriptCore, frames of code under `node_modules` and of node's lib have no file or line, and an error the engine throws itself (`null.x`) keeps JSC's `Error.stack` (printed in V8's shape when uncaught) |
@@ -287,11 +287,6 @@ The task that closes one updates this list when it is merged:
   and runs on the host.
 - Firefox delivers no `SharedArrayBuffer` over a `MessagePort` between Workers: there one crosses
   between threads only in `workerData` and the messages sent before the thread starts.
-- WebKit: a process with several napi-rs substitutes can stop in a garbage collection that waits for their idle
-  threads (JavaScriptCore's deadlock of `src/pipe.js`'s `waitGC`: these threads wait in wasm's
-  `memory.atomic.wait32` and in emnapi's `Atomics.wait`, not in waits that let a collection end). Five in one
-  process (oxc-parser, oxc-resolver, oxc-transform, unrs-resolver and astro's compiler: the `napi-misc` fixture) stop
-  every time; vite 8 with tailwind 4, and rsbuild, did not (6 of 6 runs each).
 
 ## Diagnostics
 

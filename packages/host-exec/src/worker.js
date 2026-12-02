@@ -126,10 +126,13 @@ async function boot(m) {
       if (!r.ok) throw new Error("node-lib.json: HTTP " + r.status);
       return r.json();
     });
-  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeWriter, PipeReader, waitGC, letGCRun }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH }, { unixClient }] = await Promise.all(
+  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH }, { unixClient }] = await Promise.all(
     ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
   const errmap = new Map(NodeRef.uv.errmap); // [-errno, [name, message]]
+  // On WebKit every Atomics.wait of the process is pipe.js's waitGC, as host-exec's own are: the program's, and
+  // emnapi's in a napi-rs substitute's threads (its async work threads wait on condition variables there).
+  if (isWebKit) Atomics.wait = atomicsWaitGC;
   // WEBPOD_HOST_STATS: where the process's time went, posted as a trace at its exit.
   const stats = { t0: performance.now(), busyMs: 0, callbacks: 0, p9: { calls: 0, posts: 0, waits: 0, waitMs: 0, bytesOut: 0 } };
   const reportStats = (code) => {
@@ -667,7 +670,9 @@ async function boot(m) {
   };
   // A Web Worker running an ES module source (the wasm threads of napi-rs addons, impl-napi.js), and the blob: URL of
   // a module source it can import (the thread script's own imports, linked by impl-napi.js).
-  host.threadWorker = (source) => new HostWorker(createObjectURL(new HostBlob([source], { type: "text/javascript" })), { type: "module" });
+  // On WebKit its Atomics.wait is waitGC too (appended: the script's lines keep their numbers; it waits in handlers only).
+  const threadEnd = isWebKit ? "\nimport { atomicsWaitGC as __webpodWaitGC } from " + JSON.stringify(new URL("./pipe.js", self.location.href).href) + "; Atomics.wait = __webpodWaitGC;\n" : "";
+  host.threadWorker = (source) => new HostWorker(createObjectURL(new HostBlob([source, threadEnd], { type: "text/javascript" })), { type: "module" });
   host.blobModule = (source) => createObjectURL(new HostBlob([source], { type: "text/javascript" }));
 
   host.exit = (code) => {
