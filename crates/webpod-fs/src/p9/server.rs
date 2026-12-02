@@ -1016,7 +1016,13 @@ impl P9Server {
                         ino, open: true, ..
                     }) => {
                         self.opened_for(fid, MAY_READ)?;
-                        let mut buf = vec![0; count];
+                        // At most what the file has past offset (Workspace::read returns no more): readFile's
+                        // first Tread asks for msize - IOHDR (about 1 MiB) for a module of a few KB, and the
+                        // buffer was zeroed whole each time.
+                        let left = ws
+                            .getattr(*ino)
+                            .map_or(count as u64, |a| a.size.saturating_sub(offset));
+                        let mut buf = vec![0; left.min(count as u64) as usize];
                         let n = ws.read(*ino, offset, &mut buf).await?;
                         buf.truncate(n);
                         buf
