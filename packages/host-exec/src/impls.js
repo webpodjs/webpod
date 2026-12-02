@@ -11,6 +11,15 @@ export const encodeInto = (enc, s, dest) => {
   dest.set(tmp.subarray(0, r.written));
   return r;
 };
+// The realm's Error, before node's bootstrap (or a package) replaces the global.
+const RealmError = Error;
+// util.getCallSites' scriptIds: one per script name.
+const scriptIds = new Map();
+const scriptId = (name) => {
+  let id = scriptIds.get(name);
+  if (id === undefined) scriptIds.set(name, (id = String(scriptIds.size + 1)));
+  return id;
+};
 export const impls = {
   builtins: (ctx) => {
     const ids = Object.keys(ctx.functions ?? ctx.sources);
@@ -49,7 +58,31 @@ export const impls = {
     previewEntries: (o, isIterator) => { try { const a = [...o]; return isIterator ? [a, false] : a; } catch { return []; } },
     getPromiseDetails: () => [0, undefined],
     isConstructor: (f) => { try { Reflect.construct(String, [], f); return true; } catch { return false; } },
-    getCallSites: () => [],
+    // util.getCallSites: the frames of node:util's caller, as the realm's CallSites tell them (V8's, or
+    // src/stack-trace.js' on JavaScriptCore and SpiderMonkey).
+    getCallSites: (frameCount) => {
+      const prep = RealmError.prepareStackTrace, limit = RealmError.stackTraceLimit, o = {};
+      let sites;
+      try {
+        RealmError.prepareStackTrace = (e, s) => s;
+        RealmError.stackTraceLimit = frameCount + 2;
+        RealmError.captureStackTrace(o);
+        sites = o.stack;
+      } finally {
+        RealmError.prepareStackTrace = prep;
+        RealmError.stackTraceLimit = limit;
+      }
+      if (!Array.isArray(sites)) return [];
+      const file = (c) => c.getFileName() ?? c.getScriptNameOrSourceURL() ?? "";
+      // This function's frame, then node:util's getCallSites' (Function code: node:util, or no file on
+      // JavaScriptCore, where it is gone when its return is a proper tail call).
+      let at = 1;
+      if (sites[at]?.getFunctionName() === "getCallSites" && ["node:util", ""].includes(file(sites[at]))) at++;
+      return sites.slice(at, at + frameCount).map((c) => {
+        const scriptName = file(c), column = c.getColumnNumber() ?? 0;
+        return { __proto__: null, functionName: c.getFunctionName() ?? "", scriptId: scriptId(scriptName), scriptName, lineNumber: c.getLineNumber() ?? 0, columnNumber: column, column };
+      });
+    },
     toUSVString: (s) => s.toWellFormed(),
     WeakReference: class WeakReference { #r; #s = 0; #v; constructor(o) { this.#r = new WeakRef(o); } get() { return this.#r.deref(); } incRef() { if (this.#s++ === 0) this.#v = this.#r.deref(); } decRef() { if (--this.#s === 0) this.#v = undefined; } },
     sleep: (ms) => { (ctx.host?.waitGC ?? Atomics.wait)(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); },
@@ -66,6 +99,10 @@ export const impls = {
     setEnhanceStackForFatalException: (a, c) => { ctx.enhanceStack = [a, c]; },
     noSideEffectsToString: (v) => { try { return String(v); } catch { return "[object]"; } },
     triggerUncaughtException: (err, fromPromise) => { ctx.fatal(err, fromPromise); },
+    // node_errors.cc GetErrorSourcePositions: the line of source where an error was made, for assert.ok's message (the
+    // expression that was falsy). Not looked up here: the message is node's without the source ("0 == true"), an
+    // AssertionError still.
+    getErrorSourcePositions: () => ({ sourceLine: "", scriptResourceName: undefined, lineNumber: 0, startColumn: 0 }),
   }),
   credentials: (ctx) => ({
     safeGetenv: (k) => ctx.host.env[k],

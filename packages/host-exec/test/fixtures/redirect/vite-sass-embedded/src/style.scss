@@ -1,0 +1,3 @@
+@use "sass:math";
+$base: 12px;
+.box { padding: math.div($base * 3, 2); &:hover { color: #336699; } .inner { margin: $base; } }

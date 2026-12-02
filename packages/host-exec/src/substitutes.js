@@ -77,6 +77,13 @@ export const NAPI_THREADS_NODE = ["@tailwindcss/oxide-wasm32-wasi"];
 /** The napi-rs wasm build of a platform package (by its name), or null. */
 export const napiRsWasm = (name) => (PLATFORM.test(name) ? name.replace(PLATFORM, "-wasm32-wasi") : null);
 
+// Packages loaded as another package of the same version (boot.js redirectPackages: a bare specifier's resolution):
+// sass-embedded, whose compiler is a native executable (Dart Sass on the Dart VM, spoken to over stdio), as sass, the
+// same Dart Sass compiled to JS with the same JS API (its sass.js has no --embedded: no EXEC substitute).
+export const REDIRECT = [
+  { name: "sass-embedded", use: "sass" },
+];
+
 // Node programs run as another package's script (worker.js, when a host process starts): pnpm 12 is a native
 // executable (Rust) its npm package only wraps, and @pnpm/wasm, pnpm's own build for WebContainers, is the same
 // version as a node program (a wasm32-wasi pnpm on worker_threads). The wrapper's entry (bin/pnpm.mjs, which its

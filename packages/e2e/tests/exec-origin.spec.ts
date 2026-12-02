@@ -207,18 +207,23 @@ test('execution origin: host processes run there, apart from the app', async ({ 
       };
       await pod.fs.writeFile('/workspace/probe.mjs', "import { join } from 'node:path'; import x from './probe-dep.mjs'; console.log(join('esm', x));");
       await pod.fs.writeFile('/workspace/probe-dep.mjs', "export default 'ok';");
+      // Every fallback, a process's at run time too (node:sqlite without its wasm would be one).
+      const events: unknown[] = [];
+      pod.hostExec.on('fallback', (e: unknown) => events.push(e));
       const r = {
         executionOrigin: pod.backend.executionOrigin ?? null,
         status: pod.hostExec.status,
         version: await node(['-p', 'process.version']),
         probe: await node(['-e', probe], { env: { APP: location.origin } }),
         esm: await node(['probe.mjs'], { cwd: '/workspace' }),
+        // node:sqlite's sqlite3.wasm, which the Worker cannot fetch: the controller gives it (an asset).
+        sqlite: await node(['-e', "const { DatabaseSync } = require('node:sqlite'); console.log(new DatabaseSync(':memory:').prepare('SELECT sqlite_version() AS v').get().v)"]),
+        // zlib's brotli and zstd: their wasm too (assets).
+        codecs: await node(['-e', "const z = require('zlib'); console.log(z.brotliDecompressSync(z.brotliCompressSync('br')).toString(), z.zstdDecompressSync(z.zstdCompressSync('zstd')).toString())"]),
         // pod.hostExec over the control channel: fallback events, enabled. (The guest may have no
         // node: only where each runs is looked at.)
         routed: {} as Record<string, unknown>,
       };
-      const events: unknown[] = [];
-      pod.hostExec.on('fallback', (e: unknown) => events.push(e));
       const where = async (args: string[]) => {
         const p = pod.spawn('node', args, { stdin: '' });
         await p.exit.catch(() => {});
@@ -239,9 +244,11 @@ test('execution origin: host processes run there, apart from the app', async ({ 
     console.log(browserName, exec ? 'execution origin' : 'page', JSON.stringify(r));
     expect(r.executionOrigin).toEqual(exec ? expect.stringContaining('/sdk/exec-frame.html') : null);
     expect(r.status).toEqual({ node: 'on', runners: ['node'] });
-    for (const x of [r.version, r.probe, r.esm]) expect(x, x.stderr).toMatchObject({ runner: 'host', code: 0 });
+    for (const x of [r.version, r.probe, r.esm, r.sqlite, r.codecs]) expect(x, x.stderr).toMatchObject({ runner: 'host', code: 0 });
     expect(r.version.stdout).toMatch(/^v22\./);
     expect(r.esm.stdout).toBe('esm/ok\n');
+    expect(r.sqlite.stdout).toBe('3.54.1\n');
+    expect(r.codecs.stdout).toBe('br zstd\n');
     expect(r.routed).toEqual({ inspect: 'guest', disabled: 'guest', enabled: 'host', events: [{ pid: null, argv: ['node', '--inspect', '-e', '0'], reason: 'node option --inspect', rerun: false }] });
     const p = JSON.parse(r.probe.stdout);
     if (exec) {
@@ -253,6 +260,17 @@ test('execution origin: host processes run there, apart from the app', async ({ 
       expect(p.appIndexedDB).toBe('allowed');
     }
   }
+});
+
+// The execution origin here serves host-exec's files as webpodexec.top does (deploy/webpodexec-top/headers.mjs: the vite
+// plugin's executionHeaders), so the host processes above run under the CSP of a real deployment (connect-src 'none').
+const pluginDist = new URL('../../vite-plugin/dist/index.js', import.meta.url);
+test("execution origin: host-exec's files have the headers webpodexec.top gives them", async ({ request }) => {
+  test.skip(!existsSync(pluginDist), 'packages/vite-plugin/dist is not built (npm run build -w @webpodjs/vite-plugin)');
+  const { executionHeaders } = (await import(pluginDist.href)) as { executionHeaders: (path: string, hosts: string[]) => Record<string, string> };
+  const want = executionHeaders('/webpod/v0.0.0/host-exec/worker.js', ['*']);
+  const got = (await request.get(`${EXEC}/host-exec/package.json`)).headers();
+  for (const k of ['Content-Security-Policy', 'Cross-Origin-Embedder-Policy', 'Cross-Origin-Resource-Policy']) expect(got[k.toLowerCase()], k).toBe(want[k]);
 });
 
 // WebKit gives a cross-origin frame a tenth of the top origin's quota (Playwright's WPE: 100 MB,

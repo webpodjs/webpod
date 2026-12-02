@@ -126,10 +126,13 @@ async function boot(m) {
       if (!r.ok) throw new Error("node-lib.json: HTTP " + r.status);
       return r.json();
     });
-  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeWriter, PipeReader, waitGC, letGCRun }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute }, { unixClient }] = await Promise.all(
+  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeWriter, PipeReader, waitGC, letGCRun, isWebKit, atomicsWaitGC }, { route, vfsRouteFs, listedIn, SIGNALS }, { roTree }, { netClient }, { CACHE, FETCH, scriptSubstitute }, { unixClient }] = await Promise.all(
     ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./spawn-route.js", "./ro-tree.js", "./net-client.js", "./substitutes.js", "./unix-socket.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
   const errmap = new Map(NodeRef.uv.errmap); // [-errno, [name, message]]
+  // On WebKit every Atomics.wait of the process is pipe.js's waitGC, as host-exec's own are: the program's, and
+  // emnapi's in a napi-rs substitute's threads (its async work threads wait on condition variables there).
+  if (isWebKit) Atomics.wait = atomicsWaitGC;
   // WEBPOD_HOST_STATS: where the process's time went, posted as a trace at its exit.
   const stats = { t0: performance.now(), busyMs: 0, callbacks: 0, p9: { calls: 0, posts: 0, waits: 0, waitMs: 0, bytesOut: 0 } };
   const reportStats = (code) => {
@@ -202,14 +205,17 @@ async function boot(m) {
   host.onRejection = (f) => { onRejection = f; };
   // Sockets: the net Worker's host connections, when the controller gave this process a port to it. A listen
   // blocks until the controller answered (libuv's listen is synchronous: vite tries the next port on EADDRINUSE).
-  // A message the controller answers in ctl, while this process waits.
-  const ctlCall = (msg) => {
+  // A message the controller answers in ctl, while this process waits; with bytes, the answer's bytes after its JSON
+  // (an asset's, { size }) as its bytes.
+  const ctlCall = (msg, bytes) => {
     const ctl = new Int32Array(m.ctl, 0, 2);
     Atomics.store(ctl, 0, 0);
     hostPost(msg);
     for (let n = 0; Atomics.load(ctl, 0) === 0; n++) if (waitGC(ctl, 0, 0, 5000) === "timed-out") diag("waiting in " + msg.type + " " + (n + 1) * 5 + " s");
     const n = new DataView(m.ctl).getUint32(8, true);
-    return JSON.parse(td.decode(new Uint8Array(m.ctl, 12, n).slice()));
+    const res = JSON.parse(td.decode(new Uint8Array(m.ctl, 12, n).slice()));
+    if (bytes && res.size) res.bytes = new Uint8Array(m.ctl, 12 + n, res.size).slice();
+    return res;
   };
   const listen = (address, port) => ctlCall({ type: "listen", address, port, uid: host.uid });
   // WebCrypto calls run by the page while this process waits (impl-crypto.js: what node does synchronously in C++,
@@ -539,7 +545,9 @@ async function boot(m) {
       chan.port1.close();
       hostPost({ type: "reap", pid });
     };
-    const out = (fd, data) => { if (o.stdio[fd] === "pipe") ev.ondata(fd, data); else if (o.stdio[fd] === "inherit") host.write(fd, data); };
+    // Output after the end (a killed child's, still on the way: Firefox delivers what was queued on the closed port) is
+    // no data of the stream any more.
+    const out = (fd, data) => { if (exited) return; if (o.stdio[fd] === "pipe") ev.ondata(fd, data); else if (o.stdio[fd] === "inherit") host.write(fd, data); };
     const listen = () => {
       chan.port1.onmessage = ({ data: x }) => {
         if (x.type === "out") out(x.fd, x.data);
@@ -665,9 +673,23 @@ async function boot(m) {
     }
     return mod;
   };
+  // A wasm build of host-exec's next to this Worker (the controller's HOST_ASSETS: sqlite3.wasm, brotli.wasm,
+  // zstd.wasm), compiled once for the
+  // page's processes; null without one (the build has no such file), and the binding that asked falls back. The page
+  // fetches it: this Worker fetches nothing (connect-src 'none').
+  host.codecWasm = (name) => {
+    const key = "codec-" + name;
+    const mod = host.wasmModule(key);
+    if (mod) return mod;
+    const r = ctlCall({ type: "asset", name: name + ".wasm" }, true);
+    if (!r.bytes) diag("asset " + name + ".wasm: " + r.error);
+    return r.bytes ? host.wasmModule(key, () => new WebAssembly.Module(r.bytes)) : null;
+  };
   // A Web Worker running an ES module source (the wasm threads of napi-rs addons, impl-napi.js), and the blob: URL of
   // a module source it can import (the thread script's own imports, linked by impl-napi.js).
-  host.threadWorker = (source) => new HostWorker(createObjectURL(new HostBlob([source], { type: "text/javascript" })), { type: "module" });
+  // On WebKit its Atomics.wait is waitGC too (appended: the script's lines keep their numbers; it waits in handlers only).
+  const threadEnd = isWebKit ? "\nimport { atomicsWaitGC as __webpodWaitGC } from " + JSON.stringify(new URL("./pipe.js", self.location.href).href) + "; Atomics.wait = __webpodWaitGC;\n" : "";
+  host.threadWorker = (source) => new HostWorker(createObjectURL(new HostBlob([source, threadEnd], { type: "text/javascript" })), { type: "module" });
   host.blobModule = (source) => createObjectURL(new HostBlob([source], { type: "text/javascript" }));
 
   host.exit = (code) => {

@@ -1,0 +1,1 @@
+{ "name": "fx-sass-embedded", "private": true, "devDependencies": { "sass-embedded": "1.108.2" } }

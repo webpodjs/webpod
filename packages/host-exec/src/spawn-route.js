@@ -31,12 +31,30 @@ export const NODE_OPTIONS_WITH_VALUE = new Set(["-e", "--eval", "-p", "--print",
 export const NODE_OPTIONS_FLAGS = new Set(["--enable-source-maps", "--no-warnings", "--trace-warnings", "--no-deprecation", "--trace-deprecation", "--throw-deprecation", "--pending-deprecation", "--trace-uncaught", "--preserve-symlinks", "--preserve-symlinks-main", "--experimental-vm-modules", "--experimental-require-module", "--no-experimental-require-module", "--experimental-detect-module", "--no-experimental-detect-module", "--experimental-import-meta-resolve", "--no-maglev", "--no-sparkplug"]);
 export const NODE_OPTIONS_WITH_EQUALS = new Set(["--invocation-count-for-turbofan", "--invocation-count-for-osr", "--max-old-space-size", "--max-semi-space-size", "--stack-size"]);
 
+/** NODE_OPTIONS' words as node splits them (ParseNodeOptionsEnvVar): at spaces, a double-quoted part one word, a
+ * backslash in it escaping the next character. */
+export function nodeOptionsWords(text) {
+  const words = [];
+  let quoted = false, fresh = true;
+  for (let i = 0; i < text.length; i++) {
+    let c = text[i];
+    if (c === "\\" && quoted && i + 1 < text.length) c = text[++i];
+    else if (c === " " && !quoted) { fresh = true; continue; }
+    else if (c === '"') { quoted = !quoted; continue; }
+    if (fresh) { words.push(c); fresh = false; } else words[words.length - 1] += c;
+  }
+  return words;
+}
+
 /** The node option of argv (after node, up to the script) or of NODE_OPTIONS that host mode does not run with, as the
- * reason the process runs in the guest; null when there is none. */
+ * reason the process runs in the guest; null when there is none. In argv a word that is no option is the script. In
+ * NODE_OPTIONS node stops at one and ignores the rest; this passes over it and checks the rest, so that in doubt the
+ * process runs in the guest. */
 export function guestNodeOption(args, nodeOptions) {
   const check = (opts, inEnv) => {
     for (let i = 0; i < opts.length; i++) {
       const a = opts[i];
+      if (inEnv && (!a.startsWith("-") || a === "-")) continue;
       if (a === "--" || !a.startsWith("-") || a === "-") return null;
       const eq = a.indexOf("=");
       let name = eq > 0 ? a.slice(0, eq) : a;
@@ -47,7 +65,7 @@ export function guestNodeOption(args, nodeOptions) {
     }
     return null;
   };
-  return (nodeOptions ? check(nodeOptions.split(/\s+/).filter(Boolean), true) : null) ?? check(args, false);
+  return (nodeOptions ? check(nodeOptionsWords(nodeOptions), true) : null) ?? check(args, false);
 }
 
 const base = (p) => p.slice(p.lastIndexOf("/") + 1);
