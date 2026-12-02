@@ -38,6 +38,13 @@
         },
       });
       log("booted");
+      // An engine built before: its agent ends the connection at a restart (final), by design.
+      const agent = pod.backend.agent ?? "";
+      if (!/(^|\s)rejoin(\s|$)/.test(agent)) {
+        result.skip = `the engine's agent has no rejoin (${agent || "no agent string"}): stage an engine with this tree's agent`;
+        await pod.dispose();
+        return result;
+      }
       const events = [];
       pod.on("agent-restart", (e) => events.push({ ...e, at: performance.now() }));
       const killAgent = () => pod.exec("sh", ["-c", "kill -9 $(pidof webpod-agent)"]).then((r) => ({ code: r.code }), (e) => ({ error: e.code }));
