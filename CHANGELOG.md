@@ -98,6 +98,18 @@ every commit.
   DNS answers them with no data: they fail with node's `ENODATA` error now (`dns.reverse` with
   `ENOTFOUND`), as in the guest (`docs/host-exec.md`, "Known gaps").
 
+### Fixed
+
+- **Host processes: microtasks between timers**: the timers due
+  in the same round, and the immediates of a round, ran in one task of the browser's event loop, so
+  the microtasks and `process.nextTick`s a callback queued ran after the whole round, not before the
+  next callback as in node. next 16's prerendering with `cacheComponents` (create-next-app 16's
+  default) failed with "Invariant: Cannot start capturing immediates again without finishing the
+  previous task". The rest of a round now goes on in a task of its own after each callback (10,000
+  timers due at once: 40 to 60 ms, 6 ms natively), and a microtask that clears the next timer or
+  immediate clears it in time. After an uncaught exception in a timer that an `uncaughtException`
+  handler took, the other timers no longer stop: the round goes on at once, as in node.
+
 ## v0.2.1 (2026-12-02)
 
 A fix release for host processes and the `node` images. In the guest, `next build` and `next dev`
