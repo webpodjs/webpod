@@ -20,6 +20,9 @@ try {
   // Binary files come as { b64 }.
   const bytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
   const files = Object.fromEntries(Object.entries(fixture).map(([p, v]) => ["/app/" + p, typeof v === "string" ? v : bytes(v.b64)]));
+  // run.mjs --wasm-cache: packages in the substitutes' cache (/workspace/.webpod/cache/npm-wasm).
+  const cached = await fetch("./fixture/wasm-cache.json").then((r) => (r.ok ? r.json() : []));
+  for (const [p, b] of await Promise.all(cached.map(async (p) => [p, new Uint8Array(await (await fetch("./fixture/wasm-cache/" + p)).arrayBuffer())]))) files["/.webpod/cache/npm-wasm/" + p] = b;
   const build = q.get("build") ? JSON.parse(q.get("build")) : null;
   // &maxThreads=<n>: the SDK's thread limit (hostExec.maxThreads, 16 by default); none without it.
   const host = await createHost({ files, dirs: ["/app", "/home", "/tmp"], network: {}, tree, tmp: true, ...(q.get("maxThreads") ? { maxThreads: Number(q.get("maxThreads")) } : {}) });
