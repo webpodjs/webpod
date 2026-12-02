@@ -5,6 +5,8 @@ Object.assign(impls, {
     const map = new Map(ref.errmap);
     return { errmap: new Map(ref.errmap), errname: (e) => map.get(e)?.[0] ?? "Unknown system error " + e, getErrorMap: () => new Map(ref.errmap), getErrorMessage: (e) => map.get(e)?.[1] ?? "Unknown system error " + e };
   },
+  // node's callback for WebAssembly.compileStreaming and instantiateStreaming (boot.js streamWasm).
+  wasm_web_api: (ctx) => ({ setImplementation: (fn) => { ctx.wasmStreaming = fn; } }),
   internal_only_v8: (ctx) => ({ queryObjects: () => { throw ctx.unsupported?.("v8.queryObjects") ?? new Error("v8.queryObjects is not supported in host mode"); } }),
   // v8.getHeapStatistics() and friends: the realm has no heap API; report a plausible fixed heap.
   v8: (ctx, b, ref) => ({

@@ -47,6 +47,7 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
   const ctx = { exitInfo, functions, sources, compile, params, privateSymbols, perIsolateSymbols, primordials, perContextExports, process, trace, acfFrame };
   realm = ctx;
   ctx.loop = new Loop(ctx);
+  streamWasm(ctx);
   holdWasmCompiles(ctx.loop);
   const bindings = makeBindings(ctx);
   const getInternalBinding = (name) => {
@@ -104,6 +105,46 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
     });
   };
   return { ctx, start };
+}
+
+// WebAssembly.compileStreaming and instantiateStreaming take node's Response (undici's), as in node, whose V8 hands the
+// source to the callback node's lib gives wasm_web_api.setImplementation (lib/internal/wasm_web_api.js: it checks the
+// Response, its MIME type, status and body, then pushes the body's chunks) and compiles what was pushed. The realm's own
+// functions take only the browser's Response: a TypeError on the three for every node one.
+function streamWasm(ctx) {
+  const W = globalThis.WebAssembly;
+  if (typeof W?.compileStreaming !== "function") return;
+  const { compile, instantiate, compileStreaming, instantiateStreaming } = W;
+  const pushed = (source) => new Promise((resolve, reject) => {
+    const chunks = [];
+    const state = {
+      setURL() {},
+      push(chunk) {
+        if (ArrayBuffer.isView(chunk)) chunk = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+        else if (chunk instanceof ArrayBuffer) chunk = new Uint8Array(chunk);
+        else throw Object.assign(new TypeError("chunk must be an ArrayBufferView or an ArrayBuffer"), { code: "ERR_INVALID_ARG_TYPE" });
+        chunks.push(chunk.slice());
+      },
+      finish() {
+        const bytes = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
+        chunks.reduce((at, c) => (bytes.set(c, at), at + c.length), 0);
+        resolve(bytes);
+      },
+      abort: reject,
+    };
+    // As V8: the source, a Response or a promise of one, resolved first.
+    Promise.resolve(source).then((response) => ctx.wasmStreaming(state, response), reject);
+  });
+  const define = (k, f) => {
+    Object.defineProperty(f, "length", { value: W[k].length });
+    Object.defineProperty(W, k, { value: f, writable: true, enumerable: true, configurable: true });
+  };
+  define("compileStreaming", { compileStreaming(source) {
+    return ctx.wasmStreaming ? pushed(source).then((bytes) => Reflect.apply(compile, W, [bytes])) : Reflect.apply(compileStreaming, W, [source]);
+  } }.compileStreaming);
+  define("instantiateStreaming", { instantiateStreaming(source, imports) {
+    return ctx.wasmStreaming ? pushed(source).then((bytes) => Reflect.apply(instantiate, W, [bytes, imports])) : Reflect.apply(instantiateStreaming, W, [source, imports]);
+  } }.instantiateStreaming);
 }
 
 // An asynchronous WebAssembly compilation or instantiation holds the loop until it settles, as V8's tasks for it hold
