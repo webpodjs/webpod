@@ -4,6 +4,22 @@ All packages, the engine and the built-in images share one version (`docs/releas
 release's notes on GitHub are its section here (`scripts/release/changelog.mjs`); `git log` has
 every commit.
 
+## Unreleased
+
+### Fixed
+
+- **Host processes: `npm ci` while a guest process watches the project, behind a backlog of its replays**: with the guest still replaying the removal of a big `node_modules` for a watcher there (@parcel/watcher
+  in the guest, one started with `WEBPOD_NODE=guest`), a host `npm ci` could still fail with `ENOTEMPTY` (v0.2.3's
+  known issue), or exit 0 with `node_modules` a file short: a host process writing a path again whose delete the guest
+  was replaying wrote into the replay's file, which the agent then removed. A host request that reaches a path by name
+  now waits for the guest's batch on its way and for the replay of the path's delete; a removal that fails with
+  `ENOTEMPTY` because of one of the directory's entries, or a create with `EEXIST`, goes again after it; a host
+  change's replay stays known as one while the guest goes on replaying those before it (it was given up after 60 s);
+  and the agent leaves the replay's file once another process opened it to write or wrote to it (its part comes with
+  this release's engine). Such an `npm ci` (Angular 22's 254 packages, Chromium) also takes 26–38 s instead of
+  43–61 s, about as long as without the watcher: the FS Worker no longer looks through all the replays it expects at
+  every change.
+
 ## v0.2.3 (2026-12-02)
 
 A fix release for four bugs 0.2.0 has: with a process in the guest watching the project, a host
