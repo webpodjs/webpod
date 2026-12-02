@@ -289,14 +289,6 @@ every commit.
   recursive watch, a create of the file's name, as its native inotify backend: Angular 22's
   `ng serve` rebuilds after such an edit.
 
-- **Host processes: `npm ci` while a guest process watches the project**: for its
-  watchers the guest replays a host process's deletes, each by making the deleted path again for a
-  moment. The removal of their directory (`npm ci` replacing `node_modules`) could then fail with
-  `ENOTEMPTY`, and a failed request whose file a later one of the same batch had closed ended the
-  process's file system session (exit 70, "its file system session failed"). A directory's removal
-  now waits for the replays under it, and a request that fails with `ENOTEMPTY` that way goes again
-  after the replay, as one that met a replayed path with `ENOENT` already did.
-
 - **Host processes: yarn 1**: yarn 1 (classic) on the host said "You don't appear to have
   an internet connection" and skipped its cache folder at every command: host processes reported
   loopback alone for `os.networkInterfaces()`, and root's yarn cache, `/usr/local/share/.cache/yarn`,
@@ -304,11 +296,6 @@ every commit.
   guest's interfaces (its `eth0`, with the address the net Worker's DHCP gives the guest), and yarn 1
   caches in `$HOME/.cache/yarn` unless its cache folder is configured. install, add, run, why and
   list give native yarn's output (`packages/host-exec/test/fixtures/pm/yarn1`).
-
-- **A host process's stat through a symlink could be stale**: its stat cache kept what a path through
-  a symlink stat'ed as (missing, its size) after the process made, wrote or removed the file under its directory's
-  own name: `fs.existsSync('link/f')` stayed false after `fs.writeFileSync('dir/f')`, a read of `link/f` failed
-  with ENOENT. Those entries are dropped at the process's next change now.
 
 - **Host processes: a name below a file is ENOTDIR**: `fs.statSync('index.js/x')` failed
   with EACCES, and `fs.openSync` and `fs.readFileSync` of such a path with ENOENT, when the file was not
@@ -337,13 +324,6 @@ every commit.
   thread: rspack's build of a context module of 1000 files took 45 s in Chromium (3000: minutes, and
   no end in Safari). It lists it once and stats each entry once now: 8 s for 1000 files, 21 s for
   3000 (Safari 31 s, Firefox 41 s).
-
-- **The snapshot store after a boot in a Safari private window**: where the snapshot
-  store is in IndexedDB (Safari private windows, WebKit temporary profiles: no OPFS sync handles),
-  everything a FS Worker did with it after a boot snapshot's import failed with "The database
-  connection is closing": a second import (another boot of the image), storing the downloaded RAM
-  after the resume (a warning; the next boot downloaded it again), memory snapshots. Since v0.2.0 the import reads the RAM back on another handle of the store, and that handle closed the
-  connection they share when it went. The connection is closed when its last handle goes now.
 
 - **A guest command's own processes end with it when the agent's session ends**:
   when the guest agent's session ended (a Resume after a memory snapshot, a broken stream), it
@@ -377,6 +357,54 @@ every commit.
   longer than (the guest mode on the iOS 26 Simulator: its server listened at 240 s). The IDE shows
   the preview once the server says it listens (its "listening on", vite's "Local:"), and
   `<PodPreview>` (`@webpodjs/react`) has a Retry button after a failure.
+
+## v0.2.3 (2026-12-02)
+
+A fix release for four bugs 0.2.0 has: with a process in the guest watching the project, a host
+`npm ci` could fail (ENOTEMPTY, or exit 70 when its file system session failed); in Safari private
+windows the snapshot store stopped working after the first boot snapshot's import; and a host
+process's stat cache could keep a file another process made missing, or one through a symlink
+stale. The FS Worker (its wasm too) and host-exec change. The engine is v0.2.2's, file for file,
+but its manifest's build commit, and every image's boot snapshot is bound to this engine; as every
+release, memory snapshots are bound to the engine build, so v0.2.2's do not resume.
+
+### Fixed
+
+- **Host processes: `npm ci` while a guest process watches the project**: for its
+  watchers the guest replays a host process's deletes, each by making the deleted path again for a
+  moment. The removal of their directory (`npm ci` replacing `node_modules`) could then fail with
+  `ENOTEMPTY`, and a failed request whose file a later one of the same batch had closed ended the
+  process's file system session (exit 70, "its file system session failed"). A directory's removal
+  now waits for the replays under it, and a request that fails with `ENOTEMPTY` that way goes again
+  after the replay, as one that met a replayed path with `ENOENT` already did.
+
+- **The snapshot store after a boot in a Safari private window**: where the snapshot
+  store is in IndexedDB (Safari private windows, WebKit temporary profiles: no OPFS sync handles),
+  everything a FS Worker did with it after a boot snapshot's import failed with "The database
+  connection is closing": a second import (another boot of the image), storing the downloaded RAM
+  after the resume (a warning; the next boot downloaded it again), memory snapshots. Since v0.2.0 the import reads the RAM back on another handle of the store, and that handle closed the
+  connection they share when it went. The connection is closed when its last handle goes now.
+
+- **Host processes: a file another process made, or one seen through a symlink, could stay missing**: a host process's stat cache answered from what it had looked up
+  before. A file a lookup had found missing stayed `ENOENT` for `open()`, `readFile` and streams
+  after another process (a child) made it, until the process changed something itself
+  (create-expo-app: "Something went wrong in downloading and extracting the project files:
+  ENOENT"); and a path through a symlink kept what it stat'ed as (missing, its size) after the
+  process made, wrote or removed the file under its directory's own name:
+  `fs.existsSync('link/f')` stayed false after `fs.writeFileSync('dir/f')`, a read of `link/f`
+  failed with `ENOENT` (pnpm's `node_modules` are links). Both follow those changes now.
+
+### Known issues
+
+- **Host processes: a react-router 7 build with tailwind 4 fails**, as in 0.2.2: tailwind's
+  `@tailwindcss/oxide` scans in napi-rs threads, whose wasm 0.2's host processes do not start
+  ("Invalid wasm source" in a thread): `react-router build` exits 1 with an incomplete
+  `build/client`. 0.3.0 runs it; `WEBPOD_NODE=guest` runs the build in the guest.
+- **A host `npm ci` can still fail while a guest process watches the project**: with a large
+  backlog of the guest's replays (the removal of a big `node_modules` replayed for a watcher there,
+  one started with `WEBPOD_NODE=guest`, @parcel/watcher in the guest), one host `npm ci` in several
+  can fail with ENOTEMPTY (5 of 6 passed; 0.2.2: 1 of 6). Stopping the watcher for the install avoids
+  it.
 
 ## v0.2.2 (2026-12-02)
 
