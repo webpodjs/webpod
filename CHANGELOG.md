@@ -98,6 +98,15 @@ every commit.
   DNS answers them with no data: they fail with node's `ENODATA` error now (`dns.reverse` with
   `ENOTFOUND`), as in the guest (`docs/host-exec.md`, "Known gaps").
 
+### Fixed
+
+- **A host process writing thousands of files no longer ends the guest agent's session**:
+  the workspace's changes go to the guest's replay in batches, and the one of `npm ci` replacing a
+  large `node_modules` (16k paths, 1.6 MB) was above the agent's frame limit: the agent ended its
+  session and killed the guest processes it had started (the shell running the command: killed by
+  a signal), and the pod ran no command again, usually at a pod's second or third `npm ci` of such
+  a project. The SDK sends a batch in parts within a frame now, and no message above one.
+
 ## v0.2.1 (2026-12-02)
 
 A fix release for host processes and the `node` images. In the guest, `next build` and `next dev`
