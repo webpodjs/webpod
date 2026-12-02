@@ -74,9 +74,11 @@ export class P9Vfs {
    * has its reply, without blocking; without it, whenDrained() drains, then calls cb.
    * @param serverAppend the server writes at the end of a file opened with O_APPEND whatever the offset (the FS
    * Worker's): appends need no Tgetattr first and are posted like other writes.
+   * @param dev       the mount's st_dev: each mount has its own, as each of the guest's 9P mounts has (servers number
+   *                  their inodes alike, from 1: fs.cp's (dev, ino) checks would take one for another's)
    */
-  constructor({ call, post = null, drain = null, whenDrained = null, prefix, errname, creds, msize = 1 << 20, aname = "", gen = null, maxDirs = 4096, serverAppend = false }) {
-    Object.assign(this, { call, post, drain, drainedFn: whenDrained, serverAppend, prefix: prefix === "/" ? "" : prefix.replace(/\/$/, ""), errname, creds });
+  constructor({ call, post = null, drain = null, whenDrained = null, prefix, errname, creds, msize = 1 << 20, aname = "", gen = null, maxDirs = 4096, serverAppend = false, dev = 0x9f9 }) {
+    Object.assign(this, { call, post, drain, drainedFn: whenDrained, serverAppend, prefix: prefix === "/" ? "" : prefix.replace(/\/$/, ""), errname, creds, dev });
     this.nextFid = 1; this.freeFids = []; this.fds = new Map(); this.nextFd = 3;
     // Metadata caches (design §5, risk "9P round trips"): directory fids by path (walks start at
     // the deepest cached directory; mkdir/create/unlink/rename use the parent's fid without a walk
@@ -272,7 +274,7 @@ export class P9Vfs {
     d.u64(); const qid = d.qid();
     const mode = d.u32(), uid = d.u32(), gid = d.u32(), nlink = d.u64(), rdev = d.u64(), size = d.u64(), blksize = d.u64(), blocks = d.u64();
     const at = timeOf(d.u64(), d.u64()), mt = timeOf(d.u64(), d.u64()), ct = timeOf(d.u64(), d.u64()), bt = timeOf(d.u64(), d.u64());
-    return { dev: 0x9f9, mode, nlink, uid, gid, rdev, blksize, ino: qid.path, size, blocks, atimeMs: at, mtimeMs: mt, ctimeMs: ct, birthtimeMs: bt || ct, isDir: (mode & S_IFMT) === S_IFDIR };
+    return { dev: this.dev, mode, nlink, uid, gid, rdev, blksize, ino: qid.path, size, blocks, atimeMs: at, mtimeMs: mt, ctimeMs: ct, birthtimeMs: bt || ct, isDir: (mode & S_IFMT) === S_IFDIR };
   }
   setattr(fid, valid, { mode = 0, uid = 0, gid = 0, size = 0, atime = 0, mtime = 0 } = {}) {
     const sec = (t) => Math.floor(t), nsec = (t) => Math.round((t - Math.floor(t)) * 1e9);

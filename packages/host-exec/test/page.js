@@ -21,7 +21,8 @@ try {
     dirs.push("/" + c.name);
     for (const [p, text] of Object.entries(c.files ?? {})) files["/" + c.name + "/" + p] = text;
   }
-  const host = await createHost({ files, dirs, network: net ? NETWORK : null });
+  // tmp: a /tmp of its own, as node-fast's webpod-tmp share (fs-cp-mounts).
+  const host = await createHost({ files, dirs, network: net ? NETWORK : null, tmp: true });
   const results = [];
   for (const c of list) {
     const running = host.run({ argv: ["/usr/local/bin/node", ...c.args], env: c.env, cwd: "/workspace/" + c.name, stdin: c.stdin ?? null, shim: c.shim ?? null });

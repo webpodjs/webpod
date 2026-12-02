@@ -23,25 +23,25 @@ function indexSources(bytes) {
   return sab;
 }
 
-export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/worker.js", network = null, netWorkerUrl = "/net-worker/worker.js", tree = null, options = null } = {}) {
+export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/worker.js", network = null, netWorkerUrl = "/net-worker/worker.js", tree = null, options = null, tmp = false } = {}) {
   // tree: the read-only tree at / (src/ro-tree.js), one shared copy for every process.
   let sharedTree = null;
   if (tree) { sharedTree = new SharedArrayBuffer(tree.byteLength); new Uint8Array(sharedTree).set(new Uint8Array(tree)); }
   const fsw = new Worker(new URL("./p9-mem.js", import.meta.url), { type: "module" });
-  const reply = (type) => new Promise((resolve, reject) => {
-    const h = ({ data }) => { if (data.type === type || data.type === "error") { fsw.removeEventListener("message", h); data.type === "error" ? reject(new Error(data.message)) : resolve(data); } };
-    fsw.addEventListener("message", h);
+  const reply = (type, server = fsw) => new Promise((resolve, reject) => {
+    const h = ({ data }) => { if (data.type === type || data.type === "error") { server.removeEventListener("message", h); data.type === "error" ? reject(new Error(data.message)) : resolve(data); } };
+    server.addEventListener("message", h);
   });
   let chain = Promise.resolve();
-  const session = () => {
+  const session = (server = fsw) => {
     const p = chain.then(async () => {
       const memory = new SharedArrayBuffer(GEN + 64);
       initRing(memory, REQ, CAP);
       initRing(memory, REP, CAP);
       // The session's event stream (fs.watch): one end to the server, the other to the process's mount.
       const events = new MessageChannel();
-      const done = reply("attached");
-      fsw.postMessage({ type: "attach", memory, req: REQ, rep: REP, gen: GEN, events: events.port1, eventSeq: GEN + 4, quiet: GEN + 8 }, [events.port1]);
+      const done = reply("attached", server);
+      server.postMessage({ type: "attach", memory, req: REQ, rep: REP, gen: GEN, events: events.port1, eventSeq: GEN + 4, quiet: GEN + 8 }, [events.port1]);
       await done;
       return { session: { memory, req: REQ, rep: REP, gen: GEN, eventSeq: GEN + 4, quiet: GEN + 8, append: true }, events: events.port2 };
     });
@@ -51,6 +51,14 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
   const seeded = reply("seeded");
   fsw.postMessage({ type: "seed", files, dirs });
   await seeded;
+  // tmp: a writable /tmp of its own (the node-fast image's webpod-tmp share), an empty in-memory server.
+  let tmpServer = null;
+  if (tmp) {
+    tmpServer = new Worker(new URL("./p9-mem.js", import.meta.url), { type: "module" });
+    const done = reply("seeded", tmpServer);
+    tmpServer.postMessage({ type: "seed", files: {}, dirs: [] });
+    await done;
+  }
 
   // node-lib.json once for the page, shared with child processes (top-level ones fetch it themselves: both
   // ways of the boot message are used).
@@ -123,10 +131,11 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
       w.addEventListener("message", ({ data: m }) => { if (m.type === "exit") closeNet(); });
     }
     const mount = { prefix: "/workspace", ...(await session()) };
+    const tmpMount = tmpServer ? { prefix: "/tmp", ...(await session(tmpServer)) } : null;
     const terminate = w.terminate.bind(w);
     w.terminate = () => { closeNet(); terminate(); };
     const thread = spec.thread ? { thread: { tid: spec.thread.tid, name: spec.thread.name } } : {};
-    w.postMessage({ type: "boot", protocol: 1, mounts: [mount], ctl, pids, ...thread, ...(spec.ppid !== 1 || indexed ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), wasmModules: { ...wasmModules }, ...(options ? { options } : {}) }, [mount.events, ...(net ? [net] : [])]);
+    w.postMessage({ type: "boot", protocol: 1, mounts: [mount, ...(tmpMount ? [tmpMount] : [])], ctl, pids, ...thread, ...(spec.ppid !== 1 || indexed ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), wasmModules: { ...wasmModules }, ...(options ? { options } : {}) }, [mount.events, ...(tmpMount ? [tmpMount.events] : []), ...(net ? [net] : [])]);
     const t = spec.thread;
     const startThread = t ? { thread: { envPort: t.envPort, envBoxes: t.envBoxes, initial: t.initial, threadIds: t.threadIds, bcPrefix: t.bcPrefix, ...(t.shareEnv ? { shareEnv: t.shareEnv } : {}) } } : {};
     w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}), ...spec.shim, ...startThread }, [...(port ? [port] : []), ...(t ? [t.envPort, ...(t.initialTransfer ?? [])] : [])]);
