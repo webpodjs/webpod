@@ -450,12 +450,12 @@ const functions = (b, evals, callers) => {
         if (t > 0 && isP(t - 1, COLON)) return 18;
         const head = t + 2;
         if (!isP(head, LPAREN)) return 19;
-        // for await (h of y): the one of at the head's top that is no declaration's name.
+        // for await (h of y): the one of at the head's top that is no declaration's name, nor a property's (x.of).
         let of = -1;
         for (let q = head + 1; q < mt[head]; q++) {
           if (ty[q] === PUNC && (pc[q] === LPAREN || pc[q] === LBRACK || pc[q] === LBRACE)) { q = mt[q]; continue; }
           if (ty[q] === TPL && kind[q] === T_HEAD) { q = mt[q]; continue; }
-          if (is(q, "of") && !(is(q - 1, "const") || is(q - 1, "let") || is(q - 1, "var"))) { if (of >= 0) return 23; of = q; }
+          if (is(q, "of") && !dotted(q) && !(is(q - 1, "const") || is(q - 1, "let") || is(q - 1, "var"))) { if (of >= 0) return 23; of = q; }
         }
         if (of < 0 || of + 1 > mt[head] - 1) return 23;
         const body = mt[head] + 1;
