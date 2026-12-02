@@ -462,7 +462,7 @@ function loadNapiRs(ctx, Module, path, readText, readJson, nodeThreads, fix = nu
   }
   src = src.replace(threadsReq, "__webpod_threads").replace(wasiReq, "__webpod_threads.wasi").replace(hook, (m) => "worker.__webpodFsProxy = __webpod_threads.fsProxy(__nodeFs);" + "\n".repeat(m.split("\n").length - 1));
   let threadScript;
-  try { threadScript = linkModule(ctx, dir + "/wasi-worker-browser.mjs", readText, readJson, true); }
+  try { threadScript = linkModule(ctx, dir + "/wasi-worker-browser.mjs", (p) => fastReaddir(readText(p)), readJson, true); }
   catch (e) { throw Object.assign(new Error("its thread script: " + (e?.message ?? e)), { webpodSubstitute: true }); }
   // Its fs, if its WASI has one: const fs = createFsProxy(<memfs>) (rolldown's script is one bundle:
   // createFsProxy(import_lib); oxc-parser's and @astrojs/compiler-binding's threads have no file system).
@@ -562,6 +562,63 @@ function withBodies(bytes, replace) {
   for (const x of parts) { out.set(x, o); o += x.length; }
   out.set(bytes.subarray(code.end), o);
   return out;
+}
+
+// @tybys/wasm-util's WASI (@napi-rs/wasm-runtime's, a Web Worker thread's) reads a directory for each fd_readdir: the
+// whole listing again (readdirSync), a statSync of each entry from the cookie on (its inode), past the end of the
+// buffer, whose rest it drops. Rust's read_dir passes a buffer of a few entries, so a directory of N entries took N/2
+// listings and N²/4 stats, each a call through the fs proxy to the process's thread: 239 s for rspack's context module
+// of 3000 files on Chromium, stuck on WebKit. fastReaddir gives its sync fd_readdir (0.9 and 0.10, the
+// ESM build and the bundles: the text from its signature to the async one's) a listing per pass, kept on the fd (cookie
+// 0 lists again), entries until the buffer is full, each entry's stat once (an entry gone meanwhile: inode 0): N
+// stats, a listing a pass. A directory changed during a pass is the listing of its start, as POSIX allows. Another
+// text is left as it is.
+const READDIR_AT = "defineImport('fd_readdir', function fd_readdir(fd, buf, buf_len, cookie, bufused) {";
+const READDIR_END = "}, async function fd_readdir(fd, buf, buf_len, cookie, bufused) {";
+const READDIR = `${READDIR_AT}
+            // webpod (host-exec's impl-napi.js, fastReaddir): a listing per pass, until the buffer is full, a stat an entry.
+            buf = Number(buf);
+            buf_len = Number(buf_len);
+            bufused = Number(bufused);
+            if (buf === 0 || bufused === 0)
+                return 0;
+            const wasi = _wasi.get(this);
+            const fileDescriptor = wasi.fds.get(fd, WasiRights.FD_READDIR, BigInt(0));
+            const fs = getFs(this);
+            const from = Number(cookie);
+            let entries = fileDescriptor.__webpodEntries;
+            if (from === 0 || !entries)
+                entries = fileDescriptor.__webpodEntries = fs.readdirSync(fileDescriptor.realPath, { withFileTypes: true });
+            const { HEAPU8, view } = getMemory(this, Math.max(buf + buf_len, bufused + 4));
+            let bufferUsed = 0;
+            for (let i = from; i < entries.length && bufferUsed < buf_len; i++) {
+                const entry = entries[i];
+                if (entry.__webpodIno === undefined) {
+                    let ino = 0;
+                    try { ino = fs.statSync(resolve(fileDescriptor.realPath, entry.name), { bigint: true }).ino; } catch (_) {}
+                    entry.__webpodIno = BigInt(ino ? ino : 0);
+                }
+                const nameData = encoder.encode(entry.name);
+                const entryData = new Uint8Array(24 + nameData.byteLength);
+                const entryView = new DataView(entryData.buffer);
+                entryView.setBigUint64(0, BigInt(i + 1), true);
+                entryView.setBigUint64(8, entry.__webpodIno, true);
+                entryView.setUint32(16, nameData.byteLength, true);
+                entryView.setUint8(20, entry.isFile() ? 4 : entry.isDirectory() ? 3 : entry.isSymbolicLink() ? 7 : entry.isCharacterDevice() ? 2 : entry.isBlockDevice() ? 1 : entry.isSocket() ? 6 : 0);
+                entryData.set(nameData, 24);
+                const data = entryData.subarray(0, Math.min(entryData.length, buf_len - bufferUsed));
+                HEAPU8.set(data, buf + bufferUsed);
+                bufferUsed += data.byteLength;
+            }
+            view.setUint32(bufused, bufferUsed, true);
+            return 0;
+        `;
+function fastReaddir(text) {
+  const at = text.indexOf(READDIR_AT);
+  if (at < 0) return text;
+  const end = text.indexOf(READDIR_END, at);
+  if (end < 0 || text.indexOf(READDIR_AT, at + 1) >= 0) return text;
+  return text.slice(0, at) + READDIR + text.slice(end);
 }
 
 // A new thread keeps the process alive while it starts: from emnapi's "load" message until the thread's first message

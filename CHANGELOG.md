@@ -273,6 +273,12 @@ snapshots are bound to the engine build, so v0.2.1's do not resume.
   or the process exits 70 ("its file system session failed"). Stopping the watcher for the install
   avoids it. Not new: 0.2.1 ended the agent's session at the first such batch instead.
 
+- **Host processes: napi-rs addons' threads list big directories at once** (cobalt; cinder): the WASI of a napi-rs wasm build's Web Worker threads (@tybys/wasm-util's) listed a directory
+  again for each few entries and stat'ed all the rest each time, every call through the process's
+  thread: rspack's build of a context module of 1000 files took 45 s in Chromium (3000: minutes, and
+  no end in Safari). It lists it once and stats each entry once now: 8 s for 1000 files, 21 s for
+  3000 (Safari 31 s, Firefox 41 s).
+
 ## v0.2.1 (2026-12-02)
 
 A fix release for host processes and the `node` images. In the guest, `next build` and `next dev`
