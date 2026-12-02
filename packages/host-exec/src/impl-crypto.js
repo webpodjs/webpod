@@ -665,14 +665,18 @@ Object.assign(impls, {
     const invalidDigest = (name) => () => new (errors().codes.ERR_CRYPTO_INVALID_DIGEST)(name);
     class Hash {
       constructor(algorithm, xofLen) {
-        if (algorithm instanceof Hash) { this.h = algorithm.h.clone(); if (xofLen !== undefined) this.h.outLen = xofLen; return; }
+        if (algorithm instanceof Hash) {
+          if (algorithm.d) throw Object.assign(new Error("error:030000BD:digital envelope routines::update error"), { library: "digital envelope routines", reason: "update error", code: "ERR_OSSL_EVP_UPDATE_ERROR" });
+          this.h = algorithm.h.clone(); if (xofLen !== undefined) this.h.outLen = xofLen; return;
+        }
         const f = digestOf(algorithm, () => new Error("Digest method not supported"));
         const xof = /^shake/.test(ALIASES[String(algorithm).toLowerCase()] ?? String(algorithm).toLowerCase());
         if (xofLen !== undefined && !xof && xofLen !== f().outLen) throw unsupported("XOF output length for " + algorithm);
         this.h = f(xofLen);
       }
-      update(data, enc) { this.h.update(bytes(data, enc)); return true; }
-      digest(enc) { return out(this.h.digest(), enc); }
+      // As node's: the digest is computed once (a piped Hash's _flush takes it, then digest() again), and kept.
+      update(data, enc) { if (this.d) return false; this.h.update(bytes(data, enc)); return true; }
+      digest(enc) { this.d ??= this.h.digest(); return out(this.d.slice(), enc); }
     }
     const { kKeyTypePublic, kKeyTypePrivate, kKeyFormatPEM, kKeyFormatDER, kKeyEncodingPKCS1, kKeyEncodingPKCS8, kKeyEncodingSPKI, kKeyEncodingSEC1, kSigEncP1363, kSignJobModeVerify: kVerify } = b;
     // WebCrypto, synchronously: the page runs the calls while this process waits (worker.js host.webcrypto); without
@@ -835,8 +839,13 @@ Object.assign(impls, {
         const f = digestOf(name, invalidDigest(name));
         Object.assign(this, hmacKey(f, key instanceof KeyObjectHandle ? key.key : bytes(key)));
       }
-      update(data, enc) { this.inner.update(bytes(data, enc)); return true; }
-      digest(enc) { return out(this.outer.update(this.inner.digest()).digest(), enc); }
+      // As node's: after the first digest (a piped Hmac's _flush), updates fail and digests are empty.
+      update(data, enc) { if (this.done) return false; this.inner.update(bytes(data, enc)); return true; }
+      digest(enc) {
+        if (this.done) return out(new Uint8Array(0), enc);
+        this.done = true;
+        return out(this.outer.update(this.inner.digest()).digest(), enc);
+      }
     }
     const fillRandom = (u8) => { for (let i = 0; i < u8.length; i += 65536) nativeCrypto.getRandomValues(u8.subarray(i, i + 65536)); };
     class RandomBytesJob {
