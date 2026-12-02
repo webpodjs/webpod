@@ -1,0 +1,80 @@
+# Sourced by scripts/tools/build.sh: the pinned toolchains, fetched once into $TOOLS_CACHE and checked at every
+# use, and the helpers the tools' build.sh use.
+
+WASI_SDK_TAG=wasi-sdk-34
+WASI_SDK_VERSION=34.0
+# The release page's sha256 of wasi-sdk-<version>-<arch>-linux.tar.gz.
+WASI_SDK_SHA256_x86_64=b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4
+WASI_SDK_SHA256_arm64=f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971
+# The Rust tools' compiler (rustup's; the target is added).
+RUST_TOOLCHAIN=1.100.1
+export WASI_SDK_VERSION RUST_TOOLCHAIN
+
+TOOLS_CACHE=${TOOLS_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/webpod-tools}
+mkdir -p "$TOOLS_CACHE"
+
+die() { echo "$*" >&2; exit 1; }
+
+# fetch <url> <sha256> <name>: the file, downloaded once into $TOOLS_CACHE as <name>; its path on stdout.
+fetch() {
+  f=$TOOLS_CACHE/$3
+  [ -f "$f" ] || { curl -fsSL --retry 3 -o "$f.part" "$1" && mv "$f.part" "$f"; } || die "$1: download failed"
+  echo "$2 $f" | sha256sum -c --quiet - >/dev/null 2>&1 || { rm -f "$f"; die "$3: not the sha256 expected ($2)"; }
+  echo "$f"
+}
+
+# unpack <url> <sha256> <name> <dir>: a tarball's top directory as <dir> (made again).
+unpack() {
+  t=$(fetch "$1" "$2" "$3")
+  rm -rf "$4" && mkdir -p "$4" && tar -xf "$t" -C "$4" --strip-components=1
+}
+
+# fetch_git <repository> <tag> <commit> <dir>: the tag's tree, which must be that commit.
+fetch_git() {
+  rm -rf "$4"
+  git -c advice.detachedHead=false clone -q --depth 1 --branch "$2" "$1" "$4" || die "$1: no tag $2"
+  [ "$(git -C "$4" rev-parse HEAD)" = "$3" ] || die "$1: $2 is $(git -C "$4" rev-parse HEAD), not $3"
+}
+
+# The wasi-sdk (WASI_SDK) and the C compiler for wasm32-wasip1 (WASI_CC: clang with its sysroot), with the flags every C
+# build takes (WASI_CFLAGS: wasi-libc's emulations most programs need; paths of the build tree out of the output).
+setup_wasi_sdk() {
+  case $(uname -m) in x86_64) a=x86_64 s=$WASI_SDK_SHA256_x86_64;; aarch64 | arm64) a=arm64 s=$WASI_SDK_SHA256_arm64;; *) die "no wasi-sdk for $(uname -m)";; esac
+  WASI_SDK=$TOOLS_CACHE/wasi-sdk-$WASI_SDK_VERSION-$a-linux
+  if [ ! -x "$WASI_SDK/bin/clang" ]; then
+    unpack "https://github.com/WebAssembly/wasi-sdk/releases/download/$WASI_SDK_TAG/wasi-sdk-$WASI_SDK_VERSION-$a-linux.tar.gz" "$s" "wasi-sdk-$WASI_SDK_VERSION-$a-linux.tar.gz" "$WASI_SDK.part"
+    rm -rf "$WASI_SDK" && mv "$WASI_SDK.part" "$WASI_SDK"
+  fi
+  WASI_CC="$WASI_SDK/bin/clang --target=wasm32-wasip1 --sysroot=$WASI_SDK/share/wasi-sysroot"
+  WASI_AR=$WASI_SDK/bin/llvm-ar
+  WASI_RANLIB=$WASI_SDK/bin/llvm-ranlib
+  WASI_CFLAGS="-O2 -D_WASI_EMULATED_SIGNAL -D_WASI_EMULATED_PROCESS_CLOCKS -D_WASI_EMULATED_GETPID -ffile-prefix-map=$WORK=/build"
+  WASI_LIBS="-lwasi-emulated-signal -lwasi-emulated-process-clocks -lwasi-emulated-getpid"
+  export WASI_SDK WASI_CC WASI_AR WASI_RANLIB WASI_CFLAGS WASI_LIBS
+}
+
+# What every program links (common/): CRT_CWD, the object that changes to $PWD at start (WASI p1 has no working
+# directory: wasi-libc starts in "/", and the runner gives the process's as PWD), and WEBPOD_POSIX, the library of what
+# wasi-libc lacks (answers of a system that cannot do it).
+setup_common() {
+  mkdir -p "$WORK/common"
+  $WASI_CC $WASI_CFLAGS -c "$TOOLS/common/crt-cwd.c" -o "$WORK/common/crt-cwd.o"
+  $WASI_CC $WASI_CFLAGS -c "$TOOLS/common/webpod-posix.c" -o "$WORK/common/webpod-posix.o"
+  rm -f "$WORK/common/libwebpod-posix.a" && $WASI_AR rcs "$WORK/common/libwebpod-posix.a" "$WORK/common/webpod-posix.o"
+  CRT_CWD=$WORK/common/crt-cwd.o
+  WEBPOD_POSIX=$WORK/common/libwebpod-posix.a
+  export CRT_CWD WEBPOD_POSIX
+}
+
+# Rust: rustup's RUST_TOOLCHAIN with wasm32-wasip1 (CARGO: its cargo), the C compiler of crates' C parts (cc's
+# variables for the target), and RUSTFLAGS for the target: the crt linked, symbols stripped, paths of the build tree
+# and of cargo's registry out of the output.
+setup_rust() {
+  rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target wasm32-wasip1 >/dev/null 2>&1 || rustup target add wasm32-wasip1 --toolchain "$RUST_TOOLCHAIN" >/dev/null || die "no Rust $RUST_TOOLCHAIN with wasm32-wasip1"
+  CARGO="cargo +$RUST_TOOLCHAIN"
+  CC_wasm32_wasip1=$WASI_SDK/bin/clang
+  AR_wasm32_wasip1=$WASI_AR
+  CFLAGS_wasm32_wasip1="--sysroot=$WASI_SDK/share/wasi-sysroot -ffile-prefix-map=$WORK=/build"
+  CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS="-C link-arg=$CRT_CWD -C strip=symbols --remap-path-prefix=$WORK=/build --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+  export CARGO CC_wasm32_wasip1 AR_wasm32_wasip1 CFLAGS_wasm32_wasip1 CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS
+}

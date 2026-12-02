@@ -1,0 +1,25 @@
+#!/bin/sh
+# The tool packages, @webpodjs/tool-<name> (scripts/tools/README.md):
+#   scripts/tools/build.sh <tool> <out> [--native]
+# builds <tool>/ (its tool.json and build.sh) into <out>/pkg/<tool>/ and packs it: <out>/webpodjs-tool-<name>-<version>.tgz,
+# its line in <out>/SHA256SUMS. --native also builds the same source for this machine into <out>/native/<tool>/ (what
+# common/test.mjs compares the wasm's output with). The work tree is <out>/work/<tool>/ (WORK=<dir> for another).
+set -eu
+TOOLS=$(cd "$(dirname "$0")" && pwd)
+[ $# -ge 2 ] || { echo "usage: $0 <tool> <out> [--native]" >&2; exit 2; }
+tool=$1
+[ -f "$TOOLS/$tool/tool.json" ] && [ -f "$TOOLS/$tool/build.sh" ] || { echo "no tool $tool in $TOOLS" >&2; exit 2; }
+mkdir -p "$2" && OUT=$(cd "$2" && pwd)
+NATIVE=
+[ "${3:-}" = --native ] && NATIVE=$OUT/native/$tool
+WORK=${WORK:-$OUT/work/$tool}
+PKG=$OUT/pkg/$tool
+rm -rf "$PKG" && mkdir -p "$WORK" "$PKG/bin"
+[ -z "$NATIVE" ] || { rm -rf "$NATIVE" && mkdir -p "$NATIVE"; }
+export TOOLS OUT WORK PKG NATIVE
+. "$TOOLS/common/toolchain.sh"
+setup_wasi_sdk
+setup_common
+# The tool's build: its sources into $WORK, its files into $PKG (bin/*.wasm, licenses/), the native build into $NATIVE.
+. "$TOOLS/$tool/build.sh"
+node "$TOOLS/common/pack.mjs" "$TOOLS/$tool" "$PKG" "$OUT"
