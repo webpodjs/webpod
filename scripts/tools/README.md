@@ -9,11 +9,12 @@ the manifest its runner reads, docs/host-exec.md). Each tool is a directory here
 | ripgrep | `@webpodjs/tool-ripgrep` | `rg` | 16.0.0 (git tag) | Unlicense OR MIT |
 | jq | `@webpodjs/tool-jq` | `jq` | 1.8.2 (release tarball) | MIT, ICU, BSD-2-Clause |
 | sqlite | `@webpodjs/tool-sqlite` | `sqlite3` | 3.54.1 (sqlite-autoconf) | public domain, Zlib |
-| coreutils | `@webpodjs/tool-coreutils` | `ls`, `cat`, `sort`, `sha256sum`,... (uutils, multicall) | 0.13.0 (git tag) | MIT |
+| coreutils | `@webpodjs/tool-coreutils` | `ls`, `cat`, `sort`, `sha256sum`, ... (uutils, multicall) | 0.13.0 (git tag) | MIT |
+| python | `@webpodjs/tool-python` | `python3`, `python` (CPython with zlib, bz2, lzma, sqlite3, decimal) | 3.15.2 (git tag) | PSF-2.0 and the libraries' |
 
 ```sh
-scripts/tools/build.sh <tool> <out> [--native] # <out>/webpodjs-tool-<name>-<version>.tgz, <out>/SHA256SUMS
-node scripts/tools/common/test.mjs <tool> <out> # its test.json, the wasm against the native build (--native)
+scripts/tools/build.sh <tool> <out> [--native]   # <out>/webpodjs-tool-<name>-<version>.tgz, <out>/SHA256SUMS
+node scripts/tools/common/test.mjs <tool> <out>  # its test.json, the wasm against the native build (--native)
 ```
 
 ## A tool's directory
@@ -21,7 +22,8 @@ node scripts/tools/common/test.mjs <tool> <out> # its test.json, the wasm agains
 - `tool.json`: the package's name (`@webpodjs/tool-<name>`), the upstream version and the recipe's revision (the
   package's version is `<version>-wp.<revision>`), the upstream source (a git tag and its commit, or a tarball and its
   sha256), what it bundles, its license (SPDX), how it differs from upstream's builds (`notes`, into its README) and
-  the manifest (`webpod`: abi, commands, needs; wpm's design).
+  the manifest (`webpod`: abi, commands, needs, shadow; wpm's, docs/host-exec.md "Tools (wpm)"), and `testRunner:
+  "wasmtime"` when node's own WASI cannot run the wasm (it crashes on some of CPython's work) for the native tests.
 - `build.sh`: sourced by `build.sh` with the toolchain set up (`common/toolchain.sh`): it fetches the source (checked
   against the pinned commit or sha256), builds it and puts the package's files in `$PKG`: `bin/*.wasm` and
   `licenses/` (upstream's license files, the bundled libraries', and for Rust tools `THIRD-PARTY.md`, the linked crates
@@ -36,8 +38,10 @@ toolchain, each wasm's sha256) and runs npm pack. Our packages have no npm depen
 
 ## What every build shares
 
-- **wasi-sdk** (34.0, the release's linux tarball, sha256-pinned) for C, and **Rust** (1.100.1 from rustup, target
-  wasm32-wasip1) for Rust tools; downloads are cached in `$TOOLS_CACHE` (`~/.cache/webpod-tools`) and checked at every use.
+- **wasi-sdk** (34.0, the release's linux tarball, sha256-pinned) for C, **Rust** (1.100.1 from rustup, target
+  wasm32-wasip1) for Rust tools, and **wasmtime** (51.0.0, sha256-pinned) where a build runs its own wasm (CPython's,
+  which also needs a python3 >= 3.11 to drive it); downloads are cached in `$TOOLS_CACHE` (`~/.cache/webpod-tools`) and
+  checked at every use.
 - **`common/crt-cwd.c`**, linked into every program: WASI preview 1 has no working directory (wasi-libc starts in
   "/"), so the program changes to `$PWD`, which the runner sets, before `main` (manifest `cwd: "chdir"`).
 - **`common/webpod-posix.c`**: what wasi-libc lacks that the tools call, answered as a system that cannot do it
@@ -52,5 +56,5 @@ update a new version (`-wp.1`). `.github/workflows/tools.yml` builds and tests e
 `scripts/tools/`) and keeps the tarballs as the run's artifact; publishing is by hand,
 `npm publish <tarball> --access public --tag latest` for each (`-wp.<n>` is a prerelease to npm, so the tag is needed).
 
-GPL software (git, pandoc,...) is only ever a package of its own, downloaded at run time, with its complete source
+GPL software (git, pandoc, ...) is only ever a package of its own, downloaded at run time, with its complete source
 (SOURCES.md, `webpod.source`), never part of webpod's Apache-2.0 packages.
