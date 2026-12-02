@@ -2,6 +2,7 @@
 // resolves to loopback (Chromium's resolver rules, WebKit's proxy) but host mode does not, as a real host would be.
 // INTERNET cases reach registry.npmjs.org (skipped with --no-internet).
 export const NETWORK = { routes: [{ host: "denied.test", via: "deny" }] };
+const lines = (...l) => l.join("\n") + "\n";
 
 export const netCases = (origin) => [
   { name: "net-lookup", args: ["-e", "const dns = require('dns'); dns.lookup('example.com', (e, a, f) => { dns.lookup('localhost', (e2, b) => console.log(/^198\\.18\\./.test(a), f, b)) })"], stdout: "true 4 127.0.0.1\n" },
@@ -38,6 +39,15 @@ export const netCases = (origin) => [
   { name: "net-loopback-https", args: ["-e", tlsScript(loopbackHttps)], stdout: "200 true from https\n" },
   // A client that does TLS itself (the guest's: curl, a guest node) gets a failed handshake, and the server says why.
   { name: "net-listen-tls-client-hello", args: ["-e", tlsScript(tlsClientHello)], stdout: "tlsClientError ERR_WEBPOD_HOST_UNSUPPORTED\nclient closed\n", stderr: /^webpod: a TLS client \(the guest's\?\) connected to a host mode TLS server/ },
+  //: the plaintext goes to a host process's TLS server only. Any other server of the pod's localhost (a proxy, a
+  // tunnel) would pass it on as it is: TLS to it is refused, and it never sees the plaintext.
+  { name: "net-loopback-tls-plain-server", args: ["-e", script(tlsToPlainServer)], stdout: "client ERR_WEBPOD_HOST_UNSUPPORTED\nserver saw the plaintext: false\n", stderr: /^webpod: unsupported: TLS to a server on the pod's localhost that is not a host process's TLS server/ },
+  // ... whose certificate its client checks as node does (the outputs are native node's): the chain against ca, the
+  // name; the server asked for a client certificate, which no client has.
+  { name: "net-loopback-https-verify", args: ["-e", tlsScript(loopbackVerify)], stdout: lines("noca error DEPTH_ZERO_SELF_SIGNED_CERT self-signed certificate", "ca 200 true null | false UNABLE_TO_GET_ISSUER_CERT", "mismatch error ERR_TLS_CERT_ALTNAME_INVALID Hostname/IP does not match certificate's altnames: Host: other.test. is not in the cert's altnames: DNS:localhost, IP Address:127.0.0.1", "insecure 200 false DEPTH_ZERO_SELF_SIGNED_CERT | false UNABLE_TO_GET_ISSUER_CERT", "ip 200 true null | false UNABLE_TO_GET_ISSUER_CERT") },
+  { name: "net-loopback-peer-certificate", args: ["-e", tlsScript(loopbackPeerCertificate)], stdout: lines('{"subject":{"CN":"localhost"},"issuer":{"CN":"localhost"},"subjectaltname":"DNS:localhost, IP Address:127.0.0.1","ca":true,"bits":256,"asn1Curve":"prime256v1","nistCurve":"P-256","valid_from":"Dec  1 22:31:56 2026 GMT","valid_to":"Nov  7 22:31:56 2126 GMT","fingerprint":"F9:64:92:DE:56:56:23:B4:21:96:68:BE:8D:C6:17:92:88:A9:2F:FC","fingerprint256":"C6:A4:B0:0C:C0:93:39:9B:8B:A2:5B:36:99:CA:CB:6D:45:71:A1:0D:F8:A9:36:0E:B5:DE:42:3A:7F:D5:40:65","fingerprint512":"EA:6E:A0:2B:82:02:82:B3:19:70:72:EF:8A:13:DD:C1:DC:61:2E:23:1E:1B:26:10:2B:39:EA:3D:BC:84:68:E8:D5:FC:F2:06:2F:73:2A:AF:1A:4A:12:9A:3D:FE:5A:61:90:84:82:66:BA:44:06:C7:EC:62:6E:5E:B4:E2:22:C3","serialNumber":"1C45CA6E075A397EA792A5503873547DF9CBEA2A"}', "415 65 true true") },
+  // A server that requires a client certificate (requestCert, rejectUnauthorized) fails every handshake.
+  { name: "net-loopback-client-cert-required", args: ["-e", tlsScript(clientCertRequired)], stdout: "server tlsClientError ERR_SSL_PEER_DID_NOT_RETURN_A_CERTIFICATE\nclient error\n" },
   { name: "net-listen-any-port", args: ["-e", script(listenAnyPort)], stdout: "true\n" },
   // Data the net Worker held while the socket was stopped (its buffer full, nobody reading) arrives inside read()'s
   // _read (readStart delivers it): node runs no nextTick in the middle of that read, which it would corrupt (yarn's
@@ -147,6 +157,50 @@ function tlsClientHello(key, cert) {
     const c = require("net").connect(3015, "localhost", () => c.write(Buffer.from([0x16, 0x03, 0x01, 0x00, 0x05, 1, 0, 0, 1, 0])));
     c.on("error", () => {}).on("close", () => console.log("client closed"));
   });
+}
+
+function tlsToPlainServer() {
+  const s = require("net").createServer((c) => {
+    let got = "";
+    c.on("data", (d) => (got += d)).on("error", () => {}).on("close", () => { console.log("server saw the plaintext:", got.includes("secret")); s.close(); });
+  }).listen(3016, () => {
+    const t = require("tls").connect({ host: "localhost", port: 3016, rejectUnauthorized: false }, () => t.end("secret"));
+    t.on("error", (e) => console.log("client", e.code));
+  });
+}
+
+function loopbackVerify(key, cert) {
+  const https = require("https");
+  const s = https.createServer({ key, cert, requestCert: true, rejectUnauthorized: false }, (q, r) => r.end(q.socket.authorized + " " + q.socket.authorizationError)).listen(3017, async () => {
+    const get = (o) => new Promise((res) => https.get({ host: "localhost", port: 3017, agent: false, ...o }, (r) => { let b = ""; r.on("data", (d) => (b += d)).on("end", () => res(r.statusCode + " " + r.socket.authorized + " " + r.socket.authorizationError + " | " + b)); }).on("error", (e) => res("error " + e.code + " " + e.message)));
+    console.log("noca", await get({}));
+    console.log("ca", await get({ ca: cert }));
+    console.log("mismatch", await get({ ca: cert, servername: "other.test" }));
+    console.log("insecure", await get({ rejectUnauthorized: false }));
+    console.log("ip", await get({ host: "127.0.0.1", ca: cert }));
+    s.close();
+  });
+}
+
+function loopbackPeerCertificate(key, cert) {
+  const tls = require("tls");
+  const s = tls.createServer({ key, cert }, (c) => c.end()).listen(3018, () => {
+    const t = tls.connect({ host: "localhost", port: 3018, ca: cert }, () => {
+      const c = t.getPeerCertificate(true);
+      const { raw, pubkey, issuerCertificate, ...rest } = c;
+      console.log(JSON.stringify(rest));
+      console.log(raw.length, pubkey.length, issuerCertificate === c, t.authorized);
+      t.destroy();
+      s.close();
+    });
+  });
+}
+
+function clientCertRequired(key, cert) {
+  const https = require("https");
+  const s = https.createServer({ key, cert, requestCert: true }, (q, r) => r.end("in"));
+  s.on("tlsClientError", (e) => console.log("server tlsClientError", e.code));
+  s.listen(3019, () => https.get({ host: "localhost", port: 3019, ca: cert, agent: false }, () => console.log("got in")).on("error", () => { console.log("client error"); s.close(); }));
 }
 
 function listenAnyPort() {

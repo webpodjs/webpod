@@ -163,7 +163,7 @@ resolve in the guest's DNS (fake IPs). Loopback is refused (localhost is not the
 
 On the port, the process sends `{ type: "lookup", id, host }` (answered `{ type: "lookup", id, address }`, IPv4),
 `{ type: "connect", id, address, port }` (answered `connected`, or `reset` with a reason), `{ type: "tls", id,
-servername }` before any data (answered `{ type: "tls", id, error? }`), `{ type: "data", id, data }`, `{ type: "end", id }`
+servername }` before any data (answered `{ type: "tls", id, error? }`, below), `{ type: "data", id, data }`, `{ type: "end", id }`
 (FIN) and `{ type: "close", id }` (destroy); it acknowledges what it took with `{ type: "ack", id, bytes }` (at most
 1 MiB is unacknowledged). This Worker sends `{ type: "data", id, data }`, `{ type: "end", id }` and
 `{ type: "reset", id, reason }`.
@@ -196,8 +196,12 @@ TLS is not done in the process (design §7.1): after `tls`, the connection carri
 plaintext of TLS, which is handled as intercepted HTTPS (the browser checks the certificate). TLS that does not carry
 HTTP, TLS whose route is a relay (which needs the TLS bytes) and STARTTLS are refused, the reason starting with
 `unsupported`.
-On a connection to the pod's localhost joined to a host listener, `tls` is answered at once: both ends carry
-plaintext (a host process's TLS server takes it as TLS, M3); to the guest's localhost it is refused.
+On a connection to the pod's localhost joined to a host listener, `tls` is answered at once when that listener is a
+TLS server (https, tls, http2's secure server), whose process sent `{ type: "tls-listen", port, certs }` after its
+listen: both ends carry plaintext (that server takes it as TLS, M3), and the answer is `{ type: "tls", id, local: true,
+certs }`, the server's certificate chain (DER, or null) for the client to check as node would. To any other listener
+(a proxy or a port forwarder, which would pass the plaintext on, to the network too) and to the guest's localhost it
+is refused.
 
 ## The pod CA
 
