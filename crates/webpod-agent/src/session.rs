@@ -13,7 +13,8 @@ use std::thread;
 
 use webpod_agent_proto::{
     DEFAULT_WINDOW, ExitStatus, GuestMsg, HostMsg, MAX_CHUNK, OUTPUT_FRAME_HEADER, OutputStream,
-    PROTOCOL_VERSION, SpawnRequest, finish_output_frame, read_message, write_message,
+    PROTOCOL_VERSION, ReadFrame, SpawnRequest, finish_output_frame, read_message_or_skip,
+    write_message,
 };
 
 use crate::ca;
@@ -116,8 +117,16 @@ pub fn run<R: Read, W: Write + Send + 'static>(mut reader: R, writer: W) -> io::
     let procs: Procs = Arc::default();
     let watches = Watches::default();
     let result = loop {
-        match read_message::<HostMsg, _>(&mut reader) {
-            Ok(Some(msg)) => handle(msg, &procs, &watches, &out),
+        match read_message_or_skip::<HostMsg, _>(&mut reader) {
+            Ok(Some(ReadFrame::Message(msg))) => handle(msg, &procs, &watches, &out),
+            // The session goes on (its processes too): what the frame asked for goes unanswered.
+            Ok(Some(ReadFrame::Skipped(why))) => {
+                eprintln!("webpod-agent: skipped {why}");
+                out.send(GuestMsg::Error {
+                    message: format!("skipped {why}"),
+                })
+                .ok();
+            }
             Ok(None) => break Ok(()),
             Err(e) => break Err(e),
         }

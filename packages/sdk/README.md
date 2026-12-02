@@ -61,7 +61,8 @@ await pod.dispose(); // further calls fail with DISPOSED
 ```
 
 Errors are `WebPodError` with a `code` (`ENOENT`, `EEXIST`, `ENOTDIR`, `EISDIR`, `ENOTEMPTY`, `EINVAL`,
-`ENOSPC` (storage full), `ENGINE_UNAVAILABLE`, `UNSUPPORTED`, `DISPOSED`).
+`ENOSPC` (storage full), `ENGINE_UNAVAILABLE`, `UNSUPPORTED`, `DISPOSED`, `AGENT_RESTARTED`: the guest agent
+started a new session, the processes it ran ended, and the pod runs nothing more: boot it again).
 
 Isolation: `isolation: "auto"` (default) picks `iso` when `crossOriginIsolated` and `noiso` otherwise
 (`cpus > 1` requires `iso`); `"require"` fails without isolation. For hosts that cannot send

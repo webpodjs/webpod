@@ -39,6 +39,53 @@ test("hello and exec", { skip }, () =>
     assert.deepEqual(r, { code: 3, signal: null, stdout: "out\n", stderr: "err\n" });
   }));
 
+test("an agent that starts a new session: what waits for the old one fails with AGENT_RESTARTED", async () => {
+  // A fake agent: its hello, a spawn it starts (Spawned), then another hello (a new session: it restarted).
+  const te = new TextEncoder();
+  const frame = (bytes) => { const f = new Uint8Array(4 + bytes.length); new DataView(f.buffer).setUint32(0, bytes.length, true); f.set(bytes, 4); return f; };
+  const hello = () => { const name = te.encode("webpod-agent 0.0.0 test"); const b = new Uint8Array(1 + 2 + 4 + name.length); const v = new DataView(b.buffer); v.setUint8(0, 0x81); v.setUint16(1, 1, true); v.setUint32(3, name.length, true); b.set(name, 7); return frame(b); };
+  const spawned = (id, pid) => { const b = new Uint8Array(9); const v = new DataView(b.buffer); v.setUint8(0, 0x82); v.setUint32(1, id, true); v.setUint32(5, pid, true); return frame(b); };
+  let toSdk;
+  const readable = new ReadableStream({ start: (c) => void (toSdk = c) });
+  const sent = [];
+  const decoder = new FrameDecoder();
+  const writable = new WritableStream({ write: (chunk) => { decoder.push(chunk); for (let b = decoder.next(); b; b = decoder.next()) sent.push(b[0]); } });
+  toSdk.enqueue(hello());
+  const backend = await createAgentBackend({ transport: { readable, writable } });
+  const pod = await Pod.boot({ backend });
+  const running = pod.exec("sleep", ["60"]);
+  while (!sent.includes(0x02)) await new Promise((r) => setTimeout(r, 5));
+  toSdk.enqueue(spawned(1, 42));
+  toSdk.enqueue(hello());
+  await assert.rejects(running, (e) => e instanceof WebPodError && e.code === "AGENT_RESTARTED");
+  await assert.rejects(pod.exec("true"), (e) => e.code === "AGENT_RESTARTED");
+  await pod.dispose();
+});
+
+test("after a Resume, the agent's answer to it is no restart", async () => {
+  const te = new TextEncoder();
+  const frame = (bytes) => { const f = new Uint8Array(4 + bytes.length); new DataView(f.buffer).setUint32(0, bytes.length, true); f.set(bytes, 4); return f; };
+  const hello = () => { const name = te.encode("webpod-agent 0.0.0 test"); const b = new Uint8Array(7 + name.length); const v = new DataView(b.buffer); v.setUint8(0, 0x81); v.setUint16(1, 1, true); v.setUint32(3, name.length, true); b.set(name, 7); return frame(b); };
+  const spawned = (id, pid) => { const b = new Uint8Array(9); const v = new DataView(b.buffer); v.setUint8(0, 0x82); v.setUint32(1, id, true); v.setUint32(5, pid, true); return frame(b); };
+  const exited = (id, code) => { const b = new Uint8Array(10); const v = new DataView(b.buffer); v.setUint8(0, 0x86); v.setUint32(1, id, true); v.setUint8(5, 0); v.setInt32(6, code, true); return frame(b); };
+  let toSdk;
+  const readable = new ReadableStream({ start: (c) => void (toSdk = c) });
+  const sent = [];
+  const decoder = new FrameDecoder();
+  const writable = new WritableStream({ write: (chunk) => { decoder.push(chunk); for (let b = decoder.next(); b; b = decoder.next()) sent.push(b[0]); } });
+  // The agent's own new session says hello, then answers the Resume with another.
+  toSdk.enqueue(hello());
+  const backend = await createAgentBackend({ transport: { readable, writable }, resume: true });
+  toSdk.enqueue(hello());
+  const pod = await Pod.boot({ backend });
+  const r = pod.exec("true");
+  while (!sent.includes(0x02)) await new Promise((res) => setTimeout(res, 5));
+  toSdk.enqueue(spawned(1, 42));
+  toSdk.enqueue(exited(1, 0));
+  assert.equal((await r).code, 0);
+  await pod.dispose();
+});
+
 test("env, cwd and pid (RT-013)", { skip }, () =>
   withPod(async (pod) => {
     const r = await pod.exec("sh", ["-c", 'echo "$FOO"; pwd'], { env: { FOO: "a b" }, cwd: "/tmp" });
