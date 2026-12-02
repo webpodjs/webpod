@@ -82,6 +82,15 @@ every commit.
   own files. Previews on a preview origin that previews share, and on the app's origin, keep the
   prefix (`docs/deploy.md`, "Paths in a preview").
 
+### Fixed
+
+- **Host processes: watchers see a file renamed over another**: `sed -i` and editors
+  that save through a temporary file rename it over the file. `fs.watch` of that file now reports it
+  as inotify does (the watch was the old file's: `change`, then `rename`), node's recursive watch
+  its change, and the @parcel/watcher substitute, now on the mount's events instead of node's
+  recursive watch, a create of the file's name, as its native inotify backend: Angular 22's
+  `ng serve` rebuilds after such an edit.
+
 ## v0.2.1 (2026-12-02)
 
 A fix release for host processes and the `node` images. In the guest, `next build` and `next dev`
