@@ -177,6 +177,13 @@ every commit.
   own name: `fs.existsSync('link/f')` stayed false after `fs.writeFileSync('dir/f')`, a read of `link/f` failed
   with ENOENT. Those entries are dropped at the process's next change now.
 
+- **Host processes: a name below a file is ENOTDIR**: `fs.statSync('index.js/x')` failed
+  with EACCES, and `fs.openSync` and `fs.readFileSync` of such a path with ENOENT, when the file was not
+  executable (for root's processes too): the workspace's 9P server checked a host session's permission
+  to search the file before it found that the file is no directory. ENOTDIR comes first now, as in
+  Linux's path walk (resolve's `isFile` takes ENOENT and ENOTDIR for "not there" and threw the EACCES).
+  The fix is in the FS Worker.
+
 - **A host process writing thousands of files no longer ends the guest agent's session**:
   the workspace's changes go to the guest's replay in batches, and the one of `npm ci` replacing a
   large `node_modules` (16k paths, 1.6 MB) was above the agent's frame limit: the agent ended its
