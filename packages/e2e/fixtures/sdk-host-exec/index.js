@@ -57,6 +57,12 @@ async function memoryServer(list) {
 async function boot(server, hostExec) {
   const mem = createMemoryBackend();
   await mem.fs.mkdir("/workspace", { recursive: true });
+  // The guest's shell, which a host process's spawn of a program it has not got looks for there first (guest-which):
+  // the memory backend runs it as any command it has no builtin of (127, "not found"), a shell's answer to one.
+  await mem.fs.mkdir("/bin", { recursive: true });
+  await mem.fs.writeFile("/bin/sh", "", { mode: 0o755 });
+  // ... and the cases' directories, a guest child's cwd.
+  for (const c of list) await mem.fs.mkdir("/workspace/" + c.name, { recursive: true });
   const backend = { fs: mem.fs, spawn: (r) => mem.spawn(r), dispose: () => mem.dispose(), hostSessions: server.sessions };
   const sources = new URLSearchParams(location.search).get("sources") === "0" ? { sources: false } : {};
   return Pod.boot({ backend, hostExec: { node: true, workerUrl, ...sources, ...hostExec } });

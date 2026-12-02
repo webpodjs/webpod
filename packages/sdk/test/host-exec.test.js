@@ -593,6 +593,20 @@ test("process.kill of another pid: the table's processes, none above the host pi
   await pod.dispose();
 });
 
+test("a child killed before its Worker was up: kill(pid, 0) is ESRCH after its parent's kill; another's kill tells its parent", async () => {
+  const { pod } = await boot({ pool: 0 });
+  const hang = ["node", "-e", JSON.stringify([["hang"]])];
+  const own = await pod.exec("node", js(["spawnKill", hang, "own"]));
+  assert.equal(JSON.parse(own.stdout.trim()).errno, 3);
+  // Another process's kill of it: 0, and its parent hears of its end (child-exit), as of a running one.
+  const other = await pod.exec("node", js(["spawnKill", hang, "other"], ["await"]));
+  const [answer, told] = other.stdout.trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(answer.errno, 0);
+  assert.equal(told.type, "child-exit");
+  assert.equal(told.signal, "SIGTERM");
+  await pod.dispose();
+});
+
 test("guest-which: whether the guest has a program at one of its PATH's paths (else the spawn is ENOENT)", async () => {
   const be = backend();
   await be.fs.mkdir("/usr/bin", { recursive: true });

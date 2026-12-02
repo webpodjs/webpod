@@ -240,8 +240,8 @@ export class HostExecController implements HostExecSide {
   readonly #table = new Map<number, Entry>();
   /** pids reaped or killed before their Worker was up. */
   readonly #gone = new Set<number>();
-  /** pids of the children being started (spawn received, not in the table yet). */
-  readonly #starting = new Set<number>();
+  /** The children being started (spawn received, not in the table yet): pid -> its parent's Worker. */
+  readonly #starting = new Map<number, HostWorker>();
   /** The first host pid (hostPidBase): any pid below is the guest's. */
   #pidBase = HOST_PID_BASE;
   readonly #queue: (() => void)[] = [];
@@ -741,7 +741,7 @@ export class HostExecController implements HostExecSide {
   #onWorker(rec: HostWorker, m: WorkerToPage): void {
     switch (m.type) {
       case "spawn":
-        this.#starting.add(m.pid);
+        this.#starting.set(m.pid, rec);
         return void this.#child(m, m.port, rec)
           .catch((e) => this.#log("warn", `host-exec: spawn ${m.argv.join(" ")}: ${(e as Error).message}`))
           .finally(() => this.#starting.delete(m.pid));
@@ -1128,8 +1128,15 @@ export class HostExecController implements HostExecSide {
       }
       return 0;
     }
-    if (this.#starting.has(pid)) {
-      if (m.signal) this.#gone.add(pid);
+    const parent = this.#starting.get(pid);
+    if (parent) {
+      // Killed or reaped before its Worker was up: gone, as its parent saw it end.
+      if (this.#gone.has(pid)) return ESRCH;
+      if (m.signal) {
+        // Ended once it is up (#gone); its parent is told now, as of a table's process.
+        this.#gone.add(pid);
+        if (!parent.dead) parent.w.postMessage({ type: "child-exit", pid, signal: m.signal });
+      }
       return 0;
     }
     const killPid = this.#backend.killPid;
