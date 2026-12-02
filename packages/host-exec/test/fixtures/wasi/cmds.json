@@ -1,0 +1,41 @@
+[
+ {
+  "name": "pipe-jq",
+  "args": [
+   "pipe.cjs",
+   "jq"
+  ],
+  "timeoutMs": 120000
+ },
+ {
+  "name": "pipe-sqlite",
+  "args": [
+   "pipe.cjs",
+   "sqlite"
+  ],
+  "timeoutMs": 120000
+ },
+ {
+  "name": "git",
+  "args": [
+   "git.cjs"
+  ],
+  "timeoutMs": 240000
+ },
+ {
+  "name": "rg",
+  "args": [
+   "rg.cjs"
+  ],
+  "timeoutMs": 120000
+ },
+ {
+  "name": "python-stdin",
+  "args": [
+   "pipe.cjs",
+   "python"
+  ],
+  "timeoutMs": 200000,
+  "compare": "code"
+ }
+]

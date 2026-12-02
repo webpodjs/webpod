@@ -434,6 +434,11 @@ async function boot(m) {
   // Asynchronous reads of fd 0 wait for data or EOF without blocking (impl-fs.js).
   host.stdinBlocked = () => !!stdinPipe && stdinPipe.available() === 0 && !stdinPipe.closed();
   host.readStdin = (buf) => stdinPipe ? stdinPipe.read(buf, true) : 0;
+  // WASI's stdin (impl-wasi.js): waits at most ms for data or the end (true: readable now), what is there, whether it
+  // ended; without a stdin pipe it is at its end.
+  host.waitStdin = (ms) => { if (!stdinPipe) return true; if (host.stdinBlocked()) wantStdin(65536); return stdinPipe.wait(ms); };
+  host.stdinAvailable = () => stdinPipe?.available() ?? 0;
+  host.stdinClosed = () => !stdinPipe || stdinPipe.closed();
   host.whenStdin = (cb, bytes = 65536) => {
     const i = new Int32Array(host.stdin, 0, 4);
     if (host.stdinBlocked()) wantStdin(bytes);

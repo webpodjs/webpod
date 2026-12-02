@@ -214,6 +214,10 @@ every commit.
 
 ### Fixed
 
+- **Host processes: a WASI program's stdin**: `node:wasi`'s stdin was always at its end:
+  `echo '{"a":1}' | jq.a` printed nothing, sqlite3's shell and CPython's `input()` read nothing. It is the
+  process's now, a read waiting for data or the end as a pipe's, and `poll_oneoff` waiting for it.
+
 - **A guest agent that restarts no longer leaves the pod hanging**: when the agent's
   session ended (at a frame it could not read, as from an older SDK, or a crash), it killed the
   processes it ran, and its next session could not open the agent's port while a thread of the last
