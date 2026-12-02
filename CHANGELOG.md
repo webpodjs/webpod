@@ -146,9 +146,10 @@ every commit.
   `jest-worker`: its test files run in `vm` contexts) to the guest; `AsyncLocalStorage` across
   `await` and ES module graphs with an import cycle fall back to it too. Host processes have no `vm`
   contexts before 0.3.0, and a tool that catches the error does not fall back: vitest's `jsdom`
-  environment fails on the host (its `happy-dom` one works), so use `happy-dom` or list `vitest` in
-  the project's `.webpod/host-exec.json` to run such tests in the guest. Host processes and the
-  guest's processes cannot connect to each other's unix sockets.
+  environment fails on the host (its `happy-dom` one works), so use `happy-dom`; listing `vitest` in
+  the project's `.webpod/host-exec.json` runs it in the guest, where a `jsdom` worker can take
+  longer to start than vitest's 60 s (`Timeout waiting for worker to respond`). Host processes and
+  the guest's processes cannot connect to each other's unix sockets.
 - **Host processes: sass-embedded runs its compiler in the guest**: its compiler is a native
   program (Dart Sass on the Dart VM), which a host process starts in the guest, so sass-embedded
   works more slowly than `sass` (Playwright's Chromium: a vite build with one SCSS file takes
