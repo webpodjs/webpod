@@ -1,9 +1,12 @@
 // process.dlopen (design §10): a native addon cannot load in host mode, so known napi-rs / wasm-bindgen
-// addons are replaced by the same version of their wasm build (substitutes.js NAPI, fetched into its cache on
-// first use: host.wasmPackage); any other .node is HostUnsupported. The user's node_modules and lockfile stay
-// untouched, so regular node still loads the native .node.
+// addons are replaced by the same version of their wasm build (substitutes.js NAPI, and any napi-rs platform
+// package's <name>-wasm32-wasi: napiRsWasm), found next to the addon in node_modules or fetched into the cache on first
+// use (host.wasmPackage); any other .node is HostUnsupported. All of it is synchronous, in dlopen: a substitute that
+// loads leaves the process on the host whatever it did before (an addon required lazily, after a server listens or
+// output was written, would otherwise end with 70). The user's node_modules and lockfile stay untouched, so regular
+// node still loads the native .node.
 import { impls } from "./impls.js";
-import { NAPI } from "./substitutes.js";
+import { NAPI, NAPI_THREADS_NODE, napiRsWasm } from "./substitutes.js";
 
 const base = impls.process_methods;
 impls.process_methods = (ctx, b, ref) => {
@@ -12,20 +15,68 @@ impls.process_methods = (ctx, b, ref) => {
   const vfs = ctx.host.vfs;
   const td = new TextDecoder();
   const readText = (path) => { const fd = vfs.open(path, 0, 0); try { return td.decode(vfs.readAll(fd)); } finally { vfs.close(fd); } };
+  const readJson = (path) => { try { return JSON.parse(readText(path)); } catch { return null; } };
+  const dirOf = (p) => p.slice(0, p.lastIndexOf("/")) || "/";
   const fail = (filename, why) => {
     const e = ctx.unsupported?.("native addon " + filename + ": " + why) ?? new Error("webpod: native addon " + filename + " cannot load in host mode: " + why + " (WEBPOD_NODE=guest runs it on regular node)");
     e.code ??= "ERR_DLOPEN_FAILED";
     return e;
   };
-  out.dlopen = (module, filename) => {
+  // The package the addon is in: the nearest package.json above it, inside node_modules.
+  const ownerOf = (filename) => {
+    for (let d = dirOf(filename); d.includes("/node_modules/"); d = dirOf(d)) {
+      const pj = readJson(d + "/package.json");
+      if (pj?.name) return { dir: d, pj };
+    }
+    return null;
+  };
+  // <pkg>@<version> installed where node would find it from dir (npm installs a wasm32-wasi build that has no "cpu"
+  // field, @tailwindcss/oxide-wasm32-wasi with its bundled runtime), else null.
+  const installed = (dir, pkg, version) => {
+    for (let d = dir; ; d = dirOf(d)) {
+      const at = (d === "/" ? "" : d) + "/node_modules/" + pkg;
+      if (readJson(at + "/package.json")?.version === version) return at;
+      if (d === "/") return null;
+    }
+  };
+  // What replaces the addon: { pkg, version, entry, loader } or { reason }.
+  const substituteOf = (filename) => {
+    const owner = ownerOf(filename);
     const hit = NAPI.find(([re]) => re.test(filename));
-    if (!hit) throw fail(filename, "no wasm substitute");
-    const [, pkg, entry, loader] = hit;
-    const { version } = JSON.parse(readText(filename.slice(0, filename.lastIndexOf("/")) + "/package.json"));
-    const got = ctx.host.wasmPackage(pkg, version);
-    if (!got.dir) throw fail(filename, got.reason);
-    const path = got.dir + "/" + entry;
-    module.exports = loader === "napi-rs" ? loadNapiRs(ctx, Module(), path, readText) : loader === "lightningcss" ? loadLightningcss(ctx, Module(), path, readText) : Module()._load(path, null, false);
+    if (hit) {
+      const [, pkg, entry, loader] = hit;
+      if (!pkg) return { reason: "no wasm substitute (the package loads its own wasm build)" };
+      const version = readJson(dirOf(filename) + "/package.json")?.version ?? owner?.pj.version;
+      return version ? { pkg, version, entry, loader, from: dirOf(filename) } : { reason: "no version for " + filename };
+    }
+    const pkg = owner && napiRsWasm(owner.pj.name);
+    if (!pkg) return { reason: "no wasm substitute" };
+    return { pkg, version: owner.pj.version, loader: "napi-rs", from: owner.dir };
+  };
+  // How a napi-rs substitute runs its wasm threads (NAPI_THREADS): WEBPOD_NAPI_THREADS=web|node for all of them.
+  const threadsOf = (pkg) => ctx.host.env.WEBPOD_NAPI_THREADS || (NAPI_THREADS_NODE.includes(pkg) ? "node" : "web");
+  out.dlopen = (module, filename) => {
+    const sub = substituteOf(filename);
+    if (sub.reason) throw fail(filename, sub.reason);
+    let dir = installed(sub.from, sub.pkg, sub.version);
+    if (!dir) {
+      const got = ctx.host.wasmPackage(sub.pkg, sub.version);
+      if (!got.dir) throw fail(filename, got.reason);
+      dir = got.dir;
+    }
+    const entry = sub.entry ?? readJson(dir + "/package.json")?.main;
+    if (!entry) throw fail(filename, sub.pkg + "@" + sub.version + " has no main");
+    const path = dir + "/" + entry.replace(/^\.\//, "");
+    ctx.host.trace?.("napi", filename + " -> " + path);
+    if (sub.loader === "napi-rs" && !/\.wasi\.cjs$/.test(path)) throw fail(filename, sub.pkg + "@" + sub.version + "'s main is not a napi-rs node loader (" + entry + ")");
+    try {
+      module.exports = sub.loader === "napi-rs" ? loadNapiRs(ctx, Module(), path, readText, readJson, threadsOf(sub.pkg) === "node") : sub.loader === "lightningcss" ? loadLightningcss(ctx, Module(), path, readText) : Module()._load(path, null, false);
+    } catch (e) {
+      // A loader that is not what loadNapiRs knows, or a thread script it cannot link: the program goes to regular
+      // node (not a crash of the program's).
+      if (e?.webpodSubstitute) throw fail(filename, e.message);
+      throw e;
+    }
   };
   return out;
 };
@@ -64,32 +115,119 @@ function loadLightningcss(ctx, Module, path, readText) {
 // napi-rs's generated loader for node (<name>.wasi.cjs) runs the addon on node:wasi (ours: impl-wasi.js) and
 // its threads on node:worker_threads, each thread a node Worker running wasi-worker.mjs with node's own WASI.
 // Here a thread is a Web Worker (ctx.host.threadWorker) running the package's browser thread script
-// (wasi-worker-browser.mjs, self-contained), whose WASI proxies file system calls to this thread with the
+// (wasi-worker-browser.mjs, linked: linkModule), whose WASI proxies file system calls to this thread with the
 // emnapi fs-proxy protocol; they are served by this process's fs module. The loader source is patched in
-// two places (worker_threads, and the onCreateWorker message hook), line numbers kept.
-function loadNapiRs(ctx, Module, path, readText) {
+// two places (worker_threads, and the onCreateWorker message hook), line numbers kept. Both generations of the
+// template are known: napi-rs 3.0-3.4's (@tailwindcss/oxide) and the later one with crash reporting (rolldown,
+// oxc-*, unrs-resolver, @rspack/binding); the runtime (@napi-rs/wasm-runtime, emnapi) is the package's own,
+// bundled or in its node_modules.
+function loadNapiRs(ctx, Module, path, readText, readJson, nodeThreads) {
   const dir = path.slice(0, path.lastIndexOf("/"));
+  const unexpected = (what) => Object.assign(new Error("unexpected napi-rs loader " + path + " (" + what + ")"), { webpodSubstitute: true });
   let src = readText(path);
-  const hook = /worker\.onmessage = \(\{ data \}\) => \{\s*__wasmCreateOnMessageForFsProxy\(__nodeFs\)\(data\);\s*\};/;
-  if (!src.includes('require("node:worker_threads")') || !hook.test(src)) throw new Error("webpod: unexpected napi-rs loader " + path);
-  if (!src.includes('require("node:wasi")')) throw new Error("webpod: unexpected napi-rs loader " + path);
-  src = src.replace('require("node:worker_threads")', "__webpod_threads").replace('require("node:wasi")', "__webpod_threads.wasi").replace(hook, (m) => "worker.__webpodFsProxy = __wasmCreateOnMessageForFsProxy(__webpod_threads.fs(__nodeFs));" + "\n".repeat(m.split("\n").length - 1));
-  const threads = napiRsThreads(ctx, readText(dir + "/wasi-worker-browser.mjs"));
+  const threadsReq = /require\((["'])node:worker_threads\1\)/, wasiReq = /require\((["'])node:wasi\1\)/;
+  const hook = /worker\.onmessage = \(\{ data \}\) => \{\s*__wasmCreateOnMessageForFsProxy\(__nodeFs\)\(data\);?\s*\};?/;
+  if (!threadsReq.test(src)) throw unexpected("no node:worker_threads");
+  if (!wasiReq.test(src)) throw unexpected("no node:wasi");
+  if (!hook.test(src)) throw unexpected("no fs proxy hook");
   // node:wasi without its ExperimentalWarning: the WASI here is an implementation detail of the substitute (the
   // native addon prints nothing). Node warns once per feature, so a program's own node:wasi stays silent too.
   const emitWarning = ctx.process.emitWarning;
+  let wasi;
   ctx.process.emitWarning = () => {};
-  try { threads.wasi = ctx.requireBuiltin("wasi"); } finally { ctx.process.emitWarning = emitWarning; }
+  try { wasi = ctx.requireBuiltin("wasi"); } finally { ctx.process.emitWarning = emitWarning; }
   const key = Symbol.for("webpod.napi-rs.threads");
+  if (nodeThreads) {
+    globalThis[key] = { wasi, Worker: napiRsNodeWorker(ctx), module: (p, read) => wasmModuleOf(ctx, p, read) };
+    return finish(src.replace(threadsReq, "__webpod_threads").replace(wasiReq, "__webpod_threads.wasi"));
+  }
+  src = src.replace(threadsReq, "__webpod_threads").replace(wasiReq, "__webpod_threads.wasi").replace(hook, (m) => "worker.__webpodFsProxy = __wasmCreateOnMessageForFsProxy(__webpod_threads.fs(__nodeFs));" + "\n".repeat(m.split("\n").length - 1));
+  let threadScript;
+  try { threadScript = linkModule(ctx, dir + "/wasi-worker-browser.mjs", readText, readJson, true); }
+  catch (e) { throw Object.assign(new Error("its thread script: " + (e?.message ?? e)), { webpodSubstitute: true }); }
+  const threads = napiRsThreads(ctx, threadScript);
+  threads.wasi = wasi;
   globalThis[key] = threads;
-  // The addon's Module from the shared cache (emnapi takes a Module as well as bytes).
-  const wasmRead = "const __wasmFile = __nodeFs.readFileSync(__wasmFilePath);";
-  if (src.includes(wasmRead)) { threads.module = (p, read) => wasmModuleOf(ctx, p, read); src = src.replace(wasmRead, "const __wasmFile = __webpod_threads.module(__wasmFilePath, () => __nodeFs.readFileSync(__wasmFilePath));"); }
-  src = "const __webpod_threads = globalThis[Symbol.for(\"webpod.napi-rs.threads\")];" + src;
-  const exports = compilePatched(ctx, Module, path, src);
-  // The loader stamps its target on the exports; the package's own loader stamps the native one it asked for.
-  if (exports.__napiBindingTarget === "wasm32-wasi") delete exports.__napiBindingTarget;
-  return exports;
+  threads.module = (p, read) => wasmModuleOf(ctx, p, read);
+  return finish(src);
+
+  function finish(src) {
+    // The addon's Module from the shared cache (emnapi takes a Module as well as bytes).
+    src = src.replaceAll("__nodeFs.readFileSync(__wasmFilePath)", "__webpod_threads.module(__wasmFilePath, () => __nodeFs.readFileSync(__wasmFilePath))");
+    src = "const __webpod_threads = globalThis[Symbol.for(\"webpod.napi-rs.threads\")];" + src;
+    const exports = compilePatched(ctx, Module, path, src);
+    // The loader stamps its target on the exports; the package's own loader stamps the native one it asked for.
+    if (exports.__napiBindingTarget === "wasm32-wasi") delete exports.__napiBindingTarget;
+    return exports;
+  }
+}
+
+// worker_threads' Worker for napiRsThreads "node": the thread script (wasi-worker.mjs) as node runs it, its
+// node:wasi's ExperimentalWarning silenced (the native addon prints nothing).
+function napiRsNodeWorker(ctx) {
+  const { Worker } = ctx.requireBuiltin("worker_threads");
+  const { pathToFileURL } = ctx.requireBuiltin("url");
+  return class extends Worker {
+    constructor(file, options) {
+      const url = JSON.stringify(pathToFileURL(String(file)).href);
+      super("const w = process.emitWarning; process.emitWarning = () => {}; import(" + url + ").finally(() => { process.emitWarning = w; });", { ...options, eval: true });
+    }
+  };
+}
+
+// An ES module for a Web Worker of this process: its static imports (import ... from, export ... from, import "x")
+// resolved as node would for import (relative paths, node_modules packages with their "exports" import / default
+// conditions, else module / main) and each linked as a blob: URL (ctx.host.blobModule), once per file. Returns the
+// entry's source (entry) or URL. The thread scripts of napi-rs packages import @napi-rs/wasm-runtime (and through it
+// emnapi, @tybys/wasm-util and memfs's browser build); rolldown's is one self-contained file.
+const linked = new Map();
+function linkModule(ctx, file, readText, readJson, entry = false, stack = []) {
+  if (!entry && linked.has(file)) return linked.get(file);
+  if (stack.includes(file)) throw new Error("import cycle through " + file);
+  const isFile = (p) => { try { return !ctx.host.vfs.stat(p, true).isDir; } catch { return false; } };
+  const dirOf = (p) => p.slice(0, p.lastIndexOf("/")) || "/";
+  const norm = (p) => { const out = []; for (const c of p.split("/")) { if (c === "..") out.pop(); else if (c && c !== ".") out.push(c); } return "/" + out.join("/"); };
+  const withExt = (p) => [p, p + ".js", p + ".mjs", p + "/index.js", p + "/index.mjs"].find(isFile);
+  const conditions = (t) => {
+    if (typeof t === "string") return t;
+    if (Array.isArray(t)) { for (const x of t) { const r = conditions(x); if (r) return r; } return null; }
+    if (t && typeof t === "object") for (const [k, v] of Object.entries(t)) if (k === "import" || k === "default") { const r = conditions(v); if (r) return r; }
+    return null;
+  };
+  const resolve = (spec, from) => {
+    if (spec.startsWith("./") || spec.startsWith("../") || spec.startsWith("/")) return withExt(norm(spec.startsWith("/") ? spec : dirOf(from) + "/" + spec));
+    const m = /^((?:@[^/]+\/)?[^/]+)(\/.*)?$/.exec(spec);
+    if (!m) return null;
+    for (let d = dirOf(from); ; d = dirOf(d)) {
+      const at = (d === "/" ? "" : d) + "/node_modules/" + m[1], pj = readJson(at + "/package.json");
+      if (pj) {
+        const sub = "." + (m[2] ?? "");
+        if (pj.exports !== undefined) {
+          const ex = typeof pj.exports === "string" || Array.isArray(pj.exports) || !Object.keys(pj.exports).some((k) => k.startsWith(".")) ? { ".": pj.exports } : pj.exports;
+          const t = conditions(ex[sub]);
+          return t ? withExt(norm(at + "/" + t)) : null;
+        }
+        return withExt(norm(at + "/" + (m[2] ? m[2].slice(1) : pj.module ?? pj.main ?? "index.js")));
+      }
+      if (d === "/") return null;
+    }
+  };
+  // The import specifiers' positions from node's own acorn (a bundle's text can look like an import statement); a
+  // file without a line that starts with import or export has none (rolldown's 1 MB script: no 200 ms parse).
+  let src = readText(file);
+  const sources = !/^[ \t]*(?:import|export)\b/m.test(src) ? [] : ctx.requireBuiltin("internal/deps/acorn/acorn/dist/acorn")
+    .parse(src, { ecmaVersion: "latest", sourceType: "module" }).body
+    .filter((n) => (n.type === "ImportDeclaration" || n.type === "ExportAllDeclaration" || n.type === "ExportNamedDeclaration") && n.source)
+    .map((n) => n.source);
+  for (const n of sources.reverse()) {
+    const to = resolve(n.value, file);
+    if (!to) throw new Error("cannot resolve " + n.value + " from " + file);
+    src = src.slice(0, n.start) + JSON.stringify(linkModule(ctx, to, readText, readJson, false, [...stack, file])) + src.slice(n.end);
+  }
+  if (entry) return src;
+  const url = ctx.host.blobModule(src);
+  linked.set(file, url);
+  return url;
 }
 
 // What the napi-rs loader takes from node:worker_threads: Worker, with node's event API over a Web Worker.

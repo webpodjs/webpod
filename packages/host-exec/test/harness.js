@@ -87,10 +87,10 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
     await ready;
   }
   const pids = new SharedArrayBuffer(4);
-  Atomics.store(new Int32Array(pids), 0, 1000);
+  // As the SDK's (HOST_PID_BASE): above every pid the guest's kernel hands out.
+  Atomics.store(new Int32Array(pids), 0, 32768);
   const kids = new Map();
   const workers = new Set();
-  let netIds = 0;
   // Compiled wasm Modules the processes report, handed to every process started later (as the SDK's controller).
   const wasmModules = {};
   const traces = [];
@@ -99,11 +99,10 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
   const startNode = async (spec, port, sink) => {
     const w = new Worker(new URL(workerUrl, import.meta.url));
     workers.add(w);
-    // One host socket per Worker, as the SDK's (its client id): a process's threads have its pid, and the net
-    // Worker closes a host socket whose id is opened again.
-    const netId = ++netIds;
+    // Its host socket on the net Worker: one per Worker, a thread's its own (as the SDK's controller has them).
+    const netId = spec.thread ? spec.pid + "/" + spec.thread.tid : String(spec.pid);
     const ctl = new SharedArrayBuffer(8 + CTL);
-    kids.set(spec.pid, w);
+    if (!spec.thread) kids.set(spec.pid, w);
     w.onmessage = ({ data: m }) => {
       if (m.type === "out" || m.type === "exit" || m.type === "fallback" || m.type === "tty" || m.type === "signals" || m.type === "stdin-want") sink?.(m);
       else if (m.type === "error") sink?.({ type: "out", fd: 2, data: te.encode("[worker error] " + m.message + "\n") }), sink?.({ type: "exit", code: 70, signal: null });

@@ -98,7 +98,8 @@ cargo run -p webpod-build -- manifest rootfs.erofs --chunk-size 262144
 Host both files on any static server or CDN with Range support and CORS. A first boot downloads
 only the chunks the guest reads, in runs of up to 4 MiB; each chunk is verified before use and
 cached by hash, so a second boot downloads nothing (FS-010, FS-011) and images that share chunks
-share cache entries.
+share cache entries. The cache only saves downloads: a chunk it cannot read or keep (a full origin)
+is fetched and served all the same (`rootStats().cacheFailures` counts them).
 
 ### Packed images (transport compression)
 

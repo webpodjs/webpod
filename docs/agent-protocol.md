@@ -91,7 +91,10 @@ strings are `u32 LE length` + bytes (strings UTF-8). Body at most 1 MiB; data ch
   process still trusts the CA. `fs-replay` — FsReplay is understood. `fs-sync` — the Fs op Sync is
   understood. `mount-bind` — Mount takes fstype `bind`. `host-exec` — host mode (below): the host
   may send HostExecInfo and the other host-mode messages; a host never sends them otherwise.
-  `host-listen` — HostListen and HostUnlisten are understood (below).
+  `host-listen` — HostListen and HostUnlisten are understood (below). `pid-max=N` — the guest
+  kernel's pid_max (/proc/sys/kernel/pid_max): the host numbers the processes the guest does not
+  (host mode's children) above it and above 32768, the most this guest's kernel can have, so that a
+  host pid is never a guest one.
 - Process ids are chosen by the host and unique within a connection.
 - With `pty`, the process gets a new session with the PTY as controlling terminal; stdout carries
   the terminal output, stderr is empty, Ctrl-C is just byte 0x03 on stdin, and CloseStdin sends

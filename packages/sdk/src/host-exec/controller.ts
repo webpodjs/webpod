@@ -202,6 +202,24 @@ interface Entry {
   kill(signal: Signal): void;
 }
 
+/**
+ * The first pid of the processes the guest's kernel does not number (host children, pod.spawn's host processes; a
+ * top-level one of the node shim has the shim's): above every pid the guest can hand out, so that one never names
+ * the other (nodemon's `kill -USR2 <pid>` runs in the guest; the table here holds both). The guest's kernel
+ * (engines/qemu-wasm/guest, CONFIG_BASE_SMALL) has a pid_max of 4096 that sysctl can raise to 32768 at most
+ * (PID_MAX_LIMIT), and wraps around to 300. The agent's Hello names its pid_max (`pid-max=N`).
+ */
+const HOST_PID_BASE = 32768;
+
+/** Where host pids start: HOST_PID_BASE, or above the guest's pid_max when its agent names a larger one. */
+function hostPidBase(backend: PodBackend, log: (level: string, text: string) => void): number {
+  const agent = (backend as { agent?: unknown }).agent;
+  const max = Number(/(?:^|\s)pid-max=(\d+)(?:\s|$)/.exec(typeof agent === "string" ? agent : "")?.[1] ?? 0);
+  if (max <= HOST_PID_BASE) return HOST_PID_BASE;
+  log("warn", `host-exec: the guest's pid_max is ${max}, above ${HOST_PID_BASE}: host pids start at ${max}`);
+  return max;
+}
+
 export class HostExecController implements HostExecSide {
   readonly #backend: PodBackend;
   readonly #sessions: HostSessions | null;
@@ -253,7 +271,7 @@ export class HostExecController implements HostExecSide {
     // The device's cores, but only as many as the worker pools sized by them can start within the limits: jest-worker's
     // cpus - 1 child processes next to jest and npm, piscina's 1.5 x cpus threads.
     this.#cpus = Math.max(1, Math.min(globalThis.navigator?.hardwareConcurrency || 1, this.#max - 2, Math.floor(this.#maxThreads / 2)));
-    if (this.#pids) Atomics.store(new Int32Array(this.#pids), 0, 300);
+    if (this.#pids) Atomics.store(new Int32Array(this.#pids), 0, hostPidBase(backend, (level, text) => this.#log(level, text)));
   }
 
   /** Checks what host processes need; `status.node` tells the outcome. Never throws for a missing capability. */

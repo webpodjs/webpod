@@ -44,7 +44,7 @@ function indexedSources(sab) {
 const DEFAULT_IGNORED = new Set([17, 18, 23, 28]);
 
 let booting = null;
-self.onmessage = ({ data: m }) => {
+self.addEventListener("message", ({ data: m }) => {
   if (m?.type === "boot") {
     booting = boot(m).then((start) => { hostPost({ type: "booted" }); return start; }, (e) => { hostPost({ type: "error", message: String(e?.message ?? e) }); throw e; });
   } else if (m?.type === "start") {
@@ -55,7 +55,21 @@ self.onmessage = ({ data: m }) => {
   } else if (typeof m?.type === "string" && m.type.startsWith("unix-")) {
     booting?.then(() => unixMessage?.(m), () => {});
   }
-};
+});
+// Node's globals are this Worker's: a program's globalThis.onmessage (an emscripten or napi-rs thread script run on
+// worker_threads sets it) is a property of its own, as in node, not this Worker's handler of the controller; and
+// there is no global postMessage, as in node (emscripten's pthreads on worker_threads hook parentPort only without
+// one: @img/sharp-wasm32), nor importScripts (@tybys/wasm-util takes a realm with it and no require for a worker
+// thread, whose postMessage it then calls: @pnpm/wasm's file system). (The getter-only globals, self among them,
+// become ordinary ones at start.)
+{
+  let onmessage = null;
+  Object.defineProperty(self, "onmessage", { get: () => onmessage, set: (f) => { onmessage = f; }, configurable: true, enumerable: true });
+  // (A [Global] interface's operations are the global object's own properties, as well as on its prototypes.)
+  for (let p = self; p && p !== Object.prototype; p = Object.getPrototypeOf(p)) {
+    for (const k of ["postMessage", "importScripts"]) if (Object.prototype.hasOwnProperty.call(p, k)) delete p[k];
+  }
+}
 // The started process's handler of the controller's signal / resize / out-closed.
 let control = null;
 // Its unix sockets' messages from the controller (unix-accept, unix-connected, unix-gone).
@@ -621,11 +635,18 @@ async function boot(m) {
     if (packages.has(key)) return packages.get(key);
     let got;
     if (isFile(dir + "/package.json")) got = { dir };
+    else if (isFile(dir + ".none")) got = { reason: key + " is not in the registry" };
     else if (!host.net) got = { reason: key + " is not in " + CACHE + " and this process has no network to fetch it" };
     else {
       const registry = host.env.npm_config_registry || host.env.NPM_CONFIG_REGISTRY || "https://registry.npmjs.org";
+      // The fetch is not a side effect of the program's (its output is piped, it writes only the cache): an addon
+      // that then cannot load still falls back from the start.
+      const effects = host.effects;
       const r = host.spawnSync({ file: host.execPath, args: [host.execPath, "-e", FETCH, pkg, version, CACHE, registry], env: host.env, cwd: host.cwd, stdio: ["ignore", "pipe", "pipe"] });
-      got = r.status === 0 && isFile(dir + "/package.json") ? { dir } : { reason: "fetching " + key + " failed: " + (r.output?.[2] ? td.decode(r.output[2]).trim() : "exit " + r.status + (r.error ? " (" + r.error + ")" : "")) };
+      host.effects = effects;
+      got = r.status === 0 && isFile(dir + "/package.json") ? { dir }
+        : r.status === 2 ? { reason: key + " is not in the registry" }
+        : { reason: "fetching " + key + " failed: " + (r.output?.[2] ? td.decode(r.output[2]).trim() : "exit " + r.status + (r.error ? " (" + r.error + ")" : "")) };
     }
     host.trace("wasm-package", key + " " + (got.dir ?? got.reason));
     packages.set(key, got);
@@ -644,8 +665,10 @@ async function boot(m) {
     }
     return mod;
   };
-  // A Web Worker running an ES module source (the wasm threads of napi-rs addons, impl-napi.js).
+  // A Web Worker running an ES module source (the wasm threads of napi-rs addons, impl-napi.js), and the blob: URL of
+  // a module source it can import (the thread script's own imports, linked by impl-napi.js).
   host.threadWorker = (source) => new HostWorker(createObjectURL(new HostBlob([source], { type: "text/javascript" })), { type: "module" });
+  host.blobModule = (source) => createObjectURL(new HostBlob([source], { type: "text/javascript" }));
 
   host.exit = (code) => {
     drainAll(); // posted writes and clunks answered before the process is gone
@@ -744,6 +767,21 @@ async function boot(m) {
     }
     stdinPipe = host.stdin ? new PipeReader(host.stdin) : null;
     if (stdinPipe && host.env.WEBPOD_HOST_DIAG) stdinPipe.onLongWait = (s) => diag("waiting for stdin " + s + " s");
+    // The Worker's globals that are accessors on its prototypes become the global's own, as a global of its own would
+    // be in node: a getter only (self, location, name, ...) an ordinary global the program may replace or delete
+    // (vitest's jsdom environment assigns the window's self, location, ..., deletes them and puts the old ones back),
+    // the others (scheduler, origin, onerror, ...) the same accessor on the global. An object made from the global's
+    // prototype reads none of them (jest 30's environment global: their getters throw on another receiver).
+    for (let p = Object.getPrototypeOf(globalThis); p && p !== Object.prototype; p = Object.getPrototypeOf(p)) {
+      for (const [k, d] of Object.entries(Object.getOwnPropertyDescriptors(p))) {
+        if (!d.get && !d.set) continue;
+        const own = Object.prototype.hasOwnProperty.call(globalThis, k);
+        let v;
+        if (!own && !d.set) { try { v = Reflect.get(p, k, globalThis); } catch { continue; } }
+        if (!Reflect.deleteProperty(p, k) || own) continue;
+        Object.defineProperty(globalThis, k, d.set ? { get: d.get, set: d.set, enumerable: d.enumerable, configurable: true } : { value: v, writable: true, enumerable: d.enumerable, configurable: true });
+      }
+    }
     // A program run as another package's script (substitutes.js SCRIPT: pnpm 12's wrapper as @pnpm/wasm), that
     // package fetched first if it has to be; without it, the program itself.
     const sub = !host.thread && scriptSubstitute(host.argv, host.cwd, vfsRouteFs(host.vfs), host.env);

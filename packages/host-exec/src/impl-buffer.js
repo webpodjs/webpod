@@ -1,5 +1,5 @@
 // internalBinding('buffer') (node_buffer.cc semantics).
-import { impls } from "./impls.js";
+import { impls, unshared, encodeInto } from "./impls.js";
 const te = new TextEncoder();
 const utf8d = new TextDecoder("utf-8");
 const u16d = new TextDecoder("utf-16le");
@@ -60,7 +60,7 @@ Object.assign(impls, {
       for (let i = start; i < end; i += bytes.length) buf.set(bytes.subarray(0, Math.min(bytes.length, end - i)), i);
     },
     isAscii: (v) => u8(v).every((x) => x < 128),
-    isUtf8: (v) => { try { new TextDecoder("utf-8", { fatal: true }).decode(u8(v)); return true; } catch { return false; } },
+    isUtf8: (v) => { try { new TextDecoder("utf-8", { fatal: true }).decode(unshared(u8(v))); return true; } catch { return false; } },
     indexOfString: (buf, val, from, enc, dir) => indexOf(u8(buf), encodeString(val, ENC[enc] ?? enc), from, dir),
     indexOfBuffer: (buf, val, from, enc, dir) => indexOf(u8(buf), u8(val), from, dir),
     indexOfNumber: (buf, num, from, dir) => indexOf(u8(buf), new Uint8Array([num & 255]), from, dir),
@@ -71,8 +71,8 @@ Object.assign(impls, {
     btoa: (s) => { s = String(s); for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) > 255) return -1; return b64encode(encodeString(s, "latin1")); },
     asciiSlice(s, e) { const x = u8(this); let o = ""; for (let i = s; i < e; i++) o += String.fromCharCode(x[i] & 127); return o; },
     latin1Slice(s, e) { return latin1(u8(this), s, e); },
-    utf8Slice(s, e) { return utf8d.decode(u8(this).subarray(s, e)); },
-    ucs2Slice(s, e) { const x = u8(this).subarray(s, e); return u16d.decode(x.subarray(0, x.length & ~1)); },
+    utf8Slice(s, e) { return utf8d.decode(unshared(u8(this).subarray(s, e))); },
+    ucs2Slice(s, e) { const x = unshared(u8(this).subarray(s, e)); return u16d.decode(x.subarray(0, x.length & ~1)); },
     hexSlice(s, e) { const x = u8(this); let o = ""; for (let i = s; i < e; i++) o += (x[i] < 16 ? "0" : "") + x[i].toString(16); return o; },
     base64Slice(s, e) { return b64encode(u8(this).subarray(s, e), false); },
     base64urlSlice(s, e) { return b64encode(u8(this).subarray(s, e), true); },
@@ -85,7 +85,7 @@ Object.assign(impls, {
     ucs2Write(str, off, len) { const x = u8(this); len = Math.min(len ?? x.length - off, x.length - off) & ~1; return writeAt(x, encodeString(str, "ucs2"), off, len); },
     utf8WriteStatic(x, str, off, len) {
       x = u8(x); len = Math.min(len ?? x.length - off, x.length - off);
-      const r = te.encodeInto(str, x.subarray(off, off + len)); return r.written;
+      const r = encodeInto(te, str, x.subarray(off, off + len)); return r.written;
     },
   }),
   // internalBinding('blob') (node_blob.cc): a Blob's handle is its parts, bytes (copied by internal/blob.js's getSource)

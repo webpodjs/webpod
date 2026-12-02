@@ -1,0 +1,1 @@
+{ "name": "fx-jest30", "private": true, "devDependencies": { "jest": "^30.0.0" } }
