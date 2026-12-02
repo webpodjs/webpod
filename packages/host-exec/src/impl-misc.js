@@ -77,36 +77,67 @@ Object.assign(impls, {
         return true;
       } catch { return false; }
     };
-    // AsyncLocalStorage across await (impl-acf.js): the source rewritten, or as it is.
-    const acf = (code, filename) => ctx.acf?.rewrite(code, { filename }) ?? code;
+    // map, then edits made on what map's code is: the positions of what runs -> the source's.
+    const after = (code, edits, map) => { if (!edits?.length) return map; const inner = coverage.positionMap(code, edits); return (l, c) => map(...inner(l, c)); };
+    // AsyncLocalStorage across await (impl-acf.js): { code: the source rewritten, or as it is, map }. Code instrumented
+    // for coverage (map) is rewritten as it is (src/coverage.js's order: the instrumentation first, on the source),
+    // its edits added to map (not cached then).
+    const acf = (code, filename, map) => {
+      if (!ctx.acf) return { code, map };
+      if (!map) return { code: ctx.acf.rewrite(code, { filename }), map };
+      const edits = [];
+      const out = ctx.acf.rewrite(code, { filename, edits });
+      return { code: out, map: after(code, edits, map) };
+    };
     // As node's old Module.wrap: the source's lines keep their numbers in error stacks (the Function constructor's
     // would be two lines down), only the first line's columns are shifted.
     const kContext = ctx.privateSymbols.contextify_context_private_symbol, INTERNAL = Symbol("internal context");
-    const compile = (params, code, filename) => {
+    const compile = (params, code, filename, map) => {
       const head = "(function (" + params.join(", ") + ") { ";
-      const make = (c) => evaluateAs(head + (c.startsWith("#!") ? "//" + c.slice(2) : c) + "\n})", filename, head.length);
-      return ctx.acf ? ctx.acf.compile(code, { filename }, make) : make(code);
+      const edits = map ? [] : undefined;
+      const make = (c) => evaluateAs(head + (c.startsWith("#!") ? "//" + c.slice(2) : c) + "\n})", filename, head.length, after(code, edits, map));
+      return ctx.acf ? ctx.acf.compile(code, { filename, ...(edits ? { edits } : {}) }, make) : make(code);
     };
+    // While precise coverage is on (src/coverage.js), code compiled as kind is instrumented: { code, map } (map: the
+    // positions of what runs -> the source's), import() rewritten after (rewrite(code, edits)). Else the source.
+    const covered = (code, kind, filename, rewrite) => {
+      const url = typeof filename === "string" && filename.startsWith("/") ? ctx.requireBuiltin("internal/url").pathToFileURL(filename).href : filename;
+      const cov = coverage.active ? coverage.instrument(code, kind, url, ctx.requireBuiltin("internal/deps/acorn/acorn/dist/acorn").parse) : null;
+      if (!cov) return { code: rewrite && IMPORT_CALL.test(code) ? rewrite(code) : code, map: undefined };
+      let map = coverage.positionMap(code, cov.edits), out = cov.code;
+      if (rewrite && IMPORT_CALL.test(out)) {
+        const edits = [];
+        out = rewrite(out, edits);
+        if (edits.length) { const inner = coverage.positionMap(cov.code, edits), outer = map; map = (l, c) => outer(...inner(l, c)); }
+      }
+      return { code: out, map };
+    };
+    // For the vm contexts' compileFunction (impl-vm.js).
+    ctx.covered = covered;
     return {
       compileFunctionForCJSLoader: (content, filename, isSeaMain, shouldDetect) => {
         try {
           const esm = ctx.internalBinding("webpod_esm");
-          const code = IMPORT_CALL.test(content) ? esm.rewriteCJS(content) : content;
-          const fn = compile(["exports", "require", "module", "__filename", "__dirname"], code, filename);
+          const { code, map } = covered(content, "function", filename, esm.rewriteCJS);
+          const fn = compile(["exports", "require", "module", "__filename", "__dirname"], code, filename, map);
           // While the module runs, functions it makes with the Function constructor resolve import() against it.
           const run = function (...args) {
             esm.scripts.push(filename);
             try { return Reflect.apply(fn, this, args); } finally { esm.scripts.pop(); }
           };
-          return { cachedDataRejected: false, sourceMapURL: undefined, function: run, canParseAsESM: false };
+          const { sourceMapURL, sourceURL } = moduleSourceMaps(ctx, content, filename, "script");
+          return { cachedDataRejected: false, sourceMapURL, sourceURL, function: run, canParseAsESM: false };
         } catch (e) {
           if (shouldDetect && e instanceof SyntaxError && esmSyntax(content, e)) return { cachedDataRejected: false, sourceMapURL: undefined, function: undefined, canParseAsESM: true };
           ctx.trace("compile-error", filename + ": " + e.message + " :: " + JSON.stringify(String(content).slice(0, 120)));
           throw e;
         }
       },
-      compileFunction: (code, filename, lineOffset, columnOffset, cachedData, produceCachedData, parsingContext, contextExtensions, params) => {
-        const fn = compile(params ?? [], code, filename);
+      compileFunction: (code, filename, lineOffset, columnOffset, cachedData, produceCachedData, parsingContext, contextExtensions, params, hostDefinedOptionId) => {
+        const c = covered(code, "function", filename);
+        const fn = compile(params ?? [], c.code, filename, c.map);
+        // The key node's vm registers importModuleDynamically under (esm/utils registerModule), as ContextifyScript's.
+        if (hostDefinedOptionId !== undefined) Object.defineProperty(fn, ctx.privateSymbols.host_defined_option_symbol, { value: hostDefinedOptionId });
         return { function: fn, sourceMapURL: undefined, cachedDataRejected: false };
       },
       containsModuleSyntax: (code) => { try { new RealmFunction(code.startsWith("#!") ? "//" + code.slice(2) : code); return false; } catch (e) { return e instanceof SyntaxError && esmSyntax(code, e); } },
@@ -116,12 +147,19 @@ Object.assign(impls, {
         // this method with a null context.
         constructor(code, filename, lineOffset, columnOffset, cachedData, produceCachedData, parsingContext, hostDefinedOptionId) {
           new RealmFunction(code);
+          // V8's sourceURL and sourceMapURL (vm.Script's; node's CommonJS loader reads them), read when first asked.
+          for (const [k, name] of [["sourceURL", "sourceURL"], ["sourceMapURL", "sourceMappingURL"]]) {
+            const own = (v) => Object.defineProperty(this, k, { value: v, writable: true, enumerable: true, configurable: true });
+            Object.defineProperty(this, k, { get: () => (own(magicComment(code, name, lineComments(ctx, "script"))), this[k]), set: own, enumerable: true, configurable: true });
+          }
+          this.internal = code === "this";
           // import() in it (node -e, vm with the main context's loader) goes to Node's loader, relative to the file
           // when the script has one, else to the cwd, as in node.
           const parent = typeof filename === "string" && filename.startsWith("/") ? JSON.stringify(filename) : undefined;
-          if (IMPORT_CALL.test(code)) code = ctx.internalBinding("webpod_esm").rewriteScript(code, parent);
-          this.code = acf(code, typeof filename === "string" && filename.startsWith("/") ? filename : undefined) + "\n//# sourceURL=" + filename;
-          this.internal = code === "this";
+          const c = covered(code, "script", filename, (src, edits) => ctx.internalBinding("webpod_esm").rewriteScript(src, parent, edits));
+          const a = acf(c.code, typeof filename === "string" && filename.startsWith("/") ? filename : undefined, c.map);
+          if (a.map) stackSources.set(filename, { name: filename, column: 0, map: a.map });
+          this.code = a.code + "\n//# sourceURL=" + filename;
           // The key node's ESM loader registers dynamic import() callbacks under (esm/utils registerModule).
           if (hostDefinedOptionId !== undefined) this[ctx.privateSymbols.host_defined_option_symbol] = hostDefinedOptionId;
         }
