@@ -75,11 +75,15 @@ impls.webpod_acf = (ctx) => {
   // less than its cache file's 9P round trips cost in a cold pod.
   const CACHE_MIN = 64 * 1024;
   const vfs = () => ctx.host.vfs;
-  const cacheRead = (key) => {
-    if (cacheOk === false) return undefined;
+  const cacheInit = () => {
+    if (cacheOk === false) return false;
     cacheRoot ??= (ctx.host.env?.WEBPOD_ACF_CACHE || "/workspace/.webpod/cache/acf").replace(/\/+$/, "");
-    if (cacheRoot === "0") { cacheOk = false; return undefined; }
+    if (cacheRoot === "0") { cacheOk = false; return false; }
     cacheDir ??= cacheRoot + "/v" + ACF_VERSION;
+    return true;
+  };
+  const cacheRead = (key) => {
+    if (!cacheInit()) return undefined;
     try { const fd = vfs().open(cacheDir + "/" + key, 0, 0); try { return new TextDecoder().decode(vfs().readAll(fd)); } finally { vfs().close(fd); } } catch { return undefined; }
   };
   const cacheWrite = (key, text) => {
@@ -160,7 +164,9 @@ impls.webpod_acf = (ctx) => {
       return make(src);
     }
   };
-  ctx.acf = { get enabled() { return on(); }, current, set, bind, rewrite, edits, compile, wrapClass, callback };
+  // The cache's files, for the ES module rewrite's (impl-esm.js: its names start with e<version>-), with the hash.
+  const cache = { read: cacheRead, write: cacheWrite, hash, dir: () => (cacheInit() ? cacheDir : null) };
+  ctx.acf = { get enabled() { return on(); }, current, set, bind, rewrite, edits, compile, wrapClass, callback, cache };
   return ctx.acf;
 };
 
