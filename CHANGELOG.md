@@ -42,7 +42,10 @@ every commit.
   next there. The flags stay on node's command line, and a preload
   (`/usr/libexec/webpod/node-flags.cjs`) takes them out of `process.execArgv`, which keeps the
   preload: a child of `process.execPath` that preloads it (`fork()`, or such a `NODE_OPTIONS`)
-  gets the flags from it. `WEBPOD_NODE_FLAGS` works as before.
+  gets the flags from it. `WEBPOD_NODE_FLAGS` works as before. node-fast's fallback table also
+  sends the node workers that a guest next's turbopack starts from `.next` to the guest
+  (`**/.next/**`): on the host they loaded tailwind's native `@tailwindcss/oxide`, which 0.2's host
+  processes have no wasm build of (`next build`: "Cannot find native binding").
 
 ## v0.2.0 (2026-12-02)
 
