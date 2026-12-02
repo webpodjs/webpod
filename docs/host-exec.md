@@ -1,7 +1,7 @@
 # Host processes (experimental)
 
 `node`, `npm` and `npx` can run in the browser's own JavaScript engine instead of in the pod's
-emulated Linux: a 154-package `npm install` takes 4 to 8 s (Firefox: 20 s) instead of 2 to 10
+emulated Linux: a 154-package `npm install` takes 4 to 8 s (Firefox: 8 s) instead of 2 to 10
 minutes, and `vite dev` answers in 2 s and updates in 50 to 100 ms (numbers below). The pod stays
 the same: host processes use its files, its network and its ports, and every other program (a
 shell, `git`, a compiler) still runs in the guest. It is off by default; without `hostExec` nothing
@@ -460,6 +460,9 @@ row is one machine on one day: compare within a row.
 | Chromium 159, Linux, 4 vCPUs | | 6.1 s | 6.4 s | |
 | WebKit 27.2 (Playwright), Linux | | 8.1 s (7.8–8.5) | | |
 | Firefox 159, Linux | 608, 612 s | 20.2, 20.1 s | 17.5, 16.7 s | |
+| Firefox 159, Linux, 4 vCPUs | | 8.7 s (8.5–10.1) | 7.7 s (6.8–9.7) | |
+| Firefox 159, Linux, 4 vCPUs | | 8.0 s (7.4–9.3) | 7.9 s (7.0–9.3) | |
+| Chromium 159, Linux, 4 vCPUs | | 3.7, 3.8 s | 3.9 s | |
 | Safari 27.2, Mac | 123.5 s | 7.8, 4.0 s | 6.3, 3.9 s | |
 | iOS 26.0 Simulator | 171.3 s | 7.0, 6.7 s | 6.3, 6.9 s | |
 | iOS 18.6 Simulator | 172.3 s | 7.1, 6.7 s | 6.5, 6.6 s | |
@@ -521,6 +524,29 @@ Firefox 159: spawn → first render 4.95, 5.66 s on the host
 (guest: 174, 186 s), HMR 95, 106 ms (guest: 2.79, 2.87 s). There host processes' JavaScript runs
 about half as fast as in Chromium (SpiderMonkey on Node's lib and webpod's bindings; the registry
 requests and the 9P round trips are not slower), hence its `npm install`.
+
+Playwright's Firefox is a Nightly build: it captures async stacks for every page, where a release
+does so only for a page the devtools debug (`javascript.options.asyncstack_capture_debuggee_only`;
+Firefox 161.0.1 here: a chain of 50 awaits 2,000 times took 36–54 ms, 156–168 ms with that option
+off; Playwright's 159: 192–207 ms, 40–48 ms with `javascript.options.asyncstack` false).
+numbers were measured with them on, and the bench runs Firefox with them off since
+(`BENCH_FIREFOX_ASYNCSTACK=1`: on). In a host process they cost a lot of the awaits themselves
+(`packages/host-exec/test/: 560–570 awaits per ms with them, 2,400–2,600 without;
+Chromium 20,000–22,000, Playwright's WebKit 15,000–18,000, native node 15,000), but little of what
+the tools do., the machine above, Firefox 159, medians of 4 runs (`vite dev`) and of 2
+(the rest), async stacks on / off; the guest's node is the same either way:
+
+| | host, in the page | host, in an execution origin |
+|---|---|---|
+| `vite dev`: spawn → the port answers | 3.4 / 2.6 s | 2.5 / 2.6 s |
+|... → first React render | 5.3 / 4.0 s | 4.0 / 4.1 s |
+| HMR (median of 3 edits) | 78 / 73 ms | 74 / 79 ms |
+| `npm ci`, 41 packages | | 5.6 / 6.4 s |
+| `tsc --noEmit` | | 1.8 / 1.8 s |
+| `pnpm install` (pnpm 9) | | 14.2 / 13.9 s |
+
+Chromium the same session: spawn → first render 4.1–5.4 s, HMR 43–58 ms, `npm ci` 3.9 s, `tsc` 1.4 s,
+`pnpm install` 9.4 s.
 
 Memory:
 npm install, npm ci, vite dev with HMR, vitest, then vite dev and vitest at once peak at 3.4–4.1 GB
