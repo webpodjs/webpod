@@ -432,6 +432,15 @@ Block path (in-memory disk, same setup): `mke2fs` on 64 MiB, 2 MiB random write,
   `--js-library`), and on JavaScriptCore `webpod-pre.js` has it allocate a 4 KiB `ArrayBuffer`
   (at most every 50 ms per thread): its extra memory report is where JSC lets the thread take its
   collection to the end. With the 100 ms cap above, an idle thread does so at least every 100 ms.
+- A call proxied synchronously to another thread (`emscripten_proxy_sync`: the engine's syscalls
+  proxied to the engine Worker, and calls between QEMU's threads) keeps its context, with the
+  mutex and condition variable the caller waits on, on the caller's stack. emscripten 3.1.50
+  marked the call done and released the mutex before signalling: a caller that took the mutex in
+  between saw it done and returned, and the signal then walked a condition variable that was gone.
+  In WebKit, under a full CPU, the engine then stopped at boot with `RuntimeError: Out of bounds
+  memory access` (`__private_cond_signal` ← `call_then_finish_task` ← `_emscripten_check_mailbox`;
+  elsewhere it may silently write another thread's stack). `emsdk-proxy-finish.patch` signals
+  before the unlock, as emscripten does since PR.
 - Engine threads do not use `Atomics.waitAsync` (`webpod-pre.js`, linked with `--pre-js`):
   emscripten's pthread mailbox prefers it, and in JavaScriptCore its wake-ups between Workers are
   lost or delayed up to a 30 s timeout, which starved QEMU's main loop (boot took minutes in

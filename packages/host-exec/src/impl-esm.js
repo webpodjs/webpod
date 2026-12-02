@@ -302,6 +302,19 @@ Object.assign(impls, {
       throw cycleError(fileURLToPath(url), parentFilename);
     };
 
+    // syncModule's edits as positionMap takes them (single-line ones, in order): one that replaces line breaks with
+    // line breaks (a blanked import over lines, a top-level await's head) is one edit per line, its text on the first.
+    const lineEdits = (code, edits) => {
+      const out = [];
+      for (const [s, e, t] of edits) {
+        const old = code.slice(s, e), nl = t.indexOf("\n");
+        if (nl < 0 && !old.includes("\n")) { out.push([s, e, t]); continue; }
+        if (t.slice(nl).replace(/\n/g, "") !== "" || t.split("\n").length !== old.split("\n").length) { out.push([s, e, t]); continue; }
+        let at = s;
+        for (const [i, part] of old.split("\n").entries()) { out.push([at, at + part.length, i ? "" : t.slice(0, nl)]); at += part.length + 1; }
+      }
+      return out.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    };
     // An ES module as a function: (scope, meta, setExports, named) -> generator (instantiate, then evaluate).
     const syncModule = (url, src, ast, tla) => {
       const edits = [], requests = [], imports = [], locals = new Map(), indirect = new Map(), stars = [];
@@ -387,7 +400,7 @@ Object.assign(impls, {
       if (body.startsWith("#!")) body = "//" + body.slice(2);
       const getters = [...locals].map(([e, l]) => JSON.stringify(e) + ": () => " + l).join(", ");
       const head = "(function (__wp_scope, __wp_meta, __wp_exports, __wp_named, __wp_touch) { with (__wp_scope) return function* () { \"use strict\"; __wp_exports({ " + getters + " }); " + namedLater + "yield; ";
-      return { requests, imports, locals, indirect, stars, code: head + body + "\n}; })", column: head.length, forAwait };
+      return { requests, imports, locals, indirect, stars, code: head + body + "\n}; })", column: head.length, forAwait, edits };
     };
     const named = (v) => {
       const d = (typeof v === "function") && Object.getOwnPropertyDescriptor(v, "name");
@@ -416,9 +429,14 @@ Object.assign(impls, {
         } else if (f === "module") {
           if ((m = nativeRecord(url))) return m;
           const src = given ?? textOf(url);
-          const ast = parseModule(src);
+          cacheSourceMap(url, src);
+          // While precise coverage is on, the module is instrumented (src/coverage.js) before it becomes a function.
+          const cov = coverage.active ? coverage.instrument(src, "module", url, acorn().parse) : null;
+          const code = cov ? cov.code : src;
+          const ast = parseModule(code);
           const tla = hasTopLevelAwait(ast);
-          m = record(url, "esm", { ...syncModule(url, src, ast, tla), tla, getters: null, read: (n) => () => m.getters[n]() });
+          m = record(url, "esm", { ...syncModule(url, code, ast, tla), tla, getters: null, read: (n) => () => m.getters[n]() });
+          if (cov) m.covered = { src, edits: cov.edits, code };
         } else {
           throw ctx.unsupported?.("require() of a " + f + " module (" + url + ")") ?? new Error("unsupported " + f + " module " + url);
         }
@@ -449,7 +467,14 @@ Object.assign(impls, {
       }
       const filename = fileURLToPath(m.url);
       const meta = Object.assign(Object.create(null), { dirname: filename.slice(0, filename.lastIndexOf("/")) || "/", filename, resolve: (s, p) => metaResolve(s, p, m.url), url: m.url });
-      const gen = evaluateAs(m.code, filename, m.column)(scope, meta, (getters) => { m.getters = getters; }, named, touch)();
+      // Instrumented: positions of what runs -> the instrumented module's (its edits here) -> the file's.
+      let map;
+      if (m.covered) {
+        const outer = coverage.positionMap(m.covered.src, m.covered.edits), inner = coverage.positionMap(m.covered.code, lineEdits(m.covered.code, m.edits));
+        map = (l, c) => outer(...inner(l, c));
+      }
+      const gen = evaluateAs(m.code, filename, m.column, map)(scope, meta, (getters) => { m.getters = getters; }, named, touch)();
+      m.covered = m.edits = undefined;
       gen.next();
       // A top-level await is a yield of its operand (syncModule): the body runs up to the first one at once, as in the
       // engine, and on once each value settles (a promise of its end; none when it ended without awaiting).
@@ -594,7 +619,19 @@ Object.assign(impls, {
     // A native module's AST, parsed for its wrapper and kept for its body.
     const asts = new Map();
     const astOf = (url) => { let a = asts.get(url); if (!a) asts.set(url, (a = parseModule(textOf(url)))); return a; };
+    // node's compileSourceTextModule: the source map of a module whose ModuleWrap would have a sourceMapURL is cached
+    // (NODE_V8_COVERAGE's source-map-cache, --enable-source-maps). The cache keeps an entry while an object stands for
+    // the module (a ModuleWrap there): here one per URL, as long as the realm, as its modules.
+    const sourceMapOwners = new Map();
+    const cacheSourceMap = (url, src) => {
+      const { sourceURL, sourceMapURL } = moduleSourceMaps(ctx, src, url, "module");
+      if (!sourceMapURL) return;
+      let owner = sourceMapOwners.get(url);
+      if (!owner) sourceMapOwners.set(url, (owner = {}));
+      ctx.requireBuiltin("internal/source_map/source_map_cache").maybeCacheSourceMap(url, src, owner, false, sourceURL, sourceMapURL);
+    };
     const rewrite = (url, src) => {
+      cacheSourceMap(url, src);
       const edits = [];
       const ast = asts.get(url) ?? parseModule(src);
       asts.delete(url);
@@ -608,16 +645,46 @@ Object.assign(impls, {
         const parent = JSON.stringify(url), made = (n) => functionCallee(n, parent, edits);
         walk().simple(ast, { ImportExpression: (n) => { edits.push([n.start, n.source.start, "__wp_import("], [n.source.end, n.source.end, ", " + parent]); }, NewExpression: made, CallExpression: made });
       }
-      // AsyncLocalStorage across await (impl-acf.js), after the edits above (an await's close goes before import()'s parent).
-      edits.push(...(ctx.acf?.edits(src, ast, { filename: url }) ?? []));
-      let out = applyFromEnd(src, edits);
+      let out;
+      // While precise coverage is on, the module is instrumented too (src/coverage.js): its additions and these edits,
+      // in order (its first where both edit at a position: none of its falls inside a replaced range).
+      const cov = coverage.active ? coverage.instrument(src, "module", url, acorn().parse) : null;
+      let merged, acfEdits, instrumented;
+      if (cov) {
+        // theirs as applyFromEnd orders them (where two insert at one place, the later one first)
+        const ours = cov.edits, theirs = edits.map((e, i) => [e[0], e[1], e[2], i]).sort((a, b) => a[0] - b[0] || a[1] - b[1] || b[3] - a[3]).map(([a, b, t]) => [a, b, t]);
+        merged = [];
+        for (let i = 0, j = 0; i < ours.length || j < theirs.length; ) merged.push(j >= theirs.length || (i < ours.length && ours[i][0] <= theirs[j][0]) ? ours[i++] : theirs[j++]);
+        const parts = [];
+        let at = 0;
+        for (const [s, e, t] of merged) { parts.push(src.slice(at, s), t); at = e; }
+        parts.push(src.slice(at));
+        out = parts.join("");
+        // AsyncLocalStorage across await (impl-acf.js) on the instrumented module, its edits kept for the stack's map.
+        instrumented = out;
+        if (ctx.acf) { acfEdits = []; out = ctx.acf.rewrite(out, { module: true, filename: url, edits: acfEdits }); }
+      } else {
+        // AsyncLocalStorage across await (impl-acf.js), after the edits above (an await's close goes before import()'s parent).
+        edits.push(...(ctx.acf?.edits(src, ast, { filename: url }) ?? []));
+        out = applyFromEnd(src, edits);
+      }
       // On the first line, so line numbers stay as they are.
       let pre = "__wp_esm_started(" + JSON.stringify(url) + ");";
       if (out.includes("import.meta")) {
         const filename = fileURLToPath(url);
         pre += "import.meta.url=" + JSON.stringify(url) + ";import.meta.filename=" + JSON.stringify(filename) + ";import.meta.dirname=" + JSON.stringify(filename.slice(0, filename.lastIndexOf("/")) || "/") + ";import.meta.resolve=(s,p)=>__wp_resolve(s,p," + JSON.stringify(url) + ");";
       }
-      return out.startsWith("#!") ? pre + "//" + out.slice(2) : pre + out;
+      const bang = out.startsWith("#!");
+      if (cov) {
+        // what runs (pre, then the module rewritten) -> the instrumented module with pre -> the source
+        let map = coverage.positionMap(src, [[0, 0, pre], ...(bang ? [[0, 2, "//"]] : []), ...merged]);
+        if (acfEdits?.length) {
+          const P = pre.length, inner = coverage.positionMap(pre + instrumented, acfEdits.map(([a, b, t]) => [a + P, b + P, t])), outer = map;
+          map = (l, c) => outer(...inner(l, c));
+        }
+        stackSources.set(url, { name: url, column: 0, map });
+      }
+      return bang ? pre + "//" + out.slice(2) : pre + out;
     };
     const hasDefaultExport = (ast) => ast.body.some((n) => n.type === "ExportDefaultDeclaration" || (n.type === "ExportNamedDeclaration" && n.specifiers.some((s) => nameOf(s.exported) === "default")));
     // A native module: a wrapper that re-exports its body and records the body's namespace once evaluated (under the
@@ -680,17 +747,19 @@ Object.assign(impls, {
     // Scripts: import(x) -> __wp_import(x, <parent>), so it follows Node's rules instead of resolving against the
     // Worker's URL. Only sources that seem to contain one are parsed; one that does not parse is left as it is.
     // parent: a JS expression (CommonJS: __filename), or none (the cwd, as for node's eval and Function code).
-    const rewriteScript = (src, parent) => {
+    // out: gets the edits ([start, end, text] of src, in order).
+    const rewriteScript = (src, parent, out) => {
       if (!IMPORT_CALL.test(src)) return src;
       let ast;
       try { ast = acorn().parse(src, { ecmaVersion: "latest", sourceType: "script", allowHashBang: true, allowReturnOutsideFunction: true, allowAwaitOutsideFunction: true }); } catch { return src; }
       const edits = [], made = (n) => functionCallee(n, parent, edits);
       walk().simple(ast, { ImportExpression: (n) => { edits.push([n.start, n.source.start, "__wp_import("]); if (parent) edits.push([n.source.end, n.source.end, ", " + parent]); }, NewExpression: made, CallExpression: made });
       edits.sort((a, b) => b[0] - a[0] || b[1] - a[1]);
+      out?.push(...[...edits].reverse());
       for (const [s, e, t] of edits) src = src.slice(0, s) + t + src.slice(e);
       return src;
     };
-    const rewriteCJS = (src) => rewriteScript(src, "__filename");
+    const rewriteCJS = (src, out) => rewriteScript(src, "__filename", out);
 
     // Code made at run time by the Function constructor (prettier's bin: new Function("m", "return import(m)")) has
     // the realm's import(), which would resolve against the Worker's URL: its body is rewritten too. The global

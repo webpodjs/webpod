@@ -105,6 +105,24 @@ test("preflight or a backend without host sessions: unavailable, commands run in
   await b.pod.dispose();
 });
 
+test("host pids start above the guest's: at 32768, or past the pid_max its agent names", async () => {
+  const first = async (agent) => {
+    const be = backend();
+    if (agent) be.agent = agent;
+    await be.fs.mkdir("/workspace", { recursive: true });
+    const logs = [];
+    const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "mock", createWorker: hostWorkers().create, preflight: ok, onLog: (level, text) => logs.push(level + " " + text) } });
+    const p = pod.spawn("node", js(["exit", 0]));
+    await p.exit;
+    const pid = await p.pid;
+    await pod.dispose();
+    return [pid, logs.filter((l) => /pid_max/.test(l))];
+  };
+  assert.deepEqual(await first(null), [32768, []]);
+  assert.deepEqual(await first("webpod-agent 0.2.0 host-exec host-listen pid-max=4096"), [32768, []]);
+  assert.deepEqual(await first("webpod-agent 0.2.0 host-exec pid-max=40000 host-listen"), [40000, ["warn host-exec: the guest's pid_max is 40000, above 32768: host pids start at 40000"]]);
+});
+
 test("node runs on the host: output, exit code, env, cwd, pid, a session per process", async () => {
   const { pod, be } = await boot({ env: { BASE: "1" }, uid: 1000, gid: 1000 });
   assert.deepEqual(pod.hostExec.status, { node: "on", runners: ["node"] });
@@ -112,7 +130,8 @@ test("node runs on the host: output, exit code, env, cwd, pid, a session per pro
   assert.equal(p.runner, "host");
   const [stdout, stderr, st] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exit]);
   assert.deepEqual([stdout, stderr, st], ["a", "b", { code: 3, signal: null }]);
-  assert.ok((await p.pid) >= 300);
+  // Above every pid of the guest (its kernel's PID_MAX_LIMIT): never one of the guest's processes.
+  assert.ok((await p.pid) >= 32768);
   const info = JSON.parse((await pod.exec("node", js(["info"]), { env: { FOO: "bar" }, cwd: "/workspace/app" })).stdout);
   assert.equal(info.cwd, "/workspace/app");
   assert.equal(info.env.FOO, "bar");

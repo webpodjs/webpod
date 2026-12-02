@@ -295,3 +295,39 @@ test('execution origin: a full storage quota is ENOSPC (WebKit, 100 MB in a cros
   expect(again).toMatch(/65536/);
   await page.evaluate(() => (window as any).__pod.dispose());
 });
+
+//: host processes in a full origin (the same 100 MB in Playwright's WPE). A write is ENOSPC, synchronous or not;
+// the next host process and the guest still answer; once files are removed, a host process writes again. (With
+// engines before 0.2.0-rc.0, WebKit's garbage collector could stop a host Worker for good here.)
+test('execution origin: host processes in a full storage quota get ENOSPC, then write again (WebKit)', async ({ page, browserName }) => {
+  test.skip(!process.env.WEBPOD_E2E_POD, 'set WEBPOD_E2E_POD=1 and WEBPOD_E2E_ROOTS to a dir staged by scripts/stage-pod.sh');
+  test.skip(!hostBuilt, 'packages/host-exec/dist is not built (npm run build -w @webpodjs/host-exec)');
+  test.skip(browserName !== 'webkit', 'only WebKit has a quota small enough to fill here');
+  test.setTimeout(300_000);
+  await page.goto(`/pod-live/index.html?host=1&exec=1&pod=e2e-host-quota-${Date.now()}`);
+  const ready = await page.evaluate(() => (window as unknown as { __ready: Promise<{ error?: string; log?: string }> }).__ready);
+  expect(ready.error, ready.log).toBeUndefined();
+  const node = (code: string, ms: number) =>
+    page.evaluate(async ([code, ms]) => {
+      const p = (window as any).__pod.spawn('node', ['-e', code], { stdin: '' });
+      const done = Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exit]).then(([out, err, st]) => ({ runner: p.runner as string, code: st.code as number, out: (out as string).trim(), err: (err as string).slice(0, 300) }));
+      return Promise.race([done, new Promise((res) => setTimeout(() => res({ code: `TIMEOUT after ${ms} ms` }), ms as number))]);
+    }, [code, ms] as const) as Promise<{ runner?: string; code: number | string; out?: string; err?: string }>;
+  const t0 = Date.now();
+  const fill = await node("const fs = require('fs'); fs.mkdirSync('/workspace/fill', { recursive: true }); const b = Buffer.alloc(1 << 20, 7); let i = 0; try { for (; i < 400; i++) fs.writeFileSync('/workspace/fill/f' + i, b); console.log('no error'); } catch (e) { console.log(e.code, i); }", 150_000);
+  console.log(`fill: ${JSON.stringify(fill)} (${Date.now() - t0} ms)`);
+  expect(fill).toMatchObject({ runner: 'host', code: 0, out: expect.stringMatching(/^ENOSPC \d+$/) });
+  // Asynchronous writes (fs.promises, a write stream) end, not stuck on their callbacks: with ENOSPC, or written when
+  // the origin has room again meanwhile (the FS Worker's background work, another test's files removed).
+  const later = await node("const fs = require('fs'); const b = Buffer.alloc(2 << 20, 9); (async () => { const a = await fs.promises.writeFile('/workspace/fill/p', b).then(() => 'written', (e) => e.code); const s = await new Promise((res) => { const w = fs.createWriteStream('/workspace/fill/s'); w.on('error', (e) => res(e.code)); w.end(b, () => res('written')); }); console.log(a, s); })()", 60_000);
+  console.log('async writes:', JSON.stringify(later));
+  expect(later).toMatchObject({ code: 0, out: expect.stringMatching(/^(ENOSPC|written) (ENOSPC|written)$/) });
+  const guest = await page.evaluate(() => Promise.race([(window as any).__sh('ls /workspace/fill | wc -l'), new Promise((res) => setTimeout(() => res('TIMEOUT'), 60_000))]) as Promise<string>);
+  expect(Number(guest), guest).toBeGreaterThan(0);
+  const rm = await node("require('fs').rmSync('/workspace/fill', { recursive: true }); console.log('removed')", 60_000);
+  expect(rm).toMatchObject({ code: 0, out: 'removed' });
+  const again = await node("const fs = require('fs'); const fd = fs.openSync('/workspace/after', 'w'); fs.writeSync(fd, Buffer.alloc(1 << 20, 1)); fs.fsyncSync(fd); fs.closeSync(fd); console.log(fs.statSync('/workspace/after').size)", 60_000);
+  console.log('write after rm:', JSON.stringify(again));
+  expect(again).toMatchObject({ code: 0, out: String(1 << 20) });
+  await page.evaluate(() => (window as any).__pod.dispose());
+});

@@ -1,10 +1,23 @@
 // A read-only file tree in one buffer, mounted at "/" under the 9P mounts: what a host process sees outside the
 // shared directories (npm itself, until the image's lazy package of design §5.2). A SharedArrayBuffer is one copy
 // for all processes. Format: entries of [u32 path length][path, UTF-8][u32 mode][u32 data length][data],
-// little-endian; directories are implied by the paths. The execPath is always there (an empty executable): child
-// processes resolve node to it.
+// little-endian; directories are implied by the paths. The execPath is always there: child processes resolve node
+// to it, and it is the header of an ELF executable whose interpreter is musl's (EXEC_ELF), the guest's node's, as
+// process.report says (sass-embedded tells its compiler package by the interpreter of process.execPath).
 const td = new TextDecoder();
 const E = (code, errno) => { throw { code, errno }; };
+// ELF64 little-endian x86-64, one program header: PT_INTERP, "/lib/ld-musl-x86_64.so.1".
+const INTERP = "/lib/ld-musl-x86_64.so.1\0";
+const EXEC_ELF = (() => {
+  const b = new Uint8Array(120 + INTERP.length), v = new DataView(b.buffer);
+  b.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]);
+  v.setUint16(16, 2, true); v.setUint16(18, 0x3e, true); v.setUint32(20, 1, true); // ET_EXEC, EM_X86_64, EV_CURRENT
+  v.setBigUint64(32, 64n, true); v.setUint16(52, 64, true); v.setUint16(54, 56, true); v.setUint16(56, 1, true); v.setUint16(58, 64, true);
+  v.setUint32(64, 3, true); v.setUint32(68, 4, true); v.setBigUint64(72, 120n, true); // PT_INTERP, PF_R, p_offset
+  v.setBigUint64(96, BigInt(INTERP.length), true); v.setBigUint64(104, BigInt(INTERP.length), true); v.setBigUint64(112, 1n, true);
+  for (let i = 0; i < INTERP.length; i++) b[120 + i] = INTERP.charCodeAt(i);
+  return b;
+})();
 const parents = (p, dirs) => { for (let d = p; (d = d.slice(0, d.lastIndexOf("/")) || "/") !== "/";) dirs.add(d); };
 
 export function roTree(buf, { execPath }) {
@@ -21,7 +34,7 @@ export function roTree(buf, { execPath }) {
       parents(p, dirs);
     }
   }
-  if (!tree.has(execPath)) { tree.set(execPath, { mode: 0o100755, data: new Uint8Array(0) }); parents(execPath, dirs); }
+  if (!tree.has(execPath) || !tree.get(execPath).data.length) { tree.set(execPath, { mode: 0o100755, data: EXEC_ELF }); parents(execPath, dirs); }
   const now = Date.now();
   const base = { dev: 2, nlink: 1, uid: 0, gid: 0, rdev: 0, blksize: 4096, atimeMs: now, mtimeMs: now, ctimeMs: now, birthtimeMs: now };
   const st = (p) => dirs.has(p) ? { ...base, mode: 0o40755, nlink: 2, ino: 1, size: 4096, blocks: 8, isDir: true }
