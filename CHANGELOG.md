@@ -33,7 +33,9 @@ every commit.
   once its work is done (`@angular/build` 21 compiles TypeScript in a piscina thread given such
   ports). And an asynchronous WebAssembly compilation holds the process until it settles, as in
   node: a process that only awaited one exited before it was done (`@angular/build` 22 awaits
-  xxhash-wasm's before it builds).
+  xxhash-wasm's before it builds). On WebKit `WebAssembly.compile` and `instantiate` run the
+  synchronous constructors (in a microtask): an asynchronous instantiation could wait there for
+  ever once a napi-rs substitute's threads were waiting (vite 8's es-module-lexer under rolldown's).
 - **next build and next dev in the guest**: the `node` image's node wrapper, which
   is node-fast's guest node too, put V8's tier flags (`--no-maglev`,...; 0.1.3) in
   `process.execArgv`, and tools pass execArgv on in their children's `NODE_OPTIONS`, where node
