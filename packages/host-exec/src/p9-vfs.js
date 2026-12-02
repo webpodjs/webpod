@@ -171,8 +171,13 @@ export class P9Vfs {
   }
   namesOf(path) {
     if (path !== this.prefix && !path.startsWith(this.prefix + "/")) throw new P9Escape(path);
-    const out = [];
-    for (const c of split(path.slice(this.prefix.length))) { if (c === "..") { if (!out.length) throw new P9Escape(this.prefix.slice(0, this.prefix.lastIndexOf("/")) || "/"); out.pop(); } else out.push(c); }
+    const out = [], cs = split(path.slice(this.prefix.length));
+    for (let i = 0; i < cs.length; i++) {
+      if (cs[i] !== "..") out.push(cs[i]);
+      else if (out.length) out.pop();
+      // ".." at the mount's root: the rest of the path, from the parent of the mount point (/workspace/../tmp/x is /tmp/x)
+      else throw new P9Escape(this.prefix.slice(0, this.prefix.lastIndexOf("/")) + "/" + cs.slice(i + 1).join("/"));
+    }
     return out;
   }
   // Names after substituting a symlink at base/<link> -> target, then rest; escapes the mount if it leaves it.
@@ -872,6 +877,17 @@ function noClone(vfs, fd, path, err) {
   throw err;
 }
 
+// Repeated slashes and "." components are nothing to Linux, nor is ".." at the root: //workspace/x (fileURLToPath of
+// file:////workspace/x, which react-router's vite plugin imports) or /./workspace/x is /workspace/x. A path
+// with any is cleaned before its mount is chosen (an interior ".." is left to the mount: a symlink before it counts).
+const UNCLEAN = /\/\/|\/\.(?:\/|$)|^\/\.\.(?:\/|$)/;
+const clean = (p) => {
+  if (!UNCLEAN.test(p)) return p;
+  const out = [];
+  for (const c of p.split("/")) if (c && c !== "." && (c !== ".." || out.length)) out.push(c);
+  return "/" + out.join("/") + (out.length && /\/\.?$/.test(p) ? "/" : "");
+};
+
 /**
  * The mount table: longest prefix wins; fds are global; a P9Escape restarts the operation on the
  * escaped path; rename/link across mounts are EXDEV, copyFile across mounts is read+write.
@@ -880,11 +896,13 @@ export class MountVfs {
   /** stdio: the vfs that owns fds 0-2 (the process's inherited stdio). */
   constructor(mounts, stdio) { this.mounts = [...mounts].sort((a, b) => b.prefix.length - a.prefix.length); this.fds = new Map(); this.nextFd = 100; if (stdio) for (let i = 0; i < 3; i++) this.fds.set(i, { v: stdio, inner: i }); }
   find(path) { for (const m of this.mounts) if (m.prefix === "/" || path === m.prefix || path.startsWith(m.prefix + "/")) return m; throw { code: "ENOENT", errno: -2 }; }
-  on(path, f) { for (let i = 0; i < 40; i++) { try { return f(this.find(path).vfs, path); } catch (e) { if (!(e instanceof P9Escape)) throw e; path = e.path; } } throw { code: "ELOOP", errno: -40 }; }
+  on(path, f) { path = clean(path); for (let i = 0; i < 40; i++) { try { return f(this.find(path).vfs, path); } catch (e) { if (!(e instanceof P9Escape)) throw e; path = clean(e.path); } } throw { code: "ELOOP", errno: -40 }; }
   fd(fd) { const f = this.fds.get(fd); if (!f) throw { code: "EBADF", errno: -9 }; return f; }
   stat(p, follow) { return this.on(p, (v, p) => v.stat(p, follow)); }
   /** P9Vfs.begin across the mounts: a P9Escape (at begin or at finish) restarts the call one-phase. */
   begin(op, ...a) {
+    if (op === "stat" || op === "open" || op === "mkdir" || op === "mkdirp" || op === "readdir") a[0] = clean(a[0]);
+    else if (op === "rename") { a[0] = clean(a[0]); a[1] = clean(a[1]); }
     const two = (path, mk, retry) => {
       let fin;
       try { const v = this.find(path).vfs; fin = mk(v, path); } catch (e) { if (!(e instanceof P9Escape)) throw e; return () => retry(e.path); }
@@ -918,7 +936,7 @@ export class MountVfs {
     for (const m of this.mounts) if (m.vfs.whenDrained) { n++; m.vfs.whenDrained(one); }
     one();
   }
-  knownDir(p) { try { return !!this.find(p).vfs.knownDir?.(p); } catch { return false; } }
+  knownDir(p) { p = clean(p); try { return !!this.find(p).vfs.knownDir?.(p); } catch { return false; } }
   access(p, m) { return this.on(p, (v, p) => v.access(p, m)); }
   open(p, flags, mode) { return this.on(p, (v, p) => { const inner = v.open(p, flags, mode); const fd = this.nextFd++; this.fds.set(fd, { v, inner }); return fd; }); }
   close(fd) { const f = this.fd(fd); this.fds.delete(fd); f.v.close(f.inner); }
@@ -943,9 +961,10 @@ export class MountVfs {
   chmod(p, m) { return this.on(p, (v, p) => v.chmod(p, m)); }
   chown(p, u, g, f) { return this.on(p, (v, p) => v.chown(p, u, g, f)); }
   utimes(p, a, m, f) { return this.on(p, (v, p) => v.utimes(p, a, m, f)); }
-  rename(a, b) { const va = this.find(a).vfs; if (va !== this.find(b).vfs) throw { code: "EXDEV", errno: -18 }; return va.rename(a, b); }
-  link(a, b) { const va = this.find(a).vfs; if (va !== this.find(b).vfs) throw { code: "EXDEV", errno: -18 }; return va.link(a, b); }
+  rename(a, b) { a = clean(a); b = clean(b); const va = this.find(a).vfs; if (va !== this.find(b).vfs) throw { code: "EXDEV", errno: -18 }; return va.rename(a, b); }
+  link(a, b) { a = clean(a); b = clean(b); const va = this.find(a).vfs; if (va !== this.find(b).vfs) throw { code: "EXDEV", errno: -18 }; return va.link(a, b); }
   copyFile(a, b, mode) {
+    a = clean(a); b = clean(b);
     const va = this.find(a).vfs;
     if (va === this.find(b).vfs) return va.copyFile(a, b, mode);
     const src = this.open(a, 0);
