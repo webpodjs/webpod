@@ -23,8 +23,9 @@ try {
   }
   // ?debug=post: each case's binding traces (stub calls, fallbacks) in its result (run.mjs TRACE=<file>).
   const debug = q.get("debug");
-  // cpus: as the SDK's controller sends its own (the case os-cpus checks that it arrives).
-  const host = await createHost({ files, dirs, network: net ? NETWORK : null, options: debug ? { debug } : null, cpus: 3 });
+  // cpus: as the SDK's controller sends its own (the case os-cpus checks that it arrives). tmp: a /tmp of its own, as
+  // node-fast's webpod-tmp share (fs-cp-mounts).
+  const host = await createHost({ files, dirs, network: net ? NETWORK : null, options: debug ? { debug } : null, cpus: 3, tmp: true });
   const results = [];
   for (const c of list) {
     // sessions: the 9P sessions its processes left open (each ends with its process).
