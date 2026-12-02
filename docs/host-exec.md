@@ -350,6 +350,13 @@ The task that closes one updates this list when it is merged:
   get no client certificates: mutual TLS does not work (a client that sends one is not seen with
   it; a server that requires one refuses every client, as node does a client without one, and the
   client sees the connection reset, not OpenSSL's alert).
+- The Vite manifest of rolldown's wasm build (vite 8) keys a virtual module's chunk relative to
+  `/`: in its WASI the current directory is always `/` (wasi-libc's), not the process's. A virtual
+  entry's CSS then gets an entry of its own, under the key relative to the project: React Router 7's
+  build moves that one to the client, so `build/client/assets/server-build-<hash>.css` is there too,
+  an unreferenced copy of the root stylesheet. Natively the same happens with
+  `NAPI_RS_FORCE_WASI=true`: it needs rolldown to make its paths absolute against its root or cwd
+  option, or to start in the process's directory.
 
 ## Diagnostics
 
