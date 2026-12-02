@@ -27,8 +27,8 @@ const EVENT_TYPES: Record<FsEventMsg["kind"], FsEventType> = { 1: "create", 2: "
 
 export interface FsChannel {
   request(op: FsOp): Promise<FsReply>;
-  /** Registers a listener for a watch id allocated by the channel. */
-  addWatch(listener: (events: FsEventMsg[]) => void): number;
+  /** Registers a listener for a watch id allocated by the channel (of `path`: watched again in a new session). */
+  addWatch(listener: (events: FsEventMsg[]) => void, path: string, recursive: boolean): number;
   removeWatch(watch: number): void;
   /** The agent has the Fs op Sync (`fs-sync`). */
   readonly canSync?: boolean;
@@ -162,11 +162,14 @@ export class AgentFs implements PodFs {
   }
 
   async watch(path: string, listener: (events: FsEvent[]) => void, options: { recursive?: boolean } = {}): Promise<FsWatcher> {
-    const watch = this.channel.addWatch((events) =>
-      listener(events.map((e) => ({ type: EVENT_TYPES[e.kind], path: e.path }))),
+    const recursive = options.recursive ?? true;
+    const watch = this.channel.addWatch(
+      (events) => listener(events.map((e) => ({ type: EVENT_TYPES[e.kind], path: e.path }))),
+      path,
+      recursive,
     );
     try {
-      await this.channel.request({ op: "watch", watch, path, recursive: options.recursive ?? true });
+      await this.channel.request({ op: "watch", watch, path, recursive });
     } catch (e) {
       this.channel.removeWatch(watch);
       throw e;

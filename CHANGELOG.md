@@ -20,6 +20,16 @@ every commit.
   the SDK has `pod.tools` (`install`, `register`, `list`, `remove`, `which`) and `Pod.boot`'s `tools`, an image's
   build.json `tools` (`webpod-build build --tools`, `--env`): launchers for locked packages, downloaded on first use.
 
+- **A pod goes on after its guest agent restarts**: when the agent in the guest is
+  killed or runs out of memory (pod-init starts it again a second later), or its stream breaks, the
+  pod connects to its new session: the commands that were running end with `AGENT_RESTARTED`, as
+  what else waited for the agent, and the pod runs commands again, with its pod CA, host mode and
+  the ports host processes hold in the guest.
+  `pod.on("agent-restart")` tells it (`final` when the pod does not go on: 4 restarts within a
+  minute). Both streams start over at a frame, even when the agent died in the middle of one
+  (`packages/sdk/README.md`; `docs/agent-protocol.md`, "Framing"). With this release's engine;
+  with an older agent the connection ends as before.
+
 - **Host processes: `node --test` and `node --watch`**: node:test's runner and watch mode
   run on the host instead of in the guest. `--test` with its options (`--test-reporter`, `--test-name-pattern`,
   `--test-only`, `--test-concurrency`, `--experimental-test-isolation`, `--experimental-test-coverage`,...)
@@ -101,6 +111,51 @@ every commit.
   (`docs/host-exec.md`, "Known gaps"); a process's locks are removed when it ends, node:sqlite's too.
   The bench's drizzle-orm and prisma app: `npm ci` 5.3 s (380 s in the guest), its run 1.5 s (81 s).
 
+- **Host processes: bcrypt and argon2**: bcrypt 5.x and 6.x and argon2 0.40
+  and up, node-gyp addons, load on the host as their bindings on mature implementations fetched on first
+  use as the wasm substitutes are: bcrypt's on bcryptjs 3.0.3 (bcrypt in JS), argon2's on @node-rs/argon2's
+  wasm32-wasi build 2.2.2, every package of the fetch pinned to its version and sha512. The hashes are the
+  native addons', with their checks and errors, the arguments read as the native code reads them (a salt
+  or hash as a C string, a lone surrogate in a password as U+FFFD, rounds 4 to 30 and gen_salt's as a
+  byte, `$2a$`'s key length wrapping at 255 bytes: compared with the native addons for each), compare
+  in constant time; their install scripts (node-gyp-build's test load) stay on the host too. A process
+  that required one ran in the guest (the bench's scripts: 25-34 s and 12-15 s; about 3 s on the host
+  now, 1.8 s native). bcrypt's asynchronous hashes run on Web Workers, `UV_THREADPOOL_SIZE` of them
+  (4), as native's on libuv's thread pool (50 logins at once 1.1 s in Chromium and WebKit, native
+  1.3 s, the server's other requests answered meanwhile in under 50 ms; on the process's thread they
+  took 3.4 s and held those back as long). A bcrypt password Buffer that is not UTF-8, a salt with
+  characters outside bcrypt's base64, argon2's `associatedData` and versions other than 0x10 and 0x13
+  fall back (`docs/host-exec.md`, "Native addons").
+
+- **Host processes: oxlint and oxfmt**: oxc publishes their napi bindings for native platforms
+  only, so oxlint ran in the guest (node-fast's fallback table) and oxfmt with it. `scripts/oxc-wasip1/build.sh`
+  builds both from an oxc tag (`oxlint_vX.Y.Z`) for wasm32-wasip1-threads, with small patches for WASI (the library
+  only, the working directory from `PWD`, the ignore crate's directory entries on WASI, no symbolic links followed),
+  as `@webpodjs/oxlint-binding-wasm32-wasi` and `@webpodjs/oxfmt-binding-wasm32-wasi` of the same versions
+  (`.github/workflows/oxc-wasip1.yml` builds the tags npm has not got yet; publishing is by hand), which host mode
+  loads in place of `@oxlint/binding-*` and `@oxfmt/binding-*`, their threads as `worker_threads` threads. oxlint's
+  diagnostics and `--fix`, and oxfmt's formatted files, are native's on the three browsers; a run takes 0.8 to 1.5 s. No JS plugins (oxc has them on 64-bit platforms only).
+
+- **Host processes: napi-rs addons' threads start sooner**: a process no longer waits 1 s once the
+  last thread of a napi-rs wasm addon has loaded, oxlint's
+  and oxfmt's threads load with the addon, together, instead of one after the other (`NAPI_THREADS_AHEAD`), a thread
+  takes its process's resolutions of its runtime's modules, and `require()`'s function of an ES module of 64 KB and
+  more is cached as the ES module rewrite is (@emnapi/core's 340 KB: 60 ms in each process and thread). oxlint on 6
+  files took 1.9, 2.3 and 2.2 s in Chromium, Firefox and WebKit, 0.8, 1.0 and 0.9 s now; `oxfmt --check` 1.7, 2.1 and
+  2.1 s, 1.2, 1.4 and 1.1 s (`docs/host-exec.md`, "Performance").
+
+- **Host processes: sqlite3**: node-sqlite3 5.x and 6.x, a node-gyp addon, loads
+  on the host as its binding on SQLite's official wasm build, the instance node:sqlite and better-sqlite3
+  have: Database, Statement, their queues (serialize, parallelize, exclusive close and exec), parameters (an
+  ArrayBuffer view as a blob, as napi's IsBuffer), rows, errors and the trace, profile and change events, as
+  the addon gives them; under knex and sequelize too. Its work runs in a task of its own instead of libuv's
+  thread pool, so callbacks come in the addon's order, and `interrupt()` finds no statement in flight
+  (natively too when it follows the call at once). `Backup` and `loadExtension` fall back.
+  `npm install sqlite3` succeeds on the host: its install script (prebuild-install's download from GitHub's
+  releases, which have no CORS headers, or node-pre-gyp's, else a node-gyp build the guest cannot make) writes
+  a placeholder where the package's loader looks for the addon instead, which host processes load as the
+  binding (regular node cannot: `npm rebuild sqlite3` builds the addon in the guest).
+
 - **Host processes: prisma**: prisma 7's CLI runs on the host
   without its native schema engine. `generate`, `validate` and `format` no longer try to download
   it (binaries.prisma.sh has no CORS headers), nor does `@prisma/engines`' postinstall, and on
@@ -179,9 +234,22 @@ every commit.
   `expo start` runs without its mDNS announcement (host processes have no UDP: Known gaps), and on
   WebKit and Firefox `Date.parse` and `new Date(string)` read the strings V8 reads that the engine
   refuses (`2019-05-28Z`: docusaurus's blog archive failed on WebKit). A file another process
-  made after a lookup here found it missing opens (create-expo-app's template was ENOENT). The
-  `node-fast` image's fallback table has `gatsby` (lmdb, its datastore, has no wasm build; slow in
-  the guest: Known gaps).
+  made after a lookup here found it missing opens (create-expo-app's template was ENOENT).
+
+- **Host processes: gatsby 5**: `gatsby develop` and `gatsby build` run on the host
+  (in the guest a build of the starter did not finish in 15 minutes). lmdb 2.5.x, gatsby's datastore and
+  a native addon with no wasm build, loads as its binding on a store of host mode's own: lmdb's JS runs
+  as it is, and gatsby's workers and its engines (lmdb's JS bundled, its addon copied) read what the
+  main process wrote (`docs/host-exec.md`, "Known gaps": a file of its own beside `data.mdb`, read
+  transactions are not snapshots, memory and times). sharp 0.32 (gatsby-plugin-sharp's) loads as
+  `@img/sharp-wasm32` 0.33.5's binding, fetched into the cache: its images are libvips 8.15's, not the
+  native build's bytes. parcel 2's `@parcel/fs-search`, `@parcel/hash` and `@parcel/source-map`, with
+  which gatsby compiles its config, have bindings of their own (XXH3-64 for the hash). gatsby-starter-default's
+  build takes 135 s in Chromium, 205 s in WebKit and 238 s in Firefox (54 s natively) and gives the files
+  of a native build with the same sharp, but for the build time a page prints (and, in Firefox, the order
+  of a page's `<meta>` tags: `docs/host-exec.md`, "Known gaps"); develop serves the page at 62 s in
+  Chromium, 88 s in WebKit and 103 s in Firefox (23 to 28 s natively), and an edit of it is in the page's
+  chunk 2 to 3 s later. Another lmdb (parcel 2.12's 2.8) falls back.
 
 ### Changed
 
@@ -221,6 +289,22 @@ every commit.
 
 ### Fixed
 
+- **Host processes: a pipe's last bytes before its end are no longer lost**: a host process
+  reading its stdin, or a pipe at fd 3 and up from its parent, could get EOF with the writer's last bytes
+  still unread, when they came in just as it looked (after its look at the data, before its look at the
+  end). The e2e caught it once: a child at a socket on fd 3 got its parent's "a", then EOF, not "ab".
+
+- **Host processes: sequelize's SQLite dates on WebKit**: a date and time with a space before
+  its zone, as sequelize stores its `DATE`s in SQLite ("2020-02-02 00:00:00.000 +00:00"; `createdAt`,
+  `updatedAt`), and the like (`Z`, `UTC`, `GMT+0100`, `+0530`), were Invalid Dates on WebKit: V8 reads them
+  (its legacy parser), JavaScriptCore does not. Host processes on WebKit read them as V8 does now.
+
+- **Host processes: a SQLite database is no longer locked for good by a killed writer**: a host process killed (SIGKILL, SIGTERM) or a `worker_threads` thread terminated in a
+  transaction left its `<db>.lock` directory, and every connection then failed with `database is
+  locked` until it was removed by hand. The lock is now a symlink to its owner, taken over when the
+  owner is gone, as lmdb's write lock (`docs/host-exec.md`, "Known gaps"); the next writer rolls the
+  killed one's transaction back, as SQLite does after a crash.
+
 - **A guest agent that restarts no longer leaves the pod hanging**: when the agent's
   session ended (at a frame it could not read, as from an older SDK, or a crash), it killed the
   processes it ran, and its next session could not open the agent's port while a thread of the last
@@ -241,20 +325,22 @@ every commit.
   install script that loads a native addon without a substitute before anything visible happened
   now runs in the guest at once, whatever its loader catches.
 
+- **Host processes: axios requests keep the process running**: a host process had the
+  Worker's `XMLHttpRequest` as a global, which node has not: axios 1.x took its xhr adapter, whose
+  requests kept nothing running, and a process waiting for one ended with exit 0 (gatsby build, after
+  loading its config). There is no `XMLHttpRequest` now, as in node.
+
+- **Host processes: a fallback after a large module runs the program again**: writing
+  a rewritten module to the async context frames' cache counted as the program's side effect, so an
+  unsupported addon required after one (lmdb's after msgpackr's) ended the process with exit 70 instead
+  of running it again in the guest.
+
 - **Host processes: watchers see a file renamed over another**: `sed -i` and editors
   that save through a temporary file rename it over the file. `fs.watch` of that file now reports it
   as inotify does (the watch was the old file's: `change`, then `rename`), node's recursive watch
   its change, and the @parcel/watcher substitute, now on the mount's events instead of node's
   recursive watch, a create of the file's name, as its native inotify backend: Angular 22's
   `ng serve` rebuilds after such an edit.
-
-- **Host processes: `npm ci` while a guest process watches the project**: for its
-  watchers the guest replays a host process's deletes, each by making the deleted path again for a
-  moment. The removal of their directory (`npm ci` replacing `node_modules`) could then fail with
-  `ENOTEMPTY`, and a failed request whose file a later one of the same batch had closed ended the
-  process's file system session (exit 70, "its file system session failed"). A directory's removal
-  now waits for the replays under it, and a request that fails with `ENOTEMPTY` that way goes again
-  after the replay, as one that met a replayed path with `ENOENT` already did.
 
 - **Host processes: yarn 1**: yarn 1 (classic) on the host said "You don't appear to have
   an internet connection" and skipped its cache folder at every command: host processes reported
@@ -263,11 +349,6 @@ every commit.
   guest's interfaces (its `eth0`, with the address the net Worker's DHCP gives the guest), and yarn 1
   caches in `$HOME/.cache/yarn` unless its cache folder is configured. install, add, run, why and
   list give native yarn's output (`packages/host-exec/test/fixtures/pm/yarn1`).
-
-- **A host process's stat through a symlink could be stale**: its stat cache kept what a path through
-  a symlink stat'ed as (missing, its size) after the process made, wrote or removed the file under its directory's
-  own name: `fs.existsSync('link/f')` stayed false after `fs.writeFileSync('dir/f')`, a read of `link/f` failed
-  with ENOENT. Those entries are dropped at the process's next change now.
 
 - **Host processes: a name below a file is ENOTDIR**: `fs.statSync('index.js/x')` failed
   with EACCES, and `fs.openSync` and `fs.readFileSync` of such a path with ENOENT, when the file was not
@@ -297,13 +378,6 @@ every commit.
   no end in Safari). It lists it once and stats each entry once now: 8 s for 1000 files, 21 s for
   3000 (Safari 31 s, Firefox 41 s).
 
-- **The snapshot store after a boot in a Safari private window**: where the snapshot
-  store is in IndexedDB (Safari private windows, WebKit temporary profiles: no OPFS sync handles),
-  everything a FS Worker did with it after a boot snapshot's import failed with "The database
-  connection is closing": a second import (another boot of the image), storing the downloaded RAM
-  after the resume (a warning; the next boot downloaded it again), memory snapshots. Since v0.2.0 the import reads the RAM back on another handle of the store, and that handle closed the
-  connection they share when it went. The connection is closed when its last handle goes now.
-
 - **A guest command's own processes end with it when the agent's session ends**:
   when the guest agent's session ended (a Resume after a memory snapshot, a broken stream), it
   killed the processes it had started but not what they had started: behind the shell of
@@ -312,6 +386,78 @@ every commit.
   processes running, and the data disk frozen when it died during a snapshot's freeze (every write
   to `/data` then waited for good): the next agent process ends those processes and thaws it
   first. With this release's engine.
+
+- **A full disk no longer hangs the pod**: where the browser's
+  storage is full, OPFS refuses a new directory or file with NotFoundError (Chromium), which the FS
+  Worker took for "not there" and then stopped on (`RuntimeError: unreachable`): it answered nothing
+  more, and the pod hung at the next chunk of the root image it downloaded. That chunk is now served
+  without being cached, as when the origin's quota is used up, and what has to be kept fails as it
+  should: a data disk write with EIO, a workspace file or a snapshot with ENOSPC (EIO when the
+  origin's estimate does not say it is full).
+
+- **SolidStart dev and other rolldown users on WebKit could stop for good**: the idle threads of
+  a napi-rs substitute's wasm (rolldown's, oxc's) wait in `memory.atomic.wait32`, where JavaScriptCore keeps the
+  thread's heap: a collection of it cannot end, the page's GC helper threads wait in it, and another heap's
+  synchronous collection (a WebAssembly memory past JavaScriptCore's fast memories) then waits for ever. SolidStart
+  2's `vite dev` never answered its first request in about half of the runs, its host process at 0 CPU. On WebKit
+  such a module is rewritten when it is compiled: each wait goes in 100 ms slices with the module's `sched_yield`
+  between them, which lets the collection end, as host-exec's own waits do since (`docs/host-exec.md`, "Known
+  gaps").
+
+- **mini-ide (webpod.top): a server slower than two minutes to start gets its preview**:
+  the preview pane waited 120 s for port 3000 from the IDE's start and then showed "Preview of port
+  3000 failed: nothing listens on port 3000" for good, which a first visit on a slow network takes
+  longer than (the guest mode on the iOS 26 Simulator: its server listened at 240 s). The IDE shows
+  the preview once the server says it listens (its "listening on", vite's "Local:"), and
+  `<PodPreview>` (`@webpodjs/react`) has a Retry button after a failure.
+
+## v0.2.3 (2026-12-02)
+
+A fix release for four bugs 0.2.0 has: with a process in the guest watching the project, a host
+`npm ci` could fail (ENOTEMPTY, or exit 70 when its file system session failed); in Safari private
+windows the snapshot store stopped working after the first boot snapshot's import; and a host
+process's stat cache could keep a file another process made missing, or one through a symlink
+stale. The FS Worker (its wasm too) and host-exec change. The engine is v0.2.2's, file for file,
+but its manifest's build commit, and every image's boot snapshot is bound to this engine; as every
+release, memory snapshots are bound to the engine build, so v0.2.2's do not resume.
+
+### Fixed
+
+- **Host processes: `npm ci` while a guest process watches the project**: for its
+  watchers the guest replays a host process's deletes, each by making the deleted path again for a
+  moment. The removal of their directory (`npm ci` replacing `node_modules`) could then fail with
+  `ENOTEMPTY`, and a failed request whose file a later one of the same batch had closed ended the
+  process's file system session (exit 70, "its file system session failed"). A directory's removal
+  now waits for the replays under it, and a request that fails with `ENOTEMPTY` that way goes again
+  after the replay, as one that met a replayed path with `ENOENT` already did.
+
+- **The snapshot store after a boot in a Safari private window**: where the snapshot
+  store is in IndexedDB (Safari private windows, WebKit temporary profiles: no OPFS sync handles),
+  everything a FS Worker did with it after a boot snapshot's import failed with "The database
+  connection is closing": a second import (another boot of the image), storing the downloaded RAM
+  after the resume (a warning; the next boot downloaded it again), memory snapshots. Since v0.2.0 the import reads the RAM back on another handle of the store, and that handle closed the
+  connection they share when it went. The connection is closed when its last handle goes now.
+
+- **Host processes: a file another process made, or one seen through a symlink, could stay missing**: a host process's stat cache answered from what it had looked up
+  before. A file a lookup had found missing stayed `ENOENT` for `open()`, `readFile` and streams
+  after another process (a child) made it, until the process changed something itself
+  (create-expo-app: "Something went wrong in downloading and extracting the project files:
+  ENOENT"); and a path through a symlink kept what it stat'ed as (missing, its size) after the
+  process made, wrote or removed the file under its directory's own name:
+  `fs.existsSync('link/f')` stayed false after `fs.writeFileSync('dir/f')`, a read of `link/f`
+  failed with `ENOENT` (pnpm's `node_modules` are links). Both follow those changes now.
+
+### Known issues
+
+- **Host processes: a react-router 7 build with tailwind 4 fails**, as in 0.2.2: tailwind's
+  `@tailwindcss/oxide` scans in napi-rs threads, whose wasm 0.2's host processes do not start
+  ("Invalid wasm source" in a thread): `react-router build` exits 1 with an incomplete
+  `build/client`. 0.3.0 runs it; `WEBPOD_NODE=guest` runs the build in the guest.
+- **A host `npm ci` can still fail while a guest process watches the project**: with a large
+  backlog of the guest's replays (the removal of a big `node_modules` replayed for a watcher there,
+  one started with `WEBPOD_NODE=guest`, @parcel/watcher in the guest), one host `npm ci` in several
+  can fail with ENOTEMPTY (5 of 6 passed; 0.2.2: 1 of 6). Stopping the watcher for the install avoids
+  it.
 
 ## v0.2.2 (2026-12-02)
 

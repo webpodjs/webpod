@@ -130,10 +130,22 @@ const impls = ["buffer", "fs", "misc", "vm", "types", "url", "os", "esm", "encod
 const wasi = "const WasiPreview1 = (() => {\n" + part("wasi-preview1.js") + "\nreturn { createWasi, WasiExit };\n})();\n" + part("wasi-vfs.js") + "\n";
 // The await rewrite's scan (acf-scan.js), its state its own.
 const acfScan = "const acfScan = (() => {\n" + part("acf-scan.js") + "\nreturn acfScan;\n})();\n";
-// SQLite's wasm instance of a process (sqlite-wasm.js: node:sqlite's, impl-sqlite.js, and better-sqlite3's binding,
-// impl-better-sqlite3.js, which process.dlopen loads: impl-napi.js), their names their own.
-const sqliteParts = "const sqliteWasm = (() => {\n" + part("sqlite-wasm.js") + "\nreturn sqliteWasm;\n})();\n"
-  + "const betterSqlite3Binding = (() => {\n" + part("impl-better-sqlite3.js") + "\nreturn betterSqlite3Binding;\n})();\n";
+// The file locks of host processes (host-lock.js: SQLite's and lmdb's); SQLite's wasm instance of a process
+// (sqlite-wasm.js: node:sqlite's, impl-sqlite.js, and better-sqlite3's binding, impl-better-sqlite3.js, which
+// process.dlopen loads: impl-napi.js), their names their own.
+const sqliteParts = "const hostLocks = (() => {\n" + part("host-lock.js") + "\nreturn hostLocks;\n})();\n"
+  + "const sqliteWasm = (() => {\n" + part("sqlite-wasm.js") + "\nreturn sqliteWasm;\n})();\n"
+  + "const betterSqlite3Binding = (() => {\n" + part("impl-better-sqlite3.js") + "\nreturn betterSqlite3Binding;\n})();\n"
+  // lmdb's binding (impl-lmdb.js), which process.dlopen loads too.
+  + "const lmdbBinding = (() => {\n" + part("impl-lmdb.js") + "\nreturn lmdbBinding;\n})();\n"
+  // parcel's fs-search, hash and source-map bindings (impl-parcel.js), the same.
+  + "const { parcelFsSearchBinding, parcelHashBinding, parcelSourceMapBinding } = (() => {\n" + part("impl-parcel.js") + "\nreturn { parcelFsSearchBinding, parcelHashBinding, parcelSourceMapBinding };\n})();\n"
+  // sharp 0.32's binding on @img/sharp-wasm32's (impl-sharp.js).
+  + "const { SHARP_WASM_VERSION, SHARP_WASM_RUNTIME, sharp032Binding } = (() => {\n" + part("impl-sharp.js") + "\nreturn { SHARP_WASM_VERSION, SHARP_WASM_RUNTIME, sharp032Binding };\n})();\n"
+  // bcrypt's and argon2's bindings (impl-password-hash.js), which process.dlopen loads too.
+  + "const { bcryptBinding, argon2Binding } = (() => {\n" + part("impl-password-hash.js") + "\nreturn { bcryptBinding, argon2Binding };\n})();\n"
+  // node-sqlite3's binding (impl-node-sqlite3.js), on the same instance.
+  + "const nodeSqlite3Binding = (() => {\n" + part("impl-node-sqlite3.js") + "\nreturn nodeSqlite3Binding;\n})();\n";
 // @electron-internal/extract-zip's binding (impl-extract-zip.js, which process.dlopen loads), its names its own.
 const extractZip = "const extractZipBinding = (() => {\n" + part("impl-extract-zip.js") + "\nreturn extractZipBinding;\n})();\n";
 // The rewrites' cache versions (scripts/rewrite-fingerprint.mjs): what makes their output, node's acorn as it comes.
@@ -163,7 +175,7 @@ writeFileSync(join(dist, "sqlite3.wasm"), sqlite);
 // brotli and zstd (about 0.8 and 0.5 MB): files of their own too, which the controller fetches for a process when it
 // first uses one (assets).
 for (const n of ["brotli", "zstd"]) if (codecs[n]) writeFileSync(join(dist, n + ".wasm"), codecs[n]);
-for (const f of ["worker.js", "p9-vfs.js", "pipe.js", "pipe.d.ts", "spawn-route.js", "substitutes.js", "ro-tree.js", "net-client.js", "unix-socket.js"]) copyFileSync(join(here, "src", f), join(dist, f));
+for (const f of ["worker.js", "p9-vfs.js", "pipe.js", "pipe.d.ts", "spawn-route.js", "substitutes.js", "ro-tree.js", "net-client.js", "unix-socket.js", "wasm-gc.js"]) copyFileSync(join(here, "src", f), join(dist, f));
 const abi = join(here, "../abi/dist");
 if (!existsSync(join(abi, "index.js"))) throw new Error("@webpodjs/abi is not built (npm run build -w @webpodjs/abi)");
 for (const f of readdirSync(abi)) if (f.endsWith(".js")) copyFileSync(join(abi, f), join(dist, "abi", f));

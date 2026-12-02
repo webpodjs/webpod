@@ -154,7 +154,27 @@ export interface PodBackend {
    * a pid below -1 is a process group. 0 or the errno.
    */
   readonly killPid?: ((pid: number, signal: number, uid: number) => Promise<number>) | null;
+  /** `pod.on("agent-restart")`, for backends with a guest agent: unsubscribes when called. */
+  onAgentRestart?(listener: (event: AgentRestart) => void): () => void;
   dispose(): Promise<void>;
+}
+
+/**
+ * `pod.on("agent-restart")`: the guest agent started a new session (it was killed, ran out of memory, or its stream
+ * broke). What it ran has ended: those processes' `exit` and what else waited for the agent rejected with
+ * `AGENT_RESTARTED`; the pod goes on with the new session unless `final`.
+ */
+export interface AgentRestart {
+  /** The new session: 2 at the first restart. */
+  session: number;
+  /** Processes of the last session that ended with it. */
+  ended: number;
+  /**
+   * The pod does not go on: every later call fails with `AGENT_RESTARTED` (the agent restarted 4 times within a
+   * minute, came back as another agent, or is too old to take a new session).
+   */
+  final: boolean;
+  reason: string;
 }
 
 export type IsolationMode = "iso" | "noiso";

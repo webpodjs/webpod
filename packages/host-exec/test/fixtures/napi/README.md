@@ -21,6 +21,8 @@ BUILD_ARGS='["dev.cjs"]' node test/run.mjs --npm $F/vite-react-swc --build #... 
 BUILD_ARGS='["run.cjs"]' node test/run.mjs --npm $F/swc-jest --build # jest 30 + @swc/jest (its test environment needs vm contexts)
 BUILD_ARGS='["run.cjs"]' node test/run.mjs --npm $F/parcel-watcher --build # @parcel/watcher on fs.watch, tailwind --watch
 BUILD_ARGS='["run.cjs"]' node test/run.mjs --npm $F/sharp --build # sharp (its own @img/sharp-wasm32: emscripten pthreads on worker_threads)
+BUILD_ARGS='["run.cjs"]' node test/run.mjs --npm $F/password-hash --scripts --build # bcrypt and argon2 (node-gyp) on bcryptjs and @node-rs/argon2's wasm32-wasi build
+BUILD_ARGS='["run.cjs"]' node test/run.mjs --npm $F/oxc --build # oxlint and oxfmt on @webpodjs/<app>-binding-wasm32-wasi (scripts/oxc-wasip1; --wasm-cache <dir> until they are published)
 BUILD_ARGS='["run.cjs"]' BUILD_TIMEOUT=600000 \
   node test/run.mjs --npm $F/astro --build # astro 7 build beside a busy process (compiler, rolldown, satteri)
 ```
@@ -37,6 +39,18 @@ TypeScript stripped (node's module.stripTypeScriptTypes, imports of.ts as.js); p
 node test/run.mjs --project $F/better-sqlite3 $F/better-sqlite3/cmds.json
 ```
 
+sqlite3 (node-sqlite3 5.x and 6.x: its binding on SQLite's wasm build, src/impl-node-sqlite3.js) runs with --project
+as well: its addon comes from prebuild-install's download at the native install (the host's leaves a placeholder,
+src/spawn-route.js sqlite3Install). cmds.json: the API (open, run, get, all, each, map, parameters, types, errors,
+statements, serialize, configure, a second process, close), the trace / profile / change events, knex 3 and sequelize 6
+(its dates), interrupt(), the queue with every kind of parameter (queue.cjs), two processes writing in transactions
+(multi.cjs).
+
+```sh
+(cd $F/node-sqlite3 && npm ci)
+node test/run.mjs --project $F/node-sqlite3 $F/node-sqlite3/cmds.json
+```
+
 nx 24 runs with --project too: npm
 workspaces of two projects, whose build targets run node (nx:run-commands; nx:run-script's `npm run` needs npm on the
 PATH, which the harness has not), and nx's commands: show projects, run-many twice (the second from nx's cache), graph
@@ -48,6 +62,29 @@ show-sorted compares them sorted.
 ```sh
 (cd $F/nx && npm ci && npm install --no-save --force @nx/nx-linux-x64-musl@24.1.0)
 PROJECT_SKIP='^/node_modules/@nx/nx-linux-x64-gnu/|^/\.nx/' node test/run.mjs --project $F/nx $F/nx/cmds.json
+```
+
+lmdb 2.5.3 runs with
+--project, against the real addon natively: its API as gatsby uses it and more (api.cjs, compressed and not), two
+processes taking turns and racing (processes.cjs), a process killed in a write transaction (stale.cjs), and timings on
+stderr (perf.cjs: 100k entries; get, getRange, transactions, async batches, 20 KB values, reopening). The cases
+lmdb-* (test/cases.js) run lmdb's JS with placeholder addons (test/fixtures/lmdb).
+
+```sh
+(cd $F/lmdb && npm ci)
+node test/run.mjs --project $F/lmdb $F/lmdb/cmds.json
+```
+
+sharp 0.32.6 (gatsby-plugin-sharp's; its binding is @img/sharp-wasm32 0.33.5's, src/impl-sharp.js, which needs
+@emnapi/runtime 1.2.0) runs with --project: its install script downloads libvips for the platform it runs on, and host
+mode is musl, so overlay/ has the linuxmusl-x64 addon's place (a placeholder) and its vendor/versions.json; the wasm
+packages come from the registry, or from a cache made with FETCH (node -e "$FETCH" @img/sharp-wasm32 0.33.5 <cache>
+<registry>, the same for @emnapi/runtime 1.2.0; FETCH is src/substitutes.js's) given as --wasm-cache <cache>. run.cjs
+prints what does not depend on libvips' version (host mode's is 8.15): sizes, formats, channels.
+
+```sh
+(cd $F/sharp032 && npm ci)
+PROJECT_SKIP='/sharp/vendor/' PROJECT_OVERLAY=$F/sharp032/overlay node test/run.mjs --project $F/sharp032 $F/sharp032/cmds.json
 ```
 
 Behind a TLS-inspecting egress gateway add PW_IGNORE_HTTPS_ERRORS=1; BROWSERS=chromium for one browser.

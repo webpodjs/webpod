@@ -68,3 +68,22 @@ test("PodProvider, PodFileTree, useProcess, PodTerminal", async (t) => {
   await page.waitForFunction(() => document.querySelector("#term .xterm-rows")?.textContent.includes("terminal works"));
   assert.deepEqual(errors, []);
 });
+
+test("PodPreview: a failure says why, Retry waits for the port again", async (t) => {
+  if (!browser) return t.skip("no Playwright browser");
+  const page = await browser.newPage();
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  await page.goto(base);
+  await page.waitForSelector("#preview button:text('Retry')");
+  assert.match(await page.textContent("#preview"), /^Preview of port 3000 failed: .*no inbound networking/);
+  // Something listens now: the retry finds the port and shows the preview.
+  await page.evaluate(() => {
+    window.__pod.net.connect = async () => ({ abort() {} });
+    window.__pod.net.expose = async (port) => "/preview-" + port + "/";
+  });
+  await page.click("#preview button");
+  await page.waitForSelector("#preview iframe");
+  assert.equal(await page.getAttribute("#preview iframe", "src"), "/preview-3000/");
+  assert.deepEqual(errors, []);
+});

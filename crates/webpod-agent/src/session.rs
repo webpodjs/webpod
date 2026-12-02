@@ -12,9 +12,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use webpod_agent_proto::{
-    DEFAULT_WINDOW, ExitStatus, GuestMsg, HostMsg, MAX_CHUNK, OUTPUT_FRAME_HEADER, OutputStream,
-    PROTOCOL_VERSION, ReadFrame, SpawnRequest, finish_output_frame, read_message_or_skip,
-    write_message,
+    DEFAULT_WINDOW, ExitStatus, GuestMsg, HostMsg, MAX_CHUNK, MAX_FRAME, OUTPUT_FRAME_HEADER,
+    OutputStream, PROTOCOL_VERSION, ReadFrame, SpawnRequest, finish_output_frame,
+    read_message_or_skip, write_message,
 };
 
 use crate::ca;
@@ -109,30 +109,67 @@ impl Out {
     }
 }
 
+/// Where a session's streams start (docs/agent-protocol.md, "Framing").
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Start {
+    /// The boot's first: both streams start at a frame.
+    First,
+    /// The first of an agent process after one that died, in the middle of a frame it may have been writing: the
+    /// preamble goes first, and the input is dropped up to the host's Rejoin.
+    AfterDeadAgent,
+    /// After another session of this process: the input is dropped up to the host's Rejoin.
+    Again,
+}
+
+/// Zero bytes before the Hello of an agent process after one that died: they complete a frame it cut short (at most
+/// MAX_FRAME and its length), and the host takes the zero-length frames after it for this preamble (`resync`).
+const PREAMBLE: usize = MAX_FRAME + 8;
+
 /// Runs a session until the host disconnects, then kills the processes it started.
-pub fn run<R: Read, W: Write + Send + 'static>(mut reader: R, writer: W) -> io::Result<()> {
+pub fn run<R: Read, W: Write + Send + 'static>(
+    mut reader: R,
+    writer: W,
+    start: Start,
+) -> io::Result<()> {
     let (tx, rx) = mpsc::channel::<Outgoing>();
     let out = Out(tx);
     let writer_thread = thread::spawn(move || write_loop(writer, rx));
-    out.send(hello()).ok();
+    let session = sys::random_u64();
+    if start == Start::AfterDeadAgent {
+        out.frame(vec![0; PREAMBLE]);
+    }
+    out.send(hello(session, false)).ok();
     hostexec::attach(out.clone());
 
     let procs: Procs = Arc::default();
     let watches = Watches::default();
-    let result = loop {
-        match read_message_or_skip::<HostMsg, _>(&mut reader) {
-            Ok(Some(ReadFrame::Message(msg))) => handle(msg, &procs, &watches, &out),
-            // The session goes on (its processes too): what the frame asked for goes unanswered.
-            Ok(Some(ReadFrame::Skipped(why))) => {
-                eprintln!("webpod-agent: skipped {why}");
-                out.send(GuestMsg::Error {
-                    message: format!("skipped {why}"),
-                })
-                .ok();
+    let synced = match start {
+        Start::First => Ok(Some(Vec::new())),
+        Start::AfterDeadAgent | Start::Again => skip_to_rejoin(&mut reader, session, &out),
+    };
+    let result = match synced {
+        Ok(Some(rest)) => {
+            let mut reader = io::Cursor::new(rest).chain(reader);
+            loop {
+                match read_message_or_skip::<HostMsg, _>(&mut reader) {
+                    Ok(Some(ReadFrame::Message(msg))) => {
+                        handle(msg, session, &procs, &watches, &out)
+                    }
+                    // The session goes on (its processes too): what the frame asked for goes unanswered.
+                    Ok(Some(ReadFrame::Skipped(why))) => {
+                        eprintln!("webpod-agent: skipped {why}");
+                        out.send(GuestMsg::Error {
+                            message: format!("skipped {why}"),
+                        })
+                        .ok();
+                    }
+                    Ok(None) => break Ok(()),
+                    Err(e) => break Err(e),
+                }
             }
-            Ok(None) => break Ok(()),
-            Err(e) => break Err(e),
         }
+        Ok(None) => Ok(()),
+        Err(e) => Err(e),
     };
 
     hostexec::reset(true);
@@ -165,10 +202,54 @@ fn write_loop<W: Write>(mut writer: W, rx: Receiver<Outgoing>) {
     }
 }
 
-/// Words after the version in Hello's agent string name optional behaviour (docs/agent-protocol.md).
-const FEATURES: &str = "ca-gate fs-replay fs-sync mount-bind host-exec host-listen kill";
+/// Drops the input up to the host's Rejoin for `session` (length 11, its tag, the version, `session`): what the host
+/// sent the last session, from wherever that one stopped reading. Returns what follows it; None at the end of the input.
+fn skip_to_rejoin<R: Read>(reader: &mut R, session: u64, out: &Out) -> io::Result<Option<Vec<u8>>> {
+    const HEAD: [u8; 5] = [11, 0, 0, 0, 0x21];
+    const LEN: usize = 15;
+    let nonce = session.to_le_bytes();
+    let mut buf = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    let mut dropped = 0;
+    loop {
+        let n = match reader.read(&mut chunk) {
+            Ok(0) => return Ok(None),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        buf.extend_from_slice(&chunk[..n]);
+        let found = (0..(buf.len() + 1).saturating_sub(LEN))
+            .find(|&i| buf[i..i + 5] == HEAD && buf[i + 7..i + LEN] == nonce);
+        if let Some(i) = found {
+            if dropped + i > 0 {
+                eprintln!(
+                    "webpod-agent: dropped {} bytes before the host's Rejoin",
+                    dropped + i
+                );
+            }
+            let version = u16::from_le_bytes([buf[i + 5], buf[i + 6]]);
+            if version != PROTOCOL_VERSION {
+                let message = format!(
+                    "protocol version {version} unsupported, agent speaks {PROTOCOL_VERSION}"
+                );
+                out.send(GuestMsg::Error { message }).ok();
+            }
+            return Ok(Some(buf.split_off(i + LEN)));
+        }
+        // Keep what may be the start of a Rejoin split between two reads.
+        let keep = buf.len().min(LEN - 1);
+        dropped += buf.len() - keep;
+        buf.drain(..buf.len() - keep);
+    }
+}
 
-fn hello() -> GuestMsg {
+/// Words after the version in Hello's agent string name optional behaviour (docs/agent-protocol.md).
+const FEATURES: &str =
+    "ca-gate fs-replay fs-sync mount-bind host-exec host-listen kill resync resume-hello rejoin";
+
+/// The session's Hello: `session=<hex>` for the host's Rejoin; `resumed` when it answers a Resume.
+fn hello(session: u64, resumed: bool) -> GuestMsg {
     // The kernel's pid_max: the host numbers its own processes above it (docs/agent-protocol.md).
     let pid_max = std::fs::read_to_string("/proc/sys/kernel/pid_max")
         .ok()
@@ -178,8 +259,9 @@ fn hello() -> GuestMsg {
     GuestMsg::Hello {
         version: PROTOCOL_VERSION,
         agent: format!(
-            "webpod-agent {} {FEATURES}{pid_max}",
-            env!("CARGO_PKG_VERSION")
+            "webpod-agent {} {FEATURES}{pid_max} session={session:016x}{}",
+            env!("CARGO_PKG_VERSION"),
+            if resumed { " resumed" } else { "" }
         ),
     }
 }
@@ -226,7 +308,7 @@ fn reset(procs: &Procs, watches: &Watches) {
     }
 }
 
-fn handle(msg: HostMsg, procs: &Procs, watches: &Watches, out: &Out) {
+fn handle(msg: HostMsg, session: u64, procs: &Procs, watches: &Watches, out: &Out) {
     let lookup = |id: u32| {
         let proc = procs.lock().unwrap().get(&id).cloned();
         if proc.is_none() {
@@ -238,17 +320,19 @@ fn handle(msg: HostMsg, procs: &Procs, watches: &Watches, out: &Out) {
         proc
     };
     match msg {
-        HostMsg::Hello { version } if version != PROTOCOL_VERSION => {
+        HostMsg::Hello { version } | HostMsg::Rejoin { version, .. }
+            if version != PROTOCOL_VERSION =>
+        {
             let message =
                 format!("protocol version {version} unsupported, agent speaks {PROTOCOL_VERSION}");
             out.send(GuestMsg::Error { message }).ok();
         }
-        HostMsg::Hello { .. } => {}
+        HostMsg::Hello { .. } | HostMsg::Rejoin { .. } => {}
         HostMsg::Resume => {
             reset(procs, watches);
             hostexec::reset(false);
             listen::reset();
-            out.send(hello()).ok();
+            out.send(hello(session, true)).ok();
         }
         HostMsg::Spawn(req) => {
             // Messages after it (stdin, ...) wait too: they refer to the process.
@@ -718,7 +802,12 @@ mod tests {
         });
         write_message(&mut frames, &spawn).unwrap();
         let dropped = Arc::new(AtomicBool::new(false));
-        run(Then(io::Cursor::new(frames)), Tracked(dropped.clone())).unwrap();
+        run(
+            Then(io::Cursor::new(frames)),
+            Tracked(dropped.clone()),
+            Start::First,
+        )
+        .unwrap();
         let t = Instant::now();
         while !dropped.load(Ordering::SeqCst) && t.elapsed() < Duration::from_secs(2) {
             thread::sleep(Duration::from_millis(10));

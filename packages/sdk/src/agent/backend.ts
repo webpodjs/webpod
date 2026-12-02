@@ -1,7 +1,7 @@
 import { WebPodError } from "../errors.js";
 import { createFsRouter } from "../fs-router.js";
 import { SIGNAL_NUMBERS } from "../types.js";
-import type { BackendProcess, BackendSpawnRequest, ExitStatus, FsEvent, PodBackend, PodFs, PtySize, Signal } from "../types.js";
+import type { AgentRestart, BackendProcess, BackendSpawnRequest, ExitStatus, FsEvent, PodBackend, PodFs, PtySize, Signal } from "../types.js";
 import { hiddenNote, visibleDeadline, visibleTimeout } from "../timers.js";
 import { AgentFs, errnoError } from "./fs.js";
 import {
@@ -15,8 +15,11 @@ import {
   type HostModeMsg,
   type HostMsg,
   MAX_CHUNK,
+  MAX_FRAME,
   type OutputStreamId,
   PROTOCOL_VERSION,
+  ProtocolError,
+  ZeroLengthFrame,
   decodeGuestMsg,
   encodeHostMsg,
 } from "./protocol.js";
@@ -52,6 +55,13 @@ export interface AgentBackendOptions {
    * workspace's `settle`: page changes are replayed in the guest first.
    */
   beforeSpawn?: () => Promise<unknown> | undefined;
+  /** Diagnostics (warnings of the agent, a session's restart, a resynced stream). Default: the console. */
+  onLog?: (level: string, text: string) => void;
+  /**
+   * Restarts of the agent within a minute that the connection goes on after (agents with `rejoin`); at one more it
+   * ends (`final`). Default 3; 0: it ends at the first.
+   */
+  maxRestarts?: number;
 }
 
 export interface CaInstallResult {
@@ -71,6 +81,11 @@ export interface HostModeChannel {
   send(msg: HostModeMsg): Promise<void>;
   /** Where the agent's host mode messages go (one listener; null drops them). */
   listen(listener: ((msg: GuestHostModeMsg) => void) | null): void;
+  /**
+   * Called when the agent starts a new session that the connection goes on with: the host-mode processes of the last
+   * are gone (their shims with it). Its HostExecInfo, the last one sent, is sent again. Unsubscribes when called.
+   */
+  onSession?(listener: () => void): () => void;
   /** Resolves once the connection to the agent is over. */
   readonly closed: Promise<void>;
 }
@@ -78,6 +93,9 @@ export interface HostModeChannel {
 export interface AgentBackend extends PodBackend {
   /** Agent identification from its hello, e.g. `webpod-agent 0.0.0`. */
   readonly agent: string;
+  /** The agent's session: 1, then one more at each restart the connection went on after (agents with `rejoin`). */
+  readonly session: number;
+  onAgentRestart(listener: (event: AgentRestart) => void): () => void;
   /** Appends a CA certificate to the guest's trust stores (idempotent). */
   installCa(pem: string): Promise<CaInstallResult>;
   /** `settled` of the `caCertificate` install, or null when none was given. */
@@ -292,6 +310,7 @@ class AgentProcess implements BackendProcess {
 export async function createAgentBackend(options: AgentBackendOptions): Promise<AgentBackend> {
   const writer = options.transport.writable.getWriter();
   const reader = options.transport.readable.getReader();
+  const log = options.onLog ?? ((level: string, text: string) => (level === "warn" ? console.warn : console.info)(`webpod-agent: ${text}`));
   const procs = new Map<number, AgentProcess>();
   const fsRequests = new Map<number, Deferred<FsReply>>();
   const caRequests = new Map<number, { installed: Deferred<CaInstallResult>; settled: Deferred<string[]> }>();
@@ -299,10 +318,10 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
   const listenRequests = new Map<number, Deferred<{ req: number; port: number } | { errno: number }>>();
   const connectRequests = new Map<number, Deferred<{ port: number } | { errno: number }>>();
   const killRequests = new Map<number, Deferred<number>>();
-  const watches = new Map<number, (events: FsEventMsg[]) => void>();
+  const watches = new Map<number, { listener: (events: FsEventMsg[]) => void; path: string; recursive: boolean }>();
   let nextReq = 1;
   let nextWatch = 1;
-  const decoder = new FrameDecoder();
+  let decoder = new FrameDecoder();
   let nextId = 1;
   let closed: unknown;
   let writes = Promise.resolve();
@@ -322,11 +341,8 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
   const hello = new Deferred<string>();
   const ended = new Deferred<void>();
   let hostListener: ((msg: GuestHostModeMsg) => void) | null = null;
-  const shutdown = (error: unknown) => {
-    if (closed !== undefined) return;
-    closed = error;
-    ended.resolve();
-    hello.reject(error);
+  /** Fails what waits for an answer of the agent's session (it ended): processes, requests. */
+  const failPending = (error: unknown) => {
     for (const p of procs.values()) p.fail(error);
     procs.clear();
     for (const r of fsRequests.values()) r.reject(error);
@@ -344,14 +360,110 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
       r.settled.reject(error);
     }
     caRequests.clear();
+  };
+  const shutdown = (error: unknown) => {
+    if (closed !== undefined) return;
+    closed = error;
+    ended.resolve();
+    hello.reject(error);
+    failPending(error);
     watches.clear();
   };
 
-  // A hello after the first is a new session of the agent: its last one ended (a frame it could not read from an older
-  // agent, a crash) and took the processes it ran with it, and its host-mode state. That connection is over: what is
-  // pending, and what comes after, fails with AGENT_RESTARTED instead of waiting for answers that never come.
-  // But after a Resume one more may be its answer to it, before anything else (the agent's own new session said the
-  // first).
+  // What the agent's next session gets again: the pod CA, host mode's HostExecInfo, the ports host processes
+  // hold in the guest (by their requests), the guest watches.
+  let caPem: string | undefined;
+  let hostExecInfo: HostMsg | undefined;
+  const held = new Map<number, { addr: string; port: number; uid: number }>();
+  const restartListeners = new Set<(e: AgentRestart) => void>();
+  const emitRestart = (e: AgentRestart) => {
+    for (const l of [...restartListeners]) {
+      try {
+        l(e);
+      } catch (err) {
+        log("warn", `agent-restart listener: ${(err as Error).message}`);
+      }
+    }
+  };
+  let agentName = "";
+  let session = 1;
+  const restarts: number[] = [];
+  const words = (agent: string) => agent.split(" ");
+  const has = (word: string) => words(agentName).includes(word);
+  const sessionOf = (agent: string) => words(agent).find((w) => w.startsWith("session="))?.slice(8) ?? "";
+  // The same agent but for its session and whether it answers a Resume.
+  const sameAgent = (a: string, b: string) => {
+    const strip = (s: string) => words(s).filter((w) => w !== "resumed" && !w.startsWith("session=")).join(" ");
+    return strip(a) === strip(b);
+  };
+  const answer = (agent: string) =>
+    has("rejoin") ? send({ type: "rejoin", version: PROTOCOL_VERSION, session: sessionOf(agent) }) : send({ type: "hello", version: PROTOCOL_VERSION });
+
+  /**
+   * A Hello after the first (but one answering a Resume) is a new session of the agent: its last one ended (killed, out
+   * of memory, a broken stream) and took the processes it ran with it, and its host-mode state. What waits for
+   * the last session fails with AGENT_RESTARTED; with an agent that takes a Rejoin the pod goes on with the new one,
+   * which gets what the last one had, else the connection is over.
+   */
+  const restart = (agent: string) => {
+    const now = performance.now();
+    restarts.push(now);
+    while (now - restarts[0] > 60000) restarts.shift();
+    const ended = procs.size;
+    const reason = !has("rejoin")
+      ? "the guest agent restarted: the processes it ran have ended"
+      : !sameAgent(agent, agentName)
+        ? `the guest agent restarted as another agent (${agent}): the processes it ran have ended`
+        : restarts.length > (options.maxRestarts ?? 3)
+          ? `the guest agent keeps restarting (${restarts.length} times within a minute): the processes it ran have ended`
+          : undefined;
+    if (reason !== undefined) {
+      log("warn", reason);
+      shutdown(new WebPodError("AGENT_RESTARTED", reason));
+      emitRestart({ session: session + 1, ended, final: true, reason });
+      return;
+    }
+    session++;
+    agentName = agent;
+    const message = "the guest agent restarted: the processes it ran have ended";
+    failPending(new WebPodError("AGENT_RESTARTED", message));
+    // The new session drops what comes before its Rejoin: what was sent the last one, failed above.
+    void answer(agent).catch(() => {});
+    if (caPem !== undefined) {
+      installCa(caPem).then(
+        (r) => r.warnings.forEach((w) => log("warn", `CA: ${w}`)),
+        (e) => log("warn", `CA: ${(e as Error).message}`),
+      );
+    }
+    if (hostExecInfo) void send(hostExecInfo).catch(() => {});
+    for (const [req, l] of held) {
+      const pending = new Deferred<{ req: number; port: number } | { errno: number }>();
+      listenRequests.set(req, pending);
+      void send({ type: "hostListen", req, ...l }).catch(() => {});
+      pending.promise.then(
+        (r) => {
+          if (!("errno" in r)) return;
+          held.delete(req);
+          log("warn", `port ${l.port} of a host process is not held in the guest any more (errno ${r.errno})`);
+        },
+        () => {},
+      );
+    }
+    for (const [watch, w] of watches) {
+      const req = nextReq++;
+      const pending = new Deferred<FsReply>();
+      fsRequests.set(req, pending);
+      void send({ type: "fs", req, op: { op: "watch", watch, path: w.path, recursive: w.recursive } }).catch(() => {});
+      pending.promise.catch((e) => log("warn", `watch of ${w.path}: ${(e as Error).message}`));
+      // What changed meanwhile was not seen: rescan.
+      w.listener([{ kind: 4, path: w.path }]);
+    }
+    log("warn", `the guest agent started a new session (${session}): ${ended} process(es) of the last ended`);
+    emitRestart({ session, ended, final: false, reason: message });
+  };
+
+  // After a Resume one more Hello may be its answer: it says so (`resumed`, agents with resume-hello), else it is the
+  // first after the Resume, before anything else (the agent's own new session said the first).
   let greeted = false;
   let resumeHello = options.resume === true;
   const dispatch = (msg: GuestMsg) => {
@@ -360,17 +472,17 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
         shutdown(new WebPodError("UNSUPPORTED", `agent speaks protocol ${msg.version}, SDK ${PROTOCOL_VERSION}`));
         return;
       }
+      const resumed = words(msg.agent).includes("resumed");
       if (!greeted) {
         greeted = true;
+        agentName = msg.agent;
+        if (resumed) resumeHello = false;
         hello.resolve(msg.agent);
-      } else if (resumeHello) resumeHello = false;
-      else {
-        console.warn("webpod-agent: the guest agent started a new session: its processes ended");
-        shutdown(new WebPodError("AGENT_RESTARTED", "the guest agent restarted: the processes it ran have ended"));
-      }
+      } else if (resumeHello && (resumed || !has("resume-hello"))) resumeHello = false;
+      else restart(msg.agent);
       return;
     }
-    resumeHello = false;
+    if (!has("resume-hello")) resumeHello = false;
     if (msg.type === "fsResult") {
       const pending = fsRequests.get(msg.req);
       fsRequests.delete(msg.req);
@@ -417,11 +529,11 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
       return;
     }
     if (msg.type === "fsEvents") {
-      watches.get(msg.watch)?.(msg.events);
+      watches.get(msg.watch)?.listener(msg.events);
       return;
     }
     if (msg.type === "error") {
-      console.warn(`webpod-agent: ${msg.message}`);
+      log("warn", msg.message);
       return;
     }
     if (msg.type.startsWith("host")) {
@@ -445,15 +557,80 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
     }
     return -1;
   };
+  const concat = (a: Uint8Array, b: Uint8Array) => {
+    const out = new Uint8Array(a.length + b.length);
+    out.set(a);
+    out.set(b, a.length);
+    return out;
+  };
+
+  // The preamble of an agent process after one that died (`resync`, docs/agent-protocol.md "Framing"): zero bytes
+  // that complete a frame it cut short, up to its Hello. Only that: zeros from a zero-length frame to the Hello, at most
+  // MAX_FRAME + 16; a frame that does not decode counts as cut short only when they follow it. Anything else is a
+  // broken stream, as before.
+  type Resync = { cut: number; buf: Uint8Array; error: unknown; confirmed: boolean };
+  let resync = null as Resync | null;
+  const PREAMBLE = MAX_FRAME + 8;
+  const PREAMBLE_MAX = MAX_FRAME + 16;
+  const takeResync = (): boolean => {
+    const r = resync!;
+    if (!r.confirmed) {
+      // After a frame that did not decode: the preamble's zero-length frame must follow.
+      if (r.buf.length < 4) return false;
+      if (r.buf[0] || r.buf[1] || r.buf[2] || r.buf[3]) throw r.error;
+      r.confirmed = true;
+    }
+    const start = findHello(r.buf);
+    let zeros = 0;
+    while (zeros < r.buf.length && r.buf[zeros] === 0) zeros++;
+    if (start < 0) {
+      // The Hello's frame starts right after the zeros, or up to 3 bytes before their end (its length's low bytes may
+      // be zeros too): its tag there, or not here yet.
+      const tagged = [0, 1, 2, 3].some((k) => zeros - k >= 0 && (zeros - k + 4 >= r.buf.length || r.buf[zeros - k + 4] === 0x81));
+      if ((zeros < r.buf.length && !tagged) || r.buf.length > PREAMBLE_MAX + 64) throw new ProtocolError("a zero-length frame that is not the agent's preamble");
+      return false;
+    }
+    if (zeros < start || start > PREAMBLE_MAX) throw new ProtocolError("a zero-length frame that is not the agent's preamble");
+    // The preamble is PREAMBLE zero bytes: those it lacks here completed a frame the dead agent process cut short.
+    const completed = PREAMBLE - start;
+    const cut = completed <= 0 ? "" : `a frame the last agent process cut short (${completed} zero bytes completed it; ${r.cut > 0 ? "it did not decode" : "what it carried went to the last session"}), then `;
+    log("warn", `the agent's stream resynced: ${cut}the preamble of the next agent process (${start} zero bytes) skipped`);
+    decoder = new FrameDecoder();
+    decoder.push(r.buf.subarray(start));
+    resync = null;
+    return true;
+  };
+  const resyncs = () => !greeted || has("resync");
+  const drain = () => {
+    for (;;) {
+      if (resync && !takeResync()) return;
+      let body: Uint8Array | null;
+      try {
+        body = decoder.next();
+      } catch (e) {
+        if (!(e instanceof ZeroLengthFrame) || !resyncs()) throw e;
+        resync = { cut: 0, buf: decoder.rest(), error: e, confirmed: true };
+        continue;
+      }
+      if (!body) return;
+      let msg: GuestMsg;
+      try {
+        msg = decodeGuestMsg(body);
+      } catch (e) {
+        if (!resyncs()) throw e;
+        resync = { cut: body.length + 4, buf: decoder.rest(), error: e, confirmed: false };
+        continue;
+      }
+      dispatch(msg);
+    }
+  };
   void (async () => {
     try {
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
         if (syncing) {
-          const merged = new Uint8Array(pendingBytes.length + value.length);
-          merged.set(pendingBytes);
-          merged.set(value, pendingBytes.length);
+          const merged = concat(pendingBytes, value);
           const start = findHello(merged);
           if (start < 0) {
             pendingBytes = merged.slice(-64 * 1024);
@@ -461,8 +638,9 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
           }
           syncing = false;
           decoder.push(merged.subarray(start));
-        } else decoder.push(value);
-        for (let body = decoder.next(); body; body = decoder.next()) dispatch(decodeGuestMsg(body));
+        } else if (resync) resync.buf = concat(resync.buf, value);
+        else decoder.push(value);
+        drain();
       }
       shutdown(new WebPodError("DISPOSED", "agent connection closed"));
     } catch (e) {
@@ -476,7 +654,7 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
   if (options.resume) void send({ type: "resume" }).catch(() => {});
   const helloDeadline = visibleDeadline(options.helloTimeoutMs ?? 30000, (note) => new WebPodError("ENGINE_UNAVAILABLE", `guest agent did not say hello${note}`));
   const agent = await Promise.race([hello.promise, helloDeadline.promise]).finally(helloDeadline.cancel);
-  await send({ type: "hello", version: PROTOCOL_VERSION });
+  await answer(agent);
 
   const agentFs = new AgentFs({
     canSync: /(^|\s)fs-sync(\s|$)/.test(agent),
@@ -490,9 +668,9 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
       });
       return pending.promise;
     },
-    addWatch(listener) {
+    addWatch(listener, path, recursive) {
       const watch = nextWatch++;
-      watches.set(watch, listener);
+      watches.set(watch, { listener, path, recursive });
       return watch;
     },
     removeWatch(watch) {
@@ -500,7 +678,8 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
     },
   });
 
-  const installCa = (pem: string): Promise<CaInstallResult> => {
+  function installCa(pem: string): Promise<CaInstallResult> {
+    caPem = pem;
     const req = nextReq++;
     const pending = { installed: new Deferred<CaInstallResult>(), settled: new Deferred<string[]>() };
     caRequests.set(req, pending);
@@ -510,14 +689,14 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
       pending.settled.reject(e);
     });
     return pending.installed.promise;
-  };
+  }
   let caSettled: Promise<string[]> | null = null;
   if (options.caCertificate !== undefined) {
     const result = await installCa(options.caCertificate);
     if (result.bundle === null) throw new WebPodError("EINVAL", `CA not installed: ${result.warnings.join("; ")}`);
-    for (const w of result.warnings) console.warn(`webpod-agent: CA: ${w}`);
+    for (const w of result.warnings) log("warn", `CA: ${w}`);
     caSettled = result.settled;
-    caSettled.then((ws) => ws.forEach((w) => console.warn(`webpod-agent: CA: ${w}`))).catch(() => {});
+    caSettled.then((ws) => ws.forEach((w) => log("warn", `CA: ${w}`))).catch(() => {});
   }
 
   const EVENT_KINDS = { create: 1, modify: 2, delete: 3, overflow: 4 } as const;
@@ -537,6 +716,17 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
     });
     return pending.promise;
   };
+  // A part of the page's changes whose replay the agent's restart cut off goes to its next session: a replay can be
+  // done again, and settle() waits for it.
+  const replay = async (changes: FsEventMsg[]): Promise<void> => {
+    for (;;) {
+      try {
+        return await op((req) => ({ type: "fsReplay", req, changes }), 600000);
+      } catch (e) {
+        if (!(e instanceof WebPodError && e.code === "AGENT_RESTARTED" && closed === undefined)) throw e;
+      }
+    }
+  };
 
   const hostListen = /(^|\s)host-listen(\s|$)/.test(agent)
     ? {
@@ -548,9 +738,17 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
             listenRequests.delete(req);
             pending.reject(e);
           });
+          // Held again in the agent's next session, under the same request.
+          void pending.promise.then(
+            (r) => {
+              if (!("errno" in r)) held.set(req, { addr, port: r.port, uid });
+            },
+            () => {},
+          );
           return pending.promise;
         },
         unlisten(req: number) {
+          held.delete(req);
           void send({ type: "hostUnlisten", req }).catch(() => {});
         },
         connect(port: number) {
@@ -579,16 +777,30 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
       }
     : null;
 
+  const onAgentRestart = (listener: (e: AgentRestart) => void) => {
+    restartListeners.add(listener);
+    return () => void restartListeners.delete(listener);
+  };
   const hostMode: HostModeChannel | null = /(^|\s)host-exec(\s|$)/.test(agent)
     ? {
-        send: (msg) => send(msg),
+        send: (msg) => {
+          if (msg.type === "hostExecInfo") hostExecInfo = msg;
+          return send(msg);
+        },
         listen: (listener) => void (hostListener = listener),
+        onSession: (listener) => onAgentRestart((e) => e.final || listener()),
         closed: ended.promise,
       }
     : null;
 
   return {
-    agent,
+    get agent() {
+      return agentName;
+    },
+    get session() {
+      return session;
+    },
+    onAgentRestart,
     hostListen,
     hostMode,
     killPid,
@@ -604,7 +816,7 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
       const parts = replayParts(changes.map((c) => ({ kind: EVENT_KINDS[c.type], path: c.path })));
       if (!replayAcks) return parts.reduce((p, part) => p.then(() => send({ type: "fsNotify", changes: part })), Promise.resolve()).then(() => false);
       // Each answered once its part is replayed: behind a backlog of earlier ones, so no 30 s limit.
-      return parts.reduce((p, part) => p.then(() => op((req) => ({ type: "fsReplay", req, changes: part }), 600000)), Promise.resolve()).then(() => true);
+      return parts.reduce((p, part) => p.then(() => replay(part)), Promise.resolve()).then(() => true);
     },
     fs: createFsRouter(agentFs, options.mounts),
     spawn(req: BackendSpawnRequest): BackendProcess {
@@ -634,6 +846,7 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
     },
     async dispose() {
       shutdown(new WebPodError("DISPOSED", "pod has been disposed"));
+      restartListeners.clear();
       await writer.close().catch(() => {});
       await reader.cancel().catch(() => {});
     },

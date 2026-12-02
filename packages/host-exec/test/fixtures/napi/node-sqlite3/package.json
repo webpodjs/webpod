@@ -1,0 +1,1 @@
+{ "name": "fx-node-sqlite3", "private": true, "dependencies": { "sqlite3": "5.1.7", "knex": "3.1.0", "sequelize": "6.37.7" } }
