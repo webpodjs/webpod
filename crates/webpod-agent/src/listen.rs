@@ -19,6 +19,7 @@ use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 struct State {
     /// HostListen req -> its socket.
@@ -84,8 +85,17 @@ fn bind(ip: IpAddr, port: u16) -> io::Result<TcpListener> {
 /// How long a HostConnect's one-time listener waits for the gateway.
 const OFFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How long a connection waits for the gateway to be known: the guest's DHCP lease (its address and default route)
+/// may come after a host process listens, as boot does not wait for it (pod-init) and a resumed snapshot gets one
+/// within a second or so. A guest connection made meanwhile was reset.
+const GATEWAY_WAIT: Duration = Duration::from_secs(10);
+
 /// HostConnect: (errno, port of the one-time listener) once 127.0.0.1:port took the connection.
 pub fn connect(port: u16) -> (i32, u16) {
+    // The gateway dials the offer at the guest's address: only once it has one.
+    if wait_for(GATEWAY_WAIT, gateway).is_none() {
+        return (libc::ENETUNREACH, 0);
+    }
     let upstream = match TcpStream::connect((Ipv4Addr::LOCALHOST, port)) {
         Ok(s) => s,
         Err(e) => return (e.raw_os_error().unwrap_or(libc::ECONNREFUSED), 0),
@@ -178,13 +188,30 @@ fn unprivileged_port_start() -> u16 {
         .unwrap_or(1024)
 }
 
-/// The gateway the guest's connections go to: \`WEBPOD_GATEWAY\` (tests), else the default route's.
+/// `f()`'s first value, asked again every 50 ms for at most `max`.
+fn wait_for<T>(max: Duration, f: impl Fn() -> Option<T>) -> Option<T> {
+    let until = Instant::now() + max;
+    loop {
+        if let Some(v) = f() {
+            return Some(v);
+        }
+        if Instant::now() >= until {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The gateway the guest's connections go to: \`WEBPOD_GATEWAY\` (tests: an address, or \`@<file>\` with one, none
+/// while the file is not there: a guest without its lease yet), else the default route's.
 fn gateway() -> Option<Ipv4Addr> {
-    if let Some(ip) = std::env::var("WEBPOD_GATEWAY")
-        .ok()
-        .and_then(|s| s.parse().ok())
-    {
-        return Some(ip);
+    if let Ok(v) = std::env::var("WEBPOD_GATEWAY") {
+        if let Some(path) = v.strip_prefix('@') {
+            return std::fs::read_to_string(path).ok()?.trim().parse().ok();
+        }
+        if let Ok(ip) = v.parse() {
+            return Some(ip);
+        }
     }
     let routes = std::fs::read_to_string("/proc/net/route").ok()?;
     routes.lines().skip(1).find_map(|line| {
@@ -213,7 +240,7 @@ fn accept_loop(listener: &TcpListener, port: u16) {
 }
 
 fn forward(guest: TcpStream, port: u16) {
-    let Some(gw) = gateway() else {
+    let Some(gw) = wait_for(GATEWAY_WAIT, gateway) else {
         reset_stream(&guest);
         return;
     };
@@ -286,4 +313,26 @@ fn reset_stream(s: &TcpStream) {
         )
     };
     s.shutdown(Shutdown::Both).ok();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn wait_for_asks_again_until_there_is_a_value_or_the_time_is_up() {
+        let n = Cell::new(0);
+        let t0 = Instant::now();
+        let third = || {
+            n.set(n.get() + 1);
+            (n.get() == 3).then_some(7)
+        };
+        assert_eq!(wait_for(Duration::from_secs(5), third), Some(7));
+        assert_eq!(n.get(), 3);
+        assert!(t0.elapsed() >= Duration::from_millis(100));
+        let t0 = Instant::now();
+        assert_eq!(wait_for(Duration::from_millis(120), || None::<u8>), None);
+        assert!(t0.elapsed() >= Duration::from_millis(120));
+    }
 }
