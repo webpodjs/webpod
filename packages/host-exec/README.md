@@ -60,10 +60,15 @@ happy-dom, jest's node and jsdom environments, node's own getInternalGlobal). Th
 prototype chain too, as V8's interceptors; one whose value is the sandbox reads as the global), then the ECMAScript
 built-ins; writes and definitions go to the sandbox. A script's top-level `var` and function declarations are the
 sandbox's properties, its `let`, `const` and `class` the context's own bindings, kept from one script to the next. The
-name `eval` is the context's (an indirect eval runs in it); a direct `eval(...)` stays direct. It is no isolation: the
-built-ins are this realm's (`[] instanceof vm.runInNewContext("Array")` is true), and a sloppy function called without a
-receiver gets this realm's global. Not done: `vm.SourceTextModule`, `microtaskMode: 'afterEvaluate'` (unsupported: the
-fallback), `timeout` (the script runs to its end), a ReferenceError for a name nothing defines (it reads as undefined).
+name `eval` is the context's (an indirect eval runs in it); a direct `eval(...)` stays direct, and so is `Function`: code
+it makes sees the context, and a sloppy one called without a receiver gets the context's global (`Function("return
+this")()`, as lodash and core-js find the global). It is no isolation: the built-ins are this realm's (`[] instanceof
+vm.runInNewContext("Array")` is true, a change to `Array.prototype` in a context is seen outside), a sloppy function of
+the context's scripts called without a receiver gets this realm's global, and a function's `.constructor` is this realm's
+`Function`. A name nothing defines reads as undefined (no ReferenceError), a strict script's assignment to one goes to
+the sandbox, and a top-level `var` can be deleted. Unsupported (the fallback): `vm.SourceTextModule` and
+`vm.SyntheticModule` (`--experimental-vm-modules` runs in the guest), `microtaskMode: 'afterEvaluate'`, and `timeout`
+(nothing can stop a running script).
 `test/run.mjs --project <dir> <cmds.json>` runs commands of a project with its node_modules (jsdom, jest, vitest) in host
 mode and natively and compares them.
 

@@ -1,9 +1,11 @@
 // vm contexts (I4, after R2's prototype) without a new realm: a Worker has no second realm (no iframe, no
 // ShadowRealm), so a context is its sandbox behind Proxies, and its code runs inside `with`. Not an isolation
 // boundary: the ECMAScript built-ins are this realm's (`[] instanceof vm.runInNewContext("Array")` is true, a change
-// to Array.prototype in a context is seen outside), and a sloppy function called without a receiver gets this
-// realm's global, not the context's. Not done: vm.SourceTextModule, microtaskMode 'afterEvaluate' (unsupported:
-// the fallback), timeout (the script runs to its end), a ReferenceError for a name nothing defines (undefined).
+// to Array.prototype in a context is seen outside), and a sloppy function of the context's scripts called without a
+// receiver gets this realm's global, not the context's (one made by the context's Function gets the context's). Not
+// done (unsupported: the fallback): vm.SourceTextModule and vm.SyntheticModule (module_wrap, impl-esm.js),
+// microtaskMode 'afterEvaluate', timeout (no watchdog can stop the script). A name nothing defines reads as undefined
+// (no ReferenceError), a strict script's assignment to one goes to the sandbox, and a top-level var can be deleted.
 //
 // The context's globalThis (`this` of its scripts, vm.runInContext("this")) is a Proxy of the sandbox: its properties
 // (its prototype chain too, as V8's interceptors), then the built-ins; writes and definitions go to the sandbox.
@@ -62,6 +64,7 @@ impls.contextify = (ctx, b, ref) => {
         // A property whose value is the sandbox reads as the global (contextify's PropertyGetterCallback).
         if (k in s) { const v = Reflect.get(s, k, s); return v === s ? self.global : v; }
         if (k === "globalThis") return self.global;
+        if (k === "Function") return self.Function;
         return builtins.get(k);
       };
       // The sandbox's own property k as the global's. A Proxy may report a non-configurable property only when its
@@ -111,7 +114,24 @@ impls.contextify = (ctx, b, ref) => {
       });
       this.scopes = [this.free, this.global, this.lexScope, arm];
       this.eval = { eval(code) { return typeof code === "string" ? self.run(code) : code; } }.eval;
+      // The context's Function: code made at run time (new Function, Function(...)) sees the context, and a sloppy
+      // one called without a receiver gets its global, as a Function of the context's own realm would
+      // (Function("return this")() is how lodash, core-js and regenerator-runtime find the global). The realm's
+      // Function itself (instanceof, Function.prototype, a function's .constructor) is unchanged.
+      this.Function = new Proxy(RealmFunction, { apply: (t, r, args) => self.makeFunction(args), construct: (t, args) => self.makeFunction(args) });
       Object.defineProperty(sandbox, kContext, { value: this, configurable: true });
+    }
+    makeFunction(args) {
+      const params = args.slice(0, -1).map(String), body = args.length ? String(args[args.length - 1]) : "";
+      // Its syntax errors as Function's.
+      new RealmFunction(...params, body);
+      let code = body;
+      if (DIRECT_EVAL.test(code)) { try { code = directEvals(code, parse(code, { allowReturnOutsideFunction: true })); } catch {} }
+      const make = new RealmFunction(...SCOPES, "with (__wp_vm_free) with (__wp_vm_global) with (__wp_vm_lex) return function anonymous(" + params.join(",") + "\n) {\n" + code + "\n}");
+      const fn = make(...this.scopes);
+      if (STRICT.test(body)) return fn;
+      const global = this.global;
+      return new Proxy(fn, { apply: (t, r, a) => Reflect.apply(t, r === undefined || r === globalThis ? global : r, a) });
     }
     run(code, hoisted) {
       const t = hoisted ?? declarations(code);
@@ -122,6 +142,12 @@ impls.contextify = (ctx, b, ref) => {
       return Reflect.apply(runner, this.global, [...this.scopes, t.code]);
     }
   }
+  // A function body's directive prologue says "use strict" (after comments).
+  const STRICT = /^\s*(?:(?:\/\/[^\n]*\n|\/\*[\s\S]*?\*\/)\s*)*(["'])use strict\1/;
+  // vm's timeout: a host process cannot stop a running script (no watchdog thread), so a script that does not end would
+  // hang it: such a call falls back to the guest instead.
+  const timed = (timeout) => typeof timeout === "number" && timeout > 0;
+  const noTimeout = () => ctx.unsupported("vm's timeout option (a host process cannot stop a running script)");
   const contextOf = (o) => { const c = o?.[kContext]; return c instanceof VmContext ? c : undefined; };
 
   const parse = (code, options) => acorn().parse(code, { ecmaVersion: "latest", sourceType: "script", allowHashBang: true, ...options });
@@ -226,8 +252,9 @@ impls.contextify = (ctx, b, ref) => {
   };
 
   class ContextifyScript extends base.ContextifyScript {
-    runInContext(contextified, ...rest) {
-      if (contextified == null) return super.runInContext(contextified, ...rest);
+    runInContext(contextified, timeout, ...rest) {
+      if (timed(timeout)) throw noTimeout();
+      if (contextified == null) return super.runInContext(contextified, timeout, ...rest);
       const c = contextOf(contextified);
       if (!c) throw new TypeError("not a vm context");
       // Rewritten once per Script, run in any number of contexts.
