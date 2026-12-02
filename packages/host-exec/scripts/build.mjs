@@ -94,12 +94,12 @@ vendor += "const zlibInflateWasm = " + b64(codecs.zlib) + ";\nconst sha512Wasm =
 // 4. host-node.js: the binding sources in one classic script (their imports are the shared scope).
 const strip = (s) => s.replace(/^export /gm, "").replace(/^import .*$/gm, "");
 const part = (f, block) => (block ? "{\n" : "") + strip(readFileSync(join(here, "src", f), "utf8")) + (block ? "\n}" : "");
-const impls = ["buffer", "fs", "misc", "vm", "types", "url", "os", "esm", "encoding", "crypto", "net", "http", "zlib", "proc", "messaging", "serdes", "worker", "signal", "tty", "fsevent", "napi", "wasi", "sqlite", "acf"];
+const impls = ["buffer", "fs", "misc", "vm", "types", "url", "os", "esm", "encoding", "crypto", "net", "http", "zlib", "proc", "messaging", "serdes", "worker", "signal", "tty", "fsevent", "napi", "wasi", "sqlite", "inspector", "acf"];
 // 's WASI preview1 runner (node:wasi, impl-wasi.js) on the process's VFS (wasi-vfs.js); the substitutes' table.
 const wasi = "const WasiPreview1 = (() => {\n" + part("wasi-preview1.js") + "\nreturn { createWasi, WasiExit };\n})();\n" + part("wasi-vfs.js") + "\n";
 // The await rewrite's scan (acf-scan.js), its state its own.
 const acfScan = "const acfScan = (() => {\n" + part("acf-scan.js") + "\nreturn acfScan;\n})();\n";
-writeFileSync(join(dist, "host-node.js"), "self.HostNode = (() => {\n'use strict';\n" + vendor + wasi + part("substitutes.js") + part("esm-link.js") + part("stack-trace.js") + part("compat.js") + part("acf-rewrite.js") + acfScan + part("acf-frame.js") + part("boot.js") + part("bindings.js") + part("impls.js") + part("impl-loop.js")
+writeFileSync(join(dist, "host-node.js"), "self.HostNode = (() => {\n'use strict';\n" + vendor + wasi + part("substitutes.js") + part("esm-link.js") + part("stack-trace.js") + part("coverage.js") + part("compat.js") + part("acf-rewrite.js") + acfScan + part("acf-frame.js") + part("boot.js") + part("bindings.js") + part("impls.js") + part("impl-loop.js")
   + impls.map((n) => part("impl-" + n + ".js", true)).join("\n") + "\nreturn { bootNode, makeBindingsFactory, impls, Loop, stackSources };\n})();\n");
 // The image's libc (process.report's header): npm installs the native optional dependencies of that one.
 writeFileSync(join(dist, "node-ref.js"), "self.NodeRef = " + JSON.stringify({ ...ref, libc: pin.libc }) + ";\n");

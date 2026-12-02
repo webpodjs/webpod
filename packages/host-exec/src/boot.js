@@ -80,6 +80,12 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
     ctx.host.cli = { ...(ctx.host.cli ?? {}), ...options };
     // AsyncLocalStorage across await: not for --help (print_help would say the option it sets is "currently set").
     acfFrame.enabled = !options["--help"] && acfOn(ctx.host.env, cli.main ? null : mainScript(ctx, cli.argv[1]));
+    // node's StartProfilers: NODE_V8_COVERAGE (or the test runner's coverage) has precise coverage on from here,
+    // before the program's code compiles (the profiler binding's connection, impl-inspector.js).
+    if (ctx.host.env.NODE_V8_COVERAGE || options["--experimental-test-coverage"]) {
+      ctx.coverageFromStart = true;
+      ctx.internalBinding("profiler");
+    }
     routeEsmLoader(ctx);
     redirectPackages(ctx);
     ctx.loop.callback(() => {
