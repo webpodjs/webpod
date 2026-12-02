@@ -47,7 +47,9 @@ function join(dir, p) {
  * @param {object} o.stdio { read(u8, nonblock) -> n (0 at EOF, -1 would block), wait(ms) -> stdin readable,
  *   write(fd, u8) }. wait is optional (stdin then always counts as readable).
  * @param {(ns: bigint) => void} [o.sleep] blocks the thread (Atomics.wait in a Worker)
- * @param {[string, string][]} [o.preopens] the preopened directories, [guest name, absolute path] (default "/" and ".")
+ * @param {[string, string][]} [o.preopens] the preopened directories, [guest name, absolute path] (default "/" alone, and
+ * o.cwd as $PWD: p1 has no current directory, wasi-libc starts at "/"; with "." preopened too it takes an absolute path
+ * for one below "." (both are "" to it))
  */
 export function createWasi(o) {
   let mem;
@@ -59,10 +61,11 @@ export function createWasi(o) {
   fds.set(0, { kind: "stdio", n: 0 });
   fds.set(1, { kind: "stdio", n: 1 });
   fds.set(2, { kind: "stdio", n: 2 });
-  // fd 3 = "/", fd 4 = "." (the cwd), so both Go (absolute paths) and wasi-libc (relative paths
-  // against a "." preopen) resolve the way a Linux process would. o.preopens instead: node:wasi's, [name, dir] pairs.
+  // fd 3 = "/", and the cwd as $PWD (a program linked with webpod's crt-cwd.o, or Go's runtime, starts there). o.preopens
+  // instead: node:wasi's, [name, dir] pairs, and its environment as given.
   let nextFd = 3;
-  for (const [pre, path] of o.preopens ?? [["/", "/"], [".", o.cwd]]) fds.set(nextFd++, { kind: "dir", path, pre });
+  for (const [pre, path] of o.preopens ?? [["/", "/"]]) fds.set(nextFd++, { kind: "dir", path, pre });
+  if (!o.preopens && o.cwd && o.env.PWD === undefined) o.env = { ...o.env, PWD: o.cwd };
   const sleep = o.sleep ?? ((ns) => { const end = performance.now() + Number(ns) / 1e6; while (performance.now() < end); });
 
   const get = (fd) => fds.get(fd);
