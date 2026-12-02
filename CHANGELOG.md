@@ -34,6 +34,15 @@ every commit.
   ports). And an asynchronous WebAssembly compilation holds the process until it settles, as in
   node: a process that only awaited one exited before it was done (`@angular/build` 22 awaits
   xxhash-wasm's before it builds).
+- **next build and next dev in the guest**: the `node` image's node wrapper, which
+  is node-fast's guest node too, put V8's tier flags (`--no-maglev`,...; 0.1.3) in
+  `process.execArgv`, and tools pass execArgv on in their children's `NODE_OPTIONS`, where node
+  refuses V8 flags: next's build workers and dev server exited with code 9 (`--no-maglev is not
+  allowed in NODE_OPTIONS`) in the guest, and in node-fast's fast mode, whose fallback table sends
+  next there. The flags stay on node's command line, and a preload
+  (`/usr/libexec/webpod/node-flags.cjs`) takes them out of `process.execArgv`, which keeps the
+  preload: a child of `process.execPath` that preloads it (`fork()`, or such a `NODE_OPTIONS`)
+  gets the flags from it. `WEBPOD_NODE_FLAGS` works as before.
 
 ## v0.2.0 (2026-12-02)
 

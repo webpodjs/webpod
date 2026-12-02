@@ -1,6 +1,9 @@
 #!/bin/sh
 # webpod node-fast: the guest's node, which the node shim (/usr/local/sbin/node) runs when a process
 # stays in the guest (WEBPOD_NODE=guest, a fallback, no host). It is images/node's wrapper:
-# V8's tiers set for an emulated CPU, the binary itself at /usr/local/bin/node (process.execPath).
+# V8's tiers set for an emulated CPU, the binary itself at /usr/local/bin/node (process.execPath),
+# node-flags.cjs taking the flags out of process.execArgv.
 # WEBPOD_NODE_FLAGS replaces the flags; set and empty, node runs without any.
-exec /usr/local/bin/node ${WEBPOD_NODE_FLAGS---no-maglev --no-sparkplug --invocation-count-for-turbofan=30000 --invocation-count-for-osr=8000} "$@"
+: "${WEBPOD_NODE_FLAGS=--no-maglev --no-sparkplug --invocation-count-for-turbofan=30000 --invocation-count-for-osr=8000}"
+[ -n "$WEBPOD_NODE_FLAGS" ] || exec /usr/local/bin/node "$@"
+exec /usr/local/bin/node $WEBPOD_NODE_FLAGS --require=/usr/libexec/webpod/node-flags.cjs "$@"
