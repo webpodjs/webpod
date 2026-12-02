@@ -13,7 +13,7 @@ const name = "@webpodjs/tool-" + tool.name;
 const version = tool.version + "-wp." + tool.revision;
 const fail = (m) => { console.error("pack " + tool.name + ": " + m); process.exit(1); };
 
-for (const [cmd, c] of Object.entries(tool.webpod.commands)) if (c.wasm && !existsSync(join(pkg, c.wasm))) fail("command " + cmd + ": no " + c.wasm);
+for (const [cmd, c] of Object.entries(tool.webpod.commands)) for (const f of [c.wasm, c.main]) if (f && !existsSync(join(pkg, f))) fail("command " + cmd + ": no " + f);
 if (!existsSync(join(pkg, "licenses")) || !readdirSync(join(pkg, "licenses")).length) fail("no licenses/");
 
 const git = (...a) => { try { return execFileSync("git", ["-C", toolDir, ...a], { encoding: "utf8" }).trim(); } catch { return null; } };
@@ -51,8 +51,9 @@ const sha = (f) => createHash("sha256").update(readFileSync(f)).digest("hex");
 writeFileSync(join(pkg, "README.md"), [
   "# " + name,
   "",
-  tool.title + " " + tool.version + ", " + tool.summary + ": built for wasm32-wasip1 from its upstream source, for webpod's",
-  "host mode (and any WASI preview 1 runtime). Upstream: " + tool.homepage + ".",
+  tool.title + " " + tool.version + ", " + tool.summary + (tool.webpod.abi === "node"
+    ? ": built for wasm32-wasip1 from its upstream source and run as a node program, for webpod's host mode (and node)."
+    : ": built for wasm32-wasip1 from its upstream source, for webpod's host mode (and any WASI preview 1 runtime).") + " Upstream: " + tool.homepage + ".",
   "",
   "Commands: " + cmds.map((c) => "`" + c + "`").join(", ") + ".",
   "",

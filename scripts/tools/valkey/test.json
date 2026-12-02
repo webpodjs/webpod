@@ -1,0 +1,622 @@
+{
+  "cases": [
+    {
+      "name": "ping",
+      "serve": {
+        "cmd": [
+          "valkey-server",
+          "--port",
+          "16410"
+        ],
+        "port": 16410
+      },
+      "cmd": [
+        "valkey-cli",
+        "-p",
+        "16410",
+        "PING"
+      ]
+    },
+    {
+      "name": "set-get",
+      "serve": {
+        "cmd": [
+          "valkey-server",
+          "--port",
+          "16411"
+        ],
+        "port": 16411
+      },
+      "before": [
+        [
+          "valkey-cli",
+          "-p",
+          "16411",
+          "SET",
+          "k",
+          "hello world"
+        ]
+      ],
+      "cmd": [
+        "valkey-cli",
+        "-p",
+        "16411",
+        "GET",
+        "k"
+      ]
+    },
+    {
+      "name": "list-formatted",
+      "serve": {
+        "cmd": [
+          "valkey-server",
+          "--port",
+          "16412"
+        ],
+        "port": 16412
+      },
+      "before": [
+        [
+          "valkey-cli",
+          "-p",
+          "16412",
+          "RPUSH",
+          "l",
+          "a",
+          "b c",
+          "d\"e"
+        ]
+      ],
+      "cmd": [
+        "valkey-cli",
+        "-p",
+        "16412",
+        "--no-raw",
+        "LRANGE",
+        "l",
+        "0",
+        "-1"
+      ]
+    },
+    {
+      "name": "list-raw",
+      "serve": {
+        "cmd": [
+          "valkey-server",
+          "--port",
+          "16413"
+        ],
+        "port": 16413
+      },
+      "before": [
+        [
+          "valkey-cli",
+          "-p",
+          "16413",
+          "RPUSH",
+          "l",
+          "a",
+          "b c"
+        ]
+      ],
+      "cmd": [
+        "valkey-cli",
+        "-p",
+        "16413",
+        "LRANGE",
+        "l",
+        "0",
+        "-1"
+      ]
+    },
+    {
+      "name": "integer-nil-formatted",
+      "serve": {
+        "cmd": [
+          "valkey-server",
+          "--port",
+          "16414"
+        ],
+        "port": 16414
+      },
+      "before": [
+        [
+          "valkey-cli",
+          "-p",
+          "16414",
+          "INCRBY",
+          "n",
+          "41"
+        ]
+      ],
+      "cmd": [
+        "valkey-cli",
+        "-p",
+        "16414",
+        "--no-raw",
+        "INCR",
+        "n"
+      ]
+    },
+    {
+      "name": "nil",
+      "serve": {
+        "cmd": [
+          "valkey-server",
+          "--port",
+          "16415"
+        ],
+        "port": 16415
+      },
+      "cmd": [
+        "valkey-cli",
+        "-p",
+        "16415",
+        "--no-raw",
+        "GET",
+        "nokey"
+      ]
+    },
+    {
+      "name": "error-formatted",
+      "serve": {
+        "cmd": [
+          "valkey-server",
+          "--port",
+          "16416"
+        ],
+        "port": 16416
+      },
+      "cmd": [
+        "valkey-cli",
+        "-p",
+        "16416",
+        "--no-raw",
+        "NOSUCHCMD",
+        "x"
+      ]
+    },
+    {
+      "name": "error-raw-e",
+      "code": 1,
+      "serve": {
+        "cmd": [
+          "valkey-server",
+          "--port",
+          "16417"
+        ],
+        "port": 16417
+      },
+      "cmd": [
+        "valkey-cli",
+        "-p",
+        "16417",
+        "-e",
+        "NOSUCHCMD"
+      ]
+    },
+    {
+      "name": "hash-resp3",
+      "serve": {
+        "cmd": [
+          "valkey-server",
+          "--port",
+          "16418"
+        ],
+        "port": 16418
+      },
+      "before": [
+        [
+          "valkey-cli",
+          "-p",
+          "16418",
+          "HSET",
+          "h",
+          "a",
+          "1",
+          "b",
+          "2"
+        ]
+      ],
+      "cmd": [
+        "valkey-cli",
+        "-p",
+        "16418",
+        "-3",
+        "--no-raw",
+        "HGETALL",
+        "h"
+      ]
+    },
+    {
+      "name": "lua-nested",
+      "serve": {
+        "cmd": [
+          "valkey-server",
+          "--port",
+          "16419"
+        ],
+        "port": 16419
+      },
+      "cmd": [
+        "valkey-cli",
+        "-p",
+        "16419",
+        "--no-raw",
+        "EVAL",
+        "return {1, 'two', {3, 'x', {}}, redis.call('ping')}",
+        "0"
+      ]
+    },
+    {
+      "name": "lua-big-string",
+      "serve": {
+        "cmd": [
+          "valkey-server",
+          "--port",
+          "16420"
+        ],
+        "port": 16420
+      },
+      "cmd": [
+        "valkey-cli",
+        "-p",
+        "16420",
+        "EVAL",
+        "redis.call('set', 'big', string.rep('x', 1000000)) return redis.call('strlen', 'big')",
+        "0"
+      ]
+    },
+    {
+      "name": "stream",
+      "serve": {
+        "cmd": [
+          "valkey-server",
+          "--port",
+          "16421"
+        ],
+        "port": 16421
+      },
+      "before": [
+        [
+          "valkey-cli",
+          "-p",
+          "16421",
+          "XADD",
+          "s",
+          "1-1",
+          "a",
+          "1"
+        ],
+        [
+          "valkey-cli",
+          "-p",
+          "16421",
+          "XADD",
+          "s",
+          "1-2",
+          "b",
+          "2"
+        ]
+      ],
+      "cmd": [
+        "valkey-cli",
+        "-p",
+        "16421",
+        "--no-raw",
+        "XRANGE",
+        "s",
+        "-",
+        "+"
+      ]
+    },
+    {
+      "name": "zset-scores",
+      "serve": {
+        "cmd": [
+          "valkey-server",
+          "--port",
+          "16422"
+        ],
+        "port": 16422
+      },
+      "before": [
+        [
+          "valkey-cli",
+          "-p",
+          "16422",
+          "ZADD",
+          "z",
+          "1.5",
+          "a",
+          "2",
+          "b",
+          "-3e2",
+          "c"
+        ]
+      ],
+      "cmd": [
+        "valkey-cli",
+        "-p",
+        "16422",
+        "--no-raw",
+        "ZRANGE",
+        "z",
+        "0",
+        "-1",
+        "WITHSCORES"
+      ]
+    },
+    {
+      "name": "db-select",
+      "serve": {
+        "cmd": [
+          "valkey-server",
+          "--port",
+          "16423"
+        ],
+        "port": 16423
+      },
+      "before": [
+        [
+          "valkey-cli",
+          "-p",
+          "16423",
+          "-n",
+          "2",
+          "SET",
+          "x",
+          "in2"
+        ]
+      ],
+      "cmd": [
+        "valkey-cli",
+        "-p",
+        "16423",
+        "-n",
+        "2",
+        "GET",
+        "x"
+      ]
+    },
+    {
+      "name": "blpop-timeout",
+      "serve": {
+        "cmd": [
+          "valkey-server",
+          "--port",
+          "16424"
+        ],
+        "port": 16424
+      },
+      "cmd": [
+        "valkey-cli",
+        "-p",
+        "16424",
+        "--no-raw",
+        "BLPOP",
+        "nolist",
+        "0.2"
+      ]
+    },
+    {
+      "name": "options-config-set",
+      "serve": {
+        "cmd": [
+          "valkey-server",
+          "--port",
+          "16425",
+          "--maxmemory",
+          "10mb",
+          "--notify-keyspace-events",
+          "KEA"
+        ],
+        "port": 16425
+      },
+      "cmd": [
+        "valkey-cli",
+        "-p",
+        "16425",
+        "CONFIG",
+        "GET",
+        "maxmemory"
+      ]
+    },
+    {
+      "name": "requirepass",
+      "serve": {
+        "cmd": [
+          "valkey-server",
+          "--port",
+          "16426",
+          "--requirepass",
+          "s3cret"
+        ],
+        "port": 16426
+      },
+      "cmd": [
+        "valkey-cli",
+        "-p",
+        "16426",
+        "-a",
+        "s3cret",
+        "--no-auth-warning",
+        "PING"
+      ]
+    },
+    {
+      "name": "noauth",
+      "serve": {
+        "cmd": [
+          "valkey-server",
+          "--port",
+          "16427",
+          "--requirepass",
+          "s3cret"
+        ],
+        "port": 16427
+      },
+      "cmd": [
+        "valkey-cli",
+        "-p",
+        "16427",
+        "--no-raw",
+        "GET",
+        "k"
+      ]
+    },
+    {
+      "name": "config-file",
+      "extra": {
+        "v.conf": "# a comment\nport 16428\nmaxmemory-policy allkeys-lru\nsave \"\"\n"
+      },
+      "serve": {
+        "cmd": [
+          "valkey-server",
+          "v.conf"
+        ],
+        "port": 16428
+      },
+      "cmd": [
+        "valkey-cli",
+        "-p",
+        "16428",
+        "CONFIG",
+        "GET",
+        "maxmemory-policy"
+      ]
+    },
+    {
+      "name": "uri",
+      "serve": {
+        "cmd": [
+          "valkey-server",
+          "--port",
+          "16429"
+        ],
+        "port": 16429
+      },
+      "before": [
+        [
+          "valkey-cli",
+          "-u",
+          "redis://127.0.0.1:16429/3",
+          "SET",
+          "u",
+          "v"
+        ]
+      ],
+      "cmd": [
+        "valkey-cli",
+        "-p",
+        "16429",
+        "-n",
+        "3",
+        "GET",
+        "u"
+      ]
+    },
+    {
+      "name": "keys-sorted",
+      "sort": true,
+      "serve": {
+        "cmd": [
+          "valkey-server",
+          "--port",
+          "16430"
+        ],
+        "port": 16430
+      },
+      "before": [
+        [
+          "valkey-cli",
+          "-p",
+          "16430",
+          "MSET",
+          "a",
+          "1",
+          "b",
+          "2",
+          "c",
+          "3"
+        ]
+      ],
+      "cmd": [
+        "valkey-cli",
+        "-p",
+        "16430",
+        "KEYS",
+        "*"
+      ]
+    },
+    {
+      "name": "repeat",
+      "serve": {
+        "cmd": [
+          "valkey-server",
+          "--port",
+          "16431"
+        ],
+        "port": 16431
+      },
+      "cmd": [
+        "valkey-cli",
+        "-p",
+        "16431",
+        "-r",
+        "3",
+        "INCR",
+        "r"
+      ]
+    },
+    {
+      "name": "refused",
+      "code": 1,
+      "stderr": true,
+      "cmd": [
+        "valkey-cli",
+        "-p",
+        "16499",
+        "PING"
+      ]
+    },
+    {
+      "name": "stdin-commands",
+      "serve": {
+        "cmd": [
+          "valkey-server",
+          "--port",
+          "16432"
+        ],
+        "port": 16432
+      },
+      "stdin": "SET a 1\nINCR a\nGET a\nSET \"b c\" 'd e'\nGET \"b c\"\n",
+      "cmd": [
+        "valkey-cli",
+        "-p",
+        "16432"
+      ]
+    },
+    {
+      "name": "stdin-x",
+      "serve": {
+        "cmd": [
+          "valkey-server",
+          "--port",
+          "16433"
+        ],
+        "port": 16433
+      },
+      "stdin": "from stdin\n",
+      "before": [],
+      "cmd": [
+        "valkey-cli",
+        "-p",
+        "16433",
+        "-x",
+        "SET",
+        "k"
+      ]
+    }
+  ]
+}
