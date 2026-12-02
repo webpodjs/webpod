@@ -47,7 +47,7 @@ Object.assign(impls, {
     const Module = lazy(() => req("internal/modules/cjs/loader").Module);
     const { fileURLToPath, pathToFileURL } = req("internal/url");
     const vfs = ctx.host.vfs;
-    const readText = (path) => { const fd = vfs.open(path, 0, 0); try { return td.decode(vfs.readAll(fd)); } finally { vfs.close(fd); } };
+    const readText = (path) => { const t0 = ctx.now(); const fd = vfs.open(path, 0, 0); try { return td.decode(vfs.readAll(fd)); } finally { vfs.close(fd); if (ctx.esmStats) ctx.esmStats.readMs += ctx.now() - t0; } };
     const moduleUrl = (u) => ctx.host.moduleUrl?.(u) ?? u;
     const toParentURL = (p) => (p === undefined ? undefined : /^[a-z][a-z0-9+.-]*:/i.test(p) ? p : pathToFileURL(p).href);
 
@@ -664,10 +664,17 @@ Object.assign(impls, {
       if (!owner) sourceMapOwners.set(url, (owner = {}));
       ctx.requireBuiltin("internal/source_map/source_map_cache").maybeCacheSourceMap(url, src, owner, false, sourceURL, sourceMapURL);
     };
+    // WEBPOD_HOST_STATS: ES modules rewritten, their length, ms (parse: acorn's part).
+    const esmStats = (ctx.esmStats = { n: 0, bytes: 0, ms: 0, parseMs: 0, readMs: 0 });
     const rewrite = (url, src) => {
+      const t0 = ctx.now();
+      try { return rewriteTimed(url, src, t0); } finally { esmStats.n++; esmStats.bytes += src.length; esmStats.ms += ctx.now() - t0; }
+    };
+    const rewriteTimed = (url, src, t0) => {
       cacheSourceMap(url, src);
       const edits = [];
       const ast = asts.get(url) ?? parseModule(src);
+      esmStats.parseMs += ctx.now() - t0;
       asts.delete(url);
       for (const n of ast.body) {
         if ((n.type === "ImportDeclaration" || n.type === "ExportAllDeclaration" || n.type === "ExportNamedDeclaration") && n.source) {
