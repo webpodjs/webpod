@@ -30,8 +30,9 @@ natively for a cold run. Behind a TLS-inspecting egress gateway add PW_IGNORE_HT
 browser.
 
 The harness has no guest: what runs in one there (sh for npm's and pnpm's default script shell, pnpm 12's native binary,
-turbo, nx's native addon) exits 127, so it is tested in a pod (the node-fast image), with `WEBPOD_NODE_TRACE=1` for
-the runners and `WEBPOD_NODE=guest` (or native node) for the control run:
+turbo) exits 127, so it is tested in a pod (the node-fast image), with `WEBPOD_NODE_TRACE=1` for the runners and
+`WEBPOD_NODE=guest` (or native node) for the control run (nx itself runs on the host, its own wasm32-wasi build:
+here its targets are npm's scripts, through sh; test/fixtures/napi/nx has nx's commands for the harness):
 
 ```sh
 # copies made with setup.mjs (turbo and nx have no setup: copy them), each in /workspace/<name>; COREPACK_ENABLE_DOWNLOAD_PROMPT=0
@@ -43,5 +44,5 @@ cd corepack-pnpm12 && corepack pnpm install # pnpm 12: its native binary in the 
 cd npm-ws && npm install && npm run build -ws && npm start -w @ws/app # npm's scripts: sh in the guest, their node on the host
 cd pnpm-ws && $P install && $P -r run build && $P -r --config.shell-emulator=false run build # the second: sh, as npm's
 cd turbo && npm install && npx turbo run build --dry=json && npx turbo run build && npx turbo run build # the second: cached
-cd nx && npm install && NX_DAEMON=false npx nx run-many -t build && npx nx run-many -t build # the second: with its daemon
+cd nx && npm install && NX_DAEMON=false npx nx run-many -t build && npx nx run-many -t build # the second: nx's wasm build has no daemon (a warning)
 ```

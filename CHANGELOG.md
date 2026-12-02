@@ -93,6 +93,7 @@ every commit.
   them; that command, as any process that writes to the tree before anything visible happened, runs
   in the guest. corepack's pnpm 12 is `@pnpm/wasm` with `WEBPOD_HOST_PNPM_WASM=1`, as pnpm 12
   installed by npm.
+
 - **Host processes: nx**: nx 24 runs on the host, on the wasm32-wasi build in nx's
   own package, the one its loader falls back to when no native binding loads, with two fixes: nx
   24.1's loader registers an older build's classes ("WorkspaceContext is not a constructor"), and
