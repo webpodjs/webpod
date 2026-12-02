@@ -14,6 +14,11 @@ every commit.
   synchronously (`fs.readSync(0)`, node:wasi, a WASI program), ended right after its last write
   (`child.stdin.end(data)`), sometimes never exited (Chromium's wasi-stdin-children; 26 such ends in 20000 in node).
 
+- **Host processes: a pipe's last bytes before its end are no longer lost**: a host process
+  reading its stdin, or a pipe at fd 3 and up from its parent, could get EOF with the writer's last bytes
+  still unread, when they came in just as it looked (after its look at the data, before its look at the
+  end). The e2e caught it once: a child at a socket on fd 3 got its parent's "a", then EOF, not "ab".
+
 ## v0.2.6 (2026-12-03)
 
 A fix release for memory. In Chromium, a page that had started about 900 host processes (a shell's

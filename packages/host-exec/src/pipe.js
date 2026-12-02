@@ -77,7 +77,8 @@ export class PipeReader {
         Atomics.notify(this.i, 1);
         return k;
       }
-      if (this.closed()) return 0;
+      // Closed: EOF unless the writer's last bytes came in after the look above (it writes before it closes).
+      if (this.closed()) { if (this.available() > 0) continue; return 0; }
       if (nonblock) return -1;
       if (this.onLongWait) { for (let s = 5; !this.wait(5000); s += 5) this.onLongWait(s); } else this.wait(Infinity);
     }

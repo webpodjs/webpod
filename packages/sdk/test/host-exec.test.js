@@ -769,3 +769,25 @@ test("pipe: wraps around a small ring, EOF after close", async () => {
   assert.deepEqual(got, [...Array(100).keys()]);
   assert.throws(() => createPipe(100), RangeError);
 });
+
+test("pipe: the bytes written right before the close are read before EOF", async () => {
+  const sab = createPipe(8);
+  const w = new PipeWriter(sab);
+  const r = new PipeReader(sab);
+  // The writer's last write and its close come between the reader's look at the data (none) and its look at the close.
+  const closed = r.closed.bind(r);
+  let raced = false;
+  r.closed = () => {
+    if (!raced) {
+      raced = true;
+      void w.write(new Uint8Array([98]));
+      w.close();
+    }
+    return closed();
+  };
+  const buf = new Uint8Array(4);
+  assert.equal(r.read(buf, false), 1);
+  assert.equal(buf[0], 98);
+  assert.equal(r.read(buf, false), 0);
+  assert.ok(raced);
+});

@@ -2,7 +2,23 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Worker } from "node:worker_threads";
-import { PipeWriter } from "../src/pipe.js";
+import { PipeReader, PipeWriter } from "../src/pipe.js";
+
+test("the bytes written right before the close are read before EOF", () => {
+  const sab = PipeWriter.create(16), w = new PipeWriter(sab), r = new PipeReader(sab);
+  // The writer's last write and its close come between the reader's look at the data (none) and its look at the close.
+  const closed = r.closed.bind(r);
+  let raced = false;
+  r.closed = () => {
+    if (!raced) { raced = true; w.write(new Uint8Array([98])); w.close(); }
+    return closed();
+  };
+  const buf = new Uint8Array(4);
+  assert.equal(r.read(buf, true), 1);
+  assert.equal(buf[0], 98);
+  assert.equal(r.read(buf, true), 0);
+  assert.ok(raced);
+});
 
 //: the writer's close between a wait's look at the flag and its Atomics.wait: the notify came before the wait,
 // which looks at [0], unchanged. In a thread, the flag set at the look (without a notify): the wait sees it at its next
