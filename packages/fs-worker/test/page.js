@@ -211,6 +211,25 @@ async function run() {
     out = out.concat(await p9x(back));
     r.ok = out.every((m) => m[4] !== 7);
   }));
+  // A delete, as the agent replays it (fs.rs replay_delete), while deleteHold is set ({ ms, onMade }): the path made
+  // again (O_EXCL) for that long, then unlinked; skipped when it cannot be made (its directory gone, say).
+  let deleteHold = null;
+  const replayDelete = (path) => (replayQ = replayQ.then(async () => {
+    const parts = path.replace(/^\/workspace\/?/, "").split("/");
+    const name = parts.pop();
+    const hold = deleteHold;
+    let out = await p9x([p9(110, p9tag++, u32(0), u32(910), u16(parts.length), ...parts), p9(110, p9tag++, u32(0), u32(911), u16(parts.length), ...parts),
+      p9(14, p9tag++, u32(911), name, u32(0o301), u32(0o644), u32(1000))]);
+    const r = { path, deleted: true, made: out.every((m) => m[4] !== 7) };
+    replayed.push(r);
+    if (r.made) {
+      hold?.onMade?.(path);
+      await new Promise((res) => setTimeout(res, hold?.ms ?? 0));
+      out = await p9x([p9(76, p9tag++, u32(910), name, u32(0))]);
+      r.ok = out.every((m) => m[4] !== 7);
+    }
+    await p9x([p9(120, p9tag++, u32(911)), p9(120, p9tag++, u32(910))]);
+  }));
   const { port1, port2 } = new MessageChannel();
   wk.w.postMessage({ type: "fs-port", port: port2 }, [port2]);
   const pageChanges = [];
@@ -219,7 +238,10 @@ async function run() {
   const fs = createWorkspaceFs(port1, { onPageChanges: (e) => {
     pageChanges.push(...e);
     if (!watching) return new Promise((res) => setTimeout(() => res(true), 20));
-    for (const c of e) if (c.type === "create") replay(c.path);
+    for (const c of e) {
+      if (c.type === "create") replay(c.path);
+      else if (c.type === "delete" && deleteHold) replayDelete(c.path);
+    }
   } });
   const watched = [];
   await fs.watch("/workspace", (e) => watched.push(...e), { recursive: true });
@@ -384,6 +406,49 @@ async function run() {
   check("host requests on paths being replayed wait for the replay (no ENOENT), and the guest replays them all", rwErrors.length === 0 &&
     rwReplayed.length === 2 * RW && rwReplayed.every((x) => x.ok), { rwErrors, replayed: rwReplayed.length, missing: [...Array(RW).keys()].flatMap((i) => [`rw${i}`, `rw${i}.r`]).filter((n) => !rwReplayed.some((x) => x.path === `/workspace/${n}`)) });
   for (let i = 0; i < RW; i++) await fs.rm(`/workspace/rw${i}.r`);
+  // A host's delete in a directory, then the directory's removal (npm ci's of node_modules) while a guest process
+  // watches the project: the guest replays the delete by making the path again for a moment. The rmdir waits for that
+  // replay instead of failing with ENOTEMPTY; a rename over the directory goes again after its ENOTEMPTY; and a failed
+  // by-name request whose fid a later one in the batch clunked has no paths to wait for (it failed the session).
+  await fs.settle();
+  await replayQ;
+  const within = (p, ms) => Promise.race([p, new Promise((res) => setTimeout(() => res("timeout"), ms))]);
+  const holdFor = (path) => {
+    let made;
+    const at = new Promise((res) => (made = res));
+    deleteHold = { ms: 300, onMade: (p) => p === path && made(performance.now()) };
+    return at;
+  };
+  for (const d of ["td1", "td2"]) {
+    await hx(h1, [p9(72, 500, u32(0), d, u32(0o755), u32(0xffffffff)), p9(110, 501, u32(0), u32(70), u16(1), d),
+      p9(14, 502, u32(70), "f", u32(0o102), u32(0o644), u32(0xffffffff)), p9(120, 503, u32(70))]);
+  }
+  await hx(h1, [p9(72, 504, u32(0), "td3", u32(0o755), u32(0xffffffff))]);
+  await fs.settle();
+  await replayQ;
+  let madeAt = holdFor("/workspace/td1/f");
+  rep = await hx(h1, [p9(110, 510, u32(0), u32(71), u16(1), "td1"), p9(76, 511, u32(71), "f", u32(0)), p9(120, 512, u32(71))]);
+  let tMade = await within(madeAt, 3000);
+  const gone = await within(hx(h1, [p9(110, 513, u32(0), u32(73), u16(1), "td1"), p9(110, 514, u32(73), u32(74), u16(1), "none"), p9(120, 515, u32(73))]), 3000);
+  const rmdir = await within(hx(h1, [p9(76, 516, u32(0), "td1", u32(0x200))]), 3000);
+  const rmdirMs = performance.now() - tMade;
+  check("a failed request whose fid the batch clunked does not fail the host session", gone !== "timeout" && gone.map((m) => ecode(m)).join() === "0,2,0",
+    gone === "timeout" ? gone : gone.map((m) => [m[4], ecode(m)]));
+  check("the host's rmdir waits for the guest's replay of a delete in it (no ENOTEMPTY)", typeof tMade === "number" && rmdir !== "timeout" &&
+    rmdir[0][4] === 77 && rmdirMs >= 200, { tMade, rmdir: rmdir === "timeout" ? rmdir : rmdir.map((m) => [m[4], ecode(m)]), rmdirMs });
+  await replayQ;
+  madeAt = holdFor("/workspace/td2/f");
+  rep = await hx(h1, [p9(110, 520, u32(0), u32(75), u16(1), "td2"), p9(76, 521, u32(75), "f", u32(0)), p9(120, 522, u32(75))]);
+  tMade = await within(madeAt, 3000);
+  const over = await within(hx(h1, [p9(74, 523, u32(0), "td3", u32(0), "td2")]), 3000);
+  const overMs = performance.now() - tMade;
+  check("the host's rename over a directory goes again after the replay that made it ENOTEMPTY", typeof tMade === "number" && over !== "timeout" &&
+    over[0][4] === 75 && overMs >= 200, { tMade, over: over === "timeout" ? over : over.map((m) => [m[4], ecode(m)]), overMs });
+  deleteHold = null;
+  await replayQ;
+  await hx(h1, [p9(76, 530, u32(0), "td2", u32(0x200))]);
+  await fs.settle();
+  await replayQ;
   // Nothing watches in the guest (the agent skips the replays, answering after a guest round trip): the host does
   // not wait for that answer. 1000 files as npm writes them: a temporary file created and written, then renamed
   // into place (a by-name change of a path that was just created) and looked up, one batch each.
