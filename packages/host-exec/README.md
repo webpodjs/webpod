@@ -305,7 +305,8 @@ Worker <-> controller (UDP between the pod's host processes, `src/udp-socket.js`
 - `{ type: "udp-send", sid, family, address, port, data }` (`data` transferred; the pod's loopback only, the Worker
   fails others itself): the controller hands it to the socket bound there, `{ type: "udp-message", sid, data, from:
   { address, family, port } }` (one bound to the address before one bound to the wildcard; the last bound of several;
-  a dual-stack socket's IPv4 senders as `::ffff:` addresses), or drops it when there is none, as UDP does.
+  a dual-stack socket's IPv4 senders as `::ffff:` addresses), or drops it when there is none, as UDP does. A sid is
+  its own Worker's (another's send or close of it is dropped), and the controller delivers to the loopback only.
 
 A process blocked in a synchronous call (execSync, spawnSync) takes no connection meanwhile: a child that connects to
 its parent's socket waits for the parent, as with node.
