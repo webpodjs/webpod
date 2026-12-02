@@ -1,6 +1,6 @@
 // Boots Node's own lib on bindings of ours, in whatever realm this runs in (a Worker in the
 // browser, a vm context in the spike). Mirrors node.cc / node_realm.cc / node_builtins.cc.
-import { REDIRECT } from "./substitutes.js";
+import { REDIRECT, scriptSubstitute } from "./substitutes.js";
 // The realm's Function, taken before webpod_esm wraps the global one for user code.
 const BuiltinFunction = Function;
 
@@ -37,9 +37,10 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
   // FunctionTemplate's: jest calls every constructor on process's prototype chain, which an ES class refuses.
   const process = new (function process() {})();
   const { versions, arch, platform, release } = processInfo;
-  for (const [k, v] of Object.entries({ version: "v" + versions.node, versions: Object.freeze({ ...versions }), arch, platform, release: { ...release } })) {
-    Object.defineProperty(process, k, { value: v, enumerable: true, writable: false, configurable: false });
-  }
+  // READONLY_PROPERTY's: not writable, but configurable; versions' and release's own too, in objects that stay
+  // extensible (yarn's PnP runtime adds process.versions.pnp).
+  const readOnly = (o, props) => { for (const [k, v] of Object.entries(props)) Object.defineProperty(o, k, { value: v, enumerable: true, writable: false, configurable: true }); return o; };
+  readOnly(process, { version: "v" + versions.node, versions: readOnly({}, versions), arch, platform, release: readOnly({}, release) });
   process.env = env;
   // kExiting, kExitCode, kHasExitCode (node_process_object.cc)
   const exitInfo = new Int32Array(3);
@@ -71,7 +72,11 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
   // node's SelectLoadMode: --help runs internal/main/print_help, -e/-p internal/main/eval_string, else the main module.
   const start = () => {
     const info = ctx.internalBinding("options").getCLIOptionsInfo();
-    const env = thread ? { options: {} } : parseNodeOptions(ctx.host.env.NODE_OPTIONS, info);
+    // NODE_OPTIONS as the process started; a thread's are those its Worker took (impl-worker.js: as node's, from the
+    // Worker's env, else its process's, else its parent thread's own), in worker.js host.thread.nodeOptions. An SDK
+    // from before them passes none: then the thread's env's (node's but for a NODE_OPTIONS changed since it started).
+    ctx.host.nodeOptions = thread ? (ctx.host.thread?.nodeOptions ?? ctx.host.env.NODE_OPTIONS) : ctx.host.env.NODE_OPTIONS;
+    const env = parseNodeOptions(ctx.host.nodeOptions, info);
     const cli = parseNodeArgv(ctx.host.argv, info);
     // A package's own adjustments (compat.js): not for -e / -p, nor a worker thread.
     if (!cli.main && !thread) cli.argv = packageCompat(cli.argv, { cwd: ctx.host.cwd, env: ctx.host.env, vfs: ctx.host.vfs, builtin: (id) => ctx.requireBuiltin(id), warn: (m) => ctx.host.write(2, m + "\n") });
@@ -91,6 +96,7 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
     }
     routeEsmLoader(ctx);
     redirectPackages(ctx);
+    if (!thread) laterMains(ctx, !cli.main);
     ctx.loop.callback(() => {
       if (env.error) { ctx.host.write(2, (ctx.host.argv[0] ?? "node") + ": " + env.error + "\n"); ctx.loop.exiting = true; ctx.host.exit(9); return; }
       if (!thread && !loadEnvFiles(ctx, cli.execArgv)) return;
@@ -221,6 +227,36 @@ function markStackFrames(fn, id, names) {
 // without it, as it is. CommonJS here (Module._resolveFilename), ES modules in webpod_esm's resolve (ctx.redirect,
 // ctx.redirectPath). The target resolves as its own self-reference ("exports", node's conditions). Only an exact
 // package name, or a path under node_modules/<name>/, is looked at: no loader hook on every resolution.
+// A program another one runs as its main module in its own process: corepack sets process.argv, then calls
+// Module.runMain(bin). substitutes.js SCRIPT applies to it as to a process's own main at its start (worker.js): pnpm
+// 12's bin/pnpm.mjs runs as @pnpm/wasm's (WEBPOD_HOST_PNPM_WASM=1), not as the wrapper that downloads and execs pnpm's
+// native executable. own: the process's main module comes through here first (worker.js substituted it already).
+function laterMains(ctx, own) {
+  const { Module } = ctx.requireBuiltin("internal/modules/cjs/loader");
+  const process = ctx.process, vfs = ctx.host.vfs, td = new TextDecoder();
+  const fs = {
+    realpath: (p) => { try { return vfs.realpath(p); } catch { return null; } },
+    text: (p) => { try { const fd = vfs.open(p, 0, 0); try { return td.decode(vfs.readAll(fd)); } finally { vfs.close(fd); } } catch { return null; } },
+  };
+  // An accessor: node's initializeCJS sets runMain (executeUserEntryPoint) after this, as a program may.
+  let runMain = Module.runMain, first = own;
+  const wrapped = function (main = process.argv[1], ...rest) {
+    if (first) { first = false; return runMain.call(this, main, ...rest); }
+    const sub = typeof main === "string" && ctx.host.wasmPackage ? scriptSubstitute([process.execPath, main], ctx.host.cwd, fs, process.env) : null;
+    if (sub) {
+      const got = ctx.host.wasmPackage(sub.pkg, sub.version);
+      ctx.trace("script", main + " -> " + (got.dir ? sub.pkg + "@" + sub.version + " " + (sub.bin ?? "(nothing)") : got.reason));
+      if (got.dir && !sub.bin) return;
+      if (got.dir) {
+        if (process.argv[1] === main) process.argv[1] = got.dir + "/" + sub.bin;
+        main = got.dir + "/" + sub.bin;
+      }
+    }
+    return runMain.call(this, main, ...rest);
+  };
+  Object.defineProperty(Module, "runMain", { get: () => wrapped, set: (f) => { runMain = f; }, enumerable: true, configurable: true });
+}
+
 function redirectPackages(ctx) {
   const { Module } = ctx.requireBuiltin("internal/modules/cjs/loader");
   const vfs = ctx.host.vfs;

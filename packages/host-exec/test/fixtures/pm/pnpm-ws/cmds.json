@@ -1,0 +1,89 @@
+[
+ {
+  "name": "install",
+  "args": [
+   "$COREPACK/dist/pnpm.js",
+   "install"
+  ],
+  "env": {
+   "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0",
+   "COREPACK_HOME": "/workspace/home/.cache/node/corepack",
+   "npm_config_update_notifier": "false"
+  },
+  "compare": "code"
+ },
+ {
+  "name": "r-build",
+  "args": [
+   "$COREPACK/dist/pnpm.js",
+   "-r",
+   "run",
+   "build"
+  ],
+  "env": {
+   "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0",
+   "COREPACK_HOME": "/workspace/home/.cache/node/corepack",
+   "npm_config_update_notifier": "false"
+  }
+ },
+ {
+  "name": "filter-start",
+  "args": [
+   "$COREPACK/dist/pnpm.js",
+   "-s",
+   "--filter",
+   "@ws/app",
+   "start"
+  ],
+  "env": {
+   "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0",
+   "COREPACK_HOME": "/workspace/home/.cache/node/corepack",
+   "npm_config_update_notifier": "false"
+  }
+ },
+ {
+  "name": "r-exec",
+  "args": [
+   "$COREPACK/dist/pnpm.js",
+   "-r",
+   "exec",
+   "node",
+   "-p",
+   "require('./package.json').name"
+  ],
+  "env": {
+   "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0",
+   "COREPACK_HOME": "/workspace/home/.cache/node/corepack",
+   "npm_config_update_notifier": "false"
+  }
+ },
+ {
+  "name": "filter-exec",
+  "args": [
+   "$COREPACK/dist/pnpm.js",
+   "--filter",
+   "@ws/app",
+   "exec",
+   "node",
+   "-p",
+   "require('@ws/lib').greet('x')"
+  ],
+  "env": {
+   "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0",
+   "COREPACK_HOME": "/workspace/home/.cache/node/corepack",
+   "npm_config_update_notifier": "false"
+  }
+ },
+ {
+  "name": "link",
+  "args": [
+   "-p",
+   "require('fs').readlinkSync('packages/app/node_modules/@ws/lib') + ' ' + require('fs').realpathSync('packages/app/node_modules/@ws/lib').endsWith('/packages/lib')"
+  ],
+  "env": {
+   "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0",
+   "COREPACK_HOME": "/workspace/home/.cache/node/corepack",
+   "npm_config_update_notifier": "false"
+  }
+ }
+]

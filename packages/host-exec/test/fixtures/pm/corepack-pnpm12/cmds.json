@@ -1,0 +1,60 @@
+[
+ {
+  "name": "pnpm12-version",
+  "args": [
+   "$COREPACK/dist/corepack.js",
+   "pnpm",
+   "--version"
+  ],
+  "env": {
+   "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0",
+   "COREPACK_HOME": "/workspace/home/.cache/node/corepack",
+   "npm_config_update_notifier": "false",
+   "WEBPOD_HOST_PNPM_WASM": "1"
+  }
+ },
+ {
+  "name": "pnpm12-install",
+  "args": [
+   "$COREPACK/dist/corepack.js",
+   "pnpm",
+   "install"
+  ],
+  "env": {
+   "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0",
+   "COREPACK_HOME": "/workspace/home/.cache/node/corepack",
+   "npm_config_update_notifier": "false",
+   "WEBPOD_HOST_PNPM_WASM": "1"
+  },
+  "compare": "code"
+ },
+ {
+  "name": "require",
+  "args": [
+   "-p",
+   "require('left-pad')('x', 3) + ' ' + require('fs').readlinkSync('node_modules/left-pad').includes('.pnpm/left-pad@1.3.0')"
+  ],
+  "env": {
+   "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0",
+   "COREPACK_HOME": "/workspace/home/.cache/node/corepack",
+   "npm_config_update_notifier": "false",
+   "WEBPOD_HOST_PNPM_WASM": "1"
+  }
+ },
+ {
+  "name": "pnpm12-shim",
+  "args": [
+   "$COREPACK/dist/pnpm.js",
+   "ls",
+   "--depth=0",
+   "--json"
+  ],
+  "env": {
+   "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0",
+   "COREPACK_HOME": "/workspace/home/.cache/node/corepack",
+   "npm_config_update_notifier": "false",
+   "WEBPOD_HOST_PNPM_WASM": "1"
+  },
+  "compare": "code"
+ }
+]
