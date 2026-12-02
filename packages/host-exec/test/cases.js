@@ -355,6 +355,8 @@ export const cases = [
     args: ["main.mjs"],
     stdout: "7 true true 1,2\n",
   },
+  // ... checked as node's loader does: a JSON module without them, an unsupported type or key, json for an ES module
+  { name: "esm-import-attributes-checked", files: {"main.mjs":"const codes = [];\nfor (const [s, o] of [[\"./d.json\"], [\"./d.json\", { with: { type: \"css\" } }], [\"./m.mjs\", { with: { type: \"json\" } }], [\"./d.json\", { with: { type: \"json\", other: \"x\" } }]]) {\n  try { await import(s, o); codes.push(\"ok\"); } catch (e) { codes.push(e.code); }\n}\nconsole.log(codes.join(\" \"));\n","d.json":"{ \"x\": 1 }\n","m.mjs":"export default 1;\n"}, args: ["main.mjs"], stdout: "ERR_IMPORT_ATTRIBUTE_MISSING ERR_IMPORT_ATTRIBUTE_UNSUPPORTED ERR_IMPORT_ATTRIBUTE_TYPE_INCOMPATIBLE ERR_IMPORT_ATTRIBUTE_UNSUPPORTED\n" },
   // An await of an operand in parentheses (a comment, a line break before it) at the top level of a module of a cycle
   { name: "esm-cycle-tla-parens", files: {"main.mjs":"import { r } from './a.mjs'; console.log(r.join(' '));","a.mjs":"import { b } from './b.mjs'; export const a = 1; export const r = [await (Promise.resolve('p')), await (0, 'seq'), await /* c */\n(b()), await(b())];","b.mjs":"import { a } from './a.mjs'; export const b = () => 'b' + a;"}, args: ["main.mjs"], stdout: "p seq b1 b1\n" },
   { name: "esm-cycle-tla-parens-no-acf", files: {"main.mjs":"import { r } from './a.mjs'; console.log(r.join(' '));","a.mjs":"import { b } from './b.mjs'; export const a = 1; export const r = [await (Promise.resolve('p')), await (0, 'seq'), await /* c */\n(b()), await(b())];","b.mjs":"import { a } from './a.mjs'; export const b = () => 'b' + a;"}, args: ["main.mjs"], env: { WEBPOD_ACF: "0" }, stdout: "p seq b1 b1\n" },

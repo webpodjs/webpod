@@ -130,6 +130,8 @@ Object.assign(impls, {
       if (url.startsWith("node:")) return "webpod-builtin:" + url.slice(5);
       if (!url.startsWith("file:")) throw ctx.unsupported?.("import of " + url) ?? new Error("unsupported import of " + url);
       const f = formatFor(url, attributes);
+      // As node's loader: a JSON module needs with { type: "json" }, other attributes are refused.
+      req("internal/modules/esm/assert").validateAttributes(url, f, attributes ?? { __proto__: null });
       if (f === "module") return sync.get(url)?.kind === "esm" ? "webpod-required:" + url : "webpod-esm:" + url;
       if (f === "commonjs" || f === "json") return "webpod-cjs:" + url;
       throw ctx.unsupported?.("import of a " + f + " module (" + url + ")") ?? new Error("unsupported " + f + " module " + url);
