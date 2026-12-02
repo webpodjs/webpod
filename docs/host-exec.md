@@ -471,8 +471,8 @@ node's lib as the SDK passes it; ms):
 |... the rewrite from its cache (the next runs) | 1047 | 1373 | 1128 | |
 
 An ES module of 64 KB and more is rewritten once (`src/impl-esm.js`, its rewrite cache): the next processes take its
-rewrite from the AsyncLocalStorage rewrite's cache directory (`e<n>-<size>-<hash>` files there, the hash of its path,
-size, mtime, ctime and inode) when its first and last 4 KB and what its imports resolve to are what they were.
+rewrite from the AsyncLocalStorage rewrite's cache directory (`e<fingerprint>-<size>-<hash>` files there, the hash of
+its path, size, mtime, ctime and inode) when its first and last 4 KB and what its imports resolve to are what they were.
 
 Firefox 159: spawn → first render 4.95, 5.66 s on the host
 (guest: 174, 186 s), HMR 95, 106 ms (guest: 2.79, 2.87 s). There host processes' JavaScript runs
@@ -508,11 +508,13 @@ bookkeeping at run time.
 | vite dev: preview → first React render | 1.47 s | 1.44 s |
 | vite dev: HMR | 49 ms | 45 ms |
 
-The rewritten sources' cache (`/workspace/.webpod/cache/acf/v6`) keeps sources of 64 KB and more, one file each: a
-smaller one is rewritten in a few ms, less than writing its cache file costs in a cold pod (jest with jsdom wrote 68
-with 8 KB as the limit, about 300 ms). A directory per version of the rewrite: a process's first write there removes
-the other versions'. Nothing removes the files of package versions a workspace no longer has; deleting the cache is
-safe.
+The rewritten sources' cache (`/workspace/.webpod/cache/acf/v<fingerprint>`) keeps sources of 64 KB and more, one file
+each: a smaller one is rewritten in a few ms, less than writing its cache file costs in a cold pod (jest with jsdom wrote
+68 with 8 KB as the limit, about 300 ms). A directory per version of the rewrite, its fingerprint: a hash of what makes
+its output, the build's (`packages/host-exec/scripts/rewrite-fingerprint.mjs`; the ES module rewrite's files there have
+theirs, `e<fingerprint>-...`), so a release that does not change the rewrites keeps the cache. A process's first write
+there removes the other versions' but the most recently written one (another release's on the same workspace). Nothing
+removes the files of package versions a workspace no longer has; deleting the cache is safe.
 
 The guest's own commands on the shared workspace go through 9P under emulation, a few round trips per file: on
 the bench's Angular project, BusyBox `find node_modules -type f` over its 16,205

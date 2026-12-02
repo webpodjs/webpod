@@ -46,7 +46,7 @@ every commit.
   managers and tsc run without it (by their main script: npm, npx, yarn, pnpm, corepack, `tsc`,
   `tsserver`; `WEBPOD_ACF=1` turns it on there too), elsewhere it costs a few percent (jest with
   jsdom about 10 %); `WEBPOD_ACF=0` turns it off. Rewritten sources of 64 KB and more are cached in
-  `/workspace/.webpod/cache/acf/v<n>`. An async function's `toString()` shows the rewrite, and a stack
+  `/workspace/.webpod/cache/acf/v<version>`. An async function's `toString()` shows the rewrite, and a stack
   frame on a line with an `await` has another column than in node (`docs/host-exec.md`).
 
 - **Host processes: next**: next 16 runs on the host,
@@ -148,6 +148,15 @@ every commit.
   `**/.next/dev/build/chunks/**`), not all of `.next` (0.2.1's `**/.next/**`): a standalone
   build's `node.next/standalone/server.js` runs on the host (the bench's: 20 requests in 3.0 s; in
   the guest it had not answered in 15 minutes).
+
+- **Host processes: the rewrite caches' versions are the rewrites' fingerprints**: the
+  AsyncLocalStorage rewrite's cache directory (`/workspace/.webpod/cache/acf/v<version>`) and the ES
+  module rewrite's files in it (`e<version>-...`) are named by a hash of what makes each rewrite's
+  output, which the build computes (`packages/host-exec/scripts/rewrite-fingerprint.mjs`: the rewrites'
+  sources, node's acorn), instead of numbers raised by hand: a change to a rewrite cannot run on the
+  old one's cache, and a release that leaves the rewrites as they were keeps it (its processes do not
+  rewrite their big sources again). Of the other versions a process's first write there keeps the most
+  recently written one, another release's on the same workspace, and removes the rest.
 
 ### Fixed
 
