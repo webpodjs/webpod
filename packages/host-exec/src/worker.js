@@ -429,15 +429,16 @@ async function boot(m) {
     if (host.stdinBlocked()) wantStdin(buf.length);
     return stdinPipe.read(buf, false);
   };
-  host.vfs = new MountVfs([...(m.mounts ?? []).map(p9mount), { prefix: "/", vfs: roTree(m.tree ?? null, { execPath: EXEC_PATH }) }], stdio);
-  // What changes a file system is a side effect (an open for writing or creating included).
+  host.vfs = new MountVfs([...(m.mounts ?? []).map(p9mount), { prefix: "/", vfs: roTree(m.tree ?? null, { execPath: EXEC_PATH, onWrite: (p) => host.forceFallback?.("writing " + p + ", outside the host's shares,") }) }], stdio);
+  // What changes a file system is a side effect (an open for writing or creating included); what fails changed nothing
+  // (the read-only tree's onWrite comes before its EROFS).
   for (const k of ["write", "writeBehind", "mkdir", "mknod", "rmdir", "unlink", "symlink", "chmod", "chown", "utimes", "rename", "link", "copyFile", "fchmod", "fchown", "futimes", "ftruncate"]) {
     const f = host.vfs[k];
-    host.vfs[k] = function (...a) { if (!(k === "write" && a[0] <= 2)) host.effects = true; return f.apply(this, a); };
+    host.vfs[k] = function (...a) { const r = f.apply(this, a); if (!(k === "write" && a[0] <= 2)) host.effects = true; return r; };
   }
   const writing = (flags) => (flags & 3) !== 0 || (flags & 0o1100) !== 0;
   const open = host.vfs.open, begin = host.vfs.begin;
-  host.vfs.open = function (p, flags, mode) { if (writing(flags)) host.effects = true; return open.call(this, p, flags, mode); };
+  host.vfs.open = function (p, flags, mode) { const fd = open.call(this, p, flags, mode); if (writing(flags)) host.effects = true; return fd; };
   host.vfs.begin = function (op, ...a) { if ((op === "open" && writing(a[1])) || op === "mkdir" || op === "mkdirp" || op === "rename") host.effects = true; return begin.call(this, op, ...a); };
 
   // ---- ESM: every module of a graph becomes a blob: URL, dependencies first (design §6 serves them from a
