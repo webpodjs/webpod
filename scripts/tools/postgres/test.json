@@ -857,6 +857,744 @@
         "node",
         "multi.mjs"
       ]
+    },
+    {
+      "name": "copy-from-stdin",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15481",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15481
+      },
+      "stderr": true,
+      "extra": {
+        "s.sql": "create table t(id int, name text, v numeric);\nCOPY t FROM STDIN;\n1\ta\t1.5\n2\tb'q\t\\N\n\\.\nselect * from t order by id;\nCOPY t TO STDOUT;\nCOPY t TO STDOUT WITH (FORMAT csv, HEADER);\nCOPY (select id from t order by id) TO STDOUT;\nselect 'after' as x;\n"
+      },
+      "cmd": [
+        "psql",
+        "-X",
+        "-f",
+        "s.sql"
+      ]
+    },
+    {
+      "name": "copy-errors",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15482",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15482
+      },
+      "stderr": true,
+      "extra": {
+        "s.sql": "create table t(id int, name text);\nCOPY t FROM STDIN;\nx\tbad\n\\.\nCOPY nosuch FROM STDIN;\n1\ta\n\\.\nselect count(*) from t;\nCOPY t (id) FROM STDIN;\n20\n21\n"
+      },
+      "cmd": [
+        "psql",
+        "-X",
+        "-f",
+        "s.sql"
+      ]
+    },
+    {
+      "name": "copy-stdin-script",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15483",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15483
+      },
+      "stdin": "create table t(id int, name text);\nCOPY t FROM STDIN;\n1\ta\n2\tb\n\\.\nselect count(*) from t;\nCOPY t (id) FROM STDIN;\n3\n",
+      "stderr": true,
+      "cmd": [
+        "psql",
+        "-X"
+      ]
+    },
+    {
+      "name": "copy-c-stdin",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15484",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15484
+      },
+      "stdin": "1\tone\n2\ttwo\n\\.\nignored\n",
+      "before": [
+        [
+          "psql",
+          "-X",
+          "-q",
+          "-c",
+          "create table t(id int, name text)"
+        ]
+      ],
+      "cmd": [
+        "psql",
+        "-X",
+        "-c",
+        "COPY t FROM STDIN",
+        "-c",
+        "select * from t order by id"
+      ]
+    },
+    {
+      "name": "slash-copy",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15485",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15485
+      },
+      "stderr": true,
+      "extra": {
+        "in.csv": "id,name,v\n1,\"x, y\",2.5\n2,,\n",
+        "in.txt": "7\tseven\t7\n8\teight\t\\N\n",
+        "s.sql": "create table c(id int, name text, v numeric);\n\\copy c from 'in.csv' with (format csv, header)\n\\copy c from in.txt\n\\copy c (id, name) from stdin\n10\tten\n11\televen\n\\.\n\\copy c to 'out.txt'\n\\copy (select id, name from c where id > 5 order by id) to stdout with csv header\n\\copy c to stdout\n\\copy c from 'missing.csv'\n\\copy c to stdout with (format csv)\n\\copy \"c\" (id) from stdin;\n12\n\\.\nselect count(*) from c;\ncreate table c2 (like c);\n\\copy c2 from 'out.txt'\n\\copy c to 'c.bin' with (format binary)\n\\copy c2 from 'c.bin' with (format binary)\nselect count(*), count(distinct id), sum(v) from c2;\n"
+      },
+      "cmd": [
+        "psql",
+        "-X",
+        "-f",
+        "s.sql"
+      ]
+    },
+    {
+      "name": "slash-copy-c",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15486",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15486
+      },
+      "code": 1,
+      "stdin": "5\tfive\n\\.\n",
+      "stderr": true,
+      "extra": {
+        "in.txt": "1\ta\n2\tb\n"
+      },
+      "before": [
+        [
+          "psql",
+          "-X",
+          "-q",
+          "-c",
+          "create table t(id int, name text)"
+        ]
+      ],
+      "cmd": [
+        "psql",
+        "-X",
+        "-c",
+        "\\copy t from in.txt",
+        "-c",
+        "\\copy t from pstdin",
+        "-c",
+        "\\copy t to stdout",
+        "-c",
+        "\\copy t from nosuch.txt"
+      ]
+    },
+    {
+      "name": "variables",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15487",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15487
+      },
+      "stderr": true,
+      "extra": {
+        "s.sql": "\\set x 5\n\\set name 'O''Brien'\n\\set tbl my table\n\\set e\n\\set q 'a\\tb' c \"d e\"\nselect :x as x, :'name' as name, :\"tbl\" as tbl_ident_err;\nselect :x + 1 as y, :'name' || '!' as n2, ':x' as lit, 1::int as cast, $$ :x $$ as dq; -- :x\n\\echo :x :'name' :\"tbl\" :e [:q] :nope ':x'\n\\echo :{?x} :{?nope}\nselect :'q' as q;\n\\unset x\n\\echo after unset :x\nselect :x;\nselect 'still runs';\n\\set bs 'a\\\\b'\nselect :'bs' as bs, length(:'bs') as len;\n\\set 1bad x\n\\set a-b x\n\\set ON_ERROR_STOP maybe\n\\echo -n no newline\n\\echo\n\\echo :ON_ERROR_STOP\n"
+      },
+      "cmd": [
+        "psql",
+        "-X",
+        "-f",
+        "s.sql"
+      ]
+    },
+    {
+      "name": "variables-v",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15488",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15488
+      },
+      "extra": {
+        "s.sql": "select :'foo' as f, :n * 2 as n2;\n\\echo :foo :n\n"
+      },
+      "cmd": [
+        "psql",
+        "-X",
+        "-v",
+        "foo=bar",
+        "--set=n=21",
+        "-f",
+        "s.sql"
+      ]
+    },
+    {
+      "name": "variables-c",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15489",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15489
+      },
+      "stderr": true,
+      "cmd": [
+        "psql",
+        "-X",
+        "-v",
+        "foo=bar",
+        "-c",
+        "select ':foo' as raw",
+        "-c",
+        "\\echo :foo",
+        "-c",
+        "select 1/0",
+        "-c",
+        "\\echo :ERROR :SQLSTATE :LAST_ERROR_MESSAGE :ROW_COUNT"
+      ]
+    },
+    {
+      "name": "variables-status",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15490",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15490
+      },
+      "code": 3,
+      "stdin": "select 1/0;\n\\echo :ERROR :SQLSTATE :LAST_ERROR_MESSAGE :ROW_COUNT\nselect generate_series(1,3);\n\\echo :ERROR :SQLSTATE :ROW_COUNT :LAST_ERROR_SQLSTATE\n\\set ON_ERROR_STOP on\nselect 1/0;\nselect 'not reached';\n",
+      "stderr": true,
+      "cmd": [
+        "psql",
+        "-X",
+        "-q",
+        "-t"
+      ]
+    },
+    {
+      "name": "restrict",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15491",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15491
+      },
+      "stderr": true,
+      "extra": {
+        "s.sql": "\\unrestrict abc\n\\restrict\n\\restrict abc\nselect 1 as one;\n\\echo hi\n\\unrestrict xyz\n\\unrestrict abc\n\\echo after\n"
+      },
+      "cmd": [
+        "psql",
+        "-X",
+        "-f",
+        "s.sql"
+      ]
+    },
+    {
+      "name": "script-errors",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15492",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15492
+      },
+      "stderr": true,
+      "extra": {
+        "s.sql": "select 1\n  from\n  nope;\n\\foo\nselect 2 as two;\n\\i nosuch.sql\n\\dt\n\\d nosuch\ndo $$ begin perform 1/0; end $$;\n"
+      },
+      "cmd": [
+        "psql",
+        "-X",
+        "-f",
+        "s.sql"
+      ]
+    },
+    {
+      "name": "include-stop",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15493",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15493
+      },
+      "code": 3,
+      "stderr": true,
+      "extra": {
+        "s.sql": "\\set ON_ERROR_STOP on\n\\i b.sql\nselect 99;\n",
+        "b.sql": "select 1/0;\nselect 3;\n"
+      },
+      "cmd": [
+        "psql",
+        "-X",
+        "-f",
+        "s.sql"
+      ]
+    },
+    {
+      "name": "file-missing",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15494",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15494
+      },
+      "code": 1,
+      "stderr": true,
+      "cmd": [
+        "psql",
+        "-X",
+        "-f",
+        "nosuch.sql"
+      ]
+    },
+    {
+      "name": "error-position",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15495",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15495
+      },
+      "stderr": true,
+      "cmd": [
+        "psql",
+        "-X",
+        "-c",
+        "select 1 as aaaaaaaaaaaaaaaaaaaaaa, 2 as bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, 3 as cccccccccccccccccc, nosuchcolumn, 4 as ddddddddddddddddddddddddd, 5 as eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "-c",
+        "select nosuch, 1 as aaaaaaaaaaaaaaaaaaaaaa, 2 as bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, 3 as ccccccccccccccccccccccccccc",
+        "-c",
+        "select\tnosuch2",
+        "-c",
+        "select 'tab\there' as t, E'cr\\rx' as c, E'nl\\nline' as n",
+        "-x",
+        "-c",
+        "select E'a\\tb\\tc' as u"
+      ]
+    },
+    {
+      "name": "expanded-lines",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15505",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15505
+      },
+      "cmd": [
+        "psql",
+        "-X",
+        "-x",
+        "-c",
+        "select g as n, 'v' || g as v from generate_series(1, 11) g",
+        "-c",
+        "select 1 as \"a very long column name here\", E'x\\ny' as b",
+        "-c",
+        "select E'multi\\nline name' as \"two\nlines\", 1 as x",
+        "-c",
+        "select E'a\\nbb' as a, 'wide value here' as b union all select 'x', E'y\\nz'",
+        "-c",
+        "select E'line1\\nline2' as n, '日本語' as j"
+      ]
+    },
+    {
+      "name": "pg-dump-restore",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15496",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15496
+      },
+      "stderr": true,
+      "extra": {
+        "schema.sql": "create table author(id serial primary key, name text not null unique, born date);\ncreate table book(id int generated always as identity primary key, author_id int references author(id) on delete cascade, title text not null, tags text[], price numeric(8,2) check (price >= 0), meta jsonb default '{}');\ncreate index book_title on book(lower(title));\ncreate view cheap as select title, price from book where price < 10;\ncreate sequence counter start 100;\ncreate function shout(t text) returns text language sql immutable as $$ select upper(t) || '!' $$;\ncomment on table book is 'all the books';\ninsert into author(name, born) values ('Ann', '1970-01-02'), (E'Bob\\ttab', null), ('Zoë \"Z\" O''Neil', '1999-12-31');\ninsert into book(author_id, title, tags, price, meta) values (1, 'First', '{a,b}', 9.5, '{\"k\": [1, 2]}'), (1, E'Line\\nbreak', null, 12, '{}'), (3, 'back\\\\slash', '{}', 0, null);\nselect setval('counter', 150);\n",
+        "check.sql": "select a.name, b.title, b.tags, b.price, b.meta, shout(b.title) from book b join author a on a.id = b.author_id order by b.id;\nselect * from cheap;\nselect nextval('counter'), nextval('author_id_seq');\n\\d book\n"
+      },
+      "before": [
+        [
+          "psql",
+          "-X",
+          "-q",
+          "-f",
+          "schema.sql"
+        ],
+        [
+          "pg_dump",
+          "-f",
+          "dump.sql",
+          "--restrict-key=webpod"
+        ],
+        [
+          "psql",
+          "-X",
+          "-q",
+          "-c",
+          "drop schema public cascade",
+          "-c",
+          "create schema public"
+        ]
+      ],
+      "cmd": [
+        "psql",
+        "-X",
+        "-f",
+        "dump.sql",
+        "-c",
+        "SET search_path TO public",
+        "-f",
+        "check.sql"
+      ]
+    },
+    {
+      "name": "pg-dump-text",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15497",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15497
+      },
+      "extra": {
+        "schema.sql": "create table author(id serial primary key, name text not null unique, born date);\ncreate table book(id int generated always as identity primary key, author_id int references author(id) on delete cascade, title text not null, tags text[], price numeric(8,2) check (price >= 0), meta jsonb default '{}');\ncreate index book_title on book(lower(title));\ncreate view cheap as select title, price from book where price < 10;\ncreate sequence counter start 100;\ncreate function shout(t text) returns text language sql immutable as $$ select upper(t) || '!' $$;\ncomment on table book is 'all the books';\ninsert into author(name, born) values ('Ann', '1970-01-02'), (E'Bob\\ttab', null), ('Zoë \"Z\" O''Neil', '1999-12-31');\ninsert into book(author_id, title, tags, price, meta) values (1, 'First', '{a,b}', 9.5, '{\"k\": [1, 2]}'), (1, E'Line\\nbreak', null, 12, '{}'), (3, 'back\\\\slash', '{}', 0, null);\nselect setval('counter', 150);\n"
+      },
+      "before": [
+        [
+          "psql",
+          "-X",
+          "-q",
+          "-f",
+          "schema.sql"
+        ]
+      ],
+      "cmd": [
+        "pg_dump",
+        "--restrict-key=webpod"
+      ]
+    },
+    {
+      "name": "pg-dump-options",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15498",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15498
+      },
+      "extra": {
+        "schema.sql": "create table author(id serial primary key, name text not null unique, born date);\ncreate table book(id int generated always as identity primary key, author_id int references author(id) on delete cascade, title text not null, tags text[], price numeric(8,2) check (price >= 0), meta jsonb default '{}');\ncreate index book_title on book(lower(title));\ncreate view cheap as select title, price from book where price < 10;\ncreate sequence counter start 100;\ncreate function shout(t text) returns text language sql immutable as $$ select upper(t) || '!' $$;\ncomment on table book is 'all the books';\ninsert into author(name, born) values ('Ann', '1970-01-02'), (E'Bob\\ttab', null), ('Zoë \"Z\" O''Neil', '1999-12-31');\ninsert into book(author_id, title, tags, price, meta) values (1, 'First', '{a,b}', 9.5, '{\"k\": [1, 2]}'), (1, E'Line\\nbreak', null, 12, '{}'), (3, 'back\\\\slash', '{}', 0, null);\nselect setval('counter', 150);\n"
+      },
+      "before": [
+        [
+          "psql",
+          "-X",
+          "-q",
+          "-f",
+          "schema.sql"
+        ]
+      ],
+      "cmd": [
+        "pg_dump",
+        "-h",
+        "127.0.0.1",
+        "-U",
+        "postgres",
+        "--restrict-key=k",
+        "-a",
+        "-t",
+        "author",
+        "--inserts",
+        "postgres"
+      ]
+    },
+    {
+      "name": "pg-dump-schema",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15499",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15499
+      },
+      "extra": {
+        "schema.sql": "create table author(id serial primary key, name text not null unique, born date);\ncreate table book(id int generated always as identity primary key, author_id int references author(id) on delete cascade, title text not null, tags text[], price numeric(8,2) check (price >= 0), meta jsonb default '{}');\ncreate index book_title on book(lower(title));\ncreate view cheap as select title, price from book where price < 10;\ncreate sequence counter start 100;\ncreate function shout(t text) returns text language sql immutable as $$ select upper(t) || '!' $$;\ncomment on table book is 'all the books';\ninsert into author(name, born) values ('Ann', '1970-01-02'), (E'Bob\\ttab', null), ('Zoë \"Z\" O''Neil', '1999-12-31');\ninsert into book(author_id, title, tags, price, meta) values (1, 'First', '{a,b}', 9.5, '{\"k\": [1, 2]}'), (1, E'Line\\nbreak', null, 12, '{}'), (3, 'back\\\\slash', '{}', 0, null);\nselect setval('counter', 150);\n"
+      },
+      "before": [
+        [
+          "psql",
+          "-X",
+          "-q",
+          "-f",
+          "schema.sql"
+        ]
+      ],
+      "cmd": [
+        "pg_dump",
+        "--restrict-key=k",
+        "--schema-only",
+        "-t",
+        "book",
+        "-t",
+        "cheap"
+      ]
+    },
+    {
+      "name": "pg-dump-session",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15500",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15500
+      },
+      "extra": {
+        "schema.sql": "create table author(id serial primary key, name text not null unique, born date);\ncreate table book(id int generated always as identity primary key, author_id int references author(id) on delete cascade, title text not null, tags text[], price numeric(8,2) check (price >= 0), meta jsonb default '{}');\ncreate index book_title on book(lower(title));\ncreate view cheap as select title, price from book where price < 10;\ncreate sequence counter start 100;\ncreate function shout(t text) returns text language sql immutable as $$ select upper(t) || '!' $$;\ncomment on table book is 'all the books';\ninsert into author(name, born) values ('Ann', '1970-01-02'), (E'Bob\\ttab', null), ('Zoë \"Z\" O''Neil', '1999-12-31');\ninsert into book(author_id, title, tags, price, meta) values (1, 'First', '{a,b}', 9.5, '{\"k\": [1, 2]}'), (1, E'Line\\nbreak', null, 12, '{}'), (3, 'back\\\\slash', '{}', 0, null);\nselect setval('counter', 150);\n"
+      },
+      "before": [
+        [
+          "psql",
+          "-X",
+          "-q",
+          "-f",
+          "schema.sql"
+        ],
+        [
+          "pg_dump",
+          "-f",
+          "a.sql"
+        ],
+        [
+          "pg_dump",
+          "-s",
+          "-f",
+          "b.sql"
+        ]
+      ],
+      "cmd": [
+        "psql",
+        "-X",
+        "-c",
+        "show search_path",
+        "-c",
+        "show extra_float_digits",
+        "-c",
+        "select count(*) from pg_prepared_statements",
+        "-c",
+        "select count(*) from author"
+      ]
+    },
+    {
+      "name": "pg-dump-errors",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15501",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15501
+      },
+      "code": 1,
+      "stderr": true,
+      "cmd": [
+        "pg_dump",
+        "-t",
+        "nosuch"
+      ]
+    },
+    {
+      "name": "pg-dump-refused",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15502",
+        "PGUSER": "postgres"
+      },
+      "code": 1,
+      "stderr": true,
+      "cmd": [
+        "pg_dump",
+        "-p",
+        "15999"
+      ]
+    },
+    {
+      "name": "pg-dump-plain-only",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15503",
+        "PGUSER": "postgres"
+      },
+      "code": 1,
+      "stderr": true,
+      "cmd": [
+        "pg_dump",
+        "-Fc",
+        "-f",
+        "x.dump"
+      ]
+    },
+    {
+      "name": "pg-dump-version",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15504",
+        "PGUSER": "postgres"
+      },
+      "cmd": [
+        "pg_dump",
+        "--version"
+      ]
     }
   ]
 }
