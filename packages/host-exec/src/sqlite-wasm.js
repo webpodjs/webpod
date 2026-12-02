@@ -24,6 +24,17 @@ export function sqliteWasm(ctx, what = "node:sqlite") {
   const alloc = (bytes, nul) => { const p = x.sqlite3_malloc(bytes.length + (nul ? 1 : 0)); const m = u8(); m.set(bytes, p); if (nul) m[p + bytes.length] = 0; return p; };
   const withStr = (s, f) => { const p = alloc(te.encode(s), true); try { return f(p); } finally { x.sqlite3_free(p); } };
 
+  // The unix-dotfile locks (<db>.lock directories) this process holds, removed when it ends (ctx.host.exit, a fallback)
+  // as the kernel releases a process's fcntl locks: a process that exits in a transaction, or with a statement running,
+  // would otherwise leave the database locked for every other.
+  const held = new Set();
+  const abs = (p) => (p.startsWith("/") ? p : ctx.process.cwd().replace(/\/$/, "") + "/" + p);
+  const release = () => { for (const p of held) { try { fs().rmdirSync(p); } catch {} } held.clear(); };
+  for (const end of ["exit", "fallback"]) {
+    const f = ctx.host[end];
+    if (typeof f === "function") ctx.host[end] = (...a) => { try { release(); } catch {} return f.apply(ctx.host, a); };
+  }
+
   // ---- the wasm's imports: emscripten's syscalls (library_syscall.js's conventions) on node's fs ----
   mem = new WebAssembly.Memory({ initial: 256, maximum: 32768 });
   const fds = new Map(); // fd -> { fd (node's), path, pos, flags }
@@ -64,9 +75,9 @@ export function sqliteWasm(ctx, what = "node:sqlite") {
     __syscall_ftruncate64: sys((fd, len) => { fs().ftruncateSync(file(fd).fd, Number(len)); return 0; }),
     __syscall_faccessat: sys((dirfd, path, amode) => { fs().accessSync(at(dirfd, path), amode); return 0; }),
     __syscall_getcwd: sys((buf, size) => { const c = te.encode(ctx.process.cwd()); if (c.length + 1 > size) return -EM_ERRNO.ERANGE; u8().set(c, buf); u8()[buf + c.length] = 0; return c.length + 1; }),
-    __syscall_mkdirat: sys((dirfd, path, mode) => { fs().mkdirSync(at(dirfd, path), mode); return 0; }),
-    __syscall_rmdir: sys((path) => { fs().rmdirSync(cstr(path)); return 0; }),
-    __syscall_unlinkat: sys((dirfd, path, flags) => { (flags === 512 ? fs().rmdirSync : fs().unlinkSync)(at(dirfd, path)); return 0; }),
+    __syscall_mkdirat: sys((dirfd, path, mode) => { const p = at(dirfd, path); fs().mkdirSync(p, mode); if (p.endsWith(".lock")) held.add(abs(p)); return 0; }),
+    __syscall_rmdir: sys((path) => { const p = cstr(path); fs().rmdirSync(p); held.delete(abs(p)); return 0; }),
+    __syscall_unlinkat: sys((dirfd, path, flags) => { const p = at(dirfd, path); (flags === 512 ? fs().rmdirSync : fs().unlinkSync)(p); if (flags === 512) held.delete(abs(p)); return 0; }),
     __syscall_readlinkat: sys((dirfd, path, buf, size) => { const t = te.encode(fs().readlinkSync(at(dirfd, path))).subarray(0, size); u8().set(t, buf); return t.length; }),
     __syscall_fchmod: sys((fd, mode) => { fs().fchmodSync(file(fd).fd, mode); return 0; }),
     __syscall_chmod: sys((path, mode) => { fs().chmodSync(cstr(path), mode); return 0; }),

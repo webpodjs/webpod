@@ -350,6 +350,18 @@ The task that closes one updates this list when it is merged:
   get no client certificates: mutual TLS does not work (a client that sends one is not seen with
   it; a server that requires one refuses every client, as node does a client without one, and the
   client sees the connection reset, not OpenSSL's alert).
+- SQLite (node:sqlite, better-sqlite3) is the official wasm build's, 3.54.1, as published: not
+  better-sqlite3's own compile, so FTS3 and FTS4, GEOPOLY, SOUNDEX, STAT4 and `DELETE` / `UPDATE...
+  LIMIT` are missing (no such module, a syntax error), and `sqlite_version()` is 3.54.1.
+  `journal_mode=WAL` stays a rollback journal (the pod's processes share no memory for its index),
+  and a lock is a `<db>.lock` directory (unix-dotfile, which every process sees): while one
+  connection writes, the others wait (`timeout`, `busy_timeout`) even to read, in the same process
+  too. A process's locks are removed when it ends, not when its Worker is terminated.
+- better-sqlite3 11.x and 12.x get their addon from their install script (prebuild-install downloads
+  it from GitHub, in the guest's shell): without it (`--ignore-scripts`, pnpm without the build
+  approved) `bindings` cannot find it, as natively; 13.x ships its prebuilds. Of a connection's
+  statements, the least recently used beyond 2048 are prepared again when used: one whose table was
+  dropped meanwhile throws before the `verbose` logger sees it (natively after).
 
 ## Diagnostics
 
