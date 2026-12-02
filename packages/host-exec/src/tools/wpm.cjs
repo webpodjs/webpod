@@ -202,7 +202,12 @@ const human = {
   which: (r) => r.command + ": " + r.package + "@" + r.version + " (" + r.abi + ") " + (r.file ?? "") + (r.installed ? "" : " (not installed)") + (r.pinnedBy ? " (pinned by " + r.pinnedBy + ")" : "") + (r.error ? "\n" + r.error : ""),
 };
 
+const USAGE = "usage: wpm install [<spec>...] [--save] [--force] [--integrity <sha512>] | wpm install --lazy <json>\n" +
+  "       wpm list | wpm remove <name|command|name@version>... | wpm which <command>    (--json: machine-readable)\n";
+
 async function main(argv) {
+  if (argv[0] === "--version" || argv[0] === "-v" || argv[0] === "version") { process.stdout.write(readJson(path.join(__dirname, "..", "package.json"))?.version + "\n"); return; }
+  if (!argv.length || argv[0] === "--help" || argv[0] === "-h" || argv[0] === "help") { process.stdout.write(USAGE); return; }
   const o = { json: false, save: false, force: false, quiet: false, integrity: undefined, lazy: undefined };
   const rest = [];
   for (let i = 0; i < argv.length; i++) {
@@ -221,8 +226,7 @@ async function main(argv) {
   else if (op === "list" || op === "ls") { const s = state(); r = Object.keys(s.packages).sort().map((k) => info(s, k)); }
   else if (op === "remove" || op === "rm" || op === "uninstall") r = remove(args);
   else if (op === "which") r = which(args[0]);
-  else if (op === "--version" || op === "version") { process.stdout.write(readJson(path.join(__dirname, "..", "package.json"))?.version + "\n"); return; }
-  else { process.stderr.write("usage: wpm install [<spec>...] [--save] [--force] | wpm list | wpm remove <name>... | wpm which <command>  [--json]\n"); process.exitCode = 2; return; }
+  else { process.stderr.write(USAGE); process.exitCode = 2; return; }
   if (o.json) process.stdout.write(JSON.stringify({ [op === "i" || op === "add" ? "install" : op === "ls" ? "list" : op === "rm" || op === "uninstall" ? "remove" : op]: r }) + "\n");
   else if (!o.quiet) { const k = op === "i" || op === "add" ? "install" : op === "ls" ? "list" : op === "rm" || op === "uninstall" ? "remove" : op; const t = human[k](r); if (t) process.stdout.write(t + "\n"); }
 }
