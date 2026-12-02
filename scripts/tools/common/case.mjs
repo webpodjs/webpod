@@ -11,7 +11,7 @@
 // commands), in the background, until its port takes connections, and ended after them. A command with a "/" is a
 // file the case made (a virtual environment's bin/python), run as it is in both modes.
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -63,6 +63,7 @@ if (mode === "wasm-run" && plan(JSON.parse(arg), process.cwd()).node) {
       if (p.endsWith("/")) mkdirSync(f, { recursive: true }); // a directory
       else if (typeof v === "string") writeFileSync(f, v);
       else if (v.symlink !== undefined) symlinkSync(v.symlink, f);
+      else if (v.mode !== undefined) { writeFileSync(f, v.content ?? ""); chmodSync(f, v.mode); } // { content, mode }
     }
   };
   mkdirSync(dir, { recursive: true });
@@ -78,7 +79,9 @@ if (mode === "wasm-run" && plan(JSON.parse(arg), process.cwd()).node) {
   // The wasm on node:wasi (this script's wasm-run), or on wasmtime when CASE_WASMTIME names it (node's own WASI crashes
   // on some programs' work: CPython's).
   const wasmtime = (c) => { const p = plan(c, cwd); return [process.env.CASE_WASMTIME, ["run", "-C", "cache=y", "-S", "inherit-env=y", "--dir", "/::/", ...Object.entries(p.env).flatMap(([k, v]) => ["--env", k + "=" + v]), "--argv0", p.argv[0], p.file, ...p.argv.slice(1)]]; };
-  const command = ([cmd, ...args]) => cmd.includes("/") ? [join(cwd, cmd), args, cmd] : mode === "native" ? [join(here, "native", cmd), args, cmd] : process.env.CASE_WASMTIME && !plan([cmd, ...args], cwd).node ? [...wasmtime([cmd, ...args]), undefined] : [process.execPath, [join(here, "case.mjs"), "wasm-run", name, JSON.stringify([cmd, ...args])], undefined];
+  // ("node": a script of the case's, on this node, in both modes: a client of the tool's server; a command with a "/":
+  // a file the case made)
+  const command = ([cmd, ...args]) => cmd === "node" ? [process.execPath, args, undefined] : cmd.includes("/") ? [join(cwd, cmd), args, cmd] : mode === "native" ? [join(here, "native", cmd), args, cmd] : process.env.CASE_WASMTIME && !plan([cmd, ...args], cwd).node ? [...wasmtime([cmd, ...args]), undefined] : [process.execPath, [join(here, "case.mjs"), "wasm-run", name, JSON.stringify([cmd, ...args])], undefined];
   const env = { ...process.env, PWD: cwd, ...caseEnv };
   const run = (cmdline, input) => {
     const [file, argv, argv0] = command(cmdline);

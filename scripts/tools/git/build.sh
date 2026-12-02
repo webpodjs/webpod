@@ -1,7 +1,8 @@
 # git (scripts/tools/build.sh git <out>): the release tarball, with zlib, for wasm32-wasip1 with the crt, webpod-posix
 # (with its declarations, common/include), compat.c (git's own: chmod without mode bits, dup2 as a move, name lookups
-# that find nothing, no sockets) and wasi.patch (core.filemode, auto maintenance). git's build options leave out what
-# needs threads, mmap or Unix sockets (config.mak below); what needs a process fails as git reports it.
+# that find nothing, no sockets) and wasi.patch (core.filemode, a checkout's files written over in place, auto
+# maintenance). git's build options leave out what needs threads, mmap or Unix sockets (config.mak below); what needs a
+# process fails as git reports it.
 src=$WORK/git
 unpack https://www.kernel.org/pub/software/scm/git/git-2.56.1.tar.gz fd0c0495427dc9ac445fdced8e36bb5eb6f233a14da5db3c6dfd8dcfa7f85761 git-2.56.1.tar.gz "$src"
 zlib=$WORK/zlib
@@ -53,6 +54,8 @@ cp "$src/COPYING" "$PKG/licenses/COPYING"
 cp "$src/LGPL-2.1" "$PKG/licenses/LGPL-2.1"
 cp "$src/reftable/LICENSE" "$PKG/licenses/reftable-LICENSE"
 cp "$src/sha1dc/LICENSE.txt" "$PKG/licenses/sha1dc-LICENSE"
+# (xdiff's histogram diff is JGit's, under the Eclipse Distribution License: BSD-3-Clause, its notice the file's head)
+sed -n '1,/^ \*\//p' "$src/xdiff/xhistogram.c" > "$PKG/licenses/xhistogram-LICENSE"
 cp "$zlib/LICENSE" "$PKG/licenses/zlib-LICENSE"
 # GPL-2.0: the complete source next to the package (scripts/tools/README.md, "GPL software")
 source_offer git-2.56.1.tar.gz zlib-1.3.2.tar.gz

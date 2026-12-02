@@ -1777,6 +1777,72 @@
       ]
     },
     {
+      "name": "checkout-keeps-mode",
+      "extra": {
+        "run.sh": {
+          "content": "#!/bin/sh\necho one\n",
+          "mode": 493
+        },
+        "run.patch": "diff --git a/run.sh b/run.sh\n--- a/run.sh\n+++ b/run.sh\n@@ -1,2 +1,2 @@\n #!/bin/sh\n-echo one\n+echo two\n"
+      },
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "run.sh"
+        ],
+        [
+          "git",
+          "update-index",
+          "--chmod=+x",
+          "run.sh"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "apply",
+          "--cached",
+          "run.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "two"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "reset",
+        "--hard"
+      ],
+      "verify": [
+        [
+          "git",
+          "status",
+          "--short"
+        ],
+        [
+          "git",
+          "ls-files",
+          "-s",
+          "run.sh"
+        ]
+      ]
+    },
+    {
       "name": "reset-soft",
       "before": [
         [

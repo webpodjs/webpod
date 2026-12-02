@@ -21,9 +21,10 @@
   ],
   "notes": [
     "Built from the release tarball with zlib, without HTTP(S) (curl, expat), OpenSSL, Perl, Python, Tcl/Tk, translations, iconv, threads or mmap: git's local commands (init, add, commit, status, diff, log, branch, switch, checkout, merge, rebase, cherry-pick, revert, reset, tag, grep, blame, archive, ...) give what a native git of the same source does.",
-    "No processes in WASI preview 1: what git runs as another program fails, as git reports it: remotes (clone, fetch, push, pull, ls-remote on any transport), hooks, editors (commit without -m or -F), credential helpers, gpg signing, `!` aliases, `stash`, `gc`, `repack`, `worktree`, `submodule` and git's shell-script commands. The manifest sends the commands that always need them to the guest's own git (`guestRun: \"path\"`: `apk add git` there).",
+    "No processes in WASI preview 1: what git runs as another program fails, as git reports it: remotes (clone, fetch, push, pull, ls-remote on any transport), hooks (a repository with hooks, husky's: `git commit --no-verify`, or the guest's git, `WEBPOD_NODE=guest git commit`; git says so; WASI's access() cannot see the x bit, so a hook file without it is taken as one too), editors (commit without -m or -F), credential helpers, gpg signing, `!` aliases, `stash`, `gc`, `repack`, `worktree`, `submodule` and git's shell-script commands. The manifest sends the commands that always need them to the guest's own git (`guestRun: \"path\"`: `apk add git` there).",
     "What git would run as a child of its own runs in its process instead (`wasi.patch`): aliases of git's commands, and merge's saved state, not needed with one strategy that runs in git's process (ort, recursive, subtree). There is no auto maintenance, rebase copies notes only with `notes.rewriteRef`, and the output is never paged.",
-    "No mode bits in WASI preview 1: the index's modes are kept, as with core.filemode=false (a new executable is added as 100644); `git init` writes core.filemode=true, as git on the pod's file system does. chmod has nothing to change.",
+    "No mode bits in WASI preview 1: the index's modes are kept, as with core.filemode=false (a new executable is added as 100644; `git update-index --chmod=+x` sets it); `git init` writes core.filemode=true, as git on the pod's file system does. chmod has nothing to change. A file a checkout (switch, reset, merge, rebase, cherry-pick, restore) writes over keeps its mode, but a file git creates has none: a 100755 one that a checkout, `git apply` or `git am` creates is not executable, which the guest's git shows as a mode change (`chmod +x` it).",
+    "The index's stat data of a file differs between this git and the guest's (WASI's stat has no uid, gid or mode, and its device and inode are the host's view): after the other git wrote the index, porcelain commands (status, diff, commit) refresh it and see no change, but plumbing that does not refresh (`git diff-files`, `git diff-index --quiet HEAD`) reports the files as changed until `git update-index --refresh` or a `git status`.",
     "The templates (`share/git-core/templates`) and exec path are found from argv[0] (RUNTIME_PREFIX; the manifest gives `${pkg}/bin/git`); the system config (/etc/gitconfig) is not read (GIT_CONFIG_NOSYSTEM). Local time is UTC (wasi-libc has no time zones).",
     "GPL-2.0: the complete source (the release tarball, zlib's and the recipe) is `webpodjs-tool-git-<version>-source.tar`, made by the same build and published with the package."
   ],
@@ -63,7 +64,8 @@
         "filter-branch",
         "subtree",
         "instaweb",
-        "help"
+        "help",
+        "lfs"
       ],
       "options": [
         "-C",
@@ -76,8 +78,8 @@
       ],
       "args": [
         "--help",
-        "-S",
-        "--gpg-sign"
+        "--gpg-sign",
+        "--gpg-sign="
       ]
     },
     "guestRun": "path"
