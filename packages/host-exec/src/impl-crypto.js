@@ -838,7 +838,16 @@ Object.assign(impls, {
       update(data, enc) { this.inner.update(bytes(data, enc)); return true; }
       digest(enc) { return out(this.outer.update(this.inner.digest()).digest(), enc); }
     }
-    const fillRandom = (u8) => { for (let i = 0; i < u8.length; i += 65536) nativeCrypto.getRandomValues(u8.subarray(i, i + 65536)); };
+    // A view of shared memory through a private buffer: getRandomValues rejects those, node fills any view (emscripten's
+    // getentropy on a pthreads build's memory: sharp's SVG input, resvg's first HashMap, aborted).
+    const fillRandom = (u8) => {
+      const shared = typeof SharedArrayBuffer === "function" && u8.buffer instanceof SharedArrayBuffer;
+      for (let i = 0; i < u8.length; i += 65536) {
+        const part = u8.subarray(i, i + 65536);
+        if (shared) part.set(nativeCrypto.getRandomValues(new Uint8Array(part.length)));
+        else nativeCrypto.getRandomValues(part);
+      }
+    };
     class RandomBytesJob {
       constructor(mode, buf, offset, size) { this.mode = mode; this.view = new Uint8Array(ArrayBuffer.isView(buf) ? buf.buffer : buf, (ArrayBuffer.isView(buf) ? buf.byteOffset : 0) + offset, size); }
       run() {
