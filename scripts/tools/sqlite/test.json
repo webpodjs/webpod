@@ -1,0 +1,269 @@
+{
+  "files": {
+    "schema.sql": "create table people(id integer primary key, name text not null, score real);\ninsert into people(name, score) values ('ann', 9.5), ('bob', 7), ('Ćeslav', 8.25);\ncreate index people_score on people(score);\n",
+    "data.csv": "id,name,score\n1,ann,9.5\n2,bob,7\n3,\"c, d\",8\n"
+  },
+  "cases": [
+    {
+      "name": "version",
+      "cmd": [
+        "sqlite3",
+        ":memory:",
+        "select sqlite_version(), sqlite_source_id()"
+      ]
+    },
+    {
+      "name": "create-query",
+      "cmd": [
+        "sqlite3",
+        "t.db",
+        ".read schema.sql",
+        "select name, score from people order by score desc"
+      ]
+    },
+    {
+      "name": "reopen",
+      "before": [
+        [
+          "sqlite3",
+          "t.db",
+          ".read schema.sql"
+        ]
+      ],
+      "cmd": [
+        "sqlite3",
+        "t.db",
+        "select count(*), sum(score) from people",
+        "pragma integrity_check",
+        "pragma journal_mode"
+      ]
+    },
+    {
+      "name": "modes",
+      "before": [
+        [
+          "sqlite3",
+          "t.db",
+          ".read schema.sql"
+        ]
+      ],
+      "cmd": [
+        "sqlite3",
+        "t.db",
+        ".mode json",
+        "select * from people",
+        ".mode csv",
+        ".headers on",
+        "select * from people",
+        ".mode box",
+        "select * from people",
+        ".mode markdown",
+        "select name from people",
+        ".mode line",
+        "select * from people where id = 1",
+        ".mode html",
+        "select id from people"
+      ]
+    },
+    {
+      "name": "import-csv",
+      "cmd": [
+        "sqlite3",
+        "t.db",
+        ".import --csv data.csv people",
+        "select count(*), group_concat(name, '|'), sum(score) from people",
+        ".schema people"
+      ]
+    },
+    {
+      "name": "dump",
+      "before": [
+        [
+          "sqlite3",
+          "t.db",
+          ".read schema.sql"
+        ]
+      ],
+      "cmd": [
+        "sqlite3",
+        "t.db",
+        ".dump"
+      ]
+    },
+    {
+      "name": "schema-tables",
+      "before": [
+        [
+          "sqlite3",
+          "t.db",
+          ".read schema.sql",
+          "create view v as select name from people"
+        ]
+      ],
+      "cmd": [
+        "sqlite3",
+        "t.db",
+        ".tables",
+        ".indexes",
+        ".schema"
+      ]
+    },
+    {
+      "name": "functions",
+      "cmd": [
+        "sqlite3",
+        ":memory:",
+        "select json_object('a', 1, 'b', json_array(1, 2)), json_extract('{\"x\":[5,6]}', '$.x[1]'), sqrt(2), pi(), round(exp(1), 6)",
+        "select percentile(value, 50), median(value) from generate_series(1, 9)",
+        "select datetime(1700000000, 'unixepoch'), strftime('%Y-%j', '2024-02-29'), julianday('2000-01-01')",
+        "select upper('ćeslav abc'), length('日本語'), hex('é'), printf('%08.3f', 3.14159)"
+      ]
+    },
+    {
+      "name": "fts5",
+      "cmd": [
+        "sqlite3",
+        ":memory:",
+        "create virtual table f using fts5(body)",
+        "insert into f values ('the quick brown fox'), ('lazy dogs sleep'), ('quick thinking')",
+        "select body from f where f match 'quick' order by rank",
+        "select highlight(f, 0, '[', ']') from f where f match 'dog*'"
+      ]
+    },
+    {
+      "name": "rtree-dbstat",
+      "cmd": [
+        "sqlite3",
+        "t.db",
+        "create virtual table r using rtree(id, x0, x1)",
+        "insert into r values (1, 0, 10), (2, 5, 15)",
+        "select id from r where x0 < 7 and x1 > 12",
+        "select name from dbstat where name = 'r_node' limit 1"
+      ]
+    },
+    {
+      "name": "big",
+      "cmd": [
+        "sqlite3",
+        "big.db",
+        "create table b as with recursive c(x) as (select 1 union all select x + 1 from c limit 100000) select x, x * x as y, printf('row %d', x) as s from c",
+        "create index b_y on b(y)",
+        "select count(*), sum(x), max(s) from b where x % 7 = 0",
+        "select x from b where y = 4900000000",
+        "pragma page_count"
+      ]
+    },
+    {
+      "name": "vacuum-into",
+      "before": [
+        [
+          "sqlite3",
+          "t.db",
+          ".read schema.sql",
+          "vacuum into 'copy.db'"
+        ]
+      ],
+      "cmd": [
+        "sqlite3",
+        "copy.db",
+        "select count(*) from people",
+        "pragma integrity_check"
+      ]
+    },
+    {
+      "name": "output-readfile",
+      "cmd": [
+        "sqlite3",
+        ":memory:",
+        ".output out.txt",
+        "select 42",
+        ".output stdout",
+        "select readfile('out.txt')",
+        "select writefile('w.txt', 'written') ",
+        "select readfile('w.txt')"
+      ]
+    },
+    {
+      "name": "archive",
+      "cmd": [
+        "sqlite3",
+        "a.db",
+        ".archive --create schema.sql data.csv",
+        ".archive --list",
+        "select name, sz from sqlar order by name"
+      ]
+    },
+    {
+      "name": "relative-cwd",
+      "cwd": "sub",
+      "extra": {
+        "sub/": ""
+      },
+      "before": [
+        [
+          "sqlite3",
+          "../t.db",
+          ".read ../schema.sql"
+        ]
+      ],
+      "cmd": [
+        "sqlite3",
+        "../t.db",
+        "select count(*) from people"
+      ]
+    },
+    {
+      "name": "syntax-error",
+      "stderr": true,
+      "cmd": [
+        "sqlite3",
+        ":memory:",
+        "selec 1"
+      ]
+    },
+    {
+      "name": "no-such-table",
+      "stderr": true,
+      "cmd": [
+        "sqlite3",
+        ":memory:",
+        "select * from nope"
+      ]
+    },
+    {
+      "name": "cannot-open",
+      "stderr": true,
+      "cmd": [
+        "sqlite3",
+        "nodir/x.db",
+        "select 1"
+      ]
+    },
+    {
+      "name": "constraint",
+      "stderr": true,
+      "before": [
+        [
+          "sqlite3",
+          "t.db",
+          ".read schema.sql"
+        ]
+      ],
+      "cmd": [
+        "sqlite3",
+        "-bail",
+        "t.db",
+        "insert into people(name) values (null)",
+        "select 'not reached'"
+      ]
+    },
+    {
+      "name": "stdin-script",
+      "stdin": "create table t(x);\ninsert into t values (1), (2), (3);\nselect sum(x) from t;\n.mode list\nselect group_concat(x) from t;\n",
+      "cmd": [
+        "sqlite3",
+        "t.db"
+      ]
+    }
+  ]
+}

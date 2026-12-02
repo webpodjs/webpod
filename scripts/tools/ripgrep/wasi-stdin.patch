@@ -1,0 +1,42 @@
+diff --git a/crates/cli/src/lib.rs b/crates/cli/src/lib.rs
+index 86d0a46..e1b643a 100644
+--- a/crates/cli/src/lib.rs
++++ b/crates/cli/src/lib.rs
+@@ -240,7 +240,36 @@ pub fn is_readable_stdin() -> bool {
+         is_readable
+     }
+ 
+-    #[cfg(not(any(unix, windows)))]
++    #[cfg(target_os = "wasi")]
++    fn imp() -> bool {
++        // WASI preview 1 has no FIFO file type: a pipe is "unknown" (0, as
++        // wasmtime has it), a file a regular file (4), a socket a socket (5,
++        // 6). Its fdstat says which, from the runner.
++        #[link(wasm_import_module = "wasi_snapshot_preview1")]
++        unsafe extern "C" {
++            fn fd_fdstat_get(fd: u32, stat: *mut u64) -> u16;
++        }
++        let mut stat = [0u64; 3];
++        let errno = unsafe { fd_fdstat_get(0, stat.as_mut_ptr()) };
++        if errno != 0 {
++            log::debug!(
++                "for heuristic stdin detection on WASI, \
++                 could not get the fdstat of stdin (errno {errno}) \
++                 (thus assuming stdin is not readable)",
++            );
++            return false;
++        }
++        let filetype = stat[0] as u8;
++        let is_readable = matches!(filetype, 0 | 4 | 5 | 6);
++        log::debug!(
++            "for heuristic stdin detection on WASI, \
++             found that filetype={filetype}, \
++             and thus concluded that is_stdin_readable={is_readable}",
++        );
++        is_readable
++    }
++
++    #[cfg(not(any(unix, windows, target_os = "wasi")))]
+     fn imp() -> bool {
+         log::debug!("on non-{{Unix,Windows}}, assuming stdin is not readable");
+         false
