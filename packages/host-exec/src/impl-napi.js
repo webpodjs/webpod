@@ -11,6 +11,7 @@ import { linkModule } from "./esm-link.js";
 import { betterSqlite3Binding } from "./impl-better-sqlite3.js";
 import { extractZipBinding } from "./impl-extract-zip.js";
 import { lmdbBinding } from "./impl-lmdb.js";
+import { parcelFsSearchBinding, parcelHashBinding, parcelSourceMapBinding } from "./impl-parcel.js";
 
 // lmdb's addon (substitutes.js NAPI), and a copy of one by its name (impl-lmdb.js): the versions its binding is.
 const LMDB_COPY = /\/node\.(?:napi|abi\d+)(?:\.(?:glibc|musl))?\.node$/;
@@ -127,6 +128,13 @@ impls.process_methods = (ctx, b, ref) => {
       return;
     }
     if (sub.loader === "extract-zip") { module.exports = extractZipBinding(ctx); return; }
+    if (sub.loader === "parcel-fs-search") { module.exports = parcelFsSearchBinding(ctx); return; }
+    if (sub.loader === "parcel-hash") { module.exports = parcelHashBinding(ctx); return; }
+    if (sub.loader === "parcel-source-map") {
+      const js = filename.replace(/\/parcel_sourcemap_node\/artifacts\/[^/]+$/, "/parcel_sourcemap_wasm/dist-node/parcel_sourcemap_wasm.js");
+      module.exports = parcelSourceMapBinding(ctx, loadWasmBindgen(ctx, Module(), js, readText, "parcel_sourcemap_wasm_bg.wasm"));
+      return;
+    }
     // lmdb: the binding of 2.5.x (the versions whose JS gives it the same instructions); another one goes to the guest
     // (parcel 2.12's lmdb 2.8 has another write instruction format).
     if (sub.loader === "lmdb") {

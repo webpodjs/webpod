@@ -134,7 +134,9 @@ const acfScan = "const acfScan = (() => {\n" + part("acf-scan.js") + "\nreturn a
 const sqliteParts = "const sqliteWasm = (() => {\n" + part("sqlite-wasm.js") + "\nreturn sqliteWasm;\n})();\n"
   + "const betterSqlite3Binding = (() => {\n" + part("impl-better-sqlite3.js") + "\nreturn betterSqlite3Binding;\n})();\n"
   // lmdb's binding (impl-lmdb.js), which process.dlopen loads too.
-  + "const lmdbBinding = (() => {\n" + part("impl-lmdb.js") + "\nreturn lmdbBinding;\n})();\n";
+  + "const lmdbBinding = (() => {\n" + part("impl-lmdb.js") + "\nreturn lmdbBinding;\n})();\n"
+  // parcel's fs-search, hash and source-map bindings (impl-parcel.js), the same.
+  + "const { parcelFsSearchBinding, parcelHashBinding, parcelSourceMapBinding } = (() => {\n" + part("impl-parcel.js") + "\nreturn { parcelFsSearchBinding, parcelHashBinding, parcelSourceMapBinding };\n})();\n";
 // @electron-internal/extract-zip's binding (impl-extract-zip.js, which process.dlopen loads), its names its own.
 const extractZip = "const extractZipBinding = (() => {\n" + part("impl-extract-zip.js") + "\nreturn extractZipBinding;\n})();\n";
 writeFileSync(join(dist, "host-node.js"), "self.HostNode = (() => {\n'use strict';\n" + vendor + wasi + sqliteParts + extractZip + part("substitutes.js") + part("esm-link.js") + part("acorn-scopes.js") + part("stack-trace.js") + part("coverage.js") + part("prisma-engine.js") + part("compat.js") + part("acf-rewrite.js") + acfScan + part("acf-frame.js") + part("boot.js") + part("bindings.js") + part("impls.js") + part("impl-loop.js")

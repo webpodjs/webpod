@@ -69,6 +69,12 @@ export const NAPI = [
   // @parcel/watcher: no wasm build of its binding (@parcel/watcher-wasm is the wrapped API on an fs of its own): the
   // binding on host mode's fs.watch (impl-napi.js parcelWatcherBinding), nothing to fetch.
   [/\/@parcel\/watcher-[^/]+\/watcher\.node$/, null, null, "parcel-watcher"],
+  // parcel 2's other addons of gatsby's way (it compiles gatsby-config and gatsby-node with parcel 2.8): @parcel/fs-search
+  // and @parcel/hash (XXH3-64) on JS of host mode's, @parcel/source-map on the package's own wasm build
+  // (parcel_sourcemap_wasm), all behind their napi bindings' interfaces (impl-parcel.js); nothing to fetch.
+  [/\/@parcel\/fs-search\/fs-search\.[^/]+\.node$/, null, null, "parcel-fs-search"],
+  [/\/@parcel\/hash\/parcel-hash\.[^/]+\.node$/, null, null, "parcel-hash"],
+  [/\/@parcel\/source-map\/parcel_sourcemap_node\/artifacts\/index\.[^/]+\.node$/, null, null, "parcel-source-map"],
   // better-sqlite3 (node-gyp, no wasm build): its binding on SQLite's wasm build, the one node:sqlite has
   // (impl-better-sqlite3.js), below the package's own lib/; 11.x-12.x's build/Release/better_sqlite3.node (prebuild-install
   // or node-gyp at install), 13.x's prebuilds/<target>.node.
