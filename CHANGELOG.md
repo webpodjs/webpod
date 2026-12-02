@@ -14,6 +14,12 @@ every commit.
   its last data came (its `bye`, which a killed process never sends) or a second. A process's
   listens now end with its host socket, as an exit closes a listening socket; the connections it
   accepted still get that second.
+- **Each mount of a host process has an `st_dev` of its own**: `/workspace`,
+  `/root` and `/tmp` all had one, while each numbers its inodes from 1, so a directory of `/tmp`
+  could have the device and inode of one of the project's. `fs.cp` from `/tmp` into the project
+  then failed with `ERR_FS_CP_EINVAL` (create-react-router, which unpacks its template in `/tmp`,
+  exited 1), and tools that tell files apart by device and inode (tar, chokidar, webpack) could
+  take one for another.
 
 ## v0.2.0 (2026-12-02)
 
