@@ -32,6 +32,16 @@ every commit.
   `/workspace/.webpod/cache/acf/v<n>`. An async function's `toString()` shows the rewrite, and a stack
   frame on a line with an `await` has another column than in node (`docs/host-exec.md`).
 
+- **Host processes: next**: next 16 runs on the host,
+  the `node-fast` image's fallback table no longer has `next` (it needed `AsyncLocalStorage` across
+  `await`, above). Host mode starts it a little differently (`docs/host-exec.md`, "Package
+  adjustments"; `WEBPOD_COMPAT=0` turns them off): `next dev` and `next build` get `--webpack`
+  (Turbopack has no WebAssembly build: it needs `WEBPOD_NODE=guest`), next loads SWC's wasm build when
+  `@next/swc-wasm-nodejs` is installed, and `next dev --experimental-https` gets a self-signed
+  certificate for localhost instead of mkcert's. The bench's app in Playwright's Chromium: `next build`
+  35 s (76 min in the guest), `next start` answering 20 requests at once in 3.1 s, `next dev` 17 s to
+  its pages, each request with its own headers and cookies.
+
 ## v0.2.0 (2026-12-02)
 
 Host processes: `node`, `npm` and `npx` can run in the browser's own JavaScript engine instead of

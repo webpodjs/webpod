@@ -70,6 +70,8 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
     const info = ctx.internalBinding("options").getCLIOptionsInfo();
     const env = thread ? { options: {} } : parseNodeOptions(ctx.host.env.NODE_OPTIONS, info);
     const cli = parseNodeArgv(ctx.host.argv, info);
+    // A package's own adjustments (compat.js): not for -e / -p, nor a worker thread.
+    if (!cli.main && !thread) cli.argv = packageCompat(cli.argv, { cwd: ctx.host.cwd, env: ctx.host.env, vfs: ctx.host.vfs, builtin: (id) => ctx.requireBuiltin(id), warn: (m) => ctx.host.write(2, m + "\n") });
     ctx.host.argv = cli.argv;
     ctx.host.execArgv = cli.execArgv;
     // NODE_OPTIONS' options come first: the command line's then replace them, or follow them in a list (--require).
