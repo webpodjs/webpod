@@ -234,6 +234,8 @@ pub fn read_frame(r: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
 /// What the host said it can run (HostExecInfo).
 struct Info {
     node: bool,
+    /// Its runners: `node`, and what an older host does not run (`node --test`, `node --watch`: shim.rs runners_needed).
+    runners: Vec<String>,
     mounts: Vec<String>,
     excludes: Vec<String>,
 }
@@ -360,6 +362,7 @@ pub fn handle(msg: HostMsg) {
         } => {
             STATE.lock().unwrap().info = Some(Info {
                 node: runners.iter().any(|r| r == "node"),
+                runners,
                 mounts,
                 excludes,
             });
@@ -590,12 +593,22 @@ fn serve(conn: UnixStream) {
         return;
     };
 
+    let node_options = env
+        .iter()
+        .find(|(k, _)| k == "NODE_OPTIONS")
+        .map(|(_, v)| v.as_str());
+    let needed = crate::shim::runners_needed(argv.get(1..).unwrap_or_default(), node_options);
     let refuse = {
         let st = STATE.lock().unwrap();
         match (&st.out, &st.info) {
             (None, _) => Some("no host".to_string()),
             (_, None) => Some("the host has no host mode".to_string()),
             (_, Some(i)) if !i.node => Some("the host cannot run node".to_string()),
+            (_, Some(i))
+                if let Some(r) = needed.iter().find(|r| !i.runners.iter().any(|x| x == *r)) =>
+            {
+                Some(format!("the host does not run {r}"))
+            }
             (_, Some(i)) => [Some(&cwd), entry.as_ref()]
                 .into_iter()
                 .flatten()

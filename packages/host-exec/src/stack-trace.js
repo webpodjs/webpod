@@ -297,15 +297,20 @@ export function installStackTraces(callback) {
     // Only an error has a stack, as in V8: not Error.prototype (SpiderMonkey's getter says "") nor another object
     // inheriting it.
     const isError = NativeError.isError ?? ((v) => Object.prototype.toString.call(v) === "[object Error]" && !ERRORS.some((n) => globalThis[n]?.prototype === v));
+    const getStack = function get() {
+      // An error with a stack of its own (settled, set, lazy) has that one: only a call of this getter reaches here
+      // then (node's error_serdes reads the prototype chain's getters on the error: test runner children's errors).
+      const own = Object.getOwnPropertyDescriptor(this, "stack");
+      if (own && own.get !== getStack) return "value" in own ? own.value : own.get?.call(this);
+      let raw;
+      try { raw = rawStack(this); } catch { return undefined; }
+      if (!isError(this)) return undefined;
+      if (typeof raw !== "string") return raw;
+      return settle(this, stackOf(this, parseStack(raw).slice(0, limit())));
+    };
     Object.defineProperty(NativeError.prototype, "stack", {
       enumerable: false, configurable: true,
-      get() {
-        let raw;
-        try { raw = rawStack(this); } catch { return undefined; }
-        if (!isError(this)) return undefined;
-        if (typeof raw !== "string") return raw;
-        return settle(this, stackOf(this, parseStack(raw).slice(0, limit())));
-      },
+      get: getStack,
       set(v) { settle(this, v); },
     });
     return true;

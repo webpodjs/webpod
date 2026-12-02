@@ -554,7 +554,7 @@ async function boot(m) {
     let chan = new HostMessageChannel();
     const sab = guest ? null : stdinOf(o), stdin = sab && o.stdio[0] === "pipe" ? new PipeWriter(sab) : null;
     const ipc = ipcFd >= 0 ? ipcChannel((m, t) => chan.port1.postMessage(m, t)) : null;
-    let exited = false, killed = null, writes = Promise.resolve(), wroteStdin = false, endedStdin = false;
+    let exited = false, killed = null, writes = Promise.resolve(), wroteStdin = false, endedStdin = false, handled = [];
     const finish = (code, signal) => {
       if (exited) return;
       exited = true;
@@ -576,6 +576,7 @@ async function boot(m) {
         else if (x.type === "exit") finish(x.code ?? null, x.signal ?? null);
         else if ((x.type === "ipc" || x.type === "ipc-end") && ipc) ipc.receive(x);
         else if (x.type === "fallback") fellBack(x);
+        else if (x.type === "signals") handled = x.signals;
       };
     };
     // A host child that falls back: its Worker goes; with nothing visible done yet it runs again
@@ -603,7 +604,11 @@ async function boot(m) {
     };
     listen();
     hostPost({ type: "spawn", ...spec(o, r, pid), ...(ipc ? { ipc: ipcFd } : {}), stdin: sab, port: chan.port2 }, [chan.port2]);
+    // A host child with a handler for the signal (its "signals") takes it there (watch mode's SIGTERM, a server's
+    // graceful stop); otherwise the controller ends its Worker: the signal's default action.
     const kill = (sig) => {
+      const signum = typeof sig === "string" ? SIGNALS[sig] : sig;
+      if (!guest && handled.includes(signum)) return void chan.port1.postMessage({ type: "signal", signal: signum });
       killed ??= sigName(sig);
       if (guest) chan.port1.postMessage({ type: "kill", signal: sigName(sig) });
       else { hostPost({ type: "kill", pid, signal: sigName(sig) }); hostSetTimeout(() => finish(null, sigName(sig)), 0); }
@@ -830,10 +835,15 @@ async function boot(m) {
       sink = (msg, transfer) => { toOwner(msg, transfer); if (msg.type === "exit" || msg.type === "fallback") hostPost({ type: "detached-exit" }); };
     }
     // Started with an IPC channel (fork): node's bootstrap opens it at NODE_CHANNEL_FD (pre_execution's _forkChild).
-    if (s.port && Number.isInteger(s.ipc)) {
-      const channel = ipcChannel((m, t) => s.port.postMessage(m, t));
-      s.port.onmessage = ({ data: x }) => { if (x?.type === "ipc" || x?.type === "ipc-end") channel.receive(x); };
-      host.ipc = (fd) => (fd === s.ipc ? channel : null);
+    // From its owner: the IPC channel's messages, and a signal it has a handler for (the owner's kill), taken as
+    // kill(2) of itself.
+    if (s.port) {
+      const channel = Number.isInteger(s.ipc) ? ipcChannel((m, t) => s.port.postMessage(m, t)) : null;
+      s.port.onmessage = ({ data: x }) => {
+        if ((x?.type === "ipc" || x?.type === "ipc-end") && channel) channel.receive(x);
+        else if (x?.type === "signal") host.kill(host.pid, x.signal);
+      };
+      if (channel) host.ipc = (fd) => (fd === s.ipc ? channel : null);
     }
     stdinPipe = host.stdin ? new PipeReader(host.stdin) : null;
     if (stdinPipe && host.env.WEBPOD_HOST_DIAG) stdinPipe.onLongWait = (s) => diag("waiting for stdin " + s + " s");
