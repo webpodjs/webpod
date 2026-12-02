@@ -679,4 +679,26 @@ files took 73 s and `rm -rf node_modules` 149 s, where `node -e "fs.rmSync('node
 the same shell (a host process) took 4.9 s, and `npm ci` removes it on the host as part of its 29 s. Large trees are
 better removed or walked by a host process.
 
+A directory's walk and a WASI program's files (the test harness's processes, `run.mjs --project`, the Linux machine
+above, a work tree of 2000 files in 40 directories; a command's whole time, its two node processes and the wasm's compile
+included: about 450 ms of each; medians of 3 runs, of 9 for git status and rg; ms, before, after). A stat in a directory the process listed,
+right after the one before it there (an entry or a few on, in readdir's order), brings the stats of the next entries in
+the same round trip, 32 then up to 256 as the walk goes on: node's `readdirSync` and `lstatSync` of each entry, a WASI
+program's `fd_readdir` and `path_filestat_get`; a WASI program's stats list a directory after 4 misses in a row there (git
+refreshes its index in name order, without a readdir); its read-only `path_open` brings the file's attributes and first
+64 KB; its readdir is one round trip. Stats here and there in a big directory fetch nothing more (20,000 entries, 3
+lstats after a readdir: 0.2–1 ms each, as before):
+
+| | Chromium | Firefox | WebKit | native |
+|---|---|---|---|---|
+| node: `readdirSync` and `lstatSync` of every entry | 425, 371 | 567, 392 | 484, 337 | 34 |
+| `git status` (git 2.52, wasm32-wasip1) | 742, 640 | 869, 711 | 822, 653 | 91 |
+| `git grep -c` | 1025, 934 | 1357, 1107 | 1194, 939 | 97 |
+| `git add.` | 1890, 1867 | 2822, 2600 | 2312, 1833 | 345 |
+| `git commit` | 854, 911 | 1105, 1054 | 1045, 864 | 119 |
+| `rg -c` (ripgrep 16, wasm32-wasip1) | 1358, 938 | 1718, 1124 | 1560, 988 | 125 |
+
+What is left of git's and rg's 9P traffic is mostly a round trip per file opened and git add's writes of its objects (a
+temporary file written, linked to its name, unlinked: three waits each). `npm ci` and vite dev's cold start are as before.
+
  has the conditions and the raw results.
