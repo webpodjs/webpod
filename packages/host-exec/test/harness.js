@@ -366,7 +366,7 @@ let chain = Promise.resolve(), nextClient = 0;
     });
     const ms = Math.round(performance.now() - t0);
     // WEBPOD_HOST_PROFILE: its console.profile reaches the DevTools client before the Worker ends.
-    if (env.WEBPOD_HOST_PROFILE) await new Promise((r) => setTimeout(r, 3000));
+    if (env.WEBPOD_HOST_PROFILE) { console.log("[profile] exit " + pid); await new Promise((r) => setTimeout(r, 3000)); }
     stop(w);
     return { ...result, stdout: text(out[1]), stderr: text(out[2]), ms, events };
   };
