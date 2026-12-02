@@ -218,8 +218,19 @@ async function run() {
     const parts = path.replace(/^\/workspace\/?/, "").split("/");
     const name = parts.pop();
     const hold = deleteHold;
-    let out = await p9x([p9(110, p9tag++, u32(0), u32(910), u16(parts.length), ...parts), p9(110, p9tag++, u32(0), u32(911), u16(parts.length), ...parts),
-      p9(14, p9tag++, u32(911), name, u32(0o301), u32(0o644), u32(1000))]);
+    // hold.slow: n writes of 32 KiB to a file of the guest's own first, in the same batch, which keeps it on its way
+    // for a while (hold.onSend: called as it is sent).
+    const slow = [];
+    if (hold?.slow) {
+      slow.push(p9(110, p9tag++, u32(0), u32(912), u16(parts.length), ...parts), p9(14, p9tag++, u32(912), `slow${p9tag}`, u32(0o102), u32(0o644), u32(1000)));
+      for (let k = 0; k < hold.slow; k++) slow.push(p9(118, p9tag++, u32(912), u64(k * 32768), u32(32768), new Uint8Array(32768).fill(k)));
+      slow.push(p9(120, p9tag++, u32(912)));
+    }
+    const msgs = [...slow, p9(110, p9tag++, u32(0), u32(910), u16(parts.length), ...parts), p9(110, p9tag++, u32(0), u32(911), u16(parts.length), ...parts),
+      p9(14, p9tag++, u32(911), name, u32(0o301), u32(0o644), u32(1000))];
+    // onSend a moment after the batch is in the ring: the FS Worker is answering it then.
+    const made = (p9q = p9q.then(() => { const x = exchange(ws, msgs); if (hold?.onSend) setTimeout(() => hold.onSend(path), 2); return x; }));
+    let out = (await made).slice(slow.length);
     const r = { path, deleted: true, made: out.every((m) => m[4] !== 7) };
     replayed.push(r);
     if (r.made) {
@@ -444,9 +455,67 @@ async function run() {
   const overMs = performance.now() - tMade;
   check("the host's rename over a directory goes again after the replay that made it ENOTEMPTY", typeof tMade === "number" && over !== "timeout" &&
     over[0][4] === 75 && overMs >= 200, { tMade, over: over === "timeout" ? over : over.map((m) => [m[4], ecode(m)]), overMs });
+  await replayQ;
+  // A host process writing a path again whose delete the guest is replaying (npm ci extracting what it removed):
+  // its create waits for the replay instead of EEXIST, and its open of the path finds no file of the replay's, which
+  // the agent would remove with what the host wrote into it.
+  await hx(h1, [p9(72, 540, u32(0), "te", u32(0o755), u32(0xffffffff)), p9(110, 541, u32(0), u32(80), u16(1), "te"),
+    p9(14, 542, u32(80), "f", u32(0o102), u32(0o644), u32(0xffffffff)), p9(120, 543, u32(80)), p9(110, 544, u32(0), u32(81), u16(1), "te"),
+    p9(14, 545, u32(81), "g", u32(0o102), u32(0o644), u32(0xffffffff)), p9(120, 546, u32(81))]);
+  await fs.settle();
+  await replayQ;
+  madeAt = holdFor("/workspace/te/f");
+  rep = await hx(h1, [p9(110, 550, u32(0), u32(82), u16(1), "te"), p9(76, 551, u32(82), "f", u32(0)), p9(120, 552, u32(82))]);
+  tMade = await within(madeAt, 3000);
+  const made = await within(hx(h1, [p9(110, 553, u32(0), u32(83), u16(1), "te"), p9(14, 554, u32(83), "f", u32(0o102), u32(0o644), u32(0xffffffff)),
+    p9(118, 555, u32(83), u64(0), u32(4), enc.encode("new1")), p9(120, 556, u32(83))]), 3000);
+  const madeMs = performance.now() - tMade;
+  check("the host's create of a path whose delete is being replayed waits for it (no EEXIST)", typeof tMade === "number" && made !== "timeout" &&
+    made.every((m) => m[4] !== 7) && madeMs >= 200 && (await fs.readFile("/workspace/te/f", "utf8")) === "new1",
+  { tMade, made: made === "timeout" ? made : made.map((m) => [m[4], ecode(m)]), madeMs });
+  await replayQ;
+  madeAt = holdFor("/workspace/te/g");
+  rep = await hx(h1, [p9(110, 560, u32(0), u32(84), u16(1), "te"), p9(76, 561, u32(84), "g", u32(0)), p9(120, 562, u32(84))]);
+  tMade = await within(madeAt, 3000);
+  // As host-exec opens a file to write it: a walk to it first, then Tlopen with O_TRUNC; Tlcreate when it is not there.
+  let opened = await within(hx(h1, [p9(110, 563, u32(0), u32(85), u16(2), "te", "g"), p9(12, 564, u32(85), u32(0o1001)),
+    p9(118, 565, u32(85), u64(0), u32(4), enc.encode("new2")), p9(120, 566, u32(85))]), 3000);
+  // A walk that stops short (Rwalk with fewer qids, its fid not made): not there.
+  const walked = (m, n) => m[4] === 111 && new DataView(m.buffer, m.byteOffset).getUint16(7, true) === n;
+  if (opened !== "timeout" && !walked(opened[0], 2)) {
+    opened = await within(hx(h1, [p9(110, 567, u32(0), u32(86), u16(1), "te"), p9(14, 568, u32(86), "g", u32(0o102), u32(0o644), u32(0xffffffff)),
+      p9(118, 569, u32(86), u64(0), u32(4), enc.encode("new2")), p9(120, 570, u32(86))]), 3000);
+  }
+  await replayQ;
+  const kept = await fs.readFile("/workspace/te/g", "utf8").catch((e) => e.code);
+  check("the host's open of a path whose delete is being replayed does not write into the replay's file", opened !== "timeout" && kept === "new2",
+    { opened: opened === "timeout" ? opened : opened.map((m) => [m[4], ecode(m)]), kept });
+  // The same while the guest's batch that makes the path again is still on its way (an OPFS write ahead of it): the
+  // host's open, sent meanwhile, must not go to the file it makes.
+  await replayQ;
+  let sent;
+  const sentAt = new Promise((res) => (sent = res));
+  deleteHold = { ms: 300, slow: 48, onSend: (p) => p === "/workspace/te/h" && sent() };
+  await hx(h1, [p9(110, 580, u32(0), u32(87), u16(1), "te"), p9(14, 581, u32(87), "h", u32(0o102), u32(0o644), u32(0xffffffff)), p9(120, 582, u32(87))]);
+  await fs.settle();
+  await replayQ;
+  rep = await hx(h1, [p9(110, 583, u32(0), u32(88), u16(1), "te"), p9(76, 584, u32(88), "h", u32(0)), p9(120, 585, u32(88))]);
+  await within(sentAt, 3000);
+  let raced = await within(hx(h1, [p9(110, 586, u32(0), u32(89), u16(2), "te", "h"), p9(12, 587, u32(89), u32(0o1001)),
+    p9(118, 588, u32(89), u64(0), u32(4), enc.encode("new3")), p9(120, 589, u32(89))]), 3000);
+  const racedFirst = raced === "timeout" ? raced : raced.map((m) => [m[4], ecode(m)]);
+  if (raced !== "timeout" && !walked(raced[0], 2)) {
+    raced = await within(hx(h1, [p9(110, 590, u32(0), u32(90), u16(1), "te"), p9(14, 591, u32(90), "h", u32(0o102), u32(0o644), u32(0xffffffff)),
+      p9(118, 592, u32(90), u64(0), u32(4), enc.encode("new3")), p9(120, 593, u32(90))]), 3000);
+  }
+  await replayQ;
+  const keptRaced = await fs.readFile("/workspace/te/h", "utf8").catch((e) => e.code);
+  check("a host open sent while the guest's batch making the path again is on its way does not write into that file", raced !== "timeout" && keptRaced === "new3",
+    { racedFirst, kept: keptRaced });
   deleteHold = null;
   await replayQ;
-  await hx(h1, [p9(76, 530, u32(0), "td2", u32(0x200))]);
+  await hx(h1, [p9(76, 571, u32(0), "td2", u32(0x200))]);
+  await fs.rm("/workspace/te", { recursive: true });
   await fs.settle();
   await replayQ;
   // Nothing watches in the guest (the agent skips the replays, answering after a guest round trip): the host does
