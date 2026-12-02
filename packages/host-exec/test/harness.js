@@ -113,14 +113,18 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
     const threads = new Map();
     w.addEventListener("message", ({ data: m }) => { if (m.type === "exit" && !spec.thread) for (const t of threads.values()) t.then((x) => x.terminate()); });
     w.onerror = (e) => { sink?.({ type: "out", fd: 2, data: te.encode("[worker onerror] " + (e.message ?? e) + "\n") }); sink?.({ type: "exit", code: 70, signal: null }); };
-    let net = null;
+    // Its host socket ends at its exit, or when its Worker is terminated (killed), as the SDK's controller retires it.
+    let net = null, netClosed = false;
+    const closeNet = () => { if (netw && !netClosed) { netClosed = true; netw.postMessage({ type: "host-socket-close", id: netId }); } };
     if (netw) {
       const ch = new MessageChannel();
       netw.postMessage({ type: "host-socket", id: netId, port: ch.port1 }, [ch.port1]);
       net = ch.port2;
-      w.addEventListener("message", ({ data: m }) => { if (m.type === "exit") netw.postMessage({ type: "host-socket-close", id: netId }); });
+      w.addEventListener("message", ({ data: m }) => { if (m.type === "exit") closeNet(); });
     }
     const mount = { prefix: "/workspace", ...(await session()) };
+    const terminate = w.terminate.bind(w);
+    w.terminate = () => { closeNet(); terminate(); };
     const thread = spec.thread ? { thread: { tid: spec.thread.tid, name: spec.thread.name } } : {};
     w.postMessage({ type: "boot", protocol: 1, mounts: [mount], ctl, pids, ...thread, ...(spec.ppid !== 1 || indexed ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), wasmModules: { ...wasmModules }, ...(options ? { options } : {}) }, [mount.events, ...(net ? [net] : [])]);
     const t = spec.thread;

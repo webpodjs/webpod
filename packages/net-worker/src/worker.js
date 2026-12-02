@@ -153,27 +153,34 @@ function openHostSocket({ id, port }) {
 }
 
 /**
- * The process is gone. Its port may still hold what it sent last (another channel than this message): until its
- * "bye" (or a second), then its listens end, the connections it accepted close as a process's exit closes them
- * (what it wrote still goes out), the ones it opened are reset.
+ * The process is gone. Its listens end at once, as an exit closes a listening socket: another process may take the
+ * port right away (a dev server restarted at the old one's exit, nest start --watch; a killed process sends no
+ * "bye"). Its port may still hold what it sent last (another channel than this message): until its "bye" (or a
+ * second), then the connections it accepted close as a process's exit closes them (what it wrote still goes out),
+ * the ones it opened are reset.
  */
 function closeHostSocketSoon(id) {
   const hs = hostSockets.get(id);
   if (!hs || hs.bye) return closeHostSocket(id);
+  unlistenAll(id);
   if (hs.closing) return;
   const t = setTimeout(() => closeHostSocket(id), 1000);
   hs.closing = () => { clearTimeout(t); closeHostSocket(id); };
+}
+
+function unlistenAll(id) {
+  for (const [p, l] of hostListeners) {
+    if (l.owner !== id) continue;
+    hostListeners.delete(p);
+    pod?.host_unlisten(p);
+  }
 }
 
 function closeHostSocket(id) {
   const hs = hostSockets.get(id);
   if (!hs) return;
   hostSockets.delete(id);
-  for (const [p, l] of hostListeners) {
-    if (l.owner !== id) continue;
-    hostListeners.delete(p);
-    pod?.host_unlisten(p);
-  }
+  unlistenAll(id);
   for (const [local, c] of hs.conns) {
     if (local < 0) pod?.host_end(c);
     pod?.host_abort(c);

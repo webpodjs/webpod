@@ -188,9 +188,11 @@ guest's address from the gateway (a refusal is `reset`). Other loopback addresse
 
 **The end of a process.** A process's `close` of a connection it ended (`end` first) is close(2) after shutdown: what
 it sent is still delivered, nothing more is reported; without the `end` it is a reset. When it exits it sends
-`{ type: "bye" }` last: `host-socket-close` (which comes on another channel) waits for it (at most a second), so the
-response a server wrote just before exiting is not lost; then the connections it accepted close that way and the
-ones it opened are reset.
+`{ type: "bye" }` last: `host-socket-close` (which comes on another channel) ends its listens at once, as an exit
+closes a listening socket (a killed process sends no `bye`, and a dev server restarted at the old one's exit listens
+on the same port right away: nest start --watch), then waits for the `bye` (at most a second), so the response a
+server wrote just before exiting is not lost; then the connections it accepted close that way and the ones it opened
+are reset.
 
 TLS is not done in the process (design §7.1): after `tls`, the connection carries the
 plaintext of TLS, which is handled as intercepted HTTPS (the browser checks the certificate). TLS that does not carry
