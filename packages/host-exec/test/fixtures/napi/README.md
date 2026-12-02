@@ -21,6 +21,7 @@ BUILD_ARGS='["dev.cjs"]' node test/run.mjs --npm $F/vite-react-swc --build #... 
 BUILD_ARGS='["run.cjs"]' node test/run.mjs --npm $F/swc-jest --build # jest 30 + @swc/jest (its test environment needs vm contexts)
 BUILD_ARGS='["run.cjs"]' node test/run.mjs --npm $F/parcel-watcher --build # @parcel/watcher on fs.watch, tailwind --watch
 BUILD_ARGS='["run.cjs"]' node test/run.mjs --npm $F/sharp --build # sharp (its own @img/sharp-wasm32: emscripten pthreads on worker_threads)
+BUILD_ARGS='["run.cjs"]' node test/run.mjs --npm $F/password-hash --scripts --build # bcrypt and argon2 (node-gyp) on bcryptjs and @node-rs/argon2's wasm32-wasi build
 BUILD_ARGS='["run.cjs"]' BUILD_TIMEOUT=600000 \
   node test/run.mjs --npm $F/astro --build # astro 7 build beside a busy process (compiler, rolldown, satteri)
 ```

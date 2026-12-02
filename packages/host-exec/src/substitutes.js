@@ -76,6 +76,11 @@ export const NAPI = [
   // @electron-internal/extract-zip (napi-rs, all its prebuilds in the package, no wasm build): its binding on the
   // process's fs and zlib (impl-extract-zip.js), nothing to fetch. electron's postinstall extracts its download with it.
   [/\/@electron-internal\/extract-zip\/index\.[^/]+\.node$/, null, null, "extract-zip"],
+  // bcrypt (node-gyp: 6.x's prebuilds/<target>/bcrypt[.<libc>].node, 5.x's lib/binding/napi-v3/bcrypt_lib.node, a source
+  // build's build/Release/bcrypt_lib.node) and argon2 (0.40 and up: prebuilds/<target>/argon2[.<tags>].node, a source
+  // build's build/Release/argon2.node): their bindings on PASSWORD_HASH's packages (impl-password-hash.js).
+  [/\/bcrypt\/(?:prebuilds\/[^/]+\/bcrypt(?:\.[a-z0-9]+)*|lib\/binding\/napi-v\d+\/bcrypt_lib|build\/(?:Release|Debug)\/bcrypt_lib)\.node$/, null, null, "bcrypt"],
+  [/\/argon2\/(?:prebuilds\/[^/]+\/argon2(?:\.[a-z0-9]+)*|build\/(?:Release|Debug)\/argon2)\.node$/, null, null, "argon2"],
   // sharp: no substitute here, its own loader goes on to @img/sharp-wasm32 (emnapi; npm installs it on every
   // platform) when the native addon does not load; null spares the registry lookup of the napi-rs rule below.
   [/\/@img\/sharp-[^/]+\/lib\/sharp-[^/]+\.node$/, null],
@@ -84,6 +89,13 @@ export const NAPI = [
   // NX_WASI). The platform package's addon, or its copy in nx's native file cache (<version>-<hash>-nx.<target>.node).
   [/\/(?:[^/]*-)?nx\.(?:linux|darwin|win32|freebsd|android)-[^/]+\.node$/, null, null, "nx"],
 ];
+
+// What the bcrypt and argon2 bindings run on, from node_modules when the project has that version, else fetched into the
+// cache (host.wasmPackage): bcryptjs, bcrypt in JS (its CommonJS build); @node-rs/argon2's wasm32-wasi build.
+export const PASSWORD_HASH = {
+  bcrypt: { pkg: "bcryptjs", version: "3.0.3", entry: "umd/index.js" },
+  argon2: { pkg: "@node-rs/argon2-wasm32-wasi", version: "2.2.2" },
+};
 
 // Any other napi-rs addon: napi-rs publishes a package per platform, <name>-<platform>-<arch>[-<abi>], and
 // most projects also publish <name>-wasm32-wasi, the same version built for wasm32-wasip1-threads, whose main is the

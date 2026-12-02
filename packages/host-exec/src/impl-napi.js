@@ -6,10 +6,11 @@
 // output was written, would otherwise end with 70). The user's node_modules and lockfile stay untouched, so regular
 // node still loads the native .node.
 import { impls } from "./impls.js";
-import { NAPI, NAPI_THREADS_NODE, napiRsWasm } from "./substitutes.js";
+import { NAPI, NAPI_THREADS_NODE, PASSWORD_HASH, napiRsWasm } from "./substitutes.js";
 import { linkModule } from "./esm-link.js";
 import { betterSqlite3Binding } from "./impl-better-sqlite3.js";
 import { extractZipBinding } from "./impl-extract-zip.js";
+import { argon2Binding, bcryptBinding } from "./impl-password-hash.js";
 
 const base = impls.process_methods;
 impls.process_methods = (ctx, b, ref) => {
@@ -97,6 +98,26 @@ impls.process_methods = (ctx, b, ref) => {
       return;
     }
     if (sub.loader === "extract-zip") { module.exports = extractZipBinding(ctx); return; }
+    if (sub.loader === "bcrypt" || sub.loader === "argon2") {
+      const [major, minor] = String(sub.version).split(".").map(Number);
+      if (sub.loader === "argon2" && !(major > 0 || minor >= 40)) throw fail(filename, "argon2 " + sub.version + "'s binding (0.40 and up only)");
+      const use = PASSWORD_HASH[sub.loader];
+      let dir = installed(dirOf(filename), use.pkg, use.version);
+      if (!dir) {
+        const got = ctx.host.wasmPackage(use.pkg, use.version);
+        if (!got.dir) throw fail(filename, got.reason);
+        dir = got.dir;
+      }
+      const entry = dir + "/" + (use.entry ?? readJson(dir + "/package.json")?.main);
+      ctx.host.trace?.("napi", filename + " -> " + entry);
+      try {
+        module.exports = sub.loader === "bcrypt" ? bcryptBinding(ctx, Module()._load(entry, null, false)) : argon2Binding(ctx, loadNapiRs(ctx, Module(), entry, readText, readJson, false));
+      } catch (e) {
+        if (e?.webpodSubstitute) throw fail(filename, e.message);
+        throw e;
+      }
+      return;
+    }
     // A project that declares swc wasm plugins, which @swc/wasm cannot run: to the guest now, before anything of the
     // program's happened (vite's plugin-react-swc transforms after its server listens: a fallback then ends with 70),
     // and not as an error @swc/core's loader would catch (forceFallback; after a side effect, in a thread or a child

@@ -1,0 +1,53 @@
+// bcrypt and argon2 on their host bindings (impl-password-hash.js): hashes of fixed salts, which native's must equal,
+// the checks' errors, random salts' verifications; the lines go to dist/result.txt.
+const fs = require("fs");
+const out = [];
+const log = (...a) => out.push(a.map((x) => (typeof x === "string" ? x : JSON.stringify(x))).join(" "));
+const run = (label, f) => { try { log(label, f()); } catch (e) { log(label, "throws", e.constructor.name, e.message); } };
+const runA = async (label, f) => { try { log(label, await f()); } catch (e) { log(label, "rejects", e.constructor.name, e.message); } };
+(async () => {
+  const t = Date.now();
+  const b = require("bcrypt");
+  const salt = "$2b$10$abcdefghijklmnopqrstuu";
+  run("bcrypt hashSync", () => b.hashSync("hunter2", salt));
+  run("bcrypt 2a", () => b.hashSync("hunter2", "$2a$04$abcdefghijklmnopqrstuu"));
+  run("bcrypt unicode", () => b.hashSync("pässwörd ✓ 密码", "$2b$05$abcdefghijklmnopqrstuu"));
+  run("bcrypt 100 bytes", () => b.hashSync("x".repeat(100), "$2b$04$abcdefghijklmnopqrstuu"));
+  run("bcrypt 72 = 73", () => b.hashSync("y".repeat(72), "$2b$04$abcdefghijklmnopqrstuu") === b.hashSync("y".repeat(73), "$2b$04$abcdefghijklmnopqrstuu"));
+  run("bcrypt Buffer", () => b.hashSync(Buffer.from("hunter2"), salt));
+  for (const s of ["$2c$10$abcdefghijklmnopqrstuu", "$2b$10$abc", "$2b$03$abcdefghijklmnopqrstuu", "$2y$10$abcdefghijklmnopqrstuu"]) run("bcrypt salt " + s, () => b.hashSync("x", s));
+  run("bcrypt genSaltSync", () => { const s = b.genSaltSync(6); return [s.length, s.slice(0, 7)]; });
+  run("bcrypt genSaltSync a 2 / 40", () => [b.genSaltSync(2, "a").slice(0, 7), b.genSaltSync(40).slice(0, 7)]);
+  run("bcrypt genSaltSync c", () => b.genSaltSync(5, "c"));
+  const h = b.hashSync("pw", b.genSaltSync(5));
+  run("bcrypt compareSync", () => [b.compareSync("pw", h), b.compareSync("pW", h), b.compareSync("pw", "nonsense"), b.compareSync("pw", "")]);
+  run("bcrypt getRounds", () => [b.getRounds(h), b.getRounds(salt)]);
+  run("bcrypt getRounds bad", () => b.getRounds("$2b$xx$"));
+  await runA("bcrypt hash", () => b.hash("hunter2", salt));
+  await runA("bcrypt hash rounds", async () => { const x = await b.hash("pw", 5); return [x.length, x.slice(0, 7), await b.compare("pw", x), await b.compare("px", x)]; });
+  await runA("bcrypt hash bad salt", () => b.hash("x", "$2b$10$abc"));
+  await runA("bcrypt genSalt", async () => (await b.genSalt(7, "a")).slice(0, 7));
+  await runA("bcrypt compare bad", () => b.compare("pw", "garbage"));
+  await new Promise((res) => b.hash("cb", salt, (err, r) => { log("bcrypt hash cb", String(err), r); res(); }));
+  await new Promise((res) => b.compare("cb", b.hashSync("cb", salt), (err, r) => { log("bcrypt compare cb", String(err), r); res(); }));
+  await new Promise((res) => b.genSalt(4, (err, r) => { log("bcrypt genSalt cb", String(err), r.slice(0, 7), r.length); res(); }));
+
+  const a = require("argon2");
+  const s16 = Buffer.from("0123456789abcdef");
+  const hex = async (o) => (await a.hash("hunter2", { raw: true, salt: s16, ...o })).toString("hex");
+  await runA("argon2id", () => a.hash("hunter2", { salt: s16 }));
+  await runA("argon2i", () => a.hash("hunter2", { salt: s16, type: a.argon2i, memoryCost: 4096, timeCost: 3, parallelism: 2 }));
+  await runA("argon2d 64", () => a.hash("hunter2", { salt: s16, type: a.argon2d, memoryCost: 2048, timeCost: 2, parallelism: 1, hashLength: 64 }));
+  await runA("argon2 v0x10", () => hex({ version: 0x10, memoryCost: 1024, timeCost: 2, parallelism: 1 }));
+  await runA("argon2 secret", () => hex({ secret: Buffer.from("pepper"), memoryCost: 1024, timeCost: 2, parallelism: 1 }));
+  await runA("argon2 unicode p4", () => a.hash("pässwörd ✓", { salt: s16, memoryCost: 8192, timeCost: 2, parallelism: 4 }));
+  await runA("argon2 raw 16", () => hex({ hashLength: 16, memoryCost: 1024, timeCost: 2, parallelism: 1 }));
+  const ah = await a.hash("pw");
+  await runA("argon2 verify", async () => [ah.slice(0, 31), await a.verify(ah, "pw"), await a.verify(ah, "px")]);
+  await runA("argon2 verify secret", async () => { const x = await a.hash("pw", { secret: Buffer.from("s") }); return [await a.verify(x, "pw", { secret: Buffer.from("s") }), await a.verify(x, "pw")]; });
+  run("argon2 needsRehash", () => [a.needsRehash(ah), a.needsRehash(ah, { timeCost: 4 })]);
+  await runA("argon2 memoryCost 1", () => a.hash("x", { memoryCost: 1 }));
+  fs.mkdirSync("dist", { recursive: true });
+  fs.writeFileSync("dist/result.txt", out.join("\n") + "\n");
+  console.log(out.join("\n"), "\n" + (Date.now() - t) + " ms");
+})().catch((e) => { console.error(e); process.exit(1); });
