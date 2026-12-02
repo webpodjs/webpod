@@ -99,14 +99,18 @@ const impls = ["buffer", "fs", "misc", "vm", "types", "url", "os", "esm", "encod
 const wasi = "const WasiPreview1 = (() => {\n" + part("wasi-preview1.js") + "\nreturn { createWasi, WasiExit };\n})();\n" + part("wasi-vfs.js") + "\n";
 // The await rewrite's scan (acf-scan.js), its state its own.
 const acfScan = "const acfScan = (() => {\n" + part("acf-scan.js") + "\nreturn acfScan;\n})();\n";
-writeFileSync(join(dist, "host-node.js"), "self.HostNode = (() => {\n'use strict';\n" + vendor + wasi + part("substitutes.js") + part("esm-link.js") + part("stack-trace.js") + part("coverage.js") + part("compat.js") + part("acf-rewrite.js") + acfScan + part("acf-frame.js") + part("boot.js") + part("bindings.js") + part("impls.js") + part("impl-loop.js")
+// SQLite's wasm instance of a process (sqlite-wasm.js: node:sqlite's, impl-sqlite.js, and better-sqlite3's binding,
+// impl-better-sqlite3.js, which process.dlopen loads: impl-napi.js), their names their own.
+const sqliteParts = "const sqliteWasm = (() => {\n" + part("sqlite-wasm.js") + "\nreturn sqliteWasm;\n})();\n"
+  + "const betterSqlite3Binding = (() => {\n" + part("impl-better-sqlite3.js") + "\nreturn betterSqlite3Binding;\n})();\n";
+writeFileSync(join(dist, "host-node.js"), "self.HostNode = (() => {\n'use strict';\n" + vendor + wasi + sqliteParts + part("substitutes.js") + part("esm-link.js") + part("stack-trace.js") + part("coverage.js") + part("compat.js") + part("acf-rewrite.js") + acfScan + part("acf-frame.js") + part("boot.js") + part("bindings.js") + part("impls.js") + part("impl-loop.js")
   + impls.map((n) => part("impl-" + n + ".js", true)).join("\n") + "\nreturn { bootNode, makeBindingsFactory, impls, Loop, stackSources };\n})();\n");
 // The image's libc (process.report's header): npm installs the native optional dependencies of that one.
 writeFileSync(join(dist, "node-ref.js"), "self.NodeRef = " + JSON.stringify({ ...ref, libc: pin.libc }) + ";\n");
 
 // 5. The Worker and its modules.
 // SQLite's official wasm build as published (node:sqlite, 0.9 MB): a file of its own, which the controller fetches for a
-// process when it first opens a database (an asset: worker.js host.codecWasm). impl-sqlite.js implements this build's
+// process when it first opens a database (an asset: worker.js host.codecWasm). sqlite-wasm.js implements this build's
 // imports (emscripten's syscalls), so another one is a deliberate change of SQLITE_WASM.
 const SQLITE_WASM = { file: "@sqlite.org/sqlite-wasm/sqlite3.wasm", sha256: "b8a92a19f441a90ff2339fe988fbe317c4adf3ed844096f12aee04aa72d58257" };
 const sqlite = readFileSync(createRequire(import.meta.url).resolve(SQLITE_WASM.file));

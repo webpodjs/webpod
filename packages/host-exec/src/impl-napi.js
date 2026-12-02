@@ -8,6 +8,7 @@
 import { impls } from "./impls.js";
 import { NAPI, NAPI_THREADS_NODE, napiRsWasm } from "./substitutes.js";
 import { linkModule } from "./esm-link.js";
+import { betterSqlite3Binding } from "./impl-better-sqlite3.js";
 
 const base = impls.process_methods;
 impls.process_methods = (ctx, b, ref) => {
@@ -46,7 +47,7 @@ impls.process_methods = (ctx, b, ref) => {
     const hit = NAPI.find(([re]) => re.test(filename));
     if (hit) {
       const [, pkg, entry, loader] = hit;
-      if (!pkg && loader) return { loader };
+      if (!pkg && loader) return { loader, version: owner?.pj.version };
       if (!pkg) return { reason: "no wasm substitute (the package loads its own wasm build)" };
       const version = readJson(dirOf(filename) + "/package.json")?.version ?? owner?.pj.version;
       return version ? { pkg, version, entry, loader, from: dirOf(filename) } : { reason: "no version for " + filename };
@@ -62,6 +63,7 @@ impls.process_methods = (ctx, b, ref) => {
     if (sub.reason) throw fail(filename, sub.reason);
     // A binding written here, on host mode's own APIs (no package to fetch).
     if (sub.loader === "parcel-watcher") { module.exports = parcelWatcherBinding(ctx); return; }
+    if (sub.loader === "better-sqlite3") { module.exports = betterSqlite3Binding(ctx, sub.version); return; }
     // A project that declares swc wasm plugins, which @swc/wasm cannot run: to the guest now, before anything of the
     // program's happened (vite's plugin-react-swc transforms after its server listens: a fallback then ends with 70),
     // and not as an error @swc/core's loader would catch (forceFallback; after a side effect, in a thread or a child

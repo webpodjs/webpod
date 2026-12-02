@@ -24,4 +24,16 @@ BUILD_ARGS='["run.cjs"]' BUILD_TIMEOUT=600000 \
   node test/run.mjs --npm $F/astro --build # astro 7 build beside a busy process (compiler, rolldown, satteri)
 ```
 
+better-sqlite3 under drizzle-orm (its migrator on
+drizzle/, CRUD, joins, transactions) and prisma's client on @prisma/adapter-better-sqlite3 runs with --project: 12.x's
+addon comes from its install script (prebuild-install downloads it from GitHub), which --npm leaves out (and the
+harness's network cannot fetch). generated/ is `prisma generate`'s client of prisma/schema.prisma (prisma 7.10.1), its
+TypeScript stripped (node's module.stripTypeScriptTypes, imports of.ts as.js); prisma/init.sql is `prisma migrate diff
+--from-empty --to-schema prisma/schema.prisma --script`.
+
+```sh
+(cd $F/better-sqlite3 && npm ci)
+node test/run.mjs --project $F/better-sqlite3 $F/better-sqlite3/cmds.json
+```
+
 Behind a TLS-inspecting egress gateway add PW_IGNORE_HTTPS_ERRORS=1; BROWSERS=chromium for one browser.
