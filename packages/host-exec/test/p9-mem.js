@@ -3,6 +3,9 @@
 // src/p9-vfs.js sends; permissions are not checked (the tests run as root).
 //   -> { type: "seed", files: { "/abs/path": "text" | Uint8Array }, dirs?: ["/abs/dir"] }   <- { type: "seeded" }
 //   -> { type: "attach", memory, req, rep, gen?, client?, events?, eventSeq?, quiet? }          <- { type: "attached" }
+//   -> { type: "detach", client }: the session ends (its process did), as the FS Worker's detach: its generation word and
+//      event port are no longer served                                                        <- { type: "detached" }
+//   -> { type: "sessions" }                                                                    <- { type: "sessions", n }
 // events: a MessagePort that gets the FS Worker's event stream: { type: "events", events: [{ origin, type:
 // "create" | "modify" | "delete", path, dir }] } for every change of every session, its own included; origin
 // "host:<client>", paths under the mount point /workspace, a rename is a delete and a create, repeats coalesced.
@@ -244,11 +247,22 @@ const flushEvents = () => {
   for (const [p, seq, quiet] of ports) if (!(quiet && Atomics.load(quiet, 0))) p.postMessage({ type: "events", events, ...(seq ? { seq: Atomics.add(seq, 0, 1) + 1 } : {}) });
 };
 let sessions = 0;
+// The sessions attached and not detached: client -> its end.
+const live = new Map();
 async function pump(m) {
   const gen = typeof m.gen === "number" ? new Int32Array(m.memory, m.gen, 1) : null;
   if (gen) gens.push(gen);
-  if (m.events) ports.push([m.events, typeof m.eventSeq === "number" ? new Int32Array(m.memory, m.eventSeq, 1) : null, typeof m.quiet === "number" ? new Int32Array(m.memory, m.quiet, 1) : null]);
-  const origin = "host:" + (m.client ?? "s" + ++sessions);
+  const port = m.events ? [m.events, typeof m.eventSeq === "number" ? new Int32Array(m.memory, m.eventSeq, 1) : null, typeof m.quiet === "number" ? new Int32Array(m.memory, m.quiet, 1) : null] : null;
+  if (port) ports.push(port);
+  const client = m.client ?? "s" + ++sessions, origin = "host:" + client;
+  let ended = false;
+  // Without it every process the page ever ran had its word bumped and its port sent every change (a page's later
+  // processes slower and slower, a killed watcher's port never quiet).
+  live.set(client, () => {
+    ended = true;
+    if (gen) gens.splice(gens.indexOf(gen), 1);
+    if (port) { ports.splice(ports.indexOf(port), 1); port[0].close(); }
+  });
   const event = (type, path, dir) => {
     const last = pending.at(-1);
     path = MOUNT + path;
@@ -258,7 +272,7 @@ async function pump(m) {
   // Any change bumps the generation word of every other session (their caches are dropped).
   const serve = session(() => { for (const g of gens) if (g !== gen) Atomics.add(g, 0, 1); }, event);
   const rx = new RingConsumer(m.memory, m.req), tx = new RingProducer(m.memory, m.rep);
-  for (;;) {
+  while (!ended) {
     const batch = rx.drain(256);
     if (!batch.length) { await waitReadable(rx); continue; }
     for (const msg of batch) { const reply = serve(msg); flushEvents(); await tx.pushAsync(reply); }
@@ -268,4 +282,6 @@ async function pump(m) {
 self.onmessage = ({ data: m }) => {
   if (m.type === "seed") { seed(m.files, m.dirs); self.postMessage({ type: "seeded" }); }
   else if (m.type === "attach") { pump(m).catch((e) => self.postMessage({ type: "error", message: String(e?.stack ?? e) })); self.postMessage({ type: "attached" }); }
+  else if (m.type === "detach") { live.get(m.client)?.(); live.delete(m.client); self.postMessage({ type: "detached" }); }
+  else if (m.type === "sessions") self.postMessage({ type: "sessions", n: live.size });
 };

@@ -32,8 +32,9 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
     const h = ({ data }) => { if (data.type === type || data.type === "error") { fsw.removeEventListener("message", h); data.type === "error" ? reject(new Error(data.message)) : resolve(data); } };
     fsw.addEventListener("message", h);
   });
-  let chain = Promise.resolve();
+  let chain = Promise.resolve(), nextClient = 0;
   const session = () => {
+    const client = "s" + ++nextClient;
     const p = chain.then(async () => {
       const memory = new SharedArrayBuffer(GEN + 64);
       initRing(memory, REQ, CAP);
@@ -41,9 +42,9 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
       // The session's event stream (fs.watch): one end to the server, the other to the process's mount.
       const events = new MessageChannel();
       const done = reply("attached");
-      fsw.postMessage({ type: "attach", memory, req: REQ, rep: REP, gen: GEN, events: events.port1, eventSeq: GEN + 4, quiet: GEN + 8 }, [events.port1]);
+      fsw.postMessage({ type: "attach", memory, req: REQ, rep: REP, gen: GEN, client, events: events.port1, eventSeq: GEN + 4, quiet: GEN + 8 }, [events.port1]);
       await done;
-      return { session: { memory, req: REQ, rep: REP, gen: GEN, eventSeq: GEN + 4, quiet: GEN + 8, append: true }, events: events.port2 };
+      return { client, session: { memory, req: REQ, rep: REP, gen: GEN, eventSeq: GEN + 4, quiet: GEN + 8, append: true }, events: events.port2 };
     });
     chain = p.then(() => {}, () => {});
     return p;
@@ -121,7 +122,14 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
       net = ch.port2;
       w.addEventListener("message", ({ data: m }) => { if (m.type === "exit") netw.postMessage({ type: "host-socket-close", id: netId }); });
     }
-    const mount = { prefix: "/workspace", ...(await session()) };
+    // Its session ends with it (exit, fallback or its Worker ended), as the SDK's controller detaches a retired Worker's.
+    const { client, ...s } = await session();
+    let detached = false;
+    const detach = () => { if (!detached) { detached = true; fsw.postMessage({ type: "detach", client }); } };
+    w.addEventListener("message", ({ data: m }) => { if (m.type === "exit" || m.type === "fallback") detach(); });
+    const terminate = w.terminate.bind(w);
+    w.terminate = () => { detach(); terminate(); };
+    const mount = { prefix: "/workspace", ...s };
     const thread = spec.thread ? { thread: { tid: spec.thread.tid, name: spec.thread.name } } : {};
     w.postMessage({ type: "boot", protocol: 1, mounts: [mount], ctl, pids, ...(cpus ? { cpus } : {}), ...thread, ...(spec.ppid !== 1 || indexed ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), wasmModules: { ...wasmModules }, ...(options ? { options } : {}) }, [mount.events, ...(net ? [net] : [])]);
     const t = spec.thread;
@@ -322,5 +330,7 @@ export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/w
     return { ...result, stdout: text(out[1]), stderr: text(out[2]), ms: Math.round(performance.now() - t0), events };
   };
   const close = () => { for (const w of workers) w.terminate(); fsw.terminate(); netw?.terminate(); };
-  return { run, close, traces, inbound };
+  // The 9P server's sessions not detached yet (the processes still running).
+  const sessions = () => { const r = reply("sessions"); fsw.postMessage({ type: "sessions" }); return r.then((x) => x.n); };
+  return { run, close, traces, inbound, sessions };
 }

@@ -19,6 +19,10 @@ export const cases = [
   // environment copies the window's keys onto globalThis, self among them). In node it is no global at all.
   { name: "self-assign", args: ["-e", "'use strict'; globalThis.self = 1; globalThis.location = 2; globalThis.name = 3; const l = location; delete globalThis.location; console.log(self, l, name, typeof location); globalThis.location = l; console.log(location)"], stdout: "1 2 3 undefined\n2\n" },
 
+  // The harness's 9P server ends each process's session with it (a page's later processes were slower and slower,
+  // every past one's generation word bumped and a killed watcher's events port sent every change): watchers killed,
+  // children run, a thread ended, nothing left open.
+  { name: "harness-sessions", hostOnly: true, sessions: 0, args: ["-e", "const { spawn, execFileSync } = require('child_process'), { Worker } = require('worker_threads'); (async () => { for (let i = 0; i < 3; i++) { const c = spawn(process.execPath, ['-e', \"require('fs').watch('.', () => {}); console.log('w'); setInterval(() => {}, 1000)\"], { stdio: ['ignore', 'pipe', 'inherit'] }); await new Promise((res) => c.stdout.once('data', res)); c.kill(); await new Promise((res) => c.on('exit', res)); } execFileSync(process.execPath, ['-e', '0']); await new Promise((res) => new Worker('0', { eval: true }).on('exit', res)); console.log('done') })()"], stdout: "done\n" },
   // ---- worker_threads (src/impl-worker.js): each thread is a host Worker of its own ----
   {
     name: "thread-data",
