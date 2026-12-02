@@ -19,6 +19,19 @@ every commit.
   `timeout`, `microtaskMode: 'afterEvaluate'`, and vm modules (`--experimental-vm-modules`, on the
   command line or in `NODE_OPTIONS`, runs the process in the guest from its start).
 
+- **Host processes: `AsyncLocalStorage` across `await`**: host
+  processes run node 24's model on node 22's lib (`--experimental-async-context-frame`): stores follow
+  `await`, `then()`, timers, `nextTick`, `queueMicrotask` and the callbacks of fs, net, dns and child
+  processes, as in node (frameworks' request stores, OpenTelemetry's context). There is no engine hook for
+  it, so the sources are rewritten as they load (`packages/host-exec/README.md`, "AsyncLocalStorage"):
+  each `await` sets the frame it was in again, and so do `catch`, `finally` and `for await`, without
+  a microtask more; a scan finds what to rewrite, acorn's parse where it cannot tell. Package
+  managers and tsc run without it (by their main script: npm, npx, yarn, pnpm, corepack, `tsc`,
+  `tsserver`; `WEBPOD_ACF=1` turns it on there too), elsewhere it costs a few percent (jest with
+  jsdom about 10 %); `WEBPOD_ACF=0` turns it off. Rewritten sources of 64 KB and more are cached in
+  `/workspace/.webpod/cache/acf/v<n>`. An async function's `toString()` shows the rewrite, and a stack
+  frame on a line with an `await` has another column than in node (`docs/host-exec.md`).
+
 ## v0.2.0 (2026-12-02)
 
 Host processes: `node`, `npm` and `npx` can run in the browser's own JavaScript engine instead of
