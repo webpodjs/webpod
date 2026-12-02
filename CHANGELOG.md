@@ -206,6 +206,11 @@ every commit.
 
 ### Fixed
 
+- **Host processes: sequelize's SQLite dates on WebKit**: a date and time with a space before
+  its zone, as sequelize stores its `DATE`s in SQLite ("2020-02-02 00:00:00.000 +00:00"; `createdAt`,
+  `updatedAt`), and the like (`Z`, `UTC`, `GMT+0100`, `+0530`), were Invalid Dates on WebKit: V8 reads them
+  (its legacy parser), JavaScriptCore does not. Host processes on WebKit read them as V8 does now.
+
 - **A guest agent that restarts no longer leaves the pod hanging**: when the agent's
   session ended (at a frame it could not read, as from an older SDK, or a crash), it killed the
   processes it ran, and its next session could not open the agent's port while a thread of the last

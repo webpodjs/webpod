@@ -21,6 +21,8 @@ const fs = require("fs");
   await sq.transaction(async (t) => { await Post.increment("views", { by: 2, where: { id: p.id }, transaction: t }); });
   const got = await Post.findAll({ where: { views: { [Op.gt]: 1 } }, include: Tag, order: [[Tag, "name", "ASC"]] });
   console.log("sequelize", JSON.stringify(got.map((g) => [g.title, g.views, g.meta, g.Tags.map((t) => t.name)])));
+  // Its dates, which it stores as "2020-02-02 00:00:00.000 +00:00" (V8's legacy form;: NaN on WebKit).
+  console.log("sequelize dates", got.map((g) => [g.createdAt instanceof Date, Number.isNaN(g.createdAt.getTime()), g.updatedAt >= g.createdAt].join(" ")).join(","));
   try { await Post.create({ title: "hello" }); } catch (e) { console.log("seq unique", e.name); }
   console.log("raw", JSON.stringify(await sq.query("SELECT count(*) AS n FROM Tags", { type: "SELECT" })));
   await sq.close();
