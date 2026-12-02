@@ -9,8 +9,8 @@
 // slices is seen by the value it changed (Rust's std changes it before it wakes), which a later slice finds not equal:
 // 0 then, as waitGC's "ok".
 // gcWaits(bytes): the rewritten module's bytes (its custom section MARK says so), or null (no wait, no sched_yield
-// import, or an instruction this reader does not know: the module is kept as it is). gcYield(module, imports): the
-// imports with sched_yield allocating, for a module rewritten so.
+// import of wasi's type, () -> i32, a 64-bit memory, or an instruction this reader does not know: the module is kept as
+// it is). gcYield(module, imports): the imports with sched_yield allocating, for a module rewritten so.
 const SLICE_NS = 100_000_000n; // 100 ms, as waitGC's slices
 const YIELD_MS = 50;
 export const MARK = "webpod.gc-wait";
@@ -103,32 +103,40 @@ export function gcWaits(bytes) {
   const sec = (id) => sections.find((s) => s[0] === id);
   const code = sec(10), imp = sec(2), types = sec(1), funcs = sec(3);
   if (!code || !imp || !types || !funcs) return null;
-  // sched_yield's function index; the number of imported functions.
-  let yieldFn = -1, nImported = 0;
+  // sched_yield's function index and type; the number of imported functions.
+  let yieldFn = -1, yieldType = -1, nImported = 0;
   {
     let [n, p] = leb(b, imp[1]);
     const td = new TextDecoder();
     const str = () => { const [l, q] = leb(b, p); const s = td.decode(b.subarray(q, q + l)); p = q + l; return s; };
     for (let i = 0; i < n; i++) {
       const mod = str(), name = str(), kind = b[p++];
-      if (kind === 0) { if (mod === "wasi_snapshot_preview1" && name === "sched_yield") yieldFn = nImported; nImported++; p = skipLeb(b, p); }
+      if (kind === 0) { const [t, q] = leb(b, p); if (mod === "wasi_snapshot_preview1" && name === "sched_yield") { yieldFn = nImported; yieldType = t; } nImported++; p = q; }
       else if (kind === 1) { p++; const [f, q] = leb(b, p); p = skipLeb(b, q); if (f & 1) p = skipLeb(b, p); }
-      else if (kind === 2) { const [f, q] = leb(b, p); p = skipLeb(b, q); if (f & 1) p = skipLeb(b, p); }
+      // A 64-bit memory's waits take an i64 address: not this rewrite's.
+      else if (kind === 2) { const [f, q] = leb(b, p); if (f & 4) return null; p = skipLeb(b, q); if (f & 1) p = skipLeb(b, p); }
       else if (kind === 3) { p += 2; }
       else if (kind === 4) { p++; p = skipLeb(b, p); }
       else return null;
     }
   }
   if (yieldFn < 0) return null;
-  // Parameter counts of the types, the type of each defined function.
+  {
+    const mem = sec(5);
+    if (mem) { let [n, p] = leb(b, mem[1]); for (let i = 0; i < n; i++) { const [f, q] = leb(b, p); if (f & 4) return null; p = skipLeb(b, q); if (f & 1) p = skipLeb(b, p); } }
+  }
+  // Parameter counts of the types, the type of each defined function; sched_yield's must be () -> i32 (its call is
+  // dropped).
   const params = [];
   {
     let [n, p] = leb(b, types[1]);
     for (let i = 0; i < n; i++) {
       if (b[p++] !== 0x60) return null;
       let k; [k, p] = leb(b, p); params.push(k);
+      const nParams = k;
       for (let j = 0; j < k; j++) { if (b[p] === 0x63 || b[p] === 0x64) return null; p++; }
       [k, p] = leb(b, p);
+      if (i === yieldType && (nParams !== 0 || k !== 1 || b[p] !== 0x7f)) return null;
       for (let j = 0; j < k; j++) { if (b[p] === 0x63 || b[p] === 0x64) return null; p++; }
     }
   }

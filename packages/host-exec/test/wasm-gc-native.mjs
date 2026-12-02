@@ -49,6 +49,17 @@ assert.equal(WebAssembly.Module.customSections(new WebAssembly.Module(rewritten)
 assert.equal(gcWaits(module({ funcs, noYield: true })), null, "no sched_yield: kept");
 assert.equal(gcWaits(module({ funcs: [{ name: "f", params: [], results: [I32], code: [0x41, 0x01] }] })), null, "no wait: kept");
 assert.equal(gcWaits(new Uint8Array([1, 2, 3])), null, "not wasm: kept");
+// sched_yield of another type than wasi's () -> i32 (its call's result is dropped), a 64-bit memory (its waits take an
+// i64 address): kept.
+const odd = module({ funcs });
+const yt = funcs.length; // sched_yield's type, the last: 0x60 0x00 0x01 0x7f
+const at = odd.findIndex((x, i) => odd[i] === 0x60 && odd[i + 1] === 0x00 && odd[i + 2] === 0x01 && odd[i + 3] === I32);
+assert.ok(yt >= 0 && at > 0);
+const oddType = Uint8Array.from(odd); oddType[at + 3] = I64;
+assert.equal(gcWaits(oddType), null, "sched_yield () -> i64: kept");
+const m64 = Uint8Array.from(odd), mi = m64.findIndex((x, i) => x === 0x02 && m64[i + 1] === 0x03 && m64[i + 2] === 0x01 && m64[i + 3] === 0x01 && m64[i - 1] === 0x79);
+assert.ok(mi > 0); m64[mi + 1] = 0x07;
+assert.equal(gcWaits(m64), null, "memory64: kept");
 
 const memory = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
 const i32 = new Int32Array(memory.buffer), i64 = new BigInt64Array(memory.buffer);
@@ -89,9 +100,35 @@ for (const [name, E] of [["plain", P], ["rewritten", R]]) {
   await w64.terminate();
   i32[0] = 5;
   out.push(name + " nested " + E.nested(0, 4, -1n) + " " + E.nested(0, 5, 1_000_000n));
+  // timeouts: two slices exactly, one far beyond any wait (not equal; woken), and another negative one (for ever)
+  i32[0] = 5;
+  [r, ms] = timed(() => E.wait32(0, 5, 200_000_000n));
+  out.push(name + " timeout 200 ms: " + r + " " + (ms >= 195 && ms < 1000));
+  out.push(name + " not-equal, timeout 2^62: " + E.wait32(0, 4, 1n << 62n));
+  const wh = later(150, 0, 6, false);
+  [r, ms] = timed(() => E.wait32(0, 5, 1n << 62n));
+  out.push(name + " timeout 2^62 woken: " + r + " " + (ms >= 120));
+  await wh.terminate();
+  i32[0] = 5;
+  const wn = later(150, 0, 6, false);
+  [r, ms] = timed(() => E.wait32(0, 5, -5n));
+  out.push(name + " timeout -5 woken: " + r + " " + (ms >= 120));
+  await wn.terminate();
+}
+// The one difference: a value changed without a notify. The instruction waits for its timeout; the rewritten wait sees
+// the change at its next slice, as woken (waitGC's rule: Rust's std changes the value before it wakes).
+const quiet = (ms) => new Worker("const { workerData: { sab, ms } } = require('worker_threads'); setTimeout(() => Atomics.store(new Int32Array(sab), 0, 6), ms);", { eval: true, workerData: { sab: memory.buffer, ms } });
+for (const [name, E] of [["plain", P], ["rewritten", R]]) {
+  i32[0] = 5;
+  const w = quiet(50);
+  const [r] = timed(() => E.wait32(0, 5, 300_000_000n));
+  out.push(name + " changed, no notify: " + r);
+  await w.terminate();
 }
 console.log(out.join("\n"));
-const exp = ["not-equal 1 1 1", "timeout 0: 2 true", "timeout 250 ms: 2 true", "wait64 timeout 120 ms: 2 true", "woken after 350 ms: 0 true", "woken in the first slice: 0 true", "offset 8 woken: 0 true", "wait64 woken: 0 true", "nested 1007 2007"];
+const exp = ["not-equal 1 1 1", "timeout 0: 2 true", "timeout 250 ms: 2 true", "wait64 timeout 120 ms: 2 true", "woken after 350 ms: 0 true", "woken in the first slice: 0 true", "offset 8 woken: 0 true", "wait64 woken: 0 true", "nested 1007 2007", "timeout 200 ms: 2 true", "not-equal, timeout 2^62: 1", "timeout 2^62 woken: 0 true", "timeout -5 woken: 0 true"];
 for (const [i, e] of exp.entries()) { assert.equal(out[i], "plain " + e); assert.equal(out[i + exp.length].replace(" sched_yield true", ""), "rewritten " + e); }
 assert.ok(out.some((l) => l.endsWith("sched_yield true")));
+assert.equal(out.at(-2), "plain changed, no notify: 2");
+assert.equal(out.at(-1), "rewritten changed, no notify: 0");
 console.log("wasm-gc: ok");
