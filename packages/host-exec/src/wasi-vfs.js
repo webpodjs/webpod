@@ -33,14 +33,15 @@ export function wasiFs(vfs) {
 // createWasi's stdio over a process's stdin pipe (pipe.js's PipeReader; null: at its end) and its output (the wasi
 // Worker's too): a read blocks until data or the end, as a pipe's (nonblock: -1 when it would block), wait(ms)
 // waits for either (poll_oneoff); want(bytes), if given, asks the owner for stdin before waiting on an empty pipe (the
-// guest shim's stdin-want); tty and pipe are createWasi's (which of fds 0-2 are terminals, the others' file type).
-export function wasiStdio({ stdin, want, write, tty, pipe }) {
+// guest shim's stdin-want); tty, pipe and fstat are createWasi's (which of fds 0-2 are terminals, the others' file types,
+// the stat of one that is a file).
+export function wasiStdio({ stdin, want, write, tty, pipe, fstat }) {
   const empty = () => !!stdin && stdin.available() === 0 && !stdin.closed();
   return {
     read: (buf, nonblock) => { if (!stdin) return 0; if (empty()) want?.(buf.length); return stdin.read(buf, nonblock); },
     wait: (ms) => { if (!stdin) return true; if (empty()) want?.(65536); return stdin.wait(ms); },
     available: () => stdin?.available() ?? 0,
     closed: () => !stdin || stdin.closed(),
-    write, tty, pipe,
+    write, tty, pipe, fstat,
   };
 }

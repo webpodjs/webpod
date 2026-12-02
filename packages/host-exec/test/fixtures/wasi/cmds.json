@@ -30,6 +30,13 @@
   "timeoutMs": 120000
  },
  {
+  "name": "rg-stdin",
+  "args": [
+   "rg-stdin.cjs"
+  ],
+  "timeoutMs": 120000
+ },
+ {
   "name": "python-stdin",
   "args": [
    "pipe.cjs",

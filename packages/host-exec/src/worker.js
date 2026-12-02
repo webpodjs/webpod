@@ -566,8 +566,11 @@ async function boot(m) {
     return p && "listed in a fallback table (" + p + ")";
   };
   const routeOf = (o) => { o.cwd = absDir(o.cwd ?? host.cwd); return route(o, { fs: vfsRouteFs(host.vfs), execPath: host.execPath, wasm: noWasm, substitute, listed }); };
+  // A child's stdin: this process's (inherit), a pipe this process writes, or none for "ignore" (as /dev/null, which
+  // a WASI program tells from an empty pipe; so is an inherited none); a closed pipe for anything else.
   const stdinOf = (o) => {
-    if (o.stdio[0] === "inherit" && host.stdin) return host.stdin;
+    if (o.stdio[0] === "inherit") return host.stdin ?? null;
+    if (o.stdio[0] === "ignore") return null;
     const sab = PipeWriter.create();
     if (o.stdio[0] !== "pipe") new PipeWriter(sab).close();
     return sab;

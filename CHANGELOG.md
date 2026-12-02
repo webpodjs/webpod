@@ -269,7 +269,8 @@ every commit.
   too (rg, Go's `ModeCharDevice` took it for one); they are what uvwasi makes of them now, a terminal a character
   device that does not seek and a pipe a socket. A file given as its stdin, stdout or stderr
   (`new WASI({ stdout: fs.openSync('out.txt', 'w') })`) read as empty, and what was written to it was lost; it is
-  that file now.
+  that file now, its size too (`git hash-object --stdin` hashed an empty blob). No stdin (spawn's `'ignore'`) is
+  `/dev/null`'s, a character device, as in node: ripgrep searched an empty stdin instead of the cwd.
 
 - **Host processes: sequelize's SQLite dates on WebKit**: a date and time with a space before
   its zone, as sequelize stores its `DATE`s in SQLite ("2020-02-02 00:00:00.000 +00:00"; `createdAt`,

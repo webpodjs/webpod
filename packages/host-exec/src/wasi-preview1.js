@@ -47,9 +47,9 @@ function join(dir, p) {
  * @param {object} o.fs sync backend: stat, open, fstat, read, write, ftruncate, fsync, close, readdir,
  *   mkdir, rmdir, unlink, rename, symlink, readlink, link, utimes, futimes. Errors carry .code (ENOENT ...).
  * @param {object} o.stdio { read(u8, nonblock) -> n (0 at EOF, -1 would block), wait(ms) -> stdin readable,
- *   write(fd, u8), tty: [fds 0-2 are terminals], pipe: the file type of the others, or one for each }. wait is optional
- * (stdin then always counts as readable); pipe is "unknown" by default (wasmtime's: p1 has no FIFO; node's uvwasi
- *   says "socket").
+ *   write(fd, u8), tty: [fds 0-2 are terminals], pipe: the file type of the others, or one for each, fstat(fd): the stat
+ *   of one that is a file (as o.fs.fstat's; null: none) }. wait is optional (stdin then always counts as readable); pipe
+ * is "unknown" by default (wasmtime's: p1 has no FIFO; node's uvwasi says "socket").
  * @param {(ns: bigint) => void} [o.sleep] blocks the thread (Atomics.wait in a Worker)
  * @param {[string, string][]} [o.preopens] the preopened directories, [guest name, absolute path] (default "/" alone, and
  * o.cwd as $PWD: p1 has no current directory, wasi-libc starts at "/"; with "." preopened too it takes an absolute path
@@ -155,7 +155,7 @@ export function createWasi(o) {
       const f = get(fd); if (!f) return E.BADF;
       if (f.kind === "file") putStat(p, o.fs.fstat(f.h));
       else if (f.kind === "dir") putStat(p, o.fs.stat(f.path, true));
-      else putStat(p, { type: stdioType(f.n) });
+      else putStat(p, o.stdio.fstat?.(f.n) ?? { type: stdioType(f.n) });
     }),
     fd_filestat_set_size: wrap((fd, size) => { const f = get(fd); if (f?.kind !== "file") return E.BADF; o.fs.ftruncate(f.h, Number(size)); }),
     fd_filestat_set_times: wrap((fd, a, m, fst) => { const f = get(fd); if (!f) return E.BADF; const [at, mt] = times(fst, a, m); f.kind === "file" ? o.fs.futimes(f.h, at, mt) : o.fs.utimes(f.path, true, at, mt); }),
