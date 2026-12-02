@@ -103,6 +103,33 @@ export interface AgentBackend extends PodBackend {
   readonly hostMode: HostModeChannel | null;
 }
 
+/** The bytes of FsReplay / FsNotify parts: well within a frame (MAX_FRAME), a few round trips for a big batch. */
+const REPLAY_PART_BYTES = 256 * 1024;
+const pathBytes = new TextEncoder();
+/**
+ * A batch of page changes in parts of REPLAY_PART_BYTES at most, in order: one batch of a host process's writes can be
+ * thousands of paths (npm ci replacing node_modules: 16k, 1.6 MB), above MAX_FRAME, at which the agent ends the
+ * session and kills the guest processes it started.
+ */
+export function replayParts(msgs: FsEventMsg[]): FsEventMsg[][] {
+  const parts: FsEventMsg[][] = [];
+  let part: FsEventMsg[] = [];
+  let bytes = 0;
+  for (const m of msgs) {
+    // kind u8, then the path (u32 length and its UTF-8).
+    const n = 5 + pathBytes.encode(m.path).length;
+    if (part.length && bytes + n > REPLAY_PART_BYTES) {
+      parts.push(part);
+      part = [];
+      bytes = 0;
+    }
+    part.push(m);
+    bytes += n;
+  }
+  if (part.length) parts.push(part);
+  return parts;
+}
+
 const SIGNAL_NAMES = new Map<number, Signal>(Object.entries(SIGNAL_NUMBERS).map(([k, v]) => [v, k as Signal]));
 
 class Deferred<T> {
@@ -279,7 +306,12 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
 
   const send = (msg: HostMsg): Promise<void> => {
     if (closed !== undefined) return Promise.reject(closed);
-    const frame = encodeHostMsg(msg);
+    let frame: Uint8Array;
+    try {
+      frame = encodeHostMsg(msg);
+    } catch (e) {
+      return Promise.reject(e);
+    }
     writes = writes.then(() => writer.write(frame));
     return writes;
   };
@@ -530,10 +562,10 @@ export async function createAgentBackend(options: AgentBackendOptions): Promise<
     mount: (source, target, fstype, options = "") => op((req) => ({ type: "mount", req, source, target, fstype, options })),
     sync: () => agentFs.sync(),
     notifyChanges: (changes) => {
-      const msgs = changes.map((c) => ({ kind: EVENT_KINDS[c.type], path: c.path }));
-      if (!replayAcks) return send({ type: "fsNotify", changes: msgs }).then(() => false);
-      // Answered once its batch is replayed: behind a backlog of earlier ones, so no 30 s limit.
-      return op((req) => ({ type: "fsReplay", req, changes: msgs }), 600000).then(() => true);
+      const parts = replayParts(changes.map((c) => ({ kind: EVENT_KINDS[c.type], path: c.path })));
+      if (!replayAcks) return parts.reduce((p, part) => p.then(() => send({ type: "fsNotify", changes: part })), Promise.resolve()).then(() => false);
+      // Each answered once its part is replayed: behind a backlog of earlier ones, so no 30 s limit.
+      return parts.reduce((p, part) => p.then(() => op((req) => ({ type: "fsReplay", req, changes: part }), 600000)), Promise.resolve()).then(() => true);
     },
     fs: createFsRouter(agentFs, options.mounts),
     spawn(req: BackendSpawnRequest): BackendProcess {
