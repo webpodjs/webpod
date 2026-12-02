@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 // python, python3, python3.14 (@webpodjs/tool-pyodide): CPython 3.14 on Pyodide, as a node program (lib/runtime.mjs).
-import { run, withJspi } from "../lib/runtime.mjs";
+import { needsGuest, run, withJspi } from "../lib/runtime.mjs";
+
+const guest = needsGuest();
+if (guest) throw guest;
 
 const again = await withJspi(new URL(import.meta.url).pathname);
 if (again !== null) process.exit(again);

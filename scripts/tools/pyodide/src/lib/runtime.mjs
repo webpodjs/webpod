@@ -13,8 +13,20 @@ export const PKG = path.dirname(here);
 const PYODIDE = path.join(PKG, "pyodide");
 const host = globalThis[Symbol.for("webpod.host")];
 
-/** Whether this engine can suspend wasm on a promise (JSPI: asyncio.run, time.sleep): the current API or node 22's. */
-export const jspi = () => typeof WebAssembly.Suspending === "function" || typeof WebAssembly.Suspender === "function";
+/**
+ * Whether this engine can suspend wasm on a promise (JSPI: asyncio.run, time.sleep, the servers' loops): the current
+ * API or node 22's. WEBPOD_PY_JSPI=0 says no (the tests' way to a browser without it).
+ */
+export const jspi = () => process.env.WEBPOD_PY_JSPI !== "0" && (typeof WebAssembly.Suspending === "function" || typeof WebAssembly.Suspender === "function");
+
+/**
+ * In webpod's host mode (a Web Worker) without JSPI, which older Safari lacks, Python runs in the guest, whose node 22
+ * has it: this error, before anything happened, is host mode's way there (the process starts again in the guest).
+ */
+export function needsGuest() {
+  if (!(host || typeof globalThis.WorkerGlobalScope === "function") || jspi()) return null;
+  return Object.assign(new Error("webpod: Python without WebAssembly stack switching (JSPI) is not supported in host mode"), { code: "ERR_WEBPOD_HOST_UNSUPPORTED" });
+}
 
 // CPython's options that take a value (the next argument, or the rest of this one).
 const WITH_VALUE = new Set(["c", "m", "W", "X", "Q"]);
