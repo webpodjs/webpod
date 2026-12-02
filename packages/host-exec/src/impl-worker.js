@@ -10,10 +10,53 @@
 //   thread -> parent, on port: out { fd, data } (writes to fds 1 and 2), exit { code, fences? }; the owner's
 //                    exit { code: 1, error: "ERR_WORKER_INIT_FAILED", reason } when the thread could not start
 // SHARE_ENV: the threads and the parent share one environment (host.shareEnv, a SharedArrayBuffer store).
+// A script of substitutes.js LIGHT_THREADS is a light thread instead (LightThread below): a module Web Worker of this
+// process, no node lib in it.
 import { impls } from "./impls.js";
+import { linkModule } from "./esm-link.js";
+import { lightThread } from "./substitutes.js";
 
 const EXIT_TERMINATED = 1;
 const FENCE_MS = 2000;
+
+// A light thread's node:worker_threads (what LIGHT_BOOT set up for it). (No line of this file starts with export:
+// the build strips those.)
+const LIGHT_SHIM = 'const t = globalThis[Symbol.for("webpod.light")];\n' +
+  "export const isMainThread = false, parentPort = t.parentPort, workerData = t.workerData, threadId = t.threadId, resourceLimits = {};\n" +
+  "export default { isMainThread, parentPort, workerData, threadId, resourceLimits };\n";
+// A light thread's module Web Worker: parentPort as node's (its messages queued until a listener or start(), each
+// listener given the value), the script imported once load came, console to the parent's stdout and stderr.
+const LIGHT_BOOT = `const post = (m, t) => self.postMessage(m, t ?? []);
+const listeners = new Map(), queue = [];
+let started = false;
+const flush = () => { while (queue.length) emit("message", queue.shift()); };
+const emit = (type, ...a) => { for (const f of [...(listeners.get(type) ?? [])]) f(...a); return true; };
+const deliver = (v) => { queue.push(v); if (started && queue.length === 1) flush(); };
+const start = () => { if (!started) { started = true; setTimeout(flush); } };
+const parentPort = {
+  on(type, f) { const l = listeners.get(type) ?? []; l.push(f); listeners.set(type, l); if (type === "message") start(); return parentPort; },
+  addListener(type, f) { return parentPort.on(type, f); },
+  once(type, f) { const g = (...a) => { parentPort.off(type, g); f(...a); }; g.listener = f; return parentPort.on(type, g); },
+  off(type, f) { const l = listeners.get(type); const i = l ? l.findIndex((x) => x === f || x.listener === f) : -1; if (i >= 0) l.splice(i, 1); return parentPort; },
+  removeListener(type, f) { return parentPort.off(type, f); },
+  removeAllListeners(type) { if (type === undefined) listeners.clear(); else listeners.delete(type); return parentPort; },
+  listenerCount(type) { return listeners.get(type)?.length ?? 0; },
+  emit,
+  postMessage(v, transfer) { post({ __webpodLight: "message", v }, Array.isArray(transfer) ? transfer : transfer?.transfer); },
+  start, ref() {}, unref() {}, hasRef: () => true, close() {},
+};
+const fail = (e) => post({ __webpodLight: "error", error: { name: e?.name, message: e?.message ?? String(e), stack: e?.stack } });
+self.addEventListener("error", (e) => { e.preventDefault(); fail(e.error ?? e.message); });
+self.addEventListener("unhandledrejection", (e) => { e.preventDefault(); fail(e.reason); });
+const text = (a) => a.map((x) => (typeof x === "string" ? x : x instanceof Error ? x.stack ?? String(x) : (() => { try { return JSON.stringify(x); } catch { return String(x); } })())).join(" ") + "\\n";
+for (const [k, fd] of [["log", 1], ["info", 1], ["debug", 1], ["warn", 2], ["error", 2], ["trace", 2]]) console[k] = (...a) => post({ __webpodLight: "out", fd, text: text(a) });
+self.onmessage = ({ data: m }) => {
+  if (m?.__webpodLight !== "load") return deliver(m);
+  globalThis[Symbol.for("webpod.light")] = { parentPort, workerData: m.workerData, threadId: m.threadId };
+  post({ __webpodLight: "online" });
+  import(m.entry).catch(fail);
+};
+`;
 
 Object.assign(impls, {
   worker: (ctx, b) => {
@@ -23,6 +66,10 @@ Object.assign(impls, {
     class Worker {
       #tid; #env; #envPort; #refd = true; #running = false; #done = false; #name; #execArgv;
       constructor(url, env, execArgv, limits, trackFds, isInternal, name) {
+        // (url: a URL, a script's; null for eval)
+        const href = url == null || isInternal ? "" : String(url.href ?? url);
+        const light = href.startsWith("file:") ? lightEntry(href) : null;
+        if (light) return new LightThread(light, name);
         this.#tid = host.newThreadId();
         this.#name = name || "WorkerThread";
         this.threadId = this.#tid;
@@ -77,6 +124,113 @@ Object.assign(impls, {
       loopStartTime() { return -1; }
       loopIdleTime() { return 0; }
       takeHeapSnapshot() { throw ctx.unsupported("worker.getHeapSnapshot()"); }
+    }
+    // ---- light threads (substitutes.js LIGHT_THREADS) ----
+    const vfs = host.vfs, td = new TextDecoder();
+    const readText = (path) => { const fd = vfs.open(path, 0, 0); try { return td.decode(vfs.readAll(fd)); } finally { vfs.close(fd); } };
+    const readJson = (path) => { try { return JSON.parse(readText(path)); } catch { return null; } };
+    let shim = null;
+    // The script's graph linked (its node:worker_threads this shim), or null: a thread of its own, as any other.
+    function lightEntry(url) {
+      if (host.env.WEBPOD_LIGHT_THREADS === "0") return null;
+      let path;
+      try { path = ctx.requireBuiltin("url").fileURLToPath(url); } catch { return null; }
+      const t = lightThread(path, { text: (p) => { try { return readText(p); } catch { return null; } } });
+      if (!t) return null;
+      try {
+        shim ??= host.blobModule(LIGHT_SHIM);
+        const entry = linkModule(ctx, path, readText, readJson, false, [], { worker_threads: shim });
+        host.trace("light-thread", path + " (" + t.name + "@" + t.version + ")");
+        return { entry, path };
+      } catch (e) {
+        host.trace("light-thread", path + ": not light, " + (e?.message ?? e));
+        return null;
+      }
+    }
+    // The binding's Worker for node's lib (internal/worker.js) as a full thread's, the thread a module Web Worker
+    // running LIGHT_BOOT. The thread's side of node's protocol is here, in this thread: LOAD_SCRIPT arrives on the
+    // environment channel's other end, the public port's other end is kept here and relays the thread's messages
+    // both ways (the realm's structured clone: SharedArrayBuffers shared, WebAssembly modules and memories as they
+    // are); online, an uncaught error (then the end, with 1, as node's), and console output (the thread's stdout and
+    // stderr) go back as node's messages. No process, require or node builtin in the thread but node:worker_threads'
+    // parentPort, workerData, threadId and isMainThread; it ends by terminate() or the process's end.
+    const io = () => ctx.requireBuiltin("internal/worker/io");
+    class LightThread {
+      #w = null; #env; #pub = null; #load = null; #refd = true; #running = false; #done = false; #light;
+      constructor(light, name) {
+        this.#light = light;
+        this.threadId = host.newThreadId();
+        this.threadName = name || "WorkerThread";
+        const { MessageChannel } = ctx.internalBinding("messaging");
+        const ch = new MessageChannel();
+        this.messagePort = ch.port1;
+        this.#env = ch.port2;
+        this.#env.on("message", (m) => this.#fromParent(m));
+        this.#env.start();
+        this.#env.unref();
+      }
+      #fromParent(m) {
+        if (m?.type !== io().messageTypes.LOAD_SCRIPT || this.#pub) return;
+        this.#pub = m.publicPort;
+        m.mainThreadPort?.close?.();
+        this.#pub.on("message", (v) => {
+          try { this.#w?.postMessage(v); }
+          catch (e) { this.#failed(Object.assign(ctx.unsupported?.("this message to a light thread (" + this.#light.path + ")") ?? new Error(String(e?.message ?? e)), { cause: e })); }
+        });
+        this.#pub.start();
+        this.#pub.unref();
+        this.#load = { __webpodLight: "load", entry: this.#light.entry, workerData: m.workerData, threadId: this.threadId };
+        if (this.#w) this.#w.postMessage(this.#load);
+      }
+      startThread() {
+        if (this.#running || this.#done) return;
+        this.#running = true;
+        host.effects = true;
+        if (this.#refd) ctx.loop.ref();
+        this.#w = host.threadWorker(LIGHT_BOOT);
+        this.#w.onmessage = ({ data: m }) => ctx.loop.callback(() => this.#fromThread(m));
+        this.#w.onerror = (e) => { e.preventDefault?.(); ctx.loop.callback(() => this.#failed(e.error ?? new Error(e.message ?? "light thread error"))); };
+        if (this.#load) this.#w.postMessage(this.#load);
+      }
+      #fromThread(m) {
+        if (this.#done) return;
+        const t = io().messageTypes;
+        if (m?.__webpodLight === "message") this.#pub?.postMessage(m.v);
+        else if (m?.__webpodLight === "online") this.#env.postMessage({ type: t.UP_AND_RUNNING });
+        else if (m?.__webpodLight === "out") this.#env.postMessage({ type: t.STDIO_PAYLOAD, stream: m.fd === 2 ? "stderr" : "stdout", chunks: [{ chunk: m.text, encoding: "utf8" }] });
+        else if (m?.__webpodLight === "error") this.#failed(Object.assign(new (globalThis[m.error?.name] ?? Error)(m.error?.message ?? "light thread error"), { stack: m.error?.stack }));
+      }
+      // An uncaught error: 'error' on the Worker, then its end with 1.
+      #failed(error) {
+        if (this.#done) return;
+        const { serializeError } = ctx.requireBuiltin("internal/error_serdes");
+        this.#env.postMessage({ type: io().messageTypes.ERROR_MESSAGE, error: serializeError(error) });
+        this.#exited(1);
+      }
+      stopThread() { if (this.#running && !this.#done) this.#exited(EXIT_TERMINATED); }
+      kill() { this.#exited(EXIT_TERMINATED); }
+      #exited(code) {
+        if (this.#done) return;
+        this.#done = true;
+        this.#w?.terminate();
+        if (this.#running && this.#refd) ctx.loop.unref();
+        // Later, as a thread's end is (terminate() listens for it after stopThread()).
+        ctx.loop.ref();
+        host.defer(() => {
+          ctx.loop.unref();
+          ctx.loop.callback(() => {
+            this.onexit?.(code);
+            this.#pub?.close();
+            this.#env.close();
+          });
+        });
+      }
+      ref() { if (!this.#refd) { this.#refd = true; if (this.#running && !this.#done) ctx.loop.ref(); } }
+      unref() { if (this.#refd) { this.#refd = false; if (this.#running && !this.#done) ctx.loop.unref(); } }
+      getResourceLimits() { return new Float64Array(b.kTotalResourceLimitCount ?? 4); }
+      loopStartTime() { return -1; }
+      loopIdleTime() { return 0; }
+      takeHeapSnapshot() { throw ctx.unsupported("worker.getHeapSnapshot() of a light thread"); }
     }
     return {
       Worker,

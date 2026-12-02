@@ -23,7 +23,9 @@ function indexSources(bytes) {
   return sab;
 }
 
-export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/worker.js", network = null, netWorkerUrl = "/net-worker/worker.js", tree = null, options = null, tmp = false, cpus = null } = {}) {
+// maxThreads: at most so many worker_threads threads at once (Workers of their own), others refused as the SDK's
+// controller does (hostExec.maxThreads: 16 by default); unlimited by default.
+export async function createHost({ files = {}, dirs = [], workerUrl = "../dist/worker.js", network = null, netWorkerUrl = "/net-worker/worker.js", tree = null, options = null, tmp = false, cpus = null, maxThreads = Infinity } = {}) {
   // tree: the read-only tree at / (src/ro-tree.js), one shared copy for every process.
   let sharedTree = null;
   if (tree) { sharedTree = new SharedArrayBuffer(tree.byteLength); new Uint8Array(sharedTree).set(new Uint8Array(tree)); }
@@ -94,6 +96,8 @@ let chain = Promise.resolve(), nextClient = 0;
   // pid -> its parent's (kill-pid tells the parent of a child another process ended).
   const parents = new Map();
   const workers = new Set();
+  // worker_threads threads running now, and the most at once (threads(): what the page reports).
+  let liveThreads = 0, threadsMax = 0;
   // Compiled wasm Modules the processes report, handed to every process started later (as the SDK's controller).
   const wasmModules = {};
   const traces = [];
@@ -127,8 +131,11 @@ let chain = Promise.resolve(), nextClient = 0;
       else if (m.type === "asset") asset(m.name).then((b) => answerCtl(ctl, { size: b.length }, b) || answerCtl(ctl, { error: "larger than ctl" }), (e) => answerCtl(ctl, { error: String(e?.message ?? e) }));
       else if (m.type === "unlisten") { const p = listens.get(m.req); listens.delete(m.req); if (p !== undefined) netw?.postMessage({ type: "host-unlisten", id: netId, port: p }); }
       else if (typeof m.type === "string" && m.type.startsWith("unix-")) unix(w, m, ctl);
-      else if (m.type === "thread") threads.set(m.tid, startNode({ argv: [EXEC, ...(m.execArgv ?? [])], env: m.env ?? {}, cwd: m.cwd, pid: spec.pid, ppid: spec.ppid, thread: m }, m.port, null));
-      else if (m.type === "thread-end") { threads.get(m.tid)?.then((t) => t.terminate()); threads.delete(m.tid); }
+      else if (m.type === "thread") {
+        if (liveThreads >= maxThreads) m.port.postMessage({ type: "exit", code: 1, error: "ERR_WORKER_INIT_FAILED", reason: "host mode runs at most " + maxThreads + " worker threads at once (hostExec.maxThreads)" });
+        else { liveThreads++; threadsMax = Math.max(threadsMax, liveThreads); threads.set(m.tid, startNode({ argv: [EXEC, ...(m.execArgv ?? [])], env: m.env ?? {}, cwd: m.cwd, pid: spec.pid, ppid: spec.ppid, thread: m }, m.port, null)); }
+      }
+      else if (m.type === "thread-end") { if (threads.has(m.tid)) liveThreads--; threads.get(m.tid)?.then((t) => t.terminate()); threads.delete(m.tid); }
     };
     // worker_threads: this process's threads (Workers of their own) end with it.
     const threads = new Map();
@@ -361,5 +368,5 @@ let chain = Promise.resolve(), nextClient = 0;
   const close = () => { for (const w of workers) w.terminate(); fsw.terminate(); netw?.terminate(); };
   // The 9P server's sessions not detached yet (the processes still running).
   const sessions = () => { const r = reply("sessions"); fsw.postMessage({ type: "sessions" }); return r.then((x) => x.n); };
-  return { run, close, traces, inbound, sessions };
+  return { run, close, traces, inbound, sessions, threads: () => ({ max: threadsMax, limit: maxThreads }) };
 }

@@ -21,7 +21,8 @@ try {
   const bytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
   const files = Object.fromEntries(Object.entries(fixture).map(([p, v]) => ["/app/" + p, typeof v === "string" ? v : bytes(v.b64)]));
   const build = q.get("build") ? JSON.parse(q.get("build")) : null;
-  const host = await createHost({ files, dirs: ["/app", "/home", "/tmp"], network: {}, tree, tmp: true });
+  // &maxThreads=<n>: the SDK's thread limit (hostExec.maxThreads, 16 by default); none without it.
+  const host = await createHost({ files, dirs: ["/app", "/home", "/tmp"], network: {}, tree, tmp: true, ...(q.get("maxThreads") ? { maxThreads: Number(q.get("maxThreads")) } : {}) });
   const env = { HOME: "/workspace/home", TMPDIR: "/workspace/tmp", npm_config_update_notifier: "false", npm_config_progress: "false", npm_config_audit: "false", npm_config_fund: "false" };
   const npm = ["/usr/local/bin/node", "/usr/local/lib/node_modules/npm/bin/npm-cli.js"];
   const results = { runs: [] };
@@ -44,6 +45,7 @@ try {
           runs.push({ code: b.code, ms: b.ms, stdout: b.stdout.slice(-2000), stderr: b.stderr.slice(-4000), dist: d?.stdout.trim() });
         }
         results.build = runs;
+        results.threads = host.threads();
       }
     }
   }

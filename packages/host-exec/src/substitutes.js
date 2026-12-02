@@ -101,6 +101,28 @@ export const SCRIPT = [
   { test: /\/pnpm\/install\.js$/, name: "pnpm", min: [12, 9, 1], use: "@pnpm/wasm", bin: () => null, optIn: "WEBPOD_HOST_PNPM_WASM" },
 ];
 
+// worker_threads scripts that run as light threads (impl-worker.js): a module Web Worker of the process, the script's
+// ES module graph linked (impl-napi.js linkModule), node:worker_threads' parentPort, workerData and threadId emulated
+// and no node lib (a few MB and milliseconds, a host Worker of its own is about 55 MB and 170 ms). For a script whose
+// graph is browser ESM and that takes nothing else of node's: @pnpm/wasm's wasm threads (@emnapi/wasi-threads, 40 to
+// 60 of them for an install). The script by its package's name and version (min as SCRIPT's) and its path in it.
+export const LIGHT_THREADS = [
+  { name: "@pnpm/wasm", script: "dist/worker.mjs", min: [12, 9, 1] },
+];
+
+/** The LIGHT_THREADS entry for a thread script (its path; fs as scriptSubstitute's), or null. */
+export function lightThread(path, fs) {
+  for (const t of LIGHT_THREADS) {
+    if (!path.endsWith("/" + t.script)) continue;
+    let pj = null;
+    try { pj = JSON.parse(fs.text(path.slice(0, -t.script.length) + "package.json") ?? "null"); } catch {}
+    const v = /^(\d+)\.(\d+)\.(\d+)/.exec(pj?.version ?? "")?.slice(1).map(Number);
+    if (pj?.name !== t.name || !v || v[0] !== t.min[0] || v[1] < t.min[1] || (v[1] === t.min[1] && v[2] < t.min[2])) continue;
+    return { name: t.name, version: pj.version };
+  }
+  return null;
+}
+
 /**
  * The script substitute for a node process's argv (its script, `node script ...`, resolved against cwd; env its
  * environment): null when the table has none, else { pkg, version, bin, index } (bin null: nothing to run), index the
