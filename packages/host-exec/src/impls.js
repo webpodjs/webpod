@@ -54,6 +54,10 @@ export const impls = {
     setEnhanceStackForFatalException: (a, c) => { ctx.enhanceStack = [a, c]; },
     noSideEffectsToString: (v) => { try { return String(v); } catch { return "[object]"; } },
     triggerUncaughtException: (err, fromPromise) => { ctx.fatal(err, fromPromise); },
+    // node_errors.cc GetErrorSourcePositions: the line of source where an error was made, for assert.ok's message (the
+    // expression that was falsy). Not looked up here: the message is node's without the source ("0 == true"), an
+    // AssertionError still.
+    getErrorSourcePositions: () => ({ sourceLine: "", scriptResourceName: undefined, lineNumber: 0, startColumn: 0 }),
   }),
   credentials: (ctx) => ({
     safeGetenv: (k) => ctx.host.env[k],
