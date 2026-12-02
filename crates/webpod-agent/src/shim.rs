@@ -776,7 +776,8 @@ mod tests {
     /// its loaders (next build's and next dev's), not a standalone build's server or next itself.
     #[test]
     fn node_fast_table() {
-        let root = std::env::temp_dir().join(format!("webpod-shim-node-fast-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("webpod-shim-node-fast-{}", std::process::id()));
         std::fs::create_dir_all(root.join("etc/webpod")).unwrap();
         std::fs::write(
             root.join("etc/webpod/host-exec.json"),
