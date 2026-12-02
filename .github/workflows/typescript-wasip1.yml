@@ -1,0 +1,71 @@
+name: TypeScript wasip1
+# TypeScript 7.0.x's tsc for wasip1/wasm, @webpodjs/typescript-wasip1 (scripts/typescript-wasip1/build.sh): each tag
+# v7.0.* of microsoft/TypeScript that npm has no such version of yet (of ours or of TypeScript's own
+# @typescript/typescript-wasip1-wasm, which it publishes from 7.1 on), or the tag asked for, built unmodified, twice
+# to the same bytes, into an npm tarball kept as a workflow artifact. Publishing is by hand: npm publish of that
+# tarball (no token here).
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Upstream tag to build (vX.Y.Z of microsoft/TypeScript); empty: the v7.0.* tags npm has not got"
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  tags:
+    runs-on: ubuntu-latest
+    outputs:
+      tags: ${{ steps.t.outputs.tags }}
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - id: t
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -eu
+          if [ -n "$TAG" ]; then
+            tags="$TAG"
+          else
+            tags=""
+            for t in $(git ls-remote --tags --refs https://github.com/microsoft/TypeScript 'v7.0.*' | sed 's|.*refs/tags/||'); do
+              v=${t#v}
+              # npm view prints nothing for a version a package has not got.
+              [ -n "$(npm view "@webpodjs/typescript-wasip1@$v" version 2>/dev/null)" ] && continue
+              [ -n "$(npm view "@typescript/typescript-wasip1-wasm@$v" version 2>/dev/null)" ] && continue
+              tags="$tags $t"
+            done
+          fi
+          echo "tags=$(node -e 'console.log(JSON.stringify(process.argv.slice(1)))' $tags)" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: tags
+    if: needs.tags.outputs.tags != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        tag: ${{ fromJSON(needs.tags.outputs.tags) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # Any Go from 1.21 on: build.sh has it fetch the toolchain the source's go.mod names (GOTOOLCHAIN).
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+      - run: scripts/typescript-wasip1/build.sh "${{ matrix.tag }}" out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: typescript-wasip1-${{ matrix.tag }}
+          path: out/
+          if-no-files-found: error
