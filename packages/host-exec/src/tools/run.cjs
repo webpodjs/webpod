@@ -85,7 +85,9 @@ module.exports = function run(launcher, command) {
   Object.assign(process.env, plan.env);
   if (plan.abi === "node") {
     process.argv = [process.argv[0], ...plan.argv];
-    if (/\.mjs$/.test(plan.file)) import(require("url").pathToFileURL(plan.file).href).catch((e) => { process.exitCode = 1; console.error(e); });
+    // Not caught: an error of its top level is the program's, as node's (and ERR_WEBPOD_HOST_UNSUPPORTED falls back to
+    // the guest, boot.js; sparrow).
+    if (/\.mjs$/.test(plan.file)) import(require("url").pathToFileURL(plan.file).href);
     else require(plan.file);
     return;
   }
