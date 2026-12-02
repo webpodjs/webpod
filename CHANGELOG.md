@@ -67,8 +67,12 @@ every commit.
   yarn's `pnp`. corepack's downloads pass their hash check (a `crypto.Hash` piped into gave a wrong
   digest). yarn install, node, run, dlx and workspaces foreach, a vite build under PnP, corepack's pnpm
   10 and `corepack use pnpm@11`, pnpm and npm workspaces give native node's output
-  (`packages/host-exec/test/fixtures/pm`). pnpm 12 through corepack runs its native binary in the
-  guest; the `node-fast` image's fallback table has `nx` (its wasm build has no `WorkspaceContext`).
+  (`packages/host-exec/test/fixtures/pm`). corepack runs on the host: the release's read-only tree has
+  it, with the image's links in `/usr/local/bin` (npm's too), and its pnpm and yarn shims run there once
+  `corepack enable` linked them; that command, as any process that writes to the tree before anything
+  visible happened, runs in the guest. corepack's pnpm 12 is `@pnpm/wasm` with `WEBPOD_HOST_PNPM_WASM=1`, as
+  pnpm 12 installed by npm. The `node-fast` image's fallback table has `nx` (its wasm build has no
+  `WorkspaceContext`).
 
 ### Changed
 
