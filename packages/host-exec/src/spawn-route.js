@@ -6,6 +6,7 @@
 //   route({ file, args, env, cwd }, { fs, execPath, wasm, substitute? }) -> { kind: "node" | "wasi" | "guest" | "answer", argv, file, wasm?, reason?, stdout? }
 //   answer: nothing to run, the process prints stdout and exits 0 (an executable substitute asked only its --version,
 //         npm's node-gyp rebuild of a "gypfile": false package)
+// node: also sqlite3's install script, as a host node script that puts the placeholder its loader finds
 //   fs: { kind(path) -> "file" | "dir" | null (follows links, needs x for file), head(path, n) -> Uint8Array | null,
 //         text(path) -> string | null, realpath(path) -> string | null }
 //   wasm: has(name) for the wasm builds the page can run ("esbuild-wasip1@0.25.12")
@@ -168,6 +169,7 @@ export function route({ file, args, env, cwd }, { fs, execPath, wasm, substitute
   // as sh -c 'exec "$@"' pnpm <file> <args...>).
   if (SHELLS.has(base(file)) && args.length >= 3 && args[1] === "-c") {
     if (npmGypfileFalse(args[2], env, cwd, fs)) return { kind: "answer", file, argv: args, stdout: "", via: "npm's node-gyp rebuild of a gypfile: false package" };
+    if (sqlite3Install(args[2], env, cwd, fs)) return { kind: "node", file: execPath, argv: [execPath, "-e", SQLITE3_PLACEHOLDER], via: "sqlite3's install script, its addon host mode's binding" };
     const words = /^[ \t]*(?:exec[ \t]+)?"\$@"[ \t]*$/.test(args[2]) ? (args.length > 4 ? args.slice(4) : null) : simpleCommand(args[2]);
     if (!words) return guest("shell script");
     const r = route({ file: words[0], args: words, env, cwd }, { fs, execPath, wasm, substitute, listed }, depth + 1);
@@ -244,6 +246,28 @@ function npmGypfileFalse(command, env, cwd, fs) {
   try { pkg = JSON.parse(fs.text(dir + "/package.json") ?? "null"); } catch {}
   return pkg?.gypfile === false && !pkg.scripts?.install && !pkg.scripts?.preinstall && fs.head(dir + "/binding.gyp", 1) !== null;
 }
+
+// sqlite3's install script (node-sqlite3 5.x, 6.x): prebuild-install (5.1.7, 6.x) or node-pre-gyp (5.0, 5.1.0 to 5.1.6) download
+// its addon from GitHub's releases (no CORS: not from a browser), or node-gyp builds it (the guest has no Python and
+// make): npm install failed. What a host process loads for that addon is host mode's binding (impl-node-sqlite3.js),
+// for the path the package's loader asks for: the script runs as a host node script that writes a placeholder there
+// (bindings' build/Release/node_sqlite3.node, node-pre-gyp's lib/binding/napi-v<n>-<platform>-<libc>-<arch>, as its
+// find() says), which regular node cannot load (WEBPOD_NODE=guest: npm rebuild sqlite3 builds the addon in the guest).
+// Not with WEBPOD_COMPAT=0 or WEBPOD_NODE=guest in its environment.
+const SQLITE3_INSTALL = new Set(["prebuild-install -r napi || node-gyp rebuild", "node-pre-gyp install --fallback-to-build"]);
+function sqlite3Install(command, env, cwd, fs) {
+  if (!SQLITE3_INSTALL.has(command) || env.npm_lifecycle_event !== "install" || env.WEBPOD_COMPAT === "0" || env.WEBPOD_NODE === "guest" || !cwd) return false;
+  let pkg = null;
+  try { pkg = JSON.parse(fs.text(cwd.replace(/\/$/, "") + "/package.json") ?? "null"); } catch {}
+  return pkg?.name === "sqlite3" && /^[56]\./.test(pkg.version ?? "") && pkg.scripts?.install === command;
+}
+const SQLITE3_PLACEHOLDER = [
+  "const fs = require('fs'), path = require('path');",
+  "const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));",
+  "const to = pkg.binary && pkg.binary.module_path ? require('@mapbox/node-pre-gyp').find(path.resolve('package.json')) : 'build/Release/node_sqlite3.node';",
+  "fs.mkdirSync(path.dirname(to), { recursive: true });",
+  "fs.writeFileSync(to, 'webpod: no addon, a placeholder: host processes load host mode\\'s binding of sqlite3 for it; regular node cannot (npm rebuild sqlite3 builds the addon)\\n');",
+].join("\n");
 
 // The route fs on a VFS of impl-fs.js (MountVfs / P9Vfs).
 export function vfsRouteFs(vfs) {

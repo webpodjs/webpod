@@ -76,9 +76,11 @@ export const NAPI = [
   // @electron-internal/extract-zip (napi-rs, all its prebuilds in the package, no wasm build): its binding on the
   // process's fs and zlib (impl-extract-zip.js), nothing to fetch. electron's postinstall extracts its download with it.
   [/\/@electron-internal\/extract-zip\/index\.[^/]+\.node$/, null, null, "extract-zip"],
-  // sqlite3 (node-sqlite3 5.x, node-gyp: build/Release/node_sqlite3.node from prebuild-install or node-gyp at install): its
-  // binding on SQLite's wasm build too (impl-node-sqlite3.js).
-  [/\/sqlite3\/build\/(?:Release|Debug)\/node_sqlite3\.node$/, null, null, "sqlite3"],
+  // sqlite3 (node-sqlite3 5.x and 6.x, node-gyp: 5.1.7's and 6.x's build/Release/node_sqlite3.node from prebuild-install
+  // or node-gyp at install, 5.0's to 5.1.6's lib/binding/napi-v<n>-<platform>-<libc>-<arch>/node_sqlite3.node from
+  // node-pre-gyp; on the host a placeholder, spawn-route.js sqlite3Install): its binding on SQLite's wasm build too
+  // (impl-node-sqlite3.js).
+  [/\/sqlite3\/(?:build\/(?:Release|Debug)|lib\/binding\/napi-v\d+-[^/]+)\/node_sqlite3\.node$/, null, null, "sqlite3"],
   // sharp: no substitute here, its own loader goes on to @img/sharp-wasm32 (emnapi; npm installs it on every
   // platform) when the native addon does not load; null spares the registry lookup of the napi-rs rule below.
   [/\/@img\/sharp-[^/]+\/lib\/sharp-[^/]+\.node$/, null],

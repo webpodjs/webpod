@@ -89,8 +89,11 @@ every commit.
   ArrayBuffer view as a blob, as napi's IsBuffer), rows, errors and the trace, profile and change events, as
   the addon gives them; under knex and sequelize too. Its work runs in a task of its own instead of libuv's
   thread pool, so callbacks come in the addon's order, and `interrupt()` finds no statement in flight
-  (natively too when it follows the call at once). `Backup` and `loadExtension` fall back. The install still
-  needs the addon (prebuild-install's download, which needs the CORS proxy, or a build).
+  (natively too when it follows the call at once). `Backup` and `loadExtension` fall back.
+  `npm install sqlite3` succeeds on the host: its install script (prebuild-install's download from GitHub's
+  releases, which have no CORS headers, or node-pre-gyp's, else a node-gyp build the guest cannot make) writes
+  a placeholder where the package's loader looks for the addon instead, which host processes load as the
+  binding (regular node cannot: `npm rebuild sqlite3` builds the addon in the guest).
 
 - **Host processes: prisma**: prisma 7's CLI runs on the host
   without its native schema engine. `generate`, `validate` and `format` no longer try to download
