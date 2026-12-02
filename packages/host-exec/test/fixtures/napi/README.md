@@ -50,4 +50,27 @@ show-sorted compares them sorted.
 PROJECT_SKIP='^/node_modules/@nx/nx-linux-x64-gnu/|^/\.nx/' node test/run.mjs --project $F/nx $F/nx/cmds.json
 ```
 
+lmdb 2.5.3 runs with
+--project, against the real addon natively: its API as gatsby uses it and more (api.cjs, compressed and not), two
+processes taking turns and racing (processes.cjs), a process killed in a write transaction (stale.cjs), and timings on
+stderr (perf.cjs: 100k entries; get, getRange, transactions, async batches, 20 KB values, reopening). The cases
+lmdb-* (test/cases.js) run lmdb's JS with placeholder addons (test/fixtures/lmdb).
+
+```sh
+(cd $F/lmdb && npm ci)
+node test/run.mjs --project $F/lmdb $F/lmdb/cmds.json
+```
+
+sharp 0.32.6 (gatsby-plugin-sharp's; its binding is @img/sharp-wasm32 0.33.5's, src/impl-sharp.js, which needs
+@emnapi/runtime 1.2.0) runs with --project: its install script downloads libvips for the platform it runs on, and host
+mode is musl, so overlay/ has the linuxmusl-x64 addon's place (a placeholder) and its vendor/versions.json; the wasm
+packages come from the registry, or from a cache made with FETCH (node -e "$FETCH" @img/sharp-wasm32 0.33.5 <cache>
+<registry>, the same for @emnapi/runtime 1.2.0; FETCH is src/substitutes.js's) given as --wasm-cache <cache>. run.cjs
+prints what does not depend on libvips' version (host mode's is 8.15): sizes, formats, channels.
+
+```sh
+(cd $F/sharp032 && npm ci)
+PROJECT_SKIP='/sharp/vendor/' PROJECT_OVERLAY=$F/sharp032/overlay node test/run.mjs --project $F/sharp032 $F/sharp032/cmds.json
+```
+
 Behind a TLS-inspecting egress gateway add PW_IGNORE_HTTPS_ERRORS=1; BROWSERS=chromium for one browser.
