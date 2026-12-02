@@ -117,15 +117,23 @@ zlib's inflate (zlib 1.3.1, its release tarball checked against a pinned sha256 
 (`scripts/wasm-codecs.mjs`, `wasm/`; the results cached in `host-exec-wasm/`) and embedded in `host-node.js`: an npm
 install's inflate and integrity checks then take about a third of pako's and the JS SHA-512's time. Without
 clang's wasm32 target (and `wasm-ld`) or the tarball the build goes on with the JS codecs and a warning;
-`WEBPOD_HOST_EXEC_STRICT=1` fails instead (a release build should have them). `WEBPOD_CLANG`, `ZLIB_SRC` override
-the compiler and the source.
+`WEBPOD_HOST_EXEC_STRICT=1` fails instead (a release build should have them). brotli 1.1.0 and zstd 1.5.7 (the
+versions node 22 has; their release sources as they are, pinned and cached the same way) are compiled whole into
+`dist/brotli.wasm` and `dist/zstd.wasm`, files of their own that the controller fetches for a process when it first
+uses `zlib.brotli*` / `zlib.zstd*` (about 0.8 and 0.5 MB, `asset`s, below); without them those fall back. `WEBPOD_CLANG`, `ZLIB_SRC`, `BROTLI_SRC`,
+`ZSTD_SRC` override the compiler and the sources.
+
+`node:sqlite` runs on SQLite's official wasm build as it is published: `sqlite3.wasm` of the devDependency
+@sqlite.org/sqlite-wasm (SQLite 3.54.1, node 22.23.5's), its sha256 pinned in `scripts/build.mjs` (`src/impl-sqlite.js`
+implements that build's imports), copied to `dist/sqlite3.wasm`; no compiler is involved.
 
 To move to another node: change `images/node/source`, then `node-version.json` (version, image, tarball URL
 and sha256 from nodejs.org's `SHASUMS256.txt`), then on exactly that node run `npm run gen-ref -w @webpodjs/host-exec`
 and compare the binding functions it lists with ours.
 
 `dist/`: `worker.js` with its modules (`p9-vfs.js`, `pipe.js`, `spawn-route.js`, `ro-tree.js`, `abi/`),
-`host-node.js` (the bindings, classic script), `node-lib.json` (Node's lib, 8.6 MB), `node-ref.js`,
+`host-node.js` (the bindings, classic script), `node-lib.json` (Node's lib, 8.6 MB), `node-ref.js`, `sqlite3.wasm`,
+`brotli.wasm` and `zstd.wasm` (0.9, 0.8 and 0.5 MB, fetched for a process when it first uses one: `asset`s, below),
 `LICENSE.node` (Node's LICENSE as released) and `THIRD_PARTY_NOTICES.md`.
 
 ## Tests
@@ -145,7 +153,10 @@ node packages/host-exec/test/run.mjs --npm [dir] # npm install --ignore-scripts 
 HTTP origin under a name only the browser maps to loopback (`hx.test`: Chromium's resolver rules, Firefox's
 localDomains, WebKit through the resolver proxy of packages/e2e), so host mode reaches it as it would a real
 host: dns.lookup (fake IPs, localhost), HTTP GET / POST, node's fetch, a 5 MB download, a deny route (HTTP 502,
-HTTPS reset), loopback refused, raw TCP refused without a relay, and HTTPS to registry.npmjs.org.
+HTTPS reset), loopback refused, raw TCP refused without a relay, HTTPS to registry.npmjs.org, and TLS servers
+(https, tls, http2's with allowHTTP1) that the page and a host client of the pod's localhost reach: the client
+checks the server's certificate as native node does (the same outputs), a server that requires a client
+certificate fails the handshake, and TLS to a plain server there is refused.
 `--npm` packs the local npm into a read-only tree, installs the fixture with native npm (empty cache) and in
 host mode (empty cache, then from the cache), and compares `test/hash-tree.cjs` of both node_modules (types,
 modes, nlink, sha1; the lockfile). `PW_IGNORE_HTTPS_ERRORS=1` behind a TLS-inspecting egress gateway.
@@ -194,13 +205,16 @@ Controller -> Worker:
   - `net`: a MessagePort to the net Worker (transferred), whose other end the controller gave the net Worker as
     `{ type: "host-socket", id, port }`; without it sockets are unsupported.
   - `options`: `msize`, `pipeline` (default true), `clientSpinUs`, `batchTurns`, `debug`.
-- `{ type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port?, tty?, size?, stdinDemand? }`: `argv[0]` is
+- `{ type: "start", argv, env, cwd, pid, ppid, uid?, gid?, umask?, stdin, port?, tty?, size?, stdinDemand?, detached? }`: `argv[0]` is
   node's path; `stdin` a pipe (`src/pipe.js`) or null (EOF). With `port` (a child process) stdio and the exit go to the
   port, otherwise to the controller. The guest shim's processes (the SDK's HostSpawn bridge) also pass `tty`, which of
   fds 0-2 are terminals (`[bool, bool, bool]`: node makes those `tty.ReadStream` / `tty.WriteStream`, `src/impl-tty.js`),
   `size` (`{ cols, rows }`, the terminal's) and `stdinDemand: true` (below). `ipc` (a child forked with a channel): the fd
-  of node's IPC channel (`NODE_CHANNEL_FD`, which node's bootstrap opens), carried on `port` (below).
+  of node's IPC channel (`NODE_CHANNEL_FD`, which node's bootstrap opens), carried on `port` (below). `detached` (a
+  child spawned with `detached: true`): its `exit` (or `fallback`) is followed by `{ type: "detached-exit" }` to the
+  controller, which reaps it so once its parent is gone (a detached child does not end with its parent).
 - After `start`: `{ type: "signal", signal }` (a number) runs the process's handlers of that signal (`process.on`);
+  `{ type: "child-exit", pid, signal }`: a node child of the process ended by another process's kill (kill-pid);
   `{ type: "resize", cols, rows }` changes the terminal's size and delivers SIGWINCH (`'resize'` on a TTY stdout);
   `{ type: "out-closed", fd }` (1 or 2): that stream has no reader any more, later writes fail with EPIPE.
 - A signal the process has no handler for is the controller's: `terminate()` (the default action of every signal
@@ -222,7 +236,7 @@ Worker -> its owner (the port, or the controller):
 
 Worker -> controller (child processes, design §8):
 
-- `{ type: "spawn", pid, ppid, runner: "node" | "guest", argv, file, env, cwd, stdio, stdin, port, ipc? }`: start it;
+- `{ type: "spawn", pid, ppid, runner: "node" | "guest", argv, file, env, cwd, stdio, stdin, port, ipc?, detached? }`: start it;
   `port` (transferred) is the parent's, and the child's `out` / `exit` go there. `ipc`: the child has an IPC channel
   at that fd (fork, stdio `'ipc'`), the controller passes it on in `start`. Its bytes go both ways on `port` as
   `{ type: "ipc", data }` (transferred), and `{ type: "ipc-end" }` when a side closes the channel; node's lib frames
@@ -237,6 +251,15 @@ Worker -> controller (child processes, design §8):
   output to write to the parent's own stdout / stderr), then stores 1 in Int32 [0] of `ctl` and notifies it.
 - `{ type: "reap", pid }` (a child the parent saw exit) and `{ type: "kill", pid, signal }` (a node child):
   terminate that Worker.
+- `{ type: "guest-which", candidates }` (a program the route did not find on the host, before it goes to the guest):
+  the process blocks until the controller writes `{ found }` into `ctl`, whether one of the paths (those its `PATH`
+  makes of the name, in order) is a file with an x bit in the guest; none: the spawn fails with ENOENT, as node's.
+- `{ type: "kill-pid", pid, signal, signum }` (process.kill of a pid that is not the process's child; `signal` a
+  name, null for 0 or a signal host processes do not take): the process blocks until the controller writes `{ errno }`
+  into `ctl` (as for listen), kill(2)'s answer: a process of the controller's table gets the signal (a node child's
+  parent then gets `{ type: "child-exit", pid, signal }` after `start`, its exit by that signal), a pid above the host
+  ones that none has is ESRCH, any other the guest's kill(2) with the uid the controller started the process with
+  (docs/agent-protocol.md, Kill).
 
 Worker -> controller (servers, design §7.2):
 
@@ -282,6 +305,14 @@ Worker -> controller (worker_threads, `src/impl-worker.js`):
   (`{ type: "exit", code }`) go to `port`, the parent's.
 - `{ type: "thread-end", tid }`: the thread ended (its exit, `terminate()`): retire its Worker. The process's own
   end ends its threads.
+
+Worker -> controller (a wasm build next to the Worker that a binding needs synchronously, `host.codecWasm`):
+
+- `{ type: "asset", name }`: `name` is one of the SDK's `HOST_ASSETS` (`sqlite3.wasm`, `brotli.wasm`, `zstd.wasm`). The
+  Worker cannot fetch it (its CSP is `connect-src 'none'`): the controller fetches the file next to `workerUrl`, once for
+  the page, while the process blocks on `ctl` as for `listen`, until it writes `{ size }` and the bytes after it, or
+  `{ error }` (another name, a failed request, bytes larger than `ctl`: the binding falls back). The Worker compiles the
+  bytes and reports the Module (`wasm-module`), so the Workers booted later have it.
 
 Worker -> controller (what node's crypto does synchronously and WebCrypto only asynchronously, `src/impl-crypto.js`):
 
@@ -343,8 +374,8 @@ other's. IPC cannot send handles (`send(message, socket)`).
 Besides those of e4-integration.md §3.3: on JSC (Safari) an uncaught error is printed with its stack turned into
 V8's shape (`Name: message` and `at` frames); errors printed by `console.log(err)` keep JSC's own stack.
 
-When a host process ends, its child processes end with it, detached ones too (no init adopts an orphan here: nobody
-could reap it or take its output): a CLI that starts a detached background service and exits loses the service.
+When a host process ends, its child processes end with it, but for detached ones (`detached: true`): the controller
+adopts those, as init would (ppid 1), and reaps them when they end.
 
 require(esm): a module the realm has linked but not started evaluating (an `import` graph still on its way) is
 evaluated by node when something require()s it; here require() loads another instance of it. A module of a

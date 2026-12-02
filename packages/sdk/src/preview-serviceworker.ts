@@ -50,7 +50,7 @@
       if (m && m[1] === pod) return { port: Number(m[2]), target: (m[3] || "/") + u.search };
       return { port: previewPort, target: u.pathname + u.search };
     }
-    if (local(u.hostname)) return { port: Number(u.port) || 80, target: u.pathname + u.search };
+    if (local(u.hostname)) return { port: Number(u.port) || (u.protocol === "wss:" || u.protocol === "https:" ? 443 : 80), target: u.pathname + u.search };
     return null;
   }
   class PodWebSocket extends EventTarget {
@@ -278,7 +278,7 @@
     if (value.startsWith("/") && !value.startsWith("//")) return base + value;
     try {
       const u = new URL(value);
-      const local = ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname) && (u.port || "80") === port;
+      const local = ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname) && (u.port || (u.protocol === "https:" ? "443" : "80")) === port;
       return local ? base + u.pathname + u.search + u.hash : value;
     } catch {
       return value;

@@ -47,6 +47,7 @@ function join(dir, p) {
  * @param {object} o.stdio { read(u8, nonblock) -> n (0 at EOF, -1 would block), wait(ms) -> stdin readable,
  *   write(fd, u8) }. wait is optional (stdin then always counts as readable).
  * @param {(ns: bigint) => void} [o.sleep] blocks the thread (Atomics.wait in a Worker)
+ * @param {[string, string][]} [o.preopens] the preopened directories, [guest name, absolute path] (default "/" and ".")
  */
 export function createWasi(o) {
   let mem;
@@ -59,10 +60,9 @@ export function createWasi(o) {
   fds.set(1, { kind: "stdio", n: 1 });
   fds.set(2, { kind: "stdio", n: 2 });
   // fd 3 = "/", fd 4 = "." (the cwd), so both Go (absolute paths) and wasi-libc (relative paths
-  // against a "." preopen) resolve the way a Linux process would.
-  fds.set(3, { kind: "dir", path: "/", pre: "/" });
-  fds.set(4, { kind: "dir", path: o.cwd, pre: "." });
-  let nextFd = 5;
+  // against a "." preopen) resolve the way a Linux process would. o.preopens instead: node:wasi's, [name, dir] pairs.
+  let nextFd = 3;
+  for (const [pre, path] of o.preopens ?? [["/", "/"], [".", o.cwd]]) fds.set(nextFd++, { kind: "dir", path, pre });
   const sleep = o.sleep ?? ((ns) => { const end = performance.now() + Number(ns) / 1e6; while (performance.now() < end); });
 
   const get = (fd) => fds.get(fd);

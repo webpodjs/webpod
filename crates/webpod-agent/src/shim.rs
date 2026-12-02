@@ -80,6 +80,10 @@ const WITH_EQUALS: &[&str] = &[
     "--stack-size",
 ];
 
+/// Options that print and exit (host-exec's boot prints them as node does): on the command line only,
+/// NODE_OPTIONS may not have them. `--v8-options` prints the engine's flags: the guest's V8.
+const INFO: &[&str] = &["-v", "--version", "-h", "--help", "--completion-bash"];
+
 /// Where host mode stands for this command line: the script, or why it cannot run on the host.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Plan {
@@ -90,10 +94,45 @@ pub enum Plan {
     Guest(String),
 }
 
-/// Checks the node options of \`args\` (argv without argv[0]) and NODE_OPTIONS.
+/// NODE_OPTIONS' words as node splits them (ParseNodeOptionsEnvVar): at spaces, a double-quoted
+/// part one word, a backslash in it escaping the next character.
+fn node_options_words(text: &str) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new();
+    let (mut quoted, mut fresh) = (false, true);
+    let mut chars = text.chars().peekable();
+    while let Some(mut c) = chars.next() {
+        if c == '\\' && quoted && chars.peek().is_some() {
+            c = chars.next().unwrap_or(c);
+        } else if c == ' ' && !quoted {
+            fresh = true;
+            continue;
+        } else if c == '"' {
+            quoted = !quoted;
+            continue;
+        }
+        if fresh {
+            words.push(String::new());
+            fresh = false;
+        }
+        if let Some(w) = words.last_mut() {
+            w.push(c);
+        }
+    }
+    words
+}
+
+/// Checks the node options of \`args\` (argv without argv[0]) and NODE_OPTIONS. In
+/// argv a word that is no option is the script. In NODE_OPTIONS node stops at one and ignores the
+/// rest; this passes over it and checks the rest, so that in doubt the process runs in the guest.
 pub fn plan(args: &[String], node_options: Option<&str>, stdin_tty: bool) -> Plan {
     let mut eval = false;
-    let check = |opts: &[String], in_env: bool, eval: &mut bool| -> Result<Option<usize>, String> {
+    // --version and the like: nothing to run, no REPL nor stdin either.
+    let mut info = false;
+    let check = |opts: &[String],
+                 in_env: bool,
+                 eval: &mut bool,
+                 info: &mut bool|
+     -> Result<Option<usize>, String> {
         let mut i = 0;
         while i < opts.len() {
             let a = opts[i].as_str();
@@ -101,6 +140,10 @@ pub fn plan(args: &[String], node_options: Option<&str>, stdin_tty: bool) -> Pla
                 return Ok(Some(i + 1));
             }
             if !a.starts_with('-') || a == "-" {
+                if in_env {
+                    i += 1;
+                    continue;
+                }
                 return Ok(Some(i));
             }
             let (name, has_value) = match a.split_once('=') {
@@ -115,6 +158,8 @@ pub fn plan(args: &[String], node_options: Option<&str>, stdin_tty: bool) -> Pla
                 if !has_value {
                     i += 1;
                 }
+            } else if !in_env && !has_value && INFO.contains(&name) {
+                *info = true;
             } else if !(FLAGS.contains(&name) && !has_value
                 || WITH_EQUALS.contains(&name) && has_value)
             {
@@ -128,17 +173,16 @@ pub fn plan(args: &[String], node_options: Option<&str>, stdin_tty: bool) -> Pla
         Ok(None)
     };
     if let Some(env) = node_options {
-        let opts: Vec<String> = env.split_whitespace().map(str::to_string).collect();
-        if let Err(why) = check(&opts, true, &mut eval) {
+        if let Err(why) = check(&node_options_words(env), true, &mut eval, &mut info) {
             return Plan::Guest(why);
         }
     }
-    match check(args, false, &mut eval) {
+    match check(args, false, &mut eval, &mut info) {
         Err(why) => Plan::Guest(why),
         Ok(Some(i)) if !eval && args.get(i).is_some_and(|s| s != "-") => Plan::Host {
             script: Some(args[i].clone()),
         },
-        Ok(_) if eval => Plan::Host { script: None },
+        Ok(_) if eval || info => Plan::Host { script: None },
         Ok(_) if stdin_tty => Plan::Guest("the REPL".into()),
         Ok(_) => Plan::Guest("a script on stdin".into()),
     }
@@ -383,6 +427,22 @@ mod tests {
             host(Some("app.js"))
         );
         assert_eq!(plan(&s(&["-e", "1"]), None, false), host(None));
+        assert_eq!(plan(&s(&["--version"]), None, true), host(None));
+        assert_eq!(plan(&s(&["-v"]), None, false), host(None));
+        assert_eq!(plan(&s(&["--help"]), None, true), host(None));
+        assert_eq!(
+            plan(&s(&["-h", "app.js"]), None, false),
+            host(Some("app.js"))
+        );
+        assert_eq!(plan(&s(&["--completion-bash"]), None, false), host(None));
+        assert!(matches!(
+            plan(&s(&["app.js"]), Some("--version"), false),
+            Plan::Guest(_)
+        ));
+        assert!(matches!(
+            plan(&s(&["--v8-options"]), None, false),
+            Plan::Guest(_)
+        ));
         assert_eq!(plan(&s(&["-p", "1+1"]), None, false), host(None));
         assert_eq!(plan(&s(&["--eval=1", "a"]), None, false), host(None));
         assert_eq!(
@@ -431,6 +491,32 @@ mod tests {
             plan(
                 &s(&["app.js"]),
                 Some("--max-old-space-size=4096 -r ./x"),
+                false
+            ),
+            host(Some("app.js"))
+        );
+        // NODE_OPTIONS' words as node splits them (a quoted value is one), a word that is no option
+        // passed over.
+        assert_eq!(
+            node_options_words(r#" --require "a b.js"  -r "c\"d" x"#),
+            s(&["--require", "a b.js", "-r", r#"c"d"#, "x"])
+        );
+        assert_eq!(
+            plan(
+                &s(&["app.js"]),
+                Some(r#"--require "a b.js" --inspect"#),
+                false
+            ),
+            Plan::Guest("node option --inspect (NODE_OPTIONS)".into())
+        );
+        assert_eq!(
+            plan(&s(&["app.js"]), Some("word --inspect"), false),
+            Plan::Guest("node option --inspect (NODE_OPTIONS)".into())
+        );
+        assert_eq!(
+            plan(
+                &s(&["app.js"]),
+                Some(r#"--require "a b.js" --no-warnings"#),
                 false
             ),
             host(Some("app.js"))

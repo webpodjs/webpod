@@ -59,6 +59,8 @@ pub struct LazyStats {
     pub cache_hits: u64,
     /// Chunks served from the in-memory LRU.
     pub memory_hits: u64,
+    /// Persistent cache reads and writes that failed (a full origin): the chunk was fetched, and served, anyway.
+    pub cache_failures: u64,
 }
 
 /// A read-only block device backed by a chunked image fetched on demand.
@@ -145,6 +147,17 @@ impl<F: RangeFetcher, C: ChunkCache> LazyImage<F, C> {
         self.load(&v).await.map(|_| ())
     }
 
+    /// The persistent cache's copy of a chunk; a failed read is a miss (the chunk is fetched).
+    async fn cached(&mut self, hash: &Hash) -> Option<Vec<u8>> {
+        match self.cache.get(hash).await {
+            Ok(d) => d,
+            Err(_) => {
+                self.stats.cache_failures += 1;
+                None
+            }
+        }
+    }
+
     /// Returns the data of every chunk in `indices` (sorted ascending).
     async fn load(&mut self, indices: &[usize]) -> Result<HashMap<usize, Rc<[u8]>>> {
         let mut got: HashMap<usize, Rc<[u8]>> = HashMap::with_capacity(indices.len());
@@ -156,7 +169,7 @@ impl<F: RangeFetcher, C: ChunkCache> LazyImage<F, C> {
             } else if let Some(d) = self.lru.get(&hash) {
                 self.stats.memory_hits += 1;
                 got.insert(i, d);
-            } else if let Some(d) = self.cache.get(&hash).await? {
+            } else if let Some(d) = self.cached(&hash).await {
                 if d.len() == self.manifest.chunk_len(i) && hash_chunk(&d) == hash {
                     self.stats.cache_hits += 1;
                     let d: Rc<[u8]> = Rc::from(d);
@@ -199,7 +212,11 @@ impl<F: RangeFetcher, C: ChunkCache> LazyImage<F, C> {
                 if hash_chunk(chunk) != hash {
                     return Err(Error::Io(format!("image chunk {i}: hash mismatch")));
                 }
-                self.cache.put(&hash, chunk).await?;
+                // The cache only saves a download: a chunk it cannot keep (the origin is full) is
+                // served all the same, else every read of it would be EIO in the guest.
+                if self.cache.put(&hash, chunk).await.is_err() {
+                    self.stats.cache_failures += 1;
+                }
                 let d: Rc<[u8]> = Rc::from(chunk);
                 self.lru.put(hash, d.clone());
                 got.insert(i, d);
@@ -372,6 +389,36 @@ mod tests {
         assert_eq!(buf2, img);
         assert_eq!(dev2.stats().fetched_bytes, 0);
         assert_eq!(dev2.stats().cache_hits, 7);
+    }
+
+    /// A cache whose reads and writes fail, as OPFS does in a full origin.
+    struct FullCache;
+
+    impl ChunkCache for FullCache {
+        async fn get(&mut self, _: &Hash) -> Result<Option<Vec<u8>>> {
+            Err(Error::NoSpace("QuotaExceededError".into()))
+        }
+        async fn put(&mut self, _: &Hash, _: &[u8]) -> Result<()> {
+            Err(Error::NoSpace("QuotaExceededError".into()))
+        }
+    }
+
+    #[test]
+    fn a_failing_cache_does_not_fail_reads() {
+        //: in a full origin the guest's every exec was EIO.
+        let img = image(4);
+        let m = Manifest::build(&img, 4096).unwrap();
+        let fetcher = VecFetcher {
+            blob: img.clone(),
+            calls: vec![],
+        };
+        let mut dev = LazyImage::new(m, fetcher, FullCache, 0);
+        let mut buf = vec![0; 4 * 4096];
+        block_on(dev.read(0, &mut buf)).unwrap();
+        assert_eq!(buf, img);
+        // 3 chunks (one is zero): a failed read and a failed write each.
+        assert_eq!(dev.stats().cache_failures, 6);
+        assert_eq!(dev.stats().fetched_bytes, 3 * 4096);
     }
 
     #[test]

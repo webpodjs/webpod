@@ -1,6 +1,6 @@
 // internalBinding('encoding_binding') and 'icu' on the realm's own TextEncoder/TextDecoder
 // (captured before node's bootstrap replaces the globals with its own, built on these bindings).
-import { impls } from "./impls.js";
+import { impls, unshared, encodeInto } from "./impls.js";
 const NativeEncoder = globalThis.TextEncoder, NativeDecoder = globalThis.TextDecoder;
 const enc = new NativeEncoder();
 const view = (b) => (b instanceof ArrayBuffer || (typeof SharedArrayBuffer !== "undefined" && b instanceof SharedArrayBuffer) ? new Uint8Array(b) : ArrayBuffer.isView(b) ? new Uint8Array(b.buffer, b.byteOffset, b.byteLength) : b);
@@ -13,11 +13,11 @@ Object.assign(impls, {
     const invalid = (e) => new (ctx.requireBuiltin("internal/errors").codes.ERR_ENCODING_INVALID_ENCODED_DATA)(e, undefined);
     return {
       encodeIntoResults: b.encodeIntoResults,
-      encodeInto: (src, dest) => { const r = enc.encodeInto(src, dest); b.encodeIntoResults[0] = r.read; b.encodeIntoResults[1] = r.written; },
+      encodeInto: (src, dest) => { const r = encodeInto(enc, src, dest); b.encodeIntoResults[0] = r.read; b.encodeIntoResults[1] = r.written; },
       // The spike's encoder belongs to another realm: keep the bytes, use this realm's Uint8Array.
       encodeUtf8String: (s) => { const u = enc.encode(s); return u instanceof Uint8Array ? u : new Uint8Array(u.buffer, u.byteOffset, u.length); },
-      decodeUTF8: (input, ignoreBOM, fatal) => { try { return new NativeDecoder("utf-8", { ignoreBOM, fatal }).decode(view(input)); } catch { throw invalid("utf-8"); } },
-      decodeWindows1252: (input, ignoreBOM, fatal) => new NativeDecoder("windows-1252", { ignoreBOM, fatal }).decode(view(input)),
+      decodeUTF8: (input, ignoreBOM, fatal) => { try { return new NativeDecoder("utf-8", { ignoreBOM, fatal }).decode(unshared(view(input))); } catch { throw invalid("utf-8"); } },
+      decodeWindows1252: (input, ignoreBOM, fatal) => new NativeDecoder("windows-1252", { ignoreBOM, fatal }).decode(unshared(view(input))),
       toASCII: (s) => { try { return new URL("ws://" + s).hostname; } catch { return s; } },
       toUnicode: (s) => ctx.internalBinding("url").domainToUnicode(s) || s,
     };
@@ -87,7 +87,7 @@ Object.assign(impls, {
     getConverter: (encoding, flags) => { try { return { d: new NativeDecoder(encoding, { fatal: !!(flags & 2), ignoreBOM: !!(flags & 4) }), encoding }; } catch { return undefined; } },
     hasConverter: (encoding) => { try { new NativeDecoder(encoding); return true; } catch { return false; } },
     decode: (h, input, flags, encoding) => {
-      try { return h.d.decode(view(input), { stream: !(flags & 1) }); }
+      try { return h.d.decode(unshared(view(input)), { stream: !(flags & 1) }); }
       catch { throw new (ctx.requireBuiltin("internal/errors").codes.ERR_ENCODING_INVALID_ENCODED_DATA)(encoding, undefined); }
     },
     getStringWidth: (s, ambiguousAsFullWidth, expandEmojiSequence) => {

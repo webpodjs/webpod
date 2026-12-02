@@ -9,6 +9,8 @@
 //     --scripts                            with the install scripts (esbuild's postinstall runs esbuild-wasm)
 //     --build                              then vite build, twice; dist/'s sha1s compared with a native vite build's
 //                                          (the napi-wasm substitutes: rollup, rolldown, lightningcss)
+//     MAX_THREADS=<n>                      at most n worker_threads threads at once, as the SDK's hostExec.maxThreads
+//                                          (16 by default); unlimited without it
 //   node test/run.mjs --project <dir> <cmds.json>  commands of a project with its node_modules (npm install it natively
 //                                          first), in host mode and natively: exit codes and stdout compared.
 //                                          cmds.json: [{ name, args, env?, timeoutMs?, compare? }] (args after node,
@@ -38,6 +40,7 @@ function check(c, r) {
   else if (r.code !== (c.code ?? 0)) errs.push("exit code " + r.code + (r.signal ? " (" + r.signal + ")" : "") + ", expected " + (c.code ?? 0));
   if (c.stdout !== undefined && r.stdout !== c.stdout) errs.push("stdout " + JSON.stringify(r.stdout) + ", expected " + JSON.stringify(c.stdout));
   if (c.pageOut !== undefined && r.page !== c.pageOut) errs.push("page " + JSON.stringify(r.page) + ", expected " + JSON.stringify(c.pageOut));
+  if (c.sessions !== undefined && r.sessions !== c.sessions) errs.push("9P sessions left open " + r.sessions + ", expected " + c.sessions);
   // events: these of the Worker's messages, in this order (others may come between); absent: types never sent.
   let at = 0;
   for (const e of c.events ?? []) {
@@ -218,6 +221,13 @@ if (netMode) {
       else if (u.pathname === "/echo") res.writeHead(200, { ...cors, "content-type": "text/plain" }).end(Buffer.concat(chunks));
       else if (u.pathname === "/json") res.writeHead(200, { ...cors, "content-type": "application/json" }).end(JSON.stringify({ ok: true, n: 42 }));
       else if (u.pathname === "/big") res.writeHead(200, { ...cors, "content-type": "application/octet-stream", "content-length": big.length }).end(big);
+      // 2 MiB in 16 KiB writes 1 ms apart: the net Worker gets it in as many chunks, as from a registry.
+      else if (u.pathname === "/chunks") {
+        res.writeHead(200, { ...cors, "content-type": "application/octet-stream", "content-length": 128 * 16384 });
+        let i = 0;
+        const more = () => { if (i++ === 128) return res.end(); res.write(big.subarray(0, 16384)); setTimeout(more, 1); };
+        more();
+      }
       else res.writeHead(404, cors).end("not found");
     });
   });
@@ -229,7 +239,7 @@ if (netMode) {
 }
 // SOURCES=indexed: node-lib.json in the SDK's indexed form for every process (harness.js).
 const srcQ = process.env.SOURCES === "indexed" ? "sources=indexed" : "";
-const url0 = "http://localhost:" + server.address().port + (projectMode ? "/test/project.html" : npmMode ? "/test/npm.html?runs=" + (process.env.RUNS ?? 2) + "&args=" + encodeURIComponent(JSON.stringify(installArgs)) + (buildMode ? "&build=" + encodeURIComponent(JSON.stringify(BUILD)) + (process.env.BUILD_TIMEOUT ? "&buildTimeout=" + process.env.BUILD_TIMEOUT : "") : "") : "/test/page.html" + (netMode ? "?net=" + encodeURIComponent(origin) + (internet ? "" : "&internet=0") : "") + (process.env.ONLY ? (netMode ? "&" : "?") + "only=" + process.env.ONLY : "") + (process.env.TRACE ? (netMode || process.env.ONLY ? "&" : "?") + "debug=post" : ""));
+const url0 = "http://localhost:" + server.address().port + (projectMode ? "/test/project.html" : npmMode ? "/test/npm.html?runs=" + (process.env.RUNS ?? 2) + "&args=" + encodeURIComponent(JSON.stringify(installArgs)) + (buildMode ? "&build=" + encodeURIComponent(JSON.stringify(BUILD)) + (process.env.BUILD_TIMEOUT ? "&buildTimeout=" + process.env.BUILD_TIMEOUT : "") : "") + (process.env.MAX_THREADS ? "&maxThreads=" + process.env.MAX_THREADS : "") : "/test/page.html" + (netMode ? "?net=" + encodeURIComponent(origin) + (internet ? "" : "&internet=0") : "") + (process.env.ONLY ? (netMode ? "&" : "?") + "only=" + process.env.ONLY : "") + (process.env.TRACE ? (netMode || process.env.ONLY ? "&" : "?") + "debug=post" : ""));
 const url = srcQ ? url0 + (url0.includes("?") ? "&" : "?") + srcQ : url0;
 // ONLY=a,b: those cases.
 const only = process.env.ONLY?.split(",");
@@ -283,6 +293,7 @@ if (args[0] === "--serve") {
           if (!ok && b.code === 0) console.log("  host:\n" + b.dist + "\n  native:\n" + native.dist);
           if (!ok) failed++;
         }
+        if (results.threads?.max) console.log(name + " worker_threads threads: at most " + results.threads.max + " at once" + (Number.isFinite(results.threads.limit) ? " (limit " + results.threads.limit + ")" : ""));
         continue;
       }
       failed += report(name, expected, results);

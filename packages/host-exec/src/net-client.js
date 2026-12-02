@@ -7,6 +7,8 @@
 // README.md "Listening"): `listen(address, port)` -> { port, req } | { error: errno }, synchronous as in libuv.
 // The net Worker hands each connection to the port over as { type: "accept", id, port } (negative ids).
 const UV = { ECONNREFUSED: -111, ECONNRESET: -104 };
+// The realm's: node replaces globalThis.queueMicrotask with its own.
+const hostQueueMicrotask = globalThis.queueMicrotask;
 const IPV4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
 
 export function netClient(port, { warn = () => {}, listen = null, unlisten = () => {} } = {}) {
@@ -45,7 +47,7 @@ export function netClient(port, { warn = () => {}, listen = null, unlisten = () 
       const cb = c.tlsCb;
       c.tlsCb = null;
       if (m.error) warn(m.error);
-      cb?.(m.error ? { code: "ERR_WEBPOD_HOST_UNSUPPORTED", message: "webpod: " + m.error } : null, { alpn: c.alpn });
+      cb?.(m.error ? { code: "ERR_WEBPOD_HOST_UNSUPPORTED", message: "webpod: " + m.error } : null, { alpn: c.alpn, local: !!m.local, certs: m.certs ?? null });
     } else if (m.type === "data" || m.type === "end") {
       c.queue.push(m);
       c.flush();
@@ -82,11 +84,15 @@ export function netClient(port, { warn = () => {}, listen = null, unlisten = () 
     /**
      * A server on address:port (0: any free port). onconnection(peer, attach): attach(events) gives the
      * connection's stream, events as connect's but onconnect. Returns { port, close() } or { error: errno }.
+     * tls: { certs } of a TLS server (https, tls, http2's secure one), whose connections are plaintext: the net
+     * Worker lets a host client's TLS through to it, and to no other server of the pod's localhost, and gives the
+     * client its certificate chain (DER) to check.
      */
-    listen(address, portNo, onconnection) {
+    listen(address, portNo, onconnection, { tls = null } = {}) {
       if (!listen) return null;
       const r = listen(address, portNo);
       if (r.error) return { error: r.error };
+      if (tls) post({ type: "tls-listen", port: r.port, certs: tls.certs ?? null });
       const list = servers.get(r.port) ?? [];
       list.push(onconnection);
       servers.set(r.port, list);
@@ -137,7 +143,10 @@ export function netClient(port, { warn = () => {}, listen = null, unlisten = () 
         post({ type: "close", id });
       },
       pause: () => { c.paused = true; },
-      resume: () => { c.paused = false; c.flush(); },
+      // As uv_read_start, nothing is read before resume() returns: what was held goes to the process from a microtask
+      // of its own. Handed over at once, it reached JS in the middle of the read() that resumed the socket, and the
+      // tick queue ran there too when that JS was a microtask's (outside any callback:, undici's parser re-entered).
+      resume: () => { c.paused = false; if (c.queue.length) hostQueueMicrotask(() => c.flush()); },
       // ALPN: the net Worker speaks HTTP/1.1 to the process.
       startTLS: ({ servername, alpn = [] }, cb) => {
         if (alpn.length && !alpn.includes("http/1.1")) {

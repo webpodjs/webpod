@@ -19,7 +19,8 @@ const td = new TextDecoder();
 const IMPORT_CALL = /\bimport\s*\(/;
 /**
  * Edits [start, end, text] applied as from the end, one after the other (insertions at one place: the last one first),
- * in one pass: a module with many edits (an await rewritten is three) is not copied once per edit.
+ * in one pass: a module with many edits (an await rewritten is three) is not copied once per edit (pnpm 11's
+ * bundle: 26.5 s to load).
  */
 const applyFromEnd = (src, edits) => {
   const sorted = edits.map((e, i) => [e[0], e[1], e[2], i]).sort((a, b) => a[0] - b[0] || a[1] - b[1] || b[3] - a[3]);
@@ -112,7 +113,14 @@ Object.assign(impls, {
       }
     };
     const resolve = (specifier, parentURL, attributes) => {
-      if (!hooked()) return req("internal/modules/esm/resolve").defaultResolve(specifier, { parentURL }).url;
+      // A package substitutes.js REDIRECT names: the target's self-reference (boot.js redirectPackages).
+      const to = ctx.redirect?.(specifier, parentURL?.startsWith("file:") ? fileURLToPath(parentURL) : ctx.host.cwd + "/");
+      if (to) { specifier = to.specifier; parentURL = pathToFileURL(to.parent).href; }
+      if (!hooked()) {
+        const url = req("internal/modules/esm/resolve").defaultResolve(specifier, { parentURL }).url;
+        const by = url.startsWith("file:") && url.includes("/node_modules/") ? ctx.redirectPath?.(fileURLToPath(url)) : null;
+        return by ? req("internal/modules/esm/resolve").defaultResolve(by.specifier, { parentURL: pathToFileURL(by.parent).href }).url : url;
+      }
       const r = cascaded().resolveSync(specifier, parentURL, attributes ?? { __proto__: null });
       if (r.format != null) resolvedFormats.set(r.url, r.format);
       return r.url;
@@ -602,6 +610,13 @@ Object.assign(impls, {
         if ((n.type === "ImportDeclaration" || n.type === "ExportAllDeclaration" || n.type === "ExportNamedDeclaration") && n.source) {
           const attributes = n.attributes?.length ? Object.fromEntries(n.attributes.map((a) => [nameOf(a.key), a.value.value])) : undefined;
           edits.push([n.source.start, n.source.end, JSON.stringify(moduleUrl(canonical(resolve(n.source.value, url, attributes), attributes)))]);
+          // The attributes are Node's (the format they asked for is checked by its resolve and load): what the realm
+          // loads is our JavaScript (a JSON module's facade), which with { type: "json" } it would refuse. Removed text
+          // keeps its line breaks.
+          if (attributes) {
+            const close = src.indexOf("}", n.attributes[n.attributes.length - 1].end) + 1;
+            edits.push([n.source.end, close, src.slice(n.source.end, close).replace(/[^\n]/g, "")]);
+          }
         }
       }
       if (IMPORT_CALL.test(src)) {
@@ -686,8 +701,7 @@ Object.assign(impls, {
       try { ast = acorn().parse(src, { ecmaVersion: "latest", sourceType: "script", allowHashBang: true, allowReturnOutsideFunction: true, allowAwaitOutsideFunction: true }); } catch { return src; }
       const edits = [], made = (n) => functionCallee(n, parent, edits);
       walk().simple(ast, { ImportExpression: (n) => { edits.push([n.start, n.source.start, "__wp_import("]); if (parent) edits.push([n.source.end, n.source.end, ", " + parent]); }, NewExpression: made, CallExpression: made });
-      edits.sort((a, b) => b[0] - a[0] || b[1] - a[1]);
-      for (const [s, e, t] of edits) src = src.slice(0, s) + t + src.slice(e);
+      src = applyFromEnd(src, edits);
       return src;
     };
     const rewriteCJS = (src) => rewriteScript(src, "__filename");

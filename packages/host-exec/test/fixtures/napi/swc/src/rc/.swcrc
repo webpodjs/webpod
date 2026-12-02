@@ -1,0 +1,8 @@
+// Two configurations: the first for .tsx files, the other for the rest.
+[
+  { "test": "\\.tsx$", "jsc": { "parser": { "syntax": "typescript", "tsx": true }, "target": "es2017" } },
+  {
+    "jsc": { "parser": { "syntax": "typescript" }, "target": "es5", "transform": { "useDefineForClassFields": false } },
+    "module": { "type": "commonjs" }, /* a call's module replaces this one whole */
+  },
+]

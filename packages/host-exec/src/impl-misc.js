@@ -23,6 +23,17 @@ Object.assign(impls, {
     getCppHeapStatistics: () => ({}),
     setHeapSnapshotNearHeapLimit: () => {},
   }),
+  // ICU's default locale (navigator.language), as node takes it at start from the first of LC_ALL, LC_MESSAGES and LANG
+  // that is set: de_DE.UTF-8 is de-DE, C or POSIX en-US, an empty one und, none en-US. emscripten's environment asks for
+  // it (navigator.languages: @img/sharp-wasm32).
+  config: (ctx) => ({
+    getDefaultLocale: () => {
+      const v = ["LC_ALL", "LC_MESSAGES", "LANG"].map((k) => ctx.host.env[k]).find((x) => x !== undefined);
+      if (v === undefined) return "en-US";
+      const base = v.split(/[.@]/)[0], m = /^([a-zA-Z]{2,3})(?:_([a-zA-Z]{2}|\d{3}))?$/.exec(base);
+      return base === "C" || base === "POSIX" ? "en-US" : m ? m[1].toLowerCase() + (m[2] ? "-" + m[2].toUpperCase() : "") : "und";
+    },
+  }),
   // process.report: a minimal report of the guest (tools read the libc family from it, e.g. npm's
   // platform checks for optional dependencies). host.os.libc: { family: "glibc"|"musl", version }.
   report: (ctx) => {
@@ -70,6 +81,7 @@ Object.assign(impls, {
     const acf = (code, filename) => ctx.acf?.rewrite(code, { filename }) ?? code;
     // As node's old Module.wrap: the source's lines keep their numbers in error stacks (the Function constructor's
     // would be two lines down), only the first line's columns are shifted.
+    const kContext = ctx.privateSymbols.contextify_context_private_symbol, INTERNAL = Symbol("internal context");
     const compile = (params, code, filename) => {
       const head = "(function (" + params.join(", ") + ") { ";
       const make = (c) => evaluateAs(head + (c.startsWith("#!") ? "//" + c.slice(2) : c) + "\n})", filename, head.length);
@@ -109,15 +121,23 @@ Object.assign(impls, {
           const parent = typeof filename === "string" && filename.startsWith("/") ? JSON.stringify(filename) : undefined;
           if (IMPORT_CALL.test(code)) code = ctx.internalBinding("webpod_esm").rewriteScript(code, parent);
           this.code = acf(code, typeof filename === "string" && filename.startsWith("/") ? filename : undefined) + "\n//# sourceURL=" + filename;
+          this.internal = code === "this";
           // The key node's ESM loader registers dynamic import() callbacks under (esm/utils registerModule).
           if (hostDefinedOptionId !== undefined) this[ctx.privateSymbols.host_defined_option_symbol] = hostDefinedOptionId;
         }
         runInContext(contextified) {
-          if (contextified != null) throw ctx.unsupported?.("vm contexts") ?? new Error("vm contexts are not supported in host mode");
-          return (0, eval)(this.code);
+          if (contextified != null && !(this.internal && contextified[kContext] === INTERNAL)) throw ctx.unsupported?.("vm contexts") ?? new Error("vm contexts are not supported in host mode");
+          return contextified != null ? globalThis : (0, eval)(this.code);
         }
       },
-      makeContext: () => { throw ctx.unsupported("vm.createContext"); },
+      // node's internal/util getInternalGlobal, vm.runInNewContext("this", undefined, { contextName: "internal" }): another
+      // realm's RegExp for its side-effect-free calls (web streams' reader release: the end of every for await over a
+      // ReadableStream). Without vm contexts, this realm's: the one context, for that script only.
+      makeContext: (sandbox, name) => {
+        if (name !== "internal") throw ctx.unsupported("vm.createContext");
+        Object.defineProperty(sandbox, kContext, { value: INTERNAL });
+        return sandbox;
+      },
       startSigintWatchdog: () => {}, stopSigintWatchdog: () => false, watchdogHasPendingSigint: () => false,
     };
   },

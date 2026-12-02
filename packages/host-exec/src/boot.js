@@ -1,5 +1,6 @@
 // Boots Node's own lib on bindings of ours, in whatever realm this runs in (a Worker in the
 // browser, a vm context in the spike). Mirrors node.cc / node_realm.cc / node_builtins.cc.
+import { REDIRECT } from "./substitutes.js";
 // The realm's Function, taken before webpod_esm wraps the global one for user code.
 const BuiltinFunction = Function;
 
@@ -64,17 +65,33 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
   run(thread ? "internal/bootstrap/switches/is_not_main_thread" : "internal/bootstrap/switches/is_main_thread");
   run(thread ? "internal/bootstrap/switches/does_not_own_process_state" : "internal/bootstrap/switches/does_own_process_state");
   ctx.fatal = (err, fromPromise) => fatal(ctx, err, fromPromise);
-  // node's SelectLoadMode: -e/-p run internal/main/eval_string, else the main module.
+  // node's SelectLoadMode: --help runs internal/main/print_help, -e/-p internal/main/eval_string, else the main module.
   const start = () => {
-    const cli = parseNodeArgv(ctx.host.argv, ctx.internalBinding("options").getCLIOptionsInfo());
+    const info = ctx.internalBinding("options").getCLIOptionsInfo();
+    const env = thread ? { options: {} } : parseNodeOptions(ctx.host.env.NODE_OPTIONS, info);
+    const cli = parseNodeArgv(ctx.host.argv, info);
     ctx.host.argv = cli.argv;
     ctx.host.execArgv = cli.execArgv;
-    ctx.host.cli = { ...(ctx.host.cli ?? {}), ...cli.options };
-    acfFrame.enabled = acfOn(ctx.host.env, cli.main ? null : mainScript(ctx, cli.argv[1]));
+    // NODE_OPTIONS' options come first: the command line's then replace them, or follow them in a list (--require).
+    const options = { ...env.options };
+    for (const [k, v] of Object.entries(cli.options)) options[k] = Array.isArray(v) && Array.isArray(options[k]) ? [...options[k], ...v] : v;
+    ctx.host.cli = { ...(ctx.host.cli ?? {}), ...options };
+    // AsyncLocalStorage across await: not for --help (print_help would say the option it sets is "currently set").
+    acfFrame.enabled = !options["--help"] && acfOn(ctx.host.env, cli.main ? null : mainScript(ctx, cli.argv[1]));
     routeEsmLoader(ctx);
+    redirectPackages(ctx);
     ctx.loop.callback(() => {
+      if (env.error) { ctx.host.write(2, (ctx.host.argv[0] ?? "node") + ": " + env.error + "\n"); ctx.loop.exiting = true; ctx.host.exit(9); return; }
       if (!thread && !loadEnvFiles(ctx, cli.execArgv)) return;
-      run(thread ? "internal/main/worker_thread" : cli.main ?? mainId);
+      // node.cc's InitializeOncePerProcess: --version and --completion-bash print and exit before anything runs, once
+      // NODE_OPTIONS and the env files are read (an error there is exit 9 first).
+      if (!thread && (cli.options["--version"] || cli.options["--completion-bash"])) {
+        ctx.host.write(1, cli.options["--version"] ? process.version + "\n" : bashCompletion(info));
+        ctx.loop.exiting = true;
+        ctx.host.exit(0);
+        return;
+      }
+      run(thread ? "internal/main/worker_thread" : cli.options["--help"] ? "internal/main/print_help" : cli.main ?? mainId);
     });
   };
   return { ctx, start };
@@ -107,6 +124,79 @@ function markStackFrames(fn, id, names) {
  * entry, --import, import() from Node's own code) and eval (--input-type=module -e, evalModules) go to webpod_esm instead, and so does require(esm)
  * (loadESMFromCJS's importSyncForRequire: webpod_esm's synchronous graphs).
  */
+// substitutes.js REDIRECT: a bare specifier naming one of these packages, installed, or a path another resolver found
+// to one of its entry points, resolves to the same version of another package: the one installed where node finds it
+// from the first's directory, else the substitutes' cache's (fetched on first use, complete with its dependencies);
+// without it, as it is. CommonJS here (Module._resolveFilename), ES modules in webpod_esm's resolve (ctx.redirect,
+// ctx.redirectPath). The target resolves as its own self-reference ("exports", node's conditions). Only an exact
+// package name, or a path under node_modules/<name>/, is looked at: no loader hook on every resolution.
+function redirectPackages(ctx) {
+  const { Module } = ctx.requireBuiltin("internal/modules/cjs/loader");
+  const vfs = ctx.host.vfs;
+  const td = new TextDecoder();
+  const readJson = (p) => { try { const fd = vfs.open(p, 0, 0); try { return JSON.parse(td.decode(vfs.readAll(fd))); } finally { vfs.close(fd); } } catch { return null; } };
+  const found = (dir, name, version) => {
+    for (const nm of Module._nodeModulePaths(dir)) {
+      const pj = readJson(nm + "/" + name + "/package.json");
+      if (pj && (version === undefined || pj.version === version)) return { dir: nm + "/" + name, pj };
+    }
+    return null;
+  };
+  // A fetched copy only with its dependencies (FETCH installs them into its node_modules).
+  const complete = (dir) => (dir && Object.keys(readJson(dir + "/package.json")?.dependencies ?? {}).every((d) => found(dir, d)) ? dir : null);
+  const memo = new Map();
+  /** For the package REDIRECT names installed at `pkgDir` (its package.json `pj`): { name, dir, entries } or null. */
+  const targetOf = (r, pkgDir, pj) => {
+    if (!memo.has(pkgDir)) {
+      const to = found(pkgDir.slice(0, pkgDir.lastIndexOf("/node_modules/")) || "/", r.use, pj.version)?.dir ?? complete(ctx.host.wasmPackage?.(r.use, pj.version)?.dir) ?? null;
+      ctx.trace("redirect", r.name + "@" + pj.version + " -> " + (to ?? "(none)"));
+      // Its entry points (main, the "." export's targets): a path another resolver found (vite's) is redirected too.
+      const leaves = (x) => (typeof x === "string" ? [x] : x && typeof x === "object" ? Object.values(x).flatMap(leaves) : []);
+      const ex = pj.exports && (typeof pj.exports === "string" || Array.isArray(pj.exports) || !Object.keys(pj.exports).some((k) => k.startsWith(".")) ? pj.exports : pj.exports?.["."]);
+      const entries = new Set([pj.main ?? "index.js", ...leaves(ex)].map((p) => pkgDir + "/" + p.replace(/^\.\//, "")));
+      memo.set(pkgDir, to && { name: r.use, dir: to, entries });
+    }
+    return memo.get(pkgDir);
+  };
+  // A bare specifier from a module in fromDir, or a resolved path that is one of such a package's entry points.
+  const bySpecifier = (specifier, fromDir) => {
+    const r = REDIRECT.find((x) => x.name === specifier);
+    const from = r && found(fromDir, r.name);
+    return from ? targetOf(r, from.dir, from.pj) : null;
+  };
+  const byPath = (path) => {
+    for (const r of REDIRECT) {
+      const i = path.lastIndexOf("/node_modules/" + r.name + "/");
+      if (i < 0) continue;
+      const pkgDir = path.slice(0, i + 14 + r.name.length), pj = readJson(pkgDir + "/package.json");
+      const t = pj?.name === r.name && targetOf(r, pkgDir, pj);
+      if (t && t.entries.has(path)) return t;
+    }
+    return null;
+  };
+  const self = (t) => ({ id: t.dir + "/package.json", filename: t.dir + "/package.json", paths: Module._nodeModulePaths(t.dir) });
+  const resolveFilename = Module._resolveFilename;
+  Module._resolveFilename = function _resolveFilename(request, parent, isMain, options) {
+    if (REDIRECT.some((x) => x.name === request)) {
+      const dir = parent?.filename ? parent.filename.slice(0, parent.filename.lastIndexOf("/")) || "/" : options?.paths?.[0] ?? ctx.host.cwd;
+      const t = bySpecifier(request, dir);
+      if (t) return resolveFilename.call(this, t.name, self(t), isMain);
+    }
+    const path = resolveFilename.call(this, request, parent, isMain, options);
+    const t = typeof path === "string" && path.includes("/node_modules/") && byPath(path);
+    return t ? resolveFilename.call(this, t.name, self(t), isMain) : path;
+  };
+  /** For webpod_esm's resolve: the specifier and parent to resolve instead of (specifier, parent), or null. */
+  ctx.redirect = (specifier, parentPath) => {
+    const t = bySpecifier(specifier, parentPath.slice(0, parentPath.lastIndexOf("/")) || "/");
+    return t && { specifier: t.name, parent: t.dir + "/package.json" };
+  };
+  ctx.redirectPath = (path) => {
+    const t = path.includes("/node_modules/") && byPath(path);
+    return t && { specifier: t.name, parent: t.dir + "/package.json" };
+  };
+}
+
 function routeEsmLoader(ctx) {
   const esm = ctx.internalBinding("webpod_esm");
   const L = ctx.requireBuiltin("internal/modules/esm/loader");
@@ -184,6 +274,46 @@ function evalModules(ctx, esm) {
 const OPTION_NOOP = 0, OPTION_V8 = 1, OPTION_BOOLEAN = 2, OPTION_INTEGER = 3, OPTION_UINTEGER = 4, OPTION_STRING_LIST = 7;
 const EVAL_OPTIONS = new Set(["--eval", "--print", "-e", "-p"]);
 
+// A boolean option, and its --no- name as node's getCLIOptionsValues has it (process.noDeprecation reads --no-deprecation).
+const setBoolean = (options, key, value) => { options[key] = value; if (key.startsWith("--")) options["--no-" + key.slice(2)] = !value; };
+
+/**
+ * NODE_OPTIONS as node takes it (ParseNodeOptionsEnvVar, then its options): words at spaces, a double-quoted part one
+ * word (a backslash in it escapes the next character); they end at a word that is no option (node ignores the rest). An
+ * option node does not allow there (eval, envVarSettings, --) or without its value is an error. { options, error }: the
+ * options as parseNodeArgv's.
+ */
+export function parseNodeOptions(text, info) {
+  if (!text) return { options: {} };
+  const words = [];
+  let quoted = false, fresh = true;
+  for (let i = 0; i < text.length; i++) {
+    let c = text[i];
+    if (c === "\\" && quoted) { if (i + 1 === text.length) return { options: {}, error: "invalid value for NODE_OPTIONS (invalid escape)" }; c = text[++i]; }
+    else if (c === " " && !quoted) { fresh = true; continue; }
+    else if (c === '"') { quoted = !quoted; continue; }
+    if (fresh) { words.push(c); fresh = false; } else words[words.length - 1] += c;
+  }
+  if (quoted) return { options: {}, error: "invalid value for NODE_OPTIONS (unterminated string)" };
+  const options = {};
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (!w.startsWith("-") || w === "-") break;
+    const eq = w.startsWith("--") ? w.indexOf("=") : -1, raw = eq > 0 ? w.slice(0, eq) : w;
+    const name = info?.aliases.get(raw)?.[0] ?? raw;
+    const negated = !info?.options.has(name) && name.startsWith("--no-") && info?.options.get("--" + name.slice(5))?.type === OPTION_BOOLEAN;
+    const key = negated ? "--" + name.slice(5) : name, o = info?.options.get(key);
+    if (w === "--" || EVAL_OPTIONS.has(name) || o?.envVarSettings === 1) return { options: {}, error: raw + " is not allowed in NODE_OPTIONS" };
+    if (!o || o.type === OPTION_NOOP || o.type === OPTION_V8) continue;
+    if (o.type === OPTION_BOOLEAN) { setBoolean(options, key, !negated); continue; }
+    const value = eq > 0 ? w.slice(eq + 1) : words[++i];
+    if (!value || (eq < 0 && value.startsWith("-"))) return { options: {}, error: w + " requires an argument" };
+    if (o.type === OPTION_STRING_LIST) (options[key] ??= []).push(value);
+    else options[key] = o.type === OPTION_INTEGER || o.type === OPTION_UINTEGER ? Number(value) : value;
+  }
+  return { options };
+}
+
 /**
  * Splits a node command line as node's option parser does for what host mode supports:
  * node [options] [-e code | -p code | script] [args]. Unknown options before the script are kept in
@@ -219,7 +349,7 @@ export function parseNodeArgv(argv, info) {
       else options[name] = o.type === OPTION_INTEGER || o.type === OPTION_UINTEGER ? Number(value) : value;
       continue;
     }
-    if (o?.type === OPTION_BOOLEAN) { execArgv.push(a); options[negated ? "--" + name.slice(5) : name] = !negated; continue; }
+    if (o?.type === OPTION_BOOLEAN) { execArgv.push(a); setBoolean(options, negated ? "--" + name.slice(5) : name, !negated); continue; }
     if (a === "-e" || a === "--eval" || a === "-p" || a === "--print") {
       execArgv.push(a, rest[i + 1]);
       options["--eval"] = rest[++i] ?? "";
@@ -239,6 +369,14 @@ export function parseNodeArgv(argv, info) {
     else if (a === "--trace-require-module" && i + 1 < rest.length) { options["--trace-require-module"] = rest[++i]; execArgv.push(rest[i]); }
   }
   return { argv: [exec, ...rest.slice(i)], execArgv, options, main };
+}
+
+/** node_options.cc GetBashCompletion: `node --completion-bash`, of the options node knows. */
+function bashCompletion({ options, aliases }) {
+  const names = [...options.keys(), ...aliases.keys()].filter((k) => k[0] !== "[");
+  return "_node_complete() {\n  local cur_word options\n  cur_word=\"${COMP_WORDS[COMP_CWORD]}\"\n  if [[ \"${cur_word}\" == -* ]] ; then\n" +
+    "    COMPREPLY=( $(compgen -W '" + names.join(" ") + "' -- \"${cur_word}\") )\n    return 0\n  else\n    COMPREPLY=( $(compgen -f \"${cur_word}\") )\n" +
+    "    return 0\n  fi\n}\ncomplete -o filenames -o nospace -o bashdefault -F _node_complete node node_g\n";
 }
 
 /**

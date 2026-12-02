@@ -7,6 +7,7 @@
 //   LICENSE.node, THIRD_PARTY_NOTICES.md
 // Node's lib must be the image's node: node-version.json pins the version, the image and the source tarball;
 // the build fails when images/node/source (or node-fast's), the source tree or node-ref/bindings.json say otherwise.
+import { createHash } from "node:crypto";
 import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join, relative } from "node:path";
@@ -89,20 +90,32 @@ if (codecs.reason) {
 const b64 = (x) => (x ? JSON.stringify(x.toString("base64")) : "undefined");
 vendor += "const zlibInflateWasm = " + b64(codecs.zlib) + ";\nconst sha512Wasm = " + b64(codecs.sha512) + ";\n";
 
+
 // 4. host-node.js: the binding sources in one classic script (their imports are the shared scope).
 const strip = (s) => s.replace(/^export /gm, "").replace(/^import .*$/gm, "");
 const part = (f, block) => (block ? "{\n" : "") + strip(readFileSync(join(here, "src", f), "utf8")) + (block ? "\n}" : "");
-const impls = ["buffer", "fs", "misc", "vm", "types", "url", "os", "esm", "encoding", "crypto", "net", "http", "zlib", "proc", "messaging", "serdes", "worker", "signal", "tty", "fsevent", "napi", "wasi", "acf"];
+const impls = ["buffer", "fs", "misc", "vm", "types", "url", "os", "esm", "encoding", "crypto", "net", "http", "zlib", "proc", "messaging", "serdes", "worker", "signal", "tty", "fsevent", "napi", "wasi", "sqlite", "acf"];
 // 's WASI preview1 runner (node:wasi, impl-wasi.js) on the process's VFS (wasi-vfs.js); the substitutes' table.
 const wasi = "const WasiPreview1 = (() => {\n" + part("wasi-preview1.js") + "\nreturn { createWasi, WasiExit };\n})();\n" + part("wasi-vfs.js") + "\n";
 // The await rewrite's scan (acf-scan.js), its state its own.
 const acfScan = "const acfScan = (() => {\n" + part("acf-scan.js") + "\nreturn acfScan;\n})();\n";
-writeFileSync(join(dist, "host-node.js"), "self.HostNode = (() => {\n'use strict';\n" + vendor + wasi + part("substitutes.js") + part("stack-trace.js") + part("acf-rewrite.js") + acfScan + part("acf-frame.js") + part("boot.js") + part("bindings.js") + part("impls.js") + part("impl-loop.js")
+writeFileSync(join(dist, "host-node.js"), "self.HostNode = (() => {\n'use strict';\n" + vendor + wasi + part("substitutes.js") + part("esm-link.js") + part("stack-trace.js") + part("acf-rewrite.js") + acfScan + part("acf-frame.js") + part("boot.js") + part("bindings.js") + part("impls.js") + part("impl-loop.js")
   + impls.map((n) => part("impl-" + n + ".js", true)).join("\n") + "\nreturn { bootNode, makeBindingsFactory, impls, Loop, stackSources };\n})();\n");
 // The image's libc (process.report's header): npm installs the native optional dependencies of that one.
 writeFileSync(join(dist, "node-ref.js"), "self.NodeRef = " + JSON.stringify({ ...ref, libc: pin.libc }) + ";\n");
 
 // 5. The Worker and its modules.
+// SQLite's official wasm build as published (node:sqlite, 0.9 MB): a file of its own, which the controller fetches for a
+// process when it first opens a database (an asset: worker.js host.codecWasm). impl-sqlite.js implements this build's
+// imports (emscripten's syscalls), so another one is a deliberate change of SQLITE_WASM.
+const SQLITE_WASM = { file: "@sqlite.org/sqlite-wasm/sqlite3.wasm", sha256: "b8a92a19f441a90ff2339fe988fbe317c4adf3ed844096f12aee04aa72d58257" };
+const sqlite = readFileSync(createRequire(import.meta.url).resolve(SQLITE_WASM.file));
+const sqliteSum = createHash("sha256").update(sqlite).digest("hex");
+if (sqliteSum !== SQLITE_WASM.sha256) throw new Error(SQLITE_WASM.file + ": sha256 " + sqliteSum + ", expected " + SQLITE_WASM.sha256);
+writeFileSync(join(dist, "sqlite3.wasm"), sqlite);
+// brotli and zstd (about 0.8 and 0.5 MB): files of their own too, which the controller fetches for a process when it
+// first uses one (assets).
+for (const n of ["brotli", "zstd"]) if (codecs[n]) writeFileSync(join(dist, n + ".wasm"), codecs[n]);
 for (const f of ["worker.js", "p9-vfs.js", "pipe.js", "pipe.d.ts", "spawn-route.js", "substitutes.js", "ro-tree.js", "net-client.js", "unix-socket.js"]) copyFileSync(join(here, "src", f), join(dist, f));
 const abi = join(here, "../abi/dist");
 if (!existsSync(join(abi, "index.js"))) throw new Error("@webpodjs/abi is not built (npm run build -w @webpodjs/abi)");

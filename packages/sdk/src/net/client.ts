@@ -12,7 +12,11 @@ function toBytes(chunk: ArrayBuffer | Uint8Array): Uint8Array {
 
 const NULL_BODY = new Set([101, 103, 204, 205, 304]);
 
-/** Parses `http://localhost:PORT/path` (or 127.0.0.1) into port and origin-form target. */
+/**
+ * Parses `http://localhost:PORT/path` (or 127.0.0.1) into port and origin-form target. `https://localhost:PORT` is the
+ * same request (plaintext, as the page's connections are): a host process's TLS server takes it (docs/host-exec.md,
+ * "TLS servers"), a TLS server in the guest does not.
+ */
 export function guestTarget(url: string): { port: number; target: string } {
   let u: URL;
   try {
@@ -20,10 +24,10 @@ export function guestTarget(url: string): { port: number; target: string } {
   } catch {
     throw new WebPodError("EINVAL", `invalid URL: ${url}`);
   }
-  if (u.protocol !== "http:" || !["localhost", "127.0.0.1", "[::1]"].includes(u.hostname)) {
-    throw new WebPodError("EINVAL", `pod.fetch only reaches guest services at http://localhost:PORT, got ${url}`);
+  if ((u.protocol !== "http:" && u.protocol !== "https:") || !["localhost", "127.0.0.1", "[::1]"].includes(u.hostname)) {
+    throw new WebPodError("EINVAL", `pod.fetch only reaches guest services at http(s)://localhost:PORT, got ${url}`);
   }
-  return { port: u.port ? Number(u.port) : 80, target: u.pathname + u.search };
+  return { port: u.port ? Number(u.port) : u.protocol === "https:" ? 443 : 80, target: u.pathname + u.search };
 }
 
 /** Sends one HTTP request to a guest port through the net Worker. */

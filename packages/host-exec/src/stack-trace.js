@@ -68,9 +68,8 @@ export function parseStack(stack) {
     if (!m) continue;
     const [, async, rawName, where] = m;
     const f = { name: null, file: null, line: null, column: null, native: where === "[native code]", eval: rawName === "eval code", evalOrigin: undefined, toplevel: true, async: !!async };
-    // SpiderMonkey names an anonymous function after where it is (outer/<, a.b/<.c): V8 would not.
-    const name = rawName.replace(/\/<+$/, "").replace(/<+$/, "");
-    if (name && !TOP_LEVEL.has(name) && !/\/</.test(name)) f.name = name;
+    // SpiderMonkey names an anonymous function after where it is (outer/<, arrow<, a.b/<.c): V8 gives it no name.
+    if (rawName && !TOP_LEVEL.has(rawName) && !rawName.includes("<")) f.name = rawName;
     if (!f.native && where) {
       const l = LOCATION.exec(where);
       let file = l ? l[1] : where;
@@ -151,6 +150,8 @@ export function nameV8CallSites() {
     if (!src) return c;
     const line = c.getLineNumber();
     const over = {
+      // V8 names an anonymous function of eval code "eval": the CommonJS module wrapper is one here.
+      getFunctionName: () => { const n = c.getFunctionName(); return n === "eval" && c.isEval() ? null : n; },
       getFileName: () => src.name,
       getScriptNameOrSourceURL: () => src.name,
       isEval: () => false,
@@ -212,9 +213,12 @@ export function installStackTraces(callback) {
   const stackOf = (error, frames) => {
     // Read again while it is being formatted (by its formatter): what the engine has.
     if (formatting.has(error)) return undefined;
+    // Another error's, read while one is formatted (in Error.prepareStackTrace): V8's format, as V8 does then.
+    const nested = formatting.size > 0;
     formatting.add(error);
     try {
       const sites = frames.map((f) => new CallSite(f));
+      if (nested) return v8Format(error, sites);
       const make = callback?.();
       if (make) return make(globalThis, error, sites);
       return typeof NativeError.prepareStackTrace === "function" ? NativeError.prepareStackTrace(error, sites) : v8Format(error, sites);

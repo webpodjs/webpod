@@ -1,0 +1,13 @@
+[
+ {
+  "name": "next-dev-https",
+  "args": [
+   "driver.js",
+   "key"
+  ],
+  "env": {
+   "NEXT_TEST_WASM_DIR": "/workspace/app/node_modules/@next/swc-wasm-nodejs"
+  },
+  "timeoutMs": 600000
+ }
+]

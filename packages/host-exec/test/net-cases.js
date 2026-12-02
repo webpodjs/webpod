@@ -2,6 +2,7 @@
 // resolves to loopback (Chromium's resolver rules, WebKit's proxy) but host mode does not, as a real host would be.
 // INTERNET cases reach registry.npmjs.org (skipped with --no-internet).
 export const NETWORK = { routes: [{ host: "denied.test", via: "deny" }] };
+const lines = (...l) => l.join("\n") + "\n";
 
 export const netCases = (origin) => [
   { name: "net-lookup", args: ["-e", "const dns = require('dns'); dns.lookup('example.com', (e, a, f) => { dns.lookup('localhost', (e2, b) => console.log(/^198\\.18\\./.test(a), f, b)) })"], stdout: "true 4 127.0.0.1\n" },
@@ -14,6 +15,10 @@ export const netCases = (origin) => [
   { name: "net-loopback", args: ["-e", "require('http').get('http://127.0.0.1:9/', () => console.log('no')).on('error', (e) => console.log(e.code))"], stdout: "ECONNREFUSED\n" },
   { name: "net-raw-tcp", args: ["-e", "require('net').connect(5432, 'db.test').on('connect', function () { this.write('x') }).on('error', (e) => console.log(e.code))"], stdout: "ECONNRESET\n" },
   { name: "net-https-registry", internet: true, args: ["-e", "require('https').get('https://registry.npmjs.org/is-number', { headers: { accept: 'application/vnd.npm.install-v1+json' } }, (r) => { let s = ''; r.on('data', (d) => (s += d)).on('end', () => console.log(r.statusCode, JSON.parse(s).name)) }).on('error', (e) => console.log('error', e.code, e.message))"], stdout: "200 is-number\n" },
+  // fetch's body to its end, every way to read it (node's fetch is undici's: a web stream that ends releases its reader).
+  { name: "net-fetch-body", args: ["-e", "(async () => { const f = (p) => fetch('" + origin + "' + p); let n = 0; for await (const c of (await f('/big')).body) n += c.byteLength; console.log('for await', n); console.log('text', await (await f('/hello')).text()); console.log('json', JSON.stringify(await (await f('/json')).json())); console.log('arrayBuffer', (await (await f('/big')).arrayBuffer()).byteLength); const rd = (await f('/big')).body.getReader(); let m = 0; for (;;) { const { done, value } = await rd.read(); if (done) break; m += value.length } rd.releaseLock(); console.log('reader', m) })()"], stdout: "for await 5000000\ntext hello GET /hello\njson {\"ok\":true,\"n\":42}\narrayBuffer 5000000\nreader 5000000\n" },
+  // A thread's sockets are its own: the process's go on working once it has one (harness: one host socket per Worker).
+  { name: "net-thread-sockets", args: ["-e", "const { Worker } = require('worker_threads'); const get = (p) => new Promise((res) => require('http').get('" + origin + "' + p, { agent: false }, (r) => { r.resume(); r.on('end', () => res(r.statusCode)) }).on('error', (e) => res(e.code))); get('/hello').then((a) => { console.log('main', a); new Worker(\"require('http').get('" + origin + "/json', { agent: false }, (r) => { r.resume(); r.on('end', () => require('worker_threads').parentPort.postMessage(r.statusCode)) })\", { eval: true }).on('message', (m) => { console.log('thread', m); get('/hello').then((b) => console.log('main again', b)) }) })"], stdout: "main 200\nthread 200\nmain again 200\n" },
   { name: "net-fetch-registry", internet: true, args: ["-e", "fetch('https://registry.npmjs.org/is-number/7.0.0').then((r) => r.json()).then((j) => console.log(j.name, j.version, j.dist.integrity.slice(0, 7)))"], stdout: "is-number 7.0.0 sha512-\n" },
   // Servers: the page's connections (as pod.fetch and previews) reach a listening host process. `page`
   // is what the page does meanwhile, each step retried until the server answers; `pageOut` what it got.
@@ -30,11 +35,35 @@ export const netCases = (origin) => [
   // AsyncLocalStorage across a socket's callbacks: the client's response in the frame of the request, the server's
   // request handler in the root frame (impl-acf.js: a handle calls back in the frame it was made in).
   { name: "net-als-http", args: ["-e", script(alsHttp)], stdout: "server: - client: R1,R2 data: R1,R2\n" },
+  // TLS servers (M3): host mode does not do TLS (the page's connections are plaintext, the page's channel is
+  // what protects them): an https, tls or http2 (allowHTTP1) server takes them as TLS sockets with the handshake done
+  // (encrypted, ALPN http/1.1 when the server offers it).
+  { name: "net-listen-https", args: ["-e", tlsScript(listenHttps)], stdout: "listening 3011\n", page: [{ http: { port: 3011, target: "/s" } }], pageOut: "200 true http/1.1 GET /s" },
+  { name: "net-listen-http2-http1", args: ["-e", tlsScript(listenHttp2)], stdout: "listening 3012\n", page: [{ http: { port: 3012, target: "/h" } }], pageOut: "200 1.1 http/1.1 /h" },
+  { name: "net-listen-tls", args: ["-e", tlsScript(listenTls)], stdout: "secure true false\n", page: [{ http: { port: 3013, target: "/" } }], pageOut: "200 tls" },
+  // ... and a host TLS client of the pod's localhost: plaintext at both ends (the net Worker lets its TLS through).
+  { name: "net-loopback-https", args: ["-e", tlsScript(loopbackHttps)], stdout: "200 true from https\n" },
+  // A client that does TLS itself (the guest's: curl, a guest node) gets a failed handshake, and the server says why.
+  { name: "net-listen-tls-client-hello", args: ["-e", tlsScript(tlsClientHello)], stdout: "tlsClientError ERR_WEBPOD_HOST_UNSUPPORTED\nclient closed\n", stderr: /^webpod: a TLS client \(the guest's\?\) connected to a host mode TLS server/ },
+  //: the plaintext goes to a host process's TLS server only. Any other server of the pod's localhost (a proxy, a
+  // tunnel) would pass it on as it is: TLS to it is refused, and it never sees the plaintext.
+  { name: "net-loopback-tls-plain-server", args: ["-e", script(tlsToPlainServer)], stdout: "client ERR_WEBPOD_HOST_UNSUPPORTED\nserver saw the plaintext: false\n", stderr: /^webpod: unsupported: TLS to a server on the pod's localhost that is not a host process's TLS server/ },
+  // ... whose certificate its client checks as node does (the outputs are native node's): the chain against ca, the
+  // name; the server asked for a client certificate, which no client has.
+  { name: "net-loopback-https-verify", args: ["-e", tlsScript(loopbackVerify)], stdout: lines("noca error DEPTH_ZERO_SELF_SIGNED_CERT self-signed certificate", "ca 200 true null | false UNABLE_TO_GET_ISSUER_CERT", "mismatch error ERR_TLS_CERT_ALTNAME_INVALID Hostname/IP does not match certificate's altnames: Host: other.test. is not in the cert's altnames: DNS:localhost, IP Address:127.0.0.1", "insecure 200 false DEPTH_ZERO_SELF_SIGNED_CERT | false UNABLE_TO_GET_ISSUER_CERT", "ip 200 true null | false UNABLE_TO_GET_ISSUER_CERT") },
+  { name: "net-loopback-peer-certificate", args: ["-e", tlsScript(loopbackPeerCertificate)], stdout: lines('{"subject":{"CN":"localhost"},"issuer":{"CN":"localhost"},"subjectaltname":"DNS:localhost, IP Address:127.0.0.1","ca":true,"bits":256,"asn1Curve":"prime256v1","nistCurve":"P-256","valid_from":"Dec  1 22:31:56 2026 GMT","valid_to":"Nov  7 22:31:56 2126 GMT","fingerprint":"F9:64:92:DE:56:56:23:B4:21:96:68:BE:8D:C6:17:92:88:A9:2F:FC","fingerprint256":"C6:A4:B0:0C:C0:93:39:9B:8B:A2:5B:36:99:CA:CB:6D:45:71:A1:0D:F8:A9:36:0E:B5:DE:42:3A:7F:D5:40:65","fingerprint512":"EA:6E:A0:2B:82:02:82:B3:19:70:72:EF:8A:13:DD:C1:DC:61:2E:23:1E:1B:26:10:2B:39:EA:3D:BC:84:68:E8:D5:FC:F2:06:2F:73:2A:AF:1A:4A:12:9A:3D:FE:5A:61:90:84:82:66:BA:44:06:C7:EC:62:6E:5E:B4:E2:22:C3","serialNumber":"1C45CA6E075A397EA792A5503873547DF9CBEA2A"}', "415 65 true true") },
+  // A server that requires a client certificate (requestCert, rejectUnauthorized) fails every handshake.
+  { name: "net-loopback-client-cert-required", args: ["-e", tlsScript(clientCertRequired)], stdout: "server tlsClientError ERR_SSL_PEER_DID_NOT_RETURN_A_CERTIFICATE\nclient error\n" },
   { name: "net-listen-any-port", args: ["-e", script(listenAnyPort)], stdout: "true\n" },
-  // Data the net Worker held while the socket was stopped (its buffer full, nobody reading) arrives inside read()'s
-  // _read (readStart delivers it): node runs no nextTick in the middle of that read, which it would corrupt (yarn's
-  // TypeError at howMuchToRead: state.length below what the buffer holds).
+  // Data the net Worker held while the socket was stopped (its buffer full, nobody reading) comes after the read() that
+  // started the socket again (as uv_read_start, which reads nothing before it returns): node runs no nextTick in the
+  // middle of that read, which it would corrupt (yarn's TypeError at howMuchToRead: state.length below what the buffer
+  // holds), from a timer's callback or from a promise's (outside any callback;: undici's parser re-entered).
   { name: "net-held-data-ticks", args: ["-e", "const port = " + new URL(origin).port + "; const s = require('net').connect(port, 'hx.test', () => s.write('GET /big HTTP/1.1\\r\\nhost: hx.test:' + port + '\\r\\nconnection: close\\r\\n\\r\\n')); setTimeout(() => { let inRead = true; process.nextTick(() => console.log('nextTick', inRead ? 'ran inside read()' : 'ran after it')); const got = s.read(); inRead = false; console.log('read', got !== null); s.destroy(); }, 300)"], stdout: "read true\nnextTick ran after it\n" },
+  { name: "net-held-data-microtask", args: ["-e", "const port = " + new URL(origin).port + "; const s = require('net').connect(port, 'hx.test', () => s.write('GET /big HTTP/1.1\\r\\nhost: hx.test:' + port + '\\r\\nconnection: close\\r\\n\\r\\n')); setTimeout(() => Promise.resolve().then(() => { let inRead = true; process.nextTick(() => console.log('nextTick', inRead ? 'ran inside read()' : 'ran after it')); const got = s.read(); inRead = false; console.log('read', got !== null); s.destroy(); }), 300)"], stdout: "read true\nnextTick ran after it\n" },
+  // Fetches whose bodies are read one after another, the others' data held meanwhile: all of every one (undici's
+  // parser re-entered in a nextTick run inside read(), "terminated" with an AssertionError).
+  { name: "net-fetch-held-bodies", args: ["-e", "(async () => { const rs = await Promise.all(Array.from({ length: 8 }, () => fetch('" + origin + "/chunks'))); const out = []; for (const r of rs) { let n = 0; try { for await (const c of r.body) n += c.byteLength; out.push(n); } catch (e) { out.push(e.message + ' ' + (e.cause?.code ?? e.cause?.message ?? '')); } } console.log([...new Set(out)].join(', '), out.length) })()"], stdout: "2097152 8\n" },
 ];
 
 const script = (f) => "(" + f.toString() + ")()";
@@ -125,6 +154,91 @@ function loopbackHost() {
   const s = http.createServer((q, r) => r.end("from the pod's localhost")).listen(3010, () => {
     http.get("http://localhost:3010/", (r) => { let b = ""; r.on("data", (d) => (b += d)).on("end", () => { console.log(r.statusCode, b); s.close(); }); });
   });
+}
+
+// A self-signed certificate for localhost (EC P-256): what @vitejs/plugin-basic-ssl or mkcert would give a server.
+const KEY = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgRn7B9zVL5OplrL/L\nMQBADdAlF5i1TcgNX2m8hFExeP2hRANCAAS3Wz/QA7ySExFRTMUqshiwN7Sie3W7\nwRaGsi2hUIo3Y8EnH802DqugTxuxzJHTjAb2RYMsLmYL3OtCCq7T3RQZ\n-----END PRIVATE KEY-----";
+const CERT = "-----BEGIN CERTIFICATE-----\nMIIBmzCCAUGgAwIBAgIUHEXKbgdaOX6nkqVQOHNUffnL6iowCgYIKoZIzj0EAwIw\nFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIwMTIyMzE1NloYDzIxMjYxMTA3\nMjIzMTU2WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO\nPQMBBwNCAAS3Wz/QA7ySExFRTMUqshiwN7Sie3W7wRaGsi2hUIo3Y8EnH802Dqug\nTxuxzJHTjAb2RYMsLmYL3OtCCq7T3RQZo28wbTAdBgNVHQ4EFgQULKIKYQShggTm\nk3aLgGAv0ktRklUwHwYDVR0jBBgwFoAULKIKYQShggTmk3aLgGAv0ktRklUwDwYD\nVR0TAQH/BAUwAwEB/zAaBgNVHREEEzARgglsb2NhbGhvc3SHBH8AAAEwCgYIKoZI\nzj0EAwIDSAAwRQIgVK3q5udIRlT5YIEbvN5/WBcIt4zzUHFI6X+AnV+LKI8CIQDd\nb93xe/gnZ5nrW7B3TT5BzWV/Zh5glwj4zAZ0dkRYJw==\n-----END CERTIFICATE-----";
+const tlsScript = (f) => "(" + f.toString() + ")(" + JSON.stringify(KEY) + ", " + JSON.stringify(CERT) + ")";
+
+function listenHttps(key, cert) {
+  const s = require("https").createServer({ key, cert }, (q, r) => { r.end(q.socket.encrypted + " " + q.socket.alpnProtocol + " " + q.method + " " + q.url); s.close(); });
+  s.listen(3011, () => console.log("listening", s.address().port));
+}
+
+// vite's https server: http2's secure server with allowHTTP1, the page's HTTP/1.1 through its compatibility layer.
+function listenHttp2(key, cert) {
+  const s = require("http2").createSecureServer({ key, cert, allowHTTP1: true }, (q, r) => { r.end(q.httpVersion + " " + q.socket.alpnProtocol + " " + q.url); s.close(); });
+  s.listen(3012, () => console.log("listening", s.address().port));
+}
+
+function listenTls(key, cert) {
+  const s = require("tls").createServer({ key, cert }, (sock) => {
+    console.log("secure", sock.encrypted, sock.authorized);
+    sock.once("data", () => { sock.end("HTTP/1.1 200 OK\r\ncontent-length: 3\r\nconnection: close\r\n\r\ntls"); s.close(); });
+  });
+  s.listen(3013);
+}
+
+// An https server and a client of it in the pod (wait-on, a proxy, the app's own fetch of itself).
+function loopbackHttps(key, cert) {
+  const https = require("https");
+  const s = https.createServer({ key, cert }, (q, r) => r.end("from https")).listen(3014, () => {
+    https.get("https://localhost:3014/", { ca: cert }, (r) => { const ok = r.socket.authorized; let b = ""; r.on("data", (d) => (b += d)).on("end", () => { console.log(r.statusCode, ok, b); s.close(); }); });
+  });
+}
+
+function tlsClientHello(key, cert) {
+  const s = require("https").createServer({ key, cert }, () => {});
+  s.on("tlsClientError", (e) => { console.log("tlsClientError", e.code); s.close(); });
+  s.listen(3015, () => {
+    const c = require("net").connect(3015, "localhost", () => c.write(Buffer.from([0x16, 0x03, 0x01, 0x00, 0x05, 1, 0, 0, 1, 0])));
+    c.on("error", () => {}).on("close", () => console.log("client closed"));
+  });
+}
+
+function tlsToPlainServer() {
+  const s = require("net").createServer((c) => {
+    let got = "";
+    c.on("data", (d) => (got += d)).on("error", () => {}).on("close", () => { console.log("server saw the plaintext:", got.includes("secret")); s.close(); });
+  }).listen(3016, () => {
+    const t = require("tls").connect({ host: "localhost", port: 3016, rejectUnauthorized: false }, () => t.end("secret"));
+    t.on("error", (e) => console.log("client", e.code));
+  });
+}
+
+function loopbackVerify(key, cert) {
+  const https = require("https");
+  const s = https.createServer({ key, cert, requestCert: true, rejectUnauthorized: false }, (q, r) => r.end(q.socket.authorized + " " + q.socket.authorizationError)).listen(3017, async () => {
+    const get = (o) => new Promise((res) => https.get({ host: "localhost", port: 3017, agent: false, ...o }, (r) => { let b = ""; r.on("data", (d) => (b += d)).on("end", () => res(r.statusCode + " " + r.socket.authorized + " " + r.socket.authorizationError + " | " + b)); }).on("error", (e) => res("error " + e.code + " " + e.message)));
+    console.log("noca", await get({}));
+    console.log("ca", await get({ ca: cert }));
+    console.log("mismatch", await get({ ca: cert, servername: "other.test" }));
+    console.log("insecure", await get({ rejectUnauthorized: false }));
+    console.log("ip", await get({ host: "127.0.0.1", ca: cert }));
+    s.close();
+  });
+}
+
+function loopbackPeerCertificate(key, cert) {
+  const tls = require("tls");
+  const s = tls.createServer({ key, cert }, (c) => c.end()).listen(3018, () => {
+    const t = tls.connect({ host: "localhost", port: 3018, ca: cert }, () => {
+      const c = t.getPeerCertificate(true);
+      const { raw, pubkey, issuerCertificate, ...rest } = c;
+      console.log(JSON.stringify(rest));
+      console.log(raw.length, pubkey.length, issuerCertificate === c, t.authorized);
+      t.destroy();
+      s.close();
+    });
+  });
+}
+
+function clientCertRequired(key, cert) {
+  const https = require("https");
+  const s = https.createServer({ key, cert, requestCert: true }, (q, r) => r.end("in"));
+  s.on("tlsClientError", (e) => console.log("server tlsClientError", e.code));
+  s.listen(3019, () => https.get({ host: "localhost", port: 3019, ca: cert, agent: false }, () => console.log("got in")).on("error", () => { console.log("client error"); s.close(); }));
 }
 
 function listenAnyPort() {

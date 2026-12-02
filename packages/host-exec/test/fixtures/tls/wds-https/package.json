@@ -1,0 +1,1 @@
+{ "name": "fx-wds-https", "private": true, "devDependencies": { "webpack": "^5.0.0", "webpack-cli": "^6.0.0", "webpack-dev-server": "^5.0.0" } }

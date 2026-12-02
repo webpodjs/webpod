@@ -43,7 +43,7 @@ the guest otherwise. With a default pod it behaves as `node`.
 | `/usr/local/sbin/node` | the node shim: a symlink to the agent (`/.webpod/bin/webpod-agent`, its `node` entry, docs/agent-protocol.md "Host mode"), first in `PATH` where `node` has wrapper |
 | `/usr/libexec/webpod/node` | the guest's node, which the shim runs for what stays in the guest (`WEBPOD_NODE=guest`, fallbacks, no host): wrapper, with the same flags and `WEBPOD_NODE_FLAGS` |
 | `/usr/local/bin/node` | the binary, where it is in `node`: `process.execPath` of the guest's node, so its `fork()` stays there |
-| `/etc/webpod/host-exec.json` | the image's fallback table (`{ "guest": [pattern] }`, also for the node children of host processes, `npx vitest`, `npm test`): `next` (AsyncLocalStorage across `await`), `**/node-gyp/**` (native builds), `oxlint` (a native binding, `@oxlint/binding-*`, with no wasm32-wasi build). vitest (both pools: `fork()`'s IPC, and `worker_threads`), pnpm and yarn (a writable `$HOME` and `/tmp`; pnpm's worker pool) run on the host |
+| `/etc/webpod/host-exec.json` | the image's fallback table (`{ "guest": [pattern] }`, also for the node children of host processes, `npx vitest`, `npm test`): `next` (AsyncLocalStorage across `await`), `**/node-gyp/**` (native builds) and `oxlint` (a native binding, `@oxlint/binding-*`, with no wasm32-wasi build). vitest (both pools: `fork()`'s IPC, and `worker_threads`), jest (its test files in `vm` contexts), pnpm and yarn (a writable `$HOME` and `/tmp`; pnpm's worker pool) run on the host |
 
 `images/node-fast/shares` declares the host shares `webpod-home` and `webpod-tmp` (`webpod-build build --share`,
 build.json `shares`): host processes' `$HOME` and `/tmp`, 9P shares of the FS Worker that the SDK mounts at `/root`

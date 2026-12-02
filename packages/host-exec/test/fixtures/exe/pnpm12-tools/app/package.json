@@ -1,0 +1,19 @@
+{
+  "name": "compat-tools",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit -p .",
+    "build": "tsc -p .",
+    "bundle": "esbuild src/index.ts --bundle --platform=node --format=esm --outfile=dist/bundle.js",
+    "test": "vitest run",
+    "format": "prettier --check \"src/**/*.ts\" \"test/**/*.ts\""
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "prettier": "3.10.1",
+    "typescript": "5.9.3",
+    "vitest": "5.1.2"
+  }
+}

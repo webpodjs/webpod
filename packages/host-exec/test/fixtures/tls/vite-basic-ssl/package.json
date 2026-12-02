@@ -1,0 +1,1 @@
+{ "name": "fx-vite-basic-ssl", "private": true, "type": "module", "devDependencies": { "vite": "^7.0.0", "@vitejs/plugin-basic-ssl": "^2.0.0" } }

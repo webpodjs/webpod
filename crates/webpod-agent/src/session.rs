@@ -149,12 +149,21 @@ fn write_loop<W: Write>(mut writer: W, rx: Receiver<Outgoing>) {
 }
 
 /// Words after the version in Hello's agent string name optional behaviour (docs/agent-protocol.md).
-const FEATURES: &str = "ca-gate fs-replay fs-sync mount-bind host-exec host-listen";
+const FEATURES: &str = "ca-gate fs-replay fs-sync mount-bind host-exec host-listen kill";
 
 fn hello() -> GuestMsg {
+    // The kernel's pid_max: the host numbers its own processes above it (docs/agent-protocol.md).
+    let pid_max = std::fs::read_to_string("/proc/sys/kernel/pid_max")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .map(|n| format!(" pid-max={n}"))
+        .unwrap_or_default();
     GuestMsg::Hello {
         version: PROTOCOL_VERSION,
-        agent: format!("webpod-agent {} {FEATURES}", env!("CARGO_PKG_VERSION")),
+        agent: format!(
+            "webpod-agent {} {FEATURES}{pid_max}",
+            env!("CARGO_PKG_VERSION")
+        ),
     }
 }
 
@@ -351,6 +360,18 @@ fn handle(msg: HostMsg, procs: &Procs, watches: &Watches, out: &Out) {
             out.send(GuestMsg::HostListening { req, errno, port }).ok();
         }
         HostMsg::HostUnlisten { req } => listen::unlisten(req),
+        HostMsg::Kill {
+            req,
+            pid,
+            signal,
+            uid,
+        } => {
+            let errno = match sys::kill_as(pid, signal, uid) {
+                Ok(()) => 0,
+                Err(e) => e.raw_os_error().unwrap_or(libc::EINVAL),
+            };
+            out.send(GuestMsg::Killed { req, errno }).ok();
+        }
         // Off the session's thread: the connect to the guest's localhost may take a moment.
         HostMsg::HostConnect { req, port } => {
             let out = out.clone();
@@ -457,9 +478,12 @@ fn start(req: &SpawnRequest) -> io::Result<Started> {
             })
         }
         None => {
+            // A process group of its own: a Kill of -pid reaches what it starts too (a shell's
+            // children), and its `kill 0` not the agent.
             cmd.stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
+                .stderr(Stdio::piped())
+                .process_group(0);
             let mut child = cmd.spawn()?;
             let stdin = File::from(OwnedFd::from(child.stdin.take().unwrap()));
             let stdout = File::from(OwnedFd::from(child.stdout.take().unwrap()));

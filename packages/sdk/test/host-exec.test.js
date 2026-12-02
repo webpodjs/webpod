@@ -105,6 +105,24 @@ test("preflight or a backend without host sessions: unavailable, commands run in
   await b.pod.dispose();
 });
 
+test("host pids start above the guest's: at 32768, or past the pid_max its agent names", async () => {
+  const first = async (agent) => {
+    const be = backend();
+    if (agent) be.agent = agent;
+    await be.fs.mkdir("/workspace", { recursive: true });
+    const logs = [];
+    const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "mock", createWorker: hostWorkers().create, preflight: ok, onLog: (level, text) => logs.push(level + " " + text) } });
+    const p = pod.spawn("node", js(["exit", 0]));
+    await p.exit;
+    const pid = await p.pid;
+    await pod.dispose();
+    return [pid, logs.filter((l) => /pid_max/.test(l))];
+  };
+  assert.deepEqual(await first(null), [32768, []]);
+  assert.deepEqual(await first("webpod-agent 0.2.0 host-exec host-listen pid-max=4096"), [32768, []]);
+  assert.deepEqual(await first("webpod-agent 0.2.0 host-exec pid-max=40000 host-listen"), [40000, ["warn host-exec: the guest's pid_max is 40000, above 32768: host pids start at 40000"]]);
+});
+
 test("node runs on the host: output, exit code, env, cwd, pid, a session per process", async () => {
   const { pod, be } = await boot({ env: { BASE: "1" }, uid: 1000, gid: 1000 });
   assert.deepEqual(pod.hostExec.status, { node: "on", runners: ["node"] });
@@ -112,7 +130,8 @@ test("node runs on the host: output, exit code, env, cwd, pid, a session per pro
   assert.equal(p.runner, "host");
   const [stdout, stderr, st] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exit]);
   assert.deepEqual([stdout, stderr, st], ["a", "b", { code: 3, signal: null }]);
-  assert.ok((await p.pid) >= 300);
+  // Above every pid of the guest (its kernel's PID_MAX_LIMIT): never one of the guest's processes.
+  assert.ok((await p.pid) >= 32768);
   const info = JSON.parse((await pod.exec("node", js(["info"]), { env: { FOO: "bar" }, cwd: "/workspace/app" })).stdout);
   assert.equal(info.cwd, "/workspace/app");
   assert.equal(info.env.FOO, "bar");
@@ -286,7 +305,10 @@ test("listen: the net Worker takes the port, the agent holds it in the guest; un
     ["net-listen", "h1", 81],
     ["guest-listen", "::", 81, 1000],
     ["net-unlisten", "h1", 81],
-    // The process is gone: its host socket closes (the net Worker's listens with it), the guest's are released.
+    // The process is gone: its listens end at once on the net Worker (the port free for the next process), its host
+    // socket closes, the guest's are released.
+    ["net-unlisten", "h1", 5173],
+    ["net-unlisten", "h1", 45000],
     ["net-close", "h1"],
     ["guest-unlisten", 2],
     ["guest-unlisten", 3],
@@ -331,6 +353,34 @@ test("crypto: a process's WebCrypto calls run in order on the page, a call's res
   const aes = { name: "AES-GCM", iv: { hex: "00".repeat(12) } };
   const big = await small.pod.exec("node", js(["crypto", [{ op: "importKey", args: ["raw", { hex: "00".repeat(16) }, "AES-GCM", false, ["encrypt"]] }, { op: "encrypt", args: [aes, { ref: 0 }, { hex: "00".repeat(200) }] }]]));
   assert.deepEqual(JSON.parse(big.stdout), { error: { name: "NotSupportedError", message: "a WebCrypto result larger than hostExec.syncBufferBytes" } });
+  await small.pod.dispose();
+});
+
+test("assets: host-exec's wasm files next to the Worker, fetched by the page once; no other name, no URL of the process's", async (t) => {
+  const real = globalThis.fetch;
+  const asked = [];
+  let fail = true;
+  globalThis.fetch = async (url) => (asked.push(String(url)), fail ? new Response("", { status: 503 }) : new Response(String(url).includes("/big/") ? new Uint8Array(100) : new Uint8Array([0, 0x61, 0x73, 0x6d])));
+  t.after(() => (globalThis.fetch = real));
+  const logs = [];
+  const { pod } = await boot({ workerUrl: "https://x.example/hx/worker.js", sources: false, pool: 0, onLog: (level, text) => logs.push([level, text]) });
+  const run = async (...names) => (await pod.exec("node", js(...names.map((n) => ["asset", n])))).stdout.trim().split("\n");
+  // A failed request: an error (the binding falls back), asked again next time.
+  assert.deepEqual(await run("sqlite3.wasm"), [JSON.stringify({ error: "HTTP 503" })]);
+  assert.ok(logs.some(([level, text]) => level === "warn" && text === "host-exec: sqlite3.wasm: HTTP 503"), JSON.stringify(logs));
+  fail = false;
+  assert.deepEqual(await run("sqlite3.wasm", "sqlite3.wasm", "../sdk/index.js", "https://evil.example/x"), [
+    JSON.stringify({ size: 4 }) + " 0061736d",
+    JSON.stringify({ size: 4 }) + " 0061736d",
+    JSON.stringify({ error: "not an asset of host-exec's" }),
+    JSON.stringify({ error: "not an asset of host-exec's" }),
+  ]);
+  // The failed request and the one after it (npm's tree is asked for too).
+  assert.deepEqual(asked.filter((u) => u.endsWith(".wasm")), ["https://x.example/hx/sqlite3.wasm", "https://x.example/hx/sqlite3.wasm"]);
+  await pod.dispose();
+  // Bytes that do not fit in ctl: an error, not a process waiting for good.
+  const small = await boot({ workerUrl: "https://x.example/big/worker.js", sources: false, pool: 0, syncBufferBytes: 96 });
+  assert.deepEqual((await small.pod.exec("node", js(["asset", "sqlite3.wasm"]))).stdout, JSON.stringify({ error: "sqlite3.wasm is larger than hostExec.syncBufferBytes" }) + "\n");
   await small.pod.dispose();
 });
 
@@ -419,6 +469,14 @@ test("routeTopLevel", () => {
   assert.equal(routeTopLevel({ command: "npm", args: ["test"], env: { NODE_OPTIONS: "--watch" } }, ctx).reason, "node option --watch (NODE_OPTIONS)");
   assert.equal(routeTopLevel({ command: "npm", args: ["test"], env: { NODE_OPTIONS: "--experimental-vm-modules" } }, ctx).reason, "node option --experimental-vm-modules (NODE_OPTIONS)");
   assert.equal(routeTopLevel({ command: "node", args: ["a.js"], env: { NODE_OPTIONS: "-r ./x --enable-source-maps" } }, ctx).runner, "host");
+  // NODE_OPTIONS' words as node splits them (a quoted value is one), a word that is no option passed over.
+  assert.equal(routeTopLevel({ command: "node", args: ["a.js"], env: { NODE_OPTIONS: '--require "a b.js" --inspect' } }, ctx).reason, "node option --inspect (NODE_OPTIONS)");
+  assert.equal(routeTopLevel({ command: "node", args: ["a.js"], env: { NODE_OPTIONS: "word --inspect" } }, ctx).reason, "node option --inspect (NODE_OPTIONS)");
+  assert.equal(routeTopLevel({ command: "node", args: ["a.js"], env: { NODE_OPTIONS: '--require "a b.js" --no-warnings' } }, ctx).runner, "host");
+  // Options that print and exit: the host prints them (boot.js), on the command line; NODE_OPTIONS may not have them.
+  for (const args of [["--version"], ["-v"], ["--help"], ["-h", "a.js"], ["--completion-bash"]]) assert.equal(routeTopLevel({ command: "node", args }, ctx).runner, "host", args.join(" "));
+  assert.equal(routeTopLevel({ command: "node", args: ["--v8-options"] }, ctx).reason, "node option --v8-options");
+  assert.equal(routeTopLevel({ command: "node", args: ["a.js"], env: { NODE_OPTIONS: "--version" } }, ctx).reason, "node option --version (NODE_OPTIONS)");
 });
 
 test("the pool boots a Worker ahead; each process takes one and the pool refills", async () => {
@@ -479,6 +537,31 @@ test("a child's children end with it: an orphan would hold its Worker and slot f
   await pod.dispose();
 });
 
+test("a detached child does not end with its parent; it is reaped when it exits", async () => {
+  const { pod, workers } = await boot({ pool: 0, sources: false });
+  // top -> mid -> a detached child that exits after a while, and one that waits for stdin; mid exits once both run.
+  const detached = ["spawnNoWait", ["node", "-e", JSON.stringify([["sleep", 1000], ["exit", 0]])], { detached: true }];
+  const mid = { runner: "node", argv: ["node", "-e", JSON.stringify([detached, ["spawnNoWait", ["node", "-e", JSON.stringify([["cat"]])]], ["sleep", 400], ["exit", 0]])] };
+  const r = await pod.exec("node", js(["spawn", mid]));
+  assert.equal(JSON.parse(r.stdout.trim()).code, 0);
+  // top, mid and the waiting child end; the detached one goes on, then its exit ends its Worker.
+  await until(() => workers.made.length === 4 && workers.made.filter((w) => w.terminated).length === 3);
+  assert.ok(!workers.made[2].terminated);
+  await until(() => workers.made.every((w) => w.terminated));
+  await pod.dispose();
+});
+
+test("a detached child that ended before its parent reaped it is reaped when its parent ends", async () => {
+  const { pod, workers } = await boot({ pool: 0, sources: false });
+  // mid starts a detached child that exits at once and does not reap it (spawnNoWait), then exits itself.
+  const detached = ["spawnNoWait", ["node", "-e", JSON.stringify([["exit", 0]])], { detached: true }];
+  const mid = { runner: "node", argv: ["node", "-e", JSON.stringify([detached, ["sleep", 400], ["exit", 0]])] };
+  const r = await pod.exec("node", js(["spawn", mid]));
+  assert.equal(JSON.parse(r.stdout.trim()).code, 0);
+  await until(() => workers.made.length === 3 && workers.made.every((w) => w.terminated));
+  await pod.dispose();
+});
+
 test("kill ends the process and its children, and frees its Worker and session", async () => {
   const { pod, be, workers } = await boot({ pool: 0 });
   const p = pod.spawn("node", js(["spawn", { runner: "node", argv: ["node", ...js(["hang"])] }]));
@@ -487,6 +570,56 @@ test("kill ends the process and its children, and frees its Worker and session",
   assert.deepEqual(await p.exit, { code: null, signal: "SIGINT" });
   await until(() => workers.made.every((w) => w.terminated));
   await until(() => be.closed.length === 2);
+  await pod.dispose();
+});
+
+test("process.kill of another pid: the table's processes, none above the host pids, the guest's below (kill)", async () => {
+  const be = backend();
+  const calls = [];
+  be.killPid = async (pid, signal, uid) => {
+    calls.push([pid, signal, uid]);
+    return pid === 100 ? 0 : 1;
+  };
+  await be.fs.mkdir("/workspace", { recursive: true });
+  const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "mock", createWorker: hostWorkers().create, preflight: ok, uid: 1000 } });
+  const p = pod.spawn("node", js(["hang"]));
+  const other = await p.pid;
+  // another host process (checked, then signalled), a pid above the host ones nobody has, guest pids (kill(2) there
+  // with the caller's uid: 0, EPERM), -1 (EPERM: it would reach the agent).
+  const r = await pod.exec("node", js(["killPid", other, 0], ["killPid", 40000, 0], ["killPid", 100, 15], ["killPid", 200, 0], ["killPid", -1, 9], ["killPid", other, 15]));
+  assert.deepEqual(r.stdout.trim().split("\n").map((l) => JSON.parse(l).errno), [0, 3, 0, 1, 1, 0]);
+  assert.deepEqual(calls, [[100, 15, 1000], [200, 0, 1000]]);
+  assert.deepEqual(await p.exit, { code: null, signal: "SIGTERM" });
+  await pod.dispose();
+});
+
+test("a child killed before its Worker was up: kill(pid, 0) is ESRCH after its parent's kill; another's kill tells its parent", async () => {
+  const { pod } = await boot({ pool: 0 });
+  const hang = ["node", "-e", JSON.stringify([["hang"]])];
+  const own = await pod.exec("node", js(["spawnKill", hang, "own"]));
+  assert.equal(JSON.parse(own.stdout.trim()).errno, 3);
+  // Another process's kill of it: 0, and its parent hears of its end (child-exit), as of a running one.
+  const other = await pod.exec("node", js(["spawnKill", hang, "other"], ["await"]));
+  const [answer, told] = other.stdout.trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(answer.errno, 0);
+  assert.equal(told.type, "child-exit");
+  assert.equal(told.signal, "SIGTERM");
+  await pod.dispose();
+});
+
+test("guest-which: whether the guest has a program at one of its PATH's paths (else the spawn is ENOENT)", async () => {
+  const be = backend();
+  await be.fs.mkdir("/usr/bin", { recursive: true });
+  await be.fs.writeFile("/usr/bin/tool", "#!/bin/sh\n");
+  await be.fs.chmod("/usr/bin/tool", 0o755);
+  await be.fs.writeFile("/usr/bin/data", "x");
+  await be.fs.chmod("/usr/bin/data", 0o644);
+  const stat = be.fs.stat.bind(be.fs);
+  be.fs.stat = (p) => (p === "/locked/x" ? Promise.reject(Object.assign(new Error("denied"), { code: "EACCES" })) : stat(p));
+  await be.fs.mkdir("/workspace", { recursive: true });
+  const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "mock", createWorker: hostWorkers().create, preflight: ok } });
+  const r = await pod.exec("node", js(["guestWhich", ["/usr/local/bin/tool", "/usr/bin/tool"]], ["guestWhich", ["/usr/bin/data", "/usr/bin/none", "/usr/bin/tool/x"]], ["guestWhich", ["/locked/x"]], ["guestWhich", []]));
+  assert.deepEqual(r.stdout.trim().split("\n").map((l) => JSON.parse(l).found), [true, false, true, false]);
   await pod.dispose();
 });
 
@@ -503,6 +636,34 @@ test("children: host node and guest children, stdio over their ports", async () 
   assert.deepEqual([cat.code, cat.stdout], [0, "guest stdin"]);
   assert.ok(be.spawned.some((s) => s.command === "echo" && s.args.join(" ") === "from guest"));
   await pod.dispose();
+});
+
+test("a guest child's signals go to its process group (agents with kill), else to it", async () => {
+  const run = async (errno) => {
+    const be = backend();
+    const procs = [];
+    const spawn = be.spawn;
+    be.spawn = (req) => {
+      const p = spawn(req);
+      procs.push(p);
+      return p;
+    };
+    const calls = [];
+    be.killPid = async (pid, signal, uid) => {
+      calls.push([pid, signal, uid]);
+      if (errno === 0) for (const p of procs) if ((await p.pid) === -pid) await p.kill("SIGTERM");
+      return errno;
+    };
+    await be.fs.mkdir("/workspace", { recursive: true });
+    const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "mock", createWorker: hostWorkers().create, preflight: ok } });
+    const r = JSON.parse((await pod.exec("node", js(["spawn", { runner: "guest", file: "sleep", argv: ["sleep", "10"], kill: 100 }]))).stdout.trim());
+    const pid = await procs.at(-1).pid;
+    await pod.dispose();
+    return [r.signal, calls.map(([p, sig, uid]) => [p === -pid, sig, uid])];
+  };
+  assert.deepEqual(await run(0), ["SIGTERM", [[true, 15, 0]]]);
+  // ESRCH (an agent that made no group): the process itself.
+  assert.deepEqual(await run(3), ["SIGTERM", [[true, 15, 0]]]);
 });
 
 test("spawnSync: input, pipes and inherit, maxBuffer, timeout, guest children", async () => {

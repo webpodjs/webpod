@@ -93,6 +93,9 @@ const r = await pod.fetch("http://localhost:8000/api", { method: "POST", body: "
 const sock = await pod.net.connect(6379); // { readable, writable, abort() }; ECONNREFUSED if closed
 ```
 
+`pod.fetch("https://localhost:PORT/...")` sends the same request, plaintext as all the page's connections are: a
+host process's TLS server takes it (host mode, `docs/host-exec.md` "TLS servers"), a TLS server in the guest does not.
+
 Preview worker behaviour: absolute-path subresources and links of a preview document are routed to
 the same pod/port (by client id, then Referer); `Location` headers pointing at the guest are
 rewritten; requests ask the guest for identity encoding (synthetic responses are not decoded);

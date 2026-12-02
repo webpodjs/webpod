@@ -27,11 +27,13 @@ try {
   const host = await createHost({ files, dirs, network: net ? NETWORK : null, options: debug ? { debug } : null, cpus: 3 });
   const results = [];
   for (const c of list) {
+    // sessions: the 9P sessions its processes left open (each ends with its process).
+    const open0 = c.sessions !== undefined ? await host.sessions() : 0;
     const running = host.run({ argv: ["/usr/local/bin/node", ...c.args], env: c.env, cwd: "/workspace/" + c.name, stdin: c.stdin ?? null, shim: c.shim ?? null });
     const page = c.page ? pageSteps(host, c.page) : null;
     const t0 = host.traces.length;
     const r = await running;
-    results.push({ name: c.name, ...r, ...(page ? { page: await page } : {}), ...(debug ? { traces: host.traces.slice(t0) } : {}) });
+    results.push({ name: c.name, ...r, ...(page ? { page: await page } : {}), ...(debug ? { traces: host.traces.slice(t0) } : {}), ...(c.sessions !== undefined ? { sessions: (await host.sessions()) - open0 } : {}) });
     out.textContent = results.map((x) => x.name + " " + x.code + " " + x.ms + " ms").join("\n");
   }
   host.close();

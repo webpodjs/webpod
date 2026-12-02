@@ -602,6 +602,9 @@ async function bootEngine(
       return ready.hostListen;
     },
     hostMode: ready.hostMode,
+    get killPid() {
+      return ready.killPid;
+    },
     installCa: (pem) => ready.installCa(pem),
     notifyChanges: (changes) => ready.notifyChanges(changes),
     sync: () => ready.sync(),

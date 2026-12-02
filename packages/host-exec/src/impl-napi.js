@@ -1,9 +1,13 @@
 // process.dlopen (design §10): a native addon cannot load in host mode, so known napi-rs / wasm-bindgen
-// addons are replaced by the same version of their wasm build (substitutes.js NAPI, fetched into its cache on
-// first use: host.wasmPackage); any other .node is HostUnsupported. The user's node_modules and lockfile stay
-// untouched, so regular node still loads the native .node.
+// addons are replaced by the same version of their wasm build (substitutes.js NAPI, and any napi-rs platform
+// package's <name>-wasm32-wasi: napiRsWasm), found next to the addon in node_modules or fetched into the cache on first
+// use (host.wasmPackage); any other .node is HostUnsupported. All of it is synchronous, in dlopen: a substitute that
+// loads leaves the process on the host whatever it did before (an addon required lazily, after a server listens or
+// output was written, would otherwise end with 70). The user's node_modules and lockfile stay untouched, so regular
+// node still loads the native .node.
 import { impls } from "./impls.js";
-import { NAPI } from "./substitutes.js";
+import { NAPI, NAPI_THREADS_NODE, napiRsWasm } from "./substitutes.js";
+import { linkModule } from "./esm-link.js";
 
 const base = impls.process_methods;
 impls.process_methods = (ctx, b, ref) => {
@@ -12,20 +16,83 @@ impls.process_methods = (ctx, b, ref) => {
   const vfs = ctx.host.vfs;
   const td = new TextDecoder();
   const readText = (path) => { const fd = vfs.open(path, 0, 0); try { return td.decode(vfs.readAll(fd)); } finally { vfs.close(fd); } };
+  const readJson = (path) => { try { return JSON.parse(readText(path)); } catch { return null; } };
+  const dirOf = (p) => p.slice(0, p.lastIndexOf("/")) || "/";
   const fail = (filename, why) => {
     const e = ctx.unsupported?.("native addon " + filename + ": " + why) ?? new Error("webpod: native addon " + filename + " cannot load in host mode: " + why + " (WEBPOD_NODE=guest runs it on regular node)");
     e.code ??= "ERR_DLOPEN_FAILED";
     return e;
   };
-  out.dlopen = (module, filename) => {
+  // The package the addon is in: the nearest package.json above it, inside node_modules.
+  const ownerOf = (filename) => {
+    for (let d = dirOf(filename); d.includes("/node_modules/"); d = dirOf(d)) {
+      const pj = readJson(d + "/package.json");
+      if (pj?.name) return { dir: d, pj };
+    }
+    return null;
+  };
+  // <pkg>@<version> installed where node would find it from dir (npm installs a wasm32-wasi build that has no "cpu"
+  // field, @tailwindcss/oxide-wasm32-wasi with its bundled runtime), else null.
+  const installed = (dir, pkg, version) => {
+    for (let d = dir; ; d = dirOf(d)) {
+      const at = (d === "/" ? "" : d) + "/node_modules/" + pkg;
+      if (readJson(at + "/package.json")?.version === version) return at;
+      if (d === "/") return null;
+    }
+  };
+  // What replaces the addon: { pkg, version, entry, loader } or { reason }.
+  const substituteOf = (filename) => {
+    const owner = ownerOf(filename);
     const hit = NAPI.find(([re]) => re.test(filename));
-    if (!hit) throw fail(filename, "no wasm substitute");
-    const [, pkg, entry, loader] = hit;
-    const { version } = JSON.parse(readText(filename.slice(0, filename.lastIndexOf("/")) + "/package.json"));
-    const got = ctx.host.wasmPackage(pkg, version);
-    if (!got.dir) throw fail(filename, got.reason);
-    const path = got.dir + "/" + entry;
-    module.exports = loader === "napi-rs" ? loadNapiRs(ctx, Module(), path, readText) : loader === "lightningcss" ? loadLightningcss(ctx, Module(), path, readText) : Module()._load(path, null, false);
+    if (hit) {
+      const [, pkg, entry, loader] = hit;
+      if (!pkg && loader) return { loader };
+      if (!pkg) return { reason: "no wasm substitute (the package loads its own wasm build)" };
+      const version = readJson(dirOf(filename) + "/package.json")?.version ?? owner?.pj.version;
+      return version ? { pkg, version, entry, loader, from: dirOf(filename) } : { reason: "no version for " + filename };
+    }
+    const pkg = owner && napiRsWasm(owner.pj.name);
+    if (!pkg) return { reason: "no wasm substitute" };
+    return { pkg, version: owner.pj.version, loader: "napi-rs", from: owner.dir };
+  };
+  // How a napi-rs substitute runs its wasm threads (NAPI_THREADS): WEBPOD_NAPI_THREADS=web|node for all of them.
+  const threadsOf = (pkg) => ctx.host.env.WEBPOD_NAPI_THREADS || (NAPI_THREADS_NODE.includes(pkg) ? "node" : "web");
+  out.dlopen = (module, filename) => {
+    const sub = substituteOf(filename);
+    if (sub.reason) throw fail(filename, sub.reason);
+    // A binding written here, on host mode's own APIs (no package to fetch).
+    if (sub.loader === "parcel-watcher") { module.exports = parcelWatcherBinding(ctx); return; }
+    // A project that declares swc wasm plugins, which @swc/wasm cannot run: to the guest now, before anything of the
+    // program's happened (vite's plugin-react-swc transforms after its server listens: a fallback then ends with 70),
+    // and not as an error @swc/core's loader would catch (forceFallback; after a side effect, in a thread or a child
+    // with IPC, the error).
+    const plugins = sub.loader === "swc" && swcPluginsDeclared(ctx, readText);
+    if (plugins) {
+      ctx.host.forceFallback?.("@swc/core's wasm plugins (" + plugins + ") with @swc/wasm");
+      throw fail(filename, "the project's swc wasm plugins (" + plugins + ")");
+    }
+    let dir = installed(sub.from, sub.pkg, sub.version);
+    if (!dir) {
+      const got = ctx.host.wasmPackage(sub.pkg, sub.version);
+      if (!got.dir) throw fail(filename, got.reason);
+      dir = got.dir;
+    }
+    const entry = sub.entry ?? readJson(dir + "/package.json")?.main;
+    if (!entry) throw fail(filename, sub.pkg + "@" + sub.version + " has no main");
+    const path = dir + "/" + entry.replace(/^\.\//, "");
+    ctx.host.trace?.("napi", filename + " -> " + path);
+    if (sub.loader === "napi-rs" && !/\.wasi\.cjs$/.test(path)) throw fail(filename, sub.pkg + "@" + sub.version + "'s main is not a napi-rs node loader (" + entry + ")");
+    try {
+      module.exports = sub.loader === "napi-rs" ? loadNapiRs(ctx, Module(), path, readText, readJson, threadsOf(sub.pkg) === "node")
+        : sub.loader === "lightningcss" ? loadLightningcss(ctx, Module(), path, readText)
+        : sub.loader === "swc" ? swcBinding(ctx, loadWasmBindgen(ctx, Module(), path, readText, "wasm_bg.wasm"))
+        : Module()._load(path, null, false);
+    } catch (e) {
+      // A loader that is not what loadNapiRs knows, or a thread script it cannot link: the program goes to regular
+      // node (not a crash of the program's).
+      if (e?.webpodSubstitute) throw fail(filename, e.message);
+      throw e;
+    }
   };
   return out;
 };
@@ -61,35 +128,267 @@ function loadLightningcss(ctx, Module, path, readText) {
   return compilePatched(ctx, Module, path, src);
 }
 
+// A wasm-bindgen node module (wasm-pack's nodejs target: wasm.js reads <name>_bg.wasm and instantiates it at load),
+// with its Module from the shared cache.
+function loadWasmBindgen(ctx, Module, path, readText, wasmFile) {
+  let src = readText(path);
+  const read = "const bytes = require('fs').readFileSync(path);\n\nconst wasmModule = new WebAssembly.Module(bytes);";
+  if (!src.includes(read)) return Module._load(path, null, false);
+  const dir = path.slice(0, path.lastIndexOf("/"));
+  globalThis[Symbol.for("webpod.napi.module")] = (read) => wasmModuleOf(ctx, dir + "/" + wasmFile, read);
+  src = src.replace(read, "const wasmModule = globalThis[Symbol.for(\"webpod.napi.module\")](() => require('fs').readFileSync(path));\n\n");
+  return compilePatched(ctx, Module, path, src);
+}
+
+// Where the project (the cwd and up) declares swc wasm plugins, or null: .swcrc's jsc.experimental.plugins, a vite
+// config or package.json naming a plugin package (@swc/plugin-*, swc-plugin-*: plugin-react-swc's plugins option).
+function swcPluginsDeclared(ctx, readText) {
+  const read = (p) => { try { return readText(p); } catch { return null; } };
+  const PKG = /@swc\/plugin-|swc-plugin-/;
+  for (let d = ctx.host.cwd; ; d = d.slice(0, d.lastIndexOf("/")) || "/") {
+    const at = d === "/" ? "" : d;
+    const rc = read(at + "/.swcrc");
+    if (rc && /"plugins"\s*:\s*\[\s*\[/.test(rc)) return at + "/.swcrc";
+    const pj = read(at + "/package.json");
+    if (pj) {
+      for (const n of ["vite.config.js", "vite.config.mjs", "vite.config.cjs", "vite.config.ts", "vite.config.mts", "vite.config.cts"]) if (PKG.test(read(at + "/" + n) ?? "")) return at + "/" + n;
+      try { const j = JSON.parse(pj); if (Object.keys({ ...j.dependencies, ...j.devDependencies }).some((k) => PKG.test(k))) return at + "/package.json"; } catch {}
+      return null;
+    }
+    if (d === "/") return null;
+  }
+}
+
+// Options of a .swcrc that the call's replace whole rather than merge into (swc's Option fields, enums among them):
+// the others are merged field by field, the call's over the .swcrc's.
+const SWCRC_LEAVES = new Set(["env", "module", "minify", "sourceMaps", "isModule", "jsc.parser", "jsc.minify", "jsc.paths", "jsc.transform.optimizer", "jsc.transform.constModules"]);
+const swcMerge = (base, over, at = "") => {
+  if (over == null) return base;
+  if (base == null || typeof base !== "object" || typeof over !== "object" || Array.isArray(base) || Array.isArray(over) || SWCRC_LEAVES.has(at)) return over;
+  const out = { ...base };
+  for (const [k, v] of Object.entries(over)) out[k] = swcMerge(base[k], v, at ? at + "." + k : k);
+  return out;
+};
+// JSON with comments and trailing commas, as swc reads a .swcrc.
+const jsonc = (text) => JSON.parse(text.replace(/("(?:[^"\\]|\\.)*")|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, (m, s) => s ?? "").replace(/("(?:[^"\\]|\\.)*")|,(\s*[}\]])/g, (m, s, close) => s ?? close));
+
+// @swc/core's binding (its binding.d.ts) on the same version of @swc/wasm: swc's own build for wasm, the same
+// compiler with its options as an object instead of JSON in a Buffer, and no file system (transformFile and parseFile
+// read the file here, and the .swcrc). What it does not have (bundle, analyze, wasm plugins; jsc.baseUrl and jsc.paths,
+// which need the files they map to) is HostUnsupported: a fallback.
+function swcBinding(ctx, wasm) {
+  const fs = ctx.requireBuiltin("fs"), nodePath = ctx.requireBuiltin("path");
+  const unsupported = (what) => { throw ctx.unsupported?.("@swc/core's " + what + " with @swc/wasm") ?? new Error("webpod: @swc/core's " + what + " is not supported in host mode"); };
+  // A .swcrc's config for the file (swc's Rc::into_config): of an array the first entry whose test matches the name
+  // and whose exclude does not, without them.
+  const configFor = (rc, filename) => {
+    const matches = (c) => {
+      const re = (p) => [].concat(p ?? []).map((s) => new RegExp(s));
+      return (!re(c.test).length || re(c.test).some((r) => r.test(filename))) && !re(c.exclude).some((r) => r.test(filename));
+    };
+    const strip = ({ test, exclude, $schema, ...c }) => c;
+    if (Array.isArray(rc)) {
+      if (filename == null) return {};
+      const c = rc.find(matches);
+      if (!c) throw new Error(".swcrc exists but not matched");
+      return strip(c);
+    }
+    if (filename != null && !matches(rc)) throw new Error("cannot process file because it's ignored by .swcrc");
+    return strip(rc);
+  };
+  // The options @swc/core's binding goes by (swc's read_config), which @swc/wasm reads no file for: for a file that
+  // exists, unless swcrc is false, the first .swcrc from its directory up to root (the working directory; past it with
+  // rootMode "upward"), over configFile's; else configFile's; the call's options over them. Without cwd and swcrcRoots,
+  // which @swc/wasm does not take.
+  const json = (buf) => (buf == null ? {} : JSON.parse(String(buf)));
+  const options = (buf, filename) => {
+    let o = json(buf);
+    const { cwd, swcrcRoots, swcrc, configFile, ...call } = o ?? {};
+    const load = (file) => { try { return jsonc(fs.readFileSync(file, "utf8")); } catch (e) { throw new Error("failed to read .swcrc file for input file at `" + filename + "`: " + e.message); } };
+    let base = typeof configFile === "string" ? configFor(load(configFile), filename) : null;
+    if (filename != null && swcrc !== false) {
+      // From the file's real path, as swc does (a name that is no file has no .swcrc).
+      const real = (p) => { try { return fs.realpathSync(p); } catch { return null; } };
+      const file = real(filename), root = real(nodePath.resolve(call.root ?? "."));
+      for (let dir = file && nodePath.dirname(file); dir; ) {
+        const rc = nodePath.join(dir, ".swcrc");
+        if (fs.existsSync(rc)) {
+          base = swcMerge(base, configFor(load(rc), filename));
+          break;
+        }
+        const up = nodePath.dirname(dir);
+        if ((dir === root && call.rootMode !== "upward") || up === dir) break;
+        dir = up;
+      }
+    }
+    o = { ...swcMerge(base ?? {}, call), swcrc: false };
+    if (o.jsc?.experimental?.plugins?.length) unsupported("wasm plugins (jsc.experimental.plugins)");
+    if (o.jsc?.baseUrl || (o.jsc?.paths && Object.keys(o.jsc.paths).length)) unsupported("jsc.baseUrl and jsc.paths");
+    return o;
+  };
+  // A Program as stringifyProgram gives it: the Program, or { program, sourceContext }.
+  const program = (json) => { const p = JSON.parse(json); return p && typeof p === "object" && !p.type && p.program ? p.program : p; };
+  const input = (src, isModule) => (isModule ? program(src) : String(src));
+  const file = (path) => fs.readFileSync(path, "utf8");
+  // The file name the .swcrc is looked for from: the options' (@swc/core sets transformFile's to its path).
+  const named = (o) => json(o)?.filename;
+  return {
+    getTargetTriple: () => "wasm32-unknown-unknown",
+    initCustomTraceSubscriber: () => {},
+    newMangleNameCache: () => ({}),
+    transform: async (src, isModule, o) => wasm.transform(input(src, isModule), options(o, named(o))),
+    transformSync: (src, isModule, o) => wasm.transformSync(input(src, isModule), options(o, named(o))),
+    transformFile: async (path, isModule, o) => wasm.transform(file(path), options(o, named(o))),
+    transformFileSync: (path, isModule, o) => wasm.transformSync(file(path), options(o, named(o))),
+    parse: async (src, o) => JSON.stringify(await wasm.parse(String(src), json(o))),
+    parseSync: (src, o) => JSON.stringify(wasm.parseSync(String(src), json(o))),
+    parseFile: async (path, o) => JSON.stringify(await wasm.parse(file(path), json(o))),
+    parseFileSync: (path, o) => JSON.stringify(wasm.parseSync(file(path), json(o))),
+    print: async (ast, o) => wasm.print(program(ast), options(o)),
+    printSync: (ast, o) => wasm.printSync(program(ast), options(o)),
+    // extras.mangleNameCache (experimental): not kept between calls.
+    minify: async (code, o, isJson) => wasm.minify(isJson ? JSON.parse(String(code)) : String(code), json(o)),
+    minifySync: (code, o, isJson) => wasm.minifySync(isJson ? JSON.parse(String(code)) : String(code), json(o)),
+    bundle: async () => unsupported("bundle (spack)"),
+    analyze: async () => unsupported("experimental_analyze"),
+    Compiler: class Compiler {},
+  };
+}
+
+// @parcel/watcher's binding (its index.js wraps it: wrapper.js) on this process's fs.watch, which follows the 9P
+// server's change events. @parcel/watcher-wasm is the wrapped API on an fs of its own, no binding. Events
+// are batched as the native backend's are (one call per batch, a path once: create then delete is nothing, delete
+// then create an update); a snapshot is the tree's files with their mtime and size.
+function parcelWatcherBinding(ctx) {
+  const fs = ctx.requireBuiltin("fs"), path = ctx.requireBuiltin("path");
+  const BATCH_MS = 50;
+  // ignorePaths are absolute; an ignoreGlobs regular expression matches a path under dir relative to it, whole (the
+  // native watcher's regex_match).
+  const filter = (dir, opts) => {
+    const paths = opts?.ignorePaths ?? [], globs = (opts?.ignoreGlobs ?? []).map((g) => new RegExp("^(?:" + g + ")$"));
+    return (p) => paths.some((x) => p === x || p.startsWith(x + "/")) || (p.startsWith(dir + "/") && globs.some((r) => r.test(p.slice(dir.length + 1))));
+  };
+  const walk = (dir, ignored, out = new Map()) => {
+    let list;
+    try { list = fs.readdirSync(dir, { withFileTypes: true }); } catch { return out; }
+    for (const d of list) {
+      const p = dir + "/" + d.name;
+      if (ignored(p)) continue;
+      if (d.isDirectory()) { out.set(p, "d"); walk(p, ignored, out); }
+      else { try { const st = fs.statSync(p); out.set(p, st.mtimeMs + ":" + st.size); } catch {} }
+    }
+    return out;
+  };
+  const subs = [];
+  return {
+    subscribe(dir, fn, opts) {
+      const ignored = filter(dir, opts);
+      let pending = new Map(), timer = null;
+      const flush = () => {
+        timer = null;
+        const events = [...pending].filter(([, t]) => t).map(([p, type]) => ({ path: p, type }));
+        pending = new Map();
+        if (events.length) fn(null, events);
+      };
+      const merge = (p, type) => {
+        const prev = pending.get(p);
+        pending.set(p, prev === "create" ? (type === "delete" ? null : "create") : prev === "delete" && type === "create" ? "update" : prev === null && type === "create" ? "create" : type);
+        timer ??= setTimeout(flush, BATCH_MS);
+      };
+      const w = fs.watch(dir, { recursive: true }, (kind, name) => {
+        if (name == null) return;
+        const p = path.join(dir, String(name));
+        if (ignored(p)) return;
+        merge(p, kind === "change" ? "update" : fs.existsSync(p) ? "create" : "delete");
+      });
+      // (The watcher keeps the process alive, as the native subscription does.)
+      w.on("error", (e) => fn(e, []));
+      subs.push({ dir, fn, w });
+      return Promise.resolve();
+    },
+    unsubscribe(dir, fn) {
+      for (let i = subs.length - 1; i >= 0; i--) {
+        if (subs[i].dir !== dir || subs[i].fn !== fn) continue;
+        subs[i].w.close();
+        subs.splice(i, 1);
+      }
+      return Promise.resolve();
+    },
+    writeSnapshot(dir, snapshot, opts) {
+      const files = walk(dir, filter(dir, opts));
+      fs.writeFileSync(snapshot, JSON.stringify({ webpod: 1, dir, files: [...files] }));
+      return Promise.resolve(snapshot);
+    },
+    getEventsSince(dir, snapshot, opts) {
+      const before = new Map(JSON.parse(fs.readFileSync(snapshot, "utf8")).files), now = walk(dir, filter(dir, opts)), events = [];
+      for (const [p, v] of now) if (!before.has(p)) events.push({ path: p, type: "create" }); else if (before.get(p) !== v) events.push({ path: p, type: "update" });
+      for (const p of before.keys()) if (!now.has(p)) events.push({ path: p, type: "delete" });
+      return Promise.resolve(events);
+    },
+  };
+}
+
 // napi-rs's generated loader for node (<name>.wasi.cjs) runs the addon on node:wasi (ours: impl-wasi.js) and
 // its threads on node:worker_threads, each thread a node Worker running wasi-worker.mjs with node's own WASI.
 // Here a thread is a Web Worker (ctx.host.threadWorker) running the package's browser thread script
-// (wasi-worker-browser.mjs, self-contained), whose WASI proxies file system calls to this thread with the
+// (wasi-worker-browser.mjs, linked: linkModule), whose WASI proxies file system calls to this thread with the
 // emnapi fs-proxy protocol; they are served by this process's fs module. The loader source is patched in
-// two places (worker_threads, and the onCreateWorker message hook), line numbers kept.
-function loadNapiRs(ctx, Module, path, readText) {
+// two places (worker_threads, and the onCreateWorker message hook), line numbers kept. Both generations of the
+// template are known: napi-rs 3.0-3.4's (@tailwindcss/oxide) and the later one with crash reporting (rolldown,
+// oxc-*, unrs-resolver, @rspack/binding); the runtime (@napi-rs/wasm-runtime, emnapi) is the package's own,
+// bundled or in its node_modules.
+function loadNapiRs(ctx, Module, path, readText, readJson, nodeThreads) {
   const dir = path.slice(0, path.lastIndexOf("/"));
+  const unexpected = (what) => Object.assign(new Error("unexpected napi-rs loader " + path + " (" + what + ")"), { webpodSubstitute: true });
   let src = readText(path);
-  const hook = /worker\.onmessage = \(\{ data \}\) => \{\s*__wasmCreateOnMessageForFsProxy\(__nodeFs\)\(data\);\s*\};/;
-  if (!src.includes('require("node:worker_threads")') || !hook.test(src)) throw new Error("webpod: unexpected napi-rs loader " + path);
-  if (!src.includes('require("node:wasi")')) throw new Error("webpod: unexpected napi-rs loader " + path);
-  src = src.replace('require("node:worker_threads")', "__webpod_threads").replace('require("node:wasi")', "__webpod_threads.wasi").replace(hook, (m) => "worker.__webpodFsProxy = __wasmCreateOnMessageForFsProxy(__webpod_threads.fs(__nodeFs));" + "\n".repeat(m.split("\n").length - 1));
-  const threads = napiRsThreads(ctx, readText(dir + "/wasi-worker-browser.mjs"));
+  const threadsReq = /require\((["'])node:worker_threads\1\)/, wasiReq = /require\((["'])node:wasi\1\)/;
+  const hook = /worker\.onmessage = \(\{ data \}\) => \{\s*__wasmCreateOnMessageForFsProxy\(__nodeFs\)\(data\);?\s*\};?/;
+  if (!threadsReq.test(src)) throw unexpected("no node:worker_threads");
+  if (!wasiReq.test(src)) throw unexpected("no node:wasi");
+  if (!hook.test(src)) throw unexpected("no fs proxy hook");
   // node:wasi without its ExperimentalWarning: the WASI here is an implementation detail of the substitute (the
   // native addon prints nothing). Node warns once per feature, so a program's own node:wasi stays silent too.
   const emitWarning = ctx.process.emitWarning;
+  let wasi;
   ctx.process.emitWarning = () => {};
-  try { threads.wasi = ctx.requireBuiltin("wasi"); } finally { ctx.process.emitWarning = emitWarning; }
+  try { wasi = ctx.requireBuiltin("wasi"); } finally { ctx.process.emitWarning = emitWarning; }
   const key = Symbol.for("webpod.napi-rs.threads");
+  if (nodeThreads) {
+    globalThis[key] = { wasi, Worker: napiRsNodeWorker(ctx), module: (p, read) => wasmModuleOf(ctx, p, read) };
+    return finish(src.replace(threadsReq, "__webpod_threads").replace(wasiReq, "__webpod_threads.wasi"));
+  }
+  src = src.replace(threadsReq, "__webpod_threads").replace(wasiReq, "__webpod_threads.wasi").replace(hook, (m) => "worker.__webpodFsProxy = __wasmCreateOnMessageForFsProxy(__webpod_threads.fs(__nodeFs));" + "\n".repeat(m.split("\n").length - 1));
+  let threadScript;
+  try { threadScript = linkModule(ctx, dir + "/wasi-worker-browser.mjs", readText, readJson, true); }
+  catch (e) { throw Object.assign(new Error("its thread script: " + (e?.message ?? e)), { webpodSubstitute: true }); }
+  const threads = napiRsThreads(ctx, threadScript);
+  threads.wasi = wasi;
   globalThis[key] = threads;
-  // The addon's Module from the shared cache (emnapi takes a Module as well as bytes).
-  const wasmRead = "const __wasmFile = __nodeFs.readFileSync(__wasmFilePath);";
-  if (src.includes(wasmRead)) { threads.module = (p, read) => wasmModuleOf(ctx, p, read); src = src.replace(wasmRead, "const __wasmFile = __webpod_threads.module(__wasmFilePath, () => __nodeFs.readFileSync(__wasmFilePath));"); }
-  src = "const __webpod_threads = globalThis[Symbol.for(\"webpod.napi-rs.threads\")];" + src;
-  const exports = compilePatched(ctx, Module, path, src);
-  // The loader stamps its target on the exports; the package's own loader stamps the native one it asked for.
-  if (exports.__napiBindingTarget === "wasm32-wasi") delete exports.__napiBindingTarget;
-  return exports;
+  threads.module = (p, read) => wasmModuleOf(ctx, p, read);
+  return finish(src);
+
+  function finish(src) {
+    // The addon's Module from the shared cache (emnapi takes a Module as well as bytes).
+    src = src.replaceAll("__nodeFs.readFileSync(__wasmFilePath)", "__webpod_threads.module(__wasmFilePath, () => __nodeFs.readFileSync(__wasmFilePath))");
+    src = "const __webpod_threads = globalThis[Symbol.for(\"webpod.napi-rs.threads\")];" + src;
+    const exports = compilePatched(ctx, Module, path, src);
+    // The loader stamps its target on the exports; the package's own loader stamps the native one it asked for.
+    if (exports.__napiBindingTarget === "wasm32-wasi") delete exports.__napiBindingTarget;
+    return exports;
+  }
+}
+
+// worker_threads' Worker for napiRsThreads "node": the thread script (wasi-worker.mjs) as node runs it, its
+// node:wasi's ExperimentalWarning silenced (the native addon prints nothing).
+function napiRsNodeWorker(ctx) {
+  const { Worker } = ctx.requireBuiltin("worker_threads");
+  const { pathToFileURL } = ctx.requireBuiltin("url");
+  return class extends Worker {
+    constructor(file, options) {
+      const url = JSON.stringify(pathToFileURL(String(file)).href);
+      super("const w = process.emitWarning; process.emitWarning = () => {}; import(" + url + ").finally(() => { process.emitWarning = w; });", { ...options, eval: true });
+    }
+  };
 }
 
 // What the napi-rs loader takes from node:worker_threads: Worker, with node's event API over a Web Worker.
