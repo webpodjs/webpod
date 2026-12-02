@@ -98,7 +98,8 @@ Object.assign(impls, {
             esm.scripts.push(filename);
             try { return Reflect.apply(fn, this, args); } finally { esm.scripts.pop(); }
           };
-          return { cachedDataRejected: false, sourceMapURL: undefined, function: run, canParseAsESM: false };
+          const { sourceMapURL, sourceURL } = moduleSourceMaps(ctx, content, filename, "script");
+          return { cachedDataRejected: false, sourceMapURL, sourceURL, function: run, canParseAsESM: false };
         } catch (e) {
           if (shouldDetect && e instanceof SyntaxError && esmSyntax(content, e)) return { cachedDataRejected: false, sourceMapURL: undefined, function: undefined, canParseAsESM: true };
           ctx.trace("compile-error", filename + ": " + e.message + " :: " + JSON.stringify(String(content).slice(0, 120)));
@@ -117,6 +118,11 @@ Object.assign(impls, {
         // this method with a null context.
         constructor(code, filename, lineOffset, columnOffset, cachedData, produceCachedData, parsingContext, hostDefinedOptionId) {
           new RealmFunction(code);
+          // V8's sourceURL and sourceMapURL (vm.Script's; node's CommonJS loader reads them), read when first asked.
+          for (const [k, name] of [["sourceURL", "sourceURL"], ["sourceMapURL", "sourceMappingURL"]]) {
+            const own = (v) => Object.defineProperty(this, k, { value: v, writable: true, enumerable: true, configurable: true });
+            Object.defineProperty(this, k, { get: () => (own(magicComment(code, name, lineComments(ctx, "script"))), this[k]), set: own, enumerable: true, configurable: true });
+          }
           this.internal = code === "this";
           // import() in it (node -e, vm with the main context's loader) goes to Node's loader, relative to the file
           // when the script has one, else to the cwd, as in node.

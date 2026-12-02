@@ -356,3 +356,73 @@ export function installStackTraces(callback) {
   }
   return true;
 }
+
+// V8's magic comments (scanner.cc TryToParseMagicComment, V8 12.4): a single-line comment //# or //@, one white
+// space, name=, white space, the value up to white space or the line's end, then only white space (else the value is
+// empty). The last one of a name wins; an empty value is none.
+const MAGIC_WS = /[\t\v\f \u00a0\u1680\u2000-\u200a\u202f\u205f\u3000\ufeff]/;
+const LINE_END = /\r\n?|[\n\u2028\u2029]/;
+// What may follow the last magic comment without any doubt that it is one: closing punctuation (a module wrapper's
+// end, jest's "}});") and comment lines (see magicComment).
+const CLOSING = /^[\s})\];,]*$/;
+const ENCLOSERS = /["'`]|\*\//;
+/** text: a comment's, after its //. The value of the magic comment name it is, "" for an empty one, else null. */
+function magicValue(text, name) {
+  if ((text[0] !== "#" && text[0] !== "@") || !MAGIC_WS.test(text[1] ?? "") || !text.startsWith(name + "=", 2)) return null;
+  let i = 2 + name.length + 1;
+  while (i < text.length && MAGIC_WS.test(text[i])) i++;
+  let j = i;
+  while (j < text.length && !MAGIC_WS.test(text[j])) j++;
+  for (let k = j; k < text.length; k++) if (!MAGIC_WS.test(text[k])) return "";
+  return text.slice(i, j);
+}
+/**
+ * The value of code's magic comment name ("sourceURL", "sourceMappingURL"), as V8 reads it, or undefined.
+ * comments(code): the texts (after the //) of code's single-line comments in order, or null when it does not parse:
+ * asked only when the last line that has the name is not one nothing can enclose (a string, a template, a block
+ * comment): a comment line followed by nothing but closing punctuation and comment lines, without quotes, backquotes
+ * or a comment's end (what compilers and module wrappers make).
+ */
+export function magicComment(code, name, comments) {
+  if (typeof code !== "string") return undefined;
+  const at = code.lastIndexOf(name + "=");
+  if (at < 0) return undefined;
+  let start = at;
+  while (start > 0 && !"\n\r\u2028\u2029".includes(code[start - 1])) start--;
+  const [line, ...rest] = code.slice(start).split(LINE_END);
+  const t = line.trimStart();
+  if (t.startsWith("//") && !ENCLOSERS.test(t) && rest.every((l) => CLOSING.test(l) || (l.trimStart().startsWith("//") && !ENCLOSERS.test(l)))) {
+    const v = magicValue(t.slice(2), name);
+    if (v !== null) return v || undefined;
+  }
+  const texts = comments(code);
+  if (!texts) return undefined;
+  let value;
+  for (const c of texts) { const v = magicValue(c, name); if (v !== null) value = v; }
+  return value || undefined;
+}
+
+/** The texts (after the //) of code's single-line comments, in order (acorn's), or null when it does not parse. */
+export const lineComments = (ctx, sourceType) => (code) => {
+  const out = [];
+  try {
+    ctx.requireBuiltin("internal/deps/acorn/acorn/dist/acorn").parse(code, {
+      ecmaVersion: "latest", sourceType, allowHashBang: true, allowReturnOutsideFunction: sourceType === "script", allowAwaitOutsideFunction: sourceType === "module",
+      onComment: (block, text, start) => { if (!block && code.startsWith("//", start)) out.push(text); },
+    });
+  } catch { return null; }
+  return out;
+};
+/**
+ * A module's { sourceURL, sourceMapURL } (V8's, from its magic comments), which node's loaders read from a compile
+ * result (compileFunctionForCJSLoader's, a ModuleWrap's) to cache its source map: read only when node would cache it
+ * (maybeCacheSourceMap: NODE_V8_COVERAGE or --enable-source-maps; under node_modules with that option's nodeModules
+ * only), else {}.
+ */
+export function moduleSourceMaps(ctx, code, file, sourceType) {
+  const support = ctx.requireBuiltin("internal/source_map/source_map_cache").getSourceMapsSupport();
+  if (!ctx.process.env?.NODE_V8_COVERAGE && !support.enabled) return {};
+  if (!support.nodeModules && typeof file === "string" && file.includes("/node_modules/")) return {};
+  const comments = lineComments(ctx, sourceType);
+  return { sourceURL: magicComment(code, "sourceURL", comments), sourceMapURL: magicComment(code, "sourceMappingURL", comments) };
+}

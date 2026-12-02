@@ -400,6 +400,7 @@ Object.assign(impls, {
         } else if (f === "module") {
           if ((m = nativeRecord(url))) return m;
           const src = given ?? textOf(url);
+          cacheSourceMap(url, src);
           const ast = parseModule(src);
           const tla = hasTopLevelAwait(ast);
           m = record(url, "esm", { ...syncModule(url, src, ast, tla), tla, getters: null, read: (n) => () => m.getters[n]() });
@@ -578,7 +579,19 @@ Object.assign(impls, {
     // A native module's AST, parsed for its wrapper and kept for its body.
     const asts = new Map();
     const astOf = (url) => { let a = asts.get(url); if (!a) asts.set(url, (a = parseModule(textOf(url)))); return a; };
+    // node's compileSourceTextModule: the source map of a module whose ModuleWrap would have a sourceMapURL is cached
+    // (NODE_V8_COVERAGE's source-map-cache, --enable-source-maps). The cache keeps an entry while an object stands for
+    // the module (a ModuleWrap there): here one per URL, as long as the realm, as its modules.
+    const sourceMapOwners = new Map();
+    const cacheSourceMap = (url, src) => {
+      const { sourceURL, sourceMapURL } = moduleSourceMaps(ctx, src, url, "module");
+      if (!sourceMapURL) return;
+      let owner = sourceMapOwners.get(url);
+      if (!owner) sourceMapOwners.set(url, (owner = {}));
+      ctx.requireBuiltin("internal/source_map/source_map_cache").maybeCacheSourceMap(url, src, owner, false, sourceURL, sourceMapURL);
+    };
     const rewrite = (url, src) => {
+      cacheSourceMap(url, src);
       const edits = [];
       const ast = asts.get(url) ?? parseModule(src);
       asts.delete(url);

@@ -68,6 +68,12 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
     ctx.host.argv = cli.argv;
     ctx.host.execArgv = cli.execArgv;
     ctx.host.cli = { ...(ctx.host.cli ?? {}), ...cli.options };
+    // node's StartProfilers: NODE_V8_COVERAGE (or the test runner's coverage) has precise coverage on from here,
+    // before the program's code compiles (the profiler binding's connection, impl-inspector.js).
+    if (ctx.host.env.NODE_V8_COVERAGE || cli.options["--experimental-test-coverage"]) {
+      ctx.coverageFromStart = true;
+      ctx.internalBinding("profiler");
+    }
     routeEsmLoader(ctx);
     ctx.loop.callback(() => {
       if (!thread && !loadEnvFiles(ctx, cli.execArgv)) return;
