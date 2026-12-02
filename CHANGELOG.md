@@ -27,6 +27,13 @@ every commit.
   does: vite 8.3's build of a small app takes about a minute there. To run vite on the host, update
   to vite 8.4 with rolldown 1.3.4 or later (`npm update rolldown` for a vite 8.4 lockfile); 0.3.0
   runs the older ones on the host too.
+- **A thread's MessagePorts close as it ends**: the ports a host process
+  gives a `worker_threads` thread (in `workerData`'s `transferList` or a message to it) now close
+  as the thread ends, as in node: their peers get `close` and no longer keep the process alive
+  once its work is done (`@angular/build` 21 compiles TypeScript in a piscina thread given such
+  ports). And an asynchronous WebAssembly compilation holds the process until it settles, as in
+  node: a process that only awaited one exited before it was done (`@angular/build` 22 awaits
+  xxhash-wasm's before it builds).
 
 ## v0.2.0 (2026-12-02)
 

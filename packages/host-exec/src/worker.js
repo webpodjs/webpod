@@ -655,7 +655,8 @@ async function boot(m) {
     host.unix.bye();
     // A thread's realm messages on its ports, which its parent waits for (impl-messaging.js).
     const fences = host.thread ? host.fences?.() : undefined;
-    sink({ type: "exit", code, signal: null, ...(fences?.length ? { fences } : {}) });
+    const held = host.thread ? host.heldPorts?.() : undefined;
+    sink({ type: "exit", code, signal: null, ...(fences?.length ? { fences } : {}), ...(held?.length ? { held } : {}) });
     host.exitPosted = (host.exitPosted ?? 0) + 1;
   };
   // An uncaught HostUnsupported (boot.js fatal): the owner runs the program on regular node instead, from the start

@@ -44,6 +44,7 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
   const ctx = { exitInfo, functions, sources, compile, params, privateSymbols, perIsolateSymbols, primordials, perContextExports, process, trace };
   realm = ctx;
   ctx.loop = new Loop(ctx);
+  holdWasmCompiles(ctx.loop);
   const bindings = makeBindings(ctx);
   const getInternalBinding = (name) => {
     const b = bindings[name];
@@ -71,6 +72,19 @@ export function bootNode({ sources, functions, makeBindings, processInfo, env = 
     ctx.loop.callback(() => run(thread ? "internal/main/worker_thread" : cli.main ?? mainId));
   };
   return { ctx, start };
+}
+
+// An asynchronous WebAssembly compilation or instantiation holds the loop until it settles, as V8's tasks for it hold
+// node's (@angular/build's xxhash-wasm: ng build exited before it built anything).
+function holdWasmCompiles(loop) {
+  const W = globalThis.WebAssembly, release = () => loop.unref();
+  for (const k of ["compile", "instantiate", "compileStreaming", "instantiateStreaming"]) {
+    const f = W?.[k];
+    if (typeof f !== "function") continue;
+    const held = { [k](...args) { const p = Reflect.apply(f, W, args); loop.ref(); p.then(release, release); return p; } }[k];
+    Object.defineProperty(held, "length", { value: f.length });
+    Object.defineProperty(W, k, { value: held, writable: true, enumerable: true, configurable: true });
+  }
 }
 
 // JSC (Safari) has no //# sourceURL in Error.stack and does proper tail calls in strict code, so

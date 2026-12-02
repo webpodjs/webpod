@@ -31,7 +31,7 @@ Object.assign(impls, {
         this.#env = env === undefined ? null : env === null ? { ...ctx.process.env } : { ...env };
         if (env === undefined) host.shareEnvironment();
         this.#execArgv = Array.isArray(execArgv) ? execArgv.map(String) : [...(host.execArgv ?? [])];
-        const { local, remote } = ctx.newRemoteChannel({ hold: true });
+        const { local, remote } = ctx.newRemoteChannel({ hold: true, far: this.#tid });
         this.messagePort = local;
         this.#envPort = remote;
       }
@@ -42,7 +42,7 @@ Object.assign(impls, {
         const ctl = new host.RealmChannel();
         ctl.port1.onmessage = ({ data: m }) => {
           if (m?.type === "out") host.write(m.fd, m.data);
-          else if (m?.type === "exit") this.#exited(m.code ?? 0, m.fences, m.error, m.reason);
+          else if (m?.type === "exit") this.#exited(m.code ?? 0, m.fences, m.error, m.reason, m.held ?? []);
         };
         this.ctl = ctl.port1;
         const e = this.#envPort;
@@ -54,8 +54,9 @@ Object.assign(impls, {
         if (!this.#running || this.#done) return;
         this.#exited(EXIT_TERMINATED);
       }
-      // error, reason: it could not start (node's customErr: ERR_WORKER_INIT_FAILED and why).
-      #exited(code, fences, error, reason) {
+      // error, reason: it could not start (node's customErr: ERR_WORKER_INIT_FAILED and why). held: the ports it still
+      // had (its exit's; null when terminated).
+      #exited(code, fences, error, reason, held = null) {
         if (this.#done) return;
         this.#done = true;
         if (this.#running && this.#refd) ctx.loop.unref();
@@ -65,7 +66,8 @@ Object.assign(impls, {
         // After what the thread posted before it ended (its last messages, its error) reached this thread's ports:
         // the realm delivers each channel in order, not the channels in order (FENCE_MS at most).
         const until = performance.now() + FENCE_MS;
-        const done = () => { ctx.loop.unref(); ctx.loop.callback(() => this.onexit?.(code, error, reason)); };
+        // Its ports' 'close' first, then 'exit' (as node tears down a thread's environment before it reports the exit).
+        const done = () => { ctx.portsEndedWith(this.#tid, held); ctx.host.defer(() => { ctx.loop.unref(); ctx.loop.callback(() => this.onexit?.(code, error, reason)); }); };
         const wait = () => (ctx.fencesMet(fences) || performance.now() > until ? done() : ctx.host.setTimeout(wait, 2));
         ctx.host.setTimeout(wait, 0);
       }
