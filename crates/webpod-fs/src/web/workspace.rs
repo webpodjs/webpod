@@ -7,7 +7,7 @@ use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{FileSystemDirectoryHandle, FileSystemReadWriteOptions, FileSystemSyncAccessHandle};
 
-use super::chunk_cache::{file, subdir};
+use super::chunk_cache::{file, made, make_subdir};
 use super::js::{
     await_promise, js_err, no_space_if_full, sleep_ms, storage, writable_create, write_whole_js,
 };
@@ -323,9 +323,10 @@ async fn create_sync(
     ino: Ino,
     bg: &Rc<RefCell<Background>>,
 ) -> Result<Made> {
-    let h = open_retrying(dir, &ino.to_string(), true, bg, CREATE_RETRIES)
-        .await?
-        .expect("created");
+    let h = made(
+        open_retrying(dir, &ino.to_string(), true, bg, CREATE_RETRIES).await?,
+        &ino.to_string(),
+    )?;
     let written = match bg.borrow().creating.get(&ino) {
         Some(c) if !c.removed => h
             .get_size()
@@ -363,7 +364,7 @@ async fn create_writable(
     let mut waits = CREATE_RETRIES.iter();
     let fh = loop {
         match file(dir, &ino.to_string(), true).await {
-            Ok(fh) => break fh.expect("created"),
+            Ok(fh) => break made(fh, &ino.to_string())?,
             Err(e) => {
                 let e = no_space_if_full(e).await;
                 match waits.next() {
@@ -794,7 +795,7 @@ impl ContentStore for OpfsContent {
         if self.bg.borrow().full {
             match open_retrying(&self.dir, &ino.to_string(), true, &self.bg, &[]).await {
                 Ok(h) => {
-                    let h = h.expect("created");
+                    let h = made(h, &ino.to_string())?;
                     // A new object starts empty, even over an orphan left with this name.
                     h.truncate_with_f64(0.0).map_err(js_err)?;
                     self.bg.borrow_mut().full = false;
@@ -872,7 +873,7 @@ impl ContentStore for OpfsContent {
             return self.backpressure().await;
         }
         let written = write_at(
-            self.handle(ino, true).await?.expect("created"),
+            made(self.handle(ino, true).await?, &ino.to_string())?,
             offset,
             data,
         );
@@ -1027,7 +1028,7 @@ pub struct OpfsLogFile {
 impl OpfsLogFile {
     pub async fn open(dir: &FileSystemDirectoryHandle, name: &str) -> Result<Self> {
         Ok(Self {
-            h: open_sync(dir, name, true).await?.expect("created"),
+            h: made(open_sync(dir, name, true).await?, name)?,
         })
     }
 }
@@ -1243,9 +1244,9 @@ async fn opfs_stores(store: &str, pod_id: &str) -> Result<(AnyContent, [AnyLogFi
     let root: FileSystemDirectoryHandle = await_promise(storage()?.get_directory())
         .await?
         .unchecked_into();
-    let top = subdir(&root, store, true).await?.expect("created");
-    let dir = subdir(&top, pod_id, true).await?.expect("created");
-    let blobs = subdir(&dir, "blobs", true).await?.expect("created");
+    let top = make_subdir(&root, store).await?;
+    let dir = make_subdir(&top, pod_id).await?;
+    let blobs = make_subdir(&dir, "blobs").await?;
     let logs = [
         AnyLogFile::Opfs(OpfsLogFile::open(&dir, "meta.a").await?),
         AnyLogFile::Opfs(OpfsLogFile::open(&dir, "meta.b").await?),

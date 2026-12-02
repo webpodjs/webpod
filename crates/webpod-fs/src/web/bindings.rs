@@ -1585,20 +1585,20 @@ impl SnapshotStore {
             drain(&unpersisted, s.store()).await.map_err(err_js)?;
             match s.store() {
                 AnyBlobStore::Opfs(o) => {
-                    let exports = super::chunk_cache::subdir(o.pod.root(), "exports", true)
+                    let exports = super::chunk_cache::make_subdir(o.pod.root(), "exports")
                         .await
-                        .map_err(err_js)?
-                        .expect("created");
+                        .map_err(err_js)?;
                     let file_name = format!("{name}.tar");
                     let w = OpfsWriter::create(&exports, &file_name)
                         .await
                         .map_err(err_js)?;
                     let w = export_snapshot(&mut s, &name, w).await.map_err(err_js)?;
                     w.finish().map_err(err_js)?;
+                    // Written above: gone only if something removed it meanwhile.
                     let fh = super::chunk_cache::file(&exports, &file_name, false)
                         .await
-                        .map_err(err_js)?
-                        .expect("written");
+                        .and_then(|fh| super::chunk_cache::made(fh, &file_name))
+                        .map_err(err_js)?;
                     super::js::await_promise(fh.get_file())
                         .await
                         .map_err(err_js)

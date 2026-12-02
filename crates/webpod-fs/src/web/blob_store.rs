@@ -4,7 +4,7 @@ use js_sys::{AsyncIterator, Promise, Reflect, Uint8Array};
 use wasm_bindgen::JsCast;
 use web_sys::{FileSystemDirectoryHandle, FileSystemReadWriteOptions, FileSystemSyncAccessHandle};
 
-use super::chunk_cache::{file, subdir};
+use super::chunk_cache::{file, made, make_file, make_subdir, subdir};
 use super::js::{await_promise, get, js_err, storage, writable_create, write_whole};
 use crate::error::{Error, Result};
 use crate::snapshot::{BlobStore, Snapshots, WithSharedChunks, referenced_chunks, sweep_shared};
@@ -39,7 +39,7 @@ impl OpfsBlobStore {
             .await?
             .unchecked_into();
         for part in path.split('/').filter(|p| !p.is_empty()) {
-            dir = subdir(&dir, part, true).await?.expect("created");
+            dir = make_subdir(&dir, part).await?;
         }
         Ok(Self { root: dir })
     }
@@ -71,7 +71,7 @@ pub(crate) async fn write_file(
     name: &str,
     data: &[u8],
 ) -> Result<()> {
-    let fh = file(dir, name, true).await?.expect("created");
+    let fh = make_file(dir, name).await?;
     if writable_create() {
         return write_whole(&fh, data).await;
     }
@@ -116,7 +116,7 @@ impl BlobStore for OpfsBlobStore {
 
     async fn put(&mut self, key: &str, data: &[u8]) -> Result<()> {
         let (parts, name) = split(key)?;
-        let d = self.dir(&parts, true).await?.expect("created");
+        let d = made(self.dir(&parts, true).await?, key)?;
         write_file(&d, name, data).await
     }
 
@@ -194,9 +194,7 @@ impl OpfsSharedChunks {
             .await?
             .unchecked_into();
         Ok(Self {
-            root: subdir(&top, SHARED_CHUNKS_DIR, true)
-                .await?
-                .expect("created"),
+            root: make_subdir(&top, SHARED_CHUNKS_DIR).await?,
         })
     }
 
@@ -257,13 +255,13 @@ impl BlobStore for OpfsSharedChunks {
     }
 
     async fn put(&mut self, key: &str, data: &[u8]) -> Result<()> {
-        let fh = self.handle(key, true).await?.expect("created");
+        let fh = made(self.handle(key, true).await?, key)?;
         let atomic = get(&fh, "createWritable").is_ok_and(|f| f.is_function());
         let r = if atomic {
             write_whole(&fh, data).await
         } else {
             let (shard, name) = Self::names(key)?;
-            let d = subdir(&self.root, shard, true).await?.expect("created");
+            let d = make_subdir(&self.root, shard).await?;
             write_file(&d, name, data).await
         };
         match r {
@@ -460,7 +458,7 @@ pub struct OpfsWriter {
 
 impl OpfsWriter {
     pub async fn create(dir: &FileSystemDirectoryHandle, name: &str) -> Result<Self> {
-        let fh = file(dir, name, true).await?.expect("created");
+        let fh = make_file(dir, name).await?;
         let h: FileSystemSyncAccessHandle = await_promise(fh.create_sync_access_handle())
             .await?
             .unchecked_into();

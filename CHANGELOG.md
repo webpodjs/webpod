@@ -325,6 +325,14 @@ every commit.
   to `/data` then waited for good): the next agent process ends those processes and thaws it
   first. With this release's engine.
 
+- **A full disk no longer hangs the pod**: where the browser's
+  storage is full, OPFS refuses a new directory or file with NotFoundError (Chromium), which the FS
+  Worker took for "not there" and then stopped on (`RuntimeError: unreachable`): it answered nothing
+  more, and the pod hung at the next chunk of the root image it downloaded. That chunk is now served
+  without being cached, as when the origin's quota is used up, and what has to be kept fails as it
+  should: a data disk write with EIO, a workspace file or a snapshot with ENOSPC (EIO when the
+  origin's estimate does not say it is full).
+
 ## v0.2.2 (2026-12-02)
 
 A fix release for one bug of host processes: a host process that writes thousands of files at once

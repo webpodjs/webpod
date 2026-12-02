@@ -5,7 +5,9 @@ use web_sys::{
     FileSystemGetFileOptions, FileSystemReadWriteOptions, FileSystemSyncAccessHandle,
 };
 
-use super::js::{await_promise, get, js_err, storage, writable_create, write_whole};
+use super::js::{
+    await_promise, get, js_err, no_space_if_full, storage, writable_create, write_whole,
+};
 use crate::error::{Error, Result};
 use crate::image::{ChunkCache, Hash};
 
@@ -24,7 +26,7 @@ impl OpfsChunkCache {
             .await?
             .unchecked_into();
         Ok(Self {
-            root: subdir(&top, dir, true).await?.expect("created"),
+            root: make_subdir(&top, dir).await?,
         })
     }
 
@@ -34,7 +36,9 @@ impl OpfsChunkCache {
     }
 }
 
-/// Returns `None` if the entry does not exist and `create` is false.
+/// The directory `name` in `dir`, `None` when it does not exist and `create` is false. With `create` it is made
+/// if missing, and failing to is an error, not its absence: a full disk refuses a new entry with NotFoundError
+/// (Chromium); ENOSPC when the origin is full.
 pub(crate) async fn subdir(
     dir: &FileSystemDirectoryHandle,
     name: &str,
@@ -44,11 +48,13 @@ pub(crate) async fn subdir(
     o.set_create(create);
     match await_promise(dir.get_directory_handle_with_options(name, &o)).await {
         Ok(h) => Ok(Some(h.unchecked_into())),
+        Err(e) if create => Err(not_made(name, e).await),
         Err(Error::Io(m)) if m.starts_with("NotFoundError") => Ok(None),
         Err(e) => Err(e),
     }
 }
 
+/// The file `name` in `dir`, as [`subdir`].
 pub(crate) async fn file(
     dir: &FileSystemDirectoryHandle,
     name: &str,
@@ -58,8 +64,40 @@ pub(crate) async fn file(
     o.set_create(create);
     match await_promise(dir.get_file_handle_with_options(name, &o)).await {
         Ok(h) => Ok(Some(h.unchecked_into())),
+        Err(e) if create => Err(not_made(name, e).await),
         Err(Error::Io(m)) if m.starts_with("NotFoundError") => Ok(None),
         Err(e) => Err(e),
+    }
+}
+
+/// The directory `name` in `dir`, made if missing ([`subdir`] with `create`).
+pub(crate) async fn make_subdir(
+    dir: &FileSystemDirectoryHandle,
+    name: &str,
+) -> Result<FileSystemDirectoryHandle> {
+    made(subdir(dir, name, true).await?, name)
+}
+
+/// The file `name` in `dir`, made if missing ([`file`] with `create`).
+pub(crate) async fn make_file(
+    dir: &FileSystemDirectoryHandle,
+    name: &str,
+) -> Result<FileSystemFileHandle> {
+    made(file(dir, name, true).await?, name)
+}
+
+/// What a call that makes `name` if missing returned: always there (it fails otherwise), but an error, not a
+/// panic, should it not be.
+pub(crate) fn made<T>(v: Option<T>, name: &str) -> Result<T> {
+    v.ok_or_else(|| Error::Io(format!("{name}: not made")))
+}
+
+/// Why `name` could not be made: ENOSPC when the origin is full.
+async fn not_made(name: &str, e: Error) -> Error {
+    match no_space_if_full(e).await {
+        Error::Io(m) => Error::Io(format!("making {name}: {m}")),
+        Error::NoSpace(m) => Error::NoSpace(format!("making {name}: {m}")),
+        e => e,
     }
 }
 
@@ -79,10 +117,12 @@ impl ChunkCache for OpfsChunkCache {
         Ok(Some(Uint8Array::new(&await_promise(p).await?).to_vec()))
     }
 
+    /// A chunk it cannot keep (a full disk or origin) is an error, which the image ignores: the cache only saves a
+    /// download.
     async fn put(&mut self, hash: &Hash, data: &[u8]) -> Result<()> {
         let (shard, name) = Self::names(hash);
-        let dir = subdir(&self.root, &shard, true).await?.expect("created");
-        let fh = file(&dir, &name, true).await?.expect("created");
+        let dir = make_subdir(&self.root, &shard).await?;
+        let fh = make_file(&dir, &name).await?;
         // WebKit counts a chunk written through a sync access handle as 1 MiB (writable_create).
         if writable_create() {
             return write_whole(&fh, data).await;
