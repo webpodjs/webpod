@@ -6,6 +6,9 @@ const lines = (...l) => l.join("\n") + "\n";
 
 export const netCases = (origin) => [
   { name: "net-lookup", args: ["-e", "const dns = require('dns'); dns.lookup('example.com', (e, a, f) => { dns.lookup('localhost', (e2, b) => console.log(/^198\\.18\\./.test(a), f, b)) })"], stdout: "true 4 127.0.0.1\n" },
+  // The guest's network interfaces: loopback and its NIC, as the guest's node reports them (yarn 1 took loopback alone
+  // for no internet connection)
+  { name: "net-interfaces", args: ["-p", "JSON.stringify(require('os').networkInterfaces())"], stdout: "{\"lo\":[{\"address\":\"127.0.0.1\",\"netmask\":\"255.0.0.0\",\"family\":\"IPv4\",\"mac\":\"00:00:00:00:00:00\",\"internal\":true,\"cidr\":\"127.0.0.1/8\"}],\"eth0\":[{\"address\":\"192.168.127.2\",\"netmask\":\"255.255.255.0\",\"family\":\"IPv4\",\"mac\":\"52:54:00:12:34:56\",\"internal\":false,\"cidr\":\"192.168.127.2/24\"}]}\n" },
   { name: "net-http-get", args: ["-e", "require('http').get('" + origin + "/hello?x=1', (r) => { let s = ''; r.setEncoding('utf8'); r.on('data', (d) => (s += d)).on('end', () => console.log(r.statusCode, r.headers['content-type'], s)) })"], stdout: "200 text/plain hello GET /hello?x=1\n" },
   { name: "net-http-post", args: ["-e", "const r = require('http').request('" + origin + "/echo', { method: 'POST', headers: { 'content-type': 'text/plain' } }, (res) => { let s = ''; res.on('data', (d) => (s += d)).on('end', () => console.log(res.statusCode, s)) }); r.end('posted body')"], stdout: "200 posted body\n" },
   { name: "net-fetch", args: ["-e", "fetch('" + origin + "/json').then((r) => r.json()).then((j) => console.log(j.ok, j.n))"], stdout: "true 42\n" },

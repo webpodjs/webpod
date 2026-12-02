@@ -44,6 +44,8 @@ export interface HostNet {
    */
   listen?(id: string, port: number): Promise<number>;
   unlisten?(id: string, port: number): void;
+  /** The guest's NIC (eth0): host processes report it besides loopback, as the guest's processes do (os.networkInterfaces()). */
+  guestInterface?(): { name: string; address: string; netmask: string; mac: string };
 }
 
 /** The guest side of a host process's port (the agent's HostListen, docs/agent-protocol.md "Host listen"). */
@@ -658,6 +660,7 @@ export class HostExecController implements HostExecSide {
         ctl: rec.ctl,
         pids: this.#pids,
         cpus: this.#cpus,
+        ...(this.#backend.hostNet?.guestInterface ? { ifaces: [this.#backend.hostNet.guestInterface()] } : {}),
         ...(tree ? { tree } : {}),
         ...(sources ? { sources } : {}),
         ...(net ? { net } : {}),

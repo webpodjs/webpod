@@ -32,6 +32,10 @@
 //   expo (the CLI): expo start announces its dev server on the LAN over mDNS (Bonjour: dnssd-advertise), with a UDP
 //     socket, which a host process does not have (udp_wrap): the process failed. Without EXPO_UNSTABLE_BONJOUR (or CI,
 //     which turns it off too), it gets EXPO_UNSTABLE_BONJOUR=0.
+//   yarn 1 (classic): root's cache is /usr/local/share/.cache/yarn (yarn's home for root on Linux is /usr/local/share),
+//     which the read-only tree has not got writable for host processes: yarn skipped it with two warnings and took
+//     /tmp/.yarn-cache-0. Unless yarn's cache folder is configured (YARN_CACHE_FOLDER, XDG_CACHE_HOME, the command line;
+//     a .yarnrc's cache-folder wins anyway), it gets YARN_PREFERRED_CACHE_FOLDER=$HOME/.cache/yarn, any other user's.
 import { CACHE } from "./substitutes.js";
 import { prismaEngineScript } from "./prisma-engine.js";
 
@@ -347,6 +351,21 @@ export const PACKAGE_COMPAT = [
       let cli;
       try { cli = JSON.parse(o.vfs.text(engines + "/package.json")).version; } catch {}
       return prismaEngine(engines, cli, o);
+    },
+  },
+  {
+    name: "yarn 1",
+    test: (script) => /\/bin\/yarn\.js$/.test(script),
+    apply({ script, args, env, vfs, builtin }) {
+      let pj = null;
+      try { pj = JSON.parse(vfs.text(script.slice(0, -"/bin/yarn.js".length) + "/package.json")); } catch {}
+      if (pj?.name !== "yarn" || !/^1\./.test(pj.version ?? "")) return args;
+      // yarn's own configuration of its cache (rc files too) comes first; preferred-cache-folder only goes before the
+      // defaults it tries.
+      const set = (k) => Object.keys(env).some((e) => e.toLowerCase() === k);
+      if (set("yarn_cache_folder") || set("yarn_preferred_cache_folder") || set("xdg_cache_home") || args.some((a) => /^--(?:preferred-)?cache-folder(?:=|$)/.test(a))) return args;
+      env.YARN_PREFERRED_CACHE_FOLDER = (env.HOME || builtin("os").homedir()).replace(/\/$/, "") + "/.cache/yarn";
+      return args;
     },
   },
 ];

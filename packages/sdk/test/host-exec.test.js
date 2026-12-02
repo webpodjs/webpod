@@ -252,6 +252,20 @@ test("each host process gets a host socket port of the net Worker, closed when i
   await pod.dispose();
 });
 
+test("host processes report the guest's NIC besides loopback: the net Worker's guestInterface, none without one", async () => {
+  const be = backend();
+  const eth0 = { name: "eth0", address: "192.168.127.2", netmask: "255.255.255.0", mac: "52:54:00:12:34:56" };
+  be.hostNet = { open: (id, port) => port.close(), close: () => {}, guestInterface: () => eth0 };
+  await be.fs.mkdir("/workspace", { recursive: true });
+  const workers = hostWorkers();
+  const pod = await Pod.boot({ backend: be, hostExec: { node: true, workerUrl: "mock", createWorker: workers.create, preflight: ok, pool: 0 } });
+  assert.deepEqual(JSON.parse((await pod.exec("node", js(["info"]))).stdout).ifaces, [eth0]);
+  await pod.dispose();
+  const plain = await boot();
+  assert.equal(JSON.parse((await plain.pod.exec("node", js(["info"]))).stdout).ifaces, null);
+  await plain.pod.dispose();
+});
+
 test("listen: the net Worker takes the port, the agent holds it in the guest; unlisten and the process's end release both", async () => {
   const be = backend();
   const log = [];

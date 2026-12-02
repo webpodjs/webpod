@@ -23,6 +23,9 @@ node $F/setup.mjs pnpm-ws /tmp/pm-pnpm-ws && node test/run.mjs --project /tmp/pm
   # pnpm 10 workspaces (corepack): -r run, --filter, -r exec; scripts through pnpm's shell-emulator (.npmrc)
 node $F/setup.mjs npm-ws /tmp/pm-npm-ws && node test/run.mjs --project /tmp/pm-npm-ws $F/npm-ws/cmds.json --with-npm
   # npm workspaces: install (links), pkg get -ws, ls -ws, query
+node $F/setup.mjs yarn1 /tmp/pm-yarn1 && node test/run.mjs --project /tmp/pm-yarn1 $F/yarn1/cmds.json
+  # yarn 1 (classic, its npm package in.yarn1/): install, add, run, why, list; check.js: no "internet connection" or cache
+  # folder warnings, a writable cache
 ```
 
 corepack's cache is `COREPACK_HOME=/workspace/home/.cache/node/corepack` (the harness's `$HOME`) on both sides: remove it
@@ -45,4 +48,5 @@ cd npm-ws && npm install && npm run build -ws && npm start -w @ws/app # npm's sc
 cd pnpm-ws && $P install && $P -r run build && $P -r --config.shell-emulator=false run build # the second: sh, as npm's
 cd turbo && npm install && npx turbo run build --dry=json && npx turbo run build && npx turbo run build # the second: cached
 cd nx && npm install && NX_DAEMON=false npx nx run-many -t build && npx nx run-many -t build # the second: nx's wasm build has no daemon (a warning)
+cd yarn1 && npx -y yarn@1.22.22 install && npx yarn add is-odd@3.0.1 && npx yarn hello && npx yarn cache dir # no warnings; ~/.cache/yarn/v6
 ```

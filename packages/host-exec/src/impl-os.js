@@ -20,8 +20,9 @@ Object.assign(impls, {
       getLoadAvg: (a) => { a[0] = 0; a[1] = 0; a[2] = 0; },
       getCPUs: () => { const n = cpus(), out = []; for (let i = 0; i < n; i++) out.push("WebPod vCPU", 0, 0, 0, 0, 0, 0); return out; },
       getAvailableParallelism: () => cpus(),
-      // Loopback only, as the guest sees it.
-      getInterfaceAddresses: () => ["lo", "127.0.0.1", "255.0.0.0", "IPv4", "00:00:00:00:00:00", true, -1],
+      // The guest's: loopback (IPv4 only), then its NIC when the pod has one (eth0, the net Worker's DHCP lease). yarn 1 said
+      // "You don't appear to have an internet connection" with loopback alone.
+      getInterfaceAddresses: () => ["lo", "127.0.0.1", "255.0.0.0", "IPv4", "00:00:00:00:00:00", true, -1, ...(os().ifaces ?? []).flatMap((i) => [i.name, i.address, i.netmask, "IPv4", i.mac, false, -1])],
       getUserInfo: (options) => { const u = user(), e = options?.encoding; return { uid: u.uid, gid: u.gid, username: enc(u.username, e), homedir: enc(u.homedir, e), shell: u.shell == null ? null : enc(u.shell, e) }; },
       getPriority: () => 0,
       setPriority: () => 0,

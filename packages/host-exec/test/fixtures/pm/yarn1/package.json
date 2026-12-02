@@ -1,0 +1,13 @@
+{
+  "name": "y1",
+  "version": "1.0.0",
+  "private": true,
+  "packageManager": "yarn@1.22.22",
+  "dependencies": {
+    "is-number": "7.0.0",
+    "left-pad": "1.3.0"
+  },
+  "scripts": {
+    "hello": "node -e \"console.log(require('is-number')(5), require('left-pad')('x', 3))\""
+  }
+}

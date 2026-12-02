@@ -220,6 +220,7 @@ every commit.
   its change, and the @parcel/watcher substitute, now on the mount's events instead of node's
   recursive watch, a create of the file's name, as its native inotify backend: Angular 22's
   `ng serve` rebuilds after such an edit.
+
 - **Host processes: `npm ci` while a guest process watches the project**: for its
   watchers the guest replays a host process's deletes, each by making the deleted path again for a
   moment. The removal of their directory (`npm ci` replacing `node_modules`) could then fail with
@@ -227,6 +228,14 @@ every commit.
   process's file system session (exit 70, "its file system session failed"). A directory's removal
   now waits for the replays under it, and a request that fails with `ENOTEMPTY` that way goes again
   after the replay, as one that met a replayed path with `ENOENT` already did.
+
+- **Host processes: yarn 1**: yarn 1 (classic) on the host said "You don't appear to have
+  an internet connection" and skipped its cache folder at every command: host processes reported
+  loopback alone for `os.networkInterfaces()`, and root's yarn cache, `/usr/local/share/.cache/yarn`,
+  is the read-only tree's there (yarn took `/tmp/.yarn-cache-0`). Host processes now report the
+  guest's interfaces (its `eth0`, with the address the net Worker's DHCP gives the guest), and yarn 1
+  caches in `$HOME/.cache/yarn` unless its cache folder is configured. install, add, run, why and
+  list give native yarn's output (`packages/host-exec/test/fixtures/pm/yarn1`).
 
 - **A host process's stat through a symlink could be stale**: its stat cache kept what a path through
   a symlink stat'ed as (missing, its size) after the process made, wrote or removed the file under its directory's
