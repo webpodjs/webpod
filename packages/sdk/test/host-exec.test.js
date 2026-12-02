@@ -305,7 +305,10 @@ test("listen: the net Worker takes the port, the agent holds it in the guest; un
     ["net-listen", "h1", 81],
     ["guest-listen", "::", 81, 1000],
     ["net-unlisten", "h1", 81],
-    // The process is gone: its host socket closes (the net Worker's listens with it), the guest's are released.
+    // The process is gone: its listens end at once on the net Worker (the port free for the next process), its host
+    // socket closes, the guest's are released.
+    ["net-unlisten", "h1", 5173],
+    ["net-unlisten", "h1", 45000],
     ["net-close", "h1"],
     ["guest-unlisten", 2],
     ["guest-unlisten", 3],

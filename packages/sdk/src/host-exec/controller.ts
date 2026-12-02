@@ -558,7 +558,13 @@ export class HostExecController implements HostExecSide {
     w.w.terminate();
     w.session.close();
     for (const s of w.shares) s.close();
-    if (w.netId) this.#backend.hostNet?.close(w.netId);
+    if (w.netId) {
+      // Its listens end now, as a process's death closes its sockets: the port is free for the next process (nodemon's
+      // restart), where the net Worker would keep them for its second's grace (closeHostSocketSoon) without the
+      // process's bye, which a killed Worker never sends. Its connections get that second for what it sent last.
+      for (const l of w.listens?.values() ?? []) this.#backend.hostNet?.unlisten?.(w.netId, l.port);
+      this.#backend.hostNet?.close(w.netId);
+    }
     for (const l of w.listens?.values() ?? []) if (l.guest !== null) this.#backend.hostListen?.unlisten(l.guest);
     w.listens?.clear();
     this.#unixGone(w);
