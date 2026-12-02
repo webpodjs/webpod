@@ -289,6 +289,8 @@ export const cases = [
     args: ["main.mjs"],
     stdout: "7 true true 1,2\n",
   },
+  // An await of an operand in parentheses (a comment, a line break before it) at the top level of a module of a cycle
+  { name: "esm-cycle-tla-parens", files: {"main.mjs": "import { r } from './a.mjs'; console.log(r.join(' '));", "a.mjs": "import { b } from './b.mjs'; export const a = 1; export const r = [await (Promise.resolve('p')), await (0, 'seq'), await /* c */\n(b()), await(b())];", "b.mjs": "import { a } from './a.mjs'; export const b = () => 'b' + a;"}, args: ["main.mjs"], stdout: "p seq b1 b1\n" },
   // ---- require(esm) (Node 22.12+): a synchronous ES module graph loaded by require() ----
   {
     name: "require-esm-mjs",

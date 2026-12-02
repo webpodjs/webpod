@@ -378,7 +378,8 @@ Object.assign(impls, {
         w.recursive(ast, null, {
           Function() {},
           AwaitExpression(n, st, c) {
-            edits.push([n.start, n.argument.start, "(yield (" + src.slice(n.start, n.argument.start).replace(/[^\n]/g, "")], [n.argument.end, n.argument.end, "))"]);
+            // The keyword only: what is between it and the operand stays (await (x): the operand's parentheses).
+            edits.push([n.start, n.start + 5, "(yield ("], [n.end, n.end, "))"]);
             c(n.argument, st);
           },
           ForOfStatement(n, st, c) { if (n.await) forAwait = true; w.base.ForOfStatement(n, st, c); },
