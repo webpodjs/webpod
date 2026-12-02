@@ -156,8 +156,10 @@ let chain = Promise.resolve(), nextClient = 0;
     let detached = false;
     const detach = () => { if (!detached) { detached = true; fsw.postMessage({ type: "detach", client }); if (tmp) tmpServer.postMessage({ type: "detach", client: tmp.client }); } };
     w.addEventListener("message", ({ data: m }) => { if (m.type === "exit" || m.type === "fallback") detach(); });
+    // Its threads end with it too, a child's as well (its exit goes to its parent's port, not here), as the SDK's controller
+    // retires a process's threads with it: an unref'd one left running kept what it had (a wasm Memory).
     const terminate = w.terminate.bind(w);
-    w.terminate = () => { detach(); closeNet(); terminate(); };
+    w.terminate = () => { detach(); closeNet(); terminate(); for (const t of threads.values()) t.then((x) => x.terminate()); };
     const mount = { prefix: "/workspace", ...s };
     const mounts = [mount, ...(tmp ? [{ prefix: "/tmp", session: tmp.session, events: tmp.events }] : [])];
     const thread = spec.thread ? { thread: { tid: spec.thread.tid, name: spec.thread.name } } : {};
