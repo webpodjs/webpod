@@ -43,6 +43,13 @@ cp "$(fetch https://raw.githubusercontent.com/composer/composer/2.11.3/LICENSE 7
 php_src=$WORK/php-src
 unpack https://www.php.net/distributions/php-8.4.28.tar.gz deffc88c60fcfb99f683a9f6689e9c91cf41b7cba50bd5f01a232a98c27f2cd4 php-8.4.28.tar.gz "$php_src"
 cp "$php_src/LICENSE" "$PKG/licenses/PHP-LICENSE"
+# What PHP's source bundles under licenses of their own, compiled in too: the Zend Engine, TSRM, libbcmath and libmbfl
+# (LGPL-2.1), timelib, lexbor, libmagic, libavifinfo, the JIT's IR, and PCRE2 (its licence the head of pcre2.h)
+for f in Zend/LICENSE TSRM/LICENSE ext/bcmath/libbcmath/LICENSE ext/mbstring/libmbfl/LICENSE ext/date/lib/LICENSE.rst \
+  ext/dom/lexbor/LICENSE ext/fileinfo/libmagic/LICENSE ext/standard/libavifinfo/LICENSE ext/opcache/jit/ir/LICENSE; do
+  cp "$php_src/$f" "$PKG/licenses/PHP-$(dirname "$f" | tr / -)-$(basename "$f")"
+done
+sed -n '/^           Copyright/,/^\*\//p' "$php_src/ext/pcre/pcre2lib/pcre2.h" | sed '$d' > "$PKG/licenses/PHP-ext-pcre-pcre2lib-LICENCE"
 # The libraries php-wasm compiles into its wasm: WordPress Playground v3.1.67's packages/php-wasm/compile, whose
 # Dockerfiles built the archives (dist/, committed) that php/Dockerfile links, and imagick, which php/Dockerfile
 # clones. Each at the version it was built from (SOURCES.md: how each was pinned), for the source offer and the

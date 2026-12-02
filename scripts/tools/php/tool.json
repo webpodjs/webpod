@@ -4,7 +4,7 @@
   "revision": 1,
   "title": "PHP",
   "summary": "the PHP command line (php, php -S) and Composer, as php-wasm, PHP's WebAssembly build",
-  "license": "GPL-2.0-or-later AND PHP-3.01 AND MIT AND ISC AND Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND Zlib AND libpng-2.0 AND IJG AND GD AND OpenSSL AND curl AND ImageMagick AND LGPL-2.1-or-later AND blessing AND Apache-2.0 WITH LLVM-exception",
+  "license": "GPL-2.0-or-later AND PHP-3.01 AND MIT AND ISC AND Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND Zlib AND libpng-2.0 AND IJG AND GD AND OpenSSL AND curl AND ImageMagick AND LGPL-2.1-or-later AND blessing AND Apache-2.0 WITH LLVM-exception AND Zend-2.0",
   "homepage": "https://www.php.net",
   "upstream": "php-wasm 3.1.67 (PHP 8.4.28)",
   "source": {
@@ -225,10 +225,12 @@
     "abi": "node",
     "commands": {
       "php": {
-        "main": "lib/php.mjs"
+        "main": "lib/php.mjs",
+        "memoryMB": 160
       },
       "composer": {
-        "main": "lib/composer.mjs"
+        "main": "lib/composer.mjs",
+        "memoryMB": 320
       }
     },
     "needs": {
