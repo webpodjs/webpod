@@ -4,6 +4,20 @@ All packages, the engine and the built-in images share one version (`docs/releas
 release's notes on GitHub are its section here (`scripts/release/changelog.mjs`); `git log` has
 every commit.
 
+## Unreleased
+
+### Fixed
+
+- **The guest's hot code multiplied wrong, and divisions by constants with it**: the engine's wasm
+  JIT computed x86's one-operand `MUL` / `IMUL r32` (EDX:EAX = EAX * r/m32) from whole 64-bit registers, whose high
+  halves are not the operands': EDX came out as a signed product's high half for an unsigned multiply, an unsigned
+  one's for a negative signed one. Only code run often enough to be compiled to wasm was wrong, and V8's optimized
+  code (JS and wasm) divides by constants that way (`(x / 7) | 0`, `i32.div_s` by a constant): Pyodide in the guest's
+  node failed after about two minutes ("memory access out of bounds", or an `OverflowError` in zipimport), and any
+  guest program could compute such a division wrong without a sign. Native QEMU 8.2 and the engine's interpreter
+  had it right. Pyodide in the guest now prints what a real CPU does (in five to seven minutes). Earlier engines
+  have the same bug.
+
 ## v0.2.3 (2026-12-02)
 
 A fix release for four bugs 0.2.0 has: with a process in the guest watching the project, a host
