@@ -185,12 +185,12 @@ A classic Worker: `new Worker(".../dist/worker.js")`. It loads `host-node.js`, `
 `node-lib.json` from its own directory, which must be served with COOP/COEP (SharedArrayBuffer, Atomics.wait).
 
 A wasm child (runner `"wasi"`) is a classic Worker of `dist/wasi-worker.js` instead, next to it: no node lib, no
-`host-node.js`. The same `boot` (its `mounts`, `ctl`, `pids`, `memory`, `tree`, `wasmModules`; no `sources` or `net`) and
-`start`, whose `argv` is the program's (`argv[0]` included), `wasm` its module's path and `memoryMB`, `what` the memory its
+`host-node.js`. The same `boot` (its `mounts`, `ctl`, `pids`, `memory`, `tree`, `wasmModules`, `net` and `ifaces` for a WASIX
+program's sockets; no `sources`) and `start` (`rootFiles` too), whose `argv` is the program's (`argv[0]` included), `wasm` its module's path and `memoryMB`, `what` the memory its
 tool's manifest declares; it reports `out`, `exit` (a trap: signal `SIGABRT`; a write after `out-closed`:
 `SIGPIPE`), `fallback` (imports other than WASI preview1's), `stdin-want`, `wasm-module` and `reserve` (before the program
-starts, answered in `ctl` as a node process's: an error is its exit 75), nothing else: it has no children, sockets or
-signal handlers. Its ctl needs a few hundred bytes (a reserve's answer).
+starts, answered in `ctl` as a node process's: an error is its exit 75), nothing else: a WASI preview 1 program has no
+children, sockets or signal handlers. Its ctl needs a few hundred bytes (a reserve's answer, a listen's).
 
 A WASIX program (one that imports `wasix_32v1`) runs on a thread of its process: the process's Worker reports
 `{ type: "wasix-thread", tid, port }`, and the controller boots another `wasi-worker.js` Worker (its own sessions, as a
@@ -202,6 +202,13 @@ Its children are the process Worker's, as a node process's are:
 `spawn` with a port of its own, `reap`, `kill`, `kill-pid` and `guest-which` answered in `ctl`; a child's spawn and its
 start may carry `signals`, `[{ sig, disp }]` (the dispositions its parent gave it: `disp` 1 ignored), which a WASIX child
 reads with `proc_signals_get`.
+Its sockets are the process Worker's,
+as a node process's are: TCP on boot's `net` (the net Worker's host connections), `listen` / `unlisten` (with the
+process's `uid`), `udp-bind`, `udp-send`, `udp-close`, `unix-listen`, `unix-connect`, `unix-close` with the controller and
+its `udp-message` and `unix-*` answers; the thread's calls for them (`sock-bind`, `sock-listen`, `sock-accept`,
+`sock-connect`, `resolve`) are answered at once in its channel, the socket's bytes in rings of its own (its doorbells
+`sock-bell`, `sock-close` and its datagrams `sock-send-to` on the thread's port). A wasix-thread's `start` carries
+`rootFiles` as well.
 
 Controller -> Worker:
 
@@ -242,7 +249,8 @@ Controller -> Worker:
   child spawned with `detached: true`): its `exit` (or `fallback`) is followed by `{ type: "detached-exit" }` to the
   controller, which reaps it so once its parent is gone (a detached child does not end with its parent). `rootFiles`
   (`[{ path, mode, data }]`, `data` a Uint8Array or a string): files of the guest's root as the controller has them,
-  put over the read-only tree's for this process (the pod's CA files: wasix-lite).
+  put over the read-only tree's for this process: the pod's CA files the SDK's controller reads from the guest (its file,
+  the system bundle, the agent's hash directory), on one SharedArrayBuffer (`readAll` copies them out).
 - After `start`: `{ type: "signal", signal }` (a number) runs the process's handlers of that signal (`process.on`);
   `{ type: "child-exit", pid, signal }`: a node child of the process ended by another process's kill (kill-pid);
   `{ type: "resize", cols, rows }` changes the terminal's size and delivers SIGWINCH (`'resize'` on a TTY stdout);

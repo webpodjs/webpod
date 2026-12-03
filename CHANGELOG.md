@@ -38,6 +38,19 @@ every commit.
   alone whatever it asks; past `hostExec.memoryWaitMs` (120 s) it exits 75 and says why. Node processes declare
   none: `maxProcesses` limits them as before.
 
+- **Host processes: a WASIX program's sockets, wasix-lite's third step** (vale; umber's libwebpod-wasix sockets
+  and resolver): `socket`, `bind`, `listen`, `accept`, `connect`, `send`, `recv`, `sendto`, `recvfrom`,
+  `shutdown`, `getsockname`, `getpeername`, the options and `getaddrinfo` of a WASIX program are a host node process's
+  sockets: TCP on the net Worker's host connections (the pod's routes, egress mode, CORS proxy, relay and deny rules), a
+  listen held in the guest by the agent and reached by previews and `pod.fetch`, UDP and unix sockets between host
+  processes, names through the net Worker. Non-blocking connect with `poll` and `SO_ERROR`, `poll` and `select` on
+  sockets, `MSG_PEEK`, `MSG_WAITALL`, `MSG_DONTWAIT`, `SO_RCVTIMEO`, `EINTR` in a blocking call as for a pipe,
+  `SIGPIPE`; the bytes go through rings of the socket's own. The pod's CA files (`/etc/webpod/pod-ca.pem`, the system
+  bundle, `/etc/webpod/certs`) are in host processes' read-only tree, read from the guest once the agent installed the
+  CA (start's `rootFiles`), and a `pod.spawn`'s host process gets the CA's variables (`SSL_CERT_FILE`,
+  `CURL_CA_BUNDLE`,...) it has not got. Tool packages of `abi: "wasix-lite"` may need `net`; `webpod.host.caps.net`
+  is true.
+
 - **Host processes: a WASIX program's children, wasix-lite's second step** (cinder; umber's libwebpod-wasix
   `posix_spawn`, `waitpid`, `system`, `popen`): `proc_spawn3` / `proc_spawn2` start a child as a host process's
   do (node, wasi, the guest's), its fds 0 to 2 what the program's fd table and file actions make of them (pipes, files,

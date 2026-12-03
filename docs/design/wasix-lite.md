@@ -92,6 +92,26 @@ program runs on.
 | `sock_set_opt_*`, `sock_get_opt_*` | NODELAY, KEEPALIVE, REUSEADDR, REUSEPORT, the buffer sizes and timeouts accepted (sizes and timeouts read back as set); others ENOTSUP | |
 | `resolve(host, port, *addrs, n)` | the net Worker's `lookup` (the guest's fake-IP table and the relay's DNS, as node's `dns.lookup`) | |
 
+As built: the thread's side is `wasix-sock.js` (the description kind
+"socket" through createWasi's `hooks.kinds`: `fd_read` and `fd_write` are its recv and send, `poll_oneoff` waits for it),
+the process side `wasix-net.js`. A socket's buffers are the thread's: a status word (SEQ bumped at each event, STATE, ERR
+the pending error, ACCEPTQ, BELL, WANT) and two pipe.js rings, rx 256 KB (a datagram as a record with its sender) and tx
+64 KB; they go to the process side with the socket's first call (a thread waiting in `Atomics.wait` takes no message), an
+accepted connection's with its accept. Every socket call is answered at once in channel; a blocking connect,
+accept, recv or send waits on the socket's own word in 50 ms slices, its signals looked at between them as in a pipe's
+wait, so no call stays pending on the process side (no call-cancel). What arrives is written into rx as it has room, the
+rest held with the connection paused (net-client.js then holds it unacknowledged: the net Worker's window throttles the
+sender) until the thread's doorbell after a read (WANT); tx is taken at the doorbell after a write (BELL), a unix
+connection's window holding the rest. Conventions agreed with the library: a port in `__wasi_addr_port_t` is
+the number itself, `sock_send` and `sock_send_to` answer EPIPE without SIGPIPE (the library raises it without
+MSG_NOSIGNAL; `fd_write` on a socket raises it, as on a pipe), `SO_ERROR` is `LAST_ERROR` read once, a non-blocking
+connect is EINPROGRESS and then FD_WRITE (its error, a failed one's), `sock_status` of a pipe is ENOTSOCK, resolve's
+nothing found ENOENT. A stream's bind to port 0 takes an ephemeral port at once (getsockname says it); a bind to a port
+another socket of the process holds is EADDRINUSE; a connection to one of the process's own listeners has Linux's ports
+at both ends (CPython's socketpair fallback checks them), and a close of one end resets the other once it sends. The
+timeouts (RECV, SEND, CONNECT, ACCEPT) apply. Not done: a socket as a child's stdio (§4.3: the child gets nothing there),
+multicast, `sock_send_file`, IPv6 other than the loopback and mapped addresses (the net Worker's are IPv4).
+
 A program's own TLS (curl on OpenSSL) goes through the net Worker as the guest's does: an intercepted https
 connection whose certificate the pod's CA signs, or, on a route that passes TLS through untouched (the relay's TCP),
 the server's own. Its CA files are the guest's, at the guest's paths: `/etc/webpod/pod-ca.pem` (the agent's
@@ -99,7 +119,10 @@ the server's own. Its CA files are the guest's, at the guest's paths: `/etc/webp
 `SSL_CERT_FILE`, `SSL_CERT_DIR`, `CURL_CA_BUNDLE` and the others are the process's environment, as the agent set them
 for the shim; the runner adds only those missing. Host processes do not see the guest's root file system (their `/`
 is the read-only tree, npm's files), so the controller puts those files into the read-only tree it hands them, read
-from the guest once the agent installed the CA: the same paths on both sides, no file of the runner's own.
+from the guest once the agent installed the CA: the same paths on both sides, no file of the runner's own. As built: the controller reads the agent's profile (`/etc/profile.d/webpod-ca.sh`), which names the files and variables,
+when host mode starts and again once the CA is installed and settled (the hash directory comes then); every start
+(node, worker_threads, wasi, wasix-thread, the shim's) carries them as `rootFiles` on one SharedArrayBuffer
+(`roTree.add`); a `pod.spawn`'s host process gets the variables it has not got.
 
 ### 2.4 Threads (stage 4)
 
@@ -199,7 +222,7 @@ After `fd_ops` on a copy of the table, each of the child's fds 0 to 2 is one of:
 | the process's own stdio | inherited, as `host.spawn`'s `"inherit"` | the same |
 | a file | opened again by path in the child (as a shell's `< file`); its offset its own | the same, through the agent's spawn (a redirect of its `sh -c`) |
 | `/dev/null`, closed | none | none |
-| a socket | a pump through a pipe on the process side | the same |
+| a socket | a pump through a pipe on the process side (not done: the child gets nothing there) | the same |
 
 The ring writes from out messages advance the child's credit once taken, so a parent that does not read its
 child's pipe holds the child, as on Linux.
