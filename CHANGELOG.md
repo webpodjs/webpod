@@ -38,6 +38,12 @@ every commit.
   43–61 s, about as long as without the watcher: the FS Worker no longer looks through all the replays it expects at
   every change.
 
+- **A gzip response cut at its compressed length**: a host process's or the guest's HTTP(S) through the
+  browser's fetch got a body the browser had decoded, framed by the target's `Content-Length`, the coded body's,
+  when the target did not expose `Content-Encoding` to the page (only safelisted headers are readable; PyPI's JSON
+  API: 9,567 of 40,256 bytes, so pip failed). Such a response's `Content-Length` is dropped now and its body sent
+  chunked, as for one whose coding the page sees; only a visible `identity` keeps it.
+
 ## v0.2.3 (2026-12-02)
 
 A fix release for four bugs 0.2.0 has: with a process in the guest watching the project, a host
