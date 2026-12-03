@@ -174,7 +174,12 @@ def _is_ip(h):
 def install():
     C = ssl.SSLContext
     wrap0, verify0, chain0, alpn0 = C.wrap_socket, C.load_verify_locations, C.load_cert_chain, C.set_alpn_protocols
-    defaults0 = C.set_default_verify_paths
+    defaults0, load_defaults0 = C.set_default_verify_paths, C.load_default_certs
+
+    # (Pyodide's ssl's load_default_certs does not call set_default_verify_paths, as CPython's does)
+    def load_default_certs(self, purpose=ssl.Purpose.SERVER_AUTH):
+        _state(self)["defaults"] = True
+        return load_defaults0(self, purpose)
 
     def set_default_verify_paths(self):
         _state(self)["defaults"] = True
@@ -236,6 +241,7 @@ def install():
         return s._start(self, server_hostname)
 
     C.set_default_verify_paths = set_default_verify_paths
+    C.load_default_certs = load_default_certs
     C.load_verify_locations = load_verify_locations
     C.load_cert_chain = load_cert_chain
     C.set_alpn_protocols = set_alpn_protocols
