@@ -163,6 +163,7 @@ hunting and diagnostics panels. Connection gauges drop back to 0 when traffic st
 | `buffered` | bytes held in connection buffers (both directions) |
 | `queuedFrames` | frames queued in the gateway and the Worker (from and to the guest, for peers) |
 | `fetches`, `egressWebsockets`, `queuedCompletions` | `fetch()` calls in flight, browser WebSockets, egress results not yet applied |
+| `queuedBytes`, `heldBytes`, `heldPeak` | response body bytes among those results; read from `fetch()` and not copied into wasm memory yet (a chunk is copied as the stack makes room), now and at most |
 | `relayConnections`, `relayStreams` | WebSockets to relays, streams on them |
 | `fakeIps`, `peers`, `peerPorts`, `pendingInbound` | names holding a fake IP, LAN peers in the stack and their ports, inbound ports waiting for attach |
 | `wasmMemory` | bytes of wasm memory (it never shrinks) |
