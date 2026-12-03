@@ -12,7 +12,16 @@
     "hashes.py": "import hashlib, hmac\nb = b'webpod' * 1000\nfor n in ('md5', 'sha1', 'sha224', 'sha256', 'sha384', 'sha512', 'sha3_256', 'blake2b', 'blake2s'):\n    print(n, hashlib.new(n, b).hexdigest()[:24])\nprint(hmac.new(b'k', b, 'sha256').hexdigest()[:24], hmac.digest(b'k', b, 'sha512').hex()[:24])\nprint(hashlib.shake_128(b).hexdigest(8), hashlib.file_digest(open('data.json', 'rb'), 'sha256').hexdigest()[:16])\n",
     "files.py": "import os, shutil, pathlib, glob, tempfile, stat\np = pathlib.Path('tree'); (p / 'a' / 'b').mkdir(parents=True)\n(p / 'a' / 'one.txt').write_text('1\\n'); (p / 'a' / 'b' / 'two.txt').write_text('22\\n'); (p / 'top.md').write_text('# t\\n')\nprint(sorted(str(x) for x in p.rglob('*')))\nprint(sorted(glob.glob('tree/**/*.txt', recursive=True)), os.path.getsize('tree/a/b/two.txt'))\nshutil.copytree('tree', 'copy'); os.rename('copy/top.md', 'copy/TOP.md'); shutil.rmtree('copy/a/b')\nprint(sorted((r, sorted(d), sorted(f)) for r, d, f in os.walk('copy')))\nprint(os.path.abspath('tree').endswith('/tree'), os.path.relpath('tree/a/one.txt', 'tree/a/b'), pathlib.Path('tree/a/../top.md').resolve().name)\nos.symlink('a/one.txt', 'tree/link'); print(os.readlink('tree/link'), open('tree/link').read().strip(), os.path.islink('tree/link'))\nwith tempfile.TemporaryDirectory(dir='.') as d: open(os.path.join(d, 'x'), 'w').write('x'); print('tmp', os.listdir(d))\nprint(stat.S_ISDIR(os.stat('tree').st_mode), os.path.exists('nope'), os.getcwd().endswith('/files'))\n",
     "xmlmail.py": "import xml.etree.ElementTree as ET, email, email.message, http.cookies, configparser, tomllib, argparse\nr = ET.fromstring('<a x=\"1\"><b>t</b><b>u</b></a>'); print(r.get('x'), [b.text for b in r.iter('b')], ET.tostring(r))\nm = email.message.EmailMessage(); m['Subject'] = 'Hi é'; m.set_content('body'); print(m['Subject'], m.get_content_type())\nc = http.cookies.SimpleCookie(); c['a'] = 'b'; print(c.output())\ncp = configparser.ConfigParser(); cp.read_string('[s]\\nk = v\\n'); print(cp['s']['k'], tomllib.loads('a = 1\\n[b]\\nc = \"d\"')['b'])\nap = argparse.ArgumentParser(prog='tool'); ap.add_argument('--n', type=int, default=3); print(ap.parse_args(['--n', '5']), ap.format_usage().strip())\n",
-    "err.py": "def f():\n    raise ValueError('boom')\n\nf()\n"
+    "err.py": "def f():\n    raise ValueError('boom')\n\nf()\n",
+    "net/server.cjs": "// The network cases' server (serve): HTTP on 127.0.0.1:47821, HTTPS on 127.0.0.1:47822 (srv.pem, of ca.pem); no Date\n// header, so that each answer is the same every time.\nconst http = require(\"http\"), https = require(\"https\"), fs = require(\"fs\");\nfunction handle(req, res) {\n  res.sendDate = false;\n  const body = [];\n  req.on(\"data\", (d) => body.push(d));\n  req.on(\"end\", () => {\n    const b = Buffer.concat(body).toString();\n    const s = req.method + \" \" + req.url + (b ? \" \" + b : \"\") + \"\\n\";\n    res.writeHead(req.url === \"/missing\" ? 404 : 200, { \"Content-Type\": \"text/plain\", \"Content-Length\": Buffer.byteLength(s) });\n    res.end(s);\n  });\n}\nhttp.createServer(handle).listen(47821, \"127.0.0.1\");\nhttps.createServer({ key: fs.readFileSync(__dirname + \"/srv.key\"), cert: fs.readFileSync(__dirname + \"/srv.pem\") }, handle).listen(47822, \"127.0.0.1\");\n",
+    "net/ca.pem": "-----BEGIN CERTIFICATE-----\nMIIBkjCCATigAwIBAgIUHNfADsQbowmL4Ye4fvbuDF33PsEwCgYIKoZIzj0EAwIw\nJjEkMCIGA1UEAwwbd2VicG9kIHRvb2wtY3B5dGhvbiB0ZXN0IENBMCAXDTI2MTIw\nMzExNTMyMloYDzIxMjYxMTA5MTE1MzIyWjAmMSQwIgYDVQQDDBt3ZWJwb2QgdG9v\nbC1jcHl0aG9uIHRlc3QgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASV5YFa\nIC/LTs4Zvnvk7G1OBU4rSIuTWKM8vE8Szkg3pLSSSEXwn3gLTdj+4ICzQL7gWw1v\nWMjro0Dx+49qwOUpo0IwQDAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIB\nBjAdBgNVHQ4EFgQUgbKVkVyRh/NWGFIC2ZZfoGsY6L0wCgYIKoZIzj0EAwIDSAAw\nRQIgAWSd+BiYwgTFed7ck03IDeHKi16IPBO8jHDdokI+ZaMCIQCTNlkPL5hQMfxV\nCm/NJzNvISxH5GSnl3fFWcmSlHTVew==\n-----END CERTIFICATE-----\n",
+    "net/srv.pem": "-----BEGIN CERTIFICATE-----\nMIIBvzCCAWSgAwIBAgIBAjAKBggqhkjOPQQDAjAmMSQwIgYDVQQDDBt3ZWJwb2Qg\ndG9vbC1jcHl0aG9uIHRlc3QgQ0EwIBcNMjYxMjAzMTE1MzIyWhgPMjEyNjExMDkx\nMTUzMjJaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEGCCqGSM49\nAwEHA0IABB0OtFEfXWkuyd7fh7cHPQA3CabKbNMi4EqEguwqV4wPqRQd4UwsLsp9\n50z9LTWhaaXMDsDIEcRL4Qhr/cCxyLKjgZIwgY8wGgYDVR0RBBMwEYIJbG9jYWxo\nb3N0hwR/AAABMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQM\nMAoGCCsGAQUFBwMBMB8GA1UdIwQYMBaAFIGylZFckYfzVhhSAtmWX6BrGOi9MB0G\nA1UdDgQWBBQQyzz3rwM61ET0t7q+lpop0j/dzTAKBggqhkjOPQQDAgNJADBGAiEA\nnmgzndjG0fwB5bmFfPPeEPsrOOXoDkYuZfKsdAhYYtoCIQCTn6JCMdJriuDGIU+1\nTv9nay/n2tPMlfp0zYlWPahs6A==\n-----END CERTIFICATE-----\n",
+    "net/srv.key": "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgsNZYyM6CtwRc1FZE\nM2X2G5H0/8UrLjtKf4yS83qvRl+hRANCAAQdDrRRH11pLsne34e3Bz0ANwmmymzT\nIuBKhILsKleMD6kUHeFMLC7KfedM/S01oWmlzA7AyBHES+EIa/3Asciy\n-----END PRIVATE KEY-----\n",
+    "proc/procs.py": "# subprocess on posix_spawn: node children (in both modes), pipes, cwd, env, exit codes, errors\nimport errno, os, subprocess, sys\nr = subprocess.run([\"node\", \"-e\", \"console.log(1 + 1)\"], capture_output=True, text=True)\nprint(\"node:\", r.returncode, r.stdout, end=\"\")\nr = subprocess.run([\"node\", \"-e\", \"process.stdin.pipe(process.stdout)\"], input=\"through a pipe\\n\", capture_output=True, text=True)\nprint(\"stdin:\", r.stdout, end=\"\")\nr = subprocess.run([\"node\", \"-e\", \"console.error('to stderr'); process.exit(3)\"], stderr=subprocess.PIPE, text=True)\nprint(\"exit:\", r.returncode, r.stderr, end=\"\")\nr = subprocess.run([\"node\", \"-e\", \"console.log(process.cwd().endsWith('sub'), process.env.WP_TEST)\"], cwd=\"sub\", env={**os.environ, \"WP_TEST\": \"set\"}, capture_output=True, text=True)\nprint(\"cwd env:\", r.stdout, end=\"\")\nr = subprocess.run([\"node\", \"-e\", \"console.log('both'); console.error('err')\"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)\nprint(\"2>&1:\", sorted(r.stdout.split()))\nprint(\"check_output:\", subprocess.check_output([\"node\", \"-p\", \"'out'\"], text=True), end=\"\")\np = subprocess.Popen([\"node\", \"-e\", \"setTimeout(() => {}, 30000)\"])\np.kill()\nprint(\"killed:\", p.wait())\nfor args, kw in (([\"no-such-program-wp\"], {}), ([\"node\"], {\"cwd\": \"no-such-dir\"})):\n    try:\n        subprocess.run(args, **kw)\n    except OSError as e:\n        print(type(e).__name__, e.errno == errno.ENOENT, e.filename)\ntry:\n    subprocess.check_call([\"node\", \"-e\", \"process.exit(5)\"])\nexcept subprocess.CalledProcessError as e:\n    print(\"CalledProcessError\", e.returncode)\n# close_fds (the default): an inheritable pipe's end above 2 goes to a node child with close_fds=False alone\nr, w = os.pipe()\nos.dup2(w, 42)\nos.close(w)\nprobe = [\"node\", \"-e\", \"try { require('fs').writeSync(42, 'via fd 42'); console.log('open') } catch (e) { console.log(e.code) }\"]\nprint(\"close_fds:\", subprocess.run(probe, capture_output=True, text=True).stdout.strip(), subprocess.run(probe, capture_output=True, text=True, close_fds=False).stdout.strip())\nos.close(42)\nprint(\"through it:\", os.read(r, 100))\nos.close(r)\n# stdout on fd 0 (#12607: moved out of the way of the dup2s)\nr, w = os.pipe()\nsaved = os.dup(0)\nos.dup2(w, 0)\nos.close(w)\nsubprocess.run([\"node\", \"-e\", \"console.log('to fd 0')\"], stdin=subprocess.DEVNULL, stdout=0)\nos.dup2(saved, 0)\nos.close(saved)\nprint(\"stdout on fd 0:\", os.read(r, 100))\nos.close(r)\n",
+    "proc/sub/": "",
+    "net/get_http.py": "# urllib of http, a raw socket with select.poll, the resolver, a refused connection\nimport select, socket, urllib.error, urllib.request\nprint(urllib.request.urlopen(\"http://127.0.0.1:47821/hello\", timeout=30).read().decode(), end=\"\")\nreq = urllib.request.Request(\"http://localhost:47821/form\", data=b\"a=1&b=2\", method=\"POST\")\nprint(urllib.request.urlopen(req, timeout=30).read().decode(), end=\"\")\ntry:\n    urllib.request.urlopen(\"http://127.0.0.1:47821/missing\", timeout=30)\nexcept urllib.error.HTTPError as e:\n    print(\"HTTPError\", e.code, e.read().decode(), end=\"\")\ns = socket.create_connection((\"127.0.0.1\", 47821), timeout=30)\ns.sendall(b\"GET /raw HTTP/1.0\\r\\n\\r\\n\")\np = select.poll()\np.register(s, select.POLLIN)\nprint(\"poll\", [ev & select.POLLIN for _, ev in p.poll(30000)])\ndata = b\"\"\nwhile chunk := s.recv(4096):\n    data += chunk\nprint(data.split(b\"\\r\\n\")[0].decode(), data.endswith(b\"GET /raw\\n\"))\nprint(sorted({a[4][0] for a in socket.getaddrinfo(\"localhost\", 80, socket.AF_INET)}))\ntry:\n    socket.create_connection((\"127.0.0.1\", 47829), timeout=10)\nexcept OSError as e:\n    print(\"refused:\", type(e).__name__)\n",
+    "net/get_tls.py": "# ssl: urllib and http.client of https with the test CA, and an untrusted chain\nimport http.client, ssl, urllib.error, urllib.request\nctx = ssl.create_default_context(cafile=\"ca.pem\")\nprint(urllib.request.urlopen(\"https://localhost:47822/tls\", context=ctx, timeout=30).read().decode(), end=\"\")\nc = http.client.HTTPSConnection(\"127.0.0.1\", 47822, context=ctx, timeout=30)\nc.request(\"GET\", \"/client\")\nr = c.getresponse()\nprint(r.status, r.read().decode(), end=\"\")\ntry:\n    urllib.request.urlopen(\"https://localhost:47822/\", context=ssl.create_default_context(), timeout=30)\nexcept urllib.error.URLError as e:\n    print(\"untrusted:\", type(e.reason).__name__)\n",
+    "mm.py": "# mmap (libwebpod-wasix's): a shared mapping's writes the file's at flush() and close(); read-only, copy-on-write,\n# anonymous and offset mappings; the process's ids\nimport mmap, os\nwith open(\"m.bin\", \"wb\") as f:\n    f.write(bytes(range(256)) * 300)\nwith open(\"m.bin\", \"r+b\") as f:\n    m = mmap.mmap(f.fileno(), 0)\n    print(len(m), m[:4], m[-2:], m.find(b\"\\x10\\x11\"))\n    m[0:5] = b\"HELLO\"\n    m.flush()\n    print(\"flushed:\", open(\"m.bin\", \"rb\").read(5))\n    m[10:13] = b\"BYE\"\n    m.close()\nprint(\"closed:\", open(\"m.bin\", \"rb\").read(13))\nwith open(\"m.bin\", \"rb\") as f:\n    r = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)\n    print(\"read-only:\", r[:5], r.size())\n    try:\n        r[0] = 1\n    except TypeError as e:\n        print(\"TypeError\", e)\n    r.close()\n    c = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_COPY)\n    c[0:5] = b\"COPY!\"\n    print(\"copy:\", c[:5], open(\"m.bin\", \"rb\").read(5))\n    c.close()\na = mmap.mmap(-1, 100000)\na.write(b\"anon\")\na.seek(0)\nprint(\"anonymous:\", a.read(4), a[99999])\nfd = os.open(\"m.bin\", os.O_RDONLY)\no = mmap.mmap(fd, 4, access=mmap.ACCESS_READ, offset=mmap.ALLOCATIONGRANULARITY)\nprint(\"at an offset:\", o[:4] == bytes(range(256)) [mmap.ALLOCATIONGRANULARITY % 256:][:4])\no.close()\nos.close(fd)\nprint(\"ids:\", [type(f()).__name__ for f in (os.getuid, os.geteuid, os.getgid, os.getegid)])\n"
   },
   "cases": [
     {
@@ -133,6 +142,13 @@
       ]
     },
     {
+      "name": "mmap",
+      "cmd": [
+        "python3.15",
+        "mm.py"
+      ]
+    },
+    {
       "name": "xml-email-config",
       "cmd": [
         "python3.15",
@@ -207,6 +223,58 @@
         "python3.15",
         "-"
       ]
+    },
+    {
+      "name": "subprocess",
+      "cwd": "proc",
+      "cmd": [
+        "python3.15",
+        "procs.py"
+      ],
+      "hostOnly": true
+    },
+    {
+      "name": "network",
+      "cwd": "net",
+      "serve": {
+        "cmd": [
+          "node",
+          "server.cjs"
+        ],
+        "port": 47821
+      },
+      "cmd": [
+        "python3.15",
+        "get_http.py"
+      ],
+      "hostOnly": true
+    },
+    {
+      "name": "network-tls",
+      "cwd": "net",
+      "serve": {
+        "cmd": [
+          "node",
+          "server.cjs"
+        ],
+        "port": 47821
+      },
+      "cmd": [
+        "python3.15",
+        "get_tls.py"
+      ],
+      "hostOnly": true,
+      "hostTlsServer": true
+    },
+    {
+      "name": "os-system",
+      "cmd": [
+        "python3.15",
+        "-c",
+        "import os; print(os.system('exit 3') >> 8); print(os.popen('echo from-sh').read(), end='')"
+      ],
+      "hostOnly": true,
+      "guest": true
     }
   ]
 }

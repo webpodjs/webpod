@@ -6,7 +6,9 @@
  * to the libc's cwd before the program's own actions); system passes the environment (wasix-libc's passed none);
  * waitpid writes no status it was not given one for, a death by a signal is that signal's status, and pid 0 or the
  * process's own group is any child (no process groups but the process's); popen's child is remembered here, not in
- * the FILE. POSIX_SPAWN_SETSIGMASK is taken and ignored (proc_spawn3 has no mask: a child starts with none). */
+ * the FILE. POSIX_SPAWN_SETSIGMASK is taken and ignored (proc_spawn3 has no mask: a child starts with none). With
+ * threads (the threads build), any thread spawns and waits (two waits for any child: one gets it); system ignores
+ * SIGINT and SIGQUIT for the process while it waits, as musl's. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -20,6 +22,9 @@
 #include <wasi/api.h>
 #include <wasi/libc-environ.h>
 #include "webpod-wasix.h"
+#ifdef _REENTRANT
+#include <pthread.h>
+#endif
 
 /* musl's file actions (fdop.h): a list, the newest first */
 #define FDOP_CLOSE 1
@@ -108,7 +113,7 @@ int posix_spawnattr_destroy(posix_spawnattr_t *attr) {
 }
 int posix_spawnattr_setflags(posix_spawnattr_t *attr, short flags) {
   const unsigned all = POSIX_SPAWN_RESETIDS | POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK |
-                       POSIX_SPAWN_SETSCHEDPARAM | POSIX_SPAWN_SETSCHEDULER | POSIX_SPAWN_USEVFORK | POSIX_SPAWN_SETSID;
+                       POSIX_SPAWN_USEVFORK | POSIX_SPAWN_SETSID;
   if ((unsigned short)flags & ~all) return EINVAL;
   attr->__flags = flags;
   return 0;
@@ -313,12 +318,21 @@ int system(const char *cmd) {
   return status;
 }
 
-/* popen's children, by their FILE (wasix-libc keeps it in the FILE: wasi-libc's FILE is not ours to change) */
+/* popen's children, by their FILE (wasix-libc keeps it in the FILE: wasi-libc's FILE is not ours to change); with
+ * threads, the list under a lock */
 static struct popened {
   FILE *f;
   pid_t pid;
   struct popened *next;
 } *popened;
+#ifdef _REENTRANT
+static pthread_mutex_t popened_lock = PTHREAD_MUTEX_INITIALIZER;
+#define POPENED_LOCK() pthread_mutex_lock(&popened_lock)
+#define POPENED_UNLOCK() pthread_mutex_unlock(&popened_lock)
+#else
+#define POPENED_LOCK() (void)0
+#define POPENED_UNLOCK() (void)0
+#endif
 
 FILE *popen(const char *cmd, const char *mode) {
   int p[2], op, e;
@@ -362,8 +376,10 @@ FILE *popen(const char *cmd, const char *mode) {
         posix_spawn_file_actions_destroy(&fa);
         if (!strchr(mode, 'e')) fcntl(p[op], F_SETFD, 0);
         close(p[1 - op]);
+        POPENED_LOCK();
         *entry = (struct popened){f, pid, popened};
         popened = entry;
+        POPENED_UNLOCK();
         return f;
       }
     }
@@ -378,14 +394,17 @@ fail:
 }
 
 int pclose(FILE *f) {
+  POPENED_LOCK();
   struct popened **at = &popened;
   while (*at && (*at)->f != f) at = &(*at)->next;
   if (!*at) {
+    POPENED_UNLOCK();
     errno = ECHILD;
     return -1;
   }
   struct popened *entry = *at;
   *at = entry->next;
+  POPENED_UNLOCK();
   pid_t pid = entry->pid;
   free(entry);
   int status;

@@ -14,9 +14,21 @@
  *                          sock-child, sock-bulk (children of wxprobe's as peers: child-sock-client, child-sock-echo),
  *                          sock-unix: over the loopback (127.0.0.1, ports of the system's) and in the directory; print,
  *                          exit 0; sock-sigpipe (dies of SIGPIPE).
+ *   mode bits:             mode: stat, lstat, fstat and access of files its caller made (wx-mode-*: t_mode).
+ *   mmap:                  mman: anonymous, private and shared mappings, msync and munmap (webpod-wasix-mman.c).
+ *   step 4 (threads):      the threads build alone (-pthread: wasm32-wasip1-threads, build.sh's wxprobe-threads.js;
+ *                          natively with -pthread). On wasi-threads and preview 1 alone: thread-create, thread-mutex,
+ *                          thread-cond, thread-tls, thread-sleep, thread-file, thread-raise: print, exit 0;
+ *                          thread-exit (exit 5 from a thread), thread-return (main returns 3, a thread running),
+ *                          thread-term (dies of SIGTERM raised in a thread: the runner's proc_raise). With wasix-lite's
+ *                          pipes, processes and signals: thread-pipe, thread-spawn, thread-signal, thread-kill (a child
+ *                          of wxprobe's, child-kill, signals it): print, exit 0.
  * Errors are printed by name (WASI's errno numbers are not Linux's). It runs in a directory of its own (it writes
  * files there: wx-*). */
 #define _GNU_SOURCE
+#ifdef __wasi__
+#define _WASI_EMULATED_MMAN /* (sys/mman.h: libwebpod-wasix's mmap) */
+#endif
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -31,6 +43,7 @@
 #include <stdlib.h>
 #include <stddef.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -73,6 +86,12 @@ static const char *ename(int e) {
     case ETIMEDOUT: return "ETIMEDOUT";
     case ENETUNREACH: return "ENETUNREACH";
     case EFAULT: return "EFAULT";
+    case ENOMEM: return "ENOMEM";
+#ifdef _REENTRANT
+    case EBUSY: return "EBUSY";
+    case EDEADLK: return "EDEADLK";
+    case EPERM: return "EPERM";
+#endif
     default: return "E?";
   }
 }
@@ -565,6 +584,12 @@ static int child_main(int argc, char **argv) {
       if (n < 0) return 4;
     }
     close(s);
+#ifdef _REENTRANT
+  } else if (!strcmp(c, "kill")) {
+    /* thread-kill's: a signal to its parent from another process, once the parent says (a byte on stdin) */
+    char b;
+    if (read(0, &b, 1) != 1 || kill(getppid(), atoi(argv[2]))) return 1;
+#endif
   } else {
     return 2;
   }
@@ -1318,6 +1343,864 @@ static int t_sock_sigpipe(void) {
   return 0;
 }
 
+/* ---- mode bits (the runner's, in filestat's padding: webpod-wasix-stat.c) of files its caller made: wx-mode-x (0755),
+ * wx-mode-n (0644), the directory wx-mode-d (0750), the link wx-mode-l (to wx-mode-x); wx-mode-none is not there ---- */
+static int t_mode(void) {
+  struct stat st;
+  if (stat("wx-mode-x", &st)) {
+    SAY("wx-mode-x: not there (make wx-mode-x 0755, wx-mode-n 0644, wx-mode-d/ 0750, wx-mode-l -> wx-mode-x first)\n");
+    return 2;
+  }
+  static const char *names[] = {"wx-mode-x", "wx-mode-n", "wx-mode-d", "wx-mode-l", "wx-mode-none"};
+  for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
+    const char *n = names[i];
+    errno = 0;
+    int r = stat(n, &st);
+    SAY("%s: stat %s %o", n, r ? ename(errno) : "0", r ? 0 : (unsigned)st.st_mode);
+    r = lstat(n, &st);
+    SAY(", lstat %o", r ? 0 : (unsigned)st.st_mode);
+    errno = 0;
+    r = access(n, X_OK);
+    SAY(", X_OK %s", r ? ename(errno) : "0");
+    errno = 0;
+    r = access(n, R_OK | W_OK);
+    SAY(", R_OK|W_OK %s", r ? ename(errno) : "0");
+    int fd = open(n, O_RDONLY);
+    if (fd >= 0 && !fstat(fd, &st)) SAY(", fstat %o", (unsigned)st.st_mode);
+    if (fd >= 0) close(fd);
+    SAY("\n");
+  }
+  return 0;
+}
+
+/* ---- mmap (webpod-wasix-mman.c: a copy in the heap; a shared writable mapping's writes its file's by msync and munmap)
+ * of wx-mman, 70000 bytes; offsets of 64 KiB, a page of wasm's (16 of Linux's), and lengths that stay in the last page
+ * of the file's (Linux's: past it is SIGBUS) ---- */
+static char mman_buf[70000];
+static const char *mapped(void *p) { return p == MAP_FAILED ? ename(errno) : "mapped"; }
+static int t_mman(void) {
+  enum { SIZE = sizeof mman_buf, OFF = 65536 };
+  int fd = fresh("wx-mman");
+  for (int i = 0; i < SIZE; i++) mman_buf[i] = 'a' + i % 26;
+  write(fd, mman_buf, SIZE);
+
+  char *a = mmap(NULL, 100000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  int zero = a != MAP_FAILED;
+  for (int i = 0; zero && i < 100000; i++) zero = !a[i];
+  a[99999] = 7;
+  int kept = a[99999] == 7;
+  SAY("anonymous: zeroed %d, written %d, munmap %d\n", zero, kept, munmap(a, 100000));
+
+  char *p = mmap(NULL, SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+  SAY("private: the file's bytes %d\n", p != MAP_FAILED && !memcmp(p, mman_buf, SIZE));
+  p[0] = 'X';
+  char mine = p[0];
+  int un = munmap(p, SIZE);
+  SAY("its write its own: %c, munmap %d, the file's first byte %c\n", mine, un, slurp("wx-mman")[0]);
+
+  char *s = mmap(NULL, 5000, PROT_READ | PROT_WRITE, MAP_SHARED, fd, OFF);
+  int same = s != MAP_FAILED && !memcmp(s, mman_buf + OFF, SIZE - OFF), past = 1;
+  for (int i = SIZE - OFF; s != MAP_FAILED && i < 5000; i++) past &= !s[i];
+  SAY("shared at %d: the file's bytes %d, zero past its end %d\n", OFF, same, past);
+  memcpy(s, "SHARED", 6);
+  s[4800] = 'Z';
+  SAY("msync MS_SYNC: %d\n", msync(s, 5000, MS_SYNC));
+  char got[9] = {0};
+  pread(fd, got, 6, OFF);
+  SAY("then the file at %d: %s\n", OFF, got);
+  memcpy(s + 100, "AT-UNMAP", 8);
+  SAY("munmap: %d\n", munmap(s, 5000));
+  memset(got, 0, sizeof got);
+  pread(fd, got, 8, OFF + 100);
+  struct stat st;
+  fstat(fd, &st);
+  SAY("then the file at %d: %s, its size %ld (a write past its end not in it)\n", OFF + 100, got, (long)st.st_size);
+
+  int ro = open("wx-mman", O_RDONLY);
+  char *r = mmap(NULL, SIZE, PROT_READ, MAP_SHARED, ro, 0);
+  close(ro);
+  memcpy(got, r + OFF, 6);
+  got[6] = 0;
+  SAY("read-only shared, its fd closed: %s at %d, munmap %d\n", got, OFF, munmap(r, SIZE));
+  int rw = open("wx-mman", O_RDWR);
+  char *w = mmap(NULL, 10, PROT_READ | PROT_WRITE, MAP_SHARED, rw, 0);
+  close(rw);
+  memcpy(w, "0123456789", 10);
+  un = munmap(w, 10);
+  SAY("shared writable, its fd closed: munmap %d, the file %.12s\n", un, slurp("wx-mman"));
+
+  int rdonly = open("wx-mman", O_RDONLY), wronly = open("wx-mman", O_WRONLY);
+  errno = 0;
+  SAY("length 0: %s\n", mapped(mmap(NULL, 0, PROT_READ, MAP_PRIVATE, fd, 0)));
+  SAY("neither private nor shared: %s\n", mapped(mmap(NULL, 10, PROT_READ, 0, fd, 0)));
+  SAY("shared writable of an O_RDONLY fd: %s\n", mapped(mmap(NULL, 10, PROT_READ | PROT_WRITE, MAP_SHARED, rdonly, 0)));
+  SAY("private of an O_WRONLY fd: %s\n", mapped(mmap(NULL, 10, PROT_READ, MAP_PRIVATE, wronly, 0)));
+  SAY("a closed fd: %s\n", mapped(mmap(NULL, 10, PROT_READ, MAP_PRIVATE, 99, 0)));
+  char *x = mmap(NULL, 10, PROT_READ, MAP_PRIVATE, rdonly, 0);
+  SHOW("msync of it", msync(x, 10, MS_SYNC));
+  SHOW("msync MS_SYNC | MS_ASYNC", msync(x, 10, MS_SYNC | MS_ASYNC));
+  munmap(x, 10);
+  SHOW("msync of what munmap unmapped", msync(x, 10, MS_SYNC));
+  close(rdonly);
+  close(wronly);
+  close(fd);
+  return 0;
+}
+
+#ifdef _REENTRANT
+/* ---- step 4 (threads; the threads build alone: -pthread, for wasm32-wasip1-threads build.sh's wxprobe-threads.js):
+ * pthread's threads, mutexes and conditions, thread-local storage and errno; a thread's fds (the process's), pipes,
+ * children and sleeps; signals with threads (a thread's mask and raise; the process's on the main thread:
+ * docs/design/wasix-lite.md §2.4). What a thread does is printed by the main thread after it, so the lines are the same
+ * each run. ---- */
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+
+static void msleep(int n) {
+  struct timespec t = {n / 1000, (n % 1000) * 1000000L};
+  nanosleep(&t, NULL);
+}
+static long long now_ms(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return t.tv_sec * 1000LL + t.tv_nsec / 1000000;
+}
+static int wait_flag(atomic_int *f, int max_ms) {
+  for (int i = 0; i < max_ms / 10 && !atomic_load(f); i++) msleep(10);
+  return atomic_load(f);
+}
+/* fn(arg) in a thread of its own, joined: its value */
+static intptr_t in_thread(void *(*fn)(void *), void *arg) {
+  pthread_t t;
+  void *r = NULL;
+  if (pthread_create(&t, NULL, fn, arg)) return -1;
+  pthread_join(t, &r);
+  return (intptr_t)r;
+}
+
+static void *t_plus1(void *a) { return (void *)((intptr_t)a + 1); }
+static void *t_self(void *a) {
+  *(pthread_t *)a = pthread_self();
+  return NULL;
+}
+static atomic_int detached_ran;
+static void *t_detached(void *a) {
+  (void)a;
+  msleep(20);
+  atomic_store(&detached_ran, 1);
+  return NULL;
+}
+static void *t_stack(void *a) {
+  (void)a;
+  volatile char b[200000];
+  for (size_t i = 0; i < sizeof b; i++) b[i] = (char)(i & 1);
+  return (void *)(intptr_t)(b[1] + b[sizeof b - 1]);
+}
+
+static int t_thread_create(void) {
+  pthread_t t[8];
+  int created = 0, each = 1;
+  long sum = 0;
+  for (int i = 0; i < 8; i++) created += !pthread_create(&t[i], NULL, t_plus1, (void *)(intptr_t)(10 * i));
+  for (int i = 0; i < 8; i++) {
+    void *r = NULL;
+    each &= !pthread_join(t[i], &r) && (intptr_t)r == 10 * i + 1;
+    sum += (long)(intptr_t)r;
+  }
+  SAY("8 at once: created %d, joined with each its value %d, their sum %ld\n", created, each, sum);
+  pthread_t e, its;
+  pthread_create(&e, NULL, t_self, &its);
+  pthread_join(e, NULL);
+  SAY("pthread_self in it: the one created %d, not the main thread %d\n", !!pthread_equal(its, e), !pthread_equal(its, pthread_self()));
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  int r = pthread_create(&e, &attr, t_detached, NULL);
+  pthread_attr_destroy(&attr);
+  SAY("create detached: %s, it ran %d\n", ename(r), wait_flag(&detached_ran, 5000));
+  atomic_store(&detached_ran, 0);
+  pthread_create(&e, NULL, t_detached, NULL);
+  r = pthread_detach(e);
+  SAY("pthread_detach: %s, it ran %d\n", ename(r), wait_flag(&detached_ran, 5000));
+  size_t size = 0;
+  pthread_attr_init(&attr);
+  pthread_attr_setstacksize(&attr, 512 * 1024);
+  pthread_attr_getstacksize(&attr, &size);
+  void *v = NULL;
+  if (!pthread_create(&e, &attr, t_stack, NULL)) pthread_join(e, &v);
+  pthread_attr_destroy(&attr);
+  SAY("a stack of %zu KiB, 200000 bytes of it used: %ld\n", size / 1024, (long)(intptr_t)v);
+  return 0;
+}
+
+static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+static long under_mutex;
+static atomic_long atomically;
+static void *t_count(void *a) {
+  for (int i = 0; i < (int)(intptr_t)a; i++) {
+    pthread_mutex_lock(&mu);
+    under_mutex++;
+    pthread_mutex_unlock(&mu);
+    atomic_fetch_add(&atomically, 1);
+  }
+  return NULL;
+}
+static void *t_trylock(void *a) {
+  int e = pthread_mutex_trylock(a);
+  if (!e) pthread_mutex_unlock(a);
+  return (void *)(intptr_t)e;
+}
+static void *t_unlock(void *a) { return (void *)(intptr_t)pthread_mutex_unlock(a); }
+static void *t_tryrd(void *a) {
+  int e = pthread_rwlock_tryrdlock(a);
+  if (!e) pthread_rwlock_unlock(a);
+  return (void *)(intptr_t)e;
+}
+static void *t_trywr(void *a) {
+  int e = pthread_rwlock_trywrlock(a);
+  if (!e) pthread_rwlock_unlock(a);
+  return (void *)(intptr_t)e;
+}
+static pthread_once_t once = PTHREAD_ONCE_INIT;
+static atomic_int onces;
+static void once_init(void) { atomic_fetch_add(&onces, 1); }
+static void *t_once(void *a) {
+  (void)a;
+  pthread_once(&once, once_init);
+  return NULL;
+}
+
+static int t_thread_mutex(void) {
+  pthread_t t[4];
+  for (int i = 0; i < 4; i++) pthread_create(&t[i], NULL, t_count, (void *)(intptr_t)20000);
+  for (int i = 0; i < 4; i++) pthread_join(t[i], NULL);
+  SAY("4 threads, 20000 each: under the mutex %ld, atomic %ld\n", under_mutex, (long)atomic_load(&atomically));
+  pthread_mutex_lock(&mu);
+  int held = (int)in_thread(t_trylock, &mu);
+  pthread_mutex_unlock(&mu);
+  SAY("trylock in another thread: held %s, released %s\n", ename(held), ename((int)in_thread(t_trylock, &mu)));
+  pthread_mutexattr_t ma;
+  pthread_mutex_t rec, chk;
+  pthread_mutexattr_init(&ma);
+  pthread_mutexattr_settype(&ma, PTHREAD_MUTEX_RECURSIVE);
+  pthread_mutex_init(&rec, &ma);
+  int a1 = pthread_mutex_lock(&rec), a2 = pthread_mutex_lock(&rec);
+  pthread_mutex_unlock(&rec);
+  int still = (int)in_thread(t_trylock, &rec);
+  pthread_mutex_unlock(&rec);
+  SAY("recursive: locked twice %s %s, unlocked once still held %s, twice free %s\n", ename(a1), ename(a2), ename(still), ename((int)in_thread(t_trylock, &rec)));
+  pthread_mutexattr_settype(&ma, PTHREAD_MUTEX_ERRORCHECK);
+  pthread_mutex_init(&chk, &ma);
+  pthread_mutex_lock(&chk);
+  int again = pthread_mutex_lock(&chk), other = (int)in_thread(t_unlock, &chk);
+  pthread_mutex_unlock(&chk);
+  SAY("errorcheck: locked again %s, unlocked by another thread %s\n", ename(again), ename(other));
+  pthread_mutexattr_destroy(&ma);
+  for (int i = 0; i < 4; i++) pthread_create(&t[i], NULL, t_once, NULL);
+  for (int i = 0; i < 4; i++) pthread_join(t[i], NULL);
+  SAY("pthread_once in 4 threads: ran %d\n", atomic_load(&onces));
+  pthread_rwlock_t rw = PTHREAD_RWLOCK_INITIALIZER;
+  pthread_rwlock_rdlock(&rw);
+  int rd = (int)in_thread(t_tryrd, &rw), wr = (int)in_thread(t_trywr, &rw);
+  pthread_rwlock_unlock(&rw);
+  SAY("rwlock read-held: another reader %s, a writer %s; released, a writer %s\n", ename(rd), ename(wr), ename((int)in_thread(t_trywr, &rw)));
+  return 0;
+}
+
+#define SLOTS 4
+static struct {
+  pthread_mutex_t mu;
+  pthread_cond_t filled, emptied;
+  int buf[SLOTS], head, n, done;
+} queue = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER, {0}, 0, 0, 0};
+struct took {
+  long sum;
+  int count;
+};
+static void *t_produce(void *a) {
+  for (int i = 1; i <= (int)(intptr_t)a; i++) {
+    pthread_mutex_lock(&queue.mu);
+    while (queue.n == SLOTS) pthread_cond_wait(&queue.emptied, &queue.mu);
+    queue.buf[(queue.head + queue.n++) % SLOTS] = i;
+    pthread_cond_signal(&queue.filled);
+    pthread_mutex_unlock(&queue.mu);
+  }
+  pthread_mutex_lock(&queue.mu);
+  queue.done = 1;
+  pthread_cond_broadcast(&queue.filled);
+  pthread_mutex_unlock(&queue.mu);
+  return NULL;
+}
+static void *t_consume(void *a) {
+  struct took *t = a;
+  for (;;) {
+    pthread_mutex_lock(&queue.mu);
+    while (!queue.n && !queue.done) pthread_cond_wait(&queue.filled, &queue.mu);
+    if (!queue.n) {
+      pthread_mutex_unlock(&queue.mu);
+      return NULL;
+    }
+    int v = queue.buf[queue.head];
+    queue.head = (queue.head + 1) % SLOTS;
+    queue.n--;
+    pthread_cond_signal(&queue.emptied);
+    pthread_mutex_unlock(&queue.mu);
+    t->sum += v;
+    t->count++;
+  }
+}
+static pthread_mutex_t go_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t go_cv = PTHREAD_COND_INITIALIZER;
+static int go, waiting, woken;
+static void *t_wait_go(void *a) {
+  (void)a;
+  pthread_mutex_lock(&go_mu);
+  waiting++;
+  pthread_cond_broadcast(&go_cv);
+  while (!go) pthread_cond_wait(&go_cv, &go_mu);
+  woken++;
+  pthread_mutex_unlock(&go_mu);
+  return NULL;
+}
+
+static int t_thread_cond(void) {
+  pthread_t p, c[2];
+  struct took took[2] = {{0, 0}, {0, 0}};
+  pthread_create(&p, NULL, t_produce, (void *)(intptr_t)2000);
+  for (int i = 0; i < 2; i++) pthread_create(&c[i], NULL, t_consume, &took[i]);
+  pthread_join(p, NULL);
+  for (int i = 0; i < 2; i++) pthread_join(c[i], NULL);
+  SAY("2000 through 4 slots to 2 consumers: %d taken, their sum %ld\n", took[0].count + took[1].count, took[0].sum + took[1].sum);
+  pthread_t w[3];
+  for (int i = 0; i < 3; i++) pthread_create(&w[i], NULL, t_wait_go, NULL);
+  pthread_mutex_lock(&go_mu);
+  while (waiting < 3) pthread_cond_wait(&go_cv, &go_mu);
+  go = 1;
+  pthread_cond_broadcast(&go_cv);
+  pthread_mutex_unlock(&go_mu);
+  for (int i = 0; i < 3; i++) pthread_join(w[i], NULL);
+  SAY("broadcast to 3 waiting: woken %d\n", woken);
+  struct timespec dl;
+  clock_gettime(CLOCK_REALTIME, &dl);
+  dl.tv_nsec += 100 * 1000000L;
+  if (dl.tv_nsec >= 1000000000L) dl.tv_sec++, dl.tv_nsec -= 1000000000L;
+  pthread_mutex_lock(&go_mu);
+  long long t0 = now_ms();
+  int e = pthread_cond_timedwait(&go_cv, &go_mu, &dl);
+  long long took_ms = now_ms() - t0;
+  pthread_mutex_unlock(&go_mu);
+  SAY("timedwait of 100 ms, no signal: %s, after 90 ms or more %d\n", ename(e), took_ms >= 90);
+  return 0;
+}
+
+static _Thread_local int tls_n = 100;
+static pthread_barrier_t bar;
+struct tls {
+  int add, start, end, err, err_after;
+  int *errno_at;
+};
+static void *t_tls(void *a) {
+  struct tls *o = a;
+  o->start = tls_n;
+  tls_n += o->add;
+  errno = 0;
+  close(-1);
+  o->err = errno;
+  o->errno_at = &errno;
+  pthread_barrier_wait(&bar);
+  pthread_barrier_wait(&bar);
+  o->err_after = errno;
+  o->end = tls_n;
+  return NULL;
+}
+
+static int t_thread_tls(void) {
+  struct tls o[3] = {{.add = 1}, {.add = 2}, {.add = 3}};
+  pthread_t t[3];
+  pthread_barrier_init(&bar, NULL, 4);
+  tls_n = 7;
+  for (int i = 0; i < 3; i++) pthread_create(&t[i], NULL, t_tls, &o[i]);
+  pthread_barrier_wait(&bar);
+  errno = 0;
+  open("wx-no-such-file", O_RDONLY);
+  int mine = errno;
+  pthread_barrier_wait(&bar);
+  for (int i = 0; i < 3; i++) pthread_join(t[i], NULL);
+  pthread_barrier_destroy(&bar);
+  int starts = 1, ends = 1, errs = 1, own = 1;
+  for (int i = 0; i < 3; i++) {
+    starts &= o[i].start == 100;
+    ends &= o[i].end == 100 + o[i].add;
+    errs &= o[i].err == EBADF && o[i].err_after == EBADF;
+    own &= o[i].errno_at != &errno && (i == 0 || o[i].errno_at != o[i - 1].errno_at);
+  }
+  SAY("_Thread_local in 3 threads: each starts at its initializer %d, its own after %d; the main thread's %d\n", starts, ends, tls_n);
+  SAY("errno: the main thread's %s while each thread's EBADF %d, at an address of its own %d\n", ename(mine), errs, own);
+  return 0;
+}
+
+struct sleeper {
+  atomic_int woke;
+  int r;
+  long long slept;
+};
+static void *t_sleeper(void *a) {
+  struct sleeper *s = a;
+  long long t0 = now_ms();
+  struct timespec t = {0, 300 * 1000000L};
+  s->r = nanosleep(&t, NULL);
+  s->slept = now_ms() - t0;
+  atomic_store(&s->woke, 1);
+  return NULL;
+}
+
+static int t_thread_sleep(void) {
+  struct sleeper s = {0};
+  pthread_t t;
+  pthread_create(&t, NULL, t_sleeper, &s);
+  int fd = fresh("wx-thread-sleep"), steps = 0;
+  for (int i = 0; i < 5; i++) {
+    char line[16];
+    int n = snprintf(line, sizeof line, "step %d\n", i);
+    steps += write(fd, line, n) == n;
+    msleep(20);
+  }
+  close(fd);
+  int woke = atomic_load(&s.woke);
+  pthread_join(t, NULL);
+  SAY("while a thread sleeps 300 ms, the main thread: %d steps, the thread still asleep after them %d\n", steps, !woke);
+  SAY("the thread: nanosleep %d, slept its 300 ms %d\n", s.r, s.slept >= 295);
+  SAY("file: %s", slurp("wx-thread-sleep"));
+  return 0;
+}
+
+static void *t_read_fd(void *a) {
+  static char b[64];
+  ssize_t n = read(*(int *)a, b, sizeof b - 1);
+  b[n < 0 ? 0 : n] = 0;
+  return b;
+}
+static void *t_seek(void *a) { return (void *)(intptr_t)lseek(*(int *)a, 5, SEEK_SET); }
+static void *t_close(void *a) { return (void *)(intptr_t)close(*(int *)a); }
+static void *t_open_write(void *a) {
+  int fd = open(a, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd >= 0) write(fd, "from a thread\n", 14);
+  return (void *)(intptr_t)fd;
+}
+static void *t_slurp(void *a) { return slurp(a); }
+static void *t_own_file(void *a) {
+  char name[32], line[32];
+  snprintf(name, sizeof name, "wx-thread-%d", (int)(intptr_t)a);
+  int fd = fresh(name), n = snprintf(line, sizeof line, "thread %d\n", (int)(intptr_t)a);
+  int ok = fd >= 0 && write(fd, line, n) == n;
+  close(fd);
+  return (void *)(intptr_t)ok;
+}
+
+static int t_thread_file(void) {
+  int fd = fresh("wx-thread-in");
+  write(fd, "from the main thread\n", 21);
+  close(fd);
+  fd = open("wx-thread-in", O_RDONLY);
+  SAY("the main thread's fd, read in a thread: %s", (char *)in_thread(t_read_fd, &fd));
+  long at = (long)in_thread(t_seek, &fd);
+  char b[64];
+  ssize_t n = read(fd, b, sizeof b - 1);
+  b[n < 0 ? 0 : n] = 0;
+  SAY("lseek in a thread: %ld, then the main thread reads: %s", at, b);
+  int closed = (int)in_thread(t_close, &fd);
+  errno = 0;
+  n = read(fd, b, 1);
+  SAY("closed in a thread: %d, then the main thread's read %ld %s\n", closed, (long)n, n < 0 ? ename(errno) : "");
+  int wfd = (int)in_thread(t_open_write, "wx-thread-out");
+  SAY("a thread's open: %d\n", wfd >= 0);
+  write(wfd, "and the main thread\n", 20);
+  close(wfd);
+  SAY("its file, read by path in a thread:\n%s", (char *)in_thread(t_slurp, "wx-thread-out"));
+  pthread_t t[4];
+  int ok = 0, same = 0;
+  for (int i = 0; i < 4; i++) pthread_create(&t[i], NULL, t_own_file, (void *)(intptr_t)i);
+  for (int i = 0; i < 4; i++) {
+    void *r = NULL;
+    pthread_join(t[i], &r);
+    ok += (int)(intptr_t)r;
+  }
+  for (int i = 0; i < 4; i++) {
+    char name[32], line[32];
+    snprintf(name, sizeof name, "wx-thread-%d", i);
+    snprintf(line, sizeof line, "thread %d\n", i);
+    same += !strcmp(slurp(name), line);
+  }
+  SAY("4 threads at once, a file each: written %d, read back %d\n", ok, same);
+  return 0;
+}
+
+static pthread_t raised_on;
+static atomic_int raised;
+static void on_raised(int sig) {
+  (void)sig;
+  raised_on = pthread_self();
+  atomic_fetch_add(&raised, 1);
+}
+struct masked {
+  int inherited, before, pending, after, on_it, mine;
+};
+static void *t_masked(void *a) {
+  struct masked *o = a;
+  sigset_t cur, s;
+  pthread_sigmask(SIG_BLOCK, NULL, &cur);
+  o->inherited = sigismember(&cur, SIGUSR2);
+  raise(SIGUSR2);
+  o->before = atomic_load(&raised);
+  sigpending(&cur);
+  o->pending = sigismember(&cur, SIGUSR2);
+  sigemptyset(&s);
+  sigaddset(&s, SIGUSR2);
+  pthread_sigmask(SIG_UNBLOCK, &s, NULL);
+  o->after = atomic_load(&raised);
+  o->on_it = !!pthread_equal(raised_on, pthread_self());
+  sigemptyset(&s);
+  sigaddset(&s, SIGUSR1);
+  pthread_sigmask(SIG_BLOCK, &s, NULL);
+  pthread_sigmask(SIG_BLOCK, NULL, &cur);
+  o->mine = sigismember(&cur, SIGUSR1);
+  return NULL;
+}
+static void *t_raise1(void *a) {
+  (void)a;
+  raise(SIGUSR1);
+  return (void *)(intptr_t)(atomic_load(&raised) == 2 && pthread_equal(raised_on, pthread_self()));
+}
+
+static int t_thread_raise(void) {
+  signal(SIGUSR1, on_raised);
+  signal(SIGUSR2, on_raised);
+  sigset_t s, cur;
+  sigemptyset(&s);
+  sigaddset(&s, SIGUSR2);
+  SAY("pthread_sigmask SIG_BLOCK SIGUSR2: %s\n", ename(pthread_sigmask(SIG_BLOCK, &s, NULL)));
+  struct masked o = {0};
+  in_thread(t_masked, &o);
+  SAY("a thread starts with its creator's mask: SIGUSR2 blocked %d\n", o.inherited);
+  SAY("raise in it while blocked: ran %d, pending in the thread %d\n", o.before, o.pending);
+  sigpending(&cur);
+  SAY("not the main thread's: pending %d\n", sigismember(&cur, SIGUSR2));
+  SAY("unblocked in the thread: ran %d, on that thread %d\n", o.after, o.on_it);
+  pthread_sigmask(SIG_BLOCK, NULL, &cur);
+  SAY("its SIGUSR1 blocked %d, not in the main thread's mask %d\n", o.mine, !sigismember(&cur, SIGUSR1));
+  pthread_sigmask(SIG_UNBLOCK, &s, NULL);
+  SAY("unblocked in the main thread: ran %d (none held for it)\n", atomic_load(&raised));
+  SAY("raise SIGUSR1 in a thread: the handler on it, at once %d\n", (int)in_thread(t_raise1, NULL));
+  SAY("pthread_sigmask bad how: %s\n", ename(pthread_sigmask(99, &s, NULL)));
+  return 0;
+}
+
+static void *t_exit5(void *a) {
+  (void)a;
+  msleep(50);
+  SAY("exit 5 from a thread, the main thread in pthread_join\n");
+  exit(5);
+}
+static int t_thread_exit(void) {
+  pthread_t t;
+  pthread_create(&t, NULL, t_exit5, NULL);
+  pthread_join(t, NULL);
+  SAY("not here\n");
+  return 0;
+}
+
+static void *t_raise_term(void *a) {
+  (void)a;
+  SAY("SIGTERM raised in a thread\n");
+  raise(SIGTERM);
+  SAY("not here\n");
+  return NULL;
+}
+static int t_thread_term(void) {
+  pthread_t t;
+  pthread_create(&t, NULL, t_raise_term, NULL);
+  pthread_join(t, NULL);
+  SAY("not here\n");
+  return 0;
+}
+
+static void *t_forever(void *a) {
+  (void)a;
+  for (;;) msleep(1000);
+  return NULL;
+}
+static int t_thread_return(void) {
+  pthread_t t;
+  pthread_create(&t, NULL, t_forever, NULL);
+  msleep(50);
+  SAY("main returns 3, a thread still running\n");
+  return 3;
+}
+
+struct piper {
+  int fd, wrong;
+  long n;
+  long long blocked;
+  short revents;
+  char got[16];
+};
+static char pattern(long i) { return (char)('a' + i % 23); }
+static void *t_pipe_writer(void *a) {
+  struct piper *p = a;
+  char b[4096];
+  for (long i = 0; i < 64; i++) {
+    for (int j = 0; j < 4096; j++) b[j] = pattern(i * 4096 + j);
+    if (write(p->fd, b, sizeof b) == (ssize_t)sizeof b) p->n += sizeof b;
+    else p->wrong++;
+  }
+  close(p->fd);
+  return NULL;
+}
+static void *t_pipe_reader(void *a) {
+  struct piper *p = a;
+  char b[1000];
+  ssize_t r;
+  while ((r = read(p->fd, b, sizeof b)) > 0)
+    for (ssize_t i = 0; i < r; i++) p->wrong += b[i] != pattern(p->n++);
+  return NULL;
+}
+static void *t_pipe_wait(void *a) {
+  struct piper *p = a;
+  long long t0 = now_ms();
+  ssize_t r = read(p->fd, p->got, sizeof p->got - 1);
+  p->blocked = now_ms() - t0;
+  p->got[r < 0 ? 0 : r] = 0;
+  return NULL;
+}
+static void *t_pipe_poll(void *a) {
+  struct piper *p = a;
+  struct pollfd f = {p->fd, POLLIN, 0};
+  p->n = poll(&f, 1, 5000);
+  p->revents = f.revents;
+  return NULL;
+}
+static void *t_pipe_sigpipe(void *a) {
+  struct piper *p = a;
+  sigset_t s, pend;
+  sigemptyset(&s);
+  sigaddset(&s, SIGPIPE);
+  pthread_sigmask(SIG_BLOCK, &s, NULL);
+  errno = 0;
+  p->n = write(p->fd, "x", 1);
+  p->wrong = errno;
+  sigpending(&pend);
+  p->revents = (short)sigismember(&pend, SIGPIPE);
+  return NULL;
+}
+
+static int t_thread_pipe(void) {
+  int p[2];
+  pipe(p);
+  struct piper w = {.fd = p[1]};
+  pthread_t t;
+  pthread_create(&t, NULL, t_pipe_writer, &w);
+  char b[1000];
+  long got = 0;
+  int wrong = 0;
+  ssize_t r;
+  while ((r = read(p[0], b, sizeof b)) > 0)
+    for (ssize_t i = 0; i < r; i++) wrong += b[i] != pattern(got++);
+  pthread_join(t, NULL);
+  close(p[0]);
+  SAY("256 KiB from a thread through a pipe: written %ld %d, read %ld, wrong %d, then EOF %ld\n", w.n, w.wrong, got, wrong, (long)r);
+  pipe(p);
+  struct piper rd = {.fd = p[0]};
+  pthread_create(&t, NULL, t_pipe_reader, &rd);
+  char out[4096];
+  long sent = 0;
+  for (int i = 0; i < 25; i++) {
+    for (int j = 0; j < 4096; j++) out[j] = pattern(sent + j);
+    if (write(p[1], out, sizeof out) == (ssize_t)sizeof out) sent += sizeof out;
+  }
+  close(p[1]);
+  pthread_join(t, NULL);
+  close(p[0]);
+  SAY("100 KiB to a thread: sent %ld, it read %ld, wrong %d\n", sent, rd.n, rd.wrong);
+  pipe(p);
+  struct piper wt = {.fd = p[0]};
+  pthread_create(&t, NULL, t_pipe_wait, &wt);
+  msleep(100);
+  write(p[1], "late", 4);
+  pthread_join(t, NULL);
+  SAY("a thread's read of an empty pipe waits: got %s, after 90 ms or more %d\n", wt.got, wt.blocked >= 90);
+  struct piper pl = {.fd = p[0]};
+  pthread_create(&t, NULL, t_pipe_poll, &pl);
+  msleep(50);
+  write(p[1], "x", 1);
+  pthread_join(t, NULL);
+  SAY("poll in a thread, then a write: %ld %s\n", pl.n, revents(pl.revents));
+  close(p[0]);
+  struct piper sp = {.fd = p[1]};
+  in_thread(t_pipe_sigpipe, &sp);
+  sigset_t pend;
+  sigpending(&pend);
+  SAY("no reader, SIGPIPE blocked in the writing thread: write %ld %s, SIGPIPE pending in it %d, not in the main thread %d\n", sp.n, ename(sp.wrong), sp.revents, !sigismember(&pend, SIGPIPE));
+  close(p[1]);
+  return 0;
+}
+
+/* (a child's output, read into the caller's buffer: drain's is one of the process's) */
+static void drain_into(int fd, char *b, size_t size) {
+  size_t n = 0;
+  ssize_t r;
+  while (n < size - 1 && (r = read(fd, b + n, size - 1 - n)) > 0) n += r;
+  b[n] = 0;
+}
+struct spawned {
+  const char *arg;
+  int status;
+  char out[64];
+};
+static int status_of(pid_t pid) {
+  int st = 0;
+  pid_t w;
+  while ((w = waitpid(pid, &st, 0)) < 0 && errno == EINTR);
+  return w == pid && WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+static void *t_spawn_echo(void *a) {
+  struct spawned *s = a;
+  int r;
+  pid_t pid = piped(1, &r, "echo", s->arg);
+  drain_into(r, s->out, sizeof s->out);
+  close(r);
+  s->status = status_of(pid);
+  return NULL;
+}
+static void *t_child_exit(void *a) {
+  struct spawned *s = a;
+  s->status = status_of(child(NULL, NULL, NULL, "exit", s->arg, (char *)0));
+  return NULL;
+}
+static void *t_wait_child(void *a) {
+  (void)a;
+  int st = 0;
+  pid_t w = wait(&st);
+  return (void *)(intptr_t)(w > 0 && WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+}
+static void *t_popen_line(void *a) {
+  struct spawned *s = a;
+  char cmd[64];
+  snprintf(cmd, sizeof cmd, "echo %s", s->arg);
+  FILE *f = popen(cmd, "r");
+  if (!f) return NULL;
+  if (!fgets(s->out, sizeof s->out, f)) s->out[0] = 0;
+  int st = pclose(f);
+  s->status = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+  return NULL;
+}
+
+static int t_thread_spawn(void) {
+  struct spawned e = {.arg = "from-a-thread"};
+  pthread_t t;
+  fflush(stdout);
+  pthread_create(&t, NULL, t_spawn_echo, &e);
+  int mine = status_of(child(NULL, NULL, NULL, "exit", "3", (char *)0));
+  pthread_join(t, NULL);
+  SAY("a thread's child, through a pipe: %s", e.out);
+  SAY("its exit %d; the main thread's child at the same time: exit %d\n", e.status, mine);
+  struct spawned x[3] = {{.arg = "4"}, {.arg = "5"}, {.arg = "6"}};
+  pthread_t ts[3];
+  for (int i = 0; i < 3; i++) pthread_create(&ts[i], NULL, t_child_exit, &x[i]);
+  for (int i = 0; i < 3; i++) pthread_join(ts[i], NULL);
+  SAY("3 threads, a child each, waitpid of its own: exit %d %d %d\n", x[0].status, x[1].status, x[2].status);
+  child(NULL, NULL, NULL, "exit", "9", (char *)0);
+  SAY("wait in a thread for the main thread's child: exit %d\n", (int)in_thread(t_wait_child, NULL));
+  struct spawned po[2] = {{.arg = "popen-0"}, {.arg = "popen-1"}};
+  for (int i = 0; i < 2; i++) pthread_create(&ts[i], NULL, t_popen_line, &po[i]);
+  for (int i = 0; i < 2; i++) pthread_join(ts[i], NULL);
+  SAY("popen in 2 threads at once: %s", po[0].out);
+  SAY("and %s", po[1].out);
+  SAY("pclose: %d %d\n", po[0].status, po[1].status);
+  return 0;
+}
+
+static pthread_t signalled_on;
+static atomic_int signalled;
+static void on_signalled(int sig) {
+  (void)sig;
+  signalled_on = pthread_self();
+  atomic_fetch_add(&signalled, 1);
+}
+struct worker {
+  atomic_int stop;
+  int eintr;
+  long rounds;
+};
+static void *t_work(void *a) {
+  struct worker *w = a;
+  while (!atomic_load(&w->stop)) {
+    struct timespec t = {0, 10 * 1000000L};
+    if (nanosleep(&t, NULL) < 0 && errno == EINTR) w->eintr++;
+    w->rounds++;
+  }
+  return NULL;
+}
+
+static int t_thread_signal(void) {
+  pthread_t self_t = pthread_self();
+  struct sigaction a;
+  memset(&a, 0, sizeof a);
+  a.sa_handler = on_signalled;
+  sigaction(SIGALRM, &a, NULL);
+  struct worker w = {0};
+  pthread_t t;
+  pthread_create(&t, NULL, t_work, &w);
+  struct itimerval v = {{0, 0}, {0, 100000}};
+  setitimer(ITIMER_REAL, &v, NULL);
+  struct timespec ts = {3, 0}, left = {0, 0};
+  errno = 0;
+  int r = nanosleep(&ts, &left);
+  const char *how = r < 0 ? ename(errno) : "0";
+  msleep(50);
+  atomic_store(&w.stop, 1);
+  pthread_join(t, NULL);
+  SAY("SIGALRM with a thread running: the handler ran %d, on the main thread %d; its sleep of 3 s %s, 2 s or more left %d\n", atomic_load(&signalled), !!pthread_equal(signalled_on, self_t), how, left.tv_sec >= 2);
+  SAY("the thread went on, not interrupted: %d\n", w.eintr == 0 && w.rounds > 0);
+  return 0;
+}
+
+static int t_thread_kill(void) {
+  pthread_t self_t = pthread_self();
+  struct sigaction a;
+  memset(&a, 0, sizeof a);
+  a.sa_handler = on_signalled;
+  sigaction(SIGUSR1, &a, NULL);
+  struct worker w = {0};
+  pthread_t t;
+  pthread_create(&t, NULL, t_work, &w);
+  char sig[8];
+  snprintf(sig, sizeof sig, "%d", SIGUSR1);
+  /* (the child signals once posix_spawn is done here: a native one blocks the thread's signals meanwhile) */
+  int p[2];
+  pipe(p);
+  posix_spawn_file_actions_t fa;
+  posix_spawn_file_actions_init(&fa);
+  posix_spawn_file_actions_adddup2(&fa, p[0], 0);
+  posix_spawn_file_actions_addclose(&fa, p[0]);
+  posix_spawn_file_actions_addclose(&fa, p[1]);
+  fflush(stdout);
+  pid_t pid = child(&fa, NULL, NULL, "kill", sig, (char *)0);
+  posix_spawn_file_actions_destroy(&fa);
+  close(p[0]);
+  write(p[1], "k", 1);
+  close(p[1]);
+  int st = status_of(pid);
+  int ran = wait_flag(&signalled, 5000);
+  msleep(50);
+  atomic_store(&w.stop, 1);
+  pthread_join(t, NULL);
+  SAY("a child's SIGUSR1 to the process, a thread running: the child exit %d, the handler ran %d, on the main thread %d\n", st, ran, !!pthread_equal(signalled_on, self_t));
+  SAY("the thread went on, not interrupted: %d\n", w.eintr == 0 && w.rounds > 0);
+  return 0;
+}
+#endif
+
 int main(int argc, char **argv) {
   static const struct { const char *name; int (*run)(void); } tests[] = {
     {"dup", t_dup}, {"dup2", t_dup2}, {"dup3", t_dup3}, {"fcntl", t_fcntl}, {"pipe", t_pipe}, {"pipe2", t_pipe2},
@@ -1330,7 +2213,15 @@ int main(int argc, char **argv) {
     {"kill-child", t_kill_child}, {"spawn-sigdisp", t_spawn_sigdisp}, {"system", t_system}, {"popen", t_popen},
     {"sock-tcp", t_sock_tcp}, {"sock-nonblock", t_sock_nonblock}, {"sock-refused", t_sock_refused}, {"sock-udp", t_sock_udp},
     {"sock-resolve", t_sock_resolve}, {"sock-opts", t_sock_opts}, {"sock-errors", t_sock_errors}, {"sock-child", t_sock_child},
-    {"sock-bulk", t_sock_bulk}, {"sock-unix", t_sock_unix}, {"sock-sigpipe", t_sock_sigpipe},
+    {"sock-bulk", t_sock_bulk}, {"sock-unix", t_sock_unix}, {"sock-sigpipe", t_sock_sigpipe}, {"mode", t_mode},
+    {"mman", t_mman},
+#ifdef _REENTRANT
+    {"thread-create", t_thread_create}, {"thread-mutex", t_thread_mutex}, {"thread-cond", t_thread_cond},
+    {"thread-tls", t_thread_tls}, {"thread-sleep", t_thread_sleep}, {"thread-file", t_thread_file},
+    {"thread-raise", t_thread_raise}, {"thread-exit", t_thread_exit}, {"thread-term", t_thread_term},
+    {"thread-return", t_thread_return}, {"thread-pipe", t_thread_pipe}, {"thread-spawn", t_thread_spawn},
+    {"thread-signal", t_thread_signal}, {"thread-kill", t_thread_kill},
+#endif
   };
   setvbuf(stdout, NULL, _IOLBF, 0);
   self = getenv("WXPROBE_SELF") ? getenv("WXPROBE_SELF") : argv[0];

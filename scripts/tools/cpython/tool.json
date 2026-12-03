@@ -1,10 +1,10 @@
 {
   "name": "cpython",
   "version": "3.15.2",
-  "revision": 1,
+  "revision": 2,
   "title": "CPython",
   "summary": "the Python language's reference interpreter, with its standard library",
-  "license": "PSF-2.0 AND Zlib AND bzip2-1.0.6 AND 0BSD AND blessing AND MIT AND BSD-2-Clause AND BSD-3-Clause",
+  "license": "PSF-2.0 AND Zlib AND bzip2-1.0.6 AND 0BSD AND blessing AND MIT AND BSD-2-Clause AND BSD-3-Clause AND Apache-2.0",
   "homepage": "https://www.python.org",
   "wasmtime": true,
   "source": {
@@ -46,18 +46,28 @@
       "version": "CPython's copies",
       "license": "BSD-2-Clause, MIT, MIT, MIT",
       "source": "CPython's Modules/_decimal/libmpdec, Modules/expat, Modules/_hacl, Objects/mimalloc (their licenses: licenses/CPython-license.rst)"
+    },
+    {
+      "name": "OpenSSL",
+      "version": "3.5.10",
+      "license": "Apache-2.0",
+      "source": "https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz",
+      "sha256": "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03"
     }
   ],
   "notes": [
     "Its commands are `python3.15` and `cpython`: `python`, `python3` and `pip` are webpod's Pyodide package's (@webpodjs/tool-pyodide), whose pip installs for that interpreter. This one is the light, offline script interpreter (0.2 s to start).",
-    "CPython's own WASI build (Platforms/WASI) with what the official WASI builds lack linked in: zlib (gzip, zipfile, tarfile), bz2, lzma, sqlite3 and decimal's C implementation. hashlib's algorithms are CPython's built-in HACL* ones: there is no OpenSSL, so no ssl module and no hashlib.pbkdf2_hmac or scrypt.",
-    "WASI preview 1 has no processes, threads or sockets: subprocess fails (OSError 58, ENOTSUP), os has no system or fork, threading.Thread.start raises RuntimeError, and there is no socket networking, so no pip, urllib downloads or servers (webpod's Pyodide package is the one for those).",
+    "CPython's own WASI build (Platforms/WASI) with what the official WASI builds lack linked in: zlib (gzip, zipfile, tarfile), bz2, lzma, sqlite3, decimal's C implementation and OpenSSL 3.5 (ssl, hashlib's OpenSSL algorithms: pbkdf2_hmac, scrypt), on libwebpod-wasix: a program of abi `wasix-lite` (docs/design/wasix-lite.md), which host mode runs on its runner of WASIX's subset.",
+    "Processes: subprocess's children are libwebpod-wasix's posix_spawn (host processes as a node process's: node, wasm and the guest's programs, by the route), with pipes, cwd, env and their exit codes and signals; os.system and os.popen run `/bin/sh -c` (the guest's shell), os.posix_spawn, os.waitpid and os.kill are there. There is no fork: preexec_fn raises RuntimeError, pass_fds ValueError (of the fds above 2 a node child gets pipes' ends alone, a wasm child none; close_fds=False leaves it those), start_new_session, process_group, user, group and umask change nothing, os.fork and multiprocessing are not there.",
+    "Sockets: socket (TCP, UDP, IPv6 and AF_UNIX between host processes), select.poll, socket.getaddrinfo (/etc/hosts, then host mode's resolver) and ssl, over host mode's net Worker as a node process's connections and listening ports: urllib and http.client of http and https URLs, http.server, pip's downloads. ssl verifies with the guest's CA bundle and directory, OpenSSL's defaults at /etc/ssl (cert.pem, certs/), where host mode gives host processes the pod's CA; SSL_CERT_FILE and SSL_CERT_DIR as OpenSSL reads them.",
+    "mmap is libwebpod-wasix's: a mapping is a copy of the file in memory, a shared writable one written back to its file by flush() and close() (not at once: another process, or a read() of the file meanwhile, sees its writes after those); no resize(). os.getuid(), geteuid(), getgid() and getegid() are 0 (the pod's root); there are no pwd, grp and fcntl modules.",
+    "No threads yet (wasix-lite's fourth step): threading.Thread.start raises RuntimeError, so what starts a thread (concurrent.futures' thread pools, socketserver's ThreadingMixIn, http.server's ThreadingHTTPServer as `python -m http.server` uses) fails as before.",
     "The standard library is one zip (lib/python315.zip: sources and their bytecode), without the tests, IDLE, Tk and ensurepip. Packages of your own go on PYTHONPATH (a WASI build has no user site directory unless PYTHONUSERBASE is set: then it is $PYTHONUSERBASE/lib/python3.15/site-packages).",
     "Local time is UTC (wasi-libc has no time zones); sys.platform is \"wasi\".",
-    "It runs on webpod's host only (the manifest's `guestRun: \"none\"`): in the guest (without host mode, or when the host lacks what it needs: stdin) a `python3.15` of the image's later on PATH runs instead, else the command exits 126 (the guest's node runs WASI on uvwasi, which crashes on some of CPython's work: writing an xz tar)."
+    "It runs on webpod's host only (the manifest's `guestRun: \"none\"`): in the guest (without host mode, or when the host lacks what it needs: stdin, wasix-lite) a `python3.15` of the image's later on PATH runs instead, else the command exits 126 (the guest's node has no wasix_32v1). Processes and sockets are optional: on a host without them (wasix-lite's earlier steps) their calls fail (ENOSYS), as subprocess and socket report it."
   ],
   "webpod": {
-    "abi": "wasip1",
+    "abi": "wasix-lite",
     "commands": {
       "python3.15": {
         "wasm": "bin/python.wasm",
@@ -80,6 +90,5 @@
       "stdin": true
     },
     "guestRun": "none"
-  },
-  "testRunner": "wasmtime"
+  }
 }
