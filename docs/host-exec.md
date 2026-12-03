@@ -578,7 +578,10 @@ The task that closes one updates this list when it is merged:
   (SQLite's own unix-dotfile lock: a WASI build's `sqlite3` that does not name its owner from
   `WEBPOD_LOCK_OWNER`, WASI above, or one in the guest; a host mode before 0.3.0) names no owner:
   it is taken for gone once 10 s old (SQLite touches it only when it locks more), so such a program
-  that holds a transaction open longer can have its lock taken over. Of a pod in several tabs
+  that holds a transaction open longer can have its lock taken over. A WASI instance that keeps a lock
+  between calls into it (a reactor) and node:sqlite on the same database in one process and one thread:
+  host-lock.js takes the instance's lock for one this thread left and takes it over (the sqlite3 shell
+  is a process of its own, which this does not touch). Of a pod in several tabs
   (`shareTabs`), only the one that holds the workspace runs host processes on it, so those of two tabs
   never use a database at once; when that tab closes, the next one's take over the locks its processes
   left (their session is gone, as after a reload) and roll back what they left unfinished.
