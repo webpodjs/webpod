@@ -1,6 +1,6 @@
 # WebPod 0.3.0: release notes (draft)
 
-> Draft for the GitHub release, against develop 66409e0 (0.2.4 released). The release's
+> Draft for the GitHub release, against 0.2.6 (what is new since the latest 0.2.x release). The release's
 > notes are `CHANGELOG.md`'s "v0.3.0" section (`scripts/release/changelog.mjs`); this is the summary at its top and
 > the known issues, to be checked against the CHANGELOG once develop is pushed. *(pending)*: not in develop yet;
 > *(check)*: to confirm before the release. Upgrading from 0.2.x: `docs/upgrade-0.3.md`.
@@ -61,15 +61,15 @@ records other than A and AAAA through the relay, JSPI (`WebAssembly.Suspending`)
 
 CommonJS apps start faster (a module read in one round trip, lookups from directory listings), big ES modules
 load faster, directory walks and WASI programs make fewer round trips, napi-rs threads start sooner, a chain of
-`setTimeout(f, 0)` steps at node's 1 ms instead of the browsers' 4. The engine's guest RAM is resident only where
-the guest touches it (0.2.4); the guest agent no longer scans every process each 50 ms to learn
-whether anything watches the workspace; the FS Worker reuses its buffers. A pod no longer runs out of memory in
-Chromium after about 900 host processes: the FS Worker kept 4 MiB for each process that had ended.
+`setTimeout(f, 0)` steps at node's 1 ms instead of the browsers' 4. The guest agent no longer scans every process
+each 50 ms to learn whether anything watches the workspace; the FS Worker reuses its buffers.
 
 ### Fixed
 
 - vite dev with SolidStart on WebKit no longer misses the first save after a start (an upstream race in vite's
   `fetchModule` that slow thread round trips widened; worker_threads' doorbells made them short).
+- A react-router 7 build with tailwind 4 runs on the host (0.2.x's known issue): `@tailwindcss/oxide`'s
+  napi-rs threads start.
 
 ## Tool packages
 
@@ -133,4 +133,3 @@ How to install and pin them, where each runs, their commands, memory and limits:
   handle as at least 1 MiB until the page is gone, so a project of many small files can fill it: `ENOSPC`, which npm
   logs as a warning (at `--loglevel=error` only an `exit 1` without a message is left). Safari on a Mac has tens of
   GB (`docs/deploy.md`).
-- *(check: react-router 7 with tailwind 4, known since 0.2.0)*
