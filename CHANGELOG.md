@@ -4,6 +4,18 @@ All packages, the engine and the built-in images share one version (`docs/releas
 release's notes on GitHub are its section here (`scripts/release/changelog.mjs`); `git log` has
 every commit.
 
+## Unreleased
+
+### Fixed
+
+- **A 1 GiB pod had all its guest RAM resident from the boot on**: the engine takes a pod's
+  RAM and its TCG buffer from above its wasm memory's break, zero memory of which only the pages the guest touches
+  count, but only up to 1 GiB with the alignment; a 1 GiB pod (node-fast's boot snapshot, the Vite plugin's cold boots)
+  went through emscripten's anonymous `mmap`, which memsets it whole. Its page held about 925 MB more from the first
+  second: node-fast resumed from its snapshot, the engine's memory has 269 MB resident instead of 1 195 and the page
+  process 0.85 GB instead of 1.77 in Chromium (WebKit 1.07 instead of 1.98, Firefox 0.77 instead of 1.69). A boot is up
+  to 1 s shorter (the memset). Any size comes from the break now.
+
 ## v0.2.3 (2026-12-02)
 
 A fix release for four bugs 0.2.0 has: with a process in the guest watching the project, a host
