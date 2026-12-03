@@ -80,7 +80,7 @@ mod tests {
                 written_bytes: 16384
             }
         );
-        assert_eq!(&dst.as_bytes()[..65536], &data[..]);
+        assert_eq!(&dst.to_bytes()[..65536], &data[..]);
     }
 
     #[test]

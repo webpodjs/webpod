@@ -313,11 +313,12 @@ impl PodVolumes {
         let root = LazyImage::new(manifest, fetcher, cache, spec.memory_chunks);
 
         let blocks = spec.data_size / u64::from(DATA_BLOCK);
-        let memory = || DataDevice::Memory(MemoryBlockDevice::new(DATA_BLOCK, blocks));
+        // Sparse: memory for what the guest writes.
+        let memory = || MemoryBlockDevice::try_new(DATA_BLOCK, blocks).map(DataDevice::Memory);
         if spec.data_backend == DataBackend::Memory {
             return Ok(Self {
                 root,
-                data: memory(),
+                data: memory()?,
                 ephemeral: true,
                 lock: None,
                 timings: steps.done(),
@@ -331,7 +332,7 @@ impl PodVolumes {
                 ))),
                 OnConflict::Ephemeral => Ok(Self {
                     root,
-                    data: memory(),
+                    data: memory()?,
                     ephemeral: true,
                     lock: None,
                     timings: steps.done(),

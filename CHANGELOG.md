@@ -25,6 +25,13 @@ every commit.
   `tb-regions.js` writes into buffers it reuses (the modules are the same bytes), and
   `patches/0010-tci-direct-i128.patch` calls those helpers directly.
 
+- **A data disk of 2 GiB in memory**: the FS Worker panicked ("RuntimeError: unreachable") when a pod's
+  data disk was in memory and 2 GiB, the Vite plugin's default `dataSize` and every image's boot snapshot's: a second
+  tab of the pod (`onConflict: "ephemeral"`), `dataBackend: "memory"`. It was one allocation of the whole size, past
+  wasm32's limit (2^31 − 1 bytes), and a smaller one was zeroed whole before the boot. Such a disk is sparse now: memory
+  for what the guest writes, in chunks of 64 KiB (a second tab's FS Worker: 6 MiB at boot, 45 MiB after 32 MiB
+  written); one that cannot get more memory fails the write (an I/O error in the guest), not the Worker.
+
 ## v0.2.5 (2026-12-03)
 
 A fix release for slow networks and for bytes from 0x80 in HTTP and in worker messages. A first
