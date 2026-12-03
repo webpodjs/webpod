@@ -230,7 +230,9 @@ Controller -> Worker:
     ENOSYS. `eventSeq`: the byte offset of an Int32 the server increments before it posts an events message, that
     message's `seq`; a watch then skips the changes made before it started (without it, those still in flight reach
     it).
-  - `ctl`: a SharedArrayBuffer of 8 bytes plus the largest spawnSync result (spawnSync below).
+  - `ctl`: a SharedArrayBuffer of 8 bytes plus the largest spawnSync result (spawnSync below). The SDK's is a growable
+    one, 1 MiB after the header to start with, which the controller grows (up to `hostExec.syncBufferBytes`) for an
+    answer that needs more: the Worker reads it after the controller's notify, at the length it has then.
   - `pids`: a SharedArrayBuffer whose Int32 [0] is the next pid; children take theirs with `Atomics.add`. Its Int32 [1],
     when there (8 bytes), is the controller's session, a random number not 0: a file lock's owner of another session
     (the page reloaded, its pids counted again) is gone (src/host-lock.js).

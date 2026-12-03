@@ -503,6 +503,28 @@ test("wasm Modules a process compiled go to the Workers booted later; a session'
   await pod.dispose();
 });
 
+test("ctl: 1 MiB to start with, grown for a spawnSync answer that needs more, up to syncBufferBytes", async () => {
+  const { pod } = await boot({ pool: 0 });
+  const p = pod.spawn("node", js(["spawnSync", { runner: "node", argv: ["node", ...js(["big", 3 << 20])], maxBuffer: 8 << 20 }], ["hang"]));
+  const pid = await p.pid;
+  let out = "";
+  const reader = p.stdout.getReader();
+  while (!out.endsWith("\n")) out += new TextDecoder().decode((await reader.read()).value);
+  const r = JSON.parse(out);
+  assert.deepEqual([r.status, r.error, r.stdout.length, r.stdout === "x".repeat(3 << 20)], [0, null, 3 << 20, true]);
+  // (its ctl grew to the answer's MiBs, and stays so)
+  const mem = await pod.hostExec._memReport({ timeoutMs: 1000 });
+  assert.equal(mem.workers.find((w) => w.pid === pid).buffers.ctl, 4 << 20);
+  p.kill("SIGKILL");
+  await p.exit;
+  await pod.dispose();
+  // Past syncBufferBytes: ENOBUFS, as before.
+  const small = await boot({ pool: 0, syncBufferBytes: 2 << 20 });
+  const big = await small.pod.exec("node", js(["spawnSync", { runner: "node", argv: ["node", ...js(["big", 3 << 20])], maxBuffer: 8 << 20 }]));
+  assert.equal(JSON.parse(big.stdout).error, -105);
+  await small.pod.dispose();
+});
+
 test("_memReport: each Worker's memory, summed; one that does not answer in time is stuck, with its last answer", async () => {
   const { pod } = await boot({ pool: 1 });
   const p = pod.spawn("node", js(["out", 1, "up\n"], ["block", 800], ["out", 1, "done\n"], ["wait", 700], ["out", 1, "blocking\n"], ["block", 800], ["hang"]));
@@ -520,7 +542,7 @@ test("_memReport: each Worker's memory, summed; one that does not answer in time
   // blocked, never answered: only its pid
   let r = await pod.hostExec._memReport({ timeoutMs: 300 });
   const mine = () => r.workers.find((w) => w.pid === pid);
-  assert.deepEqual(mine(), { pid, uptimeMs: 0, heap: null, memories: [], webWorkers: 0, buffers: { ctl: 8 + (16 << 20), sessions: 64 }, stuck: true });
+  assert.deepEqual(mine(), { pid, uptimeMs: 0, heap: null, memories: [], webWorkers: 0, buffers: { ctl: 8 + (1 << 20), sessions: 64 }, stuck: true });
   await read("done\n");
   r = await pod.hostExec._memReport({ timeoutMs: 300 });
   assert.equal(mine().stuck, undefined);
@@ -531,7 +553,7 @@ test("_memReport: each Worker's memory, summed; one that does not answer in time
   assert.equal(r.workers.filter((w) => w.warm).length, 1);
   assert.deepEqual(r.totals.wasm, { count: 2, bytes: 262144, maximum: 2 << 20, shared: { count: 2, bytes: 262144, maximum: 2 << 20 }, byLabel: { mock: { count: 2, bytes: 262144, maximum: 2 << 20 } } });
   assert.equal(r.totals.stuck, 0);
-  assert.equal(r.totals.buffers, 2 * (8 + (16 << 20) + 64));
+  assert.equal(r.totals.buffers, 2 * (8 + (1 << 20) + 64));
   assert.equal(typeof r.at, "number");
   // blocked again: its last answer, stuck
   await read("blocking\n");

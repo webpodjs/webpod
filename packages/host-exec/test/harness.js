@@ -7,7 +7,18 @@ import { PipeWriter } from "../dist/pipe.js";
 import { udpPorts } from "../dist/udp-socket.js";
 
 // 2 MiB rings: a write of msize (512 KiB) bytes fits (as the SDK's host sessions).
-const CAP = 2 << 20, REQ = 0, REP = 256 + CAP, GEN = 2 * (256 + CAP), CTL = 4 << 20;
+const CAP = 2 << 20, REQ = 0, REP = 256 + CAP, GEN = 2 * (256 + CAP), CTL = 16 << 20;
+// A process's ctl as the SDK's controller has it: 1 MiB after its header to start with, growable up to CTL (its
+// syncBufferBytes).
+const CTL_START = 1 << 20;
+const newCtl = () => { try { const b = new SharedArrayBuffer(8 + CTL_START, { maxByteLength: 8 + CTL }); if (b.growable) return b; } catch {} return new SharedArrayBuffer(8 + CTL); };
+const ctlRoom = (ctl, bytes) => {
+  const need = 8 + bytes;
+  if (need <= ctl.byteLength) return true;
+  if (!ctl.growable || need > ctl.maxByteLength) return false;
+  ctl.grow(Math.min(ctl.maxByteLength, Math.ceil(need / CTL_START) * CTL_START));
+  return true;
+};
 const te = new TextEncoder();
 const EXEC = "/usr/local/bin/node";
 
@@ -161,7 +172,7 @@ let chain = Promise.resolve(), nextClient = 0;
     };
     // Its host socket on the net Worker: one per Worker, a thread's its own (as the SDK's controller has them).
     const netId = spec.thread ? spec.pid + "/" + spec.thread.tid : String(spec.pid);
-    const ctl = new SharedArrayBuffer(8 + CTL);
+    const ctl = newCtl();
     if (!spec.thread) { kids.set(spec.pid, w); parents.set(spec.pid, spec.ppid); }
     w.onmessage = ({ data: m }) => {
       if (m.type === "out" || m.type === "exit" || m.type === "fallback" || m.type === "tty" || m.type === "signals" || m.type === "stdin-want") sink?.(m);
@@ -230,7 +241,7 @@ let chain = Promise.resolve(), nextClient = 0;
   // An answer a process waits for in its ctl (listen, unix-listen, an asset's with its bytes).
   const answerCtl = (ctl, res, bytes) => {
     const json = te.encode(JSON.stringify(res));
-    if (12 + json.length + (bytes?.length ?? 0) > ctl.byteLength) return false;
+    if (!ctlRoom(ctl, 4 + json.length + (bytes?.length ?? 0))) return false;
     new DataView(ctl).setUint32(8, json.length, true);
     new Uint8Array(ctl, 12).set(json);
     if (bytes) new Uint8Array(ctl, 12 + json.length).set(bytes);
@@ -381,7 +392,12 @@ let chain = Promise.resolve(), nextClient = 0;
         ch.port1.close();
         stop(kids.get(m.pid));
         kids.delete(m.pid);
-        const json = te.encode(JSON.stringify({ pid: m.pid, status: x.code, signal: x.signal, segs }));
+        let json = te.encode(JSON.stringify({ pid: m.pid, status: x.code, signal: x.signal, segs }));
+        // As the SDK's: what does not fit in ctl (its most) is ENOBUFS, without the output.
+        if (!ctlRoom(ctl, 4 + json.length + chunks.reduce((t, c) => t + c.length, 0))) {
+          json = te.encode(JSON.stringify({ pid: m.pid, status: x.code, signal: x.signal, segs: [], error: -105 }));
+          chunks.length = 0;
+        }
         const u8 = new Uint8Array(ctl, 8), dv = new DataView(ctl);
         dv.setUint32(8, json.length, true);
         u8.set(json, 4);
