@@ -1,6 +1,6 @@
 // Builds dist/ (README.md "Build"):
 // worker.js the host node Worker (protocol 1), with its modules: p9-vfs.js, pipe.js, spawn-route.js,
-//                         ro-tree.js and a copy of @webpodjs/abi (abi/)
+//                         ro-tree.js (guest-files.js) and a copy of @webpodjs/abi (abi/)
 // wasi-worker.js a wasm program's host process: WASI preview1 on the same modules, with
 // wasi-preview1.js and wasi-vfs.js, and wasix-lite.js for a WASIX program; no node lib
 //   host-node.js          classic script: boot + bindings (self.HostNode)
@@ -31,6 +31,9 @@ for (const name of ["node", "node-fast"]) {
   // What a prebuilt addon links against in the guest (src/guest-abi.js) is that image's.
   const abiImage = /^export const GUEST_IMAGE = "([^"]*)";$/m.exec(readFileSync(join(here, "src/guest-abi.js"), "utf8"))?.[1];
   if (abiImage !== image) throw new Error("src/guest-abi.js is of " + abiImage + ", images/" + name + "/source is " + image + ": node scripts/guest-abi.mjs " + image + " <its root>");
+  // The read-only tree's platform files are that image's (src/guest-files.js).
+  const filesImage = /^export const GUEST_FILES_IMAGE = "([^"]*)";$/m.exec(readFileSync(join(here, "src/guest-files.js"), "utf8"))?.[1];
+  if (filesImage !== image) throw new Error("src/guest-files.js is of " + filesImage + ", images/" + name + "/source is " + image + ": node scripts/guest-files.mjs " + image + " <its root>");
 }
 const ref = JSON.parse(readFileSync(join(here, "node-ref/bindings.json"), "utf8"));
 if (ref.process.versions.node !== pin.version) throw new Error("node-ref/bindings.json is node " + ref.process.versions.node + ", node-version.json pins " + pin.version + " (npm run gen-ref on that node)");
@@ -232,7 +235,7 @@ writeFileSync(join(dist, "sqlite3.wasm"), sqlite);
 // brotli and zstd (about 0.8 and 0.5 MB): files of their own too, which the controller fetches for a process when it
 // first uses one (assets).
 for (const n of ["brotli", "zstd"]) if (codecs[n]) writeFileSync(join(dist, n + ".wasm"), codecs[n]);
-for (const f of ["worker.js", "wasi-worker.js", "wasi-preview1.js", "wasi-vfs.js", "wasix-lite.js", "p9-vfs.js", "pipe.js", "pipe.d.ts", "spawn-route.js", "substitutes.js", "ro-tree.js", "net-client.js", "unix-socket.js", "udp-socket.js", "wasm-gc.js", "dev-vfs.js", "mem-report.js"]) copyFileSync(join(here, "src", f), join(dist, f));
+for (const f of ["worker.js", "wasi-worker.js", "wasi-preview1.js", "wasi-vfs.js", "wasix-lite.js", "p9-vfs.js", "pipe.js", "pipe.d.ts", "spawn-route.js", "substitutes.js", "ro-tree.js", "guest-files.js", "net-client.js", "unix-socket.js", "udp-socket.js", "wasm-gc.js", "dev-vfs.js", "mem-report.js"]) copyFileSync(join(here, "src", f), join(dist, f));
 // tools/resolve.js as well: spawn-route.js reads a tool launcher's plan with it (resolveTool).
 mkdirSync(join(dist, "tools"), { recursive: true });
 copyFileSync(join(here, "src", "tools", "resolve.js"), join(dist, "tools", "resolve.js"));
