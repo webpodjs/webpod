@@ -166,7 +166,10 @@ controller (page) <-protocol 1-> light Worker: the process (event loop) <-port, 
   is `postMessage` to the process side, then `Atomics.wait` on the thread's slot of the channel buffer, which
   the process side fills (result, errno, data) and notifies. The process side never waits: what it waits for
   (a connection, a child's exit) answers when its event comes. This is worker.js's `ctlCall` turned around. Stage 1
-  has no such call: what the process side has for the thread then is the word's (§4.4).
+  has no such call: what the process side has for the thread then is the word's (§4.4). Stage 2's are spawn, join and
+  signal: the slot is `chan`, a SharedArrayBuffer the process side writes the answer's JSON into, then the
+  call's id; a join a signal interrupts (EINTR) is given up (`call-cancel`), and an answer that came meanwhile is put
+  back, so the next join gets that child.
 - Bulk data does not go through the channel: pipes and sockets are SAB rings (pipe.js) the wasm thread reads and
   writes itself; the process side fills and drains them from its events. A ring the process side must drain (a
   guest child's stdin, a socket's send ring) gets a doorbell `postMessage` from the wasm thread after a write:
@@ -200,6 +203,13 @@ After `fd_ops` on a copy of the table, each of the child's fds 0 to 2 is one of:
 
 The ring writes from out messages advance the child's credit once taken, so a parent that does not read its
 child's pipe holds the child, as on Linux.
+
+As built: a pipe's description has holders, an Int32Array on a SharedArrayBuffer counting the processes that
+hold its write end and its read end; a child holds what it got until it ends (the process side lets them go once what
+it wrote is in the ring), so the last holder's close is EOF for the reader, or EPIPE for the writer. A guest child's
+stdin is pumped from the ring by the process side as it fills (`Atomics.waitAsync` raced by 20 ms: WebKit loses its
+wake-ups), without doorbells. Fds 3 and up go to a node child only (wasi-worker.js has none). A child's end is kept
+until a join takes it, and is SIGCHLD to the thread.
 
 ### 4.4 Blocking, signals, WebKit
 

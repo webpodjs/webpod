@@ -38,6 +38,14 @@ every commit.
   alone whatever it asks; past `hostExec.memoryWaitMs` (120 s) it exits 75 and says why. Node processes declare
   none: `maxProcesses` limits them as before.
 
+- **Host processes: a WASIX program's children, wasix-lite's second step** (cinder; umber's libwebpod-wasix
+  `posix_spawn`, `waitpid`, `system`, `popen`): `proc_spawn3` / `proc_spawn2` start a child as a host process's
+  do (node, wasi, the guest's), its fds 0 to 2 what the program's fd table and file actions make of them (pipes, files,
+  its own stdio, nothing), its pipes held back while the parent does not read them; `proc_join` (`waitpid`, `WNOHANG`,
+  any child, `EINTR`), `proc_signal`, the dispositions a parent gives its child, SIGCHLD. Tool packages of
+  `abi: "wasix-lite"` run on the light WASI runner (`needs` up to `stdin` and `spawn`), and `webpod.host.caps` says
+  `wasixLite` and `spawn`.
+
 - **Host processes: WASIX programs, wasix-lite's first step**: a wasm child
   that imports `wasix_32v1` (libwebpod-wasix's builds) runs on the light WASI runner too, its wasm on a
   thread of the process (a second Worker, started and ended with it by the controller): `dup`, `dup2` and
