@@ -1,6 +1,8 @@
 // A one-way byte pipe in a SharedArrayBuffer: stdin of a host process. The writer is asynchronous (the page's or
-// a parent Worker's event loop), the reader blocks in Atomics.wait (a host node Worker reading fd 0).
-// Layout: Uint32 [0] bytes written, [1] bytes read (both wrap at 2^32), [2] closed; the data after 16 bytes.
+// a parent Worker's event loop), the reader blocks in Atomics.wait (a host node Worker reading fd 0); a WASI program's
+// pipe (fd_pipe) writes with writeSync, blocking too.
+// Layout: Uint32 [0] bytes written, [1] bytes read (both wrap at 2^32), [2] closed (by the writer), [3] the reader gone
+// (PipeReader.close); the data after 16 bytes.
 // The data capacity is a power of two, so a position is (count & (capacity - 1)) across the wrap.
 const HDR = 16;
 // The realm's timer, taken when the module loads (in a host node Worker, before node replaces the global).
@@ -80,6 +82,8 @@ export class PipeReader {
       if (this.onLongWait) { for (let s = 5; !this.wait(5000); s += 5) this.onLongWait(s); } else this.wait(Infinity);
     }
   }
+  /** The reader is gone: a writeSync after it fails (EPIPE), one that waits for room wakes. */
+  close() { Atomics.store(this.i, 3, 1); Atomics.notify(this.i, 1); }
 }
 
 export class PipeWriter {
@@ -110,4 +114,37 @@ export class PipeWriter {
   }
   /** EOF for the reader once it has read what was written. */
   close() { Atomics.store(this.i, 2, 1); Atomics.add(this.i, 0, 0); Atomics.notify(this.i, 0); }
+  /** Bytes it can take now. */
+  free() { return this.cap - used(this.i); }
+  readerClosed() { return Atomics.load(this.i, 3) !== 0; }
+  /** Waits until there is room or the reader is gone, at most ms; true if a write would not wait now. */
+  waitRoom(ms) {
+    const r = Atomics.load(this.i, 1);
+    if (this.free() > 0 || this.readerClosed()) return true;
+    waitGC(this.i, 1, r, ms);
+    return this.free() > 0 || this.readerClosed();
+  }
+  /**
+   * Writes data from this thread (a WASI program's write): all of it, waiting for room, or with nonblock what fits.
+   * The bytes written; -1 when nonblock found no room, -2 when the reader is gone (EPIPE) before any was written.
+   */
+  writeSync(data, nonblock = false) {
+    let o = 0;
+    while (o < data.length) {
+      if (this.readerClosed()) return o > 0 ? o : -2;
+      const w = Atomics.load(this.i, 0) >>> 0, free = this.free();
+      if (free === 0) {
+        if (nonblock) return o > 0 ? o : -1;
+        // In slices: the reader's close leaves [1] as it was (a notify between two of waitGC's slices finds no one).
+        this.waitRoom(100);
+        continue;
+      }
+      const k = Math.min(free, data.length - o);
+      for (let j = 0; j < k; j++) this.d[(w + j) & this.mask] = data[o + j];
+      Atomics.store(this.i, 0, (w + k) | 0);
+      Atomics.notify(this.i, 0);
+      o += k;
+    }
+    return o;
+  }
 }
