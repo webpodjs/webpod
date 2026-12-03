@@ -151,6 +151,10 @@ rewritten; requests ask the guest for identity encoding (synthetic responses are
 `Set-Cookie` cannot be set on synthetic responses and is dropped; responses carry
 `Cross-Origin-Embedder-Policy` (`?coep=require-corp|credentialless|none`) so they load inside
 isolated pages. When the page that owns the pod is gone, previews answer 503 `Pod not running`.
+A navigation (a GET of a page) that the server answers with 502, 503 or 504 within 20 s of its port's first answer
+(a dev server that is starting) is retried after 0.5, 1, 2 and then every 4 s, the preview showing that the server is
+starting meanwhile; then the server's own response is shown. Subresources, other methods and `pod.fetch` are not
+retried; `expose(port, { startRetry: false })` turns it off, a number sets the seconds.
 With `relay: false` previews run on the app's origin, with the app's privileges: only preview code
 you trust there. With a `relay` (by default the SDK's own, `Pod.defaultPreviewRelay`) they run on a
 preview origin, which serves `preview-relay.html`, `preview-relay.js` and `preview-serviceworker.js`

@@ -306,6 +306,14 @@ every commit.
   process is killed and `exec` rejects with `ENOBUFS`, as node's `exec`; `truncate: "tail"` keeps the last bytes
   instead (the SDK README, "Output"). The same in an execution origin, where the app's page holds the buffer.
 
+- **A preview waits for a server that is starting**: a dev server answers 502, 503 or 504 for a while
+  after it listens (SolidStart's nitro: 503 'Vite environment "nitro" is unavailable' for a few seconds, on Firefox
+  nearly every time). A preview's navigation (a GET of a page) answered so within 20 s of its port's first answer is
+  retried by the preview worker, after 0.5, 1, 2 and then every 4 s, the preview saying that the server is starting
+  meanwhile; once the 20 s are up, or another status comes, the server's own response is shown. Subresources, other
+  methods and `pod.fetch` are never retried. `pod.net.expose(port, { startRetry: false })` turns it off, a number
+  sets the seconds (`ExposeOptions.startRetry`; PodPreview's `options` and PodProvider's `preview` take it too).
+
 - **Previews on an origin of their own are at its root**: with `{id}` in the relay's
   host name, as in the default `https://{id}.webpodsandbox.top/v<version>/preview-relay.html`, the
   preview of a port is the root of its own origin, `https://<id>.webpodsandbox.top/`, instead of
