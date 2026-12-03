@@ -12,6 +12,8 @@ export interface ToolPackage {
   /** `wasip1`, `wasix-lite` or `node` (null: not downloaded yet). */
   abi: string | null;
   commands: string[];
+  /** Those of its commands after the image's own programs on `PATH` (`$HOME/.webpod/bin-low`). */
+  low?: string[];
   /** Whether one of its commands runs this version by default. */
   default: boolean;
   /** Bytes unpacked (0: not downloaded yet). */
@@ -28,6 +30,12 @@ export interface ToolLock {
   version: string;
   integrity: string;
   commands: string[];
+  /**
+   * Those of `commands` that come after the image's own programs on `PATH` (`$HOME/.webpod/bin-low`: the
+   * manifest's `"shadow": false`, coreutils' `ls` and `cat`); `wpm install --json` prints them. Without it
+   * `register` puts every command before them.
+   */
+  low?: string[];
 }
 
 /** What a command runs (`wpm which`), for a directory. */

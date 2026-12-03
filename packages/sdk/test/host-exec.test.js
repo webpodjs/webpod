@@ -1227,33 +1227,92 @@ test("pipe: wraps around a small ring, EOF after close", async () => {
   assert.throws(() => createPipe(100), RangeError);
 });
 
+/**
+ * A host process of mock-host-node's actions: `granted`, its first line of stdout (a reserve's answer), and `done`, that
+ * line once it has exited, with when (at()).
+ */
+function started(pod, args, at) {
+  const p = pod.spawn("node", js(...args)), reader = p.stdout.pipeThrough(new TextDecoderStream()).getReader();
+  let buf = "";
+  const granted = (async () => {
+    for (let i; (i = buf.indexOf("\n")) < 0; ) {
+      const { value, done } = await reader.read();
+      if (done) throw new Error("no line of " + JSON.stringify(args) + ": " + JSON.stringify(buf));
+      buf += value;
+    }
+    return JSON.parse(buf.slice(0, buf.indexOf("\n")));
+  })();
+  const done = granted.then(async (line) => {
+    while (!(await reader.read()).done);
+    await p.exit;
+    return { ...line, done: at() };
+  });
+  return { granted, done };
+}
+
 test("memory: processes that declare theirs share memoryBudgetMB, first come first served; alone, one gets what it asks; a wait past memoryWaitMs fails", async () => {
   const logs = [];
-  const { pod } = await boot({ memoryBudgetMB: 300, memoryWaitMs: 400, onLog: (_l, t) => logs.push(t) });
-  const t0 = Date.now(), at = () => Date.now() - t0;
-  const run = (args) => pod.exec("node", js(...args)).then((r) => ({ ...JSON.parse(r.stdout.trim().split("\n")[0]), done: at() }));
-  // a (200) holds for 250 ms; b (200) waits for it; c (50) fits next to a, but comes after b: it waits too.
-  const a = run([["reserve", 200, "a"], ["sleep", 250]]);
-  await new Promise((r) => setTimeout(r, 60));
-  const b = run([["reserve", 200, "b"]]);
-  await new Promise((r) => setTimeout(r, 30));
-  const c = run([["reserve", 50, "c"]]);
-  const [ra, rb, rc] = await Promise.all([a, b, c]);
-  assert.deepEqual([ra.granted, rb.granted, rc.granted, ra.memory], [true, true, true, true]);
-  assert.ok(rb.done >= ra.done - 30 && rc.done >= ra.done - 30, JSON.stringify([ra, rb, rc]));
-  // alone above the budget: granted, with a warning
-  const big = await run([["reserve", 900, "big"]]);
-  assert.deepEqual([big.granted, big.over], [true, true]);
-  assert.ok(logs.some((l) => /big takes 900 MB, more than hostExec.memoryBudgetMB \(300\)/.test(l)), logs.join("\n"));
-  // held past memoryWaitMs: the waiter's error says why
-  const hold = run([["reserve", 250, "hold"], ["sleep", 900]]);
-  await new Promise((r) => setTimeout(r, 60));
-  const late = await run([["reserve", 100, "late"]]);
-  assert.match(late.error, /^late needs 100 MB of host memory, and host processes' 300 MB \(hostExec.memoryBudgetMB\) were taken for 0 s: 250 MB by 1 other process$/);
-  assert.equal((await hold).granted, true);
-  // a reserve after one that ended is free again
-  assert.equal((await run([["reserve", 300, "after"]])).granted, true);
-  await pod.dispose();
+  const { pod } = await boot({ memoryBudgetMB: 300, memoryReserveMB: 0, memoryWaitMs: 400, onLog: (_l, t) => logs.push(t) });
+  try {
+    const t0 = Date.now(), at = () => Date.now() - t0;
+    const run = (args) => started(pod, args, at).done;
+    // a (200) holds for 250 ms; b (200) waits for it; c (50) fits next to a, but comes after b: it waits too.
+    const a = started(pod, [["reserve", 200, "a"], ["sleep", 250]], at);
+    await a.granted;
+    const b = run([["reserve", 200, "b"]]);
+    await new Promise((r) => setTimeout(r, 100));
+    const c = run([["reserve", 50, "c"]]);
+    const [ra, rb, rc] = await Promise.all([a.done, b, c]);
+    assert.deepEqual([ra.granted, rb.granted, rc.granted, ra.memory], [true, true, true, true]);
+    assert.ok(rb.done >= ra.done - 30 && rc.done >= ra.done - 30, JSON.stringify([ra, rb, rc]));
+    // alone above the budget: granted, with a warning
+    const big = await run([["reserve", 900, "big"]]);
+    assert.deepEqual([big.granted, big.over], [true, true]);
+    assert.ok(logs.some((l) => /big takes 900 MB, more than hostExec.memoryBudgetMB \(300\)/.test(l)), logs.join("\n"));
+    // held past memoryWaitMs: the waiter's error says why
+    const hold = started(pod, [["reserve", 250, "hold"], ["sleep", 900]], at);
+    await hold.granted;
+    const late = await run([["reserve", 100, "late"]]);
+    assert.match(late.error, /^late needs 100 MB of host memory, and host processes' 300 MB \(hostExec.memoryBudgetMB\) were taken for 0 s: 250 MB by 1 other process$/);
+    assert.equal((await hold.done).granted, true);
+    // a reserve after one that ended is free again
+    assert.equal((await run([["reserve", 300, "after"]])).granted, true);
+  } finally {
+    await pod.dispose();
+  }
+});
+
+test("memory: one that declares at most 64 MB starts in memoryReserveMB when the budget has no room (a client next to its server, which holds it alone); more wait", async () => {
+  const { pod } = await boot({ memoryBudgetMB: 300, memoryReserveMB: 100, memoryWaitMs: 3000 });
+  const short = await boot({ memoryBudgetMB: 300, memoryReserveMB: 100, memoryWaitMs: 150 });
+  try {
+    const t0 = Date.now(), at = () => Date.now() - t0;
+    // the server, more than the budget: alone
+    const server = started(pod, [["reserve", 400, "server"], ["sleep", 900]], at);
+    assert.deepEqual(await server.granted, { t: "server", memory: true, granted: true, over: true });
+    // two clients in the reserve at once (48 + 48 of 100); a third waits for one of them to end, and 65 MB, no small
+    // one, for the server
+    const c1 = started(pod, [["reserve", 48, "c1"], ["sleep", 300]], at), c2 = started(pod, [["reserve", 48, "c2"], ["sleep", 300]], at);
+    assert.deepEqual((await Promise.all([c1.granted, c2.granted])).map((g) => [g.granted, g.over]), [[true, undefined], [true, undefined]]);
+    const both = at();
+    const c3 = started(pod, [["reserve", 48, "c3"]], at), mid = started(pod, [["reserve", 65, "mid"]], at);
+    const [d1, d2, d3, dm, ds] = await Promise.all([c1.done, c2.done, c3.done, mid.done, server.done]);
+    const times = JSON.stringify({ both, d1, d2, d3, dm, ds });
+    assert.ok(both < ds.done - 300, times);
+    assert.ok(d3.granted && d3.done >= Math.min(d1.done, d2.done) - 30 && d3.done < ds.done, times);
+    assert.ok(dm.granted && dm.done >= ds.done - 30, times);
+    // the reserve taken past memoryWaitMs: the error says so too
+    const s2 = started(short.pod, [["reserve", 400, "server"], ["sleep", 600]], at);
+    await s2.granted;
+    const h1 = started(short.pod, [["reserve", 60, "h1"], ["sleep", 600]], at);
+    await h1.granted;
+    const late = await started(short.pod, [["reserve", 48, "late"]], at).done;
+    assert.match(late.error, /^late needs 48 MB of host memory, and host processes' 300 MB \(hostExec.memoryBudgetMB\) were taken for 0 s: 400 MB by 1 other process, and the 100 MB kept for small ones \(hostExec.memoryReserveMB\): 60 MB by 1$/);
+    await Promise.all([s2.done, h1.done]);
+  } finally {
+    await pod.dispose();
+    await short.pod.dispose();
+  }
 });
 
 test("pipe: the bytes written right before the close are read before EOF", async () => {
