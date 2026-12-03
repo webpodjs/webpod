@@ -485,6 +485,8 @@ Object.assign(impls, {
         S.get(old).web = peer.web;
         S.get(old).closeAt = peer.closeAt;
         neuter(t);
+        // (neuter took the pair's id off: it is old's now, for the relays on their way to it)
+        byId.set(S.get(old).id, old);
         relay(old, local);
         relay(local, old);
         pump(old);
