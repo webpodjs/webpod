@@ -220,6 +220,12 @@ export interface BootOptions {
    * With `node`, the pod runs in an execution origin unless `executionOrigin` says otherwise.
    */
   hostExec?: import("./host-exec/controller.js").HostExecOptions;
+  /**
+   * Tool packages the pod gets launchers for (`pod.tools.register`), downloaded on their first use: an
+   * image's build.json `tools` (the Vite plugin's bootPod passes them). Needs an image with wpm (node,
+   * node-fast).
+   */
+  tools?: import("./tools.js").ToolLock[];
   /** Custom backend; skips the engine. */
   backend?: PodBackend | ((config: PodConfig) => PodBackend | Promise<PodBackend>);
 }

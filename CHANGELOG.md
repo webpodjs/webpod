@@ -22,7 +22,11 @@ every commit.
   (webpod's WASI, the compiled Module shared by the page's processes) and in the guest without host mode (its
   node's WASI, or a native program of the same name further on `PATH`). `.webpod/tools.json` pins a project's
   versions; every tarball's sha512 is checked and no package script runs. What the host cannot give a tool (its
-  manifest's `needs`, `guest` arguments) runs it in the guest (`docs/host-exec.md`, "Tools (wpm)").
+  manifest's `needs`, `guest` arguments) runs it in the guest (`docs/host-exec.md`, "Tools (wpm)"). The `node` and
+  `node-fast` images and npm's tree carry wpm, and their `PATH` (host processes' default too) has `/root/.webpod/bin`
+  before the image's programs and `/root/.webpod/bin-low` (a manifest's `"shadow": false` commands) after them;
+  the SDK has `pod.tools` (`install`, `register`, `list`, `remove`, `which`) and `Pod.boot`'s `tools`, an image's
+  build.json `tools` (`webpod-build build --tools`, `--env`): launchers for locked packages, downloaded on first use.
 
 - **Host processes: `/dev` and the root's listing**: `/dev/null`, `zero`, `random`,
   `urandom` and `tty` (the process's terminal, else ENXIO) for node's fs and WASI programs (the read-only tree had

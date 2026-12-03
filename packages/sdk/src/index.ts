@@ -7,6 +7,8 @@ export { DEFAULT_PREVIEW_RELAY } from "./net/preview.js";
 export type { NetworkOptions, NetworkRoute, NetworkVia } from "./net/options.js";
 export type { InboundCommand, InboundReply } from "./net/protocol.js";
 export { WebPodError } from "./errors.js";
+export { WPM } from "./tools.js";
+export type { PodTools, ToolCommand, ToolLock, ToolOptions, ToolPackage } from "./tools.js";
 export type { WebPodErrorCode } from "./errors.js";
 export { detectFeatures } from "./features.js";
 export type { Features } from "./features.js";

@@ -62,6 +62,104 @@ pub struct BuildOptions {
     /// Host shares the image declares (`build.json` `shares`, [`HOST_SHARES`]): 9P devices its pods attach
     /// after the workspace's, and its boot snapshot has in its device table.
     pub shares: Vec<String>,
+    /// Variables set in the image's environment (`--env`), over its OCI config's: `/etc/webpod/image.json`.
+    pub env: Vec<(String, String)>,
+    /// Tool packages the image's pods get launchers for (`build.json` `tools`, [`check_tools`]): wpm's lazy
+    /// installs, downloaded on first use (docs/host-exec.md, "Tools (wpm)").
+    pub tools: Option<Value>,
+}
+
+/// A `--tools` file: a list of `{ name, version, integrity, commands }` (integrity a sha512 one, commands names).
+pub fn check_tools(v: &Value) -> Result<()> {
+    let list = v.as_array().ok_or("tools: a JSON list")?;
+    for t in list {
+        let s = |k: &str| t[k].as_str().filter(|x| !x.is_empty());
+        let (Some(name), Some(_), Some(integrity)) = (s("name"), s("version"), s("integrity"))
+        else {
+            return Err(format!("tools: {t}: needs name, version and integrity"));
+        };
+        if !package_name(name) {
+            return Err(format!("tools: {name:?} is not a package name"));
+        }
+        if !version(s("version").unwrap_or_default()) {
+            return Err(format!("tools: {name}: {} is not a version", t["version"]));
+        }
+        if !integrity.starts_with("sha512-") {
+            return Err(format!("tools: {name}: integrity is not a sha512 one"));
+        }
+        let ok = |c: &Value| {
+            c.as_str().is_some_and(|c| {
+                c.bytes()
+                    .next()
+                    .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                    && c.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b"._+-".contains(&b)
+                    })
+            })
+        };
+        if !t["commands"]
+            .as_array()
+            .is_some_and(|c| !c.is_empty() && c.iter().all(ok))
+        {
+            return Err(format!(
+                "tools: {name}: commands is a list of command names"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// npm's package names, as wpm takes them (resolve.js `NAME`): an optional `@scope/`, lower case letters, digits and
+/// `-._~`, not starting with `.` or `_`; at most 214 characters.
+fn package_name(n: &str) -> bool {
+    let part = |p: &str| {
+        p.bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"~-".contains(&b))
+            && p.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._~-".contains(&b))
+    };
+    n.len() <= 214
+        && match n.strip_prefix('@').map(|r| r.split_once('/')) {
+            Some(Some((scope, name))) => part(scope) && part(name),
+            Some(None) => false,
+            None => part(n),
+        }
+}
+
+/// A semver version, as wpm takes them (resolve.js `VERSION`): `1.2.3`, `-pre.release`, `+build`.
+fn version(v: &str) -> bool {
+    let (v, build) = v.split_once('+').map_or((v, None), |(a, b)| (a, Some(b)));
+    let (core, pre) = v.split_once('-').map_or((v, None), |(a, b)| (a, Some(b)));
+    let ids = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+    };
+    let nums: Vec<&str> = core.split('.').collect();
+    nums.len() == 3
+        && nums
+            .iter()
+            .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        && pre.is_none_or(ids)
+        && build.is_none_or(ids)
+}
+
+/// `env` over image.json's: a variable it has is replaced in place, a new one appended.
+pub fn set_env(image_json: &mut Value, env: &[(String, String)]) {
+    let list = image_json["env"]
+        .as_array_mut()
+        .expect("image_json has env");
+    for (k, v) in env {
+        let kv = json!(format!("{k}={v}"));
+        match list.iter_mut().find(|e| {
+            e.as_str()
+                .is_some_and(|e| e.split_once('=').is_some_and(|(n, _)| n == k))
+        }) {
+            Some(e) => *e = kv,
+            None => list.push(kv),
+        }
+    }
 }
 
 /// The host shares an image may declare: host processes' `$HOME` and
@@ -261,7 +359,8 @@ pub fn build(o: &BuildOptions) -> Result<Value> {
         }
         Source::Registry(r) => oci::from_registry(r, &o.cache, &o.platform, o.creds.clone())?,
     };
-    let cfg = image_json(&image.config);
+    let mut cfg = image_json(&image.config);
+    set_env(&mut cfg, &o.env);
     let cfg_bytes = serde_json::to_vec_pretty(&cfg).map_err(|e| e.to_string())?;
     fs::write(o.out.join("image.json"), &cfg_bytes).map_err(err(&o.out))?;
 
@@ -355,6 +454,13 @@ pub fn build(o: &BuildOptions) -> Result<Value> {
     if !o.shares.is_empty() {
         summary["shares"] = json!(o.shares);
     }
+    if let Some(t) = o
+        .tools
+        .as_ref()
+        .filter(|t| t.as_array().is_some_and(|a| !a.is_empty()))
+    {
+        summary["tools"] = t.clone();
+    }
     let mut f = File::create(o.out.join("build.json")).map_err(err(&o.out))?;
     f.write_all(&serde_json::to_vec_pretty(&summary).map_err(|e| e.to_string())?)
         .map_err(err(&o.out))?;
@@ -388,6 +494,51 @@ mod tests {
             json!({"env": ["PATH=/usr/bin", "LANG=C"], "workingDir": "/app", "cmd": ["node"]})
         );
         assert_eq!(image_json(&json!({})), json!({"env": []}));
+    }
+
+    #[test]
+    fn env_over_the_image_config() {
+        let mut c = json!({"env": ["PATH=/usr/bin", "LANG=C"]});
+        set_env(
+            &mut c,
+            &[
+                ("PATH".into(), "/root/.webpod/bin:/usr/bin".into()),
+                ("X".into(), "a=b".into()),
+            ],
+        );
+        assert_eq!(
+            c,
+            json!({"env": ["PATH=/root/.webpod/bin:/usr/bin", "LANG=C", "X=a=b"]})
+        );
+    }
+
+    #[test]
+    fn tools_lists() {
+        let ok = json!([{"name": "@webpodjs/tool-git", "version": "2.52.0-wp.1", "integrity": "sha512-x", "commands": ["git"]}]);
+        assert!(check_tools(&ok).is_ok());
+        assert!(check_tools(&json!({})).is_err());
+        assert!(
+            check_tools(
+                &json!([{"name": "a", "version": "1", "integrity": "sha1-x", "commands": ["a"]}])
+            )
+            .is_err()
+        );
+        assert!(
+            check_tools(
+                &json!([{"name": "a", "version": "1", "integrity": "sha512-x", "commands": ["A"]}])
+            )
+            .is_err()
+        );
+        assert!(
+            check_tools(
+                &json!([{"name": "a", "version": "1", "integrity": "sha512-x", "commands": []}])
+            )
+            .is_err()
+        );
+        assert!(
+            check_tools(&json!([{"name": "a", "integrity": "sha512-x", "commands": ["a"]}]))
+                .is_err()
+        );
     }
 
     #[test]

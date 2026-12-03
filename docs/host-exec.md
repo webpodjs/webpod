@@ -299,7 +299,11 @@ launcher is a node script: the guest's shell runs it through the node shim, so a
 host (on webpod's WASI, its compiled Module shared by the page's processes) and a host process's
 children find it on `PATH` as well. Without host mode the guest's node runs the same launcher, on its own
 WASI, unless a native program of the same name comes later on `PATH` (the image's own `git`): that one
-runs instead. wpm is `@webpodjs/host-exec`'s `dist/wpm/` (`src/tools/`).
+runs instead. wpm is `@webpodjs/host-exec`'s `dist/wpm/` (`src/tools/`); the `node` and `node-fast`
+images carry it at `/usr/local/lib/node_modules/@webpodjs/wpm` (`/usr/local/bin/wpm`), npm's tree too,
+and their `PATH` has `/root/.webpod/bin` after the node shim, before the image's own programs, and
+`/root/.webpod/bin-low` after them (`images/<name>/env`), as host processes' default `PATH`. Images without node (`base`, `python`) have
+no tools.
 
 ```sh
 wpm install git # @webpodjs/tool-git, its latest version
@@ -382,6 +386,30 @@ A command of a package pinned there runs that version; when it is not installed,
 and says `wpm install` (which installs what the file pins, each tarball checked against its
 `integrity`). A pin chooses among the versions of the package that has the command: it cannot make
 `git` another package's.
+
+### From the app
+
+`pod.tools` runs wpm in the pod (on the host with `hostExec`, else by the guest's node), in
+`/workspace` unless `cwd` says otherwise:
+
+```js
+await pod.tools.install(["git", "rg"]); // ToolPackage[]: name, version, integrity, abi, commands
+await pod.tools.install([], { cwd: "/workspace/app" }); // what its.webpod/tools.json pins
+await pod.tools.which("git"); // { command, package, version, abi, file, installed, pinnedBy? }
+await pod.tools.list();
+await pod.tools.remove("rg");
+```
+
+### An image's tools
+
+An image can name tool packages its pods get, by version and integrity: `images/<name>/tools`, a
+JSON list of `{ name, version, integrity, commands }` (`wpm install --json` prints them), becomes its
+build.json `tools` (`webpod-build build --tools`). The Vite plugin's `bootPod` passes them as
+`Pod.boot`'s `tools`, which only writes their launchers (`pod.tools.register`, `wpm install --lazy`):
+a tool is downloaded the first time it runs, checked against its integrity. Without the network that
+first run exits 69 with `<command>: <package> is not downloaded yet, and downloading it failed (it
+needs the network)`; an app that must work offline downloads them after boot with
+`pod.tools.install(tools)`.
 
 ### Security
 
