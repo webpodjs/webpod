@@ -581,7 +581,9 @@ async function boot(m) {
     return b;
   };
   const esmNode = (u) => u.startsWith("webpod-esm:") || u.startsWith("file:");
-  const blobOf = (root, source) => {
+  const forget = (us) => { for (const u of us) { HostNode.stackSources.delete(blobs.get(u)); blobs.delete(u); } };
+  // kept: the URLs of the blobs it makes.
+  const blobOf = (root, source, kept = []) => {
     if (blobs.has(root)) return blobs.get(root);
     // Each module walked: its index, the lowest one it reaches, whether it is on the stack, its text, its dependencies
     // with what each edge is ("tree", "back": to one on the walk's path, "cross": to one of its component walked
@@ -629,7 +631,6 @@ async function boot(m) {
     // of the modules after its first body, at its first module. One cycle without stubs (esmCycle), or an error: none of
     // the graph's blobs is kept (a later import's walk makes them again; a cycle's stubs, made before, are of records
     // src/impl-esm.js links again then).
-    const kept = [];
     const make = (u, text, ds) => { made(u, text, ds); kept.push(u); };
     try {
       for (const x of order) {
@@ -642,12 +643,19 @@ async function boot(m) {
         for (const n of [...c.members, ...c.after].sort((p, q) => p.done - q.done)) { const t = stubs.get(n.url); if (t) make(n.url, t.text, t.deps); }
       }
     } catch (e) {
-      for (const u of kept) { HostNode.stackSources.delete(blobs.get(u)); blobs.delete(u); }
+      forget(kept);
       throw e;
     }
     return blobs.get(root);
   };
-  host.importModule = (url, source) => hostImport(blobOf(url, source));
+  // url's graph imported. Where it fails and unran() says none of its modules ran (a link error: the engine links them
+  // again for the next import), the blobs made for it are forgotten too: the next import walks them again
+  // (src/impl-esm.js: their AsyncLocalStorage frames are that import's).
+  host.importModule = (url, source, unran) => {
+    const kept = [];
+    const p = hostImport(blobOf(url, source, kept));
+    return unran ? p.catch((e) => { if (unran()) forget(kept); throw e; }) : p;
+  };
 
   // ---- worker_threads (src/impl-worker.js): a thread is another host Worker the owner starts, with the process's
   // pid; the process's threads take their ids from one counter (threadIds) and share a BroadcastChannel prefix. ----
