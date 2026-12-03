@@ -364,6 +364,9 @@ The task that closes one updates this list when it is merged:
   about to run, not before the graph runs (the modules before it in the graph have run). Where the cycle's module the
   engine reached first has a top-level await, a module not of the cycle that imports another of its modules does not
   wait for it (node's waits for the cycle's root, its CycleRoot), as on the whole graph's sync linker before.
+  The modules the engine evaluates after the cycle's first module ran and before its last (they run from stubs too)
+  share its error: where one of them throws, `require()` of another the graph did not get to throws that error, where
+  node's evaluates it (`import()` of it does).
 
 - WASI: a program the guest's shell starts with its stdin from a file or `/dev/null` (`rg x < /dev/null`) gets it
   through a pipe on the host, so its fd 0 is a pipe (a socket) to it, not the file or the device: the guest's agent
