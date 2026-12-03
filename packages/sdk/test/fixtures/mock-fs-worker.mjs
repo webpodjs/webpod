@@ -22,6 +22,8 @@ parentPort.on("message", async (msg) => {
     for (const id of msg.shares ?? []) devices.push({ class: "9p", id, msize: 1 << 20, mountPoint: at[id] });
     post({ type: "volumes", devices, ephemeral: { data: "", workspace: "no-opfs" }, dataFresh: workerData?.dataFresh === true && !msg.restore });
     post({ type: "log", level: "info", text: `fs init pod=${msg.podId}` });
+    // A storage call that stopped answering after init.
+    if (workerData?.stalled) post({ type: "storage-stalled", what: workerData.stalled, ms: 20000, advice: "clear the site's data" });
   } else if (msg.type === "attach" && msg.client !== undefined) {
     post({ type: "ready", id: msg.id, client: msg.client });
   } else if (msg.type === "attach" && msg.id?.startsWith("webpod-")) {

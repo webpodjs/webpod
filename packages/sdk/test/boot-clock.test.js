@@ -69,3 +69,10 @@ test("a prepared engine's download: its progress before the boot, its watch from
   await ready.ready;
   await assert.rejects(start(undefined, { prepared: ready, bootTimeoutMs: 100, downloadStallMs: 5000 }), (e) => /^ENGINE_UNAVAILABLE: engine did not report its channels/.test(e.message));
 });
+
+test("the deadline's error says where the boot got to", async () => {
+  await assert.rejects(start(fakeEngine(() => [[0, progress(2e6, 2e6, true)], [0, { type: "phase", name: "main" }]]), { bootTimeoutMs: 100, downloadStallMs: 5000 }),
+    (e) => /^ENGINE_UNAVAILABLE: engine did not report its channels \(its last step: engine main, at 0\.\d s\)$/.test(e.message));
+  await assert.rejects(start(fakeEngine(() => []), { bootTimeoutMs: 100 }),
+    (e) => /^ENGINE_UNAVAILABLE: engine did not report its channels \(its last step: worker, at 0\.\d s\)$/.test(e.message));
+});

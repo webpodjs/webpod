@@ -41,6 +41,8 @@ export class DeviceWorker {
   readonly #waiters = new Set<{ type: string; client?: unknown; match: (m: Reply) => boolean; resolve: (m: Reply) => void; reject: (e: unknown) => void }>();
   readonly #timeoutMs: number;
   #error: WebPodError | undefined;
+  /** What the Worker last said it is doing (`{ type: "step", text }`), until a reply: a "no reply" error names it. */
+  #step = "";
 
   constructor(
     readonly url: string,
@@ -56,6 +58,7 @@ export class DeviceWorker {
     this.#worker.onmessage = ({ data }) => {
       const msg = data as Reply;
       if (msg.type === "log") options.onLog?.(String(msg.level ?? "info"), String(msg.text ?? ""));
+      else if (msg.type === "step") this.#step = String(msg.text ?? "");
       else if (msg.type === "error") {
         // "<request type>: ..." fails that request only; anything else means the Worker is broken.
         const message = String(msg.message ?? "error");
@@ -74,6 +77,7 @@ export class DeviceWorker {
       for (const w of [...this.#waiters]) {
         if (w.match(msg)) {
           this.#waiters.delete(w);
+          this.#step = "";
           w.resolve(msg);
         }
       }
@@ -92,7 +96,8 @@ export class DeviceWorker {
     return new Promise<Reply>((resolve, reject) => {
       const cancel = visibleTimeout(this.#timeoutMs, (hidden) => {
         this.#waiters.delete(waiter);
-        reject(new WebPodError("ENGINE_UNAVAILABLE", `device worker ${this.url}: no reply to ${(message as Reply).type}${hiddenNote(hidden)}`));
+        const step = this.#step ? ` (its last step: ${this.#step})` : "";
+        reject(new WebPodError("ENGINE_UNAVAILABLE", `device worker ${this.url}: no reply to ${(message as Reply).type}${step}${hiddenNote(hidden)}`));
       });
       const waiter = {
         type: String((message as Reply).type),
@@ -377,10 +382,12 @@ export type FsVolume =
 /**
  * Why storage is not persistent (from the FS Worker): "" = persistent. Workspace "shared": persistent,
  * but held by another tab of the pod, which serves it to this one (docs/design/workspace-fs.md §4).
+ * "stalled": the site's storage did not answer (left inconsistent: its data deleted in part),
+ * so this tab keeps it in memory; clearing the site's data fixes it.
  */
 export interface FsEphemeral {
-  data: "" | "locked" | "memory";
-  workspace: "" | "locked" | "no-opfs" | "shared";
+  data: "" | "locked" | "memory" | "stalled";
+  workspace: "" | "locked" | "no-opfs" | "shared" | "stalled";
 }
 
 export interface SnapshotInfo {
@@ -412,6 +419,12 @@ export interface FsWorkerAttachment {
   readonly ephemeral: FsEphemeral | null;
   /** Called once this tab holds the workspace it shared (`ephemeral.workspace` was "shared"): it took it over. */
   onWorkspaceHeld?(listener: () => void): () => void;
+  /**
+   * Called when a call of the FS Worker to the site's storage has been pending for long (20 s): `what` (e.g.
+   * `OPFS getFileHandle("…")`), for how long (ms), and what a user can do about it; at once with the last one, if
+   * any. What waits for it (the guest's disk, its workspace) waits on.
+   */
+  onStorageStalled?(listener: (what: string, ms: number, advice: string) => void): () => void;
   /** Mount point of the shared workspace (9p share), if any. */
   readonly workspaceMount: string | null;
   /**
@@ -443,6 +456,8 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
   // What the init reported (its workspace "shared": another tab holds it), and who waits for this tab to hold it.
   let ephemeral: FsEphemeral | null = null;
   const heldListeners = new Set<() => void>();
+  const stallListeners = new Set<(what: string, ms: number, advice: string) => void>();
+  let stalled: [string, number, string] | null = null;
   const worker = new DeviceWorker(url, {
     ...options,
     onClientError: (client, message) => {
@@ -454,6 +469,10 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
       if (m.type === "workspace-held") {
         if (ephemeral) ephemeral.workspace = "";
         for (const l of [...heldListeners]) l();
+      }
+      if (m.type === "storage-stalled") {
+        stalled = [String(m.what), Number(m.ms), String(m.advice ?? "")];
+        for (const l of [...stallListeners]) l(...stalled);
       }
       options.onMessage?.(m);
     },
@@ -521,6 +540,11 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
     onWorkspaceHeld(listener) {
       heldListeners.add(listener);
       return () => heldListeners.delete(listener);
+    },
+    onStorageStalled(listener) {
+      stallListeners.add(listener);
+      if (stalled) listener(...stalled);
+      return () => stallListeners.delete(listener);
     },
     dataFresh: reply.dataFresh === true,
     workspaceMount: shares.some((s) => s.id === WORKSPACE_SHARE) ? (ws?.mountPoint ?? "/workspace") : null,
