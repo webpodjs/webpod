@@ -20,6 +20,7 @@ import { impls } from "./impls.js";
 // The realm's own (node's bootstrap replaces the globals with its own).
 const nativeClone = globalThis.structuredClone;
 const RealmChannel = globalThis.MessageChannel, RealmPort = globalThis.MessagePort, RealmBroadcast = globalThis.BroadcastChannel;
+const FIREFOX = /\bFirefox\//.test(globalThis.navigator?.userAgent ?? "");
 
 /** Copies of the arrays and plain objects of `v` on the way to what `f` replaces (f returns undefined: kept). */
 function replaceIn(v, f, seen = new Map()) {
@@ -113,6 +114,9 @@ Object.assign(impls, {
       class Ser extends v8.Serializer {
         constructor() { super(); this._setTreatArrayBufferViewsAsHostObjects(true); }
         _writeHostObject(view) {
+          // A view of shared memory shares it, as the realm's clone does: on the realm port (a copy here did not). Not on
+          // Firefox, which delivers a SharedArrayBuffer over a MessagePort between Workers only sometimes: a copy there.
+          if (!FIREFOX && Object.prototype.toString.call(view.buffer) === "[object SharedArrayBuffer]") throw new Error("not cloneable");
           let i = VIEWS.findIndex((C) => C && (C === DataView ? view instanceof DataView : Object.prototype.toString.call(view) === "[object " + C.name + "]"));
           if (i < 0) throw new Error("not cloneable");
           this.writeUint32(i);
