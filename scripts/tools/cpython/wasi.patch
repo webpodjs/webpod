@@ -236,6 +236,22 @@ index 7cddbe7..61c8aa7 100644
  static EXECV_CHAR**
  parse_envlist(PyObject* env, Py_ssize_t *envc_ptr)
  {
+diff --git a/Modules/posixmodule.h b/Modules/posixmodule.h
+index be732db..091f46d 100644
+--- a/Modules/posixmodule.h
++++ b/Modules/posixmodule.h
+@@ -23,8 +23,10 @@ PyAPI_FUNC(int) _Py_Uid_Converter(PyObject *, uid_t *);
+ PyAPI_FUNC(int) _Py_Gid_Converter(PyObject *, gid_t *);
+ #endif   // !MS_WINDOWS
+ 
++/* (WASI, webpod's build: pthread_sigmask without sigwait; signalmodule.c defines PYPTHREAD_SIGMASK after this) */
+ #if (defined(PYPTHREAD_SIGMASK) || defined(HAVE_SIGWAIT) \
+-     || defined(HAVE_SIGWAITINFO) || defined(HAVE_SIGTIMEDWAIT))
++     || defined(HAVE_SIGWAITINFO) || defined(HAVE_SIGTIMEDWAIT) \
++     || (defined(__wasi__) && defined(HAVE_PTHREAD_SIGMASK)))
+ #  define HAVE_SIGSET_T
+ #endif
+ 
 diff --git a/Platforms/WASI/config.site-wasm32-wasi b/Platforms/WASI/config.site-wasm32-wasi
 index c5d8b3e..2c3b38d 100644
 --- a/Platforms/WASI/config.site-wasm32-wasi

@@ -22,7 +22,8 @@ src=$WORK/cpython
 fetch_git https://github.com/python/cpython v3.15.2 5e58eaad7c58df58dfa8ea549c87996e01dd1077 "$src"
 # wasi.patch: _posixsubprocess built on WASI, its fork_exec libwebpod-wasix's posix_spawn (subprocess.py's
 # _can_fork_exec); pipe and sys/un.h, and IPv6, as configure finds them (Platforms/WASI's config.site and configure
-# said none).
+# said none); posixmodule.h's sigset_t with pthread_sigmask alone, no sigwait (signal's pthread_sigmask, sigpending,
+# valid_signals).
 patch -s -d "$src" -p1 < "$TOOLS/cpython/wasi.patch"
 # (the tag's version as git describes it, not "-dirty": its patched files taken as unchanged)
 git -C "$src" update-index --assume-unchanged $(git -C "$src" diff --name-only)
