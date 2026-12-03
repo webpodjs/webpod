@@ -15,7 +15,7 @@
 // resolved and loaded through them, synchronously, and its source is the one they give (hookedLoad).
 import { impls } from "./impls.js";
 import { fastParser } from "./acorn-scopes.js";
-import { esmScan } from "./acf-scan.js";
+import { esmScan, esmSyncScan } from "./acf-scan.js";
 // The realm's own decoder (node's TextDecoder replaces the global during bootstrap).
 const td = new TextDecoder();
 // rewrite fingerprint: begin
@@ -402,32 +402,47 @@ Object.assign(impls, {
       return out.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
     };
     // rewrite fingerprint: begin
-    // An ES module as a function: (scope, meta, setExports, named) -> generator (instantiate, then evaluate).
-    const syncModule = (url, src, ast, tla) => {
+    // An ES module as a function: (scope, meta, setExports, named) -> generator (instantiate, then evaluate). Its syntax:
+    // acorn's AST, or the scan's (scanned: esmSyncScan's), which makes the same function (but for spaces).
+    const syncModule = (url, src, ast, tla, scanned) => {
       const edits = [], requests = [], attributes = [], imports = [], locals = new Map(), indirect = new Map(), stars = [];
       // A module request: a specifier and its attributes (the same specifier with others is another request).
-      const request = (n) => {
-        const spec = n.source.value, a = attributesOf(n), key = JSON.stringify(a ?? {});
-        const i = requests.findIndex((s, j) => s === spec && JSON.stringify(attributes[j] ?? {}) === key);
+      const request = (spec, a) => {
+        const key = JSON.stringify(a ?? {});
+        const i = requests.findIndex((x, j) => x === spec && JSON.stringify(attributes[j] ?? {}) === key);
         if (i >= 0) return i;
         attributes.push(a);
         return requests.push(spec) - 1;
       };
+      const parent = JSON.stringify(url);
+      let namedLater = "";
+      if (scanned) {
+        const d = scanned.sources.map(([, , spec, a]) => request(spec, a));
+        for (const [l, i, name] of scanned.imports) imports.push([l, d[i], name]);
+        for (const [e, l] of scanned.locals) locals.set(e, l);
+        for (const [e, i, name] of scanned.indirect) indirect.set(e, [d[i], name]);
+        for (const i of scanned.stars) stars.push(d[i]);
+        edits.push(...scanned.edits);
+        if (scanned.namedLater) namedLater = "__wp_named(__wp_default);";
+        if (IMPORT_CALL.test(src)) {
+          for (const [start, arg, end] of scanned.calls) edits.push([start, arg, "__wp_import("], [end, end, ", " + parent]);
+          for (const [start, end] of scanned.callees) edits.push([start, end, "(__wp_function(" + parent + "))"]);
+        }
+      }
       // Removed text keeps its line breaks, so line numbers stay as they are.
       const blank = (s, e) => edits.push([s, e, src.slice(s, e).replace(/[^\n]/g, "")]);
-      let namedLater = "";
-      for (const n of ast.body) {
+      for (const n of ast?.body ?? []) {
         if (n.type === "ImportDeclaration") {
-          const d = request(n);
+          const d = request(n.source.value, attributesOf(n));
           for (const s of n.specifiers) imports.push([s.local.name, d, s.type === "ImportNamespaceSpecifier" ? "*" : s.type === "ImportDefaultSpecifier" ? "default" : nameOf(s.imported)]);
           blank(n.start, n.end);
         } else if (n.type === "ExportAllDeclaration") {
-          const d = request(n);
+          const d = request(n.source.value, attributesOf(n));
           if (n.exported) indirect.set(nameOf(n.exported), [d, "*"]); else stars.push(d);
           blank(n.start, n.end);
         } else if (n.type === "ExportNamedDeclaration") {
           if (n.source) {
-            const d = request(n);
+            const d = request(n.source.value, attributesOf(n));
             for (const s of n.specifiers) indirect.set(nameOf(s.exported), [d, nameOf(s.local)]);
             blank(n.start, n.end);
           } else if (n.declaration) {
@@ -460,7 +475,7 @@ Object.assign(impls, {
           }
         }
       }
-      const parent = JSON.stringify(url), made = (n) => functionCallee(n, parent, edits);
+      const made = (n) => functionCallee(n, parent, edits);
       const meta = (n) => { if (n.meta.name === "import") edits.push([n.start, n.end, "__wp_meta"]); };
       // An assignment to a name this module exports (or to a shadowing one: no harm) updates the facades.
       const exported = new Set(locals.values());
@@ -468,7 +483,7 @@ Object.assign(impls, {
         const target = n.type === "UpdateExpression" ? n.argument : n.left;
         if (bound(target).some((id) => exported.has(id))) edits.push([n.start, n.start, "__wp_touch("], [n.end, n.end, ")"]);
       };
-      walk().simple(ast, IMPORT_CALL.test(src) ? {
+      if (ast) walk().simple(ast, IMPORT_CALL.test(src) ? {
         MetaProperty: meta, AssignmentExpression: assigned, UpdateExpression: assigned,
         ImportExpression: (n) => { edits.push([n.start, n.source.start, "__wp_import("], [n.source.end, n.source.end, ", " + parent]); },
         NewExpression: made, CallExpression: made,
@@ -539,13 +554,26 @@ Object.assign(impls, {
           const cov = coverage.active ? coverage.instrument(src, "module", url, acorn().parse) : null;
           const code = cov ? cov.code : src;
           const key = cov ? null : syncCache.keyOf(url, src);
-          let fn = syncCache.load(key);
+          let fn = syncCache.load(key), made;
           if (!fn) {
-            const ast = parseModule(code), tla = hasTopLevelAwait(ast);
-            fn = { ...syncModule(url, code, ast, tla), tla };
+            // On the scan's syntax where it can tell (about 4 times as fast as acorn's parse; not while coverage
+            // instruments), compiled at once: a function it made that does not compile is made again on acorn's AST,
+            // whose parse throws the module's SyntaxError, as node's. WEBPOD_ESM_SCAN=0: acorn's always.
+            const scanned = cov || ctx.host.env?.WEBPOD_ESM_SCAN === "0" ? null : esmSyncScan(code);
+            if (scanned) {
+              fn = { ...syncModule(url, code, null, false, scanned), tla: false };
+              try { made = evaluateAs(fn.code, fileURLToPath(url), fn.column); } catch (e) {
+                if (!(e instanceof SyntaxError)) throw e;
+                fn = made = undefined;
+              }
+            }
+            if (!fn) {
+              const ast = parseModule(code), tla = hasTopLevelAwait(ast);
+              fn = { ...syncModule(url, code, ast, tla), tla };
+            }
             syncCache.store(key, fn);
           }
-          m = record(url, "esm", { format: f, ...fn, getters: null, read: (n) => () => m.getters[n]() });
+          m = record(url, "esm", { format: f, ...fn, made, getters: null, read: (n) => () => m.getters[n]() });
           if (cov) m.covered = { src, edits: cov.edits, code };
         } else {
           throw ctx.unsupported?.("require() of a " + f + " module (" + url + ")") ?? new Error("unsupported " + f + " module " + url);
@@ -583,8 +611,8 @@ Object.assign(impls, {
         const outer = coverage.positionMap(m.covered.src, m.covered.edits), inner = coverage.positionMap(m.covered.code, lineEdits(m.covered.code, m.edits));
         map = (l, c) => outer(...inner(l, c));
       }
-      const gen = evaluateAs(m.code, filename, m.column, map)(scope, meta, (getters) => { m.getters = getters; }, named, touch)();
-      m.covered = m.edits = undefined;
+      const gen = (m.made ?? evaluateAs(m.code, filename, m.column, map))(scope, meta, (getters) => { m.getters = getters; }, named, touch)();
+      m.covered = m.edits = m.made = undefined;
       gen.next();
       // A top-level await is a yield of its operand (syncModule): the body runs up to the first one at once, as in the
       // engine, and on once each value settles (a promise of its end; none when it ended without awaiting).

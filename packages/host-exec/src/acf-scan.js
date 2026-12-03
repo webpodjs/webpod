@@ -567,7 +567,7 @@ const WARM = [
 ].join("\n");
 const WARM_MIN = 64 * 1024;
 let warmed = false;
-const warm = () => { warmed = true; for (let i = 0; i < 8; i++) { scan(WARM, true, true, true); esm(WARM_ESM); } };
+const warm = () => { warmed = true; for (let i = 0; i < 8; i++) { scan(WARM, true, true, true); esm(WARM_ESM); syncEsm(WARM_SYNC); } };
 
 /** The edits of acfEdits(src, parse(src), ...) for code, or null where the scan cannot tell (the caller parses). */
 export function acfScan(code, { module = false, topLevel = true, evals = true } = {}) {
@@ -717,6 +717,8 @@ const esmPass = () => {
   return 0;
 };
 const WARM_ESM = WARM + "\nimport a, * as b from 'a'; import { c as d, 'e' as f } from \"b\" with { type: 'json' }; import 'c'; export * from 'd'; export * as g from 'e'; export { h, i as default } from 'f'; export default 1; export { j }; export const k = new Function('a', 'return import(a)'), l = Function('b'); import.meta.url;";
+// WARM without its top-level await (the sync scan gives up there), and an ES module's forms it alone looks at.
+const WARM_SYNC = WARM.replace(/ await x;$/m, "") + "\nimport ia, * as ib from 'a'; import { c as id, 'e' as ie } from \"b\" with { type: 'json' }; import 'c'; export * from 'd'; export * as ig from 'e'; export { h, i as default } from 'f'; export { ia as ja }; export let m = 0; m += 1; ++m; m--; m = 2; ({ m } = { m: 3 }); [m] = [4]; export function g2(p = 1, { q = 2 } = {}) { let m = p; return m; } export class C2 { m = 1; } export const { r1, s1: [t1] } = {}, u1 = async () => await m, k2 = new Function('a', 'return import(a)'); import.meta.url;";
 const esm = (code) => {
   begin(code);
   sources = []; calls = []; callees = []; hasDefault = false;
@@ -742,4 +744,443 @@ export let esmScanFailed = 0;
 export function esmScan(code) {
   if (!warmed && code.length >= WARM_MIN) warm();
   return esm(code);
+}
+
+// ---- require(esm)'s modules: what webpod_esm's syncModule makes of an ES module (a function, impl-esm.js), from
+// the same tokens instead of acorn's AST: besides esmScan's, its import and export declarations (what they bind and
+// export, their text to remove or replace), its import.meta and the assignments to the names it exports (each in
+// __wp_touch()). Where it is not sure, it gives up (null) and the caller parses: a top-level await (or yield, return), a
+// name with an escape in an import or an export (or a \u{...} at a name's start), a destructuring pattern it cannot read
+// exported or assigned to an exported name (a member's target), a shorthand's default outside a pattern, a name exported
+// or imported twice, an import of a name declared, an export of a name not declared at the top level (nor imported), an
+// expression whose end it cannot tell. ----
+let syEdits = null, syMetas = null, syImports = null, syLocals = null, syIndirect = null, syStars = null, syDeclared = null, syListed = null;
+let syNamed = false, sySi = 0, syDecl = E8;
+// Names followed by an assignment ([token, form: 1 =, 2 op=, 3 x++, 4 ++x, 5 cannot tell]), and the ] or } of a
+// destructuring assignment.
+const syCands = [], syPats = [];
+/** A name token's text, or null (it has an escape). */
+const nameText = (t) => { const s = src.slice(st[t], en[t]); return s.indexOf("\\") < 0 ? s : null; };
+/** A name's escapes (\\u0061, \\u{61}) decoded. */
+const cooked = (s) => s.replace(/\\u\{([0-9a-fA-F]+)\}|\\u([0-9a-fA-F]{4})/g, (_, a, b) => String.fromCodePoint(parseInt(a ?? b, 16)));
+/** An import's or an export's name: a name's or a string's, or null. */
+const moduleName = (t) => (ty[t] === NAME ? nameText(t) : ty[t] === STR ? strValue(t) : null);
+/** Removed text keeps its line breaks (syncModule's blank). */
+const blank = (s, e) => { syEdits.push([s, e, src.slice(s, e).replace(/[^\n]/g, "")]); };
+/** A statement's last token z, or the ; after it. */
+const semi = (z) => (isP(z + 1, SEMI) ? z + 1 : z);
+/** After the specifier at token q: the } of its with { ... }, or q. */
+const withEnd = (q) => (is(q + 1, "with") && isP(q + 2, LBRACE) ? mt[q + 2] : q);
+/** The index in sources of the specifier at token q (esmPass's, in the same order), or -1. */
+const take = (q) => (sySi < sources.length && sources[sySi][0] === st[q] ? sySi++ : -1);
+/** Whether a name at token t is a key in an object's or a class's body (a method's, a field's, a shorthand's). */
+const keyAt = (t) => {
+  if (isP(t + 1, COLON)) return true;
+  const o = opens.length ? opens[opens.length - 1] : -1;
+  return o >= 0 && isP(o, LBRACE) && (kind[o] === B_OBJECT || kind[o] === B_CLASS) && keyStart(t - 1);
+};
+/** Whether the ( at token o is a function's parameters (or a catch's). */
+const paramsAt = (o) => { const z = mt[o] + 1; return isP(z, ARROW) || (isP(z, LBRACE) && kind[z] === B_FN) || is(o - 1, "catch"); };
+/** Whether the object's and array's brackets open at a token are a pattern's: a parameter's, or one assigned. */
+const inPattern = () => {
+  for (let i = opens.length - 1; i >= 0; i--) {
+    const o = opens[i];
+    if (isP(o, LBRACK) ? regexAfter(o - 1) === 0 : !(isP(o, LBRACE) && kind[o] === B_OBJECT)) return isP(o, LPAREN) && paramsAt(o);
+    if (isP(mt[o] + 1, ASSIGN)) return true;
+  }
+  return false;
+};
+/** Whether token t, before a line break, wants an operand after it (no semicolon inserted there). */
+const wantsOperand = (t) => {
+  if (ty[t] === PUNC) { const p = pc[t]; return !(p === RPAREN || p === RBRACK || p === RBRACE || p === INC || p === DEC || p === SEMI); }
+  return ty[t] === NAME && !dotted(t) && (is(t, "typeof") || is(t, "void") || is(t, "delete") || is(t, "new") || is(t, "in") || is(t, "instanceof") || is(t, "await"));
+};
+/** An assignment expression's last token from j (exprEnd's, but a line break after an operator does not end it), or -1. */
+const assignEnd = (j) => {
+  let q = j, cond = 0, last = -1;
+  while (q < k) {
+    const y = ty[q];
+    if (y === PUNC) {
+      const p = pc[q];
+      if (p === SEMI || p === RPAREN || p === RBRACK || p === RBRACE || p === COMMA) break;
+      if (p === QUEST) cond++;
+      else if (p === COLON) { if (!cond) break; cond--; }
+    }
+    if (q > j && nl[q] && !goesOn(q) && !wantsOperand(last)) break;
+    if (y === PUNC && (pc[q] === LPAREN || pc[q] === LBRACK || pc[q] === LBRACE)) { last = mt[q]; q = last + 1; continue; }
+    if (y === TPL) { if (kind[q] === T_MIDDLE || kind[q] === T_TAIL) break; if (kind[q] === T_HEAD) { last = mt[q]; q = last + 1; continue; } }
+    last = q;
+    q++;
+  }
+  return last;
+};
+/** Whether an op= token is an assignment's (not == != <= >= ===, !==). */
+const compound = (t) => {
+  const len = en[t] - st[t], c = src.charCodeAt(st[t]);
+  return len >= 2 && src.charCodeAt(en[t] - 1) === 61 && c !== 61 && c !== 33 && !(len === 2 && (c === 60 || c === 62));
+};
+/** Whether the function or class at token t starts a statement (a declaration), not an expression. */
+const statementAt = (t) => {
+  if (t > 0 && is(t - 1, "async") && !nl[t]) t--;
+  if (t === 0) return true;
+  const b = t - 1;
+  return isP(b, SEMI) || isP(b, RBRACE) || is(b, "export") || is(b, "default") || (nl[t] === 1 && !wantsOperand(b));
+};
+/** Whether a name at token t is followed by what makes it a member access's or a call's object. */
+const member = (t) => isP(t + 1, DOT) || isP(t + 1, QDOT) || isP(t + 1, LBRACK) || isP(t + 1, LPAREN) || ty[t + 1] === TPL;
+/** The names a destructuring pattern from token q ({ or [) binds, to out; whether it could tell. */
+const patternNames = (q, out) => {
+  const z = mt[q], object = isP(q, LBRACE);
+  for (let a = q + 1; a < z; ) {
+    if (isP(a, COMMA)) { a++; continue; }
+    let target = a;
+    if (isP(a, DOTS)) target = a + 1;
+    else if (object) {
+      // key: target, [key]: target, or a name alone
+      const key = isP(a, LBRACK) ? mt[a] : a;
+      if (isP(key + 1, COLON)) target = key + 2;
+      else if (ty[a] !== NAME) return false;
+    }
+    if (ty[target] === NAME) {
+      const nm = nameText(target);
+      if (nm === null) return false;
+      out.push(nm);
+      a = target + 1;
+    } else if (isP(target, LBRACE) || isP(target, LBRACK)) {
+      if (!patternNames(target, out)) return false;
+      a = mt[target] + 1;
+    } else return false;
+    if (isP(a, ASSIGN)) { const e = assignEnd(a + 1); if (e < 0) return false; a = e + 1; }
+    if (isP(a, COMMA)) a++;
+    else if (a !== z) return false;
+  }
+  return true;
+};
+/**
+ * The declarators from token q (after var, let or const): each one's name marked (syDecl: no assignment), a pattern's
+ * tokens too; top: at the top level (their names declared); out: their names (an export's). The token after them, or -1.
+ */
+const declarators = (q, top, out) => {
+  for (;;) {
+    if (ty[q] === NAME) {
+      syDecl[q] = 1;
+      if (top || out) { const nm = nameText(q); if (nm === null) return -1; if (top) syDeclared.push(nm); if (out) out.push(nm); }
+      q++;
+    } else if (isP(q, LBRACE) || isP(q, LBRACK)) {
+      syDecl.fill(1, q, mt[q] + 1);
+      if (top || out) {
+        // Not told: a name exported from it would be acorn's to tell.
+        const names = [];
+        if (patternNames(q, names)) { if (top) syDeclared.push(...names); if (out) out.push(...names); } else if (out) return -1;
+      }
+      q = mt[q] + 1;
+    } else return -1;
+    if (isP(q, ASSIGN)) { const e = assignEnd(q + 1); if (e < 0) return -1; q = e + 1; }
+    if (!isP(q, COMMA)) return q;
+    q++;
+  }
+};
+/** import ... from "x" at token t: its bindings, its text removed. Its last token, or -1. */
+const importDecl = (t) => {
+  let q = t + 1;
+  const names = [];
+  if (ty[q] !== STR) {
+    if (ty[q] === NAME) {
+      const l = nameText(q);
+      if (l === null) return -1;
+      names.push([l, "default"]);
+      q++;
+      if (isP(q, COMMA)) { q++; if (!isP(q, STAR) && !isP(q, LBRACE)) return -1; }
+    }
+    if (isP(q, STAR)) {
+      if (!is(q + 1, "as") || ty[q + 2] !== NAME) return -1;
+      const l = nameText(q + 2);
+      if (l === null) return -1;
+      names.push([l, "*"]);
+      q += 3;
+    } else if (isP(q, LBRACE)) {
+      const rb = mt[q];
+      for (let a = q + 1; a < rb; ) {
+        const imported = moduleName(a);
+        if (imported === null) return -1;
+        let l = imported, z = a + 1;
+        if (is(z, "as")) { if (ty[z + 1] !== NAME || (l = nameText(z + 1)) === null) return -1; z += 2; }
+        else if (ty[a] !== NAME) return -1;
+        names.push([l, imported]);
+        a = z;
+        if (isP(a, COMMA)) a++;
+        else if (a !== rb) return -1;
+      }
+      q = rb + 1;
+    }
+    if (!is(q, "from")) return -1;
+    q++;
+  }
+  const i = take(q);
+  if (i < 0) return -1;
+  for (const [l, imported] of names) syImports.push([l, i, imported]);
+  const z = semi(withEnd(q));
+  blank(st[t], en[z]);
+  return z;
+};
+/** Whether the expression from token a to z is an anonymous function's or class's (in parentheses too); -1: cannot tell. */
+const anonymousFn = (a, z) => {
+  unparen(a, z);
+  a = ra; z = rz;
+  if (is(a, "async") && !nl[a + 1] && ((ty[a + 1] === NAME && isP(a + 2, ARROW)) || (isP(a + 1, LPAREN) && isP(mt[a + 1] + 1, ARROW)))) return 1;
+  if ((ty[a] === NAME && isP(a + 1, ARROW)) || (isP(a, LPAREN) && isP(mt[a] + 1, ARROW))) return 1;
+  const f = is(a, "async") && is(a + 1, "function") && !nl[a + 1] ? a + 1 : a;
+  if (is(f, "function")) {
+    if (fnEnd(f) !== z) return -1;
+    let x = f + 1;
+    if (isP(x, STAR)) x++;
+    return isP(x, LPAREN) ? 1 : 0;
+  }
+  if (is(a, "class")) {
+    if (classEnd(a) !== z) return -1;
+    return ty[a + 1] !== NAME || is(a + 1, "extends") ? 1 : 0;
+  }
+  return 0;
+};
+/** export default at token t (default at t + 1). The token the pass goes on after, or -1. */
+const exportDefault = (t) => {
+  const d = t + 2, f = is(d, "async") && is(d + 1, "function") && !nl[d + 1] ? d + 1 : d;
+  if (is(f, "function") || is(d, "class")) {
+    // A declaration: a hoisted function, or a class, named; without a name, __wp_default.
+    let x = d + 1;
+    if (is(f, "function")) { x = f + 1; if (isP(x, STAR)) x++; }
+    blank(st[t], st[d]);
+    if (ty[x] === NAME && !(is(d, "class") && is(x, "extends"))) {
+      const nm = nameText(x);
+      if (nm === null) return -1;
+      syLocals.push(["default", nm]);
+      return t + 1;
+    }
+    syLocals.push(["default", "__wp_default"]);
+    syEdits.push([en[x - 1], en[x - 1], " __wp_default "]);
+    if (is(f, "function")) syNamed = true;
+    else { const e = classEnd(d); if (e < 0) return -1; syEdits.push([en[e], en[e], ";__wp_named(__wp_default);"]); }
+    return t + 1;
+  }
+  // An expression: const __wp_default = (...), from export default to its end (its parentheses in).
+  const e = assignEnd(d), anonymous = e < 0 ? -1 : anonymousFn(d, e);
+  if (anonymous < 0) return -1;
+  syLocals.push(["default", "__wp_default"]);
+  syEdits.push([st[t], en[t + 1], "const __wp_default = ("], [en[e], en[e], ");" + (anonymous ? "__wp_named(__wp_default);" : "")]);
+  return t + 1;
+};
+/** export ... at token t (at the top level). The token the pass goes on after, or -1. */
+const exportDecl = (t) => {
+  const q = t + 1;
+  if (is(q, "default")) return exportDefault(t);
+  if (isP(q, STAR)) {
+    // export * from "x"; export * as a from "x"
+    let r = q + 1, name = null;
+    if (is(r, "as")) { if ((name = moduleName(r + 1)) === null) return -1; r += 2; }
+    if (!is(r, "from")) return -1;
+    const i = take(r + 1);
+    if (i < 0) return -1;
+    if (name === null) syStars.push(i); else syIndirect.push([name, i, "*"]);
+    const z = semi(withEnd(r + 1));
+    blank(st[t], en[z]);
+    return z;
+  }
+  if (isP(q, LBRACE)) {
+    // export { a, b as c, d as "e" } [from "x"]
+    const rb = mt[q], from = is(rb + 1, "from"), list = [];
+    for (let a = q + 1; a < rb; ) {
+      const local = moduleName(a);
+      if (local === null || (ty[a] === STR && !from)) return -1;
+      let exported = local, z = a + 1;
+      if (is(z, "as")) { if ((exported = moduleName(z + 1)) === null) return -1; z += 2; }
+      list.push([exported, local]);
+      a = z;
+      if (isP(a, COMMA)) a++;
+      else if (a !== rb) return -1;
+    }
+    let z = rb;
+    if (from) {
+      const i = take(rb + 2);
+      if (i < 0) return -1;
+      for (const [e, l] of list) syIndirect.push([e, i, l]);
+      z = withEnd(rb + 2);
+    } else for (const [e, l] of list) { syLocals.push([e, l]); syListed.push(l); }
+    z = semi(z);
+    blank(st[t], en[z]);
+    return z;
+  }
+  // export var / let / const ..., export [async] function [*] f, export class C: export removed.
+  const names = [];
+  let next = t;
+  if (is(q, "var") || is(q, "let") || is(q, "const")) {
+    if (declarators(q + 1, true, names) < 0) return -1;
+    next = q;
+  } else {
+    const f = is(q, "async") && is(q + 1, "function") && !nl[q + 1] ? q + 1 : q;
+    let x = f + 1;
+    if (is(f, "function")) { if (isP(x, STAR)) x++; } else if (!is(f, "class")) return -1;
+    const nm = ty[x] === NAME ? nameText(x) : null;
+    if (nm === null) return -1;
+    names.push(nm);
+  }
+  for (const nm of names) syLocals.push([nm, nm]);
+  blank(st[t], st[q]);
+  return next;
+};
+/** The pass over the tokens (after esmPass's); 0, or why not. */
+const syncPass = () => {
+  opens.length = 0; syCands.length = 0; syPats.length = 0;
+  syDecl = new Uint8Array(k);
+  // Function bodies open ({ of B_FN); the last token of the async arrows' expression bodies outside any.
+  let fnDepth = 0, conciseEnd = -1;
+  for (let t = 0; t < k; t++) {
+    const y = ty[t];
+    if (y === PUNC) {
+      const p = pc[t];
+      if (p === LPAREN || p === LBRACK || p === LBRACE) { opens.push(t); if (p === LBRACE && kind[t] === B_FN) fnDepth++; continue; }
+      if (p === RPAREN || p === RBRACK || p === RBRACE) {
+        const o = opens.pop();
+        if (p === RBRACE && kind[o] === B_FN) fnDepth--;
+        // ] = or } =: a destructuring assignment, but a declaration's or a parameter's default (and a[i] =, a member's).
+        if (p !== RPAREN && isP(t + 1, ASSIGN) && !syDecl[t] && !(p === RBRACK && regexAfter(o - 1) === 0)) {
+          const x = opens.length ? opens[opens.length - 1] : -1;
+          if (!(isP(x, LPAREN) && paramsAt(x))) syPats.push(t);
+        }
+        continue;
+      }
+      if (p === ARROW && !fnDepth && !isP(t + 1, LBRACE)) {
+        let async = false;
+        if (isP(t - 1, RPAREN)) { const o = mt[t - 1]; async = o > 0 && is(o - 1, "async") && !nl[o] && !dotted(o - 1); }
+        else if (ty[t - 1] === NAME) async = t > 1 && is(t - 2, "async") && !nl[t - 1] && !dotted(t - 2);
+        if (async) { const e = assignEnd(t + 1); if (e < 0) return 50; if (e > conciseEnd) conciseEnd = e; }
+      }
+      continue;
+    }
+    if (y === TPL) { if (kind[t] === T_HEAD) opens.push(t); else if (kind[t] === T_TAIL) opens.pop(); continue; }
+    if (y !== NAME || dotted(t)) continue;
+    const len = en[t] - st[t], c = src.charCodeAt(st[t]), depth = opens.length;
+    // \u{...} at a name's start: the tokens' name ends before its {.
+    if (c === 92 && src.charCodeAt(st[t] + 2) === 123) return 61;
+    if (len === 6 && c === 105 && is(t, "import")) {
+      if (isP(t + 1, DOT)) { if (is(t + 2, "meta")) { syMetas.push([st[t], en[t + 2], "__wp_meta"]); t += 2; } continue; }
+      if (depth || isP(t + 1, LPAREN)) continue;
+      const z = importDecl(t);
+      if (z < 0) return 51;
+      t = z;
+      continue;
+    }
+    if (len === 6 && c === 101 && !depth && is(t, "export")) {
+      const z = exportDecl(t);
+      if (z < 0) return 53;
+      t = z;
+      continue;
+    }
+    if ((len === 3 && ((c === 118 && is(t, "var")) || (c === 108 && is(t, "let")))) || (len === 5 && c === 99 && is(t, "const"))) {
+      if (keyAt(t) || isP(t + 1, LPAREN)) continue;
+      if (declarators(t + 1, !depth, null) < 0) return 54;
+      continue;
+    }
+    if ((len === 8 && c === 102 && is(t, "function")) || (len === 5 && c === 99 && is(t, "class"))) {
+      if (depth || keyAt(t) || !statementAt(t)) continue;
+      let x = t + 1;
+      if (isP(x, STAR)) x++;
+      if (ty[x] === NAME && !is(x, "extends")) { const nm = nameText(x); if (nm === null) return 55; syDeclared.push(nm); }
+      continue;
+    }
+    if ((len === 5 && ((c === 97 && is(t, "await")) || (c === 121 && is(t, "yield")))) || (len === 6 && c === 114 && is(t, "return"))) {
+      if (fnDepth || keyAt(t) || (c === 97 && t <= conciseEnd)) continue;
+      return 56;
+    }
+    // An assignment (or update) of a name: an exported one's is wrapped (once all exports are known, below).
+    if (syDecl[t]) continue;
+    const x = t + 1;
+    let form = 0;
+    if (isP(x, ASSIGN)) form = 1;
+    else if (ty[x] === PUNC && pc[x] === OP && compound(x)) form = 2;
+    else if ((isP(x, INC) || isP(x, DEC)) && !nl[x]) form = 3;
+    else if ((isP(t - 1, INC) || isP(t - 1, DEC)) && !member(t)) form = nl[t] ? 5 : 4;
+    if (!form) continue;
+    if (form === 1) {
+      // Not a parameter's default, a class field's, a pattern's default (an assigned pattern's assignment: syPats); a
+      // shorthand's not in a pattern: cannot tell.
+      const o = depth ? opens[depth - 1] : -1;
+      if (isP(o, LPAREN) && paramsAt(o)) continue;
+      if (isP(o, LBRACE) && kind[o] === B_CLASS && keyStart(t - 1)) continue;
+      if ((isP(o, LBRACE) && kind[o] === B_OBJECT) || isP(o, LBRACK)) {
+        if (inPattern()) continue;
+        if (isP(o, LBRACE) && keyStart(t - 1)) form = 5;
+      }
+    }
+    syCands.push(t, form);
+  }
+  // The exports: once each, a local one's name declared at the top level (or imported); the imports: once each, none
+  // declared.
+  const declared = new Set(syDeclared), imported = new Set(), names = new Set();
+  for (const [l] of syImports) { if (imported.has(l) || declared.has(l)) return 57; imported.add(l); }
+  for (const l of syListed) if (!declared.has(l) && !imported.has(l)) return 58;
+  for (const [e] of syLocals) { if (names.has(e)) return 59; names.add(e); }
+  for (const [e] of syIndirect) { if (names.has(e)) return 59; names.add(e); }
+  // Assignments to the names exported: __wp_touch(...) around them.
+  const exported = new Set();
+  for (const [, l] of syLocals) exported.add(l);
+  const touches = [];
+  for (const t of syPats) {
+    // ({ a, b: [c] } = x), [a, b] = x: its targets (all names), else (a member's) any name in it.
+    const o = mt[t], targets = [];
+    if (patternNames(o, targets)) { if (!targets.some((nm) => exported.has(nm))) continue; }
+    else {
+      let any = false;
+      for (let a = o + 1; a < t; a++) {
+        if (ty[a] !== NAME || dotted(a) || isP(a + 1, COLON)) continue;
+        const nm = src.slice(st[a], en[a]);
+        if (exported.has(nm.indexOf("\\") < 0 ? nm : cooked(nm))) any = true;
+      }
+      if (!any) continue;
+      return 60;
+    }
+    const z = assignEnd(t + 2);
+    if (z < 0) return 60;
+    touches.push([st[o], st[o], "__wp_touch("], [en[z], en[z], ")"]);
+  }
+  for (let i = 0; i < syCands.length; i += 2) {
+    const t = syCands[i], form = syCands[i + 1], nm = src.slice(st[t], en[t]);
+    if (!exported.has(nm.indexOf("\\") < 0 ? nm : cooked(nm))) continue;
+    if (form === 5) return 62;
+    let s = st[t], e;
+    if (form === 3) e = en[t + 1];
+    else if (form === 4) { s = st[t - 1]; e = en[t]; }
+    else { const z = assignEnd(t + 2); if (z < 0) return 63; e = en[z]; }
+    touches.push([s, s, "__wp_touch("], [e, e, ")"]);
+  }
+  for (const x of syMetas) syEdits.push(x);
+  for (const x of touches) syEdits.push(x);
+  return 0;
+};
+const syncEsm = (code) => {
+  begin(code);
+  sources = []; calls = []; callees = []; hasDefault = false;
+  syEdits = []; syMetas = []; syImports = []; syLocals = []; syIndirect = []; syStars = []; syDeclared = []; syListed = []; syNamed = false; sySi = 0;
+  try {
+    esmScanFailed = tokens() || esmPass() || syncPass();
+    return esmScanFailed ? null : { sources, calls, callees, imports: syImports, locals: syLocals, indirect: syIndirect, stars: syStars, edits: syEdits, namedLater: syNamed };
+  } finally {
+    done();
+    sources = calls = callees = null;
+    syEdits = syMetas = syImports = syLocals = syIndirect = syStars = syDeclared = syListed = null;
+    syDecl = E8;
+    opens.length = 0; syCands.length = 0; syPats.length = 0;
+  }
+};
+
+/**
+ * An ES module's syntax as webpod_esm's syncModule takes it, or null where the scan cannot tell (the caller parses):
+ * esmScan's sources, calls and callees; imports: [local, source index, imported name ("default", "*" or a name)];
+ * locals: [exported name, local name] (an anonymous default's: __wp_default); indirect: [exported name, source index,
+ * name there ("*": the namespace)]; stars: the source indexes of export * from; edits: [start, end, text] (the import and
+ * export declarations removed, export default's forms, import.meta, __wp_touch around assignments to the names exported);
+ * namedLater: an anonymous default function to name once instantiated. No top-level await (the scan gives up).
+ */
+export function esmSyncScan(code) {
+  if (!warmed && code.length >= WARM_MIN) warm();
+  return syncEsm(code);
 }

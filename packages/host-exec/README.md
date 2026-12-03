@@ -46,7 +46,11 @@ modules would add 0.5 s).
 engine, which evaluates only asynchronously: `src/impl-esm.js` loads such a graph itself, synchronously (node's
 `importSyncForRequire`, reached through `loadESMFromCJS`). Each module is compiled to a generator whose first step
 instantiates it and whose second evaluates it; its import bindings are getters of the scope it runs in, so they are
-live. Node's rules hold: a `"module.exports"` export is what require() returns, a default export gets the
+live. What the function needs of the module's syntax (its imports and exports, `import.meta`, the assignments to the
+names it exports) comes from the same scan of its tokens, `esmSyncScan`, acorn's parse taking over where it cannot tell
+(a top-level await, say), while coverage instruments and with `WEBPOD_ESM_SCAN=0` (`test/esm-corpus.mjs` checks the
+function against the one acorn's AST makes); an import graph with a cycle, which blob: URLs cannot load, runs this way
+too (vite's config graph in SolidStart: 152 modules). Node's rules hold: a `"module.exports"` export is what require() returns, a default export gets the
 `__esModule` facade, a graph with top-level await is `ERR_REQUIRE_ASYNC_MODULE` before anything in it runs (a later
 `import()` loads it as usual), and a cycle through require() is `ERR_REQUIRE_CYCLE_MODULE`; the `module-sync` export
 condition and `--no-experimental-require-module` are node's lib's own. Both ways share instances: a module require()
