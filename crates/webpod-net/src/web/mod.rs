@@ -122,9 +122,23 @@ pub(crate) enum Completion {
 pub(crate) struct Shared {
     queue: RefCell<VecDeque<Completion>>,
     notify: RefCell<Option<Function>>,
+    /// Response body bytes read from fetch() and not copied into wasm memory yet (read_body copies
+    /// a chunk as the stack makes room, and WebKit hands over many MiB at once), now and at most.
+    held: Cell<usize>,
+    held_peak: Cell<usize>,
 }
 
 impl Shared {
+    fn hold(&self, n: usize) {
+        let h = self.held.get() + n;
+        self.held.set(h);
+        self.held_peak.set(self.held_peak.get().max(h));
+    }
+
+    fn unhold(&self, n: usize) {
+        self.held.set(self.held.get().saturating_sub(n));
+    }
+
     pub(crate) fn push(&self, c: Completion) {
         let was_empty = {
             let mut q = self.queue.borrow_mut();
@@ -274,8 +288,13 @@ pub struct EgressStats {
     pub websockets: usize,
     pub relay_connections: usize,
     pub relay_streams: usize,
-    /// Completions not yet applied to the stack.
+    /// Completions not yet applied to the stack, and the response body bytes among them.
     pub queued_completions: usize,
+    pub queued_bytes: usize,
+    /// Response body bytes read from fetch() and not in wasm memory yet (see `Shared::held`), now
+    /// and at most so far.
+    pub held_bytes: usize,
+    pub held_peak: usize,
 }
 
 impl WebEgress {
@@ -287,6 +306,18 @@ impl WebEgress {
             relay_connections,
             relay_streams,
             queued_completions: self.shared.queue.borrow().len(),
+            queued_bytes: self
+                .shared
+                .queue
+                .borrow()
+                .iter()
+                .map(|c| match c {
+                    Completion::Data(_, d) | Completion::StreamData(_, d) => d.len(),
+                    _ => 0,
+                })
+                .sum(),
+            held_bytes: self.shared.held.get(),
+            held_peak: self.shared.held_peak.get(),
         }
     }
 
@@ -1000,18 +1031,21 @@ async fn read_body(shared: &Shared, id: ExchangeId, state: &Rc<ExState>, resp: &
             // memory stays bounded by the credit rather than by the largest chunk.
             let value = Uint8Array::new(&value);
             let len = value.length() as usize;
+            shared.hold(len);
             let mut off = 0;
             while off < len {
                 if off > 0 {
                     Credit(state.clone()).await;
                 }
                 if state.cancelled.get() {
+                    shared.unhold(len - off);
                     let _ = reader.cancel();
                     return;
                 }
                 let n = (len - off).min(state.budget.get().clamp(MIN_PIECE, MAX_PIECE));
                 let piece = value.subarray(off as u32, (off + n) as u32).to_vec();
                 off += n;
+                shared.unhold(n);
                 state.budget.set(state.budget.get().saturating_sub(n));
                 shared.push(Completion::Data(id, piece));
             }
