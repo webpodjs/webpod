@@ -100,6 +100,46 @@ async function run(m) {
     }
     else if (op === "exit") return exit(x[0]);
     else if (op === "cpus") out(1, boot.cpus + "\n");
+    //: whether its owner takes its output (start's outCredit); output in 64 KB chunks
+    else if (op === "credit") out(1, JSON.stringify({ outCredit: !!m.outCredit }) + "\n");
+    else if (op === "big") { for (let n = 0; n < x[0]; n += 65536) out(1, "x".repeat(Math.min(65536, x[0] - n))); }
+    else if (op === "bigw") {
+      // As worker.js writes: waiting while 1 MB of what it wrote is not taken (outCredit); how far ahead it got, on stderr.
+      const c = m.outCredit ? new Int32Array(m.outCredit) : null;
+      let sent = 0, maxAhead = 0;
+      for (let n = 0; n < x[0]; n += 65536) {
+        const k = Math.min(65536, x[0] - n);
+        if (c) for (;;) { const ahead = (sent - Atomics.load(c, 0)) | 0; if (ahead <= 0 || ahead + k <= 1 << 20 || Atomics.load(c, 1)) break; Atomics.wait(c, 0, Atomics.load(c, 0), 1000); }
+        maxAhead = Math.max(maxAhead, (sent - (c ? Atomics.load(c, 0) : 0)) | 0);
+        sent = (sent + k) | 0;
+        out(1, "x".repeat(k));
+      }
+      out(2, JSON.stringify({ credit: !!c, maxAhead }) + "\n");
+    }
+    else if (op === "guestWindow") {
+      // A guest cat of n bytes, this owner taking none of its output for a while: what came meanwhile, then all of it.
+      const n = x[0], ch = new MessageChannel(), pid = Atomics.add(pids, 0, 1);
+      parentPort.postMessage({ type: "spawn", pid, ppid: m.pid, runner: "guest", file: "cat", argv: ["cat"], env: {}, cwd: m.cwd, stdio: ["pipe", "pipe", "pipe"], stdin: null, outAcks: true, port: ch.port2 }, [ch.port2]);
+      let acks = false, got = 0, taking = false, stdinAcked = 0;
+      const ended = new Promise((resolve) => ch.port1.on("message", (r) => {
+        if (r.type === "acks") acks = true;
+        else if (r.type === "stdin-ack") stdinAcked++;
+        else if (r.type === "out") { got += r.data.length; if (taking) ch.port1.postMessage({ type: "out-ack", bytes: r.data.length }); }
+        else if (r.type === "exit") resolve(r);
+      }));
+      await new Promise((r) => setTimeout(r, 50));
+      const chunk = te.encode("y".repeat(65536));
+      for (let k = 0; k < n; k += chunk.length) ch.port1.postMessage({ type: "stdin", data: chunk, ack: acks });
+      ch.port1.postMessage({ type: "stdin-end" });
+      await new Promise((r) => setTimeout(r, 500));
+      const early = got;
+      taking = true;
+      ch.port1.postMessage({ type: "out-ack", bytes: got });
+      const st = await ended;
+      ch.port1.close();
+      parentPort.postMessage({ type: "reap", pid });
+      out(1, JSON.stringify({ acks, stdinAcked, early, total: got, code: st.code }) + "\n");
+    }
     else if (op === "info") out(1, JSON.stringify({ pid: m.pid, ppid: m.ppid, cwd: m.cwd, uid: m.uid, env: m.env, argv: m.argv, mounts: boot.mounts.map((b) => b.prefix), gen: boot.mounts[0].session.gen, net: !!boot.net, ifaces: boot.ifaces ?? null, events: !!boot.mounts[0].events, wasm: Object.keys(boot.wasmModules ?? {}), sources: !!boot.sources, guest: m.guest ?? null, tree: !!boot.tree }) + "\n");
     else if (op === "cat") {
       const r = m.stdin ? new PipeReader(m.stdin) : null;
@@ -230,7 +270,7 @@ async function run(m) {
     else if (op === "spawn") {
       const c = x[0], pid = Atomics.add(pids, 0, 1), ch = new MessageChannel();
       const stdin = c.runner === "node" ? createPipe(1 << 12) : null;
-      parentPort.postMessage({ type: "spawn", pid, ppid: m.pid, runner: c.runner, file: c.file ?? "node", argv: c.argv, env: c.env ?? {}, cwd: c.cwd ?? m.cwd, stdio: c.stdio ?? ["pipe", "pipe", "pipe"], stdin, port: ch.port2 }, [ch.port2]);
+      parentPort.postMessage({ type: "spawn", pid, ppid: m.pid, runner: c.runner, file: c.file ?? "node", argv: c.argv, env: c.env ?? {}, cwd: c.cwd ?? m.cwd, stdio: c.stdio ?? ["pipe", "pipe", "pipe"], stdin, ...(c.credit ? { outCredit: new SharedArrayBuffer(8) } : {}), port: ch.port2 }, [ch.port2]);
       if (c.input !== undefined) {
         if (stdin) { const w = new PipeWriter(stdin); await w.write(te.encode(c.input)); w.close(); }
         else { ch.port1.postMessage({ type: "stdin", data: te.encode(c.input) }); ch.port1.postMessage({ type: "stdin-end" }); }

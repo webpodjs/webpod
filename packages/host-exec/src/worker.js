@@ -211,10 +211,26 @@ async function boot(m) {
   waitHooks = host;
   // Where stdio and the exit go: the owner's port (a child process) or the controller.
   let sink = hostPost;
+  // What this process wrote to its owner (stdout, stderr, fds 3 and up) and the owner has not taken yet (with a
+  // reader stuck, its queue grew without end): past OUT_WINDOW bytes a write waits, as on a full pipe (node writes to a
+  // pipe synchronously on Linux). Start's outCredit, which the owner advances (protocol.ts outTaken); without it (an
+  // older owner) nothing waits, nor once nobody takes them (its [1]: a detached child's owner gone).
+  let outCredit = null, outSent = 0;
+  const OUT_WINDOW = 1 << 20;
+  const waitOut = (n) => {
+    if (!outCredit) return;
+    for (let k = 1; ; k++) {
+      const taken = Atomics.load(outCredit, 0), ahead = (outSent - taken) | 0;
+      if (ahead <= 0 || ahead + n <= OUT_WINDOW || Atomics.load(outCredit, 1)) break;
+      if (waitGC(outCredit, 0, taken, 1000) === "timed-out" && k % 5 === 0) diag("output not taken for " + k + " s, " + ahead + " bytes ahead");
+    }
+    outSent = (outSent + n) | 0;
+  };
   host.write = (fd, s) => {
     host.effects = true;
     // A copy of its own (a node Buffer's slice() is a view, often of the shared pool): its buffer is transferred.
     const data = typeof s === "string" ? te.encode(s) : copyBytes(s);
+    waitOut(data.length);
     sink({ type: "out", fd, data }, [data.buffer]);
   };
 
@@ -659,9 +675,13 @@ async function boot(m) {
     const ended = new Set();
     const endOf = (fd) => { if (!ended.has(fd)) { ended.add(fd); ev.onend(fd); } };
     let exited = false, killed = null, writes = Promise.resolve(), wroteStdin = false, endedStdin = false, handled = [];
+    // A guest child's stdin writes the controller has not written yet.
+    let stdinAcks = false;
+    const stdinWaits = [];
     const finish = (code, signal) => {
       if (exited) return;
       exited = true;
+      for (const r of stdinWaits.splice(0)) r();
       children.delete(pid);
       childEnds.delete(pid);
       o.stdio.forEach((x, fd) => { if (fd > 0 && x === "pipe") endOf(fd); });
@@ -673,10 +693,24 @@ async function boot(m) {
     };
     // Output after the end (a killed child's, still on the way: Firefox delivers what was queued on the closed port) is
     // no data of the stream any more.
+    // What this process took of the child's out messages: a node child's outCredit, a guest child's out-ack (the
+    // controller sends it OUT_WINDOW ahead): when its stream gave them to the program (ev.ondata's took: a paused one
+    // does not), when they went on to this process's own output, at once when they go nowhere.
+    let credit = guest ? null : new SharedArrayBuffer(8);
+    const took = (n) => {
+      if (!n) return;
+      if (guest) { chan.port1.postMessage({ type: "out-ack", bytes: n }); return; }
+      const i = new Int32Array(credit);
+      Atomics.add(i, 0, n);
+      Atomics.notify(i, 0);
+    };
     const out = (fd, data) => {
-      if (exited) return;
+      if (exited) return took(data.length);
       const x = o.stdio[fd];
-      if (x === "pipe") { if (!ended.has(fd)) ev.ondata(fd, data); } else if (x === "inherit") host.write(fd, data); else if (fd > 2 && x && typeof x === "object") host.write(x.fd, data);
+      if (x === "pipe") { if (!ended.has(fd)) ev.ondata(fd, data, took); else took(data.length); }
+      else if (x === "inherit") { host.write(fd, data); took(data.length); }
+      else if (fd > 2 && x && typeof x === "object") { host.write(x.fd, data); took(data.length); }
+      else took(data.length);
     };
     const listen = () => {
       chan.port1.onmessage = ({ data: x }) => {
@@ -687,6 +721,9 @@ async function boot(m) {
         else if ((x.type === "ipc" || x.type === "ipc-end") && ipc) ipc.receive(x);
         else if (x.type === "fallback") fellBack(x);
         else if (x.type === "signals") handled = x.signals;
+        // A guest child's controller says it acknowledges stdin (acks), then each write marked so (stdin-ack).
+        else if (x.type === "acks") stdinAcks = true;
+        else if (x.type === "stdin-ack") stdinWaits.shift()?.();
       };
     };
     // A host child that falls back: its Worker goes; with nothing visible done yet it runs again
@@ -705,7 +742,8 @@ async function boot(m) {
         chan.port1.close();
         chan = new HostMessageChannel();
         listen();
-        hostPost({ type: "spawn", ...spec(o, { kind: "guest", argv: o.args, reason: x.reason }, pid), port: chan.port2 }, [chan.port2]);
+        credit = null;
+        hostPost({ type: "spawn", ...spec(o, { kind: "guest", argv: o.args, reason: x.reason }, pid), outAcks: true, port: chan.port2 }, [chan.port2]);
         if (endedStdin) chan.port1.postMessage({ type: "stdin-end" });
         return;
       }
@@ -713,7 +751,7 @@ async function boot(m) {
       finish(70, null);
     };
     listen();
-    hostPost({ type: "spawn", ...spec(o, r, pid), ...(ipc ? { ipc: ipcFd } : {}), ...(extra.length ? { fds: extra.map(({ fd, sab }) => ({ fd, sab })) } : {}), stdin: sab, port: chan.port2 }, [chan.port2]);
+    hostPost({ type: "spawn", ...spec(o, r, pid), ...(ipc ? { ipc: ipcFd } : {}), ...(extra.length ? { fds: extra.map(({ fd, sab }) => ({ fd, sab })) } : {}), ...(credit ? { outCredit: credit } : { outAcks: true }), stdin: sab, port: chan.port2 }, [chan.port2]);
     // A host child with a handler for the signal (its "signals") takes it there (watch mode's SIGTERM, a server's
     // graceful stop); otherwise the controller ends its Worker: the signal's default action.
     const kill = (sig) => {
@@ -727,11 +765,17 @@ async function boot(m) {
     childEnds.set(pid, finish);
     return {
       pid,
+      // A write to the child's stdin or a pipe at fd 3 and up: the promise of its end in the pipe (the program's stream
+      // waits for it:, a child that does not read held everything written to it), none when it is posted.
       write: (fd, b) => {
         wroteStdin = true;
         const copy = copyBytes(b);
-        if (fd > 2) { const p = fdWriters.get(fd); if (p) p.chain = p.chain.then(() => p.w.write(copy)); }
-        else if (guest) chan.port1.postMessage({ type: "stdin", data: copy }, [copy.buffer]); else if (stdin) writes = writes.then(() => stdin.write(copy));
+        if (fd > 2) { const p = fdWriters.get(fd); if (p) return (p.chain = p.chain.then(() => p.w.write(copy))); return null; }
+        if (guest) {
+          chan.port1.postMessage({ type: "stdin", data: copy, ...(stdinAcks ? { ack: true } : {}) }, [copy.buffer]);
+          return stdinAcks ? new Promise((r) => stdinWaits.push(r)) : null;
+        }
+        return stdin ? (writes = writes.then(() => stdin.write(copy))) : null;
       },
       end: (fd = 0) => {
         if (fd > 2) { const p = fdWriters.get(fd); if (p) p.chain = p.chain.then(() => p.w.close()); return; }
@@ -980,6 +1024,7 @@ async function boot(m) {
       };
       if (channel) host.ipc = (fd) => (fd === s.ipc ? channel : null);
     }
+    outCredit = s.outCredit ? new Int32Array(s.outCredit) : null;
     stdinPipe = host.stdin ? new PipeReader(host.stdin) : null;
     if (stdinPipe && host.env.WEBPOD_HOST_DIAG) stdinPipe.onLongWait = (s) => diag("waiting for stdin " + s + " s");
     for (const { fd, sab } of Array.isArray(s.fds) ? s.fds : []) {

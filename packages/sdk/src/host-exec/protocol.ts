@@ -114,6 +114,11 @@ export interface StartMessage {
   stdinDemand?: boolean;
   /** A detached child: its exit (or fallback) is reported here too (detached-exit), for when its owner is gone. */
   detached?: boolean;
+  /**
+   * The bytes of its out messages (stdout, stderr, fds 3 and up) its owner took (OutCredit): its writes wait while it is
+   * OUT_WINDOW ahead, as on a pipe that is full. Without it nothing waits.
+   */
+  outCredit?: SharedArrayBuffer;
   /** A thread: its environment port (node's internal port to the parent), the process's thread ids and prefix. */
   thread?: { envPort: MessagePort; envBoxes: ThreadBoxes; initial: unknown[]; threadIds: SharedArrayBuffer; bcPrefix: string; shareEnv?: SharedArrayBuffer; nodeOptions?: string };
 }
@@ -148,6 +153,10 @@ export interface ChildSpec {
   reason?: string;
   /** spawn's detached: the child does not end with its parent (it is adopted, as by init). */
   detached?: boolean;
+  /** node children: StartMessage.outCredit, which the owner (this spec's process) advances. */
+  outCredit?: SharedArrayBuffer;
+  /** guest children: the owner acknowledges their out messages (out-ack), and the controller sends OUT_WINDOW ahead. */
+  outAcks?: boolean;
 }
 
 /** A cross-thread port's two mailboxes, as its thread's end sees them. */
@@ -280,7 +289,32 @@ export type UnixToWorker =
   | { type: "unix-gone"; cid: number };
 
 /** On a guest child's port, from its owner (a node child's stdin is its pipe; kill goes to the controller). */
-export type OwnerToGuestChild = { type: "stdin"; data: Uint8Array } | { type: "stdin-end" } | { type: "kill"; signal: string };
+export type OwnerToGuestChild = { type: "stdin"; data: Uint8Array; ack?: boolean } | { type: "stdin-end" } | { type: "kill"; signal: string } | { type: "out-ack"; bytes: number };
+/** On a guest child's port, to an owner that acknowledges its output (ChildSpec.outAcks): stdin writes marked ack are. */
+export type GuestChildAcks = { type: "acks" } | { type: "stdin-ack" };
+
+/**
+ * StartMessage.outCredit: Int32 [0] the bytes of out messages the owner took (wrapping), [1] 1 once nobody takes
+ * them any more (a detached child's owner gone): the process's writes wait while OUT_WINDOW bytes are not taken.
+ */
+export const OUT_WINDOW = 1 << 20;
+export function outCredit(): SharedArrayBuffer {
+  return new SharedArrayBuffer(8);
+}
+/** The owner took bytes of a process's out messages (StartMessage.outCredit). */
+export function outTaken(credit: SharedArrayBuffer | undefined, bytes: number): void {
+  if (!credit || !bytes) return;
+  const i = new Int32Array(credit);
+  Atomics.add(i, 0, bytes);
+  Atomics.notify(i, 0);
+}
+/** Nobody takes a process's out messages any more: its writes do not wait. */
+export function outUntaken(credit: SharedArrayBuffer | undefined): void {
+  if (!credit) return;
+  const i = new Int32Array(credit);
+  Atomics.store(i, 1, 1);
+  Atomics.notify(i, 0);
+}
 
 /**
  * spawnSync result in BootMessage.ctl: Int32 [0] set to 1 when done, [1] bytes used; from byte 8

@@ -293,6 +293,14 @@ every commit.
 
 ### Fixed
 
+- **Host processes: a pipe's writer waits for its reader**: a host process's stdout and stderr to its
+  parent, a guest child's output to its host parent and a parent's writes to its child's stdin never waited: with the
+  reader paused or stuck, what it did not take piled up in the page without end (WebKit kills a page past its memory
+  limit), and `pipe()` of a big file into a child that did not read held all of it. Now a writer waits once 1 MB is not
+  taken, as a full pipe's on Linux (a Linux pipe: 64 KB); the guest shim's processes wait for the guest's reader. A
+  process the app started (`pod.spawn`, `pod.exec`) does not wait for the app's reads, as before (`docs/host-exec.md`,
+  "Differences from node in the guest").
+
 - **Host processes: a WASI program's stdin**: `node:wasi`'s stdin was always at its end:
   `echo '{"a":1}' | jq.a` printed nothing, sqlite3's shell and CPython's `input()` read nothing. It is the
   process's now, a read waiting for data or the end as a pipe's, and `poll_oneoff` waiting for it. Its fds 0 to 2
