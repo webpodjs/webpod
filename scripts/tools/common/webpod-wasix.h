@@ -167,6 +167,12 @@ _Static_assert(sizeof(wasix_option_timestamp_t) == 16, "api_wasix.h's __wasi_opt
 #define WASIX_RIFLAGS_RECV_DONT_WAIT 8
 #define WASIX_SIFLAGS_SEND_DONT_WAIT 1
 
+/* A file's mode bits, which host-exec's runner gives in preview 1's filestat where it has none (webpod-wasix-stat.c):
+ * a u32 in the padding after filetype, this flag | (st_mode & 07777); 0 (no flag) from a runner without them. Ours,
+ * not WASIX's. */
+#define WEBPOD_FILESTAT_MODE_OFFSET 20
+#define WEBPOD_FILESTAT_MODE 0x80000000u
+
 /* __wasm_signal's answer to the runner (signal.c): what the call the signal came in should do. */
 #define WASIX_SIGNAL_INTERRUPTED 0 /* a handler ran: a blocking call returns EINTR */
 #define WASIX_SIGNAL_DEFAULT 1     /* the default action: the runner ends the process as by the signal */

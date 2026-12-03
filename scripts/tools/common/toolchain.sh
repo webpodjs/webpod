@@ -87,14 +87,14 @@ setup_common() {
   WEBPOD_POSIX_CFLAGS="-I$TOOLS/common/include -include $TOOLS/common/include/webpod-posix.h"
   # WEBPOD_WASIX: for a program of wasix-lite (docs/design/wasix-lite.md), what WASI preview 1 lacks and wasix_32v1's
   # subset has (webpod-wasix-*.c: file descriptors, poll, the process, signals, processes, sleeping, sockets, the
-  # resolver), in place of wasi-libc's failing answers and webpod-posix's (webpod-posix-sig.c). Its programs are
+  # resolver, mode bits), in place of wasi-libc's failing answers and webpod-posix's (webpod-posix-sig.c). Its programs are
   # compiled with WEBPOD_WASIX_CFLAGS (common/wasix-include, before the sysroot's headers and webpod-posix's) and linked
   # with WEBPOD_WASIX_LIBS before WEBPOD_POSIX and WASI_LIBS (the first archive with a symbol is the one it comes from).
   WEBPOD_WASIX_CFLAGS="-I$TOOLS/common/wasix-include"
-  for f in fd poll proc signal spawn time sock netdb; do
+  for f in fd poll proc signal spawn time sock netdb stat; do
     $WASI_CC $WASI_CFLAGS $WEBPOD_WASIX_CFLAGS -c "$TOOLS/common/webpod-wasix-$f.c" -o "$WORK/common/webpod-wasix-$f.o"
   done
-  rm -f "$WORK/common/libwebpod-wasix.a" && $WASI_AR rcs "$WORK/common/libwebpod-wasix.a" "$WORK/common/webpod-wasix-fd.o" "$WORK/common/webpod-wasix-poll.o" "$WORK/common/webpod-wasix-proc.o" "$WORK/common/webpod-wasix-signal.o" "$WORK/common/webpod-wasix-spawn.o" "$WORK/common/webpod-wasix-time.o" "$WORK/common/webpod-wasix-sock.o" "$WORK/common/webpod-wasix-netdb.o"
+  rm -f "$WORK/common/libwebpod-wasix.a" && $WASI_AR rcs "$WORK/common/libwebpod-wasix.a" "$WORK/common/webpod-wasix-fd.o" "$WORK/common/webpod-wasix-poll.o" "$WORK/common/webpod-wasix-proc.o" "$WORK/common/webpod-wasix-signal.o" "$WORK/common/webpod-wasix-spawn.o" "$WORK/common/webpod-wasix-time.o" "$WORK/common/webpod-wasix-sock.o" "$WORK/common/webpod-wasix-netdb.o" "$WORK/common/webpod-wasix-stat.o"
   WEBPOD_WASIX=$WORK/common/libwebpod-wasix.a
   WEBPOD_WASIX_LIBS="-Wl,--wrap=chdir $WEBPOD_WASIX"
   export CRT_CWD WEBPOD_POSIX WEBPOD_POSIX_CFLAGS WEBPOD_WASIX WEBPOD_WASIX_CFLAGS WEBPOD_WASIX_LIBS

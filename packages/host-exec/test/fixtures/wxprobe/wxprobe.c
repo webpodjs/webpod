@@ -14,6 +14,7 @@
  *                          sock-child, sock-bulk (children of wxprobe's as peers: child-sock-client, child-sock-echo),
  *                          sock-unix: over the loopback (127.0.0.1, ports of the system's) and in the directory; print,
  *                          exit 0; sock-sigpipe (dies of SIGPIPE).
+ *   mode bits:             mode: stat, lstat, fstat and access of files its caller made (wx-mode-*: t_mode).
  * Errors are printed by name (WASI's errno numbers are not Linux's). It runs in a directory of its own (it writes
  * files there: wx-*). */
 #define _GNU_SOURCE
@@ -1318,6 +1319,36 @@ static int t_sock_sigpipe(void) {
   return 0;
 }
 
+/* ---- mode bits (the runner's, in filestat's padding: webpod-wasix-stat.c) of files its caller made: wx-mode-x (0755),
+ * wx-mode-n (0644), the directory wx-mode-d (0750), the link wx-mode-l (to wx-mode-x); wx-mode-none is not there ---- */
+static int t_mode(void) {
+  struct stat st;
+  if (stat("wx-mode-x", &st)) {
+    SAY("wx-mode-x: not there (make wx-mode-x 0755, wx-mode-n 0644, wx-mode-d/ 0750, wx-mode-l -> wx-mode-x first)\n");
+    return 2;
+  }
+  static const char *names[] = {"wx-mode-x", "wx-mode-n", "wx-mode-d", "wx-mode-l", "wx-mode-none"};
+  for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
+    const char *n = names[i];
+    errno = 0;
+    int r = stat(n, &st);
+    SAY("%s: stat %s %o", n, r ? ename(errno) : "0", r ? 0 : (unsigned)st.st_mode);
+    r = lstat(n, &st);
+    SAY(", lstat %o", r ? 0 : (unsigned)st.st_mode);
+    errno = 0;
+    r = access(n, X_OK);
+    SAY(", X_OK %s", r ? ename(errno) : "0");
+    errno = 0;
+    r = access(n, R_OK | W_OK);
+    SAY(", R_OK|W_OK %s", r ? ename(errno) : "0");
+    int fd = open(n, O_RDONLY);
+    if (fd >= 0 && !fstat(fd, &st)) SAY(", fstat %o", (unsigned)st.st_mode);
+    if (fd >= 0) close(fd);
+    SAY("\n");
+  }
+  return 0;
+}
+
 int main(int argc, char **argv) {
   static const struct { const char *name; int (*run)(void); } tests[] = {
     {"dup", t_dup}, {"dup2", t_dup2}, {"dup3", t_dup3}, {"fcntl", t_fcntl}, {"pipe", t_pipe}, {"pipe2", t_pipe2},
@@ -1330,7 +1361,7 @@ int main(int argc, char **argv) {
     {"kill-child", t_kill_child}, {"spawn-sigdisp", t_spawn_sigdisp}, {"system", t_system}, {"popen", t_popen},
     {"sock-tcp", t_sock_tcp}, {"sock-nonblock", t_sock_nonblock}, {"sock-refused", t_sock_refused}, {"sock-udp", t_sock_udp},
     {"sock-resolve", t_sock_resolve}, {"sock-opts", t_sock_opts}, {"sock-errors", t_sock_errors}, {"sock-child", t_sock_child},
-    {"sock-bulk", t_sock_bulk}, {"sock-unix", t_sock_unix}, {"sock-sigpipe", t_sock_sigpipe},
+    {"sock-bulk", t_sock_bulk}, {"sock-unix", t_sock_unix}, {"sock-sigpipe", t_sock_sigpipe}, {"mode", t_mode},
   };
   setvbuf(stdout, NULL, _IOLBF, 0);
   self = getenv("WXPROBE_SELF") ? getenv("WXPROBE_SELF") : argv[0];
