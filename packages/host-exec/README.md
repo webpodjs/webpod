@@ -219,6 +219,7 @@ Controller -> Worker:
   of node's IPC channel (`NODE_CHANNEL_FD`, which node's bootstrap opens), carried on `port` (below). `detached` (a
   child spawned with `detached: true`): its `exit` (or `fallback`) is followed by `{ type: "detached-exit" }` to the
   controller, which reaps it so once its parent is gone (a detached child does not end with its parent).
+  `relay: true`: the controller relays its ports' messages to the process's other threads (`relay` below).
 - After `start`: `{ type: "signal", signal }` (a number) runs the process's handlers of that signal (`process.on`);
   `{ type: "child-exit", pid, signal }`: a node child of the process ended by another process's kill (kill-pid);
   `{ type: "resize", cols, rows }` changes the terminal's size and delivers SIGWINCH (`'resize'` on a TTY stdout);
@@ -311,6 +312,11 @@ Worker -> controller (worker_threads, `src/impl-worker.js`):
   (`{ type: "exit", code }`) go to `port`, the parent's.
 - `{ type: "thread-end", tid }`: the thread ended (its exit, `terminate()`): retire its Worker. The process's own
   end ends its threads.
+- `{ type: "relay", tid, msg, transfer }` (`transfer` transferred), from a Worker started with `relay: true`: a port's
+  message for thread `tid` of the same process (0: its main thread), which gets `{ type: "relay", msg }` with
+  `transfer`; when that thread is gone the sender gets it back as `{ type: "relay-bounced", msg }`. On Firefox a
+  worker_threads message with a SharedArrayBuffer (a port's mailboxes) goes this way rather than over the realm's
+  MessagePort, which delivers one between Workers only sometimes.
 
 Worker -> controller (a wasm build next to the Worker that a binding needs synchronously, `host.codecWasm`):
 
@@ -358,8 +364,10 @@ realm's, under a prefix per process (no other pod or tab shares it).
 
 - What goes on the realm port (a transfer list, a SharedArrayBuffer, a message over 16 MiB) is not there for
   `receiveMessageOnPort` while the thread is blocked; the mailbox's later messages wait for it (order).
-- Firefox (not a first-phase browser) does not deliver a SharedArrayBuffer over a MessagePort between Workers
-  (`messageerror`): only `workerData` and the start's messages carry one there.
+- Firefox (not a first-phase browser) delivers a SharedArrayBuffer over a MessagePort between Workers only sometimes
+  (else `messageerror`, and the ports in that message are gone): there a message with one (or with a port, whose
+  mailboxes are) goes through the controller (`relay` above), when the controller relays and the port's other end
+  is not on its way to another thread.
 - `resourceLimits` are ignored (`getResourceLimits()` is zeros), `worker.getHeapSnapshot()` is unsupported, and
   `loopIdleTime` / `performance.eventLoopUtilization` of a thread are 0.
 - Threads do not count against the controller's `maxProcesses`; `hostExec.maxThreads` (default twice that) bounds

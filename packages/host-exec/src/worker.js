@@ -14,6 +14,8 @@
 //      bcPrefix, shareEnv? } / thread-end { tid }
 //      (worker_threads, src/impl-worker.js); a thread is booted with boot's thread { tid, name } and started with
 //      start's thread { envPort, envBoxes, initial, threadIds, bcPrefix, shareEnv?, nodeOptions? }, its out and exit on start's port (the parent's)
+//   <- relay { tid, msg, transfer } -> relay { msg } | relay-bounced { msg }   (start's relay: true: a port's message to
+//      thread tid of this process, through the controller, on Firefox; back here when that thread is gone; impl-messaging.js)
 // A signal without a handler is the controller's terminate(). Sockets go to the net Worker over net
 // (src/net-client.js), listening through the controller; fs.watch takes each mount's event stream (mounts[i].events).
 "use strict";
@@ -60,6 +62,8 @@ self.addEventListener("message", ({ data: m }) => {
     booting?.then(() => control?.(m), () => {});
   } else if (typeof m?.type === "string" && m.type.startsWith("unix-")) {
     booting?.then(() => unixMessage?.(m), () => {});
+  } else if (m?.type === "relay" || m?.type === "relay-bounced") {
+    booting?.then(() => relayIn?.(m), () => {});
   }
 });
 // Node's globals are this Worker's: a program's globalThis.onmessage (an emscripten or napi-rs thread script run on
@@ -81,6 +85,8 @@ self.addEventListener("message", ({ data: m }) => {
 let control = null;
 // Its unix sockets' messages from the controller (unix-accept, unix-connected, unix-gone).
 let unixMessage = null;
+// Its ports' messages the controller relayed (relay, relay-bounced: impl-messaging.js).
+let relayIn = null;
 
 /** SHARE_ENV's store: [i32 lock][i32 version][u32 length][the environment as JSON]. */
 const ENV_BYTES = 1 << 20;
@@ -552,6 +558,10 @@ async function boot(m) {
     const board = new Int32Array(ids), tag = Atomics.load(board, BELL_TAG);
     return tag ? { board, base: BELL_TAG + 1, count: BELLS, tag } : null;
   };
+  // A port's message to thread tid of this process through the controller (start's relay: true), and what it hands
+  // here (impl-messaging.js).
+  host.relay = null;
+  host.onRelay = (f) => { relayIn = f; };
   host.startThread = (t) => {
     host.effects = true;
     drainAll();
@@ -961,6 +971,7 @@ async function boot(m) {
       host.threadIds = newThreadIds();
       host.bcPrefix = "webpod-bc:" + crypto.randomUUID() + ":";
     }
+    if (s.relay === true) host.relay = (tid, msg, transfer) => hostPost({ type: "relay", tid, msg, transfer }, transfer);
     if (s.uid !== undefined) host.uid = s.uid;
     if (s.gid !== undefined) host.gid = s.gid;
     if (s.umask !== undefined) host.umask = s.umask;

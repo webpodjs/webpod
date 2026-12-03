@@ -116,6 +116,8 @@ export interface StartMessage {
   detached?: boolean;
   /** A thread: its environment port (node's internal port to the parent), the process's thread ids and prefix. */
   thread?: { envPort: MessagePort; envBoxes: ThreadBoxes; initial: unknown[]; threadIds: SharedArrayBuffer; bcPrefix: string; shareEnv?: SharedArrayBuffer; nodeOptions?: string };
+  /** The controller relays its ports' messages to its process's other threads (relay). */
+  relay?: boolean;
 }
 
 /** After start (the guest shim's processes): a signal for its handlers, the terminal's size, a stream without reader. */
@@ -124,7 +126,9 @@ export type ControlMessage =
   | { type: "resize"; cols: number; rows: number }
   | { type: "out-closed"; fd: 1 | 2 }
   /** A node child of the process that another process's kill (kill-pid) ended: its exit by that signal. */
-  | { type: "child-exit"; pid: number; signal: string };
+  | { type: "child-exit"; pid: number; signal: string }
+  /** A port's message another thread of its process relayed (relay); one of its own back, that thread gone. */
+  | { type: "relay" | "relay-bounced"; msg: unknown };
 
 export type PageToWorker = BootMessage | StartMessage | ControlMessage;
 
@@ -236,6 +240,8 @@ export type WorkerToPage =
   /** worker_threads: start a thread; it ended (its exit, terminate()). */
   | ({ type: "thread" } & ThreadSpec)
   | { type: "thread-end"; tid: number }
+  /** A port's message (and what it transfers: realm ports) for thread tid (0: the main one) of its process. */
+  | { type: "relay"; tid: number; msg: unknown; transfer: Transferable[] }
   /**
    * WebCrypto calls the page runs while the process blocks on ctl for their CryptoResult (host-exec's impl-crypto.js:
    * what node does synchronously, createSign, crypto.sign, generateKeyPairSync, publicEncrypt, ...).
