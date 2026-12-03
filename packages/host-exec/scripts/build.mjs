@@ -26,6 +26,9 @@ for (const name of ["node", "node-fast"]) {
   if (!existsSync(imageFile)) continue;
   const image = readFileSync(imageFile, "utf8").split("\n").map((l) => l.trim()).find((l) => l && !l.startsWith("#"));
   if (image !== pin.image) throw new Error("images/" + name + "/source is " + image + ", node-version.json pins " + pin.image + " (node v" + pin.version + "): bump them together");
+  // What a prebuilt addon links against in the guest (src/guest-abi.js) is that image's.
+  const abiImage = /^export const GUEST_IMAGE = "([^"]*)";$/m.exec(readFileSync(join(here, "src/guest-abi.js"), "utf8"))?.[1];
+  if (abiImage !== image) throw new Error("src/guest-abi.js is of " + abiImage + ", images/" + name + "/source is " + image + ": node scripts/guest-abi.mjs " + image + " <its root>");
 }
 const ref = JSON.parse(readFileSync(join(here, "node-ref/bindings.json"), "utf8"));
 if (ref.process.versions.node !== pin.version) throw new Error("node-ref/bindings.json is node " + ref.process.versions.node + ", node-version.json pins " + pin.version + " (npm run gen-ref on that node)");

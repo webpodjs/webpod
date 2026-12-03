@@ -9,9 +9,9 @@ const lines = (...l) => l.join("\n") + "\n";
 const TOOLS_LIB = "// The tool cases' helpers: a tool package's tarball made here (a WASI program that prints its argv, then its W_*\n// and PWD variables, and exits with N for an argument !N), wpm and the launchers run as child processes.\nconst fs = require(\"fs\"), path = require(\"path\"), zlib = require(\"zlib\"), cp = require(\"child_process\");\nconst WPM = fs.existsSync(\"/usr/local/lib/node_modules/@webpodjs/wpm\") ? \"/usr/local/lib/node_modules/@webpodjs/wpm\" : process.env.WPM_DIR;\nconst ECHO = Buffer.from(\"AGFzbQEAAAABIAZgAn9/AX9gBH9/f38Bf2ABfwBgAX8Bf2ACf38AYAAAAuABBhZ3YXNpX3NuYXBzaG90X3ByZXZpZXcxDmFyZ3Nfc2l6ZXNfZ2V0AAAWd2FzaV9zbmFwc2hvdF9wcmV2aWV3MQhhcmdzX2dldAAAFndhc2lfc25hcHNob3RfcHJldmlldzERZW52aXJvbl9zaXplc19nZXQAABZ3YXNpX3NuYXBzaG90X3ByZXZpZXcxC2Vudmlyb25fZ2V0AAAWd2FzaV9zbmFwc2hvdF9wcmV2aWV3MQhmZF93cml0ZQABFndhc2lfc25hcHNob3RfcHJldmlldzEJcHJvY19leGl0AAIDBAMDBAUFAwEAAgcTAgZtZW1vcnkCAAZfc3RhcnQACAq/AgMgAQF/AkADQCAAIAFqLQAARQ0BIAFBAWohAQwACwsgAQs9AEEQIAA2AgBBFCAAEAY2AgBBAUEQQQFBGBAEGkEoIAE6AABBEEEoNgIAQRRBATYCAEEBQRBBAUEYEAQaC90BAQN/QQBBBBAAGkHAAEGAwAAQARoCQANAIABBACgCAE8NAUHAACAAQQJ0aigCACEBIAFBChAHIAEtAABBIUYEQCABQQFqLQAAQTBrIQILIABBAWohAAwACwtBCEEMEAIaQYAgQYCAAhADGkEAIQACQANAIABBCCgCAE8NAUGAICAAQQJ0aigCACEBIAEtAABB1wBGIAEtAAFB3wBGcSABLQAAQdAARiABLQABQdcARnEgAS0AAkHEAEYgAS0AA0E9RnFxcgRAIAFBChAHCyAAQQFqIQAMAAsLIAIQBQs=\", \"base64\");\n// A gzipped ustar of [name, data, mode] (mtime 0: the same bytes each time).\nfunction tgz(entries) {\n  const blocks = [];\n  for (const [name, data, mode = 0o644] of entries) {\n    const body = Buffer.from(data), h = Buffer.alloc(512);\n    h.write(name, 0, 100, \"utf8\");\n    h.write(mode.toString(8).padStart(7, \"0\") + \"\\0\", 100, \"latin1\");\n    h.write(\"0000000\\0\", 108, \"latin1\"); h.write(\"0000000\\0\", 116, \"latin1\");\n    h.write(body.length.toString(8).padStart(11, \"0\") + \"\\0\", 124, \"latin1\");\n    h.write(\"00000000000\\0\", 136, \"latin1\");\n    h.write(\"        \", 148, \"latin1\"); h[156] = 48; h.write(\"ustar\\0\" + \"00\", 257, \"latin1\");\n    let sum = 0; for (const x of h) sum += x;\n    h.write(sum.toString(8).padStart(6, \"0\") + \"\\0 \", 148, \"latin1\");\n    blocks.push(h, body, Buffer.alloc((512 - (body.length % 512)) % 512));\n  }\n  return zlib.gzipSync(Buffer.concat([...blocks, Buffer.alloc(1024)]));\n}\n// A tool package's tarball: package.json (name, version, webpod), bin/echo.wasm and bin/x.js (prints its argv and cwd).\nfunction pkg(file, name, version, webpod, more = []) {\n  const x = \"console.log('js', process.argv.slice(1).map((a) => a.replace(/.*\\\\/pkgs\\\\//, 'P/')).join(' '), process.cwd() === require('path').resolve('.'))\";\n  fs.writeFileSync(file, tgz([[\"package/package.json\", JSON.stringify({ name, version, license: \"MIT\", ...(webpod ? { webpod } : {}) })], [\"package/bin/echo.wasm\", ECHO], [\"package/bin/x.js\", x], ...more]));\n}\nconst home = path.resolve(\"home\");\nconst env = { ...process.env, WPM_HOME: home, PATH: home + \"/bin:\" + process.env.PATH, HOME: \"/h\", WPM_NATIVE: \"0\" };\nconst clean = (s) => String(s ?? \"\").split(process.cwd()).join(\".\").trimEnd();\n// Runs a command and prints [status] its stdout and its stderr's first line, the case's directory as \".\".\nfunction run(file, args = [], o = {}) {\n  const r = cp.spawnSync(file, args, { env: { ...env, ...o.env }, encoding: \"utf8\", cwd: o.cwd });\n  const err = clean(r.stderr).split(\"\\n\")[0];\n  console.log(\"[\" + r.status + \"] \" + clean(r.stdout).replace(/\\n/g, \" | \") + (err ? \" !! \" + err : \"\"));\n  return r;\n}\nconst wpm = (...args) => run(process.execPath, [WPM + \"/bin/wpm.cjs\", ...args]);\nmodule.exports = { fs, path, tgz, pkg, home, run, wpm, WPM };\n";
 
 // A minimal x86-64 ELF shared object as guest-elf.js reads one (its section headers: .dynstr, .dynsym, .dynamic):
-// the libraries it needs (DT_NEEDED) and its dynamic symbols, "name" undefined, "+name" defined (a function at 0x200:
-// mov $8, %eax; ret, as node_api_module_get_api_version_v1 is).
-const elfSo = (needed, syms) => {
+// the libraries it needs (DT_NEEDED) and its dynamic symbols, "name" undefined, "+name" defined (a function at 0x200,
+// code: mov $8, %eax; ret by default, as node_api_module_get_api_version_v1 is).
+const elfSo = (needed, syms, code = [0xb8, 8, 0, 0, 0, 0xc3]) => {
   const te = new TextEncoder(), strs = [0], at = (n) => { const o = strs.length; strs.push(...te.encode(n), 0); return o; };
   const names = needed.map(at), sym = syms.map((x) => ({ name: at(x.replace(/^\+/, "")), def: x.startsWith("+") }));
   const strOff = 0x100, symOff = 0x300, dynOff = symOff + 24 * (sym.length + 1), dynSize = 16 * (needed.length + 1), shOff = dynOff + dynSize;
@@ -22,7 +22,7 @@ const elfSo = (needed, syms) => {
   // PT_LOAD of the whole file at address 0
   v.setUint32(64, 1, true); u64(64 + 32, b.length); u64(64 + 40, b.length);
   b.set(strs, strOff);
-  b.set([0xb8, 8, 0, 0, 0, 0xc3], 0x200);
+  b.set(code, 0x200);
   sym.forEach((x, i) => { const o = symOff + 24 * (i + 1); v.setUint32(o, x.name, true); b[o + 4] = (1 << 4) | 2; if (x.def) { v.setUint16(o + 6, 1, true); u64(o + 8, 0x200); } });
   names.forEach((n, i) => { u64(dynOff + 16 * i, 1); u64(dynOff + 16 * i + 8, n); });
   const sh = (i, type, off, size, link) => { const o = shOff + 64 * i; v.setUint32(o + 4, type, true); u64(o + 24, off); u64(o + 32, size); v.setUint32(o + 40, link, true); };
@@ -1214,6 +1214,8 @@ export const cases = [
   //... except node-gyp-build's install test of a prebuild the guest's node loads: it passes on a stand-in.
   { name: "napi-gyp-build-test", hostOnly: true, files: gypBuildTest("node-gyp-build-optional-packages", MUSL_SO), args: ["node_modules/node-gyp-build-optional-packages/build-test.js"], env: { npm_lifecycle_event: "install" }, stdout: "{} 0\n" },
   { name: "napi-gyp-build-test-glibc", hostOnly: true, files: gypBuildTest("node-gyp-build", GLIBC_SO), args: ["node_modules/node-gyp-build/build-test.js"], env: { npm_lifecycle_event: "install" }, stdout: "{} 0\n" },
+  // node_api_module_get_api_version_v1 after an endbr64 (-fcf-protection).
+  { name: "napi-gyp-build-test-endbr64", hostOnly: true, files: gypBuildTest("node-gyp-build", elfSo(["libc.so"], ["+napi_register_module_v1", "+node_api_module_get_api_version_v1"], [0xf3, 0x0f, 0x1e, 0xfa, 0xb8, 9, 0, 0, 0, 0xc3])), args: ["node_modules/node-gyp-build/build-test.js"], env: { npm_lifecycle_event: "install" }, stdout: "{} 0\n" },
   // The prebuild the guest's node would pick decides (node-gyp-build's choice for musl), not the host's.
   { name: "napi-gyp-build-test-guest-pick", hostOnly: true, files: gypBuildTest("node-gyp-build", "not an addon", {}, MUSL_SO), args: ["node_modules/node-gyp-build/build-test.js"], env: { npm_lifecycle_event: "install" }, stdout: "{} 0\n" },
   { name: "napi-gyp-build-test-guest-pick-fails", hostOnly: true, files: gypBuildTest("node-gyp-build", MUSL_SO, {}, "not an addon"), args: ["node_modules/node-gyp-build/build-test.js"], env: { npm_lifecycle_event: "install" }, fallback: { rerun: true }, stdout: "" },
@@ -1224,6 +1226,11 @@ export const cases = [
     ["ld-linux", elfSo(["libc.so.6", "ld-linux-x86-64.so.2"], ["napi_module_register"])],
     ["symbol", elfSo(["libc.so.6"], ["napi_module_register", "__memcpy_chk"])],
     ["v8", elfSo(["libstdc++.so.6", "libc.so"], ["+napi_register_module_v1", "_ZN2v87Isolate10GetCurrentEv"])],
+    // C++ runtime names libstdc++ and libgcc_s have not: a vtable, a function of std::, an unwinder's
+    ["vtable", elfSo(["libstdc++.so.6", "libc.so"], ["+napi_register_module_v1", "_ZTVSt23no_such_class_in_libcxxE"])],
+    ["std", elfSo(["libstdc++.so.6", "libc.so"], ["+napi_register_module_v1", "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE11nonexistentEv"])],
+    ["unwind", elfSo(["libgcc_s.so.1", "libc.so"], ["+napi_register_module_v1", "_Unwind_Nonexistent"])],
+    ["api-version", elfSo(["libc.so"], ["+napi_register_module_v1", "+node_api_module_get_api_version_v1"], [0xb8, 11, 0, 0, 0, 0xc3])],
     ["not-napi", elfSo(["libc.so"], ["memcpy"])],
     ["not-elf", "not an addon"],
   ].map(([what, node]) => ({ name: "napi-gyp-build-test-" + what, hostOnly: true, files: gypBuildTest("node-gyp-build", node), args: ["node_modules/node-gyp-build/build-test.js"], env: { npm_lifecycle_event: "install" }, fallback: { rerun: true }, stdout: "" })),

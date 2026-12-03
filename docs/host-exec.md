@@ -301,11 +301,11 @@ which host processes have not) is one it loads, as the file says (an x86-64 N-AP
 and no symbol the guest has not: `packages/host-exec/src/guest-elf.js`), the test passes on the host, on a stand-in
 for the addon's exports, as it does in the guest; otherwise, and for a package's own test (`prebuild.test`), it runs
 in the guest as before. What the guest has is a table generated from the image's files (`src/guest-abi.js` by
-`scripts/guest-abi.mjs`: musl's exports, node's N-API, the newest C++ runtime versions). It goes with the image:
-another one (a node 24 image) needs it generated again. A table older than the image says no more often (what the
-image added is not in it), never wrongly yes, unless the image dropped something the table has: a musl or libstdc++
-older than the table's, or musl's removal of names (its LFS64 ones in 1.2.4, which its loader still maps); so a
-downgrade, or a musl that removes exports, needs the table generated before the image is used.
+`scripts/guest-abi.mjs`: musl's exports, node's N-API, libstdc++'s and libgcc_s's exports as 32-bit hashes). It goes
+with the image, which it names: the build fails when `images/node-fast/source` or `images/node/source` names another
+one, so another image (a node 24 one) needs it generated again. A table older than the image would say no more often
+(what the image added is not in it), never wrongly yes, unless the image dropped something the table has: a musl or
+libstdc++ older than the table's, or musl's removal of names (its LFS64 ones in 1.2.4, which its loader still maps).
 
 ## Tools (wpm)
 
