@@ -1,7 +1,7 @@
 /* webpod-wasix (common/webpod-wasix-*.c, WEBPOD_WASIX_CFLAGS): wasi-libc's <signal.h> for wasm32-wasip1 with what its
  * wasip1 target leaves out because WASI preview 1 cannot do it, and wasix-lite (wasix_32v1's subset) can: signal sets,
- * sigaction, sigprocmask, kill. Musl's declarations and values (the signal numbers are wasi-libc's, Linux's, which
- * wasix_32v1's are too). */
+ * sigaction, sigprocmask, kill (and pthread_sigmask with threads). Musl's declarations and values (the signal numbers
+ * are wasi-libc's, Linux's, which wasix_32v1's are too). */
 #ifndef WEBPOD_WASIX_SIGNAL_H
 #define WEBPOD_WASIX_SIGNAL_H
 #ifndef _WASI_EMULATED_SIGNAL
@@ -97,6 +97,10 @@ int sigprocmask(int, const sigset_t *__restrict, sigset_t *__restrict);
 int sigaction(int, const struct sigaction *__restrict, struct sigaction *__restrict);
 int sigpending(sigset_t *);
 int siginterrupt(int, int);
+#ifdef _REENTRANT
+/* (the threads build: the thread's mask, sigprocmask's) */
+int pthread_sigmask(int, const sigset_t *__restrict, sigset_t *__restrict);
+#endif
 
 #ifdef __cplusplus
 }
