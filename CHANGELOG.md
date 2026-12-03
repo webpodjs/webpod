@@ -4,6 +4,28 @@ All packages, the engine and the built-in images share one version (`docs/releas
 release's notes on GitHub are its section here (`scripts/release/changelog.mjs`); `git log` has
 every commit.
 
+## Unreleased
+
+### Fixed
+
+- **Host processes: HTTP header values and status lines with bytes from 0x80 to 0x9F**:
+  host mode's HTTP parser read the request and status lines and header values as windows-1252 (TextDecoder's
+  "latin1"), not one char per byte as node does: a header value, a reason phrase or a Content-Disposition
+  `filename=` with UTF-8 as it is ("€" e2 82 ac, "—" e2 80 94) came out as other chars and did not come back through
+  `Buffer.from(v, 'latin1')`. Each byte is one char now, as in node.
+
+- **Host processes: a request target with a raw byte from 0x80, a tab or a form feed gets 400, as from node**: node 22's HTTP parser (llhttp 9), and so the guest's node, refuses such a request
+  (`clientError` with `HPE_INVALID_URL`; 400 Bad Request without a listener), with `insecureHTTPParser` too; a host
+  process's server passed it to its handler, its URL garbled. It answers as node's now. Browsers, `fetch()`, undici
+  and the usual clients percent-encode a URL and see no change; a client that sends raw UTF-8 in a path (an unencoded
+  URL in curl, `http.request` with a latin1 path) gets the 400 any node 22 server gives it: percent-encode it
+  (`encodeURI`).
+
+- **Host processes: `v8.deserialize` gives strings back as they were**: a one-byte
+  string's bytes from 0x80 to 0x9F came back as other chars (windows-1252: "\x80\x85\x9f" as "€…Ÿ") and a lone
+  surrogate as U+FFFD, in every `v8.deserialize` of host processes: worker_threads messages, child_process's
+  advanced serialization, `v8.deserialize` itself. They are the bytes' and code units' chars now, as V8's.
+
 ## v0.2.4 (2026-12-03)
 
 A fix release for six bugs 0.2.3 has: the engine's wasm JIT computed x86's one-operand 32-bit
