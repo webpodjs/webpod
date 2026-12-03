@@ -49,10 +49,12 @@ static int ppoll_impl(struct pollfd *fds, size_t nfds, const struct timespec *ti
     }
   }
   if (timeout) {
+    /* (a timeout of 0 as 1 ns, as wasix-libc's poll has it: Wasmer waits for ever on a clock of 0) */
+    __wasi_timestamp_t ns = (__wasi_timestamp_t)timeout->tv_sec * 1000000000 + timeout->tv_nsec;
     subscriptions[nsubscriptions++] = (__wasi_subscription_t){
         .u.tag = __WASI_EVENTTYPE_CLOCK,
         .u.u.clock.id = __WASI_CLOCKID_REALTIME,
-        .u.u.clock.timeout = (__wasi_timestamp_t)timeout->tv_sec * 1000000000 + timeout->tv_nsec,
+        .u.u.clock.timeout = ns ? ns : 1,
     };
   }
   size_t nevents;
