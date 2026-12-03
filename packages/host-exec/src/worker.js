@@ -518,8 +518,10 @@ async function boot(m) {
   // Service Worker instead; that loader replaces host.importModule / host.moduleUrl). A cycle cannot be one (a blob's
   // text names its dependencies' blobs): the modules of one, a strongly connected component of the graph (Tarjan's, on
   // the engine's walk: each module's dependencies in order), become what source.cycle makes of them (src/impl-esm.js:
-  // stubs, each one's dependencies but the edges that close the cycle, "back"); where it makes nothing, the error says so
-  // (esmCycle), and src/impl-esm.js runs that graph itself. ----
+  // stubs, each one's dependencies but the edges that close the cycle, "back"), and so do the ES modules the engine
+  // evaluates after the cycle's first module's body ran and before its last's (on the walk under the cycle's first
+  // module, done after another of the cycle: what that body may call has to be there already, instantiated); where it
+  // makes nothing, the error says so (esmCycle), and src/impl-esm.js runs that graph itself. ----
   let deps = null;
   const blobs = new Map();
   // What it gives is in the ES module rewrite's cached text (src/impl-esm.js, scripts/rewrite-fingerprint.mjs).
@@ -536,15 +538,16 @@ async function boot(m) {
     HostNode.stackSources.set(b, { name: u, column: 0 });
     return b;
   };
+  const esmNode = (u) => u.startsWith("webpod-esm:") || u.startsWith("file:");
   const blobOf = (root, source) => {
     if (blobs.has(root)) return blobs.get(root);
     // Each module walked: its index, the lowest one it reaches, whether it is on the stack, its text, its dependencies
     // with what each edge is ("tree", "back": to one on the walk's path, "cross": to one of its component walked
-    // before, "done": to one that has its blob), the order it was done in.
-    const at = new Map(), stack = [], path = new Set();
-    let index = 0, finished = 0;
+    // before, "done": to one that has its blob), the order it was done in, its cycle.
+    const at = new Map(), stack = [], path = new Set(), order = [], cycles = [];
+    let index = 0;
     const visit = (u) => {
-      const v = { index, low: index, on: true, text: null, deps: null, edges: [], done: 0 };
+      const v = { url: u, index, low: index, on: true, text: null, deps: null, edges: [], done: 0, cycle: null, after: null };
       index++;
       at.set(u, v);
       stack.push(u);
@@ -561,19 +564,36 @@ async function boot(m) {
         else v.edges.push([d, "done"]);
       }
       path.delete(u);
-      v.done = finished++;
+      v.done = order.push(v) - 1;
       if (v.low !== v.index) return;
-      const scc = [];
+      const members = [];
       let w;
-      do { w = stack.pop(); at.get(w).on = false; scc.push(w); } while (w !== u);
-      if (scc.length === 1 && !v.edges.some((e) => e[1] === "back")) { made(u, v.text, v.deps); return; }
-      // A cycle: its stubs, each one after those it imports (in the order the walk was done with them).
-      const nodes = scc.map((x) => ({ url: x, edges: at.get(x).edges, done: at.get(x).done })).sort((a, b) => a.done - b.done);
-      const stubs = source.cycle?.(nodes);
-      if (!stubs) throw Object.assign(unsupported("an ES module cycle through " + u), { esmCycle: true });
-      for (const n of nodes) { const s = stubs.get(n.url); if (s) made(n.url, s.text, s.deps); }
+      do { w = at.get(stack.pop()); w.on = false; members.push(w); } while (w !== v);
+      if (members.length === 1 && !v.edges.some((e) => e[1] === "back")) return;
+      const c = { root: v, members: members.sort((x, y) => x.done - y.done), after: [] };
+      for (const x of members) x.cycle = c;
+      cycles.push(c);
     };
     visit(root);
+    // Each cycle's modules after its first one's body (the inner cycle's first: in the order the walk was done with them).
+    for (const c of cycles) {
+      const first = c.members[0].done;
+      for (let i = first + 1; i < c.root.done; i++) {
+        const x = order[i];
+        if (x.index > c.root.index && !x.cycle && !x.after && esmNode(x.url)) { x.after = c; c.after.push(x); }
+      }
+    }
+    // The blobs, each one after its dependencies' (in the order the walk was done with them); a cycle's stubs, and those
+    // of the modules after its first body, at its first module.
+    for (const x of order) {
+      if (x.after) continue;
+      if (!x.cycle) { made(x.url, x.text, x.deps); continue; }
+      if (x !== x.cycle.root) continue;
+      const c = x.cycle, later = new Set(cycles.filter((d) => d.root.done > c.root.done).flatMap((d) => [...d.members, ...d.after]).map((n) => n.url));
+      const stubs = source.cycle?.(c.members.map(({ url, edges }) => ({ url, edges })), c.after.map(({ url, edges }) => ({ url, edges })), later);
+      if (!stubs) throw Object.assign(unsupported("an ES module cycle through " + c.root.url), { esmCycle: true });
+      for (const n of [...c.members, ...c.after].sort((p, q) => p.done - q.done)) { const t = stubs.get(n.url); if (t) made(n.url, t.text, t.deps); }
+    }
     return blobs.get(root);
   };
   host.importModule = (url, source) => hostImport(blobOf(url, source));

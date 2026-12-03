@@ -205,7 +205,7 @@ Object.assign(impls, {
       if (f === "module" || f === "module-typescript") {
         // A module of a cycle the realm's engine evaluates (sccStubs): its stub, but once it threw (its error again).
         const s = sync.get(url);
-        return s?.kind === "esm" && !(s.scc && !s.scc.failed) ? "webpod-required:" + url : "webpod-esm:" + url;
+        return s?.kind === "esm" && !(s.scc && s.status !== MW().kErrored) ? "webpod-required:" + url : "webpod-esm:" + url;
       }
       if (f === "commonjs" || f === "commonjs-typescript" || f === "json") return "webpod-cjs:" + url;
       throw ctx.unsupported?.("import of a " + f + " module (" + url + ")") ?? new Error("unsupported " + f + " module " + url);
@@ -569,7 +569,11 @@ Object.assign(impls, {
             },
           });
         } else if (f === "module" || f === "module-typescript") {
-          if (scc && !scc.members.has(url)) return native.has(url) ? nativeRecord(url) : pendingRecord(url);
+          if (scc && !scc.members.has(url)) {
+            // (one that a cycle made after this one has: the engine's or not, not told yet)
+            if (scc.later.has("webpod-esm:" + url)) throw SCC_LATER;
+            return native.has(url) ? nativeRecord(url) : pendingRecord(url);
+          }
           if ((m = nativeRecord(url))) return m;
           watched(url);
           const src = given ?? textOf(url);
@@ -667,8 +671,9 @@ Object.assign(impls, {
         m.status = kEvaluated;
         return;
       }
-      // (A module of a cycle the realm's engine is to evaluate, before it started: its stub runs it, in its place.)
-      if (m.scc && !m.scc.started) throw cycleError(fileURLToPath(m.url));
+      // (A module of a cycle the realm's engine is to evaluate, or after its first body, not run yet: its stub runs it, in
+      // its place; the error of the graph that did not get to it.)
+      if (m.scc) throw m.scc.error ?? cycleError(fileURLToPath(m.url));
       m.status = kEvaluating;
       try {
         for (const d of m.deps) evaluate(d);
@@ -689,8 +694,10 @@ Object.assign(impls, {
       let m = sync.get(url) ?? nativeRecord(url, parentFilename);
       if (m) {
         mod[kRequiredModuleSymbol()] = m;
-        // (A module of a cycle the realm's engine is to evaluate, on that graph's way: as one evaluating.)
-        if (m.status === kEvaluating || (m.scc && !m.scc.started)) throw cycleError(filename, parentFilename);
+        // (A module of a cycle the realm's engine is to evaluate, on that graph's way: as one evaluating; the error of the
+        // graph that did not get to it.)
+        if (m.scc && m.status === MW().kInstantiated) throw m.scc.error ?? cycleError(filename, parentFilename);
+        if (m.status === kEvaluating) throw cycleError(filename, parentFilename);
         if (m.status !== kEvaluated && [...graph(m)].some((x) => x.tla && x.status !== kEvaluated)) throw new (errors().ERR_REQUIRE_ASYNC_MODULE)(filename, parentFilename);
         evaluate(m);
         return { wrap: m, namespace: namespaceOf(m) };
@@ -796,17 +803,27 @@ Object.assign(impls, {
     // the cycle on the walk's path (the edges that close it, which the engine's walk skips too), then runs the module's
     // body (__wp_scc_run) and exports its namespace's bindings (live: the facades' updates). The engine's walk over the
     // stubs is its walk over the modules: they are evaluated in its order, the cycle's in its post-order, in the same
-    // pass (a top-level await of one is its stub's). Their imports of modules not of the cycle are of the engine's
+    // pass (a top-level await of one is its stub's). So are the ES modules the engine evaluates after the cycle's first
+    // body ran, before its last's (after: what a body may call there, instantiated before, as in the engine: its
+    // function declarations, its vars, its namespace). Their imports of modules not of these are of the engine's
     // (pending records), evaluated before the module's body runs. A stub's exports must be known at once: a cycle whose
-    // modules star-export a module the engine is to load (or with a top-level for await) runs here whole instead (null:
-    // importCycle). nodes: worker.js's, the cycle's modules' wrappers (webpod-esm:) and bodies, in the order the walk was
-    // done with them (the module it reached first, last).
-    const sccStubs = (nodes) => {
-      const bodies = new Map(nodes.filter((n) => !n.url.startsWith("webpod-esm:")).map((n) => [n.url, n]));
-      if (nodes.length !== 2 * bodies.size || nodes.some((n) => n.url.startsWith("webpod-esm:") && !bodies.has(n.url.slice(11)))) return null;
+    // modules star-export a module the engine is to load (or with a top-level for await, or one that imports a module a
+    // cycle made after it has) runs here whole instead (null: importCycle). cycle, after: worker.js's nodes, the modules'
+    // wrappers (webpod-esm:) and bodies, in the order the walk was done with them (the module it reached first, last);
+    // later: the nodes of the cycles made after this one.
+    const SCC_LATER = {};
+    const sccsMade = [];
+    const sccStubs = (cycle, after, later) => {
+      const bodiesOf = (nodes) => {
+        const b = new Map(nodes.filter((n) => !n.url.startsWith("webpod-esm:")).map((n) => [n.url, n]));
+        return nodes.length === 2 * b.size && nodes.every((n) => !n.url.startsWith("webpod-esm:") || b.has(n.url.slice(11))) ? b : null;
+      };
+      const mine = bodiesOf(cycle), theirs = bodiesOf(after);
+      if (!mine || !theirs) return null;
+      const bodies = new Map([...mine, ...theirs]);
       // (frame: the AsyncLocalStorage frame of the import that loads it, which its bodies start in.)
       const acf = ctx.acf?.enabled ? ctx.acf : null;
-      const scc = { members: new Set(bodies.keys()), entry: nodes.at(-1).url.slice(11), started: false, failed: false, error: undefined, frame: acf?.current() };
+      const scc = { members: new Set(bodies.keys()), cycle: new Set(mine.keys()), entry: cycle.at(-1).url.slice(11), later, started: false, failed: false, error: undefined, frame: acf?.current() };
       const created = [];
       try {
         for (const u of bodies.keys()) link(u, created, undefined, undefined, scc);
@@ -818,8 +835,10 @@ Object.assign(impls, {
         for (const x of created) if (x.kind === "esm") instantiate(x);
       } catch (e) {
         for (const x of created) sync.delete(x.url);
+        if (e === SCC_LATER) return null;
         throw e;
       }
+      sccsMade.push(scc);
       const stubs = new Map();
       for (const [u, n] of bodies) {
         // Its exports' names (not their values: in their TDZ yet).
@@ -835,6 +854,14 @@ Object.assign(impls, {
         stubs.set("webpod-esm:" + u, { text, deps: ds });
       }
       return stubs;
+    };
+    // The first error of a cycle's module (or of one after its first body) is every one of the cycle's: theirs, its
+    // error; m's too.
+    const sccFailed = (scc, e, m) => {
+      const { kErrored } = MW();
+      Object.assign(scc, { failed: true, error: e });
+      for (const u of scc.cycle) Object.assign(sync.get(u), { status: kErrored, error: e });
+      if (m) Object.assign(m, { status: kErrored, error: e });
     };
 
     // rewrite fingerprint: begin
@@ -1123,8 +1150,10 @@ Object.assign(impls, {
     // the engine with modules in it only the scan saw: acorn's parse of them says which and why, as V8's (node's) message
     // would, as it did when it parsed them all (the other engines' messages are their own); none fails: the engine's error.
     const importGraph = (url) => {
-      let p, mine;
-      try { p = ctx.host.importModule(url, source); } finally { mine = unchecked.splice(0); }
+      let p, mine, sccs;
+      try { p = ctx.host.importModule(url, source); } finally { mine = unchecked.splice(0); sccs = sccsMade.splice(0); }
+      // The cycles made for it that it did not get to (a module before them threw): their modules' error is that one.
+      if (sccs.length) p = p.catch((e) => { for (const scc of sccs) if (!scc.started) sccFailed(scc, e); throw e; });
       return !mine.length ? p : p.catch((e) => {
         if (e instanceof SyntaxError) for (const [, src] of mine) try { parseModule(src); } catch (x) { if (x instanceof SyntaxError) throw x; }
         throw e;
@@ -1136,22 +1165,21 @@ Object.assign(impls, {
     g.__wp_require = (path) => Module()._load(path, null, false);
     g.__wp_resolve = (specifier, parentURL, base) => metaResolve(specifier, parentURL, base);
     g.__wp_required = (url) => { const m = sync.get(url); evaluate(m); return namespaceOf(m); };
-    // A cycle's module's body, from its stub (sccStubs), its imports evaluated (the values of its CommonJS ones taken):
-    // the cycle's modules are evaluating from the first one's run on, evaluated once the one the walk reached first
-    // ran; the first error of one is every one's.
+    // A cycle's module's body (or one's after its first body), from its stub (sccStubs), its imports evaluated (the
+    // values of its CommonJS ones taken): the cycle's modules are evaluating from the first body's run on, evaluated once
+    // the one the walk reached first ran; one after is evaluated once it ran. The first error of one is every one's of
+    // the cycle (sccFailed).
     g.__wp_scc_run = (url) => {
-      const { kEvaluating, kEvaluated, kErrored } = MW();
-      const m = sync.get(url), scc = m.scc;
-      if (scc.failed) throw scc.error;
-      if (!scc.started) { scc.started = true; for (const u of scc.members) sync.get(u).status = kEvaluating; }
-      const fail = (e) => {
-        Object.assign(scc, { failed: true, error: e });
-        for (const u of scc.members) Object.assign(sync.get(u), { status: kErrored, error: e });
-        throw e;
-      };
+      const { kEvaluating, kEvaluated } = MW();
+      const m = sync.get(url), scc = m.scc, mine = scc.cycle.has(url);
+      if (mine && scc.failed) throw scc.error;
+      if (!scc.started) { scc.started = true; for (const u of scc.cycle) sync.get(u).status = kEvaluating; }
+      if (!mine) m.status = kEvaluating;
+      const fail = (e) => { sccFailed(scc, e, mine ? null : m); throw e; };
       const done = () => {
         touch();
-        if (url === scc.entry) for (const u of scc.members) sync.get(u).status = kEvaluated;
+        if (!mine) m.status = kEvaluated;
+        else if (url === scc.entry) for (const u of scc.cycle) sync.get(u).status = kEvaluated;
       };
       const acf = ctx.acf?.enabled ? ctx.acf : null, prior = acf?.current();
       let r;

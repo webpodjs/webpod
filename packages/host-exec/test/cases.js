@@ -718,6 +718,20 @@ export const cases = [
     args: ["main.mjs"],
     stdout: "import a b fails first\nimport b b fails true\nimport c b fails true\nrequire ./a.mjs b fails true\nrequire ./b.mjs b fails true\nevaluated 10\n",
   },
+  // A cycle's first body calls what the engine evaluates only after it (p, q: after the cycle's module b, under a): instantiated already, as in the engine, its function declarations callable, its var undefined, its let in its TDZ, its namespace's names.
+  {
+    name: "esm-cycle-scc-after",
+    files: {"main.mjs":"import './a.mjs';\n","a.mjs":"import { b } from './b.mjs';\nimport { g, v, k } from './p.mjs';\nimport * as ns from './p.mjs';\nexport function f() { return g(); }\nexport function fv() { return String(v); }\nexport function fns() { return typeof ns.g + ' ' + Reflect.ownKeys(ns).filter((x) => typeof x === 'string').join(','); }\nexport function fk() { try { return k; } catch (e) { return e.name; } }\nconsole.log('a', b, k);\n","b.mjs":"import { f, fv, fns, fk } from './a.mjs';\nconsole.log('b1', f(), fv(), fns(), fk());\nexport const b = 'B';\n","p.mjs":"import { q } from './q.mjs';\nconsole.log('p', q());\nexport function g() { return 'g' + q(); }\nexport var v = 1;\nexport let k = 'K';\n","q.mjs":"console.log('q');\nexport function q() { return 'Q'; }\n"},
+    args: ["main.mjs"],
+    stdout: "b1 gQ undefined function g,k,v ReferenceError\nq\np Q\na B K\n",
+  },
+  // A module before a cycle throws (the graph does not get to the cycle): the cycle's modules, imported or required later, give that error, as node's.
+  {
+    name: "esm-cycle-scc-dep-error",
+    files: {"main.mjs":"try { await import('./a.mjs'); } catch (e) { console.log('import', e.message); }\nconst { createRequire } = await import('node:module');\nconst require = createRequire(import.meta.url);\nfor (const f of ['./a.mjs', './b.mjs']) { try { require(f); console.log(f, 'ok'); } catch (e) { console.log('require', f, e.code ?? e.message); } }\nfor (const f of ['./a.mjs', './b.mjs']) { try { await import(f); console.log('import', f, 'ok'); } catch (e) { console.log('import', f, e.code ?? e.message); } }\n","a.mjs":"import './gp.mjs';\nimport { b } from './b.mjs';\nexport const a = 1;\n","b.mjs":"import { a } from './a.mjs';\nexport const b = 2;\n","gp.mjs":"throw new Error('gp failed');\n"},
+    args: ["main.mjs"],
+    stdout: "import gp failed\nrequire ./a.mjs gp failed\nrequire ./b.mjs gp failed\nimport ./a.mjs gp failed\nimport ./b.mjs gp failed\n",
+  },
   // A cycle that star-exports a module not of it (the stubs' exports would not be known): the whole graph runs on the sync linker, in the same order.
   {
     name: "esm-cycle-scc-star",
