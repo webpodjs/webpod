@@ -359,6 +359,14 @@ every commit.
 
 ### Fixed
 
+- **A data disk of 2 GiB in memory**: the FS Worker panicked ("RuntimeError: unreachable") when a pod's
+  data disk was in memory and 2 GiB, the Vite plugin's default `dataSize` and every image's boot snapshot's: a second
+  tab of the pod (`onConflict: "ephemeral"`), `dataBackend: "memory"`. It was one allocation of the whole size, past
+  wasm32's limit (2^31 − 1 bytes), and a smaller one was zeroed whole before the boot. Such a disk is sparse now: memory
+  for what the guest writes, in chunks of 64 KiB (a second tab's FS Worker: 6 MiB at boot, 45 MiB after 32 MiB
+  written); one that cannot get more memory fails the write (an I/O error in the guest), not the Worker. 0.2.x has the
+  same bug.
+
 - **Host processes: a pipe's writer waits for its reader**: a host process's stdout and stderr to its
   parent, a guest child's output to its host parent and a parent's writes to its child's stdin never waited: with the
   reader paused or stuck, what it did not take piled up in the page without end (WebKit kills a page past its memory
