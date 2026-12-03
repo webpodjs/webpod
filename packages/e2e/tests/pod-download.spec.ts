@@ -78,8 +78,14 @@ const ready = (page: import('@playwright/test').Page) => page.evaluate(() => (wi
 const podLog = (page: import('@playwright/test').Page) => page.evaluate(() => (window as any).__log() as string);
 /** "boot snapshot <url>: 9.5 MB fetched" of the engine's log. */
 const fetchedMb = (log: string) => Number(/boot snapshot \S+: ([\d.]+) MB fetched/.exec(log)?.[1]);
+/** The MB a first import of the staged boot snapshot fetches: its packs and its device state (boot.json's). */
+async function bootSnapshotMb(request: import('@playwright/test').APIRequestContext): Promise<number> {
+  const b = await (await request.get('/images/base/boot/boot.json')).json();
+  return (b.ram.packedBytes + b.data.packedBytes + b.devstate.size) / 1e6;
+}
 
-// 50 kB/s for each response, four ranges at a time: the base image's boot snapshot (9.9 MB) takes about a minute.
+// 50 kB/s for each response, four ranges at a time: the base image's boot snapshot (8 to 10 MB, as each build's RAM
+// packs) takes about a minute.
 const SLOW_BOOT = '/slow/50000/images/base/boot/';
 
 test('a boot snapshot imported on a slow network takes longer than a request has to answer and resumes', async ({ page, request, browserName }) => {
@@ -92,10 +98,12 @@ test('a boot snapshot imported on a slow network takes longer than a request has
   const r = await ready(page);
   expect(r.error, r.log).toBeUndefined();
   const log = await podLog(page);
-  console.log(browserName, `ready after ${Date.now() - t0} ms from ${r.bootedFrom}, ${fetchedMb(log)} MB fetched`);
+  const mb = await bootSnapshotMb(request);
+  console.log(browserName, `ready after ${Date.now() - t0} ms from ${r.bootedFrom}, ${fetchedMb(log)} MB fetched of ${mb.toFixed(1)} MB`);
   expect(r.bootedFrom, log).toBe('snapshot');
   expect(Date.now() - t0).toBeGreaterThan(30_000);
-  expect(fetchedMb(log)).toBeGreaterThan(9);
+  // All of it (v0.2.6's is 8.4 MB, its rc.0's was 9.5 MB: not the 9 MB this asked for before)
+  expect(fetchedMb(log)).toBeGreaterThan(0.9 * mb);
   expect(await page.evaluate(() => (window as any).__sh('echo resumed') as Promise<string>)).toBe('resumed');
   await page.evaluate(() => (window as any).__pod.dispose());
 });
@@ -117,7 +125,7 @@ test('a boot snapshot import cut short leaves what it stored to the next one', a
   const log = await podLog(page);
   console.log(browserName, `second visit from ${r.bootedFrom}, ${fetchedMb(log)} MB fetched`);
   expect(r.bootedFrom, log).toBe('snapshot');
-  // Of 9.9 MB: not what the first visit stored (8 MiB of the RAM's pack).
+  // Of 8 to 10 MB: not what the first visit stored (8 MiB of the RAM's pack).
   expect(fetchedMb(log)).toBeLessThan(5);
   expect(await page.evaluate(() => (window as any).__sh('echo resumed') as Promise<string>)).toBe('resumed');
   await page.evaluate(() => (window as any).__pod.dispose());
