@@ -342,6 +342,11 @@ every commit.
   writing into the cancelled stream, and each later chunk threw a TypeError in the page ("Controller is already
   closed"). What comes after a cancel goes nowhere now, as for a guest process.
 
+- **Host processes: nothing of the program runs after `process.exit()`**: its code went on until the
+  controller ended the Worker, a child's a little longer under the SDK than under host-exec's test harness: a tool's
+  launcher that host processes' memory budget refused (exit 75) still started the tool. `process.exit()` now stops
+  the process there, as node's does.
+
 - **Host processes: a WASI program's stdin**: `node:wasi`'s stdin was always at its end:
   `echo '{"a":1}' | jq.a` printed nothing, sqlite3's shell and CPython's `input()` read nothing. It is the
   process's now, a read waiting for data or the end as a pipe's, and `poll_oneoff` waiting for it. Its fds 0 to 2
