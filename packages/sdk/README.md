@@ -231,6 +231,11 @@ Worker requests) count visible time only, so a pod booted or used in a backgroun
 for time it never got. A timeout that fires after the page was hidden during the wait says so:
 `guest agent did not say hello (page hidden for 37 s meanwhile, not counted)`.
 
+The engine's download (its wasm and guest package, about 29 MB) is not timed: on a slow network a
+first boot takes as long as it takes. `engine.engineTimeoutMs` counts from its end; the download
+fails only when it makes no progress for `engine.engineDownloadStallMs` (default 30 s), as
+`downloading the engine (12.3 / 28.8 MB) made no progress for 30 s`.
+
 ## Guest networking (egress)
 
 `engine.net: netWorker("/net-worker/worker.js")` attaches the net Worker (`packages/net-worker`,
