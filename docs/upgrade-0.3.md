@@ -28,8 +28,8 @@ What an app built on 0.2.x changes, or should know, when it moves to 0.3.0. The 
   default relay (`Pod.defaultPreviewRelay`) follows the SDK. A preview origin of your own needs 0.3.0's
   `preview-relay.html`, `preview-relay.js` and `preview-serviceworker.js` (below).
 - **`/workspace/.webpod/`** holds host mode's caches (`cache/acf`, `cache/npm-wasm`) and a project's
-  `tools.json`: leave the caches out of what you export or commit (`exportTar` copies them like any directory).
-  The tools themselves are in `$HOME/.webpod`.
+  `tools.json`: leave the caches out of what you export or commit (`exportTar` copies them like any directory), and
+  commit `tools.json`. The tools themselves are in `$HOME/.webpod` (`docs/tools.md`).
 
 ## Previews
 
@@ -105,6 +105,7 @@ the pod, `pod.tools.install()`, `Pod.boot({ tools })` or a project's `.webpod/to
   that runs. A manifest's `"shadow": false` commands go to `/root/.webpod/bin-low`, after them.
 - A tool runs on the host when host mode can give it what its manifest `needs`, else in the guest.
 - The GPL tools' (git, PHP) sources are offered in `mirrorange/webpod-tool-sources` (their `SOURCES.md`).
+- The guide, with every package's commands and limits: `docs/tools.md`.
 
 ## Agent restarts
 
@@ -144,4 +145,4 @@ in Chromium, Firefox and WebKit). The tools `wpm` installed stay in `$HOME/.webp
 3. Decide on `startRetry` for previews (on, 20 s, by default).
 4. Read a process's output while it runs, or use `pod.exec` / `outputBuffer`.
 5. Add `@next/swc-wasm-nodejs` to a next project that runs in fast mode.
-6. Keep `/workspace/.webpod/` out of exports and repositories.
+6. Keep `/workspace/.webpod/cache/` out of exports and repositories; commit a project's `.webpod/tools.json`.

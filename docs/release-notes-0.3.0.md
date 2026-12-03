@@ -87,7 +87,10 @@ the guest; a tool that declares its memory waits for room in `hostExec.memoryBud
 | `@webpodjs/tool-duckdb` | 1.4.3 (duckdb-wasm 1.32.0) | duckdb |
 
 The GPL packages' sources (git, PHP and their libraries) are in `mirrorange/webpod-tool-sources`, one directory per
-package version.
+package version. *(pending)* With 0.3.0's wasix-lite runner come `@webpodjs/tool-git` 2.56.1-wp.2 (hooks,
+`!` aliases, stash and gc on the host) and `@webpodjs/tool-curl` 8.23.0.
+
+How to install and pin them, where each runs, their commands, memory and limits: `docs/tools.md`.
 
 ## Previews and networking
 
