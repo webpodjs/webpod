@@ -1,0 +1,245 @@
+--- a/builtin/merge.c
++++ b/builtin/merge.c
+@@ -400,11 +400,20 @@
+ 		die(_("read-tree failed"));
+ }
+ 
++#ifdef __wasi__
++/* the strategy left the index and the working tree alone (see cmd_merge) */
++static int untouched_by_strategy;
++#endif
++
+ static void restore_state(const struct object_id *head,
+ 			  const struct object_id *stash)
+ {
+ 	struct child_process cmd = CHILD_PROCESS_INIT;
+ 
++#ifdef __wasi__
++	if (untouched_by_strategy)
++		goto refresh_cache;
++#endif
+ 	reset_hard(head);
+ 
+ 	if (is_null_oid(stash))
+@@ -1777,6 +1786,21 @@
+ 	 * and/or recover from merge strategies bailing while leaving the
+ 	 * index and working tree polluted.
+ 	 */
++#ifdef __wasi__
++	/*
++	 * "git stash create" cannot run here. The strategies that run in this
++	 * process (ort, recursive, subtree) leave the index and the working
++	 * tree as they were when they cannot merge: with one of them alone
++	 * there is nothing to restore.
++	 */
++	if (use_strategies_nr == 1 &&
++	    (!strcmp(use_strategies[0]->name, "ort") ||
++	     !strcmp(use_strategies[0]->name, "recursive") ||
++	     !strcmp(use_strategies[0]->name, "subtree"))) {
++		oidclr(&stash, the_repository->hash_algo);
++		untouched_by_strategy = 1;
++	} else
++#endif
+ 	if (save_state(&stash))
+ 		oidclr(&stash, the_repository->hash_algo);
+ 
+--- a/entry.c
++++ b/entry.c
+@@ -83,9 +83,18 @@
+ 		die_errno("cannot rmdir '%s'", path->buf);
+ }
+ 
++#ifdef __wasi__
++/* the file to write is a regular file there already (see checkout_entry_ca) */
++static int rewrite_in_place;
++#endif
++
+ static int create_file(const char *path, unsigned int mode)
+ {
+ 	mode = (mode & 0100) ? 0777 : 0666;
++#ifdef __wasi__
++	if (rewrite_in_place)
++		return open(path, O_WRONLY | O_CREAT | O_TRUNC, mode);
++#endif
+ 	return open(path, O_WRONLY | O_CREAT | O_EXCL, mode);
+ }
+ 
+@@ -574,7 +583,18 @@
+ 			if (state->clone && S_ISLNK(ce->ce_mode))
+ 				return 0;
+ 			remove_subtree(&path);
+-		} else if (unlink(path.buf))
++		}
++#ifdef __wasi__
++		/*
++		 * WASI p1 cannot set mode bits: a regular file that stays one
++		 * is written over, keeping its mode (an executable's x bits,
++		 * which a new file would not have).
++		 */
++		else if (S_ISREG(st.st_mode) && st.st_nlink == 1 &&
++			 S_ISREG(ce->ce_mode))
++			rewrite_in_place = 1;
++#endif
++		else if (unlink(path.buf))
+ 			return error_errno("unable to unlink old '%s'", path.buf);
+ 	} else if (state->not_new)
+ 		return 0;
+@@ -586,10 +606,18 @@
+ 		ca = &ca_buf;
+ 	}
+ 
++#ifdef __wasi__
++	{
++		int ret = enqueue_checkout(ce, ca, nr_checkouts) ? write_entry(ce, path.buf, ca, state, 0, nr_checkouts) : 0;
++		rewrite_in_place = 0;
++		return ret;
++	}
++#else
+ 	if (!enqueue_checkout(ce, ca, nr_checkouts))
+ 		return 0;
+ 
+ 	return write_entry(ce, path.buf, ca, state, 0, nr_checkouts);
++#endif
+ }
+ 
+ void unlink_entry(const struct cache_entry *ce, const char *super_prefix)
+--- a/environment.c
++++ b/environment.c
+@@ -325,7 +325,12 @@
+ 
+ 	/* This needs a better name */
+ 	if (!strcmp(var, "core.filemode")) {
++#ifdef __wasi__
++		/* WASI p1 has no mode bits: the index's modes are kept (as core.filemode=false does) */
++		cfg->trust_executable_bit = 0;
++#else
+ 		cfg->trust_executable_bit = git_config_bool(var, value);
++#endif
+ 		return 0;
+ 	}
+ 	if (!strcmp(var, "core.trustctime")) {
+@@ -769,7 +774,11 @@
+ 	cfg->protect_hfs = PROTECT_HFS_DEFAULT;
+ 	cfg->protect_ntfs = PROTECT_NTFS_DEFAULT;
+ 	cfg->ignore_case = 0;
++#ifdef __wasi__
++	cfg->trust_executable_bit = 0;
++#else
+ 	cfg->trust_executable_bit = 1;
++#endif
+ 	cfg->has_symlinks = platform_has_symlinks();
+ 	cfg->max_ce_namelen = INT_MAX / 2 - 1024;
+ 	cfg->branch_track = BRANCH_TRACK_REMOTE;
+--- a/git.c
++++ b/git.c
+@@ -867,6 +867,14 @@
+ 		 */
+ 		if (!done_alias)
+ 			handle_builtin(args);
++#ifdef __wasi__
++		/*
++		 * No processes to spawn it in: an alias of a builtin runs here
++		 * (one without "!" changes no environment, see handle_alias).
++		 */
++		else if (get_builtin(args->v[0]))
++			handle_builtin(args);
++#endif
+ 		else if (get_builtin(args->v[0])) {
+ 			struct child_process cmd = CHILD_PROCESS_INIT;
+ 			int err;
+--- a/pager.c
++++ b/pager.c
+@@ -159,6 +159,10 @@
+ 
+ 	if (!pager)
+ 		return;
++#ifdef __wasi__
++	/* no processes to run a pager in: the output is not paged */
++	return;
++#endif
+ 
+ 	/*
+ 	 * After we redirect standard output, we won't be able to use an ioctl
+--- a/run-command.c
++++ b/run-command.c
+@@ -685,6 +685,32 @@
+ 	 * In case of errors we must keep the promise to close FDs
+ 	 * that have been passed in via ->in and ->out.
+ 	 */
++#ifdef __wasi__
++	/*
++	 * No processes in WASI preview 1: say so once, and what to do instead
++	 * (a command that may be missing, an external git-<name>, is as one
++	 * that is not there).
++	 */
++	if (!cmd->silent_exec_failure) {
++		if (cmd->trace2_hook_name)
++			error("cannot run the %s hook (%s): git on webpod's host cannot start processes; "
++			      "skip hooks with --no-verify, or use the guest's git (WEBPOD_NODE=guest git ...)",
++			      cmd->trace2_hook_name, cmd->args.v[0]);
++		else
++			error("cannot run %s: git on webpod's host cannot start processes; "
++			      "use the guest's git (WEBPOD_NODE=guest git ...)", cmd->args.v[0]);
++	}
++	if (cmd->in > 0)
++		close(cmd->in);
++	if (cmd->out > 0)
++		close(cmd->out);
++	if (cmd->err > 0)
++		close(cmd->err);
++	failed_errno = cmd->silent_exec_failure ? ENOENT : ENOSYS;
++	child_process_clear(cmd);
++	errno = failed_errno;
++	return -1;
++#endif
+ 
+ 	need_in = !cmd->no_stdin && cmd->in < 0;
+ 	if (need_in) {
+@@ -1987,6 +2013,10 @@
+ int run_auto_maintenance(struct repository *r, int quiet)
+ {
+ 	struct child_process maint = CHILD_PROCESS_INIT;
++#ifdef __wasi__
++	/* no processes to run it in (git in the pod's guest does it) */
++	return 0;
++#endif
+ 	if (!prepare_auto_maintenance(r, quiet, &maint))
+ 		return 0;
+ 	return run_command(&maint);
+--- a/sequencer.c
++++ b/sequencer.c
+@@ -5321,6 +5321,16 @@
+ 			strvec_push(&child.args, "copy");
+ 			strvec_push(&child.args, "--for-rewrite=rebase");
+ 			/* we don't care if this copying failed */
++#ifdef __wasi__
++			/*
++			 * Notes are copied only with notes.rewriteRef: without
++			 * it the child does nothing (and cannot run here).
++			 */
++			if (!getenv("GIT_NOTES_REWRITE_REF") &&
++			    repo_config_get(r, "notes.rewriteRef"))
++				close(child.in);
++			else
++#endif
+ 			run_command(&child);
+ 
+ 			hook_opt.path_to_stdin = rebase_path_rewritten_list();
+--- a/setup.c
++++ b/setup.c
+@@ -2614,7 +2614,15 @@
+ 	/* Check filemode trustability */
+ 	repo_git_path_replace(repo, &path, "config");
+ 	filemode = TEST_FILEMODE;
++#ifdef __wasi__
++	/*
++	 * WASI p1 has no mode bits, but the file system has (git in the pod's
++	 * guest uses the same repository): what git there writes.
++	 */
++	if (0) {
++#else
+ 	if (TEST_FILEMODE && !lstat(path.buf, &st1)) {
++#endif
+ 		struct stat st2;
+ 		filemode = (!chmod(path.buf, st1.st_mode ^ S_IXUSR) &&
+ 				!lstat(path.buf, &st2) &&

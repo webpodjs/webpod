@@ -153,13 +153,21 @@ impls.webpod_acf = (ctx) => {
     if (key) cacheWrite(key, out);
     return out;
   };
-  /** The acf edits for a module whose AST another rewrite has (webpod_esm). topLevel: false, not its top level's. */
+  /**
+   * The acf edits for a module of another rewrite's (webpod_esm), with its AST when it has one (else null: the scan's,
+   * acorn's parse where it cannot tell). topLevel: false, not its top level's.
+   */
   const edits = (src, ast, { filename, topLevel = true } = {}) => {
     if (!on() || !ACF_HINT.test(src) || skipped(filename)) return [];
     // Its AST at hand: a walk of it (in V8 as fast as the scan, not yet optimized while the first modules load).
     const t0 = now();
-    const e = acfEdits(src, ast, (c) => parse(c, false), { topLevel });
-    stats.walked++; stats.bytes += src.length; stats.ms += now() - t0;
+    let e = ast ? null : scan(src, { module: true, topLevel });
+    if (e) stats.scanned++;
+    else {
+      e = acfEdits(src, ast ?? parse(src, true), (c) => parse(c, false), { topLevel });
+      if (ast) stats.walked++; else stats.parsed++;
+    }
+    stats.bytes += src.length; stats.ms += now() - t0;
     return e;
   };
   // rewrite fingerprint: end

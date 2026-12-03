@@ -114,6 +114,10 @@ function serve(port: MessagePort, appOrigin: string): void {
       p.hostExec.enabled = on === true;
       return hostExecState(p);
     },
+    //
+    "hostExec.memReport"([key, options]) {
+      return (pod(key).hostExec as HostExecController)._memReport((options ?? {}) as { timeoutMs?: number });
+    },
     async dispose([key]) {
       const p = pods.get(String(key));
       if (!p) return;

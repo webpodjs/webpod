@@ -27,7 +27,7 @@ off by default; nothing else in the repository uses this package unless `hostExe
 Sockets go to the pod's net Worker (`src/net-client.js`, packages/net-worker/README.md "Host sockets"), servers
 too: the page's connections to a listening process (pod.fetch, previews, their WebSockets) and the guest's to
 `localhost:<port>` (through the agent) reach it (step 5, "Worker protocol" below). Unix sockets connect host
-processes with each other (`src/unix-socket.js`), not with the guest's. `fs.watch` takes the FS Worker's event stream of each mount (below); `fs.watchFile` polls stat over 9P. ES modules load from blob: URLs (one of 64 KB and more rewritten once: its rewrite is kept in the ACF cache's directory as `e<n>-...`, `src/impl-esm.js`); the Service Worker loader of design §6 replaces
+processes with each other (`src/unix-socket.js`), not with the guest's. `fs.watch` takes the FS Worker's event stream of each mount (below); `fs.watchFile` polls stat over 9P. ES modules load from blob: URLs (one of 64 KB and more rewritten once: its rewrite is kept in the ACF cache's directory as `e<n>-...`, `src/impl-esm.js`; what the rewrite changes, a module's specifiers, `import()` calls and `Function` callees (a CommonJS module's or a script's `import()` calls too), is found by a scan of its tokens, `esmScan` in `src/acf-scan.js`, about four times as fast as acorn's parse, which takes over where it cannot tell, and always with `WEBPOD_ESM_SCAN=0`; `test/esm-corpus.mjs` checks it against acorn's AST on a corpus); the Service Worker loader of design §6 replaces
 `host.importModule` / `host.moduleUrl` in `src/worker.js` later. Module graphs with cycles are unsupported until then.
 
 Stacks follow V8's API on every engine (`src/stack-trace.js`). A CommonJS module is evaluated as
@@ -87,8 +87,8 @@ as in node and without a microtask more (an async generator resumes in the frame
 node). CommonJS, ES modules, scripts, vm code, the Function constructor and `eval("...")` string literals (webpack's
 eval devtools) are rewritten as they load, node's own lib at build time. What to rewrite is found by a scan
 (`src/acf-scan.js`: tokens, brackets and the little of the grammar an await's operand needs, about seven times faster
-than acorn's parse; where it cannot tell, it gives up and acorn parses); an ES module's by a walk of the AST its loader
-has anyway. `test/acf-corpus.mjs` checks on a corpus that the scan's text is acorn's, to the byte. A source whose
+than acorn's parse; where it cannot tell, it gives up and acorn parses); an ES module's by the same scan, or a walk of the AST
+its loader has where it parsed. `test/acf-corpus.mjs` checks on a corpus that the scan's text is acorn's, to the byte. A source whose
 rewrite would not compile runs as it is. Some packages' big files are not rewritten at all (`SKIP_FILES` in
 `src/impl-acf.js`, each with why: TypeScript's compiler). Rewritten sources of 64 KB and more are cached by path, size
 and a hash of the text under `$WEBPOD_ACF_CACHE/v<fingerprint>` (default `/workspace/.webpod/cache/acf`, `0`: no cache;
@@ -134,7 +134,7 @@ To move to another node: change `images/node/source`, then `node-version.json` (
 and sha256 from nodejs.org's `SHASUMS256.txt`), then on exactly that node run `npm run gen-ref -w @webpodjs/host-exec`
 and compare the binding functions it lists with ours.
 
-`dist/`: `worker.js` with its modules (`p9-vfs.js`, `pipe.js`, `spawn-route.js`, `ro-tree.js`, `wasm-gc.js`, `abi/`),
+`dist/`: `worker.js` with its modules (`p9-vfs.js`, `pipe.js`, `spawn-route.js`, `ro-tree.js`, `wasm-gc.js`, `mem-report.js`, `abi/`),
 `host-node.js` (the bindings, classic script), `node-lib.json` (Node's lib, 8.6 MB), `node-ref.js`, `sqlite3.wasm`,
 `brotli.wasm` and `zstd.wasm` (0.9, 0.8 and 0.5 MB, fetched for a process when it first uses one: `asset`s, below),
 `LICENSE.node` (Node's LICENSE as released) and `THIRD_PARTY_NOTICES.md`.
@@ -225,6 +225,10 @@ Controller -> Worker:
   `{ type: "out-closed", fd }` (1 or 2): that stream has no reader any more, later writes fail with EPIPE.
 - A signal the process has no handler for is the controller's: `terminate()` (the default action of every signal
   but SIGCHLD, SIGCONT, SIGURG and SIGWINCH, which are ignored).
+- At any time (before `start` too): `{ type: "mem", id }`, answered by `{ type: "mem", id, report }` when the Worker's loop
+  gets to it: `report` is `{ warm? | pid, ppid, argv | tid, name, uptimeMs, heap, memories,
+  webWorkers }`, `memories` its `WebAssembly.Memory` objects alive, each `{ label, origin: "new" | "instance" | "import",
+  shared, initial, maximum, bytes }` (the SDK's `pod.hostExec._memReport()`).
 
 Worker -> its owner (the port, or the controller):
 

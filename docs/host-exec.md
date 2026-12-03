@@ -152,6 +152,8 @@ const pod = await Pod.boot({
 | `pool` | Workers booted ahead for the next processes (default 1) |
 | `maxProcesses` | host processes at once; more wait (default 8, 6 on phones and small devices) |
 | `maxThreads` | their `worker_threads` threads at once; one more fails to start (default twice `maxProcesses`) |
+| `memoryBudgetMB` | the memory of the processes that declare theirs (a tool's `memoryMB`): one that would take more than is left waits, first come first served, and one alone gets what it asks (default 2048, 768 on phones and small devices) |
+| `memoryWaitMs` | how long such a process waits; then it exits 75 with `webpod: <command> needs <n> MB of host memory, and host processes' <budget> MB (hostExec.memoryBudgetMB) were taken for <s> s:...` (default 120000) |
 | `env` | their environment, under each spawn's own `env` (`PATH` and `HOME=/root` by default) |
 | `uid`, `gid` | the identity of the app's host processes (default 0:0) |
 | `execPath`, `commands` | node's path in the image (`/usr/local/bin/node`) and the commands that run as host node (`node`, `npm`, `npx`) |
@@ -290,6 +292,138 @@ for npm's install event (`npm_lifecycle_event`, `npm_lifecycle_script`) in such 
 (a `binding.gyp`, no install or preinstall script) exits 0 at once instead (`route` in
 `packages/host-exec/src/spawn-route.js`; `WEBPOD_COMPAT=0` in its environment: not).
 
+## Tools (wpm)
+
+Command-line tools built for WebAssembly (git, ripgrep, jq, sqlite3, pandoc,...) install as **tool
+packages**: npm packages whose `package.json` has a `webpod` field, the manifest. `wpm` installs them
+from the npm registry into `$HOME/.webpod`, with a launcher per command in `$HOME/.webpod/bin`. A
+launcher is a node script: the guest's shell runs it through the node shim, so a tool's wasm runs on the
+host (on webpod's WASI, its compiled Module shared by the page's processes) and a host process's
+children find it on `PATH` as well. Without host mode the guest's node runs the same launcher, on its own
+WASI, unless a native program of the same name comes later on `PATH` (the image's own `git`): that one
+runs instead. wpm is `@webpodjs/host-exec`'s `dist/wpm/` (`src/tools/`); the `node` and `node-fast`
+images carry it at `/usr/local/lib/node_modules/@webpodjs/wpm` (`/usr/local/bin/wpm`), npm's tree too,
+and their `PATH` has `/root/.webpod/bin` after the node shim, before the image's own programs, and
+`/root/.webpod/bin-low` after them (`images/<name>/env`), as host processes' default `PATH`. Images without node (`base`, `python`) have
+no tools.
+
+```sh
+wpm install git # @webpodjs/tool-git, its latest version
+wpm install git@2.52.0-wp.1 rg # a version (or a dist-tag); @scope/name and npm:<name> as they are
+wpm install./tool.tgz # a tarball
+wpm install # what the nearest.webpod/tools.json pins
+wpm install --save jq # and pin it there
+wpm install coreutils --commands sha256sum,sort # only these commands get launchers
+wpm list | wpm which git | wpm remove git # --json: machine-readable output
+```
+
+`git` stands for `@webpodjs/tool-git`, webpod's own build (`rg` for `@webpodjs/tool-ripgrep`, `sqlite3`
+for `@webpodjs/tool-sqlite`); a few packages without a manifest
+(`pandoc-wasm`, `@yowasp/clang`) are known to wpm by a recipe. Several versions of a package can be
+installed; the last one installed is each of its commands' default.
+
+### The manifest
+
+```json
+{
+  "name": "@webpodjs/tool-coreutils", "version": "0.13.0-wp.1", "license": "MIT",
+  "webpod": {
+    "abi": "wasip1",
+    "commands": {
+      "ls": { "wasm": "bin/coreutils.wasm", "argv0": "ls" },
+      "git": { "wasm": "bin/git.wasm", "env": { "GIT_EXEC_PATH": "${pkg}/libexec" } },
+      "pandoc": { "wasm": "bin/pandoc.wasm", "cwd": "argv" },
+      "psql": { "abi": "node", "main": "bin/psql.cjs", "needs": { "stdin": true } }
+    },
+    "needs": { "stdin": false, "net": false, "spawn": false, "threads": false },
+    "guest": ["--paginate"],
+    "source": "https://example.org/coreutils-0.13.0.tar.gz"
+  }
+}
+```
+
+A command's fields override the package's:
+
+| Field | |
+|---|---|
+| `abi` | `wasip1`: `wasm` runs on WASI preview 1; `node`: `main` runs as a node program; `wasix-lite`: the WASIX subset the host will run (not yet: such a command exits 126) |
+| `wasm`, `main` | a file of the package |
+| `args` | arguments before the user's |
+| `argv0` | the program's `argv[0]` (multicall binaries; `${pkg}/bin/git` for a program that finds its files from it); the command's name by default |
+| `env` | variables added; `${pkg}` (the package's directory), `${cwd}` and `${home}` are replaced (in `args` and `argv0` too) |
+| `cwd` | WASI preview 1 has no working directory: `chdir` (default) sets `PWD` for a build that links webpod's `crt-cwd.o` (it changes to `$PWD` before `main`); `argv` makes the arguments that name existing files absolute (third-party builds); `none` |
+| `needs` | what the program needs of the host: `stdin`, `net`, `spawn`, `threads` (of a wasm program: the host's WASI gives them or not; a `node` program has node's own), `jspi` (JS Promise Integration: Pyodide); when the host cannot give one, the command runs in the guest from the start (`jspi`: it exits 126, the guest's node has none) |
+| `guest` | when the command runs in the guest: a list of arguments (one ending with `=` matches by its prefix), or `{ args, subcommands, options }`: `subcommands` match the first argument that is no option, past the values of `options` (`{ "subcommands": ["clone", "push"], "options": ["-C", "-c"] }`: `git -C x push` runs in the guest, `git log push` does not), and `subcommandArgs` arguments of one subcommand only (`{ "commit": ["-S", "--gpg-sign="] }`: `git commit -S`, not `git log -S`) |
+| `guestRun` | what runs it in the guest: `wasm` (default: the guest's node runs the same wasm, unless a program of that name comes later on `PATH`), `path`: only such a program (the image's or apk's `git`), else it exits 127, for a program whose wasm the guest's WASI does no better than the host's; `none`: only such a program, else it exits 126 (CPython: the guest node's WASI crashes on it) |
+| `memoryMB` | the memory the program holds, in MB (Pyodide: 220): on the host it starts once `hostExec.memoryBudgetMB` has room for it (below); none: a node process's, which only `maxProcesses` counts |
+| `shadow` | `false`: the command comes after the image's own programs on `PATH` (`$HOME/.webpod/bin-low`), for what a system has already (coreutils' `ls`, `cat`: the guest's see the guest's `/proc` and `/etc`); `wpm install --shadow` puts it before them anyway |
+| `source` | the program's source (GPL-licensed programs: required); `wpm list` shows it |
+
+A wasm program sees `/` (the process's files: the host's or the guest's) and nothing else. Commands
+are named `[a-z0-9][a-z0-9._+-]*`; `node`, `npm`, `npx`, `corepack`, `pnpm`, `yarn`, `wpm` and the
+shells are not a tool's, and a command another package has is taken only with `--force`.
+
+### Files
+
+| Path | |
+|---|---|
+| `$HOME/.webpod/pkgs/<name>@<version>/` | an installed package (`webpod.json`: a recipe's manifest) |
+| `$HOME/.webpod/bin/<command>` | its launcher: `#!/usr/bin/env node`, then `// webpod:tool <package dir> <command>` (spawn-route reads it) |
+| `$HOME/.webpod/bin-low/<command>` | the launcher of a `"shadow": false` command |
+| `$HOME/.webpod/state.json` | what is installed, and each command's default version |
+| `.webpod/tools.json` | a project's pins (below) |
+
+`WPM_HOME` replaces `$HOME/.webpod`. With `node-fast` and `hostExec`, `$HOME` is a host share kept
+in OPFS per pod: the guest and host processes see the same tools, a pod booted without `hostExec` has
+another `/root` (its data disk) and none of them, and each new pod downloads its own.
+
+### A project's tools
+
+`.webpod/tools.json` pins versions for the directory it is in and those below:
+
+```json
+{ "tools": { "git": { "version": "2.52.0-wp.1", "integrity": "sha512-..." } } }
+```
+
+A command of a package pinned there runs that version; when it is not installed, the command exits 127
+and says `wpm install` (which installs what the file pins, each tarball checked against its
+`integrity`). A pin chooses among the versions of the package that has the command: it cannot make
+`git` another package's.
+
+### From the app
+
+`pod.tools` runs wpm in the pod (on the host with `hostExec`, else by the guest's node), in
+`/workspace` unless `cwd` says otherwise:
+
+```js
+await pod.tools.install(["git", "rg"]); // ToolPackage[]: name, version, integrity, abi, commands
+await pod.tools.install([], { cwd: "/workspace/app" }); // what its.webpod/tools.json pins
+await pod.tools.which("git"); // { command, package, version, abi, file, installed, pinnedBy? }
+await pod.tools.list();
+await pod.tools.remove("rg");
+```
+
+### An image's tools
+
+An image can name tool packages its pods get, by version and integrity: `images/<name>/tools`, a
+JSON list of `{ name, version, integrity, commands }` (`wpm install --json` prints them), becomes its
+build.json `tools` (`webpod-build build --tools`). The Vite plugin's `bootPod` passes them as
+`Pod.boot`'s `tools`, which only writes their launchers (`pod.tools.register`, `wpm install --lazy`):
+a tool is downloaded the first time it runs, checked against its integrity. Without the network that
+first run exits 69 with `<command>: <package> is not downloaded yet, and downloading it failed (it
+needs the network)`; an app that must work offline downloads them after boot with
+`pod.tools.install(tools)`.
+
+### Security
+
+wpm runs in the pod: its requests are a host process's (through the net Worker, under the pod's
+routes and deny rules) or the guest's, to `npm_config_registry` (npm's registry by default). A
+tarball's sha512 `integrity` is checked against the registry's, and against the pin's when there is
+one; no package script runs (a third-party package's dependencies are installed without theirs); a
+package unpacks to files and directories under its own directory, at most `WPM_MAX_SIZE` bytes (1
+GiB, its gzip stream too). A package's name and version (a tarball's, a pin's, a lazy tool's) must be
+npm's and semver's, or wpm refuses it: none names a directory outside `pkgs/`. A tool's wasm has the files and stdio of its process, no more.
+
 ## Security
 
 What host processes run is the code `npm install` brings, install scripts included: arbitrary
@@ -336,12 +470,14 @@ privileges: its OPFS and IndexedDB, same-origin requests with its cookies. So:
 | File system | the same files; `fs.watch` reports the FS Worker's change events (the guest's, the page's and other processes' changes too) as inotify would, a watched file another is renamed over (`sed -i`) as gone; node's recursive watch on Linux (a watch per file) then no longer sees later changes of it, as in node; each mount (`/workspace`, `/root`, `/tmp`) has an `st_dev` of its own, as in the guest, but not the guest's number (0x9f9, 0x9fa,... in the mounts' order; the inode numbers are the guest's) |
 | Locks | `flock` excludes between guest processes, not between the guest and host processes; SQLite's locks (node:sqlite, better-sqlite3) are `<db>.lock` symlinks to their owner on the host, taken over when it is gone (Known gaps), which the guest's SQLite (fcntl locks) neither takes nor sees: a database written from guest and host processes at once is not protected. lmdb's write lock is a symlink `.webpod-lmdb.lock` to its owner (pid, thread, the page's session), taken over when the owner is gone (another session's, a process's that is not running, a thread's that ended) by one of the writers waiting; a guest's native lmdb has its own files (`data.mdb`, `lock.mdb`): host and guest processes do not see each other's data |
 | IPC | `fork()` and `stdio: "ipc"` between host processes, `json` and `advanced` serialization; no handles (`send(message, socket)`); a child with a channel that would run in the guest makes its parent fall back |
+| Pipes | between processes a pipe holds 1 MB before its writer waits, as a full pipe's writer waits on Linux (node writes to a pipe synchronously there): a child's stdout and stderr (until its parent's stream takes them: a paused one does not), its stdin and fds 3 and up, a guest child's output to a host parent; a Linux pipe holds 64 KB, so a parent that waits for its child's exit before it reads gets up to 1 MB of its output here. The guest shim's processes wait for the guest's reader as a pipe's writer; a process the app started (`pod.spawn`, `pod.exec`) for the app's reader as a guest one does, never while nothing reads the stream (the last `outputBuffer` bytes kept: the SDK README's "Output") |
 | Stdio above 2 | `spawn`'s `stdio` at fds 3 and up between host processes: `'pipe'` (both ways, as libuv's socketpair: the child reads and writes it with fs, `fs.createReadStream(null, { fd })`, or a `net.Socket({ fd })`, the parent with `child.stdio[n]`; thread-loader's workers, vue-cli's build), `'ignore'`, and `'inherit'`, an fd number or a stream of the process's own stdio or of such an fd its parent gave it; another fd (a file's) is unsupported, and so is any of them to a child that would run in the guest, or in `spawnSync`: the parent falls back |
 | Servers | `listen` on node's addresses (`127.0.0.1`, `0.0.0.0`, `::`, `::1`, a name; none: `::`) and port 0 (a free port, which `server.address()` has), with `EADDRINUSE` as node has it against another host process, the same process and the guest's programs; the guest, other host processes, `pod.fetch`, `pod.net.connect` and previews reach a server on the pod's localhost (the guest at its own address too when it listens on `0.0.0.0` or `::`), half-open connections (`allowHalfOpen`) as node has them. The guest's kernel has no IPv6: `::` and `::1` are held there as `0.0.0.0` and `127.0.0.1`, which its programs reach; host processes resolve `localhost` to `127.0.0.1`. A connection's local end is the address it came to (an unspecified one's loopback, `::ffff:127.0.0.1` on `::`), its peer that family's loopback on a port of the ephemeral range, whoever made it (Known gaps) |
 | TLS servers | `https`, `tls` and `http2`'s secure server (with `allowHTTP1`, as vite's) take their connections as they come, plaintext, as TLS sockets with the handshake done (`encrypted`, ALPN `http/1.1` when the server offers it): the page's (previews, pod.fetch, whose channel is what protects them) and host clients' of the pod's localhost, whose TLS is plaintext too and goes to such a server only ("Security"). Such a client checks the server's certificate as node does: `authorized`, `rejectUnauthorized` and `getPeerCertificate()` are the same as native node's for the chain the server was given (Known gaps). No HTTP/2 (an h2-only server answers HTTP/1.1 as node does), no SNI; no client has a certificate, so a server that requests one sees none (`authorized` false, `UNABLE_TO_GET_ISSUER_CERT`) and one that requires one fails each handshake (`tlsClientError`); a client in the guest that does TLS itself gets a failed handshake too, and a host process cannot do TLS to a server in the guest's localhost |
 | Unix sockets | between host processes, on any path; a guest's socket file is ECONNREFUSED to a host process, and the other way round |
 | UDP | `dgram` between host processes on the pod's loopback (127.0.0.0/8, `::1`): `bind` (to the wildcard or the loopback; port 0 an ephemeral port, 32768 to 60999; `EADDRINUSE`, `reuseAddr`), `send`, `connect`, an IPv4 datagram to a dual-stack socket from an IPv4-mapped address, buffer sizes doubled as Linux's; elsewhere `ENETUNREACH` (Known gaps) |
 | Threads | `worker_threads`: each thread a Worker of its own (about 170 ms to start), with `workerData`, ports, `receiveMessageOnPort`, `SHARE_ENV` and shared memory (`workerData` and what the parent sends before the start go on the thread's environment port, past the page: a `SharedArrayBuffer` in them, a wasm Memory's view, is not kept there after the thread ends; on Firefox they go with the start, through the page, whose garbage collection lets them go); `resourceLimits` are ignored, heap snapshots unsupported; the wasm threads of `@pnpm/wasm` (a script whose graph is browser ESM and takes only `parentPort` and `workerData` of node's, by its package's name and version) are light threads: a module Web Worker of the process without node's lib, a few MB and milliseconds each, not counted against `hostExec.maxThreads` (`WEBPOD_LIGHT_THREADS=0`: none). On WebKit `Atomics.wait` (the program's too, and in a napi-rs substitute's Web Worker threads) waits in slices of 100 ms, so that JavaScriptCore's garbage collections of a blocked thread's heap end (`src/pipe.js`, `waitGC`), and so do a napi-rs substitute's wasm waits (`memory.atomic.wait32` / `wait64`, Rust's futexes in rolldown's and oxc's idle threads: its module is rewritten when it is compiled, each wait in 100 ms slices with its `sched_yield` between them, which lets the collection end; `src/wasm-gc.js`; `WEBPOD_WASM_GC=0`: as it is); a notify between two slices that leaves the value as it was is missed (the wait ends at the next notify or its timeout), which the usual libraries do not do (they store, then notify) |
+| JSPI | `WebAssembly.Suspending` and `WebAssembly.promising` (JavaScript Promise Integration) are the browser's: a host process has them where its Worker does, which node 22 has not (the guest's node, so not without host mode either). In Chromium 159, Firefox 159 and WebKit 27.2 (Playwright) a wasm stack suspended on a Suspending import's promise lets the process's other callbacks run, and those may block meanwhile (sync fs, `spawnSync`, `Atomics.wait`, on WebKit in waitGC's 100 ms slices) or suspend a second stack; a rejected promise is an exception in the wasm, out of the promising export. Older Safari and iOS releases may lack it |
 | `vm` | contexts without a realm of their own (`packages/host-exec/README.md`, "vm contexts"): the built-ins are the process's, so `instanceof` across a context and a change to a built-in's prototype are not separate; a name nothing defines reads as undefined, and a strict script may assign to one; `timeout`, `microtaskMode: 'afterEvaluate'` and vm modules (`--experimental-vm-modules`) fall back to the guest |
 | ES modules | a graph with a cycle (which the browser's module loader cannot link) is linked and run by host mode's own loader, the one `require()` of an ES module uses: the same order and live bindings, a top-level await waited for as node does; one with a top-level `for await` falls back to the guest. `require()` of an ES module as node 22's (top-level await: `ERR_REQUIRE_ASYNC_MODULE`); `module.syncBuiltinESMExports()` gives a builtin's named exports its exports object's values again, as node's |
 | `AsyncLocalStorage` | follows `await`, `then()`, timers, `nextTick`, `queueMicrotask` and the callbacks of fs, net, dns and child processes, as node 24 does (`--experimental-async-context-frame` on node 22's lib), except in processes whose main script (its real path) is npm's, npx's, yarn's, pnpm's, corepack's or TypeScript's `tsc` / `tsserver` (`ACF_SKIP` in `packages/host-exec/src/acf-frame.js`: they need no store across `await` and would pay for it most; their children decide for themselves; `WEBPOD_ACF=1` turns it on there too); sources are rewritten for it as they load (`packages/host-exec/README.md`, "AsyncLocalStorage"), so an async function's `toString()` shows the rewrite (`__wp_acf`: its source run elsewhere, in a guest process or a page, throws a ReferenceError), a stack frame on a line with an `await` has another column than in node (the same line), and an async function of a string `eval` gets that is no literal loses the store after its awaits; `WEBPOD_ACF=0` turns it off (node's AsyncLocalStorage on async_hooks, which does not follow `await` here) |
@@ -351,7 +487,7 @@ privileges: its OPFS and IndexedDB, same-origin requests with its cookies. So:
 | Stacks | V8's API on every engine: `Error.prepareStackTrace` gets CallSites (`getFunctionName()` null for an anonymous function, as in V8), `Error.captureStackTrace(obj, fn)`, `Error.stackTraceLimit` (10), `util.getCallSites()`; on JavaScriptCore (Safari) and SpiderMonkey (Firefox) the CallSites come from the engine's stack, so they know no receiver (`getTypeName()` is null, a method prints as `fn (file:line:col)`); on JavaScriptCore, frames of code under `node_modules` and of node's lib have no file or line (but those of the `bindings` package and of the modules that require it, which find a native addon from their own file), and an error the engine throws itself (`null.x`) keeps JSC's `Error.stack` (printed in V8's shape when uncaught) |
 | Native addons | rollup and lightningcss as their wasm packages, esbuild's binary as esbuild-wasm, @swc/core as @swc/wasm of the same version (its `.swcrc` and `configFile` read as @swc/core's binding reads them; `bundle`, `experimental_analyze`, wasm plugins, `jsc.baseUrl` and `jsc.paths` fall back; minify's `mangleNameCache` is not kept between calls), @swc/html as @swc/html-wasm of the same version (the same output; a diagnostic's `span` is `{}`), @parcel/watcher on the mounts' change events, as its inotify backend reports them (a file renamed over another, as by `sed -i`, is a create of its name; a snapshot of `writeSnapshot` is in a format of its own: one the guest's native watcher wrote is not read), better-sqlite3 (node-gyp, 11.x to 13.x) as its binding on host mode's SQLite, the official wasm build node:sqlite has, under drizzle-orm and prisma's `@prisma/adapter-better-sqlite3` too (user functions, aggregates, window functions, virtual tables, `backup`, `serialize`; `loadExtension` and 13.x's databases from file descriptors fall back; what the official build lacks, WAL and the locks: Known gaps), sqlite3 (node-sqlite3 5.x and 6.x) as its binding on the same SQLite (its queues, events and errors; a statement runs within a task of its own, not on a thread pool, so `interrupt()` has nothing in flight to stop; `Backup` and `loadExtension` fall back; its install script, prebuild-install's download from GitHub or node-pre-gyp's, else a node-gyp build, runs as a host node script that writes a placeholder where the package's loader looks for the addon, which host processes load as the binding and regular node cannot: `npm rebuild sqlite3` builds the addon in the guest, `WEBPOD_COMPAT=0` in npm's environment runs the script), @electron-internal/extract-zip (electron 43 and later extract their download with it: `install-electron`, in electron-vite's `postinstall`) as its binding on the process's fs and zlib, as the native one extracts (modes, MS-DOS times, symlinks, its refusals and errors; no zip64), lmdb 2.5.x, 2.8.x and 3.0 to 3.5 (gatsby 5's datastore, @parcel/cache 2.12's, Angular's persistent build cache; their prebuilds, and a copy of one told by its bytes: gatsby's engines' `assets/node.abi83.glibc.node`) as their binding on a store of host mode's own, `.webpod-lmdb` beside `data.mdb` (Known gaps; another lmdb, 2.6, 2.7 or 2.9, falls back), sharp 0.32 (node-gyp, gatsby-plugin-sharp's) as `@img/sharp-wasm32` 0.33.5's binding with 0.32's options, fetched into the cache with `@emnapi/runtime` 1.2.0 (its images are libvips 8.15's: Known gaps), parcel 2's `@parcel/fs-search` and `@parcel/hash` on JS of host mode's and `@parcel/source-map` on its package's own wasm build (gatsby compiles its config with parcel 2.8), bcrypt (5.x, 6.x) as its binding on bcryptjs and argon2 (0.40 and up) as its binding on @node-rs/argon2's wasm32-wasi build, both fetched as below, every package of the fetch pinned to a version and its sha512 (`PASSWORD_HASH` in `packages/host-exec/src/substitutes.js`): their hashes, checks and errors, as the native code reads its arguments (a salt or a hash is a C string, a lone surrogate in a password U+FFFD, rounds 4 to 30, `$2a$`'s key length wraps at 255 bytes); bcrypt's asynchronous hashes run on Web Workers, `UV_THREADPOOL_SIZE` of them (4), as native's on libuv's thread pool, its synchronous ones on the process's thread; these fall back: a bcrypt password Buffer that is not UTF-8, a `$2a$` or `$2$` password of 255 bytes and more whose wrapped length cuts a character, a salt with characters outside bcrypt's base64 (the native hash of one reads uninitialized memory), argon2's `associatedData` and versions other than 0x10 and 0x13 (before the program's first side effect it reruns in the guest, whatever catches the error; after it the call throws `ERR_WEBPOD_HOST_UNSUPPORTED`), and any napi-rs platform package (`<name>-linux-x64-gnu`,...) as `<name>-wasm32-wasi` of the same version (oxlint's and oxfmt's bindings, `@oxlint/binding-*` and `@oxfmt/binding-*`, of which oxc publishes none, as ours: `@webpodjs/oxlint-binding-wasm32-wasi` and `@webpodjs/oxfmt-binding-wasm32-wasi`, built from oxc's tag with patches for WASI, `scripts/oxc-wasip1`; no JS plugins, no symbolic links followed): from node_modules when npm installed it, else fetched from the npm registry with its dependencies into `/workspace/.webpod/cache/npm-wasm`, and nx's (`@nx/nx-<platform>`, which has no such package) as the wasm32-wasi build in nx's own package, the one nx's loader falls back to, with two fixes (nx 24's loader registers an older build's classes, and the build's `std::process::id` panics on WASI: `NX_WASI` in `packages/host-exec/src/impl-napi.js`; both apply to nx 23.3 to 24.1, whose packages have the loader's `__napi_rs_initialize_modules` and the debug build's name section; an nx where either finds nothing to fix exits 1 on the host, with "Missing Platform Dependency" or the build's panic in `new WorkspaceContext()` ("unsupported"), not in the guest: nx copies its addon into its native file cache before it loads it, a write after which the process cannot rerun there; `WEBPOD_NODE=guest` runs it in the guest); nx then runs in its WebAssembly mode: no daemon (it says so on stderr unless `NX_DAEMON=false`), no pseudo terminal or TUI, its file cache instead of its SQLite database, and no performance summary after a run (that build has no `formatDuration`; in the guest, nx's native binding keeps its database in `.nx/workspace-data`, whose WAL needs shared memory maps the 9P mounts refuse, `SQLITE_IOERR_SHMMAP`: give it `NX_WORKSPACE_DATA_DIRECTORY=/dev/shm/nx-data` there); others (node-gyp builds, napi-rs packages without a wasm build) fall back. A napi-rs substitute's wasm threads are Web Workers, or `worker_threads` threads for `@tailwindcss/oxide` and nx, whose synchronous calls wait for threads that read files, oxlint and oxfmt, whose threads walk the project and write their output (and start one after the other: they are loaded with the addon, `NAPI_THREADS_AHEAD`), and `@rspack/binding`, whose threads list directories (its WASI's readdir stats every entry again at each call: N²/4 file system calls a Web Worker would make through the main thread) (`WEBPOD_NAPI_THREADS=web` or `node`: the one or the other for every addon); rspack's (`@rspack/binding-wasm32-wasi`, which finds no browserslist configuration itself) gets the project's as browserslist finds it (`BROWSERSLIST`, `BROWSERSLIST_CONFIG`, `browserslist`, `.browserslistrc` or package.json's `browserslist` from the context up, its `BROWSERSLIST_ENV` / `NODE_ENV` section); a Web Worker thread's WASI (@tybys/wasm-util's) lists a directory once for its `fd_readdir` calls and stats each entry once, its file system calls going through the process's thread; sass-embedded loads as sass ("Package redirects") |
 | Native executables | esbuild's and TypeScript 7's run as the same version's wasm build, fetched there on first use: TypeScript's own `@typescript/typescript-wasip1-wasm` (7.1 on), else ours, `@webpodjs/typescript-wasip1` (the 7.0 releases: their tags built unmodified, `scripts/typescript-wasip1`), else it runs in the guest; its `--watch`, `--lsp` and `--api` run in the guest (Go's wasip1 has no file watcher and one thread). pnpm 12 runs in the guest unless `WEBPOD_HOST_PNPM_WASM=1` is in a host process's environment: then its wasm build, `@pnpm/wasm`, whose 40 to 60 `worker_threads` threads for an install are light threads (Threads, above), and which keeps the platform packages of every libc (it cannot tell its own, and takes no `--libc`); pnpm's install script then does nothing on the host, so its bins stay the placeholders that run its node entry; corepack's pnpm 12 (its `bin/pnpm.mjs`, which corepack runs as its own main module) too, and the native executable that entry downloads when it has none |
-| WASI | `node:wasi` (preview1, and `wasi_unstable`) on the process's files and `/dev`: its stdin is the process's (a read waits for data or the end, as a pipe's; `poll_oneoff` waits for it), its stdout and stderr too, or the files given for them (`stdout: fs.openSync(...)`, read and written at their positions), fds 0 to 2 what node's uvwasi makes of them (a terminal is a character device that does not seek, wasi-libc's `isatty`; a pipe is a socket, a file a file; `/dev/tty` opened is a terminal, `/dev/null` a character device that seeks, and so is no stdin, spawn's `"ignore"`: ripgrep searches the cwd then, not its stdin); the preopens are the program's. Preview1 has no current directory (wasi-libc starts at `/`): a runner preopens `/` alone and passes the cwd as `$PWD`, where a build linked with a constructor that `chdir`s to it starts (R3's `crt-cwd.c`); with `.` preopened as well, wasi-libc takes an absolute path for one below `.`. Sockets and `proc_raise` are ENOSYS |
+| WASI | `node:wasi` (preview1, and `wasi_unstable`) on the process's files and `/dev`: its stdin is the process's (a read waits for data or the end, as a pipe's; `poll_oneoff` waits for it), its stdout and stderr too, or the files given for them (`stdout: fs.openSync(...)`, read and written at their positions), fds 0 to 2 what node's uvwasi makes of them (a terminal is a character device that does not seek, wasi-libc's `isatty`; a pipe is a socket, a file a file; `/dev/tty` opened is a terminal, `/dev/null` a character device that seeks, and so is no stdin, spawn's `"ignore"`: ripgrep searches the cwd then, not its stdin); the preopens are the program's. Preview1 has no current directory (wasi-libc starts at `/`): a runner preopens `/` alone and passes the cwd as `$PWD`, where a build linked with a constructor that `chdir`s to it starts (R3's `crt-cwd.c`); with `.` preopened as well, wasi-libc takes an absolute path for one below `.`. Sockets and `proc_raise` are ENOSYS. Its environment has `WEBPOD_LOCK_OWNER`, `<pid>.<tid>.<session>`: the process (its thread) as host processes name a lock's owner (`host-lock.js`), whatever the environment said, as `getpid()` is the process's own; a program that makes its lock files in that form (a symbolic link to `<pid>.<tid>.<session>.<time>.<random>`, as @webpodjs/tool-sqlite's `sqlite3` makes its `<db>.lock`) holds them as host processes do, which do not take them over while it runs; a tool's node program gets the same from `globalThis[Symbol.for("webpod.host")].lockOwner()` |
 | Synchronous calls | a process in `execSync` / `spawnSync` serves no connection meanwhile (as node) |
 | Coverage | V8's precise coverage, for `node:inspector`'s `Session` (`Profiler.enable`, `startPreciseCoverage`, `takePreciseCoverage`, `stopPreciseCoverage`, `disable`; `Debugger.enable` / `disable`: `@vitest/coverage-v8`, jest's v8 provider) and from the start with `NODE_V8_COVERAGE` (c8: `coverage-<pid>-<ms>-<threadId>.json` at exit, one for each thread and child, with the source map cache; `--enable-source-maps` maps stacks too). The code compiled while it is on from a `file:` URL outside `node_modules` (CommonJS, ES modules, `require()` of ES modules, `vm.Script`, `vm.compileFunction`, vm contexts) is instrumented to count what V8 counts, at V8's ranges and with V8's function names; its stack positions and `Function.prototype.toString` are the file's, through the rewrites after it too (`import()`, `AsyncLocalStorage`'s, direct `eval`'s). Instrumented code runs slower (vitest on unjs's tests: 13.4 s with coverage, 10.9 s without, Chromium). Any other inspector method makes the process fall back; `Session.connectToMainThread` is unsupported (a thread has a session of its own) |
 
@@ -359,9 +495,11 @@ privileges: its OPFS and IndexedDB, same-origin requests with its cookies. So:
 
 The task that closes one updates this list when it is merged:
 
-- WASI: a program the guest's shell starts with its stdin from a file or `/dev/null` (`rg x < /dev/null`) gets it
-  through a pipe on the host, so its fd 0 is a pipe (a socket) to it, not the file or the device: the guest's agent
-  tells the host which fds are terminals, not what the others are.
+- Tools (wpm): each pod downloads its own, into its `$HOME`; there is no cache across pods yet.
+- A program the guest's shell starts with its stdin from a file (`rg x < in.txt`) or a character device other than
+  `/dev/null` gets it through a pipe on the host, so its fd 0 is a pipe (a socket) to it, not the file or the device: it
+  reads the same bytes, but what takes a regular file's size or seeks it does as with a pipe (`< /dev/null` is no stdin
+  there, as natively; an agent before does not say, and the host gets an empty pipe).
 - Precise coverage (above): the scripts compiled before `startPreciseCoverage` are not reported, and
   `NODE_V8_COVERAGE`'s files have the program's `file:` scripts outside `node_modules` only (node's
   also list `node:` modules and `node_modules`, which c8, jest and vitest leave out). A generator
@@ -438,9 +576,13 @@ The task that closes one updates this list when it is merged:
   fallback); one whose owner is gone (a process killed, a `worker_threads` thread terminated, one of
   before the page reloaded) is taken over by the next connection that wants it, which rolls back
   what the killed writer left unfinished, as after a crash. A `<db>.lock` that is a directory
-  (SQLite's own unix-dotfile lock: a WASI build's `sqlite3`, a host mode before 0.3.0) names no owner:
+  (SQLite's own unix-dotfile lock: a WASI build's `sqlite3` that does not name its owner from
+  `WEBPOD_LOCK_OWNER`, WASI above, or one in the guest; a host mode before 0.3.0) names no owner:
   it is taken for gone once 10 s old (SQLite touches it only when it locks more), so such a program
-  that holds a transaction open longer can have its lock taken over. Of a pod in several tabs
+  that holds a transaction open longer can have its lock taken over. A WASI instance that keeps a lock
+  between calls into it (a reactor) and node:sqlite on the same database in one process and one thread:
+  host-lock.js takes the instance's lock for one this thread left and takes it over (the sqlite3 shell
+  is a process of its own, which this does not touch). Of a pod in several tabs
   (`shareTabs`), only the one that holds the workspace runs host processes on it, so those of two tabs
   never use a database at once; when that tab closes, the next one's take over the locks its processes
   left (their session is gone, as after a reload) and roll back what they left unfinished.
@@ -508,6 +650,16 @@ message, the main module, the exit) and what it compiled (`lib`: node's own modu
 for ES modules acorn's part, reads, and the rewrite cache's hits and stores). `WEBPOD_HOST_PROFILE=1` makes the process
 `console.profile` from its start to its exit, for a DevTools client attached to its Worker
 .
+
+`await pod.hostExec._memReport({ timeoutMs })` (a debugging aid; not a stable API) asks every host Worker what its
+memory is (`src/mem-report.js`) and sums the answers: each Worker's pid, argv (a thread's id and name), its
+`WebAssembly.Memory` objects alive (made with `new WebAssembly.Memory`, a module's own, or imported from another
+Worker: their limits, bytes now, whether shared, and who made them: the package from the stack, else the script, else
+the module's; on WebKit a package's code has no location in its stacks), its napi-rs and light thread Web Workers, and
+the page's SharedArrayBuffers for it (its `ctl`, its 9P sessions' rings). A Worker busy in a long task or blocked does not
+answer in `timeoutMs` (1 s): it is listed with its last answer, `stuck`. No engine reports a Worker's JS heap there
+(`heap` is null; Chromium's DevTools protocol has it per Worker, `Runtime.getHeapUsage`). It goes through an execution
+origin's frame to the controller there.
 
 ## Performance
 
@@ -678,5 +830,27 @@ the bench's Angular project, BusyBox `find node_modules -type f` over its 16,205
 files took 73 s and `rm -rf node_modules` 149 s, where `node -e "fs.rmSync('node_modules', { recursive: true })"` from
 the same shell (a host process) took 4.9 s, and `npm ci` removes it on the host as part of its 29 s. Large trees are
 better removed or walked by a host process.
+
+A directory's walk and a WASI program's files (the test harness's processes, `run.mjs --project`, the Linux machine
+above, a work tree of 2000 files in 40 directories; a command's whole time, its two node processes and the wasm's compile
+included: about 450 ms of each; medians of 3 runs, of 9 for git status and rg; ms, before, after). A stat in a directory the process listed,
+right after the one before it there (an entry or a few on, in readdir's order), brings the stats of the next entries in
+the same round trip, 32 then up to 256 as the walk goes on: node's `readdirSync` and `lstatSync` of each entry, a WASI
+program's `fd_readdir` and `path_filestat_get`; a WASI program's stats list a directory after 4 misses in a row there (git
+refreshes its index in name order, without a readdir); its read-only `path_open` brings the file's attributes and first
+64 KB; its readdir is one round trip. Stats here and there in a big directory fetch nothing more (20,000 entries, 3
+lstats after a readdir: 0.2–1 ms each, as before):
+
+| | Chromium | Firefox | WebKit | native |
+|---|---|---|---|---|
+| node: `readdirSync` and `lstatSync` of every entry | 425, 371 | 567, 392 | 484, 337 | 34 |
+| `git status` (git 2.52, wasm32-wasip1) | 742, 640 | 869, 711 | 822, 653 | 91 |
+| `git grep -c` | 1025, 934 | 1357, 1107 | 1194, 939 | 97 |
+| `git add.` | 1890, 1867 | 2822, 2600 | 2312, 1833 | 345 |
+| `git commit` | 854, 911 | 1105, 1054 | 1045, 864 | 119 |
+| `rg -c` (ripgrep 16, wasm32-wasip1) | 1358, 938 | 1718, 1124 | 1560, 988 | 125 |
+
+What is left of git's and rg's 9P traffic is mostly a round trip per file opened and git add's writes of its objects (a
+temporary file written, linked to its name, unlinked: three waits each). `npm ci` and vite dev's cold start are as before.
 
  has the conditions and the raw results.

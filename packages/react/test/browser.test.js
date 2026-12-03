@@ -66,6 +66,11 @@ test("PodProvider, PodFileTree, useProcess, PodTerminal", async (t) => {
   assert.match(await page.textContent("#proc"), /hello from useProcess/);
   // The terminal shows the PTY's output.
   await page.waitForFunction(() => document.querySelector("#term .xterm-rows")?.textContent.includes("terminal works"));
+  // Output past outputBuffer (1 MiB) that they read comes whole, nothing dropped.
+  await page.waitForSelector("#big:text('exit')");
+  assert.equal(await page.textContent("#big"), 'xxxxxxxxxxxxthe end\nexit {"code":0,"signal":null}');
+  await page.waitForFunction(() => window.__bigTermExit && document.querySelector("#bigterm .xterm-rows")?.textContent.includes("the end"));
+  assert.deepEqual(await page.evaluate(() => window.__bigTermExit), { code: 0, signal: null });
   assert.deepEqual(errors, []);
 });
 

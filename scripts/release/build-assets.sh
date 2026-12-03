@@ -67,13 +67,14 @@ if has images; then
     pack "$dir" "$out/webpod-image-$name-$version.tar.zst"
   done
   # npm's tree for host processes: the node image's npm and corepack, the guest's versions, with
-  # their links in /usr/local/bin (corepack enable finds its install directory by them).
+  # their links in /usr/local/bin (corepack enable finds its install directory by them), and its wpm.
   if [ -f "$work/node/root.erofs" ]; then
     fsck.erofs --extract="$work/node-root" --preserve-perms --no-preserve-owner "$work/node/root.erofs" > /dev/null
     r="$work/node-root/usr/local"
     node packages/host-exec/test/npm-tree.mjs "$r/lib/node_modules/npm" /usr/local/lib/node_modules/npm \
       "$r/lib/node_modules/corepack" /usr/local/lib/node_modules/corepack \
-      "$r/bin/npm" /usr/local/bin/npm "$r/bin/npx" /usr/local/bin/npx "$r/bin/corepack" /usr/local/bin/corepack \
+      "$r/lib/node_modules/@webpodjs/wpm" /usr/local/lib/node_modules/@webpodjs/wpm \
+      "$r/bin/npm" /usr/local/bin/npm "$r/bin/npx" /usr/local/bin/npx "$r/bin/corepack" /usr/local/bin/corepack "$r/bin/wpm" /usr/local/bin/wpm \
       "$out/webpod-npm-tree-$version.bin"
   fi
   rm -rf "$work"

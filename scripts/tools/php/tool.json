@@ -1,0 +1,241 @@
+{
+  "name": "php",
+  "version": "8.4.28",
+  "revision": 1,
+  "title": "PHP",
+  "summary": "the PHP command line (php, php -S) and Composer, as php-wasm, PHP's WebAssembly build",
+  "license": "GPL-2.0-or-later AND PHP-3.01 AND MIT AND ISC AND Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause AND Zlib AND libpng-2.0 AND IJG AND GD AND OpenSSL AND curl AND ImageMagick AND LGPL-2.1-or-later AND blessing AND Apache-2.0 WITH LLVM-exception AND Zend-2.0",
+  "homepage": "https://www.php.net",
+  "upstream": "php-wasm 3.1.67 (PHP 8.4.28)",
+  "source": {
+    "url": "https://registry.npmjs.org/@php-wasm/node-8-4/-/node-8-4-3.1.67.tgz",
+    "sha256": "caee787fa7993d58737b7dc486cd5b6779ac1435d919e53077bda876437831f7",
+    "integrity": "sha512-EUHI92cMrjJZPFqdaX+60dF8OG+9uczzyo1w5AhwbMxgkoa6Y+aSzTXgLTyCstk+/D1bzt5ySJf0gdrA3+xCyQ=="
+  },
+  "bundles": [
+    {
+      "name": "@php-wasm/node",
+      "version": "3.1.67",
+      "license": "GPL-2.0-or-later",
+      "source": "https://registry.npmjs.org/@php-wasm/node/-/node-3.1.67.tgz",
+      "sha256": "5a43a2b000619f4339593bf1fe7543f13c57a6ad9bf3f3bcdd32c5ada6bfc01a"
+    },
+    {
+      "name": "@php-wasm/universal",
+      "version": "3.1.67",
+      "license": "GPL-2.0-or-later",
+      "source": "https://registry.npmjs.org/@php-wasm/universal/-/universal-3.1.67.tgz",
+      "sha256": "685dd33abbe94f91a7a88318e23338a9131c9f4a153fea769c3235e9a0be20f8"
+    },
+    {
+      "name": "@php-wasm/util",
+      "version": "3.1.67",
+      "license": "GPL-2.0-or-later",
+      "source": "https://registry.npmjs.org/@php-wasm/util/-/util-3.1.67.tgz",
+      "sha256": "6be6921cbe6bb2f8e7fe0b08f31cbe1af2e8a4a62cb5b5305270648dc4d7c31e"
+    },
+    {
+      "name": "@php-wasm/logger",
+      "version": "3.1.67",
+      "license": "GPL-2.0-or-later",
+      "source": "https://registry.npmjs.org/@php-wasm/logger/-/logger-3.1.67.tgz",
+      "sha256": "5504d179ff6b64c81daf5a4236c8679ce63d035c2a5dfd114dff6488f8856611"
+    },
+    {
+      "name": "@php-wasm/stream-compression",
+      "version": "3.1.67",
+      "license": "GPL-2.0-or-later",
+      "source": "https://registry.npmjs.org/@php-wasm/stream-compression/-/stream-compression-3.1.67.tgz",
+      "sha256": "e4550a9ced711274dbae8dad595863083a77f7e48f6efb8c630fffe072a3dd3b"
+    },
+    {
+      "name": "ws",
+      "version": "8.21.0",
+      "license": "MIT",
+      "source": "https://registry.npmjs.org/ws/-/ws-8.21.0.tgz",
+      "sha256": "d08b726b3aae3a0fed5218a0d9a4b2ac8d75d4ad453a9271db55fe38e94eb4cf"
+    },
+    {
+      "name": "ini",
+      "version": "4.1.2",
+      "license": "ISC",
+      "source": "https://registry.npmjs.org/ini/-/ini-4.1.2.tgz",
+      "sha256": "f4177e3508b981ce89cc0d5ca1f16b68afec2d5751507ef9e4676aa899e5f946"
+    },
+    {
+      "name": "wasm-feature-detect",
+      "version": "1.8.0",
+      "license": "Apache-2.0",
+      "source": "https://registry.npmjs.org/wasm-feature-detect/-/wasm-feature-detect-1.8.0.tgz",
+      "sha256": "38f4cfa553680956123a8c0e5a586d54087e932d65a9c649953a0b1b83026bbc"
+    },
+    {
+      "name": "Composer",
+      "version": "2.11.3",
+      "license": "MIT",
+      "source": "https://getcomposer.org/download/2.11.3/composer.phar",
+      "sha256": "04f8b003da4e3a2459056591fbfebd02b4dc3e5adeb158616b90cf55a65113ec"
+    },
+    {
+      "name": "zlib",
+      "version": "1.2.13",
+      "license": "Zlib",
+      "source": "https://www.zlib.net/fossils/zlib-1.2.13.tar.gz",
+      "sha256": "b3a24de97a8fdbc835b9833169501030b8977031bcb54b3b3ac13740f846ab30",
+      "note": "in php_8_4.wasm (libz/Dockerfile's version; ZLIB_VERSION)"
+    },
+    {
+      "name": "libzip",
+      "version": "1.9.2",
+      "license": "BSD-3-Clause",
+      "source": "https://libzip.org/download/libzip-1.9.2.tar.gz",
+      "sha256": "fd6a7f745de3d69cf5603edc9cb33d2890f0198e415255d0987a0cf10d824c6f",
+      "note": "in php_8_4.wasm (php/Dockerfile links libzip/dist/1.9.2; ZipArchive::LIBZIP_VERSION)"
+    },
+    {
+      "name": "libpng",
+      "version": "1.6.39",
+      "license": "libpng-2.0",
+      "source": "https://download.sourceforge.net/libpng/libpng-1.6.39.tar.gz",
+      "sha256": "af4fb7f260f839919e5958e5ab01a275d4fe436d45442a36ee62f73e5beb75ba",
+      "note": "in php_8_4.wasm (libpng16/Dockerfile; the wasm's \"1.6.39\")"
+    },
+    {
+      "name": "libjpeg-turbo",
+      "version": "3.0.3",
+      "license": "IJG AND BSD-3-Clause AND Zlib",
+      "source": "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.0.3/libjpeg-turbo-3.0.3.tar.gz",
+      "sha256": "343e789069fc7afbcdfe44dbba7dbbf45afa98a15150e079a38e60e44578865d",
+      "note": "in php_8_4.wasm (libjpeg/Dockerfile; the wasm's \"libjpeg-turbo version 3.0.3\")"
+    },
+    {
+      "name": "libwebp",
+      "version": "1.4.0, commit 845d5476a866",
+      "license": "BSD-3-Clause",
+      "source": "https://codeload.github.com/webmproject/libwebp/tar.gz/845d5476a866141ba35ac133f856fa62f0b7445f",
+      "sha256": "746aa87589ca248d7dd9755fd3aad5368a8e26531e5e85636da8399f13885e7a",
+      "note": "in php_8_4.wasm (libwebp/Dockerfile's commit 845d5476a866141ba35ac133f856fa62f0b7445f of chromium.googlesource.com/webm/libwebp; this is its GitHub mirror's tarball of that commit)"
+    },
+    {
+      "name": "libaom",
+      "version": "3.12.1",
+      "license": "BSD-2-Clause",
+      "source": "https://storage.googleapis.com/aom-releases/libaom-3.12.1.tar.gz",
+      "sha256": "9e9775180dec7dfd61a79e00bda3809d43891aee6b2e331ff7f26986207ea22e",
+      "note": "in php_8_4.wasm, inside libavif's archive: libavif/Dockerfile builds libavif with AVIF_CODEC_AOM=LOCAL, which builds aom's tag v3.12.1 (libavif 1.3.0's cmake/Modules/LocalAom.cmake), and the wasm says \"AOMedia Project AV1 Encoder v3.12.1\"; libaom/Dockerfile's 3.13.1 is not linked. This is aom's release tarball of v3.12.1"
+    },
+    {
+      "name": "libavif",
+      "version": "1.3.0",
+      "license": "BSD-2-Clause",
+      "source": "https://codeload.github.com/AOMediaCodec/libavif/tar.gz/refs/tags/v1.3.0",
+      "sha256": "0a545e953cc049bf5bcf4ee467306a2f113a75110edf59e61248873101cd26c1",
+      "note": "in php_8_4.wasm (libavif/Dockerfile's tag v1.3.0)"
+    },
+    {
+      "name": "libgd",
+      "version": "2.3.3",
+      "license": "GD",
+      "source": "https://github.com/libgd/libgd/releases/download/gd-2.3.3/libgd-2.3.3.tar.gz",
+      "sha256": "dd3f1f0bb016edcc0b2d082e8229c822ad1d02223511997c80461481759b1ed2",
+      "note": "in php_8_4.wasm (libgd/Dockerfile, which changes it with sed; gd_info())"
+    },
+    {
+      "name": "libxml2",
+      "version": "2.9.10",
+      "license": "MIT",
+      "source": "https://codeload.github.com/GNOME/libxml2/tar.gz/refs/tags/v2.9.10",
+      "sha256": "3bdffb4d728e4dc135b3210bf2a2cebb76548b820a5617c68abb7b83654066dd",
+      "note": "in php_8_4.wasm (libxml2/Dockerfile clones gitlab.gnome.org/GNOME/libxml2's tag v2.9.10; this is its GitHub mirror's tarball of the tag; LIBXML_DOTTED_VERSION)"
+    },
+    {
+      "name": "OpenSSL",
+      "version": "1.1.1t",
+      "license": "OpenSSL",
+      "source": "https://www.openssl.org/source/old/1.1.1/openssl-1.1.1t.tar.gz",
+      "sha256": "8dee9b24bdb1dcbf0c3d1e9b02fb8f6bf22165e807f45adeb7c9677536859d3b",
+      "note": "in php_8_4.wasm (the Makefile's OPENSSL_VERSION=1.1.1t; OPENSSL_VERSION_TEXT)"
+    },
+    {
+      "name": "SQLite",
+      "version": "3.51.0",
+      "license": "blessing",
+      "source": "https://sqlite.org/2025/sqlite-autoconf-3510000.tar.gz",
+      "sha256": "42e26dfdd96aa2e6b1b1be5c88b0887f9959093f650d693cb02eb9c36d146ca5",
+      "note": "in php_8_4.wasm (libsqlite3/Dockerfile; SQLite3::version())"
+    },
+    {
+      "name": "libiconv",
+      "version": "1.17",
+      "license": "LGPL-2.1-or-later",
+      "source": "https://ftpmirror.gnu.org/libiconv/libiconv-1.17.tar.gz",
+      "sha256": "8f74213b56238c85a50a5329f77e06198771e70dd9a739779f4c02f65d971313",
+      "note": "in php_8_4.wasm (libiconv/Dockerfile; ICONV_VERSION)"
+    },
+    {
+      "name": "Oniguruma",
+      "version": "6.9.10, commit c197d53ec6a2",
+      "license": "BSD-2-Clause",
+      "source": "https://codeload.github.com/kkos/oniguruma/tar.gz/c197d53ec6a25d7b068809130f046c006650d1a5",
+      "sha256": "5e0f5e04d5c78b6a0a0cbc43a5c6928cb962626909ee80795d1d17dfd442162b",
+      "note": "in php_8_4.wasm: oniguruma/Dockerfile clones kkos/oniguruma's default branch, and Playground's libonig.a was committed on 2025-04-07 (b38db76163); it is commit c197d53ec6a25d7b068809130f046c006650d1a5, the branch from 2025-03-21 to 2025-04-01: the archive's DWARF puts each of its 7644 declarations on the line of that commit's source (but for macro expansions and gperf's #line, as at every commit), its oniguruma.h is that commit's, its UTF-8 length table is from before 4fb6e11 (2025-04-03) and regint.h's and st.h's lines from before 3629314 (2025-04-01); 6e84758 (2025-03-21) has the same src/"
+    },
+    {
+      "name": "curl",
+      "version": "7.69.1",
+      "license": "curl",
+      "source": "https://curl.se/download/curl-7.69.1.tar.gz",
+      "sha256": "01ae0c123dee45b01bbaef94c0bc00ed2aec89cb2ee0fd598e0d302a6b5e0a98",
+      "note": "in php_8_4.wasm (libcurl/Dockerfile's CURL_VERSION; curl_version())"
+    },
+    {
+      "name": "ImageMagick",
+      "version": "7.1.1-39",
+      "license": "ImageMagick",
+      "source": "https://codeload.github.com/ImageMagick/ImageMagick/tar.gz/refs/tags/7.1.1-39",
+      "sha256": "b2eb652d9221bdeb65772503891d8bfcfc36b3b1a2c9bb35b9d247a08965fd5d",
+      "note": "in php_8_4.wasm (libImageMagick/Dockerfile's tag; Imagick::getVersion()'s \"7.1.1-39 Q16-HDRI i386 e339a05ed:20241002\" is that tarball's MAGICK_GIT_REVISION)"
+    },
+    {
+      "name": "imagick",
+      "version": "master, commit 55ed2e9fda26",
+      "license": "PHP-3.01",
+      "source": "https://codeload.github.com/Imagick/imagick/tar.gz/55ed2e9fda264395636a2e27e51f31673f5566ab",
+      "sha256": "81a24f34334cb620ea16ed563afdc3b61b60ab321f2d817dd0412a8f20ddedf6",
+      "note": "in php_8_4.wasm: php/Dockerfile clones Imagick/imagick's master for PHP 8; php_8_4.wasm was built for Playground's #4758 (committed 2026-11-26), after php-src's tag php-8.4.28 (2026-11-17), when master was commit 55ed2e9fda264395636a2e27e51f31673f5566ab (2026-07-20 to 2026-11-29); phpversion(\"imagick\") is \"@PACKAGE_VERSION@\", master's before d816e294 (2026-11-29)"
+    },
+    {
+      "name": "emscripten's runtime and system libraries (musl, libc++, libc++abi, compiler-rt)",
+      "version": "4.0.19",
+      "license": "MIT AND Apache-2.0 WITH LLVM-exception",
+      "source": "https://github.com/emscripten-core/emscripten/tree/4.0.19",
+      "note": "in php_8_4.wasm and php_8_4.js (base-image/Dockerfile's emsdk 4.0.19); their source comes with that compiler, so not in the source tar; the license texts are in licenses/emscripten-*"
+    }
+  ],
+  "notes": [
+    "PHP 8.4.28 as php-wasm 3.1.67 (WordPress Playground's emscripten build of PHP; their npm release for node as it is, its asyncify variant), run as a node program (abi \"node\"): PHP's CLI with the real file system (each top-level directory mounted at its path), the environment, stdio and exit code of the process. Extensions: bcmath, calendar, ctype, curl, date, dom, exif, fileinfo, filter, gd, hash, iconv, imagick, json, libxml, mbstring, mysqli, mysqlnd, openssl, pcre, PDO, pdo_mysql, pdo_sqlite, Phar, random, Reflection, session, SimpleXML, soap, SPL, sqlite3, standard, tokenizer, xml, xmlreader, xmlwriter, zip, zlib and OPcache; not intl (its ICU data is 38 MB), xdebug, redis or memcached (JSPI only), pcntl, posix, sockets, sodium, gmp, bz2 or ftp.",
+    "PHP's own ini defaults, as a php without a php.ini (php-wasm's web-server settings are not used); -c, -d and PHP_INI_SCAN_DIR work. OPcache compiles to a file cache in $TMPDIR/webpod-php-opcache, which later processes reuse.",
+    "Processes (proc_open, exec, system, passthru, shell_exec, popen for reading) are node's child processes through a shell: on webpod's host they run where they can (host or guest). PHP_BINARY is the package's bin/php, so what PHP runs as itself (`PHP_BINARY -S ...`, Laravel's artisan serve, Composer's scripts) is this php. php -S and stream_socket_server listen on real ports, and connections (curl, http(s) streams, PDO mysql) are node:net's, TLS with the CAs a native PHP would trust (SSL_CERT_FILE or the system's bundle, else node's) and NODE_EXTRA_CA_CERTS'.",
+    "Not as a native PHP: no Fibers (the asyncify build has no stack switching: a script that starts one stops with a runtime error, exit 255); a server and a client of it in one PHP process do not reach each other (one thread); popen() only for reading (php-wasm runs the command to its end first; `vendor.mjs` makes pclose(), exec(), system() and passthru() return its exit code, which php-wasm lost); putenv() is not seen by child processes; file locks (flock, SQLite's) are kept only within the process, so two PHP processes writing one SQLite database are not kept apart; PHP_OS_FAMILY is \"Unknown\" (PHP_OS is Linux).",
+    "The libraries are php-wasm's, some old: OpenSSL 1.1.1t (out of support since 2023) under curl 7.69.1 and PHP's openssl, libxml2 2.9.10, zlib 1.2.13, libzip 1.9.2, SQLite 3.51.0, GD 2.3.3, libpng 1.6.39, libjpeg-turbo 3.0.3, libavif 1.3.0 with aom 3.12.1, ImageMagick 7.1.1-39, libiconv 1.17, Oniguruma 6.9.10, PCRE2 10.44 (SOURCES.md lists them): a newer php-wasm release brings newer ones (a new version of this package).",
+    "composer is Composer 2.11.3's phar on this php: install, update and require from Packagist (over the network) and from path repositories; vcs repositories and dist zips need git and unzip, which run in the guest when it has them.",
+    "GPL-2.0-or-later (php-wasm): the complete source is `webpodjs-tool-php-<version>-source.tar` (WordPress Playground's tag v3.1.67, whose packages/php-wasm/compile builds the wasm, PHP 8.4.28's release tarball, the tarballs of the libraries compiled into the wasm at the versions it was built from, listed in SOURCES.md, and this recipe), made by the same build and published with the package."
+  ],
+  "webpod": {
+    "abi": "node",
+    "commands": {
+      "php": {
+        "main": "lib/php.mjs",
+        "memoryMB": 160
+      },
+      "composer": {
+        "main": "lib/composer.mjs",
+        "memoryMB": 320
+      }
+    },
+    "needs": {
+      "stdin": true,
+      "net": true
+    }
+  }
+}
