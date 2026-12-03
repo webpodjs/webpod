@@ -300,6 +300,14 @@ every commit.
 
 ### Fixed
 
+- **Host processes: a guest's `< /dev/null` is no stdin**: a node or WASI program the guest's shell
+  started with its stdin from `/dev/null` got an empty pipe on the host, so `rg x < /dev/null` read it and exited 1
+  instead of searching the cwd. The agent tells the host what the shim's fds 0 to 2 are (HostSpawn's `stdio`, to a host
+  whose HostExecInfo names the runner `stdio`; `docs/agent-protocol.md`), and `/dev/null` is no stdin there, as spawn's
+  `"ignore"`: a read ends at once, a WASI program finds `/dev/null`, and node's `fs.fstatSync(0)` is that character
+  device (for `"ignore"` too, which was a pipe). It takes the new agent (the engine); with an older agent or host
+  nothing changes. A file or another device as stdin still comes through a pipe (Known gaps).
+
 - **Host processes: a WASI program's stdin**: `node:wasi`'s stdin was always at its end:
   `echo '{"a":1}' | jq.a` printed nothing, sqlite3's shell and CPython's `input()` read nothing. It is the
   process's now, a read waiting for data or the end as a pipe's, and `poll_oneoff` waiting for it. Its fds 0 to 2
