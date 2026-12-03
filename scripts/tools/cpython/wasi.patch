@@ -237,18 +237,22 @@ index 7cddbe7..61c8aa7 100644
  parse_envlist(PyObject* env, Py_ssize_t *envc_ptr)
  {
 diff --git a/Platforms/WASI/config.site-wasm32-wasi b/Platforms/WASI/config.site-wasm32-wasi
-index c5d8b3e..1d5e1ee 100644
+index c5d8b3e..2c3b38d 100644
 --- a/Platforms/WASI/config.site-wasm32-wasi
 +++ b/Platforms/WASI/config.site-wasm32-wasi
-@@ -16,7 +16,6 @@ ac_cv_header_sys_resource_h=no
+@@ -14,9 +14,10 @@ ac_cv_header_sys_resource_h=no
+ 
+ # undefined symbols / unsupported features
  ac_cv_func_eventfd=no
++# (webpod: sys/mman.h, libwebpod-wasix's mmap, declares it; configure only compiles a call)
++ac_cv_func_memfd_create=no
  
  # WASI SDK 15.0 has no pipe syscall.
 -ac_cv_func_pipe=no
  
  # WASI SDK 15.0 cannot create fifos and special files.
  ac_cv_func_mkfifo=no
-@@ -31,7 +30,6 @@ ac_cv_func_fdopendir=no
+@@ -31,7 +32,6 @@ ac_cv_func_fdopendir=no
  
  # WASI sockets are limited to operations on given socket fd and inet sockets.
  # Disable AF_UNIX and AF_PACKET support, see socketmodule.h.
@@ -257,7 +261,7 @@ index c5d8b3e..1d5e1ee 100644
  
  # disable accept for WASM runtimes without sock_accept
 diff --git a/configure b/configure
-index 6f7ff1b..94e772c 100755
+index 6f7ff1b..f909789 100755
 --- a/configure
 +++ b/configure
 @@ -18955,8 +18955,7 @@ rm -f core conftest.err conftest.$ac_objext conftest.beam conftest.$ac_ext
@@ -278,8 +282,16 @@ index 6f7ff1b..94e772c 100755
      py_cv_module__scproxy=n/a
      py_cv_module__tkinter=n/a
      py_cv_module__interpreters=n/a
+@@ -32516,7 +32514,6 @@ case $ac_sys_system in #(
+     py_cv_module__testmultiphase=n/a
+     py_cv_module__testsinglephase=n/a
+     py_cv_module_fcntl=n/a
+-    py_cv_module_mmap=n/a
+     py_cv_module_termios=n/a
+     py_cv_module_xxlimited=n/a
+     py_cv_module_xxlimited_35=n/a
 diff --git a/configure.ac b/configure.ac
-index 9923805..dcc3259 100644
+index 9923805..ba2c28e 100644
 --- a/configure.ac
 +++ b/configure.ac
 @@ -5003,9 +5003,6 @@ dnl the check does not work on cross compilation case...
@@ -309,3 +321,20 @@ index 9923805..dcc3259 100644
        [_scproxy],
        [_tkinter],
        [_interpreters],
+@@ -8182,7 +8178,7 @@ AS_CASE([$ac_sys_system],
+       [resource],
+       [syslog],
+     )
+-    dnl WASI SDK 15.0 does not support file locking, mmap, and more.
++    dnl WASI SDK 15.0 does not support file locking and more; mmap is libwebpod-wasix's (webpod).
+     dnl Test modules that must be compiled as shared libraries are not supported
+     dnl (see Modules/Setup.stdlib.in).
+     PY_STDLIB_MOD_SET_NA(
+@@ -8192,7 +8188,6 @@ AS_CASE([$ac_sys_system],
+       [_testmultiphase],
+       [_testsinglephase],
+       [fcntl],
+-      [mmap],
+       [termios],
+       [xxlimited],
+       [xxlimited_35],

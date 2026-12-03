@@ -71,9 +71,10 @@ wasi() {
 }
 wasi "$WORK/deps-native" - configure-build-python --quiet -- --with-system-libmpdec=no --with-openssl="$WORK/deps-native"
 wasi - - make-build-python --quiet
-# The host: wasix-include's declarations (configure's checks too), libwebpod-wasix before wasi-libc; its make by hand,
-# as Platforms/WASI's make-host would run the python.wasm it made on wasmtime, which has no wasix_32v1.
-CPPFLAGS="$WEBPOD_WASIX_CFLAGS" LIBS="$WEBPOD_WASIX_LIBS" wasi "$WORK/deps-wasm" "-Wl,$CRT_CWD" configure-host --quiet -- --with-system-libmpdec=no --with-openssl="$WORK/deps-wasm"
+# The host: wasix-include's declarations (configure's checks too), libwebpod-wasix before wasi-libc (its mmap too:
+# sys/mman.h with _WASI_EMULATED_MMAN, for the mmap module); its make by hand, as Platforms/WASI's make-host would run
+# the python.wasm it made on wasmtime, which has no wasix_32v1.
+CPPFLAGS="$WEBPOD_WASIX_CFLAGS -D_WASI_EMULATED_MMAN" LIBS="$WEBPOD_WASIX_LIBS" wasi "$WORK/deps-wasm" "-Wl,$CRT_CWD" configure-host --quiet -- --with-system-libmpdec=no --with-openssl="$WORK/deps-wasm"
 SOURCE_DATE_EPOCH=$(git -C "$src" log -1 --pretty=%ct) make -C "$src/cross-build/wasm32-wasip1" -j"$(nproc)" all > "$WORK/logs/make-host.log" 2>&1 || { grep -B2 -A3 -E "error:|Error " "$WORK/logs/make-host.log" | head -60; exit 1; }
 build_py=$src/cross-build/$(cd "$src" && python3 -c 'import sysconfig; print(sysconfig.get_config_var("BUILD_GNU_TYPE"))')/python
 stage=$WORK/stage
@@ -84,8 +85,9 @@ make -C "$src/cross-build/wasm32-wasip1" install DESTDIR="$stage" prefix=/ COMPI
 # zip (stdlib-zip.py), the directories getpath looks for (lib-dynload: empty, the modules are built in).
 "$WASI_SDK/bin/llvm-strip" --strip-debug -o "$PKG/bin/python.wasm" "$stage/bin/python3.15.wasm"
 lib=$stage/lib/python3.15
-# (the configuration's paths, which sysconfig reports, without this machine's)
-grep -rlI -e "$WORK" -e "$TOOLS_CACHE" "$lib" | xargs -r sed -i -e "s#$WORK#/build#g" -e "s#$TOOLS_CACHE#/toolchain#g"
+# (the configuration's paths, which sysconfig reports, without this machine's: the work tree's, the toolchain's and
+# the checkout's, wasix-include's -I)
+grep -rlI -e "$WORK" -e "$TOOLS_CACHE" -e "$TOOLS" "$lib" | xargs -r sed -i -e "s#$WORK#/build#g" -e "s#$TOOLS_CACHE#/toolchain#g" -e "s#$TOOLS#/tools#g"
 mkdir -p "$PKG/lib/python3.15/site-packages" "$PKG/lib/python3.15/lib-dynload"
 "$build_py" "$TOOLS/cpython/stdlib-zip.py" "$lib" "$PKG/lib/python315.zip"
 cp "$lib/site-packages/README.txt" "$PKG/lib/python3.15/site-packages/README.txt"
