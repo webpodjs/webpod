@@ -12,7 +12,7 @@
 //   <- listen { address, port, uid } (blocks on ctl for { port, req } | { error }), unlisten { req }
 //   <-> unix-* (unix sockets between host processes, src/unix-socket.js)
 //   <- thread { tid, name, env, execArgv, nodeOptions?, cwd, envPort, envBoxes, initial, initialTransfer, port, threadIds,
-//      bcPrefix, shareEnv? } / thread-end { tid }
+//      bcPrefix, shareEnv? } / thread-end { tid, terminated? }
 //      (worker_threads, src/impl-worker.js); a thread is booted with boot's thread { tid, name } and started with
 //      start's thread { envPort, envBoxes, initial, threadIds, bcPrefix, shareEnv?, nodeOptions? }, its out and exit on start's port (the parent's)
 // A signal without a handler is the controller's terminate(). Sockets go to the net Worker over net
@@ -24,6 +24,8 @@ const MARKS = [["script", workerNow()]];
 const mark = (name) => MARKS.push([name, workerNow()]);
 // Node's bootstrap replaces these globals with its own; the realm's are needed later.
 const HostBlob = Blob, HostWorker = Worker, HostMessageChannel = MessageChannel, hostSetTimeout = setTimeout, hostClearTimeout = clearTimeout;
+// The Worker's Web Locks (node's bootstrap replaces navigator): a worker_threads thread holds one while it runs.
+const webLocks = self.navigator?.locks ?? null;
 const createObjectURL = URL.createObjectURL.bind(URL), hostImport = (u) => import(u), hostPost = self.postMessage.bind(self), hostConsole = console;
 importScripts("./host-node.js", "./node-ref.js");
 mark("importScripts");
@@ -105,6 +107,8 @@ const ENV_BYTES = 1 << 20;
 // counter per thread id below BELLS.
 const BELL_TAG = 1 + 2048, BELLS = 4096;
 const THREAD_IDS_BYTES = (BELL_TAG + 1 + BELLS) * 4;
+// How long a terminated thread's parent waits for it to stop (host.terminateThread) at most.
+const THREAD_STOP_MS = 5000;
 // (tag * BELLS + thread id + 1 stays an Int32: a mailbox's header has it)
 const newThreadIds = () => { const b = new SharedArrayBuffer(THREAD_IDS_BYTES); new Int32Array(b)[BELL_TAG] = 1 + Math.floor(Math.random() * 524286); return b; };
 function sharedEnv(sab, initial) {
@@ -596,7 +600,37 @@ async function boot(m) {
     hostPost({ type: "thread", tid: t.tid, name: t.name, env: t.env, execArgv: t.execArgv, ...(t.nodeOptions !== undefined ? { nodeOptions: t.nodeOptions } : {}), cwd: host.cwd, envPort: t.envPort, envBoxes: t.envBoxes, initial: t.initial.messages,
       initialTransfer: t.initial.transfer, port: t.port, threadIds: host.threadIds, bcPrefix: host.bcPrefix, ...(t.shareEnv ? { shareEnv: host.shareEnv } : {}) }, [t.envPort, t.port, ...t.initial.transfer]);
   };
-  host.endThread = (tid) => hostPost({ type: "thread-end", tid });
+  host.endThread = (tid, terminated = false) => hostPost({ type: "thread-end", tid, ...(terminated ? { terminated } : {}) });
+  // A thread runs its program holding a Web Lock of its own (start below; LIGHT_BOOT for a light thread), which the
+  // browser releases once the thread's Worker no longer runs: terminate() ends the thread (end) and takes that lock
+  // before the 'exit'. Worker.terminate() does not stop a busy Worker at once (Chromium lets one that does not
+  // return to its event loop run 2 s more, Firefox and WebKit some ms), where node's terminate() stops the thread
+  // before it resolves. A thread that does not hold its lock yet never will: its parent takes it first, keeps it, and
+  // the thread does not run. Resolves with whether the thread ran its program (null: not known).
+  host.threadLock = (tid) => (webLocks && host.bcPrefix ? host.bcPrefix + "thread:" + tid : null);
+  host.terminateThread = (tid, end) => new Promise((resolve) => {
+    const name = host.threadLock(tid);
+    if (!name) { end(); return resolve(null); }
+    let ended = false;
+    const endOnce = () => { if (!ended) { ended = true; end(); } };
+    // (at most THREAD_STOP_MS: a Worker the owner did not end, an older owner)
+    const cap = hostSetTimeout(() => { endOnce(); resolve(null); }, THREAD_STOP_MS);
+    const done = (ran) => { hostClearTimeout(cap); endOnce(); resolve(ran); };
+    // First whether the thread holds it (ended before, a thread whose Worker ended would have let it go)
+    webLocks.request(name, { ifAvailable: true }, (lock) => {
+      if (lock) { done(false); return new Promise(() => {}); }
+      endOnce();
+      webLocks.request(name, () => done(true)).catch(() => done(null));
+      return null;
+    }).catch(() => done(null));
+  });
+  host.holdThreadLock = (tid, run) => {
+    const name = host.threadLock(tid);
+    if (!name) return run();
+    let ran = false;
+    const go = () => { if (!ran) { ran = true; run(); } };
+    webLocks.request(name, () => { go(); return new Promise(() => {}); }).catch(go);
+  };
   // SHARE_ENV: the environment moves to a SharedArrayBuffer store the threads get too.
   host.shareEnvironment = () => {
     if (host.shareEnv) return;
@@ -1145,6 +1179,8 @@ async function boot(m) {
       if (got.dir) host.argv = sub.bin ? [...host.argv.slice(0, sub.index), got.dir + "/" + sub.bin, ...host.argv.slice(sub.index + 1)] : [host.argv[0], "-e", ""];
     }
     mark("node");
-    booted.start();
+    // A thread: with its lock (host.terminateThread), not at all if its parent took it first (terminated before this).
+    if (host.thread) host.holdThreadLock(host.thread.tid, () => booted.start());
+    else booted.start();
   };
 }

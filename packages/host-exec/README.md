@@ -362,8 +362,10 @@ Worker -> controller (worker_threads, `src/impl-worker.js`):
   `thread: { envPort, threadIds, bcPrefix, shareEnv? }`. Node's own JS then talks over `envPort` (LOAD_SCRIPT, the
   public port, stdio, errors); the thread's direct writes to fds 1 and 2 (`{ type: "out" }`) and its end
   (`{ type: "exit", code }`) go to `port`, the parent's.
-- `{ type: "thread-end", tid }`: the thread ended (its exit, `terminate()`): retire its Worker. The process's own
-  end ends its threads.
+- `{ type: "thread-end", tid, terminated? }`: the thread ended (its exit, `terminate()`: `terminated`): retire its
+  Worker, also one that still boots (its end came first: it is not started). The process's own end ends its threads.
+  After `terminate()` the parent's 'exit' waits until the thread's Worker no longer runs (its Web Lock, Threads
+  below).
 
 Worker -> controller (a wasm build next to the Worker that a binding needs synchronously, `host.codecWasm`):
 
@@ -394,9 +396,10 @@ Reserved for later steps: `fallback` (`{ type: "fallback", reason, rerun }`, des
 
 `worker_threads` (`src/impl-worker.js`): each thread is a host Worker of its own (above), cold started (about 170 ms;
 the pre-warmed Workers are main threads). `isMainThread`, `threadId` (one counter per process), `workerData`,
-`parentPort`, `eval`, ES module workers, `terminate()` (exit code 1), `process.exit()` in a thread, uncaught errors
-(node's `error_serdes`, on `internalBinding('serdes')`), stdio (node's worker stdio), `SHARE_ENV` (one environment in
-a SharedArrayBuffer store), and the thread's fs, sockets and child processes as the main thread's.
+`parentPort`, `eval`, ES module workers, `terminate()` (exit code 1; 0 before the thread ran, as node's before its
+environment existed), `process.exit()` in a thread, uncaught errors (node's `error_serdes`, on
+`internalBinding('serdes')`), stdio (node's worker stdio), `SHARE_ENV` (one environment in a SharedArrayBuffer store),
+and the thread's fs, sockets and child processes as the main thread's.
 `internalBinding('messaging')`: a port whose peer is in another thread wraps a MessagePort of the realm and two
 mailboxes (SharedArrayBuffers, one each way, growing up to 16 MiB). What `v8.serialize` can write (no transfer list,
 no ports, no SharedArrayBuffer) goes into the peer's mailbox with a doorbell: the reading thread's counter, which it
@@ -410,6 +413,13 @@ synchronously (esbuild-wasm's `transformSync`, node's `module.register()` hooks 
 the thread's public port) goes with the start, so a thread starts even when its parent blocks right away. A
 thread's exit waits (2 s at most) for the realm messages it sent before it on other ports. `BroadcastChannel` is the
 realm's, under a prefix per process (no other pod or tab shares it).
+
+`terminate()` resolves once the thread no longer runs, as node's: `Worker.terminate()` does not stop a Worker that does not
+return to its event loop at once (Chromium lets it run 2 s more before it ends it by force, Firefox and WebKit some
+ms), and a thread in a tight loop went on changing what it shares with others. A thread runs its program
+holding a Web Lock of its own (`<bcPrefix>thread:<tid>`), which the browser releases once the thread's Worker is gone;
+`terminate()` takes it before the thread's 'exit' (at most 5 s). A thread that did not hold it yet never will: its
+parent takes it first and keeps it, and the thread does not run (exit code 0). A light thread does the same.
 
 - What goes on the realm port (a transfer list, a SharedArrayBuffer, a message over 16 MiB) is not there for
   `receiveMessageOnPort` while the thread is blocked; the mailbox's later messages wait for it (order).
