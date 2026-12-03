@@ -140,6 +140,7 @@
     },
     {
       "name": "parse-error",
+      "code": 5,
       "stderr": true,
       "cmd": [
         "jq",
@@ -149,6 +150,7 @@
     },
     {
       "name": "runtime-error",
+      "code": 5,
       "stderr": true,
       "cmd": [
         "jq",
@@ -158,6 +160,7 @@
     },
     {
       "name": "missing-file",
+      "code": 2,
       "stderr": true,
       "cmd": [
         "jq",
@@ -167,6 +170,7 @@
     },
     {
       "name": "exit-status",
+      "code": 1,
       "cmd": [
         "jq",
         "-e",
@@ -240,6 +244,7 @@
     },
     {
       "name": "halt-error",
+      "code": 3,
       "stderr": true,
       "cmd": [
         "jq",

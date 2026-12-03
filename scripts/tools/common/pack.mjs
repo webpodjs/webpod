@@ -21,7 +21,7 @@ const commit = process.env.WEBPOD_COMMIT ?? git("rev-parse", "HEAD") ?? "unknown
 const dirty = !process.env.WEBPOD_COMMIT && git("status", "--porcelain", "--", ".") ? "-dirty" : "";
 const repo = "https://github.com/mirrorange/webpod";
 const script = repo + "/tree/" + commit + "/scripts/tools/" + basename(toolDir);
-const toolchain = { "wasi-sdk": process.env.WASI_SDK_VERSION, ...(tool.rust ? { rust: process.env.RUST_TOOLCHAIN } : {}) };
+const toolchain = { "wasi-sdk": process.env.WASI_SDK_VERSION, ...(tool.rust ? { rust: process.env.RUST_TOOLCHAIN } : {}), ...(tool.wasmtime ? { wasmtime: process.env.WASMTIME_VERSION } : {}) };
 const src = tool.source.git ? tool.source.git + ", tag `" + tool.source.tag + "` (commit " + tool.source.commit + ")" : tool.source.url + " (sha256 " + tool.source.sha256 + ")";
 
 const patches = readdirSync(toolDir).filter((f) => f.endsWith(".patch")).sort();
@@ -34,7 +34,8 @@ const pj = {
   homepage: tool.homepage,
   repository: { type: "git", url: "git+" + repo + ".git", directory: "scripts/tools/" + basename(toolDir) },
   keywords: ["webpod", "wasi", "wasm", tool.name],
-  files: ["bin", "licenses", "README.md", "SOURCES.md"],
+  // (what else the build put in the package's directory, lib/ or share/, after bin/)
+  files: ["bin", ...readdirSync(pkg).filter((n) => !["bin", "licenses", "README.md", "SOURCES.md", "package.json"].includes(n)).sort(), "licenses", "README.md", "SOURCES.md"],
   webpod: { ...tool.webpod, source: sourceUrl },
   upstream: { name: tool.upstream ?? tool.name, version: tool.version, source: tool.source, ...(tool.bundles ? { bundles: tool.bundles } : {}) },
   build: { webpod: commit + dirty, script, toolchain },
@@ -70,7 +71,7 @@ writeFileSync(join(pkg, "SOURCES.md"), [
   "- The recipe: " + script + " (`build.sh`" + (patches.length ? ", the patches " + patches.map((f) => "`" + f + "`").join(", ") : "") + "), with webpod's",
   "  `scripts/tools/common/` (`crt-cwd.c`: the working directory from `PWD`; `webpod-posix.c`: what wasi-libc lacks).",
   "  Rebuild: `scripts/tools/build.sh " + basename(toolDir) + " <out>` in webpod at commit " + commit + dirty + ".",
-  "- Toolchain: wasi-sdk " + toolchain["wasi-sdk"] + " (github.com/WebAssembly/wasi-sdk, the release's linux tarball, sha256 in `common/toolchain.sh`)" + (toolchain.rust ? ", Rust " + toolchain.rust + " (rustup) for wasm32-wasip1" : "") + ".",
+  "- Toolchain: wasi-sdk " + toolchain["wasi-sdk"] + " (github.com/WebAssembly/wasi-sdk, the release's linux tarball, sha256 in `common/toolchain.sh`)" + (toolchain.rust ? ", Rust " + toolchain.rust + " (rustup) for wasm32-wasip1" : "") + (toolchain.wasmtime ? ", wasmtime " + toolchain.wasmtime + " (runs the build's wasm while it builds)" : "") + ".",
   ...wasms.map((w) => "- `" + w + "`: " + statSync(join(pkg, w)).size + " bytes, sha256 " + sha(join(pkg, w)) + "."),
   "",
 ].join("\n"));

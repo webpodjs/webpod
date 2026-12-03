@@ -8,7 +8,11 @@ WASI_SDK_SHA256_x86_64=b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0
 WASI_SDK_SHA256_arm64=f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971
 # The Rust tools' compiler (rustup's; the target is added).
 RUST_TOOLCHAIN=1.100.1
-export WASI_SDK_VERSION RUST_TOOLCHAIN
+# wasmtime, for builds that run their own wasm while they build (CPython's), the release page's sha256.
+WASMTIME_VERSION=51.0.0
+WASMTIME_SHA256_x86_64=a18020674fac4107f329bc9ed720ea9c88e4b30a61e8a527787bcce051123d32
+WASMTIME_SHA256_aarch64=a263f34aefad1b24ba4d9ca635ddfea415f4acfe3f3f1bb6d4525c34fc6a7397
+export WASI_SDK_VERSION RUST_TOOLCHAIN WASMTIME_VERSION
 
 TOOLS_CACHE=${TOOLS_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/webpod-tools}
 mkdir -p "$TOOLS_CACHE"
@@ -77,4 +81,17 @@ setup_rust() {
   CFLAGS_wasm32_wasip1="--sysroot=$WASI_SDK/share/wasi-sysroot -ffile-prefix-map=$WORK=/build"
   CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS="-C link-arg=$CRT_CWD -C strip=symbols --remap-path-prefix=$WORK=/build --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
   export CARGO CC_wasm32_wasip1 AR_wasm32_wasip1 CFLAGS_wasm32_wasip1 CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS
+}
+
+# wasmtime on PATH (WASMTIME: its path).
+setup_wasmtime() {
+  case $(uname -m) in x86_64) a=x86_64 s=$WASMTIME_SHA256_x86_64;; aarch64 | arm64) a=aarch64 s=$WASMTIME_SHA256_aarch64;; *) die "no wasmtime for $(uname -m)";; esac
+  d=$TOOLS_CACHE/wasmtime-v$WASMTIME_VERSION-$a-linux
+  if [ ! -x "$d/wasmtime" ]; then
+    unpack "https://github.com/bytecodealliance/wasmtime/releases/download/v$WASMTIME_VERSION/wasmtime-v$WASMTIME_VERSION-$a-linux.tar.xz" "$s" "wasmtime-v$WASMTIME_VERSION-$a-linux.tar.xz" "$d.part"
+    rm -rf "$d" && mv "$d.part" "$d"
+  fi
+  WASMTIME=$d/wasmtime
+  PATH=$d:$PATH
+  export WASMTIME PATH
 }
