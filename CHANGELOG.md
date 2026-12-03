@@ -632,16 +632,6 @@ every commit.
   that fell back by `.bin` when it was started through `node_modules/.bin` (which matched nothing): it learns the
   package of the script's real path now, and nothing from an install script.
 
-- **`pod.fetch` and previews: header values and reason phrases with a byte from 0x80**: the net Worker
-  decoded a guest server's header values as UTF-8, so one with a byte from 0x80 (a `Content-Disposition`'s
-  `filename="..."` in UTF-8 as it is, a latin1 value) was no ByteString: `pod.fetch` and the preview worker
-  dropped it without a word, and a reason phrase with one came as an empty `statusText`. A page's header value
-  went to the guest as its chars' UTF-8 (`é` as two bytes), and so did the guest's HTTP clients' through
-  `fetch()` (theirs from 0x80 dropped on the way out, `fetch()`'s doubled on the way back). Values and reason
-  phrases cross as ByteStrings now, one char per byte, as a browser's `fetch()` has them, for guest and host
-  processes' servers alike; a Chromium preview gets what Chromium's service worker makes of them (`docs/deploy.md`,
-  "Paths in a preview"). A CORS proxy's envelope carries them as before.
-
 - **Host processes: gatsby's build after its develop**: host mode's lmdb store was a dot file,
   `<dir>/.webpod-lmdb`, which gatsby's delete of its cache (globby's `.cache/**`, dot files left out) left behind, as it
   does not native lmdb's `data.mdb`: the build found the query results' hashes of the develop before it, wrote no static
@@ -719,25 +709,6 @@ every commit.
   `FileSystemWritableFileStream.write(view)` writes the view's whole buffer, not the view, and a chunk of
   `exportTar` could be a view of a larger buffer (of a file's read stream, or a file that grew meanwhile, cut to its
   size): such a chunk is copied now, so the file read back is the tar.
-
-- **A first boot on a slow network**: the engine's download (its wasm and guest package, 29 MB) counted
-  in the 60 s the host waits for the engine's channels: at 0.45 MB/s a first boot failed with `ENGINE_UNAVAILABLE:
-  engine did not report its channels`, and so did the next one, the download cut short having left nothing in the
-  HTTP cache. The engine Worker downloads both itself now (the wasm compiled as it streams in) and reports their
-  progress; the deadline counts from the end of the download, which fails only when it makes no progress for
-  `engine.downloadStallMs` (default 30 s), saying how far it got: `downloading the engine (12.3 / 28.8 MB) made no
-  progress for 30 s`. A download that fails says which asset and why (`engine wasm <url>: HTTP 503`). With this
-  release's engine (`engine-worker.js`); with an older one the deadline counts from the boot, as before.
-
-- **A boot snapshot on a slow network**: its import was one FS Worker request with 30 s to answer; the
-  node image's (27 MB) takes 60 s at 0.45 MB/s, so the pod booted cold after 30 s, and the next visit downloaded it
-  all again (or booted cold for good, the cold boot having written the data disk). The import fails now only when the
-  FS Worker's downloads make no progress for `engine.downloadStallMs`, saying how much came (`fetch-boot-snapshot:
-  its download made no progress for 30 s (12.3 MB downloaded)`), and one that has taken 5 s stores the RAM it
-  downloaded as it arrives (in ranges of 1 MiB, the next one asked for as each comes in): an import cut short leaves
-  it to the next one, which downloads only the rest. A cold boot's image reads counted in the 120 s the host waits for
-  the agent's hello (`engine.bootTimeoutMs`); it waits on past them while the FS Worker downloads. The FS Worker
-  reports its downloads as `{ type: "download", bytes }`.
 
 - **Host processes: a WASI program's stdin**: `node:wasi`'s stdin was always at its end:
   `echo '{"a":1}' | jq.a` printed nothing, sqlite3's shell and CPython's `input()` read nothing. It is the
@@ -923,6 +894,84 @@ every commit.
   ci` failed, as node-gyp needs Python and make, which the guest has not. A host process's `sh -c "node-gyp rebuild"`
   for npm's install event in such a package exits 0 at once now, as npm without a lockfile (`WEBPOD_COMPAT=0`: not;
   `docs/host-exec.md`, "Package adjustments").
+
+## v0.2.5 (2026-12-03)
+
+A fix release for slow networks and for bytes from 0x80 in HTTP and in worker messages. A first
+boot on a slow network failed while the engine downloaded (the host waited 60 s for its channels)
+and booted cold while the boot snapshot did (one request with 30 s to answer), and a snapshot
+download cut short started over; a boot now waits as long as its downloads make progress, and a
+snapshot import goes on from what it stored. Host processes' HTTP parser read header values and
+status lines with bytes from 0x80 to 0x9F as windows-1252 and passed a request target with a raw
+byte from 0x80 to its handler, `v8.deserialize` changed such strings, a typed array over a
+SharedArrayBuffer in a worker_threads message came as a copy (it still does on Firefox), and the
+net Worker dropped header values with such bytes in `pod.fetch` and previews. The engine's
+`engine-worker.js` (not its wasm), the FS Worker, the net Worker, the SDK and host-exec change. Every
+image's boot snapshot is bound to this engine; as every release, memory snapshots are bound to the
+engine build, so v0.2.4's do not resume.
+
+### Fixed
+
+- **A first boot on a slow network**: the engine's download (its wasm and guest package, 29 MB) counted
+  in the 60 s the host waits for the engine's channels: at 0.45 MB/s a first boot failed with `ENGINE_UNAVAILABLE:
+  engine did not report its channels`, and so did the next one, the download cut short having left nothing in the
+  HTTP cache. The engine Worker downloads both itself now (the wasm compiled as it streams in) and reports their
+  progress; the deadline counts from the end of the download, which fails only when it makes no progress for
+  `engine.downloadStallMs` (default 30 s), saying how far it got: `downloading the engine (12.3 / 28.8 MB) made no
+  progress for 30 s`. A download that fails says which asset and why (`engine wasm <url>: HTTP 503`). With this
+  release's engine (`engine-worker.js`); with an older one the deadline counts from the boot, as before.
+
+- **A boot snapshot on a slow network**: its import was one FS Worker request with 30 s to answer; the
+  node image's (27 MB) takes 60 s at 0.45 MB/s, so the pod booted cold after 30 s, and the next visit downloaded it
+  all again (or booted cold for good, the cold boot having written the data disk). The import fails now only when the
+  FS Worker's downloads make no progress for `engine.downloadStallMs`, saying how much came (`fetch-boot-snapshot:
+  its download made no progress for 30 s (12.3 MB downloaded)`), and one that has taken 5 s stores the RAM it
+  downloaded as it arrives (in ranges of 1 MiB, the next one asked for as each comes in): an import cut short leaves
+  it to the next one, which downloads only the rest. A cold boot's image reads counted in the 120 s the host waits for
+  the agent's hello (`engine.bootTimeoutMs`); it waits on past them while the FS Worker downloads. The FS Worker
+  reports its downloads as `{ type: "download", bytes }`.
+
+- **Host processes: HTTP header values and status lines with bytes from 0x80 to 0x9F**:
+  host mode's HTTP parser read the request and status lines and header values as windows-1252 (TextDecoder's
+  "latin1"), not one char per byte as node does: a header value, a reason phrase or a Content-Disposition
+  `filename=` with UTF-8 as it is ("€" e2 82 ac, "—" e2 80 94) came out as other chars and did not come back through
+  `Buffer.from(v, 'latin1')`. Each byte is one char now, as in node.
+
+- **Host processes: a request target with a raw byte from 0x80, a tab or a form feed gets 400, as from node**: node 22's HTTP parser (llhttp 9), and so the guest's node, refuses such a request
+  (`clientError` with `HPE_INVALID_URL`; 400 Bad Request without a listener), with `insecureHTTPParser` too; a host
+  process's server passed it to its handler, its URL garbled. It answers as node's now. Browsers, `fetch()`, undici
+  and the usual clients percent-encode a URL and see no change; a client that sends raw UTF-8 in a path (an unencoded
+  URL in curl, `http.request` with a latin1 path) gets the 400 any node 22 server gives it: percent-encode it
+  (`encodeURI`).
+
+- **Host processes: `v8.deserialize` gives strings back as they were**: a one-byte
+  string's bytes from 0x80 to 0x9F came back as other chars (windows-1252: "\x80\x85\x9f" as "€…Ÿ") and a lone
+  surrogate as U+FFFD, in every `v8.deserialize` of host processes: worker_threads messages, child_process's
+  advanced serialization, `v8.deserialize` itself. They are the bytes' and code units' chars now, as V8's.
+
+- **Host processes: a typed array over a SharedArrayBuffer in a worker_threads message is shared**:
+  such a view (an `Int32Array` for `Atomics`, a `DataView`) came to the other thread as a copy of plain memory, so
+  what one thread stored the other never saw. It shares the memory now, as node's, but on Firefox, where it is still
+  a copy (Firefox delivers a SharedArrayBuffer over a MessagePort between Workers only sometimes).
+
+- **`pod.fetch` and previews: header values and reason phrases with a byte from 0x80**: the net Worker
+  decoded a guest server's header values as UTF-8, so one with a byte from 0x80 (a `Content-Disposition`'s
+  `filename="..."` in UTF-8 as it is, a latin1 value) was no ByteString: `pod.fetch` and the preview worker dropped
+  it without a word, and a reason phrase with one came as an empty `statusText`; a page's header value went to the
+  guest as its chars' UTF-8, and so did the guest's HTTP clients' through `fetch()`. Values and reason phrases cross
+  as ByteStrings now, one char per byte, as a browser's `fetch()` has them; a Chromium preview gets what Chromium's
+  service worker makes of them.
+
+### Known issues
+
+- **Host processes: a react-router 7 build with tailwind 4 fails**, as in 0.2.4: tailwind's
+  `@tailwindcss/oxide` scans in napi-rs threads, whose wasm 0.2's host processes do not start
+  ("Invalid wasm source" in a thread): `react-router build` exits 1 with an incomplete
+  `build/client`. 0.3.0 runs it; `WEBPOD_NODE=guest` runs the build in the guest.
+- **A data disk of 2 GiB in memory fails**: with `dataBackend: "memory"`, or in a second tab
+  with `onConflict: "ephemeral"`, a 2 GiB data disk (the Vite plugin's default size) is one
+  allocation past wasm32's limit, and the FS Worker fails at its start. The default
+  `onConflict: "fail"` is not affected; a smaller `dataSize` avoids it; 0.3.0 has the fix.
 
 ## v0.2.4 (2026-12-03)
 
