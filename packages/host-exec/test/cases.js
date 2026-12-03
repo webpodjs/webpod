@@ -261,6 +261,8 @@ export const cases = [
   { name: "v8-serialize-unplain", args: ["-e", "const v8 = require('v8'); (function () { try { v8.serialize(arguments); console.log('cloned') } catch (e) { console.log(e.name, e.message) } })(1, 2); const e = new Error('x'); Object.setPrototypeOf(e, Object.prototype); const b = v8.deserialize(v8.serialize(e)); console.log(Object.prototype.toString.call(b), b.message); try { v8.serialize(new WeakMap()) } catch (x) { console.log(x.name, x.message, /\\n    at /.test(x.stack)) }"], stdout: "Error #<Object> could not be cloned.\n[object Error] x\nError #<WeakMap> could not be cloned. true\n" },
   // ---- exit codes ----
   { name: "exit-code", args: ["-e", "process.exit(3)"], code: 3 },
+  // nothing runs after process.exit(), whenever the controller ends the Worker (the SDK's: a child's after its parent heard)
+  { name: "exit-stops-program", files: { "child.js": "const fs = require('fs');\nfs.writeFileSync('before', '');\nprocess.exit(3);\nfs.writeFileSync('after', '');\n", "main.js": "const fs = require('fs'), r = require('child_process').spawnSync(process.execPath, ['child.js']);\nsetTimeout(() => console.log(r.status, fs.existsSync('before'), fs.existsSync('after')), 300);\n" }, args: ["main.js"], stdout: "3 true false\n" },
   { name: "exit-code-property", args: ["-e", "process.exitCode = 4; setTimeout(() => console.log('later'), 10)"], stdout: "later\n", code: 4 },
   { name: "exit-throw", args: ["-e", "throw new Error('boom')"], code: 1, stderr: /Error: boom/ },
   { name: "exit-rejection", args: ["-e", "Promise.reject(new TypeError('nope'))"], code: 1, stderr: /TypeError: nope/ },

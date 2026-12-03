@@ -190,7 +190,13 @@ export const impls = {
       memoryUsage: (a) => { a[0] = 64e6; a[1] = 32e6; a[2] = 16e6; a[3] = 0; a[4] = 0; },
       rss: () => 64e6,
       _rawDebug: (s) => ctx.host.write(2, s + "\n"),
-      reallyExit: (code) => { ctx.loop.exiting = true; ctx.host.exit(code); },
+      // Nothing of the program runs after it, as in node (the code after a process.exit() went on until the controller
+      // ended the Worker: a tool's launcher that exited 75 started the tool).
+      reallyExit: (code) => {
+        ctx.loop.exiting = true;
+        ctx.host.exit(code);
+        for (const stop = new Int32Array(new SharedArrayBuffer(4)); ; ) Atomics.wait(stop, 0, 0);
+      },
       // process.execve (node 22.15): the program in this process's place, as near as a host process gets: run as a
       // child on this process's stdio (spawnSync, routed as any child: a native executable's substitute too), then
       // this process ends as it ended, and nothing of its own runs after (TS 7's bin/tsc execs its executable).
