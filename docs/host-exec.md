@@ -596,6 +596,10 @@ The task that closes one updates this list when it is merged:
   relay), a hop more. Firefox and WebKit lose a `MessagePort`'s messages on their way to it when it is sent on to
   another thread: there every worker_threads message that is not in a port's mailbox (one with a
   `SharedArrayBuffer`, a port, or bigger than 16 MiB) goes that way, slower while the page's main thread is busy.
+  Such messages wait in the Worker of the thread the port's end was in when they came: a thread that sends the port
+  on and then stops before it took them (it calls `process.exit()`, `terminate()` stops it, or its process's end)
+  loses them, and the port's later messages wait for them. A thread that ends by itself (its last callback done)
+  passes them on first; Chromium sends none that way.
 - WebKit keeps about 15 shared WebAssembly Memories alive at once in a page when their maximum is 4 GiB (65,536
   pages, napi-rs wasm addons': one per addon in each process that loads it, which its threads share), more with a
   smaller maximum: 17 at 3 GiB, 22 at 2 GiB, 36 at 1 GiB, 64 at 512 MiB, 125 at 256 MiB (their initial size does not
