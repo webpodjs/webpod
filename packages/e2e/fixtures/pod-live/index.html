@@ -10,6 +10,8 @@
   // (another site, http://127.0.0.1:4178), the FS Worker passed as data. &host=1: host node
   // processes (hostExec, packages/host-exec/dist; in this page unless &exec=1). &shares=1: with the FS
   // Worker's host shares (their $HOME and /tmp).
+  // &engine=<manifest url>: another engine (e.g. /slow/300000/engine/engine-manifest.json, a slow network);
+  // &stallMs=<ms>: engine.engineDownloadStallMs; &prepare=0: engine.prepare false (the boot downloads the engine).
   import { Pod, fsWorker } from "/sdk/index.js";
   const q = new URLSearchParams(location.search);
   const out = document.getElementById("out");
@@ -35,7 +37,13 @@
         // Unset with hostExec would be the SDK's own execution origin.
         executionOrigin: exec ?? false,
         memory: "512MiB",
-        engine: { manifestUrl: "/engine/engine-manifest.json", fs, onLog: (l, t) => log(`[engine ${l}] ${t}`) },
+        engine: {
+          manifestUrl: q.get("engine") ?? "/engine/engine-manifest.json",
+          ...(q.has("stallMs") ? { engineDownloadStallMs: Number(q.get("stallMs")) } : {}),
+          ...(q.get("prepare") === "0" ? { prepare: false } : {}),
+          fs,
+          onLog: (l, t) => log(`[engine ${l}] ${t}`),
+        },
         hostExec,
       });
       window.__pod = pod;

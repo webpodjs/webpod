@@ -9,6 +9,10 @@
 //                     response: pages and Worker scripts (fixtures/pod-csp)
 //   /cross-origin/<path>  iso with CORP cross-origin: a cross-origin iframe of an iso page (pod-frame)
 //
+// /slow/<rate>/<path> (iso) is a slow network: the file at <rate> bytes per second. /slow/stall-<n>/<path>
+// sends a file's first n bytes and then nothing, the connection kept open; /slow/reset-<n>/<path> resets the
+// connection after them. Files of at most n bytes are sent whole.
+//
 // /host-exec/* maps to packages/host-exec (its dist/ and test/; build it first).
 // /sdk/* maps to packages/sdk/dist (build the SDK first), as do /coi-serviceworker.js and
 // /preview-serviceworker.js (root scope). Results posted to
@@ -49,6 +53,28 @@ const MAX_REPORT = 1 << 20;
 function send(res, status, body, headers = {}) {
   res.writeHead(status, { 'Cache-Control': 'no-store', ...headers });
   res.end(body);
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** A 200 response sent as /slow/ says (rate in bytes per second, or stall / reset after n bytes). */
+async function sendSlow(res, body, headers, { rate, stall, reset }) {
+  res.writeHead(200, { 'Cache-Control': 'no-store', 'Content-Length': body.length, ...headers });
+  let closed = false;
+  res.on('close', () => (closed = true));
+  const cut = stall ?? reset;
+  if (cut === undefined || body.length <= cut) {
+    // 10 writes a second, each waiting for the last to drain.
+    const step = rate ? Math.max(1, Math.round(rate / 10)) : body.length;
+    for (let off = 0; off < body.length && !closed; off += step) {
+      const t = Date.now();
+      await new Promise((r) => res.write(body.subarray(off, off + step), r));
+      if (rate) await sleep(Math.max(0, 100 - (Date.now() - t)));
+    }
+    return res.end();
+  }
+  await new Promise((r) => res.write(body.subarray(0, cut), r));
+  if (reset !== undefined) res.socket?.destroy();
 }
 
 async function isFile(p) {
@@ -123,6 +149,13 @@ export function createStaticHandler({ roots, sdkDist, prefixes = {} }) {
 
       let path = decodeURIComponent(url.pathname);
       let headers = ISOLATION;
+      let slow;
+      const s = /^\/slow\/(?:(\d+)|stall-(\d+)|reset-(\d+))(\/.*)$/.exec(path);
+      if (s) {
+        const n = (v) => (v === undefined ? undefined : Number(v));
+        slow = { rate: n(s[1]), stall: n(s[2]), reset: n(s[3]) };
+        path = s[4];
+      }
       const mode = Object.keys(MODES).find((m) => path === '/' + m || path.startsWith('/' + m + '/'));
       if (mode) {
         path = path.slice(mode.length + 1) || '/';
@@ -144,6 +177,7 @@ export function createStaticHandler({ roots, sdkDist, prefixes = {} }) {
         return send(res, 206, body, { 'Content-Type': type, 'Accept-Ranges': 'bytes', 'Content-Range': `bytes ${start}-${end}/${size}`, ...headers });
       }
       const body = req.method === 'HEAD' ? '' : await readFile(file);
+      if (slow && body.length) return await sendSlow(res, body, { 'Content-Type': type, ...headers }, slow);
       return send(res, 200, body, { 'Content-Type': type, 'Accept-Ranges': 'bytes', ...headers });
     } catch (err) {
       return send(res, 500, String(err?.message ?? err) + '\n');
