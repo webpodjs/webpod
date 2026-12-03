@@ -336,6 +336,29 @@ function clearOf(paths, read) {
   return replays.clear(paths, read);
 }
 
+/**
+ * The guest's 9P batches on the workspace with an exclusive create (Tlcreate with O_EXCL: how the agent makes a
+ * deleted path again to replay its delete) being answered now (guestInFlight), and a promise that none is
+ * (guestIdle). A host request that reaches a path by name is decided on (replays.js) with none on its way: such a
+ * batch is answered and its changes taken first, so that the replay it begins is seen before the host's request
+ * goes, and nothing the guest sends later goes before it (one queue for both: P9Server's fifo).
+ */
+let guestInFlight = 0, guestIdleWaiters = [];
+const guestIdle = () => (guestInFlight ? new Promise((resolve) => guestIdleWaiters.push(resolve)) : undefined);
+/** Tlcreate with O_EXCL. */
+function createsExclusive(msg) {
+  if (msg[4] !== 14 || msg.length < 13) return false;
+  const dv = new DataView(msg.buffer, msg.byteOffset, msg.byteLength);
+  const at = 13 + dv.getUint16(11, true);
+  return msg.length >= at + 4 && (dv.getUint32(at, true) & 0o200) !== 0;
+}
+
+/** Resolves once no replay of an entry of the directories `dirs` is pending (replays.js clearChildren). */
+function clearChildrenOf(dirs) {
+  flushEvents();
+  return replays.clearChildren(dirs);
+}
+
 async function onInit(m) {
   if (typeof m.constrained === "boolean") constrainedHint = m.constrained;
   const t0 = performance.now();
@@ -597,27 +620,33 @@ async function prefetch(url) {
 /** An Rlerror reply, and its errno (0: none). */
 const isError = (reply) => reply instanceof Uint8Array && reply[4] === 7;
 const errnoOf = (reply) => (isError(reply) && reply.length >= 11 ? new DataView(reply.buffer, reply.byteOffset).getUint32(7, true) : 0);
-const ENOENT = 2, ENOTEMPTY = 39;
-/** What a replay in the guest fails a by-name request with for a moment (retryReplayed). */
-const replayFailed = (msg, reply) => BY_NAME.has(msg[4]) && (errnoOf(reply) === ENOENT || errnoOf(reply) === ENOTEMPTY);
+const ENOENT = 2, EEXIST = 17, ENOTEMPTY = 39;
+/** By-name requests that make a path: lcreate, symlink, mknod, link, mkdir. */
+const MAKES = new Set([14, 16, 18, 70, 72]);
+/**
+ * What a replay in the guest fails a by-name request with for a moment (retryReplayed): ENOENT (its path renamed
+ * away), EEXIST (a path made again by the replay of its delete, which a create meets), ENOTEMPTY (an entry of a
+ * directory being removed, or renamed over, there for a moment: a deleted path made again, a file linked back while
+ * its temporary name is there too). node's rimraf removes a directory first, so most ENOTEMPTYs are its own.
+ */
+const replayFailed = (msg, reply) => {
+  if (!BY_NAME.has(msg[4])) return false;
+  const e = errnoOf(reply);
+  return e === ENOENT || e === ENOTEMPTY || (e === EEXIST && MAKES.has(msg[4]));
+};
+/** What a request that failed so waits for: the replays on its paths (ENOENT, EEXIST), or of their entries (ENOTEMPTY). */
+const gateOf = (paths, errno) => (errno === ENOTEMPTY ? clearChildrenOf(paths) : clearOf(paths, true));
 /** How often one request goes again, each time after a replay it waited for (the guest replays one path at a time). */
 const REPLAY_RETRIES = 16;
 
-/** Tunlinkat with AT_REMOVEDIR: a directory's removal, which fails (ENOTEMPTY) while a deleted path under it is made again. */
-function removesDir(msg) {
-  if (msg[4] !== 76 || msg.length < 13) return false;
-  const dv = new DataView(msg.buffer, msg.byteOffset, msg.byteLength);
-  const at = 13 + dv.getUint16(11, true);
-  return msg.length >= at + 4 && (dv.getUint32(at, true) & 0x200) !== 0;
-}
-
 /**
  * A host batch's by-name request answered ENOENT because the guest had just begun to replay its path (its rename to
- * <path>.~wp was queued ahead of the request, or answered and not yet seen), or ENOTEMPTY because the replay of a
- * delete under the directory made the deleted path again for a moment (rmdir, a rename over the directory: npm ci's
- * removal of node_modules while a guest process watches the project): once that replay is done (on the path, or under
- * or above it), it goes again, and so do the batch's requests after it that failed (on it, maybe); a failed request
- * changed nothing, and a batch's requests are concurrent anyway. Only these errors cost anything here.
+ * <path>.~wp was queued ahead of the request, or answered and not yet seen), EEXIST because the replay of the path's
+ * delete has made it again for a moment (a create of it: npm ci writing a file it removed), or ENOTEMPTY because such a
+ * path is under the directory (rmdir, a rename over the directory: npm ci's removal of node_modules while a guest
+ * process watches the project): once that replay is done, it goes again, and so do the batch's requests after it that
+ * failed (on it, maybe); a failed request changed nothing, and a batch's requests are concurrent anyway. Only these
+ * errors cost anything here, and an ENOTEMPTY only while one of the directory's entries is being replayed.
  */
 async function retryReplayed(view, batch, replies) {
   const first = replies.findIndex((r, i) => replayFailed(batch[i], r));
@@ -631,7 +660,7 @@ async function retryReplayed(view, batch, replies) {
     for (let n = 0; n < REPLAY_RETRIES && replayFailed(batch[i], replies[i]); n++) {
       // No paths: its fid is gone (clunked later in the batch, or by a request that failed): nothing to wait for.
       const reach = await view.p9Paths(batch[i]);
-      const gate = reach && clearOf(reach.paths, errnoOf(replies[i]) === ENOENT);
+      const gate = reach && gateOf(reach.paths, errnoOf(replies[i]));
       if (!gate) break;
       await gate;
       retried = true;
@@ -679,20 +708,28 @@ async function attachHost(m, sh) {
     return;
   }
   pumps.push(pump(client, m.memory, m.fromEngine, m.toEngine, async (batch) => {
+    // The guest's changes first (guestIdle): a replay it has just begun (a deleted path made again, which a host
+    // process must not open and write: the agent removes it after) makes this batch take the replays' way.
+    await guestIdle();
+    flushEvents();
     let replies;
     if (!replays.busy) replies = await Promise.all(batch.map((msg) => view.p9Fast(msg)));
     else {
       // The guest replays page and host changes for its watchers (replays.js): a created file is
       // renamed away to <path>.~wp for a moment, where the host's lookups find it (P9Server), and a
       // deleted path is created again for a moment. One at a time, a request that changes a path
-      // being replayed by name, or looks up one whose delete is, waits for that replay (clearOf); a directory's
-      // removal, for one under it too (a deleted path made again there).
+      // being replayed by name, or looks up one whose delete is, waits for that replay (clearOf).
       replies = [];
       for (const msg of batch) {
-        const reach = replays.busy && BY_NAME.has(msg[4]) ? await view.p9Paths(msg) : undefined;
-        const wait = reach && (!reach.read || reach.paths.some((p) => replays.pendingType(p) === "delete"));
-        const gate = wait && clearOf(reach.paths, !removesDir(msg));
-        if (gate) await gate;
+        // Decided with no guest batch on its way, and sent right after (guestIdle).
+        for (let gate = true; gate || guestInFlight; ) {
+          await guestIdle();
+          const reach = replays.busy && BY_NAME.has(msg[4]) ? await view.p9Paths(msg) : undefined;
+          if (guestInFlight) continue;
+          const wait = reach && (!reach.read || reach.paths.some((p) => replays.pendingType(p) === "delete"));
+          gate = wait && clearOf(reach.paths, true);
+          if (gate) await gate;
+        }
         replies.push(await view.p9Fast(msg));
       }
     }
@@ -742,11 +779,21 @@ function onAttach(m) {
     if (!workspace) throw new Error("attach webpod-ws: workspace disabled in init");
     pumps.push(pump(id, m.memory, m.fromEngine, m.toEngine, async (batch) => {
       guestMounted = true;
-      // p9Fast answers most requests synchronously; the others (OPFS calls that wait) as promises.
-      const replies = await Promise.all(batch.map((msg) => workspace.p9Fast(msg)));
-      // A replay may just have finished; host sessions see the guest's changes at once.
-      if (replays.busy || hosts.size) flushEvents();
-      return replies;
+      const making = hosts.size > 0 && batch.some(createsExclusive);
+      if (making) guestInFlight++;
+      try {
+        // p9Fast answers most requests synchronously; the others (OPFS calls that wait) as promises.
+        const replies = await Promise.all(batch.map((msg) => workspace.p9Fast(msg)));
+        // A replay may just have finished; host sessions see the guest's changes at once.
+        if (replays.busy || hosts.size) flushEvents();
+        return replies;
+      } finally {
+        if (making && --guestInFlight === 0) {
+          const waiting = guestIdleWaiters;
+          guestIdleWaiters = [];
+          for (const resolve of waiting) resolve();
+        }
+      }
     }));
   } else if (id === "webpod-root" || id === "webpod-data") {
     const tx = new RingProducer(m.memory, m.toEngine);
