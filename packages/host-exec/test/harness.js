@@ -7,7 +7,7 @@ import { PipeWriter } from "../dist/pipe.js";
 import { udpPorts } from "../dist/udp-socket.js";
 
 // 2 MiB rings: a write of msize (512 KiB) bytes fits (as the SDK's host sessions).
-const CAP = 2 << 20, REQ = 0, REP = 256 + CAP, GEN = 2 * (256 + CAP), CTL = 16 << 20;
+const CAP = 1 << 20, REQ = 0, REP = 256 + CAP, GEN = 2 * (256 + CAP), CTL = 16 << 20;
 // A process's ctl as the SDK's controller has it: 1 MiB after its header to start with, growable up to CTL (its
 // syncBufferBytes).
 const CTL_START = 1 << 20;

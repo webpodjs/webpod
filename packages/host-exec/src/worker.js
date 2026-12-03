@@ -372,7 +372,7 @@ async function boot(m) {
     const pipeline = opt.pipeline !== false;
     const vfs = new P9Vfs({
       call, prefix, errname: (e) => errmap.get(-e)?.[0], creds: () => ({ uid: host.uid, gid: host.gid, umask: host.umask }), dev: Number.isInteger(dev) ? dev : 0x9f9 + index,
-      msize: opt.msize ?? 512 << 10, gen: typeof s.gen === "number" ? new Int32Array(s.memory, s.gen, 1) : null, serverAppend: s.append === true,
+      msize: Math.min(opt.msize ?? 512 << 10, tx.maxMessageLen & ~63), gen: typeof s.gen === "number" ? new Int32Array(s.memory, s.gen, 1) : null, serverAppend: s.append === true,
       ...(pipeline ? { post, drain, ...(asyncBatches ? { whenDrained } : {}) } : {}),
     });
     // eventSeq: an Int32 the server increments before it posts an events message, whose seq is the new value. A watch

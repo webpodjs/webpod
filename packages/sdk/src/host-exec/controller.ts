@@ -958,7 +958,8 @@ export class HostExecController implements HostExecSide {
         ...(tree ? { tree } : {}),
         ...(sources ? { sources } : {}),
         ...(net ? { net } : {}),
-        ...(this.#o.workerOptions ? { options: this.#o.workerOptions } : {}),
+        // msize: what the sessions' rings take (a ring's largest message is half of it, less 4: 1 MiB rings)
+        options: { ...this.#o.workerOptions, msize: Math.min(Number(this.#o.workerOptions?.msize ?? DEFAULT_MSIZE), ...[session, ...shareSessions].map((s) => ringMessageMax(s.memory, s.req))) },
         ...(thread ? { thread } : {}),
         ...(wasi ? {} : { wasi: true }),
       },
@@ -1739,6 +1740,14 @@ function base64(u: Uint8Array): string {
   let s = "";
   for (let i = 0; i < u.length; i += 0x2000) s += String.fromCharCode(...u.subarray(i, i + 0x2000));
   return btoa(s);
+}
+
+/** host-exec's msize, where the rings take it. */
+const DEFAULT_MSIZE = 512 << 10;
+/** The largest message of the ring at `offset` of `memory` (abi's ring: half its capacity, less 4), by 64 bytes. */
+function ringMessageMax(memory: SharedArrayBuffer, offset: number): number {
+  const cap = memory.byteLength >= offset + 16 ? Atomics.load(new Int32Array(memory, offset, 4), 2) >>> 0 : 0;
+  return cap >= 256 && (cap & (cap - 1)) === 0 ? (cap / 2 - 4) & ~63 : Infinity;
 }
 
 /** What a Worker's ctl holds to start with, after its header. */
