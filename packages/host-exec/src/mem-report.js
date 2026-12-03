@@ -43,10 +43,17 @@ function memoryLimits(bytes) {
   } catch { return null; }
 }
 
-// The package (or script) of the first frame of the stack that is not host-exec's own or node's.
+// The package (or script) of the first frame of the stack that is not host-exec's own or node's. Null when the stack
+// cannot tell, or reading it fails: it runs the program's Error.prepareStackTrace (source-map-support, bundlers), which
+// may throw; what a program makes must not fail for this report.
 const OURS = /\/(?:worker|host-node|node-ref|mem-report|wasm-gc|pipe|p9-vfs|net-client|substitutes|spawn-route)\.js$/;
 function callerLabel() {
-  const stack = String(new Error().stack ?? "");
+  let stack;
+  try {
+    stack = String(new Error().stack ?? "");
+  } catch {
+    return null;
+  }
   for (const line of stack.split("\n").slice(1)) {
     const t = line.trim();
     let url = t.endsWith(")") ? t.slice(t.lastIndexOf("(") + 1, -1) : t.startsWith("at ") ? t.slice(3) : t.slice(t.indexOf("@") + 1);
@@ -74,8 +81,14 @@ function addMemory(m, origin, label, limits) {
   byMemory.set(m, e);
   entries.push(e);
 }
+// What the registry records never changes what the program gets: a failure to record is left out of the report.
+const quietly = (f) => {
+  try {
+    f();
+  } catch {}
+};
 function tagModule(mod, bytes, label) {
-  if (Mod && mod instanceof Mod && !modules.has(mod)) modules.set(mod, { label: label ?? null, limits: bytes ? memoryLimits(bytes) : null });
+  quietly(() => Mod && mod instanceof Mod && !modules.has(mod) && modules.set(mod, { label: label ?? null, limits: bytes ? memoryLimits(bytes) : null }));
   return mod;
 }
 // A module host-exec compiled or was handed (the controller's shared Modules): its label, as its key names it.
@@ -86,6 +99,9 @@ export function labelModule(mod, key) {
   else modules.set(mod, { label: keyLabel(key), limits: null });
 }
 function instanceMemories(inst, mod, imports) {
+  quietly(() => instanceMemoriesOf(inst, mod, imports));
+}
+function instanceMemoriesOf(inst, mod, imports) {
   const info = modules.get(mod) ?? null, label = info?.label ?? null;
   const limits = info?.limits ?? [], own = limits.filter((l) => !l.imported), imp = limits.filter((l) => l.imported);
   for (const v of Object.values(inst?.exports ?? {})) if (v instanceof Mem) addMemory(v, "instance", label, own.shift());
@@ -104,7 +120,7 @@ export function installMemRegistry() {
   const MemoryP = new Proxy(Mem, {
     construct(t, args, nt) {
       const m = Reflect.construct(t, args, nt), d = args[0] ?? {};
-      addMemory(m, "new", callerLabel(), { initial: Number(d.initial ?? d.minimum ?? 0), maximum: d.maximum === undefined ? null : Number(d.maximum) });
+      quietly(() => addMemory(m, "new", callerLabel(), { initial: Number(d.initial ?? d.minimum ?? 0), maximum: d.maximum === undefined ? null : Number(d.maximum) }));
       return m;
     },
     get: (t, k, r) => (k === "webpodMem" ? true : Reflect.get(t, k, r)),
@@ -115,8 +131,10 @@ export function installMemRegistry() {
     instantiate(source, imports, ...rest) {
       const label = callerLabel();
       return inst.call(W, source, imports, ...rest).then((r) => {
-        if (r instanceof Inst) instanceMemories(r, source, imports);
-        else { tagModule(r.module, source, label); instanceMemories(r.instance, r.module, imports); }
+        quietly(() => {
+          if (r instanceof Inst) instanceMemories(r, source, imports);
+          else { tagModule(r.module, source, label); instanceMemories(r.instance, r.module, imports); }
+        });
         return r;
       });
     },
