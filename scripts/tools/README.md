@@ -95,8 +95,9 @@ ports are the pod's).
 - **`common/webpod-wasix-*.c`** (`libwebpod-wasix.a`, `$WEBPOD_WASIX_LIBS`): for a program of wasix-lite (host-exec's
   runner of WASIX's `wasix_32v1` subset, docs/design/wasix-lite.md), what WASI preview 1 lacks on its imports:
   `dup`, `dup2`, `dup3`, `pipe`, `pipe2`, `fcntl`'s fd flags and `F_DUPFD`; `getpid`, `getppid`, `getuid` and the
-  other ids (root's), a `chdir` the runner follows; `signal`, `sigaction`, `sigprocmask`, `raise`, `kill`, `alarm`, `setitimer` (the runner calls
-  the export `__wasm_signal`); `poll` (a pipe without a reader is POLLOUT | POLLERR) and sleeping (EINTR) as Linux;
+  other ids (root's), a `chdir` the runner follows; `signal`, `sigaction`, `sigprocmask`, `pthread_sigmask`, `raise`,
+  `kill`, `alarm`, `setitimer` (the runner calls the export `__wasm_signal`); `poll` (a pipe without a reader is
+  POLLOUT | POLLERR) and sleeping (EINTR) as Linux;
   `posix_spawn`, `posix_spawnp` (the child starts in `getcwd()`; its file actions; what is ignored stays ignored),
   `waitpid`, `wait`, `system` and `popen` (`/bin/sh -c`: the guest's shell) on the runner's spawn route;
   `socket`, `bind`, `listen`, `accept`, `accept4`, `connect`, `send`, `recv`, `sendto`, `recvfrom`, `shutdown`,
