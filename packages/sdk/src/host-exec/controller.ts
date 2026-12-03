@@ -139,7 +139,10 @@ export interface HostExecOptions {
   gid?: number;
   /** Bytes of a process's stdin pipe (a power of two). Default 64 KiB. */
   stdinBytes?: number;
-  /** Bytes for a spawnSync child's output. Default 16 MiB. */
+  /**
+   * Bytes of a synchronous answer at most (a spawnSync child's output, a WebCrypto result, an asset). Default 16 MiB. A
+   * Worker's ctl starts at 1 MiB and grows to what an answer needs, up to this.
+   */
   syncBufferBytes?: number;
   /** stdin kept to replay when a process falls back to the guest before reading it. Default 1 MiB. */
   replayBytes?: number;
@@ -933,7 +936,7 @@ export class HostExecController implements HostExecSide {
     const url = wasi ? wasiWorkerUrl(this.#o.workerUrl!) : this.#o.workerUrl!;
     const w = (this.#o.createWorker ?? ((u) => new Worker(u) as unknown as HostWorkerLike))(url);
     // (a wasi Worker's ctl answers a reserve only: its error says why, in a few hundred bytes)
-    const rec: HostWorker = { w, session, shares: shareSessions, identity, ctl: new SharedArrayBuffer(SYNC_HEADER + (wasi ? 4096 : (this.#o.syncBufferBytes ?? 16 << 20))), dead: false };
+    const rec: HostWorker = { w, session, shares: shareSessions, identity, ctl: newCtl(SYNC_HEADER + (wasi ? 4096 : (this.#o.syncBufferBytes ?? 16 << 20))), dead: false };
     // One of its 9P sessions failed in the FS Worker: the process ends (exit 70), the Worker is retired.
     for (const s of all)
       s.onerror = (message) => {
@@ -990,7 +993,8 @@ export class HostExecController implements HostExecSide {
         ...(tree ? { tree } : {}),
         ...(sources ? { sources } : {}),
         ...(net ? { net } : {}),
-        ...(this.#o.workerOptions ? { options: this.#o.workerOptions } : {}),
+        // msize: what the sessions' rings take (a ring's largest message is half of it, less 4: 1 MiB rings)
+        options: { ...this.#o.workerOptions, msize: Math.min(Number(this.#o.workerOptions?.msize ?? DEFAULT_MSIZE), ...[session, ...shareSessions].map((s) => ringMessageMax(s.memory, s.req))) },
         ...(thread ? { thread } : {}),
         ...(wasi ? {} : { wasi: true }),
       },
@@ -1789,10 +1793,54 @@ function base64(u: Uint8Array): string {
   return btoa(s);
 }
 
+/** host-exec's msize, where the rings take it. */
+const DEFAULT_MSIZE = 512 << 10;
+/** The largest message of the ring at `offset` of `memory` (abi's ring: half its capacity, less 4), by 64 bytes. */
+function ringMessageMax(memory: SharedArrayBuffer, offset: number): number {
+  const cap = memory.byteLength >= offset + 16 ? Atomics.load(new Int32Array(memory, offset, 4), 2) >>> 0 : 0;
+  return cap >= 256 && (cap & (cap - 1)) === 0 ? (cap / 2 - 4) & ~63 : Infinity;
+}
+
+/** What a Worker's ctl holds to start with, after its header. */
+const CTL_BYTES = 1 << 20;
+/** (ES2024's growable SharedArrayBuffer: not in this build's lib) */
+type GrowableSab = SharedArrayBuffer & { readonly growable?: boolean; readonly maxByteLength?: number; grow?(n: number): void };
+
+/**
+ * A Worker's ctl: CTL_BYTES, growable up to `max` for an answer that needs more (ctlRoom), where the browser has
+ * growable SharedArrayBuffers; else all of `max`. JavaScriptCore lets a Worker make garbage in proportion to its heap and
+ * the buffers it holds (a SharedArrayBuffer's whole length, touched or not: ctl was 16 MiB in every host Worker);
+ * a growable one counts as long as it is.
+ */
+function newCtl(max: number): SharedArrayBuffer {
+  const start = SYNC_HEADER + CTL_BYTES;
+  if (max <= start) return new SharedArrayBuffer(max);
+  try {
+    const sab = new (SharedArrayBuffer as unknown as new (n: number, o: { maxByteLength: number }) => GrowableSab)(start, { maxByteLength: max });
+    if (sab.growable && sab.maxByteLength === max) return sab;
+  } catch {
+    // (no growable SharedArrayBuffer here)
+  }
+  return new SharedArrayBuffer(max);
+}
+
+/** Whether ctl has room for an answer of `bytes` after its header: a growable ctl grows (by MiBs, to its maximum at most). */
+function ctlRoom(ctl: SharedArrayBuffer, bytes: number): boolean {
+  const need = SYNC_HEADER + bytes, g = ctl as GrowableSab;
+  if (need <= ctl.byteLength) return true;
+  if (!g.growable || !g.grow || need > (g.maxByteLength ?? 0)) return false;
+  try {
+    g.grow(Math.min(g.maxByteLength!, Math.ceil(need / CTL_BYTES) * CTL_BYTES));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** A listen's, unix-listen's or crypto's answer, for the Worker blocked on ctl; false when it does not fit. */
 function writeCtl(ctl: SharedArrayBuffer, res: ListenResult | UnixListenResult | CryptoResult | KillResult | WhichResult | UdpBindResult | ReserveResult): boolean {
   const json = te.encode(JSON.stringify(res));
-  if (SYNC_HEADER + 4 + json.length > ctl.byteLength) return false;
+  if (!ctlRoom(ctl, 4 + json.length)) return false;
   new DataView(ctl).setUint32(SYNC_HEADER, json.length, true);
   new Uint8Array(ctl, SYNC_HEADER + 4).set(json);
   const i = new Int32Array(ctl, 0, 2);
@@ -1806,7 +1854,7 @@ function writeCtl(ctl: SharedArrayBuffer, res: ListenResult | UnixListenResult |
 function writeAsset(ctl: SharedArrayBuffer, res: AssetResult, bytes?: Uint8Array): boolean {
   const json = te.encode(JSON.stringify(res));
   const total = 4 + json.length + (bytes?.length ?? 0);
-  if (SYNC_HEADER + total > ctl.byteLength) return false;
+  if (!ctlRoom(ctl, total)) return false;
   const u8 = new Uint8Array(ctl, SYNC_HEADER);
   new DataView(ctl).setUint32(SYNC_HEADER, json.length, true);
   u8.set(json, 4);
@@ -1823,7 +1871,7 @@ function writeSync(ctl: SharedArrayBuffer, res: SyncResult, segs: [number, Uint8
   res.segs = out.map(([k, b]) => [k, b.length]);
   let json = te.encode(JSON.stringify(res));
   const total = 4 + json.length + out.reduce((t, [, b]) => t + b.length, 0);
-  if (total > ctl.byteLength - SYNC_HEADER) {
+  if (!ctlRoom(ctl, total)) {
     res.error = ENOBUFS;
     res.segs = [];
     out = [];
