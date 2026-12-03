@@ -1650,6 +1650,29 @@
         "pg_dump",
         "--version"
       ]
+    },
+    {
+      "name": "many-rows-pipe",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15508",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15508
+      },
+      "cmd": [
+        "psql",
+        "-X",
+        "-A",
+        "-c",
+        "select g as n, md5(g::text) as h from generate_series(1, 50000) g"
+      ]
     }
   ]
 }

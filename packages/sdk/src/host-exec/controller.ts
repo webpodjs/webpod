@@ -6,7 +6,7 @@ import type { BackendProcess, BackendSpawnRequest, ExitStatus, PodBackend, Signa
 import { SIGNAL_NUMBERS } from "../types.js";
 import { PipeWriter, createPipe } from "./pipe.js";
 import { hostPreflight } from "./preflight.js";
-import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, type HostIdentity, type HostMemWorkerReport, type HostSession, type KillResult, type ListenResult, OUT_WINDOW, outCredit, outTaken, outUntaken, type ProcessReport, PROTOCOL, type ReserveResult, SYNC_HEADER, type SyncResult, type UdpBindResult, type UdpToWorker, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
+import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, HOST_CHUNKS, type HostIdentity, type HostMemWorkerReport, type HostSession, type KillResult, type ListenResult, OUT_WINDOW, outCredit, outTaken, outUntaken, type ProcessReport, PROTOCOL, type ReserveResult, SYNC_HEADER, type SyncResult, type UdpBindResult, type UdpToWorker, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
 import { type RouteContext, routeTopLevel } from "./route.js";
 import { ShimBridge, treeRoots } from "./shim.js";
 
@@ -90,6 +90,17 @@ export interface HostExecOptions {
   sources?: string | false;
   /** Booted Workers kept ready for the next process. Default 1. */
   pool?: number;
+  /**
+   * Booted Workers kept ready while processes start in a burst: when one started soon after another finds no
+   * booted Worker (it waits for one's start, about 200 ms), up to this many are kept for the next few seconds, and the
+   * pool goes back to `pool` (the others ended) once none was missed for that long. Each idle Worker counts as 32 MB of memoryBudgetMB. Default
+   * 3, 2 on constrained devices (with `pool: 0`, 0); 0: `pool` only.
+   */
+  poolBurst?: number;
+  /** @internal How long a burst lasts after its last miss (ms; POOL_BURST_MS). */
+  poolBurstMs?: number;
+  /** @internal How long after the first Worker's boot the chunks are fetched ahead (ms; CHUNKS_AHEAD_MS). */
+  chunksAheadMs?: number;
   /**
    * Host processes alive at once; more wait for one to exit. Default 8, 6 on constrained devices (with 4, a vite dev
    * server and vitest started next to it left vitest's forks no slot: they timed out). Host processes
@@ -208,6 +219,12 @@ export interface HostExecSide extends PodHostExec {
 }
 
 const DEFAULT_EXEC_PATH = "/usr/local/bin/node";
+/** How long the pool keeps its burst size after the last take that found no booted Worker. */
+const POOL_BURST_MS = 5000;
+/** What an idle booted Worker counts as of memoryBudgetMB while the pool bursts (WebKit: 17-27 MB, Chromium: 10). */
+const IDLE_WORKER_MB = 32;
+/** How long after the first Worker's boot host-node.js's chunks are fetched ahead (once the page is idle too). */
+const CHUNKS_AHEAD_MS = 2000;
 const NPM = "/usr/local/lib/node_modules/npm/bin";
 const DEFAULT_COMMANDS: Record<string, string[]> = { node: [], npm: [`${NPM}/npm-cli.js`], npx: [`${NPM}/npx-cli.js`] };
 // PATH: the node images' (images/<name>/env), with wpm's launchers ($HOME/.webpod/bin and bin-low).
@@ -316,6 +333,14 @@ export class HostExecController implements HostExecSide {
   #pidBase = HOST_PID_BASE;
   readonly #queue: (() => void)[] = [];
   readonly #warm: Promise<HostWorker>[] = [];
+  /** The pooled Workers that have booted (a take of one that has not is a miss). */
+  readonly #ready = new WeakSet<Promise<HostWorker>>();
+  /** The pool's size now: pool, or the burst's after a miss (until #burstTimer). */
+  #poolTarget = 1;
+  #burstTimer: ReturnType<typeof setTimeout> | null = null;
+  #lastTake = -Infinity;
+  #chunksAhead = false;
+  #chunksTimer: ReturnType<typeof setTimeout> | null = null;
   readonly #workers = new Set<HostWorker>();
   readonly #max: number;
   readonly #maxThreads: number;
@@ -370,6 +395,7 @@ export class HostExecController implements HostExecSide {
     this.#max = options.maxProcesses ?? (constrainedDevice() ? 6 : 8);
     this.#maxThreads = options.maxThreads ?? 2 * this.#max;
     this.#memBudget = options.memoryBudgetMB ?? (constrainedDevice() ? 768 : 2048);
+    this.#poolTarget = options.pool ?? 1;
     // The device's cores, but only as many as the worker pools sized by them can start within the limits: jest-worker's
     // cpus - 1 child processes next to jest and npm, piscina's 1.5 x cpus threads.
     this.#cpus = Math.max(1, Math.min(globalThis.navigator?.hardwareConcurrency || 1, this.#max - 2, Math.floor(this.#maxThreads / 2)));
@@ -520,6 +546,9 @@ export class HostExecController implements HostExecSide {
     await this.#announce();
     this.#shim?.close();
     for (const q of this.#queue.splice(0)) q();
+    if (this.#burstTimer) clearTimeout(this.#burstTimer);
+    this.#burstTimer = null;
+    if (this.#chunksTimer) clearTimeout(this.#chunksTimer);
     const warm = this.#warm.splice(0);
     for (const e of [...this.#table.values()]) e.kill("SIGKILL");
     for (const w of [...this.#workers]) this.#retire(w);
@@ -639,6 +668,11 @@ export class HostExecController implements HostExecSide {
     if (identity && !same(identity)) return this.#boot(identity);
     // A few from the pool, then a new one whose failure is the caller's: when every boot fails (the FS Worker cannot
     // open a session), taking the next pooled one and refilling would go on for ever and freeze the page.
+    // A miss right after another take (not the first process, whose Worker may still boot with the pod) is a burst.
+    const now = Date.now();
+    const soon = now - this.#lastTake < (this.#o.poolBurstMs ?? POOL_BURST_MS);
+    this.#lastTake = now;
+    if (soon && (!this.#warm.length || !this.#ready.has(this.#warm[0]))) this.#burst();
     for (let tries = 0; tries < 3 && this.#warm.length > 0; tries++) {
       const p = this.#warm.shift()!;
       this.#fill();
@@ -812,15 +846,38 @@ export class HostExecController implements HostExecSide {
   }
 
   #fill(): void {
-    const pool = this.#o.pool ?? 1;
-    while (this.#enabled && !this.#disposed && this.#warm.length < pool) {
+    while (this.#enabled && !this.#disposed && this.#warm.length < this.#poolTarget) {
       const p = this.#boot();
-      p.catch(() => {});
+      p.then(() => this.#ready.add(p), () => {});
       this.#warm.push(p);
     }
   }
 
-  async #boot(identity = this._identity(), thread?: { tid: number; name: string }): Promise<HostWorker> {
+  /**
+   * A take found no booted Worker: processes start faster than one boots (npm scripts, test workers). The pool keeps
+   * poolBurst for POOL_BURST_MS after the last miss, as far as the memory budget leaves room for idle Workers.
+   */
+  #burst(): void {
+    const pool = this.#o.pool ?? 1;
+    const burst = this.#o.poolBurst ?? (pool === 0 ? 0 : constrainedDevice() ? 2 : 3);
+    const room = Math.floor((this.#memBudget - this.#memUsed) / IDLE_WORKER_MB);
+    const target = Math.max(pool, Math.min(burst, room, this.#max - 1));
+    if (target <= pool || this.#disposed) return;
+    this.#poolTarget = target;
+    if (this.#burstTimer) clearTimeout(this.#burstTimer);
+    this.#burstTimer = setTimeout(() => {
+      this.#burstTimer = null;
+      this.#poolTarget = pool;
+      // The idle Workers past the pool end now (booting ones once booted).
+      for (const p of this.#warm.splice(pool)) void p.then((w) => this.#retire(w), () => {});
+    }, this.#o.poolBurstMs ?? POOL_BURST_MS);
+  }
+
+  /**
+   * A booted Worker: a host node one, else (wasi) one of host-exec's wasi-worker.js next to it, for a wasm child:
+   * the same sessions and tree, no node lib, net or pool.
+   */
+  async #boot(identity = this._identity(), thread?: { tid: number; name: string }, wasi = false): Promise<HostWorker> {
     const sessions = this.#sessions!;
     const client = `h${++this.#clients}`;
     const opened = [sessions.open(client, identity), ...(sessions.shares ?? []).map((s) => s.open(client, identity))];
@@ -828,7 +885,7 @@ export class HostExecController implements HostExecSide {
     let tree: SharedArrayBuffer | ArrayBuffer | undefined;
     let sources: SharedArrayBuffer | undefined;
     try {
-      [all, tree, sources] = await Promise.all([Promise.all(opened), this.#loadTree(), this.#loadSources()]);
+      [all, tree, sources] = await Promise.all([Promise.all(opened), this.#loadTree(), wasi ? undefined : this.#loadSources()]);
     } catch (e) {
       for (const p of opened) void p.then((s) => s.close(), () => {});
       throw e;
@@ -838,9 +895,10 @@ export class HostExecController implements HostExecSide {
       for (const s of all) s.close();
       throw new WebPodError("DISPOSED", "pod has been disposed");
     }
-    const url = this.#o.workerUrl!;
+    const url = wasi ? wasiWorkerUrl(this.#o.workerUrl!) : this.#o.workerUrl!;
     const w = (this.#o.createWorker ?? ((u) => new Worker(u) as unknown as HostWorkerLike))(url);
-    const rec: HostWorker = { w, session, shares: shareSessions, identity, ctl: new SharedArrayBuffer(SYNC_HEADER + (this.#o.syncBufferBytes ?? 16 << 20)), dead: false };
+    // (a wasi Worker's ctl answers a reserve only: its error says why, in a few hundred bytes)
+    const rec: HostWorker = { w, session, shares: shareSessions, identity, ctl: new SharedArrayBuffer(SYNC_HEADER + (wasi ? 4096 : (this.#o.syncBufferBytes ?? 16 << 20))), dead: false };
     // One of its 9P sessions failed in the FS Worker: the process ends (exit 70), the Worker is retired.
     for (const s of all)
       s.onerror = (message) => {
@@ -876,7 +934,7 @@ export class HostExecController implements HostExecSide {
       return { prefix, session: { memory, req, rep, ...(gen !== undefined ? { gen } : {}), ...(eventSeq !== undefined ? { eventSeq } : {}), ...(quiet !== undefined ? { quiet } : {}), ...(append ? { append } : {}) }, ...(s.events ? { events: s.events } : {}) };
     };
     let net: MessagePort | undefined;
-    if (this.#backend.hostNet) {
+    if (this.#backend.hostNet && !wasi) {
       const ch = new MessageChannel();
       this.#backend.hostNet.open(client, ch.port1);
       rec.netId = client;
@@ -899,6 +957,7 @@ export class HostExecController implements HostExecSide {
         ...(net ? { net } : {}),
         ...(this.#o.workerOptions ? { options: this.#o.workerOptions } : {}),
         ...(thread ? { thread } : {}),
+        ...(wasi ? {} : { wasi: true }),
       },
       [...(net ? [net] : []), ...all.flatMap((s) => (s.events ? [s.events] : []))],
     );
@@ -909,7 +968,27 @@ export class HostExecController implements HostExecSide {
       throw new WebPodError("ENGINE_UNAVAILABLE", `host-exec Worker ${url}: ${(e as Error).message}`);
     }
     if (this.#shim) this.#setHostOk(true);
+    this.#fetchChunksAhead();
     return rec;
+  }
+
+  /**
+   * host-node.js's chunks (HOST_CHUNKS), fetched once the first Worker has booted and the page is idle, so a process
+   * that first needs one later (offline too) has it from the page: what host-node.js carried before. Not on
+   * constrained devices: there each is fetched when a process first asks for it.
+   */
+  #fetchChunksAhead(): void {
+    if (this.#chunksAhead || constrainedDevice()) return;
+    this.#chunksAhead = true;
+    this.#chunksTimer = setTimeout(() => {
+      this.#chunksTimer = null;
+      const fetchAll = () => {
+        if (!this.#disposed) for (const name of HOST_CHUNKS) this.#asset(name).catch(() => {});
+      };
+      const g = globalThis as { requestIdleCallback?: (f: () => void, o?: { timeout: number }) => void };
+      if (g.requestIdleCallback) g.requestIdleCallback(fetchAll, { timeout: 10_000 });
+      else fetchAll();
+    }, this.#o.chunksAheadMs ?? CHUNKS_AHEAD_MS);
   }
 
   /** An asset file next to the Worker: only HOST_ASSETS' names, never a URL of the process's. */
@@ -918,8 +997,15 @@ export class HostExecController implements HostExecSide {
     let p = this.#assets.get(name);
     if (!p) {
       p = (async () => {
-        const res = await fetch(new URL(name, new URL(this.#o.workerUrl!, globalThis.location?.href)));
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        // Its URL in the error: a deployment that left the file out says which (the log's warning, the process's).
+        const url = new URL(name, new URL(this.#o.workerUrl!, globalThis.location?.href)).href;
+        let res: Response;
+        try {
+          res = await fetch(url);
+        } catch (e) {
+          throw new Error(`${url}: ${(e as Error).message}`);
+        }
+        if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`);
         return new Uint8Array(await res.arrayBuffer());
       })();
       // A failed request is tried again by the next process that asks.
@@ -1044,6 +1130,8 @@ export class HostExecController implements HostExecSide {
       }
       case "thread":
         return void this.#thread(rec, m).catch((e) => this.#log("warn", `host-exec: thread ${m.tid} of ${rec.pid}: ${(e as Error).message}`));
+      case "wasix-thread":
+        return void this.#wasixThread(rec, m).catch((e) => this.#log("warn", `host-exec: the wasm thread of ${rec.pid}: ${(e as Error).message}`));
       case "thread-end": {
         const t = rec.threads?.get(m.tid);
         rec.threads?.delete(m.tid);
@@ -1256,13 +1344,41 @@ export class HostExecController implements HostExecSide {
     );
   }
 
+  /**
+   * A WASIX program's wasm thread (host-exec's wasi-worker.js): a wasi Worker booted with `parent`'s identity and
+   * sessions of its own, started with the port its process sends the program on; it ends with the process (#retire) or
+   * at its thread-end. Not a worker_threads thread: maxThreads does not count it.
+   */
+  async #wasixThread(parent: HostWorker, m: Extract<WorkerToPage, { type: "wasix-thread" }>): Promise<void> {
+    let w: HostWorker;
+    try {
+      w = await this.#boot(parent.identity, undefined, true);
+    } catch (e) {
+      m.port.postMessage({ type: "error", message: (e as Error).message });
+      throw e;
+    }
+    if (parent.dead) return this.#retire(w);
+    (parent.threads ??= new Map()).set(m.tid, w);
+    w.pid = parent.pid;
+    w.ppid = parent.ppid;
+    w.report = (r) => {
+      if (r.type === "error") {
+        this.#log("warn", `host-exec: the wasm thread of ${parent.pid} failed: ${r.message}`);
+        parent.threads?.delete(m.tid);
+        this.#retire(w);
+      }
+    };
+    const o = this.#o;
+    w.w.postMessage({ type: "start", argv: [], env: {}, cwd: "/", pid: parent.pid ?? 0, ppid: parent.ppid ?? 1, uid: parent.identity?.uid ?? o.uid ?? 0, gid: parent.identity?.gid ?? o.gid ?? 0, stdin: null, port: m.port, wasixThread: true }, [m.port]);
+  }
+
   /** A child of a host process; `port` is its owner's end. Resolves once it is started. */
   async #child(spec: ChildSpec, port: MessagePort, parent: HostWorker | null, force = false): Promise<void> {
     if (spec.runner === "guest") return this.#guestChild(spec, port);
     await this._acquire(force);
     let w: HostWorker;
     try {
-      w = await this._worker();
+      w = spec.runner === "wasi" ? await this.#boot(this._identity(), undefined, true) : await this._worker();
     } catch (e) {
       this._release();
       port.postMessage({ type: "out", fd: 2, data: te.encode(`webpod: cannot start ${spec.argv[0]}: ${(e as Error).message}\n`) });
@@ -1311,6 +1427,7 @@ export class HostExecController implements HostExecSide {
         stdin: spec.stdin ?? null,
         port,
         guest: this.#guestTable,
+        ...(spec.wasm ? { wasm: spec.wasm, ...(spec.memoryMB ? { memoryMB: spec.memoryMB, what: spec.what } : {}) } : {}),
         ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}),
         ...(spec.fds ? { fds: spec.fds } : {}),
         ...(spec.detached ? { detached: true } : {}),
@@ -1568,6 +1685,15 @@ export class HostExecController implements HostExecSide {
 }
 
 const pow2 = (n: number) => 2 ** Math.ceil(Math.log2(n));
+
+/** host-exec's wasi-worker.js, next to its worker.js (workerUrl). */
+function wasiWorkerUrl(workerUrl: string): string {
+  try {
+    return new URL("wasi-worker.js", new URL(workerUrl, globalThis.location?.href)).href;
+  } catch {
+    return workerUrl.replace(/[^/]*$/, "wasi-worker.js");
+  }
+}
 
 const SOURCES = new Map<string, Promise<SharedArrayBuffer>>();
 

@@ -86,9 +86,17 @@ function block(e: Entry, name: Uint8Array, link: Uint8Array): Uint8Array {
 const padding = (n: number) => new Uint8Array((BLOCK - (n % BLOCK)) % BLOCK);
 
 /**
+ * A chunk as a buffer of its own: copied when it is a view of a larger buffer (a file's read stream may give one, and a
+ * file that grew meanwhile is cut to its size), or of shared memory. WebKit's FileSystemWritableFileStream.write(view)
+ * writes the view's whole buffer, not the view: exportTar piped into an OPFS file's createWritable.
+ */
+const own = (u: Uint8Array): Uint8Array =>
+  u.byteOffset === 0 && u.byteLength === u.buffer.byteLength && !(typeof SharedArrayBuffer !== "undefined" && u.buffer instanceof SharedArrayBuffer) ? u : u.slice();
+
+/**
  * A tar of the tree under `root` in `fs` (its entries relative to `root`): directories, files
  * with their mode and mtime, and symlinks, in sorted depth-first order; other file types are left
- * out. Files are read as the stream is.
+ * out. Files are read as the stream is. Each chunk is a buffer of its own (`own`).
  */
 export function exportTar(fs: PodFs, root: string): ReadableStream<Uint8Array> {
   async function* parts(): AsyncGenerator<Uint8Array> {
@@ -131,7 +139,7 @@ export function exportTar(fs: PodFs, root: string): ReadableStream<Uint8Array> {
     async pull(controller) {
       const { done, value } = await it.next();
       if (done) controller.close();
-      else controller.enqueue(value);
+      else controller.enqueue(own(value));
     },
     async cancel() {
       await it.return(undefined);

@@ -96,23 +96,22 @@ impl HttpClient {
         let id = RequestId(self.next);
         let conn = stack.inbound_connect(req.port);
         let chunked_upload = req.body_length.is_none();
-        let mut head = format!("{} {} HTTP/1.1\r\n", req.method, req.target);
+        let mut head = format!("{} {} HTTP/1.1\r\n", req.method, req.target).into_bytes();
         if headers::get(&req.headers, "host").is_none() {
-            head.push_str(&format!("Host: localhost:{}\r\n", req.port));
+            head.extend_from_slice(format!("Host: localhost:{}\r\n", req.port).as_bytes());
         }
         for (n, v) in &req.headers {
             if is_hop_by_hop(n) || n.eq_ignore_ascii_case("content-length") {
                 continue;
             }
-            let v: String = v.chars().filter(|c| *c != '\r' && *c != '\n').collect();
-            head.push_str(&format!("{n}: {v}\r\n"));
+            push_field(&mut head, n, v);
         }
         match req.body_length {
             Some(0) => {}
-            Some(n) => head.push_str(&format!("Content-Length: {n}\r\n")),
-            None => head.push_str("Transfer-Encoding: chunked\r\n"),
+            Some(n) => head.extend_from_slice(format!("Content-Length: {n}\r\n").as_bytes()),
+            None => head.extend_from_slice(b"Transfer-Encoding: chunked\r\n"),
         }
-        head.push_str("Connection: close\r\n\r\n");
+        head.extend_from_slice(b"Connection: close\r\n\r\n");
         self.by_conn.insert(conn, id);
         self.reqs.insert(
             id,
@@ -120,7 +119,7 @@ impl HttpClient {
                 conn,
                 head_only: req.method.eq_ignore_ascii_case("HEAD"),
                 chunked_upload,
-                pending_out: head.into_bytes(),
+                pending_out: head,
                 upload_done: req.body_length == Some(0),
                 inbuf: Vec::new(),
                 phase: Phase::Head,
@@ -302,6 +301,37 @@ fn finish_eof(id: RequestId, r: &mut Req, out: &mut Vec<GuestEvent>) {
     r.phase = Phase::Done;
 }
 
+/// A field line of a request to the guest: the value's bytes are its ByteString's
+/// ([`headers::isomorphic_encode`]), as a browser sends a `Headers` value.
+fn push_field(out: &mut Vec<u8>, name: &str, value: &str) {
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(b": ");
+    headers::isomorphic_encode(value, out);
+    out.extend_from_slice(b"\r\n");
+}
+
+/// A response's fields, their values ByteStrings of their bytes (raw UTF-8 and latin1 alike), as a
+/// browser's `Headers` has them: decoded as UTF-8, a value with a byte from 0x80 was no ByteString,
+/// and `Headers.append` refused it (pod.fetch and the preview worker dropped it).
+fn field_values(fields: &[httparse::Header<'_>]) -> Vec<(String, String)> {
+    fields
+        .iter()
+        .map(|h| {
+            (
+                h.name.to_string(),
+                headers::isomorphic_decode(headers::trim_ows(h.value)),
+            )
+        })
+        .collect()
+}
+
+/// The reason phrase's bytes in a status line ("HTTP/1.1 200 OK": what follows the code and its space).
+fn reason_bytes(head: &[u8]) -> &[u8] {
+    let line = head.split(|&b| b == b'\n').next().unwrap_or_default();
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    line.splitn(3, |&b| b == b' ').nth(2).unwrap_or_default()
+}
+
 fn flush(stack: &mut NetStack, r: &mut Req) {
     if r.pending_out.is_empty() {
         return;
@@ -327,17 +357,9 @@ fn parse(id: RequestId, r: &mut Req, out: &mut Vec<GuestEvent>) -> Result<(), St
                     Err(e) => return Err(format!("malformed response from guest: {e}")),
                 };
                 let status = resp.code.unwrap_or(0);
-                let status_text = resp.reason.unwrap_or("").to_string();
-                let headers: Vec<(String, String)> = resp
-                    .headers
-                    .iter()
-                    .map(|h| {
-                        (
-                            h.name.to_string(),
-                            String::from_utf8_lossy(h.value).trim().to_string(),
-                        )
-                    })
-                    .collect();
+                // The reason's bytes, which httparse gives as "" when one is from 0x80.
+                let status_text = headers::isomorphic_decode(reason_bytes(&r.inbuf[..n]));
+                let headers = field_values(resp.headers);
                 r.inbuf.drain(..n);
                 if (100..200).contains(&status) && status != 101 {
                     // Interim response (100 Continue, 103 Early Hints): wait for the final one.
@@ -486,25 +508,26 @@ impl WsClient {
         let mut head = format!(
             "GET {} HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n",
             req.target
-        );
+        )
+        .into_bytes();
         if headers::get(&req.headers, "host").is_none() {
-            head.push_str(&format!("Host: localhost:{}\r\n", req.port));
+            head.extend_from_slice(format!("Host: localhost:{}\r\n", req.port).as_bytes());
         }
         if !req.protocols.is_empty() {
-            head.push_str(&format!(
-                "Sec-WebSocket-Protocol: {}\r\n",
-                req.protocols.join(", ")
-            ));
+            push_field(
+                &mut head,
+                "Sec-WebSocket-Protocol",
+                &req.protocols.join(", "),
+            );
         }
         for (n, v) in &req.headers {
             let lower = n.to_ascii_lowercase();
             if is_hop_by_hop(&lower) || lower.starts_with("sec-websocket-") {
                 continue;
             }
-            let v: String = v.chars().filter(|c| *c != '\r' && *c != '\n').collect();
-            head.push_str(&format!("{n}: {v}\r\n"));
+            push_field(&mut head, n, v);
         }
-        head.push_str("\r\n");
+        head.extend_from_slice(b"\r\n");
         self.by_conn.insert(conn, id);
         self.conns.insert(
             id,
@@ -513,7 +536,7 @@ impl WsClient {
                 key,
                 phase: WsPhase::Handshake,
                 inbuf: Vec::new(),
-                pending_out: head.into_bytes(),
+                pending_out: head,
                 decoder: FrameDecoder::server_frames(),
                 close_sent: false,
             },
@@ -674,16 +697,7 @@ fn ws_parse(
             Err(e) => return Err(format!("malformed handshake response: {e}")),
         };
         let status = resp.code.unwrap_or(0);
-        let headers: Vec<(String, String)> = resp
-            .headers
-            .iter()
-            .map(|h| {
-                (
-                    h.name.to_string(),
-                    String::from_utf8_lossy(h.value).trim().to_string(),
-                )
-            })
-            .collect();
+        let headers = field_values(resp.headers);
         if status != 101 {
             return Err(format!(
                 "WebSocket handshake rejected by the guest: HTTP {status}"

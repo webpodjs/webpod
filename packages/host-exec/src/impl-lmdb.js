@@ -6,7 +6,7 @@
 // below the package's JS (its src/*.cpp: Env, Txn, Dbi, Cursor, Compression, the write instructions its JS puts in
 // shared buffers for a writer thread, the cursor's positioning) is mirrored here on a store of its own, so that lmdb's
 // JS (its encodings, caching, write batching and transactions) runs as it is, in node_modules and in a bundle alike.
-//   The store: one file beside the environment's data.mdb (<dir>/.webpod-lmdb, or <file>.webpod-lmdb with noSubdir; a
+//   The store: one file beside the environment's data.mdb (<dir>/data.webpod.mdb, or <file>.webpod-lmdb with noSubdir; a
 // data.mdb there is not read: a native lmdb in the guest has its own), a header and the transactions' records after it
 // (put, del, del-value, clear, drop, a named database's creation), appended by one writer at a time and never changed:
 // readers take no lock. A process keeps the keys in memory (strings of their bytes, which JS orders as LMDB's memcmp
@@ -202,6 +202,23 @@ const writeOut = (fs, fd, t, at) => {
     at += c.length;
   }
 };
+
+// An environment directory's store: <dir>/data.webpod.mdb. It was <dir>/.webpod-lmdb, a dot file, which a clean of the
+// directory's files that skips dot files (gatsby's delete of its cache: globby's `.cache/**`, dot: false) left behind,
+// as it does not native lmdb's data.mdb. A
+// store of the old name moves to the new one when the new one is not there, its lock first (a writer holding it is still
+// waited for); a rename that finds nothing is another process's move. Where it cannot move (read-only), the old one is
+// used.
+function storeIn(fs, dir) {
+  const file = dir + "/data.webpod.mdb", old = dir + "/.webpod-lmdb";
+  const there = (f) => { try { fs.lstatSync(f); return true; } catch { return false; } };
+  if (there(file) || !there(old)) return file;
+  try {
+    if (there(old + ".lock") && !there(file + ".lock")) try { fs.renameSync(old + ".lock", file + ".lock"); } catch (e) { if (e?.code !== "ENOENT") throw e; }
+    fs.renameSync(old, file);
+  } catch (e) { if (e?.code !== "ENOENT") return old; }
+  return file;
+}
 
 class Store {
   constructor(ctx, file, readOnly) {
@@ -546,7 +563,7 @@ export function lmdbBinding(ctx, version) {
     constructor() { this.address = st.put(this); this.store = null; this.$txn = null; this.renewed = false; this.writer = null; this.flags = 0; this.jsFlags = 0; }
     open(options, flags, jsFlags) {
       const p = path.resolve(String(options.path));
-      const file = flags & MDB_NOSUBDIR ? p + ".webpod-lmdb" : p + "/.webpod-lmdb";
+      const file = flags & MDB_NOSUBDIR ? p + ".webpod-lmdb" : storeIn(ctx.requireBuiltin("fs"), p);
       let store = st.stores.get(file);
       if (!store) { store = new Store(ctx, file, !!(flags & MDB_RDONLY)); store.flags = flags | MDB_NOTLS; st.stores.set(file, store); }
       store.refs++;

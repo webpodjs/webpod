@@ -130,7 +130,13 @@ OPFS tree would make `mv dir`, `ln` and `chmod` slow or impossible. Proposed ins
     replayed, and skip it while no process in the guest has an inotify mark on that file system:
     the SDK tells the FS Worker (`{ op: "replayed", args: [seq] }`, the seq its event broadcast
     reached), which then needs no guest event. Without watchers, the exec after 300 writes waits
-    2.8 s instead of 30 s; with one, every change is replayed as before.
+    2.8 s instead of 30 s; with one, every change is replayed as before. The guest kernel lists
+    the file systems with a mark in `/proc/fs/fsnotify_watched`
+    (`engines/qemu-wasm/guest/patches/0002-fsnotify-watched.patch`), read for each batch, and
+    skipped batches are answered 50 ms apart: reading every process's inotify fdinfo instead (again
+    each 50 ms) and answering at once, the engine compiled about 1 150 more JIT modules during a
+    host `npm install` of an Angular 22 app on WebKit, about 560 now (its memory about 250 MB
+    less).
 
 ## 4. SDK and tabs
 

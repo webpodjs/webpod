@@ -1,7 +1,7 @@
 import type { HostModeChannel } from "../agent/backend.js";
 import { DEFAULT_WINDOW, type GuestHostModeMsg, type HostModeMsg, type HostSpawnMsg, MAX_CHUNK, STDIO_KIND } from "../agent/protocol.js";
 import { outCredit, outTaken } from "./protocol.js";
-import { SIGNAL_NUMBERS } from "../types.js";
+import { type PodFs, SIGNAL_NUMBERS } from "../types.js";
 import type { HostExecController, HostWorker } from "./controller.js";
 import { PipeWriter, createPipe } from "./pipe.js";
 import type { WorkerToPage } from "./protocol.js";
@@ -71,9 +71,9 @@ export class ShimBridge {
     this.#procs.delete(id);
   }
 
-  /** @internal Records the entry in $HOME/.cache/webpod/host-exec-fallback.json, which the shim reads. */
-  _learn(m: HostSpawnMsg, pattern: string): void {
-    this.#learning = this.#learning.then(() => learn(this.#c, m, pattern)).then(() => this.#c._reloadTables()).catch((e) => this.#c._log("warn", `host-exec: fallback table: ${(e as Error).message}`));
+  /** @internal Records the entry's package in $HOME/.cache/webpod/host-exec-fallback.json, which the shim reads. */
+  _learn(m: HostSpawnMsg, entry: string): void {
+    this.#learning = this.#learning.then(() => learn(this.#c, m, entry)).then(() => this.#c._reloadTables()).catch((e) => this.#c._log("warn", `host-exec: fallback table: ${(e as Error).message}`));
   }
 
   #on(m: GuestHostModeMsg): void {
@@ -271,7 +271,10 @@ class ShimProcess {
         this.#handled = new Set(x.signals);
         return;
       case "fallback":
-        if (this.#entry) this.#b._learn(this.#m, fallbackPattern(this.#entry));
+        // Not an install script's (npm_lifecycle_event): it runs a helper of many packages (node-gyp-build's install
+        // and test, prebuild-install), whose package the table would send to the guest for all of them, while what
+        // fell back was one package's addon.
+        if (this.#entry && !/^(?:pre|post)?install$/.test(this.#m.env.find(([k]) => k === "npm_lifecycle_event")?.[1] ?? "")) this.#b._learn(this.#m, this.#entry);
         if (x.rerun && !this.#started) return this.#fallback(x.reason);
         return this.#fail(x.reason);
       case "error":
@@ -392,12 +395,35 @@ function entryOf(argv: string[], cwd: string): string | null {
   const i = argIndex(argv);
   if (i < 0) return null;
   const p = argv[i];
+  return normal(p.startsWith("/") ? p : `${cwd}/${p}`);
+}
+
+/** An absolute path without its "." and ".." components. */
+function normal(p: string): string {
   const parts: string[] = [];
-  for (const c of (p.startsWith("/") ? p : `${cwd}/${p}`).split("/")) {
+  for (const c of p.split("/")) {
     if (c === "..") parts.pop();
     else if (c && c !== ".") parts.push(c);
   }
   return `/${parts.join("/")}`;
+}
+
+/**
+ * The file a script's symlinks lead to (node_modules/.bin/<name> to its package's bin), as the shim and host processes
+ * look scripts up in the tables by their real path. The entry as it is when it cannot be read.
+ */
+async function realEntry(fs: PodFs, entry: string): Promise<string> {
+  let p = entry;
+  for (let hops = 0; hops < 16; hops++) {
+    try {
+      if ((await fs.lstat(p)).type !== "symlink") return p;
+      const target = await fs.readlink(p);
+      p = normal(target.startsWith("/") ? target : `${p.slice(0, p.lastIndexOf("/"))}/${target}`);
+    } catch {
+      return p;
+    }
+  }
+  return p;
 }
 
 /**
@@ -451,12 +477,16 @@ export function treeRoots(tree: SharedArrayBuffer | ArrayBuffer | undefined, exe
   return sorted.filter((r) => !sorted.some((o) => o !== r && inside(r, o)));
 }
 
-/** Adds pattern to the shim user's learned fallback table (written by that user in the guest, not the agent's root). */
-async function learn(c: HostExecController, m: HostSpawnMsg, pattern: string): Promise<void> {
+/**
+ * Adds the entry's pattern to the shim user's learned fallback table (written by that user in the guest, not the agent's
+ * root).
+ */
+async function learn(c: HostExecController, m: HostSpawnMsg, entry: string): Promise<void> {
   const home = m.env.find(([k]) => k === "HOME")?.[1];
   if (!home?.startsWith("/")) return;
   const file = `${home}/.cache/webpod/host-exec-fallback.json`;
   const backend = c._backend();
+  const pattern = fallbackPattern(await realEntry(backend.fs, entry));
   let table: { guest?: unknown } = {};
   try {
     table = JSON.parse(await backend.fs.readFile(file, "utf8"));

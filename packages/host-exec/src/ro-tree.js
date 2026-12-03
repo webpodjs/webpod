@@ -7,6 +7,7 @@
 // is its target (the image's bin links: /usr/local/bin/npm, corepack): followed through MountVfs (P9Escape), into a
 // mount too; a directory on the way is never one.
 import { P9Escape } from "./p9-vfs.js";
+import { GUEST_FILES } from "./guest-files.js";
 const td = new TextDecoder();
 const S_IFMT = 0o170000, S_IFLNK = 0o120000;
 const E = (code, errno) => { throw { code, errno }; };
@@ -27,8 +28,15 @@ const parents = (p, dirs) => { for (let d = p; (d = d.slice(0, d.lastIndexOf("/"
 // onWrite(path): a write here (the guest's root file system, which is writable there and of which this is a host
 // process's read-only copy) before it fails with EROFS: worker.js runs the process in the guest instead if nothing visible
 // happened yet (corepack enable's links in /usr/local/bin).
+// The guest's root has more than the tree (npm's): the image's platform files (guest-files.js:
+// /etc/alpine-release, /etc/os-release) are there too, under the tree's own; add(files) puts more over them all
+// ([{ path, mode, data }], data a Uint8Array or a string), as a process starts (the controller's start message:
+// rootFiles).
+const te = new TextEncoder();
 export function roTree(buf, { execPath, onWrite }) {
   const tree = new Map(), dirs = new Set(["/"]), shared = typeof SharedArrayBuffer !== "undefined" && buf instanceof SharedArrayBuffer;
+  const put = (list) => { for (const f of list) { tree.set(f.path, { mode: f.mode, data: typeof f.data === "string" ? te.encode(f.data) : f.data }); parents(f.path, dirs); } };
+  put(GUEST_FILES);
   if (buf) {
     const dv = new DataView(buf), u8 = new Uint8Array(buf);
     for (let o = 0; o < u8.length;) {
@@ -95,5 +103,6 @@ export function roTree(buf, { execPath, onWrite }) {
     mkdir: create, mknod: create, symlink: (t, p) => create(p), link: (a, p) => create(p), copyFile: (a, p) => (exists(p) ? rofs(p) : create(p)),
     unlink: change, rmdir: change, chmod: change, chown: change, utimes: change, rename: (a, b) => (exists(a) ? rofs(b) : E("ENOENT", -2)),
     write: () => rofs(), fchmod: () => rofs(), fchown: () => rofs(), futimes: () => rofs(), ftruncate: () => rofs(), fsync() {},
+    add: put,
   };
 }

@@ -27,7 +27,7 @@ try {
   // node-fast's webpod-tmp share (fs-cp-mounts).
   // tree: wpm (dist/wpm/) where the npm tree has it, /usr/local/lib/node_modules/@webpodjs/wpm (the tools-* cases).
   const tree = await wpmTree();
-  const create = (network) => createHost({ files, dirs, network, tree, options: debug ? { debug } : null, cpus: 3, tmp: true });
+  const create = (network, missingAssets) => createHost({ files, dirs, network, tree, options: debug ? { debug } : null, cpus: 3, tmp: true, missingAssets });
   const host0 = await create(net ? NETWORK : null);
   // A case's `network`: a pod of its own, with the relay run.mjs started (&relay, &token: one whose
   // allow list has no room for the upstream, &token2) and its mock DNS server as the upstream resolver (&dns).
@@ -41,8 +41,10 @@ try {
   const hosts = new Map([[undefined, host0]]);
   const results = [];
   for (const c of list) {
-    if (!hosts.has(c.network)) hosts.set(c.network, await create(networks[c.network]));
-    const host = hosts.get(c.network);
+    // A case's missingAssets (chunk-missing): a pod of its own whose page has not got those files.
+    const key = c.missingAssets ? "missing " + c.missingAssets.join(",") : c.network;
+    if (!hosts.has(key)) hosts.set(key, await create(networks[c.network], c.missingAssets));
+    const host = hosts.get(key);
     // sessions: the 9P sessions its processes left open (each ends with its process).
     const open0 = c.sessions !== undefined ? await host.sessions() : 0;
     const running = host.run({ argv: ["/usr/local/bin/node", ...c.args], env: c.env, cwd: "/workspace/" + c.name, stdin: c.stdin ?? null, shim: c.shim ?? null });

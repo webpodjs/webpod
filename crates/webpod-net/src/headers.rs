@@ -1,4 +1,44 @@
 //! Header helpers shared by the proxy and egress implementations.
+//!
+//! Header values and reason phrases are held as browsers' `Headers` hold them, ByteStrings: one char
+//! per byte of the field, U+0000 to U+00FF (the Fetch standard's isomorphic decode). [`isomorphic_decode`]
+//! makes one from a field's bytes, [`isomorphic_encode`] gives them back.
+
+/// A field value's or a reason phrase's bytes as a ByteString: each byte the char of its value, as a
+/// browser's `Headers` and `Response.statusText` have them (a UTF-8 value's bytes are not decoded).
+pub fn isomorphic_decode(bytes: &[u8]) -> String {
+    bytes.iter().map(|&b| char::from(b)).collect()
+}
+
+/// The bytes of a ByteString value: a char up to U+00FF is that byte. A char above it (a caller's own
+/// string, no `Headers` value) is its UTF-8. CR and LF are left out, so that a value adds no field line.
+pub fn isomorphic_encode(value: &str, out: &mut Vec<u8>) {
+    for c in value.chars() {
+        match c as u32 {
+            0x0a | 0x0d => {}
+            u @ 0..=0xff => out.push(u as u8),
+            _ => out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+        }
+    }
+}
+
+/// A field value without the optional whitespace around it (SP and HTAB only: 0x85 and 0xA0 are bytes
+/// of the value).
+pub fn trim_ows(v: &[u8]) -> &[u8] {
+    let start = v
+        .iter()
+        .position(|&b| b != b' ' && b != b'\t')
+        .unwrap_or(v.len());
+    let end = v
+        .iter()
+        .rposition(|&b| b != b' ' && b != b'\t')
+        .map_or(start, |i| i + 1);
+    &v[start..end]
+}
+
+fn trim_ows_str(v: &str) -> &str {
+    v.trim_matches([' ', '\t'])
+}
 
 /// Hop-by-hop headers (RFC 9110 §7.6.1) that a proxy must not forward.
 pub fn is_hop_by_hop(name: &str) -> bool {
@@ -50,7 +90,8 @@ pub fn is_forbidden_request_header(name: &str) -> bool {
 
 /// CORS-safelisted request header (Fetch standard): one the browser sends without a preflight.
 pub fn is_cors_safelisted(name: &str, value: &str) -> bool {
-    if value.len() > 128 {
+    // A ByteString's length in bytes is its count of chars.
+    if value.chars().count() > 128 {
         return false;
     }
     let unsafe_byte =
@@ -136,7 +177,7 @@ pub fn split_header_value(name: &str, value: &str) -> Vec<String> {
             '<' if !in_quotes => in_angle = true,
             '>' if !in_quotes => in_angle = false,
             ',' if !in_quotes && !in_angle => {
-                let t = cur.trim();
+                let t = trim_ows_str(&cur);
                 if !t.is_empty() {
                     out.push(t.to_string());
                 }
@@ -147,7 +188,7 @@ pub fn split_header_value(name: &str, value: &str) -> Vec<String> {
         }
         cur.push(c);
     }
-    let t = cur.trim();
+    let t = trim_ows_str(&cur);
     if !t.is_empty() {
         out.push(t.to_string());
     }
@@ -209,6 +250,30 @@ mod tests {
             split_header_value("WWW-Authenticate", "Basic realm=\"a\", Bearer"),
             vec!["Basic realm=\"a\", Bearer"]
         );
+    }
+
+    #[test]
+    fn field_values_are_bytestrings() {
+        let bytes = b"\xe4\xb8\xad \x80\x85\x9f \xe9\xff\xa0";
+        let s = isomorphic_decode(bytes);
+        assert_eq!(s.chars().count(), bytes.len());
+        assert!(s.chars().zip(bytes).all(|(c, &b)| c as u32 == u32::from(b)));
+        let mut back = Vec::new();
+        isomorphic_encode(&s, &mut back);
+        assert_eq!(back, bytes);
+        // A char above U+00FF (no ByteString) is its UTF-8; CR and LF are left out.
+        let mut out = Vec::new();
+        isomorphic_encode("\u{4e2d}a\r\nb", &mut out);
+        assert_eq!(out, b"\xe4\xb8\xadab");
+        // Only SP and HTAB are whitespace around a value: 0x85 and 0xA0 are its bytes.
+        assert_eq!(trim_ows(b" \t\x85a\xa0 \t"), b"\x85a\xa0");
+        assert_eq!(trim_ows(b" \t "), b"");
+        assert_eq!(
+            split_header_value("Vary", "Accept\u{a0}, Origin "),
+            vec!["Accept\u{a0}", "Origin"]
+        );
+        // A ByteString's length is its chars (bytes on the wire), not their UTF-8.
+        assert!(is_cors_safelisted("Accept", &"\u{e9}".repeat(128)));
     }
 
     #[test]
