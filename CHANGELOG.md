@@ -51,6 +51,14 @@ every commit.
   There it is now "unavailable" with the reason, node runs in the guest at once, and once that tab takes
   the workspace over (the other one closed) it turns "on" for the processes started from then on.
 
+- **A full disk no longer hangs the pod**: where the browser's
+  storage is full, OPFS refuses a new directory or file with NotFoundError (Chromium), which the FS
+  Worker took for "not there" and then stopped on (`RuntimeError: unreachable`): it answered nothing
+  more, and the pod hung at the next chunk of the root image it downloaded. That chunk is now served
+  without being cached, as when the origin's quota is used up, and what has to be kept fails as it
+  should: a data disk write with EIO, a workspace file or a snapshot with ENOSPC (EIO when the
+  origin's estimate does not say it is full).
+
 ## v0.2.3 (2026-12-02)
 
 A fix release for four bugs 0.2.0 has: with a process in the guest watching the project, a host
@@ -98,14 +106,6 @@ release, memory snapshots are bound to the engine build, so v0.2.2's do not resu
   one started with `WEBPOD_NODE=guest`, @parcel/watcher in the guest), one host `npm ci` in several
   can fail with ENOTEMPTY (5 of 6 passed; 0.2.2: 1 of 6). Stopping the watcher for the install avoids
   it.
-
-- **A full disk no longer hangs the pod**: where the browser's
-  storage is full, OPFS refuses a new directory or file with NotFoundError (Chromium), which the FS
-  Worker took for "not there" and then stopped on (`RuntimeError: unreachable`): it answered nothing
-  more, and the pod hung at the next chunk of the root image it downloaded. That chunk is now served
-  without being cached, as when the origin's quota is used up, and what has to be kept fails as it
-  should: a data disk write with EIO, a workspace file or a snapshot with ENOSPC (EIO when the
-  origin's estimate does not say it is full).
 
 ## v0.2.2 (2026-12-02)
 
