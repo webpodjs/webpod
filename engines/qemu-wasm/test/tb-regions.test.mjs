@@ -260,3 +260,27 @@ test("members are dropped at the size limit, the first one is always kept", () =
   assert.equal(r.kept, 2);
   assert.ok(WebAssembly.validate(r.bytes));
 });
+
+test("merges reuse their buffers: each one's bytes are its own until the next merge", () => {
+  // a small region, a large one (its buffers grow), then the small one again
+  const small = setup(loopPair());
+  small.chain(0, 0, 1);
+  small.chain(1, 0, 0);
+  const first = merge(small.dv, small.tbs, EXPORT_OFF, REGION, 2);
+  const bytes = Array.from(first.bytes);
+  const pad = [];
+  for (let i = 0; i < 9000; i++) pad.push(0x41, 0x00, 0x1a);
+  const big = setup([0, 1].map((id) => tbModule(id, [...pad, ...exitTb(id)])));
+  const large = merge(big.dv, big.tbs, EXPORT_OFF, REGION, 2);
+  assert.ok(large.bytes.length > 50000);
+  assert.ok(WebAssembly.validate(large.bytes));
+  const again = merge(small.dv, small.tbs, EXPORT_OFF, REGION, 2);
+  assert.deepEqual(Array.from(again.bytes), bytes);
+  assert.ok(WebAssembly.validate(again.bytes));
+  small.register(0);
+  small.register(1);
+  const start = instantiate(small, again);
+  small.dv.setInt32(DOWN, 10, true);
+  enter(small, 0);
+  assert.equal(start(CTX), 0x55);
+});
