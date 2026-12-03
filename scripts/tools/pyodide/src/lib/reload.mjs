@@ -1,13 +1,13 @@
 // The reload supervisor (lib/webpod_py/reload.py asks for it): runs the program again as its child, and again when a
 // watched file changes, as werkzeug's, Django's and uvicorn's reloaders do with a subprocess. The ports the first child
-// listened on (WEBPOD_PY_REPORT: "<asked> <got>" lines) are this process's from the first restart on: it listens on
+// listened on ("<asked> <got>" messages on its IPC channel: no file, a pod's /tmp may not be writable) are this
+// process's from the first restart on: it listens on
 // them and forwards each connection to the port the current child got (WEBPOD_PY_PORTS: the child listens on port 0
 // for those), holding connections that come while a child starts, so a preview or a client waits instead of being
 // refused. SIGINT, SIGTERM and SIGHUP go to the child; the supervisor ends as it does.
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
-import os from "node:os";
 import path from "node:path";
 
 // fnmatch's * and ? on a name (or a path relative to a watched directory)
@@ -21,12 +21,11 @@ const say = {
 };
 
 export function supervise(req, { file, args, execArgv = process.execArgv }) {
-  const report = path.join(os.tmpdir(), "webpod-py-reload-" + process.pid + ".ports");
   const include = req.include.map(glob), exclude = req.exclude.map(glob);
   const known = new Set(); // the ports the program listens on
   const held = new Map(); // port: our server
   const target = new Map(); // port: the current child's
-  let pending = [], child = null, gen = 0, restarting = false, stopping = false, seen = 0, timer = null;
+  let pending = [], child = null, gen = 0, restarting = false, stopping = false, timer = null;
   let done;
   const finished = new Promise((ok) => { done = ok; });
 
@@ -44,30 +43,23 @@ export function supervise(req, { file, args, execArgv = process.execArgv }) {
     srv.on("error", (e) => { process.stderr.write("webpod reload: port " + port + ": " + e.message + "\n"); ok(); });
     srv.listen(port, () => { held.set(port, srv); ok(); });
   });
-  const readReport = () => {
-    let text = "";
-    try { text = fs.readFileSync(report, "utf8"); } catch { return; }
-    const lines = text.split("\n").filter(Boolean);
-    for (const line of lines.slice(seen)) {
-      const [asked, got] = line.split(" ").map(Number);
-      known.add(asked);
-      if (held.has(asked)) target.set(asked, got);
-    }
-    seen = lines.length;
+  const reported = (line) => {
+    const [asked, got] = String(line).split(" ").map(Number);
+    if (!Number.isInteger(asked) || !Number.isInteger(got)) return;
+    known.add(asked);
+    if (held.has(asked)) target.set(asked, got);
     const ready = pending.filter(([, p]) => target.has(p));
     pending = pending.filter(([, p]) => !target.has(p));
     for (const [s, p] of ready) { forward(s, p); s.resume(); }
   };
-  const poll = setInterval(readReport, 50);
 
   const start = () => {
-    fs.writeFileSync(report, "");
-    seen = 0;
     target.clear();
     gen++;
-    const env = { ...process.env, ...req.env, WEBPOD_PY_SUPERVISED: "1", WEBPOD_PY_RESTART: String(gen - 1), WEBPOD_PY_REPORT: report, WEBPOD_PY_PORTS: [...held.keys()].join(",") };
-    const c = spawn(process.execPath, [...execArgv, file, ...args], { stdio: "inherit", env });
+    const env = { ...process.env, ...req.env, WEBPOD_PY_SUPERVISED: "1", WEBPOD_PY_RESTART: String(gen - 1), WEBPOD_PY_PORTS: [...held.keys()].join(",") };
+    const c = spawn(process.execPath, [...execArgv, file, ...args], { stdio: ["inherit", "inherit", "inherit", "ipc"], env });
     child = c;
+    c.on("message", reported);
     c.on("exit", (code, signal) => {
       if (child === c) child = null;
       if (restarting) return;
@@ -77,10 +69,8 @@ export function supervise(req, { file, args, execArgv = process.execArgv }) {
     });
   };
   const finish = (code, signal) => {
-    clearInterval(poll);
     for (const s of held.values()) s.close();
     for (const [s] of pending) s.destroy();
-    try { fs.unlinkSync(report); } catch {}
     for (const w of watchers) w.close();
     done([code, signal]);
   };
@@ -91,7 +81,6 @@ export function supervise(req, { file, args, execArgv = process.execArgv }) {
     if (restarting) { again = changed; return; }
     restarting = true;
     (say[req.style] ?? say.werkzeug)(changed, req.watch[0]);
-    readReport();
     const old = child;
     if (old) {
       const gone = new Promise((ok) => old.once("exit", ok));

@@ -140,6 +140,26 @@ class _MissingFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
         pass
 
 
+def _sleep_keeps_loop():
+    """Pyodide's time.sleep (a JSPI suspension) leaves its WebLoop as the running loop: asyncio.run after it said "cannot
+    be called from a running event loop", Django's ORM SynchronousOnlyOperation. The loop that ran before, after it."""
+    import asyncio.events
+    import functools
+    import time
+
+    sleep = time.sleep
+
+    @functools.wraps(sleep)
+    def keeping(secs):
+        loop = asyncio.events._get_running_loop()
+        try:
+            return sleep(secs)
+        finally:
+            asyncio.events._set_running_loop(loop)
+
+    time.sleep = keeping
+
+
 def install():
     import os
     import webpod_js
@@ -152,6 +172,7 @@ def install():
             setattr(os, name, getattr(os, same))
     from . import nodeloop
     nodeloop.install()
+    _sleep_keeps_loop()
     for name, value in (("SO_REUSEADDR", 2), ("SO_REUSEPORT", 15), ("AF_UNIX", 1)):
         if not hasattr(socket, name):
             setattr(socket, name, value)

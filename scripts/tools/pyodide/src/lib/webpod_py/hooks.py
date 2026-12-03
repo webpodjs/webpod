@@ -41,7 +41,16 @@ def werkzeug_serving(m):
                              include=["*.py"] + [os.path.basename(f) for f in files], exclude=list(exclude_patterns or []),
                              env={"WERKZEUG_RUN_MAIN": "true"})
         srv = wsgi.Server(application, hostname, port, log=_werkzeug_access(_log), error_log=_werkzeug_error(_log))
-        srv.listen()
+        try:
+            srv.listen()
+        except OSError as e:
+            # (as werkzeug's BaseWSGIServer: the reason, no traceback)
+            import errno
+            print(e.strerror, file=sys.stderr)
+            if e.errno == errno.EADDRINUSE:
+                print(f"Port {port} is in use by another program. Either identify and stop that program, or start the"
+                      " server with a different port.", file=sys.stderr)
+            sys.exit(1)
         if not reload.supervised():
             banner(srv.port)
         try:

@@ -433,7 +433,43 @@ def _patch_micropip():
         return await _cached(self.sha256, ".whl", lambda: orig_fetch(self, url, kwargs, compat_layer))
 
     W.WheelInfo._fetch_bytes = fetch
+
+    # (micropip takes any answer's body as the file: a CDN's 502 page ended in BadZipFile's traceback)
+    orig_bytes = compat.fetch_bytes
+
+    async def fetch_bytes(url, kwargs):
+        if not url.startswith(("http://", "https://")):
+            return await orig_bytes(url, kwargs)
+        from pyodide.http import pyfetch
+        try:
+            r = await pyfetch(url, **kwargs)
+        except Exception as e:
+            raise _HTTPError("Could not connect to %s: %s" % (url.split("/")[2], e)) from None
+        if not r.ok:
+            raise _HTTPError("HTTP error %d while getting %s" % (r.status, url))
+        return await r.bytes()
+
+    compat.fetch_bytes = staticmethod(fetch_bytes)
+
+    # (an index micropip cannot reach is one without the package: "from versions: none", as pip says too, after its
+    # warning that it could not connect)
+    async def fetch_string_and_headers(url, kwargs):
+        from pyodide.http import pyfetch
+        try:
+            r = await pyfetch(url, **kwargs)
+        except Exception as e:
+            print("WARNING: Could not connect to %s: %s: %s" % (url.split("/")[2], e, url), file=sys.stderr)
+            raise
+        r.raise_for_status()
+        return await r.string(), r.headers
+
+    compat.fetch_string_and_headers = staticmethod(fetch_string_and_headers)
     return T, compat
+
+
+class _HTTPError(Exception):
+    """A download's failure as pip says it (an HTTP status, no connection); not an OSError, which micropip's
+    _fetch_bytes says is CORS's."""
 
 
 async def _cached(sha256, ext, get):
@@ -576,10 +612,15 @@ async def resolve(o, scheme, reqs):
         await tr.gather_requirements(reqs.items)
     except ValueError as e:
         raise PipError(_not_found(e, reqs))
+    except _HTTPError as e:
+        raise PipError("ERROR: %s" % e)
     except OSError as e:
         raise PipError("ERROR: Could not download a package (%s): it needs the network" % e)
     for w in tr.wheels:
-        w._data or await w.download({}, compat)
+        try:
+            w._data or await w.download({}, compat)
+        except (OSError, _HTTPError) as e:
+            raise PipError("ERROR: %s" % e)
     return tr.wheels, x.have
 
 

@@ -30,6 +30,22 @@ mkdir -p "$PKG/licenses"
 cp "$(fetch https://raw.githubusercontent.com/pyodide/pyodide/314.0.8/LICENSE 1f256ecad192880510e84ad60474eab7589218784b9a50bc7ceee34c2b91f1d5 pyodide-314.0.8-LICENSE)" "$PKG/licenses/Pyodide-LICENSE"
 cp "$(fetch https://raw.githubusercontent.com/python/cpython/v3.14.2/LICENSE b0e25a78cffb43f4d92de8b61ccfa1f1f98ecbc22330b54b5251e7b6ba010231 cpython-3.14.2-LICENSE)" "$PKG/licenses/CPython-LICENSE"
 cp "$(fetch https://raw.githubusercontent.com/emscripten-core/emscripten/5.0.3/LICENSE 620a78084fc7ca97c0b5dea9abf891f3ffcadfdbf305276f099c9c4e12fc1d86 emscripten-5.0.3-LICENSE)" "$PKG/licenses/emscripten-LICENSE"
+# What pyodide.asm.wasm links in besides CPython (Pyodide 314.0.8's cpython/Makefile and Makefile.envs): CPython's
+# own third-party notices (Doc/license.rst: expat, libmpdec, HACL*, ...), emscripten's ports zlib 1.3.1 and bzip2 1.0.6,
+# libffi (Pyodide's commit), xz 5.2.2's liblzma (public domain), zstd 1.5.7, SQLite 3.39.0, emscripten's libc++ and
+# libc++abi; and the tzdata wheel's (Apache-2.0).
+lic() { cp "$(fetch "$1" "$2" "pyodide-$3")" "$PKG/licenses/$3"; }
+lic https://raw.githubusercontent.com/python/cpython/v3.14.2/Doc/license.rst c695d550b135e53e38807e76496d1db17d22c40e461d1f3f354c86188d3305dd CPython-license.rst
+lic https://raw.githubusercontent.com/madler/zlib/v1.3.1/LICENSE 845efc77857d485d91fb3e0b884aaa929368c717ae8186b66fe1ed2495753243 zlib-LICENSE
+lic "https://sourceware.org/git/?p=bzip2.git;a=blob_plain;f=LICENSE;hb=bzip2-1.0.6" 4919cfb14a73cd64fcef67b107613970cf1659a09aa675dba31314f373bc7204 bzip2-LICENSE
+lic https://raw.githubusercontent.com/libffi/libffi/f08493d249d2067c8b3207ba46693dd858f95db3/LICENSE 2c9c2acb9743e6b007b91350475308aee44691d96aa20eacef8e199988c8c388 libffi-LICENSE
+lic https://raw.githubusercontent.com/tukaani-project/xz/v5.2.2/COPYING c4f8e14fafe458d84808a4cd8b69f94673ebe2bf8fc992291629a69ac12218f8 xz-COPYING
+lic https://raw.githubusercontent.com/python/cpython-source-deps/zstd-1.5.7/LICENSE 7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8 zstd-LICENSE
+lic https://raw.githubusercontent.com/sqlite/sqlite/version-3.39.0/LICENSE.md 9c6479123f32a1ed50d9a0af203dfe8972e65035b0cdeef436b5f8d0924517fe SQLite-LICENSE.md
+lic https://raw.githubusercontent.com/emscripten-core/emscripten/5.0.3/system/lib/libcxx/LICENSE.TXT 539dd7aed86e8a4f12cbdd0e6c50c189c7d74847e4fecc64ce2c6ee3a01da38b libcxx-LICENSE.TXT
+lic https://raw.githubusercontent.com/emscripten-core/emscripten/5.0.3/system/lib/libcxxabi/LICENSE.TXT e2b35be49f7284a45b7baca8fc7b3ab7440e7902392b2528a457816b5bb2a15c libcxxabi-LICENSE.TXT
+(cd "$PKG/licenses" && unzip -p "$PKG/lib/stdlib/tzdata-2025.3-py2.py3-none-any.whl" tzdata-2025.3.dist-info/licenses/LICENSE > tzdata-LICENSE \
+  && unzip -p "$PKG/lib/stdlib/tzdata-2025.3-py2.py3-none-any.whl" tzdata-2025.3.dist-info/licenses/licenses/LICENSE_APACHE > tzdata-LICENSE_APACHE) || die "pyodide: tzdata's license"
 if [ -n "$NATIVE" ]; then
   py=$WORK/cpython-native
   unpack https://github.com/astral-sh/python-build-standalone/releases/download/20251217/cpython-3.14.2+20251217-x86_64-unknown-linux-gnu-install_only.tar.gz 5770ce51ee3010cc93951c4f78a84a6d284a129484d040ac23cb762f4005da44 cpython-3.14.2+20251217-x86_64-unknown-linux-gnu-install_only.tar.gz "$py"

@@ -1,6 +1,6 @@
 """A server's port under reload's supervisor (lib/reload.mjs): the port it asks for, which the supervisor holds and
-forwards, becomes port 0; each port listened on is written to WEBPOD_PY_REPORT ("<asked> <got>" lines: the supervisor
-learns from the first child which ports to hold). Without the supervisor a port is itself."""
+forwards, becomes port 0; each port listened on goes to it on the process's IPC channel ("<asked> <got>": the
+supervisor learns from the first child which ports to hold). Without the supervisor a port is itself."""
 import errno
 import os
 
@@ -16,6 +16,15 @@ def oserror(e):
     return OSError(_CODES.get(code, errno.EIO), _MESSAGES.get(code) or str(getattr(e, "message", e)))
 
 
+def oserror_text(err):
+    """An OSError's strerror as the socket module's (node's "EADDRINUSE: listen EADDRINUSE: ..." as "Address already in
+    use")."""
+    for code, text in _MESSAGES.items():
+        if _CODES[code] == err.errno:
+            return text
+    return err.strerror or str(err)
+
+
 def _held():
     return {int(p) for p in os.environ.get("WEBPOD_PY_PORTS", "").split(",") if p.strip().isdigit()}
 
@@ -25,7 +34,6 @@ def remap(port):
 
 
 def report(asked, got):
-    f = os.environ.get("WEBPOD_PY_REPORT")
-    if f:
-        with open(f, "a") as fh:
-            fh.write("%d %d\n" % (int(asked), int(got)))
+    if os.environ.get("WEBPOD_PY_SUPERVISED"):
+        import webpod_js
+        webpod_js.report("%d %d" % (int(asked), int(got)))

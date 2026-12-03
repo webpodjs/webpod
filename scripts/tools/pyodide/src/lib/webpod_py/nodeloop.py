@@ -348,7 +348,12 @@ async def create_server(self, protocol_factory, host=None, port=None, *, family=
     try:
         for h in hosts:
             srv = nodenet_glue.createServer(p_conn)
-            await _listen(self, srv, h, port, backlog)
+            try:
+                await _listen(self, srv, h, port, backlog)
+            except OSError as err:
+                # (as CPython's create_server says it)
+                why = "[errno %d] %s" % (err.errno, ports.oserror_text(err))
+                raise OSError(err.errno, "error while attempting to bind on address %r: %s" % ((h, port), why.lower())) from None
             servers.append(srv)
             if port == 0:  # several hosts share the port the first one got
                 port = int(srv.address().port)

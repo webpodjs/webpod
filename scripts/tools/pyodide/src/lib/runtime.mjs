@@ -169,7 +169,7 @@ export async function run(argv, { command = "python3", exe = null, venv = null, 
   py.setStdin({ read: (buf) => { try { return fs.readSync(0, buf, 0, buf.length, null); } catch (e) { if (e.code === "EAGAIN" || e.code === "EOF") return 0; throw e; } }, isatty: fs.isatty?.(0) ?? false });
   // reload.py's request: once Python has ended, this process is its reload supervisor (lib/reload.mjs).
   let reload = null;
-  py.registerJsModule("webpod_js", { host: !!host, jspi: jspi(), pkg: PKG, cwd, pyodide_version: py.version, pid: process.pid, ppid: process.ppid, supervise: (req) => { reload = JSON.parse(req); } });
+  py.registerJsModule("webpod_js", { host: !!host, jspi: jspi(), pkg: PKG, cwd, pyodide_version: py.version, pid: process.pid, ppid: process.ppid, supervise: (req) => { reload = JSON.parse(req); }, report: (line) => process.send?.(String(line)) });
   // asyncio's sockets (lib/webpod_py/nodeloop.py) on node:net and node's resolver; the WSGI servers' (wsgi.py) on its
   // http server: each request, its body whole, to the app's handler, which answers with respond().
   // blocking sockets (lib/webpod_py/sockets.py, tls.py) on node:net and node:tls
