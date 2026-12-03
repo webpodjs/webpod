@@ -24,8 +24,11 @@
 // each call and in its waits (EINTR, or the wait goes on, as the program's callback says).
 //   <- { type: "wasix-thread", tid, port } ... { type: "thread-end", tid }                  (the process side)
 //   -> { type: "start", wasixThread: true, pid, ppid, uid?, gid?, port }                    (the thread, after its boot)
-//   port -> { type: "run", module, argv, env, cwd, pid, ppid, uid, gid, umask, tty, size?, stdin, stdinDemand, outCredit, word }
+//   port -> { type: "run", module, argv, env, cwd, pid, ppid, uid, gid, umask, tty, size?, stdin, stdinDemand, outCredit, word, chan, signals? }
 //   port <- { type: "out" | "exit" | "fallback" | "signals" | "tty" | "stdin-want", ... } | { type: "error", message }
+// port <- { type: "call", id, op: "spawn" | "join" | "signal",... } | { type: "call-cancel", id }
+// Its children are the process side's, as a node process's (spawn, reap, kill, kill-pid,
+// guest-which); start's signals, its parent's dispositions, go to the thread's proc_signals_get.
 "use strict";
 const hostImport = (u) => import(u), hostPost = self.postMessage.bind(self);
 const PROTOCOL = 1;
@@ -48,14 +51,14 @@ self.addEventListener("message", ({ data: m }) => {
   } else if (m?.type === "start") {
     if (!booting) return hostPost({ type: "error", message: "start before boot" });
     booting.then((start) => start(m), () => {});
-  } else if (m?.type === "out-closed" || m?.type === "signal") booting?.then(() => control?.(m), () => {});
+  } else if (m?.type === "out-closed" || m?.type === "signal" || m?.type === "child-exit") booting?.then(() => control?.(m), () => {});
 });
 
 async function boot(m) {
   if (m.protocol !== PROTOCOL) throw new Error("host-exec wasi worker speaks protocol " + PROTOCOL + ", got " + m.protocol);
   const opt = m.options ?? {};
-  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeReader, waitGC, letGCRun, setWaitHook }, { roTree }, { createWasi, WasiExit }, { wasiFs, wasiStdio }, { devVfs }, { wasixLite, WASIX_IMPORTS, SIGNAL_NAMES }] = await Promise.all(
-    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./ro-tree.js", "./wasi-preview1.js", "./wasi-vfs.js", "./dev-vfs.js", "./wasix-lite.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
+  const [{ RingConsumer, RingProducer }, { P9Vfs, MountVfs }, { PipeReader, waitGC, letGCRun, setWaitHook }, { roTree }, { createWasi, WasiExit }, { wasiFs, wasiStdio }, { devVfs }, { wasixLite, WASIX_IMPORTS, SIGNAL_NAMES }, { wasixProcess }] = await Promise.all(
+    ["./abi/index.js", "./p9-vfs.js", "./pipe.js", "./ro-tree.js", "./wasi-preview1.js", "./wasi-vfs.js", "./dev-vfs.js", "./wasix-lite.js", "./wasix-proc.js"].map((p) => hostImport(new URL(p, self.location.href).href)),
   );
   // tty: which of fds 0-2 are a terminal (start's, the guest shim's processes); stdin: its pipe, once started.
   const proc = { uid: 0, gid: 0, umask: 0o22, effects: false, exited: false, tty: [false, false, false], stdin: null, out: null };
@@ -205,11 +208,30 @@ async function boot(m) {
         wx.hooks.interrupt();
       }
     };
+    // A call the process side answers: posted, its answer in chan ([0] the call's id once
+    // it is there, [1] its length, JSON after 8 bytes). A wait a signal ends (interruptible: a join's) is EINTR, the call
+    // given up (call-cancel: a join answered meanwhile is put back).
+    const chan = new Int32Array(r.chan, 0, 2), chanData = new Uint8Array(r.chan, 8);
+    let callId = 0;
+    const call = (msg, interruptible = false) => {
+      const id = ++callId;
+      Atomics.store(chan, 0, 0);
+      // (what this process wrote is on the server before a child looks)
+      if (msg.op === "spawn") drainAll();
+      sink({ type: "call", id, ...msg });
+      for (;;) {
+        const now = Atomics.load(chan, 0);
+        if (now === id) return JSON.parse(td.decode(chanData.slice(0, Atomics.load(chan, 1))));
+        waitGC(chan, 0, now, 50);
+        if (!interruptible || Atomics.load(chan, 0) === id) continue;
+        try { wx.hooks.interrupt(); } catch (e) { sink({ type: "call-cancel", id }); throw e; }
+      }
+    };
     const hooks = {};
     w = createWasi({ args: r.argv, env: r.env, cwd: r.cwd ?? "/", fs: wasiFs(vfs), preopens: [["/", "/"]], stdio, sleep, hooks });
     let announced = false;
     wx = wasixLite(w.core, {
-      pid: proc.pid, ppid: proc.ppid, cpus: navigator.hardwareConcurrency, pending,
+      pid: proc.pid, ppid: proc.ppid, cpus: navigator.hardwareConcurrency, pending, call, env: r.env, signals: r.signals ?? [],
       tty: () => ({ cols: r.size?.cols ?? 80, rows: r.size?.rows ?? 24 }),
       setRaw: (raw) => sink({ type: "tty", fd: 0, raw }),
       onCallback: () => { if (!announced) { announced = true; sink({ type: "signals", signals: CATCHABLE }); } },
@@ -308,11 +330,28 @@ async function boot(m) {
           if (n > 0 && n < 64) { Atomics.or(word, W_SIG + (n >> 5), 1 << (n & 31)); bump(); }
         } else if ((x?.type === "fd-closed" || x?.type === "out-closed") && (x.fd === 1 || x.fd === 2)) { Atomics.store(word, W_OUT + x.fd - 1, 1); bump(); }
       };
-      control = take;
+      // Its children: the thread's calls answered in chan.
+      const chan = new SharedArrayBuffer(8 + 4096), chanI = new Int32Array(chan, 0, 2), chanData = new Uint8Array(chan, 8);
+      const answer = (id, reply) => {
+        const b = te.encode(JSON.stringify(reply));
+        chanData.set(b);
+        Atomics.store(chanI, 1, b.length);
+        Atomics.store(chanI, 0, id);
+        Atomics.notify(chanI, 0);
+      };
+      let nextChild = 0;
+      const kids = wasixProcess({
+        vfs, post: hostPost, ctlCall, sink: (msg, transfer) => { proc.effects = true; sink(msg, transfer); }, answer, pid: proc.pid, env, stdin: s.stdin ?? null, guest: s.guest, execPath: "/usr/local/bin/node",
+        newPid: () => (pids ? Atomics.add(pids, 0, 1) : proc.pid * 100 + ++nextChild),
+        raise: (sig) => take({ type: "signal", signal: sig }),
+      });
+      control = (x) => (x?.type === "child-exit" ? kids.childExit(x.pid, x.signal) : take(x));
       if (s.port) s.port.onmessage = ({ data: x }) => take(x);
       const ch = new MessageChannel();
       ch.port1.onmessage = ({ data: x }) => {
-        if (x.type === "out") { proc.effects = true; sink(x, [x.data.buffer]); }
+        if (x.type === "call") { proc.effects = true; kids.call(x); }
+        else if (x.type === "call-cancel") kids.cancel(x.id);
+        else if (x.type === "out") { proc.effects = true; sink(x, [x.data.buffer]); }
         else if (x.type === "exit" || x.type === "fallback" || x.type === "error") {
           hostPost({ type: "thread-end", tid: WASIX_TID });
           if (x.type === "exit") return exit(x.code, x.signal);
@@ -321,7 +360,7 @@ async function boot(m) {
         } else sink(x);
       };
       hostPost({ type: "wasix-thread", tid: WASIX_TID, port: ch.port2 }, [ch.port2]);
-      ch.port1.postMessage({ type: "run", module: mod, argv, env, cwd: s.cwd ?? "/", pid: proc.pid, ppid: proc.ppid, uid: proc.uid, gid: proc.gid, umask: proc.umask, tty: proc.tty, size: s.size, stdin: s.stdin ?? null, stdinDemand, outCredit: s.outCredit ?? null, word: word.buffer });
+      ch.port1.postMessage({ type: "run", module: mod, argv, env, cwd: s.cwd ?? "/", pid: proc.pid, ppid: proc.ppid, uid: proc.uid, gid: proc.gid, umask: proc.umask, tty: proc.tty, size: s.size, stdin: s.stdin ?? null, stdinDemand, outCredit: s.outCredit ?? null, word: word.buffer, chan, ...(Array.isArray(s.signals) ? { signals: s.signals } : {}) });
     };
     let instance;
     try {

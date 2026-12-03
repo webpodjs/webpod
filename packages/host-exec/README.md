@@ -198,6 +198,10 @@ node thread's) and starts it with `{ type: "start", wasixThread: true, pid, ppid
 process, or at the process's `{ type: "thread-end", tid }`. The process sends it the program on `port`, and reports what it
 sends back: also `signals` (once the program has a signal callback: its owner then sends it `signal` for them, as to a
 node process with handlers) and `tty`.
+Its children are the process Worker's, as a node process's are:
+`spawn` with a port of its own, `reap`, `kill`, `kill-pid` and `guest-which` answered in `ctl`; a child's spawn and its
+start may carry `signals`, `[{ sig, disp }]` (the dispositions its parent gave it: `disp` 1 ignored), which a WASIX child
+reads with `proc_signals_get`.
 
 Controller -> Worker:
 

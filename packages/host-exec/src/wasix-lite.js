@@ -11,6 +11,11 @@
 // SA_RESTART, or ignored (the wait goes on). A proc_raise of the signal being delivered, from the callback, is its
 // default action too. Without a callback the default action is taken here: the process ends by it (WasiExit's
 // signal), or it is ignored.
+// Processes (stage 2, §2.2): proc_spawn3 / proc_spawn2 apply their fd_ops to a copy of the fd table and send the
+// process side (proc.call, wasi-worker.js) what the child's fds 0 to 2 are, each one of the process's own stdio, a
+// pipe's end (its SharedArrayBuffer and holders: the child holds that end until it ends), a file (opened again by path
+// in the child, at the description's offset) or nothing; the process side starts it through spawn-route, keeps its end
+// for proc_join and passes proc_signal on.
 import { PipeReader, PipeWriter } from "./pipe.js";
 
 /** The module's imports from "wasix_32v1" (__wasixlibc_real.c's), for the ENOSYS stubs of what is not here. */
@@ -29,13 +34,15 @@ export const SIGNAL_NAMES = [null, "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIG
  * @param core createWasi(...).core
  * @param {object} [proc] the process: pid, ppid, cpus, signals ([{ sig, disp }]: 0 default, 1 ignore, from its parent),
  *   tty() -> { cols, rows } of its terminal, setRaw(raw) its terminal's raw mode, pending() -> signals that came meanwhile,
- *   onCallback() once the program has a signal callback
+ *   onCallback() once the program has a signal callback, call(msg, interruptible) -> reply, the process side's answer
+ *   (spawn, join, signal: stage 2), env (the process's, a child's when its proc_spawn gives none)
  * @returns {{ imports: object, hooks: { afterCall, interrupt, onPipe, raise } }} imports.wasix_32v1, and createWasi's
  *   hooks (give createWasi an o.hooks object and Object.assign these into it); interrupt() is for a wait's slices (it
  *   throws EINTR's { wasi } when the program handled a signal that came)
  */
 export function wasixLite(core, proc = {}) {
   const { E, WasiExit, errno, u8, dv, str, fds, install, lowest } = core;
+  const ECHILD = 12;
   const wrap = (fn) => (...a) => { try { return fn(...a) ?? E.SUCCESS; } catch (e) { return errno(e); } };
   const u32 = (p, v) => dv().setUint32(p, v >>> 0, true);
   const dispositions = new Map((proc.signals ?? []).map((s) => [s.sig, s.disp]));
@@ -83,11 +90,72 @@ export function wasixLite(core, proc = {}) {
   // A write to a pipe without a reader: SIGPIPE, and EPIPE if the program goes on.
   const onPipe = () => deliver(SIGPIPE);
 
-  // The cwd as the runtime knows it (getcwd, and later a child's start): absolute, its "." and ".." taken out.
-  const absolute = (p) => {
+  // The cwd as the runtime knows it (getcwd, a child's start): absolute, its "." and ".." taken out.
+  const absolute = (p, from = core.cwd()) => {
     const out = [];
-    for (const c of (p.startsWith("/") ? p : core.cwd() + "/" + p).split("/")) { if (c === "..") out.pop(); else if (c && c !== ".") out.push(c); }
+    for (const c of (p.startsWith("/") ? p : from + "/" + p).split("/")) { if (c === "..") out.pop(); else if (c && c !== ".") out.push(c); }
     return "/" + out.join("/");
+  };
+  // A NUL-terminated string.
+  const cstr = (p) => { const m = u8(); let e = p; while (m[e]) e++; return str(p, e - p); };
+  const cstrs = (p, n) => { const out = []; for (let i = 0; i < n; i++) out.push(cstr(dv().getUint32(p + i * 4, true))); return out; };
+  const lines = (t) => t.split("\n").filter((l, i, a) => l !== "" || i < a.length - 1);
+  const envOf = (list) => { const env = {}; for (const kv of list) { const i = kv.indexOf("="); if (i > 0) env[kv.slice(0, i)] = kv.slice(i + 1); } return env; };
+  // The pids of the children it started and has not joined (proc_parent of one is this process).
+  const kids = new Set();
+
+  // A child's fds from a copy of the table, after its fd_ops (__wasi_proc_spawn_fd_op_t, 56 bytes each: cmd, fd,
+  // src_fd, path, path_len, dirflags, oflags, rights, fdflags, fdflagsext) in order and its FD_CLOEXEC fds closed, as
+  // exec does; and its cwd (CHDIR, FCHDIR). OPEN opens the file here (its O_CREAT, O_TRUNC, O_EXCL) for the child to open
+  // again by path.
+  const childFds = (ops, n) => {
+    const t = new Map([...fds].map(([fd, e]) => [fd, { d: e.d, cloexec: e.cloexec }]));
+    let cwd = core.cwd();
+    for (let i = 0; i < n; i++) {
+      const d = dv(), p = ops + i * 56, cmd = d.getUint8(p), fd = d.getUint32(p + 4, true), src = d.getUint32(p + 8, true);
+      const path = () => absolute(str(d.getUint32(p + 12, true), d.getUint32(p + 16, true)), cwd);
+      if (cmd === 0) t.delete(fd);
+      else if (cmd === 1) { const e = t.get(src); if (!e) throw { wasi: E.BADF }; t.set(fd, { d: e.d, cloexec: false }); }
+      else if (cmd === 2) {
+        const at = path(), oflags = d.getUint16(p + 24, true), fdflags = d.getUint16(p + 48, true), rights = d.getBigUint64(p + 32, true);
+        let st = null;
+        try { st = core.fs.stat(at, !!(d.getUint32(p + 20, true) & 1)); } catch (e) { if (e?.code !== "ENOENT" || !(oflags & 1)) throw e; }
+        if (st && (oflags & 5) === 5) throw { wasi: E.EXIST };
+        if (st?.type === "dir") { t.set(fd, { d: { kind: "dir", path: at }, cloexec: false }); continue; }
+        const write = (rights & 0x40n) !== 0n || (oflags & 9) !== 0;
+        if (write || !st) core.fs.close(core.fs.open(at, { read: true, write, create: !!(oflags & 1), excl: !!(oflags & 4), trunc: !!(oflags & 8), follow: true }));
+        t.set(fd, { d: { kind: "file", path: at, pos: 0, append: !!(fdflags & 1), char: st?.type === "char", write }, cloexec: !!(d.getUint16(p + 50, true) & 1) });
+      } else if (cmd === 3) { const at = path(); if (core.fs.stat(at, true).type !== "dir") throw { wasi: E.NOTDIR }; cwd = at; }
+      else if (cmd === 4) { const e = t.get(fd); if (!e) throw { wasi: E.BADF }; if (e.d.kind !== "dir") throw { wasi: E.NOTDIR }; cwd = e.d.path; }
+      else throw { wasi: E.INVAL };
+    }
+    for (const [fd, e] of t) if (e.cloexec) t.delete(fd);
+    return { t, cwd };
+  };
+  // What a child's fd is (wasi-worker.js's process side reads it): the process's own fd n, a pipe's end, a file, nothing.
+  const specOf = (d) => {
+    if (!d) return null;
+    if (d.kind === "stdio") return { kind: "inherit", n: d.n };
+    if (d.kind === "pipe") return { kind: d.r ? "read" : "write", sab: (d.r ?? d.w).i.buffer, holders: d.holders.buffer };
+    if (d.kind === "file") return d.char && d.path === "/dev/null" ? null : { kind: "file", path: d.path, pos: d.pos ?? 0, append: !!d.append };
+    return null;
+  };
+  const spawn = (name, args, env, ops, nops, sigs, nsigs, search, path, out) => {
+    if (!proc.call) return E.NOSYS;
+    const { t, cwd } = childFds(ops, nops);
+    const stdio = [0, 1, 2].map((fd) => specOf(t.get(fd)?.d));
+    // fds 3 and up: a pipe's ends only (a node child's)
+    const extra = [...t].filter(([fd, e]) => fd > 2 && e.d.kind === "pipe").map(([fd, e]) => ({ fd, ...specOf(e.d) }));
+    const signals = [];
+    for (let i = 0; i < nsigs; i++) signals.push({ sig: dv().getUint8(sigs + i * 2), disp: dv().getUint8(sigs + i * 2 + 1) });
+    // The child holds the pipes' ends it got until it ends (the process side lets them go then).
+    const held = new Map();
+    for (const x of [...stdio, ...extra]) if (x?.holders) held.set(x.sab, [x.holders, x.kind === "write" ? 0 : 1]);
+    for (const [h, side] of held.values()) Atomics.add(new Int32Array(h), side, 1);
+    const r = proc.call({ op: "spawn", file: name, args, env: env ?? proc.env ?? {}, cwd, search: !!search, path, stdio, fds: extra, signals });
+    if (r.errno) { for (const [h, side] of held.values()) Atomics.sub(new Int32Array(h), side, 1); return r.errno; }
+    kids.add(r.pid);
+    u32(out, r.pid);
   };
   // The terminal's state of tty_set (wasix's: echo, line_buffered, line_feeds), its raw mode the process's.
   const term = { echo: true, line_buffered: true, line_feeds: true };
@@ -114,7 +182,32 @@ export function wasixLite(core, proc = {}) {
       core.setCwd(path);
     }),
     proc_id: (out) => (u32(out, proc.pid ?? 1), E.SUCCESS),
-    proc_parent: (pid, out) => (pid !== (proc.pid ?? 1) ? E.SRCH : (u32(out, proc.ppid ?? 0), E.SUCCESS)),
+    proc_parent: (pid, out) => (kids.has(pid) ? (u32(out, proc.pid ?? 1), E.SUCCESS) : pid !== (proc.pid ?? 1) ? E.SRCH : (u32(out, proc.ppid ?? 0), E.SUCCESS)),
+    // (its strings as pointer and length, as wasix_32v1's ABI lowers them; args and envs arrays of NUL-terminated
+    // strings, envs none or empty: the process's, as wasix-libc's system() passes an empty one)
+    proc_spawn3: wrap((name, nameLen, args, nargs, envs, nenvs, ops, nops, sigs, nsigs, search, path, pathLen, out) => spawn(str(name, nameLen), cstrs(args, nargs), envs && nenvs ? envOf(cstrs(envs, nenvs)) : null, ops, nops, sigs, nsigs, search, path ? str(path, pathLen) : "", out)),
+    // (args, envs: line-feed lists)
+    proc_spawn2: wrap((name, nameLen, args, argsLen, envs, envsLen, ops, nops, sigs, nsigs, search, path, pathLen, out) => { const e = envs && envsLen ? lines(str(envs, envsLen)) : null; return spawn(str(name, nameLen), lines(str(args, argsLen)), e?.length ? envOf(e) : null, ops, nops, sigs, nsigs, search, path ? str(path, pathLen) : "", out); }),
+    // pid: __wasi_option_pid_t (tag, pid at 4); status: __wasi_join_status_t (tag; exit_normal's code, or exit_signal's
+    // code and signal, at 2 and 4). A signal the program takes meanwhile ends a wait with EINTR (proc.call's).
+    proc_join: wrap((pp, flags, sp) => {
+      if (!proc.call) return ECHILD;
+      const some = dv().getUint8(pp) === 1, r = proc.call({ op: "join", pid: some ? dv().getUint32(pp + 4, true) : null, nonblock: !!(flags & 1) }, true);
+      if (r.errno) return r.errno;
+      const d = dv();
+      d.setUint8(pp, 1); d.setUint32(pp + 4, r.pid ?? 0, true);
+      d.setUint8(sp, r.nothing ? 0 : r.signal ? 2 : 1);
+      d.setUint16(sp + 2, r.nothing || r.signal ? 0 : r.code & 0xff, true);
+      d.setUint8(sp + 4, r.signal ?? 0);
+      if (!r.nothing) kids.delete(r.pid);
+    }),
+    // To itself (its pid): proc_raise's; anyone else's through the process side (its children's kill, else kill-pid).
+    proc_signal: wrap((pid, sig) => {
+      if (sig < 0 || sig > 64) return E.INVAL;
+      if (pid === (proc.pid ?? 1)) return sig ? raise(sig) : E.SUCCESS;
+      if (!proc.call) return E.NOSYS;
+      return proc.call({ op: "signal", pid, sig }).errno || E.SUCCESS;
+    }),
     fd_dup: (fd, out) => {
       const e = fds.get(fd);
       if (!e) return E.BADF;
@@ -140,11 +233,12 @@ export function wasixLite(core, proc = {}) {
       e.cloexec = !!(flags & 1);
       return E.SUCCESS;
     },
-    // One way, as Wasmer's: the first fd reads what the second writes.
+    // One way, as Wasmer's: the first fd reads what the second writes. Its holders: this process, of each end.
     fd_pipe: (rp, wp) => {
-      const sab = PipeWriter.create(PIPE_BYTES);
-      const r = install(lowest(0), { kind: "pipe", r: new PipeReader(sab) });
-      const w = install(lowest(0), { kind: "pipe", w: new PipeWriter(sab) });
+      const sab = PipeWriter.create(PIPE_BYTES), holders = new Int32Array(new SharedArrayBuffer(8));
+      holders[0] = holders[1] = 1;
+      const r = install(lowest(0), { kind: "pipe", r: new PipeReader(sab), holders });
+      const w = install(lowest(0), { kind: "pipe", w: new PipeWriter(sab), holders });
       u32(rp, r);
       u32(wp, w);
       return E.SUCCESS;
