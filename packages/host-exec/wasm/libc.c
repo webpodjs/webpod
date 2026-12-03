@@ -21,6 +21,8 @@ static unsigned sizeClass(size_t n, size_t *size) {
 }
 
 void *malloc(size_t n) {
+  // (past a GiB, sizeClass's rounding would wrap: no such block)
+  if (n > ((size_t)1 << 30)) return 0;
   size_t size;
   unsigned c = sizeClass(n ? (n + 15) & ~(size_t)15 : 16, &size);
   if (freed[c]) { block *b = freed[c]; freed[c] = b->next; return (char *)b + 16; }
@@ -38,7 +40,7 @@ void free(void *p) {
   unsigned c = sizeClass(b->size, &size);
   b->next = freed[c]; freed[c] = b;
 }
-void *calloc(size_t k, size_t n) { size_t t = k * n; unsigned char *p = malloc(t); if (p) __builtin_memset(p, 0, t); return p; }
+void *calloc(size_t k, size_t n) { size_t t; if (__builtin_mul_overflow(k, n, &t)) return 0; unsigned char *p = malloc(t); if (p) __builtin_memset(p, 0, t); return p; }
 void *memcpy(void *d, const void *s, size_t n) { unsigned char *a = d; const unsigned char *b = s; while (n--) *a++ = *b++; return d; }
 void *memset(void *d, int c, size_t n) { unsigned char *a = d; while (n--) *a++ = (unsigned char)c; return d; }
 void *memmove(void *d, const void *s, size_t n) { unsigned char *a = d; const unsigned char *b = s; if (a < b) while (n--) *a++ = *b++; else { a += n; b += n; while (n--) *--a = *--b; } return d; }

@@ -21,9 +21,9 @@ function windowsOf(x) {
 }
 // The window's pointer to input's bytes from `used` on, and how many (WINDOW at most): copied there unless they are
 // already (node hands the rest of the same input back while the output fills chunk by chunk).
-function windowIn(w, owner, mem, input, used) {
+function windowIn(w, owner, mem, input, used, again) {
   const at = input.byteOffset + used;
-  if (w.owner === owner && w.buffer === input.buffer && at >= w.offset && at < w.offset + w.len) return [w.inPtr + (at - w.offset), Math.min(w.offset + w.len - at, input.length - used)];
+  if (again && w.owner === owner && w.buffer === input.buffer && at >= w.offset && at < w.offset + w.len) return [w.inPtr + (at - w.offset), Math.min(w.offset + w.len - at, input.length - used)];
   const n = Math.min(WINDOW, input.length - used);
   mem().set(input.subarray(used, used + n), w.inPtr);
   Object.assign(w, { owner, buffer: input.buffer, offset: at, len: n });
@@ -65,10 +65,12 @@ class WasmInflate {
       if (!(members && input.length && input[0] !== 0)) { this.availIn = input.length; this.availOut = out.length; return 1; }
       this.init();
     }
-    const x = this.x, w = this.win, s = this.s;
+    const x = this.x, w = this.win, s = this.s, t = this.tail;
+    // (what the window has is this input's only where it is the rest of the last one, or later in this call)
+    const tail = !!t && t.buffer === input.buffer && t.end === input.byteOffset + input.length && input.length <= t.left;
     let used = 0, made = 0, err;
     for (;;) {
-      const [p, n] = windowIn(w, this, () => this.mem(), input, used), room = Math.min(WINDOW, out.length - made);
+      const [p, n] = windowIn(w, this, () => this.mem(), input, used, tail || used > 0), room = Math.min(WINDOW, out.length - made);
       let d = this.dv();
       d.setUint32(s, p, true); d.setUint32(s + 4, n, true);
       d.setUint32(s + 12, w.outPtr, true); d.setUint32(s + 16, room, true);
@@ -87,6 +89,7 @@ class WasmInflate {
     // (zlib's for the whole: Z_BUF_ERROR where none of it went anywhere, or Z_FINISH did not end it)
     if (err === 0 || err === -5) err = (!used && !made) || flush === 4 ? -5 : 0;
     this.availIn = input.length - used; this.availOut = out.length - made;
+    this.tail = { buffer: input.buffer, end: input.byteOffset + input.length, left: this.availIn };
     if (err === 1) this.release();
     return err;
   }
@@ -149,24 +152,25 @@ class CodecStream {
   // which is there already.
   inputAt(input) {
     const l = this.lastIn;
-    if (l && l.buffer === input.buffer && input.byteOffset + input.length === l.end && input.length <= l.len) return this.inPtr + (l.len - input.length);
+    if (l && l.buffer === input.buffer && input.byteOffset + input.length === l.end && input.length <= l.left) return this.inPtr + (l.len - input.length);
     if (input.length > this.inCap) {
       if (this.inPtr) this.x.free(this.inPtr);
       this.inCap = Math.max(16384, 2 ** Math.ceil(Math.log2(input.length)));
       this.inPtr = this.x.malloc(this.inCap);
     }
     this.mem().set(input, this.inPtr);
-    this.lastIn = { buffer: input.buffer, end: input.byteOffset + input.length, len: input.length };
+    this.lastIn = { buffer: input.buffer, end: input.byteOffset + input.length, len: input.length, left: input.length };
     return this.inPtr;
   }
   // As one call of the codec's on all of input and output would (WasmInflate.inflate's windows): on while a call
   // stopped at a window's end only, not past the end of a stream (brotli's success, zstd's frame) or an error.
   run(flush, input, output) {
-    const x = this.x, k = this.kind, w = this.win, sc = this.scratch, at = this.enc ? this.inputAt(input) : 0;
+    const x = this.x, k = this.kind, w = this.win, sc = this.scratch, at = this.enc ? this.inputAt(input) : 0, t = this.tail;
+    const tail = !this.enc && !!t && t.buffer === input.buffer && t.end === input.byteOffset + input.length && input.length <= t.left;
     this.flush = flush;
     let used = 0, made = 0;
     for (;;) {
-      const [p, n] = this.enc ? [at + used, input.length - used] : windowIn(w, this, () => this.mem(), input, used), room = Math.min(WINDOW, output.length - made);
+      const [p, n] = this.enc ? [at + used, input.length - used] : windowIn(w, this, () => this.mem(), input, used, tail || used > 0), room = Math.min(WINDOW, output.length - made);
       let leftIn, leftOut, end = false;
       if (k.startsWith("brotli")) {
         const d = this.dv();
@@ -193,6 +197,8 @@ class CodecStream {
       if (gave) output.set(this.mem().subarray(w.outPtr, w.outPtr + gave), made);
       used += took; made += gave;
       if (!end && (took || gave) && ((!leftIn && used < input.length) || (!leftOut && made < output.length))) continue;
+      if (this.enc) this.lastIn.left = input.length - used;
+      else this.tail = { buffer: input.buffer, end: input.byteOffset + input.length, left: input.length - used };
       return [input.length - used, output.length - made];
     }
   }
