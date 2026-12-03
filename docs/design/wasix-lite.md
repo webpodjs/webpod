@@ -58,9 +58,9 @@ program runs on.
 |---|---|---|
 | `getcwd(path, *len)`, `chdir(path)` | the process's cwd, start's at first; `chdir` checks the directory through the VFS | wasi-libc keeps a cwd of its own (relative paths): libwebpod-wasix's `chdir` sets both |
 | `proc_id`, `proc_parent` | the host pid and ppid (the controller's), as `getpid` of a node process | `proc_parent` of another pid: ESRCH unless it is a child |
-| `fd_dup(fd)`, `fd_dup2(fd, min, cloexec)` | a new fd on the same open file description (§4.2) | |
+| `fd_dup(fd)`, `fd_dup2(fd, min, cloexec)` | a new fd on the same open file description (§4.2): `fd_dup`'s the lowest free one, `fd_dup2`'s the lowest from `min` on (F_DUPFD's, Wasmer's) | `fd_renumber` stays preview 1's (`from` goes; Wasmer keeps it): libwebpod-wasix's `dup2(old, new)` closes `new`, then `fd_dup2(old, new, 0)` |
 | `fd_fdflags_get/set` | FD_CLOEXEC on the fd (wasix-libc's `fcntl(F_SETFD)`) | |
-| `fd_pipe(*r, *w)` | a pair of SAB pipes (pipe.js), both ends in the fd table; WASIX pipes are both ways: two rings | 64 KB each, a Linux pipe's |
+| `fd_pipe(*r, *w)` | a SAB pipe (pipe.js), its two ends in the fd table: the first reads what the second writes, as Wasmer's (its header calls them both ways) | 64 KB, a Linux pipe's |
 | `poll_oneoff` (preview 1) | widened: pipes and sockets as well as stdin and clocks, read and write readiness | `epoll_*`: later, on the same readiness |
 | `tty_get/tty_set` | cols and rows from start's size and resize; `echo` / `line_buffered` set raw mode as `setRawMode` does (HostTty for the shim's processes) | width and height 0 |
 | `proc_signals_sizes_get`, `proc_signals_get` | the dispositions the parent passed (`proc_spawn`'s, ignored signals of a guest parent) | wasix-libc's start needs them |
@@ -174,8 +174,8 @@ controller (page) <-protocol 1-> light Worker: the process (event loop) <-SAB-> 
 ### 4.2 The fd table
 
 createWasi's table becomes a table of open file descriptions with reference counts: stdio (the process's own),
-file and directory (9P handles), pipe end, socket, and later epoll. `fd_dup`, `fd_dup2` and `fd_renumber` share
-an entry, `fd_close` drops a reference, FD_CLOEXEC is per fd. A `dup2` onto 0, 1 or 2 replaces the process's
+file and directory (9P handles), pipe end, socket, and later epoll. `fd_dup` and `fd_dup2` share an entry,
+`fd_renumber` moves one, `fd_close` drops a reference, FD_CLOEXEC is per fd. A `dup2` onto 0, 1 or 2 replaces the process's
 stdio for the program (what `2>&1` in a library does). `fd_fdstat_get` reports a pipe as a socket (uvwasi's, as
 ), a socket as `socket_stream` or `socket_dgram`.
 
