@@ -16,6 +16,7 @@ the manifest its runner reads, docs/host-exec.md). Each tool is a directory here
 | postgres | `@webpodjs/tool-postgres` | `postgres`, `initdb`, `psql`, `pg_isready` (PGlite) | 19.0 (PGlite 0.6.1, npm) | Apache-2.0 OR PostgreSQL |
 | php | `@webpodjs/tool-php` | `php` (CLI, `php -S`), `composer` (abi "node": php-wasm) | 8.4.28 (php-wasm 3.1.67, npm) | GPL-2.0-or-later, PHP-3.01 and the libraries' |
 | pyodide | `@webpodjs/tool-pyodide` | `python`, `python3`, `python3.14`, `pip`, `pip3`, `pip3.14` (Pyodide: CPython for emscripten, a node program, abi `node`; venv, pip) | 314.0.8 (npm's tarball) | MPL-2.0, PSF-2.0, MIT |
+| duckdb | `@webpodjs/tool-duckdb` | `duckdb` (abi "node": DuckDB's CLI on duckdb-wasm) | 1.4.3 (duckdb-wasm 1.32.0, npm) | MIT and the libraries' |
 
 ```sh
 scripts/tools/build.sh <tool> <out> [--native]   # <out>/webpodjs-tool-<name>-<version>.tgz, <out>/SHA256SUMS
