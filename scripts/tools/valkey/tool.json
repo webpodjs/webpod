@@ -1,0 +1,56 @@
+{
+  "name": "valkey",
+  "version": "9.1.1",
+  "revision": 1,
+  "title": "Valkey",
+  "summary": "the BSD-licensed Redis fork, an in-memory data store (valkey-server and valkey-cli, also as redis-server and redis-cli)",
+  "license": "BSD-3-Clause AND MIT AND BSD-2-Clause AND BSL-1.0 AND Zlib AND ISC AND CC0-1.0 AND (MIT OR Apache-2.0 OR BSL-1.0)",
+  "homepage": "https://valkey.io",
+  "source": {
+    "git": "https://github.com/michaelkremenetsky/valkey-wasm",
+    "tag": "v0.1.1",
+    "commit": "60e471dae1e5a37c58bc7a38352c7045c2f1ff3b"
+  },
+  "upstream": "valkey-wasm (Valkey 9.1.1)",
+  "bundles": [
+    {
+      "name": "Lua",
+      "version": "5.1 with cjson, cmsgpack, struct, bit",
+      "license": "MIT",
+      "source": "Valkey's deps/lua"
+    },
+    {
+      "name": "hdr_histogram, fpconv, fast_float and the other authors' sources",
+      "version": "in Valkey 9.1.1",
+      "license": "BSD-2-Clause OR CC0-1.0, BSL-1.0, MIT OR Apache-2.0 OR BSL-1.0; the others' BSD-2-Clause, BSD-3-Clause, MIT, Zlib, ISC, CC0-1.0",
+      "source": "Valkey's deps/ and src/, the others' notices in licenses/NOTICES"
+    }
+  ],
+  "notes": [
+    "The server is Valkey 9.1.1 built for wasm32-wasip1 from valkey-wasm (Valkey's source with its event loop and sockets bridged to node:net), run as a node program (abi \"node\"): a Redis client anywhere in the pod connects to its port. Lua scripting, streams, blocking commands, pub/sub and transactions are Valkey's own.",
+    "No persistence: Valkey forks to save, and this build has no fork (save and appendonly are off): the data lives as long as the server. No threads (io-threads 1), no TLS, no cluster or replication.",
+    "The command line is redis-server's: a configuration file and --option value pairs; the port and the address to bind are the server's, the others are set on the running server (CONFIG SET), and one it cannot take stops it as a bad configuration does.",
+    "valkey-cli is a JavaScript one (a WASI program cannot open a connection): a command on the command line, commands from stdin, a prompt on a terminal, with valkey-cli's options -h -p -a --user -n -u -r -i -x -e -2/-3 --raw/--no-raw and its formatting of replies; not its modes (--scan, --bigkeys, --pipe, --cluster, --eval, ...)."
+  ],
+  "webpod": {
+    "abi": "node",
+    "commands": {
+      "valkey-server": {
+        "main": "lib/server.mjs"
+      },
+      "redis-server": {
+        "main": "lib/server.mjs"
+      },
+      "valkey-cli": {
+        "main": "lib/cli.mjs"
+      },
+      "redis-cli": {
+        "main": "lib/cli.mjs"
+      }
+    },
+    "needs": {
+      "stdin": true,
+      "net": true
+    }
+  }
+}

@@ -1,0 +1,862 @@
+{
+  "cases": [
+    {
+      "name": "version",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15440",
+        "PGUSER": "postgres"
+      },
+      "compare": "code",
+      "cmd": [
+        "psql",
+        "--version"
+      ]
+    },
+    {
+      "name": "select",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15441",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15441
+      },
+      "cmd": [
+        "psql",
+        "-X",
+        "-c",
+        "select 1 as a, 'x' as b"
+      ]
+    },
+    {
+      "name": "aligned",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15442",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15442
+      },
+      "before": [
+        [
+          "psql",
+          "-X",
+          "-q",
+          "-c",
+          "create table t(id int, name text, v numeric, note text); insert into t values (1, 'alice', 1.5, E'line1\\nline2'), (22, '日本語', null, null), (333, 'b', -2, 'x')"
+        ]
+      ],
+      "cmd": [
+        "psql",
+        "-X",
+        "-c",
+        "select * from t order by id"
+      ]
+    },
+    {
+      "name": "expanded",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15443",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15443
+      },
+      "before": [
+        [
+          "psql",
+          "-X",
+          "-q",
+          "-c",
+          "create table t(id int, name text, v numeric, note text); insert into t values (1, 'alice', 1.5, E'line1\\nline2'), (22, '日本語', null, null), (333, 'b', -2, 'x')"
+        ]
+      ],
+      "cmd": [
+        "psql",
+        "-X",
+        "-x",
+        "-c",
+        "select * from t order by id"
+      ]
+    },
+    {
+      "name": "expanded-wide",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15444",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15444
+      },
+      "cmd": [
+        "psql",
+        "-X",
+        "-x",
+        "-c",
+        "select 1 as id, 'a much longer value here' as description, 'x' as a_very_long_column_name"
+      ]
+    },
+    {
+      "name": "unaligned",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15445",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15445
+      },
+      "before": [
+        [
+          "psql",
+          "-X",
+          "-q",
+          "-c",
+          "create table t(id int, name text, v numeric, note text); insert into t values (1, 'alice', 1.5, E'line1\\nline2'), (22, '日本語', null, null), (333, 'b', -2, 'x')"
+        ]
+      ],
+      "cmd": [
+        "psql",
+        "-X",
+        "-A",
+        "-c",
+        "select * from t order by id"
+      ]
+    },
+    {
+      "name": "tuples-only",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15446",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15446
+      },
+      "before": [
+        [
+          "psql",
+          "-X",
+          "-q",
+          "-c",
+          "create table t(id int, name text, v numeric, note text); insert into t values (1, 'alice', 1.5, E'line1\\nline2'), (22, '日本語', null, null), (333, 'b', -2, 'x')"
+        ]
+      ],
+      "cmd": [
+        "psql",
+        "-X",
+        "-t",
+        "-c",
+        "select id, name from t order by id"
+      ]
+    },
+    {
+      "name": "At-F",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15447",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15447
+      },
+      "before": [
+        [
+          "psql",
+          "-X",
+          "-q",
+          "-c",
+          "create table t(id int, name text, v numeric, note text); insert into t values (1, 'alice', 1.5, E'line1\\nline2'), (22, '日本語', null, null), (333, 'b', -2, 'x')"
+        ]
+      ],
+      "cmd": [
+        "psql",
+        "-X",
+        "-At",
+        "-F",
+        ",",
+        "-c",
+        "select id, name, v from t order by id"
+      ]
+    },
+    {
+      "name": "csv",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15448",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15448
+      },
+      "before": [
+        [
+          "psql",
+          "-X",
+          "-q",
+          "-c",
+          "create table t(id int, name text, v numeric, note text); insert into t values (1, 'alice', 1.5, E'line1\\nline2'), (22, '日本語', null, null), (333, 'b', -2, 'x')"
+        ]
+      ],
+      "cmd": [
+        "psql",
+        "-X",
+        "--csv",
+        "-c",
+        "select * from t order by id"
+      ]
+    },
+    {
+      "name": "null-pset",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15449",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15449
+      },
+      "cmd": [
+        "psql",
+        "-X",
+        "-P",
+        "null=NULL",
+        "-c",
+        "select null as n, 1 as one"
+      ]
+    },
+    {
+      "name": "empty-result",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15450",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15450
+      },
+      "cmd": [
+        "psql",
+        "-X",
+        "-c",
+        "select 1 as a where false"
+      ]
+    },
+    {
+      "name": "types",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15451",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15451
+      },
+      "cmd": [
+        "psql",
+        "-X",
+        "-c",
+        "select '{1,2}'::int[] as arr, true as b, '2024-01-01 12:00'::timestamp as ts, interval '1 day 2 hours' as iv, 1.50::numeric(10,2) as n, 'a'::char(3) as c, '{\"k\": [1, null]}'::jsonb as j, 2^62::bigint as big, 3.25::float8 as f"
+      ]
+    },
+    {
+      "name": "commands",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15452",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15452
+      },
+      "cmd": [
+        "psql",
+        "-X",
+        "-c",
+        "create table u(x int)",
+        "-c",
+        "insert into u values (1), (2)",
+        "-c",
+        "update u set x = 3",
+        "-c",
+        "delete from u",
+        "-c",
+        "drop table u"
+      ]
+    },
+    {
+      "name": "multi-statement",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15453",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15453
+      },
+      "cmd": [
+        "psql",
+        "-X",
+        "-c",
+        "select 1 as a; select 2 as b"
+      ]
+    },
+    {
+      "name": "many-rows",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15454",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15454
+      },
+      "cmd": [
+        "psql",
+        "-X",
+        "-c",
+        "select g as n, md5(g::text) as h from generate_series(1, 300) g"
+      ]
+    },
+    {
+      "name": "error",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15455",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15455
+      },
+      "code": 1,
+      "stderr": true,
+      "cmd": [
+        "psql",
+        "-X",
+        "-c",
+        "select * from nosuch"
+      ]
+    },
+    {
+      "name": "error-detail",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15456",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15456
+      },
+      "code": 1,
+      "stderr": true,
+      "before": [
+        [
+          "psql",
+          "-X",
+          "-q",
+          "-c",
+          "create table k(id int primary key)",
+          "-c",
+          "insert into k values (1)"
+        ]
+      ],
+      "cmd": [
+        "psql",
+        "-X",
+        "-c",
+        "insert into k values (1)"
+      ]
+    },
+    {
+      "name": "notice",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15457",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15457
+      },
+      "stderr": true,
+      "cmd": [
+        "psql",
+        "-X",
+        "-c",
+        "do $$ begin raise notice 'hello %', 42; end $$"
+      ]
+    },
+    {
+      "name": "file",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15458",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15458
+      },
+      "code": 0,
+      "stderr": true,
+      "extra": {
+        "s.sql": "select 1 as one;\n\\echo hello world\nselect * from nosuch;\n-- a comment; with a semicolon\nselect /* a; b */ 2 as two;\nselect $tag$semi;colon$tag$ as s;\nselect 1\n+ 1 as multiline;\ncreate function f() returns int as $$ begin return 1; end; $$ language plpgsql;\nselect f();\n"
+      },
+      "cmd": [
+        "psql",
+        "-X",
+        "-f",
+        "s.sql"
+      ]
+    },
+    {
+      "name": "file-stop",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15459",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15459
+      },
+      "code": 3,
+      "stderr": true,
+      "extra": {
+        "s.sql": "select 1 as one;\nselect * from nosuch;\nselect 2 as two;\n"
+      },
+      "cmd": [
+        "psql",
+        "-X",
+        "-v",
+        "ON_ERROR_STOP=1",
+        "-f",
+        "s.sql"
+      ]
+    },
+    {
+      "name": "single-transaction",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15460",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15460
+      },
+      "stderr": true,
+      "before": [
+        [
+          "psql",
+          "-X",
+          "-q",
+          "-c",
+          "create table st0(x int)"
+        ]
+      ],
+      "extra": {
+        "s.sql": "create table st(x int);\ninsert into st values (1);\nselect * from nosuch;\n"
+      },
+      "cmd": [
+        "psql",
+        "-X",
+        "-1",
+        "-f",
+        "s.sql"
+      ]
+    },
+    {
+      "name": "echo",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15461",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15461
+      },
+      "cmd": [
+        "psql",
+        "-X",
+        "-e",
+        "-c",
+        "select 7 as seven"
+      ]
+    },
+    {
+      "name": "meta-describe",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15462",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15462
+      },
+      "before": [
+        [
+          "psql",
+          "-X",
+          "-q",
+          "-c",
+          "create table t(id serial primary key, name text not null default 'x', v numeric check (v > 0), u int references t(id))",
+          "-c",
+          "create index on t(name)",
+          "-c",
+          "create view vv as select 1 as one"
+        ]
+      ],
+      "cmd": [
+        "psql",
+        "-X",
+        "-c",
+        "\\dt",
+        "-c",
+        "\\d",
+        "-c",
+        "\\d t",
+        "-c",
+        "\\di",
+        "-c",
+        "\\dv",
+        "-c",
+        "\\ds",
+        "-c",
+        "\\dn"
+      ]
+    },
+    {
+      "name": "meta-du",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15463",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15463
+      },
+      "cmd": [
+        "psql",
+        "-X",
+        "-c",
+        "\\du"
+      ]
+    },
+    {
+      "name": "meta-x-file",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15464",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15464
+      },
+      "extra": {
+        "x.sql": "\\x\nselect 1 as a, 2 as b;\n\\x off\nselect 3 as c;\n"
+      },
+      "cmd": [
+        "psql",
+        "-X",
+        "-f",
+        "x.sql"
+      ]
+    },
+    {
+      "name": "uri",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15465",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15465
+      },
+      "cmd": [
+        "psql",
+        "-X",
+        "postgresql://postgres@127.0.0.1:15465/postgres",
+        "-c",
+        "select current_database(), current_user"
+      ]
+    },
+    {
+      "name": "refused",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15466",
+        "PGUSER": "postgres"
+      },
+      "code": 2,
+      "stderr": true,
+      "cmd": [
+        "psql",
+        "-X",
+        "-p",
+        "15999",
+        "-c",
+        "select 1"
+      ]
+    },
+    {
+      "name": "pg-isready",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15467",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15467
+      },
+      "cmd": [
+        "pg_isready"
+      ]
+    },
+    {
+      "name": "pg-isready-down",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15468",
+        "PGUSER": "postgres"
+      },
+      "code": 2,
+      "cmd": [
+        "pg_isready",
+        "-p",
+        "15998"
+      ]
+    },
+    {
+      "name": "initdb-then-start",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15469",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "pgdir"
+        ],
+        "port": 15469
+      },
+      "cmd": [
+        "psql",
+        "-X",
+        "-At",
+        "-c",
+        "select count(*) > 0 from pg_class"
+      ],
+      "prepare": [
+        [
+          "initdb",
+          "-D",
+          "pgdir"
+        ]
+      ]
+    },
+    {
+      "name": "stdin-script",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15470",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15470
+      },
+      "stdin": "select 1 as a;\nselect * from nosuch;\nselect 2 as b;\n",
+      "stderr": true,
+      "cmd": [
+        "psql",
+        "-X"
+      ]
+    },
+    {
+      "name": "stdin-stop",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15471",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15471
+      },
+      "code": 3,
+      "stdin": "select 1 as a;\nselect * from nosuch;\nselect 2 as b;\n",
+      "stderr": true,
+      "cmd": [
+        "psql",
+        "-X",
+        "-v",
+        "ON_ERROR_STOP=1"
+      ]
+    },
+    {
+      "name": "connections",
+      "env": {
+        "PGHOST": "127.0.0.1",
+        "PGPORT": "15480",
+        "PGUSER": "postgres"
+      },
+      "serve": {
+        "cmd": [
+          "postgres",
+          "-D",
+          "data"
+        ],
+        "port": 15480
+      },
+      "extra": {
+        "multi.mjs": "// Connections on the one backend: their prepared statements (named, unnamed), an extended batch split across writes, a\n// transaction and an extended query the others wait for, connections gone in them, COPY FROM STDIN with its data in\n// pieces.\nimport net from \"node:net\";\nconst port = Number(process.env.PGPORT);\nconst msg = (t, body) => { const b = Buffer.alloc(5 + body.length); b[0] = t.charCodeAt(0); b.writeInt32BE(4 + body.length, 1); body.copy(b, 5); return b; };\nconst cs = (s) => Buffer.from(s + \"\\0\");\nconst pause = (ms) => new Promise((ok) => setTimeout(ok, ms));\nasync function conn() {\n  const s = net.connect(port, \"127.0.0.1\"); await new Promise((ok) => s.on(\"connect\", ok));\n  let buf = Buffer.alloc(0); const waiters = [];\n  s.on(\"data\", (d) => { buf = Buffer.concat([buf, d]); waiters.splice(0).forEach((w) => w()); });\n  const p = Buffer.from(\"user\\0postgres\\0database\\0postgres\\0\\0\"), m = Buffer.alloc(8 + p.length); m.writeInt32BE(8 + p.length, 0); m.writeInt32BE(196608, 4); p.copy(m, 8); s.write(m);\n  // The messages up to the next ReadyForQuery (or CopyInResponse): data rows, errors, commands.\n  const until = async (end = \"Z\") => { for (;;) { let o = 0; const seen = []; while (o + 5 <= buf.length) { const t = String.fromCharCode(buf[o]), n = buf.readInt32BE(o + 1); if (o + 1 + n > buf.length) break; const body = buf.subarray(o + 5, o + 1 + n); if (t === \"D\") seen.push(\"row \" + body.toString(\"utf8\", 6, 6 + body.readInt32BE(2))); else if (t === \"E\") seen.push(\"error \" + body.toString(\"utf8\").split(\"\\0\").find((f) => f.startsWith(\"M\")).slice(1)); else if (t === \"C\") seen.push(body.toString(\"utf8\", 0, n - 5)); else if (t === \"G\") seen.push(\"copy in\"); o += 1 + n; if (t === end || t === \"Z\") { buf = buf.subarray(o); return seen.join(\", \"); } } await new Promise((ok) => waiters.push(ok)); } };\n  await until();\n  return { s, until, q: (sql) => { s.write(msg(\"Q\", cs(sql))); return until(); } };\n}\nconst parse = (name, sql) => msg(\"P\", Buffer.concat([cs(name), cs(sql), Buffer.from([0, 0])]));\nconst bind = (stmt) => msg(\"B\", Buffer.concat([cs(\"\"), cs(stmt), Buffer.from([0, 0, 0, 0, 0, 0])]));\nconst exec = msg(\"E\", Buffer.concat([cs(\"\"), Buffer.from([0, 0, 0, 0])])), sync = msg(\"S\", Buffer.alloc(0)), flush = msg(\"H\", Buffer.alloc(0));\nconst a = await conn(), b = await conn();\na.s.write(Buffer.concat([parse(\"s1\", \"select 'a''s'\"), sync])); console.log(\"a parse s1:\", await a.until());\nb.s.write(Buffer.concat([parse(\"s1\", \"select 'b''s'\"), sync])); console.log(\"b parse s1:\", await b.until());\na.s.write(Buffer.concat([bind(\"s1\"), exec, sync])); console.log(\"a run s1:\", await a.until());\nb.s.write(Buffer.concat([bind(\"s1\"), exec, sync])); console.log(\"b run s1:\", await b.until());\n// a's unnamed statement, its Bind in another write, b's whole batch between them.\na.s.write(parse(\"\", \"select 'a unnamed'\"));\nawait pause(100);\nb.s.write(Buffer.concat([parse(\"\", \"select 'b unnamed'\"), bind(\"\"), exec, sync]));\nconsole.log(\"b unnamed:\", await b.until());\na.s.write(Buffer.concat([bind(\"\"), exec, sync])); console.log(\"a unnamed:\", await a.until());\n// a's unnamed statement from one Sync to the next, b's between.\na.s.write(Buffer.concat([parse(\"\", \"select 'a unnamed, later'\"), sync])); console.log(\"a parse unnamed:\", await a.until());\nb.s.write(Buffer.concat([parse(\"\", \"select 'b unnamed, between'\"), bind(\"\"), exec, sync])); console.log(\"b unnamed:\", await b.until());\na.s.write(Buffer.concat([bind(\"\"), exec, sync])); console.log(\"a unnamed:\", await a.until());\n// a's transaction, then a's extended query flushed and not synced: b waits for their ends (a new connection does not).\nconsole.log(\"a:\", await a.q(\"create table m(x int); begin; insert into m values (1)\"));\nlet order = [], bDone = b.q(\"select count(*) from m\").then((r) => order.push(\"b \" + r));\nawait pause(300);\nconst e = await conn();\norder.push(\"e connected\");\norder.push(\"a \" + await a.q(\"insert into m values (2); commit\"));\ne.s.destroy();\nawait bDone;\nconsole.log(order.join(\" | \"));\na.s.write(Buffer.concat([parse(\"\", \"insert into m values (3)\"), bind(\"\"), exec, flush]));\nawait pause(100);\norder = []; bDone = b.q(\"select count(*) from m\").then((r) => order.push(\"b \" + r));\nawait pause(300);\norder.push(\"a flushed\");\na.s.write(sync); order.push(\"a synced \" + await a.until());\nawait bDone;\nconsole.log(order.join(\" | \"));\n// a gone in a transaction, c gone in an extended query: rolled back.\nawait a.q(\"begin; insert into m values (4)\");\na.s.destroy();\nconst c = await conn();\nc.s.write(Buffer.concat([parse(\"\", \"insert into m values (5)\"), bind(\"\"), exec, flush]));\nawait pause(200);\nc.s.destroy();\nawait pause(200);\nconsole.log(\"after a and c left:\", await b.q(\"select count(*) from m\"));\nconsole.log(\"statements left (b's s1 and unnamed):\", await b.q(\"select count(*) from pg_prepared_statements\"));\n// COPY FROM STDIN, its data in pieces; into a table there is not; in an extended query.\nb.s.write(msg(\"Q\", cs(\"-- the rows\\ncopy m from stdin\"))); console.log(\"b copy:\", await b.until(\"G\"));\nfor (const rows of [\"10\\n11\\n\", \"1\", \"2\\n13\\n\"]) { b.s.write(msg(\"d\", Buffer.from(rows))); await pause(50); }\nb.s.write(msg(\"c\", Buffer.alloc(0))); console.log(\"b copied:\", await b.until());\nconsole.log(\"b:\", await b.q(\"select count(*), sum(x) from m\"));\nb.s.write(msg(\"Q\", cs(\"copy nosuch from stdin\"))); console.log(\"b copy:\", await b.until(\"G\"));\nb.s.write(Buffer.concat([msg(\"d\", Buffer.from(\"1\\n\")), msg(\"c\", Buffer.alloc(0))])); console.log(\"b copied:\", await b.until());\nb.s.write(Buffer.concat([parse(\"\", \"copy m from stdin\"), bind(\"\"), exec, sync])); console.log(\"b extended copy:\", await b.until());\n// What is still every connection's: the session's settings.\nawait b.q(\"set application_name = 'from b'\");\nconst d = await conn();\nconsole.log(\"d sees:\", await d.q(\"show application_name\"));\nprocess.exit(0);\n"
+      },
+      "cmd": [
+        "node",
+        "multi.mjs"
+      ]
+    }
+  ]
+}
