@@ -77,8 +77,9 @@ What an app built on 0.2.x changes, or should know, when it moves to 0.3.0. The 
   an async function's `toString()` shows the rewrite and a frame on a line with an `await` can have another
   column. `WEBPOD_ACF=0` turns it off (package managers and tsc run without it already).
 - **New options**: `hostExec.memoryBudgetMB` (2048, 768 on phones) and `hostExec.memoryWaitMs` (120 s): a
-  tool whose manifest declares `memoryMB` waits for room, and exits 75 past the wait. Node processes
-  declare none: `maxProcesses` limits them as before. *(pending)* `hostExec.poolBurst` (3, 2 on phones): while
+  tool whose manifest declares `memoryMB` waits for room, and exits 75 past the wait; one that declares 64 MB
+  or less (a database's client) starts in `hostExec.memoryReserveMB` (128, besides the budget) when the budget has
+  none. Node processes declare none: `maxProcesses` limits them as before. *(pending)* `hostExec.poolBurst` (3, 2 on phones): while
   processes start one after another the pool keeps that many booted Workers, as far as the memory budget has room
   (32 MB each), and goes back to `pool` 5 s after.
 - *(pending)* **host-exec's `dist/` has more files to serve**: a third of `host-node.js` is now in

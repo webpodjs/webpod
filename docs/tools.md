@@ -37,9 +37,9 @@ Where a tool runs, by who starts it:
 | `node-fast` without `hostExec` | guest | (there are none) |
 | `node`, with or without `hostExec` | guest | guest |
 
-The `node` image does not share `$HOME` with host processes: its tools are in the guest's `/root/.webpod`, which host
-processes do not see, and run in the guest even when a host process starts them. For tools on the host, use
-`node-fast` with host mode.
+The `node` image does not share `$HOME` with host processes (it is read-only to them): wpm, `pod.tools`'s and the
+shell's, runs itself in the guest there, its tools are in the guest's `/root/.webpod`, and they run in the guest even
+when a host process starts them, as without host mode. For tools on the host, use `node-fast` with host mode.
 
 ## Quick start
 
@@ -85,9 +85,9 @@ exit code 1.
 
 | Spec | Installs |
 |---|---|
-| `git`, `jq`, `postgres`,... | `@webpodjs/tool-git`,...: the `latest` dist-tag |
+| `git`, `jq`, `postgres`,... | `@webpodjs/tool-git`,...: the version the nearest `.webpod/tools.json` pins, else the `latest` dist-tag |
 | `rg`, `sqlite3` | `@webpodjs/tool-ripgrep`, `@webpodjs/tool-sqlite` (a command's name for its package) |
-| `git@2.56.1-wp.1`, `git@latest` | that version, or dist-tag |
+| `git@2.56.1-wp.1`, `git@latest` | that version, or dist-tag (where the project pins another too) |
 | `@scope/name`, `npm:name` | another npm package with a `webpod` manifest, as it is |
 | `pandoc-wasm`, `@yowasp/clang` | packages without a manifest that wpm has a recipe for |
 | `./tool.tgz` | a tarball |
@@ -142,8 +142,8 @@ const pod = await bootPod({
 - The first run waits for the download, without a word about it (jq's is 0.5 MB, DuckDB's 11 MB: "Packages"). Without
   the network it exits 69: `jq: @webpodjs/tool-jq@1.8.2-wp.1 is not downloaded yet, and downloading it failed (it
   needs the network):...`. An app that must work offline downloads them while it can: `await pod.tools.install(tools)`.
-- A registered command goes before the image's programs, unless its entry's `low` lists it (as `wpm install --json
-  coreutils` prints coreutils' entry: its commands that come after the image's).
+- A registered command goes before the image's programs, unless its entry's `low` lists it (`ToolLock.low`: coreutils'
+  commands, which come after the image's, as `wpm install --json coreutils` prints its entry).
 - A version that a project pins with its integrity is downloaded on its first run in the same way.
 - Nothing else installs itself: a command no package registered is not a tool's (the shell says `not found`, or the
   image's program runs).
@@ -166,7 +166,8 @@ const pod = await bootPod({
 - A pinned command runs the pinned version, whichever version is the default. When that version is not installed it
   is downloaded on its first run if the pin has its integrity, else the command exits 127:
   `jq: @webpodjs/tool-jq@1.8.2-wp.1 is not installed (/workspace/app/.webpod/tools.json pins it); run wpm install`.
-  `wpm install` with no spec installs all that the file pins.
+  `wpm install` with no spec installs all that the file pins, `wpm install jq` the version it pins of jq
+  (`jq@latest`: the registry's latest).
 - A pin chooses among the versions of the package whose launcher runs: some version of it must be installed or
   registered (the launcher), and a pin cannot make a command another package's.
 - Commit `.webpod/tools.json` (and `.webpod/host-exec.json`, host mode's fallback table); leave
@@ -215,15 +216,16 @@ await pod.tools.remove("rg");
 - `install([])` installs what the nearest `.webpod/tools.json` pins; a `ToolLock` (`{ name, version, integrity,
   commands }`) installs that version, checked against its integrity, and downloads a registered one now.
 - `register(locks)` writes launchers only ("On first use"); `Pod.boot({ tools })` calls it.
-- `ToolPackage`: `name`, `version`, `integrity`, `abi` (`wasip1`, `wasix-lite` or `node`; null until downloaded),
-  `commands`, `default` (one of its commands runs this version), `size` (bytes unpacked; 0 until downloaded),
+- `ToolLock`: `name`, `version`, `integrity`, `commands`, and `low`, the commands that come after the image's programs.
+  `ToolPackage`: `name`, `version`, `integrity`, `abi` (`wasip1`, `wasix-lite` or `node`; null until downloaded),
+  `commands`, `low`, `default` (one of its commands runs this version), `size` (bytes unpacked; 0 until downloaded),
   `license`, `source`, `lazy` (registered, not downloaded yet). `ToolCommand`: `command`, `package`, `version`, `abi`,
   `file`, `installed`, `pinnedBy`; `which` is null for a command that is no tool's.
 - Errors are `WebPodError`s: `UNSUPPORTED` when the pod's image has no wpm, else `EINVAL` with wpm's message
   (`wpm install: @webpodjs/tool-nope@latest: not in the registry (https://registry.npmjs.org)`).
-- With the `node` image, use it without host mode, or `node-fast` *(check: with host mode wpm runs on the host, where
-  that image's `$HOME` is read-only: an install goes on in the guest once it writes, but `list` and `which` read the
-  host's `$HOME` and find nothing)*.
+- With the `node` image and host mode, wpm finds `$HOME` read-only on the host and runs itself again in the guest
+  (`WEBPOD_NODE=guest`, its exit code passed on): `install`, `list` and `which` are the guest's packages, whose tools
+  run in the guest ("What a tool package is").
 
 ## An image's tools
 
@@ -379,8 +381,8 @@ database in memory.
   `\x`, `\i`, `\set`,...; not `\if`, `\gset`, `\o` or `\c`.
 - `pg_dump` is PostgreSQL 19's, plain text only (no `pg_restore`: restore with `psql -f`). PostgreSQL 16's own
   pg_dump does not dump this server.
-- The server and `initdb` declare 800 MB: on a phone (a 768 MB budget) the server runs alone, and a `psql` next to it
-  waits for its memory ("Memory and concurrency").
+- The server and `initdb` declare 800 MB: on a phone (a 768 MB budget) the server runs alone; `psql` and `pg_isready`
+  (48) start next to it in the memory kept for small processes, other tools wait for it ("Memory and concurrency").
 
 ### valkey (`valkey-server`, `valkey-cli`)
 
@@ -464,8 +466,8 @@ On the host (host mode), in order:
 3. **`needs`** that the host cannot give a wasm program (`stdin`, `net`, `spawn`, `threads`; the wasix-lite abi on a
    host without its runner): in the guest from the start. A program that needs JSPI where the browser has none
    exits 126 (the guest's node has none either).
-4. **Memory**: a command whose manifest declares `memoryMB` waits until host mode's budget has room for it, and
-   exits 75 if it waited too long ("Memory and concurrency").
+4. **Memory**: a command whose manifest declares `memoryMB` waits until host mode's budget (or, for a small one, its
+   reserve) has room for it, and exits 75 if it waited too long ("Memory and concurrency").
 5. **It runs**: a `wasip1` program on a light WASI Worker (a host node process runs it instead when the launcher must
    do more first: a download, or with `WEBPOD_WASI=0` in its environment), a node program as a host node process.
 
@@ -497,12 +499,19 @@ reason.
   are alive at once; more wait for one to end. A shell pipeline of three tools is three processes.
 - **Memory**: a command whose manifest declares `memoryMB` takes that much of `hostExec.memoryBudgetMB` (2048 MB,
   768 on phones and small devices, for each pod) while it runs. One that does not fit waits, first come first
-  served; one alone gets what it asks, even more than the budget. Past `hostExec.memoryWaitMs` (120 s) it exits 75
-  with `webpod: <command> needs <n> MB of host memory, and host processes' <budget> MB (hostExec.memoryBudgetMB)
-  were taken for 120 s:...`. Node processes (npm, vite) declare none: `maxProcesses` alone limits them.
+  served; one alone gets what it asks, even more than the budget. Node processes (npm, vite) declare none:
+  `maxProcesses` alone limits them.
+- **Small processes**: one that declares 64 MB or less (`psql`, `pg_isready`, `valkey-cli` and `redis-cli`: 48) and
+  finds no room in the budget starts in `hostExec.memoryReserveMB` (128 MB kept apart from the budget; 0: none), and
+  waits only when that is full too. What runs there holds none of the budget: a process larger than the whole budget
+  waits for nothing else to hold the budget, not for the small ones.
+- **Waiting**: past `hostExec.memoryWaitMs` (120 s) a command exits 75 with `webpod: <command> needs <n> MB of host
+  memory, and host processes' <budget> MB (hostExec.memoryBudgetMB) were taken for 120 s: <n> MB by <k> other
+  processes` (a small one's adds `, and the 128 MB kept for small ones (hostExec.memoryReserveMB): <n> MB by <k>`).
 - **Servers hold theirs while they run**: postgres' 800 MB, valkey-server's 144, `php -S`'s 160, a Python server's
-  220. On a phone a postgres server leaves no room: a `psql` waits for it to stop. There, raise the budget if the
-  device has the memory, or run the client in the guest (`WEBPOD_NODE=guest psql`):
+  220. On a phone a postgres server takes the whole budget: `psql` and `pg_isready` run next to it, in the reserve,
+  but `git` and `sqlite3` (96), `rg` and coreutils (112) or `jq` (128) wait for it to stop. To use those while it
+  runs, raise the budget if the device has the memory:
 
   ```js
   const pod = await bootPod({ image: "node-fast", hostExec: { node: true, memoryBudgetMB: 1024 } });

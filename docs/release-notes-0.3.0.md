@@ -71,7 +71,8 @@ Chromium after about 900 host processes: the FS Worker kept 4 MiB for each proce
 `wpm install <name>` in a pod (or `pod.tools.install`, `Pod.boot({ tools })`, a project's `.webpod/tools.json`)
 installs a package and a launcher per command in `$HOME/.webpod/bin`, ahead of the image's programs on `PATH`. A
 tool runs on the host when host mode can give it what its manifest needs (stdin, network, threads, JSPI), else in
-the guest; a tool that declares its memory waits for room in `hostExec.memoryBudgetMB`.
+the guest; a tool that declares its memory waits for room in `hostExec.memoryBudgetMB` (a small one, a database's
+client, starts in `hostExec.memoryReserveMB` meanwhile).
 
 | Package | Version | Commands |
 |---|---|---|
