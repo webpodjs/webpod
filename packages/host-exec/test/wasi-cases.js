@@ -131,6 +131,7 @@ export const wasiCases = [
   // A thousand short processes in a row, a WASIX program's and a preview1 one's: each one's 9P session took its
   // rings with it. A wait on them left pending kept them in the FS Worker, and Chromium had no room for an ArrayBuffer
   // after about 700 processes (`git rev-parse` in a script's loop).
-  { name: "wasi-loop-wasix", hostOnly: true, timeoutMs: 300000, files: { "p.wasm": wxprobe, "main.js": loop(["ids"]) }, args: ["main.js"], stdout: "1000 null\n" },
-  { name: "wasi-loop-preview1", hostOnly: true, timeoutMs: 300000, files: { "p.wasm": wprobe, "main.js": loop(["args", "a"]) }, args: ["main.js"], stdout: "1000 null\n" },
+  // (loop: the SDK's e2e runs these in a spec of their own, host-exec-loops.spec.ts, with a time of its own)
+  { name: "wasi-loop-wasix", hostOnly: true, loop: true, timeoutMs: 300000, files: { "p.wasm": wxprobe, "main.js": loop(["ids"]) }, args: ["main.js"], stdout: "1000 null\n" },
+  { name: "wasi-loop-preview1", hostOnly: true, loop: true, timeoutMs: 300000, files: { "p.wasm": wprobe, "main.js": loop(["args", "a"]) }, args: ["main.js"], stdout: "1000 null\n" },
 ];
