@@ -131,6 +131,8 @@ export interface StartMessage {
   outCredit?: SharedArrayBuffer;
   /** A thread: its environment port (node's internal port to the parent), the process's thread ids and prefix. */
   thread?: { envPort: MessagePort; envBoxes: ThreadBoxes; initial: unknown[]; threadIds: SharedArrayBuffer; bcPrefix: string; shareEnv?: SharedArrayBuffer; nodeOptions?: string };
+  /** A WASIX program's wasm thread (a wasi Worker, wasix-thread): its program comes on `port` from the process. */
+  wasixThread?: boolean;
 }
 
 /** After start (the guest shim's processes): a signal for its handlers, the terminal's size, a stream without reader. */
@@ -278,6 +280,11 @@ export type WorkerToPage =
   /** worker_threads: start a thread; it ended (its exit, terminate()). */
   | ({ type: "thread" } & ThreadSpec)
   | { type: "thread-end"; tid: number }
+  /**
+   * A WASIX program's process (a wasi Worker, host-exec's wasi-worker.js): start its wasm thread, a wasi Worker
+   * with the process's pid and sessions of its own, which ends with it (or at thread-end); `port` goes to its start.
+   */
+  | { type: "wasix-thread"; tid: number; port: MessagePort }
   /**
    * WebCrypto calls the page runs while the process blocks on ctl for their CryptoResult (host-exec's impl-crypto.js:
    * what node does synchronously, createSign, crypto.sign, generateKeyPairSync, publicEncrypt, ...).

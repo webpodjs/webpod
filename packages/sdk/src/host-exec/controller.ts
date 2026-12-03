@@ -1050,6 +1050,8 @@ export class HostExecController implements HostExecSide {
       }
       case "thread":
         return void this.#thread(rec, m).catch((e) => this.#log("warn", `host-exec: thread ${m.tid} of ${rec.pid}: ${(e as Error).message}`));
+      case "wasix-thread":
+        return void this.#wasixThread(rec, m).catch((e) => this.#log("warn", `host-exec: the wasm thread of ${rec.pid}: ${(e as Error).message}`));
       case "thread-end": {
         const t = rec.threads?.get(m.tid);
         rec.threads?.delete(m.tid);
@@ -1260,6 +1262,34 @@ export class HostExecController implements HostExecSide {
       { type: "start", argv: [this.#execPath, ...m.execArgv], env: m.env ?? {}, cwd: m.cwd, pid: parent.pid ?? 0, ppid: parent.ppid ?? 1, uid: parent.identity?.uid ?? o.uid ?? 0, gid: parent.identity?.gid ?? o.gid ?? 0, stdin: null, port: m.port, thread },
       [m.port, m.envPort, ...(m.initialTransfer ?? [])],
     );
+  }
+
+  /**
+   * A WASIX program's wasm thread (host-exec's wasi-worker.js): a wasi Worker booted with `parent`'s identity and
+   * sessions of its own, started with the port its process sends the program on; it ends with the process (#retire) or
+   * at its thread-end. Not a worker_threads thread: maxThreads does not count it.
+   */
+  async #wasixThread(parent: HostWorker, m: Extract<WorkerToPage, { type: "wasix-thread" }>): Promise<void> {
+    let w: HostWorker;
+    try {
+      w = await this.#boot(parent.identity, undefined, true);
+    } catch (e) {
+      m.port.postMessage({ type: "error", message: (e as Error).message });
+      throw e;
+    }
+    if (parent.dead) return this.#retire(w);
+    (parent.threads ??= new Map()).set(m.tid, w);
+    w.pid = parent.pid;
+    w.ppid = parent.ppid;
+    w.report = (r) => {
+      if (r.type === "error") {
+        this.#log("warn", `host-exec: the wasm thread of ${parent.pid} failed: ${r.message}`);
+        parent.threads?.delete(m.tid);
+        this.#retire(w);
+      }
+    };
+    const o = this.#o;
+    w.w.postMessage({ type: "start", argv: [], env: {}, cwd: "/", pid: parent.pid ?? 0, ppid: parent.ppid ?? 1, uid: parent.identity?.uid ?? o.uid ?? 0, gid: parent.identity?.gid ?? o.gid ?? 0, stdin: null, port: m.port, wasixThread: true }, [m.port]);
   }
 
   /** A child of a host process; `port` is its owner's end. Resolves once it is started. */
