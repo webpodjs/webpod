@@ -2916,6 +2916,1287 @@
         "-m",
         "nothing"
       ]
+    },
+    {
+      "name": "alias-builtin-subdir",
+      "cwd": "src",
+      "before": [
+        [
+          "git",
+          "-C",
+          "..",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "-C",
+          "..",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "-C",
+          "..",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "-C",
+          "..",
+          "apply",
+          "feat.patch",
+          "readme.patch"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "st"
+      ]
+    },
+    {
+      "name": "alias-shell",
+      "cwd": "src",
+      "before": [
+        [
+          "git",
+          "-C",
+          "..",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "-C",
+          "..",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "-C",
+          "..",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "-c",
+        "alias.where=!node -e 'console.log(process.cwd() + \" \" + process.env.GIT_PREFIX)'",
+        "where"
+      ]
+    },
+    {
+      "name": "alias-shell-exit",
+      "code": 3,
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "-c",
+        "alias.three=!node -e 'process.exit(3)'",
+        "three"
+      ]
+    },
+    {
+      "name": "alias-missing",
+      "code": 128,
+      "stderr": true,
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "-c",
+        "alias.nope=!nosuchprogram",
+        "nope"
+      ]
+    },
+    {
+      "name": "hook-pre-commit-reject",
+      "code": 1,
+      "stderr": true,
+      "extra": {
+        ".git/hooks/pre-commit": {
+          "content": "#!/usr/bin/env node\n// pre-commit: what it is given, and no TODO in src/main.c\nconst fs = require(\"fs\");\nconst env = [\"GIT_INDEX_FILE\", \"GIT_EDITOR\", \"GIT_PREFIX\"].map((k) => k + \"=\" + (process.env[k] ?? \"-\")).join(\" \");\nconsole.log(\"pre-commit [\" + process.argv.slice(2).join(\" \") + \"] in \" + process.cwd() + \": \" + env);\nif (fs.readFileSync(\"src/main.c\", \"utf8\").includes(\"TODO\")) {\n  console.error(\"pre-commit: src/main.c has a TODO\");\n  process.exit(1);\n}\n",
+          "mode": 493
+        }
+      },
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "--no-verify",
+          "-m",
+          "initial"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "second"
+      ],
+      "verify": [
+        [
+          "git",
+          "log",
+          "--format=%s"
+        ]
+      ]
+    },
+    {
+      "name": "hook-pre-commit-pass",
+      "stderr": true,
+      "extra": {
+        ".git/hooks/pre-commit": {
+          "content": "#!/usr/bin/env node\n// pre-commit: what it is given, and no TODO in src/main.c\nconst fs = require(\"fs\");\nconst env = [\"GIT_INDEX_FILE\", \"GIT_EDITOR\", \"GIT_PREFIX\"].map((k) => k + \"=\" + (process.env[k] ?? \"-\")).join(\" \");\nconsole.log(\"pre-commit [\" + process.argv.slice(2).join(\" \") + \"] in \" + process.cwd() + \": \" + env);\nif (fs.readFileSync(\"src/main.c\", \"utf8\").includes(\"TODO\")) {\n  console.error(\"pre-commit: src/main.c has a TODO\");\n  process.exit(1);\n}\n",
+          "mode": 493
+        }
+      },
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "--no-verify",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "commit",
+        "-q",
+        "-am",
+        "feature: print a line"
+      ],
+      "verify": [
+        [
+          "git",
+          "log",
+          "--format=%s"
+        ],
+        [
+          "git",
+          "status",
+          "--short"
+        ]
+      ]
+    },
+    {
+      "name": "hook-no-verify",
+      "stderr": true,
+      "extra": {
+        ".git/hooks/pre-commit": {
+          "content": "#!/usr/bin/env node\n// pre-commit: what it is given, and no TODO in src/main.c\nconst fs = require(\"fs\");\nconst env = [\"GIT_INDEX_FILE\", \"GIT_EDITOR\", \"GIT_PREFIX\"].map((k) => k + \"=\" + (process.env[k] ?? \"-\")).join(\" \");\nconsole.log(\"pre-commit [\" + process.argv.slice(2).join(\" \") + \"] in \" + process.cwd() + \": \" + env);\nif (fs.readFileSync(\"src/main.c\", \"utf8\").includes(\"TODO\")) {\n  console.error(\"pre-commit: src/main.c has a TODO\");\n  process.exit(1);\n}\n",
+          "mode": 493
+        }
+      },
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "--no-verify",
+          "-m",
+          "initial"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "commit",
+        "-q",
+        "--no-verify",
+        "--allow-empty",
+        "-m",
+        "second"
+      ],
+      "verify": [
+        [
+          "git",
+          "log",
+          "--format=%s"
+        ]
+      ]
+    },
+    {
+      "name": "hook-commit-msg",
+      "stderr": true,
+      "extra": {
+        ".git/hooks/commit-msg": {
+          "content": "#!/usr/bin/env node\n// commit-msg: a trailer added to the message file it is given\nconst fs = require(\"fs\");\nconst file = process.argv[2];\nconsole.log(\"commit-msg \" + file);\nfs.writeFileSync(file, fs.readFileSync(file, \"utf8\").trimEnd() + \"\\n\\nChecked-by: the commit-msg hook\\n\");\n",
+          "mode": 493
+        },
+        ".git/hooks/post-commit": {
+          "content": "#!/usr/bin/env node\nconsole.log(\"post-commit: stdout\");\nconsole.error(\"post-commit: stderr\");\n",
+          "mode": 493
+        }
+      },
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "with hooks"
+      ],
+      "verify": [
+        [
+          "git",
+          "log",
+          "-1",
+          "--format=%B"
+        ]
+      ]
+    },
+    {
+      "name": "hook-post-rewrite",
+      "stderr": true,
+      "extra": {
+        ".git/hooks/post-rewrite": {
+          "content": "#!/usr/bin/env node\n// post-rewrite: its argument and what it reads on stdin\nlet text = \"\";\nprocess.stdin.on(\"data\", (d) => { text += d; }).on(\"end\", () => console.log(\"post-rewrite \" + process.argv[2] + \": \" + JSON.stringify(text)));\n",
+          "mode": 493
+        }
+      },
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "commit",
+        "-q",
+        "--amend",
+        "-m",
+        "amended"
+      ],
+      "verify": [
+        [
+          "git",
+          "log",
+          "--format=%s"
+        ]
+      ]
+    },
+    {
+      "name": "hooks-path",
+      "stderr": true,
+      "extra": {
+        "home/hooks/commit-msg": {
+          "content": "#!/usr/bin/env node\n// commit-msg: a trailer added to the message file it is given\nconst fs = require(\"fs\");\nconst file = process.argv[2];\nconsole.log(\"commit-msg \" + file);\nfs.writeFileSync(file, fs.readFileSync(file, \"utf8\").trimEnd() + \"\\n\\nChecked-by: the commit-msg hook\\n\");\n",
+          "mode": 493
+        }
+      },
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "config",
+          "core.hooksPath",
+          "home/hooks"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "hooks from core.hooksPath"
+      ],
+      "verify": [
+        [
+          "git",
+          "log",
+          "-1",
+          "--format=%B"
+        ]
+      ]
+    },
+    {
+      "name": "hook-husky",
+      "shell": true,
+      "stderr": true,
+      "extra": {
+        ".husky/_/h": {
+          "content": "#!/usr/bin/env sh\n[ \"$HUSKY\" = \"2\" ] && set -x\nn=$(basename \"$0\")\ns=$(dirname \"$(dirname \"$0\")\")/$n\n\n[ ! -f \"$s\" ] && exit 0\n\nif [ -f \"$HOME/.huskyrc\" ]; then\n\techo \"husky - '~/.huskyrc' is DEPRECATED, please move your code to ~/.config/husky/init.sh\"\nfi\ni=\"${XDG_CONFIG_HOME:-$HOME/.config}/husky/init.sh\"\n[ -f \"$i\" ] && . \"$i\"\n\n[ \"${HUSKY-}\" = \"0\" ] && exit 0\n\nexport PATH=\"node_modules/.bin:$PATH\"\nsh -e \"$s\" \"$@\"\nc=$?\n\n[ $c != 0 ] && echo \"husky - $n script failed (code $c)\"\n[ $c = 127 ] && echo \"husky - command not found in PATH=$PATH\"\nexit $c\n",
+          "mode": 493
+        },
+        ".husky/_/pre-commit": {
+          "content": "#!/usr/bin/env sh\n. \"$(dirname \"$0\")/h\"\n",
+          "mode": 493
+        },
+        ".husky/pre-commit": "echo \"husky's pre-commit: $(git diff --cached --name-only)\"\ngrep -q TODO src/main.c && { echo 'src/main.c has a TODO'; exit 1; }\nexit 0\n"
+      },
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "config",
+          "core.hooksPath",
+          ".husky/_"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "--no-verify",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "apply",
+          "--cached",
+          "readme.patch"
+        ]
+      ],
+      "code": 1,
+      "cmd": [
+        "git",
+        "commit",
+        "-q",
+        "-m",
+        "readme"
+      ],
+      "verify": [
+        [
+          "git",
+          "log",
+          "--format=%s"
+        ]
+      ]
+    },
+    {
+      "name": "alias-sh-pipe",
+      "shell": true,
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "-c",
+        "alias.count=!git ls-files | wc -l | tr -d ' '",
+        "count"
+      ]
+    },
+    {
+      "name": "commit-editor",
+      "extra": {
+        "home/edit.js": {
+          "content": "#!/usr/bin/env node\n// an editor: the message file it is given, written\nconst fs = require(\"fs\");\nconst file = process.argv[2];\nfs.writeFileSync(file, \"written by the editor\\n\\n\" + fs.readFileSync(file, \"utf8\").split(\"\\n\").filter((l) => l && !l.startsWith(\"#\")).join(\"\\n\") + \"\\n\");\n",
+          "mode": 493
+        }
+      },
+      "env": {
+        "GIT_EDITOR": "${dir}/home/edit.js"
+      },
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "commit",
+        "-a"
+      ],
+      "verify": [
+        [
+          "git",
+          "log",
+          "-1",
+          "--format=%B"
+        ]
+      ]
+    },
+    {
+      "name": "stash",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "apply",
+          "--cached",
+          "readme.patch"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "stash"
+      ],
+      "verify": [
+        [
+          "git",
+          "stash",
+          "list"
+        ],
+        [
+          "git",
+          "status",
+          "--short"
+        ],
+        [
+          "git",
+          "stash",
+          "show",
+          "--stat"
+        ],
+        [
+          "git",
+          "fsck",
+          "--strict",
+          "--no-dangling"
+        ]
+      ]
+    },
+    {
+      "name": "stash-pop",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "apply",
+          "--cached",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "stash",
+          "-q"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "stash",
+        "pop",
+        "--index"
+      ],
+      "verify": [
+        [
+          "git",
+          "stash",
+          "list"
+        ],
+        [
+          "git",
+          "diff",
+          "--cached",
+          "--stat"
+        ],
+        [
+          "git",
+          "diff",
+          "--stat"
+        ]
+      ]
+    },
+    {
+      "name": "stash-untracked",
+      "extra": {
+        "notes.txt": "untracked notes\n"
+      },
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "README.md",
+          "src",
+          "docs"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "stash",
+        "push",
+        "-u",
+        "-m",
+        "with untracked"
+      ],
+      "verify": [
+        [
+          "git",
+          "stash",
+          "list"
+        ],
+        [
+          "git",
+          "status",
+          "--short",
+          "--untracked-files=all"
+        ],
+        [
+          "git",
+          "stash",
+          "show",
+          "--include-untracked",
+          "--name-status"
+        ]
+      ]
+    },
+    {
+      "name": "stash-keep-index",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "apply",
+          "--cached",
+          "readme.patch"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "stash",
+        "--keep-index"
+      ],
+      "verify": [
+        [
+          "git",
+          "status",
+          "--short"
+        ],
+        [
+          "git",
+          "stash",
+          "show",
+          "--name-status"
+        ]
+      ]
+    },
+    {
+      "name": "stash-branch",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "stash",
+          "-q"
+        ],
+        [
+          "git",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "readme"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "stash",
+        "branch",
+        "stashed"
+      ],
+      "verify": [
+        [
+          "git",
+          "branch"
+        ],
+        [
+          "git",
+          "status",
+          "--short"
+        ],
+        [
+          "git",
+          "stash",
+          "list"
+        ]
+      ]
+    },
+    {
+      "name": "gc",
+      "env": {
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "pack.threads",
+        "GIT_CONFIG_VALUE_0": "1"
+      },
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "-c",
+          "feat"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "main"
+        ],
+        [
+          "git",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ],
+        [
+          "git",
+          "tag",
+          "-a",
+          "-m",
+          "v1",
+          "v1"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "gc",
+        "--quiet"
+      ],
+      "verify": [
+        [
+          "git",
+          "count-objects",
+          "-v"
+        ],
+        [
+          "git",
+          "show-ref"
+        ],
+        [
+          "git",
+          "fsck",
+          "--strict",
+          "--no-dangling"
+        ],
+        [
+          "git",
+          "log",
+          "--oneline",
+          "--all"
+        ]
+      ]
+    },
+    {
+      "name": "repack",
+      "env": {
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "pack.threads",
+        "GIT_CONFIG_VALUE_0": "1"
+      },
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "-c",
+          "feat"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "main"
+        ],
+        [
+          "git",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "repack",
+        "-a",
+        "-d",
+        "-q"
+      ],
+      "verify": [
+        [
+          "git",
+          "count-objects",
+          "-v"
+        ],
+        [
+          "git",
+          "fsck",
+          "--strict",
+          "--no-dangling"
+        ]
+      ]
+    },
+    {
+      "name": "gc-auto",
+      "stderr": true,
+      "env": {
+        "GIT_CONFIG_COUNT": "3",
+        "GIT_CONFIG_KEY_0": "pack.threads",
+        "GIT_CONFIG_VALUE_0": "1",
+        "GIT_CONFIG_KEY_1": "gc.autoPackLimit",
+        "GIT_CONFIG_VALUE_1": "1",
+        "GIT_CONFIG_KEY_2": "maintenance.autoDetach",
+        "GIT_CONFIG_VALUE_2": "false"
+      },
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "README.md",
+          "src"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "repack",
+          "-q",
+          "-d"
+        ],
+        [
+          "git",
+          "add",
+          "docs"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "docs"
+        ],
+        [
+          "git",
+          "repack",
+          "-q",
+          "-d"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "auto"
+      ],
+      "verify": [
+        [
+          "git",
+          "count-objects",
+          "-v"
+        ],
+        [
+          "git",
+          "fsck",
+          "--strict",
+          "--no-dangling"
+        ],
+        [
+          "git",
+          "log",
+          "--oneline"
+        ]
+      ]
+    },
+    {
+      "name": "rebase-exec",
+      "stderr": true,
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "rebase",
+        "--force-rebase",
+        "--exec",
+        "node -e 'console.log(\"exec after \" + process.argv.length)'",
+        "HEAD~1"
+      ],
+      "verify": [
+        [
+          "git",
+          "log",
+          "--format=%s"
+        ],
+        [
+          "git",
+          "status",
+          "--short",
+          "--branch"
+        ]
+      ]
+    },
+    {
+      "name": "textconv-pipe",
+      "extra": {
+        "home/conv.js": {
+          "content": "#!/usr/bin/env node\n// a textconv: the file upper-cased, 4000 times (about 330 KB through git's pipe)\nconst text = require(\"fs\").readFileSync(process.argv[2], \"utf8\").toUpperCase();\nfor (let i = 0; i < 4000; i++) process.stdout.write(i + \": \" + text.split(\"\\n\")[0] + \"\\n\");\n",
+          "mode": 493
+        },
+        ".gitattributes": "*.md diff=upper\n"
+      },
+      "env": {
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "diff.upper.textconv",
+        "GIT_CONFIG_VALUE_0": "${dir}/home/conv.js"
+      },
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "cat-file",
+        "--textconv",
+        "HEAD:README.md"
+      ]
+    },
+    {
+      "name": "worktree",
+      "stderr": true,
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "worktree",
+        "add",
+        "wt",
+        "-b",
+        "wtb"
+      ],
+      "verify": [
+        [
+          "git",
+          "worktree",
+          "list",
+          "--porcelain"
+        ],
+        [
+          "git",
+          "-C",
+          "wt",
+          "status",
+          "--short",
+          "--branch"
+        ],
+        [
+          "git",
+          "-C",
+          "wt",
+          "log",
+          "--oneline"
+        ]
+      ]
     }
   ]
 }
