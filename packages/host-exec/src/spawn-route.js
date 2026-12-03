@@ -171,17 +171,22 @@ const isWasm = (h) => h && h[0] === 0 && h[1] === 0x61 && h[2] === 0x73 && h[3] 
 // run on the light WASI runner as wpm's runner (tools/run.cjs) would run it through node:wasi: resolveTool's plan (the
 // project's pin in .webpod/tools.json, the manifest's command, its argv with argv0, args, ${pkg} / ${cwd} / ${home},
 // cwd "argv"; its env, PWD the cwd but with cwd "none"; its memoryMB). Only a command of abi wasip1 whose needs are none
-// but stdin, which the runner gives; otherwise null, and the launcher runs as the node script it is: its runner then does
-// what the plan says (installs a missing package, says the plan's error, runs a node abi's main, falls back to the guest
-// for the arguments the manifest sends there or the needs the host has not).
+// but stdin, or of abi wasix-lite whose needs are none but stdin and spawn, which the
+// runner gives; otherwise null, and the launcher runs as the node script it is: its runner then does what the plan says
+// (installs a missing package, says the plan's error, runs a node abi's main, falls back to the guest for the arguments
+// the manifest sends there or the needs the host has not).
+const RUNNER_NEEDS = { wasip1: new Set(["stdin"]), "wasix-lite": new Set(["stdin", "spawn"]) };
 export function wasiLauncher(text, real, { args, env, cwd }, fs) {
   const marker = readMarker(text);
   if (!marker) return null;
   const plan = resolveTool({ launcher: real, args: args.slice(1), env, cwd }, { text: (p) => fs.text(p), exists: (p) => fs.realpath(p) !== null });
-  if (plan.error || plan.missing || plan.guest || plan.abi !== "wasip1") return null;
-  if (Object.entries(plan.needs).some(([k, v]) => v && k !== "stdin")) return null;
+  const can = RUNNER_NEEDS[plan.abi];
+  if (plan.error || plan.missing || plan.guest || !can) return null;
+  if (Object.entries(plan.needs).some(([k, v]) => v && !can.has(k))) return null;
   const what = marker.command + " (" + plan.pkg.name + "@" + plan.pkg.version + ")";
-  return { module: plan.file, argv: plan.argv, env: { ...env, ...plan.env }, ...(plan.memoryMB ? { memoryMB: plan.memoryMB, what } : {}) };
+  // (WEBPOD_WASIX_RUN: wpm's runner's, which asked for this route: not the program's)
+  const { WEBPOD_WASIX_RUN: _, ...own } = env;
+  return { module: plan.file, argv: plan.argv, env: { ...own, ...plan.env }, ...(plan.memoryMB ? { memoryMB: plan.memoryMB, what } : {}) };
 }
 
 export function route({ file, args, env, cwd }, { fs, execPath, wasm, wasi, substitute, listed }, depth = 0) {

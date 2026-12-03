@@ -86,7 +86,16 @@ module.exports = function run(launcher, command) {
     const r = host.reserve(plan.memoryMB, command + " (" + plan.pkg.name + "@" + plan.pkg.version + ")");
     if (r.error) die(75, "webpod: " + r.error);
   }
-  if (plan.abi === "wasix-lite") die(126, command + ": " + plan.pkg.name + " needs webpod's host mode (the wasix-lite abi)");
+  // wasix-lite: not this process's to run (node:wasi is preview 1's): the launcher again, as a child the route takes
+  // to the light WASI runner (a process the guest's shell started is node, a launcher there this process). One the
+  // route does not take comes back here: 126, as in the guest.
+  if (plan.abi === "wasix-lite") {
+    if (!host || process.env.WEBPOD_WASIX_RUN === "1") die(126, command + ": " + plan.pkg.name + " needs webpod's host mode (the wasix-lite abi)" + (host ? ", whose WASI runner did not take it" : ""));
+    const r = require("child_process").spawnSync(launcher, args, { stdio: "inherit", env: { ...process.env, WEBPOD_WASIX_RUN: "1" } });
+    if (r.error) die(126, command + ": " + r.error.message);
+    if (r.signal) process.kill(process.pid, r.signal);
+    process.exit(r.status ?? 1);
+  }
   Object.assign(process.env, plan.env);
   if (plan.abi === "node") {
     process.argv = [process.argv[0], ...plan.argv];
