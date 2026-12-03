@@ -378,7 +378,8 @@ pub type Ack = (Out, u32);
 /// Queues changes for [`replay`] on one thread, in order: replays of related paths (a directory
 /// and a file in it, a create and a later delete of one path) must neither overlap nor swap. With
 /// `ack` (FsReplay), the batch is skipped while nothing watches its file system with inotify (a
-/// watcher that starts later reads the tree as it is), and answered either way.
+/// watcher that starts later reads the tree as it is), and answered either way: a skipped one
+/// [`SKIPPED_SPACING`] after the last skipped one at the soonest.
 pub fn replay_later(changes: Vec<FsEvent>, ack: Option<Ack>) {
     type Batch = (Vec<FsEvent>, Option<Ack>);
     static QUEUE: OnceLock<Mutex<mpsc::Sender<Batch>>> = OnceLock::new();
@@ -386,9 +387,17 @@ pub fn replay_later(changes: Vec<FsEvent>, ack: Option<Ack>) {
         let (tx, rx) = mpsc::channel::<Batch>();
         thread::spawn(move || {
             let mut marks = InotifyMarks::default();
+            let mut skipped: Option<Instant> = None;
             for (changes, ack) in rx {
                 if ack.is_none() || marks.watched(&changes) {
                     replay(&changes);
+                } else {
+                    if let Some(wait) =
+                        skipped.and_then(|t| SKIPPED_SPACING.checked_sub(t.elapsed()))
+                    {
+                        thread::sleep(wait);
+                    }
+                    skipped = Some(Instant::now());
                 }
                 if let Some((out, req)) = ack {
                     out.send(GuestMsg::Result {
@@ -429,6 +438,12 @@ impl Default for InotifyMarks {
         }
     }
 }
+
+/// The SDK sends the next batch once this one is answered: skipped batches answered at once made a
+/// host npm install send one per guest round trip (2 200 for ng's, each costing the guest; 300 with
+/// the fdinfo scan, about 340 with this). A guest process the SDK starts waits for the batches
+/// before it (settle) up to this much longer.
+const SKIPPED_SPACING: Duration = Duration::from_millis(50);
 
 /// The s_dev (hex) of each file system with an fsnotify mark now, one per line: one small read,
 /// where the fdinfo scan made the engine compile about a thousand TBs during an npm install.
