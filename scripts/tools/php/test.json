@@ -1,0 +1,497 @@
+{
+  "env": {
+    "HOME": "${dir}/home",
+    "TZ": "UTC",
+    "COMPOSER_HOME": "${dir}/home/.composer",
+    "COMPOSER_CACHE_DIR": "${dir}/home/.cache",
+    "COMPOSER_NO_INTERACTION": "1",
+    "COMPOSER_ALLOW_SUPERUSER": "1",
+    "COMPOSER_DISABLE_XDEBUG_WARN": "1"
+  },
+  "files": {
+    "hello.php": "<?php\nprintf(\"hello %s, argc=%d\\n\", $argv[1] ?? \"nobody\", $argc);\nvar_dump(array_slice($argv, 1));\necho basename($argv[0]), \" \", PHP_SAPI, \" \", PHP_MAJOR_VERSION, \".\", PHP_MINOR_VERSION, \"\\n\";\n",
+    "upper.php": "<?php\n$in = stream_get_contents(STDIN);\necho strtoupper($in), substr_count($in, \"\\n\"), \" lines\\n\";\nwhile (false) {}\n",
+    "lines.php": "<?php\nwhile (($l = fgets(STDIN)) !== false) echo strlen(rtrim($l)), \":\", strrev(rtrim($l)), \"\\n\";\n",
+    "io.php": "<?php\n@mkdir(\"data/a/b\", 0777, true);\nfile_put_contents(\"data/a/one.txt\", \"one\\n\");\nfile_put_contents(\"data/a/one.txt\", \"more\\n\", FILE_APPEND);\nfile_put_contents(\"data/a/b/two.txt\", str_repeat(\"x\", 70000));\ncopy(\"data/a/one.txt\", \"data/copy.txt\");\nrename(\"data/copy.txt\", \"data/moved.txt\");\n$f = fopen(\"data/moved.txt\", \"r\");\nwhile (($l = fgets($f)) !== false) echo \"line: \", $l;\nfclose($f);\necho filesize(\"data/a/b/two.txt\"), \" \", is_dir(\"data/a/b\") ? \"dir\" : \"no\", \" \", file_exists(\"data/copy.txt\") ? \"yes\" : \"no\", \"\\n\";\nprint_r(scandir(\"data/a\"));\nprint_r(glob(\"data/*\"));\nprint_r(file(\"data/a/one.txt\", FILE_IGNORE_NEW_LINES));\necho realpath(\"data/a/../moved.txt\") === false ? \"no realpath\\n\" : basename(realpath(\"data/a/../moved.txt\")) . \"\\n\";\necho str_replace(getcwd(), \"<cwd>\", realpath(\"data\")), \"\\n\";\nunlink(\"data/moved.txt\");\nvar_dump(file_exists(\"data/moved.txt\"), @file_get_contents(\"nope.txt\"), is_writable(\"data\"));\n$h = fopen(\"data/rw.bin\", \"w+\"); fwrite($h, \"0123456789\"); fseek($h, 3); echo fread($h, 4), \" \", ftell($h), \"\\n\"; ftruncate($h, 5); rewind($h); echo stream_get_contents($h), \"\\n\"; fclose($h);\n$st = stat(\"data/rw.bin\"); echo $st[\"size\"], \" \", is_file(\"data/rw.bin\") ? \"file\" : \"\", \"\\n\";\nrmdir(\"data/a/b\") or print(\"rmdir: not empty\\n\");\n",
+    "text.php": "<?php\necho json_encode([\"a\" => 1, \"b\" => [true, null, 1.5, \"ü\"], \"c\" => \"\\u{1F600}\"], JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE), \"\\n\";\nvar_dump(json_decode('{\"x\":{\"y\":[1,2,{\"z\":\"w\"}]}}', true));\necho json_last_error_msg(), \" \", var_export(json_decode(\"{bad\"), true), \" \", json_last_error_msg(), \"\\n\";\necho mb_strlen(\"日本語テキスト\"), \" \", mb_substr(\"日本語テキスト\", 2, 3), \" \", mb_strtoupper(\"ćeslav straße\"), \" \", mb_convert_case(\"hello world\", MB_CASE_TITLE), \"\\n\";\npreg_match_all('/(\\w+)@(\\w+)\\.com/', \"ann@x.com, bob@y.com\", $m, PREG_SET_ORDER); print_r($m);\necho preg_replace_callback('/\\d+/', fn($x) => $x[0] * 2, \"a1 b22 c333\"), \" \", preg_split('/[\\s,]+/', \"a, b  c,d\")[3], \" \", preg_match('/^\\p{Lu}/u', \"Élan\"), \"\\n\";\nprintf(\"%05.2f|%-6s|%x|%b|%e|%'*10s\\n\", 3.14159, \"ab\", 255, 5, 12345.678, \"pad\");\necho number_format(1234567.891, 2), \" \", number_format(1234567.891, 2, \",\", \".\"), \" \", round(2.5), \" \", round(-2.5), \" \", intdiv(7, 2), \" \", 7 % 3, \" \", 2 ** 10, \" \", PHP_INT_MAX, \"\\n\";\n$a = [\"b\" => 2, \"a\" => 3, \"c\" => 1]; asort($a); print_r($a); ksort($a); print_r($a); $l = [3, 1, 2]; usort($l, fn($x, $y) => $y <=> $x); echo implode(\",\", $l), \"\\n\";\necho implode(\",\", array_map(fn($x) => $x * $x, array_filter(range(1, 10), fn($x) => $x % 2))), \"\\n\";\necho serialize([\"k\" => [1, \"two\"], \"o\" => new ArrayObject([1])]), \"\\n\";\nvar_export([\"x\" => 1.0, \"y\" => [false]]); echo \"\\n\";\necho str_pad(\"7\", 3, \"0\", STR_PAD_LEFT), \" \", ucwords(\"the quick fox\"), \" \", wordwrap(\"The quick brown fox\", 10, \"\\n\", true), \" \", similar_text(\"World\", \"Word\"), \" \", levenshtein(\"kitten\", \"sitting\"), \" \", soundex(\"Robert\"), \" \", metaphone(\"Thompson\"), \"\\n\";\necho htmlspecialchars(\"<a href='x'>&</a>\"), \" \", strip_tags(\"<b>bold</b> text\"), \" \", urlencode(\"a b&c=d/é\"), \" \", rawurlencode(\"a b\"), \" \", http_build_query([\"a\" => [1, 2], \"b\" => \"x y\"]), \"\\n\";\nprint_r(parse_url(\"https://user:pw@example.com:8080/p/a/t/h?query=1#frag\"));\necho version_compare(\"8.4.0\", \"8.10.0\"), \" \", sprintf(\"%.15g\", 0.1 + 0.2), \" \", (string) 1e100, \" \", PHP_EOL;\n",
+    "lang.php": "<?php\nenum Suit: string { case Hearts = \"H\"; case Spades = \"S\"; public function color(): string { return match ($this) { Suit::Hearts => \"Red\", Suit::Spades => \"Black\" }; } }\nfinal class Point { public function __construct(public readonly int $x = 0, public readonly int $y = 0) {} public function withX(int $x): static { return new static($x, $this->y); } }\ninterface Shape { public function area(): float; }\nabstract class Base implements Shape, JsonSerializable { public function jsonSerialize(): mixed { return [static::class => $this->area()]; } }\nclass Circle extends Base { public function __construct(private float $r) {} public function area(): float { return round(M_PI * $this->r ** 2, 4); } }\ntrait Hello { public function hi() { return \"hi from \" . self::class; } }\nclass Greeter { use Hello; }\nfunction gen() { for ($i = 1; $i <= 3; $i++) { $x = yield $i => $i * 10; if ($x) echo \"got $x\\n\"; } return 99; }\n$g = gen(); foreach ($g as $k => $v) echo \"$k=$v \"; echo $g->getReturn(), \"\\n\";\necho Suit::from(\"H\")->color(), \" \", Suit::tryFrom(\"X\") === null ? \"null\" : \"?\", \" \", count(Suit::cases()), \"\\n\";\n$p = new Point(1, 2); $q = $p->withX(5); echo \"$q->x,$q->y \"; try { $p->x = 3; } catch (Error $e) { echo get_class($e), \": \", $e->getMessage(), \"\\n\"; }\necho json_encode([new Circle(2), new Circle(1)]), \" \", (new Greeter)->hi(), \"\\n\";\n$strlen = strlen(...); echo $strlen(\"four\"), \" \", array_sum(array_map(fn(int ...$n) => array_product($n), [1, 2], [3, 4])), \"\\n\";\ntry { intdiv(1, 0); } catch (DivisionByZeroError $e) { echo $e->getMessage(), \"\\n\"; } finally { echo \"finally\\n\"; }\n$o = new class { public $a = 1; protected $b = 2; private $c = 3; }; var_dump($o); print_r((array) new ArrayIterator([1]));\necho str_contains(\"haystack\", \"st\") ? \"y\" : \"n\", str_starts_with(\"abc\", \"ab\") ? \"y\" : \"n\", array_is_list([1, 2]) ? \"y\" : \"n\", \"\\n\";\n$s = new SplObjectStorage; $s[$p] = \"point\"; echo count($s), \" \", $s[$p], \"\\n\";\n$h = new SplMinHeap; foreach ([5, 1, 3] as $n) $h->insert($n); echo $h->extract(), $h->top(), \"\\n\";\n#[Attribute] class Route { public function __construct(public string $path) {} }\nclass Ctl { #[Route(\"/home\")] public function home() {} }\necho (new ReflectionMethod(\"Ctl\", \"home\"))->getAttributes()[0]->newInstance()->path, \"\\n\";\n",
+    "db.php": "<?php\n$db = new PDO(\"sqlite:\" . ($argv[1] ?? \"app.db\"));\n$db->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);\n$db->exec(\"create table if not exists users (id integer primary key autoincrement, name text not null unique, score real, created text)\");\n$ins = $db->prepare(\"insert into users (name, score, created) values (:n, :s, :c)\");\n$db->beginTransaction();\nforeach ([[\"ann\", 9.5], [\"bob\", 7], [\"ćeslav\", 8.25]] as [$n, $s]) $ins->execute([\":n\" => $n, \":s\" => $s, \":c\" => \"2024-01-0\" . strlen($n)]);\n$db->commit();\necho \"last id \", $db->lastInsertId(), \"\\n\";\n$db->beginTransaction(); $ins->execute([\":n\" => \"rolled\", \":s\" => 0, \":c\" => null]); $db->rollBack();\nprint_r($db->query(\"select id, name, score from users order by score desc\")->fetchAll(PDO::FETCH_ASSOC));\n$st = $db->prepare(\"select count(*) as n, avg(score) as a, group_concat(name, '|') as g from users where score > ?\"); $st->execute([7]); print_r($st->fetch(PDO::FETCH_OBJ));\ntry { $ins->execute([\":n\" => \"ann\", \":s\" => 1, \":c\" => \"x\"]); } catch (PDOException $e) { echo get_class($e), \" \", $e->getCode(), \" \", $e->getMessage(), \"\\n\"; }\ntry { $db->query(\"selec 1\"); } catch (PDOException $e) { echo $e->getMessage(), \"\\n\"; }\necho json_encode($db->query(\"select json_object('n', name) j from users where id = 1\")->fetchColumn()), \"\\n\";\nforeach ($db->query(\"pragma table_info(users)\") as $c) echo $c[\"name\"], \":\", $c[\"type\"], \" \"; echo \"\\n\";\n",
+    "db-read.php": "<?php\n$db = new PDO(\"sqlite:app.db\");\nforeach ($db->query(\"select name, score from users order by id\") as $r) echo $r[\"name\"], \"=\", $r[\"score\"], \"\\n\";\necho $db->query(\"pragma integrity_check\")->fetchColumn(), \"\\n\";\n",
+    "sqlite3.php": "<?php\n$db = new SQLite3(\":memory:\");\n$db->exec(\"create table t (k text, v integer); insert into t values ('a', 1), ('b', 2), ('c', 3)\");\n$r = $db->query(\"select k, v * 10 as v from t where v >= 2 order by k\"); while ($row = $r->fetchArray(SQLITE3_ASSOC)) echo $row[\"k\"], \"=\", $row[\"v\"], \"\\n\";\n$st = $db->prepare(\"select sum(v) from t where k != :k\"); $st->bindValue(\":k\", \"a\"); echo $st->execute()->fetchArray()[0], \" \", $db->querySingle(\"select count(*) from t\"), \" \", $db->changes(), \"\\n\";\necho @$db->exec(\"bad sql\") ? \"ok\" : $db->lastErrorMsg(), \"\\n\";\n",
+    "crypto.php": "<?php\n$s = \"The quick brown fox\";\necho md5($s), \" \", sha1($s), \"\\n\", hash(\"sha256\", $s), \" \", hash(\"crc32b\", $s), \" \", crc32($s), \"\\n\", hash_hmac(\"sha256\", $s, \"key\"), \"\\n\";\necho base64_encode($s), \" \", bin2hex(base64_decode(\"AAEC/w==\")), \" \", strlen(random_bytes(16)), \" \", strlen(bin2hex(random_bytes(8))), \" \", random_int(5, 5), \"\\n\";\n$h = password_hash(\"secret\", PASSWORD_DEFAULT); echo password_verify(\"secret\", $h) ? \"verified\" : \"no\", \" \", password_verify(\"wrong\", $h) ? \"yes\" : \"rejected\", \" \", password_get_info($h)[\"algoName\"], \"\\n\";\n$k = str_repeat(\"k\", 32); $iv = str_repeat(\"i\", 16);\n$c = openssl_encrypt($s, \"aes-256-cbc\", $k, 0, $iv); echo $c, \" \", openssl_decrypt($c, \"aes-256-cbc\", $k, 0, $iv), \"\\n\";\necho openssl_digest($s, \"sha512\"), \"\\n\";\necho hash(\"xxh3\", $s), \" \", hash(\"murmur3a\", $s), \" \", implode(\",\", array_slice(hash_algos(), 0, 5)), \"\\n\";\necho hash_pbkdf2(\"sha256\", \"pw\", \"salt\", 1000, 32), \"\\n\";\n",
+    "compress.php": "<?php\n$data = str_repeat(\"compress me \", 1000);\nvar_dump(gzdecode(gzencode($data, 9)) === $data, gzuncompress(gzcompress($data)) === $data, gzinflate(gzdeflate($data)) === $data, strlen(gzcompress($data)) < 200);\n$z = new ZipArchive; var_dump($z->open(\"out.zip\", ZipArchive::CREATE | ZipArchive::OVERWRITE));\n$z->addFromString(\"a.txt\", \"alpha\"); $z->addFromString(\"dir/b.txt\", $data); $z->addEmptyDir(\"empty\"); $z->close();\n$z = new ZipArchive; $z->open(\"out.zip\"); echo $z->numFiles, \"\\n\"; for ($i = 0; $i < $z->numFiles; $i++) { $st = $z->statIndex($i); echo $st[\"name\"], \" \", $st[\"size\"], \"\\n\"; } echo $z->getFromName(\"a.txt\"), \" \", strlen($z->getFromName(\"dir/b.txt\")), \"\\n\"; $z->extractTo(\"unz\"); $z->close();\necho file_get_contents(\"unz/a.txt\"), \" \", is_dir(\"unz/empty\") ? \"empty dir\" : \"\", \"\\n\";\n$p = new PharData(\"out.tar\"); $p->addFromString(\"t.txt\", \"in a tar\"); echo file_get_contents(\"phar://out.tar/t.txt\"), \"\\n\";\n",
+    "xml.php": "<?php\n$xml = '<?xml version=\"1.0\"?><catalog><book id=\"b1\" lang=\"en\"><title>PHP &amp; You</title><price>29.99</price></book><book id=\"b2\"><title>Wasm</title><price>39.50</price></book></catalog>';\n$doc = new DOMDocument; $doc->loadXML($xml); $xp = new DOMXPath($doc);\nforeach ($xp->query(\"//book[price > 30]/title\") as $n) echo $n->textContent, \"\\n\";\necho $doc->getElementsByTagName(\"book\")->item(0)->getAttribute(\"lang\"), \" \", $xp->evaluate(\"sum(//price)\"), \"\\n\";\n$sx = simplexml_load_string($xml); foreach ($sx->book as $b) echo $b[\"id\"], \":\", $b->title, \" \"; echo \"\\n\";\n$w = new XMLWriter; $w->openMemory(); $w->setIndent(true); $w->startDocument(\"1.0\", \"UTF-8\"); $w->startElement(\"r\"); $w->writeAttribute(\"n\", \"1\"); $w->writeElement(\"c\", \"<x>\"); $w->endElement(); $w->endDocument(); echo $w->outputMemory();\n$d = new DOMDocument(\"1.0\"); $e = $d->createElement(\"p\"); $e->appendChild($d->createTextNode(\"a & b\")); $d->appendChild($e); $e->setAttribute(\"class\", \"q\"); echo $d->saveXML(), $d->saveHTML();\n$r = new XMLReader; $r->XML($xml); $n = 0; while ($r->read()) if ($r->nodeType === XMLReader::ELEMENT) $n++; echo \"elements: $n\\n\";\n",
+    "misc.php": "<?php\nvar_dump(ctype_digit(\"123\"), ctype_alpha(\"ab1\"), ctype_space(\" \\n\"), ctype_upper(\"AB\"));\necho iconv(\"UTF-8\", \"ISO-8859-1\", \"caf\\u{e9}\") === \"caf\\xe9\" ? \"latin1\" : \"?\", \" \", strlen(iconv(\"UTF-8\", \"UTF-16LE\", \"ab\")), \" \", mb_convert_encoding(\"\\xe9\", \"UTF-8\", \"ISO-8859-1\"), \"\\n\";\necho bcadd(\"123456789012345678901234567890\", \"987654321098765432109876543210\"), \" \", bcmul(\"12345678901234567890\", \"98765432109876543210\"), \" \", bcdiv(\"1\", \"3\", 20), \" \", bcpow(\"2\", \"100\"), \"\\n\";\ndate_default_timezone_set(\"UTC\"); echo date(\"Y-m-d H:i:s D N jS\", 1700000000), \" \", date(DATE_ATOM, 0), \" \", mktime(12, 0, 0, 6, 15, 2020), \" \", strtotime(\"2024-02-29 13:00:00 +1 day\"), \"\\n\";\n$d = new DateTimeImmutable(\"2024-01-31 10:00:00\", new DateTimeZone(\"UTC\")); echo $d->modify(\"+1 month\")->format(\"Y-m-d\"), \" \", $d->add(new DateInterval(\"P1Y2M3DT4H\"))->format(DATE_RFC2822), \" \", $d->diff(new DateTime(\"2025-03-01\", new DateTimeZone(\"UTC\")))->days, \"\\n\";\n$ny = new DateTime(\"2024-07-04 12:00:00\", new DateTimeZone(\"America/New_York\")); echo $ny->format(\"c T\"), \" \", $ny->setTimezone(new DateTimeZone(\"Asia/Shanghai\"))->format(\"c T\"), \"\\n\";\necho checkdate(2, 29, 2023) ? \"y\" : \"n\", \" \", cal_days_in_month(CAL_GREGORIAN, 2, 2024), \" \", jddayofweek(gregoriantojd(1, 1, 2000)), \"\\n\";\necho filter_var(\"a@b.co\", FILTER_VALIDATE_EMAIL), \" \", var_export(filter_var(\"x\", FILTER_VALIDATE_INT), true), \" \", filter_var(\"0x1A\", FILTER_VALIDATE_INT, FILTER_FLAG_ALLOW_HEX), \" \", filter_var(\"yes\", FILTER_VALIDATE_BOOLEAN) ? \"true\" : \"false\", \"\\n\";\n$f = new finfo(FILEINFO_MIME_TYPE); echo $f->buffer(\"%PDF-1.4 hello\"), \" \", $f->buffer(\"<?php echo 1;\"), \" \", $f->buffer(\"\\x89PNG\\r\\n\\x1a\\n\"), \"\\n\";\n$im = imagecreatetruecolor(4, 3); imagefill($im, 0, 0, imagecolorallocate($im, 255, 0, 0)); ob_start(); imagepng($im); $png = ob_get_clean(); $info = getimagesizefromstring($png); echo $info[0], \"x\", $info[1], \" \", $info[\"mime\"], \" \", imagesx($im), \"\\n\";\necho count(token_get_all(\"<?php echo 1 + 2;\")), \" \", token_name(T_ECHO), \"\\n\";\necho uniqid() !== uniqid() ? \"unique\" : \"same\", \" \", strlen(uniqid()), \" \", gettype(microtime(true)), \" \", hrtime(true) > 0 ? \"hrtime\" : \"\", \"\\n\";\nob_start(); echo \"buffered\"; $b = ob_get_clean(); echo strrev($b), \" \", sprintf(\"%s\", <<<EOT\nheredoc {$b}\nEOT), \"\\n\";\n",
+    "exts.php": "<?php\nforeach ([\"bcmath\", \"calendar\", \"ctype\", \"curl\", \"date\", \"dom\", \"exif\", \"fileinfo\", \"filter\", \"gd\", \"hash\", \"iconv\", \"json\", \"libxml\", \"mbstring\", \"mysqlnd\", \"openssl\", \"pcre\", \"PDO\", \"pdo_mysql\", \"pdo_sqlite\", \"Phar\", \"random\", \"Reflection\", \"session\", \"SimpleXML\", \"soap\", \"SPL\", \"sqlite3\", \"standard\", \"tokenizer\", \"xml\", \"xmlreader\", \"xmlwriter\", \"zip\", \"zlib\"] as $e) echo $e, \" \", extension_loaded($e) ? \"yes\" : \"NO\", \"\\n\";\n",
+    "autoload.php": "<?php\nspl_autoload_register(function (string $class) {\n  $prefix = \"App\\\\\";\n  if (strncmp($class, $prefix, strlen($prefix)) !== 0) return;\n  require __DIR__ . \"/src/\" . str_replace(\"\\\\\", \"/\", substr($class, strlen($prefix))) . \".php\";\n});\n",
+    "main.php": "<?php\nrequire __DIR__ . \"/autoload.php\";\nrequire_once \"lib/helpers.php\";\nuse App\\Greeter;\nuse App\\Util\\Str;\necho (new Greeter(\"webpod\"))->greet(), \" \", Str::slug(\"Hello World, Again!\"), \" \", shout(\"done\"), \"\\n\";\necho implode(\",\", array_map(\"basename\", get_included_files())), \"\\n\";\n",
+    "src/Greeter.php": "<?php\nnamespace App;\nclass Greeter { public function __construct(private string $name) {} public function greet(): string { return \"Hello, {$this->name}!\"; } }\n",
+    "src/Util/Str.php": "<?php\nnamespace App\\Util;\nfinal class Str { public static function slug(string $s): string { return trim(preg_replace('/[^a-z0-9]+/', '-', strtolower($s)), '-'); } }\n",
+    "lib/helpers.php": "<?php\nfunction shout(string $s): string { return strtoupper($s) . \"!\"; }\n",
+    "proc.php": "<?php\necho shell_exec(\"echo from shell; echo \\$X_TEST\");\nexec(\"printf 'a\\\\nb\\\\n'\", $out, $rc); echo implode(\"|\", $out), \" rc=$rc\\n\";\nsystem(\"echo system\", $rc2); echo \"rc2=$rc2\\n\";\npassthru(\"exit 3\", $rc3); echo \"rc3=$rc3\\n\";\n$p = proc_open([\"cat\"], [0 => [\"pipe\", \"r\"], 1 => [\"pipe\", \"w\"]], $pipes);\nfwrite($pipes[0], \"through cat\\n\"); fclose($pipes[0]); echo stream_get_contents($pipes[1]); fclose($pipes[1]); echo \"cat exit \", proc_close($p), \"\\n\";\n$p = proc_open(\"echo out; echo err >&2; exit 5\", [1 => [\"pipe\", \"w\"], 2 => [\"pipe\", \"w\"]], $pipes);\necho \"stdout: \", stream_get_contents($pipes[1]), \"stderr: \", stream_get_contents($pipes[2]); echo \"exit \", proc_close($p), \"\\n\";\n$p = proc_open([\"printf\", \"%s|\", \"a b\", \"c;d\", '$HOME', \"'q'\"], [1 => [\"pipe\", \"w\"]], $pipes); echo \"array: \", stream_get_contents($pipes[1]), \" exit \", proc_close($p), \"\\n\";\necho escapeshellarg(\"it's\"), \" \", escapeshellcmd(\"a;b\"), \"\\n\";\n",
+    "env.php": "<?php\necho getenv(\"X_TEST\"), \" \", $_SERVER[\"X_TEST\"] ?? \"-\", \" \", $_ENV[\"X_TEST\"] ?? \"-\", \" \", var_export(getenv(\"NOPE\"), true), \"\\n\";\nputenv(\"X_NEW=1\"); echo getenv(\"X_NEW\"), \"\\n\";\necho count($_SERVER[\"argv\"]), \" \", $_SERVER[\"argc\"], \" \", basename($_SERVER[\"SCRIPT_NAME\"]), \" \", basename(__FILE__), \" \", __LINE__, \" \", str_replace(getcwd(), \"<cwd>\", __DIR__), \"\\n\";\necho php_sapi_name(), \" \", PHP_OS, \" \", DIRECTORY_SEPARATOR, \" \", PHP_INT_SIZE, \" \", ini_get(\"memory_limit\"), \" \", ini_get(\"max_execution_time\"), \" \", ini_get(\"display_errors\"), \"\\n\";\n",
+    "fatal.php": "<?php\necho \"before\\n\";\nfunction f() { throw new RuntimeException(\"bad thing\", 42); }\nf();\n",
+    "syntax.php": "<?php\necho \"x\"\necho \"y\";\n",
+    "warn.php": "<?php\necho $nope, \"after\\n\"; $a = []; echo @$a[\"k\"], \"suppressed\\n\"; trigger_error(\"deprecated thing\", E_USER_DEPRECATED); echo intdiv(10, 3), \"\\n\"; exit(7);\n",
+    "public/index.php": "<?php\nheader(\"X-App: webpod\");\necho \"method \", $_SERVER[\"REQUEST_METHOD\"], \" uri \", $_SERVER[\"REQUEST_URI\"], \" script \", $_SERVER[\"SCRIPT_NAME\"], \"\\n\";\necho \"get \", json_encode($_GET), \" post \", json_encode($_POST), \" body \", file_get_contents(\"php://input\"), \"\\n\";\necho \"host \", $_SERVER[\"HTTP_HOST\"], \" agent \", $_SERVER[\"HTTP_USER_AGENT\"] ?? \"-\", \" ct \", $_SERVER[\"CONTENT_TYPE\"] ?? \"-\", \"\\n\";\n",
+    "public/style.css": "body { color: red; }\n",
+    "public/api.php": "<?php\nheader(\"Content-Type: application/json\");\nhttp_response_code(201);\necho json_encode([\"ok\" => true, \"n\" => (int) ($_GET[\"n\"] ?? 0) * 2]);\n",
+    "router.php": "<?php\n$path = parse_url($_SERVER[\"REQUEST_URI\"], PHP_URL_PATH);\nif ($path === \"/hello\") { echo \"routed hello\\n\"; return true; }\nif (str_starts_with($path, \"/user/\")) { header(\"Content-Type: application/json\"); echo json_encode([\"user\" => substr($path, 6)]); return true; }\nreturn false;\n",
+    "serve.php": "<?php\n// what artisan serve does: PHP_BINARY -S, as a child\n$cmd = escapeshellarg(PHP_BINARY) . \" -S 127.0.0.1:\" . $argv[1] . \" -t public\";\npassthru($cmd, $rc);\nexit($rc);\n",
+    "fetch.php": "<?php\n// a client: each argument a URL (POST with a body when it has \"=\" after a space: \"<url> <body>\")\nforeach (array_slice($argv, 1) as $a) {\n  [$url, $body] = array_pad(explode(\" \", $a, 2), 2, null);\n  $ctx = stream_context_create([\"http\" => [\"ignore_errors\" => true, \"method\" => $body === null ? \"GET\" : \"POST\", \"header\" => $body === null ? \"User-Agent: fetch\\r\\n\" : \"Content-Type: application/x-www-form-urlencoded\\r\\nUser-Agent: fetch\\r\\n\", \"content\" => $body ?? \"\"]]);\n  $out = file_get_contents($url, false, $ctx);\n  $h = array_values(array_filter($http_response_header, fn($l) => preg_match('/^(HTTP\\/|Content-Type|X-App)/i', $l)));\n  echo \"== $url\\n\", implode(\"\\n\", $h), \"\\n\", $out, \"\\n\";\n}\n",
+    "composer.json": "{\n  \"name\": \"demo/app\",\n  \"description\": \"a project\",\n  \"type\": \"project\",\n  \"license\": \"MIT\",\n  \"require\": { \"demo/greet\": \"*\" },\n  \"repositories\": [{ \"type\": \"path\", \"url\": \"packages/greet\", \"options\": { \"symlink\": false } }, { \"packagist.org\": false }],\n  \"autoload\": { \"psr-4\": { \"Demo\\\\App\\\\\": \"app/\" } },\n  \"minimum-stability\": \"dev\",\n  \"prefer-stable\": true\n}\n",
+    "packages/greet/composer.json": "{\n  \"name\": \"demo/greet\",\n  \"description\": \"greets\",\n  \"version\": \"1.2.0\",\n  \"license\": \"MIT\",\n  \"autoload\": { \"psr-4\": { \"Demo\\\\Greet\\\\\": \"src/\" }, \"files\": [\"src/functions.php\"] }\n}\n",
+    "packages/greet/src/Greeter.php": "<?php\nnamespace Demo\\Greet;\nclass Greeter { public static function hello(string $n): string { return \"Hello from a package, $n\"; } }\n",
+    "packages/greet/src/functions.php": "<?php\nfunction greet_twice(string $n): string { return \\Demo\\Greet\\Greeter::hello($n) . \" (twice)\"; }\n",
+    "app/Kernel.php": "<?php\nnamespace Demo\\App;\nclass Kernel { public function run(): string { return greet_twice(\"kernel\"); } }\n",
+    "run.php": "<?php\nrequire __DIR__ . \"/vendor/autoload.php\";\necho \\Demo\\Greet\\Greeter::hello(\"app\"), \"\\n\", (new \\Demo\\App\\Kernel)->run(), \"\\n\";\n$installed = json_decode(file_get_contents(__DIR__ . \"/vendor/composer/installed.json\"), true);\nforeach ($installed[\"packages\"] as $p) echo $p[\"name\"], \" \", $p[\"version\"], \"\\n\";\necho class_exists(\"Composer\\\\InstalledVersions\") ? \\Composer\\InstalledVersions::getPrettyVersion(\"demo/greet\") : \"-\", \"\\n\";\n",
+    "lock.php": "<?php\n$l = json_decode(file_get_contents(\"composer.lock\"), true);\necho $l[\"content-hash\"], \"\\n\";\nforeach ($l[\"packages\"] as $p) echo $p[\"name\"], \" \", $p[\"version\"], \" \", $p[\"dist\"][\"type\"] ?? \"-\", \"\\n\";\n",
+    "psr.php": "<?php\nrequire \"vendor/autoload.php\";\necho interface_exists(\"Psr\\\\Log\\\\LoggerInterface\") ? \"psr/log loaded\" : \"no psr/log\", \"\\n\";\n$l = json_decode(file_get_contents(\"composer.lock\"), true);\nforeach ($l[\"packages\"] as $p) echo $p[\"name\"], \" \", $p[\"version\"], \" \", $p[\"dist\"][\"type\"], \"\\n\";\n",
+    "home/.keep": "",
+    "probe.cjs": "// connections to the server closed at once, as a port check's or a browser's preconnect, then a request\nconst net = require(\"net\"), http = require(\"http\");\nconst port = Number(process.argv[2]);\nconst probe = () => new Promise((ok) => { const s = net.connect(port, \"127.0.0.1\", () => { s.destroy(); ok(); }); s.on(\"error\", ok); });\n(async () => {\n  for (let i = 0; i < 5; i++) await probe();\n  await new Promise((r) => setTimeout(r, 300));\n  http.get({ host: \"127.0.0.1\", port, path: \"/api.php?n=2\" }, (res) => { let b = \"\"; res.on(\"data\", (d) => (b += d)); res.on(\"end\", () => console.log(res.statusCode, b)); }).on(\"error\", (e) => console.log(\"error\", e.code));\n})();\n"
+  },
+  "cases": [
+    {
+      "name": "script-args",
+      "cmd": [
+        "php",
+        "hello.php",
+        "world",
+        "--flag",
+        "two words"
+      ]
+    },
+    {
+      "name": "dash-r",
+      "cmd": [
+        "php",
+        "-r",
+        "echo implode('|', $argv), ' ', $argc, PHP_EOL; echo 6 * 7, PHP_EOL;",
+        "--",
+        "x",
+        "y z"
+      ]
+    },
+    {
+      "name": "script-from-stdin",
+      "stdin": "<?php echo 'from stdin ', 1 + 1, PHP_EOL; echo PHP_SAPI, PHP_EOL;",
+      "cmd": [
+        "php"
+      ]
+    },
+    {
+      "name": "stdin-data",
+      "stdin": "first line\nsecond line\nthird\n",
+      "cmd": [
+        "php",
+        "upper.php"
+      ]
+    },
+    {
+      "name": "stdin-lines",
+      "stdin": "abc\nhello world\n\nlast",
+      "cmd": [
+        "php",
+        "lines.php"
+      ]
+    },
+    {
+      "name": "stdin-php-dash",
+      "stdin": "<?php echo 'dash script', PHP_EOL;",
+      "cmd": [
+        "php",
+        "--",
+        "-"
+      ]
+    },
+    {
+      "name": "exit-code",
+      "code": 3,
+      "cmd": [
+        "php",
+        "-r",
+        "echo 'bye', PHP_EOL; exit(3);"
+      ]
+    },
+    {
+      "name": "fatal",
+      "code": 255,
+      "cmd": [
+        "php",
+        "fatal.php"
+      ],
+      "stderr": true
+    },
+    {
+      "name": "parse-error",
+      "code": 255,
+      "cmd": [
+        "php",
+        "syntax.php"
+      ],
+      "stderr": true
+    },
+    {
+      "name": "lint-ok",
+      "cmd": [
+        "php",
+        "-l",
+        "hello.php"
+      ]
+    },
+    {
+      "name": "lint-bad",
+      "code": 255,
+      "cmd": [
+        "php",
+        "-l",
+        "syntax.php"
+      ],
+      "stderr": true
+    },
+    {
+      "name": "warnings",
+      "code": 7,
+      "cmd": [
+        "php",
+        "warn.php"
+      ],
+      "stderr": true
+    },
+    {
+      "name": "no-such-file",
+      "code": 1,
+      "cmd": [
+        "php",
+        "nope.php"
+      ],
+      "stderr": true
+    },
+    {
+      "name": "ini-d",
+      "cmd": [
+        "php",
+        "-d",
+        "memory_limit=64M",
+        "-d",
+        "precision=5",
+        "-r",
+        "echo ini_get('memory_limit'), ' ', 1/3, PHP_EOL;"
+      ]
+    },
+    {
+      "name": "file-io",
+      "cmd": [
+        "php",
+        "io.php"
+      ]
+    },
+    {
+      "name": "file-io-subdir",
+      "cwd": "src",
+      "cmd": [
+        "php",
+        "../io.php"
+      ]
+    },
+    {
+      "name": "text",
+      "cmd": [
+        "php",
+        "text.php"
+      ]
+    },
+    {
+      "name": "language",
+      "cmd": [
+        "php",
+        "lang.php"
+      ]
+    },
+    {
+      "name": "pdo-sqlite",
+      "cmd": [
+        "php",
+        "db.php"
+      ]
+    },
+    {
+      "name": "pdo-sqlite-reopen",
+      "before": [
+        [
+          "php",
+          "db.php"
+        ]
+      ],
+      "cmd": [
+        "php",
+        "db-read.php"
+      ]
+    },
+    {
+      "name": "sqlite3",
+      "cmd": [
+        "php",
+        "sqlite3.php"
+      ]
+    },
+    {
+      "name": "crypto",
+      "cmd": [
+        "php",
+        "crypto.php"
+      ]
+    },
+    {
+      "name": "compress-zip",
+      "cmd": [
+        "php",
+        "compress.php"
+      ],
+      "verify": [
+        [
+          "php",
+          "-r",
+          "$z = new ZipArchive; $z->open('out.zip'); echo $z->numFiles, ' ', $z->getFromName('a.txt'), PHP_EOL;"
+        ]
+      ]
+    },
+    {
+      "name": "xml",
+      "cmd": [
+        "php",
+        "xml.php"
+      ]
+    },
+    {
+      "name": "misc-extensions",
+      "cmd": [
+        "php",
+        "misc.php"
+      ]
+    },
+    {
+      "name": "extensions",
+      "cmd": [
+        "php",
+        "exts.php"
+      ]
+    },
+    {
+      "name": "autoload-include",
+      "cmd": [
+        "php",
+        "main.php"
+      ]
+    },
+    {
+      "name": "processes",
+      "shell": true,
+      "env": {
+        "X_TEST": "from env"
+      },
+      "cmd": [
+        "php",
+        "proc.php"
+      ]
+    },
+    {
+      "name": "environment",
+      "env": {
+        "X_TEST": "env value"
+      },
+      "cmd": [
+        "php",
+        "env.php",
+        "a",
+        "b"
+      ]
+    },
+    {
+      "name": "server",
+      "serve": {
+        "cmd": [
+          "php",
+          "-S",
+          "127.0.0.1:18181",
+          "-t",
+          "public"
+        ],
+        "port": 18181
+      },
+      "cmd": [
+        "php",
+        "fetch.php",
+        "http://127.0.0.1:18181/?name=x&n[]=1",
+        "http://127.0.0.1:18181/index.php a=1&b=two",
+        "http://127.0.0.1:18181/style.css",
+        "http://127.0.0.1:18181/api.php?n=21",
+        "http://127.0.0.1:18181/missing.php"
+      ]
+    },
+    {
+      "name": "server-router",
+      "serve": {
+        "cmd": [
+          "php",
+          "-S",
+          "127.0.0.1:18182",
+          "-t",
+          "public",
+          "router.php"
+        ],
+        "port": 18182
+      },
+      "cmd": [
+        "php",
+        "fetch.php",
+        "http://127.0.0.1:18182/hello",
+        "http://127.0.0.1:18182/user/ann",
+        "http://127.0.0.1:18182/style.css",
+        "http://127.0.0.1:18182/?via=index"
+      ]
+    },
+    {
+      "name": "server-probe",
+      "serve": {
+        "cmd": [
+          "php",
+          "-S",
+          "127.0.0.1:18184",
+          "-t",
+          "public"
+        ],
+        "port": 18184
+      },
+      "cmd": [
+        "node",
+        "probe.cjs",
+        "18184"
+      ]
+    },
+    {
+      "name": "server-php-binary",
+      "shell": true,
+      "serve": {
+        "cmd": [
+          "php",
+          "serve.php",
+          "18183"
+        ],
+        "port": 18183
+      },
+      "cmd": [
+        "php",
+        "fetch.php",
+        "http://127.0.0.1:18183/api.php?n=5"
+      ]
+    },
+    {
+      "name": "composer-install-path",
+      "cmd": [
+        "composer",
+        "install",
+        "--no-interaction",
+        "--no-progress",
+        "-q"
+      ],
+      "verify": [
+        [
+          "php",
+          "run.php"
+        ],
+        [
+          "php",
+          "lock.php"
+        ]
+      ]
+    },
+    {
+      "name": "composer-run-autoload",
+      "before": [
+        [
+          "composer",
+          "install",
+          "--no-interaction",
+          "--no-progress",
+          "-q"
+        ]
+      ],
+      "cmd": [
+        "php",
+        "run.php"
+      ]
+    },
+    {
+      "name": "composer-dump-autoload",
+      "before": [
+        [
+          "composer",
+          "install",
+          "--no-interaction",
+          "--no-progress",
+          "-q"
+        ]
+      ],
+      "cmd": [
+        "composer",
+        "dump-autoload",
+        "-o",
+        "-q"
+      ],
+      "verify": [
+        [
+          "php",
+          "run.php"
+        ]
+      ]
+    },
+    {
+      "name": "composer-validate",
+      "cmd": [
+        "composer",
+        "validate",
+        "--no-check-publish",
+        "--no-check-all"
+      ],
+      "stderr": true
+    },
+    {
+      "name": "composer-show",
+      "before": [
+        [
+          "composer",
+          "install",
+          "--no-interaction",
+          "--no-progress",
+          "-q"
+        ]
+      ],
+      "cmd": [
+        "composer",
+        "show",
+        "--no-ansi"
+      ]
+    },
+    {
+      "name": "composer-require-online",
+      "extra": {
+        "composer.json": "{\n  \"name\": \"demo/online\",\n  \"require\": {}\n}\n"
+      },
+      "cmd": [
+        "composer",
+        "require",
+        "psr/log:3.0.2",
+        "--no-interaction",
+        "--no-progress",
+        "-q"
+      ],
+      "verify": [
+        [
+          "php",
+          "psr.php"
+        ]
+      ]
+    }
+  ]
+}
