@@ -142,14 +142,17 @@ OPFS tree would make `mv dir`, `ln` and `chmod` slow or impossible. Proposed ins
     watches). Replays only make events: with `cache=none` every guest stat, listing and read asks
     the FS Worker, so a skipped one leaves nothing stale. A directory the batch made in a watched
     one gets up to 250 ms to be watched too, as a recursive watcher adds a watch when it reads the
-    create (a native one misses what is made in it before that too). A host `npm ci` into a
+    create (a native one misses what is made in it before that too). What is skipped after that is
+    what the watcher's own scan of the directory finds when it adds the watch, as natively; under
+    TCG a watcher in JavaScript (chokidar, node's `fs.watch`) may take longer than 250 ms to add
+    it. A host `npm ci` into a
     node_modules the guest's watcher ignores (@parcel/watcher's `ignore`, chokidar's `ignored`)
     was four 9P round trips per file, about 50 ms each under TCG; now a batch of 1024 changes is a
     stat of each directory in it, 0.7-6 s instead of 17-55 s.
   - The SDK sends one batch at a time (`packages/sdk/src/fs/workspace.ts`) and queues what comes
     meanwhile by path, in the order of each path's last change: a create or delete of a queued path
     replaces it at the end of the queue, a modify of a queued one adds nothing (a replay replays the
-    path as it then is). A batch takes 1024 changes at most, so that later changes to the paths of a
+    path as it then is), and a modify of one whose delete waits is a create (it was made again). A batch takes 1024 changes at most, so that later changes to the paths of a
     long backlog merge in the queue, and is acknowledged up to the last seq none of whose changes
     still waits (the queue is in seq order: each change keeps the seq of its events message). A
     host `npm ci` of an Angular app (16k files) makes about 57k changes, 20k replays now, and

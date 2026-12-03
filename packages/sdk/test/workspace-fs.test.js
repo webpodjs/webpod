@@ -129,6 +129,8 @@ test("changes that come while a batch is out merge by path, in the order of thei
     broadcast([page("delete", "dir/f"), page("delete", "dir")], 3);
     broadcast([page("create", "dir"), page("create", "dir/f"), page("modify", "dir/f"), page("modify", "dir")], 5);
     broadcast([page("modify", "old"), page("modify", "old"), page("modify", "dir/f"), page("create", "gone"), page("delete", "gone")], 6);
+    // A modify after a delete: the path was made again.
+    broadcast([page("delete", "back"), page("modify", "back")], 7);
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(batches.length, 1);
     release(true);
@@ -138,10 +140,11 @@ test("changes that come while a batch is out merge by path, in the order of thei
       { type: "create", path: "/workspace/dir/f" },
       { type: "modify", path: "/workspace/old" },
       { type: "delete", path: "/workspace/gone" },
+      { type: "create", path: "/workspace/back" },
     ]);
     release(true);
     await new Promise((r) => setTimeout(r, 20));
-    assert.deepEqual(told, [1, 6]);
+    assert.deepEqual(told, [1, 7]);
   } finally {
     close();
   }
