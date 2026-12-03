@@ -7,9 +7,16 @@ import { impls } from "./impls.js";
 Object.assign(impls, {
   http_parser: (ctx, b) => {
     let inst = null, current = null, buf = 0, bufSize = 0;
-    const td = new TextDecoder("latin1");
     const piece = (at, len) => new Uint8Array(inst.exports.memory.buffer, at, len);
-    const text = (at, len) => td.decode(piece(at, len));
+    // Each byte a char, as node_http_parser.cc's OneByteString: TextDecoder's "latin1" is windows-1252 (WHATWG
+    // Encoding), whose 0x80 to 0x9F are other chars (0x80 "€", 0x85 "…"), and a UTF-8 header value would not come back
+    // through Buffer.from(v, 'latin1').
+    const text = (at, len) => {
+      const u = piece(at, len);
+      let s = "";
+      for (let i = 0; i < len; i += 8192) s += String.fromCharCode.apply(null, u.subarray(i, i + 8192));
+      return s;
+    };
     const env = {
       wasm_on_message_begin: () => current.onMessageBegin(),
       wasm_on_url: (p, at, len) => { current.url += text(at, len); return 0; },
@@ -120,7 +127,7 @@ Object.assign(impls, {
         e.reason = reason;
         return e;
       }
-      cstr(p) { if (!p) return ""; const m = new Uint8Array(llhttp().memory.buffer); let e = p; while (m[e]) e++; return td.decode(m.subarray(p, e)); }
+      cstr(p) { if (!p) return ""; const m = new Uint8Array(llhttp().memory.buffer); let e = p; while (m[e]) e++; return String.fromCharCode.apply(null, m.subarray(p, e)); }
       finish() {
         if (!this.ptr) return;
         current = this;
