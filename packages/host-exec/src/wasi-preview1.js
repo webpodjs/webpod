@@ -108,11 +108,16 @@ export function createWasi(o) {
   const dirPath = (fd) => { const f = get(fd); if (!f) throw { wasi: E.BADF }; if (f.kind !== "dir") throw { wasi: E.NOTDIR }; return f.path; };
   const iovs = (ptr, n) => { const d = dv(); const out = []; for (let i = 0; i < n; i++) out.push([d.getUint32(ptr + i * 8, true), d.getUint32(ptr + i * 8 + 4, true)]); return out; };
 
+  // __wasi_filestat_t. Its padding after filetype (17 to 23) carries the file's permission bits, a runner's extension of
+  // ours: at 20 a u32, 0x80000000 |
+  // (st_mode & 07777), 0 when they are not known. The padding is zeroed otherwise.
   function putStat(ptr, s) {
     const d = dv();
     d.setBigUint64(ptr, BigInt(s.dev ?? 0), true);
     d.setBigUint64(ptr + 8, BigInt(s.ino ?? 0), true);
     d.setUint8(ptr + 16, FT[s.type] ?? 0);
+    for (let k = 17; k < 20; k++) d.setUint8(ptr + k, 0);
+    d.setUint32(ptr + 20, s.mode === undefined ? 0 : (0x80000000 | (s.mode & 0o7777)) >>> 0, true);
     d.setBigUint64(ptr + 24, BigInt(s.nlink ?? 1), true);
     d.setBigUint64(ptr + 32, BigInt(s.size ?? 0), true);
     d.setBigUint64(ptr + 40, BigInt(s.atimeNs ?? 0), true);

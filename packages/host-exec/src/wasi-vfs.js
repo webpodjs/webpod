@@ -5,7 +5,7 @@ export function wasiFs(vfs) {
   const O = { RDONLY: 0, RDWR: 2, CREAT: 0o100, EXCL: 0o200, TRUNC: 0o1000, NOFOLLOW: 0o400000 };
   const TYPE = { 0o100000: "file", 0o040000: "dir", 0o120000: "symlink", 0o020000: "char", 0o060000: "block", 0o010000: "fifo", 0o140000: "socket" };
   const ns = (ms) => BigInt(Math.round((ms ?? 0) * 1e6));
-  const st = (s) => ({ type: TYPE[s.mode & 0o170000] ?? "unknown", dev: s.dev, ino: s.ino, nlink: s.nlink, size: Number(s.size), atimeNs: ns(s.atimeMs), mtimeNs: ns(s.mtimeMs), ctimeNs: ns(s.ctimeMs) });
+  const st = (s) => ({ type: TYPE[s.mode & 0o170000] ?? "unknown", mode: s.mode, dev: s.dev, ino: s.ino, nlink: s.nlink, size: Number(s.size), atimeNs: ns(s.atimeMs), mtimeNs: ns(s.mtimeMs), ctimeNs: ns(s.ctimeMs) });
   // WASI times are ns (bigint) or null (keep): the VFS takes seconds.
   const sec = (t, keep) => (t === null ? keep : Number(t) / 1e9);
   return {
