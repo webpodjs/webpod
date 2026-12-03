@@ -323,7 +323,8 @@ export function npmLib(require, registry, skip = "", pins = null) {
   const get = (url, accept, n = 0) => new Promise((resolve, reject) => {
     (url.startsWith("https:") ? https : http).get(url, { headers: { accept } }, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && n < 5) { res.resume(); return resolve(get(new URL(res.headers.location, url).href, accept, n + 1)); }
-      if (res.statusCode !== 200) { res.resume(); return reject(new (res.statusCode === 404 ? NotFound : Error)(url + ": HTTP " + res.statusCode)); }
+      // (its reason too: the pod's network says there why it could not reach the registry)
+      if (res.statusCode !== 200) { res.resume(); return reject(new (res.statusCode === 404 ? NotFound : Error)(url + ": HTTP " + res.statusCode + (res.statusMessage ? " " + res.statusMessage : ""))); }
       const parts = [];
       res.on("data", (d) => parts.push(d)).on("end", () => resolve(Buffer.concat(parts))).on("error", reject);
     }).on("error", reject);
