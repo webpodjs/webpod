@@ -49,6 +49,8 @@ node scripts/tools/common/test.mjs <tool> <out> # its test.json: the packed tarb
   `hostTlsServer`: a case whose wasm does TLS with the case's own server (an https `serve` of node): host mode's
   harness leaves it out, a host node's https server taking plaintext alone there (TLS ends at the page or the relay),
   so the wasm's own handshake with it fails (curl's, CPython's ssl); their TLS is the pod's e2e (`curl-pod`).
+  `threads`: a case of a threads build (below), whose wasm imports wasi-threads' `thread-spawn`: left out for a
+  build without.
 - `build.sh` calls `source_offer` where its wasm's part ends (before `--native`'s): what it fetched until then is the
   package's complete source (Releasing, below).
 
@@ -93,8 +95,9 @@ ports are the pod's).
 - **`common/webpod-wasix-*.c`** (`libwebpod-wasix.a`, `$WEBPOD_WASIX_LIBS`): for a program of wasix-lite (host-exec's
   runner of WASIX's `wasix_32v1` subset, docs/design/wasix-lite.md), what WASI preview 1 lacks on its imports:
   `dup`, `dup2`, `dup3`, `pipe`, `pipe2`, `fcntl`'s fd flags and `F_DUPFD`; `getpid`, `getppid`, `getuid` and the
-  other ids (root's), a `chdir` the runner follows; `signal`, `sigaction`, `sigprocmask`, `raise`, `kill`, `alarm`, `setitimer` (the runner calls
-  the export `__wasm_signal`); `poll` (a pipe without a reader is POLLOUT | POLLERR) and sleeping (EINTR) as Linux;
+  other ids (root's), a `chdir` the runner follows; `signal`, `sigaction`, `sigprocmask`, `pthread_sigmask`, `raise`,
+  `kill`, `alarm`, `setitimer` (the runner calls the export `__wasm_signal`); `poll` (a pipe without a reader is
+  POLLOUT | POLLERR) and sleeping (EINTR) as Linux;
   `posix_spawn`, `posix_spawnp` (the child starts in `getcwd()`; its file actions; what is ignored stays ignored),
   `waitpid`, `wait`, `system` and `popen` (`/bin/sh -c`: the guest's shell) on the runner's spawn route;
   `socket`, `bind`, `listen`, `accept`, `accept4`, `connect`, `send`, `recv`, `sendto`, `recvfrom`, `shutdown`,
@@ -120,6 +123,7 @@ ports are the pod's).
   signal mask, the signals held and `h_errno` a thread's, and a new thread's mask its creator's
   (`common/webpod-wasix-thread.c`, `-Wl,--wrap=pthread_create`). The single-threaded objects are what they were.
   wasi-libc's threads have no `pthread_exit` (no unwinding without Wasm exceptions): a thread ends by returning.
+  CPython's threads build, for its evaluation: `CPYTHON_THREADS=1 scripts/tools/build.sh cpython <out>`.
 - The build tree's paths are kept out of the output (`-ffile-prefix-map`, `--remap-path-prefix`): two builds of a
   recipe give the same wasm.
 

@@ -7,11 +7,11 @@
  * ignored. raise delivers to the program at once, as the kernel does to a process that raises a signal not blocked.
  * Replaces wasi-libc's emulation (libwasi-emulated-signal's signal.c: signal, raise, SIG_IGN, SIG_ERR).
  * With threads (the threads build, -pthread: _REENTRANT): the dispositions are the process's, under a lock; the mask
- * and the signals held are a thread's (a new thread starts with its creator's mask: webpod-wasix-thread.c), and so is
- * pthread_sigmask, sigprocmask's. The runner calls __wasm_signal on the main thread (the one of _start) for a signal
- * of the process's (a kill, SIGALRM, SIGCHLD), on a thread for its own (the SIGPIPE of its write): the handler runs
- * there (docs/design/wasix-lite.md §2.4); a signal the main thread blocks is held for it, even if another thread
- * does not block it. raise, and kill of the process itself, are the calling thread's, at once. */
+ * and the signals held are a thread's (a new thread starts with its creator's mask: webpod-wasix-thread.c). The runner
+ * calls __wasm_signal on the main thread (the one of _start) for a signal of the process's (a kill, SIGALRM, SIGCHLD),
+ * on a thread for its own (the SIGPIPE of its write): the handler runs there (docs/design/wasix-lite.md §2.4); a
+ * signal the main thread blocks is held for it, even if another thread does not block it. raise, and kill of the
+ * process itself, are the calling thread's, at once. pthread_sigmask is sigprocmask (without threads too). */
 #include <errno.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -232,13 +232,12 @@ int sigpending(sigset_t *set) {
   return 0;
 }
 
-#ifdef _REENTRANT
+/* (with threads, the thread's mask; without, the process's, as POSIX allows) */
 int pthread_sigmask(int how, const sigset_t *restrict set, sigset_t *restrict old) {
   int e = errno, r = sigprocmask(how, set, old) ? errno : 0;
   errno = e;
   return r;
 }
-#endif
 
 int raise(int sig) {
   if (sig == 0) return 0;
