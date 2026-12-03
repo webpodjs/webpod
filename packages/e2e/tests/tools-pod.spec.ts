@@ -398,19 +398,20 @@ test('duckdb: -c, SQL on stdin, a database file and parquet', async ({ page }) =
   expect(runs.parquet).toEqual({ code: 0, out: 'a\n7\n' });
 });
 
-test('memoryMB: two Pyodide processes (220 MB each) in a 300 MB budget run one after the other, duckdb (544 MB) then alone, sqlite (none declared) beside them', async ({ page }) => {
-  skipUnless('pyodide', 'duckdb', 'sqlite');
+test('memoryMB: two Pyodide processes (220 MB each) in a 300 MB budget run one after the other, duckdb (544 MB) then alone, a node program (none declared) beside them', async ({ page }) => {
+  skipUnless('pyodide', 'duckdb');
   test.setTimeout(600_000);
-  // each python logs its start and end (seconds since the epoch), duckdb and sqlite their end
+  // each python logs its start and end (seconds since the epoch), duckdb and the node program their end
   const hold = "printf 'import sys, time\\nopen(\"log\", \"a\").write(sys.argv[1] + \" start \" + str(time.time()) + \"\\\\n\")\\ntime.sleep(3)\\nopen(\"log\", \"a\").write(sys.argv[1] + \" end \" + str(time.time()) + \"\\\\n\")\\n' > hold.py";
   const duck = "duckdb -csv -c 'select 1 as d' > /dev/null && node -e \"require('fs').appendFileSync('log', 'd end ' + Date.now() / 1000 + '\\\\n')\"";
-  const lite = "sqlite3 :memory: 'select 1' > /dev/null && node -e \"require('fs').appendFileSync('log', 's end ' + Date.now() / 1000 + '\\\\n')\"";
+  // (a node program declares no memoryMB: only maxProcesses counts it; every tool package declares its own)
+  const plain = "node -e \"require('fs').appendFileSync('log', 's end ' + Date.now() / 1000 + '\\\\n')\"";
   const phase = async (query: string) => {
     const { sh, install } = await bootPod(page, { query });
-    await install('pyodide', 'duckdb', 'sqlite');
+    await install('pyodide', 'duckdb');
     const jspi = await page.evaluate(() => typeof (WebAssembly as any).Suspending === 'function');
     if (!jspi) return null;
-    const r = await sh(hold + ' && (python hold.py a & sleep 1; python hold.py b & sleep 1; ' + duck + ' & sleep 0.5; ' + lite + ' & wait) && cat log');
+    const r = await sh(hold + ' && (python hold.py a & sleep 1; python hold.py b & sleep 1; ' + duck + ' & sleep 0.5; ' + plain + ' & wait) && cat log');
     expect(r.code, r.out).toBe(0);
     const at = (who: string, what: string) => Number(r.out.split('\n').find((l) => l.startsWith(who + ' ' + what + ' '))?.split(' ')[2]);
     return { a: [at('a', 'start'), at('a', 'end')], b: [at('b', 'start'), at('b', 'end')], d: at('d', 'end'), s: at('s', 'end'), out: r.out };
