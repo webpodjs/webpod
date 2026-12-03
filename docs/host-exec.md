@@ -593,7 +593,9 @@ The task that closes one updates this list when it is merged:
   (`JSStreamSocket`: http2-wrapper, got 11 and later).
 - Firefox delivers a `SharedArrayBuffer` over a `MessagePort` between Workers only sometimes: there a
   worker_threads message with one (or with a port) goes through the page's main thread instead (the controller's
-  relay), a hop more.
+  relay), a hop more. Firefox and WebKit lose a `MessagePort`'s messages on their way to it when it is sent on to
+  another thread: there every worker_threads message that is not in a port's mailbox (one with a
+  `SharedArrayBuffer`, a port, or bigger than 16 MiB) goes that way, slower while the page's main thread is busy.
 - WebKit keeps about 15 shared WebAssembly Memories alive at once in a page when their maximum is 4 GiB (65,536
   pages, napi-rs wasm addons': one per addon in each process that loads it, which its threads share), more with a
   smaller maximum: 17 at 3 GiB, 22 at 2 GiB, 36 at 1 GiB, 64 at 512 MiB, 125 at 256 MiB (their initial size does not

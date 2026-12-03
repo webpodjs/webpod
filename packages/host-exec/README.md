@@ -391,8 +391,10 @@ Worker -> controller (worker_threads, `src/impl-worker.js`):
   counted: at most 16). When no thread has it in time, the thread with the sending end (`msg.back`, that end's inbox,
   read the same way; else the one that sent it here) gets it back as `{ type: "relay-bounced", msg }`: on that end's
   realm port where the other end is still on its way (or has no doorbell), else nowhere (its ports closed). On Firefox
-  a worker_threads message with a SharedArrayBuffer (a port's mailboxes) goes this way rather than over the realm's
-  MessagePort, which delivers one between Workers only sometimes.
+  and WebKit a worker_threads message that is not in a mailbox (one with a SharedArrayBuffer, a port's mailboxes,
+  or bigger than one) goes this way rather than over the realm's MessagePort, which loses messages on their way to
+  it when it is sent on to another thread (and Firefox's delivers a SharedArrayBuffer between Workers only
+  sometimes).
 
 Worker -> controller (a wasm build next to the Worker that a binding needs synchronously, `host.codecWasm`):
 
@@ -454,6 +456,11 @@ parent takes it first and keeps it, and the thread does not run (exit code 0). A
   (else `messageerror`, and the ports in that message are gone): there a message with one (or with a port, whose
   mailboxes are) goes through the controller (`relay` above), when the controller relays: to the thread the port's
   other end is in, or the one it is on its way to (once that one has it), on from a thread it has left or that ended.
+- Firefox and WebKit lose a MessagePort's messages on their way to it when it is sent on to another thread (Firefox
+  each time the thread that had it was blocked meanwhile, WebKit some of the time): there every message that is not
+  in a mailbox goes through the controller as well, and a port that closes puts its close's sequence in its other
+  end's inbox too, which that end takes wherever it comes to. Those messages go by the page's main thread: they are
+  slower while it is busy.
 - `resourceLimits` are ignored (`getResourceLimits()` is zeros), `worker.getHeapSnapshot()` is unsupported, and
   `loopIdleTime` / `performance.eventLoopUtilization` of a thread are 0.
 - Threads do not count against the controller's `maxProcesses`; `hostExec.maxThreads` (default twice that) bounds
