@@ -205,7 +205,7 @@ test('git: a repository on the host, and the subcommands its manifest gives the 
   expect(runs.version.out).toMatch(/^git version 2\.56\.1/);
   expect(runs.commit).toEqual({ code: 0, out: 'second\nfirst\n0\n' });
   expect(runs.diff).toEqual({ code: 0, out: ' f | 1 +\n 1 file changed, 1 insertion(+)\n' });
-  expect(runs.fetch.out).toMatch(/git: this runs in the guest, which has no git of its own on PATH; install the guest's \(apk add git\)\nexit=127\n$/);
+  expect(runs.fetch.out).toMatch(/git: this runs in the guest, which has no git of its own on PATH \(the subcommand fetch runs in the guest \(@webpodjs\/tool-git's manifest\)\); install the guest's \(apk add git\)\nexit=127\n$/);
 });
 
 test('cpython: -c, a script on stdin, and the guest, where it does not run (guestRun "none": 126)', async ({ page }) => {
@@ -398,28 +398,32 @@ test('duckdb: -c, SQL on stdin, a database file and parquet', async ({ page }) =
   expect(runs.parquet).toEqual({ code: 0, out: 'a\n7\n' });
 });
 
-test('memoryMB: two Pyodide processes (220 MB each) in a 300 MB budget run one after the other, duckdb (none declared) beside them', async ({ page }) => {
-  skipUnless('pyodide', 'duckdb');
+test('memoryMB: two Pyodide processes (220 MB each) in a 300 MB budget run one after the other, duckdb (544 MB) then alone, sqlite (none declared) beside them', async ({ page }) => {
+  skipUnless('pyodide', 'duckdb', 'sqlite');
   test.setTimeout(600_000);
-  // each python logs its start and end (seconds since the epoch), duckdb its end
+  // each python logs its start and end (seconds since the epoch), duckdb and sqlite their end
   const hold = "printf 'import sys, time\\nopen(\"log\", \"a\").write(sys.argv[1] + \" start \" + str(time.time()) + \"\\\\n\")\\ntime.sleep(3)\\nopen(\"log\", \"a\").write(sys.argv[1] + \" end \" + str(time.time()) + \"\\\\n\")\\n' > hold.py";
   const duck = "duckdb -csv -c 'select 1 as d' > /dev/null && node -e \"require('fs').appendFileSync('log', 'd end ' + Date.now() / 1000 + '\\\\n')\"";
+  const lite = "sqlite3 :memory: 'select 1' > /dev/null && node -e \"require('fs').appendFileSync('log', 's end ' + Date.now() / 1000 + '\\\\n')\"";
   const phase = async (query: string) => {
     const { sh, install } = await bootPod(page, { query });
-    await install('pyodide', 'duckdb');
+    await install('pyodide', 'duckdb', 'sqlite');
     const jspi = await page.evaluate(() => typeof (WebAssembly as any).Suspending === 'function');
     if (!jspi) return null;
-    const r = await sh(hold + ' && (python hold.py a & sleep 1; python hold.py b & sleep 1; ' + duck + ' & wait) && cat log');
+    const r = await sh(hold + ' && (python hold.py a & sleep 1; python hold.py b & sleep 1; ' + duck + ' & sleep 0.5; ' + lite + ' & wait) && cat log');
     expect(r.code, r.out).toBe(0);
     const at = (who: string, what: string) => Number(r.out.split('\n').find((l) => l.startsWith(who + ' ' + what + ' '))?.split(' ')[2]);
-    return { a: [at('a', 'start'), at('a', 'end')], b: [at('b', 'start'), at('b', 'end')], d: at('d', 'end'), out: r.out };
+    return { a: [at('a', 'start'), at('a', 'end')], b: [at('b', 'start'), at('b', 'end')], d: at('d', 'end'), s: at('s', 'end'), out: r.out };
   };
   const queued = await phase('&memoryBudgetMB=300');
   test.skip(!queued, 'Pyodide needs JSPI on the host');
-  // the default budget (2048 MB): both at once
+  // the default budget (2048 MB): all at once
   const together = await phase('');
   console.log(JSON.stringify({ queued, together }));
+  // 300 MB: b waits for a; duckdb, more than the budget, waits to be alone (after b: first come, first served)
   expect(queued!.b[0]).toBeGreaterThanOrEqual(queued!.a[1]);
-  expect(queued!.d).toBeLessThan(queued!.a[1]);
+  expect(queued!.d).toBeGreaterThan(queued!.b[1]);
+  expect(queued!.s).toBeLessThan(queued!.a[1]);
   expect(together!.b[0]).toBeLessThan(together!.a[1]);
+  expect(together!.d).toBeLessThan(together!.b[1]);
 });
