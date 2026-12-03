@@ -6,7 +6,7 @@ the manifest its runner reads, docs/host-exec.md). Each tool is a directory here
 
 | Tool | Package | Commands | Upstream | License |
 |---|---|---|---|---|
-| ripgrep | `@webpodjs/tool-ripgrep` | `rg` | 16.0.0 (git tag) | Unlicense OR MIT |
+| ripgrep | `@webpodjs/tool-ripgrep` | `rg` | 16.0.0 (git tag) | Unlicense OR MIT, BSD-3-Clause WITH PCRE2-exception |
 | jq | `@webpodjs/tool-jq` | `jq` | 1.8.2 (release tarball) | MIT, ICU, BSD-2-Clause |
 | sqlite | `@webpodjs/tool-sqlite` | `sqlite3` | 3.54.1 (sqlite-autoconf) | public domain, Zlib |
 | coreutils | `@webpodjs/tool-coreutils` | `ls`, `cat`, `sort`, `sha256sum`, ... (uutils, multicall) | 0.13.0 (git tag) | MIT |

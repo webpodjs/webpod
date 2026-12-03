@@ -28,7 +28,8 @@ deps wasm "$WORK/deps-wasm"
 deps native "$WORK/deps-native"
 
 # A step of Platforms/WASI (its log in $WORK/logs), configure seeing the libraries of <deps> and <ldflags> ("-": none).
-# mpdecimal is the bundled one (configure's default is a system one).
+# mpdecimal is the bundled one (configure's default is a system one); no test modules (_testcapi and the others, C
+# modules the WASI build links into python.wasm, and Lib/test).
 mkdir -p "$WORK/logs"
 wasi() {
   deps=$1 ldflags=$2
@@ -42,9 +43,9 @@ wasi() {
     cd "$src" && TMPDIR=$WORK/logs WASI_SDK_PATH=$WASI_SDK python3 Platforms/WASI "$@"
   ) || { tail -40 "$(ls -t "$WORK"/logs/cpython-wasi-*.log | head -1)"; exit 1; }
 }
-wasi "$WORK/deps-native" - configure-build-python --quiet -- --with-system-libmpdec=no
+wasi "$WORK/deps-native" - configure-build-python --quiet -- --with-system-libmpdec=no --disable-test-modules
 wasi - - make-build-python --quiet
-wasi "$WORK/deps-wasm" "-Wl,$CRT_CWD" configure-host --quiet -- --with-system-libmpdec=no
+wasi "$WORK/deps-wasm" "-Wl,$CRT_CWD" configure-host --quiet -- --with-system-libmpdec=no --disable-test-modules
 wasi - - make-host --quiet
 build_py=$src/cross-build/$(cd "$src" && python3 -c 'import sysconfig; print(sysconfig.get_config_var("BUILD_GNU_TYPE"))')/python
 stage=$WORK/stage

@@ -42,22 +42,27 @@
         "main": "lib/server.mjs",
         "args": [
           "postgres"
-        ]
+        ],
+        "memoryMB": 800
       },
       "initdb": {
         "main": "lib/server.mjs",
         "args": [
           "initdb"
-        ]
+        ],
+        "memoryMB": 800
       },
       "psql": {
-        "main": "lib/psql.mjs"
+        "main": "lib/psql.mjs",
+        "memoryMB": 48
       },
       "pg_isready": {
-        "main": "lib/pg_isready.mjs"
+        "main": "lib/pg_isready.mjs",
+        "memoryMB": 48
       },
       "pg_dump": {
-        "main": "lib/pg_dump.mjs"
+        "main": "lib/pg_dump.mjs",
+        "memoryMB": 208
       }
     },
     "needs": {

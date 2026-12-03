@@ -26,7 +26,8 @@
   ],
   "notes": [
     "Built from the release tarball as upstream's static builds are (its bundled Oniguruma and decNumber), with the crt.",
-    "Local time is UTC (wasi-libc has no time zones): `localtime`, `strflocaltime`, `mktime` and `gmtime` agree with a native jq run with TZ=UTC."
+    "Local time is UTC (wasi-libc has no time zones): `localtime`, `strflocaltime`, `mktime` and `gmtime` agree with a native jq run with TZ=UTC.",
+    "In the guest (no host mode) jq is the image's own (apk add jq), else exit 127 (guestRun \"path\"): its wasm on the guest's node 22 WASI crashes (SIGSEGV) on larger inputs: V8 12.4's bug walking wasm frames after tier-up, fixed in node 24 (JSON of 3 MB and more)."
   ],
   "webpod": {
     "abi": "wasip1",
@@ -38,6 +39,8 @@
     },
     "needs": {
       "stdin": true
-    }
+    },
+    "guestRun": "path",
+    "memoryMB": 128
   }
 }
