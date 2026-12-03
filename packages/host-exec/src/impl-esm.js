@@ -839,6 +839,8 @@ Object.assign(impls, {
         throw e;
       }
       sccsMade.push(scc);
+      // (their bodies start in the cycle's frame, from their stubs: their sources' frames are not entered)
+      for (const u of bodies.keys()) esmFrames.delete(u);
       const stubs = new Map();
       for (const [u, n] of bodies) {
         // Its exports' names (not their values: in their TDZ yet).
@@ -1125,19 +1127,34 @@ Object.assign(impls, {
     })();
     // rewrite fingerprint: end
 
+    // AsyncLocalStorage (impl-acf.js): the frame of the import a module's source is made for (importGraph), which the
+    // module enters as it starts to evaluate (its body's __wp_esm_started, a CommonJS or a required module's facade's
+    // __wp_esm_frame): node evaluates an import()'s graph in the import's context. Its first import's, once.
+    const NO_FRAME = {};
+    let importFrame = NO_FRAME, framed = null;
+    const esmFrames = new Map();
+    const enterFrame = (url) => {
+      if (!esmFrames.has(url)) return;
+      const f = esmFrames.get(url);
+      esmFrames.delete(url);
+      ctx.acf?.set(f);
+    };
     const source = (url) => {
+      // (not a wrapper's nor a builtin's: no code of the program's, nothing that enters it)
+      if (importFrame !== NO_FRAME && !url.startsWith("webpod-esm:") && !url.startsWith("webpod-builtin:")) { esmFrames.set(url, importFrame); framed.push(url); }
       if (url.startsWith("webpod-builtin:")) {
         const id = url.slice(15);
         return facade("__wp_builtin(" + JSON.stringify(id) + ")", Object.keys(Module()._load("node:" + id, null, false)));
       }
+      const entered = "__wp_esm_frame(" + JSON.stringify(url) + ");\n";
       if (url.startsWith("webpod-cjs:")) {
         const path = fileURLToPath(url.slice(11));
-        return facade("__wp_require(" + JSON.stringify(path) + ")", cjsNames(path));
+        return entered + facade("__wp_require(" + JSON.stringify(path) + ")", cjsNames(path));
       }
       if (url.startsWith("webpod-required:")) {
         // Its names, not their values (a module whose evaluation threw: in their TDZ, the facade throws its error).
         const u = url.slice(16);
-        return namespaceFacade("__wp_required(" + JSON.stringify(u) + ")", Reflect.ownKeys(namespaceOf(sync.get(u))).filter((k) => typeof k === "string"));
+        return entered + namespaceFacade("__wp_required(" + JSON.stringify(u) + ")", Reflect.ownKeys(namespaceOf(sync.get(u))).filter((k) => typeof k === "string"));
       }
       if (url.startsWith("webpod-esm:")) return wrapper(url.slice(11));
       watched(url);
@@ -1151,17 +1168,25 @@ Object.assign(impls, {
     // would, as it did when it parsed them all (the other engines' messages are their own); none fails: the engine's error.
     const importGraph = (url) => {
       let p, mine, sccs;
-      const started = nativeStarted.size;
+      const started = nativeStarted.size, prior = [importFrame, framed], urls = [];
+      importFrame = ctx.acf?.enabled ? ctx.acf.current() : NO_FRAME;
+      framed = urls;
       try { p = ctx.host.importModule(url, source); } catch (e) {
         // No blobs for it (a cycle that has no stubs: importCycle runs the graph; a SyntaxError): the cycles made before
-        // that one never load, their modules are linked again by what imports or requires them next.
+        // that one never load, their modules are linked again by what imports or requires them next; its modules'
+        // frames are not entered.
         for (const scc of sccsMade) for (const u of scc.members) sync.delete(u);
+        for (const u of urls) esmFrames.delete(u);
         throw e;
-      } finally { mine = unchecked.splice(0); sccs = sccsMade.splice(0); }
+      } finally { [importFrame, framed] = prior; mine = unchecked.splice(0); sccs = sccsMade.splice(0); }
       // The cycles made for it that it did not get to, once its evaluation began (a module before them threw): their
       // modules' error is that one. A link error (a SyntaxError, an export not found) evaluated none: the next import
-      // links them again, as the engine does.
-      if (sccs.length) p = p.catch((e) => { if (nativeStarted.size > started) for (const scc of sccs) if (!scc.started) sccFailed(scc, e); throw e; });
+      // links them again, as the engine does. (The frames of its modules that did not start: none.)
+      p = p.catch((e) => {
+        if (nativeStarted.size > started) for (const scc of sccs) if (!scc.started) sccFailed(scc, e);
+        for (const u of urls) esmFrames.delete(u);
+        throw e;
+      });
       return !mine.length ? p : p.catch((e) => {
         if (e instanceof SyntaxError) for (const [, src] of mine) try { parseModule(src); } catch (x) { if (x instanceof SyntaxError) throw x; }
         throw e;
@@ -1204,7 +1229,8 @@ Object.assign(impls, {
       return undefined;
     };
     g.__wp_scc_ns = (url) => namespaceOf(sync.get(url));
-    g.__wp_esm_started = (url) => { nativeStarted.add(url); };
+    g.__wp_esm_started = (url) => { nativeStarted.add(url); enterFrame(url); };
+    g.__wp_esm_frame = enterFrame;
     g.__wp_esm_done = (url, ns) => { native.set(url.slice(11), ns); };
     g.__wp_import = async (specifier, parent, options) => {
       ctx.loop.ref();
