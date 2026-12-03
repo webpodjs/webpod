@@ -71,7 +71,7 @@ lib libgd https://github.com/libgd/libgd/releases/download/gd-2.3.3/libgd-2.3.3.
 lib libxml2 https://codeload.github.com/GNOME/libxml2/tar.gz/refs/tags/v2.9.10 3bdffb4d728e4dc135b3210bf2a2cebb76548b820a5617c68abb7b83654066dd libxml2-2.9.10.tar.gz Copyright
 lib OpenSSL https://www.openssl.org/source/old/1.1.1/openssl-1.1.1t.tar.gz 8dee9b24bdb1dcbf0c3d1e9b02fb8f6bf22165e807f45adeb7c9677536859d3b openssl-1.1.1t.tar.gz LICENSE
 lib SQLite https://sqlite.org/2025/sqlite-autoconf-3510000.tar.gz 42e26dfdd96aa2e6b1b1be5c88b0887f9959093f650d693cb02eb9c36d146ca5 sqlite-autoconf-3510000.tar.gz
-lib libiconv https://ftp.gnu.org/pub/gnu/libiconv/libiconv-1.17.tar.gz 8f74213b56238c85a50a5329f77e06198771e70dd9a739779f4c02f65d971313 libiconv-1.17.tar.gz COPYING.LIB
+lib libiconv https://ftpmirror.gnu.org/libiconv/libiconv-1.17.tar.gz 8f74213b56238c85a50a5329f77e06198771e70dd9a739779f4c02f65d971313 libiconv-1.17.tar.gz COPYING.LIB
 lib Oniguruma https://codeload.github.com/kkos/oniguruma/tar.gz/c197d53ec6a25d7b068809130f046c006650d1a5 5e0f5e04d5c78b6a0a0cbc43a5c6928cb962626909ee80795d1d17dfd442162b oniguruma-c197d53ec6a25d7b068809130f046c006650d1a5.tar.gz COPYING
 lib curl https://curl.se/download/curl-7.69.1.tar.gz 01ae0c123dee45b01bbaef94c0bc00ed2aec89cb2ee0fd598e0d302a6b5e0a98 curl-7.69.1.tar.gz COPYING
 lib ImageMagick https://codeload.github.com/ImageMagick/ImageMagick/tar.gz/refs/tags/7.1.1-39 b2eb652d9221bdeb65772503891d8bfcfc36b3b1a2c9bb35b9d247a08965fd5d ImageMagick-7.1.1-39.tar.gz LICENSE NOTICE

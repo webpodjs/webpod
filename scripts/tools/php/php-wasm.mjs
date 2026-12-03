@@ -81,10 +81,10 @@ export async function run(args) {
     "opcache.validate_timestamps = 1",
     "",
   ].join("\n"));
-  // proc_open's array form comes as (command, its arguments): run as given, as PHP execs it; a command line (no
-  // arguments: proc_open's string, popen, exec, system, ...) through the shell, as PHP's /bin/sh -c (php-wasm's
+  // proc_open's array form comes as (command, its arguments) with argvForm (vendor.mjs): run as given, as PHP execs it;
+  // a command line (proc_open's string, popen, exec, system, ...) through the shell, as PHP's /bin/sh -c (php-wasm's
   // options say shell: true for both).
-  php.setSpawnHandler((command, argv, options) => spawn(command, argv, { stdio: ["pipe", "pipe", "pipe"], env, ...options, shell: argv.length === 0 }));
+  php.setSpawnHandler((command, argv, { argvForm, ...options } = {}) => spawn(command, argv, { stdio: ["pipe", "pipe", "pipe"], env, ...options, shell: !argvForm }));
   for (const d of topDirectories()) {
     if (!php.fileExists(d)) php.mkdirTree(d);
     php.mount(d, createNodeFsMountHandler(d));

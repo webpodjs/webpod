@@ -48,7 +48,8 @@
     "lock.php": "<?php\n$l = json_decode(file_get_contents(\"composer.lock\"), true);\necho $l[\"content-hash\"], \"\\n\";\nforeach ($l[\"packages\"] as $p) echo $p[\"name\"], \" \", $p[\"version\"], \" \", $p[\"dist\"][\"type\"] ?? \"-\", \"\\n\";\n",
     "psr.php": "<?php\nrequire \"vendor/autoload.php\";\necho interface_exists(\"Psr\\\\Log\\\\LoggerInterface\") ? \"psr/log loaded\" : \"no psr/log\", \"\\n\";\n$l = json_decode(file_get_contents(\"composer.lock\"), true);\nforeach ($l[\"packages\"] as $p) echo $p[\"name\"], \" \", $p[\"version\"], \" \", $p[\"dist\"][\"type\"], \"\\n\";\n",
     "home/.keep": "",
-    "probe.cjs": "// connections to the server closed at once, as a port check's or a browser's preconnect, then a request\nconst net = require(\"net\"), http = require(\"http\");\nconst port = Number(process.argv[2]);\nconst probe = () => new Promise((ok) => { const s = net.connect(port, \"127.0.0.1\", () => { s.destroy(); ok(); }); s.on(\"error\", ok); });\n(async () => {\n  for (let i = 0; i < 5; i++) await probe();\n  await new Promise((r) => setTimeout(r, 300));\n  http.get({ host: \"127.0.0.1\", port, path: \"/api.php?n=2\" }, (res) => { let b = \"\"; res.on(\"data\", (d) => (b += d)); res.on(\"end\", () => console.log(res.statusCode, b)); }).on(\"error\", (e) => console.log(\"error\", e.code));\n})();\n"
+    "probe.cjs": "// connections to the server closed at once, as a port check's or a browser's preconnect, then a request\nconst net = require(\"net\"), http = require(\"http\");\nconst port = Number(process.argv[2]);\nconst probe = () => new Promise((ok) => { const s = net.connect(port, \"127.0.0.1\", () => { s.destroy(); ok(); }); s.on(\"error\", ok); });\n(async () => {\n  for (let i = 0; i < 5; i++) await probe();\n  await new Promise((r) => setTimeout(r, 300));\n  http.get({ host: \"127.0.0.1\", port, path: \"/api.php?n=2\" }, (res) => { let b = \"\"; res.on(\"data\", (d) => (b += d)); res.on(\"end\", () => console.log(res.statusCode, b)); }).on(\"error\", (e) => console.log(\"error\", e.code));\n})();\n",
+    "missing.php": "<?php\nvar_dump(@proc_open([\"nosuchcmd-xyz\", \"-a\"], [1 => [\"pipe\", \"w\"], 2 => [\"pipe\", \"w\"]], $pipes));\n$p = @proc_open([\"nosuchcmd-xyz\"], [1 => [\"pipe\", \"w\"]], $pipes);\necho $p === false ? \"false\" : \"resource\", \"\\ndone\\n\";\n"
   },
   "cases": [
     {
@@ -294,6 +295,14 @@
         "php",
         "proc.php"
       ]
+    },
+    {
+      "name": "proc-open-missing",
+      "cmd": [
+        "php",
+        "missing.php"
+      ],
+      "stderr": true
     },
     {
       "name": "environment",
