@@ -1,7 +1,7 @@
 import { type AgentBackend, createAgentBackend } from "../agent/backend.js";
 import type { PodBackend, PodConfig, PodFs } from "../types.js";
 import type { ByteChannel } from "./channel.js";
-import { type BlockAttachment, type BootEvent, type EngineWorker, type EngineExit, type EngineManifest, type NetAttachment, PodHost, type PreparedEngine, type ShareAttachment } from "./controller.js";
+import { type BlockAttachment, type BootEvent, type EngineWorker, type EngineExit, type EngineManifest, type NetAttachment, PodHost, type PreparedEngine, type ShareAttachment, lastStep } from "./controller.js";
 import type { FsEphemeral, FsWorkerAttachment, NetPortSink, SnapshotInfo } from "./devices.js";
 import type { FsEvent } from "../types.js";
 import { WebPodError } from "../errors.js";
@@ -77,9 +77,18 @@ export interface EngineOptions {
   /**
    * Milliseconds until the engine reports its channels. Default 60000. This and the other boot and
    * command timeouts count visible time only: a hidden page pauses them (browsers throttle hidden
-   * pages, Safari freezes them), and their errors say when the page was hidden meanwhile.
+   * pages, Safari freezes them), and their errors say when the page was hidden meanwhile. They count
+   * from the end of the engine's download (its wasm and guest package), which has a watch of its own:
+   * downloadStallMs.
    */
   engineTimeoutMs?: number;
+  /**
+   * Milliseconds a download the boot waits for may go without progress before it fails (saying how
+   * far it got): the engine's (its wasm and guest package), a boot snapshot's import, the image's
+   * chunks a cold boot reads until the agent says hello. On a slow network a download takes as long
+   * as it takes. Default 30000.
+   */
+  downloadStallMs?: number;
   /**
    * TCG translation buffer in MiB. QEMU-Wasm commits it whole (engine memory = RAM + tbSize +
    * 256 MiB); a boot uses about 80 MB of it. Default 256, 128 on phones, tablets and devices with
@@ -93,7 +102,10 @@ export interface EngineOptions {
   prepare?: boolean;
   /** An engine started ahead with `PodHost.prepare` (e.g. on page load), for this boot. */
   prepared?: PreparedEngine | Promise<PreparedEngine>;
-  /** Milliseconds from channels to the agent's hello (guest boot). Default 120000. */
+  /**
+   * Milliseconds from channels to the agent's hello (guest boot). Default 120000. While the FS Worker's downloads
+   * make progress (a cold boot reads the image as it goes) it waits on, until they make none for downloadStallMs.
+   */
   bootTimeoutMs?: number;
   /**
    * Restarts of the guest agent within a minute that the pod goes on after (`pod.on("agent-restart")`); at one more
@@ -263,6 +275,29 @@ async function qmpUntil(host: PodHost, command: string, done: (r: { status?: str
 /** Name of a published boot snapshot once imported into the pod's snapshot store. */
 const BOOT_SNAPSHOT = "boot";
 
+/** After the agent's hello, the boot's last steps (the pod CA, the shares' mounts) may take this long (visible time). */
+const AFTER_HELLO_MS = 60000;
+
+/**
+ * The site's storage not answering while the pod boots: the FS Worker reports a call pending for long, and
+ * the boot fails then, naming it, rather than waiting on with what waits for it (the guest's disks, its mounts).
+ * `race(p)`: `p`, or that failure first.
+ */
+function storageStall(fs: FsWorkerAttachment | undefined) {
+  let fail!: (e: Error) => void;
+  const stalled = new Promise<never>((_, reject) => (fail = reject));
+  stalled.catch(() => {});
+  const off = fs?.onStorageStalled?.((what, ms, advice) =>
+    fail(new WebPodError("EIO", `the site's storage did not answer: ${what} pending for ${Math.round(ms / 1000)} s${advice ? `; ${advice}` : ""}`)),
+  );
+  return { race: <T>(p: Promise<T>) => Promise.race([p, stalled]), off: () => off?.() };
+}
+
+/** A boot's error, with where the boot got to. */
+function withLastStep(e: unknown, host: PodHost): unknown {
+  return e instanceof WebPodError ? new WebPodError(e.code, `${e.message.slice(e.code.length + 2)}${lastStep(host.timeline)}`) : e;
+}
+
 /** Options of one boot: EngineOptions plus what a boot snapshot fixes. */
 type BootEngineOptions = EngineOptions & { kernelCmdline?: string };
 
@@ -330,13 +365,17 @@ export async function createEngineBackend(config: PodConfig, engineOptions: Engi
     if (missing.length) options.onLog?.("warn", `this image's boot snapshot has host shares ${missing.join(", ")}: pass them in the FS Worker's init.shares (as its build.json "shares"), or the pod boots cold`);
     if (extra.length) options.onLog?.("warn", `the FS Worker serves host shares ${extra.join(", ")} that this image's boot snapshot does not have (webpod-build build --share): the pod boots cold`);
   }
-  if (published && bootUrl && fs?.dataFresh) {
+  // The site's storage did not answer the FS Worker, which went on in memory: no snapshots there.
+  const stalled = fs?.ephemeral?.data === "stalled" || fs?.ephemeral?.workspace === "stalled";
+  if (published && bootUrl && fs?.dataFresh && stalled) options.onLog?.("warn", "boot snapshot: the site's storage did not answer; booting cold");
+  else if (published && bootUrl && fs?.dataFresh) {
     if (typeof options.fs !== "function") {
       options.onLog?.("warn", "boot snapshot needs engine.fs as a factory (to cold boot if it fails); booting cold");
     } else {
       // Imported while the engine starts (it takes longer); the devices attach once it is done.
       const imported = (async () => {
-        const r = await fs.worker.request({ type: "fetch-boot-snapshot", url: bootUrl, name: BOOT_SNAPSHOT }, (m) => m.type === "boot-snapshot");
+        // A download: it fails when it makes no progress (on a slow network it takes longer than a request's 30 s).
+        const r = await fs.worker.request({ type: "fetch-boot-snapshot", url: bootUrl, name: BOOT_SNAPSHOT }, (m) => m.type === "boot-snapshot", [], { downloadStallMs: options.downloadStallMs ?? 30000 });
         options.onLog?.("info", `boot snapshot ${bootUrl}: ${Math.round(Number(r.fetchedBytes ?? 0) / 1e5) / 10} MB fetched`);
         // The data disk becomes the snapshot's (formatted during the snapshot boot), before any attach.
         await fs.worker.request({ type: "restore", name: BOOT_SNAPSHOT }, (m) => m.type === "restored");
@@ -392,6 +431,7 @@ async function bootEngine(
   const prefetchMemory = () => fsAttachment!.worker.request({ type: "prefetch-memory", name: snapshot }, (m) => m.type === "memory-prefetched" && m.name === snapshot);
   const prefetch = snapshot !== undefined && fsAttachment ? (imported ? imported.then(prefetchMemory) : prefetchMemory()) : undefined;
   prefetch?.catch(() => {}); // an FS Worker without it (or a missing snapshot) fails restore-memory instead
+  const stall = storageStall(fsAttachment);
   const prepared = preparing ? await preparing : undefined;
   const host = await PodHost.start({
     prepared,
@@ -408,11 +448,12 @@ async function bootEngine(
     loadManifest: options.loadManifest,
     onLog: options.onLog,
     bootTimeoutMs: options.engineTimeoutMs,
+    downloadStallMs: options.downloadStallMs,
     tbSize,
     constrained: constrainedDevice(),
     pumps: options.pumps,
     createPumpWorker: options.createPumpWorker,
-    beforeAttach: imported,
+    beforeAttach: imported && stall.race(imported),
   });
   // Watch the console from the first byte: boot milestones (first output, "webpod: ..." lines from
   // the initramfs) until the agent says hello, and onConsole for as long as it is set.
@@ -499,16 +540,18 @@ async function bootEngine(
   try {
     // TLS interception: the net Worker's CA unless the caller brings one.
     const caCertificate = options.caCertificate ?? ((await options.net?.caCertificate?.()) || undefined);
-    const a = await createAgentBackend({
+    const a = await stall.race(createAgentBackend({
       transport: host.agent,
       mounts,
       helloTimeoutMs: options.bootTimeoutMs ?? 120000,
+      // A cold boot reads the image as it goes: on a slow network its downloads take longer.
+      helloDownloads: fsAttachment ? { stallMs: options.downloadStallMs ?? 30000, worker: fsAttachment.worker } : undefined,
       resume: snapshot !== undefined,
       // A guest process starts once the page's changes to the workspace are replayed in the guest.
       beforeSpawn: () => workspaceFs?.settle?.(),
       onLog: options.onLog ? (level, text) => options.onLog!(level, `webpod-agent: ${text}`) : undefined,
       maxRestarts: options.agentRestarts,
-    });
+    }));
     agent = a;
     host.mark("agent connected");
     // The agent runs each of these in a thread of its own, so they go out together: the pod CA, a
@@ -520,7 +563,8 @@ async function bootEngine(
     // handed out before that: its first curl still trusts the CA. Older agents: wait for it here.
     const gated = /(^|\s)ca-gate(\s|$)/.test(a.agent);
     if (ca && gated) ca.catch((e) => options.onLog?.("warn", `pod CA: ${(e as Error).message}`));
-    await Promise.all([
+    const deadline = visibleDeadline(AFTER_HELLO_MS, (note) => new WebPodError("ENGINE_UNAVAILABLE", `the boot did not finish ${AFTER_HELLO_MS / 1000} s after the agent's hello${note}`));
+    const last = Promise.all([
       gated ? null : ca,
       snapshot !== undefined ? a.reseed() : null,
       mountShares(
@@ -532,15 +576,18 @@ async function bootEngine(
         snapshot !== undefined && snapshot !== BOOT_SNAPSHOT,
       ),
     ]);
+    await stall.race(Promise.race([last, deadline.promise])).finally(deadline.cancel);
     caSettled = ca ? ca.then((r) => r.settled) : null;
     caSettled?.catch(() => {});
     caInstalled = ca ? ca.then(() => {}) : null;
     caInstalled?.catch(() => {});
   } catch (e) {
+    const failed = withLastStep(e, host);
     await host.stop();
-    throw e;
+    throw failed;
   } finally {
     watchingBoot = false;
+    stall.off();
   }
   host.mark("agent hello");
   const ready = agent;

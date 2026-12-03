@@ -28,8 +28,9 @@ function indexSources(bytes) {
 // maxThreads: at most so many worker_threads threads at once (Workers of their own), others refused as the SDK's
 // controller does (hostExec.maxThreads: 16 by default); unlimited by default.
 // memoryBudgetMB, memoryWaitMs: the reserves of tools that declare their memory, as the SDK's controller has
-// them (hostExec.memoryBudgetMB, memoryWaitMs); small here, for the tools-memory cases.
-export async function createHost({ files = {}, dirs = [], modes = {}, workerUrl = "../dist/worker.js", network = null, netWorkerUrl = "/net-worker/worker.js", tree = null, options = null, tmp = false, cpus = null, maxThreads = Infinity, memoryBudgetMB = 300, memoryWaitMs = 1500 } = {}) {
+// them (hostExec.memoryBudgetMB, memoryWaitMs); small here, for the tools-memory cases. missingAssets: asset files
+// it answers as a deployment without them would (HTTP 404: the chunk-missing cases).
+export async function createHost({ files = {}, dirs = [], modes = {}, workerUrl = "../dist/worker.js", network = null, netWorkerUrl = "/net-worker/worker.js", tree = null, options = null, tmp = false, cpus = null, maxThreads = Infinity, memoryBudgetMB = 300, memoryWaitMs = 1500, missingAssets = [] } = {}) {
   // setRootFiles(files): files of the guest's root every start puts over the read-only tree from then on, as the SDK's
   // controller gives the pod's CA files; null: none.
   let rootFiles = null;
@@ -140,6 +141,9 @@ let chain = Promise.resolve(), nextClient = 0;
   const startNode = async (spec, port, sink) => {
     const w = new Worker(new URL(spec.runner === "wasi" ? workerUrl.replace(/worker\.js$/, "wasi-worker.js") : workerUrl, import.meta.url));
     workers.add(w);
+    // Its process's threads by threadId (the main thread 0), for the messages one relays to another (as the SDK's
+    // controller): a thread's are its process's.
+    const proc = spec.proc ?? { tids: new Map([[0, w]]) };
     w.spec = spec;
     // Terminated, it is let go (with its handlers, what they hold: its ctl, its sessions' memory): the page keeps no
     // ended process; and its children end with it unless detached, as the SDK's controller ends a process's tree
@@ -193,12 +197,24 @@ let chain = Promise.resolve(), nextClient = 0;
       else if (m.type === "udp-send") { const r = udp.route(w, m); if (r) r[0].postMessage(r[1], [r[1].data.buffer]); }
       else if (m.type === "thread") {
         if (liveThreads >= maxThreads) m.port.postMessage({ type: "exit", code: 1, error: "ERR_WORKER_INIT_FAILED", reason: "host mode runs at most " + maxThreads + " worker threads at once (hostExec.maxThreads)" });
-        else { liveThreads++; threadsMax = Math.max(threadsMax, liveThreads); threads.set(m.tid, startNode({ argv: [EXEC, ...(m.execArgv ?? [])], env: m.env ?? {}, cwd: m.cwd, pid: spec.pid, ppid: spec.ppid, thread: m }, m.port, null)); }
+        else {
+          liveThreads++; threadsMax = Math.max(threadsMax, liveThreads);
+          const t = startNode({ argv: [EXEC, ...(m.execArgv ?? [])], env: m.env ?? {}, cwd: m.cwd, pid: spec.pid, ppid: spec.ppid, thread: m, proc }, m.port, null);
+          threads.set(m.tid, t);
+          proc.tids.set(m.tid, t);
+        }
+      }
+      else if (m.type === "thread-end") { if (threads.has(m.tid)) liveThreads--; threads.get(m.tid)?.then((t) => t.terminate()); threads.delete(m.tid); proc.tids.delete(m.tid); }
+      // A port's message to another thread of the process; back to this one when that thread is gone.
+      else if (m.type === "relay") {
+        const to = proc.tids.get(m.tid);
+        const bounce = () => w.postMessage({ type: "relay-bounced", msg: m.msg }, m.transfer);
+        if (!to) bounce();
+        else Promise.resolve(to).then((t) => (proc.tids.get(m.tid) === to ? t.postMessage({ type: "relay", msg: m.msg }, m.transfer) : bounce()));
       }
       // A WASIX program's wasm thread (wasi-worker.js): a wasi Worker of the process's, its sessions its own,
       // ended with it as its worker_threads threads are (not counted against maxThreads).
       else if (m.type === "wasix-thread") { liveThreads++; threadsMax = Math.max(threadsMax, liveThreads); threads.set(m.tid, startNode({ argv: [], env: {}, cwd: "/", pid: spec.pid, ppid: spec.ppid, runner: "wasi", thread: { tid: m.tid, name: "wasix", wasix: true } }, m.port, null)); }
-      else if (m.type === "thread-end") { if (threads.has(m.tid)) liveThreads--; threads.get(m.tid)?.then((t) => t.terminate()); threads.delete(m.tid); }
     };
     // worker_threads: this process's threads (Workers of their own) end with it: its exit, or its Worker stopped (stop).
     w.addEventListener("message", ({ data: m }) => { if (m.type === "exit" && !spec.thread) for (const t of threads.values()) t.then((x) => x.terminate()); });
@@ -226,7 +242,7 @@ let chain = Promise.resolve(), nextClient = 0;
     w.postMessage({ type: "boot", protocol: 1, mounts, ctl, pids, memory: true, ...(cpus ? { cpus } : {}), ...(net ? { ifaces: [{ name: "eth0", address: "192.168.127.2", netmask: "255.255.255.0", mac: "52:54:00:12:34:56" }] } : {}), ...thread, ...(spec.ppid !== 1 || indexed ? { sources } : {}), ...(net ? { net } : {}), ...(sharedTree ? { tree: sharedTree } : {}), wasmModules: { ...wasmModules }, wasi: true, ...(options ? { options } : {}) }, [...mounts.map((x) => x.events), ...(net ? [net] : [])]);
     const t = spec.thread;
     const startThread = t?.wasix ? { wasixThread: true } : t ? { thread: { envPort: t.envPort, envBoxes: t.envBoxes, initial: t.initial, threadIds: t.threadIds, bcPrefix: t.bcPrefix, ...(t.shareEnv ? { shareEnv: t.shareEnv } : {}), ...(t.nodeOptions !== undefined ? { nodeOptions: t.nodeOptions } : {}) } } : {};
-    w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, ...(spec.wasm ? { wasm: spec.wasm, ...(spec.memoryMB ? { memoryMB: spec.memoryMB, what: spec.what } : {}) } : {}), ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}), ...(spec.fds ? { fds: spec.fds } : {}), ...(spec.outCredit ? { outCredit: spec.outCredit } : {}), ...(spec.signals ? { signals: spec.signals } : {}), ...(rootFiles ? { rootFiles } : {}), ...spec.shim, ...startThread }, [...(port ? [port] : []), ...(t && !t.wasix ? [t.envPort, ...(t.initialTransfer ?? [])] : [])]);
+    w.postMessage({ type: "start", argv: spec.argv, env: spec.env, cwd: spec.cwd, pid: spec.pid, ppid: spec.ppid, stdin: spec.stdin ?? null, port, relay: true, ...(spec.wasm ? { wasm: spec.wasm, ...(spec.memoryMB ? { memoryMB: spec.memoryMB, what: spec.what } : {}) } : {}), ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}), ...(spec.fds ? { fds: spec.fds } : {}), ...(spec.outCredit ? { outCredit: spec.outCredit } : {}), ...(spec.signals ? { signals: spec.signals } : {}), ...(rootFiles ? { rootFiles } : {}), ...spec.shim, ...startThread }, [...(port ? [port] : []), ...(t && !t.wasix ? [t.envPort, ...(t.initialTransfer ?? [])] : [])]);
     return w;
   };
   // An answer a process waits for in its ctl (listen, unix-listen, an asset's with its bytes).
@@ -295,11 +311,15 @@ let chain = Promise.resolve(), nextClient = 0;
     netw.addEventListener("message", h);
     netw.postMessage({ type: "host-listen", req, id, port: m.port });
   };
-  // An asset file next to the Worker a process asks for (worker.js host.codecWasm), as the SDK's controller fetches it.
+  // An asset file next to the Worker a process asks for (worker.js host.codecWasm, host-node.js's chunks: src/lazy.js),
+  // as the SDK's controller fetches it.
   const assets = new Map();
   const asset = (name) => {
-    if (!["sqlite3.wasm", "brotli.wasm", "zstd.wasm"].includes(name)) return Promise.reject(new Error("not an asset of host-exec's"));
-    if (!assets.has(name)) assets.set(name, fetch(new URL(name, new URL(workerUrl, import.meta.url))).then(async (r) => { if (!r.ok) throw new Error("HTTP " + r.status); return new Uint8Array(await r.arrayBuffer()); }));
+    if (!["sqlite3.wasm", "brotli.wasm", "zstd.wasm"].includes(name) && !/^host-node-[a-z0-9-]+\.js$/.test(name)) return Promise.reject(new Error("not an asset of host-exec's"));
+    const url = new URL(name, new URL(workerUrl, import.meta.url)).href;
+    // missingAssets: files a deployment left out (the chunk-missing cases)
+    if (missingAssets.includes(name)) return Promise.reject(new Error(url + ": HTTP 404"));
+    if (!assets.has(name)) assets.set(name, fetch(url).then(async (r) => { if (!r.ok) throw new Error(url + ": HTTP " + r.status); return new Uint8Array(await r.arrayBuffer()); }));
     return assets.get(name);
   };
   // A host process's synchronous WebCrypto calls (impl-crypto.js webcryptoRun's, as the SDK's controller runs them).
@@ -441,7 +461,9 @@ let chain = Promise.resolve(), nextClient = 0;
   const close = () => { for (const w of workers) w.terminate(); fsw.terminate(); netw?.terminate(); };
   // The 9P server's sessions not detached yet (the processes still running).
   const sessions = () => { const r = reply("sessions"); fsw.postMessage({ type: "sessions" }); return r.then((x) => x.n); };
+  // The 9P requests it answered so far (a case's maxRequests).
+  const requests = () => { const r = reply("requests"); fsw.postMessage({ type: "requests" }); return r.then((x) => x.n); };
   // live: the Workers not terminated yet (processes and threads), the processes of the table, the threads running.
   const live = () => ({ workers: workers.size, kids: kids.size, threads: liveThreads, running: [...workers].map((w) => w.spec.pid + (w.spec.thread ? "/" + w.spec.thread.tid : "") + " " + (w.spec.argv ?? []).slice(0, 3).join(" ")) });
-  return { run, close, traces, inbound, sessions, live, threads: () => ({ max: threadsMax, limit: maxThreads }), setRootFiles: (files) => { rootFiles = files; } };
+  return { run, close, traces, inbound, sessions, requests, live, threads: () => ({ max: threadsMax, limit: maxThreads }), setRootFiles: (files) => { rootFiles = files; } };
 }

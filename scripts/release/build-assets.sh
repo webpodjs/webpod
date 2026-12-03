@@ -50,6 +50,12 @@ if has npm; then
   for dir in $(node -e 'import("./scripts/release/packages.mjs").then((m) => console.log([...m.PACKAGES, ...m.PRIVATE_PACKAGES].map((p) => p.dir).join(" ")))'); do
     (cd "packages/$dir" && npm pack --silent --pack-destination "$out" >/dev/null)
   done
+  # host-node.js's chunks (packages/host-exec/README.md, "Chunks"): every one its build lists is in the package, which
+  # the execution origin serves whole (deploy/webpodexec-top/build.sh); a process that needs a missing one falls back.
+  tgz="$out/webpodjs-host-exec-$version.tgz"
+  for f in $(node -e 'console.log(JSON.parse(require("fs").readFileSync("packages/host-exec/dist/host-node-chunks.json", "utf8")).map((c) => c.file).join(" "))'); do
+    tar -tzf "$tgz" | grep -qx "package/dist/$f" || { echo "$tgz has no dist/$f (host-node-chunks.json lists it)" >&2; exit 1; }
+  done
   ls "$out"/webpodjs-*.tgz
 fi
 

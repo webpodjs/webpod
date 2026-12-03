@@ -6,7 +6,7 @@ import type { BackendProcess, BackendSpawnRequest, ExitStatus, PodBackend, Signa
 import { SIGNAL_NUMBERS } from "../types.js";
 import { PipeWriter, createPipe } from "./pipe.js";
 import { hostPreflight } from "./preflight.js";
-import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, type HostIdentity, type HostMemWorkerReport, type HostSession, type KillResult, type ListenResult, OUT_WINDOW, outCredit, outTaken, outUntaken, type ProcessReport, PROTOCOL, type ReserveResult, type RootFile, SYNC_HEADER, type SyncResult, type UdpBindResult, type UdpToWorker, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
+import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, HOST_CHUNKS, type HostIdentity, type HostMemWorkerReport, type HostSession, type KillResult, type ListenResult, OUT_WINDOW, outCredit, outTaken, outUntaken, type ProcessReport, PROTOCOL, type ReserveResult, type RootFile, SYNC_HEADER, type SyncResult, type UdpBindResult, type UdpToWorker, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
 import { type RouteContext, routeTopLevel } from "./route.js";
 import { ShimBridge, treeRoots } from "./shim.js";
 
@@ -91,6 +91,17 @@ export interface HostExecOptions {
   /** Booted Workers kept ready for the next process. Default 1. */
   pool?: number;
   /**
+   * Booted Workers kept ready while processes start in a burst: when one started soon after another finds no
+   * booted Worker (it waits for one's start, about 200 ms), up to this many are kept for the next few seconds, and the
+   * pool goes back to `pool` (the others ended) once none was missed for that long. Each idle Worker counts as 32 MB of memoryBudgetMB. Default
+   * 3, 2 on constrained devices (with `pool: 0`, 0); 0: `pool` only.
+   */
+  poolBurst?: number;
+  /** @internal How long a burst lasts after its last miss (ms; POOL_BURST_MS). */
+  poolBurstMs?: number;
+  /** @internal How long after the first Worker's boot the chunks are fetched ahead (ms; CHUNKS_AHEAD_MS). */
+  chunksAheadMs?: number;
+  /**
    * Host processes alive at once; more wait for one to exit. Default 8, 6 on constrained devices (with 4, a vite dev
    * server and vitest started next to it left vitest's forks no slot: they timed out). Host processes
    * report the device's cores as their CPUs (os.cpus(), os.availableParallelism(), navigator.hardwareConcurrency),
@@ -111,6 +122,12 @@ export interface HostExecOptions {
   memoryBudgetMB?: number;
   /** How long a process waits for its memory before it fails with an error that says so (ms). Default 120000. */
   memoryWaitMs?: number;
+  /**
+   * MB kept besides memoryBudgetMB for the processes that declare at most 64 (a database's client next to its server:
+   * psql's 48 next to postgres' 800, which takes a phone's budget alone): one starts in it when the budget has no room
+   * for it. Default 128; 0: none.
+   */
+  memoryReserveMB?: number;
   /** node's path in the image. Default /usr/local/bin/node. */
   execPath?: string;
   /** Commands the SDK runs as host node, with the script before the arguments. Default node, npm, npx. */
@@ -208,6 +225,12 @@ export interface HostExecSide extends PodHostExec {
 }
 
 const DEFAULT_EXEC_PATH = "/usr/local/bin/node";
+/** How long the pool keeps its burst size after the last take that found no booted Worker. */
+const POOL_BURST_MS = 5000;
+/** What an idle booted Worker counts as of memoryBudgetMB while the pool bursts (WebKit: 17-27 MB, Chromium: 10). */
+const IDLE_WORKER_MB = 32;
+/** How long after the first Worker's boot host-node.js's chunks are fetched ahead (once the page is idle too). */
+const CHUNKS_AHEAD_MS = 2000;
 const NPM = "/usr/local/lib/node_modules/npm/bin";
 const DEFAULT_COMMANDS: Record<string, string[]> = { node: [], npm: [`${NPM}/npm-cli.js`], npx: [`${NPM}/npx-cli.js`] };
 // PATH: the node images' (images/<name>/env), with wpm's launchers ($HOME/.webpod/bin and bin-low).
@@ -222,6 +245,8 @@ const ESRCH = 3;
 const EINVAL = 22;
 const EXIT_FALLBACK = 70;
 const BOOT_TIMEOUT_MS = 30000;
+/** The most a process may declare and still start in hostExec.memoryReserveMB. */
+const SPARE_MB = 64;
 /** HostExecStatus.reason in a tab of a pod whose workspace another tab holds. */
 const HELD_BY_ANOTHER_TAB = "another tab of this pod holds its workspace (shareTabs), whose host sessions only that tab serves";
 
@@ -251,9 +276,16 @@ export interface HostWorker {
   identity?: HostIdentity;
   /** Its process's worker_threads threads it started, by threadId (Workers of their own). */
   threads?: Map<number, HostWorker>;
+  /** A thread's: its threadId and its process's main thread (the root of its threads). */
+  tid?: number;
+  root?: HostWorker;
+  /** The root's: all its process's threads by threadId, for the messages one relays to another (relay). */
+  tids?: Map<number, HostWorker>;
+  /** Threads whose end came while their Worker still booted (#thread): retired once it booted, never started. */
+  endedThreads?: Set<number>;
   /** Called once when it is retired (a thread: its slot of maxThreads). */
   onRetire?: () => void;
-  /** MB it holds of hostExec.memoryBudgetMB (a reserve granted). */
+  /** MB it holds of hostExec.memoryBudgetMB (a reserve granted), or of memoryReserveMB. */
   memoryMB?: number;
   dead: boolean;
   /** Its answers to mem messages (_memReport): the last one, and the ones waited for by id. */
@@ -325,15 +357,27 @@ export class HostExecController implements HostExecSide {
   #pidBase = HOST_PID_BASE;
   readonly #queue: (() => void)[] = [];
   readonly #warm: Promise<HostWorker>[] = [];
+  /** The pooled Workers that have booted (a take of one that has not is a miss). */
+  readonly #ready = new WeakSet<Promise<HostWorker>>();
+  /** The pool's size now: pool, or the burst's after a miss (until #burstTimer). */
+  #poolTarget = 1;
+  #burstTimer: ReturnType<typeof setTimeout> | null = null;
+  #lastTake = -Infinity;
+  #chunksAhead = false;
+  #chunksTimer: ReturnType<typeof setTimeout> | null = null;
   readonly #workers = new Set<HostWorker>();
   readonly #max: number;
   readonly #maxThreads: number;
   readonly #memBudget: number;
-  /** The processes holding memory (memoryMB, a reserve granted), and the MB they hold. */
+  /** The processes holding memory of the budget (memoryMB, a reserve granted), and the MB they hold. */
   readonly #memHeld = new Set<HostWorker>();
   #memUsed = 0;
+  /** memoryReserveMB, the small processes holding some of it, and the MB they hold. */
+  readonly #memSpare: number;
+  readonly #spareHeld = new Set<HostWorker>();
+  #spareUsed = 0;
   /** Reserves waiting, first come first served. */
-  readonly #memQueue: { rec: HostWorker; fits: () => boolean; grant: () => void; timer: ReturnType<typeof setTimeout> }[] = [];
+  readonly #memQueue: { rec: HostWorker; fits: () => boolean; fitsSpare: () => boolean; grant: (spare: boolean) => void; timer: ReturnType<typeof setTimeout> }[] = [];
   /** What host processes report as their CPUs (boot's cpus). */
   readonly #cpus: number;
   /** The pod's CA files and variables as the guest has them (#loadCa), for host processes' starts; null: none yet. */
@@ -380,7 +424,9 @@ export class HostExecController implements HostExecSide {
     this.#enabled = status.node === "on";
     this.#max = options.maxProcesses ?? (constrainedDevice() ? 6 : 8);
     this.#maxThreads = options.maxThreads ?? 2 * this.#max;
+    this.#memSpare = Math.max(0, options.memoryReserveMB ?? 128);
     this.#memBudget = options.memoryBudgetMB ?? (constrainedDevice() ? 768 : 2048);
+    this.#poolTarget = options.pool ?? 1;
     // The device's cores, but only as many as the worker pools sized by them can start within the limits: jest-worker's
     // cpus - 1 child processes next to jest and npm, piscina's 1.5 x cpus threads.
     this.#cpus = Math.max(1, Math.min(globalThis.navigator?.hardwareConcurrency || 1, this.#max - 2, Math.floor(this.#maxThreads / 2)));
@@ -536,6 +582,9 @@ export class HostExecController implements HostExecSide {
     await this.#announce();
     this.#shim?.close();
     for (const q of this.#queue.splice(0)) q();
+    if (this.#burstTimer) clearTimeout(this.#burstTimer);
+    this.#burstTimer = null;
+    if (this.#chunksTimer) clearTimeout(this.#chunksTimer);
     const warm = this.#warm.splice(0);
     for (const e of [...this.#table.values()]) e.kill("SIGKILL");
     for (const w of [...this.#workers]) this.#retire(w);
@@ -721,6 +770,11 @@ export class HostExecController implements HostExecSide {
     if (identity && !same(identity)) return this.#boot(identity);
     // A few from the pool, then a new one whose failure is the caller's: when every boot fails (the FS Worker cannot
     // open a session), taking the next pooled one and refilling would go on for ever and freeze the page.
+    // A miss right after another take (not the first process, whose Worker may still boot with the pod) is a burst.
+    const now = Date.now();
+    const soon = now - this.#lastTake < (this.#o.poolBurstMs ?? POOL_BURST_MS);
+    this.#lastTake = now;
+    if (soon && (!this.#warm.length || !this.#ready.has(this.#warm[0]))) this.#burst();
     for (let tries = 0; tries < 3 && this.#warm.length > 0; tries++) {
       const p = this.#warm.shift()!;
       this.#fill();
@@ -843,63 +897,97 @@ export class HostExecController implements HostExecSide {
     this.#udp.gone(w);
     for (const t of w.threads?.values() ?? []) this.#retire(t);
     w.threads?.clear();
+    if (w.root && w.root.tids?.get(w.tid!) === w) w.root.tids.delete(w.tid!);
     this.#unreserve(w);
     w.onRetire?.();
   }
 
   // ---- memory: processes that declare theirs share memoryBudgetMB ----
+  // A small one (SPARE_MB at most) that the budget has no room for starts in memoryReserveMB if that has room (
+  // psql waited for good next to postgres, which holds more than a phone's budget alone).
   #reserve(rec: HostWorker, asked: number, what: string): void {
     if (rec.dead) return;
     const mb = Math.max(0, Math.ceil(Number(asked) || 0));
     this.#unreserve(rec, false);
-    const grant = () => {
-      const over = this.#memUsed + mb > this.#memBudget;
+    const grant = (spare: boolean) => {
+      const over = !spare && this.#memUsed + mb > this.#memBudget;
       if (over) this.#log("warn", `host-exec: ${what} takes ${mb} MB, more than hostExec.memoryBudgetMB (${this.#memBudget}) leaves; nothing else holds any`);
       rec.memoryMB = mb;
-      this.#memUsed += mb;
-      this.#memHeld.add(rec);
+      if (spare) {
+        this.#spareUsed += mb;
+        this.#spareHeld.add(rec);
+      } else {
+        this.#memUsed += mb;
+        this.#memHeld.add(rec);
+      }
       writeCtl(rec.ctl, over ? { granted: true, over: true } : { granted: true });
     };
     const fits = () => this.#memUsed + mb <= this.#memBudget || this.#memHeld.size === 0;
-    if (!this.#memQueue.length && fits()) return grant();
+    const fitsSpare = () => mb <= SPARE_MB && this.#spareUsed + mb <= this.#memSpare;
+    if (!this.#memQueue.length && fits()) return grant(false);
+    if (fitsSpare()) return grant(true);
     const wait = this.#o.memoryWaitMs ?? 120_000;
     const timer = setTimeout(() => {
       const i = this.#memQueue.findIndex((q) => q.rec === rec);
       if (i < 0) return;
       this.#memQueue.splice(i, 1);
-      writeCtl(rec.ctl, { error: `${what} needs ${mb} MB of host memory, and host processes' ${this.#memBudget} MB (hostExec.memoryBudgetMB) were taken for ${Math.round(wait / 1000)} s: ${this.#memUsed} MB by ${this.#memHeld.size} other process${this.#memHeld.size === 1 ? "" : "es"}` });
+      const spare = mb <= SPARE_MB && this.#memSpare > 0 ? `, and the ${this.#memSpare} MB kept for small ones (hostExec.memoryReserveMB): ${this.#spareUsed} MB by ${this.#spareHeld.size}` : "";
+      writeCtl(rec.ctl, { error: `${what} needs ${mb} MB of host memory, and host processes' ${this.#memBudget} MB (hostExec.memoryBudgetMB) were taken for ${Math.round(wait / 1000)} s: ${this.#memUsed} MB by ${this.#memHeld.size} other process${this.#memHeld.size === 1 ? "" : "es"}${spare}` });
       this.#pumpMemory();
     }, wait);
-    this.#memQueue.push({ rec, fits, grant, timer });
+    this.#memQueue.push({ rec, fits, fitsSpare, grant, timer });
   }
 
   #unreserve(w: HostWorker, pump = true): void {
     const i = this.#memQueue.findIndex((q) => q.rec === w);
     if (i >= 0) clearTimeout(this.#memQueue.splice(i, 1)[0].timer);
-    if (this.#memHeld.delete(w)) {
-      this.#memUsed -= w.memoryMB ?? 0;
-      w.memoryMB = 0;
-    }
+    if (this.#memHeld.delete(w)) this.#memUsed -= w.memoryMB ?? 0;
+    if (this.#spareHeld.delete(w)) this.#spareUsed -= w.memoryMB ?? 0;
+    w.memoryMB = 0;
     if (pump) this.#pumpMemory();
   }
 
   #pumpMemory(): void {
-    while (this.#memQueue.length) {
-      const q = this.#memQueue[0];
-      if (!q.fits()) return;
-      this.#memQueue.shift();
+    // The budget's waiting reserves first come first served, then small ones further back into memoryReserveMB.
+    while (this.#memQueue.length && this.#memQueue[0].fits()) {
+      const q = this.#memQueue.shift()!;
       clearTimeout(q.timer);
-      q.grant();
+      q.grant(false);
+    }
+    for (const q of [...this.#memQueue]) {
+      if (!q.fitsSpare()) continue;
+      this.#memQueue.splice(this.#memQueue.indexOf(q), 1);
+      clearTimeout(q.timer);
+      q.grant(true);
     }
   }
 
   #fill(): void {
-    const pool = this.#o.pool ?? 1;
-    while (this.#enabled && !this.#disposed && this.#warm.length < pool) {
+    while (this.#enabled && !this.#disposed && this.#warm.length < this.#poolTarget) {
       const p = this.#boot();
-      p.catch(() => {});
+      p.then(() => this.#ready.add(p), () => {});
       this.#warm.push(p);
     }
+  }
+
+  /**
+   * A take found no booted Worker: processes start faster than one boots (npm scripts, test workers). The pool keeps
+   * poolBurst for POOL_BURST_MS after the last miss, as far as the memory budget leaves room for idle Workers.
+   */
+  #burst(): void {
+    const pool = this.#o.pool ?? 1;
+    const burst = this.#o.poolBurst ?? (pool === 0 ? 0 : constrainedDevice() ? 2 : 3);
+    const room = Math.floor((this.#memBudget - this.#memUsed) / IDLE_WORKER_MB);
+    const target = Math.max(pool, Math.min(burst, room, this.#max - 1));
+    if (target <= pool || this.#disposed) return;
+    this.#poolTarget = target;
+    if (this.#burstTimer) clearTimeout(this.#burstTimer);
+    this.#burstTimer = setTimeout(() => {
+      this.#burstTimer = null;
+      this.#poolTarget = pool;
+      // The idle Workers past the pool end now (booting ones once booted).
+      for (const p of this.#warm.splice(pool)) void p.then((w) => this.#retire(w), () => {});
+    }, this.#o.poolBurstMs ?? POOL_BURST_MS);
   }
 
   /**
@@ -997,7 +1085,27 @@ export class HostExecController implements HostExecSide {
       throw new WebPodError("ENGINE_UNAVAILABLE", `host-exec Worker ${url}: ${(e as Error).message}`);
     }
     if (this.#shim) this.#setHostOk(true);
+    this.#fetchChunksAhead();
     return rec;
+  }
+
+  /**
+   * host-node.js's chunks (HOST_CHUNKS), fetched once the first Worker has booted and the page is idle, so a process
+   * that first needs one later (offline too) has it from the page: what host-node.js carried before. Not on
+   * constrained devices: there each is fetched when a process first asks for it.
+   */
+  #fetchChunksAhead(): void {
+    if (this.#chunksAhead || constrainedDevice()) return;
+    this.#chunksAhead = true;
+    this.#chunksTimer = setTimeout(() => {
+      this.#chunksTimer = null;
+      const fetchAll = () => {
+        if (!this.#disposed) for (const name of HOST_CHUNKS) this.#asset(name).catch(() => {});
+      };
+      const g = globalThis as { requestIdleCallback?: (f: () => void, o?: { timeout: number }) => void };
+      if (g.requestIdleCallback) g.requestIdleCallback(fetchAll, { timeout: 10_000 });
+      else fetchAll();
+    }, this.#o.chunksAheadMs ?? CHUNKS_AHEAD_MS);
   }
 
   /** An asset file next to the Worker: only HOST_ASSETS' names, never a URL of the process's. */
@@ -1006,8 +1114,15 @@ export class HostExecController implements HostExecSide {
     let p = this.#assets.get(name);
     if (!p) {
       p = (async () => {
-        const res = await fetch(new URL(name, new URL(this.#o.workerUrl!, globalThis.location?.href)));
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        // Its URL in the error: a deployment that left the file out says which (the log's warning, the process's).
+        const url = new URL(name, new URL(this.#o.workerUrl!, globalThis.location?.href)).href;
+        let res: Response;
+        try {
+          res = await fetch(url);
+        } catch (e) {
+          throw new Error(`${url}: ${(e as Error).message}`);
+        }
+        if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`);
         return new Uint8Array(await res.arrayBuffer());
       })();
       // A failed request is tried again by the next process that asks.
@@ -1138,6 +1253,17 @@ export class HostExecController implements HostExecSide {
         const t = rec.threads?.get(m.tid);
         rec.threads?.delete(m.tid);
         if (t) this.#retire(t);
+        // (terminate() right after new Worker(): its Worker still boots; it would start and hold a maxThreads slot)
+        else (rec.endedThreads ??= new Set()).add(m.tid);
+        return;
+      }
+      case "relay": {
+        // A port's message to another thread of the process (impl-messaging.js: Firefox delivers a SharedArrayBuffer
+        // over a MessagePort between Workers only sometimes); back to its sender when that thread is gone.
+        const root = rec.root ?? rec;
+        const to = m.tid === 0 ? root : root.tids?.get(m.tid);
+        if (to && !to.dead) to.w.postMessage({ type: "relay", msg: m.msg }, m.transfer);
+        else rec.w.postMessage({ type: "relay-bounced", msg: m.msg }, m.transfer);
         return;
       }
       case "crypto":
@@ -1324,11 +1450,14 @@ export class HostExecController implements HostExecSide {
       throw e;
     }
     w.onRetire = () => this.#threads--;
-    if (parent.dead) {
+    if (parent.dead || parent.endedThreads?.delete(m.tid)) {
       m.envPort.close();
       return this.#retire(w);
     }
     (parent.threads ??= new Map()).set(m.tid, w);
+    w.tid = m.tid;
+    w.root = parent.root ?? parent;
+    (w.root.tids ??= new Map()).set(m.tid, w);
     w.pid = parent.pid;
     w.ppid = parent.ppid;
     w.report = (r) => {
@@ -1341,7 +1470,7 @@ export class HostExecController implements HostExecSide {
     const o = this.#o;
     const thread = { envPort: m.envPort, envBoxes: m.envBoxes, initial: m.initial ?? [], threadIds: m.threadIds, bcPrefix: m.bcPrefix, ...(m.shareEnv ? { shareEnv: m.shareEnv } : {}), ...(m.nodeOptions !== undefined ? { nodeOptions: m.nodeOptions } : {}) };
     w.w.postMessage(
-      { type: "start", argv: [this.#execPath, ...m.execArgv], env: m.env ?? {}, cwd: m.cwd, pid: parent.pid ?? 0, ppid: parent.ppid ?? 1, uid: parent.identity?.uid ?? o.uid ?? 0, gid: parent.identity?.gid ?? o.gid ?? 0, stdin: null, port: m.port, thread, ...this._rootStart() },
+      { type: "start", argv: [this.#execPath, ...m.execArgv], env: m.env ?? {}, cwd: m.cwd, pid: parent.pid ?? 0, ppid: parent.ppid ?? 1, uid: parent.identity?.uid ?? o.uid ?? 0, gid: parent.identity?.gid ?? o.gid ?? 0, stdin: null, port: m.port, thread, relay: true, ...this._rootStart() },
       [m.port, m.envPort, ...(m.initialTransfer ?? [])],
     );
   }
@@ -1430,6 +1559,7 @@ export class HostExecController implements HostExecSide {
         stdin: spec.stdin ?? null,
         port,
         guest: this.#guestTable,
+        relay: true,
         ...(spec.wasm ? { wasm: spec.wasm, ...(spec.memoryMB ? { memoryMB: spec.memoryMB, what: spec.what } : {}) } : {}),
         ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}),
         ...(spec.fds ? { fds: spec.fds } : {}),
@@ -1865,7 +1995,7 @@ class HostProcess implements BackendProcess {
       // (the pod's CA variables it has not got, as the guest's processes have them from the agent; its files)
       const ca = c._caEnv(), own = { ...o.env, ...this.#req.env };
       for (const k of Object.keys(ca)) if (!(k in own)) env[k] = ca[k];
-      w.w.postMessage({ type: "start", argv: this.#argv, env, cwd, pid: this.#pidValue, ppid: 1, uid: o.uid ?? 0, gid: o.gid ?? 0, stdin: this.#pipe, guest: c._guestTable(), outCredit: this.#credit, ...c._rootStart() });
+      w.w.postMessage({ type: "start", argv: this.#argv, env, cwd, pid: this.#pidValue, ppid: 1, uid: o.uid ?? 0, gid: o.gid ?? 0, stdin: this.#pipe, guest: c._guestTable(), relay: true, outCredit: this.#credit, ...c._rootStart() });
     } catch (e) {
       // Nothing ran on the host: the guest runs it from the start.
       if (this.#state === "starting") this.#toGuest(`host start failed: ${(e as Error).message}`);

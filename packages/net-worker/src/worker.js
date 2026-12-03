@@ -280,6 +280,19 @@ function requestToken() {
   });
 }
 
+/**
+ * OPFS may not answer at all: the CA's
+ * load or save is given up after this long (resolves null), and the pod goes on with a CA of this boot's.
+ */
+const CA_STORAGE_MS = 10000;
+function withinCa(what, p) {
+  let timer;
+  return Promise.race([p, new Promise((resolve) => (timer = setTimeout(() => {
+    log("warn", `CA: OPFS did not answer (${what}) in ${CA_STORAGE_MS / 1000} s: this site's storage is not responding; the pod CA is this boot's only`);
+    resolve(null);
+  }, CA_STORAGE_MS)))]).finally(() => clearTimeout(timer));
+}
+
 /** The CA (certificate + key) stays in this Worker: OPFS when a key name is given. */
 async function loadCa(name) {
   if (!name) return "";
@@ -385,9 +398,9 @@ async function onAttach(m) {
   await ready;
   set_logger((level, text) => log(level, text), m.logLevel ?? null);
   const network = m.network ?? {};
-  const bundle = await loadCa(m.caKey);
-  pod = new NetPod(network, bundle, requestToken, Date.now() / 1000);
-  if (!bundle) await saveCa(m.caKey, pod.ca_bundle());
+  const bundle = await withinCa("load", loadCa(m.caKey));
+  pod = new NetPod(network, bundle ?? "", requestToken, Date.now() / 1000);
+  if (bundle === "") await withinCa("save", saveCa(m.caKey, pod.ca_bundle()));
   pod.set_notify(() => wake?.());
   setInterval(() => pod?.set_unix_time(Date.now() / 1000), 60_000);
   for (const p of pendingInbound.splice(0)) pod.open_inbound(p);

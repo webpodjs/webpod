@@ -37,7 +37,8 @@
 //     /tmp/.yarn-cache-0. Unless yarn's cache folder is configured (YARN_CACHE_FOLDER, XDG_CACHE_HOME, the command line;
 //     a .yarnrc's cache-folder wins anyway), it gets YARN_PREFERRED_CACHE_FOLDER=$HOME/.cache/yarn, any other user's.
 import { CACHE } from "./substitutes.js";
-import { prismaEngineScript } from "./prisma-engine.js";
+// prisma-engine.js is a chunk, loaded when first used (lazy.js).
+import { lazy } from "./lazy.js";
 
 // next's commands (16); a first word that is none of them is dev's directory.
 const NEXT_COMMANDS = new Set(["build", "dev", "start", "export", "info", "lint", "telemetry", "typegen", "upgrade", "analyze", "experimental-analyze", "experimental-test", "experimental-request-insights", "internal", "help"]);
@@ -252,7 +253,7 @@ function prismaEngine(engines, cli, { args, env, vfs, builtin, warn }) {
   let version, hash;
   try { ({ version, prisma: { enginesVersion: hash } } = JSON.parse(vfs.text(lookup(vfs, engines, "@prisma/engines-version") + "/package.json"))); } catch {}
   if (!version || !hash) return args;
-  const fs = builtin("fs"), file = CACHE + "/prisma-schema-engine@" + version + "-" + cli + ".cjs", text = prismaEngineScript({ version, hash }, cli);
+  const fs = builtin("fs"), file = CACHE + "/prisma-schema-engine@" + version + "-" + cli + ".cjs", text = lazy("prisma-engine").prismaEngineScript({ version, hash }, cli);
   try {
     if (!vfs.isFile(file) || vfs.text(file) !== text) {
       fs.mkdirSync(CACHE, { recursive: true });

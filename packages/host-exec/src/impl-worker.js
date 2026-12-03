@@ -6,7 +6,8 @@
 //   parent -> owner: { type: "thread", tid, name, env, execArgv, envPort, envBoxes, initial, port } (ports transferred:
 //                    initial.messages, what the parent sent on the environment port before the start, with
 //                    initial.transfer), and
-//                    { type: "thread-end", tid } once it ended (its exit, terminate(), the parent's own end)
+//                    { type: "thread-end", tid, terminated? } once it ended (its exit, terminate(): terminated, the
+//                    parent's own end); after terminate() the parent waits until the thread's Worker stopped (its lock)
 //   thread -> parent, on port: out { fd, data } (writes to fds 1 and 2), exit { code, fences? }; the owner's
 //                    exit { code: 1, error: "ERR_WORKER_INIT_FAILED", reason } when the thread could not start
 // SHARE_ENV: the threads and the parent share one environment (host.shareEnv, a SharedArrayBuffer store).
@@ -55,8 +56,11 @@ for (const [k, fd] of [["log", 1], ["info", 1], ["debug", 1], ["warn", 2], ["err
 self.onmessage = ({ data: m }) => {
   if (m?.__webpodLight !== "load") return deliver(m);
   globalThis[Symbol.for("webpod.light")] = { parentPort, workerData: m.workerData, threadId: m.threadId };
-  post({ __webpodLight: "online" });
-  import(m.entry).catch(fail);
+  // With its lock, as a full thread's (worker.js holdThreadLock); not at all if its parent took it first.
+  let ran = false;
+  const go = () => { if (ran) return; ran = true; post({ __webpodLight: "online" }); import(m.entry).catch(fail); };
+  if (m.lock && self.navigator?.locks) self.navigator.locks.request(m.lock, () => { go(); return new Promise(() => {}); }).catch(go);
+  else go();
 };
 `;
 
@@ -66,7 +70,7 @@ Object.assign(impls, {
     const self = host.thread ?? null;
     ctx.internalBinding("messaging");
     class Worker {
-      #tid; #env; #envPort; #refd = true; #running = false; #done = false; #name; #execArgv; #nodeOptions;
+      #tid; #env; #envPort; #refd = true; #running = false; #done = false; #terminated = false; #name; #execArgv; #nodeOptions;
       constructor(url, env, execArgv, limits, trackFds, isInternal, name) {
         // (url: a URL, a script's; null for eval)
         const href = url == null || isInternal ? "" : String(url.href ?? url);
@@ -115,6 +119,7 @@ Object.assign(impls, {
       }
       stopThread() {
         if (!this.#running || this.#done) return;
+        this.#terminated = true;
         this.#exited(EXIT_TERMINATED);
       }
       // error, reason: it could not start (node's customErr: ERR_WORKER_INIT_FAILED and why). held: the ports it still
@@ -125,7 +130,10 @@ Object.assign(impls, {
         if (this.#running && this.#refd) ctx.loop.unref();
         this.ctl?.close();
         if (this.#running) host.threadEnded?.(this.#tid);
-        host.endThread(this.#tid);
+        // terminate(): its 'exit' once it no longer runs, as node's (worker.js terminateThread); its Worker ended by the owner
+        const stopped = this.#terminated && this.#running && host.terminateThread ? host.terminateThread(this.#tid, () => host.endThread(this.#tid, true)) : null;
+        // (terminated: terminate() or the process's end, which sends no ports back; controller does not drain it)
+        if (!stopped) host.endThread(this.#tid, held === null);
         ctx.loop.ref();
         // After what the thread posted before it ended (its last messages, its error) reached this thread's ports:
         // the realm delivers each channel in order, not the channels in order (FENCE_MS at most).
@@ -133,7 +141,9 @@ Object.assign(impls, {
         // Its ports' 'close' first, then 'exit' (as node tears down a thread's environment before it reports the exit).
         const done = () => { ctx.portsEndedWith(this.#tid, held); ctx.host.defer(() => { ctx.loop.unref(); ctx.loop.callback(() => this.onexit?.(code, error, reason)); }); };
         const wait = () => (ctx.fencesMet(fences) || performance.now() > until ? done() : ctx.host.setTimeout(wait, 2));
-        ctx.host.setTimeout(wait, 0);
+        // A thread stopped before it ran its program exits with 0, as node's stopped before its environment existed.
+        if (stopped) stopped.then((ran) => { if (ran === false) code = 0; ctx.host.setTimeout(wait, 0); });
+        else ctx.host.setTimeout(wait, 0);
       }
       /** The process ends: its threads with it. */
       kill() { this.#exited(EXIT_TERMINATED); }
@@ -182,7 +192,7 @@ Object.assign(impls, {
     // parentPort, workerData, threadId and isMainThread; it ends by terminate() or the process's end.
     const io = () => ctx.requireBuiltin("internal/worker/io");
     class LightThread {
-      #w = null; #env; #pub = null; #load = null; #refd = true; #running = false; #done = false; #light;
+      #w = null; #env; #pub = null; #load = null; #refd = true; #running = false; #done = false; #terminated = false; #light;
       constructor(light, name) {
         this.#light = light;
         this.threadId = host.newThreadId();
@@ -205,7 +215,7 @@ Object.assign(impls, {
         });
         this.#pub.start();
         this.#pub.unref();
-        this.#load = { __webpodLight: "load", entry: this.#light.entry, workerData: m.workerData, threadId: this.threadId };
+        this.#load = { __webpodLight: "load", entry: this.#light.entry, workerData: m.workerData, threadId: this.threadId, lock: host.threadLock?.(this.threadId) ?? null };
         if (this.#w) this.#w.postMessage(this.#load);
       }
       startThread() {
@@ -233,16 +243,18 @@ Object.assign(impls, {
         this.#env.postMessage({ type: io().messageTypes.ERROR_MESSAGE, error: serializeError(error) });
         this.#exited(1);
       }
-      stopThread() { if (this.#running && !this.#done) this.#exited(EXIT_TERMINATED); }
+      stopThread() { if (this.#running && !this.#done) { this.#terminated = true; this.#exited(EXIT_TERMINATED); } }
       kill() { this.#exited(EXIT_TERMINATED); }
       #exited(code) {
         if (this.#done) return;
         this.#done = true;
-        this.#w?.terminate();
+        // terminate(): its 'exit' once it no longer runs (worker.js terminateThread)
+        const stopped = this.#terminated && this.#running && host.terminateThread ? host.terminateThread(this.threadId, () => this.#w?.terminate()) : null;
+        if (!stopped) this.#w?.terminate();
         if (this.#running && this.#refd) ctx.loop.unref();
         // Later, as a thread's end is (terminate() listens for it after stopThread()).
         ctx.loop.ref();
-        host.defer(() => {
+        const end = () => host.defer(() => {
           ctx.loop.unref();
           ctx.loop.callback(() => {
             this.onexit?.(code);
@@ -250,6 +262,8 @@ Object.assign(impls, {
             this.#env.close();
           });
         });
+        if (stopped) stopped.then((ran) => { if (ran === false) code = 0; end(); });
+        else end();
       }
       ref() { if (!this.#refd) { this.#refd = true; if (this.#running && !this.#done) ctx.loop.ref(); } }
       unref() { if (this.#refd) { this.#refd = false; if (this.#running && !this.#done) ctx.loop.unref(); } }

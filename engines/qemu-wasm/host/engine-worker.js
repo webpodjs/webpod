@@ -34,6 +34,11 @@
 //                     src/include/qemu/webpod-stats.h; also sent as { type: "jit" } for older hosts)
 //                   { type: "stats-sample", stats: {...} }   (with boot.statsIntervalMs)
 //                   { type: "prepared" }   (after prepare: runtime initialised, QEMU's main not run)
+//                   { type: "phase", name: "main" }   (QEMU's main called: the runtime is up, its threads
+// loaded; a boot that stops before channels says how far it got)
+//                   { type: "progress", loaded, total, done }   (the wasm's and the guest package's download,
+//                     fetched here: bytes so far and in all, total 0 while a size is unknown; at most every
+// 250 ms, and done once both are in. The host times the boot by it)
 //                   { type: "started" } | { type: "exit", code } | { type: "error", message }
 //                   { type: "log", level: "info" | "warn", text }   (QEMU stdout/stderr; worker
 //                   consoles are not visible to the page in every browser)
@@ -128,6 +133,72 @@ async function loadGuestPackage(assets, mod) {
   load(mod);
 }
 
+/** Progress messages at most this often while the assets download. */
+const PROGRESS_MS = 250;
+
+/**
+ * The engine's two large assets, fetched here so that their download is seen (on a slow network the first boot
+ * took longer than the host's deadline, which counted the download, and failed as ENGINE_UNAVAILABLE): the guest
+ * package handed to the file packager (getPreloadedPackage), the wasm compiled as it streams in (instantiateWasm),
+ * not fetched when the host gives a compiled Module (boot's wasmModule). Their bytes are posted as "progress"; a
+ * response that is not ok fails with its status. Resolves once both are in (the wasm compiled) and the guest package
+ * is in mod.
+ */
+async function loadAssets(assets, mod, wasmModule) {
+  const parts = [];
+  const expected = wasmModule ? 1 : 2;
+  let last = 0, timer = null;
+  const send = () => {
+    clearTimeout(timer);
+    timer = null;
+    last = performance.now();
+    let loaded = 0, total = 0, known = parts.length === expected, done = known;
+    for (const p of parts) {
+      loaded += p.loaded;
+      total += p.total;
+      if (!p.total) known = false;
+      if (!p.done) done = false;
+    }
+    post({ type: "progress", loaded, total: known ? total : 0, done });
+  };
+  const changed = () => { timer ??= setTimeout(send, Math.max(0, PROGRESS_MS - (performance.now() - last))); };
+  // Fails with what and where: a fetch that is refused, an HTTP error, a body cut short, a wasm that does not compile.
+  const download = (what, url, consume) => (async () => {
+    const res = await fetch(url, { credentials: "same-origin" });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    // Content-Length is the coded size when the response is coded (and the coding may be hidden from a cross-origin
+    // page): a size only when the body has as many bytes, else unknown.
+    const length = Number(res.headers.get("content-length"));
+    const p = { loaded: 0, total: !res.headers.get("content-encoding") && length > 0 ? length : 0, done: false };
+    parts.push(p);
+    send();
+    return consume(res.body.pipeThrough(new TransformStream({
+      transform(chunk, c) {
+        p.loaded += chunk.byteLength;
+        if (p.total && p.loaded > p.total) p.total = 0;
+        changed();
+        c.enqueue(chunk);
+      },
+      flush() {
+        p.total = p.loaded;
+        p.done = true;
+        send();
+      },
+    })));
+  })().catch((err) => { throw new Error(`${what} ${url}: ${err?.message ?? err}`); });
+  const data = download("guest package", assets.data, (body) => new Response(body).arrayBuffer());
+  const wasm = wasmModule ? Promise.resolve(wasmModule)
+    : download("engine wasm", assets.wasm, (body) => WebAssembly.compileStreaming(new Response(body, { headers: { "content-type": "application/wasm" } })));
+  const [buffer, compiled] = await Promise.all([data, wasm]);
+  mod.instantiateWasm = (imports, receive) => {
+    WebAssembly.instantiate(compiled, imports).then((instance) => receive(instance, compiled),
+      (err) => post({ type: "error", message: `instantiate: ${err?.message ?? err}` }));
+    return {};
+  };
+  mod.getPreloadedPackage = () => buffer;
+  await loadGuestPackage(assets, mod);
+}
+
 /** The current wasm memory buffer (a new SharedArrayBuffer object after growth). */
 const memoryBuffer = () => module.wasmMemory?.buffer ?? module.HEAPU8.buffer;
 
@@ -143,7 +214,7 @@ function prepare(assets, sizing) {
     mod.noInitialRun = true;
     // prepare may carry the pod's memory / tbSize; boot grows the memory if it needs more.
     mod.INITIAL_MEMORY = initialMemory(sizing ?? {});
-    await loadGuestPackage(assets, mod);
+    await loadAssets(assets, mod, null);
     const { default: factory } = await import(assets.js);
     await factory(mod);
     if (typeof mod.callMain !== "function") throw new Error("engine build does not export callMain");
@@ -289,23 +360,18 @@ async function boot(m) {
     const need = initialMemory(m) - module.wasmMemory.buffer.byteLength;
     if (need > 0) module.wasmMemory.grow(need / 65536);
     setEnv(module.ENV);
+    post({ type: "phase", name: "main" });
     module.callMain(args);
   } else {
     module = moduleFor(assets);
     module.arguments = args;
     // Sized by guest RAM and tbSize (qemu-args.js), so booting does not grow the memory.
     module.INITIAL_MEMORY = initialMemory(m);
-    if (m.wasmModule instanceof WebAssembly.Module) {
-      // A module compiled elsewhere (cloned by the host): skip compilation.
-      const wasmModule = m.wasmModule;
-      module.instantiateWasm = (imports, receive) => {
-        WebAssembly.instantiate(wasmModule, imports).then((instance) => receive(instance, wasmModule),
-          (err) => post({ type: "error", message: `instantiate: ${err?.message ?? err}` }));
-        return {};
-      };
-    }
     module.preRun = [() => setEnv(module.ENV)];
-    await loadGuestPackage(assets, module);
+    // Right before main (emscripten's doRun).
+    module.onRuntimeInitialized = () => post({ type: "phase", name: "main" });
+    // A module compiled elsewhere (cloned by the host): not fetched, not compiled.
+    await loadAssets(assets, module, m.wasmModule instanceof WebAssembly.Module ? m.wasmModule : null);
     const { default: factory } = await import(assets.js);
     await factory(module);
   }

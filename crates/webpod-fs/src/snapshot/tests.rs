@@ -53,15 +53,15 @@ fn snapshot_restore_roundtrip_with_dedup_and_dirty_tracking() {
     assert_eq!(block_on(snaps.list()).unwrap().len(), 2);
 
     // Scribble, then restore s1 onto the same device and s2 onto a fresh one.
-    let before_s2 = dev.inner().as_bytes().to_vec();
+    let before_s2 = dev.inner().to_bytes();
     block_on(dev.write(0, &[9u8; 1 << 20])).unwrap();
     let s1_id = block_on(snaps.get("s1")).unwrap().unwrap().volumes["data"].clone();
     let s1 = block_on(snaps.manifest(&s1_id)).unwrap();
     block_on(restore_volume(&s1, snaps.store(), dev.inner())).unwrap();
-    assert_eq!(dev.inner().as_bytes(), disk().inner().as_bytes());
+    assert_eq!(dev.inner().to_bytes(), disk().inner().to_bytes());
     let mut fresh = MemoryBlockDevice::new(4096, 256);
     block_on(restore_volume(&m2, snaps.store(), &mut fresh)).unwrap();
-    assert_eq!(fresh.as_bytes(), &before_s2[..]);
+    assert_eq!(fresh.to_bytes(), before_s2);
 }
 
 #[test]
@@ -103,7 +103,7 @@ fn export_import_verifies_and_renames() {
     let mut fresh = MemoryBlockDevice::new(4096, 256);
     let mm = block_on(other.manifest(&got.volumes["data"])).unwrap();
     block_on(restore_volume(&mm, other.store(), &mut fresh)).unwrap();
-    assert_eq!(fresh.as_bytes(), dev.inner().as_bytes());
+    assert_eq!(fresh.to_bytes(), dev.inner().to_bytes());
 
     // A flipped byte in a chunk is caught and nothing is indexed.
     let mut bad = tar.clone();
@@ -138,7 +138,7 @@ fn an_import_writes_again_a_chunk_cut_short() {
     assert_eq!(snaps.store().blobs[&key], whole);
     let mut back = MemoryBlockDevice::new(4096, 256);
     block_on(restore_volume(&m, snaps.store(), &mut back)).unwrap();
-    assert_eq!(back.as_bytes(), dev.inner().as_bytes());
+    assert_eq!(back.to_bytes(), dev.inner().to_bytes());
 }
 
 #[test]
@@ -270,7 +270,7 @@ fn pods_share_chunks_and_the_sweep_keeps_what_any_pod_references() {
     let s = block_on(b.manifest(&id)).unwrap();
     let mut back = MemoryBlockDevice::new(4096, 256);
     block_on(restore_volume(&s, b.store(), &mut back)).unwrap();
-    assert_eq!(back.as_bytes(), disk().inner().as_bytes());
+    assert_eq!(back.to_bytes(), disk().inner().to_bytes());
     // b1 deleted too: nothing references them.
     assert!(block_on(b.delete("b1")).unwrap());
     let l = live(&mut [&mut a, &mut b]);
@@ -291,7 +291,7 @@ fn a_pod_reads_its_own_old_chunks_and_its_gc_leaves_the_shared_ones() {
     });
     let mut back = MemoryBlockDevice::new(4096, 256);
     block_on(restore_volume(&m, p.store(), &mut back)).unwrap();
-    assert_eq!(back.as_bytes(), disk().inner().as_bytes());
+    assert_eq!(back.to_bytes(), disk().inner().to_bytes());
     // Its next snapshot moves them to the shared store.
     let m2 = block_on(snapshot_volume(&mut disk(), p.store(), CS, None)).unwrap();
     block_on(p.save(info("s2"), &[("data", &m2)])).unwrap();
@@ -306,7 +306,7 @@ fn a_pod_reads_its_own_old_chunks_and_its_gc_leaves_the_shared_ones() {
     assert_eq!(shared.0.borrow().blobs.len(), 2);
     let mut back = MemoryBlockDevice::new(4096, 256);
     block_on(restore_volume(&m, p.store(), &mut back)).unwrap();
-    assert_eq!(back.as_bytes(), disk().inner().as_bytes());
+    assert_eq!(back.to_bytes(), disk().inner().to_bytes());
     assert!(block_on(p.delete("s2")).unwrap());
     // A chunk another pod stored in the shared store is not the pod gc's to delete.
     block_on(shared.clone().put("chunks/00ff", b"x")).unwrap();
@@ -369,5 +369,5 @@ fn a_snapshot_on_a_deleted_base_rereads_the_chunks_it_lost() {
     block_on(snaps.save(info("s2"), &[("data", &m2)])).unwrap();
     let mut back = MemoryBlockDevice::new(4096, 256);
     block_on(restore_volume(&m2, snaps.store(), &mut back)).unwrap();
-    assert_eq!(back.as_bytes(), dev.inner().as_bytes());
+    assert_eq!(back.to_bytes(), dev.inner().to_bytes());
 }

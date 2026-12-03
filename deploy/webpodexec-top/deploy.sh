@@ -16,6 +16,9 @@ for a in "$@"; do
     *) args="$args $a" ;;
   esac
 done
+# A deploy rebuilds the site from versions: every SDK version published from the oldest one listed on must be there.
+# shellcheck disable=SC2086
+[ "$where" = --local ] || node ../check-versions.mjs versions $args
 # shellcheck disable=SC2086
 sh build.sh $args
 bucket=$(sed -n 's/^bucket_name = "\(.*\)"/\1/p' wrangler.toml)

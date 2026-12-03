@@ -131,6 +131,8 @@ export interface StartMessage {
   outCredit?: SharedArrayBuffer;
   /** A thread: its environment port (node's internal port to the parent), the process's thread ids and prefix. */
   thread?: { envPort: MessagePort; envBoxes: ThreadBoxes; initial: unknown[]; threadIds: SharedArrayBuffer; bcPrefix: string; shareEnv?: SharedArrayBuffer; nodeOptions?: string };
+  /** The controller relays its ports' messages to its process's other threads (relay). */
+  relay?: boolean;
   /** A WASIX program's wasm thread (a wasi Worker, wasix-thread): its program comes on `port` from the process. */
   wasixThread?: boolean;
   /** The signal dispositions its WASIX parent gave it (ChildSpec.signals): a WASIX program's proc_signals_get. */
@@ -157,6 +159,8 @@ export type ControlMessage =
   | { type: "out-closed"; fd: 1 | 2 }
   /** A node child of the process that another process's kill (kill-pid) ended: its exit by that signal. */
   | { type: "child-exit"; pid: number; signal: string }
+  /** A port's message another thread of its process relayed (relay); one of its own back, that thread gone. */
+  | { type: "relay" | "relay-bounced"; msg: unknown }
   /** What the Worker's memory is: answered with a mem message of the same id, at any time (before its start too). */
   | { type: "mem"; id: number };
 
@@ -294,9 +298,11 @@ export type WorkerToPage =
   | { type: "udp-bind"; family: 4 | 6; address: string; port: number; reuse: boolean; v6only: boolean }
   | { type: "udp-close"; sid: number }
   | { type: "udp-send"; sid: number; family: 4 | 6; address: string; port: number; data: Uint8Array }
-  /** worker_threads: start a thread; it ended (its exit, terminate()). */
+  /** worker_threads: start a thread; it ended (its exit, terminate(): terminated, its parent waits until it stopped). */
   | ({ type: "thread" } & ThreadSpec)
-  | { type: "thread-end"; tid: number }
+  | { type: "thread-end"; tid: number; terminated?: boolean }
+  /** A port's message (and what it transfers: realm ports) for thread tid (0: the main one) of its process. */
+  | { type: "relay"; tid: number; msg: unknown; transfer: Transferable[] }
   /**
    * A WASIX program's process (a wasi Worker, host-exec's wasi-worker.js): start its wasm thread, a wasi Worker
    * with the process's pid and sessions of its own, which ends with it (or at thread-end); `port` goes to its start.
@@ -314,8 +320,14 @@ export type WorkerToPage =
    */
   | { type: "asset"; name: string };
 
-/** The files an asset message may ask for: wasm builds a process loads when it first needs one (node:sqlite's, zlib's brotli and zstd). */
-export const HOST_ASSETS: readonly string[] = ["sqlite3.wasm", "brotli.wasm", "zstd.wasm"];
+/**
+ * host-node.js's chunks (host-exec's src/lazy.js, its dist/host-node-chunks.json): parts of it a process loads when it
+ * first needs one (pako, coverage, the dlopen bindings), which the controller fetches ahead once the pod is idle.
+ */
+export const HOST_CHUNKS: readonly string[] = ["host-node-pako.js", "host-node-better-sqlite3.js", "host-node-node-sqlite3.js", "host-node-lmdb.js", "host-node-parcel.js", "host-node-sharp.js", "host-node-password-hash.js", "host-node-extract-zip.js", "host-node-prisma-engine.js", "host-node-coverage.js"];
+
+/** The files an asset message may ask for: wasm builds a process loads when it first needs one (node:sqlite's, zlib's brotli and zstd), host-node.js's chunks. */
+export const HOST_ASSETS: readonly string[] = ["sqlite3.wasm", "brotli.wasm", "zstd.wasm", ...HOST_CHUNKS];
 
 /** An asset message's answer in ctl, in the layout of a SyncResult: its bytes as the one segment, or why there are none. */
 export type AssetResult = { size: number } | { error: string };

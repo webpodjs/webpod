@@ -10,7 +10,7 @@
 // precision, trimLineArt, tiffMiniswhite, heifBitdepth; unflatten and webpPreset before 0.32.6): their defaults.
 // libvipsVersion is the one the package's install put in vendor/ (its package.json's config.libvips; sharp 0.32's JS
 // finds its vendor directory by it: sharp.versions, sharp.vendor, which gatsby's engines check), else the wasm build's.
-export const SHARP_WASM_VERSION = "0.33.5", SHARP_WASM_RUNTIME = "1.2.0";
+// (Its version and the emnapi runtime's: impl-napi.js, SHARP_WASM_VERSION.)
 
 // CIE Lab (D65) to sRGB, 0-255 (sharp 0.33's tint is a colour, 0.32's a chroma).
 const labToSrgb = (L, a, b) => {

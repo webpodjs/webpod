@@ -38,6 +38,11 @@
 // counter vector, TCI code size + code, wasm size + module, import vector size + import vector
 // (function table index of each helper.<n>).
 //
+// A merge writes its bytes into buffers it keeps from one merge to the next, reads the TBs in place, and allocates
+// little else. JavaScriptCore counts the engine's shared wasm memory in the heap size of every engine thread,
+// so a vCPU thread collects only after gigabytes of allocation; the byte arrays the merge used to build, several
+// hundred KB per region, stayed as garbage: about 0.24 MB per instantiation, 0.8 GB over three npm installs.
+//
 // SPDX-License-Identifier: GPL-2.0-or-later
 Module.webpodTbRegions = (() => {
   const MAX_BYTES = 60000;
@@ -55,197 +60,268 @@ Module.webpodTbRegions = (() => {
   // struct wasmContext (tcg/wasm32.h)
   const TB_PTR_OFF = 8;
   const UNWINDING_OFF = 28;
+  // runs of the region function's code (merge)
+  const LOAD_TB_PTR = [0x20, 0, 0x28, 2, TB_PTR_OFF];
+  const IF_EQ = [0x46, 0x04, 0x40];
+  const IF_NOT = [0x45, 0x04, 0x40, 0x20];
+  const LOAD_TB = [0x28, 2, 0, 0x20];
+  const LOAD_REGION = [0x28, 2, 8, 0x41];
+  const IF_UNWINDING = [0x20, 0, 0x28, 2, UNWINDING_OFF, 0x41, 1, 0x46, 0x04, 0x40, 0x20];
+  const BR_LOOP = [0x0c, 0, 0x0b, 0x20];
+  const MAGIC = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
 
-  const leb = (out, v) => {
-    v >>>= 0;
-    do {
-      let b = v & 0x7f;
-      v >>>= 7;
-      if (v) b |= 0x80;
-      out.push(b);
-    } while (v);
-  };
-  const sleb = (out, v) => {
-    v |= 0;
-    for (;;) {
-      const b = v & 0x7f;
-      v >>= 7;
-      if ((v === 0 && !(b & 0x40)) || (v === -1 && (b & 0x40))) {
-        out.push(b);
-        return;
-      }
-      out.push(b | 0x80);
+  // A byte buffer that grows and is reused by every merge (allocated on first use: only vCPU threads merge).
+  class Buf {
+    constructor() {
+      this.a = new Uint8Array(0);
+      this.n = 0;
     }
+    room(k) {
+      if (this.n + k <= this.a.length) return;
+      let size = Math.max(this.a.length * 2, 1 << 16);
+      while (size < this.n + k) size *= 2;
+      const a = new Uint8Array(size);
+      a.set(this.a.subarray(0, this.n));
+      this.a = a;
+    }
+    byte(x) {
+      if (this.n === this.a.length) this.room(1);
+      this.a[this.n++] = x;
+    }
+    // bytes [from, to) of src
+    copy(src, from, to) {
+      this.room(to - from);
+      const a = this.a;
+      let n = this.n;
+      for (let i = from; i < to; i++) a[n++] = src[i];
+      this.n = n;
+    }
+    list(xs) {
+      this.room(xs.length);
+      for (let i = 0; i < xs.length; i++) this.a[this.n++] = xs[i];
+    }
+    leb(v) {
+      v >>>= 0;
+      do {
+        let b = v & 0x7f;
+        v >>>= 7;
+        if (v) b |= 0x80;
+        this.byte(b);
+      } while (v);
+    }
+    sleb(v) {
+      v |= 0;
+      for (;;) {
+        const b = v & 0x7f;
+        v >>= 7;
+        if ((v === 0 && !(b & 0x40)) || (v === -1 && (b & 0x40))) {
+          this.byte(b);
+          return;
+        }
+        this.byte(b | 0x80);
+      }
+    }
+  }
+  const lebSize = (v) => {
+    let n = 1;
+    for (v >>>= 0; v >= 0x80; v >>>= 7) n++;
+    return n;
   };
-  const reader = (b, p) => ({
-    p,
-    u() {
-      let r = 0;
-      let s = 0;
-      let x;
-      do {
-        x = b[this.p++];
-        r += (x & 0x7f) * 2 ** s;
-        s += 7;
-      } while (x & 0x80);
-      return r;
-    },
-    s32() {
-      let r = 0;
-      let s = 0;
-      let x;
-      do {
-        x = b[this.p++];
-        r |= (x & 0x7f) << s;
-        s += 7;
-      } while (x & 0x80);
-      if (s < 32 && (x & 0x40)) r |= -1 << s;
-      return r;
-    },
-    skip() {
-      while (b[this.p++] & 0x80);
-    },
-    vec() {
-      const n = this.u();
-      this.p += n;
-    },
-  });
+  // sizes of the members' rewrites, the members' final bodies one after the other, the function, the module
+  const scratch = new Buf();
+  const bodies = new Buf();
+  const fn = new Buf();
+  const out = new Buf();
 
-  // module bytes and helper table indices of the TB whose code starts at tb
-  const readTb = (dv, tb) => {
+  // The reader: bytes rb from position rp. One at a time (parse, localsEnd and rewrite do not nest).
+  let rb = null;
+  let rp = 0;
+  const u = () => {
+    let r = 0;
+    let s = 0;
+    let x;
+    do {
+      x = rb[rp++];
+      r += (x & 0x7f) * 2 ** s;
+      s += 7;
+    } while (x & 0x80);
+    return r;
+  };
+  const s32 = () => {
+    let r = 0;
+    let s = 0;
+    let x;
+    do {
+      x = rb[rp++];
+      r |= (x & 0x7f) << s;
+      s += 7;
+    } while (x & 0x80);
+    if (s < 32 && (x & 0x40)) r |= -1 << s;
+    return r;
+  };
+  const skip = () => {
+    while (rb[rp++] & 0x80);
+  };
+  const vec = () => {
+    const n = u();
+    rp += n;
+  };
+  const same = (b, p, q, len) => {
+    for (let i = 0; i < len; i++) if (b[p + i] !== b[q + i]) return false;
+    return true;
+  };
+  const at = (b, q, pat) => {
+    for (let i = 0; i < pat.length; i++) if (b[q + i] !== pat[i]) return false;
+    return true;
+  };
+
+  // A TB module's bytes: [wasm, wasm + size) of mem, its helpers' table indices, for the TB whose code starts at tb.
+  const readTb = (dv, mem, tb) => {
     let p = tb + 4;
     const field = () => {
       const size = dv.getInt32(p, true);
       const at = p + 4;
       p = at + size;
-      return [at, size];
+      return at;
     };
     field(); // export vector
     field(); // counter vector
     field(); // TCI code
-    const [wasm, wasmSize] = field();
-    const [imports, importsSize] = field();
+    const wasm = field();
+    const wasmSize = dv.getInt32(wasm - 4, true);
+    const imports = field();
+    const importsSize = dv.getInt32(imports - 4, true);
     const helpers = [];
     for (let i = 0; i < importsSize / 4; i++) helpers.push(dv.getInt32(imports + i * 4, true));
-    return { bytes: new Uint8Array(dv.buffer, wasm, wasmSize).slice(), helpers };
+    return { wasm, end: wasm + wasmSize, helpers };
   };
 
-  // the sections of a TB module that the merge needs, or null if it is not shaped as expected
-  const parse = (b) => {
-    const r = reader(b, 8);
-    const m = { types: [], funcImports: [], mem: null, globals: null, ftype: -1, body: null };
-    while (r.p < b.length) {
-      const id = b[r.p++];
-      const len = r.u();
-      const end = r.p + len;
+  // The sections of the TB module at [p, end) of b that the merge needs, as positions in b, or null if it is not
+  // shaped as expected: types [start, end) pairs, function imports (helper number, type), the memory import's
+  // limits, the global section's contents, the function's type and body.
+  const parse = (b, p, end) => {
+    rb = b;
+    rp = p + 8;
+    const m = { types: [], imports: [], mem: -1, memEnd: -1, globals: -1, globalsEnd: -1, ftype: -1, body: -1, bodyEnd: -1 };
+    while (rp < end) {
+      const id = b[rp++];
+      const len = u();
+      const send = rp + len;
       if (id === 1) {
-        for (let n = r.u(); n > 0; n--) {
-          const st = r.p;
-          r.p++;
-          r.vec();
-          r.vec();
-          m.types.push(Array.from(b.subarray(st, r.p)));
+        for (let n = u(); n > 0; n--) {
+          const st = rp;
+          rp++;
+          vec();
+          vec();
+          m.types.push(st, rp);
         }
       } else if (id === 2) {
-        for (let n = r.u(); n > 0; n--) {
-          r.vec();
-          const nl = r.u();
-          const name = String.fromCharCode(...b.subarray(r.p, r.p + nl));
-          r.p += nl;
-          const kind = b[r.p++];
+        for (let n = u(); n > 0; n--) {
+          vec();
+          const nl = u();
+          // the helper's number, as parseInt(name, 10) (the names tcg/wasm32 gives are decimal)
+          let num = nl > 0 ? 0 : NaN;
+          for (let i = 0; i < nl; i++) {
+            const c = b[rp + i];
+            if (c < 0x30 || c > 0x39) {
+              num = parseInt(String.fromCharCode(...b.subarray(rp, rp + nl)), 10);
+              break;
+            }
+            num = num * 10 + (c - 0x30);
+          }
+          rp += nl;
+          const kind = b[rp++];
           if (kind === 0) {
-            m.funcImports.push({ name, type: r.u() });
+            m.imports.push(num, u());
           } else if (kind === 2) {
-            const st = r.p;
-            const fl = b[r.p++];
-            r.u();
-            if (fl & 1) r.u();
-            m.mem = Array.from(b.subarray(st, r.p));
+            m.mem = rp;
+            const fl = b[rp++];
+            u();
+            if (fl & 1) u();
+            m.memEnd = rp;
           } else {
             return null;
           }
         }
       } else if (id === 3) {
-        if (r.u() !== 1) return null;
-        m.ftype = r.u();
+        if (u() !== 1) return null;
+        m.ftype = u();
       } else if (id === 6) {
-        m.globals = Array.from(b.subarray(r.p, end));
+        m.globals = rp;
+        m.globalsEnd = send;
       } else if (id === 10) {
-        if (r.u() !== 1) return null;
-        const size = r.u();
-        m.body = b.subarray(r.p, r.p + size);
+        if (u() !== 1) return null;
+        const size = u();
+        m.body = rp;
+        m.bodyEnd = rp + size;
       }
-      r.p = end;
+      rp = send;
     }
-    return m.body && m.mem && m.globals && m.ftype >= 0 ? m : null;
+    return m.body >= 0 && m.mem >= 0 && m.globals >= 0 && m.ftype >= 0 ? m : null;
   };
 
-  const localsOf = (body) => {
-    const r = reader(body, 0);
-    const groups = [];
-    let total = 0;
-    for (let n = r.u(); n > 0; n--) {
-      const c = r.u();
-      groups.push([c, body[r.p++]]);
-      total += c;
+  // The end of a function body's local declarations, and into decl (if given) its groups as count, type pairs.
+  const localsEnd = (b, p, decl) => {
+    rb = b;
+    rp = p;
+    for (let n = u(); n > 0; n--) {
+      const c = u();
+      const t = b[rp++];
+      if (decl) decl.push(c, t);
     }
-    return { groups, total, key: JSON.stringify(groups), end: r.p };
+    return rp;
   };
 
-  // The instructions of a TB function body, to be placed in a block (result i32): returns become
-  // branches to that block, call targets are remapped (mapCall returns -1 for a call that cannot
-  // be remapped). jmp(slot, depth) returns the code to run at a chained goto_tb before it leaves
-  // the member, or null. regBase >= 0 turns globals 0-13 into locals regBase + n. Returns null on
-  // anything unexpected.
-  const rewrite = (body, mapCall, jmp, regBase) => {
-    const b = body;
-    const r = reader(b, localsOf(b).end);
-    const out = [];
-    const copy = (from) => {
-      for (let i = from; i < r.p; i++) out.push(b[i]);
-    };
-    const at = (q, pat) => pat.every((x, i) => b[q + i] === x);
+  // The instructions of a TB function body [p, end) of b, written to w to be placed in a block (result i32):
+  // returns become branches to that block, call targets are remapped (callMap[f], or no rewrite for a call that
+  // cannot be remapped). jmp(slot, depth), if given, writes to w the code to run at a chained goto_tb before it
+  // leaves the member. regBase >= 0 turns globals 0-13 into locals regBase + n. Returns false on anything
+  // unexpected (w then holds part of it).
+  const rewrite = (w, b, p, end, callMap, jmp, regBase) => {
+    rp = localsEnd(b, p, null);
+    rb = b;
     let depth = 0;
-    while (r.p < b.length) {
-      const st = r.p;
-      const o = b[r.p++];
+    while (rp < end) {
+      const st = rp;
+      const o = b[rp++];
       if (o === 0x41) {
-        const slot = r.s32() >>> 0;
-        const q = r.p;
-        if (jmp && at(q, GOTO_TB) && at(q + GOTO_TB.length, GOTO_TB_TAIL)) {
-          r.p = q + GOTO_TB.length;
-          copy(st);
-          const ins = jmp(slot, depth);
-          if (ins) for (const x of ins) out.push(x);
-          out.push(0x41, 0x00, 0x0c);
-          leb(out, depth + 1);
-          out.push(0x0b);
-          r.p += GOTO_TB_TAIL.length;
+        const slot = s32() >>> 0;
+        const q = rp;
+        if (jmp && at(b, q, GOTO_TB) && at(b, q + GOTO_TB.length, GOTO_TB_TAIL)) {
+          rp = q + GOTO_TB.length;
+          w.copy(b, st, rp);
+          jmp(w, slot, depth);
+          w.byte(0x41);
+          w.byte(0x00);
+          w.byte(0x0c);
+          w.leb(depth + 1);
+          w.byte(0x0b);
+          rp += GOTO_TB_TAIL.length;
         } else {
-          copy(st);
+          w.copy(b, st, rp);
         }
         continue;
       }
       if (o === 0x10) {
-        const f = mapCall(r.u());
-        if (f < 0) return null;
-        out.push(0x10);
-        leb(out, f);
+        const f = u();
+        if (f >= callMap.length) return false;
+        w.byte(0x10);
+        w.leb(callMap[f]);
         continue;
       }
       if (o === 0x0f) {
-        out.push(0x0c);
-        leb(out, depth);
+        w.byte(0x0c);
+        w.leb(depth);
         continue;
       }
       if ((o === 0x23 || o === 0x24) && regBase >= 0) {
-        const g = r.u();
+        const g = u();
         if (g < REGS) {
-          out.push(o === 0x23 ? 0x20 : 0x21);
-          leb(out, regBase + g);
+          w.byte(o === 0x23 ? 0x20 : 0x21);
+          w.leb(regBase + g);
         } else {
-          out.push(o);
-          leb(out, g);
+          w.byte(o);
+          w.leb(g);
         }
         continue;
       }
@@ -253,90 +329,99 @@ Module.webpodTbRegions = (() => {
         depth--;
       } else if (o === 0x02 || o === 0x03 || o === 0x04) {
         depth++;
-        const bt = b[r.p];
-        if (bt === 0x40 || (bt >= 0x6f && bt <= 0x7f)) r.p++;
-        else r.skip();
+        const bt = b[rp];
+        if (bt === 0x40 || (bt >= 0x6f && bt <= 0x7f)) rp++;
+        else skip();
       } else if (o === 0x0c || o === 0x0d || (o >= 0x20 && o <= 0x26) || o === 0xd0 || o === 0xd2) {
-        r.skip();
+        skip();
       } else if (o === 0x0e) {
-        for (let n = r.u(); n >= 0; n--) r.skip();
+        for (let n = u(); n >= 0; n--) skip();
       } else if (o === 0x11 || o === 0x13) {
-        r.skip();
-        r.skip();
+        skip();
+        skip();
       } else if (o === 0x12 || o === 0xfd || (o > 0xc4 && o < 0xd0) || (o >= 0x06 && o <= 0x0a) ||
         o === 0x18 || o === 0x19 || o === 0x1f) {
-        return null;
+        return false;
       } else if (o === 0x1c) {
-        r.vec();
+        vec();
       } else if (o >= 0x28 && o <= 0x3e) {
-        r.skip();
-        r.skip();
+        skip();
+        skip();
       } else if (o === 0x3f || o === 0x40) {
-        r.p++;
+        rp++;
       } else if (o === 0x42) {
-        r.skip();
+        skip();
       } else if (o === 0x43) {
-        r.p += 4;
+        rp += 4;
       } else if (o === 0x44) {
-        r.p += 8;
+        rp += 8;
       } else if (o === 0xfc) {
-        const sub = r.u();
+        const sub = u();
         if (sub === 8) {
-          r.skip();
-          r.p++;
+          skip();
+          rp++;
         } else if (sub === 9 || sub === 13 || (sub >= 15 && sub <= 17)) {
-          r.skip();
+          skip();
         } else if (sub === 10) {
-          r.p += 2;
+          rp += 2;
         } else if (sub === 11) {
-          r.p++;
+          rp++;
         } else if (sub === 12 || sub === 14) {
-          r.skip();
-          r.skip();
+          skip();
+          skip();
         }
       } else if (o === 0xfe) {
-        if (r.u() === 3) r.p++;
+        if (u() === 3) rp++;
         else {
-          r.skip();
-          r.skip();
+          skip();
+          skip();
         }
       }
-      copy(st);
+      w.copy(b, st, rp);
     }
-    return depth === -1 ? out : null;
+    return depth === -1;
   };
 
   // Merge the TBs whose code starts at tbs[0..] (tbs[0] is the hot TB, the others are reachable
   // from it) into one module exporting "start". exportOff: offset of this core's export slot in
   // a TB code buffer; regionId: value of instance_info.region for the members of this region.
-  // Returns { bytes, helperTable, kept, gotoSites, directSites } (members kept: tbs[0..kept)),
-  // or null if not even tbs[0] can be used.
+  // Returns { bytes, helperTable, kept, gotoSites, directSites } (members kept: tbs[0..kept); bytes
+  // is valid until the next merge), or null if not even tbs[0] can be used.
   const merge = (dv, tbs, exportOff, regionId, flags) => {
     const direct = (flags & FLAG_DIRECT) !== 0;
     const regLocals = (flags & FLAG_REG_LOCALS) !== 0;
+    const mem = new Uint8Array(dv.buffer);
     const mods = [];
-    let key = null;
-    for (const tb of tbs) {
-      const t = readTb(dv, tb);
-      const m = parse(t.bytes);
+    // the local declarations of the first member, which the others must have too
+    const decl = [];
+    for (let k = 0; k < tbs.length; k++) {
+      const t = readTb(dv, mem, tbs[k]);
+      const m = parse(mem, t.wasm, t.end);
       if (!m) break;
-      const lk = localsOf(m.body).key;
-      if (key !== null && lk !== key) break;
-      key = lk;
+      if (k === 0) {
+        localsEnd(mem, m.body, decl);
+      } else {
+        const d2 = [];
+        localsEnd(mem, m.body, d2);
+        let eq = d2.length === decl.length;
+        for (let i = 0; eq && i < decl.length; i++) eq = d2[i] === decl[i];
+        if (!eq) break;
+      }
       m.helpers = t.helpers;
       mods.push(m);
     }
     if (mods.length === 0) return null;
-    // types and helper imports: union over the members
-    const typeKey = new Map();
+    // types and helper imports: union over the members. types: [start, end) pairs in mem
     const types = [];
-    const typeIdx = (t) => {
-      const k = t.join(",");
-      if (!typeKey.has(k)) {
-        typeKey.set(k, types.length);
-        types.push(t);
+    const typeIdx = (m, ti) => {
+      if (!(ti < m.types.length / 2)) throw new Error("TB module: no type " + ti);
+      const s = m.types[2 * ti];
+      const e = m.types[2 * ti + 1];
+      for (let i = 0; i < types.length; i += 2) {
+        if (types[i + 1] - types[i] === e - s && same(mem, types[i], s, e - s)) return i / 2;
       }
-      return typeKey.get(k);
+      types.push(s, e);
+      return types.length / 2 - 1;
     };
     const helperIdx = new Map();
     const helperTable = [];
@@ -344,71 +429,83 @@ Module.webpodTbRegions = (() => {
     let K = 0;
     for (const m of mods) {
       m.callMap = [];
-      for (const imp of m.funcImports) {
-        const tableIdx = m.helpers[parseInt(imp.name, 10)];
+      for (let i = 0; i < m.imports.length; i += 2) {
+        const tableIdx = m.helpers[m.imports[i]];
         if (tableIdx === undefined) break;
         if (!helperIdx.has(tableIdx)) {
           helperIdx.set(tableIdx, helperTable.length);
           helperTable.push(tableIdx);
-          helperType.push(typeIdx(m.types[imp.type]));
+          helperType.push(typeIdx(m, m.imports[i + 1]));
         }
         m.callMap.push(helperIdx.get(tableIdx));
       }
-      if (m.callMap.length !== m.funcImports.length) break;
-      m.newType = typeIdx(m.types[m.ftype]);
+      if (m.callMap.length !== m.imports.length / 2) break;
+      m.newType = typeIdx(m, m.ftype);
       K++;
     }
-    const mapCall = (m) => (f) => (f < m.callMap.length ? m.callMap[f] : -1);
     // members that fit
     let bytes = 0;
     for (let k = 0; k < K; k++) {
-      const nb = rewrite(mods[k].body, mapCall(mods[k]), null, -1);
-      if (!nb || (k > 0 && bytes + nb.length > MAX_BYTES)) {
+      const m = mods[k];
+      scratch.n = 0;
+      const ok = rewrite(scratch, mem, m.body, m.bodyEnd, m.callMap, null, -1);
+      if (!ok || (k > 0 && bytes + scratch.n > MAX_BYTES)) {
         K = k;
         break;
       }
-      bytes += nb.length;
+      bytes += scratch.n;
     }
     if (K === 0) return null;
-    const bl = localsOf(mods[0].body);
-    const RES = 1 + bl.total;
+    let total = 0;
+    for (let i = 0; i < decl.length; i += 2) total += decl[i];
+    const RES = 1 + total;
     const TBL = RES + 1;
     const TRUST = RES + 2;
     const INFO = RES + 3;
     const REG = RES + 4;
     let gotoSites = 0;
     let directSites = 0;
-    const bodies = [];
+    // the members' bodies, member k at bodies [at[k], at[k + 1])
+    const at = [0];
+    bodies.n = 0;
     for (let k = 0; k < K; k++) {
       // At a chained goto_tb of member k (body depth d) whose target is member t:
       //   t > k:  if (target == tbs[t]) br $m(t)          (falls into member t)
       //   t <= k: if (target == tbs[t]) { TBL = target; TRUST = 1; br $loop }
       // br depths from inside the goto_tb's if and ours (+ 2), the member block (+ 1), then the
       // blocks of the later members $m(k+1) .. $m(K-1), $exit, $next, $loop.
-      const jmp = (slot, d) => {
+      const jmp = (w, slot, d) => {
         gotoSites++;
         const v = dv.getUint32(slot, true);
         const t = tbs.indexOf(v);
-        if (v === 0 || t < 0 || t >= K) return null;
+        if (v === 0 || t < 0 || t >= K) return;
         directSites++;
-        const o = [0x20, 0x02, 0x41];
-        sleb(o, v);
-        o.push(0x46, 0x04, 0x40);
+        w.byte(0x20);
+        w.byte(0x02);
+        w.byte(0x41);
+        w.sleb(v);
+        w.byte(0x46);
+        w.byte(0x04);
+        w.byte(0x40);
         if (t > k) {
-          o.push(0x0c);
-          leb(o, d + 3 + (t - k - 1));
+          w.byte(0x0c);
+          w.leb(d + 3 + (t - k - 1));
         } else {
-          o.push(0x20, 0x02, 0x21);
-          leb(o, TBL);
-          o.push(0x41, 0x01, 0x21);
-          leb(o, TRUST);
-          o.push(0x0c);
-          leb(o, d + 3 + (K - k - 1) + 2);
+          w.byte(0x20);
+          w.byte(0x02);
+          w.byte(0x21);
+          w.leb(TBL);
+          w.byte(0x41);
+          w.byte(0x01);
+          w.byte(0x21);
+          w.leb(TRUST);
+          w.byte(0x0c);
+          w.leb(d + 3 + (K - k - 1) + 2);
         }
-        o.push(0x0b);
-        return o;
+        w.byte(0x0b);
       };
-      bodies.push(rewrite(mods[k].body, mapCall(mods[k]), direct ? jmp : null, regLocals ? REG : -1));
+      rewrite(bodies, mem, mods[k].body, mods[k].bodyEnd, mods[k].callMap, direct ? jmp : null, regLocals ? REG : -1);
+      at.push(bodies.n);
     }
     // The function:
     //   locals: as a TB, then RES TBL TRUST INFO (i32), then R0-R13 (i64, regLocals)
@@ -430,127 +527,165 @@ Module.webpodTbRegions = (() => {
     //                TRUST = 0, br $loop
     // A member is registered for this region if its export slot points to an instance_info whose
     // tb is the member and whose region is regionId: another module may have replaced it.
-    const d = [];
-    leb(d, bl.groups.length + 1 + (regLocals ? 1 : 0));
-    for (const [c, t] of bl.groups) {
-      leb(d, c);
-      d.push(t);
+    const d = fn;
+    d.n = 0;
+    d.leb(decl.length / 2 + 1 + (regLocals ? 1 : 0));
+    for (let i = 0; i < decl.length; i += 2) {
+      d.leb(decl[i]);
+      d.byte(decl[i + 1]);
     }
-    d.push(4, 0x7f);
-    if (regLocals) d.push(REGS, 0x7e);
-    d.push(0x20, 0, 0x28, 2, TB_PTR_OFF, 0x21);
-    leb(d, TBL);
-    d.push(0x41, 1, 0x21);
-    leb(d, TRUST);
-    d.push(0x03, 0x40, 0x02, 0x40, 0x02, 0x40);
-    for (let k = 0; k < K; k++) d.push(0x02, 0x40);
+    d.byte(4);
+    d.byte(0x7f);
+    if (regLocals) {
+      d.byte(REGS);
+      d.byte(0x7e);
+    }
+    d.list(LOAD_TB_PTR);
+    d.byte(0x21);
+    d.leb(TBL);
+    d.byte(0x41);
+    d.byte(1);
+    d.byte(0x21);
+    d.leb(TRUST);
+    d.byte(0x03);
+    d.byte(0x40);
+    d.byte(0x02);
+    d.byte(0x40);
+    d.byte(0x02);
+    d.byte(0x40);
     for (let k = 0; k < K; k++) {
-      d.push(0x20);
-      leb(d, TBL);
-      d.push(0x41);
-      sleb(d, tbs[k]);
-      d.push(0x46, 0x04, 0x40);
+      d.byte(0x02);
+      d.byte(0x40);
+    }
+    for (let k = 0; k < K; k++) {
+      d.byte(0x20);
+      d.leb(TBL);
+      d.byte(0x41);
+      d.sleb(tbs[k]);
+      d.list(IF_EQ);
       // inside if (TBL == tbs[k]) and if (!TRUST): $exit is K + 2 out
-      d.push(0x20);
-      leb(d, TRUST);
-      d.push(0x45, 0x04, 0x40, 0x20);
-      leb(d, TBL);
-      d.push(0x28, 2);
-      leb(d, exportOff);
-      d.push(0x22);
-      leb(d, INFO);
-      d.push(0x45, 0x0d);
-      leb(d, K + 2);
-      d.push(0x20);
-      leb(d, INFO);
-      d.push(0x28, 2, 0, 0x20);
-      leb(d, TBL);
-      d.push(0x47, 0x0d);
-      leb(d, K + 2);
-      d.push(0x20);
-      leb(d, INFO);
-      d.push(0x28, 2, 8, 0x41);
-      sleb(d, regionId);
-      d.push(0x47, 0x0d);
-      leb(d, K + 2);
-      d.push(0x0b, 0x0c);
-      leb(d, k + 1);
-      d.push(0x0b);
+      d.byte(0x20);
+      d.leb(TRUST);
+      d.list(IF_NOT);
+      d.leb(TBL);
+      d.byte(0x28);
+      d.byte(2);
+      d.leb(exportOff);
+      d.byte(0x22);
+      d.leb(INFO);
+      d.byte(0x45);
+      d.byte(0x0d);
+      d.leb(K + 2);
+      d.byte(0x20);
+      d.leb(INFO);
+      d.list(LOAD_TB);
+      d.leb(TBL);
+      d.byte(0x47);
+      d.byte(0x0d);
+      d.leb(K + 2);
+      d.byte(0x20);
+      d.leb(INFO);
+      d.list(LOAD_REGION);
+      d.sleb(regionId);
+      d.byte(0x47);
+      d.byte(0x0d);
+      d.leb(K + 2);
+      d.byte(0x0b);
+      d.byte(0x0c);
+      d.leb(k + 1);
+      d.byte(0x0b);
     }
-    d.push(0x0c);
-    leb(d, K);
+    d.byte(0x0c);
+    d.leb(K);
     for (let k = 0; k < K; k++) {
-      d.push(0x0b);
+      d.byte(0x0b);
       if (regLocals) {
         for (let g = 0; g < REGS; g++) {
-          d.push(0x42, 0x00, 0x21);
-          leb(d, REG + g);
+          d.byte(0x42);
+          d.byte(0x00);
+          d.byte(0x21);
+          d.leb(REG + g);
         }
       }
-      d.push(0x02, 0x7f);
-      for (const x of bodies[k]) d.push(x);
-      d.push(0x21);
-      leb(d, RES);
-      d.push(0x0c);
-      leb(d, K - k);
+      d.byte(0x02);
+      d.byte(0x7f);
+      d.copy(bodies.a, at[k], at[k + 1]);
+      d.byte(0x21);
+      d.leb(RES);
+      d.byte(0x0c);
+      d.leb(K - k);
     }
-    d.push(0x0b, 0x20);
-    leb(d, RES);
-    d.push(0x0f, 0x0b);
-    d.push(0x20, 0, 0x28, 2, UNWINDING_OFF, 0x41, 1, 0x46, 0x04, 0x40, 0x20);
-    leb(d, RES);
-    d.push(0x0f, 0x0b);
-    d.push(0x20, 0, 0x28, 2, TB_PTR_OFF, 0x22);
-    leb(d, TBL);
-    d.push(0x45, 0x04, 0x40, 0x20);
-    leb(d, RES);
-    d.push(0x0f, 0x0b);
-    d.push(0x41, 0, 0x21);
-    leb(d, TRUST);
-    d.push(0x0c, 0, 0x0b, 0x20);
-    leb(d, RES);
-    d.push(0x0b);
-    // the module
-    const out = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
-    const section = (id, body) => {
-      out.push(id);
-      leb(out, body.length);
-      for (const x of body) out.push(x);
+    d.byte(0x0b);
+    d.byte(0x20);
+    d.leb(RES);
+    d.byte(0x0f);
+    d.byte(0x0b);
+    d.list(IF_UNWINDING);
+    d.leb(RES);
+    d.byte(0x0f);
+    d.byte(0x0b);
+    d.list(LOAD_TB_PTR);
+    d.byte(0x22);
+    d.leb(TBL);
+    d.list(IF_NOT);
+    d.leb(RES);
+    d.byte(0x0f);
+    d.byte(0x0b);
+    d.byte(0x41);
+    d.byte(0);
+    d.byte(0x21);
+    d.leb(TRUST);
+    d.list(BR_LOOP);
+    d.leb(RES);
+    d.byte(0x0b);
+    // the module: each section's contents go to scratch first, for their size
+    const o = out;
+    o.n = 0;
+    o.list(MAGIC);
+    const section = (id) => {
+      o.byte(id);
+      o.leb(scratch.n);
+      o.copy(scratch.a, 0, scratch.n);
+      scratch.n = 0;
     };
-    const name = (o, s) => {
-      leb(o, s.length);
-      for (let i = 0; i < s.length; i++) o.push(s.charCodeAt(i));
+    const name = (w, s) => {
+      w.leb(s.length);
+      for (let i = 0; i < s.length; i++) w.byte(s.charCodeAt(i));
     };
-    let s = [];
-    leb(s, types.length);
-    for (const t of types) for (const x of t) s.push(x);
-    section(1, s);
-    s = [];
-    leb(s, 1 + helperTable.length);
+    const s = scratch;
+    s.n = 0;
+    s.leb(types.length / 2);
+    for (let i = 0; i < types.length; i += 2) s.copy(mem, types[i], types[i + 1]);
+    section(1);
+    s.leb(1 + helperTable.length);
     name(s, "env");
     name(s, "buffer");
-    s.push(0x02, ...mods[0].mem);
-    helperTable.forEach((t, i) => {
+    s.byte(0x02);
+    s.copy(mem, mods[0].mem, mods[0].memEnd);
+    for (let i = 0; i < helperTable.length; i++) {
       name(s, "helper");
-      name(s, "h" + t);
-      s.push(0x00);
-      leb(s, helperType[i]);
-    });
-    section(2, s);
-    s = [1];
-    leb(s, mods[0].newType);
-    section(3, s);
-    section(6, mods[0].globals);
-    s = [1];
+      name(s, "h" + helperTable[i]);
+      s.byte(0x00);
+      s.leb(helperType[i]);
+    }
+    section(2);
+    s.byte(1);
+    s.leb(mods[0].newType);
+    section(3);
+    s.copy(mem, mods[0].globals, mods[0].globalsEnd);
+    section(6);
+    s.byte(1);
     name(s, "start");
-    s.push(0x00);
-    leb(s, helperTable.length);
-    section(7, s);
-    s = [1];
-    leb(s, d.length);
-    for (const x of d) s.push(x);
-    section(10, s);
-    return { bytes: new Uint8Array(out), helperTable, kept: K, gotoSites, directSites };
+    s.byte(0x00);
+    s.leb(helperTable.length);
+    section(7);
+    // the code section, without a copy of the function through scratch
+    o.byte(10);
+    o.leb(1 + lebSize(d.n) + d.n);
+    o.byte(1);
+    o.leb(d.n);
+    o.copy(d.a, 0, d.n);
+    return { bytes: o.a.subarray(0, o.n), helperTable, kept: K, gotoSites, directSites };
   };
 
   return { merge };

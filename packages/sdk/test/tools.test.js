@@ -45,8 +45,8 @@ test("pod.tools: wpm's errors, which of no tool, an image without wpm", async ()
   await assert.rejects(pod.tools.list(), (e) => e instanceof WebPodError && e.code === "UNSUPPORTED");
 });
 
-test("BootOptions.tools: launchers registered at boot (wpm install --lazy)", async () => {
-  const locks = [{ name: pkg.name, version: pkg.version, integrity: "sha512-x", commands: ["git"] }];
+test("BootOptions.tools: launchers registered at boot (wpm install --lazy), their low commands too", async () => {
+  const locks = [{ name: pkg.name, version: pkg.version, integrity: "sha512-x", commands: ["git"] }, { name: "@webpodjs/tool-coreutils", version: "0.13.0-wp.1", integrity: "sha512-y", commands: ["ls", "sha256sum"], low: ["ls"] }];
   const { backend, calls } = wpmBackend(([op]) => ({ stdout: JSON.stringify({ [op]: [{ ...pkg, lazy: "sha512-x" }] }) }));
   await Pod.boot({ backend, tools: locks });
   assert.deepEqual(calls, [{ args: ["install", "--lazy", JSON.stringify(locks), "--json"], cwd: "/workspace" }]);

@@ -424,6 +424,13 @@ async function run() {
   await fs.settle();
   await replayQ;
   const within = (p, ms) => Promise.race([p, new Promise((res) => setTimeout(() => res("timeout"), ms))]);
+  // The guest's replays of what a host just made, done: their events come in their own time (on WebKit often after
+  // the settle and the queue awaited above them), and a delete under a directory whose replay has it renamed away is
+  // reported at that name (te.~wp/f), its own replay then failing to make the path again.
+  const replaysDone = async (paths) => {
+    for (let i = 0; i < 200 && !paths.every((p) => replayed.some((x) => x.path === p && !x.deleted)); i++) await new Promise((res) => setTimeout(res, 15));
+    await replayQ;
+  };
   const holdFor = (path) => {
     let made;
     const at = new Promise((res) => (made = res));
@@ -436,7 +443,7 @@ async function run() {
   }
   await hx(h1, [p9(72, 504, u32(0), "td3", u32(0o755), u32(0xffffffff))]);
   await fs.settle();
-  await replayQ;
+  await replaysDone(["/workspace/td1", "/workspace/td1/f", "/workspace/td2", "/workspace/td2/f", "/workspace/td3"]);
   let madeAt = holdFor("/workspace/td1/f");
   rep = await hx(h1, [p9(110, 510, u32(0), u32(71), u16(1), "td1"), p9(76, 511, u32(71), "f", u32(0)), p9(120, 512, u32(71))]);
   let tMade = await within(madeAt, 3000);
@@ -463,7 +470,7 @@ async function run() {
     p9(14, 542, u32(80), "f", u32(0o102), u32(0o644), u32(0xffffffff)), p9(120, 543, u32(80)), p9(110, 544, u32(0), u32(81), u16(1), "te"),
     p9(14, 545, u32(81), "g", u32(0o102), u32(0o644), u32(0xffffffff)), p9(120, 546, u32(81))]);
   await fs.settle();
-  await replayQ;
+  await replaysDone(["/workspace/te", "/workspace/te/f", "/workspace/te/g"]);
   madeAt = holdFor("/workspace/te/f");
   rep = await hx(h1, [p9(110, 550, u32(0), u32(82), u16(1), "te"), p9(76, 551, u32(82), "f", u32(0)), p9(120, 552, u32(82))]);
   tMade = await within(madeAt, 3000);
@@ -498,7 +505,7 @@ async function run() {
   deleteHold = { ms: 300, slow: 48, onSend: (p) => p === "/workspace/te/h" && sent() };
   await hx(h1, [p9(110, 580, u32(0), u32(87), u16(1), "te"), p9(14, 581, u32(87), "h", u32(0o102), u32(0o644), u32(0xffffffff)), p9(120, 582, u32(87))]);
   await fs.settle();
-  await replayQ;
+  await replaysDone(["/workspace/te/h"]);
   rep = await hx(h1, [p9(110, 583, u32(0), u32(88), u16(1), "te"), p9(76, 584, u32(88), "h", u32(0)), p9(120, 585, u32(88))]);
   await within(sentAt, 3000);
   let raced = await within(hx(h1, [p9(110, 586, u32(0), u32(89), u16(2), "te", "h"), p9(12, 587, u32(89), u32(0o1001)),
@@ -560,6 +567,24 @@ async function run() {
   check("a session attached again under the same name starts empty", ecode(rep[0]) === 9, rep.map((m) => [m[4], ecode(m)]));
   await wk.request({ type: "detach", client: "h1" }, (m) => m.client === "h1");
   await wk.request({ type: "detach", client: "h2" }, (m) => m.client === "h2");
+  // Host sessions one after another (a host process's each): what their pumps waited on goes with them. A wait
+  // left pending kept each session's rings while the Worker lived, and Chromium had no room for an ArrayBuffer after
+  // about 2700 of the SDK's 4 MiB ones.
+  {
+    const RING = 2 << 20;
+    let made = 0, failed = null;
+    for (let i = 0; i < 3000; i++) {
+      let memory;
+      try { memory = new SharedArrayBuffer(2 * (256 + RING) + 64); } catch (e) { failed = i + ": " + e; break; }
+      initRing(memory, 0, RING);
+      initRing(memory, 256 + RING, RING);
+      const a = await wk.request({ type: "attach", id: "webpod-ws", client: "hs", memory, fromEngine: 0, toEngine: 256 + RING }, (m) => m.client === "hs");
+      const d = await wk.request({ type: "detach", client: "hs" }, (m) => m.client === "hs");
+      if (a.type !== "ready" || d.type !== "detached") { failed = i + ": " + JSON.stringify([a, d]); break; }
+      made++;
+    }
+    check("host sessions attached and detached 3000 times: their rings are not kept", made === 3000 && !failed, { made, failed });
+  }
   await fs.settle();
   await replayQ;
   for (const n of ["moved.txt", "frompage.txt", "rootonly.txt", ...[...Array(10).keys()].flatMap((i) => [`gc${i}`, `hc${i}`])]) await fs.rm(`/workspace/${n}`);
@@ -1070,6 +1095,7 @@ async function run() {
   await wk.request({ type: "stop" }, (m) => m.type === "stopped");
   wk.w.terminate();
   await hostShares(image, wsPersistent);
+  await storageStalls(image, wsPersistent);
   return { ok: checks.every((x) => x.ok), crossOriginIsolated, workspace: wsPersistent ? "opfs" : "memory", timings, checks, logs: wk.logs };
 }
 
@@ -1171,6 +1197,67 @@ async function hostShares(image, opfs) {
   check("shares: past webpod-tmp's maxBytes a write is ENOSPC; statfs reports its size", codes.join() === "ok,ok,ok,ok,28" && blocks === 64, { codes, blocks });
   await lw.request({ type: "stop" }, (m) => m.type === "stopped");
   lw.w.terminate();
+}
+
+// The site's storage not answering: test/stall-worker.js makes some of its calls never settle. Init opens
+// in memory at once, says why and what to do; a call that stops answering later is reported.
+async function storageStalls(image, opfs) {
+  const start = async (hang, podId, storageTimeoutMs = 300) => {
+    const wk = startWorker(`/test/stall-worker.js?hang=${hang}`);
+    const seen = [];
+    wk.w.addEventListener("message", ({ data }) => {
+      if (data.type === "step" || data.type === "storage-stalled") seen.push(data);
+    });
+    const t0 = performance.now();
+    const init = { type: "init", podId, imageUrl: "/fixture/root.img", dataSize: 64 << 20, workspace: { msize: 65536 }, storageTimeoutMs };
+    const vol = await wk.request(init, (m) => m.type === "volumes" || m.type === "error");
+    return { wk, vol, seen, ms: Math.round(performance.now() - t0) };
+  };
+  const warned = (wk, re) => wk.logs.some((l) => l.level === "warn" && re.test(l.text));
+  const ecode = (m) => (m[4] === 7 ? new DataView(m.buffer, m.byteOffset).getUint32(7, true) : 0);
+  const cases = [["getDirectory", /OPFS/], ["lock", /Web Locks \(the lock webpod:/]];
+  // The chunk cache's directory: only where OPFS works (Playwright's WebKit without a profile has none).
+  if (opfs) cases.push(["dir:webpod-chunks", /OPFS getDirectoryHandle\("webpod-chunks"\) did not answer/]);
+  for (const [hang, what] of cases) {
+    const { wk, vol, seen, ms } = await start(hang, `e2e-stall-${hang.replace(/\W/g, "")}`);
+    check(`storage stalled (${hang}): init answers within a second or two, the disks and the workspace in memory`,
+      vol.type === "volumes" && vol.ephemeral?.data === "stalled" && vol.ephemeral?.workspace === "stalled" && ms < 3000, { vol, ms });
+    check(`storage stalled (${hang}): a warning names the call and says what to do`, warned(wk, what) && warned(wk, /clearing the site's data in the browser's settings fixes it/), wk.logs);
+    check(`storage stalled (${hang}): init says its steps`, seen.some((m) => m.type === "step" && m.text === "init: volumes") && !seen.some((m) => m.type === "storage-stalled"), seen);
+    if (vol.type !== "volumes") {
+      wk.w.terminate();
+      continue;
+    }
+    // The pod works, in this tab only: its image is read, its data disk and its workspace are served.
+    const r = rings();
+    for (const [n, d] of [[0, { serial: "webpod-root" }], [1, { serial: "webpod-data" }], [2, { id: "webpod-ws" }]]) {
+      await wk.request({ type: "attach", ...d, ...r.dev(n) }, (m) => m.type === "ready" || m.type === "error");
+    }
+    const block = new Uint8Array(4096).fill(0x6b);
+    const c = (await exchange(r.dev(0), [blk(1, 0, 8, 4096)])).concat(await exchange(r.dev(1), [blk(2, 1, 64, 4096, block), blk(3, 0, 64, 4096)])).map(completion);
+    const rep = await exchange(r.dev(2), [p9(100, 0xffff, u32(65536), "9P2000.L"), p9(104, 1, u32(0), u32(0xffffffff), "root", "", u32(0)),
+      p9(110, 2, u32(0), u32(1), u16(0)), p9(14, 3, u32(1), "f.txt", u32(0o102), u32(0o644), u32(0)), p9(118, 4, u32(1), u64(0), u32(2), enc.encode("ok"))]);
+    check(`storage stalled (${hang}): the root disk, the data disk and the workspace work in memory`,
+      c.every((x) => x.status === 0) && c[0].data.every((b, i) => b === image[4096 + i]) && c[2].data.every((b) => b === 0x6b) && rep.every((m) => ecode(m) === 0),
+      { blk: c.map((x) => x.status), p9: rep.map((m) => [m[4], ecode(m)]) });
+    const snap = await wk.request({ type: "snapshot", name: "s" }, (m) => m.type === "snapshot" || m.type === "error");
+    check(`storage stalled (${hang}): snapshots are refused, saying why`, snap.type === "error" && /snapshots need the site's storage/.test(snap.message), snap);
+    wk.w.terminate();
+  }
+  if (!opfs) return;
+  // After init: a call that does not answer is reported once (a warning, storage-stalled), naming it.
+  const { wk, vol, seen } = await start("", "e2e-stall-late", 500);
+  check("storage stalled later: init itself is not", vol.type === "volumes" && vol.ephemeral?.data === "" && vol.ephemeral?.workspace === "", vol);
+  wk.w.postMessage({ type: "t307-hang" });
+  wk.w.postMessage({ type: "snapshot", name: "s" });
+  for (let i = 0; i < 40 && !seen.some((m) => m.type === "storage-stalled"); i++) await new Promise((res) => setTimeout(res, 100));
+  await new Promise((res) => setTimeout(res, 600));
+  const stalled = seen.filter((m) => m.type === "storage-stalled");
+  const warnings = wk.logs.filter((l) => l.level === "warn" && /^storage: /.test(l.text));
+  check("storage stalled later: reported (the call, for how long, what to do), and warned of once", stalled.length >= 1 &&
+    stalled.every((m) => /^OPFS /.test(m.what) && m.ms >= 1000 && /clearing the site's data/.test(m.advice)) && new Set(stalled.map((m) => m.what)).size === stalled.length &&
+    warnings.length === 1 && /^storage: OPFS .* has not answered for \d/.test(warnings[0].text), { stalled, warnings });
+  wk.w.terminate();
 }
 
 // JavaScriptCore's DOMExceptions have an empty stack: their message then.

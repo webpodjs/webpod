@@ -27,7 +27,7 @@ try {
   // node-fast's webpod-tmp share (fs-cp-mounts).
   // tree: wpm (dist/wpm/) where the npm tree has it, /usr/local/lib/node_modules/@webpodjs/wpm (the tools-* cases).
   const tree = await wpmTree();
-  const create = (network) => createHost({ files, dirs, network, tree, options: debug ? { debug } : null, cpus: 3, tmp: true });
+  const create = (network, missingAssets) => createHost({ files, dirs, network, tree, options: debug ? { debug } : null, cpus: 3, tmp: true, missingAssets });
   // A case's podCa: the pod's CA file in its processes' starts, as the SDK's controller hands it over (rootFiles), on a
   // SharedArrayBuffer.
   const ca = new TextEncoder().encode("-----BEGIN CERTIFICATE-----\nthe harness's pod CA\n-----END CERTIFICATE-----\n"), caShared = new Uint8Array(new SharedArrayBuffer(ca.length));
@@ -46,17 +46,21 @@ try {
   const hosts = new Map([[undefined, host0]]);
   const results = [];
   for (const c of list) {
-    if (!hosts.has(c.network)) hosts.set(c.network, await create(networks[c.network]));
-    const host = hosts.get(c.network);
+    // A case's missingAssets (chunk-missing): a pod of its own whose page has not got those files.
+    const key = c.missingAssets ? "missing " + c.missingAssets.join(",") : c.network;
+    if (!hosts.has(key)) hosts.set(key, await create(networks[c.network], c.missingAssets));
+    const host = hosts.get(key);
     // sessions: the 9P sessions its processes left open (each ends with its process).
     const open0 = c.sessions !== undefined ? await host.sessions() : 0;
     host.setRootFiles(c.podCa ? caFiles : null);
-    const running = host.run({ argv: ["/usr/local/bin/node", ...c.args], env: c.env, cwd: "/workspace/" + c.name, stdin: c.stdin ?? null, shim: c.shim ?? null });
+    // maxRequests: the 9P requests its processes make at most.
+    const req0 = c.maxRequests !== undefined ? await host.requests() : 0;
+    const running = host.run({ argv: ["/usr/local/bin/node", ...c.args], env: c.env, cwd: "/workspace/" + c.name, stdin: c.stdin ?? null, shim: c.shim ?? null, timeoutMs: c.timeoutMs });
     const page = c.page ? pageSteps(host, c.page) : null;
     const t0 = host.traces.length;
     const r = await running;
     // live: the Workers its processes left running (a child ends with its parent, a detached one does not).
-    results.push({ name: c.name, ...r, live: host.live(), ...(page ? { page: await page } : {}), ...(debug ? { traces: host.traces.slice(t0) } : {}), ...(c.sessions !== undefined ? { sessions: (await host.sessions()) - open0 } : {}) });
+    results.push({ name: c.name, ...r, live: host.live(), ...(page ? { page: await page } : {}), ...(debug ? { traces: host.traces.slice(t0) } : {}), ...(c.sessions !== undefined ? { sessions: (await host.sessions()) - open0 } : {}), ...(c.maxRequests !== undefined ? { requests: (await host.requests()) - req0 } : {}) });
     out.textContent = results.map((x) => x.name + " " + x.code + " " + x.ms + " ms").join("\n");
   }
   for (const h of hosts.values()) h.close();

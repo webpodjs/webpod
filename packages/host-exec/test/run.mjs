@@ -43,11 +43,16 @@ const args = process.argv.slice(2);
 function check(c, r) {
   const errs = [];
   // A case that falls back (shim bridge): rerun as expected instead of an exit code.
-  if (c.fallback) { if (r.fallback?.rerun !== c.fallback.rerun) errs.push("fallback " + JSON.stringify(r.fallback ?? null) + ", expected rerun " + c.fallback.rerun); }
+  if (c.fallback) {
+    if (r.fallback?.rerun !== c.fallback.rerun) errs.push("fallback " + JSON.stringify(r.fallback ?? null) + ", expected rerun " + c.fallback.rerun);
+    else if (c.fallback.reason && !c.fallback.reason.test(r.fallback.reason ?? "")) errs.push("fallback reason " + JSON.stringify(r.fallback.reason) + ", expected " + c.fallback.reason);
+  }
   else if (r.code !== (c.code ?? 0)) errs.push("exit code " + r.code + (r.signal ? " (" + r.signal + ")" : "") + ", expected " + (c.code ?? 0));
   if (c.stdout !== undefined && r.stdout !== c.stdout) errs.push("stdout " + JSON.stringify(r.stdout) + ", expected " + JSON.stringify(c.stdout));
   if (c.pageOut !== undefined && r.page !== c.pageOut) errs.push("page " + JSON.stringify(r.page) + ", expected " + JSON.stringify(c.pageOut));
   if (c.sessions !== undefined && r.sessions !== c.sessions) errs.push("9P sessions left open " + r.sessions + ", expected " + c.sessions);
+  // (host mode only: natively there is no 9P)
+  if (c.maxRequests !== undefined && r.requests !== undefined && r.requests > c.maxRequests) errs.push("9P requests " + r.requests + ", expected " + c.maxRequests + " at most");
   // (a process's children end with it, but detached ones: a Worker left running is one that did not end)
   if (r.live?.workers) errs.push("Workers left running: " + r.live.running.join(", "));
   // events: these of the Worker's messages, in this order (others may come between); absent: types never sent.

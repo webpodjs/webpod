@@ -29,6 +29,9 @@ for (const name of ["node", "node-fast"]) {
   if (!existsSync(imageFile)) continue;
   const image = readFileSync(imageFile, "utf8").split("\n").map((l) => l.trim()).find((l) => l && !l.startsWith("#"));
   if (image !== pin.image) throw new Error("images/" + name + "/source is " + image + ", node-version.json pins " + pin.image + " (node v" + pin.version + "): bump them together");
+  // What a prebuilt addon links against in the guest (src/guest-abi.js) is that image's.
+  const abiImage = /^export const GUEST_IMAGE = "([^"]*)";$/m.exec(readFileSync(join(here, "src/guest-abi.js"), "utf8"))?.[1];
+  if (abiImage !== image) throw new Error("src/guest-abi.js is of " + abiImage + ", images/" + name + "/source is " + image + ": node scripts/guest-abi.mjs " + image + " <its root>");
   // The read-only tree's platform files are that image's (src/guest-files.js).
   const filesImage = /^export const GUEST_FILES_IMAGE = "([^"]*)";$/m.exec(readFileSync(join(here, "src/guest-files.js"), "utf8"))?.[1];
   if (filesImage !== image) throw new Error("src/guest-files.js is of " + filesImage + ", images/" + name + "/source is " + image + ": node scripts/guest-files.mjs " + image + " <its root>");
@@ -114,16 +117,16 @@ for (const d of ["acorn/acorn/dist/acorn.js", "acorn/acorn-walk/dist/walk.js", "
 }
 writeFileSync(join(dist, "node-lib.json"), JSON.stringify(lib));
 
-// 3. Third-party code the bindings use: pako's port of zlib (internalBinding('zlib')) and llhttp as wasm, the
-// build undici ships inside Node (internalBinding('http_parser')).
+// 3. Third-party code the bindings use: pako's port of zlib (internalBinding('zlib'): the chunk "pako", below) and
+// llhttp as wasm, the build undici ships inside Node (internalBinding('http_parser')).
 const pako = join(createRequire(import.meta.url).resolve("pako/package.json"), "..");
-let vendor = "const pakoZlib = (() => {\nconst defs = {\n";
+let pakoChunk = "const defs = {\n";
 for (const n of ["adler32", "crc32", "constants", "messages", "zstream", "gzheader", "inffast", "inftrees", "inflate", "trees", "deflate"]) {
-  vendor += JSON.stringify("./" + n) + ": function (module, exports, require) {\n" + readFileSync(join(pako, "lib/zlib", n + ".js"), "utf8") + "\n},\n";
+  pakoChunk += JSON.stringify("./" + n) + ": function (module, exports, require) {\n" + readFileSync(join(pako, "lib/zlib", n + ".js"), "utf8") + "\n},\n";
 }
-vendor += "};\nconst cache = {};\nconst req = (id) => { if (!cache[id]) { const m = { exports: {} }; cache[id] = m; defs[id](m, m.exports, req); } return cache[id].exports; };\n";
-vendor += "return { inflate: req('./inflate'), deflate: req('./deflate'), ZStream: req('./zstream'), crc32: req('./crc32'), messages: req('./messages') };\n})();\n";
-vendor += "const llhttpWasmBase64 = " + JSON.stringify(readFileSync(join(src, "deps/undici/src/lib/llhttp/llhttp.wasm")).toString("base64")) + ";\n";
+pakoChunk += "};\nconst cache = {};\nconst req = (id) => { if (!cache[id]) { const m = { exports: {} }; cache[id] = m; defs[id](m, m.exports, req); } return cache[id].exports; };\n";
+pakoChunk += "return { inflate: req('./inflate'), deflate: req('./deflate'), ZStream: req('./zstream'), crc32: req('./crc32'), messages: req('./messages') };\n";
+let vendor = "const llhttpWasmBase64 = " + JSON.stringify(readFileSync(join(src, "deps/undici/src/lib/llhttp/llhttp.wasm")).toString("base64")) + ";\n";
 // zlib's inflate and SHA-512 as wasm (scripts/wasm-codecs.mjs): without them impl-zlib.js / impl-crypto.js use pako
 // and the JS SHA-512, about 0.5 s more of an npm install. WEBPOD_HOST_EXEC_STRICT=1 fails without them.
 const codecs = await wasmCodecs();
@@ -137,30 +140,20 @@ vendor += "const zlibInflateWasm = " + b64(codecs.zlib) + ";\nconst sha512Wasm =
 
 // 4. host-node.js: the binding sources in one classic script (their imports are the shared scope).
 const strip = (s) => s.replace(/^export /gm, "").replace(/^import .*$/gm, "");
-const part = (f, block) => (block ? "{\n" : "") + strip(readFileSync(join(here, "src", f), "utf8")) + (block ? "\n}" : "");
+const mainFiles = new Set();
+const part = (f, block) => (mainFiles.add(f), (block ? "{\n" : "") + strip(readFileSync(join(here, "src", f), "utf8")) + (block ? "\n}" : ""));
 const impls = ["buffer", "fs", "misc", "vm", "types", "url", "os", "esm", "encoding", "crypto", "net", "http", "zlib", "proc", "messaging", "serdes", "worker", "signal", "tty", "fsevent", "napi", "wasi", "sqlite", "inspector", "acf", "udp"];
 // 's WASI preview1 runner (node:wasi, impl-wasi.js) on the process's VFS (wasi-vfs.js); the substitutes' table.
 const wasi = "const WasiPreview1 = (() => {\n" + part("wasi-preview1.js") + "\nreturn { createWasi, WasiExit };\n})();\n" + part("wasi-vfs.js") + "\n";
 // The await rewrite's scan (acf-scan.js) and the ES module one on its tokens, their state their own.
-const acfScan = "const { acfScan, esmScan } = (() => {\n" + part("acf-scan.js") + "\nreturn { acfScan, esmScan };\n})();\n";
+const acfScan = "const { acfScan, esmScan, esmSyncScan } = (() => {\n" + part("acf-scan.js") + "\nreturn { acfScan, esmScan, esmSyncScan };\n})();\n";
 // The file locks of host processes (host-lock.js: SQLite's and lmdb's; their owner's name, which WASI programs get:
-// impl-wasi.js); SQLite's wasm instance of a process (sqlite-wasm.js: node:sqlite's, impl-sqlite.js, and
-// better-sqlite3's binding, impl-better-sqlite3.js, which process.dlopen loads: impl-napi.js), their names their own.
+// impl-wasi.js); SQLite's wasm instance of a process (sqlite-wasm.js: node:sqlite's, impl-sqlite.js, and the chunks
+// better-sqlite3's and node-sqlite3's), their names their own.
 const sqliteParts = "const { hostLocks, lockOwner } = (() => {\n" + part("host-lock.js") + "\nreturn { hostLocks, lockOwner };\n})();\n"
-  + "const sqliteWasm = (() => {\n" + part("sqlite-wasm.js") + "\nreturn sqliteWasm;\n})();\n"
-  + "const betterSqlite3Binding = (() => {\n" + part("impl-better-sqlite3.js") + "\nreturn betterSqlite3Binding;\n})();\n"
-  // lmdb's binding (impl-lmdb.js), which process.dlopen loads too.
-  + "const lmdbBinding = (() => {\n" + part("impl-lmdb.js") + "\nreturn lmdbBinding;\n})();\n"
-  // parcel's fs-search, hash and source-map bindings (impl-parcel.js), the same.
-  + "const { parcelFsSearchBinding, parcelHashBinding, parcelSourceMapBinding } = (() => {\n" + part("impl-parcel.js") + "\nreturn { parcelFsSearchBinding, parcelHashBinding, parcelSourceMapBinding };\n})();\n"
-  // sharp 0.32's binding on @img/sharp-wasm32's (impl-sharp.js).
-  + "const { SHARP_WASM_VERSION, SHARP_WASM_RUNTIME, sharp032Binding } = (() => {\n" + part("impl-sharp.js") + "\nreturn { SHARP_WASM_VERSION, SHARP_WASM_RUNTIME, sharp032Binding };\n})();\n"
-  // bcrypt's and argon2's bindings (impl-password-hash.js), which process.dlopen loads too.
-  + "const { bcryptBinding, argon2Binding } = (() => {\n" + part("impl-password-hash.js") + "\nreturn { bcryptBinding, argon2Binding };\n})();\n"
-  // node-sqlite3's binding (impl-node-sqlite3.js), on the same instance.
-  + "const nodeSqlite3Binding = (() => {\n" + part("impl-node-sqlite3.js") + "\nreturn nodeSqlite3Binding;\n})();\n";
-// @electron-internal/extract-zip's binding (impl-extract-zip.js, which process.dlopen loads), its names its own.
-const extractZip = "const extractZipBinding = (() => {\n" + part("impl-extract-zip.js") + "\nreturn extractZipBinding;\n})();\n";
+  + "const sqliteWasm = (() => {\n" + part("sqlite-wasm.js") + "\nreturn sqliteWasm;\n})();\n";
+// Whether the guest's node loads a prebuilt addon (guest-elf.js, its table guest-abi.js: process.dlopen asks).
+const guestAbi = "const guestLoads = (() => {\n" + part("guest-abi.js") + part("guest-elf.js") + "\nreturn guestLoads;\n})();\n";
 // The rewrites' cache versions (scripts/rewrite-fingerprint.mjs): what makes their output, node's acorn as it comes.
 const fingerprints = rewriteFingerprints((f) => readFileSync(join(here, "src", f), "utf8"), { acorn: readFileSync(join(src, "deps/acorn/acorn/dist/acorn.js"), "utf8"), acornWalk: readFileSync(join(src, "deps/acorn/acorn-walk/dist/walk.js"), "utf8") });
 const fingerprinted = (text) => {
@@ -170,8 +163,63 @@ const fingerprinted = (text) => {
   }
   return text;
 };
-writeFileSync(join(dist, "host-node.js"), fingerprinted("self.HostNode = (() => {\n'use strict';\n" + vendor + wasi + sqliteParts + extractZip + part("substitutes.js") + part("esm-link.js") + part("acorn-scopes.js") + part("stack-trace.js") + part("coverage.js") + part("prisma-engine.js") + part("compat.js") + part("acf-rewrite.js") + acfScan + part("acf-frame.js") + part("boot.js") + part("bindings.js") + part("impls.js") + part("impl-loop.js")
-  + impls.map((n) => part("impl-" + n + ".js", true)).join("\n") + "\nreturn { bootNode, makeBindingsFactory, impls, Loop, stackSources };\n})();\n"));
+
+// 4b. The chunks (src/lazy.js): parts of host-node.js a process loads when it first needs one, a third of what a
+// Worker would otherwise parse at its start. dist/host-node-<name>.js is a function of what its source imports (from
+// host-node.js's scope), which returns what it exports; evaluated in the global scope, it sees nothing else of
+// host-node.js. host-node.js calls lazy(name) for their exports: nothing there imports a chunk's file.
+const acornMod = await import(join(src, "deps/acorn/acorn/dist/acorn.mjs"));
+const moduleOf = (file) => {
+  const text = readFileSync(join(here, "src", file), "utf8"), imports = [], exports = [];
+  for (const n of acornMod.parse(text, { ecmaVersion: "latest", sourceType: "module" }).body) {
+    if (n.type === "ImportDeclaration") {
+      if (CHUNK_FILES.has(n.source.value.slice(2))) throw new Error("src/" + file + " imports " + n.source.value + ", another chunk: not done (lazy() it in host-node.js)");
+      for (const s of n.specifiers) {
+        if (s.type !== "ImportSpecifier" || s.imported.name !== s.local.name) throw new Error("src/" + file + ": a chunk's imports are { name } only");
+        imports.push(s.local.name);
+      }
+    } else if (n.type === "ExportNamedDeclaration" && n.declaration) {
+      const d = n.declaration;
+      for (const x of d.type === "VariableDeclaration" ? d.declarations.map((v) => v.id) : [d.id]) exports.push(x.name);
+    } else if (n.type.startsWith("Export")) throw new Error("src/" + file + ": a chunk exports its declarations only");
+  }
+  return { text: strip(text), imports, exports };
+};
+const CHUNKS = [
+  ["better-sqlite3", "impl-better-sqlite3.js"], ["node-sqlite3", "impl-node-sqlite3.js"], ["lmdb", "impl-lmdb.js"],
+  ["parcel", "impl-parcel.js"], ["sharp", "impl-sharp.js"], ["password-hash", "impl-password-hash.js"],
+  ["extract-zip", "impl-extract-zip.js"], ["prisma-engine", "prisma-engine.js"], ["coverage", "coverage.js"],
+];
+const CHUNK_FILES = new Set(CHUNKS.map(([, f]) => f));
+const chunks = [["pako", { text: pakoChunk, imports: [], exports: null }], ...CHUNKS.map(([name, f]) => [name, moduleOf(f)])];
+const chunkText = ({ text, imports, exports }) => "(function (imports) {\n'use strict';\n" + (imports.length ? "const { " + imports.join(", ") + " } = imports;\n" : "") + text + (exports ? "\nreturn { " + exports.join(", ") + " };\n" : "") + "})\n";
+const chunkImports = "{ " + chunks.map(([name, c]) => JSON.stringify(name) + ": () => ({ " + c.imports.join(", ") + " })").join(", ") + " }";
+const hostNode = fingerprinted("self.HostNode = (() => {\n'use strict';\n" + vendor + wasi + sqliteParts + guestAbi + part("substitutes.js") + part("esm-link.js") + part("acorn-scopes.js") + part("stack-trace.js") + part("lazy.js") + part("compat.js") + part("acf-rewrite.js") + acfScan + part("acf-frame.js") + part("boot.js") + part("bindings.js") + part("impls.js") + part("impl-loop.js")
+  + impls.map((n) => part("impl-" + n + ".js", true)).join("\n") + "\nreturn { bootNode, makeBindingsFactory, impls, Loop, stackSources, setChunkHost };\n})();\n").replace('"__CHUNK_IMPORTS__"', chunkImports);
+// The boundary, checked: what a chunk names of host-node.js's scope it imports (else it would be a ReferenceError, or
+// a global of that name, once the chunk is a file of its own), what it imports is there, and host-node.js imports no
+// chunk's file (it has none of their names).
+{
+  const { freeNames, functionScopeNames } = await import("./chunk-scope.mjs");
+  const parse = (code) => acornMod.parse(code, { ecmaVersion: "latest", sourceType: "script" });
+  const main = functionScopeNames(parse(hostNode).body[0].expression.right.callee);
+  for (const f of mainFiles) {
+    for (const [, from] of readFileSync(join(here, "src", f), "utf8").matchAll(/^import .* from "\.\/([^"]+)";$/gm)) {
+      if (CHUNK_FILES.has(from)) throw new Error("src/" + f + " imports ./" + from + ", a chunk: lazy(\"<name>\") it instead (src/lazy.js)");
+    }
+  }
+  for (const [name, c] of chunks) {
+    const used = [...freeNames(parse(chunkText(c)))].filter((n) => main.has(n));
+    if (used.length) throw new Error("chunk " + name + " uses " + used.join(", ") + " of host-node.js without importing it");
+    const missing = c.imports.filter((n) => !main.has(n));
+    if (missing.length) throw new Error("chunk " + name + " imports " + missing.join(", ") + ", which host-node.js has not got");
+  }
+}
+writeFileSync(join(dist, "host-node.js"), hostNode);
+for (const [name, c] of chunks) writeFileSync(join(dist, "host-node-" + name + ".js"), chunkText(c));
+// dist/host-node-chunks.json: [{ file, imports, exports }] (exports null: the chunk's own return), for the SDK's
+// HOST_CHUNKS (its test), the chunks' own test (test/chunks.test.js) and the release's check (scripts/release).
+writeFileSync(join(dist, "host-node-chunks.json"), JSON.stringify(chunks.map(([name, c]) => ({ file: "host-node-" + name + ".js", imports: c.imports, exports: c.exports }))) + "\n");
 console.log("rewrite cache versions: acf " + fingerprints.acf + ", esm " + fingerprints.esm);
 // The image's libc (process.report's header): npm installs the native optional dependencies of that one.
 writeFileSync(join(dist, "node-ref.js"), "self.NodeRef = " + JSON.stringify({ ...ref, libc: pin.libc }) + ";\n");

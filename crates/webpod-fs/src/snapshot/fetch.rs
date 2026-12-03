@@ -1,8 +1,6 @@
 //! Importing published snapshot volumes (e.g. `webpod-build snapshot` boot snapshots on a CDN)
 //! into a local store, chunk by chunk over range requests.
 
-use std::future::Future;
-use std::pin::Pin;
 use std::task::Poll;
 
 use super::store::{BlobStore, chunk_key, put_chunk};
@@ -23,7 +21,9 @@ async fn missing_chunks<S: BlobStore>(manifest: &Manifest, store: &mut S) -> Res
 }
 
 /// Runs `futs` concurrently (single-threaded: concurrent fetches in the browser).
-pub(crate) async fn join_all<F: Future>(futs: Vec<F>) -> Vec<F::Output> {
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn join_all<F: std::future::Future>(futs: Vec<F>) -> Vec<F::Output> {
+    use std::pin::Pin;
     let mut futs: Vec<Pin<Box<F>>> = futs.into_iter().map(Box::pin).collect();
     let mut out: Vec<Option<F::Output>> = futs.iter().map(|_| None).collect();
     std::future::poll_fn(|cx| {
@@ -49,9 +49,11 @@ pub(crate) async fn join_all<F: Future>(futs: Vec<F>) -> Vec<F::Output> {
 /// [`import_volume`] from the volume's pack (`.wpz`, read through `pack`): the missing chunks'
 /// pack ranges, coalesced (a fresh sparse RAM image is a few ranges, its zero chunks taking no
 /// room in the pack), up to `max_fetch` bytes each and `parallel` at a time, each through a
-/// fetcher of its own from `fetcher`. The pack's index is loaded only if a chunk is missing.
-/// `on_chunk` gets every chunk downloaded (first index, verified data), which is stored too
-/// unless `persist` is false (the caller stores it later). Returns the bytes of the ranges
+/// fetcher of its own from `fetcher`: a range is handled once it is in, the next one asked for
+/// meanwhile. The pack's index is loaded only if a chunk is missing. `on_chunk` gets every chunk
+/// downloaded (first index, verified data, whether it was stored): a range's chunks are stored
+/// when `persist()`, asked as the range arrives, says so (false: the caller stores them later).
+/// What an import cut short stored is not downloaded again. Returns the bytes of the ranges
 /// downloaded; the index's, when this loaded it, are counted in `pack.transferred()` instead.
 #[allow(clippy::too_many_arguments)]
 pub async fn import_packed<F: RangeFetcher, S: BlobStore>(
@@ -61,8 +63,8 @@ pub async fn import_packed<F: RangeFetcher, S: BlobStore>(
     store: &mut S,
     max_fetch: usize,
     parallel: usize,
-    persist: bool,
-    mut on_chunk: impl FnMut(usize, Vec<u8>),
+    mut persist: impl FnMut() -> bool,
+    mut on_chunk: impl FnMut(usize, Vec<u8>, bool),
 ) -> Result<u64> {
     let missing = missing_chunks(manifest, store).await?;
     if missing.is_empty() {
@@ -70,36 +72,50 @@ pub async fn import_packed<F: RangeFetcher, S: BlobStore>(
     }
     pack.load().await?;
     let spans = pack.spans(&missing, max_fetch as u64)?;
+    let start = |k: usize| {
+        let mut f = fetcher();
+        let (offset, len) = (spans[k].offset, spans[k].len as usize);
+        Box::pin(async move { (k, f.fetch(offset, len).await) })
+    };
+    let mut inflight: Vec<_> = (0..spans.len().min(parallel.max(1))).map(start).collect();
+    let mut next = inflight.len();
     let mut fetched = 0;
-    for group in spans.chunks(parallel.max(1)) {
-        let reads = group
-            .iter()
-            .map(|s| {
-                let mut f = fetcher();
-                async move { f.fetch(s.offset, s.len as usize).await }
-            })
-            .collect();
-        for (s, data) in group.iter().zip(join_all(reads).await) {
-            let data = data?;
-            if data.len() as u64 != s.len {
-                return Err(Error::Io(format!(
-                    "short read of pack bytes {}+{}",
-                    s.offset, s.len
-                )));
-            }
-            for &i in &s.chunks {
-                let chunk = pack.decode(i, s.offset, &data)?;
-                let h = *manifest.hash(i);
-                if hash_chunk(&chunk) != h {
-                    return Err(Error::Io(format!("chunk {i}: hash mismatch")));
+    while !inflight.is_empty() {
+        let (k, data) = std::future::poll_fn(|cx| {
+            for i in 0..inflight.len() {
+                if let Poll::Ready(v) = inflight[i].as_mut().poll(cx) {
+                    drop(inflight.swap_remove(i));
+                    return Poll::Ready(v);
                 }
-                if persist {
-                    put_chunk(store, &h, &chunk).await?;
-                }
-                on_chunk(i, chunk);
             }
-            fetched += s.len;
+            Poll::Pending
+        })
+        .await;
+        if next < spans.len() {
+            inflight.push(start(next));
+            next += 1;
         }
+        let s = &spans[k];
+        let data = data?;
+        if data.len() as u64 != s.len {
+            return Err(Error::Io(format!(
+                "short read of pack bytes {}+{}",
+                s.offset, s.len
+            )));
+        }
+        let keep = persist();
+        for &i in &s.chunks {
+            let chunk = pack.decode(i, s.offset, &data)?;
+            let h = *manifest.hash(i);
+            if hash_chunk(&chunk) != h {
+                return Err(Error::Io(format!("chunk {i}: hash mismatch")));
+            }
+            if keep {
+                put_chunk(store, &h, &chunk).await?;
+            }
+            on_chunk(i, chunk, keep);
+        }
+        fetched += s.len;
     }
     Ok(fetched)
 }
@@ -277,9 +293,10 @@ mod tests {
             &mut store,
             4 << 20,
             4,
-            true,
-            |i, d| {
+            || true,
+            |i, d, stored| {
                 assert_eq!(d, &ram[i * 65536..(i + 1) * 65536]);
+                assert!(stored);
                 seen.push(i);
             },
         ))
@@ -304,8 +321,8 @@ mod tests {
             &mut store,
             4 << 20,
             4,
-            true,
-            |_, _| {},
+            || true,
+            |_, _, _| {},
         ));
         assert_eq!(again.unwrap(), 0);
         assert!(log.borrow().is_empty());
@@ -318,8 +335,8 @@ mod tests {
             &mut store,
             1,
             2,
-            true,
-            |_, _| {},
+            || true,
+            |_, _, _| {},
         ))
         .unwrap();
         assert_eq!(log.borrow().len(), 3);
@@ -335,11 +352,89 @@ mod tests {
             &mut empty,
             4 << 20,
             4,
-            false,
-            |_, _| got += 1,
+            || false,
+            |_, _, stored| {
+                assert!(!stored);
+                got += 1;
+            },
         ))
         .unwrap();
         assert_eq!((got, empty.blobs.len()), (3, 0));
+    }
+
+    /// A fetcher of a shared blob whose reads fail from the `.2`th on (a connection cut short).
+    struct Failing(
+        std::rc::Rc<Vec<u8>>,
+        std::rc::Rc<std::cell::Cell<usize>>,
+        usize,
+    );
+
+    impl RangeFetcher for Failing {
+        async fn fetch(&mut self, offset: u64, len: usize) -> Result<Vec<u8>> {
+            let n = self.1.get();
+            self.1.set(n + 1);
+            if n >= self.2 {
+                return Err(Error::Io("connection reset".into()));
+            }
+            Ok(self.0[offset as usize..offset as usize + len].to_vec())
+        }
+    }
+
+    #[test]
+    fn ranges_stored_once_persist_says_so_are_not_downloaded_again() {
+        // Five chunks far apart in the pack's order: five ranges of one chunk each (max_fetch 1).
+        let mut ram = vec![0u8; 1 << 20];
+        for k in 0..5 {
+            ram[k * 3 * 65536..k * 3 * 65536 + 1000].fill(k as u8 + 1);
+        }
+        let m = Manifest::build(&ram, 65536).unwrap();
+        let pack = std::rc::Rc::new(crate::image::pack(&mut &ram[..], &m, 6).unwrap());
+        let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+        // The index, then ranges: the 4th range fails (reads: index, r0, r1, r2, r3).
+        let fetcher = || Failing(pack.clone(), std::rc::Rc::clone(&reads), 4);
+        let mut pf = crate::image::PackedFetcher::new(fetcher(), &m);
+        let mut store = MemoryBlobStore::default();
+        // Not the first range (a slow import stores from some point on), then every one.
+        let mut asked = 0;
+        let mut seen = Vec::new();
+        let r = block_on(import_packed(
+            &mut pf,
+            fetcher,
+            &m,
+            &mut store,
+            1,
+            1,
+            || {
+                asked += 1;
+                asked > 1
+            },
+            |i, _, stored| seen.push((i, stored)),
+        ));
+        assert!(r.is_err(), "cut short");
+        assert_eq!(seen, [(0, false), (3, true), (6, true)]);
+        assert_eq!(store.blobs.len(), 2);
+        // The next import downloads the rest only, the range that was not stored included.
+        reads.set(0);
+        let fetcher = || Failing(pack.clone(), std::rc::Rc::clone(&reads), usize::MAX);
+        let mut pf = crate::image::PackedFetcher::new(fetcher(), &m);
+        let mut again = Vec::new();
+        block_on(import_packed(
+            &mut pf,
+            fetcher,
+            &m,
+            &mut store,
+            1,
+            4,
+            || true,
+            |i, _, _| again.push(i),
+        ))
+        .unwrap();
+        again.sort();
+        assert_eq!(again, [0, 9, 12]);
+        assert_eq!(reads.get(), 4, "the index and three ranges");
+        let mut fresh = vec![0u8; ram.len()];
+        block_on(restore_ram(&m, &mut store, &mut fresh, true)).unwrap();
+        assert_eq!(fresh, ram);
     }
 
     #[test]

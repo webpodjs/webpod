@@ -27,6 +27,7 @@ pinned to commit `0ef7b4e2`.
 | `patches/0007-ctpop.patch` | `ctpop` (x86 POPCNT): the backend took the wrong operands, and the 32-bit wasm left an i32 in an i64 register (see "Guest boot") |
 | `patches/0008-jsc-gc-pressure.patch` | each TB module instantiation calls `Module.webpodJitAllocated` (`webpod-pre.js`: on JavaScriptCore, GC pressure so that evicted modules are collected; see "Browser notes") |
 | `patches/0009-mul2-i32.patch` | `mulu2_i32` / `muls2_i32` (x86's one-operand MUL / IMUL r32, EDX:EAX = EAX * r/m32) in TB modules: the backend multiplied whole registers, whose high halves are not the i32's (see "Guest boot") |
+| `patches/0010-tci-direct-i128.patch` | TCI calls the Int128 helpers (`helper_ld_i128` / `helper_st_i128`: every 128-bit guest access; cmpxchg16b's) directly too: libffi's JavaScript made garbage that JavaScriptCore does not collect in a vCPU thread (see "Browser notes") |
 | `guest/` | kernel config and patches (`guest/patches/`), initramfs `/init`, guest Dockerfile |
 | `demo/` | demo page, static server, Playwright boot test |
 
@@ -54,7 +55,9 @@ Steps:
    `vmlinux` (`guest/linux-x86_64.config`: PVH, MSI, virtio PCI/blk/net/console/rng/9p, initramfs,
    EROFS, ext4, overlayfs, FUSE/virtio-fs, vsock; notes at the end of the file; `guest/patches/*.patch`
    applied in order: `0001` makes 9p without a cache use an inode again for the same qid, so that
-   inotify works on the shared `/workspace`, docs/design/workspace-fs.md §3) and an uncompressed
+   inotify works on the shared `/workspace`, docs/design/workspace-fs.md §3; `0002` adds
+   `/proc/fs/fsnotify_watched`, the file systems something watches, which the agent reads before it
+   replays the page's changes) and an uncompressed
    `initramfs.cpio` (2.7 MB) with busybox and `mke2fs`, both static musl builds on
    Alpine, and the stripped `webpod-agent`. Both are
    reproducible (no build time/user/host in the kernel, initramfs mtimes 0 and sorted). See
@@ -171,7 +174,9 @@ log line periodically, and `window.__stats()` in the demo reads it.
 
 `{ type: "prepare", assets }` initialises the runtime ahead of boot (compile, instantiate, load the
 guest package, start the pthread pool, without running QEMU's main) and answers `prepared`; the
-following `boot` only calls main. Hot restores into a prepared Worker skip that work; most of the
+following `boot` only calls main. Either fetches the wasm (compiled as it streams in) and the guest
+package itself and reports their download as `{ type: "progress", loaded, total, done }`, by which the
+host times the boot (`docs/host-engine.md`). Hot restores into a prepared Worker skip that work; most of the
 remaining engine start variance is allocating the initial wasm memory. Boot to shell, headless Chromium: threshold 1500: 12.3 s, 2 794 modules,
 0.46 s compiling; 100: 14.4 s, 12 075 modules, 1.85 s; TCI only: 18.1 s.
 
@@ -430,7 +435,11 @@ Block path (in-memory disk, same setup): `mke2fs` on 64 MiB, 2 MiB random write,
   `ArrayBuffer` every 32, never written, so not committed; 8 MiB every 32 was not enough), and
   `jitMaxModules` defaults to 3000 there (1000 on iPhone and iPad). Playwright WebKit, `npm
   install --offline express`: 1000 modules 191 s / peak 5.1 GB, 3000 177-187 s / 5.5 GB, 5000
-  184 s / 7.2 GB (Chromium 155 s / 2.8 GB).
+  184 s / 7.2 GB (Chromium 155 s / 2.8 GB). Much of that memory was not the modules but the
+  garbage a vCPU thread made around each instantiation and in TCI, which JavaScriptCore collects
+  late in an engine thread (it counts the shared wasm memory in the thread's heap size): with it
+  gone the engine's
+  Workers hold about 0.56 GB after three `npm ci` with some 2800 live modules.
 - JavaScriptCore keeps a thread's heap access while it waits in `memory.atomic.wait` (and
   `Atomics.wait`), so a garbage collection of that thread's heap cannot end until the thread runs
   JavaScript that allocates, and the page's GC helper threads (one fewer than the cores, shared by

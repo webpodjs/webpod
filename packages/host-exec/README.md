@@ -28,7 +28,7 @@ Sockets go to the pod's net Worker (`src/net-client.js`, packages/net-worker/REA
 too: the page's connections to a listening process (pod.fetch, previews, their WebSockets) and the guest's to
 `localhost:<port>` (through the agent) reach it (step 5, "Worker protocol" below). Unix sockets connect host
 processes with each other (`src/unix-socket.js`), not with the guest's. `fs.watch` takes the FS Worker's event stream of each mount (below); `fs.watchFile` polls stat over 9P. ES modules load from blob: URLs (one of 64 KB and more rewritten once: its rewrite is kept in the ACF cache's directory as `e<n>-...`, `src/impl-esm.js`; what the rewrite changes, a module's specifiers, `import()` calls and `Function` callees (a CommonJS module's or a script's `import()` calls too), is found by a scan of its tokens, `esmScan` in `src/acf-scan.js`, about four times as fast as acorn's parse, which takes over where it cannot tell, and always with `WEBPOD_ESM_SCAN=0`; `test/esm-corpus.mjs` checks it against acorn's AST on a corpus); the Service Worker loader of design §6 replaces
-`host.importModule` / `host.moduleUrl` in `src/worker.js` later. Module graphs with cycles are unsupported until then.
+`host.importModule` / `host.moduleUrl` in `src/worker.js` later. A blob: URL cannot be part of a cycle (its text names its dependencies' blobs): a cycle's modules run on require()'s linker (below), each one from a stub blob in its place.
 
 Stacks follow V8's API on every engine (`src/stack-trace.js`). A CommonJS module is evaluated as
 `(function (exports, require, module, __filename, __dirname) { <source>\n})` named by its file (`//# sourceURL`), so its
@@ -46,7 +46,16 @@ modules would add 0.5 s).
 engine, which evaluates only asynchronously: `src/impl-esm.js` loads such a graph itself, synchronously (node's
 `importSyncForRequire`, reached through `loadESMFromCJS`). Each module is compiled to a generator whose first step
 instantiates it and whose second evaluates it; its import bindings are getters of the scope it runs in, so they are
-live. Node's rules hold: a `"module.exports"` export is what require() returns, a default export gets the
+live. What the function needs of the module's syntax (its imports and exports, `import.meta`, the assignments to the
+names it exports) comes from the same scan of its tokens, `esmSyncScan`, acorn's parse taking over where it cannot tell
+(a top-level await, say), while coverage instruments and with `WEBPOD_ESM_SCAN=0` (`test/esm-corpus.mjs` checks the
+function against the one acorn's AST makes). The modules of a cycle in an import graph, which blob: URLs cannot load,
+run this way too (`src/worker.js` finds the graph's strongly connected components on the engine's walk): linked and
+instantiated at once, each one evaluated from a stub that takes its place in the graph, which imports what the module
+imports but the edges that close the cycle, runs its body and re-exports its namespace, so the engine evaluates them
+where and in the order it would have (the rest of the graph is blobs; vite's config graph in SolidStart: 153 modules,
+a cycle of two). A cycle whose modules star-export one not of it (the stubs' exports would not be known) runs whole
+this way, its graph with it. Node's rules hold: a `"module.exports"` export is what require() returns, a default export gets the
 `__esModule` facade, a graph with top-level await is `ERR_REQUIRE_ASYNC_MODULE` before anything in it runs (a later
 `import()` loads it as usual), and a cycle through require() is `ERR_REQUIRE_CYCLE_MODULE`; the `module-sync` export
 condition and `--no-experimental-require-module` are node's lib's own. Both ways share instances: a module require()
@@ -135,9 +144,26 @@ and sha256 from nodejs.org's `SHASUMS256.txt`), then on exactly that node run `n
 and compare the binding functions it lists with ours.
 
 `dist/`: `worker.js` with its modules (`p9-vfs.js`, `pipe.js`, `spawn-route.js`, `ro-tree.js`, `guest-files.js`, `wasm-gc.js`, `mem-report.js`, `abi/`),
-`host-node.js` (the bindings, classic script), `node-lib.json` (Node's lib, 8.6 MB), `node-ref.js`, `sqlite3.wasm`,
+`host-node.js` (the bindings, classic script, 0.9 MB) and its chunks (`host-node-<name>.js`, listed in
+`host-node-chunks.json`, below), `node-lib.json` (Node's lib, 8.6 MB), `node-ref.js`, `sqlite3.wasm`,
 `brotli.wasm` and `zstd.wasm` (0.9, 0.8 and 0.5 MB, fetched for a process when it first uses one: `asset`s, below),
 `LICENSE.node` (Node's LICENSE as released) and `THIRD_PARTY_NOTICES.md`.
+
+**Chunks**: what few processes use is not in `host-node.js`, which every Worker parses at its start, but in
+files of its own that a process loads when it first needs one (`src/lazy.js`): pako (zlib's deflate; inflate is the
+wasm build), V8 coverage (`src/coverage.js`), prisma's engine script and the bindings `process.dlopen` loads (lmdb,
+better-sqlite3, node-sqlite3, parcel, sharp, bcrypt and argon2, extract-zip), 0.44 MB of the 1.3 MB. A chunk is the
+function of what its source file imports, which returns what it exports, evaluated in the global scope: it sees no
+other name of `host-node.js`. `scripts/build.mjs` (4b) checks that boundary with acorn (`scripts/chunk-scope.mjs`): a
+chunk that uses a name of `host-node.js`'s scope without importing it, imports one that is not there, or a file of
+`host-node.js` that imports a chunk's file fails the build; `test/chunks.test.js` loads each chunk alone with its
+imports only. A chunk is an `asset` (below): the page gives it, and the SDK's controller fetches every chunk ahead once
+the first Worker booted and the page is idle (not on constrained devices), so a process that first needs one offline
+has it. **The files to ship**: every `host-node-*.js` of `host-node-chunks.json`, next to `worker.js`. The npm package
+has `dist/` whole (`files`), `deploy/webpodexec-top/build.sh` copies a release's package `dist/` whole per version (an
+older version from its own release), the Vite plugin serves the package's `dist/` as `host-exec/`, and
+`scripts/release/build-assets.sh` fails a release whose package lacks one; the SDK's `HOST_CHUNKS`
+(`packages/sdk/src/host-exec/protocol.ts`) must list the same files (its test compares them).
 
 ## Tests
 
@@ -250,7 +276,9 @@ Controller -> Worker:
   controller, which reaps it so once its parent is gone (a detached child does not end with its parent). `rootFiles`
   (`[{ path, mode, data }]`, `data` a Uint8Array or a string): files of the guest's root as the controller has them,
   put over the read-only tree's for this process: the pod's CA files the SDK's controller reads from the guest (its file,
-  the system bundle, the agent's hash directory), on one SharedArrayBuffer (`readAll` copies them out).
+  the system bundle, the agent's hash directory, OpenSSL's default file), on one SharedArrayBuffer (`readAll`
+  copies them out).
+  `relay: true`: the controller relays its ports' messages to the process's other threads (`relay` below).
 - After `start`: `{ type: "signal", signal }` (a number) runs the process's handlers of that signal (`process.on`);
   `{ type: "child-exit", pid, signal }`: a node child of the process ended by another process's kill (kill-pid);
   `{ type: "resize", cols, rows }` changes the terminal's size and delivers SIGWINCH (`'resize'` on a TTY stdout);
@@ -357,15 +385,24 @@ Worker -> controller (worker_threads, `src/impl-worker.js`):
   `thread: { envPort, threadIds, bcPrefix, shareEnv? }`. Node's own JS then talks over `envPort` (LOAD_SCRIPT, the
   public port, stdio, errors); the thread's direct writes to fds 1 and 2 (`{ type: "out" }`) and its end
   (`{ type: "exit", code }`) go to `port`, the parent's.
-- `{ type: "thread-end", tid }`: the thread ended (its exit, `terminate()`): retire its Worker. The process's own
-  end ends its threads.
+- `{ type: "thread-end", tid, terminated? }`: the thread ended (its exit, `terminate()`: `terminated`): retire its
+  Worker, also one that still boots (its end came first: it is not started). The process's own end ends its threads.
+  After `terminate()` the parent's 'exit' waits until the thread's Worker no longer runs (its Web Lock, Threads
+  below).
+- `{ type: "relay", tid, msg, transfer }` (`transfer` transferred), from a Worker started with `relay: true`: a port's
+  message for thread `tid` of the same process (0: its main thread), which gets `{ type: "relay", msg }` with
+  `transfer`; when that thread is gone the sender gets it back as `{ type: "relay-bounced", msg }`. On Firefox a
+  worker_threads message with a SharedArrayBuffer (a port's mailboxes) goes this way rather than over the realm's
+  MessagePort, which delivers one between Workers only sometimes.
 
 Worker -> controller (a wasm build next to the Worker that a binding needs synchronously, `host.codecWasm`):
 
-- `{ type: "asset", name }`: `name` is one of the SDK's `HOST_ASSETS` (`sqlite3.wasm`, `brotli.wasm`, `zstd.wasm`). The
-  Worker cannot fetch it (its CSP is `connect-src 'none'`): the controller fetches the file next to `workerUrl`, once for
-  the page, while the process blocks on `ctl` as for `listen`, until it writes `{ size }` and the bytes after it, or
-  `{ error }` (another name, a failed request, bytes larger than `ctl`: the binding falls back). The Worker compiles the
+- `{ type: "asset", name }`: `name` is one of the SDK's `HOST_ASSETS` (`sqlite3.wasm`, `brotli.wasm`, `zstd.wasm`, and
+  host-node.js's chunks, `HOST_CHUNKS`). The Worker cannot fetch it (its CSP is `connect-src 'none'`): the controller
+  fetches the file next to `workerUrl`, once for the page (the chunks ahead, too), while the process blocks on `ctl` as
+  for `listen`, until it writes `{ size }` and the bytes after it, or `{ error }` (another name; a failed request, as
+  `<url>: HTTP 404`; bytes larger than `ctl`: the binding falls back, a chunk's process too, or its call throws
+  `ERR_WEBPOD_HOST_UNSUPPORTED` after an effect, naming the file and its URL). The Worker compiles a wasm build's
   bytes and reports the Module (`wasm-module`), so the Workers booted later have it.
 
 Worker -> controller (what node's crypto does synchronously and WebCrypto only asynchronously, `src/impl-crypto.js`):
@@ -387,13 +424,16 @@ Reserved for later steps: `fallback` (`{ type: "fallback", reason, rerun }`, des
 
 `worker_threads` (`src/impl-worker.js`): each thread is a host Worker of its own (above), cold started (about 170 ms;
 the pre-warmed Workers are main threads). `isMainThread`, `threadId` (one counter per process), `workerData`,
-`parentPort`, `eval`, ES module workers, `terminate()` (exit code 1), `process.exit()` in a thread, uncaught errors
-(node's `error_serdes`, on `internalBinding('serdes')`), stdio (node's worker stdio), `SHARE_ENV` (one environment in
-a SharedArrayBuffer store), and the thread's fs, sockets and child processes as the main thread's.
+`parentPort`, `eval`, ES module workers, `terminate()` (exit code 1; 0 before the thread ran, as node's before its
+environment existed), `process.exit()` in a thread, uncaught errors (node's `error_serdes`, on
+`internalBinding('serdes')`), stdio (node's worker stdio), `SHARE_ENV` (one environment in a SharedArrayBuffer store),
+and the thread's fs, sockets and child processes as the main thread's.
 `internalBinding('messaging')`: a port whose peer is in another thread wraps a MessagePort of the realm and two
 mailboxes (SharedArrayBuffers, one each way, growing up to 16 MiB). What `v8.serialize` can write (no transfer list,
-no ports, no SharedArrayBuffer) goes into the peer's mailbox with a doorbell on the realm port, the rest as the
-realm's structured clone (SharedArrayBuffers shared, `Atomics.wait` / `notify` across threads; transferred
+no ports, no SharedArrayBuffer) goes into the peer's mailbox with a doorbell: the reading thread's counter, which it
+waits on with one `Atomics.waitAsync` for all its mailboxes (a realm message between Workers takes about 0.2 ms each
+way on WebKit and Firefox; JavaScriptCore can lose a waitAsync's wake-up, so there a realm message follows too, one at
+a time per mailbox); the rest goes as the realm's structured clone (SharedArrayBuffers shared, `Atomics.wait` / `notify` across threads; transferred
 ArrayBuffers move; ports go along); sequence numbers keep both in order. So `receiveMessageOnPort` returns what is in
 the mailbox even while the realm can deliver nothing: a thread blocked in `Atomics.wait` that then reads the answer
 synchronously (esbuild-wasm's `transformSync`, node's `module.register()` hooks thread, piscina / tinypool with
@@ -402,10 +442,19 @@ the thread's public port) goes with the start, so a thread starts even when its 
 thread's exit waits (2 s at most) for the realm messages it sent before it on other ports. `BroadcastChannel` is the
 realm's, under a prefix per process (no other pod or tab shares it).
 
-- What goes on the realm port (a transfer list, a SharedArrayBuffer, a message over 16 MiB) is not there for
-  `receiveMessageOnPort` while the thread is blocked; the mailbox's later messages wait for it (order).
-- Firefox (not a first-phase browser) does not deliver a SharedArrayBuffer over a MessagePort between Workers
-  (`messageerror`): only `workerData` and the start's messages carry one there.
+`terminate()` resolves once the thread no longer runs, as node's: `Worker.terminate()` does not stop a Worker that does not
+return to its event loop at once (Chromium lets it run 2 s more before it ends it by force, Firefox and WebKit some
+ms), and a thread in a tight loop went on changing what it shares with others. A thread runs its program
+holding a Web Lock of its own (`<bcPrefix>thread:<tid>`), which the browser releases once the thread's Worker is gone;
+`terminate()` takes it before the thread's 'exit' (at most 5 s). A thread that did not hold it yet never will: its
+parent takes it first and keeps it, and the thread does not run (exit code 0). A light thread does the same.
+
+- What goes on the realm port (a transfer list, a SharedArrayBuffer or a view of one, a message over 16 MiB) is not
+  there for `receiveMessageOnPort` while the thread is blocked; the mailbox's later messages wait for it (order).
+- Firefox (not a first-phase browser) delivers a SharedArrayBuffer over a MessagePort between Workers only sometimes
+  (else `messageerror`, and the ports in that message are gone): there a message with one (or with a port, whose
+  mailboxes are) goes through the controller (`relay` above), when the controller relays and the port's other end
+  is not on its way to another thread.
 - `resourceLimits` are ignored (`getResourceLimits()` is zeros), `worker.getHeapSnapshot()` is unsupported, and
   `loopIdleTime` / `performance.eventLoopUtilization` of a thread are 0.
 - Threads do not count against the controller's `maxProcesses`; `hostExec.maxThreads` (default twice that) bounds

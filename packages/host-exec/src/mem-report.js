@@ -105,9 +105,13 @@ function instanceMemoriesOf(inst, mod, imports) {
   const info = modules.get(mod) ?? null, label = info?.label ?? null;
   const limits = info?.limits ?? [], own = limits.filter((l) => !l.imported), imp = limits.filter((l) => l.imported);
   for (const v of Object.values(inst?.exports ?? {})) if (v instanceof Mem) addMemory(v, "instance", label, own.shift());
-  for (const ns of Object.values(imports ?? {})) {
-    if (!ns || typeof ns !== "object") continue;
-    for (const v of Object.values(ns)) if (v instanceof Mem) addMemory(v, "import", label, imp.shift());
+  // Only the memories the module imports: a namespace of the import object may be a Proxy whose get makes or marks
+  // what it is asked for (emscripten's GOT.mem and GOT.func, where every name read became a required symbol: php-wasm
+  // and duckdb-wasm failed to link).
+  for (const d of mod instanceof Mod ? Mod.imports(mod) : []) {
+    if (d.kind !== "memory") continue;
+    const v = imports?.[d.module]?.[d.name];
+    if (v instanceof Mem) addMemory(v, "import", label, imp.shift());
   }
 }
 

@@ -19,6 +19,13 @@ produces frames into `toEngine`.
   shows no total size (curl's or npm's progress); a CORS proxy route keeps the length.
 - **Inbound**: page connections (`pod.fetch`, `pod.net.connect`, `pod.net.expose` previews)
   arrive as `inbound` MessagePorts and become TCP connections to the guest.
+- **Header bytes**: header values and reason phrases cross between the guest's bytes and the page's
+  ByteStrings one char per byte, as a browser's `fetch()` and `Headers` have them, both ways: a guest
+  server's raw UTF-8 or latin1 value reaches `pod.fetch` and previews as `fetch()` would show it, a
+  page's value reaches the guest as its bytes, and so between the guest's HTTP clients and `fetch()` (a
+  value from 0x80 was decoded as UTF-8: no ByteString, which `Headers` refused, and the other way its
+  chars' UTF-8). A char above U+00FF (no ByteString) goes as its UTF-8. A CORS proxy's JSON envelope
+  carries text: a value's bytes read as UTF-8, as before.
 
 `crates/webpod-net-wasm` is the wasm module (`NetPod`); `src/worker.js` moves frames and runs it.
 
@@ -163,6 +170,7 @@ hunting and diagnostics panels. Connection gauges drop back to 0 when traffic st
 | `buffered` | bytes held in connection buffers (both directions) |
 | `queuedFrames` | frames queued in the gateway and the Worker (from and to the guest, for peers) |
 | `fetches`, `egressWebsockets`, `queuedCompletions` | `fetch()` calls in flight, browser WebSockets, egress results not yet applied |
+| `queuedBytes`, `heldBytes`, `heldPeak` | response body bytes among those results; read from `fetch()` and not copied into wasm memory yet (a chunk is copied as the stack makes room), now and at most |
 | `relayConnections`, `relayStreams` | WebSockets to relays, streams on them |
 | `fakeIps`, `peers`, `peerPorts`, `pendingInbound` | names holding a fake IP, LAN peers in the stack and their ports, inbound ports waiting for attach |
 | `wasmMemory` | bytes of wasm memory (it never shrinks) |

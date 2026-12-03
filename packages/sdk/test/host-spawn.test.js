@@ -200,6 +200,30 @@ test("runtime fallback: rerun in the guest before any effect (learned), exit 70 
   }
 });
 
+test("learned: a script started through a symlink (node_modules/.bin) by its package; an install script's not at all", { skip }, async () => {
+  const t = await setup();
+  try {
+    const table = join(t.env.HOME, ".cache/webpod/host-exec-fallback.json");
+    const fallback = { ...t.env, MOCK_ACTIONS: JSON.stringify([["fallback", "no addon", true]]) };
+    mkdirSync(join(t.ws, "node_modules/.bin"), { recursive: true });
+    mkdirSync(join(t.ws, "node_modules/node-gyp-build"));
+    writeFileSync(join(t.ws, "node_modules/node-gyp-build/build-test.js"), "");
+    symlinkSync("../node-gyp-build/build-test.js", join(t.ws, "node_modules/.bin/node-gyp-build-test"));
+    // An install script (a helper of many packages): it reruns in the guest, nothing learned.
+    let r = await t.sh("node node_modules/.bin/node-gyp-build-test", { env: { ...fallback, npm_lifecycle_event: "install" } });
+    assert.deepEqual([r.stdout, r.code], ["guest node: node_modules/.bin/node-gyp-build-test\n", 3]);
+    mkdirSync(join(t.ws, "node_modules/@s/tool"), { recursive: true });
+    writeFileSync(join(t.ws, "node_modules/@s/tool/cli.js"), "");
+    symlinkSync("../@s/tool/cli.js", join(t.ws, "node_modules/.bin/tool"));
+    r = await t.sh("node node_modules/.bin/tool", { env: fallback });
+    assert.deepEqual([r.stdout, r.code], ["guest node: node_modules/.bin/tool\n", 3]);
+    await until(() => existsSync(table));
+    assert.deepEqual(JSON.parse(readFileSync(table, "utf8")), { guest: ["@s/tool"] });
+  } finally {
+    await t.close();
+  }
+});
+
 test("signals: a handler gets them, else the default action kills the process", { skip }, async () => {
   const t = await setup();
   try {

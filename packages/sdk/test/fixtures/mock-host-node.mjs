@@ -23,6 +23,10 @@ const unixMessage = (match) => new Promise((resolve) => {
   if (!look()) onUnix = () => { if (look()) onUnix = null; };
 });
 
+// Relayed ports' messages (relay, relay-bounced): a thread echoes a relay back to thread 0; the rest waits in relays.
+const relays = [];
+let onRelay = null;
+let started = null;
 // UDP: the datagrams the controller hands over, for run()'s udp-recv.
 const datagrams = [];
 let onDatagram = null;
@@ -33,7 +37,13 @@ parentPort.on("message", (m) => {
     const shared = { shared: true, initial: 65536, maximum: 1 << 20, bytes: 131072 };
     return parentPort.postMessage({ type: "mem", id: m.id, report: { ...(myPid ? { pid: myPid, argv: myArgv } : { warm: true }), uptimeMs: 1, heap: null, memories: [{ label: "mock", origin: "new", ...shared }, { label: null, origin: "import", ...shared }], webWorkers: 0 } });
   }
-  if (m.type === "udp-message") {
+  if (m.type === "relay" && boot?.thread) {
+    const { port, sab } = m.msg;
+    parentPort.postMessage({ type: "relay", tid: 0, msg: { echo: m.msg.text, from: boot.thread.tid, relay: started?.relay, shared: sab instanceof SharedArrayBuffer, port }, transfer: [port] }, [port]);
+  } else if (m.type === "relay" || m.type === "relay-bounced") {
+    relays.push(m);
+    onRelay?.();
+  } else if (m.type === "udp-message") {
     datagrams.push(m);
     onDatagram?.();
   } else if (m.type === "signal" || m.type === "resize" || m.type === "out-closed" || m.type === "child-exit") {
@@ -48,7 +58,10 @@ parentPort.on("message", (m) => {
   } else if (m.type === "boot") {
     if (workerData?.failBoot) return parentPort.postMessage({ type: "error", message: "boot failed (mock)" });
     boot = m;
-    parentPort.postMessage({ type: "booted", mounts: m.mounts.map((x) => x.prefix), tree: !!m.tree });
+    // bootMs: a boot that takes a while, as a real one's 200 ms.
+    const booted = () => parentPort.postMessage({ type: "booted", mounts: m.mounts.map((x) => x.prefix), tree: !!m.tree });
+    if (workerData?.bootMs) setTimeout(booted, workerData.bootMs);
+    else booted();
   } else if (m.type === "start") {
     void run(m).catch((e) => parentPort.postMessage({ type: "error", message: String(e?.stack ?? e) }));
   }
@@ -56,6 +69,7 @@ parentPort.on("message", (m) => {
 
 async function run(m) {
   myPid = m.pid;
+  started = m;
   myArgv = m.argv;
   const report = (x, t) => {
     if (m.port) m.port.postMessage(x, t);
@@ -316,6 +330,36 @@ async function run(m) {
         out(1, JSON.stringify(await nextCtl()) + "\n");
         if (x[1] !== false) parentPort.postMessage({ type: "thread-end", tid: 1 });
       }
+      env.port1.close();
+      ctl.port1.close();
+    }
+    else if (op === "relay") {
+      // Starts thread 1 (it hangs), relays a message with a SharedArrayBuffer and a port to it and prints what came
+      // back; ends it, relays again and prints what came back then (the controller's relay-bounced).
+      const env = new MessageChannel(), ctl = new MessageChannel();
+      parentPort.postMessage({ type: "thread", tid: 1, name: "T", env: {}, execArgv: [], cwd: m.cwd, envPort: env.port2, port: ctl.port2, threadIds: new SharedArrayBuffer(4), bcPrefix: "p:" }, [env.port2, ctl.port2]);
+      env.port1.postMessage("hang");
+      await new Promise((r) => env.port1.once("message", r));
+      const next = () => (relays.length ? Promise.resolve(relays.shift()) : new Promise((r) => (onRelay = () => { onRelay = null; r(relays.shift()); })));
+      for (const end of [false, true]) {
+        if (end) parentPort.postMessage({ type: "thread-end", tid: 1 });
+        const ch = new MessageChannel();
+        parentPort.postMessage({ type: "relay", tid: 1, msg: { text: "hi", sab: new SharedArrayBuffer(8), port: ch.port2 }, transfer: [ch.port2] }, [ch.port2]);
+        const back = await next();
+        // The port in it is a port still (its peer gets what goes on it).
+        const echo = new Promise((r) => ch.port1.once("message", r));
+        back.msg.port.postMessage("through");
+        out(1, JSON.stringify({ type: back.type, relayFlag: m.relay, echo: back.msg.echo, from: back.msg.from, threadRelay: back.msg.relay, shared: back.msg.shared ?? back.msg.sab instanceof SharedArrayBuffer, port: await echo }) + "\n");
+        ch.port1.close();
+      }
+      env.port1.close();
+      ctl.port1.close();
+    }
+    else if (op === "threadEnd") {
+      // [op]: starts thread 1 and ends it at once, before its Worker booted (terminate() right after new Worker()).
+      const env = new MessageChannel(), ctl = new MessageChannel();
+      parentPort.postMessage({ type: "thread", tid: 1, name: "T", env: {}, execArgv: [], cwd: m.cwd, envPort: env.port2, port: ctl.port2, threadIds: new SharedArrayBuffer(4), bcPrefix: "p:" }, [env.port2, ctl.port2]);
+      parentPort.postMessage({ type: "thread-end", tid: 1, terminated: true });
       env.port1.close();
       ctl.port1.close();
     }

@@ -210,9 +210,12 @@ export function lightThread(path, fs) {
 // receiveMessageOnPort, which here has only the messages that carry no port or SharedArrayBuffer (those are realm
 // messages, which a thread gets in an event): a task with ports sent while it waits never arrived (angular's parallel
 // TypeScript: its initialize at each rebuild of ng serve). PISCINA_DISABLE_ATOMICS=1: its tasks come in events,
-// as angular has them in WebContainers (where receiveMessageOnPort takes no transfers either).
+// as angular has them in WebContainers (where receiveMessageOnPort takes no transfers either). tinypool, piscina's fork,
+// waits so too (useAtomics, its default) and reads the same variable (its worker as 0.9 to 2 have it, 0.8's, and 0.1's
+// to 0.7's: vitest 0.34 has ^0.7).
 export const THREAD_ENV = [
   { name: "piscina", scripts: ["dist/worker.js", "dist/src/worker.js"], env: { PISCINA_DISABLE_ATOMICS: "1" } },
+  { name: "tinypool", scripts: ["dist/entry/worker.js", "dist/esm/entry/worker.js", "dist/esm/worker.js"], env: { PISCINA_DISABLE_ATOMICS: "1" } },
 ];
 
 /** The THREAD_ENV variables for a thread script (its path; fs as scriptSubstitute's), or null. */
@@ -323,7 +326,8 @@ export function npmLib(require, registry, skip = "", pins = null) {
   const get = (url, accept, n = 0) => new Promise((resolve, reject) => {
     (url.startsWith("https:") ? https : http).get(url, { headers: { accept } }, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && n < 5) { res.resume(); return resolve(get(new URL(res.headers.location, url).href, accept, n + 1)); }
-      if (res.statusCode !== 200) { res.resume(); return reject(new (res.statusCode === 404 ? NotFound : Error)(url + ": HTTP " + res.statusCode)); }
+      // (its reason too: the pod's network says there why it could not reach the registry)
+      if (res.statusCode !== 200) { res.resume(); return reject(new (res.statusCode === 404 ? NotFound : Error)(url + ": HTTP " + res.statusCode + (res.statusMessage ? " " + res.statusMessage : ""))); }
       const parts = [];
       res.on("data", (d) => parts.push(d)).on("end", () => resolve(Buffer.concat(parts))).on("error", reject);
     }).on("error", reject);

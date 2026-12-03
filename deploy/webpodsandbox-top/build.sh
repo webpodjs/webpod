@@ -1,8 +1,8 @@
 #!/bin/sh
 # Builds dist/public, the static assets of *.webpodsandbox.top: for every SDK version in versions,
 # v<version>/ with preview-relay.html, preview-relay.js and preview-serviceworker.js (from that
-# version's @webpodjs/sdk on npm) and webpod-preview.json; and _headers. With <version>, also that
-# version from <@webpodjs/sdk dist> (deploy.sh adds it to versions once it is deployed).
+# version's @webpodjs/sdk on npm) and webpod-preview.json; and _headers (headers.mjs). With <version>,
+# also that version from <@webpodjs/sdk dist> (deploy.sh adds it to versions once it is deployed).
 # Usage: deploy/webpodsandbox-top/build.sh [<version> [<@webpodjs/sdk dist>]]
 #   <@webpodjs/sdk dist>: default packages/sdk/dist (npm run build, after scripts/release/version.mjs
 #   for a release); a release's npm package works too (package/dist of webpodjs-sdk-<version>.tgz).
@@ -41,5 +41,6 @@ if [ -n "$new" ]; then
   grep -qs "VERSION = \"$new\"" "$dist/version.js" "$dist/index.js" || echo "warning: $dist/version.js is not VERSION $new" >&2
   put "$new" "$dist"
 fi
-cp "$here/_headers" "$out/_headers"
+# _headers, with the rules of the versions from 0.3.0 on (headers.mjs)
+node "$here/headers.mjs" $(cd "$out" && ls -d v* | sed 's/^v//') > "$out/_headers"
 echo "== dist/public: $(find "$out" -type f | wc -l) files, versions $(cd "$out" && ls -d v* | tr '\n' ' ')"

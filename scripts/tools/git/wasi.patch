@@ -1,48 +1,57 @@
---- a/builtin/merge.c
-+++ b/builtin/merge.c
-@@ -400,11 +400,20 @@
- 		die(_("read-tree failed"));
- }
+--- a/builtin/receive-pack.c
++++ b/builtin/receive-pack.c
+@@ -265,8 +265,18 @@
+ 	} else {
+ 		struct strbuf cap = STRBUF_INIT;
  
 +#ifdef __wasi__
-+/* the strategy left the index and the working tree alone (see cmd_merge) */
-+static int untouched_by_strategy;
++		/*
++		 * No side-band-64k: it multiplexes the messages of hooks and
++		 * of the unpacker on a thread or a fork (start_async), which
++		 * WASI has not.
++		 */
++		strbuf_addstr(&cap,
++			      "report-status report-status-v2 delete-refs quiet");
++#else
+ 		strbuf_addstr(&cap,
+ 			      "report-status report-status-v2 delete-refs side-band-64k quiet");
 +#endif
-+
- static void restore_state(const struct object_id *head,
- 			  const struct object_id *stash)
+ 		if (advertise_atomic_push)
+ 			strbuf_addstr(&cap, " atomic");
+ 		if (prefer_ofs_delta)
+--- a/editor.c
++++ b/editor.c
+@@ -17,6 +17,12 @@
+ #ifndef DEFAULT_EDITOR
+ #define DEFAULT_EDITOR "vi"
+ #endif
++#ifdef __wasi__
++/* what git_editor names when nothing else does (see launch_specified_editor) */
++static const char default_editor[] = DEFAULT_EDITOR;
++#undef DEFAULT_EDITOR
++#define DEFAULT_EDITOR default_editor
++#endif
+ 
+ int is_terminal_dumb(void)
  {
- 	struct child_process cmd = CHILD_PROCESS_INIT;
- 
-+#ifdef __wasi__
-+	if (untouched_by_strategy)
-+		goto refresh_cache;
-+#endif
- 	reset_hard(head);
- 
- 	if (is_null_oid(stash))
-@@ -1777,6 +1786,21 @@
- 	 * and/or recover from merge strategies bailing while leaving the
- 	 * index and working tree polluted.
- 	 */
+@@ -62,6 +68,17 @@
+ {
+ 	if (!editor)
+ 		return error("Terminal is dumb, but EDITOR unset");
 +#ifdef __wasi__
 +	/*
-+	 * "git stash create" cannot run here. The strategies that run in this
-+	 * process (ort, recursive, subtree) leave the index and the working
-+	 * tree as they were when they cannot merge: with one of them alone
-+	 * there is nothing to restore.
++	 * A child of git on webpod's host gets pipes, not the terminal: the
++	 * default editor, an interactive one, cannot be run (one named by
++	 * GIT_EDITOR, core.editor, VISUAL or EDITOR is, as the user said).
 +	 */
-+	if (use_strategies_nr == 1 &&
-+	    (!strcmp(use_strategies[0]->name, "ort") ||
-+	     !strcmp(use_strategies[0]->name, "recursive") ||
-+	     !strcmp(use_strategies[0]->name, "subtree"))) {
-+		oidclr(&stash, the_repository->hash_algo);
-+		untouched_by_strategy = 1;
-+	} else
++	if (editor == default_editor)
++		return error("cannot run the editor %s: git on webpod's host gives its children pipes, not the terminal; "
++			     "use -m or -F, an editor that needs no terminal (GIT_EDITOR), or the guest's git (WEBPOD_NODE=guest git ...)",
++			     editor);
 +#endif
- 	if (save_state(&stash))
- 		oidclr(&stash, the_repository->hash_algo);
  
+ 	if (strcmp(editor, ":")) {
+ 		struct strbuf realpath = STRBUF_INIT;
 --- a/entry.c
 +++ b/entry.c
 @@ -83,9 +83,18 @@
@@ -130,101 +139,256 @@
  	cfg->has_symlinks = platform_has_symlinks();
  	cfg->max_ce_namelen = INT_MAX / 2 - 1024;
  	cfg->branch_track = BRANCH_TRACK_REMOTE;
---- a/git.c
-+++ b/git.c
-@@ -867,6 +867,14 @@
- 		 */
- 		if (!done_alias)
- 			handle_builtin(args);
-+#ifdef __wasi__
-+		/*
-+		 * No processes to spawn it in: an alias of a builtin runs here
-+		 * (one without "!" changes no environment, see handle_alias).
-+		 */
-+		else if (get_builtin(args->v[0]))
-+			handle_builtin(args);
+--- a/fetch-pack.c
++++ b/fetch-pack.c
+@@ -1181,6 +1181,7 @@
+ 		print_verbose(args, _("Server supports %s"), "multi_ack");
+ 		multi_ack = 1;
+ 	}
++#ifndef __wasi__
+ 	if (server_supports("side-band-64k")) {
+ 		print_verbose(args, _("Server supports %s"), "side-band-64k");
+ 		use_sideband = 2;
+@@ -1189,6 +1190,14 @@
+ 		print_verbose(args, _("Server supports %s"), "side-band");
+ 		use_sideband = 1;
+ 	}
++#else
++	/*
++	 * No sideband: its demultiplexer runs on a thread or a fork
++	 * (start_async), which WASI has not. The pack comes as it is, the
++	 * server's messages on its stderr (http's helper, which asks for a
++	 * sideband itself and takes it apart, gives them as "remote: ").
++	 */
 +#endif
- 		else if (get_builtin(args->v[0])) {
- 			struct child_process cmd = CHILD_PROCESS_INIT;
- 			int err;
+ 	if (server_supports("allow-tip-sha1-in-want")) {
+ 		print_verbose(args, _("Server supports %s"), "allow-tip-sha1-in-want");
+ 		allow_unadvertised_object_request |= ALLOW_TIP_SHA1;
 --- a/pager.c
 +++ b/pager.c
-@@ -159,6 +159,10 @@
+@@ -159,6 +159,13 @@
  
  	if (!pager)
  		return;
 +#ifdef __wasi__
-+	/* no processes to run a pager in: the output is not paged */
++	/*
++	 * A child of git on webpod's host gets pipes, not the terminal, which
++	 * a pager reads its keys from: the output is not paged.
++	 */
 +	return;
 +#endif
  
  	/*
  	 * After we redirect standard output, we won't be able to use an ioctl
---- a/run-command.c
-+++ b/run-command.c
-@@ -685,6 +685,32 @@
- 	 * In case of errors we must keep the promise to close FDs
- 	 * that have been passed in via ->in and ->out.
- 	 */
+--- a/protocol.c
++++ b/protocol.c
+@@ -31,6 +31,11 @@
+ 			die("unknown value for config 'protocol.version': %s",
+ 			    value);
+ 
++#ifdef __wasi__
++		/* v2's packfile always comes in a sideband (see below) */
++		if (version == protocol_v2)
++			return protocol_v0;
++#endif
+ 		return version;
+ 	}
+ 
+@@ -40,10 +45,23 @@
+ 
+ 		if (env == protocol_unknown_version)
+ 			die("unknown value for %s: %s", git_test_k, git_test_v);
++#ifdef __wasi__
++		if (env == protocol_v2)
++			return protocol_v0;
++#endif
+ 		return env;
+ 	}
+ 
 +#ifdef __wasi__
 +	/*
-+	 * No processes in WASI preview 1: say so once, and what to do instead
-+	 * (a command that may be missing, an external git-<name>, is as one
-+	 * that is not there).
++	 * v0: a fetch of protocol v2 has its packfile in a sideband, whose
++	 * demultiplexer runs on a thread or a fork (start_async), which WASI
++	 * has not. (http's helper speaks v0 too.)
 +	 */
-+	if (!cmd->silent_exec_failure) {
-+		if (cmd->trace2_hook_name)
-+			error("cannot run the %s hook (%s): git on webpod's host cannot start processes; "
-+			      "skip hooks with --no-verify, or use the guest's git (WEBPOD_NODE=guest git ...)",
-+			      cmd->trace2_hook_name, cmd->args.v[0]);
-+		else
-+			error("cannot run %s: git on webpod's host cannot start processes; "
-+			      "use the guest's git (WEBPOD_NODE=guest git ...)", cmd->args.v[0]);
-+	}
-+	if (cmd->in > 0)
-+		close(cmd->in);
-+	if (cmd->out > 0)
-+		close(cmd->out);
-+	if (cmd->err > 0)
-+		close(cmd->err);
-+	failed_errno = cmd->silent_exec_failure ? ENOENT : ENOSYS;
-+	child_process_clear(cmd);
-+	errno = failed_errno;
-+	return -1;
++	return protocol_v0;
++#else
+ 	return protocol_v2;
++#endif
+ }
+ 
+ enum protocol_version determine_protocol_version_server(void)
+--- a/run-command.c
++++ b/run-command.c
+@@ -17,6 +17,9 @@
+ #include "config.h"
+ #include "packfile.h"
+ #include "compat/nonblock.h"
++#ifdef __wasi__
++#include <spawn.h>
 +#endif
  
- 	need_in = !cmd->no_stdin && cmd->in < 0;
- 	if (need_in) {
-@@ -1987,6 +2013,10 @@
- int run_auto_maintenance(struct repository *r, int quiet)
+ void child_process_init(struct child_process *child)
  {
- 	struct child_process maint = CHILD_PROCESS_INIT;
-+#ifdef __wasi__
-+	/* no processes to run it in (git in the pod's guest does it) */
-+	return 0;
-+#endif
- 	if (!prepare_auto_maintenance(r, quiet, &maint))
- 		return 0;
- 	return run_command(&maint);
---- a/sequencer.c
-+++ b/sequencer.c
-@@ -5321,6 +5321,16 @@
- 			strvec_push(&child.args, "copy");
- 			strvec_push(&child.args, "--for-rewrite=rebase");
- 			/* we don't care if this copying failed */
-+#ifdef __wasi__
-+			/*
-+			 * Notes are copied only with notes.rewriteRef: without
-+			 * it the child does nothing (and cannot run here).
-+			 */
-+			if (!getenv("GIT_NOTES_REWRITE_REF") &&
-+			    repo_config_get(r, "notes.rewriteRef"))
-+				close(child.in);
-+			else
-+#endif
- 			run_command(&child);
+@@ -745,7 +748,143 @@
+ 	if (cmd->odb_to_close)
+ 		odb_close(cmd->odb_to_close);
  
- 			hook_opt.path_to_stdin = rebase_path_rewritten_list();
+-#ifndef GIT_WINDOWS_NATIVE
++#if defined(__wasi__)
++{
++	/*
++	 * No fork in WASI: the child is started by posix_spawn
++	 * (libwebpod-wasix, on wasix-lite's proc_spawn3), its file actions
++	 * doing what the forked child below does before it execs: its stdio
++	 * onto 0, 1 and 2, the pipes' other ends closed, its directory. A
++	 * name without a slash is the runner's to find on PATH (WASI's stat
++	 * has no x bits for locate_in_PATH). git itself, the exec path's git
++	 * natively, is this module (the package has one wasm and no exec path
++	 * of commands), with the argv[0] RUNTIME_PREFIX found the prefix from.
++	 * An error is reported as the forked child's would be.
++	 */
++	posix_spawn_file_actions_t fa;
++	struct strvec argv = STRVEC_INIT;
++	struct child_err cerr = { CHILD_ERR_ERRNO, 0 };
++	const char *file;
++	char *self = NULL;
++	char **childenv;
++	struct stat st;
++	int err = 0;
++
++	strvec_push(&argv, SHELL_PATH);
++	if (cmd->git_cmd)
++		prepare_git_cmd(&argv, cmd->args.v);
++	else if (cmd->use_shell)
++		prepare_shell_cmd(&argv, cmd->args.v);
++	else
++		strvec_pushv(&argv, cmd->args.v);
++	if (!strcmp(argv.v[1], "git")) {
++		self = system_path("bin/git.wasm");
++		if (access(self, F_OK)) {
++			FREE_AND_NULL(self);
++		} else {
++			char *argv0 = system_path("bin/git");
++			strvec_replace(&argv, 1, argv0);
++			free(argv0);
++		}
++	}
++	file = self ? self : argv.v[1];
++
++	trace_argv_printf(&argv.v[1], "trace: start_command:");
++
++	posix_spawn_file_actions_init(&fa);
++	if (cmd->no_stdin)
++		posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDWR, 0);
++	else if (need_in) {
++		posix_spawn_file_actions_adddup2(&fa, fdin[0], 0);
++		posix_spawn_file_actions_addclose(&fa, fdin[0]);
++		posix_spawn_file_actions_addclose(&fa, fdin[1]);
++	} else if (cmd->in) {
++		posix_spawn_file_actions_adddup2(&fa, cmd->in, 0);
++		posix_spawn_file_actions_addclose(&fa, cmd->in);
++	}
++
++	if (cmd->no_stderr)
++		posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_RDWR, 0);
++	else if (need_err) {
++		posix_spawn_file_actions_adddup2(&fa, fderr[1], 2);
++		posix_spawn_file_actions_addclose(&fa, fderr[0]);
++		posix_spawn_file_actions_addclose(&fa, fderr[1]);
++	} else if (cmd->err > 1) {
++		posix_spawn_file_actions_adddup2(&fa, cmd->err, 2);
++		posix_spawn_file_actions_addclose(&fa, cmd->err);
++	}
++
++	if (cmd->no_stdout)
++		posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_RDWR, 0);
++	else if (cmd->stdout_to_stderr)
++		posix_spawn_file_actions_adddup2(&fa, 2, 1);
++	else if (need_out) {
++		posix_spawn_file_actions_adddup2(&fa, fdout[1], 1);
++		posix_spawn_file_actions_addclose(&fa, fdout[0]);
++		posix_spawn_file_actions_addclose(&fa, fdout[1]);
++	} else if (cmd->out > 1) {
++		posix_spawn_file_actions_adddup2(&fa, cmd->out, 1);
++		posix_spawn_file_actions_addclose(&fa, cmd->out);
++	}
++
++	if (cmd->close_fd_above_stderr) {
++		long max_fd = sysconf(_SC_OPEN_MAX);
++		int fd;
++		if (max_fd < 0 || max_fd > 4096)
++			max_fd = 4096;
++		for (fd = 3; fd < max_fd; fd++)
++			if (fcntl(fd, F_GETFD) >= 0)
++				posix_spawn_file_actions_addclose(&fa, fd);
++	}
++
++	if (cmd->dir) {
++		posix_spawn_file_actions_addchdir_np(&fa, cmd->dir);
++		if (stat(cmd->dir, &st))
++			err = errno;
++		else if (!S_ISDIR(st.st_mode))
++			err = ENOTDIR;
++		if (err)
++			cerr.err = CHILD_ERR_CHDIR;
++	}
++
++	childenv = prep_childenv(cmd->env.v);
++	if (!err) {
++		if (has_dir_sep(file))
++			err = posix_spawn(&cmd->pid, file, &fa, NULL,
++					  (char *const *) argv.v + 1, childenv);
++		else
++			err = posix_spawnp(&cmd->pid, file, &fa, NULL,
++					   (char *const *) argv.v + 1, childenv);
++		/* as execve's ENOEXEC above: the file is a script for sh */
++		if (err == ENOEXEC && has_dir_sep(file))
++			err = posix_spawn(&cmd->pid, argv.v[0], &fa, NULL,
++					  (char *const *) argv.v, childenv);
++	}
++	failed_errno = err;
++	if (err) {
++		cmd->pid = -1;
++		if (cerr.err == CHILD_ERR_ERRNO && err == ENOENT && !has_dir_sep(file)) {
++			/* as prepare_cmd's when PATH has no such command */
++			if (!cmd->silent_exec_failure) {
++				errno = err;
++				error_errno("cannot run %s", cmd->args.v[0]);
++			}
++		} else {
++			if (cerr.err == CHILD_ERR_ERRNO && err == ENOENT &&
++			    cmd->silent_exec_failure)
++				cerr.err = CHILD_ERR_SILENT;
++			cerr.syserr = err;
++			child_err_spew(cmd, &cerr);
++		}
++	} else if (cmd->clean_on_exit)
++		mark_child_for_cleanup(cmd->pid, cmd);
++
++	posix_spawn_file_actions_destroy(&fa);
++	free(childenv);
++	strvec_clear(&argv);
++	free(self);
++}
++#elif !defined(GIT_WINDOWS_NATIVE)
+ {
+ 	int notify_pipe[2];
+ 	int null_fd = -1;
+--- a/send-pack.c
++++ b/send-pack.c
+@@ -537,8 +537,11 @@
+ 		allow_deleting_refs = 1;
+ 	if (server_supports("ofs-delta"))
+ 		args->use_ofs_delta = 1;
++#ifndef __wasi__
+ 	if (server_supports("side-band-64k"))
+ 		use_sideband = 1;
++#endif
++	/* (no sideband on WASI, as fetch-pack's: see do_fetch_pack) */
+ 	if (server_supports("quiet"))
+ 		quiet_supported = 1;
+ 	if (server_supports("agent"))
 --- a/setup.c
 +++ b/setup.c
 @@ -2614,7 +2614,15 @@

@@ -12,9 +12,11 @@
 //   <- listen { address, port, uid } (blocks on ctl for { port, req } | { error }), unlisten { req }
 //   <-> unix-* (unix sockets between host processes, src/unix-socket.js)
 //   <- thread { tid, name, env, execArgv, nodeOptions?, cwd, envPort, envBoxes, initial, initialTransfer, port, threadIds,
-//      bcPrefix, shareEnv? } / thread-end { tid }
+//      bcPrefix, shareEnv? } / thread-end { tid, terminated? }
 //      (worker_threads, src/impl-worker.js); a thread is booted with boot's thread { tid, name } and started with
 //      start's thread { envPort, envBoxes, initial, threadIds, bcPrefix, shareEnv?, nodeOptions? }, its out and exit on start's port (the parent's)
+//   <- relay { tid, msg, transfer } -> relay { msg } | relay-bounced { msg }   (start's relay: true: a port's message to
+//      thread tid of this process, through the controller, on Firefox; back here when that thread is gone; impl-messaging.js)
 // A signal without a handler is the controller's terminate(). Sockets go to the net Worker over net
 // (src/net-client.js), listening through the controller; fs.watch takes each mount's event stream (mounts[i].events).
 "use strict";
@@ -24,6 +26,8 @@ const MARKS = [["script", workerNow()]];
 const mark = (name) => MARKS.push([name, workerNow()]);
 // Node's bootstrap replaces these globals with its own; the realm's are needed later.
 const HostBlob = Blob, HostWorker = Worker, HostMessageChannel = MessageChannel, hostSetTimeout = setTimeout, hostClearTimeout = clearTimeout;
+// The Worker's Web Locks (node's bootstrap replaces navigator): a worker_threads thread holds one while it runs.
+const webLocks = self.navigator?.locks ?? null;
 const createObjectURL = URL.createObjectURL.bind(URL), hostImport = (u) => import(u), hostPost = self.postMessage.bind(self), hostConsole = console;
 importScripts("./host-node.js", "./node-ref.js");
 mark("importScripts");
@@ -64,6 +68,8 @@ self.addEventListener("message", ({ data: m }) => {
     booting?.then(() => control?.(m), () => {});
   } else if (typeof m?.type === "string" && m.type.startsWith("unix-")) {
     booting?.then(() => unixMessage?.(m), () => {});
+  } else if (m?.type === "relay" || m?.type === "relay-bounced") {
+    booting?.then(() => relayIn?.(m), () => {});
   } else if (m?.type === "udp-message") {
     booting?.then(() => udpMessage?.(m), () => {});
   }
@@ -95,13 +101,22 @@ let memReport = null, memWho = null;
 const liveThreadWorkers = new Set();
 // Its unix sockets' messages from the controller (unix-accept, unix-connected, unix-gone).
 let unixMessage = null;
+// Its ports' messages the controller relayed (relay, relay-bounced: impl-messaging.js).
+let relayIn = null;
 // Its UDP sockets' datagrams from the controller (udp-message).
 let udpMessage = null;
 
 /** SHARE_ENV's store: [i32 lock][i32 version][u32 length][the environment as JSON]. */
 const ENV_BYTES = 1 << 20;
-// host.threadIds: the process's next thread id, then a bit per thread id (65536 of them) for the threads that run.
-const THREAD_IDS_BYTES = 4 + 8192;
+// host.threadIds: the process's next thread id, then a bit per thread id (65536 of them) for the threads that run, then
+// the doorbells of the threads' mailboxes (impl-messaging.js): this buffer's tag (random, set where it is made) and a
+// counter per thread id below BELLS.
+const BELL_TAG = 1 + 2048, BELLS = 4096;
+const THREAD_IDS_BYTES = (BELL_TAG + 1 + BELLS) * 4;
+// How long a terminated thread's parent waits for it to stop (host.terminateThread) at most.
+const THREAD_STOP_MS = 5000;
+// (tag * BELLS + thread id + 1 stays an Int32: a mailbox's header has it)
+const newThreadIds = () => { const b = new SharedArrayBuffer(THREAD_IDS_BYTES); new Int32Array(b)[BELL_TAG] = 1 + Math.floor(Math.random() * 524286); return b; };
 function sharedEnv(sab, initial) {
   const hdr = new Int32Array(sab, 0, 3), bytes = new Uint8Array(sab, 12);
   let version = -1, cache = {};
@@ -543,27 +558,94 @@ async function boot(m) {
 
   // ---- ESM: every module of a graph becomes a blob: URL, dependencies first (design §6 serves them from a
   // Service Worker instead; that loader replaces host.importModule / host.moduleUrl). A cycle cannot be one (a blob's
-  // text names its dependencies' blobs): the error says so (esmCycle), and src/impl-esm.js runs that graph itself. ----
+  // text names its dependencies' blobs): the modules of one, a strongly connected component of the graph (Tarjan's, on
+  // the engine's walk: each module's dependencies in order), become what source.cycle makes of them (src/impl-esm.js:
+  // stubs, each one's dependencies but the edges that close the cycle, "back"), and so do the ES modules the engine
+  // evaluates after the cycle's first module's body ran and before its last's (on the walk under the cycle's first
+  // module, done after another of the cycle: what that body may call has to be there already, instantiated); where it
+  // makes nothing, the error says so (esmCycle), and src/impl-esm.js runs that graph itself. ----
   let deps = null;
   const blobs = new Map();
   // What it gives is in the ES module rewrite's cached text (src/impl-esm.js, scripts/rewrite-fingerprint.mjs).
   // rewrite fingerprint: begin
   host.moduleUrl = (u) => { deps?.push(u); return u; };
   // rewrite fingerprint: end
-  const blobOf = (u, source, path = []) => {
-    if (blobs.has(u)) return blobs.get(u);
-    if (path.includes(u)) throw Object.assign(unsupported("an ES module cycle through " + u), { esmCycle: true });
-    const mine = (deps = []);
-    let text = source(u);
-    deps = null;
-    // Its dependencies' URLs (as the rewrite wrote them, JSON strings) -> their blobs', in one pass over the text.
-    const to = new Map([...new Set(mine)].map((d) => [JSON.stringify(d), JSON.stringify(blobOf(d, source, [...path, u]))]));
+  // u's blob of text, its dependencies' URLs ds (as the rewrite wrote them, JSON strings) -> their blobs', in one pass.
+  const made = (u, text, ds) => {
+    const to = new Map(ds.map((d) => [JSON.stringify(d), JSON.stringify(blobs.get(d))]));
     if (to.size) text = text.replace(new RegExp([...to.keys()].map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "g"), (k) => to.get(k));
     const b = createObjectURL(new HostBlob([text + "\n//# sourceURL=" + u], { type: "text/javascript" }));
     blobs.set(u, b);
     // JavaScriptCore names a module's frames after the blob: URL (src/stack-trace.js: its CallSites, the module's).
     HostNode.stackSources.set(b, { name: u, column: 0 });
     return b;
+  };
+  const esmNode = (u) => u.startsWith("webpod-esm:") || u.startsWith("file:");
+  const blobOf = (root, source) => {
+    if (blobs.has(root)) return blobs.get(root);
+    // Each module walked: its index, the lowest one it reaches, whether it is on the stack, its text, its dependencies
+    // with what each edge is ("tree", "back": to one on the walk's path, "cross": to one of its component walked
+    // before, "done": to one that has its blob), the order it was done in, its cycle.
+    const at = new Map(), stack = [], path = new Set(), order = [], cycles = [];
+    let index = 0;
+    const visit = (u) => {
+      const v = { url: u, index, low: index, on: true, text: null, deps: null, edges: [], done: 0, cycle: null, after: null };
+      index++;
+      at.set(u, v);
+      stack.push(u);
+      path.add(u);
+      const mine = (deps = []);
+      v.text = source(u);
+      deps = null;
+      v.deps = [...new Set(mine)];
+      for (const d of v.deps) {
+        let w = at.get(d);
+        if (blobs.has(d)) v.edges.push([d, "done"]);
+        else if (!w) { visit(d); w = at.get(d); v.low = Math.min(v.low, w.low); v.edges.push([d, w.on ? "tree" : "done"]); }
+        else if (w.on) { v.low = Math.min(v.low, w.index); v.edges.push([d, path.has(d) ? "back" : "cross"]); }
+        else v.edges.push([d, "done"]);
+      }
+      path.delete(u);
+      v.done = order.push(v) - 1;
+      if (v.low !== v.index) return;
+      const members = [];
+      let w;
+      do { w = at.get(stack.pop()); w.on = false; members.push(w); } while (w !== v);
+      if (members.length === 1 && !v.edges.some((e) => e[1] === "back")) return;
+      const c = { root: v, members: members.sort((x, y) => x.done - y.done), after: [] };
+      for (const x of members) x.cycle = c;
+      cycles.push(c);
+    };
+    visit(root);
+    // Each cycle's modules after its first one's body (the inner cycle's first: in the order the walk was done with them).
+    for (const c of cycles) {
+      const first = c.members[0].done;
+      for (let i = first + 1; i < c.root.done; i++) {
+        const x = order[i];
+        if (x.index > c.root.index && !x.cycle && !x.after && esmNode(x.url)) { x.after = c; c.after.push(x); }
+      }
+    }
+    // The blobs, each one after its dependencies' (in the order the walk was done with them); a cycle's stubs, and those
+    // of the modules after its first body, at its first module. One cycle without stubs (esmCycle), or an error: none of
+    // the graph's blobs is kept (a later import's walk makes them again; a cycle's stubs, made before, are of records
+    // src/impl-esm.js links again then).
+    const kept = [];
+    const make = (u, text, ds) => { made(u, text, ds); kept.push(u); };
+    try {
+      for (const x of order) {
+        if (x.after) continue;
+        if (!x.cycle) { make(x.url, x.text, x.deps); continue; }
+        if (x !== x.cycle.root) continue;
+        const c = x.cycle, later = new Set(cycles.filter((d) => d.root.done > c.root.done).flatMap((d) => [...d.members, ...d.after]).map((n) => n.url));
+        const stubs = source.cycle?.(c.members.map(({ url, edges }) => ({ url, edges })), c.after.map(({ url, edges }) => ({ url, edges })), later);
+        if (!stubs) throw Object.assign(unsupported("an ES module cycle through " + c.root.url), { esmCycle: true });
+        for (const n of [...c.members, ...c.after].sort((p, q) => p.done - q.done)) { const t = stubs.get(n.url); if (t) make(n.url, t.text, t.deps); }
+      }
+    } catch (e) {
+      for (const u of kept) { HostNode.stackSources.delete(blobs.get(u)); blobs.delete(u); }
+      throw e;
+    }
+    return blobs.get(root);
   };
   host.importModule = (url, source) => hostImport(blobOf(url, source));
 
@@ -579,13 +661,53 @@ async function boot(m) {
   host.threadStarted = (tid) => { const b = threadBit(tid); if (b) Atomics.or(b[0], b[1], b[2]); };
   host.threadEnded = (tid) => { const b = threadBit(tid); if (b) Atomics.and(b[0], b[1], ~b[2]); };
   host.threadAlive = (tid) => { const b = threadBit(tid); return !b || (Atomics.load(b[0], b[1]) & b[2]) !== 0; };
+  host.bells = () => {
+    const ids = host.threadIds;
+    if (!ids || ids.byteLength < THREAD_IDS_BYTES) return null;
+    const board = new Int32Array(ids), tag = Atomics.load(board, BELL_TAG);
+    return tag ? { board, base: BELL_TAG + 1, count: BELLS, tag } : null;
+  };
+  // A port's message to thread tid of this process through the controller (start's relay: true), and what it hands
+  // here (impl-messaging.js).
+  host.relay = null;
+  host.onRelay = (f) => { relayIn = f; };
   host.startThread = (t) => {
     host.effects = true;
     drainAll();
     hostPost({ type: "thread", tid: t.tid, name: t.name, env: t.env, execArgv: t.execArgv, ...(t.nodeOptions !== undefined ? { nodeOptions: t.nodeOptions } : {}), cwd: host.cwd, envPort: t.envPort, envBoxes: t.envBoxes, initial: t.initial.messages,
       initialTransfer: t.initial.transfer, port: t.port, threadIds: host.threadIds, bcPrefix: host.bcPrefix, ...(t.shareEnv ? { shareEnv: host.shareEnv } : {}) }, [t.envPort, t.port, ...t.initial.transfer]);
   };
-  host.endThread = (tid) => hostPost({ type: "thread-end", tid });
+  host.endThread = (tid, terminated = false) => hostPost({ type: "thread-end", tid, ...(terminated ? { terminated } : {}) });
+  // A thread runs its program holding a Web Lock of its own (start below; LIGHT_BOOT for a light thread), which the
+  // browser releases once the thread's Worker no longer runs: terminate() ends the thread (end) and takes that lock
+  // before the 'exit'. Worker.terminate() does not stop a busy Worker at once (Chromium lets one that does not
+  // return to its event loop run 2 s more, Firefox and WebKit some ms), where node's terminate() stops the thread
+  // before it resolves. A thread that does not hold its lock yet never will: its parent takes it first, keeps it, and
+  // the thread does not run. Resolves with whether the thread ran its program (null: not known).
+  host.threadLock = (tid) => (webLocks && host.bcPrefix ? host.bcPrefix + "thread:" + tid : null);
+  host.terminateThread = (tid, end) => new Promise((resolve) => {
+    const name = host.threadLock(tid);
+    if (!name) { end(); return resolve(null); }
+    let ended = false;
+    const endOnce = () => { if (!ended) { ended = true; end(); } };
+    // (at most THREAD_STOP_MS: a Worker the owner did not end, an older owner)
+    const cap = hostSetTimeout(() => { endOnce(); resolve(null); }, THREAD_STOP_MS);
+    const done = (ran) => { hostClearTimeout(cap); endOnce(); resolve(ran); };
+    // First whether the thread holds it (ended before, a thread whose Worker ended would have let it go)
+    webLocks.request(name, { ifAvailable: true }, (lock) => {
+      if (lock) { done(false); return new Promise(() => {}); }
+      endOnce();
+      webLocks.request(name, () => done(true)).catch(() => done(null));
+      return null;
+    }).catch(() => done(null));
+  });
+  host.holdThreadLock = (tid, run) => {
+    const name = host.threadLock(tid);
+    if (!name) return run();
+    let ran = false;
+    const go = () => { if (!ran) { ran = true; run(); } };
+    webLocks.request(name, () => { go(); return new Promise(() => {}); }).catch(go);
+  };
   // SHARE_ENV: the environment moves to a SharedArrayBuffer store the threads get too.
   host.shareEnvironment = () => {
     if (host.shareEnv) return;
@@ -1016,6 +1138,20 @@ async function boot(m) {
     e.code = "ERR_WEBPOD_HOST_UNSUPPORTED";
     return e;
   };
+  // host-node.js's chunks (src/lazy.js), from the page as assets: host-node-<name>.js next to this Worker, as
+  // host-node.js. Without one (a deployment that left it out, a failed request) the process falls back (before any
+  // effect) or the call that needed it throws, naming the file and its URL.
+  HostNode.setChunkHost((name) => {
+    const file = "host-node-" + name + ".js", url = new URL("./" + file, self.location.href).href;
+    const r = ctlCall({ type: "asset", name: file }, true);
+    if (r.bytes) return { text: td.decode(r.bytes), url };
+    const why = r.error ?? "no answer";
+    const what = "host mode's " + file + " (" + (why.includes(url) ? why : url + ": " + why) + ")";
+    host.forceFallback(what);
+    const e = new Error("webpod: " + what + " could not be loaded; WEBPOD_NODE=guest runs this on regular node");
+    e.code = "ERR_WEBPOD_HOST_UNSUPPORTED";
+    throw e;
+  });
   const sources = await libSources;
   mark("bootNode");
   const booted = HostNode.bootNode({
@@ -1050,13 +1186,14 @@ async function boot(m) {
       host.thread.envBoxes = s.thread?.envBoxes ?? null;
       host.thread.initial = s.thread?.initial ?? [];
       host.thread.nodeOptions = s.thread?.nodeOptions;
-      host.threadIds = s.thread?.threadIds ?? new SharedArrayBuffer(THREAD_IDS_BYTES);
+      host.threadIds = s.thread?.threadIds ?? newThreadIds();
       host.bcPrefix = s.thread?.bcPrefix ?? "webpod-bc:" + crypto.randomUUID() + ":";
       if (s.thread?.shareEnv) { host.shareEnv = s.thread.shareEnv; host.env = sharedEnv(host.shareEnv); }
     } else {
-      host.threadIds = new SharedArrayBuffer(THREAD_IDS_BYTES);
+      host.threadIds = newThreadIds();
       host.bcPrefix = "webpod-bc:" + crypto.randomUUID() + ":";
     }
+    if (s.relay === true) host.relay = (tid, msg, transfer) => hostPost({ type: "relay", tid, msg, transfer }, transfer);
     if (s.uid !== undefined) host.uid = s.uid;
     if (s.gid !== undefined) host.gid = s.gid;
     if (s.umask !== undefined) host.umask = s.umask;
@@ -1120,6 +1257,8 @@ async function boot(m) {
       if (got.dir) host.argv = sub.bin ? [...host.argv.slice(0, sub.index), got.dir + "/" + sub.bin, ...host.argv.slice(sub.index + 1)] : [host.argv[0], "-e", ""];
     }
     mark("node");
-    booted.start();
+    // A thread: with its lock (host.terminateThread), not at all if its parent took it first (terminated before this).
+    if (host.thread) host.holdThreadLock(host.thread.tid, () => booted.start());
+    else booted.start();
   };
 }

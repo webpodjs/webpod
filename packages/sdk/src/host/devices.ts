@@ -2,7 +2,7 @@ import type { NetPortSink } from "../net/protocol.js";
 import { type NetworkOptions, workerNetworkConfig } from "../net/options.js";
 import { WebPodError } from "../errors.js";
 import { constrainedDevice } from "../features.js";
-import { hiddenNote, visibleDeadline, visibleTimeout } from "../timers.js";
+import { hiddenNote, progressTimeout, visibleDeadline, visibleTimeout } from "../timers.js";
 import type { BlockAttachment, DeviceRings, NetAttachment, ShareAttachment } from "./controller.js";
 import type { HostIdentity, HostSession } from "../host-exec/protocol.js";
 import { RING_HEADER_SIZE, initRing } from "./ring.js";
@@ -35,12 +35,18 @@ export interface DeviceWorkerOptions {
 
 type Reply = { type: string; [k: string]: unknown };
 
+const mb = (n: number) => (n / 1e6).toFixed(1);
+
 /** A host-side device Worker speaking docs/host-engine.md §4 (attach / ready / stop). */
 export class DeviceWorker {
   readonly #worker: DeviceWorkerLike;
   readonly #waiters = new Set<{ type: string; client?: unknown; match: (m: Reply) => boolean; resolve: (m: Reply) => void; reject: (e: unknown) => void }>();
   readonly #timeoutMs: number;
   #error: WebPodError | undefined;
+  /** What the Worker last said it is doing (`{ type: "step", text }`), until a reply: a "no reply" error names it. */
+  #step = "";
+  #downloaded = 0;
+  readonly #downloads = new Set<() => void>();
 
   constructor(
     readonly url: string,
@@ -56,7 +62,11 @@ export class DeviceWorker {
     this.#worker.onmessage = ({ data }) => {
       const msg = data as Reply;
       if (msg.type === "log") options.onLog?.(String(msg.level ?? "info"), String(msg.text ?? ""));
-      else if (msg.type === "error") {
+      else if (msg.type === "step") this.#step = String(msg.text ?? "");
+      else if (msg.type === "download") {
+        this.#downloaded = Number(msg.bytes ?? 0);
+        for (const l of this.#downloads) l();
+      } else if (msg.type === "error") {
         // "<request type>: ..." fails that request only; anything else means the Worker is broken.
         const message = String(msg.message ?? "error");
         // A host session's error names its client (e.g. a second tab cannot open one).
@@ -74,6 +84,7 @@ export class DeviceWorker {
       for (const w of [...this.#waiters]) {
         if (w.match(msg)) {
           this.#waiters.delete(w);
+          this.#step = "";
           w.resolve(msg);
         }
       }
@@ -86,14 +97,47 @@ export class DeviceWorker {
     this.#worker.postMessage(message, transfer);
   }
 
-  /** Posts `message` and resolves with the first reply `match` accepts. */
-  request(message: unknown, match: (m: Reply) => boolean, transfer: Transferable[] = []): Promise<Reply> {
+  /** Bytes the Worker downloaded so far, as it reports them (`download` messages: the FS Worker's). */
+  get downloaded(): number {
+    return this.#downloaded;
+  }
+
+  /** Calls `listener` whenever the Worker reports that its downloads made progress; returns the unsubscribe function. */
+  onDownload(listener: () => void): () => void {
+    this.#downloads.add(listener);
+    return () => this.#downloads.delete(listener);
+  }
+
+  /**
+   * Posts `message` and resolves with the first reply `match` accepts. With `downloadStallMs` the request is a
+   * download (a boot snapshot's import): it fails only once the Worker's downloads made no progress for that
+   * long, instead of after the Worker's timeoutMs.
+   */
+  request(message: unknown, match: (m: Reply) => boolean, transfer: Transferable[] = [], options: { downloadStallMs?: number } = {}): Promise<Reply> {
     if (this.#error) return Promise.reject(this.#error);
     return new Promise<Reply>((resolve, reject) => {
-      const cancel = visibleTimeout(this.#timeoutMs, (hidden) => {
-        this.#waiters.delete(waiter);
-        reject(new WebPodError("ENGINE_UNAVAILABLE", `device worker ${this.url}: no reply to ${(message as Reply).type}${hiddenNote(hidden)}`));
-      });
+      const type = (message as Reply).type;
+      const stallMs = options.downloadStallMs;
+      let cancel: () => void;
+      if (stallMs === undefined) {
+        cancel = visibleTimeout(this.#timeoutMs, (hidden) => {
+          this.#waiters.delete(waiter);
+          const step = this.#step ? ` (its last step: ${this.#step})` : "";
+          reject(new WebPodError("ENGINE_UNAVAILABLE", `device worker ${this.url}: no reply to ${type}${step}${hiddenNote(hidden)}`));
+        });
+      } else {
+        const from = this.#downloaded;
+        const watch = progressTimeout(stallMs, stallMs, (hidden) => {
+          unsubscribe();
+          this.#waiters.delete(waiter);
+          reject(new WebPodError("ENGINE_UNAVAILABLE", `device worker ${this.url}: ${type}: its download made no progress for ${Math.round(stallMs / 1000)} s (${mb(this.#downloaded - from)} MB downloaded)${hiddenNote(hidden)}`));
+        });
+        const unsubscribe = this.onDownload(watch.progress);
+        cancel = () => {
+          watch.cancel();
+          unsubscribe();
+        };
+      }
       const waiter = {
         type: String((message as Reply).type),
         client: (message as Reply).client,
@@ -377,10 +421,12 @@ export type FsVolume =
 /**
  * Why storage is not persistent (from the FS Worker): "" = persistent. Workspace "shared": persistent,
  * but held by another tab of the pod, which serves it to this one (docs/design/workspace-fs.md §4).
+ * "stalled": the site's storage did not answer (left inconsistent: its data deleted in part),
+ * so this tab keeps it in memory; clearing the site's data fixes it.
  */
 export interface FsEphemeral {
-  data: "" | "locked" | "memory";
-  workspace: "" | "locked" | "no-opfs" | "shared";
+  data: "" | "locked" | "memory" | "stalled";
+  workspace: "" | "locked" | "no-opfs" | "shared" | "stalled";
 }
 
 export interface SnapshotInfo {
@@ -412,6 +458,12 @@ export interface FsWorkerAttachment {
   readonly ephemeral: FsEphemeral | null;
   /** Called once this tab holds the workspace it shared (`ephemeral.workspace` was "shared"): it took it over. */
   onWorkspaceHeld?(listener: () => void): () => void;
+  /**
+   * Called when a call of the FS Worker to the site's storage has been pending for long (20 s): `what` (e.g.
+   * `OPFS getFileHandle("…")`), for how long (ms), and what a user can do about it; at once with the last one, if
+   * any. What waits for it (the guest's disk, its workspace) waits on.
+   */
+  onStorageStalled?(listener: (what: string, ms: number, advice: string) => void): () => void;
   /** Mount point of the shared workspace (9p share), if any. */
   readonly workspaceMount: string | null;
   /**
@@ -443,6 +495,8 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
   // What the init reported (its workspace "shared": another tab holds it), and who waits for this tab to hold it.
   let ephemeral: FsEphemeral | null = null;
   const heldListeners = new Set<() => void>();
+  const stallListeners = new Set<(what: string, ms: number, advice: string) => void>();
+  let stalled: [string, number, string] | null = null;
   const worker = new DeviceWorker(url, {
     ...options,
     onClientError: (client, message) => {
@@ -454,6 +508,10 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
       if (m.type === "workspace-held") {
         if (ephemeral) ephemeral.workspace = "";
         for (const l of [...heldListeners]) l();
+      }
+      if (m.type === "storage-stalled") {
+        stalled = [String(m.what), Number(m.ms), String(m.advice ?? "")];
+        for (const l of [...stallListeners]) l(...stalled);
       }
       options.onMessage?.(m);
     },
@@ -521,6 +579,11 @@ export async function fsWorker(url: string, init: Record<string, unknown>, optio
     onWorkspaceHeld(listener) {
       heldListeners.add(listener);
       return () => heldListeners.delete(listener);
+    },
+    onStorageStalled(listener) {
+      stallListeners.add(listener);
+      if (stalled) listener(...stalled);
+      return () => stallListeners.delete(listener);
     },
     dataFresh: reply.dataFresh === true,
     workspaceMount: shares.some((s) => s.id === WORKSPACE_SHARE) ? (ws?.mountPoint ?? "/workspace") : null,

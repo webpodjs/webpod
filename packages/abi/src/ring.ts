@@ -319,6 +319,18 @@ export async function settleWaits(timeoutMs = 200): Promise<void> {
 }
 
 /**
+ * Settles the waits that sleeps on this ring left (a notify on its words), for a ring done with. A
+ * waitAsync outlives its sleep (see waitWord), and on a ring nobody writes again it stays pending:
+ * it kept the ring's memory, with its waiter, for as long as the thread lived (the FS Worker
+ * kept each ended host process's rings, 4 MiB, until Chromium had no room for an ArrayBuffer).
+ * Sleeps on the ring wake.
+ */
+export function releaseWaits(ring: RingConsumer | RingProducer): void {
+  const [words] = ring.waitTarget();
+  for (const w of pending) if (w.words === words) Atomics.notify(w.words, w.index);
+}
+
+/**
  * Sleeps until the word changes from `value`, a notify, the signal aborts, or the watchdog fires.
  * Never blocks the thread.
  *

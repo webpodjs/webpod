@@ -363,7 +363,7 @@ mod tests {
         back.extend_from_slice(&ram[600_000..607_288]);
         assert_eq!(back, &ram[..12288]);
         // Larger than the ring could carry inline (max_read_len 4096), still fine.
-        assert_eq!(srv.device().as_bytes()[4096..16384], ram[..12288]);
+        assert_eq!(srv.device().to_bytes()[4096..16384], ram[..12288]);
         // Bad segments fail alone; without engine memory the flag is unsupported.
         let bad = indirect(3, Op::In, 8, &[seg((1 << 20) - 512, 1024)]);
         let refs = [bad.as_slice(), r.as_slice()];
@@ -454,7 +454,7 @@ mod tests {
             c.iter().map(|c| c.status).collect::<Vec<_>>(),
             [Status::Ok, Status::Ok, Status::IoErr]
         );
-        let bytes = srv.device().as_bytes();
+        let bytes = srv.device().to_bytes();
         assert!(bytes[512..512 + (3 << 20)].iter().all(|&b| b == 0));
         assert_eq!(bytes[512 + (3 << 20)], 9);
     }

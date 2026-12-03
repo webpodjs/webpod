@@ -509,7 +509,8 @@ impl WorkspaceFs {
         })
     }
 
-    /// `""` when persistent, else why not: `"no-opfs"`, `"locked"` or `"memory"` (`openShare`).
+    /// `""` when persistent, else why not: `"no-opfs"`, `"locked"`, `"memory"` (`openShare`) or
+    /// `"stalled"` (the origin's storage did not answer: `storageStalled`).
     #[wasm_bindgen(getter)]
     pub fn ephemeral(&self) -> String {
         match self.ephemeral {
@@ -517,6 +518,7 @@ impl WorkspaceFs {
             Ephemeral::NoOpfs => "no-opfs",
             Ephemeral::Locked => "locked",
             Ephemeral::Memory => "memory",
+            Ephemeral::Stalled => "stalled",
         }
         .into()
     }
@@ -1008,6 +1010,28 @@ pub fn set_writable_create(on: bool) {
 pub fn sync_handle_retries() -> Array {
     let (n, ms) = super::js::sync_handle_retries();
     Array::of2(&n.into(), &ms.into())
+}
+
+/// What of the origin's storage did not answer in time (WebKit's storage of a site left
+/// inconsistent), `""` when everything did: the pod's volumes and workspace opened in memory then
+/// (`ephemeral` `"stalled"`), and the FS Worker says so.
+#[wasm_bindgen(js_name = storageStalled)]
+pub fn storage_stalled() -> String {
+    super::js::storage_stalled().unwrap_or_default()
+}
+
+/// Records that `what` of the origin's storage did not answer (the FS Worker saw a call pending
+/// too long): what opens next (volumes, the workspace, a share) is in memory, at once.
+#[wasm_bindgen(js_name = markStorageStalled)]
+pub fn mark_storage_stalled(what: &str) {
+    super::js::note_stalled(what);
+}
+
+/// How long a first call to the origin's storage (the OPFS probe, a volume's Web Lock) may take
+/// before it counts as not responding, in ms (default 10000; init `storageTimeoutMs`).
+#[wasm_bindgen(js_name = setStorageTimeoutMs)]
+pub fn set_storage_timeout_ms(ms: u32) {
+    super::js::set_storage_timeout_ms(ms);
 }
 
 /// The pod's two block devices for the FS Worker: `webpod-root` (lazy read-only base image)
@@ -1874,17 +1898,26 @@ fn json_str(v: &JsValue, path: &[&str]) -> Option<String> {
         .or_else(|| cur.as_f64().map(|n| n.to_string()))
 }
 
+/// A published volume's pack ranges: at most this many bytes, 4 at a time. On a slow network a
+/// range takes a while (1 MiB at 0.45 MB/s, shared by 4: 9 s), and what an import cut short stored
+/// is the ranges it had.
+const IMPORT_RANGE: usize = 1 << 20;
+
+/// A boot snapshot's import that has taken this long (ms) stores its RAM as it arrives.
+const SLOW_IMPORT_MS: f64 = 5000.0;
+
 /// Imports one published volume (`url`, a `webpod-build` output) into `store`: through its pack
 /// when there is a usable one (the missing chunks in a few coalesced ranges, 4 at a time), else
-/// from the raw blob. `on_chunk` sees the chunks a pack delivered, which are stored too unless
-/// `persist` is false. Returns the bytes downloaded.
+/// from the raw blob. `on_chunk` sees the chunks a pack delivered (and whether they were stored),
+/// which are stored too when `persist()`, asked for each range, says so. Returns the bytes
+/// downloaded.
 async fn import_published<S: crate::snapshot::BlobStore>(
     url: &str,
     packed: Option<&str>,
     m: &Manifest,
     store: &mut S,
-    persist: bool,
-    mut on_chunk: impl FnMut(usize, Vec<u8>),
+    persist: impl FnMut() -> bool,
+    mut on_chunk: impl FnMut(usize, Vec<u8>, bool),
 ) -> crate::Result<u64> {
     if let Some(pu) = packed {
         let mut pf = PackedFetcher::new(HttpRangeFetcher::new(pu), m);
@@ -1894,7 +1927,7 @@ async fn import_published<S: crate::snapshot::BlobStore>(
             fetcher,
             m,
             store,
-            4 << 20,
+            IMPORT_RANGE,
             4,
             persist,
             &mut on_chunk,
@@ -1984,15 +2017,30 @@ impl SnapshotStore {
             }
             meta.insert("kind".into(), "boot".into());
             // The RAM is restored next: what was downloaded (verified) stays in memory for
-            // prefetch-memory, and is stored after the resume (persistRam).
+            // prefetch-memory, and is stored after the resume (persistRam). But once the import has
+            // taken SLOW_IMPORT_MS (a slow network: the writes wait for nothing then), each range is
+            // stored as it arrives, so that an import cut short (the page closed, a stalled
+            // download) leaves it to the next one.
             let (url, packed, ram_m) = published_volume(&base_url, &hdr, "ram").await?;
             let mut known = HashMap::new();
-            let mut fetched =
-                import_published(&url, packed.as_deref(), &ram_m, s.store(), false, |i, d| {
-                    known.insert(*ram_m.hash(i), Rc::<[u8]>::from(d));
-                })
-                .await
-                .map_err(err_js)?;
+            let mut kept = HashSet::new();
+            let t0 = js_sys::Date::now();
+            let mut fetched = import_published(
+                &url,
+                packed.as_deref(),
+                &ram_m,
+                s.store(),
+                || js_sys::Date::now() - t0 >= SLOW_IMPORT_MS,
+                |i, d, stored| {
+                    let h = *ram_m.hash(i);
+                    if stored {
+                        kept.insert(h);
+                    }
+                    known.insert(h, Rc::<[u8]>::from(d));
+                },
+            )
+            .await
+            .map_err(err_js)?;
             // What the store had (another pod of the origin imported it) is read back while
             // the data disk and the device state are imported.
             let mut reader = s.store().clone();
@@ -2000,12 +2048,18 @@ impl SnapshotStore {
             let rest = async {
                 let (url, packed, m) = published_volume(&base_url, &hdr, "data").await?;
                 let mut fresh = HashSet::new();
-                let mut n =
-                    import_published(&url, packed.as_deref(), &m, s.store(), true, |i, _| {
+                let mut n = import_published(
+                    &url,
+                    packed.as_deref(),
+                    &m,
+                    s.store(),
+                    || true,
+                    |i, _, _| {
                         fresh.insert(*m.hash(i));
-                    })
-                    .await
-                    .map_err(err_js)?;
+                    },
+                )
+                .await
+                .map_err(err_js)?;
                 // What the store had is read back: a chunk cut short (writes are not atomic without
                 // createWritable, iOS 18) is downloaded again.
                 if discard_corrupt(&m, s.store(), &fresh)
@@ -2013,9 +2067,16 @@ impl SnapshotStore {
                     .map_err(err_js)?
                     > 0
                 {
-                    n += import_published(&url, packed.as_deref(), &m, s.store(), true, |_, _| {})
-                        .await
-                        .map_err(err_js)?;
+                    n += import_published(
+                        &url,
+                        packed.as_deref(),
+                        &m,
+                        s.store(),
+                        || true,
+                        |_, _, _| {},
+                    )
+                    .await
+                    .map_err(err_js)?;
                 }
                 let dev_file = json_str(&hdr, &["devstate", "file"])
                     .ok_or_else(|| JsValue::from_str("boot.json: no devstate"))?;
@@ -2048,14 +2109,15 @@ impl SnapshotStore {
                 Err(_) => {
                     for (h, d) in &known {
                         put_chunk(s.store(), h, d).await.map_err(err_js)?;
+                        kept.insert(*h);
                     }
                     fetched += import_published(
                         &url,
                         packed.as_deref(),
                         &ram_m,
                         s.store(),
-                        false,
-                        |i, d| {
+                        || false,
+                        |i, d, _| {
                             known.insert(*ram_m.hash(i), Rc::<[u8]>::from(d));
                         },
                     )
@@ -2067,7 +2129,9 @@ impl SnapshotStore {
                 }
             };
             *prefetched.borrow_mut() = Some(loaded);
-            unpersisted.borrow_mut().extend(known);
+            unpersisted
+                .borrow_mut()
+                .extend(known.into_iter().filter(|(h, _)| !kept.contains(h)));
             let vols = [("ram", ram_m), ("data", data_m), ("devstate", dev_m)];
             let info = SnapshotInfo {
                 name,

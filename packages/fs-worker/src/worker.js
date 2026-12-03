@@ -4,7 +4,9 @@
 //
 // host -> worker: init, attach (blk by serial, 9p by id; webpod-ws with a client: a host
 //                session), detach (a host session), fs-port, stop
-// worker -> host: volumes, ready, detached, stopped, log, error
+// worker -> host: volumes, ready, detached, stopped, log, error, download
+// download { bytes }: all this Worker downloaded so far (the image's chunks, a boot snapshot's import, their
+// manifests), at most every 250 ms while it grows: the host times what waits on a download by its progress.
 //
 // Host sessions: a host process (@webpodjs/sdk's
 // hostExec) speaks 9P to the workspace in its own session, on its own rings.
@@ -44,11 +46,15 @@
 // The guest and host sessions only (no page port, no inotify replay of host changes, not in snapshots; a memory
 // snapshot's guest mounts them again). Host sessions attach with the share's id, as webpod-ws's, with their own
 // gen and events; detach { id, client }.
-import init, { BlockVolumes, SnapshotStore, WorkspaceFs, setWritableCreate, syncHandleRetries } from "./pkg/webpod_fs_wasm.js";
-import { RingConsumer, RingProducer, settleWaits, waitReadable, waitWritable } from "./abi/index.js";
+import init, { BlockVolumes, SnapshotStore, WorkspaceFs, markStorageStalled, setStorageTimeoutMs, setWritableCreate, storageStalled, syncHandleRetries } from "./pkg/webpod_fs_wasm.js";
+import { RingConsumer, RingProducer, releaseWaits, settleWaits, waitReadable, waitWritable } from "./abi/index.js";
 import { Replays } from "./replays.js";
 import { serveWorkspace } from "./rpc.js";
+import { STORAGE_ADVICE, stalledStorageCalls, watchStorage } from "./storage-watch.js";
 import { HELLO_TIMEOUT_MS, WorkspaceClient, WorkspaceHost, tabLock } from "./tabs.js";
+
+// This Worker's calls to the origin's storage, from the start: which one does not answer.
+watchStorage();
 
 const COMPLETION_HEADER = 12;
 /** When this Worker started and its wasm was ready (init's timing log line). */
@@ -131,6 +137,32 @@ const SHARES = {
 const shares = new Map();
 let podId = "";
 const post = (m, transfer = []) => self.postMessage(m, transfer);
+
+/** Bytes this Worker's fetches downloaded: counted as their bodies arrive, posted as download messages. */
+let downloaded = 0;
+const DOWNLOAD_MS = 250;
+let downloadPosted = 0;
+let downloadTimer = null;
+const postDownload = () => {
+  downloadTimer = null;
+  downloadPosted = performance.now();
+  post({ type: "download", bytes: downloaded });
+};
+// Every fetch here, the wasm's (webpod-fs's HttpRangeFetcher, fetch_bytes) too: a boot snapshot's import or a cold
+// boot's image reads on a slow network take long, and the host waits on as long as they make progress.
+const fetchUncounted = self.fetch.bind(self);
+self.fetch = async (input, init) => {
+  const res = await fetchUncounted(input, init);
+  if (!res.body) return res;
+  const body = res.body.pipeThrough(new TransformStream({
+    transform(chunk, c) {
+      downloaded += chunk.byteLength;
+      downloadTimer ??= setTimeout(postDownload, Math.max(0, DOWNLOAD_MS - (performance.now() - downloadPosted)));
+      c.enqueue(chunk);
+    },
+  }));
+  return new Response(body, { status: res.status, statusText: res.statusText, headers: res.headers });
+};
 const log = (level, text) => post({ type: "log", level, text });
 
 /** The page's constrainedDevice() (init.constrained): a Worker cannot tell an iPad (no maxTouchPoints). */
@@ -289,6 +321,10 @@ async function pump(name, memory, fromEngine, toEngine, handle, { signal, spinUs
     }
   } catch (e) {
     if (!stopping) post({ type: "error", message: `${name}: ${e?.message ?? e}`, ...(signal ? { client: name } : {}) });
+  } finally {
+    // Nothing writes a detached session's rings again: a wait left on them would keep them.
+    releaseWaits(rx);
+    releaseWaits(tx);
   }
 }
 
@@ -446,12 +482,86 @@ function clearChildrenOf(dirs) {
   return replays.clearChildren(dirs);
 }
 
+/**
+ * The origin's storage not answering: WebKit's storage of a site left inconsistent (its website data deleted
+ * in part) may never settle some calls, and the pod waited without a word. The first call of each kind (the OPFS
+ * probe, a volume's Web Lock) gives up after init.storageTimeoutMs (default 10 s, webpod-fs); any other call of an
+ * init step pending half as long again fails the step (StorageStall), which then opens in memory. After init, a call
+ * pending twice as long is reported: a warning, and "storage-stalled" (the SDK ends a boot in progress).
+ */
+let storageTimeoutMs = 10000;
+/** The storage calls reported stalled already (stalledStorageCalls). */
+const stalledSeen = new Set();
+class StorageStall extends Error {}
+const seconds = (ms) => `${Math.round(ms / 100) / 10} s`;
+
+/**
+ * Init step `name`: `fn()`, reported to the host as this Worker's step (its "no reply to init" names it). Fails with
+ * StorageStall once a storage call not reported yet is pending 1.5 x storageTimeoutMs; what `fn` gives later is
+ * passed to `late` (closed).
+ */
+async function initStep(name, fn, late) {
+  post({ type: "step", text: `init: ${name}` });
+  let timer, stalled = false;
+  const result = fn();
+  result.then((v) => stalled && late?.(v), () => {});
+  const stall = new Promise((_, reject) => {
+    const check = () => {
+      const [c] = stalledStorageCalls(storageTimeoutMs * 1.5, stalledSeen);
+      if (!c) return void (timer = setTimeout(check, 250));
+      stalled = true;
+      reject(new StorageStall(`${c.what} did not answer in ${seconds(c.ms)}`));
+    };
+    timer = setTimeout(check, 250);
+  });
+  try {
+    return await Promise.race([result, stall]);
+  } finally {
+    clearTimeout(timer);
+    // Storage that stalled (here or in webpod-fs, which gives up on its own): what it left pending is known.
+    if (storageStalled()) stalledStorageCalls(0, stalledSeen);
+  }
+}
+
+/** An init step that opens storage: once the storage stalls in it, marked so (what opens next is in memory), and again. */
+async function openStep(name, fn, late) {
+  try {
+    return await initStep(name, fn, late);
+  } catch (e) {
+    if (!(e instanceof StorageStall)) throw e;
+    markStorageStalled(e.message);
+    return initStep(name, fn, late);
+  }
+}
+
+/**
+ * Reports the storage calls pending 2 x storageTimeoutMs, each once, every 5 s at most: the longest of them as
+ * storage-stalled, and a warning (at most one a minute, counting the others).
+ */
+function watchStalls() {
+  let warned = -Infinity, others = 0;
+  setInterval(() => {
+    const [c, ...rest] = stalledStorageCalls(2 * storageTimeoutMs, stalledSeen);
+    if (!c) return;
+    post({ type: "storage-stalled", what: c.what, ms: c.ms, advice: STORAGE_ADVICE });
+    others += rest.length;
+    if (performance.now() - warned < 60000) return void others++;
+    warned = performance.now();
+    log("warn", `storage: ${c.what} has not answered for ${seconds(c.ms)}${others ? ` (nor ${others} other calls)` : ""}: ${STORAGE_ADVICE}`);
+    others = 0;
+  }, Math.min(5000, storageTimeoutMs / 2));
+}
+
 async function onInit(m) {
   if (typeof m.constrained === "boolean") constrainedHint = m.constrained;
+  if (Number.isFinite(m.storageTimeoutMs) && m.storageTimeoutMs > 0) {
+    storageTimeoutMs = Math.ceil(m.storageTimeoutMs);
+    setStorageTimeoutMs(storageTimeoutMs);
+  }
   const t0 = performance.now();
   // The packed image (webpod-build writes <image>.wpz) is read instead of the blob when present.
   const packedUrl = m.packedUrl === false ? null : (m.packedUrl ?? `${m.imageUrl}.wpz`);
-  volumes = await BlockVolumes.open(m.podId, m.imageUrl, m.manifestUrl ?? "", m.dataSize, m.dataBackend ?? "auto", m.onConflict ?? "fail", packedUrl);
+  volumes = await openStep("volumes", () => BlockVolumes.open(m.podId, m.imageUrl, m.manifestUrl ?? "", m.dataSize, m.dataBackend ?? "auto", m.onConflict ?? "fail", packedUrl), (v) => v.close());
   const tVolumes = performance.now();
   // indirect: large reads and writes may pass their data by descriptor into the engine memory
   // (docs/design/blk-indirect.md); the host enables it in the engine's device spec.
@@ -477,7 +587,7 @@ async function onInit(m) {
     const mountPoint = (w.mountPoint ?? "/workspace").replace(/\/+$/, "") || "/";
     const args = [m.podId, mountPoint, w.uid ?? 0, w.gid ?? 0, msize];
     wsOwner = { uid: w.uid ?? 0, gid: w.gid ?? 0 };
-    workspace = await WorkspaceFs.open(...args);
+    workspace = await openStep("workspace", () => WorkspaceFs.open(...args), (ws) => ws.close());
     limitBuffered(workspace);
     if (workspace.ephemeral === "") startHost(m.podId, new BroadcastChannel(`webpod:ws:${m.podId}`));
     else if (workspace.ephemeral === "locked" && w.shareTabs !== false) {
@@ -515,12 +625,24 @@ async function onInit(m) {
   }
   if (isWebKit()) setInterval(() => performance.now() - lastActive < IDLE_GC_MS && (gcLitter = new ArrayBuffer(4096)), 1000);
   // Snapshots live in OPFS; without it (e.g. WebKit temporary profiles) they are unavailable.
-  snapshots = await SnapshotStore.open(m.podId).catch((e) => {
+  snapshots = storageStalled() ? null : await initStep("snapshots", () => SnapshotStore.open(m.podId)).catch((e) => {
+    if (e instanceof StorageStall) markStorageStalled(e.message);
     log("warn", `snapshots unavailable: ${e?.message ?? e}`);
     return null;
   });
-  if (m.restore) await restoreSnapshot(m.restore, m.force === true);
-  const dataEphemeral = !volumes.ephemeral ? "" : m.dataBackend === "memory" ? "memory" : "locked";
+  if (m.restore) {
+    await initStep("restore", () => restoreSnapshot(m.restore, m.force === true)).catch((e) => {
+      throw e instanceof StorageStall ? new Error(`restore ${m.restore}: ${e.message}; ${STORAGE_ADVICE}`) : e;
+    });
+  }
+  const stalled = storageStalled();
+  const dataEphemeral = !volumes.ephemeral ? "" : m.dataBackend === "memory" ? "memory" : stalled ? "stalled" : "locked";
+  if (stalled) {
+    // In memory, then: what this tab writes is gone with it.
+    const what = [dataEphemeral === "stalled" && "the data disk", wsEphemeral === "stalled" && "the workspace"].filter(Boolean);
+    log("warn", `storage: ${stalled}: ${what.length ? `${what.join(" and ")} in memory in this tab (not kept), ` : ""}no snapshots; ${STORAGE_ADVICE}`);
+  }
+  watchStalls();
   // dataFresh: nothing was ever written to the data disk (a new pod, not restored), so a boot
   // snapshot's data disk can replace it.
   const dataFresh = volumes.dataFresh && !m.restore;
@@ -596,6 +718,8 @@ function sweepChunks(delayMs) {
  * taken on another image (the data disk holds the overlay's upper layer).
  */
 function needSnapshots() {
+  const stalled = storageStalled();
+  if (!snapshots && stalled) throw new Error(`snapshots need the site's storage: ${stalled}; ${STORAGE_ADVICE}`);
   if (!snapshots) throw new Error("snapshots need OPFS, which does not work in this browser context");
 }
 

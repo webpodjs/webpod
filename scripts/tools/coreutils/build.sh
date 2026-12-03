@@ -21,6 +21,8 @@ node -e '
   const have = Object.keys(m).filter((c) => c !== "coreutils").sort().join(" ");
   if (want !== have) { console.error("coreutils: the manifest is not the build'"'"'s utilities\n  build:    " + want + "\n  manifest: " + have); process.exit(1); }
 ' "$TOOLS/coreutils/tool.json" "$list"
+# The package's complete source: what this fetched (common/toolchain.sh).
+source_offer
 if [ -n "$NATIVE" ]; then
   (cd "$src" && $CARGO build --locked --release --no-default-features --features feat_wasm)
   cp "$src/target/release/coreutils" "$NATIVE/coreutils"

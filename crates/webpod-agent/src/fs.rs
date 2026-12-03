@@ -378,7 +378,9 @@ pub type Ack = (Out, u32);
 /// Queues changes for [`replay`] on one thread, in order: replays of related paths (a directory
 /// and a file in it, a create and a later delete of one path) must neither overlap nor swap. With
 /// `ack` (FsReplay), the batch is skipped while nothing watches its file system with inotify (a
-/// watcher that starts later reads the tree as it is), and answered either way.
+/// watcher that starts later reads the tree as it is), and so is each change no inotify watch can
+/// see ([`replay_seen`]); answered either way: one with nothing replayed [`SKIPPED_SPACING`]
+/// after the last such one at the soonest.
 pub fn replay_later(changes: Vec<FsEvent>, ack: Option<Ack>) {
     type Batch = (Vec<FsEvent>, Option<Ack>);
     static QUEUE: OnceLock<Mutex<mpsc::Sender<Batch>>> = OnceLock::new();
@@ -386,9 +388,37 @@ pub fn replay_later(changes: Vec<FsEvent>, ack: Option<Ack>) {
         let (tx, rx) = mpsc::channel::<Batch>();
         thread::spawn(move || {
             let mut marks = InotifyMarks::default();
+            let mut skipped: Option<Instant> = None;
+            let mut made = HashMap::new();
             for (changes, ack) in rx {
-                if ack.is_none() || marks.watched(&changes) {
+                let replayed = if ack.is_none() {
                     replay(&changes);
+                    true
+                } else if marks.watched(&changes) {
+                    let dev = changes
+                        .first()
+                        .and_then(|c| Path::new(&c.path).parent())
+                        .and_then(|dir| marks.device(dir));
+                    match (dev, WatchedInodes::scan()) {
+                        (Some(dev), Ok(mut seen)) if seen.only_inotify && seen.on(dev) => {
+                            replay_seen(&changes, &mut seen, &mut made) > 0
+                        }
+                        // Watched in a way the inotify marks do not show: all of it.
+                        _ => {
+                            replay(&changes);
+                            true
+                        }
+                    }
+                } else {
+                    false
+                };
+                if !replayed {
+                    if let Some(wait) =
+                        skipped.and_then(|t| SKIPPED_SPACING.checked_sub(t.elapsed()))
+                    {
+                        thread::sleep(wait);
+                    }
+                    skipped = Some(Instant::now());
                 }
                 if let Some((out, req)) = ack {
                     out.send(GuestMsg::Result {
@@ -405,17 +435,40 @@ pub fn replay_later(changes: Vec<FsEvent>, ack: Option<Ack>) {
     let _ = queue.lock().map(|tx| tx.send((changes, ack)));
 }
 
-/// The file systems with inotify marks in the guest (any process), read from `/proc/*/fdinfo`:
-/// again after [`MARKS_WATCHED_TTL`] when the device had a mark, after [`MARKS_UNWATCHED_TTL`]
-/// when it had none (a watcher starting meanwhile misses at most that much).
-#[derive(Default)]
+/// The file systems with an inotify mark in the guest (any process). The webpod guest kernel lists
+/// them in [`WATCHED_LIST`] (guest/patches/0002-fsnotify-watched.patch), read for every batch;
+/// with another kernel they are read from `/proc/*/fdinfo`: again after [`MARKS_WATCHED_TTL`] when
+/// the device had a mark, after [`MARKS_UNWATCHED_TTL`] when it had none (a watcher starting
+/// meanwhile misses at most that much).
 struct InotifyMarks {
+    /// [`WATCHED_LIST`], or none once the kernel did not have it.
+    list: Option<PathBuf>,
     devices: HashSet<u64>,
     read: Option<Instant>,
     /// The device of the last batch's directory (a stat on 9P costs ~10 ms under TCG).
     dir: Option<(PathBuf, u64, Instant)>,
 }
 
+impl Default for InotifyMarks {
+    fn default() -> Self {
+        Self {
+            list: Some(PathBuf::from(WATCHED_LIST)),
+            devices: HashSet::new(),
+            read: None,
+            dir: None,
+        }
+    }
+}
+
+/// The SDK sends the next batch once this one is answered: skipped batches answered at once made a
+/// host npm install send one per guest round trip (2 200 for ng's, each costing the guest; 300 with
+/// the fdinfo scan, about 340 with this). A guest process the SDK starts waits for the batches
+/// before it (settle) up to this much longer.
+const SKIPPED_SPACING: Duration = Duration::from_millis(50);
+
+/// The s_dev (hex) of each file system with an fsnotify mark now, one per line: one small read,
+/// where the fdinfo scan made the engine compile about a thousand TBs during an npm install.
+const WATCHED_LIST: &str = "/proc/fs/fsnotify_watched";
 /// How long a read of the inotify marks answers for a device that had one.
 const MARKS_WATCHED_TTL: Duration = Duration::from_millis(200);
 /// How long it answers for a device that had none: short, as a batch it answers for is skipped.
@@ -427,15 +480,19 @@ impl InotifyMarks {
         let Some(dir) = changes.first().and_then(|c| Path::new(&c.path).parent()) else {
             return true;
         };
-        let dev = match &self.dir {
-            Some((d, dev, at)) if d == dir && at.elapsed() < Duration::from_secs(2) => *dev,
-            _ => {
-                let Some(dev) = device_of(dir) else {
-                    return true;
-                };
-                self.dir = Some((dir.to_path_buf(), dev, Instant::now()));
-                dev
+        if let Some(list) = &self.list {
+            match watched_list(list) {
+                // Nothing watched at all: not even the stat of the directory.
+                Ok(devices) if devices.is_empty() => return false,
+                Ok(devices) => {
+                    return self.device(dir).is_none_or(|dev| devices.contains(&dev));
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => self.list = None,
+                Err(_) => return true,
             }
+        }
+        let Some(dev) = self.device(dir) else {
+            return true;
         };
         let ttl = if self.devices.contains(&dev) {
             MARKS_WATCHED_TTL
@@ -451,6 +508,26 @@ impl InotifyMarks {
         }
         self.devices.contains(&dev)
     }
+
+    /// The device of `dir`, the last one's again for 2 s.
+    fn device(&mut self, dir: &Path) -> Option<u64> {
+        match &self.dir {
+            Some((d, dev, at)) if d == dir && at.elapsed() < Duration::from_secs(2) => Some(*dev),
+            _ => {
+                let dev = device_of(dir)?;
+                self.dir = Some((dir.to_path_buf(), dev, Instant::now()));
+                Some(dev)
+            }
+        }
+    }
+}
+
+/// The devices of [`WATCHED_LIST`].
+fn watched_list(path: &Path) -> io::Result<HashSet<u64>> {
+    Ok(fs::read_to_string(path)?
+        .lines()
+        .filter_map(|l| u64::from_str_radix(l.trim(), 16).ok())
+        .collect())
 }
 
 /// The kernel device number (as `/proc/*/fdinfo` shows it) of the file system holding `path`, or
@@ -498,20 +575,192 @@ fn inotify_devices() -> io::Result<HashSet<u64>> {
     Ok(devices)
 }
 
+/// The inodes with an inotify watch in the guest: `ino:` and `sdev:` of every `inotify` line of
+/// every inotify fd's fdinfo.
+struct WatchedInodes {
+    /// `/proc/<pid>/fdinfo/<fd>` of each inotify fd the scan found, read again by [`Self::reread`].
+    fds: Vec<PathBuf>,
+    inodes: HashSet<(u64, u64)>,
+    /// No fanotify fd: inotify's marks are all there is to see (dnotify's, never used now, aside).
+    only_inotify: bool,
+}
+
+/// How long a directory a replay made, in a watched one, may take to get a watch of its own: a
+/// recursive watcher adds one when it reads the create (a native one misses what is made in it
+/// before that too). Its changes until then wait; then they are replayed, or skipped as unwatched.
+const MADE_DIR_WAIT: Duration = Duration::from_millis(250);
+const MADE_DIR_POLL: Duration = Duration::from_millis(25);
+
+impl WatchedInodes {
+    /// Every process's inotify fds and their marks.
+    fn scan() -> io::Result<Self> {
+        let mut w = WatchedInodes {
+            fds: Vec::new(),
+            inodes: HashSet::new(),
+            only_inotify: true,
+        };
+        for proc in fs::read_dir("/proc")?.flatten() {
+            if !proc
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
+            {
+                continue;
+            }
+            let Ok(fds) = fs::read_dir(proc.path().join("fd")) else {
+                continue;
+            };
+            for fd in fds.flatten() {
+                match fs::read_link(fd.path())
+                    .ok()
+                    .as_deref()
+                    .and_then(Path::to_str)
+                {
+                    Some("anon_inode:inotify") => {
+                        w.fds.push(proc.path().join("fdinfo").join(fd.file_name()))
+                    }
+                    Some("anon_inode:[fanotify]") => w.only_inotify = false,
+                    _ => {}
+                }
+            }
+        }
+        w.reread();
+        Ok(w)
+    }
+
+    /// The marks of the fds found by the scan, read again.
+    fn reread(&mut self) {
+        self.inodes.clear();
+        for info in &self.fds {
+            let Ok(info) = fs::read_to_string(info) else {
+                continue;
+            };
+            for line in info.lines().filter(|l| l.starts_with("inotify ")) {
+                let field = |k: &str| {
+                    line.split_whitespace()
+                        .find_map(|f| f.strip_prefix(k))
+                        .and_then(|v| u64::from_str_radix(v, 16).ok())
+                };
+                if let (Some(dev), Some(ino)) = (field("sdev:"), field("ino:")) {
+                    self.inodes.insert((dev, ino));
+                }
+            }
+        }
+    }
+
+    /// Something on device `dev` has a mark.
+    fn on(&self, dev: u64) -> bool {
+        self.inodes.iter().any(|&(d, _)| d == dev)
+    }
+}
+
+/// The device (as fdinfo shows it) and inode of `path`.
+fn inode_of(path: &Path, follow: bool) -> Option<(u64, u64)> {
+    let meta = if follow {
+        fs::metadata(path)
+    } else {
+        fs::symlink_metadata(path)
+    }
+    .ok()?;
+    let dev = (u64::from(libc::major(meta.dev())) << 20) | u64::from(libc::minor(meta.dev()));
+    Some((dev, meta.ino()))
+}
+
+/// Replays the changes an inotify watch can see: in a directory with a watch, or a modify of a
+/// file with one (a create or delete makes another inode, which none watches yet). A host's npm
+/// install into a node_modules its watchers ignore is then a stat of each directory, not four 9P
+/// round trips per file. A directory a replay makes in a watched one is waited for up to
+/// [`MADE_DIR_WAIT`] (`made`, kept across batches) before what is in it counts as unwatched.
+/// Returns how many it replayed.
+fn replay_seen(
+    changes: &[FsEvent],
+    seen: &mut WatchedInodes,
+    made: &mut HashMap<PathBuf, Instant>,
+) -> usize {
+    made.retain(|_, at| at.elapsed() < MADE_DIR_WAIT);
+    // Directories: watched or not, for this batch.
+    let mut dirs: HashMap<PathBuf, bool> = HashMap::new();
+    let mut replayed = 0;
+    for change in changes {
+        let path = Path::new(&change.path);
+        let Some(dir) = path.parent().filter(|_| path.is_absolute()) else {
+            continue;
+        };
+        let watched = match dirs.get(dir) {
+            Some(&w) => w,
+            None => {
+                let w = dir_watched(dir, seen, made);
+                dirs.insert(dir.to_path_buf(), w);
+                w
+            }
+        };
+        let watched = watched
+            || (change.kind == FsEventKind::Modify
+                && inode_of(path, false).is_some_and(|id| seen.inodes.contains(&id)));
+        if !watched {
+            continue;
+        }
+        replayed += 1;
+        if replay_change(change) {
+            made.insert(path.to_path_buf(), Instant::now());
+            dirs.remove(path);
+        }
+    }
+    replayed
+}
+
+/// `dir` has a watch; one a replay made (`made`) is waited for until [`MADE_DIR_WAIT`] is over.
+fn dir_watched(dir: &Path, seen: &mut WatchedInodes, made: &HashMap<PathBuf, Instant>) -> bool {
+    let Some(id) = inode_of(dir, true) else {
+        return false;
+    };
+    if seen.inodes.contains(&id) {
+        return true;
+    }
+    let Some(at) = made.get(dir) else {
+        return false;
+    };
+    while at.elapsed() < MADE_DIR_WAIT {
+        thread::sleep(MADE_DIR_POLL);
+        seen.reread();
+        if seen.inodes.contains(&id) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Replays changes made outside the guest so inotify watchers see them (workspace-fs.md §3).
 /// Best effort: a path that no longer matches the change (e.g. modified, then deleted) is skipped.
 pub fn replay(changes: &[FsEvent]) {
     for change in changes {
-        let path = Path::new(&change.path);
-        if !path.is_absolute() {
-            continue;
+        replay_change(change);
+    }
+}
+
+/// Replays one change; true for the create of a directory.
+fn replay_change(change: &FsEvent) -> bool {
+    let path = Path::new(&change.path);
+    if !path.is_absolute() {
+        return false;
+    }
+    match change.kind {
+        FsEventKind::Modify => {
+            let _ = touch_in_place(path);
+            false
         }
-        let _ = match change.kind {
-            FsEventKind::Modify => touch_in_place(path),
-            FsEventKind::Create => replay_create(path, || {}),
-            FsEventKind::Delete => replay_delete(path, || {}),
-            FsEventKind::Overflow => Ok(()),
-        };
+        FsEventKind::Create => match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                let _ = replay_create_with(path, &meta, || {});
+                meta.is_dir()
+            }
+            Err(_) => false,
+        },
+        FsEventKind::Delete => {
+            let _ = replay_delete(path, || {});
+            false
+        }
+        FsEventKind::Overflow => false,
     }
 }
 
@@ -521,10 +770,15 @@ pub fn replay(changes: &[FsEvent]) {
 /// 9P has no `RENAME_NOREPLACE` (v9fs refuses rename flags), but `link` fails with `EEXIST` on
 /// the server. A directory: see [`replay_create_dir`]. `between` runs while the entry is away
 /// (tests).
+#[cfg(test)]
 fn replay_create(path: &Path, between: impl FnOnce()) -> io::Result<()> {
-    let meta = fs::symlink_metadata(path)?;
+    replay_create_with(path, &fs::symlink_metadata(path)?, between)
+}
+
+/// [`replay_create`] of `path`, whose metadata is `meta`.
+fn replay_create_with(path: &Path, meta: &Metadata, between: impl FnOnce()) -> io::Result<()> {
     if meta.is_dir() {
-        return replay_create_dir(path, &meta, between);
+        return replay_create_dir(path, meta, between);
     }
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".~wp");
@@ -801,7 +1055,10 @@ mod tests {
         let fd = sys::inotify_init().unwrap();
         sys::inotify_add_watch(fd.as_raw_fd(), &d, WATCH_MASK).unwrap();
         assert!(inotify_devices().unwrap().contains(&dev), "our own mark");
-        let mut marks = InotifyMarks::default();
+        let mut marks = InotifyMarks {
+            list: None,
+            ..Default::default()
+        };
         let change = FsEvent {
             kind: FsEventKind::Create,
             path: d.join("f").to_string_lossy().into_owned(),
@@ -820,13 +1077,167 @@ mod tests {
             kind: FsEventKind::Create,
             path: d.join("f").to_string_lossy().into_owned(),
         };
-        let mut marks = InotifyMarks::default();
+        let mut marks = InotifyMarks {
+            list: None,
+            ..Default::default()
+        };
         // Unwatched unless something on this machine watches the same file system.
         let _ = marks.watched(std::slice::from_ref(&change));
         let fd = sys::inotify_init().unwrap();
         sys::inotify_add_watch(fd.as_raw_fd(), &d, WATCH_MASK).unwrap();
         thread::sleep(MARKS_UNWATCHED_TTL + Duration::from_millis(10));
         assert!(marks.watched(&[change]), "a new mark is read again soon");
+        drop(fd);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn the_kernel_list_of_watched_file_systems_is_read_for_every_batch() {
+        let d = scratch("marks-list");
+        let list = d.join("fsnotify_watched");
+        let change = FsEvent {
+            kind: FsEventKind::Create,
+            path: d.join("sub/f").to_string_lossy().into_owned(),
+        };
+        let dev = device_of(&d).unwrap();
+        let mut marks = InotifyMarks {
+            list: Some(list.clone()),
+            ..Default::default()
+        };
+        fs::write(&list, "").unwrap();
+        assert!(
+            !marks.watched(std::slice::from_ref(&change)),
+            "nothing watched"
+        );
+        assert!(marks.dir.is_none(), "no stat while nothing is watched");
+        fs::write(&list, format!("{:x}\n", dev + 1)).unwrap();
+        assert!(
+            !marks.watched(std::slice::from_ref(&change)),
+            "another file system"
+        );
+        fs::write(&list, format!("{:x}\n{dev:x}\n", dev + 1)).unwrap();
+        assert!(
+            marks.watched(std::slice::from_ref(&change)),
+            "at once, no TTL"
+        );
+        // A kernel without the list: the fdinfo scan from then on.
+        fs::remove_file(&list).unwrap();
+        let fd = sys::inotify_init().unwrap();
+        sys::inotify_add_watch(fd.as_raw_fd(), &d, WATCH_MASK).unwrap();
+        assert!(marks.watched(&[change]));
+        assert!(marks.list.is_none());
+        drop(fd);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn watched_inodes_are_read_from_fdinfo() {
+        let d = scratch("inodes");
+        let (a, b) = (d.join("a"), d.join("b"));
+        fs::create_dir(&a).unwrap();
+        fs::create_dir(&b).unwrap();
+        let fd = sys::inotify_init().unwrap();
+        sys::inotify_add_watch(fd.as_raw_fd(), &a, WATCH_MASK).unwrap();
+        let seen = WatchedInodes::scan().unwrap();
+        let id = inode_of(&a, true).unwrap();
+        assert!(seen.inodes.contains(&id), "our own watch");
+        assert!(!seen.inodes.contains(&inode_of(&b, true).unwrap()));
+        assert!(seen.on(id.0));
+        drop(fd);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    fn change(kind: FsEventKind, path: &Path) -> FsEvent {
+        FsEvent {
+            kind,
+            path: path.to_string_lossy().into_owned(),
+        }
+    }
+
+    #[test]
+    fn a_batch_replays_only_what_a_watch_can_see() {
+        let d = scratch("seen");
+        let (a, b) = (d.join("a"), d.join("b"));
+        fs::create_dir(&a).unwrap();
+        fs::create_dir(&b).unwrap();
+        for f in [a.join("f"), b.join("f"), b.join("w")] {
+            fs::write(f, b"x").unwrap();
+        }
+        let ctime = |p: &Path| {
+            let m = fs::symlink_metadata(p).unwrap();
+            (m.ctime(), m.ctime_nsec())
+        };
+        let before = ctime(&b.join("f"));
+        // A directory watched, and a file in an unwatched one.
+        let fd = sys::inotify_init().unwrap();
+        sys::inotify_add_watch(fd.as_raw_fd(), &a, WATCH_MASK).unwrap();
+        sys::inotify_add_watch(fd.as_raw_fd(), &b.join("w"), WATCH_MASK).unwrap();
+        let changes = [
+            change(FsEventKind::Create, &a.join("f")),
+            change(FsEventKind::Create, &b.join("f")),
+            change(FsEventKind::Modify, &b.join("f")),
+            change(FsEventKind::Modify, &b.join("w")),
+        ];
+        let mut seen = WatchedInodes::scan().unwrap();
+        assert_eq!(replay_seen(&changes, &mut seen, &mut HashMap::new()), 2);
+        assert_eq!(ctime(&b.join("f")), before, "b/f is not touched");
+        let events = inotify_events(&fd);
+        assert!(
+            events.contains(&(libc::IN_MOVED_FROM, "f".into())),
+            "{events:?}"
+        );
+        assert!(
+            events.contains(&(libc::IN_CREATE, "f".into())),
+            "{events:?}"
+        );
+        assert!(
+            events.contains(&(libc::IN_ATTRIB, String::new())),
+            "b/w: {events:?}"
+        );
+        drop(fd);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_directory_a_replay_makes_waits_for_its_watch() {
+        let d = scratch("made");
+        let (sub, other) = (d.join("sub"), d.join("other"));
+        for dir in [&sub, &other] {
+            fs::create_dir(dir).unwrap();
+            fs::write(dir.join("f"), b"x").unwrap();
+        }
+        let fd = sys::inotify_init().unwrap();
+        sys::inotify_add_watch(fd.as_raw_fd(), &d, WATCH_MASK).unwrap();
+        let mut seen = WatchedInodes::scan().unwrap();
+        let mut made = HashMap::new();
+        // A recursive watcher adds a watch for sub a moment after the replay of its create.
+        let raw = fd.as_raw_fd();
+        let watcher = {
+            let sub = sub.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(60));
+                sys::inotify_add_watch(raw, &sub, WATCH_MASK).unwrap();
+            })
+        };
+        let changes = [
+            change(FsEventKind::Create, &sub),
+            change(FsEventKind::Create, &sub.join("f")),
+        ];
+        assert_eq!(replay_seen(&changes, &mut seen, &mut made), 2);
+        watcher.join().unwrap();
+        let events = inotify_events(&fd);
+        assert!(
+            events.contains(&(libc::IN_MOVED_FROM, "f".into())),
+            "{events:?}"
+        );
+        // One that gets no watch: what is in it is skipped once MADE_DIR_WAIT is over.
+        let t = Instant::now();
+        let changes = [
+            change(FsEventKind::Create, &other),
+            change(FsEventKind::Create, &other.join("f")),
+        ];
+        assert_eq!(replay_seen(&changes, &mut seen, &mut made), 1);
+        assert!(t.elapsed() >= MADE_DIR_WAIT);
         drop(fd);
         fs::remove_dir_all(&d).unwrap();
     }

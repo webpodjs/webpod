@@ -21,7 +21,8 @@
     "feat.patch": "diff --git a/src/main.c b/src/main.c\nindex 107a0a6..a882ebb 100644\n--- a/src/main.c\n+++ b/src/main.c\n@@ -2,7 +2,8 @@\n #include \"util.h\"\n \n int main(void) {\n-  /* TODO: read the arguments */\n+  /* the arguments are not read yet */\n+  puts(\"feature\");\n   printf(\"%d\\n\", add(2, 3));\n   return 0;\n }\n",
     "conflict.patch": "diff --git a/src/main.c b/src/main.c\nindex 107a0a6..5dc067d 100644\n--- a/src/main.c\n+++ b/src/main.c\n@@ -2,7 +2,7 @@\n #include \"util.h\"\n \n int main(void) {\n-  /* TODO: read the arguments */\n+  /* arguments: none */\n   printf(\"%d\\n\", add(2, 3));\n   return 0;\n }\n",
     "readme.patch": "diff --git a/README.md b/README.md\nindex d49cd4c..48f69b3 100644\n--- a/README.md\n+++ b/README.md\n@@ -1,5 +1,8 @@\n # demo\n \n-A small project to try git on.\n+A small project to try git on, now with a feature list.\n+\n+- adds numbers\n+- subtracts numbers\n \n It has sources in src/ and documents in docs/.\n",
-    "guide.patch": "diff --git a/docs/guide.md b/docs/guide.md\nindex b7bb822..5ab03d7 100644\n--- a/docs/guide.md\n+++ b/docs/guide.md\n@@ -2,4 +2,4 @@\n \n Build with `cc src/*.c`.\n \n-Todo: write more of this guide.\n+Todo: write more of this guide (soon).\n"
+    "guide.patch": "diff --git a/docs/guide.md b/docs/guide.md\nindex b7bb822..5ab03d7 100644\n--- a/docs/guide.md\n+++ b/docs/guide.md\n@@ -2,4 +2,4 @@\n \n Build with `cc src/*.c`.\n \n-Todo: write more of this guide.\n+Todo: write more of this guide (soon).\n",
+    "home/githttp.cjs": "// The tests' smart HTTP server (git http-backend's work): node home/githttp.cjs <port>, the repositories in its\n// directory and below, /<repo>/info/refs and /<repo>/git-upload-pack or git-receive-pack, each a `git upload-pack` or\n// `git receive-pack --stateless-rpc` of PATH's git (the tests' native build, or the package's in host mode).\n// /private/<path> is /srv/<path> for user tester, password s3cret (Basic) only; /moved/<path> redirects to /srv/<path>,\n// /moved-private/<path> to /private/<path>. With a second port (node home/githttp.cjs <port> <port2>),\n// /away/<port2>/<path> redirects to http://127.0.0.1:<port2>/<path>, another origin, which refuses (400) credentials it\n// has not asked for (no 401 yet): a client sends none across origins. Protocol v0.\n\"use strict\";\nconst http = require(\"http\"), zlib = require(\"zlib\"), fs = require(\"fs\"), path = require(\"path\");\nconst { spawn } = require(\"child_process\");\nconst [port, port2] = process.argv.slice(2).map(Number), root = process.cwd();\nconst asked = new Set();\nconst pkt = (s) => Buffer.concat([Buffer.from((Buffer.byteLength(s) + 4).toString(16).padStart(4, \"0\")), Buffer.from(s)]);\nconst fail = (res, code) => { res.writeHead(code, { \"Content-Type\": \"text/plain\" }); res.end(); };\nconst serve = (at) => (req, res) => {\n  const u = new URL(req.url, \"http://x\");\n  if (u.pathname.startsWith(\"/moved/\")) { res.writeHead(301, { Location: \"/srv/\" + u.pathname.slice(7) + u.search }); return res.end(); }\n  if (u.pathname.startsWith(\"/moved-private/\")) { res.writeHead(301, { Location: \"/private/\" + u.pathname.slice(15) + u.search }); return res.end(); }\n  const away = /^\\/away\\/(\\d+)\\/(.*)$/.exec(u.pathname);\n  if (away) { res.writeHead(302, { Location: \"http://127.0.0.1:\" + away[1] + \"/\" + away[2] + u.search }); return res.end(); }\n  if (at === port2 && req.headers.authorization && !asked.has(at)) {\n    res.writeHead(400, { \"Content-Type\": \"text/plain\" });\n    return res.end(\"credentials sent unasked to another origin\\n\");\n  }\n  const m = /^(\\/.+?)\\/(info\\/refs|git-upload-pack|git-receive-pack)$/.exec(u.pathname);\n  const dir = m && path.join(root, m[1].replace(/^\\/private\\//, \"/srv/\"));\n  if (!m || !dir.startsWith(root + \"/\") || !fs.existsSync(path.join(dir, \"HEAD\"))) return fail(res, 404);\n  if (m[1].startsWith(\"/private/\") && req.headers.authorization !== \"Basic \" + Buffer.from(\"tester:s3cret\").toString(\"base64\")) {\n    asked.add(at);\n    res.writeHead(401, { \"WWW-Authenticate\": 'Basic realm=\"git\"', \"Content-Type\": \"text/plain\" });\n    return res.end();\n  }\n  const refs = m[2] === \"info/refs\", service = refs ? u.searchParams.get(\"service\") : m[2];\n  if (service !== \"git-upload-pack\" && service !== \"git-receive-pack\") return fail(res, 403);\n  if (!refs && req.method !== \"POST\") return fail(res, 405);\n  const git = spawn(\"git\", [service.slice(4), \"--stateless-rpc\", ...(refs ? [\"--advertise-refs\"] : []), dir], { stdio: [\"pipe\", \"pipe\", \"inherit\"] });\n  git.on(\"error\", () => fail(res, 500));\n  res.writeHead(200, { \"Content-Type\": \"application/x-\" + service + (refs ? \"-advertisement\" : \"-result\"), \"Cache-Control\": \"no-cache\" });\n  if (refs) {\n    git.stdin.end();\n    res.write(Buffer.concat([pkt(\"# service=\" + service + \"\\n\"), Buffer.from(\"0000\")]));\n  } else (req.headers[\"content-encoding\"] === \"gzip\" ? req.pipe(zlib.createGunzip()) : req).pipe(git.stdin);\n  git.stdout.pipe(res);\n};\nfor (const p of [port, port2]) if (p) http.createServer(serve(p)).listen(p, \"127.0.0.1\");\n"
   },
   "cases": [
     {
@@ -2915,6 +2916,5228 @@
         "commit",
         "-m",
         "nothing"
+      ]
+    },
+    {
+      "name": "alias-builtin-subdir",
+      "cwd": "src",
+      "before": [
+        [
+          "git",
+          "-C",
+          "..",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "-C",
+          "..",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "-C",
+          "..",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "-C",
+          "..",
+          "apply",
+          "feat.patch",
+          "readme.patch"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "st"
+      ]
+    },
+    {
+      "name": "alias-shell",
+      "cwd": "src",
+      "before": [
+        [
+          "git",
+          "-C",
+          "..",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "-C",
+          "..",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "-C",
+          "..",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "-c",
+        "alias.where=!node -e 'console.log(process.cwd() + \" \" + process.env.GIT_PREFIX)'",
+        "where"
+      ]
+    },
+    {
+      "name": "alias-shell-exit",
+      "code": 3,
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "-c",
+        "alias.three=!node -e 'process.exit(3)'",
+        "three"
+      ]
+    },
+    {
+      "name": "alias-missing",
+      "code": 128,
+      "stderr": true,
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "-c",
+        "alias.nope=!nosuchprogram",
+        "nope"
+      ]
+    },
+    {
+      "name": "hook-pre-commit-reject",
+      "code": 1,
+      "stderr": true,
+      "extra": {
+        ".git/hooks/pre-commit": {
+          "content": "#!/usr/bin/env node\n// pre-commit: what it is given, and no TODO in src/main.c\nconst fs = require(\"fs\");\nconst env = [\"GIT_INDEX_FILE\", \"GIT_EDITOR\", \"GIT_PREFIX\"].map((k) => k + \"=\" + (process.env[k] ?? \"-\")).join(\" \");\nconsole.log(\"pre-commit [\" + process.argv.slice(2).join(\" \") + \"] in \" + process.cwd() + \": \" + env);\nif (fs.readFileSync(\"src/main.c\", \"utf8\").includes(\"TODO\")) {\n  console.error(\"pre-commit: src/main.c has a TODO\");\n  process.exit(1);\n}\n",
+          "mode": 493
+        }
+      },
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "--no-verify",
+          "-m",
+          "initial"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "second"
+      ],
+      "verify": [
+        [
+          "git",
+          "log",
+          "--format=%s"
+        ]
+      ]
+    },
+    {
+      "name": "hook-pre-commit-pass",
+      "stderr": true,
+      "extra": {
+        ".git/hooks/pre-commit": {
+          "content": "#!/usr/bin/env node\n// pre-commit: what it is given, and no TODO in src/main.c\nconst fs = require(\"fs\");\nconst env = [\"GIT_INDEX_FILE\", \"GIT_EDITOR\", \"GIT_PREFIX\"].map((k) => k + \"=\" + (process.env[k] ?? \"-\")).join(\" \");\nconsole.log(\"pre-commit [\" + process.argv.slice(2).join(\" \") + \"] in \" + process.cwd() + \": \" + env);\nif (fs.readFileSync(\"src/main.c\", \"utf8\").includes(\"TODO\")) {\n  console.error(\"pre-commit: src/main.c has a TODO\");\n  process.exit(1);\n}\n",
+          "mode": 493
+        }
+      },
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "--no-verify",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "commit",
+        "-q",
+        "-am",
+        "feature: print a line"
+      ],
+      "verify": [
+        [
+          "git",
+          "log",
+          "--format=%s"
+        ],
+        [
+          "git",
+          "status",
+          "--short"
+        ]
+      ]
+    },
+    {
+      "name": "hook-no-verify",
+      "stderr": true,
+      "extra": {
+        ".git/hooks/pre-commit": {
+          "content": "#!/usr/bin/env node\n// pre-commit: what it is given, and no TODO in src/main.c\nconst fs = require(\"fs\");\nconst env = [\"GIT_INDEX_FILE\", \"GIT_EDITOR\", \"GIT_PREFIX\"].map((k) => k + \"=\" + (process.env[k] ?? \"-\")).join(\" \");\nconsole.log(\"pre-commit [\" + process.argv.slice(2).join(\" \") + \"] in \" + process.cwd() + \": \" + env);\nif (fs.readFileSync(\"src/main.c\", \"utf8\").includes(\"TODO\")) {\n  console.error(\"pre-commit: src/main.c has a TODO\");\n  process.exit(1);\n}\n",
+          "mode": 493
+        }
+      },
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "--no-verify",
+          "-m",
+          "initial"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "commit",
+        "-q",
+        "--no-verify",
+        "--allow-empty",
+        "-m",
+        "second"
+      ],
+      "verify": [
+        [
+          "git",
+          "log",
+          "--format=%s"
+        ]
+      ]
+    },
+    {
+      "name": "hook-commit-msg",
+      "stderr": true,
+      "extra": {
+        ".git/hooks/commit-msg": {
+          "content": "#!/usr/bin/env node\n// commit-msg: a trailer added to the message file it is given\nconst fs = require(\"fs\");\nconst file = process.argv[2];\nconsole.log(\"commit-msg \" + file);\nfs.writeFileSync(file, fs.readFileSync(file, \"utf8\").trimEnd() + \"\\n\\nChecked-by: the commit-msg hook\\n\");\n",
+          "mode": 493
+        },
+        ".git/hooks/post-commit": {
+          "content": "#!/usr/bin/env node\nconsole.log(\"post-commit: stdout\");\nconsole.error(\"post-commit: stderr\");\n",
+          "mode": 493
+        }
+      },
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "with hooks"
+      ],
+      "verify": [
+        [
+          "git",
+          "log",
+          "-1",
+          "--format=%B"
+        ]
+      ]
+    },
+    {
+      "name": "hook-post-rewrite",
+      "stderr": true,
+      "extra": {
+        ".git/hooks/post-rewrite": {
+          "content": "#!/usr/bin/env node\n// post-rewrite: its argument and what it reads on stdin\nlet text = \"\";\nprocess.stdin.on(\"data\", (d) => { text += d; }).on(\"end\", () => console.log(\"post-rewrite \" + process.argv[2] + \": \" + JSON.stringify(text)));\n",
+          "mode": 493
+        }
+      },
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "commit",
+        "-q",
+        "--amend",
+        "-m",
+        "amended"
+      ],
+      "verify": [
+        [
+          "git",
+          "log",
+          "--format=%s"
+        ]
+      ]
+    },
+    {
+      "name": "hooks-path",
+      "stderr": true,
+      "extra": {
+        "home/hooks/commit-msg": {
+          "content": "#!/usr/bin/env node\n// commit-msg: a trailer added to the message file it is given\nconst fs = require(\"fs\");\nconst file = process.argv[2];\nconsole.log(\"commit-msg \" + file);\nfs.writeFileSync(file, fs.readFileSync(file, \"utf8\").trimEnd() + \"\\n\\nChecked-by: the commit-msg hook\\n\");\n",
+          "mode": 493
+        }
+      },
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "config",
+          "core.hooksPath",
+          "home/hooks"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "hooks from core.hooksPath"
+      ],
+      "verify": [
+        [
+          "git",
+          "log",
+          "-1",
+          "--format=%B"
+        ]
+      ]
+    },
+    {
+      "name": "hook-husky",
+      "shell": true,
+      "stderr": true,
+      "extra": {
+        ".husky/_/h": {
+          "content": "#!/usr/bin/env sh\n[ \"$HUSKY\" = \"2\" ] && set -x\nn=$(basename \"$0\")\ns=$(dirname \"$(dirname \"$0\")\")/$n\n\n[ ! -f \"$s\" ] && exit 0\n\nif [ -f \"$HOME/.huskyrc\" ]; then\n\techo \"husky - '~/.huskyrc' is DEPRECATED, please move your code to ~/.config/husky/init.sh\"\nfi\ni=\"${XDG_CONFIG_HOME:-$HOME/.config}/husky/init.sh\"\n[ -f \"$i\" ] && . \"$i\"\n\n[ \"${HUSKY-}\" = \"0\" ] && exit 0\n\nexport PATH=\"node_modules/.bin:$PATH\"\nsh -e \"$s\" \"$@\"\nc=$?\n\n[ $c != 0 ] && echo \"husky - $n script failed (code $c)\"\n[ $c = 127 ] && echo \"husky - command not found in PATH=$PATH\"\nexit $c\n",
+          "mode": 493
+        },
+        ".husky/_/pre-commit": {
+          "content": "#!/usr/bin/env sh\n. \"$(dirname \"$0\")/h\"\n",
+          "mode": 493
+        },
+        ".husky/pre-commit": "echo \"husky's pre-commit: $(git diff --cached --name-only)\"\ngrep -q TODO src/main.c && { echo 'src/main.c has a TODO'; exit 1; }\nexit 0\n"
+      },
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "config",
+          "core.hooksPath",
+          ".husky/_"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "--no-verify",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "apply",
+          "--cached",
+          "readme.patch"
+        ]
+      ],
+      "code": 1,
+      "cmd": [
+        "git",
+        "commit",
+        "-q",
+        "-m",
+        "readme"
+      ],
+      "verify": [
+        [
+          "git",
+          "log",
+          "--format=%s"
+        ]
+      ]
+    },
+    {
+      "name": "alias-sh-pipe",
+      "shell": true,
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "-c",
+        "alias.count=!git ls-files | wc -l | tr -d ' '",
+        "count"
+      ]
+    },
+    {
+      "name": "commit-editor",
+      "extra": {
+        "home/edit.js": {
+          "content": "#!/usr/bin/env node\n// an editor: the message file it is given, written\nconst fs = require(\"fs\");\nconst file = process.argv[2];\nfs.writeFileSync(file, \"written by the editor\\n\\n\" + fs.readFileSync(file, \"utf8\").split(\"\\n\").filter((l) => l && !l.startsWith(\"#\")).join(\"\\n\") + \"\\n\");\n",
+          "mode": 493
+        }
+      },
+      "env": {
+        "GIT_EDITOR": "${dir}/home/edit.js"
+      },
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "commit",
+        "-a"
+      ],
+      "verify": [
+        [
+          "git",
+          "log",
+          "-1",
+          "--format=%B"
+        ]
+      ]
+    },
+    {
+      "name": "stash",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "apply",
+          "--cached",
+          "readme.patch"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "stash"
+      ],
+      "verify": [
+        [
+          "git",
+          "stash",
+          "list"
+        ],
+        [
+          "git",
+          "status",
+          "--short"
+        ],
+        [
+          "git",
+          "stash",
+          "show",
+          "--stat"
+        ],
+        [
+          "git",
+          "fsck",
+          "--strict",
+          "--no-dangling"
+        ]
+      ]
+    },
+    {
+      "name": "stash-pop",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "apply",
+          "--cached",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "stash",
+          "-q"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "stash",
+        "pop",
+        "--index"
+      ],
+      "verify": [
+        [
+          "git",
+          "stash",
+          "list"
+        ],
+        [
+          "git",
+          "diff",
+          "--cached",
+          "--stat"
+        ],
+        [
+          "git",
+          "diff",
+          "--stat"
+        ]
+      ]
+    },
+    {
+      "name": "stash-untracked",
+      "extra": {
+        "notes.txt": "untracked notes\n"
+      },
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "README.md",
+          "src",
+          "docs"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "stash",
+        "push",
+        "-u",
+        "-m",
+        "with untracked"
+      ],
+      "verify": [
+        [
+          "git",
+          "stash",
+          "list"
+        ],
+        [
+          "git",
+          "status",
+          "--short",
+          "--untracked-files=all"
+        ],
+        [
+          "git",
+          "stash",
+          "show",
+          "--include-untracked",
+          "--name-status"
+        ]
+      ]
+    },
+    {
+      "name": "stash-keep-index",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "apply",
+          "--cached",
+          "readme.patch"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "stash",
+        "--keep-index"
+      ],
+      "verify": [
+        [
+          "git",
+          "status",
+          "--short"
+        ],
+        [
+          "git",
+          "stash",
+          "show",
+          "--name-status"
+        ]
+      ]
+    },
+    {
+      "name": "stash-branch",
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "stash",
+          "-q"
+        ],
+        [
+          "git",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "readme"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "stash",
+        "branch",
+        "stashed"
+      ],
+      "verify": [
+        [
+          "git",
+          "branch"
+        ],
+        [
+          "git",
+          "status",
+          "--short"
+        ],
+        [
+          "git",
+          "stash",
+          "list"
+        ]
+      ]
+    },
+    {
+      "name": "gc",
+      "env": {
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "pack.threads",
+        "GIT_CONFIG_VALUE_0": "1"
+      },
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "-c",
+          "feat"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "main"
+        ],
+        [
+          "git",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ],
+        [
+          "git",
+          "tag",
+          "-a",
+          "-m",
+          "v1",
+          "v1"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "gc",
+        "--quiet"
+      ],
+      "verify": [
+        [
+          "git",
+          "count-objects",
+          "-v"
+        ],
+        [
+          "git",
+          "show-ref"
+        ],
+        [
+          "git",
+          "fsck",
+          "--strict",
+          "--no-dangling"
+        ],
+        [
+          "git",
+          "log",
+          "--oneline",
+          "--all"
+        ]
+      ]
+    },
+    {
+      "name": "repack",
+      "env": {
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "pack.threads",
+        "GIT_CONFIG_VALUE_0": "1"
+      },
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "-c",
+          "feat"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "switch",
+          "-q",
+          "main"
+        ],
+        [
+          "git",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "repack",
+        "-a",
+        "-d",
+        "-q"
+      ],
+      "verify": [
+        [
+          "git",
+          "count-objects",
+          "-v"
+        ],
+        [
+          "git",
+          "fsck",
+          "--strict",
+          "--no-dangling"
+        ]
+      ]
+    },
+    {
+      "name": "gc-auto",
+      "stderr": true,
+      "env": {
+        "GIT_CONFIG_COUNT": "3",
+        "GIT_CONFIG_KEY_0": "pack.threads",
+        "GIT_CONFIG_VALUE_0": "1",
+        "GIT_CONFIG_KEY_1": "gc.autoPackLimit",
+        "GIT_CONFIG_VALUE_1": "1",
+        "GIT_CONFIG_KEY_2": "maintenance.autoDetach",
+        "GIT_CONFIG_VALUE_2": "false"
+      },
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "README.md",
+          "src"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "repack",
+          "-q",
+          "-d"
+        ],
+        [
+          "git",
+          "add",
+          "docs"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "docs"
+        ],
+        [
+          "git",
+          "repack",
+          "-q",
+          "-d"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "auto"
+      ],
+      "verify": [
+        [
+          "git",
+          "count-objects",
+          "-v"
+        ],
+        [
+          "git",
+          "fsck",
+          "--strict",
+          "--no-dangling"
+        ],
+        [
+          "git",
+          "log",
+          "--oneline"
+        ]
+      ]
+    },
+    {
+      "name": "rebase-exec",
+      "stderr": true,
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "rebase",
+        "--force-rebase",
+        "--exec",
+        "node -e 'console.log(\"exec after \" + process.argv.length)'",
+        "HEAD~1"
+      ],
+      "verify": [
+        [
+          "git",
+          "log",
+          "--format=%s"
+        ],
+        [
+          "git",
+          "status",
+          "--short",
+          "--branch"
+        ]
+      ]
+    },
+    {
+      "name": "textconv-pipe",
+      "extra": {
+        "home/conv.js": {
+          "content": "#!/usr/bin/env node\n// a textconv: the file upper-cased, 4000 times (about 330 KB through git's pipe)\nconst text = require(\"fs\").readFileSync(process.argv[2], \"utf8\").toUpperCase();\nfor (let i = 0; i < 4000; i++) process.stdout.write(i + \": \" + text.split(\"\\n\")[0] + \"\\n\");\n",
+          "mode": 493
+        },
+        ".gitattributes": "*.md diff=upper\n"
+      },
+      "env": {
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "diff.upper.textconv",
+        "GIT_CONFIG_VALUE_0": "${dir}/home/conv.js"
+      },
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "cat-file",
+        "--textconv",
+        "HEAD:README.md"
+      ]
+    },
+    {
+      "name": "worktree",
+      "stderr": true,
+      "before": [
+        [
+          "git",
+          "init",
+          "-q"
+        ],
+        [
+          "git",
+          "add",
+          "."
+        ],
+        [
+          "git",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "worktree",
+        "add",
+        "wt",
+        "-b",
+        "wtb"
+      ],
+      "verify": [
+        [
+          "git",
+          "worktree",
+          "list",
+          "--porcelain"
+        ],
+        [
+          "git",
+          "-C",
+          "wt",
+          "status",
+          "--short",
+          "--branch"
+        ],
+        [
+          "git",
+          "-C",
+          "wt",
+          "log",
+          "--oneline"
+        ]
+      ]
+    },
+    {
+      "name": "http-clone",
+      "stderr": true,
+      "prepare": [
+        [
+          "git",
+          "init",
+          "-q",
+          "--bare",
+          "srv/repo.git"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "add",
+          "README.md",
+          "src",
+          "docs",
+          "bin.dat",
+          ".gitignore"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "tag",
+          "-a",
+          "-m",
+          "version 1",
+          "v1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/keep/next",
+          "HEAD"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/heads/main",
+          "HEAD~1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "config",
+          "uploadpack.hideRefs",
+          "refs/keep"
+        ]
+      ],
+      "serve": {
+        "cmd": [
+          "node",
+          "home/githttp.cjs",
+          "18320"
+        ],
+        "port": 18320
+      },
+      "cmd": [
+        "git",
+        "clone",
+        "http://127.0.0.1:18320/srv/repo.git",
+        "dst"
+      ],
+      "verify": [
+        [
+          "git",
+          "-C",
+          "dst",
+          "log",
+          "--oneline",
+          "--all",
+          "--decorate"
+        ],
+        [
+          "git",
+          "-C",
+          "dst",
+          "status",
+          "--short",
+          "--branch"
+        ],
+        [
+          "git",
+          "-C",
+          "dst",
+          "tag",
+          "-n"
+        ],
+        [
+          "git",
+          "-C",
+          "dst",
+          "fsck",
+          "--strict",
+          "--no-dangling"
+        ]
+      ]
+    },
+    {
+      "name": "http-ls-remote",
+      "prepare": [
+        [
+          "git",
+          "init",
+          "-q",
+          "--bare",
+          "srv/repo.git"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "add",
+          "README.md",
+          "src",
+          "docs",
+          "bin.dat",
+          ".gitignore"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "tag",
+          "-a",
+          "-m",
+          "version 1",
+          "v1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/keep/next",
+          "HEAD"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/heads/main",
+          "HEAD~1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "config",
+          "uploadpack.hideRefs",
+          "refs/keep"
+        ]
+      ],
+      "serve": {
+        "cmd": [
+          "node",
+          "home/githttp.cjs",
+          "18321"
+        ],
+        "port": 18321
+      },
+      "cmd": [
+        "git",
+        "ls-remote",
+        "http://127.0.0.1:18321/srv/repo.git"
+      ]
+    },
+    {
+      "name": "http-ls-remote-missing",
+      "code": 128,
+      "stderr": true,
+      "prepare": [
+        [
+          "git",
+          "init",
+          "-q",
+          "--bare",
+          "srv/repo.git"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "add",
+          "README.md",
+          "src",
+          "docs",
+          "bin.dat",
+          ".gitignore"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "tag",
+          "-a",
+          "-m",
+          "version 1",
+          "v1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/keep/next",
+          "HEAD"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/heads/main",
+          "HEAD~1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "config",
+          "uploadpack.hideRefs",
+          "refs/keep"
+        ]
+      ],
+      "serve": {
+        "cmd": [
+          "node",
+          "home/githttp.cjs",
+          "18322"
+        ],
+        "port": 18322
+      },
+      "cmd": [
+        "git",
+        "ls-remote",
+        "http://127.0.0.1:18322/srv/nope.git"
+      ]
+    },
+    {
+      "name": "http-clone-redirect",
+      "stderr": true,
+      "prepare": [
+        [
+          "git",
+          "init",
+          "-q",
+          "--bare",
+          "srv/repo.git"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "add",
+          "README.md",
+          "src",
+          "docs",
+          "bin.dat",
+          ".gitignore"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "tag",
+          "-a",
+          "-m",
+          "version 1",
+          "v1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/keep/next",
+          "HEAD"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/heads/main",
+          "HEAD~1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "config",
+          "uploadpack.hideRefs",
+          "refs/keep"
+        ]
+      ],
+      "serve": {
+        "cmd": [
+          "node",
+          "home/githttp.cjs",
+          "18323"
+        ],
+        "port": 18323
+      },
+      "cmd": [
+        "git",
+        "clone",
+        "http://127.0.0.1:18323/moved/repo.git",
+        "dst"
+      ],
+      "verify": [
+        [
+          "git",
+          "-C",
+          "dst",
+          "log",
+          "--oneline"
+        ],
+        [
+          "git",
+          "-C",
+          "dst",
+          "config",
+          "remote.origin.url"
+        ]
+      ]
+    },
+    {
+      "name": "http-fetch",
+      "stderr": true,
+      "prepare": [
+        [
+          "git",
+          "init",
+          "-q",
+          "--bare",
+          "srv/repo.git"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "add",
+          "README.md",
+          "src",
+          "docs",
+          "bin.dat",
+          ".gitignore"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "tag",
+          "-a",
+          "-m",
+          "version 1",
+          "v1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/keep/next",
+          "HEAD"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/heads/main",
+          "HEAD~1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "config",
+          "uploadpack.hideRefs",
+          "refs/keep"
+        ]
+      ],
+      "serve": {
+        "cmd": [
+          "node",
+          "home/githttp.cjs",
+          "18324"
+        ],
+        "port": 18324
+      },
+      "before": [
+        [
+          "git",
+          "clone",
+          "-q",
+          "http://127.0.0.1:18324/srv/repo.git",
+          "dst"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/heads/main",
+          "refs/keep/next"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "-C",
+        "dst",
+        "fetch"
+      ],
+      "verify": [
+        [
+          "git",
+          "-C",
+          "dst",
+          "log",
+          "--oneline",
+          "--all",
+          "--decorate"
+        ],
+        [
+          "git",
+          "-C",
+          "dst",
+          "fsck",
+          "--strict",
+          "--no-dangling"
+        ]
+      ]
+    },
+    {
+      "name": "http-pull",
+      "stderr": true,
+      "prepare": [
+        [
+          "git",
+          "init",
+          "-q",
+          "--bare",
+          "srv/repo.git"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "add",
+          "README.md",
+          "src",
+          "docs",
+          "bin.dat",
+          ".gitignore"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "tag",
+          "-a",
+          "-m",
+          "version 1",
+          "v1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/keep/next",
+          "HEAD"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/heads/main",
+          "HEAD~1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "config",
+          "uploadpack.hideRefs",
+          "refs/keep"
+        ]
+      ],
+      "serve": {
+        "cmd": [
+          "node",
+          "home/githttp.cjs",
+          "18325"
+        ],
+        "port": 18325
+      },
+      "before": [
+        [
+          "git",
+          "clone",
+          "-q",
+          "http://127.0.0.1:18325/srv/repo.git",
+          "dst"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/heads/main",
+          "refs/keep/next"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "-C",
+        "dst",
+        "pull"
+      ],
+      "verify": [
+        [
+          "git",
+          "-C",
+          "dst",
+          "log",
+          "--oneline",
+          "--decorate"
+        ],
+        [
+          "git",
+          "-C",
+          "dst",
+          "status",
+          "--short",
+          "--branch"
+        ]
+      ]
+    },
+    {
+      "name": "http-push",
+      "stderr": true,
+      "prepare": [
+        [
+          "git",
+          "init",
+          "-q",
+          "--bare",
+          "srv/repo.git"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "add",
+          "README.md",
+          "src",
+          "docs",
+          "bin.dat",
+          ".gitignore"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "tag",
+          "-a",
+          "-m",
+          "version 1",
+          "v1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/keep/next",
+          "HEAD"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/heads/main",
+          "HEAD~1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "config",
+          "uploadpack.hideRefs",
+          "refs/keep"
+        ]
+      ],
+      "serve": {
+        "cmd": [
+          "node",
+          "home/githttp.cjs",
+          "18326"
+        ],
+        "port": 18326
+      },
+      "before": [
+        [
+          "git",
+          "clone",
+          "-q",
+          "http://127.0.0.1:18326/srv/repo.git",
+          "dst"
+        ],
+        [
+          "git",
+          "-C",
+          "dst",
+          "apply",
+          "../guide.patch"
+        ],
+        [
+          "git",
+          "-C",
+          "dst",
+          "commit",
+          "-q",
+          "-am",
+          "guide: soon"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "-C",
+        "dst",
+        "push"
+      ],
+      "verify": [
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "log",
+          "--oneline",
+          "main"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "fsck",
+          "--strict",
+          "--no-dangling"
+        ],
+        [
+          "git",
+          "-C",
+          "dst",
+          "status",
+          "--short",
+          "--branch"
+        ]
+      ]
+    },
+    {
+      "name": "http-push-new-branch",
+      "stderr": true,
+      "prepare": [
+        [
+          "git",
+          "init",
+          "-q",
+          "--bare",
+          "srv/repo.git"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "add",
+          "README.md",
+          "src",
+          "docs",
+          "bin.dat",
+          ".gitignore"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "tag",
+          "-a",
+          "-m",
+          "version 1",
+          "v1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/keep/next",
+          "HEAD"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/heads/main",
+          "HEAD~1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "config",
+          "uploadpack.hideRefs",
+          "refs/keep"
+        ]
+      ],
+      "serve": {
+        "cmd": [
+          "node",
+          "home/githttp.cjs",
+          "18327"
+        ],
+        "port": 18327
+      },
+      "before": [
+        [
+          "git",
+          "clone",
+          "-q",
+          "http://127.0.0.1:18327/srv/repo.git",
+          "dst"
+        ],
+        [
+          "git",
+          "-C",
+          "dst",
+          "switch",
+          "-q",
+          "-c",
+          "topic"
+        ],
+        [
+          "git",
+          "-C",
+          "dst",
+          "apply",
+          "../guide.patch"
+        ],
+        [
+          "git",
+          "-C",
+          "dst",
+          "commit",
+          "-q",
+          "-am",
+          "guide: soon"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "-C",
+        "dst",
+        "push",
+        "-u",
+        "origin",
+        "topic"
+      ],
+      "verify": [
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "branch",
+          "-v"
+        ],
+        [
+          "git",
+          "-C",
+          "dst",
+          "status",
+          "--short",
+          "--branch"
+        ]
+      ]
+    },
+    {
+      "name": "http-push-unicode",
+      "stderr": true,
+      "prepare": [
+        [
+          "git",
+          "init",
+          "-q",
+          "--bare",
+          "srv/repo.git"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "add",
+          "README.md",
+          "src",
+          "docs",
+          "bin.dat",
+          ".gitignore"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "tag",
+          "-a",
+          "-m",
+          "version 1",
+          "v1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/keep/next",
+          "HEAD"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/heads/main",
+          "HEAD~1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "config",
+          "uploadpack.hideRefs",
+          "refs/keep"
+        ]
+      ],
+      "serve": {
+        "cmd": [
+          "node",
+          "home/githttp.cjs",
+          "18337"
+        ],
+        "port": 18337
+      },
+      "before": [
+        [
+          "git",
+          "clone",
+          "-q",
+          "http://127.0.0.1:18337/srv/repo.git",
+          "dst"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "-C",
+        "dst",
+        "push",
+        "origin",
+        "HEAD:refs/heads/über"
+      ],
+      "verify": [
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "branch"
+        ],
+        [
+          "git",
+          "-C",
+          "dst",
+          "branch",
+          "-r"
+        ]
+      ]
+    },
+    {
+      "name": "http-unreachable",
+      "code": 128,
+      "stderr": true,
+      "cmd": [
+        "git",
+        "ls-remote",
+        "http://127.0.0.1:18399/srv/repo.git"
+      ],
+      "compare": "code"
+    },
+    {
+      "name": "http-push-rejected",
+      "code": 1,
+      "stderr": true,
+      "prepare": [
+        [
+          "git",
+          "init",
+          "-q",
+          "--bare",
+          "srv/repo.git"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "add",
+          "README.md",
+          "src",
+          "docs",
+          "bin.dat",
+          ".gitignore"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "tag",
+          "-a",
+          "-m",
+          "version 1",
+          "v1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/keep/next",
+          "HEAD"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/heads/main",
+          "HEAD~1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "config",
+          "uploadpack.hideRefs",
+          "refs/keep"
+        ]
+      ],
+      "serve": {
+        "cmd": [
+          "node",
+          "home/githttp.cjs",
+          "18328"
+        ],
+        "port": 18328
+      },
+      "before": [
+        [
+          "git",
+          "clone",
+          "-q",
+          "http://127.0.0.1:18328/srv/repo.git",
+          "dst"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/heads/main",
+          "refs/keep/next"
+        ],
+        [
+          "git",
+          "-C",
+          "dst",
+          "apply",
+          "../guide.patch"
+        ],
+        [
+          "git",
+          "-C",
+          "dst",
+          "commit",
+          "-q",
+          "-am",
+          "guide: soon"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "-C",
+        "dst",
+        "push"
+      ],
+      "verify": [
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "log",
+          "--oneline",
+          "main"
+        ]
+      ]
+    },
+    {
+      "name": "http-push-delete",
+      "stderr": true,
+      "prepare": [
+        [
+          "git",
+          "init",
+          "-q",
+          "--bare",
+          "srv/repo.git"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "add",
+          "README.md",
+          "src",
+          "docs",
+          "bin.dat",
+          ".gitignore"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "tag",
+          "-a",
+          "-m",
+          "version 1",
+          "v1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/keep/next",
+          "HEAD"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/heads/main",
+          "HEAD~1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "config",
+          "uploadpack.hideRefs",
+          "refs/keep"
+        ]
+      ],
+      "serve": {
+        "cmd": [
+          "node",
+          "home/githttp.cjs",
+          "18329"
+        ],
+        "port": 18329
+      },
+      "before": [
+        [
+          "git",
+          "clone",
+          "-q",
+          "http://127.0.0.1:18329/srv/repo.git",
+          "dst"
+        ],
+        [
+          "git",
+          "-C",
+          "dst",
+          "push",
+          "-q",
+          "origin",
+          "main:topic"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "-C",
+        "dst",
+        "push",
+        "origin",
+        "--delete",
+        "topic"
+      ],
+      "verify": [
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "branch"
+        ]
+      ]
+    },
+    {
+      "name": "http-push-tag",
+      "stderr": true,
+      "prepare": [
+        [
+          "git",
+          "init",
+          "-q",
+          "--bare",
+          "srv/repo.git"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "add",
+          "README.md",
+          "src",
+          "docs",
+          "bin.dat",
+          ".gitignore"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "tag",
+          "-a",
+          "-m",
+          "version 1",
+          "v1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/keep/next",
+          "HEAD"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/heads/main",
+          "HEAD~1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "config",
+          "uploadpack.hideRefs",
+          "refs/keep"
+        ]
+      ],
+      "serve": {
+        "cmd": [
+          "node",
+          "home/githttp.cjs",
+          "18330"
+        ],
+        "port": 18330
+      },
+      "before": [
+        [
+          "git",
+          "clone",
+          "-q",
+          "http://127.0.0.1:18330/srv/repo.git",
+          "dst"
+        ],
+        [
+          "git",
+          "-C",
+          "dst",
+          "tag",
+          "-a",
+          "-m",
+          "version 2",
+          "v2"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "-C",
+        "dst",
+        "push",
+        "origin",
+        "v2"
+      ],
+      "verify": [
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "show-ref",
+          "--tags"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "cat-file",
+          "-p",
+          "v2"
+        ]
+      ]
+    },
+    {
+      "name": "http-shallow",
+      "stderr": true,
+      "prepare": [
+        [
+          "git",
+          "init",
+          "-q",
+          "--bare",
+          "srv/repo.git"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "add",
+          "README.md",
+          "src",
+          "docs",
+          "bin.dat",
+          ".gitignore"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "tag",
+          "-a",
+          "-m",
+          "version 1",
+          "v1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/keep/next",
+          "HEAD"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/heads/main",
+          "HEAD~1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "config",
+          "uploadpack.hideRefs",
+          "refs/keep"
+        ]
+      ],
+      "serve": {
+        "cmd": [
+          "node",
+          "home/githttp.cjs",
+          "18331"
+        ],
+        "port": 18331
+      },
+      "cmd": [
+        "git",
+        "clone",
+        "--depth",
+        "1",
+        "http://127.0.0.1:18331/srv/repo.git",
+        "dst"
+      ],
+      "verify": [
+        [
+          "git",
+          "-C",
+          "dst",
+          "rev-parse",
+          "--is-shallow-repository"
+        ],
+        [
+          "git",
+          "-C",
+          "dst",
+          "log",
+          "--oneline",
+          "--decorate"
+        ],
+        [
+          "git",
+          "-C",
+          "dst",
+          "fsck",
+          "--no-dangling"
+        ]
+      ]
+    },
+    {
+      "name": "http-deepen",
+      "stderr": true,
+      "prepare": [
+        [
+          "git",
+          "init",
+          "-q",
+          "--bare",
+          "srv/repo.git"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "add",
+          "README.md",
+          "src",
+          "docs",
+          "bin.dat",
+          ".gitignore"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "tag",
+          "-a",
+          "-m",
+          "version 1",
+          "v1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/keep/next",
+          "HEAD"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/heads/main",
+          "HEAD~1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "config",
+          "uploadpack.hideRefs",
+          "refs/keep"
+        ]
+      ],
+      "serve": {
+        "cmd": [
+          "node",
+          "home/githttp.cjs",
+          "18332"
+        ],
+        "port": 18332
+      },
+      "before": [
+        [
+          "git",
+          "clone",
+          "-q",
+          "--depth",
+          "1",
+          "http://127.0.0.1:18332/srv/repo.git",
+          "dst"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/heads/main",
+          "refs/keep/next"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "-C",
+        "dst",
+        "fetch",
+        "--deepen=1"
+      ],
+      "verify": [
+        [
+          "git",
+          "-C",
+          "dst",
+          "rev-parse",
+          "--is-shallow-repository"
+        ],
+        [
+          "git",
+          "-C",
+          "dst",
+          "log",
+          "--oneline",
+          "--all",
+          "--decorate"
+        ]
+      ]
+    },
+    {
+      "name": "http-auth",
+      "stderr": true,
+      "extra": {
+        "home/.git-credentials": "http://tester:s3cret@127.0.0.1%3a18333\n"
+      },
+      "prepare": [
+        [
+          "git",
+          "init",
+          "-q",
+          "--bare",
+          "srv/repo.git"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "add",
+          "README.md",
+          "src",
+          "docs",
+          "bin.dat",
+          ".gitignore"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "tag",
+          "-a",
+          "-m",
+          "version 1",
+          "v1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/keep/next",
+          "HEAD"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/heads/main",
+          "HEAD~1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "config",
+          "uploadpack.hideRefs",
+          "refs/keep"
+        ]
+      ],
+      "serve": {
+        "cmd": [
+          "node",
+          "home/githttp.cjs",
+          "18333"
+        ],
+        "port": 18333
+      },
+      "cmd": [
+        "git",
+        "-c",
+        "credential.helper=store",
+        "clone",
+        "http://127.0.0.1:18333/private/repo.git",
+        "dst"
+      ],
+      "verify": [
+        [
+          "git",
+          "-C",
+          "dst",
+          "log",
+          "--oneline"
+        ]
+      ]
+    },
+    {
+      "name": "http-auth-failed",
+      "code": 128,
+      "stderr": true,
+      "extra": {
+        "home/.git-credentials": "http://tester:wrong@127.0.0.1%3a18334\n"
+      },
+      "prepare": [
+        [
+          "git",
+          "init",
+          "-q",
+          "--bare",
+          "srv/repo.git"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "add",
+          "README.md",
+          "src",
+          "docs",
+          "bin.dat",
+          ".gitignore"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "tag",
+          "-a",
+          "-m",
+          "version 1",
+          "v1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/keep/next",
+          "HEAD"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/heads/main",
+          "HEAD~1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "config",
+          "uploadpack.hideRefs",
+          "refs/keep"
+        ]
+      ],
+      "serve": {
+        "cmd": [
+          "node",
+          "home/githttp.cjs",
+          "18334"
+        ],
+        "port": 18334
+      },
+      "cmd": [
+        "git",
+        "-c",
+        "credential.helper=store",
+        "clone",
+        "http://127.0.0.1:18334/private/repo.git",
+        "dst"
+      ]
+    },
+    {
+      "name": "http-auth-no-prompt",
+      "code": 128,
+      "stderr": true,
+      "env": {
+        "GIT_TERMINAL_PROMPT": "0"
+      },
+      "prepare": [
+        [
+          "git",
+          "init",
+          "-q",
+          "--bare",
+          "srv/repo.git"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "add",
+          "README.md",
+          "src",
+          "docs",
+          "bin.dat",
+          ".gitignore"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "tag",
+          "-a",
+          "-m",
+          "version 1",
+          "v1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/keep/next",
+          "HEAD"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/heads/main",
+          "HEAD~1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "config",
+          "uploadpack.hideRefs",
+          "refs/keep"
+        ]
+      ],
+      "serve": {
+        "cmd": [
+          "node",
+          "home/githttp.cjs",
+          "18335"
+        ],
+        "port": 18335
+      },
+      "cmd": [
+        "git",
+        "clone",
+        "http://127.0.0.1:18335/private/repo.git",
+        "dst"
+      ]
+    },
+    {
+      "name": "http-auth-url",
+      "stderr": true,
+      "prepare": [
+        [
+          "git",
+          "init",
+          "-q",
+          "--bare",
+          "srv/repo.git"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "add",
+          "README.md",
+          "src",
+          "docs",
+          "bin.dat",
+          ".gitignore"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "tag",
+          "-a",
+          "-m",
+          "version 1",
+          "v1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/keep/next",
+          "HEAD"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/heads/main",
+          "HEAD~1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "config",
+          "uploadpack.hideRefs",
+          "refs/keep"
+        ]
+      ],
+      "serve": {
+        "cmd": [
+          "node",
+          "home/githttp.cjs",
+          "18336"
+        ],
+        "port": 18336
+      },
+      "cmd": [
+        "git",
+        "clone",
+        "http://tester:s3cret@127.0.0.1:18336/private/repo.git",
+        "dst"
+      ],
+      "verify": [
+        [
+          "git",
+          "-C",
+          "dst",
+          "log",
+          "--oneline"
+        ]
+      ]
+    },
+    {
+      "name": "http-extraheader",
+      "stderr": true,
+      "env": {
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "http.http://127.0.0.1:18338/.extraheader",
+        "GIT_CONFIG_VALUE_0": "Authorization: Basic dGVzdGVyOnMzY3JldA=="
+      },
+      "prepare": [
+        [
+          "git",
+          "init",
+          "-q",
+          "--bare",
+          "srv/repo.git"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "add",
+          "README.md",
+          "src",
+          "docs",
+          "bin.dat",
+          ".gitignore"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "tag",
+          "-a",
+          "-m",
+          "version 1",
+          "v1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/keep/next",
+          "HEAD"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/heads/main",
+          "HEAD~1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "config",
+          "uploadpack.hideRefs",
+          "refs/keep"
+        ]
+      ],
+      "serve": {
+        "cmd": [
+          "node",
+          "home/githttp.cjs",
+          "18338"
+        ],
+        "port": 18338
+      },
+      "cmd": [
+        "git",
+        "clone",
+        "http://127.0.0.1:18338/private/repo.git",
+        "dst"
+      ],
+      "verify": [
+        [
+          "git",
+          "-C",
+          "dst",
+          "log",
+          "--oneline"
+        ]
+      ]
+    },
+    {
+      "name": "http-redirect-away-url-creds",
+      "code": 128,
+      "stderr": true,
+      "env": {
+        "GIT_TERMINAL_PROMPT": "0"
+      },
+      "prepare": [
+        [
+          "git",
+          "init",
+          "-q",
+          "--bare",
+          "srv/repo.git"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "add",
+          "README.md",
+          "src",
+          "docs",
+          "bin.dat",
+          ".gitignore"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "tag",
+          "-a",
+          "-m",
+          "version 1",
+          "v1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/keep/next",
+          "HEAD"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/heads/main",
+          "HEAD~1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "config",
+          "uploadpack.hideRefs",
+          "refs/keep"
+        ]
+      ],
+      "serve": {
+        "cmd": [
+          "node",
+          "home/githttp.cjs",
+          "18341",
+          "18342"
+        ],
+        "port": 18341
+      },
+      "cmd": [
+        "git",
+        "clone",
+        "http://tester:s3cret@127.0.0.1:18341/away/18342/private/repo.git",
+        "dst"
+      ]
+    },
+    {
+      "name": "http-redirect-away-helper",
+      "stderr": true,
+      "extra": {
+        "home/.git-credentials": "http://tester:s3cret@127.0.0.1%3a18344\n"
+      },
+      "prepare": [
+        [
+          "git",
+          "init",
+          "-q",
+          "--bare",
+          "srv/repo.git"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "add",
+          "README.md",
+          "src",
+          "docs",
+          "bin.dat",
+          ".gitignore"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "tag",
+          "-a",
+          "-m",
+          "version 1",
+          "v1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/keep/next",
+          "HEAD"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/heads/main",
+          "HEAD~1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "config",
+          "uploadpack.hideRefs",
+          "refs/keep"
+        ]
+      ],
+      "serve": {
+        "cmd": [
+          "node",
+          "home/githttp.cjs",
+          "18343",
+          "18344"
+        ],
+        "port": 18343
+      },
+      "cmd": [
+        "git",
+        "-c",
+        "credential.helper=store",
+        "clone",
+        "http://127.0.0.1:18343/away/18344/private/repo.git",
+        "dst"
+      ],
+      "verify": [
+        [
+          "git",
+          "-C",
+          "dst",
+          "log",
+          "--oneline"
+        ],
+        [
+          "git",
+          "-C",
+          "dst",
+          "config",
+          "remote.origin.url"
+        ]
+      ]
+    },
+    {
+      "name": "http-redirect-away-other-creds",
+      "code": 128,
+      "stderr": true,
+      "env": {
+        "GIT_TERMINAL_PROMPT": "0"
+      },
+      "extra": {
+        "home/.git-credentials": "http://tester:s3cret@127.0.0.1%3a18345\n"
+      },
+      "prepare": [
+        [
+          "git",
+          "init",
+          "-q",
+          "--bare",
+          "srv/repo.git"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "add",
+          "README.md",
+          "src",
+          "docs",
+          "bin.dat",
+          ".gitignore"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "tag",
+          "-a",
+          "-m",
+          "version 1",
+          "v1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/keep/next",
+          "HEAD"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/heads/main",
+          "HEAD~1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "config",
+          "uploadpack.hideRefs",
+          "refs/keep"
+        ]
+      ],
+      "serve": {
+        "cmd": [
+          "node",
+          "home/githttp.cjs",
+          "18345",
+          "18346"
+        ],
+        "port": 18345
+      },
+      "cmd": [
+        "git",
+        "-c",
+        "credential.helper=store",
+        "clone",
+        "http://127.0.0.1:18345/away/18346/private/repo.git",
+        "dst"
+      ]
+    },
+    {
+      "name": "http-redirect-same-url-creds",
+      "stderr": true,
+      "env": {
+        "GIT_TERMINAL_PROMPT": "0"
+      },
+      "prepare": [
+        [
+          "git",
+          "init",
+          "-q",
+          "--bare",
+          "srv/repo.git"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "add",
+          "README.md",
+          "src",
+          "docs",
+          "bin.dat",
+          ".gitignore"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "tag",
+          "-a",
+          "-m",
+          "version 1",
+          "v1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/keep/next",
+          "HEAD"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/heads/main",
+          "HEAD~1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "config",
+          "uploadpack.hideRefs",
+          "refs/keep"
+        ]
+      ],
+      "serve": {
+        "cmd": [
+          "node",
+          "home/githttp.cjs",
+          "18347"
+        ],
+        "port": 18347
+      },
+      "cmd": [
+        "git",
+        "clone",
+        "http://tester:s3cret@127.0.0.1:18347/moved-private/repo.git",
+        "dst"
+      ],
+      "verify": [
+        [
+          "git",
+          "-C",
+          "dst",
+          "log",
+          "--oneline"
+        ]
+      ]
+    },
+    {
+      "name": "http-redirect-away-extraheader",
+      "code": 128,
+      "stderr": true,
+      "env": {
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "http.http://127.0.0.1:18348/.extraheader",
+        "GIT_CONFIG_VALUE_0": "Authorization: Basic dGVzdGVyOnMzY3JldA=="
+      },
+      "prepare": [
+        [
+          "git",
+          "init",
+          "-q",
+          "--bare",
+          "srv/repo.git"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "add",
+          "README.md",
+          "src",
+          "docs",
+          "bin.dat",
+          ".gitignore"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "tag",
+          "-a",
+          "-m",
+          "version 1",
+          "v1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/keep/next",
+          "HEAD"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/heads/main",
+          "HEAD~1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "config",
+          "uploadpack.hideRefs",
+          "refs/keep"
+        ]
+      ],
+      "serve": {
+        "cmd": [
+          "node",
+          "home/githttp.cjs",
+          "18348",
+          "18349"
+        ],
+        "port": 18348
+      },
+      "cmd": [
+        "git",
+        "clone",
+        "http://127.0.0.1:18348/away/18349/private/repo.git",
+        "dst"
+      ]
+    },
+    {
+      "name": "local-clone",
+      "stderr": true,
+      "prepare": [
+        [
+          "git",
+          "init",
+          "-q",
+          "--bare",
+          "srv/repo.git"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "add",
+          "README.md",
+          "src",
+          "docs",
+          "bin.dat",
+          ".gitignore"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "tag",
+          "-a",
+          "-m",
+          "version 1",
+          "v1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/keep/next",
+          "HEAD"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/heads/main",
+          "HEAD~1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "config",
+          "uploadpack.hideRefs",
+          "refs/keep"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "clone",
+        "srv/repo.git",
+        "dst"
+      ],
+      "verify": [
+        [
+          "git",
+          "-C",
+          "dst",
+          "log",
+          "--oneline",
+          "--all",
+          "--decorate"
+        ],
+        [
+          "git",
+          "-C",
+          "dst",
+          "fsck",
+          "--strict",
+          "--no-dangling"
+        ]
+      ]
+    },
+    {
+      "name": "local-clone-no-local",
+      "stderr": true,
+      "prepare": [
+        [
+          "git",
+          "init",
+          "-q",
+          "--bare",
+          "srv/repo.git"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "add",
+          "README.md",
+          "src",
+          "docs",
+          "bin.dat",
+          ".gitignore"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "tag",
+          "-a",
+          "-m",
+          "version 1",
+          "v1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/keep/next",
+          "HEAD"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/heads/main",
+          "HEAD~1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "config",
+          "uploadpack.hideRefs",
+          "refs/keep"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "clone",
+        "--no-local",
+        "srv/repo.git",
+        "dst"
+      ],
+      "verify": [
+        [
+          "git",
+          "-C",
+          "dst",
+          "log",
+          "--oneline",
+          "--all",
+          "--decorate"
+        ],
+        [
+          "git",
+          "-C",
+          "dst",
+          "fsck",
+          "--strict",
+          "--no-dangling"
+        ]
+      ]
+    },
+    {
+      "name": "local-ls-remote",
+      "prepare": [
+        [
+          "git",
+          "init",
+          "-q",
+          "--bare",
+          "srv/repo.git"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "add",
+          "README.md",
+          "src",
+          "docs",
+          "bin.dat",
+          ".gitignore"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "tag",
+          "-a",
+          "-m",
+          "version 1",
+          "v1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/keep/next",
+          "HEAD"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/heads/main",
+          "HEAD~1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "config",
+          "uploadpack.hideRefs",
+          "refs/keep"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "ls-remote",
+        "srv/repo.git"
+      ]
+    },
+    {
+      "name": "local-fetch",
+      "stderr": true,
+      "prepare": [
+        [
+          "git",
+          "init",
+          "-q",
+          "--bare",
+          "srv/repo.git"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "add",
+          "README.md",
+          "src",
+          "docs",
+          "bin.dat",
+          ".gitignore"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "tag",
+          "-a",
+          "-m",
+          "version 1",
+          "v1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/keep/next",
+          "HEAD"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/heads/main",
+          "HEAD~1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "config",
+          "uploadpack.hideRefs",
+          "refs/keep"
+        ]
+      ],
+      "before": [
+        [
+          "git",
+          "clone",
+          "-q",
+          "srv/repo.git",
+          "dst"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/heads/main",
+          "refs/keep/next"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "-C",
+        "dst",
+        "fetch"
+      ],
+      "verify": [
+        [
+          "git",
+          "-C",
+          "dst",
+          "log",
+          "--oneline",
+          "--all",
+          "--decorate"
+        ],
+        [
+          "git",
+          "-C",
+          "dst",
+          "fsck",
+          "--strict",
+          "--no-dangling"
+        ]
+      ]
+    },
+    {
+      "name": "local-push",
+      "stderr": true,
+      "prepare": [
+        [
+          "git",
+          "init",
+          "-q",
+          "--bare",
+          "srv/repo.git"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "add",
+          "README.md",
+          "src",
+          "docs",
+          "bin.dat",
+          ".gitignore"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "tag",
+          "-a",
+          "-m",
+          "version 1",
+          "v1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/keep/next",
+          "HEAD"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/heads/main",
+          "HEAD~1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "config",
+          "uploadpack.hideRefs",
+          "refs/keep"
+        ]
+      ],
+      "before": [
+        [
+          "git",
+          "clone",
+          "-q",
+          "srv/repo.git",
+          "dst"
+        ],
+        [
+          "git",
+          "-C",
+          "dst",
+          "apply",
+          "../guide.patch"
+        ],
+        [
+          "git",
+          "-C",
+          "dst",
+          "commit",
+          "-q",
+          "-am",
+          "guide: soon"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "-C",
+        "dst",
+        "push"
+      ],
+      "verify": [
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "log",
+          "--oneline",
+          "main"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "fsck",
+          "--strict",
+          "--no-dangling"
+        ]
+      ]
+    },
+    {
+      "name": "local-push-hook-rejected",
+      "code": 1,
+      "extra": {
+        "srv/repo.git/hooks/pre-receive": {
+          "content": "#!/usr/bin/env node\n// pre-receive of the server's repository: every update refused\nlet text = \"\";\nprocess.stdin.on(\"data\", (d) => { text += d; }).on(\"end\", () => {\n  for (const line of text.split(\"\\n\").filter(Boolean)) console.error(\"pre-receive: refusing \" + line.split(\" \")[2]);\n  process.exit(1);\n});\n",
+          "mode": 493
+        }
+      },
+      "prepare": [
+        [
+          "git",
+          "init",
+          "-q",
+          "--bare",
+          "srv/repo.git"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "add",
+          "README.md",
+          "src",
+          "docs",
+          "bin.dat",
+          ".gitignore"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-m",
+          "initial"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "tag",
+          "-a",
+          "-m",
+          "version 1",
+          "v1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "readme.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "readme: list the features"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "apply",
+          "feat.patch"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "--work-tree=.",
+          "commit",
+          "-q",
+          "-am",
+          "feature: print a line"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/keep/next",
+          "HEAD"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "update-ref",
+          "refs/heads/main",
+          "HEAD~1"
+        ],
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "config",
+          "uploadpack.hideRefs",
+          "refs/keep"
+        ]
+      ],
+      "before": [
+        [
+          "git",
+          "clone",
+          "-q",
+          "srv/repo.git",
+          "dst"
+        ],
+        [
+          "git",
+          "-C",
+          "dst",
+          "apply",
+          "../guide.patch"
+        ],
+        [
+          "git",
+          "-C",
+          "dst",
+          "commit",
+          "-q",
+          "-am",
+          "guide: soon"
+        ]
+      ],
+      "cmd": [
+        "git",
+        "-C",
+        "dst",
+        "push"
+      ],
+      "verify": [
+        [
+          "git",
+          "--git-dir=srv/repo.git",
+          "log",
+          "--oneline",
+          "main"
+        ],
+        [
+          "git",
+          "-C",
+          "dst",
+          "status",
+          "--short",
+          "--branch"
+        ]
       ]
     }
   ]

@@ -1,5 +1,5 @@
 import { WebPodError } from "../errors.js";
-import { hiddenNote, visibleDeadline, visibleTimeout } from "../timers.js";
+import { hiddenNote, visibleTimeout } from "../timers.js";
 import { type ByteChannel, PumpChannels, type PumpWorker, type RingByteChannel, ringByteChannel } from "./channel.js";
 import { QmpClient } from "./qmp.js";
 
@@ -146,8 +146,16 @@ export interface PodHostOptions {
   loadManifest?: (url: string) => Promise<EngineManifest>;
   /** Engine log lines (QEMU stderr, ...). */
   onLog?: (level: string, text: string) => void;
-  /** Milliseconds to wait for the engine's `channels` (visible time: a hidden page pauses it). Default 60000. */
+  /**
+   * Milliseconds to wait for the engine's `channels` (visible time: a hidden page pauses it). Default 60000. For an
+   * engine that reports the download of its assets (`progress`) they count from its end.
+   */
   bootTimeoutMs?: number;
+  /**
+   * Milliseconds the engine's download (its wasm and guest package, which it reports as `progress`) may go without
+   * progress (visible time): then the boot fails, saying how far it got. Default 30000.
+   */
+  downloadStallMs?: number;
   /** Start paused, waiting for an incoming migration (memory snapshot restore). */
   incoming?: boolean;
   /** TCG translation buffer in MiB (QEMU-Wasm: committed whole, part of the engine's memory). Engine default when unset. */
@@ -199,6 +207,8 @@ type EngineMsg =
   | { type: "ram"; ram: RamBlock[] }
   | { type: "started" }
   | { type: "prepared" }
+  | { type: "progress"; loaded: number; total: number; done: boolean }
+  | { type: "phase"; name: string }
   | { type: "stats"; offset: number }
   | { type: "exit"; code?: number }
   | { type: "error"; message?: string }
@@ -211,6 +221,57 @@ export interface BootEvent {
 }
 
 const now = () => (typeof performance === "object" ? performance.now() : Date.now());
+
+/** Where a boot got to, for its errors: " (its last step: downloaded, at 3.2 s)", "" before any. */
+export function lastStep(timeline: readonly BootEvent[]): string {
+  const e = timeline[timeline.length - 1];
+  return e ? ` (its last step: ${e.event}, at ${(e.at / 1000).toFixed(1)} s)` : "";
+}
+
+/**
+ * The boot's deadline: bootMs of visible time until the engine's channels, from the boot message, or for an
+ * engine that reports the download of its assets from its end. A first boot on a slow network spent more than the
+ * deadline downloading them (29 MB at 0.45 MB/s) and failed as if the engine were broken; and the next one too, the
+ * download cut short having left nothing in the HTTP cache. While it downloads, the boot fails only when the download
+ * makes no progress for stallMs, saying so. `step`: where the boot got to, for the deadline's error.
+ */
+function bootClock(bootMs: number, stallMs: number, step: () => string) {
+  let reject!: (e: Error) => void;
+  const promise = new Promise<never>((_, r) => (reject = r));
+  promise.catch(() => {});
+  let stop: (() => void) | null = null;
+  let armed = false;
+  let downloading = false;
+  let last = { loaded: 0, total: 0, done: false };
+  const mb = (n: number) => (n / 1e6).toFixed(1);
+  const deadline = () => {
+    stop?.();
+    stop = visibleTimeout(bootMs, (hidden) => reject(new WebPodError("ENGINE_UNAVAILABLE", `engine did not report its channels${step()}${hiddenNote(hidden)}`)));
+  };
+  const stall = () => {
+    stop?.();
+    const got = last.total ? `${mb(last.loaded)} / ${mb(last.total)} MB` : `${mb(last.loaded)} MB`;
+    stop = visibleTimeout(stallMs, (hidden) => reject(new WebPodError("ENGINE_UNAVAILABLE", `downloading the engine (${got}) made no progress for ${Math.round(stallMs / 1000)} s${hiddenNote(hidden)}`)));
+  };
+  return {
+    promise,
+    /** The boot message is out: the deadline runs, or the download's watch while it is under way. */
+    arm() {
+      armed = true;
+      if (downloading && !last.done) stall();
+      else deadline();
+    },
+    progress(p: { loaded: number; total: number; done: boolean }) {
+      downloading = true;
+      last = p;
+      if (armed) (p.done ? deadline : stall)();
+    },
+    cancel() {
+      stop?.();
+      stop = null;
+    },
+  };
+}
 
 /** PodHost.stop() waits at most this long for the devices to detach after the engine stopped. */
 const DETACH_TIMEOUT_MS = 5000;
@@ -438,6 +499,7 @@ export class PodHost {
     const exited = new Promise<EngineExit>((r) => (finish = r));
     let markStarted!: () => void;
     const started = new Promise<void>((r) => (markStarted = r));
+    const clock = bootClock(options.bootTimeoutMs ?? 60000, options.downloadStallMs ?? 30000, () => lastStep(timeline));
     const channels = new Promise<Extract<EngineMsg, { type: "channels" }>>((resolve, reject) => {
       const fail = (exit: EngineExit) => {
         reject(new WebPodError("ENGINE_UNAVAILABLE", `engine stopped during boot: ${exit.message ?? `exit code ${exit.code}`}`));
@@ -454,6 +516,11 @@ export class PodHost {
             return markStarted();
           case "prepared":
             return mark("prepared");
+          case "phase":
+            return mark(`engine ${msg.name}`);
+          case "progress":
+            if (msg.done) mark("downloaded");
+            return clock.progress(msg);
           case "stats":
             statsOffset = msg.offset;
             return;
@@ -483,17 +550,17 @@ export class PodHost {
       ...(options.constrained ? { constrained: true as const } : {}),
     };
     worker.postMessage({ type: "boot", ...boot, assets });
-    const deadline = visibleDeadline(options.bootTimeoutMs ?? 60000, (note) => new WebPodError("ENGINE_UNAVAILABLE", `engine did not report its channels${note}`));
+    clock.arm();
     let ch: Extract<EngineMsg, { type: "channels" }>;
     try {
-      ch = await Promise.race([channels, deadline.promise, ...(options.beforeAttach ? [options.beforeAttach.then(() => new Promise<never>(() => {}))] : [])]);
+      ch = await Promise.race([channels, clock.promise, ...(options.beforeAttach ? [options.beforeAttach.then(() => new Promise<never>(() => {}))] : [])]);
     } catch (e) {
       worker.terminate();
       finish({ reason: "terminated" });
       await detachAll();
       throw e;
     } finally {
-      deadline.cancel();
+      clock.cancel();
     }
 
     // Devices the engine cannot provide yet are reported in `skipped`: their Workers are released.
