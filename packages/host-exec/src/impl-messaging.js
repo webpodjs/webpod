@@ -173,12 +173,18 @@ Object.assign(impls, {
       return t;
     };
     /** A { k: 0 } of node port state `s`: on its realm port, or through the controller (relayTarget); one with ports
-     * to a thread that has ended goes nowhere (its ports closed, as node's to a closed port). */
+     * to a thread that has ended goes nowhere (its ports closed, as node's to a closed port, the ArrayBuffers it
+     * transfers detached). */
     const post = (s, msg, transfer, relayable) => {
       const t = relayable && s.outbox ? relayTarget(s.outbox) : -1;
-      if (t === -2) return dropPorts(msg.v);
+      if (t === -2) { detach(transfer); return dropPorts(msg.v); }
       if (t < 0) return s.remote.postMessage(msg, transfer);
       ctx.host.relay(t, { id: s.id, s: msg.s, v: msg.v }, transfer);
+    };
+    /** The ArrayBuffers of a transfer list detached (a message that goes nowhere: node's are). */
+    const detach = (transfer) => {
+      const abs = transfer.filter((t) => t instanceof ArrayBuffer);
+      if (abs.length) try { nativeClone(abs, { transfer: abs }); } catch {}
     };
     // From the count it saw before it looked: what is rung after that ends the wait at once.
     const rung = () => {
@@ -580,8 +586,9 @@ Object.assign(impls, {
         const ports = list.filter((t) => S.has(t));
         const rest = list.filter((t) => !S.has(t));
         if (ports.includes(this)) throw dataCloneError("Transfer list contains the source port");
-        // To a closed port: nowhere, and the ports it would take are closed (node's: their peers get their 'close').
-        const nowhere = () => { for (const t of ports) if (!S.get(t).closed) t.close(); return true; };
+        // To a closed port: nowhere, and the ports it would take are closed (node's: their peers get their 'close'), the
+        // ArrayBuffers detached.
+        const nowhere = () => { for (const t of ports) if (!S.get(t).closed) t.close(); detach(rest); return true; };
         if (s.remote) {
           if (s.closed) return nowhere();
           if (s.broadcast) {
