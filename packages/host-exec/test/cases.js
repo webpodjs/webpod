@@ -644,6 +644,13 @@ export const cases = [
     args: ["main.cjs"],
     stdout: "default default function default 5 gen [ '__esModule', 'after', 'default' ]\n[Module: null prototype] {\n  __esModule: true,\n  b: [ 1 ],\n  default: { a: 1 }\n} mine\n",
   },
+  // export default of an expression in parentheses (acorn's node is the expression in them), required and in a cycle.
+  {
+    name: "require-esm-default-parens",
+    files: {"main.cjs":"const a = require('./a.mjs'), b = require('./b.mjs'), c = require('./c.mjs'), d = require('./d.mjs'), e = require('./e.mjs'), f = require('./f.mjs');\nconsole.log(a.default.name, a.default(), b.default, c.default, d.default.name, JSON.stringify(e.default.name), f.default.name);\nimport('./g.mjs').then((g) => console.log(g.default, g.h));\n","a.mjs":"export default (function () { return 1 });\n","b.mjs":"export default ({ a: 1 });\n","c.mjs":"export default (1, 2)\n","d.mjs":"export default /* c */ (class {}) /* d */;\n","e.mjs":"export default (0, function () {});\n","f.mjs":"export /* x */ default\n// y\n(async () => 3)\n","g.mjs":"import { h } from './h.mjs';\nexport { h };\nexport default ({ g: h });\n","h.mjs":"import g from './g.mjs';\nexport const h = 'h';\nexport const seen = () => g;\n"},
+    args: ["main.cjs"],
+    stdout: "default 1 { a: 1 } 2 default \"\" default\n{ g: 'h' } h\n",
+  },
   {
     name: "require-esm-graph",
     files: {

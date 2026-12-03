@@ -20,6 +20,8 @@ import { esmScan } from "./acf-scan.js";
 const td = new TextDecoder();
 // rewrite fingerprint: begin
 const IMPORT_CALL = /\bimport\s*\(/;
+// export default, with what may be between them (syncModule).
+const DEFAULT_HEAD = /^export(?:\s|\/\*[\s\S]*?\*\/|\/\/.*)*default/;
 /**
  * Edits [start, end, text] applied as from the end, one after the other (insertions at one place: the last one first),
  * in one pass: a module with many edits (an await rewritten is three) is not copied once per edit (pnpm 11's
@@ -451,7 +453,10 @@ Object.assign(impls, {
           } else {
             const anonymous = (d.type === "ArrowFunctionExpression" || d.type === "FunctionExpression" || d.type === "ClassExpression") && !d.id;
             locals.set("default", "__wp_default");
-            edits.push([n.start, d.start, "const __wp_default = ("], [d.end, d.end, ");" + (anonymous ? "__wp_named(__wp_default);" : "")]);
+            // From export default to the end of the expression (its ; left), with the parentheses around it: acorn's node is
+            // the expression in them (export default ({ a: 1 }): from its {).
+            const head = DEFAULT_HEAD.exec(src.slice(n.start, d.start))[0].length, end = src[n.end - 1] === ";" ? n.end - 1 : n.end;
+            edits.push([n.start, n.start + head, "const __wp_default = ("], [end, end, ");" + (anonymous ? "__wp_named(__wp_default);" : "")]);
           }
         }
       }
