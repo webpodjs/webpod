@@ -208,6 +208,18 @@ test('git: a repository on the host, and the subcommands its manifest gives the 
   expect(runs.fetch.out).toMatch(/git: this runs in the guest, which has no git of its own on PATH \(the subcommand fetch runs in the guest \(@webpodjs\/tool-git's manifest\)\); install the guest's \(apk add git\)\nexit=127\n$/);
 });
 
+//: a script's loop of git commands, a host process each. Each one's session with the FS Worker took its rings with
+// it, but a wait on them left pending kept them, and Chromium had no room for an ArrayBuffer at about the 900th: that
+// git ran in the guest, which has none.
+test('git: 1000 git rev-parse in a shell loop, a host process each', async ({ page }) => {
+  skipUnless('git');
+  test.setTimeout(900_000);
+  const { sh, install } = await bootPod(page);
+  await install('git');
+  const r = await sh('mkdir r && cd r && git init -q && ok=0 && for i in $(seq 1 1000); do git rev-parse --git-dir > /dev/null 2> /tmp/err && ok=$((ok+1)) || { echo "fail at $i: $(head -c 300 /tmp/err)"; break; }; done; echo ok=$ok');
+  expect(r).toEqual({ code: 0, out: 'ok=1000\n' });
+});
+
 test('cpython: -c, a script on stdin, and the guest, where it does not run (guestRun "none": 126)', async ({ page }) => {
   skipUnless('cpython');
   test.setTimeout(300_000);
