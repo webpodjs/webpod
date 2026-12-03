@@ -377,6 +377,15 @@ every commit.
   had it right. Pyodide in the guest now prints what a real CPU does (in five to seven minutes). With this release's
   engine.
 
+- **A 1 GiB pod had all its guest RAM resident from the boot on**: the engine takes a pod's RAM and its
+  TCG buffer from above its wasm memory's break, zero memory of which only the pages the guest touches count, but only
+  up to 1 GiB with the alignment; a 1 GiB pod (node-fast's boot snapshot, the Vite plugin's cold boots) went through
+  emscripten's anonymous `mmap`, which memsets it whole. Its page held about 925 MB more from the first second:
+  node-fast resumed from its snapshot, the engine's memory has 269 MB resident instead of 1 195 and the page process
+  0.85 GB instead of 1.77 in Chromium (WebKit 1.07 instead of 1.98, Firefox 0.77 instead of 1.69); L3's Angular 22
+  flow peaks 0.97 to 1.18 GB lower, a storybook build 0.82 to 1.31 GB. A boot is up to 1 s shorter (the memset).
+  Any size comes from the break now. 0.2.x has the same bug.
+
 - **Host processes: a WASI program's stdin**: `node:wasi`'s stdin was always at its end:
   `echo '{"a":1}' | jq.a` printed nothing, sqlite3's shell and CPython's `input()` read nothing. It is the
   process's now, a read waiting for data or the end as a pipe's, and `poll_oneoff` waiting for it. Its fds 0 to 2
