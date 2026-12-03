@@ -477,17 +477,24 @@ Object.assign(impls, {
       }
       const made = (n) => functionCallee(n, parent, edits);
       const meta = (n) => { if (n.meta.name === "import") edits.push([n.start, n.end, "__wp_meta"]); };
-      // An assignment to a name this module exports (or to a shadowing one: no harm) updates the facades.
-      const exported = new Set(locals.values());
+      // An assignment to a name this module exports (or to a shadowing one: no harm) updates the facades; a for (x of /
+      // in ...) of one at each turn, at its body's start (a body that is no block in one: its } after the
+      // AsyncLocalStorage rewrite's, which wraps a for await's body there too, closes first: late).
+      const exported = new Set(locals.values()), late = [];
       const assigned = (n) => {
         const target = n.type === "UpdateExpression" ? n.argument : n.left;
         if (bound(target).some((id) => exported.has(id))) edits.push([n.start, n.start, "__wp_touch("], [n.end, n.end, ")"]);
       };
+      const looped = (n) => {
+        if (n.left.type === "VariableDeclaration" || !bound(n.left).some((id) => exported.has(id))) return;
+        if (n.body.type === "BlockStatement") edits.push([n.body.start + 1, n.body.start + 1, "__wp_touch();"]);
+        else { edits.push([n.body.start, n.body.start, "{ __wp_touch(); "]); late.push([n.body.end, n.body.end, " }"]); }
+      };
       if (ast) walk().simple(ast, IMPORT_CALL.test(src) ? {
-        MetaProperty: meta, AssignmentExpression: assigned, UpdateExpression: assigned,
+        MetaProperty: meta, AssignmentExpression: assigned, UpdateExpression: assigned, ForOfStatement: looped, ForInStatement: looped,
         ImportExpression: (n) => { edits.push([n.start, n.source.start, "__wp_import("], [n.source.end, n.source.end, ", " + parent]); },
         NewExpression: made, CallExpression: made,
-      } : { MetaProperty: meta, AssignmentExpression: assigned, UpdateExpression: assigned });
+      } : { MetaProperty: meta, AssignmentExpression: assigned, UpdateExpression: assigned, ForOfStatement: looped, ForInStatement: looped });
       // A top-level await: a yield of its operand, which instantiate's run awaits (after the edits above: its closing
       // parentheses come first where they end together). A top-level for await is not rewritten (forAwait).
       // AsyncLocalStorage across await (impl-acf.js): the yield takes the frame once its operand is evaluated and sets
@@ -507,7 +514,7 @@ Object.assign(impls, {
           ForOfStatement(n, st, c) { if (n.await) forAwait = true; w.base.ForOfStatement(n, st, c); },
         });
       }
-      edits.push(...(ctx.acf?.edits(src, ast, { filename: url, topLevel: false }) ?? []));
+      edits.push(...(ctx.acf?.edits(src, ast, { filename: url, topLevel: false }) ?? []), ...late);
       let body = applyFromEnd(src, edits);
       if (body.startsWith("#!")) body = "//" + body.slice(2);
       const getters = [...locals].map(([e, l]) => JSON.stringify(e) + ": () => " + l).join(", ");

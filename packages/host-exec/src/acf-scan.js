@@ -754,7 +754,8 @@ export function esmScan(code) {
 // exported or assigned to an exported name (a member's target), a shorthand's default outside a pattern, a name exported
 // or imported twice, an import of a name declared, an export of a name not declared at the top level (nor imported), an
 // expression whose end it cannot tell, an exported name in parentheses assigned or one assigned or bound in a parameter
-// list's or a binding pattern's default. ----
+// list's or a binding pattern's default, a for (x of / in...) of an exported name whose body is no block, or
+// whose target it cannot read. ----
 let syEdits = null, syMetas = null, syImports = null, syLocals = null, syIndirect = null, syStars = null, syDeclared = null, syListed = null;
 let syNamed = false, sySi = 0, syDecl = E8;
 // Names followed by an assignment ([token, form: 1 =, 2 op=, 3 x++, 4 ++x, 5 cannot tell]), and the ] or } of a
@@ -764,6 +765,8 @@ const syCands = [], syPats = [];
 // pattern's defaults, or a target in parentheses): an exported one's makes it give up (acorn's AST tells).
 const syMaybe = [];
 let syInPat = E8;
+// for (target of / in ...) loops that are no declaration's: [the target's first token, its last, the body's first].
+const syLoops = [];
 /** A name token's text, or null (it has an escape). */
 const nameText = (t) => { const s = src.slice(st[t], en[t]); return s.indexOf("\\") < 0 ? s : null; };
 /** A name's escapes (\\u0061, \\u{61}) decoded. */
@@ -1035,7 +1038,7 @@ const exportDecl = (t) => {
 };
 /** The pass over the tokens (after esmPass's); 0, or why not. */
 const syncPass = () => {
-  opens.length = 0; syCands.length = 0; syPats.length = 0; syMaybe.length = 0;
+  opens.length = 0; syCands.length = 0; syPats.length = 0; syMaybe.length = 0; syLoops.length = 0;
   syDecl = new Uint8Array(k); syInPat = new Uint8Array(k);
   // Function bodies open ({ of B_FN); the last token of the async arrows' expression bodies outside any.
   let fnDepth = 0, conciseEnd = -1;
@@ -1097,6 +1100,19 @@ const syncPass = () => {
       let x = t + 1;
       if (isP(x, STAR)) x++;
       if (ty[x] === NAME && !is(x, "extends")) { const nm = nameText(x); if (nm === null) return 55; syDeclared.push(nm); }
+      continue;
+    }
+    if (len === 3 && c === 102 && is(t, "for") && !keyAt(t)) {
+      // for [await] (target of / in ...): the head's of or in at its top (none before a ;: a for (;;)).
+      const h = is(t + 1, "await") ? t + 2 : t + 1, a = h + 1;
+      if (isP(h, LPAREN) && !(is(a, "var") || is(a, "let") || is(a, "const"))) {
+        for (let q = a + 1; q < mt[h]; q++) {
+          if (ty[q] === PUNC && (pc[q] === LPAREN || pc[q] === LBRACK || pc[q] === LBRACE)) { q = mt[q]; continue; }
+          if (ty[q] === TPL && kind[q] === T_HEAD) { q = mt[q]; continue; }
+          if (isP(q, SEMI)) break;
+          if ((is(q, "of") || is(q, "in")) && !dotted(q)) { syLoops.push(a, q - 1, mt[h] + 1); break; }
+        }
+      }
       continue;
     }
     if ((len === 5 && ((c === 97 && is(t, "await")) || (c === 121 && is(t, "yield")))) || (len === 6 && c === 114 && is(t, "return"))) {
@@ -1169,6 +1185,25 @@ const syncPass = () => {
     const nm = src.slice(st[t], en[t]);
     if (exported.has(nm.indexOf("\\") < 0 ? nm : cooked(nm))) return 64;
   }
+  // A for (x of / in ...) of an exported name: the facades updated at each turn, at its block's start (another body:
+  // acorn's AST wraps it). Its target: a name (in parentheses too), a pattern of names, a member's (no binding); else,
+  // an exported name in it: acorn's to tell.
+  const isExported = (a) => { const nm = src.slice(st[a], en[a]); return exported.has(nm.indexOf("\\") < 0 ? nm : cooked(nm)); };
+  for (let i = 0; i < syLoops.length; i += 3) {
+    unparen(syLoops[i], syLoops[i + 1]);
+    const a = ra, z = rz, body = syLoops[i + 2], targets = [];
+    let hit;
+    if (a === z && ty[a] === NAME) hit = isExported(a);
+    else if ((isP(a, LBRACE) || isP(a, LBRACK)) && mt[a] === z && patternNames(a, targets)) hit = targets.some((nm) => exported.has(nm));
+    else if ((ty[z] === NAME && dotted(z)) || (ty[z] === PRIV && dotted(z)) || (isP(z, RBRACK) && regexAfter(mt[z] - 1) === 0)) hit = false;
+    else {
+      for (let q = a; q <= z; q++) if (ty[q] === NAME && !dotted(q) && isExported(q)) return 65;
+      hit = false;
+    }
+    if (!hit) continue;
+    if (!isP(body, LBRACE)) return 65;
+    touches.push([en[body], en[body], "__wp_touch();"]);
+  }
   for (const x of syMetas) syEdits.push(x);
   for (const x of touches) syEdits.push(x);
   return 0;
@@ -1185,7 +1220,7 @@ const syncEsm = (code) => {
     sources = calls = callees = null;
     syEdits = syMetas = syImports = syLocals = syIndirect = syStars = syDeclared = syListed = null;
     syDecl = E8; syInPat = E8;
-    opens.length = 0; syCands.length = 0; syPats.length = 0; syMaybe.length = 0;
+    opens.length = 0; syCands.length = 0; syPats.length = 0; syMaybe.length = 0; syLoops.length = 0;
   }
 };
 
