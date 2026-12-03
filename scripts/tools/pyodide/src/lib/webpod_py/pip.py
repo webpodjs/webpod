@@ -460,7 +460,7 @@ def _patch_micropip():
         try:
             r = await pyfetch(url, **kwargs)
         except Exception as e:
-            print("WARNING: Could not connect to %s: %s: %s" % (url.split("/")[2], e, url), file=sys.stderr)
+            print("WARNING: Could not connect to %s: %s: %s" % (url.split("/")[2], e, re.sub(r"(?<!:)//+", "/", url)), file=sys.stderr)
             raise
         r.raise_for_status()
         return await r.string(), r.headers

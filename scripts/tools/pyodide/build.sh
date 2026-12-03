@@ -37,7 +37,7 @@ cp "$(fetch https://raw.githubusercontent.com/emscripten-core/emscripten/5.0.3/L
 lic() { cp "$(fetch "$1" "$2" "pyodide-$3")" "$PKG/licenses/$3"; }
 lic https://raw.githubusercontent.com/python/cpython/v3.14.2/Doc/license.rst c695d550b135e53e38807e76496d1db17d22c40e461d1f3f354c86188d3305dd CPython-license.rst
 lic https://raw.githubusercontent.com/madler/zlib/v1.3.1/LICENSE 845efc77857d485d91fb3e0b884aaa929368c717ae8186b66fe1ed2495753243 zlib-LICENSE
-lic "https://sourceware.org/git/?p=bzip2.git;a=blob_plain;f=LICENSE;hb=bzip2-1.0.6" 4919cfb14a73cd64fcef67b107613970cf1659a09aa675dba31314f373bc7204 bzip2-LICENSE
+lic https://gitlab.com/bzip2/bzip2/-/raw/bzip2-1.0.6/LICENSE 4919cfb14a73cd64fcef67b107613970cf1659a09aa675dba31314f373bc7204 bzip2-LICENSE
 lic https://raw.githubusercontent.com/libffi/libffi/f08493d249d2067c8b3207ba46693dd858f95db3/LICENSE 2c9c2acb9743e6b007b91350475308aee44691d96aa20eacef8e199988c8c388 libffi-LICENSE
 lic https://raw.githubusercontent.com/tukaani-project/xz/v5.2.2/COPYING c4f8e14fafe458d84808a4cd8b69f94673ebe2bf8fc992291629a69ac12218f8 xz-COPYING
 lic https://raw.githubusercontent.com/python/cpython-source-deps/zstd-1.5.7/LICENSE 7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8 zstd-LICENSE
