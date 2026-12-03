@@ -53,7 +53,9 @@ Steps:
    `vmlinux` (`guest/linux-x86_64.config`: PVH, MSI, virtio PCI/blk/net/console/rng/9p, initramfs,
    EROFS, ext4, overlayfs, FUSE/virtio-fs, vsock; notes at the end of the file; `guest/patches/*.patch`
    applied in order: `0001` makes 9p without a cache use an inode again for the same qid, so that
-   inotify works on the shared `/workspace`, docs/design/workspace-fs.md §3) and an uncompressed
+   inotify works on the shared `/workspace`, docs/design/workspace-fs.md §3; `0002` adds
+   `/proc/fs/fsnotify_watched`, the file systems something watches, which the agent reads before it
+   replays the page's changes) and an uncompressed
    `initramfs.cpio` (2.7 MB) with busybox and `mke2fs`, both static musl builds on
    Alpine, and the stripped `webpod-agent`. Both are
    reproducible (no build time/user/host in the kernel, initramfs mtimes 0 and sorted). See
