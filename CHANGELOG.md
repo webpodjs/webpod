@@ -45,6 +45,14 @@ every commit.
   surrogate as U+FFFD, in every `v8.deserialize` of host processes: worker_threads messages, child_process's
   advanced serialization, `v8.deserialize` itself. They are the bytes' and code units' chars now, as V8's.
 
+- **`pod.fetch` and previews: header values and reason phrases with a byte from 0x80**: the net Worker
+  decoded a guest server's header values as UTF-8, so one with a byte from 0x80 (a `Content-Disposition`'s
+  `filename="..."` in UTF-8 as it is, a latin1 value) was no ByteString: `pod.fetch` and the preview worker dropped
+  it without a word, and a reason phrase with one came as an empty `statusText`; a page's header value went to the
+  guest as its chars' UTF-8, and so did the guest's HTTP clients' through `fetch()`. Values and reason phrases cross
+  as ByteStrings now, one char per byte, as a browser's `fetch()` has them; a Chromium preview gets what Chromium's
+  service worker makes of them.
+
 ## v0.2.4 (2026-12-03)
 
 A fix release for six bugs 0.2.3 has: the engine's wasm JIT computed x86's one-operand 32-bit
