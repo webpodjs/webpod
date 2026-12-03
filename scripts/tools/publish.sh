@@ -1,0 +1,71 @@
+#!/bin/sh
+# Publishes reviewed tool packages (@webpodjs/tool-<name>, scripts/tools/README.md) to npm:
+#   scripts/tools/publish.sh [--dry-run] [--otp <code>] <SHA256SUMS> <tgz>...
+# Each tarball must be the reviewed one: its sha256 is checked against its line in SHA256SUMS ("<sha256>  <file>", as
+# scripts/tools/build.sh writes it; the reviews' sums), and its package.json is an @webpodjs/tool-* package with a
+# webpod manifest whose name and version match the file's name. Then, for each one that npm has not got at that version:
+#   npm publish <tgz> --access public --tag latest
+# (a -wp.N version is a prerelease to npm, which publishes one only with --tag), and after it npm view checks
+# dist.shasum (the tarball's sha1) and dist.integrity (its sha512). A version npm has already is not published again:
+# its shasum must be this tarball's, else it stops. --dry-run checks and runs npm publish --dry-run. npm's own login
+# (npm whoami) is the publisher's; this script reads no token.
+set -eu
+dry=
+otp=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --dry-run) dry=--dry-run; shift ;;
+    --otp) otp="--otp=$2"; shift 2 ;;
+    --) shift; break ;;
+    -*) echo "unknown option $1" >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
+[ $# -ge 2 ] || { echo "usage: $0 [--dry-run] [--otp <code>] <SHA256SUMS> <tgz>..." >&2; exit 2; }
+sums=$1
+shift
+[ -f "$sums" ] || { echo "no $sums" >&2; exit 2; }
+sha() { { sha256sum "$1" 2>/dev/null || shasum -a 256 "$1"; } | cut -d' ' -f1; }
+sha1() { { sha1sum "$1" 2>/dev/null || shasum -a 1 "$1"; } | cut -d' ' -f1; }
+sri() { printf 'sha512-%s' "$(openssl dgst -sha512 -binary "$1" | openssl base64 -A)"; }
+[ -n "$dry" ] || npm whoami > /dev/null || { echo "npm whoami failed: log in to npm first (npm login)" >&2; exit 1; }
+
+# 1. Every tarball first: its sum and its package, before anything is published.
+for tgz in "$@"; do
+  f=$(basename "$tgz")
+  want=$(awk -v f="$f" '$2 == f || $2 == "*" f { print $1 }' "$sums")
+  [ -n "$want" ] || { echo "$f: not in $sums" >&2; exit 1; }
+  got=$(sha "$tgz")
+  [ "$got" = "$want" ] || { echo "$f: sha256 $got, $sums says $want" >&2; exit 1; }
+  pj=$(tar -xzOf "$tgz" package/package.json)
+  printf '%s' "$pj" | node -e '
+    const p = JSON.parse(require("fs").readFileSync(0, "utf8")), f = process.argv[1];
+    if (!/^@webpodjs\/tool-[a-z0-9][a-z0-9.-]*$/.test(p.name ?? "")) throw new Error(f + ": " + p.name + " is not an @webpodjs/tool-* package");
+    if (f !== p.name.slice(1).replace("/", "-") + "-" + p.version + ".tgz") throw new Error(f + ": its package is " + p.name + "@" + p.version);
+    if (!p.webpod || typeof p.webpod !== "object") throw new Error(f + ": no webpod manifest");
+    if (p.scripts && Object.keys(p.scripts).some((k) => /install|prepare/.test(k))) throw new Error(f + ": has install scripts");
+  ' "$f"
+  echo "ok   $f  sha256 $got"
+done
+
+# 2. Publish, then check what npm serves.
+for tgz in "$@"; do
+  f=$(basename "$tgz")
+  # a path npm takes for a file (not a GitHub shorthand: user/repo)
+  tgz=$(cd "$(dirname "$tgz")" && pwd)/$f
+  id=$(tar -xzOf "$tgz" package/package.json | node -e 'const p = JSON.parse(require("fs").readFileSync(0, "utf8")); console.log(p.name + "@" + p.version)')
+  have=$(npm view "$id" dist.shasum 2>/dev/null || true)
+  if [ -n "$have" ]; then
+    [ "$have" = "$(sha1 "$tgz")" ] || { echo "$id is on npm already, with another tarball (shasum $have)" >&2; exit 1; }
+    echo "skip $id: on npm already, this tarball"
+    continue
+  fi
+  # shellcheck disable=SC2086
+  npm publish "$tgz" --access public --tag latest $dry $otp
+  [ -z "$dry" ] || continue
+  shasum=$(npm view "$id" dist.shasum)
+  integrity=$(npm view "$id" dist.integrity)
+  [ "$shasum" = "$(sha1 "$tgz")" ] || { echo "$id: npm's shasum $shasum is not $f's" >&2; exit 1; }
+  [ "$integrity" = "$(sri "$tgz")" ] || { echo "$id: npm's integrity $integrity is not $f's" >&2; exit 1; }
+  echo "published $id  shasum $shasum"
+done
