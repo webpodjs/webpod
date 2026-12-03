@@ -69,7 +69,8 @@ const show6 = (b) => {
 /** Where a connection of this family goes on the net Worker (IPv4): a v4 address, ::1's loopback, a mapped one's. */
 const v4of = (a) => (parse4(a) ? a : a === "::1" ? "127.0.0.1" : /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(a)?.[1] ?? null);
 /** A port of Linux's ephemeral range (ip_local_port_range: 32768 to 60999). */
-const ephemeral = () => 32768 + Math.floor(Math.random() * 28232);
+const anyPort = () => 32768 + Math.floor(Math.random() * 28232);
+const wildcard = (a) => a === "0.0.0.0" || a === "::";
 
 /**
  * @param core createWasi(...).core
@@ -84,6 +85,11 @@ export function wasixSockets(core, proc) {
   const u32 = (p, v) => dv().setUint32(p, v >>> 0, true);
   const fail = (e) => { throw { wasi: e }; };
   let nextSid = 0;
+  // This process's stream sockets bound to a port (bind, listen): a bind to one of theirs is EADDRINUSE, as Linux's
+  // (but with SO_REUSEADDR on both, neither listening; SO_REUSEPORT on both). Another process's: its listen says so.
+  const bound = new Set();
+  const taken = (s, address, port) => [...bound].some((o) => o !== s && o.local.port === port && (o.local.address === address || wildcard(o.local.address) || wildcard(address)) && !(s.opts.reuseport && o.opts.reuseport) && (o.listening || !(s.opts.reuseaddr && o.opts.reuseaddr)));
+  const ephemeral = (s, address) => { let p; do p = anyPort(); while (taken(s, address, p)); return p; };
 
   // ---- a socket ----
   const make = (af, type) => {
@@ -318,6 +324,7 @@ export function wasixSockets(core, proc) {
     },
     close(d) {
       const s = d.s;
+      bound.delete(s);
       s.rx.close();
       if (s.reg) proc.post({ type: "sock-close", sid: s.sid });
     },
@@ -382,8 +389,10 @@ export function wasixSockets(core, proc) {
         // a stream's: kept for its listen (a client's local port is the net Worker's); port 0 an ephemeral one now (its
         // getsockname says it, as Linux's), another at the listen if that one is taken
         if (s.local || s.connected || s.connecting) return E.INVAL;
-        s.local = { family: a.family, address: a.address, port: a.port || ephemeral() };
+        if (a.port && taken(s, a.address, a.port)) return E.ADDRINUSE;
+        s.local = { family: a.family, address: a.address, port: a.port || ephemeral(s, a.address) };
         s.anyPort = !a.port;
+        bound.add(s);
       }
     }),
     sock_listen: wrap((fd, backlog) => {
@@ -398,9 +407,10 @@ export function wasixSockets(core, proc) {
       } else {
         const a = s.local ?? { address: s.af === "inet6" ? "::" : "0.0.0.0", port: 0 };
         let r = call(s, { op: "sock-listen", address: a.address, port: a.port, backlog });
-        for (let i = 0; r.errno === E.ADDRINUSE && s.anyPort && i < 16; i++) r = call(s, { op: "sock-listen", address: a.address, port: ephemeral(), backlog });
+        for (let i = 0; r.errno === E.ADDRINUSE && s.anyPort && i < 16; i++) r = call(s, { op: "sock-listen", address: a.address, port: ephemeral(s, a.address), backlog });
         if (r.errno) return r.errno;
         s.local = { family: s.af === "inet6" ? 6 : 4, address: a.address, port: r.port };
+        bound.add(s);
       }
       s.listening = true;
     }),

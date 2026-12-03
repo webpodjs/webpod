@@ -25,6 +25,11 @@ const IPV4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
  */
 export function wasixNet(o) {
   const socks = new Map(); // sid -> the thread's socket
+  // A connection of this process to its own listener (the loopback, one of its ports): its client, until the accept it
+  // comes as (the net Worker hands them over in order). The two ends know each other's ports as Linux's do (CPython's
+  // socketpair checks them), and a close of one resets the other once it sends (the peer's RST).
+  const listeners = new Map(); // port -> a listening socket
+  const selfConnects = new Map(); // port -> [client, ...]
   const txBuf = new Uint8Array(TX_CHUNK);
   const bump = (e) => { if (!e.st) return; Atomics.add(e.st, SEQ, 1); Atomics.notify(e.st, SEQ); };
   const setState = (e, v) => { if (!e.st) return; Atomics.store(e.st, STATE, v); bump(e); };
@@ -61,6 +66,7 @@ export function wasixNet(o) {
   const give = (e, chunk) => { e.queue.push(chunk); if (e.queue.length === 1) pump(e); };
   const fail = (e, uv) => {
     if (e.closed) return;
+    unSelf(e);
     if (e.st) Atomics.store(e.st, ERR, wasiErrno(uv));
     const connected = !e.st || Atomics.load(e.st, STATE) === ST.CONNECTED;
     e.queue.length = 0;
@@ -85,6 +91,8 @@ export function wasixNet(o) {
         if (e.unix) {
           if (e.stream.write(txBuf.subarray(0, n), () => { e.held = false; drain(e); bump(e); })) { e.held = true; break; }
         } else e.stream.write(txBuf.subarray(0, n));
+        // (to a peer of this process's that closed: its RST)
+        if (e.peerGone) return fail(e, -104);
         continue;
       }
       // shut for writing (the thread closed tx): FIN, once
@@ -110,18 +118,26 @@ export function wasixNet(o) {
 
   // ---- a listening socket: its connections attached at once (paused: held until accepted) ----
   const accepted = (l, peer, attach) => {
-    const c = { dgram: false, unix: l.unix, queue: [], paused: true, stream: null, peer, local: l.local };
+    const mine = l.unix ? null : selfConnects.get(l.local.port)?.shift();
+    if (mine) peer = { address: mine.local.address, port: mine.local.port };
+    const local = l.unix ? l.local : { address: /^(0\.0\.0\.0|::)$/.test(l.local.address) ? "127.0.0.1" : l.local.address, port: l.local.port };
+    const c = { dgram: false, unix: l.unix, queue: [], paused: true, stream: null, peer, local };
+    if (mine) { c.pair = mine; mine.pair = c; }
     c.stream = attach(events(c));
     c.stream.pause();
     l.backlog.push(c);
     Atomics.add(l.st, ACCEPTQ, 1);
     bump(l);
   };
+  const unSelf = (e) => { for (const q of selfConnects.values()) { const i = q.indexOf(e); if (i >= 0) q.splice(i, 1); } };
   const close = (e) => {
     if (e.closed) return;
     drain(e);
     e.closed = true;
     socks.delete(e.sid);
+    unSelf(e);
+    if (e.pair && !e.pair.closed) e.pair.peerGone = true;
+    if (e.server && listeners.get(e.local?.port) === e) listeners.delete(e.local.port);
     e.server?.close();
     for (const c of e.backlog?.splice(0) ?? []) c.stream?.close();
     e.stream?.close();
@@ -156,6 +172,7 @@ export function wasixNet(o) {
       if (r.error) return { errno: wasiErrno(r.error) };
       e.server = r;
       e.local = { address: x.address, port: r.port };
+      listeners.set(r.port, e);
       setState(e, ST.LISTENING);
       return { port: r.port };
     },
@@ -183,9 +200,10 @@ export function wasixNet(o) {
         return {};
       }
       if (!o.net) { setState(e, ST.NONE); return { errno: E.NETUNREACH }; }
+      e.local = { address: /^127\./.test(x.address) ? "127.0.0.1" : o.iface ?? "0.0.0.0", port: 32768 + Math.floor(Math.random() * 28232) };
+      if (/^127\./.test(x.address) && listeners.has(x.port)) { const q = selfConnects.get(x.port) ?? []; q.push(e); selfConnects.set(x.port, q); }
       e.stream = o.net.connect(x.address, x.port, events(e));
-      const local = /^127\./.test(x.address) ? "127.0.0.1" : o.iface ?? "0.0.0.0";
-      return { local: { address: local, port: 32768 + Math.floor(Math.random() * 28232) } };
+      return { local: e.local };
     },
   };
 
