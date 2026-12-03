@@ -6,8 +6,8 @@
 // line "--- stderr" when the case compares it) with that directory's path as <dir>, and its exit code is this one's.
 // Each command is a child process with pipes for its stdio, as a shell's would be; the wasm's is this script again
 // (wasm-run), which runs it on node:wasi (webpod's WASI in host mode) as the package's manifest says, or an abi "node"
-// command's main as a node program. This is only the tests' runner: webpod's own (wpm's launchers) comes with the
-// manifest. serve: { cmd, port } is a server the case's commands talk to: started first (after the case's prepare
+// command's main as a node program; an abi wasix-lite command's is the wasm itself, which host mode's runner runs.
+// This is only the tests' runner: webpod's own (wpm's launchers) comes with the manifest. serve: { cmd, port } is a server the case's commands talk to: started first (after the case's prepare
 // commands), in the background, until its port takes connections, and ended after them (and started again for the
 // case's restart commands). A command with a "/" is a file the case made (a virtual environment's bin/python), run
 // as it is in both modes.
@@ -24,15 +24,15 @@ const c = cases.find((x) => x.name === name);
 if (!c || !["wasm", "native", "wasm-run"].includes(mode)) { console.error("usage: node case.mjs <wasm|native> <case>"); process.exit(2); }
 
 // What the manifest says of a command run in cwd: its wasm (or an abi "node" command's main: node), argv (argv[0]
-// first) and the variables it adds (PWD too).
+// first) and the variables it adds (PWD too); wasix: its abi is wasix-lite.
 const plan = ([cmd, ...args], cwd) => {
   const pkg = join(here, "pkg");
   const m = JSON.parse(readFileSync(join(pkg, "package.json"), "utf8")).webpod, def = m.commands[cmd];
   const sub = (s) => String(s).replaceAll("${pkg}", pkg).replaceAll("${cwd}", cwd);
   const env = { PWD: cwd };
   for (const [k, v] of Object.entries(def.env ?? {})) env[k] = sub(v);
-  const node = (def.abi ?? m.abi) === "node";
-  return { node, file: join(pkg, node ? def.main : def.wasm), argv: [sub(def.argv0 ?? cmd), ...(def.args ?? []).map(sub), ...args], env };
+  const abi = def.abi ?? m.abi, node = abi === "node";
+  return { node, wasix: abi === "wasix-lite", file: join(pkg, node ? def.main : def.wasm), argv: [sub(def.argv0 ?? cmd), ...(def.args ?? []).map(sub), ...args], env };
 };
 
 if (mode === "wasm-run" && plan(JSON.parse(arg), process.cwd()).node) {
@@ -81,16 +81,26 @@ if (mode === "wasm-run" && plan(JSON.parse(arg), process.cwd()).node) {
   // on some programs' work: CPython's).
   const wasmtime = (c) => { const p = plan(c, cwd); return [process.env.CASE_WASMTIME, ["run", "-C", "cache=y", "-S", "inherit-env=y", "--dir", "/::/", ...Object.entries(p.env).flatMap(([k, v]) => ["--env", k + "=" + v]), "--argv0", p.argv[0], p.file, ...p.argv.slice(1)]]; };
   // ("node": a script of the case's, on this node, in both modes: a client of the tool's server; a command with a "/":
-  // a file the case made)
-  const command = ([cmd, ...args]) => cmd === "node" ? [process.execPath, args, undefined] : cmd.includes("/") ? [join(cwd, cmd), args, cmd] : mode === "native" ? [join(here, "native", cmd), args, cmd] : process.env.CASE_WASMTIME && !plan([cmd, ...args], cwd).node ? [...wasmtime([cmd, ...args]), undefined] : [process.execPath, [join(here, "case.mjs"), "wasm-run", name, JSON.stringify([cmd, ...args])], undefined];
+  // a file the case made. An abi wasix-lite command is its wasm itself, with the manifest's argv[0] and variables: a
+  // runner of executable modules runs it (host mode's, with its processes; node's WASI has no wasix_32v1.) [file,
+  // argv, argv0, the variables it adds]
+  const command = ([cmd, ...args]) => {
+    if (cmd === "node") return [process.execPath, args, undefined];
+    if (cmd.includes("/")) return [join(cwd, cmd), args, cmd];
+    if (mode === "native") return [join(here, "native", cmd), args, cmd];
+    const p = plan([cmd, ...args], cwd);
+    if (p.wasix) return [p.file, p.argv.slice(1), p.argv[0], p.env];
+    if (process.env.CASE_WASMTIME && !p.node) return [...wasmtime([cmd, ...args]), undefined];
+    return [process.execPath, [join(here, "case.mjs"), "wasm-run", name, JSON.stringify([cmd, ...args])], undefined];
+  };
   // (native: the native build's commands first on PATH, as the package's are in a pod, for what a tool runs by name)
   const env = { ...process.env, PWD: cwd, ...caseEnv, ...(mode === "native" ? { PATH: join(here, "native") + ":" + process.env.PATH } : {}) };
   // A command's process group, what it started too (php -S of a php), ends with it (not in webpod's host: no groups).
   const group = !globalThis[Symbol.for("webpod.wasm.module")];
   const reap = (p) => { if (group) try { process.kill(-p.pid, "SIGKILL"); } catch {} };
   const run = (cmdline, input) => new Promise((ok, no) => {
-    const [file, argv, argv0] = command(cmdline);
-    const p = spawn(file, argv, { argv0, cwd, env, detached: group, stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"] });
+    const [file, argv, argv0, own] = command(cmdline);
+    const p = spawn(file, argv, { argv0, cwd, env: own ? { ...env, ...own } : env, detached: group, stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"] });
     const out = [], err = [];
     p.stdout.on("data", (d) => out.push(d));
     p.stderr.on("data", (d) => err.push(d));
@@ -105,8 +115,8 @@ if (mode === "wasm-run" && plan(JSON.parse(arg), process.cwd()).node) {
   }
   // serve: the server, up once its port takes a connection (60 s at most).
   const start = async () => {
-    const [file, argv, argv0] = command(c.serve.cmd);
-    server = spawn(file, argv, { argv0, cwd, env, detached: group, stdio: ["ignore", "pipe", "pipe"] });
+    const [file, argv, argv0, own] = command(c.serve.cmd);
+    server = spawn(file, argv, { argv0, cwd, env: own ? { ...env, ...own } : env, detached: group, stdio: ["ignore", "pipe", "pipe"] });
     server.stdout.on("data", (d) => { serverOut += d; });
     server.stderr.on("data", (d) => { serverOut += d; });
     const exited = new Promise((ok) => server.on("exit", (code) => ok(code)));
@@ -139,6 +149,9 @@ if (mode === "wasm-run" && plan(JSON.parse(arg), process.cwd()).node) {
   let text = norm(out);
   if (c.sort) text = text.split("\n").filter(Boolean).sort().map((l) => l + "\n").join("");
   if (c.stderr) text += "--- stderr\n" + norm(err);
+  // --verify: the case's verify commands run here too, by this mode's build, their output and stderr after the rest
+  // (test.mjs --project for a tool whose wasm only host mode runs: what node mode's verify would check).
+  if (arg === "--verify") for (const v of c.verify ?? []) { const r = await run(v); text += "--- verify " + v.join(" ") + "\n" + norm(r.out + r.err) + (r.code ? "--- exit " + r.code + "\n" : ""); }
   process.stdout.write(text);
   if (!c.stderr && process.env.CASE_STDERR) process.stderr.write(err);
   process.exitCode = code;

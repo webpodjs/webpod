@@ -43,7 +43,9 @@ node scripts/tools/common/test.mjs <tool> <out> # its test.json: the packed tarb
   output. A command with a `/` is a file a case made (a virtual environment's `bin/python`), run as it is in both.
   `verify`: commands of the native build run afterwards in both work directories, which must succeed and print the
   same (git fsck of the repository the wasm wrote). `hostOnly`: a case only host mode can give as natively (its host
-  processes with the wasm: their locks), run by `--project`'s harness only.
+  processes with the wasm: their locks), run by `--project`'s harness only. A tool of abi `wasix-lite` (git) runs on
+  host mode's runner only (node's WASI has no `wasix_32v1`): `test.mjs` runs its cases on the native build alone, and
+  `--project` compares the wasm with it, with each mode's own build running the verify commands (`case.mjs --verify`).
 - `build.sh` calls `source_offer` where its wasm's part ends (before `--native`'s): what it fetched until then is the
   package's complete source (Releasing, below).
 
