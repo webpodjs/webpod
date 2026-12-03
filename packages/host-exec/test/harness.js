@@ -171,8 +171,8 @@ let chain = Promise.resolve(), nextClient = 0;
       else if (m.type === "spawn") spawn(m, m.port);
       else if (m.type === "spawnSync") spawnSync(m, ctl);
       else if (m.type === "reap" || m.type === "kill") { stop(kids.get(m.pid)); kids.delete(m.pid); }
-      // No guest here: it has a shell (what the guest emulation below answers for), nothing else.
-      else if (m.type === "guest-which") answerCtl(ctl, { found: m.candidates.some((c) => /\/(?:sh|bash|dash)$/.test(c)) });
+      // No guest here: it has a shell in /bin and /usr/bin (what the guest emulation below answers for), nothing else.
+      else if (m.type === "guest-which") answerCtl(ctl, { found: m.candidates.some((c) => /^\/(?:usr\/)?bin\/(?:sh|bash|dash)$/.test(c)) });
       // As the SDK's: a process here (a signal ends it, and its parent hears: child-exit), else none (no guest here).
       else if (m.type === "kill-pid") {
         const pid = Math.abs(m.pid), k = kids.get(pid);
