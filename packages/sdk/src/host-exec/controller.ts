@@ -381,8 +381,8 @@ export class HostExecController implements HostExecSide {
     this.#enabled = status.node === "on";
     this.#max = options.maxProcesses ?? (constrainedDevice() ? 6 : 8);
     this.#maxThreads = options.maxThreads ?? 2 * this.#max;
-    this.#memBudget = options.memoryBudgetMB ?? (constrainedDevice() ? 768 : 2048);
     this.#memSpare = Math.max(0, options.memoryReserveMB ?? 128);
+    this.#memBudget = options.memoryBudgetMB ?? (constrainedDevice() ? 768 : 2048);
     // The device's cores, but only as many as the worker pools sized by them can start within the limits: jest-worker's
     // cpus - 1 child processes next to jest and npm, piscina's 1.5 x cpus threads.
     this.#cpus = Math.max(1, Math.min(globalThis.navigator?.hardwareConcurrency || 1, this.#max - 2, Math.floor(this.#maxThreads / 2)));
