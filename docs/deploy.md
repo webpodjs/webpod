@@ -494,6 +494,12 @@ origin can still count a MiB for every object it made, against a tenth of the qu
 simulators 4.1 GB). `packages/fs-worker/test/quota-cap.html` measures it in a browser, top-level or
 embedded by another site.
 
+**Playwright's WebKit on Linux gives a top-level page about 1 GB** (Safari on a Mac, tens of GB):
+with each file written through a sync access handle counted as at least 1 MiB until the page is
+gone, a project of many small files can fill it. A host-mode `npm install` there then fails
+with `ENOSPC` part way, which npm logs as a warning of tar's: with `--loglevel=error` all that is
+left is an `exit 1` without a message. A new page starts from what the files hold.
+
 ## Storage
 
 Pods keep their data disk and caches in the origin's OPFS (IndexedDB where OPFS does not work).
