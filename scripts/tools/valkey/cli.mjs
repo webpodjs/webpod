@@ -194,7 +194,8 @@ function splitArgs(line) {
 let interactive = false;
 const issue = async (args) => {
   for (let n = 0; n < conf.repeat; n++) {
-    const r = await send(args);
+    // (the server gone: after a SHUTDOWN, as valkey-cli, not an error)
+    const r = await send(args).catch((e) => { if (/^shutdown$/i.test(args[0])) process.exit(0); process.stderr.write("Error: " + e.message + "\n"); process.exit(1); });
     if (r.type === "error" && conf.exitOnError && !interactive) { process.stderr.write(r.str.toString() + "\n"); process.exit(1); }
     writeOut(format(r));
     if (conf.interval && n + 1 < conf.repeat) await new Promise((ok) => setTimeout(ok, conf.interval * 1000));
