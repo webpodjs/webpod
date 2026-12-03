@@ -1,7 +1,7 @@
 # git (scripts/tools/build.sh git <out>): the release tarball, with zlib, for wasm32-wasip1 with the crt, libwebpod-wasix
-# (wasix-lite's pipes, dup2, signals, posix_spawn and waitpid; its headers, common/wasix-include), webpod-posix (with its
-# declarations, common/include), compat.c (git's own: chmod without mode bits, name lookups that find nothing, no
-# sockets) and wasi.patch (start_command on posix_spawn, core.filemode, a checkout's files written over in place, no
+# (wasix-lite's pipes, dup2, signals, posix_spawn and waitpid, sockets and name lookups, the runner's mode bits; its
+# headers, common/wasix-include), webpod-posix (with its declarations, common/include), compat.c (git's own: chmod
+# with nothing to change) and wasi.patch (start_command on posix_spawn, core.filemode, a checkout's files written over in place, no
 # pager, no default editor). git's build options leave out what needs threads, mmap or Unix sockets (config.mak below).
 src=$WORK/git
 unpack https://www.kernel.org/pub/software/scm/git/git-2.56.1.tar.gz fd0c0495427dc9ac445fdced8e36bb5eb6f233a14da5db3c6dfd8dcfa7f85761 git-2.56.1.tar.gz "$src"
@@ -22,9 +22,9 @@ $WASI_CC $gitcflags -c "$here/compat.c" -o "$WORK/git-compat.o"
 # argv[0] (the manifest's argv0 is ${pkg}/bin/git), the native build from /proc/self/exe; the system config stays
 # /etc/gitconfig (the manifest sets GIT_CONFIG_NOSYSTEM).
 features="NO_OPENSSL=1 NO_CURL=1 NO_EXPAT=1 NO_PERL=1 NO_PYTHON=1 NO_TCLTK=1 NO_GETTEXT=1 NO_ICONV=1 NO_RUST=1 RUNTIME_PREFIX=YesPlease prefix=/usr sysconfdir=/etc"
-# What WASI p1 lacks and wasix-lite's processes do not give (docs/design/wasix-lite.md): threads, mmap (git reads
-# instead), Unix sockets (no credential cache or fsmonitor daemon), /dev/tty prompts, IPv6 lookups (getaddrinfo),
-# nanosecond times, POSIX regex (git's compat/regex).
+# What WASI p1 lacks and wasix-lite does not give (docs/design/wasix-lite.md): threads, mmap (git reads instead), Unix
+# sockets (no credential cache or fsmonitor daemon), /dev/tty prompts, nanosecond times, POSIX regex (git's
+# compat/regex).
 cat > "$src/config.mak" <<EOF
 CC = $WASI_CC
 AR = $WASI_AR
@@ -34,7 +34,6 @@ EXTLIBS = $WORK/git-compat.o $WEBPOD_WASIX_LIBS $WEBPOD_POSIX $WASI_LIBS
 NO_PTHREADS = YesPlease
 NO_MMAP = YesPlease
 NO_UNIX_SOCKETS = YesPlease
-NO_IPV6 = YesPlease
 NO_REGEX = YesPlease
 NO_SETITIMER = YesPlease
 NO_INITGROUPS = YesPlease
