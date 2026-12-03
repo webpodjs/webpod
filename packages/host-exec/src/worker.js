@@ -901,13 +901,17 @@ async function boot(m) {
   // What wpm's runner (src/tools/run.cjs) finds in a host process: the host's means for a tool's wasm (what it
   // cannot give, the tool's manifest sends to the guest), the page's shared Modules, and reserve(mb, what): the
   // memory a tool's manifest declares, blocking until the controller grants it ({ granted, over? }) or says why
-  // not ({ error }); none when the controller does not answer reserves (an older SDK's).
+  // not ({ error }); none when the controller does not answer reserves (an older SDK's). lockOwner(): this process (its
+  // thread) as host-lock.js names a lock's owner, "<pid>.<tid>.<session>", a WASI program's WEBPOD_LOCK_OWNER:
+  // for a tool's node program's lock files, whose owner another process tells gone by its session (the pids count
+  // from 32768 again after a reload) or by kill(pid, 0).
   Object.defineProperty(globalThis, Symbol.for("webpod.host"), {
     // stdin: the host's WASI reads the process's. jspi: this Worker's engine has JavaScript Promise Integration
     //, the browser's.
     value: Object.freeze({
       caps: Object.freeze({ stdin: true, net: false, spawn: false, threads: false, wasixLite: false, jspi: typeof WebAssembly.Suspending === "function" && typeof WebAssembly.promising === "function" }),
       wasmModule: (key, compile) => host.wasmModule(key, compile),
+      lockOwner: () => host.pid + "." + (host.thread?.tid ?? 0) + "." + (host.session || "-"),
       ...(m.memory ? { reserve: (mb, what) => ctlCall({ type: "reserve", mb, what }) } : {}),
     }),
     configurable: true,
