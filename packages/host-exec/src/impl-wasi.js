@@ -3,6 +3,7 @@
 // stdout/stderr go to the process's; stdin is the process's (a read blocks until data or the end, as a pipe's,
 // and poll_oneoff waits for it), or the fd node:wasi was given for it. Node's lib/wasi.js does the rest (returnOnExit,
 // start/initialize).
+import { lockOwner } from "./host-lock.js";
 import { impls } from "./impls.js";
 
 Object.assign(impls, {
@@ -17,6 +18,10 @@ Object.assign(impls, {
     function WASI(args, env, preopens, stdio) {
       const envObj = {};
       for (const kv of env) { const i = kv.indexOf("="); envObj[kv.slice(0, i)] = kv.slice(i + 1); }
+      // WEBPOD_LOCK_OWNER: this process as host-lock.js names a lock's owner, whatever the environment said (as getpid
+      // is the process's own): a program's locks in host-lock.js's form are then its own, which host processes leave
+      // alone while it runs (a WASI build's sqlite3).
+      envObj.WEBPOD_LOCK_OWNER = lockOwner(ctx);
       const wait = new Int32Array(new SharedArrayBuffer(4));
       // The preopens node's lib/wasi.js passes ([name, dir, ...]), and only those, as node does: napi-rs loaders
       // preopen "/" alone, and their addons resolve absolute paths against it (not against a "." of the cwd).

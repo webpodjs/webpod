@@ -22,6 +22,9 @@ const OWNERLESS_MS = 10000;
 const OWNER = /^(\d+)\.(\d+)\.([0-9a-f]+|-)\.[0-9a-z]+\.[0-9a-z]+$/;
 const states = new WeakMap();
 
+/** This thread as a lock's owner, before the time and random parts: "<pid>.<thread id>.<session>" (WASI programs get it as WEBPOD_LOCK_OWNER, impl-wasi.js). */
+export const lockOwner = (ctx) => ctx.process.pid + "." + (ctx.host.thread?.tid ?? 0) + "." + (ctx.host.session || "-");
+
 export function hostLocks(ctx) {
   let st = states.get(ctx);
   if (st) return st;
@@ -30,7 +33,7 @@ export function hostLocks(ctx) {
   const heldDirs = new Map(); // takeover lock path -> this thread's owner in it
   const self = () => ({ pid: ctx.process.pid, tid: ctx.host.thread?.tid ?? 0, session: ctx.host.session || "-" });
   const rand = () => Math.floor(Math.random() * 2 ** 32).toString(36);
-  const ownerName = () => { const o = self(); return o.pid + "." + o.tid + "." + o.session + "." + Date.now().toString(36) + "." + rand(); };
+  const ownerName = () => lockOwner(ctx) + "." + Date.now().toString(36) + "." + rand();
   // Whether the owner, name, of the lock at path (this thread's: mine) still runs.
   const alive = (mine, path, name) => {
     const m = OWNER.exec(name), me = self();
