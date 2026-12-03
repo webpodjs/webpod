@@ -35,6 +35,24 @@ const plan = ([cmd, ...args], cwd) => {
   return { node, wasix: abi === "wasix-lite", file: join(pkg, node ? def.main : def.wasm), argv: [sub(def.argv0 ?? cmd), ...(def.args ?? []).map(sub), ...args], env };
 };
 
+// The package's wasix-lite commands as wpm installs them (resolve.js): wpm/pkgs/<name>@<version> (the package) and
+// wpm/bin/<command>, a launcher (its runner, wpm/run.cjs, says it was not taken); wpm/bin, or null when there is none.
+function wpmLaunchers() {
+  const pj = JSON.parse(readFileSync(join(here, "pkg", "package.json"), "utf8")), m = pj.webpod;
+  const cmds = Object.keys(m.commands).filter((k) => (m.commands[k].abi ?? m.abi) === "wasix-lite");
+  if (!cmds.length) return null;
+  const bin = join(here, "wpm", "bin"), key = pj.name + "@" + pj.version, runner = join(here, "wpm", "run.cjs");
+  mkdirSync(bin, { recursive: true });
+  mkdirSync(dirname(join(here, "wpm", "pkgs", key)), { recursive: true });
+  try { symlinkSync(join(here, "pkg"), join(here, "wpm", "pkgs", key)); } catch (e) { if (e.code !== "EEXIST") throw e; }
+  writeFileSync(runner, "module.exports = (f, c) => { process.stderr.write(\"case.mjs: \" + c + \"'s launcher ran as a node script, not taken by host mode\\n\"); process.exit(126); };\n");
+  for (const cmd of cmds) {
+    writeFileSync(join(bin, cmd), "#!/usr/bin/env node\n// webpod:tool ../pkgs/" + key + " " + cmd + "\nrequire(" + JSON.stringify(runner) + ")(__filename, " + JSON.stringify(cmd) + ");\n");
+    chmodSync(join(bin, cmd), 0o755);
+  }
+  return bin;
+}
+
 if (mode === "wasm-run" && plan(JSON.parse(arg), process.cwd()).node) {
   // An abi "node" command: its main, as node runs a program.
   const p = plan(JSON.parse(arg), process.cwd());
@@ -93,8 +111,11 @@ if (mode === "wasm-run" && plan(JSON.parse(arg), process.cwd()).node) {
     if (process.env.CASE_WASMTIME && !p.node) return [...wasmtime([cmd, ...args]), undefined];
     return [process.execPath, [join(here, "case.mjs"), "wasm-run", name, JSON.stringify([cmd, ...args])], undefined];
   };
-  // (native: the native build's commands first on PATH, as the package's are in a pod, for what a tool runs by name)
-  const env = { ...process.env, PWD: cwd, ...caseEnv, ...(mode === "native" ? { PATH: join(here, "native") + ":" + process.env.PATH } : {}) };
+  // (native: the native build's commands first on PATH, as the package's are in a pod, for what a tool runs by name.
+  // wasm: the package's wasix-lite commands as wpm's launchers ($HOME/.webpod/bin) have them in a pod, for what the
+  // case's programs run by name, a server's git, a credential helper's (host mode's route takes a launcher's plan).)
+  const launchers = mode === "wasm" ? wpmLaunchers() : null;
+  const env = { ...process.env, PWD: cwd, ...caseEnv, ...(mode === "native" ? { PATH: join(here, "native") + ":" + process.env.PATH } : launchers ? { PATH: launchers + (process.env.PATH ? ":" + process.env.PATH : "") } : {}) };
   // A command's process group, what it started too (php -S of a php), ends with it (not in webpod's host: no groups).
   const group = !globalThis[Symbol.for("webpod.wasm.module")];
   const reap = (p) => { if (group) try { process.kill(-p.pid, "SIGKILL"); } catch {} };

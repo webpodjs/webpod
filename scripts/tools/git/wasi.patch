@@ -1,3 +1,24 @@
+--- a/builtin/receive-pack.c
++++ b/builtin/receive-pack.c
+@@ -265,8 +265,18 @@
+ 	} else {
+ 		struct strbuf cap = STRBUF_INIT;
+ 
++#ifdef __wasi__
++		/*
++		 * No side-band-64k: it multiplexes the messages of hooks and
++		 * of the unpacker on a thread or a fork (start_async), which
++		 * WASI has not.
++		 */
++		strbuf_addstr(&cap,
++			      "report-status report-status-v2 delete-refs quiet");
++#else
+ 		strbuf_addstr(&cap,
+ 			      "report-status report-status-v2 delete-refs side-band-64k quiet");
++#endif
+ 		if (advertise_atomic_push)
+ 			strbuf_addstr(&cap, " atomic");
+ 		if (prefer_ofs_delta)
 --- a/editor.c
 +++ b/editor.c
 @@ -17,6 +17,12 @@
@@ -118,6 +139,31 @@
  	cfg->has_symlinks = platform_has_symlinks();
  	cfg->max_ce_namelen = INT_MAX / 2 - 1024;
  	cfg->branch_track = BRANCH_TRACK_REMOTE;
+--- a/fetch-pack.c
++++ b/fetch-pack.c
+@@ -1181,6 +1181,7 @@
+ 		print_verbose(args, _("Server supports %s"), "multi_ack");
+ 		multi_ack = 1;
+ 	}
++#ifndef __wasi__
+ 	if (server_supports("side-band-64k")) {
+ 		print_verbose(args, _("Server supports %s"), "side-band-64k");
+ 		use_sideband = 2;
+@@ -1189,6 +1190,14 @@
+ 		print_verbose(args, _("Server supports %s"), "side-band");
+ 		use_sideband = 1;
+ 	}
++#else
++	/*
++	 * No sideband: its demultiplexer runs on a thread or a fork
++	 * (start_async), which WASI has not. The pack comes as it is, the
++	 * server's messages on its stderr (http's helper, which asks for a
++	 * sideband itself and takes it apart, gives them as "remote: ").
++	 */
++#endif
+ 	if (server_supports("allow-tip-sha1-in-want")) {
+ 		print_verbose(args, _("Server supports %s"), "allow-tip-sha1-in-want");
+ 		allow_unadvertised_object_request |= ALLOW_TIP_SHA1;
 --- a/pager.c
 +++ b/pager.c
 @@ -159,6 +159,13 @@
@@ -134,6 +180,44 @@
  
  	/*
  	 * After we redirect standard output, we won't be able to use an ioctl
+--- a/protocol.c
++++ b/protocol.c
+@@ -31,6 +31,11 @@
+ 			die("unknown value for config 'protocol.version': %s",
+ 			    value);
+ 
++#ifdef __wasi__
++		/* v2's packfile always comes in a sideband (see below) */
++		if (version == protocol_v2)
++			return protocol_v0;
++#endif
+ 		return version;
+ 	}
+ 
+@@ -40,10 +45,23 @@
+ 
+ 		if (env == protocol_unknown_version)
+ 			die("unknown value for %s: %s", git_test_k, git_test_v);
++#ifdef __wasi__
++		if (env == protocol_v2)
++			return protocol_v0;
++#endif
+ 		return env;
+ 	}
+ 
++#ifdef __wasi__
++	/*
++	 * v0: a fetch of protocol v2 has its packfile in a sideband, whose
++	 * demultiplexer runs on a thread or a fork (start_async), which WASI
++	 * has not. (http's helper speaks v0 too.)
++	 */
++	return protocol_v0;
++#else
+ 	return protocol_v2;
++#endif
+ }
+ 
+ enum protocol_version determine_protocol_version_server(void)
 --- a/run-command.c
 +++ b/run-command.c
 @@ -17,6 +17,9 @@
@@ -291,6 +375,20 @@
  {
  	int notify_pipe[2];
  	int null_fd = -1;
+--- a/send-pack.c
++++ b/send-pack.c
+@@ -537,8 +537,11 @@
+ 		allow_deleting_refs = 1;
+ 	if (server_supports("ofs-delta"))
+ 		args->use_ofs_delta = 1;
++#ifndef __wasi__
+ 	if (server_supports("side-band-64k"))
+ 		use_sideband = 1;
++#endif
++	/* (no sideband on WASI, as fetch-pack's: see do_fetch_pack) */
+ 	if (server_supports("quiet"))
+ 		quiet_supported = 1;
+ 	if (server_supports("agent"))
 --- a/setup.c
 +++ b/setup.c
 @@ -2614,7 +2614,15 @@
