@@ -114,8 +114,6 @@ How to install and pin them, where each runs, their commands, memory and limits:
   them in the guest with Turbopack (slow).
 - **SolidStart's first page on Firefox**: nitro answers 503 while its environment starts; the preview retries it,
   `pod.fetch` and `curl` in the pod see it.
-- **vite dev with SolidStart on WebKit can miss the first save after a start** (an upstream race in vite's
-  `fetchModule`, which host mode's slower thread round trips widen; the next save is seen) *(check)*.
 - **Host processes: no UDP beyond the pod's loopback** (a browser has none: mDNS, QUIC), **no TLS over a stream that
   is not a socket**, and **nx in its WebAssembly mode** (no daemon, no TUI). `docs/host-exec.md`, "Known gaps".
 - **pnpm 12's native binary runs in the guest** unless `WEBPOD_HOST_PNPM_WASM=1`.
