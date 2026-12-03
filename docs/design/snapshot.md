@@ -193,12 +193,18 @@ the host's firmware.
    the snapshot's metadata (`kind: "boot"`). From the packed files (`ram.img.wpz` /
    `data.img.wpz`, `docs/storage.md`; `webpod_fs::snapshot::import_packed`) the missing chunks
    are read as their pack ranges, which are back to back for a fresh import (zero chunks take no
-   room in a pack): a few requests of up to 4 MiB, 4 at a time. Without a pack, from the raw
-   files (`import_volume`: index-consecutive chunks per request). The RAM's chunks stay in
-   memory for `prefetch-memory` and are stored only after the resume (`persistRam`, a few at a
-   time, from 3 s after `restore-memory`, or before anything reads RAM chunks from the store):
-   writing ~100 MB of chunks to OPFS was most of an import. A second import downloads only
-   `boot.json`, the manifests and the device state.
+   room in a pack): requests of up to 1 MiB, 4 at a time, the next one asked for as each comes
+   in. Without a pack, from the raw files (`import_volume`: index-consecutive chunks per
+   request). The RAM's chunks stay in memory for `prefetch-memory` and are stored only after the
+   resume (`persistRam`, a few at a time, from 3 s after `restore-memory`, or before anything
+   reads RAM chunks from the store): writing ~100 MB of chunks to OPFS was most of an import. An
+   import that has taken 5 s (a slow network: the writes wait for nothing there) stores each
+   range's RAM chunks as it arrives instead, so that one cut short (the page closed, a stalled
+   download) leaves them to the next one, which downloads only the rest. A second import
+   downloads only `boot.json`, the manifests and the device state. The SDK's request is a
+   download: it fails when the FS Worker's downloads make no progress for
+   `engine.downloadStallMs` (default 30 s), not after a request's 30 s (27 MB at 0.45 MB/s took
+   60 s, and the pod booted cold).
 2. `memory-snapshot-check` against the engine's actual binding; any mismatch -> cold boot.
 3. FS Worker `restore { name }` (or `init.restore`) before the engine attaches: the data disk
    gets the snapshot's ext4 (the pod's data disk must be at least as large).
