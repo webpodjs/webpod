@@ -82,7 +82,9 @@ if (!isMainThread) {
     else pass.push("--" + opt + "=" + val);
   }
 
-  const run = (args, server) => new Promise((done) => {
+  const run = (args, server) => new Promise((resolve) => {
+    let settled = false;
+    const done = (m) => { if (!settled) { settled = true; resolve(m); } };
     const sab = new SharedArrayBuffer(8 + (1 << 20)), ctl = new Int32Array(sab, 0, 2), data = new Uint8Array(sab, 8);
     const worker = new Worker(new URL(import.meta.url), { workerData: { args, sab } });
     const queue = [];
@@ -105,11 +107,13 @@ if (!isMainThread) {
     server?.on("data", (d) => { queue.push(d); deliver(); });
     server?.on("close", () => { closed = true; deliver(); });
     worker.on("message", (m) => {
-      if ("write" in m) { if (!server.destroyed) server.write(m.write); }
+      if ("write" in m) { if (server && !server.destroyed) server.write(m.write); }
       else if ("want" in m) { want = m.want; deliver(); }
       else { worker.terminate(); server?.destroy(); done(m); }
     });
     worker.on("error", (e) => { server?.destroy(); done({ status: 1, stdout: "", stderr: "pg_dump: error: " + (e?.message ?? e) + "\n" }); });
+    // (a worker gone without its result: a wasm abort)
+    worker.on("exit", (code) => { server?.destroy(); done({ status: code || 1, stdout: "", stderr: "pg_dump: error: the dump ended without its result (exit code " + code + ")\n" }); });
   });
   const finish = (r) => { process.stdout.write(r.stdout); process.stderr.write(r.stderr); };
   // (the exit once stdout and stderr are written out: to a pipe, pg_dump | psql, node writes what does not fit at once
@@ -132,9 +136,14 @@ if (!isMainThread) {
 
   // The session as it was (its settings, its SQL PREPAREs), on a connection of this program's.
   const { connect, keepSession } = await import("./pgwire.mjs");
-  let pg;
-  try { pg = await connect({ host, port, user, database: db, application: "pg_dump" }); } catch (e) { refused(e); }
-  const restore = await keepSession(pg);
+  let pg, restore;
+  try { pg = await connect({ host, port, user, database: db, application: "pg_dump" }); } catch (e) {
+    // (no server: pg_dump's own word first on its options, as it reads them before it connects)
+    const r = await run([...pass, "-U", user, "-f", OUT, db], null);
+    if (r.status !== 0 && !/connection|server/i.test(r.stderr)) { finish(r); exitWritten(r.status); await new Promise(() => {}); }
+    refused(e);
+  }
+  try { restore = await keepSession(pg); } catch (e) { pg.close(); fail("connection to server at \"" + host + "\", port " + port + " failed: " + (e?.message ?? e)); }
 
   const server = net.connect(port, host);
   try { await new Promise((ok, no) => { server.once("connect", ok); server.once("error", no); }); } catch (e) { pg.close(); refused(e); }
