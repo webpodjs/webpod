@@ -626,6 +626,13 @@ every commit.
   processes' servers alike; a Chromium preview gets what Chromium's service worker makes of them (`docs/deploy.md`,
   "Paths in a preview"). A CORS proxy's envelope carries them as before.
 
+- **Host processes: gatsby's build after its develop**: host mode's lmdb store was a dot file,
+  `<dir>/.webpod-lmdb`, which gatsby's delete of its cache (globby's `.cache/**`, dot files left out) left behind, as it
+  does not native lmdb's `data.mdb`: the build found the query results' hashes of the develop before it, wrote no static
+  query result into the `public/` emptied before it, and failed (`ENOENT … lstat public/page-data/sq/d/<hash>.json`,
+  without that cache "Query was not run and no cached result was found"). The store is `<dir>/data.webpod.mdb` now (its
+  lock `data.webpod.mdb.lock`); one of the old name moves there when it opens.
+
 - **Host processes: a pipe's writer waits for its reader**: a host process's stdout and stderr to its
   parent, a guest child's output to its host parent and a parent's writes to its child's stdin never waited: with the
   reader paused or stuck, what it did not take piled up in the page without end (WebKit kills a page past its memory
