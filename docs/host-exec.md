@@ -294,6 +294,8 @@ for npm's install event (`npm_lifecycle_event`, `npm_lifecycle_script`) in such 
 
 ## Tools (wpm)
 
+How to use them, and each package's commands and limits: `docs/tools.md`. This section is how they work.
+
 Command-line tools built for WebAssembly (git, ripgrep, jq, sqlite3, pandoc,...) install as **tool
 packages**: npm packages whose `package.json` has a `webpod` field, the manifest. `wpm` installs them
 from the npm registry into `$HOME/.webpod`, with a launcher per command in `$HOME/.webpod/bin`. A

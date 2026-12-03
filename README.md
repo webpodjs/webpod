@@ -5,8 +5,10 @@ container2wasm and WebContainers.
 
 Start with [docs/quickstart.md](docs/quickstart.md) (a pod in a Vite app) and
 [docs/deploy.md](docs/deploy.md); [docs/host-exec.md](docs/host-exec.md) runs node and npm on the
-browser's own engine (experimental). See [] for the
-background and architecture, and [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow.
+browser's own engine (experimental), and [docs/tools.md](docs/tools.md) installs command-line tools
+built for WebAssembly (git, ripgrep, jq, SQLite, Python, PostgreSQL,...). See
+[] for the background and architecture, and
+[CONTRIBUTING.md](CONTRIBUTING.md) for the workflow.
 
 ## Layout
 
