@@ -17,7 +17,7 @@ function hostWorkers(workerData) {
   const create = () => {
     const w = new Worker(new URL(`./fixtures/${WORKER}`, import.meta.url), { workerData });
     // sent: the types of the messages the controller posted to it
-    const adapter = { onmessage: null, onerror: null, sent: [], postMessage: (m, t) => (adapter.sent.push(m?.type), w.postMessage(m, t)), terminate: () => ((adapter.terminated = true), void w.terminate()) };
+    const adapter = { onmessage: null, onerror: null, sent: [], postMessage: (m, t) => (adapter.sent.push(m?.type), w.postMessage(m, t)), terminate: () => ((adapter.terminated = true), (adapter.terminatedAt ??= Date.now()), void w.terminate()) };
     w.on("message", (data) => adapter.onmessage?.({ data }));
     w.on("error", (e) => adapter.onerror?.({ message: e.message }));
     made.push(adapter);
@@ -238,6 +238,34 @@ test("relay: a port's message goes to another thread of the process, SharedArray
   // Thread 1 ended: the message comes back to its sender as it was.
   assert.deepEqual(back, { type: "relay-bounced", relayFlag: true, shared: true, port: "through" });
   await pod.dispose();
+});
+
+test("relay: one for a port's end on its way waits for its claim; one for a thread that ended goes where the end's inbox says, after that thread drained", async () => {
+  const { pod, workers } = await boot({ pool: 0 });
+  const r = await pod.exec("node", js(["relay-follow"]));
+  assert.equal(r.code, 0, r.stderr);
+  const [to, rest] = r.stdout.trim().split("\n").map((l) => JSON.parse(l));
+  // Nothing before the claim, then to the thread it names (which echoes it to thread 0).
+  assert.deepEqual(to, { early: 0, type: "relay", echo: "on its way", from: 1 });
+  // Thread 1 ended: what it sent before its drained comes; a relay to it goes to thread 0, as the header says now; one
+  // whose end closed comes back to its sender.
+  assert.deepEqual(rest, { drained: "drain", after: ["relay", "after"], closed: ["relay-bounced", "closed"], early2: 0, backed: ["relay-bounced", "back on its way"] });
+  await until(() => workers.made.length === 2 && workers.made[1].terminated);
+  await pod.dispose();
+});
+
+test("thread-end: a thread that ended by itself is retired once it drained (a second at most); one terminate() ended at once", async () => {
+  for (const terminated of [true, false]) {
+    const { pod, workers } = await boot({ pool: 0 });
+    const r = await pod.exec("node", js(["thread-end-busy", terminated]));
+    assert.equal(r.code, 0, r.stderr);
+    const { at } = JSON.parse(r.stdout.trim());
+    // (thread 1 never answers drain: busy)
+    const ms = workers.made[1].terminatedAt - at;
+    if (terminated) assert.ok(ms < 500, ms + " ms");
+    else assert.ok(ms >= 900 && ms < 1500, ms + " ms");
+    await pod.dispose();
+  }
 });
 
 test("maxThreads: a thread past it is refused as node reports one that could not start", async () => {

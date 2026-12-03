@@ -23,10 +23,11 @@ const unixMessage = (match) => new Promise((resolve) => {
   if (!look()) onUnix = () => { if (look()) onUnix = null; };
 });
 
-// Relayed ports' messages (relay, relay-bounced): a thread echoes a relay back to thread 0; the rest waits in relays.
+// Relayed ports' messages (relay, relay-bounced): a thread echoes a relay back to thread 0; a Worker answers drain with
+// drained (a thread relays "drain" to thread 0 first), but a busy one (a "hang-busy" thread); the rest waits in relays.
 const relays = [];
 let onRelay = null;
-let started = null;
+let started = null, busy = false;
 // UDP: the datagrams the controller hands over, for run()'s udp-recv.
 const datagrams = [];
 let onDatagram = null;
@@ -38,8 +39,12 @@ parentPort.on("message", (m) => {
     return parentPort.postMessage({ type: "mem", id: m.id, report: { ...(myPid ? { pid: myPid, argv: myArgv } : { warm: true }), uptimeMs: 1, heap: null, memories: [{ label: "mock", origin: "new", ...shared }, { label: null, origin: "import", ...shared }], webWorkers: 0 } });
   }
   if (m.type === "relay" && boot?.thread) {
-    const { port, sab } = m.msg;
-    parentPort.postMessage({ type: "relay", tid: 0, msg: { echo: m.msg.text, from: boot.thread.tid, relay: started?.relay, shared: sab instanceof SharedArrayBuffer, port }, transfer: [port] }, [port]);
+    const { port, sab } = m.msg, t = port ? [port] : [];
+    parentPort.postMessage({ type: "relay", tid: 0, msg: { echo: m.msg.text, from: boot.thread.tid, relay: started?.relay, shared: sab instanceof SharedArrayBuffer, port }, transfer: t }, t);
+  } else if (m.type === "drain") {
+    if (busy) return;
+    if (boot?.thread) parentPort.postMessage({ type: "relay", tid: 0, msg: { echo: "drain", from: boot.thread.tid }, transfer: [] }, []);
+    parentPort.postMessage({ type: "drained" });
   } else if (m.type === "relay" || m.type === "relay-bounced") {
     relays.push(m);
     onRelay?.();
@@ -87,7 +92,8 @@ async function run(m) {
   if (boot.thread) {
     m.thread.envPort.once("message", (x) => {
       m.thread.envPort.postMessage({ got: x, tid: boot.thread.tid, name: boot.thread.name, pid: m.pid, ppid: m.ppid, argv: m.argv, env: m.env, cwd: m.cwd, bcPrefix: m.thread.bcPrefix, mounts: boot.mounts.map((b) => b.prefix) });
-      if (x !== "hang") report({ type: "exit", code: 3 });
+      if (x === "hang-busy") busy = true;
+      else if (x !== "hang") report({ type: "exit", code: 3 });
     });
     return;
   }
@@ -370,6 +376,57 @@ async function run(m) {
       out(1, JSON.stringify({ self: m.pid, thread: got }) + "\n");
       if (x[0] !== false) parentPort.postMessage({ type: "thread-end", tid: 1 });
       ch.port1.close();
+    }
+    else if (op === "relay-follow") {
+      // Starts thread 1 (it hangs). A relay for a port's end on its way to a thread (tid -1, its inbox's header 0) waits
+      // for its claim there, which says thread 1: it goes there. Thread 1 ends: drained (it relays "drain" to thread 0
+      // first), and a relay to it goes to the thread the header says now (0: here); one whose end closed (-1) comes back.
+      const env = new MessageChannel(), ctl = new MessageChannel();
+      parentPort.postMessage({ type: "thread", tid: 1, name: "T", env: {}, execArgv: [], cwd: m.cwd, envPort: env.port2, port: ctl.port2, threadIds: new SharedArrayBuffer(4), bcPrefix: "p:" }, [env.port2, ctl.port2]);
+      env.port1.postMessage("hang");
+      await new Promise((r) => env.port1.once("message", r));
+      const next = () => (relays.length ? Promise.resolve(relays.shift()) : new Promise((r) => (onRelay = () => { onRelay = null; r(relays.shift()); })));
+      const box = new SharedArrayBuffer(64), head = new Int32Array(box, 0, 6), tag = 7, count = 16;
+      const claim = (t) => { Atomics.store(head, 3, t); Atomics.notify(head, 3); };
+      parentPort.postMessage({ type: "relay", tid: -1, msg: { text: "on its way", box, tag, count }, transfer: [] });
+      await new Promise((r) => setTimeout(r, 100));
+      const early = relays.length;
+      claim(tag * count + 1 + 1);
+      const to = await next();
+      out(1, JSON.stringify({ early, type: to.type, echo: to.msg.echo, from: to.msg.from }) + "\n");
+      parentPort.postMessage({ type: "thread-end", tid: 1 });
+      const drained = await next();
+      claim(tag * count + 0 + 1);
+      parentPort.postMessage({ type: "relay", tid: 1, msg: { text: "after", box, tag, count }, transfer: [] });
+      const after = await next();
+      claim(-1);
+      parentPort.postMessage({ type: "relay", tid: -1, msg: { text: "closed", box, tag, count }, transfer: [] });
+      const closed = await next();
+      // Closed, its sender's end on its way: back to the sender's thread once that one has it (here).
+      const back = new SharedArrayBuffer(64), backHead = new Int32Array(back, 0, 6);
+      parentPort.postMessage({ type: "relay", tid: -1, msg: { text: "back on its way", box, back, tag, count }, transfer: [] });
+      await new Promise((r) => setTimeout(r, 100));
+      const early2 = relays.length;
+      Atomics.store(backHead, 3, tag * count + 0 + 1);
+      Atomics.notify(backHead, 3);
+      const backed = await next();
+      out(1, JSON.stringify({ drained: drained.msg.echo, after: [after.type, after.msg.text], closed: [closed.type, closed.msg.text], early2, backed: [backed.type, backed.msg.text] }) + "\n");
+      env.port1.close();
+      ctl.port1.close();
+    }
+    else if (op === "thread-end-busy") {
+      // [op, terminated]: starts thread 1, busy (it never answers drain), ends it (thread-end, terminated or not), prints
+      // when, and stays a while.
+      const env = new MessageChannel(), ctl = new MessageChannel();
+      parentPort.postMessage({ type: "thread", tid: 1, name: "T", env: {}, execArgv: [], cwd: m.cwd, envPort: env.port2, port: ctl.port2, threadIds: new SharedArrayBuffer(4), bcPrefix: "p:" }, [env.port2, ctl.port2]);
+      env.port1.postMessage("hang-busy");
+      await new Promise((r) => env.port1.once("message", r));
+      const at = Date.now();
+      parentPort.postMessage({ type: "thread-end", tid: 1, ...(x[0] ? { terminated: true } : {}) });
+      await new Promise((r) => setTimeout(r, 1500));
+      out(1, JSON.stringify({ at }) + "\n");
+      env.port1.close();
+      ctl.port1.close();
     }
     else if (op === "crash") return parentPort.postMessage({ type: "error", message: x[0] });
     else if (op === "spawn") {
