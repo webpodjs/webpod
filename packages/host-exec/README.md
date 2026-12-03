@@ -362,8 +362,8 @@ the thread's public port) goes with the start, so a thread starts even when its 
 thread's exit waits (2 s at most) for the realm messages it sent before it on other ports. `BroadcastChannel` is the
 realm's, under a prefix per process (no other pod or tab shares it).
 
-- What goes on the realm port (a transfer list, a SharedArrayBuffer, a message over 16 MiB) is not there for
-  `receiveMessageOnPort` while the thread is blocked; the mailbox's later messages wait for it (order).
+- What goes on the realm port (a transfer list, a SharedArrayBuffer or a view of one, a message over 16 MiB) is not
+  there for `receiveMessageOnPort` while the thread is blocked; the mailbox's later messages wait for it (order).
 - Firefox (not a first-phase browser) delivers a SharedArrayBuffer over a MessagePort between Workers only sometimes
   (else `messageerror`, and the ports in that message are gone): there a message with one (or with a port, whose
   mailboxes are) goes through the controller (`relay` above), when the controller relays and the port's other end

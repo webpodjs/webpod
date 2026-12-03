@@ -222,6 +222,8 @@ Object.assign(impls, {
       class Ser extends v8.Serializer {
         constructor() { super(); this._setTreatArrayBufferViewsAsHostObjects(true); }
         _writeHostObject(view) {
+          // A view of shared memory shares it, as the realm's clone does: on the realm port (a copy here did not).
+          if (Object.prototype.toString.call(view.buffer) === "[object SharedArrayBuffer]") throw NOT_CLONEABLE;
           let i = VIEWS.findIndex((C) => C && (C === DataView ? view instanceof DataView : Object.prototype.toString.call(view) === "[object " + C.name + "]"));
           if (i < 0) throw NOT_CLONEABLE;
           this.writeUint32(i);
