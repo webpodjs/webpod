@@ -714,6 +714,26 @@ test("children: host node and guest children, stdio over their ports", async () 
   await pod.dispose();
 });
 
+test("output flow: host children wait for what their owner takes, guest children go OUT_WINDOW ahead; top-level processes do not wait", async () => {
+  const { pod } = await boot();
+  // A top-level host process has no outCredit (its output is not held for the app), and ends with nobody reading it.
+  assert.deepEqual(JSON.parse((await pod.exec("node", js(["credit"]))).stdout), { outCredit: false });
+  const p = pod.spawn("node", js(["big", 3 << 20]));
+  let timer;
+  assert.deepEqual(await Promise.race([p.exit, new Promise((r) => (timer = setTimeout(() => r("waits"), 5000)))]), { code: 0, signal: null });
+  clearTimeout(timer);
+  // A host child gets the outCredit its owner made.
+  const child = JSON.parse((await pod.exec("node", js(["spawn", { runner: "node", argv: ["node", ...js(["credit"])], credit: true }]))).stdout.trim());
+  assert.deepEqual(JSON.parse(child.stdout), { outCredit: true });
+  // A guest child: about OUT_WINDOW (1 MB) of its 3 MB until the owner takes it, then the rest; its stdin acknowledged.
+  const g = JSON.parse((await pod.exec("node", js(["guestWindow", 3 << 20]))).stdout.trim());
+  assert.equal(g.acks, true);
+  assert.equal(g.stdinAcked, 48);
+  assert.ok(g.early >= 1 << 20 && g.early < (1 << 20) + (1 << 18), "early " + g.early);
+  assert.deepEqual([g.total, g.code], [3 << 20, 0]);
+  await pod.dispose();
+});
+
 test("a guest child's signals go to its process group (agents with kill), else to it", async () => {
   const run = async (errno) => {
     const be = backend();

@@ -1,5 +1,6 @@
 import type { HostModeChannel } from "../agent/backend.js";
 import { DEFAULT_WINDOW, type GuestHostModeMsg, type HostModeMsg, type HostSpawnMsg, MAX_CHUNK } from "../agent/protocol.js";
+import { outCredit, outTaken } from "./protocol.js";
 import { SIGNAL_NUMBERS } from "../types.js";
 import type { HostExecController, HostWorker } from "./controller.js";
 import { PipeWriter, createPipe } from "./pipe.js";
@@ -103,6 +104,8 @@ class ShimProcess {
   readonly #closed = [false, false];
   #exit: { code: number | null; signal: number | null } | null = null;
   readonly #pipe: SharedArrayBuffer;
+  /** Its StartMessage.outCredit: what the guest's side took of its output (hostOutputAck), or dropped. */
+  readonly #credit = outCredit();
   readonly #stdin: PipeWriter;
   readonly #cap: number;
   #granted = 0;
@@ -167,6 +170,7 @@ class ShimProcess {
       size: this.#size,
       stdinDemand: true,
       guest: c._guestTable(),
+      outCredit: this.#credit,
     });
   }
 
@@ -211,10 +215,14 @@ class ShimProcess {
         return;
       case "hostOutputAck":
         this.#unacked[m.stream - 1] -= m.bytes;
+        outTaken(this.#credit, m.bytes);
         return this.#pump();
       case "hostOutputClosed": {
         const i = m.stream - 1;
         this.#closed[i] = true;
+        // What it had not sent goes nowhere, and what was sent and not acknowledged will not be: taken.
+        outTaken(this.#credit, this.#out[i].reduce((t, b) => t + b.length, 0) + this.#unacked[i]);
+        this.#unacked[i] = 0;
         this.#out[i] = [];
         if (this.#state === "running") this.#worker?.w.postMessage({ type: "out-closed", fd: m.stream });
         return this.#pump();
@@ -245,7 +253,7 @@ class ShimProcess {
     if (this.#state !== "running" || this.#exit) return;
     switch (x.type) {
       case "out":
-        if (this.#closed[x.fd - 1]) return;
+        if (this.#closed[x.fd - 1]) return outTaken(this.#credit, x.data.length);
         this.#begin();
         this.#out[x.fd - 1].push(x.data);
         return this.#pump();

@@ -242,6 +242,20 @@ test("a reader that goes away: the host process's later writes fail (EPIPE)", { 
   }
 });
 
+test("the shim's host process waits for the guest's reader: 1 MB ahead at most, then all of it", { skip }, async () => {
+  const t = await setup();
+  try {
+    const r = await t.sh(`node -e ${q([["bigw", 3 << 20]])} | (sleep 1; wc -c)`);
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(r.stdout.trim(), String(3 << 20));
+    const s = JSON.parse(r.stderr);
+    assert.equal(s.credit, true);
+    assert.ok(s.maxAhead > 0 && s.maxAhead <= 1 << 20, "maxAhead " + s.maxAhead);
+  } finally {
+    await t.close();
+  }
+});
+
 test("the shim killed: its host process goes too", { skip }, async () => {
   const t = await setup();
   try {

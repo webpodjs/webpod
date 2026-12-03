@@ -4,7 +4,7 @@ import type { BackendProcess, BackendSpawnRequest, ExitStatus, PodBackend, Signa
 import { SIGNAL_NUMBERS } from "../types.js";
 import { PipeWriter, createPipe } from "./pipe.js";
 import { hostPreflight } from "./preflight.js";
-import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, type HostIdentity, type HostSession, type KillResult, type ListenResult, PROTOCOL, type ProcessReport, type ReserveResult, SYNC_HEADER, type SyncResult, type UdpBindResult, type UdpToWorker, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
+import { type AssetResult, type ChildSpec, type CryptoResult, HOST_ASSETS, type HostIdentity, type HostSession, type KillResult, type ListenResult, OUT_WINDOW, PROTOCOL, type ProcessReport, type ReserveResult, SYNC_HEADER, type SyncResult, type UdpBindResult, type UdpToWorker, type UnixListenResult, type UnixToWorker, type WebCryptoCall, type WhichResult, type WorkerToPage } from "./protocol.js";
 import { type RouteContext, routeTopLevel } from "./route.js";
 import { ShimBridge, treeRoots } from "./shim.js";
 
@@ -231,6 +231,10 @@ interface Entry {
   exited?: boolean;
   /** A node child's parent: told of its end (child-exit) when another process's kill ends it. */
   owner?: HostWorker | null;
+  /** A node child's StartMessage.outCredit: released when its owner is gone (an adopted detached child). */
+  outCredit?: SharedArrayBuffer;
+  /** A guest child's: its output goes on without its owner's acks (its owner is gone). */
+  untaken?: () => void;
   kill(signal: Signal): void;
 }
 
@@ -627,6 +631,9 @@ export class HostExecController implements HostExecSide {
       if (e.ppid !== pid) continue;
       if (e.detached && !e.exited) {
         e.ppid = 1;
+        // Nobody takes its output any more (its owner's port is gone): its writes do not wait for it.
+        outUntaken(e.outCredit);
+        e.untaken?.();
         continue;
       }
       this._killChildren(e.pid, signal);
@@ -1174,7 +1181,7 @@ export class HostExecController implements HostExecSide {
     };
     w.pid = spec.pid;
     w.ppid = spec.ppid;
-    const entry: Entry = { pid: spec.pid, ppid: spec.ppid, kill: end, owner: parent, ...(spec.detached ? { detached: true } : {}) };
+    const entry: Entry = { pid: spec.pid, ppid: spec.ppid, kill: end, owner: parent, ...(spec.detached ? { detached: true } : {}), ...(spec.outCredit ? { outCredit: spec.outCredit } : {}) };
     // A child reports on its port; what reaches the Worker itself is its end (crash or error), and a detached one's
     // exit, which ends it here once its parent is gone (nobody else reaps it then).
     w.report = (m) => {
@@ -1206,9 +1213,11 @@ export class HostExecController implements HostExecSide {
         ...(spec.ipc !== undefined ? { ipc: spec.ipc } : {}),
         ...(spec.fds ? { fds: spec.fds } : {}),
         ...(spec.detached ? { detached: true } : {}),
+        ...(spec.outCredit ? { outCredit: spec.outCredit } : {}),
       },
       [port],
     );
+    if (parent?.dead) outUntaken(spec.outCredit);
   }
 
   /** A guest child (the agent's spawn): its stdio and exit relayed on `port`. */
@@ -1231,18 +1240,43 @@ export class HostExecController implements HostExecSide {
     const signal = (sig: Signal) => {
       if (!ended) void this.#signalGroup(p, sig);
     };
+    // Its output goes to the owner OUT_WINDOW ahead of what the owner took (out-ack: a stuck owner's port took the
+    // guest's whole output); an owner that does not say (an older host-exec) gets it as it comes.
+    let ahead = 0, released = false;
+    const credit: (() => void)[] = [];
+    // Once its owner is gone (killed with it, or adopted: _killChildren), its output goes as it comes: nobody to say
+    // it took it.
+    const release = () => {
+      released = true;
+      for (const wake of credit.splice(0)) wake();
+    };
     port.onmessage = ({ data }) => {
-      const x = data as { type: string; data?: Uint8Array; signal?: string };
-      if (x.type === "stdin" && x.data) stdinChain = stdinChain.then(() => stdin.write(x.data!)).catch(() => {});
+      const x = data as { type: string; data?: Uint8Array; signal?: string; bytes?: number; ack?: boolean };
+      // (ack: the owner's write waits until this one is the guest's)
+      if (x.type === "stdin" && x.data)
+        stdinChain = stdinChain
+          .then(() => stdin.write(x.data!))
+          .catch(() => {})
+          .then(() => {
+            if (x.ack && !ended) port.postMessage({ type: "stdin-ack" });
+          });
       else if (x.type === "stdin-end") stdinChain = stdinChain.then(() => stdin.close()).catch(() => {});
       else if (x.type === "kill") signal(signalName(x.signal));
+      else if (x.type === "out-ack") {
+        ahead -= x.bytes ?? 0;
+        for (const wake of credit.splice(0)) wake();
+      }
     };
-    this._register({ pid: spec.pid, ppid: spec.ppid, kill: signal, ...(spec.detached ? { detached: true } : {}) });
+    this._register({ pid: spec.pid, ppid: spec.ppid, kill: (sig) => (release(), signal(sig)), untaken: release, ...(spec.detached ? { detached: true } : {}) });
+    // An owner that acknowledges its output (outAcks) waits for its stdin writes too, once told they are acknowledged.
+    if (spec.outAcks) port.postMessage({ type: "acks" });
     if (this.#gone.delete(spec.pid)) signal("SIGKILL");
     const pump = async (s: ReadableStream<Uint8Array>, fd: 1 | 2) => {
       for (const reader = s.getReader(); ;) {
+        while (spec.outAcks && ahead >= OUT_WINDOW && !released) await new Promise<void>((r) => credit.push(r));
         const { done, value } = await reader.read();
         if (done) return;
+        ahead += value.length;
         port.postMessage({ type: "out", fd, data: value });
       }
     };
@@ -1254,6 +1288,7 @@ export class HostExecController implements HostExecSide {
           port.postMessage({ type: "exit", code: st.code, signal: st.signal });
         },
         (e) => {
+          release();
           // The agent restarted: the session that ran it killed it.
           if (e instanceof WebPodError && e.code === "AGENT_RESTARTED") return void port.postMessage({ type: "exit", code: null, signal: "SIGKILL" });
           // It never started: its output may never end.
