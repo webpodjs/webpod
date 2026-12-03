@@ -1,0 +1,80 @@
+diff --git a/tcg/wasm32.c b/tcg/wasm32.c
+index 75ca1f5..10d89dd 100644
+--- a/tcg/wasm32.c
++++ b/tcg/wasm32.c
+@@ -895,11 +895,58 @@ static void tci_qemu_st(CPUArchState *env, uint64_t taddr, uint64_t val,
+ 
+ __thread tcg_target_ulong regs[TCG_TARGET_NB_REGS];
+ 
++/*
++ * webpod: the helpers with an Int128 (a struct here: libffi has no __int128), by signature:
++ * helper_ld_i128 and helper_st_i128, which softmmu calls for every 128-bit guest access (SSE loads
++ * and stores: TCG_TARGET_HAS_qemu_ldst_i128 is 0), and the cmpxchg16b ones. Through libffi each
++ * call made a dozen JavaScript objects (ffi_call_js), garbage that JavaScriptCore does not collect
++ * in a vCPU thread: it counts the shared wasm memory in the thread's heap size, so it collects only
++ * after gigabytes of allocation, and the thread never returns to its event loop for the GC timers.
++ * Clang passes and returns the struct by pointer, as libffi's emscripten port does.
++ */
++#define I128_SIG(n, args, r) (((n) << 16) | ((args) << 2) | (r))
++static bool tci_call_i128(ffi_cif *cif, void *func, void **slots, uint64_t *ret)
++{
++    unsigned n = cif->nargs, args = 0;
++    if (n > 5) {
++        return false;
++    }
++    /* per argument, then the result: 1 = 32 bits, 2 = 64, 3 = Int128 (the result: 0 = void) */
++    for (unsigned i = 0; i < n; i++) {
++        size_t sz = cif->arg_types[i]->size;
++        args = args * 4 + (sz == 4 ? 1 : sz == 8 ? 2 : sz == 16 ? 3 : 0);
++        if (args % 4 == 0) {
++            return false;
++        }
++    }
++    size_t rs = cif->rtype->type == FFI_TYPE_VOID ? 0 : cif->rtype->size;
++    unsigned r = rs == 0 ? 0 : rs == 4 ? 1 : rs == 8 ? 2 : rs == 16 ? 3 : 4;
++#define A32(i) (*(uint32_t *)slots[i])
++#define A64(i) (*(uint64_t *)slots[i])
++#define A128(i) (*(Int128 *)slots[i])
++    switch (I128_SIG(n, args, r)) {
++    case I128_SIG(3, (1 * 4 + 2) * 4 + 1, 3): /* helper_ld_i128(env, addr, oi) */
++        *(Int128 *)ret = ((Int128 (*)(uint32_t, uint64_t, uint32_t))func)(A32(0), A64(1), A32(2));
++        return true;
++    case I128_SIG(4, ((1 * 4 + 2) * 4 + 3) * 4 + 1, 0): /* helper_st_i128(env, addr, val, oi) */
++        ((void (*)(uint32_t, uint64_t, Int128, uint32_t))func)(A32(0), A64(1), A128(2), A32(3));
++        return true;
++    case I128_SIG(5, (((1 * 4 + 2) * 4 + 3) * 4 + 3) * 4 + 1, 3): /* *_cmpxchgo(env, addr, cmpv, newv, oi) */
++        *(Int128 *)ret = ((Int128 (*)(uint32_t, uint64_t, Int128, Int128, uint32_t))func)(
++            A32(0), A64(1), A128(2), A128(3), A32(4));
++        return true;
++    }
++#undef A32
++#undef A64
++#undef A128
++    return false;
++}
++
+ /*
+  * webpod: TCI calls helpers through typed function pointers instead of libffi, whose emscripten
+  * port marshals every call through JavaScript. Arguments are 32 or 64 bits (pointers, i32 and
+- * i64), at most 6; anything else (Int128) still goes through ffi_call. The result is stored as
+- * libffi would: zero-extended in ret[0].
++ * i64), at most 6, or one of tci_call_i128's signatures; anything else still goes through
++ * ffi_call. The result is stored as libffi would: zero-extended in ret[0].
+  */
+ static bool tci_call_direct(ffi_cif *cif, void *func, void **slots, uint64_t *ret)
+ {
+@@ -912,12 +959,12 @@ static bool tci_call_direct(ffi_cif *cif, void *func, void **slots, uint64_t *re
+         if (sz == 8) {
+             key |= 1u << i;
+         } else if (sz > 4) {
+-            return false;
++            return sz == 16 && tci_call_i128(cif, func, slots, ret);
+         }
+     }
+     unsigned r = cif->rtype->type == FFI_TYPE_VOID ? 0 : cif->rtype->size == 8 ? 2 : 1;
+     if (r == 1 && cif->rtype->size > 4) {
+-        return false;
++        return cif->rtype->size == 16 && tci_call_i128(cif, func, slots, ret);
+     }
+     key |= (n << 6) | (r << 9);
+ #define A32(i) (*(uint32_t *)slots[i])
